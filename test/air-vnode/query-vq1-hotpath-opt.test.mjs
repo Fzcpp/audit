@@ -366,3 +366,161 @@ test('M843 vq1-encode.mjs is LF-only pure JS without node: imports or char-push 
   assert.equal(qsrc.includes('\r'), false, 'query.mjs LF-only');
   assert.equal(qsrc.includes('node:'), false, 'query.mjs no node: imports');
 });
+
+test('M843 memoFormSubmits includes detached submit root in pre-order for defaultNatural parity', () => {
+  const DEFAULT_NATURAL = 1 << 11;
+  const flagBAt = (bytes, rowIndex) => {
+    const base = 72 + rowIndex * 80 + 68;
+    return (bytes[base] | (bytes[base + 1] << 8) | (bytes[base + 2] << 16) | (bytes[base + 3] << 24)) >>> 0;
+  };
+
+  const makeButton = (doc, type) => {
+    const b = doc.createElement('button');
+    if (type !== undefined) b.setAttribute('type', type);
+    return b;
+  };
+  const makeInputSubmit = (doc) => {
+    const i = doc.createElement('input');
+    i.setAttribute('type', 'submit');
+    return i;
+  };
+
+  const cases = [
+    {
+      name: 'detached button > button (both submit)',
+      build() {
+        const doc = createVirtualDocument();
+        const outer = makeButton(doc);
+        const inner = makeButton(doc);
+        outer.appendChild(inner);
+        return { doc, root: outer, inner };
+      },
+    },
+    {
+      name: 'detached input[type=submit] > button',
+      build() {
+        const doc = createVirtualDocument();
+        const outer = makeInputSubmit(doc);
+        const inner = makeButton(doc);
+        outer.appendChild(inner);
+        return { doc, root: outer, inner };
+      },
+    },
+    {
+      name: 'detached form > two submit buttons',
+      build() {
+        const doc = createVirtualDocument();
+        const root = doc.createElement('form');
+        const inner = makeButton(doc);
+        const second = makeButton(doc);
+        root.appendChild(inner);
+        root.appendChild(second);
+        return { doc, root, inner };
+      },
+    },
+    {
+      name: 'detached div > submit buttons',
+      build() {
+        const doc = createVirtualDocument();
+        const root = doc.createElement('div');
+        const inner = makeButton(doc);
+        const second = makeButton(doc, 'submit');
+        root.appendChild(inner);
+        root.appendChild(second);
+        return { doc, root, inner };
+      },
+    },
+    {
+      name: 'nested form inside submit root',
+      build() {
+        const doc = createVirtualDocument();
+        const outer = makeButton(doc);
+        const innerForm = doc.createElement('form');
+        const inner = makeButton(doc);
+        const outerSubmit = makeButton(doc);
+        innerForm.appendChild(inner);
+        outer.appendChild(innerForm);
+        outer.appendChild(outerSubmit);
+        return { doc, root: outer, inner };
+      },
+    },
+  ];
+
+  for (const c of cases) {
+    const { doc, root, inner } = c.build();
+    for (const includeRoot of [true, false]) {
+      const opts = { includeRoot };
+      const got = encodeVq1Snapshot(root, opts);
+      const ref = encodeReference(root, opts);
+      assert.equal(got.supported, true, `${c.name} supported`);
+      assert.ok(
+        Buffer.compare(Buffer.from(got.bytes), Buffer.from(ref.bytes)) === 0,
+        `${c.name} includeRoot=${includeRoot}: VQ1 bytes must match reference encoder byte-for-byte`,
+      );
+      assertSameNodes(got.nodes, ref.nodes, `${c.name} nodes`);
+      assert.deepEqual(got.walkRoots, ref.walkRoots, `${c.name} walkRoots`);
+      assert.ok(got.rootIndex === ref.rootIndex, `${c.name} rootIndex`);
+      const innerRow = got.indexByNode.get(inner);
+      assert.ok(innerRow !== undefined, `${c.name} inner present in snapshot`);
+      assert.equal(
+        Boolean(flagBAt(got.bytes, innerRow) & DEFAULT_NATURAL),
+        Boolean(flagBAt(ref.bytes, innerRow) & DEFAULT_NATURAL),
+        `${c.name} includeRoot=${includeRoot} inner defaultNatural flag`,
+      );
+    }
+    assert.equal(matchesElement(inner, ':default'), refIsDefault(inner), `${c.name} :default matches JS oracle`);
+    assert.ok(doc);
+  }
+
+  function refIsDefault(el) {
+    // Re-derive expected via the reference encoder bytes for the subtree root.
+    const r = encodeReference(el, { includeRoot: true });
+    const row = r.indexByNode.get(el);
+    return Boolean(flagBAt(r.bytes, row) & DEFAULT_NATURAL);
+  }
+
+  // Specific expected verdicts for the two P1 minimal cases (JS oracle parity).
+  {
+    const { root, inner } = cases[0].build();
+    assert.equal(matchesElement(inner, ':default'), false, 'inner button inside detached button is not :default');
+    assert.equal(matchesElement(root, ':default'), true, 'outer detached submit button itself is :default');
+    assert.equal(queryAll(root, ':default', false).length, 0, 'queryAll(root, :default) excludes inner under detached submit root');
+  }
+  {
+    const { root, inner } = cases[1].build();
+    assert.equal(matchesElement(inner, ':default'), false, 'inner button inside detached input[submit] is not :default');
+    assert.equal(queryAll(root, ':default', false).length, 0);
+  }
+  {
+    const { root, inner } = cases[2].build();
+    assert.equal(matchesElement(inner, ':default'), true, 'first submit inside detached form is :default');
+    assert.equal(matchesElement(root, ':default'), false, 'non-submit form root itself is not :default');
+  }
+
+  // Mounted into document: normal form default-button semantics unchanged.
+  {
+    const doc = createVirtualDocument();
+    const form = doc.createElement('form');
+    const b1 = makeButton(doc, 'button');
+    const b2 = makeButton(doc);
+    const b3 = makeButton(doc);
+    form.appendChild(b1);
+    form.appendChild(b2);
+    form.appendChild(b3);
+    doc.body.appendChild(form);
+    const got = encodeVq1Snapshot(doc, { includeRoot: true });
+    const ref = encodeReference(doc, { includeRoot: true });
+    assert.ok(Buffer.compare(Buffer.from(got.bytes), Buffer.from(ref.bytes)) === 0, 'mounted form VQ1 bytes match reference');
+    for (const b of [b1, b2, b3]) {
+      assert.equal(
+        flagBAt(got.bytes, got.indexByNode.get(b)),
+        flagBAt(ref.bytes, ref.indexByNode.get(b)),
+        'mounted flagsB word matches reference encoder',
+      );
+    }
+    assert.equal(Boolean(flagBAt(got.bytes, got.indexByNode.get(b2)) & DEFAULT_NATURAL), true, 'first submit is default');
+    assert.equal(Boolean(flagBAt(got.bytes, got.indexByNode.get(b3)) & DEFAULT_NATURAL), false, 'second submit is not default');
+    assert.equal(matchesElement(b2, ':default'), true);
+    assert.equal(matchesElement(b3, ':default'), false);
+  }
+});

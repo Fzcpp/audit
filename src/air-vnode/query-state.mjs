@@ -578,6 +578,15 @@ function memoFormSubmits(root, memo) {
   let list = memo.formSubmits.get(root);
   if (list !== undefined) return list;
   list = [];
+  if (root && root.nodeType === 1 && isSubmitControl(root)) {
+    let anc = root.parentNode;
+    let nearestForm = null;
+    while (anc) {
+      if (anc.nodeType === 1 && anc._tagLower === 'form') { nearestForm = anc; break; }
+      anc = anc.parentNode;
+    }
+    list.push(root, nearestForm);
+  }
   const stack = [];
   const pushKids = (node) => {
     const kids = node.childNodes;
