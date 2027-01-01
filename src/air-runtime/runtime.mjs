@@ -284,6 +284,8 @@ import {
   STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_V2_ENUM,
   STYLE_V2_KIND,
+  STYLE_V2_REV1_DISPLAY_OVERRIDE,
+  STYLE_V2_REV1_WORD,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
 } from '../air-contracts/style-record-v2.mjs';
@@ -2219,6 +2221,39 @@ export function createAirRuntime(deps) {
   // check (a display:none element stops its subtree), pseudo visits are sampled
   // before their own display check (::before ahead of children, ::after behind),
   // and text nodes are never sampled.
+  // HSCV: display:none subtree pruning is the only thing collectHostSampledVisits
+  // reads from normalizeStyle(style, ...). A v2 row (or plain host style) that is
+  // provably not `display:none` skips the full normalizer; only a `none` hint
+  // falls back to normalizeStyle so malformed rows keep failing closed to
+  // "not none" exactly as before.
+  function hostSampledStyleIsDisplayNone(style, row, tablesV2, sideTables) {
+    try {
+      if (style instanceof Uint32Array && style.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
+        const displayWord = style[STYLE_V2_WORD.DISPLAY] >>> 0;
+        const overrideWord = style[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0;
+        if (displayWord !== STYLE_V2_ENUM.display.none
+          && overrideWord !== STYLE_V2_REV1_DISPLAY_OVERRIDE.none) {
+          return false;
+        }
+      } else if (style !== null && typeof style === 'object'
+        && !(style instanceof ArrayBuffer) && !ArrayBuffer.isView(style)
+        && !(style.f32 && style.u32 && typeof style.f32.length === 'number')) {
+        const display = style.display;
+        if (typeof display === 'number') {
+          if (!(Number.isFinite(display) && display === DISPLAY.NONE)) return false;
+        } else if (typeof display === 'string') {
+          if (display.trim().toLowerCase() !== 'none') return false;
+        } else {
+          return false;
+        }
+      }
+      const normalized = normalizeStyle(style, sideTables, null, { words: row, tables: tablesV2 });
+      return Boolean(normalized && normalized.display === DISPLAY.NONE);
+    } catch (_hostSampledDisplayError) {
+      return false;
+    }
+  }
+
   function collectHostSampledVisits(tablesV2, sideTables) {
     const visits = [];
     if (!root || typeof root !== 'object') return visits;
@@ -2251,7 +2286,10 @@ export function createAirRuntime(deps) {
         if (produced === null || produced === undefined) return null;
         const collected = [];
         normalizeHostPseudoDescriptors(produced, node, null, collected);
-        const own = collected.filter((entry) => entry.originNode === node);
+        const own = [];
+        for (let i = 0; i < collected.length; i += 1) {
+          if (collected[i].originNode === node) own.push(collected[i]);
+        }
         return own.length > 0 ? own : null;
       }
       if (pseudoByOrigin !== null) {
@@ -2278,18 +2316,12 @@ export function createAirRuntime(deps) {
       if (hasRow) {
         const style = styleOf(node);
         visits.push({ node, pseudo: null, styleRecordV2: row, tables: tablesV2, style });
-        let displayNone = false;
-        try {
-          const normalized = normalizeStyle(style, sideTables, null, { words: row, tables: tablesV2 });
-          displayNone = Boolean(normalized && normalized.display === DISPLAY.NONE);
-        } catch (_hostSampledDisplayError) {
-          displayNone = false;
-        }
-        if (displayNone) return;
+        if (hostSampledStyleIsDisplayNone(style, row, tablesV2, sideTables)) return;
       }
       const entries = pseudoEntriesFor(node);
       if (entries !== null) {
-        for (const entry of entries) {
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i];
           if (entry.pseudo !== '::before') continue;
           const pseudoRow = pseudoRowFor(node, entry);
           if (pseudoRow !== null) {
@@ -2302,7 +2334,8 @@ export function createAirRuntime(deps) {
         for (let i = 0; i < children.length; i += 1) visitNode(children[i]);
       }
       if (entries !== null) {
-        for (const entry of entries) {
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i];
           if (entry.pseudo !== '::after') continue;
           const pseudoRow = pseudoRowFor(node, entry);
           if (pseudoRow !== null) {
