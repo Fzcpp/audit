@@ -416,6 +416,7 @@ const NODE_DISPLAY_NONE = 1 << 1;
 const NODE_FIXED = 1 << 2;
 const NODE_ABSOLUTE = 1 << 3;
 const NODE_STICKY = 1 << 4;
+const NODE_BUTTON_TAG = 1 << 7;
 const NODE_TRANSFORM_CB = 1 << 8;
 const NODE_REPLACED_INTRINSIC = 1 << 9;
 const NODE_HAS_ORDER = 1 << 10;
@@ -6742,6 +6743,7 @@ export function createRustLayout(options = {}) {
       if (info.fixed) flags |= NODE_FIXED;
       if (info.absolute) flags |= NODE_ABSOLUTE;
       if (info.sticky) flags |= NODE_STICKY;
+      if (!isTextRows[row] && nodeTagLowerOf(nodes[row]) === 'button') flags |= NODE_BUTTON_TAG;
       if (info.transformCb) flags |= NODE_TRANSFORM_CB;
       if (info.hasOrder) flags |= NODE_HAS_ORDER;
       if (!isTextRows[row] && !hidden[row]) {
