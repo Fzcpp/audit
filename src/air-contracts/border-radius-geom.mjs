@@ -30,6 +30,13 @@
 
 const LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%|em|rem)?$/;
 
+const TRBL_INDEX = Object.freeze([
+  Object.freeze([0, 0, 0, 0]),
+  Object.freeze([0, 1, 0, 1]),
+  Object.freeze([0, 1, 2, 1]),
+  Object.freeze([0, 1, 2, 3]),
+]);
+
 function finiteOrNull(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
@@ -76,21 +83,16 @@ export function resolveRadiusLength(token, base, options) {
     const b = finiteOrNull(base);
     return b === null || b < 0 ? null : (value * b) / 100;
   }
-  const opts = options && typeof options === 'object' ? options : {};
-  const fontSize = positiveFontSize(opts.fontSize, 16);
-  const rootFontSize = positiveFontSize(opts.rootFontSize, fontSize);
+  const opts = options && typeof options === 'object' ? options : null;
+  const fontSize = positiveFontSize(opts ? opts.fontSize : undefined, 16);
+  const rootFontSize = positiveFontSize(opts ? opts.rootFontSize : undefined, fontSize);
   return value * (unit === 'rem' ? rootFontSize : fontSize);
 }
 
-function expandTrbl(tokens) {
-  if (tokens.length === 1) return [tokens[0], tokens[0], tokens[0], tokens[0]];
-  if (tokens.length === 2) return [tokens[0], tokens[1], tokens[0], tokens[1]];
-  if (tokens.length === 3) return [tokens[0], tokens[1], tokens[2], tokens[1]];
-  return tokens.slice(0, 4);
-}
-
 function splitTokenList(text) {
-  return text.trim().split(/\s+/).filter(Boolean);
+  const trimmed = text.trim();
+  if (trimmed === '') return [];
+  return trimmed.split(/\s+/);
 }
 
 /**
@@ -132,12 +134,18 @@ export function expandBorderRadiusValues(input, options) {
   if (typeof input === 'string') {
     const text = input.trim();
     if (text === '') return null;
-    const slashParts = text.split('/');
-    if (slashParts.length > 2) return null;
-    hTokens = splitTokenList(slashParts[0]);
-    if (hTokens.length < 1 || hTokens.length > 4) return null;
-    vTokens = slashParts.length === 2 ? splitTokenList(slashParts[1]) : hTokens;
-    if (vTokens.length < 1 || vTokens.length > 4) return null;
+    const slash = text.indexOf('/');
+    if (slash < 0) {
+      hTokens = splitTokenList(text);
+      if (hTokens.length < 1 || hTokens.length > 4) return null;
+      vTokens = hTokens;
+    } else {
+      if (text.indexOf('/', slash + 1) >= 0) return null;
+      hTokens = splitTokenList(text.slice(0, slash));
+      if (hTokens.length < 1 || hTokens.length > 4) return null;
+      vTokens = splitTokenList(text.slice(slash + 1));
+      if (vTokens.length < 1 || vTokens.length > 4) return null;
+    }
   } else if (Array.isArray(input)) {
     const slashAt = input.indexOf('/');
     if (slashAt >= 0) {
@@ -158,14 +166,14 @@ export function expandBorderRadiusValues(input, options) {
     return null;
   }
 
-  const hx = expandTrbl(hTokens);
-  const vy = expandTrbl(vTokens);
-  const out = [];
+  const hIdx = TRBL_INDEX[hTokens.length - 1];
+  const vIdx = TRBL_INDEX[vTokens.length - 1];
+  const out = new Array(4);
   for (let i = 0; i < 4; i += 1) {
-    const rx = resolveRadiusLength(hx[i], width, opts);
-    const ry = resolveRadiusLength(vy[i], height, opts);
+    const rx = resolveRadiusLength(hTokens[hIdx[i]], width, opts);
+    const ry = resolveRadiusLength(vTokens[vIdx[i]], height, opts);
     if (rx === null || ry === null) return null;
-    out.push([rx, ry]);
+    out[i] = [rx, ry];
   }
   return out;
 }
@@ -189,7 +197,13 @@ export function cornerRadiusPair(value, width, height, options) {
     return Number.isFinite(value) && value > 0 ? [value, value] : [0, 0];
   }
   if (typeof value !== 'string') return [0, 0];
-  const tokens = value.trim().split(/[\s/]+/).filter(Boolean);
+  const trimmed = value.trim();
+  if (trimmed === '') return [0, 0];
+  if (!/[\s/]/.test(trimmed)) {
+    const rx = resolveRadiusLength(trimmed, width, options);
+    return rx === null ? [0, 0] : [rx, rx];
+  }
+  const tokens = trimmed.split(/[\s/]+/).filter(Boolean);
   if (tokens.length === 0) return [0, 0];
   const rx = resolveRadiusLength(tokens[0], width, options);
   if (rx === null) return [0, 0];
@@ -198,12 +212,13 @@ export function cornerRadiusPair(value, width, height, options) {
   return [rx, ry === null ? rx : ry];
 }
 
-function clampCornerPair(pair) {
-  if (!pair || typeof pair.length !== 'number' || pair.length < 2) return null;
-  const rx = finiteOrNull(pair[0]);
-  const ry = finiteOrNull(pair[1]);
-  if (rx === null || ry === null) return null;
-  return [rx > 0 ? rx : 0, ry > 0 ? ry : 0];
+function hasPairShape(pair) {
+  return !!pair && typeof pair.length === 'number' && pair.length >= 2;
+}
+
+function clampedComponent(value) {
+  const n = finiteOrNull(value);
+  return n === null ? NaN : n > 0 ? n : 0;
 }
 
 /**
@@ -223,20 +238,34 @@ export function overlapScaleFactor(radii, width, height) {
   const w = finiteOrNull(width);
   const h = finiteOrNull(height);
   if (w === null || h === null || w < 0 || h < 0) return null;
-  const c = radii.map(clampCornerPair);
-  if (c.some((p) => p === null)) return null;
+  const tl = radii[0];
+  const tr = radii[1];
+  const br = radii[2];
+  const bl = radii[3];
+  if (!hasPairShape(tl) || !hasPairShape(tr) || !hasPairShape(br) || !hasPairShape(bl)) return null;
+  const topX = clampedComponent(tl[0]) + clampedComponent(tr[0]);
+  const bottomX = clampedComponent(bl[0]) + clampedComponent(br[0]);
+  const leftY = clampedComponent(tl[1]) + clampedComponent(bl[1]);
+  const rightY = clampedComponent(tr[1]) + clampedComponent(br[1]);
+  if (Number.isNaN(topX) || Number.isNaN(bottomX) || Number.isNaN(leftY) || Number.isNaN(rightY)) {
+    return null;
+  }
   let f = 1;
-  const sums = [
-    [w, c[0][0] + c[1][0]],
-    [w, c[3][0] + c[2][0]],
-    [h, c[0][1] + c[3][1]],
-    [h, c[1][1] + c[2][1]],
-  ];
-  for (const [edge, sum] of sums) {
-    if (sum > 0) {
-      const ratio = edge / sum;
-      if (ratio < f) f = ratio;
-    }
+  if (topX > 0) {
+    const ratio = w / topX;
+    if (ratio < f) f = ratio;
+  }
+  if (bottomX > 0) {
+    const ratio = w / bottomX;
+    if (ratio < f) f = ratio;
+  }
+  if (leftY > 0) {
+    const ratio = h / leftY;
+    if (ratio < f) f = ratio;
+  }
+  if (rightY > 0) {
+    const ratio = h / rightY;
+    if (ratio < f) f = ratio;
   }
   return f;
 }
@@ -257,19 +286,12 @@ export function overlapScaleFactor(radii, width, height) {
 export function scaleCornerRadiiForOverlap(radii, width, height) {
   const f = overlapScaleFactor(radii, width, height);
   if (f === null) return null;
-  const out = [];
-  for (const pair of radii) {
-    const [rx, ry] = clampCornerPair(pair);
-    out.push([rx * f, ry * f]);
+  const out = new Array(4);
+  for (let i = 0; i < 4; i += 1) {
+    const pair = radii[i];
+    out[i] = [clampedComponent(pair[0]) * f, clampedComponent(pair[1]) * f];
   }
   return out;
-}
-
-function sanitizedRadius(pair) {
-  if (!pair || typeof pair.length !== 'number' || pair.length < 2) return [0, 0];
-  const rx = finiteOrNull(pair[0]);
-  const ry = finiteOrNull(pair[1]);
-  return [rx !== null && rx > 0 ? rx : 0, ry !== null && ry > 0 ? ry : 0];
 }
 
 /**
@@ -323,21 +345,21 @@ export function pointInRoundedRect(px, py, rect, radii, options) {
 
   // Corner squares anchored at edge point (ex, ey) with ellipse center
   // offset inward by (rx, ry): TL (x, y), TR (x1, y), BR (x1, y1), BL (x, y1).
-  const corners = [
-    { r: sanitizedRadius(radii[0]), ex: x, ey: y, right: false, bottom: false },
-    { r: sanitizedRadius(radii[1]), ex: x1, ey: y, right: true, bottom: false },
-    { r: sanitizedRadius(radii[2]), ex: x1, ey: y1, right: true, bottom: true },
-    { r: sanitizedRadius(radii[3]), ex: x, ey: y1, right: false, bottom: true },
-  ];
-  for (const corner of corners) {
-    const rx = corner.r[0];
-    const ry = corner.r[1];
-    if (!(rx > 0) || !(ry > 0)) continue;
-    const inX = corner.right ? px > corner.ex - rx : px < corner.ex + rx;
-    const inY = corner.bottom ? py > corner.ey - ry : py < corner.ey + ry;
+  for (let i = 0; i < 4; i += 1) {
+    const pair = radii[i];
+    if (!hasPairShape(pair)) continue;
+    const rx = finiteOrNull(pair[0]);
+    const ry = finiteOrNull(pair[1]);
+    if (rx === null || ry === null || !(rx > 0) || !(ry > 0)) continue;
+    const right = i === 1 || i === 2;
+    const bottom = i === 2 || i === 3;
+    const ex = right ? x1 : x;
+    const ey = bottom ? y1 : y;
+    const inX = right ? px > ex - rx : px < ex + rx;
+    const inY = bottom ? py > ey - ry : py < ey + ry;
     if (!inX || !inY) continue;
-    const dx = (px - (corner.right ? corner.ex - rx : corner.ex + rx)) / rx;
-    const dy = (py - (corner.bottom ? corner.ey - ry : corner.ey + ry)) / ry;
+    const dx = (px - (right ? ex - rx : ex + rx)) / rx;
+    const dy = (py - (bottom ? ey - ry : ey + ry)) / ry;
     return dx * dx + dy * dy <= 1;
   }
   return true;
