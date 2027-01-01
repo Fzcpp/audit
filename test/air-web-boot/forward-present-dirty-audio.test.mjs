@@ -1,7 +1,7 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
+import { AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/errors.mjs';
 import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';

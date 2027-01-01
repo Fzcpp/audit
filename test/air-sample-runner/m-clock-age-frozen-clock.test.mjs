@@ -27,7 +27,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+import { createAirGameBoot } from '../../src/air-web-boot/boot.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import {
   createFakeEnv,

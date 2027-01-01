@@ -36,7 +36,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+import { createAirGameBoot } from '../../src/air-web-boot/boot.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';

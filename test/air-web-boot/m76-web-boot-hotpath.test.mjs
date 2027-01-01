@@ -7,10 +7,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  createAirGameBoot,
-  AIR_WEB_BOOT_ERROR as CODES,
-} from '../../src/air-web-boot/index.mjs';
+import { createAirGameBoot } from '../../src/air-web-boot/boot.mjs';
+import { AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/errors.mjs';
 import { bakeCssTextsToPrecompiled } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   createFakeEnv,

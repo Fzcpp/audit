@@ -18,7 +18,8 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { createAirGameBoot, resolveCoreWasmUrl } from '../../src/air-web-boot/index.mjs';
+import { createAirGameBoot } from '../../src/air-web-boot/boot.mjs';
+import { resolveCoreWasmUrl } from '../../src/air-web-boot/resources.mjs';
 import { AIR_WEB_BOOT_ERROR as CODES, isAirWebBootError } from '../../src/air-web-boot/errors.mjs';
 import {
   CORE_ABI_VERSION_V5,

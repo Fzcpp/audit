@@ -16,7 +16,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createDocumentImageLoader, DEFAULT_MEDIA_GATE_TIMEOUT_MS } from '../../src/air-web-boot/index.mjs';
+import { createDocumentImageLoader } from '../../src/air-web-boot/images.mjs';
+import { DEFAULT_MEDIA_GATE_TIMEOUT_MS } from '../../src/air-web-boot/boot.mjs';
 import {
   createFakeEnv,
   createFakeHost,

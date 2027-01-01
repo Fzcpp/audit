@@ -8,11 +8,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
+import { createAirGameBoot } from '../../src/air-web-boot/boot.mjs';
 import {
-  createAirGameBoot,
   resolveCoreWasmUrl,
   resolveCoreWasmUrlCandidates,
-} from '../../src/air-web-boot/index.mjs';
+} from '../../src/air-web-boot/resources.mjs';
 import { AIR_WEB_BOOT_ERROR as CODES, isAirWebBootError } from '../../src/air-web-boot/errors.mjs';
 import { loadCoreWasmAsync } from '../../src/air-kernel-core/core-loader.mjs';
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';

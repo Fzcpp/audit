@@ -27,7 +27,7 @@ import {
   createAirGameBoot,
   resolveLayoutKernelUrl,
   resolveLayoutKernelUrlCandidates,
-} from '../../src/air-web-boot/index.mjs';
+} from '../../src/air-web-boot/boot.mjs';
 import { AIR_WEB_BOOT_ERROR as CODES, isAirWebBootError } from '../../src/air-web-boot/errors.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
