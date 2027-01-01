@@ -275,7 +275,7 @@ test('M564 source hygiene: exports keys unchanged, 4 JS parser imports removed, 
     assert.equal(importers.length, 1, `${leafSym} imported from exactly one module`);
   }
 
-  // M164 cutover: render-plan-style.mjs imports only the exact allowlisted
+  // M164: render-plan-style.mjs imports only the exact allowlisted
   // leaf modules; every value parser and resolveLength route through the bound
   // value core adapter (`requireValueCoreAdapter(...)`).
   const allowedStyleSpecifiers = new Set([
