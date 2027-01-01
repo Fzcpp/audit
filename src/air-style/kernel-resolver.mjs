@@ -1257,21 +1257,39 @@ function reconstructComputedBox(row, sideTables) {
   };
 }
 
-function flexFieldsFromRow(row) {
-  const out = {};
+function flexAlignSelfFromRow(row) {
   const alignSelfCode = row[STYLE_V2_WORD.ALIGN_SELF] >>> 0;
   if (alignSelfCode !== 0 && alignSelfCode !== STYLE_V2_ENUM.alignment.auto) {
     const keyword = ALIGNMENT_KEYWORD_BY_CODE[alignSelfCode];
-    if (keyword !== undefined) out.alignSelf = keyword;
+    if (keyword !== undefined) return keyword;
   }
+  return undefined;
+}
+
+function flexAlignContentFromRow(row) {
   const alignContentCode = row[STYLE_V2_WORD.ALIGN_CONTENT] >>> 0;
   if (alignContentCode !== 0) {
     const keyword = ALIGNMENT_KEYWORD_BY_CODE[alignContentCode];
-    if (keyword !== undefined) out.alignContent = keyword;
+    if (keyword !== undefined) return keyword;
   }
+  return undefined;
+}
+
+function flexOrderFromRow(row) {
   if ((row[STYLE_V2_WORD.ORDER_KIND] >>> 0) === STYLE_V2_KIND.order.integer) {
-    out.order = row[STYLE_V2_WORD.ORDER_VALUE] | 0;
+    return row[STYLE_V2_WORD.ORDER_VALUE] | 0;
   }
+  return undefined;
+}
+
+function flexFieldsFromRow(row) {
+  const out = {};
+  const alignSelf = flexAlignSelfFromRow(row);
+  if (alignSelf !== undefined) out.alignSelf = alignSelf;
+  const alignContent = flexAlignContentFromRow(row);
+  if (alignContent !== undefined) out.alignContent = alignContent;
+  const order = flexOrderFromRow(row);
+  if (order !== undefined) out.order = order;
   return out;
 }
 
@@ -2119,15 +2137,29 @@ function buildFacade(options, binding) {
     return { status: 'ok', snap, index: info.index };
   }
 
+  const ROOT_WALK_FAST_DEPTH = 256;
+
   function rootForNode(node) {
     if (!isObjectLike(node)) return state.lastRoot;
+    const lastRoot = state.lastRoot;
     let cur = node;
     let top = node;
+    // Common acyclic DOM parent chain: walk parent links without allocating a
+    // seen Set; the seen-set walk below stays for deep or cyclic chains.
+    for (let depth = 0; depth < ROOT_WALK_FAST_DEPTH; depth += 1) {
+      top = cur;
+      if (lastRoot !== null && cur === lastRoot) return lastRoot;
+      const parent = cur.parentNode;
+      if (!parent || typeof parent !== 'object') return top;
+      cur = parent;
+    }
     const seen = new Set();
+    cur = node;
+    top = node;
     for (let guard = 0; guard < 100000 && cur && typeof cur === 'object' && !seen.has(cur); guard += 1) {
       seen.add(cur);
       top = cur;
-      if (state.lastRoot !== null && cur === state.lastRoot) return state.lastRoot;
+      if (lastRoot !== null && cur === lastRoot) return lastRoot;
       const parent = cur.parentNode;
       if (!parent || typeof parent !== 'object') break;
       cur = parent;
@@ -3118,25 +3150,26 @@ function buildFacade(options, binding) {
       const row = rowForNodeOrPseudo(node, pseudoOrOptions);
       if (!row) return undefined;
       const fields = flexFieldsFromRow(row);
-      return Object.keys(fields).length > 0 ? fields : undefined;
+      if (fields.alignSelf === undefined && fields.alignContent === undefined && fields.order === undefined) return undefined;
+      return fields;
     },
 
     getAlignSelf(node, pseudoOrOptions) {
       const row = rowForNodeOrPseudo(node, pseudoOrOptions);
       if (!row) return undefined;
-      return flexFieldsFromRow(row).alignSelf;
+      return flexAlignSelfFromRow(row);
     },
 
     getAlignContent(node, pseudoOrOptions) {
       const row = rowForNodeOrPseudo(node, pseudoOrOptions);
       if (!row) return undefined;
-      return flexFieldsFromRow(row).alignContent;
+      return flexAlignContentFromRow(row);
     },
 
     getFlexOrder(node, pseudoOrOptions) {
       const row = rowForNodeOrPseudo(node, pseudoOrOptions);
       if (!row) return undefined;
-      return flexFieldsFromRow(row).order;
+      return flexOrderFromRow(row);
     },
 
     getAspectRatio(node, pseudoOrOptions) {
@@ -3180,7 +3213,7 @@ function buildFacade(options, binding) {
         const overflowWrap = OVERFLOW_WRAP_BY_CODE[extras.overflowWrap >>> 0];
         if (overflowWrap !== undefined) out.overflowWrap = overflowWrap;
       }
-      return Object.keys(out).length > 0 ? out : undefined;
+      return out;
     },
 
     getComputedBox(node, pseudoElement) {
@@ -3462,7 +3495,14 @@ export function createStyleKernelResolverView(facade, options = {}) {
         enumerable: true,
         configurable: false,
         writable: false,
-        value: (...args) => fn.apply(facade, args),
+        value: function forward(a, b, c) {
+          const argc = arguments.length;
+          if (argc === 0) return fn.call(facade);
+          if (argc === 1) return fn.call(facade, a);
+          if (argc === 2) return fn.call(facade, a, b);
+          if (argc === 3) return fn.call(facade, a, b, c);
+          return fn.apply(facade, arguments);
+        },
       });
     } else {
       Object.defineProperty(view, key, {
