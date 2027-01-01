@@ -2364,9 +2364,40 @@ export function collectScriptEntries(doc) {
   return out;
 }
 
+const CANVAS_STRUCTURAL_DIRTY_MASK = 16 | 32 | 64; // DIRTY.CHILD_LIST | DIRTY.REMOVE | DIRTY.SUBTREE
+const mainCanvasCache = new WeakMap();
+const mainCanvasRevisionState = new WeakMap();
+
+function isCanvasElementNode(node) {
+  if (!node || node.nodeType !== 1 || tagLowerOf(node) !== 'canvas') return false;
+  const rawTag = node.tagName !== undefined && node.tagName !== null ? node.tagName : node.nodeName;
+  return String(rawTag || '').toUpperCase() === 'CANVAS';
+}
+
 /** All canvas elements in document order. */
 export function listCanvasElements(doc) {
-  if (!doc || typeof doc.querySelectorAll !== 'function') return [];
+  if (!doc || typeof doc !== 'object') return [];
+  const root = doc.documentElement || doc;
+  if (root && root.childNodes && typeof root.childNodes.length === 'number') {
+    try {
+      const out = [];
+      const stack = [root];
+      while (stack.length > 0) {
+        const node = stack.pop();
+        if (!node || typeof node !== 'object') continue;
+        if (isCanvasElementNode(node)) out.push(node);
+        if (node !== root && node.nodeType === 1 && tagLowerOf(node) === 'template') continue;
+        const kids = node.childNodes;
+        if (kids && typeof kids.length === 'number') {
+          for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+        }
+      }
+      return out;
+    } catch {
+      // Fall through to querySelectorAll below.
+    }
+  }
+  if (typeof doc.querySelectorAll !== 'function') return [];
   try {
     return Array.from(doc.querySelectorAll('canvas') || []);
   } catch {
@@ -2375,15 +2406,85 @@ export function listCanvasElements(doc) {
 }
 
 export function isNodeConnected(node, doc) {
-  if (!node || !doc) return false;
-  let cur = node;
-  let guard = 0;
-  while (cur && guard < 10000) {
-    if (cur === doc) return true;
-    cur = cur.parentNode;
-    guard += 1;
+  if (!node || typeof node !== 'object' || !doc) return false;
+  try {
+    let cur = node;
+    let guard = 0;
+    while (cur && guard < 10000) {
+      if (cur === doc) return true;
+      cur = cur.parentNode;
+      guard += 1;
+    }
+  } catch {
+    // Fall through to standard isConnected inspection.
   }
-  return false;
+  let connectedFlag = false;
+  try { connectedFlag = node.isConnected === true; } catch { connectedFlag = false; }
+  if (!connectedFlag) return false;
+  let owner = null;
+  try { owner = node.ownerDocument; } catch { owner = null; }
+  if (owner !== null && owner !== undefined) return owner === doc;
+  try {
+    let root = node;
+    let guard = 0;
+    while (root.parentNode && guard < 10000) {
+      root = root.parentNode;
+      guard += 1;
+    }
+    if (root !== node) {
+      if (root === doc) return true;
+      if (root.nodeType === 9) return false;
+      if (root.host && typeof root.host === 'object') return isNodeConnected(root.host, doc);
+    }
+  } catch {
+    // Ignore malformed parent chains and defer to isConnected.
+  }
+  return true;
+}
+
+function mainCanvasStructuralRevision(doc) {
+  let state = mainCanvasRevisionState.get(doc);
+  if (state) return state.rev;
+  state = { rev: 0 };
+  if (typeof doc._recordDirty === 'function') {
+    const original = doc._recordDirty;
+    try {
+      Object.defineProperty(doc, '_recordDirty', {
+        configurable: true,
+        writable: true,
+        enumerable: false,
+        value(node, mask) {
+          const m = typeof mask === 'number' ? mask : 0;
+          if ((m & CANVAS_STRUCTURAL_DIRTY_MASK) !== 0) state.rev += 1;
+          return original.call(this, node, mask);
+        },
+      });
+      mainCanvasRevisionState.set(doc, state);
+      return state.rev;
+    } catch {
+      // Try onDirtyBatch below when defineProperty is rejected.
+    }
+  }
+  if (typeof doc.onDirtyBatch === 'function') {
+    try {
+      doc.onDirtyBatch((records) => {
+        if (!Array.isArray(records)) return;
+        for (let i = 0; i < records.length; i += 1) {
+          const r = records[i];
+          const m = r && typeof r.mask === 'number' ? r.mask : 0;
+          if ((m & CANVAS_STRUCTURAL_DIRTY_MASK) !== 0) {
+            state.rev += 1;
+            break;
+          }
+        }
+      });
+      mainCanvasRevisionState.set(doc, state);
+      return state.rev;
+    } catch {
+      // Untrackable document: do not cache across calls.
+    }
+  }
+  return -1;
 }
 
 /**
@@ -2410,6 +2511,24 @@ export function findMainCanvas(doc, options = {}) {
       if (found && tagLowerOf(found) === 'canvas') return found;
     } catch {
       // Ignore invalid selectors and fall through to the first canvas.
+    }
+  }
+  const hasCustomFallbackOptions =
+    (typeof options.findMainCanvas === 'function')
+    || (typeof options.canvasId === 'string' && options.canvasId.length > 0)
+    || (typeof options.canvasSelector === 'string' && options.canvasSelector.length > 0);
+  if (!hasCustomFallbackOptions && (typeof doc === 'object' || typeof doc === 'function')) {
+    const rev = mainCanvasStructuralRevision(doc);
+    if (rev >= 0) {
+      const cached = mainCanvasCache.get(doc);
+      if (cached && cached.rev === rev) {
+        if (cached.canvas === null) return null;
+        if (isCanvasElementNode(cached.canvas) && isNodeConnected(cached.canvas, doc)) return cached.canvas;
+      }
+      const list = listCanvasElements(doc);
+      const canvas = list.length > 0 ? list[0] : null;
+      mainCanvasCache.set(doc, { canvas, rev: mainCanvasStructuralRevision(doc) });
+      return canvas;
     }
   }
   const list = listCanvasElements(doc);
