@@ -1335,6 +1335,10 @@ export class WebGL2InstancedRenderer {
     // _bindInstanceAttribOffsets calls in that unbroken operation dedup through
     // the bind cache; direct/external calls (depth 0) re-invalidate first.
     this._drawBindScopeDepth = 0;
+    // M562: per-drawPlan uniform write cache (location -> last value). Cleared
+    // at every drawPlan entry/exit so values written by external code (Three,
+    // boot hooks) between calls are never assumed to still hold.
+    this._uniformWriteCache = new Map();
     this._instanceUploadStats = {
       uploads: 0,
       bufferSubDataCalls: 0,
@@ -1516,6 +1520,7 @@ export class WebGL2InstancedRenderer {
     this._invalidateBufferBindingCache();
     if (this._gradTableCheckedThisFrame) this._gradTableCheckedThisFrame.clear();
     if (this._clipTableCheckedThisFrame) this._clipTableCheckedThisFrame.clear();
+    this._uniformWriteCache.clear();
   }
 
   _startFrame() {
@@ -1632,6 +1637,8 @@ export class WebGL2InstancedRenderer {
     // M1447: the raw gl.bindBuffer calls below bypass the shared bind cache,
     // so clear it first; the next AIR bind re-issues a real GL call.
     this._invalidateBufferBindingCache();
+    // M562: external state restore ends renderer ownership of uniform values.
+    this._uniformWriteCache.clear();
     // M1221: the BLEND cap restore lives in the finally below so a throwing
     // setter anywhere in this restore cannot skip it and strand AIR's
     // _applyRenderState BLEND enable on the shared context.
@@ -2026,13 +2033,47 @@ export class WebGL2InstancedRenderer {
   _applyForeignProgramUniforms(program) {
     const locs = this._foreignUniformLocations(program);
     if (!locs) return;
+    this._setUniform2f(locs.viewport, this.width, this.height);
+    this._setUniform1f(locs.dpr, this.dpr);
+    this._setUniform1i(locs.texture, TEXTURE_UNIT_MAIN);
+    this._setUniform1i(locs.gradTable, TEXTURE_UNIT_GRAD);
+    this._setUniform1i(locs.clipTable, TEXTURE_UNIT_CLIP);
+    this._setUniform2f(locs.clipScroll, this._clipScrollX, this._clipScrollY);
+  }
+
+  // M562: single-drawPlan uniform write cache. GL uniform values live per
+  // program object, so re-writing the same value within one unbroken drawPlan
+  // is redundant. The cache is cleared at every drawPlan entry/exit and every
+  // external-state restore, so it never outlives the renderer's ownership of
+  // the context.
+  _setUniform1i(loc, v0) {
+    if (loc === null || loc === undefined) return;
     const gl = this.gl;
-    if (locs.viewport != null && typeof gl.uniform2f === 'function') gl.uniform2f(locs.viewport, this.width, this.height);
-    if (locs.dpr != null && typeof gl.uniform1f === 'function') gl.uniform1f(locs.dpr, this.dpr);
-    if (locs.texture != null && typeof gl.uniform1i === 'function') gl.uniform1i(locs.texture, TEXTURE_UNIT_MAIN);
-    if (locs.gradTable != null && typeof gl.uniform1i === 'function') gl.uniform1i(locs.gradTable, TEXTURE_UNIT_GRAD);
-    if (locs.clipTable != null && typeof gl.uniform1i === 'function') gl.uniform1i(locs.clipTable, TEXTURE_UNIT_CLIP);
-    if (locs.clipScroll != null && typeof gl.uniform2f === 'function') gl.uniform2f(locs.clipScroll, this._clipScrollX, this._clipScrollY);
+    if (typeof gl.uniform1i !== 'function') return;
+    const prev = this._uniformWriteCache.get(loc);
+    if (prev && prev[0] === 1 && Object.is(prev[1], v0)) return;
+    gl.uniform1i(loc, v0);
+    this._uniformWriteCache.set(loc, [1, v0]);
+  }
+
+  _setUniform1f(loc, v0) {
+    if (loc === null || loc === undefined) return;
+    const gl = this.gl;
+    if (typeof gl.uniform1f !== 'function') return;
+    const prev = this._uniformWriteCache.get(loc);
+    if (prev && prev[0] === 2 && Object.is(prev[1], v0)) return;
+    gl.uniform1f(loc, v0);
+    this._uniformWriteCache.set(loc, [2, v0]);
+  }
+
+  _setUniform2f(loc, v0, v1) {
+    if (loc === null || loc === undefined) return;
+    const gl = this.gl;
+    if (typeof gl.uniform2f !== 'function') return;
+    const prev = this._uniformWriteCache.get(loc);
+    if (prev && prev[0] === 3 && Object.is(prev[1], v0) && Object.is(prev[2], v1)) return;
+    gl.uniform2f(loc, v0, v1);
+    this._uniformWriteCache.set(loc, [3, v0, v1]);
   }
 
   _useProgramTracked(program) {
@@ -2056,14 +2097,13 @@ export class WebGL2InstancedRenderer {
   }
 
   _applyProgramUniforms() {
-    const gl = this.gl;
     const u = this._uniforms;
-    if (u.viewport != null && typeof gl.uniform2f === 'function') gl.uniform2f(u.viewport, this.width, this.height);
-    if (u.dpr != null && typeof gl.uniform1f === 'function') gl.uniform1f(u.dpr, this.dpr);
-    if (u.texture != null && typeof gl.uniform1i === 'function') gl.uniform1i(u.texture, TEXTURE_UNIT_MAIN);
-    if (u.gradTable != null && typeof gl.uniform1i === 'function') gl.uniform1i(u.gradTable, TEXTURE_UNIT_GRAD);
-    if (u.clipTable != null && typeof gl.uniform1i === 'function') gl.uniform1i(u.clipTable, TEXTURE_UNIT_CLIP);
-    if (u.clipScroll != null && typeof gl.uniform2f === 'function') gl.uniform2f(u.clipScroll, this._clipScrollX, this._clipScrollY);
+    this._setUniform2f(u.viewport, this.width, this.height);
+    this._setUniform1f(u.dpr, this.dpr);
+    this._setUniform1i(u.texture, TEXTURE_UNIT_MAIN);
+    this._setUniform1i(u.gradTable, TEXTURE_UNIT_GRAD);
+    this._setUniform1i(u.clipTable, TEXTURE_UNIT_CLIP);
+    this._setUniform2f(u.clipScroll, this._clipScrollX, this._clipScrollY);
   }
 
   _bindMainTexture(texture) {
@@ -2801,16 +2841,19 @@ export class WebGL2InstancedRenderer {
       let prevProgram = null;
       let prevVao = null;
       let prevBuffer = null;
+      let queried = false;
       try {
         if (typeof gl.getParameter === 'function') {
           prevProgram = gl.getParameter(gl.CURRENT_PROGRAM);
           prevVao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
           prevBuffer = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+          queried = prevProgram !== undefined && prevVao !== undefined && prevBuffer !== undefined;
         }
       } catch {
         prevProgram = null;
         prevVao = null;
         prevBuffer = null;
+        queried = false;
       }
       try {
         gl.useProgram(program);
@@ -2833,16 +2876,26 @@ export class WebGL2InstancedRenderer {
         }
         gl.drawArrays(mode, 0, vertices.length / 2);
       } finally {
+        let restored = false;
         try {
           if (typeof gl.useProgram === 'function' && prevProgram !== undefined) gl.useProgram(prevProgram);
           if (typeof gl.bindVertexArray === 'function' && prevVao !== undefined) gl.bindVertexArray(prevVao);
           if (typeof gl.bindBuffer === 'function' && prevBuffer !== undefined) {
             gl.bindBuffer(gl.ARRAY_BUFFER, prevBuffer);
           }
+          restored = queried && typeof gl.ARRAY_BUFFER !== 'undefined';
         } catch { /* state restore is best-effort; the renderer re-applies its own state */ }
-        this._frameProgram = UNKNOWN;
-        this._vaoBoundThisFrame = false;
-        this._invalidateBufferBindingCache();
+        // M562: when the ambient program/VAO/buffer were queried and restored
+        // exactly, the renderer's frame caches still describe live GL state
+        // (the mask pass ran inside one drawPlan where those caches were just
+        // applied), so keep them instead of forcing the next batch to
+        // re-issue useProgram/bindVertexArray/bindBuffer. Any failed or
+        // unreadable restore still invalidates.
+        if (!restored) {
+          this._frameProgram = UNKNOWN;
+          this._vaoBoundThisFrame = false;
+          this._invalidateBufferBindingCache();
+        }
       }
     };
     const stack = createStencilClipStack(gl, { drawGeometry });
@@ -3103,9 +3156,6 @@ export class WebGL2InstancedRenderer {
             );
           }
         }
-        this._frameProgram = UNKNOWN;
-        this._vaoBoundThisFrame = false;
-        this._invalidateBufferBindingCache();
       }
       i = j;
     }
@@ -3263,7 +3313,8 @@ export class WebGL2InstancedRenderer {
   _applyBatchScissor(scissor) {
     const gl = this.gl;
     if (scissor && typeof scissor.length === 'number' && scissor.length >= 4 && gl.SCISSOR_TEST !== undefined) {
-      if (!this._scissorOn) {
+      const scissorWasOn = this._scissorOn;
+      if (!scissorWasOn) {
         gl.enable(gl.SCISSOR_TEST);
         this._scissorOn = true;
       }
@@ -3285,11 +3336,17 @@ export class WebGL2InstancedRenderer {
       }
       // M1478: record the effective scissor rect for draw reason attribution
       // (pure state tracking; no extra GL calls).
+      // M562: consecutive batches with an identical rect skip the redundant
+      // gl.scissor; `scissorWasOn` proves this renderer enabled SCISSOR_TEST
+      // and applied the cached rect inside the current unbroken draw loop.
+      const sameScissor = scissorWasOn
+        && this._scissorX === scissorX && this._scissorY === yGl
+        && this._scissorW === w && this._scissorH === h;
       this._scissorX = scissorX;
       this._scissorY = yGl;
       this._scissorW = w;
       this._scissorH = h;
-      gl.scissor(scissorX, yGl, w, h);
+      if (!sameScissor) gl.scissor(scissorX, yGl, w, h);
     } else if (this._scissorOn && gl.SCISSOR_TEST !== undefined) {
       gl.disable(gl.SCISSOR_TEST);
       this._scissorOn = false;
@@ -3421,6 +3478,7 @@ export class WebGL2InstancedRenderer {
     this._uniformsDirty = true;
     this._foreignDirty = true;
     this._scissorOn = false;
+    this._uniformWriteCache.clear();
     this._invalidateBufferBindingCache();
   }
 
@@ -3483,6 +3541,7 @@ export class WebGL2InstancedRenderer {
     // unknown ARRAY_BUFFER bind cache so the first bind in this drawPlan
     // always issues gl.bindBuffer(ARRAY_BUFFER, instanceBuffer).
     this._invalidateBufferBindingCache();
+    this._uniformWriteCache.clear();
     if (this._disposed) throw new Error('air-render: renderer already disposed');
     if (!this._inFrame) {
       this._startFrame();
