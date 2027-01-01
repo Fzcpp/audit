@@ -185,9 +185,9 @@ test('M775 resolvedClipPath/clipBox validators accept assembly output and reject
 // The base fixture is a calc() polygon. The kernel v2 row + clip side table
 // keep the calc token verbatim, so the canonical v2 record and its BoxExtras
 // projection strict-validate. getComputedBox() decodes the same row through
-// clipLengthToken, which has no SIDE_V2_UNIT.linear (8) mapping and emits
-// null — pinned as a failing TODO below (SR-LIN) instead of dropping the
-// calc input.
+// clipLengthToken, which maps SIDE_V2_UNIT.linear (8) back to exact '%' /
+// 'calc(...)' length tokens; the subtest below asserts the decoded point[1].y
+// value directly.
 test('M775 real kernel StyleRecord v2 calc clip-path validates in strict mode', () => {
   const css = 'polygon(0 0, 100% calc(100% - 14px), 0 100%)';
   const node = el('div', { className: 'clippy' });
@@ -220,9 +220,7 @@ test('M775 real kernel StyleRecord v2 calc clip-path validates in strict mode', 
   }
 });
 
-test('M775 kernel getComputedBox calc clip-path points decode to length tokens', {
-  todo: 'kernel-resolver clipLengthToken has no SIDE_V2_UNIT.linear (8) mapping, so getComputedBox().clipPath.points[1].y is null for calc clip lengths and computed-style serializes clip-path: none — tracked by SR-LIN',
-}, () => {
+test('M775 kernel getComputedBox calc clip-path points decode to length tokens', () => {
   const node = el('div', { className: 'clippy' });
   const h = createKernelTestHarness([{
     selector: '.clippy',
@@ -233,6 +231,19 @@ test('M775 kernel getComputedBox calc clip-path points decode to length tokens',
     assert.equal(res.nodeErrors.length, 0, 'kernel resolves calc polygon clip-path');
     const raw = h.getComputedBox(node);
     assert.ok(raw && raw.clipPath && raw.clipPath.type === 'polygon');
+    assert.equal(raw.clipPath.points.length, 3, 'calc polygon keeps all three points');
+    assert.deepEqual(
+      raw.clipPath.points[1],
+      {
+        x: { type: 'length', value: 100, unit: '%' },
+        y: { type: 'length', value: 0, unit: 'calc', expression: 'calc(100% - 14px)' },
+      },
+      'point[1] decodes to the exact percentage/calc length tokens from the clip row',
+    );
+    for (const [index, point] of raw.clipPath.points.entries()) {
+      assert.ok(point.x, `points[${index}].x must decode`);
+      assert.ok(point.y, `points[${index}].y must decode`);
+    }
     assert.deepEqual(
       validateBoxExtrasRecord({ clipPath: raw.clipPath }, { strict: true }),
       { ok: true, errors: [] },
