@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
-import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import {
   createValueCoreAdapter,
@@ -346,24 +347,50 @@ test('P2-1 invalid grid shorthands do not erase valid longhands or null the side
   }
 });
 
-test(
-  'P2-1 placement-only grid child keeps a grid side record (kernel gap: gridTracks row omitted without explicit template tracks)',
-  { todo: 'style kernel emits a gridTracks side-table row only for nodes with explicit template tracks; a placement-only grid child (.only { grid-column: 0 }) has getGridStyle === null although its v2 style row is valid' },
-  () => {
-    const harness = createKernelTestHarness([
-      { selector: '.only', declarations: { gridColumn: '0' } },
-    ]);
-    try {
-      const only = el('div', { className: 'only' });
-      harness.resolveTree(doc([only]), { viewport: VP });
-      assert.ok(harness.getStyleRecordV2(only) instanceof Uint32Array, 'v2 row exists for the placement-only child');
-      assert.ok(harness.getGridStyle(only), 'placement-only grid child keeps a grid side record');
-      assert.equal(harness.getGridStyle(only).columnStart, 'auto');
-    } finally {
-      harness.dispose();
-    }
-  },
-);
+test('P2-1 placement-only and invalid grid-column: 0 follow UST1 non-empty gridTracks row contract', () => {
+  const harness = createKernelTestHarness([
+    { selector: '.only', declarations: { gridColumn: '0' } },
+    { selector: '.placed', declarations: { gridColumn: '2' } },
+    { selector: '.full', declarations: { display: 'grid', gridTemplateColumns: '1fr 2fr', gridColumn: '2' } },
+  ]);
+  try {
+    const only = el('div', { className: 'only' });
+    const placed = el('div', { className: 'placed' });
+    const full = el('div', { className: 'full' });
+    harness.resolveTree(doc([only, placed, full]), { viewport: VP });
+    const tables = harness.getStyleRecordV2SideTables();
+
+    // CSS grid line 0 is invalid, so the cascade drops grid-column: 0 and the
+    // child keeps a valid v2 row with no grid side record.
+    const onlyRow = harness.getStyleRecordV2(only);
+    assert.ok(onlyRow instanceof Uint32Array, 'v2 row exists for the invalid placement-only child');
+    assert.equal(onlyRow.length, STYLE_RECORD_V2_STRIDE_WORDS, 'v2 row is the 128-word record');
+    assert.equal(harness.getGridStyle(only), null, 'invalid grid-column: 0 yields no grid side record');
+    assert.equal(onlyRow[SIDE_TABLE_REF_WORD.gridTracks] >>> 0, 0, 'invalid placement references no gridTracks row');
+
+    // Valid placement without template tracks also emits no gridTracks row:
+    // UST1 tracks stay non-empty, so there is no track-less row to hang
+    // placement on.
+    const placedRow = harness.getStyleRecordV2(placed);
+    assert.ok(placedRow instanceof Uint32Array, 'v2 row exists for the valid placement-only child');
+    assert.equal(harness.getGridStyle(placed), null, 'placement without template tracks yields no grid side record');
+    assert.equal(placedRow[SIDE_TABLE_REF_WORD.gridTracks] >>> 0, 0, 'valid placement without tracks references no gridTracks row');
+
+    // Positive control: an explicit template track list makes the placement
+    // observable through getGridStyle.
+    const fullStyle = harness.getGridStyle(full);
+    assert.ok(fullStyle, 'grid with explicit template tracks keeps a grid side record');
+    assert.equal(fullStyle.templateColumns.length, 2, 'templateColumns carries both explicit tracks');
+    assert.equal(fullStyle.columnStart, '2', 'placement columnStart survives alongside template tracks');
+    assert.equal(fullStyle.columnEnd, 'auto', 'placement columnEnd stays auto');
+
+    // Only the templated grid contributes a gridTracks row; the two
+    // placement-only children add none.
+    assert.equal(tables.gridTracks.length, 1, 'UST1 gridTracks holds only the templated grid row');
+  } finally {
+    harness.dispose();
+  }
+});
 
 test('P2-1 invalid gap longhands and shorthands fall back to valid lower values', () => {
   const harness = createKernelTestHarness([
