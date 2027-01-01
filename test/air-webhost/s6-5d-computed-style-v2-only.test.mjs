@@ -19,7 +19,7 @@ import {
   createComputedStyleService,
   getSnapshotFastPathAdoptions,
 } from '../../src/air-webhost/computed-style.mjs';
-import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

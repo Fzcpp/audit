@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import { createHistory } from '../../src/air-webhost/history.mjs';
 import { createLocation } from '../../src/air-webhost/location.mjs';
-import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 
 const BASE = 'https://example.com/app/index.html?a=1#top';
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import { createMediaTracker } from '../../src/air-webhost/media.mjs';
 import { createResizeObserverService } from '../../src/air-webhost/resize-observer.mjs';
-import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 
 const BASE_VIEWPORT = { width: 800, height: 600, dpr: 1 };
 

@@ -6,7 +6,7 @@ import {
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import {
   createAirInputBridge as createAirInputBridgeCore,
   BRIDGE_INPUT_TYPES,

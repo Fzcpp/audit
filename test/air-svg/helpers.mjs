@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { configureSvgCore } from '../../src/air-svg/svg-core-adapter.mjs';
 

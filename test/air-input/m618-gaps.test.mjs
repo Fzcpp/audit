@@ -7,7 +7,7 @@ import {
 } from '../../src/air-input/bridge.mjs';
 import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
 import { readStyleTransform } from '../../src/air-input/transform.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { ev, makeHarness, rect } from './helpers.mjs';
 import { getHitCore } from './helpers.mjs';
 const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });

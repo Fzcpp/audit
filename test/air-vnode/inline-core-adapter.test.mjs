@@ -48,7 +48,7 @@ import {
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { readHitStyleExclusion } from '../../src/air-input/hit1-pack.mjs';
 import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { toCamelStyleProp } from '../../src/air-vnode/helpers.mjs';
 
 const WASM_PATH = fileURLToPath(

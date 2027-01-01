@@ -26,7 +26,7 @@ import {
   parseStyleTextToEntries,
   serializeStyleEntries,
 } from '../../src/air-vnode/style.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 
 function instantiateExports(relativePath) {
   const url = new URL(relativePath, import.meta.url);

@@ -18,7 +18,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { createAirInputBridge as createAirInputBridgeCore } from '../../src/air-input/bridge.mjs';
 import { normalizePointerLike } from '../../src/air-platform/input-transform.mjs';
 import { getHitCore } from './helpers.mjs';

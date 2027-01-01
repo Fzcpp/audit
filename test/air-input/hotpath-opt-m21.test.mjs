@@ -15,7 +15,7 @@ import {
 } from '../../src/air-input/transform.mjs';
 import { intersectRects, normalizeRect } from '../../src/air-input/geometry.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import {
-  createVirtualDocument, parseHtmlFragment, buildDocumentFromHtml, DIRTY,
-} from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { parseHtmlFragment } from '../../src/air-vnode/html-parser.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
+import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

@@ -11,12 +11,9 @@ import {
   VUIEvent,
   VWheelEvent,
 } from '../../src/air-webhost/events.mjs';
-import {
-  createVirtualDocument,
-  buildDocumentFromHtml,
-  VEvent,
-  EVENT_PHASE,
-} from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
+import { VEvent, EVENT_PHASE } from '../../src/air-vnode/events.mjs';
 
 const DEFAULT_VIEWPORT = { width: 800, height: 600, dpr: 1 };
 

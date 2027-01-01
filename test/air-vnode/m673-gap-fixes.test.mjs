@@ -10,7 +10,8 @@ import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { createVirtualDocument, VElement } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { VElement } from '../../src/air-vnode/nodes.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

@@ -6,9 +6,9 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import {
-  createVirtualDocument, parseHtmlFragment, serializeNode,
-} from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { parseHtmlFragment } from '../../src/air-vnode/html-parser.mjs';
+import { serializeNode } from '../../src/air-vnode/serialize.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 
 import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

@@ -4,7 +4,7 @@ import vm from 'node:vm';
 
 import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import { transformModuleSource } from '../../src/air-webhost/modules.mjs';
-import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 
 const BASE = 'https://example.com/app/index.html';
 

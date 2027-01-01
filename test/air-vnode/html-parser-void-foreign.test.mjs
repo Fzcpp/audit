@@ -13,9 +13,8 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  createVirtualDocument, parseHtmlFragment,
-} from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { parseHtmlFragment } from '../../src/air-vnode/html-parser.mjs';
 
 function childNames(frag) {
   return [...frag.childNodes].map((n) => (n.nodeType === 3 ? `#text(${n.data})` : n.nodeName));

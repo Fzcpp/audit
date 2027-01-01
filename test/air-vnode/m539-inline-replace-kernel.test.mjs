@@ -41,11 +41,8 @@ import {
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
-import {
-  createVirtualDocument,
-  parseStyleTextToEntries,
-  serializeStyleEntries,
-} from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { parseStyleTextToEntries, serializeStyleEntries } from '../../src/air-vnode/style.mjs';
 
 const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const wasmModule = new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(WASM_URL))));

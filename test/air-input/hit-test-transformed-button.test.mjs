@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 
 import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { POINTER_EVENTS } from '../../src/air-contracts/style-contract.mjs';
 import { encodeStyleRecordV2, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';

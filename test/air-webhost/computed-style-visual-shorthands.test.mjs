@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { createAirWebHost } from '../../src/air-webhost/host.mjs';
-import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { encodeKernelRules } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   createInlineCoreAdapter,

@@ -22,7 +22,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { createAirWebHost } from '../../src/air-webhost/host.mjs';
-import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createAirGameBoot } from '../../src/air-web-boot/boot.mjs';
 import {
   createFakeEnv,

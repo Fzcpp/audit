@@ -9,7 +9,7 @@ import {
   resolvePseudoStates,
   specificityOf,
 } from '../../src/air-style/selector.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 
 // M1402: pseudo-class state matching on real air-vnode nodes (document
 // factory, VElement _pseudo Set written by setPseudoState/focus/blur).

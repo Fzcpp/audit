@@ -30,7 +30,7 @@ import { STYLE_V2_PAINT_WORD, SIDE_TABLE_REF_WORD } from '../../src/air-contract
 import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { doc, el, textNode } from './helpers.mjs';
 import { CORPUS_RULES, buildCorpus, VIEWPORT as CORPUS_VIEWPORT } from '../air-style-kernel/corpus.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

@@ -9,9 +9,9 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  createVirtualDocument, parseHtmlFragment, decodeEntities, escapeText, escapeAttr,
-} from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { parseHtmlFragment } from '../../src/air-vnode/html-parser.mjs';
+import { decodeEntities, escapeText, escapeAttr } from '../../src/air-vnode/serialize.mjs';
 
 function bodyHTML(doc, html) {
   doc.body.innerHTML = html;

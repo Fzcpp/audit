@@ -52,7 +52,7 @@ import {
   HIT1_TRANSFORM_STRIDE_U32,
   HIT1_AUX_NONE,
 } from '../../src/air-input/hit1-pack.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { VStyleDeclaration } from '../../src/air-vnode/style.mjs';
 import {
   createInlineCoreAdapter,

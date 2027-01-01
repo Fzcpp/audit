@@ -27,7 +27,7 @@ import { createMemoryStorage } from '../../src/air-webhost/storage.mjs';
 import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import { createComputedStyleService } from '../../src/air-webhost/computed-style.mjs';
 import { formatConsoleArgs } from '../../src/air-webhost/console.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

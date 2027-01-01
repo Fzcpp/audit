@@ -40,7 +40,7 @@ import {
 import { getSnapshotFastPathAdoptions } from '../../src/air-webhost/computed-style.mjs';
 import { createPlatformTimerQueue } from '../../src/air-webhost/timers.mjs';
 import { VURL, VURLSearchParams } from '../../src/air-webhost/url.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

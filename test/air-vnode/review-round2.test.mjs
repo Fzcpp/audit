@@ -2,10 +2,11 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import {
-  createVirtualDocument, VElement, VText, DIRTY, SVG_NS, HTML_NS,
-  parseHtmlFragment,
-} from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { VElement, VText } from '../../src/air-vnode/nodes.mjs';
+import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
+import { SVG_NS, HTML_NS } from '../../src/air-vnode/helpers.mjs';
+import { parseHtmlFragment } from '../../src/air-vnode/html-parser.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

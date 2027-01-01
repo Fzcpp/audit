@@ -3,9 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import {
-  VOID_TAGS, RAWTEXT_TAGS, RCDATA_TAGS, VOID_ELEMENTS, RAWTEXT_ELEMENTS,
-} from '../../src/air-vnode/index.mjs';
+import { VOID_TAGS, RAWTEXT_TAGS, RCDATA_TAGS, VOID_ELEMENTS, RAWTEXT_ELEMENTS } from '../../src/air-vnode/nodes.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const srcDir = join(here, '..', '..', 'src', 'air-vnode');
@@ -88,8 +86,33 @@ test('no source file boots a browser or exits the process on import', () => {
   }
 });
 
-test('index exports the documented surface', async () => {
-  const m = await import('../../src/air-vnode/index.mjs');
+test('concrete air-vnode modules export the documented surface', async () => {
+  const concrete = [
+    '../../src/air-vnode/nodes.mjs',
+    '../../src/air-vnode/document.mjs',
+    '../../src/air-vnode/events.mjs',
+    '../../src/air-vnode/query.mjs',
+    '../../src/air-vnode/query-core-adapter.mjs',
+    '../../src/air-vnode/vq1-encode.mjs',
+    '../../src/air-vnode/html-parser.mjs',
+    '../../src/air-vnode/html-builder.mjs',
+    '../../src/air-vnode/serialize.mjs',
+    '../../src/air-vnode/style.mjs',
+    '../../src/air-vnode/waapi.mjs',
+    '../../src/air-vnode/helpers.mjs',
+    '../../src/air-contracts/vnode-contract.mjs',
+    '../../src/air-contracts/abi.mjs',
+  ];
+  const loaded = new Map();
+  const surface = new Map();
+  for (const rel of concrete) {
+    const m = await import(rel);
+    loaded.set(rel, m);
+    for (const key of Object.keys(m)) {
+      if (!surface.has(key)) surface.set(key, []);
+      surface.get(key).push(rel);
+    }
+  }
   for (const key of [
     'VNode', 'VElement', 'VText', 'VComment', 'VFragment',
     'VirtualDocument', 'createVirtualDocument', 'createDocument',
@@ -99,17 +122,25 @@ test('index exports the documented surface', async () => {
     'VOID_TAGS', 'RAWTEXT_TAGS', 'RCDATA_TAGS', 'VOID_ELEMENTS', 'RAWTEXT_ELEMENTS',
     'SelectorSyntaxError',
   ]) {
-    assert.ok(key in m, `missing export ${key}`);
+    assert.ok(surface.has(key), `missing export ${key}`);
   }
-  assert.equal(typeof m.createVirtualDocument, 'function');
-  const d = m.createVirtualDocument();
+  for (const [key, owners] of surface) {
+    if (owners.length < 2) continue;
+    const first = loaded.get(owners[0])[key];
+    for (const owner of owners.slice(1)) {
+      assert.equal(loaded.get(owner)[key], first, `duplicate export ${key} must resolve to the same binding (${owners.join(', ')})`);
+    }
+  }
+  const docMod = loaded.get('../../src/air-vnode/document.mjs');
+  assert.equal(typeof docMod.createVirtualDocument, 'function');
+  const d = docMod.createVirtualDocument();
   assert.equal(d.documentElement.tagName, 'HTML');
   assert.equal(d.head.tagName, 'HEAD');
   assert.equal(d.body.tagName, 'BODY');
   assert.equal(d.nodeType, 9);
 });
 
-test('index.mjs static named imports resolve without star-export conflicts', () => {
+test('concrete module static named imports resolve without star-export conflicts', () => {
   assert.ok(VOID_TAGS instanceof Set);
   assert.ok(VOID_TAGS.has('br'));
   assert.ok(VOID_TAGS.has('img'));

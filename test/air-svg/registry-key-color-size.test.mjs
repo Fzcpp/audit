@@ -28,7 +28,7 @@ import {
   createSvgResourceRegistry,
   SvgRegistryError,
 } from '../../src/air-svg/registry.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

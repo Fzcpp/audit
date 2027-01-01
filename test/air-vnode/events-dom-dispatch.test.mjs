@@ -6,11 +6,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  createVirtualDocument, VEvent, CustomEvent, VCustomEvent,
-  EVENT_PHASE_CAPTURING, EVENT_PHASE_AT_TARGET, EVENT_PHASE_BUBBLING, EVENT_PHASE_NONE,
-  setEventListenerErrorHandler,
-} from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { VEvent, CustomEvent, VCustomEvent, EVENT_PHASE_CAPTURING, EVENT_PHASE_AT_TARGET, EVENT_PHASE_BUBBLING, EVENT_PHASE_NONE, setEventListenerErrorHandler } from '../../src/air-vnode/events.mjs';
 
 function tree3() {
   const d = createVirtualDocument();

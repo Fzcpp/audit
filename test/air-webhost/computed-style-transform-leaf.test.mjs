@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { resolveTransformPercentMatrix as resolveFromLeaf } from '../../src/air-style/transform-percent.mjs';
 import { parseCssTransformList } from '../../src/air-contracts/transform-parse.mjs';
-import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));

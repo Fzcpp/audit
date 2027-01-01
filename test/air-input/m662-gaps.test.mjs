@@ -15,7 +15,7 @@ import {
   tabIndexOf,
 } from '../../src/air-input/focus.mjs';
 import { createAirInputBridge as createAirInputBridgeCore } from '../../src/air-input/bridge.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { getHitCore } from './helpers.mjs';
 
 import { readFileSync } from 'node:fs';

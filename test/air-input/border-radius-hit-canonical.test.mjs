@@ -12,7 +12,7 @@ import {
 } from '../../src/air-contracts/border-radius-geom.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 
 const WASM_BYTES = readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 const CORE = loadCoreWasm({ bytes: WASM_BYTES, abi: 5 });

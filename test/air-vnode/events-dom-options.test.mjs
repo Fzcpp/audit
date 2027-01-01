@@ -5,11 +5,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import {
-  createVirtualDocument, VEvent,
-} from '../../src/air-vnode/index.mjs';
-import {
-  parseListenerOptions, addListener, removeListener, dispatchTo,
+  VEvent, parseListenerOptions, addListener, removeListener, dispatchTo,
 } from '../../src/air-vnode/events.mjs';
 
 function setup() {

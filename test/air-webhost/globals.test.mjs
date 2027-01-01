@@ -7,12 +7,9 @@ import {
   VErrorEvent,
 } from '../../src/air-webhost/events.mjs';
 import { createMemoryStorage } from '../../src/air-webhost/storage.mjs';
-import {
-  createVirtualDocument,
-  buildDocumentFromHtml,
-  VEvent,
-  EVENT_PHASE,
-} from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
+import { VEvent, EVENT_PHASE } from '../../src/air-vnode/events.mjs';
 import { createFakePlatform } from './helpers.mjs';
 
 function blankDoc(html = '<html><head></head><body></body></html>') {
