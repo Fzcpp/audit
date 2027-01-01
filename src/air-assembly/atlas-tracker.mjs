@@ -69,41 +69,7 @@ const MUTATING_METHODS = Object.freeze([
 ]);
 
 const trackers = new WeakMap();
-
-function pageState(page) {
-  if (!page || typeof page !== 'object') return null;
-  const shelf = page.shelf && typeof page.shelf === 'object' ? page.shelf : null;
-  const data = page.data;
-  const byteLength = data && Number.isFinite(data.byteLength) ? data.byteLength : -1;
-  return {
-    page,
-    width: page.width,
-    height: page.height,
-    format: page.format,
-    data,
-    byteLength,
-    glyphCount: page.glyphCount,
-    shelf,
-    cursorX: shelf ? shelf.cursorX : undefined,
-    cursorY: shelf ? shelf.cursorY : undefined,
-    shelfHeight: shelf ? shelf.shelfHeight : undefined,
-  };
-}
-
-function samePageState(a, b) {
-  if (!a || !b) return false;
-  return a.page === b.page
-    && a.width === b.width
-    && a.height === b.height
-    && a.format === b.format
-    && a.data === b.data
-    && a.byteLength === b.byteLength
-    && a.glyphCount === b.glyphCount
-    && a.shelf === b.shelf
-    && a.cursorX === b.cursorX
-    && a.cursorY === b.cursorY
-    && a.shelfHeight === b.shelfHeight;
-}
+const SNAPSHOT_STRIDE = 11;
 
 function rawPages(atlas) {
   if (!atlas || typeof atlas.getPages !== 'function') return null;
@@ -116,15 +82,13 @@ function rawPages(atlas) {
   return Array.isArray(pages) ? pages : null;
 }
 
-function snapshotPages(atlas) {
-  const pages = rawPages(atlas);
-  if (!pages) return null;
-  const states = [];
-  for (let index = 0; index < pages.length; index += 1) {
-    const state = pageState(pages[index]);
-    if (state) states.push(state);
+function rawPageCount(raw) {
+  let count = 0;
+  for (let index = 0; index < raw.length; index += 1) {
+    const page = raw[index];
+    if (page && typeof page === 'object') count += 1;
   }
-  return states;
+  return count;
 }
 
 function pageIndexOf(ref) {
@@ -162,10 +126,13 @@ export function trackAtlasMutations(atlas) {
   if (existing) return existing;
 
   const pageTokens = new WeakMap();
+  const pageTokenStrings = new WeakMap();
+  let zeroTokenInvalidation = -1;
+  let zeroToken = '';
   let touchSeq = 0;
   let generation = 0;
   let invalidation = 0;
-  const tracksPages = snapshotPages(atlas) !== null;
+  const tracksPages = rawPages(atlas) !== null;
 
   let frameIndex = 0;
   let building = null;
@@ -174,6 +141,130 @@ export function trackAtlasMutations(atlas) {
   let lastKnownLive = null;
   let useSeq = 0;
   const lastUsed = new Map();
+  const snapshotPool = [];
+  let snapshotDepth = 0;
+
+  function captureSnapshot() {
+    const depth = snapshotDepth;
+    snapshotDepth = depth + 1;
+    let captured = false;
+    try {
+      const raw = rawPages(atlas);
+      if (raw === null) return null;
+      let buffer = snapshotPool[depth];
+      if (buffer === undefined) {
+        buffer = [];
+        snapshotPool[depth] = buffer;
+      }
+      let offset = 0;
+      for (let index = 0; index < raw.length; index += 1) {
+        const page = raw[index];
+        if (!page || typeof page !== 'object') continue;
+        const shelf = page.shelf && typeof page.shelf === 'object' ? page.shelf : null;
+        const data = page.data;
+        const byteLength = data && Number.isFinite(data.byteLength) ? data.byteLength : -1;
+        buffer[offset] = page;
+        buffer[offset + 1] = page.width;
+        buffer[offset + 2] = page.height;
+        buffer[offset + 3] = page.format;
+        buffer[offset + 4] = data;
+        buffer[offset + 5] = byteLength;
+        buffer[offset + 6] = page.glyphCount;
+        buffer[offset + 7] = shelf;
+        buffer[offset + 8] = shelf ? shelf.cursorX : undefined;
+        buffer[offset + 9] = shelf ? shelf.cursorY : undefined;
+        buffer[offset + 10] = shelf ? shelf.shelfHeight : undefined;
+        offset += SNAPSHOT_STRIDE;
+      }
+      if (buffer.length !== offset) buffer.length = offset;
+      captured = true;
+      return buffer;
+    } finally {
+      if (!captured) snapshotDepth = depth;
+    }
+  }
+
+  function pageMatchesSnapshot(page, buffer, offset) {
+    const shelf = page.shelf && typeof page.shelf === 'object' ? page.shelf : null;
+    const data = page.data;
+    const byteLength = data && Number.isFinite(data.byteLength) ? data.byteLength : -1;
+    const width = page.width;
+    const height = page.height;
+    const format = page.format;
+    const glyphCount = page.glyphCount;
+    const cursorX = shelf ? shelf.cursorX : undefined;
+    const cursorY = shelf ? shelf.cursorY : undefined;
+    const shelfHeight = shelf ? shelf.shelfHeight : undefined;
+    return buffer[offset] === page
+      && buffer[offset + 1] === width
+      && buffer[offset + 2] === height
+      && buffer[offset + 3] === format
+      && buffer[offset + 4] === data
+      && buffer[offset + 5] === byteLength
+      && buffer[offset + 6] === glyphCount
+      && buffer[offset + 7] === shelf
+      && buffer[offset + 8] === cursorX
+      && buffer[offset + 9] === cursorY
+      && buffer[offset + 10] === shelfHeight;
+  }
+
+  function applySnapshotDiff(before) {
+    if (before === null) {
+      invalidation += 1;
+      generation += 1;
+      return;
+    }
+    const raw = rawPages(atlas);
+    if (raw === null) {
+      invalidation += 1;
+      generation += 1;
+      return;
+    }
+    const beforeCount = before.length / SNAPSHOT_STRIDE;
+    const afterCount = rawPageCount(raw);
+    let aligned = afterCount === beforeCount;
+    if (aligned) {
+      let stateIndex = 0;
+      for (let index = 0; index < raw.length; index += 1) {
+        const page = raw[index];
+        if (!page || typeof page !== 'object') continue;
+        if (before[stateIndex * SNAPSHOT_STRIDE] !== page) {
+          aligned = false;
+          break;
+        }
+        stateIndex += 1;
+      }
+    }
+    let changed = false;
+    if (aligned) {
+      let stateIndex = 0;
+      for (let index = 0; index < raw.length; index += 1) {
+        const page = raw[index];
+        if (!page || typeof page !== 'object') continue;
+        if (!pageMatchesSnapshot(page, before, stateIndex * SNAPSHOT_STRIDE)) {
+          markPage(page);
+          changed = true;
+        }
+        stateIndex += 1;
+      }
+    } else {
+      const beforeOffsets = new Map();
+      for (let offset = 0; offset < before.length; offset += SNAPSHOT_STRIDE) {
+        beforeOffsets.set(before[offset], offset);
+      }
+      changed = afterCount !== beforeCount;
+      for (let index = 0; index < raw.length; index += 1) {
+        const page = raw[index];
+        if (!page || typeof page !== 'object') continue;
+        const previousOffset = beforeOffsets.get(page);
+        if (previousOffset === undefined || !pageMatchesSnapshot(page, before, previousOffset)) {
+          markPage(page);
+          changed = true;
+        }
+      }
+    }
+    if (changed) generation += 1;
+  }
 
   function livePageList() {
     const raw = rawPages(atlas);
@@ -189,6 +280,20 @@ export function trackAtlasMutations(atlas) {
     }
     lastKnownLive = byKey;
     return pages;
+  }
+
+  function refreshLiveIndex() {
+    const raw = rawPages(atlas);
+    if (!raw) return null;
+    const byKey = new Map();
+    for (let index = 0; index < raw.length; index += 1) {
+      const page = raw[index];
+      if (!page || typeof page !== 'object') continue;
+      const key = residencyKey(page);
+      if (key !== null) byKey.set(key, page);
+    }
+    lastKnownLive = byKey;
+    return byKey;
   }
 
   function pruneRepresentatives() {
@@ -220,10 +325,10 @@ export function trackAtlasMutations(atlas) {
   }
 
   function unpinVanishedPages() {
-    const live = livePageList();
-    if (live === null || lastKnownLive === null) return;
+    const liveIndex = refreshLiveIndex();
+    if (liveIndex === null || lastKnownLive === null) return;
     for (const key of pinned) {
-      const livePage = lastKnownLive.get(key);
+      const livePage = liveIndex.get(key);
       if (livePage === undefined) {
         pinned.delete(key);
         representatives.delete(key);
@@ -262,8 +367,31 @@ export function trackAtlasMutations(atlas) {
       return invalidation;
     },
     pageToken(page) {
-      const epoch = page && typeof page === 'object' ? (pageTokens.get(page) || 0) : 0;
-      return `${invalidation}:${epoch}`;
+      let epoch = 0;
+      if (page && typeof page === 'object') {
+        const stored = pageTokens.get(page);
+        if (stored !== undefined) epoch = stored;
+      }
+      if (epoch === 0) {
+        if (zeroTokenInvalidation !== invalidation) {
+          zeroToken = `${invalidation}:0`;
+          zeroTokenInvalidation = invalidation;
+        }
+        return zeroToken;
+      }
+      const cached = pageTokenStrings.get(page);
+      if (cached !== undefined && cached.invalidation === invalidation && cached.epoch === epoch) {
+        return cached.token;
+      }
+      const token = `${invalidation}:${epoch}`;
+      if (cached !== undefined) {
+        cached.invalidation = invalidation;
+        cached.epoch = epoch;
+        cached.token = token;
+      } else {
+        pageTokenStrings.set(page, { invalidation, epoch, token });
+      }
+      return token;
     },
     invalidate(page) {
       generation += 1;
@@ -296,13 +424,10 @@ export function trackAtlasMutations(atlas) {
     releasePageReference(page) {
       const key = residencyKey(page);
       if (key === null) return false;
-      if (building !== null) {
-        const removed = building.delete(key);
-        pruneRepresentatives();
-        return removed;
+      const removed = building !== null ? building.delete(key) : pinned.delete(key);
+      if (removed && !pinned.has(key) && (building === null || !building.has(key))) {
+        representatives.delete(key);
       }
-      const removed = pinned.delete(key);
-      pruneRepresentatives();
       return removed;
     },
     endFrame() {
@@ -322,112 +447,123 @@ export function trackAtlasMutations(atlas) {
     },
     residentPages() {
       const buildingActive = building !== null;
-      const residentKeys = buildingActive ? new Set(pinned) : pinned;
-      if (buildingActive) {
-        for (const key of building) residentKeys.add(key);
-      }
       const live = livePageList();
-      if (live !== null) {
-        return live.filter((page) => {
-          const key = residencyKey(page);
-          return key !== null && residentKeys.has(key);
-        });
-      }
       const ordered = [];
+      if (live !== null) {
+        for (let index = 0; index < live.length; index += 1) {
+          const page = live[index];
+          const key = residencyKey(page);
+          if (key === null) continue;
+          if (pinned.has(key) || (buildingActive && building.has(key))) ordered.push(page);
+        }
+        return ordered;
+      }
       for (const [key, page] of representatives) {
-        if (residentKeys.has(key)) ordered.push(page);
+        if (pinned.has(key) || (buildingActive && building.has(key))) ordered.push(page);
       }
       return ordered;
     },
     evictablePages() {
       const live = livePageList();
       if (live === null) return [];
-      return live.filter((page) => {
+      const buildingActive = building !== null;
+      const evictable = [];
+      for (let index = 0; index < live.length; index += 1) {
+        const page = live[index];
         const key = residencyKey(page);
-        if (key !== null && (pinned.has(key) || (building !== null && building.has(key)))) return false;
-        return true;
-      });
+        if (key !== null && (pinned.has(key) || (buildingActive && building.has(key)))) continue;
+        evictable.push(page);
+      }
+      return evictable;
     },
     touchPage(page) {
       const key = residencyKey(page);
       if (key === null) return false;
-      const live = livePageList();
-      if (live !== null && !lastKnownLive.has(key)) return false;
+      const liveIndex = refreshLiveIndex();
+      if (liveIndex !== null && !liveIndex.has(key)) return false;
       touchKey(key);
       return true;
     },
     evictionCandidates() {
       const live = livePageList();
       if (live === null) return [];
+      const buildingActive = building !== null;
       const candidates = [];
+      let touched = null;
       for (let index = 0; index < live.length; index += 1) {
         const page = live[index];
         const key = residencyKey(page);
-        if (key !== null && (pinned.has(key) || (building !== null && building.has(key)))) continue;
-        const used = key !== null ? (lastUsed.get(key) || 0) : 0;
-        candidates.push({ page, used, index });
+        if (key !== null) {
+          if (pinned.has(key) || (buildingActive && building.has(key))) continue;
+          const used = lastUsed.get(key);
+          if (used !== undefined) {
+            if (touched === null) touched = [];
+            touched.push(page);
+            continue;
+          }
+        }
+        candidates.push(page);
       }
-      candidates.sort((a, b) => (a.used - b.used) || (a.index - b.index));
-      return candidates.map((entry) => entry.page);
+      if (touched !== null) {
+        if (touched.length > 1) {
+          touched.sort((pageA, pageB) => lastUsed.get(residencyKey(pageA)) - lastUsed.get(residencyKey(pageB)));
+        }
+        for (let index = 0; index < touched.length; index += 1) candidates.push(touched[index]);
+      }
+      return candidates;
     },
     pickEvictionVictim() {
-      const candidates = tracker.evictionCandidates();
-      return candidates.length > 0 ? candidates[0] : null;
+      const live = livePageList();
+      if (live === null) return null;
+      const buildingActive = building !== null;
+      let victim = null;
+      let victimUsed = Infinity;
+      for (let index = 0; index < live.length; index += 1) {
+        const page = live[index];
+        const key = residencyKey(page);
+        let used = 0;
+        if (key !== null) {
+          if (pinned.has(key) || (buildingActive && building.has(key))) continue;
+          const recorded = lastUsed.get(key);
+          if (recorded !== undefined) used = recorded;
+        }
+        if (used < victimUsed) {
+          victim = page;
+          victimUsed = used;
+        }
+      }
+      return victim;
     },
   };
 
   function trackCall(name) {
     const original = atlas[name];
     if (typeof original !== 'function') return;
-    atlas[name] = function trackedAtlasMutation(...args) {
-      const before = tracksPages ? snapshotPages(atlas) : null;
+    atlas[name] = function trackedAtlasMutation() {
+      const before = tracksPages ? captureSnapshot() : null;
+      let result;
+      let failed = false;
+      let failure;
       try {
-        return original.apply(this, args);
+        const argc = arguments.length;
+        if (argc === 0) result = original.call(this);
+        else if (argc === 1) result = original.call(this, arguments[0]);
+        else if (argc === 2) result = original.call(this, arguments[0], arguments[1]);
+        else result = original.apply(this, arguments);
+      } catch (error) {
+        failed = true;
+        failure = error;
+      }
+      try {
+        applySnapshotDiff(before);
       } finally {
-        if (!before) {
-          // No page snapshot support: conservatively invalidate every page on any mutation.
-          invalidation += 1;
-          generation += 1;
-        } else {
-          const after = snapshotPages(atlas);
-          if (!after) {
-            invalidation += 1;
-            generation += 1;
-          } else {
-            let aligned = after.length === before.length;
-            if (aligned) {
-              for (let index = 0; index < after.length; index += 1) {
-                if (before[index].page !== after[index].page) {
-                  aligned = false;
-                  break;
-                }
-              }
-            }
-            let changed = false;
-            if (aligned) {
-              for (let index = 0; index < after.length; index += 1) {
-                const state = after[index];
-                if (!samePageState(before[index], state)) {
-                  markPage(state.page);
-                  changed = true;
-                }
-              }
-            } else {
-              const beforeByPage = new Map();
-              for (const state of before) beforeByPage.set(state.page, state);
-              changed = after.length !== before.length;
-              for (const state of after) {
-                const previous = beforeByPage.get(state.page);
-                if (!previous || !samePageState(previous, state)) {
-                  markPage(state.page);
-                  changed = true;
-                }
-              }
-            }
-            if (changed) generation += 1;
-          }
+        if (before !== null) {
+          before.length = 0;
+          snapshotDepth -= 1;
         }
       }
+      if (failed) throw failure;
+      return result;
     };
   }
 
