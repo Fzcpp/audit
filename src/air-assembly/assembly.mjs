@@ -324,6 +324,7 @@
  */
 
 import { validatePlatform } from '../air-contracts/platform-contract.mjs';
+import { DIRTY } from '../air-contracts/vnode-contract.mjs';
 import { buildDocumentFromHtml } from '../air-vnode/html-builder.mjs';
 import { matchesMedia } from '../air-style/media-query.mjs';
 import {
@@ -3940,6 +3941,31 @@ export function createAir1RuntimeAssembly(options = {}) {
         error: null,
       });
 
+    // IMGNARROW: decoded image / inline svg batch readiness publishes entries
+    // into the live resource map, which only the render-plan build reads; style
+    // resolution never consults it and layout reads node attributes, not decoded
+    // entries. Request one coalesced render-only repaint per batch instead of
+    // dirtying the whole root with a null mask (which forced a full-tree style
+    // resolve + layout pass for every readiness event). Runtimes without
+    // markRenderOnlyDirty keep the established STYLE-only root mark (boot's
+    // markRootDirty convention) rather than an unmasked full invalidation.
+    function markMediaResourcesReady(reason) {
+      if (disposed) return;
+      try {
+        if (typeof runtime.markRenderOnlyDirty === 'function') {
+          const marked = runtime.markRenderOnlyDirty(reason);
+          if (marked && marked.accepted === true) return;
+        }
+      } catch (_renderOnlyError) {
+        // Fall through to the style-only dirty mark.
+      }
+      try {
+        runtime.handleDirty([{ node: root, mask: DIRTY.STYLE }]);
+      } catch (_dirtyError) {
+        // Runtime is already dirty from init (no frame rendered while pending).
+      }
+    }
+
     // M821: decode inline svg entries eagerly; frames hold (`svg-pending`)
     // until every pending entry settles. The frame-entry sync in svgResources
     // reconciles late-appearing/mutated svgs on later frames.
@@ -3962,11 +3988,7 @@ export function createAir1RuntimeAssembly(options = {}) {
         svgState = 'ready';
         svgGatePending = false;
         maybeReleaseFrameGate();
-        try {
-          runtime.handleDirty([{ node: root, mask: null }]);
-        } catch (_dirtyError) {
-          // Runtime is already dirty from init.
-        }
+        markMediaResourcesReady('svg-ready');
         return { ok: true, error: null };
       }, (err) => {
         if (disposed) return { ok: false, disposed: true, error: null };
@@ -3995,11 +4017,7 @@ export function createAir1RuntimeAssembly(options = {}) {
           imagesState = 'ready';
           imageGatePending = false;
           maybeReleaseFrameGate();
-          try {
-            runtime.handleDirty([{ node: root, mask: null }]);
-          } catch (_dirtyError) {
-            // Runtime is already dirty from init.
-          }
+          markMediaResourcesReady('image-ready');
           return {
             ok: true,
             requested,
