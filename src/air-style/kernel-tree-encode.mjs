@@ -74,6 +74,54 @@ function releaseTreeWriter(writer) {
   if (writer === SHARED_TREE_WRITER) sharedTreeWriterBusy = false;
 }
 
+// Bounded UTF-16LE byte cache for repeated tree strings (tags, ids, classes,
+// attribute names/values, inline declaration props/values, pseudo names).
+// Values are internal payloads copied into the writer buffer on every write
+// and are never handed out to callers. Entries longer than 128 UTF-16 units
+// bypass the cache to keep dynamic text out of it; the whole cache is cleared
+// once it reaches 4096 entries so memory stays bounded.
+const STRING_BYTE_CACHE_LIMIT = 4096;
+const STRING_BYTE_CACHE_MIN_UNITS = 12;
+const STRING_BYTE_CACHE_MAX_UNITS = 128;
+const stringByteCache = new Map();
+
+function writeStringUnits(writer, text, units) {
+  writer.u32(units);
+  writer.ensure(units * 2);
+  const buffer = writer.buffer;
+  const o = writer.length;
+  for (let i = 0; i < units; i += 1) {
+    const unit = text.charCodeAt(i);
+    buffer[o + i * 2] = unit & 0xff;
+    buffer[o + i * 2 + 1] = (unit >>> 8) & 0xff;
+  }
+  writer.length = o + units * 2;
+}
+
+function writeString(writer, value) {
+  const text = typeof value === 'string' ? value : String(value);
+  const units = text.length;
+  if (units === 0) {
+    writer.u32(0);
+    return;
+  }
+  if (units >= STRING_BYTE_CACHE_MIN_UNITS && units <= STRING_BYTE_CACHE_MAX_UNITS) {
+    const cached = stringByteCache.get(text);
+    if (cached !== undefined) {
+      writer.u32(units);
+      writer.ensure(cached.length);
+      writer.buffer.set(cached, writer.length);
+      writer.length += cached.length;
+      return;
+    }
+    writeStringUnits(writer, text, units);
+    if (stringByteCache.size >= STRING_BYTE_CACHE_LIMIT) stringByteCache.clear();
+    stringByteCache.set(text, writer.buffer.slice(writer.length - units * 2, writer.length));
+    return;
+  }
+  writeStringUnits(writer, text, units);
+}
+
 function treeError(message, details = {}) {
   const error = new RangeError(`kernel-tree-encode: ${message}`);
   error.details = Object.freeze({ ...details });
@@ -850,20 +898,20 @@ export function encodeTreeV2(root, options = {}) {
         if (names !== null) pseudoBits = pseudoBitsFromNames(names, false, 'pseudoStates');
       }
       writer.u32(pseudoBits);
-      writer.string(typeof node.tagName === 'string' ? node.tagName : '');
-      writer.string(typeof node.id === 'string' ? node.id : '');
-      writer.string(typeof node.className === 'string' ? node.className : '');
+      writeString(writer, typeof node.tagName === 'string' ? node.tagName : '');
+      writeString(writer, typeof node.id === 'string' ? node.id : '');
+      writeString(writer, typeof node.className === 'string' ? node.className : '');
       const attrEntries = readAttributeEntries(node);
       writer.u32(attrEntries.length);
       for (const [key, value] of attrEntries) {
-        writer.string(key);
-        writer.string(value);
+        writeString(writer, key);
+        writeString(writer, value);
       }
       const inline = collectInlineDeclarations(node);
       writer.u32(inline.length);
       for (const [prop, value, important] of inline) {
-        writer.string(prop);
-        writer.string(value);
+        writeString(writer, prop);
+        writeString(writer, value);
         writer.u8(important ? 1 : 0);
       }
     }
@@ -872,12 +920,12 @@ export function encodeTreeV2(root, options = {}) {
       writer.u8(KIND_PSEUDO);
       writer.u32(0);
       writer.u32(0);
-      writer.string('');
-      writer.string('');
-      writer.string('');
+      writeString(writer, '');
+      writeString(writer, '');
+      writeString(writer, '');
       writer.u32(0);
       writer.u32(0);
-      writer.string(pseudo.pseudo);
+      writeString(writer, pseudo.pseudo);
     }
     return writer.toUint8Array();
   } finally {
