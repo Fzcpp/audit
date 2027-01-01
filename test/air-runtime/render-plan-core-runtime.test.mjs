@@ -1,20 +1,20 @@
 // M259/M387 runtime render-plan tests (kernel-only frame path, no JS engine
 // fallback path; the JS render-plan planner was retired from src and M413
-// removed the migration-only fallback escape hatch). Legacy mode option keys
-// are ignored by the runtime and the kernel path always runs.
+// removed the migration-only fallback escape hatch). Legacy render-plan mode
+// option keys are ignored by the runtime and the kernel path always runs.
 //
-// Covers: kernel-only frame path without a core failing closed; legacy mode
-// option keys ignored; kernel mode
+// Covers: kernel-only frame path without a core failing closed; legacy
+// render-plan mode option keys ignored; kernel-only path
 // via the committed ABI 5 core (`crates/audit-core/dist/audit_core.wasm`)
 // raw binding with frame output, cache reuse and text; render-only plan cache
 // reuse; backdrop composite draw view; fail-closed errors (no core, synthetic
 // unsupported feature, disposed adapter) with diagnostics.error +
-// previous-frame guard; M363 S2h-4 host-sampled animation/transition scenes in
-// kernel mode (the host sampler owns sampling and the caller transition
+// previous-frame guard; M363 S2h-4 host-sampled animation/transition scenes on
+// the kernel-only path (the host sampler owns sampling and the caller transition
 // registry is not stepped); M413 fail-closed semantics (a stale fallback dep is
 // ignored and cannot rescue); retired ABI 1-4 mock
 // core versions fail closed with CORE_ABI_VERSION_UNSUPPORTED; late
-// setRenderPlanKernel wiring in kernel mode; invalid option negatives.
+// setRenderPlanKernel wiring on the kernel-only path; invalid option negatives.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -205,7 +205,7 @@ function forcedFeatureBinding(feature, nodeId = 2) {
   };
 }
 
-test('M387 runtime: kernel-only frame path (no core fails closed) ignores legacy mode option keys', () => {
+test('M387 runtime: kernel-only frame path (no core fails closed) ignores legacy render-plan mode option keys', () => {
   // No core adapter resolves; extra mode keys are ignored and the frame path
   // stays kernel-only (fail closed without a core, no JS fallback path).
   const defaultRig = makeRig({});
@@ -229,9 +229,9 @@ test('M387 runtime: kernel-only frame path (no core fails closed) ignores legacy
   assert.equal(nullRig.runtime.getStats().renderPlan.mode, 'kernel');
   nullRig.runtime.stop();
 
-  // Extra legacy mode option keys are ignored: construction succeeds and the
-  // engine still runs the pure kernel path (a wired core builds a kernel plan;
-  // no JS planner path exists).
+  // Extra legacy render-plan mode option keys are ignored: construction
+  // succeeds and the engine still runs the pure kernel path (a wired core
+  // builds a kernel plan; no JS planner path exists).
   for (const legacyMode of ['js', 'bogus', 1]) {
     const ignored = makeRig({ mode: legacyMode, deps: { renderPlanCore: V5_BINDING } });
     assert.equal(ignored.runtime.getStats().renderPlan.mode, 'kernel', `renderPlanMode=${String(legacyMode)} is ignored`);
@@ -243,7 +243,7 @@ test('M387 runtime: kernel-only frame path (no core fails closed) ignores legacy
   }
 });
 
-test('M259 runtime: legacy mode option keys are ignored and the kernel-only path still runs', () => {
+test('M259 runtime: legacy render-plan mode option keys are ignored and the kernel-only path still runs', () => {
   const make = (extra) => createAirRuntime({
     styleResolver: { styleOf: () => null },
     layoutEngine: { layoutTree: () => ({ nodes: new Map() }) },
@@ -251,7 +251,7 @@ test('M259 runtime: legacy mode option keys are ignored and the kernel-only path
     now: () => 0,
     ...extra,
   });
-  // Extra legacy mode keys never fail construction and never expose a mode getter.
+  // Extra legacy render-plan mode keys never fail construction and never expose a mode getter.
   for (const value of ['bogus', 1, 'js']) {
     const runtime = make({ renderPlanMode: value });
     assert.equal('renderPlanMode' in runtime, false, `runtime ignores renderPlanMode=${String(value)}`);
@@ -267,7 +267,7 @@ test('M259 runtime: legacy mode option keys are ignored and the kernel-only path
   stale.stop();
 });
 
-test('M259 runtime: kernel mode (Core ABI 5 raw binding) renders frame + cache reuse + text', () => {
+test('M259 runtime: kernel-only (Core ABI 5 raw binding) renders frame + cache reuse + text', () => {
   const kernelRig = makeRig({ text: true, deps: { renderPlanCore: V5_BINDING } });
   assert.equal(kernelRig.runtime.getStats().renderPlan.mode, 'kernel');
   assert.equal('renderPlanMode' in kernelRig.runtime, false, 'runtime exposes no renderPlanMode getter');
@@ -368,7 +368,7 @@ test('M259 runtime: backdrop blur kernel plan draw view excludes composite marke
   kernelRig.runtime.stop();
 });
 
-test('M259 runtime: kernel mode fails closed without a core and on synthetic unsupported features, and host-samples animations', () => {
+test('M259 runtime: kernel-only path fails closed without a core and on synthetic unsupported features, and host-samples animations', () => {
   // No core adapter configured.
   const noCore = makeRig({});
   const noCoreRes = renderRig(noCore);
@@ -395,7 +395,7 @@ test('M259 runtime: kernel mode fails closed without a core and on synthetic uns
   const core = V5_BINDING;
 
   // M363 S2h-4: active animation sampling on an animated element is host-sampled
-  // in kernel mode instead of failing the legacy pre-scan. The keyframes lookup
+  // on the kernel-only path instead of failing the legacy pre-scan. The keyframes lookup
   // resolves nothing here, so the sampled row is static while the plan still
   // carries the JS-equivalent animation meta.
   const animatedRules = [{
@@ -415,7 +415,7 @@ test('M259 runtime: kernel mode fails closed without a core and on synthetic uns
   animRig.runtime.stop();
 
   // M363 S2h-4: a clocked transition registry enables the transition channel in
-  // kernel mode and the host sampler owns the transition state — the caller's
+  // kernel-only path and the host sampler owns the transition state — the caller's
   // registry object is only stepped by the retired JS plan walker.
   let kernelRegistryAdvanceCalls = 0;
   const animRegistryRig = makeRig({
@@ -433,7 +433,7 @@ test('M259 runtime: kernel mode fails closed without a core and on synthetic uns
   const animRegistryRes = renderRig(animRegistryRig);
   assert.equal(animRegistryRes.rendered, true, `host-sampled transition frame renders: ${animRegistryRes.error}`);
   assert.equal(animRegistryRig.runtime.getStats().kernelPlanBuilds, 1);
-  assert.equal(kernelRegistryAdvanceCalls, 0, 'kernel mode never steps the caller-owned JS transition registry');
+  assert.equal(kernelRegistryAdvanceCalls, 0, 'kernel-only path never steps the caller-owned JS transition registry');
   animRegistryRig.runtime.stop();
 
   // A static page (no word 116 animation side rows) stays permitted even when
@@ -463,11 +463,11 @@ test('M413 runtime: removed deps.renderPlanFallback cannot rescue a typed kernel
   rig.runtime.stop();
 });
 
-test('M259 runtime: kernel mode late wiring via setRenderPlanKernel (adapter / raw core binding / legacy handle rejected)', () => {
+test('M259 runtime: kernel-only late wiring via setRenderPlanKernel (adapter / raw core binding / legacy handle rejected)', () => {
   const core = { exports: V5_CORE.exports, memory: V5_CORE.memory };
   const rig = makeRig({});
   assert.equal(rig.runtime.renderPlanCore, null);
-  // Legacy bridge-based kernel handle is rejected in kernel mode.
+  // Legacy bridge-based kernel handle is rejected on the kernel-only path.
   expectKernelError(
     () => rig.runtime.setRenderPlanKernel({ build: () => ({}), invoke: () => ({}) }),
     RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
@@ -503,7 +503,7 @@ function expectKernelError(fn, code, check) {
   });
 }
 
-test('M259/M437 index re-exports the render-plan core adapter API; kernel-mode runtime accepts deps.renderPlanKernel = adapter', () => {
+test('M259/M437 index re-exports the render-plan core adapter API; kernel-only runtime accepts deps.renderPlanKernel = adapter', () => {
   assert.equal(typeof airRuntime.createRenderPlanCoreAdapter, 'function');
   assert.equal(typeof airRuntime.resolveRuntimeRenderPlanCore, 'function');
   assert.equal(typeof airRuntime.normalizeStyleRowForKernel, 'function');
@@ -517,7 +517,7 @@ test('M259/M437 index re-exports the render-plan core adapter API; kernel-mode r
   assert.equal(airRuntime.resolveRuntimeRenderPlanCore({ renderPlanCore: adapter }), adapter);
   assert.equal(airRuntime.resolveRuntimeRenderPlanCore({ renderPlanKernel: adapter }), adapter);
 
-  // Kernel-mode runtime accepts deps.renderPlanKernel = adapter handle.
+  // Kernel-only runtime accepts deps.renderPlanKernel = adapter handle.
   const rig = makeRig({ deps: { renderPlanKernel: adapter } });
   assert.equal(rig.runtime.renderPlanCore, adapter);
   const res = renderRig(rig);
@@ -534,7 +534,7 @@ test('M259/M437 index re-exports the render-plan core adapter API; kernel-mode r
   );
 });
 
-test('M259 runtime: kernel mode works directly with the real style-kernel resolver facade (unconditional pseudo/background providers are not pseudo usage)', () => {
+test('M259 runtime: kernel-only path works directly with the real style-kernel resolver facade (unconditional pseudo/background providers are not pseudo usage)', () => {
   let nextId = 1;
   const el = (tag, cls) => ({
     nodeType: 1, nodeId: nextId++, tagName: tag.toUpperCase(), parentNode: null, childNodes: [],
@@ -557,14 +557,14 @@ test('M259 runtime: kernel mode works directly with the real style-kernel resolv
   });
   runtime.init({ root });
   const res = runtime.renderFrame(1000);
-  assert.equal(res.rendered, true, `kernel mode real resolver frame: ${res.error}`);
+  assert.equal(res.rendered, true, `kernel-only real resolver frame: ${res.error}`);
   assert.equal(res.instanceCount, 1, 'combined background+border box item');
   assert.equal(drawCount, 1);
   assert.equal(runtime.getStats().kernelPlanBuilds, 1);
   runtime.stop();
 });
 
-test('M259 P2: legacy mode option keys are never read and no mode getter exists', () => {
+test('M259 P2: legacy render-plan mode option keys are never read and no mode getter exists', () => {
   const baseDeps = () => ({
     styleResolver: { styleOf: () => null },
     layoutEngine: { layoutTree: () => ({ nodes: new Map() }) },
@@ -617,7 +617,7 @@ test('M259 P2: typed corrupt-core INVALID_OUTPUT_POINTER fails closed (no render
   staleFallback.runtime.stop();
 });
 
-test('M315 runtime: kernel mode stages pseudo elements (before/after) from the real style-kernel resolver facade', () => {
+test('M315 runtime: kernel-only path stages pseudo elements (before/after) from the real style-kernel resolver facade', () => {
   const rules = [
     { selector: '.root', declarations: { 'background-color': 'rgb(10, 20, 30)' } },
     { selector: '.card', declarations: { 'background-color': 'rgb(40, 50, 60)', width: '100px', height: '40px' } },

@@ -33,7 +33,6 @@ function buildAssembly(html, options = {}) {
     rasterizeMissingGlyphs: false,
     precompiledRules: EMPTY_RULES_BYTES,
     unifiedCore: UNIFIED_CORE_V5,
-    renderPlanMode: 'kernel',
     ...options,
   });
   return { gl, platform, handle };
