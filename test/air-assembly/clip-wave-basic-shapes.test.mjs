@@ -502,20 +502,19 @@ test('M915 url()/path()/none never resolve (symbolic policy)', () => {
 // Hostile inputs: caps, overflow, NaN, throwing getters
 // ---------------------------------------------------------------------------
 
-test('M915 polygon vertex cap fails closed above the kernel 64-vertex limit', () => {
+test('M915 polygon vertex cap resolves up to 4096 points and fails closed above', () => {
   assert.equal(MAX_RESOLVED_CLIP_POINTS, 4096);
   // Post-M161 resolveClipPathForBox delegates polygon resolution to the bound
-  // value core kernel, whose clip grammar caps polygons at 64 vertices
-  // (crates/audit-style-kernel/src/values_ext.rs MAX_CLIP_POINTS). The 4096
-  // side-record contract is pinned as an honest todo below.
+  // value core kernel, whose clip grammar now carries dynamic-stride polygons
+  // up to MAX_CLIP_POINTS = 4096 vertices (crates/audit-style-kernel/src/values_ext.rs).
   const atCap = {
     type: 'polygon',
     fillRule: 'nonzero',
-    points: Array.from({ length: 64 }, () => ({ x: len(0), y: len(0) })),
+    points: Array.from({ length: 4096 }, () => ({ x: len(0), y: len(0) })),
   };
   const resolved = resolveClipPathForBox(atCap, BOX, CTX);
   assert.ok(resolved);
-  assert.equal(resolved.points.length, 64);
+  assert.equal(resolved.points.length, 4096);
 
   const overCap = {
     type: 'polygon',
@@ -530,21 +529,6 @@ test('M915 polygon vertex cap fails closed above the kernel 64-vertex limit', ()
   });
   assert.equal(resolveClipPathForBox(hostileIndex, BOX, CTX), null);
 });
-
-test(
-  'M915 polygon vertex cap resolves the 4096-point side-record contract',
-  { todo: 'kernel clip grammar caps polygons at 64 vertices (MAX_CLIP_POINTS) and post-M161 resolveClipPathForBox delegates to the bound adapter, so a 4096-point polygon record resolves to null instead of 4096 points; MAX_RESOLVED_CLIP_POINTS stays 4096 and the pure clipShapeBounds/clipShapeContainsPoint helpers still enforce it' },
-  () => {
-    const atCap = {
-      type: 'polygon',
-      fillRule: 'nonzero',
-      points: Array.from({ length: 4096 }, () => ({ x: len(0), y: len(0) })),
-    };
-    const resolved = resolveClipPathForBox(atCap, BOX, CTX);
-    assert.ok(resolved);
-    assert.equal(resolved.points.length, 4096);
-  },
-);
 
 test('M915 overflow and NaN geometry fails closed; huge boxes stay finite', () => {
   const nanLength = {

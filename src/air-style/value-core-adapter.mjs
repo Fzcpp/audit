@@ -175,7 +175,7 @@ const VALUE_CORE_EXT_STRIDE = Object.freeze({
   gradient: 1184,
   position: 48,
   backgroundSize: 48,
-  clipPath: 2496,
+  clipPath: 448,
   animation: 64,
   transition: 48,
   f64: 16,
@@ -191,7 +191,7 @@ const VALUE_CORE_EXT_STRIDE = Object.freeze({
 });
 const VALUE_CORE_EXT_MAX_LAYERS = 256;
 const VALUE_CORE_EXT_MAX_GRADIENT_STOPS = 32;
-const VALUE_CORE_EXT_MAX_CLIP_POINTS = 64;
+const VALUE_CORE_EXT_MAX_CLIP_POINTS = 4096;
 const VALUE_CORE_EXT_GRADIENT_HEADER_WORDS = 8;
 const VALUE_CORE_EXT_GRADIENT_STOP_WORDS = 9;
 const VALUE_CORE_EXT_CLIP_HEADER_WORDS = 16;
@@ -1470,7 +1470,13 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
         expected: maxCount,
       });
     }
-    if (stride !== expectedStride) {
+    if (expectedStride === null) {
+      if (stride === 0 || stride % 4 !== 0) {
+        throw structuralError(operation, `unexpected record stride ${stride} (expected a non-zero multiple of 4)`, {
+          actual: stride,
+        });
+      }
+    } else if (stride !== expectedStride) {
       throw structuralError(operation, `unexpected record stride ${stride} (expected ${expectedStride})`, {
         expected: expectedStride,
         actual: stride,
@@ -2390,7 +2396,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
   }
 
   function decodeClipPath(envelope, operation) {
-    const stride = VALUE_CORE_EXT_STRIDE.clipPath;
+    const stride = envelope.stride;
     const view = new DataView(envelope.buffer, envelope.ptr, stride);
     const word = (i) => view.getUint32(i * 4, true);
     const shapeKind = word(0);
@@ -2399,6 +2405,15 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const pointCount = word(3);
     const hasRound = word(4);
     const hasRoundVertical = word(5);
+    const expectedStride = shapeKind === 1
+      ? (VALUE_CORE_EXT_CLIP_POINT_BASE + pointCount * 8) * 4
+      : VALUE_CORE_EXT_STRIDE.clipPath;
+    if (stride !== expectedStride) {
+      throw structuralError(operation, `clip-path record stride ${stride} disagrees with the dynamic record length ${expectedStride}`, {
+        actual: stride,
+        expected: expectedStride,
+      });
+    }
     for (let i = 6; i < VALUE_CORE_EXT_CLIP_HEADER_WORDS; i += 1) {
       if (word(i) !== 0) {
         throw structuralError(operation, 'clip-path header reserved word is non-zero', { word: i });
@@ -2506,7 +2521,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       [],
       'one',
       1,
-      VALUE_CORE_EXT_STRIDE.clipPath,
+      null,
       decodeClipPath,
       'parseClipPath',
     );
@@ -3451,7 +3466,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       blob,
       extra,
       'at-least-one',
-      1024,
+      VALUE_CORE_EXT_MAX_CLIP_POINTS + 1,
       VALUE_CORE_EXT_STRIDE.tagged,
       (envelope, operation) => decodeResolvedClipPath(envelope, operation),
       'resolveClipPath',
@@ -3524,9 +3539,15 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     );
   }
 
-  /** Re-encode a parsed clip-path shape into the 2496-byte CLIP record. */
+  /** Re-encode a parsed clip-path shape into the dynamic CLIP record. */
   function encodeClipShapeRecord(shape, operation) {
-    const words = new Uint32Array(VALUE_CORE_EXT_STRIDE.clipPath / 4);
+    let pointCount = 0;
+    if (shape.type === 'polygon') {
+      if (!Array.isArray(shape.points) || shape.points.length < 3
+        || shape.points.length > VALUE_CORE_EXT_MAX_CLIP_POINTS) return null;
+      pointCount = shape.points.length;
+    }
+    const words = new Uint32Array(VALUE_CORE_EXT_CLIP_POINT_BASE + pointCount * 8);
     const textParts = [];
     let textLen = 0;
     const pushText = (s) => {
@@ -3536,9 +3557,20 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       textLen += bytes.length;
       return { off, len: bytes.length };
     };
+    let nonRepresentable = false;
     const setF32 = (wordIdx, value) => {
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        nonRepresentable = true;
+        words[wordIdx] = 0;
+        return;
+      }
       const v = Math.fround(value);
-      words[wordIdx] = new Uint32Array(new Float32Array([Number.isFinite(v) ? v : 0]).buffer)[0];
+      if (!Number.isFinite(v)) {
+        nonRepresentable = true;
+        words[wordIdx] = 0;
+        return;
+      }
+      words[wordIdx] = new Uint32Array(new Float32Array([v]).buffer)[0];
     };
     const writeLen = (wordIdx, rec) => {
       setF32(wordIdx, rec.value);
@@ -3576,12 +3608,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     // Initialize all NO_TEXT calc offsets like the kernel encoder does.
     for (let k = 0; k < 12; k += 1) words[16 + k * 4 + 2] = VALUE_CORE_NO_TEXT;
     for (let s = 0; s < 6; s += 1) words[64 + s * 8 + 4] = VALUE_CORE_NO_TEXT;
-    for (let p = 0; p < 64; p += 1) {
+    for (let p = 0; p < pointCount; p += 1) {
       words[112 + p * 8 + 2] = VALUE_CORE_NO_TEXT;
       words[112 + p * 8 + 6] = VALUE_CORE_NO_TEXT;
     }
     if (shape.type === 'polygon') {
-      if (!Array.isArray(shape.points) || shape.points.length < 3 || shape.points.length > 64) return null;
       words[0] = 1;
       words[2] = shape.fillRule === 'evenodd' ? 1 : 0;
       words[3] = shape.points.length;
@@ -3624,6 +3655,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     } else {
       return null;
     }
+    if (nonRepresentable) return null;
     const header = new Uint8Array(words.buffer);
     return concatBytes([header, ...textParts]);
   }

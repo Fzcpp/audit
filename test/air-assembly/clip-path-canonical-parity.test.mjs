@@ -322,10 +322,9 @@ function polygonVertexCount(css) {
 
 // Kernel clip grammar cap (crates/audit-style-kernel/src/values_ext.rs
 // MAX_CLIP_POINTS). Post-M161 the assembly parser delegates verbatim to the
-// kernel, so polygons above this vertex count are rejected with a typed LIMIT
-// error on both paths; the 4096-point side-record contract is pinned in the
-// honest-todo test below.
-const KERNEL_POLYGON_VERTEX_CAP = 64;
+// kernel; polygons up to this vertex count parse and resolve, above it both
+// paths fail closed with a typed LIMIT error.
+const KERNEL_POLYGON_VERTEX_CAP = 4096;
 
 test('M1453 canonical parity corpus covers >=150 declarations and matches kernel resolveClipPath', () => {
   const corpus = buildParityCorpus();
@@ -381,41 +380,37 @@ test('M1453 canonical parity corpus covers >=150 declarations and matches kernel
     }
   }
   assert.ok(compared >= 600, `expected >=600 (declaration, box) comparisons, got ${compared}`);
-  assert.ok(kernelCapped >= 3, `expected >=3 >64-vertex polygon declarations, got ${kernelCapped}`);
+  assert.equal(kernelCapped, 0, 'no corpus declaration exceeds the 4096-vertex kernel cap');
 });
 
-test('M1453 kernel polygon parser caps at 64 vertices; the delegating assembly parser rejects above the cap', () => {
+test('M1453 kernel polygon parser caps at 4096 vertices; the delegating assembly parser rejects above the cap', () => {
   const decl = (count) => regularPolygonDeclaration(count);
-  const atCap = parseClipPath(decl(64));
-  assert.ok(atCap, 'kernel accepts a 64-vertex polygon');
-  assert.equal(atCap.points.length, 64);
+  const atCap = parseClipPath(decl(4096));
+  assert.ok(atCap, 'kernel accepts a 4096-vertex polygon');
+  assert.equal(atCap.points.length, 4096);
   assert.equal(parseBasicClipPath(decl(64)).points.length, 64, 'assembly keeps the 64-vertex polygon');
+  assert.equal(parseBasicClipPath(decl(65)).points.length, 65, 'assembly keeps the 65-vertex polygon');
+  assert.equal(parseBasicClipPath(decl(160)).points.length, 160, 'assembly keeps the 160-vertex polygon');
   let overCapError = null;
   try {
-    parseClipPath(decl(65));
+    parseClipPath(decl(4097));
   } catch (error) {
     overCapError = error;
   }
-  assert.ok(overCapError, 'kernel rejects a 65-vertex polygon');
+  assert.ok(overCapError, 'kernel rejects a 4097-vertex polygon');
   assert.equal(overCapError.code, VALUE_CORE_ADAPTER_ERROR.LIMIT_EXCEEDED);
-  for (const count of [65, 160]) {
-    let assemblyError = null;
-    try {
-      parseBasicClipPath(decl(count));
-    } catch (error) {
-      assemblyError = error;
-    }
-    assert.ok(assemblyError, `assembly parser rejects the ${count}-vertex polygon`);
-    assert.equal(assemblyError.code, VALUE_CORE_ADAPTER_ERROR.LIMIT_EXCEEDED, `assembly ${count}-gon code`);
+  let assemblyError = null;
+  try {
+    parseBasicClipPath(decl(4097));
+  } catch (error) {
+    assemblyError = error;
   }
-  // Documented src gap: the kernel polygon grammar caps at 64 vertices while
-  // the assembly side-record contract allows 4096. Pinned as a spec
-  // expectation below so the gap stays visible without failing the suite.
+  assert.ok(assemblyError, 'assembly parser rejects the 4097-vertex polygon');
+  assert.equal(assemblyError.code, VALUE_CORE_ADAPTER_ERROR.LIMIT_EXCEEDED, 'assembly 4097-gon code');
 });
 
 test(
-  'M1453 assembly parser keeps the 4096-point polygon contract above the kernel 64-vertex cap',
-  { todo: 'kernel clip grammar caps polygons at 64 vertices (MAX_CLIP_POINTS) and post-M161 parseBasicClipPath delegates verbatim to the adapter, so >64-vertex polygons throw VALUE_CORE_ADAPTER_LIMIT_EXCEEDED instead of resolving to 65/160/4096 points' },
+  'M1453 assembly parser keeps the 4096-point polygon contract up to the kernel cap',
   () => {
     const decl = (count) => regularPolygonDeclaration(count);
     assert.equal(parseBasicClipPath(decl(65)).points.length, 65, 'assembly keeps the 65-vertex polygon');
