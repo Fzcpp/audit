@@ -23,7 +23,6 @@ import {
   SVG_CORE_CAP_SVG,
   SvgRasterError,
 } from '../../src/air-svg/index.mjs';
-import { serializeSvgNode as oracleSerialize } from '../../src/air-svg/serialize.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { makeDoc, fakeDecoder, svgCore } from './helpers.mjs';
@@ -78,7 +77,8 @@ test('serializeSvgNode, raster cache and registry route through the unified core
     host.innerHTML = '<svg viewBox="0 0 24 24"><path d="M0 0" fill="currentColor"/></svg>';
     doc.body.appendChild(host);
     const svg = host.firstChild;
-    const expected = oracleSerialize(svg, { width: 24, color: '#123456' });
+    const expected = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" color="#123456">'
+      + '<path d="M0 0" fill="#123456"/></svg>';
     assert.equal(serializeSvgNode(svg, { width: 24, color: '#123456' }), expected);
     assert.ok(counted.counts.serialize >= 1, 'serializeSvgNode must call air_svg_serialize');
     assert.ok(counted.counts.sessionNew >= 1);
@@ -91,7 +91,11 @@ test('serializeSvgNode, raster cache and registry route through the unified core
     assert.equal(raster.width, 24);
     assert.ok(counted.counts.serialize > before, 'rasterize must call air_svg_serialize');
     const markup = decodeURIComponent(fake.calls[0].slice(PREFIX.length));
-    assert.equal(markup, oracleSerialize(svg, { width: 24, height: 24 }));
+    assert.equal(
+      markup,
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">'
+        + '<path d="M0 0" fill="#000000"/></svg>',
+    );
 
     const beforeRegistry = counted.counts.serialize;
     const registry = createSvgResourceRegistry({ doc, decodeImage: fake.decodeImage });
@@ -99,7 +103,11 @@ test('serializeSvgNode, raster cache and registry route through the unified core
     assert.ok(resource);
     assert.ok(counted.counts.serialize > beforeRegistry, 'registry ensure must call air_svg_serialize');
     const registryMarkup = decodeURIComponent(fake.calls[1].slice(PREFIX.length));
-    assert.equal(registryMarkup, oracleSerialize(svg, { width: 24, height: 24 }));
+    assert.equal(
+      registryMarkup,
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">'
+        + '<path d="M0 0" fill="#000000"/></svg>',
+    );
     assert.equal(counted.counts.sessionNew, counted.counts.sessionFree);
   } finally {
     configureSvgCore(svgCore);
@@ -112,7 +120,8 @@ test('production entry points fail closed without a core and honor explicit per-
   host.innerHTML = '<svg viewBox="0 0 24 24"><path d="M0 0" fill="red"/></svg>';
   doc.body.appendChild(host);
   const svg = host.firstChild;
-  const expected = oracleSerialize(svg, { width: 24 });
+  const expected = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">'
+    + '<path d="M0 0" fill="red"/></svg>';
   clearConfiguredSvgCore();
   try {
     assert.equal(getConfiguredSvgCore(), null);

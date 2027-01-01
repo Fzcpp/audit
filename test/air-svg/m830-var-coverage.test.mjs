@@ -33,7 +33,7 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
-import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
+import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {
   getInlineCoreAdapterProvider,

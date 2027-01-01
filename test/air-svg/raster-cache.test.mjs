@@ -1,7 +1,6 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSvgRasterCache, SvgRasterError } from '../../src/air-svg/index.mjs';
-import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   getInlineCoreAdapterProvider,
@@ -35,7 +34,11 @@ test('rasterize decodes once and serves later calls from cache', async () => {
   assert.equal(first.height, 24);
   assert.ok(first.key.includes('24x24@1'));
   assert.ok(calls[0].startsWith('data:image/svg+xml'));
-  assert.equal(decodeURIComponent(calls[0].slice('data:image/svg+xml;charset=utf-8,'.length)), serializeSvgNode(svg));
+  assert.equal(
+    decodeURIComponent(calls[0].slice('data:image/svg+xml;charset=utf-8,'.length)),
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">'
+      + '<path d="M0 0" fill="red"/></svg>',
+  );
   assert.equal(cache.size(), 1);
   assert.equal(cache.has(svg), true);
 });

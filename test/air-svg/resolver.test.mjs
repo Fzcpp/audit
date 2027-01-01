@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
-import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
+import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
 import { parseSvg, makeDoc } from './helpers.mjs';
 import {
   createInlineCoreAdapter,

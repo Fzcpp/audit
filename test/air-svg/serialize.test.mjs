@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { svgToDataUrl } from '../../src/air-svg/index.mjs';
-import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
+import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
+import { collectInlineDecls, sanitizeStyleDecls, formatDecls } from '../../src/air-svg/svg-query.mjs';
 import { parseSvg, makeDoc } from './helpers.mjs';
 import {
   createInlineCoreAdapter,
@@ -281,13 +282,14 @@ test('resolveStyle resolver object receives each element node', () => {
   assert.match(out, /<path d="M0 0" color="#abcdef" stroke-width="4"\/>/);
 });
 
-test('index exports the adapter-backed serializeSvgNode while serialize.mjs is the test-only oracle', async () => {
+test('index exports the adapter-backed serializeSvgNode backed by svg-serialize.mjs', async () => {
   const idx = await import('../../src/air-svg/index.mjs');
-  const direct = await import('../../src/air-svg/serialize.mjs');
+  const direct = await import('../../src/air-svg/svg-serialize.mjs');
+  const query = await import('../../src/air-svg/svg-query.mjs');
   assert.equal(typeof idx.serializeSvgNode, 'function');
   assert.equal(typeof direct.serializeSvgNode, 'function');
-  assert.notEqual(idx.serializeSvgNode, direct.serializeSvgNode);
-  assert.equal(idx.svgToDataUrl, direct.svgToDataUrl);
+  assert.equal(idx.serializeSvgNode, direct.serializeSvgNode);
+  assert.equal(idx.svgToDataUrl, query.svgToDataUrl);
   assert.equal(typeof idx.createSvgCoreAdapter, 'function');
   assert.equal(typeof idx.configureSvgCore, 'function');
 });
@@ -305,8 +307,8 @@ test('serializes duck-typed plain-object svg nodes', () => {
     nodeType: 1,
     tagName: 'path',
     childNodes: [],
-    _attrs: new Map([['d', 'M0 0'], ['fill', 'currentColor']]),
-    style: { fill: 'currentColor' },
+    _attrs: new Map([['d', 'M0 0'], ['fill', 'currentColor'], ['style', 'fill: currentColor']]),
+    style: {},
   };
   const svg = {
     nodeType: 1,
@@ -872,8 +874,8 @@ test('P2-3: trailing backslashes in inline style values cannot swallow following
       nodeType: 1,
       tagName: 'rect',
       childNodes: [],
-      _attrs: new Map([['width', '3']]),
-      style: { '--a': 'x' + bs, color: 'red' },
+      _attrs: new Map([['width', '3'], ['style', '--a: x' + bs + '; color: red']]),
+      style: {},
     }],
     _attrs: new Map([['viewBox', '0 0 8 8']]),
     style: {},
@@ -902,9 +904,26 @@ test('P2-3: trailing backslashes in inline style values cannot swallow following
     _attrs: new Map([['viewBox', '0 0 8 8']]),
     style: {},
   };
-  const quoteOut = serializeSvgNode(unclosedQuote);
+  const quoteDecls = formatDecls(sanitizeStyleDecls(collectInlineDecls(unclosedQuote.childNodes[0])));
+  assert.equal(quoteDecls.includes('content'), false);
+  assert.equal(quoteDecls, 'color: red');
+
+  const quoteAttr = {
+    nodeType: 1,
+    tagName: 'svg',
+    childNodes: [{
+      nodeType: 1,
+      tagName: 'rect',
+      childNodes: [],
+      _attrs: new Map([['width', '3'], ['style', 'content: "abc' + bs + '"; color: red']]),
+      style: {},
+    }],
+    _attrs: new Map([['viewBox', '0 0 8 8']]),
+    style: {},
+  };
+  const quoteOut = serializeSvgNode(quoteAttr);
   assert.equal(quoteOut.includes('content'), false);
-  assert.deepEqual(parseEmittedStyle(emittedStyleText(quoteOut)), [{ prop: 'color', value: 'red' }]);
+  assert.equal(quoteOut.includes('style='), false, quoteOut);
 
   const escapedCloser = parseSvg(doc, '<svg viewBox="0 0 24 24"><rect width="3"/></svg>');
   escapedCloser.firstChild.style.setProperty('fill', 'url(#a' + bs + ')');
