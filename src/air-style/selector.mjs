@@ -113,6 +113,12 @@ const MAX_SELECTOR_DEPTH = 64;
 const MAX_COMPLEX_PARTS = 256;
 const MAX_MATCH_DEPTH = 512;
 const hasOwnPropFn = Object.prototype.hasOwnProperty;
+const MATCH_CACHE_LIMIT = 2048;
+const lowerCache = new Map();
+const upperCache = new Map();
+const classTokenCache = new Map();
+const asciiLowerCache = new Map();
+const EMPTY_TOKENS = Object.freeze([]);
 
 function isWs(ch) {
   return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
@@ -868,20 +874,30 @@ function attrItemValue(item) {
   return null;
 }
 
-function asciiFoldEquals(name, lowerName) {
-  const n = name.length;
-  if (n !== lowerName.length) return false;
-  for (let i = 0; i < n; i++) {
-    let c = name.charCodeAt(i);
-    if (c >= 65 && c <= 90) c += 32;
-    else if (c >= 128) return name.toLowerCase() === lowerName;
-    if (c !== lowerName.charCodeAt(i)) return false;
+function lowerCached(value) {
+  let lower = lowerCache.get(value);
+  if (lower === undefined) {
+    lower = value.toLowerCase();
+    if (lowerCache.size >= MATCH_CACHE_LIMIT) lowerCache.clear();
+    lowerCache.set(value, lower);
   }
-  return true;
+  return lower;
+}
+
+function upperCached(value) {
+  let upper = upperCache.get(value);
+  if (upper === undefined) {
+    upper = value.toUpperCase();
+    if (upperCache.size >= MATCH_CACHE_LIMIT) upperCache.clear();
+    upperCache.set(value, upper);
+  }
+  return upper;
 }
 
 function attrItemNameMatches(name, lowerName) {
-  return name === lowerName || asciiFoldEquals(name, lowerName);
+  if (name === lowerName) return true;
+  if (name.length !== lowerName.length) return false;
+  return lowerCached(name) === lowerName;
 }
 
 function lookupAttrItems(attrs, lowerName) {
@@ -1001,7 +1017,7 @@ function lookupAttributeRaw(node, lowerName) {
 export function getAttribute(node, name) {
   if (!node || (typeof node !== 'object' && typeof node !== 'function')) return null;
   try {
-    const lower = String(name).toLowerCase();
+    const lower = lowerCached(typeof name === 'string' ? name : String(name));
     const raw = lookupAttributeRaw(node, lower);
     if (raw !== null) return raw;
     if (lower === 'class') {
@@ -1100,26 +1116,31 @@ function isCssWhitespaceCode(c) {
   return c === 32 || c === 9 || c === 10 || c === 12 || c === 13;
 }
 
-function classStringHasToken(raw, token) {
-  const tlen = token.length;
-  if (tlen === 0) return false;
-  for (let i = 0; i < tlen; i++) {
-    const c = token.charCodeAt(i);
-    if (c === 32 || c === 9 || c === 10 || c === 12 || c === 13) return false;
-  }
+function cssTokens(raw) {
+  if (typeof raw !== 'string' || raw.length === 0) return EMPTY_TOKENS;
+  const cached = classTokenCache.get(raw);
+  if (cached !== undefined) return cached;
+  const tokens = [];
   const len = raw.length;
-  if (tlen > len) return false;
-  let from = 0;
-  const limit = len - tlen;
-  while (from <= limit) {
-    const idx = raw.indexOf(token, from);
-    if (idx < 0) return false;
-    const before = idx === 0 ? 32 : raw.charCodeAt(idx - 1);
-    const end = idx + tlen;
-    const after = end === len ? 32 : raw.charCodeAt(end);
-    if ((before === 32 || before === 9 || before === 10 || before === 12 || before === 13)
-      && (after === 32 || after === 9 || after === 10 || after === 12 || after === 13)) return true;
-    from = idx + 1;
+  let i = 0;
+  while (i < len) {
+    while (i < len && isCssWhitespaceCode(raw.charCodeAt(i))) i += 1;
+    if (i >= len) break;
+    const start = i;
+    while (i < len && !isCssWhitespaceCode(raw.charCodeAt(i))) i += 1;
+    tokens.push(raw.slice(start, i));
+  }
+  const frozen = tokens.length === 0 ? EMPTY_TOKENS : Object.freeze(tokens);
+  if (classTokenCache.size >= MATCH_CACHE_LIMIT) classTokenCache.clear();
+  classTokenCache.set(raw, frozen);
+  return frozen;
+}
+
+function classStringHasToken(raw, token) {
+  if (typeof token !== 'string' || token.length === 0) return false;
+  const tokens = cssTokens(raw);
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i] === token) return true;
   }
   return false;
 }
@@ -1127,15 +1148,16 @@ function classStringHasToken(raw, token) {
 function hasClassToken(node, token) {
   // A non-empty className string is authoritative; only fall back to the
   // classList when no string source exists (mirrors getClassName order,
-  // which already consulted the `class` attribute first).
-  if (typeof token !== 'string') return false;
+  // which already consulted the class attribute first).
+  if (typeof token !== 'string' || token.length === 0) return false;
   const fromClassName = classNameString(node);
   if (fromClassName) {
     const fromAttr = lookupAttributeRaw(node, 'class');
     const raw = fromAttr !== null ? fromAttr : fromClassName;
     return raw ? classStringHasToken(raw, token) : false;
   }
-  const raw = getClassName(node);
+  const fromAttr = lookupAttributeRaw(node, 'class');
+  const raw = fromAttr !== null ? fromAttr : enumerableClassListString(node);
   if (raw) return classStringHasToken(raw, token);
   return classListContains(node, token);
 }
@@ -1276,19 +1298,20 @@ function resolvePseudoStatesIncludes(pseudoStates, node, name) {
   return false;
 }
 
-function elementSiblings(node) {
-  const p = parentNodeOf(node);
-  if (!p) return [node];
-  const list = childElements(p);
-  return list.includes(node) ? list : [node];
-}
-
 function elementIndex(node) {
   const p = parentNodeOf(node);
   if (!p) return 1;
-  const siblings = childElements(p);
-  const idx = siblings.indexOf(node);
-  return idx < 0 ? 0 : idx + 1;
+  const list = childNodeList(p);
+  if (!list) return 0;
+  const len = Math.min(list.length, 1000000);
+  let count = 0;
+  for (let i = 0; i < len; i++) {
+    const c = list[i];
+    if (!isElementNode(c)) continue;
+    count += 1;
+    if (c === node) return count;
+  }
+  return 0;
 }
 
 function isRootElement(node) {
@@ -1365,34 +1388,74 @@ function descendantsOf(node) {
   return out;
 }
 
-function filteredSiblings(simple, node, pseudoStates, depth = 0) {
-  const sibs = elementSiblings(node);
-  let list = sibs;
+const siblingFilterTotals = [];
+const siblingFilterLasts = [];
+
+function siblingFilterPosition(simple, node, pseudoStates, depth = 0) {
+  const hasOf = Array.isArray(simple.of);
   const ofType = simple.name === 'nth-of-type' || simple.name === 'nth-last-of-type'
     || simple.name === 'first-of-type' || simple.name === 'last-of-type'
     || simple.name === 'only-of-type';
-  if (Array.isArray(simple.of)) {
-    // Selectors 4 §9.2.1/§9.3: with `of S` the child index counts only
-    // siblings matching S (the element type restriction of :nth-*-of-type
-    // does not apply on top of S - `:nth-of-type(1 of .item)` matches an
-    // <li class=item> that is the 1st .item sibling even when <li>s without
-    // .item precede it in the same-type run; likewise `:nth-child(1 of .item)`
-    // matches a non-first-child <span class=item>).
-    list = list.filter((s) => simple.of.some((c) => matchComplex(c, s, pseudoStates, depth + 1)));
-  } else if (ofType) {
-    const tag = String(node.tagName).toUpperCase();
-    list = sibs.filter((s) => String(s.tagName).toUpperCase() === tag);
+  const tag = !hasOf && ofType ? upperCached(String(node.tagName)) : '';
+  const p = parentNodeOf(node);
+  const list = p ? childNodeList(p) : null;
+  const len = list ? Math.min(list.length, 1000000) : 0;
+  let count = 0;
+  let index = -1;
+  let lastIndex = -1;
+  let inChildren = false;
+  for (let i = 0; i < len; i++) {
+    const s = list[i];
+    if (!isElementNode(s)) continue;
+    if (s === node) inChildren = true;
+    if (hasOf) {
+      // Selectors 4 section 9.2.1/9.3: with "of S" the child index counts
+      // only siblings matching S; the element type restriction of
+      // :nth-*-of-type does not apply on top of S.
+      let matched = false;
+      const ofs = simple.of;
+      for (let j = 0; j < ofs.length; j++) {
+        if (matchComplex(ofs[j], s, pseudoStates, depth + 1)) { matched = true; break; }
+      }
+      if (!matched) continue;
+    } else if (ofType) {
+      if (upperCached(String(s.tagName)) !== tag) continue;
+    }
+    count += 1;
+    if (s === node) {
+      if (index < 0) index = count - 1;
+      lastIndex = count - 1;
+    }
   }
-  return list;
+  if (!inChildren) {
+    if (hasOf) {
+      let matched = false;
+      const ofs = simple.of;
+      for (let j = 0; j < ofs.length; j++) {
+        if (matchComplex(ofs[j], node, pseudoStates, depth + 1)) { matched = true; break; }
+      }
+      if (!matched) {
+        siblingFilterTotals[depth] = 0;
+        siblingFilterLasts[depth] = -1;
+        return -1;
+      }
+    }
+    siblingFilterTotals[depth] = 1;
+    siblingFilterLasts[depth] = 0;
+    return 0;
+  }
+  siblingFilterTotals[depth] = count;
+  siblingFilterLasts[depth] = lastIndex;
+  return index;
 }
 
 function matchNthPseudo(simple, node, pseudoStates, depth = 0) {
-  const list = filteredSiblings(simple, node, pseudoStates, depth + 1);
-  const idx = list.indexOf(node);
+  const idx = siblingFilterPosition(simple, node, pseudoStates, depth + 1);
+  const total = siblingFilterTotals[depth + 1];
   if (idx < 0) return false;
   let index;
   if (simple.name === 'nth-last-child' || simple.name === 'nth-last-of-type') {
-    index = list.length - idx;
+    index = total - idx;
   } else {
     index = idx + 1;
   }
@@ -1406,7 +1469,7 @@ function isEmptyElement(node) {
       const c = kids[i];
       if (!c || typeof c !== 'object') continue;
       if (isElementNode(c)) return false;
-      const tag = typeof c.tagName === 'string' ? c.tagName.toUpperCase() : '';
+      const tag = typeof c.tagName === 'string' ? upperCached(c.tagName) : '';
       const isText = tag === '#TEXT' || tag === '#CDATA_SECTION_NODE'
         || c.nodeType === 3 || c.nodeType === 4;
       if (isText) {
@@ -1505,9 +1568,17 @@ function matchHasChainFrom(parts, combinators, index, node, scope, anchor, pseud
 }
 
 function asciiLowerCase(s) {
-  // Selectors 4 §6.3.1: the `i` flag folds ASCII case only (A-Z -> a-z);
+  // Selectors 4 section 6.3.1: the i flag folds ASCII case only (A-Z -> a-z);
   // non-ASCII letters (e.g. U+212A KELVIN SIGN, U+017F) stay distinct, unlike
-  // Unicode `toLowerCase`.
+  // Unicode toLowerCase.
+  if (typeof s === 'string') {
+    const cached = asciiLowerCache.get(s);
+    if (cached !== undefined) return cached;
+    const folded = s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+    if (asciiLowerCache.size >= MATCH_CACHE_LIMIT) asciiLowerCache.clear();
+    asciiLowerCache.set(s, folded);
+    return folded;
+  }
   return s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
 }
 
@@ -1523,8 +1594,13 @@ function matchAttribute(simple, node) {
   }
   switch (simple.op) {
     case '=': return a === b;
-    case '~=': return b !== '' && !/[\t\n\f\r ]/.test(b) && a.split(/[\t\n\f\r ]+/).includes(b);
-    case '|=': return a === b || (b !== '' && a.startsWith(`${b}-`));
+    case '~=': return classStringHasToken(a, b);
+    case '|=': {
+      if (a === b) return true;
+      if (b === '') return false;
+      if (typeof b !== 'string') return a.startsWith(b + '-');
+      return a.length > b.length && a.charCodeAt(b.length) === 45 && a.startsWith(b);
+    }
     case '^=': return b !== '' && a.startsWith(b);
     case '$=': return b !== '' && a.endsWith(b);
     case '*=': return b !== '' && a.includes(b);
@@ -1536,7 +1612,9 @@ const DISABLEABLE_TAGS = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTG
 
 function tagUpper(node) {
   try {
-    return String((node && node.tagName) || '').toUpperCase();
+    const raw = node && node.tagName;
+    if (typeof raw === 'string') return raw.length === 0 ? '' : upperCached(raw);
+    return String(raw || '').toUpperCase();
   } catch {
     return '';
   }
@@ -1614,24 +1692,41 @@ function matchSimple(simple, node, pseudoStates, depth = 0) {
       if (name === 'last-child') {
         const p = parentNodeOf(node);
         if (!p) return true;
-        const sibs = childElements(p);
-        return sibs.length > 0 && sibs[sibs.length - 1] === node;
+        const list = childNodeList(p);
+        if (!list) return false;
+        for (let i = Math.min(list.length, 1000000) - 1; i >= 0; i--) {
+          const c = list[i];
+          if (isElementNode(c)) return c === node;
+        }
+        return false;
       }
       if (name === 'only-child') {
         const p = parentNodeOf(node);
         if (!p) return true;
-        const sibs = childElements(p);
-        return sibs.length === 1 && sibs[0] === node;
+        const list = childNodeList(p);
+        if (!list) return false;
+        let seen = false;
+        const len = Math.min(list.length, 1000000);
+        for (let i = 0; i < len; i++) {
+          const c = list[i];
+          if (!isElementNode(c)) continue;
+          if (seen || c !== node) return false;
+          seen = true;
+        }
+        return seen;
       }
       if (name === 'first-of-type') {
-        const list = filteredSiblings(simple, node, pseudoStates, depth);
-        return list.length > 0 && list[0] === node;
+        return siblingFilterPosition(simple, node, pseudoStates, depth) === 0;
       }
       if (name === 'last-of-type') {
-        const list = filteredSiblings(simple, node, pseudoStates, depth);
-        return list.length > 0 && list[list.length - 1] === node;
+        siblingFilterPosition(simple, node, pseudoStates, depth);
+        const total = siblingFilterTotals[depth];
+        return total > 0 && siblingFilterLasts[depth] === total - 1;
       }
-      if (name === 'only-of-type') return filteredSiblings(simple, node, pseudoStates, depth).length === 1;
+      if (name === 'only-of-type') {
+        siblingFilterPosition(simple, node, pseudoStates, depth);
+        return siblingFilterTotals[depth] === 1;
+      }
       if (name === 'empty') return isEmptyElement(node);
       if (name === 'root') return isRootElement(node);
       if (NTH_PSEUDOS.has(name)) return matchNthPseudo(simple, node, pseudoStates, depth + 1);
@@ -1667,19 +1762,27 @@ function matchTypeSimple(simple, node) {
   const tn = node.tagName;
   const want = simple.name;
   if (typeof tn === 'string') {
-    if (typeof want === 'string' && tn.length === want.length) {
-      let i = 0;
-      for (; i < tn.length; i++) {
-        let c = tn.charCodeAt(i);
-        if (c > 127) break;
-        if (c >= 97 && c <= 122) c -= 32;
-        if (c !== want.charCodeAt(i)) return false;
+    if (typeof want === 'string') {
+      if (tn.length === want.length) {
+        let i = 0;
+        for (; i < tn.length; i++) {
+          let c = tn.charCodeAt(i);
+          if (c > 127) break;
+          if (c >= 97 && c <= 122) c -= 32;
+          if (c !== want.charCodeAt(i)) return false;
+        }
+        if (i === tn.length) return true;
+      } else {
+        let ascii = true;
+        for (let i = 0; i < tn.length; i++) {
+          if (tn.charCodeAt(i) > 127) { ascii = false; break; }
+        }
+        if (ascii) return false;
       }
-      if (i === tn.length) return true;
     }
-    return tn.toUpperCase() === simple.name;
+    return upperCached(tn) === simple.name;
   }
-  return String(tn).toUpperCase() === simple.name;
+  return upperCached(String(tn)) === simple.name;
 }
 
 function matchCompound(compound, node, pseudoStates, depth = 0) {
