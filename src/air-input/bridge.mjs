@@ -2525,27 +2525,144 @@ export function createAirInputBridge(options = {}) {
     return rectOf(node);
   }
 
-  // 估算容器内容在内容坐标系中的最大右/下边界（M671：有界扫描带矩形后代，上限 4096 节点，防超深/超宽树爆炸）。
-  function contentExtentOf(container, cRect, elRect) {
-    let contentBottom = elRect.y - cRect.y + elRect.height;
-    let contentRight = elRect.x - cRect.x + elRect.width;
+  // position 分类（仅区分 fixed / sticky，其余按普通文档流处理）：
+  // StyleRecord v2 word 2 枚举码（3 absolute / 4 fixed / 5 sticky），或行内
+  // position 字符串 / 旧 POSITION 数值枚举（0..4 = static/relative/absolute/fixed/sticky）。
+  const PLAIN_POSITION_KEYWORDS = ['static', 'relative', 'absolute', 'fixed', 'sticky'];
+  function positionKindOf(node) {
+    try {
+      const raw = styleOf(node);
+      if (isV2StyleRecordLike(raw)) {
+        const words = v2WordsOf(raw);
+        const code = words ? (words[STYLE_V2_WORD.POSITION] >>> 0) : 0;
+        return code === 4 ? 'fixed' : code === 5 ? 'sticky' : null;
+      }
+      if (!raw || typeof raw !== 'object' || isTypedStyleRow(raw)) return null;
+      let p = raw.position;
+      if ((p === undefined || p === null || p === '') && typeof raw.getPropertyValue === 'function') {
+        p = raw.getPropertyValue('position');
+      }
+      if (typeof p === 'string') {
+        const t = p.trim().toLowerCase();
+        return t === 'fixed' || t === 'sticky' ? t : null;
+      }
+      if (typeof p === 'number' && Number.isInteger(p)) {
+        const kw = PLAIN_POSITION_KEYWORDS[p];
+        return kw === 'fixed' || kw === 'sticky' ? kw : null;
+      }
+    } catch { /* 读取异常按普通流处理 */ }
+    return null;
+  }
+
+  // 滚动平移系数探测（M864）：同一套 bridge 既服务 M831 这种「写 scrollTop 后
+  // 后代布局矩形被平移 -scrollTop」的真实布局，也服务只读静态 Map 的既有测试夹具。
+  // 首次以系数 1（M831 口径）假设；观察到滚动量变化时用探针后代的布局位移/滚动位移
+  // 判定系数（平移=1，静态夹具=0），并按容器缓存。仅影响把矩形还原到未滚动内容坐标
+  // 时的回加量，不改变写入本身。
+  const scrollTranslationAnchors = new WeakMap();
+  function scrollProbeOf(container) {
     const stack = [];
     const kids = Array.isArray(container.childNodes) ? container.childNodes : [];
     for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
     let visited = 0;
-    while (stack.length && visited < 4096) {
+    while (stack.length && visited < 256) {
       const node = stack.pop();
       visited += 1;
       if (!node || typeof node !== 'object') continue;
+      if (node.nodeType === 1) {
+        const pk = positionKindOf(node);
+        if (pk === 'fixed' || pk === 'sticky') continue;
+      }
+      const r = scrollRectOf(node);
+      if (r) return r;
+      const ck = Array.isArray(node.childNodes) ? node.childNodes : [];
+      for (let i = ck.length - 1; i >= 0; i -= 1) stack.push(ck[i]);
+    }
+    return null;
+  }
+  function scrollTranslationFactorOf(container, axis, scrollValue) {
+    const s = Number.isFinite(scrollValue) ? scrollValue : readScrollOffsetPx(container, axis);
+    let anchor = scrollTranslationAnchors.get(container);
+    if (!anchor) {
+      anchor = { sx: null, sy: null, px: null, py: null, kx: 1, ky: 1 };
+      scrollTranslationAnchors.set(container, anchor);
+    }
+    const sKey = axis === 'x' ? 'sx' : 'sy';
+    const pKey = axis === 'x' ? 'px' : 'py';
+    const kKey = axis === 'x' ? 'kx' : 'ky';
+    const r = scrollProbeOf(container);
+    const p = r ? (axis === 'x' ? r.x : r.y) : null;
+    if (p !== null && anchor[pKey] !== null && anchor[sKey] !== null) {
+      const ds = s - anchor[sKey];
+      if (Math.abs(ds) > 1e-9) {
+        const dr = anchor[pKey] - p;
+        anchor[kKey] = (dr / ds) > 0.5 ? 1 : 0;
+      }
+    }
+    anchor[sKey] = s;
+    anchor[pKey] = p;
+    return anchor[kKey];
+  }
+  function clipsOverflowAxis(node, axis) {
+    if (!node || typeof node !== 'object' || node.nodeType !== 1) return false;
+    const axes = overflowAxesOf(node);
+    if (!axes) return false;
+    return axis === 'x' ? axes.x !== 'visible' : axes.y !== 'visible';
+  }
+  function effectiveScrollOf(node, axis, raw) {
+    const s = Number.isFinite(raw) ? raw : readScrollOffsetPx(node, axis);
+    // 即使 s === 0 也要记录锚点（0 → 首次滚动 的变化才能判别平移系数）。
+    return s * scrollTranslationFactorOf(node, axis, s);
+  }
+
+  // 估算容器内容在未滚动内容坐标系中的最大右/下边界（M671：有界扫描带矩形后代，
+  // 上限 4096 节点，防超深/超宽树爆炸）。
+  // 坐标推导（M831 rust-layout 15b 后处理）：容器自身 border box（cRect）不随自身
+  // scrollTop/scrollLeft 移动；普通流/绝对定位后代的布局矩形已被级联平移
+  // -sum(截断祖先的 scrollTop/scrollLeft)。设后代静态（未滚动）矩形相对容器原点为
+  // staticOffset，则当前 r.y - cRect.y = staticOffset - effScrollY，故未滚动内容底
+  // （相对 cRect.y，与 cRect.height 同基准相减得 maxScroll）=
+  // (r.y - cRect.y) + r.height + effScrollY = staticOffset + r.height；x 轴同理。
+  // 嵌套截断容器沿后代路径累加各自平移后的滚动量；position:fixed 子树不随滚动平移、
+  // 也不参与滚动范围膨胀（整棵跳过）；position:sticky 被 M831 重新求解/夹取后其视觉盒
+  // 不代表静态占位且桥内无 sticky 元数据，按保守口径不计其溢出膨胀（跳过该节点子树）。
+  function contentExtentOf(container, cRect, elRect, scrollLeft, scrollTop) {
+    const sx = Number.isFinite(scrollLeft) ? scrollLeft : readScrollOffsetPx(container, 'x');
+    const sy = Number.isFinite(scrollTop) ? scrollTop : readScrollOffsetPx(container, 'y');
+    const ownEffX = effectiveScrollOf(container, 'x', sx);
+    const ownEffY = effectiveScrollOf(container, 'y', sy);
+    let contentBottom = elRect ? elRect.y - cRect.y + elRect.height + ownEffY : 0;
+    let contentRight = elRect ? elRect.x - cRect.x + elRect.width + ownEffX : 0;
+    const stack = [];
+    const kids = Array.isArray(container.childNodes) ? container.childNodes : [];
+    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push({ node: kids[i], cumX: ownEffX, cumY: ownEffY });
+    let visited = 0;
+    while (stack.length && visited < 4096) {
+      const entry = stack.pop();
+      visited += 1;
+      const node = entry.node;
+      if (!node || typeof node !== 'object') continue;
+      let nodeEffX = 0;
+      let nodeEffY = 0;
+      if (node.nodeType === 1) {
+        const pk = positionKindOf(node);
+        if (pk === 'fixed' || pk === 'sticky') continue;
+        if (clipsOverflowAxis(node, 'x')) nodeEffX = effectiveScrollOf(node, 'x');
+        if (clipsOverflowAxis(node, 'y')) nodeEffY = effectiveScrollOf(node, 'y');
+      }
       const r = scrollRectOf(node);
       if (r) {
-        const bottom = r.y - cRect.y + r.height;
-        const right = r.x - cRect.x + r.width;
+        const bottom = r.y - cRect.y + r.height + entry.cumY;
+        const right = r.x - cRect.x + r.width + entry.cumX;
         if (bottom > contentBottom) contentBottom = bottom;
         if (right > contentRight) contentRight = right;
       }
       const ck = Array.isArray(node.childNodes) ? node.childNodes : [];
-      for (let i = ck.length - 1; i >= 0; i -= 1) stack.push(ck[i]);
+      if (nodeEffX !== 0 || nodeEffY !== 0) {
+        for (let i = ck.length - 1; i >= 0; i -= 1) stack.push({ node: ck[i], cumX: entry.cumX + nodeEffX, cumY: entry.cumY + nodeEffY });
+      } else {
+        for (let i = ck.length - 1; i >= 0; i -= 1) stack.push({ node: ck[i], cumX: entry.cumX, cumY: entry.cumY });
+      }
     }
     return { contentBottom, contentRight };
   }
@@ -2693,9 +2810,23 @@ export function createAirInputBridge(options = {}) {
   }
 
   // 容器单轴最大滚动偏移：显式 scrollWidth/Height 优先（宿主真实度量），
-  // 否则按后代布局矩形估算内容范围（与 scrollIntoView 同口径）；无矩形信息
-  // 时为 0（不可消费，不伪造）。
-  function scrollRangeMaxOf(node, axis, cRect) {
+  // 否则按后代布局矩形估算未滚动内容范围（与 scrollIntoView 同口径）；无矩形信息
+  // 时为 0（不可消费，不伪造）。cRect 与传入的当前滚动偏移须来自同一次读取时刻。
+  function layoutRangeMaxOf(node, axis, cRect, curLeft, curTop) {
+    if (!cRect) return null;
+    const sx = Number.isFinite(curLeft) ? curLeft : readScrollOffsetPx(node, 'x');
+    const sy = Number.isFinite(curTop) ? curTop : readScrollOffsetPx(node, 'y');
+    const effX = effectiveScrollOf(node, 'x', sx);
+    const effY = effectiveScrollOf(node, 'y', sy);
+    // 种子取未滚动原点（加上平移系数折算后的偏移还原后为 0），避免把当前滚动量本身算作内容下边界。
+    const seed = { x: cRect.x - effX, y: cRect.y - effY, width: 0, height: 0 };
+    const ext = contentExtentOf(node, cRect, seed, sx, sy);
+    return axis === 'x'
+      ? Math.max(0, ext.contentRight - cRect.width)
+      : Math.max(0, ext.contentBottom - cRect.height);
+  }
+
+  function scrollRangeMaxOf(node, axis, cRect, curLeft, curTop) {
     try {
       const size = Number(axis === 'x' ? node.scrollWidth : node.scrollHeight);
       const client = cRect
@@ -2703,12 +2834,7 @@ export function createAirInputBridge(options = {}) {
         : Number(axis === 'x' ? node.clientWidth : node.clientHeight);
       if (Number.isFinite(size) && Number.isFinite(client) && size > client) return size - client;
     } catch { /* 度量读取异常走布局估算 */ }
-    if (!cRect) return 0;
-    const seed = { x: cRect.x, y: cRect.y, width: 0, height: 0 };
-    const ext = contentExtentOf(node, cRect, seed);
-    return axis === 'x'
-      ? Math.max(0, ext.contentRight - cRect.width)
-      : Math.max(0, ext.contentBottom - cRect.height);
+    return layoutRangeMaxOf(node, axis, cRect, curLeft, curTop) ?? 0;
   }
 
   function dispatchScrollNotation(node) {
@@ -2728,10 +2854,16 @@ export function createAirInputBridge(options = {}) {
     let remainingY = deltas.y;
     if (remainingX === 0 && remainingY === 0) return false;
     let consumed = false;
-    const consumeAxis = (node, axis, remaining, cRect) => {
-      const max = scrollRangeMaxOf(node, axis, cRect);
+    // 每次消费轴都重新读取该容器的 cRect 与最新 scrollLeft/scrollTop，保证二者同一时刻，
+    // 不混用上一次滚动（或 x 轴写入触发布局刷新）前的旧矩形与新滚动偏移。
+    const consumeAxis = (node, axis, remaining) => {
+      const cRect = scrollRectOf(node);
+      if (!cRect) return 0;
+      const curLeft = readScrollOffsetPx(node, 'x');
+      const curTop = readScrollOffsetPx(node, 'y');
+      const cur = axis === 'x' ? curLeft : curTop;
+      const max = scrollRangeMaxOf(node, axis, cRect, curLeft, curTop);
       if (!(max > 0)) return 0;
-      const cur = readScrollOffsetPx(node, axis);
       const next = clampScroll(cur + remaining, max);
       if (next === cur) return 0;
       return writeScrollOffsetPx(node, axis, next);
@@ -2743,10 +2875,9 @@ export function createAirInputBridge(options = {}) {
       const canX = gesture.x || isRoot;
       const canY = gesture.y || isRoot;
       if (!canX && !canY) continue;
-      const cRect = scrollRectOf(node);
       let nodeChanged = false;
       if (remainingX !== 0 && canX) {
-        const applied = consumeAxis(node, 'x', remainingX, cRect);
+        const applied = consumeAxis(node, 'x', remainingX);
         if (applied !== 0) {
           remainingX -= applied;
           nodeChanged = true;
@@ -2754,7 +2885,7 @@ export function createAirInputBridge(options = {}) {
         }
       }
       if (remainingY !== 0 && canY) {
-        const applied = consumeAxis(node, 'y', remainingY, cRect);
+        const applied = consumeAxis(node, 'y', remainingY);
         if (applied !== 0) {
           remainingY -= applied;
           nodeChanged = true;
@@ -2926,8 +3057,9 @@ export function createAirInputBridge(options = {}) {
     const elRect = scrollRectOf(el);
     if (!elRect) return;
     // 容器层：沿祖先链自近及远对所有可滚动祖先做最小滚动（内层先滚，外层再把内层可见区纳入）。
-    // 注意：air-vnode/LK2 布局矩形不含 scrollTop 平移，因此内层写入 scrollTop 后 elRect 不变，
-    // 外层可见性按内层容器矩形与外层偏移合并计算；无布局矩形时跳过对应祖先。
+    // M831 后布局矩形已含 -scrollTop/-scrollLeft 屏幕平移：每轮处理祖先 cur 时重读 el 当前矩形
+    // （内层写入 scrollTop 后 el 相对外层的位置也随之移动），并把 curTop/curLeft 加回
+    // el 相对 cRect 的偏移还原未滚动内容坐标（窗口即 [curTop, curTop + cRect.height]）。
     let cur = el.parentNode;
     let guard = 0;
     while (cur && typeof cur === 'object' && cur.nodeType === 1 && guard < 100000) {
@@ -2935,16 +3067,26 @@ export function createAirInputBridge(options = {}) {
       const axes = overflowAxesOf(cur);
       if (axes && (isScrollableAxis(axes.x) || isScrollableAxis(axes.y))) {
         const cRect = scrollRectOf(cur);
-        if (cRect) {
+        const elNow = scrollRectOf(el) || elRect;
+        if (cRect && elNow) {
           let curTop = 0;
           let curLeft = 0;
           try { const v = Number(cur.scrollTop); if (Number.isFinite(v)) curTop = v; } catch { curTop = 0; }
           try { const v = Number(cur.scrollLeft); if (Number.isFinite(v)) curLeft = v; } catch { curLeft = 0; }
-          const ext = contentExtentOf(cur, cRect, elRect);
+          const effLeft = effectiveScrollOf(cur, 'x', curLeft);
+          const effTop = effectiveScrollOf(cur, 'y', curTop);
+          const seed = { x: cRect.x - effLeft, y: cRect.y - effTop, width: 0, height: 0 };
+          const ext = contentExtentOf(cur, cRect, seed, curLeft, curTop);
           const maxScrollTop = isScrollableAxis(axes.y) ? Math.max(0, ext.contentBottom - cRect.height) : 0;
           const maxScrollLeft = isScrollableAxis(axes.x) ? Math.max(0, ext.contentRight - cRect.width) : 0;
           if (maxScrollTop > 0 || maxScrollLeft > 0) {
-            const target = scrollTargetInContainer(elRect, cRect, curTop, curLeft, maxScrollTop, maxScrollLeft);
+            const elUnscrolled = {
+              x: elNow.x + effLeft,
+              y: elNow.y + effTop,
+              width: elNow.width,
+              height: elNow.height,
+            };
+            const target = scrollTargetInContainer(elUnscrolled, cRect, curTop, curLeft, maxScrollTop, maxScrollLeft);
             if (target.top !== curTop || target.left !== curLeft) {
               writeContainerScroll(cur, target.top, target.left);
             }
