@@ -810,6 +810,69 @@ function weightRankFor(faceBounds, requested) {
   return [2, -max];
 }
 
+const FACE_MATCH_MEMO_LIMIT = 128;
+const FACE_STYLE_SLOTS = Object.freeze({ normal: 0, italic: 1, oblique: 2 });
+const FACE_MEMO_FIELDS = Object.freeze([
+  'family', 'weightMin', 'weightMax', 'weightRange', 'fontWeightRange',
+  'weight', 'fontWeight', 'style', 'fontStyle', 'unicodeRange',
+]);
+const faceMatchMemo = new Map();
+const faceMatchArrayIds = new WeakMap();
+let faceMatchArraySeq = 0;
+
+function faceMatchArrayId(faces) {
+  let id = faceMatchArrayIds.get(faces);
+  if (id === undefined) {
+    faceMatchArraySeq += 1;
+    id = faceMatchArraySeq;
+    faceMatchArrayIds.set(faces, id);
+  }
+  return id;
+}
+
+function snapshotFaceFields(faces) {
+  const out = new Array(faces.length);
+  for (let index = 0; index < faces.length; index += 1) {
+    const face = faces[index];
+    if (!face || typeof face !== 'object') {
+      out[index] = null;
+      continue;
+    }
+    const snap = new Array(FACE_MEMO_FIELDS.length);
+    for (let field = 0; field < FACE_MEMO_FIELDS.length; field += 1) {
+      snap[field] = tryGet(face, FACE_MEMO_FIELDS[field]);
+    }
+    out[index] = snap;
+  }
+  return out;
+}
+
+function memoEntryMatches(entry, faces) {
+  const refs = entry.faces;
+  if (refs.length !== faces.length) return false;
+  const fields = entry.fields;
+  for (let index = 0; index < refs.length; index += 1) {
+    const face = faces[index];
+    if (refs[index] !== face) return false;
+    const snap = fields[index];
+    if (snap === null) continue;
+    for (let field = 0; field < FACE_MEMO_FIELDS.length; field += 1) {
+      if (!Object.is(tryGet(face, FACE_MEMO_FIELDS[field]), snap[field])) return false;
+    }
+  }
+  return true;
+}
+
+function storeFaceMatchMemo(faces, key, result) {
+  if (faceMatchMemo.has(key)) {
+    faceMatchMemo.delete(key);
+  } else if (faceMatchMemo.size >= FACE_MATCH_MEMO_LIMIT) {
+    const oldest = faceMatchMemo.keys().next().value;
+    if (oldest !== undefined) faceMatchMemo.delete(oldest);
+  }
+  faceMatchMemo.set(key, { faces: faces.slice(), fields: snapshotFaceFields(faces), result });
+}
+
 export function matchBestFontFace(faces, options = {}) {
   try {
     if (!Array.isArray(faces) || faces.length === 0) return null;
@@ -818,6 +881,7 @@ export function matchBestFontFace(faces, options = {}) {
     const styleRaw = tryGet(opts, 'style');
     const familyRaw = tryGet(opts, 'family');
     const codePointRaw = tryGet(opts, 'codePoint');
+    const stretchRaw = tryGet(opts, 'stretch');
     const requestedWeight = clampFontWeight(weightRaw === HOSTILE_GET ? undefined : weightRaw);
     const requestedStyle = normalizeStyleForMatch(styleRaw === HOSTILE_GET ? undefined : styleRaw);
     const requestedFamily = familyRaw === HOSTILE_GET ? undefined : familyRaw;
@@ -825,50 +889,75 @@ export function matchBestFontFace(faces, options = {}) {
       ? normalizeFaceFamilyKey(requestedFamily)
       : null;
     const codePoint = codePointRaw === HOSTILE_GET ? null : normalizeCodePoint(codePointRaw);
-    const candidates = [];
+    const stretchKey = stretchRaw === HOSTILE_GET ? null : normalizeStretchValue(stretchRaw);
+    const memoKey = JSON.stringify([
+      faceMatchArrayId(faces), familyKey, requestedWeight, requestedStyle, stretchKey, codePoint,
+    ]);
+    const memoEntry = faceMatchMemo.get(memoKey);
+    if (memoEntry !== undefined && memoEntryMatches(memoEntry, faces)) return memoEntry.result;
+    const styleOrder = FONT_STYLE_FALLBACK_ORDER[requestedStyle] || ['normal', 'oblique', 'italic'];
+    const bestCoveredFace = [null, null, null];
+    const bestCoveredRank = [null, null, null];
+    const bestAllFace = [null, null, null];
+    const bestAllRank = [null, null, null];
+    let hasCovered = false;
     for (let index = 0; index < faces.length; index += 1) {
       const face = faces[index];
+      if (!face || typeof face !== 'object') continue;
+      let bounds;
+      let style;
       try {
-        if (!face || typeof face !== 'object') continue;
         const faceFamily = tryGet(face, 'family');
         if (faceFamily === HOSTILE_GET) continue;
         if (familyKey !== null && normalizeFaceFamilyKey(faceFamily) !== familyKey) continue;
-        const bounds = faceWeightBoundsForMatch(face);
+        bounds = faceWeightBoundsForMatch(face);
         if (bounds === null) continue;
-        const style = faceStyleForMatch(face);
+        style = faceStyleForMatch(face);
         if (style === null) continue;
-        candidates.push({ face, index, bounds, style });
       } catch (_err) {
         continue;
       }
-    }
-    if (candidates.length === 0) return null;
-    let pool = candidates;
-    if (codePoint !== null) {
-      const filtered = candidates.filter((candidate) => {
+      let covered = false;
+      if (codePoint !== null) {
         try {
-          return faceCoversCodePoint(candidate.face, codePoint);
+          covered = faceCoversCodePoint(face, codePoint);
         } catch (_err) {
-          return false;
-        }
-      });
-      if (filtered.length > 0) pool = filtered;
-    }
-    for (const styleName of fontStyleFallbackOrder(requestedStyle)) {
-      const group = pool.filter((candidate) => candidate.style === styleName);
-      if (group.length === 0) continue;
-      let best = null;
-      let bestRank = null;
-      for (const candidate of group) {
-        const rank = weightRankFor(candidate.bounds, requestedWeight);
-        if (bestRank === null || compareWeightRank(rank, bestRank) < 0) {
-          best = candidate;
-          bestRank = rank;
+          covered = false;
         }
       }
-      return best ? best.face : null;
+      const slot = FACE_STYLE_SLOTS[style];
+      if (slot === undefined) {
+        if (covered) hasCovered = true;
+        continue;
+      }
+      const rank = weightRankFor(bounds, requestedWeight);
+      const allRank = bestAllRank[slot];
+      if (allRank === null || compareWeightRank(rank, allRank) < 0) {
+        bestAllRank[slot] = rank;
+        bestAllFace[slot] = face;
+      }
+      if (covered) {
+        hasCovered = true;
+        const coveredRank = bestCoveredRank[slot];
+        if (coveredRank === null || compareWeightRank(rank, coveredRank) < 0) {
+          bestCoveredRank[slot] = rank;
+          bestCoveredFace[slot] = face;
+        }
+      }
     }
-    return null;
+    let result = null;
+    const poolFaces = hasCovered ? bestCoveredFace : bestAllFace;
+    for (let orderIndex = 0; orderIndex < styleOrder.length; orderIndex += 1) {
+      const slot = FACE_STYLE_SLOTS[styleOrder[orderIndex]];
+      if (slot === undefined) continue;
+      const picked = poolFaces[slot];
+      if (picked !== null) {
+        result = picked;
+        break;
+      }
+    }
+    storeFaceMatchMemo(faces, memoKey, result);
+    return result;
   } catch (_err) {
     return null;
   }
