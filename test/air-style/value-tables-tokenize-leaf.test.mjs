@@ -1,9 +1,9 @@
 /**
- * VALTAB: cutover leaf test for src/air-style/value-tables.mjs and
+ * VALTAB: leaf test for src/air-style/value-tables.mjs and
  * src/air-style/value-tokenize.mjs.
  *
  * Self-contained: every expected base snapshot below was captured from the
- * pre-cutover JS value module export surface and embedded verbatim, so this
+ * retired JS value module export surface and embedded verbatim, so this
  * test passes in a clean git clone with no external paths.
  */
 import test from 'node:test';
