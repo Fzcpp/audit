@@ -1075,7 +1075,6 @@ function createAssemblyFontAssetHandle(overrides = {}) {
     platform,
     html: '<div style="width:200px;height:40px">A</div>',
     precompiledRules: EMPTY_RULES_BYTES,
-    renderPlanMode: 'kernel',
     styleKernel: { exports: coreV5Exports, memory: coreV5Exports.memory },
     ...overrides,
   });

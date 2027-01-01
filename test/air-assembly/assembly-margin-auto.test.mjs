@@ -568,7 +568,6 @@ test('CSB2: StyleKernelResolverError from a layout env hook propagates through t
     shaperWasmBytes: WASM,
     html: '<div class="c"></div>',
     precompiledRules: baked.bytes,
-    renderPlanMode: 'kernel',
     unifiedCore: unifiedCore(),
   });
   try {

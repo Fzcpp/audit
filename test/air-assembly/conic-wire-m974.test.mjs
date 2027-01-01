@@ -85,7 +85,6 @@ function build(options = {}) {
     html: options.html === undefined ? '' : options.html,
     precompiledRules: bakeCssTextsToPrecompiledTable(options.cssTexts || []).bytes,
     viewport: options.viewport,
-    renderPlanMode: 'kernel',
     unifiedCore: unifiedCore(),
   });
   return { gl, platform, handle };
