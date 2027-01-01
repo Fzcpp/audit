@@ -137,8 +137,21 @@ function consumeCssEscapeEnd(s, i) {
   }
   return i + 2;
 }
-/** 按顶层空白切分（括号/引号/转义内空白不切；仅用于已存值的本地读合成）。 */
+const STYLE_VALUE_CACHE_LIMIT = 1024;
+const WHITESPACE_SPLIT_CACHE = new Map();
+const COMMA_SPLIT_CACHE = new Map();
+const COLLAPSED_VALUES_CACHE = new Map();
+const RADIUS_VALUE_CACHE = new Map();
+/** 有界 Map memo：超容量整表清空；键为纯字符串，Map 键不触碰原型链。 */
+function boundedCacheSet(cache, key, value) {
+  if (cache.size >= STYLE_VALUE_CACHE_LIMIT) cache.clear();
+  cache.set(key, value);
+  return value;
+}
+/** 按顶层空白切分（括号/引号/转义内空白不切；仅用于已存值的本地读合成）；缓存数组冻结，调用方无法篡改。 */
 function splitTopLevelWhitespace(text) {
+  const cached = WHITESPACE_SPLIT_CACHE.get(text);
+  if (cached !== undefined) return cached;
   const out = [];
   let depth = 0; let quote = null; let cur = '';
   for (let i = 0; i < text.length;) {
@@ -157,9 +170,11 @@ function splitTopLevelWhitespace(text) {
     i++;
   }
   if (cur) out.push(cur);
-  return out;
+  return boundedCacheSet(WHITESPACE_SPLIT_CACHE, text, Object.freeze(out));
 }
 function splitTopLevelCommas(text) {
+  const cached = COMMA_SPLIT_CACHE.get(text);
+  if (cached !== undefined) return cached;
   const out = [];
   let depth = 0; let quote = null; let cur = '';
   for (let i = 0; i < text.length;) {
@@ -174,7 +189,7 @@ function splitTopLevelCommas(text) {
     i++;
   }
   out.push(cur);
-  return out;
+  return boundedCacheSet(COMMA_SPLIT_CACHE, text, Object.freeze(out));
 }
 /** shorthand 名 -> 其长手存储名列表（仅用于本地条目移除、落位与读合成，非语法展开）。 */
 const SHORTHAND_LONGHAND_MAP = Object.freeze({
@@ -200,23 +215,32 @@ function longhandsOfShorthand(camelName) {
     : undefined;
 }
 function collapseLonghandValues(values) {
+  if (values.length !== 4 && values.length !== 2) return null;
+  const key = JSON.stringify(values);
+  const cached = COLLAPSED_VALUES_CACHE.get(key);
+  if (cached !== undefined) return cached;
+  let out;
   if (values.length === 4) {
     const [t, r, b, l] = values;
-    if (t === r && r === b && b === l) return t;
-    if (t === b && r === l) return `${t} ${r}`;
-    if (r === l) return `${t} ${r} ${b}`;
-    return `${t} ${r} ${b} ${l}`;
+    if (t === r && r === b && b === l) out = t;
+    else if (t === b && r === l) out = `${t} ${r}`;
+    else if (r === l) out = `${t} ${r} ${b}`;
+    else out = `${t} ${r} ${b} ${l}`;
+  } else {
+    out = values[0] === values[1] ? values[0] : `${values[0]} ${values[1]}`;
   }
-  if (values.length === 2) {
-    return values[0] === values[1] ? values[0] : `${values[0]} ${values[1]}`;
-  }
-  return null;
+  return boundedCacheSet(COLLAPSED_VALUES_CACHE, key, out);
 }
 function normalizeRadiusLonghandValue(value) {
-  const tokens = splitTopLevelWhitespace(String(value == null ? '' : value).trim());
-  if (tokens.length === 1) return tokens[0];
-  if (tokens.length === 2) return tokens[0] === tokens[1] ? tokens[0] : `${tokens[0]} ${tokens[1]}`;
-  return null;
+  const raw = String(value == null ? '' : value).trim();
+  const cached = RADIUS_VALUE_CACHE.get(raw);
+  if (cached !== undefined) return cached;
+  const tokens = splitTopLevelWhitespace(raw);
+  let out;
+  if (tokens.length === 1) out = tokens[0];
+  else if (tokens.length === 2) out = tokens[0] === tokens[1] ? tokens[0] : `${tokens[0]} ${tokens[1]}`;
+  else out = null;
+  return boundedCacheSet(RADIUS_VALUE_CACHE, raw, out);
 }
 
 function requireInlineCoreAdapter(operation) {
