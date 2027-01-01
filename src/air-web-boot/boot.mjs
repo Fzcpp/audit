@@ -191,11 +191,12 @@
  * and multi forms may be combined. An explicitly requested URL asset that fails
  * to fetch or yields no bytes fails closed with
  * `AIR_WEB_BOOT_FONT_ASSET_LOAD_FAILED` (never a silent fallback to shaper or
- * guessed metrics). Legacy raw-face/shaper/metric options (`shaperWasmBytes`,
- * `shaper`, `fontBytes`, `fontFaces`, `fontFamilies`, `metricsProvider`,
- * `strictFontAsset`, `rasterizeGlyph`, `rasterizeMissingGlyphs`, `legacyWasm`)
+ * guessed metrics). Legacy raw-face/shaper/metric options (`shaper`,
+ * `fontBytes`, `fontFaces`, `fontFamilies`, `metricsProvider`,
+ * `strictFontAsset`, `rasterizeGlyph`, `rasterizeMissingGlyphs`)
  * are removed and fail closed with `AIR_WEB_BOOT_INVALID_OPTIONS` — the baked
- * FontAsset contract (plus the unified core) supersedes them. A boot without
+ * FontAsset contract (plus the unified core) supersedes them. Unknown extra
+ * option properties are ignored by the JS option object. A boot without
  * FontAsset metrics still needs the unified core; otherwise init fails closed
  * with `SHAPER_REQUIRED` (the default real-assembly path boots the unified
  * core, M183).
@@ -391,10 +392,9 @@
  * `input.unifiedCore`, or `options.coreWasm` / `input.coreWasm`) stay
  * supported and remain mutually exclusive; absent all three, boot resolves
  * the default core candidates unless the caller supplied an explicit layout
- * wasm input (layout bytes, modules, instances or exports; the legacy
- * shaper/font/`legacyWasm` options are removed and fail closed, and the
- * `layoutWasmUrl` standalone-kernel opt-in is retired and fails closed with
- * `AIR_WEB_BOOT_INVALID_OPTIONS`). Custom
+ * wasm input (layout bytes, modules, instances or exports; legacy raw
+ * shaper/font options are removed and fail closed, and the unified core is the
+ * only wasm source — there is no standalone layout kernel fetch path). Custom
  * `deps.createAssembly` factories keep the legacy opt-in behavior (pass an
  * explicit core form to forward a core to a custom factory). Init resolves
  * candidates via `resolveCoreWasmUrlCandidates` (default relative path from
@@ -431,25 +431,17 @@
  * wrapping, RENDER-capability runtime deps when a resolver is supplied, and
  * the layout auto-loader exemption); pre-resolved `options.renderPlanCore` /
  * `options.renderPlanKernel` are forwarded verbatim to the assembly so the runtime
- * render-plan core adapter can resolve from the core. M266/M387: `options.renderPlanMode`
- * (`'kernel'` default since M387; M510 kernel-only — `'js'` is retired and
- * rejected at factory time) is validated at factory time (invalid values fail
- * closed `AIR_WEB_BOOT_INVALID_OPTIONS`) and forwarded verbatim to the assembly
- * options (unset keys stay absent, so the assembly's default kernel mode
- * applies). M275: `options.styleKernelMode` (`'kernel'` default since M453;
- * M510 kernel-only — `'js'` is retired and rejected at factory time) is
- * validated at factory time the same way (invalid values fail closed
- * `AIR_WEB_BOOT_INVALID_OPTIONS`) and forwarded verbatim to the assembly
- * options (unset keys stay absent); the effective mode is reported in
- * diagnostics `styleKernelMode`. M320: diagnostics
- * also reports the effective `renderPlanMode` and the render-plan fail-closed
+ * render-plan core adapter can resolve from the core. The engine is
+ * kernel-only (no JS style/layout/render-plan fallback path exists): style
+ * resolution, layout and render planning always run on the unified kernel.
+ * M320: diagnostics report the render-plan fail-closed
  * telemetry aggregate `renderPlan` (assembly stats); frame failure records in
  * `boot.errors` / diagnostics `errors` and frame results carry structured
  * `feature` / `featureName` / `nodeId` / `reason` / `stage` fields from typed
  * RenderPlanCoreError failures. Explicit layout wasm
  * inputs (bytes/module/instance/exports) forward verbatim to the assembly;
- * the standalone `audit_layout_kernel.wasm` fetch path is retired (S5-7d) and
- * `layoutWasmUrl` fails closed at factory time. The `deps.loadCoreWasm` seam
+ * the standalone `audit_layout_kernel.wasm` fetch path is retired (S5-7d).
+ * The `deps.loadCoreWasm` seam
  * (function) replaces the core-loader call for hosts that instantiate cores
  * themselves; `deps.WebAssembly` / `options.WebAssembly` is forwarded as the
  * injected WA namespace (`null` explicitly disables the ambient fallback).
@@ -912,8 +904,8 @@ function validateFactoryInput(input) {
   // code points always throw FontAssetMissingAdvanceError; no relaxed mode).
   // Passing any of these fails closed.
   const LEGACY_BOOT_OPTION_KEYS = [
-    'shaperWasmBytes', 'shaper', 'fontBytes', 'fontFaces', 'fontFamilies',
-    'metricsProvider', 'strictFontAsset', 'rasterizeGlyph', 'rasterizeMissingGlyphs', 'legacyWasm',
+    'shaper', 'fontBytes', 'fontFaces', 'fontFamilies',
+    'metricsProvider', 'strictFontAsset', 'rasterizeGlyph', 'rasterizeMissingGlyphs',
   ];
   const passedLegacyKeys = LEGACY_BOOT_OPTION_KEYS.filter((key) => (
     (input[key] !== undefined && input[key] !== null)
@@ -982,34 +974,9 @@ function validateFactoryInput(input) {
   validateFn('findMainCanvas', options.findMainCanvas);
   validateFn('getStyleOf', options.getStyleOf);
   validateFn('decodeImage', options.decodeImage);
-  // M266/M387/M510: render-plan mode (M259 runtime deps) is kernel-only —
-  // 'js' is retired (M482 runtime rejects it) and rejected fail-closed here at
-  // entry; validated values forward verbatim to the assembly (unset keys stay
-  // absent, so the default 'kernel' mode applies).
-  // M275/M510: style kernel mode (M260 assembly option; default 'kernel' since
-  // M453) is kernel-only for the same reason (M508 assembly rejects 'js').
-  const describeOptionValue = (value) => {
-    try {
-      const json = JSON.stringify(value);
-      return json === undefined ? String(value) : json;
-    } catch (_stringifyError) {
-      return String(value);
-    }
-  };
-  if (options.renderPlanMode !== undefined && options.renderPlanMode !== null
-    && options.renderPlanMode !== 'kernel') {
-    throw airWebBootError(
-      CODES.INVALID_OPTIONS,
-      `createAirGameBoot: options.renderPlanMode 'js' is retired; only 'kernel' is accepted (received ${describeOptionValue(options.renderPlanMode)})`,
-    );
-  }
-  if (options.styleKernelMode !== undefined && options.styleKernelMode !== null
-    && options.styleKernelMode !== 'kernel') {
-    throw airWebBootError(
-      CODES.INVALID_OPTIONS,
-      `createAirGameBoot: options.styleKernelMode 'js' is retired; only 'kernel' is accepted (received ${describeOptionValue(options.styleKernelMode)})`,
-    );
-  }
+  // Kernel-only: the engine has no JS style/render-plan fallback path, so
+  // there are no mode knobs to validate or forward; extra option properties
+  // are ignored by the JS options object.
   // M897: keyframes providers accept the shapes air-runtime's lookup accepts
   // (function `(name) => frames`, Map, plain `{ name: frames }` object, or a
   // `[{ name, frames }]` list); primitives fail closed.
@@ -1314,23 +1281,8 @@ function validateFactoryInput(input) {
   const layoutWasmModule = input.layoutWasmModule !== undefined ? input.layoutWasmModule : options.layoutWasmModule;
   const layoutWasmInstance = input.layoutWasmInstance !== undefined ? input.layoutWasmInstance : options.layoutWasmInstance;
   const layoutExports = input.layoutExports !== undefined ? input.layoutExports : options.layoutExports;
-  // S5-7d final form: the standalone layout kernel fetch path is retired. The
-  // legacy `layoutWasmUrl` opt-in (top-level, options or layoutOptions) fails
-  // closed with a typed error; the unified core is the only layout wasm source.
-  const layoutOptionsForLegacyCheck = isObjectLike(options.layoutOptions) && !Array.isArray(options.layoutOptions)
-    ? options.layoutOptions
-    : null;
-  for (const [label, raw] of [
-    ['input.layoutWasmUrl', input.layoutWasmUrl],
-    ['options.layoutWasmUrl', options.layoutWasmUrl],
-    ['options.layoutOptions.layoutWasmUrl', layoutOptionsForLegacyCheck ? layoutOptionsForLegacyCheck.layoutWasmUrl : undefined],
-  ]) {
-    if (raw === undefined || raw === null) continue;
-    throw airWebBootError(
-      CODES.INVALID_OPTIONS,
-      `createAirGameBoot: ${label} is retired; the unified persistent core audit_core.wasm is the only layout wasm source`,
-    );
-  }
+  // S5-7d final form: there is no standalone layout kernel fetch path; the
+  // unified core is the only layout wasm source.
   // M109 wasm.br fallback opt-in: `wasmBr`/`allowWasmBr` booleans or an
   // injected brotli decompressor (`decompressBrotli`/`decompressBr`,
   // input or options). A non-boolean flag or non-function decompressor
@@ -1358,7 +1310,7 @@ function validateFactoryInput(input) {
   // three, the real AIR1 assembly resolves the default
   // `CORE_WASM_RELATIVE_PATH` candidates unless the caller
   // supplied explicit layout wasm inputs (layout bytes, exports, instances or
-  // modules; `layoutWasmUrl` is retired and fails closed above). A custom
+  // modules). A custom
   // `deps.createAssembly` factory never receives the implicit default core
   // (pass an explicit core form to forward one). Unknown shapes fail closed
   // at factory time.
@@ -1392,8 +1344,7 @@ function validateFactoryInput(input) {
   // keeps the explicit-source path (no implicit core fetch); the unified core
   // still wins when one of the three explicit core forms is also supplied
   // (explicit layout bytes keep winning over core capabilities inside the
-  // assembly). S5-7d: `layoutWasmUrl` is rejected above and no standalone
-  // layout kernel is ever fetched.
+  // assembly). S5-7d: no standalone layout kernel is ever fetched.
   const LEGACY_LAYOUT_INPUT_KEYS = [
     'layoutCore', 'core', 'unifiedCore',
     'layoutExports', 'wasmExports', 'layoutWasmExports', 'exports', 'coreExports',
@@ -1544,7 +1495,6 @@ function validateFactoryInput(input) {
     getKeyframes: options.getKeyframes !== undefined && options.getKeyframes !== null ? options.getKeyframes : (deps.getKeyframes !== undefined && deps.getKeyframes !== null ? deps.getKeyframes : null),
     safeAreaOption: options.safeArea !== undefined && options.safeArea !== null ? options.safeArea : null,
     safeAreaInsetsOption: options.safeAreaInsets !== undefined && options.safeAreaInsets !== null ? options.safeAreaInsets : null,
-    styleKernelMode: options.styleKernelMode !== undefined && options.styleKernelMode !== null ? options.styleKernelMode : null,
   };
 }
 
@@ -7821,7 +7771,7 @@ export function createAirGameBoot(input = {}) {
     const fontAssetOnlyMetrics = hasFontAssetMetricsValue(resolvedFontAsset)
       || hasFontAssetMetricsValue(resolvedFontAssets);
     if (usingRealAssembly && !cfg.coreEnabled && !fontAssetOnlyMetrics) {
-      throw airWebBootError(CODES.SHAPER_REQUIRED, 'air-web-boot: a FontAsset (options.fontAsset/options.fontAssets or their URL forms) or the unified core is required for the AIR1 runtime assembly (legacy shaperWasmBytes/shaper options are removed)', {});
+      throw airWebBootError(CODES.SHAPER_REQUIRED, 'air-web-boot: a FontAsset (options.fontAsset/options.fontAssets or their URL forms) or the unified core is required for the AIR1 runtime assembly (legacy shaper options are removed)', {});
     }
     // M477: when the unified core advertises the selector-parse surface,
     // build the kernel selector parser once and hand it to the
@@ -7840,12 +7790,10 @@ export function createAirGameBoot(input = {}) {
         });
       }
     }
-    // S5-7d: the standalone layout kernel fetch path is retired. Explicit
+    // S5-7d: there is no standalone layout kernel fetch path. Explicit
     // layout wasm inputs the caller supplied (bytes/module/instance/exports)
-    // still forward verbatim; the standalone `audit_layout_kernel.wasm`
-    // candidate/fetch path and the `layoutWasmUrl` opt-in are gone (the
-    // opt-in fails closed at factory time), and the unified core forwarded as
-    // `unifiedCore` is the layout source on the real-assembly path.
+    // still forward verbatim, and the unified core forwarded as `unifiedCore`
+    // is the layout source on the real-assembly path.
     const resolvedLayoutWasmBytes = cfg.layoutWasmBytes;
     const userComposite = cfg.composite;
     // M737 (M733/M735/M736 B1): boot previously always injected this stats-only
@@ -8278,13 +8226,7 @@ export function createAirGameBoot(input = {}) {
       // M132/M266: render-plan core sources reach runtime deps through
       // air-assembly (a raw RENDER-capable unifiedCore forwards in kernel mode;
       // a pre-resolved core wins over raw forwarding).
-      // M266: render-plan mode rides the same path (validated at
-      // factory time; unset keys are not forwarded).
-      // M275: style kernel mode rides the same path (validated at factory
-      // time; unset keys are not forwarded).
       'renderPlanKernel', 'renderPlanCore',
-      'renderPlanMode',
-      'styleKernelMode',
     ]) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
     }
@@ -8852,17 +8794,11 @@ export function createAirGameBoot(input = {}) {
     const activeBridge = boot.inputBridge;
     const activeLayout = boot.layout;
     const activeQueue = boot.frameQueue;
-    // M275/M510: effective style resolver mode. Kernel-only: options are
-    // validated at factory time (only 'kernel' or unset) and the assembly
-    // rejects 'js' (M508), so the effective mode is always 'kernel' whether or
-    // not the handle exists yet.
-    const styleKernelMode = 'kernel';
-    // M320/M387/M510: effective render-plan mode and fail-closed telemetry
-    // aggregate. Kernel-only mirror of styleKernelMode (M482 runtime rejects
-    // 'js'); the aggregate comes from assembly getStats (runtime
-    // renderStats.renderPlan spread through the assembly) and is null when the
-    // active handle does not expose it (stub factories).
-    const renderPlanMode = 'kernel';
+    // Kernel-only engine: there is no JS style/layout/render-plan fallback
+    // path, so the effective style and render-plan modes are always the kernel
+    // engine. M320: the fail-closed telemetry aggregate comes from assembly
+    // getStats (runtime renderStats.renderPlan spread through the assembly)
+    // and is null when the active handle does not expose it (stub factories).
     const activeAssemblyStats = activeHandle && typeof activeHandle.getStats === 'function'
       ? enrichAssemblyBlock(safeCall(() => activeHandle.getStats(), null))
       : null;
@@ -8878,8 +8814,6 @@ export function createAirGameBoot(input = {}) {
       started,
       disposed,
       mode: boot.mode || null,
-      styleKernelMode,
-      renderPlanMode,
       renderPlan,
       detectedMode: PIPELINE_MODE,
       noClearMode: boot.noClearMode === true,

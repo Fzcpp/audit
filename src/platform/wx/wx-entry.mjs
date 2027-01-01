@@ -24,8 +24,7 @@
 //    M323：bootGame 选项采用严格白名单（WX_ENTRY_BOOT_OPTION_KEYS）——entry
 //    自有键被消费后不透传，其余白名单键原样转发给 createWxAirBoot；任何
 //    未知/已退役键在任何分包资产读取前以 WX_ENTRY_INVALID_OPTIONS 失败。
-//    M269：styleKernelMode / renderPlanMode（'js'|'kernel'）在白名单校验后继续做取值
-//    fail-closed 校验。
+//    仅内核模式，无 JS 引擎回退路径：没有模式旋钮参数，未知键统一由严格白名单拒绝。
 // 5) 最小 L3 探针 runL3Probe：AIR1 容器/池校验 + 尽力触达 wasm/loadFont/canvas2d；
 //    无包内资产（wasmUrl/fontPath 未显式给出）时对应项 skipped，不凭空调用。
 //
@@ -98,9 +97,6 @@ const BOOT_ENTRY_OPTION_KEYS = Object.freeze([
 ]);
 
 const BOOT_FORWARD_OPTION_KEYS = Object.freeze([
-  // M269 kernel-mode plumbing.
-  'styleKernelMode',
-  'renderPlanMode',
   // Explicit package-asset overrides and @keyframes providers.
   'precompiledRules',
   'keyframes',
@@ -231,19 +227,10 @@ function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
-function describeKernelModeBootValue(value) {
-  try {
-    const json = JSON.stringify(value);
-    return json === undefined ? String(value) : json;
-  } catch (_stringifyError) {
-    return String(value);
-  }
-}
-
 // M323: strict bootGame option gate (replaces the per-legacy-name rejection
 // lists). Unknown/retired option keys fail closed with WX_ENTRY_INVALID_OPTIONS
-// before any package asset read; M269 kernel-mode values are then validated
-// fail-closed and forwarded verbatim through the explicit forward allowlist.
+// before any package asset read; the kernel-only engine has no mode option
+// knobs (no JS engine fallback path exists).
 function validateBootGameOptions(subName, bootOptions) {
   const unknownKeys = Object.keys(bootOptions)
     .filter((key) => !BOOT_OPTION_ALLOWLIST.has(key))
@@ -254,17 +241,6 @@ function validateBootGameOptions(subName, bootOptions) {
       'WX_ENTRY_INVALID_OPTIONS',
     );
   }
-  const checkMode = (key) => {
-    const value = bootOptions[key];
-    if (value === undefined || value === null) return;
-    if (value === 'js' || value === 'kernel') return;
-    throw new WxEntryError(
-      `bootGame(${subName}): options.${key} must be 'js' or 'kernel' (received ${describeKernelModeBootValue(value)})`,
-      'WX_ENTRY_INVALID_OPTIONS',
-    );
-  };
-  checkMode('styleKernelMode');
-  checkMode('renderPlanMode');
 }
 
 function normalizeRoot(root) {

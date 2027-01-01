@@ -478,23 +478,43 @@ test('M109 boot: unified core loads from .wasm.br when the plain candidate 404s 
   }
 });
 
-test('M109 boot: retired layoutWasmUrl fails closed INVALID_OPTIONS and missing core candidates fail CORE_WASM_FETCH_FAILED', async () => {
+test('M109/M226 boot ignores legacy layoutWasmUrl (unified core only) and invalid unifiedCore fails closed', async () => {
   const html = '<html><body><p>x</p></body></html>';
   const BASE = 'https://games.test/m109/index.html';
   const LAYOUT_PLAIN = 'https://games.test/m109/audit_layout_kernel.wasm';
+  const coreBytes = readCoreWasm();
+  const calls = [];
   const envBundle = createFakeEnv({ gl: createMockGL2({}) });
-  assert.throws(
-    () => createAirGameBoot({
-      env: envBundle.env,
-      baseUrl: BASE,
-      layoutWasmUrl: LAYOUT_PLAIN,
-      options: { decompressBrotli: zlibDecompress, precompiledRules: EMPTY_RULES, keyframes: [], fontAsset: m109TestFontAssetBytes() },
-    }),
-    (err) => err.name === 'AirWebBootError' && err.code === CODES.INVALID_OPTIONS,
-    'standalone layoutWasmUrl opt-in is retired',
-  );
-
+  // Terminal contract: the legacy standalone layout wasm URL key is an ignored
+  // extra property — no standalone layout wasm is ever fetched and the unified
+  // ABI 5 core remains the only wasm source.
   const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: BASE,
+    layoutWasmUrl: LAYOUT_PLAIN,
+    fetchText: (url) => (url === BASE ? Promise.resolve(html) : Promise.reject(new Error(`404 ${url}`))),
+    fetchBytes: (url) => {
+      calls.push(String(url));
+      if (String(url).endsWith('/crates/audit-core/dist/audit_core.wasm')) return Promise.resolve(coreBytes);
+      return Promise.reject(new Error(`404 ${url}`));
+    },
+    options: { decompressBrotli: zlibDecompress, precompiledRules: EMPTY_RULES, keyframes: [], fontAsset: m109TestFontAssetBytes() },
+  });
+  try {
+    await boot.init();
+    assert.ok(boot.core, 'unified core loaded even with the legacy layoutWasmUrl key present');
+    assert.equal(boot.core.capabilities, 0x7ffffffe, 'ABI 5 capabilities mask');
+    assert.equal(calls.some((url) => url.includes('audit_layout_kernel')), false, 'legacy layoutWasmUrl never fetched');
+    assert.equal(calls.some((url) => url === LAYOUT_PLAIN), false, 'explicit legacy URL never requested');
+    const record = boot.runtimeHandle;
+    assert.ok(record, 'real assembly created from the unified core');
+    assert.equal(boot.render(16).rendered, true, 'kernel path renders');
+  } finally {
+    boot.dispose();
+  }
+
+  // Missing core candidates still fail closed (no silent standalone fallback).
+  const missing = createAirGameBoot({
     env: envBundle.env,
     baseUrl: BASE,
     fetchText: (url) => (url === BASE ? Promise.resolve(html) : Promise.reject(new Error(`404 ${url}`))),
@@ -502,12 +522,33 @@ test('M109 boot: retired layoutWasmUrl fails closed INVALID_OPTIONS and missing 
     options: { decompressBrotli: zlibDecompress, precompiledRules: EMPTY_RULES, keyframes: [], fontAsset: m109TestFontAssetBytes() },
   });
   try {
-    await assert.rejects(boot.init(), (err) => {
+    await assert.rejects(missing.init(), (err) => {
       assert.equal(err.code, CODES.CORE_WASM_FETCH_FAILED);
       return true;
     });
   } finally {
-    boot.dispose();
+    missing.dispose();
+  }
+
+  // Negative fail-closed teeth: an invalid unifiedCore (non-ABI 5) is rejected.
+  const badCore = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: BASE,
+    options: {
+      html,
+      precompiledRules: EMPTY_RULES,
+      keyframes: [],
+      unifiedCore: { exports: { air_core_abi_version: () => 3, air_core_capabilities: () => 0x7ffffffe } },
+    },
+  });
+  try {
+    await assert.rejects(badCore.init(), (err) => {
+      assert.equal(err.code, CODES.CORE_WASM_LOAD_FAILED, 'non-ABI 5 unifiedCore fails closed');
+      assert.equal(badCore.core, null);
+      return true;
+    });
+  } finally {
+    badCore.dispose();
   }
 });
 

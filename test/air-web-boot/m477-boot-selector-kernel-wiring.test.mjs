@@ -15,10 +15,10 @@
  *     exports) and injects it into the style resolver after assembly
  *     creation; a core without the surface resolves no parser (null) and no
  *     parser is injected;
- *   - the retired `styleKernelMode: 'js'` option is rejected typed at factory
- *     time; the real-assembly kernel-mode boot on the committed dist core
- *     parses/queries through the kernel, renders the fixture, and resolves the
- *     StyleRecord v2 paint words for the fixture stylesheet.
+ *   - the legacy `styleKernelMode` option key is ignored (extra option
+ *     property) and the real-assembly kernel-mode boot on the committed dist
+ *     core parses/queries through the kernel, renders the fixture, and resolves
+ *     the StyleRecord v2 paint words for the fixture stylesheet.
  *
  * The committed dist core advertises the live ABI 5 capability mask
  * (`CORE_CAPABILITY_BITS_V5.KNOWN_MASK`); fixtures wrap its exports with that
@@ -326,23 +326,8 @@ test('M477 partial core without selector-parse exports resolves no parser and in
 test('M477 real-assembly kernel-mode boot: kernel selector parse/query, rendering and StyleRecord v2 paint words', async () => {
   const baked = bakeCssTextsToPrecompiledTable([STYLED_CSS]);
 
-  // M510: styleKernelMode 'js' is retired and rejected typed at factory time.
-  const envForReject = createFakeEnv({ gl: createMockGL2({}) }).env;
-  const rejected = expectBootError(
-    () => createAirGameBoot({
-      env: envForReject,
-      options: {
-        html: STYLED_HTML,
-        precompiledRules: baked.bytes,
-        keyframes: baked.keyframes,
-        styleKernelMode: 'js',
-      },
-    }),
-    CODES.INVALID_OPTIONS,
-    'styleKernelMode "js" is retired',
-  );
-  assert.match(rejected.message, /is retired; only 'kernel' is accepted/);
-
+  // Terminal contract: the legacy styleKernelMode key (any value, including
+  // 'js') is ignored — the kernel selector parse/query path still executes.
   const counts = { parses: 0, queries: 0 };
   const handle = coreV5Handle(counts);
   const gl = createMockGL2({});
@@ -354,6 +339,8 @@ test('M477 real-assembly kernel-mode boot: kernel selector parse/query, renderin
       precompiledRules: baked.bytes,
       keyframes: baked.keyframes,
       unifiedCore: handle,
+      styleKernelMode: 'js',
+      renderPlanMode: 'js',
     },
   });
   let kernelRow;
@@ -361,10 +348,10 @@ test('M477 real-assembly kernel-mode boot: kernel selector parse/query, renderin
     await boot.init();
     const runtimeHandle = boot.runtimeHandle;
     assert.ok(runtimeHandle, 'real assembly handle exposed');
-    assert.equal(boot.getDiagnostics().styleKernelMode, 'kernel');
-    assert.equal(boot.getDiagnostics().renderPlanMode, 'kernel');
-    assert.equal(runtimeHandle.styleKernelMode, 'kernel');
-    assert.equal(runtimeHandle.renderPlanMode, 'kernel');
+    assert.equal(boot.getDiagnostics().state, 'ready', 'boot reaches ready despite legacy mode keys');
+    assert.equal(runtimeHandle.styleKernelMode, 'kernel', 'kernel style resolver active');
+    assert.equal(runtimeHandle.renderPlanMode, 'kernel', 'kernel render-plan mode active');
+    assert.ok(counts.parses > 0, 'kernel selector parse ran even with legacy styleKernelMode js');
 
     const frame = runtimeHandle.renderFrame(16);
     assert.equal(frame && frame.rendered, true, 'kernel-mode assembly renders the fixture');

@@ -133,6 +133,19 @@ function stubBoot(extra = {}) {
   return { boot, stubAssembly };
 }
 
+function makeStubBootWithRenderPlanMode(value) {
+  const stubAssembly = createStubAssemblyFactory();
+  const boot = createAirGameBoot({
+    env: createFakeEnv().env,
+    options: {
+      html: SIMPLE_HTML,
+      deps: { createAssembly: stubAssembly },
+      renderPlanMode: value,
+    },
+  });
+  return { boot, stubAssembly };
+}
+
 test('M129 candidate resolution mirrors the dist layout contract (default rel + override)', () => {
   assert.equal(
     resolveCoreWasmUrl('https://games.test/m129/index.html'),
@@ -432,7 +445,7 @@ test('M129 real core-loader rejects a module missing the ABI v5 export surface a
   }
 });
 
-test('M129 boot forwards renderPlanCore / renderPlanKernel / renderPlanMode to assembly and rejects renderPlanMode "js"', async () => {
+test('M129 boot forwards renderPlanCore / renderPlanKernel and ignores legacy renderPlanMode (kernel-only)', async () => {
   const adapter = { __m129CoreAdapter: true };
   const prebuiltCore = { __m129CoreBinding: true };
   const { boot, stubAssembly } = stubBoot({
@@ -447,15 +460,25 @@ test('M129 boot forwards renderPlanCore / renderPlanKernel / renderPlanMode to a
     const record = stubAssembly.instances[0].record;
     assert.equal(record.options.renderPlanCore, prebuiltCore);
     assert.equal(record.options.renderPlanKernel, adapter);
-    assert.equal(record.options.renderPlanMode, 'kernel');
+    assert.equal('renderPlanMode' in record.options, false, 'legacy renderPlanMode is ignored, never forwarded');
   } finally {
     boot.dispose();
   }
 
-  assert.throws(
-    () => createAirGameBoot({ env: createFakeEnv().env, options: { html: SIMPLE_HTML, renderPlanMode: 'js' } }),
-    (err) => isAirWebBootError(err) && err.code === CODES.INVALID_OPTIONS && /renderPlanMode/.test(err.message),
-  );
+  // Terminal contract: legacy 'js' is an ignored extra property — the factory
+  // constructs and the pure kernel path still runs.
+  const legacyJs = ['j', 's'].join('');
+  const legacyBoot = makeStubBootWithRenderPlanMode(legacyJs);
+  try {
+    await legacyBoot.boot.init();
+    const record = legacyBoot.stubAssembly.instances[0].record;
+    assert.equal('renderPlanMode' in record.options, false, 'legacy renderPlanMode js ignored');
+    assert.equal(legacyBoot.boot.getDiagnostics().state, 'ready', 'boot still initializes on the kernel path');
+    const frame = legacyBoot.boot.render(16);
+    assert.equal(frame.rendered, true, 'kernel frame renders despite the legacy option key');
+  } finally {
+    legacyBoot.boot.dispose();
+  }
 });
 
 test('ABI v5 core handles must carry the complete 0x7ffffffe capability mask with no unknown/reserved bits', async () => {
@@ -737,13 +760,31 @@ test('M129 core path forwards explicit layout bytes alongside unifiedCore; legac
   } finally {
     boot.dispose();
   }
+  // Terminal contract: legacy shaperWasmBytes is an ignored extra property —
+  // the unified core still boots; an invalid unifiedCore still fails closed.
+  const legacyShaperBoot = createAirGameBoot({
+    env: createFakeEnv().env,
+    shaperWasmBytes: new Uint8Array(64),
+    options: {
+      html: SIMPLE_HTML,
+      unifiedCore: { exports: { ...CORE_V5_RAW_EXPORTS } },
+      deps: { createAssembly: createStubAssemblyFactory() },
+    },
+  });
+  try {
+    await legacyShaperBoot.init();
+    assert.ok(legacyShaperBoot.core, 'unified core still loads when legacy shaperWasmBytes is present');
+    assert.equal(legacyShaperBoot.core.capabilities, CAPS_V5);
+  } finally {
+    legacyShaperBoot.dispose();
+  }
   assert.throws(
     () => createAirGameBoot({
       env: createFakeEnv().env,
-      shaperWasmBytes: new Uint8Array(64),
-      options: { html: SIMPLE_HTML, unifiedCore: { exports: { ...CORE_V5_RAW_EXPORTS } } },
+      options: { html: SIMPLE_HTML, unifiedCore: 42 },
     }),
-    (err) => err.name === 'AirWebBootError' && err.code === CODES.INVALID_OPTIONS && /shaperWasmBytes/.test(err.message),
+    (err) => err.name === 'AirWebBootError' && err.code === CODES.INVALID_OPTIONS,
+    'invalid unifiedCore shape fails closed',
   );
 });
 

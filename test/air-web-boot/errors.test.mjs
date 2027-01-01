@@ -82,7 +82,16 @@ test('factory validation rejects missing env, bad options, bad mode/viewport/css
   expectBootError(() => createAirGameBoot({ env, baseUrl: BASE, options: { getLayoutOf: 'nope' } }), CODES.INVALID_OPTIONS);
   expectBootError(() => createAirGameBoot({ env, baseUrl: BASE, options: { clickThresholdPx: -1 } }), CODES.INVALID_OPTIONS);
   expectBootError(() => createAirGameBoot({ env, baseUrl: BASE, options: { clickIntervalMs: Number.NaN } }), CODES.INVALID_OPTIONS);
-  expectBootError(() => createAirGameBoot({ env, baseUrl: BASE, shaperWasmBytes: 'wasm' }), CODES.INVALID_OPTIONS);
+  expectBootError(() => createAirGameBoot({ env, baseUrl: BASE, shaper: {} }), CODES.INVALID_OPTIONS);
+  // Terminal contract: removed standalone wasm option keys are ignored extra
+  // properties; the unified core is the only wasm source.
+  assert.ok(createAirGameBoot({
+    env,
+    baseUrl: BASE,
+    shaperWasmBytes: new Uint8Array(4),
+    legacyWasm: true,
+    layoutWasmUrl: 'https://games.test/layout.wasm',
+  }).dispose());
   const missingHost = expectBootError(
     () => createAirGameBoot({ env, host: { getViewport() {} }, baseUrl: BASE }),
     CODES.HOST_INVALID,

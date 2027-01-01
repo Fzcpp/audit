@@ -1,16 +1,17 @@
-// M510: Web boot and wx-air-boot reject retired styleKernelMode/renderPlanMode
-// 'js' at entry validation with typed option errors.
+// M510/M226: terminal kernel-only option contract for Web boot and wx-air-boot.
 //
-// Pins the kernel-only entry contract:
-//   - createAirGameBoot fails closed at factory time with typed
-//     AirWebBootError AIR_WEB_BOOT_INVALID_OPTIONS for styleKernelMode 'js'
-//     and renderPlanMode 'js' (and any non-'kernel' value);
-//   - omitted / null / explicit 'kernel' modes still boot the real dist core
-//     and report effective diagnostics styleKernelMode / renderPlanMode 'kernel';
-//   - createWxAirBoot fails closed with typed WxAirBootError
-//     WX_AIR_BOOT_INVALID_OPTIONS for styleKernelMode 'js' / renderPlanMode 'js'
-//     while omitted / 'kernel' option shapes pass option validation and only
-//     fail later with a non-INVALID_OPTIONS downstream error.
+// Pins the unified final-form semantics:
+//   - createAirGameBoot ignores extra legacy mode option properties
+//     (styleKernelMode / renderPlanMode with any value, including 'js'): the
+//     boot still reaches ready on the real dist ABI 5 core, renders a frame,
+//     runs the pure kernel path (kernel render-plan builds, kernel resolver
+//     view) and its diagnostics no longer expose mode knobs;
+//   - an invalid unifiedCore (non-ABI 5) still fails closed typed;
+//   - createWxAirBoot enforces the strict WX_AIR_BOOT_OPTION_KEYS schema
+//     allowlist: the removed mode keys are unknown options and fail closed with
+//     typed WX_AIR_BOOT_INVALID_OPTIONS before any host/wasm work, while the
+//     omitted shape passes option validation and fails later on the missing
+//     document.
 // Pure Node with mocked fetch/GL; no browser, no network.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -78,32 +79,15 @@ function expectBootInvalidOptions(fn, label) {
   return caught;
 }
 
-test('M510 web boot entry rejects styleKernelMode "js" and renderPlanMode "js" with typed INVALID_OPTIONS', () => {
-  const env = createFakeEnv({ gl: createMockGL2({}) }).env;
-  for (const key of ['styleKernelMode', 'renderPlanMode']) {
-    const err = expectBootInvalidOptions(
-      () => createAirGameBoot({ env, baseUrl: BASE, options: baseBootOptions({ [key]: 'js' }) }),
-      `${key}="js"`,
-    );
-    assert.match(err.message, /is retired; only 'kernel' is accepted/, `${key}: retirement message`);
-    assert.match(err.message, new RegExp(`options\\.${key}`), `${key}: names the option`);
-
-    for (const bad of ['wasm', 'JS', '', 1, true, {}, []]) {
-      expectBootInvalidOptions(
-        () => createAirGameBoot({ env, baseUrl: BASE, options: baseBootOptions({ [key]: bad }) }),
-        `${key}=${JSON.stringify(bad)}`,
-      );
-    }
-  }
-});
-
-test('M510 web boot accepts omitted/null/kernel modes on the real dist path and reports kernel diagnostics', async () => {
-  const cases = [
+test('M510/M226 web boot ignores legacy styleKernelMode/renderPlanMode option keys and runs the pure kernel path', async () => {
+  const legacyShapes = [
     ['omitted', {}],
-    ['null', { styleKernelMode: null, renderPlanMode: null }],
-    ['explicit kernel', { styleKernelMode: 'kernel', renderPlanMode: 'kernel' }],
+    ['legacy js', { styleKernelMode: 'js', renderPlanMode: 'js' }],
+    ['legacy kernel', { styleKernelMode: 'kernel', renderPlanMode: 'kernel' }],
+    ['legacy null', { styleKernelMode: null, renderPlanMode: null }],
+    ['legacy arbitrary', { styleKernelMode: 'wasm', renderPlanMode: 42 }],
   ];
-  for (const [label, modes] of cases) {
+  for (const [label, modes] of legacyShapes) {
     const envBundle = createFakeEnv({ gl: createMockGL2({}) });
     const calls = [];
     let boot;
@@ -121,66 +105,90 @@ test('M510 web boot accepts omitted/null/kernel modes on the real dist path and 
       await boot.init();
       assert.equal(boot.state, 'ready', `${label}: boot reaches ready`);
       assert.ok(boot.core, `${label}: real dist core resolved`);
-      const diag = boot.getDiagnostics();
-      assert.equal(diag.styleKernelMode, 'kernel', `${label}: effective styleKernelMode stays kernel`);
-      assert.equal(diag.renderPlanMode, 'kernel', `${label}: effective renderPlanMode stays kernel`);
+      assert.equal(boot.core.exports.air_core_abi_version(), 5, `${label}: ABI 5 core`);
       assert.deepEqual(calls, [CORE_V5_URL], `${label}: only dist core fetched`);
+      const diag = boot.getDiagnostics();
+      assert.equal('styleKernelMode' in diag, false, `${label}: terminal diagnostics expose no styleKernelMode knob`);
+      assert.equal('renderPlanMode' in diag, false, `${label}: terminal diagnostics expose no renderPlanMode knob`);
+      const handle = boot.runtimeHandle;
+      assert.ok(handle, `${label}: real assembly handle exposed`);
+      assert.equal(handle.styleKernelMode, 'kernel', `${label}: kernel style resolver is the only mode`);
+      assert.equal(handle.styleResolver.name, 'style-kernel-resolver', `${label}: kernel resolver view active`);
+      assert.equal(handle.renderPlanMode, 'kernel', `${label}: kernel render-plan mode active`);
       const frame = boot.render(16);
       assert.equal(frame.rendered, true, `${label}: kernel-mode boot renders a frame`);
+      const stats = handle.getStats();
+      assert.equal(stats.kernelPlanBuilds, 1, `${label}: frame built through the kernel render-plan adapter`);
+      assert.equal(stats.kernelFallbacks, 0, `${label}: no JS render-plan fallback`);
+      assert.equal(stats.renderPlan.mode, 'kernel', `${label}: render-plan telemetry reports kernel mode`);
     } finally {
       if (boot) boot.dispose();
     }
   }
 });
 
-test('M510 wx-air-boot entry rejects styleKernelMode "js" and renderPlanMode "js" with typed WX_AIR_BOOT_INVALID_OPTIONS', async () => {
+test('M510/M226 web boot still fails closed typed on an invalid unifiedCore', async () => {
+  const envBundle = createFakeEnv({ gl: createMockGL2({}) });
+  const badCore = { exports: { air_core_abi_version: () => 4, air_core_capabilities: () => 0x7ffffffe } };
+  let boot;
+  try {
+    boot = createAirGameBoot({
+      env: envBundle.env,
+      baseUrl: BASE,
+      options: baseBootOptions({ unifiedCore: badCore }),
+    });
+    await assert.rejects(boot.init(), (err) => {
+      assert.equal(isAirWebBootError(err), true, 'typed AirWebBootError');
+      assert.equal(err.code, CODES.CORE_WASM_LOAD_FAILED, 'non-ABI 5 unifiedCore fails closed at core load');
+      assert.equal(boot.core, null, 'no core handle exposed on rejection');
+      return true;
+    });
+  } finally {
+    if (boot) boot.dispose();
+  }
+  // Wrong-shape unifiedCore fails closed at the factory with INVALID_OPTIONS.
+  const wrongShape = expectBootInvalidOptions(
+    () => createAirGameBoot({ env: envBundle.env, baseUrl: BASE, options: baseBootOptions({ unifiedCore: 'not-a-core' }) }),
+    'unifiedCore wrong shape',
+  );
+  assert.match(wrongShape.message, /unifiedCore/, 'message names unifiedCore');
+});
+
+test('M510/M226 wx-air-boot strict allowlist: removed styleKernelMode/renderPlanMode keys fail closed generic INVALID_OPTIONS', async () => {
   const wx = {};
   for (const key of ['styleKernelMode', 'renderPlanMode']) {
-    await assert.rejects(
-      () => createWxAirBoot({ wx, [key]: 'js' }),
-      (err) => {
-        assert.equal(err instanceof WxAirBootError, true, `${key}: typed WxAirBootError`);
-        assert.equal(err.name, 'WxAirBootError', `${key}: error name`);
-        assert.equal(err.code, WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS, `${key}: INVALID_OPTIONS code`);
-        assert.match(err.message, /is retired; only 'kernel' is accepted/, `${key}: retirement message`);
-        assert.match(err.message, new RegExp(`options\\.${key}`), `${key}: names the option`);
-        return true;
-      },
-      `${key}="js" must reject typed`,
-    );
-    for (const bad of ['wasm', 'JS', '', 1, true, {}, []]) {
+    for (const value of ['js', 'kernel', null, 'wasm', 'JS', '', 1, true, {}, []]) {
       await assert.rejects(
-        () => createWxAirBoot({ wx, [key]: bad }),
+        () => createWxAirBoot({ wx, [key]: value }),
         (err) => {
-          assert.equal(err instanceof WxAirBootError, true, `${key}=${JSON.stringify(bad)}: typed WxAirBootError`);
-          assert.equal(err.code, WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS, `${key}=${JSON.stringify(bad)}: INVALID_OPTIONS code`);
+          assert.equal(err instanceof WxAirBootError, true, `${key}=${JSON.stringify(value)}: typed WxAirBootError`);
+          assert.equal(err.name, 'WxAirBootError', `${key}: error name`);
+          assert.equal(err.code, WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS, `${key}=${JSON.stringify(value)}: INVALID_OPTIONS code`);
+          assert.match(err.message, /unknown option/, `${key}: generic unknown-option schema message`);
+          assert.match(err.message, /WX_AIR_BOOT_OPTION_KEYS/, `${key}: names the strict allowlist`);
+          assert.ok(err.message.includes(JSON.stringify(key)), `${key}: message names the rejected key`);
+          assert.doesNotMatch(err.message, /is retired/, `${key}: no per-legacy-name retirement branch`);
           return true;
         },
+        `${key}=${JSON.stringify(value)} must reject via the strict allowlist`,
       );
     }
   }
 });
 
-test('M510 wx-air-boot accepts omitted/null/kernel mode option shapes past synchronous option validation', async () => {
+test('M510/M226 wx-air-boot accepts the omitted option shape past synchronous option validation', async () => {
   const wx = {};
-  const shapes = [
-    ['omitted', {}],
-    ['null', { styleKernelMode: null, renderPlanMode: null }],
-    ['explicit kernel', { styleKernelMode: 'kernel', renderPlanMode: 'kernel' }],
-  ];
-  for (const [label, modes] of shapes) {
-    // No html/precompiledRules/fontAsset: once kernel-mode option validation
-    // passes, the boot fails closed on the next required option with a
-    // distinct code (DOCUMENT_REQUIRED), never INVALID_OPTIONS.
-    await assert.rejects(
-      () => createWxAirBoot({ wx, ...modes }),
-      (err) => {
-        assert.equal(err instanceof WxAirBootError, true, `${label}: typed WxAirBootError`);
-        assert.notEqual(err.code, WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS, `${label}: kernel-mode option shape is accepted (got ${err.code}: ${err.message})`);
-        assert.equal(err.code, WX_AIR_BOOT_ERROR_CODES.DOCUMENT_REQUIRED, `${label}: fails later on the missing document`);
-        return true;
-      },
-      `${label}: option shape accepted`,
-    );
-  }
+  // No html/precompiledRules/fontAsset: once option validation passes, the
+  // boot fails closed on the next required option with a distinct code
+  // (DOCUMENT_REQUIRED), never INVALID_OPTIONS.
+  await assert.rejects(
+    () => createWxAirBoot({ wx }),
+    (err) => {
+      assert.equal(err instanceof WxAirBootError, true, 'typed WxAirBootError');
+      assert.notEqual(err.code, WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS, `omitted shape is accepted (got ${err.code}: ${err.message})`);
+      assert.equal(err.code, WX_AIR_BOOT_ERROR_CODES.DOCUMENT_REQUIRED, 'fails later on the missing document');
+      return true;
+    },
+    'omitted option shape accepted',
+  );
 });
