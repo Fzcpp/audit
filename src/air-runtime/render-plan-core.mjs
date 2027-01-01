@@ -8325,55 +8325,125 @@ const ITEM_MATRIX_OFF = Object.freeze({
 
 const CLIP_PATH_FLAG = 128;
 
-function sliceAt(row, offset, length) {
-  const out = new Array(length);
-  for (let i = 0; i < length; i += 1) out[i] = row[offset + i];
-  return out;
-}
-
 function decodeItemRows(itemWords) {
   const count = Math.floor(itemWords.length / ITEM_STRIDE_FLOATS);
   const out = new Array(count);
-  const row = new Array(ITEM_STRIDE_FLOATS);
   for (let i = 0; i < count; i += 1) {
     const base = i * ITEM_STRIDE_FLOATS;
-    for (let c = 0; c < ITEM_STRIDE_FLOATS; c += 1) row[c] = itemWords[base + c];
-    // Same row array is sliced per field below (no per-item subarray view).
-    const roleCode = Math.round(row[ITEM_OFF.ROLE]);
+    const roleCode = Math.round(itemWords[base + ITEM_OFF.ROLE]);
     const role = ROLE_NAME_BY_CODE[roleCode] || `role-${roleCode}`;
     const item = {
-      kind: row[ITEM_OFF.KIND],
+      kind: itemWords[base + ITEM_OFF.KIND],
       role,
       roleCode,
-      nodeId: row[ITEM_OFF.NODE_ID],
-      rect: sliceAt(row, ITEM_OFF.RECT, 4),
-      radius: sliceAt(row, ITEM_OFF.RADIUS, 4),
-      radiusY: row[ITEM_OFF.RADIUS_Y_PRESENT] ? sliceAt(row, ITEM_OFF.RADIUS_Y, 4) : null,
-      color: sliceAt(row, ITEM_OFF.COLOR, 4),
-      borderColor: sliceAt(row, ITEM_OFF.BORDER_COLOR, 4),
-      borderWidth: row[ITEM_OFF.BORDER_WIDTH],
-      clipRect: row[ITEM_OFF.CLIP_PRESENT] ? sliceAt(row, ITEM_OFF.CLIP_RECT, 4) : null,
-      textureRef: row[ITEM_OFF.TEXTURE_REF_PRESENT] ? row[ITEM_OFF.TEXTURE_REF] : null,
-      texOrAtlasPage: row[ITEM_OFF.TEX_PAGE],
-      glyphUvs: row[ITEM_OFF.GLYPH_UVS_PRESENT] ? sliceAt(row, ITEM_OFF.GLYPH_UVS, 4) : null,
-      uvRect: row[ITEM_OFF.UV_RECT_PRESENT] ? sliceAt(row, ITEM_OFF.UV_RECT, 4) : null,
-      auxHandle: row[ITEM_OFF.AUX_HANDLE],
-      flags: row[ITEM_OFF.FLAGS],
-      opacity: row[ITEM_OFF.OPACITY],
-      extra: sliceAt(row, ITEM_OFF.EXTRA, 4),
-      borderWidths: row[ITEM_OFF.BORDER_WIDTHS_PRESENT] ? sliceAt(row, ITEM_OFF.BORDER_WIDTHS, 4) : null,
-      aExtra: row[ITEM_OFF.A_EXTRA_PRESENT] ? sliceAt(row, ITEM_OFF.A_EXTRA, 4) : null,
-      borderStyle: row[ITEM_OFF.BORDER_STYLE_PRESENT] ? row[ITEM_OFF.BORDER_STYLE] : null,
-      textStroke: row[ITEM_OFF.TEXT_STROKE_PRESENT]
-        ? { width: row[ITEM_OFF.TEXT_STROKE_WIDTH], color: sliceAt(row, ITEM_OFF.TEXT_STROKE_COLOR, 4) }
+      nodeId: itemWords[base + ITEM_OFF.NODE_ID],
+      rect: [
+        itemWords[base + ITEM_OFF.RECT],
+        itemWords[base + ITEM_OFF.RECT + 1],
+        itemWords[base + ITEM_OFF.RECT + 2],
+        itemWords[base + ITEM_OFF.RECT + 3],
+      ],
+      radius: [
+        itemWords[base + ITEM_OFF.RADIUS],
+        itemWords[base + ITEM_OFF.RADIUS + 1],
+        itemWords[base + ITEM_OFF.RADIUS + 2],
+        itemWords[base + ITEM_OFF.RADIUS + 3],
+      ],
+      radiusY: itemWords[base + ITEM_OFF.RADIUS_Y_PRESENT]
+        ? [
+          itemWords[base + ITEM_OFF.RADIUS_Y],
+          itemWords[base + ITEM_OFF.RADIUS_Y + 1],
+          itemWords[base + ITEM_OFF.RADIUS_Y + 2],
+          itemWords[base + ITEM_OFF.RADIUS_Y + 3],
+        ]
         : null,
-      textMeta: Math.round(row[ITEM_OFF.TEXT_META]),
-      textMeta2: Math.round(row[ITEM_OFF.TEXT_META2]),
+      color: [
+        itemWords[base + ITEM_OFF.COLOR],
+        itemWords[base + ITEM_OFF.COLOR + 1],
+        itemWords[base + ITEM_OFF.COLOR + 2],
+        itemWords[base + ITEM_OFF.COLOR + 3],
+      ],
+      borderColor: [
+        itemWords[base + ITEM_OFF.BORDER_COLOR],
+        itemWords[base + ITEM_OFF.BORDER_COLOR + 1],
+        itemWords[base + ITEM_OFF.BORDER_COLOR + 2],
+        itemWords[base + ITEM_OFF.BORDER_COLOR + 3],
+      ],
+      borderWidth: itemWords[base + ITEM_OFF.BORDER_WIDTH],
+      clipRect: itemWords[base + ITEM_OFF.CLIP_PRESENT]
+        ? [
+          itemWords[base + ITEM_OFF.CLIP_RECT],
+          itemWords[base + ITEM_OFF.CLIP_RECT + 1],
+          itemWords[base + ITEM_OFF.CLIP_RECT + 2],
+          itemWords[base + ITEM_OFF.CLIP_RECT + 3],
+        ]
+        : null,
+      textureRef: itemWords[base + ITEM_OFF.TEXTURE_REF_PRESENT]
+        ? itemWords[base + ITEM_OFF.TEXTURE_REF]
+        : null,
+      texOrAtlasPage: itemWords[base + ITEM_OFF.TEX_PAGE],
+      glyphUvs: itemWords[base + ITEM_OFF.GLYPH_UVS_PRESENT]
+        ? [
+          itemWords[base + ITEM_OFF.GLYPH_UVS],
+          itemWords[base + ITEM_OFF.GLYPH_UVS + 1],
+          itemWords[base + ITEM_OFF.GLYPH_UVS + 2],
+          itemWords[base + ITEM_OFF.GLYPH_UVS + 3],
+        ]
+        : null,
+      uvRect: itemWords[base + ITEM_OFF.UV_RECT_PRESENT]
+        ? [
+          itemWords[base + ITEM_OFF.UV_RECT],
+          itemWords[base + ITEM_OFF.UV_RECT + 1],
+          itemWords[base + ITEM_OFF.UV_RECT + 2],
+          itemWords[base + ITEM_OFF.UV_RECT + 3],
+        ]
+        : null,
+      auxHandle: itemWords[base + ITEM_OFF.AUX_HANDLE],
+      flags: itemWords[base + ITEM_OFF.FLAGS],
+      opacity: itemWords[base + ITEM_OFF.OPACITY],
+      extra: [
+        itemWords[base + ITEM_OFF.EXTRA],
+        itemWords[base + ITEM_OFF.EXTRA + 1],
+        itemWords[base + ITEM_OFF.EXTRA + 2],
+        itemWords[base + ITEM_OFF.EXTRA + 3],
+      ],
+      borderWidths: itemWords[base + ITEM_OFF.BORDER_WIDTHS_PRESENT]
+        ? [
+          itemWords[base + ITEM_OFF.BORDER_WIDTHS],
+          itemWords[base + ITEM_OFF.BORDER_WIDTHS + 1],
+          itemWords[base + ITEM_OFF.BORDER_WIDTHS + 2],
+          itemWords[base + ITEM_OFF.BORDER_WIDTHS + 3],
+        ]
+        : null,
+      aExtra: itemWords[base + ITEM_OFF.A_EXTRA_PRESENT]
+        ? [
+          itemWords[base + ITEM_OFF.A_EXTRA],
+          itemWords[base + ITEM_OFF.A_EXTRA + 1],
+          itemWords[base + ITEM_OFF.A_EXTRA + 2],
+          itemWords[base + ITEM_OFF.A_EXTRA + 3],
+        ]
+        : null,
+      borderStyle: itemWords[base + ITEM_OFF.BORDER_STYLE_PRESENT]
+        ? itemWords[base + ITEM_OFF.BORDER_STYLE]
+        : null,
+      textStroke: itemWords[base + ITEM_OFF.TEXT_STROKE_PRESENT]
+        ? {
+          width: itemWords[base + ITEM_OFF.TEXT_STROKE_WIDTH],
+          color: [
+            itemWords[base + ITEM_OFF.TEXT_STROKE_COLOR],
+            itemWords[base + ITEM_OFF.TEXT_STROKE_COLOR + 1],
+            itemWords[base + ITEM_OFF.TEXT_STROKE_COLOR + 2],
+            itemWords[base + ITEM_OFF.TEXT_STROKE_COLOR + 3],
+          ],
+        }
+        : null,
+      textMeta: Math.round(itemWords[base + ITEM_OFF.TEXT_META]),
+      textMeta2: Math.round(itemWords[base + ITEM_OFF.TEXT_META2]),
     };
-    const pseudoCode = Math.round(row[ITEM_OFF.PSEUDO]);
+    const pseudoCode = Math.round(itemWords[base + ITEM_OFF.PSEUDO]);
     if (pseudoCode === 1) item.pseudo = '::before';
     else if (pseudoCode === 2) item.pseudo = '::after';
-    if (Math.round(row[ITEM_OFF.PLACEHOLDER]) !== 0) item.placeholder = true;
+    if (Math.round(itemWords[base + ITEM_OFF.PLACEHOLDER]) !== 0) item.placeholder = true;
     out[i] = item;
   }
   return out;
@@ -8391,24 +8461,48 @@ function decodeItemMatrixRows(itemMatrixWords) {
   const out = new Array(count);
   for (let i = 0; i < count; i += 1) {
     const base = i * ITEM_MATRIX_STRIDE_FLOATS;
+    const m = base + ITEM_MATRIX_OFF.MATRIX;
+    const o = base + ITEM_MATRIX_OFF.ORIGIN;
     out[i] = {
-      matrix: sliceAt(itemMatrixWords, base + ITEM_MATRIX_OFF.MATRIX, 6),
-      origin: sliceAt(itemMatrixWords, base + ITEM_MATRIX_OFF.ORIGIN, 2),
+      matrix: [
+        itemMatrixWords[m],
+        itemMatrixWords[m + 1],
+        itemMatrixWords[m + 2],
+        itemMatrixWords[m + 3],
+        itemMatrixWords[m + 4],
+        itemMatrixWords[m + 5],
+      ],
+      origin: [itemMatrixWords[o], itemMatrixWords[o + 1]],
     };
   }
   return out;
 }
 
-// Build the per-item matrix/origin fields directly from the kernel matrix table
-// (exactly what the loop in decodeKernelOutputs computed from decodeItemMatrixRows,
-// without re-slicing the already-decoded matrix rows).
-function applyItemMatrixRows(items, matrices) {
-  for (let i = 0; i < items.length; i += 1) {
-    const matrixInfo = matrices[i];
-    items[i].matrix = matrixInfo ? matrixInfo.matrix.slice() : [1, 0, 0, 1, 0, 0];
-    if (matrixInfo && (matrixInfo.origin[0] !== 0 || matrixInfo.origin[1] !== 0)) {
-      items[i].originPx = [matrixInfo.origin[0], matrixInfo.origin[1]];
-    }
+// M859: attach per-item matrix/origin directly from the source matrix words
+// (fresh 6- and 2-element arrays per item, no matrixInfo.matrix.slice() second
+// copy, and never sharing an array with itemMatrices[i]).
+function applyItemMatrixRows(items, itemMatrixWords) {
+  const count = Math.floor(itemMatrixWords.length / ITEM_MATRIX_STRIDE_FLOATS);
+  const limit = items.length < count ? items.length : count;
+  for (let i = 0; i < limit; i += 1) {
+    const base = i * ITEM_MATRIX_STRIDE_FLOATS;
+    const m = base + ITEM_MATRIX_OFF.MATRIX;
+    const o = base + ITEM_MATRIX_OFF.ORIGIN;
+    const item = items[i];
+    item.matrix = [
+      itemMatrixWords[m],
+      itemMatrixWords[m + 1],
+      itemMatrixWords[m + 2],
+      itemMatrixWords[m + 3],
+      itemMatrixWords[m + 4],
+      itemMatrixWords[m + 5],
+    ];
+    const ox = itemMatrixWords[o];
+    const oy = itemMatrixWords[o + 1];
+    if (ox !== 0 || oy !== 0) item.originPx = [ox, oy];
+  }
+  for (let i = limit; i < items.length; i += 1) {
+    items[i].matrix = [1, 0, 0, 1, 0, 0];
   }
 }
 
@@ -8476,48 +8570,68 @@ function decodeClipShapeFromTable(table, slot) {
   return null;
 }
 
+const EMPTY_GLYPH_CANDIDATES = Object.freeze([]);
+
 function buildTextRunsMirror(items, runsInfo, viewport) {
   if (!Array.isArray(runsInfo) || runsInfo.length === 0) return [];
+  // M859: index glyph items by numeric nodeId + pseudo code slots (0/1/2)
+  // instead of allocating one `nodeId:pseudo` key string per glyph item.
   const glyphByNode = new Map();
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
     if (item.kind !== RENDER_KIND.GLYPH) continue;
-    const key = `${item.nodeId}:${pseudoCodeOfItem(item)}`;
-    let list = glyphByNode.get(key);
-    if (!list) {
+    const p = item.pseudo;
+    const pcode = p === '::before' ? 1 : (p === '::after' ? 2 : 0);
+    let slots = glyphByNode.get(item.nodeId);
+    if (slots === undefined) {
+      slots = [undefined, undefined, undefined];
+      glyphByNode.set(item.nodeId, slots);
+    }
+    let list = slots[pcode];
+    if (list === undefined) {
       list = [];
-      glyphByNode.set(key, list);
+      slots[pcode] = list;
     }
     list.push(i);
   }
   const used = new Set();
   const out = [];
-  for (const info of runsInfo) {
-    const screen = [
-      info.rect.x - viewport.scrollX,
-      info.rect.y - viewport.scrollY,
-      info.rect.w,
-      info.rect.h,
-    ];
-    const candidates = glyphByNode.get(`${info.nodeId}:${info.pseudoCode || 0}`) || [];
-    const inside = (idx) => {
-      const r = items[idx].rect;
-      const cx = r[0] + r[2] * 0.5;
-      const cy = r[1] + r[3] * 0.5;
-      return cx >= screen[0] - 0.5 && cx <= screen[0] + screen[2] + 0.5
-        && cy >= screen[1] - 0.5 && cy <= screen[1] + screen[3] + 0.5;
-    };
+  const scrollX = viewport.scrollX;
+  const scrollY = viewport.scrollY;
+  for (let r = 0; r < runsInfo.length; r += 1) {
+    const info = runsInfo[r];
+    const rect = info.rect;
+    const x0 = rect.x - scrollX;
+    const y0 = rect.y - scrollY;
+    const w = rect.w;
+    const h = rect.h;
+    const screen = [x0, y0, w, h];
+    const slots = glyphByNode.get(info.nodeId);
+    const slot = slots !== undefined ? slots[info.pseudoCode || 0] : undefined;
+    const candidates = slot !== undefined ? slot : EMPTY_GLYPH_CANDIDATES;
+    const xMin = x0 - 0.5;
+    const xMax = x0 + w + 0.5;
+    const yMin = y0 - 0.5;
+    const yMax = y0 + h + 0.5;
     let first = -1;
-    for (const idx of candidates) {
+    for (let k = 0; k < candidates.length; k += 1) {
+      const idx = candidates[k];
       if (used.has(idx)) continue;
-      if (inside(idx)) {
+      const cr = items[idx].rect;
+      const cx = cr[0] + cr[2] * 0.5;
+      const cy = cr[1] + cr[3] * 0.5;
+      if (cx >= xMin && cx <= xMax && cy >= yMin && cy <= yMax) {
         first = idx;
         break;
       }
     }
     if (first < 0) continue;
-    for (const idx of candidates) {
-      if (inside(idx)) used.add(idx);
+    for (let k = 0; k < candidates.length; k += 1) {
+      const idx = candidates[k];
+      const cr = items[idx].rect;
+      const cx = cr[0] + cr[2] * 0.5;
+      const cy = cr[1] + cr[3] * 0.5;
+      if (cx >= xMin && cx <= xMax && cy >= yMin && cy <= yMax) used.add(idx);
     }
     const entry = {
       text: info.text,
@@ -8529,8 +8643,17 @@ function buildTextRunsMirror(items, runsInfo, viewport) {
     };
     if (info.pseudo) entry.pseudo = info.pseudo;
     if (info.meta && info.meta.ellipsis === true) {
-      const ellipsisItems = candidates.filter((idx) => inside(idx)
-        && (items[idx].textMeta & TEXT_META_ITEM.ELLIPSIS) !== 0);
+      const ellipsisItems = [];
+      for (let k = 0; k < candidates.length; k += 1) {
+        const idx = candidates[k];
+        const cr = items[idx].rect;
+        const cx = cr[0] + cr[2] * 0.5;
+        const cy = cr[1] + cr[3] * 0.5;
+        if (cx >= xMin && cx <= xMax && cy >= yMin && cy <= yMax
+          && (items[idx].textMeta & TEXT_META_ITEM.ELLIPSIS) !== 0) {
+          ellipsisItems.push(idx);
+        }
+      }
       if (ellipsisItems.length > 0) {
         const chars = Array.from(typeof info.text === 'string' ? info.text : '');
         entry.text = chars.slice(0, Math.max(0, ellipsisItems.length - 1)).join('') + '\u2026';
@@ -9172,31 +9295,87 @@ function attachBgConicRecordToItem(record, item, viewport, rootFontSize) {
 function attachKernelBorderColors(out, items) {
   const prepared = out.prepared || null;
   const byNode = prepared && prepared.borderColorsByNode instanceof Map ? prepared.borderColorsByNode : null;
-  if (byNode === null) return;
-  for (const item of items) {
-    const pcode = pseudoCodeOfItem(item);
-    const sides = byNode.get(`${item.nodeId}:${pcode}`);
+  if (byNode === null || byNode.size === 0) return;
+  // M859: index the nodeId:pseudoCode map by numeric nodeId + pseudo slot so
+  // the per-item probe allocates no key strings; non-numeric keys stay in a
+  // string fallback map with the original lookup semantics.
+  const numericByNode = new Map();
+  const stringByNode = new Map();
+  for (const [key, sides] of byNode) {
+    const sep = key.lastIndexOf(':');
+    const nodePart = sep < 0 ? key : key.slice(0, sep);
+    const pcodePart = sep < 0 ? '' : key.slice(sep + 1);
+    const pcode = pcodePart === '0' ? 0 : (pcodePart === '1' ? 1 : (pcodePart === '2' ? 2 : -1));
+    const nodeNum = Number(nodePart);
+    if (sep > 0 && pcode >= 0 && String(nodeNum) === nodePart) {
+      let slots = numericByNode.get(nodeNum);
+      if (slots === undefined) {
+        slots = [undefined, undefined, undefined];
+        numericByNode.set(nodeNum, slots);
+      }
+      slots[pcode] = sides;
+    } else {
+      stringByNode.set(key, sides);
+    }
+  }
+  const hasStringKeys = stringByNode.size > 0;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    let sides;
+    const slots = numericByNode.get(item.nodeId);
+    if (slots !== undefined) {
+      const p = item.pseudo;
+      const pcode = p === '::before' ? 1 : (p === '::after' ? 2 : 0);
+      sides = slots[pcode];
+    }
+    if (sides === undefined && hasStringKeys) {
+      sides = stringByNode.get(`${item.nodeId}:${pseudoCodeOfItem(item)}`);
+    }
     if (!Array.isArray(sides) || sides.length < 4) continue;
     const rawOpacity = Number(item.opacity);
     const opacity = Number.isFinite(rawOpacity) ? clamp01(rawOpacity) : 1;
-    const norm = new Array(4);
-    let uniform = true;
-    let first = null;
-    for (let s = 0; s < 4; s += 1) {
-      const c = sides[s];
-      if (!Array.isArray(c)) {
-        norm[s] = [0, 0, 0, 0];
-      } else {
-        const a = Number.isFinite(Number(c[3])) ? Number(c[3]) : 0;
-        const alpha = a > 0 ? clamp01(a * opacity) : 0;
-        norm[s] = alpha > 0
-          ? [Number(c[0]) || 0, Number(c[1]) || 0, Number(c[2]) || 0, alpha]
-          : [0, 0, 0, 0];
+    // Unrolled side computation: scalar locals first, fresh side arrays only
+    // when the four sides actually differ (the output keeps independent arrays).
+    const s0 = sides[0];
+    const s1 = sides[1];
+    const s2 = sides[2];
+    const s3 = sides[3];
+    let r0 = 0; let g0 = 0; let b0 = 0; let a0 = 0;
+    let r1 = 0; let g1 = 0; let b1 = 0; let a1 = 0;
+    let r2 = 0; let g2 = 0; let b2 = 0; let a2 = 0;
+    let r3 = 0; let g3 = 0; let b3 = 0; let a3 = 0;
+    if (Array.isArray(s0)) {
+      const a = Number.isFinite(Number(s0[3])) ? Number(s0[3]) : 0;
+      if (a > 0) {
+        const alpha = clamp01(a * opacity);
+        if (alpha > 0) { r0 = Number(s0[0]) || 0; g0 = Number(s0[1]) || 0; b0 = Number(s0[2]) || 0; a0 = alpha; }
       }
-      if (first === null) first = norm[s];
-      else if (norm[s][0] !== first[0] || norm[s][1] !== first[1] || norm[s][2] !== first[2] || norm[s][3] !== first[3]) uniform = false;
     }
-    if (!uniform) item.borderColors = norm;
+    if (Array.isArray(s1)) {
+      const a = Number.isFinite(Number(s1[3])) ? Number(s1[3]) : 0;
+      if (a > 0) {
+        const alpha = clamp01(a * opacity);
+        if (alpha > 0) { r1 = Number(s1[0]) || 0; g1 = Number(s1[1]) || 0; b1 = Number(s1[2]) || 0; a1 = alpha; }
+      }
+    }
+    if (Array.isArray(s2)) {
+      const a = Number.isFinite(Number(s2[3])) ? Number(s2[3]) : 0;
+      if (a > 0) {
+        const alpha = clamp01(a * opacity);
+        if (alpha > 0) { r2 = Number(s2[0]) || 0; g2 = Number(s2[1]) || 0; b2 = Number(s2[2]) || 0; a2 = alpha; }
+      }
+    }
+    if (Array.isArray(s3)) {
+      const a = Number.isFinite(Number(s3[3])) ? Number(s3[3]) : 0;
+      if (a > 0) {
+        const alpha = clamp01(a * opacity);
+        if (alpha > 0) { r3 = Number(s3[0]) || 0; g3 = Number(s3[1]) || 0; b3 = Number(s3[2]) || 0; a3 = alpha; }
+      }
+    }
+    if (r1 === r0 && g1 === g0 && b1 === b0 && a1 === a0
+      && r2 === r0 && g2 === g0 && b2 === b0 && a2 === a0
+      && r3 === r0 && g3 === g0 && b3 === b0 && a3 === a0) continue;
+    item.borderColors = [[r0, g0, b0, a0], [r1, g1, b1, a1], [r2, g2, b2, a2], [r3, g3, b3, a3]];
   }
 }
 
@@ -9204,8 +9383,7 @@ function decodeKernelOutputs(out) {
   const viewport = out.prepared.viewport;
   const items = decodeItemRows(out.itemWords);
   attachKernelBorderColors(out, items);
-  const matrices = decodeItemMatrixRows(out.itemMatrixWords);
-  applyItemMatrixRows(items, matrices);
+  applyItemMatrixRows(items, out.itemMatrixWords);
   // Reattach text-shadow layers (stride 8: [itemIndex, x, y, blur, r, g, b, a]).
   // M296 S2i-0: the kernel table stores the layer alpha as f32 (rounded after
   // `clamp01(rawAlpha * opacity)`), which drifts by one f32 ulp from the JS
@@ -9271,7 +9449,8 @@ function decodeKernelOutputs(out) {
   }
   // Composite items reattach resolvedClipPath decoded from the clip table.
   if (out.clipTable) {
-    for (const item of items) {
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
       if ((item.flags & CLIP_PATH_FLAG) === 0) continue;
       const composite = item.kind === RENDER_KIND.BACKDROP_BLUR
         || item.role === 'filter'
@@ -9703,8 +9882,9 @@ function decodeKernelOutputs(out) {
   }
   const textRuns = buildTextRunsMirror(items, out.prepared.runsInfo, viewport);
   const pageSet = new Set();
-  for (const item of items) {
-    pageSet.add(Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0);
+  for (let i = 0; i < items.length; i += 1) {
+    const page = items[i].texOrAtlasPage;
+    pageSet.add(Number.isFinite(page) ? Math.max(0, Math.trunc(page)) : 0);
   }
   // M368 S2d: reattach adapter-owned resourceId / src strings (and IMG
   // object-fit extras) onto the decoded TEXTURE_QUAD items, then materialize
@@ -10186,8 +10366,15 @@ function decodeKernelOutputs(out) {
     packed.itemInstanceRangeCount = itemInstanceRangeCount;
   }
 
-  const identityDrawMap = out.drawItems.length === items.length
-    && out.drawItems.every((value, index) => value === index);
+  let identityDrawMap = out.drawItems.length === items.length;
+  if (identityDrawMap) {
+    for (let i = 0; i < out.drawItems.length; i += 1) {
+      if (out.drawItems[i] !== i) {
+        identityDrawMap = false;
+        break;
+      }
+    }
+  }
   let drawPlan = plan;
   let drawPacked = packed;
   if (!identityDrawMap) {
@@ -10206,7 +10393,21 @@ function decodeKernelOutputs(out) {
       const mapped = indexMap[entry[key]];
       return mapped >= 0 ? { ...entry, [key]: mapped } : null;
     };
-    const remapList = (list, key) => list.map((entry) => remapEntry(entry, key)).filter((entry) => entry !== null);
+    const remapList = (list, key) => {
+      // M859: single-pass push loop (no intermediate .map() result array).
+      // Keep `null` filter parity with `.filter((entry) => entry !== null)`.
+      const remappedList = [];
+      for (let i = 0; i < list.length; i += 1) {
+        const entry = list[i];
+        if (!entry || !Number.isInteger(entry[key])) {
+          if (entry !== null) remappedList.push(entry);
+          continue;
+        }
+        const mapped = indexMap[entry[key]];
+        if (mapped >= 0) remappedList.push({ ...entry, [key]: mapped });
+      }
+      return remappedList;
+    };
     const drawPageSet = new Set();
     for (const item of drawItemsList) {
       drawPageSet.add(Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0);
@@ -10302,7 +10503,7 @@ function decodeKernelOutputs(out) {
     drawItemCount: drawPlan.items.length,
     items,
     itemWords: out.itemWords,
-    itemMatrices: matrices,
+    itemMatrices: decodeItemMatrixRows(out.itemMatrixWords),
     itemMatrixWords: out.itemMatrixWords,
     instances: out.instances,
     batches,
