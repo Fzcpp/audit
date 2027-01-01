@@ -981,14 +981,20 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       const overrideMask = metadataNode ? metadataNode.overrideMask : 0;
       if (overrideMask !== 0) {
         let overrides = null;
+        const tRefRaw = outRow[110] >>> 0;
+        const sRefRaw = outRow[109] >>> 0;
+        const tRef = tRefRaw === 0xffffffff ? 0 : tRefRaw;
+        const sRef = sRefRaw === 0xffffffff ? 0 : sRefRaw;
+        const tOk = tRef === 0 || (effectiveTables && Array.isArray(effectiveTables.transforms) && tRef <= effectiveTables.transforms.length);
+        const sOk = sRef === 0 || (effectiveTables && Array.isArray(effectiveTables.shadows) && sRef <= effectiveTables.shadows.length);
         try {
-          try {
+          if (tOk && sOk) {
             overrides = decodeRowOverrides(rows[i], outRow, effectiveTables, overrideMask);
-          } catch (_baseTablesError) {
-            if (result.sideTablesWords && result.sideTablesWords.length > 0) {
-              if (lazyDecodedTables === null) lazyDecodedTables = decodeOutputSideTables(result.sideTablesWords);
-              overrides = decodeRowOverrides(rows[i], outRow, lazyDecodedTables, overrideMask);
-            }
+          } else if (result.sideTablesWords && result.sideTablesWords.length > 0) {
+            if (lazyDecodedTables === null) lazyDecodedTables = decodeOutputSideTables(result.sideTablesWords);
+            overrides = decodeRowOverrides(rows[i], outRow, lazyDecodedTables, overrideMask);
+          } else {
+            overrides = decodeRowOverrides(rows[i], outRow, effectiveTables, overrideMask);
           }
         } catch (_decodeError) {
           overrides = null;
