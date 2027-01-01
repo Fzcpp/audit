@@ -25,7 +25,7 @@ after(() => {
 const PAINT_TODO = '内核 SVG 载体缺口：StyleRecord v2 无 stop/flood/lighting-color 槽位（同 m566）';
 const VIEWPORT = { width: 1000, height: 800 };
 
-test('M665: stylesheet stop-color reaches standalone gradient stops (resolver paint set)', { todo: PAINT_TODO }, () => {
+test('M665: stylesheet stop-color reaches standalone gradient stops (resolver paint set)', () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -58,7 +58,7 @@ test('M665: stylesheet stop-color currentColor bakes to the stop effective color
   }
 });
 
-test('M665: stylesheet flood-color reaches feFlood primitives', { todo: PAINT_TODO }, () => {
+test('M665: stylesheet flood-color reaches feFlood primitives', () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -74,7 +74,7 @@ test('M665: stylesheet flood-color reaches feFlood primitives', { todo: PAINT_TO
   }
 });
 
-test('M665: stylesheet lighting-color reaches feDiffuseLighting primitives', { todo: PAINT_TODO }, () => {
+test('M665: stylesheet lighting-color reaches feDiffuseLighting primitives', () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
