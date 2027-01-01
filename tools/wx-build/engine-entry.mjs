@@ -63,9 +63,11 @@ import {
   WX_WASM_LOADER_SCHEMA_VERSION,
   WxWasmLoaderError,
   cleanPackageWasmPath,
+  compileWxCoreWasmModule,
   instantiateWxWasm,
   loadWxCoreWasm,
   validateWasmExports,
+  validateWxCoreWasmModule,
   verifyCoreWasmAbi,
 } from '../../src/platform/wx/wx-wasm-loader.mjs';
 import {
@@ -410,6 +412,31 @@ function validatePrewarmOptions(options) {
   }
 }
 
+function readCoreWasmBytesForPrewarm(options, pkgPath) {
+  if (typeof pkgPath !== 'string' || !/\.wasm$/i.test(pkgPath)) return null;
+  const wxHost = options.wx !== undefined && options.wx !== null
+    ? options.wx
+    : (typeof wx !== 'undefined' && wx ? wx : null);
+  if (!wxHost || typeof wxHost.getFileSystemManager !== 'function') return null;
+  let fs;
+  try {
+    fs = wxHost.getFileSystemManager();
+  } catch {
+    return null;
+  }
+  if (!fs || typeof fs.readFileSync !== 'function') return null;
+  let raw;
+  try {
+    raw = fs.readFileSync(pkgPath);
+  } catch {
+    return null;
+  }
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (raw instanceof Uint8Array) return raw;
+  if (ArrayBuffer.isView(raw)) return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  return null;
+}
+
 function buildFailureError(failure, timings, clockSource) {
   const logLine = formatFailureLogLine(failure, timings, clockSource);
   const cause = failure.cause;
@@ -500,12 +527,49 @@ export function createWxAuditEngineBoot(options = {}) {
         throw new BootFailure(BOOT_PREWARM_STAGES.WASM_CORE, WX_ENGINE_BOOT_ERROR_CODES.WASM_CORE_FAILED, null, `prewarm instantiate returned no exports object (${pkgPath})`);
       }
       // Fail-closed re-validation even for injected instantiate functions:
-      // strict ABI v3 audit-core profile + ABI version/capability probe.
+      // strict ABI 5 audit-core profile + ABI version/capability probe.
       try {
         exportsObj = validateWasmExports(exportsObj, { profile: WX_WASM_CORE_PROFILE });
         verifyCoreWasmAbi(exportsObj, pkgPath);
       } catch (e) {
         throw new BootFailure(BOOT_PREWARM_STAGES.WASM_CORE, WX_ENGINE_BOOT_ERROR_CODES.WASM_CORE_FAILED, e, errorMessage(e));
+      }
+      // M274: compile the unified core wasm ONCE during engine prewarm so each
+      // game boot can instantiate a fresh WebAssembly.Instance (independent
+      // linear memory) from the shared compiled module without recompiling.
+      // Sources, in order: host-supplied compiled WebAssembly.Module (validated
+      // statically against the audit-core profile), explicit coreWasmBytes, or
+      // the canonical packaged wasm read once via wx.getFileSystemManager()
+      // (the real wx runtime path). Any module published here must match the
+      // audit-core ABI 5 export surface; mismatches fail closed.
+      let coreWasmModule = null;
+      const hostModule = stageResult.module;
+      if (hostModule !== undefined && hostModule !== null
+        && typeof WebAssembly !== 'undefined' && typeof WebAssembly.Module === 'function'
+        && hostModule instanceof WebAssembly.Module) {
+        try {
+          coreWasmModule = validateWxCoreWasmModule(hostModule, pkgPath);
+        } catch (e) {
+          throw new BootFailure(BOOT_PREWARM_STAGES.WASM_CORE, WX_ENGINE_BOOT_ERROR_CODES.WASM_CORE_FAILED, e, errorMessage(e));
+        }
+      } else {
+        let compileBytes = options.coreWasmBytes;
+        if (compileBytes === undefined) compileBytes = readCoreWasmBytesForPrewarm(options, pkgPath);
+        if (compileBytes !== undefined && compileBytes !== null) {
+          try {
+            coreWasmModule = validateWxCoreWasmModule(
+              await compileWxCoreWasmModule({ bytes: compileBytes }),
+              pkgPath,
+            );
+          } catch (e) {
+            // Explicit bytes are a caller contract: fail closed. Best-effort
+            // packaged-byte compile falls back to per-boot loadWxCoreWasm.
+            if (options.coreWasmBytes !== undefined) {
+              throw new BootFailure(BOOT_PREWARM_STAGES.WASM_CORE, WX_ENGINE_BOOT_ERROR_CODES.WASM_CORE_FAILED, e, errorMessage(e));
+            }
+            coreWasmModule = null;
+          }
+        }
       }
       const afterAll = readClockValue(config.clock);
       timings.wasmCoreMs = elapsedMs('wasmCoreMs', bootStart, afterAll);
@@ -552,6 +616,7 @@ export function createWxAuditEngineBoot(options = {}) {
         logLine,
         core: meta,
         coreExports: exportsObj,
+        coreWasmModule,
         boundary,
       };
     } catch (e) {

@@ -78,10 +78,13 @@ export const WX_ENTRY_DEFAULT_FONT_FAMILY = 'audit-wx-font';
 // - BOOT_FORWARD_OPTION_KEYS: copied verbatim into the createWxAirBoot options
 //   (`airOptions`) so kernel-mode plumbing, keyframes/rules/fontAsset overrides
 //   and the documented wx-air-boot option surface keep working; the air-boot
-//   layer validates their values. Retired names (cssTexts, strictFontAsset,
-//   fontMetricsProvider, metricsProvider, legacy two-wasm paths, raw .ttf
-//   font source keys) and test-only core/loader injection plumbing are
-//   intentionally not part of the production bootGame contract.
+//   layer validates their values. `coreWasmModule` is forwarded so the engine
+//   prewarm's compiled WebAssembly.Module can be shared across game boots
+//   (each boot still instantiates a fresh core instance). Retired names
+//   (cssTexts, strictFontAsset, fontMetricsProvider, metricsProvider, legacy
+//   two-wasm paths, raw .ttf font source keys) and other test-only core/loader
+//   injection plumbing are intentionally not part of the production bootGame
+//   contract.
 const BOOT_ENTRY_OPTION_KEYS = Object.freeze([
   'token',
   'createAirBoot',
@@ -173,6 +176,8 @@ const BOOT_FORWARD_OPTION_KEYS = Object.freeze([
   'scheduler',
   'packOptions',
   'bootPrewarmMs',
+  // M274: engine-prewarm compiled WebAssembly.Module shared across game boots.
+  'coreWasmModule',
   'atlas',
   'atlasOptions',
   'passThroughUnknownFamily',
@@ -240,6 +245,21 @@ function validateBootGameOptions(subName, bootOptions) {
       `bootGame(${subName}): unknown option${unknownKeys.length === 1 ? '' : 's'} ${unknownKeys.map((key) => JSON.stringify(key)).join(', ')} (bootGame options are strictly allowlisted in WX_ENTRY_BOOT_OPTION_KEYS)`,
       'WX_ENTRY_INVALID_OPTIONS',
     );
+  }
+  // M274: coreWasmModule must be a compiled WebAssembly.Module (or absent).
+  // Reject arbitrary objects (e.g. a plain { exports } bag) fail-closed before
+  // any package asset read so untrusted boot options can never reach
+  // createWxAirBoot's module-instantiation path.
+  if (bootOptions.coreWasmModule !== undefined && bootOptions.coreWasmModule !== null) {
+    const isCompiledModule = typeof WebAssembly !== 'undefined'
+      && typeof WebAssembly.Module === 'function'
+      && bootOptions.coreWasmModule instanceof WebAssembly.Module;
+    if (!isCompiledModule) {
+      throw new WxEntryError(
+        `bootGame(${subName}): options.coreWasmModule must be a compiled WebAssembly.Module (got ${typeof bootOptions.coreWasmModule})`,
+        'WX_ENTRY_INVALID_OPTIONS',
+      );
+    }
   }
 }
 

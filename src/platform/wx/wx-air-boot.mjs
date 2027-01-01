@@ -315,6 +315,19 @@ function rejectUnknownOptions(options) {
       `unknown option${unknownKeys.length === 1 ? '' : 's'} ${unknownKeys.map((key) => JSON.stringify(key)).join(', ')} (createWxAirBoot options are strictly allowlisted in WX_AIR_BOOT_OPTION_KEYS)`,
     );
   }
+  // M274: coreWasmModule must be a compiled WebAssembly.Module (or absent).
+  // Reject arbitrary objects fail-closed before any wasm work so a plain
+  // { exports } bag can never masquerade as an already-instantiated core.
+  if (options.coreWasmModule !== undefined && options.coreWasmModule !== null) {
+    const isCompiledModule = typeof WebAssembly !== 'undefined'
+      && typeof WebAssembly.Module === 'function'
+      && options.coreWasmModule instanceof WebAssembly.Module;
+    if (!isCompiledModule) {
+      throw optionError(
+        `options.coreWasmModule must be a compiled WebAssembly.Module (got ${typeof options.coreWasmModule})`,
+      );
+    }
+  }
 }
 
 function isPlainObject(value) {
