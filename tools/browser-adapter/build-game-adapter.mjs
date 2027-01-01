@@ -18,7 +18,7 @@
 // 用法（与总站 scripts/build-site.mjs 既有调用完全兼容）：
 //   node <auditDir>/tools/browser-adapter/build-game-adapter.mjs \
 //     --game <id> --games-root <abs gamesRoot> --engine-root <abs auditDir> \
-//     --out-root <abs site/audit> [--entry <entry>] [--font <ttf>] [--font-fallback <ttf> ...] [--font-family <family>]
+//     --out-root <abs site/audit> [--entry <entry>] [--font <ttf>] [--font-fallback <ttf> ...] [--font-fallback-family <family> ...] [--font-family <family>]
 //   node ... --games <id1,id2> ...
 //
 // stdout 成功时每款打印一行单行 JSON：{"game":"<id>","ok":true,"out":"<路径>"}
@@ -333,8 +333,96 @@ function normalizeFontAssetFamily(fontAssetFamily) {
     : null;
 }
 
-function buildFontAssetScene({ file, bytes, decoded, codePoints, family }) {
-  return {
+const MONOSPACE_FONT_HINT_RE = /(?:^|[^a-z])(?:mono|consolas|cascadia|courier|menlo|monaco)(?:[^a-z]|$)|consol|cascadia|courier|sfmono/i;
+
+function normalizeFontFallbackFamilies(value, count) {
+  if (value === undefined || value === null) return new Array(count).fill(null);
+  if (!Array.isArray(value)) fail('options.fontFallbackFamilies 必须是字符串数组（与 fontFallbackPaths 按顺序配对）');
+  if (value.length > count) {
+    fail(`options.fontFallbackFamilies 长度（${value.length}）不能超过回退字体数（${count}）`);
+  }
+  const out = new Array(count).fill(null);
+  for (let i = 0; i < value.length; i += 1) {
+    const raw = value[i];
+    if (raw === undefined || raw === null) continue;
+    if (typeof raw !== 'string') fail(`options.fontFallbackFamilies[${i}] 必须是字符串或 null`);
+    const trimmed = raw.trim();
+    if (trimmed !== '') out[i] = trimmed;
+  }
+  return out;
+}
+
+function decodeUtf16BeString(bytes, offset, length) {
+  let out = '';
+  for (let i = 0; i + 1 < length; i += 2) {
+    const code = (bytes[offset + i] << 8) | bytes[offset + i + 1];
+    if (code === 0) continue;
+    out += String.fromCharCode(code);
+  }
+  return out;
+}
+
+// 从字体文件 name 表提取 family（nameID 1 / 16，优先 Windows en-US）；TTC 取首个 face。
+// 解析失败或无 name 表时返回 null（不强求，不 fail-closed）。
+function readFontFamilyNameFromFile(fontPath) {
+  let bytes;
+  try {
+    bytes = fs.readFileSync(fontPath);
+  } catch (_readError) {
+    return null;
+  }
+  try {
+    if (bytes.length < 12) return null;
+    let base = 0;
+    if (bytes.toString('latin1', 0, 4) === 'ttcf') {
+      if (bytes.length < 16) return null;
+      base = bytes.readUInt32BE(12);
+    }
+    if (base + 12 > bytes.length) return null;
+    const sfnt = bytes.readUInt32BE(base);
+    if (sfnt !== 0x00010000 && sfnt !== 0x4f54544f && sfnt !== 0x74727565) return null;
+    const numTables = bytes.readUInt16BE(base + 4);
+    let nameOffset = -1;
+    for (let i = 0; i < numTables; i += 1) {
+      const rec = base + 12 + i * 16;
+      if (rec + 16 > bytes.length) break;
+      if (bytes.toString('latin1', rec, rec + 4) === 'name') {
+        nameOffset = bytes.readUInt32BE(rec + 8);
+        break;
+      }
+    }
+    if (nameOffset < 0 || nameOffset + 6 > bytes.length) return null;
+    const count = bytes.readUInt16BE(nameOffset + 2);
+    const stringOffset = nameOffset + bytes.readUInt16BE(nameOffset + 4);
+    let best = null;
+    for (let i = 0; i < count; i += 1) {
+      const rec = nameOffset + 6 + i * 12;
+      if (rec + 12 > bytes.length) break;
+      const platformId = bytes.readUInt16BE(rec);
+      const encodingId = bytes.readUInt16BE(rec + 2);
+      const languageId = bytes.readUInt16BE(rec + 4);
+      const nameId = bytes.readUInt16BE(rec + 6);
+      if (nameId !== 1 && nameId !== 16) continue;
+      const len = bytes.readUInt16BE(rec + 8);
+      const off = stringOffset + bytes.readUInt16BE(rec + 10);
+      if (off + len > bytes.length || len === 0) continue;
+      let value = null;
+      if (platformId === 3 || platformId === 0) value = decodeUtf16BeString(bytes, off, len);
+      else if (platformId === 1 && encodingId === 0) value = bytes.toString('latin1', off, off + len);
+      if (!value) continue;
+      const cleaned = value.replace(/[\u0000-\u001f]/g, '').trim();
+      if (!cleaned) continue;
+      const priority = (platformId === 3 ? 0 : 2) + (languageId === 0x409 ? 0 : 1) + (nameId === 1 ? 0 : 2);
+      if (!best || priority < best.priority) best = { priority, value: cleaned };
+    }
+    return best ? best.value : null;
+  } catch (_parseError) {
+    return null;
+  }
+}
+
+function buildFontAssetScene({ file, bytes, decoded, codePoints, family, monospace = false }) {
+  const scene = {
     file,
     format: PREBAKE_FONT_ASSET_FORMAT,
     formatVersion: PREBAKE_FONT_ASSET_VERSION,
@@ -346,6 +434,8 @@ function buildFontAssetScene({ file, bytes, decoded, codePoints, family }) {
     codePointCount: codePoints.length,
     family,
   };
+  if (monospace === true) scene.monospace = true;
+  return scene;
 }
 
 function fontFallbackFilename(index) {
@@ -399,6 +489,7 @@ function bakeGameFontAssetStack({
   siteDir,
   fontPath,
   fontFallbackPaths = [],
+  fontFallbackFamilies = [],
   fontAssetFamily = null,
   kernScope = undefined,
   kernTopN = undefined,
@@ -406,6 +497,7 @@ function bakeGameFontAssetStack({
 }) {
   const requestedCodePoints = extractFontRequestedCodePoints({ siteDir, extraChars });
   const fallbackCount = fontFallbackPaths.length;
+  const fallbackFamilyList = normalizeFontFallbackFamilies(fontFallbackFamilies, fallbackCount);
   const primaryEntry = bakeFontCoveredSubset({ fontPath, requestedCodePoints, kernScope, kernTopN });
   if (primaryEntry.coveredCodePoints.length === 0 && fallbackCount > 0) {
     fail(`主字体 ${toPosix(path.basename(fontPath))} 未覆盖任何站点所需字形（FontAsset 烘焙 fail-closed）`);
@@ -444,12 +536,16 @@ function bakeGameFontAssetStack({
   const fallbackFontAssets = fallbackEntries.map((item, idx) => {
     const file = fontFallbackFilename(idx + 1);
     const bytes = Buffer.from(item.entry.baked.bytes);
+    const family = fallbackFamilyList[idx] || readFontFamilyNameFromFile(item.path);
+    const monospace = MONOSPACE_FONT_HINT_RE.test(path.basename(item.path))
+      || (family !== null && MONOSPACE_FONT_HINT_RE.test(family));
     const scene = buildFontAssetScene({
       file,
       bytes,
       decoded: item.entry.decoded,
       codePoints: item.entry.coveredCodePoints,
-      family: null,
+      family,
+      monospace,
     });
     return { bytes, file, scene, decoded: item.entry.decoded };
   });
@@ -465,6 +561,7 @@ function bakeGamePrebakeInternal({
   entry,
   fontPath = null,
   fontFallbackPaths = [],
+  fontFallbackFamilies = [],
   fontAssetFamily = null,
   fontAssetKernScope = undefined,
   fontAssetKernTopN = undefined,
@@ -510,6 +607,7 @@ function bakeGamePrebakeInternal({
       siteDir,
       fontPath: path.resolve(String(fontPath).trim()),
       fontFallbackPaths: resolvedFallbacks,
+      fontFallbackFamilies,
       fontAssetFamily,
       kernScope: fontAssetKernScope,
       kernTopN: fontAssetKernTopN,
@@ -644,6 +742,7 @@ export function buildGameAdapter({
   entryArg,
   fontPath = null,
   fontFallbackPaths = [],
+  fontFallbackFamilies = [],
   fontAssetFamily = null,
   fontAssetKernScope = undefined,
   fontAssetKernTopN = undefined,
@@ -658,6 +757,7 @@ export function buildGameAdapter({
     entryArg,
     fontPath,
     fontFallbackPaths,
+    fontFallbackFamilies,
     fontAssetFamily,
     fontAssetKernScope,
     fontAssetKernTopN,
@@ -674,6 +774,7 @@ function buildGameAdapterInternal({
   entryArg,
   fontPath = null,
   fontFallbackPaths = [],
+  fontFallbackFamilies = [],
   fontAssetFamily = null,
   fontAssetKernScope = undefined,
   fontAssetKernTopN = undefined,
@@ -704,6 +805,7 @@ function buildGameAdapterInternal({
     entry,
     fontPath,
     fontFallbackPaths,
+    fontFallbackFamilies,
     fontAssetFamily,
     fontAssetKernScope,
     fontAssetKernTopN,
@@ -776,6 +878,7 @@ export function parseArgs(argv = []) {
     entry: null,
     font: null,
     fontFallbackPaths: [],
+    fontFallbackFamilies: [],
     fontFamily: null,
     help: false,
   };
@@ -827,6 +930,21 @@ export function parseArgs(argv = []) {
       const value = String(r.value).trim();
       if (!value) fail('命令行参数 --font-fallback 取值不能为空');
       opts.fontFallbackPaths.push(value);
+      opts.fontFallbackFamilies.push(null);
+      i = r.nextIdx;
+    } else if (flag === '--font-fallback-family') {
+      const r = readValue(i, inlineVal, flag);
+      const value = String(r.value).trim();
+      if (!value) fail('命令行参数 --font-fallback-family 取值不能为空');
+      let paired = false;
+      for (let k = opts.fontFallbackFamilies.length - 1; k >= 0; k -= 1) {
+        if (opts.fontFallbackFamilies[k] === null) {
+          opts.fontFallbackFamilies[k] = value;
+          paired = true;
+          break;
+        }
+      }
+      if (!paired) fail('命令行参数 --font-fallback-family 必须紧跟对应的 --font-fallback 之后');
       i = r.nextIdx;
     } else if (flag === '--font-family') {
       const r = readValue(i, inlineVal, flag);
@@ -846,7 +964,7 @@ export function main(argv = process.argv.slice(2)) {
   if (opts.help) {
     process.stdout.write([
       'Audit AIR1 浏览器适配版项目构建器',
-      '用法：node tools/browser-adapter/build-game-adapter.mjs --game <id> --games-root <dir> --out-root <dir> [--engine-root <dir>] [--entry <entry.html>] [--font <ttf>] [--font-fallback <ttf> ...] [--font-family <family>]',
+      '用法：node tools/browser-adapter/build-game-adapter.mjs --game <id> --games-root <dir> --out-root <dir> [--engine-root <dir>] [--entry <entry.html>] [--font <ttf>] [--font-fallback <ttf> ...] [--font-fallback-family <family> ...] [--font-family <family>]',
       '批量：node tools/browser-adapter/build-game-adapter.mjs --games <id1,id2> --games-root <dir> --out-root <dir>',
       '统一持久核心 audit_core.wasm + .wasm.br 是唯一 wasm 资产（--legacy-wasm 已退役并 fail-closed）。',
       '单款成功输出一行 JSON：{"game":"<id>","ok":true,"out":"<路径>"}；批量时每款一行。',
@@ -878,6 +996,9 @@ export function main(argv = process.argv.slice(2)) {
       entryArg: opts.entry || undefined,
       fontPath: opts.font || undefined,
       fontFallbackPaths: opts.fontFallbackPaths.length > 0 ? opts.fontFallbackPaths.slice() : undefined,
+      fontFallbackFamilies: opts.fontFallbackFamilies.some((family) => typeof family === 'string')
+        ? opts.fontFallbackFamilies.slice()
+        : undefined,
       fontAssetFamily: opts.fontFamily || undefined,
     });
     process.stdout.write(`${JSON.stringify({ game: result.game, ok: true, out: result.out })}\n`);
