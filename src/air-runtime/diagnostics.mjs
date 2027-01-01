@@ -22,8 +22,11 @@
  *     only grow. `layoutCount` increments only when layout actually ran (`layoutRan` or a measured
  *     finite `layoutMs >= 0`), so an idle frame without layout keeps it flat. A negative/NaN `layoutMs`
  *     is unmeasured (`null`) and does not count as a layout run. Aborted frames count neither.
- *   - `snapshot()` returns fresh copies; `frozenSnapshot()` returns a deep-frozen snapshot that
- *     callers cannot mutate (attempts throw in strict mode / silently no-op otherwise).
+ *   - `snapshot()` returns fresh copies; `renderedRuns` is an own enumerable accessor cloned when
+ *     read (each read is an isolated copy of the committed run list, and a snapshot view keeps
+ *     reading the list committed when it was taken); `frozenSnapshot()` returns a deep-frozen
+ *     snapshot that callers cannot mutate (attempts throw in strict mode / silently no-op
+ *     otherwise).
  *   - `getCounts()` / `setCounts()` return a plain counts object whose field reads match the
  *     stored counts; `renderedRuns` is an own enumerable accessor cloned when read (each read
  *     is an isolated copy), so `Object.keys` / spread / `structuredClone` /
@@ -153,16 +156,90 @@ function copyRenderedRuns(runs) {
   return out;
 }
 
+// M862: committed run lists are immutable — a view binds the committed array by
+// reference, so later setCounts calls must never mutate it. The collector builds
+// the next committed list with structural sharing: an entry already stored at the
+// same slot whose fields are identical is reused as-is (zero allocation for
+// unchanged runs), and only a changed run allocates a new private entry and rect.
+// Private entries always carry all five fields (text is a string or undefined);
+// copyRenderedRun only emits `text` when it is a string, so external output of
+// runs without text stays `{ kind, rect, instanceIndex }`.
+const EMPTY_RENDERED_RUNS = [];
+
+function mergeRenderedRuns(prev, value) {
+  if (!Array.isArray(value)) return prev.length === 0 ? prev : EMPTY_RENDERED_RUNS;
+  const inputLength = value.length;
+  const prevLength = prev.length;
+  let out = null;
+  let count = 0;
+  let changed = prevLength !== inputLength;
+  for (let i = 0; i < inputLength; i += 1) {
+    const run = value[i];
+    if (!run || typeof run !== 'object') continue;
+    const kind = run.kind;
+    if (!RENDERED_RUN_KIND_SET.has(kind)) continue;
+    const rect = run.rect;
+    if (!Array.isArray(rect) || rect.length !== 4) continue;
+    const r0 = rect[0];
+    if (typeof r0 !== 'number' || !Number.isFinite(r0)) continue;
+    const r1 = rect[1];
+    if (typeof r1 !== 'number' || !Number.isFinite(r1)) continue;
+    const r2 = rect[2];
+    if (typeof r2 !== 'number' || !Number.isFinite(r2)) continue;
+    const r3 = rect[3];
+    if (typeof r3 !== 'number' || !Number.isFinite(r3)) continue;
+    const instanceIndex = run.instanceIndex;
+    if (!isNonNegInt(instanceIndex)) continue;
+    const textValue = run.text;
+    const text = typeof textValue === 'string' ? textValue : undefined;
+    let entry = null;
+    if (count < prevLength) {
+      const p = prev[count];
+      if (
+        p.kind === kind
+        && p.instanceIndex === instanceIndex
+        && p.text === text
+        && p.rect[0] === r0
+        && p.rect[1] === r1
+        && p.rect[2] === r2
+        && p.rect[3] === r3
+      ) {
+        entry = p;
+      }
+    }
+    if (entry === null) {
+      entry = { kind, rect: [r0, r1, r2, r3], instanceIndex, text };
+      changed = true;
+    }
+    if (changed) {
+      if (out === null) {
+        out = new Array(inputLength);
+        for (let j = 0; j < count; j += 1) out[j] = prev[j];
+      }
+      out[count] = entry;
+    }
+    count += 1;
+  }
+  if (count === 0) return prev.length === 0 ? prev : EMPTY_RENDERED_RUNS;
+  if (!changed && count === prevLength) return prev;
+  if (out === null) {
+    out = new Array(count);
+    for (let j = 0; j < count; j += 1) out[j] = prev[j];
+  }
+  out.length = count;
+  return out;
+}
+
 // M50: counts object. `renderedRuns` is an own enumerable accessor cloned when
 // read (the isolation contract is unchanged), so a caller that discards
 // setCounts' return value (the runtime's per-frame call) does not pay for cloning
 // the committed run list, while the value keeps plain-object enumeration
 // semantics (`Object.keys` / spread / `structuredClone` / deep-strict equality
 // all include `renderedRuns`, M50-r1).
-// HOT09: the getter and its descriptor are module-level singletons and each view
-// binds its committed run list in a WeakMap, so building a counts view on the
-// per-frame setCounts/getCounts path allocates neither a closure nor a
-// descriptor literal.
+// HOT09 / M862: the getter and its descriptor are module-level singletons and
+// each view (counts or snapshot) binds its committed run list in a WeakMap, so
+// building a view on the per-frame setCounts/getCounts/snapshot path allocates
+// neither a closure nor a descriptor literal, and no run is cloned until read.
 const countsRunsByView = new WeakMap();
 
 function readCountsRenderedRuns() {
@@ -216,7 +293,7 @@ export function createDiagnosticsCollector(options = {}) {
   let drawnGlyphs = 0;
   let drawCalls = 0;
   let alphaPixelRatio = 0;
-  let renderedRuns = [];
+  let renderedRuns = EMPTY_RENDERED_RUNS;
   let lastFrameFrameMs = null;
   let lastFrameLayoutMs = null;
   let lastFrameBuildMs = null;
@@ -322,7 +399,7 @@ export function createDiagnosticsCollector(options = {}) {
     value = readOwnValue(c, 'drawCalls');
     if (value !== MISSING_OWN_VALUE) drawCalls = countOrZero(value);
     value = readOwnValue(c, 'renderedRuns');
-    if (value !== MISSING_OWN_VALUE) renderedRuns = sanitizeRenderedRuns(value);
+    if (value !== MISSING_OWN_VALUE) renderedRuns = mergeRenderedRuns(renderedRuns, value);
     value = readOwnValue(c, 'nonBlankAlphaRatio');
     if (value !== MISSING_OWN_VALUE) alphaPixelRatio = ratioOrZero(value);
     return getCounts();
@@ -354,8 +431,13 @@ export function createDiagnosticsCollector(options = {}) {
     return true;
   }
 
+  // M862: same lazy pattern as createCountsView — the literal keeps the
+  // renderedRuns key in its original position (placeholder redefined in place),
+  // runs are only cloned when someone reads them, and the view binds the
+  // committed run list of snapshot time (lists are never mutated in place, so a
+  // later setCounts cannot leak into an older view).
   function snapshot() {
-    return {
+    const view = {
       engine: AUDIT_ENGINE_TAG,
       ready,
       frameCount,
@@ -365,7 +447,7 @@ export function createDiagnosticsCollector(options = {}) {
       drawnGlyphs,
       drawCalls,
       nonBlankSample: { alphaPixelRatio },
-      renderedRuns: copyRenderedRuns(renderedRuns),
+      renderedRuns: null,
       lastFrame: copyLastFrame(),
       timing: copyTiming(),
       error: lastError,
@@ -373,6 +455,9 @@ export function createDiagnosticsCollector(options = {}) {
       errorPhase,
       frameInFlight: inFlight,
     };
+    countsRunsByView.set(view, renderedRuns);
+    Object.defineProperty(view, 'renderedRuns', RENDERED_RUNS_ACCESSOR);
+    return view;
   }
 
   function publish() {
@@ -393,7 +478,16 @@ export function createDiagnosticsCollector(options = {}) {
   }
 
   function frozenSnapshot() {
-    return deepFreeze(snapshot());
+    const view = snapshot();
+    const runs = view.renderedRuns;
+    countsRunsByView.delete(view);
+    Object.defineProperty(view, 'renderedRuns', {
+      value: runs,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    return deepFreeze(view);
   }
 
   return {
