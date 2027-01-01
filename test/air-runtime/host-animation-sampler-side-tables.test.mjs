@@ -169,6 +169,9 @@ test('M435 extras style row + default transition registry renders a kernel-mode 
     styleKernelMode: 'kernel',
   });
   try {
+    // The legacy mode option key is ignored: the resolver view is the kernel
+    // resolver and the kernel path resolves the row.
+    assert.equal(handle.styleResolver.name, 'style-kernel-resolver');
     // Default transition registry stays active (no transitionRegistry: false):
     // the host sampler runs with TRANSITIONS on every kernel plan build.
     assert.equal(handle.transitionRegistry !== null && typeof handle.transitionRegistry === 'object', true);

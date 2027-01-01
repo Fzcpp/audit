@@ -1,19 +1,20 @@
-// M259/M387 runtime renderPlanMode tests (deps.renderPlanMode 'kernel' only
-// since M482; the JS render-plan planner was retired from src and M413 removed
-// the migration-only renderPlanFallback escape hatch).
+// M259/M387 runtime render-plan tests (kernel-only frame path, no JS engine
+// fallback path; the JS render-plan planner was retired from src and M413
+// removed the migration-only fallback escape hatch). Legacy mode option keys
+// are ignored by the runtime and the kernel path always runs.
 //
-// Covers: default kernel mode without a core failing closed; renderPlanMode
-// option validation (the retired 'js' planner value fails closed); kernel mode
+// Covers: kernel-only frame path without a core failing closed; legacy mode
+// option keys ignored; kernel mode
 // via the committed ABI 5 core (`crates/audit-core/dist/audit_core.wasm`)
 // raw binding with frame output, cache reuse and text; render-only plan cache
 // reuse; backdrop composite draw view; fail-closed errors (no core, synthetic
 // unsupported feature, disposed adapter) with diagnostics.error +
 // previous-frame guard; M363 S2h-4 host-sampled animation/transition scenes in
 // kernel mode (the host sampler owns sampling and the caller transition
-// registry is not stepped); M413 fail-closed semantics (a stale
-// renderPlanFallback dep is ignored and cannot rescue); retired ABI 1-4 mock
+// registry is not stepped); M413 fail-closed semantics (a stale fallback dep is
+// ignored and cannot rescue); retired ABI 1-4 mock
 // core versions fail closed with CORE_ABI_VERSION_UNSUPPORTED; late
-// setRenderPlanKernel wiring in kernel mode; option validation.
+// setRenderPlanKernel wiring in kernel mode; invalid option negatives.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -204,11 +205,12 @@ function forcedFeatureBinding(feature, nodeId = 2) {
   };
 }
 
-test('M387 runtime: default renderPlanMode is kernel (no core fails closed) and the retired js planner value fails closed', () => {
-  // Unset / null renderPlanMode default to kernel; no core adapter resolves.
+test('M387 runtime: kernel-only frame path (no core fails closed) ignores legacy mode option keys', () => {
+  // No core adapter resolves; extra mode keys are ignored and the frame path
+  // stays kernel-only (fail closed without a core, no JS fallback path).
   const defaultRig = makeRig({});
-  assert.equal(defaultRig.runtime.renderPlanMode, 'kernel');
-  assert.equal('renderPlanFallback' in defaultRig.runtime, false, 'renderPlanFallback option/getter removed');
+  assert.equal('renderPlanMode' in defaultRig.runtime, false, 'runtime exposes no renderPlanMode getter');
+  assert.equal('renderPlanFallback' in defaultRig.runtime, false, 'runtime exposes no renderPlanFallback getter');
   assert.equal(defaultRig.runtime.renderPlanCore, null);
   const defaultRes = renderRig(defaultRig);
   assert.equal(defaultRes.rendered, false);
@@ -217,27 +219,31 @@ test('M387 runtime: default renderPlanMode is kernel (no core fails closed) and 
   assert.equal(defaultRig.runtime.getStats().kernelPlanBuilds, 0);
   assert.equal(defaultRig.runtime.getStats().kernelFallbacks, 0);
   assert.equal(defaultRig.runtime.getStats().failedFrames, 1);
+  assert.equal(defaultRig.runtime.getStats().renderPlan.mode, 'kernel');
   assert.equal(defaultRig.drawn.length, 0, 'no renderer draw on failed frame');
   defaultRig.runtime.stop();
 
   const nullRig = makeRig({ mode: null });
-  assert.equal(nullRig.runtime.renderPlanMode, 'kernel');
+  assert.equal('renderPlanMode' in nullRig.runtime, false);
   assert.equal('renderPlanFallback' in nullRig.runtime, false);
+  assert.equal(nullRig.runtime.getStats().renderPlan.mode, 'kernel');
   nullRig.runtime.stop();
 
-  // M482: the JS render-plan planner is retired from src; 'js' fails closed at
-  // option normalization like any other non-'kernel' value.
-  for (const retired of ['js', 'bogus', 1]) {
-    assert.throws(() => makeRig({ mode: retired }), (err) => {
-      assert.equal(err.name, 'RenderPlanKernelError');
-      assert.equal(err.code, RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS);
-      assert.equal(err.key, 'renderPlanMode');
-      return true;
-    }, `renderPlanMode=${String(retired)} fails closed`);
+  // Extra legacy mode option keys are ignored: construction succeeds and the
+  // engine still runs the pure kernel path (a wired core builds a kernel plan;
+  // no JS planner path exists).
+  for (const legacyMode of ['js', 'bogus', 1]) {
+    const ignored = makeRig({ mode: legacyMode, deps: { renderPlanCore: V5_BINDING } });
+    assert.equal(ignored.runtime.getStats().renderPlan.mode, 'kernel', `renderPlanMode=${String(legacyMode)} is ignored`);
+    const res = renderRig(ignored);
+    assert.equal(res.rendered, true, `kernel plan built despite renderPlanMode=${String(legacyMode)}`);
+    assert.equal(ignored.runtime.getStats().kernelPlanBuilds, 1);
+    assert.equal(ignored.runtime.getStats().kernelFallbacks, 0);
+    ignored.runtime.stop();
   }
 });
 
-test('M259 runtime: renderPlanMode option validation', () => {
+test('M259 runtime: legacy mode option keys are ignored and the kernel-only path still runs', () => {
   const make = (extra) => createAirRuntime({
     styleResolver: { styleOf: () => null },
     layoutEngine: { layoutTree: () => ({ nodes: new Map() }) },
@@ -245,24 +251,26 @@ test('M259 runtime: renderPlanMode option validation', () => {
     now: () => 0,
     ...extra,
   });
+  // Extra legacy mode keys never fail construction and never expose a mode getter.
   for (const value of ['bogus', 1, 'js']) {
-    assert.throws(() => make({ renderPlanMode: value }), (err) => {
-      assert.equal(err.name, 'RenderPlanKernelError');
-      assert.equal(err.code, RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS);
-      assert.equal(err.key, 'renderPlanMode');
-      return true;
-    }, `renderPlanMode=${String(value)} fails closed`);
+    const runtime = make({ renderPlanMode: value });
+    assert.equal('renderPlanMode' in runtime, false, `runtime ignores renderPlanMode=${String(value)}`);
+    assert.equal(runtime.getStats().renderPlan.mode, 'kernel');
+    assert.equal(runtime.renderPlanCore, null);
+    runtime.stop();
   }
-  // The removed renderPlanFallback option is no longer validated or exposed.
+  // A legacy fallback option key is ignored and not exposed.
   const stale = make({ renderPlanFallback: 'js' });
   assert.equal('renderPlanFallback' in stale, false, 'runtime exposes no renderPlanFallback');
-  assert.equal(stale.renderPlanMode, 'kernel');
+  assert.equal(stale.getStats().renderPlan.mode, 'kernel');
+  assert.equal('renderPlanMode' in stale, false);
   stale.stop();
 });
 
 test('M259 runtime: kernel mode (Core ABI 5 raw binding) renders frame + cache reuse + text', () => {
   const kernelRig = makeRig({ mode: 'kernel', text: true, deps: { renderPlanCore: V5_BINDING } });
-  assert.equal(kernelRig.runtime.renderPlanMode, 'kernel');
+  assert.equal(kernelRig.runtime.getStats().renderPlan.mode, 'kernel');
+  assert.equal('renderPlanMode' in kernelRig.runtime, false, 'runtime exposes no renderPlanMode getter');
   assert.equal(isRenderPlanCoreAdapter(kernelRig.runtime.renderPlanCore), true);
   assert.equal(kernelRig.runtime.renderPlanCore, kernelRig.runtime.renderPlanKernel);
   assert.equal(kernelRig.runtime.renderPlanCore.coreAbiVersion, 5);
@@ -561,36 +569,35 @@ test('M259 runtime: kernel mode works directly with the real style-kernel resolv
   runtime.stop();
 });
 
-test('M259 P2: throwing deps.renderPlanMode getter fails closed with INVALID_OPTIONS', () => {
+test('M259 P2: legacy mode option keys are never read and no mode getter exists', () => {
   const baseDeps = () => ({
     styleResolver: { styleOf: () => null },
     layoutEngine: { layoutTree: () => ({ nodes: new Map() }) },
     viewport: VP,
     now: () => 0,
   });
+  // A throwing getter on the legacy option key is never consulted: the runtime
+  // ignores extra option keys entirely and runs the kernel-only path.
   const deps = baseDeps();
   Object.defineProperty(deps, 'renderPlanMode', {
     enumerable: true,
     get() { throw new Error('renderPlanMode boom'); },
   });
-  assert.throws(() => createAirRuntime(deps), (err) => {
-    assert.equal(err.name, 'RenderPlanKernelError');
-    assert.equal(err.code, RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS);
-    assert.equal(err.key, 'renderPlanMode');
-    assert.ok(err.cause instanceof Error && /renderPlanMode boom/.test(err.cause.message));
-    return true;
-  }, 'renderPlanMode throwing getter fails closed');
+  const runtime = createAirRuntime(deps);
+  assert.equal('renderPlanMode' in runtime, false, 'runtime exposes no renderPlanMode getter');
+  assert.equal(runtime.getStats().renderPlan.mode, 'kernel');
+  runtime.stop();
 
-  // The removed renderPlanFallback dep is never read.
+  // The removed renderPlanFallback dep is never read either.
   const ignored = baseDeps();
   Object.defineProperty(ignored, 'renderPlanFallback', {
     enumerable: true,
     get() { throw new Error('renderPlanFallback boom'); },
   });
-  const runtime = createAirRuntime(ignored);
-  assert.equal(runtime.renderPlanMode, 'kernel');
-  assert.equal('renderPlanFallback' in runtime, false);
-  runtime.stop();
+  const ignoredRuntime = createAirRuntime(ignored);
+  assert.equal(ignoredRuntime.getStats().renderPlan.mode, 'kernel');
+  assert.equal('renderPlanFallback' in ignoredRuntime, false);
+  ignoredRuntime.stop();
 });
 
 test('M259 P2: typed corrupt-core INVALID_OUTPUT_POINTER fails closed (no renderPlanFallback rescue)', () => {

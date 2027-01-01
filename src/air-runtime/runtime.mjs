@@ -119,10 +119,8 @@
  *     fingerprints the v2 table content like the v1 side tables, so in-place row mutation rebuilds the
  *     plan), `deps.viewport`,
  *     `deps.now`, `deps.requestFrame`, `deps.cancelFrame`, `deps.bootPrewarmMs`, `deps.packOptions`, `deps.scheduler`.
- *   - `deps.renderPlanMode` (M259/M387/M482): `'kernel'` only. The JS render-plan planner was retired from
- *     src (the retired JS planner copy has been removed), so any other
- *     value (including the removed `'js'`) fails closed at option normalization with a typed
- *     `RenderPlanKernelError` (`INVALID_OPTIONS`). The frame build path calls `adapter.buildPlan(input)` from a core
+ *   - The render-plan frame path is kernel-only, with no JS engine fallback path: the retired JS
+ *     render-plan planner is gone from src. The frame build path calls `adapter.buildPlan(input)` from a core
  *     adapter resolved from `deps.renderPlanCore` / `deps.renderPlanKernel` (adapter handle) / `deps.unifiedCore`
  *     (raw unified-core `{ exports, memory }` binding or exports table, Core ABI 2/3/4/5) / `deps.renderPlanCoreResolver`;
  *     the adapter's `plan` / `drawPlan` / `packed` / `drawPacked` feed the cache-reuse, backdrop segment,
@@ -1597,12 +1595,12 @@ function describeCoreFailureFields(error) {
   };
 }
 
-// M259: kernel-mode core adapter resolution (deps.renderPlanMode === 'kernel').
+// M259: kernel-only core adapter resolution (no JS engine fallback path).
 // Accepts an already-resolved adapter (`renderPlanCore` / `renderPlanKernel`),
 // a raw unified-core binding `{ exports, memory }` / exports table
 // (`renderPlanCore` / `unifiedCore` / `renderPlanKernel`), or a
 // `renderPlanCoreResolver(source, deps)` factory. Legacy bridge-based kernel
-// handles are rejected: kernel mode requires the production staging adapter.
+// handles are rejected: kernel-only mode requires the production staging adapter.
 function resolveKernelModeCoreAdapter(deps) {
   const readDep = (key) => {
     const result = kernelProp(deps, key);
@@ -1698,7 +1696,7 @@ function resolveKernelModeCoreAdapter(deps) {
   }
   if (key === 'renderPlanKernel' && kernelValueShape(value).kind !== 'none') {
     throw runtimeKernelError(
-      'deps.renderPlanKernel is a legacy render-plan kernel handle/bridge; renderPlanMode "kernel" requires a render-plan core adapter from createRenderPlanCoreAdapter / resolveRuntimeRenderPlanCore (inject as deps.renderPlanCore, a core adapter as deps.renderPlanKernel, or deps.unifiedCore)',
+      'deps.renderPlanKernel is a legacy render-plan kernel handle/bridge; the kernel-only frame path requires a render-plan core adapter from createRenderPlanCoreAdapter / resolveRuntimeRenderPlanCore (inject as deps.renderPlanCore, a core adapter as deps.renderPlanKernel, or deps.unifiedCore)',
       RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
       { source: key },
     );
@@ -1799,32 +1797,9 @@ export function createAirRuntime(deps) {
   }
   // M114: optional render-plan kernel invocation from an already-resolved handle/bridge,
   // factory, or resolver-injected raw source.
-  // M259/M387/M482: deps.renderPlanMode is 'kernel' only — the pure-JS planner was
-  // retired from src (test oracle only), so there is no JS plan path or fallback.
-  const readRuntimeDepOption = (key) => {
-    const result = kernelProp(deps, key);
-    if (!result.ok) {
-      throw runtimeKernelError(
-        `runtime deps.${key} getter threw: ${kernelErrorText(result.error)}`,
-        RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS,
-        { key, cause: result.error },
-      );
-    }
-    return result.value;
-  };
-  const renderPlanModeOpt = readRuntimeDepOption('renderPlanMode');
-  const renderPlanModeRaw = renderPlanModeOpt === undefined || renderPlanModeOpt === null ? 'kernel' : renderPlanModeOpt;
-  // M482: the JS render-plan planner is retired from src; kernel mode is the
-  // only accepted mode and any other value (including the removed 'js') fails
-  // closed at option normalization.
-  if (renderPlanModeRaw !== 'kernel') {
-    throw runtimeKernelError(
-      `runtime deps.renderPlanMode must be 'kernel' (the JS render-plan planner is retired; received ${String(renderPlanModeRaw)})`,
-      RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS,
-      { key: 'renderPlanMode', value: renderPlanModeRaw },
-    );
-  }
-  const renderPlanMode = 'kernel';
+  // M259/M387/M482: the frame path is kernel-only with no JS engine fallback path;
+  // the pure-JS planner was retired from src (test oracle only), so there is no JS plan
+  // path or fallback and any extra caller option keys are ignored.
   let kernelAdapter = resolveKernelModeCoreAdapter(deps);
   let renderPlanKernel = kernelAdapter;
   let resolvedStyles = null;
@@ -4789,7 +4764,6 @@ export function createAirRuntime(deps) {
     diagnostics,
     get renderPlanKernel() { return renderPlanKernel; },
     get renderPlanCore() { return kernelAdapter; },
-    get renderPlanMode() { return renderPlanMode; },
     setRenderPlanKernel,
     disposeRenderPlanKernel,
   };
@@ -6418,7 +6392,7 @@ export function createAirRuntime(deps) {
       kernelPlanBuilds,
       kernelFallbacks,
       renderPlan: {
-        mode: renderPlanMode,
+        mode: 'kernel',
         framesAttempted,
         planBuilds,
         kernelPlanBuilds,

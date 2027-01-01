@@ -1,6 +1,6 @@
 // M538: computed-style coverage for v2 properties that already have real
-// StyleRecord v2 word slots. The kernel style resolver (`styleKernelMode`
-// 'kernel' path) emits align-self / justify-self / align-content /
+// StyleRecord v2 word slots. The kernel style resolver (kernel-only path, no
+// JS engine fallback path) emits align-self / justify-self / align-content /
 // justify-items (alignment enum words 69..72), order (kind 65 / i32 word 66),
 // aspect-ratio (kind 73 / f32 word 74) and text-overflow (rev1 word 121).
 // `getComputedStyle` must decode them from the 128-word v2 row and fall back

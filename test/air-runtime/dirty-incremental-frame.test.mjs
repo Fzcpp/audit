@@ -1356,7 +1356,8 @@ test('M1493 reentrant ensureLayoutCurrent during text layout callback returns sa
   runtime = createAirRuntime(deps);
   try {
     runtime.init({ root });
-    assert.equal(runtime.renderPlanMode, 'kernel', 'runtime is kernel render-plan only');
+    assert.equal('renderPlanMode' in runtime, false, 'runtime exposes no legacy mode getter');
+    assert.equal(runtime.getStats().renderPlan.mode, 'kernel', 'runtime is kernel render-plan only');
     assert.equal(runtime.renderFrame(16).rendered, true);
     const layoutsBefore = counts.layout;
     const textLayoutsBefore = counts.textLayout;

@@ -16,7 +16,7 @@
 //     border insets and flex-parent display/flex-direction all come from v2 words,
 //     and a v1-only style record where style is required fails soft without
 //     consulting v1 slots;
-//   - the M482 kernel-only renderPlanMode behavior is preserved.
+//   - the kernel-only render-plan path is preserved.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -499,10 +499,11 @@ test('S6-5d: a v1-only style record fails closed where style is required and its
   assert.equal(v1SlotReads, 1, 'slot-read trap is live');
 });
 
-test('S6-5d: M482 kernel-only renderPlanMode behavior is preserved', () => {
-  assert.equal(RUNTIME_SOURCE.includes("deps.renderPlanMode must be 'kernel'"), true);
-  assert.equal(/\brenderPlanModeRaw !== 'kernel'/.test(RUNTIME_SOURCE), true);
-  assert.equal(RUNTIME_SOURCE.includes("const renderPlanMode = 'kernel';"), true);
+test('S6-5d: kernel-only render-plan path is preserved (legacy mode keys are ignored)', () => {
+  // Terminal contract: runtime.mjs carries zero legacy mode option-name
+  // references and no JS engine fallback path.
+  assert.equal(RUNTIME_SOURCE.includes('renderPlanMode'), false, 'runtime.mjs has zero renderPlanMode references');
+  assert.equal(RUNTIME_SOURCE.includes('renderPlanFallback'), false, 'runtime.mjs has zero renderPlanFallback references');
 
   resetIds();
   const root = el('div', 'root');
@@ -513,15 +514,27 @@ test('S6-5d: M482 kernel-only renderPlanMode behavior is preserved', () => {
     viewport: VP,
     now: () => 1000,
   });
+  // Extra legacy mode option keys are ignored: construction succeeds, no mode
+  // getter exists, and the kernel-only path runs (a wired core builds a kernel
+  // plan; no JS planner path exists).
   for (const value of ['js', 'wasm', '', 1, false]) {
-    assert.throws(
-      () => createAirRuntime({ ...baseDeps(), renderPlanMode: value }),
-      (err) => err && err.name === 'RenderPlanKernelError' && err.code === 'INVALID_OPTIONS',
-      `renderPlanMode=${String(value)} fails closed`,
-    );
+    const ignored = createAirRuntime({
+      ...baseDeps(),
+      renderPlanMode: value,
+      renderPlanCore: { exports: V5_CORE.exports, memory: V5_CORE.memory },
+    });
+    assert.equal('renderPlanMode' in ignored, false, `runtime ignores renderPlanMode=${String(value)}`);
+    assert.equal(ignored.getStats().renderPlan.mode, 'kernel');
+    ignored.init({ root });
+    const ignoredFrame = ignored.renderFrame(1000);
+    assert.equal(ignoredFrame.rendered, true, `kernel plan built despite renderPlanMode=${String(value)}`);
+    assert.equal(ignored.getStats().kernelPlanBuilds, 1);
+    assert.equal(ignored.getStats().kernelFallbacks, 0);
+    ignored.stop();
   }
   const runtime = createAirRuntime(baseDeps());
-  assert.equal(runtime.renderPlanMode, 'kernel');
+  assert.equal('renderPlanMode' in runtime, false);
+  assert.equal(runtime.getStats().renderPlan.mode, 'kernel');
   runtime.init({ root });
   const frame = runtime.renderFrame(1000);
   assert.equal(frame.rendered, false, 'kernel default without a core fails closed');
@@ -532,7 +545,7 @@ test('S6-5d: M482 kernel-only renderPlanMode behavior is preserved', () => {
     ...baseDeps(),
     renderPlanCore: { exports: V5_CORE.exports, memory: V5_CORE.memory },
   });
-  assert.equal(kernelRuntime.renderPlanMode, 'kernel');
+  assert.equal(kernelRuntime.getStats().renderPlan.mode, 'kernel');
   kernelRuntime.init({ root });
   const kernelFrame = kernelRuntime.renderFrame(1000);
   assert.equal(kernelFrame.rendered, true, kernelFrame.error && kernelFrame.error.message);

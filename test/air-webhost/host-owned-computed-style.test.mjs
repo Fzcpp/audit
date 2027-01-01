@@ -169,7 +169,6 @@ test('host-owned Rust kernel resolver: standalone host resolves APR1 bytes + dis
 
     const resolver = host.computedStyleService.getResolver();
     assert.equal(resolver.name, 'style-kernel-resolver');
-    assert.equal(resolver.styleKernelMode, 'kernel');
     assert.equal(resolver.kernelFacade.mode, 'unified-core');
     assert.equal(resolver.kernelFacade.report().kernelKind, 'adapter');
 
