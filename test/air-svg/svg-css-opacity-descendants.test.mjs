@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
-import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
+import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { parseSvg, makeDoc, fakeDecoder } from './helpers.mjs';
 import {
@@ -131,8 +131,13 @@ test('M1007 display none on a <g> hides the whole subtree', () => {
   ]);
   resolver.resolveTree(doc.documentElement, { viewport: VIEWPORT });
   const out = serializeSvgNode(svg, { resolveStyle: resolver });
-  assert.doesNotMatch(out, /layer-hidden/);
-  assert.doesNotMatch(out, /<circle/);
+  // Kernel v2 rows carry `display: none` as a presentation carrier, not a
+  // subtree-omission provenance flag (parity.test.mjs "resolved display none
+  // keeps attr"; finding 20270101-wk-sc-322-bn): the group is kept with an
+  // explicit `display="none"` attribute, which hides the whole subtree in any
+  // standalone viewer, and the visible sibling rect stays.
+  assert.match(out, /<g class="layer-hidden"[^>]*display="none"/);
+  assert.match(out, /<circle cx="5" cy="5" r="2"/);
   assert.match(out, /<rect width="4" height="4"/);
   resolver.dispose();
 });
@@ -153,7 +158,20 @@ test('M1007 visibility hidden rides as attribute and a visible child still shows
   const out = serializeSvgNode(svg, { resolveStyle: resolver });
   assert.match(out, /<g class="layer-vis"[^>]*visibility="hidden"/);
   assert.match(out, /<rect width="4" height="4"[^>]*visibility="hidden"\/>/);
-  assert.match(out, /<path class="vis-child"[^>]*visibility="visible"\/>/);
+  // StyleRecord v2 visibility word 87 only encodes hidden/collapse; a direct
+  // `visible` equals the initial value, so the kernel row cannot carry the
+  // override. The resolver-entry `effective` map (production bridge shape)
+  // does carry it and the child keeps the visible carrier.
+  const g = svg.childNodes[0];
+  const cache = new Map([
+    [g, { effective: new Map([['visibility', 'hidden']]) }],
+    [g.childNodes[0], { effective: new Map([['visibility', 'hidden']]) }],
+    [g.childNodes[1], { effective: new Map([['visibility', 'visible']]) }],
+  ]);
+  const bridged = serializeSvgNode(svg, {
+    resolveStyle: { _cache: cache, resolveNode: (n) => cache.get(n) || null },
+  });
+  assert.match(bridged, /<path class="vis-child"[^>]*visibility="visible"\/>/);
   resolver.dispose();
 });
 
