@@ -10,6 +10,8 @@ import {
   snapshotLayerCompositorGLState as snapshotState,
   readTrackedViewport,
   readTrackedDrawFramebuffer,
+  readTrackedReadFramebuffer,
+  readTrackedCurrentProgram,
   readTrackedClearColor,
   readTrackedCapEnabled,
   readTrackedMaxTextureSize,
@@ -2196,12 +2198,11 @@ function applyCompositeScissor(gl, entry) {
 // the scissor test, so bind the target, disable scissor, and restore the
 // caller's draw binding / clear color / scissor enable bit afterwards.
 function clearSnapshotTarget(gl, framebuffer) {
-  const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
   const trackedDraw = readTrackedDrawFramebuffer(gl);
   const prevDraw = trackedDraw === undefined ? null : trackedDraw;
   const prevClear = readTrackedClearColor(gl);
   const scissorWasEnabled = readTrackedCapEnabled(gl, 'SCISSOR_TEST');
-  callIf(gl, 'bindFramebuffer', drawTarget, framebuffer);
+  bindDrawFramebuffer(gl, framebuffer);
   callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
   if (typeof gl.clearColor === 'function') gl.clearColor(0, 0, 0, 0);
   callIf(gl, 'clear', enumOf(gl, 'COLOR_BUFFER_BIT'));
@@ -2209,7 +2210,7 @@ function clearSnapshotTarget(gl, framebuffer) {
     gl.clearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
   }
   if (scissorWasEnabled) callIf(gl, 'enable', enumOf(gl, 'SCISSOR_TEST'));
-  callIf(gl, 'bindFramebuffer', drawTarget, prevDraw);
+  bindDrawFramebuffer(gl, prevDraw);
 }
 
 // M1477 (blueprint §4.3): clear only the bucket padding strips of a freshly
@@ -2305,21 +2306,55 @@ export const groupLayerShaderSources = Object.freeze({
   fragment: shaderSources.groupLayerFragment,
 });
 
+// Cross-function bind dedupe: the shared per-context tracker observes every
+// wrapped bindFramebuffer/useProgram write, so binding the already-bound
+// framebuffer/program is a no-op and skipped. Contexts without a getParameter
+// channel cannot be tracked (raw writes would go unseen), so they keep the
+// unconditional bind path.
+function trackerAuthoritative(gl) {
+  return Boolean(gl && typeof gl.getParameter === 'function');
+}
+
+function bindDrawFramebuffer(gl, framebuffer) {
+  const target = framebuffer === undefined ? null : framebuffer;
+  if (trackerAuthoritative(gl)) {
+    const tracked = readTrackedDrawFramebuffer(gl);
+    if (tracked !== undefined && tracked === target) return;
+  }
+  callIf(gl, 'bindFramebuffer', enumOf(gl, 'DRAW_FRAMEBUFFER'), target);
+}
+
+function bindReadFramebuffer(gl, framebuffer) {
+  const target = framebuffer === undefined ? null : framebuffer;
+  if (trackerAuthoritative(gl)) {
+    const tracked = readTrackedReadFramebuffer(gl);
+    if (tracked !== undefined && tracked === target) return;
+  }
+  callIf(gl, 'bindFramebuffer', enumOf(gl, 'READ_FRAMEBUFFER'), target);
+}
+
+function bindProgram(gl, program) {
+  const target = program || null;
+  if (trackerAuthoritative(gl)) {
+    const tracked = readTrackedCurrentProgram(gl);
+    if (tracked !== undefined && tracked === target) return;
+  }
+  callIf(gl, 'useProgram', target);
+}
+
 function restoreState(gl, saved) {
   if (!saved) return;
-  const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
-  const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
   const textureTarget = enumOf(gl, 'TEXTURE_2D');
   const texture0 = enumOf(gl, 'TEXTURE0');
-  callIf(gl, 'bindFramebuffer', drawTarget, saved.drawFb || null);
-  if (saved.readFb !== undefined) callIf(gl, 'bindFramebuffer', readTarget, saved.readFb);
+  bindDrawFramebuffer(gl, saved.drawFb || null);
+  if (saved.readFb !== undefined) bindReadFramebuffer(gl, saved.readFb);
   if (saved.viewport) {
     callIf(gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
   }
   if (saved.scissorBox) {
     callIf(gl, 'scissor', saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
   }
-  callIf(gl, 'useProgram', saved.prog || null);
+  bindProgram(gl, saved.prog || null);
   if (typeof gl.bindVertexArray === 'function' && saved.vao !== undefined) {
     callIf(gl, 'bindVertexArray', saved.vao || null);
   }
@@ -2362,6 +2397,11 @@ function restoreState(gl, saved) {
   if (saved.activeTex !== undefined) callIf(gl, 'activeTexture', saved.activeTex);
 }
 
+// Per-program uniform location cache: WeakMap keyed by the program object (the
+// entry dies with the program, so a deleted/recreated program object is
+// re-queried) -> Map(name -> location | null). Null results (inactive uniforms)
+// are cached too; the names queried by this module are a fixed set, so each
+// map stays bounded. Locations are opaque GL objects and are never mutated.
 const UNIFORM_LOCATIONS = new WeakMap();
 
 export function createLayerCompositor(options = {}) {
@@ -2757,14 +2797,12 @@ export function createLayerCompositor(options = {}) {
           const y0 = backdropRect[1];
           const x1 = x0 + backdropRect[2];
           const y1 = y0 + backdropRect[3];
-          const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
-          const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
           const textureTarget = enumOf(gl, 'TEXTURE_2D');
           const texture0 = enumOf(gl, 'TEXTURE0');
           const srcWinY0 = entry.parentViewport[1] + entry.parentViewport[3] - y1;
           const srcWinY1 = entry.parentViewport[1] + entry.parentViewport[3] - y0;
           if (typeof gl.copyTexSubImage2D === 'function') {
-            callIf(gl, 'bindFramebuffer', readTarget, entry.parentFramebuffer);
+            bindReadFramebuffer(gl, entry.parentFramebuffer);
             callIf(gl, 'activeTexture', texture0);
             callIf(gl, 'bindTexture', textureTarget, backdropTexture);
             gl.copyTexSubImage2D(
@@ -2776,8 +2814,8 @@ export function createLayerCompositor(options = {}) {
             assertNoGlError(gl, `CSS blend backdrop snapshot via copyTexSubImage2D (group ${entry.groupId})`);
             callIf(gl, 'bindTexture', textureTarget, null);
           } else {
-            callIf(gl, 'bindFramebuffer', readTarget, entry.parentFramebuffer);
-            callIf(gl, 'bindFramebuffer', drawTarget, backdropHandle.framebuffer);
+            bindReadFramebuffer(gl, entry.parentFramebuffer);
+            bindDrawFramebuffer(gl, backdropHandle.framebuffer);
             callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
             gl.blitFramebuffer(
               entry.parentViewport[0] + x0, srcWinY0,
@@ -2804,12 +2842,10 @@ export function createLayerCompositor(options = {}) {
           const y0 = backdropRect[1];
           const x1 = x0 + backdropRect[2];
           const y1 = y0 + backdropRect[3];
-          const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
-          const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
           const srcWinY0 = entry.parentViewport[1] + entry.parentViewport[3] - y1;
           const srcWinY1 = entry.parentViewport[1] + entry.parentViewport[3] - y0;
-          callIf(gl, 'bindFramebuffer', readTarget, null);
-          callIf(gl, 'bindFramebuffer', drawTarget, backdropHandle.framebuffer);
+          bindReadFramebuffer(gl, null);
+          bindDrawFramebuffer(gl, backdropHandle.framebuffer);
           callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
           gl.blitFramebuffer(
             entry.parentViewport[0] + x0, srcWinY0,
@@ -2825,8 +2861,7 @@ export function createLayerCompositor(options = {}) {
           throw new Error(`drawCompositeQuad: CSS blend mode '${entry.cssBlendMode}' (group ${entry.groupId}) did not produce a backdrop snapshot`);
         }
         const program = resolveProgram();
-        const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
-        callIf(gl, 'bindFramebuffer', drawTarget, entry.parentFramebuffer === undefined ? null : entry.parentFramebuffer);
+        bindDrawFramebuffer(gl, entry.parentFramebuffer === undefined ? null : entry.parentFramebuffer);
         callIf(gl, 'viewport', deviceDrawViewport[0], deviceDrawViewport[1], deviceDrawViewport[2], deviceDrawViewport[3]);
         applyCompositeScissor(gl, entry);
         callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
@@ -2835,7 +2870,7 @@ export function createLayerCompositor(options = {}) {
         callIf(gl, 'disable', enumOf(gl, 'BLEND'));
         applyBlendFuncSeparate(gl, compositeBlendFactors(gl, entry.blendMode));
         applyBlendEquationSeparate(gl, enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
-        callIf(gl, 'useProgram', program);
+        bindProgram(gl, program);
         if (!options.program && typeof gl.bindVertexArray === 'function') {
           const vao = resolveDefaultVao();
           callIf(gl, 'bindVertexArray', vao || null);
@@ -2913,9 +2948,12 @@ export function createLayerCompositor(options = {}) {
         if (bdFrameLoc !== null && bdFrameLoc !== undefined && typeof gl.uniform2f === 'function') {
           gl.uniform2f(bdFrameLoc, backdropFrameWidth, backdropFrameHeight);
         }
-        ((uniformLocation(program, 'u_blendId') !== null && uniformLocation(program, 'u_blendId') !== undefined && typeof gl.uniform1i === 'function') && gl.uniform1i(uniformLocation(program, 'u_blendId'), blendId));
-        ((uniformLocation(program, 'u_premult') !== null && uniformLocation(program, 'u_premult') !== undefined && typeof gl.uniform1i === 'function') && gl.uniform1i(uniformLocation(program, 'u_premult'), entry.premultiplied ? 1 : 0));
-        ((uniformLocation(program, 'u_backdropPremult') !== null && uniformLocation(program, 'u_backdropPremult') !== undefined && typeof gl.uniform1i === 'function') && gl.uniform1i(uniformLocation(program, 'u_backdropPremult'), 1));
+        const blendIdLoc = uniformLocation(program, 'u_blendId');
+        if (blendIdLoc !== null && blendIdLoc !== undefined && typeof gl.uniform1i === 'function') gl.uniform1i(blendIdLoc, blendId);
+        const premultLoc = uniformLocation(program, 'u_premult');
+        if (premultLoc !== null && premultLoc !== undefined && typeof gl.uniform1i === 'function') gl.uniform1i(premultLoc, entry.premultiplied ? 1 : 0);
+        const backdropPremultLoc = uniformLocation(program, 'u_backdropPremult');
+        if (backdropPremultLoc !== null && backdropPremultLoc !== undefined && typeof gl.uniform1i === 'function') gl.uniform1i(backdropPremultLoc, 1);
         uploadGroupFilterUniforms(gl, (name) => uniformLocation(program, name), entry.filter, entry.contentOffsetPx, entry.quadSizePx);
         callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
         params.backdropTexture = backdropTexture;
@@ -2936,8 +2974,7 @@ export function createLayerCompositor(options = {}) {
       }
     }
 
-    const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
-    callIf(gl, 'bindFramebuffer', drawTarget, entry.parentFramebuffer === undefined ? null : entry.parentFramebuffer);
+    bindDrawFramebuffer(gl, entry.parentFramebuffer === undefined ? null : entry.parentFramebuffer);
     callIf(gl, 'viewport', deviceDrawViewport[0], deviceDrawViewport[1], deviceDrawViewport[2], deviceDrawViewport[3]);
     applyCompositeScissor(gl, entry);
     callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
@@ -2961,7 +2998,7 @@ export function createLayerCompositor(options = {}) {
     }
 
     const program = resolveProgram();
-    callIf(gl, 'useProgram', program);
+    bindProgram(gl, program);
     if (!options.program && typeof gl.bindVertexArray === 'function') {
       const vao = resolveDefaultVao();
       callIf(gl, 'bindVertexArray', vao || null);
@@ -3478,7 +3515,7 @@ export function createLayerCompositor(options = {}) {
       handleEntries.set(fboHandle, entry);
       handleEntries.set(entry, entry);
 
-      callIf(gl, 'bindFramebuffer', enumOf(gl, 'DRAW_FRAMEBUFFER'), fboHandle.framebuffer);
+      bindDrawFramebuffer(gl, fboHandle.framebuffer);
       callIf(gl, 'viewport', layerDeviceViewport[0], layerDeviceViewport[1], layerDeviceViewport[2], layerDeviceViewport[3]);
 
       if (opts.clear !== false) {
