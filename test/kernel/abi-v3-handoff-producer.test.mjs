@@ -20,15 +20,18 @@
 // the producer exports; the wasm-level lifecycle test below runs against it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  CORE_LAYOUT_EXPORTS_V5,
+  CORE_REQUIRED_EXPORTS_V5,
+} from '../../src/air-kernel-core/core-loader.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 const CRATE_DIR = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel');
 const DIST_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
-const VS_WASM = path.join(AUDIT_DIR, 'out', 'abi-v3-layout', 'audit_layout_kernel.wasm');
 
 const PRODUCER_EXPORTS = Object.freeze([
   'air_layout_publish_segments',
@@ -36,7 +39,6 @@ const PRODUCER_EXPORTS = Object.freeze([
 ]);
 const V3_EXPORTS_COUNT = 44;
 const V2_EXPORTS_COUNT = 40;
-const V3_WASM_EXPORTS_COUNT = 47;
 const LAYOUT_KINDS = Object.freeze([3, 4, 5, 6, 8, 9, 10, 11, 12]);
 
 function readCrateFile(rel) {
@@ -216,7 +218,7 @@ test('M247 Rust integration test is abi-v3 gated and covers parity + negatives',
 });
 
 // ---------------------------------------------------------------------------
-// Optional wasm runtime surface
+// Unified core wasm runtime surface
 // ---------------------------------------------------------------------------
 
 const HEADER_FULL = 1;
@@ -289,19 +291,14 @@ function segmentIds(api, handle) {
   return LAYOUT_KINDS.map((kind) => api.air_layout_segment_id(handle, kind));
 }
 
-test('M247 abi-v3 wasm surface (optional artifact) exposes 44 functions / 47 exports', async (t) => {
-  const wasmPath = process.env.AUDIT_LAYOUT_ABI_V3_WASM || VS_WASM;
-  if (!existsSync(wasmPath)) {
-    t.skip('abi-v3 wasm artifact not built; run cargo build --release --target wasm32-unknown-unknown --features abi-v3');
-    return;
-  }
-  const bytes = readFileSync(wasmPath);
+test('M247 abi-v3 wasm surface (unified core) exposes the producer exports and lifecycle', async () => {
+  const bytes = readFileSync(DIST_WASM);
   const module = new WebAssembly.Module(bytes);
   const names = WebAssembly.Module.exports(module).map((entry) => entry.name);
   const airLayout = names.filter((name) => name.startsWith('air_layout_'));
-  assert.equal(airLayout.length, V3_EXPORTS_COUNT, '44 air_layout_* function exports');
-  assert.equal(names.length, V3_WASM_EXPORTS_COUNT, '44 functions + memory + __data_end + __heap_base');
-  const { instance } = await WebAssembly.instantiate(bytes, {});
+  assert.equal(airLayout.length, CORE_LAYOUT_EXPORTS_V5.length, 'unified core exports the full air_layout_* namespace');
+  assert.equal(names.length, CORE_REQUIRED_EXPORTS_V5.length, 'unified core exports the live required surface (functions + memory)');
+  const instance = await WebAssembly.instantiate(module, {});
   const api = instance.exports;
   for (const name of PRODUCER_EXPORTS) {
     assert.equal(typeof api[name], 'function', `${name} exported`);
