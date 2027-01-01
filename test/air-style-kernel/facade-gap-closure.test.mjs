@@ -477,9 +477,8 @@ test('M272 gap words are identical in rev0/rev1 trees; invalid/non-representable
   expectZero('va-ch', [STYLE_V2_WORD.VERTICAL_ALIGN, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE]);
   expectZero('va-calc', [STYLE_V2_WORD.VERTICAL_ALIGN, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE]);
 
-  // Grid alignment keywords outside the V2 enum are non-representable and
-  // fail closed with row error 1, while a representable grid alignment still
-  // maps its words.
+  // Baseline grid alignment keywords map to the append-only V2 alignment
+  // codes 23/24, while a representable grid alignment still maps its words.
   const gridRules = rulesToApr1([
     { selector: '.grid-baseline', declarations: { display: 'grid', 'justify-items': 'first baseline', 'align-self': 'last baseline', 'align-content': 'flex-end' } },
     { selector: '.grid-valid', declarations: { display: 'grid', 'justify-items': 'center', 'align-self': 'end', 'justify-self': 'start', 'align-content': 'flex-end' } },
@@ -499,16 +498,13 @@ test('M272 gap words are identical in rev0/rev1 trees; invalid/non-representable
   const gridRun = await runKernel(gridRules, encodeTree(gridRoot, { viewport: VIEWPORT, schemaRev: 1 }));
   assert.equal(gridRun.status, 0);
   const gridIdx = indexByClass(gridRoot);
-  assert.equal(gridRun.errors[gridIdx.get('grid-baseline')], 1, 'first/last baseline grid alignment fails closed');
-  assert.ok(
-    gridRun.records[gridIdx.get('grid-baseline')].every((w) => w === 0),
-    'errored grid alignment row stays zeroed',
-  );
-  assert.equal(gridRun.errors[gridIdx.get('block-baseline')], 1, 'block align-self: last baseline also fails closed');
-  assert.ok(
-    gridRun.records[gridIdx.get('block-baseline')].every((w) => w === 0),
-    'errored block alignment row stays zeroed',
-  );
+  assert.equal(gridRun.errors[gridIdx.get('grid-baseline')], 0, 'first/last baseline grid alignment resolves');
+  const baselineGridRow = gridRun.records[gridIdx.get('grid-baseline')];
+  assert.equal(baselineGridRow[STYLE_V2_WORD.JUSTIFY_ITEMS] >>> 0, 23, 'justify-items first baseline -> V2 code 23');
+  assert.equal(baselineGridRow[STYLE_V2_WORD.ALIGN_SELF] >>> 0, 24, 'align-self last baseline -> V2 code 24');
+  assert.equal(baselineGridRow[STYLE_V2_WORD.ALIGN_CONTENT] >>> 0, STYLE_V2_ENUM.alignment['flex-end'], 'align-content flex-end');
+  assert.equal(gridRun.errors[gridIdx.get('block-baseline')], 0, 'block align-self: last baseline resolves');
+  assert.equal(gridRun.records[gridIdx.get('block-baseline')][STYLE_V2_WORD.ALIGN_SELF] >>> 0, 24, 'block align-self last baseline -> V2 code 24');
   const validGridRow = gridRun.records[gridIdx.get('grid-valid')];
   assert.equal(gridRun.errors[gridIdx.get('grid-valid')], 0, 'representable grid alignment resolves');
   assert.equal(validGridRow[STYLE_V2_WORD.JUSTIFY_ITEMS] >>> 0, STYLE_V2_ENUM.alignment.center, 'justify-items center');

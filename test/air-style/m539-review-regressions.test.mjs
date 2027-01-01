@@ -91,8 +91,7 @@ test('P2-2 kernel applies longhand align/justify items and self values', () => {
 });
 
 test(
-  'P2-2 kernel applies multi-token place-items and place-self values (kernel gap: shorthand not expanded)',
-  { todo: 'style kernel cascade does not expand the place-items / place-self shorthands, and the v2 alignment enum carries no baseline keywords (last/first baseline fail closed); explicit representable align-items/justify-items longhands are verified above' },
+  'P2-2 kernel applies multi-token place-items and place-self values',
   () => {
     const harness = createKernelTestHarness([
       { selector: '.a', declarations: { display: 'grid', gridTemplateColumns: '1fr', placeItems: 'last baseline center' } },

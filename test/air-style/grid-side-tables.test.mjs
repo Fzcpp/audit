@@ -14,6 +14,7 @@ import {
   ValueCoreAdapterError,
 } from '../../src/air-style/value-core-adapter.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { append, doc, el, removeChild, textNode } from './helpers.mjs';
 
 // ADR-030/033: value parsing runs on the real Rust value kernel through
@@ -246,7 +247,11 @@ test('grid shorthands expand place-items, place-self, grid lines, grid-template 
     'grid-template-columns': 'none',
   });
   assert.equal(expandShorthand('grid-template', '"head" 1fr / 1fr'), null);
-  assert.equal(expandShorthand('grid-template', '80px'), null);
+  assert.deepEqual(expandShorthand('grid-template', '80px'), {
+    'grid-template-rows': '80px',
+    'grid-template-columns': 'none',
+  });
+  assert.equal(expandShorthand('grid-template', 'bogus'), null);
   assert.deepEqual(expandShorthand('grid-gap', '8px 12px'), { 'row-gap': '8px', 'column-gap': '12px' });
 });
 
@@ -396,7 +401,7 @@ test('grid alignment longhands map to gridStyle fields with cascade order', () =
   }
 });
 
-test('place-items and place-self shorthands feed grid alignment with longhand overrides', { todo: 'kernel cascade does not expand place-items/place-self shorthands (place-items: center start resolves to justifyItems normal / alignItems stretch); same residual tracked in m539-review-regressions' }, () => {
+test('place-items and place-self shorthands feed grid alignment with longhand overrides', () => {
   const r = createKernelTestHarness([
     { selector: '.a', declarations: { display: 'grid', gridTemplateColumns: '1fr', placeItems: 'center start', placeSelf: 'end center' } },
     { selector: '.b', declarations: { display: 'grid', gridTemplateColumns: '1fr', placeSelf: 'stretch start', justifySelf: 'left' } },
@@ -425,17 +430,19 @@ test('place-items and place-self shorthands feed grid alignment with longhand ov
   }
 });
 
-test('a non-representable grid alignment keyword fails closed', () => {
+test('grid alignment baseline keywords are representable with V2 alignment codes 23/24', () => {
   const r = createKernelTestHarness([
-    { selector: '.e', declarations: { display: 'grid', gridTemplateColumns: '1fr', justifyItems: 'first baseline' } },
+    { selector: '.e', declarations: { display: 'grid', gridTemplateColumns: '1fr', justifyItems: 'first baseline', alignSelf: 'last baseline' } },
   ]);
   try {
     const e = el('div', { className: 'e' });
     const res = r.resolveTree(doc([e]), { viewport: VP, allowNodeErrors: true });
-    assert.equal(res.nodeErrors.length, 1, 'first baseline is outside the v2 alignment enum');
-    assert.equal(res.nodeErrors[0].kind, 'element');
-    assert.equal(res.stylesV2.get(e), null, 'errored node row is null');
-    assert.notEqual(r.getStyleRecordV2Error(e), null, 'row error is recorded');
+    assert.equal(res.nodeErrors.length, 0, 'baseline grid alignment keywords are representable');
+    const row = r.getStyleRecordV2(e);
+    assert.ok(row instanceof Uint32Array, 'baseline node keeps a v2 row');
+    assert.equal(row[STYLE_V2_WORD.JUSTIFY_ITEMS] >>> 0, 23, 'justify-items first baseline -> code 23');
+    assert.equal(row[STYLE_V2_WORD.ALIGN_SELF] >>> 0, 24, 'align-self last baseline -> code 24');
+    assert.equal(r.getStyleRecordV2Error(e), null, 'no row error is recorded');
   } finally {
     r.dispose();
   }
@@ -536,7 +543,7 @@ test('grid-template shorthand sets rows and columns and can be overridden', () =
   }
 });
 
-test('grid-template rows-only shorthand sets templateRows', { todo: 'kernel emits a gridTracks side row for the longhand grid-template-rows: 80px but not for the grid-template: 80px shorthand (grid-template: 80px is valid CSS, rows-only); CSS expects templateRows [80px] with empty templateColumns' }, () => {
+test('grid-template rows-only shorthand sets templateRows', () => {
   const r = createKernelTestHarness([
     { selector: '.c', declarations: { display: 'grid', gridTemplate: '80px' } },
   ]);

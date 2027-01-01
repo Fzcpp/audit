@@ -320,6 +320,8 @@ export const STYLE_V2_ENUM = Object.freeze({
     'self-end': 20,
     top: 21,
     bottom: 22,
+    'first baseline': 23,
+    'last baseline': 24,
   }),
   textAlign: Object.freeze({
     left: 1,

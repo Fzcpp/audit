@@ -264,6 +264,8 @@ N x `R16_STR` `[keyOff, keyLen, valOff, valLen]`. Input blob =
 absent (None). Supports margin/padding/inset TRBL, border, flex, gap, overflow,
 font, background, text-stroke, place-items/place-self, logical
 margin/padding/inset-inline/block, grid*, animation, transition.
+`grid-template` also expands a rows-only track list to
+`grid-template-rows` plus `grid-template-columns: none`.
 
 ### `air_style_value_decompose_affine_percent_calc(ptr, len, parentFontSize f32, rootFontSize f32, viewportW f32, viewportH f32) -> u32`
 `R24_DECOMP` -> `{ pct, px }`. Input = expression UTF-8.

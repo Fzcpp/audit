@@ -1254,6 +1254,7 @@ fn is_valid_side_shorthand(prop: &str, value: &str, opts: &FilterOpts) -> bool {
         "grid-column" | "grid-row" | "grid-area" | "grid-template" => {
             expand_shorthand(prop, value, None).is_some()
         }
+        "place-items" | "place-self" => expand_shorthand(prop, value, None).is_some(),
         "gap" | "grid-gap" => {
             if let Some(expanded) = expand_shorthand(prop, value, None) {
                 let r = expanded
@@ -4139,7 +4140,7 @@ mod tests {
     }
 
     #[test]
-    fn grid_style_alignment_keywords_outside_v2_alignment_fail_closed() {
+    fn grid_style_baseline_keywords_now_representable_in_v2_alignment() {
         let rules = table(&[
             class_rule(
                 "grid-baseline",
@@ -4180,11 +4181,15 @@ mod tests {
         let out = resolve_all(&rules, &tree);
         assert_eq!(
             out.errors,
-            vec![NODE_ERR_NONE, NODE_ERR_NON_REPRESENTABLE, NODE_ERR_NON_REPRESENTABLE, NODE_ERR_NONE],
-            "first/last baseline grid alignment fails closed like the JS emitter RangeError"
+            vec![NODE_ERR_NONE, NODE_ERR_NONE, NODE_ERR_NONE, NODE_ERR_NONE],
+            "first/last baseline grid alignment maps onto V2_ALIGNMENT codes 23/24"
         );
-        assert!(out.records[1].iter().all(|&w| w == 0), "grid baseline row zeroed");
-        assert!(out.records[2].iter().all(|&w| w == 0), "block align-self baseline row zeroed");
+        let baseline = out.records[1];
+        assert_eq!(baseline[W_JUSTIFY_ITEMS], 23, "justify-items first baseline -> code 23");
+        assert_eq!(baseline[W_ALIGN_SELF], 24, "align-self last baseline -> code 24");
+        assert_eq!(baseline[W_ALIGN_CONTENT], lookup(V2_ALIGNMENT, "flex-end").unwrap());
+        let block = out.records[2];
+        assert_eq!(block[W_ALIGN_SELF], 24, "block align-self last baseline -> code 24");
         let valid = out.records[3];
         assert_eq!(valid[W_JUSTIFY_ITEMS], lookup(V2_ALIGNMENT, "center").unwrap());
         assert_eq!(valid[W_ALIGN_SELF], lookup(V2_ALIGNMENT, "end").unwrap());
