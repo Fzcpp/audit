@@ -68,6 +68,7 @@
  */
 
 import {
+  writeInstance,
   INSTANCE_STRIDE_FLOATS,
   INSTANCE_STRIDE_BYTES,
   INSTANCE_ATTRIBS,
@@ -99,6 +100,7 @@ import {
   expandOutlineSpecs,
   expandFormControlSpecs,
   expandShadowSpecs,
+  expandPerSideBorderSpecs,
   ensureGradientTableGLTexture,
   normalizeGradientTableInput,
   ensureClipTableGLTexture,
@@ -145,6 +147,86 @@ export const RENDER_ERROR_CODES = Object.freeze({
 // repack must never run on it even when `items.length === count` (e.g. a
 // gradient-only frame where every item expanded to exactly one instance).
 export const KERNEL_EXPANDED_INSTANCE_STREAM = 'kernel-expanded';
+
+function expandKernelStreamPerSideBorders(instances, drawCount, metaItems) {
+  if (!ArrayBuffer.isView(instances) || !Array.isArray(metaItems) || drawCount <= 0) return null;
+  const stride = INSTANCE_STRIDE_FLOATS;
+  let outBuf = new Float32Array(drawCount * stride);
+  let outCount = 0;
+  let outMeta = null;
+  let anyExpanded = false;
+  const pushOrig = (srcOff, mItem) => {
+    if ((outCount + 1) * stride > outBuf.length) {
+      const grown = new Float32Array(Math.max(outBuf.length * 2, (outCount + 16) * stride));
+      grown.set(outBuf.subarray(0, outCount * stride));
+      outBuf = grown;
+    }
+    outBuf.set(instances.subarray(srcOff, srcOff + stride), outCount * stride);
+    if (outMeta) outMeta.push(mItem);
+    outCount += 1;
+  };
+  for (let i = 0; i < drawCount; i += 1) {
+    const it = metaItems[i] || null;
+    const need = it && (planItemHasNonUniformBorderWidths(it) || planItemHasNonUniformBorderColors(it));
+    if (!need) { pushOrig(i * stride, it); continue; }
+    const o = i * stride;
+    const spec = {
+      kind: Math.round(Number(instances[o + 20]) || RENDER_KIND.BOX),
+      role: typeof it.role === 'string' ? it.role : undefined,
+      rect: Array.from(instances.subarray(o, o + 4)),
+      radius: Array.from(instances.subarray(o + 12, o + 16)),
+      radiusY: Array.from(instances.subarray(o + 40, o + 44)),
+      color: Array.from(instances.subarray(o + 16, o + 20)),
+      aPosSize: instances.subarray(o, o + 4),
+      aMatLoc1: instances.subarray(o + 4, o + 8),
+      aMatLoc2: instances.subarray(o + 8, o + 12),
+      aRadius: instances.subarray(o + 12, o + 16),
+      aColor: Array.from(instances.subarray(o + 16, o + 20)),
+      aParams: instances.subarray(o + 20, o + 24),
+      aExtra: instances.subarray(o + 24, o + 28),
+      aBorderColor: Array.from(instances.subarray(o + 28, o + 32)),
+      aClipRect: instances.subarray(o + 32, o + 36),
+      aUVRect: instances.subarray(o + 36, o + 40),
+      aRadiusY: instances.subarray(o + 40, o + 44),
+    };
+    for (const k of ['borderWidths', 'borderColors', 'borderWidthTop', 'borderWidthRight', 'borderWidthBottom', 'borderWidthLeft']) {
+      if (it[k] !== undefined) spec[k] = it[k];
+    }
+    spec.borderWidth = it.borderWidth !== undefined ? Number(it.borderWidth) : (Number(instances[o + 24]) || 0);
+    if (it.borderColor !== undefined) spec.borderColor = it.borderColor;
+    let expanded = null;
+    try { expanded = expandPerSideBorderSpecs(spec); } catch (_e) { expanded = null; }
+    if (!expanded || expanded.length <= 1) { pushOrig(o, it); continue; }
+    if (!outMeta) outMeta = Array.from({ length: outCount }, (_, idx) => metaItems[idx] || null);
+    anyExpanded = true;
+    for (let e = 0; e < expanded.length; e += 1) {
+      const sp = expanded[e];
+      if ((outCount + 1) * stride > outBuf.length) {
+        const grown = new Float32Array(Math.max(outBuf.length * 2, (outCount + 16) * stride));
+        grown.set(outBuf.subarray(0, outCount * stride));
+        outBuf = grown;
+      }
+      const isStrip = sp && sp.role === 'per-side-border';
+      writeInstance(outBuf, outCount, {
+        aPosSize: (sp && (sp.aPosSize || sp.posSize)) || spec.aPosSize,
+        aMatLoc1: (sp && sp.aMatLoc1) || spec.aMatLoc1,
+        aMatLoc2: (sp && sp.aMatLoc2) || spec.aMatLoc2,
+        aRadius: (sp && (sp.aRadius || sp.radius)) || spec.aRadius,
+        aColor: (sp && (sp.aColor || sp.color)) || spec.aColor,
+        aParams: (isStrip ? spec.aParams : (sp && sp.aParams)) || spec.aParams,
+        aExtra: isStrip ? [0, 0, 0, 0] : [0, 0, 0, 0],
+        aBorderColor: isStrip ? [0, 0, 0, 0] : ((sp && (sp.aBorderColor || sp.borderColor)) || [0, 0, 0, 0]),
+        aClipRect: spec.aClipRect,
+        aUVRect: spec.aUVRect,
+        aRadiusY: (sp && (sp.aRadiusY || sp.radiusY)) || spec.aRadiusY,
+      });
+      outMeta.push(isStrip ? { ...it, role: 'per-side-border' } : it);
+      outCount += 1;
+    }
+  }
+  if (!anyExpanded) return null;
+  return { instances: outBuf.subarray(0, outCount * stride), instanceCount: outCount, meta: outMeta || metaItems.slice(0, outCount) };
+}
 
 function isKernelExpandedStream(packedObj, planObj, ctxObj) {
   const candidates = [packedObj, planObj, ctxObj && ctxObj.packed];
@@ -3832,6 +3914,20 @@ export class WebGL2InstancedRenderer {
         if (repacked.clipTable !== undefined) effectivePlanClipTable = repacked.clipTable;
         if (repacked.instanceCount !== undefined) drawCount = repacked.instanceCount;
         legacyRepacked = true;
+      }
+    }
+
+    if (kernelExpandedStream) {
+      const borderMetaItems = Array.isArray(meta) ? meta : (Array.isArray(planItems) ? planItems : null);
+      if (borderMetaItems && borderMetaItems.length >= drawCount) {
+        const borderExpanded = expandKernelStreamPerSideBorders(sourceInstances, drawCount, borderMetaItems);
+        if (borderExpanded) {
+          sourceInstances = borderExpanded.instances;
+          drawCount = borderExpanded.instanceCount;
+          meta = borderExpanded.meta;
+          batchesSource = null;
+          if (packedObj && typeof packedObj === 'object') packedObj.instanceCount = drawCount;
+        }
       }
     }
 
