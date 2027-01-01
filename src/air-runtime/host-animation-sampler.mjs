@@ -258,8 +258,128 @@ const SHORTHAND_CACHE_LIMIT = 128;
 const KEYFRAMES_CACHE_LIMIT = 256;
 const SYNTHESIS_ENTRY_LIMIT = 256;
 
+const UST1_LOCAL_CACHE_LIMIT = 32;
+
 function keyframeNamesSignature(names) {
   return names.map((name) => name.toLowerCase()).sort().join('\u0000');
+}
+
+const DEEP_FROZEN_OK = new WeakSet();
+
+function isDeeplyFrozenValue(value, seen) {
+  if (value === null || typeof value !== 'object') return true;
+  if (DEEP_FROZEN_OK.has(value)) return true;
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || value instanceof Map || value instanceof Set) {
+    return false;
+  }
+  if (seen.has(value)) return true;
+  if (!Object.isFrozen(value)) return false;
+  seen.add(value);
+  try {
+    for (const key of Object.keys(value)) {
+      if (!isDeeplyFrozenValue(value[key], seen)) return false;
+    }
+  } catch (_err) {
+    return false;
+  }
+  DEEP_FROZEN_OK.add(value);
+  return true;
+}
+
+function isDeepFrozenImmutable(value) {
+  return isDeeplyFrozenValue(value, new Set());
+}
+
+
+
+// Exact per-keyframe comparison stream written into a reusable scratch array
+// (no string concatenation). Frozen frame arrays memoize their exact slice in
+// FROZEN_FRAMES_SNAPSHOT so repeat frames copy from a frozen array; mutable
+// arrays are re-serialized field-by-field every frame so in-place edits always
+// change the comparison stream (100% collision-free, never hash-only).
+const FROZEN_FRAMES_EXACT = new WeakMap();
+const KF_EXACT_SCRATCH = [];
+
+function writeFramesExact(frames) {
+  if (!Array.isArray(frames)) {
+    KF_EXACT_SCRATCH.push('not-array', frames === undefined ? 'u' : String(frames));
+    return;
+  }
+  if (isDeepFrozenImmutable(frames)) {
+    const hit = FROZEN_FRAMES_EXACT.get(frames);
+    if (hit !== undefined) {
+      for (let i = 0; i < hit.length; i += 1) KF_EXACT_SCRATCH.push(hit[i]);
+      return;
+    }
+    const start = KF_EXACT_SCRATCH.length;
+    writeFramesExactUncached(frames);
+    FROZEN_FRAMES_EXACT.set(frames, KF_EXACT_SCRATCH.slice(start));
+    return;
+  }
+  writeFramesExactUncached(frames);
+}
+
+function writeFramesExactUncached(frames) {
+  KF_EXACT_SCRATCH.push('len', frames.length);
+  for (let i = 0; i < frames.length; i += 1) {
+    const f = frames[i];
+    if (!f || typeof f !== 'object') {
+      KF_EXACT_SCRATCH.push('nf', f === undefined ? 'u' : String(f));
+      continue;
+    }
+    const off = Number(f.offset);
+    KF_EXACT_SCRATCH.push('off', Number.isNaN(off) ? 'NaN' : off);
+    const decl = f.declarations;
+    if (decl === undefined || decl === null) {
+      KF_EXACT_SCRATCH.push('d0');
+    } else if (typeof decl === 'string') {
+      KF_EXACT_SCRATCH.push('ds', decl);
+    } else if (typeof decl === 'object' && !Array.isArray(decl)) {
+      const keys = Object.keys(decl);
+      KF_EXACT_SCRATCH.push('do', keys.length);
+      for (let k = 0; k < keys.length; k += 1) {
+        const v = decl[keys[k]];
+        if (v === undefined || v === null) continue;
+        KF_EXACT_SCRATCH.push(keys[k], String(v));
+      }
+    } else {
+      KF_EXACT_SCRATCH.push('dx', String(decl));
+    }
+    const timing = f.timingFunction;
+    const tText = timing === undefined || timing === null || String(timing).trim() === '' ? null : String(timing);
+    KF_EXACT_SCRATCH.push('tf', tText === null ? '' : tText);
+  }
+}
+
+function keyframesContentExact(names, lookup) {
+  KF_EXACT_SCRATCH.length = 0;
+  const gathered = [];
+  for (let i = 0; i < names.length; i += 1) {
+    const rawName = names[i];
+    const name = rawName.trim();
+    let frames = null;
+    try {
+      frames = lookup(rawName);
+    } catch (_lookupError) {
+      frames = null;
+    }
+    if (Array.isArray(frames) && frames.length > 0 && name !== '') {
+      gathered.push({ name, frames });
+      KF_EXACT_SCRATCH.push('blk', name);
+      writeFramesExact(frames);
+    } else {
+      KF_EXACT_SCRATCH.push('nil', name);
+    }
+  }
+  return gathered;
+}
+
+function exactScratchMatches(cachedExact) {
+  if (cachedExact.length !== KF_EXACT_SCRATCH.length) return false;
+  for (let i = 0; i < cachedExact.length; i += 1) {
+    if (cachedExact[i] !== KF_EXACT_SCRATCH[i]) return false;
+  }
+  return true;
 }
 
 // Shorthand parsing results are shared across visits and frames, so the memo
@@ -275,6 +395,33 @@ function immutableRecords(records) {
       : record;
   }
   return Object.freeze(out);
+}
+
+function wordListsEqual(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+const decodedAnimStyleCache = new WeakMap();
+
+function decodedRowAnimStyle(ref, decoded) {
+  if (decoded === null || !decoded.tables || !Array.isArray(decoded.tables.animations)) return null;
+  const animTable = decoded.tables.animations;
+  if (ref > animTable.length) return null;
+  let byRef = decodedAnimStyleCache.get(decoded);
+  if (byRef === undefined) {
+    byRef = new Map();
+    decodedAnimStyleCache.set(decoded, byRef);
+  }
+  if (byRef.has(ref)) return byRef.get(ref);
+  const strings = decoded.strings;
+  const style = v2AnimationStyleFromRow(animTable[ref - 1], { keyframes: strings, properties: strings });
+  byRef.set(ref, style);
+  return style;
 }
 
 function validStructuredAnimationRecords(records) {
@@ -328,8 +475,13 @@ function hasStructuredTransitionSource(style, styleMeta) {
 const recordSignatureCache = new WeakMap();
 
 function listSignature(list) {
-  const cached = recordSignatureCache.get(list);
-  if (cached !== undefined) return cached;
+  // Cached shorthand lists are frozen by `immutableRecords`; only those may
+  // skip re-serialization. Mutable record lists recompute JSON every time so
+  // in-place record edits never reuse a stale synthesis row key.
+  if (Object.isFrozen(list)) {
+    const cached = recordSignatureCache.get(list);
+    if (cached !== undefined) return cached;
+  }
   let signature;
   try {
     const items = new Array(list.length);
@@ -341,7 +493,7 @@ function listSignature(list) {
   } catch (_signatureError) {
     return null;
   }
-  recordSignatureCache.set(list, signature);
+  if (Object.isFrozen(list)) recordSignatureCache.set(list, signature);
   return signature;
 }
 
@@ -378,7 +530,10 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
   const animV2Supported = adapter.animV2Supported === true;
   const session = adapter.createSession();
   const keyframesCache = new Map();
-  const ust1Cache = new WeakMap();
+  const frozenUst1InputCache = new WeakMap();
+  const mutableUst1Cache = new Map();
+  let lastRawUst1Words = null;
+  let activeEffectiveTables = null;
   let lastKeyframesLookup = null;
   let sessionTables = null;
   let sessionKeyframes = null;
@@ -428,18 +583,43 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     }
   }
 
+  function rememberMutableUst1(tables, words) {
+    if (mutableUst1Cache.size >= UST1_LOCAL_CACHE_LIMIT) {
+      const oldest = mutableUst1Cache.keys().next().value;
+      mutableUst1Cache.delete(oldest);
+    }
+    mutableUst1Cache.set(tables, words);
+    return words;
+  }
+
   function ust1WordsFor(tables) {
     if (tables === null || tables === undefined) {
       if (emptyUst1Words === null) emptyUst1Words = packUst1SideTables(null);
       return emptyUst1Words;
     }
     if (isObjectLike(tables)) {
-      if (ust1Cache.has(tables)) return ust1Cache.get(tables);
+      // Deeply frozen plain data (kernel-resolver freezeSideTablesDeep output or
+      // decodeUst1FrozenShared docs) cannot change: cache by identity.
+      if (isDeepFrozenImmutable(tables)) {
+        const hit = frozenUst1InputCache.get(tables);
+        if (hit !== undefined) return hit;
+        const words = packUst1SideTables(sideTablesUst1Input(tables));
+        frozenUst1InputCache.set(tables, words);
+        return words;
+      }
+      // Mutable input: packUst1SideTables verifies by full lossless value key
+      // (never reference-only). Then return a reference-stable words array when
+      // the packed words are unchanged so session.setSideTables identity guards
+      // and synthesisDocBase checks keep hitting across frames.
       const words = packUst1SideTables(sideTablesUst1Input(tables));
-      ust1Cache.set(tables, words);
-      return words;
+      const prev = mutableUst1Cache.get(tables);
+      if (prev !== undefined && wordListsEqual(prev, words)) return prev;
+      return rememberMutableUst1(tables, words);
     }
-    return packUst1SideTables(tables);
+    const words = packUst1SideTables(tables);
+    if (lastRawUst1Words !== null && wordListsEqual(lastRawUst1Words, words)) return lastRawUst1Words;
+    lastRawUst1Words = words;
+    return words;
   }
 
   function resetKeyframesCacheIfLookupChanged(lookup) {
@@ -450,28 +630,39 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
   }
 
   function keyframesWordsFor(lookup, names, signature) {
+    // Exact value verification of every referenced keyframe (offset, every
+    // declaration key/value, timing string) on every frame. Frozen frame arrays
+    // are verified once and memoized by identity; mutable arrays are walked
+    // field-by-field without string concatenation. Cache hits are zero-string
+    // allocation and collision-free.
+    const gathered = keyframesContentExact(names, lookup);
     const cached = keyframesCache.get(signature);
-    if (cached !== undefined) return cached;
-    const spec = keyframesFromLookup(lookup, names);
-    const value = spec.keyframes.length === 0 ? null : encodeKey1Keyframes(spec);
+    if (cached !== undefined && cached.lookup === lookup && exactScratchMatches(cached.exact)) {
+      keyframesCache.delete(signature);
+      keyframesCache.set(signature, cached);
+      return cached.value;
+    }
+    const value = gathered.length === 0 ? null : encodeKey1Keyframes({ keyframes: gathered });
     if (keyframesCache.size >= KEYFRAMES_CACHE_LIMIT) {
       const oldest = keyframesCache.keys().next().value;
       keyframesCache.delete(oldest);
     }
-    keyframesCache.set(signature, value);
+    keyframesCache.set(signature, { lookup, value, exact: KF_EXACT_SCRATCH.slice() });
     return value;
   }
 
-  function decodeVisitAnimationStyleCached(row, tables) {
-    if ((row[WORD_ANIMATIONS_REF] >>> 0) === 0) return null;
+  function decodeVisitAnimationStyleCached(row, visitTables, curUst1, decodedGetter) {
     const ref = row[WORD_ANIMATIONS_REF] >>> 0;
-    const hit = rowAnimStyleCache.get(row);
-    if (hit !== undefined && hit.ref === ref && hit.tables === tables) return hit.style;
-    const style = decodeVisitAnimationStyle(row, tables);
-    // WeakMap entries are bounded by row identity; the ref/tables check keeps a
-    // reused row buffer correct when word 116 or the tables object changes.
-    rowAnimStyleCache.set(row, { ref, tables, style });
-    return style;
+    if (ref === 0) return null;
+    if (visitTables === activeEffectiveTables && curUst1 !== null) {
+      const hit = rowAnimStyleCache.get(row);
+      if (hit !== undefined && hit.ref === ref && hit.ust1Words === curUst1) return hit.style;
+      const decoded = decodedGetter();
+      const style = decoded !== null ? decodedRowAnimStyle(ref, decoded) : null;
+      rowAnimStyleCache.set(row, { ref, ust1Words: curUst1, style });
+      return style;
+    }
+    return decodeVisitAnimationStyle(row, visitTables);
   }
 
   function resolveVisitAnimationRecords(style, styleMeta, structured) {
@@ -611,6 +802,12 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     if (animationSamplingActive && keyframesLookup !== null) resetKeyframesCacheIfLookupChanged(keyframesLookup);
 
     let ust1Words = ust1WordsFor(effectiveTables);
+    activeEffectiveTables = effectiveTables;
+    let frameDecodedUst1;
+    const getFrameDecodedUst1 = () => {
+      if (frameDecodedUst1 === undefined) frameDecodedUst1 = decodeOutputSideTables(ust1Words);
+      return frameDecodedUst1;
+    };
     if (synthesisDoc !== null && synthesisDocBase !== ust1Words) {
       synthesisDoc = null;
       synthesisDocBase = null;
@@ -688,7 +885,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       const style = isObjectLike(visit.style) && !Array.isArray(visit.style) ? visit.style : null;
       const styleMeta = style !== null ? styleV2MetaOf(style) : null;
       const metaAnimationStyle = styleMeta && styleMeta.animationStyle ? styleMeta.animationStyle : null;
-      const rowAnimStyle = decodeVisitAnimationStyleCached(row, visitTables) || metaAnimationStyle;
+      const rowAnimStyle = decodeVisitAnimationStyleCached(row, visitTables, ust1Words, getFrameDecodedUst1) || metaAnimationStyle;
       const rowAnimations = rowAnimStyle && Array.isArray(rowAnimStyle.animations) ? rowAnimStyle.animations : EMPTY_RECORDS;
       const rowTransitions = rowAnimStyle && Array.isArray(rowAnimStyle.transitions) ? rowAnimStyle.transitions : EMPTY_RECORDS;
 

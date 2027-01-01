@@ -593,6 +593,14 @@ function wordsToBytes(words) {
   return bytes;
 }
 
+function wordsEqual(a, b) {
+  if (a === null || b === null || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // Core validation
 // ---------------------------------------------------------------------------
@@ -1065,6 +1073,115 @@ function normalizeKeyframeBlocks(input) {
  * through as a copy.
  */
 export function encodeKey1Keyframes(input) {
+  return encodeKey1WordsMemoized(input).slice();
+}
+
+const KEY1_MEMO_LIMIT = 128;
+const key1FrozenMemo = new WeakMap();
+const key1ValueMemo = new Map();
+
+function isPlainObjectOrArray(value) {
+  if (Array.isArray(value)) return true;
+  if (value === null || typeof value !== 'object') return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+// Returns true only when `value` and every reachable plain object/array
+// container are Object.freeze'd. Maps/Sets/typed arrays never count as deeply
+// frozen because freezing a Map does not freeze its entries.
+// Once an object graph passes this check it is permanently immutable (frozen
+// objects cannot be unfrozen and their properties cannot be reassigned), so
+// verified roots are memoized in `DEEP_FROZEN_VERIFIED` for O(1) repeat checks.
+const DEEP_FROZEN_VERIFIED = new WeakSet();
+
+function checkDeepFrozen(value, seen) {
+  if (value === null || typeof value !== 'object') return true;
+  if (DEEP_FROZEN_VERIFIED.has(value)) return true;
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || value instanceof Map || value instanceof Set) {
+    return false;
+  }
+  if (seen.has(value)) return true;
+  if (!Object.isFrozen(value)) return false;
+  seen.add(value);
+  try {
+    for (const key of Object.keys(value)) {
+      if (!checkDeepFrozen(value[key], seen)) return false;
+    }
+  } catch (_err) {
+    return false;
+  }
+  DEEP_FROZEN_VERIFIED.add(value);
+  return true;
+}
+
+function isDeeplyFrozenPureData(value) {
+  if (value === null || typeof value !== 'object') return false;
+  return checkDeepFrozen(value, new Set());
+}
+
+// Lossless value key over every field normalizeKeyframeBlocks / declarationsText
+// consumes; returns null on shapes outside the plain-data fast path so the
+// uncached encoder produces the canonical validation error.
+function key1SpecValueKey(input) {
+  let rawList = null;
+  if (input instanceof Map) {
+    rawList = [];
+    for (const [name, frames] of input) rawList.push({ name, frames });
+  } else if (Array.isArray(input)) {
+    rawList = input;
+  } else if (isObjectLike(input)) {
+    if (Array.isArray(input.keyframes)) rawList = input.keyframes;
+    else {
+      rawList = [];
+      for (const key of Object.keys(input)) rawList.push({ name: key, frames: input[key] });
+    }
+  }
+  if (rawList === null || rawList.length > 65536) return null;
+  const out = ['k', rawList.length];
+  try {
+    for (let i = 0; i < rawList.length; i += 1) {
+      const block = rawList[i];
+      if (!isObjectLike(block) || Array.isArray(block) || typeof block.name !== 'string') return null;
+      const framesRaw = block.frames;
+      if (!Array.isArray(framesRaw) || framesRaw.length === 0) return null;
+      out.push(block.name, framesRaw.length);
+      for (let j = 0; j < framesRaw.length; j += 1) {
+        const frame = framesRaw[j];
+        if (!isObjectLike(frame) || Array.isArray(frame)) return null;
+        const offset = Number(frame.offset);
+        if (!Number.isFinite(offset)) return null;
+        out.push('o', offset);
+        const decl = frame.declarations;
+        if (decl === undefined || decl === null) {
+          out.push('d0');
+        } else if (typeof decl === 'string') {
+          out.push('ds', decl);
+        } else if (isPlainObjectOrArray(decl) && !Array.isArray(decl)) {
+          const keys = Object.keys(decl);
+          out.push('do', keys.length);
+          for (let k = 0; k < keys.length; k += 1) {
+            const key = keys[k];
+            const v = decl[key];
+            if (v === undefined || v === null) continue;
+            out.push(key, String(v));
+          }
+        } else {
+          return null;
+        }
+        const timing = frame.timingFunction;
+        if (timing !== undefined && timing !== null && typeof timing !== 'string') return null;
+        const tText = timing === undefined || timing === null || timing.trim() === '' ? null : timing;
+        out.push(tText === null ? 't0' : 'ts', tText === null ? '' : tText);
+      }
+    }
+  } catch (_err) {
+    return null;
+  }
+  return out.join('\u0000');
+}
+
+function encodeKey1WordsUncached(input) {
   if (input instanceof Uint32Array) return input.slice();
   if (input instanceof Uint8Array || input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
     return bytesToWordsLittleEndian(input, 'keyframes');
@@ -1163,6 +1280,41 @@ export function encodeKey1Keyframes(input) {
   return out;
 }
 
+// Module-private canonical words cache. Returned arrays are owned by the memo
+// and must never be mutated by callers; public encodeKey1Keyframes slices them
+// and session.setKeyframes copies them into wasm input memory on every write.
+function encodeKey1WordsMemoized(input) {
+  if (input instanceof Uint32Array) return input.slice();
+  if (input instanceof Uint8Array || input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
+    return bytesToWordsLittleEndian(input, 'keyframes');
+  }
+  if (!isObjectLike(input)) return encodeKey1WordsUncached(input);
+  if (isDeeplyFrozenPureData(input)) {
+    const hit = key1FrozenMemo.get(input);
+    if (hit !== undefined) return hit;
+    const words = encodeKey1WordsUncached(input);
+    key1FrozenMemo.set(input, words);
+    return words;
+  }
+  const key = key1SpecValueKey(input);
+  if (key !== null) {
+    const hit = key1ValueMemo.get(key);
+    if (hit !== undefined) {
+      key1ValueMemo.delete(key);
+      key1ValueMemo.set(key, hit);
+      return hit;
+    }
+  }
+  const words = encodeKey1WordsUncached(input);
+  if (key !== null) {
+    key1ValueMemo.set(key, words);
+    while (key1ValueMemo.size > KEY1_MEMO_LIMIT) {
+      key1ValueMemo.delete(key1ValueMemo.keys().next().value);
+    }
+  }
+  return words;
+}
+
 /**
  * Gather keyframe blocks for `names` from a production keyframes provider
  * (function/Map/array/object lookup). Missing or empty lookups are skipped
@@ -1233,37 +1385,246 @@ function stringPoolsFromInterner(tables) {
   };
 }
 
-function encodedUst1ToWords(bytes, label) {
-  try {
-    const decoded = decodeUst1FrozenShared(bytes);
-    return { bytes, decoded };
-  } catch (error) {
-    throw adapterError(
-      `anim-kernel: ${label} produced an invalid UST1 stream: ${errorText(error)}`,
-      ANIM_KERNEL_ERROR.INVALID_SIDE_TABLES,
-      { namespace: ANIM_KERNEL_NAMESPACE, cause: error },
-    );
+// ---------------------------------------------------------------------------
+// UST1 pack memo (module-private canonical words + encoded bytes)
+// ---------------------------------------------------------------------------
+// Two cache layers keep unchanged side-table inputs off encodeUst1/asv2ToUst1
+// and off decodeUst1FrozenShared / deepFreezeUst1:
+//   - deep-frozen plain inputs (decoded UST1 docs from decodeUst1FrozenShared or
+//     kernel-resolver freezeSideTablesDeep containers): WeakMap by identity,
+//     after `sideTablesFrozenSafe` verifies no Map/Set/typed-array is reachable
+//     (an unfrozen Map or interner attached to a frozen ASV2 container is
+//     treated as mutable and takes the value-key path instead);
+//   - mutable plain inputs: bounded LRU keyed by a lossless JSON value key over
+//     every field encodeUst1 / asv2ToUst1 consumes (including string pools and
+//     any live producer interner Maps).
+// Cached words/bytes never leave module internals by reference: packUst1SideTables
+// hands out `words.slice()` and session.setSideTables stages a copy into wasm
+// memory (never holding a wasm memory view).
+
+const UST1_PACK_MEMO_LIMIT = 64;
+const ust1FrozenMemo = new WeakMap();
+// Bounded array of { tokens, entry } compared element-by-element: cache hits
+// allocate no strings at all and verify every token value (no hash collisions).
+const ust1TokenEntries = [];
+let emptyUst1Packed = null;
+
+
+
+// Reusable scratch buffer + integer cursor so token verification allocates no
+// arrays on the hot path. `SIDE_TOKEN_ANCESTORS` tracks only active ancestor
+// object identities by depth (array index writes instead of Set add/delete).
+const SIDE_TOKEN_SCRATCH = [];
+const SIDE_TOKEN_ANCESTORS = [];
+let sideTokenCursor = 0;
+
+function pushSideTokens(value, depth) {
+  if (value === undefined) {
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'u';
+    return;
+  }
+  if (value === null) {
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'n';
+    return;
+  }
+  const t = typeof value;
+  if (t === 'number') {
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'd';
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = value;
+    return;
+  }
+  if (t === 'string') {
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 's';
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = value;
+    return;
+  }
+  if (t === 'boolean') {
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = value ? 'b1' : 'b0';
+    return;
+  }
+  if (t !== 'object' || depth > 20) throw new TypeError('non-plain side-table value');
+  for (let a = 0; a < depth; a += 1) {
+    if (SIDE_TOKEN_ANCESTORS[a] === value) throw new TypeError('cyclic side-table value');
+  }
+  SIDE_TOKEN_ANCESTORS[depth] = value;
+  if (value instanceof Map) {
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'M';
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = value.size;
+    for (const entry of value) {
+      pushSideTokens(entry[0], depth + 1);
+      pushSideTokens(entry[1], depth + 1);
+    }
+    SIDE_TOKEN_ANCESTORS[depth] = null;
+    return;
+  }
+  if (!isPlainObjectOrArray(value)) throw new TypeError('non-plain side-table object');
+  if (Array.isArray(value)) {
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = '[';
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = value.length;
+    for (let i = 0; i < value.length; i += 1) pushSideTokens(value[i], depth + 1);
+  } else {
+    const keys = Object.keys(value);
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = '{';
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = keys.length;
+    for (let i = 0; i < keys.length; i += 1) {
+      SIDE_TOKEN_SCRATCH[sideTokenCursor++] = keys[i];
+      pushSideTokens(value[keys[i]], depth + 1);
+    }
+  }
+  SIDE_TOKEN_ANCESTORS[depth] = null;
+}
+
+function pushPoolTokens(pool) {
+  if (pool === undefined || pool === null) {
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'p0';
+    return;
+  }
+  pushSideTokens(pool, 0);
+}
+
+function pushInternerTokens(tables) {
+  const interner = getStyleRecordV2Interner(tables);
+  SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'I';
+  for (const key of ['resources', 'fontFamilies', 'keyframes', 'properties', 'gridLineNames']) {
+    const map = interner[key];
+    pushSideTokens(map instanceof Map ? map : null, 0);
   }
 }
 
-/**
- * Pack animation side tables into UST1 v1 words (non-canonical, row ids
- * aligned with StyleRecord v2 side-ref words). Accepts:
- *   - null/undefined -> empty UST1 stream;
- *   - Uint32Array words / 4-aligned bytes -> copy;
- *   - decoded `{ tables, strings, styleCount? }` -> `encodeUst1`;
- *   - `{ tables, stringPools?, styleCount? }` or an ASV2 container
- *     (`createSideTables()` shape with the producer interner) -> `asv2ToUst1`.
- */
-export function packUst1SideTables(input) {
-  if (input === undefined || input === null) {
-    const tables = createSideTables();
-    return encodeUst1DecodedToWords({ tables, strings: [], styleCount: 0 }, 'empty side tables');
+function pushPoolObjectTokens(spRaw) {
+  if (!isObjectLike(spRaw) || Array.isArray(spRaw)) {
+    if (spRaw instanceof Map) {
+      pushSideTokens(spRaw, 0);
+      return;
+    }
+    throw new TypeError('non-plain stringPools');
   }
+  SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'P';
+  for (const key of ['resources', 'fontFamilies', 'keyframes', 'properties', 'gridLineNames']) {
+    pushPoolTokens(spRaw[key]);
+  }
+}
+
+// True when packUst1SideTables(input) never consults the mutable producer
+// interner (decoded `{tables, strings}` docs, explicit `stringPools` wrappers,
+// or pooled tables where pools come from the input itself).
+function ust1InputUsesExplicitStrings(input) {
+  if (!isObjectLike(input) || Array.isArray(input)) return false;
+  const tablesRes = readProp(input, 'tables');
+  if (tablesRes.ok && tablesRes.value !== undefined && tablesRes.value !== null) {
+    const stringsRes = readProp(input, 'strings');
+    if (stringsRes.ok && Array.isArray(stringsRes.value)) return true;
+    const stringPoolsRes = readProp(input, 'stringPools');
+    return Boolean(stringPoolsRes.ok && stringPoolsRes.value !== undefined && stringPoolsRes.value !== null);
+  }
+  return false;
+}
+
+// Returns token count (writes into SIDE_TOKEN_SCRATCH[0..count-1]), or -1 when
+// the value is not a plain-data UST1/ASV2 candidate (or serialization throws).
+function writeUst1Tokens(input) {
+  try {
+    sideTokenCursor = 0;
+    if (input === undefined || input === null) {
+      SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'empty';
+      return sideTokenCursor;
+    }
+    if (!isObjectLike(input) || Array.isArray(input)) return -1;
+    const tablesRes = readProp(input, 'tables');
+    if (tablesRes.ok && tablesRes.value !== undefined && tablesRes.value !== null) {
+      const stringsRes = readProp(input, 'strings');
+      const styleCount = Math.max(0, Math.trunc(finiteOr(readProp(input, 'styleCount').value, 0)));
+      if (stringsRes.ok && Array.isArray(stringsRes.value)) {
+        SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'd';
+        pushSideTokens(tablesRes.value, 0);
+        pushSideTokens(stringsRes.value, 0);
+        SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'c';
+        SIDE_TOKEN_SCRATCH[sideTokenCursor++] = styleCount;
+        return sideTokenCursor;
+      }
+      const stringPoolsRes = readProp(input, 'stringPools');
+      const spRaw = stringPoolsRes.ok ? stringPoolsRes.value : undefined;
+      SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'a';
+      pushSideTokens(tablesRes.value, 0);
+      if (spRaw === undefined || spRaw === null) {
+        if (!looksLikeAsv2Container(tablesRes.value)) return -1;
+        pushInternerTokens(tablesRes.value);
+      } else {
+        pushPoolObjectTokens(spRaw);
+      }
+      SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'c';
+      SIDE_TOKEN_SCRATCH[sideTokenCursor++] = styleCount;
+      return sideTokenCursor;
+    }
+    if (looksLikeAsv2Container(input)) {
+      SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'c';
+      pushSideTokens(input, 0);
+      pushInternerTokens(input);
+      return sideTokenCursor;
+    }
+  } catch (_err) {
+    return -1;
+  }
+  return -1;
+}
+
+// UST1 words are immutable snapshots for downstream staging: setSideTables
+// copies them into wasm input memory on every write. Exported packUst1SideTables
+// returns a fresh slice so external mutation can never poison the memo.
+function packUst1WordsMemoized(input) {
+  if (input === undefined || input === null) {
+    if (emptyUst1Packed === null) {
+      const tables = createSideTables();
+      const words = encodeUst1DecodedToWords({ tables, strings: [], styleCount: 0 }, 'empty side tables');
+      emptyUst1Packed = { words, bytes: wordsToBytes(words) };
+    }
+    return emptyUst1Packed;
+  }
+  if (input instanceof Uint32Array || input instanceof Uint8Array || input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
+    return null;
+  }
+  if (!isObjectLike(input) || Array.isArray(input)) return null;
+  if (isDeeplyFrozenPureData(input) && ust1InputUsesExplicitStrings(input)) {
+    const hit = ust1FrozenMemo.get(input);
+    if (hit !== undefined) return hit;
+    const words = packUst1SideTablesUncached(input);
+    const entry = { words, bytes: wordsToBytes(words) };
+    ust1FrozenMemo.set(input, entry);
+    return entry;
+  }
+  const count = writeUst1Tokens(input);
+  if (count >= 0) {
+    for (let i = 0; i < ust1TokenEntries.length; i += 1) {
+      const stored = ust1TokenEntries[i];
+      if (stored.tokens.length !== count) continue;
+      let eq = true;
+      for (let j = 0; j < count; j += 1) {
+        if (stored.tokens[j] !== SIDE_TOKEN_SCRATCH[j]) { eq = false; break; }
+      }
+      if (eq) return stored.entry;
+    }
+  }
+  const words = packUst1SideTablesUncached(input);
+  const entry = { words, bytes: wordsToBytes(words) };
+  if (count >= 0) {
+    if (ust1TokenEntries.length >= UST1_PACK_MEMO_LIMIT) ust1TokenEntries.shift();
+    ust1TokenEntries.push({ tokens: SIDE_TOKEN_SCRATCH.slice(0, count), entry });
+  }
+  return entry;
+}
+
+export function packUst1SideTables(input) {
+  if (input === undefined || input === null) return packUst1WordsMemoized(null).words.slice();
   if (input instanceof Uint32Array) return input.slice();
   if (input instanceof Uint8Array || input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
     return bytesToWordsLittleEndian(input, 'side tables');
   }
+  const memo = packUst1WordsMemoized(input);
+  if (memo !== null) return memo.words.slice();
+  return packUst1SideTablesUncached(input);
+}
+
+function packUst1SideTablesUncached(input) {
   if (!isObjectLike(input) || Array.isArray(input)) {
     throw invalidInputError(`side tables input must be a UST1 doc, ASV2 container, bytes, or u32 words, got ${describeValue(input)}`);
   }
@@ -1302,8 +1663,7 @@ function encodeUst1DecodedToWords(doc, label) {
       { namespace: ANIM_KERNEL_NAMESPACE, cause: error },
     );
   }
-  const { bytes: encoded } = encodedUst1ToWords(bytes, label);
-  return bytesToWordsLittleEndian(encoded, label);
+  return bytesToWordsLittleEndian(bytes, label);
 }
 
 function encodeAsv2ContainerToWords(tables, stringPoolsInput, styleCount) {
@@ -1324,8 +1684,7 @@ function encodeAsv2ContainerToWords(tables, stringPoolsInput, styleCount) {
       { namespace: ANIM_KERNEL_NAMESPACE, cause: error },
     );
   }
-  const { bytes: encoded } = encodedUst1ToWords(bytes, 'ASV2 side tables');
-  return bytesToWordsLittleEndian(encoded, 'ASV2 side tables');
+  return bytesToWordsLittleEndian(bytes, 'ASV2 side tables');
 }
 
 /** Decode a UST1 word/byte stream into `{ tables, strings, ... }` or null (deeply frozen, shared across equal streams). */
@@ -2466,6 +2825,8 @@ function createSessionObject(binding, animV2Supported = false) {
   };
   let disposed = false;
   let lastStatus = 0;
+  let stagedSideTablesWords = null;
+  let stagedKeyframesWords = null;
   let handle = callExportFn(fns.sessionNew, exportsObj, [], 'air_anim_session_new', 'create session');
   if (handle === 0) {
     throw adapterError(
@@ -2530,7 +2891,10 @@ function createSessionObject(binding, animV2Supported = false) {
     },
     setSideTables(input) {
       ensureOpen();
-      const words = packUst1SideTables(input);
+      const memo = packUst1WordsMemoized(input);
+      const words = memo !== null
+        ? memo.words
+        : (input instanceof Uint32Array ? input : packUst1SideTables(input));
       if (words.length === 0) {
         throw adapterError(
           'anim-kernel: side tables stream is empty (expected a UST1 stream)',
@@ -2538,14 +2902,25 @@ function createSessionObject(binding, animV2Supported = false) {
           { namespace: ANIM_KERNEL_NAMESPACE },
         );
       }
+      // Identical words were already decoded into this session by a successful
+      // air_anim_set_side_tables call. Re-setting is idempotent in the kernel
+      // (it only replaces side_tables/animation_rows and clears output scratch,
+      // never the transition registry or keyframes), so skip re-decoding in wasm
+      // after verifying word-by-word equality.
+      if (wordsEqual(stagedSideTablesWords, words)) return 0;
       const ptr = stageWords(words);
-      return callMutating(fns.setSideTables, 'air_anim_set_side_tables', [handle, ptr, words.length], 'set_side_tables');
+      const status = callMutating(fns.setSideTables, 'air_anim_set_side_tables', [handle, ptr, words.length], 'set_side_tables');
+      stagedSideTablesWords = words.slice();
+      return status;
     },
     setKeyframes(input) {
       ensureOpen();
-      const words = encodeKey1Keyframes(input);
+      const words = encodeKey1WordsMemoized(input);
+      if (wordsEqual(stagedKeyframesWords, words)) return 0;
       const ptr = stageWords(words);
-      return callMutating(fns.setKeyframes, 'air_anim_set_keyframes', [handle, ptr, words.length], 'set_keyframes');
+      const status = callMutating(fns.setKeyframes, 'air_anim_set_keyframes', [handle, ptr, words.length], 'set_keyframes');
+      stagedKeyframesWords = words.slice();
+      return status;
     },
     sample(input = {}) {
       ensureOpen();
