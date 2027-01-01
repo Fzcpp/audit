@@ -1,7 +1,7 @@
 /**
  * AIR runtime RenderPlan animation and transition records: keyframe sampling, transition track
  * computation, registries and the module-level animation kernel adapter bridge. Pure functions
- * plus the adapter setter; no host globals and no import of render-plan.mjs (leaf module).
+ * plus the adapter setter; no host globals and no import of the retired render-plan.mjs monolith (leaf module).
  */
 
 import { BORDER_STYLE, VISIBILITY } from '../air-contracts/style-contract.mjs';

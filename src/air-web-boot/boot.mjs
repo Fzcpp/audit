@@ -4401,7 +4401,7 @@ export function createAirGameBoot(input = {}) {
       const effectiveResolved = resolved || src;
       const resolvedKey = effectiveResolved && effectiveResolved !== src ? effectiveResolved : '';
       // The render plan binds document images by their verbatim DOM `src` (air-runtime
-      // render-plan.mjs resource lookup). A document image is therefore only bindable under the
+      // render-plan-core.mjs resource lookup). A document image is therefore only bindable under the
       // raw `src` key here; the resolved-URL key is published solely as a lookup alias for
       // resources the render plan can actually reach through some spelling.
       //

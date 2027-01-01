@@ -3561,7 +3561,7 @@ function finiteOrAdapter(value, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
-// Mirror of JS `normalizeUv` (render-plan.mjs): 4 finite numbers from an
+// Mirror of JS `normalizeUv` (render-plan-style.mjs): 4 finite numbers from an
 // array/view or `{u0,v0,u1,v1}` object, else null.
 function normalizeUvAdapter(raw) {
   if (!raw) return null;
@@ -3583,7 +3583,7 @@ function normalizeUvAdapter(raw) {
   return out;
 }
 
-// Mirror of JS `normalizeResource` (render-plan.mjs): resolves the texture
+// Mirror of JS `normalizeResource` (render-plan-style.mjs): resolves the texture
 // page / uvRect / natural-size fields a resource-map entry carries.
 function normalizeResourceAdapter(raw, key) {
   if (typeof raw === 'number' && Number.isFinite(raw)) {
@@ -3617,7 +3617,7 @@ function normalizeResourceAdapter(raw, key) {
   };
 }
 
-// Mirror of JS `resolveResource` (render-plan.mjs): Map / array / plain
+// Mirror of JS `resolveResource` (render-plan-style.mjs): Map / array / plain
 // object / `get()` / `bySrc` lookup + normalizeResource.
 function resolveResourceAdapter(resourceMap, key) {
   if (!resourceMap || key === null || key === undefined) return null;
@@ -3641,7 +3641,7 @@ function resolveResourceAdapter(resourceMap, key) {
   return normalizeResourceAdapter(raw, key);
 }
 
-// Mirror of JS `attributeOf` (render-plan.mjs).
+// Mirror of the retired JS `attributeOf` (retired render-plan.mjs monolith).
 function attributeOfAdapter(node, name) {
   const attrs = node.attributes;
   if (!attrs) return null;
@@ -3659,7 +3659,7 @@ function attributeOfAdapter(node, name) {
   return null;
 }
 
-// Mirror of JS `svgTagLowerOf` / `isSvgNode` (render-plan.mjs M764).
+// Mirror of the retired JS `svgTagLowerOf` / `isSvgNode` (M764, retired render-plan.mjs monolith).
 function svgTagLowerAdapter(node) {
   if (typeof node._tagLower === 'string' && node._tagLower) return node._tagLower.toLowerCase();
   return String(node.tagName || node.nodeName || '').toLowerCase();
@@ -4617,7 +4617,7 @@ function parseRadialPositionAdapter(parts, w, h) {
   return { cx, cy };
 }
 
-// Mirror of JS `radialGeometryOf` (render-plan.mjs): descriptor grammar
+// Mirror of the retired JS `radialGeometryOf` (retired render-plan.mjs monolith): descriptor grammar
 // (`circle|ellipse|closest-side|farthest-side|closest-corner|farthest-corner`
 // + `<size>`s + `at <position>`) and explicit radius/rx/ry/center fields.
 function radialGeometryOfAdapter(gradient, w, h) {
@@ -5237,7 +5237,7 @@ function cloneGradientMirror(gradient) {
 }
 
 // ---------------------------------------------------------------------------
-// M315 S2b pseudo element input normalization (mirrors render-plan.mjs)
+// M315 S2b pseudo element input normalization (mirrors render-plan-pseudo.mjs)
 // ---------------------------------------------------------------------------
 
 const PSEUDO_BEFORE = '::before';
@@ -9520,7 +9520,7 @@ function decodeKernelOutputs(out) {
     },
   };
   // M345 S2h-3: mirror the JS plan walker's non-enumerable frozen animation /
-  // transition meta symbols (`render-plan.mjs`) on the kernel plan when the
+  // transition meta symbols (`render-plan-view.mjs` exports both) on the kernel plan when the
   // host sampler reported them; runtime plan reuse reads them to decide
   // whether a cached frame can be reused (runningCount / trackCount).
   const hostAnimationMeta = out.prepared ? out.prepared.animationMeta : null;

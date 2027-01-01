@@ -15,7 +15,7 @@
  *
  * Optional `selector-parse` surface (VNODE-1b, M392): when the injected
  * exports also carry all 8 `air_style_selector_*` functions (Cargo feature
- * `selector-parse`, `dist-selector/audit_style_kernel.wasm`) and
+ * `selector-parse`, unified core `crates/audit-core/dist/audit_core.wasm`) and
  * `air_style_selector_abi_version()` returns 1, the adapter exposes a
  * kernel-backed selector parser (`selectorParser` / `parseSelector` /
  * `parseSelectorList`, see `selector.mjs`). Selector parsing is kernel-only
