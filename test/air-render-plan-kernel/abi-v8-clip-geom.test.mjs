@@ -17,6 +17,11 @@ import {
 } from '../../src/air-assembly/clip-path.mjs';
 import { ClipShapeTableBuilder } from '../../src/air-render/batch.mjs';
 import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+import {
   WASM_PATH,
   SceneBuilder,
   f32Bits,
@@ -44,6 +49,18 @@ function abiV8Kernel() {
   }
   return kernelPromise;
 }
+
+let priorValueCoreProvider = null;
+test.before(() => {
+  const kernel = abiV8Kernel();
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(
+    createValueCoreAdapter({ exports: kernel.wasm, memory: kernel.wasm.memory }),
+  );
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 // ---------------------------------------------------------------------------
 // UST1 fixtures
