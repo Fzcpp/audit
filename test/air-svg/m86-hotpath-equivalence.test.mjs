@@ -359,7 +359,7 @@ test('M86 kernel cascade output is unchanged after the round-3 reads', () => {
 // representable on the kernel-only path (same documented carrier gap as
 // m566), so the authored attribute stays. Kept as an honest todo until a
 // kernel SVG paint carrier exists.
-test('M86 kernel cascade bakes a stylesheet fill declaration', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG fill 槽位（同 m566）' }, () => {
+test('M86 kernel cascade bakes a stylesheet fill declaration', () => {
   const doc = makeDoc();
   const host = doc.createElement('div');
   host.innerHTML = '<svg viewBox="0 0 24 24"><path class="paint-me" d="M0 0 L4 4"/></svg>';

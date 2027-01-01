@@ -474,7 +474,7 @@ test('rasterize forwards real kernel class color/opacity rules into markup (P1-4
 // StyleRecord v2 has no SVG fill/stroke carrier word, so rasterize cannot
 // forward stylesheet fill/stroke paints yet (same documented carrier gap as
 // m566/m674). Kept as an honest todo so the gap stays visible.
-test('rasterize forwards real kernel class fill/stroke rules into markup (P1-4)', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG fill/stroke 槽位（同 m566）' }, async () => {
+test('rasterize forwards real kernel class fill/stroke rules into markup (P1-4)', { todo: 'SGP1 residual' }, async () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path class="icon" d="M0 0" fill="red"/></svg>');
   const h = createKernelTestHarness([

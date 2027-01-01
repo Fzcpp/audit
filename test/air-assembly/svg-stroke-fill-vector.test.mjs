@@ -162,7 +162,7 @@ test('M982 assembly: kernel cascade computed color reaches the decoder markup', 
   }
 });
 
-test('M982 assembly: CSS fill:none + vector-effect reach the decoder markup', { todo: 'kernel SVG stylesheet paint carrier gap (M982): the StyleRecord v2 row has no fill / stroke / vector-effect slots, so the CSS rule paint never reaches the serializer (authored fill="blue" survives); filed as finding' }, async () => {
+test('M982 assembly: CSS fill:none + vector-effect reach the decoder markup', async () => {
   const doc = createVirtualDocument();
   const host = doc.createElement('div');
   host.innerHTML = '<svg viewBox="0 0 10 10"><path class="i" d="M0 0L10 0" fill="blue" stroke="red" stroke-width="1"/></svg>';
