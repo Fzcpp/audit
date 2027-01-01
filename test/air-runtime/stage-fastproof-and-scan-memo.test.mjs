@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 
 import { createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
 import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
-import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
+import { createAirRuntime, createSegmentDrawPlan } from '../../src/air-runtime/runtime.mjs';
 
 const V5_WASM = new Uint8Array(
   readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
@@ -1131,4 +1131,50 @@ test('M832 textScan buffers survive interleaved ensureLayoutCurrent/renderFrame 
     assert.equal(rig.runtime.renderFrame(103 + i * 10).reason, 'clean', `iter ${i} settles clean`);
     assert.equal(rig.layoutDirtyOrders.at(-1)[0], tB, `iter ${i} only tB promoted on post-sync edit`);
   }
+});
+
+test('M832 createSegmentDrawPlan dense-LUT remap matches Map semantics for sparse and negative fullIndex values', () => {
+  const plan = {
+    items: Array.from({ length: 8 }, (_, i) => ({ nodeId: i, kind: 1, role: 'fill', texOrAtlasPage: i % 2 })),
+    boxes: Array.from({ length: 10 }, (_, i) => ({ itemIndex: i, x: i, y: 0, w: 1, h: 1, keep: 'k' + i })),
+    textRuns: Array.from({ length: 8 }, (_, i) => ({ instanceIndex: i, text: 't' + i })),
+    images: [{ itemIndex: 3, src: 'a' }],
+    backgroundLayers: [
+      { itemIndex: 1, layers: [{ itemIndex: 1, c: 1 }] },
+      { itemIndex: 99, layers: [{ itemIndex: 99, c: 2 }] },
+    ],
+    texturePages: [9],
+    gradTable: { g: 1 },
+    meta: [],
+    batches: [1],
+    batchesInfo: { b: 1 },
+  };
+  const dense = { drawItems: [0, 1, 2, 3].map((i) => ({ item: plan.items[i], fullIndex: i })), backdropItems: [], filterItems: [] };
+  const sparse = {
+    drawItems: [
+      { item: plan.items[2], fullIndex: 5 },
+      { item: plan.items[4], fullIndex: 10000000 }, // integer beyond small dense span
+      { item: plan.items[6], fullIndex: -3 },
+      { item: plan.items[7], fullIndex: 7.5 }, // non-integer fullIndex: excluded from ordinal map
+    ],
+    backdropItems: [],
+    filterItems: [],
+  };
+  const segDense = createSegmentDrawPlan(plan, dense, null);
+  assert.equal(segDense.itemCount, 4);
+  assert.deepEqual(segDense.boxes.map((b) => [b.itemIndex, b.keep]), [[0, 'k0'], [1, 'k1'], [2, 'k2'], [3, 'k3']]);
+  assert.deepEqual(segDense.textRuns.map((t) => t.instanceIndex), [0, 1, 2, 3]);
+  assert.deepEqual(segDense.backgroundLayers.map((b) => [b.itemIndex, b.layers[0].itemIndex]), [[1, 1]]);
+  assert.deepEqual(segDense.texturePages, [0, 1]);
+  assert.equal(segDense.batches, undefined);
+  assert.equal(segDense.meta, segDense.items);
+
+  const segSparse = createSegmentDrawPlan(plan, sparse, null);
+  // Sparse ordinal map: 5->0, 10000000->1, -3->2 (7.5 is non-integer and never remaps).
+  assert.equal(segSparse.itemCount, 4);
+  assert.deepEqual(segSparse.boxes.map((b) => b.itemIndex), [0]);
+  assert.deepEqual(segSparse.textRuns.map((t) => t.instanceIndex), [0]);
+  assert.deepEqual(segSparse.images.map((im) => im.itemIndex), []);
+  assert.deepEqual(segSparse.backgroundLayers.map((b) => [b.itemIndex, b.layers[0].itemIndex]), []);
+  assert.equal(segSparse.texturePages.length, 2);
 });

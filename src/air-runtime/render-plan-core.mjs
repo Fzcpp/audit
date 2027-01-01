@@ -8334,8 +8334,11 @@ function sliceAt(row, offset, length) {
 function decodeItemRows(itemWords) {
   const count = Math.floor(itemWords.length / ITEM_STRIDE_FLOATS);
   const out = new Array(count);
+  const row = new Array(ITEM_STRIDE_FLOATS);
   for (let i = 0; i < count; i += 1) {
-    const row = itemWords.subarray(i * ITEM_STRIDE_FLOATS, (i + 1) * ITEM_STRIDE_FLOATS);
+    const base = i * ITEM_STRIDE_FLOATS;
+    for (let c = 0; c < ITEM_STRIDE_FLOATS; c += 1) row[c] = itemWords[base + c];
+    // Same row array is sliced per field below (no per-item subarray view).
     const roleCode = Math.round(row[ITEM_OFF.ROLE]);
     const role = ROLE_NAME_BY_CODE[roleCode] || `role-${roleCode}`;
     const item = {
@@ -8394,6 +8397,19 @@ function decodeItemMatrixRows(itemMatrixWords) {
     };
   }
   return out;
+}
+
+// Build the per-item matrix/origin fields directly from the kernel matrix table
+// (exactly what the loop in decodeKernelOutputs computed from decodeItemMatrixRows,
+// without re-slicing the already-decoded matrix rows).
+function applyItemMatrixRows(items, matrices) {
+  for (let i = 0; i < items.length; i += 1) {
+    const matrixInfo = matrices[i];
+    items[i].matrix = matrixInfo ? matrixInfo.matrix.slice() : [1, 0, 0, 1, 0, 0];
+    if (matrixInfo && (matrixInfo.origin[0] !== 0 || matrixInfo.origin[1] !== 0)) {
+      items[i].originPx = [matrixInfo.origin[0], matrixInfo.origin[1]];
+    }
+  }
 }
 
 function decodeBatchRows(batchWords) {
@@ -9189,13 +9205,7 @@ function decodeKernelOutputs(out) {
   const items = decodeItemRows(out.itemWords);
   attachKernelBorderColors(out, items);
   const matrices = decodeItemMatrixRows(out.itemMatrixWords);
-  for (let i = 0; i < items.length; i += 1) {
-    const matrixInfo = matrices[i];
-    items[i].matrix = matrixInfo ? matrixInfo.matrix.slice() : [1, 0, 0, 1, 0, 0];
-    if (matrixInfo && (matrixInfo.origin[0] !== 0 || matrixInfo.origin[1] !== 0)) {
-      items[i].originPx = [matrixInfo.origin[0], matrixInfo.origin[1]];
-    }
-  }
+  applyItemMatrixRows(items, matrices);
   // Reattach text-shadow layers (stride 8: [itemIndex, x, y, blur, r, g, b, a]).
   // M296 S2i-0: the kernel table stores the layer alpha as f32 (rounded after
   // `clamp01(rawAlpha * opacity)`), which drifts by one f32 ulp from the JS

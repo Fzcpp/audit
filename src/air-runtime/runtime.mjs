@@ -1098,20 +1098,58 @@ export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
     else effectiveDrawItems.push(entry);
   }
   const drawItems = effectiveDrawItems.map((d) => d.item);
-  const localOrdinal = new Map();
-  for (let i = 0; i < effectiveDrawItems.length; i++) {
-    localOrdinal.set(effectiveDrawItems[i].fullIndex, i);
+  // Segment-local ordinal lookup: dense Int32Array table for ordinary plan-index
+  // ranges (the common case), falling back to a Map for sparse/huge fullIndex
+  // values or non-integer ordinals. Both paths resolve identical ordinals.
+  let localOrdinal = null;
+  let ordinalLut = null;
+  let ordinalBase = 0;
+  let ordinalSpan = 0;
+  let minOrdinal = Infinity;
+  let maxOrdinal = -Infinity;
+  let allIntegral = true;
+  for (let i = 0; i < effectiveDrawItems.length; i += 1) {
+    const fi = effectiveDrawItems[i].fullIndex;
+    if (!Number.isInteger(fi)) { allIntegral = false; break; }
+    if (fi < minOrdinal) minOrdinal = fi;
+    if (fi > maxOrdinal) maxOrdinal = fi;
   }
-  const remapLocal = (index) => (Number.isInteger(index) && localOrdinal.has(index) ? localOrdinal.get(index) : -1);
+  if (allIntegral && effectiveDrawItems.length > 0 && maxOrdinal >= minOrdinal && (maxOrdinal - minOrdinal) <= 1048576) {
+    ordinalBase = minOrdinal;
+    ordinalSpan = maxOrdinal - minOrdinal + 1;
+    ordinalLut = new Int32Array(ordinalSpan).fill(-1);
+    for (let i = 0; i < effectiveDrawItems.length; i += 1) ordinalLut[effectiveDrawItems[i].fullIndex - ordinalBase] = i;
+  } else {
+    localOrdinal = new Map();
+    for (let i = 0; i < effectiveDrawItems.length; i += 1) {
+      localOrdinal.set(effectiveDrawItems[i].fullIndex, i);
+    }
+  }
+  const remapLocal = (index) => {
+    if (!Number.isInteger(index)) return -1;
+    if (ordinalLut !== null) {
+      const off = index - ordinalBase;
+      return off >= 0 && off < ordinalSpan ? ordinalLut[off] : -1;
+    }
+    const mapped = localOrdinal.get(index);
+    return mapped === undefined ? -1 : mapped;
+  };
   const remapList = (list, key) => {
     if (!Array.isArray(list)) return list;
-    const out = [];
-    for (const entry of list) {
-      if (!entry || typeof entry !== 'object' || !Number.isInteger(entry[key])) continue;
-      const mapped = remapLocal(entry[key]);
+    const out = new Array(list.length);
+    let n = 0;
+    for (let k = 0; k < list.length; k += 1) {
+      const entry = list[k];
+      if (!entry || typeof entry !== 'object') continue;
+      const idx = entry[key];
+      if (!Number.isInteger(idx)) continue;
+      const mapped = remapLocal(idx);
       if (mapped < 0) continue;
-      out.push({ ...entry, [key]: mapped });
+      const copy = { ...entry };
+      copy[key] = mapped;
+      out[n++] = copy;
     }
+    out.length = n;
     return out;
   };
   const boxes = remapList(plan.boxes, 'itemIndex');
