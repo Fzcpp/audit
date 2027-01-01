@@ -41,6 +41,19 @@ function buildFixture() {
   return { root, opts: baseOpts() };
 }
 
+function assertV2Rows(fixture) {
+  const seen = new Set();
+  const visit = (node) => {
+    assert.ok(node.styleRecordV2 instanceof Uint32Array, 'node carries a StyleRecord v2 row');
+    assert.equal(node.styleRecordV2.length, 128, 'StyleRecord v2 stride is 128 words');
+    assert.equal(node.record, node.styleRecordV2, 'getStyleRecord hands back the same v2 row');
+    seen.add(node);
+    for (const kid of node.childNodes || node.children || []) visit(kid);
+  };
+  visit(fixture.root);
+  return seen.size;
+}
+
 function textFixture(value) {
   const root = el({ display: 'block', width: 300, height: 100 }, [text(value)]);
   return { root, opts: baseOpts() };
@@ -119,9 +132,20 @@ test('M175 layoutTree stages through the arena and verifies reported capacity', 
   const engine = createRustLayout({ layoutExports: { exports: funcs, memory: real.memory } });
   try {
     const fixture = buildFixture();
+    assert.equal(assertV2Rows(fixture), 4, 'fixture nodes all carry 128-word v2 rows');
     const snapshot = layoutWith(fixture, engine);
     assert.equal(snapshot.length, 4);
     assert.deepEqual(snapshot, oracleLayout(fixture));
+    assert.deepEqual(
+      snapshot.map((box) => [box.key, box.x, box.y, box.w, box.h]),
+      [
+        ['DIV', 0, 0, 360, 120],
+        ['DIV', 4, 0, 80, 40],
+        ['score 10', 4, 0, 80, 20],
+        ['DIV', 90, 0, 120, 40],
+      ],
+      'flex row geometry comes from the v2 rows (margin, gap, text height)',
+    );
     assert.ok(lastRequested > 64, `expected a positive request, got ${lastRequested}`);
     const capacity = real.air_layout_input_capacity() >>> 0;
     assert.ok(capacity >= lastRequested, `capacity ${capacity} must cover requested ${lastRequested}`);

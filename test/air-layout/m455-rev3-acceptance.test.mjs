@@ -287,9 +287,35 @@ test('M455 layout engine cache accepts rev3 and misses on rev3 mutations', () =>
 
 test('M455 resolver-emitted rev3 row flows through the layout engine', () => {
   const t = text('hi', { fontSize: 10, lineHeight: 20 });
+  assert.equal(t.styleRecordV2.length, 128, 'text() builds a 128-word StyleRecord v2 row');
   const root = v2Node(revWords(3, { display: 'block', width: 800, height: 100 }), [t]);
   const engine = createLayoutEngine();
   const out = engine.layoutTree(root, { viewport: { ...VP }, measureTextRun: charMeasurer(10, 20) });
-  assert.equal(out.nodes.get(t).w > 0, true, 'text child lays out under rev3 root');
-  assert.equal(el('div') instanceof Object, true);
+  const box = out.nodes.get(t);
+  assert.equal(box.w, 20, 'text width comes from the v2 fontSize row (2 chars x 10px)');
+  assert.equal(box.x, 0, 'text child starts at the root content box origin');
+  assert.equal(box.y, 0, 'text child starts at the root content box origin');
+  assert.equal(box.lines.length, 1, 'one line for the short run');
+  assert.equal(box.lines[0].text, 'hi');
+  assert.equal(box.lines[0].w, 20, 'measured line width from the 10px fontSize row');
+
+  // The v2 fontSize row reaches layout: the same run with an empty row (default
+  // 16px font) produces a different text box height and line offset.
+  const plain = text('hi', {});
+  const plainRoot = v2Node(revWords(3, { display: 'block', width: 800, height: 100 }), [plain]);
+  const plainOut = createLayoutEngine().layoutTree(plainRoot, {
+    viewport: { ...VP },
+    measureTextRun: charMeasurer(10, 20),
+  });
+  assert.notEqual(
+    plainOut.nodes.get(plain).h,
+    box.h,
+    'explicit v2 fontSize row changes the laid-out text box height',
+  );
+  assert.notEqual(
+    plainOut.nodes.get(plain).lines[0].y,
+    box.lines[0].y,
+    'explicit v2 fontSize row shifts the line inside the text box',
+  );
+  assert.equal(el({ display: 'block', width: 40 }).styleRecordV2.length, 128, 'el() also emits a v2 row');
 });

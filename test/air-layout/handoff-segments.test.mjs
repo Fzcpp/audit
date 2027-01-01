@@ -186,8 +186,14 @@ test('M254/M606 layout: abi-v5 core accepted; publishSegments emits 9 kinds with
   expectLayoutError(() => engine.segmentId(99), 'AIR_LAYOUT_HANDOFF_INVALID');
 
   const root = el({ width: 300 }, [el({ height: 50 }), el({ height: 40 })]);
+  assert.equal(root.record.length, 128, 'el() builds a 128-word StyleRecord v2 row');
   const result = engine.layoutTree(root, { getStyleRecord, viewport: VIEWPORT });
   assert.equal(result.nodes.size, 3);
+  assert.deepEqual(
+    [...result.nodes.values()].map((box) => [box.x, box.y, box.w, box.h]),
+    [[0, 0, 300, 90], [0, 0, 300, 50], [0, 50, 300, 40]],
+    'layout consumes the v2 rows for width and stacked heights',
+  );
   const ids = engine.publishSegments();
   assert.ok(Object.isFrozen(ids));
   assert.ok(Object.isFrozen(ids.byKind));
