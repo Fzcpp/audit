@@ -103,6 +103,37 @@ const BG_BOX_KEYWORDS = new Set(['border-box', 'padding-box', 'content-box']);
 // M43: hoisted out of `resolveBackgroundGeometry` (was rebuilt per call).
 const BG_CLIP_KEYWORDS = new Set(['border-box', 'padding-box', 'content-box', 'text']);
 
+// M580: bounded caches for pure keyword parsing and adapter length resolution.
+// Canonical `parseBackgroundPosition` / `parseBackgroundSize` calls are never
+// cached (M162/m548 pin that bound entry parses reach the kernel every call).
+// Cached length records are stored as raw tuples/numbers and re-materialized
+// into fresh objects per call so callers can never poison later results.
+const PARSE_CACHE_LIMIT = 1024;
+const REPEAT_ENTRY_CACHE = new Map();
+const BG_ORIGIN_LIST_CACHE = new Map();
+const BG_CLIP_LIST_CACHE = new Map();
+const PARSE_LENGTH_ADAPTER_CACHE = new WeakMap();
+const RESOLVE_LENGTH_ADAPTER_CACHE = new WeakMap();
+const INSET_SIDES = ['top', 'right', 'bottom', 'left'];
+const ZERO_PX_LENGTH = Object.freeze({ value: 0, unit: 'px' });
+const DEFAULT_SIZE_ENTRY = Object.freeze({ kind: 'length', width: null, height: null });
+const DEFAULT_REPEAT_ENTRY = Object.freeze({ x: 'repeat', y: 'repeat' });
+const DEFAULT_INSETS = Object.freeze({ top: 0, right: 0, bottom: 0, left: 0 });
+
+function cacheGetOrCreateAdapterMap(store, adapter) {
+  let cache = store.get(adapter);
+  if (!cache) {
+    cache = new Map();
+    store.set(adapter, cache);
+  }
+  return cache;
+}
+
+function cacheSetBounded(cache, key, value) {
+  if (cache.size >= PARSE_CACHE_LIMIT) cache.clear();
+  cache.set(key, value);
+}
+
 function rethrowValueCoreAdapterError(error) {
   if (error instanceof ValueCoreAdapterError) throw error;
 }
@@ -128,8 +159,32 @@ function parseBackgroundPositionViaValueCore(text, adapter) {
 }
 
 function parseLengthViaValueCore(text) {
-  const parsed = requireValueCoreAdapter('parseLength').parseLength(text);
-  if (parsed === null || parsed === undefined) return null;
+  const adapter = requireValueCoreAdapter('parseLength');
+  const cache = adapter && typeof adapter === 'object' && typeof text === 'string'
+    ? cacheGetOrCreateAdapterMap(PARSE_LENGTH_ADAPTER_CACHE, adapter)
+    : null;
+  if (cache) {
+    const hit = cache.get(text);
+    if (hit !== undefined) {
+      if (hit === null) return null;
+      const cached = { value: hit[0], unit: hit[1] };
+      if (hit[2]) cached.expression = hit[3];
+      return cached;
+    }
+  }
+  const parsed = adapter.parseLength(text);
+  if (parsed === null || parsed === undefined) {
+    if (cache) cacheSetBounded(cache, text, null);
+    return null;
+  }
+  if (cache) {
+    cacheSetBounded(cache, text, [
+      parsed.value,
+      parsed.unit,
+      parsed.expression !== undefined,
+      parsed.expression,
+    ]);
+  }
   const out = { value: parsed.value, unit: parsed.unit };
   if (parsed.expression !== undefined) out.expression = parsed.expression;
   return out;
@@ -143,17 +198,19 @@ function parseLengthViaValueCore(text) {
 function resolveLengthViaValueCore(len, ctx) {
   const adapter = requireValueCoreAdapter('resolveLength');
   if (!len || typeof len !== 'object' || Array.isArray(len)) return null;
-  const unit = safeGet(len, 'unit').value;
+  const unit = readSafe(len, 'unit');
   if (typeof unit !== 'string') return null;
   const unitCode = unit.toLowerCase();
   if (unitCode === 'auto' || unitCode === 'none') return null;
   const out = { unit: unitCode, value: 0 };
+  let expressionKey = '';
   if (unitCode === 'calc') {
-    const expression = safeGet(len, 'expression').value;
+    const expression = readSafe(len, 'expression');
     if (typeof expression !== 'string') return null;
     out.expression = expression;
+    expressionKey = expression;
   } else {
-    const value = finiteNumber(safeGet(len, 'value').value);
+    const value = finiteNumber(readSafe(len, 'value'));
     if (value === null) return null;
     out.value = value;
   }
@@ -163,24 +220,36 @@ function resolveLengthViaValueCore(len, ctx) {
     viewport: { width: 0, height: 0 },
   };
   if (ctx && typeof ctx === 'object') {
-    const parent = finiteNumber(safeGet(ctx, 'parentFontSize').value);
+    const parent = finiteNumber(readSafe(ctx, 'parentFontSize'));
     if (parent !== null && parent >= 0) options.parentFontSize = parent;
-    const root = finiteNumber(safeGet(ctx, 'rootFontSize').value);
+    const root = finiteNumber(readSafe(ctx, 'rootFontSize'));
     if (root !== null && root >= 0) options.rootFontSize = root;
-    const viewport = safeGet(ctx, 'viewport').value;
+    const viewport = readSafe(ctx, 'viewport');
     if (viewport && typeof viewport === 'object') {
-      const width = finiteNumber(safeGet(viewport, 'width').value);
-      const height = finiteNumber(safeGet(viewport, 'height').value);
+      const width = finiteNumber(readSafe(viewport, 'width'));
+      const height = finiteNumber(readSafe(viewport, 'height'));
       options.viewport = {
         width: width !== null && width >= 0 ? width : 0,
         height: height !== null && height >= 0 ? height : 0,
       };
     }
-    const percentBase = finiteNumber(safeGet(ctx, 'percentBase').value);
+    const percentBase = finiteNumber(readSafe(ctx, 'percentBase'));
     if (percentBase !== null) options.percentBase = percentBase;
   }
+  const cache = adapter && typeof adapter === 'object'
+    ? cacheGetOrCreateAdapterMap(RESOLVE_LENGTH_ADAPTER_CACHE, adapter)
+    : null;
+  let cacheKey = null;
+  if (cache) {
+    const percentKey = options.percentBase === undefined ? 'u' : options.percentBase;
+    cacheKey = `${unitCode}\u0000${out.value}\u0000${expressionKey}\u0000${options.parentFontSize}\u0000${options.rootFontSize}\u0000${options.viewport.width}\u0000${options.viewport.height}\u0000${percentKey}`;
+    const hit = cache.get(cacheKey);
+    if (hit !== undefined) return hit;
+  }
   const px = adapter.resolveLength(out, options);
-  return typeof px === 'number' && Number.isFinite(px) ? px : null;
+  const result = typeof px === 'number' && Number.isFinite(px) ? px : null;
+  if (cache) cacheSetBounded(cache, cacheKey, result);
+  return result;
 }
 
 function safeGet(obj, key) {
@@ -189,6 +258,15 @@ function safeGet(obj, key) {
   } catch (error) {
     rethrowValueCoreAdapterError(error);
     return { ok: false, value: undefined };
+  }
+}
+
+function readSafe(obj, key) {
+  try {
+    return obj[key];
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
+    return undefined;
   }
 }
 
@@ -340,28 +418,29 @@ function entryFromCanonicalPosition(canonical) {
 // lengths invalidate the entry per CSS Backgrounds 3 §2.9 — the bridge
 // enforces the non-negative bound itself because canonical
 // `parseBackgroundSize` currently accepts them.
+function sizeAxis(token, allowKeyword) {
+  const low = token.toLowerCase();
+  if (low === 'auto') return null;
+  if (allowKeyword && (low === 'cover' || low === 'contain')) return low;
+  const len = parseLengthViaValueCore(token);
+  if (!len || len.unit === 'auto' || len.unit === 'none' || len.value < 0) return undefined;
+  return len;
+}
+
 export function parseBackgroundSizeEntry(text) {
   if (!isSingleEntryText(text)) return fallbackSizeEntry();
   const canonical = cachedCanonicalSize(text);
   if (canonical === null) return fallbackSizeEntry();
   const tokens = splitValueTokens(canonical);
-  const axis = (token, allowKeyword) => {
-    const low = token.toLowerCase();
-    if (low === 'auto') return null;
-    if (allowKeyword && (low === 'cover' || low === 'contain')) return low;
-    const len = parseLengthViaValueCore(token);
-    if (!len || len.unit === 'auto' || len.unit === 'none' || len.value < 0) return undefined;
-    return len;
-  };
   if (tokens.length === 1) {
-    const single = axis(tokens[0], true);
+    const single = sizeAxis(tokens[0], true);
     if (single === 'cover' || single === 'contain') return { kind: single };
     if (single === null || single === undefined) return fallbackSizeEntry();
     return { kind: 'length', width: single, height: null };
   }
   if (tokens.length === 2) {
-    const width = axis(tokens[0], false);
-    const height = axis(tokens[1], false);
+    const width = sizeAxis(tokens[0], false);
+    const height = sizeAxis(tokens[1], false);
     if (width === undefined || height === undefined) return fallbackSizeEntry();
     return { kind: 'length', width, height };
   }
@@ -411,25 +490,40 @@ export function parseBackgroundRepeatEntry(text) {
   // M88: lowercase in place instead of allocating a second token array
   // (the tokenizer output is freshly built per call and never escapes
   // this function, so in-place folding is unobservable).
+  const cacheable = typeof text === 'string';
+  if (cacheable) {
+    const hit = REPEAT_ENTRY_CACHE.get(text);
+    if (hit !== undefined) return { x: hit[0], y: hit[1] };
+  }
   const tokens = splitValueTokens(text);
   for (let i = 0; i < tokens.length; i += 1) tokens[i] = tokens[i].toLowerCase();
+  let x = 'repeat';
+  let y = 'repeat';
   if (tokens.length === 1) {
     const token = tokens[0];
-    if (token === 'repeat-x') return { x: 'repeat', y: 'no-repeat' };
-    if (token === 'repeat-y') return { x: 'no-repeat', y: 'repeat' };
-    if (BG_REPEAT_KEYWORDS.has(token)) return { x: token, y: token };
-    return { x: 'repeat', y: 'repeat' };
+    if (token === 'repeat-x') { x = 'repeat'; y = 'no-repeat'; }
+    else if (token === 'repeat-y') { x = 'no-repeat'; y = 'repeat'; }
+    else if (BG_REPEAT_KEYWORDS.has(token)) { x = token; y = token; }
+  } else if (tokens.length === 2 && BG_REPEAT_KEYWORDS.has(tokens[0]) && BG_REPEAT_KEYWORDS.has(tokens[1])) {
+    x = tokens[0];
+    y = tokens[1];
   }
-  if (tokens.length === 2 && BG_REPEAT_KEYWORDS.has(tokens[0]) && BG_REPEAT_KEYWORDS.has(tokens[1])) {
-    return { x: tokens[0], y: tokens[1] };
-  }
-  return { x: 'repeat', y: 'repeat' };
+  if (cacheable) cacheSetBounded(REPEAT_ENTRY_CACHE, text, [x, y]);
+  return { x, y };
 }
 
 // Retained as a thin helper: the value core has no exported
 // `<visual-box>` list parser (box keywords are validated inside the private
 // `background` shorthand expander).
 function parseBackgroundBoxList(raw, allowed) {
+  const cache = allowed === BG_BOX_KEYWORDS
+    ? BG_ORIGIN_LIST_CACHE
+    : (allowed === BG_CLIP_KEYWORDS ? BG_CLIP_LIST_CACHE : null);
+  const cacheable = cache !== null && typeof raw === 'string';
+  if (cacheable) {
+    const hit = cache.get(raw);
+    if (hit !== undefined) return hit.slice();
+  }
   const parts = splitList(raw);
   if (!parts) return null;
   // M88: `splitList` already trimmed every part, so only the lowercase
@@ -438,6 +532,10 @@ function parseBackgroundBoxList(raw, allowed) {
   for (let i = 0; i < parts.length; i += 1) {
     const keyword = parts[i].toLowerCase();
     out[i] = allowed && allowed.has(keyword) ? keyword : null;
+  }
+  if (cacheable) {
+    cacheSetBounded(cache, raw, out);
+    return out.slice();
   }
   return out;
 }
@@ -452,49 +550,60 @@ function cycleList(list, count, makeDefault) {
 
 function readEffective(effective, prop) {
   if (!effective || typeof effective.get !== 'function') return undefined;
-  const res = safeCall(effective.get, effective, [prop]);
-  return res.ok && typeof res.value === 'string' ? res.value : undefined;
+  try {
+    const value = effective.get(prop);
+    return typeof value === 'string' ? value : undefined;
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
+    return undefined;
+  }
 }
 
 // Border/padding insets (px) from shorthand/longhands; unresolvable values
 // count as 0 (the resolver already validated the declarations it modeled).
+function resolveInsetSide(len, ctx, axisSize) {
+  if (!len) return 0;
+  const px = resolveLengthViaValueCore(len, {
+    parentFontSize: ctx.fontSize,
+    rootFontSize: ctx.rootFontSize,
+    viewport: ctx.viewport,
+    percentBase: axisSize,
+  });
+  return typeof px === 'number' && Number.isFinite(px) && px > 0 ? px : 0;
+}
+
 function resolveInsets(effective, prefix, ctx) {
-  const sides = ['top', 'right', 'bottom', 'left'];
   const values = [0, 0, 0, 0];
   const shorthand = readEffective(effective, prefix);
   if (shorthand !== undefined) {
     const tokens = splitValueTokens(shorthand);
-    const lens = tokens.map((token) => lengthFromToken(token));
-    if (tokens.length >= 1 && tokens.length <= 4 && lens.every((len) => len !== null)) {
+    const lens = new Array(tokens.length);
+    let allResolved = true;
+    for (let i = 0; i < tokens.length; i += 1) {
+      const len = lengthFromToken(tokens[i]);
+      if (len === null) { allResolved = false; break; }
+      lens[i] = len;
+    }
+    if (tokens.length >= 1 && tokens.length <= 4 && allResolved) {
       const [a, b, c, d] = lens;
       if (tokens.length === 1) values.fill(a);
       else if (tokens.length === 2) { values[0] = a; values[1] = b; values[2] = a; values[3] = b; }
       else if (tokens.length === 3) { values[0] = a; values[1] = b; values[2] = c; values[3] = b; }
       else { values[0] = a; values[1] = b; values[2] = c; values[3] = d; }
-      for (let i = 0; i < 4; i += 1) values[i] = values[i] || { value: 0, unit: 'px' };
+      for (let i = 0; i < 4; i += 1) values[i] = values[i] || ZERO_PX_LENGTH;
     }
   }
   for (let i = 0; i < 4; i += 1) {
-    const raw = readEffective(effective, `${prefix}-${sides[i]}`);
+    const raw = readEffective(effective, `${prefix}-${INSET_SIDES[i]}`);
     if (raw === undefined) continue;
     const len = lengthFromToken(splitValueTokens(raw)[0] || '');
     if (len) values[i] = len;
   }
-  const resolveOne = (len, axisSize) => {
-    if (!len) return 0;
-    const px = resolveLengthViaValueCore(len, {
-      parentFontSize: ctx.fontSize,
-      rootFontSize: ctx.rootFontSize,
-      viewport: ctx.viewport,
-      percentBase: axisSize,
-    });
-    return typeof px === 'number' && Number.isFinite(px) && px > 0 ? px : 0;
-  };
   return {
-    top: resolveOne(values[0], ctx.viewportHeight || 0),
-    right: resolveOne(values[1], ctx.viewportWidth || 0),
-    bottom: resolveOne(values[2], ctx.viewportHeight || 0),
-    left: resolveOne(values[3], ctx.viewportWidth || 0),
+    top: resolveInsetSide(values[0], ctx, ctx.viewportHeight || 0),
+    right: resolveInsetSide(values[1], ctx, ctx.viewportWidth || 0),
+    bottom: resolveInsetSide(values[2], ctx, ctx.viewportHeight || 0),
+    left: resolveInsetSide(values[3], ctx, ctx.viewportWidth || 0),
   };
 }
 
@@ -537,9 +646,9 @@ export function resolveBackgroundGeometry(effective, ctx = {}) {
     const repeatList = splitList(repeatRaw)?.map(parseBackgroundRepeatEntry) || null;
     const originList = parseBackgroundBoxList(originRaw, BG_BOX_KEYWORDS);
     const clipList = parseBackgroundBoxList(clipRaw, BG_CLIP_KEYWORDS);
-    const sizes = cycleList(sizeList, layerCount, () => ({ kind: 'length', width: null, height: null }));
+    const sizes = cycleList(sizeList, layerCount, () => ({ ...DEFAULT_SIZE_ENTRY }));
     const positions = cycleList(positionList, layerCount, () => parseBackgroundPositionEntry('0% 0%'));
-    const repeats = cycleList(repeatList, layerCount, () => ({ x: 'repeat', y: 'repeat' }));
+    const repeats = cycleList(repeatList, layerCount, () => ({ x: DEFAULT_REPEAT_ENTRY.x, y: DEFAULT_REPEAT_ENTRY.y }));
     // Omitted origin/clip stay null (the pre-M1006 record shape the M854
     // tests and plan consumers pin); `areaForBoxKeyword` already treats null
     // as the CSS initials — padding-box for origin, border-box for clip — so
@@ -664,8 +773,8 @@ function insetArea(box, insets) {
 function areaForBoxKeyword(box, keyword, geometry) {
   if (keyword === 'padding-box') return insetArea(box, geometry?.borderInsets);
   if (keyword === 'content-box') {
-    const border = geometry?.borderInsets || { top: 0, right: 0, bottom: 0, left: 0 };
-    const padding = geometry?.paddingInsets || { top: 0, right: 0, bottom: 0, left: 0 };
+    const border = geometry?.borderInsets || DEFAULT_INSETS;
+    const padding = geometry?.paddingInsets || DEFAULT_INSETS;
     return insetArea(box, {
       top: border.top + padding.top,
       right: border.right + padding.right,
@@ -673,7 +782,7 @@ function areaForBoxKeyword(box, keyword, geometry) {
       left: border.left + padding.left,
     });
   }
-  return { ...box };
+  return { x: box.x, y: box.y, w: box.w, h: box.h };
 }
 
 // An omitted/invalid origin defaults to padding-box (CSS Backgrounds 3
@@ -795,34 +904,36 @@ function intersectsPositive(a, b) {
   return { x, y, w: right - x, h: bottom - y };
 }
 
+function sanitizeAreaDim(value) {
+  const n = finiteNumber(value);
+  return n !== null && n >= 0 ? n : 0;
+}
+
+function sanitizeAreaStart(value) {
+  const n = finiteNumber(value);
+  return n === null ? 0 : n;
+}
+
 function sanitizeArea(area) {
-  const dim = (value) => {
-    const n = finiteNumber(value);
-    return n !== null && n >= 0 ? n : 0;
-  };
-  const start = (value) => {
-    const n = finiteNumber(value);
-    return n === null ? 0 : n;
-  };
-  // Hostile areas can throw on property access; read through safeGet so the
+  // Hostile areas can throw on property access; read through readSafe so the
   // pure helpers never throw even for a throwing-getter area object.
-  const read = (key) => safeGet(area, key).value;
   return {
-    x: start(read('x')),
-    y: start(read('y')),
-    w: dim(read('w')),
-    h: dim(read('h')),
+    x: sanitizeAreaStart(readSafe(area, 'x')),
+    y: sanitizeAreaStart(readSafe(area, 'y')),
+    w: sanitizeAreaDim(readSafe(area, 'w')),
+    h: sanitizeAreaDim(readSafe(area, 'h')),
   };
 }
 
+function sanitizeNaturalOne(value) {
+  const n = finiteNumber(value);
+  return n !== null && n > 0 ? n : null;
+}
+
 function sanitizeNatural(natural) {
-  const one = (value) => {
-    const n = finiteNumber(value);
-    return n !== null && n > 0 ? n : null;
-  };
   return {
-    width: one(natural && natural.width),
-    height: one(natural && natural.height),
+    width: sanitizeNaturalOne(natural && natural.width),
+    height: sanitizeNaturalOne(natural && natural.height),
   };
 }
 
