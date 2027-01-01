@@ -84,13 +84,29 @@ function closeHandle(handle) {
 }
 
 function backdropCounts(plans, compositeCtxs) {
-  const plan = plans[0];
+  const segments = Array.isArray(plans)
+    ? plans.filter((plan) => plan && typeof plan === 'object')
+    : [];
+  const fullPlan = compositeCtxs[0] && compositeCtxs[0].plan ? compositeCtxs[0].plan : null;
+  // SEGLOCAL: drawPlan is called once per slice-local segment plan. A leading
+  // backdrop run closes a backdrop-only segment whose items are empty while
+  // its backdropBlurs mirror holds that run; the draw items ride later
+  // segments. Sum the segment backdrop mirrors (every backdrop item belongs
+  // to exactly one segment) and search every segment's draw items for the
+  // background box.
+  const backdropMirrorEntries = segments.reduce(
+    (total, plan) => total + (Array.isArray(plan.backdropBlurs) ? plan.backdropBlurs.length : 0),
+    0,
+  );
+  const background = segments
+    .flatMap((plan) => (Array.isArray(plan.items) ? plan.items : []))
+    .find((item) => item.kind === RENDER_KIND.BOX && item.role === 'background');
   return {
-    planBlurs: plan && Array.isArray(plan.backdropBlurs) ? plan.backdropBlurs.length : -1,
-    compositeBlurs: (compositeCtxs[0] && compositeCtxs[0].plan
-      ? compositeCtxs[0].plan.items.filter((item) => item.kind === RENDER_KIND.BACKDROP_BLUR)
-      : []).length,
-    background: plan ? plan.items.find((item) => item.kind === RENDER_KIND.BOX && item.role === 'background') : null,
+    planBlurs: segments.length > 0 ? backdropMirrorEntries : -1,
+    compositeBlurs: (fullPlan && Array.isArray(fullPlan.items) ? fullPlan.items : [])
+      .filter((item) => item.kind === RENDER_KIND.BACKDROP_BLUR)
+      .length,
+    background: background || null,
   };
 }
 
@@ -364,7 +380,8 @@ test('M1002 clip-path recovery and backdrop recovery compose on one element', as
     assert.ok(background, 'background item emitted');
     assert.equal(background.flags & 128, 128, 'background carries the kernel clip-path flag');
     assert.ok(background.auxHandle >= 0, 'background carries a kernel clip slot');
-    const table = plans[0].clipTable;
+    const ownerPlan = plans.find((plan) => Array.isArray(plan.items) && plan.items.includes(background));
+    const table = ownerPlan.clipTable;
     assert.ok(table, 'plan carries a clip table');
     const base = Math.round(background.auxHandle) * table.width * 4;
     assert.equal(Math.round(table.data[base]), 1, 'clip row is the polygon shape');
