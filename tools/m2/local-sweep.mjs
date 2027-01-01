@@ -67,7 +67,7 @@
 //
 // Output discipline: out/ only. `--out-dir` defaults to
 // `out/m368-local-sweep`; resolveOutDir (M343) refuses any path under
-// `audit/reports/`. The runner never writes reports/ and relaxes no hard-gate
+// `reports/`. The runner never writes reports/ and relaxes no hard-gate
 // threshold.
 
 import fs from 'node:fs';

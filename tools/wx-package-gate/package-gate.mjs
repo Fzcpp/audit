@@ -89,7 +89,7 @@ export const AUDIT_WASM_PLACEMENT_MODE = 'core';
 // refbox map + 8 computed-extras SCX1/SCR1; M545:
 // the clip-parse-box-probe test probe air_style_clip_parse_box_kind is NOT
 // compiled into the core).
-// M485 (S5-7b): ABI 5 is the only accepted final form; ABI 4 (dist-v4) and
+// M485 (S5-7b): ABI 5 is the only accepted final form; ABI 4 and
 // ABI v3/v2/v1 cores fail closed on the air_core_abi_version() probe with
 // AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH.
 // Mirrors src/platform/wx/wx-wasm-loader.mjs
@@ -301,7 +301,7 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
 // strictly additive over v4: 319 namespace exports (the 191 v4 names + the 128
 // additive v5 slice exports) + 2 core ABI + memory = 322 required / 322
 // allowed; caps known/required 0x7ffffffe (every linked v5 bit). ABI 4
-// (dist-v4) and ABI v3/v2/v1 cores fail closed with
+// and ABI v3/v2/v1 cores fail closed with
 // AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH.
 export const AUDIT_CORE_FINAL_FORM_ABI_VERSION = 5;
 export const AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK = 0x7ffffffe;
@@ -488,7 +488,7 @@ const AUDIT_CORE_FINAL_FORM_CORE_V5 = pinnedExports(
 );
 
 // M485: probe-selected per-ABI final-form profile map now holds ABI 5 only;
-// an ABI 4 (dist-v4) / v3 / v2 / v1 core fails closed with
+// an ABI 4 / v3 / v2 / v1 core fails closed with
 // AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH.
 export const AUDIT_WASM_FINAL_FORM_CORE_PROFILES = Object.freeze({
   [AUDIT_CORE_FINAL_FORM_ABI_VERSION_V5]: AUDIT_CORE_FINAL_FORM_CORE_V5,
@@ -2820,7 +2820,7 @@ export function evaluateWxPackageSizes(input, options = {}) {
         });
       }
     }
-    // M325: non-canonical wasm artifacts (including stray audit/legacy .wasm.br
+    // M325: non-canonical wasm artifacts (including stray legacy .wasm.br
     // twins and standalone kernels) were already rejected unconditionally by
     // the canonical-rule loop above; canonical-path twin checks end here.
     for (const fa of auditPlacement.fontAssetsInMain) {

@@ -67,7 +67,7 @@
 // options.measureTouchTravel driver supplies per-arm travelPx.
 //
 // Output discipline: reports default to out/ (out/m343-optin-dual-run) and
-// NEVER go to reports/ (resolveOutDir refuses any path under audit/reports,
+// NEVER go to reports/ (resolveOutDir refuses any path under reports,
 // with realpath + Windows case-fold). An explicit non-reports `--out-dir`
 // (e.g. a temp dir used by tests) is allowed by resolveOutDir but is never
 // formal evidence. No frameMs / wallToSettled is measured; the report is a
