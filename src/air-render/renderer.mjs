@@ -148,6 +148,10 @@ export const RENDER_ERROR_CODES = Object.freeze({
 // gradient-only frame where every item expanded to exactly one instance).
 export const KERNEL_EXPANDED_INSTANCE_STREAM = 'kernel-expanded';
 
+const BORDER_SPEC_EXTRA_KEYS = Object.freeze(['borderWidths', 'borderColors', 'borderWidthTop', 'borderWidthRight', 'borderWidthBottom', 'borderWidthLeft']);
+const BORDER_NEED_SCRATCH_MAX_ROWS = 65536;
+let borderNeedScratch = new Int32Array(256);
+
 function expandKernelStreamPerSideBorders(instances, drawCount, planItems, metaItems, ranges) {
   if (!ArrayBuffer.isView(instances) || drawCount <= 0) return null;
   const stride = INSTANCE_STRIDE_FLOATS;
@@ -180,7 +184,26 @@ function expandKernelStreamPerSideBorders(instances, drawCount, planItems, metaI
     for (let i = 0; i < drawCount; i += 1) { ownerOfInst[i] = i; countOfRow[i] = 1; }
   }
 
+  const needByRow = itemsArr.length <= BORDER_NEED_SCRATCH_MAX_ROWS
+    ? (borderNeedScratch.length < itemsArr.length
+      ? (borderNeedScratch = new Int32Array(Math.min(BORDER_NEED_SCRATCH_MAX_ROWS, Math.max(itemsArr.length, borderNeedScratch.length * 2))))
+      : borderNeedScratch)
+    : new Int32Array(itemsArr.length);
+  let anyNeed = false;
+  for (let r = 0; r < itemsArr.length; r += 1) {
+    const it0 = itemsArr[r];
+    const needRow = it0 && countOfRow[r] === 1
+      && (planItemHasNonUniformBorderWidths(it0) || planItemHasNonUniformBorderColors(it0)) ? 1 : 0;
+    needByRow[r] = needRow;
+    if (needRow === 1) anyNeed = true;
+  }
+  if (!anyNeed) return null;
+
   let outBuf = new Float32Array(Math.max(drawCount, 16) * stride);
+  let outU32 = new Uint32Array(outBuf.buffer, outBuf.byteOffset, outBuf.length);
+  const inU32 = instances instanceof Float32Array
+    ? new Uint32Array(instances.buffer, instances.byteOffset, instances.length)
+    : null;
   let outCount = 0;
   let outMeta = [];
   let anyExpanded = false;
@@ -189,11 +212,17 @@ function expandKernelStreamPerSideBorders(instances, drawCount, planItems, metaI
       const grown = new Float32Array(Math.max(outBuf.length * 2, (outCount + extraInstances + 16) * stride));
       grown.set(outBuf.subarray(0, outCount * stride));
       outBuf = grown;
+      outU32 = new Uint32Array(outBuf.buffer, outBuf.byteOffset, outBuf.length);
     }
   };
   const pushOrig = (srcOff, mItem) => {
     ensureCap(1);
-    outBuf.set(instances.subarray(srcOff, srcOff + stride), outCount * stride);
+    const dst = outCount * stride;
+    if (inU32 !== null) {
+      for (let k = 0; k < stride; k += 1) outU32[dst + k] = inU32[srcOff + k];
+    } else {
+      outBuf.set(instances.subarray(srcOff, srcOff + stride), dst);
+    }
     outMeta.push(mItem);
     outCount += 1;
   };
@@ -201,8 +230,7 @@ function expandKernelStreamPerSideBorders(instances, drawCount, planItems, metaI
     const rowIdx = ownerOfInst[i];
     const it = rowIdx >= 0 ? itemsArr[rowIdx] : null;
     const rowInstCount = rowIdx >= 0 ? countOfRow[rowIdx] : 1;
-    const need = it && rowInstCount === 1
-      && (planItemHasNonUniformBorderWidths(it) || planItemHasNonUniformBorderColors(it));
+    const need = rowIdx >= 0 && rowInstCount === 1 && needByRow[rowIdx] === 1;
     if (!need) { pushOrig(i * stride, it); continue; }
     const o = i * stride;
     const spec = {
@@ -224,7 +252,8 @@ function expandKernelStreamPerSideBorders(instances, drawCount, planItems, metaI
       aUVRect: instances.subarray(o + 36, o + 40),
       aRadiusY: instances.subarray(o + 40, o + 44),
     };
-    for (const k of ['borderWidths', 'borderColors', 'borderWidthTop', 'borderWidthRight', 'borderWidthBottom', 'borderWidthLeft']) {
+    for (let ek = 0; ek < BORDER_SPEC_EXTRA_KEYS.length; ek += 1) {
+      const k = BORDER_SPEC_EXTRA_KEYS[ek];
       if (it[k] !== undefined) spec[k] = it[k];
     }
     spec.borderWidth = it.borderWidth !== undefined ? Number(it.borderWidth) : (Number(instances[o + 24]) || 0);
@@ -738,14 +767,9 @@ function planItemHasCanonicalizationCarrier(item) {
 }
 
 function pickItemField(item, inner, key) {
-  if (hasOwn.call(item, key)) {
-    const v = item[key];
-    if (v !== undefined) return v;
-  }
-  if (inner !== null && hasOwn.call(inner, key)) {
-    const v = inner[key];
-    if (v !== undefined) return v;
-  }
+  let v;
+  if (hasOwn.call(item, key) && (v = item[key]) !== undefined) return v;
+  if (inner !== null && hasOwn.call(inner, key) && (v = inner[key]) !== undefined) return v;
   return undefined;
 }
 
