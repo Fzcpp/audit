@@ -20,10 +20,15 @@
 // a frame may already hold.
 //
 // Change detection: an upload is skipped while the doc cache entry for a src
-// is identical in identity (same entry object, same image handle, same
-// dimensions, same version). Swapping the cached entry, replacing its image
-// handle, changing dimensions, or bumping an explicit version field forces a
-// re-upload: the old texture is released and a fresh one takes the same page.
+// resolves to the same content identity (same image handle for source
+// entries, or same pixel-data buffer for data entries, plus same dimensions,
+// sampling/transform hints and version). The wrapper object itself is not
+// part of the identity: a doc or caller that hands over a fresh decoded
+// descriptor object each frame around an unchanged image handle or buffer
+// still dedupes, so static images are uploaded once and reused. Replacing the
+// image handle, swapping in a new pixel buffer, changing dimensions, or
+// bumping an explicit version field forces a re-upload: the old texture is
+// released and a fresh one takes the same page.
 // Pixel data entries (typed-array data) are instead re-uploaded in place via
 // updateSubTexture when the manager supports it, so the page keeps its
 // identity and no texture is churned. Missing or non-positive dimensions
@@ -1019,8 +1024,12 @@ export function createImageResourceUploader(options = {}) {
 
   function fingerprintOf(rawEntry, normalized) {
     return {
-      entryRef: rawEntry,
-      imageRef: normalized.image,
+      // M565: identity is content-based, never the wrapper object itself.
+      // Pixel-data uploads carry no image handle (their bytes are the upload
+      // identity), so the source handle is compared only for source entries;
+      // a fresh wrapper object per frame around an unchanged handle/buffer
+      // must still dedupe or every frame re-uploads all static images.
+      imageRef: normalized.data !== null ? null : normalized.image,
       dataRef: normalized.rawData,
       width: normalized.width,
       height: normalized.height,
@@ -1042,8 +1051,7 @@ export function createImageResourceUploader(options = {}) {
   }
 
   function fingerprintEqual(a, b) {
-    return a.entryRef === b.entryRef
-      && Object.is(a.imageRef, b.imageRef)
+    return Object.is(a.imageRef, b.imageRef)
       && Object.is(a.dataRef, b.dataRef)
       && Object.is(a.version, b.version)
       && a.width === b.width
