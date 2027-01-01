@@ -283,10 +283,24 @@ test('M926 vertical-align baseline reaches js-layout: inline-block aligns its bo
   const box = res.nodes.get(ib);
   assert.ok(box, 'inline-block box exists');
   assert.equal(box.h, 10);
-  // The layout kernel places the line baseline at the strut ascent (14.8px for
-  // the default 16px font, as pinned by the 2em case below), so the 10px box
-  // bottom-aligned to the baseline sits at 14.8 - 10 = 4.8.
-  assert.ok(Math.abs(box.y - 4.8) < 1e-3, `explicit baseline: y = line baseline(14.8) - boxHeight(10), got ${box.y}`);
+  // M739 (f1a8cf47, inline.rs effective_entry_line_metrics): the style kernel
+  // resolves `line-height: normal` at font-size 16px to px 19.2 (= 16 * 1.2,
+  // cascade.rs), so the container strut is explicit and strut_fallback(19.2, 16)
+  // gives strut_ascent = (19.2 - 16)/2 + 0.8*16 = 14.4. measureTextRun returns
+  // height 20, so buildTextRunInput sets normalLineHeight = lineBoxHeight = 20,
+  // input.ascent = (20 - 16)/2 + 12.8 = 14.8, lineAscent = 14.8. Pre-M739 that
+  // entry lineAscent=14.8 overrode the strut (shared baseline 14.8 -> y = 4.8).
+  // M739 zeroes entry line metrics when line_box_height equals natural
+  // (|20 - 20| <= 0.01), so inline_text_item applies CSS 2.1 §10.8.1 half-leading
+  // on strut 19.2 with base_ascent = strut_ascent 14.8: half = (19.2 - 20)/2 = -0.4,
+  // text item ascent = 14.8 - 0.4 = 14.4, descent = (20 - 14.8) - 0.4 = 4.8.
+  // Shared line baseline = max(strut_ascent 14.4, item_ascent 14.4) = 14.4, and
+  // baseline alignment puts the 10px box bottom on it: y = 14.4 - 10 = 4.4.
+  const lineBaseline = (19.2 - 16) / 2 + 16 * 0.8; // 1.6 + 12.8 = 14.4
+  const boxHeight = 10;
+  const expectedBaselineY = lineBaseline - boxHeight; // 14.4 - 10 = 4.4
+  assert.ok(Math.abs(box.y - expectedBaselineY) < 1e-3,
+    `explicit baseline: y = line baseline(${lineBaseline}) - boxHeight(${boxHeight}), got ${box.y}`);
 });
 
 test('M926 vertical-align length declaration reaches js-layout as an AIRS numeric side slot (M117 review r1 P2)', () => {
@@ -303,12 +317,16 @@ test('M926 vertical-align length declaration reaches js-layout as an AIRS numeri
   const box = res.nodes.get(ib);
   assert.ok(box, 'inline-block box exists');
   assert.equal(box.h, 10);
-  // M117: numeric vertical-align now rides AIRS field 20 and the kernel
-  // resolves the CSS raise instead of mapping lengths to the baseline keyword:
-  // 2em at the default 16px font-size raises 32px from the true baseline
-  // position (y = 4.8), i.e. y = 4.8 - 32 = -27.2.
-  assert.ok(Math.abs(box.y - (-27.2)) < 1e-3,
-    `2em vertical-align applies the CSS raise, got ${box.y}`);
+  // M117: numeric vertical-align rides AIRS field 20 and the kernel resolves
+  // the CSS raise (VALIGN_RAISE: offset = shared_ascent - raise - item.ascent).
+  // M739 shared baseline = 14.4 (derived in the baseline case above) and the
+  // 10px box has item.ascent = 10, so baseline-aligned y = 14.4 - 10 = 4.4;
+  // 2em at 16px font-size raises 32px: y = 4.4 - 32 = -27.6.
+  const baselineY = ((19.2 - 16) / 2 + 16 * 0.8) - box.h; // 14.4 - 10 = 4.4
+  const raise = 2 * 16; // 2em = 32px
+  const expectedRaiseY = baselineY - raise; // 4.4 - 32 = -27.6
+  assert.ok(Math.abs(box.y - expectedRaiseY) < 1e-3,
+    `2em vertical-align applies the CSS raise: y = baseline(${baselineY}) - raise(${raise}), got ${box.y}`);
 });
 
 // ---------------------------------------------------------------------------

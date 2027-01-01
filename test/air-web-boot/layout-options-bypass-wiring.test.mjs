@@ -115,18 +115,33 @@ test('M926 boot wrapper forwards computed vertical-align and flex order into the
     decls('.ib', [['display', 'inline-block'], ['width', '30px'], ['height', '10px'], ['vertical-align', 'baseline']], 1),
   ]);
   const ib = findByClass(va.asmDoc.documentElement, 'ib');
-  assert.ok(Math.abs(va.res.nodes.get(ib).y - 4.8) < 1e-3, `vertical-align baseline from the kernel style record on the boot path, got ${va.res.nodes.get(ib).y}`);
+  // M739 (f1a8cf47, inline.rs effective_entry_line_metrics): the style kernel
+  // resolves `line-height: normal` at 16px font-size to px 19.2 (= 16 * 1.2), so
+  // container strut_fallback(19.2, 16) gives strut_ascent = (19.2 - 16)/2 + 0.8*16
+  // = 14.4. measureTextRun height 20 gives entry normalLineHeight/lineBoxHeight
+  // = 20 and lineAscent = (20 - 16)/2 + 12.8 = 14.8; pre-M739 entry lineAscent
+  // 14.8 overrode the strut (baseline 14.8 -> y = 4.8). M739 suppresses that
+  // natural-only entry metric (|20 - 20| <= 0.01), so half-leading (19.2 - 20)/2
+  // = -0.4 applies to base_ascent 14.8 -> item ascent 14.4 / descent 4.8 and
+  // shared baseline = 14.4. Baseline alignment puts the 10px box bottom on the
+  // shared baseline: y = 14.4 - 10 = 4.4.
+  const lineBaseline = (19.2 - 16) / 2 + 16 * 0.8; // 14.4
+  const boxHeight = 10;
+  const baselineY = lineBaseline - boxHeight; // 4.4
+  assert.ok(Math.abs(va.res.nodes.get(ib).y - baselineY) < 1e-3, `vertical-align baseline from the kernel style record on the boot path, got ${va.res.nodes.get(ib).y}`);
 
-  // r1 P2 / M117: a declared length forwards verbatim and now rides AIRS
-  // field 20; the kernel applies the CSS raise (2em at the default 16px
-  // font-size raises 32px from the true baseline y=4.8 -> y=-27.2) instead of
-  // mapping lengths to the baseline keyword (legacy y=10).
+  // r1 P2 / M117: a declared length forwards verbatim and rides AIRS field 20;
+  // the kernel applies VALIGN_RAISE (offset = shared_ascent - raise - item.ascent)
+  // instead of mapping lengths to the baseline keyword. With M739 shared
+  // baseline 14.4 and item.ascent = boxHeight 10, baseline-aligned y = 4.4;
+  // 2em at 16px font-size raises 32px: y = 4.4 - 32 = -27.6.
   const len = bootLayout('<html><body><div class="wrap">hi<span class="ib"></span></div></body></html>', [
     decls('.wrap', [['width', '800px']]),
     decls('.ib', [['display', 'inline-block'], ['width', '30px'], ['height', '10px'], ['vertical-align', '2em']], 1),
   ]);
   const lenIb = findByClass(len.asmDoc.documentElement, 'ib');
-  assert.ok(Math.abs(len.res.nodes.get(lenIb).y - (-27.2)) < 1e-3,
+  const raise = 2 * 16; // 2em = 32px
+  assert.ok(Math.abs(len.res.nodes.get(lenIb).y - (baselineY - raise)) < 1e-3,
     `vertical-align: 2em CSS raise forwarded on the boot path, got ${len.res.nodes.get(lenIb).y}`);
 
   const fx = bootLayout('<html><body><div class="fx"><div class="a"></div><div class="b"></div></div></body></html>', [
