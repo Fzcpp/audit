@@ -2199,7 +2199,7 @@ export function createScriptRunner(context) {
         record.state = "prepared";
         record.visitState = "new";
         record.failure = null;
-        record.failureKind = "module";
+        record.failureKind = null;
         record.ownEvaluationError = null;
         record.ownLoadError = null;
         record.namespace = null;
