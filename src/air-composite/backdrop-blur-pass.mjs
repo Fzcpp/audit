@@ -1579,6 +1579,7 @@ function computeRegionFromItem(item, context) {
     viewportHeight = 0,
     algorithm = 'kawase',
     levels = 2,
+    levelsExplicit = false,
   } = context || {};
   if (!item || typeof item !== 'object') {
     throw createBackdropBlurPassError(
@@ -1687,6 +1688,23 @@ function computeRegionFromItem(item, context) {
   // each executor branch converts blurPx to its own kernel internally.
   const blurUnits = resolveBackdropBlurUnits(blurCss, blurScale);
   const blurPx = blurUnits.blurPx;
+  const itemAlgorithm = normalizeAlgorithm(item.algorithm !== undefined ? item.algorithm : algorithm);
+  const rawItemLevels = item.levels;
+  const itemLevelsExplicit = rawItemLevels !== undefined && rawItemLevels !== null;
+  let effectiveLevels = normalizeLevels(itemLevelsExplicit ? rawItemLevels : levels);
+  let kawaseEquivalentSigma = false;
+  // Small-radius fast path: the default 2-level dual-kawase pyramid spends
+  // 4 offscreen passes (2 down + 2 up) on a sigma whose visual strength can
+  // be reproduced by a single variance-matched down/up pair. Only applied
+  // when the caller did NOT pin levels (item/call/factory), algorithm is
+  // kawase, and the blur is in the small-radius band; the planner matches
+  // the default chain's variance exactly (see buildDualKawasePasses
+  // equivalentSigma), so visual blur strength and CSS blurSigma are unchanged.
+  if (itemAlgorithm === 'kawase' && !itemLevelsExplicit && !levelsExplicit
+    && blurPx >= 6 && blurPx <= 12) {
+    effectiveLevels = 1;
+    kawaseEquivalentSigma = true;
+  }
 
   return {
     bounds: boundsCss,
@@ -1712,8 +1730,9 @@ function computeRegionFromItem(item, context) {
     cssBlurRadius: blurUnits.cssBlurRadius,
     blurIsZero: blurUnits.blurIsZero,
     opacity,
-    algorithm: normalizeAlgorithm(item.algorithm !== undefined ? item.algorithm : algorithm),
-    levels: normalizeLevels(item.levels !== undefined ? item.levels : levels),
+    algorithm: itemAlgorithm,
+    levels: effectiveLevels,
+    kawaseEquivalentSigma,
     skipped,
     reason: finalReason,
   };
@@ -1878,6 +1897,8 @@ export function createBackdropBlurPass(options = {}) {
       ? options.algorithm
       : (typeof options.blur === 'string' ? options.blur : (blurConfig ? blurConfig.algorithm : undefined)),
   );
+  const factoryLevelsExplicit = options.levels !== undefined
+    || Boolean(blurConfig && blurConfig.levels !== undefined);
   const factoryLevels = normalizeLevels(
     options.levels !== undefined ? options.levels : (blurConfig ? blurConfig.levels : undefined),
   );
@@ -2138,6 +2159,7 @@ export function createBackdropBlurPass(options = {}) {
             viewportHeight: vpInfo.height,
             algorithm: callAlgorithm,
             levels,
+            levelsExplicit: callOpts.levels !== undefined || factoryLevelsExplicit,
             maskOffset,
           }),
         });
@@ -2264,6 +2286,7 @@ export function createBackdropBlurPass(options = {}) {
           opacity: geo.opacity,
           algorithm: geo.algorithm,
           levels: geo.levels,
+          kawaseEquivalentSigma: geo.kawaseEquivalentSigma === true,
           tintColor: tintColor.slice(),
           earlyRelease: Boolean(callOpts.earlyRelease),
           viewportWidth: vpInfo.width > 0 ? vpInfo.width : (geo.region[2] || geo.boundsTarget[2] || 1),

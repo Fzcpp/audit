@@ -198,7 +198,7 @@ function computeSeparableKernel(sigma, radius) {
   return [1];
 }
 
-export function buildDualKawasePasses(blurPx, levels = 2, baseSize) {
+export function buildDualKawasePasses(blurPx, levels = 2, baseSize, options = {}) {
   const b = blurPx === undefined ? 0 : Number(blurPx);
   if (!Number.isFinite(b) || b < 0) {
     throw new RangeError(`buildDualKawasePasses: blurPx must be a non-negative finite number, got ${String(blurPx)}`);
@@ -219,6 +219,17 @@ export function buildDualKawasePasses(blurPx, levels = 2, baseSize) {
 
   const effectiveLevels = levels;
   const strength = Math.max(0.5, Math.min(8, (b / 8) || 1));
+  // Small-sigma fast path (opt-in, levels === 1): one down/up pair must carry
+  // the same convolution variance as the default 2-level pyramid so the CSS
+  // sigma contract (visual blur strength) is unchanged while two offscreen
+  // passes disappear. Device-px variance of the default chain:
+  //   copy 0.25 + down1 2 + down2 8*(1+0.5s)^2 + up1 85.3333*(1+0.5s)^2 + up2 21.3333
+  // A 1-level pair with both offsets at t-0.5 has variance
+  //   0.25 + 2*t^2 + 21.3333*t^2 = 0.25 + 23.3333*t^2,
+  // so t = sqrt(1 + 4*(1+0.5s)^2) matches the 2-level variance exactly.
+  const matchedOffset = effectiveLevels === 1 && options && options.equivalentSigma === true
+    ? Math.max(0.5, Math.sqrt(1 + 4 * (1 + 0.5 * strength) ** 2) - 0.5)
+    : null;
 
   for (let i = 1; i <= effectiveLevels; i += 1) {
     const scale = 1 / 2 ** i;
@@ -230,7 +241,7 @@ export function buildDualKawasePasses(blurPx, levels = 2, baseSize) {
       level: i,
       scale,
       divisor: 2 ** i,
-      offset: 0.5 + (i - 1) * 0.5 * strength,
+      offset: matchedOffset !== null ? matchedOffset : 0.5 + (i - 1) * 0.5 * strength,
       blurPx: b,
     };
     if (bw !== undefined) p.width = Math.max(1, Math.ceil(bw * scale));
@@ -250,7 +261,7 @@ export function buildDualKawasePasses(blurPx, levels = 2, baseSize) {
       targetLevel: i,
       scale,
       divisor: i === 0 ? 1 : 2 ** i,
-      offset: 0.5 + i * 0.5 * strength,
+      offset: matchedOffset !== null ? matchedOffset : 0.5 + i * 0.5 * strength,
       blurPx: b,
     };
     if (bw !== undefined) p.width = Math.max(1, Math.ceil(bw * scale));
@@ -979,6 +990,7 @@ export function backdropFilterPassPlan({
   viewportHeight,
   levels = 2,
   algorithm = 'kawase',
+  kawaseEquivalentSigma = false,
 } = {}) {
   if (!rect) throw new TypeError('backdropFilterPassPlan: rect is required');
   const [rx, ry, rw, rh] = normalizeRect(rect, 'rect');
@@ -1089,7 +1101,12 @@ export function backdropFilterPassPlan({
       offset: 0,
     });
     if (algo === 'kawase') {
-      const chain = buildDualKawasePasses(b, levels, { width: halfW, height: halfH });
+      const chain = buildDualKawasePasses(
+        b,
+        levels,
+        { width: halfW, height: halfH },
+        { equivalentSigma: kawaseEquivalentSigma === true },
+      );
       for (const p of chain) {
         passes.push({
           index: passes.length,
@@ -2436,6 +2453,7 @@ export function runBackdropPass(options = {}) {
     viewportHeight,
     levels,
     algorithm,
+    kawaseEquivalentSigma: options.kawaseEquivalentSigma === true,
   });
   plan.needsCopy = !sourceTexture;
   const [wx, wy, ww, wh] = plan.windowRect;
