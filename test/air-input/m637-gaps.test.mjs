@@ -1,7 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { collectTabOrder, createAirInputBridge as createAirInputBridgeCore, createHitCoreAdapter, isActivatableElement, isFocusableElement, nextTabTarget, normalizeWheelDeltas } from '../../src/air-input/index.mjs';
+import {
+  collectTabOrder,
+  isActivatableElement,
+  isFocusableElement,
+  nextTabTarget,
+} from '../../src/air-input/focus.mjs';
+import { createAirInputBridge as createAirInputBridgeCore } from '../../src/air-input/bridge.mjs';
+import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
+import { normalizeWheelDeltas } from '../../src/air-input/geometry.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { ev, makeHarness, rect } from './helpers.mjs';

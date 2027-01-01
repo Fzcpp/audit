@@ -3,21 +3,25 @@ import assert from 'node:assert/strict';
 
 import {
   clientToDocumentPoint,
-  createHitCoreAdapter,
   documentToClientPoint,
+  normalizeClientPoint,
+  normalizeScrollOffsets,
+  rectContainsPoint,
+} from '../../src/air-input/geometry.mjs';
+import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
+import {
+  getHitRect,
+  normalizeTransformMatrix,
+  readStyleTransform,
   documentToLocalPoint,
   inverseTransform,
   inverseTransformPoint,
   localToDocumentPoint,
   localToScreenPoint,
-  normalizeClientPoint,
-  normalizeScrollOffsets,
   offsetPointOf,
-  rectContainsPoint,
   screenToLocalPoint,
   transformPoint,
-} from '../../src/air-input/index.mjs';
-import { getHitRect, normalizeTransformMatrix, readStyleTransform } from '../../src/air-input/transform.mjs';
+} from '../../src/air-input/transform.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { resolveTransformPercentMatrix } from '../../src/air-style/transform-percent.mjs';
 import {

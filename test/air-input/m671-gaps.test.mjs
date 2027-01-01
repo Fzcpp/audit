@@ -9,11 +9,11 @@ import assert from 'node:assert/strict';
 import {
   collectRadioGroupMembers,
   collectTabOrder,
-  createAirInputBridge as createAirInputBridgeCore,
   isActivatableElement,
   isDisabledForInteraction,
   isLabelableElement,
-} from '../../src/air-input/index.mjs';
+} from '../../src/air-input/focus.mjs';
+import { createAirInputBridge as createAirInputBridgeCore } from '../../src/air-input/bridge.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import { getHitCore } from './helpers.mjs';

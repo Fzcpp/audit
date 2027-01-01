@@ -8,13 +8,13 @@ import assert from 'node:assert/strict';
 
 import {
   collectTabOrder,
-  createAirInputBridge as createAirInputBridgeCore,
   isActivatableElement,
   isFocusableElement,
   isNaturallyFocusable,
   nextTabTarget,
   tabIndexOf,
-} from '../../src/air-input/index.mjs';
+} from '../../src/air-input/focus.mjs';
+import { createAirInputBridge as createAirInputBridgeCore } from '../../src/air-input/bridge.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { getHitCore } from './helpers.mjs';
 

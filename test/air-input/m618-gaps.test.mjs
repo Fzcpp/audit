@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { BRIDGE_INPUT_TYPES, createAirInputBridge as createAirInputBridgeCore, createHitCoreAdapter, readStyleTransform } from '../../src/air-input/index.mjs';
+import {
+  BRIDGE_INPUT_TYPES,
+  createAirInputBridge as createAirInputBridgeCore,
+} from '../../src/air-input/bridge.mjs';
+import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
+import { readStyleTransform } from '../../src/air-input/transform.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { ev, makeHarness, rect } from './helpers.mjs';
 import { getHitCore } from './helpers.mjs';

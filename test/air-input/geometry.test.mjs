@@ -10,7 +10,7 @@ import {
   normalizeRect,
   normalizeViewport,
   rectContainsPoint,
-} from '../../src/air-input/index.mjs';
+} from '../../src/air-input/geometry.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 
 test('finiteNumber accepts only finite numbers', () => {

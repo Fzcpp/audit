@@ -20,7 +20,7 @@ import assert from 'node:assert/strict';
 
 import { createVirtualDocument, DIRTY } from '../../src/air-vnode/index.mjs';
 import { matches as styleMatches } from '../../src/air-style/selector.mjs';
-import { createAirInputBridge } from '../../src/air-input/index.mjs';
+import { createAirInputBridge } from '../../src/air-input/bridge.mjs';
 
 function batchOf(doc) {
   return doc.flushDirtyBatch({ notify: false });
