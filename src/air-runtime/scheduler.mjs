@@ -29,9 +29,10 @@
  * throws rolls the pending claim back instead of wedging the scheduler.
  */
 const EMPTY_STATS = Object.freeze({ scheduled: 0, coalesced: 0, framesExecuted: 0, lastReason: null });
+const EMPTY_OPTIONS = Object.freeze({});
 
-export function createFrameScheduler(options = {}) {
-  const opts = options && typeof options === 'object' ? options : {};
+export function createFrameScheduler(options = EMPTY_OPTIONS) {
+  const opts = options !== null && typeof options === 'object' ? options : EMPTY_OPTIONS;
   const requestFrame = typeof opts.requestFrame === 'function' ? opts.requestFrame : null;
   const cancelFrame = typeof opts.cancelFrame === 'function' ? opts.cancelFrame : null;
   const onFrame = opts.onFrame;
@@ -49,14 +50,11 @@ export function createFrameScheduler(options = {}) {
   let generation = 0;
   let lastDeliveredTs = null;
 
-  function normalizeReason(reason) {
-    return reason === undefined || reason === null ? null : String(reason);
-  }
-
   function resolveTimestamp(timestamp) {
-    let ts = typeof timestamp === 'number' && Number.isFinite(timestamp)
-      ? timestamp
-      : (now ? now() : timestamp);
+    let ts = timestamp;
+    if (typeof ts !== 'number' || !Number.isFinite(ts)) {
+      if (now) ts = now();
+    }
     // Monotonic non-decreasing delivery (DOMHighResTimeStamp): a backwards
     // host/virtual clock reading is held at the last delivered value; the
     // true wall gap is never otherwise altered (games clamp dt themselves).
@@ -67,8 +65,8 @@ export function createFrameScheduler(options = {}) {
     return ts;
   }
 
-  function tickFrame(timestamp, gen) {
-    if (!pending || gen !== generation) return false;
+  function tick(timestamp) {
+    if (!pending) return false;
     pending = false;
     frameHandle = null;
     framesExecuted += 1;
@@ -76,12 +74,10 @@ export function createFrameScheduler(options = {}) {
     return true;
   }
 
-  function tick(timestamp) {
-    return tickFrame(timestamp, generation);
-  }
-
   function markDirty(reason) {
-    const normalized = normalizeReason(reason);
+    const normalized = reason === undefined || reason === null
+      ? null
+      : typeof reason === 'string' ? reason : String(reason);
     if (pending) {
       coalesced += 1;
       if (normalized !== null) lastReason = normalized;
@@ -94,7 +90,14 @@ export function createFrameScheduler(options = {}) {
     if (requestFrame) {
       let handle;
       try {
-        handle = requestFrame((timestamp) => tickFrame(timestamp, gen));
+        handle = requestFrame((timestamp) => {
+          if (!pending || gen !== generation) return false;
+          pending = false;
+          frameHandle = null;
+          framesExecuted += 1;
+          onFrame(resolveTimestamp(timestamp));
+          return true;
+        });
       } catch (err) {
         // Registration failed: roll the claim back (unless the host somehow
         // already consumed the frame synchronously before throwing) so the
