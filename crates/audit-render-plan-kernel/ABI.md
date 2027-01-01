@@ -10,11 +10,12 @@ output table — from StyleRecord v2 paint rows plus gradient and transform
 side-table row inputs, and produces output byte-identical to the current JS
 reference on the covered feature set.
 
-No runtime wiring: `src/air-runtime/render-plan-*.mjs` (the former monolithic
-`render-plan.mjs` is split into `render-plan-base/style/pseudo/pack/core/view`
-modules), `src/air-render/batch.mjs` and the renderer are untouched. The
-crate is consumed only by its own Node parity/ABI tests under
-`test/air-render-plan-kernel/`.
+No runtime wiring: the legacy monolithic JS render-plan planner
+(`src/air-runtime/render-plan.mjs`) was retired from `src/` in M482
+(kernel-only render-plan core, fail-closed); the remaining
+`src/air-runtime/render-plan-*.mjs` helpers, `src/air-render/batch.mjs` and
+the renderer are untouched. The crate is consumed only by its own Node
+parity/ABI tests under `test/air-render-plan-kernel/`.
 
 > Artifact note: the standalone `crates/audit-render-plan-kernel/dist/`
 > directory is retired and not committed in the repo; every
@@ -114,31 +115,35 @@ stop append) and exposes `air_render_item_instance_range_count` / `_ptr` /
 
 ## Reference JS parity targets
 
-All parity checks compare against the live JS implementation:
+All parity checks compare against the JS reference oracle. The legacy
+monolithic JS render-plan planner (`src/air-runtime/render-plan.mjs`) was
+retired from `src/` in M482 (commit `c30b51f3`, kernel-only render-plan core,
+fail-closed) and does not exist in the repo. Its historical reference
+functions now live solely as test oracle helpers in
+`test/air-render-plan-kernel/helpers.mjs` (`visit`, `visitTextNode`,
+`paintBoxSurface` — combined background+border path and the legacy single
+`GRAD_REF` gradient path — `emitItem`, `classifyChildren`, `contentClipRect`,
+`rectIntersectsClip`, `toScreenRect`, `normalizeGradient`,
+`resolveGradientStopOffsets`, `radialGeometryOf` with `parseRadialPosition`,
+`createGradientTableBuilder` (`addStops` / `build`), `elementLocalTransform`,
+`layoutBoxResolvedTransform`, `isPureTranslation`, `emitPseudoContent`, plus
+the `buildReference(scene)` entry point that drives them).
 
-- `src/air-runtime/render-plan-*.mjs` (the former monolithic
-  `src/air-runtime/render-plan.mjs` was split into `render-plan-base.mjs`,
-  `render-plan-style.mjs`, `render-plan-pseudo.mjs`, `render-plan-pack.mjs`,
-  `render-plan-core.mjs` and `render-plan-view.mjs`)
-  - `visit`, `visitTextNode`, `paintBoxSurface` (combined background+border
-    path and the legacy single `GRAD_REF` gradient path), `emitItem`
-  - `classifyChildren`, `contentClipRect`, `resolveBoxRadii`,
-    `rectIntersectsClip`, `toScreenRect`
-  - `normalizeGradient`, `resolveGradientStopOffsets`, `radialGeometryOf`
-    with `parseRadialPosition`, and `createGradientTableBuilder` (`addStops` /
-    `build`)
-  - `renderPlanItemToInstanceFields`, `packRenderPlan`
-    (`src/air-runtime/render-plan-pack.mjs`)
-  - Element transforms: `normalizeMatrix` (`src/air-runtime/render-plan-base.mjs`),
-    `resolveStyleTransformSide`, `elementLocalTransform`,
-    `layoutBoxResolvedTransform`, `isPureTranslation`,
-    `resolveTransformPercentMatrix` + `cleanMatrix`
-    (`src/air-style/transform-percent.mjs`; the legacy JS module
-    `src/air-style/resolver.mjs` was retired and removed — the Rust kernel
-    `air_style_resolve` / `src/air-style/value-core-adapter.mjs` is
-    canonical), `normalizeTransformOriginRecord`, `resolveOriginAxisPx`,
-    `resolveTransformOriginPx`, and the `aMatLoc1` / `aMatLoc2` packing slots
-    (`renderPlanItemToInstanceFields`).
+Live `src/` modules the parity oracle calls:
+
+- `src/air-runtime/render-plan-style.mjs`: `resolveBoxRadii`,
+  `normalizeTransformOriginRecord`
+- `src/air-runtime/render-plan-pack.mjs`: `renderPlanItemToInstanceFields`,
+  `packRenderPlan`, `resolveOriginAxisPx`, `resolveTransformOriginPx`
+- `src/air-runtime/render-plan-base.mjs`: `normalizeMatrix`,
+  `resolveStyleTransformSide`
+- `src/air-style/transform-percent.mjs`: `resolveTransformPercentMatrix` +
+  `cleanMatrix` (the legacy JS module `src/air-style/resolver.mjs` was retired
+  and removed — the Rust kernel `air_style_resolve` /
+  `src/air-style/value-core-adapter.mjs` is canonical)
+- `src/air-runtime/render-plan-pseudo.mjs`: pseudo-element descriptor helpers
+  (`normalizePseudoElementName`, `normalizePseudoDescriptor`,
+  `preparePseudoElements`); `emitPseudoContent` itself lives in the test oracle
 - `src/air-contracts/instance-layout.mjs`: `INSTANCE_ATTRIBS` (44 floats /
   176 B), `writeInstance`, `RENDER_KIND`
 - `src/air-render/batch.mjs`: `computeBatchesInto`, `groupInstances` (default
@@ -147,8 +152,17 @@ All parity checks compare against the live JS implementation:
   are 1-based row ids, 0 = none) and `STYLE_V2_PAINT_WORD`
   (`src/air-contracts/style-side-tables-core.mjs`; the legacy JS module
   `src/air-style/style-record-v2-emit.mjs` was retired and removed)
+- Element transforms: `normalizeMatrix` + `resolveStyleTransformSide`
+  (`src/air-runtime/render-plan-base.mjs`), `resolveTransformPercentMatrix` +
+  `cleanMatrix` (`src/air-style/transform-percent.mjs`),
+  `normalizeTransformOriginRecord` (`src/air-runtime/render-plan-style.mjs`),
+  `resolveOriginAxisPx` + `resolveTransformOriginPx`
+  (`src/air-runtime/render-plan-pack.mjs`), and the `aMatLoc1` / `aMatLoc2`
+  packing slots (`renderPlanItemToInstanceFields`).
 
-The parity tests (`test/air-render-plan-kernel/parity.test.mjs`) assert:
+The kernel parity tests (`test/air-render-plan-kernel/fuzz.test.mjs` and the
+`abi*.test.mjs` suites, all driven through `test/air-render-plan-kernel/helpers.mjs`)
+assert:
 item rows deep-equal to a projection of JS `plan.items` (all numbers f32-rounded
 as the item row stores f32), the item matrix / origin table deep-equal to
 `[...aMatLoc1, ...aMatLoc2]` of `renderPlanItemToInstanceFields(item)` (f32),
