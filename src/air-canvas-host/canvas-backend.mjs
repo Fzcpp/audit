@@ -523,7 +523,8 @@ const DRAW_PREFLIGHT_COLOR_PROPS = ['fillStyle', 'strokeStyle', 'shadowColor'];
 function preflightDrawColors(ctx) {
   if (!ctx || (typeof ctx !== 'object' && typeof ctx !== 'function')) return;
   const adapter = requireKernelColorAdapter('preflightDrawColors');
-  for (const prop of DRAW_PREFLIGHT_COLOR_PROPS) {
+  for (let i = 0; i < DRAW_PREFLIGHT_COLOR_PROPS.length; i += 1) {
+    const prop = DRAW_PREFLIGHT_COLOR_PROPS[i];
     let value;
     try {
       value = ctx[prop];
@@ -1696,12 +1697,21 @@ function matrixToDOMMatrixLike(m) {
   };
 }
 
+let lastFontSizeString = null;
+let lastFontSizePx = 10;
+
 function parseFontSizePx(font) {
   if (typeof font !== 'string') return 10;
+  if (font === lastFontSizeString) return lastFontSizePx;
   const m = /(\d+(?:\.\d+)?)px/.exec(font);
-  if (!m) return 10;
-  const n = Number(m[1]);
-  return Number.isFinite(n) && n > 0 ? n : 10;
+  let px = 10;
+  if (m) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n) && n > 0) px = n;
+  }
+  lastFontSizeString = font;
+  lastFontSizePx = px;
+  return px;
 }
 
 // WebIDL sequence<unrestricted double> conversion for setLineDash:
@@ -2816,8 +2826,8 @@ export function createCanvasBackend(options = {}) {
       const byRaw = records.get(raw);
       if (byRaw) return byRaw;
     }
-    for (const field of WRAPPER_FIELDS) {
-      const inner = input[field];
+    for (let i = 0; i < WRAPPER_FIELDS.length; i += 1) {
+      const inner = input[WRAPPER_FIELDS[i]];
       if (!isObjectLike(inner) || inner === input) continue;
       const byInner = records.get(inner);
       if (byInner) return byInner;
@@ -2875,8 +2885,8 @@ export function createCanvasBackend(options = {}) {
 
   function isWrapperShaped(input) {
     if (isObjectLike(input.__raw)) return true;
-    for (const field of WRAPPER_FIELDS) {
-      if (isObjectLike(input[field])) return true;
+    for (let i = 0; i < WRAPPER_FIELDS.length; i += 1) {
+      if (isObjectLike(input[WRAPPER_FIELDS[i]])) return true;
     }
     return false;
   }
@@ -2888,8 +2898,8 @@ export function createCanvasBackend(options = {}) {
   // guard. Returns null when nothing resolves (mutual-cycle abort included).
   function canonicalizeContextObject(input, seen) {
     let firstUnwrapped = null;
-    for (const field of WRAPPER_FIELDS) {
-      const inner = input[field];
+    for (let i = 0; i < WRAPPER_FIELDS.length; i += 1) {
+      const inner = input[WRAPPER_FIELDS[i]];
       if (!isObjectLike(inner) || inner === input || seen.has(inner)) continue;
       const resolved = canonicalizeContextElement(inner, seen);
       if (!isObjectLike(resolved) || resolved === input) continue;
