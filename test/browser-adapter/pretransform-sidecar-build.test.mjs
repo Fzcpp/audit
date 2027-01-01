@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -57,13 +58,13 @@ function countScriptTags(html) {
   return (String(html).match(/<script\b/gi) || []).length;
 }
 
-function readSidecar(outRoot) {
-  const fileAbs = path.join(outRoot, ENGINE_DIR_NAME, 'prescripts.json');
+function readSidecar(outRoot, gameId) {
+  const fileAbs = path.join(outRoot, ENGINE_DIR_NAME, 'prescripts', `${gameId}.json`);
   const raw = fs.readFileSync(fileAbs, 'utf8');
   return { fileAbs, raw, doc: JSON.parse(raw) };
 }
 
-test('buildGameAdapter emits __engine/prescripts.json for external type=module closure without touching HTML scripts', (t) => {
+test('buildGameAdapter emits __engine/prescripts/<gameId>.json for external type=module closure without touching HTML scripts', (t) => {
   const { id, entry, gamesRoot, siteDir, engineRoot, outRoot } = makeTempEnv(t);
   const html = [
     '<!doctype html>',
@@ -96,10 +97,12 @@ test('buildGameAdapter emits __engine/prescripts.json for external type=module c
   assert.equal(copiedGameHtml, beforeSiteHtml, 'game HTML copy byte-identical');
   assert.equal(countScriptTags(copiedGameHtml), countScriptTags(html));
 
-  const { raw, doc } = readSidecar(outRoot);
+  const { raw, doc } = readSidecar(outRoot, id);
   assert.equal(doc.version, 1);
+  assert.equal(doc.gameId, id);
   assert.ok(Array.isArray(doc.entries));
   assert.equal(raw.includes(gamesRoot.replace(/\\/g, '/')), false, 'sidecar contains no temp filesystem paths');
+  assert.equal(fs.existsSync(path.join(outRoot, ENGINE_DIR_NAME, 'prescripts.json')), false, 'legacy monolithic sidecar is not written');
 
   const entryUrls = doc.entries.map((e) => e.url);
   const mainUrl = `http://audit.local/${id}/game/src/main.js?v=3`;
@@ -108,29 +111,30 @@ test('buildGameAdapter emits __engine/prescripts.json for external type=module c
   assert.ok(entryUrls.includes(depUrl), 'relative static import closure pretransformed');
 
   for (const e of doc.entries) {
-    assert.equal(typeof e.allowDynamicImport, 'boolean');
+    assert.equal(e.allowDynamicImport, true, 'only allowDynamicImport=true entries are written');
     assert.equal(typeof e.sourceHash, 'number');
     assert.equal(typeof e.sourceLength, 'number');
+    assert.equal(typeof e.rel, 'string');
     assert.ok(e.sourceLength >= 0 && e.byteLength >= e.sourceLength);
     const u = new URL(e.url);
     assert.equal(u.origin, 'http://audit.local');
     const rel = decodeURIComponent(u.pathname).replace(`/${id}/game/`, '');
+    assert.equal(e.rel, rel);
     const source = fs.readFileSync(path.join(result.outAbs, 'game', ...rel.split('/')), 'utf8');
     assert.equal(e.sourceLength, source.length);
     assert.equal(e.byteLength, Buffer.byteLength(source, 'utf8'));
     const expected = transformModuleSource(source, {
       url: e.url,
       resolveSpecifier: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
-      allowDynamicImport: e.allowDynamicImport,
+      allowDynamicImport: true,
     });
-    assert.deepEqual(e.parsed, expected, `parsed deep-equals transformModuleSource for ${e.url} (${e.allowDynamicImport})`);
+    assert.deepEqual(e.parsed, expected, `parsed deep-equals transformModuleSource for ${e.url}`);
   }
 
   assert.equal(entryUrls.some((u) => u.includes('broken.js')), false, 'syntax-error script skipped from sidecar');
   assert.equal(entryUrls.some((u) => u.includes('bare.js')), false, 'unresolvable bare-import script skipped from sidecar');
   assert.equal(entryUrls.some((u) => u.endsWith('style.css')), false, 'non-module assets excluded');
-
-  assert.equal(ENGINE_ASSET_FILES.some((a) => a.dest === 'prescripts.json'), false, 'prescripts.json is not in ENGINE_ASSET_FILES');
+  assert.equal(ENGINE_ASSET_FILES.some((a) => a.dest === 'prescripts.json' || a.dest.startsWith('prescripts')), false, 'prescripts files are not in ENGINE_ASSET_FILES');
 });
 
 test('prescripts.json output is deterministic and safe when game has zero module scripts', (t) => {
@@ -138,17 +142,108 @@ test('prescripts.json output is deterministic and safe when game has zero module
   writeText(path.join(env.siteDir, 'index.html'), '<!doctype html><html><body><script src="./classic.js"></script></body></html>\n');
   writeText(path.join(env.siteDir, 'classic.js'), 'globalThis.__classicOnly = 1;\n');
   buildGameAdapter({ gameId: env.id, gamesRoot: env.gamesRoot, engineRoot: env.engineRoot, outRoot: env.outRoot });
-  const first = readSidecar(env.outRoot);
+  const first = readSidecar(env.outRoot, env.id);
   assert.equal(first.doc.version, 1);
   assert.deepEqual(first.doc.entries, []);
 
   const outRoot2 = path.join(env.tmp, 'out-site-2', 'audit');
+  fs.mkdirSync(path.join(outRoot2, ENGINE_DIR_NAME, 'prescripts'), { recursive: true });
+  fs.writeFileSync(path.join(outRoot2, ENGINE_DIR_NAME, 'prescripts', 'stale.json'), '{"stale":true}\n', 'utf8');
   buildGameAdapter({ gameId: env.id, gamesRoot: env.gamesRoot, engineRoot: env.engineRoot, outRoot: outRoot2 });
-  const second = readSidecar(outRoot2);
-  assert.equal(first.raw, second.raw, 'prescripts.json is deterministic across output roots');
+  const second = readSidecar(outRoot2, env.id);
+  assert.equal(first.raw, second.raw, 'prescripts/<gameId>.json is deterministic across output roots');
+  assert.equal(fs.existsSync(path.join(outRoot2, ENGINE_DIR_NAME, 'stale.json')), false, 'copyEngineAssets still clears stale engine files');
 });
 
-test('CLI build writes __engine/prescripts.json and runtime consumes the real built sidecar', async (t) => {
+test('multi-game builds share one outRoot without clearing each other and runtime hits each game sidecar over real HTTP', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm847-multigame-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const gamesRoot = path.join(tmp, 'games');
+  const engineRoot = makeEngineFixture(tmp);
+  const outRoot = path.join(tmp, 'site', 'audit');
+
+  const games = {
+    gameA: {
+      entry: 'index.html',
+      source: 'import { n } from "./shared.js";\nglobalThis.__aValue = n + 1;\n',
+      shared: 'export const n = 10;\n',
+    },
+    gameB: {
+      entry: 'index.html',
+      source: 'import { n } from "./shared.js";\nglobalThis.__bValue = n + 2;\n',
+      shared: 'export const n = 20;\n',
+    },
+  };
+  for (const [id, g] of Object.entries(games)) {
+    const siteDir = path.join(gamesRoot, id, 'site');
+    writeText(path.join(gamesRoot, id, 'lowpoly.json'), JSON.stringify({ id, title: id, entry: g.entry }));
+    writeText(path.join(siteDir, g.entry), '<!doctype html><html><body><script type="module" src="game.js"></script></body></html>\n');
+    writeText(path.join(siteDir, 'game.js'), g.source);
+    writeText(path.join(siteDir, 'shared.js'), g.shared);
+  }
+
+  buildGameAdapter({ gameId: 'gameA', gamesRoot, engineRoot, outRoot });
+  buildGameAdapter({ gameId: 'gameB', gamesRoot, engineRoot, outRoot });
+
+  const sidecarA = readSidecar(outRoot, 'gameA');
+  const sidecarB = readSidecar(outRoot, 'gameB');
+  assert.equal(sidecarA.doc.gameId, 'gameA');
+  assert.equal(sidecarB.doc.gameId, 'gameB');
+  assert.ok(sidecarA.doc.entries.some((e) => e.url.includes('/gameA/game/game.js')), 'gameA entries preserved after gameB build');
+  assert.ok(sidecarB.doc.entries.some((e) => e.url.includes('/gameB/game/game.js')), 'gameB entries present');
+
+  const server = http.createServer((req, res) => {
+    const rel = decodeURIComponent(String(req.url).split('?')[0]);
+    const abs = path.join(outRoot, ...rel.replace(/^\/+/, '').split('/'));
+    if (!abs.startsWith(outRoot) || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      res.writeHead(404);
+      res.end('not found');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(fs.readFileSync(abs));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); }));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+
+  const hits = [];
+  for (const [id, g, expectedKey, expectedValue] of [
+    ['gameA', games.gameA, '__aValue', 11],
+    ['gameB', games.gameB, '__bValue', 22],
+  ]) {
+    const base = `${origin}/${id}/game/`;
+    const doc = buildDocumentFromHtml(fs.readFileSync(path.join(outRoot, id, 'game', 'index.html'), 'utf8'));
+    const host = createAirWebHost({
+      doc,
+      viewport: { width: 800, height: 300, dpr: 1 },
+      baseUrl: base,
+      fetch: (url) => {
+        hits.push(String(url));
+        return globalThis.fetch(url);
+      },
+    });
+    const context = vm.createContext(host.window);
+    const summary = await host.runScripts({
+      evaluator: (code) => vm.runInContext(code, context),
+      loadBytes: (url) => {
+        if (url === `${base}game.js`) return g.source;
+        if (url === `${base}shared.js`) return g.shared;
+        throw new Error(`unexpected load ${url}`);
+      },
+    });
+    assert.equal(summary.failed, 0, `${id}: ${JSON.stringify(summary.errors)}`);
+    assert.equal(host.window[expectedKey], expectedValue, `${id} executed its own module graph`);
+    host.dispose();
+  }
+  const sidecarFetches = hits.filter((h) => h.includes('__engine/prescripts/'));
+  assert.deepEqual(sidecarFetches, [
+    `${origin}/__engine/prescripts/gameA.json`,
+    `${origin}/__engine/prescripts/gameB.json`,
+  ], 'each game fetches its own sidecar file over real HTTP');
+});
+
+test('CLI build writes __engine/prescripts/<gameId>.json and runtime consumes the real built sidecar', async (t) => {
   const env = makeTempEnv(t, { id: 'metro-fixture', entry: 'index.html' });
   const gameJs = [
     'import { bump } from "./lib/counter.js";',
@@ -170,26 +265,20 @@ test('CLI build writes __engine/prescripts.json and runtime consumes the real bu
     '--out-root', outRoot,
   ], { encoding: 'utf8' });
   assert.equal(proc.status, 0, `CLI failed: ${proc.stderr}\n${proc.stdout}`);
-  const line = proc.stdout.trim().split(/\r?\n/).filter(Boolean).pop();
-  const jsonLine = JSON.parse(line);
+  const jsonLine = JSON.parse(proc.stdout.trim().split(/\r?\n/).filter(Boolean).pop());
   assert.equal(jsonLine.ok, true);
 
-  const { doc } = readSidecar(outRoot);
-  const gameUrls = doc.entries.filter((e) => e.url.endsWith('/game/game.js?v=25')).map((e) => e.allowDynamicImport).sort();
-  assert.deepEqual(gameUrls, [false, true]);
+  const { doc } = readSidecar(outRoot, env.id);
+  assert.ok(doc.entries.some((e) => e.url.endsWith('/game/game.js?v=25')));
   assert.ok(doc.entries.some((e) => e.url.endsWith('/game/lib/counter.js')));
+  assert.ok(doc.entries.every((e) => e.allowDynamicImport === true), 'single allowDynamicImport=true entry per module');
 
-  // Simulate serving the built site under a deployment prefix (like GitHub Pages /lowpoly-game/audit/).
   const deployOrigin = 'https://pages.example.com';
   const deployBaseUrl = `${deployOrigin}/lowpoly-game/audit/${env.id}/game/`;
   const sidecarFetchUrls = [];
   const sidecarFetch = async (url) => {
     sidecarFetchUrls.push(url);
-    return {
-      ok: true,
-      status: 200,
-      json: async () => doc,
-    };
+    return { ok: true, status: 200, json: async () => doc };
   };
 
   const runtimeGameUrl = `${deployBaseUrl}game.js?v=25`;
@@ -213,8 +302,7 @@ test('CLI build writes __engine/prescripts.json and runtime consumes the real bu
   assert.equal(summary.failed, 0, JSON.stringify(summary.errors));
   assert.equal(summary.executed, 1);
   assert.equal(host.window.__metroBootCount, 22);
-  assert.equal(sidecarFetchUrls.length, 1);
-  assert.equal(sidecarFetchUrls[0], `${deployOrigin}/lowpoly-game/audit/__engine/prescripts.json`);
+  assert.deepEqual(sidecarFetchUrls, [`${deployOrigin}/lowpoly-game/audit/__engine/prescripts/${env.id}.json`]);
   assert.deepEqual(summary.entries[0].dependencies, [runtimeCounterUrl]);
   host.dispose();
 
