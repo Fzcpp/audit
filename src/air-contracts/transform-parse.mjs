@@ -727,6 +727,44 @@ function buildFunctionMatrix(fn, args, ctx) {
   return null;
 }
 
+const TRANSFORM_PARSE_CACHE_LIMIT = 256;
+const transformParseCache = new Map();
+
+function transformParseCacheKey(text, resolved, collectFunctions) {
+  return `${collectFunctions ? 1 : 0}:${text.length}:${text}:${resolved.fontSize},${resolved.rootFontSize},${resolved.viewportWidth},${resolved.viewportHeight},${resolved.percentBaseWidth},${resolved.percentBaseHeight}`;
+}
+
+function freezeTransformRecord(rec) {
+  if (rec.functions) {
+    for (let i = 0; i < rec.functions.length; i += 1) {
+      const fn = rec.functions[i];
+      fn.args = Object.freeze(fn.args);
+      fn.matrix = Object.freeze(fn.matrix);
+      Object.freeze(fn);
+    }
+    rec.functions = Object.freeze(rec.functions);
+  }
+  rec.matrix = Object.freeze(rec.matrix);
+  rec.pctW = Object.freeze(rec.pctW);
+  rec.pctH = Object.freeze(rec.pctH);
+  return Object.freeze(rec);
+}
+
+function parseTransformRecordMemo(text, resolvedOptions, collectFunctions) {
+  if (typeof text !== 'string') return parseTransformRecord(text, resolvedOptions, collectFunctions);
+  const key = transformParseCacheKey(text, resolvedOptions, collectFunctions);
+  const cached = transformParseCache.get(key);
+  if (cached !== undefined) return cached;
+  const rec = parseTransformRecord(text, resolvedOptions, collectFunctions);
+  if (!rec) return null;
+  if (transformParseCache.size >= TRANSFORM_PARSE_CACHE_LIMIT) {
+    transformParseCache.delete(transformParseCache.keys().next().value);
+  }
+  const frozen = freezeTransformRecord(rec);
+  transformParseCache.set(key, frozen);
+  return frozen;
+}
+
 function parseTransformRecord(text, resolvedOptions, collectFunctions) {
   if (typeof text !== 'string') return null;
   const s = text.trim();
@@ -790,7 +828,7 @@ function foldPercentTranslation(matrix, pctW, pctH, boxWidth, boxHeight) {
 }
 
 function computeMatrixForResolvedOptions(text, resolvedOptions) {
-  const rec = parseTransformRecord(text, resolvedOptions, false);
+  const rec = parseTransformRecordMemo(text, resolvedOptions, false);
   if (!rec) return null;
   if (!rec.hasPercent) return rec.matrix.slice();
   return foldPercentTranslation(
@@ -816,7 +854,7 @@ function computeMatrixForResolvedOptions(text, resolvedOptions) {
 export function parseCssTransformList(text, options = {}) {
   try {
     const resolved = resolveParseOptions(options);
-    const rec = parseTransformRecord(text, resolved, true);
+    const rec = parseTransformRecordMemo(text, resolved, true);
     if (!rec) return null;
     return {
       functions: rec.functions.map((fn) => ({ name: fn.name, args: fn.args.slice(), matrix: fn.matrix.slice() })),
