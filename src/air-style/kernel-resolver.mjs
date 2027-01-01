@@ -1888,6 +1888,14 @@ function buildFacade(options, binding) {
     lastRoot: null,
     snapshot: null,
     prevElementRows: null,
+    outputReuseCache: {
+      records: null,
+      codes: null,
+      nodeErrorByIndex: null,
+      nodeCount: -1,
+      wordScratch: null,
+    },
+    sessionBytesCache: { sgp1: null, scx1: null, scr1: null, sct1: null },
     lastContextKey: null,
     generation: 1,
     viewportWidth: 0,
@@ -1981,10 +1989,84 @@ function buildFacade(options, binding) {
     return rows;
   }
 
+  function resetOutputReuseCache() {
+    state.outputReuseCache.records = null;
+    state.outputReuseCache.codes = null;
+    state.outputReuseCache.nodeErrorByIndex = null;
+    state.outputReuseCache.nodeCount = -1;
+  }
+
+  function clearSessionBytesCache() {
+    state.sessionBytesCache.sgp1 = null;
+    state.sessionBytesCache.scx1 = null;
+    state.sessionBytesCache.scr1 = null;
+    state.sessionBytesCache.sct1 = null;
+  }
+
+  function sessionBytesCacheMatches(kind, mem, ptr, len, nodeCount, count) {
+    const cache = state.sessionBytesCache[kind];
+    if (!cache || cache.bytes === null) return false;
+    if (cache.bytes.length !== len || cache.nodeCount !== nodeCount || cache.count !== count) return false;
+    const buffer = mem && mem.buffer;
+    if (!buffer || !Number.isSafeInteger(ptr + len) || ptr + len > buffer.byteLength) return false;
+    const prev = cache.bytes;
+    if ((ptr & 3) === 0 && (len & 3) === 0 && (prev.byteOffset & 3) === 0) {
+      const a = new Uint32Array(buffer, ptr, len >>> 2);
+      const b = new Uint32Array(prev.buffer, prev.byteOffset, len >>> 2);
+      for (let w = 0; w < a.length; w += 1) {
+        if (a[w] !== b[w]) return false;
+      }
+      return true;
+    }
+    for (let i = 0; i < len; i += 1) {
+      if (prev[i] !== new Uint8Array(buffer, ptr + i, 1)[0]) return false;
+    }
+    return true;
+  }
+
+  function cloneSct1Rows(rows) {
+    const out = new Array(rows.length);
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      if (row === null || row === undefined) {
+        out[i] = row === undefined ? null : row;
+        continue;
+      }
+      out[i] = {
+        kind: row.kind,
+        raw: row.raw,
+        text: row.text,
+        unsupported: row.unsupported.slice(),
+      };
+    }
+    return out;
+  }
+
+  function storeSessionBytesCache(kind, mem, ptr, len, nodeCount, count, value) {
+    const buffer = mem && mem.buffer;
+    if (len <= 0 || ptr <= 0 || !buffer || ptr + len > buffer.byteLength) {
+      state.sessionBytesCache[kind] = null;
+      return;
+    }
+    const copy = new Uint8Array(len);
+    copy.set(new Uint8Array(buffer, ptr, len));
+    state.sessionBytesCache[kind] = { bytes: copy, len, nodeCount, count, value };
+  }
+
+  function readSessionTableBytesFast(kind, exp, mem, handle, ptrName, lenName) {
+    if (!exp || typeof exp[ptrName] !== 'function' || typeof exp[lenName] !== 'function') return null;
+    const len = exp[lenName](handle) >>> 0;
+    const ptr = len > 0 ? (exp[ptrName](handle) >>> 0) : 0;
+    return { ptr, len };
+  }
+
   function readOutputsFromSession() {
     let out;
     try {
-      out = state.session.readOutputs();
+      const session = state.session;
+      out = typeof session.readOutputsWithReuse === 'function'
+        ? session.readOutputsWithReuse(state.outputReuseCache)
+        : session.readOutputs();
     } catch (err) {
       throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: failed to read kernel outputs');
     }
@@ -2011,11 +2093,38 @@ function buildFacade(options, binding) {
     } else {
       let contentTable;
       try {
-        contentTable = readStyleKernelContentTable(
-          binding.adapter.exports,
-          state.session.handle,
-          binding.adapter.memory,
-        );
+        const ctExp = binding.adapter.exports;
+        const ctMem = binding.adapter.memory;
+        const ctHandle = state.session.handle;
+        const ctRange = kernelContentAvailable === true
+          ? readSessionTableBytesFast('sct1', ctExp, ctMem, ctHandle, 'air_style_content_ptr', 'air_style_content_len')
+          : null;
+        let ctHit = false;
+        if (ctRange && ctRange.len > 0 && ctRange.ptr !== 0) {
+          const ctCount = typeof ctExp.air_style_content_count === 'function'
+            ? (ctExp.air_style_content_count(ctHandle) >>> 0)
+            : -1;
+          if (ctCount === out.nodeCount
+            && sessionBytesCacheMatches('sct1', ctMem, ctRange.ptr, ctRange.len, out.nodeCount, ctCount)) {
+            contentTable = { rows: cloneSct1Rows(state.sessionBytesCache.sct1.value) };
+            ctHit = true;
+          }
+        }
+        if (!ctHit) {
+          contentTable = readStyleKernelContentTable(
+            ctExp,
+            ctHandle,
+            ctMem,
+          );
+          if (contentTable !== undefined && contentTable !== null && ctRange) {
+            const ctCount = typeof ctExp.air_style_content_count === 'function'
+              ? (ctExp.air_style_content_count(ctHandle) >>> 0)
+              : -1;
+            storeSessionBytesCache('sct1', ctMem, ctRange.ptr, ctRange.len, out.nodeCount, ctCount, contentTable.rows);
+          } else {
+            state.sessionBytesCache.sct1 = null;
+          }
+        }
       } catch (err) {
         throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: failed to read the SCT1 content table');
       }
@@ -2273,7 +2382,11 @@ function buildFacade(options, binding) {
     const opts = options && typeof options === 'object' ? options : {};
     const normalized = normalizeResolverViewport(opts);
     const contextKey = contextKeyOf(normalized, opts);
-    if (state.lastContextKey !== null && state.lastContextKey !== contextKey.key) state.generation += 1;
+    if (state.lastContextKey !== null && state.lastContextKey !== contextKey.key) {
+      state.generation += 1;
+      resetOutputReuseCache();
+      clearSessionBytesCache();
+    }
     state.lastContextKey = contextKey.key;
 
     const treeOptions = {
@@ -2337,7 +2450,7 @@ function buildFacade(options, binding) {
       } catch (err) {
         clearTreeUploadCache();
         clearResolveCache();
-        throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: kernel resolve failed');
+          throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: kernel resolve failed');
       }
       ({ out, sideTables, contentRows } = readOutputsFromSession());
       state.stats.resolveMemoMissCount += 1;
@@ -2352,6 +2465,47 @@ function buildFacade(options, binding) {
       );
     }
 
+    const prevSnapshot = state.snapshot;
+    const canTryLayoutMatch = prevSnapshot !== null
+      && prevSnapshot.root === root
+      && prevSnapshot.contextKey === contextKey.key
+      && prevSnapshot.rulesGeneration === rulesGeneration
+      && prevSnapshot.elementNodes !== null;
+    if (out.nodeCount !== expectedNodeCount) {
+      throw resolverError(
+        'style kernel resolver: kernel node count ' + out.nodeCount + ' does not match encoded AST1 nodes ' + expectedNodeCount,
+        STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
+        { nodeCount: out.nodeCount, expectedNodeCount },
+      );
+    }
+    const layoutMatch = canTryLayoutMatch && cacheEntryMatchesNodes(prevSnapshot, entries, pseudoEntries);
+
+    const prevNodeErrorRecords = prevSnapshot !== null ? prevSnapshot.nodeErrorRecords : null;
+    let nextNodeErrorRecords = new Array(out.nodeCount).fill(null);
+    const nodeErrorList = [];
+    const pushRowError = (index, error, kind, node, pseudo) => {
+      let record = prevNodeErrorRecords !== null ? prevNodeErrorRecords[index] : null;
+      if (record === null
+        || record.code !== error
+        || record.kind !== kind
+        || record.node !== node
+        || record.pseudo !== pseudo) {
+        const info = describeRowError(error);
+        record = Object.freeze({
+          nodeIndex: index,
+          code: error,
+          name: info.name,
+          errorCode: info.errorCode,
+          message: info.message,
+          kind,
+          node,
+          ...(pseudo !== undefined ? { pseudo } : {}),
+        });
+      }
+      nextNodeErrorRecords[index] = record;
+      nodeErrorList.push(record);
+    };
+
     let stylesV2;
     let elementInfo;
     let pseudoByNode;
@@ -2363,50 +2517,136 @@ function buildFacade(options, binding) {
       pseudoByNode = cacheEntry.pseudoByNode;
       sgp1ByNode = cacheEntry.sgp1ByNode;
       nodeErrors = cacheEntry.nodeErrors;
+      nextNodeErrorRecords = cacheEntry.nodeErrorRecords;
       stylesV2 = new Map();
       for (const [node, info] of elementInfo) {
         stylesV2.set(node, info.error === 0 ? info.row : null);
       }
       reusedSnapshotMaps = true;
+    } else if (layoutMatch) {
+      const prevElementInfo = prevSnapshot.elementInfo;
+      const prevPseudoByNode = prevSnapshot.pseudoByNode;
+      stylesV2 = new Map();
+      let elementInfoAllSame = prevElementInfo.size === prevSnapshot.elementNodes.length;
+      if (elementInfoAllSame) {
+        for (const entry of entries) {
+          if (!entry.isElement) continue;
+          const prevInfo = prevElementInfo.get(entry.node);
+          if (prevInfo === undefined
+            || prevInfo.index !== entry.index
+            || prevInfo.error !== (out.errors[entry.index] >>> 0)
+            || prevInfo.row !== out.records[entry.index]) {
+            elementInfoAllSame = false;
+            break;
+          }
+        }
+      }
+      let pseudoAllSame = true;
+      if (pseudoEntries.length === 0) {
+        pseudoAllSame = prevPseudoByNode.size === 0;
+      } else {
+        for (const pseudoEntry of pseudoEntries) {
+          const normalizedPseudo = normalizePseudoElement(pseudoEntry.pseudo) || pseudoEntry.normalizedPseudo;
+          if (normalizedPseudo === null) {
+            throw resolverError(
+              'style kernel resolver: invalid pseudo-element name ' + JSON.stringify(pseudoEntry.pseudo) + ' in AST1 tree',
+              STYLE_KERNEL_RESOLVER_ERROR.TREE_INVALID,
+              { pseudo: pseudoEntry.pseudo },
+            );
+          }
+          const prevByPseudo = prevPseudoByNode.get(pseudoEntry.node);
+          const prevInfo = prevByPseudo !== undefined ? prevByPseudo.get(normalizedPseudo) : undefined;
+          if (prevInfo === undefined
+            || prevInfo.index !== pseudoEntry.index
+            || prevInfo.error !== (out.errors[pseudoEntry.index] >>> 0)
+            || prevInfo.row !== out.records[pseudoEntry.index]) {
+            pseudoAllSame = false;
+            break;
+          }
+        }
+      }
+      if (elementInfoAllSame) elementInfo = prevElementInfo;
+      if (pseudoAllSame) pseudoByNode = prevPseudoByNode;
+      const rebuildElementInfo = !elementInfoAllSame;
+      const rebuildPseudoByNode = !pseudoAllSame;
+      if (rebuildElementInfo) elementInfo = new Map();
+      if (rebuildPseudoByNode) pseudoByNode = new Map();
+      for (const entry of entries) {
+        if (!entry.isElement) continue;
+        const row = out.records[entry.index];
+        const error = out.errors[entry.index] >>> 0;
+        const prevInfo = prevElementInfo.get(entry.node);
+        const sameInfo = prevInfo !== undefined
+          && prevInfo.index === entry.index
+          && prevInfo.row === row
+          && prevInfo.error === error;
+        if (rebuildElementInfo) {
+          elementInfo.set(entry.node, sameInfo ? prevInfo : { index: entry.index, row, error });
+        }
+        stylesV2.set(entry.node, error === 0 ? row : null);
+        if (error !== 0) pushRowError(entry.index, error, 'element', entry.node, undefined);
+      }
+      if (rebuildPseudoByNode) {
+        for (const pseudoEntry of pseudoEntries) {
+          const row = out.records[pseudoEntry.index];
+          const error = out.errors[pseudoEntry.index] >>> 0;
+          const normalizedPseudo = normalizePseudoElement(pseudoEntry.pseudo) || pseudoEntry.normalizedPseudo;
+          const prevByPseudo = prevPseudoByNode.get(pseudoEntry.node);
+          const prevInfo = prevByPseudo !== undefined ? prevByPseudo.get(normalizedPseudo) : undefined;
+          const sameInfo = prevInfo !== undefined
+            && prevInfo.index === pseudoEntry.index
+            && prevInfo.row === row
+            && prevInfo.error === error;
+          let byPseudo = pseudoByNode.get(pseudoEntry.node);
+          if (!byPseudo) {
+            byPseudo = new Map();
+            pseudoByNode.set(pseudoEntry.node, byPseudo);
+          }
+          byPseudo.set(normalizedPseudo, sameInfo ? prevInfo : {
+            index: pseudoEntry.index,
+            row,
+            error,
+            resolved: error === 0 && row[0] !== 0,
+          });
+          if (error !== 0) {
+            pushRowError(pseudoEntry.index, error, 'pseudo', pseudoEntry.node, normalizedPseudo);
+          }
+        }
+      } else if (pseudoEntries.length > 0) {
+        for (const pseudoEntry of pseudoEntries) {
+          const error = out.errors[pseudoEntry.index] >>> 0;
+          if (error !== 0) {
+            const normalizedPseudo = normalizePseudoElement(pseudoEntry.pseudo) || pseudoEntry.normalizedPseudo;
+            pushRowError(pseudoEntry.index, error, 'pseudo', pseudoEntry.node, normalizedPseudo);
+          }
+        }
+      }
+      nodeErrors = prevSnapshot.nodeErrors.length === nodeErrorList.length
+        && nodeErrorList.every((rec, idx) => rec === prevSnapshot.nodeErrors[idx])
+        ? prevSnapshot.nodeErrors
+        : Object.freeze(nodeErrorList.slice());
     } else {
       stylesV2 = new Map();
       elementInfo = new Map();
       pseudoByNode = new Map();
-      nodeErrors = [];
-      const pushError = (entry) => {
-        const info = describeRowError(entry.error);
-        const node = entry.node;
-        const record = Object.freeze({
-          nodeIndex: entry.index,
-          code: entry.error,
-          name: info.name,
-          errorCode: info.errorCode,
-          message: info.message,
-          kind: entry.kind,
-          node,
-          ...(entry.pseudo !== undefined ? { pseudo: entry.pseudo } : {}),
-        });
-        nodeErrors.push(record);
-      };
       for (const entry of entries) {
         if (!entry.isElement) continue;
         const row = out.records[entry.index];
-        const error = (out.errors[entry.index] >>> 0);
+        const error = out.errors[entry.index] >>> 0;
         elementInfo.set(entry.node, { index: entry.index, row, error });
         if (error === 0) stylesV2.set(entry.node, row);
         else {
           stylesV2.set(entry.node, null);
-          const node = entry.node;
-          pushError({ index: entry.index, error, kind: 'element', node });
+          pushRowError(entry.index, error, 'element', entry.node, undefined);
         }
       }
       for (const pseudoEntry of pseudoEntries) {
         const row = out.records[pseudoEntry.index];
-        const error = (out.errors[pseudoEntry.index] >>> 0);
+        const error = out.errors[pseudoEntry.index] >>> 0;
         const normalizedPseudo = normalizePseudoElement(pseudoEntry.pseudo) || pseudoEntry.normalizedPseudo;
         if (normalizedPseudo === null) {
           throw resolverError(
-            `style kernel resolver: invalid pseudo-element name ${JSON.stringify(pseudoEntry.pseudo)} in AST1 tree`,
+            'style kernel resolver: invalid pseudo-element name ' + JSON.stringify(pseudoEntry.pseudo) + ' in AST1 tree',
             STYLE_KERNEL_RESOLVER_ERROR.TREE_INVALID,
             { pseudo: pseudoEntry.pseudo },
           );
@@ -2424,16 +2664,10 @@ function buildFacade(options, binding) {
           resolved,
         });
         if (error !== 0) {
-          const node = pseudoEntry.node;
-          pushError({
-            index: pseudoEntry.index,
-            error,
-            kind: 'pseudo',
-            node,
-            pseudo: normalizedPseudo,
-          });
+          pushRowError(pseudoEntry.index, error, 'pseudo', pseudoEntry.node, normalizedPseudo);
         }
       }
+      nodeErrors = Object.freeze(nodeErrorList.slice());
     }
     if (nodeErrors.length > 0 && !allowNodeErrors) {
       const first = nodeErrors[0];
@@ -2443,7 +2677,7 @@ function buildFacade(options, binding) {
           ? STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED
           : STYLE_KERNEL_RESOLVER_ERROR.NODE_ERROR;
       throw resolverError(
-        `style kernel resolve produced ${nodeErrors.length} typed node error(s) (first: node ${first.nodeIndex} ${first.name}${first.pseudo ? ` ${first.pseudo}` : ''})`,
+        'style kernel resolve produced ' + nodeErrors.length + ' typed node error(s) (first: node ' + first.nodeIndex + ' ' + first.name + (first.pseudo ? ' ' + first.pseudo : '') + ')',
         errorCode,
         {
           operation: 'resolve',
@@ -2477,15 +2711,50 @@ function buildFacade(options, binding) {
       recomputedNodes = [];
       for (const [node, info] of elementInfo) {
         const prev = prevElementRows ? prevElementRows.get(node) : undefined;
-        const changed = !prev
-          || prev.error !== info.error
-          || !u32ArraysEqual(prev.row, info.row);
-        if (changed) recomputedNodes.push(node);
+        if (!prev) {
+          recomputedNodes.push(node);
+          continue;
+        }
+        if (prev.row === info.row && prev.error === info.error) continue;
+        if (prev.error === info.error && u32ArraysEqual(prev.row, info.row)) continue;
+        recomputedNodes.push(node);
       }
       cacheHitCount = elementInfo.size - recomputedNodes.length;
-      nextPrev = new Map();
-      for (const [node, info] of elementInfo) nextPrev.set(node, { row: info.row, error: info.error });
+      if (recomputedNodes.length === 0 && prevElementRows !== null && prevElementRows.size === elementInfo.size) {
+        nextPrev = prevElementRows;
+      } else {
+        nextPrev = new Map();
+        for (const [node, info] of elementInfo) {
+          const prev = prevElementRows ? prevElementRows.get(node) : undefined;
+          nextPrev.set(node, prev !== undefined && prev.row === info.row && prev.error === info.error
+            ? prev
+            : { row: info.row, error: info.error });
+        }
+      }
     }
+
+    let elementNodes = layoutMatch ? prevSnapshot.elementNodes : null;
+    let elementIndexes = layoutMatch ? prevSnapshot.elementIndexes : null;
+    let pseudoNodes = layoutMatch ? prevSnapshot.pseudoNodes : null;
+    let pseudoNames = layoutMatch ? prevSnapshot.pseudoNames : null;
+    if (elementNodes === null) {
+      elementNodes = [];
+      elementIndexes = [];
+      for (const entry of entries) {
+        if (!entry.isElement) continue;
+        elementNodes.push(entry.node);
+        elementIndexes.push(entry.index);
+      }
+      pseudoNodes = [];
+      pseudoNames = [];
+      for (const pseudoEntry of pseudoEntries) {
+        pseudoNodes.push(pseudoEntry.node);
+        pseudoNames.push(pseudoEntry.normalizedPseudo !== null && pseudoEntry.normalizedPseudo !== undefined
+          ? pseudoEntry.normalizedPseudo
+          : normalizePseudoElement(pseudoEntry.pseudo));
+      }
+    }
+
     let extrasDecoded = cacheEntry !== null ? cacheEntry.extrasDecoded : undefined;
     let customPropsDecoded = cacheEntry !== null ? cacheEntry.customPropsDecoded : undefined;
     let extrasCaptureFailed = false;
@@ -2497,8 +2766,28 @@ function buildFacade(options, binding) {
         const sgp1Mem = memoryObject();
         const sgp1Handle = state.session && state.session.handle !== undefined ? state.session.handle : null;
         if (sgp1Exp && sgp1Mem && sgp1Handle !== null && typeof sgp1Exp.air_style_svg_paint_ptr === 'function') {
-          const tbl = readSessionSgp1(sgp1Exp, sgp1Mem, sgp1Handle);
-          if (tbl && Array.isArray(tbl.rows) && tbl.nodeCount === out.nodeCount) sgp1Rows = tbl.rows;
+          let sgp1Hit = false;
+          const sgp1Len = typeof sgp1Exp.air_style_svg_paint_len === 'function'
+            ? (sgp1Exp.air_style_svg_paint_len(sgp1Handle) >>> 0)
+            : -1;
+          const sgp1Ptr = sgp1Len > 0 ? (sgp1Exp.air_style_svg_paint_ptr(sgp1Handle) >>> 0) : 0;
+          if (sgp1Len > 0 && sgp1Ptr !== 0 && (sgp1Ptr & 3) === 0 && (sgp1Len & 3) === 0) {
+            sgp1Hit = sessionBytesCacheMatches('sgp1', sgp1Mem, sgp1Ptr, sgp1Len, out.nodeCount, 0);
+          }
+          if (sgp1Hit) {
+            sgp1Rows = state.sessionBytesCache.sgp1.value;
+            if (layoutMatch && prevSnapshot.sgp1ByNode !== null) {
+              sgp1ByNode = prevSnapshot.sgp1ByNode;
+            }
+          } else {
+            const tbl = readSessionSgp1(sgp1Exp, sgp1Mem, sgp1Handle);
+            if (tbl && Array.isArray(tbl.rows) && tbl.nodeCount === out.nodeCount) {
+              sgp1Rows = tbl.rows;
+              storeSessionBytesCache('sgp1', sgp1Mem, sgp1Ptr, sgp1Len, out.nodeCount, 0, sgp1Rows);
+            } else {
+              state.sessionBytesCache.sgp1 = null;
+            }
+          }
         }
       } catch (_sgp1ReadErr) { sgp1Rows = null; }
 
@@ -2509,19 +2798,57 @@ function buildFacade(options, binding) {
       if (expForExtras !== null && state.session && state.session.handle !== undefined && state.session.handle !== null) {
         if (kernelExtrasAvailable !== false) {
           try {
-            const tbl = readStyleKernelExtrasTable(expForExtras, state.session.handle, memForExtras);
-            extrasDecoded = tbl === undefined ? null : tbl;
+            const exLen = typeof expForExtras.air_style_extras_len === 'function'
+              ? (expForExtras.air_style_extras_len(state.session.handle) >>> 0)
+              : -1;
+            const exPtr = exLen > 0 ? (expForExtras.air_style_extras_ptr(state.session.handle) >>> 0) : 0;
+            const exCount = typeof expForExtras.air_style_extras_count === 'function'
+              ? (expForExtras.air_style_extras_count(state.session.handle) >>> 0)
+              : -1;
+            const exStrideOk = typeof expForExtras.air_style_extras_stride_u32 !== 'function'
+              || (expForExtras.air_style_extras_stride_u32() >>> 0) === 48;
+            if (exStrideOk && exCount === out.nodeCount
+              && sessionBytesCacheMatches('scx1', memForExtras, exPtr, exLen, out.nodeCount, exCount)) {
+              extrasDecoded = state.sessionBytesCache.scx1.value;
+            } else {
+              const tbl = readStyleKernelExtrasTable(expForExtras, state.session.handle, memForExtras);
+              extrasDecoded = tbl === undefined ? null : tbl;
+              if (tbl !== undefined && tbl !== null) {
+                storeSessionBytesCache('scx1', memForExtras, exPtr, exLen, out.nodeCount, exCount, extrasDecoded);
+              } else {
+                state.sessionBytesCache.scx1 = null;
+              }
+            }
           } catch { extrasCaptureFailed = true; }
         }
         if (kernelCustomPropsAvailable !== false) {
           try {
-            const byRow = readStyleKernelCustomPropsTable(expForExtras, state.session.handle, memForExtras, out.nodeCount);
-            customPropsDecoded = byRow === undefined ? null : byRow;
+            const cpLen = typeof expForExtras.air_style_custom_props_len === 'function'
+              ? (expForExtras.air_style_custom_props_len(state.session.handle) >>> 0)
+              : -1;
+            const cpPtr = cpLen > 0 ? (expForExtras.air_style_custom_props_ptr(state.session.handle) >>> 0) : 0;
+            const cpCount = typeof expForExtras.air_style_custom_props_count === 'function'
+              ? (expForExtras.air_style_custom_props_count(state.session.handle) >>> 0)
+              : -1;
+            const cpStrideOk = typeof expForExtras.air_style_custom_props_stride_u32 !== 'function'
+              || (expForExtras.air_style_custom_props_stride_u32() >>> 0) === 5;
+            if (cpStrideOk
+              && sessionBytesCacheMatches('scr1', memForExtras, cpPtr, cpLen, out.nodeCount, cpCount)) {
+              customPropsDecoded = state.sessionBytesCache.scr1.value;
+            } else {
+              const byRow = readStyleKernelCustomPropsTable(expForExtras, state.session.handle, memForExtras, out.nodeCount);
+              customPropsDecoded = byRow === undefined ? null : byRow;
+              if (byRow !== undefined && byRow !== null) {
+                storeSessionBytesCache('scr1', memForExtras, cpPtr, cpLen, out.nodeCount, cpCount, customPropsDecoded);
+              } else {
+                state.sessionBytesCache.scr1 = null;
+              }
+            }
           } catch { customPropsCaptureFailed = true; }
         }
       }
     }
-    if (!reusedSnapshotMaps && sgp1Rows !== null && sgp1Rows !== undefined) {
+    if (!reusedSnapshotMaps && sgp1ByNode === null && sgp1Rows !== null && sgp1Rows !== undefined) {
       sgp1ByNode = new Map();
       for (let ei = 0; ei < entries.length; ei += 1) {
         const entry = entries[ei];
@@ -2532,21 +2859,6 @@ function buildFacade(options, binding) {
     }
     if (cacheEntry === null && cacheEligible && cacheKey !== null && nodeErrors.length === 0
       && !extrasCaptureFailed && !customPropsCaptureFailed) {
-      const elementNodes = [];
-      const elementIndexes = [];
-      for (const entry of entries) {
-        if (!entry.isElement) continue;
-        elementNodes.push(entry.node);
-        elementIndexes.push(entry.index);
-      }
-      const pseudoNodes = [];
-      const pseudoNames = [];
-      for (const pseudoEntry of pseudoEntries) {
-        pseudoNodes.push(pseudoEntry.node);
-        pseudoNames.push(pseudoEntry.normalizedPseudo !== null && pseudoEntry.normalizedPseudo !== undefined
-          ? pseudoEntry.normalizedPseudo
-          : normalizePseudoElement(pseudoEntry.pseudo));
-      }
       const entryToStore = {
         rulesGeneration,
         contextKey: contextKey.key,
@@ -2559,7 +2871,8 @@ function buildFacade(options, binding) {
         sgp1ByNode,
         extrasDecoded,
         customPropsDecoded,
-        nodeErrors: Object.freeze(nodeErrors.slice()),
+        nodeErrors,
+        nodeErrorRecords: nextNodeErrorRecords,
         elementInfo,
         pseudoByNode,
         prevElementRows: nextPrev,
@@ -2569,7 +2882,7 @@ function buildFacade(options, binding) {
         elementIndexes,
         pseudoNodes,
         pseudoNames,
-        hasErrors: nodeErrors.length > 0,
+        hasErrors: false,
       };
       if (resolveLruCache.has(cacheKey)) resolveLruCache.delete(cacheKey);
       resolveLruCache.set(cacheKey, entryToStore);
@@ -2590,11 +2903,17 @@ function buildFacade(options, binding) {
       ...(customPropsDecoded !== undefined ? { customPropsDecoded } : {}),
       ...(out.extrasTable !== undefined ? { extrasTable: out.extrasTable } : {}),
       ...(out.customPropsByRow !== undefined ? { customPropsByRow: out.customPropsByRow } : {}),
-      nodeErrors: reusedSnapshotMaps ? cacheEntry.nodeErrors : Object.freeze(nodeErrors.slice()),
+      nodeErrors,
       viewportWidth: normalized.width,
       viewportHeight: normalized.height,
       contextKey: contextKey.key,
       contextCacheable: contextKey.cacheable,
+      rulesGeneration,
+      elementNodes,
+      elementIndexes,
+      pseudoNodes,
+      pseudoNames,
+      nodeErrorRecords: nextNodeErrorRecords,
     };
     state.prevElementRows = nextPrev;
     state.lastRoot = root;
@@ -2612,7 +2931,7 @@ function buildFacade(options, binding) {
       recomputedNodes,
       recomputedCount: recomputedNodes.length,
       cacheHitCount,
-      nodeErrors: reusedSnapshotMaps ? cacheEntry.nodeErrors : Object.freeze(nodeErrors.slice()),
+      nodeErrors,
       nodeCount: out.nodeCount,
       kernelRecomputedCount: out.recomputedCount >>> 0,
     };
@@ -3512,9 +3831,11 @@ function buildFacade(options, binding) {
     invalidateAll() {
       state.prevElementRows = null;
       state.snapshot = null;
+      resetOutputReuseCache();
       clearTreeUploadCache();
       clearSideTableCache();
       clearResolveCache();
+      clearSessionBytesCache();
       state.generation += 1;
       return undefined;
     },
@@ -3562,6 +3883,7 @@ function buildFacade(options, binding) {
       state.disposed = true;
       state.snapshot = null;
       state.prevElementRows = null;
+      resetOutputReuseCache();
       try {
         state.session.dispose();
       } finally {
@@ -3569,6 +3891,7 @@ function buildFacade(options, binding) {
         clearTreeUploadCache();
         clearSideTableCache();
         clearResolveCache();
+        clearSessionBytesCache();
       }
       return true;
     },
