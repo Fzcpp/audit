@@ -82,6 +82,16 @@ function decodeJsEscapesInto(text, fileSet) {
       i += 2;
       continue;
     }
+    if (text[i + 1] === 'x') {
+      const hexByte = parseHexAt(text, i + 2, 2);
+      if (hexByte >= 0) {
+        if (isValidScalarCodePoint(hexByte)) fileSet.add(hexByte);
+        i += 4;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
     if (text[i + 1] !== 'u') {
       i += 1;
       continue;
