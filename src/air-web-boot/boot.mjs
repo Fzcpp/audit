@@ -1591,6 +1591,32 @@ function attachHostFocusTracking(doc, env) {
   };
 }
 
+const publishedSnapshotSourceByOut = new WeakMap();
+
+function clonePublishedRenderedRun(run) {
+  if (!run || typeof run !== 'object') return run;
+  const entry = { ...run };
+  const rect = run.rect;
+  if (Array.isArray(rect)) entry.rect = rect.slice();
+  return entry;
+}
+
+function readPublishedRenderedRuns() {
+  const src = publishedSnapshotSourceByOut.get(this);
+  if (src === undefined) return [];
+  const raw = src.renderedRuns;
+  if (!Array.isArray(raw)) return [];
+  const out = new Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) out[i] = clonePublishedRenderedRun(raw[i]);
+  return out;
+}
+
+const PUBLISHED_RENDERED_RUNS_ACCESSOR = Object.freeze({
+  enumerable: true,
+  configurable: true,
+  get: readPublishedRenderedRuns,
+});
+
 export function createAirGameBoot(input = {}) {
   const cfg = validateFactoryInput(input);
   const { env, options, deps } = cfg;
@@ -2222,7 +2248,24 @@ export function createAirGameBoot(input = {}) {
   function enrichPublishedDiagnosticsSnapshot(snapshot) {
     if (!snapshot || typeof snapshot !== 'object') return snapshot;
     try {
-      const out = { ...snapshot };
+      const out = {
+        engine: snapshot.engine,
+        ready: snapshot.ready,
+        frameCount: snapshot.frameCount,
+        layoutCount: snapshot.layoutCount,
+        drawnBoxes: snapshot.drawnBoxes,
+        drawnTextRuns: snapshot.drawnTextRuns,
+        drawnGlyphs: snapshot.drawnGlyphs,
+        drawCalls: snapshot.drawCalls,
+        nonBlankSample: snapshot.nonBlankSample,
+        renderedRuns: undefined,
+        lastFrame: snapshot.lastFrame,
+        timing: snapshot.timing,
+        error: snapshot.error,
+        errorCount: snapshot.errorCount,
+        errorPhase: snapshot.errorPhase,
+        frameInFlight: snapshot.frameInFlight,
+      };
       out.timing = buildTimingSummary(safeReadProp(snapshot, 'timing'));
       const rawLf = safeReadProp(snapshot, 'lastFrame');
       if (rawLf && typeof rawLf === 'object') {
@@ -2230,6 +2273,8 @@ export function createAirGameBoot(input = {}) {
         lf.layoutRan = safeReadProp(rawLf, 'layoutMs') !== null || (lastFramePhase ? lastFramePhase.layoutRan : false);
         out.lastFrame = lf;
       }
+      publishedSnapshotSourceByOut.set(out, snapshot);
+      Object.defineProperty(out, 'renderedRuns', PUBLISHED_RENDERED_RUNS_ACCESSOR);
       return out;
     } catch {
       return snapshot;
