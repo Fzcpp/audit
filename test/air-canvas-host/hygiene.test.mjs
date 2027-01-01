@@ -53,6 +53,26 @@ test('air-canvas-host src modules have zero node: imports, bare DOM globals, eva
     /\bBuffer\b/,
   ];
 
+  // Every cross-layer import must hit this exact allowlist: local modules,
+  // the contracts/texture leaves, and the value-core adapter bridge (lazy
+  // kernel parseColor when a provider is bound). Any other dependency,
+  // including a renamed external value parser, is rejected.
+  const allowedSpecifiers = new Set([
+    './errors.mjs',
+    './canvas-backend.mjs',
+    './texture-presenter.mjs',
+    '../air-contracts/instance-layout.mjs',
+    '../air-texture/texture-manager.mjs',
+    '../air-style/value-core-adapter.mjs',
+  ]);
+  const isAllowedSpecifier = (spec) => allowedSpecifiers.has(spec);
+  assert.equal(
+    isAllowedSpecifier('./evil-external-value-parser.mjs'),
+    false,
+    'allowlist predicate must reject an external value parser specifier',
+  );
+  assert.equal(isAllowedSpecifier('../air-style/legacy-values-parser.mjs'), false);
+
   for (const file of files) {
     const raw = readFileSync(file, 'utf8');
     assert.equal(raw.includes('\r'), false, `${file} must use LF line endings`);
@@ -67,18 +87,7 @@ test('air-canvas-host src modules have zero node: imports, bare DOM globals, eva
 
     for (const m of raw.matchAll(/from\s+['"]([^'"]+)['"]/g)) {
       const spec = m[1];
-      // M1464: canvas-backend.mjs converges CSS color parsing (incl.
-      // parseShadowColorAlpha) onto the canonical air-style/values.mjs
-      // parseColor; that single import is explicitly allowed. M535 adds the
-      // value-core adapter bridge (lazy kernel parseColor when a provider is
-      // bound). Every other cross-layer import stays banned.
-      const allowed =
-        spec.startsWith('./') ||
-        spec.startsWith('../air-contracts/') ||
-        spec.startsWith('../air-texture/') ||
-        spec === '../air-style/values.mjs' ||
-        spec === '../air-style/value-core-adapter.mjs';
-      assert.ok(allowed, `${file} has disallowed import "${spec}"`);
+      assert.ok(isAllowedSpecifier(spec), `${file} has disallowed import "${spec}"`);
     }
   }
 });

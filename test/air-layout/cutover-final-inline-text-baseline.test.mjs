@@ -1249,8 +1249,42 @@ test('KT11 fail-closed: adapter missing-export/fault statuses and unbound provid
 test('KT11 hygiene: LF-only test/module sources, no values/resolver oracle imports, adapter sources have no node: imports', () => {
   const testSource = readFileSync(fileURLToPath(import.meta.url), 'utf8');
   assert.equal(testSource.includes('\r'), false, 'test file must be LF only (0 CR)');
-  assert.equal(/\bfrom\s+['"][^'"]*\/values\.mjs['"]/.test(testSource), false, 'test must not import values.mjs');
-  assert.equal(/\bfrom\s+['"][^'"]*\/resolver\.mjs['"]/.test(testSource), false, 'test must not import resolver.mjs');
+  // Positive import allowlist: the suite imports exactly the kernel/adapter
+  // modules below; any other specifier (e.g. a renamed JS value parser) fails.
+  const allowedTestSpecifiers = new Set([
+    'node:test',
+    'node:assert/strict',
+    'node:fs',
+    'node:url',
+    '../../src/air-kernel-core/core-loader.mjs',
+    '../../src/air-layout/rust-layout.mjs',
+    '../../src/air-layout/engine.mjs',
+    '../../src/air-contracts/style-record-v2.mjs',
+    '../../src/air-font/font-asset.mjs',
+    '../../src/air-vnode/inline-core-adapter.mjs',
+    '../../src/air-vnode/style.mjs',
+    '../../src/air-style/value-core-adapter.mjs',
+    '../../src/air-kernel-bridge/style-kernel-bridge.mjs',
+    '../../src/air-style/selector.mjs',
+    '../../tools/air-compiler/precompiled-rules.mjs',
+    '../../src/air-kernel-core/handoff-segments.mjs',
+  ]);
+  const isAllowedTestSpecifier = (spec) => allowedTestSpecifiers.has(spec);
+  assert.equal(
+    isAllowedTestSpecifier('./evil-external-value-parser.mjs'),
+    false,
+    'allowlist predicate rejects an external value parser specifier',
+  );
+  const testSpecifiers = [...testSource.matchAll(/^import[\s\S]*?from\s+['"]([^'"]+)['"]/gm)].map((m) => m[1]);
+  assert.deepEqual(
+    [...new Set(testSpecifiers)].sort(),
+    [...allowedTestSpecifiers].sort(),
+    'test imports exactly the positive allowlist',
+  );
+  for (const spec of testSpecifiers) {
+    assert.ok(isAllowedTestSpecifier(spec), `test has disallowed import "${spec}"`);
+  }
+  assert.equal(/from\s+['"][^'"]*\/resolver\.mjs['"]/.test(testSource), false, 'test must not import resolver.mjs');
   assert.equal(testSource.includes(['Style', 'Resolver'].join('')), false, 'test must not reference the JS style resolver');
 
   for (const relPath of [

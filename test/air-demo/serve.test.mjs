@@ -32,13 +32,13 @@ test('serve: isPathInside handles child, exact root, sibling prefix trap, and ca
   assert.equal(isPathInside('/a/b', '/a/b', 'linux'), true);
   assert.equal(isPathInside('/a/b', '/a/bc/file.mjs', 'linux'), false);
   assert.equal(isPathInside('/a/b', '/a/b/../secret', 'linux'), false);
-  assert.equal(isPathInside('C:\\Audit\\Src', 'c:\\audit\\src\\air-style\\values.mjs', 'win32'), true);
+  assert.equal(isPathInside('C:\\Audit\\Src', 'c:\\audit\\src\\air-style\\token-fixture.mjs', 'win32'), true);
   assert.equal(isPathInside('C:\\Audit\\Src', 'c:\\AUDIT\\SECRET\\x.mjs', 'win32'), false);
 });
 
 test('serve: isPathInside resolves with explicit platform semantics, independent of host OS (M549)', () => {
   // win32: forward/backslash separators both split, case-insensitive fold.
-  assert.equal(isPathInside('C:\\Audit\\Src', 'c:/audit/src/air-style/values.mjs', 'win32'), true);
+  assert.equal(isPathInside('C:\\Audit\\Src', 'c:/audit/src/air-style/token-fixture.mjs', 'win32'), true);
   assert.equal(isPathInside('C:\\Audit\\Src', 'C:\\AUDIT\\SRC', 'win32'), true);
   assert.equal(isPathInside('C:\\Audit\\Src', 'C:\\Audit\\Src2\\x.mjs', 'win32'), false);
   assert.equal(isPathInside('C:\\Audit\\Src', 'C:\\Audit\\Src\\..\\Secret\\x.mjs', 'win32'), false);

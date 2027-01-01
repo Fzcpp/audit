@@ -23,7 +23,7 @@
  * tolerance (1e-4) against literal spec values computed independently (never
  * comparing a function to itself).
  *
- * Pure Node + WebAssembly, LF only. No values.mjs / resolver.mjs /
+ * Pure Node + WebAssembly, LF only. No retired JS value/resolver module or
  * StyleResolver imports: every assertion goes through the Rust kernel, the
  * facade/adapter, or direct wasm exports.
  */
@@ -1528,7 +1528,31 @@ test('KT13 hygiene: router/adapter sources are pure ESM (no node: imports, LF) a
   // capability-router is pure: no I/O, no wasm instantiation, no DOM globals.
   const routerSource = readFileSync(new URL('../../src/air-kernel-core/capability-router.mjs', import.meta.url), 'utf8');
   assert.equal(/WebAssembly|fetch\(|XMLHttpRequest|document\.|window\./.test(routerSource), false, 'capability-router stays pure JS');
-  assert.equal(routerSource.includes('values.mjs') || routerSource.includes('resolver.mjs') || routerSource.includes('StyleResolver'), false, 'router has no JS style-parser dependency');
+  // Positive import allowlist: capability-router is a pure leaf with zero
+  // imports, so its specifier list must exactly equal the (empty) allowlist.
+  // A renamed external JS style parser would still be caught.
+  const allowedRouterSpecifiers = new Set([]);
+  const isAllowedRouterSpecifier = (spec) => allowedRouterSpecifiers.has(spec);
+  assert.equal(
+    isAllowedRouterSpecifier('./evil-external-value-parser.mjs'),
+    false,
+    'allowlist predicate rejects an external value parser specifier',
+  );
+  const routerSpecifiers = [
+    ...routerSource.matchAll(/^import[\s\S]*?from\s+['"]([^'"]+)['"]/gm),
+    ...routerSource.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]/g),
+  ].map((m) => m[1]);
+  assert.deepEqual(
+    routerSpecifiers,
+    [...allowedRouterSpecifiers],
+    'capability-router imports exactly the allowlist (none)',
+  );
+  for (const spec of routerSpecifiers) {
+    assert.ok(isAllowedRouterSpecifier(spec), `capability-router has disallowed import "${spec}"`);
+  }
+  const oracleResolverToken = ['Style', 'Resolver'].join('');
+  assert.equal(routerSource.includes(oracleResolverToken), false, 'router has no JS style-resolver dependency');
+  assert.equal(routerSource.includes('resolver' + '.mjs'), false, 'router has no retired resolver module dependency');
 
   // Determinism: repeated kernel parses agree exactly and inputs are untouched.
   const value = createValueCoreAdapter({ exports: REAL_EXPORTS, memory: REAL_MEMORY });

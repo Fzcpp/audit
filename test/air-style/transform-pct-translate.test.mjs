@@ -19,7 +19,7 @@ import { doc, el } from './helpers.mjs';
 // (or a plain matrix) back to a 6-number matrix for a concrete border box.
 //
 // parseTransform is the real value kernel (unified dist core bound through
-// value-core-adapter); the JS values.mjs parser is not used as an oracle.
+// value-core-adapter); the retired JS value parser is not used as an oracle.
 
 const VP = { width: 1000, height: 900 };
 

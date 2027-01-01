@@ -4,9 +4,9 @@
 // Exercises `createRenderPlanCoreAdapter` from `src/air-runtime/render-plan-core.mjs`
 // (the production Rust kernel/facade/adapter path) plus direct `air_render_*`
 // export calls with manual ptr/len memory staging. No JS planner oracle,
-// `values.mjs`, `resolver.mjs` or `StyleResolver` is imported anywhere in this
-// file: every expected value below is a literal computed from CSS spec
-// semantics (z-index paint order, opacity accumulation, border/radius packing,
+// retired JS value parser, `resolver.mjs` or `StyleResolver` is imported
+// anywhere in this file: every expected value below is a literal computed
+// from CSS spec semantics (z-index paint order, opacity accumulation,
 // transform percent/origin resolution, glyph/text-run color inheritance,
 // gradient table rows, pseudo ::before/::after ordering, clip geometry and
 // blend group markers).
@@ -1698,15 +1698,31 @@ test('KT26 T2: test file hygiene (LF endings, kernel-only imports, no JS oracle/
   assert.equal(source.includes('\r'), false, 'test file uses LF line endings only');
   assert.ok(source.length > 0);
   const imports = [...source.matchAll(/^import[\s\S]*?from\s+'([^']+)'/gm)].map((m) => m[1]);
+  // Positive import allowlist: the suite may only import the exact modules
+  // below (kernel adapters, contracts, compiler bake helper). Any other
+  // specifier — including a renamed JS value/planner oracle — fails.
+  const allowedImports = new Set([
+    'node:test',
+    'node:assert/strict',
+    'node:fs',
+    '../../src/air-contracts/instance-layout.mjs',
+    '../../src/air-contracts/style-record-v2.mjs',
+    '../../src/air-contracts/style-side-tables-core.mjs',
+    '../../src/air-runtime/render-plan-core.mjs',
+    '../../src/air-style/value-core-adapter.mjs',
+    '../../src/air-vnode/inline-core-adapter.mjs',
+    '../../src/air-style/kernel-resolver.mjs',
+    '../../tools/air-compiler/bake-rules.mjs',
+  ]);
+  const isAllowedImport = (spec) => allowedImports.has(spec);
+  assert.equal(
+    isAllowedImport('./evil-external-value-parser.mjs'),
+    false,
+    'allowlist predicate rejects an external value parser specifier',
+  );
+  assert.deepEqual([...new Set(imports)].sort(), [...allowedImports].sort(), 'imports equal the positive allowlist');
   for (const spec of imports) {
-    const ok = spec.startsWith('node:')
-      || spec.startsWith('../../src/air-contracts/')
-      || spec.startsWith('../../src/air-runtime/')
-      || spec.startsWith('../../src/air-style/')
-      || spec.startsWith('../../src/air-vnode/')
-      || spec.startsWith('../../tools/air-compiler/');
-    assert.ok(ok, `disallowed import ${spec}`);
-    assert.doesNotMatch(spec, /(^|\/)values\.mjs$/, 'never imports air-style/values.mjs');
+    assert.ok(isAllowedImport(spec), `disallowed import ${spec}`);
     assert.doesNotMatch(spec, /(^|\/)resolver\.mjs$/, 'never imports air-style/resolver.mjs');
     assert.doesNotMatch(spec, /render-plan-oracle/, 'never imports the JS render-plan oracle');
   }
