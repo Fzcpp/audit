@@ -8,6 +8,11 @@
  */
 
 import { PLATFORM_METHODS, validatePlatform } from '../air-contracts/platform-contract.mjs';
+import {
+  applySafeAreaInsetsToViewport,
+  hasSafeAreaInsetSource,
+  readSafeAreaInsetsFromSource,
+} from '../viewport-env/safe-area.mjs';
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
 
 export const DEFAULT_VIEWPORT = Object.freeze({ width: 800, height: 600, dpr: 1 });
@@ -71,7 +76,9 @@ export function normalizeViewportLoose(raw, fallback = DEFAULT_VIEWPORT) {
   const width = Number.isFinite(w) && w > 0 ? w : base.width;
   const height = Number.isFinite(h) && h > 0 ? h : base.height;
   const dpr = !dprMissing && Number.isFinite(dprRaw) && dprRaw > 0 ? dprRaw : base.dpr;
-  return { width, height, dpr };
+  const viewport = { width, height, dpr };
+  if (!hasSafeAreaInsetSource(src)) return viewport;
+  return applySafeAreaInsetsToViewport(viewport, readSafeAreaInsetsFromSource(src, width, height));
 }
 
 /**
@@ -128,7 +135,9 @@ export function resolveViewportOption(platform, option) {
       `createAir1RuntimeAssembly: viewport dpr must be a positive finite number, got ${safeString(dprValue)}`,
     );
   }
-  return { width, height, dpr: dprRaw };
+  const viewport = { width, height, dpr: dprRaw };
+  if (!hasSafeAreaInsetSource(raw)) return viewport;
+  return applySafeAreaInsetsToViewport(viewport, readSafeAreaInsetsFromSource(raw, width, height));
 }
 
 /**

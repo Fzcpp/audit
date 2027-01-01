@@ -279,6 +279,7 @@
  * from value-kernel animation shorthand parsing (unbound adapter or kernel fault) rethrow after cleanup.
  */
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
+import { applySafeAreaInsetsToViewport } from '../viewport-env/safe-area.mjs';
 import { DISPLAY, FLEX_DIRECTION, OVERFLOW } from '../air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS,
@@ -600,13 +601,23 @@ function mapEntriesToObject(map) {
 
 function normalizeViewportInput(raw) {
   const v = raw && typeof raw === 'object' ? raw : {};
-  return {
+  const base = {
     width: Math.max(0, finiteOr(v.width, 0)),
     height: Math.max(0, finiteOr(v.height, 0)),
     scrollX: finiteOr(v.scrollX, 0),
     scrollY: finiteOr(v.scrollY, 0),
     dpr: finiteOr(v.dpr, 1),
   };
+  const envBag = v.env && typeof v.env === 'object' ? v.env : null;
+  const hasInsets = Boolean(
+    v.safeAreaInsets
+      || v.safeAreaInsetTop !== undefined
+      || v['safe-area-inset-top'] !== undefined
+      || (envBag && (envBag.safeAreaInsets || envBag['safe-area-inset-top'] !== undefined)),
+  );
+  if (!hasInsets) return base;
+  const insets = v.safeAreaInsets || (envBag && envBag.safeAreaInsets) || null;
+  return applySafeAreaInsetsToViewport(base, insets);
 }
 
 // M1400: bounded deterministic signature for plan inputs that can change between frames

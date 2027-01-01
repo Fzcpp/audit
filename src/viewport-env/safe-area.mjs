@@ -1,8 +1,8 @@
 // Safe-area insets (CSS `env(safe-area-inset-*)`): single source of truth
 // for the four ENV bits, the edge/name tables, input normalization, reads
-// and the kernel-boot carrier. Both `env-state.mjs` (resolver + state) and
-// `dependency-tracker.mjs` (dependency scanner) import from here so the
-// resolver and the scanner can never drift apart. The carrier helpers
+// and the kernel-boot carrier. `env-state.mjs` (resolver + state) and the
+// kernel-boot wiring import from here so the resolver and the boot carrier
+// can never drift apart. The carrier helpers
 // (`resolveSafeAreaInsets`, `applySafeAreaInsetsToViewport`,
 // `createSafeAreaResolverCarrier`) let a boot wire the live insets into the
 // frozen kernel resolver view without mutating it.
