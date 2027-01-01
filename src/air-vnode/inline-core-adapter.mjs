@@ -85,6 +85,17 @@ const STATUS_MISALIGNED = 12;
 const ENTRY_STRIDE_U32 = 8;
 const ENTRY_FLAG_IMPORTANT = 1;
 const ENTRY_FLAG_CUSTOM = 2;
+const INLINE_STYLE_PARSE_CACHE_LIMIT = 512;
+const inlineStyleParseCache = new Map();
+
+function cloneInlineStyleEntries(entries) {
+  const out = new Array(entries.length);
+  for (let i = 0; i < entries.length; i++) {
+    const item = entries[i];
+    out[i] = Array.isArray(item) ? item.slice() : item && typeof item === 'object' ? { ...item } : item;
+  }
+  return out;
+}
 
 export class InlineCoreAdapterError extends Error {
   constructor(code, message, details) {
@@ -509,10 +520,22 @@ function createAdapterInstance(exports, memory) {
     parseCssText(cssText) {
       assertLive();
       const text = String(cssText == null ? '' : cssText);
+      const cached = inlineStyleParseCache.get(text);
+      if (cached !== undefined && cached.owner === exports) {
+        return cloneInlineStyleEntries(cached.entries);
+      }
       const encoded = encodeUtf8Strict(text, 'parse_css_text');
       const spans = stageEncoded([encoded], 'parse_css_text');
       const status = exports.air_style_inline_parse_css_text(spans[0].ptr, spans[0].len) >>> 0;
-      if (status === INLINE_STATUS_OK) return readEntries('parse_css_text');
+      if (status === INLINE_STATUS_OK) {
+        const entries = readEntries('parse_css_text');
+        if (inlineStyleParseCache.size >= INLINE_STYLE_PARSE_CACHE_LIMIT) {
+          const oldest = inlineStyleParseCache.keys().next().value;
+          if (oldest !== undefined) inlineStyleParseCache.delete(oldest);
+        }
+        inlineStyleParseCache.set(text, { owner: exports, entries });
+        return cloneInlineStyleEntries(entries);
+      }
       if (status === INLINE_STATUS_EMPTY) return [];
       throwForKernelStatus(status, 'parse_css_text');
     },
