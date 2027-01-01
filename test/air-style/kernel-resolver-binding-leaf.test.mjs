@@ -196,7 +196,7 @@ test('RBK createStyleKernelResolverView wraps the facade and keeps the binding s
   try {
     const view = createStyleKernelResolverView(facade);
     assert.equal(Object.isFrozen(view), true, 'resolver view is frozen');
-    assert.equal(view.styleKernelMode, 'kernel', 'view reports kernel mode');
+    assert.equal(view.name, 'style-kernel-resolver', 'view forwards the kernel resolver name');
     assert.equal(view.kernelFacade, facade, 'view exposes the underlying facade');
 
     const root = doc([el('div', { className: 'a' })]);

@@ -14,7 +14,7 @@
  *      swallowing the typed error into the delegate.
  *   2. resolveNode: the default resolver view exposes `resolveNode` and its
  *      128-word v2 row is identical to `getStyleRecordV2(node)`; the view is
- *      the same kernel data path (`kernelFacade` identity, `styleKernelMode`).
+ *      the same kernel data path (`kernelFacade` identity).
  *   3. Kernel-backed getters: `getComputedBox` / `getStyleRecordV2SideTables` /
  *      `getContentInfo` / `getPseudoContent` return real values decoded from
  *      the kernel v2 words + UST1 side tables (object-fit, clip-path, filter,
@@ -50,7 +50,6 @@ import { fileURLToPath } from 'node:url';
 
 import {
   STYLE_KERNEL_RESOLVER_UNSUPPORTED_METHODS,
-  STYLE_KERNEL_RESOLVER_VIEW_MODE,
   createStyleKernelResolver,
   createStyleKernelResolverView,
   isStyleKernelResolver,
@@ -156,7 +155,9 @@ test('M534 dist: contentDelegate spy stays at 0; kernel content rows are the onl
 
   // The view over the same facade keeps the delegate inert too.
   const view = createStyleKernelResolverView(facade);
-  assert.equal(view.styleKernelMode, STYLE_KERNEL_RESOLVER_VIEW_MODE);
+  assert.equal(view.name, 'style-kernel-resolver');
+  assert.equal(view.mode, facade.mode);
+  assert.equal(view.kernelFacade, facade);
   assert.equal(view.getPseudoContent(before, '::before', { viewport: VIEWPORT }).text, 'KERNEL-BEFORE');
   assert.equal(view.getPseudoContent(after, '::after', { viewport: VIEWPORT }).kind, 'none');
   assert.equal(view.getPseudoContent(plain, '::before', { viewport: VIEWPORT }), null);

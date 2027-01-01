@@ -78,7 +78,6 @@ function makeService(css, bodyHtml) {
   );
   const harness = createKernelTestHarness(compileCssTextsToRules([css]).rules);
   const resolver = {
-    get styleKernelMode() { return 'kernel'; },
     resolveNode: (node, opts) => {
       let top = node;
       while (top && top.parentNode) top = top.parentNode;

@@ -261,7 +261,7 @@ test('HOSTKR boot smoke: APR1 bytes + loaded unified core resolve init-time getC
     assert.ok(boot.runtimeHandle, 'assembly mounted');
     assert.equal(boot.runtimeHandle.doc, boot.doc, 'single shared document');
     assert.equal(boot.runtimeHandle.styleResolver.name, 'style-kernel-resolver');
-    assert.equal(boot.runtimeHandle.styleResolver.styleKernelMode, 'kernel');
+    assert.equal(boot.runtimeHandle.styleResolver.kernelFacade.mode, 'unified-core');
     assert.deepEqual(Array.from(boot.errors), []);
   } finally {
     boot.dispose();

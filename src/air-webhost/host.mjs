@@ -563,7 +563,6 @@ function makeFreshKernelBridge(facade, doc, defaultViewport) {
   }
   return {
     get name() { return facade.name; },
-    get styleKernelMode() { return 'kernel'; },
     get kernelFacade() { return facade; },
     get disposed() { return facade.disposed; },
     resolveTree: (root, opts) => facade.resolveTree(root, resolveOptionsOf(opts)),

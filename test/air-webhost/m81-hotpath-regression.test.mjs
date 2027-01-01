@@ -100,7 +100,6 @@ function kernelResolver(cssTexts) {
     return top;
   };
   const view = {
-    get styleKernelMode() { return 'kernel'; },
     get kernelFacade() { return harness.kernel; },
     resolveTree: (root, opts) => harness.resolveTree(root, resolveOptionsOf(opts)),
     resolveNode: (node, opts) => {

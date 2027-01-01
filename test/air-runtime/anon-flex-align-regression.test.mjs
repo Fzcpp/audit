@@ -6,7 +6,7 @@
 // from the grandparent content width (880) while the emit origin was the item's
 // own x (91), and host-aligned line offsets (glyph.x already includes the
 // text-align centering against the align width) were applied a second time.
-// Kernel-only (renderPlanMode 'kernel', dist unified core + StyleRecord v2
+// Kernel-only (kernel render-plan path, dist unified core + StyleRecord v2
 // rows). Pure Node; no Chrome.
 import test from 'node:test';
 import assert from 'node:assert/strict';

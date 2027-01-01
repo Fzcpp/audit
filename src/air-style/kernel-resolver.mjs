@@ -221,8 +221,6 @@ export const STYLE_KERNEL_RESOLVER_FACADE = STYLE_KERNEL_RESOLVER_NAME;
 /** Preferred (highest) schema rev the facade emits; negotiated down to 2 at
  * construction when the kernel binding rejects AST1 header bit5. */
 export const STYLE_KERNEL_RESOLVER_SCHEMA_REV = 3;
-/** Marker exposed by `createStyleKernelResolverView` (`view.styleKernelMode`). */
-export const STYLE_KERNEL_RESOLVER_VIEW_MODE = 'kernel';
 
 const WASM_SOURCE_KEYS = Object.freeze([
   'wasmBytes',
@@ -2907,7 +2905,7 @@ export const STYLE_KERNEL_RESOLVER_UNSUPPORTED_METHODS = Object.freeze(Object.ke
  *
  * @param {object} facade value returned by `createStyleKernelResolver`
  * @param {{ omit?: string[] }} [options]
- * @returns {object} frozen resolver-shaped view (`view.styleKernelMode === 'kernel'`)
+ * @returns {object} frozen resolver-shaped view (kernel-only, no JS engine fallback path)
  */
 export function createStyleKernelResolverView(facade, options = {}) {
   if (!isStyleKernelResolver(facade)) {
@@ -2946,7 +2944,7 @@ export function createStyleKernelResolverView(facade, options = {}) {
   }
   const view = {};
   for (const key of Object.keys(facade)) {
-    if (hidden.has(key) || key === 'styleKernelMode') continue;
+    if (hidden.has(key)) continue;
     const descriptor = Object.getOwnPropertyDescriptor(facade, key);
     if (descriptor && typeof descriptor.get === 'function') {
       Object.defineProperty(view, key, {
@@ -2970,12 +2968,6 @@ export function createStyleKernelResolverView(facade, options = {}) {
       });
     }
   }
-  Object.defineProperty(view, 'styleKernelMode', {
-    enumerable: true,
-    configurable: false,
-    writable: false,
-    value: STYLE_KERNEL_RESOLVER_VIEW_MODE,
-  });
   Object.defineProperty(view, 'kernelFacade', {
     enumerable: false,
     configurable: false,

@@ -1,6 +1,7 @@
 /**
  * M260 style-kernel resolver view (`createStyleKernelResolverView`): the
- * resolver-shaped view the assembly consumes in `styleKernelMode: 'kernel'`.
+ * resolver-shaped view the assembly consumes in kernel-only mode (no JS engine
+ * fallback path).
  * Covers the unsupported-member omission (fail-closed stubs never reached by
  * `typeof x === 'function'` consumers), supported-member forwarding, the
  * `omit` option for v1-slot consumers, and invalid-option negatives.
@@ -14,7 +15,6 @@ import { fileURLToPath } from 'node:url';
 import {
   STYLE_KERNEL_RESOLVER_BINDING_KEYS,
   STYLE_KERNEL_RESOLVER_UNSUPPORTED_METHODS,
-  STYLE_KERNEL_RESOLVER_VIEW_MODE,
   createStyleKernelResolver,
   createStyleKernelResolverView,
   isStyleKernelResolver,
@@ -86,7 +86,6 @@ test('M260 unsupported method list mirrors the facade fail-closed stubs', () => 
     assert.ok(STYLE_KERNEL_RESOLVER_BINDING_KEYS.includes(key), `binding keys include ${key}`);
   }
   assert.equal(Object.isFrozen(STYLE_KERNEL_RESOLVER_BINDING_KEYS), true);
-  assert.equal(STYLE_KERNEL_RESOLVER_VIEW_MODE, 'kernel');
   const facade = makeFacade();
   for (const name of EXPECTED_UNSUPPORTED) {
     assert.equal(typeof facade[name], 'function', `facade defines fail-closed stub ${name}`);
@@ -104,7 +103,6 @@ test('M260 resolver view omits unsupported members and forwards the supported su
   assert.equal(Object.isFrozen(view), true);
   assert.equal(isStyleKernelResolver(view), true);
   assert.equal(view.name, 'style-kernel-resolver');
-  assert.equal(view.styleKernelMode, 'kernel');
   assert.equal(view.mode, facade.mode);
   assert.equal(view.kernelKind, facade.kernelKind);
   assert.equal(view.kernelFacade, facade, 'kernelFacade exposes the underlying facade');
