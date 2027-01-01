@@ -23,7 +23,6 @@
 import {
   CSS_TRANSFORM_DETERMINANT_EPSILON,
   CSS_TRANSFORM_IDENTITY,
-  applyCssTransformMatrix,
   composeCssTransformMatrix,
   invertCssTransformMatrix,
   isIdentityCssTransformMatrix,
@@ -43,17 +42,42 @@ export const IDENTITY_TRANSFORM = CSS_TRANSFORM_IDENTITY;
 export const DEFAULT_TRANSFORM_ORIGIN = Object.freeze([0.5, 0.5]);
 export const TRANSFORM_DETERMINANT_EPSILON = CSS_TRANSFORM_DETERMINANT_EPSILON;
 
-function readPointInput(x, y) {
-  let px = x;
-  let py = y;
-  const yIsOptions = y !== null && typeof y === 'object';
-  if (x && typeof x === 'object' && (y === undefined || yIsOptions)) {
-    px = x.x;
-    py = x.y;
+const EMPTY_OPTIONS = Object.freeze({});
+
+function cleanZeroOut(value) {
+  return value === 0 ? 0 : value;
+}
+
+function copyRect(rect) {
+  return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+}
+
+// 纯有限 6 元组数组快路径判定（本模块与 transformPoint 输出的主流形态）。
+// 读取/校验任何一步抛错（如 getter 抛错）时返回 null 回退原归一化路径，
+// 保持「归一化绝不抛错、非法返回 null」口径。
+function tryPlainMatrixSix(v) {
+  try {
+    if (!Array.isArray(v) || v.length !== 6) return null;
+    if (v.pctW !== undefined || v.pctH !== undefined || v.pctX !== undefined || v.pctY !== undefined) return null;
+    for (let i = 0; i < 6; i += 1) {
+      const n = v[i];
+      if (typeof n !== 'number' || !Number.isFinite(n)) return null;
+    }
+    return v;
+  } catch {
+    return null;
   }
-  if (typeof px !== 'number' || !Number.isFinite(px)) return null;
-  if (typeof py !== 'number' || !Number.isFinite(py)) return null;
-  return { x: px, y: py };
+}
+
+function multiplyPlainMatrixSix(a, b) {
+  return [
+    cleanZeroOut(a[0] * b[0] + a[2] * b[1]),
+    cleanZeroOut(a[1] * b[0] + a[3] * b[1]),
+    cleanZeroOut(a[0] * b[2] + a[2] * b[3]),
+    cleanZeroOut(a[1] * b[2] + a[3] * b[3]),
+    cleanZeroOut(a[0] * b[4] + a[2] * b[5] + a[4]),
+    cleanZeroOut(a[1] * b[4] + a[3] * b[5] + a[5]),
+  ];
 }
 
 /**
@@ -78,23 +102,20 @@ export function normalizeTransformMatrix(raw, options = {}) {
  * @returns {number[]|null}
  */
 export function multiplyTransforms(m1, m2) {
+  // 纯有限 6 元组数组直接乘积，免两次 normalizeTransformMatrix；其余形态
+  // 仍走归一化路径（清洗口径一致：-0 归一为 +0）。
+  const plainA = tryPlainMatrixSix(m1);
+  if (plainA !== null) {
+    const plainB = tryPlainMatrixSix(m2);
+    if (plainB !== null) return multiplyPlainMatrixSix(plainA, plainB);
+  }
   const a = normalizeTransformMatrix(m1);
   const b = normalizeTransformMatrix(m2);
   if (!a || !b) return null;
-  // a/b 均已归一化为纯 6 元组时直接乘积，避免 multiplyCssTransformMatrices
-  // 再经 readPlainMatrixSix 逐元复读（清洗口径与 multiplyRaw 一致：-0 归一为 +0）。
   if (a.length === 6 && b.length === 6
     && a.pctW === undefined && a.pctH === undefined && a.pctX === undefined && a.pctY === undefined
     && b.pctW === undefined && b.pctH === undefined && b.pctX === undefined && b.pctY === undefined) {
-    const cz = (v) => (v === 0 ? 0 : v);
-    return [
-      cz(a[0] * b[0] + a[2] * b[1]),
-      cz(a[1] * b[0] + a[3] * b[1]),
-      cz(a[0] * b[2] + a[2] * b[3]),
-      cz(a[1] * b[2] + a[3] * b[3]),
-      cz(a[0] * b[4] + a[2] * b[5] + a[4]),
-      cz(a[1] * b[4] + a[3] * b[5] + a[5]),
-    ];
+    return multiplyPlainMatrixSix(a, b);
   }
   return multiplyCssTransformMatrices(a, b);
 }
@@ -129,11 +150,22 @@ export function inverseTransform(matrix) {
  * @returns {{x:number,y:number}|null}
  */
 export function transformPoint(matrix, x, y) {
-  const pt = readPointInput(x, y);
-  if (!pt) return null;
+  let px = x;
+  let py = y;
+  if (x && typeof x === 'object' && (y === undefined || (y !== null && typeof y === 'object'))) {
+    px = x.x;
+    py = x.y;
+  }
+  if (typeof px !== 'number' || !Number.isFinite(px)) return null;
+  if (typeof py !== 'number' || !Number.isFinite(py)) return null;
   const m = normalizeTransformMatrix(matrix);
   if (!m) return null;
-  return applyCssTransformMatrix(m, pt.x, pt.y);
+  // 归一化输出恒为 6 元组：内联仿射变换（与 applyCssTransformMatrix 同口径），
+  // 免 readPlainMatrixSix 复读与中间对象分配。
+  const outX = m[0] * px + m[2] * py + m[4];
+  const outY = m[1] * px + m[3] * py + m[5];
+  if (!Number.isFinite(outX) || !Number.isFinite(outY)) return null;
+  return { x: cleanZeroOut(outX), y: cleanZeroOut(outY) };
 }
 
 /**
@@ -144,18 +176,24 @@ export function transformPoint(matrix, x, y) {
  * @returns {{x:number,y:number}|null}
  */
 export function inverseTransformPoint(matrix, x, y) {
-  const pt = readPointInput(x, y);
-  if (!pt) return null;
+  let px = x;
+  let py = y;
+  if (x && typeof x === 'object' && (y === undefined || (y !== null && typeof y === 'object'))) {
+    px = x.x;
+    py = x.y;
+  }
+  if (typeof px !== 'number' || !Number.isFinite(px)) return null;
+  if (typeof py !== 'number' || !Number.isFinite(py)) return null;
   const m = normalizeTransformMatrix(matrix);
   if (!m) return null;
   // 内联求逆变换：与 inverseTransform 后 transformPoint 同口径（行列式门、
   // 非有限分量判空、-0 归一），但免中间逆矩阵数组与二次归一化。
   const det = m[0] * m[3] - m[1] * m[2];
   if (!Number.isFinite(det) || Math.abs(det) <= TRANSFORM_DETERMINANT_EPSILON) return null;
-  const outX = (m[3] * pt.x - m[2] * pt.y + (m[2] * m[5] - m[3] * m[4])) / det;
-  const outY = (-m[1] * pt.x + m[0] * pt.y + (m[1] * m[4] - m[0] * m[5])) / det;
+  const outX = (m[3] * px - m[2] * py + (m[2] * m[5] - m[3] * m[4])) / det;
+  const outY = (-m[1] * px + m[0] * py + (m[1] * m[4] - m[0] * m[5])) / det;
   if (!Number.isFinite(outX) || !Number.isFinite(outY)) return null;
-  return { x: outX === 0 ? 0 : outX, y: outY === 0 ? 0 : outY };
+  return { x: cleanZeroOut(outX), y: cleanZeroOut(outY) };
 }
 
 // 已归一化 6 元组的恒等判定（boxTransformParams 的 matrix 恒为归一化输出）。
@@ -164,9 +202,6 @@ function isIdentityNormalized6(m) {
 }
 
 const IDENTITY_DOC_MATRIX = Object.freeze([1, 0, 0, 1, 0, 0]);
-function identityDocMatrix() {
-  return IDENTITY_DOC_MATRIX.slice();
-}
 
 function isNoneTransformString(value) {
   return typeof value === 'string' && value.trim().toLowerCase() === 'none';
@@ -181,15 +216,15 @@ function hasPercentCoeffs(value) {
 
 function pointOptions(options, y) {
   const yOpts = y !== null && typeof y === 'object' && !Array.isArray(y) ? y : null;
-  const opts = options !== null && typeof options === 'object' ? options : {};
-  return yOpts ? { ...yOpts, ...opts } : opts;
+  const opts = options !== null && typeof options === 'object' ? options : EMPTY_OPTIONS;
+  if (!yOpts) return opts;
+  return opts === EMPTY_OPTIONS ? yOpts : { ...yOpts, ...opts };
 }
 
 function boxTransformParams(box, transform, options) {
   const rect = normalizeRect(box);
   if (!rect) return null;
-  const opts = options && typeof options === 'object' ? options : {};
-  const parseOpts = { ...opts, boxWidth: rect.width, boxHeight: rect.height };
+  const opts = options && typeof options === 'object' ? options : EMPTY_OPTIONS;
   let matrixRaw = transform;
   let originRaw = opts.origin !== undefined ? opts.origin : opts.transformOrigin;
   try {
@@ -215,12 +250,13 @@ function boxTransformParams(box, transform, options) {
     return null;
   }
   if (matrixRaw === null || matrixRaw === undefined || isNoneTransformString(matrixRaw)) {
-    return { rect, docMatrix: identityDocMatrix(), scroll: opts.scroll };
+    return { rect, docMatrix: IDENTITY_DOC_MATRIX, scroll: opts.scroll };
   }
+  const parseOpts = { ...opts, boxWidth: rect.width, boxHeight: rect.height };
   const matrix = normalizeTransformMatrix(matrixRaw, parseOpts);
   if (!matrix) return null;
   if (isIdentityNormalized6(matrix)) {
-    return { rect, docMatrix: identityDocMatrix(), scroll: opts.scroll };
+    return { rect, docMatrix: IDENTITY_DOC_MATRIX, scroll: opts.scroll };
   }
   const docMatrix = composeTransformMatrix(
     matrix,
@@ -242,20 +278,26 @@ function boxTransformParams(box, transform, options) {
  * @param {{ origin?: any, transformOrigin?: any, scroll?: any }} [options]
  * @returns {{x:number,y:number}|null}
  */
-export function localToDocumentPoint(box, transform, x, y, options = {}) {
-  const pt = readPointInput(x, y);
-  if (!pt) return null;
+export function localToDocumentPoint(box, transform, x, y, options = EMPTY_OPTIONS) {
+  let px = x;
+  let py = y;
+  if (x && typeof x === 'object' && (y === undefined || (y !== null && typeof y === 'object'))) {
+    px = x.x;
+    py = x.y;
+  }
+  if (typeof px !== 'number' || !Number.isFinite(px)) return null;
+  if (typeof py !== 'number' || !Number.isFinite(py)) return null;
   const params = boxTransformParams(box, transform, pointOptions(options, y));
   if (!params) return null;
   // docMatrix 恒为归一化 6 元组：直接内联仿射变换，免 transformPoint 的
   // 二次归一化与点对象往返；非有限结果收敛为 null 与原口径一致。
   const m = params.docMatrix;
-  const docX = params.rect.x + pt.x;
-  const docY = params.rect.y + pt.y;
+  const docX = params.rect.x + px;
+  const docY = params.rect.y + py;
   const outX = m[0] * docX + m[2] * docY + m[4];
   const outY = m[1] * docX + m[3] * docY + m[5];
   if (!Number.isFinite(outX) || !Number.isFinite(outY)) return null;
-  return { x: outX === 0 ? 0 : outX, y: outY === 0 ? 0 : outY };
+  return { x: cleanZeroOut(outX), y: cleanZeroOut(outY) };
 }
 
 /**
@@ -269,9 +311,15 @@ export function localToDocumentPoint(box, transform, x, y, options = {}) {
  * @param {{ origin?: any, transformOrigin?: any, scroll?: any }} [options]
  * @returns {{x:number,y:number}|null}
  */
-export function documentToLocalPoint(box, transform, x, y, options = {}) {
-  const pt = readPointInput(x, y);
-  if (!pt) return null;
+export function documentToLocalPoint(box, transform, x, y, options = EMPTY_OPTIONS) {
+  let px = x;
+  let py = y;
+  if (x && typeof x === 'object' && (y === undefined || (y !== null && typeof y === 'object'))) {
+    px = x.x;
+    py = x.y;
+  }
+  if (typeof px !== 'number' || !Number.isFinite(px)) return null;
+  if (typeof py !== 'number' || !Number.isFinite(py)) return null;
   const params = boxTransformParams(box, transform, pointOptions(options, y));
   if (!params) return null;
   // docMatrix 恒为归一化 6 元组：内联求逆后直接变换（与 inverseTransformPoint
@@ -279,12 +327,12 @@ export function documentToLocalPoint(box, transform, x, y, options = {}) {
   const m = params.docMatrix;
   const det = m[0] * m[3] - m[1] * m[2];
   if (!Number.isFinite(det) || Math.abs(det) <= TRANSFORM_DETERMINANT_EPSILON) return null;
-  const invX = (m[3] * pt.x - m[2] * pt.y + (m[2] * m[5] - m[3] * m[4])) / det;
-  const invY = (-m[1] * pt.x + m[0] * pt.y + (m[1] * m[4] - m[0] * m[5])) / det;
+  const invX = (m[3] * px - m[2] * py + (m[2] * m[5] - m[3] * m[4])) / det;
+  const invY = (-m[1] * px + m[0] * py + (m[1] * m[4] - m[0] * m[5])) / det;
   const outX = invX - params.rect.x;
   const outY = invY - params.rect.y;
   if (!Number.isFinite(outX) || !Number.isFinite(outY)) return null;
-  return { x: outX === 0 ? 0 : outX, y: outY === 0 ? 0 : outY };
+  return { x: cleanZeroOut(outX), y: cleanZeroOut(outY) };
 }
 
 /**
@@ -297,7 +345,7 @@ export function documentToLocalPoint(box, transform, x, y, options = {}) {
  * @param {{ origin?: any, transformOrigin?: any, scroll?: any }} [options]
  * @returns {{x:number,y:number}|null}
  */
-export function localToScreenPoint(box, transform, x, y, options = {}) {
+export function localToScreenPoint(box, transform, x, y, options = EMPTY_OPTIONS) {
   const effOpts = pointOptions(options, y);
   const docPt = localToDocumentPoint(box, transform, x, y, effOpts);
   if (!docPt) return null;
@@ -316,7 +364,7 @@ export function localToScreenPoint(box, transform, x, y, options = {}) {
  * @param {{ origin?: any, transformOrigin?: any, scroll?: any }} [options]
  * @returns {{x:number,y:number}|null}
  */
-export function screenToLocalPoint(box, transform, x, y, options = {}) {
+export function screenToLocalPoint(box, transform, x, y, options = EMPTY_OPTIONS) {
   const effOpts = pointOptions(options, y);
   let docPt = null;
   if (x && typeof x === 'object' && (y === undefined || (y !== null && typeof y === 'object'))) {
@@ -339,9 +387,9 @@ export function screenToLocalPoint(box, transform, x, y, options = {}) {
  * @param {{ origin?: any, transformOrigin?: any, scroll?: any }} [options]
  * @returns {{x:number,y:number}|null}
  */
-export function offsetPointOf(box, transform, point, options = {}) {
+export function offsetPointOf(box, transform, point, options = EMPTY_OPTIONS) {
   if (!point || typeof point !== 'object') return null;
-  const opts = options && typeof options === 'object' ? options : {};
+  const opts = options && typeof options === 'object' ? options : EMPTY_OPTIONS;
   const docPt = normalizeClientPoint(point, opts.scroll);
   if (!docPt) return null;
   return documentToLocalPoint(box, transform, docPt.x, docPt.y, opts);
@@ -409,13 +457,12 @@ export function transformRectAabb(rect, matrix) {
  * @param {{ origin?: any, transformOrigin?: any, boxWidth?: number, boxHeight?: number }} [options]
  * @returns {{x:number,y:number,width:number,height:number}|null}
  */
-export function getHitRect(box, transform, options = {}) {
+export function getHitRect(box, transform, options = EMPTY_OPTIONS) {
   const rect = normalizeRect(box);
   if (!rect) return null;
-  const copy = () => ({ x: rect.x, y: rect.y, width: rect.width, height: rect.height });
-  if (transform === null || transform === undefined) return copy();
-  if (typeof transform === 'string' && transform.trim().toLowerCase() === 'none') return copy();
-  const opts = options && typeof options === 'object' ? options : {};
+  if (transform === null || transform === undefined) return copyRect(rect);
+  if (typeof transform === 'string' && transform.trim().toLowerCase() === 'none') return copyRect(rect);
+  const opts = options && typeof options === 'object' ? options : EMPTY_OPTIONS;
   const parseOpts = {
     ...opts,
     boxWidth: rect.width,
