@@ -108,7 +108,6 @@ export const SVG_CORE_CAPABILITY = Object.freeze({
 // S5-7b (M484): ABI 5 known capability mask (bits 1..30 = 0x7ffffffe), the
 // exact mask reported by the committed dist core.
 export const SVG_CORE_KNOWN_CAPABILITIES = 0x7ffffffe;
-export const SVG_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
 export const SVG_CORE_KNOWN_CAPABILITIES_V5 = 0x7ffffffe;
 export const SVG_CORE_MAX_INPUT_BYTES = 64 * 1024 * 1024;
 export const SVG_CORE_MAX_INPUT_WORDS = SVG_CORE_MAX_INPUT_BYTES / 4;
