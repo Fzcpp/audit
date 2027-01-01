@@ -304,6 +304,7 @@ pub(crate) struct ComputedEntry {
     pub font_size: f64,
     pub root_font_size_for_children: f64,
     pub font_weight: f64,
+    pub line_height: f64,
     pub letter_spacing: f64,
     pub color: Color,
     pub raw_custom: BTreeMap<String, String>,
@@ -360,6 +361,7 @@ impl Default for ComputedEntry {
             font_size: 16.0,
             root_font_size_for_children: 16.0,
             font_weight: 400.0,
+            line_height: 19.2,
             letter_spacing: 0.0,
             color: Color::BLACK,
             raw_custom: BTreeMap::new(),
@@ -2355,11 +2357,23 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
     // line-height
     let mut line_height = font_size * 1.2;
     if let Some(raw) = effective.get("line-height") {
-        if let Some(lh) = resolve_line_height(raw, font_size, parent_font_size, rem_base, viewport_w, viewport_h, tree.safe_area) {
+        let low = trim_ws(raw).to_lowercase();
+        let inherited = (!longhands.contains_key("line-height") && !initial_set.contains("line-height"))
+            || inherited_longhands.contains("line-height");
+        let is_factor = low == "normal" || is_number_token(&low);
+        let resolved = if inherited && !is_factor {
+            parent.map(|p| p.line_height)
+        } else {
+            None
+        };
+        if let Some(lh) = resolved {
+            line_height = lh;
+        } else if let Some(lh) = resolve_line_height(raw, font_size, parent_font_size, rem_base, viewport_w, viewport_h, tree.safe_area) {
             line_height = lh;
         }
     }
     rec.write_f32(L_LINE_HEIGHT, line_height);
+    entry.line_height = line_height;
 
     // letter-spacing
     let mut letter_spacing = if initial_set.contains("letter-spacing") {
@@ -2377,7 +2391,9 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             if s == "normal" {
                 letter_spacing = 0.0;
             } else {
-                let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
+                let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h)
+                    .with_percent_base(font_size)
+                    .with_safe_area(tree.safe_area);
                 if let Some(px) = resolve_px_value(raw, &ctx) {
                     letter_spacing = px;
                 }

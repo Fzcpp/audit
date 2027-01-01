@@ -63,7 +63,7 @@ function findByClass(node, cls) {
 }
 
 // 1a (P1): inherited line-height <em> length inherits the parent's computed px.
-test('M1057 inherited line-height em length inherits computed px at every depth', { todo: 'kernel style carrier gap (Rust): line-height em folds against the parent font-size (1.5em at 20px emits 24px = 1.5*16) instead of the element own font-size; needs the style-kernel line-height emitter to resolve em against own font-size' }, () => {
+test('M1057 inherited line-height em length inherits computed px at every depth', () => {
   const { doc, hooks } = setup(
     '<div class="p"><span class="c">x</span></div>'
     + '<div class="gp"><div class="mid"><span class="gc">y</span></div></div>',
@@ -84,7 +84,7 @@ test('M1057 inherited line-height em length inherits computed px at every depth'
 });
 
 // 1a counterpart: inherited % line-height length behaves the same way.
-test('M1057 inherited line-height % length inherits computed px at every depth', { todo: 'kernel style carrier gap (Rust): descendants inherit the raw percentage line-height and recompute it against their own font-size (150% at 30px emits 45px) instead of inheriting the declaring ancestor computed 30px; needs a computed-px line-height inheritance carrier in the style kernel' }, () => {
+test('M1057 inherited line-height % length inherits computed px at every depth', () => {
   const { doc, hooks } = setup(
     '<div class="gp"><div class="mid"><span class="gc">y</span></div></div>',
     [
@@ -117,7 +117,7 @@ test('M1057 inherited unitless line-height factor applies per-element font-size 
 
 // 1b (P1): multi-generation inherited letter-spacing % never hits the
 // resolver's viewport-width slot (80px at VP width 800).
-test('M1057 inherited letter-spacing % resolves at declaring ancestor, identical through 3 generations', { todo: 'kernel style carrier gap (Rust): letter-spacing percentage folds against the viewport width (10% at 800px viewport emits 80px) instead of the element font-size (2px); needs the style-kernel letter-spacing resolver to use a font-size percent base' }, () => {
+test('M1057 inherited letter-spacing % resolves at declaring ancestor, identical through 3 generations', () => {
   const { doc, hooks } = setup(
     '<div class="gp"><div class="p"><span class="c">x</span></div></div>',
     [
@@ -262,7 +262,7 @@ test('M1057 calc() letter-spacing stays the inherited value through a non-declar
 
 // Round-1 P1 residue: calc() line-height inherits identically at every
 // depth (the resolver-folded slot), never jumping mid-chain.
-test('M1057 calc() line-height is identical at every depth (no mid-chain jump)', { todo: 'kernel style carrier gap (Rust): a calc() line-height is re-folded per descendant against its own font-size (32px at 20px font emits 40px at 30px font) instead of inheriting the declaring ancestor computed px; same computed-px line-height inheritance carrier as the percentage case' }, () => {
+test('M1057 calc() line-height is identical at every depth (no mid-chain jump)', () => {
   const { doc, hooks } = setup(
     '<div class="gp"><div class="m"><span class="gc">y</span></div></div>',
     [

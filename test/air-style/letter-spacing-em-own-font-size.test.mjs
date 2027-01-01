@@ -92,12 +92,12 @@ test('explicit letter-spacing: inherit passes parent computed px', () => {
   r.dispose();
 });
 
-test('letter-spacing % keeps viewport-width percent base unchanged', () => {
+test('letter-spacing % resolves against element font-size', () => {
   const r = harness();
   const child = el('span', { style: { fontSize: '15px', letterSpacing: '1%' } });
   const root = el('div', { style: { fontSize: '16px' }, children: [child] });
   const res = r.resolveTree(root, { viewport: VP });
-  assert.equal(f(styleOf(res, child), V2_LENGTH_WORD.LETTER_SPACING), 10);
+  approx(f(styleOf(res, child), V2_LENGTH_WORD.LETTER_SPACING), 0.15);
   r.dispose();
 });
 

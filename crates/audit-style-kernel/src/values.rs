@@ -7695,7 +7695,7 @@ pub fn resolve_font_weight(raw: &str, parent_weight: f64) -> Option<f64> {
     }
 }
 
-pub fn resolve_line_height(raw: &str, font_size: f64, parent_font_size: f64, root_font_size: f64, viewport_w: f64, viewport_h: f64, safe_area: [f64; 4]) -> Option<f64> {
+pub fn resolve_line_height(raw: &str, font_size: f64, _parent_font_size: f64, root_font_size: f64, viewport_w: f64, viewport_h: f64, safe_area: [f64; 4]) -> Option<f64> {
     let s = trim_ws(raw).to_lowercase();
     if s.is_empty() {
         return None;
@@ -7714,7 +7714,7 @@ pub fn resolve_line_height(raw: &str, font_size: f64, parent_font_size: f64, roo
     if len.unit == LenUnit::Calc {
         let res = evaluate_calc(
             &len.expression,
-            &LengthCtx::new(parent_font_size, root_font_size, viewport_w, viewport_h)
+            &LengthCtx::new(font_size, root_font_size, viewport_w, viewport_h)
                 .with_percent_base(font_size)
                 .with_safe_area(safe_area),
         )?;
@@ -7728,7 +7728,7 @@ pub fn resolve_line_height(raw: &str, font_size: f64, parent_font_size: f64, roo
     }
     let px = resolve_length(
         &len,
-        &LengthCtx::new(parent_font_size, root_font_size, viewport_w, viewport_h)
+        &LengthCtx::new(font_size, root_font_size, viewport_w, viewport_h)
             .with_percent_base(font_size)
             .with_safe_area(safe_area),
     )?;
