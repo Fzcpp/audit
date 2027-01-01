@@ -19,7 +19,8 @@
  *      / limit / malformed output / staging failure never falls back to the
  *      JS parser (entries stay untouched, typed InlineCoreAdapterError);
  *   5. VStyleDeclaration brand identity (`instanceof`, prototype), unbound
- *      fail-closed contract and hit-test `readStyleInfo` compatibility.
+ *      fail-closed contract and production hit-style exclusion / kernel
+ *      hit-test compatibility.
  */
 
 import test, { afterEach } from 'node:test';
@@ -45,7 +46,8 @@ import {
   resolveInlineCoreAdapter,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
-import { readStyleInfo, hitTestDocument } from '../../src/air-input/hit-test.mjs';
+import { readHitStyleExclusion } from '../../src/air-input/hit1-pack.mjs';
+import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { toCamelStyleProp } from '../../src/air-vnode/helpers.mjs';
 
@@ -1021,7 +1023,7 @@ test('M571 unbound fail-closed + brand identity and named exports unchanged', ()
   ]);
 });
 
-test('M507 hit-test compatibility: readStyleInfo / hitTestDocument unchanged unbound and bound', () => {
+test('M507 hit-test compatibility: style-record reads and kernel hit testing stay unchanged unbound and bound', () => {
   const read = (provider, css, prop, value) => {
     return withProvider(provider, () => {
       const doc = createVirtualDocument();
@@ -1030,7 +1032,7 @@ test('M507 hit-test compatibility: readStyleInfo / hitTestDocument unchanged unb
       if (css !== null) el.style.cssText = css;
       if (prop !== null) el.style[prop] = value;
       assert.ok(el.style instanceof VStyleDeclaration);
-      return withProvider(null, () => readStyleInfo(el.style));
+      return withProvider(null, () => readHitStyleExclusion(el.style));
     });
   };
 
@@ -1038,10 +1040,8 @@ test('M507 hit-test compatibility: readStyleInfo / hitTestDocument unchanged unb
   const boundInfo = read(v5Binding, css, null, null);
   assert.equal(boundInfo.displayNone, true);
   assert.equal(boundInfo.visibilityHidden, true);
-  assert.equal(boundInfo.overflowClipX, true);
-  assert.equal(boundInfo.overflowClipY, true);
 
-  // Unbound declarations fail closed on CSS writes; readStyleInfo still works on pre-seeded entries.
+  // Unbound declarations fail closed on CSS writes; style-record reads still work on pre-seeded entries.
   withProvider(null, () => {
     const doc = createVirtualDocument();
     const el = doc.createElement('div');
@@ -1050,18 +1050,16 @@ test('M507 hit-test compatibility: readStyleInfo / hitTestDocument unchanged unb
       (err) => err instanceof InlineCoreAdapterError && err.code === INLINE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
     );
     el.style._entries = v5Adapter.parseCssText(css);
-    const info = readStyleInfo(el.style);
+    const info = readHitStyleExclusion(el.style);
     assert.equal(info.displayNone, true);
     assert.equal(info.visibilityHidden, true);
-    assert.equal(info.overflowClipX, true);
-    assert.equal(info.overflowClipY, true);
   });
 
-  // Property assignment path through the bound adapter feeds hit-test reads.
+  // Property assignment path through the bound adapter feeds hit-style exclusion reads.
   const assigned = read(v5Binding, null, 'display', 'none');
   assert.equal(assigned.displayNone, true);
 
-  // Basic hitTestDocument run still resolves targets.
+  // Basic kernel hit test run still resolves targets (overlapping boxes: front wins).
   withProvider(v5Binding, () => {
     const doc = createVirtualDocument();
     doc.body.innerHTML = '<div id="back"></div><div id="front"></div>';
@@ -1070,9 +1068,17 @@ test('M507 hit-test compatibility: readStyleInfo / hitTestDocument unchanged unb
     back.style.cssText = 'display: block';
     front.style.setProperty('display', 'block');
     const layout = new Map([[back, { x: 0, y: 0, width: 100, height: 100 }], [front, { x: 50, y: 50, width: 100, height: 100 }]]);
-    const hit = hitTestDocument({ doc, x: 60, y: 60, getLayoutOf: (n) => layout.get(n) || null });
-    assert.ok(hit);
-    assert.equal(hit.target, front);
+    const adapter = createHitCoreAdapter({ core: { exports: ex, memory: ex.memory } });
+    try {
+      const hit = adapter.hitTestDocument({ doc, x: 60, y: 60, getLayoutOf: (n) => layout.get(n) || null });
+      assert.ok(hit);
+      assert.equal(hit.target, front);
+      assert.equal(hit.path[0], doc.documentElement);
+      assert.equal(hit.path[hit.path.length - 1], front);
+      assert.deepEqual(hit.path.slice(1, -1), [doc.body]);
+    } finally {
+      adapter.dispose();
+    }
   });
 });
 

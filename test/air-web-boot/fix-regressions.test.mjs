@@ -2,7 +2,9 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
-import { readStyleInfo } from '../../src/air-input/hit-test.mjs';
+import { readHitStyleExclusion } from '../../src/air-input/hit1-pack.mjs';
+import { STYLE_V2_KIND, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { POINTER_EVENTS, VISIBILITY } from '../../src/air-contracts/style-contract.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
@@ -375,11 +377,26 @@ test('P1-3 hit testing honors stylesheet pointer-events, z-index and visibility 
     const btn2 = boot.doc.getElementById('btn2');
     const resolver = boot.runtimeHandle.styleResolver;
     const rowOf = (node) => resolver.getStyleRecordV2(node) || resolver.resolveNode(node, { viewport: boot.viewport });
+    const zIndexOf = (row) => {
+      assert.ok(row instanceof Uint32Array && row.length === 128, 'resolved StyleRecord v2 row available for live node');
+      const kind = row[STYLE_V2_WORD.Z_INDEX_KIND] >>> 0;
+      return kind === STYLE_V2_KIND.zIndex.integer ? (row[STYLE_V2_WORD.Z_INDEX_VALUE] | 0) : 0;
+    };
+    const pointerNoneOf = (row) => {
+      assert.ok(row instanceof Uint32Array && row.length === 128, 'resolved StyleRecord v2 row available for live node');
+      return (row[STYLE_V2_PAINT_WORD.POINTER_EVENTS] >>> 0) === POINTER_EVENTS.NONE;
+    };
+    const visibilityHiddenOf = (row) => {
+      assert.ok(row instanceof Uint32Array && row.length === 128, 'resolved StyleRecord v2 row available for live node');
+      const code = row[STYLE_V2_PAINT_WORD.VISIBILITY] >>> 0;
+      return code === VISIBILITY.HIDDEN || code === VISIBILITY.COLLAPSE;
+    };
     assert.ok(rowOf(btn), 'resolved StyleRecord v2 available for live node');
-    assert.equal(readStyleInfo(rowOf(btn)).zIndex, 10);
-    assert.equal(readStyleInfo(rowOf(fx)).pointerEventsNone, true, 'stylesheet pointer-events:none resolved');
-    assert.equal(readStyleInfo(rowOf(vis)).visibilityHidden, true, 'stylesheet visibility:hidden resolved');
-    assert.equal(readStyleInfo(rowOf(zhigh)).zIndex, 30);
+    assert.equal(zIndexOf(rowOf(btn)), 10);
+    assert.equal(pointerNoneOf(rowOf(fx)), true, 'stylesheet pointer-events:none resolved');
+    assert.equal(visibilityHiddenOf(rowOf(vis)), true, 'stylesheet visibility:hidden resolved');
+    assert.equal(readHitStyleExclusion(rowOf(vis)).visibilityHidden, true, 'production style exclusion reader agrees on visibility:hidden');
+    assert.equal(zIndexOf(rowOf(zhigh)), 30);
 
     const rect = btn.getBoundingClientRect();
     assert.equal(rect.width, 100);

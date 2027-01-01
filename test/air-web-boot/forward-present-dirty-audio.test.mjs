@@ -6,7 +6,6 @@ import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createAudioShim } from '../../src/air-audio/index.mjs';
-import { hitTestDocument } from '../../src/air-input/hit-test.mjs';
 import { IMAGE_PAGE_BASE } from '../../src/air-assembly/image-resources.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
@@ -979,15 +978,15 @@ test('real assembly runtime layout hits preserve ancestor clipRect so clipped ch
     assert.ok(innerRect.clipRect, 'runtime hit preserves clipRect from the captured layout snapshot');
     assert.ok(innerRect.clipRect.width > 0 && innerRect.clipRect.width <= 100);
     assert.ok(innerRect.clipRect.height > 0 && innerRect.clipRect.height <= 50);
-    const clippedHit = hitTestDocument({ doc: boot.doc, x: 10, y: 210 });
+    const clippedHit = boot.doc.elementFromPoint(10, 210);
     assert.equal(
-      clippedHit && clippedHit.target && clippedHit.target.id,
+      clippedHit ? clippedHit.id : null,
       null,
       'child positioned outside the overflow:hidden box is not hittable',
     );
-    const visibleHit = hitTestDocument({ doc: boot.doc, x: 40, y: 10 });
-    assert.ok(visibleHit && visibleHit.target, 'visible sibling inside the clip box is hittable');
-    assert.equal(visibleHit.target.id, 'visible');
+    const visibleHit = boot.doc.elementFromPoint(40, 10);
+    assert.ok(visibleHit, 'visible sibling inside the clip box is hittable');
+    assert.equal(visibleHit.id, 'visible');
   } finally {
     boot.dispose();
   }
