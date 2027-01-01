@@ -3391,6 +3391,9 @@ function ust1PushRow(ctx, kind, row) {
 }
 
 const UST1_POOL_CATEGORIES = Object.freeze(['resources', 'fontFamilies', 'keyframes', 'properties', 'gridLineNames']);
+const UST1_TRACK_NAME_KEYS = Object.freeze(['min', 'max', 'fitValue']);
+const UST1_TRACK_LIST_KEYS = Object.freeze(['tracks', 'columnTracks', 'rowTracks', 'autoColumns', 'autoRows']);
+const UST1_GRID_LINE_KEYS = Object.freeze(['columnStart', 'columnEnd', 'rowStart', 'rowEnd']);
 
 // Build id->string lookup arrays for UST1 pool remapping. The JS resolver keeps
 // live string->1-based-id interner maps; the style kernel decodes 0-based
@@ -3398,33 +3401,37 @@ const UST1_POOL_CATEGORIES = Object.freeze(['resources', 'fontFamilies', 'keyfra
 // entries win when present, and the kernel pool only fills gaps (string
 // elements only; non-string pool entries keep the interner-only behavior).
 function ust1CategoryPools(sideTables) {
-  const pools = {};
-  for (const category of UST1_POOL_CATEGORIES) pools[category] = null;
+  const pools = { resources: null, fontFamilies: null, keyframes: null, properties: null, gridLineNames: null };
   if (!sideTables || typeof sideTables !== 'object') return pools;
   let interner = null;
   try { interner = getStyleRecordV2Interner(sideTables); } catch (_internerErr) { interner = null; }
   for (const category of UST1_POOL_CATEGORIES) {
     let byId = null;
+    let last = 0;
     const source = interner && typeof interner === 'object' ? interner[category] : null;
     if (source && typeof source.forEach === 'function') {
       try {
-        source.forEach((id, text) => {
-          if (Number.isInteger(id) && id > 0 && typeof text === 'string') {
-            if (!byId) byId = [];
-            byId[id] = text;
-          }
-        });
+        if (source.size !== 0) {
+          source.forEach((id, text) => {
+            if (Number.isInteger(id) && id > 0 && typeof text === 'string') {
+              if (!byId) byId = [];
+              byId[id] = text;
+              if (id > last) last = id;
+            }
+          });
+        }
       } catch (_poolErr) { /* fall through to the kernel pool below */ }
     }
     const raw = sideTables[category];
-    if (Array.isArray(raw)) {
+    if (Array.isArray(raw) && raw.length > 0) {
+      if (!byId) byId = new Array(raw.length + 1);
       for (let i = 0; i < raw.length; i += 1) {
         const value = raw[i];
         if (typeof value !== 'string' || value.length === 0) continue;
-        if (!byId) byId = [];
-        if (typeof byId[i + 1] !== 'string') byId[i + 1] = value;
+        if (typeof byId[i + 1] !== 'string') { byId[i + 1] = value; if (i + 1 > last) last = i + 1; }
       }
     }
+    if (byId) { if (last === 0) byId = null; else if (byId.length !== last + 1) byId.length = last + 1; }
     pools[category] = byId;
   }
   return pools;
@@ -3450,7 +3457,8 @@ function ust1RemapTrackNames(ctx, node, label, depth = 0) {
       node.nameIds[i] = ust1RemapStringId(ctx, 'gridLineNames', node.nameIds[i], label + '.nameIds[' + i + ']');
     }
   }
-  for (const key of ['min', 'max', 'fitValue']) {
+  for (let k = 0; k < UST1_TRACK_NAME_KEYS.length; k += 1) {
+    const key = UST1_TRACK_NAME_KEYS[k];
     if (node[key] && typeof node[key] === 'object') {
       ust1RemapTrackNames(ctx, node[key], label + '.' + key, depth + 1);
     }
@@ -3502,14 +3510,16 @@ function appendResolverUst1Tables(ctx, sideTables) {
           // Dead wire fields removed by M224: never forward them.
           delete row.templateAreas;
           delete row.area;
-          for (const key of ['tracks', 'columnTracks', 'rowTracks', 'autoColumns', 'autoRows']) {
+          for (let k = 0; k < UST1_TRACK_LIST_KEYS.length; k += 1) {
+            const key = UST1_TRACK_LIST_KEYS[k];
             if (Array.isArray(row[key])) {
               for (let t = 0; t < row[key].length; t += 1) {
                 ust1RemapTrackNames(ctx, row[key][t], label + '.' + key + '[' + t + ']');
               }
             }
           }
-          for (const key of ['columnStart', 'columnEnd', 'rowStart', 'rowEnd']) {
+          for (let k = 0; k < UST1_GRID_LINE_KEYS.length; k += 1) {
+            const key = UST1_GRID_LINE_KEYS[k];
             if (row[key] && typeof row[key] === 'object') {
               row[key].name = ust1RemapStringId(ctx, 'gridLineNames', row[key].name, label + '.' + key + '.name');
             }
