@@ -317,6 +317,11 @@ export function isConicGradientLayer(layer) {
   return classifyBackgroundLayer(layer) === 'conic';
 }
 
+const CONIC_ANGLE_TOKEN_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/i;
+const CONIC_ANGLE_LOWER_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/;
+const VAR_CALL_TOKEN_RE = /^var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,\s*([\s\S]*?))?\s*\)$/i;
+const BG_REPEAT_SPLIT_RE = /\s+/;
+
 const BG_REPEAT_STYLES = new Set(['repeat', 'no-repeat', 'repeat-x', 'repeat-y', 'round', 'space']);
 const BG_REPEAT_AXIS_KEYWORDS = new Set(['repeat', 'no-repeat', 'round', 'space']);
 const BG_REPEAT_AXIS_CANONICAL = new Map([
@@ -341,7 +346,9 @@ export function normalizeBackgroundRepeatEntry(layer) {
     if (!layer || typeof layer !== 'object') return null;
     const fromString = (raw) => {
       if (typeof raw !== 'string') return null;
-      const tokens = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      const trimmed = raw.trim().toLowerCase();
+      if (!trimmed) return null;
+      const tokens = trimmed.split(BG_REPEAT_SPLIT_RE);
       if (tokens.length === 1) {
         if (tokens[0] === 'repeat-x') return { x: 'repeat', y: 'no-repeat' };
         if (tokens[0] === 'repeat-y') return { x: 'no-repeat', y: 'repeat' };
@@ -489,7 +496,7 @@ function paintableConicLayer(layer, vars) {
     if (typeof raw === 'number' && Number.isFinite(raw)) {
       angle = raw;
     } else if (typeof raw === 'string') {
-      const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/i.exec(raw.trim());
+      const match = CONIC_ANGLE_TOKEN_RE.exec(raw.trim());
       if (match) {
         const value = Number(match[1]);
         const unit = match[2].toLowerCase();
@@ -551,7 +558,7 @@ function concreteConicStopOffset(stop, vars) {
     if (typeof token !== 'string') return null;
     let text = token.trim();
     for (let depth = 0; depth < 8; depth += 1) {
-      const match = /^var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,\s*([\s\S]*?))?\s*\)$/i.exec(text);
+      const match = VAR_CALL_TOKEN_RE.exec(text);
       if (!match) return text;
       const raw = lookup(match[1]);
       if (raw === undefined || raw === null) {
@@ -571,7 +578,7 @@ function concreteConicStopOffset(stop, vars) {
       const n = Number(text.slice(0, -1));
       return Number.isFinite(n) ? n / 100 : null;
     }
-    const angle = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/.exec(text);
+    const angle = CONIC_ANGLE_LOWER_RE.exec(text);
     if (angle) {
       const value = Number(angle[1]);
       if (!Number.isFinite(value)) return null;
@@ -833,7 +840,179 @@ function attachConicParamsToLayersInner(layers, vars, skipIndices) {
  * @param {Array<object>|null|undefined} layers
  * @returns {Array<object>|null|undefined} new list when a layer was rewritten, otherwise the input
  */
+const ADAPT_LAYERS_CACHE_LIMIT = 256;
+const ADAPT_LAYERS_MAX_ITEMS = 64;
+const adaptLayersCache = new Map();
+
+function readAdaptLayerSignature(item) {
+  const sig = [item];
+  if (!item || typeof item !== 'object') return sig;
+  const typeRead = safeGet(item, 'type');
+  if (!typeRead.ok) return null;
+  sig.push(typeRead.value);
+  for (const field of [
+    'backgroundRepeat', 'repeat', 'repeatX', 'repeatString', 'backgroundGeometry',
+    'size', 'position', 'origin', 'clip', 'backgroundSize', 'backgroundPosition',
+    'backgroundOrigin', 'backgroundClip', 'conicStops', 'conicResolved',
+  ]) {
+    const read = safeGet(item, field);
+    if (!read.ok) return null;
+    const value = read.value;
+    sig.push(value);
+    if (value && typeof value === 'object') {
+      sig.push(value.x, value.y, value.repeat, JSON.stringify(value));
+    } else {
+      sig.push(undefined, undefined, undefined, undefined);
+    }
+  }
+  if (typeRead.value !== 'gradient') return sig;
+  const gradientRead = safeGet(item, 'gradient');
+  if (!gradientRead.ok) return null;
+  const gradient = gradientRead.value;
+  sig.push(gradient);
+  if (!gradient || typeof gradient !== 'object') return sig;
+  for (const field of ['type', 'kind', 'gradientType', 'angle', 'angleDeg', 'fromAngleDeg', 'from', 'descriptor', 'repeating']) {
+    const read = safeGet(gradient, field);
+    if (!read.ok) return null;
+    sig.push(read.value);
+  }
+  const stopsRead = safeGet(gradient, 'stops');
+  if (!stopsRead.ok) return null;
+  const stops = stopsRead.value;
+  sig.push(stops);
+  if (!safeIsArray(stops)) return sig;
+  if (stops.length > 64) return null;
+  sig.push(stops.length);
+  for (let i = 0; i < stops.length; i += 1) {
+    const stopRead = safeGet(stops, i);
+    if (!stopRead.ok) return null;
+    const stop = stopRead.value;
+    sig.push(stop);
+    if (!stop || typeof stop !== 'object') {
+      for (let k = 0; k < 21; k += 1) sig.push(undefined);
+      continue;
+    }
+    for (const field of ['position', 'offset', 'length', 'rawPosition', 'raw']) {
+      const read = safeGet(stop, field);
+      if (!read.ok) return null;
+      const value = read.value;
+      sig.push(value);
+      if (value && typeof value === 'object' && !safeIsArray(value)) {
+        sig.push(value.value, value.unit);
+      } else {
+        sig.push(undefined, undefined);
+      }
+    }
+    const colorRead = safeGet(stop, 'color');
+    if (!colorRead.ok) return null;
+    const color = colorRead.value;
+    sig.push(color);
+    if (safeIsArray(color)) {
+      sig.push(color.length, color[0], color[1], color[2], color[3], undefined);
+    } else if (color && typeof color === 'object') {
+      sig.push(color.r, color.g, color.b, color.a, 1);
+    } else {
+      sig.push(undefined, undefined, undefined, undefined, undefined);
+    }
+  }
+  return sig;
+}
+
+function cloneAdaptedLayerForReturn(value) {
+  try {
+    const item = { ...value };
+    if (item.backgroundRepeat && typeof item.backgroundRepeat === 'object') {
+      item.backgroundRepeat = { ...item.backgroundRepeat };
+    }
+    if (item.type === 'gradient' && Array.isArray(item.conicStops)) {
+      item.conicStops = item.conicStops.map((stop) => (
+        stop && typeof stop === 'object'
+          ? { ...stop, ...(Array.isArray(stop.color) ? { color: stop.color.slice() } : {}) }
+          : stop
+      ));
+      if (item.gradient && typeof item.gradient === 'object') {
+        item.gradient = { ...item.gradient };
+        if (Array.isArray(item.gradient.stops)) {
+          item.gradient.stops = item.gradient.stops.map((stop) => {
+            if (!stop || typeof stop !== 'object') return stop;
+            const next = { ...stop };
+            if (Array.isArray(next.color)) next.color = next.color.slice();
+            return next;
+          });
+        }
+      }
+    }
+    return item;
+  } catch {
+    return value;
+  }
+}
+
+function cloneAdaptedLayersForReturn(cachedResult, ownedFlags) {
+  const copy = new Array(cachedResult.length);
+  for (let i = 0; i < cachedResult.length; i += 1) {
+    const value = cachedResult[i];
+    copy[i] = ownedFlags[i] && value && typeof value === 'object' ? cloneAdaptedLayerForReturn(value) : value;
+  }
+  return copy;
+}
+
 export function adaptBackgroundLayersForPaint(layers, vars) {
+  if (!safeIsArray(layers)) return layers;
+  if (vars !== undefined && vars !== null) return computeAdaptBackgroundLayersForPaint(layers, vars);
+  const cached = adaptLayersCache.get(layers);
+  if (cached !== undefined) {
+    try {
+      if (layers.length === cached.length) {
+        const sigs = new Array(cached.length);
+        let hit = true;
+        for (let i = 0; i < cached.length; i += 1) {
+          const read = safeGet(layers, i);
+          if (!read.ok || (sigs[i] = readAdaptLayerSignature(read.value)) === null) { hit = false; break; }
+          const prevSig = cached.sigs[i];
+          if (prevSig.length !== sigs[i].length) { hit = false; break; }
+          for (let k = 0; k < prevSig.length; k += 1) {
+            if (!Object.is(prevSig[k], sigs[i][k])) { hit = false; break; }
+          }
+          if (!hit) break;
+        }
+        if (hit) {
+          return cached.unchanged ? layers : cloneAdaptedLayersForReturn(cached.result, cached.owned);
+        }
+      }
+    } catch {
+      // fall through to fresh computation
+    }
+  }
+  const result = computeAdaptBackgroundLayersForPaint(layers, vars);
+  try {
+    const length = layers.length;
+    if (typeof length === 'number' && length >= 0 && length <= ADAPT_LAYERS_MAX_ITEMS) {
+      const sigs = new Array(length);
+      let ok = true;
+      for (let i = 0; i < length; i += 1) {
+        const read = safeGet(layers, i);
+        if (!read.ok || (sigs[i] = readAdaptLayerSignature(read.value)) === null) { ok = false; break; }
+      }
+      if (ok) {
+        const unchanged = result === layers;
+        const owned = unchanged ? null : result.map((value) => (
+          Boolean(value && typeof value === 'object' && !layers.includes(value))
+        ));
+        const cachedResult = unchanged ? null : cloneAdaptedLayersForReturn(result, owned);
+        if (adaptLayersCache.size >= ADAPT_LAYERS_CACHE_LIMIT) {
+          adaptLayersCache.delete(adaptLayersCache.keys().next().value);
+        }
+        adaptLayersCache.set(layers, { length, sigs, result: cachedResult, unchanged, owned });
+      }
+    }
+  } catch {
+    // caching is best-effort; never let bookkeeping change the return value
+  }
+  return result;
+}
+
+function computeAdaptBackgroundLayersForPaint(layers, vars) {
   if (!safeIsArray(layers)) return layers;
   let length;
   try {
