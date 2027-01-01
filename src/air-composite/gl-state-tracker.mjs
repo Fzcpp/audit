@@ -19,12 +19,16 @@
  *   - pre-installed transform wrappers on viewport/scissor (air-web-boot's
  *     letterbox proxy, marked `__airViewportProxyState`/`__airScissorProxyState`)
  *     map caller args before they reach GL: those methods are left unwrapped
- *     (preserving the proxy and its dispose identity marker), so snapshots read
- *     their two fields from GL per snapshot; `readTrackedViewport` memoises the
- *     proxied viewport for the current microtask tick, and property-access
+ *     (preserving the proxy and its dispose identity marker). Once boot's
+ *     `bypass` flag is observed toggling (withViewportProxyBypassed), proxied
+ *     viewport snapshots reuse the last confirmed viewport for the active
+ *     mapping signature via a bounded per-mode cache instead of polling
+ *     getParameter(VIEWPORT) on every snapshot; `readTrackedViewport` memoises
+ *     the proxied viewport for the current microtask tick, and property-access
  *     traps on gl.viewport/gl.scissor drop that memo synchronously on any
  *     write (a proxied call, boot's bypassed call, or an external method
- *     assignment) so the next read re-queries exactly once; once the proxy is
+ *     assignment) so the next read re-queries exactly once; proxies whose
+ *     `bypass` never toggles keep per-snapshot reads, and once the proxy is
  *     restored the raw methods are wrapped and tracking resumes;
  *   - snapshots copy cached values only, never call getParameter per frame;
  *   - contexts whose methods cannot be wrapped (frozen/exotic host objects, no
@@ -223,6 +227,17 @@ function createTrackerState() {
     proxyViewportSigMapping: null,
     proxyViewportSigNativeW: undefined,
     proxyViewportSigNativeH: undefined,
+    proxyBypassSeen: false,
+    proxyBypassLastFlag: undefined,
+    proxyViewportWriteSeq: 0,
+    proxyViewportModeCache: [
+      { mapping: null, nativeW: undefined, nativeH: undefined, writeSeq: -1, viewport: [0, 0, 0, 0] },
+      { mapping: null, nativeW: undefined, nativeH: undefined, writeSeq: -1, viewport: [0, 0, 0, 0] },
+      { mapping: null, nativeW: undefined, nativeH: undefined, writeSeq: -1, viewport: [0, 0, 0, 0] },
+      { mapping: null, nativeW: undefined, nativeH: undefined, writeSeq: -1, viewport: [0, 0, 0, 0] },
+    ],
+    proxyViewportModeCount: 0,
+    proxyViewportModeCursor: 0,
     // Proxy methods whose gl.<method> property access is trapped (see
     // installProxyWriteTrap).
     proxyTraps: new Set(),
@@ -635,7 +650,10 @@ function installProxyWriteTrap(gl, state, field) {
   if (typeof current !== 'function') return false;
   const invalidate = () => {
     if (internalProxyReads > 0) return;
-    if (field === PROXY_VIEWPORT_FIELD) dropProxyViewportMemo(state);
+    if (field === PROXY_VIEWPORT_FIELD) {
+      dropProxyViewportMemo(state);
+      observeProxyBypassFlag(gl, state, current);
+    }
   };
   const get = function trackedProxyAccess() {
     invalidate();
@@ -821,9 +839,88 @@ function tryAdoptTransform(gl, state, field) {
   }
 }
 
+// Bounded (<=4) cache of confirmed applied viewport quads keyed by the proxy's
+// observable mapping signature (mapping, nativeW, nativeH) and validated by
+// writeSeq. Only enabled once the proxy's `bypass` boolean has been observed
+// toggling (withViewportProxyBypassed): toggling `bypass` only changes how
+// FUTURE gl.viewport calls are mapped — it never writes the applied GL viewport
+// itself. writeSeq advances on every external write-trap hit, FBO binding
+// mutator and microtask boundary (i.e. whenever dropProxyViewportMemo runs), so
+// an unchanged writeSeq proves no intervening write could have bypassed the
+// tracker. FBO binding changes and gl.viewport property accesses both call
+// dropProxyViewportMemo synchronously, which is what advances writeSeq; the
+// existing microtask tick (proxyViewportFresh) remains the conservative bound
+// for raw method references captured before the tracker seeded, so cached hits
+// are only served while the tick memo is fresh. When `bypass` never toggles,
+// snapshots keep their per-snapshot query behavior.
+function applyCachedViewportQuad(state, quad) {
+  const target = state.viewport;
+  if (Array.isArray(target) && target.length === 4) {
+    target[0] = quad[0];
+    target[1] = quad[1];
+    target[2] = quad[2];
+    target[3] = quad[3];
+  } else {
+    state.viewport = [quad[0], quad[1], quad[2], quad[3]];
+  }
+}
+
+function findProxyViewportModeSlot(state, mapping, nativeW, nativeH, create) {
+  const cache = state.proxyViewportModeCache;
+  for (let i = 0; i < state.proxyViewportModeCount; i += 1) {
+    const entry = cache[i];
+    if (entry.mapping === mapping && entry.nativeW === nativeW && entry.nativeH === nativeH) {
+      return entry;
+    }
+  }
+  if (!create) return null;
+  if (state.proxyViewportModeCount < cache.length) {
+    const entry = cache[state.proxyViewportModeCount];
+    state.proxyViewportModeCount += 1;
+    return entry;
+  }
+  const entry = cache[state.proxyViewportModeCursor];
+  state.proxyViewportModeCursor = (state.proxyViewportModeCursor + 1) % cache.length;
+  return entry;
+}
+
+function storeProxyViewportModeEntry(state, mapping, nativeW, nativeH, quad) {
+  if (!quad) return;
+  const entry = findProxyViewportModeSlot(state, mapping, nativeW, nativeH, true);
+  if (!entry) return;
+  entry.mapping = mapping;
+  entry.nativeW = nativeW;
+  entry.nativeH = nativeH;
+  entry.writeSeq = state.proxyViewportWriteSeq;
+  entry.viewport[0] = quad[0];
+  entry.viewport[1] = quad[1];
+  entry.viewport[2] = quad[2];
+  entry.viewport[3] = quad[3];
+}
+
+function refreshProxiedViewportFromModeCache(gl, state) {
+  if (!readProxyViewportSignature(gl)) return false;
+  noteProxyBypassObservation(state);
+  const mapping = proxyViewportSigScratch.mapping;
+  const nativeW = proxyViewportSigScratch.nativeW;
+  const nativeH = proxyViewportSigScratch.nativeH;
+  const writeSeq = state.proxyViewportWriteSeq;
+  const cached = state.proxyViewportFresh ? findProxyViewportModeSlot(state, mapping, nativeW, nativeH, false) : null;
+  if (cached && cached.writeSeq === writeSeq) {
+    applyCachedViewportQuad(state, cached.viewport);
+    return true;
+  }
+  const quad = queryQuad(gl, PROXY_VIEWPORT_FIELD.pname);
+  state.viewport = quad;
+  storeProxyViewportModeEntry(state, mapping, nativeW, nativeH, quad);
+  markProxyViewportReadFresh(state);
+  return true;
+}
+
 function refreshProxiedTransform(gl, state, field) {
   if (!state[field.flag]) return;
   if (!transformProxyInstalled(gl, field) && tryAdoptTransform(gl, state, field)) return;
+  if (field === PROXY_VIEWPORT_FIELD && state.proxyBypassSeen && refreshProxiedViewportFromModeCache(gl, state)) return;
   state[field.stateKey] = queryQuad(gl, field.pname);
 }
 
@@ -855,11 +952,13 @@ function markProxyViewportReadFresh(state) {
 // not observable and rely on the tick memo alone. The observed fields land in
 // a module-level scratch record and are compared/copied as primitives into the
 // tracker state, so steady proxy snapshots allocate no signature object.
-const proxyViewportSigScratch = { mapping: null, nativeW: undefined, nativeH: undefined };
+const proxyViewportSigScratch = { mapping: null, nativeW: undefined, nativeH: undefined, bypass: undefined, hasBypassFlag: false };
 
 function readProxyViewportSignature(gl) {
   if (!gl) return false;
   internalProxyReads += 1;
+  proxyViewportSigScratch.bypass = undefined;
+  proxyViewportSigScratch.hasBypassFlag = false;
   try {
     let fn;
     try {
@@ -867,21 +966,11 @@ function readProxyViewportSignature(gl) {
     } catch {
       fn = null;
     }
-    let marker = null;
+    const marker = readViewportProxyMarker(gl, fn);
+    if (!marker) return false;
     try {
-      if (fn) marker = fn[PROXY_VIEWPORT_FIELD.marker];
-    } catch {
-      marker = null;
-    }
-    if (!marker || typeof marker !== 'object') {
-      try {
-        marker = gl[PROXY_VIEWPORT_FIELD.marker];
-      } catch {
-        marker = null;
-      }
-    }
-    if (!marker || typeof marker !== 'object') return false;
-    try {
+      proxyViewportSigScratch.bypass = marker.bypass;
+      proxyViewportSigScratch.hasBypassFlag = typeof marker.bypass === 'boolean';
       if (!('mapping' in marker)) return false;
       proxyViewportSigScratch.mapping = marker.mapping;
       proxyViewportSigScratch.nativeW = marker.nativeW;
@@ -911,6 +1000,50 @@ function dropProxyViewportMemo(state) {
   state.proxyViewportFresh = false;
   state.proxyViewportSigValid = false;
   state.proxyViewportSigMapping = null;
+  state.proxyViewportWriteSeq += 1;
+}
+
+function readViewportProxyMarker(gl, fnHint) {
+  if (!gl) return null;
+  let marker = null;
+  try {
+    if (typeof fnHint === 'function') marker = fnHint[PROXY_VIEWPORT_FIELD.marker];
+  } catch {
+    marker = null;
+  }
+  if (!marker || typeof marker !== 'object') {
+    try {
+      marker = gl[PROXY_VIEWPORT_FIELD.marker];
+    } catch {
+      marker = null;
+    }
+  }
+  return marker && typeof marker === 'object' ? marker : null;
+}
+
+function recordBypassFlag(state, bypass) {
+  if (typeof bypass !== 'boolean') return;
+  if (state.proxyBypassLastFlag === undefined) {
+    state.proxyBypassLastFlag = bypass;
+  } else if (state.proxyBypassLastFlag !== bypass) {
+    state.proxyBypassLastFlag = bypass;
+    state.proxyBypassSeen = true;
+  }
+}
+
+function noteProxyBypassObservation(state) {
+  if (!proxyViewportSigScratch.hasBypassFlag) return;
+  recordBypassFlag(state, proxyViewportSigScratch.bypass);
+}
+
+function observeProxyBypassFlag(gl, state, fnHint) {
+  try {
+    const marker = readViewportProxyMarker(gl, fnHint);
+    if (!marker) return;
+    recordBypassFlag(state, marker.bypass);
+  } catch {
+    // Best-effort observation only.
+  }
 }
 
 function sameProxyViewportSignature(state) {
@@ -928,12 +1061,29 @@ function refreshProxiedViewportForRead(gl, state) {
     return;
   }
   const observable = readProxyViewportSignature(gl);
+  noteProxyBypassObservation(state);
+  if (state.proxyBypassSeen && observable) {
+    if (refreshProxiedViewportFromModeCache(gl, state)) {
+      storeProxyViewportSignature(state);
+      return;
+    }
+  }
   if (state.proxyViewportFresh) {
     if (!observable || sameProxyViewportSignature(state)) return;
   }
   state.viewport = queryQuad(gl, PROXY_VIEWPORT_FIELD.pname);
-  if (observable) storeProxyViewportSignature(state);
-  else clearProxyViewportSignature(state);
+  if (observable) {
+    storeProxyViewportSignature(state);
+    if (state.proxyBypassSeen) {
+      storeProxyViewportModeEntry(
+        state,
+        proxyViewportSigScratch.mapping,
+        proxyViewportSigScratch.nativeW,
+        proxyViewportSigScratch.nativeH,
+        state.viewport,
+      );
+    }
+  } else clearProxyViewportSignature(state);
   markProxyViewportReadFresh(state);
 }
 
@@ -1026,7 +1176,9 @@ function baseSnapshotFields(gl, state) {
   for (const field of PROXY_FIELDS) refreshProxiedTransform(gl, state, field);
   if (state.proxyViewport || state.proxyScissor) {
     if (state.proxyViewport) {
-      if (readProxyViewportSignature(gl)) storeProxyViewportSignature(state);
+      const observable = readProxyViewportSignature(gl);
+      noteProxyBypassObservation(state);
+      if (observable) storeProxyViewportSignature(state);
       else clearProxyViewportSignature(state);
     }
     markProxyViewportReadFresh(state);
