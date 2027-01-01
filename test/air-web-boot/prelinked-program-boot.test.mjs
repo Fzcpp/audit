@@ -1,7 +1,9 @@
-// M841: real-assembly boot hands the prelinked main shader program to the
+// M841/M888: real-assembly boot hands the prelinked main shader program to the
 // renderer through rendererOptions (prelinkedBuiltinProgram) so the renderer
 // constructor performs zero shader compile/link calls; mock/custom assembly
 // options stay untouched and failures fall back to the synchronous path.
+// M888: the single program posted at t~0 is retained and reused at assembly
+// time (no cancel of the early handle and no second parallel link).
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -98,31 +100,30 @@ test('prelinked boot: real assembly hands the prelinked program to the renderer 
     const handle = boot.runtimeHandle;
     assert.ok(handle && handle.renderer, 'real assembly exposes renderer');
     const renderer = handle.renderer;
-    assert.equal(rec.programs.length, 2, 'only early + refresh warmup programs were created');
-    const prelinked = rec.programs[1];
-    assert.equal(renderer.program, prelinked, 'renderer uses the exact refresh-prelinked program');
+    assert.equal(rec.programs.length, 1, 'single early compile+link program; no second parallel link at assembly time');
+    const prelinked = rec.programs[0];
+    assert.equal(renderer.program, prelinked, 'renderer uses the exact early-prelinked program');
     assert.equal(renderer._builtinShaderClipActive, true, 'builtin shader clip stays active for the prelinked builtin program');
     assert.equal(renderer._ownsProgram, true, 'renderer owns and will dispose the prelinked program');
-    assert.equal(rec.events.filter((e) => e === 'compileShader').length, 4, 'compileShader called only by the two warmup links (2 shaders each)');
-    assert.equal(rec.events.filter((e) => e === 'createProgram').length, 2, 'no third program from renderer construction');
+    assert.equal(rec.events.filter((e) => e === 'compileShader').length, 2, 'compileShader called only by the single early parallel link (2 shaders)');
+    assert.equal(rec.events.filter((e) => e === 'createProgram').length, 1, 'no second program from renderer construction or relink');
+    assert.equal(rec.events.filter((e) => e.startsWith('linkProgram:')).length, 1, 'linkProgram called exactly once');
     const uniformCalls = gl.callsOf('getUniformLocation');
     assert.equal(uniformCalls[0][0], prelinked, 'renderer resolves uniforms against the prelinked program');
-    const deletedBeforeDispose = rec.deletedPrograms.length;
-    assert.equal(deletedBeforeDispose, 1, 'only the superseded early warmup program is deleted before dispose');
-    assert.equal(rec.deletedPrograms[0], rec.programs[0]);
-    assert.equal(rec.deletedShaders.length, 4, 'all four temporary shaders released');
+    assert.equal(rec.deletedPrograms.length, 0, 'no program deleted before dispose: early program transferred via takeProgram');
+    assert.equal(rec.deletedShaders.length, 2, 'both temporary shaders released');
 
     const frame = boot.render(16);
     assert.equal(frame.rendered, true, 'frame renders through the prelinked program');
     assert.ok(gl.state.draws.length >= 1, 'draws submitted');
-    assert.ok(gl.state.programsUsed.includes(prelinked), 'renderer bound the prelinked program for drawing');
-    assert.equal(gl.state.programsUsed.includes(rec.programs[0]), false, 'renderer never bound the superseded early warmup program');
+    assert.equal(gl.state.programsUsed.includes(prelinked), true, 'renderer bound the prelinked program for drawing');
+    assert.ok(gl.state.programsUsed.every((p) => p === null || p === prelinked), 'renderer only ever bound the single early-prelinked program (or null)');
   } finally {
     boot.dispose();
   }
-  assert.equal(rec.deletedPrograms.length, 2, 'dispose deletes the prelinked program exactly once');
-  assert.equal(rec.deletedPrograms[1], rec.programs[1]);
-  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[1]).length, 1, 'no double delete');
+  assert.equal(rec.deletedPrograms.length, 1, 'dispose deletes the prelinked program exactly once');
+  assert.equal(rec.deletedPrograms[0], rec.programs[0]);
+  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[0]).length, 1, 'no double delete');
 });
 
 test('prelinked boot: disableShaderWarmup skips warmup and renderer compiles synchronously as before', async () => {
@@ -155,8 +156,9 @@ test('prelinked boot: caller-supplied rendererOptions.program is respected and w
     assert.equal(renderer.program, customProgram, 'explicit caller program wins');
     assert.equal(renderer._ownsProgram, false, 'caller program stays caller-owned');
     assert.equal(renderer._builtinShaderClipActive, false, 'caller program is not the builtin shader');
-    assert.equal(rec.programs.length, 2, 'warmup programs still created/cleaned');
-    assert.equal(rec.deletedPrograms.length, 2, 'both unclaimed warmup programs deleted once taken/not taken');
+    assert.equal(rec.programs.length, 1, 'early prelinked program still created');
+    assert.equal(rec.deletedPrograms.length, 1, 'unclaimed early retained program deleted exactly once');
+    assert.equal(rec.deletedPrograms[0], rec.programs[0]);
     assert.equal(rec.deletedPrograms.includes(customProgram), false, 'caller program never deleted');
   } finally {
     boot.dispose();
@@ -166,22 +168,23 @@ test('prelinked boot: caller-supplied rendererOptions.program is respected and w
 
 test('prelinked boot: warmup link failure falls back to synchronous renderer compile', async () => {
   const gl = createMockGL2({});
-  const rec = instrumentGl(gl, { failLinks: 2 });
+  // failLinks: 1 fails the early link only; the renderer sync fallback link succeeds.
+  const rec = instrumentGl(gl, { failLinks: 1 });
   const boot = bootReal(gl);
   try {
     await boot.init();
     const renderer = boot.runtimeHandle.renderer;
-    assert.equal(rec.programs.length, 3, 'two failed warmup programs plus the renderer sync program');
-    assert.equal(renderer.program, rec.programs[2]);
+    assert.equal(rec.programs.length, 2, 'one failed early program plus the renderer sync program');
+    assert.equal(renderer.program, rec.programs[1]);
     assert.equal(renderer._builtinShaderClipActive, true, 'sync fallback keeps builtin shader clip active');
     assert.equal(renderer._ownsProgram, true);
-    assert.equal(rec.deletedPrograms.length, 2, 'failed warmup programs deleted during refresh');
-    assert.deepEqual(rec.deletedPrograms, [rec.programs[0], rec.programs[1]]);
+    assert.equal(rec.deletedPrograms.length, 1, 'failed early program deleted once on link failure');
+    assert.deepEqual(rec.deletedPrograms, [rec.programs[0]]);
   } finally {
     boot.dispose();
   }
-  assert.equal(rec.deletedPrograms.length, 3);
-  assert.equal(rec.deletedPrograms[2], rec.programs[2]);
+  assert.equal(rec.deletedPrograms.length, 2);
+  assert.equal(rec.deletedPrograms[1], rec.programs[1]);
 });
 
 test('prelinked boot: renderer constructor failure (gl:null) cleans up prelinked program exactly once', async () => {
@@ -192,11 +195,11 @@ test('prelinked boot: renderer constructor failure (gl:null) cleans up prelinked
   // stays unclaimed so boot's catch deletes the prelinked program exactly once.
   const boot = bootReal(gl, { rendererOptions: { gl: null } });
   await assert.rejects(boot.init());
-  assert.equal(rec.programs.length, 2, 'early + refresh warmup ran before assembly creation');
-  assert.equal(rec.deletedPrograms.length, 2, 'both programs cleaned exactly once');
-  assert.deepEqual(rec.deletedPrograms, [rec.programs[0], rec.programs[1]]);
+  assert.equal(rec.programs.length, 1, 'single early compile+link program ran before assembly creation');
+  assert.equal(rec.deletedPrograms.length, 1, 'unclaimed prelinked program cleaned exactly once');
+  assert.deepEqual(rec.deletedPrograms, [rec.programs[0]]);
   boot.dispose();
-  assert.equal(rec.deletedPrograms.length, 2, 'later dispose does not double delete');
+  assert.equal(rec.deletedPrograms.length, 1, 'later dispose does not double delete');
 });
 
 test('prelinked boot: assembly failure after renderer construction deletes prelinked program exactly once', async () => {
@@ -211,12 +214,11 @@ test('prelinked boot: assembly failure after renderer construction deletes preli
     renderPlanCore: { dummy: 2 },
   });
   await assert.rejects(boot.init());
-  assert.equal(rec.programs.length, 2, 'only early + refresh warmup programs exist');
-  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[1]).length, 1, 'prelinked program deleted exactly once');
-  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[0]).length, 1, 'early warmup program deleted exactly once');
-  assert.equal(rec.deletedPrograms.length, 2, 'no double delete after renderer rollback');
+  assert.equal(rec.programs.length, 1, 'only the single early compile+link program exists');
+  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[0]).length, 1, 'prelinked program deleted exactly once');
+  assert.equal(rec.deletedPrograms.length, 1, 'no double delete after renderer rollback');
   boot.dispose();
-  assert.equal(rec.deletedPrograms.length, 2, 'later dispose does not double delete');
+  assert.equal(rec.deletedPrograms.length, 1, 'later dispose does not double delete');
 });
 
 test('prelinked boot: dispose racing createAssembly (assembly finishes after dispose) deletes prelinked program exactly once', async () => {
@@ -230,7 +232,7 @@ test('prelinked boot: dispose racing createAssembly (assembly finishes after dis
     // prelinked program (prelinkedProgramForAssembly still set because
     // createAssemblyFn has not resolved), schedule boot.dispose() on the next
     // microtask, BEFORE createAir1RuntimeAssembly resolves its handle.
-    if (!sawPrelinkedUniformLookup && program === rec.programs[1]) {
+    if (!sawPrelinkedUniformLookup && program === rec.programs[0]) {
       sawPrelinkedUniformLookup = true;
       Promise.resolve().then(() => { if (triggerDispose) triggerDispose(); });
     }
@@ -241,8 +243,8 @@ test('prelinked boot: dispose racing createAssembly (assembly finishes after dis
   const initPromise = boot.init();
   await initPromise.catch(() => {});
   assert.equal(sawPrelinkedUniformLookup, true, 'renderer constructor ran and queried uniforms on the prelinked program');
-  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[1]).length, 1, 'prelinked program deleted exactly once across dispose race');
-  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[0]).length, 1, 'early warmup program deleted exactly once');
+  assert.equal(rec.programs.length, 1, 'single early compile+link program across dispose race');
+  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[0]).length, 1, 'prelinked program deleted exactly once across dispose race');
 });
 
 test('prelinked boot: caller rendererOptions.vertexShader is never overridden by the prelinked program', async () => {
@@ -260,19 +262,18 @@ test('prelinked boot: caller rendererOptions.vertexShader is never overridden by
     await boot.init();
     const renderer = boot.runtimeHandle.renderer;
     assert.equal(compiledSources.includes(customVS), true, 'caller custom vertex shader source compiled');
-    assert.equal(rec.programs.length, 3, 'early warmup + refresh warmup + renderer sync-compiled program');
-    const prelinked = rec.programs[1];
-    assert.equal(renderer.program, rec.programs[2], 'renderer uses its own compiled program, not the prelinked one');
+    assert.equal(rec.programs.length, 2, 'early prelinked program + renderer sync-compiled program');
+    const prelinked = rec.programs[0];
+    assert.equal(renderer.program, rec.programs[1], 'renderer uses its own compiled program, not the prelinked one');
     assert.notEqual(renderer.program, prelinked);
     assert.equal(renderer._ownsProgram, true, 'renderer owns its sync-compiled program');
     assert.equal(renderer._builtinShaderClipActive, false, 'custom vertex shader keeps legacy non-builtin clip path');
-    assert.equal(rec.deletedPrograms.filter((p) => p === prelinked).length, 1, 'prelinked program cleaned exactly once');
-    assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[0]).length, 1, 'early warmup program cleaned exactly once');
+    assert.equal(rec.deletedPrograms.filter((p) => p === prelinked).length, 1, 'unclaimed prelinked program cleaned exactly once');
   } finally {
     boot.dispose();
   }
-  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[1]).length, 1, 'no later double delete of the unused prelinked program');
-  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[2]).length, 1, 'renderer program deleted once on dispose');
+  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[0]).length, 1, 'no later double delete of the unused prelinked program');
+  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[1]).length, 1, 'renderer program deleted once on dispose');
 });
 
 test('prelinked boot: caller rendererOptions.fragmentShader is never overridden by the prelinked program', async () => {
@@ -290,17 +291,18 @@ test('prelinked boot: caller rendererOptions.fragmentShader is never overridden 
     await boot.init();
     const renderer = boot.runtimeHandle.renderer;
     assert.equal(compiledSources.includes(customFS), true, 'caller custom fragment shader source compiled');
-    assert.equal(rec.programs.length, 3, 'early warmup + refresh warmup + renderer sync-compiled program');
-    const prelinked = rec.programs[1];
-    assert.equal(renderer.program, rec.programs[2], 'renderer uses its own compiled program, not the prelinked one');
+    assert.equal(rec.programs.length, 2, 'early prelinked program + renderer sync-compiled program');
+    const prelinked = rec.programs[0];
+    assert.equal(renderer.program, rec.programs[1], 'renderer uses its own compiled program, not the prelinked one');
     assert.notEqual(renderer.program, prelinked);
     assert.equal(renderer._ownsProgram, true);
     assert.equal(renderer._builtinShaderClipActive, false, 'custom fragment shader keeps legacy non-builtin clip path');
-    assert.equal(rec.deletedPrograms.filter((p) => p === prelinked).length, 1, 'prelinked program cleaned exactly once');
+    assert.equal(rec.deletedPrograms.filter((p) => p === prelinked).length, 1, 'unclaimed prelinked program cleaned exactly once');
   } finally {
     boot.dispose();
   }
-  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[1]).length, 1, 'no later double delete of the unused prelinked program');
+  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[0]).length, 1, 'no later double delete of the unused prelinked program');
+  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[1]).length, 1, 'renderer program deleted once on dispose');
 });
 
 test('prelinked boot: custom deps.createAssembly receives rendererOptions unchanged and triggers no warmup', async () => {

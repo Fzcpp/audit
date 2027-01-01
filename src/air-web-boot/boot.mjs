@@ -475,9 +475,9 @@ import {
   setValueCoreAdapterProvider,
 } from '../air-style/value-core-adapter.mjs';
 import { createAir1RuntimeAssembly, normalizePrecompiledRulesOption as decodePrecompiledRuleTable } from '../air-assembly/assembly.mjs';
-// M829: non-blocking main-shader link warmup (ANGLE program cache warmup).
+// M888: non-blocking main-shader parallel compile/link (early program retained and handed to renderer).
 import { MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER } from '../air-render/shaders.mjs';
-import { startParallelProgramLinkWarmup, startParallelProgramCompileLink } from '../air-render/parallel-link.mjs';
+import { startParallelProgramCompileLink } from '../air-render/parallel-link.mjs';
 import { setAnimKernelAdapter, getAnimKernelAdapter } from '../air-runtime/render-plan-anim-records.mjs';
 import {
   applySafeAreaInsetsToViewport,
@@ -1673,9 +1673,11 @@ export function createAirGameBoot(input = {}) {
   let activeFrameDrain = null;
   let gameDrainConsumedInTick = null;
   let sharedGlState = { attempted: false, gl: null, error: null, externalGl: null };
-  // M829: handle returned by startParallelProgramLinkWarmup (null when skipped,
-  // unsupported or already finished/cleaned). Cancelled in cleanupResources.
+  // M888: handle returned by startParallelProgramCompileLink plus the GL context
+  // it posted on (null when skipped, unsupported or already finished/cleaned).
+  // Reused at assembly time; cancelled in cleanupResources if still pending.
   let shaderWarmup = null;
+  let shaderWarmupGl = null;
   // M841: prelinked main program handed to the real assembly, pending until
   // createAssemblyFn resolves (then the assembly renderer owns it).
   let prelinkedProgramForAssembly = null;
@@ -6620,8 +6622,10 @@ export function createAirGameBoot(input = {}) {
     if (shaderWarmup) {
       const warmup = shaderWarmup;
       shaderWarmup = null;
+      shaderWarmupGl = null;
       // M829: stop background link polling and release temporary GL objects;
-      // no blocking GL queries are issued by cancel().
+      // no blocking GL queries are issued by cancel(). If the handle already
+      // retained a linked program that was never taken, cancel() deletes it once.
       attempt('shaderWarmup', () => warmup.cancel());
     }
     if (prelinkedProgramForAssembly) {
@@ -7157,11 +7161,12 @@ export function createAirGameBoot(input = {}) {
     boot.platform = host;
     boot.ownsHost = ownsHost;
 
-    // M829: fire the non-blocking KHR_parallel_shader_compile warmup for the
-    // main AIR1 shader pair as early as the host exists. compileShader /
-    // linkProgram return immediately and the ANGLE link runs in the background
-    // while HTML, unified core, scripts and fonts load; the assembly's later
-    // synchronous compileShaderProgram then hits the warm ANGLE program cache.
+    // M888: fire the non-blocking KHR_parallel_shader_compile compile+link for
+    // the main AIR1 shader pair as early as the host exists and RETAIN the linked
+    // program on the handle. compileShader / linkProgram return immediately and
+    // the ANGLE link runs in the background while HTML, unified core, scripts and
+    // fonts load; assembly reuses this exact handle and hands the already-linked
+    // program straight to the renderer (no cancel + relink).
     // Real-assembly boots only; mock/custom deps.createAssembly boots and
     // `options.disableShaderWarmup === true` skip it entirely. Fail-open:
     // acquisition or start failures leave shaderWarmup null.
@@ -7170,10 +7175,12 @@ export function createAirGameBoot(input = {}) {
       try {
         const warmGl = getSharedGL();
         if (warmGl) {
-          shaderWarmup = startParallelProgramLinkWarmup(warmGl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER);
+          shaderWarmup = startParallelProgramCompileLink(warmGl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER);
+          shaderWarmupGl = warmGl;
         }
       } catch {
         shaderWarmup = null;
+        shaderWarmupGl = null;
       }
     }
 
@@ -8487,37 +8494,41 @@ export function createAirGameBoot(input = {}) {
     // caller entries win); decoded document images and inline SVG registry entries are merged
     // into the runtime-visible map after assembly creation / on every media refresh.
     assemblyOptions.resourceMap = prepareBootResourceMap();
-    // M829/M841: ensure ANGLE's bounded program cache holds our main shader
-    // right before compileShaderProgram runs. Three and other scripts link many
-    // programs during boot; intervening links evict an earlier warm entry from
-    // ANGLE's LRU (measured on D3D11). Cancel any still-pending early handle
-    // (cancel synchronously settles its done promise to false), then submit a
-    // fresh non-blocking parallel link and await its bounded, always-resolving
-    // `done`. On success the exact linked program is handed to the renderer via
-    // rendererOptions (prelinkedBuiltinProgram) so no cache re-lookup can miss;
-    // on failure/timeout the sync compile path runs unchanged (fail-open).
+    // M888: reuse the early compile+link handle so the program linked in the
+    // background since t≈0 is handed directly to the renderer — never cancelled
+    // and never relinked here. Only when no early handle exists (e.g. warm GL
+    // was unavailable at t≈0) do we start one bounded fallback link now.
+    // `done` always resolves within parallel-link's internal timeoutMs and
+    // never rejects. On success (and only when the caller did not supply its
+    // own program/vertexShader/fragmentShader) the exact linked program is
+    // transferred via takeProgram() with the prelinkedOwnership token; any
+    // untransferred retained program is deleted once by the trailing cancel().
+    // On failure/timeout the sync compile path runs unchanged (fail-open).
     if ((typeof deps.createAssembly !== 'function' || deps.createAssembly === createAir1RuntimeAssembly)
       && options.disableShaderWarmup !== true) {
-      if (shaderWarmup) {
-        const early = shaderWarmup;
-        shaderWarmup = null;
-        try { early.cancel(); } catch { /* idempotent */ }
-      }
-      checkDisposed('assembly');
-      let warmGl = null;
-      try {
-        warmGl = getSharedGL();
-        if (warmGl) {
-          shaderWarmup = startParallelProgramCompileLink(warmGl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER);
+      if (!shaderWarmup) {
+        checkDisposed('assembly');
+        let warmGl = null;
+        try {
+          warmGl = getSharedGL();
+          if (warmGl) {
+            shaderWarmup = startParallelProgramCompileLink(warmGl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER);
+            shaderWarmupGl = warmGl;
+          }
+        } catch {
+          shaderWarmup = null;
+          shaderWarmupGl = null;
         }
-      } catch {
-        shaderWarmup = null;
       }
       if (shaderWarmup) {
         const refresh = shaderWarmup;
+        const refreshGl = shaderWarmupGl;
         let linked = false;
         try { linked = (await refresh.done) === true; } catch { /* fail-open */ }
-        if (shaderWarmup === refresh) shaderWarmup = null;
+        if (shaderWarmup === refresh) {
+          shaderWarmup = null;
+          shaderWarmupGl = null;
+        }
         if (linked) {
           try {
             const rr = assemblyOptions.rendererOptions;
@@ -8538,7 +8549,7 @@ export function createAirGameBoot(input = {}) {
                   prelinkedOwnership: ownership,
                 };
                 prelinkedProgramForAssembly = linkedProgram;
-                prelinkedProgramGl = warmGl;
+                prelinkedProgramGl = refreshGl;
                 prelinkedOwnershipForAssembly = ownership;
               }
             }
