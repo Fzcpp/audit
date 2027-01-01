@@ -4997,7 +4997,6 @@ export function createAirRuntime(deps) {
 
   function buildTextRunMemoState(ctx, baseOptions) {
     const emitSource = readTextRunMemoEmitSource();
-    if (emitSource === null) return null;
     const font = baseOptions && baseOptions.font && typeof baseOptions.font === 'object' ? baseOptions.font : null;
     if (font === null) return null;
     const values = [
@@ -5010,9 +5009,9 @@ export function createAirRuntime(deps) {
       textRunMemoMetricsToken(baseOptions.metricsProvider),
       baseOptions.maxWidth,
       baseOptions.width,
-      emitSource.emit,
-      emitSource.atlas,
-      emitSource.explicitResolver,
+      emitSource ? emitSource.emit : null,
+      emitSource ? emitSource.atlas : null,
+      emitSource ? emitSource.explicitResolver : null,
       fontEngine,
       typeof deps.emitGlyphQuads === 'function' ? deps.emitGlyphQuads : null,
       platform && typeof platform.rasterizeGlyph === 'function' ? platform.rasterizeGlyph : null,
@@ -5067,7 +5066,16 @@ export function createAirRuntime(deps) {
     const strokeState = stroke
       ? { width: stroke.width, color: [stroke.color[0], stroke.color[1], stroke.color[2], stroke.color[3]] }
       : null;
-    return { values, fontKeys, fontValues, fontList, color, stroke: strokeState, atlas: emitSource.atlas, metricsProvider: baseOptions.metricsProvider };
+    return {
+      values,
+      fontKeys,
+      fontValues,
+      fontList,
+      color,
+      stroke: strokeState,
+      atlas: emitSource ? emitSource.atlas : null,
+      metricsProvider: baseOptions.metricsProvider,
+    };
   }
 
   function textRunMemoArrayMatches(a, b) {
@@ -5117,41 +5125,47 @@ export function createAirRuntime(deps) {
     return true;
   }
 
-  function cloneTextRunGlyphValue(glyph) {
-    if (!glyph || typeof glyph !== 'object' || Array.isArray(glyph)) return glyph;
-    if (ArrayBuffer.isView(glyph)) return glyph.slice();
-    const descriptors = Object.getOwnPropertyDescriptors(glyph);
+  function cloneTextRunMemoValue(value, depth = 0) {
+    if (value === null || typeof value !== 'object') return value;
+    if (depth > 8) return value;
+    if (Array.isArray(value)) {
+      const out = new Array(value.length);
+      for (let i = 0; i < value.length; i += 1) out[i] = cloneTextRunMemoValue(value[i], depth + 1);
+      return out;
+    }
+    if (ArrayBuffer.isView(value)) {
+      if (value instanceof DataView) return new DataView(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+      return value.slice();
+    }
+    const descriptors = Object.getOwnPropertyDescriptors(value);
     const keys = Reflect.ownKeys(descriptors);
     for (let i = 0; i < keys.length; i += 1) {
       const key = keys[i];
       const descriptor = descriptors[key];
       if (!descriptor || !('value' in descriptor)) continue;
-      const value = descriptor.value;
-      if (Array.isArray(value)) {
-        descriptor.value = value.slice();
-      } else if (value && typeof value === 'object' && !ArrayBuffer.isView(value)) {
-        const proto = Object.getPrototypeOf(value);
-        if (proto === Object.prototype || proto === null) descriptor.value = { ...value };
+      if (key === 'rect' || key === 'glyphs' || key === 'lines' || key === 'runs'
+        || key === 'color' || key === 'uvs' || key === 'rects'
+        || key === 'u0' || key === 'v0' || key === 'u1' || key === 'v1'
+        || key === 'textStroke' || key === 'clipRect'
+        || key === 'x' || key === 'y' || key === 'w' || key === 'h'
+        || key === 'width' || key === 'height' || key === 'codePoint' || key === 'advancePx'
+        || key === 'lineIndex' || key === 'baselineY' || key === 'text' || key === 'char' || key === 'key'
+        || key === 'page' || key === 'pageIndex' || key === 'textureRef' || key === 'fontId'
+        || key === 'penOffsetX' || key === 'originX' || key === 'originY') {
+        descriptor.value = cloneTextRunMemoValue(descriptor.value, depth + 1);
+      } else if (Array.isArray(descriptor.value)) {
+        descriptor.value = descriptor.value.slice();
+      } else if (typeof key === 'symbol' && descriptor.value && typeof descriptor.value === 'object') {
+        const symVal = descriptor.value;
+        const proto = Object.getPrototypeOf(symVal);
+        if (proto === Object.prototype || proto === null) descriptor.value = { ...symVal };
       }
     }
-    return Object.create(Object.getPrototypeOf(glyph), descriptors);
+    return Object.create(Object.getPrototypeOf(value), descriptors);
   }
 
   function cloneTextRunMemoResult(result) {
-    const runs = Array.isArray(result && result.runs) ? result.runs : [];
-    const clonedRuns = new Array(runs.length);
-    for (let i = 0; i < runs.length; i += 1) {
-      const run = runs[i] && typeof runs[i] === 'object' ? runs[i] : {};
-      const cloned = { ...run };
-      if (Array.isArray(run.rect)) cloned.rect = run.rect.slice();
-      if (Array.isArray(run.glyphs)) {
-        const glyphs = new Array(run.glyphs.length);
-        for (let j = 0; j < run.glyphs.length; j += 1) glyphs[j] = cloneTextRunGlyphValue(run.glyphs[j]);
-        cloned.glyphs = glyphs;
-      }
-      clonedRuns[i] = cloned;
-    }
-    return { runs: clonedRuns };
+    return cloneTextRunMemoValue(result);
   }
 
   // Bridges both shapes: options-object `layoutText(options)` (M514) and legacy `layoutText(node, ctx)`.
@@ -5185,7 +5199,7 @@ export function createAirRuntime(deps) {
     };
     const storeTextRunMemo = (node, memoState, wrapBefore, baseOptions, adapted) => {
       if (memo === null || memoState === null || adapted === null || adapted === undefined) return;
-      if (typeof adapted !== 'object' || !Array.isArray(adapted.runs)) return;
+      if (typeof adapted !== 'object' && typeof adapted !== 'string') return;
       const fontState = readCurrentFontState(memoState.atlas, memoState.metricsProvider);
       if (fontState === null) return;
       const constrained = wrapBefore !== null && wrapBefore.constrained === true;
@@ -5213,14 +5227,12 @@ export function createAirRuntime(deps) {
     };
     const finishOptionsAttempt = (node, ctx, memoState, wrapBefore, baseOptions, result) => {
       if (result === undefined || result === null) return null;
-      if (isLayoutResult(result)) {
-        const adapted = adaptLayoutResult(node, ctx, result, baseOptions);
-        if (adapted === null) return null;
-        storeTextRunMemo(node, memoState, wrapBefore, baseOptions, adapted);
-        return adapted;
-      }
-      if (isRunResult(result)) return result;
-      return null;
+      let adapted = null;
+      if (isLayoutResult(result)) adapted = adaptLayoutResult(node, ctx, result, baseOptions);
+      else if (isRunResult(result)) adapted = result;
+      if (adapted === null || adapted === undefined) return null;
+      storeTextRunMemo(node, memoState, wrapBefore, baseOptions, adapted);
+      return adapted;
     };
     const runLegacyAttempt = (node, ctx) => {
       const result = method.call(thisArg, node, ctx);
