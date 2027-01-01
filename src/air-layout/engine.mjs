@@ -181,16 +181,20 @@ function compareTypedKeyRef(a, b) {
   return (a % 4294967296) - (b % 4294967296);
 }
 
-// Per-record/per-source style field snapshot memo block (M848).
-// WeakMap<source, template> keyed by object identity. A template stores only its
-// own-level push pairs plus the exact value trace that produced them. A cache hit
-// replays those reads and requires every traced value to match (NaN-equal numbers,
-// freshly evaluated scalarValue text for object values) and margins identity to
-// match; any in-place edit mismatches and recomputes through the original walker.
-// VStyleDeclaration sources additionally guard exact _entries triples + prototype
-// method refs + inline adapter identity so cssText serialization and gp sweeps are
-// skipped on hit. Templates never hold external sink/out references and are
-// collected with their source keys (no global leak).
+// Per-VStyleDeclaration style field snapshot memo block (M848, receiver-gated in M865).
+// WeakMap<source, template> keyed by VStyleDeclaration identity only. Plain objects
+// and other non-VStyleDeclaration receivers never read or write STYLE_FIELDS_CACHE:
+// they serialize directly via styleFieldsPartsUncached, which avoids WeakMap churn,
+// template allocations, Object.keys/dTrace sweeps and value-trace replay on fields a
+// plain record leaves unset. Only VStyleDeclaration sources with the exact
+// VStyleDeclaration.prototype brand and a live inline core adapter capable of
+// serializeEntries enter the memo (entry.vs is required for storage); on a hit,
+// matchVStyleDeclEntries + matchStyleFieldsTrace verify exact _entries triples,
+// prototype method refs, inline adapter identity, direct values, own keys and
+// margins identity so cssText serialization and gp sweeps are skipped only when
+// nothing changed. Any in-place edit mismatches and recomputes through the walker.
+// Templates never hold external sink/out references and are collected with their
+// source keys (no global leak).
 const STYLE_FIELDS_CACHE = new WeakMap();
 const SF_DIRECT_COUNT = STYLE_DIRECT_KEYS.length;
 const SF_GP_COUNT = GP_PROPS.length;
@@ -350,6 +354,10 @@ function buildStyleFieldsEntry(source) {
       }
     } catch (_e) { entry.vs = false; }
   }
+  if (!entry.vs) {
+    STYLE_FIELDS_CACHE.delete(source);
+    return null;
+  }
   STYLE_FIELDS_CACHE.set(source, entry);
   return entry;
 }
@@ -404,24 +412,31 @@ function styleFieldsPartsUncached(source, sink, depth) {
   } catch (_e) { sink.push('#err'); }
 }
 
+function isVStyleDeclarationMemoSource(source) {
+  try {
+    if (Object.getPrototypeOf(source) !== VStyleDeclaration.prototype) return false;
+    if (!Array.isArray(source._entries)) return false;
+    const adapter = resolveInlineCoreAdapter();
+    return !!(adapter && !adapter.isDisposed && typeof adapter.serializeEntries === 'function');
+  } catch (_e) {
+    return false;
+  }
+}
+
 function styleFieldsParts(source, sink, depth) {
   if (source == null || depth > 3) return;
   if (typeof source !== 'object') {
     if (typeof source === 'string' && source) sink.push('#css', source);
     return;
   }
-  if (ArrayBuffer.isView(source) || source instanceof ArrayBuffer
-    || Object.prototype.toString.call(source) === '[object ArrayBuffer]') {
-    // Typed rows carry their layout words in integer indexes that the field
-    // walker always skips; their guard would still need Object.keys to prove no
-    // expando exists, so they go straight through the allocation-free walker.
+  if (!isVStyleDeclarationMemoSource(source)) {
     styleFieldsPartsUncached(source, sink, depth);
     return;
   }
   const cached = STYLE_FIELDS_CACHE.get(source);
   if (cached !== undefined) {
     let ok = false;
-    try { ok = cached.vs ? (matchVStyleDeclEntries(source, cached) && matchStyleFieldsTrace(source, cached)) : matchStyleFieldsTrace(source, cached); } catch (_e) { ok = false; }
+    try { ok = matchVStyleDeclEntries(source, cached) && matchStyleFieldsTrace(source, cached); } catch (_e) { ok = false; }
     if (ok) {
       pushOwnParts(cached.own, sink);
       if (cached.marginsObj !== null) styleFieldsParts(cached.marginsObj, sink, depth + 1);
