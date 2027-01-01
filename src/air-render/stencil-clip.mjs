@@ -388,6 +388,54 @@ function restoreGlState(gl, snap) {
   setCapability(gl, 'SCISSOR_TEST', snap.scissorTest);
 }
 
+// Lean snapshot for the drawClipped hot path: only the fields that mask-build,
+// stencil writes, scissor hooks and content callbacks can mutate. The exported
+// captureGlState/restoreGlState pair stays untouched for standalone callers.
+function captureClipTouchedState(gl, includeScissor) {
+  const defaults = DEFAULT_GL_STATE;
+  const snap = {
+    colorMask: readColorMask(gl, defaults.colorMask),
+    stencilTest: readEnabled(gl, 'STENCIL_TEST'),
+    depthTest: readEnabled(gl, 'DEPTH_TEST'),
+    blend: readEnabled(gl, 'BLEND'),
+    cullFace: readEnabled(gl, 'CULL_FACE'),
+    scissorTest: readEnabled(gl, 'SCISSOR_TEST'),
+    stencilWriteMask: clampByte(readNumericParam(gl, 'STENCIL_WRITEMASK', defaults.stencilWriteMask)),
+    stencilFunc: {
+      func: readNumericParam(gl, 'STENCIL_FUNC', defaults.stencilFunc.func),
+      ref: clampByte(readNumericParam(gl, 'STENCIL_REF', defaults.stencilFunc.ref)),
+      mask: clampByte(readNumericParam(gl, 'STENCIL_VALUE_MASK', defaults.stencilFunc.mask)),
+    },
+    stencilOp: {
+      sfail: readNumericParam(gl, 'STENCIL_FAIL', defaults.stencilOp.sfail),
+      dpfail: readNumericParam(gl, 'STENCIL_PASS_DEPTH_FAIL', defaults.stencilOp.dpfail),
+      dppass: readNumericParam(gl, 'STENCIL_PASS_DEPTH_PASS', defaults.stencilOp.dppass),
+    },
+  };
+  if (includeScissor) snap.scissorBox = readBoxParam(gl, 'SCISSOR_BOX');
+  return snap;
+}
+
+function restoreClipTouchedState(gl, snap) {
+  if (!snap) return;
+  if (snap.colorMask) {
+    callIf(gl, 'colorMask', snap.colorMask[0], snap.colorMask[1], snap.colorMask[2], snap.colorMask[3]);
+  }
+  if (typeof snap.stencilTest === 'boolean') setCapability(gl, 'STENCIL_TEST', snap.stencilTest);
+  if (typeof snap.depthTest === 'boolean') setCapability(gl, 'DEPTH_TEST', snap.depthTest);
+  if (typeof snap.blend === 'boolean') setCapability(gl, 'BLEND', snap.blend);
+  if (typeof snap.cullFace === 'boolean') setCapability(gl, 'CULL_FACE', snap.cullFace);
+  if (typeof snap.stencilWriteMask === 'number') callIf(gl, 'stencilMask', snap.stencilWriteMask);
+  if (snap.stencilFunc) {
+    callIf(gl, 'stencilFunc', snap.stencilFunc.func, snap.stencilFunc.ref, snap.stencilFunc.mask);
+  }
+  if (snap.stencilOp) {
+    callIf(gl, 'stencilOp', snap.stencilOp.sfail, snap.stencilOp.dpfail, snap.stencilOp.dppass);
+  }
+  if (snap.scissorBox) callIf(gl, 'scissor', snap.scissorBox[0], snap.scissorBox[1], snap.scissorBox[2], snap.scissorBox[3]);
+  if (typeof snap.scissorTest === 'boolean') setCapability(gl, 'SCISSOR_TEST', snap.scissorTest);
+}
+
 // Mask-build state: no color writes, 2D overlay (no depth, blend, culling or scissor).
 function applyMaskBuildState(gl) {
   callIf(gl, 'enable', enumOf(gl, 'STENCIL_TEST'));
@@ -1546,7 +1594,7 @@ export function createStencilClipStack(gl, options = {}) {
     // internal clears so the bbox-quad memo hits across runs; the returned
     // descriptor slices it so callers never alias cached geometry.
     const bounds = normalized.bounds;
-    const before = captureGlState(gl);
+    const before = captureClipTouchedState(gl, setClipScissor !== null || clearStencilBit !== null);
     try {
       applyMaskBuildState(gl);
       clearBitRegion(level, bit, bounds, 'push');
@@ -1556,7 +1604,7 @@ export function createStencilClipStack(gl, options = {}) {
       if (setClipScissor) setClipScissor(bounds.slice());
       drawGeometry(flattenTriangles(normalized.triangles), enumOf(gl, 'TRIANGLES'));
     } catch (err) {
-      restoreGlState(gl, before);
+      restoreClipTouchedState(gl, before);
       throw err;
     }
     activeMask |= bit;
@@ -1581,7 +1629,7 @@ export function createStencilClipStack(gl, options = {}) {
       restore() {},
     };
     try {
-      restoreGlState(gl, before);
+      restoreClipTouchedState(gl, before);
       applyContentOverlay(gl, activeMask);
       drawContent(descriptor);
     } finally {
@@ -1591,14 +1639,14 @@ export function createStencilClipStack(gl, options = {}) {
         // so the intermediate ambient restore is only observable to a custom
         // clearStencilBit hook; keep it for that hook and skip it on the
         // default bounding-box-quad path (one fewer full state replay).
-        if (clearStencilBit) restoreGlState(gl, before);
+        if (clearStencilBit) restoreClipTouchedState(gl, before);
         applyMaskBuildState(gl);
         clearBitRegion(level, bit, bounds, 'pop');
       } finally {
         frames.pop();
         entryState = null;
         recomputeCounts();
-        restoreGlState(gl, before);
+        restoreClipTouchedState(gl, before);
       }
     }
     return {
