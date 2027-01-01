@@ -58,7 +58,6 @@ const walkOrderStats = { builds: 0, hits: 0, nodeVisits: 0 };
 function buildWalkEntry(root) {
   const order = [];
   const kidsRefs = [];
-  const kidsLens = [];
   const kidsSnapshots = [];
   const ranks = new Map();
   let rank = 0;
@@ -78,47 +77,40 @@ function buildWalkEntry(root) {
     const kids = Array.isArray(rawKids) ? rawKids : null;
     kidsRefs.push(kids);
     if (!kids) {
-      kidsLens.push(0);
       kidsSnapshots.push(null);
       continue;
     }
     const kidCount = kids.length;
-    kidsLens.push(kidCount);
     kidsSnapshots.push(kidCount > 0 ? kids.slice() : null);
     for (let i = kidCount - 1; i >= 0; i -= 1) stack.push(kids[i]);
   }
   walkOrderStats.builds += 1;
-  return { order, kidsRefs, kidsLens, kidsSnapshots, ranks };
+  return { order, kidsRefs, kidsSnapshots, ranks };
 }
 
 function walkEntryMatches(entry) {
   const order = entry.order;
   const kidsRefs = entry.kidsRefs;
-  const kidsLens = entry.kidsLens;
   const kidsSnapshots = entry.kidsSnapshots;
   const length = order.length;
   for (let i = 0; i < length; i += 1) {
     const node = order[i];
-    if (!node || typeof node !== 'object') return false;
+    if (node === null || typeof node !== 'object') return false;
     const expected = kidsRefs[i];
-    let kids;
-    if (expected !== null) {
-      kids = node.childNodes;
-      if (kids !== expected) return false;
-    } else {
-      const raw = node.childNodes;
-      if (Array.isArray(raw)) return false;
-      kids = null;
-    }
-    const snapshot = kidsSnapshots[i];
-    if (kids === null) {
-      if (snapshot !== null) return false;
+    if (expected === null) {
+      if (Array.isArray(node.childNodes)) return false;
       continue;
     }
-    if (kids.length !== kidsLens[i]) return false;
-    if (snapshot === null) continue;
-    const snapLength = snapshot.length;
-    for (let j = 0; j < snapLength; j += 1) {
+    const kids = node.childNodes;
+    if (kids !== expected) return false;
+    const snapshot = kidsSnapshots[i];
+    if (snapshot === null) {
+      if (kids.length !== 0) return false;
+      continue;
+    }
+    const kidCount = kids.length;
+    if (kidCount !== snapshot.length) return false;
+    for (let j = 0; j < kidCount; j += 1) {
       if (kids[j] !== snapshot[j]) return false;
     }
   }
