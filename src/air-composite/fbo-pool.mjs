@@ -477,9 +477,6 @@ export function createFboPool(options = {}) {
       requestedWidth: reqW,
       requestedHeight: reqH,
     };
-    slot.handle = makeLease(slot, reqW, reqH);
-    handleSlots.set(slot.handle, slot);
-    handleSlots.set(slot.handle, slot);
     allocationCount += 1;
     return slot;
   }

@@ -2275,11 +2275,32 @@ function clearLayerPadding(gl, { width, height, contentW, contentH, depthStencil
   return true;
 }
 
+const INTERIOR_BLEND_CACHE = new WeakMap();
+
 function interiorBlendFactors(gl, premultiplied) {
-  if (premultiplied) {
-    return [enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA')];
+  // M588: cache the fixed-function interior blend factor tuple per context so
+  // every beginGroup does not allocate a fresh 4-element array on the hot path.
+  let cache = INTERIOR_BLEND_CACHE.get(gl);
+  if (!cache) {
+    cache = { premultiplied: null, straight: null };
+    INTERIOR_BLEND_CACHE.set(gl, cache);
   }
-  return [enumOf(gl, 'SRC_ALPHA'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA')];
+  if (premultiplied) {
+    if (!cache.premultiplied) {
+      cache.premultiplied = Object.freeze([
+        enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'),
+        enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'),
+      ]);
+    }
+    return cache.premultiplied;
+  }
+  if (!cache.straight) {
+    cache.straight = Object.freeze([
+      enumOf(gl, 'SRC_ALPHA'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'),
+      enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'),
+    ]);
+  }
+  return cache.straight;
 }
 
 function compositeBlendFactors(gl, mode) {
@@ -3629,8 +3650,15 @@ export function createLayerCompositor(options = {}) {
         callIf(gl, 'viewport', layerDeviceViewport[0], layerDeviceViewport[1], layerDeviceViewport[2], layerDeviceViewport[3]);
 
         if (opts.clear !== false) {
-          callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
-          callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
+          // M588: skip redundant cap disables when the shared tracker already
+          // knows the cap is off; the clear contract only requires SCISSOR_TEST
+          // and STENCIL_TEST disabled, so an already-disabled cap needs no call.
+          if (readTrackedCapEnabled(gl, 'SCISSOR_TEST') !== false) {
+            callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+          }
+          if (readTrackedCapEnabled(gl, 'STENCIL_TEST') !== false) {
+            callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
+          }
           if (typeof gl.clearColor === 'function') {
             gl.clearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
           }
