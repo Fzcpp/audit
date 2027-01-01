@@ -3967,12 +3967,17 @@ export function expandPerSideBorderSpecs(spec) {
     return [spec];
   }
   if (!fill || typeof fill !== 'object') return [spec];
-  const strips = [
+  const stripCandidates = [
     topW > 0 && topBand > 0 ? { side: 0, rect: [bx, by, bw, topBand], radius: [radii[0], radii[1], 0, 0], radiusY: [radiiY[0], radiiY[1], 0, 0], width: topW } : null,
     bottomW > 0 && bottomBand > 0 ? { side: 2, rect: [bx, by + bh - bottomBand, bw, bottomBand], radius: [0, 0, radii[2], radii[3]], radiusY: [0, 0, radiiY[2], radiiY[3]], width: bottomW } : null,
     leftW > 0 && leftBand > 0 && sideH > 0 ? { side: 3, rect: [bx, by + topBand, leftBand, sideH], radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0], width: leftW } : null,
     rightW > 0 && rightBand > 0 && sideH > 0 ? { side: 1, rect: [bx + bw - rightBand, by + topBand, rightBand, sideH], radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0], width: rightW } : null,
-  ].filter((s) => s && s.rect[2] > 0 && s.rect[3] > 0 && (!colors || colors[s.side][3] > 0));
+  ];
+  const strips = [];
+  for (let c = 0; c < stripCandidates.length; c += 1) {
+    const s = stripCandidates[c];
+    if (s && s.rect[2] > 0 && s.rect[3] > 0 && (!colors || colors[s.side][3] > 0)) strips[strips.length] = s;
+  }
   if (strips.length === 0) return [spec];
   const borderColorRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
   let borderColor = null;
@@ -4001,9 +4006,19 @@ export function expandPerSideBorderSpecs(spec) {
   const boxPos = boxFields.aPosSize;
   const boxMat1 = boxFields.aMatLoc1;
   const boxMat2 = boxFields.aMatLoc2;
+  const boxPosX = boxPos[0];
+  const boxPosY = boxPos[1];
+  const boxMatM10 = boxMat1[0];
+  const boxMatM11 = boxMat1[1];
+  const boxMatM12 = boxMat1[2];
+  const boxMatM13 = boxMat1[3];
   const paintColor = borderColor ? borderColor.slice() : [0, 0, 0, 0];
-  const out = [fill];
-  for (const strip of strips) {
+  const stripTotal = strips.length;
+  const out = new Array(stripTotal + 1);
+  out[0] = fill;
+  for (let s = 0; s < stripTotal; s += 1) {
+    const strip = strips[s];
+    const stripRect = strip.rect;
     const sideColor = colors ? colors[strip.side] : paintColor;
     let copy = null;
     try {
@@ -4013,13 +4028,13 @@ export function expandPerSideBorderSpecs(spec) {
       return [spec];
     }
     if (copy === null || typeof copy !== 'object') return [spec];
-    const dx = strip.rect[0] - bx;
-    const dy = strip.rect[1] - by;
+    const dx = stripRect[0] - bx;
+    const dy = stripRect[1] - by;
     const stripPos = [
-      boxPos[0] + boxMat1[0] * dx + boxMat1[2] * dy,
-      boxPos[1] + boxMat1[1] * dx + boxMat1[3] * dy,
-      strip.rect[2],
-      strip.rect[3],
+      boxPosX + boxMatM10 * dx + boxMatM12 * dy,
+      boxPosY + boxMatM11 * dx + boxMatM13 * dy,
+      stripRect[2],
+      stripRect[3],
     ];
     const stripMat2 = boxMat2.slice();
     copy.kind = RENDER_KIND.BOX;
@@ -4082,7 +4097,7 @@ export function expandPerSideBorderSpecs(spec) {
       delete fieldsCopy.ty;
       copy.fields = fieldsCopy;
     }
-    out.push(copy);
+    out[s + 1] = copy;
   }
   return out;
 }
@@ -4361,8 +4376,16 @@ export function expandGlyphTextShadowSpecs(spec) {
     // M1397: true Gaussian splat — bounded 24-tap normalized kernel on
     // natural-size 1:1 glyph copies (same rect width/height and UV rect,
     // never magnified), layers emitted in reverse CSS paint order.
-    const taps = textShadowGaussianTaps(layer.blur, layer.color[3] * haloFactor);
-    for (const tap of taps) {
+    const layerX = bx + layer.x;
+    const layerY = by + layer.y;
+    const layerColor = layer.color;
+    const layerColorR = layerColor[0];
+    const layerColorG = layerColor[1];
+    const layerColorB = layerColor[2];
+    const taps = textShadowGaussianTaps(layer.blur, layerColor[3] * haloFactor);
+    const tapCount = taps.length;
+    for (let t = 0; t < tapCount; t += 1) {
+      const tap = taps[t];
     // M700 R3: spread invokes every own-enumerable getter, so an accessor
     // spec — even on a key irrelevant to expansion — must degrade this spec
     // to the identity/no-expansion path instead of throwing out of the
@@ -4435,16 +4458,16 @@ export function expandGlyphTextShadowSpecs(spec) {
     if (copy.aExtra !== undefined) copy.aExtra = [0, 0, 0, 0];
     if (copy.aBorderColor !== undefined) copy.aBorderColor = [0, 0, 0, 0];
     if (copy.borderColor !== undefined) delete copy.borderColor;
-    copy.rect = [bx + layer.x + tap.dx, by + layer.y + tap.dy, bw, bh];
+    copy.rect = [layerX + tap.dx, layerY + tap.dy, bw, bh];
     if (hasPosSize) copy.aPosSize = copy.rect;
     // M1397: per-tap alpha from the normalized Gaussian weights; wherever
     // all taps overlap the source-over composite is exactly layer alpha.
-    copy.color = [layer.color[0], layer.color[1], layer.color[2], clamp01(tap.alphaFactor)];
+    copy.color = [layerColorR, layerColorG, layerColorB, clamp01(tap.alphaFactor)];
     if (copy.aColor !== undefined) copy.aColor = copy.color;
-    copies.push(copy);
+    copies[copies.length] = copy;
     }
   }
-  copies.push(spec);
+  copies[copies.length] = spec;
   return copies;
 }
 
