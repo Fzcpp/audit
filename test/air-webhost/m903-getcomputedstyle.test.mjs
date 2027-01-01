@@ -246,10 +246,9 @@ test('M903: resolved lengths cover em, rem, vw, vh, calc and percentages', () =>
   const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 }, styleResolver: resolverFromDoc(doc) });
   const s = host.window.getComputedStyle(doc.getElementById('x'));
   assert.equal(s.fontSize, '10px');
-  // air-style re-bases `em` box lengths to the parent font size (resolver
-  // UNIT ruling), so 2em under a 20px root via the element's own 10px
-  // context still resolves through the parent chain; pin the slot value.
-  assert.equal(s.width, '40px');
+  // Per CSS Values & Units 5.1.1, width: 2em resolves against the element's own
+  // computed font-size (10px -> 20px), not the 20px root font-size.
+  assert.equal(s.width, '20px');
   assert.equal(s.height, '60px');
   assert.equal(s.marginTop, '400px');
   assert.equal(s.paddingLeft, '60px');
