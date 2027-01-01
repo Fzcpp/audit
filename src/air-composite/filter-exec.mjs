@@ -1222,6 +1222,7 @@ function resolveItemFilter(item, label) {
     if (typeof alpha === 'number' && Number.isFinite(alpha)) return alpha;
     return undefined;
   };
+  let parsedStringState = null;
   if (source !== null) {
     const sourceFunctions = typeof source === 'object' && source !== null && !Array.isArray(source) ? safeGetValue(source, 'functions') : { ok: true, value: undefined };
     const sourceSteps = typeof source === 'object' && source !== null && !Array.isArray(source) ? safeGetValue(source, 'steps') : { ok: true, value: undefined };
@@ -1229,11 +1230,16 @@ function resolveItemFilter(item, label) {
     // so its functions (blur/drop-shadow records), alpha, blurPx and
     // unsupported classification are all available to the pass, not just the
     // colour steps resolved later by normalizeGroupFilter.
-    const state = (typeof source === 'string'
-      || (source && typeof source === 'object' && !Array.isArray(source)
-        && !Array.isArray(sourceFunctions.value) && !Array.isArray(sourceSteps.value)))
-      ? buildFilterState(source)
-      : source;
+    let state;
+    if (typeof source === 'string') {
+      parsedStringState = buildFilterState(source);
+      state = parsedStringState;
+    } else if (source && typeof source === 'object' && !Array.isArray(source)
+      && !Array.isArray(sourceFunctions.value) && !Array.isArray(sourceSteps.value)) {
+      state = buildFilterState(source);
+    } else {
+      state = source;
+    }
     const stateFunctions = safeGetValue(state, 'functions');
     if (!stateFunctions.ok) throw invalidItemFromGet(label, "state field 'functions'", stateFunctions, item);
     if (Array.isArray(stateFunctions.value)) functions = stateFunctions.value;
@@ -1370,11 +1376,15 @@ function resolveItemFilter(item, label) {
     declaredSeats.push(nested.value && typeof nested.value === 'object' ? nested.value : filterSeat);
   }
   if (typeof filterSeat === 'string') {
-    try {
-      declaredSeats.push(buildFilterState(filterSeat));
-    } catch {
-      // A throwing parse of a declared string filter will surface through the
-      // normalizer below as a hard INVALID_ITEM; keep the structured seats.
+    if (parsedStringState) {
+      declaredSeats.push(parsedStringState);
+    } else {
+      try {
+        declaredSeats.push(buildFilterState(filterSeat));
+      } catch {
+        // A throwing parse of a declared string filter will surface through the
+        // normalizer below as a hard INVALID_ITEM; keep the structured seats.
+      }
     }
   }
   let refusalBlocked = false;
@@ -1412,7 +1422,9 @@ function resolveItemFilter(item, label) {
   let groupFilter = null;
   let normalizeError = null;
   try {
-    groupFilter = normalizeGroupFilter(source !== null ? source : ({ alpha: alphaRaw, blurPx }));
+    groupFilter = normalizeGroupFilter(parsedStringState !== null
+      ? parsedStringState
+      : (source !== null ? source : ({ alpha: alphaRaw, blurPx })));
   } catch (err) {
     normalizeError = err;
   }
@@ -1833,6 +1845,7 @@ const EMPTY_GROUP_FILTER_OFFSETS = new Float32Array(FILTER_MAX_OPS * 3);
 
 function makeUniformSetter(gl) {
   const cache = new WeakMap();
+  const m3Scratch = new Float32Array(9);
   const loc = (program, name) => {
     if (!program || typeof gl.getUniformLocation !== 'function') return null;
     let map = cache.get(program);
@@ -1849,7 +1862,20 @@ function makeUniformSetter(gl) {
     f2(program, name, x, y) { const l = loc(program, name); if (l !== null && l !== undefined && typeof gl.uniform2f === 'function') gl.uniform2f(l, x, y); },
     f4(program, name, v) { const l = loc(program, name); if (l !== null && l !== undefined && typeof gl.uniform4f === 'function') gl.uniform4f(l, v[0], v[1], v[2], v[3]); },
     fv1(program, name, v) { const l = loc(program, name); if (l !== null && l !== undefined && typeof gl.uniform1fv === 'function') gl.uniform1fv(l, v); },
-    m3(program, name, v) { const l = loc(program, name); if (l !== null && l !== undefined && typeof gl.uniformMatrix3fv === 'function') gl.uniformMatrix3fv(l, false, v instanceof Float32Array ? v : new Float32Array(v)); },
+    m3(program, name, v) {
+      const l = loc(program, name);
+      if (l === null || l === undefined || typeof gl.uniformMatrix3fv !== 'function') return;
+      let data = v;
+      if (!(v instanceof Float32Array)) {
+        if (v && v.length === 9) {
+          m3Scratch.set(v);
+          data = m3Scratch;
+        } else {
+          data = new Float32Array(v);
+        }
+      }
+      gl.uniformMatrix3fv(l, false, data);
+    },
   };
 }
 
@@ -2696,7 +2722,7 @@ export function createElementFilterPass(options = {}) {
               setU.f2(prog, 'u_contentOffsetPx', 0, 0);
               setU.f4(prog, 'u_viewport', parentViewport);
               setU.f4(prog, 'u_radius', geo.radius);
-              setU.m3(prog, 'u_matrix', new Float32Array([1, 0, 0, 0, 1, 0, content[0], content[1], 1]));
+              setU.m3(prog, 'u_matrix', [1, 0, 0, 0, 1, 0, content[0], content[1], 1]);
               callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
               callIf(gl, 'bindTexture', textureTarget, null);
               itemDrawCalls = 1;
@@ -3113,7 +3139,7 @@ export function createElementFilterPass(options = {}) {
             0, 1, 0,
             region[0], region[1], 1,
           ];
-          setU.m3(groupProgram, 'u_matrix', new Float32Array(quadMatrix));
+          setU.m3(groupProgram, 'u_matrix', quadMatrix);
           setU.f2(groupProgram, 'u_contentOffsetPx', contentOffsetPx[0], contentOffsetPx[1]);
           setU.f2(groupProgram, 'u_quadSizePx', quadSizePx[0], quadSizePx[1]);
 
