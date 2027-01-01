@@ -5,11 +5,7 @@
  *   - the rev2 contract (STYLE_RECORD_V2_SCHEMA_REV_V2, STYLE_V2_REV2_WORD /
  *     STYLE_V2_REV2_FLAG / enum tables) and the strict decoder rules;
  *   - rev0 / rev1 records keep their exact decode rules (rev0 rejects words
- *     120..127, rev1 requires 126/127 zero, a record without extras slots
- *     emits the same rev1 bytes);
- *   - the emitter packs the extras payload from `computedBag.extrasRev2`
- *     (pure `packStyleRecordV2Rev2Extras`) and interns an explicit
- *     `text-gradient` into the gradients side table (word 127 ref);
+ *     120..127, rev1 requires 126/127 zero);
  *   - kernel-resolved rows decode the rev2 extras payload (mix-blend-mode /
  *     isolation / text-decoration / outline / radius % / text-gradient);
  *   - strict validation negatives: reserved bits, enum ranges, textGradient
@@ -47,19 +43,6 @@ import {
 } from '../../src/air-contracts/style-record-v2.mjs';
 import { STYLE_V2_REV2_RECORD_FIELDS } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
-import {
-  buildStyleRecordV2FromComputed,
-  buildStyleRecordV2FromResolved,
-  createComputedFieldBag,
-  createStyleRecordV2EmitContext,
-  emitStyleRecordV2ForNode,
-  packStyleRecordV2Rev2Extras,
-  rev2IsolationCode,
-  rev2MixBlendModeCode,
-  rev2RadiusPercentMask,
-  rev2TextDecorationBits,
-} from '../../src/air-style/style-record-v2-emit.mjs';
-import { STYLE_V2_EMIT_ERROR, StyleRecordV2EmitError } from '../../src/air-style/style-record-v2-emit.mjs';
 import { decodeSideTablesV2, encodeSideTablesV2 } from '../../src/air-contracts/style-side-tables.mjs';
 import { SIDE_TABLE_KIND } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { doc, el } from './helpers.mjs';
@@ -85,31 +68,12 @@ after(() => {
   setValueCoreAdapterProvider(initialValueCoreProvider);
 });
 
-function baseComputedBag() {
-  return createComputedFieldBag();
-}
-
-function baseSnapshot(overrides) {
-  const { extrasRev2 = null, ...rest } = overrides || {};
-  return {
-    computedBag: {
-      ...baseComputedBag(),
-      extrasRev2,
-    },
-    ...rest,
-  };
-}
-
 function rev2Words(flags, ref) {
   const words = new Uint32Array(128);
   words[0] = STYLE_RECORD_V2_SCHEMA_REV_V2;
   words[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = flags >>> 0;
   words[STYLE_V2_REV2_WORD.EXTRAS_REF] = ref >>> 0;
   return words;
-}
-
-function packField(flags, shift, mask) {
-  return (flags >>> shift) & mask;
 }
 
 function asv2Of(tables) {
@@ -337,116 +301,6 @@ test('M441 rev3 decoder: word 126 bit 20 background-clip:text, rev2 rejects it, 
   );
 });
 
-test('M369 packStyleRecordV2Rev2Extras mirrors the rev2 word 126 layout', () => {
-  assert.deepEqual(packStyleRecordV2Rev2Extras(null, 0), { flags: 0, textGradientRef: 0 });
-  assert.deepEqual(
-    packStyleRecordV2Rev2Extras({ mixBlendMode: 'normal', isolation: 'auto', textDecoration: 'none', outline: 'none' }, 0),
-    { flags: 0, textGradientRef: 0 },
-  );
-  const pack = packStyleRecordV2Rev2Extras({
-    mixBlendMode: 'color-dodge',
-    isolation: 'isolate',
-    textDecoration: 'underline line-through',
-    selectionStyle: true,
-    textGradient: 'linear-gradient(red, blue)',
-    radiusCorners: ['50%', '4px', 'calc(10% + 2px)', '4px'],
-    outline: '2px solid red',
-  }, 7);
-  assert.equal(pack.textGradientRef, 7);
-  assert.equal(packField(pack.flags, STYLE_V2_REV2_FLAG.MIX_BLEND_SHIFT, STYLE_V2_REV2_FLAG.MIX_BLEND_MASK), STYLE_V2_REV2_BLEND['color-dodge']);
-  assert.equal(packField(pack.flags, STYLE_V2_REV2_FLAG.ISOLATION_SHIFT, STYLE_V2_REV2_FLAG.ISOLATION_MASK), 1);
-  assert.equal(packField(pack.flags, STYLE_V2_REV2_FLAG.TEXT_DECORATION_SHIFT, STYLE_V2_REV2_FLAG.TEXT_DECORATION_MASK), 3);
-  assert.equal((pack.flags & STYLE_V2_REV2_FLAG.SELECTION_STYLE_BIT) !== 0, true);
-  assert.equal((pack.flags & STYLE_V2_REV2_FLAG.TEXT_GRADIENT_BIT) !== 0, true);
-  assert.equal(packField(pack.flags, STYLE_V2_REV2_FLAG.RADIUS_PERCENT_SHIFT, STYLE_V2_REV2_FLAG.RADIUS_PERCENT_MASK), 0b0101);
-  assert.equal(packField(pack.flags, STYLE_V2_REV2_FLAG.OUTLINE_STYLE_SHIFT, STYLE_V2_REV2_FLAG.OUTLINE_STYLE_MASK), STYLE_V2_REV2_OUTLINE_STYLE.solid);
-  assert.equal((pack.flags & STYLE_V2_REV2_FLAG.OUTLINE_WIDTH_PRESENT_BIT) !== 0, true);
-  // Invalid values drop to the default slot values (kernel/JS emit parity).
-  assert.equal(rev2MixBlendModeCode('bogus'), 0);
-  assert.equal(rev2MixBlendModeCode('plus-lighter'), 0, 'plus-lighter is not a style cascade keyword');
-  assert.equal(rev2IsolationCode('bogus'), 0);
-  assert.equal(rev2TextDecorationBits('underline underline'), 0);
-  assert.equal(rev2TextDecorationBits('wavy'), 0);
-  assert.equal(rev2RadiusPercentMask(['4px', '4px', '4px', '4px']), 0);
-  assert.equal(rev2RadiusPercentMask(['4px', '4px', '4px', '10%']), STYLE_V2_REV2_RADIUS_CORNER.bottomLeft);
-  // Outline no-op / invalid values keep the flags word zero.
-  assert.deepEqual(packStyleRecordV2Rev2Extras({ outline: 'none' }, 0), { flags: 0, textGradientRef: 0 });
-  assert.deepEqual(packStyleRecordV2Rev2Extras({ outlineWidth: '0px' }, 0), { flags: 0, textGradientRef: 0 });
-  assert.deepEqual(packStyleRecordV2Rev2Extras({ outline: 'bogus' }, 0), { flags: 0, textGradientRef: 0 });
-});
-
-test('M369 buildStyleRecordV2FromResolved emits rev2 only for non-zero extras and keeps rev1 bytes', () => {
-  const context = createStyleRecordV2EmitContext({ viewport: VP });
-  const plain = baseSnapshot();
-  const plainWords = buildStyleRecordV2FromResolved(plain, context);
-  assert.equal(plainWords[0], STYLE_RECORD_V2_SCHEMA_REV_V1);
-  assert.equal(plainWords[STYLE_V2_REV2_WORD.EXTRAS_FLAGS], 0);
-  assert.equal(plainWords[STYLE_V2_REV2_WORD.EXTRAS_REF], 0);
-
-  // All-default extras produce byte-identical rev1 words.
-  const defaults = baseSnapshot({
-    extrasRev2: {
-      mixBlendMode: 'normal',
-      isolation: 'auto',
-      textDecoration: 'none',
-      selectionStyle: false,
-      textGradient: 'none',
-      radiusCorners: ['4px', '4px', '4px', '4px'],
-      outline: 'none',
-    },
-  });
-  const defaultWords = buildStyleRecordV2FromResolved(defaults, context);
-  assert.deepEqual(Array.from(defaultWords), Array.from(plainWords), 'default extras stay byte-identical rev1');
-
-  // Non-default extras flip word 0 to rev2 and keep words 120..125 rev1-exact.
-  const extras = baseSnapshot({
-    extrasRev2: {
-      mixBlendMode: 'multiply',
-      isolation: 'isolate',
-      textDecoration: 'underline',
-      selectionStyle: false,
-      textGradient: null,
-      radiusCorners: ['50%', '4px', '4px', '4px'],
-      outline: '2px solid red',
-    },
-  });
-  const extraWords = buildStyleRecordV2FromResolved(extras, context);
-  assert.equal(extraWords[0], STYLE_RECORD_V2_SCHEMA_REV_V2);
-  for (let word = 120; word < 126; word += 1) {
-    assert.equal(extraWords[word], plainWords[word], `rev2 word ${word} keeps the rev1 payload`);
-  }
-  const decoded = decodeStyleRecordV2Strict(extraWords, {
-    expectedTransformPctFlags: plainWords[125],
-    gradientRegistrySize: context.tables.gradients.length,
-  });
-  assert.equal(decoded.mixBlendModeKeyword, 'multiply');
-  assert.equal(decoded.isolationKeyword, 'isolate');
-  assert.equal(decoded.textDecoration.keyword, 'underline');
-  assert.equal(decoded.radiusPercent, STYLE_V2_REV2_RADIUS_CORNER.topLeft);
-  assert.equal(decoded.outlineStyle, STYLE_V2_REV2_OUTLINE_STYLE.solid);
-  assert.equal(decoded.outlineWidthPresent, true);
-
-  // An explicit text-gradient interns a gradients row and sets word 127.
-  const gradientWords = buildStyleRecordV2FromResolved(baseSnapshot({
-    extrasRev2: { textGradient: 'linear-gradient(red, blue)' },
-  }), context);
-  assert.equal(gradientWords[0], STYLE_RECORD_V2_SCHEMA_REV_V2);
-  assert.notEqual(gradientWords[STYLE_V2_REV2_WORD.EXTRAS_REF], 0);
-  assert.equal((gradientWords[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] & STYLE_V2_REV2_FLAG.TEXT_GRADIENT_BIT) !== 0, true);
-  const decodedGradient = decodeStyleRecordV2Strict(gradientWords, {
-    gradientRegistrySize: context.tables.gradients.length,
-  });
-  assert.equal(decodedGradient.textGradientRef, gradientWords[STYLE_V2_REV2_WORD.EXTRAS_REF]);
-  assert.equal(context.tables.gradients.length, 1, 'explicit text gradient interned one gradients row');
-
-  // Invalid text-gradient drops (no rev2 slot, record stays rev1).
-  const invalidGradient = buildStyleRecordV2FromResolved(baseSnapshot({
-    extrasRev2: { textGradient: 'not-a-gradient' },
-  }), context);
-  assert.equal(invalidGradient[0], STYLE_RECORD_V2_SCHEMA_REV_V1);
-  assert.equal(invalidGradient[STYLE_V2_REV2_WORD.EXTRAS_REF], 0);
-});
-
 test('M369 kernel-resolved rows carry the rev2/rev3 extras payload (words 126/127)', () => {
   const rules = [
     {
@@ -494,38 +348,6 @@ test('M369 kernel-resolved rows carry the rev2/rev3 extras payload (words 126/12
   } finally {
     harness.dispose();
   }
-});
-
-test('M369 emitStyleRecordV2ForNode fails closed without a computed-field bag source', () => {
-  const harness = createKernelTestHarness([{ selector: '.plain', declarations: { width: '10px' } }]);
-  try {
-    const node = el('div', { className: 'plain' });
-    harness.resolveTree(doc([node]), { viewport: VP });
-    // The kernel facade emits rows directly; the legacy emitter bridge has no
-    // computed-field bag to read from it and fails closed.
-    assert.throws(
-      () => emitStyleRecordV2ForNode(harness, node, { viewport: VP }),
-      (err) => err instanceof StyleRecordV2EmitError
-        && err.code === STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING
-        && err.field === 'resolver',
-      'kernel facade without _lookupSideEntry throws typed COMPUTED_BAG_MISSING',
-    );
-  } finally {
-    harness.dispose();
-  }
-  assert.throws(
-    () => emitStyleRecordV2ForNode({ resolveTree() {}, resolvePseudo() {} }, el('div'), { viewport: VP }),
-    (err) => err instanceof StyleRecordV2EmitError && err.code === STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING,
-    'resolver without _lookupSideEntry throws typed COMPUTED_BAG_MISSING',
-  );
-});
-
-test('M369 buildStyleRecordV2FromComputed accepts a direct computed-field bag', () => {
-  const context = createStyleRecordV2EmitContext({ viewport: VP });
-  const words = buildStyleRecordV2FromComputed(createComputedFieldBag(), context);
-  assert.equal(words[0], STYLE_RECORD_V2_SCHEMA_REV_V1);
-  assert.equal(words.length, 128);
-  assert.equal(words[STYLE_V2_REV2_WORD.EXTRAS_FLAGS], 0);
 });
 
 test('M369 ::selection pseudo rows carry the selectionStyle slot', () => {

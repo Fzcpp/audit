@@ -15,8 +15,8 @@ import {
 import {
   SIDE_TABLE_REF_WORD,
   SIDE_V2_GRADIENT_KIND,
+  STYLE_V2_PAINT_WORD,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
-import { STYLE_V2_PAINT_WORD } from '../../src/air-style/style-record-v2-emit.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { approx, doc, el } from './helpers.mjs';
 

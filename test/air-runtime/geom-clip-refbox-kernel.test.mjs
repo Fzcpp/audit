@@ -7,7 +7,7 @@
 //      carrying a NON-ENUMERABLE `refBox` keyword (BoxExtras strict contract
 //      stays green); plain shapes keep the exact historical object shape (no
 //      `refBox` property at all).
-//   2. src/air-style/style-record-v2-emit.mjs clipShapes emission tags the
+//   2. The Rust style kernel (air_style_resolve) clipShapes emission tags the
 //      emitted 128-word row instance with the geometry-box keyword (WeakMap
 //      keyed by the Uint32Array, per-node identity); clipPathFromV2Row in
 //      src/air-runtime/style-record-v2-normalize.mjs decodes it back onto the

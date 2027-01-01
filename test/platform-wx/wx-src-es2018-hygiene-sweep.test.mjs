@@ -38,7 +38,6 @@ const SWEPT_FILES = [
   'src/air-runtime/render-plan-style.mjs',
   'src/air-runtime/render-plan-view.mjs',
   'src/air-runtime/runtime.mjs',
-  'src/air-style/style-record-v2-emit.mjs',
   'src/air-style/table-style.mjs',
   'src/air-texture/image-registry.mjs',
   'src/air-texture/image-resource-uploader.mjs',

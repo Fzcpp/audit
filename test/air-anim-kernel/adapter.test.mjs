@@ -58,7 +58,7 @@ import {
   setValueCoreAdapterProvider,
   getValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { getStyleRecordV2Interner } from '../../src/air-style/style-record-v2-emit.mjs';
+import { getStyleRecordV2Interner } from '../../src/air-contracts/style-side-tables-core.mjs';
 import {
   AnimKernel,
   instantiateAnimKernel,

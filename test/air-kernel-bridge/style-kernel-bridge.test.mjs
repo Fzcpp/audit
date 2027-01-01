@@ -4,7 +4,7 @@
  * Covers wasm loading/injection (bytes/embeddedBytes/loadBytes sync+async/
  * module/exports), AST1 tree encoding parity with the M15 test harness,
  * full corpus parity against an independent style-kernel session (the kernel
- * test harness) + `style-record-v2-emit.mjs` decoding,
+ * test harness) + StyleRecord v2 strict decoding,
  * UST1 side-table decoding parity (live payload; legacy SST1 v2 migration
  * path stays covered), typed fail-closed errors, session state
  * machine + atomicity + disposal, determinism, mutation teeth and wasm memory
@@ -62,13 +62,16 @@ import {
   STYLE_V2_SIDE_REF,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
+  decodeStyleRecordV2Strict,
 } from '../../src/air-contracts/style-record-v2.mjs';
-import { SIDE_TABLE_KIND } from '../../src/air-contracts/style-side-tables-core.mjs';
-import { decodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import {
-  decodeStyleRecordV2Fields,
+  SIDE_TABLE_KIND,
+  SIDE_TABLE_REF_WORD,
+  STYLE_V2_PAINT_WORD,
   getStyleRecordV2Interner,
-} from '../../src/air-style/style-record-v2-emit.mjs';
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import { decodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import {
   encodePrecompiledRules,
 } from '../../tools/air-compiler/precompiled-rules.mjs';
@@ -741,7 +744,7 @@ test('M67 encodeTree is byte-identical to the M15 harness and indices map to pre
 });
 
 // ---------------------------------------------------------------------------
-// 4. Corpus parity vs an independent style-kernel session + style-record-v2-emit
+// 4. Corpus parity vs an independent style-kernel session + strict decoding
 // ---------------------------------------------------------------------------
 
 test('M67 corpus parity: 128-word records, typed row errors, UST1 side tables and decoded views match JS', () => {
@@ -811,12 +814,21 @@ test('M67 corpus parity: 128-word records, typed row errors, UST1 side tables an
     assert.equal(run.sideRowCounts[kind], run.sideTables[SIDE_TABLE_KIND[kind]].length, `row count ${SIDE_TABLE_KIND[kind]}`);
   }
 
-  // Decoded StyleRecord v2 field views agree per node.
+  // Decoded StyleRecord v2 field views agree per node: both sides pass strict
+  // schema validation and every side-ref word resolves to a real row.
   for (const { node, index } of expected.indexed) {
     if (isFailClosedNode(node, CORPUS_FAIL_CLOSED_SET)) continue;
-    const jsView = decodeStyleRecordV2Fields(expectedRev0.records.get(node), expectedSideTables);
-    const rustView = decodeStyleRecordV2Fields(run.records[index], run.sideTables);
-    assert.deepEqual(rustView, jsView, `decoded view mismatch for ${describeNode(node)}`);
+    const rustWords = run.records[index];
+    const expectedWords = expectedRev0.records.get(node);
+    decodeStyleRecordV2Strict(rustWords, { gradientRegistrySize: run.sideTables.gradients.length });
+    decodeStyleRecordV2Strict(expectedWords, { gradientRegistrySize: expectedSideTables.gradients.length });
+    assert.deepEqual(Array.from(rustWords), Array.from(expectedWords), `word parity for ${describeNode(node)}`);
+    for (const kind of SIDE_TABLE_KIND) {
+      const ref = rustWords[SIDE_TABLE_REF_WORD[kind]] >>> 0;
+      if (ref !== 0) {
+        assert.ok(ref <= run.sideTables[kind].length, `${describeNode(node)} ${kind} ref ${ref} resolves`);
+      }
+    }
   }
 
   // Corpus coverage: every implemented side table is exercised (non-vacuous),
@@ -873,8 +885,15 @@ test('M67 corpus parity: 128-word records, typed row errors, UST1 side tables an
   const valignPxIdx = byIndex.get('<div.rv1-valign-px>');
   assert.ok(valignPxIdx !== undefined);
   assert.equal(run.records[valignPxIdx][STYLE_V2_WORD.VERTICAL_ALIGN], 0, 'numeric vertical-align stays off word 85');
-  const cardDecoded = decodeStyleRecordV2Fields(card, run.sideTables);
-  assert.deepEqual(cardDecoded.paint.color, [
+  const cardDecoded = {
+    color: [
+      readV2F32(card, STYLE_V2_PAINT_WORD.COLOR_R),
+      readV2F32(card, STYLE_V2_PAINT_WORD.COLOR_G),
+      readV2F32(card, STYLE_V2_PAINT_WORD.COLOR_B),
+      readV2F32(card, STYLE_V2_PAINT_WORD.COLOR_A),
+    ],
+  };
+  assert.deepEqual(cardDecoded.color, [
     Math.fround(17 / 255),
     Math.fround(34 / 255),
     Math.fround(51 / 255),
@@ -1262,9 +1281,8 @@ test('M67 supported features resolve; unknown env() still fails closed with type
   }
 
   // Mid-emit typed error rolls back interned side rows (no side-table orphans).
-  // JS `style-record-v2-emit.mjs` throws RangeError for an unknown
-  // background-repeat keyword; the kernel reports NODE_ERR_NON_REPRESENTABLE
-  // (1) after it already interned the gradient row.
+  // The kernel reports NODE_ERR_NON_REPRESENTABLE (1) for an unknown
+  // background-repeat keyword after it already interned the gradient row.
   const orphanRules = [{
     selector: '.orphan',
     declarations: {
@@ -1364,11 +1382,15 @@ test('M67 rev1 corpus parity: schemaRev 1 tree matches the JS rev1 records, side
     for (const word of STYLE_V2_REV1_RESERVED_WORDS) {
       assert.equal(run.records[index][word], 0, `rev1 reserved word ${word} ${describeNode(node)}`);
     }
-    assert.deepEqual(
-      decodeStyleRecordV2Fields(run.records[index], run.sideTables),
-      decodeStyleRecordV2Fields(expected.records.get(node), expectedSideTables),
-      `rev1 decoded view mismatch for ${describeNode(node)}`,
-    );
+    const runDecoded = decodeStyleRecordV2Strict(run.records[index], {
+      expectedTransformPctFlags: run.records[index][STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS],
+      gradientRegistrySize: run.sideTables.gradients.length,
+    });
+    const expectedDecoded = decodeStyleRecordV2Strict(expected.records.get(node), {
+      expectedTransformPctFlags: expected.records.get(node)[STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS],
+      gradientRegistrySize: expectedSideTables.gradients.length,
+    });
+    assert.deepEqual(runDecoded, expectedDecoded, `rev1 decoded view mismatch for ${describeNode(node)}`);
   }
   // M272 gap words hold in rev0 and rev1 trees; numeric vertical-align keeps
   // the rev1 words 122/123 payload while keyword vertical-align fills word 85.

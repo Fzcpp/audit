@@ -38,8 +38,8 @@ import {
   SIDE_V2_STEPS_POSITION,
   SIDE_TABLE_REF_WORD,
   SIDE_TABLE_KIND,
+  STYLE_V2_PAINT_WORD,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
-import { STYLE_V2_PAINT_WORD } from '../../src/air-style/style-record-v2-emit.mjs';
 import { TREE_FLAG_MEDIA_CONTEXT, TREE_FLAG_SAFE_AREA_INSETS } from './tree-encode.mjs';
 import { loadWasmBytes, WASM_PATH } from './wasm.mjs';
 import {

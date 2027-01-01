@@ -3,8 +3,8 @@
  *
  * Source + runtime checks that svg-query.mjs imports STYLE_V2_PAINT_WORD from
  * air-contracts/style-side-tables-core.mjs and matchesMedia from
- * air-style/media-query.mjs (zero references to style-record-v2-emit.mjs or
- * resolver.mjs), that svg-core-adapter.mjs no longer exports
+ * air-style/media-query.mjs (zero references to the retired JS emitter or
+ * resolver facades), that svg-core-adapter.mjs no longer exports
  * SVG_CORE_CORE_ABI_VERSION_V4, and that real svg-query behavior (matchesMedia
  * media filtering, STYLE_V2_PAINT_WORD color slots, kernel-routed helpers and
  * serializeSvgNode on the configured dist core) works unchanged.
@@ -172,7 +172,6 @@ test('M583 source checks: svg-query uses leaf imports only and V4 constant is go
 test('M583 runtime export surfaces and leaf module identity match', async () => {
   const mediaQueryMod = await import('../../src/air-style/media-query.mjs');
   const paintTablesMod = await import('../../src/air-contracts/style-side-tables-core.mjs');
-  const emitMod = await import('../../src/air-style/style-record-v2-emit.mjs');
 
   assert.equal('SVG_CORE_CORE_ABI_VERSION_V4' in sc, false);
   assert.deepEqual(Object.keys(sq).sort(), EXPECTED_SVG_QUERY_EXPORTS);
@@ -184,7 +183,7 @@ test('M583 runtime export surfaces and leaf module identity match', async () => 
   assert.equal(mediaQueryMod.matchesMedia, (await import('../../src/air-style/media-query.mjs')).matchesMedia);
   assert.equal(paintTablesMod.STYLE_V2_PAINT_WORD, (await import('../../src/air-contracts/style-side-tables-core.mjs')).STYLE_V2_PAINT_WORD);
   assert.equal(STYLE_V2_PAINT_WORD, paintTablesMod.STYLE_V2_PAINT_WORD);
-  assert.equal(paintTablesMod.STYLE_V2_PAINT_WORD, emitMod.STYLE_V2_PAINT_WORD);
+  assert.equal(Object.isFrozen(paintTablesMod.STYLE_V2_PAINT_WORD), true);
 });
 
 test('M583 leaf matchesMedia and STYLE_V2_PAINT_WORD drive real svg-query helpers and dist core stays bound', () => {

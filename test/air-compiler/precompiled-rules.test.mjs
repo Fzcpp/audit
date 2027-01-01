@@ -20,7 +20,8 @@ import { mapCompilerSelectorAstToResolverAst } from '../../tools/air-compiler/ru
 import { compileSelector } from '../../tools/air-compiler/selector-compile.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
-import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
+import { STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 
 function mappedAst(selectorText) {
   if (selectorText === '::before') return parseSelectorList(selectorText);
@@ -346,8 +347,8 @@ test('m1452 decoded rules resolve through the style kernel with zero selector st
       parentNode: null,
     };
     resolver.resolveTree(match, { viewport: { width: 800, height: 600 } });
-    const rec = decodeStyleRecordV2Fields(resolver.getStyleRecordV2(match), resolver.getStyleRecordV2SideTables());
-    assert.ok(Math.abs(rec.paint.color[1] - 0.5) < 1e-6);
+    const matchRow = resolver.getStyleRecordV2(match);
+    assert.ok(Math.abs(readV2F32(matchRow, STYLE_V2_PAINT_WORD.COLOR_G) - 0.5) < 1e-6);
     const miss = {
       nodeType: 1,
       tagName: 'DIV',
@@ -359,8 +360,8 @@ test('m1452 decoded rules resolve through the style kernel with zero selector st
     const resolver2 = createKernelTestHarness(encodePrecompiledRules({ version: 1, rules: [astOnly] }));
     try {
       resolver2.resolveTree(miss, { viewport: { width: 800, height: 600 } });
-      const missRec = decodeStyleRecordV2Fields(resolver2.getStyleRecordV2(miss), resolver2.getStyleRecordV2SideTables());
-      assert.ok(Math.abs(missRec.paint.color[1]) < 1e-6, 'non-matching element keeps initial color green channel');
+      const missRow = resolver2.getStyleRecordV2(miss);
+      assert.ok(Math.abs(readV2F32(missRow, STYLE_V2_PAINT_WORD.COLOR_G)) < 1e-6, 'non-matching element keeps initial color green channel');
     } finally {
       resolver2.dispose();
     }

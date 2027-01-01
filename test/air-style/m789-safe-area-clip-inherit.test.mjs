@@ -17,8 +17,8 @@ import {
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
 import { createEnvState, getSafeAreaInsets } from '../../src/viewport-env/env-state.mjs';
-import { STYLE_V2_UNIT } from '../../src/air-contracts/style-record-v2.mjs';
-import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
+import { STYLE_V2_UNIT, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { doc, el } from './helpers.mjs';
 
@@ -45,7 +45,19 @@ const resolveLength = (len, ctx) => VALUE_CORE_ADAPTER.resolveLength(len, ctx);
 
 const INSETS = { top: 47, right: 5, bottom: 34, left: 2 };
 const VP = { width: 400, height: 800, safeAreaInsets: INSETS };
-const dec = (harness, rec) => decodeStyleRecordV2Fields(rec, harness.getStyleRecordV2SideTables());
+const lengthOf = (rec, prefix) => ({
+  unit: rec[STYLE_V2_WORD[`${prefix}_UNIT`]],
+  value: readV2F32(rec, STYLE_V2_WORD[`${prefix}_VALUE`]),
+});
+const dec = (_harness, rec) => ({
+  lengths: {
+    paddingTop: lengthOf(rec, 'PADDING_TOP'),
+    paddingBottom: lengthOf(rec, 'PADDING_BOTTOM'),
+    paddingLeft: lengthOf(rec, 'PADDING_LEFT'),
+    marginTop: lengthOf(rec, 'MARGIN_TOP'),
+    width: lengthOf(rec, 'WIDTH'),
+  },
+});
 
 function setup(rules, options) {
   return createKernelTestHarness(rules, options);

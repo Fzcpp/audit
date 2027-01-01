@@ -18,19 +18,55 @@ import {
   STYLE_KERNEL_RESOLVER_ERROR,
   StyleKernelResolverError,
 } from '../../../src/air-style/kernel-common.mjs';
-import { decodeStyleRecordV2Fields } from '../../../src/air-style/style-record-v2-emit.mjs';
-import { STYLE_V2_ENUM, STYLE_V2_UNIT } from '../../../src/air-contracts/style-record-v2.mjs';
+import { normalizeStyleRecordV2Only, readV2F32 } from '../../../src/air-runtime/style-record-v2-normalize.mjs';
+import { STYLE_V2_ENUM, STYLE_V2_UNIT, STYLE_V2_WORD } from '../../../src/air-contracts/style-record-v2.mjs';
+import { STYLE_V2_PAINT_WORD } from '../../../src/air-contracts/style-side-tables-core.mjs';
 import { DIRTY } from '../../../src/air-contracts/vnode-contract.mjs';
 import { doc, el } from '../helpers.mjs';
 
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 const NARROW = Object.freeze({ width: 400, height: 800 });
 
+const LENGTH_WORD_PREFIX = Object.freeze({
+  width: 'WIDTH',
+  marginTop: 'MARGIN_TOP',
+  marginRight: 'MARGIN_RIGHT',
+  marginBottom: 'MARGIN_BOTTOM',
+  marginLeft: 'MARGIN_LEFT',
+  paddingTop: 'PADDING_TOP',
+  paddingRight: 'PADDING_RIGHT',
+  paddingBottom: 'PADDING_BOTTOM',
+  paddingLeft: 'PADDING_LEFT',
+});
+
+function viewOfRow(row) {
+  const lengths = {};
+  for (const [field, prefix] of Object.entries(LENGTH_WORD_PREFIX)) {
+    lengths[field] = {
+      unit: row[STYLE_V2_WORD[`${prefix}_UNIT`]],
+      value: readV2F32(row, STYLE_V2_WORD[`${prefix}_VALUE`]),
+    };
+  }
+  return {
+    lengths,
+    enums: { display: row[STYLE_V2_WORD.DISPLAY] },
+    scalars: { fontSize: { value: readV2F32(row, STYLE_V2_WORD.FONT_SIZE_VALUE) } },
+    paint: {
+      color: [
+        readV2F32(row, STYLE_V2_PAINT_WORD.COLOR_R),
+        readV2F32(row, STYLE_V2_PAINT_WORD.COLOR_G),
+        readV2F32(row, STYLE_V2_PAINT_WORD.COLOR_B),
+        readV2F32(row, STYLE_V2_PAINT_WORD.COLOR_A),
+      ],
+    },
+  };
+}
+
 function fieldsOf(harness, node, pseudo) {
   const row = pseudo === undefined
     ? harness.getStyleRecordV2(node)
     : harness.getStyleRecordV2(node, pseudo);
-  return decodeStyleRecordV2Fields(row, harness.getStyleRecordV2SideTables());
+  return viewOfRow(row);
 }
 
 function assertClose(actual, expected, label, eps = 1e-5) {
@@ -204,7 +240,7 @@ test('pseudo-elements: ::before content/color/display, ::after none, unmatched n
     const pseudoRow = harness.resolvePseudo(badge, '::before', { viewport: VIEWPORT });
     assert.ok(pseudoRow instanceof Uint32Array);
     assert.equal(pseudoRow.length, 128);
-    const pseudoFields = decodeStyleRecordV2Fields(pseudoRow, harness.getStyleRecordV2SideTables());
+    const pseudoFields = viewOfRow(pseudoRow);
     assert.equal(pseudoFields.enums.display, STYLE_V2_ENUM.display['inline-block']);
     assertColor(pseudoFields.paint.color, '#ff0000', '::before color');
   } finally {
