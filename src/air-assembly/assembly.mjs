@@ -348,7 +348,6 @@ import {
 } from '../air-vnode/inline-core-adapter.mjs';
 import { QUERY_CORE_REQUIRED_EXPORTS } from '../air-vnode/query-core-adapter.mjs';
 import { createLayoutEngine } from '../air-layout/engine.mjs';
-import { hasDefaultLayoutWasmSource } from '../air-layout/rust-layout.mjs';
 import { createWebGL2Renderer } from '../air-render/renderer.mjs';
 import { createAirRuntime } from '../air-runtime/runtime.mjs';
 import { createCompositePipeline } from '../air-composite/composite-pipeline.mjs';
@@ -3424,12 +3423,12 @@ export function createAir1RuntimeAssembly(options = {}) {
     const baseCancelFrame = typeof options.cancelFrame === 'function'
       ? options.cancelFrame
       : (handle) => effectivePlatform.cancelFrame(handle);
-    // S5-7d: the layout engine runs on the unified core only. With no unified
-    // core binding and no explicit layout source, the assembly fails closed on
-    // `ready` with LAYOUT_WASM_FAILED; no standalone layout dist is fetched.
-    const hasDefaultLayoutSource = hasDefaultLayoutWasmSource();
-    const layoutSourceMissing = !hasDefaultLayoutSource
-      && !layoutCoreResolution.hasExplicitLayoutSource;
+    // S5-7d: the layout engine runs on the unified core only. With no explicit
+    // layout binding/source the assembly fails closed on `ready` with
+    // LAYOUT_WASM_FAILED; no standalone layout dist is fetched and the
+    // test-only module-global default layout wasm registry is never consulted
+    // (M292).
+    const layoutSourceMissing = !layoutCoreResolution.hasExplicitLayoutSource;
     let fontGatePending = fontState === 'pending';
     let imageGatePending = imagesState === 'pending';
     let svgGatePending = svgState === 'pending';
