@@ -1,14 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import {
   ITEM_OFF,
   ITEM_STRIDE_FLOATS,
   NODE_STRIDE_U32,
-  REPO_ROOT,
-  WASM_PATH,
   f32Bits,
   stylePair,
 } from './helpers.mjs';
@@ -23,8 +21,9 @@ const ADDED_V3_EXPORTS = [
   'air_render_set_tree_from_segments',
 ];
 
-const ABI_V3_WASM_PATH = process.env.AUDIT_RENDER_ABI_V3_WASM
-  || path.join(REPO_ROOT, 'out', 'abi-v3', 'audit_render_plan_kernel.wasm');
+const CORE_WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
+);
 
 function makeNode(parent, childStart, childCount, nodeId, styleRow, rect) {
   const row = new Uint32Array(NODE_STRIDE_U32);
@@ -85,25 +84,30 @@ function itemSnapshot(e, handle) {
 
 
 test(
-  'abi-v3 wasm: 55 functions / 58 exports, handoff negatives fail closed, rev1 style rows accepted',
-  {
-    skip: existsSync(ABI_V3_WASM_PATH)
-      ? false
-      : `abi-v3 wasm not built at ${ABI_V3_WASM_PATH} (cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v3 --manifest-path crates/audit-render-plan-kernel/Cargo.toml, then copy to out/abi-v3/audit_render_plan_kernel.wasm)`,
-  },
+  'abi-v3 handoff: unified core 321 functions / 322 exports (101 air_render_*), 0 imports, handoff negatives fail closed, rev1 style rows accepted',
   () => {
-    const module = new WebAssembly.Module(readFileSync(ABI_V3_WASM_PATH));
+    const module = new WebAssembly.Module(readFileSync(CORE_WASM_PATH));
     const imports = WebAssembly.Module.imports(module);
     const exportsList = WebAssembly.Module.exports(module);
     const funcs = exportsList.filter((e) => e.kind === 'function').map((e) => e.name).sort();
     assert.equal(imports.length, 0);
-    assert.equal(exportsList.length, 58);
-    assert.equal(funcs.length, 55);
+    assert.equal(exportsList.length, 322);
+    assert.equal(funcs.length, 321);
+    assert.equal(funcs.filter((name) => name.startsWith('air_render_')).length, 101, '101 air_render_* functions');
+    assert.equal(exportsList.filter((e) => e.kind === 'memory').length, 1, 'one memory export');
+    assert.deepEqual(
+      exportsList.filter((e) => e.kind === 'global').map((e) => e.name),
+      [],
+      'no linker globals',
+    );
     for (const added of ADDED_V3_EXPORTS) {
       assert.ok(funcs.includes(added), `abi-v3 artifact must export ${added}`);
     }
     const e = new WebAssembly.Instance(module, {}).exports;
+    assert.equal(e.air_core_abi_version(), 5);
     assert.equal(e.air_render_abi_version(), 3);
+    assert.equal(e.air_arena_handoff_abi_version(), 1);
+    assert.equal(e.air_arena_segment_count(), 0, 'no live handoff segments at start');
 
     // --- Staged scene: root + 2 children (child 3 z-index -5 paints first). ---
     const nodes = new Uint32Array([
@@ -145,9 +149,9 @@ test(
     assert.equal(readProtocolError(e, handle), '');
     assert.equal(e.air_render_last_status(handle), STATUS_OK);
 
-    // --- Handoff segment negatives: no publish export exists in the
-    // standalone render kernel, so every segment id fails closed without
-    // touching staged inputs, outputs or last_status. ---
+    // --- Handoff segment negatives: no producer published a segment in this
+    // session, so every segment id fails closed without touching staged
+    // inputs, outputs or last_status. ---
     const expectHandoffFail = (call, label) => {
       assert.equal(call(), STATUS_PROTOCOL_ERROR, label);
       assert.equal(readProtocolError(e, handle), 'handoff-invalid-id', label);
@@ -194,10 +198,10 @@ test(
     );
     assert.equal(e.air_render_session_free(rev1Handle), 1);
 
-    // rev >= 2, rev1 reserved words 126/127 and rev0 payload words 120..125
+    // rev >= 4, rev1 reserved words 126/127 and rev0 payload words 120..125
     // fail closed as protocol errors and clear outputs.
     const badCases = [
-      ['rev2', (row) => { row[0] = 2; }],
+      ['rev4', (row) => { row[0] = 4; }],
       ['rev max', (row) => { row[0] = 0xffffffff; }],
       ['rev1 word126', (row) => { row[0] = 1; row[126] = 1; }],
       ['rev1 word127', (row) => { row[0] = 1; row[127] = 1; }],
