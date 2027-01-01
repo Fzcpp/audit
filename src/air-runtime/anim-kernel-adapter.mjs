@@ -1078,7 +1078,10 @@ export function encodeKey1Keyframes(input) {
 
 const KEY1_MEMO_LIMIT = 128;
 const key1FrozenMemo = new WeakMap();
-const key1ValueMemo = new Map();
+// Mutable-keyframe memo entries store the exact token list (never joined into a
+// string) so NUL-containing keys/values can never collide with each other.
+const key1TokenEntries = [];
+const KEY1_TOKEN_SCRATCH = [];
 
 function isPlainObjectOrArray(value) {
   if (Array.isArray(value)) return true;
@@ -1120,10 +1123,11 @@ function isDeeplyFrozenPureData(value) {
   return checkDeepFrozen(value, new Set());
 }
 
-// Lossless value key over every field normalizeKeyframeBlocks / declarationsText
-// consumes; returns null on shapes outside the plain-data fast path so the
-// uncached encoder produces the canonical validation error.
-function key1SpecValueKey(input) {
+// Writes an exact token list into KEY1_TOKEN_SCRATCH and returns its length
+// (every value slot is preceded by a distinct tag token so adjacent strings
+// cannot blur into each other), or -1 on shapes outside the plain-data fast
+// path so the uncached encoder produces the canonical validation error.
+function writeKey1SpecTokens(input) {
   let rawList = null;
   if (input instanceof Map) {
     rawList = [];
@@ -1137,48 +1141,50 @@ function key1SpecValueKey(input) {
       for (const key of Object.keys(input)) rawList.push({ name: key, frames: input[key] });
     }
   }
-  if (rawList === null || rawList.length > 65536) return null;
-  const out = ['k', rawList.length];
+  if (rawList === null || rawList.length > 65536) return -1;
+  KEY1_TOKEN_SCRATCH.length = 0;
+  KEY1_TOKEN_SCRATCH.push('k', rawList.length);
   try {
     for (let i = 0; i < rawList.length; i += 1) {
       const block = rawList[i];
-      if (!isObjectLike(block) || Array.isArray(block) || typeof block.name !== 'string') return null;
+      if (!isObjectLike(block) || Array.isArray(block) || typeof block.name !== 'string') return -1;
       const framesRaw = block.frames;
-      if (!Array.isArray(framesRaw) || framesRaw.length === 0) return null;
-      out.push(block.name, framesRaw.length);
+      if (!Array.isArray(framesRaw) || framesRaw.length === 0) return -1;
+      KEY1_TOKEN_SCRATCH.push('b', block.name, 'n', framesRaw.length);
       for (let j = 0; j < framesRaw.length; j += 1) {
         const frame = framesRaw[j];
-        if (!isObjectLike(frame) || Array.isArray(frame)) return null;
+        if (!isObjectLike(frame) || Array.isArray(frame)) return -1;
         const offset = Number(frame.offset);
-        if (!Number.isFinite(offset)) return null;
-        out.push('o', offset);
+        if (!Number.isFinite(offset)) return -1;
+        KEY1_TOKEN_SCRATCH.push('o', offset);
         const decl = frame.declarations;
         if (decl === undefined || decl === null) {
-          out.push('d0');
+          KEY1_TOKEN_SCRATCH.push('d0');
         } else if (typeof decl === 'string') {
-          out.push('ds', decl);
+          KEY1_TOKEN_SCRATCH.push('ds', decl);
         } else if (isPlainObjectOrArray(decl) && !Array.isArray(decl)) {
           const keys = Object.keys(decl);
-          out.push('do', keys.length);
+          KEY1_TOKEN_SCRATCH.push('do', keys.length);
           for (let k = 0; k < keys.length; k += 1) {
             const key = keys[k];
             const v = decl[key];
             if (v === undefined || v === null) continue;
-            out.push(key, String(v));
+            KEY1_TOKEN_SCRATCH.push('k', key, 'v', String(v));
           }
+          KEY1_TOKEN_SCRATCH.push('de');
         } else {
-          return null;
+          return -1;
         }
         const timing = frame.timingFunction;
-        if (timing !== undefined && timing !== null && typeof timing !== 'string') return null;
+        if (timing !== undefined && timing !== null && typeof timing !== 'string') return -1;
         const tText = timing === undefined || timing === null || timing.trim() === '' ? null : timing;
-        out.push(tText === null ? 't0' : 'ts', tText === null ? '' : tText);
+        KEY1_TOKEN_SCRATCH.push(tText === null ? 't0' : 'ts', tText === null ? '' : tText);
       }
     }
   } catch (_err) {
-    return null;
+    return -1;
   }
-  return out.join('\u0000');
+  return KEY1_TOKEN_SCRATCH.length;
 }
 
 function encodeKey1WordsUncached(input) {
@@ -1296,21 +1302,26 @@ function encodeKey1WordsMemoized(input) {
     key1FrozenMemo.set(input, words);
     return words;
   }
-  const key = key1SpecValueKey(input);
-  if (key !== null) {
-    const hit = key1ValueMemo.get(key);
-    if (hit !== undefined) {
-      key1ValueMemo.delete(key);
-      key1ValueMemo.set(key, hit);
-      return hit;
+  const count = writeKey1SpecTokens(input);
+  if (count >= 0) {
+    for (let i = 0; i < key1TokenEntries.length; i += 1) {
+      const stored = key1TokenEntries[i];
+      if (stored.tokens.length !== count) continue;
+      let eq = true;
+      for (let j = 0; j < count; j += 1) {
+        if (stored.tokens[j] !== KEY1_TOKEN_SCRATCH[j]) { eq = false; break; }
+      }
+      if (eq) {
+        key1TokenEntries.splice(i, 1);
+        key1TokenEntries.push(stored);
+        return stored.words;
+      }
     }
   }
   const words = encodeKey1WordsUncached(input);
-  if (key !== null) {
-    key1ValueMemo.set(key, words);
-    while (key1ValueMemo.size > KEY1_MEMO_LIMIT) {
-      key1ValueMemo.delete(key1ValueMemo.keys().next().value);
-    }
+  if (count >= 0) {
+    if (key1TokenEntries.length >= KEY1_MEMO_LIMIT) key1TokenEntries.shift();
+    key1TokenEntries.push({ tokens: KEY1_TOKEN_SCRATCH.slice(), words });
   }
   return words;
 }

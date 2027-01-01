@@ -406,24 +406,6 @@ function wordListsEqual(a, b) {
   return true;
 }
 
-const decodedAnimStyleCache = new WeakMap();
-
-function decodedRowAnimStyle(ref, decoded) {
-  if (decoded === null || !decoded.tables || !Array.isArray(decoded.tables.animations)) return null;
-  const animTable = decoded.tables.animations;
-  if (ref > animTable.length) return null;
-  let byRef = decodedAnimStyleCache.get(decoded);
-  if (byRef === undefined) {
-    byRef = new Map();
-    decodedAnimStyleCache.set(decoded, byRef);
-  }
-  if (byRef.has(ref)) return byRef.get(ref);
-  const strings = decoded.strings;
-  const style = v2AnimationStyleFromRow(animTable[ref - 1], { keyframes: strings, properties: strings });
-  byRef.set(ref, style);
-  return style;
-}
-
 function validStructuredAnimationRecords(records) {
   if (records === undefined || records === null) return false;
   if (!Array.isArray(records)) return typeof records === 'object';
@@ -533,7 +515,6 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
   const frozenUst1InputCache = new WeakMap();
   const mutableUst1Cache = new Map();
   let lastRawUst1Words = null;
-  let activeEffectiveTables = null;
   let lastKeyframesLookup = null;
   let sessionTables = null;
   let sessionKeyframes = null;
@@ -573,7 +554,6 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
   // core) and KEY1 keyframe blobs keyed by the referenced name set.
   const animationShorthandCache = new Map();
   const transitionShorthandCache = new Map();
-  const rowAnimStyleCache = new WeakMap();
   let synthesisDoc = null;
   let synthesisDocBase = null;
 
@@ -649,20 +629,6 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     }
     keyframesCache.set(signature, { lookup, value, exact: KF_EXACT_SCRATCH.slice() });
     return value;
-  }
-
-  function decodeVisitAnimationStyleCached(row, visitTables, curUst1, decodedGetter) {
-    const ref = row[WORD_ANIMATIONS_REF] >>> 0;
-    if (ref === 0) return null;
-    if (visitTables === activeEffectiveTables && curUst1 !== null) {
-      const hit = rowAnimStyleCache.get(row);
-      if (hit !== undefined && hit.ref === ref && hit.ust1Words === curUst1) return hit.style;
-      const decoded = decodedGetter();
-      const style = decoded !== null ? decodedRowAnimStyle(ref, decoded) : null;
-      rowAnimStyleCache.set(row, { ref, ust1Words: curUst1, style });
-      return style;
-    }
-    return decodeVisitAnimationStyle(row, visitTables);
   }
 
   function resolveVisitAnimationRecords(style, styleMeta, structured) {
@@ -802,12 +768,6 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     if (animationSamplingActive && keyframesLookup !== null) resetKeyframesCacheIfLookupChanged(keyframesLookup);
 
     let ust1Words = ust1WordsFor(effectiveTables);
-    activeEffectiveTables = effectiveTables;
-    let frameDecodedUst1;
-    const getFrameDecodedUst1 = () => {
-      if (frameDecodedUst1 === undefined) frameDecodedUst1 = decodeOutputSideTables(ust1Words);
-      return frameDecodedUst1;
-    };
     if (synthesisDoc !== null && synthesisDocBase !== ust1Words) {
       synthesisDoc = null;
       synthesisDocBase = null;
@@ -885,7 +845,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       const style = isObjectLike(visit.style) && !Array.isArray(visit.style) ? visit.style : null;
       const styleMeta = style !== null ? styleV2MetaOf(style) : null;
       const metaAnimationStyle = styleMeta && styleMeta.animationStyle ? styleMeta.animationStyle : null;
-      const rowAnimStyle = decodeVisitAnimationStyleCached(row, visitTables, ust1Words, getFrameDecodedUst1) || metaAnimationStyle;
+      const rowAnimStyle = decodeVisitAnimationStyle(row, visitTables) || metaAnimationStyle;
       const rowAnimations = rowAnimStyle && Array.isArray(rowAnimStyle.animations) ? rowAnimStyle.animations : EMPTY_RECORDS;
       const rowTransitions = rowAnimStyle && Array.isArray(rowAnimStyle.transitions) ? rowAnimStyle.transitions : EMPTY_RECORDS;
 

@@ -779,6 +779,85 @@ test('M893 simultaneous animations + transitions t=0..60 match an explicit UST1/
   }
 });
 
+test('M893 r1 P1: UST1-doc visitTables keep the baseline JS row-anim decode semantics (word 116 falls back to shorthand)', () => {
+  // `tables` is the decoded UST1 doc shape `{ tables, strings, styleCount }`
+  // (decodeOutputSideTables(packUst1SideTables(asv2Tables))). Baseline
+  // `decodeVisitAnimationStyle(row, visitTables)` -> v2RowState({ words: row,
+  // tables: visitTables }, 'animations') sees no `visitTables.animations` array
+  // -> available:false -> rowAnimStyle null -> the visit falls back to its
+  // style.animation shorthand (shortAnim). A cache that decoded word 116 from
+  // the packed UST1 stream instead would pick rowAnim and sample the wrong
+  // opacity (0.1 instead of 0.8 at t=0).
+  const asv2 = createSideTables();
+  const rowStrings = [];
+  const intern = (s) => {
+    const idx = rowStrings.indexOf(s);
+    if (idx >= 0) return idx + 1;
+    rowStrings.push(s);
+    return rowStrings.length;
+  };
+  const rowAnimBuilt = buildAnimationsRowEntries({
+    animations: [{
+      name: 'fade', duration: 2, delay: 0, timingFunction: 'linear',
+      iterationCount: 'infinite', direction: 'normal', fillMode: 'both', playState: 'running',
+    }],
+  }, intern);
+  asv2.animations.push(rowAnimBuilt);
+  const keyPool = ['fade'];
+  const interner = getStyleRecordV2Interner(asv2);
+  interner.keyframes.set('fade', 1);
+  const ust1Words = packUst1SideTables(asv2);
+  const ust1Doc = decodeOutputSideTables(ust1Words);
+
+  const keyframes = {
+    fade: [{ offset: 0, declarations: { opacity: '0.1' } }, { offset: 1, declarations: { opacity: '0.9' } }],
+    short: [{ offset: 0, declarations: { opacity: '0.8' } }, { offset: 1, declarations: { opacity: '0.2' } }],
+  };
+  const lookup = (name) => keyframes[name] || null;
+  const node = { nodeId: 1, nodeType: 1 };
+  const rowWithRef = rev3Row(1);
+  rowWithRef[116] = 1;
+  const rowNoRef = rev3Row(1);
+  const style = { animation: 'short 1000ms linear both' };
+  const visitsWithRef = [{ node, styleRecordV2: rowWithRef, style }];
+  const visitsNoRef = [{ node, styleRecordV2: rowNoRef, style }];
+
+  const sampler = createHostAnimationSampler({ core: COUNTING.core });
+  const baseline = createHostAnimationSampler({ core: COUNTING.core });
+  try {
+    for (const t of [0, 500, 1000]) {
+      const actual = sampler.sample({ visits: visitsWithRef, tables: ust1Doc, timeMs: t, keyframesOf: lookup, transitions: false });
+      const expected = baseline.sample({ visits: visitsNoRef, tables: ust1Doc, timeMs: t, keyframesOf: lookup, transitions: false });
+      assert.deepEqual(
+        snapshotContract(actual, [node]),
+        snapshotContract(expected, [node]),
+        `t=${t}: word-116 visit matches the baseline shorthand path (full rows + stats.synthesizedRows)`,
+      );
+      assert.equal(actual.stats.synthesizedRows, expected.stats.synthesizedRows, `t=${t}: synthesizedRows parity`);
+    }
+    const atZero = sampler.sample({ visits: visitsWithRef, tables: ust1Doc, timeMs: 0, keyframesOf: lookup, transitions: false });
+    const opacityAtZero = new Float32Array(new Uint32Array([atZero.rowOf(node).row[84]]).buffer)[0];
+    assert.ok(Math.abs(opacityAtZero - 0.8) < 1e-3, `t=0 opacity follows the shorthand (0.8), got ${opacityAtZero}`);
+    void keyPool;
+  } finally {
+    sampler.dispose();
+    baseline.dispose();
+  }
+});
+
+test('M893 r1 P2: NUL-containing declaration keys/values never collide in the KEY1 memo', () => {
+  const specA = { keyframes: [{ name: 'a', frames: [{ offset: 0, declarations: { a: 'b\u0000c' } }] }] };
+  const specB = { keyframes: [{ name: 'a', frames: [{ offset: 0, declarations: { 'a\u0000b': 'c' } }] }] };
+  const wordsA1 = encodeKey1Keyframes(specA);
+  const wordsB = encodeKey1Keyframes(specB);
+  const wordsA2 = encodeKey1Keyframes(specA);
+  assert.deepEqual(Array.from(wordsA1), Array.from(refEncodeKey1(specA)), 'spec A matches independent reference');
+  assert.deepEqual(Array.from(wordsB), Array.from(refEncodeKey1(specB)), 'spec B matches independent reference');
+  assert.notDeepEqual(Array.from(wordsA1), Array.from(wordsB), 'differing NUL placements produce different KEY1 words');
+  assert.deepEqual(Array.from(wordsA2), Array.from(wordsA1), 'repeat call hits its own memo entry');
+  assert.deepEqual(Array.from(encodeKey1Keyframes(specB)), Array.from(wordsB), 'spec B repeat hits its own memo entry');
+});
+
 test('M893 transition sampling with unchanged tables and advancing clock equals baseline session', () => {
   // Transitions have stateful per-session registries, so we compare two distinct
   // transition styles: one driven through the host sampler and one driven
