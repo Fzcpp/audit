@@ -206,7 +206,7 @@ function isIdentityKeywordOrEmpty(raw) {
   return text === '' || text.toLowerCase() === 'none';
 }
 
-test('M584 source cutover: zero resolver.mjs / parseCssTransform references and identical named exports', () => {
+test('M584 kernel-only source: zero resolver.mjs / parseCssTransform references and identical named exports', () => {
   const source = readFileSync(fileURLToPath(MODULE_URL), 'utf8');
   assert.equal(source.includes('resolver.mjs'), false, 'render-plan-anim-records.mjs must not reference resolver.mjs');
   assert.equal(source.includes('parseCssTransform'), false, 'render-plan-anim-records.mjs must not reference parseCssTransform');
