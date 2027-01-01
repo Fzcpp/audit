@@ -5440,6 +5440,7 @@ export function createAirRuntime(deps) {
   let textScanGeneration = 0;
   let textScanInFlight = false;
   function releaseTextScanBuffer(entries, entryLength) {
+    if (!entries) return;
     const slot = entries === textScanBuffers[0] ? 0 : (entries === textScanBuffers[1] ? 1 : -1);
     if (slot === -1 || !textScanSlotInUse[slot]) return;
     for (let i = 0; i < entryLength; i += 1) entries[i] = null;
@@ -6199,50 +6200,62 @@ export function createAirRuntime(deps) {
       clearCachedPlan();
       renderOnlyDirty = true;
     }
-    const frameTextEntries = scanTextContents();
-    const frameTextEntryLength = scanTextContents.entryLength;
-    const frameTextHasDuplicates = scanTextContents.hasDuplicateTextRefs;
-    const textSnapshotDiffers = promoteChangedTextNodes(frameTextEntries, frameTextEntryLength, frameTextHasDuplicates);
-    if (hasRenderedOnce && !fullResolve && !styleDirty && !layoutDirty && !renderOnlyDirty && dirtyNodes.size === 0) {
-      // M670: while time-dependent animations exist (or an explicit `setKeyframes` change was
-      // flagged), rebuild the render plan render-only (no style resolve / layout / text layout)
-      // so `@keyframes` edits and running animations advance without caller dirty marks.
-      // Non-time-dependent (all paused/ended or no animations) frames keep the legacy `clean`
-      // shortcut unless `invalidateKeyframes()` marked a rebuild pending.
-      if ((trackAnimations || trackTransitions) && (animState.forceNextRebuild || animState.active)) {
-        renderOnlyDirty = true;
-      } else {
-        // `finally` releases the scan buffer on this early return as well.
-        return { rendered: false, reason: 'clean' };
-      }
-    }
-    if (typeof scheduler.takePending === 'function') scheduler.takePending();
-    const frameStart = readNow();
-    const frameRenderOnlyGeneration = renderOnlyGeneration;
-    const frameState = {
-      fullResolve,
-      styleDirty,
-      layoutDirty,
-      renderOnly: renderOnlyDirty,
-      // M25: a frame entering with no queued dirty records carries nothing to restore
-      // on failure; only a non-empty entry snapshot is materialised.
-      dirtyRecords: dirtyNodes.size > 0 ? new Map(dirtyNodes) : null,
-    };
-    diagnostics.beginFrame();
-    // M25: per-frame provider caches only exist when their provider is wired; a
-    // plain runtime (no extras/background/pseudo providers) skips four Map
-    // allocations per rendered frame. Provider results are still cached per node
-    // when the channel is active (read* providers treat a null cache as uncached).
-    frameBoxExtrasCache = boxExtrasProvider ? new Map() : null;
-    framePseudoBoxExtrasCache = typeof deps.pseudoBoxExtrasOf === 'function' ? new Map() : null;
-    frameBackgroundLayersCache = backgroundLayersProvider ? new Map() : null;
-    framePseudoBackgroundLayersCache = pseudoBackgroundLayersProvider ? new Map() : null;
-    invalidateFrameSideTables();
-    frameResourceSigCacheValid = false;
-    frameClipResolutionFault = null;
+    // Keep scan borrowing, clean-frame shortcut and frame-body setup inside the
+    // single outer try so every exit path (clean return, setup throw, body
+    // completion or throw) releases the borrowed text scan pool slot in finally.
+    let frameTextEntries = null;
+    let frameTextEntryLength = 0;
+    let frameTextHasDuplicates = false;
+    let textSnapshotDiffers = false;
+    let frameState = null;
+    let frameRenderOnlyGeneration = renderOnlyGeneration;
     let phase = 'viewport';
-    frameActive = true;
+    let enteredFrameBody = false;
     try {
+      frameTextEntries = scanTextContents();
+      frameTextEntryLength = scanTextContents.entryLength;
+      frameTextHasDuplicates = scanTextContents.hasDuplicateTextRefs;
+      textSnapshotDiffers = promoteChangedTextNodes(frameTextEntries, frameTextEntryLength, frameTextHasDuplicates);
+      if (hasRenderedOnce && !fullResolve && !styleDirty && !layoutDirty && !renderOnlyDirty && dirtyNodes.size === 0) {
+        // M670: while time-dependent animations exist (or an explicit `setKeyframes` change was
+        // flagged), rebuild the render plan render-only (no style resolve / layout / text layout)
+        // so `@keyframes` edits and running animations advance without caller dirty marks.
+        // Non-time-dependent (all paused/ended or no animations) frames keep the legacy `clean`
+        // shortcut unless `invalidateKeyframes()` marked a rebuild pending.
+        if ((trackAnimations || trackTransitions) && (animState.forceNextRebuild || animState.active)) {
+          renderOnlyDirty = true;
+        } else {
+          // Outer finally releases the borrowed text scan pool slot on clean return.
+          return { rendered: false, reason: 'clean' };
+        }
+      }
+      if (typeof scheduler.takePending === 'function') scheduler.takePending();
+      const frameStart = readNow();
+      frameRenderOnlyGeneration = renderOnlyGeneration;
+      frameState = {
+        fullResolve,
+        styleDirty,
+        layoutDirty,
+        renderOnly: renderOnlyDirty,
+        // M25: a frame entering with no queued dirty records carries nothing to restore
+        // on failure; only a non-empty entry snapshot is materialised.
+        dirtyRecords: dirtyNodes.size > 0 ? new Map(dirtyNodes) : null,
+      };
+      diagnostics.beginFrame();
+      // M25: per-frame provider caches only exist when their provider is wired; a
+      // plain runtime (no extras/background/pseudo providers) skips four Map
+      // allocations per rendered frame. Provider results are still cached per node
+      // when the channel is active (read* providers treat a null cache as uncached).
+      frameBoxExtrasCache = boxExtrasProvider ? new Map() : null;
+      framePseudoBoxExtrasCache = typeof deps.pseudoBoxExtrasOf === 'function' ? new Map() : null;
+      frameBackgroundLayersCache = backgroundLayersProvider ? new Map() : null;
+      framePseudoBackgroundLayersCache = pseudoBackgroundLayersProvider ? new Map() : null;
+      invalidateFrameSideTables();
+      frameResourceSigCacheValid = false;
+      frameClipResolutionFault = null;
+      phase = 'viewport';
+      enteredFrameBody = true;
+      frameActive = true;
       const viewport = readViewport();
       lastViewport = viewport;
       frameClipViewport = viewport;
@@ -6845,7 +6858,6 @@ export function createAirRuntime(deps) {
       if (renderOnlyGeneration === frameRenderOnlyGeneration) renderOnlyDirty = false;
       dirtyNodes.clear();
       if (textSnapshotDiffers) commitTextContents(frameTextEntries, frameTextEntryLength);
-      releaseTextScanBuffer(frameTextEntries, frameTextEntryLength);
       phase = 'publish';
       diagnostics.publish();
       return {
@@ -6864,15 +6876,17 @@ export function createAirRuntime(deps) {
       };
     } catch (error) {
       clearCachedPlan();
-      fullResolve = fullResolve || frameState.fullResolve;
-      styleDirty = true;
-      layoutDirty = true;
-      if (frameState.dirtyRecords) {
-        for (const [node, mask] of frameState.dirtyRecords) {
-          const restoreMask = mask === undefined ? null : mask;
-          dirtyNodes.set(node, mergeDirtyMask(dirtyNodes.get(node), restoreMask));
+      if (frameState !== null) {
+        fullResolve = fullResolve || frameState.fullResolve;
+        if (frameState.dirtyRecords) {
+          for (const [node, mask] of frameState.dirtyRecords) {
+            const restoreMask = mask === undefined ? null : mask;
+            dirtyNodes.set(node, mergeDirtyMask(dirtyNodes.get(node), restoreMask));
+          }
         }
       }
+      styleDirty = true;
+      layoutDirty = true;
       const message = error && typeof error.message === 'string' ? error.message : String(error);
       failedFrames += 1;
       lastError = message;
@@ -6891,7 +6905,7 @@ export function createAirRuntime(deps) {
       return failure;
     } finally {
       releaseTextScanBuffer(frameTextEntries, frameTextEntryLength);
-      frameActive = false;
+      if (enteredFrameBody) frameActive = false;
     }
   }
 

@@ -5,6 +5,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { dirname, join } from 'node:path';
 
 import { createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
 import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
@@ -1177,4 +1180,109 @@ test('M832 createSegmentDrawPlan dense-LUT remap matches Map semantics for spars
   assert.deepEqual(segSparse.images.map((im) => im.itemIndex), []);
   assert.deepEqual(segSparse.backgroundLayers.map((b) => [b.itemIndex, b.layers[0].itemIndex]), []);
   assert.equal(segSparse.texturePages.length, 2);
+});
+
+// M832 P1-1 regression teeth: the clean-frame early return in renderFrame used to
+// skip releasing the borrowed text-scan pool slot, permanently pinning both
+// pooled buffers (and the removed text nodes they reference) after two clean
+// frames. This test runs a short-lived child process with --expose-gc so a
+// WeakRef to a detached text node must be collectable after N clean frames.
+function buildScanPoolWeakrefScript(urls) {
+  return `
+const { createAirRuntime } = await import(${JSON.stringify(urls.runtime)});
+const { createSideTables } = await import(${JSON.stringify(urls.sideTables)});
+const { readFileSync } = await import('node:fs');
+
+const V5_WASM = new Uint8Array(readFileSync(new URL(${JSON.stringify(urls.wasm)})));
+const V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(V5_WASM), {});
+const V5_BINDING = { exports: Object.fromEntries(Object.entries(V5_INSTANCE.exports)), memory: V5_INSTANCE.exports.memory };
+
+function f32Bits(v) { return new Uint32Array(new Float32Array([v]).buffer)[0]; }
+function baseStyleRow() {
+  const row = new Uint32Array(128);
+  row[0] = 2; row[1] = 2; row[2] = 1; row[3] = 1; row[4] = 1; row[5] = 1; row[6] = 1;
+  for (const u of [7,9,11,13,15,43,45,47,49]) row[u] = 7;
+  for (const u of [19,21,23,25,27,29,31,33,35,37,39,41,51,53]) row[u] = 1;
+  row[57]=1;row[58]=1;row[59]=1;row[61]=1;row[62]=f32Bits(1);row[67]=2;row[68]=1;row[75]=1;row[76]=f32Bits(16);row[77]=2;row[78]=f32Bits(19.2);row[79]=1;row[80]=1;row[81]=2;row[83]=1;row[84]=f32Bits(1);row[89]=f32Bits(0.2);row[90]=f32Bits(0.4);row[91]=f32Bits(0.6);row[92]=f32Bits(1);row[96]=f32Bits(1);row[100]=f32Bits(1);row[106]=1137180672;
+  return row;
+}
+function mkRig() {
+  let nextId = 10;
+  const rows = new Map();
+  const boxes = new Map();
+  const mkEl = (tag, kids) => { const el = { nodeType: 1, nodeId: nextId++, tagName: tag, childNodes: kids, textContent: '' }; for (const k of kids) k.parentNode = el; return el; };
+  const t1 = { nodeType: 3, nodeId: nextId++, tagName: '#TEXT', childNodes: [], textContent: 'hello' };
+  const el = mkEl('DIV', [t1]);
+  const root = mkEl('DIV', [el]);
+  t1.parentNode = el;
+  for (const n of [root, el]) rows.set(n, baseStyleRow());
+  const tables = createSideTables();
+  boxes.set(root, { x: 0, y: 0, width: 320, height: 240 });
+  boxes.set(el, { x: 5, y: 5, width: 100, height: 24 });
+  boxes.set(t1, { x: 5, y: 5, width: 100, height: 24 });
+  const styleResolver = {
+    styleOf: (n) => rows.get(n) || null,
+    resolveTree() { return { styles: null, stylesV2: rows, sideTables: tables, sideTablesV2: tables }; },
+    resolveDirty(nodes) { return { styles: null, stylesV2: rows, sideTables: tables, sideTablesV2: tables, recomputedNodes: Array.isArray(nodes) ? nodes : [...rows.keys()], recomputedCount: rows.size }; },
+    getStyleRecordV2(node, pseudo) { if (pseudo !== undefined && pseudo !== null) return null; return rows.get(node) || null; },
+    getStyleRecordV2SideTables() { return tables; },
+  };
+  const layoutEngine = { layoutTree() { return { layoutOf: (n) => boxes.get(n) || null, nodes: boxes }; } };
+  const fontEngine = { layoutTree() {}, layoutText(node) { if (!node || node.nodeType !== 3) return null; return { runs: [{ text: node.textContent, rect: [12, 14, 60, 16] }] }; } };
+  const renderer = { beginFrame() {}, drawPlan() { return { drawCalls: 1, instanceCount: 2, drawMs: 0.1, textureUploads: 0 }; }, endFrame() {} };
+  let clock = 1000;
+  const runtime = createAirRuntime({ renderPlanCore: V5_BINDING, styleResolver, layoutEngine, fontEngine, renderer, viewport: { width: 320, height: 240, dpr: 1 }, now: () => { clock += 1; return clock; } });
+  runtime.init({ root });
+  return { runtime, root, el, t1, boxes };
+}
+
+function scenario(cleanFrames) {
+  const rig = mkRig();
+  const r0 = rig.runtime.renderFrame(16);
+  if (!r0.rendered) throw new Error('baseline render failed: ' + JSON.stringify(r0));
+  for (let i = 0; i < cleanFrames; i++) {
+    const r = rig.runtime.renderFrame(32 + i * 16);
+    if (r.reason !== 'clean') throw new Error('expected clean frame ' + i + ', got ' + JSON.stringify(r));
+  }
+  const elKids = rig.el.childNodes;
+  const idx = elKids.indexOf(rig.t1);
+  if (idx >= 0) elKids.splice(idx, 1);
+  const wr = new WeakRef(rig.t1);
+  rig.boxes.delete(rig.t1);
+  rig.t1 = null;
+  return { wr, rig };
+}
+
+const A = scenario(0);
+const B = scenario(2);
+const tick = () => new Promise((r) => setImmediate(r));
+await tick();
+for (let i = 0; i < 5; i++) { global.gc(); await tick(); }
+const aAlive = A.wr.deref() !== undefined;
+const bAlive = B.wr.deref() !== undefined;
+console.log('A1 (0 clean frames) alive:', aAlive);
+console.log('B1 (2 clean frames) alive:', bAlive);
+// Touch rigs so the runtime closures stay live through the gc loop.
+if (A.rig.root === null || B.rig.root === null) throw new Error('rig lost');
+if (!aAlive && !bAlive) { console.log('PASS: detached text nodes collected'); process.exit(0); }
+console.log('FAIL: pooled text scan slot leaked (text node pinned)');
+process.exit(1);
+`;
+}
+
+test('M832 P1-1 regression: clean renderFrame early return releases the text scan pool slot (detached text node collectable)', () => {
+  const urls = {
+    runtime: new URL('../../src/air-runtime/runtime.mjs', import.meta.url).href,
+    sideTables: new URL('../../src/air-contracts/style-side-tables-core.mjs', import.meta.url).href,
+    wasm: new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url).href,
+  };
+  const script = buildScanPoolWeakrefScript(urls);
+  const child = spawnSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', script], {
+    encoding: 'utf8',
+    timeout: 60000,
+  });
+  assert.equal(child.status, 0, child.stderr || child.stdout);
+  assert.match(child.stdout, /A1 \(0 clean frames\) alive: false/);
+  assert.match(child.stdout, /B1 \(2 clean frames\) alive: false/);
+  assert.match(child.stdout, /PASS: detached text nodes collected/);
 });
