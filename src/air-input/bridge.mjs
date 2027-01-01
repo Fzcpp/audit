@@ -1201,6 +1201,9 @@ export function createAirInputBridge(options = {}) {
     }
     let res = null;
     try {
+      // Fresh literal per hit: hit-core-adapter packOptionsOf caches packed options in a
+      // WeakMap keyed by input object identity, so a reused scratch object would pin
+      // first-call sideTables and callbacks (stale hit boxes across frames).
       res = adapter.hitTestDocument({
         doc, x, y, getLayoutOf: layoutOf, styleOf, boxExtrasOf, sideTables: resolveSideTables(),
       });
