@@ -831,8 +831,41 @@ fn build_svg_paint_rows_full(
     tree: &Tree,
     errors: &[u32],
 ) -> (Vec<SvgPaintExtras>, Vec<String>) {
-    let env = MediaEnv::from_tree(tree);
-    let index = SelectorIndex::build(table);
+    build_svg_paint_rows_impl(table, tree, errors, None)
+}
+
+#[cfg(test)]
+pub fn build_svg_paint_rows_full_for_test(
+    table: &RuleTable,
+    tree: &Tree,
+    errors: &[u32],
+) -> (Vec<SvgPaintExtras>, Vec<String>) {
+    build_svg_paint_rows_full(table, tree, errors)
+}
+
+pub fn build_svg_paint_rows_with_matches(
+    table: &RuleTable,
+    tree: &Tree,
+    errors: &[u32],
+    matched_per_node: &[Vec<(u32, crate::apr1::Spec)>],
+) -> (Vec<SvgPaintExtras>, Vec<String>) {
+    if svg_paint_props_absent(table, tree) {
+        return (vec![SvgPaintExtras::default(); tree.nodes.len()], Vec::new());
+    }
+    build_svg_paint_rows_impl(table, tree, errors, Some(matched_per_node))
+}
+
+fn build_svg_paint_rows_impl(
+    table: &RuleTable,
+    tree: &Tree,
+    errors: &[u32],
+    matched_per_node: Option<&[Vec<(u32, crate::apr1::Spec)>]>,
+) -> (Vec<SvgPaintExtras>, Vec<String>) {
+    let (env, index) = if matched_per_node.is_none() {
+        (Some(MediaEnv::from_tree(tree)), Some(SelectorIndex::build(table)))
+    } else {
+        (None, None)
+    };
     let node_count = tree.nodes.len();
     let mut rows: Vec<SvgPaintExtras> = Vec::with_capacity(node_count);
     let mut node_values: Vec<HashMap<u16, SvgPaintValue>> = vec![HashMap::new(); node_count];
@@ -853,8 +886,16 @@ fn build_svg_paint_rows_full(
         }
         let mut decls: Vec<SvgDecl> = Vec::new();
         if is_element {
-            for (rule_index, spec) in index.matching_rules(table, tree, i as u32, &env) {
-                push_rule_decls(table, rule_index, spec, &mut decls);
+            if let Some(pre) = matched_per_node {
+                if let Some(matched) = pre.get(i) {
+                    for &(rule_index, spec) in matched {
+                        push_rule_decls(table, rule_index, spec, &mut decls);
+                    }
+                }
+            } else if let (Some(index), Some(env)) = (&index, &env) {
+                for (rule_index, spec) in index.matching_rules(table, tree, i as u32, env) {
+                    push_rule_decls(table, rule_index, spec, &mut decls);
+                }
             }
             let mut inline_index = 0u32;
             for (raw_prop, raw_value, raw_important) in &node.inline {
@@ -885,10 +926,18 @@ fn build_svg_paint_rows_full(
                     continue;
                 }
             };
-            for (rule_index, spec) in
-                index.matching_pseudo_rules(table, tree, origin_index, pseudo_name, &env)
-            {
-                push_rule_decls(table, rule_index, spec, &mut decls);
+            if let Some(pre) = matched_per_node {
+                if let Some(matched) = pre.get(i) {
+                    for &(rule_index, spec) in matched {
+                        push_rule_decls(table, rule_index, spec, &mut decls);
+                    }
+                }
+            } else if let (Some(index), Some(env)) = (&index, &env) {
+                for (rule_index, spec) in
+                    index.matching_pseudo_rules(table, tree, origin_index, pseudo_name, env)
+                {
+                    push_rule_decls(table, rule_index, spec, &mut decls);
+                }
             }
         }
 

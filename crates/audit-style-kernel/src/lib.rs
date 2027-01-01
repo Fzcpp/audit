@@ -42,7 +42,11 @@ pub mod ust1;
 pub mod values;
 
 use apr1::{decode_apr1, Apr1Error};
-use cascade::{resolve_all, ResolveOutput};
+#[cfg(feature = "svg-paint")]
+use cascade::resolve_all_with_matches;
+#[cfg(not(feature = "svg-paint"))]
+use cascade::resolve_all;
+use cascade::ResolveOutput;
 use side_tables::SideTables;
 use tree::{decode_tree, Tree};
 
@@ -153,6 +157,9 @@ impl KernelSession {
             Some(t) => t,
             None => return STATUS_TREE_NOT_SET,
         };
+        #[cfg(feature = "svg-paint")]
+        let (out, matched_per_node) = resolve_all_with_matches(table, tree);
+        #[cfg(not(feature = "svg-paint"))]
         let out = resolve_all(table, tree);
         let side_bytes = match ust1::encode_side_tables_ust1(&out.side_tables) {
             Ok(bytes) => bytes,
@@ -184,7 +191,12 @@ impl KernelSession {
         };
         #[cfg(feature = "svg-paint")]
         let svg_paint_bytes = {
-            let (rows, strings) = crate::svg_paint::build_svg_paint_rows(table, tree, &out.errors);
+            let (rows, strings) = crate::svg_paint::build_svg_paint_rows_with_matches(
+                table,
+                tree,
+                &out.errors,
+                &matched_per_node,
+            );
             match crate::svg_paint::encode_sgp1_table(&rows, &strings) {
                 Ok(bytes) => bytes,
                 Err(_) => return STATUS_SIDE_ENCODE_FAILED,
@@ -311,3 +323,561 @@ pub mod inline_ext;
 // evaluate timing functions without a Cargo dependency cycle.
 #[path = "../../audit-anim-kernel/src/easing.rs"]
 pub mod easing;
+
+#[cfg(all(test, feature = "svg-paint"))]
+mod sgp_reuse_tests {
+    use super::*;
+    use crate::cascade::{resolve_all, resolve_all_with_matches};
+    use crate::svg_paint::{
+        build_svg_paint_rows, build_svg_paint_rows_full_for_test, decode_sgp1_table,
+        encode_sgp1_table,
+    };
+    use crate::tree::{
+        encode_tree_with_context_for_test, encode_tree_with_pseudos_for_test, KIND_DOCUMENT,
+        KIND_ELEMENT, KIND_TEXT, TREE_FLAG_SCHEMA_REV1, TREE_FLAG_SCHEMA_REV2,
+        TREE_FLAG_SCHEMA_REV3, TREE_FLAG_UA_DEFAULTS, TestMediaContext,
+    };
+
+    fn push_str(out: &mut Vec<u8>, s: &str) {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        out.extend_from_slice(&(units.len() as u32).to_le_bytes());
+        for u in units {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+
+    fn push_spec(out: &mut Vec<u8>, spec: [u32; 3]) {
+        for v in spec {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    struct SimpleSpec<'a> {
+        kind: u8,
+        value: &'a str,
+    }
+
+    fn push_compound(
+        w: &mut Vec<u8>,
+        simples: &[SimpleSpec<'_>],
+        spec: [u32; 3],
+        pseudo: Option<&str>,
+    ) {
+        w.push(3);
+        push_spec(w, spec);
+        match pseudo {
+            Some(p) => {
+                w.push(1);
+                push_str(w, p);
+            }
+            None => w.push(0),
+        }
+        w.extend_from_slice(&(simples.len() as u32).to_le_bytes());
+        for s in simples {
+            w.push(s.kind);
+            push_spec(w, spec);
+            if s.kind != 5 {
+                push_str(w, s.value);
+            }
+        }
+    }
+
+    fn push_rule_single(
+        out: &mut Vec<u8>,
+        simples: &[SimpleSpec<'_>],
+        pseudo: Option<&str>,
+        decls: &[(&str, &str, bool)],
+        media_bounds: Option<[Option<f64>; 4]>,
+        order: f64,
+        spec: [u32; 3],
+    ) {
+        out.push(1);
+        push_spec(out, spec);
+        push_str(out, "selector");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.push(2);
+        push_spec(out, spec);
+        match pseudo {
+            Some(p) => {
+                out.push(1);
+                push_str(out, p);
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&1u32.to_le_bytes());
+        push_compound(out, simples, spec, pseudo);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(decls.len() as u32).to_le_bytes());
+        for (prop, value, important) in decls {
+            push_str(out, prop);
+            push_str(out, value);
+            out.push(if *important { 1 } else { 0 });
+        }
+        match media_bounds {
+            None => out.push(0),
+            Some(bounds) => {
+                out.push(2);
+                let mut mask = 0u8;
+                for (i, b) in bounds.iter().enumerate() {
+                    if b.is_some() {
+                        mask |= 1 << i;
+                    }
+                }
+                out.push(mask);
+                for b in bounds.iter().flatten() {
+                    out.extend_from_slice(&b.to_le_bytes());
+                }
+            }
+        }
+        push_spec(out, spec);
+        out.extend_from_slice(&order.to_le_bytes());
+        out.push(0);
+        out.push(0);
+        out.push(0);
+    }
+
+    fn push_multi_complex_rule(
+        out: &mut Vec<u8>,
+        branches: &[(&[SimpleSpec<'_>], Option<&str>, [u32; 3])],
+        decls: &[(&str, &str, bool)],
+        order: f64,
+    ) {
+        out.push(1);
+        push_spec(out, [0, 2, 0]);
+        push_str(out, "multi");
+        out.extend_from_slice(&(branches.len() as u32).to_le_bytes());
+        for (simples, pseudo, spec) in branches {
+            out.push(2);
+            push_spec(out, *spec);
+            match pseudo {
+                Some(p) => {
+                    out.push(1);
+                    push_str(out, p);
+                }
+                None => out.push(0),
+            }
+            out.extend_from_slice(&1u32.to_le_bytes());
+            push_compound(out, simples, *spec, *pseudo);
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        out.extend_from_slice(&(decls.len() as u32).to_le_bytes());
+        for (prop, value, important) in decls {
+            push_str(out, prop);
+            push_str(out, value);
+            out.push(if *important { 1 } else { 0 });
+        }
+        out.push(0);
+        push_spec(out, [0, 2, 0]);
+        out.extend_from_slice(&order.to_le_bytes());
+        out.push(0);
+        out.push(0);
+        out.push(0);
+    }
+
+    fn table_of(rules: &[Vec<u8>]) -> Vec<u8> {
+        let mut w = Vec::new();
+        w.extend_from_slice(&crate::apr1::APR1_MAGIC);
+        w.extend_from_slice(&1u32.to_le_bytes());
+        w.extend_from_slice(&0u32.to_le_bytes());
+        w.extend_from_slice(&(rules.len() as u32).to_le_bytes());
+        for r in rules {
+            w.extend_from_slice(r);
+        }
+        w
+    }
+
+    fn assert_reuse_matches_reference(session: &mut KernelSession, label: &str) {
+        let status = session.resolve();
+        assert_eq!(status, STATUS_OK, "{label}: resolve status must be 0");
+        let table = session.rules.as_ref().expect("rules");
+        let tree = session.tree.as_ref().expect("tree");
+        let out = session.output.as_ref().expect("output");
+
+        let (with_matches_out, _) = resolve_all_with_matches(table, tree);
+        let plain = resolve_all(table, tree);
+        assert_eq!(out.records, plain.records, "{label}: records match resolve_all");
+        assert_eq!(out.records, with_matches_out.records, "{label}: records match with_matches");
+        assert_eq!(out.errors, plain.errors, "{label}: errors match");
+
+        let full = build_svg_paint_rows_full_for_test(table, tree, &out.errors);
+        let expected_full = encode_sgp1_table(&full.0, &full.1).expect("encode reference full");
+        let ref_public = build_svg_paint_rows(table, tree, &out.errors);
+        let expected_public =
+            encode_sgp1_table(&ref_public.0, &ref_public.1).expect("encode reference public");
+        assert_eq!(
+            full.1, ref_public.1,
+            "{label}: reference full and public string pools match"
+        );
+        let got = session.svg_paint_bytes();
+        assert_eq!(
+            got, &expected_full[..],
+            "{label}: SGP1 bytes != build_svg_paint_rows_full"
+        );
+        assert_eq!(
+            got, &expected_public[..],
+            "{label}: SGP1 bytes != build_svg_paint_rows"
+        );
+        let decoded = decode_sgp1_table(got).expect("decode session SGP1");
+        assert_eq!(decoded.node_count, tree.nodes.len(), "{label}: node_count");
+    }
+
+    #[test]
+    fn fixed_rich_rules_pseudos_media_inline_errors_and_reuse() {
+        let c_a = [SimpleSpec { kind: 7, value: "a" }];
+        let c_b = [SimpleSpec { kind: 7, value: "b" }];
+        let t_rect = [SimpleSpec { kind: 4, value: "RECT" }];
+        let t_div = [SimpleSpec { kind: 4, value: "DIV" }];
+        let uni = [SimpleSpec { kind: 5, value: "" }];
+        let id_root = [SimpleSpec { kind: 6, value: "root" }];
+
+        let mut rules = vec![{
+            let mut w = Vec::new();
+            push_multi_complex_rule(
+                &mut w,
+                &[
+                    (&c_a, None, [0, 1, 0]),
+                    (&c_b, None, [0, 2, 0]),
+                    (&c_a, Some("::before"), [0, 1, 1]),
+                ],
+                &[
+                    ("fill", "#112233", false),
+                    ("stroke", "currentColor", false),
+                    ("color", "rebeccapurple", false),
+                    ("font-size", "1.2em", false),
+                    ("margin", "4px", false),
+                    ("--brand", "#abcdef", false),
+                ],
+                0.0,
+            );
+            w
+        }];
+
+        let mut push_simple = |simples: &[SimpleSpec],
+                               pseudo: Option<&str>,
+                               decls: &[(&str, &str, bool)],
+                               media: Option<[Option<f64>; 4]>,
+                               order: f64,
+                               spec: [u32; 3]| {
+            let mut rw = Vec::new();
+            push_rule_single(&mut rw, simples, pseudo, decls, media, order, spec);
+            rules.push(rw);
+        };
+
+        push_simple(
+            &c_a,
+            Some("::before"),
+            &[("fill", "red !important", true), ("stroke", "var(--brand, blue)", false), ("display", "inline", false)],
+            None,
+            1.0,
+            [0, 1, 1],
+        );
+        push_simple(
+            &c_b,
+            Some("::after"),
+            &[("fill", "inherit", false), ("stroke", "url(#g) lime", false), ("opacity", "0.5", true)],
+            None,
+            2.0,
+            [0, 1, 1],
+        );
+        push_simple(
+            &t_rect,
+            None,
+            &[("stroke-width", "3px", false), ("-webkit-fill", "#fafafa", false), ("overflow", "visible", false)],
+            Some([Some(900.0), None, None, None]),
+            3.0,
+            [0, 0, 1],
+        );
+        push_simple(
+            &t_div,
+            None,
+            &[("display", "flex", false), ("font-family", "monospace", false)],
+            None,
+            4.0,
+            [0, 0, 1],
+        );
+        push_simple(
+            &uni,
+            None,
+            &[("filter", "blur(env(no-such-env))", false), ("fill", "lime", false)],
+            Some([None, Some(500.0), None, None]),
+            5.0,
+            [0, 0, 0],
+        );
+        push_simple(
+            &id_root,
+            None,
+            &[("color", "#010203", false), ("font-weight", "700", false), ("mix-blend-mode", "multiply", false)],
+            None,
+            6.0,
+            [1, 0, 0],
+        );
+        let apr1 = table_of(&rules);
+
+        let nodes = [
+            (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "root", "a b", vec![], vec![("FILL", "#ff00ff !important", true), ("--brand", "#010101", false)]),
+            (1, KIND_ELEMENT, 0, 0, "rect", "", "b", vec![], vec![("stroke", "currentColor", false)]),
+            (2, KIND_ELEMENT, 0, 0, "rect", "", "a", vec![("hidden", "")], vec![]),
+            (1, KIND_TEXT, 0, 0, "#TEXT", "", "", vec![], vec![]),
+            (3, KIND_ELEMENT, 0, 0, "SPAN", "", "a", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "BUTTON", "", "", vec![], vec![("font-size", "20px", false), ("color", "teal", false)]),
+        ];
+        let pseudos = [
+            (1, "::before"),
+            (1, "::after"),
+            (2, "::before"),
+            (2, "::after"),
+            (3, "::before"),
+            (6, "::before"),
+        ];
+
+        for &(vw, vh) in &[(1000.0, 800.0), (1200.0, 600.0), (480.0, 900.0)] {
+            for &flags in &[
+                TREE_FLAG_UA_DEFAULTS,
+                TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2 | TREE_FLAG_SCHEMA_REV3,
+                0,
+            ] {
+                let media = TestMediaContext {
+                    pointer: 1,
+                    hover: 1,
+                    any_pointer: 1,
+                    any_hover: 1,
+                    prefers_reduced_motion: 1,
+                    global_pseudo_state_bits: 1,
+                    aspect_ratio: vw / vh,
+                };
+                let bytes = encode_tree_with_context_for_test(
+                    vw,
+                    vh,
+                    16.0,
+                    flags,
+                    Some([10.0, 20.0, 30.0, 40.0]),
+                    Some(media),
+                    &nodes,
+                    &pseudos,
+                );
+                let mut session = KernelSession::default();
+                session.register_rules(&apr1).expect("register rules");
+                session.set_tree(&bytes).expect("set tree");
+                assert_reuse_matches_reference(&mut session, "reuse session multi-pass");
+                assert_reuse_matches_reference(&mut session, "immediate repeat resolve");
+
+                let tree_only = encode_tree_with_pseudos_for_test(
+                    vw,
+                    vh,
+                    18.0,
+                    flags,
+                    &nodes,
+                    &pseudos[..2],
+                );
+                session.set_tree(&tree_only).expect("set tree 2");
+                assert_reuse_matches_reference(&mut session, "tree-only change on same session");
+            }
+        }
+    }
+
+    fn lcg_next(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state >> 32
+    }
+
+    #[test]
+    fn randomized_rule_tree_differential_parity_200_rounds() {
+        let props = [
+            "fill", "stroke", "fill-opacity", "stroke-opacity", "stroke-width",
+            "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin",
+            "fill-rule", "stop-color", "opacity", "color", "visibility", "display",
+            "overflow", "font-size", "font-family", "font-weight", "font-style",
+            "letter-spacing", "word-spacing", "text-anchor", "clip-path", "filter",
+            "mix-blend-mode", "text-decoration", "cursor", "pointer-events", "margin",
+            "--paint", "--c1", "-webkit-fill", "fillOpacity", "StrokeWidth",
+        ];
+        let values = [
+            "red", "#123456", "url(#grad) #ffffff", "currentColor", "none", "initial",
+            "inherit", "unset", "revert", "var(--paint)", "var(--c1, #00ff00)", "0.25",
+            "2px", "1.5em", "2px 4px", "round", "evenodd", "bold", "italic", "serif",
+            "block", "flex", "hidden", "multiply", "underline", "url(#u)", "env(no-fb)",
+            "red !important", "", "  blue  ",
+        ];
+        let classes = ["a", "b", "card", "hot", "cold"];
+        let tags = ["DIV", "SPAN", "RECT", "G", "SVG", "P", "H1", "BUTTON", "CODE"];
+        let pseudos = ["::before", "::after", "::first-line", "::marker"];
+
+        let mut rng: u64 = 0x890_1234_5678_9abc;
+        let mut session = KernelSession::default();
+        for round in 0..200 {
+            let rule_count = (lcg_next(&mut rng) % 24) as usize;
+            let mut rules = Vec::new();
+            for ri in 0..rule_count {
+                let complex_count = 1 + (lcg_next(&mut rng) % 2) as usize;
+                let mut branches: Vec<(Vec<SimpleSpec>, Option<&'static str>, [u32; 3])> = Vec::new();
+                for _ in 0..complex_count {
+                    let is_pseudo = lcg_next(&mut rng) % 5 == 0;
+                    let pseudo: Option<&'static str> = if is_pseudo {
+                        Some(pseudos[(lcg_next(&mut rng) as usize) % 2])
+                    } else {
+                        None
+                    };
+                    let k = lcg_next(&mut rng) % 4;
+                    let (tag_code, value): (u8, &str) = match k {
+                        0 => (5, ""),
+                        1 => (7, classes[(lcg_next(&mut rng) as usize) % classes.len()]),
+                        2 => (4, tags[(lcg_next(&mut rng) as usize) % tags.len()]),
+                        _ => (6, "n7"),
+                    };
+                    let spec: [u32; 3] = [
+                        if tag_code == 6 { 1 } else { 0 },
+                        if tag_code == 7 { 1 } else { 0 },
+                        if tag_code == 4 { 1 } else { 0 },
+                    ];
+                    branches.push((vec![SimpleSpec { kind: tag_code, value }], pseudo, spec));
+                }
+                let decl_count = (lcg_next(&mut rng) % 7) as usize;
+                let mut decls: Vec<(&'static str, &'static str, bool)> = Vec::new();
+                for _ in 0..decl_count {
+                    let p = props[(lcg_next(&mut rng) as usize) % props.len()];
+                    let v = values[(lcg_next(&mut rng) as usize) % values.len()];
+                    decls.push((p, v, lcg_next(&mut rng) % 5 == 0));
+                }
+                let media = match lcg_next(&mut rng) % 4 {
+                    0 => Some([Some(700.0 + (lcg_next(&mut rng) % 600) as f64), None, None, None]),
+                    1 => Some([None, Some(900.0 + (lcg_next(&mut rng) % 600) as f64), None, None]),
+                    _ => None,
+                };
+                let mut rw = Vec::new();
+                rw.push(1);
+                push_spec(&mut rw, [0, 1, (ri % 4) as u32]);
+                push_str(&mut rw, "r");
+                rw.extend_from_slice(&(branches.len() as u32).to_le_bytes());
+                for (simples, pseudo, spec) in &branches {
+                    rw.push(2);
+                    push_spec(&mut rw, *spec);
+                    match pseudo {
+                        Some(p) => {
+                            rw.push(1);
+                            push_str(&mut rw, p);
+                        }
+                        None => rw.push(0),
+                    }
+                    rw.extend_from_slice(&1u32.to_le_bytes());
+                    push_compound(&mut rw, simples, *spec, *pseudo);
+                    rw.extend_from_slice(&0u32.to_le_bytes());
+                }
+                rw.extend_from_slice(&(decls.len() as u32).to_le_bytes());
+                for (p, v, imp) in &decls {
+                    push_str(&mut rw, p);
+                    push_str(&mut rw, v);
+                    rw.push(if *imp { 1 } else { 0 });
+                }
+                match media {
+                    None => rw.push(0),
+                    Some(bounds) => {
+                        rw.push(2);
+                        let mut mask = 0u8;
+                        for (i, b) in bounds.iter().enumerate() {
+                            if b.is_some() {
+                                mask |= 1 << i;
+                            }
+                        }
+                        rw.push(mask);
+                        for b in bounds.iter().flatten() {
+                            rw.extend_from_slice(&b.to_le_bytes());
+                        }
+                    }
+                }
+                push_spec(&mut rw, [0, 1, (ri % 4) as u32]);
+                rw.extend_from_slice(&(ri as f64).to_le_bytes());
+                rw.push(0);
+                rw.push(0);
+                rw.push(0);
+                rules.push(rw);
+            }
+            let apr1 = table_of(&rules);
+            session.register_rules(&apr1).expect("register random rules");
+
+            let elem_count = 4 + (lcg_next(&mut rng) % 30) as usize;
+            let mut nodes: Vec<(i32, u8, u32, u32, String, String, String, Vec<(String, String)>, Vec<(String, String, bool)>)> = Vec::new();
+            nodes.push((-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT".into(), "".into(), "".into(), vec![], vec![]));
+            for i in 1..elem_count {
+                let parent = ((lcg_next(&mut rng) as usize) % i) as i32;
+                let kind = if lcg_next(&mut rng) % 9 == 0 { KIND_TEXT } else { KIND_ELEMENT };
+                let tag = if kind == KIND_TEXT {
+                    "#TEXT".to_string()
+                } else {
+                    tags[(lcg_next(&mut rng) as usize) % tags.len()].to_string()
+                };
+                let id = if lcg_next(&mut rng) % 6 == 0 { "n7".to_string() } else { "".to_string() };
+                let cls = format!(
+                    "{} {}",
+                    classes[(lcg_next(&mut rng) as usize) % classes.len()],
+                    classes[(lcg_next(&mut rng) as usize) % classes.len()]
+                );
+                let mut attrs: Vec<(String, String)> = Vec::new();
+                if lcg_next(&mut rng) % 8 == 0 {
+                    attrs.push(("hidden".to_string(), "".to_string()));
+                }
+                let inline_count = (lcg_next(&mut rng) % 4) as usize;
+                let mut inline: Vec<(String, String, bool)> = Vec::new();
+                for _ in 0..inline_count {
+                    let p = props[(lcg_next(&mut rng) as usize) % props.len()];
+                    let v = values[(lcg_next(&mut rng) as usize) % values.len()];
+                    inline.push((p.to_string(), v.to_string(), lcg_next(&mut rng) % 6 == 0));
+                }
+                nodes.push((parent, kind, 0, 0, tag, id, cls, attrs, inline));
+            }
+            let borrowed: Vec<(i32, u8, u32, u32, &str, &str, &str, Vec<(&str, &str)>, Vec<(&str, &str, bool)>)> = nodes
+                .iter()
+                .map(|n| {
+                    (
+                        n.0,
+                        n.1,
+                        n.2,
+                        n.3,
+                        n.4.as_str(),
+                        n.5.as_str(),
+                        n.6.as_str(),
+                        n.7.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect(),
+                        n.8.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), *c)).collect(),
+                    )
+                })
+                .collect();
+            let mut pseudo_list: Vec<(i32, &str)> = Vec::new();
+            for (i, n) in nodes.iter().enumerate() {
+                if n.1 == KIND_ELEMENT {
+                    for p in &pseudos {
+                        if lcg_next(&mut rng) % 3 == 0 {
+                            pseudo_list.push((i as i32, *p));
+                        }
+                    }
+                }
+            }
+            let flags = if lcg_next(&mut rng) % 4 == 0 { 0 } else { TREE_FLAG_UA_DEFAULTS }
+                | (if round % 2 == 0 { TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2 | TREE_FLAG_SCHEMA_REV3 } else { 0 });
+            let media = TestMediaContext {
+                pointer: (lcg_next(&mut rng) % 3) as u32,
+                hover: (lcg_next(&mut rng) % 3) as u32,
+                any_pointer: 1,
+                any_hover: 2,
+                prefers_reduced_motion: (lcg_next(&mut rng) % 2) as u32,
+                global_pseudo_state_bits: (lcg_next(&mut rng) % 16) as u32,
+                aspect_ratio: 1.5,
+            };
+            let vw = 600.0 + (lcg_next(&mut rng) % 1000) as f64;
+            let vh = 500.0 + (lcg_next(&mut rng) % 800) as f64;
+            let bytes = encode_tree_with_context_for_test(
+                vw,
+                vh,
+                16.0,
+                flags,
+                if round % 3 == 0 { Some([5.0, 0.0, 10.0, 15.0]) } else { None },
+                if round % 2 == 0 { Some(media) } else { None },
+                &borrowed,
+                &pseudo_list,
+            );
+            session.set_tree(&bytes).expect("set random tree");
+            assert_reuse_matches_reference(&mut session, &format!("random round {round}"));
+        }
+    }
+}
