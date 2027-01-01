@@ -32,6 +32,14 @@ import {
   RenderPlanCoreError,
   createRenderPlanCoreAdapter,
 } from '../../src/air-runtime/render-plan-core.mjs';
+import {
+  createSideTables,
+  getStyleRecordV2Interner,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import {
+  decodeOutputSideTables,
+  packUst1SideTables,
+} from '../../src/air-runtime/anim-kernel-adapter.mjs';
 
 const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)));
 const VP = Object.freeze({ width: 400, height: 300, dpr: 1 });
@@ -296,55 +304,144 @@ test('M467: repeated buildPlan returns deepEqual results and previous returned a
   }
 });
 
-test('M467: changed side-table content re-packs UST1 (no stale cache) and cache cycling stays bounded/correct', () => {
+test('M467 P1-1a: JSON-identical ASV2 containers with different producer interners never share UST1 words', () => {
+  // Two createSideTables() containers with identical numeric-id rows but
+  // different producer interner strings: JSON.stringify(container) is equal,
+  // yet packing must embed each container's own string pool.
+  const makeContainer = (resourceName) => {
+    const tables = createSideTables();
+    getStyleRecordV2Interner(tables).resources.set(resourceName, 1);
+    tables.images.push({
+      resourceId: 1,
+      intrinsicWidth: 0,
+      intrinsicHeight: 0,
+      objectFit: 1,
+      objectPositionX: { keyword: 0, kind: 2, unit: 2, value: 0 },
+      objectPositionY: { keyword: 0, kind: 2, unit: 2, value: 0 },
+    });
+    return tables;
+  };
+  const a = makeContainer('a.png');
+  const b = makeContainer('b.png');
+  assert.equal(JSON.stringify(a), JSON.stringify(b), 'containers are JSON-identical (interner invisible to JSON)');
+
+  const wordsA = packUst1SideTables(a);
+  const wordsB = packUst1SideTables(b);
+  assert.notDeepEqual(Array.from(wordsA), Array.from(wordsB), 'interner-only difference produces different UST1 words');
+  assert.deepEqual(decodeOutputSideTables(wordsA).strings, ['a.png'], 'container A keeps its own string pool');
+  assert.deepEqual(decodeOutputSideTables(wordsB).strings, ['b.png'], 'container B keeps its own string pool');
+
+  // End-to-end through the adapter: word 119 (images side-table ref) makes
+  // the kernel resolve the image row's resourceId through the UST1 string
+  // pool, so each build must surface its own container's string (no
+  // cross-object cache hit serving the first container's words to the second).
+  nextId = 1;
+  const root = el('div', 'root');
+  const img = el('div', 'pic', root);
+  root.childNodes.push(img);
+  const rootRow = baseStyleRow();
+  const imgRow = baseStyleRow();
+  imgRow[119] = 1;
+  const rows = new Map([[root, rootRow], [img, imgRow]]);
+  const boxes = new Map([
+    [root, { x: 0, y: 0, width: 400, height: 300 }],
+    [img, { x: 10, y: 10, width: 80, height: 60 }],
+  ]);
+  const baseInput = {
+    root,
+    viewport: VP,
+    styleOf: () => null,
+    layoutOf: (node) => boxes.get(node) || null,
+    styleRecordV2Of: (node) => rows.get(node) || null,
+  };
+  const adapter = createRenderPlanCoreAdapter(V5_BINDING);
+  try {
+    const outA = adapter.buildPlan({ ...baseInput, styleRecordV2SideTables: a });
+    const outB = adapter.buildPlan({ ...baseInput, styleRecordV2SideTables: b });
+    assert.equal(outA.ok, true, 'container A build succeeds');
+    assert.equal(outB.ok, true, 'container B build succeeds');
+    const resourceOf = (out) => out.plan.items.map((item) => item.resourceId);
+    assert.deepEqual(resourceOf(outA), ['a.png'], 'container A plan carries its own resource string');
+    assert.deepEqual(resourceOf(outB), ['b.png'], 'container B plan carries its own resource string');
+    const planA = JSON.stringify(outA.plan);
+    const planB = JSON.stringify(outB.plan);
+    assert.notEqual(planB, planA, 'interner change is reflected in the plan (no stale cached words)');
+    assert.equal(planA.includes('b.png'), false, 'container A plan never carries container B string');
+    assert.equal(planB.includes('a.png'), false, 'container B plan never carries container A string');
+  } finally {
+    adapter.dispose();
+  }
+});
+
+test('M467 P1-1b: warm adapter still fails closed on JSON-identical container with undefined-valued field', () => {
+  // A valid gradient row and a row carrying an extra `origin: undefined`
+  // field are JSON-identical, yet packUst1SideTables must reject the latter.
+  // After a successful warm build with the valid container, the invalid one
+  // must still throw the same typed INVALID_INPUT error (no fail-open cache).
   const scene = makeGradientScene();
   const adapter = createRenderPlanCoreAdapter(V5_BINDING);
   try {
-    const baseline = adapter.buildPlan(scene.input);
-    const itemColorKey = (out) => JSON.stringify(out.plan.items.map((item) => ({ role: item.role, color: item.color, extra: item.extra })));
-    const baselineGradient = itemColorKey(baseline);
+    const warm = adapter.buildPlan(scene.input);
+    assert.equal(warm.ok, true, 'valid container builds');
+    assert.ok(warm.instanceCount > 0, 'valid container produced instances');
 
-    // Mutate the gradient color in the same content shape; the adapter must
-    // recompute (the content key changed) and reflect the new color.
-    const changedTables = {
+    const validGradient = scene.sideTables.gradients[0];
+    const invalidGradient = { ...validGradient, origin: undefined };
+    assert.equal(JSON.stringify(validGradient), JSON.stringify(invalidGradient), 'valid and invalid rows are JSON-identical');
+    const invalidTables = {
       ...scene.sideTables,
-      gradients: [
-        gradientRow(1, 1, 45, { unit: 2, value: 25 }, { unit: 2, value: 75 }, [
-          [2, 0, [0, 1, 0, 1]],
-          [2, 100, [0, 0, 1, 1]],
-        ]),
-        scene.sideTables.gradients[1],
-      ],
+      gradients: [invalidGradient, scene.sideTables.gradients[1]],
     };
-    const changed = adapter.buildPlan({ ...scene.input, styleRecordV2SideTables: changedTables });
-    const changedGradient = itemColorKey(changed);
-    assert.notEqual(changedGradient, baselineGradient, 'changed gradient content is reflected in the plan');
+    assert.equal(JSON.stringify({ ...scene.sideTables }), JSON.stringify(invalidTables), 'containers are JSON-identical');
 
-    // Cycle more distinct side-table contents than the cache cap (8): every
-    // build must reflect its own input, never an earlier cached entry.
-    for (let i = 0; i < 12; i += 1) {
-      const red = (i % 5) / 10;
-      const tables = {
-        ...scene.sideTables,
-        gradients: [
-          gradientRow(1, 1, 45, { unit: 2, value: 25 }, { unit: 2, value: 75 }, [
-            [2, 0, [red, 0, 0, 1]],
-            [2, 100, [0, 0, 1, 1]],
-          ]),
-          scene.sideTables.gradients[1],
-        ],
-      };
-      const out = adapter.buildPlan({ ...scene.input, styleRecordV2SideTables: tables });
-      const gradientItem = out.plan.items.find((item) => item.role === 'gradient' && item.nodeId === scene.a.nodeId);
-      assert.ok(gradientItem, `cycle ${i}: gradient item decoded`);
-      const stop0 = gradientItem.color;
-      assert.ok(Math.abs(stop0[0] - red) <= 1e-6, `cycle ${i}: stop0 red ${stop0[0]} != ${red}`);
-      assert.equal(stop0[1], 0, `cycle ${i}: stop0 green`);
+    expectTypedError(
+      () => adapter.buildPlan({ ...scene.input, styleRecordV2SideTables: invalidTables }),
+      RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+      (err) => err.field === 'styleRecordV2SideTables'
+        && /gradients row\.origin is not a declared field/.test(String(err.message)),
+    );
+
+    // The same invalid container must keep failing closed on every retry
+    // (nothing cached from the warm build or from the failed attempt).
+    expectTypedError(
+      () => adapter.buildPlan({ ...scene.input, styleRecordV2SideTables: invalidTables }),
+      RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+    );
+
+    // And the valid container still works after the failures.
+    const after = adapter.buildPlan(scene.input);
+    assert.equal(after.ok, true, 'valid container still builds after fail-closed attempts');
+    assert.deepEqual(snapshotResult(after), snapshotResult(warm), 'valid plan unchanged after failed builds');
+  } finally {
+    adapter.dispose();
+  }
+});
+
+test('M467 P1-1c: safe staging/allocation optimizations still yield consistent plans across repeated builds', () => {
+  // The JSON cross-object cache is removed; verify the remaining safe
+  // staging optimizations (direct-to-wasm staging, allocation-free reads,
+  // shared ancestor stack, identity-only UST1 cache) keep repeated builds
+  // byte-identical and independent.
+  const scene = makeGradientScene();
+  const adapter = createRenderPlanCoreAdapter(V5_BINDING);
+  try {
+    const first = adapter.buildPlan(scene.input);
+    const firstSnapshot = snapshotResult(first);
+    const refs = {
+      packed: first.packed.buffer,
+      instances: first.instances,
+      itemWords: first.itemWords,
+      items: first.plan.items,
+    };
+    for (let i = 0; i < 10; i += 1) {
+      const out = adapter.buildPlan(scene.input);
+      assert.deepEqual(snapshotResult(out), firstSnapshot, `repeat ${i}: plan deep-equal`);
+      assert.notEqual(out.packed.buffer, refs.packed, `repeat ${i}: distinct packed buffer`);
+      assert.notEqual(out.instances, refs.instances, `repeat ${i}: distinct instance stream`);
+      assert.notEqual(out.itemWords, refs.itemWords, `repeat ${i}: distinct item words`);
+      assert.notEqual(out.plan.items, refs.items, `repeat ${i}: distinct plan items`);
     }
-
-    // Returning to the baseline content still matches the first build.
-    const restored = adapter.buildPlan({ ...scene.input, styleRecordV2SideTables: { ...scene.sideTables } });
-    assert.deepEqual(snapshotResult(restored), snapshotResult(baseline), 'baseline content restored after cycling');
+    assert.deepEqual(snapshotResult(first), firstSnapshot, 'first result never mutated by later builds');
   } finally {
     adapter.dispose();
   }

@@ -1975,12 +1975,6 @@ export function validateRenderPlanCoreBinding(coreInput) {
 // ---------------------------------------------------------------------------
 
 const EMPTY_UST1_WORDS = packUst1SideTables(null);
-// M467: bounded content-keyed cache for packed UST1 side-table words. The
-// runtime hands a fresh merged side-table container per frame; when its
-// contents are unchanged the previously packed words are reused instead of
-// re-serializing the same JS rows into UST1 bytes every build. Keyed by the
-// exact wrapped container contents (JSON), so any input change recomputes.
-const SIDE_TABLES_UST1_CONTENT_CACHE_MAX = 8;
 const ADAPTER_INSTANCES = new WeakSet();
 
 export function isRenderPlanCoreAdapter(value) {
@@ -1997,7 +1991,6 @@ export function createRenderPlanCoreAdapter(coreInput) {
     buildCount: 0,
   };
   const sideTablesUst1Cache = new WeakMap();
-  const sideTablesUst1ContentCache = new Map();
 
   function assertOpen() {
     if (state.disposed) {
@@ -2636,7 +2629,6 @@ export function createRenderPlanCoreAdapter(coreInput) {
       handoffAvailable: binding.handoffAvailable,
       segments,
       ust1Cache: sideTablesUst1Cache,
-      ust1ContentCache: sideTablesUst1ContentCache,
       s2dAvailable: binding.s2dAvailable,
       s2eAvailable: binding.s2eAvailable,
       s2fAvailable: binding.s2fAvailable,
@@ -6160,55 +6152,6 @@ export function preparePlanInput(input, env = {}) {
       return undefined;
     }
   }
-  // M467: pack side tables into UST1 words, reusing a previously packed
-  // result when the exact container content is unchanged. Identity cache
-  // (WeakMap) keeps the historical fast path; the bounded content cache
-  // covers per-frame merged containers (new identity, same rows). Any row /
-  // pool change alters the serialized key and forces a fresh pack.
-  function readPackedUst1Words(source, message, field) {
-    const cache = env.ust1Cache;
-    const cacheable = isObjectLike(source);
-    if (cacheable && cache && typeof cache.get === 'function' && cache.has(source)) {
-      return cache.get(source);
-    }
-    const wrapped = sideTablesUst1Input(source);
-    const contentCache = env.ust1ContentCache;
-    let contentKey = null;
-    if (contentCache instanceof Map
-      && isObjectLike(wrapped)
-      && !(wrapped instanceof Uint32Array)
-      && !ArrayBuffer.isView(wrapped)) {
-      try {
-        contentKey = JSON.stringify(wrapped);
-      } catch (_ust1KeyError) {
-        contentKey = null;
-      }
-      if (contentKey !== null && contentCache.has(contentKey)) {
-        const hit = contentCache.get(contentKey);
-        if (cacheable && cache && typeof cache.set === 'function') cache.set(source, hit);
-        return hit;
-      }
-    }
-    let words;
-    try {
-      words = packUst1SideTables(wrapped);
-    } catch (error) {
-      throw coreError(
-        `${message}: ${errorText(error)}`,
-        RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
-        { cause: error, field },
-      );
-    }
-    if (cacheable && cache && typeof cache.set === 'function') cache.set(source, words);
-    if (contentKey !== null && contentCache instanceof Map) {
-      if (contentCache.size >= SIDE_TABLES_UST1_CONTENT_CACHE_MAX) {
-        const oldest = contentCache.keys().next().value;
-        contentCache.delete(oldest);
-      }
-      contentCache.set(contentKey, words);
-    }
-    return words;
-  }
   function readLayout(node) {
     try {
       return layoutOf(node);
@@ -7452,19 +7395,40 @@ export function preparePlanInput(input, env = {}) {
   if (hostSampledAnimation !== null && hostSampledAnimation.sideTables !== null
     && !(ArrayBuffer.isView(hostSampledAnimation.sideTables) && hostSampledAnimation.sideTables.length === 0)) {
     const source = hostSampledAnimation.sideTables;
-    ust1Words = readPackedUst1Words(
-      source,
-      'render-plan core could not pack hostSampledAnimation.sideTables into UST1',
-      'hostSampledAnimation.sideTables',
-    );
+    const cache = env.ust1Cache;
+    const cacheable = isObjectLike(source);
+    if (cacheable && cache && typeof cache.get === 'function' && cache.has(source)) {
+      ust1Words = cache.get(source);
+    } else {
+      try {
+        ust1Words = packUst1SideTables(sideTablesUst1Input(source));
+      } catch (error) {
+        throw coreError(
+          `render-plan core could not pack hostSampledAnimation.sideTables into UST1: ${errorText(error)}`,
+          RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+          { cause: error, field: 'hostSampledAnimation.sideTables' },
+        );
+      }
+      if (cacheable && cache && typeof cache.set === 'function') cache.set(source, ust1Words);
+    }
     sampledSideTables = true;
     stats.hostSampledSideTables = 1;
   } else if (tablesV2 !== null) {
-    ust1Words = readPackedUst1Words(
-      tablesV2,
-      'render-plan core could not pack the StyleRecord v2 side tables into UST1',
-      'styleRecordV2SideTables',
-    );
+    const cache = env.ust1Cache;
+    if (cache && typeof cache.get === 'function' && cache.has(tablesV2)) {
+      ust1Words = cache.get(tablesV2);
+    } else {
+      try {
+        ust1Words = packUst1SideTables(sideTablesUst1Input(tablesV2));
+      } catch (error) {
+        throw coreError(
+          `render-plan core could not pack the StyleRecord v2 side tables into UST1: ${errorText(error)}`,
+          RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+          { cause: error, field: 'styleRecordV2SideTables' },
+        );
+      }
+      if (cache && typeof cache.set === 'function') cache.set(tablesV2, ust1Words);
+    }
   }
   // AD-baked percent-transform contract (M303 Gate B): elements whose layout
   // published a valid resolvedTransform get an appended resolved-matrix row in
