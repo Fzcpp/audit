@@ -1046,7 +1046,6 @@ const DESCRIPTOR_STYLE_KEYS = Object.freeze([
   'weight', 'fontWeight', 'style', 'fontStyle', 'lineHeightPx', 'lineHeight',
 ]);
 const descriptorMemo = new Map();
-const DESCRIPTOR_MEMO_NULL = Object.freeze({ miss: true });
 
 function descriptorFingerprint(style, defaultFamily, defaultSizePx) {
   if (!style || typeof style !== 'object') return null;
@@ -1071,15 +1070,17 @@ export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSi
     const cached = descriptorMemo.get(fingerprint);
     if (cached !== undefined) {
       parseMemoStats.descriptor.hits += 1;
-      return cached === DESCRIPTOR_MEMO_NULL ? computeFontDescriptorFromStyle(style, defaultFamily, defaultSizePx) : cloneDescriptor(cached);
+      return cloneDescriptor(cached);
     }
     parseMemoStats.descriptor.misses += 1;
     const computed = computeFontDescriptorFromStyle(style, defaultFamily, defaultSizePx);
-    const stored = computed.familyList === null ? computed : {
+    // Cache a fresh frozen snapshot so the returned `computed` stays unfrozen (same
+    // mutability on a miss as on a cache hit).
+    const stored = Object.freeze({
       ...computed,
-      familyList: Object.freeze(computed.familyList.slice()),
-    };
-    memoStoreBounded(descriptorMemo, fingerprint, Object.freeze(stored), PARSE_MEMO_LIMIT);
+      familyList: computed.familyList === null ? null : Object.freeze(computed.familyList.slice()),
+    });
+    memoStoreBounded(descriptorMemo, fingerprint, stored, PARSE_MEMO_LIMIT);
     parseMemoStats.descriptor.size = descriptorMemo.size;
     return computed;
   }

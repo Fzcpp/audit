@@ -146,6 +146,37 @@ test('M452 fontDescriptorFromStyle memo: hits, fresh copies, and immediate recom
   assert.equal(fontDescriptorFromStyle(mutable, 'font', 16).family, 'Consolas');
 });
 
+test('M452 descriptor without a family list: miss and hit both return unfrozen copies (mutability parity)', () => {
+  const style = { fontSize: 18 };
+  const first = fontDescriptorFromStyle(style, 'font', 16);
+  assert.equal(first.familyList, null, 'no family list parsed');
+  assert.equal(first.family, 'font');
+  assert.equal(Object.isFrozen(first), false, 'first (cache miss) result must stay unfrozen');
+
+  const second = fontDescriptorFromStyle(style, 'font', 16);
+  assert.equal(Object.isFrozen(second), false, 'cache hit result must be unfrozen too');
+  assert.notEqual(second, first, 'cache hit returns a fresh copy');
+
+  first.sizePx = 999;
+  first.weight = 700;
+  first.extra = 'polluted';
+  const third = fontDescriptorFromStyle(style, 'font', 16);
+  assert.equal(third.sizePx, 18, 'mutating the miss result does not poison the cache');
+  assert.equal(third.weight, 400);
+  assert.equal(third.extra, undefined);
+  assert.deepEqual(third, second);
+
+  // A family list descriptor also returns unfrozen objects with a mutable names array.
+  const withList = fontDescriptorFromStyle({ fontFamilyList: 'Consolas, monospace' }, 'font', 16);
+  assert.equal(Object.isFrozen(withList), false);
+  assert.equal(Object.isFrozen(withList.familyList), false);
+  withList.familyList.push('Polluted');
+  assert.deepEqual(
+    fontDescriptorFromStyle({ fontFamilyList: 'Consolas, monospace' }, 'font', 16).familyList,
+    ['Consolas', 'monospace'],
+  );
+});
+
 test('M452 layoutText cache: identical inputs hit, changed text/maxWidth/size/family/weight recompute', () => {
   const engine = createEngine();
   try {
