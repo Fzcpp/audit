@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createCanvasBackend } from '../../src/air-canvas-host/index.mjs';
+import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
 
 // M1276: enhanced 2D context save()/restore() state fidelity.
 // Sheep-icon gradients/shadows and the boxhead/crossy HUD keep using

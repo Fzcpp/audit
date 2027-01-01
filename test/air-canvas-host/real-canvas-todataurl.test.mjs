@@ -25,10 +25,8 @@ before(() => {
 after(() => {
   setValueCoreAdapterProvider(priorValueCoreProvider);
 });
-import {
-  createCanvasBackend,
-  CANVAS_HOST_ERROR_CODES as CODES,
-} from '../../src/air-canvas-host/index.mjs';
+import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
+import { CANVAS_HOST_ERROR_CODES as CODES } from '../../src/air-canvas-host/errors.mjs';
 import {
   createFakeHostCanvas,
   createFakeHostCanvasFactory,

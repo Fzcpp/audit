@@ -2,10 +2,8 @@ import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import {
-  createCanvasBackend,
-  createCanvasTexturePresenter,
-} from '../../src/air-canvas-host/index.mjs';
+import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
+import { createCanvasTexturePresenter } from '../../src/air-canvas-host/texture-presenter.mjs';
 import {
   createValueCoreAdapter,
   getValueCoreAdapterProvider,

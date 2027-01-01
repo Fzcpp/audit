@@ -25,7 +25,7 @@ before(() => {
 after(() => {
   setValueCoreAdapterProvider(priorValueCoreProvider);
 });
-import { createCanvasBackend } from '../../src/air-canvas-host/index.mjs';
+import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
 import { createVirtualCanvasElement } from './helpers.mjs';
 
 // M635: recording fake host 2D context covering the rendering-API surface named

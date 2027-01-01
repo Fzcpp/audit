@@ -3,12 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  createCanvasBackend,
-  createCanvasTexturePresenter,
-  PRESENTER_QUAD_VERTEX_SHADER,
-  PRESENTER_QUAD_FRAGMENT_SHADER,
-} from '../../src/air-canvas-host/index.mjs';
+import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
+import { createCanvasTexturePresenter, PRESENTER_QUAD_VERTEX_SHADER, PRESENTER_QUAD_FRAGMENT_SHADER } from '../../src/air-canvas-host/texture-presenter.mjs';
 import {
   createValueCoreAdapter,
   getValueCoreAdapterProvider,

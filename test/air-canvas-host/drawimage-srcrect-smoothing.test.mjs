@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createCanvasBackend } from '../../src/air-canvas-host/index.mjs';
+import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
 import { createVirtualCanvasElement } from './helpers.mjs';
 
 // M1016: imageSmoothingEnabled passthrough. The plain wrapper forwards it

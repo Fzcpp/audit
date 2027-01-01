@@ -25,7 +25,7 @@ before(() => {
 after(() => {
   setValueCoreAdapterProvider(priorValueCoreProvider);
 });
-import { createCanvasBackend } from '../../src/air-canvas-host/index.mjs';
+import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
 import { createVirtualCanvasElement } from './helpers.mjs';
 
 // M911: opt-in enhanced wrapped 2D context (options.enhanceContext).
