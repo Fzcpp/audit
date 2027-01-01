@@ -152,7 +152,6 @@ test('m578 italic font-style reaches the textExtras side row and the record stay
 
 test(
   'm578 font shorthand italic reaches box extras (kernel gap: no `font` shorthand expansion)',
-  { todo: 'style kernel has no `font` shorthand expansion (expand_shorthand lacks "font"); expandShorthand through the value core adapter covers the value side' },
   () => {
     const node = el('div', { className: 'ft' });
     const { harness } = resolve([node], [
@@ -243,7 +242,6 @@ test('m578 font shorthand without italic resets inherited and UA italic to norma
 
 test(
   'm578 font shorthand resets inherited and UA italic through the cascade (kernel gap: no `font` shorthand expansion)',
-  { todo: 'style kernel has no `font` shorthand expansion; inline `font:` leaves font-style inherited' },
   () => {
     const child = el('span', { style: { font: 'bold 16px Arial' } });
     const parent = el('div', { style: { fontStyle: 'italic' }, children: [child] });

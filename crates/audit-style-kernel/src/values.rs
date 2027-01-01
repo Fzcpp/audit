@@ -3898,7 +3898,10 @@ pub fn check_math_expression_valid(expression: &str) -> bool {
         percent_base: Some(0.0),
         safe_area: [0.0; 4],
     };
-    evaluate_calc(expression, &ctx).is_some()
+    match evaluate_calc(expression, &ctx) {
+        Some(res) => res.is_length,
+        None => false,
+    }
 }
 
 /// Port of the JS interval analysis `isProvablyNegativeMathExpression`

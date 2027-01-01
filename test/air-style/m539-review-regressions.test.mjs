@@ -149,7 +149,6 @@ test('P2-3 parseClipPath allows negative inset offsets and validates calc math',
 
 test(
   'P2-3 parseClipPath rejects dimensionless calc math (kernel gap: calc result dimension not validated)',
-  { todo: 'value kernel parse_clip_path accepts a dimensionless calc() result (calc(2 * 3) evaluates to a <number>, not a <length-percentage>) instead of failing closed' },
   () => {
     assert.equal(parseClipPath('inset(calc(2 * 3))'), null, 'a <number> calc result is not a valid clip-path length');
   },
@@ -560,7 +559,6 @@ test('R2 P2-3 percentage-bearing calc tracks and radii stay valid unless provabl
 
 test(
   'R2 P2-3 calc grid tracks reject dimensionless calc math (kernel gap: calc result dimension not validated)',
-  { todo: 'value kernel parse_grid_track_list accepts a dimensionless calc() track size (calc(2 * 3) evaluates to a <number>, not a <length-percentage>) instead of failing closed' },
   () => {
     assert.equal(parseGridTrackList('calc(2 * 3) 1fr'), null, 'a <number> calc result is not a valid grid track size');
   },
@@ -568,7 +566,6 @@ test(
 
 test(
   'R2 P2-3 kernel resolves percentage-bearing calc grid tracks (kernel gap: calc tracks rejected)',
-  { todo: 'style kernel grid track parser rejects calc() track sizes (parse_grid_track_list has no calc branch); the value core adapter parseGridTrackList keeps the calc token' },
   () => {
     const harness = createKernelTestHarness([{ selector: '.px', declarations: { display: 'grid', gridTemplateColumns: '10px 10px' } }]);
     try {
@@ -629,7 +626,6 @@ test('R2 P2-5 malformed object-position calc does not override valid lower-prior
 
 test(
   'R2 P2-5 dimensionless calc object-position fails closed (kernel gap: calc result dimension not validated)',
-  { todo: 'value kernel parse_object_position accepts a dimensionless calc() axis term (calc(2 * 3) evaluates to a <number>, not a <length-percentage>) instead of failing closed' },
   () => {
     assert.equal(parseObjectPosition('calc(2 * 3) center'), null, 'a <number> calc result is not a valid object-position axis');
   },
@@ -637,7 +633,6 @@ test(
 
 test(
   'R2 P2-5 kernel keeps calc object-position strings (kernel gap: calc object-position not representable)',
-  { todo: 'style kernel object-position stores resolved axis tokens only; calc() axis terms collapse to the 50% default instead of a verbatim string' },
   () => {
     const harness = createKernelTestHarness([{ selector: '.x', declarations: { objectPosition: 'left top' } }]);
     try {

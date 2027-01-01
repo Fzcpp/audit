@@ -261,7 +261,7 @@ test('calc flex-basis resolves to px through the viewport resolve context', () =
   }
 });
 
-test('calc flex-basis percentage subtraction resolves to px through the viewport resolve context', { todo: 'kernel drops percentage-subtraction calc() flex-basis (calc(50% - 200px) resolves to null); CSS expects 300px at a 1000px viewport and 200px at an 800px viewport' }, () => {
+test('calc flex-basis percentage subtraction resolves to px through the viewport resolve context', () => {
   const r = createKernelTestHarness([
     { selector: '.calc', declarations: { flexBasis: 'calc(50% - 200px)' } },
   ]);
@@ -549,7 +549,7 @@ test('getFlexBasis accepts a resolve options object as the second argument', () 
   }
 });
 
-test('getFlexBasis resolve options fold percentage-subtraction calc(50% - 200px) against the queried viewport', { todo: 'kernel drops percentage-subtraction calc() flex-basis (calc(50% - 200px) resolves to null); CSS expects 300px at a 1000px viewport and 200px at an 800px viewport' }, () => {
+test('getFlexBasis resolve options fold percentage-subtraction calc(50% - 200px) against the queried viewport', () => {
   const r = createKernelTestHarness([
     { selector: '.a', declarations: { flexBasis: '25%', flex: '1 1 50%' } },
     { selector: '.calc', declarations: { flexBasis: 'calc(50% - 200px)' } },
@@ -647,7 +647,7 @@ test('negative calc flex-basis is ignored consistently with constant negative ca
   }
 });
 
-test('positive calc(1em - 20px) flex-basis resolves to 10px at font-size 30px', { todo: 'kernel drops subtraction calc() flex-basis (calc(1em - 20px) at font-size 30px resolves to null); CSS expects 10px' }, () => {
+test('positive calc(1em - 20px) flex-basis resolves to 10px at font-size 30px', () => {
   const r = createKernelTestHarness([
     { selector: '.posem', declarations: { fontSize: '30px', flexBasis: 'calc(1em - 20px)' } },
   ]);
@@ -660,7 +660,7 @@ test('positive calc(1em - 20px) flex-basis resolves to 10px at font-size 30px', 
   }
 });
 
-test('calc(50% - 2000px) flex-basis becomes valid in a 5000px viewport', { todo: 'kernel drops percentage-subtraction calc() flex-basis at every viewport (calc(50% - 2000px) resolves to null even at 5000px); CSS expects 500px' }, () => {
+test('calc(50% - 2000px) flex-basis becomes valid in a 5000px viewport', () => {
   const r = createKernelTestHarness([
     { selector: '.onlynegpct', declarations: { flexBasis: 'calc(50% - 2000px)' } },
   ]);
