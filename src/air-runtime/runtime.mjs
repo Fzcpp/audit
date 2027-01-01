@@ -946,7 +946,7 @@ export function planBackdropDrawSegments(plan, options = undefined) {
   for (let i = 0; i < items.length; i++) {
     if (isBackdropBlurRenderItem(items[i])) backdropCount += 1;
   }
-  if (backdropCount === 0) return null;
+  if (backdropCount === 0 && !(options && typeof options === 'object' && options.excludeGroupContent === true)) return null;
   // M1474 group-FBO ownership: when the composite hook executes group content
   // itself (`excludeGroupContent`), items inside `plan.groups` ranges are not
   // draw items (mirroring createDrawRenderPlan's exclusion) — the segment
@@ -6063,10 +6063,11 @@ export function createAirRuntime(deps) {
         compositeCtx.textures = resolveTextureBindings(uploadStats);
       }
       let drawSegments = null;
-      if (compositePresentFn && compositeSnapshotFn && hasCompositeSnapshot()) {
+      const groupContentExcluded = hookOwnsGroupContent && planGroups.length > 0;
+      if ((compositePresentFn && compositeSnapshotFn && hasCompositeSnapshot()) || groupContentExcluded) {
         drawSegments = planBackdropDrawSegments(
           plan,
-          hookOwnsGroupContent && planGroups.length > 0 ? { excludeGroupContent: true } : undefined,
+          groupContentExcluded ? { excludeGroupContent: true } : undefined,
         );
       }
       phase = 'draw';
@@ -6171,7 +6172,7 @@ export function createAirRuntime(deps) {
           }
         };
         let segIndex = 0;
-        const wholeDraw = drawSegments.length === 1 && drawSegments[0].backdropItems.length === 0;
+        const wholeDraw = !groupContentExcluded && drawSegments.length === 1 && drawSegments[0].backdropItems.length === 0;
         let frameOpened = false;
         try {
           for (const seg of drawSegments) {
