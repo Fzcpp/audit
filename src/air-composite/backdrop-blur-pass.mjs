@@ -1377,28 +1377,30 @@ export function resolveBackdropBlurUnits(cssBlur, blurScale = 1) {
 }
 
 function itemBlurCss(item) {
-  const candidates = [
-    item.blur,
-    item.blurPx,
-    item.backdropBlur,
-    item.backdrop && item.backdrop.blur,
-    item.extra && item.extra[0],
-  ];
-  for (const c of candidates) {
-    if (c === undefined || c === null) continue;
-    const n = Number(c);
-    if (!Number.isFinite(n)) {
-      throw createBackdropBlurPassError(
-        BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
-        `blur radius must be finite, got ${String(c)}`,
-        { blur: c },
-        undefined,
-        RangeError,
-      );
-    }
-    return Math.max(0, n);
+  const c0 = item.blur;
+  const c1 = item.blurPx;
+  const c2 = item.backdropBlur;
+  const backdrop = item.backdrop;
+  const c3 = backdrop && backdrop.blur;
+  const extra = item.extra;
+  const c4 = extra && extra[0];
+  let c = c0;
+  if (c === undefined || c === null) c = c1;
+  if (c === undefined || c === null) c = c2;
+  if (c === undefined || c === null) c = c3;
+  if (c === undefined || c === null) c = c4;
+  if (c === undefined || c === null) return 0;
+  const n = Number(c);
+  if (!Number.isFinite(n)) {
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+      `blur radius must be finite, got ${String(c)}`,
+      { blur: c },
+      undefined,
+      RangeError,
+    );
   }
-  return 0;
+  return Math.max(0, n);
 }
 
 function itemOpacity(item) {
@@ -2223,18 +2225,11 @@ export function createBackdropBlurPass(options = {}) {
       // the snapshot, i.e. each item snapshots the current (live canvas) target.
       result.liveCanvas = sourceTexture === undefined || sourceTexture === null;
       const shareGroupCounts = new Map();
-      const shareGroupKey = (geo) => [
-        Math.round(geo.blurPx * 1024),
-        geo.algorithm,
-        geo.levels,
-        geo.kawaseEquivalentSigma === true ? 1 : 0,
-        vpInfo.width,
-        vpInfo.height,
-      ].join('|');
+      const shareGroupKey = (blurPx, algorithm, levels, kawaseEquivalentSigma, width, height) => `${Math.round(blurPx * 1024)}|${algorithm}|${levels}|${kawaseEquivalentSigma === true ? 1 : 0}|${width}|${height}`;
       if (sourceTexture !== undefined && sourceTexture !== null) {
         for (const { geo } of prepared) {
           if (geo.skipped || !(geo.blurPx > 0)) continue;
-          const key = shareGroupKey(geo);
+          const key = shareGroupKey(geo.blurPx, geo.algorithm, geo.levels, geo.kawaseEquivalentSigma, vpInfo.width, vpInfo.height);
           shareGroupCounts.set(key, (shareGroupCounts.get(key) || 0) + 1);
         }
       }
@@ -2339,17 +2334,25 @@ export function createBackdropBlurPass(options = {}) {
           passOpts.sourceTexture = sourceTexture;
         }
         if (useDefaultExecutor && sourceTexture !== undefined && sourceTexture !== null
-          && !geo.skipped && geo.blurPx > 0 && (shareGroupCounts.get(shareGroupKey(geo)) || 0) >= 2) {
+          && !geo.skipped && geo.blurPx > 0 && (shareGroupCounts.get(shareGroupKey(geo.blurPx, geo.algorithm, geo.levels, geo.kawaseEquivalentSigma, vpInfo.width, vpInfo.height)) || 0) >= 2) {
           passOpts.shareCache = sharedBackdropCache;
           releaseRetainedShared = (handle) => {
             if (passPool && typeof passPool.release === 'function') passPool.release(handle);
           };
         }
-        for (const key of ['sourceBounds', 'sourceWidth', 'sourceHeight']) {
-          const value = callOpts[key] !== undefined
-            ? callOpts[key]
-            : (input && typeof input === 'object' && input[key] !== undefined ? input[key] : undefined);
-          if (value !== undefined) passOpts[key] = value;
+        {
+          const rawSb = callOpts.sourceBounds !== undefined
+            ? callOpts.sourceBounds
+            : (input && typeof input === 'object' && input.sourceBounds !== undefined ? input.sourceBounds : undefined);
+          if (rawSb !== undefined) passOpts.sourceBounds = rawSb;
+          const rawSw = callOpts.sourceWidth !== undefined
+            ? callOpts.sourceWidth
+            : (input && typeof input === 'object' && input.sourceWidth !== undefined ? input.sourceWidth : undefined);
+          if (rawSw !== undefined) passOpts.sourceWidth = rawSw;
+          const rawSh = callOpts.sourceHeight !== undefined
+            ? callOpts.sourceHeight
+            : (input && typeof input === 'object' && input.sourceHeight !== undefined ? input.sourceHeight : undefined);
+          if (rawSh !== undefined) passOpts.sourceHeight = rawSh;
         }
         // M985: sanitise the source rect before it reaches the executor so
         // NaN/hostile sizes can never produce NaN UVs, and pin the valid
@@ -2410,35 +2413,45 @@ export function createBackdropBlurPass(options = {}) {
           && (passOpts.sourceWidth === undefined || passOpts.sourceWidth === snapshotMeta.textureWidth)
           && (passOpts.sourceHeight === undefined || passOpts.sourceHeight === snapshotMeta.textureHeight);
         if (snapshotMetaMatches && passOpts.sourceBounds === undefined) {
-          const contentRect = [
-            0,
-            0,
-            Math.min(1, snapshotMeta.contentWidth / snapshotMeta.textureWidth),
-            Math.min(1, snapshotMeta.contentHeight / snapshotMeta.textureHeight),
-          ];
-          passOpts.sourceValidRect = contentRect.slice();
-          passOpts.sourceUvRect = contentRect.slice();
-          itemResult.sourceValidRect = contentRect.slice();
-          itemResult.sourceUvRect = contentRect.slice();
+          const contentW = Math.min(1, snapshotMeta.contentWidth / snapshotMeta.textureWidth);
+          const contentH = Math.min(1, snapshotMeta.contentHeight / snapshotMeta.textureHeight);
+          passOpts.sourceValidRect = [0, 0, contentW, contentH];
+          passOpts.sourceUvRect = [0, 0, contentW, contentH];
+          itemResult.sourceValidRect = [0, 0, contentW, contentH];
+          itemResult.sourceUvRect = [0, 0, contentW, contentH];
         }
         if (targetFramebuffer !== undefined) {
           passOpts.targetFramebuffer = targetFramebuffer;
           if (vpInfo.viewport) passOpts.targetViewport = vpInfo.viewport.slice();
         }
-        for (const [key, label] of [['targetOriginX', 'targetOriginX'], ['targetOriginY', 'targetOriginY']]) {
-          const rawOrigin = callOpts[key] !== undefined ? callOpts[key] : (input && typeof input === 'object' ? input[key] : undefined);
-          if (rawOrigin !== undefined && rawOrigin !== null) {
-            const n = Number(rawOrigin);
+        {
+          const rawOriginX = callOpts.targetOriginX !== undefined ? callOpts.targetOriginX : (input && typeof input === 'object' ? input.targetOriginX : undefined);
+          if (rawOriginX !== undefined && rawOriginX !== null) {
+            const n = Number(rawOriginX);
             if (!Number.isFinite(n)) {
               throw createBackdropBlurPassError(
                 BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS,
-                `createBackdropBlurPass: ${label} must be a finite number, got ${String(rawOrigin)}`,
-                { [key]: rawOrigin },
+                `createBackdropBlurPass: targetOriginX must be a finite number, got ${String(rawOriginX)}`,
+                { targetOriginX: rawOriginX },
                 undefined,
                 RangeError,
               );
             }
-            passOpts[key] = n;
+            passOpts.targetOriginX = n;
+          }
+          const rawOriginY = callOpts.targetOriginY !== undefined ? callOpts.targetOriginY : (input && typeof input === 'object' ? input.targetOriginY : undefined);
+          if (rawOriginY !== undefined && rawOriginY !== null) {
+            const n = Number(rawOriginY);
+            if (!Number.isFinite(n)) {
+              throw createBackdropBlurPassError(
+                BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS,
+                `createBackdropBlurPass: targetOriginY must be a finite number, got ${String(rawOriginY)}`,
+                { targetOriginY: rawOriginY },
+                undefined,
+                RangeError,
+              );
+            }
+            passOpts.targetOriginY = n;
           }
         }
 
