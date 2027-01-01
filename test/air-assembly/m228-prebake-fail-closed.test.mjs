@@ -40,7 +40,6 @@ function makeAssembly(extra = {}) {
     shaperWasmBytes: WASM,
     html: HTML,
     unifiedCore: UNIFIED_CORE_V5,
-    renderPlanMode: 'kernel',
     ...extra,
   });
 }

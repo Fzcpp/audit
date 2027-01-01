@@ -105,7 +105,6 @@ function createAssembly(extraOptions = {}) {
     shaperWasmBytes: FONT_WASM,
     html: BOX_HTML,
     precompiledRules: EMPTY_RULES,
-    renderPlanMode: 'kernel',
     ...extraOptions,
   });
   return { handle, platform };
@@ -446,7 +445,6 @@ test('M132 kernel-only default path: dist unified core renders without fetches a
         shaperWasmBytes: FONT_WASM,
         html: BOX_HTML,
         precompiledRules: EMPTY_RULES,
-        renderPlanMode: 'kernel',
       }),
       (err) => err && err.name === 'AirAssemblyError' && typeof err.code === 'string',
       'kernel-only assembly without a unified core fails closed at construction',
@@ -468,7 +466,7 @@ test('M132 kernel-only default path: dist unified core renders without fetches a
 test('M132 conflicting bindings across aliases or options/layoutOptions fail closed at assembly construction', () => {
   const a = freshLayout();
   const b = freshLayout();
-  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>', precompiledRules: EMPTY_RULES, renderPlanMode: 'kernel' };
+  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>', precompiledRules: EMPTY_RULES };
 
   const exportConflict = expectAssemblyError(
     () => createAir1RuntimeAssembly({
@@ -585,7 +583,7 @@ test('M132 conflicting bindings across aliases or options/layoutOptions fail clo
 
 test('M132 resolver enforces ABI5 capability mask rules and cross-checks exports.air_core_capabilities() (P2-2)', () => {
   const { real, funcs } = freshLayout();
-  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>', precompiledRules: EMPTY_RULES, renderPlanMode: 'kernel' };
+  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>', precompiledRules: EMPTY_RULES };
 
   // Invalid wrapper masks: reserved bit 0, unknown bits outside 0x7ffffffe, missing LAYOUT bit.
   const invalidMasks = [
@@ -706,7 +704,7 @@ test('M132 resolver enforces ABI5 capability mask rules and cross-checks exports
 
 test('M132 malformed layout bindings, memories and capability masks fail closed with typed errors', () => {
   const a = freshLayout();
-  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>', precompiledRules: EMPTY_RULES, renderPlanMode: 'kernel' };
+  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>', precompiledRules: EMPTY_RULES };
 
   expectAssemblyError(
     () => createAir1RuntimeAssembly({ ...base, unifiedCore: 42 }),
