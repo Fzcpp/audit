@@ -530,7 +530,8 @@ export function parseFamilyListInput(value) {
       }
       return null;
     }
-    const css = names.map(quoteFamilyForCss).join(', ');
+    let css = quoteFamilyForCss(names[0]);
+    for (let i = 1; i < names.length; i += 1) css += ', ' + quoteFamilyForCss(names[i]);
     if (key !== null) {
       parseMemoStats.familyList.misses += 1;
       memoStoreBounded(familyListMemo, key, { names: Object.freeze(names.slice()), css }, PARSE_MEMO_LIMIT);
@@ -566,7 +567,9 @@ function parseFamilyListString(value) {
     const parsed = parseFontFamilyList(trimmed);
     if (Array.isArray(parsed) && parsed.length > 0) {
       const names = parsed.slice();
-      return { names, css: names.map(quoteFamilyForCss).join(', ') };
+      let css = quoteFamilyForCss(names[0]);
+      for (let i = 1; i < names.length; i += 1) css += ', ' + quoteFamilyForCss(names[i]);
+      return { names, css };
     }
   } catch (_parseError) {
     // Fall through to the lenient first-name helper.
@@ -2897,7 +2900,7 @@ export function createAssemblyFontEngine(options = {}) {
       if (value === undefined || idx < 0) continue;
       const tag = memoTag(value);
       if (tag === null) return false;
-      slots[idx] = `${idx},${tag.length}:${tag};`;
+      slots[idx] = idx + ',' + tag.length + ':' + tag + ';';
       present += 1;
     }
     parts.push(`${present}|`);
@@ -2960,7 +2963,7 @@ export function createAssemblyFontEngine(options = {}) {
       if (value === undefined) continue;
       const tag = layoutMemoValueTag(value);
       if (tag === null) return null;
-      optsSlots[idx] = `${idx},${tag.length}:${tag};`;
+      optsSlots[idx] = idx + ',' + tag.length + ':' + tag + ';';
       optsVals[idx] = value !== null && typeof value === 'object' ? { tag } : value;
       optsPresent += 1;
     }
@@ -2974,19 +2977,19 @@ export function createAssemblyFontEngine(options = {}) {
       if (value === undefined) continue;
       const tag = layoutMemoValueTag(value);
       if (tag === null) return null;
-      fontSlots[idx] = `${idx},${tag.length}:${tag};`;
+      fontSlots[idx] = idx + ',' + tag.length + ':' + tag + ';';
       fontVals[idx] = value !== null && typeof value === 'object' ? { tag } : value;
       fontPresent += 1;
     }
     const wsTag = wsType === 'number'
-      ? `n:${wordSpacing}`
-      : (wsType === 'string' ? `s${wordSpacing.length}:${wordSpacing}` : (wordSpacing ? 'b1' : 'b0'));
-    let key = `L1|${wsTag.length}:${wsTag}|${optsPresent}|`;
+      ? 'n:' + wordSpacing
+      : (wsType === 'string' ? 's' + wordSpacing.length + ':' + wordSpacing : (wordSpacing ? 'b1' : 'b0'));
+    let key = 'L1|' + wsTag.length + ':' + wsTag + '|' + optsPresent + '|';
     for (let i = 0; i < optsSlots.length; i += 1) {
       const entry = optsSlots[i];
       if (entry !== undefined) key += entry;
     }
-    key += `|${fontPresent}|`;
+    key += '|' + fontPresent + '|';
     for (let i = 0; i < fontSlots.length; i += 1) {
       const entry = fontSlots[i];
       if (entry !== undefined) key += entry;
@@ -3007,7 +3010,7 @@ export function createAssemblyFontEngine(options = {}) {
     if (typeof opts.text === 'string' && opts.text.length > 1024) return null;
     const fastKey = fastLayoutMemoKey(opts, font, wordSpacing);
     if (fastKey !== undefined) return fastKey;
-    const wsTag = typeof wordSpacing === 'number' ? `n:${wordSpacing}` : memoTag(wordSpacing);
+    const wsTag = typeof wordSpacing === 'number' ? 'n:' + wordSpacing : memoTag(wordSpacing);
     if (wsTag === null) return null;
     const parts = [`L1|${wsTag.length}:${wsTag}|`];
     if (!appendLayoutMemoFields(parts, opts, LAYOUT_OPTS_INDEX, LAYOUT_OPTS_KEYS)) return null;
