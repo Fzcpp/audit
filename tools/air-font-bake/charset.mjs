@@ -71,6 +71,68 @@ function parseHexAt(text, start, length) {
 
 // 按 JS 源码语义扫描 \uXXXX / \u{X..}：跳过已转义的反斜杠（\\ 后不构成转义），
 // 并把相邻的高低位代理对转义合并为单个补充平面 code point；孤立代理项被丢弃。
+
+const HTML_NAMED_CODEPOINTS = Object.freeze({
+  nbsp: 0xA0, middot: 0xB7, bull: 0x2022, times: 0xD7, divide: 0xF7,
+  rarr: 0x2192, larr: 0x2190, uarr: 0x2191, darr: 0x2193, harr: 0x2194,
+  hellip: 0x2026, copy: 0xA9, reg: 0xAE, trade: 0x2122, deg: 0xB0,
+  plusmn: 0xB1, laquo: 0xAB, raquo: 0xBB, ldquo: 0x201C, rdquo: 0x201D,
+  lsquo: 0x2018, rsquo: 0x2019, amp: 0x26, lt: 0x3C, gt: 0x3E, quot: 0x22,
+});
+
+// Decode HTML numeric character references (&#123; / &#x7B;) and common named entities.
+function decodeHtmlEntitiesInto(text, fileSet) {
+  let i = 0;
+  while (i < text.length) {
+    if (text.charCodeAt(i) !== 0x26) { i += 1; continue; }
+    const semi = text.indexOf(';', i + 1);
+    if (semi < 0 || semi - i > 12) { i += 1; continue; }
+    const body = text.slice(i + 1, semi);
+    let cp = -1;
+    if (body.charCodeAt(0) === 0x23) {
+      if (body[1] === 'x' || body[1] === 'X') {
+        if (/^[0-9a-fA-F]+$/.test(body.slice(2))) cp = parseInt(body.slice(2), 16);
+      } else if (/^[0-9]+$/.test(body.slice(1))) {
+        cp = parseInt(body.slice(1), 10);
+      }
+    } else if (/^[a-zA-Z][a-zA-Z0-9]*$/.test(body)) {
+      const v = HTML_NAMED_CODEPOINTS[body] !== undefined ? HTML_NAMED_CODEPOINTS[body] : HTML_NAMED_CODEPOINTS[body.toLowerCase()];
+      if (v !== undefined) cp = v;
+    }
+    if (cp >= 0 && isValidScalarCodePoint(cp)) {
+      fileSet.add(cp);
+      i = semi + 1;
+    } else {
+      i += 1;
+    }
+  }
+}
+
+// Decode CSS string backslash hex escapes (\hex{1,6} followed by optional single whitespace, or escaped char).
+function decodeCssEscapesInto(text, fileSet) {
+  let i = 0;
+  while (i < text.length) {
+    if (text.charCodeAt(i) !== 0x5c) { i += 1; continue; }
+    const next = text[i + 1];
+    if (next === undefined || next === '\n' || next === '\r' || next === '\f') { i += 2; continue; }
+    if (isHexDigitCode(text.charCodeAt(i + 1))) {
+      let end = i + 1;
+      while (end < text.length && end < i + 7 && isHexDigitCode(text.charCodeAt(end))) end += 1;
+      const cp = parseInt(text.slice(i + 1, end), 16);
+      if (cp > 0 && isValidScalarCodePoint(cp)) fileSet.add(cp);
+      let nextIdx = end;
+      if (nextIdx < text.length && /[ \t\r\n\f]/.test(text[nextIdx])) {
+        if (text[nextIdx] === '\r' && text[nextIdx + 1] === '\n') nextIdx += 2;
+        else nextIdx += 1;
+      }
+      i = nextIdx;
+      continue;
+    }
+    if (isValidScalarCodePoint(text.codePointAt(i + 1))) fileSet.add(text.codePointAt(i + 1));
+    i += 2;
+  }
+}
+
 function decodeJsEscapesInto(text, fileSet) {
   let i = 0;
   while (i < text.length) {
@@ -379,7 +441,14 @@ export function extractCharsetFromSite(siteDir, options = {}) {
       if (cp !== undefined) fileSet.add(cp);
     }
     const ext = path.extname(relPath).toLowerCase();
-    if (ext === '.js' || ext === '.mjs') decodeJsEscapesInto(text, fileSet);
+    if (ext === '.js' || ext === '.mjs') {
+      decodeJsEscapesInto(text, fileSet);
+      decodeHtmlEntitiesInto(text, fileSet);
+    } else if (ext === '.css') {
+      decodeCssEscapesInto(text, fileSet);
+    } else if (ext === '.html') {
+      decodeHtmlEntitiesInto(text, fileSet);
+    }
     const fileCodePoints = [];
     for (const cp of fileSet) {
       if (!isValidScalarCodePoint(cp)) continue;

@@ -337,7 +337,7 @@ test('extractCharsetFromSite ignores invalid JS unicode escapes and respects exc
   assert.equal(withoutControls.codePoints.includes(0x75), true); // 'u'
 });
 
-test('extractCharsetFromSite dedupes literal and escaped code points and leaves non-JS files raw', (t) => {
+test('extractCharsetFromSite dedupes literal and escaped code points and decodes CSS hex escapes', (t) => {
   const site = makeTempDir(t, 'air-font-bake-charset-esc-dedupe-');
   writeFile(site, 'both.js', String.raw`const s = '波\u6CE2\u{6CE2}';`);
   writeFile(site, 'style.css', String.raw`.x::before{content:"\6CE2";}`);
@@ -350,9 +350,9 @@ test('extractCharsetFromSite dedupes literal and escaped code points and leaves 
   assert.equal(result.codePoints.filter((cp) => cp === 0x6ce2).length, 1);
   assert.equal(result.counts.totalCodePoints, result.perFile.reduce((sum, f) => sum + f.codePointCount, 0));
 
-  // .css 不做 Unicode 转义解码，保持原始码点行为（\6CE2 是 CSS 自己的转义语法）
+  // .css 按 CSS 规范解码自身反斜杠十六进制转义（\6CE2 是 CSS 转义的波字），且与 JS 字面量去重
   const cssEntry = result.perFile.find((f) => f.path === 'style.css');
-  assert.equal(cssEntry.codePoints.includes(0x6ce2), false);
+  assert.equal(cssEntry.codePoints.includes(0x6ce2), true);
   assert.equal(result.codePoints.includes(0x6ce2), true);
 });
 
