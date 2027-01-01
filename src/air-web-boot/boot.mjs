@@ -3202,6 +3202,32 @@ export function createAirGameBoot(input = {}) {
     }
   }
 
+  // Allocation-free variants for the per-frame renderer wrappers: the callable
+  // and its arguments are forwarded directly instead of a fresh closure.
+  function withViewportProxyBypassedCall(fn, receiver, arg) {
+    const state = glViewportProxyState;
+    if (!state) return fn.call(receiver, arg);
+    const prev = state.bypass;
+    state.bypass = true;
+    try {
+      return fn.call(receiver, arg);
+    } finally {
+      state.bypass = prev;
+    }
+  }
+
+  function withViewportProxyBypassedApply(fn, receiver, args) {
+    const state = glViewportProxyState;
+    if (!state) return fn.apply(receiver, args);
+    const prev = state.bypass;
+    state.bypass = true;
+    try {
+      return fn.apply(receiver, args);
+    } finally {
+      state.bypass = prev;
+    }
+  }
+
   function withViewportProxyUnbypassed(fn) {
     const state = glViewportProxyState;
     if (!state) return fn();
@@ -3209,6 +3235,18 @@ export function createAirGameBoot(input = {}) {
     state.bypass = false;
     try {
       return fn();
+    } finally {
+      state.bypass = prev;
+    }
+  }
+
+  function withViewportProxyUnbypassedCall(fn, arg) {
+    const state = glViewportProxyState;
+    if (!state) return fn(arg);
+    const prev = state.bypass;
+    state.bypass = false;
+    try {
+      return fn(arg);
     } finally {
       state.bypass = prev;
     }
@@ -4890,9 +4928,9 @@ export function createAirGameBoot(input = {}) {
       || typeof deps.drawGameTexture === 'function';
   }
 
-  function sceneGameKindFor(canvas) {
+  function sceneGameKindFor(canvas, canvasKind) {
     if (!canvas) return 'none';
-    const kind = mainCanvasContextKind(canvas);
+    const kind = canvasKind === undefined ? mainCanvasContextKind(canvas) : canvasKind;
     if (kind === '2d') return '2d';
     // WebGL2-bound canvas or a canvas element without a context yet: reserve the
     // Game3DNode pass at the canvas's DOM paint position.
@@ -4967,7 +5005,7 @@ export function createAirGameBoot(input = {}) {
       const prevSavedState = renderer._savedState;
       if (externalHandoff && !reuseRendererStartSnapshot) snapshotSharedExternalGl(renderer, true);
       try {
-        return withViewportProxyBypassed(() => original.call(this, merged));
+        return withViewportProxyBypassedCall(original, this, merged);
       } finally {
         if (reuseRendererStartSnapshot && renderer._savedState != null && renderer._savedState !== prevSavedState) {
           adoptSharedExternalGlSnapshot(renderer, renderer._savedState, true);
@@ -4979,8 +5017,8 @@ export function createAirGameBoot(input = {}) {
 
     if (rendererHookRecord.originalEndFrame) {
       const originalEndFrame = rendererHookRecord.originalEndFrame;
-      const wrappedEndFrame = function endFrameWithLetterboxBypass(...args) {
-        const out = withViewportProxyBypassed(() => originalEndFrame.apply(this, args));
+      const wrappedEndFrame = function endFrameWithLetterboxBypass() {
+        const out = withViewportProxyBypassedApply(originalEndFrame, this, arguments);
         if (!disposed && supportsExternalGlHandoff(renderer)) restoreSharedExternalGl(renderer);
         return out;
       };
@@ -5105,7 +5143,7 @@ export function createAirGameBoot(input = {}) {
         backdropGates.noClear = noClearNow;
         boot.noClearMode = noClearNow;
       }
-      withViewportProxyUnbypassed(() => runGameDrain(timestamp));
+      withViewportProxyUnbypassedCall(runGameDrain, timestamp);
       if (disposed) return;
       const kind = mainCanvasContextKind(canvas);
       // Game2DTextureNode: any main canvas that did not bind the shared WebGL2 context (2d
@@ -5137,7 +5175,7 @@ export function createAirGameBoot(input = {}) {
         const noClear = sharedNoClearNow();
         if (noClear) merged.clear = false;
         if (clearColor) merged.color = clearColor;
-        const out = withViewportProxyBypassed(() => original.call(this, merged));
+        const out = withViewportProxyBypassedCall(original, this, merged);
         if (presentSuspended === 0 && activeSceneFrame && !activeSceneFrame.gameDone) {
           const ts = typeof frameInput.timestamp === 'number' && Number.isFinite(frameInput.timestamp)
             ? frameInput.timestamp
@@ -5152,16 +5190,12 @@ export function createAirGameBoot(input = {}) {
     }
 
     const originalDrawPlan = rendererHookRecord.originalDrawPlan;
+    // Reused per-call input for buildScenePassGraph (read synchronously inside
+    // the call) so the wrapped drawPlan path allocates no options object.
+    const sceneGraphInput = { doc: null, plan: null, mainCanvas: null, gameKind: 'none' };
 
-    function updateSceneDrawDiagnostics(planArg, packedArg, ctxArg, segmentIndex, timestamp, totalItems, viewEnd, graph) {
+    function updateSceneDrawDiagnostics(planArg, ctxArg, segmentIndex, timestamp, totalItems, viewEnd, graph, canvas, canvasKind, declarations, instances) {
       try {
-        const items = planArg && Array.isArray(planArg.items) ? planArg.items : [];
-        const instances = planArg && ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
-        const canvas = resolveMainCanvas();
-        const canvasKind = mainCanvasContextKind(canvas);
-        const declarations = planArg
-          ? (planArg.count !== undefined ? planArg.count : (planArg.instanceCount !== undefined ? planArg.instanceCount : undefined))
-          : undefined;
         backdropGates.resolvedMode = PIPELINE_MODE;
         backdropGates.mode = PIPELINE_MODE;
         backdropGates.needsSplitDrain = true;
@@ -5230,7 +5264,7 @@ export function createAirGameBoot(input = {}) {
     }
 
     const wrappedDrawPlan = function drawPlanWithBootScene(planArg, packedArg, ctxArg) {
-      return withViewportProxyBypassed(() => drawPlanWithBootSceneInner.call(this, planArg, packedArg, ctxArg));
+      return withViewportProxyBypassedApply(drawPlanWithBootSceneInner, this, arguments);
     };
     const drawPlanWithBootSceneInner = function drawPlanWithBootSceneInner(planArg, packedArg, ctxArg) {
       if (ctxArg && typeof ctxArg === 'object' && ctxArg.target && typeof ctxArg.target === 'object') {
@@ -5261,8 +5295,8 @@ export function createAirGameBoot(input = {}) {
       const frame = activeSceneFrame;
       const timestamp = drawPlanTimestamp(planArg, ctxArg);
       const segmentIndex = segmentIndexOf(ctxArg);
-      const items = planArg && Array.isArray(planArg.items) ? planArg.items : [];
-      const totalItems = items.length;
+      const items = planArg && Array.isArray(planArg.items) ? planArg.items : null;
+      const totalItems = items === null ? 0 : items.length;
       const instances = planArg && ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
       const declared = planArg && planArg.count !== undefined
         ? planArg.count
@@ -5274,15 +5308,15 @@ export function createAirGameBoot(input = {}) {
       }
       const viewEnd = Math.max(0, Math.min(buffered, totalItems));
       const canvas = resolveMainCanvas();
-      const gameKind = sceneGameKindFor(canvas);
-      const graph = buildScenePassGraph({
-        doc: handle ? handle.doc : null,
-        plan: planArg,
-        mainCanvas: canvas,
-        gameKind,
-      });
+      const canvasKind = canvas ? mainCanvasContextKind(canvas) : null;
+      const gameKind = sceneGameKindFor(canvas, canvasKind);
+      sceneGraphInput.doc = handle ? handle.doc : null;
+      sceneGraphInput.plan = planArg;
+      sceneGraphInput.mainCanvas = canvas;
+      sceneGraphInput.gameKind = gameKind;
+      const graph = buildScenePassGraph(sceneGraphInput);
       const insertionRaw = Math.min(graph.insertionIndex, viewEnd);
-      updateSceneDrawDiagnostics(planArg, packedArg, ctxArg, segmentIndex, timestamp, totalItems, viewEnd, graph);
+      updateSceneDrawDiagnostics(planArg, ctxArg, segmentIndex, timestamp, totalItems, viewEnd, graph, canvas, canvasKind, declared, instances);
 
       if (segmentIndex !== null) {
         // Slice-local segments: each drawPlan call carries only this segment's items
