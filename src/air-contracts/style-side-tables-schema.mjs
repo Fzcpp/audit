@@ -3,7 +3,7 @@
  * describing every row shape (fields in binary order + child-array
  * bounds). Consumed by the validator and documentation/tests; the
  * runtime emitter never imports it (row shapes are built directly).
- * Split out of style-side-tables.mjs for the wx bundle budget (Phase B).
+ * Standalone declarative schema module kept out of the wx engine bundle.
  */
 
 /**

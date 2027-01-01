@@ -1,8 +1,9 @@
 /**
- * StyleRecord v2 typed side-table binary codec (ASV2). Split out of
- * style-side-tables.mjs so the runtime resolver/emitter never pulls
- * the encoder/decoder into the wx engine bundle; the historical entry
- * point (style-side-tables.mjs) re-exports everything here.
+ * StyleRecord v2 typed side-table binary codec (ASV2). Kept in its own
+ * module so the runtime resolver/emitter never pulls the encoder/decoder
+ * into the wx engine bundle; the runtime core lives in
+ * style-side-tables-core.mjs and strict validation plus addSideRow live
+ * in style-side-tables-validate.mjs.
  *
  * Binary format (little-endian, 4-byte aligned): word 0 magic ASV2,
  * word 1 version, word 2 table count, then per table a u32 row count
