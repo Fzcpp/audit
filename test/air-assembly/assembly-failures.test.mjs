@@ -78,7 +78,7 @@ test('option validation rejects bad html, cssTexts, viewport and composite shape
   expectAssemblyError(() => createAir1RuntimeAssembly({ ...base, composite: {} }), AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, /composite/);
 });
 
-test('missing or invalid shaper wasm fails closed before creating GL resources', () => {
+test('missing unified-core font binding or invalid shaper source fails closed before creating GL resources', () => {
   const platform = createFakePlatform({});
   const styleKernel = unifiedCoreBinding();
   const noCore = { ...NO_DEFAULT_UNIFIED_CORE, styleKernel };
@@ -86,15 +86,31 @@ test('missing or invalid shaper wasm fails closed before creating GL resources',
     () => createAir1RuntimeAssembly({ ...noCore, platform, html: '<div></div>', precompiledRules: EMPTY_RULES }),
     AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
   );
+  // Legacy standalone shaper wasm keys are ignored: they never supply a shaper source,
+  // so the same fail-closed SHAPER_REQUIRED path still fires.
   expectAssemblyError(
     () => createAir1RuntimeAssembly({ ...noCore, platform, html: '<div></div>', shaperWasmBytes: new Uint8Array(0), precompiledRules: EMPTY_RULES }),
     AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
   );
-  const err = expectAssemblyError(
+  expectAssemblyError(
     () => createAir1RuntimeAssembly({ ...noCore, platform, html: '<div></div>', shaperWasmBytes: new Uint8Array([1, 2, 3, 4]), precompiledRules: EMPTY_RULES }),
+    AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
+  );
+  // A unified-core font binding advertising the FONT namespace with missing fs_* exports
+  // fails closed with SHAPER_FAILED and preserves the original cause.
+  const badFontExports = { ...styleKernel.exports };
+  delete badFontExports.fs_parse_face;
+  const err = expectAssemblyError(
+    () => createAir1RuntimeAssembly({
+      ...noCore,
+      platform,
+      html: '<div></div>',
+      precompiledRules: EMPTY_RULES,
+      unifiedCore: { exports: badFontExports, memory: styleKernel.memory },
+    }),
     AIR_ASSEMBLY_ERROR.SHAPER_FAILED,
   );
-  assert.ok(err.cause instanceof Error, 'shaper error preserves original cause');
+  assert.ok(err.details && Array.isArray(err.details.missing) && err.details.missing.includes('fs_parse_face'), 'shaper error names the missing unified-core exports');
   assert.equal(platform.__state.published.length, 0);
 });
 

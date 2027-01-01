@@ -121,7 +121,8 @@ test('unifiedCore feeds layout, shaper and runtime render-plan core adapter from
     const assembly = createAssembly({ platform, unifiedCore: coreHandle });
     try {
       assert.equal(platform.__state.fetchCalls.length, 0, 'no standalone wasm fetch with unifiedCore');
-      assert.equal(assembly.renderPlanMode, 'kernel');
+      assert.equal('renderPlanMode' in assembly, false, 'legacy render-plan mode knob is not exposed');
+      assert.equal('styleKernelMode' in assembly, false, 'legacy style kernel mode knob is not exposed');
       const frame = assembly.renderFrame(16);
       assert.equal(frame.rendered, true, frame.error || 'frame rendered');
       const box = assembly.runtime.getLayoutBox(assembly.doc.getElementById('box'));
@@ -160,7 +161,7 @@ test('unifiedCore font binding attaches the handle memory when exports omit it',
   });
 });
 
-test('explicit shaperWasmBytes still wins over unifiedCore FONT capability', () => {
+test('legacy shaperWasmBytes is ignored: unifiedCore FONT capability still supplies the shaper and bad core exports fail closed', () => {
   withClearedDefaultLayout(() => {
     const fontWasm = new Uint8Array(
       fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
@@ -170,10 +171,19 @@ test('explicit shaperWasmBytes still wins over unifiedCore FONT capability', () 
     try {
       assert.equal(assembly.renderFrame(16).rendered, true);
       assert.ok(assembly.shaper instanceof AirFontShaper);
-      assert.notEqual(assembly.shaper.exports, coreExports, 'explicit shaper bytes win over core exports');
+      assert.equal(assembly.shaper.exports, coreExports, 'legacy shaper wasm key is ignored: unified core exports feed the shaper');
     } finally {
       closeHandle(assembly);
     }
+    // Strict fail-closed on the unified core itself: FONT capability advertised with
+    // fs_* exports stripped still fails closed with SHAPER_FAILED.
+    const badFontCore = buildCoreHandle({ includeFontExports: false });
+    assert.throws(
+      () => createAssembly({ shaperWasmBytes: fontWasm, unifiedCore: badFontCore.handle }),
+      (err) => err.name === 'AirAssemblyError'
+        && err.code === AIR_ASSEMBLY_ERROR.SHAPER_FAILED
+        && /missing font shaper exports/.test(err.message),
+    );
   });
 });
 
@@ -255,17 +265,35 @@ test('without the RENDER namespace capability no render-plan core adapter is wir
   });
 });
 
-test('renderPlanMode "js" and legacy wasm options are rejected fail-closed', () => {
-  assert.throws(
-    () => createAssembly({ unifiedCore: buildCoreHandle().handle, renderPlanMode: 'js' }),
-    (err) => err.name === 'AirAssemblyError' && err.code === AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-  );
-  for (const extra of [{ legacyWasm: true }, { layoutWasmUrl: 'https://games.test/layout.wasm' }]) {
-    assert.throws(
-      () => createAssembly({ unifiedCore: buildCoreHandle().handle, ...extra }),
-      (err) => err.name === 'AirAssemblyError' && err.code === AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-    );
+test('legacy mode and standalone wasm option keys are ignored while invalid unifiedCore fails closed', () => {
+  // Legacy option keys never select another mode or wasm source: the kernel path still runs.
+  const { handle: coreHandle } = buildCoreHandle();
+  for (const extra of [
+    { renderPlanMode: 'js' },
+    { styleKernelMode: 'js' },
+    { legacyWasm: true },
+    { layoutWasmUrl: 'https://games.test/layout.wasm' },
+    { shaperWasmBytes: new Uint8Array([1, 2, 3, 4]) },
+  ]) {
+    const assembly = createAssembly({ unifiedCore: coreHandle, ...extra });
+    try {
+      const frame = assembly.renderFrame(16);
+      assert.equal(frame.rendered, true, `${JSON.stringify(Object.keys(extra))}: kernel frame still renders: ${frame.error}`);
+      assert.ok(assembly.runtime.renderPlanCore, 'kernel render-plan core adapter still resolved from the unified core');
+      assert.equal(assembly.runtime.renderPlanCore.coreAbiVersion, 5, 'unified core ABI 5 adapter in use');
+      assert.equal(assembly.shaper.exports, coreHandle.exports, 'legacy shaper wasm key never replaces the unified core');
+    } finally {
+      closeHandle(assembly);
+    }
   }
+  // Strict fail-closed on invalid unifiedCore (ABI 4): the legacy keys never rescue it.
+  const abi4 = buildCoreHandle();
+  abi4.exports.air_core_abi_version = () => 4;
+  assert.throws(
+    () => createAssembly({ unifiedCore: abi4.handle, renderPlanMode: 'js', legacyWasm: true }),
+    (err) => err.name === 'AirAssemblyError' && err.code === AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID,
+    'non-ABI5 unifiedCore still fails closed with a typed binding error',
+  );
 });
 
 test('unifiedCore binding rejects retired ABI v4 render-plan core adapter creation', () => {
@@ -306,11 +334,23 @@ test('createAssemblyFontEngine wraps shaperExports via font core adapter with FA
     engWithTtf.dispose();
   }
 
-  // An explicitly empty shaperWasmBytes without FontAsset does not fall back to core exports.
+  // A legacy standalone shaper wasm key is ignored: with shaperExports present the
+  // unified core feeds the shaper; without any shaper source the engine fails closed.
+  const engWithLegacyKey = createAssemblyFontEngine({
+    shaperWasmBytes: new Uint8Array(0),
+    shaperExports: CORE_EXPORTS,
+    fontBytes: buildTestTtf(),
+    fontFamily: 'TestSans',
+  });
+  try {
+    assert.equal(engWithLegacyKey.shaper instanceof AirFontShaper, true, 'unified core exports still build the shaper');
+    assert.equal(engWithLegacyKey.shaper.exports, CORE_EXPORTS, 'legacy shaper wasm key is ignored');
+  } finally {
+    engWithLegacyKey.dispose();
+  }
   assert.throws(
     () => createAssemblyFontEngine({
       shaperWasmBytes: new Uint8Array(0),
-      shaperExports: CORE_EXPORTS,
       fontBytes: buildTestTtf(),
       fontFamily: 'TestSans',
     }),

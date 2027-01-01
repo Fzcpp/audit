@@ -110,15 +110,15 @@
  *     and `layoutOptions` throw `AirAssemblyError` (`LAYOUT_CORE_BINDING_CONFLICT` /
  *     `LAYOUT_CORE_BINDING_INVALID`). Injected bindings and explicit wasm sources skip the
  *     standalone auto-loader. The layout engine runs on the unified core only: the
- *     standalone `audit_layout_kernel.wasm` fetch path is removed and both the legacy
- *     `legacyWasm` opt-in and `layoutWasmUrl` are rejected fail-closed
- *     (`AirAssemblyError(INVALID_OPTIONS)`); no standalone layout dist is ever fetched.
+ *     standalone `audit_layout_kernel.wasm` fetch path is removed: the engine is
+ *     kernel-only with no JS engine fallback path, so the unified persistent core
+ *     is the only layout wasm source and no standalone layout dist is ever fetched.
  *     With no layout source at all, `ready` resolves
  *     `{ ok: false, layoutWasm: { ok: false, error } }` with
  *     `AirAssemblyError(LAYOUT_WASM_FAILED)`.
  *   - M132 unified-core end-to-end: a binding whose capability mask advertises the FONT
  *     namespace (`1 << 4`) supplies the font shaper (`createFontShaper({ exports })` over
- *     the same shared exports/memory) when `shaper` / `shaperWasmBytes` are absent — explicit
+ *     the same shared exports/memory) when no explicit `shaper` is supplied — explicit
  *     shaper inputs still win and FontAsset mode stays unchanged. A binding advertising the
  *     RENDER namespace (`1 << 3`) is forwarded to runtime deps (`deps.unifiedCore`) in kernel
  *     mode (the runtime resolves the core adapter from it directly); pre-resolved
@@ -133,19 +133,15 @@
  *     falling back to the JS clip oracle. `handle.clipPathKernel` exposes the installed
  *     adapter, and `dispose()`/rollback restores the previous module adapter (LIFO guard).
  *
- * Render-plan mode (M266/M387, M259 runtime deps forwarding):
- *   - `options.renderPlanMode: 'kernel'` (default since M387) selects the M259 production staging
- *     adapter (`src/air-runtime/render-plan-core.mjs`) in the runtime; the core
- *     adapter is resolved from `options.renderPlanCore` / `options.renderPlanKernel`
- *     (core adapter or raw binding) or, when neither is supplied, from a
- *     RENDER-capable unified-core binding forwarded as `deps.unifiedCore` (runtime
- *     constructs the adapter itself in kernel mode). Missing/unsupported cores fail
- *     closed at frame time (`KERNEL_UNAVAILABLE` / typed adapter error); there is no
- *     silent JS fallback. The normalized mode is always forwarded to runtime deps,
- *     including when the option was omitted.
- *   - `options.renderPlanMode` accepts `'kernel'` or undefined/null only; `'js'`
- *     is retired and fails closed at construction with
- *     `AirAssemblyError(INVALID_OPTIONS)`.
+ * Render-plan path (M266/M387, M259 runtime deps forwarding):
+ *   - The render-plan frame path is kernel-only with no JS engine fallback path: the M259
+ *     production staging adapter (`src/air-runtime/render-plan-core.mjs`) always runs in the
+ *     runtime; the core adapter is resolved from `options.renderPlanCore` /
+ *     `options.renderPlanKernel` (core adapter or raw binding) or, when neither is supplied,
+ *     from a RENDER-capable unified-core binding forwarded as `deps.unifiedCore` (runtime
+ *     constructs the adapter itself). Missing/unsupported cores fail closed at frame time
+ *     (`KERNEL_UNAVAILABLE` / typed adapter error). Extra option properties on the JS options
+ *     object are ignored.
  *
  * Pseudo-elements (M573):
  *   - when the resolver supports `resolvePseudo` + `getPseudoContent` and captured pseudo rules
@@ -211,12 +207,9 @@
  *     incrementally on the same resolver; static `@keyframes` come from the
  *     host's sidecar (`options.keyframesOf` / `options.getKeyframes`).
  *
- * Style kernel mode (M260; default 'kernel' since M453, ADR-030/ADR-032 S3b;
- * M508 retired the explicit 'js' oracle — kernel is the only accepted mode):
- *   - `options.styleKernelMode` accepts `'kernel'` or undefined/null (default
- *     `'kernel'`). `'js'` (or any other non-null value) is retired and fails
- *     closed with `AirAssemblyError(INVALID_OPTIONS)`: the unified style kernel
- *     is the only production style resolver. The mode constructs the M250
+ * Style kernel (M260; kernel-only, ADR-030/ADR-032 S3b):
+ *   - The engine is kernel-only with no JS engine fallback path: the unified style kernel
+ *     is the only production style resolver. The assembly constructs the M250
  *     style-kernel resolver facade (`src/air-style/kernel-resolver.mjs`) from
  *     APR1 v1 `precompiledRules` bytes (the facade merges `BASE_HIDE_RULES`
  *     into the rule table itself) plus a unified core advertising the STYLE
@@ -274,8 +267,7 @@
  *     `StyleKernelResolverError` as `cause` / `details.kernelCode`) and typed
  *     kernel row errors during `resolveTree` (default; opt in to
  *     `styleKernel: { allowNodeErrors: true }` for diagnostics).
- *     `handle.styleKernelMode` and `handle.styleKernelFacade` expose the
- *     active mode (always `'kernel'`, M508) and facade; `dispose()` releases
+ *     `handle.styleKernelFacade` exposes the active kernel facade; `dispose()` releases
  *     the kernel session.
  *
  * Viewport / frame loop:
@@ -320,8 +312,7 @@
  *     construction failure fails closed with `AirAssemblyError(COMPOSITE_FAILED)`.
  *
  * Returned handle:
- *   { doc, root, runtime, styleResolver, styleKernelMode, styleKernelFacade,
- *     renderPlanMode, layoutEngine,
+ *   { doc, root, runtime, styleResolver, styleKernelFacade, layoutEngine,
  *     fontEngine, shaper, atlas, renderer, textureManager, composite, transitionRegistry,
  *     animation, platform, env, baseUrl, resourceMap, viewport, init, ready, fontReady,
  *     loadFonts, fontState, fontError, imageState, imageError, renderFrame(timestamp?),
@@ -401,55 +392,17 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-// M260/M453/M508: style kernel mode. Kernel is the only production style
-// resolver (ADR-030/ADR-032): default 'kernel' routes style resolution through
-// the M250 style kernel resolver facade (`src/air-style/kernel-resolver.mjs`)
-// backed by a unified core advertising the STYLE namespace, or an explicit
-// `options.styleKernel` binding. The legacy explicit `'js'` oracle path is
-// retired and fails closed with AirAssemblyError(INVALID_OPTIONS). No JS
-// cascade fallback is provided: a missing binding, missing STYLE capability,
+// M260/M453/M508: the style resolver is kernel-only with no JS engine fallback
+// path (ADR-030/ADR-032). Style resolution always routes through the M250 style
+// kernel resolver facade (`src/air-style/kernel-resolver.mjs`) backed by a
+// unified core advertising the STYLE namespace, or an explicit
+// `options.styleKernel` binding. A missing binding, missing STYLE capability,
 // malformed rules or a facade construction failure fail closed with
-// AirAssemblyError.
-export const STYLE_KERNEL_MODE_KERNEL = 'kernel';
+// AirAssemblyError; extra option properties are ignored.
 const STYLE_CORE_CAP_STYLE = 1 << 2;
 
-function normalizeStyleKernelModeOption(value) {
-  if (value === undefined || value === null) return STYLE_KERNEL_MODE_KERNEL;
-  if (value === STYLE_KERNEL_MODE_KERNEL) return STYLE_KERNEL_MODE_KERNEL;
-  throw airAssemblyError(
-    AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-    `createAir1RuntimeAssembly: options.styleKernelMode must be 'kernel' (or omitted); styleKernelMode 'js' is retired and the unified style kernel is the only production style resolver, got ${describeRenderPlanOptionValue(value)}`,
-  );
-}
-
-// M266/M387/M482: render-plan mode forwarding (M259 runtime deps). Kernel is
-// the only render-plan mode: undefined/null resolve to 'kernel', and 'js' (the
-// retired pure-JS buildRenderPlan planner) fails closed with INVALID_OPTIONS.
-export const RENDER_PLAN_MODE_KERNEL = 'kernel';
-
-function describeRenderPlanOptionValue(value) {
-  try {
-    const json = JSON.stringify(value);
-    return json === undefined ? String(value) : json;
-  } catch (_stringifyError) {
-    return String(value);
-  }
-}
-
-function normalizeRenderPlanModeOption(value) {
-  if (value === undefined || value === null) return RENDER_PLAN_MODE_KERNEL;
-  if (value === RENDER_PLAN_MODE_KERNEL) return RENDER_PLAN_MODE_KERNEL;
-  if (value === 'js') {
-    throw airAssemblyError(
-      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-      `createAir1RuntimeAssembly: options.renderPlanMode 'js' is retired and the kernel render-plan adapter is the only production render-plan mode (expected 'kernel' or omitted), got ${describeRenderPlanOptionValue(value)}`,
-    );
-  }
-  throw airAssemblyError(
-    AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-    `createAir1RuntimeAssembly: options.renderPlanMode must be 'kernel' (or omitted); got ${describeRenderPlanOptionValue(value)}`,
-  );
-}
+// M266/M387/M482: the render-plan frame path is kernel-only with no JS engine
+// fallback path (M259 runtime deps). Extra option properties are ignored.
 
 function normalizeStyleKernelOptions(value) {
   if (value === undefined || value === null) return null;
@@ -570,7 +523,7 @@ function resolveStyleKernelBindingOptions(styleKernelOptions, layoutCoreResoluti
   if (typeof binding.capabilities === 'number' && (binding.capabilities & STYLE_CORE_CAP_STYLE) === 0) {
     throw airAssemblyError(
       AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-      'createAir1RuntimeAssembly: options.styleKernelMode: \'kernel\' requires the unified core STYLE capability bit; the injected core does not advertise it and no JS fallback is provided',
+      'createAir1RuntimeAssembly: the unified core STYLE capability bit is required for the style kernel; the injected core does not advertise it and no JS fallback is provided',
       { capabilities: binding.capabilities },
     );
   }
@@ -2288,23 +2241,23 @@ function withSeededKernelSideTablePools(resolver) {
  *   resolve incrementally on the kernel facade. Static `@keyframes` and `@import` are not
  *   representable in APR1 (see the offline baker's diagnostics); `cssStats.precompiled`
  *   marks the path and `precompiledDiagnosticsCount` mirrors the table's diagnostics.
- * @param {'kernel'} [options.styleKernelMode='kernel'] M260 style kernel mode.
- *   Kernel is the only accepted mode (default `'kernel'` since M453; M508
- *   retired the explicit `'js'` oracle: `'js'` or any other non-null value
- *   fails closed with `AirAssemblyError(INVALID_OPTIONS)`). Constructs the
- *   M250 style-kernel
- *   resolver facade from APR1 v1 `precompiledRules` bytes (BASE_HIDE_RULES merged
- *   at the rule-record level by the facade) plus a
- *   unified core advertising the STYLE namespace (or an explicit `options.styleKernel`
- *   binding) and routes `resolveTree` / `resolveDirty` / `resolveNode` /
+ * @param {object} [options.styleKernel] explicit style kernel binding/options
+ *   forwarded to `createStyleKernelResolver` (`core`/`exports`/`memory`/
+ *   `wasmBytes`/`wasmModule`/`bridge`/`adapter`, `includeBaseHideRules`,
+ *   `allowNodeErrors`, ...). When it carries no kernel source, the validated
+ *   unified-core binding (`unifiedCore`/`layoutCore`/`core`) is used when it
+ *   advertises the STYLE capability bit. The style resolver is kernel-only with
+ *   no JS engine fallback path: `resolveTree` / `resolveDirty` / `resolveNode` /
  *   `resolvePseudo` / `getStyleRecordV2` / `getStyleRecordV2SideTables` / the
  *   computedBox-facing getters (`getRootFontSize`, `getTextOverflow`,
  *   `getVerticalAlign`, `getFlexBasis`, `getTableStyle`) / `expandDirty` /
- *   `invalidate*` through the facade. Content and counter lookups resolve the
- *   kernel SCT1 content rows (`air_style_content_*` content-info slice); M540
- *   removed the assembly's lazy JS `contentDelegate` resolver. Kernel facade
- *   gaps (v1 80-word `styles`, BoxExtras
- *   `getBoxExtras`/`getComputedBox`, `getMarginAuto`, `getGridStyle`,
+ *   `invalidate*` all route through the M250 style-kernel resolver facade
+ *   constructed from APR1 v1 `precompiledRules` bytes (BASE_HIDE_RULES merged at
+ *   the rule-record level by the facade) plus a unified core advertising the
+ *   STYLE namespace. Content and counter lookups resolve the kernel SCT1 content
+ *   rows (`air_style_content_*` content-info slice); M540 removed the assembly's
+ *   lazy JS `contentDelegate` resolver. Kernel facade gaps (v1 80-word `styles`,
+ *   BoxExtras `getBoxExtras`/`getComputedBox`, `getMarginAuto`, `getGridStyle`,
  *   `getBackgroundLayers`, `getStyleShadows`, `getAnimationStyle`, `getTableSpan`,
  *   `getTextStyle`, `getFlexStyle`, `getAlignSelf`, `getAlignContent`,
  *   `getFlexOrder`, `getAspectRatio`, `getCalcLengths`, `getMathLengthDecomps`,
@@ -2312,26 +2265,11 @@ function withSeededKernelSideTablePools(resolver) {
  *   resolver view, so assembly/runtime providers gated on those members are not
  *   installed (never silently routed to the JS cascade). A missing kernel binding,
  *   missing STYLE capability, non-APR1-bytes `precompiledRules` or a facade
- *   construction failure fails closed with `AirAssemblyError`; kernel mode never
- *   falls back to the JS resolver.
- * @param {object} [options.styleKernel] explicit style kernel binding/options
- *   forwarded to `createStyleKernelResolver` (`core`/`exports`/`memory`/
- *   `wasmBytes`/`wasmModule`/`bridge`/`adapter`, `includeBaseHideRules`,
- *   `allowNodeErrors`, ...). When it carries no kernel source, the validated
- *   unified-core binding (`unifiedCore`/`layoutCore`/`core`) is used when it
- *   advertises the STYLE capability bit.
- * @param {'kernel'} [options.renderPlanMode='kernel'] M266/M387 render-plan mode forwarded
- *   to runtime `deps.renderPlanMode` (M259). `'kernel'` (default since M387; kernel-only
- *   since M482) selects the production staging adapter
- *   (`src/air-runtime/render-plan-core.mjs`), resolving its core adapter from
- *   `options.renderPlanCore` / `options.renderPlanKernel` or a RENDER-capable
- *   unified-core binding. `'js'` and all other non-kernel values fail closed with
- *   `AirAssemblyError(INVALID_OPTIONS)`.
+ *   construction failure fails closed with `AirAssemblyError`.
  * @param {string} [options.baseUrl]
  * @param {{width:number,height:number,dpr?:number}|Function} [options.viewport]
  * @param {object} options.platform AirHostPlatform implementation
- * @param {Uint8Array|ArrayBuffer} [options.shaperWasmBytes] audit_font_shaper.wasm bytes
- * @param {object} [options.shaper] prebuilt font shaper instead of wasm bytes
+ * @param {object} [options.shaper] prebuilt font shaper instead of unified-core exports
  * @param {Uint8Array|ArrayBuffer} [options.fontBytes] optional face bytes opened in the shaper and
  *   registered through `platform.loadFont(family, bytes)` (await `handle.ready`)
  * @param {Array<object>} [options.fontFaces] multi-face descriptors `{ family, bytes, weight?, style?, faceIndex? }`
@@ -2450,9 +2388,6 @@ export function createAir1RuntimeAssembly(options = {}) {
       { reason: 'STRICT_FONT_ASSET_UNSUPPORTED' },
     );
   }
-  const renderPlanMode = normalizeRenderPlanModeOption(options.renderPlanMode);
-  const styleKernelMode = normalizeStyleKernelModeOption(options.styleKernelMode);
-
   const providedDoc = options.doc !== undefined && options.doc !== null ? options.doc : null;
   if (providedDoc !== null
     && (typeof providedDoc !== 'object' || !providedDoc.documentElement || typeof providedDoc.documentElement !== 'object')) {
@@ -2490,22 +2425,10 @@ export function createAir1RuntimeAssembly(options = {}) {
   const compositeOptions = normalizeCompositeOptions(options.compositeOptions);
   const baseUrl = typeof options.baseUrl === 'string' ? options.baseUrl : null;
   // S5-7d final form: the layout engine runs on the unified persistent core
-  // only. The legacy `legacyWasm` opt-in and the standalone layout wasm URL
-  // (`layoutWasmUrl`, top-level or inside layoutOptions) are rejected
-  // fail-closed; the standalone `audit_layout_kernel.wasm` fetch path is gone.
+  // only (kernel-only with no JS engine fallback path); the standalone
+  // `audit_layout_kernel.wasm` fetch path is gone and the unified core is the
+  // only layout wasm source.
   const layoutOptionsInput = isPlainObject(options.layoutOptions) ? options.layoutOptions : null;
-  for (const [label, raw] of [
-    ['options.legacyWasm', options.legacyWasm],
-    ['options.layoutOptions.legacyWasm', layoutOptionsInput ? layoutOptionsInput.legacyWasm : undefined],
-    ['options.layoutWasmUrl', options.layoutWasmUrl],
-    ['options.layoutOptions.layoutWasmUrl', layoutOptionsInput ? layoutOptionsInput.layoutWasmUrl : undefined],
-  ]) {
-    if (raw === undefined || raw === null) continue;
-    throw airAssemblyError(
-      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-      `createAir1RuntimeAssembly: ${label} is retired; the unified persistent core audit_core.wasm is the only layout wasm source (pass a unified-core binding via unifiedCore/layoutCore/layoutExports)`,
-    );
-  }
   const imageSpecs = normalizeImageDescriptors(options.images);
   // M821: inline-svg wiring. Default-on for assembly-only hosts; `options.svg: false`
   // or an explicit caller bridge (unless `options.svgResources: true`) keeps the
@@ -3005,21 +2928,20 @@ export function createAir1RuntimeAssembly(options = {}) {
       ? Number(options.resolverOptions.defaultFontSize)
       : 16;
     let hookResolver = null;
-    // M508: kernel is the only production style resolver; the legacy explicit
-    // 'js' StyleResolver branch is retired (normalizeStyleKernelModeOption
-    // rejects it fail-closed).
+    // M508: the style resolver is kernel-only with no JS engine fallback path
+    // (the legacy JS StyleResolver branch is gone).
     const kernelRulesBytes = normalizeStyleKernelRulesBytes(options.precompiledRules);
     if (kernelRulesBytes === null) {
       throw airAssemblyError(
         AIR_ASSEMBLY_ERROR.CSS_TEXT_INVALID,
-        "createAir1RuntimeAssembly: options.styleKernelMode: 'kernel' requires options.precompiledRules as APR1 v1 bytes (decoded rule tables have no runtime encoder; pass the baked rules.apr1 bytes)",
+        'createAir1RuntimeAssembly: the style kernel requires options.precompiledRules as APR1 v1 bytes (decoded rule tables have no runtime encoder; pass the baked rules.apr1 bytes)',
       );
     }
     const kernelBindingOptions = resolveStyleKernelBindingOptions(styleKernelOptions, layoutCoreResolution);
     if (kernelBindingOptions === null) {
       throw airAssemblyError(
         AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-        "createAir1RuntimeAssembly: options.styleKernelMode: 'kernel' requires a style kernel binding: a unified core advertising the STYLE capability (unifiedCore/layoutCore/core) or options.styleKernel (core/exports/memory/wasmBytes/wasmModule/bridge/adapter); no JS fallback is provided",
+        'createAir1RuntimeAssembly: the style kernel requires a style kernel binding: a unified core advertising the STYLE capability (unifiedCore/layoutCore/core) or options.styleKernel (core/exports/memory/wasmBytes/wasmModule/bridge/adapter); no JS fallback is provided',
       );
     }
     // M540: the JS StyleResolver content delegate is retired. The unified core
@@ -3162,10 +3084,10 @@ export function createAir1RuntimeAssembly(options = {}) {
       layoutEngine.layoutPseudos = wrappedLayoutPseudos;
     }
 
-    // M132: when no explicit shaper/shaperWasmBytes is supplied, a unified-core
-    // binding advertising the FONT namespace feeds createFontShaper({ exports })
-    // in the font engine (same shared-core exports + memory). Explicit shaper
-    // inputs always win (handled inside createAssemblyFontEngine).
+    // M132: a unified-core binding advertising the FONT namespace feeds
+    // createFontShaper({ exports }) in the font engine (same shared-core
+    // exports + memory). Explicit shaper inputs always win (handled inside
+    // createAssemblyFontEngine).
     const layoutCoreCapabilities = layoutCoreBinding && typeof layoutCoreBinding.capabilities === 'number'
       ? layoutCoreBinding.capabilities
       : null;
@@ -3203,7 +3125,6 @@ export function createAir1RuntimeAssembly(options = {}) {
       ? bindLayoutExportsMemory(layoutCoreBinding.exports, layoutCoreBinding.memory)
       : null;
     fontEngine = createAssemblyFontEngine({
-      shaperWasmBytes: options.shaperWasmBytes,
       shaper: options.shaper,
       shaperExports: fontCoreExports,
       fontBytes: options.fontBytes,
@@ -3635,23 +3556,17 @@ export function createAir1RuntimeAssembly(options = {}) {
     // Pre-resolved `renderPlanCore` / `renderPlanKernel` pass through directly.
     if (options.renderPlanKernel !== undefined) deps.renderPlanKernel = options.renderPlanKernel;
     if (options.renderPlanCore !== undefined) deps.renderPlanCore = options.renderPlanCore;
-    // M266/M387: forward the M259 render-plan mode. The normalized default
-    // (kernel) is always forwarded so the runtime receives the default kernel
-    // mode and the RENDER-capable unifiedCore forwarding below activates when
-    // the option was omitted.
-    deps.renderPlanMode = renderPlanMode;
     // A host-supplied pre-resolved core is itself a runtime kernel source (null
     // is treated as absent, matching runtime's dep read); it wins over forwarding
     // the raw unifiedCore binding, which would otherwise combine two sources and
     // fail runtime deps validation.
     const hasPreResolvedRenderPlanCore = (options.renderPlanCore !== undefined && options.renderPlanCore !== null)
       || (options.renderPlanKernel !== undefined && options.renderPlanKernel !== null);
-    // M259/M266: in kernel mode the runtime resolves the core adapter from
+    // M259/M266: the runtime resolves the core adapter from
     // deps.renderPlanCore / renderPlanKernel / unifiedCore directly, so a
     // RENDER-capable unifiedCore forwards whenever no pre-resolved core source
-    // is supplied.
-    const forwardUnifiedCoreAsRenderPlanSource = renderPlanMode === RENDER_PLAN_MODE_KERNEL
-      && !hasPreResolvedRenderPlanCore;
+    // is supplied (kernel-only path, no JS engine fallback path).
+    const forwardUnifiedCoreAsRenderPlanSource = !hasPreResolvedRenderPlanCore;
     if (layoutCoreBinding !== null
       && layoutCoreCapabilities !== null
       && (layoutCoreCapabilities & LAYOUT_CORE_CAP_RENDER) !== 0
@@ -4399,13 +4314,9 @@ export function createAir1RuntimeAssembly(options = {}) {
       root,
       runtime,
       styleResolver,
-      styleKernelMode,
       styleKernelFacade: kernelStyleFacade,
       get clipPathKernel() {
         return installedClipPathKernel;
-      },
-      get renderPlanMode() {
-        return runtime.renderPlanMode;
       },
       layoutEngine,
       fontEngine,

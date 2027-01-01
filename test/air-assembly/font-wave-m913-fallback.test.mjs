@@ -89,7 +89,7 @@ test('M913 assembly real fonts (skipped without Windows fonts): multi-face fontI
   const seg = new Uint8Array(readFileSync(SEG_PATH));
   const msyh = new Uint8Array(readFileSync(MSYH_PATH));
   const engine = createAssemblyFontEngine({
-    shaperWasmBytes: wasmBytes,
+    shaperExports: new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {}).exports,
     fontFaces: [
       { family: 'Segoe UI', bytes: seg, weight: 400, style: 'normal', faceIndex: 0 },
       { family: 'Microsoft YaHei', bytes: msyh, weight: 400, style: 'normal', faceIndex: 0 },

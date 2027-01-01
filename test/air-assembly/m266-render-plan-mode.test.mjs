@@ -1,20 +1,20 @@
-// M266/M387/M482/M562: render-plan mode plumbing through the runtime assembly
-// (`options.renderPlanMode` -> runtime deps) under the kernel-only contract.
+// M266/M387/M482/M562: render-plan path through the runtime assembly
+// (`options.renderPlanCore` / RENDER-capable unifiedCore -> runtime deps) under
+// the kernel-only contract (no JS engine fallback path).
 //
-// Covers: default kernel mode (unset/null resolves to 'kernel' and forwards to
-// runtime deps), explicit 'js' rejected with AirAssemblyError(INVALID_OPTIONS),
-// option validation fail-closed INVALID_OPTIONS, kernel mode on a dist
-// unified-core binding and via an explicit renderPlanCore binding with frame
-// parity, fail-closed without a RENDER-capable core at frame time, and M413
-// fail-closed semantics: the removed `renderPlanFallback` escape hatch is no
-// longer exposed and cannot rescue a typed kernel error.
+// Covers: the kernel render-plan core adapter always runs (legacy mode option
+// keys on the JS options object are ignored and never switch the path),
+// kernel mode on a dist unified-core binding and via an explicit renderPlanCore
+// binding with frame parity, fail-closed without a RENDER-capable core at frame
+// time, invalid unifiedCore bindings fail closed at construction, and M413
+// fail-closed semantics: the removed `renderPlanFallback` escape hatch is not
+// exposed and cannot rescue a typed kernel error.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 import {
-  RENDER_PLAN_MODE_KERNEL,
   createAir1RuntimeAssembly,
 } from '../../src/air-assembly/assembly.mjs';
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
@@ -122,55 +122,74 @@ function expectInvalidOptions(fn, messagePattern) {
   return caught;
 }
 
-test('M387/M562 default: unset/null renderPlanMode resolves to kernel; explicit js fails closed typed', () => {
-  expectInvalidOptions(
-    () => buildAssembly({ extra: { renderPlanMode: 'js' } }),
-    /renderPlanMode.*'js'.*retired|renderPlanMode 'js'/,
-  );
-
-  const unset = buildAssembly();
-  const nullDefaults = buildAssembly({ extra: { renderPlanMode: null } });
-  const explicitKernel = buildAssembly({ extra: { renderPlanMode: 'kernel' } });
+test('M387/M562 legacy renderPlanMode keys are ignored; the pure kernel render-plan path always runs', async () => {
+  const handles = [
+    ['unset', buildAssembly()],
+    ['null', buildAssembly({ extra: { renderPlanMode: null } })],
+    ['kernel', buildAssembly({ extra: { renderPlanMode: 'kernel' } })],
+    ['legacy js', buildAssembly({ extra: { renderPlanMode: 'js' } })],
+    ['legacy bogus', buildAssembly({ extra: { renderPlanMode: 'bogus' } })],
+  ];
   try {
-    assert.equal(RENDER_PLAN_MODE_KERNEL, 'kernel');
-    for (const [label, handle] of [['unset', unset], ['null defaults', nullDefaults], ['explicit kernel', explicitKernel]]) {
-      assert.equal(handle.renderPlanMode, 'kernel', `${label}: handle.renderPlanMode`);
-      assert.equal(handle.runtime.renderPlanMode, 'kernel', `${label}: runtime.renderPlanMode`);
+    for (const [label, handle] of handles) {
+      assert.equal('renderPlanMode' in handle, false, `${label}: handle exposes no legacy render-plan mode knob`);
+      assert.equal('styleKernelMode' in handle, false, `${label}: handle exposes no legacy style kernel mode knob`);
       assert.equal('renderPlanFallback' in handle, false, `${label}: handle exposes no renderPlanFallback`);
-      assert.equal('renderPlanFallback' in handle.runtime, false, `${label}: runtime exposes no renderPlanFallback`);
-      assert.equal(handle.styleKernelMode, 'kernel', `${label}: style kernel mode`);
+      assert.ok(handle.runtime.renderPlanCore, `${label}: kernel render-plan core adapter resolved`);
+      assert.equal(handle.runtime.renderPlanCore.coreAbiVersion, 5, `${label}: adapter reports ABI 5`);
+      await handle.ready;
+      const frame = handle.renderFrame(16);
+      assert.equal(frame.rendered, true, `${label}: kernel frame renders: ${frame.error}`);
+      const stats = handle.getStats();
+      assert.equal(stats.kernelPlanBuilds, 1, `${label}: frame built through the kernel adapter`);
+      assert.equal(stats.kernelFallbacks, 0, `${label}: no JS fallback`);
+      assert.equal(stats.planBuilds, 1, `${label}: plan build counted once`);
+      assert.equal('fallback' in stats.renderPlan, false, `${label}: renderPlan aggregate has no fallback field`);
     }
   } finally {
-    disposeQuietly(unset);
-    disposeQuietly(nullDefaults);
-    disposeQuietly(explicitKernel);
+    for (const [, handle] of handles) disposeQuietly(handle);
   }
 });
 
-test('M266 validation: invalid renderPlanMode (including js) fails closed INVALID_OPTIONS', () => {
+test('M266 validation: invalid unifiedCore still fails closed while legacy renderPlanMode keys are ignored', () => {
   const platform = createFakePlatform({ gl: createMockGL2({}), viewport: VIEWPORT });
-  for (const value of ['js', 'wasm', 'JS', '', 1, 0, true, false, {}, []]) {
-    expectInvalidOptions(
-      () => createAir1RuntimeAssembly({ platform, renderPlanMode: value }),
-      /renderPlanMode/,
-    );
-  }
   const baked = bakeCssTextsToPrecompiledTable(BOX_RULES);
-  expectInvalidOptions(
-    () => createAir1RuntimeAssembly({
-      platform,
-      html: BOX_HTML,
-      precompiledRules: baked.bytes,
-      unifiedCore: freshCoreBinding(),
-      fontAsset: testFontAsset(),
-      viewport: VIEWPORT,
-      renderPlanMode: 'bogus',
-    }),
-    /renderPlanMode/,
+  const base = {
+    platform,
+    html: BOX_HTML,
+    precompiledRules: baked.bytes,
+    fontAsset: testFontAsset(),
+    viewport: VIEWPORT,
+  };
+  // Legacy mode option values never reject a valid kernel-only assembly.
+  for (const value of ['js', 'wasm', 'JS', '', 1, 0, true, false, {}, []]) {
+    const handle = createAir1RuntimeAssembly({ ...base, unifiedCore: freshCoreBinding(), renderPlanMode: value });
+    try {
+      assert.ok(handle.runtime.renderPlanCore, `legacy renderPlanMode ${JSON.stringify(value)} ignored, kernel adapter resolved`);
+      assert.equal(handle.renderFrame(16).rendered, true, `legacy renderPlanMode ${JSON.stringify(value)} still renders through the kernel`);
+    } finally {
+      disposeQuietly(handle);
+    }
+  }
+  // Strict fail-closed on the unifiedCore binding itself: malformed bindings and
+  // ABI-mismatched cores still reject at construction.
+  assert.throws(
+    () => createAir1RuntimeAssembly({ ...base, unifiedCore: 42, renderPlanMode: 'js' }),
+    (err) => err.name === 'AirAssemblyError'
+      && err.code === AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID
+      && /not a layout wasm exports table/.test(err.message),
+    'malformed unifiedCore still fails closed',
+  );
+  const abi4Core = freshCoreBinding();
+  abi4Core.exports = { ...abi4Core.exports, air_core_abi_version: () => 4 };
+  assert.throws(
+    () => createAir1RuntimeAssembly({ ...base, unifiedCore: abi4Core }),
+    (err) => err.name === 'AirAssemblyError' && err.code === AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID,
+    'non-ABI5 unifiedCore still fails closed',
   );
   const handle = buildAssembly({ extra: { renderPlanMode: null } });
   try {
-    assert.equal(handle.renderPlanMode, 'kernel');
+    assert.ok(handle.runtime.renderPlanCore, 'null legacy mode key keeps the kernel adapter');
     assert.equal('renderPlanFallback' in handle, false, 'removed renderPlanFallback option is not exposed');
   } finally {
     disposeQuietly(handle);
@@ -184,13 +203,11 @@ test('M266/M482 kernel mode: dist unifiedCore forwards to runtime kernel adapter
   });
   try {
     await Promise.all([defaultHandle.ready, kernelHandle.ready]);
-    assert.equal(defaultHandle.renderPlanMode, 'kernel');
-    assert.equal(defaultHandle.runtime.renderPlanMode, 'kernel');
+    assert.equal('renderPlanMode' in defaultHandle, false, 'no legacy mode knob on the handle');
     assert.equal('renderPlanFallback' in defaultHandle, false);
     assert.ok(defaultHandle.runtime.renderPlanCore, 'default kernel mode resolved a render-plan core adapter');
     assert.equal(defaultHandle.runtime.renderPlanCore.coreAbiVersion, 5, 'dist core adapter reports ABI 5');
-    assert.equal(kernelHandle.renderPlanMode, 'kernel');
-    assert.equal(kernelHandle.runtime.renderPlanMode, 'kernel');
+    assert.equal('renderPlanMode' in kernelHandle, false, 'legacy renderPlanMode key never reaches the handle');
     assert.equal('renderPlanFallback' in kernelHandle, false);
     assert.ok(kernelHandle.runtime.renderPlanCore, 'kernel mode resolved a render-plan core adapter');
     assert.equal(kernelHandle.runtime.renderPlanCore, kernelHandle.runtime.renderPlanKernel, 'adapter exposed through both accessors');
@@ -228,13 +245,12 @@ test('M266 kernel mode: explicit renderPlanCore binding renders and a missing re
   });
   try {
     await Promise.all([kernelHandle.ready, noRenderCoreHandle.ready]);
-    assert.equal(kernelHandle.renderPlanMode, 'kernel');
+    assert.ok(kernelHandle.runtime.renderPlanCore, 'explicit renderPlanCore binding resolved');
     const frame = kernelHandle.renderFrame(16);
     assert.equal(frame.rendered, true, `explicit renderPlanCore frame rendered: ${frame.error}`);
     assert.equal(frame.instanceCount, 1);
     assert.equal(kernelHandle.getStats().kernelPlanBuilds, 1);
 
-    assert.equal(noRenderCoreHandle.renderPlanMode, 'kernel');
     assert.equal(noRenderCoreHandle.runtime.renderPlanCore, null, 'no render-plan core resolved from non-RENDER binding');
     const failed = noRenderCoreHandle.renderFrame(16);
     assert.equal(failed.rendered, false, 'kernel mode without a render-plan core fails closed');
@@ -278,8 +294,7 @@ test('M413 renderPlanFallback removal: unsupported kernel feature fails closed a
     await Promise.all([kernelHandle.ready, staleFallbackHandle.ready]);
     for (const [label, handle] of [['kernel', kernelHandle], ['stale fallback option', staleFallbackHandle]]) {
       assert.equal('renderPlanFallback' in handle, false, `${label}: handle exposes no renderPlanFallback`);
-      assert.equal('renderPlanFallback' in handle.runtime, false, `${label}: runtime exposes no renderPlanFallback`);
-      assert.equal(handle.renderPlanMode, 'kernel');
+      assert.equal('renderPlanMode' in handle, false, `${label}: handle exposes no legacy render-plan mode knob`);
       const frame = handle.renderFrame(16);
       assert.equal(frame.rendered, false, `${label}: unsupported feature fails closed`);
       assert.equal(frame.code, RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE);

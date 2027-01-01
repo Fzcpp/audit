@@ -2,10 +2,10 @@
 // the Rust style kernel + value-core kernel.
 //
 // Architecture under test (kernel-only assembly, ADR-030 / ADR-032 / ADR-033):
-// - `STYLE_KERNEL_MODE_JS` and `RENDER_PLAN_MODE_JS` are gone from assembly.mjs;
-//   every other prior named export remains; explicit `styleKernelMode: 'js'` and
-//   `renderPlanMode: 'js'` fail closed with `AirAssemblyError(INVALID_OPTIONS)`,
-//   while omitted/null resolve to `'kernel'`.
+// - The retired mode constants (both JS and kernel spellings) are gone from
+//   assembly.mjs; the engine is kernel-only with no JS engine fallback path, so
+//   legacy mode option keys on the JS options object are ignored and the pure
+//   kernel path still executes.
 // - Element and pseudo `filter` / `backdrop-filter` chains are cascaded and parsed
 //   by the Rust style kernel into StyleRecord v2 ref words 112 (`filters`) and 113
 //   (`backdropFilters`) plus v2 side tables. render-plan-core consumes those v2
@@ -82,9 +82,7 @@ const WORD_BACKDROP_FILTERS = SIDE_TABLE_REF_WORD.backdropFilters;
 
 const PRIOR_EXPORT_NAMES = [
   'AIR1_ASSEMBLY_VERSION',
-  'RENDER_PLAN_MODE_JS',
   'RENDER_PLAN_MODE_KERNEL',
-  'STYLE_KERNEL_MODE_JS',
   'STYLE_KERNEL_MODE_KERNEL',
   'createAir1RuntimeAssembly',
   'decodePrecompiledRules',
@@ -92,7 +90,7 @@ const PRIOR_EXPORT_NAMES = [
   'normalizePrecompiledRulesOption',
 ];
 const EXPECTED_CURRENT_EXPORTS = PRIOR_EXPORT_NAMES
-  .filter((name) => name !== 'STYLE_KERNEL_MODE_JS' && name !== 'RENDER_PLAN_MODE_JS')
+  .filter((name) => name !== 'STYLE_KERNEL_MODE_KERNEL' && name !== 'RENDER_PLAN_MODE_KERNEL')
   .sort();
 
 const INITIAL_VALUE_PROVIDER = getValueCoreAdapterProvider();
@@ -252,50 +250,50 @@ function loadAssemblyFilterHelpers() {
   return helperModulePromise;
 }
 
-test('M562 (a) assembly.mjs drops the two JS mode constants, keeps all other exports, and rejects js modes', () => {
-  for (const name of PRIOR_EXPORT_NAMES) {
-    if (name === 'STYLE_KERNEL_MODE_JS' || name === 'RENDER_PLAN_MODE_JS') continue;
+test('M562 (a) assembly.mjs drops the retired mode constants, keeps the kernel-only export surface, and ignores legacy mode keys', () => {
+  for (const name of EXPECTED_CURRENT_EXPORTS) {
     assert.ok(name in ns, `prior export ${name} still present`);
   }
   assert.equal('STYLE_KERNEL_MODE_JS' in ns, false, 'STYLE_KERNEL_MODE_JS is not exported');
   assert.equal('RENDER_PLAN_MODE_JS' in ns, false, 'RENDER_PLAN_MODE_JS is not exported');
+  assert.equal('STYLE_KERNEL_MODE_KERNEL' in ns, false, 'STYLE_KERNEL_MODE_KERNEL is not exported');
+  assert.equal('RENDER_PLAN_MODE_KERNEL' in ns, false, 'RENDER_PLAN_MODE_KERNEL is not exported');
   assert.deepEqual(Object.keys(ns).sort(), EXPECTED_CURRENT_EXPORTS, 'exact named export surface');
-  assert.equal(ns.STYLE_KERNEL_MODE_KERNEL, 'kernel');
-  assert.equal(ns.RENDER_PLAN_MODE_KERNEL, 'kernel');
   assert.equal(typeof ns.createAir1RuntimeAssembly, 'function');
   assert.equal(ns.default, ns.createAir1RuntimeAssembly);
 
-  const barePlatform = createFakePlatform({ gl: createMockGL2({}), viewport: VIEWPORT });
-  expectInvalidOptions(
-    () => createAir1RuntimeAssembly({ platform: barePlatform, styleKernelMode: 'js' }),
-    'bare styleKernelMode js',
-    /styleKernelMode.*retired/,
-  );
-  expectInvalidOptions(
-    () => createAir1RuntimeAssembly({ platform: barePlatform, renderPlanMode: 'js' }),
-    'bare renderPlanMode js',
-    /renderPlanMode 'js'.*retired/,
-  );
-
-  expectInvalidOptions(
-    () => createAir1RuntimeAssembly(makeAssemblyOptions({ styleKernelMode: 'js' })),
-    'valid-options styleKernelMode js',
-    /styleKernelMode.*retired/,
-  );
-  expectInvalidOptions(
-    () => createAir1RuntimeAssembly(makeAssemblyOptions({ renderPlanMode: 'js' })),
-    'valid-options renderPlanMode js',
-    /renderPlanMode 'js'.*retired/,
-  );
+  // Legacy mode keys are ignored by the JS options object: with real options the
+  // pure kernel path still constructs, resolves styles through the kernel facade
+  // and renders.
+  for (const extra of [
+    { styleKernelMode: 'js' },
+    { renderPlanMode: 'js' },
+    { styleKernelMode: 'kernel', renderPlanMode: 'kernel' },
+    { renderPlanFallback: 'js' },
+  ]) {
+    const handle = createAir1RuntimeAssembly(makeAssemblyOptions(extra));
+    try {
+      assert.notEqual(handle.styleKernelFacade, null, `${JSON.stringify(extra)}: kernel facade constructed`);
+      assert.equal(handle.styleResolver.name, 'style-kernel-resolver', 'kernel resolver view is active');
+      assert.ok(handle.runtime.renderPlanCore, 'kernel render-plan core adapter resolved from the unified core');
+      const frame = handle.renderFrame(16);
+      assert.equal(frame.rendered, true, `${JSON.stringify(extra)}: kernel frame renders: ${frame.error}`);
+      assert.equal(handle.getStats().kernelPlanBuilds, 1, 'frame built through the kernel adapter');
+      assert.equal(handle.getStats().kernelFallbacks, 0, 'no JS fallback');
+    } finally {
+      closeHandle(handle);
+    }
+  }
 });
 
-test('M562 (a2) omitted/null mode defaults stay kernel and assembly.mjs has zero values.mjs references', async () => {
+test('M562 (a2) legacy mode keys keep the kernel path active and assembly.mjs has zero values.mjs references', async () => {
   for (const extra of [{}, { styleKernelMode: null, renderPlanMode: null }]) {
     const handle = createAir1RuntimeAssembly(makeAssemblyOptions(extra));
     try {
-      assert.equal(handle.styleKernelMode, 'kernel');
-      assert.equal(handle.renderPlanMode, 'kernel');
-      assert.equal(handle.runtime.renderPlanMode, 'kernel');
+      assert.equal('styleKernelMode' in handle, false, 'legacy style mode knob is not exposed on the handle');
+      assert.equal('renderPlanMode' in handle, false, 'legacy render-plan mode knob is not exposed on the handle');
+      assert.notEqual(handle.styleKernelFacade, null, 'kernel style facade constructed');
+      assert.ok(handle.runtime.renderPlanCore, 'kernel render-plan core adapter resolved');
       await handle.ready;
       const frame = handle.renderFrame(16);
       assert.equal(frame.rendered, true, `default kernel frame renders: ${frame.error}`);
@@ -311,6 +309,11 @@ test('M562 (a2) omitted/null mode defaults stay kernel and assembly.mjs has zero
   assert.equal(source.includes('\r'), false, 'LF-only');
   assert.equal(/\bSTYLE_KERNEL_MODE_JS\b/.test(source), false, 'no STYLE_KERNEL_MODE_JS token in source');
   assert.equal(/\bRENDER_PLAN_MODE_JS\b/.test(source), false, 'no RENDER_PLAN_MODE_JS token in source');
+  assert.equal(/\bSTYLE_KERNEL_MODE_KERNEL\b/.test(source), false, 'no STYLE_KERNEL_MODE_KERNEL token in source');
+  assert.equal(/\bRENDER_PLAN_MODE_KERNEL\b/.test(source), false, 'no RENDER_PLAN_MODE_KERNEL token in source');
+  assert.equal(/\bstyleKernelMode\b/.test(source), false, 'no legacy style mode option key in source');
+  assert.equal(/\brenderPlanMode\b/.test(source), false, 'no legacy render-plan mode option key in source');
+  assert.equal(/\brenderPlanFallback\b/.test(source), false, 'no legacy render-plan fallback key in source');
   assert.equal(/parseFilterList\s*\(/.test(source), true, 'parseFilterList invoked only through adapter member calls');
   assert.equal(/\bparseFilterList\s*\(/g.test(source.replace(/\.\s*parseFilterList\s*\(/g, '')), false, 'no bare parseFilterList( calls in assembly.mjs');
 });

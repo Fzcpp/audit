@@ -4,9 +4,10 @@
  *
  * The unified core is the committed `crates/audit-core/dist/audit_core.wasm`
  * artifact (`air_core_abi_version() === 5`, `air_core_capabilities() ===
- * 0x7ffffffe`). `styleKernelMode` is `'kernel'` only: `'js'` and every other
- * non-kernel value fail closed with typed `AirAssemblyError(INVALID_OPTIONS)`.
- * The assembly builds the M250 style-kernel resolver facade
+ * 0x7ffffffe`). The style resolver is kernel-only with no JS engine fallback
+ * path: legacy mode option keys on the JS options object are ignored and the
+ * pure kernel path always executes. The assembly builds the M250 style-kernel
+ * resolver facade
  * (`src/air-style/kernel-resolver.mjs`) from APR1 v1 `precompiledRules` bytes +
  * the injected unified core's `air_style_*` namespace (or an explicit
  * `options.styleKernel` binding) and routes `resolveTree` / `resolveDirty` /
@@ -14,8 +15,8 @@
  * computedBox-facing getters through it.
  *
  * Covered on ABI5 dist:
- *   - mode selection: default + explicit kernel construct the facade; `'js'`
- *     and other values fail closed as retired;
+ *   - mode selection: default + explicit kernel construct the facade; legacy
+ *     mode option keys are ignored and the kernel facade still runs;
  *   - kernel row fixtures: plain styles, gridTracks, env safe-area, media and
  *     pseudo states across viewports, pseudo-element rows + kernel SCT1 content,
  *     counters, box extras / side rows, table styles, computedBox getters;
@@ -35,7 +36,6 @@ import fs from 'node:fs';
 
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
-import { STYLE_KERNEL_RESOLVER_VIEW_MODE } from '../../src/air-style/kernel-resolver.mjs';
 import { STYLE_KERNEL_RESOLVER_ERROR, StyleKernelResolverError } from '../../src/air-style/kernel-common.mjs';
 import {
   createStyleRecordV2EmitContext,
@@ -110,8 +110,6 @@ function buildAssembly({
     doc,
     precompiledRules: precompiledRules !== undefined ? precompiledRules : baked.bytes,
     viewport,
-    styleKernelMode: 'kernel',
-    renderPlanMode: 'kernel',
     fontAsset: TEST_FONT_ASSET,
     ...extra,
   };
@@ -188,10 +186,10 @@ function decodeRow(resolver, node, sideTables, pseudoElement) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Mode selection: kernel is the only style mode; js fails closed as retired
+// 1. Mode selection: kernel is the only style path; legacy mode keys are ignored
 // ---------------------------------------------------------------------------
 
-test('M260/M453 ABI5 kernel mode: default and kernel construct the facade, js fails closed as retired', () => {
+test('M260/M453 ABI5 kernel mode: default and kernel construct the facade; legacy mode keys are ignored and the kernel path still runs', () => {
   const core = makeCoreBinding();
   assert.equal(core.exports.air_core_abi_version(), CORE_ABI_VERSION);
   assert.equal(core.exports.air_core_capabilities(), CORE_CAPS);
@@ -201,10 +199,10 @@ test('M260/M453 ABI5 kernel mode: default and kernel construct the facade, js fa
     cssTexts: ['.a { color: #112233 }'],
   });
   try {
-    assert.equal(defaultBuilt.handle.styleKernelMode, 'kernel', 'unset styleKernelMode defaults to kernel (M453)');
+    assert.equal('styleKernelMode' in defaultBuilt.handle, false, 'no legacy style mode knob on the handle');
+    assert.equal('renderPlanMode' in defaultBuilt.handle, false, 'no legacy render-plan mode knob on the handle');
     assert.notEqual(defaultBuilt.handle.styleKernelFacade, null, 'default kernel mode built the facade');
     assert.equal(Object.isFrozen(defaultBuilt.handle.styleResolver), true, 'default resolver is the frozen kernel view');
-    assert.equal(defaultBuilt.handle.styleResolver.styleKernelMode, STYLE_KERNEL_RESOLVER_VIEW_MODE, 'resolver is the kernel mode view');
     assert.equal(defaultBuilt.handle.styleResolver.name, 'style-kernel-resolver');
     assert.equal(defaultBuilt.handle.styleResolver.kernelFacade, defaultBuilt.handle.styleKernelFacade);
     assert.equal(defaultBuilt.handle.styleKernelFacade.styleResolver, undefined, 'the underlying facade is not the resolver');
@@ -231,9 +229,8 @@ test('M260/M453 ABI5 kernel mode: default and kernel construct the facade, js fa
   });
   try {
     const view = kernelBuilt.handle.styleResolver;
-    assert.equal(kernelBuilt.handle.styleKernelMode, 'kernel');
+    assert.equal('styleKernelMode' in kernelBuilt.handle, false, 'legacy style mode key is not exposed');
     assert.equal(Object.isFrozen(view), true, 'kernel mode resolver is the frozen facade view');
-    assert.equal(view.styleKernelMode, STYLE_KERNEL_RESOLVER_VIEW_MODE, 'kernel mode view reports the kernel mode');
     assert.equal(view.name, 'style-kernel-resolver');
     assert.equal(view.kernelFacade, kernelBuilt.handle.styleKernelFacade);
     // M309 facade getters are forwarded as functions; the remaining unsupported
@@ -263,26 +260,28 @@ test('M260/M453 ABI5 kernel mode: default and kernel construct the facade, js fa
     kernelBuilt.handle.dispose();
   }
 
-  // The retired explicit 'js' mode (and every non-kernel value) fails closed.
+  // Legacy mode keys (whatever their value) are ignored: the pure kernel path
+  // still constructs the facade and resolves styles through the kernel.
   for (const [label, value] of [['js', 'js'], ['wasm', 'wasm'], ['empty string', ''], ['zero', 0]]) {
     const baked = bakeCssTextsToPrecompiledTable(['.a { color: #112233 }']);
-    assertAirAssemblyError(
-      () => createAir1RuntimeAssembly({
-        platform: createFakePlatform({ gl: createMockGL2({}), viewport: DEFAULT_VIEWPORT }),
-        doc: buildDocumentFromHtml('<div class="a">x</div>'),
-        precompiledRules: baked.bytes,
-        viewport: DEFAULT_VIEWPORT,
-        unifiedCore: makeCoreBinding(),
-        fontAsset: TEST_FONT_ASSET,
-        styleKernelMode: value,
-      }),
-      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-      (err) => {
-        assert.match(err.message, /options\.styleKernelMode must be 'kernel'/, `${label}: kernel is the only accepted value`);
-        assert.match(err.message, /retired/, `${label}: message explains the js mode is retired`);
-      },
-      label,
-    );
+    const handle = createAir1RuntimeAssembly({
+      platform: createFakePlatform({ gl: createMockGL2({}), viewport: DEFAULT_VIEWPORT }),
+      doc: buildDocumentFromHtml('<div class="a">x</div>'),
+      precompiledRules: baked.bytes,
+      viewport: DEFAULT_VIEWPORT,
+      unifiedCore: makeCoreBinding(),
+      fontAsset: TEST_FONT_ASSET,
+      styleKernelMode: value,
+    });
+    try {
+      assert.notEqual(handle.styleKernelFacade, null, `${label}: kernel facade constructed`);
+      assert.equal(handle.styleResolver.name, 'style-kernel-resolver', `${label}: kernel resolver view active`);
+      const resolved = handle.styleResolver.resolveTree(handle.root, { viewport: DEFAULT_VIEWPORT });
+      assert.equal(resolved.nodeErrors.length, 0, `${label}: kernel resolveTree has no node errors`);
+      assert.ok(resolved.stylesV2 instanceof Map, `${label}: kernel v2 rows produced`);
+    } finally {
+      handle.dispose();
+    }
   }
 });
 
@@ -1242,23 +1241,25 @@ test('M260 kernel mode negatives: missing binding / capability / ABI / rules fai
     'malformed APR1 bytes',
   );
 
-  // Invalid styleKernelMode / styleKernel shapes.
-  assertAirAssemblyError(
-    () => createAir1RuntimeAssembly({
+  // Legacy mode keys are ignored (the kernel path still runs); a non-object
+  // styleKernel binding still fails closed with INVALID_OPTIONS.
+  {
+    const handle = createAir1RuntimeAssembly({
       platform: basePlatform(),
       doc: buildDocumentFromHtml(html),
       precompiledRules: baked.bytes,
       styleKernelMode: 'wasm',
       unifiedCore: makeCoreBinding(),
       viewport: DEFAULT_VIEWPORT,
-    }),
-    AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-    (err) => {
-      assert.match(err.message, /styleKernelMode must be 'kernel'/);
-      assert.match(err.message, /retired/);
-    },
-    'invalid styleKernelMode',
-  );
+    });
+    try {
+      assert.notEqual(handle.styleKernelFacade, null, 'legacy mode key ignored: kernel facade constructed');
+      assert.equal(handle.styleResolver.name, 'style-kernel-resolver', 'kernel resolver view active');
+      assert.equal(handle.renderFrame(10).rendered, true, 'kernel frame renders with the legacy mode key ignored');
+    } finally {
+      handle.dispose();
+    }
+  }
   assertAirAssemblyError(
     () => createAir1RuntimeAssembly({
       platform: basePlatform(),

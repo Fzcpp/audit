@@ -737,8 +737,14 @@ test('M273 no-FontAsset engine without shaper face metrics fails closed (0.5em/1
   assert.throws(
     () => createAssemblyFontEngine({}),
     (err) => err && err.code === AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED
-      && /options\.shaperWasmBytes|options\.shaper/.test(err.message),
+      && /options\.shaperExports|options\.shaper/.test(err.message),
     'without FontAsset/shaper the engine still fails closed with SHAPER_REQUIRED',
+  );
+  // Legacy standalone shaper wasm option is ignored: it never supplies a shaper source.
+  assert.throws(
+    () => createAssemblyFontEngine({ shaperWasmBytes: new Uint8Array([0x00, 0x61, 0x73, 0x6d]) }),
+    (err) => err && err.code === AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
+    'legacy shaper wasm option is ignored and still fails closed with SHAPER_REQUIRED',
   );
 });
 
@@ -822,7 +828,13 @@ test('M1498 real shaper wasm + TTF fixture: baked metrics/advances/kern drive la
 
     // Contrast (M273): the same real shaper + TTF without FontAsset no longer falls back to
     // 1.2em; measureText height comes from the shaper's real metrics (ascent 16 + descent 4).
-    const legacyEngine = createAssemblyFontEngine({ shaperWasmBytes: wasmBytes, fontBytes: ttf, fontFamily: 'TestSans' });
+    // The shaper is supplied explicitly (or via unified-core exports); the legacy standalone
+    // shaper wasm option is ignored and never supplies an independent wasm source.
+    const legacyEngine = createAssemblyFontEngine({
+      shaper: createFontShaper({ wasmBytes }),
+      fontBytes: ttf,
+      fontFamily: 'TestSans',
+    });
     try {
       const legacyMeasured = legacyEngine.measureText('AV', { fontSize: 20, fontFamily: 'TestSans', whiteSpace: 'nowrap' });
       closeTo(legacyMeasured.width, 23.4, 1e-4);
@@ -831,6 +843,11 @@ test('M1498 real shaper wasm + TTF fixture: baked metrics/advances/kern drive la
     } finally {
       legacyEngine.dispose();
     }
+    assert.throws(
+      () => createAssemblyFontEngine({ shaperWasmBytes: wasmBytes, fontBytes: ttf, fontFamily: 'TestSans' }),
+      (err) => err && err.code === AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
+      'legacy shaper wasm option alone no longer builds a shaper (ignored, fail-closed)',
+    );
   } finally {
     shaper.dispose();
   }

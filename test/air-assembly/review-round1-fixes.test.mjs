@@ -214,7 +214,7 @@ test('font-engine helpers keep quoted commas and array literal family names inta
 
 test('single-face engine resolves quoted-comma family names by their real first name', () => {
   const engine = createAssemblyFontEngine({
-    shaperWasmBytes: WASM,
+    shaperExports: UNIFIED_CORE_V5.exports,
     fontBytes: LATIN,
     fontFamily: 'Foo',
     passThroughUnknownFamily: true,
@@ -244,7 +244,7 @@ test('single-face engine resolves quoted-comma family names by their real first 
 
 test('single-face engine still prefers the registered face for real unknown CSS chains', () => {
   const engine = createAssemblyFontEngine({
-    shaperWasmBytes: WASM,
+    shaperExports: UNIFIED_CORE_V5.exports,
     fontBytes: LATIN,
     fontFamily: 'Foo',
   });
