@@ -1,5 +1,6 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   composeTransformMatrix,
@@ -8,18 +9,25 @@ import {
   normalizeTransformMatrix,
   transformPoint,
 } from '../../src/air-input/transform.mjs';
-import {
-  collectHitElementsAtPoint,
-  parseHitTestTransformMatrix,
-} from '../../src/air-input/hit-test.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
 import {
   computeCssTransformMatrix,
+  normalizeCssTransformMatrix,
   parseCssTransformList,
 } from '../../src/air-contracts/transform-parse.mjs';
 
 const BOX = { width: 200, height: 100 };
 const AIR_INPUT_OPTS = { boxWidth: BOX.width, boxHeight: BOX.height };
 const CANONICAL_OPTS = { percentBaseWidth: BOX.width, percentBaseHeight: BOX.height };
+
+const CORE = loadCoreWasm({
+  bytes: new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url))),
+});
+const hitAdapter = createHitCoreAdapter({ core: CORE });
+after(() => {
+  hitAdapter.dispose();
+});
 
 function assertClose(actual, expected, eps = 1e-9, msg = 'value') {
   assert.ok(
@@ -113,18 +121,18 @@ const PARITY_STRINGS = [
   'translate(calc(10% * 10%))', 'scale(calc(50%))',
 ];
 
-test('(a) 80+ transform strings yield identical matrices from air-input and canonical hit-test oracle parsers', () => {
+test('(a) 120+ transform strings yield identical matrices from air-input and canonical production parsers', () => {
   let validCount = 0;
   let invalidCount = 0;
   for (const input of PARITY_STRINGS) {
     const fromTransform = normalizeTransformMatrix(input, AIR_INPUT_OPTS);
-    const fromHitTest = parseHitTestTransformMatrix(input, BOX);
     const fromCanonical = computeCssTransformMatrix(input, CANONICAL_OPTS);
-    const ok = matrixEqual(fromTransform, fromHitTest)
-      && matrixEqual(fromTransform, fromCanonical);
+    const fromNormalizedCanonical = normalizeCssTransformMatrix(input, CANONICAL_OPTS);
+    const ok = matrixEqual(fromTransform, fromCanonical)
+      && matrixEqual(fromTransform, fromNormalizedCanonical);
     assert.ok(
       ok,
-      `parity mismatch for ${JSON.stringify(input)}: air-input=${JSON.stringify(fromTransform)} hit-test=${JSON.stringify(fromHitTest)} canonical=${JSON.stringify(fromCanonical)}`,
+      `parity mismatch for ${JSON.stringify(input)}: air-input=${JSON.stringify(fromTransform)} canonical=${JSON.stringify(fromCanonical)} normalized=${JSON.stringify(fromNormalizedCanonical)}`,
     );
     if (fromTransform === null) invalidCount += 1;
     else validCount += 1;
@@ -150,10 +158,10 @@ test('(a2) matrix record/array inputs resolve identically through both wrappers,
   ];
   for (const value of inputs) {
     const fromTransform = normalizeTransformMatrix(value, AIR_INPUT_OPTS);
-    const fromHitTest = parseHitTestTransformMatrix(value, BOX);
+    const fromCanonical = normalizeCssTransformMatrix(value, CANONICAL_OPTS);
     assert.ok(
-      matrixEqual(fromTransform, fromHitTest),
-      `record parity mismatch for ${JSON.stringify(value)}: transform=${JSON.stringify(fromTransform)} hit=${JSON.stringify(fromHitTest)}`,
+      matrixEqual(fromTransform, fromCanonical),
+      `record parity mismatch for ${JSON.stringify(value)}: transform=${JSON.stringify(fromTransform)} canonical=${JSON.stringify(fromCanonical)}`,
     );
   }
   assert.deepEqual(
@@ -161,12 +169,12 @@ test('(a2) matrix record/array inputs resolve identically through both wrappers,
     [1, 0, 0, 1, -100, -25],
   );
   assert.deepEqual(
-    parseHitTestTransformMatrix({ matrix: [1, 0, 0, 1, 0, 0], pctW: [-50, 0], pctH: [0, -25] }, BOX),
+    normalizeCssTransformMatrix({ matrix: [1, 0, 0, 1, 0, 0], pctW: [-50, 0], pctH: [0, -25] }, CANONICAL_OPTS),
     [1, 0, 0, 1, -100, -25],
   );
 });
 
-test('(a3) air-input viewport/fontSize options keep working; hit-test keeps its no-viewport default', () => {
+test('(a3) air-input viewport/fontSize options keep working; default no-viewport/no-fontSize parsing keeps its 16px em default', () => {
   assert.deepEqual(
     normalizeTransformMatrix('translate(10vw, 10vh)', {
       boxWidth: 200,
@@ -176,12 +184,13 @@ test('(a3) air-input viewport/fontSize options keep working; hit-test keeps its 
     [1, 0, 0, 1, 100, 50],
   );
   assert.equal(normalizeTransformMatrix('translate(10vw, 10vh)', AIR_INPUT_OPTS), null);
-  assert.equal(parseHitTestTransformMatrix('translate(10vw, 10vh)', BOX), null);
+  assert.equal(normalizeCssTransformMatrix('translate(10vw, 10vh)', CANONICAL_OPTS), null);
   assert.deepEqual(
     normalizeTransformMatrix('translate(1em, 2rem)', { boxWidth: 200, boxHeight: 100, fontSize: 20 }),
     [1, 0, 0, 1, 20, 40],
   );
-  assert.deepEqual(parseHitTestTransformMatrix('translate(1em, 2rem)', BOX), [1, 0, 0, 1, 16, 32]);
+  assert.deepEqual(normalizeTransformMatrix('translate(1em, 2rem)', AIR_INPUT_OPTS), [1, 0, 0, 1, 16, 32]);
+  assert.deepEqual(normalizeCssTransformMatrix('translate(1em, 2rem)', CANONICAL_OPTS), [1, 0, 0, 1, 16, 32]);
 });
 
 test('(b) spec spot checks: translate/rotate order, percentage box resolution and matrix mapping', () => {
@@ -189,13 +198,13 @@ test('(b) spec spot checks: translate/rotate order, percentage box resolution an
   const translateThenRotate = 'translate(10px, 0px) rotate(90deg)';
   const rotateThenTranslate = 'rotate(90deg) translate(10px, 0px)';
   const m1 = normalizeTransformMatrix(translateThenRotate, AIR_INPUT_OPTS);
-  const m1Hit = parseHitTestTransformMatrix(translateThenRotate, BOX);
+  const m1Canonical = normalizeCssTransformMatrix(translateThenRotate, CANONICAL_OPTS);
   const m2 = normalizeTransformMatrix(rotateThenTranslate, AIR_INPUT_OPTS);
-  const m2Hit = parseHitTestTransformMatrix(rotateThenTranslate, BOX);
+  const m2Canonical = normalizeCssTransformMatrix(rotateThenTranslate, CANONICAL_OPTS);
   assert.deepEqual(m1, [0, 1, -1, 0, 10, 0]);
-  assert.deepEqual(m1Hit, [0, 1, -1, 0, 10, 0]);
+  assert.deepEqual(m1Canonical, [0, 1, -1, 0, 10, 0]);
   assert.deepEqual(m2, [0, 1, -1, 0, 0, 10]);
-  assert.deepEqual(m2Hit, [0, 1, -1, 0, 0, 10]);
+  assert.deepEqual(m2Canonical, [0, 1, -1, 0, 0, 10]);
   assert.deepEqual(transformPoint(m1, 0, 0), { x: 10, y: 0 });
   assert.deepEqual(transformPoint(m2, 0, 0), { x: 0, y: 10 });
   assert.notDeepEqual(m1, m2);
@@ -205,22 +214,22 @@ test('(b) spec spot checks: translate/rotate order, percentage box resolution an
   // Percentage translate resolves against box width/height (200x100 -> (100, 50)).
   for (const css of ['translate(50%, 50%)', 'translateX(50%) translateY(50%)']) {
     assert.deepEqual(normalizeTransformMatrix(css, AIR_INPUT_OPTS), [1, 0, 0, 1, 100, 50], css);
-    assert.deepEqual(parseHitTestTransformMatrix(css, BOX), [1, 0, 0, 1, 100, 50], css);
+    assert.deepEqual(normalizeCssTransformMatrix(css, CANONICAL_OPTS), [1, 0, 0, 1, 100, 50], css);
     assert.deepEqual(computeCssTransformMatrix(css, CANONICAL_OPTS), [1, 0, 0, 1, 100, 50], css);
   }
 
   // matrix(a,b,c,d,e,f) maps directly to [a,b,c,d,tx,ty] and applies x'=a*x+c*y+tx, y'=b*x+d*y+ty.
   const matrixCss = 'matrix(1.5, 2, -3, 4, 5, 6)';
   assert.deepEqual(normalizeTransformMatrix(matrixCss, AIR_INPUT_OPTS), [1.5, 2, -3, 4, 5, 6]);
-  assert.deepEqual(parseHitTestTransformMatrix(matrixCss, BOX), [1.5, 2, -3, 4, 5, 6]);
+  assert.deepEqual(normalizeCssTransformMatrix(matrixCss, CANONICAL_OPTS), [1.5, 2, -3, 4, 5, 6]);
   assert.deepEqual(transformPoint(matrixCss, 1, 1), { x: 1.5 + -3 + 5, y: 2 + 4 + 6 });
   assert.deepEqual(transformPoint([1.5, 2, -3, 4, 5, 6], 0, 1), { x: 2, y: 10 });
 
   // Three-function chain and skew matrix remain consistent in both wrappers.
   assertMatrixClose(normalizeTransformMatrix('translate(10px, 0px) scale(2) rotate(90deg)', AIR_INPUT_OPTS), [0, 2, -2, 0, 10, 0]);
-  assertMatrixClose(parseHitTestTransformMatrix('translate(10px, 0px) scale(2) rotate(90deg)', BOX), [0, 2, -2, 0, 10, 0]);
+  assertMatrixClose(normalizeCssTransformMatrix('translate(10px, 0px) scale(2) rotate(90deg)', CANONICAL_OPTS), [0, 2, -2, 0, 10, 0]);
   assertMatrixClose(normalizeTransformMatrix('skew(45deg, 45deg)', AIR_INPUT_OPTS), [1, 1, 1, 1, 0, 0]);
-  assertMatrixClose(parseHitTestTransformMatrix('skew(45deg, 45deg)', BOX), [1, 1, 1, 1, 0, 0]);
+  assertMatrixClose(normalizeCssTransformMatrix('skew(45deg, 45deg)', CANONICAL_OPTS), [1, 1, 1, 1, 0, 0]);
 });
 
 test('(b2) 3D functions reduce consistently across both wrappers and true 3D stays null', () => {
@@ -239,9 +248,9 @@ test('(b2) 3D functions reduce consistently across both wrappers and true 3D sta
   ];
   for (const [css, expected] of projected) {
     const fromTransform = normalizeTransformMatrix(css, AIR_INPUT_OPTS);
-    const fromHitTest = parseHitTestTransformMatrix(css, BOX);
+    const fromCanonical = normalizeCssTransformMatrix(css, CANONICAL_OPTS);
     assertMatrixClose(fromTransform, expected, 1e-9, `${css} air-input`);
-    assertMatrixClose(fromHitTest, expected, 1e-9, `${css} hit-test`);
+    assertMatrixClose(fromCanonical, expected, 1e-9, `${css} canonical`);
   }
   const rejected = [
     'perspective(800px)',
@@ -257,7 +266,7 @@ test('(b2) 3D functions reduce consistently across both wrappers and true 3D sta
   ];
   for (const css of rejected) {
     assert.equal(normalizeTransformMatrix(css, AIR_INPUT_OPTS), null, `${css} air-input`);
-    assert.equal(parseHitTestTransformMatrix(css, BOX), null, `${css} hit-test`);
+    assert.equal(normalizeCssTransformMatrix(css, CANONICAL_OPTS), null, `${css} canonical`);
   }
 });
 
@@ -278,14 +287,14 @@ test('(c) invalid inputs are rejected identically by both wrappers (null parity)
   ];
   for (const input of invalid) {
     const fromTransform = normalizeTransformMatrix(input, AIR_INPUT_OPTS);
-    const fromHitTest = parseHitTestTransformMatrix(input, BOX);
+    const fromCanonical = normalizeCssTransformMatrix(input, CANONICAL_OPTS);
     assert.equal(fromTransform, null, `air-input should reject ${JSON.stringify(input)}`);
-    assert.equal(fromHitTest, null, `hit-test should reject ${JSON.stringify(input)}`);
-    assert.equal(fromTransform, fromHitTest, `null parity for ${JSON.stringify(input)}`);
+    assert.equal(fromCanonical, null, `canonical should reject ${JSON.stringify(input)}`);
+    assert.equal(fromTransform, fromCanonical, `null parity for ${JSON.stringify(input)}`);
   }
   for (const bad of [null, undefined, 42, true, {}, [], [1, 2, 3], { a: 1 }, { matrix: {} }]) {
     assert.equal(normalizeTransformMatrix(bad, AIR_INPUT_OPTS), null, JSON.stringify(bad));
-    assert.equal(parseHitTestTransformMatrix(bad, BOX), null, JSON.stringify(bad));
+    assert.equal(normalizeCssTransformMatrix(bad, CANONICAL_OPTS), null, JSON.stringify(bad));
   }
 });
 
@@ -297,10 +306,10 @@ function hitTestAtPoint(box, style, x, y) {
     style,
     _layoutRect: () => box,
   };
-  return collectHitElementsAtPoint({ documentElement: node }, x, y).includes(node);
+  return hitAdapter.collectHitElementsAtPoint({ documentElement: node }, x, y).includes(node);
 }
 
-test('(d) hit-test inverse consistency: forward matrix then hit-test/inverse maps back to local within 1e-6', () => {
+test('(d) hit-test inverse consistency: forward matrix then kernel hit-test/inverse maps back to local within 1e-6', () => {
   const box = { x: 100, y: 50, width: 80, height: 40 };
   const cases = [
     { css: 'translate(30px, 40px)', origin: undefined },
@@ -326,12 +335,12 @@ test('(d) hit-test inverse consistency: forward matrix then hit-test/inverse map
   for (const { css, origin } of cases) {
     const localMatrix = normalizeTransformMatrix(css, { boxWidth: box.width, boxHeight: box.height });
     assert.ok(localMatrix, `${css} parsed`);
-    const hitLocalMatrix = parseHitTestTransformMatrix(css, { width: box.width, height: box.height });
-    assertMatrixClose(hitLocalMatrix, localMatrix, 1e-9, `${css} parser parity`);
+    const canonicalMatrix = normalizeCssTransformMatrix(css, { percentBaseWidth: box.width, percentBaseHeight: box.height });
+    assertMatrixClose(canonicalMatrix, localMatrix, 1e-9, `${css} parser parity`);
     const docMatrix = composeTransformMatrix(localMatrix, origin, box);
     assert.ok(docMatrix, `${css} composed`);
     assertMatrixClose(
-      composeTransformMatrix(hitLocalMatrix, origin, box),
+      composeTransformMatrix(canonicalMatrix, origin, box),
       docMatrix,
       1e-9,
       `${css} composed matrix parity`,
@@ -390,7 +399,7 @@ test('(d2) singular transforms are unhittable and have no inverse in both pipeli
   const box = { x: 0, y: 0, width: 100, height: 100 };
   const localMatrix = normalizeTransformMatrix('scale(0)', { boxWidth: 100, boxHeight: 100 });
   assert.deepEqual(localMatrix, [0, 0, 0, 0, 0, 0]);
-  assert.deepEqual(parseHitTestTransformMatrix('scale(0)', { width: 100, height: 100 }), [0, 0, 0, 0, 0, 0]);
+  assert.deepEqual(normalizeCssTransformMatrix('scale(0)', { percentBaseWidth: 100, percentBaseHeight: 100 }), [0, 0, 0, 0, 0, 0]);
   const docMatrix = composeTransformMatrix(localMatrix, undefined, box);
   assert.ok(docMatrix);
   assert.equal(inverseTransform(docMatrix), null);
