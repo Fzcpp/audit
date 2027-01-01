@@ -32,7 +32,6 @@ import {
   ANIM_KERNEL_CORE_ABI_VERSION_V5,
   ANIM_KERNEL_ERROR,
   ANIM_KERNEL_KNOWN_CAPABILITIES,
-  ANIM_KERNEL_KNOWN_CAPABILITIES_V4,
   ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI,
   ANIM_KERNEL_REQUIRED_EXPORTS,
   ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS,
@@ -53,10 +52,7 @@ import {
   resolveAnimKernelAdapter,
 } from '../../src/air-runtime/anim-kernel-adapter.mjs';
 import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
-import {
-  setValueCoreAdapterProvider,
-  getValueCoreAdapterProvider,
-} from '../../src/air-style/value-core-adapter.mjs';
+import { setValueCoreAdapterProvider, getValueCoreAdapterProvider } from '../../src/air-style/value-core-adapter.mjs';
 import { getStyleRecordV2Interner } from '../../src/air-contracts/style-side-tables-core.mjs';
 import {
   AnimKernel,

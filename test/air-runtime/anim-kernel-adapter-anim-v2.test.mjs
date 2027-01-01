@@ -35,9 +35,7 @@ import { CORE_KNOWN_MASK_V5 } from '../../src/air-kernel-core/capability-router.
 import {
   ANIM_KERNEL_ANIM_V2_PROBE_FLAGS,
   ANIM_KERNEL_CONTEXT,
-  ANIM_KERNEL_CORE_ABI_VERSION_V4,
   ANIM_KERNEL_CORE_ABI_VERSION_V5,
-  ANIM_KERNEL_KNOWN_CAPABILITIES_V4,
   ANIM_KERNEL_KNOWN_CAPABILITIES_V5,
   ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS,
   ANIM_KERNEL_ERROR,
@@ -59,11 +57,7 @@ import {
   probeAnimV2Support,
 } from '../../src/air-runtime/anim-kernel-adapter.mjs';
 import { createTransitionRegistryOracle } from '../../src/air-runtime/render-plan-anim-records.mjs';
-import {
-  createValueCoreAdapter,
-  getValueCoreAdapterProvider,
-  setValueCoreAdapterProvider,
-} from '../../src/air-style/value-core-adapter.mjs';
+import { createValueCoreAdapter, getValueCoreAdapterProvider, setValueCoreAdapterProvider } from '../../src/air-style/value-core-adapter.mjs';
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
 
@@ -1659,8 +1653,6 @@ test('fake anim-v2 core: registry fails closed when ANM1 metadata is missing', (
 });
 
 test('M376/M484 anim-kernel-adapter binds core ABI v5 only with the live known cap mask', () => {
-  assert.equal(ANIM_KERNEL_CORE_ABI_VERSION_V4, 4, 'historical ABI 4 constant stays exported');
-  assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES_V4, 0x7ffe, 'historical ABI 4 mask stays exported');
   assert.equal(ANIM_KERNEL_CORE_ABI_VERSION_V5, CORE_ABI_VERSION_V5);
   assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES_V5, CORE_CAPABILITY_BITS_V5.KNOWN_MASK);
   assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES_V5, CORE_KNOWN_MASK_V5);
@@ -1685,7 +1677,7 @@ test('M376/M484 anim-kernel-adapter binds core ABI v5 only with the live known c
   // Retired ABI 2 / 3 / 4 and unsupported ABI 6 cores fail closed typed.
   for (const abi of [2, 3, 4, 6]) {
     expectError(
-      () => createAnimKernelAdapter({ core: mk(abi, ANIM_KERNEL_KNOWN_CAPABILITIES_V4) }),
+      () => createAnimKernelAdapter({ core: mk(abi, 0x7ffe) }),
       ANIM_KERNEL_ERROR.CORE_ABI_VERSION_MISMATCH,
       `abi ${abi} rejected`,
     );
