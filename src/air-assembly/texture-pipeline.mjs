@@ -12,9 +12,10 @@
  *     append to `page.placements`, and clearing/eviction/repacking refills the same pixel buffer
  *     in place, so structural counters alone would miss new glyphs, `atlas.clear()` repacks and
  *     `overflowPolicy: 'evict-lru'` page evictions;
- *   - the full two-accumulator pixel hash runs only when a page's structural signature or content
- *     token changed since the last sync (or when atlas page tracking is unavailable), so dirty
- *     frames that never mutate the atlas perform zero pixel hashing and zero uploads;
+ *   - full-width row-band pixel hashes (fixed 32px band height) run only when a page's structural
+ *     signature or content token changed since the last sync (or when atlas page tracking is
+ *     unavailable), so dirty frames that never mutate the atlas perform zero pixel hashing and
+ *     zero uploads; changed contiguous band runs upload as zero-copy full-width sub-rect slices;
  *   - raw out-of-band `page.data` edits bypass the atlas API; call
  *     `invalidateAtlasContent(atlas, page)` (or `pipeline.invalidate(page)`) so the next sync
  *     re-hashes those pages and re-uploads only pages whose pixels actually changed;
@@ -522,6 +523,38 @@ export function hashPagePixels(data) {
     h2 = Math.imul(h2 ^ (byte + 0x9e37), 0x85ebca6b) >>> 0;
   }
   return `${len}:${h1.toString(16)}:${h2.toString(16)}`;
+}
+
+const PAGE_BAND_HEIGHT = 32;
+
+function hashByteRange(bytes, byteStart, byteEnd) {
+  const end = byteEnd < bytes.byteLength ? byteEnd : bytes.byteLength;
+  let h1 = (0x811c9dc5 ^ (end - byteStart)) >>> 0;
+  let h2 = 0x9e3779b9;
+  let i = byteStart;
+  if (((bytes.byteOffset + byteStart) & 3) === 0 && end - byteStart >= 4) {
+    const words = (end - byteStart) >>> 2;
+    const view = new Uint32Array(bytes.buffer, bytes.byteOffset + byteStart, words);
+    for (let w = 0; w < words; w += 1) {
+      const word = view[w];
+      h1 = Math.imul(h1 ^ word, 0x01000193) >>> 0;
+      h2 = Math.imul((h2 + word) | 0, 0x85ebca6b) >>> 0;
+      h2 = ((h2 << 13) | (h2 >>> 19)) >>> 0;
+    }
+    i = byteStart + words * 4;
+  }
+  for (; i < end; i += 1) {
+    const byte = bytes[i];
+    h1 = Math.imul(h1 ^ byte, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (byte + 0x9e37), 0x85ebca6b) >>> 0;
+  }
+  let out = (h1 ^ Math.imul(h2 ^ (h1 >>> 16), 0x85ebca6b)) >>> 0;
+  out ^= out >>> 16;
+  out = Math.imul(out, 0x7feb352d) >>> 0;
+  out ^= out >>> 15;
+  out = Math.imul(out, 0x846ca68b) >>> 0;
+  out ^= out >>> 16;
+  return out >>> 0;
 }
 
 /**
@@ -1186,43 +1219,83 @@ export function createAssemblyTexturePipeline(options = {}) {
     return pageTracker ? pageTracker.pageToken(page) : null;
   }
 
-  function computeContentHash(bytes) {
-    hashCalls += 1;
-    return hashPagePixels(bytes);
+  function bandLayoutFor(width, height, format) {
+    const rowBytes = width * (format === 'r8' ? 1 : 4);
+    const bandBytes = PAGE_BAND_HEIGHT * rowBytes;
+    const bandCount = height > 0 ? Math.ceil(height / PAGE_BAND_HEIGHT) : 0;
+    return { rowBytes, bandBytes, bandCount };
   }
 
-  function pushFullPageUpload(entry, page, signature, reason, knownHash) {
-    const bytes = asByteView(page.data);
-    if (!bytes) {
-      entry.signature = signature;
-      entry.pageRef = page;
-      entry.dataRef = page.data;
-      entry.contentHash = knownHash;
-      entry.contentToken = tokenOf(page);
-      return false;
+  function hashBands(bytes, bandCount, bandBytes, target) {
+    const out = target && target.length === bandCount ? target : new Uint32Array(bandCount);
+    for (let band = 0; band < bandCount; band += 1) {
+      const startByte = band * bandBytes;
+      out[band] = hashByteRange(bytes, startByte, startByte + bandBytes);
     }
+    hashCalls += 1;
+    return out;
+  }
+
+  function digestBandHashes(bandHashes, byteLength) {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < bandHashes.length; i += 1) {
+      const word = bandHashes[i];
+      h1 = Math.imul(h1 ^ word, 0x01000193) >>> 0;
+      h2 = Math.imul((h2 + word) | 0, 0x85ebca6b) >>> 0;
+    }
+    return `${byteLength}:${h1.toString(16)}:${h2.toString(16)}`;
+  }
+
+  function pushChangedBandSpans(entry, page, bytes, layout, nextHashes, signature, token, reason) {
+    const { rowBytes, bandBytes } = layout;
+    const bandHeight = PAGE_BAND_HEIGHT;
+    const previousHashes = entry.bandHashes;
+    const committed = new Uint32Array(previousHashes);
+    const bandCount = layout.bandCount;
     try {
-      manager.updateSubTexture(entry.texId, {
-        x: 0,
-        y: 0,
-        width: page.width,
-        height: page.height,
-        data: bytes,
-      });
+      for (let band = 0; band < bandCount;) {
+        if (nextHashes[band] === previousHashes[band]) {
+          band += 1;
+          continue;
+        }
+        const spanStartBand = band;
+        band += 1;
+        while (band < bandCount && nextHashes[band] !== previousHashes[band]) {
+          band += 1;
+        }
+        const y = spanStartBand * bandHeight;
+        const spanEndRow = Math.min(band * bandHeight, page.height, Math.floor(bytes.byteLength / rowBytes));
+        const spanH = spanEndRow - y;
+        const startByte = spanStartBand * bandBytes;
+        const endByte = startByte + spanH * rowBytes;
+        if (spanH <= 0 || endByte <= startByte) continue;
+        manager.updateSubTexture(entry.texId, {
+          x: 0,
+          y,
+          width: page.width,
+          height: spanH,
+          data: bytes.subarray(startByte, endByte),
+        });
+        frameUploads += 1;
+        totalUploads += 1;
+        for (let b = spanStartBand; b < band; b += 1) committed[b] = nextHashes[b];
+      }
     } catch (err) {
+      entry.bandHashes = committed;
+      entry.contentHash = digestBandHashes(committed, bytes.byteLength);
       throw airAssemblyError(
         AIR_ASSEMBLY_ERROR.TEXTURE_MANAGER_FAILED,
         `createAssemblyTexturePipeline: updateSubTexture failed for page ${page.pageIndex} (${reason}): ${errorMessage(err)}`,
         { cause: err },
       );
     }
-    frameUploads += 1;
-    totalUploads += 1;
+    entry.bandHashes = nextHashes;
     entry.signature = signature;
     entry.pageRef = page;
     entry.dataRef = page.data;
-    entry.contentHash = knownHash !== undefined ? knownHash : computeContentHash(bytes);
-    entry.contentToken = tokenOf(page);
+    entry.contentHash = digestBandHashes(nextHashes, bytes.byteLength);
+    entry.contentToken = token;
     return true;
   }
 
@@ -1238,6 +1311,7 @@ export function createAssemblyTexturePipeline(options = {}) {
     const bytes = asByteView(page.data);
     if (!bytes) return null;
     const signature = structuralSignature(page);
+    const layout = bandLayoutFor(page.width, page.height, format);
     if (!entry) {
       let texId;
       try {
@@ -1256,6 +1330,7 @@ export function createAssemblyTexturePipeline(options = {}) {
           { cause: err },
         );
       }
+      const bandHashes = hashBands(bytes, layout.bandCount, layout.bandBytes, null);
       entry = {
         texId,
         width: page.width,
@@ -1264,7 +1339,9 @@ export function createAssemblyTexturePipeline(options = {}) {
         signature,
         pageRef: page,
         dataRef: page.data,
-        contentHash: computeContentHash(bytes),
+        bandHeight: PAGE_BAND_HEIGHT,
+        bandHashes,
+        contentHash: digestBandHashes(bandHashes, bytes.byteLength),
         contentToken: tokenOf(page),
       };
       entries.set(pageIndex, entry);
@@ -1272,37 +1349,12 @@ export function createAssemblyTexturePipeline(options = {}) {
       totalUploads += 1;
       return entry;
     }
-    if (entry.signature !== signature) {
-      // Page identity, counter, shelf or buffer changed: content definitely changed.
-      pushFullPageUpload(entry, page, signature, 'content-changed');
-      return entry;
-    }
-    if (!pageTracker) {
-      // No atlas mutation tracking available: fall back to hashing on every sync.
-      const hash = computeContentHash(bytes);
-      if (hash !== entry.contentHash) {
-        pushFullPageUpload(entry, page, signature, 'content-changed', hash);
-      } else {
-        entry.contentHash = hash;
-        entry.pageRef = page;
-        entry.dataRef = page.data;
-      }
-      return entry;
-    }
     const token = tokenOf(page);
-    if (token !== entry.contentToken) {
-      // Atlas generation advanced without a structural change (for example an explicit
-      // invalidation after raw out-of-band page edits): re-hash this page to verify content.
-      const hash = computeContentHash(bytes);
-      if (hash !== entry.contentHash) {
-        pushFullPageUpload(entry, page, signature, 'content-changed', hash);
-      } else {
-        entry.contentHash = hash;
-        entry.contentToken = token;
-        entry.pageRef = page;
-        entry.dataRef = page.data;
-      }
+    if (pageTracker && entry.signature === signature && token === entry.contentToken) {
+      return entry;
     }
+    const nextHashes = hashBands(bytes, layout.bandCount, layout.bandBytes, new Uint32Array(layout.bandCount));
+    pushChangedBandSpans(entry, page, bytes, layout, nextHashes, signature, token, 'content-changed');
     return entry;
   }
 
