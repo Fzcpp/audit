@@ -25,9 +25,9 @@
  * Literal expectations are derived from CSS spec semantics (box model, flex
  * grow distribution, percentage resolution, color channel normalization,
  * cubic-bezier easing, matrix composition) and were cross-checked against the
- * committed wasm; nothing here compares a function to itself. No
- * `values.mjs` / `resolver.mjs` / `StyleResolver` import exists anywhere in
- * this file or its import graph.
+ * committed wasm; nothing here compares a function to itself. Every import
+ * specifier in this file and in its adapter import graph stays inside an exact
+ * positive allowlist (no retired JS value parser / style resolver).
  */
 
 import test from 'node:test';
@@ -384,17 +384,80 @@ test('KT29 kernel surface: committed dist wasm exports the style/layout/value/in
   assert.equal(EXPORTS.air_layout_abi_version(), 2);
 });
 
-test('KT29 hygiene: test file and its adapter import graph never touch values.mjs / resolver.mjs / StyleResolver', () => {
+const KT29_TEST_IMPORT_ALLOWLIST = new Set([
+  'node:assert/strict',
+  'node:fs',
+  'node:test',
+  'node:url',
+  '../../src/air-contracts/style-record-v2.mjs',
+  '../../src/air-contracts/style-side-tables-core.mjs',
+  '../../src/air-contracts/ust1-codec.mjs',
+  '../../src/air-runtime/anim-kernel-adapter.mjs',
+  '../../src/air-style/kernel-resolver.mjs',
+  '../../src/air-style/kernel-tree-encode.mjs',
+  '../../src/air-style/style-core-adapter.mjs',
+  '../../src/air-style/value-core-adapter.mjs',
+  '../../src/air-vnode/inline-core-adapter.mjs',
+  '../../src/air-vnode/style.mjs',
+  '../../tools/air-compiler/precompiled-rules.mjs',
+]);
+
+const KT29_IMPORT_GRAPH_ALLOWLIST = new Set([
+  'src/air-contracts/style-record-v2.mjs',
+  'src/air-contracts/style-side-tables-codec.mjs',
+  'src/air-contracts/style-side-tables-core.mjs',
+  'src/air-contracts/style-side-tables-validate.mjs',
+  'src/air-contracts/ust1-codec.mjs',
+  'src/air-contracts/vnode-contract.mjs',
+  'src/air-kernel-bridge/style-kernel-bridge.mjs',
+  'src/air-kernel-core/capability-router.mjs',
+  'src/air-kernel-core/core-loader.mjs',
+  'src/air-kernel-core/handoff-segments.mjs',
+  'src/air-runtime/anim-kernel-adapter.mjs',
+  'src/air-style/kernel-common.mjs',
+  'src/air-style/kernel-resolver.mjs',
+  'src/air-style/kernel-rules.mjs',
+  'src/air-style/kernel-tree-encode.mjs',
+  'src/air-style/selector.mjs',
+  'src/air-style/style-core-adapter.mjs',
+  'src/air-style/value-core-adapter.mjs',
+  'src/air-vnode/helpers.mjs',
+  'src/air-vnode/inline-core-adapter.mjs',
+  'src/air-vnode/style.mjs',
+  'src/viewport-env/safe-area.mjs',
+  'tools/air-compiler/precompiled-rules.mjs',
+]);
+
+function isAllowlistedImport(specifier, allowlist) {
+  return allowlist.has(specifier);
+}
+
+test('KT29 hygiene: test file and its adapter import graph stay inside the positive import allowlists', () => {
   const source = readFileSync(fileURLToPath(import.meta.url), 'utf8');
   assert.equal(source.includes('\r'), false, 'test file must be LF only');
 
-  // Scan the test's own import statements (not comments) for the banned oracle
-  // modules and the JS StyleResolver class.
+  // Scan the test's own import statements (not comments) against the exact
+  // positive allowlist and reject a forged specifier in the predicate itself.
   const importSpecRe = /(?:^|\n)\s*import\b[^;]*?from\s+['"]([^'"]+)['"]/g;
-  for (const match of source.matchAll(importSpecRe)) {
-    const spec = match[1];
-    assert.equal(/(^|\/)(values|resolver)\.mjs$/.test(spec), false, `test must not import ${spec}`);
+  const testSpecifiers = [...source.matchAll(importSpecRe)].map((match) => match[1]);
+  assert.ok(testSpecifiers.length >= 10, 'test file declares its static imports');
+  for (const spec of testSpecifiers) {
+    assert.equal(
+      isAllowlistedImport(spec, KT29_TEST_IMPORT_ALLOWLIST),
+      true,
+      `test import specifier must be on the positive allowlist (got ${spec})`,
+    );
   }
+  assert.deepEqual(
+    [...new Set(testSpecifiers)].sort(),
+    [...KT29_TEST_IMPORT_ALLOWLIST].sort(),
+    'test import specifier set equals the positive allowlist',
+  );
+  assert.equal(
+    isAllowlistedImport('./evil-external-value-parser.mjs', KT29_TEST_IMPORT_ALLOWLIST),
+    false,
+    'test allowlist predicate rejects a forged specifier outside the allowlist',
+  );
   assert.equal(/import\s*\{[^}]*\bStyleResolver\b[^}]*\}\s*from/.test(source), false,
     'test must not import StyleResolver');
   assert.equal(/new\s+StyleResolver\b/.test(source), false, 'test must not construct StyleResolver');
@@ -429,16 +492,30 @@ test('KT29 hygiene: test file and its adapter import graph never touch values.mj
       }
       const resolved = parts.join('/');
       assert.equal(
-        /(^|\/)(values|resolver)\.mjs$/.test(resolved),
-        false,
-        `${rel} must not import ${spec} (resolved ${resolved})`,
+        isAllowlistedImport(resolved, KT29_IMPORT_GRAPH_ALLOWLIST),
+        true,
+        `${rel} must only import allowlisted modules (got ${spec} -> ${resolved})`,
       );
       stack.push(resolved);
     }
   }
   assert.ok(visited.size >= 20, `import graph should traverse the adapter modules (visited ${visited.size})`);
-  assert.equal(visited.has('src/air-style/values.mjs'), false);
-  assert.equal(visited.has('src/air-style/resolver.mjs'), false);
+  for (const modulePath of visited) {
+    assert.ok(
+      KT29_IMPORT_GRAPH_ALLOWLIST.has(modulePath),
+      `visited module must be on the positive allowlist (got ${modulePath})`,
+    );
+  }
+  assert.deepEqual(
+    [...visited].sort(),
+    [...KT29_IMPORT_GRAPH_ALLOWLIST].sort(),
+    'import graph module set equals the positive allowlist',
+  );
+  assert.equal(
+    isAllowlistedImport('src/air-style/evil-external-value-parser.mjs', KT29_IMPORT_GRAPH_ALLOWLIST),
+    false,
+    'import graph allowlist predicate rejects a forged module path outside the allowlist',
+  );
 });
 
 // ---- 128-word strict encode/decode contract (literal word values) ----------

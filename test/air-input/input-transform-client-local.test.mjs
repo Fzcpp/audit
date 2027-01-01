@@ -34,7 +34,7 @@ import { doc, el } from '../air-style/helpers.mjs';
 
 // The transform parser lives in the unified value core; bind the committed
 // dist core once so `parseTransform` returns the kernel's {matrix, pctW, pctH}
-// record (the JS values.mjs parser is retired as an oracle).
+// record (the retired JS value parser is not consulted as an oracle).
 const TRANSFORM_CORE_EXPORTS = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(fs.readFileSync(
     new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),

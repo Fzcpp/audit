@@ -1178,12 +1178,39 @@ test('KT08-15 dist export surface, non-writable wasm exports, determinism and mo
   // Module hygiene: this suite never imports the JS value/resolver oracles.
   const source = fs.readFileSync(new URL(import.meta.url), 'utf8');
   assert.equal(source.includes('\r'), false, 'test file uses LF endings only');
-  const importLines = source
-    .split('\n')
-    .filter((line) => /^\s*import\b/.test(line))
-    .join('\n');
-  assert.equal(importLines.includes('air-style/values.mjs'), false, 'must not import air-style/values.mjs');
-  assert.equal(importLines.includes('air-style/resolver.mjs'), false, 'must not import air-style/resolver.mjs');
+  const importSpecifiers = [...source.matchAll(/(?:^|\n)\s*import\b[^;]*?from\s+['"]([^'"]+)['"]/g)]
+    .map((match) => match[1]);
+  const allowedTestImports = new Set([
+    'node:assert/strict',
+    'node:fs',
+    'node:test',
+    '../../src/air-contracts/style-record-v2.mjs',
+    '../../src/air-contracts/style-side-tables-core.mjs',
+    '../../src/air-kernel-bridge/style-kernel-bridge.mjs',
+    '../../src/air-layout/engine.mjs',
+    '../../src/air-layout/rust-layout.mjs',
+    '../../src/air-style/kernel-resolver.mjs',
+    '../../src/air-style/style-core-adapter.mjs',
+    '../../tools/air-compiler/precompiled-rules.mjs',
+  ]);
+  assert.ok(importSpecifiers.length > 0, 'test file declares its static imports');
+  for (const spec of importSpecifiers) {
+    assert.equal(
+      allowedTestImports.has(spec),
+      true,
+      `test import specifier must be on the positive allowlist (got ${spec})`,
+    );
+  }
+  assert.deepEqual(
+    [...new Set(importSpecifiers)].sort(),
+    [...allowedTestImports].sort(),
+    'test import specifier set equals the positive allowlist',
+  );
+  assert.equal(
+    allowedTestImports.has('./evil-external-value-parser.mjs'),
+    false,
+    'allowlist predicate rejects a forged specifier outside the allowlist',
+  );
   assert.equal(/\bnew\s+StyleResolver\b/.test(source), false, 'must not construct StyleResolver');
   assert.ok(source.includes('crates/audit-core/dist/audit_core.wasm'), 'suite pins the committed dist wasm path');
 });
