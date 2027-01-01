@@ -1062,7 +1062,9 @@ export function launcherGameJs(plan) {
   // elementStride=0）校验字符串池（池头 stringCount 与目录 elementCount
   // 一致，与 wx-entry 自带只读 AIR1 解码口径一致），并尽力触达 WXWebAssembly.instantiate
   // （仅当构建时宿主 wasm 已拷入包内对应 plan.wasmUrls；M326 只允许规范核心对
-  // audit-wasm/audit_core.wasm + .wasm.br 两份，逐份按包内路径探针；M341 起探针
+  // audit-wasm/audit_core.wasm + .wasm.br 两份；M275 起启动器探针在引擎 boot 阶段
+  // 只跑一次（probe-only 构建在首个游戏分包加载成功时跑一次，WASM_PROBE_DONE
+  // 守卫），绝不在每个游戏分包加载成功回调里重复实例化两份核心；M341 起探针
   // 主机只用 WXWebAssembly，不再回退 WebAssembly 全局）/
   // wx.loadFont（仅当 options.fontSource 字体已拷入包内对应 plan.fontPath，
   // R2 P2-3：无字体资产时只打 skipped 行，绝不凭空路径触发模拟器 ENOENT
@@ -1161,6 +1163,7 @@ export function launcherGameJs(plan) {
     `${pad}      success: function () {`,
     `${pad}        console.log('[audit-wx-build] subpackage loaded: ' + name);`,
     ...(withAirBoot ? [`${pad}        runAirBoot(name);`] : []),
+    `${pad}        probeWasm();`,
     `${pad}        runProbe(name);`,
     ...(withSubpackageFontProbe ? [`${pad}        probeSubpackageFont(name);`] : []),
     `${pad}      },`,
@@ -1393,6 +1396,7 @@ export function launcherGameJs(plan) {
     '    var onBootOk = function (result) {',
     '      if (result && result.ok === true) {',
     '        ENGINE_BOOT_RESULT = result;',
+    '        probeWasm();',
     '        loadGameSubpackages();',
     '        return;',
     '      }',
@@ -1480,6 +1484,7 @@ export function launcherGameJs(plan) {
     `  var SUBPACKAGES = ${JSON.stringify(names)};`,
     `  var ROOTS = ${JSON.stringify(roots)};`,
     `  var WASM_URLS = ${JSON.stringify(wasmUrls)};`,
+    '  var WASM_PROBE_DONE = false;',
     `  var FONT_PATH = ${JSON.stringify(fontPath)};`,
     ...(hasSubpackageFonts ? [`  var SUBPACKAGE_FONTS = ${JSON.stringify(subpackageFonts)};`] : []),
     ...(hasEngineBundle ? [
@@ -1576,6 +1581,8 @@ export function launcherGameJs(plan) {
     '    }',
     '  }',
     '  function probeWasm() {',
+    '    if (WASM_PROBE_DONE) return;',
+    '    WASM_PROBE_DONE = true;',
     '    try {',
     '      var host = (typeof WXWebAssembly !== \'undefined\' && WXWebAssembly) ? WXWebAssembly : null;',
     "      if (!host || typeof host.instantiate !== 'function') {",
@@ -1627,7 +1634,6 @@ export function launcherGameJs(plan) {
     '  }',
     '  function runProbe(name) {',
     '    probeAir1(name);',
-    '    probeWasm();',
     '    probeLoadFont();',
     '    probeCanvas2d();',
     '  }',
@@ -3138,6 +3144,11 @@ export function parseBuildWxArgs(argv) {
 }
 
 export function usageText() {
+  const coreRequiredCount = AUDIT_CORE_REQUIRED_EXPORTS.length;
+  const coreAllowedCount = AUDIT_CORE_EXPORTS.length;
+  const coreFunctionCount = AUDIT_CORE_REQUIRED_EXPORTS.filter((name) => name !== 'memory').length;
+  const coreMemoryCount = coreRequiredCount - coreFunctionCount;
+  const coreCapMask = `0x${WX_WASM_CORE_CAPABILITY_MASK.toString(16)}`;
   return [
     'Usage:',
     '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <audit_core.wasm[.br]> [--wasm-out <audit-wasm/audit_core.wasm[.br]>]]... [--font <host.ttf> | --probe-font minimal] [--font-out <pkg.ttf>] [--subpackage-font <games/<id>/fonts/<name>.ttf> (--subpackage-font-source <host.ttf> | --subpackage-probe-font minimal)] [--template-html <host.html>] [--site <dir>] [--engine-entry <host.mjs> | --engine-bundle [<host.mjs>]] [--probe-only] [--force]',
@@ -3170,9 +3181,10 @@ export function usageText() {
     'loader paths audit-wasm/audit_core.wasm + audit-wasm/audit_core.wasm.br,',
     'sourced from crates/audit-core/dist or an explicit core override',
     '(options.auditWasmOverrides {core, coreBr} / coreWasmPath / coreBrWasmPath).',
-    'Every default real build (engine bundle) always stages ONLY that pair and',
-    'validates the ABI v5 export surface (322 required) / 0 imports / core ABI /',
-    'byte-identical .wasm.br twin fail-closed in plan; stageAuditWasm:false is',
+    `Every default real build (engine bundle) always stages ONLY that pair and`,
+    `validates the ABI v${WX_WASM_CORE_ABI_VERSION} export surface (${coreRequiredCount} required /`,
+    `${coreAllowedCount} allowed = ${coreFunctionCount} functions + ${coreMemoryCount} memory, caps`,
+    `${coreCapMask}) / 0 imports / core ABI / byte-identical .wasm.br twin fail-closed in plan; stageAuditWasm:false is`,
     'rejected in real builds. --probe-only evidence/test builds stage no wasm',
     'unless the canonical core is explicitly requested (stageAuditWasm:true, a',
     'core override, or canonical --wasm sources). --wasm <host-file> may only name the',
@@ -3234,7 +3246,10 @@ export function usageText() {
     'launcher only calls WXWebAssembly.instantiate / wx.loadFont when the',
     'respective asset was placed in the package; without one it logs',
     '"probe wasm skipped"/"probe loadFont skipped" and never triggers a',
-    'simulator ENOENT error line. A missing host asset file is rejected',
+    'simulator ENOENT error line. The wasm probe runs at most once (engine-bundle',
+    'builds at engine boot after the audit-wasm subpackage loads; probe-only',
+    'builds on the first game subpackage success) and never re-instantiates the',
+    'canonical core pair on every game subpackage load. A missing host asset file is rejected',
     'before anything is written. (Direct options: wasmSources is an array of',
     'canonical audit core host paths and wasmUrls an array of canonical',
     'audit wasm package paths; the single-value wasmSource/wasmUrl M288 compat',
@@ -3262,7 +3277,7 @@ export function usageText() {
     'other wasm source/destination is rejected fail-closed), runs the shared',
     'AIR1 engine-level zero-template boot prewarm (bootWxAuditEngine:',
     'wx-wasm-loader audit-core profile single instantiation of the',
-    'ABI v5 unified core (322 required exports); plain .wasm first, .wasm.br twin fallback,',
+    `ABI v${WX_WASM_CORE_ABI_VERSION} unified core (${coreRequiredCount} required exports); plain .wasm first, .wasm.br twin fallback,`,
     'fail-closed on missing both / ABI mismatch; no kernel session, no',
     'templates) and logs "[audit-wx-engine] boot prewarm ok bootPrewarmMs=...',
     'wasmCoreMs=... moduleLoadMs=... clock=..."; only then does it load',
