@@ -31,7 +31,7 @@ export function buildDocumentFromHtml(fullHtml, defaultView = null) {
   }
 
   const fragment = parseHtmlFragment(html, { ownerDocument: doc });
-  const topNodes = [...fragment.childNodes];
+  const topNodes = fragment.childNodes;
   const docHtml = doc.documentElement;
   const docHead = doc.head;
   const docBody = doc.body;
@@ -43,12 +43,16 @@ export function buildDocumentFromHtml(fullHtml, defaultView = null) {
   // overflow. Pushing children in reverse preserves encounter order:
   // wrapper attributes merge first-wins in document order and non-wrapper
   // nodes land in their sink in the same order the recursive walk used.
-  const stack = [];
+  // Stack frames use parallel node/sink arrays (no per-node frame object).
+  const stackNodes = [];
+  const stackSinks = [];
   for (let i = topNodes.length - 1; i >= 0; i -= 1) {
-    stack.push({ node: topNodes[i], sink: bodyNodes });
+    stackNodes.push(topNodes[i]);
+    stackSinks.push(bodyNodes);
   }
-  while (stack.length > 0) {
-    const { node: c, sink } = stack.pop();
+  while (stackNodes.length > 0) {
+    const c = stackNodes.pop();
+    const sink = stackSinks.pop();
     let target = null;
     if (isHtmlWrapper(c, 'html')) {
       mergeMissingAttrs(docHtml, c);
@@ -63,9 +67,10 @@ export function buildDocumentFromHtml(fullHtml, defaultView = null) {
     if (target === null) {
       sink.push(c);
     } else {
-      const kids = [...c.childNodes];
+      const kids = c.childNodes;
       for (let i = kids.length - 1; i >= 0; i -= 1) {
-        stack.push({ node: kids[i], sink: target });
+        stackNodes.push(kids[i]);
+        stackSinks.push(target);
       }
     }
   }
