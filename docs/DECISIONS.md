@@ -1045,3 +1045,25 @@
 - **可推翻条件**：模型策略（`UnseeFast/deepseek-v4.1-flash-1214`）、弹性并发目标（约 60）、核心收口顺序与目录正名计划的变更**仅用户本人拍板可改**。任何数值硬门放宽、伪造测试/像素/性能通过、把未通过里程碑写成通过、提交 token/私钥或向 `Fzcpp/audit` 强推均不可由本条授权推翻，永远属于红线。
 - **关联**：ADR-023、ADR-024、ADR-025、ADR-026、ADR-027、ADR-028、ADR-029、ADR-030、ADR-031、ADR-032、ADR-033；[`../AGENTS.md`](../AGENTS.md) §1/§1A/§1B/§2A/§2B/§6/§7；[`12-WORKFLOW-PR-FLOW.md`](12-WORKFLOW-PR-FLOW.md) §10（§10.2 弹性并发、§10.4 模型策略）；[`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)；[`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) §3/§4 与 H5；`crates/audit-core/Cargo.toml`、`crates/audit-core/src/`、`crates/audit-core/dist/audit_core.wasm`、`crates/audit-style-kernel/src/values.rs`、`src/air-style/values.mjs`、`src/air-style/value-core-adapter.mjs`、`src/air-kernel-core/core-loader.mjs`【代码实证】。
 - **证据标签汇总**：用户 2027-01-01 模型/并发/核心收口指令标【用户裁决】；COREFLAT 已合入事实（`a65055f9`、`default = []`、`src/` 零 `cfg(feature = "abi-*")`、`dist-v5` 297 函数 / ABI 5 / caps `0x7ffffffe` / 300 exports 含 2 linker global、`values.rs` `skewy` 单参数 bug 位置、非核心 20 个 `dist*` 目录）为本 worktree 实测【代码实证】；STRIP/VALABI/SD 清理/目录正名的完成度与最终导出数、以及 M1/M2/M3/L3/L4 验收当前均未验证，标【未证实待验】，在正式实测前不得宣称通过。
+
+
+**ADR-035（2027-01-01 用户指令）：并发硬上限 32、全员 UnseeFast DeepSeek V4.1 Flash 与零包袱收口**
+
+- **状态**：已批准（用户 2027-01-01 最新明确指令拍板【用户裁决】）。本 ADR 取代 **ADR-034 第 2 项（b）的弹性并发目标约 60**，并**再次确认** ADR-034 第 1 项（a）的全员模型条款；ADR-032/ADR-033/ADR-034 其余条款（架构优先、100% 终态零历史包袱、硬门后置、Tower 日常集成与推送拓扑、核心收口顺序）继续有效；不放宽任何数值硬门，许可证继续为 PolyForm Noncommercial 1.0.0，锁定基线 `c8b2f0486828f30492b4a9345bcd1f486a4a868e`（短 `c8b2f04`）只读纪律不变。
+- **背景与用户原话**：用户 2027-01-01 最新指令：「并行度上限 32，如果能提升并行度尽量提升到 32，全力以赴！」。该指令将并发策略从 ADR-034 的「弹性目标约 60、不设死线」收敛为明确的硬上限 32，并要求在硬上限内尽量把真实有用的并行度提升到 32【用户裁决】。
+- **决策**：
+  1. **（a）并发硬上限 32，取代 ADR-034 弹性目标约 60**：在途后台 agent **硬上限 32**，**worker 与 reviewer 合并计数**；计数以 harness `TaskList` 的实时在跑任务为准，**不以可能陈旧的 roster 条目计数**（roster 历史/已结束条目不得当作在途并发）。**持续目标约 26–30 个真实有用的并行任务**（尽量接近硬上限 32），由 Tower/主管按真实缺口派发；**严禁制造无价值任务凑并发（fake busywork）**——要做有用的工作而不是凑数。ADR-034 第 2 项（b）「弹性保持约 60、不设死线」与「取代固定 32 上限」的表述由本条取代；`docs/12` §10.2 与 `AGENTS.md` §1B 第 6 条同步更新。
+  2. **（b）全员模型再次确认：所有 `tower.spawn` 的 worker 与 reviewer 必须显式传 `model: 'UnseeFast/deepseek-v4.1-flash-1214'`**：ADR-034 第 1 项（a）的模型条款继续 100% 有效并由本条再次确认；worker 与 reviewer 一律显式传该模型标识（子代理模型提示同样约束该模型），不得省略 `model` 落到 kimi 默认模型。
+  3. **（c）日常集成拓扑不变（ADR-033）**：worker 按 scope 在各自 worktree 提交且不 push → 独立 Tower reviewer `tower.review` → Tower `tower.merge` 串行合入本地 `audit-tower-base` → Chief 以临时 token `http.extraheader` 并设 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 显式推送 `audit-tower-base:main` 到 `https://github.com/Fzcpp/audit.git`（不推本地 `main`、不推默认 `origin`、不 force-push、不虚报 GitHub PR 必需检查已跑）。不改变 ADR-033 的 Tower 日常合并通道与 Chief 推送职责。
+  4. **（d）零包袱收口不变（ADR-033 / ADR-034）**：100% 终态零历史包袱政策与 ADR-034 的核心收口顺序（STRIP+skewY → VALABI → 非核心 dist 分批物理删除 → 目录正名）继续有效；本 ADR 不新增任何清理完成度声明，未实测的清理/验收事实一律维持【未证实待验】。
+- **与既有 ADR / 文档约定的覆盖、细化与维持关系**：
+  - **取代 ADR-034 第 2 项（b）**：弹性并发目标约 60 / 不设死线由本条硬上限 32（持续目标约 26–30）取代；ADR-034 第 1 项（a）模型条款、第 3/4/5 项（COREFLAT 事实、核心收口顺序、硬门后置与诚实红线）继续有效。
+  - **维持 ADR-032 / ADR-033**：架构优先、迁移期允许回归、逐任务测试延后、性能/计时测试不修不重跑、四类评审阻塞面、每波收尾 commit+push 与 100% 终态零包袱/硬门后置/诚实红线全部维持不变；原 ADR-032 第 6 条「每波最多 32 个并行 worker」的数值巧合不构成旧条款复活，现行口径以本条「worker + reviewer 合并硬上限 32」为准。
+  - **同步文档**：`docs/12-WORKFLOW-PR-FLOW.md` §10（§10.2 并发、§10.4 模型）与 `AGENTS.md` §1B 第 6/7 条同步本条；不修改任何既有 Markdown `#` 标题行。
+- **被否替代方案**：
+  - **维持 ADR-034 弹性目标约 60 / 不设死线**：违背用户「并行度上限 32」最新指令，否决。
+  - **为凑满 32 制造无价值任务（fake busywork）**：违背「做有用的工作而不是凑数」与诚实红线，否决。
+  - **spawn worker/reviewer 时省略 `model` 走默认**：会落到 kimi 默认模型，违背全员 `UnseeFast/deepseek-v4.1-flash-1214` 指令，否决。
+- **可推翻条件**：并发硬上限 32 与持续目标约 26–30、全员显式 `UnseeFast/deepseek-v4.1-flash-1214` 模型策略的变更**仅用户本人拍板可改**。任何数值硬门放宽、伪造测试/像素/性能通过、把未通过里程碑写成通过、提交 token/私钥或向 `Fzcpp/audit` 强推均不可由本条授权推翻，永远属于红线。
+- **关联**：ADR-023、ADR-027、ADR-028、ADR-030、ADR-032、ADR-033、ADR-034；[`../AGENTS.md`](../AGENTS.md) §1/§1A/§1B/§2A/§2B/§6/§7；[`12-WORKFLOW-PR-FLOW.md`](12-WORKFLOW-PR-FLOW.md) §10（§10.2 并发、§10.4 模型）；[`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)；[`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) §3/§4 与 H5；Tower harness `TaskList` 在途任务计数【运行观测】。
+- **证据标签汇总**：用户 2027-01-01「并行度上限 32」与全员模型指令标【用户裁决】；以 harness `TaskList` 实时在跑任务计数（而非陈旧 roster）为运行口径标【运行观测】；ADR-034 既有条款、ADR-033 拓扑与 100% 零包袱政策为既有记录【代码实证】；清理完成度与 M1/M2/M3/L3/L4 验收状态仍为【未证实待验】，在正式实测前不得宣称通过。
