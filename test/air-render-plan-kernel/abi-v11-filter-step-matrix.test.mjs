@@ -1,7 +1,7 @@
 // M478 COMP-1a: abi-v11 per-step filter-matrix table — alongside the 4-float
 // filter-step table the kernel emits one 16-float row per resolved
 // colour-matrix filter step with that step's own 3x3 colour matrix + 3 offset
-// (same f64 math as JS `filterMatrixFor`) and exposes it through
+// (CSS Filter Effects per-function matrices) and exposes it through
 // `air_render_filter_step_matrix_count` / `_ptr` / `_stride_floats` (stride
 // 16 f32: `[itemIndex, stepIndex, matrix 9, offset 3, reserved x2]`).
 // Runs against the committed unified core `crates/audit-core/dist/audit_core.wasm`
@@ -12,12 +12,10 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
-import { filterMatrixFor } from '../../src/air-composite/filters.mjs';
 import {
-  FILTER_KIND_NAME_BY_CODE,
   REPO_ROOT,
   SceneBuilder,
-  buildReference,
+  decodeItemRows,
   runKernelTables,
 } from './helpers.mjs';
 
@@ -106,7 +104,7 @@ function filterStep(overrides = {}) {
 }
 
 /**
- * Convert a compact chain spec list into the JS oracle chain (`{type, value}` /
+ * Convert a compact chain spec list into the scene filter chain (`{type, value}` /
  * structured drop-shadow / url entries) and the matching UST1 filter row.
  */
 function filterPair(specs, urlId = 1) {
@@ -195,17 +193,112 @@ function readFilterStepMatrixRows(result) {
   return rows;
 }
 
-/** f32 vs f64 parity bound: the table stores f32 (round-to-nearest of the
- * f64 oracle); per-entry absolute tolerance 1e-6 covers the 2^-24 relative
+/** f32 vs f64 bound: the table stores f32 (round-to-nearest of the CSS-spec
+ * double math); per-entry absolute tolerance 1e-6 covers the 2^-24 relative
  * rounding plus libm vs V8 trig last-ulp differences. */
 function assertCloseArray(actual, expected, label, tolerance = 1e-6) {
   assert.equal(actual.length, expected.length, `${label}: length`);
   for (let i = 0; i < expected.length; i += 1) {
     assert.ok(
       Math.abs(actual[i] - expected[i]) <= tolerance,
-      `${label}[${i}]: kernel ${actual[i]} vs JS oracle ${expected[i]}`,
+      `${label}[${i}]: kernel ${actual[i]} vs expected ${expected[i]}`,
     );
   }
+}
+
+const LUMA_R = 0.2126;
+const LUMA_G = 0.7152;
+const LUMA_B = 0.0722;
+const COLOR_STEP_TYPES = new Set([
+  'brightness', 'contrast', 'grayscale', 'invert', 'saturate', 'sepia', 'hue-rotate',
+]);
+const FILTER_MAX_OPS = 8;
+
+/** CSS Filter Effects 6.1 per-function colour matrix (3x3 row-major) + offset. */
+function cssFilterStepMatrix(type, value) {
+  switch (type) {
+    case 'brightness': {
+      const v = Math.max(0, value);
+      return { matrix: [v, 0, 0, 0, v, 0, 0, 0, v], offset: [0, 0, 0] };
+    }
+    case 'contrast': {
+      const v = Math.max(0, value);
+      const o = 0.5 - 0.5 * v;
+      return { matrix: [v, 0, 0, 0, v, 0, 0, 0, v], offset: [o, o, o] };
+    }
+    case 'grayscale': {
+      const p = Math.min(1, Math.max(0, value));
+      const inv = 1 - p;
+      return {
+        matrix: [
+          inv + LUMA_R * p, LUMA_G * p, LUMA_B * p,
+          LUMA_R * p, inv + LUMA_G * p, LUMA_B * p,
+          LUMA_R * p, LUMA_G * p, inv + LUMA_B * p,
+        ],
+        offset: [0, 0, 0],
+      };
+    }
+    case 'invert': {
+      const p = Math.min(1, Math.max(0, value));
+      const a = 1 - 2 * p;
+      return { matrix: [a, 0, 0, 0, a, 0, 0, 0, a], offset: [p, p, p] };
+    }
+    case 'saturate': {
+      const v = Math.max(0, value);
+      const inv = 1 - v;
+      return {
+        matrix: [
+          inv * LUMA_R + v, inv * LUMA_G, inv * LUMA_B,
+          inv * LUMA_R, inv * LUMA_G + v, inv * LUMA_B,
+          inv * LUMA_R, inv * LUMA_G, inv * LUMA_B + v,
+        ],
+        offset: [0, 0, 0],
+      };
+    }
+    case 'sepia': {
+      const p = Math.min(1, Math.max(0, value));
+      const inv = 1 - p;
+      return {
+        matrix: [
+          inv + p * 0.393, p * 0.769, p * 0.189,
+          p * 0.349, inv + p * 0.686, p * 0.168,
+          p * 0.272, p * 0.534, inv + p * 0.131,
+        ],
+        offset: [0, 0, 0],
+      };
+    }
+    case 'hue-rotate': {
+      const rad = (value * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      return {
+        matrix: [
+          LUMA_R + cos * (1 - LUMA_R) - sin * LUMA_R,
+          LUMA_G - cos * LUMA_G - sin * LUMA_G,
+          LUMA_B - cos * LUMA_B + sin * (1 - LUMA_B),
+          LUMA_R - cos * LUMA_R + sin * 0.143,
+          LUMA_G + cos * (1 - LUMA_G) + sin * 0.140,
+          LUMA_B - cos * LUMA_B - sin * 0.283,
+          LUMA_R - cos * LUMA_R - sin * (1 - LUMA_R),
+          LUMA_G - cos * LUMA_G + sin * LUMA_G,
+          LUMA_B + cos * (1 - LUMA_B) + sin * LUMA_B,
+        ],
+        offset: [0, 0, 0],
+      };
+    }
+    default:
+      throw new Error(`unsupported colour filter type ${type}`);
+  }
+}
+
+/** Expected kernel colour-step list for a fixture chain: the colour-matrix
+ * functions in order, capped at FILTER_MAX_OPS (opacity/blur/url/drop-shadow
+ * never occupy a matrix step). */
+function expectedColorSteps(specs) {
+  return specs
+    .filter(([type]) => COLOR_STEP_TYPES.has(type))
+    .slice(0, FILTER_MAX_OPS)
+    .map(([type, value]) => ({ type, value, ...cssFilterStepMatrix(type, value) }));
 }
 
 // ---------------------------------------------------------------------------
@@ -274,10 +367,10 @@ test('abi-v11 surface: unified core 321 functions / 322 exports (101 air_render_
 });
 
 // ---------------------------------------------------------------------------
-// Per-step matrix parity against JS filterMatrixFor
+// Per-step matrix rows match the CSS Filter Effects per-function matrices
 // ---------------------------------------------------------------------------
 
-test('abi-v11 parity: per-step filter matrix rows match JS filterMatrixFor', () => {
+test('abi-v11: per-step filter matrix rows match CSS filter matrices', () => {
   const kernel = abiV11Kernel();
   const b = new SceneBuilder({ width: 400, height: 240 });
   const cases = [
@@ -344,8 +437,20 @@ test('abi-v11 parity: per-step filter matrix rows match JS filterMatrixFor', () 
   const scene = b.buildJsScene();
   const result = runScene(scene, doc, kernel);
   assert.equal(result.status, STATUS_OK);
-  const { plan } = buildReference(scene);
-  assert.equal(result.itemCount, plan.items.length, 'item count matches JS plan');
+  const items = decodeItemRows(result.items);
+  assert.equal(result.itemCount, 12, 'kernel item count');
+  const filterItems = items.filter((item) => item.role === 7);
+  assert.equal(filterItems.length, 5, '5 kernel filter items');
+  assert.deepEqual(
+    filterItems.map((item) => item.nodeId),
+    [200, 201, 204, 205, 206],
+    'filter items only for chains that emit filter state',
+  );
+  const filterItemIndices = items
+    .map((item, index) => (item.role === 7 ? index : -1))
+    .filter((index) => index >= 0);
+  assert.deepEqual(filterItemIndices, [1, 3, 7, 9, 11], 'filter item paint indices');
+  assert.equal(items.filter((item) => item.role === 1).length, 7, '7 background items');
 
   const stepRows = readFilterStepRows(result);
   const matrixRows = readFilterStepMatrixRows(result);
@@ -358,6 +463,12 @@ test('abi-v11 parity: per-step filter matrix rows match JS filterMatrixFor', () 
   assert.equal(matrixRows.length, 17);
   assert.equal(stepRows.length, 17);
 
+  const emittingCaseByItem = new Map([
+    [filterItemIndices[0], 0],
+    [filterItemIndices[1], 1],
+    [filterItemIndices[4], 6],
+  ]);
+
   for (let i = 0; i < matrixRows.length; i += 1) {
     const row = matrixRows[i];
     const step = stepRows[i];
@@ -368,12 +479,30 @@ test('abi-v11 parity: per-step filter matrix rows match JS filterMatrixFor', () 
     for (const [j, v] of row.reserved.entries()) {
       assert.equal(v, 0, `row ${i}: reserved[${j}] must be 0`);
     }
-    const name = FILTER_KIND_NAME_BY_CODE[step.kind];
-    assert.ok(name, `row ${i}: known step kind ${step.kind}`);
-    const oracle = filterMatrixFor(name, step.value);
-    assertCloseArray(row.matrix, oracle.matrix, `row ${i} (${name}): matrix vs filterMatrixFor`);
-    assertCloseArray(row.offset, oracle.offset, `row ${i} (${name}): offset vs filterMatrixFor`);
+    const caseIndex = emittingCaseByItem.get(row.itemIndex);
+    assert.ok(caseIndex !== undefined, `row ${i}: item ${row.itemIndex} carries a colour chain`);
+    const expectedSteps = expectedColorSteps(cases[caseIndex].filter);
+    const expected = expectedSteps[row.stepIndex];
+    assert.ok(expected, `row ${i}: step index ${row.stepIndex} in expected chain`);
+    assert.equal(step.kind, FILTER_KIND[expected.type], `row ${i}: step kind for ${expected.type}`);
+    assert.ok(
+      Math.abs(step.value - expected.value) <= 1e-6,
+      `row ${i}: step value ${step.value} vs ${expected.value}`,
+    );
+    assertCloseArray(row.matrix, expected.matrix, `row ${i} (${expected.type}): matrix vs CSS spec`);
+    assertCloseArray(row.offset, expected.offset, `row ${i} (${expected.type}): offset vs CSS spec`);
   }
+
+  // Truncated case (item index 3): 8 colour steps survive the 8-op cap even
+  // though the chain carries 9 colour functions (url/drop-shadow/opacity do
+  // not consume a matrix step).
+  const truncatedRows = matrixRows.filter((row) => row.itemIndex === filterItemIndices[1]);
+  assert.equal(truncatedRows.length, 8, 'truncated chain keeps 8 colour steps');
+  assert.deepEqual(
+    truncatedRows.map((row) => row.stepIndex),
+    [0, 1, 2, 3, 4, 5, 6, 7],
+    'truncated chain step indices contiguous',
+  );
 
   // Step indices are contiguous 0..n-1 within each filter item.
   const byItem = new Map();
