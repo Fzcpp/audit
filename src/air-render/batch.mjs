@@ -375,6 +375,48 @@ const FORM_CONTROL_KEYS = Object.freeze(['formControl', 'accentColor', 'formCont
 const PER_SIDE_BORDER_KEYS = Object.freeze(['borderWidths', 'borderWidthTop', 'borderWidthRight', 'borderWidthBottom', 'borderWidthLeft', 'borderColors']);
 const GLYPH_TEXT_SHADOW_KEYS = Object.freeze(['textShadow', 'textShadows', 'textStroke', 'strokeWidth', 'strokeColor']);
 const TEXT_STROKE_KEYS = Object.freeze(['textStroke', 'strokeWidth', 'strokeColor']);
+const SHADOW_SPLIT_WS_RE = /\s/;
+const ORIGIN_SPLIT_RE = /[\s,]+/;
+const ORIGIN_LENGTH_TOKEN_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/;
+const SHADOW_LENGTH_TOKEN_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(px)?$/i;
+const CONIC_LENGTH_TOKEN_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%)?$/i;
+const CONIC_WS_RE = /\s+/;
+const CONIC_AT_DESCRIPTOR_RE = /^at\s+([\s\S]+)$/i;
+const CONIC_STYLE_INT_RE = /^[+-]?\d+$/;
+
+function pickOuterOnce(spec, key) {
+  try {
+    if (spec != null && ownProperty.call(spec, key)) {
+      const outer = spec[key];
+      if (outer !== undefined) return outer;
+    }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; }
+  return undefined;
+}
+
+function pickLenient(spec, inner, key) {
+  const outer = pickOuterOnce(spec, key);
+  if (outer !== undefined) return outer;
+  try {
+    if (inner != null && ownProperty.call(inner, key)) {
+      const nested = inner[key];
+      if (nested !== undefined) return nested;
+    }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; }
+  return undefined;
+}
+
+function pickPlain(spec, inner, key) {
+  if (spec != null && ownProperty.call(spec, key)) {
+    const outer = spec[key];
+    if (outer !== undefined) return outer;
+  }
+  if (inner != null && ownProperty.call(inner, key)) {
+    const nested = inner[key];
+    if (nested !== undefined) return nested;
+  }
+  return undefined;
+}
 
 function hasAnyCarrierKey(spec, inner, keys) {
   // Outer carriers are read through hasOwn by every expander; nested
@@ -1045,29 +1087,73 @@ function normalizeRadii(raw) {
 // - a single 8-length array/view in interleaved corner order
 //   [rxTL, ryTL, rxTR, ryTR, rxBR, ryBR, rxBL, ryBL];
 // - horizontal-only input mirrors into the vertical slot (legacy circles).
-function normalizeRadiiPair(raw, rawY) {
+function normalizeRadiiInto(raw, out) {
+  if (raw === undefined || raw === null) {
+    out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+    return out;
+  }
+  if (typeof raw === 'number') {
+    const r = Math.max(0, finiteOr(raw, 0));
+    out[0] = r; out[1] = r; out[2] = r; out[3] = r;
+    return out;
+  }
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    const len = raw.length;
+    if (len === 1) {
+      const r = Math.max(0, finiteOr(raw[0], 0));
+      out[0] = r; out[1] = r; out[2] = r; out[3] = r;
+      return out;
+    }
+    if (len === 2) {
+      const a = Math.max(0, finiteOr(raw[0], 0));
+      const b = Math.max(0, finiteOr(raw[1], a));
+      out[0] = a; out[1] = b; out[2] = a; out[3] = b;
+      return out;
+    }
+    out[0] = Math.max(0, finiteOr(raw[0], 0));
+    out[1] = Math.max(0, finiteOr(raw[1], 0));
+    out[2] = Math.max(0, finiteOr(raw[2], 0));
+    out[3] = Math.max(0, finiteOr(raw[3], 0));
+    return out;
+  }
+  if (typeof raw === 'object') {
+    out[0] = Math.max(0, finiteOr(raw.tl, 0));
+    out[1] = Math.max(0, finiteOr(raw.tr, 0));
+    out[2] = Math.max(0, finiteOr(raw.br, 0));
+    out[3] = Math.max(0, finiteOr(raw.bl, 0));
+    return out;
+  }
+  out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+  return out;
+}
+
+function normalizeRadiiPairInto(raw, rawY, x, y) {
   if (raw !== undefined && raw !== null
     && (Array.isArray(raw) || ArrayBuffer.isView(raw)) && raw.length >= 8) {
-    const interleavedX = [
-      Math.max(0, finiteOr(raw[0], 0)),
-      Math.max(0, finiteOr(raw[2], 0)),
-      Math.max(0, finiteOr(raw[4], 0)),
-      Math.max(0, finiteOr(raw[6], 0)),
-    ];
-    const interleavedY = [
-      Math.max(0, finiteOr(raw[1], 0)),
-      Math.max(0, finiteOr(raw[3], 0)),
-      Math.max(0, finiteOr(raw[5], 0)),
-      Math.max(0, finiteOr(raw[7], 0)),
-    ];
-    return {
-      x: interleavedX,
-      y: rawY !== undefined && rawY !== null ? normalizeRadii(rawY) : interleavedY,
-    };
+    x[0] = Math.max(0, finiteOr(raw[0], 0));
+    x[1] = Math.max(0, finiteOr(raw[2], 0));
+    x[2] = Math.max(0, finiteOr(raw[4], 0));
+    x[3] = Math.max(0, finiteOr(raw[6], 0));
+    if (rawY !== undefined && rawY !== null) {
+      normalizeRadiiInto(rawY, y);
+    } else {
+      y[0] = Math.max(0, finiteOr(raw[1], 0));
+      y[1] = Math.max(0, finiteOr(raw[3], 0));
+      y[2] = Math.max(0, finiteOr(raw[5], 0));
+      y[3] = Math.max(0, finiteOr(raw[7], 0));
+    }
+    return;
   }
-  const x = normalizeRadii(raw);
-  if (rawY !== undefined && rawY !== null) return { x, y: normalizeRadii(rawY) };
-  return { x, y: x.slice() };
+  normalizeRadiiInto(raw, x);
+  if (rawY !== undefined && rawY !== null) normalizeRadiiInto(rawY, y);
+  else { y[0] = x[0]; y[1] = x[1]; y[2] = x[2]; y[3] = x[3]; }
+}
+
+function normalizeRadiiPair(raw, rawY) {
+  const x = [0, 0, 0, 0];
+  const y = [0, 0, 0, 0];
+  normalizeRadiiPairInto(raw, rawY, x, y);
+  return { x, y };
 }
 
 export function isTexturedRenderKind(kind) {
@@ -1128,34 +1214,59 @@ export function instanceFlagsFromShadow(shadow) {
  * Canonical mapping `{ blur, spread, offsetX|offsetY|x|y, inset }` -> INSTANCE_FLAGS + aExtra slots.
  * `aExtra = [blur, spread, offsetX, offsetY]` applies to the unexpanded element rect.
  */
-export function resolveShadowEncoding(shadow = {}) {
-  const s = shadow && typeof shadow === 'object' ? shadow : {};
-  const blurRaw = s.blur !== undefined ? s.blur : (s.blurRadius !== undefined ? s.blurRadius : s.shadowBlur);
-  const spreadRaw = s.spread !== undefined ? s.spread : s.shadowSpread;
+function resolveShadowEncodingValuesInto(blurRaw, spreadRaw, oxRaw, oyRaw, insetRaw, out) {
   const blur = Math.max(0, finiteOr(blurRaw, 0));
   const spread = finiteOr(spreadRaw, 0);
-  let offsetX;
-  let offsetY;
-  if (Array.isArray(s.offset) && s.offset.length >= 2) {
-    offsetX = finiteOr(s.offset[0], 0);
-    offsetY = finiteOr(s.offset[1], 0);
+  out.blur = blur;
+  out.spread = spread;
+  out.offsetX = finiteOr(oxRaw, 0);
+  out.offsetY = finiteOr(oyRaw, 0);
+  out.inset = insetRaw;
+  out.flags = insetRaw ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW;
+  return out;
+}
+
+function resolveShadowEncodingInto(shadow, out) {
+  const s = shadow && typeof shadow === 'object' ? shadow : null;
+  let blurRaw;
+  let spreadRaw;
+  let offsetRaw;
+  let insetRaw = false;
+  let oxRaw;
+  let oyRaw;
+  if (s) {
+    blurRaw = s.blur !== undefined ? s.blur : (s.blurRadius !== undefined ? s.blurRadius : s.shadowBlur);
+    spreadRaw = s.spread !== undefined ? s.spread : s.shadowSpread;
+    offsetRaw = s.offset;
+    if (Array.isArray(offsetRaw) && offsetRaw.length >= 2) {
+      oxRaw = offsetRaw[0];
+      oyRaw = offsetRaw[1];
+    } else {
+      oxRaw = s.offsetX !== undefined ? s.offsetX : (s.x !== undefined ? s.x : s.shadowOffsetX);
+      oyRaw = s.offsetY !== undefined ? s.offsetY : (s.y !== undefined ? s.y : s.shadowOffsetY);
+    }
+    insetRaw = s.inset === true;
   } else {
-    const ox = s.offsetX !== undefined ? s.offsetX : (s.x !== undefined ? s.x : s.shadowOffsetX);
-    const oy = s.offsetY !== undefined ? s.offsetY : (s.y !== undefined ? s.y : s.shadowOffsetY);
-    offsetX = finiteOr(ox, 0);
-    offsetY = finiteOr(oy, 0);
+    oxRaw = undefined;
+    oyRaw = undefined;
   }
-  const inset = s.inset === true;
+  return resolveShadowEncodingValuesInto(blurRaw, spreadRaw, oxRaw, oyRaw, insetRaw, out);
+}
+
+export function resolveShadowEncoding(shadow = {}) {
+  const out = resolveShadowEncodingInto(shadow, { blur: 0, spread: 0, offsetX: 0, offsetY: 0, inset: false, flags: 0 });
   return {
-    flags: inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW,
-    aExtra: [blur, spread, offsetX, offsetY],
-    inset,
-    blur,
-    spread,
-    offsetX,
-    offsetY,
+    flags: out.flags,
+    aExtra: [out.blur, out.spread, out.offsetX, out.offsetY],
+    inset: out.inset,
+    blur: out.blur,
+    spread: out.spread,
+    offsetX: out.offsetX,
+    offsetY: out.offsetY,
   };
 }
+const SHADOW_ENCODING_SCRATCH = { blur: 0, spread: 0, offsetX: 0, offsetY: 0, inset: false, flags: 0 };
+const CONIC_GEOM_SCRATCH = { fromAngleDeg: 0, centerX: 0, centerY: 0, repeating: false };
 
 function extractStops(spec, inner, gradientSpec, inlineStops) {
   let stops = pickOwn(spec, inner, 'stops');
@@ -1239,7 +1350,7 @@ function conicCenterAxisPx(token, axisSize, fallback) {
       if (t === 'left' || t === 'top') return 0;
       if (t === 'center') return axisSize * 0.5;
       if (t === 'right' || t === 'bottom') return axisSize;
-      const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%)?$/.exec(t);
+      const m = CONIC_LENGTH_TOKEN_RE.exec(t);
       if (!m) return fallback;
       const v = Number(m[1]);
       if (!Number.isFinite(v)) return fallback;
@@ -1295,30 +1406,28 @@ function conicCenterAxisPx(token, axisSize, fallback) {
 // `{ kind:'conic', angleDeg, fromAngleDeg, center:{x,y}, stops, repeating? }`
 // (or the flattened `{ fromAngleDeg, centerX, centerY, stops }`) and this
 // helper / createInstanceFields pack it unchanged.
-export function conicGradientGeometry(gradientSpec, boxW, boxH) {
+function conicGeometryInto(gradientSpec, boxW, boxH, out) {
   const w = Math.max(0, finiteOr(boxW, 0));
   const h = Math.max(0, finiteOr(boxH, 0));
-  const spec = gradientSpec && typeof gradientSpec === 'object' ? gradientSpec : {};
+  const spec = gradientSpec && typeof gradientSpec === 'object' ? gradientSpec : null;
   let fromRaw;
-  try {
-    fromRaw = spec.fromAngleDeg !== undefined ? spec.fromAngleDeg
-      : (spec.angleDeg !== undefined ? spec.angleDeg
-        : (spec.angle !== undefined ? spec.angle : spec.from));
-  } catch (_e) {
-    if (_e instanceof ValueCoreAdapterError) throw _e;
-    fromRaw = undefined;
-  }
-  const fromAngleDeg = finiteOr(fromRaw, 0);
   let centerRaw;
   let descriptorRaw;
   try {
-    centerRaw = spec.center;
-    descriptorRaw = spec.descriptor;
+    if (spec) {
+      fromRaw = spec.fromAngleDeg !== undefined ? spec.fromAngleDeg
+        : (spec.angleDeg !== undefined ? spec.angleDeg
+          : (spec.angle !== undefined ? spec.angle : spec.from));
+      centerRaw = spec.center;
+      descriptorRaw = spec.descriptor;
+    }
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
+    fromRaw = undefined;
     centerRaw = undefined;
     descriptorRaw = undefined;
   }
+  out.fromAngleDeg = finiteOr(fromRaw, 0);
   let cxToken;
   let cyToken;
   try {
@@ -1329,52 +1438,80 @@ export function conicGradientGeometry(gradientSpec, boxW, boxH) {
     } else if (Array.isArray(centerRaw) || ArrayBuffer.isView(centerRaw)) {
       cxToken = centerRaw.length > 0 ? centerRaw[0] : undefined;
       cyToken = centerRaw.length > 1 ? centerRaw[1] : undefined;
-    } else if (typeof centerRaw === 'string' && centerRaw.trim() !== '') {
+    } else if (typeof centerRaw === 'string') {
       const text = centerRaw.trim();
-      const tokens = text.split(/\s+/).filter(Boolean);
-      if (tokens.length === 1) {
-        const low = tokens[0].toLowerCase();
-        if (low === 'top' || low === 'bottom') {
-          cxToken = 'center';
-          cyToken = tokens[0];
-        } else {
-          cxToken = tokens[0];
+      if (text !== '') {
+        const parts = text.split(CONIC_WS_RE);
+        let count = 0;
+        let t0;
+        let t1;
+        for (let i = 0; i < parts.length; i += 1) {
+          const tok = parts[i];
+          if (tok === '') continue;
+          if (count === 0) t0 = tok;
+          else if (count === 1) t1 = tok;
+          count += 1;
+          if (count >= 2) break;
         }
-      } else if (tokens.length >= 2) {
-        const firstLow = tokens[0].toLowerCase();
-        if (firstLow === 'top' || firstLow === 'bottom') {
-          cyToken = tokens[0];
-          cxToken = tokens[1];
-        } else {
-          cxToken = tokens[0];
-          cyToken = tokens[1];
+        if (count === 1) {
+          const low = t0.toLowerCase();
+          if (low === 'top' || low === 'bottom') {
+            cxToken = 'center';
+            cyToken = t0;
+          } else {
+            cxToken = t0;
+          }
+        } else if (count >= 2) {
+          const firstLow = t0.toLowerCase();
+          if (firstLow === 'top' || firstLow === 'bottom') {
+            cyToken = t0;
+            cxToken = t1;
+          } else {
+            cxToken = t0;
+            cyToken = t1;
+          }
         }
       }
     }
-    if (cxToken === undefined) {
-      cxToken = spec.centerX !== undefined ? spec.centerX : spec.cx;
-    }
-    if (cyToken === undefined) {
-      cyToken = spec.centerY !== undefined ? spec.centerY : spec.cy;
+    if (spec) {
+      if (cxToken === undefined) {
+        cxToken = spec.centerX !== undefined ? spec.centerX : spec.cx;
+      }
+      if (cyToken === undefined) {
+        cyToken = spec.centerY !== undefined ? spec.centerY : spec.cy;
+      }
     }
     if ((cxToken === undefined || cyToken === undefined)
-      && typeof descriptorRaw === 'string' && descriptorRaw.trim() !== '') {
-      const m = /^at\s+([\s\S]+)$/i.exec(descriptorRaw.trim());
+      && typeof descriptorRaw === 'string') {
+      const trimmed = descriptorRaw.trim();
+      const m = trimmed !== '' ? CONIC_AT_DESCRIPTOR_RE.exec(trimmed) : null;
       if (m) {
-        const pair = m[1].trim().split(/\s+/).filter(Boolean);
-        if (pair.length === 1) {
-          const low = pair[0].toLowerCase();
+        const rest = m[1].trim();
+        const parts = rest.split(CONIC_WS_RE);
+        let count = 0;
+        let p0;
+        let p1;
+        for (let i = 0; i < parts.length; i += 1) {
+          const tok = parts[i];
+          if (tok === '') continue;
+          if (count === 0) p0 = tok;
+          else if (count === 1) p1 = tok;
+          count += 1;
+          if (count >= 2) break;
+        }
+        if (count === 1) {
+          const low = p0.toLowerCase();
           if (low === 'top' || low === 'bottom') {
             if (cxToken === undefined) cxToken = 'center';
-            if (cyToken === undefined) cyToken = pair[0];
+            if (cyToken === undefined) cyToken = p0;
           } else {
-            if (cxToken === undefined) cxToken = pair[0];
+            if (cxToken === undefined) cxToken = p0;
           }
-        } else if (pair.length >= 2) {
-          const firstLow = pair[0].toLowerCase();
+        } else if (count >= 2) {
+          const firstLow = p0.toLowerCase();
           const keyFirst = firstLow === 'top' || firstLow === 'bottom';
-          if (cxToken === undefined) cxToken = keyFirst ? pair[1] : pair[0];
-          if (cyToken === undefined) cyToken = keyFirst ? pair[0] : pair[1];
+          if (cxToken === undefined) cxToken = keyFirst ? p1 : p0;
+          if (cyToken === undefined) cyToken = keyFirst ? p0 : p1;
         }
       }
     }
@@ -1383,12 +1520,16 @@ export function conicGradientGeometry(gradientSpec, boxW, boxH) {
     cxToken = undefined;
     cyToken = undefined;
   }
-  return {
-    fromAngleDeg,
-    centerX: conicCenterAxisPx(cxToken, w, w * 0.5),
-    centerY: conicCenterAxisPx(cyToken, h, h * 0.5),
-    repeating: spec.repeating === true,
-  };
+  out.centerX = conicCenterAxisPx(cxToken, w, w * 0.5);
+  out.centerY = conicCenterAxisPx(cyToken, h, h * 0.5);
+  return out;
+}
+
+export function conicGradientGeometry(gradientSpec, boxW, boxH) {
+  const out = { fromAngleDeg: 0, centerX: 0, centerY: 0, repeating: false };
+  conicGeometryInto(gradientSpec, boxW, boxH, out);
+  out.repeating = gradientSpec && typeof gradientSpec === 'object' && gradientSpec.repeating === true;
+  return out;
 }
 
 // M900: true when a gradient spec (or a bare spec's flat fields via `pick`)
@@ -1397,18 +1538,19 @@ export function conicGradientGeometry(gradientSpec, boxW, boxH) {
 // CONTRACT_KIND.CONIC_GRAD kind carrier also counts. Never throws.
 function isConicGradientSpec(gradientSpec, pick) {
   try {
-    const carriers = [];
     if (gradientSpec && typeof gradientSpec === 'object') {
-      carriers.push(gradientSpec.kind, gradientSpec.type, gradientSpec.gradientType);
+      if (typeof gradientSpec.kind === 'string' && gradientSpec.kind.trim().toLowerCase() === 'conic') return true;
+      if (typeof gradientSpec.type === 'string' && gradientSpec.type.trim().toLowerCase() === 'conic') return true;
+      if (typeof gradientSpec.gradientType === 'string' && gradientSpec.gradientType.trim().toLowerCase() === 'conic') return true;
     }
     if (typeof pick === 'function') {
       const pk = pick('kind');
       if (typeof pk === 'number' && Math.round(finiteOr(pk, NaN)) === CONIC_GRAD_KIND) return true;
-      if (typeof pk === 'string') carriers.push(pk);
-      carriers.push(pick('type'), pick('gradientType'));
-    }
-    for (const value of carriers) {
-      if (typeof value === 'string' && value.trim().toLowerCase() === 'conic') return true;
+      if (typeof pk === 'string' && pk.trim().toLowerCase() === 'conic') return true;
+      const pt = pick('type');
+      if (typeof pt === 'string' && pt.trim().toLowerCase() === 'conic') return true;
+      const pg = pick('gradientType');
+      if (typeof pg === 'string' && pg.trim().toLowerCase() === 'conic') return true;
     }
     return false;
   } catch (_e) {
@@ -1478,7 +1620,7 @@ function originTokenPxValue(tok, axis, posSize) {
     if (t === 'top') return 0;
     if (t === 'bottom') return base;
   }
-  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(t);
+  const m = ORIGIN_LENGTH_TOKEN_RE.exec(t);
   if (!m) return null;
   const v = Number(m[1]);
   if (!Number.isFinite(v)) return null;
@@ -1490,28 +1632,41 @@ function originTokensOf(value) {
   let yTok;
   try {
     if (typeof value === 'string') {
-      const tokens = value.trim().split(/[\s,]+/).filter((t) => t !== '');
-      if (tokens.length === 0) return null;
-      if (tokens.length === 1) {
-        const low = tokens[0].toLowerCase();
+      const t = value.trim();
+      if (!t) return null;
+      const parts = t.split(ORIGIN_SPLIT_RE);
+      let count = 0;
+      let t0;
+      let t1;
+      for (let i = 0; i < parts.length; i += 1) {
+        const tok = parts[i];
+        if (tok === '') continue;
+        if (count === 0) t0 = tok;
+        else if (count === 1) t1 = tok;
+        count += 1;
+        if (count >= 2) break;
+      }
+      if (count === 0) return null;
+      if (count === 1) {
+        const low = t0.toLowerCase();
         if (low === 'top' || low === 'bottom') {
           xTok = 'center';
-          yTok = tokens[0];
+          yTok = t0;
         } else {
-          xTok = tokens[0];
+          xTok = t0;
           yTok = 'center';
         }
       } else {
-        const first = tokens[0].toLowerCase();
-        const second = tokens[1].toLowerCase();
-        const isH = (t) => t === 'left' || t === 'right';
-        const isV = (t) => t === 'top' || t === 'bottom';
-        if ((isV(first) && !isV(second)) || (isH(second) && !isH(first))) {
-          xTok = tokens[1];
-          yTok = tokens[0];
+        const first = t0.toLowerCase();
+        const second = t1.toLowerCase();
+        const swap = ((first === 'top' || first === 'bottom') && second !== 'top' && second !== 'bottom')
+          || ((second === 'left' || second === 'right') && first !== 'left' && first !== 'right');
+        if (swap) {
+          xTok = t1;
+          yTok = t0;
         } else {
-          xTok = tokens[0];
-          yTok = tokens[1];
+          xTok = t0;
+          yTok = t1;
         }
       }
     } else if (value && typeof value === 'object' && value.length >= 1) {
@@ -1730,9 +1885,9 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   let radiusYRaw = pickOwn(spec, inner, 'aRadiusY');
   if (radiusYRaw === undefined) radiusYRaw = pickOwn(spec, inner, 'radiusY');
   if (radiusYRaw === undefined) radiusYRaw = pickOwn(spec, inner, 'radiiY');
-  const radiiPair = normalizeRadiiPair(radiusRaw, radiusYRaw);
-  fields.aRadius = radiiPair.x;
-  fields.aRadiusY = radiiPair.y;
+  fields.aRadius = [0, 0, 0, 0];
+  fields.aRadiusY = [0, 0, 0, 0];
+  normalizeRadiiPairInto(radiusRaw, radiusYRaw, fields.aRadius, fields.aRadiusY);
 
   if (pickOwn(spec, inner, 'fromStyleFlags') === true) {
     throw new TypeError('air-render: raw style-contract FLAGS must not be copied into aParams.w; use resolveShadowEncoding / instanceFlagsFromShadow');
@@ -1746,7 +1901,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   const opacityRaw = pickOwn(spec, inner, 'opacity');
   let shadowEncoding = null;
   if (shadowSpec) {
-    shadowEncoding = resolveShadowEncoding(shadowSpec);
+    shadowEncoding = resolveShadowEncodingInto(shadowSpec, SHADOW_ENCODING_SCRATCH);
     // Fail closed on the legacy M520 plan shape (f28560b6): role='shadow',
     // flags=0, extra=[0, opacity, blur, spread] with a pre-offset/expanded
     // rect. Current buildRenderPlan emits canonical slots (flags set,
@@ -1838,22 +1993,32 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     aExtra = readVec4(explicitAExtra, VEC4_ZERO);
   } else if ((flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0) {
     if (shadowEncoding) {
-      // M778: resolveShadowEncoding allocates a fresh aExtra array per call.
-      aExtra = shadowEncoding.aExtra;
+      // M837: fresh aExtra array built from the scratch encoding scalars.
+      aExtra = [shadowEncoding.blur, shadowEncoding.spread, shadowEncoding.offsetX, shadowEncoding.offsetY];
     } else if (planShape && planExtra) {
       aExtra = readVec4(planExtra, VEC4_ZERO);
     } else {
       const blurRaw = pickOwn(spec, inner, 'blur');
       const spreadRaw = pickOwn(spec, inner, 'spread');
-      const enc = resolveShadowEncoding({
-        blur: blurRaw !== undefined ? blurRaw : pickOwn(spec, inner, 'shadowBlur'),
-        spread: spreadRaw !== undefined ? spreadRaw : pickOwn(spec, inner, 'shadowSpread'),
-        offset: pickOwn(spec, inner, 'offset') || pickOwn(spec, inner, 'shadowOffset'),
-        offsetX: pickOwn(spec, inner, 'offsetX'),
-        offsetY: pickOwn(spec, inner, 'offsetY'),
-        inset: (flags & INSTANCE_FLAGS.INSET_SHADOW) !== 0,
-      });
-      aExtra = enc.aExtra;
+      const offsetVal = pickOwn(spec, inner, 'offset') || pickOwn(spec, inner, 'shadowOffset');
+      let oxRaw;
+      let oyRaw;
+      if (Array.isArray(offsetVal) && offsetVal.length >= 2) {
+        oxRaw = offsetVal[0];
+        oyRaw = offsetVal[1];
+      } else {
+        oxRaw = pickOwn(spec, inner, 'offsetX');
+        oyRaw = pickOwn(spec, inner, 'offsetY');
+      }
+      const enc = resolveShadowEncodingValuesInto(
+        blurRaw !== undefined ? blurRaw : pickOwn(spec, inner, 'shadowBlur'),
+        spreadRaw !== undefined ? spreadRaw : pickOwn(spec, inner, 'shadowSpread'),
+        oxRaw,
+        oyRaw,
+        (flags & INSTANCE_FLAGS.INSET_SHADOW) !== 0,
+        SHADOW_ENCODING_SCRATCH,
+      );
+      aExtra = [enc.blur, enc.spread, enc.offsetX, enc.offsetY];
     }
   } else if (kind === RENDER_KIND.LINEAR_GRAD) {
     let angleRaw = gradAngleRaw;
@@ -1981,7 +2146,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
     }
     const geomSrc = gradientSpec && typeof gradientSpec === 'object' ? gradientSpec : null;
-    const baseGeom = conicGradientGeometry(geomSrc, posSize[2], posSize[3]);
+    const baseGeom = conicGeometryInto(geomSrc, posSize[2], posSize[3], CONIC_GEOM_SCRATCH);
     let fromRaw = pickOwn(spec, inner, 'fromAngleDeg');
     if (fromRaw === undefined) fromRaw = pickOwn(spec, inner, 'angleDeg');
     if (fromRaw === undefined) fromRaw = pickOwn(spec, inner, 'angle');
@@ -2289,7 +2454,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     }
     if (outlineCandidate) {
       try {
-        outlinePack = normalizeOutlinePackSpec(spec, inner);
+        outlinePack = normalizeOutlinePackSpec(spec, inner, OUTLINE_PACK_SCRATCH);
       } catch (_e) {
         if (_e instanceof ValueCoreAdapterError) throw _e;
         outlinePack = null;
@@ -2500,10 +2665,13 @@ function outlineStyleKeyword(raw) {
   if (raw === undefined || raw === null) return null;
   const t = String(raw).trim().toLowerCase();
   if (!t) return null;
-  // A shorthand string ("2px solid red") contributes only its style token.
   const tokens = t.split(/\s+/);
-  for (const tok of tokens) {
-    if (OUTLINE_DECLARED_STYLES.includes(tok)) return tok;
+  const styles = OUTLINE_DECLARED_STYLES;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    for (let s = 0; s < styles.length; s += 1) {
+      if (styles[s] === tok) return tok;
+    }
   }
   return null;
 }
@@ -2595,7 +2763,18 @@ export function normalizeOutlineSpec(raw, fallbackColor) {
 // plan item is a pure band instance (its color is the outline color);
 // any other spec paints only when it declares an `outline` object/string/
 // tuple or flat outlineWidths. Never throws.
-function normalizeOutlinePackSpec(spec, inner) {
+function writeOutlineResult(out, valid, present, width, offset, color, style) {
+  out.valid = valid;
+  out.present = present;
+  out.width = width;
+  out.offset = offset;
+  out.color = color;
+  out.style = style;
+  return out;
+}
+
+function normalizeOutlinePackSpec(spec, inner, out) {
+  const result = out || { valid: false, present: false, width: 0, offset: 0, color: undefined, style: undefined };
   try {
     let roleRaw;
     try { roleRaw = pickOwn(spec, inner, 'role'); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; roleRaw = undefined; }
@@ -2605,7 +2784,7 @@ function normalizeOutlinePackSpec(spec, inner) {
     if (!isOutlineRole) {
       let hasOutlineCarrier = true;
       try { hasOutlineCarrier = hasAnyCarrierKey(spec, inner, OUTLINE_KEYS); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; hasOutlineCarrier = true; }
-      if (!hasOutlineCarrier) return { valid: false, present: false };
+      if (!hasOutlineCarrier) return writeOutlineResult(result, false, false);
     }
     let outlineBox = null;
     let declared = false;
@@ -2627,7 +2806,7 @@ function normalizeOutlinePackSpec(spec, inner) {
     } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile pick degrades below */ }
     const hasFlat = flatWidth !== undefined || flatColor !== undefined
       || flatOffset !== undefined || flatStyle !== undefined;
-    if (!declared && !hasFlat && !isOutlineRole) return { valid: false, present: false };
+    if (!declared && !hasFlat && !isOutlineRole) return writeOutlineResult(result, false, false);
     // Precedence: an explicit outline box wins as a whole; flat aliases
     // fill only the fields the box leaves undefined (width precedence
     // still requires a finite positive flat value, via normalizeOutlineSpec).
@@ -2663,7 +2842,7 @@ function normalizeOutlinePackSpec(spec, inner) {
         width: flatWidth, color: flatColor, offset: flatOffset, style: flatStyle,
       }, fallbackColor);
     } else {
-      norm = { valid: false, present: false };
+      norm = writeOutlineResult(result, false, false);
     }
     if (isOutlineRole && !norm.valid) {
       // Pure outline item: width/offset fall back to the plan extra slots
@@ -2694,7 +2873,7 @@ function normalizeOutlinePackSpec(spec, inner) {
       }
       if (roleStyle === null && styleRaw !== undefined && styleRaw !== null) {
         const styleText = typeof styleRaw === 'string' ? styleRaw.trim() : '';
-        if (typeof styleRaw === 'number' || /^[+-]?\d+$/.test(styleText)) {
+        if (typeof styleRaw === 'number' || CONIC_STYLE_INT_RE.test(styleText)) {
           const code = Math.round(Number(styleRaw));
           roleStyle = hasOwn(OUTLINE_STYLE_BY_CODE, code) ? OUTLINE_STYLE_BY_CODE[code] : null;
         } else {
@@ -2702,7 +2881,7 @@ function normalizeOutlinePackSpec(spec, inner) {
         }
       }
       if (roleStyle === null) roleStyle = 'solid';
-      const stylePaints = roleStyle === 'solid' || OUTLINE_PAINT_STYLES.includes(roleStyle);
+      const stylePaints = roleStyle === 'solid' || OUTLINE_PAINT_STYLES.indexOf(roleStyle) >= 0;
       if (Number.isFinite(wRaw) && wRaw > 0 && stylePaints) {
         const offsetN = Number.isFinite(oRaw)
           ? Math.max(-MAX_OUTLINE_OFFSET_PX, Math.min(MAX_OUTLINE_OFFSET_PX, oRaw))
@@ -2710,25 +2889,25 @@ function normalizeOutlinePackSpec(spec, inner) {
         let col = null;
         try { col = resolveShadowLayerColor(fallbackColor); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; col = null; }
         if (col && col[3] > 0) {
-          norm = {
-            valid: true,
-            present: true,
-            width: Math.min(wRaw, MAX_OUTLINE_WIDTH_PX),
-            offset: offsetN,
-            color: col,
-            style: roleStyle,
-          };
+          norm = writeOutlineResult(
+            result, true, true,
+            Math.min(wRaw, MAX_OUTLINE_WIDTH_PX), offsetN, col, roleStyle,
+          );
         }
       } else if (Number.isFinite(wRaw) && wRaw > 0 && !stylePaints) {
-        return { valid: false, present: true };
+        return writeOutlineResult(result, false, true);
       }
+    }
+    if (norm !== result) {
+      return writeOutlineResult(result, norm.valid, norm.present, norm.width, norm.offset, norm.color, norm.style);
     }
     return norm;
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
-    return { valid: false, present: false };
+    return writeOutlineResult(result, false, false);
   }
 }
+const OUTLINE_PACK_SCRATCH = { valid: false, present: false, width: 0, offset: 0, color: undefined, style: undefined };
 
 // M852: one BOX-family spec plus its CSS outline expands to outline copy +
 // fill: the outline band paints beneath the element box (CSS paints outline
@@ -2757,20 +2936,7 @@ export function expandOutlineSpecs(spec) {
   try {
     if (!hasAnyCarrierKey(spec, inner, OUTLINE_KEYS)) return [spec];
   } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile `in` trap: full path */ }
-  const pickOuter = (key) => {
-    try {
-      if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
-    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* fall through to nested */ }
-    return undefined;
-  };
-  const pick = (key) => {
-    const outer = pickOuter(key);
-    if (outer !== undefined) return outer;
-    try {
-      if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
-    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
-    return undefined;
-  };
+  const pick = (key) => pickLenient(spec, inner, key);
   let kindRaw = pick('kind');
   if (kindRaw === undefined) {
     const params = pick('aParams');
@@ -2794,7 +2960,7 @@ export function expandOutlineSpecs(spec) {
   } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return [spec]; }
   let norm = null;
   try {
-    norm = normalizeOutlinePackSpec(spec, inner, pick);
+    norm = normalizeOutlinePackSpec(spec, inner);
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     norm = null;
@@ -2921,7 +3087,7 @@ function shadowLengthPx(raw) {
     if (typeof raw !== 'string') return NaN;
     const t = raw.trim();
     if (!t) return NaN;
-    const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(px)?$/i.exec(t);
+    const m = SHADOW_LENGTH_TOKEN_RE.exec(t);
     if (!m) return NaN;
     const v = Number(m[1]);
     return Number.isFinite(v) ? v : NaN;
@@ -2958,7 +3124,7 @@ function splitShadowTokens(text) {
     const ch = text[i];
     if (ch === '(') { depth += 1; cur += ch; continue; }
     if (ch === ')') { depth = Math.max(0, depth - 1); cur += ch; continue; }
-    if (depth === 0 && /\s/.test(ch)) {
+    if (depth === 0 && SHADOW_SPLIT_WS_RE.test(ch)) {
       if (cur) { tokens.push(cur); cur = ''; }
       continue;
     }
@@ -3614,37 +3780,42 @@ export function expandShadowSpecs(spec) {
 // numbers (including all zero) stay on the uniform fast path byte-for-
 // byte. Any non-finite / negative component clamps to 0; hostile getters
 // degrade to the fast path. Never throws.
-export function normalizePerSideBorderWidths(spec) {
+export function normalizePerSideBorderWidths(spec, innerArg) {
   try {
     if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return null;
-    const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
-    const pick = (key) => {
-      if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
-      if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
-      return undefined;
-    };
-    const clampSide = (raw) => Math.max(0, finiteOr(raw, 0));
+    const inner = innerArg !== undefined ? innerArg : (spec.fields && typeof spec.fields === 'object' ? spec.fields : null);
     let widths = null;
-    const rawWidths = pick('borderWidths');
+    const rawWidths = pickPlain(spec, inner, 'borderWidths');
     if (Array.isArray(rawWidths) || ArrayBuffer.isView(rawWidths)) {
-      widths = [0, 1, 2, 3].map((i) => clampSide(rawWidths[i]));
+      widths = [
+        Math.max(0, finiteOr(rawWidths[0], 0)),
+        Math.max(0, finiteOr(rawWidths[1], 0)),
+        Math.max(0, finiteOr(rawWidths[2], 0)),
+        Math.max(0, finiteOr(rawWidths[3], 0)),
+      ];
     } else if (typeof rawWidths === 'number' && Number.isFinite(rawWidths)) {
-      const v = clampSide(rawWidths);
+      const v = Math.max(0, finiteOr(rawWidths, 0));
       widths = [v, v, v, v];
     }
     if (widths === null) {
-      const longhands = [pick('borderWidthTop'), pick('borderWidthRight'), pick('borderWidthBottom'), pick('borderWidthLeft')];
-      if (longhands.some((v) => v !== undefined)) {
+      const l0 = pickPlain(spec, inner, 'borderWidthTop');
+      const l1 = pickPlain(spec, inner, 'borderWidthRight');
+      const l2 = pickPlain(spec, inner, 'borderWidthBottom');
+      const l3 = pickPlain(spec, inner, 'borderWidthLeft');
+      if (l0 !== undefined || l1 !== undefined || l2 !== undefined || l3 !== undefined) {
         widths = [
-          clampSide(longhands[0]),
-          clampSide(longhands[1]),
-          clampSide(longhands[2]),
-          clampSide(longhands[3]),
+          Math.max(0, finiteOr(l0, 0)),
+          Math.max(0, finiteOr(l1, 0)),
+          Math.max(0, finiteOr(l2, 0)),
+          Math.max(0, finiteOr(l3, 0)),
         ];
       }
     }
     if (widths === null) return null;
-    const [t, r, b, l] = widths;
+    const t = widths[0];
+    const r = widths[1];
+    const b = widths[2];
+    const l = widths[3];
     if (t === r && r === b && b === l) return null;
     if (!(t > 0) && !(r > 0) && !(b > 0) && !(l > 0)) return null;
     return widths;
@@ -3666,44 +3837,46 @@ export function normalizePerSideBorderWidths(spec) {
 // equivalent sides are uniform — fully transparent sides compare equal
 // regardless of their rgb because that difference is invisible — so only
 // a real visible difference opens the strip path. Never throws.
-function normalizePerSideBorderColors(spec) {
+function normalizePerSideBorderColors(spec, innerArg) {
   try {
     if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return null;
-    const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
-    const pick = (key) => {
-      if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
-      if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
-      return undefined;
-    };
-    const raw = pick('borderColors');
+    const inner = innerArg !== undefined ? innerArg : (spec.fields && typeof spec.fields === 'object' ? spec.fields : null);
+    const raw = pickPlain(spec, inner, 'borderColors');
     if (!Array.isArray(raw) && !ArrayBuffer.isView(raw)) return null;
     if (raw.length < 4) return null;
     let fallback = null;
     try {
-      const singleRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
+      const singleA = pickPlain(spec, inner, 'aBorderColor');
+      const singleRaw = singleA !== undefined ? singleA : pickPlain(spec, inner, 'borderColor');
       fallback = singleRaw !== undefined ? parseColor(singleRaw) : [0, 0, 0, 0];
     } catch (_e) {
       if (_e instanceof ValueCoreAdapterError) throw _e;
       return null;
     }
-    const colors = [];
+    const colors = new Array(4);
     for (let i = 0; i < 4; i += 1) {
       const entry = raw[i];
       if (entry === undefined || entry === null) {
-        colors.push(fallback.slice());
+        colors[i] = fallback.slice();
         continue;
       }
       try {
-        colors.push(parseColor(entry));
+        colors[i] = parseColor(entry);
       } catch (_e) {
         if (_e instanceof ValueCoreAdapterError) throw _e;
-        colors.push(fallback.slice());
+        colors[i] = fallback.slice();
       }
     }
-    const first = colors[0][3] > 0 ? colors[0] : [0, 0, 0, 0];
+    const c0 = colors[0];
+    const first0 = c0[3] > 0 ? c0[0] : 0;
+    const first1 = c0[3] > 0 ? c0[1] : 0;
+    const first2 = c0[3] > 0 ? c0[2] : 0;
+    const first3 = c0[3] > 0 ? c0[3] : 0;
     for (let i = 1; i < 4; i += 1) {
-      const c = colors[i][3] > 0 ? colors[i] : [0, 0, 0, 0];
-      if (c[0] !== first[0] || c[1] !== first[1] || c[2] !== first[2] || c[3] !== first[3]) return colors;
+      const c = colors[i];
+      const vis = c[3] > 0;
+      if ((vis ? c[0] : 0) !== first0 || (vis ? c[1] : 0) !== first1
+        || (vis ? c[2] : 0) !== first2 || (vis ? c[3] : 0) !== first3) return colors;
     }
     return null;
   } catch (_e) {
@@ -3716,36 +3889,30 @@ function normalizePerSideBorderColors(spec) {
 // (`borderWidths` absent or four equal), mirroring createInstanceFields'
 // precedence: `borderWidth`, then `border` (array or scalar), then the
 // packed `extra` / `aExtra` border slot of the kind. Clamped >= 0.
-function uniformBorderWidth(pick, borderSlot) {
-  const bwRaw = pick('borderWidth');
+function uniformBorderWidth(spec, inner, borderSlot) {
+  const bwRaw = pickPlain(spec, inner, 'borderWidth');
   if (bwRaw !== undefined) return Math.max(0, finiteOr(bwRaw, 0));
-  const borderRaw = pick('border');
+  const borderRaw = pickPlain(spec, inner, 'border');
   if (borderRaw !== undefined) {
     return Array.isArray(borderRaw)
       ? Math.max(0, finiteOr(borderRaw[0], 0))
       : Math.max(0, finiteOr(borderRaw, 0));
   }
-  const extraRaw = pick('extra') !== undefined ? pick('extra') : pick('aExtra');
+  const extraOne = pickPlain(spec, inner, 'extra');
+  const extraRaw = extraOne !== undefined ? extraOne : pickPlain(spec, inner, 'aExtra');
   if (borderSlot >= 0 && extraRaw && typeof extraRaw.length === 'number' && extraRaw.length > borderSlot) {
     return Math.max(0, finiteOr(extraRaw[borderSlot], 0));
   }
   return 0;
 }
 
-function perSideSpecCtx(spec) {
-  const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
-  const pick = (key) => {
-    if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
-    if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
-    return undefined;
-  };
-  let kindRaw = pick('kind');
+function perSideSpecKind(spec, inner) {
+  let kindRaw = pickPlain(spec, inner, 'kind');
   if (kindRaw === undefined) {
-    const params = pick('aParams');
+    const params = pickPlain(spec, inner, 'aParams');
     kindRaw = params ? params[0] : undefined;
   }
-  const kind = kindRaw !== undefined ? Math.round(finiteOr(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
-  return { inner, pick, kind };
+  return kindRaw !== undefined ? Math.round(finiteOr(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
 }
 
 // M996: index of the border-width slot inside a kind's `extra`/`aExtra`
@@ -3770,22 +3937,28 @@ function perSideBorderSlotIndex(kind) {
 // `borderW > 0 && bCol.a > 0` plus the zeroed scalar keep any ring off,
 // and radial has no ring branch to begin with). Identity specs
 // (non-objects / arrays / typed views) pass through. Never throws.
-function stripPerSideBorders(spec) {
+function clearBorderSlotArray(raw, borderSlot) {
+  if (borderSlot < 0 || !raw || typeof raw.length !== 'number' || raw.length < 1) return raw;
+  return [
+    borderSlot === 0 ? 0 : finiteOr(raw[0], 0),
+    borderSlot === 1 ? 0 : finiteOr(raw[1], 0),
+    borderSlot === 2 ? 0 : finiteOr(raw[2], 0),
+    borderSlot === 3 ? 0 : finiteOr(raw[3], 0),
+  ];
+}
+
+function stripPerSideBorders(spec, inner, borderSlot, kind) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return spec;
   try {
-    let borderSlot = 0;
-    try {
-      borderSlot = perSideBorderSlotIndex(perSideSpecCtx(spec).kind);
-    } catch (_e) {
-      if (_e instanceof ValueCoreAdapterError) throw _e;
-      borderSlot = 0;
+    let slot = borderSlot;
+    if (slot === undefined) {
+      try {
+        slot = perSideBorderSlotIndex(kind !== undefined ? kind : perSideSpecKind(spec, inner));
+      } catch (_e) {
+        if (_e instanceof ValueCoreAdapterError) throw _e;
+        slot = 0;
+      }
     }
-    const clearBorderSlot = (raw) => {
-      if (borderSlot < 0 || !raw || typeof raw.length !== 'number' || raw.length < 1) return raw;
-      const out = [0, 1, 2, 3].map((i) => finiteOr(raw[i], 0));
-      out[borderSlot] = 0;
-      return out;
-    };
     const copy = { ...spec };
     delete copy.borderColors;
     delete copy.borderWidths;
@@ -3803,14 +3976,14 @@ function stripPerSideBorders(spec) {
       delete fieldsCopy.borderWidthLeft;
       if (fieldsCopy.borderWidth !== undefined) fieldsCopy.borderWidth = 0;
       if (fieldsCopy.border !== undefined) delete fieldsCopy.border;
-      if (fieldsCopy.extra !== undefined) fieldsCopy.extra = clearBorderSlot(fieldsCopy.extra);
-      if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = clearBorderSlot(fieldsCopy.aExtra);
+      if (fieldsCopy.extra !== undefined) fieldsCopy.extra = clearBorderSlotArray(fieldsCopy.extra, slot);
+      if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = clearBorderSlotArray(fieldsCopy.aExtra, slot);
       copy.fields = fieldsCopy;
     }
     if (copy.borderWidth !== undefined) copy.borderWidth = 0;
     if (copy.border !== undefined) delete copy.border;
-    if (copy.extra !== undefined) copy.extra = clearBorderSlot(copy.extra);
-    if (copy.aExtra !== undefined) copy.aExtra = clearBorderSlot(copy.aExtra);
+    if (copy.extra !== undefined) copy.extra = clearBorderSlotArray(copy.extra, slot);
+    if (copy.aExtra !== undefined) copy.aExtra = clearBorderSlotArray(copy.aExtra, slot);
     return copy;
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
@@ -3871,51 +4044,55 @@ export function expandPerSideBorderSpecs(spec) {
   try {
     if (!hasAnyCarrierKey(spec, readNestedFields(spec), PER_SIDE_BORDER_KEYS)) return [spec];
   } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile `in` trap: full path */ }
+  let inner = null;
+  try {
+    inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+  } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
+    inner = null;
+  }
   let widths = null;
   let colors = null;
-  let ctx = null;
+  let kind = RENDER_KIND.BOX;
   try {
-    widths = normalizePerSideBorderWidths(spec);
-    colors = normalizePerSideBorderColors(spec);
+    widths = normalizePerSideBorderWidths(spec, inner);
+    colors = normalizePerSideBorderColors(spec, inner);
     if (!widths && !colors) return [spec];
-    ctx = perSideSpecCtx(spec);
+    kind = perSideSpecKind(spec, inner);
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
-  if (!ctx) return [spec];
-  const { inner, pick, kind } = ctx;
   if (kind !== RENDER_KIND.BOX && kind !== 0
     && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD
     && kind !== CONIC_GRAD_KIND) return [spec];
+  const borderSlot = perSideBorderSlotIndex(kind);
   try {
-    if (pick('role') === 'form-control' || pick('role') === 'outline' || pick('role') === 'per-side-border') return [spec];
-    let flagsRaw = pick('flags');
+    const role = pickPlain(spec, inner, 'role');
+    if (role === 'form-control' || role === 'outline' || role === 'per-side-border') return [spec];
+    let flagsRaw = pickPlain(spec, inner, 'flags');
     if (flagsRaw === undefined) {
-      const params = pick('aParams');
+      const params = pickPlain(spec, inner, 'aParams');
       flagsRaw = params ? finiteOr(params[3], 0) : 0;
     }
     const flags = sanitizeInstanceFlags(flagsRaw);
     const guardMask = INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW
       | INSTANCE_FLAGS.OUTLINE | INSTANCE_FLAGS.FORM_CONTROL;
     if ((flags & guardMask) !== 0) return [spec];
-    if (pick('outerShadow') === true || pick('insetShadow') === true) return [spec];
-    const shadowObj = pick('shadow');
+    if (pickPlain(spec, inner, 'outerShadow') === true || pickPlain(spec, inner, 'insetShadow') === true) return [spec];
+    const shadowObj = pickPlain(spec, inner, 'shadow');
     if (shadowObj && typeof shadowObj === 'object') return [spec];
-    if (pick('boxShadow') !== undefined || pick('boxShadows') !== undefined) return [spec];
-    if (pick('outline') !== undefined || pick('outlines') !== undefined) return [spec];
-    if (pick('formControl') !== undefined) return [spec];
+    if (pickPlain(spec, inner, 'boxShadow') !== undefined || pickPlain(spec, inner, 'boxShadows') !== undefined) return [spec];
+    if (pickPlain(spec, inner, 'outline') !== undefined || pickPlain(spec, inner, 'outlines') !== undefined) return [spec];
+    if (pickPlain(spec, inner, 'formControl') !== undefined) return [spec];
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
   if (!widths) {
-    // Color-only expansion: widths are uniform (or a scalar broadcast), so
-    // every side shares the scalar width and each visible side still gets
-    // its own single-color strip.
     let scalar = 0;
     try {
-      scalar = uniformBorderWidth(pick, perSideBorderSlotIndex(kind));
+      scalar = uniformBorderWidth(spec, inner, borderSlot);
     } catch (_e) {
       if (_e instanceof ValueCoreAdapterError) throw _e;
       scalar = 0;
@@ -3923,96 +4100,92 @@ export function expandPerSideBorderSpecs(spec) {
     if (!(scalar > 0)) return [spec];
     widths = [scalar, scalar, scalar, scalar];
   }
-  let rect = null;
-  let radii = null;
-  let radiiY = null;
+  let rectX = 0;
+  let rectY = 0;
+  let rectW = 0;
+  let rectH = 0;
+  let radii0 = 0; let radii1 = 0; let radii2 = 0; let radii3 = 0;
+  let radiiY0 = 0; let radiiY1 = 0; let radiiY2 = 0; let radiiY3 = 0;
   try {
-    const posSizeRaw = pick('aPosSize');
-    const rectRaw = pick('rect');
+    const posSizeRaw = pickPlain(spec, inner, 'aPosSize');
+    const rectRaw = pickPlain(spec, inner, 'rect');
     if (posSizeRaw) {
-      rect = readVec4(posSizeRaw, VEC4_ZERO);
+      if (typeof posSizeRaw.length === 'number' && posSizeRaw.length >= 4) {
+        rectX = finiteOr(posSizeRaw[0], 0);
+        rectY = finiteOr(posSizeRaw[1], 0);
+        rectW = finiteOr(posSizeRaw[2], 0);
+        rectH = finiteOr(posSizeRaw[3], 0);
+      }
     } else if (rectRaw && typeof rectRaw.length === 'number') {
-      rect = readVec4(rectRaw, [0, 0, 0, 0]);
+      if (rectRaw.length >= 4) {
+        rectX = finiteOr(rectRaw[0], 0);
+        rectY = finiteOr(rectRaw[1], 0);
+        rectW = finiteOr(rectRaw[2], 0);
+        rectH = finiteOr(rectRaw[3], 0);
+      }
     } else if (rectRaw && typeof rectRaw === 'object') {
-      rect = [
-        finiteOr(rectRaw.x, 0),
-        finiteOr(rectRaw.y, 0),
-        finiteOr(rectRaw.w !== undefined ? rectRaw.w : rectRaw.width, 0),
-        finiteOr(rectRaw.h !== undefined ? rectRaw.h : rectRaw.height, 0),
-      ];
+      rectX = finiteOr(rectRaw.x, 0);
+      rectY = finiteOr(rectRaw.y, 0);
+      rectW = finiteOr(rectRaw.w !== undefined ? rectRaw.w : rectRaw.width, 0);
+      rectH = finiteOr(rectRaw.h !== undefined ? rectRaw.h : rectRaw.height, 0);
     } else {
-      rect = [
-        finiteOr(pick('x'), 0),
-        finiteOr(pick('y'), 0),
-        finiteOr(pick('w') !== undefined ? pick('w') : pick('width'), 0),
-        finiteOr(pick('h') !== undefined ? pick('h') : pick('height'), 0),
-      ];
+      const wRaw = pickPlain(spec, inner, 'w');
+      const hRaw = pickPlain(spec, inner, 'h');
+      rectX = finiteOr(pickPlain(spec, inner, 'x'), 0);
+      rectY = finiteOr(pickPlain(spec, inner, 'y'), 0);
+      rectW = finiteOr(wRaw !== undefined ? wRaw : pickPlain(spec, inner, 'width'), 0);
+      rectH = finiteOr(hRaw !== undefined ? hRaw : pickPlain(spec, inner, 'height'), 0);
     }
-    const radiiRaw = pick('aRadius') !== undefined ? pick('aRadius')
-      : (pick('radius') !== undefined ? pick('radius') : pick('radii'));
-    const radiiYRaw = pick('aRadiusY') !== undefined ? pick('aRadiusY')
-      : (pick('radiusY') !== undefined ? pick('radiusY') : pick('radiiY'));
-    const radiiPair = normalizeRadiiPair(radiiRaw, radiiYRaw);
-    radii = radiiPair.x;
-    radiiY = radiiPair.y;
+    let radiiRaw = pickPlain(spec, inner, 'aRadius');
+    if (radiiRaw === undefined) radiiRaw = pickPlain(spec, inner, 'radius');
+    if (radiiRaw === undefined) radiiRaw = pickPlain(spec, inner, 'radii');
+    let radiiYRaw = pickPlain(spec, inner, 'aRadiusY');
+    if (radiiYRaw === undefined) radiiYRaw = pickPlain(spec, inner, 'radiusY');
+    if (radiiYRaw === undefined) radiiYRaw = pickPlain(spec, inner, 'radiiY');
+    const rxArr = [0, 0, 0, 0];
+    const ryArr = [0, 0, 0, 0];
+    normalizeRadiiPairInto(radiiRaw, radiiYRaw, rxArr, ryArr);
+    radii0 = rxArr[0]; radii1 = rxArr[1]; radii2 = rxArr[2]; radii3 = rxArr[3];
+    radiiY0 = ryArr[0]; radiiY1 = ryArr[1]; radiiY2 = ryArr[2]; radiiY3 = ryArr[3];
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
-  if (!rect || !(rect[2] > 0) || !(rect[3] > 0)) return [spec];
-  const [topW, rightW, bottomW, leftW] = widths;
-  const [bx, by, bw, bh] = rect;
-  // Oversized widths (legal CSS: a border wider than its box) are
-  // clamped to the box so the strips stay pairwise disjoint and a
-  // fragment is never covered twice: the top strip takes
-  // min(topW, bh), the bottom strip takes whatever of the box remains
-  // below it, and the side strips live in the gap between the two
-  // (their heights already self-limit via the max(0, ...) sideH, which
-  // now reads the clamped bands). Left/right share the box width the
-  // same way: the left strip takes min(leftW, bw) and the right strip
-  // takes whatever of the box remains to its right, so two oversized
-  // side borders abut instead of overlapping.
-  const topBand = Math.min(topW, bh);
-  const bottomBand = Math.max(0, Math.min(bottomW, bh - topBand));
-  const sideH = Math.max(0, bh - topBand - bottomBand);
-  const leftBand = Math.min(leftW, bw);
-  const rightBand = Math.min(rightW, Math.max(0, bw - leftBand));
+  if (!(rectW > 0) || !(rectH > 0)) return [spec];
+  const topW = widths[0];
+  const rightW = widths[1];
+  const bottomW = widths[2];
+  const leftW = widths[3];
+  const topBand = Math.min(topW, rectH);
+  const bottomBand = Math.max(0, Math.min(bottomW, rectH - topBand));
+  const sideH = Math.max(0, rectH - topBand - bottomBand);
+  const leftBand = Math.min(leftW, rectW);
+  const rightBand = Math.min(rightW, Math.max(0, rectW - leftBand));
   let fill = null;
   try {
-    fill = stripPerSideBorders(spec);
+    fill = stripPerSideBorders(spec, inner, borderSlot, kind);
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
   if (!fill || typeof fill !== 'object') return [spec];
-  const stripCandidates = [
-    topW > 0 && topBand > 0 ? { side: 0, rect: [bx, by, bw, topBand], radius: [radii[0], radii[1], 0, 0], radiusY: [radiiY[0], radiiY[1], 0, 0], width: topW } : null,
-    bottomW > 0 && bottomBand > 0 ? { side: 2, rect: [bx, by + bh - bottomBand, bw, bottomBand], radius: [0, 0, radii[2], radii[3]], radiusY: [0, 0, radiiY[2], radiiY[3]], width: bottomW } : null,
-    leftW > 0 && leftBand > 0 && sideH > 0 ? { side: 3, rect: [bx, by + topBand, leftBand, sideH], radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0], width: leftW } : null,
-    rightW > 0 && rightBand > 0 && sideH > 0 ? { side: 1, rect: [bx + bw - rightBand, by + topBand, rightBand, sideH], radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0], width: rightW } : null,
-  ];
-  const strips = [];
-  for (let c = 0; c < stripCandidates.length; c += 1) {
-    const s = stripCandidates[c];
-    if (s && s.rect[2] > 0 && s.rect[3] > 0 && (!colors || colors[s.side][3] > 0)) strips[strips.length] = s;
-  }
-  if (strips.length === 0) return [spec];
-  const borderColorRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
+
+  const hasTop = topW > 0 && topBand > 0 && (!colors || colors[0][3] > 0);
+  const hasBottom = bottomW > 0 && bottomBand > 0 && (!colors || colors[2][3] > 0);
+  const hasLeft = leftW > 0 && leftBand > 0 && sideH > 0 && (!colors || colors[3][3] > 0);
+  const hasRight = rightW > 0 && rightBand > 0 && sideH > 0 && (!colors || colors[1][3] > 0);
+  const stripTotal = (hasTop ? 1 : 0) + (hasBottom ? 1 : 0) + (hasLeft ? 1 : 0) + (hasRight ? 1 : 0);
+  if (stripTotal === 0) return [spec];
   let borderColor = null;
   try {
+    const bcA = pickPlain(spec, inner, 'aBorderColor');
+    const borderColorRaw = bcA !== undefined ? bcA : pickPlain(spec, inner, 'borderColor');
     borderColor = borderColorRaw !== undefined ? parseColor(borderColorRaw) : null;
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     borderColor = null;
   }
-  // Resolve the box's local transform frame once from the full box rect.
-  // Shader vertex mapping is screen = pos.xy + o + M*(pLocal - o) + t, where
-  // pLocal is measured from the instance's own rect top-left. For a strip at
-  // box-local offset d = (dx, dy), a point pStrip in strip-local coords is
-  // pBox = d + pStrip in box-local coords, so setting
-  //   stripPos.xy = boxPos.xy + M*d
-  // gives screenStrip = boxPos.xy + M*d + o + M*(pStrip - o) + t
-  //                   = boxPos.xy + o + M*(d + pStrip - o) + t (exact match).
+
   let boxFields = null;
   try {
     boxFields = createInstanceFields(fill, null);
@@ -4031,13 +4204,30 @@ export function expandPerSideBorderSpecs(spec) {
   const boxMatM12 = boxMat1[2];
   const boxMatM13 = boxMat1[3];
   const paintColor = borderColor ? borderColor.slice() : [0, 0, 0, 0];
-  const stripTotal = strips.length;
   const out = new Array(stripTotal + 1);
   out[0] = fill;
-  for (let s = 0; s < stripTotal; s += 1) {
-    const strip = strips[s];
-    const stripRect = strip.rect;
-    const sideColor = colors ? colors[strip.side] : paintColor;
+  let s = 0;
+  for (let c = 0; c < 4; c += 1) {
+    let present = false;
+    let sx = 0; let sy = 0; let sw = 0; let sh = 0;
+    let r0 = 0; let r1 = 0; let r2 = 0; let r3 = 0;
+    let ry0 = 0; let ry1 = 0; let ry2 = 0; let ry3 = 0;
+    if (c === 0 && hasTop) {
+      present = true; sx = rectX; sy = rectY; sw = rectW; sh = topBand;
+      r0 = radii0; r1 = radii1; r2 = 0; r3 = 0;
+      ry0 = radiiY0; ry1 = radiiY1; ry2 = 0; ry3 = 0;
+    } else if (c === 1 && hasBottom) {
+      present = true; sx = rectX; sy = rectY + rectH - bottomBand; sw = rectW; sh = bottomBand;
+      r0 = 0; r1 = 0; r2 = radii2; r3 = radii3;
+      ry0 = 0; ry1 = 0; ry2 = radiiY2; ry3 = radiiY3;
+    } else if (c === 2 && hasLeft) {
+      present = true; sx = rectX; sy = rectY + topBand; sw = leftBand; sh = sideH;
+    } else if (c === 3 && hasRight) {
+      present = true; sx = rectX + rectW - rightBand; sy = rectY + topBand; sw = rightBand; sh = sideH;
+    }
+    if (!present) continue;
+    const sideIndex = c === 0 ? 0 : (c === 1 ? 2 : (c === 2 ? 3 : 1));
+    const sideColor = colors ? colors[sideIndex] : paintColor;
     let copy = null;
     try {
       copy = { ...fill };
@@ -4046,23 +4236,26 @@ export function expandPerSideBorderSpecs(spec) {
       return [spec];
     }
     if (copy === null || typeof copy !== 'object') return [spec];
-    const dx = stripRect[0] - bx;
-    const dy = stripRect[1] - by;
+    const stripDx = sx - rectX;
+    const stripDy = sy - rectY;
     const stripPos = [
-      boxPosX + boxMatM10 * dx + boxMatM12 * dy,
-      boxPosY + boxMatM11 * dx + boxMatM13 * dy,
-      stripRect[2],
-      stripRect[3],
+      boxPosX + boxMatM10 * stripDx + boxMatM12 * stripDy,
+      boxPosY + boxMatM11 * stripDx + boxMatM13 * stripDy,
+      sw,
+      sh,
     ];
     const stripMat2 = boxMat2.slice();
+    const rOut = [r0, r1, r2, r3];
+    const ryOut = [ry0, ry1, ry2, ry3];
+    const rectOut = [sx, sy, sw, sh];
     copy.kind = RENDER_KIND.BOX;
     copy.role = 'per-side-border';
-    copy.rect = strip.rect.slice();
+    copy.rect = rectOut.slice();
     copy.aPosSize = stripPos;
-    copy.radius = strip.radius.slice();
-    copy.aRadius = strip.radius.slice();
-    copy.radiusY = strip.radiusY.slice();
-    copy.aRadiusY = strip.radiusY.slice();
+    copy.radius = rOut.slice();
+    copy.aRadius = rOut.slice();
+    copy.radiusY = ryOut.slice();
+    copy.aRadiusY = ryOut.slice();
     copy.color = sideColor.slice();
     copy.aColor = sideColor.slice();
     copy.extra = [0, 0, 0, 0];
@@ -4073,11 +4266,6 @@ export function expandPerSideBorderSpecs(spec) {
     copy.matrix = boxMat1.slice();
     copy.aMatLoc1 = boxMat1.slice();
     copy.aMatLoc2 = stripMat2;
-    // Drop `opacity` on strip clones: for non-plan specs createInstanceFields
-    // scales `color` alpha by `opacity` (whereas uniform `aBorderColor` alpha
-    // is never scaled there — render-plan already pre-scales borderColor for
-    // plan items, and planShape skips opacity in createInstanceFields). With
-    // opacity removed, packed strip `aColor` alpha equals uniform `aBorderColor.a`.
     delete copy.borderColors;
     delete copy.opacity;
     delete copy.origin;
@@ -4089,12 +4277,12 @@ export function expandPerSideBorderSpecs(spec) {
     if (copy.fields && typeof copy.fields === 'object' && !Array.isArray(copy.fields) && !ArrayBuffer.isView(copy.fields)) {
       const fieldsCopy = { ...copy.fields };
       fieldsCopy.kind = RENDER_KIND.BOX;
-      fieldsCopy.rect = strip.rect.slice();
+      fieldsCopy.rect = rectOut.slice();
       fieldsCopy.aPosSize = stripPos.slice();
-      fieldsCopy.radius = strip.radius.slice();
-      fieldsCopy.aRadius = strip.radius.slice();
-      fieldsCopy.radiusY = strip.radiusY.slice();
-      fieldsCopy.aRadiusY = strip.radiusY.slice();
+      fieldsCopy.radius = rOut.slice();
+      fieldsCopy.aRadius = rOut.slice();
+      fieldsCopy.radiusY = ryOut.slice();
+      fieldsCopy.aRadiusY = ryOut.slice();
       fieldsCopy.color = sideColor.slice();
       fieldsCopy.aColor = sideColor.slice();
       fieldsCopy.extra = [0, 0, 0, 0];
@@ -4116,6 +4304,7 @@ export function expandPerSideBorderSpecs(spec) {
       copy.fields = fieldsCopy;
     }
     out[s + 1] = copy;
+    s += 1;
   }
   return out;
 }
