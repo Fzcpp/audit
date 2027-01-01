@@ -4845,9 +4845,9 @@ export function createAirRuntime(deps) {
     return quads;
   }
 
-  function adaptLayoutResult(node, ctx, result) {
+  function adaptLayoutResult(node, ctx, result, presetOptions) {
     const lines = Array.isArray(result.lines) ? result.lines : [];
-    const options = layoutOptionsFor(node, ctx);
+    const options = presetOptions !== undefined && presetOptions !== null ? presetOptions : layoutOptionsFor(node, ctx);
     const quads = emitGlyphQuadsForLines(node, ctx, lines, options);
     if (quads !== null) {
       if (quads.length === 0) {
@@ -4922,9 +4922,15 @@ export function createAirRuntime(deps) {
     return TEXT_RUN_MEMO_MEASURE_METRICS;
   }
 
-  function readTextRunMemoFontState(atlas) {
+  function readTextRunMemoFontState(atlas, metricsProvider) {
     try {
-      const state = [providerVersionToken(fontEngine)];
+      const state = [
+        providerVersionToken(fontEngine),
+        textRunMemoVersionField(fontEngine, 'epoch'),
+        textRunMemoVersionField(fontEngine, 'fontEpoch'),
+        textRunMemoVersionField(metricsProvider, 'version'),
+        textRunMemoVersionField(metricsProvider, 'epoch'),
+      ];
       let faceOpened = null;
       if (fontEngine && typeof fontEngine === 'object') {
         const rawFaceOpened = fontEngine.faceOpened;
@@ -4939,10 +4945,11 @@ export function createAirRuntime(deps) {
           stats.faceOpened === true,
           stats.atlasGeneration,
           stats.textLayoutKernel,
+          stats.glyphCount,
           stats.atlas && typeof stats.atlas === 'object' ? stats.atlas.pageCount : undefined,
         );
       } else {
-        state.push(undefined, undefined, undefined, undefined, undefined);
+        state.push(undefined, undefined, undefined, undefined, undefined, undefined);
       }
       state.push(
         atlas && typeof atlas.size === 'number' ? atlas.size : undefined,
@@ -4951,6 +4958,16 @@ export function createAirRuntime(deps) {
       return state;
     } catch (_fontStateError) {
       return null;
+    }
+  }
+
+  function textRunMemoVersionField(target, key) {
+    if (!target || (typeof target !== 'object' && typeof target !== 'function')) return undefined;
+    try {
+      const raw = target[key];
+      return typeof raw === 'number' && Number.isFinite(raw) ? raw : (typeof raw === 'string' && raw.length <= 64 ? raw : undefined);
+    } catch (_versionReadError) {
+      return undefined;
     }
   }
 
@@ -5025,7 +5042,7 @@ export function createAirRuntime(deps) {
     const strokeState = stroke
       ? { width: stroke.width, color: [stroke.color[0], stroke.color[1], stroke.color[2], stroke.color[3]] }
       : null;
-    return { values, fontKeys, fontValues, fontList, color, stroke: strokeState, atlas: emitSource.atlas };
+    return { values, fontKeys, fontValues, fontList, color, stroke: strokeState, atlas: emitSource.atlas, metricsProvider: baseOptions.metricsProvider };
   }
 
   function textRunMemoArrayMatches(a, b) {
@@ -5065,7 +5082,7 @@ export function createAirRuntime(deps) {
       );
       if (!Object.is(entry.wideWidth, wideWidth)) return false;
     }
-    const fontState = readTextRunMemoFontState(currentState.atlas);
+    const fontState = readTextRunMemoFontState(currentState.atlas, currentState.metricsProvider);
     if (fontState === null) return false;
     const cachedFontState = entry.fontState;
     if (!Array.isArray(cachedFontState) || cachedFontState.length !== fontState.length) return false;
@@ -5142,10 +5159,13 @@ export function createAirRuntime(deps) {
     const storeTextRunMemo = (node, memoState, wrapBefore, baseOptions, adapted) => {
       if (memo === null || memoState === null || adapted === null || adapted === undefined) return;
       if (typeof adapted !== 'object' || !Array.isArray(adapted.runs)) return;
-      const fontState = readTextRunMemoFontState(memoState.atlas);
+      const fontState = readTextRunMemoFontState(memoState.atlas, memoState.metricsProvider);
       if (fontState === null) return;
       const constrained = wrapBefore !== null && wrapBefore.constrained === true;
       const maxWidth = baseOptions !== null && baseOptions !== undefined ? baseOptions.maxWidth : undefined;
+      // Non-constrained boxes with a finite maxWidth may take the M720 wide
+      // retry on a future wrap; record the wide width whenever it could apply
+      // so a narrowed container never serves the cached single-line result.
       const wideSensitive = wrapBefore !== null && !constrained
         && typeof maxWidth === 'number' && Number.isFinite(maxWidth) && maxWidth > 0;
       let wideWidth;
@@ -5167,7 +5187,7 @@ export function createAirRuntime(deps) {
     const finishOptionsAttempt = (node, ctx, memoState, wrapBefore, baseOptions, result) => {
       if (result === undefined || result === null) return null;
       let adapted = null;
-      if (isLayoutResult(result)) adapted = adaptLayoutResult(node, ctx, result);
+      if (isLayoutResult(result)) adapted = adaptLayoutResult(node, ctx, result, baseOptions);
       else if (isRunResult(result)) adapted = result;
       if (adapted === null) return null;
       storeTextRunMemo(node, memoState, wrapBefore, baseOptions, adapted);
