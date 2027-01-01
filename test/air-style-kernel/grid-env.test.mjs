@@ -27,11 +27,8 @@ import assert from 'node:assert/strict';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { STYLE_V2_SIDE_REF, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
-import { SIDE_TABLE_KIND, SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { SIDE_TABLE_KIND, SIDE_TABLE_REF_WORD, STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { encodeUst1, decodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
-import {
-  STYLE_V2_PAINT_WORD,
-} from '../../src/air-style/style-record-v2-emit.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 import { encodeTree, elementNodeIndices, TREE_FLAG_SAFE_AREA_INSETS } from './tree-encode.mjs';
 import { runKernel } from './wasm.mjs';

@@ -262,10 +262,8 @@ test('M15 P2-2: mid-emit error rolls back interned side rows (no orphans in the 
   const root = doc([el('div', { className: 'orphan' })]);
   const run = await runKernel(rulesToApr1(rules), encodeTree(root, { viewport: VIEWPORT }));
   assert.equal(run.status, 0);
-  // JS `style-record-v2-emit.mjs` throws RangeError for an unknown
-  // background-repeat keyword; the kernel reports the typed
-  // NODE_ERR_NON_REPRESENTABLE (1) row error after it already interned the
-  // gradient row.
+  // The style kernel reports the typed NODE_ERR_NON_REPRESENTABLE (1) row
+  // error after it already interned the gradient row.
   assert.equal(run.errors[1], 1, 'invalid background-repeat reports error 1');
   assert.ok(run.records[1].every((w) => w === 0), 'record must stay zeroed');
   assert.deepEqual(run.sideTables.gradients, [], 'no orphan gradient row after rollback');

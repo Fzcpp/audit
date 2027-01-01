@@ -19,7 +19,6 @@ import { createStyleKernelResolver, createStyleKernelResolverAsync, isStyleKerne
 import { STYLE_KERNEL_RESOLVER_ERROR, StyleKernelResolverError } from '../../src/air-style/kernel-common.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
-import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import {
   STYLE_V2_ENUM,
@@ -27,6 +26,8 @@ import {
   STYLE_V2_REV1_WORD,
   STYLE_V2_WORD,
 } from '../../src/air-contracts/style-record-v2.mjs';
+import { STYLE_V2_PAINT_WORD, SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { doc, el, textNode } from './helpers.mjs';
 import { CORPUS_RULES, buildCorpus, VIEWPORT as CORPUS_VIEWPORT } from '../air-style-kernel/corpus.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
@@ -67,6 +68,72 @@ let cachedWasmBytes = null;
 function wasmBytes() {
   if (cachedWasmBytes === null) cachedWasmBytes = new Uint8Array(readFileSync(WASM_PATH));
   return cachedWasmBytes;
+}
+
+function decodeFields(words, sideTablesDecoded) {
+  const w = (name) => words[STYLE_V2_WORD[name]];
+  const f = (word) => readV2F32(words, word);
+  const lengths = {};
+  for (const [field, prefix] of Object.entries({
+    width: 'WIDTH', height: 'HEIGHT', minWidth: 'MIN_WIDTH', maxWidth: 'MAX_WIDTH',
+    minHeight: 'MIN_HEIGHT', maxHeight: 'MAX_HEIGHT', marginTop: 'MARGIN_TOP',
+    marginRight: 'MARGIN_RIGHT', marginBottom: 'MARGIN_BOTTOM', marginLeft: 'MARGIN_LEFT',
+    paddingTop: 'PADDING_TOP', paddingRight: 'PADDING_RIGHT', paddingBottom: 'PADDING_BOTTOM',
+    paddingLeft: 'PADDING_LEFT', borderTopWidth: 'BORDER_TOP_WIDTH',
+    borderRightWidth: 'BORDER_RIGHT_WIDTH', borderBottomWidth: 'BORDER_BOTTOM_WIDTH',
+    borderLeftWidth: 'BORDER_LEFT_WIDTH', top: 'TOP', right: 'RIGHT', bottom: 'BOTTOM',
+    left: 'LEFT', rowGap: 'ROW_GAP', columnGap: 'COLUMN_GAP', gap: 'GAP', flexBasis: 'FLEX_BASIS',
+  })) {
+    lengths[field] = {
+      unit: words[STYLE_V2_WORD[`${prefix}_UNIT`]],
+      value: f(STYLE_V2_WORD[`${prefix}_VALUE`]),
+    };
+  }
+  const enums = {};
+  for (const [field, wordName] of Object.entries({
+    display: 'DISPLAY', position: 'POSITION', boxSizing: 'BOX_SIZING', overflow: 'OVERFLOW',
+    overflowX: 'OVERFLOW_X', overflowY: 'OVERFLOW_Y', flexDirection: 'FLEX_DIRECTION',
+    flexWrap: 'FLEX_WRAP', justifyContent: 'JUSTIFY_CONTENT', alignItems: 'ALIGN_ITEMS',
+    alignSelf: 'ALIGN_SELF', alignContent: 'ALIGN_CONTENT', justifyItems: 'JUSTIFY_ITEMS',
+    justifySelf: 'JUSTIFY_SELF', textAlign: 'TEXT_ALIGN', whiteSpace: 'WHITE_SPACE',
+    verticalAlign: 'VERTICAL_ALIGN',
+  })) {
+    enums[field] = w(wordName);
+  }
+  const scalars = {};
+  for (const [field, prefix] of Object.entries({
+    flexGrow: 'FLEX_GROW', flexShrink: 'FLEX_SHRINK', fontSize: 'FONT_SIZE', opacity: 'OPACITY',
+  })) {
+    scalars[field] = {
+      kind: words[STYLE_V2_WORD[`${prefix}_KIND`]],
+      value: f(STYLE_V2_WORD[`${prefix}_VALUE`]),
+    };
+  }
+  const lineHeight = {
+    kind: words[STYLE_V2_WORD.LINE_HEIGHT_KIND],
+    value: f(STYLE_V2_WORD.LINE_HEIGHT_VALUE),
+  };
+  const zIndex = {
+    kind: words[STYLE_V2_WORD.Z_INDEX_KIND],
+    value: (words[STYLE_V2_WORD.Z_INDEX_VALUE] | 0),
+  };
+  const paint = {
+    background: [f(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R), f(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_G),
+      f(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_B), f(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_A)],
+    color: [f(STYLE_V2_PAINT_WORD.COLOR_R), f(STYLE_V2_PAINT_WORD.COLOR_G),
+      f(STYLE_V2_PAINT_WORD.COLOR_B), f(STYLE_V2_PAINT_WORD.COLOR_A)],
+    letterSpacing: f(STYLE_V2_PAINT_WORD.LETTER_SPACING),
+  };
+  const side = {};
+  for (const [kind, field] of Object.entries({
+    shadows: 'shadow', backgroundLayers: 'backgroundLayers', transforms: 'transform',
+    animations: 'animations', clipShapes: 'clipShape',
+  })) {
+    const id = words[SIDE_TABLE_REF_WORD[kind]] >>> 0;
+    const table = sideTablesDecoded && typeof sideTablesDecoded === 'object' ? sideTablesDecoded[kind] : null;
+    side[field] = id !== 0 && Array.isArray(table) && id <= table.length ? table[id - 1] : null;
+  }
+  return { lengths, enums, scalars, lineHeight, zIndex, paint, side };
 }
 
 function apr1FromRules(rules) {
@@ -169,7 +236,7 @@ test('M250 corpus resolve: 128-word rev1 rows + UST1 side tables over the docume
   // cascade folds padding: 1em against the inherited parent font-size (16px),
   // the same folding the legacy JS resolver applied.
   const card = elements.find((node) => String(node.className || '').includes('card'));
-  const cardFields = decodeStyleRecordV2Fields(result.stylesV2.get(card), tables);
+  const cardFields = decodeFields(result.stylesV2.get(card), tables);
   assert.equal(cardFields.enums.display, STYLE_V2_ENUM.display.flex, '.card display flex');
   assert.deepEqual(cardFields.lengths.width, { unit: 1, value: 240 }, '.card width 240px via div#main');
   assert.equal(Math.round(cardFields.paint.color[0] * 255), 0x11, '.card color R');
@@ -212,8 +279,8 @@ test('M250 BASE_HIDE_RULES merge: non-rendered elements are hidden and the merge
   const styleNode = collectElements(root).find((node) => node.tagName === 'STYLE');
   const headNode = collectElements(root).find((node) => node.tagName === 'HEAD');
   const styleRow = facade.getStyleRecordV2(styleNode);
-  assert.equal(decodeStyleRecordV2Fields(styleRow, facade.getStyleRecordV2SideTables()).enums.display, 1, 'style element display: none');
-  assert.equal(decodeStyleRecordV2Fields(result.stylesV2.get(headNode), result.sideTablesV2).enums.display, 1, 'head element display: none');
+  assert.equal(decodeFields(styleRow, facade.getStyleRecordV2SideTables()).enums.display, 1, 'style element display: none');
+  assert.equal(decodeFields(result.stylesV2.get(headNode), result.sideTablesV2).enums.display, 1, 'head element display: none');
 
   const withoutBase = createStyleKernelResolver({
     wasmBytes: wasmBytes(),
@@ -223,7 +290,7 @@ test('M250 BASE_HIDE_RULES merge: non-rendered elements are hidden and the merge
   const bare = withoutBase.resolveTree(root, { viewport: CORPUS_VIEWPORT });
   const bareRow = withoutBase.getStyleRecordV2(styleNode);
   assert.notDeepEqual(Array.from(bareRow), Array.from(styleRow), 'base-hide rule must be the reason display flips to none');
-  assert.equal(decodeStyleRecordV2Fields(bareRow, bare.sideTablesV2).enums.display, 2, 'without base-hide the style element keeps display: block');
+  assert.equal(decodeFields(bareRow, bare.sideTablesV2).enums.display, 2, 'without base-hide the style element keeps display: block');
   assert.equal(withoutBase.rules.appendedRuleCount, 0);
 });
 
@@ -299,12 +366,12 @@ test('M250 gridTracks + env safe-area with live safe-area insets', () => {
   );
   const envNode = nodes[GRID_RULES.findIndex((rule) => rule.selector === '.env-pad')];
   const envRow = facade.getStyleRecordV2(envNode);
-  const envFields = decodeStyleRecordV2Fields(envRow, tables);
+  const envFields = decodeFields(envRow, tables);
   assert.equal(envFields.lengths.paddingLeft.value, 12, 'env(safe-area-inset-left)=2 + 10px resolves');
   const fallbackNode = nodes[GRID_RULES.findIndex((rule) => rule.selector === '.env-fallback')];
-  assert.equal(decodeStyleRecordV2Fields(facade.getStyleRecordV2(fallbackNode), tables).lengths.paddingLeft.value, 12, 'env(unknown-var, 12px) fallback');
+  assert.equal(decodeFields(facade.getStyleRecordV2(fallbackNode), tables).lengths.paddingLeft.value, 12, 'env(unknown-var, 12px) fallback');
   const varNode = nodes[GRID_RULES.findIndex((rule) => rule.selector === '.env-var')];
-  assert.equal(decodeStyleRecordV2Fields(facade.getStyleRecordV2(varNode), tables).lengths.paddingLeft.value, 12, 'var(--pad) resolves the env() fallback');
+  assert.equal(decodeFields(facade.getStyleRecordV2(varNode), tables).lengths.paddingLeft.value, 12, 'var(--pad) resolves the env() fallback');
 
   // Live insets flow from the resolver viewport: dropping them changes the row.
   const stable = facade.resolveTree(root, { viewport: { width: 1000, height: 800, safeAreaInsets: insets } });
@@ -312,7 +379,7 @@ test('M250 gridTracks + env safe-area with live safe-area insets', () => {
   const noInsets = facade.resolveTree(root, { viewport: { width: 1000, height: 800 } });
   assert.notDeepEqual(Array.from(noInsets.stylesV2.get(envNode)), Array.from(envRow), 'changing safe-area insets must change the resolved row');
   assert.equal(
-    decodeStyleRecordV2Fields(noInsets.stylesV2.get(envNode), noInsets.sideTablesV2).lengths.paddingLeft.value,
+    decodeFields(noInsets.stylesV2.get(envNode), noInsets.sideTablesV2).lengths.paddingLeft.value,
     10,
     'without insets env(safe-area-inset-left) is 0 + 10px',
   );
@@ -350,15 +417,15 @@ test('M250 media/pseudo-state context across default, mobile and duck-typed sour
   const helperPseudoStates = (node) => node.__pseudoStates || [];
   // Default desktop context (fine / hover / 1000x800 < 16:9).
   const desktop = assertResolveSurface(facade, root, { viewport: { width: 1000, height: 800 }, pseudoStates: helperPseudoStates }, 'media desktop');
-  const desktopFields = decodeStyleRecordV2Fields(desktop.result.stylesV2.get(nodes[0]), desktop.result.sideTablesV2);
+  const desktopFields = decodeFields(desktop.result.stylesV2.get(nodes[0]), desktop.result.sideTablesV2);
   assert.equal(desktopFields.paint.color[0], 0, 'pointer:coarse rule inactive on desktop');
-  const stateFields = decodeStyleRecordV2Fields(desktop.result.stylesV2.get(stateNode), desktop.result.sideTablesV2);
+  const stateFields = decodeFields(desktop.result.stylesV2.get(stateNode), desktop.result.sideTablesV2);
   assert.equal(Math.round(stateFields.paint.color[0] * 255), 0x12, '.st:hover color R');
   assert.equal(Math.round(stateFields.paint.color[1] * 255), 0x34, '.st:hover color G');
   assert.equal(Math.round(stateFields.paint.color[2] * 255), 0x56, '.st:hover color B');
   assert.equal(stateFields.scalars.opacity.value, Math.fround(0.25), '.st:focus opacity 0.25');
-  assert.equal(decodeStyleRecordV2Fields(desktop.result.stylesV2.get(checked), desktop.result.sideTablesV2).lengths.borderTopWidth.value, 3, '.st:checked border-top-width 3px');
-  assert.equal(decodeStyleRecordV2Fields(desktop.result.stylesV2.get(disabled), desktop.result.sideTablesV2).scalars.opacity.value, Math.fround(0.4), '.st:disabled opacity 0.4');
+  assert.equal(decodeFields(desktop.result.stylesV2.get(checked), desktop.result.sideTablesV2).lengths.borderTopWidth.value, 3, '.st:checked border-top-width 3px');
+  assert.equal(decodeFields(desktop.result.stylesV2.get(disabled), desktop.result.sideTablesV2).scalars.opacity.value, Math.fround(0.4), '.st:disabled opacity 0.4');
 
   // Mobile media context through viewport fields.
   const mobileViewport = {
@@ -370,9 +437,9 @@ test('M250 media/pseudo-state context across default, mobile and duck-typed sour
     aspectRatio: '9/19.5',
   };
   const mobile = assertResolveSurface(facade, root, { viewport: mobileViewport, pseudoStates: helperPseudoStates }, 'media mobile viewport');
-  const pointerFields = decodeStyleRecordV2Fields(mobile.result.stylesV2.get(nodes[0]), mobile.result.sideTablesV2);
+  const pointerFields = decodeFields(mobile.result.stylesV2.get(nodes[0]), mobile.result.sideTablesV2);
   assert.equal(pointerFields.paint.color[0], 1, 'pointer:coarse rule active on mobile');
-  const reduceFields = decodeStyleRecordV2Fields(mobile.result.stylesV2.get(nodes[3]), mobile.result.sideTablesV2);
+  const reduceFields = decodeFields(mobile.result.stylesV2.get(nodes[3]), mobile.result.sideTablesV2);
   assert.equal(reduceFields.enums.display, 1, 'prefers-reduced-motion:reduce hides .m-reduce');
 
   // Same media context through resolver env/media duck-types.
@@ -401,7 +468,7 @@ test('M250 media/pseudo-state context across default, mobile and duck-typed sour
     'media pseudoStates function',
   );
   assert.equal(
-    decodeStyleRecordV2Fields(psFn.result.stylesV2.get(stateNode), psFn.result.sideTablesV2).scalars.opacity.value,
+    decodeFields(psFn.result.stylesV2.get(stateNode), psFn.result.sideTablesV2).scalars.opacity.value,
     1,
     'function pseudoStates replaces the per-node default store (no focus state)',
   );
@@ -413,16 +480,16 @@ test('M250 media/pseudo-state context across default, mobile and duck-typed sour
     'media pseudoStates global',
   );
   assert.equal(
-    Math.round(decodeStyleRecordV2Fields(psGlobal.result.stylesV2.get(stateNode), psGlobal.result.sideTablesV2).paint.color[0] * 255),
+    Math.round(decodeFields(psGlobal.result.stylesV2.get(stateNode), psGlobal.result.sideTablesV2).paint.color[0] * 255),
     0x12,
     'global hover state applies to .st',
   );
 
   // Aspect-ratio feature fires on a wide viewport; min-width media rule fires too.
   const wide = assertResolveSurface(facade, root, { viewport: { width: 1600, height: 800 }, pseudoStates: helperPseudoStates }, 'media wide');
-  const aspectFields = decodeStyleRecordV2Fields(wide.result.stylesV2.get(nodes[2]), wide.result.sideTablesV2);
+  const aspectFields = decodeFields(wide.result.stylesV2.get(nodes[2]), wide.result.sideTablesV2);
   assert.equal(aspectFields.paint.color[2], 1, 'min-aspect-ratio: 16/9 matches a 2:1 viewport');
-  const widthFields = decodeStyleRecordV2Fields(wide.result.stylesV2.get(nodes[4]), wide.result.sideTablesV2);
+  const widthFields = decodeFields(wide.result.stylesV2.get(nodes[4]), wide.result.sideTablesV2);
   assert.equal(widthFields.scalars.opacity.value, Math.fround(0.5), 'media (min-width: 800) fires at a 1600px viewport');
 });
 
@@ -481,12 +548,12 @@ test('M250 pseudo-element rows: resolvePseudo/getPseudoRules and unmatched pseud
   // CSS literals: div::before is display:block with red text; .card:hover::before
   // overrides the color to blue; without hover the div::before red wins.
   const hoverBefore = facade.resolvePseudo(card, '::before', options);
-  const hoverFields = decodeStyleRecordV2Fields(hoverBefore, facade.getStyleRecordV2SideTables());
+  const hoverFields = decodeFields(hoverBefore, facade.getStyleRecordV2SideTables());
   assert.equal(hoverFields.enums.display, STYLE_V2_ENUM.display.block, 'div::before display block');
   assert.equal(hoverFields.paint.color[2], 1, '.card:hover::before color B = 1');
   assert.equal(hoverFields.paint.color[0], 0, '.card:hover::before color R = 0');
   const noHover = facade.resolvePseudo(card, '::before', { viewport, pseudoStates: () => [] });
-  const noHoverFields = decodeStyleRecordV2Fields(noHover, facade.getStyleRecordV2SideTables());
+  const noHoverFields = decodeFields(noHover, facade.getStyleRecordV2SideTables());
   assert.equal(noHoverFields.paint.color[0], 1, 'without hover div::before color R = 1 wins');
   assert.equal(noHoverFields.paint.color[2], 0, 'without hover div::before color B = 0');
   assert.notDeepEqual(Array.from(hoverBefore), Array.from(noHover), 'hover state changes the pseudo row');
@@ -631,7 +698,7 @@ test('M250 getter surface: table style, flex-basis, text-overflow, vertical-alig
     assert.ok(Array.isArray(tables[kind]) && tables[kind].length > 0, `side table ${kind} exercised`);
   }
   const richRow = facade.getStyleRecordV2(richNode);
-  const richFields = decodeStyleRecordV2Fields(richRow, tables);
+  const richFields = decodeFields(richRow, tables);
   assert.ok(richFields.side.shadow, '.rich shadow side row ref resolves');
   assert.ok(richFields.side.backgroundLayers, '.rich backgroundLayers side row ref resolves');
   assert.ok(richFields.side.transform, '.rich transform side row ref resolves');
@@ -692,25 +759,25 @@ test('M250 production VNode shapes (VElement/VText/VDocument, Map attrs, style p
   assert.equal(elements.length, 9, 'document + html/head/body + card/child/fieldset/button/input/inline-style');
 
   // Inline !important wins over the author rule; hover state applies.
-  const cardFields = decodeStyleRecordV2Fields(facade.getStyleRecordV2(card), result.sideTablesV2);
+  const cardFields = decodeFields(facade.getStyleRecordV2(card), result.sideTablesV2);
   assert.equal(cardFields.paint.color[0], 1, 'hover color #ff0000');
   assert.equal(cardFields.paint.color[1], 0, 'hover color G = 0');
   assert.deepEqual(cardFields.lengths.width, { unit: 1, value: 120 }, '#hero width 120px');
   assert.equal(cardFields.lengths.paddingLeft.value, 7, '[data-kind="row"] padding-left 7px');
-  const inlineFields = decodeStyleRecordV2Fields(facade.getStyleRecordV2(inlineStyled), result.sideTablesV2);
+  const inlineFields = decodeFields(facade.getStyleRecordV2(inlineStyled), result.sideTablesV2);
   assert.deepEqual(inlineFields.paint.color.map((v) => Math.round(v * 255)), [171, 205, 239, 255]);
   assert.equal(inlineFields.scalars.fontSize.value, 12, 'inline font-size 12px');
   assert.equal(inlineFields.lengths.paddingTop.value, 3, 'inline padding-top 3px');
-  const buttonFields = decodeStyleRecordV2Fields(facade.getStyleRecordV2(button), result.sideTablesV2);
+  const buttonFields = decodeFields(facade.getStyleRecordV2(button), result.sideTablesV2);
   assert.equal(buttonFields.scalars.opacity.value, Math.fround(0.3), 'button:disabled opacity');
   assert.deepEqual(
     buttonFields.paint.color.map((v) => Math.round(v * 255)),
     [0, 255, 0, 255],
     'fieldset[disabled] button color #00ff00 via the disabled attribute',
   );
-  const inputFields = decodeStyleRecordV2Fields(facade.getStyleRecordV2(input), result.sideTablesV2);
+  const inputFields = decodeFields(facade.getStyleRecordV2(input), result.sideTablesV2);
   assert.equal(inputFields.lengths.borderTopWidth.value, 4, 'input:checked border-top-width');
-  const childFields = decodeStyleRecordV2Fields(facade.getStyleRecordV2(child), result.sideTablesV2);
+  const childFields = decodeFields(facade.getStyleRecordV2(child), result.sideTablesV2);
   assert.equal(childFields.paint.letterSpacing, 2, '.card .child letter-spacing 2px');
 
   // resolveNode returns the same 128-word rev1 row; non-elements return null.
@@ -749,13 +816,13 @@ test('M250 resolveDirty = full-tree resolve + row diff producing recomputedNodes
   // Literal row checks: `a` now matches `.b` (#222222), the child lost its
   // `.a .child` letter-spacing, and the unchanged sibling stays #222222.
   assert.deepEqual(
-    decodeStyleRecordV2Fields(facade.getStyleRecordV2(a), dirty.sideTablesV2).paint.color.map((v) => Math.round(v * 255)),
+    decodeFields(facade.getStyleRecordV2(a), dirty.sideTablesV2).paint.color.map((v) => Math.round(v * 255)),
     [0x22, 0x22, 0x22, 255],
     'mutated node takes the .b color',
   );
-  assert.equal(decodeStyleRecordV2Fields(facade.getStyleRecordV2(a.childNodes[0]), dirty.sideTablesV2).paint.letterSpacing, 0, 'child no longer matches .a .child');
+  assert.equal(decodeFields(facade.getStyleRecordV2(a.childNodes[0]), dirty.sideTablesV2).paint.letterSpacing, 0, 'child no longer matches .a .child');
   assert.deepEqual(
-    decodeStyleRecordV2Fields(facade.getStyleRecordV2(b), dirty.sideTablesV2).paint.color.map((v) => Math.round(v * 255)),
+    decodeFields(facade.getStyleRecordV2(b), dirty.sideTablesV2).paint.color.map((v) => Math.round(v * 255)),
     [0x22, 0x22, 0x22, 255],
     'unchanged sibling keeps .b color',
   );

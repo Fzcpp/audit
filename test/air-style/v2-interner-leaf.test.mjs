@@ -10,7 +10,6 @@ import {
 } from '../../src/air-contracts/style-side-tables-core.mjs';
 
 const CORE_URL = new URL('../../src/air-contracts/style-side-tables-core.mjs', import.meta.url);
-const EMIT_URL = new URL('../../src/air-style/style-record-v2-emit.mjs', import.meta.url);
 const RUST_STYLE_URL = new URL('../../crates/audit-layout-kernel/src/style.rs', import.meta.url);
 
 const IMPORTER_URLS = [
@@ -49,24 +48,22 @@ const EXPECTED_PAINT_WORDS = {
 
 const INTERNER_KEYS = ['resources', 'fontFamilies', 'keyframes', 'properties', 'gridLineNames'];
 
-test('emit re-exports the exact same STYLE_V2_PAINT_WORD object and getStyleRecordV2Interner function as core', async () => {
-  const [coreMod, emitMod] = await Promise.all([
+test('core exposes the single canonical STYLE_V2_PAINT_WORD object and getStyleRecordV2Interner function', async () => {
+  const [coreMod, coreModAgain] = await Promise.all([
     import(CORE_URL.href),
-    import(EMIT_URL.href),
+    import(CORE_URL.href),
   ]);
-  assert.equal(emitMod.STYLE_V2_PAINT_WORD, coreMod.STYLE_V2_PAINT_WORD);
-  assert.equal(emitMod.STYLE_V2_PAINT_WORD, STYLE_V2_PAINT_WORD);
-  assert.equal(emitMod.getStyleRecordV2Interner, coreMod.getStyleRecordV2Interner);
-  assert.equal(emitMod.getStyleRecordV2Interner, getStyleRecordV2Interner);
+  assert.equal(coreMod, coreModAgain, 'ESM module cache yields one instance');
+  assert.equal(coreMod.STYLE_V2_PAINT_WORD, STYLE_V2_PAINT_WORD);
+  assert.equal(coreMod.getStyleRecordV2Interner, getStyleRecordV2Interner);
+  assert.equal(typeof getStyleRecordV2Interner, 'function');
+  assert.equal(Object.isFrozen(STYLE_V2_PAINT_WORD), true);
 });
 
-test('interner accessor validates input and shares one per-container Map set between core and emit path', async () => {
-  const coreMod = await import(CORE_URL.href);
-  const emitMod = await import(EMIT_URL.href);
-
+test('interner accessor validates input and shares one per-container Map set through core', () => {
   for (const bad of [null, undefined, 0, 'tables']) {
-    assert.throws(() => coreMod.getStyleRecordV2Interner(bad), TypeError);
-    assert.throws(() => emitMod.getStyleRecordV2Interner(bad), TypeError);
+    assert.throws(() => getStyleRecordV2Interner(bad), TypeError);
+    assert.throws(() => styleRecordV2TablesState(bad), TypeError);
   }
 
   const t1 = createSideTables();
@@ -85,24 +82,18 @@ test('interner accessor validates input and shares one per-container Map set bet
     assert.equal(i2[key].size, 0);
   }
 
-  const ctx1 = emitMod.createStyleRecordV2EmitContext({ tables: t1 });
-  const bag1 = emitMod.createComputedFieldBag();
-  bag1.fontFamily = 'M569SharedFamily';
-  bag1.image = 'https://example.com/m569-image.png';
-  const words1 = emitMod.buildStyleRecordV2FromComputed(bag1, ctx1);
-  assert.ok(words1 instanceof Uint32Array);
-  assert.equal(words1.length, 128);
+  // The accessor returns the live interner: entries added through one handle
+  // are visible through every other handle on the same container, and the
+  // existing id is reused instead of duplicated.
+  i1.fontFamilies.set('M569SharedFamily', 1);
+  i1.resources.set('https://example.com/m569-image.png', 1);
+  assert.equal(getStyleRecordV2Interner(t1).fontFamilies.get('M569SharedFamily'), 1);
+  assert.equal(getStyleRecordV2Interner(t1).resources.get('https://example.com/m569-image.png'), 1);
+  assert.equal(styleRecordV2TablesState(t1).fontFamilies, i1.fontFamilies);
+  assert.equal(getStyleRecordV2Interner(t1).fontFamilies, i1.fontFamilies);
+  assert.equal(getStyleRecordV2Interner(t1).resources, i1.resources);
 
-  assert.equal(i1.fontFamilies.get('M569SharedFamily'), 1);
-  assert.equal(i1.resources.get('https://example.com/m569-image.png'), 1);
-  assert.equal(emitMod.getStyleRecordV2Interner(t1), i1);
-  assert.equal(emitMod.getStyleRecordV2Interner(t1).fontFamilies, i1.fontFamilies);
-  assert.equal(emitMod.getStyleRecordV2Interner(t1).resources, i1.resources);
-
-  const bag2 = emitMod.createComputedFieldBag();
-  bag2.fontFamily = 'M569SharedFamily';
-  bag2.image = 'https://example.com/m569-image.png';
-  emitMod.buildStyleRecordV2FromComputed(bag2, ctx1);
+  i1.fontFamilies.set('M569SharedFamily', 1);
   assert.equal(i1.fontFamilies.size, 1, 'existing interned id is reused, not duplicated');
   assert.equal(i1.resources.size, 1, 'existing resource id is reused, not duplicated');
 

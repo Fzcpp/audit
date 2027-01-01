@@ -13,11 +13,6 @@ import {
   decodeStyleRecordV2Strict,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
-  rev2IsolationCode,
-  rev2MixBlendModeCode,
-  rev2TextDecorationBits,
-} from '../../src/air-style/style-record-v2-emit.mjs';
-import {
   createValueCoreAdapter,
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
@@ -26,8 +21,7 @@ import {
 import { el, doc } from './helpers.mjs';
 
 // ADR-030/033: the legacy JS value parser is retired. Keyword validation runs
-// on the real Rust value kernel through value-core-adapter, the canonical
-// rev2 extras packing runs through the pure emitter helpers, and declaration
+// on the real Rust value kernel through value-core-adapter and declaration
 // dispatch/normalization runs through the style kernel cascade.
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(
@@ -156,10 +150,7 @@ test('m964 isolation and text-decoration constants are frozen and aligned', () =
   // Initial values: isolation auto (code 0) and text-decoration none (no bits).
   assert.equal(adapter.isValidIsolation('auto'), true);
   assert.equal(adapter.isValidIsolation('isolate'), true);
-  assert.equal(rev2IsolationCode('auto'), STYLE_V2_REV2_ISOLATION.auto);
-  assert.equal(rev2IsolationCode('isolate'), STYLE_V2_REV2_ISOLATION.isolate);
   assert.equal(adapter.isValidTextDecoration('none'), true);
-  assert.equal(rev2TextDecorationBits('none'), 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -177,8 +168,6 @@ test('m964 parseMixBlendMode accepts all 16 keywords with case/whitespace/!impor
     ];
     for (const variant of variants) {
       assert.equal(adapter.isValidMixBlendMode(variant), true, `adapter accepts ${JSON.stringify(variant)}`);
-      assert.equal(rev2MixBlendModeCode(variant), STYLE_V2_REV2_BLEND[kw], `serializes to ${kw}`);
-      assert.equal(adapter.isValidMixBlendMode(rev2MixBlendModeCode(variant) === 0 ? 'normal' : kw), true);
     }
   }
   const { harness, nodes, res } = resolveKeywordDeclarations(
@@ -204,7 +193,6 @@ test('m964 parseMixBlendMode rejects invalid keywords and fail-closed edge cases
   ];
   for (const text of invalid) {
     assert.equal(adapter.isValidMixBlendMode(text), false, `expected false for ${JSON.stringify(text)}`);
-    assert.equal(rev2MixBlendModeCode(text), 0, `expected code 0 for ${JSON.stringify(text)}`);
   }
   assert.equal(adapter.isValidMixBlendMode('screen' + 'x'.repeat(8192)), false);
   assert.equal(adapter.isValidMixBlendMode('x'.repeat(8192)), false);
@@ -220,8 +208,6 @@ test('m964 mix-blend-mode validators never throw on hostile non-string inputs', 
       isInputInvalid,
       `typed INPUT_INVALID for hostile value #${i}`,
     );
-    assert.doesNotThrow(() => rev2MixBlendModeCode(bad), `emitter never throws on hostile value #${i}`);
-    assert.equal(rev2MixBlendModeCode(bad), 0, `emitter fails closed to code 0 for hostile value #${i}`);
   }
 });
 
@@ -256,15 +242,8 @@ test('m964 parseIsolation accepts auto and isolate only', () => {
       assert.equal(adapter.isValidIsolation(variant), true, `adapter accepts ${JSON.stringify(variant)}`);
     }
   }
-  assert.equal(rev2IsolationCode('auto'), 0);
-  assert.equal(rev2IsolationCode('AUTO'), 0);
-  assert.equal(rev2IsolationCode('  auto !important '), 0);
-  assert.equal(rev2IsolationCode('isolate'), STYLE_V2_REV2_ISOLATION.isolate);
-  assert.equal(rev2IsolationCode('ISOLATE'), STYLE_V2_REV2_ISOLATION.isolate);
-  assert.equal(rev2IsolationCode('  isolate !important '), STYLE_V2_REV2_ISOLATION.isolate);
   for (const bad of ['', 'none', 'banana', 'isolate auto', 'auto isolate', 'inherit', 'initial', 'unset', 'isolate,auto']) {
     assert.equal(adapter.isValidIsolation(bad), false, `expected false for ${JSON.stringify(bad)}`);
-    assert.equal(rev2IsolationCode(bad), 0, `expected code 0 for ${JSON.stringify(bad)}`);
   }
   for (let i = 0; i < hostileValues().length; i += 1) {
     const bad = hostileValues()[i];
@@ -273,8 +252,6 @@ test('m964 parseIsolation accepts auto and isolate only', () => {
       isInputInvalid,
       `typed INPUT_INVALID for hostile value #${i}`,
     );
-    assert.doesNotThrow(() => rev2IsolationCode(bad));
-    assert.equal(rev2IsolationCode(bad), 0);
   }
   assert.equal(adapter.isValidIsolation('isolate' + 'x'.repeat(8192)), false);
 
@@ -320,7 +297,6 @@ test('m964 parseTextDecoration returns render-plan compatible decoration records
       const expectedBits = (expectedLines.includes('underline') ? 1 : 0)
         | (expectedLines.includes('line-through') ? 2 : 0);
       assert.equal(decoded.bits, expectedBits, `bits for ${JSON.stringify(text)}`);
-      assert.equal(rev2TextDecorationBits(text), expectedBits, `emitter bits for ${JSON.stringify(text)}`);
       const expectedKeyword = expectedLines.length === 0 ? null : expectedLines.join(' ');
       assert.equal(decoded.keyword, expectedKeyword, `canonical keyword for ${JSON.stringify(text)}`);
       const expectedRuntime = expectedLines.length === 0 ? null : {
@@ -351,7 +327,6 @@ test('m964 text-decoration rejects out-of-subset and malformed values', () => {
   ];
   for (const text of invalid) {
     assert.equal(adapter.isValidTextDecoration(text), false, `expected false for ${JSON.stringify(text)}`);
-    assert.equal(rev2TextDecorationBits(text), 0, `expected no bits for ${JSON.stringify(text)}`);
   }
   assert.equal(adapter.isValidTextDecoration('underline' + 'x'.repeat(8192)), false);
   const hostile = hostileValues();
@@ -362,14 +337,7 @@ test('m964 text-decoration rejects out-of-subset and malformed values', () => {
       isInputInvalid,
       `typed INPUT_INVALID for hostile value #${i}`,
     );
-    assert.doesNotThrow(() => rev2TextDecorationBits(bad), `emitter never throws on hostile value #${i}`);
-    assert.equal(rev2TextDecorationBits(bad), 0, `emitter fails closed to 0 for hostile value #${i}`);
   }
-  assert.doesNotThrow(
-    () => rev2TextDecorationBits({ get lines() { throw new Error('boom'); } }),
-    'emitter ignores hostile getters on record input',
-  );
-  assert.equal(rev2TextDecorationBits({ get lines() { throw new Error('boom'); } }), 0);
 
   const { harness, nodes, res } = resolveKeywordDeclarations([
     ['textDecoration', 'underline line-through'],

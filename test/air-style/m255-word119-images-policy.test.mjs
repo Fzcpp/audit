@@ -25,11 +25,7 @@ import {
   SIDE_V2_UNIT,
   SIDE_TABLE_HOST_OWNED_WORDS,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
-import {
-  decodeSideTablesV2,
-  encodeSideTablesV2,
-} from '../../src/air-contracts/style-side-tables.mjs';
-import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
+import { decodeSideTablesV2, encodeSideTablesV2 } from '../../src/air-contracts/style-side-tables.mjs';
 import { doc, el } from './helpers.mjs';
 
 const VP = { width: 400, height: 300 };
@@ -93,7 +89,24 @@ function resolveRules(rules) {
 function decodedWords(harness, node, decodedTables) {
   const words = harness.getStyleRecordV2(node);
   const tables = decodedTables || decodeSideTablesV2(encodeSideTablesV2(asv2Of(harness.getStyleRecordV2SideTables())));
-  return { words, view: decodeStyleRecordV2Fields(words, tables), decodedTables: tables };
+  return { words, view: decodeFields(words, tables), decodedTables: tables };
+}
+
+function sideRow(words, tables, kind) {
+  const id = words[SIDE_TABLE_REF_WORD[kind]] >>> 0;
+  if (id === 0) return null;
+  const table = tables[kind];
+  return Array.isArray(table) && id <= table.length ? table[id - 1] : null;
+}
+
+function decodeFields(words, tables) {
+  return {
+    sideRefs: { images: words[SIDE_TABLE_REF_WORD.images] >>> 0 },
+    side: {
+      images: sideRow(words, tables, 'images'),
+      backgroundLayers: sideRow(words, tables, 'backgroundLayers'),
+    },
+  };
 }
 
 // The kernel side-tables container also carries the string-pool arrays; the

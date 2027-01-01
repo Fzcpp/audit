@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
-import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { STYLE_V2_PAINT_WORD as CONTRACT_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { el } from './helpers.mjs';
 
 const CHANNEL = Object.freeze({
@@ -57,14 +59,13 @@ function buildTree() {
 
 function channel(rec, slot) {
   assert.ok(rec, 'style record must exist');
-  const d = decodeStyleRecordV2Fields(rec);
   switch (slot) {
-    case CHANNEL.BG_COLOR_R: return d.paint.background[0];
-    case CHANNEL.BG_COLOR_G: return d.paint.background[1];
-    case CHANNEL.BG_COLOR_B: return d.paint.background[2];
-    case CHANNEL.BG_COLOR_A: return d.paint.background[3];
-    case CHANNEL.OPACITY: return d.scalars.opacity.value;
-    case CHANNEL.ML: return d.lengths.marginLeft.value;
+    case CHANNEL.BG_COLOR_R: return readV2F32(rec, CONTRACT_PAINT_WORD.BACKGROUND_COLOR_R);
+    case CHANNEL.BG_COLOR_G: return readV2F32(rec, CONTRACT_PAINT_WORD.BACKGROUND_COLOR_G);
+    case CHANNEL.BG_COLOR_B: return readV2F32(rec, CONTRACT_PAINT_WORD.BACKGROUND_COLOR_B);
+    case CHANNEL.BG_COLOR_A: return readV2F32(rec, CONTRACT_PAINT_WORD.BACKGROUND_COLOR_A);
+    case CHANNEL.OPACITY: return readV2F32(rec, STYLE_V2_WORD.OPACITY_VALUE);
+    case CHANNEL.ML: return readV2F32(rec, STYLE_V2_WORD.MARGIN_LEFT_VALUE);
     default: throw new Error('unknown slot');
   }
 }
