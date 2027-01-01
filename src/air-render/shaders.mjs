@@ -242,7 +242,8 @@ export const OUTLINE_STYLE = Object.freeze({
 // MAX_CLIP_POLYGON_POINTS = 4096, air-assembly/clip-path.mjs
 // MAX_RESOLVED_CLIP_POINTS = 4096), and the GPU clip table no longer caps
 // polygons at 64 points. This constant is the hard domain ceiling and the
-// shader's MAX_CLIP_POINTS loop clamp: polygons with 3..MAX_CLIP_POLYGON_POINTS
+// shader's point-count clamp (`n = min(pointCount, MAX_CLIP_POINTS)`): polygons
+// with 3..MAX_CLIP_POLYGON_POINTS
 // vertices are packed in full into a dynamically sized table row, while
 // polygons above the ceiling fail fast at clip normalization (RangeError with
 // code CLIP_POLYGON_POINTS_EXCEEDED) instead of being dropped to unclipped
@@ -710,10 +711,7 @@ export const MAIN_FRAGMENT_SHADER = [
   '    return toPremul(c0);',
   '  }',
   '  vec4 fallbackPremul = toPremul(fetchStopColor(lastIndex));',
-  '  for (int i = 1; i < MAX_GRADIENT_STOPS; i++) {',
-  '    if (i >= count) {',
-  '      break;',
-  '    }',
+  '  for (int i = 1; i < count; i++) {',
   '    int idx = stopBase + i;',
   '    vec4 ci = fetchStopColor(idx);',
   '    float pi = fetchStopPos(idx);',
@@ -903,16 +901,17 @@ export const MAIN_FRAGMENT_SHADER = [
   '  if (shapeKind == CLIP_KIND_POLYGON) {',
   '    if (pointCount < 3) return 0.0;',
   '    int n = min(pointCount, MAX_CLIP_POINTS);',
+  '    int loopN = n;',
   '    float minDist = 1.0e9;',
   '    bool inside = false;',
   '    int winding = 0;',
   '    vec2 prev = texelFetch(uClipTable, ivec2(1 + (n - 1) * 2, slot), 0).xy;',
-  // M1473: constant loop ceiling MAX_CLIP_POINTS (= 4096 domain limit) with an
-  // early break at the header point count n, so every vertex up to 4096 is
-  // read in full (no 64-point truncation) while the loop bound stays constant
-  // for WebGL2 compilers.
-  '    for (int i = 0; i < MAX_CLIP_POINTS; i++) {',
-  '      if (i >= n) break;',
+  // M1473 / M818: WebGL2 GLSL ES 3.00 allows non-constant loop bounds. Bound
+  // the loop directly by runtime loopN (= n = min(pointCount, MAX_CLIP_POINTS))
+  // so i still iterates over [0, n) exactly as before, with no 64-point cap
+  // and all vertices up to 4096 read in full, while the loop header no longer
+  // carries a 4096 constant bound that ANGLE D3D11/HLSL could unroll.
+  '    for (int i = 0; i < loopN; i++) {',
   '      vec2 cur = texelFetch(uClipTable, ivec2(1 + i * 2, slot), 0).xy;',
   '      vec2 ab = cur - prev;',
   '      float len2 = dot(ab, ab);',
