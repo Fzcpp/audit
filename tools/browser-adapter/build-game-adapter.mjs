@@ -25,6 +25,7 @@
 // 失败非零退出，stderr 输出中文原因。产物不含构建时间，逐字节可复现。
 
 import crypto from 'node:crypto';
+import { bundleEngine } from '../wx-build/engine-bundle.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -49,6 +50,73 @@ export const ENGINE_DIR_NAME = '__engine';
 export const ENGINE_BASE = '../__engine/';
 export const GAME_BASE = './game/';
 export const ADAPTER_RUNTIME_REL = 'tools/browser-adapter/runtime/air-adapter.mjs';
+const ADAPTER_BUNDLE_FILENAME = 'air-adapter.bundle.mjs';
+const ADAPTER_BUNDLE_REL = ADAPTER_BUNDLE_FILENAME;
+const ADAPTER_BUNDLE_MEMO = new Map();
+
+function adapterModuleGraphHash(entryAbs, engineDirAbs) {
+  const hash = crypto.createHash('sha256');
+  const rootPrefix = path.resolve(engineDirAbs) + path.sep;
+  const specRes = [/from\s*['"]([^'"]{1,300})['"]/g, /import\s*\(\s*['"]([^'"]{1,300})['"]\s*\)/g, /import\s*['"]([^'"]{1,300})['"]/g];
+  const seen = new Set();
+  const queue = [entryAbs];
+  seen.add(entryAbs);
+  let head = 0;
+  let count = 0;
+  while (head < queue.length && count < 2000) {
+    const curFile = queue[head++];
+    count += 1;
+    const buf = fs.readFileSync(curFile);
+    hash.update(path.relative(path.resolve(engineDirAbs), curFile).split(path.sep).join('/'));
+    hash.update('\0');
+    hash.update(buf);
+    hash.update('\0');
+    const text = buf.toString('utf8');
+    for (const specRe of specRes) {
+      specRe.lastIndex = 0;
+      let m;
+      while ((m = specRe.exec(text)) !== null) {
+        const spec = m[1];
+        if (typeof spec !== 'string' || (!spec.startsWith('./') && !spec.startsWith('../'))) continue;
+        const clean = spec.split('#')[0].split('?')[0];
+        const resolved = path.resolve(path.dirname(curFile), clean);
+        if (!resolved.startsWith(rootPrefix)) continue;
+        if (!/\.(?:mjs|js)$/i.test(resolved)) continue;
+        if (seen.has(resolved) || !fs.existsSync(resolved)) continue;
+        seen.add(resolved);
+        queue.push(resolved);
+      }
+    }
+  }
+  return hash.digest('hex');
+}
+
+function buildBrowserAdapterBundleCode(engineDirAbs) {
+  const entryAbs = path.resolve(engineDirAbs, ...ADAPTER_RUNTIME_REL.split('/'));
+  const memoKey = adapterModuleGraphHash(entryAbs, engineDirAbs);
+  const hit = ADAPTER_BUNDLE_MEMO.get(memoKey);
+  if (hit !== undefined) return hit;
+  const built = bundleEngine({
+    entry: entryAbs,
+    cwd: path.resolve(engineDirAbs),
+    rootDir: path.resolve(engineDirAbs),
+    minifyWhitespace: true,
+    minifyProfile: 'conservative',
+  });
+  const code = [
+    '// Static single-file bundle of adapter runtime (built at adapter build time).',
+    'const __airAdapterNs = (() => {',
+    '  const module = { exports: {} };',
+    built.code,
+    '  return module.exports;',
+    '})();',
+    'export const bootAirAdapter = __airAdapterNs.bootAirAdapter;',
+    '',
+  ].join('\n');
+  if (ADAPTER_BUNDLE_MEMO.size >= 8) ADAPTER_BUNDLE_MEMO.delete(ADAPTER_BUNDLE_MEMO.keys().next().value);
+  ADAPTER_BUNDLE_MEMO.set(memoKey, code);
+  return code;
+}
 export const ADAPTER_SCHEMA_LITERAL = 'audit-air1-adapter/1';
 export const ADAPTER_KIND_LITERAL = 'air1-webgl2';
 
@@ -916,7 +984,7 @@ function collectSiteHostBackgroundCssText(siteDir) {
  * 渲染 AIR1 浏览器宿主页。所有资源 URL 均为相对宿主页路径，不含绝对 `/src`；
  * 真实 DOM 只有宿主脚本；唯一可见画布由引擎 BrowserHost 创建为 `#air-canvas`。
  */
-export function renderGameIndexHtml({ title, scene, backgroundColor = HOST_BODY_BACKGROUND_FALLBACK }) {
+export function renderGameIndexHtml({ title, scene, backgroundColor = HOST_BODY_BACKGROUND_FALLBACK, runtimeRel = ADAPTER_RUNTIME_REL }) {
   const configJson = escapeJsJson(scene);
   const titleHtml = escapeHtml(title || scene.gameId);
   const normalizedBackground = normalizePureBackgroundColor(backgroundColor);
@@ -934,9 +1002,10 @@ export function renderGameIndexHtml({ title, scene, backgroundColor = HOST_BODY_
     '<body>',
     '<script>',
     `window.__auditAdapter = { schema: "${ADAPTER_SCHEMA_LITERAL}", kind: "${ADAPTER_KIND_LITERAL}", ready: false, renderedText: [], error: null };`,
+    "(function(){var d=document.documentElement;d.setAttribute(\"data-air-boot\",\"1\");d.setAttribute(\"data-air-msg\",\"Audit 引擎启动中，请稍候…\");var s=document.createElement(\"style\");s.setAttribute(\"data-air-boot\",\"1\");s.textContent=\"html[data-air-boot] body::after{content:attr(data-air-msg);position:fixed;left:0;top:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;color:#e8eef8;font:600 18px/1.6 system-ui,sans-serif;letter-spacing:.06em;pointer-events:none;z-index:2147483647}\";document.head.appendChild(s);var tk=0;var tm=setInterval(function(){tk++;var a=window.__auditAdapter;if(tk>=1200||a&&(a.ready===true||(a.error!==null&&a.error!==undefined))){clearInterval(tm);d.removeAttribute(\"data-air-boot\");d.removeAttribute(\"data-air-msg\");if(s.parentNode)s.parentNode.removeChild(s);}},120);})();",
     '</script>',
     '<script type="module">',
-    `import { bootAirAdapter } from "../__engine/${ADAPTER_RUNTIME_REL}";`,
+    `import { bootAirAdapter } from "../__engine/${runtimeRel}";`,
     `bootAirAdapter(${configJson});`,
     '</script>',
     '</body>',
@@ -1088,6 +1157,8 @@ function buildGameAdapterInternal({
     engineRoot: engineRootAbs,
     outRoot: outRootAbs,
   });
+  const engineOutAbs = path.join(outRootAbs, ENGINE_DIR_NAME);
+  fs.writeFileSync(path.join(engineOutAbs, ADAPTER_BUNDLE_REL), buildBrowserAdapterBundleCode(engineOutAbs), 'utf8');
 
   const gameOut = path.join(outRootAbs, gameId);
   // 2) 整目录重建自己登记的 <id> 子目录，绝不动 out-root 下其它游戏。
@@ -1124,6 +1195,7 @@ function buildGameAdapterInternal({
     title,
     scene,
     backgroundColor: deriveHostBodyBackgroundColor(collectSiteHostBackgroundCssText(siteDir)),
+    runtimeRel: ADAPTER_BUNDLE_REL,
   });
   fs.writeFileSync(path.join(gameOut, 'index.html'), indexHtml, 'utf8');
 

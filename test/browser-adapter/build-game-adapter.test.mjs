@@ -387,7 +387,8 @@ test('构建两款假游戏：AIR1 宿主页、game 副本、scene 元数据与�
     assertNoMachineAbsPath(keyframesRaw, `${id} keyframes.json`);
 
     const indexText = readText(path.join(gameOut, 'index.html'));
-    assert.equal(indexText.includes(`../__engine/${ADAPTER_RUNTIME_REL}`), true, `${id} 宿主页应导入共享 AIR1 适配运行时`);
+    assert.equal(indexText.includes('../__engine/air-adapter.bundle.mjs'), true, `${id} 宿主页应导入单文件 AIR1 适配 bundle 运行时`);
+    assert.equal(fs.existsSync(path.join(outRoot, ENGINE_DIR_NAME, 'air-adapter.bundle.mjs')), true, `${id} __engine 应包含单文件适配 bundle`);
     assert.equal(indexText.includes('window.__auditAdapter = { schema: "audit-air1-adapter/1", kind: "air1-webgl2", ready: false, renderedText: [], error: null };'), true, `${id} 宿主页应初始化 __auditAdapter 契约`);
     assert.equal(indexText.includes('bootAirAdapter('), true, `${id} 宿主页应启动 bootAirAdapter`);
     assert.equal(indexText.includes('"schema":"audit-air1-project/2"'), true, `${id} 宿主页应内嵌 scene 配置`);
@@ -1144,4 +1145,24 @@ test('字体栈：真实 Windows 系统字体组合（msyh + seguisym）覆盖�
   for (const cp of fallbackDecoded.codePoints) {
     assert.equal(codePointInIntervals(fallbackDecoded.coverageIntervals, cp), true, `回退字体 U+${cp.toString(16)} 必须在自身覆盖区间内`);
   }
+});
+
+test('M816 adapter bundle memo tracks imported sub-module content changes in-process', (t) => {
+  const { gamesRoot, engineRoot, outRoot } = makeEnv(t);
+  const helperAbs = path.join(engineRoot, 'src', 'm816-memo-probe.mjs');
+  writeText(helperAbs, "export const M816_PROBE = 'M816_SUB_ALPHA';\n");
+  const entryAbs = path.join(engineRoot, ...ADAPTER_RUNTIME_REL.split('/'));
+  writeText(entryAbs, "import { M816_PROBE } from '../../../src/m816-memo-probe.mjs';\nexport async function bootAirAdapter() { return M816_PROBE; }\n");
+
+  const outA = path.join(outRoot, 'memo-run-a');
+  buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot, outRoot: outA, entryArg: 'index.html' });
+  const bundleA = readText(path.join(outA, '__engine', 'air-adapter.bundle.mjs'));
+  assert.equal(bundleA.includes('M816_SUB_ALPHA'), true, 'first bundle embeds initial sub-module value');
+
+  writeText(helperAbs, "export const M816_PROBE = 'M816_SUB_BETA';\n");
+  const outB = path.join(outRoot, 'memo-run-b');
+  buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot, outRoot: outB, entryArg: 'index.html' });
+  const bundleB = readText(path.join(outB, '__engine', 'air-adapter.bundle.mjs'));
+  assert.equal(bundleB.includes('M816_SUB_BETA'), true, 'edited sub-module value embedded on rebuild');
+  assert.equal(bundleA === bundleB, false, 'sub-module-only edit must not hit stale in-process memo');
 });
