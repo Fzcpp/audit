@@ -704,21 +704,36 @@ const PLAN_CANONICALIZATION_KEYS = Object.freeze([
 ]);
 
 const hasOwn = Object.prototype.hasOwnProperty;
+const PLAN_CANONICALIZATION_KEY_SET = new Set(PLAN_CANONICALIZATION_KEYS);
+
+// M837: one `Object.getOwnPropertyNames` pass + Set lookup replaces the 31
+// `hasOwnProperty` calls. Own-name enumeration includes non-enumerable own
+// properties, so this matches the legacy `hasOwn.call(item, key)` sweep
+// exactly. Inner `fields` keys were read prototype-inclusively (`key in
+// inner`), so its prototype chain is walked the same way.
+function scanInnerCarrierKeys(inner) {
+  const set = PLAN_CANONICALIZATION_KEY_SET;
+  let current = inner;
+  while (current !== null && current !== undefined) {
+    const names = Object.getOwnPropertyNames(current);
+    for (let i = 0; i < names.length; i += 1) {
+      if (set.has(names[i])) return true;
+    }
+    current = Object.getPrototypeOf(current);
+  }
+  return false;
+}
 
 function planItemHasCanonicalizationCarrier(item) {
-  const keys = PLAN_CANONICALIZATION_KEYS;
-  for (let i = 0; i < keys.length; i += 1) {
-    if (hasOwn.call(item, keys[i])) return true;
+  const ownNames = Object.getOwnPropertyNames(item);
+  const set = PLAN_CANONICALIZATION_KEY_SET;
+  for (let i = 0; i < ownNames.length; i += 1) {
+    if (set.has(ownNames[i])) return true;
   }
-  // These three are also read by direct (prototype-inclusive) property
-  // access in the predicates below.
+  // These three are read prototype-inclusively in the predicates below.
   if ('shadow' in item || 'textGradient' in item || 'gradient' in item) return true;
   const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
-  if (inner) {
-    for (let i = 0; i < keys.length; i += 1) {
-      if (keys[i] in inner) return true;
-    }
-  }
+  if (inner) return scanInnerCarrierKeys(inner);
   return false;
 }
 
@@ -937,41 +952,47 @@ function planItemHasNonUniformBorderColors(item) {
     const outerHas = ('borderColors' in item);
     const innerHas = inner !== null && ('borderColors' in inner);
     if (!outerHas && !innerHas) return false;
-    const pick = (key) => pickItemField(item, inner, key);
-    const raw = pick('borderColors');
+    const raw = pickItemField(item, inner, 'borderColors');
     if (!Array.isArray(raw) && !ArrayBuffer.isView(raw)) return false;
     if (raw.length < 4) return false;
     let fallback = [0, 0, 0, 0];
-    const singleRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
+    const aBorderColorField = pickItemField(item, inner, 'aBorderColor');
+    const singleRaw = aBorderColorField !== undefined ? aBorderColorField : pickItemField(item, inner, 'borderColor');
     if (singleRaw !== undefined) fallback = parseColor(singleRaw);
-    const colors = [];
+    const colors = new Array(4);
     for (let i = 0; i < 4; i += 1) {
       const entry = raw[i];
       if (entry === undefined || entry === null) {
-        colors.push(fallback.slice());
+        colors[i] = fallback.slice();
         continue;
       }
       try {
-        colors.push(parseColor(entry));
+        colors[i] = parseColor(entry);
       } catch (_e) {
-        colors.push(fallback.slice());
+        colors[i] = fallback.slice();
       }
     }
-    const visible = (c) => (c[3] > 0 ? c : [0, 0, 0, 0]);
-    const first = visible(colors[0]);
+    const c0 = colors[0];
+    const firstVis = c0[3] > 0;
+    const first0 = firstVis ? c0[0] : 0;
+    const first1 = firstVis ? c0[1] : 0;
+    const first2 = firstVis ? c0[2] : 0;
+    const first3 = firstVis ? c0[3] : 0;
     let nonUniform = false;
     for (let i = 1; i < 4; i += 1) {
-      const c = visible(colors[i]);
-      if (c[0] !== first[0] || c[1] !== first[1] || c[2] !== first[2] || c[3] !== first[3]) {
+      const c = colors[i];
+      const vis = c[3] > 0;
+      if ((vis ? c[0] : 0) !== first0 || (vis ? c[1] : 0) !== first1
+        || (vis ? c[2] : 0) !== first2 || (vis ? c[3] : 0) !== first3) {
         nonUniform = true;
         break;
       }
     }
     if (!nonUniform) return false;
 
-    let kindRaw = pick('kind');
+    let kindRaw = pickItemField(item, inner, 'kind');
     if (kindRaw === undefined) {
-      const params = pick('aParams');
+      const params = pickItemField(item, inner, 'aParams');
       kindRaw = params ? params[0] : undefined;
     }
     const kind = kindRaw !== undefined ? Math.round(finiteNumber(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
@@ -979,11 +1000,11 @@ function planItemHasNonUniformBorderColors(item) {
       && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD
       && kind !== CONIC_GRAD_KIND) return false;
 
-    const role = pick('role');
+    const role = pickItemField(item, inner, 'role');
     if (role === 'form-control' || role === 'outline' || role === 'per-side-border') return false;
-    let flagsRaw = pick('flags');
+    let flagsRaw = pickItemField(item, inner, 'flags');
     if (flagsRaw === undefined) {
-      const params = pick('aParams');
+      const params = pickItemField(item, inner, 'aParams');
       flagsRaw = params ? params[3] : 0;
     }
     if (flagsRaw !== null && flagsRaw !== undefined && (typeof flagsRaw === 'object' || typeof flagsRaw === 'function')) return false;
@@ -991,15 +1012,15 @@ function planItemHasNonUniformBorderColors(item) {
     const guardMask = INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW
       | INSTANCE_FLAGS.OUTLINE | INSTANCE_FLAGS.FORM_CONTROL;
     if ((flags & guardMask) !== 0) return false;
-    if (pick('outerShadow') === true || pick('insetShadow') === true) return false;
-    const shadowObj = pick('shadow');
+    if (pickItemField(item, inner, 'outerShadow') === true || pickItemField(item, inner, 'insetShadow') === true) return false;
+    const shadowObj = pickItemField(item, inner, 'shadow');
     if (shadowObj && typeof shadowObj === 'object') return false;
-    if (pick('boxShadow') !== undefined || pick('boxShadows') !== undefined) return false;
-    if (pick('outline') !== undefined || pick('outlines') !== undefined) return false;
-    if (pick('formControl') !== undefined) return false;
+    if (pickItemField(item, inner, 'boxShadow') !== undefined || pickItemField(item, inner, 'boxShadows') !== undefined) return false;
+    if (pickItemField(item, inner, 'outline') !== undefined || pickItemField(item, inner, 'outlines') !== undefined) return false;
+    if (pickItemField(item, inner, 'formControl') !== undefined) return false;
 
-    const posSizeRaw = pick('aPosSize');
-    const rectRaw = pick('rect');
+    const posSizeRaw = pickItemField(item, inner, 'aPosSize');
+    const rectRaw = pickItemField(item, inner, 'rect');
     let rw = 0;
     let rh = 0;
     if (posSizeRaw) {
@@ -1014,33 +1035,47 @@ function planItemHasNonUniformBorderColors(item) {
       rw = finiteNumber(rectRaw.w !== undefined ? rectRaw.w : rectRaw.width, 0);
       rh = finiteNumber(rectRaw.h !== undefined ? rectRaw.h : rectRaw.height, 0);
     } else {
-      const wRaw = pick('w');
-      const hRaw = pick('h');
-      rw = finiteNumber(wRaw !== undefined ? wRaw : pick('width'), 0);
-      rh = finiteNumber(hRaw !== undefined ? hRaw : pick('height'), 0);
+      const wRaw = pickItemField(item, inner, 'w');
+      const hRaw = pickItemField(item, inner, 'h');
+      rw = finiteNumber(wRaw !== undefined ? wRaw : pickItemField(item, inner, 'width'), 0);
+      rh = finiteNumber(hRaw !== undefined ? hRaw : pickItemField(item, inner, 'height'), 0);
     }
     if (!(rw > 0) || !(rh > 0)) return false;
 
     let widths = null;
-    const rawWidths = pick('borderWidths');
+    const rawWidths = pickItemField(item, inner, 'borderWidths');
     if (Array.isArray(rawWidths) || ArrayBuffer.isView(rawWidths)) {
-      widths = [0, 1, 2, 3].map((i) => Math.max(0, finiteNumber(rawWidths[i], 0)));
+      widths = [
+        Math.max(0, finiteNumber(rawWidths[0], 0)),
+        Math.max(0, finiteNumber(rawWidths[1], 0)),
+        Math.max(0, finiteNumber(rawWidths[2], 0)),
+        Math.max(0, finiteNumber(rawWidths[3], 0)),
+      ];
     } else if (typeof rawWidths === 'number' && Number.isFinite(rawWidths)) {
       const v = Math.max(0, rawWidths);
       widths = [v, v, v, v];
     }
     if (widths === null) {
-      const longhands = [pick('borderWidthTop'), pick('borderWidthRight'), pick('borderWidthBottom'), pick('borderWidthLeft')];
-      if (longhands.some((v) => v !== undefined)) {
-        widths = longhands.map((v) => Math.max(0, finiteNumber(v, 0)));
+      const l0 = pickItemField(item, inner, 'borderWidthTop');
+      const l1 = pickItemField(item, inner, 'borderWidthRight');
+      const l2 = pickItemField(item, inner, 'borderWidthBottom');
+      const l3 = pickItemField(item, inner, 'borderWidthLeft');
+      if (l0 !== undefined || l1 !== undefined || l2 !== undefined || l3 !== undefined) {
+        widths = [
+          Math.max(0, finiteNumber(l0, 0)),
+          Math.max(0, finiteNumber(l1, 0)),
+          Math.max(0, finiteNumber(l2, 0)),
+          Math.max(0, finiteNumber(l3, 0)),
+        ];
       }
     }
     if (widths === null) {
-      let scalar = pick('borderWidth');
-      if (scalar === undefined) scalar = pick('border');
+      let scalar = pickItemField(item, inner, 'borderWidth');
+      if (scalar === undefined) scalar = pickItemField(item, inner, 'border');
       if (Array.isArray(scalar)) scalar = scalar[0];
       if (scalar === undefined) {
-        const extraRaw = pick('extra') !== undefined ? pick('extra') : pick('aExtra');
+        const extraNow = pickItemField(item, inner, 'extra');
+        const extraRaw = extraNow !== undefined ? extraNow : pickItemField(item, inner, 'aExtra');
         const slot = (kind === RENDER_KIND.LINEAR_GRAD || kind === CONIC_GRAD_KIND) ? 3 : 0;
         if (extraRaw && typeof extraRaw.length === 'number' && extraRaw.length > slot) scalar = extraRaw[slot];
       }
@@ -1140,15 +1175,29 @@ function planItemHasTextShadow(item) {
     // stroke-before-fill instance pair. Already-hollow / stroke-free
     // items still expand to identity (length 1) and keep the direct path
     // (hollow paintable strokes canonicalize via planItemHasTextStroke).
+    // M837: cheap own/prototype pre-check (no allocation) — without any
+    // text-shadow/stroke carrier the expander is the identity element.
+    if (!hasTextShadowCarrier(item)) return false;
     return expandGlyphTextShadowSpecs(item).length > 1;
   } catch (_e) {
     return false;
   }
 }
 
+function hasTextShadowCarrier(item) {
+  if ('textShadow' in item || 'textShadows' in item || 'textStroke' in item
+    || 'strokeWidth' in item || 'strokeColor' in item) return true;
+  const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+  if (inner !== null && ('textShadow' in inner || 'textShadows' in inner || 'textStroke' in inner
+    || 'strokeWidth' in inner || 'strokeColor' in inner)) return true;
+  return false;
+}
+
 function planItemHasBoxShadow(item) {
   if (!item || typeof item !== 'object') return false;
   try {
+    if (!('boxShadow' in item || 'boxShadows' in item || (item.fields && typeof item.fields === 'object'
+      && ('boxShadow' in item.fields || 'boxShadows' in item.fields)))) return false;
     return expandBoxShadowSpecs(item).length > 1;
   } catch (_e) {
     return false;
@@ -1168,7 +1217,13 @@ function planItemHasBoxShadow(item) {
 function planItemHasOutline(item) {
   if (!item || typeof item !== 'object') return false;
   try {
-    if (expandOutlineSpecs(item).length > 1) return true;
+    const innerProbe = item.fields && typeof item.fields === 'object' ? item.fields : null;
+    const hasProbe = 'outline' in item || 'outlines' in item || 'outlineWidth' in item
+      || 'outlineColor' in item || 'outlineOffset' in item || 'outlineStyle' in item
+      || (innerProbe !== null && ('outline' in innerProbe || 'outlines' in innerProbe
+        || 'outlineWidth' in innerProbe || 'outlineColor' in innerProbe
+        || 'outlineOffset' in innerProbe || 'outlineStyle' in innerProbe));
+    if (hasProbe && expandOutlineSpecs(item).length > 1) return true;
     const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
     const role = item.role !== undefined ? item.role : (inner ? inner.role : undefined);
     if (role !== 'outline') return false;

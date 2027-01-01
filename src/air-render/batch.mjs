@@ -347,6 +347,161 @@ function pickOwn(spec, inner, key) {
   return undefined;
 }
 
+// M837: fixed-key field readers give V8 monomorphic named property loads
+// (spec.rect, inner.rect) instead of megamorphic spec[key] lookups through
+// the shared pickOwn key parameter. Same own-property precedence and single
+// read per level as pickOwn.
+function pickF_aBorderColor(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aBorderColor')) { const v = spec.aBorderColor; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aBorderColor')) { const v = inner.aBorderColor; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aColor(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aColor')) { const v = spec.aColor; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aColor')) { const v = inner.aColor; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aExtra(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aExtra')) { const v = spec.aExtra; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aExtra')) { const v = inner.aExtra; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aMatLoc1(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aMatLoc1')) { const v = spec.aMatLoc1; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aMatLoc1')) { const v = inner.aMatLoc1; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aMatLoc2(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aMatLoc2')) { const v = spec.aMatLoc2; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aMatLoc2')) { const v = inner.aMatLoc2; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aParams(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aParams')) { const v = spec.aParams; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aParams')) { const v = inner.aParams; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aPosSize(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aPosSize')) { const v = spec.aPosSize; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aPosSize')) { const v = inner.aPosSize; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aRadius(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aRadius')) { const v = spec.aRadius; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aRadius')) { const v = inner.aRadius; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aRadiusY(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aRadiusY')) { const v = spec.aRadiusY; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aRadiusY')) { const v = inner.aRadiusY; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aUVRect(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aUVRect')) { const v = spec.aUVRect; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aUVRect')) { const v = inner.aUVRect; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_auxHandle(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'auxHandle')) { const v = spec.auxHandle; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'auxHandle')) { const v = inner.auxHandle; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_borderColor(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'borderColor')) { const v = spec.borderColor; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'borderColor')) { const v = inner.borderColor; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_borderWidth(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'borderWidth')) { const v = spec.borderWidth; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'borderWidth')) { const v = inner.borderWidth; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_color(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'color')) { const v = spec.color; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'color')) { const v = inner.color; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_extra(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'extra')) { const v = spec.extra; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'extra')) { const v = inner.extra; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_flags(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'flags')) { const v = spec.flags; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'flags')) { const v = inner.flags; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_gradient(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'gradient')) { const v = spec.gradient; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'gradient')) { const v = inner.gradient; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_kind(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'kind')) { const v = spec.kind; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'kind')) { const v = inner.kind; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_matrix(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'matrix')) { const v = spec.matrix; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'matrix')) { const v = inner.matrix; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_origin(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'origin')) { const v = spec.origin; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'origin')) { const v = inner.origin; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_radius(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'radius')) { const v = spec.radius; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'radius')) { const v = inner.radius; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_radiusY(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'radiusY')) { const v = spec.radiusY; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'radiusY')) { const v = inner.radiusY; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_rect(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'rect')) { const v = spec.rect; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'rect')) { const v = inner.rect; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_repeating(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'repeating')) { const v = spec.repeating; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'repeating')) { const v = inner.repeating; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_resolvedClipPath(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'resolvedClipPath')) { const v = spec.resolvedClipPath; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'resolvedClipPath')) { const v = inner.resolvedClipPath; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_shadow(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'shadow')) { const v = spec.shadow; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'shadow')) { const v = inner.shadow; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_texOrAtlasPage(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'texOrAtlasPage')) { const v = spec.texOrAtlasPage; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'texOrAtlasPage')) { const v = inner.texOrAtlasPage; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_uvRect(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'uvRect')) { const v = spec.uvRect; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'uvRect')) { const v = inner.uvRect; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_x(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'x')) { const v = spec.x; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'x')) { const v = inner.x; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_y(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'y')) { const v = spec.y; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'y')) { const v = inner.y; if (v !== undefined) return v; }
+  return undefined;
+}
+
 // M778: module-level scratch results for createInstanceFields' synchronous
 // helpers (gradient stop slots, origin token pair) so the hot path allocates
 // no throwaway pair objects; callers consume them before the next call.
@@ -375,6 +530,48 @@ const FORM_CONTROL_KEYS = Object.freeze(['formControl', 'accentColor', 'formCont
 const PER_SIDE_BORDER_KEYS = Object.freeze(['borderWidths', 'borderWidthTop', 'borderWidthRight', 'borderWidthBottom', 'borderWidthLeft', 'borderColors']);
 const GLYPH_TEXT_SHADOW_KEYS = Object.freeze(['textShadow', 'textShadows', 'textStroke', 'strokeWidth', 'strokeColor']);
 const TEXT_STROKE_KEYS = Object.freeze(['textStroke', 'strokeWidth', 'strokeColor']);
+const SHADOW_SPLIT_WS_RE = /\s/;
+const ORIGIN_SPLIT_RE = /[\s,]+/;
+const ORIGIN_LENGTH_TOKEN_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/;
+const SHADOW_LENGTH_TOKEN_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(px)?$/i;
+const CONIC_LENGTH_TOKEN_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%)?$/i;
+const CONIC_WS_RE = /\s+/;
+const CONIC_AT_DESCRIPTOR_RE = /^at\s+([\s\S]+)$/i;
+const CONIC_STYLE_INT_RE = /^[+-]?\d+$/;
+
+function pickOuterOnce(spec, key) {
+  try {
+    if (spec != null && ownProperty.call(spec, key)) {
+      const outer = spec[key];
+      if (outer !== undefined) return outer;
+    }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; }
+  return undefined;
+}
+
+function pickLenient(spec, inner, key) {
+  const outer = pickOuterOnce(spec, key);
+  if (outer !== undefined) return outer;
+  try {
+    if (inner != null && ownProperty.call(inner, key)) {
+      const nested = inner[key];
+      if (nested !== undefined) return nested;
+    }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; }
+  return undefined;
+}
+
+function pickPlain(spec, inner, key) {
+  if (spec != null && ownProperty.call(spec, key)) {
+    const outer = spec[key];
+    if (outer !== undefined) return outer;
+  }
+  if (inner != null && ownProperty.call(inner, key)) {
+    const nested = inner[key];
+    if (nested !== undefined) return nested;
+  }
+  return undefined;
+}
 
 function hasAnyCarrierKey(spec, inner, keys) {
   // Outer carriers are read through hasOwn by every expander; nested
@@ -1045,29 +1242,73 @@ function normalizeRadii(raw) {
 // - a single 8-length array/view in interleaved corner order
 //   [rxTL, ryTL, rxTR, ryTR, rxBR, ryBR, rxBL, ryBL];
 // - horizontal-only input mirrors into the vertical slot (legacy circles).
-function normalizeRadiiPair(raw, rawY) {
+function normalizeRadiiInto(raw, out) {
+  if (raw === undefined || raw === null) {
+    out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+    return out;
+  }
+  if (typeof raw === 'number') {
+    const r = Math.max(0, finiteOr(raw, 0));
+    out[0] = r; out[1] = r; out[2] = r; out[3] = r;
+    return out;
+  }
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    const len = raw.length;
+    if (len === 1) {
+      const r = Math.max(0, finiteOr(raw[0], 0));
+      out[0] = r; out[1] = r; out[2] = r; out[3] = r;
+      return out;
+    }
+    if (len === 2) {
+      const a = Math.max(0, finiteOr(raw[0], 0));
+      const b = Math.max(0, finiteOr(raw[1], a));
+      out[0] = a; out[1] = b; out[2] = a; out[3] = b;
+      return out;
+    }
+    out[0] = Math.max(0, finiteOr(raw[0], 0));
+    out[1] = Math.max(0, finiteOr(raw[1], 0));
+    out[2] = Math.max(0, finiteOr(raw[2], 0));
+    out[3] = Math.max(0, finiteOr(raw[3], 0));
+    return out;
+  }
+  if (typeof raw === 'object') {
+    out[0] = Math.max(0, finiteOr(raw.tl, 0));
+    out[1] = Math.max(0, finiteOr(raw.tr, 0));
+    out[2] = Math.max(0, finiteOr(raw.br, 0));
+    out[3] = Math.max(0, finiteOr(raw.bl, 0));
+    return out;
+  }
+  out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+  return out;
+}
+
+function normalizeRadiiPairInto(raw, rawY, x, y) {
   if (raw !== undefined && raw !== null
     && (Array.isArray(raw) || ArrayBuffer.isView(raw)) && raw.length >= 8) {
-    const interleavedX = [
-      Math.max(0, finiteOr(raw[0], 0)),
-      Math.max(0, finiteOr(raw[2], 0)),
-      Math.max(0, finiteOr(raw[4], 0)),
-      Math.max(0, finiteOr(raw[6], 0)),
-    ];
-    const interleavedY = [
-      Math.max(0, finiteOr(raw[1], 0)),
-      Math.max(0, finiteOr(raw[3], 0)),
-      Math.max(0, finiteOr(raw[5], 0)),
-      Math.max(0, finiteOr(raw[7], 0)),
-    ];
-    return {
-      x: interleavedX,
-      y: rawY !== undefined && rawY !== null ? normalizeRadii(rawY) : interleavedY,
-    };
+    x[0] = Math.max(0, finiteOr(raw[0], 0));
+    x[1] = Math.max(0, finiteOr(raw[2], 0));
+    x[2] = Math.max(0, finiteOr(raw[4], 0));
+    x[3] = Math.max(0, finiteOr(raw[6], 0));
+    if (rawY !== undefined && rawY !== null) {
+      normalizeRadiiInto(rawY, y);
+    } else {
+      y[0] = Math.max(0, finiteOr(raw[1], 0));
+      y[1] = Math.max(0, finiteOr(raw[3], 0));
+      y[2] = Math.max(0, finiteOr(raw[5], 0));
+      y[3] = Math.max(0, finiteOr(raw[7], 0));
+    }
+    return;
   }
-  const x = normalizeRadii(raw);
-  if (rawY !== undefined && rawY !== null) return { x, y: normalizeRadii(rawY) };
-  return { x, y: x.slice() };
+  normalizeRadiiInto(raw, x);
+  if (rawY !== undefined && rawY !== null) normalizeRadiiInto(rawY, y);
+  else { y[0] = x[0]; y[1] = x[1]; y[2] = x[2]; y[3] = x[3]; }
+}
+
+function normalizeRadiiPair(raw, rawY) {
+  const x = [0, 0, 0, 0];
+  const y = [0, 0, 0, 0];
+  normalizeRadiiPairInto(raw, rawY, x, y);
+  return { x, y };
 }
 
 export function isTexturedRenderKind(kind) {
@@ -1128,34 +1369,59 @@ export function instanceFlagsFromShadow(shadow) {
  * Canonical mapping `{ blur, spread, offsetX|offsetY|x|y, inset }` -> INSTANCE_FLAGS + aExtra slots.
  * `aExtra = [blur, spread, offsetX, offsetY]` applies to the unexpanded element rect.
  */
-export function resolveShadowEncoding(shadow = {}) {
-  const s = shadow && typeof shadow === 'object' ? shadow : {};
-  const blurRaw = s.blur !== undefined ? s.blur : (s.blurRadius !== undefined ? s.blurRadius : s.shadowBlur);
-  const spreadRaw = s.spread !== undefined ? s.spread : s.shadowSpread;
+function resolveShadowEncodingValuesInto(blurRaw, spreadRaw, oxRaw, oyRaw, insetRaw, out) {
   const blur = Math.max(0, finiteOr(blurRaw, 0));
   const spread = finiteOr(spreadRaw, 0);
-  let offsetX;
-  let offsetY;
-  if (Array.isArray(s.offset) && s.offset.length >= 2) {
-    offsetX = finiteOr(s.offset[0], 0);
-    offsetY = finiteOr(s.offset[1], 0);
+  out.blur = blur;
+  out.spread = spread;
+  out.offsetX = finiteOr(oxRaw, 0);
+  out.offsetY = finiteOr(oyRaw, 0);
+  out.inset = insetRaw;
+  out.flags = insetRaw ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW;
+  return out;
+}
+
+function resolveShadowEncodingInto(shadow, out) {
+  const s = shadow && typeof shadow === 'object' ? shadow : null;
+  let blurRaw;
+  let spreadRaw;
+  let offsetRaw;
+  let insetRaw = false;
+  let oxRaw;
+  let oyRaw;
+  if (s) {
+    blurRaw = s.blur !== undefined ? s.blur : (s.blurRadius !== undefined ? s.blurRadius : s.shadowBlur);
+    spreadRaw = s.spread !== undefined ? s.spread : s.shadowSpread;
+    offsetRaw = s.offset;
+    if (Array.isArray(offsetRaw) && offsetRaw.length >= 2) {
+      oxRaw = offsetRaw[0];
+      oyRaw = offsetRaw[1];
+    } else {
+      oxRaw = s.offsetX !== undefined ? s.offsetX : (s.x !== undefined ? s.x : s.shadowOffsetX);
+      oyRaw = s.offsetY !== undefined ? s.offsetY : (s.y !== undefined ? s.y : s.shadowOffsetY);
+    }
+    insetRaw = s.inset === true;
   } else {
-    const ox = s.offsetX !== undefined ? s.offsetX : (s.x !== undefined ? s.x : s.shadowOffsetX);
-    const oy = s.offsetY !== undefined ? s.offsetY : (s.y !== undefined ? s.y : s.shadowOffsetY);
-    offsetX = finiteOr(ox, 0);
-    offsetY = finiteOr(oy, 0);
+    oxRaw = undefined;
+    oyRaw = undefined;
   }
-  const inset = s.inset === true;
+  return resolveShadowEncodingValuesInto(blurRaw, spreadRaw, oxRaw, oyRaw, insetRaw, out);
+}
+
+export function resolveShadowEncoding(shadow = {}) {
+  const out = resolveShadowEncodingInto(shadow, { blur: 0, spread: 0, offsetX: 0, offsetY: 0, inset: false, flags: 0 });
   return {
-    flags: inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW,
-    aExtra: [blur, spread, offsetX, offsetY],
-    inset,
-    blur,
-    spread,
-    offsetX,
-    offsetY,
+    flags: out.flags,
+    aExtra: [out.blur, out.spread, out.offsetX, out.offsetY],
+    inset: out.inset,
+    blur: out.blur,
+    spread: out.spread,
+    offsetX: out.offsetX,
+    offsetY: out.offsetY,
   };
 }
+const SHADOW_ENCODING_SCRATCH = { blur: 0, spread: 0, offsetX: 0, offsetY: 0, inset: false, flags: 0 };
+const CONIC_GEOM_SCRATCH = { fromAngleDeg: 0, centerX: 0, centerY: 0, repeating: false };
 
 function extractStops(spec, inner, gradientSpec, inlineStops) {
   let stops = pickOwn(spec, inner, 'stops');
@@ -1239,7 +1505,7 @@ function conicCenterAxisPx(token, axisSize, fallback) {
       if (t === 'left' || t === 'top') return 0;
       if (t === 'center') return axisSize * 0.5;
       if (t === 'right' || t === 'bottom') return axisSize;
-      const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%)?$/.exec(t);
+      const m = CONIC_LENGTH_TOKEN_RE.exec(t);
       if (!m) return fallback;
       const v = Number(m[1]);
       if (!Number.isFinite(v)) return fallback;
@@ -1295,30 +1561,28 @@ function conicCenterAxisPx(token, axisSize, fallback) {
 // `{ kind:'conic', angleDeg, fromAngleDeg, center:{x,y}, stops, repeating? }`
 // (or the flattened `{ fromAngleDeg, centerX, centerY, stops }`) and this
 // helper / createInstanceFields pack it unchanged.
-export function conicGradientGeometry(gradientSpec, boxW, boxH) {
+function conicGeometryInto(gradientSpec, boxW, boxH, out) {
   const w = Math.max(0, finiteOr(boxW, 0));
   const h = Math.max(0, finiteOr(boxH, 0));
-  const spec = gradientSpec && typeof gradientSpec === 'object' ? gradientSpec : {};
+  const spec = gradientSpec && typeof gradientSpec === 'object' ? gradientSpec : null;
   let fromRaw;
-  try {
-    fromRaw = spec.fromAngleDeg !== undefined ? spec.fromAngleDeg
-      : (spec.angleDeg !== undefined ? spec.angleDeg
-        : (spec.angle !== undefined ? spec.angle : spec.from));
-  } catch (_e) {
-    if (_e instanceof ValueCoreAdapterError) throw _e;
-    fromRaw = undefined;
-  }
-  const fromAngleDeg = finiteOr(fromRaw, 0);
   let centerRaw;
   let descriptorRaw;
   try {
-    centerRaw = spec.center;
-    descriptorRaw = spec.descriptor;
+    if (spec) {
+      fromRaw = spec.fromAngleDeg !== undefined ? spec.fromAngleDeg
+        : (spec.angleDeg !== undefined ? spec.angleDeg
+          : (spec.angle !== undefined ? spec.angle : spec.from));
+      centerRaw = spec.center;
+      descriptorRaw = spec.descriptor;
+    }
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
+    fromRaw = undefined;
     centerRaw = undefined;
     descriptorRaw = undefined;
   }
+  out.fromAngleDeg = finiteOr(fromRaw, 0);
   let cxToken;
   let cyToken;
   try {
@@ -1329,52 +1593,80 @@ export function conicGradientGeometry(gradientSpec, boxW, boxH) {
     } else if (Array.isArray(centerRaw) || ArrayBuffer.isView(centerRaw)) {
       cxToken = centerRaw.length > 0 ? centerRaw[0] : undefined;
       cyToken = centerRaw.length > 1 ? centerRaw[1] : undefined;
-    } else if (typeof centerRaw === 'string' && centerRaw.trim() !== '') {
+    } else if (typeof centerRaw === 'string') {
       const text = centerRaw.trim();
-      const tokens = text.split(/\s+/).filter(Boolean);
-      if (tokens.length === 1) {
-        const low = tokens[0].toLowerCase();
-        if (low === 'top' || low === 'bottom') {
-          cxToken = 'center';
-          cyToken = tokens[0];
-        } else {
-          cxToken = tokens[0];
+      if (text !== '') {
+        const parts = text.split(CONIC_WS_RE);
+        let count = 0;
+        let t0;
+        let t1;
+        for (let i = 0; i < parts.length; i += 1) {
+          const tok = parts[i];
+          if (tok === '') continue;
+          if (count === 0) t0 = tok;
+          else if (count === 1) t1 = tok;
+          count += 1;
+          if (count >= 2) break;
         }
-      } else if (tokens.length >= 2) {
-        const firstLow = tokens[0].toLowerCase();
-        if (firstLow === 'top' || firstLow === 'bottom') {
-          cyToken = tokens[0];
-          cxToken = tokens[1];
-        } else {
-          cxToken = tokens[0];
-          cyToken = tokens[1];
+        if (count === 1) {
+          const low = t0.toLowerCase();
+          if (low === 'top' || low === 'bottom') {
+            cxToken = 'center';
+            cyToken = t0;
+          } else {
+            cxToken = t0;
+          }
+        } else if (count >= 2) {
+          const firstLow = t0.toLowerCase();
+          if (firstLow === 'top' || firstLow === 'bottom') {
+            cyToken = t0;
+            cxToken = t1;
+          } else {
+            cxToken = t0;
+            cyToken = t1;
+          }
         }
       }
     }
-    if (cxToken === undefined) {
-      cxToken = spec.centerX !== undefined ? spec.centerX : spec.cx;
-    }
-    if (cyToken === undefined) {
-      cyToken = spec.centerY !== undefined ? spec.centerY : spec.cy;
+    if (spec) {
+      if (cxToken === undefined) {
+        cxToken = spec.centerX !== undefined ? spec.centerX : spec.cx;
+      }
+      if (cyToken === undefined) {
+        cyToken = spec.centerY !== undefined ? spec.centerY : spec.cy;
+      }
     }
     if ((cxToken === undefined || cyToken === undefined)
-      && typeof descriptorRaw === 'string' && descriptorRaw.trim() !== '') {
-      const m = /^at\s+([\s\S]+)$/i.exec(descriptorRaw.trim());
+      && typeof descriptorRaw === 'string') {
+      const trimmed = descriptorRaw.trim();
+      const m = trimmed !== '' ? CONIC_AT_DESCRIPTOR_RE.exec(trimmed) : null;
       if (m) {
-        const pair = m[1].trim().split(/\s+/).filter(Boolean);
-        if (pair.length === 1) {
-          const low = pair[0].toLowerCase();
+        const rest = m[1].trim();
+        const parts = rest.split(CONIC_WS_RE);
+        let count = 0;
+        let p0;
+        let p1;
+        for (let i = 0; i < parts.length; i += 1) {
+          const tok = parts[i];
+          if (tok === '') continue;
+          if (count === 0) p0 = tok;
+          else if (count === 1) p1 = tok;
+          count += 1;
+          if (count >= 2) break;
+        }
+        if (count === 1) {
+          const low = p0.toLowerCase();
           if (low === 'top' || low === 'bottom') {
             if (cxToken === undefined) cxToken = 'center';
-            if (cyToken === undefined) cyToken = pair[0];
+            if (cyToken === undefined) cyToken = p0;
           } else {
-            if (cxToken === undefined) cxToken = pair[0];
+            if (cxToken === undefined) cxToken = p0;
           }
-        } else if (pair.length >= 2) {
-          const firstLow = pair[0].toLowerCase();
+        } else if (count >= 2) {
+          const firstLow = p0.toLowerCase();
           const keyFirst = firstLow === 'top' || firstLow === 'bottom';
-          if (cxToken === undefined) cxToken = keyFirst ? pair[1] : pair[0];
-          if (cyToken === undefined) cyToken = keyFirst ? pair[0] : pair[1];
+          if (cxToken === undefined) cxToken = keyFirst ? p1 : p0;
+          if (cyToken === undefined) cyToken = keyFirst ? p0 : p1;
         }
       }
     }
@@ -1383,12 +1675,16 @@ export function conicGradientGeometry(gradientSpec, boxW, boxH) {
     cxToken = undefined;
     cyToken = undefined;
   }
-  return {
-    fromAngleDeg,
-    centerX: conicCenterAxisPx(cxToken, w, w * 0.5),
-    centerY: conicCenterAxisPx(cyToken, h, h * 0.5),
-    repeating: spec.repeating === true,
-  };
+  out.centerX = conicCenterAxisPx(cxToken, w, w * 0.5);
+  out.centerY = conicCenterAxisPx(cyToken, h, h * 0.5);
+  return out;
+}
+
+export function conicGradientGeometry(gradientSpec, boxW, boxH) {
+  const out = { fromAngleDeg: 0, centerX: 0, centerY: 0, repeating: false };
+  conicGeometryInto(gradientSpec, boxW, boxH, out);
+  out.repeating = !!(gradientSpec && typeof gradientSpec === 'object' && gradientSpec.repeating === true);
+  return out;
 }
 
 // M900: true when a gradient spec (or a bare spec's flat fields via `pick`)
@@ -1397,18 +1693,19 @@ export function conicGradientGeometry(gradientSpec, boxW, boxH) {
 // CONTRACT_KIND.CONIC_GRAD kind carrier also counts. Never throws.
 function isConicGradientSpec(gradientSpec, pick) {
   try {
-    const carriers = [];
     if (gradientSpec && typeof gradientSpec === 'object') {
-      carriers.push(gradientSpec.kind, gradientSpec.type, gradientSpec.gradientType);
+      if (typeof gradientSpec.kind === 'string' && gradientSpec.kind.trim().toLowerCase() === 'conic') return true;
+      if (typeof gradientSpec.type === 'string' && gradientSpec.type.trim().toLowerCase() === 'conic') return true;
+      if (typeof gradientSpec.gradientType === 'string' && gradientSpec.gradientType.trim().toLowerCase() === 'conic') return true;
     }
     if (typeof pick === 'function') {
       const pk = pick('kind');
       if (typeof pk === 'number' && Math.round(finiteOr(pk, NaN)) === CONIC_GRAD_KIND) return true;
-      if (typeof pk === 'string') carriers.push(pk);
-      carriers.push(pick('type'), pick('gradientType'));
-    }
-    for (const value of carriers) {
-      if (typeof value === 'string' && value.trim().toLowerCase() === 'conic') return true;
+      if (typeof pk === 'string' && pk.trim().toLowerCase() === 'conic') return true;
+      const pt = pick('type');
+      if (typeof pt === 'string' && pt.trim().toLowerCase() === 'conic') return true;
+      const pg = pick('gradientType');
+      if (typeof pg === 'string' && pg.trim().toLowerCase() === 'conic') return true;
     }
     return false;
   } catch (_e) {
@@ -1478,7 +1775,7 @@ function originTokenPxValue(tok, axis, posSize) {
     if (t === 'top') return 0;
     if (t === 'bottom') return base;
   }
-  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(t);
+  const m = ORIGIN_LENGTH_TOKEN_RE.exec(t);
   if (!m) return null;
   const v = Number(m[1]);
   if (!Number.isFinite(v)) return null;
@@ -1490,28 +1787,41 @@ function originTokensOf(value) {
   let yTok;
   try {
     if (typeof value === 'string') {
-      const tokens = value.trim().split(/[\s,]+/).filter((t) => t !== '');
-      if (tokens.length === 0) return null;
-      if (tokens.length === 1) {
-        const low = tokens[0].toLowerCase();
+      const t = value.trim();
+      if (!t) return null;
+      const parts = t.split(ORIGIN_SPLIT_RE);
+      let count = 0;
+      let t0;
+      let t1;
+      for (let i = 0; i < parts.length; i += 1) {
+        const tok = parts[i];
+        if (tok === '') continue;
+        if (count === 0) t0 = tok;
+        else if (count === 1) t1 = tok;
+        count += 1;
+        if (count >= 2) break;
+      }
+      if (count === 0) return null;
+      if (count === 1) {
+        const low = t0.toLowerCase();
         if (low === 'top' || low === 'bottom') {
           xTok = 'center';
-          yTok = tokens[0];
+          yTok = t0;
         } else {
-          xTok = tokens[0];
+          xTok = t0;
           yTok = 'center';
         }
       } else {
-        const first = tokens[0].toLowerCase();
-        const second = tokens[1].toLowerCase();
-        const isH = (t) => t === 'left' || t === 'right';
-        const isV = (t) => t === 'top' || t === 'bottom';
-        if ((isV(first) && !isV(second)) || (isH(second) && !isH(first))) {
-          xTok = tokens[1];
-          yTok = tokens[0];
+        const first = t0.toLowerCase();
+        const second = t1.toLowerCase();
+        const swap = ((first === 'top' || first === 'bottom') && second !== 'top' && second !== 'bottom')
+          || ((second === 'left' || second === 'right') && first !== 'left' && first !== 'right');
+        if (swap) {
+          xTok = t1;
+          yTok = t0;
         } else {
-          xTok = tokens[0];
-          yTok = tokens[1];
+          xTok = t0;
+          yTok = t1;
         }
       }
     } else if (value && typeof value === 'object' && value.length >= 1) {
@@ -1567,6 +1877,7 @@ function resolveGradientStopsFor(stops, gradientTableBuilder, gradStopBaseExplic
 
 export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   const spec = specInput && typeof specInput === 'object' ? specInput : {};
+  let pickTmp;
   const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
   // M51: local bound reader avoids re-passing (spec, inner) on the hot path.
   // M724: shared pickOwn reads (no per-instance closure on the pack hot path).
@@ -1585,12 +1896,12 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     aClipRect: null,
     aUVRect: null,
   };
-  const rawExtra = pickOwn(spec, inner, 'extra');
+  const rawExtra = pickF_extra(spec, inner);
   const planShape = hasOwn(spec, 'role') && hasOwn(spec, 'extra') && Array.isArray(spec.rect);
   const planExtra = planShape && Array.isArray(rawExtra) ? rawExtra : null;
-  const shadowRaw = pickOwn(spec, inner, 'shadow');
+  const shadowRaw = pickF_shadow(spec, inner);
   const shadowSpec = shadowRaw && typeof shadowRaw === 'object' && !Array.isArray(shadowRaw) ? shadowRaw : null;
-  let gradientRaw = pickOwn(spec, inner, 'gradient');
+  let gradientRaw = pickF_gradient(spec, inner);
   let gradientSpec = null;
   let inlineGradientStops;
   if (Array.isArray(gradientRaw) || ArrayBuffer.isView(gradientRaw)) {
@@ -1601,8 +1912,8 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   }
 
   // aPosSize = [x, y, w, h]
-  const rect = pickOwn(spec, inner, 'rect');
-  const posSizeRaw = pickOwn(spec, inner, 'aPosSize');
+  const rect = pickF_rect(spec, inner);
+  const posSizeRaw = pickF_aPosSize(spec, inner);
   let posSize;
   if (posSizeRaw) {
     posSize = readVec4(posSizeRaw, VEC4_ZERO);
@@ -1619,16 +1930,16 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     const wRaw = pickOwn(spec, inner, 'w');
     const hRaw = pickOwn(spec, inner, 'h');
     posSize = [
-      finiteOr(pickOwn(spec, inner, 'x'), 0),
-      finiteOr(pickOwn(spec, inner, 'y'), 0),
-      finiteOr(wRaw !== undefined ? wRaw : pickOwn(spec, inner, 'width'), 0),
-      finiteOr(hRaw !== undefined ? hRaw : pickOwn(spec, inner, 'height'), 0),
+      finiteOr(pickF_x(spec, inner), 0),
+      finiteOr(pickF_y(spec, inner), 0),
+      finiteOr(wRaw !== undefined ? wRaw : ((ownProperty.call(spec, 'width') && (pickTmp = spec.width) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'width') && (pickTmp = inner.width) !== undefined ? pickTmp : undefined)), 0),
+      finiteOr(hRaw !== undefined ? hRaw : ((ownProperty.call(spec, 'height') && (pickTmp = spec.height) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'height') && (pickTmp = inner.height) !== undefined ? pickTmp : undefined)), 0),
     ];
   }
 
-  const paramsRaw = pickOwn(spec, inner, 'aParams');
+  const paramsRaw = pickF_aParams(spec, inner);
   const kindFromParams = paramsRaw ? finiteOr(paramsRaw[0], RENDER_KIND.BOX) : undefined;
-  const kindExplicit = pickOwn(spec, inner, 'kind');
+  const kindExplicit = pickF_kind(spec, inner);
   // M900 fix: a string kind carrier 'conic' (plan-item / M854 shape) must not
   // fall through finiteOr -> BOX; map it to the conic kind explicitly.
   const kindIsConicString = typeof kindExplicit === 'string'
@@ -1648,14 +1959,14 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     : ((gradientSpec.kind === 'radial' || gradientSpec.type === 'radial') ? RENDER_KIND.RADIAL_GRAD : RENDER_KIND.LINEAR_GRAD);
   else kind = RENDER_KIND.BOX;
 
-  const mat1Raw = pickOwn(spec, inner, 'aMatLoc1');
-  const matrix = pickOwn(spec, inner, 'matrix');
+  const mat1Raw = pickF_aMatLoc1(spec, inner);
+  const matrix = pickF_matrix(spec, inner);
   const aMatLoc1 = mat1Raw
     ? readVec4(mat1Raw, VEC4_IDENTITY)
     : (matrix && matrix.length >= 4 ? [finiteOr(matrix[0], 1), finiteOr(matrix[1], 0), finiteOr(matrix[2], 0), finiteOr(matrix[3], 1)] : [1, 0, 0, 1]);
 
-  const mat2Raw = pickOwn(spec, inner, 'aMatLoc2');
-  const origin = pickOwn(spec, inner, 'origin') || pickOwn(spec, inner, 'transformOrigin');
+  const mat2Raw = pickF_aMatLoc2(spec, inner);
+  const origin = pickF_origin(spec, inner) || ((ownProperty.call(spec, 'transformOrigin') && (pickTmp = spec.transformOrigin) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'transformOrigin') && (pickTmp = inner.transformOrigin) !== undefined ? pickTmp : undefined));
   // M712: a `{x, y}` object origin (air-input resolveTransformOrigin output, or a
   // resolver token object) previously fell through `origin.length` and silently
   // became (0, 0) — the box top-left instead of the CSS default center — shifting
@@ -1696,23 +2007,23 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     const originYTok = originPair.yTok;
     const oxTok = originTokenPxValue(originXTok, 'x', posSize);
     const oyTok = originTokenPxValue(originYTok, 'y', posSize);
-    ox = oxTok === null ? finiteOr(pickOwn(spec, inner, 'originX'), 0) : oxTok;
-    oy = oyTok === null ? finiteOr(pickOwn(spec, inner, 'originY'), 0) : oyTok;
+    ox = oxTok === null ? finiteOr(((ownProperty.call(spec, 'originX') && (pickTmp = spec.originX) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'originX') && (pickTmp = inner.originX) !== undefined ? pickTmp : undefined)), 0) : oxTok;
+    oy = oyTok === null ? finiteOr(((ownProperty.call(spec, 'originY') && (pickTmp = spec.originY) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'originY') && (pickTmp = inner.originY) !== undefined ? pickTmp : undefined)), 0) : oyTok;
   } else if (origin && typeof origin === 'object' && !Array.isArray(origin) && !ArrayBuffer.isView(origin)) {
     const hasX = origin.x !== undefined;
     const hasY = origin.y !== undefined;
     const oxObj = originTokenPxValue(origin.x, 'x', posSize);
     const oyObj = originTokenPxValue(origin.y, 'y', posSize);
     if (!hasX && !hasY) {
-      ox = finiteOr(pickOwn(spec, inner, 'originX'), 0);
-      oy = finiteOr(pickOwn(spec, inner, 'originY'), 0);
+      ox = finiteOr(((ownProperty.call(spec, 'originX') && (pickTmp = spec.originX) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'originX') && (pickTmp = inner.originX) !== undefined ? pickTmp : undefined)), 0);
+      oy = finiteOr(((ownProperty.call(spec, 'originY') && (pickTmp = spec.originY) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'originY') && (pickTmp = inner.originY) !== undefined ? pickTmp : undefined)), 0);
     } else {
-      ox = oxObj === null ? (hasX ? finiteOr(pickOwn(spec, inner, 'originX'), 0) : posSize[2] * 0.5) : oxObj;
-      oy = oyObj === null ? (hasY ? finiteOr(pickOwn(spec, inner, 'originY'), 0) : posSize[3] * 0.5) : oyObj;
+      ox = oxObj === null ? (hasX ? finiteOr(((ownProperty.call(spec, 'originX') && (pickTmp = spec.originX) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'originX') && (pickTmp = inner.originX) !== undefined ? pickTmp : undefined)), 0) : posSize[2] * 0.5) : oxObj;
+      oy = oyObj === null ? (hasY ? finiteOr(((ownProperty.call(spec, 'originY') && (pickTmp = spec.originY) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'originY') && (pickTmp = inner.originY) !== undefined ? pickTmp : undefined)), 0) : posSize[3] * 0.5) : oyObj;
     }
   } else {
-    ox = finiteOr(pickOwn(spec, inner, 'originX'), 0);
-    oy = finiteOr(pickOwn(spec, inner, 'originY'), 0);
+    ox = finiteOr(((ownProperty.call(spec, 'originX') && (pickTmp = spec.originX) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'originX') && (pickTmp = inner.originX) !== undefined ? pickTmp : undefined)), 0);
+    oy = finiteOr(((ownProperty.call(spec, 'originY') && (pickTmp = spec.originY) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'originY') && (pickTmp = inner.originY) !== undefined ? pickTmp : undefined)), 0);
   }
   const txRaw = mat2Raw ? undefined : pickOwn(spec, inner, 'tx');
   const tyRaw = mat2Raw ? undefined : pickOwn(spec, inner, 'ty');
@@ -1724,29 +2035,39 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
 
   // M1492: horizontal radii -> aRadius, vertical radii -> aRadiusY. Circle
   // callers that only pass radius/aRadius mirror horizontally into both slots.
-  let radiusRaw = pickOwn(spec, inner, 'aRadius');
-  if (radiusRaw === undefined) radiusRaw = pickOwn(spec, inner, 'radius');
-  if (radiusRaw === undefined) radiusRaw = pickOwn(spec, inner, 'radii');
-  let radiusYRaw = pickOwn(spec, inner, 'aRadiusY');
-  if (radiusYRaw === undefined) radiusYRaw = pickOwn(spec, inner, 'radiusY');
-  if (radiusYRaw === undefined) radiusYRaw = pickOwn(spec, inner, 'radiiY');
-  const radiiPair = normalizeRadiiPair(radiusRaw, radiusYRaw);
-  fields.aRadius = radiiPair.x;
-  fields.aRadiusY = radiiPair.y;
+  let radiusRaw = pickF_aRadius(spec, inner);
+  if (radiusRaw === undefined) radiusRaw = pickF_radius(spec, inner);
+  if (radiusRaw === undefined) radiusRaw = ((ownProperty.call(spec, 'radii') && (pickTmp = spec.radii) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'radii') && (pickTmp = inner.radii) !== undefined ? pickTmp : undefined));
+  let radiusYRaw = pickF_aRadiusY(spec, inner);
+  if (radiusYRaw === undefined) radiusYRaw = pickF_radiusY(spec, inner);
+  if (radiusYRaw === undefined) radiusYRaw = ((ownProperty.call(spec, 'radiiY') && (pickTmp = spec.radiiY) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'radiiY') && (pickTmp = inner.radiiY) !== undefined ? pickTmp : undefined));
+  fields.aRadius = [0, 0, 0, 0];
+  fields.aRadiusY = [0, 0, 0, 0];
+  normalizeRadiiPairInto(radiusRaw, radiusYRaw, fields.aRadius, fields.aRadiusY);
 
-  if (pickOwn(spec, inner, 'fromStyleFlags') === true) {
+  if (((ownProperty.call(spec, 'fromStyleFlags') && (pickTmp = spec.fromStyleFlags) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'fromStyleFlags') && (pickTmp = inner.fromStyleFlags) !== undefined ? pickTmp : undefined)) === true) {
     throw new TypeError('air-render: raw style-contract FLAGS must not be copied into aParams.w; use resolveShadowEncoding / instanceFlagsFromShadow');
   }
-  const flagsRaw = pickOwn(spec, inner, 'flags');
+  const flagsRaw = pickF_flags(spec, inner);
   let flags = sanitizeInstanceFlags(flagsRaw !== undefined ? flagsRaw : (paramsRaw ? finiteOr(paramsRaw[3], 0) : 0));
 
   const hadShadowFlag = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
   // M778: opacity is read once per instance (legacy-shadow check, opacity
   // multiply and legacy-gradient check all reuse this value).
   const opacityRaw = pickOwn(spec, inner, 'opacity');
-  let shadowEncoding = null;
+  let hasShadowEncoding = false;
+  let shadowEncBlur = 0;
+  let shadowEncSpread = 0;
+  let shadowEncOX = 0;
+  let shadowEncOY = 0;
   if (shadowSpec) {
-    shadowEncoding = resolveShadowEncoding(shadowSpec);
+    const enc = resolveShadowEncodingInto(shadowSpec, SHADOW_ENCODING_SCRATCH);
+    shadowEncBlur = enc.blur;
+    shadowEncSpread = enc.spread;
+    shadowEncOX = enc.offsetX;
+    shadowEncOY = enc.offsetY;
+    flags |= enc.flags;
+    hasShadowEncoding = true;
     // Fail closed on the legacy M520 plan shape (f28560b6): role='shadow',
     // flags=0, extra=[0, opacity, blur, spread] with a pre-offset/expanded
     // rect. Current buildRenderPlan emits canonical slots (flags set,
@@ -1756,45 +2077,44 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       && finiteOr(planExtra[0], -1) === 0
       && opacityRaw !== undefined
       && planExtra[1] === opacityRaw
-      && finiteOr(planExtra[2], NaN) === shadowEncoding.blur
-      && finiteOr(planExtra[3], NaN) === shadowEncoding.spread;
+      && finiteOr(planExtra[2], NaN) === shadowEncBlur
+      && finiteOr(planExtra[3], NaN) === shadowEncSpread;
     if (!hadShadowFlag && planShape && pickOwn(spec, inner, 'role') === 'shadow' && looksLegacyExtra) {
       throw new TypeError('air-render: legacy M520 shadow plan item rejected (extra=[0, opacity, blur, spread] without shadow flags); use canonical shadow slots with flags and unexpanded rect');
     }
-    flags |= shadowEncoding.flags;
   }
-  if (pickOwn(spec, inner, 'outerShadow') === true) flags |= INSTANCE_FLAGS.OUTER_SHADOW;
-  if (pickOwn(spec, inner, 'insetShadow') === true) flags |= INSTANCE_FLAGS.INSET_SHADOW;
+  if (((ownProperty.call(spec, 'outerShadow') && (pickTmp = spec.outerShadow) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'outerShadow') && (pickTmp = inner.outerShadow) !== undefined ? pickTmp : undefined)) === true) flags |= INSTANCE_FLAGS.OUTER_SHADOW;
+  if (((ownProperty.call(spec, 'insetShadow') && (pickTmp = spec.insetShadow) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'insetShadow') && (pickTmp = inner.insetShadow) !== undefined ? pickTmp : undefined)) === true) flags |= INSTANCE_FLAGS.INSET_SHADOW;
 
-  let colorRaw = pickOwn(spec, inner, 'aColor');
-  if (colorRaw === undefined) colorRaw = pickOwn(spec, inner, 'color');
+  let colorRaw = pickF_aColor(spec, inner);
+  if (colorRaw === undefined) colorRaw = pickF_color(spec, inner);
   if (colorRaw === undefined && shadowSpec && shadowSpec.color !== undefined) colorRaw = shadowSpec.color;
-  if (colorRaw === undefined && shadowEncoding) colorRaw = [0, 0, 0, 0.5];
+  if (colorRaw === undefined && hasShadowEncoding) colorRaw = [0, 0, 0, 0.5];
   let aColor = colorRaw !== undefined ? parseColor(colorRaw) : [1, 1, 1, 1];
   if (opacityRaw !== undefined && !planShape) {
     const op = clamp01(finiteOr(opacityRaw, 1));
     aColor = [aColor[0], aColor[1], aColor[2], aColor[3] * op];
   }
 
-  const borderWidthRaw = pickOwn(spec, inner, 'borderWidth');
-  const borderRaw = pickOwn(spec, inner, 'border');
+  const borderWidthRaw = pickF_borderWidth(spec, inner);
+  const borderRaw = ((ownProperty.call(spec, 'border') && (pickTmp = spec.border) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'border') && (pickTmp = inner.border) !== undefined ? pickTmp : undefined));
   const borderWidth = borderWidthRaw !== undefined
     ? Math.max(0, finiteOr(borderWidthRaw, 0))
     : (Array.isArray(borderRaw) ? Math.max(0, finiteOr(borderRaw[0], 0)) : Math.max(0, finiteOr(borderRaw, 0)));
 
   const stops = extractStops(spec, inner, gradientSpec, inlineGradientStops);
-  const angleOuter = pickOwn(spec, inner, 'angle');
-  const angleDegOuter = pickOwn(spec, inner, 'angleDeg');
+  const angleOuter = ((ownProperty.call(spec, 'angle') && (pickTmp = spec.angle) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'angle') && (pickTmp = inner.angle) !== undefined ? pickTmp : undefined));
+  const angleDegOuter = ((ownProperty.call(spec, 'angleDeg') && (pickTmp = spec.angleDeg) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'angleDeg') && (pickTmp = inner.angleDeg) !== undefined ? pickTmp : undefined));
   const gradAngleRaw = angleOuter !== undefined
     ? angleOuter
     : (angleDegOuter !== undefined
       ? angleDegOuter
       : (gradientSpec ? (gradientSpec.angle !== undefined ? gradientSpec.angle : gradientSpec.angleDeg) : undefined));
-  const stopBaseOuter = pickOwn(spec, inner, 'stopBase');
+  const stopBaseOuter = ((ownProperty.call(spec, 'stopBase') && (pickTmp = spec.stopBase) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'stopBase') && (pickTmp = inner.stopBase) !== undefined ? pickTmp : undefined));
   const gradStopBaseExplicit = stopBaseOuter !== undefined
     ? stopBaseOuter
     : (gradientSpec && gradientSpec.stopBase !== undefined ? gradientSpec.stopBase : undefined);
-  const stopCountOuter = pickOwn(spec, inner, 'stopCount');
+  const stopCountOuter = ((ownProperty.call(spec, 'stopCount') && (pickTmp = spec.stopCount) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'stopCount') && (pickTmp = inner.stopCount) !== undefined ? pickTmp : undefined));
   const gradStopCountExplicit = stopCountOuter !== undefined
     ? stopCountOuter
     : (gradientSpec && gradientSpec.stopCount !== undefined ? gradientSpec.stopCount : undefined);
@@ -1822,7 +2142,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   }
 
 
-  const explicitAExtra = pickOwn(spec, inner, 'aExtra');
+  const explicitAExtra = pickF_aExtra(spec, inner);
   const genericExtra = Array.isArray(rawExtra) ? rawExtra : null;
   let aExtra;
   let radialUV = null;
@@ -1832,28 +2152,39 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     // repeating-gradient spec arriving with pre-packed slots silently lost
     // GRADIENT_REPEAT. Honor the declaration on this path too (slots unchanged).
     if ((kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD || kind === CONIC_GRAD_KIND)
-      && ((gradientSpec && gradientSpec.repeating === true) || pickOwn(spec, inner, 'repeating') === true)) {
+      && ((gradientSpec && gradientSpec.repeating === true) || pickF_repeating(spec, inner) === true)) {
       flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
     }
     aExtra = readVec4(explicitAExtra, VEC4_ZERO);
   } else if ((flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0) {
-    if (shadowEncoding) {
-      // M778: resolveShadowEncoding allocates a fresh aExtra array per call.
-      aExtra = shadowEncoding.aExtra;
+    if (hasShadowEncoding) {
+      aExtra = [shadowEncBlur, shadowEncSpread, shadowEncOX, shadowEncOY];
     } else if (planShape && planExtra) {
       aExtra = readVec4(planExtra, VEC4_ZERO);
     } else {
       const blurRaw = pickOwn(spec, inner, 'blur');
       const spreadRaw = pickOwn(spec, inner, 'spread');
-      const enc = resolveShadowEncoding({
-        blur: blurRaw !== undefined ? blurRaw : pickOwn(spec, inner, 'shadowBlur'),
-        spread: spreadRaw !== undefined ? spreadRaw : pickOwn(spec, inner, 'shadowSpread'),
-        offset: pickOwn(spec, inner, 'offset') || pickOwn(spec, inner, 'shadowOffset'),
-        offsetX: pickOwn(spec, inner, 'offsetX'),
-        offsetY: pickOwn(spec, inner, 'offsetY'),
-        inset: (flags & INSTANCE_FLAGS.INSET_SHADOW) !== 0,
-      });
-      aExtra = enc.aExtra;
+      const offsetVal = ((ownProperty.call(spec, 'offset') && (pickTmp = spec.offset) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'offset') && (pickTmp = inner.offset) !== undefined ? pickTmp : undefined)) || ((ownProperty.call(spec, 'shadowOffset') && (pickTmp = spec.shadowOffset) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'shadowOffset') && (pickTmp = inner.shadowOffset) !== undefined ? pickTmp : undefined));
+      let oxRaw;
+      let oyRaw;
+      if (Array.isArray(offsetVal) && offsetVal.length >= 2) {
+        oxRaw = offsetVal[0];
+        oyRaw = offsetVal[1];
+      } else {
+        oxRaw = ((ownProperty.call(spec, 'offsetX') && (pickTmp = spec.offsetX) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'offsetX') && (pickTmp = inner.offsetX) !== undefined ? pickTmp : undefined));
+        oyRaw = ((ownProperty.call(spec, 'offsetY') && (pickTmp = spec.offsetY) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'offsetY') && (pickTmp = inner.offsetY) !== undefined ? pickTmp : undefined));
+      }
+      const fallbackBlur = blurRaw !== undefined ? blurRaw : ((ownProperty.call(spec, 'shadowBlur') && (pickTmp = spec.shadowBlur) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'shadowBlur') && (pickTmp = inner.shadowBlur) !== undefined ? pickTmp : undefined));
+      const fallbackSpread = spreadRaw !== undefined ? spreadRaw : ((ownProperty.call(spec, 'shadowSpread') && (pickTmp = spec.shadowSpread) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'shadowSpread') && (pickTmp = inner.shadowSpread) !== undefined ? pickTmp : undefined));
+      const enc = resolveShadowEncodingValuesInto(
+        fallbackBlur,
+        fallbackSpread,
+        oxRaw,
+        oyRaw,
+        (flags & INSTANCE_FLAGS.INSET_SHADOW) !== 0,
+        SHADOW_ENCODING_SCRATCH,
+      );
+      aExtra = [enc.blur, enc.spread, enc.offsetX, enc.offsetY];
     }
   } else if (kind === RENDER_KIND.LINEAR_GRAD) {
     let angleRaw = gradAngleRaw;
@@ -1876,7 +2207,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     const gradStopBase = sc.stopBase;
     const gradStopCount = sc.stopCount;
     const bw = borderWidthRaw !== undefined ? borderWidth : Math.max(0, finiteOr(slotBorder, borderWidth));
-    if ((gradientSpec && gradientSpec.repeating === true) || pickOwn(spec, inner, 'repeating') === true) {
+    if ((gradientSpec && gradientSpec.repeating === true) || pickF_repeating(spec, inner) === true) {
       flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
     }
     aExtra = [angleDeg, gradStopBase, gradStopCount, bw];
@@ -1896,14 +2227,14 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       slotCx = genericExtra[2];
       slotCy = genericExtra[3];
     }
-    if ((gradientSpec && gradientSpec.repeating === true) || pickOwn(spec, inner, 'repeating') === true) {
+    if ((gradientSpec && gradientSpec.repeating === true) || pickF_repeating(spec, inner) === true) {
       flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
     }
-    let rxRaw = pickOwn(spec, inner, 'rx');
+    let rxRaw = ((ownProperty.call(spec, 'rx') && (pickTmp = spec.rx) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'rx') && (pickTmp = inner.rx) !== undefined ? pickTmp : undefined));
     if (rxRaw === undefined && gradientSpec && gradientSpec.rx !== undefined) rxRaw = gradientSpec.rx;
-    let ryRaw = pickOwn(spec, inner, 'ry');
+    let ryRaw = ((ownProperty.call(spec, 'ry') && (pickTmp = spec.ry) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'ry') && (pickTmp = inner.ry) !== undefined ? pickTmp : undefined));
     if (ryRaw === undefined && gradientSpec && gradientSpec.ry !== undefined) ryRaw = gradientSpec.ry;
-    const specRadius = pickOwn(spec, inner, 'radius');
+    const specRadius = pickF_radius(spec, inner);
     let radius;
     if (gradientSpec && Number.isFinite(finiteOr(gradientSpec.radius, NaN))) {
       radius = finiteOr(gradientSpec.radius, NaN);
@@ -1926,19 +2257,19 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     // the other axis above, matching the historical scalar-radius path.
     const rx = Math.max(0.0001, finiteOr(rxRaw, finiteOr(slotRx, posSize[2] * 0.5)));
     const ry = Math.max(0.0001, finiteOr(ryRaw, finiteOr(slotRy, posSize[3] * 0.5)));
-    const centerRaw = pickOwn(spec, inner, 'center');
+    const centerRaw = ((ownProperty.call(spec, 'center') && (pickTmp = spec.center) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'center') && (pickTmp = inner.center) !== undefined ? pickTmp : undefined));
     let cxRaw;
     let cyRaw;
     if (centerRaw && centerRaw.length >= 2) {
       cxRaw = centerRaw[0];
       cyRaw = centerRaw[1];
     } else {
-      cxRaw = pickOwn(spec, inner, 'centerX');
-      if (cxRaw === undefined) cxRaw = pickOwn(spec, inner, 'cx');
+      cxRaw = ((ownProperty.call(spec, 'centerX') && (pickTmp = spec.centerX) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'centerX') && (pickTmp = inner.centerX) !== undefined ? pickTmp : undefined));
+      if (cxRaw === undefined) cxRaw = ((ownProperty.call(spec, 'cx') && (pickTmp = spec.cx) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'cx') && (pickTmp = inner.cx) !== undefined ? pickTmp : undefined));
       if (cxRaw === undefined && gradientSpec) cxRaw = gradientSpec.centerX !== undefined ? gradientSpec.centerX : gradientSpec.cx;
       if (cxRaw === undefined) cxRaw = slotCx;
-      cyRaw = pickOwn(spec, inner, 'centerY');
-      if (cyRaw === undefined) cyRaw = pickOwn(spec, inner, 'cy');
+      cyRaw = ((ownProperty.call(spec, 'centerY') && (pickTmp = spec.centerY) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'centerY') && (pickTmp = inner.centerY) !== undefined ? pickTmp : undefined));
+      if (cyRaw === undefined) cyRaw = ((ownProperty.call(spec, 'cy') && (pickTmp = spec.cy) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'cy') && (pickTmp = inner.cy) !== undefined ? pickTmp : undefined));
       if (cyRaw === undefined && gradientSpec) cyRaw = gradientSpec.centerY !== undefined ? gradientSpec.centerY : gradientSpec.cy;
       if (cyRaw === undefined) cyRaw = slotCy;
     }
@@ -1946,8 +2277,8 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     const cy = finiteOr(cyRaw, 0);
     aExtra = [rx, ry, cx, cy];
 
-    let uvrRaw = pickOwn(spec, inner, 'aUVRect');
-    if (uvrRaw === undefined) uvrRaw = pickOwn(spec, inner, 'uvRect');
+    let uvrRaw = pickF_aUVRect(spec, inner);
+    if (uvrRaw === undefined) uvrRaw = pickF_uvRect(spec, inner);
     if (uvrRaw === undefined) uvrRaw = null;
     const slotBase = uvrRaw ? finiteOr(uvrRaw[0], 0) : 0;
     const slotCountRaw = uvrRaw ? finiteOr(uvrRaw[1], 0) : 0;
@@ -1977,14 +2308,17 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       slotCy = genericExtra[2];
       slotBorder = genericExtra[3];
     }
-    if ((gradientSpec && gradientSpec.repeating === true) || pickOwn(spec, inner, 'repeating') === true) {
+    if ((gradientSpec && gradientSpec.repeating === true) || pickF_repeating(spec, inner) === true) {
       flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
     }
     const geomSrc = gradientSpec && typeof gradientSpec === 'object' ? gradientSpec : null;
-    const baseGeom = conicGradientGeometry(geomSrc, posSize[2], posSize[3]);
-    let fromRaw = pickOwn(spec, inner, 'fromAngleDeg');
-    if (fromRaw === undefined) fromRaw = pickOwn(spec, inner, 'angleDeg');
-    if (fromRaw === undefined) fromRaw = pickOwn(spec, inner, 'angle');
+    const baseGeom = conicGeometryInto(geomSrc, posSize[2], posSize[3], CONIC_GEOM_SCRATCH);
+    const baseFromAngleDeg = baseGeom.fromAngleDeg;
+    const baseCenterX = baseGeom.centerX;
+    const baseCenterY = baseGeom.centerY;
+    let fromRaw = ((ownProperty.call(spec, 'fromAngleDeg') && (pickTmp = spec.fromAngleDeg) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'fromAngleDeg') && (pickTmp = inner.fromAngleDeg) !== undefined ? pickTmp : undefined));
+    if (fromRaw === undefined) fromRaw = ((ownProperty.call(spec, 'angleDeg') && (pickTmp = spec.angleDeg) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'angleDeg') && (pickTmp = inner.angleDeg) !== undefined ? pickTmp : undefined));
+    if (fromRaw === undefined) fromRaw = ((ownProperty.call(spec, 'angle') && (pickTmp = spec.angle) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'angle') && (pickTmp = inner.angle) !== undefined ? pickTmp : undefined));
     if (fromRaw === undefined && geomSrc) {
       fromRaw = geomSrc.fromAngleDeg !== undefined ? geomSrc.fromAngleDeg
         : (geomSrc.angleDeg !== undefined ? geomSrc.angleDeg
@@ -1992,24 +2326,24 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     }
     if (fromRaw === undefined && planShape && planExtra) fromRaw = planExtra[0];
     if (fromRaw === undefined && genericExtra) fromRaw = genericExtra[0];
-    const fromAngleDeg = finiteOr(fromRaw, baseGeom.fromAngleDeg);
-    let cxRaw = pickOwn(spec, inner, 'centerX');
-    if (cxRaw === undefined) cxRaw = pickOwn(spec, inner, 'cx');
+    const fromAngleDeg = finiteOr(fromRaw, baseFromAngleDeg);
+    let cxRaw = ((ownProperty.call(spec, 'centerX') && (pickTmp = spec.centerX) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'centerX') && (pickTmp = inner.centerX) !== undefined ? pickTmp : undefined));
+    if (cxRaw === undefined) cxRaw = ((ownProperty.call(spec, 'cx') && (pickTmp = spec.cx) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'cx') && (pickTmp = inner.cx) !== undefined ? pickTmp : undefined));
     if (cxRaw === undefined) cxRaw = slotCx;
-    let cyRaw = pickOwn(spec, inner, 'centerY');
-    if (cyRaw === undefined) cyRaw = pickOwn(spec, inner, 'cy');
+    let cyRaw = ((ownProperty.call(spec, 'centerY') && (pickTmp = spec.centerY) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'centerY') && (pickTmp = inner.centerY) !== undefined ? pickTmp : undefined));
+    if (cyRaw === undefined) cyRaw = ((ownProperty.call(spec, 'cy') && (pickTmp = spec.cy) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'cy') && (pickTmp = inner.cy) !== undefined ? pickTmp : undefined));
     if (cyRaw === undefined) cyRaw = slotCy;
     const cx = cxRaw === undefined || cxRaw === null
-      ? baseGeom.centerX
-      : conicCenterAxisPx(cxRaw, posSize[2], baseGeom.centerX);
+      ? baseCenterX
+      : conicCenterAxisPx(cxRaw, posSize[2], baseCenterX);
     const cy = cyRaw === undefined || cyRaw === null
-      ? baseGeom.centerY
-      : conicCenterAxisPx(cyRaw, posSize[3], baseGeom.centerY);
+      ? baseCenterY
+      : conicCenterAxisPx(cyRaw, posSize[3], baseCenterY);
     const bw = borderWidthRaw !== undefined ? borderWidth : Math.max(0, finiteOr(slotBorder, borderWidth));
     aExtra = [fromAngleDeg, cx, cy, bw];
 
-    let uvrRaw = pickOwn(spec, inner, 'aUVRect');
-    if (uvrRaw === undefined) uvrRaw = pickOwn(spec, inner, 'uvRect');
+    let uvrRaw = pickF_aUVRect(spec, inner);
+    if (uvrRaw === undefined) uvrRaw = pickF_uvRect(spec, inner);
     if (uvrRaw === undefined) uvrRaw = null;
     const slotBase = uvrRaw ? finiteOr(uvrRaw[0], 0) : 0;
     const slotCountRaw = uvrRaw ? finiteOr(uvrRaw[1], 0) : 0;
@@ -2027,12 +2361,12 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     aExtra = [0, 0, 0, 0];
   }
 
-  const borderColorRawOuter = pickOwn(spec, inner, 'aBorderColor');
-  const borderColorRaw = borderColorRawOuter !== undefined ? borderColorRawOuter : pickOwn(spec, inner, 'borderColor');
+  const borderColorRawOuter = pickF_aBorderColor(spec, inner);
+  const borderColorRaw = borderColorRawOuter !== undefined ? borderColorRawOuter : pickF_borderColor(spec, inner);
   let aBorderColor = borderColorRaw !== undefined ? parseColor(borderColorRaw) : [0, 0, 0, 0];
 
-  const clipRawOuter = pickOwn(spec, inner, 'aClipRect');
-  const clipRaw = clipRawOuter !== undefined ? clipRawOuter : pickOwn(spec, inner, 'clipRect');
+  const clipRawOuter = ((ownProperty.call(spec, 'aClipRect') && (pickTmp = spec.aClipRect) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'aClipRect') && (pickTmp = inner.aClipRect) !== undefined ? pickTmp : undefined));
+  const clipRaw = clipRawOuter !== undefined ? clipRawOuter : ((ownProperty.call(spec, 'clipRect') && (pickTmp = spec.clipRect) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'clipRect') && (pickTmp = inner.clipRect) !== undefined ? pickTmp : undefined));
   let aClipRect;
   if (clipRaw && typeof clipRaw.length !== 'number' && typeof clipRaw === 'object') {
     aClipRect = [
@@ -2049,8 +2383,8 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   if (radialUV) {
     aUVRect = radialUV;
   } else {
-    let uvRaw = pickOwn(spec, inner, 'aUVRect');
-    if (uvRaw === undefined) uvRaw = pickOwn(spec, inner, 'uvRect');
+    let uvRaw = pickF_aUVRect(spec, inner);
+    if (uvRaw === undefined) uvRaw = pickF_uvRect(spec, inner);
     if (uvRaw === undefined || uvRaw === null) {
       const glyphUvsRaw = pickOwn(spec, inner, 'glyphUvs');
       if (glyphUvsRaw !== undefined) uvRaw = glyphUvsRaw;
@@ -2078,7 +2412,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
         boxWidthRaw = tsBox.width !== undefined ? tsBox.width : tsBox.widthPx;
       } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; boxWidthRaw = undefined; }
     }
-    const flatWidth = pickOwn(spec, inner, 'strokeWidth');
+    const flatWidth = ((ownProperty.call(spec, 'strokeWidth') && (pickTmp = spec.strokeWidth) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'strokeWidth') && (pickTmp = inner.strokeWidth) !== undefined ? pickTmp : undefined));
     // M923: stroke widths are CSS px. Accept px-suffixed strings ("1.6px")
     // via shadowLengthPx alongside plain numbers, exactly like
     // normalizeTextStrokeSpec, so the two readers can never disagree on
@@ -2090,7 +2424,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     const boxW = Number.isFinite(boxPx) && boxPx > 0 ? boxPx : 0;
     const strokeW = flatW > 0 ? flatW : boxW;
     if (strokeW > 0 && Number.isFinite(strokeW)) {
-      let strokeColorRaw = pickOwn(spec, inner, 'strokeColor');
+      let strokeColorRaw = ((ownProperty.call(spec, 'strokeColor') && (pickTmp = spec.strokeColor) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'strokeColor') && (pickTmp = inner.strokeColor) !== undefined ? pickTmp : undefined));
       if (strokeColorRaw === undefined && tsBox) {
         try { strokeColorRaw = tsBox.color; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; strokeColorRaw = undefined; }
       }
@@ -2109,7 +2443,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       // shadow+stroke composition needs two instances (follow-up F1).
       const hasShadowFlag = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
       if (strokeColor && strokeColor[3] > 0 && !hasShadowFlag) {
-        let radiusRaw = pickOwn(spec, inner, 'sdfRadiusPx');
+        let radiusRaw = ((ownProperty.call(spec, 'sdfRadiusPx') && (pickTmp = spec.sdfRadiusPx) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'sdfRadiusPx') && (pickTmp = inner.sdfRadiusPx) !== undefined ? pickTmp : undefined));
         if (radiusRaw === undefined && tsBox) {
           try { radiusRaw = tsBox.sdfRadiusPx; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; radiusRaw = undefined; }
         }
@@ -2156,15 +2490,15 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   let clipShapeRaw = null;
   let clipSlotRaw = undefined;
   try {
-    const clipShapeValue = pickOwn(spec, inner, 'resolvedClipPath');
+    const clipShapeValue = pickF_resolvedClipPath(spec, inner);
     clipShapeRaw = clipShapeValue !== undefined && clipShapeValue !== null ? clipShapeValue : null;
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     clipShapeRaw = null;
   }
   try {
-    clipSlotRaw = pickOwn(spec, inner, 'clipSlot');
-    if (clipSlotRaw === undefined) clipSlotRaw = pickOwn(spec, inner, 'clipHandle');
+    clipSlotRaw = ((ownProperty.call(spec, 'clipSlot') && (pickTmp = spec.clipSlot) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'clipSlot') && (pickTmp = inner.clipSlot) !== undefined ? pickTmp : undefined));
+    if (clipSlotRaw === undefined) clipSlotRaw = ((ownProperty.call(spec, 'clipHandle') && (pickTmp = spec.clipHandle) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'clipHandle') && (pickTmp = inner.clipHandle) !== undefined ? pickTmp : undefined));
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     clipSlotRaw = undefined;
@@ -2181,7 +2515,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   if (hasValidClipShape || hasClipSlot) {
     flags |= INSTANCE_FLAGS.CLIP_PATH;
   } else if ((flags & INSTANCE_FLAGS.CLIP_PATH) !== 0) {
-    const packedAux = Math.round(finiteOr(paramsRaw ? paramsRaw[2] : pickOwn(spec, inner, 'auxHandle'), -1));
+    const packedAux = Math.round(finiteOr(paramsRaw ? paramsRaw[2] : pickF_auxHandle(spec, inner), -1));
     if (!(packedAux >= 0)) flags &= ~INSTANCE_FLAGS.CLIP_PATH;
   }
 
@@ -2198,7 +2532,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       const tgOuter = hasOwn(spec, 'textGradient') && spec.textGradient !== undefined ? spec.textGradient : undefined;
       const tgInner = inner && typeof inner === 'object' && hasOwn(inner, 'textGradient') ? inner.textGradient : undefined;
       gradNorm = normalizeGlyphGradientSpec(tgOuter !== undefined ? tgOuter : tgInner);
-      const frameOuter = pickOwn(spec, inner, 'textGradientFrame');
+      const frameOuter = ((ownProperty.call(spec, 'textGradientFrame') && (pickTmp = spec.textGradientFrame) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'textGradientFrame') && (pickTmp = inner.textGradientFrame) !== undefined ? pickTmp : undefined));
       const frameObj = frameOuter !== undefined && frameOuter !== null ? frameOuter : null;
       if (frameObj && typeof frameObj === 'object' && typeof frameObj.length === 'number' && frameObj.length >= 4) {
         gradFrame = [finiteOr(frameObj[0], NaN), finiteOr(frameObj[1], NaN), finiteOr(frameObj[2], NaN), finiteOr(frameObj[3], NaN)];
@@ -2220,10 +2554,10 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       if (geom) {
         let stopBase = 0;
         let stopCount = 0;
-        const explicitBase = pickOwn(spec, inner, 'glyphGradientStopBase');
+        const explicitBase = ((ownProperty.call(spec, 'glyphGradientStopBase') && (pickTmp = spec.glyphGradientStopBase) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'glyphGradientStopBase') && (pickTmp = inner.glyphGradientStopBase) !== undefined ? pickTmp : undefined));
         if (explicitBase !== undefined && Number.isFinite(finiteOr(explicitBase, NaN))) {
           stopBase = Math.max(0, Math.round(finiteOr(explicitBase, 0)));
-          const explicitCount = pickOwn(spec, inner, 'glyphGradientStopCount');
+          const explicitCount = ((ownProperty.call(spec, 'glyphGradientStopCount') && (pickTmp = spec.glyphGradientStopCount) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'glyphGradientStopCount') && (pickTmp = inner.glyphGradientStopCount) !== undefined ? pickTmp : undefined));
           stopCount = explicitCount !== undefined
             ? Math.min(Math.max(0, Math.round(finiteOr(explicitCount, 0))), GRADIENT_TABLE_LAYOUT.MAX_STOPS)
             : Math.min(gradNorm.stops.length, GRADIENT_TABLE_LAYOUT.MAX_STOPS);
@@ -2289,7 +2623,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     }
     if (outlineCandidate) {
       try {
-        outlinePack = normalizeOutlinePackSpec(spec, inner);
+        outlinePack = normalizeOutlinePackSpec(spec, inner, OUTLINE_PACK_SCRATCH);
       } catch (_e) {
         if (_e instanceof ValueCoreAdapterError) throw _e;
         outlinePack = null;
@@ -2327,17 +2661,17 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     flags &= ~INSTANCE_FLAGS.OUTLINE;
   }
 
-  const texPageOuter = pickOwn(spec, inner, 'texOrAtlasPage');
+  const texPageOuter = pickF_texOrAtlasPage(spec, inner);
   let texPageRaw = texPageOuter;
   if (texPageRaw === undefined) {
     texPageRaw = pickOwn(spec, inner, 'texturePage');
-    if (texPageRaw === undefined) texPageRaw = pickOwn(spec, inner, 'page');
+    if (texPageRaw === undefined) texPageRaw = ((ownProperty.call(spec, 'page') && (pickTmp = spec.page) !== undefined) ? pickTmp : (inner != null && ownProperty.call(inner, 'page') && (pickTmp = inner.page) !== undefined ? pickTmp : undefined));
   }
   const texPage = Math.max(0, Math.round(finiteOr(
     texPageRaw,
     paramsRaw ? finiteOr(paramsRaw[1], 0) : 0,
   )));
-  const auxHandle = Math.round(finiteOr(pickOwn(spec, inner, 'auxHandle'), paramsRaw ? finiteOr(paramsRaw[2], -1) : -1));
+  const auxHandle = Math.round(finiteOr(pickF_auxHandle(spec, inner), paramsRaw ? finiteOr(paramsRaw[2], -1) : -1));
 
   // M873 form-control pure primitives: `role: 'form-control'` bare items pack
   // verbatim (mode/fraction/checked/dotScale/borderWidth from extra/aExtra,
@@ -2500,10 +2834,13 @@ function outlineStyleKeyword(raw) {
   if (raw === undefined || raw === null) return null;
   const t = String(raw).trim().toLowerCase();
   if (!t) return null;
-  // A shorthand string ("2px solid red") contributes only its style token.
   const tokens = t.split(/\s+/);
-  for (const tok of tokens) {
-    if (OUTLINE_DECLARED_STYLES.includes(tok)) return tok;
+  const styles = OUTLINE_DECLARED_STYLES;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    for (let s = 0; s < styles.length; s += 1) {
+      if (styles[s] === tok) return tok;
+    }
   }
   return null;
 }
@@ -2595,7 +2932,18 @@ export function normalizeOutlineSpec(raw, fallbackColor) {
 // plan item is a pure band instance (its color is the outline color);
 // any other spec paints only when it declares an `outline` object/string/
 // tuple or flat outlineWidths. Never throws.
-function normalizeOutlinePackSpec(spec, inner) {
+function writeOutlineResult(out, valid, present, width, offset, color, style) {
+  out.valid = valid;
+  out.present = present;
+  out.width = width;
+  out.offset = offset;
+  out.color = color;
+  out.style = style;
+  return out;
+}
+
+function normalizeOutlinePackSpec(spec, inner, out) {
+  const result = out || { valid: false, present: false, width: 0, offset: 0, color: undefined, style: undefined };
   try {
     let roleRaw;
     try { roleRaw = pickOwn(spec, inner, 'role'); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; roleRaw = undefined; }
@@ -2605,7 +2953,7 @@ function normalizeOutlinePackSpec(spec, inner) {
     if (!isOutlineRole) {
       let hasOutlineCarrier = true;
       try { hasOutlineCarrier = hasAnyCarrierKey(spec, inner, OUTLINE_KEYS); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; hasOutlineCarrier = true; }
-      if (!hasOutlineCarrier) return { valid: false, present: false };
+      if (!hasOutlineCarrier) return writeOutlineResult(result, false, false);
     }
     let outlineBox = null;
     let declared = false;
@@ -2627,7 +2975,7 @@ function normalizeOutlinePackSpec(spec, inner) {
     } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile pick degrades below */ }
     const hasFlat = flatWidth !== undefined || flatColor !== undefined
       || flatOffset !== undefined || flatStyle !== undefined;
-    if (!declared && !hasFlat && !isOutlineRole) return { valid: false, present: false };
+    if (!declared && !hasFlat && !isOutlineRole) return writeOutlineResult(result, false, false);
     // Precedence: an explicit outline box wins as a whole; flat aliases
     // fill only the fields the box leaves undefined (width precedence
     // still requires a finite positive flat value, via normalizeOutlineSpec).
@@ -2663,7 +3011,7 @@ function normalizeOutlinePackSpec(spec, inner) {
         width: flatWidth, color: flatColor, offset: flatOffset, style: flatStyle,
       }, fallbackColor);
     } else {
-      norm = { valid: false, present: false };
+      norm = writeOutlineResult(result, false, false);
     }
     if (isOutlineRole && !norm.valid) {
       // Pure outline item: width/offset fall back to the plan extra slots
@@ -2694,7 +3042,7 @@ function normalizeOutlinePackSpec(spec, inner) {
       }
       if (roleStyle === null && styleRaw !== undefined && styleRaw !== null) {
         const styleText = typeof styleRaw === 'string' ? styleRaw.trim() : '';
-        if (typeof styleRaw === 'number' || /^[+-]?\d+$/.test(styleText)) {
+        if (typeof styleRaw === 'number' || CONIC_STYLE_INT_RE.test(styleText)) {
           const code = Math.round(Number(styleRaw));
           roleStyle = hasOwn(OUTLINE_STYLE_BY_CODE, code) ? OUTLINE_STYLE_BY_CODE[code] : null;
         } else {
@@ -2702,7 +3050,7 @@ function normalizeOutlinePackSpec(spec, inner) {
         }
       }
       if (roleStyle === null) roleStyle = 'solid';
-      const stylePaints = roleStyle === 'solid' || OUTLINE_PAINT_STYLES.includes(roleStyle);
+      const stylePaints = roleStyle === 'solid' || OUTLINE_PAINT_STYLES.indexOf(roleStyle) >= 0;
       if (Number.isFinite(wRaw) && wRaw > 0 && stylePaints) {
         const offsetN = Number.isFinite(oRaw)
           ? Math.max(-MAX_OUTLINE_OFFSET_PX, Math.min(MAX_OUTLINE_OFFSET_PX, oRaw))
@@ -2710,25 +3058,25 @@ function normalizeOutlinePackSpec(spec, inner) {
         let col = null;
         try { col = resolveShadowLayerColor(fallbackColor); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; col = null; }
         if (col && col[3] > 0) {
-          norm = {
-            valid: true,
-            present: true,
-            width: Math.min(wRaw, MAX_OUTLINE_WIDTH_PX),
-            offset: offsetN,
-            color: col,
-            style: roleStyle,
-          };
+          norm = writeOutlineResult(
+            result, true, true,
+            Math.min(wRaw, MAX_OUTLINE_WIDTH_PX), offsetN, col, roleStyle,
+          );
         }
       } else if (Number.isFinite(wRaw) && wRaw > 0 && !stylePaints) {
-        return { valid: false, present: true };
+        return writeOutlineResult(result, false, true);
       }
+    }
+    if (norm !== result) {
+      return writeOutlineResult(result, norm.valid, norm.present, norm.width, norm.offset, norm.color, norm.style);
     }
     return norm;
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
-    return { valid: false, present: false };
+    return writeOutlineResult(result, false, false);
   }
 }
+const OUTLINE_PACK_SCRATCH = { valid: false, present: false, width: 0, offset: 0, color: undefined, style: undefined };
 
 // M852: one BOX-family spec plus its CSS outline expands to outline copy +
 // fill: the outline band paints beneath the element box (CSS paints outline
@@ -2757,20 +3105,7 @@ export function expandOutlineSpecs(spec) {
   try {
     if (!hasAnyCarrierKey(spec, inner, OUTLINE_KEYS)) return [spec];
   } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile `in` trap: full path */ }
-  const pickOuter = (key) => {
-    try {
-      if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
-    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* fall through to nested */ }
-    return undefined;
-  };
-  const pick = (key) => {
-    const outer = pickOuter(key);
-    if (outer !== undefined) return outer;
-    try {
-      if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
-    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
-    return undefined;
-  };
+  const pick = (key) => pickLenient(spec, inner, key);
   let kindRaw = pick('kind');
   if (kindRaw === undefined) {
     const params = pick('aParams');
@@ -2794,7 +3129,7 @@ export function expandOutlineSpecs(spec) {
   } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return [spec]; }
   let norm = null;
   try {
-    norm = normalizeOutlinePackSpec(spec, inner, pick);
+    norm = normalizeOutlinePackSpec(spec, inner);
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     norm = null;
@@ -2921,7 +3256,7 @@ function shadowLengthPx(raw) {
     if (typeof raw !== 'string') return NaN;
     const t = raw.trim();
     if (!t) return NaN;
-    const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(px)?$/i.exec(t);
+    const m = SHADOW_LENGTH_TOKEN_RE.exec(t);
     if (!m) return NaN;
     const v = Number(m[1]);
     return Number.isFinite(v) ? v : NaN;
@@ -2958,7 +3293,7 @@ function splitShadowTokens(text) {
     const ch = text[i];
     if (ch === '(') { depth += 1; cur += ch; continue; }
     if (ch === ')') { depth = Math.max(0, depth - 1); cur += ch; continue; }
-    if (depth === 0 && /\s/.test(ch)) {
+    if (depth === 0 && SHADOW_SPLIT_WS_RE.test(ch)) {
       if (cur) { tokens.push(cur); cur = ''; }
       continue;
     }
@@ -3342,91 +3677,73 @@ export function expandBoxShadowSpecs(spec) {
     if (pick('role') === 'shadow') return [spec];
   } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
   const shadowMask = INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW;
-  const copies = [];
+  let outerBase = null;
+  let fieldsBase = null;
+  let outerFlagsBase = 0;
+  let outerAParamsBase = null;
+  let fieldsFlagsBase = 0;
+  let fieldsAParamsBase = null;
+  try {
+    const rawOuter = { ...spec };
+    outerBase = copyWithoutKeys(rawOuter, BOX_SHADOW_COPY_SKIP);
+    if (outerBase.flags !== undefined) outerFlagsBase = sanitizeInstanceFlags(outerBase.flags) & ~shadowMask;
+    if (Array.isArray(outerBase.aParams) || ArrayBuffer.isView(outerBase.aParams)) {
+      outerAParamsBase = Array.from(outerBase.aParams);
+      if (outerAParamsBase.length > 3) outerAParamsBase[3] = sanitizeInstanceFlags(outerAParamsBase[3]) & ~shadowMask;
+    }
+    if (rawOuter.fields && typeof rawOuter.fields === 'object') {
+      const rawFields = { ...rawOuter.fields };
+      fieldsBase = copyWithoutKeys(rawFields, BOX_SHADOW_COPY_SKIP_FIELDS);
+      if (fieldsBase.flags !== undefined) fieldsFlagsBase = sanitizeInstanceFlags(fieldsBase.flags) & ~shadowMask;
+      if (Array.isArray(fieldsBase.aParams) || ArrayBuffer.isView(fieldsBase.aParams)) {
+        fieldsAParamsBase = Array.from(fieldsBase.aParams);
+        if (fieldsAParamsBase.length > 3) fieldsAParamsBase[3] = sanitizeInstanceFlags(fieldsAParamsBase[3]) & ~shadowMask;
+      }
+    }
+  } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
+    return [spec];
+  }
+  const copies = new Array(layers.length + 1);
+  let outIdx = 0;
   for (let i = layers.length - 1; i >= 0; i -= 1) {
     const layer = layers[i];
-    let copy = null;
-    try {
-      copy = { ...spec };
-    } catch (_e) {
-      if (_e instanceof ValueCoreAdapterError) throw _e;
-      return [spec];
-    }
-    if (copy === null || typeof copy !== 'object') return [spec];
-    delete copy.boxShadow;
-    delete copy.boxShadows;
-    delete copy.shadow;
-    delete copy.textShadow;
-    delete copy.textShadows;
-    delete copy.textStroke;
-    delete copy.strokeWidth;
-    delete copy.strokeColor;
-    delete copy.sdfRadiusPx;
-    delete copy.gradient;
-    delete copy.stops;
-    delete copy.repeating;
-    if (copy.fields && typeof copy.fields === 'object') {
-      let fieldsCopy = null;
-      try {
-        fieldsCopy = { ...copy.fields };
-      } catch (_e) {
-        if (_e instanceof ValueCoreAdapterError) throw _e;
-        return [spec];
-      }
-      if (fieldsCopy === null || typeof fieldsCopy !== 'object') return [spec];
-      delete fieldsCopy.boxShadow;
-      delete fieldsCopy.boxShadows;
-      delete fieldsCopy.shadow;
-      delete fieldsCopy.textShadow;
-      delete fieldsCopy.textShadows;
-      delete fieldsCopy.textStroke;
-      delete fieldsCopy.strokeWidth;
-      delete fieldsCopy.strokeColor;
-      delete fieldsCopy.sdfRadiusPx;
-      delete fieldsCopy.gradient;
-      delete fieldsCopy.stops;
-      delete fieldsCopy.repeating;
-      if (fieldsCopy.flags !== undefined) {
-        fieldsCopy.flags = (sanitizeInstanceFlags(fieldsCopy.flags) & ~shadowMask)
-          | (layer.inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW);
-      }
-      if (Array.isArray(fieldsCopy.aParams) || ArrayBuffer.isView(fieldsCopy.aParams)) {
-        const p = Array.from(fieldsCopy.aParams);
-        if (p.length > 3) {
-          p[3] = (sanitizeInstanceFlags(p[3]) & ~shadowMask)
-            | (layer.inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW);
-        }
+    const layerFlags = layer.inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW;
+    const copy = { ...outerBase };
+    if (fieldsBase) {
+      const fieldsCopy = { ...fieldsBase };
+      if (fieldsBase.flags !== undefined) fieldsCopy.flags = fieldsFlagsBase | layerFlags;
+      if (fieldsAParamsBase) {
+        const p = Array.from(fieldsAParamsBase);
+        if (p.length > 3) p[3] = fieldsAParamsBase[3] | layerFlags;
         fieldsCopy.aParams = p;
       }
-      if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = [layer.blur, layer.spread, layer.x, layer.y];
-      if (fieldsCopy.borderColor !== undefined) fieldsCopy.borderColor = [0, 0, 0, 0];
-      if (fieldsCopy.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
-      if (fieldsCopy.borderWidth !== undefined) fieldsCopy.borderWidth = 0;
-      if (fieldsCopy.border !== undefined) delete fieldsCopy.border;
-      if (fieldsCopy.aColor !== undefined) delete fieldsCopy.aColor;
-      if (fieldsCopy.color !== undefined) delete fieldsCopy.color;
+      if (fieldsBase.aExtra !== undefined) fieldsCopy.aExtra = [layer.blur, layer.spread, layer.x, layer.y];
+      if (fieldsBase.borderColor !== undefined) fieldsCopy.borderColor = [0, 0, 0, 0];
+      if (fieldsBase.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
+      if (fieldsBase.borderWidth !== undefined) fieldsCopy.borderWidth = 0;
       copy.fields = fieldsCopy;
     }
-    const layerFlags = layer.inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW;
-    if (copy.flags !== undefined) copy.flags = (flags & ~shadowMask) | layerFlags;
-    if (Array.isArray(copy.aParams) || ArrayBuffer.isView(copy.aParams)) {
-      const p = Array.from(copy.aParams);
-      if (p.length > 3) p[3] = (sanitizeInstanceFlags(p[3]) & ~shadowMask) | layerFlags;
+    if (outerBase.flags !== undefined) copy.flags = outerFlagsBase | layerFlags;
+    if (outerAParamsBase) {
+      const p = Array.from(outerAParamsBase);
+      if (p.length > 3) p[3] = outerAParamsBase[3] | layerFlags;
       copy.aParams = p;
     }
-    copy.extra = [layer.blur, layer.spread, layer.x, layer.y];
-    copy.aExtra = [layer.blur, layer.spread, layer.x, layer.y];
     if (copy.borderColor !== undefined) copy.borderColor = [0, 0, 0, 0];
     if (copy.aBorderColor !== undefined) copy.aBorderColor = [0, 0, 0, 0];
     if (copy.borderWidth !== undefined) copy.borderWidth = 0;
-    if (copy.border !== undefined) delete copy.border;
+    const slots = [layer.blur, layer.spread, layer.x, layer.y];
+    copy.extra = slots.slice();
+    copy.aExtra = slots;
     copy.shadow = { x: layer.x, y: layer.y, blur: layer.blur, spread: layer.spread, color: layer.color.slice(), inset: layer.inset };
     copy.opacity = 1;
     copy.color = [layer.color[0], layer.color[1], layer.color[2], clamp01(layer.color[3] * opacityFactor)];
     if (copy.aColor !== undefined) copy.aColor = copy.color;
-    copies.push(copy);
+    copies[outIdx] = copy;
+    outIdx += 1;
   }
-  copies.push(spec);
+  copies[outIdx] = spec;
   return copies;
 }
 
@@ -3614,37 +3931,42 @@ export function expandShadowSpecs(spec) {
 // numbers (including all zero) stay on the uniform fast path byte-for-
 // byte. Any non-finite / negative component clamps to 0; hostile getters
 // degrade to the fast path. Never throws.
-export function normalizePerSideBorderWidths(spec) {
+export function normalizePerSideBorderWidths(spec, innerArg) {
   try {
     if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return null;
-    const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
-    const pick = (key) => {
-      if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
-      if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
-      return undefined;
-    };
-    const clampSide = (raw) => Math.max(0, finiteOr(raw, 0));
+    const inner = innerArg !== undefined ? innerArg : (spec.fields && typeof spec.fields === 'object' ? spec.fields : null);
     let widths = null;
-    const rawWidths = pick('borderWidths');
+    const rawWidths = pickPlain(spec, inner, 'borderWidths');
     if (Array.isArray(rawWidths) || ArrayBuffer.isView(rawWidths)) {
-      widths = [0, 1, 2, 3].map((i) => clampSide(rawWidths[i]));
+      widths = [
+        Math.max(0, finiteOr(rawWidths[0], 0)),
+        Math.max(0, finiteOr(rawWidths[1], 0)),
+        Math.max(0, finiteOr(rawWidths[2], 0)),
+        Math.max(0, finiteOr(rawWidths[3], 0)),
+      ];
     } else if (typeof rawWidths === 'number' && Number.isFinite(rawWidths)) {
-      const v = clampSide(rawWidths);
+      const v = Math.max(0, finiteOr(rawWidths, 0));
       widths = [v, v, v, v];
     }
     if (widths === null) {
-      const longhands = [pick('borderWidthTop'), pick('borderWidthRight'), pick('borderWidthBottom'), pick('borderWidthLeft')];
-      if (longhands.some((v) => v !== undefined)) {
+      const l0 = pickPlain(spec, inner, 'borderWidthTop');
+      const l1 = pickPlain(spec, inner, 'borderWidthRight');
+      const l2 = pickPlain(spec, inner, 'borderWidthBottom');
+      const l3 = pickPlain(spec, inner, 'borderWidthLeft');
+      if (l0 !== undefined || l1 !== undefined || l2 !== undefined || l3 !== undefined) {
         widths = [
-          clampSide(longhands[0]),
-          clampSide(longhands[1]),
-          clampSide(longhands[2]),
-          clampSide(longhands[3]),
+          Math.max(0, finiteOr(l0, 0)),
+          Math.max(0, finiteOr(l1, 0)),
+          Math.max(0, finiteOr(l2, 0)),
+          Math.max(0, finiteOr(l3, 0)),
         ];
       }
     }
     if (widths === null) return null;
-    const [t, r, b, l] = widths;
+    const t = widths[0];
+    const r = widths[1];
+    const b = widths[2];
+    const l = widths[3];
     if (t === r && r === b && b === l) return null;
     if (!(t > 0) && !(r > 0) && !(b > 0) && !(l > 0)) return null;
     return widths;
@@ -3666,44 +3988,46 @@ export function normalizePerSideBorderWidths(spec) {
 // equivalent sides are uniform — fully transparent sides compare equal
 // regardless of their rgb because that difference is invisible — so only
 // a real visible difference opens the strip path. Never throws.
-function normalizePerSideBorderColors(spec) {
+function normalizePerSideBorderColors(spec, innerArg) {
   try {
     if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return null;
-    const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
-    const pick = (key) => {
-      if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
-      if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
-      return undefined;
-    };
-    const raw = pick('borderColors');
+    const inner = innerArg !== undefined ? innerArg : (spec.fields && typeof spec.fields === 'object' ? spec.fields : null);
+    const raw = pickPlain(spec, inner, 'borderColors');
     if (!Array.isArray(raw) && !ArrayBuffer.isView(raw)) return null;
     if (raw.length < 4) return null;
     let fallback = null;
     try {
-      const singleRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
+      const singleA = pickPlain(spec, inner, 'aBorderColor');
+      const singleRaw = singleA !== undefined ? singleA : pickPlain(spec, inner, 'borderColor');
       fallback = singleRaw !== undefined ? parseColor(singleRaw) : [0, 0, 0, 0];
     } catch (_e) {
       if (_e instanceof ValueCoreAdapterError) throw _e;
       return null;
     }
-    const colors = [];
+    const colors = new Array(4);
     for (let i = 0; i < 4; i += 1) {
       const entry = raw[i];
       if (entry === undefined || entry === null) {
-        colors.push(fallback.slice());
+        colors[i] = fallback.slice();
         continue;
       }
       try {
-        colors.push(parseColor(entry));
+        colors[i] = parseColor(entry);
       } catch (_e) {
         if (_e instanceof ValueCoreAdapterError) throw _e;
-        colors.push(fallback.slice());
+        colors[i] = fallback.slice();
       }
     }
-    const first = colors[0][3] > 0 ? colors[0] : [0, 0, 0, 0];
+    const c0 = colors[0];
+    const first0 = c0[3] > 0 ? c0[0] : 0;
+    const first1 = c0[3] > 0 ? c0[1] : 0;
+    const first2 = c0[3] > 0 ? c0[2] : 0;
+    const first3 = c0[3] > 0 ? c0[3] : 0;
     for (let i = 1; i < 4; i += 1) {
-      const c = colors[i][3] > 0 ? colors[i] : [0, 0, 0, 0];
-      if (c[0] !== first[0] || c[1] !== first[1] || c[2] !== first[2] || c[3] !== first[3]) return colors;
+      const c = colors[i];
+      const vis = c[3] > 0;
+      if ((vis ? c[0] : 0) !== first0 || (vis ? c[1] : 0) !== first1
+        || (vis ? c[2] : 0) !== first2 || (vis ? c[3] : 0) !== first3) return colors;
     }
     return null;
   } catch (_e) {
@@ -3716,36 +4040,30 @@ function normalizePerSideBorderColors(spec) {
 // (`borderWidths` absent or four equal), mirroring createInstanceFields'
 // precedence: `borderWidth`, then `border` (array or scalar), then the
 // packed `extra` / `aExtra` border slot of the kind. Clamped >= 0.
-function uniformBorderWidth(pick, borderSlot) {
-  const bwRaw = pick('borderWidth');
+function uniformBorderWidth(spec, inner, borderSlot) {
+  const bwRaw = pickPlain(spec, inner, 'borderWidth');
   if (bwRaw !== undefined) return Math.max(0, finiteOr(bwRaw, 0));
-  const borderRaw = pick('border');
+  const borderRaw = pickPlain(spec, inner, 'border');
   if (borderRaw !== undefined) {
     return Array.isArray(borderRaw)
       ? Math.max(0, finiteOr(borderRaw[0], 0))
       : Math.max(0, finiteOr(borderRaw, 0));
   }
-  const extraRaw = pick('extra') !== undefined ? pick('extra') : pick('aExtra');
+  const extraOne = pickPlain(spec, inner, 'extra');
+  const extraRaw = extraOne !== undefined ? extraOne : pickPlain(spec, inner, 'aExtra');
   if (borderSlot >= 0 && extraRaw && typeof extraRaw.length === 'number' && extraRaw.length > borderSlot) {
     return Math.max(0, finiteOr(extraRaw[borderSlot], 0));
   }
   return 0;
 }
 
-function perSideSpecCtx(spec) {
-  const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
-  const pick = (key) => {
-    if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
-    if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
-    return undefined;
-  };
-  let kindRaw = pick('kind');
+function perSideSpecKind(spec, inner) {
+  let kindRaw = pickPlain(spec, inner, 'kind');
   if (kindRaw === undefined) {
-    const params = pick('aParams');
+    const params = pickPlain(spec, inner, 'aParams');
     kindRaw = params ? params[0] : undefined;
   }
-  const kind = kindRaw !== undefined ? Math.round(finiteOr(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
-  return { inner, pick, kind };
+  return kindRaw !== undefined ? Math.round(finiteOr(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
 }
 
 // M996: index of the border-width slot inside a kind's `extra`/`aExtra`
@@ -3770,22 +4088,28 @@ function perSideBorderSlotIndex(kind) {
 // `borderW > 0 && bCol.a > 0` plus the zeroed scalar keep any ring off,
 // and radial has no ring branch to begin with). Identity specs
 // (non-objects / arrays / typed views) pass through. Never throws.
-function stripPerSideBorders(spec) {
+function clearBorderSlotArray(raw, borderSlot) {
+  if (borderSlot < 0 || !raw || typeof raw.length !== 'number' || raw.length < 1) return raw;
+  return [
+    borderSlot === 0 ? 0 : finiteOr(raw[0], 0),
+    borderSlot === 1 ? 0 : finiteOr(raw[1], 0),
+    borderSlot === 2 ? 0 : finiteOr(raw[2], 0),
+    borderSlot === 3 ? 0 : finiteOr(raw[3], 0),
+  ];
+}
+
+function stripPerSideBorders(spec, inner, borderSlot, kind) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return spec;
   try {
-    let borderSlot = 0;
-    try {
-      borderSlot = perSideBorderSlotIndex(perSideSpecCtx(spec).kind);
-    } catch (_e) {
-      if (_e instanceof ValueCoreAdapterError) throw _e;
-      borderSlot = 0;
+    let slot = borderSlot;
+    if (slot === undefined) {
+      try {
+        slot = perSideBorderSlotIndex(kind !== undefined ? kind : perSideSpecKind(spec, inner));
+      } catch (_e) {
+        if (_e instanceof ValueCoreAdapterError) throw _e;
+        slot = 0;
+      }
     }
-    const clearBorderSlot = (raw) => {
-      if (borderSlot < 0 || !raw || typeof raw.length !== 'number' || raw.length < 1) return raw;
-      const out = [0, 1, 2, 3].map((i) => finiteOr(raw[i], 0));
-      out[borderSlot] = 0;
-      return out;
-    };
     const copy = { ...spec };
     delete copy.borderColors;
     delete copy.borderWidths;
@@ -3803,14 +4127,14 @@ function stripPerSideBorders(spec) {
       delete fieldsCopy.borderWidthLeft;
       if (fieldsCopy.borderWidth !== undefined) fieldsCopy.borderWidth = 0;
       if (fieldsCopy.border !== undefined) delete fieldsCopy.border;
-      if (fieldsCopy.extra !== undefined) fieldsCopy.extra = clearBorderSlot(fieldsCopy.extra);
-      if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = clearBorderSlot(fieldsCopy.aExtra);
+      if (fieldsCopy.extra !== undefined) fieldsCopy.extra = clearBorderSlotArray(fieldsCopy.extra, slot);
+      if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = clearBorderSlotArray(fieldsCopy.aExtra, slot);
       copy.fields = fieldsCopy;
     }
     if (copy.borderWidth !== undefined) copy.borderWidth = 0;
     if (copy.border !== undefined) delete copy.border;
-    if (copy.extra !== undefined) copy.extra = clearBorderSlot(copy.extra);
-    if (copy.aExtra !== undefined) copy.aExtra = clearBorderSlot(copy.aExtra);
+    if (copy.extra !== undefined) copy.extra = clearBorderSlotArray(copy.extra, slot);
+    if (copy.aExtra !== undefined) copy.aExtra = clearBorderSlotArray(copy.aExtra, slot);
     return copy;
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
@@ -3871,51 +4195,55 @@ export function expandPerSideBorderSpecs(spec) {
   try {
     if (!hasAnyCarrierKey(spec, readNestedFields(spec), PER_SIDE_BORDER_KEYS)) return [spec];
   } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile `in` trap: full path */ }
+  let inner = null;
+  try {
+    inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+  } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
+    inner = null;
+  }
   let widths = null;
   let colors = null;
-  let ctx = null;
+  let kind = RENDER_KIND.BOX;
   try {
-    widths = normalizePerSideBorderWidths(spec);
-    colors = normalizePerSideBorderColors(spec);
+    widths = normalizePerSideBorderWidths(spec, inner);
+    colors = normalizePerSideBorderColors(spec, inner);
     if (!widths && !colors) return [spec];
-    ctx = perSideSpecCtx(spec);
+    kind = perSideSpecKind(spec, inner);
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
-  if (!ctx) return [spec];
-  const { inner, pick, kind } = ctx;
   if (kind !== RENDER_KIND.BOX && kind !== 0
     && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD
     && kind !== CONIC_GRAD_KIND) return [spec];
+  const borderSlot = perSideBorderSlotIndex(kind);
   try {
-    if (pick('role') === 'form-control' || pick('role') === 'outline' || pick('role') === 'per-side-border') return [spec];
-    let flagsRaw = pick('flags');
+    const role = pickPlain(spec, inner, 'role');
+    if (role === 'form-control' || role === 'outline' || role === 'per-side-border') return [spec];
+    let flagsRaw = pickPlain(spec, inner, 'flags');
     if (flagsRaw === undefined) {
-      const params = pick('aParams');
+      const params = pickPlain(spec, inner, 'aParams');
       flagsRaw = params ? finiteOr(params[3], 0) : 0;
     }
     const flags = sanitizeInstanceFlags(flagsRaw);
     const guardMask = INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW
       | INSTANCE_FLAGS.OUTLINE | INSTANCE_FLAGS.FORM_CONTROL;
     if ((flags & guardMask) !== 0) return [spec];
-    if (pick('outerShadow') === true || pick('insetShadow') === true) return [spec];
-    const shadowObj = pick('shadow');
+    if (pickPlain(spec, inner, 'outerShadow') === true || pickPlain(spec, inner, 'insetShadow') === true) return [spec];
+    const shadowObj = pickPlain(spec, inner, 'shadow');
     if (shadowObj && typeof shadowObj === 'object') return [spec];
-    if (pick('boxShadow') !== undefined || pick('boxShadows') !== undefined) return [spec];
-    if (pick('outline') !== undefined || pick('outlines') !== undefined) return [spec];
-    if (pick('formControl') !== undefined) return [spec];
+    if (pickPlain(spec, inner, 'boxShadow') !== undefined || pickPlain(spec, inner, 'boxShadows') !== undefined) return [spec];
+    if (pickPlain(spec, inner, 'outline') !== undefined || pickPlain(spec, inner, 'outlines') !== undefined) return [spec];
+    if (pickPlain(spec, inner, 'formControl') !== undefined) return [spec];
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
   if (!widths) {
-    // Color-only expansion: widths are uniform (or a scalar broadcast), so
-    // every side shares the scalar width and each visible side still gets
-    // its own single-color strip.
     let scalar = 0;
     try {
-      scalar = uniformBorderWidth(pick, perSideBorderSlotIndex(kind));
+      scalar = uniformBorderWidth(spec, inner, borderSlot);
     } catch (_e) {
       if (_e instanceof ValueCoreAdapterError) throw _e;
       scalar = 0;
@@ -3923,96 +4251,92 @@ export function expandPerSideBorderSpecs(spec) {
     if (!(scalar > 0)) return [spec];
     widths = [scalar, scalar, scalar, scalar];
   }
-  let rect = null;
-  let radii = null;
-  let radiiY = null;
+  let rectX = 0;
+  let rectY = 0;
+  let rectW = 0;
+  let rectH = 0;
+  let radii0 = 0; let radii1 = 0; let radii2 = 0; let radii3 = 0;
+  let radiiY0 = 0; let radiiY1 = 0; let radiiY2 = 0; let radiiY3 = 0;
   try {
-    const posSizeRaw = pick('aPosSize');
-    const rectRaw = pick('rect');
+    const posSizeRaw = pickPlain(spec, inner, 'aPosSize');
+    const rectRaw = pickPlain(spec, inner, 'rect');
     if (posSizeRaw) {
-      rect = readVec4(posSizeRaw, VEC4_ZERO);
+      if (typeof posSizeRaw.length === 'number' && posSizeRaw.length >= 4) {
+        rectX = finiteOr(posSizeRaw[0], 0);
+        rectY = finiteOr(posSizeRaw[1], 0);
+        rectW = finiteOr(posSizeRaw[2], 0);
+        rectH = finiteOr(posSizeRaw[3], 0);
+      }
     } else if (rectRaw && typeof rectRaw.length === 'number') {
-      rect = readVec4(rectRaw, [0, 0, 0, 0]);
+      if (rectRaw.length >= 4) {
+        rectX = finiteOr(rectRaw[0], 0);
+        rectY = finiteOr(rectRaw[1], 0);
+        rectW = finiteOr(rectRaw[2], 0);
+        rectH = finiteOr(rectRaw[3], 0);
+      }
     } else if (rectRaw && typeof rectRaw === 'object') {
-      rect = [
-        finiteOr(rectRaw.x, 0),
-        finiteOr(rectRaw.y, 0),
-        finiteOr(rectRaw.w !== undefined ? rectRaw.w : rectRaw.width, 0),
-        finiteOr(rectRaw.h !== undefined ? rectRaw.h : rectRaw.height, 0),
-      ];
+      rectX = finiteOr(rectRaw.x, 0);
+      rectY = finiteOr(rectRaw.y, 0);
+      rectW = finiteOr(rectRaw.w !== undefined ? rectRaw.w : rectRaw.width, 0);
+      rectH = finiteOr(rectRaw.h !== undefined ? rectRaw.h : rectRaw.height, 0);
     } else {
-      rect = [
-        finiteOr(pick('x'), 0),
-        finiteOr(pick('y'), 0),
-        finiteOr(pick('w') !== undefined ? pick('w') : pick('width'), 0),
-        finiteOr(pick('h') !== undefined ? pick('h') : pick('height'), 0),
-      ];
+      const wRaw = pickPlain(spec, inner, 'w');
+      const hRaw = pickPlain(spec, inner, 'h');
+      rectX = finiteOr(pickPlain(spec, inner, 'x'), 0);
+      rectY = finiteOr(pickPlain(spec, inner, 'y'), 0);
+      rectW = finiteOr(wRaw !== undefined ? wRaw : pickPlain(spec, inner, 'width'), 0);
+      rectH = finiteOr(hRaw !== undefined ? hRaw : pickPlain(spec, inner, 'height'), 0);
     }
-    const radiiRaw = pick('aRadius') !== undefined ? pick('aRadius')
-      : (pick('radius') !== undefined ? pick('radius') : pick('radii'));
-    const radiiYRaw = pick('aRadiusY') !== undefined ? pick('aRadiusY')
-      : (pick('radiusY') !== undefined ? pick('radiusY') : pick('radiiY'));
-    const radiiPair = normalizeRadiiPair(radiiRaw, radiiYRaw);
-    radii = radiiPair.x;
-    radiiY = radiiPair.y;
+    let radiiRaw = pickPlain(spec, inner, 'aRadius');
+    if (radiiRaw === undefined) radiiRaw = pickPlain(spec, inner, 'radius');
+    if (radiiRaw === undefined) radiiRaw = pickPlain(spec, inner, 'radii');
+    let radiiYRaw = pickPlain(spec, inner, 'aRadiusY');
+    if (radiiYRaw === undefined) radiiYRaw = pickPlain(spec, inner, 'radiusY');
+    if (radiiYRaw === undefined) radiiYRaw = pickPlain(spec, inner, 'radiiY');
+    const rxArr = [0, 0, 0, 0];
+    const ryArr = [0, 0, 0, 0];
+    normalizeRadiiPairInto(radiiRaw, radiiYRaw, rxArr, ryArr);
+    radii0 = rxArr[0]; radii1 = rxArr[1]; radii2 = rxArr[2]; radii3 = rxArr[3];
+    radiiY0 = ryArr[0]; radiiY1 = ryArr[1]; radiiY2 = ryArr[2]; radiiY3 = ryArr[3];
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
-  if (!rect || !(rect[2] > 0) || !(rect[3] > 0)) return [spec];
-  const [topW, rightW, bottomW, leftW] = widths;
-  const [bx, by, bw, bh] = rect;
-  // Oversized widths (legal CSS: a border wider than its box) are
-  // clamped to the box so the strips stay pairwise disjoint and a
-  // fragment is never covered twice: the top strip takes
-  // min(topW, bh), the bottom strip takes whatever of the box remains
-  // below it, and the side strips live in the gap between the two
-  // (their heights already self-limit via the max(0, ...) sideH, which
-  // now reads the clamped bands). Left/right share the box width the
-  // same way: the left strip takes min(leftW, bw) and the right strip
-  // takes whatever of the box remains to its right, so two oversized
-  // side borders abut instead of overlapping.
-  const topBand = Math.min(topW, bh);
-  const bottomBand = Math.max(0, Math.min(bottomW, bh - topBand));
-  const sideH = Math.max(0, bh - topBand - bottomBand);
-  const leftBand = Math.min(leftW, bw);
-  const rightBand = Math.min(rightW, Math.max(0, bw - leftBand));
+  if (!(rectW > 0) || !(rectH > 0)) return [spec];
+  const topW = widths[0];
+  const rightW = widths[1];
+  const bottomW = widths[2];
+  const leftW = widths[3];
+  const topBand = Math.min(topW, rectH);
+  const bottomBand = Math.max(0, Math.min(bottomW, rectH - topBand));
+  const sideH = Math.max(0, rectH - topBand - bottomBand);
+  const leftBand = Math.min(leftW, rectW);
+  const rightBand = Math.min(rightW, Math.max(0, rectW - leftBand));
   let fill = null;
   try {
-    fill = stripPerSideBorders(spec);
+    fill = stripPerSideBorders(spec, inner, borderSlot, kind);
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
   if (!fill || typeof fill !== 'object') return [spec];
-  const stripCandidates = [
-    topW > 0 && topBand > 0 ? { side: 0, rect: [bx, by, bw, topBand], radius: [radii[0], radii[1], 0, 0], radiusY: [radiiY[0], radiiY[1], 0, 0], width: topW } : null,
-    bottomW > 0 && bottomBand > 0 ? { side: 2, rect: [bx, by + bh - bottomBand, bw, bottomBand], radius: [0, 0, radii[2], radii[3]], radiusY: [0, 0, radiiY[2], radiiY[3]], width: bottomW } : null,
-    leftW > 0 && leftBand > 0 && sideH > 0 ? { side: 3, rect: [bx, by + topBand, leftBand, sideH], radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0], width: leftW } : null,
-    rightW > 0 && rightBand > 0 && sideH > 0 ? { side: 1, rect: [bx + bw - rightBand, by + topBand, rightBand, sideH], radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0], width: rightW } : null,
-  ];
-  const strips = [];
-  for (let c = 0; c < stripCandidates.length; c += 1) {
-    const s = stripCandidates[c];
-    if (s && s.rect[2] > 0 && s.rect[3] > 0 && (!colors || colors[s.side][3] > 0)) strips[strips.length] = s;
-  }
-  if (strips.length === 0) return [spec];
-  const borderColorRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
+
+  const hasTop = topW > 0 && topBand > 0 && (!colors || colors[0][3] > 0);
+  const hasBottom = bottomW > 0 && bottomBand > 0 && (!colors || colors[2][3] > 0);
+  const hasLeft = leftW > 0 && leftBand > 0 && sideH > 0 && (!colors || colors[3][3] > 0);
+  const hasRight = rightW > 0 && rightBand > 0 && sideH > 0 && (!colors || colors[1][3] > 0);
+  const stripTotal = (hasTop ? 1 : 0) + (hasBottom ? 1 : 0) + (hasLeft ? 1 : 0) + (hasRight ? 1 : 0);
+  if (stripTotal === 0) return [spec];
   let borderColor = null;
   try {
+    const bcA = pickPlain(spec, inner, 'aBorderColor');
+    const borderColorRaw = bcA !== undefined ? bcA : pickPlain(spec, inner, 'borderColor');
     borderColor = borderColorRaw !== undefined ? parseColor(borderColorRaw) : null;
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     borderColor = null;
   }
-  // Resolve the box's local transform frame once from the full box rect.
-  // Shader vertex mapping is screen = pos.xy + o + M*(pLocal - o) + t, where
-  // pLocal is measured from the instance's own rect top-left. For a strip at
-  // box-local offset d = (dx, dy), a point pStrip in strip-local coords is
-  // pBox = d + pStrip in box-local coords, so setting
-  //   stripPos.xy = boxPos.xy + M*d
-  // gives screenStrip = boxPos.xy + M*d + o + M*(pStrip - o) + t
-  //                   = boxPos.xy + o + M*(d + pStrip - o) + t (exact match).
+
   let boxFields = null;
   try {
     boxFields = createInstanceFields(fill, null);
@@ -4031,91 +4355,136 @@ export function expandPerSideBorderSpecs(spec) {
   const boxMatM12 = boxMat1[2];
   const boxMatM13 = boxMat1[3];
   const paintColor = borderColor ? borderColor.slice() : [0, 0, 0, 0];
-  const stripTotal = strips.length;
+  const hasOuterFields = Boolean(fill.fields && typeof fill.fields === 'object'
+    && !Array.isArray(fill.fields) && !ArrayBuffer.isView(fill.fields));
+  let stripOuterBase = null;
+  let stripFieldsBase = null;
+  try {
+    const fRaw = { ...fill };
+    fRaw.kind = RENDER_KIND.BOX;
+    fRaw.role = 'per-side-border';
+    fRaw.rect = [rectX, rectY, rectW, rectH];
+    fRaw.aPosSize = [boxPosX, boxPosY, rectW, rectH];
+    fRaw.radius = [0, 0, 0, 0];
+    fRaw.aRadius = [0, 0, 0, 0];
+    fRaw.radiusY = [0, 0, 0, 0];
+    fRaw.aRadiusY = [0, 0, 0, 0];
+    fRaw.color = paintColor.slice();
+    fRaw.aColor = paintColor.slice();
+    fRaw.extra = [0, 0, 0, 0];
+    fRaw.aExtra = [0, 0, 0, 0];
+    fRaw.borderWidth = 0;
+    fRaw.borderColor = [0, 0, 0, 0];
+    fRaw.aBorderColor = [0, 0, 0, 0];
+    fRaw.matrix = boxMat1.slice();
+    fRaw.aMatLoc1 = boxMat1.slice();
+    fRaw.aMatLoc2 = boxMat2.slice();
+    stripOuterBase = copyWithoutKeys(fRaw, PER_SIDE_STRIP_DROP_KEYS);
+    if (hasOuterFields) {
+      const fdRaw = { ...fRaw.fields };
+      fdRaw.kind = RENDER_KIND.BOX;
+      fdRaw.rect = [rectX, rectY, rectW, rectH];
+      fdRaw.aPosSize = [boxPosX, boxPosY, rectW, rectH];
+      fdRaw.radius = [0, 0, 0, 0];
+      fdRaw.aRadius = [0, 0, 0, 0];
+      fdRaw.radiusY = [0, 0, 0, 0];
+      fdRaw.aRadiusY = [0, 0, 0, 0];
+      fdRaw.color = paintColor.slice();
+      fdRaw.aColor = paintColor.slice();
+      fdRaw.extra = [0, 0, 0, 0];
+      fdRaw.aExtra = [0, 0, 0, 0];
+      fdRaw.borderWidth = 0;
+      fdRaw.borderColor = [0, 0, 0, 0];
+      fdRaw.aBorderColor = [0, 0, 0, 0];
+      fdRaw.matrix = boxMat1.slice();
+      fdRaw.aMatLoc1 = boxMat1.slice();
+      fdRaw.aMatLoc2 = boxMat2.slice();
+      stripFieldsBase = copyWithoutKeys(fdRaw, PER_SIDE_STRIP_DROP_KEYS);
+    }
+  } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
+    return [spec];
+  }
+
   const out = new Array(stripTotal + 1);
   out[0] = fill;
-  for (let s = 0; s < stripTotal; s += 1) {
-    const strip = strips[s];
-    const stripRect = strip.rect;
-    const sideColor = colors ? colors[strip.side] : paintColor;
-    let copy = null;
+  let s = 0;
+  for (let c = 0; c < 4; c += 1) {
+    let present = false;
+    let sx = 0; let sy = 0; let sw = 0; let sh = 0;
+    let r0 = 0; let r1 = 0; let r2 = 0; let r3 = 0;
+    let ry0 = 0; let ry1 = 0; let ry2 = 0; let ry3 = 0;
+    if (c === 0 && hasTop) {
+      present = true; sx = rectX; sy = rectY; sw = rectW; sh = topBand;
+      r0 = radii0; r1 = radii1; r2 = 0; r3 = 0;
+      ry0 = radiiY0; ry1 = radiiY1; ry2 = 0; ry3 = 0;
+    } else if (c === 1 && hasBottom) {
+      present = true; sx = rectX; sy = rectY + rectH - bottomBand; sw = rectW; sh = bottomBand;
+      r0 = 0; r1 = 0; r2 = radii2; r3 = radii3;
+      ry0 = 0; ry1 = 0; ry2 = radiiY2; ry3 = radiiY3;
+    } else if (c === 2 && hasLeft) {
+      present = true; sx = rectX; sy = rectY + topBand; sw = leftBand; sh = sideH;
+    } else if (c === 3 && hasRight) {
+      present = true; sx = rectX + rectW - rightBand; sy = rectY + topBand; sw = rightBand; sh = sideH;
+    }
+    if (!present) continue;
+    const sideIndex = c === 0 ? 0 : (c === 1 ? 2 : (c === 2 ? 3 : 1));
+    const sideColor = colors ? colors[sideIndex] : paintColor;
+    const stripDx = sx - rectX;
+    const stripDy = sy - rectY;
+    const stripPos = [
+      boxPosX + boxMatM10 * stripDx + boxMatM12 * stripDy,
+      boxPosY + boxMatM11 * stripDx + boxMatM13 * stripDy,
+      sw,
+      sh,
+    ];
+    const stripMat2 = boxMat2.slice();
+    const rOut = [r0, r1, r2, r3];
+    const ryOut = [ry0, ry1, ry2, ry3];
+    const rectOut = [sx, sy, sw, sh];
+    let copy;
     try {
-      copy = { ...fill };
+      copy = { ...stripOuterBase };
+      if (hasOuterFields) {
+        const fieldsCopy = { ...stripFieldsBase };
+        fieldsCopy.rect = rectOut.slice();
+        fieldsCopy.aPosSize = stripPos.slice();
+        fieldsCopy.radius = rOut.slice();
+        fieldsCopy.aRadius = rOut.slice();
+        fieldsCopy.radiusY = ryOut.slice();
+        fieldsCopy.aRadiusY = ryOut.slice();
+        fieldsCopy.color = sideColor.slice();
+        fieldsCopy.aColor = sideColor.slice();
+        fieldsCopy.extra = [0, 0, 0, 0];
+        fieldsCopy.aExtra = [0, 0, 0, 0];
+        fieldsCopy.borderColor = [0, 0, 0, 0];
+        fieldsCopy.aBorderColor = [0, 0, 0, 0];
+        fieldsCopy.matrix = boxMat1.slice();
+        fieldsCopy.aMatLoc1 = boxMat1.slice();
+        fieldsCopy.aMatLoc2 = stripMat2.slice();
+        copy.fields = fieldsCopy;
+      }
     } catch (_e) {
       if (_e instanceof ValueCoreAdapterError) throw _e;
       return [spec];
     }
-    if (copy === null || typeof copy !== 'object') return [spec];
-    const dx = stripRect[0] - bx;
-    const dy = stripRect[1] - by;
-    const stripPos = [
-      boxPosX + boxMatM10 * dx + boxMatM12 * dy,
-      boxPosY + boxMatM11 * dx + boxMatM13 * dy,
-      stripRect[2],
-      stripRect[3],
-    ];
-    const stripMat2 = boxMat2.slice();
-    copy.kind = RENDER_KIND.BOX;
-    copy.role = 'per-side-border';
-    copy.rect = strip.rect.slice();
+    copy.rect = rectOut;
     copy.aPosSize = stripPos;
-    copy.radius = strip.radius.slice();
-    copy.aRadius = strip.radius.slice();
-    copy.radiusY = strip.radiusY.slice();
-    copy.aRadiusY = strip.radiusY.slice();
+    copy.radius = rOut.slice();
+    copy.aRadius = rOut.slice();
+    copy.radiusY = ryOut.slice();
+    copy.aRadiusY = ryOut.slice();
     copy.color = sideColor.slice();
     copy.aColor = sideColor.slice();
     copy.extra = [0, 0, 0, 0];
     copy.aExtra = [0, 0, 0, 0];
-    copy.borderWidth = 0;
     copy.borderColor = [0, 0, 0, 0];
     copy.aBorderColor = [0, 0, 0, 0];
     copy.matrix = boxMat1.slice();
     copy.aMatLoc1 = boxMat1.slice();
     copy.aMatLoc2 = stripMat2;
-    // Drop `opacity` on strip clones: for non-plan specs createInstanceFields
-    // scales `color` alpha by `opacity` (whereas uniform `aBorderColor` alpha
-    // is never scaled there — render-plan already pre-scales borderColor for
-    // plan items, and planShape skips opacity in createInstanceFields). With
-    // opacity removed, packed strip `aColor` alpha equals uniform `aBorderColor.a`.
-    delete copy.borderColors;
-    delete copy.opacity;
-    delete copy.origin;
-    delete copy.transformOrigin;
-    delete copy.originX;
-    delete copy.originY;
-    delete copy.tx;
-    delete copy.ty;
-    if (copy.fields && typeof copy.fields === 'object' && !Array.isArray(copy.fields) && !ArrayBuffer.isView(copy.fields)) {
-      const fieldsCopy = { ...copy.fields };
-      fieldsCopy.kind = RENDER_KIND.BOX;
-      fieldsCopy.rect = strip.rect.slice();
-      fieldsCopy.aPosSize = stripPos.slice();
-      fieldsCopy.radius = strip.radius.slice();
-      fieldsCopy.aRadius = strip.radius.slice();
-      fieldsCopy.radiusY = strip.radiusY.slice();
-      fieldsCopy.aRadiusY = strip.radiusY.slice();
-      fieldsCopy.color = sideColor.slice();
-      fieldsCopy.aColor = sideColor.slice();
-      fieldsCopy.extra = [0, 0, 0, 0];
-      fieldsCopy.aExtra = [0, 0, 0, 0];
-      fieldsCopy.borderWidth = 0;
-      fieldsCopy.borderColor = [0, 0, 0, 0];
-      fieldsCopy.aBorderColor = [0, 0, 0, 0];
-      fieldsCopy.matrix = boxMat1.slice();
-      fieldsCopy.aMatLoc1 = boxMat1.slice();
-      fieldsCopy.aMatLoc2 = stripMat2.slice();
-      delete fieldsCopy.borderColors;
-      delete fieldsCopy.opacity;
-      delete fieldsCopy.origin;
-      delete fieldsCopy.transformOrigin;
-      delete fieldsCopy.originX;
-      delete fieldsCopy.originY;
-      delete fieldsCopy.tx;
-      delete fieldsCopy.ty;
-      copy.fields = fieldsCopy;
-    }
     out[s + 1] = copy;
+    s += 1;
   }
   return out;
 }
@@ -4189,6 +4558,55 @@ function stripOutlineDeclaration(spec) {
 // order (outer spec, then `fields`), including string colors parsed via
 // parseColor and the non-plan opacity premultiply, so nested/string fills
 // premultiply copies correctly.
+const GLYPH_TAP_SKIP_OUTER = new Set([
+  'textShadow', 'textShadows', 'textStroke', 'strokeWidth', 'strokeColor',
+  'sdfRadiusPx', 'textGradient', 'textGradientFrame', 'glyphGradientStopBase',
+  'glyphGradientStopCount', 'borderColor',
+]);
+const GLYPH_TAP_SKIP_FIELDS = new Set([
+  'textStroke', 'textShadow', 'textShadows', 'strokeWidth', 'strokeColor',
+  'sdfRadiusPx', 'textGradient', 'textGradientFrame', 'glyphGradientStopBase',
+  'glyphGradientStopCount', 'borderColor', 'aColor',
+]);
+
+function copyWithoutKeys(raw, skip) {
+  const keys = Object.keys(raw);
+  const out = {};
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    if (skip.has(k)) continue;
+    const v = raw[k];
+    if (k === '__proto__') Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+    else out[k] = v;
+  }
+  return out;
+}
+
+function copyGlyphShadowTemplate(raw, isOuter) {
+  return copyWithoutKeys(raw, isOuter ? GLYPH_TAP_SKIP_OUTER : GLYPH_TAP_SKIP_FIELDS);
+}
+
+const BOX_SHADOW_COPY_SKIP = new Set([
+  'boxShadow', 'boxShadows', 'shadow', 'textShadow', 'textShadows', 'textStroke',
+  'strokeWidth', 'strokeColor', 'sdfRadiusPx', 'gradient', 'stops', 'repeating', 'border',
+]);
+const BOX_SHADOW_COPY_SKIP_FIELDS = new Set([
+  'boxShadow', 'boxShadows', 'shadow', 'textShadow', 'textShadows', 'textStroke',
+  'strokeWidth', 'strokeColor', 'sdfRadiusPx', 'gradient', 'stops', 'repeating',
+  'border', 'aColor', 'color',
+]);
+const HOLLOW_STROKE_SKIP_OUTER = new Set([
+  'textShadow', 'textShadows', 'textGradient', 'textGradientFrame',
+  'glyphGradientStopBase', 'glyphGradientStopCount', 'radiusY',
+]);
+const HOLLOW_STROKE_SKIP_FIELDS = new Set([
+  'textShadow', 'textShadows', 'textGradient', 'textGradientFrame',
+  'glyphGradientStopBase', 'glyphGradientStopCount', 'radiusY', 'aColor',
+]);
+const PER_SIDE_STRIP_DROP_KEYS = new Set([
+  'borderColors', 'opacity', 'origin', 'transformOrigin', 'originX', 'originY', 'tx', 'ty',
+]);
+
 export function expandGlyphTextShadowSpecs(spec) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
   let inner = null;
@@ -4388,104 +4806,107 @@ export function expandGlyphTextShadowSpecs(spec) {
   // would double-composite the same stroke (fruit title stroke 0.74 ->
   // 0.9324). Shadow taps carry no stroke payload and paint on the flags=0
   // glyph coverage path, 1:1 natural size.
-  const copies = [];
-  for (let i = layers.length - 1; i >= 0; i -= 1) {
+  // M837: build one clean (never-deleted, fast-mode) template per expansion
+  // instead of spreading + deleting 10-15 keys on every tap (which pushed
+  // every tap object into V8 dictionary mode). Per-tap copies are a fresh
+  // fast-mode spread of the template with fresh rect/color/slot arrays, so
+  // every returned copy stays independently mutable. Spread runs all
+  // own-enumerable getters up front: a hostile enumerable getter anywhere on
+  // spec or spec.fields degrades this spec to the identity path (M700 R3).
+  const tapClearMask = ~(strokeBit | gradFillBit | gradRepeatBit);
+  let tmpl = null;
+  let hasFields = false;
+  let fieldsBase = null;
+  let outerAParamsTemplate = null;
+  let fieldsAParamsTemplate = null;
+  let outerHasFlags = false;
+  try {
+    const outerRaw = { ...spec };
+    tmpl = copyGlyphShadowTemplate(outerRaw, true);
+    outerHasFlags = outerRaw.flags !== undefined;
+    if (Array.isArray(outerRaw.aParams) || ArrayBuffer.isView(outerRaw.aParams)) {
+      const p = Array.from(outerRaw.aParams);
+      if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & tapClearMask;
+      outerAParamsTemplate = p;
+    }
+    if (outerRaw.fields && typeof outerRaw.fields === 'object') {
+      const fieldsRaw = { ...outerRaw.fields };
+      fieldsBase = copyGlyphShadowTemplate(fieldsRaw, false);
+      hasFields = true;
+      if (fieldsRaw.flags !== undefined) {
+        fieldsBase.flags = sanitizeInstanceFlags(fieldsRaw.flags) & tapClearMask;
+      }
+      if (Array.isArray(fieldsRaw.aParams) || ArrayBuffer.isView(fieldsRaw.aParams)) {
+        const p = Array.from(fieldsRaw.aParams);
+        if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & tapClearMask;
+        fieldsAParamsTemplate = p;
+      }
+    }
+  } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
+    return [spec];
+  }
+  if (!tmpl || typeof tmpl !== 'object') return [spec];
+  if (outerHasFlags) tmpl.flags = flags & tapClearMask;
+
+  const layerCount = layers.length;
+  let totalTaps = 1; // fill tail
+  for (let i = 0; i < layerCount; i += 1) {
+    const blur = layers[i].blur;
+    const a = clamp01(layers[i].color[3] * haloFactor);
+    totalTaps += (blur >= TEXT_SHADOW_SPLAT_MIN_BLUR_PX && a > 0) ? TEXT_SHADOW_SPLAT_TAPS : 1;
+  }
+  const copies = new Array(totalTaps);
+  let outIdx = 0;
+  const kernel = TEXT_SHADOW_SPLAT_KERNEL;
+  const kernelLen = kernel.length;
+  for (let i = layerCount - 1; i >= 0; i -= 1) {
     const layer = layers[i];
-    // M1397: true Gaussian splat — bounded 24-tap normalized kernel on
-    // natural-size 1:1 glyph copies (same rect width/height and UV rect,
-    // never magnified), layers emitted in reverse CSS paint order.
     const layerX = bx + layer.x;
     const layerY = by + layer.y;
     const layerColor = layer.color;
     const layerColorR = layerColor[0];
     const layerColorG = layerColor[1];
     const layerColorB = layerColor[2];
-    const taps = textShadowGaussianTaps(layer.blur, layerColor[3] * haloFactor);
-    const tapCount = taps.length;
+    const bRaw = layer.blur;
+    const b = Number.isFinite(bRaw) && bRaw > 0 ? Math.min(bRaw, MAX_TEXT_SHADOW_BLUR_PX) : 0;
+    const a = clamp01(Number.isFinite(layerColor[3] * haloFactor) ? layerColor[3] * haloFactor : 1);
+    const blurMode = b >= TEXT_SHADOW_SPLAT_MIN_BLUR_PX && a > 0;
+    const sigma = b * 0.5;
+    const basePow = 1 - a;
+    const tapCount = blurMode ? kernelLen : 1;
     for (let t = 0; t < tapCount; t += 1) {
-      const tap = taps[t];
-    // M700 R3: spread invokes every own-enumerable getter, so an accessor
-    // spec — even on a key irrelevant to expansion — must degrade this spec
-    // to the identity/no-expansion path instead of throwing out of the
-    // batch/draw path (same degrade contract as the rect/alpha/layers
-    // guards above and the M629 stroke hostiles in createInstanceFields).
-    let copy = null;
-    try {
-      copy = { ...spec };
-    } catch (_e) {
-      if (_e instanceof ValueCoreAdapterError) throw _e;
-      return [spec];
-    }
-    if (copy === null || typeof copy !== 'object') return [spec];
-    delete copy.textShadow;
-    delete copy.textShadows;
-    delete copy.textStroke;
-    delete copy.strokeWidth;
-    delete copy.strokeColor;
-    delete copy.sdfRadiusPx;
-    delete copy.textGradient;
-    delete copy.textGradientFrame;
-    delete copy.glyphGradientStopBase;
-    delete copy.glyphGradientStopCount;
-    if (copy.fields && typeof copy.fields === 'object') {
-      let fieldsCopy = null;
-      try {
-        fieldsCopy = { ...copy.fields };
-      } catch (_e) {
-        if (_e instanceof ValueCoreAdapterError) throw _e;
-        return [spec];
+      const tapDx = blurMode ? kernel[t].ux * sigma : 0;
+      const tapDy = blurMode ? kernel[t].uy * sigma : 0;
+      const tapAlpha = blurMode ? clamp01(1 - Math.pow(basePow, kernel[t].w)) : a;
+      const copy = { ...tmpl };
+      if (hasFields) {
+        const fieldsCopy = { ...fieldsBase };
+        if (fieldsAParamsTemplate !== null) fieldsCopy.aParams = Array.from(fieldsAParamsTemplate);
+        if (fieldsBase.aExtra !== undefined) fieldsCopy.aExtra = [0, 0, 0, 0];
+        if (fieldsBase.aRadius !== undefined) fieldsCopy.aRadius = [0, 0, 0, 0];
+        if (fieldsBase.aRadiusY !== undefined) fieldsCopy.aRadiusY = [0, 0, 0, 0];
+        if (fieldsBase.radiusY !== undefined) fieldsCopy.radiusY = [0, 0, 0, 0];
+        if (fieldsBase.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
+        copy.fields = fieldsCopy;
       }
-      if (fieldsCopy === null || typeof fieldsCopy !== 'object') return [spec];
-      delete fieldsCopy.textStroke;
-      delete fieldsCopy.textShadow;
-      delete fieldsCopy.textShadows;
-      delete fieldsCopy.strokeWidth;
-      delete fieldsCopy.strokeColor;
-      delete fieldsCopy.sdfRadiusPx;
-      delete fieldsCopy.textGradient;
-      delete fieldsCopy.textGradientFrame;
-      delete fieldsCopy.glyphGradientStopBase;
-      delete fieldsCopy.glyphGradientStopCount;
-      if (fieldsCopy.flags !== undefined) {
-        fieldsCopy.flags = sanitizeInstanceFlags(fieldsCopy.flags) & ~strokeBit & ~gradFillBit & ~gradRepeatBit;
-      }
-      if (Array.isArray(fieldsCopy.aParams) || ArrayBuffer.isView(fieldsCopy.aParams)) {
-        const p = Array.from(fieldsCopy.aParams);
-        if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & ~strokeBit & ~gradFillBit & ~gradRepeatBit;
-        fieldsCopy.aParams = p;
-      }
-      if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = [0, 0, 0, 0];
-      if (fieldsCopy.aRadius !== undefined) fieldsCopy.aRadius = [0, 0, 0, 0];
-      if (fieldsCopy.aRadiusY !== undefined) fieldsCopy.aRadiusY = [0, 0, 0, 0];
-      if (fieldsCopy.radiusY !== undefined) fieldsCopy.radiusY = [0, 0, 0, 0];
-      if (fieldsCopy.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
-      if (fieldsCopy.borderColor !== undefined) delete fieldsCopy.borderColor;
-      // Outer copy.color (set below) must win the pick('aColor') race.
-      if (fieldsCopy.aColor !== undefined) delete fieldsCopy.aColor;
-      copy.fields = fieldsCopy;
-    }
-    if (copy.flags !== undefined) copy.flags = flags & ~strokeBit & ~gradFillBit & ~gradRepeatBit;
-    if (Array.isArray(copy.aParams) || ArrayBuffer.isView(copy.aParams)) {
-      const p = Array.from(copy.aParams);
-      if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & ~strokeBit & ~gradFillBit & ~gradRepeatBit;
-      copy.aParams = p;
-    }
-    if (copy.aRadius !== undefined) copy.aRadius = [0, 0, 0, 0];
-    if (copy.aRadiusY !== undefined) copy.aRadiusY = [0, 0, 0, 0];
-    if (copy.radiusY !== undefined) copy.radiusY = [0, 0, 0, 0];
-    if (copy.aExtra !== undefined) copy.aExtra = [0, 0, 0, 0];
-    if (copy.aBorderColor !== undefined) copy.aBorderColor = [0, 0, 0, 0];
-    if (copy.borderColor !== undefined) delete copy.borderColor;
-    copy.rect = [layerX + tap.dx, layerY + tap.dy, bw, bh];
-    if (hasPosSize) copy.aPosSize = copy.rect;
-    // M1397: per-tap alpha from the normalized Gaussian weights; wherever
-    // all taps overlap the source-over composite is exactly layer alpha.
-    copy.color = [layerColorR, layerColorG, layerColorB, clamp01(tap.alphaFactor)];
-    if (copy.aColor !== undefined) copy.aColor = copy.color;
-    copies[copies.length] = copy;
+      if (outerAParamsTemplate !== null) copy.aParams = Array.from(outerAParamsTemplate);
+      if (tmpl.aRadius !== undefined) copy.aRadius = [0, 0, 0, 0];
+      if (tmpl.aRadiusY !== undefined) copy.aRadiusY = [0, 0, 0, 0];
+      if (tmpl.radiusY !== undefined) copy.radiusY = [0, 0, 0, 0];
+      if (tmpl.aExtra !== undefined) copy.aExtra = [0, 0, 0, 0];
+      if (tmpl.aBorderColor !== undefined) copy.aBorderColor = [0, 0, 0, 0];
+      const nextRect = [layerX + tapDx, layerY + tapDy, bw, bh];
+      copy.rect = nextRect;
+      if (hasPosSize) copy.aPosSize = nextRect;
+      const nextColor = [layerColorR, layerColorG, layerColorB, tapAlpha];
+      copy.color = nextColor;
+      if (copy.aColor !== undefined) copy.aColor = nextColor;
+      copies[outIdx] = copy;
+      outIdx += 1;
     }
   }
-  copies[copies.length] = spec;
+  copies[outIdx] = spec;
   return copies;
 }
 
@@ -4501,15 +4922,9 @@ function buildHollowStrokeCopy(spec) {
   try {
     const strokeNorm = normalizeTextStrokeSpec(spec);
     if (!strokeNorm) return null;
-    let sc = { ...spec };
-    if (!sc || typeof sc !== 'object') return null;
     const gradMask = ~(INSTANCE_FLAGS.GLYPH_GRADIENT_FILL | INSTANCE_FLAGS.GRADIENT_REPEAT);
-    delete sc.textShadow;
-    delete sc.textShadows;
-    delete sc.textGradient;
-    delete sc.textGradientFrame;
-    delete sc.glyphGradientStopBase;
-    delete sc.glyphGradientStopCount;
+    const rawSc = { ...spec };
+    const sc = copyWithoutKeys(rawSc, HOLLOW_STROKE_SKIP_OUTER);
     if (sc.flags !== undefined) sc.flags = sanitizeInstanceFlags(sc.flags) & gradMask;
     if (Array.isArray(sc.aParams) || ArrayBuffer.isView(sc.aParams)) {
       const p = Array.from(sc.aParams);
@@ -4518,17 +4933,12 @@ function buildHollowStrokeCopy(spec) {
     }
     if (sc.aRadius !== undefined) sc.aRadius = [0, 0, 0, 0];
     if (sc.aRadiusY !== undefined) sc.aRadiusY = [0, 0, 0, 0];
-    delete sc.radiusY;
     if (sc.fields && typeof sc.fields === 'object') {
       let fieldsCopy = null;
-      try { fieldsCopy = { ...sc.fields }; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; fieldsCopy = null; }
+      try {
+        fieldsCopy = copyWithoutKeys({ ...sc.fields }, HOLLOW_STROKE_SKIP_FIELDS);
+      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; fieldsCopy = null; }
       if (fieldsCopy && typeof fieldsCopy === 'object') {
-        delete fieldsCopy.textShadow;
-        delete fieldsCopy.textShadows;
-        delete fieldsCopy.textGradient;
-        delete fieldsCopy.textGradientFrame;
-        delete fieldsCopy.glyphGradientStopBase;
-        delete fieldsCopy.glyphGradientStopCount;
         if (fieldsCopy.flags !== undefined) fieldsCopy.flags = sanitizeInstanceFlags(fieldsCopy.flags) & gradMask;
         if (Array.isArray(fieldsCopy.aParams) || ArrayBuffer.isView(fieldsCopy.aParams)) {
           const p = Array.from(fieldsCopy.aParams);
@@ -4537,17 +4947,11 @@ function buildHollowStrokeCopy(spec) {
         }
         if (fieldsCopy.aRadius !== undefined) fieldsCopy.aRadius = [0, 0, 0, 0];
         if (fieldsCopy.aRadiusY !== undefined) fieldsCopy.aRadiusY = [0, 0, 0, 0];
-        delete fieldsCopy.radiusY;
         sc.fields = fieldsCopy;
       }
     }
     sc.color = [0, 0, 0, 0];
     if (sc.aColor !== undefined) sc.aColor = sc.color;
-    if (sc.fields && typeof sc.fields === 'object' && sc.fields.aColor !== undefined) {
-      const fc = { ...sc.fields };
-      delete fc.aColor;
-      sc.fields = fc;
-    }
     // A caller-supplied raw GLYPH_STROKE bit (flags/aParams on either
     // carrier) must survive into the copy so prepacked-slot specs keep
     // packing as stroke instances; the M660 reconciliation still clears
