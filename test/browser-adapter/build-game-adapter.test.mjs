@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import { brotliDecompressSync } from 'node:zlib';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -140,6 +141,29 @@ function assertNoOldOverlay(text, label) {
   ]) {
     assert.equal(text.includes(marker), false, `${label} 不得残留旧 overlay 标记 ${marker}`);
   }
+}
+
+function assertModuleLoaderHtmlContracts(html, label) {
+  const scripts = [];
+  const re = /<script\b([^>]*)>([\s\S]*?)<\/script>/g;
+  let m;
+  while ((m = re.exec(html)) !== null) scripts.push({ attrs: m[1], code: m[2] });
+  assert.equal(scripts.length, 2, `${label} 必须恰好 2 个 script`);
+  assert.equal(scripts[0].attrs.trim(), '', `${label} 第一个 script 必须是经典 script`);
+  assert.equal(scripts[1].attrs.includes('type="module"'), true, `${label} 第二个 script 必须是 module`);
+  for (const { code } of scripts) {
+    assert.equal(/<script\b/i.test(code), false, `${label} script 内部不得出现 <script 子串`);
+    assert.equal(/<\/script/i.test(code), false, `${label} script 内部不得出现 </script 子串`);
+    assert.equal(/background:#[0-9a-fA-F]{3,8}\}/.test(code), false, `${label} script 不得含 background:#xxxxxx} 串`);
+    assert.equal(/\beval\s*\(/.test(code), false, `${label} script 不得使用 eval`);
+    assert.equal(/new\s+Function\b/.test(code), false, `${label} script 不得使用 new Function`);
+    assert.equal(/TextEncoder|TextDecoder/.test(code), false, `${label} script 不得使用 TextEncoder/TextDecoder`);
+    assert.equal(/\bimport\s*[{'"*a-zA-Z_$][^;\n]*\bfrom\b/.test(code), false, `${label} script 不得使用顶层裸静态 import ... from`);
+    assert.equal(html.includes('https://'), false, `${label} 不得含 https://`);
+  }
+  assert.equal(scripts[1].code.includes('../__engine/air-adapter.bundle.mjs.br'), true, `${label} 模块脚本应引用 .mjs.br`);
+  assert.equal(scripts[1].code.includes('../__engine/air-adapter.bundle.mjs'), true, `${label} 模块脚本应保留 plain .mjs 回退路径`);
+  assert.equal(scripts[1].code.includes('import('), true, `${label} 模块脚本应使用动态 import 加载器`);
 }
 
 function makeEngineFixture(tmp) {
@@ -388,7 +412,10 @@ test('构建两款假游戏：AIR1 宿主页、game 副本、scene 元数据与�
 
     const indexText = readText(path.join(gameOut, 'index.html'));
     assert.equal(indexText.includes('../__engine/air-adapter.bundle.mjs'), true, `${id} 宿主页应导入单文件 AIR1 适配 bundle 运行时`);
+    assert.equal(indexText.includes('../__engine/air-adapter.bundle.mjs.br'), true, `${id} 宿主页 Brotli 加载器应指向 .mjs.br 孪生相对路径`);
     assert.equal(fs.existsSync(path.join(outRoot, ENGINE_DIR_NAME, 'air-adapter.bundle.mjs')), true, `${id} __engine 应包含单文件适配 bundle`);
+    assert.equal(fs.existsSync(path.join(outRoot, ENGINE_DIR_NAME, 'air-adapter.bundle.mjs.br')), true, `${id} __engine 应包含单文件适配 bundle 的 Brotli 孪生`);
+    assertModuleLoaderHtmlContracts(indexText, id);
     assert.equal(indexText.includes('window.__auditAdapter = { schema: "audit-air1-adapter/1", kind: "air1-webgl2", ready: false, renderedText: [], error: null };'), true, `${id} 宿主页应初始化 __auditAdapter 契约`);
     assert.equal(indexText.includes('bootAirAdapter('), true, `${id} 宿主页应启动 bootAirAdapter`);
     assert.equal(indexText.includes('"schema":"audit-air1-project/2"'), true, `${id} 宿主页应内嵌 scene 配置`);
@@ -512,6 +539,22 @@ test('真实引擎根构建：共享 __engine 复制统一核心 wasm(.br) 与�
     assert.ok(srcBuf.length > 1024, `${wasmRel} 源 wasm 应非空`);
     assert.equal(Buffer.compare(srcBuf, dstBuf), 0, `${wasmRel} 应逐字节复制`);
   }
+  const plainBundleBuf = fs.readFileSync(path.join(engineOut, 'air-adapter.bundle.mjs'));
+  const brBundleBuf = fs.readFileSync(path.join(engineOut, 'air-adapter.bundle.mjs.br'));
+  assert.ok(brBundleBuf.byteLength < plainBundleBuf.byteLength, 'Brotli bundle 孪生应小于 plain bundle');
+  assert.equal(
+    Buffer.compare(brotliDecompressSync(brBundleBuf), plainBundleBuf),
+    0,
+    'air-adapter.bundle.mjs.br 解压后必须与 plain .mjs 逐字节一致',
+  );
+  assert.equal(
+    Buffer.compare(
+      brotliDecompressSync(fs.readFileSync(path.join(engineOut, ...CORE_WASM_BR_REL_PATH.split('/')))),
+      fs.readFileSync(path.join(engineOut, ...CORE_WASM_REL_PATH.split('/'))),
+    ),
+    0,
+    'audit_core.wasm.br 解压后必须与 plain .wasm 逐字节一致',
+  );
   for (const legacyRel of [LEGACY_LAYOUT_DIST, LEGACY_SHAPER_DIST]) {
     assert.equal(fs.existsSync(path.join(engineOut, ...legacyRel.split('/'))), false, `默认构建不应复制独立 wasm ${legacyRel}`);
   }
@@ -662,7 +705,7 @@ test('CLI 参数解析、必填校验、子进程输出与批量构建', (t) => 
 
 test('宿主页渲染纯函数：转义、相对 URL 与配置内嵌', () => {
   const scene = buildSceneMetadata({ gameId: 'g1', title: 'A <script> "x"', entry: 'index.html' });
-  const html = renderGameIndexHtml({ title: scene.title, scene });
+  const html = renderGameIndexHtml({ title: scene.title, scene, runtimeRel: 'air-adapter.bundle.mjs' });
   assert.equal(html.includes('<title>A &lt;script&gt; &quot;x&quot;</title>'), true);
   assert.equal((html.match(/<script\b/g) || []).length, 2);
   assert.equal((html.match(/<\/script>/g) || []).length, 2);
@@ -670,6 +713,12 @@ test('宿主页渲染纯函数：转义、相对 URL 与配置内嵌', () => {
   assert.equal(html.includes('<link rel="icon" href="data:,">'), true);
   assertNoAbsoluteSrc(html, 'rendered host page');
   assert.equal(html.includes('https://'), false, '宿主页不得含绝对 URL');
+  assertModuleLoaderHtmlContracts(html, 'rendered host page');
+  const hostScripts = html.match(/<script\b[^>]*>[\s\S]*?<\/script>/g) || [];
+  assert.equal(hostScripts[0].includes('../__engine/crates/audit-core/dist/audit_core.wasm.br'), true, '经典 script 预取应引用 .wasm.br');
+  assert.equal(hostScripts[0].includes('../__engine/crates/audit-core/dist/audit_core.wasm"'), true, '经典 script 预取应保留 plain .wasm URL');
+  assert.equal(html.includes('TextDecoder'), false);
+  assert.equal(html.includes('TextEncoder'), false);
   const sceneText = renderSceneText(scene);
   assert.equal(sceneText.endsWith('\n'), true);
   assert.equal(sceneText.includes('\r'), false);
@@ -1165,4 +1214,15 @@ test('M816 adapter bundle memo tracks imported sub-module content changes in-pro
   const bundleB = readText(path.join(outB, '__engine', 'air-adapter.bundle.mjs'));
   assert.equal(bundleB.includes('M816_SUB_BETA'), true, 'edited sub-module value embedded on rebuild');
   assert.equal(bundleA === bundleB, false, 'sub-module-only edit must not hit stale in-process memo');
+
+  const outC = path.join(outRoot, 'memo-run-c');
+  buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot, outRoot: outC, entryArg: 'index.html' });
+  const bundleCBr = fs.readFileSync(path.join(outC, '__engine', 'air-adapter.bundle.mjs.br'));
+  assert.equal(
+    Buffer.compare(brotliDecompressSync(bundleCBr), fs.readFileSync(path.join(outC, '__engine', 'air-adapter.bundle.mjs'))),
+    0,
+    'memo 命中时 .mjs.br 与 .mjs 仍逐字节匹配',
+  );
+  const brB = fs.readFileSync(path.join(outB, '__engine', 'air-adapter.bundle.mjs.br'));
+  assert.equal(Buffer.compare(bundleCBr, brB), 0, 'memo 命中时 .br 压缩结果确定性一致');
 });

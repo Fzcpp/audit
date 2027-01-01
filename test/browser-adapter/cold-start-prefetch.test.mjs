@@ -339,7 +339,7 @@ test('fetchAdapterCoreWasmBytes 消费同 URL 预取字节：零二次 plain 请
 // 未提供 AUDIT_COLD_START_OUT 时，用 AUDIT_COLD_START_GAMES_ROOT 构建到系统临时目录（前缀 m822-wasmparallel-）。
 const RUN_CHROME_E2E = process.env.AUDIT_COLD_START_CHROME === '1';
 
-test('真实 Chrome：t=0 plain wasm 预取与延迟 bundle 并发重叠、plain wasm 仅 1 次网络请求、ready=true 且 __auditWasmPre 释放', { timeout: 180000 }, async (t) => {
+test('真实 Chrome：t=0 .wasm.br 解压预取与延迟 .mjs.br bundle 并发重叠、各 1 次网络请求且不拉 plain、ready=true 且 __auditWasmPre 释放', { timeout: 180000 }, async (t) => {
   if (!RUN_CHROME_E2E) {
     t.skip('未设置 AUDIT_COLD_START_CHROME=1（浏览器门默认关闭，避免无槽启动 Chrome）');
     return;
@@ -392,6 +392,8 @@ test('真实 Chrome：t=0 plain wasm 预取与延迟 bundle 并发重叠、plain
 
     const bundleRel = path.join(outRoot, '__engine', 'air-adapter.bundle.mjs');
     const bundleBuf = fs.readFileSync(bundleRel);
+    const bundleBrRel = `${bundleRel}.br`;
+    const bundleBrBuf = fs.readFileSync(bundleBrRel);
     const BUNDLE_DELAY_MS = 1800;
     const serverEvents = [];
     const mimeTypes = {
@@ -445,9 +447,11 @@ test('真实 Chrome：t=0 plain wasm 预取与延迟 bundle 并发重叠、plain
         res.end('not found');
         return;
       }
-      const isBundle = fileAbs === bundleRel || fileAbs.endsWith('air-adapter.bundle.mjs');
+      const isBundle = fileAbs === bundleRel || fileAbs === bundleBrRel;
       const ext = path.extname(fileAbs).toLowerCase();
-      const body = fileAbs.endsWith('air-adapter.bundle.mjs') ? bundleBuf : fs.readFileSync(fileAbs);
+      const body = fileAbs === bundleBrRel
+        ? bundleBrBuf
+        : (fileAbs === bundleRel ? bundleBuf : fs.readFileSync(fileAbs));
       serverEvents.push({ path: urlObj.pathname, status: 200, isBundle, startMs: t0 });
       const write = () => {
         res.writeHead(200, {
@@ -507,6 +511,15 @@ test('真实 Chrome：t=0 plain wasm 预取与延迟 bundle 并发重叠、plain
     await cdp.send('Page.enable', {}, sessionId);
     await cdp.send('Network.enable', {}, sessionId);
     await cdp.send('Runtime.enable', {}, sessionId);
+
+    // 运行时探测本机 Chrome 是否原生支持 DecompressionStream('brotli')：
+    // Chrome 159 稳定版不支持（构造抛 TypeError），此时代码必须先零网络特性检测再回退 plain，
+    // .br 请求数必须为 0；支持的未来 Chrome 走 .wasm.br/.mjs.br 单请求路径。
+    const probeRes = await cdp.send('Runtime.evaluate', {
+      expression: '(function(){if(typeof DecompressionStream!=="function")return false;try{var ds=new DecompressionStream("brotli");try{if(ds&&ds.readable&&typeof ds.readable.cancel==="function")ds.readable.cancel().catch(function(){});}catch(e){}return true;}catch(e){return false;}})()',
+      returnByValue: true,
+    }, sessionId);
+    const supportsBrotliDS = probeRes && probeRes.result && probeRes.result.value === true;
 
     const pageRequests = new Map();
     const requests = [];
@@ -581,9 +594,23 @@ test('真实 Chrome：t=0 plain wasm 预取与延迟 bundle 并发重叠、plain
     }, sessionId);
     const perfResources = JSON.parse(pagePerf.result.value || '[]');
 
+    const wasmBrReqs = requests.filter((r) => r.url.endsWith('audit_core.wasm.br'));
     const wasmReqs = requests.filter((r) => r.url.includes('audit_core.wasm') && !r.url.endsWith('.br'));
+    const bundleBrReqs = requests.filter((r) => r.url.endsWith('air-adapter.bundle.mjs.br'));
     const bundleReqs = requests.filter((r) => r.url.endsWith('air-adapter.bundle.mjs'));
-    assert.equal(bundleReqs.length, 1, 'bundle 应只请求 1 次');
+    if (supportsBrotliDS) {
+      assert.equal(bundleBrReqs.length, 1, 'brotli bundle 应只请求 1 次');
+      assert.equal(bundleReqs.length, 0, 'brotli 成功路径不得再请求 plain bundle');
+      assert.equal(wasmBrReqs.length, 1, 'brotli wasm 预取应只请求 1 次');
+      assert.equal(wasmReqs.length, 0, 'brotli 成功路径不得再请求 plain wasm');
+    } else {
+      // Chrome 159 等不支持 DS('brotli')：特性检测先于任何 .br 请求，0 次 .br 浪费，plain 各恰好 1 次；
+      // 线上 GitHub Pages 由 CDN 做 HTTP gzip 传输压缩（不宣称本地 Chrome 159 降低线传字节）。
+      assert.equal(bundleBrReqs.length, 0, `不支持 DS('brotli') 时不得发出 .mjs.br 请求，实测 ${bundleBrReqs.length}`);
+      assert.equal(bundleReqs.length, 1, `不支持 DS('brotli') 时 plain bundle.mjs 恰好 1 次，实测 ${bundleReqs.length}`);
+      assert.equal(wasmBrReqs.length, 0, `不支持 DS('brotli') 时不得发出 .wasm.br 请求，实测 ${wasmBrReqs.length}`);
+      assert.equal(wasmReqs.length, 1, `不支持 DS('brotli') 时 plain audit_core.wasm 恰好 1 次（消费端零二次重拉），实测 ${wasmReqs.length}`);
+    }
 
     const bundleServerEv = serverEvents.find((e) => e.isBundle && e.endMs !== undefined);
     assert.ok(bundleServerEv, 'server 应完成 bundle 响应写出');
@@ -591,11 +618,11 @@ test('真实 Chrome：t=0 plain wasm 预取与延迟 bundle 并发重叠、plain
     const serverBundleEndMono = bundleServerEv.endMs;
     // server performance.now() 与 Chrome monotonic clock 同基于系统启动单调时钟（Windows QPC），
     // 但 CDP Network timestamp 是 Chrome process monotonic seconds，用 bundle 请求 timestamp 对齐相对关系：
-    const bundleReq = bundleReqs[0];
+    const bundleReq = supportsBrotliDS ? bundleBrReqs[0] : bundleReqs[0];
     const bundleFinishedRec = requests.find((r) => r.requestId === bundleReq.requestId);
     assert.ok(bundleFinishedRec && bundleFinishedRec.finishedMonoMs !== null, 'bundle 必须有 loadingFinished');
-    const wasmReq = wasmReqs[0];
-    assert.ok(wasmReq, '必须有 plain audit_core.wasm 请求');
+    const wasmReq = supportsBrotliDS ? wasmBrReqs[0] : wasmReqs[0];
+    assert.ok(wasmReq, `必须有 ${supportsBrotliDS ? 'audit_core.wasm.br' : 'plain audit_core.wasm'} 请求`);
     const wasmRelToBundleFinishMs = wasmReq.timestampMonoMs - bundleFinishedRec.finishedMonoMs;
     const bundleRelToNavMs = bundleReq.relativeMs;
     const wasmRelToNavMs = navStartMonoMs !== null ? wasmReq.timestampMonoMs - navStartMonoMs : null;
@@ -603,6 +630,7 @@ test('真实 Chrome：t=0 plain wasm 预取与延迟 bundle 并发重叠、plain
     const windowValid = false;
     console.log(JSON.stringify({
       windowValid,
+      supportsBrotliDS,
       note: 'windowValid=false 开发期参考（本地延迟 bundle server 模拟慢网络）',
       bundleServerDelayMs: BUNDLE_DELAY_MS,
       bundleRequestStartMsAfterDoc: bundleRelToNavMs,
@@ -610,19 +638,27 @@ test('真实 Chrome：t=0 plain wasm 预取与延迟 bundle 并发重叠、plain
       wasmRequestStartMsAfterDoc: wasmRelToNavMs,
       wasmRequestMinusBundleFinishMs: wasmRelToBundleFinishMs,
       wasmRequestCountPlain: wasmReqs.length,
+      wasmBrRequestCount: wasmBrReqs.length,
+      bundleBrRequestCount: bundleBrReqs.length,
+      bundlePlainRequestCount: bundleReqs.length,
       serverBundleStartMono,
       serverBundleEndMono,
       perfResources,
     }, null, 2));
 
-    // (a) overlap：wasm 请求在导航后 500ms 内发出，且早于 bundle loadingFinished（bundle 尚在延迟期）
+    // (a) overlap：wasm 预取请求在导航后 500ms 内发出，且早于 bundle loadingFinished（bundle 尚在延迟期）
     assert.ok(wasmRelToNavMs !== null && wasmRelToNavMs < 500, `wasm 预取请求应在导航后 500ms 内发出，实测 ${wasmRelToNavMs}ms`);
     assert.ok(wasmReq.timestampMonoMs < bundleFinishedRec.finishedMonoMs, `wasm 请求 (${wasmReq.timestampMonoMs}) 必须早于 bundle 响应完成 (${bundleFinishedRec.finishedMonoMs})`);
-    // (b) single request：plain audit_core.wasm 恰好 1 次网络请求
-    assert.equal(wasmReqs.length, 1, `plain audit_core.wasm 网络请求次数必须为 1，实测 ${wasmReqs.length}`);
-    // 服务端也只收到 1 次 plain wasm GET
+    // (b) single request：服务端对 wasm 目标路径只收到恰好 1 次 GET，另一形态 0 次（无双拉）
+    const serverWasmBrHits = serverEvents.filter((e) => e.path.endsWith('/crates/audit-core/dist/audit_core.wasm.br'));
     const serverWasmHits = serverEvents.filter((e) => e.path.endsWith('/crates/audit-core/dist/audit_core.wasm'));
-    assert.equal(serverWasmHits.length, 1, `服务端 plain wasm 命中次数必须为 1，实测 ${serverWasmHits.length}`);
+    if (supportsBrotliDS) {
+      assert.equal(serverWasmBrHits.length, 1, `服务端 wasm.br 命中次数必须为 1，实测 ${serverWasmBrHits.length}`);
+      assert.equal(serverWasmHits.length, 0, `服务端 plain wasm 命中次数必须为 0，实测 ${serverWasmHits.length}`);
+    } else {
+      assert.equal(serverWasmBrHits.length, 0, `不支持 DS('brotli') 时服务端 wasm.br 命中次数必须为 0，实测 ${serverWasmBrHits.length}`);
+      assert.equal(serverWasmHits.length, 1, `不支持 DS('brotli') 时服务端 plain wasm 命中次数必须为 1，实测 ${serverWasmHits.length}`);
+    }
   } finally {
     try { if (cdp) cdp.close(); } catch { /* ignore */ }
     if (child && child.pid) {
