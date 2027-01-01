@@ -706,39 +706,49 @@ const PLAN_CANONICALIZATION_KEYS = Object.freeze([
 const hasOwn = Object.prototype.hasOwnProperty;
 const PLAN_CANONICALIZATION_KEY_SET = new Set(PLAN_CANONICALIZATION_KEYS);
 
-function planItemHasCanonicalizationCarrier(item) {
-  // M837: `for..in` walks own enumerable keys (plus inherited enumerable ones,
-  // which `in` already treated as carriers) in one pass instead of 31 hasOwn
-  // calls on the common plain-item shape. Non-enumerable own carriers still
-  // count through the explicit hasOwn sweep below.
-  let seenAny = false;
-  for (const key in item) {
-    seenAny = true;
-    if (PLAN_CANONICALIZATION_KEY_SET.has(key)) return true;
+// True when `obj` has at least one non-enumerable own property. Every entry of
+// `Object.keys(obj)` is an own enumerable property, so `enumOwnCount` is <=
+// `ownKeys.length` with equality iff there are no non-enumerable own keys.
+function objectHasNonEnumerableOwnKeys(obj, ownKeysLength) {
+  let enumOwnCount = 0;
+  for (const k in obj) {
+    if (hasOwn.call(obj, k)) enumOwnCount += 1;
   }
-  if (!seenAny || !hasOwn.call(item, 'shadow')) {
-    // These three are also read by direct (prototype-inclusive) property
-    // access in the predicates below.
-    if ('shadow' in item || 'textGradient' in item || 'gradient' in item) return true;
+  return enumOwnCount !== ownKeysLength;
+}
+
+function scanInnerCarrierKeys(inner) {
+  const innerKeys = Object.keys(inner);
+  const set = PLAN_CANONICALIZATION_KEY_SET;
+  for (let i = 0; i < innerKeys.length; i += 1) {
+    if (set.has(innerKeys[i])) return true;
   }
-  if (hasNonEnumerableCarrier(item)) return true;
-  const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
-  if (inner) {
-    for (const key in inner) {
-      if (PLAN_CANONICALIZATION_KEY_SET.has(key)) return true;
-      if (key === 'shadow' || key === 'textGradient' || key === 'gradient') return true;
+  if ('shadow' in inner || 'textGradient' in inner || 'gradient' in inner) return true;
+  if (objectHasNonEnumerableOwnKeys(inner, innerKeys.length)) {
+    // Rare non-enumerable own property present: exact legacy `in` scan.
+    const keys = PLAN_CANONICALIZATION_KEYS;
+    for (let i = 0; i < keys.length; i += 1) {
+      if (keys[i] in inner) return true;
     }
-    if (hasOwn.call(inner, 'shadow') || hasOwn.call(inner, 'textGradient') || hasOwn.call(inner, 'gradient')) return true;
   }
   return false;
 }
 
-function hasNonEnumerableCarrier(obj) {
-  const keys = PLAN_CANONICALIZATION_KEYS;
-  for (let i = 0; i < keys.length; i += 1) {
-    const d = Object.getOwnPropertyDescriptor(obj, keys[i]);
-    if (d !== undefined && !d.enumerable) return true;
+function planItemHasCanonicalizationCarrier(item) {
+  const ownKeys = Object.keys(item);
+  const set = PLAN_CANONICALIZATION_KEY_SET;
+  for (let i = 0; i < ownKeys.length; i += 1) {
+    if (set.has(ownKeys[i])) return true;
   }
+  if ('shadow' in item || 'textGradient' in item || 'gradient' in item) return true;
+  if (objectHasNonEnumerableOwnKeys(item, ownKeys.length)) {
+    const keys = PLAN_CANONICALIZATION_KEYS;
+    for (let i = 0; i < keys.length; i += 1) {
+      if (hasOwn.call(item, keys[i])) return true;
+    }
+  }
+  const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+  if (inner) return scanInnerCarrierKeys(inner);
   return false;
 }
 

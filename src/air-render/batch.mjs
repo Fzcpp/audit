@@ -347,6 +347,161 @@ function pickOwn(spec, inner, key) {
   return undefined;
 }
 
+// M837: fixed-key field readers give V8 monomorphic named property loads
+// (spec.rect, inner.rect) instead of megamorphic spec[key] lookups through
+// the shared pickOwn key parameter. Same own-property precedence and single
+// read per level as pickOwn.
+function pickF_aBorderColor(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aBorderColor')) { const v = spec.aBorderColor; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aBorderColor')) { const v = inner.aBorderColor; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aColor(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aColor')) { const v = spec.aColor; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aColor')) { const v = inner.aColor; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aExtra(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aExtra')) { const v = spec.aExtra; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aExtra')) { const v = inner.aExtra; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aMatLoc1(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aMatLoc1')) { const v = spec.aMatLoc1; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aMatLoc1')) { const v = inner.aMatLoc1; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aMatLoc2(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aMatLoc2')) { const v = spec.aMatLoc2; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aMatLoc2')) { const v = inner.aMatLoc2; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aParams(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aParams')) { const v = spec.aParams; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aParams')) { const v = inner.aParams; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aPosSize(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aPosSize')) { const v = spec.aPosSize; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aPosSize')) { const v = inner.aPosSize; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aRadius(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aRadius')) { const v = spec.aRadius; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aRadius')) { const v = inner.aRadius; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aRadiusY(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aRadiusY')) { const v = spec.aRadiusY; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aRadiusY')) { const v = inner.aRadiusY; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_aUVRect(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'aUVRect')) { const v = spec.aUVRect; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'aUVRect')) { const v = inner.aUVRect; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_auxHandle(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'auxHandle')) { const v = spec.auxHandle; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'auxHandle')) { const v = inner.auxHandle; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_borderColor(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'borderColor')) { const v = spec.borderColor; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'borderColor')) { const v = inner.borderColor; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_borderWidth(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'borderWidth')) { const v = spec.borderWidth; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'borderWidth')) { const v = inner.borderWidth; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_color(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'color')) { const v = spec.color; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'color')) { const v = inner.color; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_extra(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'extra')) { const v = spec.extra; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'extra')) { const v = inner.extra; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_flags(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'flags')) { const v = spec.flags; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'flags')) { const v = inner.flags; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_gradient(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'gradient')) { const v = spec.gradient; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'gradient')) { const v = inner.gradient; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_kind(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'kind')) { const v = spec.kind; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'kind')) { const v = inner.kind; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_matrix(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'matrix')) { const v = spec.matrix; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'matrix')) { const v = inner.matrix; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_origin(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'origin')) { const v = spec.origin; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'origin')) { const v = inner.origin; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_radius(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'radius')) { const v = spec.radius; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'radius')) { const v = inner.radius; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_radiusY(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'radiusY')) { const v = spec.radiusY; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'radiusY')) { const v = inner.radiusY; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_rect(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'rect')) { const v = spec.rect; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'rect')) { const v = inner.rect; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_repeating(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'repeating')) { const v = spec.repeating; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'repeating')) { const v = inner.repeating; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_resolvedClipPath(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'resolvedClipPath')) { const v = spec.resolvedClipPath; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'resolvedClipPath')) { const v = inner.resolvedClipPath; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_shadow(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'shadow')) { const v = spec.shadow; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'shadow')) { const v = inner.shadow; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_texOrAtlasPage(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'texOrAtlasPage')) { const v = spec.texOrAtlasPage; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'texOrAtlasPage')) { const v = inner.texOrAtlasPage; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_uvRect(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'uvRect')) { const v = spec.uvRect; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'uvRect')) { const v = inner.uvRect; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_x(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'x')) { const v = spec.x; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'x')) { const v = inner.x; if (v !== undefined) return v; }
+  return undefined;
+}
+function pickF_y(spec, inner) {
+  if (spec != null && ownProperty.call(spec, 'y')) { const v = spec.y; if (v !== undefined) return v; }
+  if (inner != null && ownProperty.call(inner, 'y')) { const v = inner.y; if (v !== undefined) return v; }
+  return undefined;
+}
+
 // M778: module-level scratch results for createInstanceFields' synchronous
 // helpers (gradient stop slots, origin token pair) so the hot path allocates
 // no throwaway pair objects; callers consume them before the next call.
@@ -1740,12 +1895,12 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     aClipRect: null,
     aUVRect: null,
   };
-  const rawExtra = pickOwn(spec, inner, 'extra');
+  const rawExtra = pickF_extra(spec, inner);
   const planShape = hasOwn(spec, 'role') && hasOwn(spec, 'extra') && Array.isArray(spec.rect);
   const planExtra = planShape && Array.isArray(rawExtra) ? rawExtra : null;
-  const shadowRaw = pickOwn(spec, inner, 'shadow');
+  const shadowRaw = pickF_shadow(spec, inner);
   const shadowSpec = shadowRaw && typeof shadowRaw === 'object' && !Array.isArray(shadowRaw) ? shadowRaw : null;
-  let gradientRaw = pickOwn(spec, inner, 'gradient');
+  let gradientRaw = pickF_gradient(spec, inner);
   let gradientSpec = null;
   let inlineGradientStops;
   if (Array.isArray(gradientRaw) || ArrayBuffer.isView(gradientRaw)) {
@@ -1756,8 +1911,8 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   }
 
   // aPosSize = [x, y, w, h]
-  const rect = pickOwn(spec, inner, 'rect');
-  const posSizeRaw = pickOwn(spec, inner, 'aPosSize');
+  const rect = pickF_rect(spec, inner);
+  const posSizeRaw = pickF_aPosSize(spec, inner);
   let posSize;
   if (posSizeRaw) {
     posSize = readVec4(posSizeRaw, VEC4_ZERO);
@@ -1774,16 +1929,16 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     const wRaw = pickOwn(spec, inner, 'w');
     const hRaw = pickOwn(spec, inner, 'h');
     posSize = [
-      finiteOr(pickOwn(spec, inner, 'x'), 0),
-      finiteOr(pickOwn(spec, inner, 'y'), 0),
+      finiteOr(pickF_x(spec, inner), 0),
+      finiteOr(pickF_y(spec, inner), 0),
       finiteOr(wRaw !== undefined ? wRaw : pickOwn(spec, inner, 'width'), 0),
       finiteOr(hRaw !== undefined ? hRaw : pickOwn(spec, inner, 'height'), 0),
     ];
   }
 
-  const paramsRaw = pickOwn(spec, inner, 'aParams');
+  const paramsRaw = pickF_aParams(spec, inner);
   const kindFromParams = paramsRaw ? finiteOr(paramsRaw[0], RENDER_KIND.BOX) : undefined;
-  const kindExplicit = pickOwn(spec, inner, 'kind');
+  const kindExplicit = pickF_kind(spec, inner);
   // M900 fix: a string kind carrier 'conic' (plan-item / M854 shape) must not
   // fall through finiteOr -> BOX; map it to the conic kind explicitly.
   const kindIsConicString = typeof kindExplicit === 'string'
@@ -1803,14 +1958,14 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     : ((gradientSpec.kind === 'radial' || gradientSpec.type === 'radial') ? RENDER_KIND.RADIAL_GRAD : RENDER_KIND.LINEAR_GRAD);
   else kind = RENDER_KIND.BOX;
 
-  const mat1Raw = pickOwn(spec, inner, 'aMatLoc1');
-  const matrix = pickOwn(spec, inner, 'matrix');
+  const mat1Raw = pickF_aMatLoc1(spec, inner);
+  const matrix = pickF_matrix(spec, inner);
   const aMatLoc1 = mat1Raw
     ? readVec4(mat1Raw, VEC4_IDENTITY)
     : (matrix && matrix.length >= 4 ? [finiteOr(matrix[0], 1), finiteOr(matrix[1], 0), finiteOr(matrix[2], 0), finiteOr(matrix[3], 1)] : [1, 0, 0, 1]);
 
-  const mat2Raw = pickOwn(spec, inner, 'aMatLoc2');
-  const origin = pickOwn(spec, inner, 'origin') || pickOwn(spec, inner, 'transformOrigin');
+  const mat2Raw = pickF_aMatLoc2(spec, inner);
+  const origin = pickF_origin(spec, inner) || pickOwn(spec, inner, 'transformOrigin');
   // M712: a `{x, y}` object origin (air-input resolveTransformOrigin output, or a
   // resolver token object) previously fell through `origin.length` and silently
   // became (0, 0) — the box top-left instead of the CSS default center — shifting
@@ -1879,11 +2034,11 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
 
   // M1492: horizontal radii -> aRadius, vertical radii -> aRadiusY. Circle
   // callers that only pass radius/aRadius mirror horizontally into both slots.
-  let radiusRaw = pickOwn(spec, inner, 'aRadius');
-  if (radiusRaw === undefined) radiusRaw = pickOwn(spec, inner, 'radius');
+  let radiusRaw = pickF_aRadius(spec, inner);
+  if (radiusRaw === undefined) radiusRaw = pickF_radius(spec, inner);
   if (radiusRaw === undefined) radiusRaw = pickOwn(spec, inner, 'radii');
-  let radiusYRaw = pickOwn(spec, inner, 'aRadiusY');
-  if (radiusYRaw === undefined) radiusYRaw = pickOwn(spec, inner, 'radiusY');
+  let radiusYRaw = pickF_aRadiusY(spec, inner);
+  if (radiusYRaw === undefined) radiusYRaw = pickF_radiusY(spec, inner);
   if (radiusYRaw === undefined) radiusYRaw = pickOwn(spec, inner, 'radiiY');
   fields.aRadius = [0, 0, 0, 0];
   fields.aRadiusY = [0, 0, 0, 0];
@@ -1892,7 +2047,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   if (pickOwn(spec, inner, 'fromStyleFlags') === true) {
     throw new TypeError('air-render: raw style-contract FLAGS must not be copied into aParams.w; use resolveShadowEncoding / instanceFlagsFromShadow');
   }
-  const flagsRaw = pickOwn(spec, inner, 'flags');
+  const flagsRaw = pickF_flags(spec, inner);
   let flags = sanitizeInstanceFlags(flagsRaw !== undefined ? flagsRaw : (paramsRaw ? finiteOr(paramsRaw[3], 0) : 0));
 
   const hadShadowFlag = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
@@ -1921,8 +2076,8 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   if (pickOwn(spec, inner, 'outerShadow') === true) flags |= INSTANCE_FLAGS.OUTER_SHADOW;
   if (pickOwn(spec, inner, 'insetShadow') === true) flags |= INSTANCE_FLAGS.INSET_SHADOW;
 
-  let colorRaw = pickOwn(spec, inner, 'aColor');
-  if (colorRaw === undefined) colorRaw = pickOwn(spec, inner, 'color');
+  let colorRaw = pickF_aColor(spec, inner);
+  if (colorRaw === undefined) colorRaw = pickF_color(spec, inner);
   if (colorRaw === undefined && shadowSpec && shadowSpec.color !== undefined) colorRaw = shadowSpec.color;
   if (colorRaw === undefined && shadowEncoding) colorRaw = [0, 0, 0, 0.5];
   let aColor = colorRaw !== undefined ? parseColor(colorRaw) : [1, 1, 1, 1];
@@ -1931,7 +2086,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     aColor = [aColor[0], aColor[1], aColor[2], aColor[3] * op];
   }
 
-  const borderWidthRaw = pickOwn(spec, inner, 'borderWidth');
+  const borderWidthRaw = pickF_borderWidth(spec, inner);
   const borderRaw = pickOwn(spec, inner, 'border');
   const borderWidth = borderWidthRaw !== undefined
     ? Math.max(0, finiteOr(borderWidthRaw, 0))
@@ -1977,7 +2132,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   }
 
 
-  const explicitAExtra = pickOwn(spec, inner, 'aExtra');
+  const explicitAExtra = pickF_aExtra(spec, inner);
   const genericExtra = Array.isArray(rawExtra) ? rawExtra : null;
   let aExtra;
   let radialUV = null;
@@ -1987,7 +2142,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     // repeating-gradient spec arriving with pre-packed slots silently lost
     // GRADIENT_REPEAT. Honor the declaration on this path too (slots unchanged).
     if ((kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD || kind === CONIC_GRAD_KIND)
-      && ((gradientSpec && gradientSpec.repeating === true) || pickOwn(spec, inner, 'repeating') === true)) {
+      && ((gradientSpec && gradientSpec.repeating === true) || pickF_repeating(spec, inner) === true)) {
       flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
     }
     aExtra = readVec4(explicitAExtra, VEC4_ZERO);
@@ -2041,7 +2196,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     const gradStopBase = sc.stopBase;
     const gradStopCount = sc.stopCount;
     const bw = borderWidthRaw !== undefined ? borderWidth : Math.max(0, finiteOr(slotBorder, borderWidth));
-    if ((gradientSpec && gradientSpec.repeating === true) || pickOwn(spec, inner, 'repeating') === true) {
+    if ((gradientSpec && gradientSpec.repeating === true) || pickF_repeating(spec, inner) === true) {
       flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
     }
     aExtra = [angleDeg, gradStopBase, gradStopCount, bw];
@@ -2061,14 +2216,14 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       slotCx = genericExtra[2];
       slotCy = genericExtra[3];
     }
-    if ((gradientSpec && gradientSpec.repeating === true) || pickOwn(spec, inner, 'repeating') === true) {
+    if ((gradientSpec && gradientSpec.repeating === true) || pickF_repeating(spec, inner) === true) {
       flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
     }
     let rxRaw = pickOwn(spec, inner, 'rx');
     if (rxRaw === undefined && gradientSpec && gradientSpec.rx !== undefined) rxRaw = gradientSpec.rx;
     let ryRaw = pickOwn(spec, inner, 'ry');
     if (ryRaw === undefined && gradientSpec && gradientSpec.ry !== undefined) ryRaw = gradientSpec.ry;
-    const specRadius = pickOwn(spec, inner, 'radius');
+    const specRadius = pickF_radius(spec, inner);
     let radius;
     if (gradientSpec && Number.isFinite(finiteOr(gradientSpec.radius, NaN))) {
       radius = finiteOr(gradientSpec.radius, NaN);
@@ -2111,8 +2266,8 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     const cy = finiteOr(cyRaw, 0);
     aExtra = [rx, ry, cx, cy];
 
-    let uvrRaw = pickOwn(spec, inner, 'aUVRect');
-    if (uvrRaw === undefined) uvrRaw = pickOwn(spec, inner, 'uvRect');
+    let uvrRaw = pickF_aUVRect(spec, inner);
+    if (uvrRaw === undefined) uvrRaw = pickF_uvRect(spec, inner);
     if (uvrRaw === undefined) uvrRaw = null;
     const slotBase = uvrRaw ? finiteOr(uvrRaw[0], 0) : 0;
     const slotCountRaw = uvrRaw ? finiteOr(uvrRaw[1], 0) : 0;
@@ -2142,7 +2297,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       slotCy = genericExtra[2];
       slotBorder = genericExtra[3];
     }
-    if ((gradientSpec && gradientSpec.repeating === true) || pickOwn(spec, inner, 'repeating') === true) {
+    if ((gradientSpec && gradientSpec.repeating === true) || pickF_repeating(spec, inner) === true) {
       flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
     }
     const geomSrc = gradientSpec && typeof gradientSpec === 'object' ? gradientSpec : null;
@@ -2173,8 +2328,8 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     const bw = borderWidthRaw !== undefined ? borderWidth : Math.max(0, finiteOr(slotBorder, borderWidth));
     aExtra = [fromAngleDeg, cx, cy, bw];
 
-    let uvrRaw = pickOwn(spec, inner, 'aUVRect');
-    if (uvrRaw === undefined) uvrRaw = pickOwn(spec, inner, 'uvRect');
+    let uvrRaw = pickF_aUVRect(spec, inner);
+    if (uvrRaw === undefined) uvrRaw = pickF_uvRect(spec, inner);
     if (uvrRaw === undefined) uvrRaw = null;
     const slotBase = uvrRaw ? finiteOr(uvrRaw[0], 0) : 0;
     const slotCountRaw = uvrRaw ? finiteOr(uvrRaw[1], 0) : 0;
@@ -2192,8 +2347,8 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     aExtra = [0, 0, 0, 0];
   }
 
-  const borderColorRawOuter = pickOwn(spec, inner, 'aBorderColor');
-  const borderColorRaw = borderColorRawOuter !== undefined ? borderColorRawOuter : pickOwn(spec, inner, 'borderColor');
+  const borderColorRawOuter = pickF_aBorderColor(spec, inner);
+  const borderColorRaw = borderColorRawOuter !== undefined ? borderColorRawOuter : pickF_borderColor(spec, inner);
   let aBorderColor = borderColorRaw !== undefined ? parseColor(borderColorRaw) : [0, 0, 0, 0];
 
   const clipRawOuter = pickOwn(spec, inner, 'aClipRect');
@@ -2214,8 +2369,8 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   if (radialUV) {
     aUVRect = radialUV;
   } else {
-    let uvRaw = pickOwn(spec, inner, 'aUVRect');
-    if (uvRaw === undefined) uvRaw = pickOwn(spec, inner, 'uvRect');
+    let uvRaw = pickF_aUVRect(spec, inner);
+    if (uvRaw === undefined) uvRaw = pickF_uvRect(spec, inner);
     if (uvRaw === undefined || uvRaw === null) {
       const glyphUvsRaw = pickOwn(spec, inner, 'glyphUvs');
       if (glyphUvsRaw !== undefined) uvRaw = glyphUvsRaw;
@@ -2321,7 +2476,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   let clipShapeRaw = null;
   let clipSlotRaw = undefined;
   try {
-    const clipShapeValue = pickOwn(spec, inner, 'resolvedClipPath');
+    const clipShapeValue = pickF_resolvedClipPath(spec, inner);
     clipShapeRaw = clipShapeValue !== undefined && clipShapeValue !== null ? clipShapeValue : null;
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
@@ -2346,7 +2501,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   if (hasValidClipShape || hasClipSlot) {
     flags |= INSTANCE_FLAGS.CLIP_PATH;
   } else if ((flags & INSTANCE_FLAGS.CLIP_PATH) !== 0) {
-    const packedAux = Math.round(finiteOr(paramsRaw ? paramsRaw[2] : pickOwn(spec, inner, 'auxHandle'), -1));
+    const packedAux = Math.round(finiteOr(paramsRaw ? paramsRaw[2] : pickF_auxHandle(spec, inner), -1));
     if (!(packedAux >= 0)) flags &= ~INSTANCE_FLAGS.CLIP_PATH;
   }
 
@@ -2492,7 +2647,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     flags &= ~INSTANCE_FLAGS.OUTLINE;
   }
 
-  const texPageOuter = pickOwn(spec, inner, 'texOrAtlasPage');
+  const texPageOuter = pickF_texOrAtlasPage(spec, inner);
   let texPageRaw = texPageOuter;
   if (texPageRaw === undefined) {
     texPageRaw = pickOwn(spec, inner, 'texturePage');
@@ -2502,7 +2657,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     texPageRaw,
     paramsRaw ? finiteOr(paramsRaw[1], 0) : 0,
   )));
-  const auxHandle = Math.round(finiteOr(pickOwn(spec, inner, 'auxHandle'), paramsRaw ? finiteOr(paramsRaw[2], -1) : -1));
+  const auxHandle = Math.round(finiteOr(pickF_auxHandle(spec, inner), paramsRaw ? finiteOr(paramsRaw[2], -1) : -1));
 
   // M873 form-control pure primitives: `role: 'form-control'` bare items pack
   // verbatim (mode/fraction/checked/dotScale/borderWidth from extra/aExtra,
@@ -3508,91 +3663,72 @@ export function expandBoxShadowSpecs(spec) {
     if (pick('role') === 'shadow') return [spec];
   } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
   const shadowMask = INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW;
-  const copies = [];
+  let outerBase = null;
+  let fieldsBase = null;
+  let outerFlagsBase = 0;
+  let outerAParamsBase = null;
+  let fieldsFlagsBase = 0;
+  let fieldsAParamsBase = null;
+  try {
+    const rawOuter = { ...spec };
+    outerBase = copyWithoutKeys(rawOuter, BOX_SHADOW_COPY_SKIP);
+    if (outerBase.flags !== undefined) outerFlagsBase = sanitizeInstanceFlags(outerBase.flags) & ~shadowMask;
+    if (Array.isArray(outerBase.aParams) || ArrayBuffer.isView(outerBase.aParams)) {
+      outerAParamsBase = Array.from(outerBase.aParams);
+      if (outerAParamsBase.length > 3) outerAParamsBase[3] = sanitizeInstanceFlags(outerAParamsBase[3]) & ~shadowMask;
+    }
+    if (rawOuter.fields && typeof rawOuter.fields === 'object') {
+      const rawFields = { ...rawOuter.fields };
+      fieldsBase = copyWithoutKeys(rawFields, BOX_SHADOW_COPY_SKIP_FIELDS);
+      if (fieldsBase.flags !== undefined) fieldsFlagsBase = sanitizeInstanceFlags(fieldsBase.flags) & ~shadowMask;
+      if (Array.isArray(fieldsBase.aParams) || ArrayBuffer.isView(fieldsBase.aParams)) {
+        fieldsAParamsBase = Array.from(fieldsBase.aParams);
+        if (fieldsAParamsBase.length > 3) fieldsAParamsBase[3] = sanitizeInstanceFlags(fieldsAParamsBase[3]) & ~shadowMask;
+      }
+    }
+  } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
+    return [spec];
+  }
+  const copies = new Array(layers.length + 1);
+  let outIdx = 0;
   for (let i = layers.length - 1; i >= 0; i -= 1) {
     const layer = layers[i];
-    let copy = null;
-    try {
-      copy = { ...spec };
-    } catch (_e) {
-      if (_e instanceof ValueCoreAdapterError) throw _e;
-      return [spec];
-    }
-    if (copy === null || typeof copy !== 'object') return [spec];
-    delete copy.boxShadow;
-    delete copy.boxShadows;
-    delete copy.shadow;
-    delete copy.textShadow;
-    delete copy.textShadows;
-    delete copy.textStroke;
-    delete copy.strokeWidth;
-    delete copy.strokeColor;
-    delete copy.sdfRadiusPx;
-    delete copy.gradient;
-    delete copy.stops;
-    delete copy.repeating;
-    if (copy.fields && typeof copy.fields === 'object') {
-      let fieldsCopy = null;
-      try {
-        fieldsCopy = { ...copy.fields };
-      } catch (_e) {
-        if (_e instanceof ValueCoreAdapterError) throw _e;
-        return [spec];
-      }
-      if (fieldsCopy === null || typeof fieldsCopy !== 'object') return [spec];
-      delete fieldsCopy.boxShadow;
-      delete fieldsCopy.boxShadows;
-      delete fieldsCopy.shadow;
-      delete fieldsCopy.textShadow;
-      delete fieldsCopy.textShadows;
-      delete fieldsCopy.textStroke;
-      delete fieldsCopy.strokeWidth;
-      delete fieldsCopy.strokeColor;
-      delete fieldsCopy.sdfRadiusPx;
-      delete fieldsCopy.gradient;
-      delete fieldsCopy.stops;
-      delete fieldsCopy.repeating;
-      if (fieldsCopy.flags !== undefined) {
-        fieldsCopy.flags = (sanitizeInstanceFlags(fieldsCopy.flags) & ~shadowMask)
-          | (layer.inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW);
-      }
-      if (Array.isArray(fieldsCopy.aParams) || ArrayBuffer.isView(fieldsCopy.aParams)) {
-        const p = Array.from(fieldsCopy.aParams);
-        if (p.length > 3) {
-          p[3] = (sanitizeInstanceFlags(p[3]) & ~shadowMask)
-            | (layer.inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW);
-        }
+    const layerFlags = layer.inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW;
+    const copy = { ...outerBase };
+    if (fieldsBase) {
+      const fieldsCopy = { ...fieldsBase };
+      if (fieldsBase.flags !== undefined) fieldsCopy.flags = fieldsFlagsBase | layerFlags;
+      if (fieldsAParamsBase) {
+        const p = Array.from(fieldsAParamsBase);
+        if (p.length > 3) p[3] = fieldsAParamsBase[3] | layerFlags;
         fieldsCopy.aParams = p;
       }
-      if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = [layer.blur, layer.spread, layer.x, layer.y];
-      if (fieldsCopy.borderColor !== undefined) fieldsCopy.borderColor = [0, 0, 0, 0];
-      if (fieldsCopy.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
-      if (fieldsCopy.borderWidth !== undefined) fieldsCopy.borderWidth = 0;
-      if (fieldsCopy.border !== undefined) delete fieldsCopy.border;
-      if (fieldsCopy.aColor !== undefined) delete fieldsCopy.aColor;
-      if (fieldsCopy.color !== undefined) delete fieldsCopy.color;
+      if (fieldsBase.aExtra !== undefined) fieldsCopy.aExtra = [layer.blur, layer.spread, layer.x, layer.y];
+      if (fieldsBase.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
+      if (fieldsBase.borderWidth !== undefined) fieldsCopy.borderWidth = 0;
       copy.fields = fieldsCopy;
     }
-    const layerFlags = layer.inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW;
-    if (copy.flags !== undefined) copy.flags = (flags & ~shadowMask) | layerFlags;
-    if (Array.isArray(copy.aParams) || ArrayBuffer.isView(copy.aParams)) {
-      const p = Array.from(copy.aParams);
-      if (p.length > 3) p[3] = (sanitizeInstanceFlags(p[3]) & ~shadowMask) | layerFlags;
+    if (outerBase.flags !== undefined) copy.flags = outerFlagsBase | layerFlags;
+    if (outerAParamsBase) {
+      const p = Array.from(outerAParamsBase);
+      if (p.length > 3) p[3] = outerAParamsBase[3] | layerFlags;
       copy.aParams = p;
     }
-    copy.extra = [layer.blur, layer.spread, layer.x, layer.y];
-    copy.aExtra = [layer.blur, layer.spread, layer.x, layer.y];
     if (copy.borderColor !== undefined) copy.borderColor = [0, 0, 0, 0];
     if (copy.aBorderColor !== undefined) copy.aBorderColor = [0, 0, 0, 0];
     if (copy.borderWidth !== undefined) copy.borderWidth = 0;
-    if (copy.border !== undefined) delete copy.border;
+    const slots = [layer.blur, layer.spread, layer.x, layer.y];
+    copy.extra = slots.slice();
+    copy.aExtra = slots;
     copy.shadow = { x: layer.x, y: layer.y, blur: layer.blur, spread: layer.spread, color: layer.color.slice(), inset: layer.inset };
     copy.opacity = 1;
     copy.color = [layer.color[0], layer.color[1], layer.color[2], clamp01(layer.color[3] * opacityFactor)];
     if (copy.aColor !== undefined) copy.aColor = copy.color;
-    copies.push(copy);
+    copies[outIdx] = copy;
+    outIdx += 1;
   }
-  copies.push(spec);
+  copies[outIdx] = spec;
   return copies;
 }
 
@@ -4378,6 +4514,52 @@ function stripOutlineDeclaration(spec) {
 // order (outer spec, then `fields`), including string colors parsed via
 // parseColor and the non-plan opacity premultiply, so nested/string fills
 // premultiply copies correctly.
+const GLYPH_TAP_SKIP_OUTER = new Set([
+  'textShadow', 'textShadows', 'textStroke', 'strokeWidth', 'strokeColor',
+  'sdfRadiusPx', 'textGradient', 'textGradientFrame', 'glyphGradientStopBase',
+  'glyphGradientStopCount', 'borderColor',
+]);
+const GLYPH_TAP_SKIP_FIELDS = new Set([
+  'textStroke', 'textShadow', 'textShadows', 'strokeWidth', 'strokeColor',
+  'sdfRadiusPx', 'textGradient', 'textGradientFrame', 'glyphGradientStopBase',
+  'glyphGradientStopCount', 'borderColor', 'aColor',
+]);
+
+function copyWithoutKeys(raw, skip) {
+  const keys = Object.keys(raw);
+  const out = {};
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    if (skip.has(k)) continue;
+    const v = raw[k];
+    if (k === '__proto__') Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+    else out[k] = v;
+  }
+  return out;
+}
+
+function copyGlyphShadowTemplate(raw, isOuter) {
+  return copyWithoutKeys(raw, isOuter ? GLYPH_TAP_SKIP_OUTER : GLYPH_TAP_SKIP_FIELDS);
+}
+
+const BOX_SHADOW_COPY_SKIP = new Set([
+  'boxShadow', 'boxShadows', 'shadow', 'textShadow', 'textShadows', 'textStroke',
+  'strokeWidth', 'strokeColor', 'sdfRadiusPx', 'gradient', 'stops', 'repeating', 'border',
+]);
+const BOX_SHADOW_COPY_SKIP_FIELDS = new Set([
+  'boxShadow', 'boxShadows', 'shadow', 'textShadow', 'textShadows', 'textStroke',
+  'strokeWidth', 'strokeColor', 'sdfRadiusPx', 'gradient', 'stops', 'repeating',
+  'border', 'aColor', 'color', 'borderColor',
+]);
+const HOLLOW_STROKE_SKIP_OUTER = new Set([
+  'textShadow', 'textShadows', 'textGradient', 'textGradientFrame',
+  'glyphGradientStopBase', 'glyphGradientStopCount', 'radiusY',
+]);
+const HOLLOW_STROKE_SKIP_FIELDS = new Set([
+  'textShadow', 'textShadows', 'textGradient', 'textGradientFrame',
+  'glyphGradientStopBase', 'glyphGradientStopCount', 'radiusY', 'aColor',
+]);
+
 export function expandGlyphTextShadowSpecs(spec) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
   let inner = null;
@@ -4577,104 +4759,107 @@ export function expandGlyphTextShadowSpecs(spec) {
   // would double-composite the same stroke (fruit title stroke 0.74 ->
   // 0.9324). Shadow taps carry no stroke payload and paint on the flags=0
   // glyph coverage path, 1:1 natural size.
-  const copies = [];
-  for (let i = layers.length - 1; i >= 0; i -= 1) {
+  // M837: build one clean (never-deleted, fast-mode) template per expansion
+  // instead of spreading + deleting 10-15 keys on every tap (which pushed
+  // every tap object into V8 dictionary mode). Per-tap copies are a fresh
+  // fast-mode spread of the template with fresh rect/color/slot arrays, so
+  // every returned copy stays independently mutable. Spread runs all
+  // own-enumerable getters up front: a hostile enumerable getter anywhere on
+  // spec or spec.fields degrades this spec to the identity path (M700 R3).
+  const tapClearMask = ~(strokeBit | gradFillBit | gradRepeatBit);
+  let tmpl = null;
+  let hasFields = false;
+  let fieldsBase = null;
+  let outerAParamsTemplate = null;
+  let fieldsAParamsTemplate = null;
+  let outerHasFlags = false;
+  try {
+    const outerRaw = { ...spec };
+    tmpl = copyGlyphShadowTemplate(outerRaw, true);
+    outerHasFlags = outerRaw.flags !== undefined;
+    if (Array.isArray(outerRaw.aParams) || ArrayBuffer.isView(outerRaw.aParams)) {
+      const p = Array.from(outerRaw.aParams);
+      if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & tapClearMask;
+      outerAParamsTemplate = p;
+    }
+    if (outerRaw.fields && typeof outerRaw.fields === 'object') {
+      const fieldsRaw = { ...outerRaw.fields };
+      fieldsBase = copyGlyphShadowTemplate(fieldsRaw, false);
+      hasFields = true;
+      if (fieldsRaw.flags !== undefined) {
+        fieldsBase.flags = sanitizeInstanceFlags(fieldsRaw.flags) & tapClearMask;
+      }
+      if (Array.isArray(fieldsRaw.aParams) || ArrayBuffer.isView(fieldsRaw.aParams)) {
+        const p = Array.from(fieldsRaw.aParams);
+        if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & tapClearMask;
+        fieldsAParamsTemplate = p;
+      }
+    }
+  } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
+    return [spec];
+  }
+  if (!tmpl || typeof tmpl !== 'object') return [spec];
+  if (outerHasFlags) tmpl.flags = flags & tapClearMask;
+
+  const layerCount = layers.length;
+  let totalTaps = 1; // fill tail
+  for (let i = 0; i < layerCount; i += 1) {
+    const blur = layers[i].blur;
+    const a = clamp01(layers[i].color[3] * haloFactor);
+    totalTaps += (blur >= TEXT_SHADOW_SPLAT_MIN_BLUR_PX && a > 0) ? TEXT_SHADOW_SPLAT_TAPS : 1;
+  }
+  const copies = new Array(totalTaps);
+  let outIdx = 0;
+  const kernel = TEXT_SHADOW_SPLAT_KERNEL;
+  const kernelLen = kernel.length;
+  for (let i = layerCount - 1; i >= 0; i -= 1) {
     const layer = layers[i];
-    // M1397: true Gaussian splat — bounded 24-tap normalized kernel on
-    // natural-size 1:1 glyph copies (same rect width/height and UV rect,
-    // never magnified), layers emitted in reverse CSS paint order.
     const layerX = bx + layer.x;
     const layerY = by + layer.y;
     const layerColor = layer.color;
     const layerColorR = layerColor[0];
     const layerColorG = layerColor[1];
     const layerColorB = layerColor[2];
-    const taps = textShadowGaussianTaps(layer.blur, layerColor[3] * haloFactor);
-    const tapCount = taps.length;
+    const bRaw = layer.blur;
+    const b = Number.isFinite(bRaw) && bRaw > 0 ? Math.min(bRaw, MAX_TEXT_SHADOW_BLUR_PX) : 0;
+    const a = clamp01(Number.isFinite(layerColor[3] * haloFactor) ? layerColor[3] * haloFactor : 1);
+    const blurMode = b >= TEXT_SHADOW_SPLAT_MIN_BLUR_PX && a > 0;
+    const sigma = b * 0.5;
+    const basePow = 1 - a;
+    const tapCount = blurMode ? kernelLen : 1;
     for (let t = 0; t < tapCount; t += 1) {
-      const tap = taps[t];
-    // M700 R3: spread invokes every own-enumerable getter, so an accessor
-    // spec — even on a key irrelevant to expansion — must degrade this spec
-    // to the identity/no-expansion path instead of throwing out of the
-    // batch/draw path (same degrade contract as the rect/alpha/layers
-    // guards above and the M629 stroke hostiles in createInstanceFields).
-    let copy = null;
-    try {
-      copy = { ...spec };
-    } catch (_e) {
-      if (_e instanceof ValueCoreAdapterError) throw _e;
-      return [spec];
-    }
-    if (copy === null || typeof copy !== 'object') return [spec];
-    delete copy.textShadow;
-    delete copy.textShadows;
-    delete copy.textStroke;
-    delete copy.strokeWidth;
-    delete copy.strokeColor;
-    delete copy.sdfRadiusPx;
-    delete copy.textGradient;
-    delete copy.textGradientFrame;
-    delete copy.glyphGradientStopBase;
-    delete copy.glyphGradientStopCount;
-    if (copy.fields && typeof copy.fields === 'object') {
-      let fieldsCopy = null;
-      try {
-        fieldsCopy = { ...copy.fields };
-      } catch (_e) {
-        if (_e instanceof ValueCoreAdapterError) throw _e;
-        return [spec];
+      const tapDx = blurMode ? kernel[t].ux * sigma : 0;
+      const tapDy = blurMode ? kernel[t].uy * sigma : 0;
+      const tapAlpha = blurMode ? clamp01(1 - Math.pow(basePow, kernel[t].w)) : a;
+      const copy = { ...tmpl };
+      if (hasFields) {
+        const fieldsCopy = { ...fieldsBase };
+        if (fieldsAParamsTemplate !== null) fieldsCopy.aParams = Array.from(fieldsAParamsTemplate);
+        if (fieldsBase.aExtra !== undefined) fieldsCopy.aExtra = [0, 0, 0, 0];
+        if (fieldsBase.aRadius !== undefined) fieldsCopy.aRadius = [0, 0, 0, 0];
+        if (fieldsBase.aRadiusY !== undefined) fieldsCopy.aRadiusY = [0, 0, 0, 0];
+        if (fieldsBase.radiusY !== undefined) fieldsCopy.radiusY = [0, 0, 0, 0];
+        if (fieldsBase.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
+        copy.fields = fieldsCopy;
       }
-      if (fieldsCopy === null || typeof fieldsCopy !== 'object') return [spec];
-      delete fieldsCopy.textStroke;
-      delete fieldsCopy.textShadow;
-      delete fieldsCopy.textShadows;
-      delete fieldsCopy.strokeWidth;
-      delete fieldsCopy.strokeColor;
-      delete fieldsCopy.sdfRadiusPx;
-      delete fieldsCopy.textGradient;
-      delete fieldsCopy.textGradientFrame;
-      delete fieldsCopy.glyphGradientStopBase;
-      delete fieldsCopy.glyphGradientStopCount;
-      if (fieldsCopy.flags !== undefined) {
-        fieldsCopy.flags = sanitizeInstanceFlags(fieldsCopy.flags) & ~strokeBit & ~gradFillBit & ~gradRepeatBit;
-      }
-      if (Array.isArray(fieldsCopy.aParams) || ArrayBuffer.isView(fieldsCopy.aParams)) {
-        const p = Array.from(fieldsCopy.aParams);
-        if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & ~strokeBit & ~gradFillBit & ~gradRepeatBit;
-        fieldsCopy.aParams = p;
-      }
-      if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = [0, 0, 0, 0];
-      if (fieldsCopy.aRadius !== undefined) fieldsCopy.aRadius = [0, 0, 0, 0];
-      if (fieldsCopy.aRadiusY !== undefined) fieldsCopy.aRadiusY = [0, 0, 0, 0];
-      if (fieldsCopy.radiusY !== undefined) fieldsCopy.radiusY = [0, 0, 0, 0];
-      if (fieldsCopy.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
-      if (fieldsCopy.borderColor !== undefined) delete fieldsCopy.borderColor;
-      // Outer copy.color (set below) must win the pick('aColor') race.
-      if (fieldsCopy.aColor !== undefined) delete fieldsCopy.aColor;
-      copy.fields = fieldsCopy;
-    }
-    if (copy.flags !== undefined) copy.flags = flags & ~strokeBit & ~gradFillBit & ~gradRepeatBit;
-    if (Array.isArray(copy.aParams) || ArrayBuffer.isView(copy.aParams)) {
-      const p = Array.from(copy.aParams);
-      if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & ~strokeBit & ~gradFillBit & ~gradRepeatBit;
-      copy.aParams = p;
-    }
-    if (copy.aRadius !== undefined) copy.aRadius = [0, 0, 0, 0];
-    if (copy.aRadiusY !== undefined) copy.aRadiusY = [0, 0, 0, 0];
-    if (copy.radiusY !== undefined) copy.radiusY = [0, 0, 0, 0];
-    if (copy.aExtra !== undefined) copy.aExtra = [0, 0, 0, 0];
-    if (copy.aBorderColor !== undefined) copy.aBorderColor = [0, 0, 0, 0];
-    if (copy.borderColor !== undefined) delete copy.borderColor;
-    copy.rect = [layerX + tap.dx, layerY + tap.dy, bw, bh];
-    if (hasPosSize) copy.aPosSize = copy.rect;
-    // M1397: per-tap alpha from the normalized Gaussian weights; wherever
-    // all taps overlap the source-over composite is exactly layer alpha.
-    copy.color = [layerColorR, layerColorG, layerColorB, clamp01(tap.alphaFactor)];
-    if (copy.aColor !== undefined) copy.aColor = copy.color;
-    copies[copies.length] = copy;
+      if (outerAParamsTemplate !== null) copy.aParams = Array.from(outerAParamsTemplate);
+      if (tmpl.aRadius !== undefined) copy.aRadius = [0, 0, 0, 0];
+      if (tmpl.aRadiusY !== undefined) copy.aRadiusY = [0, 0, 0, 0];
+      if (tmpl.radiusY !== undefined) copy.radiusY = [0, 0, 0, 0];
+      if (tmpl.aExtra !== undefined) copy.aExtra = [0, 0, 0, 0];
+      if (tmpl.aBorderColor !== undefined) copy.aBorderColor = [0, 0, 0, 0];
+      const nextRect = [layerX + tapDx, layerY + tapDy, bw, bh];
+      copy.rect = nextRect;
+      if (hasPosSize) copy.aPosSize = nextRect;
+      const nextColor = [layerColorR, layerColorG, layerColorB, tapAlpha];
+      copy.color = nextColor;
+      if (copy.aColor !== undefined) copy.aColor = nextColor;
+      copies[outIdx] = copy;
+      outIdx += 1;
     }
   }
-  copies[copies.length] = spec;
+  copies[outIdx] = spec;
   return copies;
 }
 
@@ -4690,15 +4875,9 @@ function buildHollowStrokeCopy(spec) {
   try {
     const strokeNorm = normalizeTextStrokeSpec(spec);
     if (!strokeNorm) return null;
-    let sc = { ...spec };
-    if (!sc || typeof sc !== 'object') return null;
     const gradMask = ~(INSTANCE_FLAGS.GLYPH_GRADIENT_FILL | INSTANCE_FLAGS.GRADIENT_REPEAT);
-    delete sc.textShadow;
-    delete sc.textShadows;
-    delete sc.textGradient;
-    delete sc.textGradientFrame;
-    delete sc.glyphGradientStopBase;
-    delete sc.glyphGradientStopCount;
+    const rawSc = { ...spec };
+    const sc = copyWithoutKeys(rawSc, HOLLOW_STROKE_SKIP_OUTER);
     if (sc.flags !== undefined) sc.flags = sanitizeInstanceFlags(sc.flags) & gradMask;
     if (Array.isArray(sc.aParams) || ArrayBuffer.isView(sc.aParams)) {
       const p = Array.from(sc.aParams);
@@ -4707,17 +4886,12 @@ function buildHollowStrokeCopy(spec) {
     }
     if (sc.aRadius !== undefined) sc.aRadius = [0, 0, 0, 0];
     if (sc.aRadiusY !== undefined) sc.aRadiusY = [0, 0, 0, 0];
-    delete sc.radiusY;
     if (sc.fields && typeof sc.fields === 'object') {
       let fieldsCopy = null;
-      try { fieldsCopy = { ...sc.fields }; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; fieldsCopy = null; }
+      try {
+        fieldsCopy = copyWithoutKeys({ ...sc.fields }, HOLLOW_STROKE_SKIP_FIELDS);
+      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; fieldsCopy = null; }
       if (fieldsCopy && typeof fieldsCopy === 'object') {
-        delete fieldsCopy.textShadow;
-        delete fieldsCopy.textShadows;
-        delete fieldsCopy.textGradient;
-        delete fieldsCopy.textGradientFrame;
-        delete fieldsCopy.glyphGradientStopBase;
-        delete fieldsCopy.glyphGradientStopCount;
         if (fieldsCopy.flags !== undefined) fieldsCopy.flags = sanitizeInstanceFlags(fieldsCopy.flags) & gradMask;
         if (Array.isArray(fieldsCopy.aParams) || ArrayBuffer.isView(fieldsCopy.aParams)) {
           const p = Array.from(fieldsCopy.aParams);
@@ -4726,17 +4900,11 @@ function buildHollowStrokeCopy(spec) {
         }
         if (fieldsCopy.aRadius !== undefined) fieldsCopy.aRadius = [0, 0, 0, 0];
         if (fieldsCopy.aRadiusY !== undefined) fieldsCopy.aRadiusY = [0, 0, 0, 0];
-        delete fieldsCopy.radiusY;
         sc.fields = fieldsCopy;
       }
     }
     sc.color = [0, 0, 0, 0];
     if (sc.aColor !== undefined) sc.aColor = sc.color;
-    if (sc.fields && typeof sc.fields === 'object' && sc.fields.aColor !== undefined) {
-      const fc = { ...sc.fields };
-      delete fc.aColor;
-      sc.fields = fc;
-    }
     // A caller-supplied raw GLYPH_STROKE bit (flags/aParams on either
     // carrier) must survive into the copy so prepacked-slot specs keep
     // packing as stroke instances; the M660 reconciliation still clears
