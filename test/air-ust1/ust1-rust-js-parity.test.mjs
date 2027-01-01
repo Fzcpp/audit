@@ -65,7 +65,7 @@ import {
   createSideTables,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { createStyleCoreAdapter } from '../../src/air-style/style-core-adapter.mjs';
-import { encodeTree } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+import { encodeTreeV2 } from '../../src/air-style/kernel-tree-encode.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 
@@ -1197,7 +1197,7 @@ test('Rust UST1 encode parity: style-kernel emit and anim output re-encode match
   const root = elNode(1, 'a', [
     elNode(2, 'g', [elNode(3, 'cell'), elNode(4, 'cell')]),
   ]);
-  const treeBytes = encodeTree(root, { viewport: { width: 1000, height: 800 } });
+  const treeBytes = encodeTreeV2(root, { viewport: { width: 1000, height: 800 } });
   const adapter = createStyleCoreAdapter({ core: coreExports });
   const styleOut = adapter.resolve({ rules: rulesToApr1(rules), tree: treeBytes });
   assert.equal(styleOut.status, 0);

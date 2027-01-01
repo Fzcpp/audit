@@ -4,9 +4,9 @@
  * kernel; `createStyleCoreAdapter` accepts the unified core binding/loader
  * shapes (ABI 5, caps 0x7ffffffe) and resolves the live non-canonical UST1 v1
  * side-table payload (M182) plus all four reconstructed string pools,
- * byte-identical to the standalone style kernel wasm on the same rules/tree
- * corpus. `createStyleKernelResolver` with a `core` option resolves the same
- * corpus through the unified core (kernelKind `adapter`, mode `unified-core`).
+ * byte-identical across every binding shape on the same rules/tree corpus.
+ * `createStyleKernelResolver` with a `core` option resolves the same corpus
+ * through the unified core (kernelKind `adapter`, mode `unified-core`).
  */
 
 import test from 'node:test';
@@ -14,24 +14,22 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
-  StyleKernelBridge,
   STYLE_KERNEL_ABI_VERSION,
-  STYLE_KERNEL_REQUIRED_EXPORTS,
+  STYLE_CORE_REQUIRED_EXPORTS,
+  STYLE_CORE_ADAPTER_ERROR,
+  StyleCoreAdapterError,
+  createStyleCoreAdapter,
+} from '../../src/air-style/style-core-adapter.mjs';
+import {
   STYLE_KERNEL_SIDE_TABLE_COUNT,
   STYLE_KERNEL_SST1_STRING_POOL_COUNT,
   STYLE_KERNEL_SST1_STRING_POOLS,
   STYLE_KERNEL_UST1_MAGIC,
   STYLE_KERNEL_UST1_VERSION,
-  createStyleKernelBridge,
   decodeSideTables,
   decodeUst1SideTables,
-  encodeTree,
-} from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
-import {
-  STYLE_CORE_ADAPTER_ERROR,
-  StyleCoreAdapterError,
-  createStyleCoreAdapter,
-} from '../../src/air-style/style-core-adapter.mjs';
+} from '../../src/air-contracts/style-side-tables-kernel-codec.mjs';
+import { encodeTreeV2 } from '../../src/air-style/kernel-tree-encode.mjs';
 import { createStyleKernelResolver } from '../../src/air-style/kernel-resolver.mjs';
 import {
   CORE_ABI_VERSION,
@@ -47,7 +45,6 @@ import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rul
 import { CORPUS_RULES, VIEWPORT, buildCorpus } from '../air-style-kernel/corpus.mjs';
 
 const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
-const STYLE_WASM_URL = CORE_V5_WASM_URL;
 
 function readBytes(url) {
   const buf = readFileSync(url);
@@ -75,7 +72,7 @@ function rulesToApr1(rules) {
 }
 
 const RULES_BYTES = rulesToApr1(CORPUS_RULES);
-const TREE_BYTES = encodeTree(buildCorpus().root, { viewport: VIEWPORT });
+const TREE_BYTES = encodeTreeV2(buildCorpus().root, { viewport: VIEWPORT });
 
 function assertUst1V1Pools(out, baseline, label) {
   assert.equal(STYLE_KERNEL_UST1_MAGIC, 'UST1', label);
@@ -99,7 +96,7 @@ function assertUst1V1Pools(out, baseline, label) {
   assert.equal(header.getUint32(48, true), 72, `${label}: table directory words`);
   const decoded = decodeUst1SideTables(out.sideBytes);
   assert.deepEqual(decoded, decodeSideTables(out.sideBytes), `${label}: magic dispatch agrees`);
-  assert.deepEqual(decoded, decodeUst1SideTables(baseline.sideBytes), `${label}: pools match standalone wasm`);
+  assert.deepEqual(decoded, decodeUst1SideTables(baseline.sideBytes), `${label}: pools match baseline adapter`);
   for (const pool of STYLE_KERNEL_SST1_STRING_POOLS) {
     assert.ok(Array.isArray(decoded[pool]), `${label}: pool ${pool} decoded`);
     assert.ok(decoded[pool].length > 0, `${label}: pool ${pool} non-empty`);
@@ -136,21 +133,23 @@ test('M116/M195/M606 committed dist (ABI 5) exposes the linked style namespace a
   assert.equal(typeof core.exports.air_layout_abi_version, 'function');
   assert.equal(typeof core.exports.air_render_abi_version, 'function');
   assert.equal(CORE_FUNCTION_EXPORT_COUNT, 321);
-  for (const name of STYLE_KERNEL_REQUIRED_EXPORTS) {
+  for (const name of STYLE_CORE_REQUIRED_EXPORTS) {
     if (name === 'memory') continue;
     assert.equal(typeof core.exports[name], 'function', `unified core must export ${name}`);
   }
   assert.equal(core.exports.air_style_abi_version(), STYLE_KERNEL_ABI_VERSION);
 
-  // The bridge accepts the committed ABI 5 unified core binding directly
+  // The adapter accepts the committed ABI 5 unified core binding directly
   // (core ABI 5 is the only profile since the ABI 1-4 artifacts retired) and
   // reports the handoff-capable core contract.
-  const coreBridge = createStyleKernelBridge({ core });
-  assert.equal(coreBridge.coreAbiVersion, 5);
-  assert.equal(coreBridge.capabilities, 0x7ffffffe);
-  assert.equal(coreBridge.handoffAvailable, true);
+  const coreAdapter = createStyleCoreAdapter({ core });
+  assert.equal(coreAdapter.coreAbiVersion, 5);
+  assert.equal(coreAdapter.capabilities, 0x7ffffffe);
+  assert.ok((coreAdapter.capabilities & CORE_CAPABILITY_BITS.ARENA_HANDOFF) !== 0, 'handoff capability bit set');
+  assert.equal(typeof core.exports.air_style_publish_segments, 'function');
+  assert.equal(typeof core.exports.air_style_segment_id, 'function');
 
-  const baseline = createStyleKernelBridge({ wasmBytes: readBytes(STYLE_WASM_URL) }).resolve({
+  const baseline = coreAdapter.resolve({
     rules: RULES_BYTES,
     tree: TREE_BYTES,
     allowNodeErrors: true,
@@ -161,7 +160,7 @@ test('M116/M195/M606 committed dist (ABI 5) exposes the linked style namespace a
     true,
     'M236 corpus resolves cleanly: env() is implemented and unresolvable env() lives in negative/grid-env fixtures',
   );
-  assert.ok(baseline.sideTables.resources.length > 0);
+  assert.ok(decodeSideTables(baseline.sideBytes).resources.length > 0);
 
   const shapes = [
     ['core binding', { core }],
@@ -216,7 +215,7 @@ test('M116/M195/M606 committed dist resolves UST1 v1 through async unified-core 
   const coreBytes = readBytes(CORE_V5_WASM_URL);
   const core = await loadCoreWasmAsync({ wasmBytes: coreBytes });
   assert.equal(core.exports.air_core_abi_version(), 5);
-  const baseline = createStyleKernelBridge({ wasmBytes: readBytes(STYLE_WASM_URL) }).resolve({
+  const baseline = createStyleCoreAdapter({ core }).resolve({
     rules: RULES_BYTES,
     tree: TREE_BYTES,
     allowNodeErrors: true,

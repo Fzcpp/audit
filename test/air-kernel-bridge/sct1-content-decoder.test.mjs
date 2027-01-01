@@ -1,5 +1,5 @@
 /**
- * M264 `SCT1` content-table decoder + bridge content-info accessors.
+ * M264 `SCT1` content-table decoder + content-info accessors.
  *
  * Covers the strict fail-closed wire decoder (`decodeSct1ContentTable`) with
  * synthetic valid/malformed tables (header/pool/rows/UTF-8/nibble codes), the
@@ -26,12 +26,12 @@ import {
   STYLE_KERNEL_SCT1_ROW_BYTES,
   STYLE_KERNEL_SCT1_VERSION,
   StyleKernelError,
-  createStyleKernelBridge,
   decodeSct1ContentTable,
-  encodeTree,
   inspectStyleKernelContentExports,
   readStyleKernelContentTable,
-} from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+} from '../../src/air-contracts/style-side-tables-kernel-codec.mjs';
+import { STYLE_KERNEL_RESOLVER_ERROR, StyleKernelResolverError } from '../../src/air-style/kernel-common.mjs';
+import { createStyleKernelResolver } from '../../src/air-style/kernel-resolver.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import {
   encodePrecompiledRules,
@@ -428,9 +428,6 @@ test('M264 content exports: absent -> available false / undefined; partial or no
   const absent = inspectStyleKernelContentExports(baseExports);
   assert.equal(absent.available, false);
   assert.equal(readStyleKernelContentTable(baseExports, 1), undefined);
-  const defaultBridge = createStyleKernelBridge({ wasmExports: baseExports });
-  assert.equal(defaultBridge.contentInfoAvailable, false);
-  assert.equal(defaultBridge.createSession().contentInfoAvailable, false);
 
   for (const partial of [
     { set: { air_style_content_count: () => 0 } },
@@ -446,7 +443,7 @@ test('M264 content exports: absent -> available false / undefined; partial or no
         && err.details.exportGroup === 'content-info',
     );
     assert.throws(
-      () => createStyleKernelBridge({ wasmExports: wrapper }),
+      () => readStyleKernelContentTable(wrapper, 1),
       (err) => err instanceof StyleKernelError && err.code === STYLE_KERNEL_ERROR.MISSING_EXPORT,
     );
   }
@@ -471,22 +468,18 @@ test('M264 readStyleKernelContentTable: synthetic pointer/length/count/bounds an
   assert.equal(direct.flags, 0);
   assert.deepEqual(Array.from(direct.bytes), Array.from(sct1));
 
-  const bridgeExports = await loadNoContentExports();
-  const bridge = createStyleKernelBridge({ wasmExports: makeContentWrapper(bridgeExports, { bytes: sct1, count: 3 }) });
-  assert.equal(bridge.contentInfoAvailable, true);
-  assert.equal(bridge.createSession().contentInfoAvailable, true);
+  const coreExports = await loadCoreExports();
+  const wrapped = makeContentWrapper(coreExports, { bytes: sct1, count: 3 });
+  assert.equal(inspectStyleKernelContentExports(wrapped).available, true);
+  const wrappedRead = readStyleKernelContentTable(wrapped, 1);
+  assert.deepEqual(wrappedRead.rows, rows);
+  assert.equal(wrappedRead.nodeCount, 3);
+  assert.equal(wrappedRead.bytes.length, sct1.length);
   const root = doc([el('div', { className: 'e0' }), el('div', { className: 'e1' })]);
   const rulesBytes = rulesToApr1([
     { selector: '.e0', declarations: { content: '"ELEM"' } },
     { selector: '.e1', declarations: { content: 'none' } },
   ]);
-  const treeBytes = encodeTree(root, { viewport: VIEWPORT, schemaRev: 1 });
-  // doc + 2 divs = 3 nodes; synthetic SCT1 rows (3) decode through readOutputs().
-  const out = bridge.resolve(rulesBytes, treeBytes, { allowNodeErrors: true });
-  assert.deepEqual(out.contentRows, rows);
-  assert.deepEqual(out.contentTable.rows, rows);
-  assert.equal(out.contentTable.nodeCount, 3);
-  assert.equal(out.contentBytes.length, sct1.length);
 
   // Anomalies on the synthetic export surface fail closed.
   const lenZero = makeContentWrapper(baseExports, { bytes: sct1, count: 3, len: 0 });
@@ -511,31 +504,27 @@ test('M264 readStyleKernelContentTable: synthetic pointer/length/count/bounds an
     (err) => err instanceof StyleKernelError && err.code === STYLE_KERNEL_ERROR.ABI_VIOLATION,
   );
 
-  // Session readOutputs validates the SCT1 row count against air_style_node_count.
+  // Session outputs validate the SCT1 row count against air_style_node_count.
   const twoRowSct1 = encodeSct1({ rows: rows.slice(0, 2) });
-  const mismatchExports = await loadNoContentExports();
-  const sessionCountMismatch = createStyleKernelBridge({
-    wasmExports: makeContentWrapper(mismatchExports, { bytes: twoRowSct1, count: 2 }),
+  const mismatchCore = makeContentWrapper(coreExports, { bytes: twoRowSct1, count: 2 });
+  const mismatchResolver = createStyleKernelResolver({
+    core: mismatchCore,
+    precompiledRules: rulesBytes,
   });
-  assert.equal(sessionCountMismatch.contentInfoAvailable, true);
+  assert.equal(mismatchResolver.hasKernelContent, true);
   assert.throws(
-    () => sessionCountMismatch.resolve(rulesBytes, treeBytes, { allowNodeErrors: true }),
-    hasCode(STYLE_KERNEL_ERROR.ABI_VIOLATION),
+    () => mismatchResolver.resolveTree(root, { viewport: VIEWPORT, allowNodeErrors: true }),
+    (err) => err instanceof StyleKernelResolverError
+      && err.code === STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
   );
 });
 
 // ---------------------------------------------------------------------------
-// 4. Real wasm content-info artifact parity (bridge.resolve)
+// 4. Real wasm content-info artifact parity (unified-core resolver)
 // ---------------------------------------------------------------------------
 
-test('M264 real content-info wasm: bridge.resolve exposes decoded contentRows matching the JS element contentInfo oracle', async () => {
+test('M264 real content-info wasm: unified-core resolver exposes decoded contentRows matching the JS element contentInfo oracle', async () => {
   const coreExports = await loadCoreExports();
-  const bridge = createStyleKernelBridge({
-    exports: styleSurfaceOf(coreExports),
-    memory: coreExports.memory,
-  });
-  assert.equal(bridge.contentInfoAvailable, true);
-
   const rules = [
     { selector: '.e0', declarations: { content: '"ELEM"' } },
     { selector: '.e1', declarations: { content: 'none' } },
@@ -553,8 +542,12 @@ test('M264 real content-info wasm: bridge.resolve exposes decoded contentRows ma
     el('i', { className: 'e4', children: [textNode('t')] }),
     el('b', { className: 'e5' }),
   ]);
-  const treeBytes = encodeTree(root, { viewport: VIEWPORT, schemaRev: 1 });
-  const result = bridge.resolve(rulesBytes, treeBytes);
+  const resolver = createStyleKernelResolver({
+    core: { exports: coreExports, memory: coreExports.memory },
+    precompiledRules: rulesBytes,
+  });
+  assert.equal(resolver.hasKernelContent, true);
+  const result = resolver.resolveTree(root, { viewport: VIEWPORT });
   assert.equal(result.nodeCount, 8, 'doc + 6 elements + 1 text node');
 
   // CSS Content spec literal expectations: one SCT1 row per element (null for
@@ -585,15 +578,16 @@ test('M264 real content-info wasm: bridge.resolve exposes decoded contentRows ma
   assert.equal(result.contentRows[7].kind, 'string');
   assert.equal(result.contentRows[7].text, '\u2022\u2022');
 
-  // A kernel surface without the content-info exports returns undefined, not an error.
-  const noContentExports = await loadNoContentExports();
-  const defaultBridge = createStyleKernelBridge({
-    exports: noContentExports,
-    memory: noContentExports.memory,
+  // A kernel surface without the content-info exports reports unavailable and
+  // returns undefined content rows, not an error.
+  const noContentCore = { ...coreExports };
+  for (const name of STYLE_KERNEL_CONTENT_EXPORTS) delete noContentCore[name];
+  assert.equal(inspectStyleKernelContentExports(noContentCore).available, false);
+  const defaultResolver = createStyleKernelResolver({
+    core: { exports: noContentCore, memory: coreExports.memory },
+    precompiledRules: rulesBytes,
   });
-  assert.equal(defaultBridge.contentInfoAvailable, false);
-  const defaultOut = defaultBridge.resolve(rulesBytes, treeBytes);
+  assert.equal(defaultResolver.hasKernelContent, false);
+  const defaultOut = defaultResolver.resolveTree(root, { viewport: VIEWPORT });
   assert.equal(defaultOut.contentRows, undefined);
-  assert.equal(defaultOut.contentTable, undefined);
-  assert.equal(defaultOut.contentBytes, undefined);
 });
