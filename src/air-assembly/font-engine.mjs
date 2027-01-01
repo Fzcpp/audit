@@ -1382,7 +1382,8 @@ function computeDescriptorMemoEntry(style, defaultFamily, defaultSizePx) {
 // Internal read-only template cache: hot per-glyph advance/kern lookups reuse the frozen
 // descriptor entry (and its already-computed fingerprint key) without cloneDescriptor/spread work.
 function descriptorMemoEntry(style, defaultFamily, defaultSizePx) {
-  if (!isPlainDescriptorIdentityTarget(style)) {
+  if (typeof defaultFamily !== 'string' || typeof defaultSizePx !== 'number'
+    || !isPlainDescriptorIdentityTarget(style)) {
     return computeDescriptorMemoEntry(style, defaultFamily, defaultSizePx);
   }
   const slot = descriptorIdentityCache.get(style);

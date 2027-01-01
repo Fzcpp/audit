@@ -352,6 +352,27 @@ test('M877 default family and default size participate in the identity cache (no
   }
 });
 
+test('M877 mutable non-primitive defaultSizePx / defaultFamily bypass the identity cache (P2-1 regression)', () => {
+  const s = { weight: 400 };
+  const ds = [20];
+  const first = fontDescriptorFromStyle(s, 'Alt', ds);
+  assert.equal(first.sizePx, 20, 'array defaultSizePx coerces to 20 on first call');
+  ds[0] = 44;
+  const second = fontDescriptorFromStyle(s, 'Alt', ds);
+  assert.equal(second.sizePx, 44, 'mutating the same defaultSizePx array in place is never stale');
+
+  const df = ['AltSans'];
+  const f1 = fontDescriptorFromStyle({ fontSize: 20 }, df, 20);
+  assert.deepEqual(f1.family, ['AltSans']);
+  df[0] = 'BoldSans';
+  const f2 = fontDescriptorFromStyle({ fontSize: 20 }, df, 20);
+  assert.deepEqual(f2.family, ['BoldSans'], 'mutating the same defaultFamily array in place is never stale');
+
+  const style = { weight: 400 };
+  assert.equal(fontDescriptorFromStyle(style, 'TestSans', 20).sizePx, 20);
+  assert.equal(fontDescriptorFromStyle(style, 'TestSans', 32).sizePx, 32);
+});
+
 test('M877 public descriptors stay unfrozen copies and mutate-detection covers default weight changes', () => {
   const engine = createEngine();
   const fresh = createEngine({ defaultFontWeight: 700 });
