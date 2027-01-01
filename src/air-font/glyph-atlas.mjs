@@ -561,9 +561,15 @@ function compileFontKeyPlanCached(font) {
     return cached;
   }
   const prefixes = compileFontKeyPlan(font);
+  let signature = '';
+  for (let i = 0; i < prefixes.length; i += 1) {
+    const prefix = prefixes[i];
+    const piece = `${prefix.length}:${prefix}`;
+    signature = i === 0 ? piece : `${signature}|${piece}`;
+  }
   const plan = {
     prefixes,
-    signature: prefixes.map((prefix) => `${prefix.length}:${prefix}`).join('|'),
+    signature,
     rawFamily,
     rawFontFamily,
     rawWeight,
@@ -1581,24 +1587,25 @@ export function createGlyphAtlas(options = {}) {
 
   function lookupRecord(key) {
     if (key === undefined || key === null) return null;
+    const keyType = typeof key;
     const direct = glyphs.get(key);
-    if (direct) return direct;
-    const memoizable = typeof key === 'string' || typeof key === 'number';
+    if (direct !== undefined) return direct;
+    const memoizable = keyType === 'string' || keyType === 'number';
     if (memoizable) {
       const cached = fallbackKeyMemo.get(key);
       if (cached !== undefined) {
         if (cached === LOOKUP_MEMO_MISS) return null;
         const live = glyphs.get(cached);
-        if (live) return live;
+        if (live !== undefined) return live;
         fallbackKeyMemo.delete(key);
       }
     }
     let canonicalKey = null;
-    if (typeof key === 'string' && aliases.has(key)) {
+    if (keyType === 'string' && aliases.has(key)) {
       const target = aliases.get(key);
       if (target !== undefined && glyphs.has(target)) canonicalKey = target;
     }
-    if (canonicalKey === null) {
+    if (canonicalKey === null && (keyType === 'number' || keyType === 'string')) {
       const cp = lookupCodePoint(key);
       if (cp !== null) {
         const indexedKeys = cpIndex.get(cp);
@@ -2008,6 +2015,13 @@ export function createGlyphAtlas(options = {}) {
     _pagesRef: pages,
   };
   function fastGetRecord(key) {
+    if (typeof key === 'string' || typeof key === 'number') {
+      const direct = glyphs.get(key);
+      if (direct !== undefined) {
+        direct.lastUsed = ++clock;
+        return direct;
+      }
+    }
     const rec = lookupRecord(key);
     if (!rec) return null;
     rec.lastUsed = ++clock;
@@ -2411,9 +2425,9 @@ function makeAtlasLookup(atlas, fastApi) {
       lookup = {
         fast: true,
         atlas,
-        getRecord: (key) => fastApi.getRecord(key),
-        touch: (rec) => fastApi.touch(rec),
-        version: () => fastApi.version(),
+        getRecord: fastApi.getRecord.bind(fastApi),
+        touch: typeof fastApi.touch === 'function' ? fastApi.touch.bind(fastApi) : () => {},
+        version: typeof fastApi.version === 'function' ? fastApi.version.bind(fastApi) : () => 0,
         resolveCodePoint: typeof fastApi.resolveCodePoint === 'function' ? fastApi.resolveCodePoint : null,
       };
       FAST_LOOKUP_CACHE.set(fastApi, lookup);
