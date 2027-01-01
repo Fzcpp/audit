@@ -220,7 +220,17 @@ fn write_layout_fields(words: &mut [u32; 128], entry: &ComputedEntry) -> Result<
         }
     }
     let jc = legacy_enum_name(LEGACY_JUSTIFY, rec.read_u32(L_JUSTIFY), "justify-content")?;
-    words[W_JUSTIFY_CONTENT] = enum_keyword(V2_ALIGNMENT, jc)?;
+    // CSS grid containers default `justify-content` to `normal` (auto-track
+    // stretch); explicit declarations keep the legacy cascade mapping and flex
+    // containers keep the flex-start default.
+    let jc_keyword = if matches!(display_name, "grid" | "inline-grid")
+        && !entry.effective.contains_key("justify-content")
+    {
+        "normal"
+    } else {
+        jc
+    };
+    words[W_JUSTIFY_CONTENT] = enum_keyword(V2_ALIGNMENT, jc_keyword)?;
     // gridStyle alignment words (baseline keywords ride V2_ALIGNMENT codes
     // 23/24; any keyword outside the table still fails closed with error 1).
     if let Some(gs) = &entry.grid_style {
@@ -2125,7 +2135,9 @@ fn grid_tracks_row(
     };
     let columns = &gs.template_columns;
     let rows = &gs.template_rows;
-    let mut row = if !columns.is_empty() && !rows.is_empty() {
+    // Template tracks intern their line names first so the gridLineNames pool
+    // keeps the pre-M459 insertion order; placement payload lines follow.
+    let template_row = if !columns.is_empty() && !rows.is_empty() {
         let mut column_tracks = Vec::with_capacity(columns.len());
         for t in columns {
             column_tracks.push(grid_track_node_from(t, entry, viewport_w, viewport_h, side_tables)?);
@@ -2162,7 +2174,7 @@ fn grid_tracks_row(
             ..GridTracksRow::default()
         }
     } else {
-        return Ok(None);
+        GridTracksRow::default()
     };
     let auto_flow = grid_auto_flow_bits(&gs.auto_flow)?;
     let column_start = grid_line_from_style(&gs.column_start, side_tables)?;
@@ -2180,6 +2192,19 @@ fn grid_tracks_row(
         || row_end.is_some()
         || auto_columns.is_some()
         || auto_rows.is_some();
+    let mut row = if template_row.axis != 0 {
+        template_row
+    } else if has_payload {
+        // Placement/auto-flow-only rows: UST1 tracks must stay non-empty, so
+        // carry one implicit auto track alongside the extension payload.
+        GridTracksRow {
+            axis: GRID_AXIS_COLUMNS,
+            tracks: vec![GridTrackNode::simple(GRID_TRACK_AUTO)],
+            ..GridTracksRow::default()
+        }
+    } else {
+        return Ok(None);
+    };
     if has_payload {
         row.grid_flags = GRID_FLAG_EXPLICIT;
         row.auto_flow = auto_flow;

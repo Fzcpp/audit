@@ -368,13 +368,15 @@ test('P2-1 placement-only and invalid grid-column: 0 follow UST1 non-empty gridT
     assert.equal(harness.getGridStyle(only), null, 'invalid grid-column: 0 yields no grid side record');
     assert.equal(onlyRow[SIDE_TABLE_REF_WORD.gridTracks] >>> 0, 0, 'invalid placement references no gridTracks row');
 
-    // Valid placement without template tracks also emits no gridTracks row:
-    // UST1 tracks stay non-empty, so there is no track-less row to hang
-    // placement on.
+    // Valid placement without template tracks emits a 1-auto-track gridTracks
+    // row so the placement payload survives the UST1 non-empty track contract.
     const placedRow = harness.getStyleRecordV2(placed);
     assert.ok(placedRow instanceof Uint32Array, 'v2 row exists for the valid placement-only child');
-    assert.equal(harness.getGridStyle(placed), null, 'placement without template tracks yields no grid side record');
-    assert.equal(placedRow[SIDE_TABLE_REF_WORD.gridTracks] >>> 0, 0, 'valid placement without tracks references no gridTracks row');
+    const placedStyle = harness.getGridStyle(placed);
+    assert.ok(placedStyle !== null, 'placement-only child keeps a grid side record');
+    assert.equal(placedStyle.columnStart, '2', 'columnStart carries the declared grid line');
+    assert.equal(placedStyle.columnEnd, 'auto', 'columnEnd stays auto');
+    assert.ok(placedRow[SIDE_TABLE_REF_WORD.gridTracks] >>> 0 !== 0, 'valid placement references a gridTracks row');
 
     // Positive control: an explicit template track list makes the placement
     // observable through getGridStyle.
@@ -384,9 +386,9 @@ test('P2-1 placement-only and invalid grid-column: 0 follow UST1 non-empty gridT
     assert.equal(fullStyle.columnStart, '2', 'placement columnStart survives alongside template tracks');
     assert.equal(fullStyle.columnEnd, 'auto', 'placement columnEnd stays auto');
 
-    // Only the templated grid contributes a gridTracks row; the two
-    // placement-only children add none.
-    assert.equal(tables.gridTracks.length, 1, 'UST1 gridTracks holds only the templated grid row');
+    // The templated grid and the placement-only child each contribute a
+    // gridTracks row; the invalid grid-column: 0 child adds none.
+    assert.equal(tables.gridTracks.length, 2, 'UST1 gridTracks holds the templated and placement-only rows');
   } finally {
     harness.dispose();
   }

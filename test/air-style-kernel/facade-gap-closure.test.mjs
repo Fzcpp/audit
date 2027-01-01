@@ -1228,14 +1228,20 @@ test('M272 structured getter data is reconstructable from existing outputs (shad
         rowEnd: 'auto',
       });
     }
-    // Documented residual: a track-less grid declaration (grid-auto-flow with
-    // no template tracks) cannot emit a gridTracks row (schema requires >= 1
-    // track), so the structured gridStyle record stays null.
+    // A grid-auto-flow declaration without template tracks is placement/auto-flow
+    // payload: the kernel emits a 1-auto-track gridTracks row so the structured
+    // gridStyle record stays non-null and reconstructs from the row.
     {
       const { node } = byClass.get('g-trackless');
-      assert.equal(h.getGridStyle(node), null, 'kernel gridStyle is null without template tracks');
-      assert.equal(rowOf('g-trackless')[SIDE_TABLE_REF_WORD.gridTracks] >>> 0, 0, 'kernel emits no gridTracks row without template tracks');
-      assert.equal(reconstructGridStyle(run, rowOf('g-trackless')), null);
+      const ref = rowOf('g-trackless')[SIDE_TABLE_REF_WORD.gridTracks] >>> 0;
+      assert.notEqual(ref, 0, 'kernel emits a gridTracks row for grid-auto-flow payload');
+      const trackless = h.getGridStyle(node);
+      assert.ok(trackless !== null, 'kernel gridStyle is non-null with a payload row');
+      assert.equal(trackless.autoFlow, 'column', 'autoFlow reconstructs from the autoFlow bits');
+      assert.deepEqual(trackless.templateColumns, [{ type: 'auto' }], 'implicit auto track fills the track list');
+      const reconstructed = reconstructGridStyle(run, rowOf('g-trackless'));
+      assert.ok(reconstructed !== null, 'reconstructGridStyle decodes the payload row');
+      assert.equal(reconstructed.autoFlow, 'column', 'reconstructed autoFlow matches the kernel record');
     }
 
     // computedBox representable subset reconstructs from record words + rows.

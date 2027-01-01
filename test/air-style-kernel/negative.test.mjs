@@ -78,7 +78,11 @@ test('M236 supported features resolve and unresolvable env() reports NODE_ERR_UN
   assert.equal(run.errors[byClass.get('calc-env')], 0, 'known safe-area env resolves');
   assert.equal(run.records[byClass.get('calc-env')][7], 1, 'env(safe-area-inset-top) width px');
   assert.equal(run.records[byClass.get('calc-env')][8], 0, 'default 0 insets -> 0px');
-  assert.equal(run.sideTables.gridTracks.length, 1, 'gridTracks row interned for 1fr 1fr');
+  assert.equal(
+    run.sideTables.gridTracks.length,
+    2,
+    'gridTracks rows interned for the template grid and the grid-auto-rows payload node',
+  );
   // Unknown env name without a fallback fails closed with the typed row error.
   const nofbIdx = byClass.get('envnofb');
   assert.equal(run.errors[nofbIdx], 2, 'unresolvable env() reports NODE_ERR_UNSUPPORTED');
@@ -119,6 +123,7 @@ test('M236 grid track families resolve with error 0; invalid grid values follow 
     ['grid-rows-fr', { 'grid-template-rows': '1fr' }],
     ['grid-bad', { display: 'grid', 'grid-template-columns': 'subgrid 1fr', 'grid-auto-flow': 'bogus' }],
     ['grid-bad-line', { display: 'grid', 'grid-template-columns': '1fr', 'grid-column-start': '0' }],
+    ['grid-initial', { display: 'grid' }],
     ['ok', { color: '#00ff00', display: 'block' }],
   ];
   const rules = cases.map(([cls, declarations], i) => ({
@@ -142,13 +147,22 @@ test('M236 grid track families resolve with error 0; invalid grid values follow 
     assert.ok(run.records[idx].some((w) => w !== 0), `${cls} record must not be zeroed`);
   }
   // gridTracks side rows: 1fr 1fr (columns), 1fr 2fr (rows), 1fr (rows),
-  // 1fr (columns, from grid-bad-line); auto-only and invalid track lists
-  // emit no row (JS fallback semantics).
-  assert.equal(run.sideTables.gridTracks.length, 4);
+  // 1fr (columns, from grid-bad-line), plus the two placement/auto-track
+  // payload rows for grid-auto-rows and grid-auto-cols (one implicit auto
+  // track each). Invalid templates and CSS-initial grids emit no row.
+  assert.equal(run.sideTables.gridTracks.length, 6);
   const axes = run.sideTables.gridTracks.map((row) => row.axis).sort();
-  assert.deepEqual(axes, [1, 1, 2, 2]);
+  assert.deepEqual(axes, [1, 1, 1, 1, 2, 2]);
   assert.equal(run.records[byClass.get('grid-bad')][115], 0, 'invalid grid template emits no row');
-  assert.equal(run.records[byClass.get('grid-auto-rows')][115], 0, 'auto tracks without template emit no row');
+  assert.equal(run.records[byClass.get('grid-initial')][115], 0, 'CSS-initial grid without payload emits no row');
+  assert.ok(
+    run.records[byClass.get('grid-auto-rows')][115] > 0,
+    'non-default autoRows payload emits a 1-auto-track row',
+  );
+  assert.ok(
+    run.records[byClass.get('grid-auto-cols')][115] > 0,
+    'non-default autoColumns payload emits a 1-auto-track row',
+  );
 });
 
 test('M236 env() resolves safe-area/fallback values across properties; unknown env without fallback fails closed (error 2)', async () => {
