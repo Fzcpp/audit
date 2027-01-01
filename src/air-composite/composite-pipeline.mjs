@@ -1406,6 +1406,10 @@ export function createCompositePipeline(options = {}) {
       if (rawCtx.segmentIndex !== undefined) snapshotCtx.segmentIndex = rawCtx.segmentIndex;
       if (rawCtx.backdropHover !== undefined) snapshotCtx.backdropHover = rawCtx.backdropHover;
       if (rawCtx.phase !== undefined) snapshotCtx.phase = rawCtx.phase;
+      // M866 opt-in: pure-backdrop pre-draw segments (no element-filter consumers)
+      // narrow the snapshot capture to the segment items' blur windows; the
+      // present below consumes exactly these segment items on the same frame.
+      if (rawCtx.phase === 'pre-draw-snapshot' && backdropSegItems.length > 0 && filterList.length === 0) snapshotCtx.narrowSnapshot = true;
       const snapshotForward = { throwOnError: true };
       for (let i = 0; i < SNAPSHOT_FORWARD_KEYS.length; i += 1) {
         const key = SNAPSHOT_FORWARD_KEYS[i];
