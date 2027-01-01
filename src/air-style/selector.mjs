@@ -905,6 +905,17 @@ function lowerCached(value) {
   return lower;
 }
 
+// `String.prototype.toLowerCase()` is the identity for strings without ASCII
+// upper-case or non-ASCII code units; skip the cache lookup/set for those.
+function lowerFast(value) {
+  const s = typeof value === 'string' ? value : String(value);
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c > 127 || (c >= 65 && c <= 90)) return lowerCached(s);
+  }
+  return s;
+}
+
 function upperCached(value) {
   let upper = upperCache.get(value);
   if (upper === undefined) {
@@ -1038,7 +1049,7 @@ function lookupAttributeRaw(node, lowerName) {
 export function getAttribute(node, name) {
   if (!node || (typeof node !== 'object' && typeof node !== 'function')) return null;
   try {
-    const lower = lowerCached(typeof name === 'string' ? name : String(name));
+    const lower = lowerFast(name);
     const raw = lookupAttributeRaw(node, lower);
     if (raw !== null) return raw;
     if (lower === 'class') {
@@ -1081,31 +1092,39 @@ function enumerableClassListString(node) {
   try {
     const list = node ? node.classList : undefined;
     if (!list || (typeof list !== 'object' && typeof list !== 'function')) return '';
-    const names = [];
+    let out = null;
     if (typeof list.forEach === 'function') {
-      list.forEach((c) => names.push(String(c)));
+      list.forEach((c) => {
+        const s = String(c);
+        out = out === null ? s : `${out} ${s}`;
+      });
     } else if (typeof list.values === 'function') {
       const it = list.values();
       if (it && typeof it.next === 'function') {
         let step = it.next();
         let guard = 0;
         while (!step.done && guard < 100000) {
-          names.push(String(step.value));
+          const s = String(step.value);
+          out = out === null ? s : `${out} ${s}`;
           guard += 1;
           step = it.next();
         }
       }
     } else if (typeof list[Symbol.iterator] === 'function') {
-      for (const c of list) names.push(String(c));
+      for (const c of list) {
+        const s = String(c);
+        out = out === null ? s : `${out} ${s}`;
+      }
     } else if (isArrayLike(list)) {
       const len = Math.min(list.length, 100000);
       for (let i = 0; i < len; i++) {
         const v = typeof list.item === 'function' ? list.item(i) : list[i];
         if (v === null || v === undefined) continue;
-        names.push(String(v));
+        const s = String(v);
+        out = out === null ? s : `${out} ${s}`;
       }
     }
-    return names.length > 0 ? names.join(' ') : '';
+    return out === null ? '' : out;
   } catch {
     return '';
   }
@@ -1261,7 +1280,7 @@ export function resolvePseudoStates(pseudoStates, node) {
 // normalized state array; `name` must already be lower-case.
 function stateValueIncludes(v, name) {
   if (v === undefined || v === null || v === false) return false;
-  if (typeof v === 'string') return v.toLowerCase() === name;
+  if (typeof v === 'string') return v === name || v.toLowerCase() === name;
   if (v instanceof Set) {
     if (v.has(name)) return true;
     for (const s of v) if ((typeof s === 'string' ? s : String(s)).toLowerCase() === name) return true;
@@ -1275,9 +1294,9 @@ function stateValueIncludes(v, name) {
     return false;
   }
   if (typeof v === 'object') {
-    const keys = Object.keys(v);
-    for (let i = 0; i < keys.length; i++) {
-      if (v[keys[i]] && keys[i].toLowerCase() === name) return true;
+    for (const k in v) {
+      if (!hasOwnPropFn.call(v, k)) continue;
+      if (v[k] && (k === name || k.toLowerCase() === name)) return true;
     }
     return false;
   }
@@ -1299,17 +1318,18 @@ function resolvePseudoStatesIncludes(pseudoStates, node, name) {
     return stateValueIncludes(v, name);
   }
   if (typeof pseudoStates === 'object') {
-    const keys = Object.keys(pseudoStates);
     let booleanOnly = true;
-    for (let i = 0; i < keys.length; i++) {
-      if (typeof pseudoStates[keys[i]] !== 'boolean') {
+    for (const k in pseudoStates) {
+      if (!hasOwnPropFn.call(pseudoStates, k)) continue;
+      if (typeof pseudoStates[k] !== 'boolean') {
         booleanOnly = false;
         break;
       }
     }
     if (booleanOnly) {
-      for (let i = 0; i < keys.length; i++) {
-        if (pseudoStates[keys[i]] && keys[i].toLowerCase() === name) return true;
+      for (const k in pseudoStates) {
+        if (!hasOwnPropFn.call(pseudoStates, k)) continue;
+        if (pseudoStates[k] && (k === name || k.toLowerCase() === name)) return true;
       }
       return false;
     }
@@ -1520,8 +1540,9 @@ function matchHasRelative(relative, scope, pseudoStates, depth = 0) {
     seen.add(scope);
     while (sib && !seen.has(sib) && candidates.length < 100000) {
       seen.add(sib);
-      if (anchor === '+') candidates.push(sib, ...descendantsOf(sib));
-      else candidates.push(sib, ...descendantsOf(sib));
+      candidates.push(sib);
+      const desc = descendantsOf(sib);
+      for (let i = 0; i < desc.length; i++) candidates.push(desc[i]);
       if (anchor === '+') break;
       sib = nextElementSibling(sib);
     }
@@ -1911,13 +1932,14 @@ function matchComplex(complex, node, pseudoStates, depth = 0) {
   return matchComplexFrom(complex, parts.length - 1, node, pseudoStates, depth + 1);
 }
 
-function toComplexList(ast) {
+// Zero-allocation view over the complex selectors an AST holds: a list's
+// `selectors` array is used as-is, while a lone complex or compound AST is
+// returned directly instead of being wrapped in a fresh one-entry array.
+function complexEntries(ast) {
   if (!ast || typeof ast !== 'object') return null;
   if (ast.kind === 'list') return Array.isArray(ast.selectors) ? ast.selectors : null;
-  if (ast.kind === 'complex') return [ast];
-  if (ast.kind === 'compound' && Array.isArray(ast.simples)) {
-    return [{ kind: 'complex', parts: [ast], combinators: [], specificity: ast.specificity }];
-  }
+  if (ast.kind === 'complex') return ast;
+  if (ast.kind === 'compound' && Array.isArray(ast.simples)) return ast;
   return null;
 }
 
@@ -1936,13 +1958,42 @@ function complexMatchSpec(complex) {
 // matched results still receive a fresh triple).
 const EMPTY_SPEC = Object.freeze([0, 0, 0]);
 
-function compareSpecValues(a, b) {
-  for (let i = 0; i < 3; i++) {
-    const x = a[i] || 0;
-    const y = b[i] || 0;
-    if (x !== y) return x < y ? -1 : 1;
+// Highest specificity among the entries of a complex list that match `vnode`.
+// Tracks the three components in locals so only the winning match allocates a
+// result triple (or none when nothing matches).
+function scanComplexList(entries, vnode, pseudoStates, wantedPseudoElement, matchPseudoElement) {
+  let hasBest = false;
+  let b0 = 0;
+  let b1 = 0;
+  let b2 = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const complex = entries[i];
+    if (!complex || typeof complex !== 'object') continue;
+    if (matchPseudoElement) {
+      if (complex.pseudoElement !== wantedPseudoElement) continue;
+      if (!matchComplex(complex, vnode, pseudoStates, 0)) continue;
+    } else {
+      if (complex.pseudoElement) continue;
+      if (!matchComplex(complex, vnode, pseudoStates)) continue;
+    }
+    const s = Array.isArray(complex.specificity) ? complex.specificity : null;
+    const a0 = s ? specComponent(s[0]) : 0;
+    const a1 = s ? specComponent(s[1]) : 0;
+    const a2 = s ? specComponent(s[2]) : 0;
+    if (!hasBest) {
+      hasBest = true;
+      b0 = a0;
+      b1 = a1;
+      b2 = a2;
+      continue;
+    }
+    if (a0 !== b0 ? a0 > b0 : (a1 !== b1 ? a1 > b1 : a2 > b2)) {
+      b0 = a0;
+      b1 = a1;
+      b2 = a2;
+    }
   }
-  return 0;
+  return hasBest ? [b0, b1, b2] : null;
 }
 
 /**
@@ -1959,20 +2010,19 @@ function compareSpecValues(a, b) {
  */
 export function matchSelector(ast, vnode, pseudoStates = null) {
   try {
-    const complexes = toComplexList(resolveAstForMatch(ast));
-    if (!complexes) return { matched: false, specificity: EMPTY_SPEC };
-    let best = null;
-    for (let i = 0; i < complexes.length; i++) {
-      const complex = complexes[i];
-      if (!complex || typeof complex !== 'object' || complex.pseudoElement) continue;
-      if (!matchComplex(complex, vnode, pseudoStates)) continue;
-      if (best === null) {
-        best = complexMatchSpec(complex);
-      } else {
-        const spec = complexMatchSpec(complex);
-        if (compareSpecValues(spec, best) > 0) best = spec;
+    const entries = complexEntries(resolveAstForMatch(ast));
+    if (entries === null) return { matched: false, specificity: EMPTY_SPEC };
+    if (!Array.isArray(entries)) {
+      if (entries.kind === 'compound') {
+        if (!matchCompound(entries, vnode, pseudoStates, 2)) return { matched: false, specificity: EMPTY_SPEC };
+        return { matched: true, specificity: complexMatchSpec(entries) };
       }
+      if (entries.pseudoElement || !matchComplex(entries, vnode, pseudoStates)) {
+        return { matched: false, specificity: EMPTY_SPEC };
+      }
+      return { matched: true, specificity: complexMatchSpec(entries) };
     }
+    const best = scanComplexList(entries, vnode, pseudoStates, null, false);
     return best === null ? { matched: false, specificity: EMPTY_SPEC } : { matched: true, specificity: best };
   } catch {
     return { matched: false, specificity: EMPTY_SPEC };
@@ -1995,20 +2045,16 @@ export function matchPseudoElementSelector(ast, vnode, pseudoElement, pseudoStat
   try {
     const wanted = normalizePseudoElement(pseudoElement);
     if (wanted === null) return { matched: false, specificity: EMPTY_SPEC };
-    const complexes = toComplexList(resolveAstForMatch(ast));
-    if (!complexes) return { matched: false, specificity: EMPTY_SPEC };
-    let best = null;
-    for (let i = 0; i < complexes.length; i++) {
-      const complex = complexes[i];
-      if (!complex || typeof complex !== 'object' || complex.pseudoElement !== wanted) continue;
-      if (!matchComplex(complex, vnode, pseudoStates, 0)) continue;
-      if (best === null) {
-        best = complexMatchSpec(complex);
-      } else {
-        const spec = complexMatchSpec(complex);
-        if (compareSpecValues(spec, best) > 0) best = spec;
+    const entries = complexEntries(resolveAstForMatch(ast));
+    if (entries === null) return { matched: false, specificity: EMPTY_SPEC };
+    if (!Array.isArray(entries)) {
+      if (entries.kind === 'compound') return { matched: false, specificity: EMPTY_SPEC };
+      if (entries.pseudoElement !== wanted || !matchComplex(entries, vnode, pseudoStates, 0)) {
+        return { matched: false, specificity: EMPTY_SPEC };
       }
+      return { matched: true, specificity: complexMatchSpec(entries) };
     }
+    const best = scanComplexList(entries, vnode, pseudoStates, wanted, true);
     return best === null ? { matched: false, specificity: EMPTY_SPEC } : { matched: true, specificity: best };
   } catch {
     return { matched: false, specificity: EMPTY_SPEC };
@@ -2038,10 +2084,15 @@ export function matchSelectorAst(ast, vnode, pseudoStates = null) {
  */
 export function matchSelectorBoolean(ast, vnode, pseudoStates = null) {
   try {
-    const complexes = toComplexList(resolveAstForMatch(ast));
-    if (!complexes) return false;
-    for (let i = 0; i < complexes.length; i++) {
-      const complex = complexes[i];
+    const entries = complexEntries(resolveAstForMatch(ast));
+    if (entries === null) return false;
+    if (!Array.isArray(entries)) {
+      if (entries.kind === 'compound') return matchCompound(entries, vnode, pseudoStates, 2);
+      if (entries.pseudoElement) return false;
+      return matchComplex(entries, vnode, pseudoStates);
+    }
+    for (let i = 0; i < entries.length; i++) {
+      const complex = entries[i];
       if (!complex || typeof complex !== 'object' || complex.pseudoElement) continue;
       if (matchComplex(complex, vnode, pseudoStates)) return true;
     }
