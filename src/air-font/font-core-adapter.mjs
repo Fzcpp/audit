@@ -2,7 +2,7 @@
  * Canonical pure JS adapter for the unified persistent core font-shaper
  * namespace (`fs_*`, 15 exports). All fs_* binding validation, input staging,
  * output reading and typed native-result checks live in this module; the
- * sibling adapters (`font-shaper-authority.mjs`, `font-shaper.mjs`) delegate
+ * sibling adapter (`font-shaper.mjs`) and the unified font engine delegate
  * their validation/staging to the shared internals exported at the bottom of
  * this file so there is a single implementation of those rules.
  *
@@ -1904,7 +1904,7 @@ export function resolveFontCoreAdapter(options) {
 }
 
 // ---------------------------------------------------------------------------
-// Authority profile binding helpers (delegated from font-shaper-authority.mjs)
+// Authority profile binding helpers (shared with the unified font engine)
 // ---------------------------------------------------------------------------
 
 const AUTHORITY_STANDALONE_KEYS = Object.freeze([
@@ -2086,7 +2086,7 @@ function buildAuthorityBindingSpec(classified, fail, requiredFunctions) {
 }
 
 // ---------------------------------------------------------------------------
-// Authority fs_* access (delegated from font-shaper-authority.mjs)
+// Authority fs_* access (shared with the unified font engine)
 // ---------------------------------------------------------------------------
 
 function createAuthorityFsAccess({ fns, exportsObj, memory, fail }) {
@@ -2212,8 +2212,8 @@ function readRawFloat32(memory, pointer, count) {
 }
 
 /**
- * Internal shared fs_* kernel used by the sibling adapters
- * (`font-shaper-authority.mjs`, `font-shaper.mjs`). Not part of the air-font
+ * Internal shared fs_* kernel used by the sibling adapter
+ * (`font-shaper.mjs`) and the unified font engine. Not part of the air-font
  * public index surface: only the canonical adapter exports below are re-exported.
  */
 export const FONT_ADAPTER_INTERNALS = Object.freeze({
