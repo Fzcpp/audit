@@ -2931,8 +2931,9 @@ function validateFontVariantNumericInner(value, label, errors) {
 
 // M858: table style keywords + border-spacing lengths, and background
 // size/position token lists. The real producer today is the air-vnode
-// CSSStyleDeclaration longhand store (style-grammar.mjs: borderSpacing is
-// 1-2 non-negative length tokens without '%' or 'auto'; tableLayout /
+// CSSStyleDeclaration longhand store (style.mjs via inline-core-adapter.mjs,
+// Rust longhand grammar in inline_grammar.rs: borderSpacing is 1-2
+// non-negative length tokens without '%' or 'auto'; tableLayout /
 // borderCollapse / captionSide / emptyCells are single lowercase keywords;
 // backgroundSize is per-layer 1-2 tokens with cover/contain alone on a
 // layer; backgroundPosition / backgroundPositionX/Y are per-layer 1-4
@@ -3294,7 +3295,8 @@ export function validateShadowLayersRecord(layers, options) {
  * Validate a table style side record (M858): `{ tableLayout, borderCollapse,
  * borderSpacing, captionSide, emptyCells }` — lowercase keyword enums plus a
  * border-spacing of one or two non-negative length tokens (no percentage, no
- * auto, mirroring air-vnode style-grammar). Every field is optional;
+ * auto, mirroring the air-vnode inline longhand grammar via
+ * inline-core-adapter.mjs). Every field is optional;
  * null/undefined means undeclared and passes. Strict mode closes the shape
  * against TABLE_STYLE_FIELDS. Never throws.
  *

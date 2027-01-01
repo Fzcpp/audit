@@ -104,7 +104,7 @@
  *   `deleteCell` 见 installTableRowSurface。表布局五属性
  *   table-layout/border-collapse/border-spacing/caption-side/empty-cells
  *   无同名元素 IDL（规范口径）：只经元素 `style` 长手面读写，其校验在
- *   style-grammar.mjs（M856 核对：5 个长手均已登记 grammar 且
+ *   inline-core-adapter.mjs（Rust inline_grammar.rs；M856 核对：5 个长手均已登记 grammar 且
  *   kebab<->camel 互转正确，captionSide 关键字集补齐至 CSS Tables 3 与
  *   field-mapper 同口径，见 test/air-vnode/m856-table.test.mjs 钉）。
  * - `<script>` 反射（M768）：src/type 字符串属性反射（缺失 ''），async/defer/
