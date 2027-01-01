@@ -473,7 +473,9 @@ test('旧 overlay 运行时与 overrides 已从构建链清除', () => {
   assert.equal(adapterSrc.includes('window.__auditAdapter'), true, 'air-adapter 应发布 __auditAdapter');
   assert.equal(adapterSrc.includes('auditAdapterState'), true, 'air-adapter 应设置 dataset 状态');
   assert.equal(adapterSrc.includes('resolveAdapterPrebakeBootOptions'), true, 'air-adapter 应解析 scene.prebake 并以预烘焙默认为 boot 输入');
-  assert.equal(adapterSrc.includes('allowCssTextCompile'), true, 'air-adapter 应支持显式 allowCssTextCompile 回退');
+  assert.equal(adapterSrc.includes('bootOptions.allowCssTextCompile'), false, 'air-adapter 不得再向 boot 转发 allowCssTextCompile');
+  assert.equal(adapterSrc.includes('prebakeBoot.allowCssTextCompile'), false, 'air-adapter 不得再解析 prebakeBoot.allowCssTextCompile');
+  assert.equal(adapterSrc.includes('ADAPTER_LEGACY_CSS_COMPILE_RETIRED'), true, 'air-adapter 应对退役 allowCssTextCompile 直接 fail-closed');
   assert.equal(adapterSrc.includes('bootOptions.prebake'), true, 'air-adapter 应转发 prebake 描述符');
   assert.equal(adapterSrc.includes('CORE_WASM_REL_PATH'), true, 'air-adapter 默认读取统一核心 audit_core.wasm 路径');
   assert.equal(adapterSrc.includes('loadCoreWasmAsync'), true, 'air-adapter 应经 core-loader 校验统一核心');

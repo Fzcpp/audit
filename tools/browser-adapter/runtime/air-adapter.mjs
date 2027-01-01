@@ -24,9 +24,9 @@
  *     `measureText` 度量提供器；
  *   - 预烘焙终态：scene.prebake 存在时向 boot 传 `prebake` 描述符（rules.apr1 +
  *     keyframes.json 相对宿主页解析的绝对 URL），boot 始终 fail-closed 加载预烘焙
- *     产物并跳过 CSS 文本收集/编译；`allowCssTextCompile` 仅为兼容旧 scene 字段的
- *     解析/转发保留，boot 对任何非空取值 fail-closed（`AIR_WEB_BOOT_INVALID_OPTIONS`）；
- *     缺 scene.prebake 的产物在 boot 阶段同样 fail-closed；
+ *     产物并跳过 CSS 文本收集/编译；`allowCssTextCompile` 已退役，adapter 对显式传入
+ *     该旧字段的 opts/scene 配置直接 fail-closed（`ADAPTER_LEGACY_CSS_COMPILE_RETIRED`），
+ *     不再向 boot 转发；缺 scene.prebake 的产物在 boot 阶段同样 fail-closed；
  *   - 实时 rAF 循环驱动，响应窗口 resize，dpr 钳制在 [1, 2]；
  *   - 对外契约：`window.__auditAdapter = { schema: 'audit-air1-adapter/1', kind: 'air1-webgl2',
  *     ready: false, renderedText: [], error: null }`；首帧成功呈现后 `ready=true` 且
@@ -78,17 +78,24 @@ export function createAdapterState() {
 }
 
 /**
- * 解析 scene.prebake 为 boot 选项：rules/keyframes 相对宿主页 URL 解析为绝对 URL；
- * `allowCssTextCompile` 仅解析并原样返回（boot 对任何非空取值 fail-closed，运行时
- * CSS 文本编译已移除）。无 scene.prebake 时返回 prebake=null。
+ * 解析 scene.prebake 为 boot 选项：rules/keyframes 相对宿主页 URL 解析为绝对 URL。
+ * 返回对象不含 `allowCssTextCompile` 键：该字段已退役，显式传入 opts/scene 的旧配置
+ * 直接 fail-closed（`ADAPTER_LEGACY_CSS_COMPILE_RETIRED`）。无 scene.prebake 时返回 prebake=null。
  */
 export function resolveAdapterPrebakeBootOptions(config = {}, options = {}, pageHref = null) {
   const cfg = config && typeof config === 'object' ? config : {};
   const opts = options && typeof options === 'object' ? options : {};
-  const allowCssTextCompile = opts.allowCssTextCompile === true || cfg.allowCssTextCompile === true;
+  if (
+    opts.allowCssTextCompile
+    || (cfg.allowCssTextCompile !== undefined && cfg.allowCssTextCompile !== null && cfg.allowCssTextCompile !== false)
+  ) {
+    throw adapterError(
+      'ADAPTER_LEGACY_CSS_COMPILE_RETIRED',
+      'allowCssTextCompile 已退役：运行时 CSS 文本编译已移除，请以 tools/air-compiler/bake-rules.mjs 烘焙 rules.apr1 并写入 scene.prebake',
+    );
+  }
   const pb = cfg.prebake && typeof cfg.prebake === 'object' && !Array.isArray(cfg.prebake) ? cfg.prebake : null;
   const result = {
-    allowCssTextCompile,
     prebake: null,
     fontAssetUrl: null,
     fontAssetFamily: null,
@@ -741,7 +748,6 @@ export async function bootAirAdapter(config = {}, options = {}) {
       evaluator,
       audio: true,
     };
-    if (prebakeBoot.allowCssTextCompile) bootOptions.allowCssTextCompile = true;
     if (prebakeBoot.prebake) bootOptions.prebake = prebakeBoot.prebake;
     bootOptions.fontAsset = fontAssetBytes;
     if (fallbackFontAssets.length > 0) bootOptions.fontAssets = fallbackFontAssets;

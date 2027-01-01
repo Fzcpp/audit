@@ -105,7 +105,7 @@ test('resolveAdapterBaseUrl / normalizeAdapterEntry 相对子路径解析与安�
   assert.throws(() => normalizeAdapterEntry('https://evil/x'), /非法入口路径/);
 });
 
-test('resolveAdapterPrebakeBootOptions：scene.prebake → boot prebake URL / allowCssTextCompile / FontAsset', () => {
+test('resolveAdapterPrebakeBootOptions：scene.prebake → boot prebake URL / FontAsset，退役 allowCssTextCompile 直接 fail-closed', () => {
   const page = 'https://example.github.io/lowpoly-game/audit/bravo/index.html';
   const config = {
     prebake: {
@@ -115,7 +115,7 @@ test('resolveAdapterPrebakeBootOptions：scene.prebake → boot prebake URL / al
     },
   };
   const out = resolveAdapterPrebakeBootOptions(config, {}, page);
-  assert.equal(out.allowCssTextCompile, false);
+  assert.equal(Object.prototype.hasOwnProperty.call(out, 'allowCssTextCompile'), false, '返回对象不得再包含 allowCssTextCompile 键');
   assert.deepEqual(out.prebake, {
     rulesUrl: 'https://example.github.io/lowpoly-game/audit/bravo/rules.apr1',
     keyframesUrl: 'https://example.github.io/lowpoly-game/audit/bravo/keyframes.json',
@@ -124,16 +124,23 @@ test('resolveAdapterPrebakeBootOptions：scene.prebake → boot prebake URL / al
   assert.equal(out.fontAssetFamily, 'Game Sans');
   assert.deepEqual(out.fallbackFontAssetUrls, [], '无 fallbackFontAssets 时回退 URL 列表为空数组');
 
-  // 显式 allowCssTextCompile 回退：adapter 选项或 scene 字段任一为 true。
-  const fallback = resolveAdapterPrebakeBootOptions(config, { allowCssTextCompile: true }, page);
-  assert.equal(fallback.allowCssTextCompile, true);
-  assert.deepEqual(fallback.prebake, out.prebake);
-  const sceneFallback = resolveAdapterPrebakeBootOptions({ ...config, allowCssTextCompile: true }, {}, page);
-  assert.equal(sceneFallback.allowCssTextCompile, true);
+  // 显式 allowCssTextCompile（adapter 选项或 scene 字段）：adapter 层直接 fail-closed，不再转发给 boot。
+  for (const [label, cfg, opts] of [
+    ['opts true', config, { allowCssTextCompile: true }],
+    ['opts 非假值', config, { allowCssTextCompile: 'yes' }],
+    ['scene true', { ...config, allowCssTextCompile: true }, {}],
+    ['scene 非假值', { ...config, allowCssTextCompile: 'yes' }, {}],
+  ]) {
+    assert.throws(
+      () => resolveAdapterPrebakeBootOptions(cfg, opts, page),
+      (err) => err && err.name === 'AirAdapterError' && err.code === 'ADAPTER_LEGACY_CSS_COMPILE_RETIRED',
+      label,
+    );
+  }
 
-  // 无 prebake 的旧产物保持 legacy 文本路径。
+  // 无 prebake 的旧产物：返回对象无 allowCssTextCompile 键。
   const legacy = resolveAdapterPrebakeBootOptions({}, {}, page);
-  assert.equal(legacy.allowCssTextCompile, false);
+  assert.equal(Object.prototype.hasOwnProperty.call(legacy, 'allowCssTextCompile'), false);
   assert.equal(legacy.prebake, null);
   assert.equal(legacy.fontAssetUrl, null);
   assert.equal(resolveAdapterPrebakeBootOptions(null, null, page).prebake, null);
