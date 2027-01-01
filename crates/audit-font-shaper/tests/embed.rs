@@ -8,6 +8,40 @@ use audit_font_shaper::core_embed::exports::*;
 use audit_font_shaper::fixture;
 use std::collections::BTreeSet;
 
+const BASE_FS_EXPORTS: [&str; 15] = [
+    "fs_input_ptr",
+    "fs_input_capacity",
+    "fs_input_ensure_capacity",
+    "fs_parse_face",
+    "fs_units_per_em",
+    "fs_font_hash",
+    "fs_ascender_px",
+    "fs_descender_px",
+    "fs_line_height_px",
+    "fs_advance_of",
+    "fs_kern_of",
+    "fs_glyph_bbox",
+    "fs_output_ptr",
+    "fs_fill_advances",
+    "fs_check_shaping",
+];
+
+const ATLAS_PLAN_FS_EXPORTS: [&str; 3] = [
+    "fs_atlas_plan",
+    "fs_atlas_plan_output_ptr",
+    "fs_atlas_plan_output_len",
+];
+
+fn unified_fs_exports() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = BASE_FS_EXPORTS
+        .iter()
+        .chain(ATLAS_PLAN_FS_EXPORTS.iter())
+        .copied()
+        .collect();
+    names.sort_unstable();
+    names
+}
+
 struct WasmExport {
     name: String,
     kind: &'static str,
@@ -103,10 +137,33 @@ fn core_embed_init_is_idempotent_and_export_list_is_unique() {
     core_embed::init();
     core_embed::init();
     assert_eq!(core_embed::NAMESPACE, "font");
-    assert_eq!(core_embed::EXPORT_COUNT, 15);
-    assert_eq!(core_embed::EXPORTS.len(), 15);
+    #[cfg(feature = "atlas-plan")]
+    let expected: Vec<&str> = unified_fs_exports();
+    #[cfg(not(feature = "atlas-plan"))]
+    let expected: Vec<&str> = {
+        let mut names: Vec<&str> = BASE_FS_EXPORTS.to_vec();
+        names.sort_unstable();
+        names
+    };
+    #[cfg(feature = "atlas-plan")]
+    const EXPECTED_COUNT: usize = 18;
+    #[cfg(not(feature = "atlas-plan"))]
+    const EXPECTED_COUNT: usize = 15;
+    assert_eq!(expected.len(), EXPECTED_COUNT);
+    assert_eq!(core_embed::EXPORT_COUNT, EXPECTED_COUNT);
+    assert_eq!(core_embed::EXPORTS.len(), EXPECTED_COUNT);
     let unique: BTreeSet<&str> = core_embed::EXPORTS.iter().copied().collect();
-    assert_eq!(unique.len(), 15, "duplicate names in core_embed::EXPORTS");
+    assert_eq!(
+        unique.len(),
+        EXPECTED_COUNT,
+        "duplicate names in core_embed::EXPORTS"
+    );
+    let mut actual: Vec<&str> = core_embed::EXPORTS.to_vec();
+    actual.sort_unstable();
+    assert_eq!(
+        actual, expected,
+        "core_embed::EXPORTS must match the exact feature contract"
+    );
     for name in core_embed::EXPORTS {
         assert!(name.starts_with("fs_"), "unexpected export name {name}");
         assert_ne!(name, "memory");
@@ -118,6 +175,7 @@ fn core_embed_init_is_idempotent_and_export_list_is_unique() {
 #[test]
 fn source_has_no_duplicate_no_mangle_exports_or_memory_definition() {
     let lib_rs = include_str!("../src/lib.rs");
+    let atlas_plan_rs = include_str!("../src/atlas_plan.rs");
     let core_embed_rs = include_str!("../src/core_embed.rs");
     let code_lines = |source: &'static str| -> Vec<&'static str> {
         source
@@ -127,30 +185,59 @@ fn source_has_no_duplicate_no_mangle_exports_or_memory_definition() {
             .collect()
     };
     let lib_lines = code_lines(lib_rs);
+    let atlas_plan_lines = code_lines(atlas_plan_rs);
     let core_embed_lines = code_lines(core_embed_rs);
+    let no_mangle_count =
+        |lines: &[&str]| lines.iter().filter(|line| **line == "#[no_mangle]").count();
     assert_eq!(
-        lib_lines
-            .iter()
-            .filter(|line| **line == "#[no_mangle]")
-            .count(),
-        core_embed::EXPORT_COUNT
+        no_mangle_count(&lib_lines),
+        15,
+        "lib.rs must define the 15 base fs_* ABI functions"
     );
     assert_eq!(
-        core_embed_lines
-            .iter()
-            .filter(|line| **line == "#[no_mangle]")
-            .count(),
-        0
+        no_mangle_count(&atlas_plan_lines),
+        3,
+        "atlas_plan.rs must define the 3 fs_atlas_plan* ABI functions"
+    );
+    assert_eq!(
+        no_mangle_count(&lib_lines) + no_mangle_count(&atlas_plan_lines),
+        18,
+        "unified font ABI must define exactly 18 fs_* functions"
+    );
+    assert_eq!(
+        no_mangle_count(&core_embed_lines),
+        0,
+        "core_embed.rs must add no #[no_mangle] symbol"
+    );
+    let abi_lines: Vec<&str> = lib_lines
+        .iter()
+        .chain(atlas_plan_lines.iter())
+        .copied()
+        .collect();
+    let mut defined: Vec<&str> = Vec::new();
+    for line in &abi_lines {
+        if let Some(rest) = line.strip_prefix("pub extern \"C\" fn ") {
+            defined.push(rest.split('(').next().unwrap_or(""));
+        }
+    }
+    defined.sort_unstable();
+    assert_eq!(
+        defined,
+        unified_fs_exports(),
+        "ABI fn definitions must match the 18 unified fs_* exports exactly once"
     );
     for name in core_embed::EXPORTS {
-        assert!(
-            lib_lines
-                .iter()
-                .any(|line| line.starts_with(&format!("pub extern \"C\" fn {name}("))),
-            "missing ABI definition for {name}"
-        );
+        let count = abi_lines
+            .iter()
+            .filter(|line| line.starts_with(&format!("pub extern \"C\" fn {name}(")))
+            .count();
+        assert_eq!(count, 1, "missing or duplicate ABI definition for {name}");
     }
-    for line in lib_lines.iter().chain(core_embed_lines.iter()) {
+    for line in lib_lines
+        .iter()
+        .chain(atlas_plan_lines.iter())
+        .chain(core_embed_lines.iter())
+    {
         assert!(!line.contains("export_name = \"memory\""));
         assert!(!line.contains("export_name = \"__data_end\""));
         assert!(!line.contains("export_name = \"__heap_base\""));
@@ -173,19 +260,21 @@ fn committed_wasm_exports_exact_contract_with_zero_imports() {
 
     // The unified core links this crate as an `rlib` with the additive
     // `atlas-plan` feature enabled (crates/audit-core/Cargo.toml), so its font
-    // surface is the 15 base `core_embed::EXPORTS` names plus the 3
-    // `fs_atlas_plan*` exports.
-    let mut expected: Vec<&str> = core_embed::EXPORTS
-        .iter()
-        .copied()
-        .chain([
-            "fs_atlas_plan",
-            "fs_atlas_plan_output_ptr",
-            "fs_atlas_plan_output_len",
-        ])
-        .collect();
-    expected.sort_unstable();
-    assert_eq!(expected.len(), 18, "15 base fs_* exports + 3 atlas-plan exports");
+    // surface is the 18 `fs_*` exports: the 15 base names plus the 3
+    // `fs_atlas_plan*` exports, which are already part of `core_embed::EXPORTS`
+    // when `atlas-plan` is enabled.
+    let expected = unified_fs_exports();
+    assert_eq!(
+        expected.len(),
+        18,
+        "15 base fs_* exports + 3 atlas-plan exports"
+    );
+    let expected_unique: BTreeSet<&str> = expected.iter().copied().collect();
+    assert_eq!(
+        expected_unique.len(),
+        18,
+        "duplicate names in the unified fs_* contract"
+    );
 
     let fs_exports: Vec<&WasmExport> = contract
         .exports
@@ -196,7 +285,7 @@ fn committed_wasm_exports_exact_contract_with_zero_imports() {
     fs_names.sort_unstable();
     assert_eq!(
         fs_names, expected,
-        "unified core fs_* exports must match core_embed::EXPORTS + atlas-plan"
+        "unified core fs_* exports must match the 18-name contract (15 base + 3 atlas-plan)"
     );
     assert!(
         fs_exports.iter().all(|e| e.kind == "func"),
