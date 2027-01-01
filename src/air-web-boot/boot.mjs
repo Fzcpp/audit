@@ -2806,9 +2806,16 @@ export function createAirGameBoot(input = {}) {
   //     rect is kept so the next `applyScreenCanvasSizing()` restores the
   //     full-viewport backing (a native resize clears the buffer; the game
   //     redraws next frame).
-  // Full-viewport (non-letterbox) games — layout rect == viewport rect, or
-  // no layout yet — keep the pre-M990 behavior byte-for-byte: ratio 1, offset
-  // 0, and the proxy is never installed.
+  // Full-viewport (non-letterbox) games — layout rect == viewport rect,
+  // native backing == viewport*dpr, AND game backing scale == native (ratio
+  // near-unity, within 1e-9 — an exact === 1 misses the float round-trip
+  // (nw/vpW)*(rect/bw) at fractional DPR), or no layout yet — keep the
+  // pre-M990 behavior byte-for-byte: ratio 1, offset 0, and the proxy is
+  // never installed. A game whose backing is
+  // scaled (e.g. Three auto-quality pixelRatio 0.6 -> backing 600x540 in a
+  // 1000x900 rect) has ratioX/ratioY != 1, so it is NOT identity even though
+  // its layout rect equals the viewport: its viewport() calls must be
+  // rescaled into the native buffer.
   // ---------------------------------------------------------------------------
 
   // Layout rect of a virtual node as {x,y,width,height} CSS px (logical),
@@ -2865,11 +2872,6 @@ export function createAirGameBoot(input = {}) {
     if (!Number.isFinite(bw) || !Number.isFinite(bh) || !Number.isFinite(nw) || !Number.isFinite(nh)) return null;
     const vpW = Number(viewport.width);
     const vpH = Number(viewport.height);
-    const isFullViewport = rect.x === 0 && rect.y === 0
-      && rect.width === vpW && rect.height === vpH
-      && nw === Math.max(1, Math.round(vpW * (Number(viewport.dpr) > 0 ? Number(viewport.dpr) : 1)))
-      && nh === Math.max(1, Math.round(vpH * (Number(viewport.dpr) > 0 ? Number(viewport.dpr) : 1)));
-    if (isFullViewport) return null;
     // Ratios are native px per virtual *CSS* px (rect size), not per
     // backing px: the game's viewport is denominated in its own backing
     // px, but it must land on the screen rect the element occupies. The
@@ -2882,12 +2884,32 @@ export function createAirGameBoot(input = {}) {
     // 900px buffer), leaving rows for the HUD bars untouched.
     const rectScaleX = rect.width / bw;
     const rectScaleY = rect.height / bh;
+    const ratioX = (nw / vpW) * rectScaleX;
+    const ratioY = (nh / vpH) * rectScaleY;
+    // Identity (no proxy mapping) requires BOTH the layout rect to be the
+    // full viewport AND the game's own backing scale to match the native
+    // buffer (ratioX/ratioY near-unity). A full-viewport game with a scaled
+    // backing (Three auto-quality pixelRatio 0.6 -> 600x540 backing in a
+    // 1000x900 rect) has ratio 1.6667 and must still be mapped, otherwise
+    // its viewport(0,0,600,540) would land in the bottom-left sub-rect.
+    // Near-unity (within 1e-9) rather than === 1: for an unscaled
+    // full-viewport game at fractional DPR, (nw/vpW)*(vpW/nw) round-trips to
+    // 0.9999999999999999 (e.g. vpW=325, dpr=1.25 -> nw=406) and an exact
+    // compare would wrongly install a ~1e-16-off mapping plus a spurious
+    // `letterbox` diagnostics key.
+    const nearOne = (v) => Math.abs(v - 1) <= 1e-9;
+    const isFullViewport = rect.x === 0 && rect.y === 0
+      && rect.width === vpW && rect.height === vpH
+      && nearOne(ratioX) && nearOne(ratioY)
+      && nw === Math.max(1, Math.round(vpW * (Number(viewport.dpr) > 0 ? Number(viewport.dpr) : 1)))
+      && nh === Math.max(1, Math.round(vpH * (Number(viewport.dpr) > 0 ? Number(viewport.dpr) : 1)));
+    if (isFullViewport) return null;
     return {
       offsetXPx: Math.round(rect.x * (nw / vpW)),
       offsetYPx: Math.round(rect.y * (nh / vpH)),
       rectHPx: Math.round(rect.height * (nh / vpH)),
-      ratioX: (nw / vpW) * rectScaleX,
-      ratioY: (nh / vpH) * rectScaleY,
+      ratioX,
+      ratioY,
       rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
     };
   }
