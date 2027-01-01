@@ -174,8 +174,67 @@ export function resolveAdapterWasmUrls(engineBaseUrl) {
   return { coreUrl, coreBrUrl: wasmBrUrl(coreUrl) };
 }
 
+function resolvePrefetchHolder(options) {
+  const holders = [];
+  if (options && options.window && (typeof options.window === 'object' || typeof options.window === 'function')) {
+    holders.push(options.window);
+  }
+  if (typeof globalThis !== 'undefined' && !holders.includes(globalThis)) holders.push(globalThis);
+  return holders;
+}
+
+function takePrefetchedPlainWasmPromise(plainUrl, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const baseHref = opts.baseHref
+    || (typeof document !== 'undefined' && document.baseURI)
+    || (typeof location !== 'undefined' && location.href)
+    || undefined;
+  const holders = resolvePrefetchHolder(opts);
+  for (const holder of holders) {
+    let pre = null;
+    try {
+      pre = holder.__auditWasmPre;
+    } catch {
+      continue;
+    }
+    if (!pre || typeof pre !== 'object' || pre.consumed || !pre.promise) continue;
+    let plainHref = null;
+    let preHref = null;
+    try {
+      plainHref = new URL(plainUrl, baseHref).href;
+      preHref = pre.url ? new URL(String(pre.url), baseHref).href : plainHref;
+    } catch {
+      continue;
+    }
+    if (plainHref !== preHref) continue;
+    try {
+      pre.consumed = true;
+    } catch {
+      // 冻结对象不阻断消费；以清空挂载引用作为一次性防护
+    }
+    for (const h of holders) {
+      try {
+        if (h.__auditWasmPre === pre) h.__auditWasmPre = null;
+      } catch {
+        // 只读宿主属性不阻断消费
+      }
+    }
+    return Promise.resolve(pre.promise).catch(() => null);
+  }
+  return null;
+}
+
+function toUint8ArrayView(bufferLike) {
+  if (ArrayBuffer.isView(bufferLike)) {
+    return new Uint8Array(bufferLike.buffer, bufferLike.byteOffset, bufferLike.byteLength);
+  }
+  return new Uint8Array(bufferLike);
+}
+
 /**
- * 读取统一核心 wasm：plain `.wasm` 优先；失败时在有空闲 brotli 解压器（注入的
+ * 读取统一核心 wasm：plain `.wasm` 优先；命中 t=0 经典脚本挂载的 `__auditWasmPre`
+ * （URL 完全一致且未消费）时直接复用其预取字节，不重复发起 plain 请求；预取失败
+ * 或 resolve null 时回退正常 plain fetch，再失败时在有空闲 brotli 解压器（注入的
  * decompressBrotli/decompressBr 或 DecompressionStream）时才探测 `.wasm.br` 孪生。
  * 两类失败都以 AirAdapterError 明确错误码 fail-closed。
  */
@@ -184,10 +243,23 @@ export async function fetchAdapterCoreWasmBytes(env, coreUrl, options = {}) {
   const plainUrl = String(coreUrl);
   let plainBytes = null;
   let plainError = null;
-  try {
-    plainBytes = await fetchEngineBytes(env, plainUrl, 'ADAPTER_CORE_WASM_FETCH_FAILED');
-  } catch (err) {
-    plainError = err;
+  const prePromise = takePrefetchedPlainWasmPromise(plainUrl, opts);
+  if (prePromise) {
+    try {
+      const preBuffer = await prePromise;
+      if (preBuffer) plainBytes = toUint8ArrayView(preBuffer);
+      if (plainBytes && plainBytes.byteLength === 0) plainBytes = null;
+    } catch (err) {
+      plainBytes = null;
+      plainError = err;
+    }
+  }
+  if (!plainBytes) {
+    try {
+      plainBytes = await fetchEngineBytes(env, plainUrl, 'ADAPTER_CORE_WASM_FETCH_FAILED');
+    } catch (err) {
+      plainError = err;
+    }
   }
   if (plainBytes) {
     return {
@@ -729,7 +801,11 @@ export async function bootAirAdapter(config = {}, options = {}) {
           : (env && typeof env.DecompressionStream === 'function' ? env.DecompressionStream : undefined)),
     };
     const wasmPromise = (async () => {
-      const fetched = await fetchAdapterCoreWasmBytes(env, wasmUrls.coreUrl, decompressOptions);
+      const fetched = await fetchAdapterCoreWasmBytes(env, wasmUrls.coreUrl, {
+        ...decompressOptions,
+        window: win,
+        baseHref: (doc && doc.baseURI) || (win.location && win.location.href) || undefined,
+      });
       return loadAdapterCoreWasm(fetched.bytes);
     })();
     const fallbackFontAssetUrls = Array.isArray(prebakeBoot.fallbackFontAssetUrls)
