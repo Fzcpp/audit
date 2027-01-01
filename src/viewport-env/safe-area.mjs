@@ -198,14 +198,39 @@ export function invalidateSafeAreaCache(env) {
   }
 }
 
-function camelToKebab(name) {
-  return String(name).replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+const ENV_NAME_MEMO_LIMIT = 256;
+const ENV_NAME_MEMO_MAX_LENGTH = 64;
+const envNameEdgeMemo = new Map();
+
+function computeEdgeForEnvName(name) {
+  const trimmed = name.trim();
+  let out = '';
+  let prev = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code === 95) {
+      out += '-';
+    } else {
+      if (code >= 65 && code <= 90 && ((prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57))) {
+        out += '-';
+      }
+      out += trimmed[i];
+    }
+    prev = code;
+  }
+  const kebab = out.toLowerCase();
+  return hasOwn(SAFE_AREA_ENV_TO_EDGE, kebab) ? SAFE_AREA_ENV_TO_EDGE[kebab] : null;
 }
 
 export function safeAreaEdgeForEnvName(name) {
   if (typeof name !== 'string') return null;
-  const kebab = camelToKebab(name.trim()).replace(/_/g, '-').toLowerCase();
-  return hasOwn(SAFE_AREA_ENV_TO_EDGE, kebab) ? SAFE_AREA_ENV_TO_EDGE[kebab] : null;
+  const cached = envNameEdgeMemo.get(name);
+  if (cached !== undefined) return cached;
+  const edge = computeEdgeForEnvName(name);
+  if (name.length <= ENV_NAME_MEMO_MAX_LENGTH && envNameEdgeMemo.size < ENV_NAME_MEMO_LIMIT) {
+    envNameEdgeMemo.set(name, edge);
+  }
+  return edge;
 }
 
 function normalizeEdgeKeyOrNull(edge) {
@@ -261,6 +286,17 @@ function toFiniteNumber(value, label) {
 }
 
 function nonNegative(value, label) {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new TypeError(`${label}: expected finite number, got ${String(value)}`);
+    if (value < 0) throw new RangeError(`${label}: expected >= 0, got ${value}`);
+    return value;
+  }
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed)) throw new TypeError(`${label}: expected finite number, got ${String(value)}`);
+    if (parsed < 0) throw new RangeError(`${label}: expected >= 0, got ${parsed}`);
+    return parsed;
+  }
   const n = toFiniteNumber(value, label);
   if (n < 0) throw new RangeError(`${label}: expected >= 0, got ${n}`);
   return n;
