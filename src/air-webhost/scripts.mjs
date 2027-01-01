@@ -563,6 +563,14 @@ function prescriptsValidExportSpec(spec) {
   return false;
 }
 
+function sidecarTypeKey(attributeType, phase) {
+  return phase === 'source' ? 'source' : (attributeType || 'javascript');
+}
+
+function sidecarEdgeKey(url, attributeType, phase) {
+  return url + '\n' + sidecarTypeKey(attributeType, phase);
+}
+
 function isValidSidecarParsed(parsed) {
   if (!prescriptsIsNonEmptyObject(parsed)) return false;
   if (!prescriptsIsStr(parsed.code) || typeof parsed.passthrough !== 'boolean') return false;
@@ -573,6 +581,13 @@ function isValidSidecarParsed(parsed) {
   if (!Array.isArray(parsed.exportSpecs) || !Array.isArray(parsed.namedReexports)) return false;
   if (!Array.isArray(parsed.namespaceReexports) || !Array.isArray(parsed.starReexports)) return false;
   if (!Array.isArray(parsed.exportNames)) return false;
+  if (parsed.passthrough) {
+    return parsed.dependencies.length === 0 && parsed.imports.length === 0
+      && parsed.localExports.length === 0 && parsed.namedReexports.length === 0
+      && parsed.namespaceReexports.length === 0 && parsed.starReexports.length === 0
+      && parsed.exportSpecs.length === 0 && parsed.staticExportNames.length === 0
+      && parsed.exportNames.length === 0;
+  }
   for (const dep of parsed.dependencies) {
     if (!prescriptsValidDependency(dep)) return false;
   }
@@ -597,16 +612,73 @@ function isValidSidecarParsed(parsed) {
   for (const name of parsed.staticExportNames) {
     if (!prescriptsIsStr(name)) return false;
   }
-  for (const exp of parsed.localExports) {
-    if (!parsed.exportSpecs.some((spec) => spec.kind === 'local' && spec.exported === exp.exported)) return false;
-  }
-  for (const spec of parsed.exportSpecs) {
-    if (!parsed.staticExportNames.includes(spec.exported)) return false;
-  }
   const expectedNames = parsed.exportSpecs.map((spec) => spec.exported);
-  if (parsed.staticExportNames.length !== expectedNames.length) return false;
+  if (parsed.staticExportNames.length !== expectedNames.length || parsed.exportNames.length !== expectedNames.length) return false;
+  const localSpecs = parsed.exportSpecs.filter((spec) => spec.kind === 'local');
+  const namedSpecs = parsed.exportSpecs.filter((spec) => spec.kind === 'named');
+  const namespaceSpecs = parsed.exportSpecs.filter((spec) => spec.kind === 'namespace');
+  if (localSpecs.length !== parsed.localExports.length
+    || namedSpecs.length !== parsed.namedReexports.length
+    || namespaceSpecs.length !== parsed.namespaceReexports.length) return false;
   for (let i = 0; i < expectedNames.length; i += 1) {
-    if (parsed.staticExportNames[i] !== expectedNames[i]) return false;
+    if (parsed.staticExportNames[i] !== expectedNames[i] || parsed.exportNames[i] !== expectedNames[i]) return false;
+  }
+  for (let i = 0; i < localSpecs.length; i += 1) {
+    if (localSpecs[i].exported !== parsed.localExports[i].exported) return false;
+  }
+  for (let i = 0; i < namedSpecs.length; i += 1) {
+    if (namedSpecs[i].exported !== parsed.namedReexports[i].exported
+      || namedSpecs[i].imported !== parsed.namedReexports[i].imported
+      || namedSpecs[i].url !== parsed.namedReexports[i].url) return false;
+  }
+  for (let i = 0; i < namespaceSpecs.length; i += 1) {
+    if (namespaceSpecs[i].exported !== parsed.namespaceReexports[i].exported
+      || namespaceSpecs[i].url !== parsed.namespaceReexports[i].url) return false;
+  }
+  return true;
+}
+
+function isValidSidecarGraphContract(parsed, runtimeUrl) {
+  if (!isValidSidecarParsed(parsed)) return false;
+  if (parsed.passthrough) return true;
+  const depKeys = new Set();
+  for (const dep of parsed.dependencies) {
+    let resolved;
+    try {
+      resolved = resolveModuleSpecifier(dep.specifier, runtimeUrl);
+    } catch {
+      return false;
+    }
+    if (resolved !== dep.url) return false;
+    const key = sidecarEdgeKey(dep.url, dep.attributeType, dep.phase);
+    if (depKeys.has(key)) return false;
+    depKeys.add(key);
+  }
+  const edgeKeys = new Set();
+  const addEdge = (url, attributeType, phase) => {
+    const key = sidecarEdgeKey(url, attributeType, phase);
+    edgeKeys.add(key);
+  };
+  for (const imp of parsed.imports) addEdge(imp.url, imp.attributeType, imp.phase === 'source' ? 'source' : undefined);
+  for (const re of parsed.namedReexports) addEdge(re.url, re.attributeType, undefined);
+  for (const re of parsed.namespaceReexports) addEdge(re.url, re.attributeType, undefined);
+  for (const re of parsed.starReexports) addEdge(re.url, re.attributeType, undefined);
+  if (edgeKeys.size !== depKeys.size) return false;
+  for (const key of edgeKeys) {
+    if (!depKeys.has(key)) return false;
+  }
+  for (const imp of parsed.imports) {
+    if (imp.phase === 'source') continue;
+    for (const binding of imp.bindings) {
+      if (binding.imported === '*') {
+        if (!parsed.code.includes('const ' + binding.local + ' = ')) return false;
+      } else if (!parsed.code.includes('[' + JSON.stringify(binding.imported) + ']')) {
+        return false;
+      }
+    }
+  }
+  for (const exp of parsed.localExports) {
+    if (!parsed.code.includes('get ' + JSON.stringify(exp.exported) + '() { return ' + exp.local + '; }')) return false;
   }
   return true;
 }
@@ -705,21 +777,33 @@ function rebindSidecarParsed(entry, runtimeUrl) {
   for (const [from, to] of replacements) {
     code = code.split(from).join(to);
   }
-  const rebindList = (list) => list.map((item) => {
-    if (item && typeof item === 'object' && typeof item.url === 'string' && urlMap.has(item.url)) {
-      return Object.assign({}, item, { url: urlMap.get(item.url) });
+  const rebindList = (list, mapUrl) => list.map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    const out = Object.assign({}, item);
+    if (typeof item.url === 'string') {
+      out.url = mapUrl ? urlMap.get(item.url) || item.url : item.url;
     }
-    return item;
+    return out;
   });
+  const mapEdgeUrl = (item) => {
+    if (!item || typeof item !== 'object' || typeof item.url !== 'string') return item;
+    if (urlMap.has(item.url)) return Object.assign({}, item, { url: urlMap.get(item.url) });
+    try {
+      const next = typeof item.specifier === 'string' ? resolveModuleSpecifier(item.specifier, runtimeUrl) : item.url;
+      return Object.assign({}, item, { url: next });
+    } catch {
+      return item;
+    }
+  };
   const rebound = Object.assign({}, parsed, {
     code,
     url: runtimeUrl,
-    imports: rebindList(parsed.imports),
-    dependencies: rebindList(parsed.dependencies),
-    namedReexports: rebindList(parsed.namedReexports),
-    namespaceReexports: rebindList(parsed.namespaceReexports),
-    starReexports: rebindList(parsed.starReexports),
-    exportSpecs: rebindList(parsed.exportSpecs),
+    imports: parsed.imports.map(mapEdgeUrl),
+    dependencies: parsed.dependencies.map(mapEdgeUrl),
+    namedReexports: parsed.namedReexports.map(mapEdgeUrl),
+    namespaceReexports: parsed.namespaceReexports.map(mapEdgeUrl),
+    starReexports: parsed.starReexports.map(mapEdgeUrl),
+    exportSpecs: rebindList(parsed.exportSpecs, true),
   });
   if (!entry.__airRebind) {
     try {
@@ -778,7 +862,9 @@ function matchPrescriptEntry(index, source, runtimeUrl, allowDynamicImport) {
     if (samePath.length !== 1) return null;
     pick = samePath[0];
   }
-  return { entry: pick };
+  const rebound = rebindSidecarParsed(pick, runtimeUrl);
+  if (!rebound || !isValidSidecarGraphContract(rebound, runtimeUrl)) return null;
+  return { entry: pick, parsed: rebound };
 }
 
 /**
@@ -985,46 +1071,54 @@ export function createScriptRunner(context) {
       });
     }
 
-    function sidecarInternalError(record, message) {
-      const err = new Error(message || 'sidecar parsed internal inconsistency');
+    function recomputeSidecarRecordFromSource(rec) {
+      let fallback;
       try {
-        Object.defineProperty(err, '__airSidecarInternal', { value: true, enumerable: false, configurable: true });
-      } catch {
-        err.__airSidecarInternal = true;
+        fallback = runTransformModuleSource(rec.source === null || rec.source === undefined ? '' : rec.source, rec.url);
+      } catch (syntaxErr) {
+        const failure = normalizeModuleFailure(syntaxErr, rec);
+        rec.parsed = null;
+        rec.sidecarParsed = null;
+        rec.state = 'failed';
+        rec.visitState = 'failed';
+        rec.failure = failure;
+        rec.failureKind = 'module';
+        rec.ownLoadError = null;
+        throw failure;
       }
-      if (record && typeof record === 'object') err.moduleUrl = record.url;
-      return err;
+      persistedMalformedKeys.add(rec.key);
+      rec.parsed = fallback;
+      rec.sidecarParsed = null;
+      rec.state = 'prepared';
+      rec.visitState = 'new';
+      rec.failure = null;
+      rec.failureKind = null;
     }
 
-    function recordMalformedSidecarHit(record, runtimeUrl) {
-      const target = runtimeUrl || (record && record.url) || '';
-      if (target) persistedMalformedKeys.add(target);
-    }
-
-    function rollbackSidecarRecords() {
-      const rolled = [];
-      for (const rec of moduleCache.values()) {
-        if (rec && rec.sidecarParsed) {
-          const sourceText = rec.source === null || rec.source === undefined ? '' : rec.source;
-          const fallback = runTransformModuleSource(sourceText, rec.url);
-          persistedMalformedKeys.add(rec.url);
-          rec.parsed = fallback;
-          rec.sidecarParsed = null;
-          rec.state = 'prepared';
-          rec.visitState = 'new';
-          rec.failure = null;
-          rec.failureKind = null;
-          rec.ownEvaluationError = null;
-          rec.ownLoadError = null;
-          rec.namespace = null;
-          rec.rawExports = null;
-          rec.refreshImports = null;
-          rec.slot = null;
-          rec.namespaceTagged = false;
-          rolled.push(rec);
+    async function ensureSidecarLinksClean(entryRecord, entryIndex) {
+      for (let guard = 0; guard < moduleCache.size + 1; guard += 1) {
+        const sidecarIssues = [];
+        validateModuleLinks(entryRecord, new Set(), sidecarIssues);
+        if (sidecarIssues.length === 0) return;
+        const targets = [];
+        const seenTargets = new Set();
+        for (const rec of sidecarIssues) {
+          if (!rec || !rec.sidecarParsed || seenTargets.has(rec.key)) continue;
+          seenTargets.add(rec.key);
+          targets.push(rec);
         }
+        if (targets.length === 0) return;
+        for (const rec of targets) {
+          recomputeSidecarRecordFromSource(rec);
+        }
+        for (const rec of moduleCache.values()) {
+          if (!rec || rec.sidecarParsed) continue;
+          if (rec.state === 'prepared' && rec.visitState !== 'done') {
+            rec.visitState = 'new';
+          }
+        }
+        await visitModuleGraph(entryRecord, entryIndex);
       }
-      return rolled;
     }
 
     const runErrors = [];
@@ -1484,9 +1578,6 @@ export function createScriptRunner(context) {
 
     function computeStaticExports(record, cache) {
       if (cache.has(record)) return cache.get(record);
-      if (record.sidecarParsed && !isValidSidecarParsed(record.parsed)) {
-        throw sidecarInternalError(record, 'sidecar parsed metadata failed validation during link');
-      }
       const result = { names: new Set(), ambiguous: new Set() };
       cache.set(record, result);
       const parsed = record.parsed;
@@ -1536,38 +1627,20 @@ export function createScriptRunner(context) {
       );
     }
 
-    function validateModuleLinks(record, seen) {
+    function validateModuleLinks(record, seen, sidecarIssues = null) {
       if (!record || seen.has(record.key)) return;
       seen.add(record.key);
       const parsed = record.parsed;
       if (!parsed || parsed.passthrough || parsed.json) return;
       for (const edge of parsed.dependencies || []) {
         const dep = moduleCache.get('url:' + edge.url);
-        if (dep) validateModuleLinks(dep, seen);
+        if (dep) validateModuleLinks(dep, seen, sidecarIssues);
       }
       const exportCache = new Map();
-      const hasSidecarParsedInLinkGraph = (() => {
-        let found = false;
-        const seenRecords = new Set();
-        const scan = (rec) => {
-          if (!rec || seenRecords.has(rec.key)) return;
-          seenRecords.add(rec.key);
-          if (rec.sidecarParsed) found = true;
-          for (const e of (rec.parsed && rec.parsed.dependencies) || []) {
-            const d = moduleCache.get('url:' + e.url);
-            if (d) scan(d);
-          }
-        };
-        scan(record);
-        return found;
-      })();
-      const sidecarLinkGuard = !!record.sidecarParsed && !isValidSidecarParsed(record.parsed);
-      if (sidecarLinkGuard) {
-        throw sidecarInternalError(record, 'sidecar parsed metadata failed validation during link');
-      }
       function recordLinkFailure(failure) {
-        if (hasSidecarParsedInLinkGraph) {
-          throw sidecarInternalError(record, 'sidecar parsed export metadata is inconsistent with linked dependencies');
+        if (sidecarIssues && record.sidecarParsed) {
+          sidecarIssues.push(record);
+          return;
         }
         record.state = 'failed';
         record.failure = failure;
@@ -1990,15 +2063,12 @@ export function createScriptRunner(context) {
         } else {
           const index = await getSidecarLookup();
           let hit = null;
-          if (index && !wasMalformedSidecarKey(record.url)) {
-            const found = matchPrescriptEntry(index, record.source, record.url, allowDynamicImport);
-            if (found) {
-              try {
-                const rebound = rebindSidecarParsed(found.entry, record.url);
-                if (rebound) hit = rebound;
-              } catch {
-                hit = null;
-              }
+          if (index && !wasMalformedSidecarKey(record.key)) {
+            try {
+              const found = matchPrescriptEntry(index, record.source, record.url, allowDynamicImport);
+              if (found) hit = found.parsed;
+            } catch {
+              hit = null;
             }
           }
           record.sidecarParsed = hit || null;
@@ -2191,6 +2261,7 @@ export function createScriptRunner(context) {
           });
         }
         await visitModuleGraph(dep, ownerContext ? ownerContext.index : null);
+        await ensureSidecarLinksClean(dep, ownerContext ? ownerContext.index : null);
         validateModuleLinks(dep, new Set());
         if (hostDisposed()) throw disposedDynamicImportError(specifier, importer, importerRecord);
         const graphContext = ownerContext && ownerContext.entryRecord
@@ -2281,17 +2352,7 @@ export function createScriptRunner(context) {
             evalContext.evaluatedOrder.push(record);
             return record.namespace;
           }
-          let evalMeta = null;
-          try {
-            evalMeta = buildModuleEvalMeta(record, evalContext);
-          } catch (metaErr) {
-            if (record.sidecarParsed) {
-              const internal = new Error(metaErr && metaErr.message ? metaErr.message : String(metaErr));
-              internal.__airSidecarInternal = true;
-              throw internal;
-            }
-            throw metaErr;
-          }
+          const evalMeta = buildModuleEvalMeta(record, evalContext);
           if (parsed && parsed.passthrough) {
             try {
               const result = evaluate.call(win, parsed.code, win, evalMeta);
@@ -2347,18 +2408,7 @@ export function createScriptRunner(context) {
         }
       }
 
-      try {
-        await evaluateRecord(entryRecord);
-      } catch (err) {
-        if (err && err.__airSidecarInternal) {
-          persistedMalformedKeys.add(entryRecord.url);
-          rollbackSidecarRecords();
-          evalContext.evaluatedOrder.length = 0;
-          await evaluateRecord(entryRecord);
-        } else {
-          throw err;
-        }
-      }
+      await evaluateRecord(entryRecord);
       for (const rec of evalContext.evaluatedOrder) {
         if (rec && typeof rec.refreshImports === 'function') {
           try {
@@ -2409,7 +2459,7 @@ export function createScriptRunner(context) {
         hooks.reportModuleFailure(failedRecord, failure);
       }
 
-      function applyModuleEntryParsed(parsed) {
+      function applyModuleEntryParsed(parsed, isSidecarHit = false) {
         if (parsed.passthrough) {
           let record = moduleCache.get(recordKey) || null;
           if (!record) {
@@ -2419,6 +2469,7 @@ export function createScriptRunner(context) {
           record.source = code;
           record.sourceLoaded = true;
           record.parsed = parsed;
+          record.sidecarParsed = isSidecarHit ? parsed : null;
           record.failure = null;
           record.failureKind = null;
           record.state = "evaluating";
@@ -2456,6 +2507,7 @@ export function createScriptRunner(context) {
         record.source = code;
         record.sourceLoaded = true;
         record.parsed = parsed;
+        record.sidecarParsed = isSidecarHit ? parsed : null;
         record.state = "prepared";
         record.visitState = "new";
         record.failure = null;
@@ -2474,38 +2526,18 @@ export function createScriptRunner(context) {
         };
         (async () => {
           await visitModuleGraph(record, plan.index);
+          await ensureSidecarLinksClean(record, plan.index);
           try {
             validateModuleLinks(record, new Set());
           } catch (err) {
-            if (err && err.__airSidecarInternal) {
-              recordMalformedSidecarHit(null, moduleBase);
-              rollbackSidecarRecords();
-              record.state = "prepared";
-              record.visitState = "new";
-              validateModuleLinks(record, new Set());
-            } else {
-              if (record.state !== "failed") {
-                record.state = "failed";
-                record.failure = err;
-                record.failureKind = "module";
-              }
-              throw err;
+            if (record.state !== "failed") {
+              record.state = "failed";
+              record.failure = err;
+              record.failureKind = "module";
             }
+            throw err;
           }
-          try {
-            await evaluateModuleGraph(record, evalContext);
-          } catch (err) {
-            if (err && err.__airSidecarInternal) {
-              recordMalformedSidecarHit(null, moduleBase);
-              rollbackSidecarRecords();
-              record.visitState = "new";
-              evalContext.evaluatedOrder.length = 0;
-              validateModuleLinks(record, new Set());
-              await evaluateModuleGraph(record, evalContext);
-            } else {
-              throw err;
-            }
-          }
+          await evaluateModuleGraph(record, evalContext);
         })().then(() => {
           fillModuleEntry(entry, record);
           hooks.markExecuted();
@@ -2518,10 +2550,10 @@ export function createScriptRunner(context) {
       if (!sidecarDisabled && typeof sidecarFetch === "function") {
         getSidecarLookup().then((index) => {
           let hit = null;
-          if (index && !wasMalformedSidecarKey(moduleBase)) {
+          if (index && !wasMalformedSidecarKey(recordKey)) {
             try {
               const found = matchPrescriptEntry(index, code, moduleBase, allowDynamicImport);
-              if (found) hit = rebindSidecarParsed(found.entry, moduleBase);
+              if (found) hit = found.parsed;
             } catch {
               hit = null;
             }
@@ -2537,27 +2569,20 @@ export function createScriptRunner(context) {
             applyModuleEntryParsed(parsed, !!hit);
           } catch (internalErr) {
             if (hit) {
-              recordMalformedSidecarHit(null, hit, moduleBase);
               let fallbackParsed;
               try {
-                rollbackSidecarRecords();
                 fallbackParsed = runTransformModuleSource(code, moduleBase);
               } catch (syntaxErr) {
                 reportEntryTransformFailure(syntaxErr);
                 return;
               }
-              try {
-                applyModuleEntryParsed(fallbackParsed, false);
-              } catch {
-                reportEntryTransformFailure(internalErr);
-              }
+              applyModuleEntryParsed(fallbackParsed, false);
               return;
             }
             reportEntryTransformFailure(internalErr);
           }
-        }).catch((chainErr) => {
+        }).catch(() => {
           try {
-            rollbackSidecarRecords();
             const fallbackParsed = runTransformModuleSource(code, moduleBase);
             applyModuleEntryParsed(fallbackParsed, false);
           } catch (err) {

@@ -1143,32 +1143,36 @@ export function copyEngineAssets({ engineRoot, outRoot, legacyWasm = undefined }
     preservedPrescriptsTmp = path.join(outRootAbs, `.prescripts-preserve-${process.pid}-${Date.now()}`);
     fs.renameSync(prescriptsDir, preservedPrescriptsTmp);
   }
-  fs.rmSync(engineOut, { recursive: true, force: true });
-  fs.mkdirSync(engineOut, { recursive: true });
   let copiedFiles = 0;
-  for (const asset of ENGINE_ASSET_FILES) {
-    const srcAbs = path.join(engineRootAbs, ...asset.src.split('/'));
-    const dstAbs = path.join(engineOut, ...asset.dest.split('/'));
-    if (asset.kind === 'dir') {
-      for (const fileAbs of listFilesSorted(srcAbs)) {
-        const rel = path.relative(srcAbs, fileAbs);
-        if (rel.toLowerCase().endsWith('.map')) continue;
-        copyFileExact(fileAbs, path.join(dstAbs, rel));
+  try {
+    fs.rmSync(engineOut, { recursive: true, force: true });
+    fs.mkdirSync(engineOut, { recursive: true });
+    for (const asset of ENGINE_ASSET_FILES) {
+      const srcAbs = path.join(engineRootAbs, ...asset.src.split('/'));
+      const dstAbs = path.join(engineOut, ...asset.dest.split('/'));
+      if (asset.kind === 'dir') {
+        for (const fileAbs of listFilesSorted(srcAbs)) {
+          const rel = path.relative(srcAbs, fileAbs);
+          if (rel.toLowerCase().endsWith('.map')) continue;
+          copyFileExact(fileAbs, path.join(dstAbs, rel));
+          copiedFiles += 1;
+        }
+      } else {
+        copyFileExact(srcAbs, dstAbs);
         copiedFiles += 1;
       }
-    } else {
-      copyFileExact(srcAbs, dstAbs);
-      copiedFiles += 1;
     }
-  }
-  if (preservedPrescriptsTmp && fs.existsSync(preservedPrescriptsTmp)) {
-    try {
-      fs.mkdirSync(prescriptsDir, { recursive: true });
-      for (const name of fs.readdirSync(preservedPrescriptsTmp)) {
-        fs.renameSync(path.join(preservedPrescriptsTmp, name), path.join(prescriptsDir, name));
+  } finally {
+    if (preservedPrescriptsTmp && fs.existsSync(preservedPrescriptsTmp)) {
+      try {
+        fs.mkdirSync(prescriptsDir, { recursive: true });
+        for (const name of fs.readdirSync(preservedPrescriptsTmp)) {
+          const dest = path.join(prescriptsDir, name);
+          if (!fs.existsSync(dest)) fs.renameSync(path.join(preservedPrescriptsTmp, name), dest);
+        }
+      } finally {
+        fs.rmSync(preservedPrescriptsTmp, { recursive: true, force: true });
       }
-    } finally {
-      fs.rmSync(preservedPrescriptsTmp, { recursive: true, force: true });
     }
   }
   return { engineOut, copiedFiles };
