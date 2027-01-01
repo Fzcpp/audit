@@ -66,7 +66,7 @@ const DIST_V5_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_c
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 
 const TERMINAL_UNSUPPORTED = Object.freeze([
-  'getBoxExtras', 'getTableSpan', 'getCalcLengths', 'getMathLengthDecomps',
+  'getBoxExtras', 'getTableSpan', 'getCalcLengths',
   'getSideTables', 'setRules',
 ]);
 
@@ -325,6 +325,7 @@ test('M534: methods without a kernel carrier stay fail-closed and hidden from th
   const view = createStyleKernelResolverView(facade);
 
   assert.deepEqual([...STYLE_KERNEL_RESOLVER_UNSUPPORTED_METHODS], [...TERMINAL_UNSUPPORTED]);
+  assert.equal(typeof view.getMathLengthDecomps, 'function', 'view exposes getMathLengthDecomps');
   for (const name of TERMINAL_UNSUPPORTED) {
     // Facade keeps the fail-closed stub (never a silent no-op).
     assert.equal(typeof facade[name], 'function', `facade defines fail-closed stub ${name}`);

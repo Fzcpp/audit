@@ -2877,6 +2877,12 @@ function buildFacade(options, binding) {
       if (pending.length === 0) return undefined;
       const args = normalizePseudoRowArgs('getMathLengthDecomps', pseudoElementOrOptions, options);
       const normalized = normalizeResolverViewport(args.resolveOpts || {});
+      const hasExplicitViewport = Boolean(
+        args.resolveOpts && typeof args.resolveOpts === 'object' && args.resolveOpts.viewport,
+      );
+      const mathViewport = hasExplicitViewport
+        ? { width: normalized.width, height: normalized.height }
+        : { width: lookup.snap.viewportWidth, height: lookup.snap.viewportHeight };
       let record = null;
       if (args.pseudo !== null) {
         const pinfo = lookupPseudoInfo(node, args.pseudo);
@@ -2889,7 +2895,7 @@ function buildFacade(options, binding) {
       const ctx = {
         parentFontSize: Number.isFinite(fontSize) && fontSize > 0 ? fontSize : defaultFontSize,
         rootFontSize: facade.getRootFontSize(node, args.resolveOpts),
-        viewport: { width: normalized.width, height: normalized.height },
+        viewport: mathViewport,
       };
       const adapter = requireMathValueCoreAdapter();
       const out = {};

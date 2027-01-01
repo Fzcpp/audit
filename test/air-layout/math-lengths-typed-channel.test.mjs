@@ -22,25 +22,35 @@ import {
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 
 const VP = { width: 1000, height: 900, dpr: 1 };
 
 const priorInlineProvider = getInlineCoreAdapterProvider();
+const priorValueCoreProvider = getValueCoreAdapterProvider();
 const coreInstance = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url))))),
   {},
 );
 const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const valueCoreAdapter = createValueCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
 
 before(() => {
   setInlineCoreAdapterProvider(inlineAdapter);
+  setValueCoreAdapterProvider(valueCoreAdapter);
 });
 afterEach(() => {
   setInlineCoreAdapterProvider(inlineAdapter);
+  setValueCoreAdapterProvider(valueCoreAdapter);
 });
 after(() => {
   setInlineCoreAdapterProvider(priorInlineProvider);
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
 });
 
 function decls(list, order = 0) {
@@ -118,12 +128,10 @@ test('kernel exposes constraint math as raw SCX1 math strings with a viewport-fo
     const plainExtra = harness.getComputedExtraStyle(plain);
     assert.equal(plainExtra.math.maxWidth, null, 'nodes without constraint math carry null');
 
-    // The facade exposes no decomposition getter (ADR-030 terminal boundary).
-    assert.throws(
-      () => harness.getMathLengthDecomps(calc100, { viewport: VP }),
-      (err) => err && err.code === 'STYLE_KERNEL_RESOLVER_UNSUPPORTED_METHOD',
-      'getMathLengthDecomps is a fail-closed stub on the kernel facade',
-    );
+    // Facade decomposes SCX1 math strings through bound value-core evaluateCalc.
+    const decomps = harness.getMathLengthDecomps(calc100, { viewport: VP });
+    assert.ok(decomps && decomps.maxWidth, 'getMathLengthDecomps returns maxWidth decomposition');
+    assert.equal(decomps.maxWidth.expression, 'calc(100% - 40px)', 'maxWidth raw expression preserved');
 
     const rec = harness.resolveNode(calc100, { viewport: VP });
     assert.equal('__airMathLengths' in rec, false, 'legacy hidden math key is gone');

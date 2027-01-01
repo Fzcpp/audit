@@ -340,7 +340,7 @@ test('M250 unsupported resolver methods fail closed with UNSUPPORTED_METHOD', ()
   const facade = makeFacade([{ selector: '.a', declarations: { color: '#000000' } }]);
   facade.resolveTree(doc([el('div', { className: 'a' })]), { viewport: { width: 100, height: 100 } });
   const unsupported = [
-    'getBoxExtras', 'getTableSpan', 'getCalcLengths', 'getMathLengthDecomps',
+    'getBoxExtras', 'getTableSpan', 'getCalcLengths',
     'getSideTables', 'setRules',
   ];
   for (const method of unsupported) {
@@ -353,6 +353,8 @@ test('M250 unsupported resolver methods fail closed with UNSUPPORTED_METHOD', ()
       method,
     );
   }
+  const mldProbe = (() => { try { facade.getMathLengthDecomps(el('div'), { viewport: { width: 100, height: 100 } }); return null; } catch (e) { return e; } })();
+  assert.ok(mldProbe === null || !(mldProbe instanceof StyleKernelResolverError && mldProbe.code === STYLE_KERNEL_RESOLVER_ERROR.UNSUPPORTED_METHOD), 'getMathLengthDecomps is supported (never UNSUPPORTED_METHOD stub)');
   // v1 record / side table producers are intentionally absent, not faked.
   assert.equal('setKeyframes' in facade, false);
   assert.equal('getKeyframes' in facade, false);

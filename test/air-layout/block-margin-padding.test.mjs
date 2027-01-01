@@ -1339,6 +1339,7 @@ test('hygiene: module sources are kernel-only (0 node: imports, LF) and test fil
       './kernel-common.mjs',
       './kernel-rules.mjs',
       './kernel-tree-encode.mjs',
+      './value-core-adapter.mjs',
       '../air-contracts/style-side-tables-kernel-codec.mjs',
       './style-core-adapter.mjs',
       './selector.mjs',

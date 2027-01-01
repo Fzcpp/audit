@@ -1784,7 +1784,7 @@ test('M57 negative: kernel row errors and facade lifecycle fail closed', () => {
   {
     const facade = makeFacade([{ selector: '.a', declarations: [['width', '1px']] }]);
     try {
-      const unsupported = ['getBoxExtras', 'getTableSpan', 'getCalcLengths', 'getMathLengthDecomps', 'getSideTables', 'setRules'];
+      const unsupported = ['getBoxExtras', 'getTableSpan', 'getCalcLengths', 'getSideTables', 'setRules'];
       for (const method of unsupported) {
         const err = captureThrow(() => facade[method]());
         assert.ok(err instanceof StyleKernelResolverError, `${method} throws`);
@@ -1792,6 +1792,7 @@ test('M57 negative: kernel row errors and facade lifecycle fail closed', () => {
         assert.equal(err.details.method, method, `${method} details.method`);
       }
       const view = createStyleKernelResolverView(facade);
+      assert.equal(typeof view.getMathLengthDecomps, 'function', 'view exposes getMathLengthDecomps');
       assert.equal('styleKernelMode' in view, false, 'view does not expose the removed styleKernelMode getter');
       assert.equal(view.styleKernelMode, undefined, 'removed view.styleKernelMode reads undefined');
       assert.equal(view.kernelFacade, facade, 'view keeps kernel facade identity');
