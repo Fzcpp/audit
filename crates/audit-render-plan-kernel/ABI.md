@@ -10,9 +10,20 @@ output table — from StyleRecord v2 paint rows plus gradient and transform
 side-table row inputs, and produces output byte-identical to the current JS
 reference on the covered feature set.
 
-No runtime wiring: `src/air-runtime/render-plan.mjs`, `src/air-render/batch.mjs`
-and the renderer are untouched. The crate is consumed only by its own Node
-parity/ABI tests under `test/air-render-plan-kernel/`.
+No runtime wiring: `src/air-runtime/render-plan-*.mjs` (the former monolithic
+`render-plan.mjs` is split into `render-plan-base/style/pseudo/pack/core/view`
+modules), `src/air-render/batch.mjs` and the renderer are untouched. The
+crate is consumed only by its own Node parity/ABI tests under
+`test/air-render-plan-kernel/`.
+
+> Artifact note: the standalone `crates/audit-render-plan-kernel/dist/`
+> directory is retired and not committed in the repo; every
+> `dist/audit_render_plan_kernel.wasm` size/sha256 entry below is historical
+> provenance only (a local dev build goes to the Cargo target directory). The
+> unified runtime loads only `crates/audit-core/dist/audit_core.wasm` (ABI 5,
+> 321 functions + 1 memory = 322 exports, caps 0x7ffffffe); historical ABI 1-4
+> core profiles and their `dist-v1`..`dist-v5` directories are retired and
+> deleted.
 
 M231 (Phase 4b next families, 2026-12-30) extends the `abi-v2` feature (export
 surface and behavior of the feature-off v1 artifact unchanged) with
@@ -40,8 +51,9 @@ of this document.
 
 M297 (2026-12-30) adds the default-off Cargo feature `abi-v4 = ["abi-v3"]`
 with the S2e filters / groups slice (68 functions / 71 exports with `abi-v4`
-on; the 43/46, 52/55 and 55/58 lower-profile surfaces and the committed
-feature-off `dist/` artifact stay unchanged): `air_render_set_blend` per-node
+on; the 43/46, 52/55 and 55/58 lower-profile surfaces and the standalone
+feature-off dev build stay unchanged; the crate `dist/` directory is retired
+and not committed): `air_render_set_blend` per-node
 blend/isolation input staging, full filter/backdrop state resolution
 (drop-shadow / url / non-identity colour steps, 8-step truncation, opacity
 alpha fold, backdrop RSS ignoring non-blur steps), group boundary markers
@@ -52,8 +64,9 @@ tables — see "ABI v4" at the end of this document.
 M335 (2026-12-30) adds the default-off Cargo feature `abi-v5 = ["abi-v4"]`
 with the S2d images / inline-SVG / `object-fit` / background `url()` layer
 slice on top of the `abi-v4` line (73 functions / 76 exports with `abi-v5`
-on; the 43/46, 52/55, 55/58 and 68/71 lower-profile surfaces and the committed
-feature-off `dist/` artifact stay unchanged): `air_render_set_resources` +
+on; the 43/46, 52/55, 55/58 and 68/71 lower-profile surfaces and the standalone
+feature-off dev build stay unchanged; the crate `dist/` directory is retired
+and not committed): `air_render_set_resources` +
 `air_render_resource_stride_u32` (16-u32 resource input table), StyleRecord v2
 word 119 `ImagesRow` decode (object-fit / object-position), `TEXTURE_QUAD`
 (kind 4) emission for legacy background images (role 13), IMG nodes (role 14)
@@ -103,31 +116,37 @@ stop append) and exposes `air_render_item_instance_range_count` / `_ptr` /
 
 All parity checks compare against the live JS implementation:
 
-- `src/air-runtime/render-plan.mjs`
-  - `visit` (:11752), `visitTextNode` (:11534), `paintBoxSurface` (:10553,
-    combined background+border path and the legacy single `GRAD_REF` gradient
-    path), `emitItem` (:9589)
-  - `classifyChildren` (:8377), `contentClipRect` (:8026), `resolveBoxRadii`
-    (:1323), `rectIntersectsClip` (:7608), `toScreenRect` (:7620)
-  - `normalizeGradient` (:7179), `resolveGradientStopOffsets` (:6588),
-    `radialGeometryOf` (:7285) with `parseRadialPosition` (:7229), and
-    `createGradientTableBuilder` (:7406, `addStops` / `build`)
-  - `renderPlanItemToInstanceFields` (:12025), `packRenderPlan` (:12550)
-  - Element transforms: `normalizeMatrix` (:1348),
-    `resolveStyleTransformSide` (:1625), `elementLocalTransform` (:9287),
-    `layoutBoxResolvedTransform` (:9272), `isPureTranslation` (:9282),
+- `src/air-runtime/render-plan-*.mjs` (the former monolithic
+  `src/air-runtime/render-plan.mjs` was split into `render-plan-base.mjs`,
+  `render-plan-style.mjs`, `render-plan-pseudo.mjs`, `render-plan-pack.mjs`,
+  `render-plan-core.mjs` and `render-plan-view.mjs`)
+  - `visit`, `visitTextNode`, `paintBoxSurface` (combined background+border
+    path and the legacy single `GRAD_REF` gradient path), `emitItem`
+  - `classifyChildren`, `contentClipRect`, `resolveBoxRadii`,
+    `rectIntersectsClip`, `toScreenRect`
+  - `normalizeGradient`, `resolveGradientStopOffsets`, `radialGeometryOf`
+    with `parseRadialPosition`, and `createGradientTableBuilder` (`addStops` /
+    `build`)
+  - `renderPlanItemToInstanceFields`, `packRenderPlan`
+    (`src/air-runtime/render-plan-pack.mjs`)
+  - Element transforms: `normalizeMatrix` (`src/air-runtime/render-plan-base.mjs`),
+    `resolveStyleTransformSide`, `elementLocalTransform`,
+    `layoutBoxResolvedTransform`, `isPureTranslation`,
     `resolveTransformPercentMatrix` + `cleanMatrix`
-    (`src/air-style/resolver.mjs` :1946 / :2052),
-    `normalizeTransformOriginRecord` (:4444), `resolveOriginAxisPx` (:4502),
-    `resolveTransformOriginPx` (:4526), and the `aMatLoc1` / `aMatLoc2`
-    packing slots (`renderPlanItemToInstanceFields` :12025).
-- `src/air-contracts/instance-layout.mjs`: `INSTANCE_ATTRIBS` (:41, 44 floats /
-  176 B), `writeInstance` (:73), `RENDER_KIND` (:57)
-- `src/air-render/batch.mjs`: `computeBatchesInto` (:4342), `groupInstances`
-  (:4503, default options)
+    (`src/air-style/transform-percent.mjs`; the legacy JS module
+    `src/air-style/resolver.mjs` was retired and removed — the Rust kernel
+    `air_style_resolve` / `src/air-style/value-core-adapter.mjs` is
+    canonical), `normalizeTransformOriginRecord`, `resolveOriginAxisPx`,
+    `resolveTransformOriginPx`, and the `aMatLoc1` / `aMatLoc2` packing slots
+    (`renderPlanItemToInstanceFields`).
+- `src/air-contracts/instance-layout.mjs`: `INSTANCE_ATTRIBS` (44 floats /
+  176 B), `writeInstance`, `RENDER_KIND`
+- `src/air-render/batch.mjs`: `computeBatchesInto`, `groupInstances` (default
+  options)
 - `src/air-contracts/style-record-v2.mjs` (layout words; SideRef words 108..119
-  are 1-based row ids, 0 = none) and
-  `src/air-style/style-record-v2-emit.mjs` `STYLE_V2_PAINT_WORD` (:178)
+  are 1-based row ids, 0 = none) and `STYLE_V2_PAINT_WORD`
+  (`src/air-contracts/style-side-tables-core.mjs`; the legacy JS module
+  `src/air-style/style-record-v2-emit.mjs` was retired and removed)
 
 The parity tests (`test/air-render-plan-kernel/parity.test.mjs`) assert:
 item rows deep-equal to a projection of JS `plan.items` (all numbers f32-rounded
@@ -372,8 +391,10 @@ the plan interns no stops). The parity harness maps a 0-based JS
 
 ## wasm ABI
 
-Standalone crate (`[workspace]`, cdylib + rlib, no dependencies), artifact
-`dist/audit_render_plan_kernel.wasm`, 0 imports. All exports take/return
+Standalone crate (`[workspace]`, cdylib + rlib, no dependencies); a local dev
+build emits `target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm`
+with 0 imports (the crate `dist/` directory is retired and not committed in
+the repo). All exports take/return
 u32/f32/pointers; no panics cross FFI (inputs validated before slicing).
 Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
 0 is invalid; freed handles return `STATUS_INVALID_HANDLE`.
@@ -801,10 +822,12 @@ slice; they are listed so no caller mistakes the prototype for full parity:
 
 ## Embedding in a shared core cdylib (`rlib` / `core_embed`)
 
-`Cargo.toml` declares `crate-type = ["cdylib", "rlib"]`. The standalone
-`dist/audit_render_plan_kernel.wasm` remains the canonical single-kernel
-artifact; `crates/audit-core` (or another embedding cdylib) instead depends on
-this crate as a path/rlib dependency and calls
+`Cargo.toml` declares `crate-type = ["cdylib", "rlib"]`. The standalone crate
+wasm is a local dev build target only (the crate `dist/` directory is retired
+and not committed); the unified runtime loads only
+`crates/audit-core/dist/audit_core.wasm` (ABI 5, 321 functions + 1 memory =
+322 exports, caps 0x7ffffffe). `crates/audit-core` (or another embedding
+cdylib) depends on this crate as a path/rlib dependency and calls
 `audit_render_plan_kernel::core_embed::init()` at least once:
 
 - Referencing the crate pulls the 43 `#[no_mangle] pub extern "C"`
@@ -835,9 +858,9 @@ this crate as a path/rlib dependency and calls
   wasm export.
 - `tests/core_embed.rs` covers the embed API, validates `init()` against live
   ABI sessions/staging, checks no extra `#[no_mangle]` / `#[export_name]`
-  exists in `src/`, and parses the committed wasm to assert 0 imports /
+  exists in `src/`, and parses the built wasm to assert 0 imports /
   46 exports (43 functions matching `V1_EXPORT_FUNCTION_NAMES` + `memory` +
-  `__data_end` / `__heap_base`); the committed standalone artifact stays the
+  `__data_end` / `__heap_base`); the historical standalone artifact stays the
   feature-off v1 build under all feature profiles, while the active
   `EXPORT_FUNCTION_NAMES` / `export_symbols()` table follows the enabled
   feature (52/55 under `abi-v2`, 55/58 under `abi-v3`, 68/71 under `abi-v4`,
@@ -849,17 +872,15 @@ this crate as a path/rlib dependency and calls
 cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Cargo.toml
 cargo build --release --target wasm32-unknown-unknown --offline --locked \
   --manifest-path crates/audit-render-plan-kernel/Cargo.toml
-cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm \
-  crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm
 node --test test/air-render-plan-kernel/*.test.mjs
 ```
 
-M231 (Phase 4b next families, 2026-12-30) rebuilt the committed feature-off
+M231 (Phase 4b next families, 2026-12-30) rebuilt the historical feature-off
 `dist/audit_render_plan_kernel.wasm` from the current tree: 124,727 B, sha256
 `039e165a78d31c068bac018e9f45a008d60b89e7b01544aa98c1102b2500cb53`, 0 imports,
 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`); identical
 across two fresh `CARGO_TARGET_DIR` offline `--locked` release rebuilds (the
-pre-M231 committed artifact was 124,754 B, sha256
+pre-M231 historical artifact was 124,754 B, sha256
 `a40fdd62fb5624661356ab73309a6daae3cfff2ad4e3a0be7ca2f041936dd8d7`; behavior
 is unchanged, the byte difference is codegen from the shared source changes
 that compile away under the feature-off configuration; size/sha are provenance
@@ -902,12 +923,12 @@ instead of aborting. M177 replaced that staging `Vec` with the shared
 storage with `try_reserve_exact`); the fail-closed null return and the
 canonical 64 MiB arena cap are preserved.
 
-Provenance (M127, 2026-12-29): committed `dist/audit_render_plan_kernel.wasm`
+Provenance (M127, 2026-12-29): historical `dist/audit_render_plan_kernel.wasm`
 is 122,163 B, sha256
 `af59047f9c4bc17e5500a19027497095d0122653c1eb88cc2f9c17977e2a2056`, 0 imports,
 43 function exports + `memory` / `__data_end` / `__heap_base` (46 exports); three
 fresh `CARGO_TARGET_DIR` offline `--locked` release rebuilds were byte-identical
-to the committed artifact (same sha256; size/sha are provenance only — no exact
+to the historical artifact (same sha256; size/sha are provenance only — no exact
 pin is asserted by tests). M97 added the `rlib` embedding API (`core_embed`)
 without changing the ABI version or export names; its artifact was 121,888 B,
 sha256 `f317c825c9c893bf866721c845117ba539492eb21b4dc6a2b6affe6c5e7ca129`
@@ -931,7 +952,7 @@ M206 (Phase 4 render ABI v2, 2026-12-30) adds the additive exports behind
 Cargo feature `abi-v2` (default off) — see "ABI v2" below. M210 (Phase 4b,
 2026-12-30) extends the `abi-v2` side-table consumption to shadows (word 109)
 and backgroundLayers (word 114) without changing the export surface. The
-committed feature-off `dist/audit_render_plan_kernel.wasm` was rebuilt by M210
+historical feature-off `dist/audit_render_plan_kernel.wasm` was rebuilt by M210
 from the current tree: 124,754 B, sha256
 `a40fdd62fb5624661356ab73309a6daae3cfff2ad4e3a0be7ca2f041936dd8d7`, 0 imports,
 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`);
@@ -1310,7 +1331,8 @@ code 24); `abi-v2.test.mjs` and `tests/core_embed.rs` export counts move from
 7 (core_embed) + 12 (fuzz) + 21 (plan_slice) passed; Rust feature-on 29
 (abi_v2) + 7 + 12 + 21 passed; `node --test test/air-render-plan-kernel/*.test.mjs`
 68 passed / 0 failed (8 new + 60 existing). Core rebuild
-(`crates/audit-core` feature-on `dist-v2`) follows after merge, out of this
+(`crates/audit-core` feature-on build; the historical `dist-v2` directory is
+retired and deleted) follows after merge, out of this
 mission's scope.
 
 ## ABI v3 — handoff segment consumers (Cargo feature `abi-v3`, M243)
@@ -1423,11 +1445,11 @@ still reject bit 20. `decode_style` surfaces `background_clip_text` on
 `decode_z_index` mirrors the same rev 0..3 gate. Rev4+ fails closed as
 `STATUS_PROTOCOL_ERROR` `style-record-invalid`.
 
-Provenance (M369, 2026-12-30): committed feature-off
+Provenance (M369, 2026-12-30): historical feature-off
 `dist/audit_render_plan_kernel.wasm` rebuilt from this tree: 165,900 B, sha256
 `55eb42490083ecb4998b962d5101765d066b405d86787d8ec494b8f8013703f6`,
 0 imports, 43 functions / 46 exports (size/sha are provenance only).
-Provenance (M447, 2026-12-31): committed feature-off
+Provenance (M447, 2026-12-31): historical feature-off
 `dist/audit_render_plan_kernel.wasm` rebuilt from this tree with rev3
 acceptance: 165,908 B, sha256
 `8d1b4e4f0caeb751f4e91f195dccd8268a2a5f006184048038e87bb4c236b597`,
@@ -1454,7 +1476,7 @@ reject rev4.
 (`air_render_set_side_tables_from_segment`,
 `air_render_set_styles_from_segment`,
 `air_render_set_tree_from_segments`); cfg splits are 43/46 (default), 52/55
-(`abi-v2` only), 55/58 (`abi-v3`). The committed standalone
+(`abi-v2` only), 55/58 (`abi-v3`). The historical standalone
 `dist/audit_render_plan_kernel.wasm` remains the feature-off artifact (43
 functions / 46 exports, 0 imports).
 
@@ -1498,7 +1520,7 @@ with no Rust artifact built; 22 tests skip when the feature artifacts are
 absent).
 
 Provenance (M243, 2026-12-30): the default-feature source changed (cfg splits
-in `style.rs` / `core_embed.rs`), so the committed feature-off
+in `style.rs` / `core_embed.rs`), so the historical feature-off
 `dist/audit_render_plan_kernel.wasm` was rebuilt from this tree: 124,727 B,
 sha256 `70f0d0544f54b6206a14d49ca44c64f27f508957f9595c17d35e82c7dc6ac35f`,
 0 imports, 46 exports (43 functions + `memory` / `__data_end` /
@@ -1512,15 +1534,16 @@ bytes depend on source path/toolchain, size/sha are provenance only.) The
 `abi-v3` feature-on parity artifact (not committed; built for
 `test/air-render-plan-kernel/abi-v3-handoff.test.mjs`) is 283,119 B, sha256
 `d213aa5079ccf4814aa6715f8f694d95595d76308c2ae9170dda62cea81324ee`,
-0 imports, 58 exports (55 functions). Core rebuild (`crates/audit-core`
-`abi-v3` / `dist-v3`) follows after the S5-1/S5-2/S5-5 missions, out of this
+0 imports, 58 exports (55 functions). Core rebuild (the historical
+`abi-v3` / `dist-v3` directory is retired and deleted) follows after the
+S5-1/S5-2/S5-5 missions, out of this
 mission's scope.
 
 ## Pseudo elements (M258, default + abi-v2 + abi-v3 surface unchanged)
 
 M258 extends the tree input with node kind 2 (`::before` / `::after`) and the
 output with pseudo / placeholder item markers, mirroring JS `visitPseudo` and
-`emitPseudoContent` (`src/air-runtime/render-plan.mjs`). No export is added:
+`emitPseudoContent` (`src/air-runtime/render-plan-pseudo.mjs`). No export is added:
 the feature-off artifact stays 43 functions / 46 exports, `abi-v2` 52/55 and
 `abi-v3` 55/58.
 
@@ -1662,7 +1685,7 @@ the feature-off artifact stays 43 functions / 46 exports, `abi-v2` 52/55 and
   text layers) + textExtras stroke/fill on pseudo box, placeholder and glyph
   items.
 - JS `test/air-render-plan-kernel/pseudo.test.mjs` (13 tests, feature-off
-  committed dist): JS-oracle parity via `assertParity` for before/after box
+  historical dist): JS-oracle parity via `assertParity` for before/after box
   paint + opacity, z-index ordering, placeholder content box/radius/color,
   CSS content string literal / counter() / none / empty content forms,
   origin opacity accumulation + layout-box fallback + display:none origin /
@@ -1691,8 +1714,8 @@ the feature-off artifact stays 43 functions / 46 exports, `abi-v2` 52/55 and
 
 ### Provenance (M258, 2026-12-30)
 
-The default-feature source changed (pseudo node handling), so the committed
-feature-off `dist/audit_render_plan_kernel.wasm` was rebuilt from this tree:
+The default-feature source changed (pseudo node handling), so the historical
+feature-off `dist/audit_render_plan_kernel.wasm` (retired, not committed) was rebuilt from this tree:
 134,954 B, sha256
 `ce437a02ee854bab8edb4a72272ec68ae59656c07b5ed25b5fd52c53f8f7561b`, 0
 imports, 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`),
@@ -1942,8 +1965,8 @@ Exact semantics pinned by the M262 parity tests:
 ### Provenance (M262, 2026-12-30)
 
 The default-feature source changed (cfg-gated clip attachment paths and cfg
-gating of the text-node item-start bookkeeping in `plan.rs`), so the committed
-feature-off `dist/audit_render_plan_kernel.wasm` was rebuilt from this tree:
+gating of the text-node item-start bookkeeping in `plan.rs`), so the historical
+feature-off `dist/audit_render_plan_kernel.wasm` (retired, not committed) was rebuilt from this tree:
 134,954 B, sha256
 `32ee0409d8f6422287070bfd6dec5bbeceb0932ea379b255d61f8a0323f5ec4a`, 0
 imports, 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`),
@@ -1955,9 +1978,9 @@ artifacts (not committed): `abi-v2` 290,209 B, sha256
 `f022923d863b6003397134eb1a576dbcac0d2fa84eb4d74738f32d0154b94ac5`, 0
 imports, 55 exports (52 functions); `abi-v3` 296,149 B, sha256
 `7cbbce3a1f3e7e51b859c670c2d6d4277b355106257195248fda216963893b40`, 0
-imports, 58 exports (55 functions). Core rebuild (`crates/audit-core`
-`abi-v3` / `dist-v3`) follows after the S5 missions, out of this mission's
-scope.
+imports, 58 exports (55 functions). Core rebuild (the historical
+`abi-v3` / `dist-v3` directory is retired and deleted) follows after the S5
+missions, out of this mission's scope.
 
 
 ## S2c — text decoration / selection / ellipsis / text gradient (M268, default + abi-v2 + abi-v3 surface unchanged)
@@ -2166,7 +2189,7 @@ The kernel gradient table is not interned for text gradients (JS
   (invalid-rect) glyph rows with unknown flag bits still failing
   `glyph-flags-invalid` (every staged glyph row validates bits 3..31).
 - JS `test/air-render-plan-kernel/s2c-text.test.mjs` (11 JS-oracle parity +
-  negative tests, feature-off committed dist): decoration solid underline,
+  negative tests, feature-off historical dist): decoration solid underline,
   15 line/style combinations, auto thickness/offset/color/opacity, selection
   declared/default records, ellipsis probe-descriptor truncation,
   already-present keep-run + fallthrough, legacy UV proxy descriptor, text
@@ -2224,7 +2247,7 @@ Review r1 P1 fixes (`src/air-runtime/render-plan-core.mjs`):
 ### Provenance (M268, 2026-12-30; r1 rework rebuild)
 
 The default-feature source changed (S2c text paths + staged glyph-flags
-validation), so the committed feature-off
+validation), so the historical feature-off
 `dist/audit_render_plan_kernel.wasm` was rebuilt from the r1 tree:
 165,656 B, sha256
 `1c47c53e096ee535a9f9b9ee36140e03e84c39b9a1468a67e6c255a51dfb7ef2`, 0
@@ -2481,11 +2504,11 @@ Backdrop rows never produce filter-state / step / function descriptor rows.
 `core_embed::EXPORT_FUNCTION_COUNT` = 68, `WASM_EXPORT_COUNT` = 71,
 `EXPORT_FUNCTION_NAMES` / `export_symbols()` include the 13 new names sorted;
 cfg splits are 43/46 (default), 52/55 (`abi-v2` only), 55/58 (`abi-v3` without
-`abi-v4`), 68/71 (`abi-v4`). The committed standalone
-`dist/audit_render_plan_kernel.wasm` remains the feature-off artifact (43
-functions / 46 exports, 0 imports) and is NOT modified by M297; no abi-v4 wasm
-dist artifact is committed. Core profile wiring (`crates/audit-core`) is a
-separate slice.
+`abi-v4`), 68/71 (`abi-v4`). The historical standalone
+`dist/audit_render_plan_kernel.wasm` (retired, not committed) remained the
+feature-off artifact (43 functions / 46 exports, 0 imports) and was NOT
+modified by M297; no abi-v4 wasm dist artifact was committed. Core profile
+wiring (`crates/audit-core`) is a separate slice.
 
 ### Behavior notes for the v2 / v3 profiles
 
@@ -2548,7 +2571,7 @@ pre-existing stale UST1 fixture pins in `abi-v2.test.mjs`).
 
 ### Provenance (M297, 2026-12-30)
 
-The committed feature-off `dist/audit_render_plan_kernel.wasm` is NOT modified
+The historical feature-off `dist/audit_render_plan_kernel.wasm` is NOT modified
 by M297 (sha256
 `1c47c53e096ee535a9f9b9ee36140e03e84c39b9a1468a67e6c255a51dfb7ef2`, 165,656 B,
 46 exports). Feature-on artifacts built for the JS suite (not committed):
@@ -2563,7 +2586,7 @@ artifacts of the same 165,656 B with byte-identical `type` / `function` /
 `table` / `memory` / `global` / `export` / `elem` / `code` sections (the
 143,113-byte code section is byte-identical); only the data section differs in
 62 bytes, all of them panic `Location` line-number fields shifted because M297
-edits add lines in `src/plan.rs` (no code or behavior change). The committed
+edits add lines in `src/plan.rs` (no code or behavior change). The historical
 artifact additionally embeds its original checkout path
 (`...\.tower\worktrees\wt-268\crates\audit-arena\src\lib.rs`) through the same
 panic `Location` data; rebuilding at another path (e.g. `wt-297`) changes that
@@ -2748,7 +2771,7 @@ to the JS `resourceId`/`src` strings and uses `itemIndex` / `layerIndex` /
 `EXPORT_FUNCTION_NAMES` / `export_symbols()` include the 5 new names sorted;
 cfg splits are 43/46 (default), 52/55 (`abi-v2` only), 55/58 (`abi-v3`
 without `abi-v4`), 68/71 (`abi-v4` without `abi-v5`), 73/76 (`abi-v5`). The
-committed standalone `dist/audit_render_plan_kernel.wasm` remains the
+historical standalone `dist/audit_render_plan_kernel.wasm` remains the
 feature-off artifact (43 functions / 46 exports, 0 imports) and is NOT
 modified by M335; no abi-v5 wasm dist artifact is committed. Core profile
 wiring (`crates/audit-core`) and the adapter staging slice (S2d-3) are
@@ -2823,7 +2846,7 @@ abi-v5 artifact built passes all tests except the pre-existing stale
 
 ### Provenance (M335, 2026-12-30)
 
-The committed feature-off `dist/audit_render_plan_kernel.wasm` is NOT modified
+The historical feature-off `dist/audit_render_plan_kernel.wasm` is NOT modified
 by M335 (sha256
 `1c47c53e096ee535a9f9b9ee36140e03e84c39b9a1468a67e6c255a51dfb7ef2`, 165,656 B,
 46 exports). The `abi-v5` feature-on artifact built for the JS suite (not
@@ -2836,7 +2859,7 @@ are path / toolchain provenance, not behavior (same caveat as M243/M297).
 
 M346 (2026-12-30) replaces the `FEATURE_VISIBILITY` (15) fail-closed reject
 with the JS oracle's `visibility` semantics on every feature profile. No
-export, stride or ABI version changes: the committed feature-off artifact
+export, stride or ABI version changes: the historical feature-off artifact
 stays 43 functions / 46 exports / 0 imports, `abi-v2` 52/55, `abi-v3` 55/58,
 `abi-v4` 68/71, `abi-v5` 73/76.
 
@@ -2972,7 +2995,7 @@ stays 43 functions / 46 exports / 0 imports, `abi-v2` 52/55, `abi-v3` 55/58,
 
 ### Provenance (M346, 2026-12-30; r1 rework)
 
-Committed feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
+Historical feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
 tree: **165,864 B**, sha256
 `dd5ee027a6d52fc0cde5bc0dec34b99465204b9b4585f3f3be9998a265c6c2e1`, 0 imports,
 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`); two fresh
@@ -2985,8 +3008,9 @@ are provenance only — no exact pin is asserted by tests. The r1 rework adds
 `DecodedStyle::side_ref_non_paint_feature` (first non-paint-only unsupported
 SideRef word) and the hidden-element mixed-row rejection. `core_embed` export
 counts are unchanged (43/52/55/68/73 functions, 46/55/58/71/76 exports), so
-`crates/audit-core` is not touched by this mission (the core rebuild that
-embeds this kernel into `dist-v2` / `dist-v3` is a follow-up).
+`crates/audit-core` is not touched by this mission (the historical core
+rebuild that embedded this kernel into the retired `dist-v2` / `dist-v3`
+directories is a follow-up; those directories are deleted).
 
 ## ABI v6 — S2f conic / repeating tiled-clipped / unit context (Cargo feature `abi-v6`, M378)
 
@@ -3179,12 +3203,12 @@ pin failing.
 
 ### Provenance (M378, 2026-12-30)
 
-Committed feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
+Historical feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
 tree: **165,900 B**, sha256
 `f3288340069da56c3cf8c1ce2a16b12103742c9a63634f29ffebfd63ba32bd1d`, 0 imports,
 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`); two fresh
 `CARGO_TARGET_DIR` offline `--locked` release rebuilds were byte-identical
-(same sha256). The pre-M378 committed artifact was 165,900 B, sha256
+(same sha256). The pre-M378 historical artifact was 165,900 B, sha256
 `55eb42490083ecb4998b962d5101765d066b405d86787d8ec494b8f8013703f6`; the
 rebuilt bytes differ in 77 bytes of function indices (the
 `emit_gradient_item -> usize` return and the abi-v6 cfg-gated code shift
@@ -3365,12 +3389,12 @@ ranges, gradient table prefix, batches via `groupInstances` and draw map.
 
 ### Provenance (M381, 2026-12-30)
 
-Committed feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
+Historical feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
 tree: **165,900 B**, sha256
 `b85dbaa23978dc95286642cee26b04381ff39ae88cef74edba9f77df2bf32a85`, 0
 imports, 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`);
 two fresh empty `CARGO_TARGET_DIR` offline `--locked` release rebuilds were
-byte-identical (same sha256). The pre-M381 committed artifact was 165,900 B,
+byte-identical (same sha256). The pre-M381 historical artifact was 165,900 B,
 sha256 `f3288340069da56c3cf8c1ce2a16b12103742c9a63634f29ffebfd63ba32bd1d`
 (same size / exports; a clean `4875c41a` rebuild in this environment also
 differs, `7e2b7e1359894acac4234cbbeb311b80cb1127af1d2705b123b4c520abc53e9e`,
@@ -3485,7 +3509,8 @@ without `abi-v4`), 68/71 (`abi-v4` without `abi-v5`), 73/76 (`abi-v5`
 without `abi-v6`), 77/80 (`abi-v6` without `abi-v7`), 80/83 (`abi-v7`
 without `abi-v8`), 82/85 (`abi-v8`). `crates/audit-core` is NOT touched by
 M390: enabling `audit-render-plan-kernel/abi-v8` in a core profile and
-updating the pinned core export tables / dist-v2..v4 rebuild is a follow-up.
+updating the pinned core export tables / historical `dist-v2`..`dist-v4`
+rebuild is a follow-up (those directories are retired and deleted).
 
 ### Build / test (M390)
 
@@ -3527,12 +3552,12 @@ the base commit `923f22e0` with `ust1-non-canonical-field-mask`.
 
 ### Provenance (M390, 2026-12-30)
 
-Committed feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
+Historical feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
 tree: **165,900 B**, sha256
 `04243b9de73745751268a7887529bc1f71748db6e37396010b5c68f45a77dd0c`, 0
 imports, 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`);
 two fresh empty `CARGO_TARGET_DIR` offline `--locked` release rebuilds were
-byte-identical (same sha256). The pre-M390 committed artifact was 165,900 B,
+byte-identical (same sha256). The pre-M390 historical artifact was 165,900 B,
 sha256 `b85dbaa23978dc95286642cee26b04381ff39ae88cef74edba9f77df2bf32a85`
 (a base `923f22e0` rebuild in this environment gives
 `21f41a0a4ea193800364e80eedfd0a7dca133415f913d132c0067bb43176c78e`, so the
@@ -3665,11 +3690,11 @@ base commit with `ust1-non-canonical-field-mask`.
 
 ### Provenance (M415, 2026-12-30)
 
-Committed feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
+Historical feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
 tree: **165,900 B**, sha256
 `bd93c869b1d0d9a0e0eae5318566ee1ebded3d2acb5cef8e3eb2e9a3a1c1126a`, 0
 imports, 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`);
-size is unchanged from the pre-M415 committed artifact (165,900 B, sha256
+size is unchanged from the pre-M415 historical artifact (165,900 B, sha256
 `04243b9de73745751268a7887529bc1f71748db6e37396010b5c68f45a77dd0c`), the sha
 difference is toolchain provenance only (no feature-off code path changed).
 The `abi-v9` feature-on artifact built for the JS suite (not committed, no new
@@ -3826,11 +3851,11 @@ lower-profile export counts when a higher feature is enabled.
 
 ### Provenance (M424, 2026-12-30)
 
-Committed feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
+Historical feature-off `dist/audit_render_plan_kernel.wasm` rebuilt from this
 tree: **165,900 B**, sha256
 `496f8d57f6c041ea39dc62a0224979d91f9ab60d6561e38b640fbf33dc399d36`, 0
 imports, 46 exports (43 functions + `memory` / `__data_end` / `__heap_base`);
-size is unchanged from the pre-M424 committed artifact (165,900 B, sha256
+size is unchanged from the pre-M424 historical artifact (165,900 B, sha256
 `bd93c869b1d0d9a0e0eae5318566ee1ebded3d2acb5cef8e3eb2e9a3a1c1126a`), the 56
 differing bytes are the embedded absolute worktree path (`wt-415` in the base
 artifact vs `wt-424` here; no feature-off code path changed, all M424 code is
@@ -3958,7 +3983,7 @@ higher feature): `tests/abi_v2.rs js_encoded_ust1_fixture_decodes_and_resolves`
 
 ### Provenance (M478, 2026-12-31)
 
-Committed feature-off `dist/audit_render_plan_kernel.wasm` is NOT rebuilt by
+Historical feature-off `dist/audit_render_plan_kernel.wasm` is NOT rebuilt by
 M478 (all new code is `cfg(feature = "abi-v11")`): stays **165,908 B**, sha256
 `8d1b4e4f0caeb751f4e91f195dccd8268a2a5f006184048038e87bb4c236b597`, 0
 imports, 46 exports. A feature-off release rebuild from this tree for sanity
@@ -4085,8 +4110,9 @@ without `abi-v8`), 82/85 (`abi-v8` without `abi-v9`), 85/88 (`abi-v9`
 without `abi-v10`), 88/91 (`abi-v10` without `abi-v11`), 91/94 (`abi-v11`
 without `abi-v12`), 94/97 (`abi-v12`). `crates/audit-core` is NOT touched by
 M488: enabling `audit-render-plan-kernel/abi-v12` in a core profile and
-updating the pinned core export tables / dist rebuild is a follow-up (next
-wave links abi-v12 into core dist-v5 and consumes the table in assembly).
+updating the pinned core export tables / dist rebuild is a follow-up (the
+historical `dist-v5` directory is retired and deleted; the unified runtime
+loads only `crates/audit-core/dist/audit_core.wasm`).
 
 ### Build / test (M488)
 
@@ -4109,7 +4135,7 @@ and multi-layer indexes are preserved; empty table without conic layers and
 cleared on a failed build; fail-closed on unsupported angle unit / auto stop
 unit (feature 7) and non-conic layer (no row); linear (calc) center unit
 carries `pxTerm`; module constant consistency. JS
-`test/air-render-plan-kernel/abi-v12-bg-conic.test.mjs` (8 tests): committed
+`test/air-render-plan-kernel/abi-v12-bg-conic.test.mjs` (8 tests): historical
 feature-off dist structure (46 exports / 43 functions / 0 imports, no abi-v12
 exports — never skips); abi-v12 surface (94/97, 0 imports, stride 16, abi
 version 3); header + stop parity; omitted angle / repeating flags / negative
@@ -4123,7 +4149,7 @@ and the lower-profile export-count arms in `tests/abi_v5.rs` / `abi_v6.rs` /
 
 ### Provenance (M488, 2026-12-31)
 
-Committed feature-off `dist/audit_render_plan_kernel.wasm` is NOT rebuilt by
+Historical feature-off `dist/audit_render_plan_kernel.wasm` is NOT rebuilt by
 M488 (all new code is `cfg(feature = "abi-v12")`): stays **165,908 B**, sha256
 `8d1b4e4f0caeb751f4e91f195dccd8268a2a5f006184048038e87bb4c236b597`, 0
 imports, 46 exports. A feature-off release rebuild from this tree for sanity
@@ -4272,10 +4298,10 @@ pointer validation (null in/out -> `OOB`, misaligned in/out -> `MISALIGNED`,
 misaligned output untouched, off-wasm raw u32 entry -> `OOB`); module
 constant consistency. JS
 `test/air-render-plan-kernel/abi-v13-group-bounds.test.mjs` (8 tests,
-self-contained; committed feature-off dist structure never skips, feature
+self-contained; historical feature-off dist structure never skips, feature
 wasm checks skip unless `out/abi-v13/audit_render_plan_kernel.wasm` or
 `AUDIT_ABI_V13_WASM` is present): 46 exports / 43 functions / 0 imports and no
-abi-v13 exports in committed dist; abi-v13 surface (101/104, 0 imports,
+abi-v13 exports in historical dist; abi-v13 surface (101/104, 0 imports,
 strides 8/5, abi version 1, max dim 16384); >= 150 outset differential cases
 against JS `shadowOutsetFor` / `filterBlurOutset` (rel `<= 1e-5`), inset
 sentinel, non-finite `16384`, huge finite unclamped; 120 differential bounds
@@ -4295,7 +4321,7 @@ and the lower-profile export-count arms in `tests/abi_v5.rs` / `abi_v6.rs` /
 
 ### Provenance (M506, 2026-12-31)
 
-Committed feature-off `dist/audit_render_plan_kernel.wasm` is NOT rebuilt by
+Historical feature-off `dist/audit_render_plan_kernel.wasm` is NOT rebuilt by
 M506 (all new code is `cfg(feature = "abi-v13")`): stays **165,908 B**, 0
 imports, 46 exports (43 functions). The `abi-v13` feature-on artifact built
 for the JS suite is not committed (no new wasm dist added). Size / sha are

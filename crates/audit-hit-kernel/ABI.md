@@ -2,36 +2,36 @@
 
 Pure-Rust, dependency-free implementation of the `air_hit_*` hit-test
 namespace designed in M199 §4, with the hit-test traversal ported from the
-unique M194 canonical JS oracle (`src/air-input/hit-test.mjs`, re-exported
-through `src/air-vnode/hit-test.mjs`).
+unique M194 canonical JS oracle (`src/air-input/hit-test.mjs`; the legacy
+`src/air-vnode/hit-test.mjs` re-export module was retired and removed).
 
-Status: standalone crate with a cdylib artifact (`dist/audit_hit_kernel.wasm`)
-for cross-language parity, also linked as an rlib into `crates/audit-core`
-under Cargo feature `abi-v2` (core ABI v2/v3 artifacts carry the eleven
-`air_hit_*` exports with `CAP_HIT_TEST = 0x100`). The core v1 module stays at
-112 exports: linking with `default-features = false` compiles the crate
-without the `wasm-abi` feature so zero `air_hit_*` exports leak into a v1
-embedding; the core ABI v2 cutover enables `wasm-abi` and calls
-`core_embed::init()`. Note: the committed `crates/audit-core/dist-v2|dist-v3`
-artifacts are rebuilt in core missions — re-run the core build after kernel
-semantic changes to publish them.
+Status: standalone crate linked as an rlib into `crates/audit-core`; the
+unified runtime loads only `crates/audit-core/dist/audit_core.wasm` (ABI 5,
+321 functions + 1 memory = 322 exports, caps 0x7ffffffe) carrying the eleven
+`air_hit_*` exports with `CAP_HIT_TEST = 0x100`. The crate's own
+`crates/audit-hit-kernel/dist` artifact and the historical ABI 1-4 core
+profiles (`crates/audit-core/dist-v1`..`dist-v5`) are retired and deleted.
+The core v1 module stayed at 112 exports: linking with `default-features =
+false` compiles the crate without the `wasm-abi` feature so zero `air_hit_*`
+exports leak into a v1 embedding; the core ABI v2 cutover enables `wasm-abi`
+and calls `core_embed::init()`.
 
 License: PolyForm Noncommercial 1.0.0 (same as `lowpoly-game`).
 
 ## Provenance and artifact
 
-- `dist/audit_hit_kernel.wasm` — standalone cdylib build, **0 imports**,
-  **14 exports** (11 `air_hit_*` functions + `memory`, `__data_end`,
-  `__heap_base`), 62,450 B,
-  sha256 `1de9a1ce32860f90774ef90dcc4b2045e82d38107e0ac3f28876a0d017e1b38b`
-  (M277 rebuild: unresolved-origin fallback + no epsilon zeroing).
-  Rebuild (byte-identical on a second clean `CARGO_TARGET_DIR`):
+- Standalone cdylib build (local dev target only; the crate `dist/` directory
+  is retired and not committed in the repo): **0 imports**, **14 exports**
+  (11 `air_hit_*` functions + `memory`, `__data_end`, `__heap_base`). The
+  historical M277 artifact was 62,450 B, sha256
+  `1de9a1ce32860f90774ef90dcc4b2045e82d38107e0ac3f28876a0d017e1b38b`
+  (unresolved-origin fallback + no epsilon zeroing); size/sha are provenance
+  only. Rebuild locally into the Cargo target directory (byte-identical on a
+  second clean `CARGO_TARGET_DIR`):
 
   ```
   cargo build --release --offline --locked --target wasm32-unknown-unknown \
     --manifest-path crates/audit-hit-kernel/Cargo.toml
-  cp crates/audit-hit-kernel/target/wasm32-unknown-unknown/release/audit_hit_kernel.wasm \
-     crates/audit-hit-kernel/dist/audit_hit_kernel.wasm
   ```
 
 - `--no-default-features` wasm build exports only `memory`, `__data_end`,
@@ -383,10 +383,11 @@ Rules implemented in the same shape as `src/air-input/hit-test.mjs`:
 
 ## Out of scope / host responsibilities
 
-- The committed `crates/audit-core/dist-v2|dist-v3` artifacts link this crate
-  (feature `abi-v2`) and are rebuilt in core missions; this crate's own
-  `dist/audit_hit_kernel.wasm` is rebuilt in the same commit as its Rust
-  sources.
+- The unified core `crates/audit-core/dist/audit_core.wasm` (ABI 5, 321
+  functions + 1 memory = 322 exports, caps 0x7ffffffe) links this crate and is
+  rebuilt in core missions; this crate's own standalone `dist/` artifact is
+  retired (not committed), and a local dev build is produced in the Cargo
+  target directory.
 - No tag strings in HIT1: the host adapter maps `template` and
   never-rendered tags (`script`, `style`, `head`, `meta`, `link`, `title`,
   `base`) to absent nodes or node flag bit 1 (`display: none` override).

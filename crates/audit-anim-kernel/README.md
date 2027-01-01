@@ -5,8 +5,11 @@ sampling (M199 §6, M203): namespace `air_anim_*`, ABI version 1, 12 exports,
 0 imports, capability bit `CAP_ANIM` (`0x400`). Linked into `audit-core`
 under the core `abi-v2` / `abi-v3` profiles (12 `air_anim_*` exports); since
 M307 those profiles also enable the `anim-v2` extension flags. The crate
-ships its own `cdylib`/`rlib` build, `core_embed` embedding surface and
-committed standalone `dist/audit_anim_kernel.wasm` (default features).
+ships its own `cdylib`/`rlib` build and `core_embed` embedding surface; the
+standalone `crates/audit-anim-kernel/dist` artifact is retired (not committed
+in the repo), and the unified runtime loads only
+`crates/audit-core/dist/audit_core.wasm` (ABI 5, 321 functions + 1 memory =
+322 exports, caps 0x7ffffffe).
 
 ## What it does
 
@@ -94,8 +97,8 @@ can replace the include without behaviour changes.
 
 The CSS Easing Level 1 engine (`linear` / bezier keywords /
 `cubic-bezier()` / `steps()` with all six positions) is ported in
-`src/easing.rs` from `src/transition/easing.mjs` (that engine is not part of
-`values.rs` and has no Rust port yet).
+`src/easing.rs` from the legacy JS `src/transition/easing.mjs`; that JS module
+was retired and removed, and the Rust kernel port is canonical.
 
 ## Modules
 
@@ -127,13 +130,11 @@ cargo test --offline --locked --manifest-path crates/audit-anim-kernel/Cargo.tom
 # Rust tests with the opt-in anim-v2 ABI extension (context + metadata)
 cargo test --offline --locked --features anim-v2 --manifest-path crates/audit-anim-kernel/Cargo.toml
 
-# Standalone wasm (deterministic release build)
+# Standalone wasm (deterministic local dev build; not committed in the repo)
 cargo build --release --target wasm32-unknown-unknown --offline --locked \
   --manifest-path crates/audit-anim-kernel/Cargo.toml
-cp crates/audit-anim-kernel/target/wasm32-unknown-unknown/release/audit_anim_kernel.wasm \
-  crates/audit-anim-kernel/dist/audit_anim_kernel.wasm
 
-# JS ABI / parity / negative / hygiene suites (need the committed dist wasm)
+# JS ABI / parity / negative / hygiene suites (load the unified core wasm)
 node --test test/air-anim-kernel/
 ```
 
@@ -144,44 +145,14 @@ initializer for future linking into `audit-core` (`CAP_ANIM = 0x400`).
 flags without changing the 12-function export surface; the default build
 rejects flag bits 2/3 as unknown.
 
-Committed dist provenance: `dist/audit_anim_kernel.wasm` 15 exports
-(12 functions + `memory` / `__data_end` / `__heap_base`), 0 imports,
-470,077 B, sha256
-`ab73945be05c03c8d318a10cfef3b21d56f8eddb1c5653fdaa49e90eca0dbc28`
-(M435 rebuild accepting StyleRecord v2 schema rev 2 rows: words 126/127
-extras payload validated against the rev2 known mask `0xFFFFF` + enum ranges
-+ textGradient presence bit, rev1/rev2 word 125 rule kept, `output.rs`
-recomputes word 125 for `schema_rev >= 1`; built in-place from worktree
-wt-435 with two fresh `CARGO_TARGET_DIR`s producing identical bytes; export
-surface 15 exports / 12 functions / 0 imports unchanged; M435 also
-deterministically rebuilt `crates/audit-core/dist-v2` (2,358,756 B),
-`dist-v3` (2,404,605 B), `dist-v4` (2,439,332 B) and `dist-v5` (2,597,230 B)
-with the frozen 12-function `air_anim_*` surface; previous M295 rebuild
-provenance: 469,859 B, sha256
-`7791d3115b210e8a518fc494d97ee67dde31dd35948e6e301ad61b69ccca5f89`
-(adding the M272 `contract.rs` path include required by the
-M272 `values.rs` `crate::contract::*` alignment/vertical-align keyword
-checks; built in-place from worktree wt-295 with two fresh
-`CARGO_TARGET_DIR`s producing identical bytes; export surface 15 exports /
-12 functions / 0 imports unchanged; unchanged by M307, which enabled
-`anim-v2` only in the unified core `abi-v2`/`abi-v3` profiles and rebuilt
-`crates/audit-core/dist-v2` (2,349,007 B) and `dist-v3` (2,394,631 B) with
-the 12-function surface unchanged; previous M279 rebuild with default
-features: 469,859 B, sha256
-`d17954014dd009199fed5f0b6b7afa25ddd183114fea90d9bbde812aca64873d` — same
-size, the sha differs because builds embed the checkout source path (see
-ABI.md); the M279 `anim-v2` feature build is 480,334 B, sha256
-`420a501cfa1dbced7f713454c95f926f6c359d6035d5a73c7ee6cebb5499cdde`, same
-15 exports / 0 imports, not committed; previous M244 rebuild after adding
-the `grid.rs` path include required by the M236 `values.rs` grid shorthand
-expansion: 468,851 B, sha256
-`214b1e0eab2d90e1e4071ca7d9cbd0f03768fc5d2f32d46b4d595a967b4713d6`;
-previous M224 rebuild against the renumbered audit-ust1 gridTracks mask:
-439,021 B, sha256
-`06ac74b2382396ef203b8dd2a1e96e7469fe5c2c4b1459d973b0ee57eefbce64`;
-previous M203 rework r1 provenance: 438,173 B, sha256
-`f61d8671343d989ac9e5117ec23fa480231e994a95f1a302f3b5aea12f202bb9`;
-see ABI.md for the cross-checkout path caveat).
+Standalone dist provenance is historical only: the standalone
+`crates/audit-anim-kernel/dist/audit_anim_kernel.wasm` artifact and the
+unified core `dist-v1`..`dist-v5` directories are retired and deleted (not
+present in the repository). Earlier revisions recorded per-mission sizes and
+sha256 values for those artifacts; they are provenance only. The unified
+runtime loads only `crates/audit-core/dist/audit_core.wasm` (ABI 5, 321
+functions + 1 memory = 322 exports, caps 0x7ffffffe), which links this crate
+with `anim-v2` enabled.
 
 ## Known scope limits (as delivered)
 
@@ -206,10 +177,12 @@ see ABI.md for the cross-checkout path caveat).
 - The JS production adapter (`src/air-runtime/anim-kernel-adapter.mjs`) and
   JS tests (`test/air-anim-kernel/**`) do not consume the `anim-v2` flags
   yet; wiring them is a follow-up outside this crate.
-- Wired into `audit-core` since M211 (core `abi-v2` / `abi-v3` profiles,
-  `default-features = false` + `wasm-abi`, frozen 12-function surface). M307
-  also enables `anim-v2` inside core `abi-v2` (inherited by `abi-v3`), so
-  the committed `dist-v2`/`dist-v3` cores accept flag bits 2/3; the
-  standalone `dist/audit_anim_kernel.wasm` remains a default-features build
-  and rejects them. Host/runtime sampler wiring of the extension flags is a
-  separate follow-up (adapter scope).
+- Wired into `audit-core` (`default-features = false` + `wasm-abi`, frozen
+  12-function surface). The unified core enables `anim-v2`, so the current
+  unified runtime `crates/audit-core/dist/audit_core.wasm` (ABI 5, 321
+  functions + 1 memory = 322 exports, caps 0x7ffffffe) accepts flag bits 2/3;
+  the historical ABI 1-4 profiles and `dist-v1`..`dist-v5` directories are
+  retired and deleted, and the standalone crate `dist/` artifact is retired
+  (not committed; a local dev build remains default-features and rejects
+  them). Host/runtime sampler wiring of the extension flags is a separate
+  follow-up (adapter scope).
