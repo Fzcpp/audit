@@ -1,7 +1,7 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
+import { AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/errors.mjs';
 import { readHitStyleExclusion } from '../../src/air-input/hit1-pack.mjs';
 import { STYLE_V2_KIND, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { POINTER_EVENTS, VISIBILITY } from '../../src/air-contracts/style-contract.mjs';

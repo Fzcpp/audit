@@ -28,7 +28,7 @@ import {
   wrapAdapterHost,
 } from '../../tools/browser-adapter/runtime/air-adapter.mjs';
 import { isRenderPlanCoreAdapter, resolveRuntimeRenderPlanCore } from '../../src/air-runtime/render-plan-core.mjs';
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+import { createAirGameBoot } from '../../src/air-web-boot/boot.mjs';
 import { bakeFontAssetSync } from '../../tools/font-asset-bake/bake-font-asset.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { buildTestTtf, createFake2DContext, createFakeEnv, createMockGL2 } from '../air-web-boot/helpers.mjs';
@@ -562,7 +562,8 @@ test('air-adapter 源码静态检查：浏览器安全、无绝对 /src、无旧
   assert.equal(src.includes("dataset[ADAPTER_STATE_DATASET_KEY] = 'ready'") || src.includes("setAdapterDataset(doc, 'ready')"), true);
   assert.equal(src.includes("setAdapterDataset(doc, 'error')"), true);
   for (const rel of [
-    "'../../../src/air-web-boot/index.mjs'",
+    "'../../../src/air-web-boot/boot.mjs'",
+    "'../../../src/air-web-boot/resources.mjs'",
     "'../../../src/air-kernel-core/core-loader.mjs'",
     "'../../../src/air-platform/browser-host.mjs'",
     "'../../air-sample-runner/browser-boot.mjs'",
@@ -873,12 +874,12 @@ function makeAdapterStubBootCopy(t) {
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'audit-air-adapter-stub-'));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
   const fileUrl = (p) => pathToFileURL(p).href;
-  const bootIndexUrl = fileUrl(path.join(AUDIT_ROOT, 'src', 'air-web-boot', 'index.mjs'));
+  const bootResourcesUrl = fileUrl(path.join(AUDIT_ROOT, 'src', 'air-web-boot', 'resources.mjs'));
   const stubPath = path.join(tmp, 'boot-stub.mjs');
   writeFileSync(
     stubPath,
     [
-      `export { decompressWasmBr, wasmBrUrl } from '${bootIndexUrl}';`,
+      `export { decompressWasmBr, wasmBrUrl } from '${bootResourcesUrl}';`,
       'export const __bootCalls = [];',
       'export function createAirGameBoot(input) {',
       '  __bootCalls.push(input);',
@@ -895,7 +896,8 @@ function makeAdapterStubBootCopy(t) {
   );
   let src = readFileSync(SOURCE_PATH, 'utf8');
   const rewrites = [
-    ["from '../../../src/air-web-boot/index.mjs'", `from '${fileUrl(stubPath)}'`],
+    ["from '../../../src/air-web-boot/boot.mjs'", `from '${fileUrl(stubPath)}'`],
+    ["from '../../../src/air-web-boot/resources.mjs'", `from '${fileUrl(stubPath)}'`],
     [
       "from '../../../src/air-kernel-core/core-loader.mjs'",
       `from '${fileUrl(path.join(AUDIT_ROOT, 'src', 'air-kernel-core', 'core-loader.mjs'))}'`,

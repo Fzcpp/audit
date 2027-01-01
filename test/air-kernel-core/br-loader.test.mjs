@@ -2,8 +2,7 @@
 //
 // The M101 dead `br-loader` helper in `air-kernel-core` was retired (zero
 // non-test importers). Production brotli decompression lives in
-// `src/air-web-boot/resources.mjs` as `decompressWasmBr`, re-exported from
-// `src/air-web-boot/index.mjs` and consumed by
+// `src/air-web-boot/resources.mjs` as `decompressWasmBr` and consumed by
 // `tools/browser-adapter/runtime/air-adapter.mjs`. These tests exercise that
 // live helper (and the live wasm loader over it) against the committed
 // `crates/audit-core/dist/audit_core.wasm.br` artifact read read-only from the
@@ -23,7 +22,7 @@ import {
   fetchWasmWithLoader,
   isWasmBrUrl,
   wasmBrUrl,
-} from '../../src/air-web-boot/index.mjs';
+} from '../../src/air-web-boot/resources.mjs';
 import {
   AIR_WEB_BOOT_ERROR as CODES,
   isAirWebBootError,

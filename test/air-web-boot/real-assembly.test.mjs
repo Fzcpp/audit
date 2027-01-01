@@ -14,7 +14,7 @@ import {
   createFetchTable,
 } from './helpers.mjs';
 import { createAirGameBoot } from './helpers.mjs';
-import { createAirGameBoot as createRealAirGameBoot } from '../../src/air-web-boot/index.mjs';
+import { createAirGameBoot as createRealAirGameBoot } from '../../src/air-web-boot/boot.mjs';
 
 const WASM = readFontShaperWasm();
 const BASE = 'https://games.test/real/index.html';

@@ -4,7 +4,7 @@
  * Runs in a real headless Chrome page served by `serve-sample.mjs`. Builds the real browser
  * environment (document / window / performance / requestAnimationFrame / cancelAnimationFrame /
  * FontFace / fetch / createImageBitmap / ResizeObserver / Blob / DecompressionStream) from the page
- * globals, then calls `createAirGameBoot` from `/src/air-web-boot/index.mjs` with `baseUrl`
+ * globals, then calls `createAirGameBoot` from `/src/air-web-boot/boot.mjs` with `baseUrl`
  * pointing at the sample game site (`<origin>/game/<id>/`). The unified persistent core
  * (`/crates/audit-core/dist/audit_core.wasm`, ABI 5, with the `.wasm.br` twin enabled through M109
  * mirror fallback) is the only wasm source; the retired standalone shaper/layout kernel inputs
@@ -128,7 +128,7 @@
  * can drive this module with a fake page.
  */
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+import { createAirGameBoot } from '../../src/air-web-boot/boot.mjs';
 import {
   planFrozenStepsTimeline,
   frozenStepPumpMs,

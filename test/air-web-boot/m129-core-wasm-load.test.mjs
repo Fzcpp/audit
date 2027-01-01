@@ -9,11 +9,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants } from 'node:zlib';
 
+import { createAirGameBoot as createRealAirGameBoot } from '../../src/air-web-boot/boot.mjs';
 import {
-  createAirGameBoot as createRealAirGameBoot,
   resolveCoreWasmUrl,
   resolveCoreWasmUrlCandidates,
-} from '../../src/air-web-boot/index.mjs';
+} from '../../src/air-web-boot/resources.mjs';
 import { AIR_WEB_BOOT_ERROR as CODES, isAirWebBootError } from '../../src/air-web-boot/errors.mjs';
 import {
   CORE_FUNCTION_EXPORTS_V5,

@@ -16,7 +16,7 @@ import {
   wasmBrUrl,
 } from '../../src/air-web-boot/resources.mjs';
 import { AIR_WEB_BOOT_ERROR as CODES, isAirWebBootError } from '../../src/air-web-boot/errors.mjs';
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+import { createAirGameBoot } from '../../src/air-web-boot/boot.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { createFakeEnv, createMockGL2, readCoreWasm } from './helpers.mjs';

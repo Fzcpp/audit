@@ -40,7 +40,8 @@
  * 与 `createBrowserEnvFromPage` 构造的 env 取得，纯函数可在 Node 单测中直接导入验证。
  */
 
-import { createAirGameBoot, decompressWasmBr, wasmBrUrl } from '../../../src/air-web-boot/index.mjs';
+import { createAirGameBoot } from '../../../src/air-web-boot/boot.mjs';
+import { decompressWasmBr, wasmBrUrl } from '../../../src/air-web-boot/resources.mjs';
 import { loadCoreWasmAsync } from '../../../src/air-kernel-core/core-loader.mjs';
 import { createBrowserHost } from '../../../src/air-platform/browser-host.mjs';
 import { createBrowserEnvFromPage, evaluateGameScript } from '../../air-sample-runner/browser-boot.mjs';
