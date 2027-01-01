@@ -50,9 +50,18 @@ function enumOf(gl, key) {
   return value === undefined || value === null ? GL_FALLBACK[key] : value;
 }
 
-function callIf(gl, method, ...args) {
-  if (typeof gl[method] === 'function') return gl[method](...args);
-  return undefined;
+function callIf(gl, method, a, b, c, d, e) {
+  const fn = gl[method];
+  if (typeof fn !== 'function') return undefined;
+  switch (arguments.length) {
+    case 2: return fn.call(gl);
+    case 3: return fn.call(gl, a);
+    case 4: return fn.call(gl, a, b);
+    case 5: return fn.call(gl, a, b, c);
+    case 6: return fn.call(gl, a, b, c, d);
+    case 7: return fn.call(gl, a, b, c, d, e);
+    default: return fn.apply(gl, Array.prototype.slice.call(arguments, 2));
+  }
 }
 
 function safeParameter(gl, pname) {
@@ -101,12 +110,12 @@ function resolveColorFormat(options, fallback) {
     : options.internalFormat !== undefined ? options.internalFormat
     : fallback;
   if (isResolvedFormatObject(raw)) return raw;
+  if (typeof raw === 'string') {
+    const direct = COLOR_FORMATS.get(raw);
+    if (direct !== undefined) return direct;
+  }
   if (raw !== undefined && raw !== null && typeof raw === 'number') {
-    const numeric = new Map([
-      [GL_FALLBACK.RGBA8, COLOR_FORMATS.get('rgba8')],
-    ]);
-    const hit = numeric.get(raw);
-    if (hit) return hit;
+    if (raw === GL_FALLBACK.RGBA8) return COLOR_FORMATS.get('rgba8');
     // Numeric GL enums for other formats are resolved against the live context in createSlot.
     return Object.freeze({ key: `enum:${raw}`, internalFormat: raw, format: 'RGBA', type: 'UNSIGNED_BYTE', bytesPerPixel: 4, enumValue: raw });
   }
@@ -124,6 +133,10 @@ function resolveDepthFormat(options, fallback, needDepth) {
     : fallback;
   if (!needDepth && (raw === undefined || raw === null || raw === '')) return null;
   if (isResolvedFormatObject(raw)) return raw;
+  if (typeof raw === 'string') {
+    const direct = DEPTH_FORMATS.get(raw);
+    if (direct !== undefined) return direct;
+  }
   if (raw !== undefined && raw !== null && typeof raw === 'number') {
     if (raw === GL_FALLBACK.DEPTH24_STENCIL8) return DEPTH_FORMATS.get('depth24stencil8');
     return Object.freeze({ key: `enum:${raw}`, internalFormat: raw, bytesPerPixel: 4, enumValue: raw });
@@ -280,12 +293,24 @@ export function createFboPool(options = {}) {
   function getViewport() {
     const raw = readTrackedViewport(gl);
     if (raw && typeof raw.length === 'number' && raw.length >= 4) {
-      trackedViewport = [Number(raw[0]), Number(raw[1]), Number(raw[2]), Number(raw[3])];
+      const x = Number(raw[0]);
+      const y = Number(raw[1]);
+      const w = Number(raw[2]);
+      const h = Number(raw[3]);
+      const cur = trackedViewport;
+      if (cur && cur[0] === x && cur[1] === y && cur[2] === w && cur[3] === h) return cur;
+      trackedViewport = [x, y, w, h];
       return trackedViewport;
     }
     const queried = safeParameter(gl, enumOf(gl, 'VIEWPORT'));
     if (queried && typeof queried.length === 'number' && queried.length >= 4) {
-      trackedViewport = [queried[0], queried[1], queried[2], queried[3]];
+      const x = queried[0];
+      const y = queried[1];
+      const w = queried[2];
+      const h = queried[3];
+      const cur = trackedViewport;
+      if (cur && cur[0] === x && cur[1] === y && cur[2] === w && cur[3] === h) return cur;
+      trackedViewport = [x, y, w, h];
       return trackedViewport;
     }
     return trackedViewport ? trackedViewport.slice() : null;
@@ -342,8 +367,37 @@ export function createFboPool(options = {}) {
     if (getBoundRenderbuffer() === renderbuffer) restoreRenderbuffer(null);
   }
 
+  // M789: memoize bucket key strings in a direct-mapped cache so repeated
+  // per-group acquires reuse the interned key instead of allocating one per lookup.
+  const bucketKeyCache = [];
+  for (let i = 0; i < 16; i += 1) {
+    bucketKeyCache.push({ bw: 0, bh: 0, colorKey: '', depthKey: null, key: '' });
+  }
+
+  function hashKeyText(text) {
+    let h = 2166136261;
+    for (let i = 0; i < text.length; i += 1) {
+      h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+    }
+    return h;
+  }
+
   function bucketKey(bw, bh, colorFormat, depthFormat) {
-    return `${bw}x${bh}:${colorFormat.key}:${depthFormat ? depthFormat.key : 'none'}`;
+    const colorKey = colorFormat.key;
+    const depthKey = depthFormat ? depthFormat.key : null;
+    let h = Math.imul(bw, 73856093) ^ Math.imul(bh, 19349663) ^ hashKeyText(colorKey);
+    if (depthKey !== null) h = (h ^ Math.imul(hashKeyText(depthKey), 31)) | 0;
+    const entry = bucketKeyCache[((h >>> 0) ^ (h >>> 16)) & 15];
+    if (entry.bw === bw && entry.bh === bh && entry.colorKey === colorKey && entry.depthKey === depthKey) {
+      return entry.key;
+    }
+    const key = `${bw}x${bh}:${colorKey}:${depthKey === null ? 'none' : depthKey}`;
+    entry.bw = bw;
+    entry.bh = bh;
+    entry.colorKey = colorKey;
+    entry.depthKey = depthKey;
+    entry.key = key;
+    return key;
   }
 
   function colorInternalFormat(fmt) {
@@ -611,7 +665,8 @@ export function createFboPool(options = {}) {
     }
     const colorFormat = resolveColorFormat(request, defaultColorFormat);
     const depthFormat = Boolean(needDepth) ? resolveDepthFormat(request, defaultDepthFormat, true) : null;
-    const { width: bw, height: bh } = computeBucket(reqW, reqH);
+    const bw = Math.max(1, Math.min(maxWidth, Math.ceil(reqW / bucketSize) * bucketSize));
+    const bh = Math.max(1, Math.min(maxHeight, Math.ceil(reqH / bucketSize) * bucketSize));
     const key = bucketKey(bw, bh, colorFormat, depthFormat);
     let list = slotsByKey.get(key);
     if (!list) {
@@ -731,9 +786,9 @@ export function createFboPool(options = {}) {
       } else {
         throw new TypeError('fboPool.withTarget: viewport must be [x, y, width, height] or { x, y, width, height }');
       }
-      if (![vx, vy, vw, vh].every(Number.isFinite) || vw < 0 || vh < 0) {
+      if (!Number.isFinite(vx) || !Number.isFinite(vy) || !Number.isFinite(vw) || !Number.isFinite(vh) || vw < 0 || vh < 0) {
         throw new RangeError(
-          `fboPool.withTarget: viewport must be finite with non-negative width/height, got [${[vx, vy, vw, vh].join(', ')}]`,
+          `fboPool.withTarget: viewport must be finite with non-negative width/height, got [${vx}, ${vy}, ${vw}, ${vh}]`,
         );
       }
       // Note: callers may legitimately set a viewport larger than the slot
@@ -745,7 +800,9 @@ export function createFboPool(options = {}) {
     gl.bindFramebuffer(drawTarget, handle.framebuffer);
     trackedDrawFramebuffer = handle.framebuffer;
     callIf(gl, 'viewport', vx, vy, vw, vh);
-    trackedViewport = [vx, vy, vw, vh];
+    trackedViewport = prevViewport && prevViewport[0] === vx && prevViewport[1] === vy && prevViewport[2] === vw && prevViewport[3] === vh
+      ? prevViewport
+      : [vx, vy, vw, vh];
 
     try {
       return fn(handle);
