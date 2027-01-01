@@ -3,11 +3,29 @@
  * SVG 命名空间常量、SVG 标签/属性大小写白名单与文档树顺序比较。
  * 供 nodes.mjs/html-parser.mjs/document.mjs 共用。
  */
+// 样式属性名热路径上重复调用同一批有限名字：模块级有界 Map 缓存转换结果。
+// 字符串不可变，缓存值共享安全；非字符串先按原语义 String() 强制转换再查表，
+// 保持原有返回值与抛错行为不变。
+const STYLE_NAME_CACHE_LIMIT = 1024;
+const CAMEL_TO_KEBAB_CACHE = new Map();
+const KEBAB_TO_CAMEL_CACHE = new Map();
 export function camelToKebab(name) {
-  return String(name).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+  const s = typeof name === 'string' ? name : String(name);
+  const hit = CAMEL_TO_KEBAB_CACHE.get(s);
+  if (hit !== undefined) return hit;
+  const out = s.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+  if (CAMEL_TO_KEBAB_CACHE.size >= STYLE_NAME_CACHE_LIMIT) CAMEL_TO_KEBAB_CACHE.clear();
+  CAMEL_TO_KEBAB_CACHE.set(s, out);
+  return out;
 }
 export function kebabToCamel(name) {
-  return String(name).replace(/-([a-zA-Z])/g, (_m, c) => c.toUpperCase());
+  const s = typeof name === 'string' ? name : String(name);
+  const hit = KEBAB_TO_CAMEL_CACHE.get(s);
+  if (hit !== undefined) return hit;
+  const out = s.replace(/-([a-zA-Z])/g, (_m, c) => c.toUpperCase());
+  if (KEBAB_TO_CAMEL_CACHE.size >= STYLE_NAME_CACHE_LIMIT) KEBAB_TO_CAMEL_CACHE.clear();
+  KEBAB_TO_CAMEL_CACHE.set(s, out);
+  return out;
 }
 /** dataset 的 camelCase 属性名 -> `data-` 后的 kebab 段（不含 `data-` 前缀）。 */
 export function datasetKeyToAttrKey(prop) {
