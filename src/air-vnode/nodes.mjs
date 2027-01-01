@@ -3727,19 +3727,21 @@ export class VElement extends VNode {
       add(...tokens) {
         // Atomic (DOMTokenList spec): validate every token before mutating,
         // so an invalid token throws with no partial mutation.
-        const toks = tokens.map((t) => validateClassToken(t));
+        for (let i = 0; i < tokens.length; i++) tokens[i] = validateClassToken(tokens[i]);
         let changed = false;
-        for (const tok of toks) {
+        for (let i = 0; i < tokens.length; i++) {
+          const tok = tokens[i];
           if (!self._cls.includes(tok)) { self._cls.push(tok); changed = true; }
         }
         if (changed) self._syncClassAttr(DIRTY.CLASS);
       },
       remove(...tokens) {
-        const toks = tokens.map((t) => validateClassToken(t));
+        for (let i = 0; i < tokens.length; i++) tokens[i] = validateClassToken(tokens[i]);
         let changed = false;
-        for (const tok of toks) {
-          const i = self._cls.indexOf(tok);
-          if (i >= 0) { self._cls.splice(i, 1); changed = true; }
+        for (let i = 0; i < tokens.length; i++) {
+          const tok = tokens[i];
+          const idx = self._cls.indexOf(tok);
+          if (idx >= 0) { self._cls.splice(idx, 1); changed = true; }
         }
         if (changed) self._syncClassAttr(DIRTY.CLASS);
       },
@@ -3778,8 +3780,7 @@ export class VElement extends VNode {
       set value(v) {
         // Update `_cls` in place (never swap the array object) so iterators
         // handed out earlier stay live views of the token set.
-        const next = parseClassList(v == null ? '' : String(v));
-        self._cls.splice(0, self._cls.length, ...next);
+        self._assignClassString(v == null ? '' : String(v));
         self._syncClassAttr(DIRTY.CLASS);
       },
       [Symbol.iterator]() { return self._cls[Symbol.iterator](); },
@@ -3917,6 +3918,85 @@ export class VElement extends VNode {
     this._attrs.set('style', css);
     this._enqueueDirty(DIRTY.STYLE | DIRTY.ATTR);
   }
+  /**
+   * M760：零分配判定 class 属性原文 s（ASCII 空白分词 + 去重规范化）是否与
+   * 当前 `_cls` 逐 token 相同，供同态早退（不建解析数组、不 splice）。
+   */
+  _classStringMatches(s) {
+    const cls = this._cls;
+    const n = s.length;
+    const m = cls.length;
+    let i = 0;
+    let k = 0;
+    while (i < n) {
+      let code = s.charCodeAt(i);
+      while (i < n && (code === 32 || code === 9 || code === 10 || code === 12 || code === 13)) {
+        i++;
+        code = i < n ? s.charCodeAt(i) : -1;
+      }
+      if (i >= n) break;
+      let j = i + 1;
+      while (j < n) {
+        const d = s.charCodeAt(j);
+        if (d === 32 || d === 9 || d === 10 || d === 12 || d === 13) break;
+        j++;
+      }
+      const len = j - i;
+      let dup = false;
+      for (let q = 0; q < k; q++) {
+        const cq = cls[q];
+        if (cq.length === len) {
+          let eq = true;
+          for (let t = 0; t < len; t++) {
+            if (cq.charCodeAt(t) !== s.charCodeAt(i + t)) { eq = false; break; }
+          }
+          if (eq) { dup = true; break; }
+        }
+      }
+      if (!dup) {
+        if (k >= m) return false;
+        const ck = cls[k];
+        if (ck.length !== len) return false;
+        for (let t = 0; t < len; t++) {
+          if (ck.charCodeAt(t) !== s.charCodeAt(i + t)) return false;
+        }
+        k++;
+      }
+      i = j;
+    }
+    return k === m;
+  }
+  /**
+   * M760：按 class 属性原文更新 `_cls`（原地更新保持迭代器存活）。规范化结果
+   * 与当前 `_cls` 相同时零分配跳过解析；单 token 串走免 parseClassList 快路径。
+   */
+  _assignClassString(s) {
+    if (this._classStringMatches(s)) {
+      const norm = this._cls.join(' ');
+      if (this._attrs.get('class') !== norm) this._attrs.set('class', norm);
+      return;
+    }
+    if (s.length === 0) {
+      this._cls.length = 0;
+      this._attrs.set('class', '');
+      return;
+    }
+    let single = true;
+    for (let i = 0; i < s.length; i++) {
+      const code = s.charCodeAt(i);
+      if (code === 32 || code === 9 || code === 10 || code === 12 || code === 13) { single = false; break; }
+    }
+    if (single) {
+      if (this._cls.length === 1) this._cls[0] = s;
+      else { this._cls.length = 0; this._cls.push(s); }
+      this._attrs.set('class', s);
+      return;
+    }
+    const parsed = parseClassList(s);
+    this._cls.length = 0;
+    for (let i = 0; i < parsed.length; i++) this._cls.push(parsed[i]);
+    this._attrs.set('class', this._cls.join(' '));
+  }
   _syncClassAttr(mask) {
     // 浏览器语义：classList 清空后 class="" 属性仍保留。
     this._attrs.set('class', this._cls.join(' '));
@@ -3959,10 +4039,7 @@ export class VElement extends VNode {
       // 一致（不变量：_cls 是 class 属性的规范化形），跳过重解析+splice+join；
       // 仅空格/重复 token 差异的同义串仍走规范化回写，与旧行为逐字等价。
       // 注意须在开头 _attrs.set 后以 prevClassAttr（写入前快照）比对。
-      if (val !== prevClassAttr) {
-        this._cls.splice(0, this._cls.length, ...parseClassList(val));
-        this._attrs.set('class', this._cls.join(' '));
-      }
+      if (val !== prevClassAttr) this._assignClassString(val);
     }
     if (key === 'style') {
       this._styleAttrSyncing = true;
@@ -4057,10 +4134,7 @@ export class VElement extends VNode {
   set id(v) { this.setAttribute('id', v == null ? '' : String(v)); }
   get className() { return this._cls.join(' '); }
   set className(v) {
-    const s = v == null ? '' : String(v);
-    const next = parseClassList(s);
-    this._cls.splice(0, this._cls.length, ...next);
-    this._attrs.set('class', this._cls.join(' '));
+    this._assignClassString(v == null ? '' : String(v));
     this._enqueueDirty(DIRTY.CLASS | DIRTY.ATTR);
   }
   setAttribute(name, value) {
@@ -4068,7 +4142,7 @@ export class VElement extends VNode {
     // M14：key 已规范化，直接走 Key 版省去二次规范化与 String 往返。
     // 单次入脏（ATTR|CLASS|STYLE 合并）替代原先 ATTR 之后再追加一次 enqueue。
     const extra = key === 'class' ? DIRTY.CLASS : (key === 'style' ? DIRTY.STYLE : 0);
-    this._setAttrRawKey(key, value == null ? '' : String(value), extra);
+    this._setAttrRawKey(key, value, extra);
   }
   getAttribute(name) {
     const key = this._attrKey(name);
@@ -4441,7 +4515,7 @@ export class VElement extends VNode {
   // 伪类状态
   _hasPseudo(name) { return this._pseudo.has(String(name)); }
   setPseudoState(name, active) {
-    const key = String(name);
+    const key = typeof name === 'string' ? name : String(name);
     if (active && (key === 'focus' || key === 'focus-visible' || key === 'focus-within')) {
       const doc = this.ownerDocument;
       // M732: when the owner document lacks system focus, Blink keeps
@@ -4453,8 +4527,13 @@ export class VElement extends VNode {
       // pins the initial keyboard-modality ring); only document focus gates it.
       if (doc && typeof doc.hasFocus === 'function' && doc.hasFocus() === false) return;
     }
-    if (active) this._pseudo.add(key);
-    else this._pseudo.delete(key);
+    // M760：集合成员关系已是请求态时跳过 Set 增删（in-place，无新 Set/数组），
+    // 但脏位仍按下文契约入队（外部/桥依赖无条件 PSEUDO_CLASS 清除通知）。
+    if (active) {
+      if (!this._pseudo.has(key)) this._pseudo.add(key);
+    } else if (this._pseudo.has(key)) {
+      this._pseudo.delete(key);
+    }
     this._enqueueDirty(DIRTY.PSEUDO_CLASS);
   }
   // WAAPI（M901）：element.animate()/getAnimations()。getAnimations 返回运行中动画
