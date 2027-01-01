@@ -4961,6 +4961,28 @@ export function createAirRuntime(deps) {
     }
   }
 
+  // Cheap pre-check: only call the (allocating) fontEngine.getStats() when the
+  // cheap identity fields moved, so per-node memo hits stay allocation-light.
+  function createTextRunMemoFontStateReader() {
+    let lastCheap = null;
+    let lastState = null;
+    return function readCurrentFontState(atlas, metricsProvider) {
+      const cheap = [
+        providerVersionToken(fontEngine),
+        fontEngine && typeof fontEngine === 'object' ? fontEngine.faceOpened : undefined,
+        atlas && typeof atlas.size === 'number' ? atlas.size : undefined,
+        atlas && typeof atlas.pageCount === 'number' ? atlas.pageCount : undefined,
+        textRunMemoVersionField(metricsProvider, 'version'),
+        textRunMemoVersionField(metricsProvider, 'epoch'),
+      ];
+      if (lastCheap !== null && textRunMemoArrayMatches(lastCheap, cheap)) return lastState;
+      const state = readTextRunMemoFontState(atlas, metricsProvider);
+      lastCheap = cheap;
+      lastState = state;
+      return state;
+    };
+  }
+
   function textRunMemoVersionField(target, key) {
     if (!target || (typeof target !== 'object' && typeof target !== 'function')) return undefined;
     try {
@@ -5071,7 +5093,7 @@ export function createAirRuntime(deps) {
       && textRunMemoArrayMatches(a.stroke.color, b.stroke.color);
   }
 
-  function textRunMemoEntryMatches(entry, node, ctx, baseOptions, currentState) {
+  function textRunMemoEntryMatches(entry, node, ctx, baseOptions, currentState, readCurrentFontState) {
     if (!textRunMemoStateMatches(entry.state, currentState)) return false;
     const wrapState = textWrapState(node, ctx);
     if ((wrapState.constrained === true) !== entry.constrained) return false;
@@ -5082,7 +5104,7 @@ export function createAirRuntime(deps) {
       );
       if (!Object.is(entry.wideWidth, wideWidth)) return false;
     }
-    const fontState = readTextRunMemoFontState(currentState.atlas, currentState.metricsProvider);
+    const fontState = readCurrentFontState(currentState.atlas, currentState.metricsProvider);
     if (fontState === null) return false;
     const cachedFontState = entry.fontState;
     if (!Array.isArray(cachedFontState) || cachedFontState.length !== fontState.length) return false;
@@ -5133,6 +5155,7 @@ export function createAirRuntime(deps) {
   // both forms propagate so the frame guard fails closed.
   function createTextProvider(method, thisArg, optionsFirst) {
     const memo = optionsFirst ? new WeakMap() : null;
+    const readCurrentFontState = optionsFirst ? createTextRunMemoFontStateReader() : null;
     const runOptionsForm = (node, ctx, presetOptions) => {
       const options = presetOptions !== null && presetOptions !== undefined ? presetOptions : layoutOptionsFor(node, ctx);
       const result = method.call(thisArg, options);
@@ -5159,7 +5182,7 @@ export function createAirRuntime(deps) {
     const storeTextRunMemo = (node, memoState, wrapBefore, baseOptions, adapted) => {
       if (memo === null || memoState === null || adapted === null || adapted === undefined) return;
       if (typeof adapted !== 'object' || !Array.isArray(adapted.runs)) return;
-      const fontState = readTextRunMemoFontState(memoState.atlas, memoState.metricsProvider);
+      const fontState = readCurrentFontState(memoState.atlas, memoState.metricsProvider);
       if (fontState === null) return;
       const constrained = wrapBefore !== null && wrapBefore.constrained === true;
       const maxWidth = baseOptions !== null && baseOptions !== undefined ? baseOptions.maxWidth : undefined;
@@ -5226,7 +5249,7 @@ export function createAirRuntime(deps) {
         }
         if (memoState !== null) {
           const cached = memo.get(node);
-          if (cached !== undefined && textRunMemoEntryMatches(cached, node, ctx, baseOptions, memoState)) {
+          if (cached !== undefined && textRunMemoEntryMatches(cached, node, ctx, baseOptions, memoState, readCurrentFontState)) {
             return cloneTextRunMemoResult(cached.result);
           }
         }
