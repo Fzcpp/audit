@@ -439,16 +439,32 @@ export function normalizeObjectFitKeyword(value, fallback = 'fill') {
  * nearest-neighbour (`'nearest'`); `auto` / `smooth` and anything unknown map
  * to `'linear'` (the assembly texture default).
  */
+const IMAGE_RENDERING_MEMO_LIMIT = 32;
+const imageRenderingMemo = new Map();
+let imageRenderingAuto = null;
+
 export function normalizeImageRendering(value) {
   const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
   const keyword = raw === 'pixelated' || raw === 'crisp-edges' || raw === 'crisp_edges' || raw === 'smooth' || raw === 'auto'
     ? raw.replace(/_/g, '-')
     : 'auto';
-  return Object.freeze({
+  if (keyword === 'auto') {
+    if (imageRenderingAuto === null) {
+      imageRenderingAuto = Object.freeze({ keyword: 'auto', sampling: 'linear', filter: 'linear' });
+    }
+    return imageRenderingAuto;
+  }
+  const cached = imageRenderingMemo.get(keyword);
+  if (cached !== undefined) return cached;
+  const nearest = keyword === 'pixelated' || keyword === 'crisp-edges';
+  const rendering = Object.freeze({
     keyword,
-    sampling: keyword === 'pixelated' || keyword === 'crisp-edges' ? 'nearest' : 'linear',
-    filter: keyword === 'pixelated' || keyword === 'crisp-edges' ? 'nearest' : 'linear',
+    sampling: nearest ? 'nearest' : 'linear',
+    filter: nearest ? 'nearest' : 'linear',
   });
+  if (imageRenderingMemo.size >= IMAGE_RENDERING_MEMO_LIMIT) imageRenderingMemo.clear();
+  imageRenderingMemo.set(keyword, rendering);
+  return rendering;
 }
 
 // --- M1500 / M565: object-position grammar via the value core kernel only ---
@@ -678,14 +694,35 @@ function offsetsFromSpecs(xSpec, ySpec, contentW, contentH, concreteW, concreteH
  * or typed `ValueCoreAdapterError` kernel faults propagate instead of falling
  * back to centered.
  */
-export function resolveObjectPositionOffsets(position, contentWidth, contentHeight, concreteWidth, concreteHeight) {
-  const contentW = finiteNumberOf(contentWidth) || 0;
-  const contentH = finiteNumberOf(contentHeight) || 0;
-  const concreteW = finiteNumberOf(concreteWidth) || 0;
-  const concreteH = finiteNumberOf(concreteHeight) || 0;
+// Bounded memo for the string branch of object-position resolution: per-frame
+// object-fit layout re-resolves the same object-position text against the same
+// content/concrete sizes, and the value-core kernel parse is the expensive
+// part. Entries are guarded by the bound value core adapter identity (a
+// rebinding never serves stale results) and every hit returns a fresh offsets
+// object so callers cannot mutate cached state.
+const OBJECT_POSITION_MEMO_LIMIT = 256;
+const objectPositionMemo = new Map();
+const valueCoreAdapterIds = new WeakMap();
+let nextValueCoreAdapterId = 1;
+
+function valueCoreAdapterIdentity(adapter) {
+  if (adapter === null || adapter === undefined) return 0;
+  const kind = typeof adapter;
+  if (kind !== 'object' && kind !== 'function') return 0;
+  let id = valueCoreAdapterIds.get(adapter);
+  if (id === undefined) {
+    id = nextValueCoreAdapterId;
+    nextValueCoreAdapterId += 1;
+    valueCoreAdapterIds.set(adapter, id);
+  }
+  return id;
+}
+
+function computeObjectPositionOffsets(position, contentW, contentH, concreteW, concreteH) {
   const fallback = { x: (contentW - concreteW) / 2, y: (contentH - concreteH) / 2 };
+  const centered = { offsets: fallback, resolved: false };
   try {
-    if (position === undefined || position === null) return fallback;
+    if (position === undefined || position === null) return centered;
     if (Array.isArray(position) || ArrayBuffer.isView(position)) {
       const tokens = [];
       for (let i = 0; i < position.length; i += 1) {
@@ -694,23 +731,51 @@ export function resolveObjectPositionOffsets(position, contentWidth, contentHeig
         tokens.push(entry === undefined || entry === null ? '' : String(entry));
       }
       const specs = specsFromTokenList(tokens.filter((token) => token.trim() !== ''), contentW, contentH, concreteW, concreteH);
-      return specs ? offsetsFromSpecs(specs.xSpec, specs.ySpec, contentW, contentH, concreteW, concreteH) : fallback;
+      return specs
+        ? { offsets: offsetsFromSpecs(specs.xSpec, specs.ySpec, contentW, contentH, concreteW, concreteH), resolved: true }
+        : centered;
     }
     if (typeof position === 'object') {
       const xRaw = safeGetValue(position, 'x') !== undefined ? safeGetValue(position, 'x') : safeGetValue(position, '0');
       const yRaw = safeGetValue(position, 'y') !== undefined ? safeGetValue(position, 'y') : safeGetValue(position, '1');
       const xSpec = specForSingleComponent(xRaw, 'x', contentW - concreteW);
       const ySpec = specForSingleComponent(yRaw, 'y', contentH - concreteH);
-      if (xSpec === 'invalid' || ySpec === 'invalid') return fallback;
-      return offsetsFromSpecs(xSpec, ySpec, contentW, contentH, concreteW, concreteH);
+      if (xSpec === 'invalid' || ySpec === 'invalid') return centered;
+      return { offsets: offsetsFromSpecs(xSpec, ySpec, contentW, contentH, concreteW, concreteH), resolved: true };
     }
-    if (typeof position !== 'string') return fallback;
+    if (typeof position !== 'string') return centered;
     const specs = specsFromCanonicalString(position, contentW, contentH, concreteW, concreteH);
-    return specs ? offsetsFromSpecs(specs.xSpec, specs.ySpec, contentW, contentH, concreteW, concreteH) : fallback;
+    return specs
+      ? { offsets: offsetsFromSpecs(specs.xSpec, specs.ySpec, contentW, contentH, concreteW, concreteH), resolved: true }
+      : centered;
   } catch (error) {
     rethrowValueCoreAdapterError(error);
-    return fallback;
+    return centered;
   }
+}
+
+export function resolveObjectPositionOffsets(position, contentWidth, contentHeight, concreteWidth, concreteHeight) {
+  const contentW = finiteNumberOf(contentWidth) || 0;
+  const contentH = finiteNumberOf(contentHeight) || 0;
+  const concreteW = finiteNumberOf(concreteWidth) || 0;
+  const concreteH = finiteNumberOf(concreteHeight) || 0;
+  if (typeof position === 'string') {
+    const adapterId = valueCoreAdapterIdentity(resolveValueCoreAdapter());
+    if (adapterId !== 0) {
+      const memoKey = `${adapterId}\u0000${contentW}\u0000${contentH}\u0000${concreteW}\u0000${concreteH}\u0000${position}`;
+      const cached = objectPositionMemo.get(memoKey);
+      if (cached !== undefined) return { x: cached.x, y: cached.y };
+      const computed = computeObjectPositionOffsets(position, contentW, contentH, concreteW, concreteH);
+      if (computed.resolved && Number.isFinite(computed.offsets.x) && Number.isFinite(computed.offsets.y)) {
+        if (objectPositionMemo.size >= OBJECT_POSITION_MEMO_LIMIT) {
+          objectPositionMemo.delete(objectPositionMemo.keys().next().value);
+        }
+        objectPositionMemo.set(memoKey, { x: computed.offsets.x, y: computed.offsets.y });
+      }
+      return computed.offsets;
+    }
+  }
+  return computeObjectPositionOffsets(position, contentW, contentH, concreteW, concreteH).offsets;
 }
 
 function normalizeContentRectOf(rect) {
