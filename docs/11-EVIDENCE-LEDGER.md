@@ -4683,3 +4683,18 @@ node audit/tools/wx-build/build-wx.mjs --synthetic --appid <真实测试 appid> 
 3. `docs/` 文件名引用只允许使用 §0 白名单 **16 篇（00～14 与 DECISIONS.md）** 及 `../README.md`、`../AGENTS.md`；报告/JSON 引用写仓内相对路径（如 `reports/m0a/m0a-results.json`），不要把机器绝对路径写进 Markdown 链接目标。2026-12-30（M185）起白名单为 16 篇 `docs/*.md` + 根级 `README.md`/`AGENTS.md`（共 18 个受登记文件名）。
 
 ---
+
+- **2027-01-01 用户性能优先级指令（证据分层登记）【代码实证 + 任务 Context 记录】**：用户 2027-01-01 将渲染性能提升为与 ADR-030/033 终态架构并列的立即优先级（调度上覆盖 ADR-032 的性能延后）；**硬门数字、`windowValid` 协议、M1/M2/M3/L3/L4 未通过状态、Tower 直推不运行 GitHub PR 必需检查全部不变**。
+- **证据分层【未证实待验】**：以下性能读数与 CDP 归因均标注 **`windowValid=false` 开发期参考值**，为开发期测量/采样，非正式干净窗，不构成 M1/M2/M3/L3/L4 任何门通过证据。
+- **R1 参考 idle FPS（`windowValid=false`）【未证实待验】**：orig 约 **50** vs audit flippy **17.2** / sheep **19.9** / clash **7.5** / metro **20.9** / brick **18.7**。
+- **R2 frozen `3fa47f92` 参考 FPS（`windowValid=false`）【未证实待验】**：flippy **28.5** / brick **31.5** / clash **4.7**。
+- **CDP caller 归因（`windowValid=false` 开发期采样）【未证实待验】**：clash `getParameter` **46.9% CPU**（约 **41%** 为 stencil-clip `captureGlState`，经 `drawClipped`）；flippy/metro `getParameter` **~29–32%**，来源为 renderer `_snapshotContextState` 与 boot `snapshotSharedExternalGl`。
+- **M486 SGP1 Rust carrier 已合入【代码实证（分支提交声明，本任务未独立复跑）】**：Rust carrier + 3 exports 合入；规格 **325 exports/style 104/caps `0x7ffffffe`**，`.br` **745,759 B**；SGP1 阶段计划为先 **SGP1READER 纯 JS 解码器**，再对 **43 个 live SVG `{ todo }`（12 个测试文件）**做定向 lift 波次。
+- **M500 SHADERONLYCLIP（clean-reviewed，待合入）【代码实证 + 评审声明】**：shader `clipShapeCoverage` 已逐实例 AA，跳过冗余 stencil；落笔时未合入。
+- **M493（在途修复）【代码实证】**：group interior 双重绘制 = 非 segment / `wholeDraw` 路径缺 `excludeGroupContent`。
+- **M513（在途修复）【代码实证】**：Rust `ch` max-width 发 `px`（`len*parent_font_size*0.5`）；`inline.rs` `VALIGN_MIDDLE` 符号修正为 `-x_height/2`。
+- **M501 已合入【代码实证】**：`svgResolverVersionOf` 256 字符截断上限合入，**6+ 个 SVG** idle plan 复用恢复。
+- **M496 / M495 / M494 已合入【代码实证】**：M496 side-table-ref normalize memo（缓存约 **2.26x**）；M495 gradient/clip table upload 内容去重；M494 boot `savedState` 身份复用。
+- **剩余 `{ todo }` 精确账本（M498）【代码实证】**：**52** 项 / **19 个测试文件** = **43 项 SVG**（**12 文件**）+ **9 项非 SVG**：3 项 clip `MAX_CLIP_POINTS`、1 项 f32 magnitude `clip-wave:606`、1 项 `m833` transform-origin、1 项 `m925` ch advance、1 项 `m925` filter safe-area、1 项 `m74` AST1 class、1 项 M595 oblique/weight。
+- **PACKRUST-1 设计（未实施）【未证实待验】**：Rust 已做实例打包与 batching；下一批 Rust 切片为 session dirty-range publish SoA 与 batch draw-state SoA，置于 dist-token 序列化之后，并要求 byte parity 测试。
+- **台账边界【代码实证】**：本次仅在 `docs/09-CURRENT-STATUS-AND-ROADMAP.md` 与 `docs/11-EVIDENCE-LEDGER.md` 末尾追加非标题要点，未改任何 `#` 标题行、未改代码/阈值/`reports/`，未运行正式窗或 L3/L4；性能结论一律以 `windowValid=false` 开发期参考值对待。
