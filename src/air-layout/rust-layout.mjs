@@ -3405,22 +3405,26 @@ function ust1UnsetLength() {
 }
 
 // Stable structural key for deduplicating synthesized rows against emitted rows
-// (UST1 non-canonical encode rejects duplicate rows fail-closed).
-const UST1_STRING_KEY_MEMO = new Map();
+// (UST1 non-canonical encode rejects duplicate rows fail-closed). The memo only
+// caches the raw JSON string form of a string/key (`JSON.stringify(x)`); the
+// `s` value prefix is applied per call site so string values and object keys
+// never share a prefixed entry.
+const UST1_JSON_KEY_MEMO = new Map();
+function ust1JsonMemo(text) {
+  let quoted = UST1_JSON_KEY_MEMO.get(text);
+  if (quoted === undefined) {
+    quoted = JSON.stringify(text);
+    if (UST1_JSON_KEY_MEMO.size >= 512) UST1_JSON_KEY_MEMO.clear();
+    UST1_JSON_KEY_MEMO.set(text, quoted);
+  }
+  return quoted;
+}
 function ust1RowKey(value) {
   if (value === null || value === undefined) return "n";
   const t = typeof value;
   if (t === "number") return "#" + (Object.is(value, -0) || value === 0 ? 0 : value);
   if (t === "boolean") return value ? "t" : "f";
-  if (t === "string") {
-    let quoted = UST1_STRING_KEY_MEMO.get(value);
-    if (quoted === undefined) {
-      quoted = "s" + JSON.stringify(value);
-      if (UST1_STRING_KEY_MEMO.size >= 512) UST1_STRING_KEY_MEMO.clear();
-      UST1_STRING_KEY_MEMO.set(value, quoted);
-    }
-    return quoted;
-  }
+  if (t === "string") return "s" + ust1JsonMemo(value);
   if (Array.isArray(value)) {
     let out = "[";
     for (let i = 0; i < value.length; i += 1) {
@@ -3439,13 +3443,7 @@ function ust1RowKey(value) {
       if (v === undefined) continue;
       if (!first) out += ",";
       first = false;
-      let keyQuoted = UST1_STRING_KEY_MEMO.get(k);
-      if (keyQuoted === undefined) {
-        keyQuoted = JSON.stringify(k);
-        if (UST1_STRING_KEY_MEMO.size >= 512) UST1_STRING_KEY_MEMO.clear();
-        UST1_STRING_KEY_MEMO.set(k, keyQuoted);
-      }
-      out += keyQuoted + ":" + ust1RowKey(v);
+      out += ust1JsonMemo(k) + ":" + ust1RowKey(v);
     }
     return out + "}";
   }

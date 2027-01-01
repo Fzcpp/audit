@@ -589,3 +589,124 @@ test('duplicate-row synthesis (grid/table hook rows) keeps ust1RowKey dedupe par
   optimized.dispose();
   reference.dispose();
 });
+
+// ---- r1 P1 regression: ust1RowKey memo must never mix string-value prefix ----
+// The JSON-quote memo previously shared one Map between the string-value branch
+// (`s` + JSON.stringify(value)) and the object-key branch (raw JSON.stringify(k)),
+// so calling ust1RowKey('a') before ust1RowKey({ a: 'a' }) produced `{s"a":s"a"}`
+// instead of `{"a":s"a"}`, and the reverse order dropped the `s` prefix. Extract
+// the function (and its contiguous memo declarations) from both module sources
+// and assert identical canonical keys in both call orders, plus a layout-level
+// differential on side tables containing string values equal to object keys.
+
+function extractUst1RowKey(source) {
+  const fnStart = source.indexOf('function ust1RowKey(');
+  assert.ok(fnStart >= 0, 'ust1RowKey definition present in module source');
+  let depth = 0;
+  let end = -1;
+  for (let i = source.indexOf('{', fnStart); i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) { end = i + 1; break; }
+    }
+  }
+  assert.ok(end > fnStart, 'ust1RowKey body closes');
+  const before = source.slice(0, fnStart);
+  const constIdx = before.lastIndexOf('\nconst UST1_');
+  const start = constIdx >= 0 && fnStart - constIdx < 1200 ? constIdx + 1 : fnStart;
+  const segment = source.slice(start, end);
+  // eslint-disable-next-line no-new-func
+  return new Function(`${segment}\nreturn ust1RowKey;`)();
+}
+
+test('r1 P1: ust1RowKey string-value and object-key memo never cross-pollute either call order', async (t) => {
+  const baseline = await loadBaselineModule();
+  if (!baseline) {
+    t.skip('baseline rust-layout module not available from git');
+    return;
+  }
+  const currentSource = fs.readFileSync(path.join(REPO_ROOT, 'src/air-layout/rust-layout.mjs'), 'utf8');
+  const baselineSource = fs.readFileSync(baseline.file, 'utf8');
+  const values = [
+    'a',
+    { a: 'a' },
+    { top: 'top', left: 'left', a: 'a', color: 'red' },
+    ['a', 'a', { a: 'a' }],
+    { a: ['a', { a: 'a' }] },
+    { kind: 'kind', unit: 'unit', value: 'value', tracks: 'tracks' },
+    'kind',
+    { 's"a"': 's"a"' },
+  ];
+  for (const order of ['string-first', 'object-first']) {
+    const ordered = order === 'string-first'
+      ? ['a', { a: 'a' }, 'kind', { kind: 'kind', unit: 'unit' }, { a: ['a', { a: 'a' }] }]
+      : [{ a: 'a' }, 'a', { kind: 'kind', unit: 'unit' }, 'kind', { a: ['a', { a: 'a' }] }];
+    const optimizedFn = extractUst1RowKey(currentSource);
+    const baselineFn = extractUst1RowKey(baselineSource);
+    for (const v of ordered) {
+      assert.equal(optimizedFn(v), baselineFn(v), `${order}: ust1RowKey(${JSON.stringify(v)}) matches baseline`);
+    }
+    for (const v of values) {
+      const freshOpt = extractUst1RowKey(currentSource);
+      const freshBase = extractUst1RowKey(baselineSource);
+      // Warm each fresh closure in the given order, then compare all values.
+      if (order === 'string-first') { freshOpt('a'); freshBase('a'); } else { freshOpt({ a: 'a' }); freshBase({ a: 'a' }); }
+      assert.equal(freshOpt(v), freshBase(v), `${order} fresh: ust1RowKey(${JSON.stringify(v)}) matches baseline`);
+    }
+    const freshAll = extractUst1RowKey(currentSource);
+    for (const v of ordered) assert.equal(freshAll(v), baselineFn(v), `${order} sequence matches baseline`);
+  }
+  assert.equal(extractUst1RowKey(currentSource)('a'), 's"a"', 'string value keeps the s prefix');
+  assert.equal(extractUst1RowKey(currentSource)({ a: 'a' }), '{"a":s"a"}', 'object key stays bare JSON');
+});
+
+test('r1 P1: side tables carrying string values equal to object keys match baseline in both call orders', async (t) => {
+  const baseline = await loadBaselineModule();
+  if (!baseline) {
+    t.skip('baseline rust-layout module not available from git');
+    return;
+  }
+  const stringRows = (seed) => ({
+    textExtras: [
+      { top: 'top', left: 'left', a: 'a', color: 'red' },
+      { a: ['a', { a: 'a' }] },
+    ],
+    gridTracks: [
+      [seed, { a: 'a' }],
+    ],
+  });
+  for (const order of ['string-first', 'object-first']) {
+    const scenario = makeScenario();
+    const opt = makeEngine(createRustLayout, scenario);
+    const ref = makeEngine(baseline.createRustLayout, scenario);
+    let optErr = null;
+    let refErr = null;
+    const run = (engine) => {
+      for (let i = 0; i < 2; i += 1) {
+        if (order === 'string-first') {
+          scenario.gridTracks = [{ a: 'a' }];
+          scenario.sideTables = { ...stringRows(i), gridTracks: [[i, { a: 'a' }]] };
+        } else {
+          scenario.sideTables = { textExtras: [{ a: 'a' }, 'a'], gridTracks: [[i, { a: 'a' }]] };
+        }
+        resetCalls(engine.calls);
+        engine.engine.layoutTree(scenario.root, { viewport: VP });
+      }
+    };
+    try { run(opt); } catch (e) { optErr = e; }
+    scenario.sideTables = makeSideTables(rng(7), 0);
+    try { run(ref); } catch (e) { refErr = e; }
+    // Both engines must behave identically (same error message when the
+    // invalid rows are rejected; same boxes when accepted).
+    if (optErr || refErr) {
+      assert.ok(optErr && refErr, `${order}: both engines agree on rejection`);
+      assert.equal(String(optErr.message), String(refErr.message), `${order}: rejection message matches baseline`);
+    } else {
+      assert.equal(opt.calls.set_side_tables, ref.calls.set_side_tables, `${order}: upload count matches baseline`);
+    }
+    opt.engine.dispose();
+    ref.engine.dispose();
+  }
+});
