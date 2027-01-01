@@ -1,6 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cubicBezier } from '../../src/transition/easing.mjs';
+import { readFileSync } from 'node:fs';
+import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const evaluateTimingFunction = (spec, progress) => ADAPTER.evaluateTimingFunction(spec, progress);
 
 test('cubic-bezier accuracy < 1e-6 across 40,200 adversarial samples (x1/x2 at 0 or 1, overshooting y1/y2)', () => {
   // Reference oracle: bracket x(t) with a 10,000-cell scan (x is non-decreasing since x1,x2 in [0,1])
@@ -38,13 +51,15 @@ test('cubic-bezier accuracy < 1e-6 across 40,200 adversarial samples (x1/x2 at 0
     const x2 = s % 23 === 0 ? 0 : (s % 19 === 0 ? 1 : ((s * 53 % 1000) / 1000));
     const y1 = ((s * 91 % 3000) - 1000) / 1000;
     const y2 = ((s * 57 % 3000) - 1000) / 1000;
-    const fn = cubicBezier(x1, y1, x2, y2);
-    assert.equal(fn(0), 0);
-    assert.equal(fn(1), 1);
+    const spec = `cubic-bezier(${x1}, ${y1}, ${x2}, ${y2})`;
+    assert.equal(evaluateTimingFunction(spec, 0), 0);
+    assert.equal(evaluateTimingFunction(spec, 1), 1);
     for (let i = 0; i <= 200; i += 1) {
       const x = i / 200;
       const expected = referenceY(x1, y1, x2, y2, x);
-      const err = Math.abs(fn(x) - expected);
+      const got = evaluateTimingFunction(spec, x);
+      assert.equal(typeof got, 'number', `finite number expected for ${spec} at ${x}, got ${got}`);
+      const err = Math.abs(got - expected);
       if (err > maxErr) maxErr = err;
       samples += 1;
     }
