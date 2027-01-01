@@ -238,9 +238,9 @@ export function decodeUtf8Strict(bytes) {
 }
 
 // StyleRecord v2 (128-word) paint words (STYLE_V2_PAINT_WORD in
-// style-record-v2.mjs; emitted by the Rust style kernel): color RGBA payload
-// at words 93..96. Opacity is the layout scalar slot (words 83 kind / 84 f32
-// bits, STYLE_V2_WORD).
+// style-side-tables-core.mjs; emitted by the Rust style kernel): color RGBA
+// payload at words 93..96. Opacity is the layout scalar slot (words 83 kind /
+// 84 f32 bits, STYLE_V2_WORD in style-record-v2.mjs).
 const V2_PAINT_COLOR_R = 93;
 const V2_PAINT_COLOR_G = 94;
 const V2_PAINT_COLOR_B = 95;
