@@ -5610,12 +5610,34 @@ export function ensureClipTableGLTexture(gl, table, state) {
   const capacityRows = Math.max(norm.height, Math.floor(norm.data.length / Math.max(1, norm.width * 4)));
   const allocH = nextPowerOfTwo(Math.max(1, capacityRows));
   let needNewTexture = !state.texture || state.allocatedWidth !== allocW || state.allocatedHeight !== allocH;
-  const needUpload = needNewTexture
+  let needUpload = needNewTexture
     || norm.version === undefined
     || state.uploadedVersion !== norm.version
     || state.uploadedData !== norm.data
     || state.uploadedWidth !== norm.width
     || state.uploadedHeight !== norm.height;
+  // M495: raw Float32Array tables carry no version and may be rebuilt with a
+  // fresh array reference every frame, so the signature above is always
+  // stale. When the allocation is current and the same shape was uploaded,
+  // compare the exact uploaded texel words against a private copy and skip
+  // the upload (and the unit borrow / unpack pin) when nothing changed.
+  if (needUpload && !needNewTexture) {
+    const wordCount = norm.width * norm.height * 4;
+    if (wordCount > 0
+      && norm.data instanceof Float32Array
+      && norm.data.length >= wordCount
+      && state.uploadedWidth === norm.width
+      && state.uploadedHeight === norm.height
+      && state.uploadedWordsCopy instanceof Uint32Array
+      && state.uploadedWordsCopy.length === wordCount) {
+      const curWords = new Uint32Array(norm.data.buffer, norm.data.byteOffset, wordCount);
+      let sameWords = true;
+      for (let i = 0; i < wordCount; i += 1) {
+        if (state.uploadedWordsCopy[i] !== curWords[i]) { sameWords = false; break; }
+      }
+      if (sameWords) needUpload = false;
+    }
+  }
 
   // M1462: a current allocation with the uploaded signature already in place
   // needs no GL traffic at all — no unit borrow, no getParameter round-trip,
@@ -5671,6 +5693,7 @@ export function ensureClipTableGLTexture(gl, table, state) {
       state.uploadedData = null;
       state.uploadedWidth = 0;
       state.uploadedHeight = 0;
+      state.uploadedWordsCopy = null;
       const created = gl.createTexture();
       state.texture = created;
       gl.bindTexture(gl.TEXTURE_2D, created);
@@ -5694,6 +5717,19 @@ export function ensureClipTableGLTexture(gl, table, state) {
       state.uploadedData = norm.data;
       state.uploadedWidth = norm.width;
       state.uploadedHeight = norm.height;
+      const uploadedWords = norm.width * norm.height * 4;
+      if (uploadedWords > 0
+        && norm.data instanceof Float32Array
+        && norm.data.length >= uploadedWords) {
+        const words = new Uint32Array(norm.data.buffer, norm.data.byteOffset, uploadedWords);
+        if (state.uploadedWordsCopy instanceof Uint32Array && state.uploadedWordsCopy.length === uploadedWords) {
+          state.uploadedWordsCopy.set(words);
+        } else {
+          state.uploadedWordsCopy = words.slice();
+        }
+      } else {
+        state.uploadedWordsCopy = null;
+      }
     }
 
     return {
@@ -5723,12 +5759,32 @@ export function ensureGradientTableGLTexture(gl, table, state) {
   const allocW = nextPowerOfTwo(Math.max(2, norm.width));
   const allocH = nextPowerOfTwo(Math.max(1, norm.height));
   let needNewTexture = !state.texture || state.allocatedWidth !== allocW || state.allocatedHeight !== allocH;
-  const needUpload = needNewTexture
+  let needUpload = needNewTexture
     || norm.version === undefined
     || state.uploadedVersion !== norm.version
     || state.uploadedData !== norm.data
     || state.uploadedWidth !== norm.width
     || state.uploadedHeight !== norm.height;
+  // M495: see ensureClipTableGLTexture — raw Float32Array tables have no
+  // version and may arrive with a fresh reference each frame, so compare the
+  // exact uploaded texel words against a private copy before uploading.
+  if (needUpload && !needNewTexture) {
+    const wordCount = norm.width * norm.height * 4;
+    if (wordCount > 0
+      && norm.data instanceof Float32Array
+      && norm.data.length >= wordCount
+      && state.uploadedWidth === norm.width
+      && state.uploadedHeight === norm.height
+      && state.uploadedWordsCopy instanceof Uint32Array
+      && state.uploadedWordsCopy.length === wordCount) {
+      const curWords = new Uint32Array(norm.data.buffer, norm.data.byteOffset, wordCount);
+      let sameWords = true;
+      for (let i = 0; i < wordCount; i += 1) {
+        if (state.uploadedWordsCopy[i] !== curWords[i]) { sameWords = false; break; }
+      }
+      if (sameWords) needUpload = false;
+    }
+  }
 
   // M1462: already allocated and uploaded — skip the unit borrow entirely
   // (no getParameter/bind/restore traffic on the grad unit).
@@ -5764,6 +5820,7 @@ export function ensureGradientTableGLTexture(gl, table, state) {
       state.uploadedData = null;
       state.uploadedWidth = 0;
       state.uploadedHeight = 0;
+      state.uploadedWordsCopy = null;
       const created = gl.createTexture();
       state.texture = created;
       gl.bindTexture(gl.TEXTURE_2D, created);
@@ -5787,6 +5844,19 @@ export function ensureGradientTableGLTexture(gl, table, state) {
       state.uploadedData = norm.data;
       state.uploadedWidth = norm.width;
       state.uploadedHeight = norm.height;
+      const uploadedWords = norm.width * norm.height * 4;
+      if (uploadedWords > 0
+        && norm.data instanceof Float32Array
+        && norm.data.length >= uploadedWords) {
+        const words = new Uint32Array(norm.data.buffer, norm.data.byteOffset, uploadedWords);
+        if (state.uploadedWordsCopy instanceof Uint32Array && state.uploadedWordsCopy.length === uploadedWords) {
+          state.uploadedWordsCopy.set(words);
+        } else {
+          state.uploadedWordsCopy = words.slice();
+        }
+      } else {
+        state.uploadedWordsCopy = null;
+      }
     }
 
     return {
