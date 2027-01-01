@@ -184,12 +184,12 @@ test('prelinked boot: warmup link failure falls back to synchronous renderer com
   assert.equal(rec.deletedPrograms[2], rec.programs[2]);
 });
 
-test('prelinked boot: real assembly creation failure cleans up prelinked program without double delete', async () => {
+test('prelinked boot: renderer constructor failure (gl:null) cleans up prelinked program exactly once', async () => {
   const gl = createMockGL2({});
   const rec = instrumentGl(gl);
   // A null gl inside rendererOptions overrides the assembly's own gl and makes
-  // createWebGL2Renderer throw after the prelinked program was injected,
-  // exercising boot's catch cleanup of the pending program.
+  // createWebGL2Renderer fail before the renderer exists; the ownership token
+  // stays unclaimed so boot's catch deletes the prelinked program exactly once.
   const boot = bootReal(gl, { rendererOptions: { gl: null } });
   await assert.rejects(boot.init());
   assert.equal(rec.programs.length, 2, 'early + refresh warmup ran before assembly creation');
@@ -197,6 +197,110 @@ test('prelinked boot: real assembly creation failure cleans up prelinked program
   assert.deepEqual(rec.deletedPrograms, [rec.programs[0], rec.programs[1]]);
   boot.dispose();
   assert.equal(rec.deletedPrograms.length, 2, 'later dispose does not double delete');
+});
+
+test('prelinked boot: assembly failure after renderer construction deletes prelinked program exactly once', async () => {
+  const gl = createMockGL2({});
+  const rec = instrumentGl(gl);
+  // renderPlanKernel + renderPlanCore conflict makes createAirRuntime fail
+  // AFTER the renderer was constructed (assembly rolls back via
+  // renderer.dispose()). The renderer claimed ownership, so boot must not
+  // delete the program a second time.
+  const boot = bootReal(gl, {
+    renderPlanKernel: { dummy: 1 },
+    renderPlanCore: { dummy: 2 },
+  });
+  await assert.rejects(boot.init());
+  assert.equal(rec.programs.length, 2, 'only early + refresh warmup programs exist');
+  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[1]).length, 1, 'prelinked program deleted exactly once');
+  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[0]).length, 1, 'early warmup program deleted exactly once');
+  assert.equal(rec.deletedPrograms.length, 2, 'no double delete after renderer rollback');
+  boot.dispose();
+  assert.equal(rec.deletedPrograms.length, 2, 'later dispose does not double delete');
+});
+
+test('prelinked boot: dispose racing createAssembly (assembly finishes after dispose) deletes prelinked program exactly once', async () => {
+  const gl = createMockGL2({});
+  const rec = instrumentGl(gl);
+  const origGetUniformLocation = gl.getUniformLocation;
+  let sawPrelinkedUniformLookup = false;
+  let triggerDispose = null;
+  gl.getUniformLocation = (program, name) => {
+    // Once createAir1RuntimeAssembly has constructed the renderer on the
+    // prelinked program (prelinkedProgramForAssembly still set because
+    // createAssemblyFn has not resolved), schedule boot.dispose() on the next
+    // microtask, BEFORE createAir1RuntimeAssembly resolves its handle.
+    if (!sawPrelinkedUniformLookup && program === rec.programs[1]) {
+      sawPrelinkedUniformLookup = true;
+      Promise.resolve().then(() => { if (triggerDispose) triggerDispose(); });
+    }
+    return origGetUniformLocation(program, name);
+  };
+  const boot = bootReal(gl);
+  triggerDispose = () => boot.dispose();
+  const initPromise = boot.init();
+  await initPromise.catch(() => {});
+  assert.equal(sawPrelinkedUniformLookup, true, 'renderer constructor ran and queried uniforms on the prelinked program');
+  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[1]).length, 1, 'prelinked program deleted exactly once across dispose race');
+  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[0]).length, 1, 'early warmup program deleted exactly once');
+});
+
+test('prelinked boot: caller rendererOptions.vertexShader is never overridden by the prelinked program', async () => {
+  const gl = createMockGL2({});
+  const rec = instrumentGl(gl);
+  const compiledSources = [];
+  const origCompile = gl.compileShader;
+  gl.compileShader = (s) => {
+    compiledSources.push(s.source);
+    return origCompile(s);
+  };
+  const customVS = '#version 300 es\n// CUSTOM_VS_MARKER\nvoid main(){}';
+  const boot = bootReal(gl, { rendererOptions: { vertexShader: customVS } });
+  try {
+    await boot.init();
+    const renderer = boot.runtimeHandle.renderer;
+    assert.equal(compiledSources.includes(customVS), true, 'caller custom vertex shader source compiled');
+    assert.equal(rec.programs.length, 3, 'early warmup + refresh warmup + renderer sync-compiled program');
+    const prelinked = rec.programs[1];
+    assert.equal(renderer.program, rec.programs[2], 'renderer uses its own compiled program, not the prelinked one');
+    assert.notEqual(renderer.program, prelinked);
+    assert.equal(renderer._ownsProgram, true, 'renderer owns its sync-compiled program');
+    assert.equal(renderer._builtinShaderClipActive, false, 'custom vertex shader keeps legacy non-builtin clip path');
+    assert.equal(rec.deletedPrograms.filter((p) => p === prelinked).length, 1, 'prelinked program cleaned exactly once');
+    assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[0]).length, 1, 'early warmup program cleaned exactly once');
+  } finally {
+    boot.dispose();
+  }
+  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[1]).length, 1, 'no later double delete of the unused prelinked program');
+  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[2]).length, 1, 'renderer program deleted once on dispose');
+});
+
+test('prelinked boot: caller rendererOptions.fragmentShader is never overridden by the prelinked program', async () => {
+  const gl = createMockGL2({});
+  const rec = instrumentGl(gl);
+  const compiledSources = [];
+  const origCompile = gl.compileShader;
+  gl.compileShader = (s) => {
+    compiledSources.push(s.source);
+    return origCompile(s);
+  };
+  const customFS = '#version 300 es\n// CUSTOM_FS_MARKER\nvoid main(){}';
+  const boot = bootReal(gl, { rendererOptions: { fragmentShader: customFS } });
+  try {
+    await boot.init();
+    const renderer = boot.runtimeHandle.renderer;
+    assert.equal(compiledSources.includes(customFS), true, 'caller custom fragment shader source compiled');
+    assert.equal(rec.programs.length, 3, 'early warmup + refresh warmup + renderer sync-compiled program');
+    const prelinked = rec.programs[1];
+    assert.equal(renderer.program, rec.programs[2], 'renderer uses its own compiled program, not the prelinked one');
+    assert.notEqual(renderer.program, prelinked);
+    assert.equal(renderer._ownsProgram, true);
+    assert.equal(renderer._builtinShaderClipActive, false, 'custom fragment shader keeps legacy non-builtin clip path');
+    assert.equal(rec.deletedPrograms.filter((p) => p === prelinked).length, 1, 'prelinked program cleaned exactly once');
+  } finally {
+    boot.dispose();
+  }
+  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[1]).length, 1, 'no later double delete of the unused prelinked program');
 });
 
 test('prelinked boot: custom deps.createAssembly receives rendererOptions unchanged and triggers no warmup', async () => {

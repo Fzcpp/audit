@@ -268,6 +268,66 @@ test('renderer: options.program without prelinkedBuiltinProgram preserves legacy
   assert.equal(gl.callsOf('deleteProgram').length, 0, 'legacy caller-owned program not deleted by dispose');
 });
 
+test('renderer: prelinkedOwnership token claimed on success and guards program deletion', () => {
+  const gl = createMockGL2();
+  const preProgram = gl.createProgram();
+  const token = { claimed: false, deleted: false };
+  const renderer = createWebGL2Renderer({
+    gl,
+    width: 320,
+    height: 240,
+    dpr: 1,
+    program: preProgram,
+    prelinkedBuiltinProgram: true,
+    prelinkedOwnership: token,
+  });
+  assert.equal(token.claimed, true, 'token claimed once constructor completes');
+  renderer.dispose();
+  renderer.dispose();
+  assert.equal(gl.callsOf('deleteProgram').filter((args) => args[0] === preProgram).length, 1);
+  assert.equal(token.deleted, true);
+
+  // Simulate caller disposing before renderer.dispose when boot still held the handle:
+  // token.deleted prevents a second deleteProgram on the same program object.
+  const gl2 = createMockGL2();
+  const preProgram2 = gl2.createProgram();
+  const token2 = { claimed: false, deleted: false };
+  const r2 = createWebGL2Renderer({
+    gl: gl2,
+    width: 320,
+    height: 240,
+    dpr: 1,
+    program: preProgram2,
+    prelinkedBuiltinProgram: true,
+    prelinkedOwnership: token2,
+  });
+  assert.equal(token2.claimed, true);
+  token2.deleted = true;
+  gl2.deleteProgram(preProgram2);
+  r2.dispose();
+  assert.equal(gl2.callsOf('deleteProgram').filter((args) => args[0] === preProgram2).length, 1);
+});
+
+test('renderer: constructor throwing after program assignment leaves prelinkedOwnership unclaimed', () => {
+  const gl = createMockGL2();
+  const preProgram = gl.createProgram();
+  const token = { claimed: false, deleted: false };
+  const origGetUniformLocation = gl.getUniformLocation;
+  gl.getUniformLocation = () => { throw new Error('boom in uniform lookup'); };
+  assert.throws(() => createWebGL2Renderer({
+    gl,
+    width: 320,
+    height: 240,
+    dpr: 1,
+    program: preProgram,
+    prelinkedBuiltinProgram: true,
+    prelinkedOwnership: token,
+  }), /boom in uniform lookup/);
+  gl.getUniformLocation = origGetUniformLocation;
+  assert.equal(token.claimed, false, 'failed constructor never claims ownership; caller/boot cleanup remains responsible');
+  assert.equal(gl.callsOf('deleteProgram').filter((args) => args[0] === preProgram).length, 0);
+});
+
 test('renderer: prelinkedBuiltinProgram keeps shaderOnlyClip path equivalent to default builtin program', () => {
   const glDefault = createMockGL2();
   const defaultRenderer = createWebGL2Renderer({ gl: glDefault, width: 320, height: 240, dpr: 1 });

@@ -1654,6 +1654,7 @@ export function createAirGameBoot(input = {}) {
   // createAssemblyFn resolves (then the assembly renderer owns it).
   let prelinkedProgramForAssembly = null;
   let prelinkedProgramGl = null;
+  let prelinkedOwnershipForAssembly = null;
   // M990 letterbox sync state (see applyScreenCanvasSizing): the virtual
   // canvas that owns the shared screen canvas, its last known layout rect,
   // and the viewport-proxy markers. Null until a shared-GL WebGL2 canvas binds.
@@ -2450,6 +2451,20 @@ export function createAirGameBoot(input = {}) {
     clockHoldSinceRawMs = null;
     clockHoldTicks = 0;
     return gap;
+  }
+
+  function releaseUnclaimedPrelinkedProgram() {
+    const p = prelinkedProgramForAssembly;
+    const g = prelinkedProgramGl;
+    const token = prelinkedOwnershipForAssembly;
+    prelinkedProgramForAssembly = null;
+    prelinkedProgramGl = null;
+    prelinkedOwnershipForAssembly = null;
+    if (!p || !g || (token && (token.claimed === true || token.deleted === true))) return;
+    if (token) {
+      try { token.deleted = true; } catch { /* best-effort */ }
+    }
+    try { if (typeof g.deleteProgram === 'function') g.deleteProgram(p); } catch { /* best-effort */ }
   }
 
   function checkDisposed(stage) {
@@ -6561,13 +6576,7 @@ export function createAirGameBoot(input = {}) {
       attempt('shaderWarmup', () => warmup.cancel());
     }
     if (prelinkedProgramForAssembly) {
-      const p = prelinkedProgramForAssembly;
-      const g = prelinkedProgramGl;
-      prelinkedProgramForAssembly = null;
-      prelinkedProgramGl = null;
-      attempt('prelinkedProgram', () => {
-        if (p && g && typeof g.deleteProgram === 'function') g.deleteProgram(p);
-      });
+      attempt('prelinkedProgram', releaseUnclaimedPrelinkedProgram);
     }
     if (loop) {
       const activeLoop = loop;
@@ -8465,18 +8474,23 @@ export function createAirGameBoot(input = {}) {
             const rr = assemblyOptions.rendererOptions;
             const rrPlain = rr === undefined || rr === null
               || (isObjectLike(rr) && typeof rr !== 'function' && !Array.isArray(rr));
-            const callerHasProgram = rrPlain && rr && rr.program ? true : false;
+            const callerOwnsShaders = rrPlain && rr
+              ? (rr.program !== undefined || rr.vertexShader !== undefined || rr.fragmentShader !== undefined)
+              : false;
             const candidate = typeof refresh.getProgram === 'function' ? refresh.getProgram() : null;
-            if (rrPlain && candidate && !callerHasProgram && typeof refresh.takeProgram === 'function') {
+            if (rrPlain && candidate && !callerOwnsShaders && typeof refresh.takeProgram === 'function') {
               const linkedProgram = refresh.takeProgram();
               if (linkedProgram) {
+                const ownership = { claimed: false, deleted: false };
                 assemblyOptions.rendererOptions = {
                   ...(rr && typeof rr === 'object' ? rr : {}),
                   program: linkedProgram,
                   prelinkedBuiltinProgram: true,
+                  prelinkedOwnership: ownership,
                 };
                 prelinkedProgramForAssembly = linkedProgram;
                 prelinkedProgramGl = warmGl;
+                prelinkedOwnershipForAssembly = ownership;
               }
             }
           } catch { /* fail-open: keep default synchronous compile */ }
@@ -8492,14 +8506,9 @@ export function createAirGameBoot(input = {}) {
       created = await createAssemblyFn(assemblyOptions);
       prelinkedProgramForAssembly = null;
       prelinkedProgramGl = null;
+      prelinkedOwnershipForAssembly = null;
     } catch (err) {
-      if (prelinkedProgramForAssembly) {
-        const p = prelinkedProgramForAssembly;
-        const g = prelinkedProgramGl;
-        prelinkedProgramForAssembly = null;
-        prelinkedProgramGl = null;
-        try { if (p && g && typeof g.deleteProgram === 'function') g.deleteProgram(p); } catch { /* best-effort */ }
-      }
+      releaseUnclaimedPrelinkedProgram();
       if (isAirWebBootError(err)) throw err;
       const code = err && err.code === 'AIR_ASSEMBLY_SHAPER_REQUIRED' ? CODES.SHAPER_REQUIRED : CODES.ASSEMBLY_FAILED;
       throw airWebBootError(code, `air-web-boot: AIR1 runtime assembly creation failed: ${errorMessage(err)}`, { cause: err, assemblyCode: err && err.code ? err.code : null });
