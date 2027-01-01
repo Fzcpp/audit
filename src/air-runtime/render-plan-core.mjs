@@ -6210,6 +6210,37 @@ function snapshotStageTreeInputs(root, input, rowOf) {
   return { visited, rowMap, elemRows, elemRects };
 }
 
+function readFiniteU32Word(raw, idx) {
+  const n = Number(raw[idx]);
+  return Number.isFinite(n) ? (n >>> 0) : -1;
+}
+
+function matchRowOfTripleInline(rowOf, node, prevTriple) {
+  for (let p = 0; p < 3; p += 1) {
+    let value;
+    try {
+      value = rowOf(node, STAGE_ROW_OF_PSEUDOS[p]);
+    } catch (_rowOfErr) {
+      return false;
+    }
+    if (value === undefined || value === null) {
+      if (prevTriple !== null && prevTriple !== undefined && prevTriple[p] !== null) return false;
+      continue;
+    }
+    const raw = isPlainRecord(value) ? value.row : value;
+    if (raw === undefined || raw === null) {
+      if (prevTriple !== null && prevTriple !== undefined && prevTriple[p] !== null) return false;
+      continue;
+    }
+    const prevRow = prevTriple === null || prevTriple === undefined ? null : prevTriple[p];
+    if (prevRow === null) return false;
+    for (let w = 0; w < STYLE_STRIDE_U32; w += 1) {
+      if (readFiniteU32Word(raw, w) !== prevRow[w]) return false;
+    }
+  }
+  return true;
+}
+
 function matchStageTreeInputs(root, input, rowOf, snap) {
   const stack = [root];
   let guard = 0;
@@ -6224,32 +6255,41 @@ function matchStageTreeInputs(root, input, rowOf, snap) {
     if (snap.visited[vIdx] !== node) return false;
     vIdx += 1;
     if (rowOf !== null) {
-      const triple = readStageRowOfTriple(rowOf, node);
-      if (triple === false) return false;
-      if (!stageRowOfTripleEquals(triple, snap.rowMap.get(node))) return false;
-    } else if (snap.rowMap.get(node) !== null && snap.rowMap.get(node) !== undefined) {
-      return false;
+      if (!matchRowOfTripleInline(rowOf, node, snap.rowMap.get(node))) return false;
+    } else {
+      const prevT = snap.rowMap.get(node);
+      if (prevT !== null && prevT !== undefined) return false;
     }
     const isElem = node.nodeType === 1 || typeof node.nodeType !== 'number';
     if (isElem) {
       const baseW = elemIdx * wordStride;
       const rawRow = input.styleRecordV2Of(node, null);
-      const words = rawRow === null || rawRow === undefined ? null : coerceStyleWords(rawRow);
-      if (words === null) return false;
+      if (rawRow === null || rawRow === undefined || typeof rawRow !== 'object' || rawRow.length < wordStride) return false;
       for (let w = 0; w < wordStride; w += 1) {
-        if ((words[w] >>> 0) !== snap.elemRows[baseW + w]) return false;
+        if (readFiniteU32Word(rawRow, w) !== snap.elemRows[baseW + w]) return false;
       }
       let rawLayout = null;
       try { rawLayout = input.layoutOf(node); } catch (_layoutErr) { rawLayout = null; }
-      const rect = normalizeRect(rawLayout);
       const baseR = elemIdx * 5;
-      if (rect === null || rect === undefined) {
+      if (rawLayout === null || rawLayout === undefined || typeof rawLayout !== 'object') {
         if (snap.elemRects[baseR] !== 0) return false;
+      } else if (!Array.isArray(rawLayout)) {
+        const lx = Number(rawLayout.x);
+        const ly = Number(rawLayout.y);
+        const rw = rawLayout.w !== undefined ? rawLayout.w : rawLayout.width;
+        const rh = rawLayout.h !== undefined ? rawLayout.h : rawLayout.height;
+        const lw = Number(rw);
+        const lh = Number(rh);
+        if (snap.elemRects[baseR] !== 1 || snap.elemRects[baseR + 1] !== lx || snap.elemRects[baseR + 2] !== ly
+          || snap.elemRects[baseR + 3] !== lw || snap.elemRects[baseR + 4] !== lh) {
+          return false;
+        }
       } else {
-        if (snap.elemRects[baseR] !== 1
-          || snap.elemRects[baseR + 1] !== rect.x
-          || snap.elemRects[baseR + 2] !== rect.y
-          || snap.elemRects[baseR + 3] !== rect.w
+        const rect = normalizeRect(rawLayout);
+        if (rect === null || rect === undefined) {
+          if (snap.elemRects[baseR] !== 0) return false;
+        } else if (snap.elemRects[baseR] !== 1 || snap.elemRects[baseR + 1] !== rect.x
+          || snap.elemRects[baseR + 2] !== rect.y || snap.elemRects[baseR + 3] !== rect.w
           || snap.elemRects[baseR + 4] !== rect.h) {
           return false;
         }

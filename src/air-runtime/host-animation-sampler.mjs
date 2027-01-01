@@ -919,6 +919,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       };
       sampleInput.metadata = true;
     }
+    sampleInput.skipSideTablesDecode = true;
     let result;
     try {
       result = session.sample(sampleInput);
@@ -953,22 +954,22 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     const outputSideTables = result.sideTablesWords && result.sideTablesWords.length > 0
       ? result.sideTablesWords
       : null;
-    const decodeTables = result.sideTables !== null && result.sideTables !== undefined
-      ? result.sideTables
-      : effectiveTables;
+    let lazyDecodedTables = null;
 
     // Rows handed to render-plan-core: kernel output row with word 116 zeroed
     // (the render kernel strips host-owned words, but the contract requires
     // sampled rows to arrive already free of the animations ref).
     const rowByNode = new Map();
     const rowByNodeId = new Map();
+    const pseudoRowByNode = new Map();
+    const pseudoRowByNodeId = new Map();
     const metadataNodes = result.metadata && result.metadata.nodes ? result.metadata.nodes : null;
     const rowCount = sampledRows.length;
     let overridesApplied = 0;
     for (let i = 0; i < rowCount; i += 1) {
       const sampledRow = sampledRows[i];
-      const outRow = sampledRow instanceof Uint32Array
-        ? sampledRow.slice()
+      let outRow = sampledRow instanceof Uint32Array
+        ? sampledRow
         : Uint32Array.from(sampledRow);
       if (outRow.length !== STYLE_STRIDE_WORDS) {
         throw new HostAnimationSamplerError(
@@ -981,31 +982,49 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       if (overrideMask !== 0) {
         let overrides = null;
         try {
-          overrides = decodeRowOverrides(rows[i], outRow, decodeTables, overrideMask);
+          try {
+            overrides = decodeRowOverrides(rows[i], outRow, effectiveTables, overrideMask);
+          } catch (_baseTablesError) {
+            if (result.sideTablesWords && result.sideTablesWords.length > 0) {
+              if (lazyDecodedTables === null) lazyDecodedTables = decodeOutputSideTables(result.sideTablesWords);
+              overrides = decodeRowOverrides(rows[i], outRow, lazyDecodedTables, overrideMask);
+            }
+          }
         } catch (_decodeError) {
           overrides = null;
         }
         if (overrides !== null) overridesApplied += 1;
       }
-      outRow[WORD_ANIMATIONS_REF] = 0;
+      if (outRow[WORD_ANIMATIONS_REF] !== 0) {
+        outRow = outRow.slice();
+        outRow[WORD_ANIMATIONS_REF] = 0;
+      }
       const state = visitStates[i];
       const pseudoKey = state.pseudo === null ? '' : state.pseudo;
       const node = state.node;
       if (node !== undefined && node !== null) {
-        let byPseudo = rowByNode.get(node);
-        if (!byPseudo) {
-          byPseudo = new Map();
-          rowByNode.set(node, byPseudo);
+        if (pseudoKey === '') {
+          rowByNode.set(node, outRow);
+        } else {
+          let byPseudo = pseudoRowByNode.get(node);
+          if (!byPseudo) {
+            byPseudo = new Map();
+            pseudoRowByNode.set(node, byPseudo);
+          }
+          byPseudo.set(pseudoKey, outRow);
         }
-        byPseudo.set(pseudoKey, outRow);
       }
       const nodeId = nodeRows[i].nodeId;
-      let byPseudoId = rowByNodeId.get(nodeId);
-      if (!byPseudoId) {
-        byPseudoId = new Map();
-        rowByNodeId.set(nodeId, byPseudoId);
+      if (pseudoKey === '') {
+        rowByNodeId.set(nodeId, outRow);
+      } else {
+        let byPseudoId = pseudoRowByNodeId.get(nodeId);
+        if (!byPseudoId) {
+          byPseudoId = new Map();
+          pseudoRowByNodeId.set(nodeId, byPseudoId);
+        }
+        byPseudoId.set(pseudoKey, outRow);
       }
-      byPseudoId.set(pseudoKey, outRow);
     }
 
     // Animation meta parity with the JS walker (`sampledStyleFor`).
@@ -1109,14 +1128,21 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
 
     function rowOf(node, pseudo) {
       const pseudoKey = pseudo === undefined || pseudo === null || pseudo === '' ? '' : pseudo;
+      if (node === undefined || node === null) return null;
       let row = null;
-      if (node !== undefined && node !== null) {
-        const byPseudo = rowByNode.get(node);
+      if (pseudoKey === '') {
+        row = rowByNode.get(node) || null;
+        if (row === null) {
+          const nodeId = Number.isInteger(node.nodeId) ? node.nodeId : null;
+          if (nodeId !== null) row = rowByNodeId.get(nodeId) || null;
+        }
+      } else {
+        const byPseudo = pseudoRowByNode.get(node);
         if (byPseudo) row = byPseudo.get(pseudoKey) || null;
         if (row === null) {
-          const nodeId = node && Number.isInteger(node.nodeId) ? node.nodeId : null;
+          const nodeId = Number.isInteger(node.nodeId) ? node.nodeId : null;
           if (nodeId !== null) {
-            const byPseudoId = rowByNodeId.get(nodeId);
+            const byPseudoId = pseudoRowByNodeId.get(nodeId);
             if (byPseudoId) row = byPseudoId.get(pseudoKey) || null;
           }
         }
