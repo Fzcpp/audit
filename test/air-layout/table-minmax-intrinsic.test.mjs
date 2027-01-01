@@ -1588,6 +1588,7 @@ test('KT10 hygiene: kernel-only imports, LF source, deterministic boxes across f
     './kernel-tree-encode.mjs',
     './selector.mjs',
     './style-core-adapter.mjs',
+    './value-core-adapter.mjs',
   ]);
   const imported = fromSpecifiers(testSource);
   assert.ok(imported.length > 0, 'test file has imports');
