@@ -220,8 +220,35 @@ export const ELEMENT_FILTER_SKIP_REASONS = Object.freeze({
   FILTER_CHAIN_TOO_LONG: 'filter-chain-too-long',
 });
 
+const GL_ENUM_TABLES = new WeakMap();
+
+function buildGLEnumTable(gl) {
+  const table = Object.create(null);
+  const keys = Object.keys(GL_FALLBACK);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    const value = gl[key];
+    table[key] = value !== undefined && value !== null ? value : GL_FALLBACK[key];
+  }
+  return table;
+}
+
+// WebGL constants are fixed for the lifetime of a context: resolve the fallback
+// table once per gl and serve hot enumOf lookups from that cached table.
 function enumOf(gl, key) {
-  const value = gl ? gl[key] : undefined;
+  if (gl === null || gl === undefined) return GL_FALLBACK[key];
+  if (typeof gl !== 'object' && typeof gl !== 'function') {
+    const raw = gl[key];
+    return raw === undefined || raw === null ? GL_FALLBACK[key] : raw;
+  }
+  let table = GL_ENUM_TABLES.get(gl);
+  if (table === undefined) {
+    table = buildGLEnumTable(gl);
+    GL_ENUM_TABLES.set(gl, table);
+  }
+  const cached = table[key];
+  if (cached !== undefined) return cached;
+  const value = gl[key];
   return value === undefined || value === null ? GL_FALLBACK[key] : value;
 }
 
@@ -1654,7 +1681,7 @@ function computeFilterRegion(item, context) {
 
   const blurCss = Math.max(0, filter.blurPx);
 
-  const extentCss = [contentCss[0], contentCss[1], contentCss[2], contentCss[3]];
+  const extentCss = contentCss.slice();
   if (blurCss > 0) {
     const reach = blurReachCssValue(blurCss);
     growExtentCss(extentCss, -reach, -reach, reach, reach);
@@ -1722,12 +1749,17 @@ function computeFilterRegion(item, context) {
   const viewportBox = viewport || (viewportWidth > 0 && viewportHeight > 0 ? [0, 0, viewportWidth, viewportHeight] : null);
   if (viewportBox) {
     const before = region;
-    region = intersectRects(region, [0, 0, viewportBox[2], viewportBox[3]]);
+    const vx0 = Math.max(before[0], 0);
+    const vy0 = Math.max(before[1], 0);
+    const vx1 = Math.min(before[0] + before[2], viewportBox[2]);
+    const vy1 = Math.min(before[1] + before[3], viewportBox[3]);
+    const floorX = Math.floor(vx0);
+    const floorY = Math.floor(vy0);
     region = [
-      Math.floor(region[0]),
-      Math.floor(region[1]),
-      Math.ceil(region[0] + region[2]) - Math.floor(region[0]),
-      Math.ceil(region[1] + region[3]) - Math.floor(region[1]),
+      floorX,
+      floorY,
+      Math.ceil(vx0 + Math.max(0, vx1 - vx0)) - floorX,
+      Math.ceil(vy0 + Math.max(0, vy1 - vy0)) - floorY,
     ];
     if (!reason && (region[2] <= 0 || region[3] <= 0 || before[2] <= 0 || before[3] <= 0)) {
       reason = before[2] <= 0 || before[3] <= 0 ? 'clipped-out' : 'outside-viewport';
@@ -1906,17 +1938,30 @@ export function computeElementFilterRegion(item, options = {}) {
 const EMPTY_GROUP_FILTER_MATRICES = new Float32Array(FILTER_MAX_OPS * 9);
 const EMPTY_GROUP_FILTER_OFFSETS = new Float32Array(FILTER_MAX_OPS * 3);
 
+const UNIFORM_LOCATION_CACHE_LIMIT = 256;
+
 function makeUniformSetter(gl) {
   const cache = new WeakMap();
   const m3Scratch = new Float32Array(9);
+  const hasGetUniformLocation = typeof gl.getUniformLocation === 'function';
+  let lastProgram = null;
+  let lastMap = null;
   const loc = (program, name) => {
-    if (!program || typeof gl.getUniformLocation !== 'function') return null;
-    let map = cache.get(program);
-    if (!map) { map = new Map(); cache.set(program, map); }
+    if (!program || !hasGetUniformLocation) return null;
+    let map;
+    if (program === lastProgram) {
+      map = lastMap;
+    } else {
+      map = cache.get(program);
+      if (map === undefined) { map = new Map(); cache.set(program, map); }
+      lastProgram = program;
+      lastMap = map;
+    }
     let found = map.get(name);
     if (found !== undefined) return found;
     found = gl.getUniformLocation(program, name);
     if (found === undefined) found = null;
+    if (map.size >= UNIFORM_LOCATION_CACHE_LIMIT) map.clear();
     map.set(name, found);
     return found;
   };
