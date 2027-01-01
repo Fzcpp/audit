@@ -519,9 +519,10 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       }
     }
     const resolved = resolveAnimationRecordsForStyle(effectiveStyle);
+    const resolvedRecords = Array.isArray(resolved) ? resolved : EMPTY_RECORDS;
     resolveResultScratch.effectiveStyle = effectiveStyle;
-    resolveResultScratch.records = Array.isArray(resolved) ? resolved : EMPTY_RECORDS;
-    resolveResultScratch.hasAny = Array.isArray(resolved);
+    resolveResultScratch.records = resolvedRecords;
+    resolveResultScratch.hasAny = resolvedRecords.length > 0;
     return resolveResultScratch;
   }
   function resolveTransitionRecordsCached(style, styleMeta, transitionStructured) {
@@ -970,8 +971,10 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     // sampled rows to arrive already free of the animations ref).
     const rowByNode = new Map();
     const rowByNodeId = new Map();
-    const pseudoRowByNode = new Map();
-    const pseudoRowByNodeId = new Map();
+    // Pseudo-element visits are rare on an average frame; both nested maps are
+    // created only when the first pseudo entry arrives.
+    let pseudoRowByNode = null;
+    let pseudoRowByNodeId = null;
     const metadataNodes = result.metadata && result.metadata.nodes ? result.metadata.nodes : null;
     const rowCount = sampledRows.length;
     let overridesApplied = 0;
@@ -1011,7 +1014,8 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
         if (overrides !== null) overridesApplied += 1;
       }
       if (outRow[WORD_ANIMATIONS_REF] !== 0) {
-        outRow = outRow.slice();
+        // Kernel output rows are fresh per-frame copies (the adapter slices the
+        // kernel buffer for every sampled row), so word 116 is zeroed in place.
         outRow[WORD_ANIMATIONS_REF] = 0;
       }
       const state = visitStates[i];
@@ -1021,6 +1025,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
         if (pseudoKey === '') {
           rowByNode.set(node, outRow);
         } else {
+          if (pseudoRowByNode === null) pseudoRowByNode = new Map();
           let byPseudo = pseudoRowByNode.get(node);
           if (!byPseudo) {
             byPseudo = new Map();
@@ -1033,6 +1038,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       if (pseudoKey === '') {
         rowByNodeId.set(nodeId, outRow);
       } else {
+        if (pseudoRowByNodeId === null) pseudoRowByNodeId = new Map();
         let byPseudoId = pseudoRowByNodeId.get(nodeId);
         if (!byPseudoId) {
           byPseudoId = new Map();
@@ -1152,9 +1158,11 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
           if (nodeId !== null) row = rowByNodeId.get(nodeId) || null;
         }
       } else {
-        const byPseudo = pseudoRowByNode.get(node);
-        if (byPseudo) row = byPseudo.get(pseudoKey) || null;
-        if (row === null) {
+        if (pseudoRowByNode !== null) {
+          const byPseudo = pseudoRowByNode.get(node);
+          if (byPseudo) row = byPseudo.get(pseudoKey) || null;
+        }
+        if (row === null && pseudoRowByNodeId !== null) {
           const nodeId = Number.isInteger(node.nodeId) ? node.nodeId : null;
           if (nodeId !== null) {
             const byPseudoId = pseudoRowByNodeId.get(nodeId);
