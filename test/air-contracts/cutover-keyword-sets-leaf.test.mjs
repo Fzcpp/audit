@@ -200,16 +200,32 @@ test('(c) all three modules load dynamically and export key sets match base (+3 
   );
 });
 
-test('(d) side-records.mjs has zero values.mjs references and render-plan-style.mjs imports keywords from style-contract', async () => {
+test('(d) side-records.mjs and render-plan-style.mjs imports match exact kernel allowlists and render-plan-style.mjs imports keywords from style-contract', async () => {
   const { sideRecords, renderPlanStyle } = await loadModules();
+  const fromSpecifiers = (text) => [...text.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)].map((match) => match[1]);
+  const sideAllowedImports = new Set(['./style-contract.mjs']);
+  const renderPlanStyleAllowedImports = new Set([
+    '../air-composite/filters.mjs',
+    '../air-composite/group-layer.mjs',
+    '../air-contracts/scene-validate.mjs',
+    '../air-contracts/style-contract.mjs',
+    '../air-contracts/style-record-v2.mjs',
+    '../air-contracts/style-side-tables-core.mjs',
+    '../air-style/value-core-adapter.mjs',
+    '../air-style/value-tokenize.mjs',
+    './render-plan-base.mjs',
+    './render-plan-view.mjs',
+    './style-record-v2-normalize.mjs',
+  ]);
 
   const sideSource = readFileSync(PATHS.sideRecords, 'utf8');
-  assert.equal(sideSource.includes('values.mjs'), false, 'side-records.mjs contains no values.mjs text');
-  assert.equal(
-    [...sideSource.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*)['"][^'"]*values\.mjs['"]/g)].length,
-    0,
-    'side-records.mjs imports nothing from values.mjs',
-  );
+  const sideSpecifiers = fromSpecifiers(sideSource);
+  assert.ok(sideSpecifiers.length > 0, 'side-records.mjs has imports');
+  for (const spec of sideSpecifiers) {
+    assert.ok(sideAllowedImports.has(spec), `side-records.mjs import ${spec} is allowlisted`);
+  }
+  assert.deepEqual(sideSpecifiers.slice().sort(), [...sideAllowedImports].sort(), 'side-records.mjs imports match the exact allowlist');
+  assert.equal(sideAllowedImports.has('./evil-external-value-parser.mjs'), false, 'side-records allowlist rejects an unknown parser specifier');
   const sideContractImport = sideSource.match(/import\s*\{[^}]*\}\s*from\s*['"]\.\/style-contract\.mjs['"]/s);
   assert.ok(sideContractImport, 'side-records.mjs imports from ./style-contract.mjs');
   for (const name of KEYWORD_NAMES) {
@@ -217,11 +233,13 @@ test('(d) side-records.mjs has zero values.mjs references and render-plan-style.
   }
 
   const renderSource = readFileSync(PATHS.renderPlanStyle, 'utf8');
-  assert.equal(
-    [...renderSource.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*)['"][^'"]*values\.mjs['"]/g)].length,
-    0,
-    'render-plan-style.mjs imports nothing from values.mjs',
-  );
+  const renderSpecifiers = fromSpecifiers(renderSource);
+  assert.ok(renderSpecifiers.length > 0, 'render-plan-style.mjs has imports');
+  for (const spec of renderSpecifiers) {
+    assert.ok(renderPlanStyleAllowedImports.has(spec), `render-plan-style.mjs import ${spec} is allowlisted`);
+  }
+  assert.deepEqual([...new Set(renderSpecifiers)].sort(), [...renderPlanStyleAllowedImports].sort(), 'render-plan-style.mjs imports match the exact allowlist');
+  assert.equal(renderPlanStyleAllowedImports.has('./evil-external-value-parser.mjs'), false, 'render-plan-style allowlist rejects an unknown parser specifier');
 
   const keywordImports = [...renderSource.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]/gs)]
     .filter((match) => match[2].endsWith('style-contract.mjs'));

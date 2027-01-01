@@ -1103,12 +1103,28 @@ test('KT24 hygiene: codec/kernel runs are deterministic and the test module avoi
   }
 
   // Module purity: this suite exercises the Rust kernel/facade/adapter paths
-  // directly and must never import the JS style resolver/value oracles.
-  // Tokens are assembled at runtime so the check never matches itself.
+  // directly; its static import specifiers must match the exact kernel allowlist.
   const source = readFileSync(new URL(import.meta.url), 'utf8');
-  for (const forbidden of ['air-style/' + 'values.mjs', 'air-style/' + 'resolver.mjs', 'Style' + 'Resolver']) {
-    assert.equal(source.includes(forbidden), false, `test source must not reference ${forbidden}`);
+  const allowedImports = new Set([
+    './ttf-builder.mjs',
+    '../../src/air-assembly/font-engine.mjs',
+    '../../src/air-font/font-asset.mjs',
+    '../../src/air-font/font-core-adapter.mjs',
+    '../../src/air-font/font-shaper-authority.mjs',
+    '../../src/air-font/glyph-atlas.mjs',
+    '../../src/air-font/text-layout.mjs',
+    'node:assert/strict',
+    'node:fs',
+    'node:test',
+  ]);
+  const specifiers = [...source.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)].map((match) => match[1]);
+  assert.ok(specifiers.length > 0, 'test source has imports');
+  for (const spec of specifiers) {
+    assert.equal(allowedImports.has(spec), true, `test import ${spec} is allowlisted`);
   }
+  assert.deepEqual(specifiers.slice().sort(), [...allowedImports].sort(), 'test imports match the exact kernel allowlist');
+  assert.equal(allowedImports.has('./evil-external-value-parser.mjs'), false, 'allowlist rejects an unknown parser specifier');
+  assert.equal(source.includes('Style' + 'Resolver'), false, 'test source must not reference the retired JS style resolver class');
   assert.equal(source.includes('air-font/' + 'font-asset.mjs'), true);
   assert.equal(source.includes('crates/audit-core/dist/' + 'audit_core.wasm'), true);
   assert.equal(source.includes('import' + '('), false, 'test uses static imports only (no dynamic loading of forbidden oracles)');

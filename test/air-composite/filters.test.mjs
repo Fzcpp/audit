@@ -132,7 +132,7 @@ test('filters: parseCssFilter records unsupported functions and rejects invalid 
     assert.ok(r.unsupported.length > 0, `unsupported list populated for ${bad}`);
   }
 
-  // Canonical values.mjs length grammar: font-relative and calc() lengths are
+  // Canonical kernel length grammar: font-relative and calc() lengths are
   // valid CSS <length> values and resolve to px (blur(4em) -> 64px at 16px default).
   assert.equal(parseCssFilter('blur(4em)').supported, true);
   assert.equal(parseCssFilter('blur(4em)').blurPx, 64);

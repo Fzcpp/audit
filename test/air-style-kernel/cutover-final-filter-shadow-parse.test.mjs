@@ -2,8 +2,8 @@
  * M55 KT02: kernel-only verification of CSS `filter` and shadow-list parsing
  * on the committed unified core artifact `crates/audit-core/dist/audit_core.wasm`.
  *
- * Three independent kernel surfaces are exercised without importing the JS
- * value oracle (`values.mjs`) or `resolver.mjs`:
+ * Three independent kernel surfaces are exercised without importing any JS
+ * value or style resolver oracle:
  *   1. direct wasm export calls (`air_style_value_parse_filter` stride 44,
  *      `air_style_value_parse_shadow_list` stride 40) with staged UTF-8 input
  *      and fresh `DataView` views created after each call (memory may grow);
@@ -1149,8 +1149,9 @@ test('style kernel resolver facade fails closed on bad bindings, rules, and reso
 // Hygiene: kernel-only source boundaries and deterministic behavior
 // ---------------------------------------------------------------------------
 
-test('kernel-only hygiene: consumers have no values.mjs/resolver.mjs imports and parsing is deterministic', () => {
+test('kernel-only hygiene: consumer imports match exact kernel allowlists and parsing is deterministic', () => {
   const read = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
+  const fromSpecifiers = (text) => [...text.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)].map((m) => m[1]);
   const adapterSource = read('../../src/air-style/value-core-adapter.mjs');
   const filtersSource = read('../../src/air-composite/filters.mjs');
   const groupSource = read('../../src/air-composite/group-layer.mjs');
@@ -1159,6 +1160,42 @@ test('kernel-only hygiene: consumers have no values.mjs/resolver.mjs imports and
   // Built by concatenation so the literal JS-resolver class name does not
   // appear in this file's own text and trip the self-check below.
   const jsResolverClass = ['Style', 'Resolver'].join('');
+  const allowedImportsByModule = new Map([
+    ['value-core-adapter.mjs', new Set()],
+    ['filters.mjs', new Set(['../air-style/value-core-adapter.mjs'])],
+    ['group-layer.mjs', new Set([
+      '../air-contracts/scene-validate.mjs',
+      '../air-style/value-core-adapter.mjs',
+      './blur.mjs',
+      './filters.mjs',
+      './gl-state-tracker.mjs',
+    ])],
+    ['kernel-resolver.mjs', new Set([
+      '../air-contracts/style-record-v2.mjs',
+      '../air-contracts/style-side-tables-core.mjs',
+      '../air-contracts/vnode-contract.mjs',
+      '../air-kernel-bridge/style-kernel-bridge.mjs',
+      './kernel-common.mjs',
+      './kernel-rules.mjs',
+      './kernel-tree-encode.mjs',
+      './selector.mjs',
+      './style-core-adapter.mjs',
+    ])],
+  ]);
+  const testAllowedImports = new Set([
+    '../air-style/helpers.mjs',
+    '../../src/air-composite/filters.mjs',
+    '../../src/air-composite/group-layer.mjs',
+    '../../src/air-style/kernel-common.mjs',
+    '../../src/air-style/kernel-resolver.mjs',
+    '../../src/air-style/selector.mjs',
+    '../../src/air-style/value-core-adapter.mjs',
+    '../../tools/air-compiler/precompiled-rules.mjs',
+    'node:assert/strict',
+    'node:fs',
+    'node:test',
+    'node:url',
+  ]);
 
   for (const [label, source] of [
     ['value-core-adapter.mjs', adapterSource],
@@ -1167,18 +1204,27 @@ test('kernel-only hygiene: consumers have no values.mjs/resolver.mjs imports and
     ['kernel-resolver.mjs', resolverSource],
   ]) {
     assert.equal((source.match(/\r/g) || []).length, 0, `${label} must use LF line endings`);
-    assert.ok(!/from\s+['"][^'"]*\/values\.mjs['"]/.test(source), `${label} must not import values.mjs`);
-    assert.ok(!/from\s+['"][^'"]*\/resolver\.mjs['"]/.test(source), `${label} must not import resolver.mjs`);
+    const allowed = allowedImportsByModule.get(label);
+    const specifiers = fromSpecifiers(source);
+    for (const spec of specifiers) {
+      assert.equal(allowed.has(spec), true, `${label} import ${spec} is allowlisted`);
+    }
+    assert.deepEqual(specifiers.slice().sort(), [...allowed].sort(), `${label} imports match the exact kernel allowlist`);
+    assert.equal(allowed.has('./evil-external-value-parser.mjs'), false, `${label} allowlist rejects an unknown parser specifier`);
     assert.ok(!source.includes(jsResolverClass), `${label} must not reference the JS resolver class`);
   }
   // value-core-adapter is a pure leaf with zero module imports
   assert.equal((adapterSource.match(/^import\s/gm) || []).length, 0, 'value-core-adapter must have no imports');
   // filters.mjs only imports the value-core adapter
-  const filterImports = [...filtersSource.matchAll(/from\s+['"]([^'"]+)['"]/g)].map((m) => m[1]);
-  assert.deepEqual(filterImports, ['../air-style/value-core-adapter.mjs'], 'filters.mjs imports only value-core-adapter');
-  // this test file itself never imports the JS value oracle or JS resolver
-  assert.ok(!/from\s+['"][^'"]*\/values\.mjs['"]/.test(thisTestSource), 'test must not import values.mjs');
-  assert.ok(!/from\s+['"][^'"]*\/resolver\.mjs['"]/.test(thisTestSource), 'test must not import resolver.mjs');
+  assert.deepEqual(fromSpecifiers(filtersSource), ['../air-style/value-core-adapter.mjs'], 'filters.mjs imports only value-core-adapter');
+  // this test file itself matches the exact kernel allowlist
+  const testSpecifiers = fromSpecifiers(thisTestSource);
+  assert.ok(testSpecifiers.length > 0, 'test file has imports');
+  for (const spec of testSpecifiers) {
+    assert.equal(testAllowedImports.has(spec), true, `test import ${spec} is allowlisted`);
+  }
+  assert.deepEqual(testSpecifiers.slice().sort(), [...testAllowedImports].sort(), 'test imports match the exact kernel allowlist');
+  assert.equal(testAllowedImports.has('./evil-external-value-parser.mjs'), false, 'test allowlist rejects an unknown parser specifier');
   assert.ok(!thisTestSource.includes(jsResolverClass), 'test must not reference the JS resolver class');
   assert.equal((thisTestSource.match(/\r/g) || []).length, 0, 'test file must use LF line endings');
 

@@ -1,8 +1,8 @@
 // M567: runtime.mjs animation pause/origin record resolution
 // (resolveRecordsForAnimState inside createAirRuntime) parses `style.animation`
 // exclusively through the bound value core adapter
-// (`resolveValueCoreAdapter().parseAnimationShorthand`). There is no values.mjs
-// JS oracle fallback:
+// (`resolveValueCoreAdapter().parseAnimationShorthand`). There is no JS value
+// parser oracle fallback:
 //   - bound: kernel shorthand parse produces the animation records (verified by
 //     matching the UST1 records and ANC1 per-record elapsed values staged into
 //     `air_anim_sample` against `adapter.parseAnimationShorthand`); invalid CSS
@@ -235,9 +235,33 @@ test.afterEach(() => {
   setValueCoreAdapterProvider(INITIAL_PROVIDER);
 });
 
-test('runtime.mjs source has zero values.mjs references or imports', () => {
+test('runtime.mjs source imports match the exact kernel allowlist', () => {
   const source = readFileSync(RUNTIME_SOURCE_URL, 'utf8');
-  assert.equal(source.includes('values.mjs'), false, 'runtime.mjs must not reference values.mjs');
+  const allowedImports = new Set([
+    '../air-assembly/clip-path.mjs',
+    '../air-contracts/instance-layout.mjs',
+    '../air-contracts/scene-validate.mjs',
+    '../air-contracts/style-contract.mjs',
+    '../air-contracts/style-record-v2.mjs',
+    '../air-contracts/vnode-contract.mjs',
+    '../air-style/value-core-adapter.mjs',
+    './diagnostics.mjs',
+    './host-animation-sampler.mjs',
+    './render-plan-core.mjs',
+    './render-plan-pack.mjs',
+    './render-plan-pseudo.mjs',
+    './render-plan-style.mjs',
+    './render-plan-view.mjs',
+    './scheduler.mjs',
+    './style-record-v2-normalize.mjs',
+  ]);
+  const specifiers = [...source.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)].map((match) => match[1]);
+  assert.ok(specifiers.length > 0, 'runtime.mjs has imports');
+  for (const spec of specifiers) {
+    assert.equal(allowedImports.has(spec), true, `runtime.mjs import ${spec} is allowlisted`);
+  }
+  assert.deepEqual(specifiers.slice().sort(), [...allowedImports].sort(), 'runtime.mjs imports match the exact kernel allowlist');
+  assert.equal(allowedImports.has('./evil-external-value-parser.mjs'), false, 'runtime.mjs allowlist rejects an unknown parser specifier');
 });
 
 test('bound value kernel parses animation shorthand reached from runtime.renderFrame with adapter-matching config', () => {
