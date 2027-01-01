@@ -507,7 +507,7 @@ test('M1491/M359 bundle: attachGlobalKey exposes the export namespace on GameGlo
   });
 });
 
-test('M1491/M232/M256/M355/M409 real engine bundle: AIR1 export surface, 122-module pruned closure (123 loaded), size bounds, ES2018 + scan clean, locked-vm load', () => {
+test('M1491/M232/M256/M355/M409 real engine bundle: AIR1 export surface, 123-module pruned closure (124 loaded), size bounds, ES2018 + scan clean, locked-vm load', () => {
   const bundle = getRealEngineBundle();
   assert.equal(bundle.schemaVersion, ENGINE_BUNDLE_SCHEMA_VERSION);
   assert.equal(bundle.targetEcmaVersion, 2018);
@@ -524,14 +524,17 @@ test('M1491/M232/M256/M355/M409 real engine bundle: AIR1 export surface, 122-mod
   // ust1-codec, which in turn pulls the side-table validate + codec modules
   // into the graph; the retired JS resolver.mjs and the air-style index
   // facade stay out of the graph):
-  // M448 re-pin against the current base build output: 123 loaded modules /
-  // 1 pure-barrel-only pruned / 122 bundled. The air-contracts/index.mjs
-  // barrel and its pruned-only validate.mjs leaf left the graph when M426
-  // deleted the barrel and repointed importers to concrete modules (M409 was
-  // 117/3/114; SRLAST was 125/2/123; the retired JS resolver.mjs left with SR2).
-  assert.equal(bundle.loadedModuleCount, 123);
+  // M560 re-pin against the current base build output: 124 loaded modules /
+  // 1 pure-barrel-only pruned / 123 bundled. src/air-svg/sgp1-reader.mjs
+  // joined the closure when M522 wired the SGP1 paint stream into
+  // kernel-resolver + svg1-packer (a legitimate new decoder module, not a
+  // retired legacy one). Prior M448 pin was 123 loaded / 1 pruned / 122
+  // bundled after M426 deleted the air-contracts/index.mjs barrel and its
+  // pruned-only validate.mjs leaf (M409 was 117/3/114; SRLAST was 125/2/123;
+  // the retired JS resolver.mjs left with SR2).
+  assert.equal(bundle.loadedModuleCount, 124);
   assert.equal(bundle.prunedModuleCount, 1);
-  assert.equal(bundle.moduleCount, 122, `real engine closure must be 122 modules, got ${bundle.moduleCount}`);
+  assert.equal(bundle.moduleCount, 123, `real engine closure must be 123 modules, got ${bundle.moduleCount}`);
   assert.equal(bundle.attachGlobalKey, ENGINE_BUNDLE_GLOBAL_KEY);
 
   // Budget: engine bundle is the audit-engine normal subpackage root game.js.
