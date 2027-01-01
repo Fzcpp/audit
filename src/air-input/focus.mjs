@@ -584,7 +584,6 @@ export function collectTabOrder(root, options = {}) {
   let domIndex = 0;
   // 规范 radio-group：同组只留单个 Tab 停靠点（checked 优先，其次最终顺序中的首个成员）。
   // 仅在顺序构建阶段过滤；isFocusableElement 仍认组内每个成员可编程聚焦。
-  const radioEntries = [];
 
   // 与 buildDomIndex 同口径：每个元素节点恰递增一次。inert/hidden/display:none 子树
   // 只跳过候选资格，其元素计数不跳过，保证与 nextTabTarget 的邻居比较一致。
@@ -592,8 +591,10 @@ export function collectTabOrder(root, options = {}) {
     if (!node || typeof node !== 'object') return;
     const nt = node.nodeType;
     if (nt === 9 || nt === 11) {
-      const kids = Array.isArray(node.childNodes) ? node.childNodes : [];
-      for (let i = 0; i < kids.length; i += 1) visit(kids[i], inInert, fieldsetDisabled);
+      const kids = node.childNodes;
+      if (Array.isArray(kids)) {
+        for (let i = 0; i < kids.length; i += 1) visit(kids[i], inInert, fieldsetDisabled);
+      }
       return;
     }
     if (nt !== 1) return;
@@ -602,22 +603,27 @@ export function collectTabOrder(root, options = {}) {
     // hidden 属性 / isHidden(display:none)：整棵子树无候选资格（与 isFocusableElement 的
     // 节点级 hidden 判定的区别只在子树层面，规范下后代亦不可达）；仍逐个计数后代，
     // 使 domIndex 与 buildDomIndex 对齐。
-    const skipSubtree = readAttr(node, 'hidden') !== null || (isHidden ? (() => {
+    let skipSubtree = readAttr(node, 'hidden') !== null;
+    if (!skipSubtree && isHidden) {
       try {
-        return !!isHidden(node);
+        skipSubtree = !!isHidden(node);
       } catch {
-        return false;
+        skipSubtree = false;
       }
-    })() : false);
+    }
     if (skipSubtree) {
-      const skippedKids = Array.isArray(node.childNodes) ? node.childNodes : [];
-      for (let i = 0; i < skippedKids.length; i += 1) visit(skippedKids[i], true, fieldsetDisabled);
+      const skippedKids = node.childNodes;
+      if (Array.isArray(skippedKids)) {
+        for (let i = 0; i < skippedKids.length; i += 1) visit(skippedKids[i], true, fieldsetDisabled);
+      }
       return;
     }
     const nodeInert = inInert || isInertElement(node);
     if (nodeInert) {
-      const inertKids = Array.isArray(node.childNodes) ? node.childNodes : [];
-      for (let i = 0; i < inertKids.length; i += 1) visit(inertKids[i], true, fieldsetDisabled);
+      const inertKids = node.childNodes;
+      if (Array.isArray(inertKids)) {
+        for (let i = 0; i < inertKids.length; i += 1) visit(inertKids[i], true, fieldsetDisabled);
+      }
       return;
     }
     let excluded = false;
@@ -671,55 +677,55 @@ export function collectTabOrder(root, options = {}) {
         }
       }
     }
-    const kids = Array.isArray(node.childNodes) ? node.childNodes : [];
-    for (let i = 0; i < kids.length; i += 1) visit(kids[i], nodeInert, nodeFieldsetDisabled);
+    const kids = node.childNodes;
+    if (Array.isArray(kids)) {
+      for (let i = 0; i < kids.length; i += 1) visit(kids[i], nodeInert, nodeFieldsetDisabled);
+    }
   }
 
   visit(root, false, false);
-  positives.sort((a, b) => (a.order - b.order) || (a.domIndex - b.domIndex));
-  zeros.sort((a, b) => a.domIndex - b.domIndex);
+  if (positives.length > 1) positives.sort((a, b) => (a.order - b.order) || (a.domIndex - b.domIndex));
+  // zeros 由前序遍历按 domIndex 严格递增入列，天然有序，无需再排序。
   // 同组停靠点选择：正值段与零值段合并为最终顺序后，首个 checked 成员胜出，否则首个成员。
   // 正值 tabindex 只决定该唯一停靠点的位置，不为同组多出停靠点。
   // 组键为（表单所有者, name）（M662）：同名 radio 跨表单各保留一个停靠点，
   // 无所有者者归文档级单组（与旧行为一致）。radioGroupKey 每成员仅解析一次（线性）。
-  const keyOfEntry = new Map();
-  let sharedFormById = null;
-  const keyOfNode = (node) => {
-    if (sharedFormById === null) {
-      // 任一候选带非空 form= 属性才构建一次 id->form 表（无 form= 候选时保持零额外遍历）。
-      sharedFormById = buildFormByIdIfNeeded(root, positives, zeros) || false;
-    }
-    return radioGroupKey(node, sharedFormById || undefined);
-  };
-  for (let i = 0; i < positives.length; i += 1) {
-    const entry = positives[i];
-    const key = keyOfNode(entry.node);
-    if (key !== null) { keyOfEntry.set(entry, key); radioEntries.push({ key, entry }); }
-  }
-  for (let i = 0; i < zeros.length; i += 1) {
-    const entry = zeros[i];
-    const key = keyOfNode(entry.node);
-    if (key !== null) { keyOfEntry.set(entry, key); radioEntries.push({ key, entry }); }
-  }
-  const radioStopByGroup = new Map();
-  for (const { key, entry } of radioEntries) {
-    const current = radioStopByGroup.get(key);
-    if (!current) {
-      radioStopByGroup.set(key, entry);
-    } else if (isRadioChecked(entry.node) && !isRadioChecked(current.node)) {
-      radioStopByGroup.set(key, entry);
+  // 无 radio 候选时不分配 Map/Set（常见页面零 radio 分配的快速路径）。
+  let keyedEntries = null;
+  let radioStopByGroup = null;
+  if (positives.length > 0 || zeros.length > 0) {
+    // 任一候选带非空 form= 属性才构建一次 id->form 表（无 form= 候选时保持零额外遍历）。
+    const sharedFormById = buildFormByIdIfNeeded(root, positives, zeros) || undefined;
+    for (let pass = 0; pass < 2; pass += 1) {
+      const list = pass === 0 ? positives : zeros;
+      for (let i = 0; i < list.length; i += 1) {
+        const entry = list[i];
+        const key = radioGroupKey(entry.node, sharedFormById);
+        if (key === null) continue;
+        if (keyedEntries === null) {
+          keyedEntries = new Set();
+          radioStopByGroup = new Map();
+        }
+        keyedEntries.add(entry);
+        const current = radioStopByGroup.get(key);
+        if (!current) {
+          radioStopByGroup.set(key, entry);
+        } else if (isRadioChecked(entry.node) && !isRadioChecked(current.node)) {
+          radioStopByGroup.set(key, entry);
+        }
+      }
     }
   }
-  const radioStops = new Set(radioStopByGroup.values());
+  const radioStops = radioStopByGroup === null ? null : new Set(radioStopByGroup.values());
   const out = [];
   for (let i = 0; i < positives.length; i += 1) {
     const entry = positives[i];
-    if (keyOfEntry.has(entry) && !radioStops.has(entry)) continue;
+    if (keyedEntries !== null && keyedEntries.has(entry) && !radioStops.has(entry)) continue;
     out.push(entry.node);
   }
   for (let i = 0; i < zeros.length; i += 1) {
     const entry = zeros[i];
-    if (keyOfEntry.has(entry) && !radioStops.has(entry)) continue;
+    if (keyedEntries !== null && keyedEntries.has(entry) && !radioStops.has(entry)) continue;
     out.push(entry.node);
   }
   return out;
