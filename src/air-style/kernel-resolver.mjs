@@ -161,7 +161,7 @@ import {
   readStyleKernelContentTable,
   readStyleKernelCustomPropsTable,
   readStyleKernelExtrasTable,
-} from '../air-kernel-bridge/style-kernel-bridge.mjs';
+} from '../air-contracts/style-side-tables-kernel-codec.mjs';
 import {
   createStyleCoreAdapter,
   isStyleCoreAdapter,
