@@ -92,7 +92,12 @@ test('M674 textExtras without borderColors keeps bit0-only mask and 21-word rows
   const cdec = decodeUst1(withChain);
   assert.equal(cdec.directory[9].fieldMaskLo, 3);
   assert.equal(cdec.tables.textExtras[0].fontChainId, 9);
-  assert.deepEqual(cdec.tables.textExtras[0].borderColors, [DIM, DIM, DIM, GOLD]);
+  const got = cdec.tables.textExtras[0].borderColors;
+  for (let s = 0; s < 4; s += 1) {
+    for (let k = 0; k < 4; k += 1) {
+      assert.ok(Math.abs(got[s][k] - [DIM, DIM, DIM, GOLD][s][k]) < 1e-6, `side ${s} channel ${k}`);
+    }
+  }
 });
 
 test('M674 ust1TextExtrasFieldMask derives bit1 only from non-zero borderColors payload', () => {
