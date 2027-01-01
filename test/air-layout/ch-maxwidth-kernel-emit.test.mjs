@@ -19,9 +19,12 @@ import { STYLE_V2_UNIT, STYLE_V2_WORD } from '../../src/air-contracts/style-reco
 const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 const WASM_BYTES = new Uint8Array(readFileSync(WASM_PATH));
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
-// 34ch at the kernel's canonical ch advance for a 16px parent font:
-// 34 * (16 * 0.5) = 272px.
+// 34ch at the kernel's canonical ch advance for a 16px font:
+// 34 * (16 * 0.5) = 272px. Used by nodes with no own font-size (default 16px).
 const EXPECTED_PX = 34 * 16 * 0.5;
+// .hint sets font-size: 11px, and CSS resolves ch against the element's own
+// font-size: 34 * (11 * 0.5) = 187px.
+const EXPECTED_HINT_PX = 34 * 11 * 0.5;
 const f32 = (bits) => new Float32Array(new Uint32Array([bits >>> 0]).buffer)[0];
 
 function makeResolver(rules) {
@@ -60,7 +63,7 @@ test('M513: stylesheet max-width:34ch emits a px max-width slot instead of dropp
     hint,
   );
   assert.equal(row[STYLE_V2_WORD.MAX_WIDTH_UNIT] >>> 0, STYLE_V2_UNIT.px, 'max-width unit is px');
-  assert.equal(f32(row[STYLE_V2_WORD.MAX_WIDTH_VALUE]), EXPECTED_PX, '34ch folds to 272px');
+  assert.equal(f32(row[STYLE_V2_WORD.MAX_WIDTH_VALUE]), EXPECTED_HINT_PX, '34ch folds to 187px at the .hint own 11px font-size');
 });
 
 test('M513: inline max-width:34ch emits the same px max-width slot', () => {
@@ -70,7 +73,7 @@ test('M513: inline max-width:34ch emits the same px max-width slot', () => {
   assert.equal(f32(row[STYLE_V2_WORD.MAX_WIDTH_VALUE]), EXPECTED_PX, 'inline 34ch folds to 272px');
 });
 
-test('M513: layout caps the ch-emitted block and its anonymous text row at 272px', () => {
+test('M513: layout caps the ch-emitted block and its anonymous text row at 187px', () => {
   const hint = domEl('div', { className: 'hint' });
   const row = resolveRow(
     [{ selector: '.hint', declarations: { 'max-width': '34ch', 'font-size': '11px' } }],
@@ -83,19 +86,19 @@ test('M513: layout caps the ch-emitted block and its anonymous text row at 272px
   const res = layout(el({ width: 780 }, [capped]), { measureTextRun });
 
   const cappedBox = res.nodes.get(capped);
-  assert.equal(cappedBox.w, EXPECTED_PX, 'block box width is capped at the ch-derived px max-width');
+  assert.equal(cappedBox.w, EXPECTED_HINT_PX, 'block box width is capped at the ch-derived px max-width');
   const anonBox = res.nodes.get(anon);
-  assert.ok(anonBox.w <= EXPECTED_PX, `anonymous text row ${anonBox.w} exceeds parent cap`);
+  assert.ok(anonBox.w <= EXPECTED_HINT_PX, `anonymous text row ${anonBox.w} exceeds parent cap`);
   assert.ok(anonBox.lines.length >= 2, 'long text wraps inside the cap');
   for (const line of anonBox.lines) {
-    assert.ok(line.w <= EXPECTED_PX, `wrapped line ${line.w} exceeds parent cap`);
+    assert.ok(line.w <= EXPECTED_HINT_PX, `wrapped line ${line.w} exceeds parent cap`);
   }
 
   const plainAnon = text(longText, { fontSize: 11, lineHeight: '16px' });
   const plain = el({ width: 780 }, [plainAnon]);
   const plainRes = layout(el({ width: 800 }, [plain]), { measureTextRun });
   assert.equal(plainRes.nodes.get(plain).w, 780, 'uncapped block fills its parent');
-  assert.ok(plainRes.nodes.get(plainAnon).w > EXPECTED_PX, 'uncapped text row uses the full parent width');
+  assert.ok(plainRes.nodes.get(plainAnon).w > EXPECTED_HINT_PX, 'uncapped text row uses the full parent width');
 });
 
 test('M513: dist core wasm keeps the 325-export surface and style resolve entry', () => {
