@@ -538,7 +538,7 @@ test('bootGame Phase F: missing/invalid keyframes sidecar fails closed when rule
 // ---------------------------------------------------------------------------
 // M269: kernel-mode boot options (styleKernelMode / renderPlanMode; renderPlanFallback removed by M413 S4)
 // ---------------------------------------------------------------------------
-test('M269 bootGame: kernel-mode options are validated fail-closed and forwarded verbatim to createWxAirBoot (defaults stay absent)', async () => {
+test('M269/M226 bootGame: removed mode options fail closed via the strict allowlist and valid options forward verbatim', async () => {
   const calls = [];
   const { wx } = makeBootEnv();
   const entry = createWxEntry({
@@ -548,51 +548,35 @@ test('M269 bootGame: kernel-mode options are validated fail-closed and forwarded
   });
   await entry.loadSubpackage('audit-smoke');
 
-  // Defaults: none of the kernel-mode keys appear in the boot factory options.
+  // Defaults: none of the removed mode keys appear in the boot factory options.
   await entry.bootGame('audit-smoke', {});
   assert.equal(calls.length, 1);
   for (const key of ['styleKernelMode', 'renderPlanMode']) {
     assert.equal(Object.prototype.hasOwnProperty.call(calls[0], key), false, `unset ${key} must not be forwarded`);
   }
 
-  // Explicit valid values forward verbatim (kernel modes).
-  await entry.bootGame('audit-smoke', {
-    styleKernelMode: 'kernel',
-    renderPlanMode: 'kernel',
-  });
-  assert.equal(calls.length, 2);
-  assert.equal(calls[1].styleKernelMode, 'kernel');
-  assert.equal(calls[1].renderPlanMode, 'kernel');
-
-  // Explicit default-compatible values and null forward verbatim; the
-  // assembly normalizes null back to the default behavior.
-  await entry.bootGame('audit-smoke', {
-    styleKernelMode: 'js',
-    renderPlanMode: null,
-  });
-  assert.equal(calls.length, 3);
-  assert.equal(calls[2].styleKernelMode, 'js');
-  assert.equal(calls[2].renderPlanMode, null);
-
-  // Invalid values fail closed before the boot factory is called.
+  // Removed mode keys are unknown options: strict allowlist rejects them
+  // generically before the boot factory is called.
   for (const [key, values] of [
-    ['styleKernelMode', ['wasm', 'JS', '', 1, 0, true, false, {}, []]],
-    ['renderPlanMode', ['wasm', 'JS', '', 1, 0, true, false, {}, []]],
+    ['styleKernelMode', ['kernel', 'js', 'wasm', 'JS', '', 1, 0, true, false, {}, []]],
+    ['renderPlanMode', ['kernel', 'js', 'wasm', 'JS', '', 1, 0, true, false, {}, []]],
   ]) {
     for (const value of values) {
       await assert.rejects(
         entry.bootGame('audit-smoke', { [key]: value }),
         (e) => e instanceof WxEntryError
           && e.code === 'WX_ENTRY_INVALID_OPTIONS'
-          && e.message.includes(`options.${key}`),
+          && /unknown option/.test(e.message)
+          && e.message.includes(JSON.stringify(key))
+          && !/is retired/.test(e.message),
         `${key}=${JSON.stringify(value)}`,
       );
     }
   }
-  assert.equal(calls.length, 3, 'invalid kernel-mode options must never reach createWxAirBoot');
+  assert.equal(calls.length, 1, 'removed mode options must never reach createWxAirBoot');
 });
 
-test('M269 bootGame: invalid kernel-mode options fail closed before package asset reads', async () => {
+test('M269/M226 bootGame: removed mode options fail closed before package asset reads', async () => {
   // No rules/font files at all: option validation must run before the
   // rules.apr1 / font.faf1 package reads (no PRECOMPILED_RULES_REQUIRED).
   const air1 = buildMinimalAir1BytesForTest();
@@ -609,7 +593,10 @@ test('M269 bootGame: invalid kernel-mode options fail closed before package asse
   await entry.loadSubpackage('audit-smoke');
   await assert.rejects(
     entry.bootGame('audit-smoke', { renderPlanMode: 'bogus' }),
-    (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_INVALID_OPTIONS',
+    (e) => e instanceof WxEntryError
+      && e.code === 'WX_ENTRY_INVALID_OPTIONS'
+      && /unknown option/.test(e.message)
+      && e.message.includes('"renderPlanMode"'),
   );
   assert.equal(calls.length, 0);
 });
@@ -627,7 +614,6 @@ test('M323 bootGame option allowlist is explicit, frozen and rejects unknown key
     // forwarded airOptions keys
     'precompiledRules', 'keyframes', 'keyframesOf', 'getKeyframes',
     'fontAsset', 'fontAssets', 'fontAssetFamily',
-    'styleKernelMode', 'renderPlanMode',
     'screenCanvas', 'connectInput', 'viewport', 'doc', 'runGameScripts', 'window',
     'resourceMap', 'images', 'rendererOptions', 'env', 'defaultScroll',
   ]) {
@@ -638,6 +624,7 @@ test('M323 bootGame option allowlist is explicit, frozen and rejects unknown key
     'fontWasmPackagePath', 'layoutWasmPackagePath', 'legacyTwoWasm', 'fontWasmBytes', 'wasmBytes',
     'packagePath', 'cssTexts', 'fontMetricsProvider', 'metricsProvider', 'subpackage',
     'subpackageName', 'coreExports', 'coreWasmBytes', 'host', 'renderPlanFallback',
+    'styleKernelMode', 'renderPlanMode', 'legacyWasm', 'shaperWasmBytes', 'layoutWasmUrl',
   ]) {
     assert.equal(WX_ENTRY_BOOT_OPTION_KEYS.includes(retired), false, `retired option ${retired} must not be allowlisted`);
   }
@@ -667,7 +654,7 @@ test('M323 bootGame option allowlist is explicit, frozen and rejects unknown key
   assert.equal(calls.length, 0);
 });
 
-test('M323 bootGame allowlist still forwards airOptions keys verbatim (keyframes providers, kernel modes, wx host binding)', async () => {
+test('M323 bootGame allowlist still forwards airOptions keys verbatim (keyframes providers, wx host binding)', async () => {
   const calls = [];
   const { wx } = makeBootEnv();
   const entry = createWxEntry({
@@ -681,8 +668,6 @@ test('M323 bootGame allowlist still forwards airOptions keys verbatim (keyframes
   await entry.bootGame('audit-smoke', {
     wx: { marker: 'factory-wx' },
     getKeyframes: provider,
-    styleKernelMode: 'kernel',
-    renderPlanMode: 'kernel',
     screenCanvas: canvas,
     connectInput: false,
     fontAssetFamily: 'BoundFamily',
@@ -691,8 +676,6 @@ test('M323 bootGame allowlist still forwards airOptions keys verbatim (keyframes
   const opts = calls[0];
   assert.equal(opts.wx, wx, 'entry binds airOptions.wx to its own host (factory-passed wx is consumed, not forwarded)');
   assert.equal(opts.getKeyframes, provider);
-  assert.equal(opts.styleKernelMode, 'kernel');
-  assert.equal(opts.renderPlanMode, 'kernel');
   assert.equal(opts.screenCanvas, canvas);
   assert.equal(opts.connectInput, false);
   assert.equal(opts.fontAssetFamily, 'BoundFamily');

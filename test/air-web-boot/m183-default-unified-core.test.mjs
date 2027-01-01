@@ -219,7 +219,7 @@ test('M183 explicit layout bytes + prebuilt unifiedCore forward both to assembly
     const record = stubAssembly.instances[0].record;
     assert.equal(record.options.unifiedCore, boot.core);
     assert.equal(record.options.layoutWasmBytes, layoutBytes, 'explicit layout bytes forward verbatim');
-    assert.equal(record.options.renderPlanMode, undefined, 'unset renderPlanMode is not forced by boot');
+    assert.equal('renderPlanMode' in record.options, false, 'legacy renderPlanMode is never forwarded by boot');
   } finally {
     boot.dispose();
   }
@@ -229,21 +229,52 @@ function CORE_INSTANCE_EXPORTS() {
   return new WebAssembly.Instance(new WebAssembly.Module(CORE_BYTES)).exports;
 }
 
-test('M183 legacyWasm, layoutWasmUrl and shaper options are rejected fail-closed at the factory', () => {
+test('M183/M226 legacy wasm option keys are ignored extra properties (unified core only) and invalid unifiedCore fails closed', async () => {
   const env = createFakeEnv().env;
+  // Terminal contract: the removed standalone wasm option names are ignored
+  // extra properties — construction succeeds and the unified core remains the
+  // only wasm source (nothing standalone is fetched).
   for (const [label, input] of [
     ['legacyWasm true', { env, baseUrl: BASE, options: { html: SIMPLE_HTML, legacyWasm: true } }],
     ['legacyWasm non-boolean', { env, baseUrl: BASE, options: { html: SIMPLE_HTML, legacyWasm: 'yes' } }],
     ['legacyWasm + core form', { env, baseUrl: BASE, options: { html: SIMPLE_HTML, legacyWasm: true, coreWasmUrl: CORE_URL } }],
     ['layoutWasmUrl', { env, baseUrl: BASE, options: { html: SIMPLE_HTML, layoutWasmUrl: 'https://games.test/layout.wasm' } }],
     ['shaperWasmBytes', { env, baseUrl: BASE, shaperWasmBytes: readFontShaperWasm(), options: { html: SIMPLE_HTML } }],
-    ['shaper option', { env, baseUrl: BASE, options: { html: SIMPLE_HTML, shaper: {} } }],
   ]) {
-    assert.throws(
-      () => createAirGameBoot(input),
-      (err) => isAirWebBootError(err) && err.code === CODES.INVALID_OPTIONS,
-      label,
-    );
+    const boot = createAirGameBoot(input);
+    try {
+      assert.equal(boot.state, 'created', `${label}: boot constructs despite the legacy key`);
+    } finally {
+      boot.dispose();
+    }
+  }
+  // Legacy shaper option (a still-rejected legacy font option) keeps failing closed.
+  assert.throws(
+    () => createAirGameBoot({ env, baseUrl: BASE, options: { html: SIMPLE_HTML, shaper: {} } }),
+    (err) => isAirWebBootError(err) && err.code === CODES.INVALID_OPTIONS,
+    'legacy shaper option still fails closed',
+  );
+  // Negative fail-closed teeth: an invalid unifiedCore (non-ABI 5) is rejected.
+  const badCore = createAirGameBoot({
+    env,
+    baseUrl: BASE,
+    options: {
+      html: SIMPLE_HTML,
+      precompiledRules: RULES_BYTES,
+      keyframes: [],
+      unifiedCore: { exports: { air_core_abi_version: () => 2, air_core_capabilities: () => 0x7ffffffe } },
+      deps: { createAssembly: createStubAssemblyFactory() },
+    },
+  });
+  try {
+    await assert.rejects(badCore.init(), (err) => {
+      assert.equal(isAirWebBootError(err), true, 'typed AirWebBootError');
+      assert.equal(err.code, CODES.CORE_WASM_LOAD_FAILED, 'non-ABI 5 unifiedCore fails closed');
+      assert.equal(badCore.core, null);
+      return true;
+    });
+  } finally {
+    badCore.dispose();
   }
 });
 

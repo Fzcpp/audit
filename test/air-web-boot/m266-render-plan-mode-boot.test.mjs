@@ -1,13 +1,10 @@
-// M266/M413: render-plan mode plumbing through air-web-boot
-// (`options.renderPlanMode` -> assembly).
+// M266/M413/M226: render-plan option plumbing through air-web-boot is
+// kernel-only (no JS render-plan fallback path).
 //
-// Covers: unset options are not forwarded (assembly default kernel applies
-// since M387), explicit kernel values forward verbatim alongside the existing
-// render-plan kernel sources, invalid values (including the retired JS mode)
-// fail closed INVALID_OPTIONS at factory time, and the real assembly path
-// renders through the kernel adapter with the dist core by default.
-// M413: the removed `renderPlanFallback` option is no longer validated or
-// forwarded and the handle exposes no `renderPlanFallback` getter.
+// Terminal contract: the engine always renders through the kernel render-plan
+// adapter. Legacy mode keys (renderPlanMode / renderPlanFallback) are ignored
+// extra option properties — they are never forwarded to the assembly and never
+// change the kernel build path. Invalid unifiedCore inputs still fail closed.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -68,53 +65,54 @@ test('M266 boot default: unset renderPlanMode / removed renderPlanFallback are n
   }
 });
 
-test('M266 boot forwards renderPlanMode verbatim to the assembly', async () => {
+test('M266 boot ignores legacy renderPlanMode / renderPlanFallback keys and still forwards render-plan core sources', async () => {
   const fakeCore = { __m266RenderPlanCore: true };
   const { boot, createAssembly } = makeStubBoot({
     renderPlanMode: 'kernel',
+    renderPlanFallback: 'js',
     renderPlanCore: fakeCore,
   });
   try {
     await boot.init();
     const record = createAssembly.instances[0].record;
-    assert.equal(record.options.renderPlanMode, 'kernel', 'kernel mode forwarded verbatim');
+    assert.equal('renderPlanMode' in record.options, false, 'legacy renderPlanMode is never forwarded');
     assert.equal(record.options.renderPlanCore, fakeCore, 'existing render-plan source forwarding unchanged');
     assert.equal('renderPlanFallback' in record.options, false, 'removed renderPlanFallback is not forwarded');
   } finally {
     boot.dispose();
   }
 
-  const retiredJs = ['j', 's'].join('');
-  expectInvalidOptions(
-    () => makeStubBoot({ renderPlanMode: retiredJs }),
-    /is retired; only 'kernel' is accepted/,
-  );
-
-  const staleFallbackBoot = makeStubBoot({ renderPlanMode: 'kernel', renderPlanFallback: 'js' });
+  // Terminal contract: even the legacy 'js' value is ignored — the boot still
+  // constructs and runs the pure kernel path.
+  const legacyJs = ['j', 's'].join('');
+  const legacyBoot = makeStubBoot({ renderPlanMode: legacyJs, renderPlanFallback: 'js' });
   try {
-    await staleFallbackBoot.boot.init();
-    const record = staleFallbackBoot.createAssembly.instances[0].record;
-    assert.equal('renderPlanFallback' in record.options, false, 'stale renderPlanFallback option is dropped at boot');
+    await legacyBoot.boot.init();
+    assert.equal(legacyBoot.boot.getDiagnostics().state, 'ready', 'boot initializes on the kernel path');
+    const record = legacyBoot.createAssembly.instances[0].record;
+    assert.equal('renderPlanMode' in record.options, false, 'legacy js renderPlanMode ignored');
+    assert.equal('renderPlanFallback' in record.options, false, 'legacy renderPlanFallback ignored');
+    const frame = legacyBoot.boot.render(16);
+    assert.equal(frame.rendered, true, 'kernel frame renders with legacy mode keys present');
   } finally {
-    staleFallbackBoot.boot.dispose();
+    legacyBoot.boot.dispose();
   }
 });
 
-test('M266 boot validation: invalid renderPlanMode fails closed INVALID_OPTIONS at factory time', () => {
+test('M266 boot validation: legacy renderPlanMode values are ignored; invalid unifiedCore still fails closed', () => {
   for (const value of ['wasm', ['j', 's'].join(''), 'JS', '', 1, 0, true, false, {}, []]) {
     const createAssembly = createStubAssemblyFactory();
-    expectInvalidOptions(
-      () => createAirGameBoot({
+    assert.doesNotThrow(() => {
+      const boot = createAirGameBoot({
         env: createFakeEnv().env,
         options: {
           html: SIMPLE_HTML,
           deps: { createAssembly },
           renderPlanMode: value,
         },
-      }),
-      /options\.renderPlanMode .*only 'kernel' is accepted/,
-    );
-    assert.equal(createAssembly.instances.length, 0, `invalid renderPlanMode ${String(value)} never reaches the assembly`);
+      });
+      boot.dispose();
+    }, `legacy renderPlanMode ${String(value)} is ignored`);
   }
   // Valid default-compatible values are accepted.
   assert.doesNotThrow(() => {
@@ -126,9 +124,18 @@ test('M266 boot validation: invalid renderPlanMode fails closed INVALID_OPTIONS 
     const { boot } = makeStubBoot({ renderPlanFallback: 'kernel' });
     boot.dispose();
   });
+  // Negative fail-closed teeth: an invalid unifiedCore shape is still rejected.
+  const err = expectInvalidOptions(
+    () => createAirGameBoot({
+      env: createFakeEnv().env,
+      options: { html: SIMPLE_HTML, unifiedCore: 'not-a-core' },
+    }),
+    /unifiedCore/,
+  );
+  assert.equal(err.name, 'AirWebBootError');
 });
 
-test('M266/M387 real boot: default renderPlanMode renders through the kernel adapter', async () => {
+test('M266/M387 real boot: render-plan runs through the kernel adapter regardless of legacy mode keys', async () => {
   const renderOnce = async (extraOptions) => {
     const gl = createMockGL2({});
     const envBundle = createFakeEnv({ gl });
@@ -171,11 +178,17 @@ test('M266/M387 real boot: default renderPlanMode renders through the kernel ada
   assert.equal(defaultRun.stats.kernelFallbacks, 0, 'no silent JS fallback');
   assert.equal(defaultRun.stats.planBuilds, 1);
 
-  const jsRun = await renderOnce({ renderPlanMode: ['j', 's'].join('') }).then(
-    () => null,
-    (err) => err,
-  );
-  assert.ok(jsRun && jsRun.code === CODES.INVALID_OPTIONS, "retired renderPlanMode 'js' fails closed at factory time");
+  // Legacy 'js' is ignored: the kernel path still executes with kernel parity.
+  const jsRun = await renderOnce({ renderPlanMode: ['j', 's'].join('') });
+  assert.equal(jsRun.renderPlanMode, 'kernel', 'legacy js value cannot switch the render-plan engine');
+  assert.equal(jsRun.runtimeMode, 'kernel');
+  assert.equal(jsRun.hasRenderPlanFallback, false);
+  assert.equal(jsRun.frame.rendered, true, `legacy js boot renders: ${jsRun.frame.error}`);
+  assert.equal(jsRun.frame.assembly.instanceCount, defaultRun.frame.assembly.instanceCount, 'legacy js instance count parity vs default kernel boot');
+  assert.ok(jsRun.draws >= 1, 'WebGL2 draw calls submitted in kernel mode');
+  assert.equal(jsRun.stats.kernelPlanBuilds, 1, 'frame built through the kernel adapter');
+  assert.equal(jsRun.stats.kernelFallbacks, 0, 'no silent JS fallback');
+  assert.equal(jsRun.stats.planBuilds, 1);
 
   const kernelRun = await renderOnce({ renderPlanMode: 'kernel' });
   assert.equal(kernelRun.renderPlanMode, 'kernel');

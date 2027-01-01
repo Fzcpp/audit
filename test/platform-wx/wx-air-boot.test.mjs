@@ -1723,6 +1723,8 @@ test('M354 strict option allowlist: unknown/retired keys fail closed INVALID_OPT
     'layoutWasmExports',
     'coreWasmBytes',
     'renderPlanFallback',
+    'styleKernelMode',
+    'renderPlanMode',
   ];
   for (const key of retiredKeys) {
     assert.equal(WX_AIR_BOOT_OPTION_KEYS.includes(key), false, `${key} must not be allowlisted`);
@@ -1734,7 +1736,7 @@ test('M354 strict option allowlist: unknown/retired keys fail closed INVALID_OPT
     'defaultFontSizePx', 'fontAsset', 'fontAssets', 'fontAssetFamily', 'coreExports',
     'coreInstance', 'coreWasmInstance', 'coreWasmModule', 'coreWasmPackagePath', 'host',
     'wxWebAssembly', 'screenCanvas', 'fontShaperOptions', 'brPackagePath',
-    'instantiateWxWasmFn', 'styleKernelMode', 'renderPlanMode',
+    'instantiateWxWasmFn',
     'clickThresholdPx', 'getSideTables', 'scheduler', 'packOptions', 'atlasOptions',
   ]) {
     assert.equal(WX_AIR_BOOT_OPTION_KEYS.includes(key), true, `${key} must be allowlisted`);
@@ -1856,9 +1858,9 @@ test('Phase F precompiledRules: byte/ArrayBuffer/view/table normalization reache
     }
   }
 
-  // M453/M508: default kernel style mode requires APR1 bytes; a decoded rule
-  // table object is rejected fail-closed (the explicit 'js' opt-out is retired),
-  // and explicit styleKernelMode 'js' fails closed as INVALID_OPTIONS.
+  // M453/M508/M226: default kernel style mode requires APR1 bytes; a decoded
+  // rule table object is rejected fail-closed. The removed mode option key is
+  // an unknown option and fails closed via the strict schema allowlist.
   await assert.rejects(
     run(baked.table),
     (err) => err instanceof WxAirBootError
@@ -1880,10 +1882,13 @@ test('Phase F precompiledRules: byte/ArrayBuffer/view/table normalization reache
       }),
       (err) => err instanceof WxAirBootError
         && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
-        && /styleKernelMode 'js' is retired/.test(err.message),
-      'retired styleKernelMode js is rejected fail-closed',
+        && /unknown option/.test(err.message)
+        && /WX_AIR_BOOT_OPTION_KEYS/.test(err.message)
+        && err.message.includes('"styleKernelMode"')
+        && !/is retired/.test(err.message),
+      'removed styleKernelMode key fails closed via the strict allowlist',
     );
-    assert.equal(retiredMock.state.wasmCalls.length, 0, 'retired styleKernelMode must fail before wasm work');
+    assert.equal(retiredMock.state.wasmCalls.length, 0, 'unknown option must fail before wasm work');
   }
 
   // Invalid values fail closed before any assembly is created.
@@ -2209,14 +2214,14 @@ test('M232/M256/M386 injected core fails closed on retired v1/v2-shaped export s
 });
 
 // ---------------------------------------------------------------------------
-// M269: kernel-mode options (styleKernelMode / renderPlanMode; renderPlanFallback removed by M413 S4)
+// M269/M226: terminal kernel-only contract — removed mode option keys fail
+// closed via the strict WX_AIR_BOOT_OPTION_KEYS schema allowlist (generic
+// unknown-option INVALID_OPTIONS; no per-legacy-name branches).
 // ---------------------------------------------------------------------------
-test('M269 boot validation: invalid kernel-mode options fail closed INVALID_OPTIONS before host/wasm work', async () => {
-  const cases = [
-    ['styleKernelMode', ['wasm', 'JS', '', 1, 0, true, false, {}, []], /options\.styleKernelMode 'js' is retired; only 'kernel' is accepted/],
-    ['renderPlanMode', ['wasm', 'JS', '', 1, 0, true, false, {}, []], /options\.renderPlanMode 'js' is retired; only 'kernel' is accepted/],
-  ];
-  for (const [key, values, pattern] of cases) {
+test('M269/M226 boot validation: removed mode option keys fail closed generic INVALID_OPTIONS before host/wasm work', async () => {
+  const keys = ['styleKernelMode', 'renderPlanMode'];
+  const values = ['js', 'kernel', null, 'wasm', 'JS', '', 1, 0, true, false, {}, []];
+  for (const key of keys) {
     for (const value of values) {
       const mock = createMockWx();
       await assert.rejects(
@@ -2228,12 +2233,15 @@ test('M269 boot validation: invalid kernel-mode options fail closed INVALID_OPTI
         }),
         (e) => e instanceof WxAirBootError
           && e.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
-          && pattern.test(e.message),
+          && /unknown option/.test(e.message)
+          && /WX_AIR_BOOT_OPTION_KEYS/.test(e.message)
+          && e.message.includes(JSON.stringify(key))
+          && !/is retired/.test(e.message),
         `${key}=${JSON.stringify(value)}`,
       );
-      assert.equal(mock.state.wasmCalls.length, 0, `${key} invalid value must not instantiate wasm`);
-      assert.equal(liveTouchListeners(mock.state), 0, `${key} invalid value must not subscribe touch`);
-      assert.equal(mock.state.resizeHandlers.length, 0, `${key} invalid value must not subscribe resize`);
+      assert.equal(mock.state.wasmCalls.length, 0, `${key} unknown option must not instantiate wasm`);
+      assert.equal(liveTouchListeners(mock.state), 0, `${key} unknown option must not subscribe touch`);
+      assert.equal(mock.state.resizeHandlers.length, 0, `${key} unknown option must not subscribe resize`);
     }
   }
 });
@@ -2283,35 +2291,34 @@ test('M269/M387 boot default fingerprint: unset kernel-mode options resolve to k
   assert.equal(unset.kernelPlanBuilds, 1, 'default frame uses the render-plan kernel adapter');
   assert.equal(unset.planBuilds, 1);
 
-  const nulls = await run({ styleKernelMode: null, renderPlanMode: null });
-  assert.deepEqual(nulls, unset, 'null kernel-mode options normalize to the same default fingerprint');
-
-  const explicitKernel = await run({ styleKernelMode: 'kernel', renderPlanMode: 'kernel' });
-  assert.deepEqual(explicitKernel, unset, 'explicit kernel defaults match the unset default fingerprint');
-
-  // Explicit 'js' is retired: both kernel-mode options fail closed at entry
-  // with INVALID_OPTIONS before any host/wasm work.
+  // Removed mode keys are unknown options (any value, including null and
+  // 'kernel'): the strict allowlist fails closed generically with
+  // INVALID_OPTIONS before any host/wasm work.
   for (const key of ['styleKernelMode', 'renderPlanMode']) {
-    const mock = createMockWx();
-    await assert.rejects(
-      createWxAirBoot({
-        wx: mock.wx,
-        screenCanvas: mock.state.screenCanvas,
-        html: UI_HTML,
-        fontFaces: { TestSans: TTF },
-        fontFamily: 'TestSans',
-        [key]: 'js',
-      }),
-      (err) => err instanceof WxAirBootError
-        && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
-        && new RegExp(`${key} 'js' is retired`).test(err.message),
-      `${key}=js is retired`,
-    );
-    assert.equal(mock.state.wasmCalls.length, 0, `${key}=js must fail before wasm instantiation`);
+    for (const value of [null, 'kernel', 'js']) {
+      const mock = createMockWx();
+      await assert.rejects(
+        createWxAirBoot({
+          wx: mock.wx,
+          screenCanvas: mock.state.screenCanvas,
+          html: UI_HTML,
+          fontFaces: { TestSans: TTF },
+          fontFamily: 'TestSans',
+          [key]: value,
+        }),
+        (err) => err instanceof WxAirBootError
+          && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
+          && /unknown option/.test(err.message)
+          && err.message.includes(JSON.stringify(key))
+          && !/is retired/.test(err.message),
+        `${key}=${JSON.stringify(value)} fails closed via the strict allowlist`,
+      );
+      assert.equal(mock.state.wasmCalls.length, 0, `${key} must fail before wasm instantiation`);
+    }
   }
 });
 
-test('M269 boot kernel modes: styleKernelMode=kernel and renderPlanMode=kernel reach the assembly and resolve the unified core', async () => {
+test('M269/M226 boot kernel modes: default kernel style/render-plan path resolves the unified core', async () => {
   const renderMock = createMockWx();
   const renderBoot = await createWxAirBoot({
     wx: renderMock.wx,
@@ -2319,7 +2326,6 @@ test('M269 boot kernel modes: styleKernelMode=kernel and renderPlanMode=kernel r
     html: UI_HTML,
     fontFaces: { TestSans: TTF },
     fontFamily: 'TestSans',
-    renderPlanMode: 'kernel',
   });
   try {
     assert.equal(renderBoot.assembly.renderPlanMode, 'kernel');
@@ -2343,7 +2349,6 @@ test('M269 boot kernel modes: styleKernelMode=kernel and renderPlanMode=kernel r
     html: UI_HTML,
     fontFaces: { TestSans: TTF },
     fontFamily: 'TestSans',
-    styleKernelMode: 'kernel',
   });
   try {
     assert.equal(styleBoot.assembly.styleKernelMode, 'kernel');
@@ -2353,13 +2358,13 @@ test('M269 boot kernel modes: styleKernelMode=kernel and renderPlanMode=kernel r
     // M347 removed the style-kernel render gate (kernel style mode renders in
     // air-assembly); the wx style-kernel frame path has a separate pre-existing
     // UST1 fontFamilies layout gap (filed as a finding), so this test pins the
-    // option wiring and default kernel render-plan mode only.
+    // kernel default wiring and default kernel render-plan mode only.
   } finally {
     styleBoot.dispose();
   }
 });
 
-test('M269 bootGame -> real createWxAirBoot -> assembly: kernel-mode options forward end-to-end, defaults stay absent', async () => {
+test('M269/M226 bootGame -> real createWxAirBoot -> assembly: default kernel path end-to-end, removed mode keys fail closed', async () => {
   const setupEntry = () => {
     const mock = createMockWx();
     mock.wx.loadSubpackage = (request) => {
@@ -2397,10 +2402,27 @@ test('M269 bootGame -> real createWxAirBoot -> assembly: kernel-mode options for
     defaults.dispose();
   }
 
+  // Removed mode keys are unknown bootGame options: generic INVALID_OPTIONS
+  // fail-closed before any package asset read.
+  for (const key of ['styleKernelMode', 'renderPlanMode']) {
+    await assert.rejects(
+      entry.bootGame('audit-smoke', {
+        screenCanvas: mock.state.screenCanvas,
+        fontFamily: 'TestSans',
+        [key]: 'kernel',
+      }),
+      (err) => err instanceof Error
+        && err.code === 'WX_ENTRY_INVALID_OPTIONS'
+        && /unknown option/.test(err.message)
+        && err.message.includes(JSON.stringify(key))
+        && !/is retired/.test(err.message),
+      `${key} is rejected by the strict bootGame allowlist`,
+    );
+  }
+
   const kernel = await entry.bootGame('audit-smoke', {
     screenCanvas: mock.state.screenCanvas,
     fontFamily: 'TestSans',
-    renderPlanMode: 'kernel',
   });
   try {
     assert.equal(kernel.assembly.styleKernelMode, 'kernel');
@@ -2412,18 +2434,6 @@ test('M269 bootGame -> real createWxAirBoot -> assembly: kernel-mode options for
     assert.equal(kernel.assembly.getStats().kernelPlanBuilds, 1);
   } finally {
     kernel.dispose();
-  }
-
-  const style = await entry.bootGame('audit-smoke', {
-    screenCanvas: mock.state.screenCanvas,
-    fontFamily: 'TestSans',
-    styleKernelMode: 'kernel',
-  });
-  try {
-    assert.equal(style.assembly.styleKernelMode, 'kernel');
-    assert.ok(style.assembly.styleKernelFacade);
-  } finally {
-    style.dispose();
   }
 });
 

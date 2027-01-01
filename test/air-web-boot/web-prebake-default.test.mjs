@@ -103,8 +103,9 @@ test('W3.2 factory validation: prebake descriptor shapes/conflicts and removed l
   expectInvalid({ cssTexts: '.a{}' }, 'non-array cssTexts');
   expectInvalid({ cssTexts: ['ok', 5] }, 'non-string cssTexts');
   expectInvalid({ cssTexts: [INLINE_CSS] }, 'non-empty cssTexts');
-  // Legacy shaper/font/wasm forwarding removed (input and options surfaces).
-  expectInvalid({ shaperWasmBytes: new Uint8Array(4) }, 'legacy shaperWasmBytes');
+  // Terminal contract: removed standalone wasm option keys are ignored extra
+  // properties — construction succeeds and the unified core remains the only
+  // wasm source.
   expectInvalid({ shaper: {} }, 'legacy shaper');
   expectInvalid({ fontBytes: new Uint8Array(4) }, 'legacy fontBytes');
   expectInvalid({ fontFaces: [] }, 'legacy fontFaces');
@@ -112,16 +113,34 @@ test('W3.2 factory validation: prebake descriptor shapes/conflicts and removed l
   expectInvalid({ metricsProvider: {} }, 'legacy metricsProvider');
   expectInvalid({ rasterizeGlyph: () => null }, 'legacy rasterizeGlyph');
   expectInvalid({ rasterizeMissingGlyphs: false }, 'legacy rasterizeMissingGlyphs');
-  expectInvalid({ legacyWasm: true }, 'legacy legacyWasm true');
-  expectInvalid({ legacyWasm: false }, 'legacy legacyWasm false');
+  for (const [label, legacy] of [
+    ['legacy shaperWasmBytes', { shaperWasmBytes: new Uint8Array(4) }],
+    ['legacy legacyWasm true', { legacyWasm: true }],
+    ['legacy legacyWasm false', { legacyWasm: false }],
+    ['legacy layoutWasmUrl', { layoutWasmUrl: 'https://games.test/layout.wasm' }],
+  ]) {
+    assert.doesNotThrow(() => {
+      const boot = make(legacy);
+      assert.equal(boot.state, 'created', label);
+      boot.dispose();
+    }, `${label}: ignored extra property`);
+  }
+  // Negative fail-closed teeth: an invalid unifiedCore shape is still rejected.
   assert.throws(
-    () => createAirGameBoot({ env, baseUrl: BASE, shaperWasmBytes: new Uint8Array(4) }),
-    (err) => err.name === 'AirWebBootError' && err.code === CODES.INVALID_OPTIONS && /shaperWasmBytes/.test(err.message),
+    () => createAirGameBoot({ env, baseUrl: BASE, options: { unifiedCore: 'not-a-core' } }),
+    (err) => err.name === 'AirWebBootError' && err.code === CODES.INVALID_OPTIONS && /unifiedCore/.test(err.message),
   );
-  assert.throws(
-    () => createAirGameBoot({ env, baseUrl: BASE, legacyWasm: true }),
-    (err) => err.name === 'AirWebBootError' && err.code === CODES.INVALID_OPTIONS && /legacyWasm/.test(err.message),
-  );
+  // Ignored legacy wasm keys on the input surface (no html/baseUrl): the
+  // factory still constructs; the missing document fails closed at init.
+  for (const legacyInput of [
+    { env, baseUrl: BASE, shaperWasmBytes: new Uint8Array(4) },
+    { env, baseUrl: BASE, legacyWasm: true },
+    { env, baseUrl: BASE, layoutWasmUrl: 'https://games.test/layout.wasm' },
+  ]) {
+    const boot = createAirGameBoot(legacyInput);
+    assert.equal(boot.state, 'created', 'legacy wasm input key is an ignored extra property');
+    boot.dispose();
+  }
   // Prebake descriptor shapes/conflicts.
   expectInvalid({ prebake: 42 }, 'numeric prebake');
   expectInvalid({ prebake: [] }, 'array prebake');

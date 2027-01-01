@@ -197,8 +197,9 @@ test('M503/M518 default boot init (default kernel mode) loads real dist core abi
         abiVersion: 5,
       },
     );
-    assert.equal(diag.renderPlanMode, 'kernel', 'default render-plan mode stays kernel (not js)');
-    assert.equal(diag.styleKernelMode, 'kernel', 'default style kernel mode stays kernel');
+    assert.equal(diag.renderPlan.mode, 'kernel', 'render-plan telemetry reports kernel mode (not js)');
+    assert.equal('renderPlanMode' in diag, false, 'terminal diagnostics expose no renderPlanMode knob');
+    assert.equal('styleKernelMode' in diag, false, 'terminal diagnostics expose no styleKernelMode knob');
 
     const frame = boot.render(16);
     assert.equal(frame.rendered, true, 'default kernel-mode boot renders a frame from the ABI v5 core');

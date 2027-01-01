@@ -77,13 +77,10 @@
  *     the unified core. `dispose` (and failed-boot cleanup) detaches the query
  *     and hit providers only while this boot still owns them and clears the
  *     module-level SVG core binding when it still points at this boot's adapter.
- *   - Kernel modes (M269/M510): `options.styleKernelMode` accepts only
- *     `'kernel'` (default since M453); `options.renderPlanMode` accepts only
- *     `'kernel'` (default since M387). `'js'` is retired (M482 runtime / M508
- *     assembly reject it) and any other value fails closed with
- *     `WX_AIR_BOOT_INVALID_OPTIONS` before any host/wasm work; valid values are
- *     forwarded verbatim to the assembly via `ASSEMBLY_OPTION_KEYS`, and unset
- *     keys stay absent so the assembly defaults (both 'kernel') apply.
+ *   - Kernel-only engine: style resolution, layout and render planning always
+ *     run on the unified kernel (there is no JS fallback path and no mode
+ *     option knobs; extra option keys fail closed through the strict allowlist
+ *     below).
  *     M320: `getStats()` reports
  *     `renderedFrames`, `failedFrames` and `lastFailure` (frameIndex, code,
  *     error, phase + structured feature/featureName/nodeId/reason/stage) for the
@@ -244,10 +241,6 @@ const ASSEMBLY_OPTION_KEYS = Object.freeze([
   'defaultFontStyle',
   'faceIndex',
   'fontBytes',
-  // M269: kernel-mode plumbing forwarded verbatim (validated above; unset
-  // keys stay absent so the assembly defaults are unchanged).
-  'styleKernelMode',
-  'renderPlanMode',
 ]);
 
 const INPUT_BRIDGE_OPTION_KEYS = Object.freeze([
@@ -365,31 +358,6 @@ function errorMessage(error) {
 
 function optionError(message) {
   return new WxAirBootError(`createWxAirBoot: ${message}`, WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS);
-}
-
-function describeKernelModeOptionValue(value) {
-  try {
-    const json = JSON.stringify(value);
-    return json === undefined ? String(value) : json;
-  } catch (_stringifyError) {
-    return String(value);
-  }
-}
-
-// M269/M510: style/render-plan kernel-mode plumbing (mirrors the assembly
-// option contract). undefined/null leave the assembly keys absent so the
-// assembly defaults apply (both 'kernel' since M453/M387); kernel-only — 'js'
-// is retired (M482 runtime / M508 assembly reject it) and rejected fail-closed
-// here at entry; only explicit 'kernel' is forwarded.
-function validateKernelModeOptions(options) {
-  if (options.styleKernelMode !== undefined && options.styleKernelMode !== null
-    && options.styleKernelMode !== 'kernel') {
-    throw optionError(`options.styleKernelMode 'js' is retired; only 'kernel' is accepted (received ${describeKernelModeOptionValue(options.styleKernelMode)})`);
-  }
-  if (options.renderPlanMode !== undefined && options.renderPlanMode !== null
-    && options.renderPlanMode !== 'kernel') {
-    throw optionError(`options.renderPlanMode 'js' is retired; only 'kernel' is accepted (received ${describeKernelModeOptionValue(options.renderPlanMode)})`);
-  }
 }
 
 // Phase F precompiled rules normalization (mirrors air-web-boot's option
@@ -545,7 +513,6 @@ export async function createWxAirBoot(options = {}) {
       WX_AIR_BOOT_ERROR_CODES.WX_REQUIRED,
     );
   }
-  validateKernelModeOptions(options);
   if (options.runGameScripts !== undefined && typeof options.runGameScripts !== 'function') {
     throw optionError('options.runGameScripts must be a function when provided');
   }

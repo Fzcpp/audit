@@ -1093,8 +1093,8 @@ import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-ru
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 
 const LEGACY_BOOT_OPTION_KEYS = [
-  'shaperWasmBytes', 'shaper', 'fontBytes', 'fontFaces', 'fontFamilies',
-  'metricsProvider', 'rasterizeGlyph', 'rasterizeMissingGlyphs', 'legacyWasm',
+  'shaper', 'fontBytes', 'fontFaces', 'fontFamilies',
+  'metricsProvider', 'rasterizeGlyph', 'rasterizeMissingGlyphs',
   'allowCssTextCompile',
 ];
 
@@ -1243,7 +1243,6 @@ function bootTestIsPlainObject(value) {
 function bootTestShouldStripLegacy(key, value) {
   if (value === undefined || value === null) return false;
   switch (key) {
-    case 'shaperWasmBytes':
     case 'fontBytes':
       return bootTestIsBytesLike(value);
     case 'shaper':
@@ -1260,7 +1259,6 @@ function bootTestShouldStripLegacy(key, value) {
     case 'metricsProvider':
       return typeof value === 'function' || bootTestIsPlainObject(value);
     case 'rasterizeMissingGlyphs':
-    case 'legacyWasm':
     case 'allowCssTextCompile':
       return typeof value === 'boolean';
     default:
