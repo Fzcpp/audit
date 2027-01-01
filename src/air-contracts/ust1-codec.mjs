@@ -3085,12 +3085,21 @@ function hashUst1BytesForMemo(bytes) {
 function cloneUst1Value(value) {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) {
-    const out = new Array(value.length);
-    for (let i = 0; i < value.length; i += 1) out[i] = cloneUst1Value(value[i]);
+    const length = value.length;
+    const out = new Array(length);
+    for (let i = 0; i < length; i += 1) {
+      const item = value[i];
+      out[i] = item !== null && typeof item === "object" ? cloneUst1Value(item) : item;
+    }
     return out;
   }
+  const keys = Object.keys(value);
   const out = {};
-  for (const key in value) out[key] = cloneUst1Value(value[key]);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    const item = value[key];
+    out[key] = item !== null && typeof item === "object" ? cloneUst1Value(item) : item;
+  }
   return out;
 }
 
