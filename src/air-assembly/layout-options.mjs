@@ -729,6 +729,8 @@ export function adaptGridStyleRecord(structured, context = null) {
   if (finite(structured.rowGap)) out.rowGap = Math.max(0, structured.rowGap);
   if (typeof structured.justifyItems === 'string') out.justifyItems = structured.justifyItems;
   if (typeof structured.alignItems === 'string') out.alignItems = structured.alignItems;
+  if (typeof structured.justifyContent === 'string') out.justifyContent = structured.justifyContent;
+  if (typeof structured.alignContent === 'string') out.alignContent = structured.alignContent;
   if (typeof structured.alignSelf === 'string') out.alignSelf = structured.alignSelf;
   if (typeof structured.justifySelf === 'string') out.justifySelf = structured.justifySelf;
   if (typeof structured.columnStart === 'string') out.gridColumnStart = structured.columnStart;

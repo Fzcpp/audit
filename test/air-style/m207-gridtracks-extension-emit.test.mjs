@@ -290,7 +290,9 @@ test('M207 row dense autoFlow and non-default auto rows/columns emit independent
   }
 });
 
-test('M207 gridStyle without template tracks emits no gridTracks row (UST1 tracks stay non-empty)', () => {
+test('M207 placement-only gridStyle without template tracks emits a 1-auto-track gridTracks row', () => {
+  const implicit = el('div', { className: 'implicit' });
+  const plain = el('div', { className: 'plain' });
   const { harness } = resolveRules([
     {
       selector: '.implicit',
@@ -301,10 +303,48 @@ test('M207 gridStyle without template tracks emits no gridTracks row (UST1 track
         'grid-column-start': '2',
       },
     },
-  ], [el('div', { className: 'implicit' })]);
+    {
+      selector: '.plain',
+      declarations: { display: 'grid' },
+    },
+  ], [implicit, plain]);
   try {
     const tables = harness.getStyleRecordV2SideTables();
-    assert.equal(tables.gridTracks.length, 0, 'UST1 gridTracks rows require a non-empty template track list');
+    const asv2 = asv2Of(tables);
+    assert.equal(asv2.gridTracks.length, 1, 'placement payload interns exactly one gridTracks row');
+    const row = asv2.gridTracks[0];
+    assert.equal(row.axis, SIDE_V2_GRID_AXIS.columns, 'placement-only row rides the columns axis');
+    assert.equal(row.tracks.length, 1, 'UST1 tracks stay non-empty with one implicit auto track');
+    assert.equal(row.tracks[0].kind, SIDE_V2_GRID_TRACK_KIND.auto, 'implicit track is auto');
+    assert.deepEqual(row.columnStart, { kind: UST1_GRID_LINE_INTEGER, value: 2, name: 0 });
+    assert.equal(row.autoFlow, UST1_GRID_AUTO_FLOW_COLUMN);
+    assert.equal(row.autoRows.length, 1, 'non-default grid-auto-rows rides the same row');
+    assert.equal(row.flags, UST1_GRID_FLAG_EXPLICIT, 'explicit flag set on placement rows');
+    const implicitRef = harness.getStyleRecordV2(implicit)[SIDE_TABLE_REF_WORD.gridTracks] >>> 0;
+    const plainRef = harness.getStyleRecordV2(plain)[SIDE_TABLE_REF_WORD.gridTracks] >>> 0;
+    assert.equal(implicitRef, 1, 'placement-only child ref word points at the interned row');
+    assert.equal(plainRef, 0, 'CSS-initial grid container without payload keeps ref word 0');
+    // UST1 round-trip: the implicit-auto row encodes and decodes back.
+    const pools = stringPoolsOf(tables);
+    const bytes = asv2ToUst1(asv2, { stringPools: pools });
+    const decoded = decodeUst1(bytes);
+    assert.equal(decoded.tables.gridTracks.length, 1);
+    assert.equal(decoded.tables.gridTracks[0].tracks.length, 1);
+    assert.equal(decoded.tables.gridTracks[0].tracks[0].kind, SIDE_V2_GRID_TRACK_KIND.auto);
+    assert.deepEqual(decoded.tables.gridTracks[0].columnStart, { kind: 1, value: 2, name: 0 });
+    assert.equal(encodeUst1(decoded).length, bytes.length, 'decoded placement row re-encodes');
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('M207 default grid container without placement payload emits no gridTracks row', () => {
+  const { harness } = resolveRules([
+    { selector: '.plain', declarations: { display: 'grid' } },
+  ], [el('div', { className: 'plain' })]);
+  try {
+    const tables = harness.getStyleRecordV2SideTables();
+    assert.equal(tables.gridTracks.length, 0, 'CSS-initial grid container emits no gridTracks row');
   } finally {
     harness.dispose();
   }
