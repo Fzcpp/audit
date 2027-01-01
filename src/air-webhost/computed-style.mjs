@@ -648,6 +648,7 @@ function fmtNum(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return '0';
   if (n === 0) return '0';
+  if (Number.isInteger(n)) return String(n);
   // StyleRecord v2 f32 words read back as float32 (0.3 reads back as
   // 0.30000001192092896, 16 * 1.2 as 19.200000762939453). Keep float32's
   // ~7 significant digits so serialized CSS matches authored values.
@@ -665,17 +666,18 @@ function fmtSeconds(value) {
   return `${fmtNum(value)}s`;
 }
 
+function fmtColorChannel(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(255, Math.round(n * 255)));
+}
+
 function fmtColor(color) {
   if (!color || typeof color !== 'object') return 'rgba(0, 0, 0, 0)';
-  const channel = (v) => {
-    const n = Number(v);
-    if (!Number.isFinite(n)) return 0;
-    return Math.max(0, Math.min(255, Math.round(n * 255)));
-  };
   const alpha = color.a === undefined ? 1 : Number(color.a);
-  const r = channel(color.r);
-  const g = channel(color.g);
-  const b = channel(color.b);
+  const r = fmtColorChannel(color.r);
+  const g = fmtColorChannel(color.g);
+  const b = fmtColorChannel(color.b);
   if (!Number.isFinite(alpha) || alpha >= 1) return `rgb(${r}, ${g}, ${b})`;
   return `rgba(${r}, ${g}, ${b}, ${fmtNum(Math.max(0, alpha))})`;
 }
@@ -731,26 +733,26 @@ function borderSideToCss(width, style, color) {
 
 function shadowLayerToCss(layer, isBox) {
   if (!layer || typeof layer !== 'object') return null;
-  const parts = [];
-  if (isBox && layer.inset) parts.push('inset');
-  parts.push(fmtPx(layer.offsetX === undefined ? 0 : layer.offsetX));
-  parts.push(fmtPx(layer.offsetY === undefined ? 0 : layer.offsetY));
+  let text = isBox && layer.inset ? 'inset ' : '';
+  text += `${fmtPx(layer.offsetX === undefined ? 0 : layer.offsetX)} ${fmtPx(layer.offsetY === undefined ? 0 : layer.offsetY)}`;
   const blur = Number(layer.blur === undefined ? 0 : layer.blur);
   const spread = isBox ? Number(layer.spread === undefined ? 0 : layer.spread) : 0;
   if (spread !== 0) {
-    parts.push(fmtPx(blur));
-    parts.push(fmtPx(spread));
+    text += ` ${fmtPx(blur)} ${fmtPx(spread)}`;
   } else if (blur !== 0) {
-    parts.push(fmtPx(blur));
+    text += ` ${fmtPx(blur)}`;
   }
-  parts.push(fmtColor(layer.color));
-  return parts.join(' ');
+  return `${text} ${fmtColor(layer.color)}`;
 }
 
 function shadowListToCss(layers, isBox) {
   if (!Array.isArray(layers) || layers.length === 0) return 'none';
-  const parts = layers.map((layer) => shadowLayerToCss(layer, isBox)).filter((part) => part !== null);
-  return parts.length > 0 ? parts.join(', ') : 'none';
+  let out = '';
+  for (let i = 0; i < layers.length; i += 1) {
+    const part = shadowLayerToCss(layers[i], isBox);
+    if (part !== null) out = out === '' ? part : `${out}, ${part}`;
+  }
+  return out === '' ? 'none' : out;
 }
 
 function filterFunctionToCss(fn) {
@@ -762,14 +764,10 @@ function filterFunctionToCss(fn) {
   if (type === 'blur') return `blur(${fmtPx(fn.value === undefined ? 0 : fn.value)})`;
   if (type === 'hue-rotate') return `hue-rotate(${fmtNum(fn.value === undefined ? 0 : fn.value)}deg)`;
   if (type === 'drop-shadow') {
-    const parts = [
-      fmtPx(fn.offsetX === undefined ? 0 : fn.offsetX),
-      fmtPx(fn.offsetY === undefined ? 0 : fn.offsetY),
-    ];
+    let text = `${fmtPx(fn.offsetX === undefined ? 0 : fn.offsetX)} ${fmtPx(fn.offsetY === undefined ? 0 : fn.offsetY)}`;
     const blur = Number(fn.blur === undefined ? 0 : fn.blur);
-    if (blur !== 0) parts.push(fmtPx(blur));
-    parts.push(fmtColor(fn.color));
-    return `drop-shadow(${parts.join(' ')})`;
+    if (blur !== 0) text += ` ${fmtPx(blur)}`;
+    return `drop-shadow(${text} ${fmtColor(fn.color)})`;
   }
   if (type === 'brightness' || type === 'contrast' || type === 'grayscale'
     || type === 'invert' || type === 'opacity' || type === 'saturate' || type === 'sepia') {
@@ -784,8 +782,12 @@ function filterFunctionToCss(fn) {
 
 function filterListToCss(fns) {
   if (!Array.isArray(fns) || fns.length === 0) return 'none';
-  const parts = fns.map(filterFunctionToCss).filter((part) => part !== null);
-  return parts.length > 0 ? parts.join(' ') : 'none';
+  let out = '';
+  for (let i = 0; i < fns.length; i += 1) {
+    const part = filterFunctionToCss(fns[i]);
+    if (part !== null) out = out === '' ? part : `${out} ${part}`;
+  }
+  return out === '' ? 'none' : out;
 }
 
 function clipLengthToCss(item, lengthCtx) {
@@ -831,16 +833,16 @@ function clipPathToCss(shape, lengthCtx) {
   if (!shape || typeof shape !== 'object') return 'none';
   if (shape.type === 'polygon') {
     if (!Array.isArray(shape.points) || shape.points.length < 3) return 'none';
-    const points = [];
+    let points = '';
     for (const point of shape.points) {
       const xText = clipLengthToCss(point && point.x, lengthCtx);
       const yText = clipLengthToCss(point && point.y, lengthCtx);
       if (xText === null || yText === null) return 'none';
-      points.push(`${xText} ${yText}`);
+      points = points === '' ? `${xText} ${yText}` : `${points}, ${xText} ${yText}`;
     }
     const fillRule = typeof shape.fillRule === 'string' && shape.fillRule !== '' ? shape.fillRule : 'nonzero';
     const head = fillRule === 'evenodd' ? 'evenodd, ' : '';
-    return `polygon(${head}${points.join(', ')})`;
+    return `polygon(${head}${points})`;
   }
   if (shape.type === 'inset') {
     const top = clipLengthToCss(shape.top, lengthCtx);
@@ -937,7 +939,15 @@ function roundRecordTimes(records) {
 
 function animationLonghandsFromRecords(records) {
   const list = normalizeRecords(records) || [];
-  const join = (fn) => list.map(fn).join(', ');
+  const join = (fn) => {
+    let out = '';
+    for (let i = 0; i < list.length; i += 1) {
+      if (!(i in list)) { if (i !== 0) out += ', '; continue; }
+      const part = fn(list[i]);
+      out = i === 0 ? part : `${out}, ${part}`;
+    }
+    return out;
+  };
   return {
     'animation-name': join((r) => (r.name === null || r.name === undefined ? 'none' : String(r.name))),
     'animation-duration': join((r) => fmtSeconds(r.duration === undefined ? 0 : r.duration)),
@@ -952,7 +962,15 @@ function animationLonghandsFromRecords(records) {
 
 function transitionLonghandsFromRecords(records) {
   const list = normalizeRecords(records) || [];
-  const join = (fn) => list.map(fn).join(', ');
+  const join = (fn) => {
+    let out = '';
+    for (let i = 0; i < list.length; i += 1) {
+      if (!(i in list)) { if (i !== 0) out += ', '; continue; }
+      const part = fn(list[i]);
+      out = i === 0 ? part : `${out}, ${part}`;
+    }
+    return out;
+  };
   return {
     'transition-property': join((r) => String(r.property === undefined ? 'all' : r.property)),
     'transition-duration': join((r) => fmtSeconds(r.duration === undefined ? 0 : r.duration)),
@@ -962,7 +980,11 @@ function transitionLonghandsFromRecords(records) {
 }
 
 function formatMatrix(matrix) {
-  return `matrix(${matrix.map(fmtNum).join(', ')})`;
+  let text = 'matrix(';
+  for (let i = 0; i < matrix.length; i += 1) {
+    text += i === 0 ? fmtNum(matrix[i]) : `, ${fmtNum(matrix[i])}`;
+  }
+  return `${text})`;
 }
 
 function boxDimsFromRaw(raw) {
@@ -1617,10 +1639,10 @@ function textExtrasFromRow(extrasRow) {
 function gradientToCss(gradientRow) {
   if (!gradientRow || typeof gradientRow !== 'object') return 'none';
   const name = GRADIENT_KIND_CSS[gradientRow.kind >>> 0] || 'linear-gradient';
-  const parts = [];
+  let parts = '';
   const angle = gradientRow.angle;
   if (angle && (angle.unit >>> 0) === 1 && Number.isFinite(Number(angle.value))) {
-    parts.push(`${fmtNum(angle.value)}deg`);
+    parts = `${fmtNum(angle.value)}deg`;
   }
   const stops = Array.isArray(gradientRow.stops) ? gradientRow.stops : [];
   for (const stop of stops) {
@@ -1630,9 +1652,9 @@ function gradientToCss(gradientRow) {
     if (offset && (offset.unit >>> 0) === SIDE_V2_UNIT.percent && Number.isFinite(Number(offset.value))) {
       text += ` ${fmtNum(offset.value)}%`;
     }
-    parts.push(text);
+    parts = parts === '' ? text : `${parts}, ${text}`;
   }
-  return `${name}(${parts.join(', ')})`;
+  return `${name}(${parts})`;
 }
 
 function backgroundLayersFromRow(layersRow, tables) {
