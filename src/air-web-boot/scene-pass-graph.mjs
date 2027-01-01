@@ -19,6 +19,7 @@
  */
 
 import { INSTANCE_STRIDE_FLOATS } from '../air-contracts/instance-layout.mjs';
+import { VNode } from '../air-vnode/nodes.mjs';
 
 export { INSTANCE_STRIDE_FLOATS };
 
@@ -86,7 +87,16 @@ function buildWalkEntry(root) {
     for (let i = kidCount - 1; i >= 0; i -= 1) stack[top++] = kids[i];
   }
   walkOrderStats.builds += 1;
-  return { order, kidsRefs, kidsSnapshots, ranks };
+  const rootKids = Array.isArray(root.childNodes) ? root.childNodes : null;
+  return {
+    order,
+    kidsRefs,
+    kidsSnapshots,
+    ranks,
+    epoch: undefined,
+    rootKids,
+    rootKidsLength: rootKids ? rootKids.length : -1,
+  };
 }
 
 function walkEntryMatches(entry) {
@@ -119,15 +129,52 @@ function walkEntryMatches(entry) {
   return true;
 }
 
+/**
+ * O(1) topology epoch for genuine VNode roots (excluding Document nodes). `VNode._childListEpoch`
+ * advances on every `linkChild`/`unlinkChild` and every `DIRTY.CHILD_LIST` `_enqueueDirty`
+ * (covering all DOM insert/remove/replace/innerHTML/textContent/adopt paths). Root-level
+ * `childNodes` reference + length are also checked so direct array writes on the root itself
+ * (e.g. `root.childNodes.push`) never serve a stale root child list. Document roots (`nodeType
+ * === 9`) and plain JS mock trees (not `instanceof VNode`) never use epoch and always run
+ * walkEntryMatches.
+ */
+function vnodeEpochOf(root) {
+  if (!(root instanceof VNode)) return -1;
+  // VirtualDocument.textContent rewrites `doc.childNodes` directly via _recordDirty
+  // (not _enqueueDirty), so Document roots always stay on the full structural check.
+  if (root.nodeType === 9) return -1;
+  const epoch = VNode._childListEpoch;
+  return typeof epoch === 'number' ? epoch : -1;
+}
+
 function collectWalkEntry(root) {
   if (!root || typeof root !== 'object') return null;
+  const epoch = vnodeEpochOf(root);
   let entry = walkOrderCache.get(root);
-  if (entry && walkEntryMatches(entry)) {
-    walkOrderStats.hits += 1;
-    walkOrderStats.nodeVisits += entry.order.length;
-    return entry;
+  if (entry) {
+    let hit = false;
+    if (epoch >= 0) {
+      if (entry.epoch === epoch
+        && root.childNodes === entry.rootKids
+        && (entry.rootKids === null || entry.rootKids.length === entry.rootKidsLength)) {
+        hit = true;
+      } else if (walkEntryMatches(entry)) {
+        entry.epoch = epoch;
+        entry.rootKids = Array.isArray(root.childNodes) ? root.childNodes : null;
+        entry.rootKidsLength = entry.rootKids ? entry.rootKids.length : -1;
+        hit = true;
+      }
+    } else if (walkEntryMatches(entry)) {
+      hit = true;
+    }
+    if (hit) {
+      walkOrderStats.hits += 1;
+      walkOrderStats.nodeVisits += entry.order.length;
+      return entry;
+    }
   }
   entry = buildWalkEntry(root);
+  if (epoch >= 0) entry.epoch = epoch;
   walkOrderCache.set(root, entry);
   walkOrderStats.nodeVisits += entry.order.length;
   return entry;
@@ -160,20 +207,24 @@ export function resetScenePassWalkStats() {
   walkOrderStats.nodeVisits = 0;
 }
 
-function collectAncestorIds(node) {
-  let ids = null;
+function fillAncestorIds(node) {
+  const out = [];
   let cur = node && typeof node === 'object' ? node.parentNode : null;
   let guard = 0;
   while (cur && typeof cur === 'object' && guard < 1024) {
     const id = nodeIdOf(cur);
-    if (id >= 0) {
-      if (ids === null) ids = new Set();
-      ids.add(id);
-    }
+    if (id >= 0) out.push(id);
     cur = cur.parentNode;
     guard += 1;
   }
-  return ids;
+  return out;
+}
+
+function ancestorIdsContain(ids, nodeId) {
+  for (let i = 0; i < ids.length; i += 1) {
+    if (ids[i] === nodeId) return true;
+  }
+  return false;
 }
 
 /**
@@ -194,9 +245,10 @@ export function buildScenePassGraph(input = {}) {
   const total = items.length;
   const mainCanvas = input.mainCanvas && typeof input.mainCanvas === 'object' ? input.mainCanvas : null;
   const gameKind = input.gameKind === '3d' || input.gameKind === '2d' ? input.gameKind : 'none';
-  const rootIds = collectRootNodeIds(doc);
   let insertionIndex = 0;
   if (mainCanvas && total > 0 && gameKind !== 'none') {
+    const documentElementId = doc ? nodeIdOf(doc.documentElement) : -1;
+    const bodyId = doc ? nodeIdOf(doc.body) : -1;
     let ranks = null;
     if (doc && doc.documentElement) {
       const walkEntry = collectWalkEntry(doc.documentElement);
@@ -205,7 +257,7 @@ export function buildScenePassGraph(input = {}) {
     if (!ranks) ranks = EMPTY_RANKS;
     const canvasId = nodeIdOf(mainCanvas);
     const canvasRank = canvasId >= 0 ? ranks.get(canvasId) : undefined;
-    const ancestorIds = collectAncestorIds(mainCanvas);
+    const ancestorIds = fillAncestorIds(mainCanvas);
     let count = 0;
     while (count < total) {
       const item = items[count];
@@ -214,11 +266,12 @@ export function buildScenePassGraph(input = {}) {
       if (pseudo !== undefined && pseudo !== null && pseudo !== '::before') break;
       const nodeId = Number.isInteger(item.nodeId) ? item.nodeId : nodeIdOf(item);
       if (!Number.isInteger(nodeId)) break;
-      if (rootIds.has(nodeId)) {
+      if ((documentElementId >= 0 && nodeId === documentElementId)
+        || (bodyId >= 0 && nodeId === bodyId)) {
         count += 1;
         continue;
       }
-      if (ancestorIds !== null && ancestorIds.has(nodeId)) {
+      if (ancestorIds.length > 0 && ancestorIdsContain(ancestorIds, nodeId)) {
         count += 1;
         continue;
       }
@@ -246,7 +299,7 @@ export function buildScenePassGraph(input = {}) {
   if (insertionIndex < total) {
     passes.push({ kind: 'dom', label: 'overlay', start: insertionIndex, end: total });
   }
-  return { passKind: gameKind, insertionIndex, total, rootIds, passes };
+  return { passKind: gameKind, insertionIndex, total, rootIds: collectRootNodeIds(doc), passes };
 }
 
 /**
