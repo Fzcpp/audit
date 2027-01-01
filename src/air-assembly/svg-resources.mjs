@@ -51,6 +51,15 @@
  * resource map. Boot hosts never take this path (`air-web-boot` owns its
  * live-document registry); they simply do not pass `options.svg` here.
  *
+ * P3SVGRES: per-frame reconciliation is deduplicated. loadSummary() (run on
+ * every sync()) serves parsed entry descriptors from a bounded per-loader
+ * cache (128 fingerprints, LRU) keyed by the registry entry set — node token,
+ * raster size, resolved root color/fill, markup version and live status — so
+ * an unchanged frame reuses frozen descriptor records while a changed SVG or
+ * currentColor mints a distinct fingerprint. Merge pruning only tracks the
+ * svg keys this loader published, and ensureResources() skips allocation
+ * when no entry is pending.
+ *
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
 
@@ -81,6 +90,11 @@ export { AIR_ASSEMBLY_ERROR };
 
 /** Reserved page-id base for decoded inline-svg textures (glyph pages 0.., descriptor images 65536+). */
 export const SVG_PAGE_BASE = 0x20000;
+
+// P3SVGRES: upper bound for the per-loader parsed descriptor cache. Every
+// frame entry runs loadSummary(); svg content or currentColor churn that
+// mints new registry entries must not grow the cache without bound.
+const DESCRIPTOR_CACHE_LIMIT = 128;
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -382,6 +396,10 @@ export function createAssemblySvgResources(options = {}) {
   const ensurePromises = new Map();
   const ensureRejected = new Set();
   const pageTimers = new Set();
+  const publishedSvgKeys = new Set();
+  const descriptorCache = new Map();
+  let descriptorCacheHits = 0;
+  let descriptorCacheMisses = 0;
 
   function svgResourceOf(node) {
     try {
@@ -411,19 +429,27 @@ export function createAssemblySvgResources(options = {}) {
       // the assembly svg-state gate.
       if (resource.textureRef === undefined || resource.textureRef === null
         || resource.page === undefined || resource.page === null) continue;
-      if (!mergedHas(key)) mergedSet(key, resource);
+      if (!mergedHas(key)) {
+        mergedSet(key, resource);
+        publishedSvgKeys.add(key);
+      } else if (mergedGet(key) === resource) {
+        publishedSvgKeys.add(key);
+      }
     }
     // Prune keys whose entry left the ready set (invalidated/removed nodes).
-    for (const key of [...mergedKeys()]) {
-      if (typeof key !== 'string' || !key.startsWith('svg:')) continue;
+    // P3SVGRES hot-path: only keys this loader published are tracked, so a
+    // steady frame no longer copies every merged key (descriptor-image
+    // entries included); caller entries stay untouched.
+    if (publishedSvgKeys.size === 0) return;
+    for (const key of publishedSvgKeys) {
       if (registry.resourceMap.has(key)) continue;
       const current = mergedGet(key);
       // Only drop assembly-owned svg resources; caller entries stay.
       if (current && (current.resourceId === key || current.src === key)) mergedDelete(key);
+      publishedSvgKeys.delete(key);
     }
   }
   function mergedGet(key) { return isMap ? merged.get(key) : merged[key]; }
-  function mergedKeys() { return isMap ? [...merged.keys()] : Object.keys(merged); }
 
   // Upload one decoded svg resource and stamp its page onto both the shared
   // resource object and the registry entry (entry stamping re-resolves the
@@ -569,7 +595,17 @@ export function createAssemblySvgResources(options = {}) {
 
   function ensureResources() {
     if (disposed || !registry || registry.disposed === true) return;
-    for (const [key, entry] of [...registry.entries]) {
+    // P3SVGRES hot-path: collect only pending entries instead of copying the
+    // whole entries map every frame; the steady-state frame (nothing
+    // pending) allocates nothing.
+    let pendingEntries = null;
+    for (const entry of registry.entries.values()) {
+      if (!entry || entry.status !== 'pending') continue;
+      (pendingEntries || (pendingEntries = [])).push(entry);
+    }
+    if (pendingEntries === null) return;
+    for (const entry of pendingEntries) {
+      const key = entry.key;
       if (!entry || entry.status !== 'pending') continue;
       if (ensurePromises.has(key) || ensureRejected.has(key)) continue;
       let raw;
@@ -612,27 +648,80 @@ export function createAssemblySvgResources(options = {}) {
   }
 
   let loadStarted = false;
-  function loadSummary() {
-    const entries = [];
+
+  // P3SVGRES: parsed svg resource descriptors cached across frames.
+  // loadSummary() runs on every frame entry (sync) and on load()/getStats().
+  // A descriptor only depends on the registry entry set — entry keys encode
+  // node token, raster size, resolved root color/fill and markup version —
+  // plus each entry's live status and size, so fingerprint that state and
+  // reuse frozen descriptor records while the fingerprint is unchanged.
+  // Bounded at DESCRIPTOR_CACHE_LIMIT (LRU): a host whose svg content or
+  // currentColor keeps changing mints new entries/fingerprints and the
+  // cache evicts the oldest state instead of growing without bound.
+  function descriptorFingerprint() {
+    let fp = '';
+    for (const entry of registry.entries.values()) {
+      fp += String(entry.key) + '\u0000' + String(entry.status) + '\u0000'
+        + String(entry.width) + '\u0000' + String(entry.height) + '\u0001';
+    }
+    return fp;
+  }
+
+  function buildDescriptorState() {
+    const descriptors = [];
     let pending = 0;
     let ready = 0;
     let error = 0;
-    if (registry && registry.disposed !== true) {
-      for (const entry of registry.entries.values()) {
-        if (entry.status === 'ready') ready += 1;
-        else if (entry.status === 'error') error += 1;
-        else pending += 1;
-        entries.push({
-          key: entry.key,
-          status: entry.status,
-          width: entry.width !== undefined ? entry.width : null,
-          height: entry.height !== undefined ? entry.height : null,
-        });
-      }
+    for (const entry of registry.entries.values()) {
+      if (entry.status === 'ready') ready += 1;
+      else if (entry.status === 'error') error += 1;
+      else pending += 1;
+      descriptors.push(Object.freeze({
+        key: entry.key,
+        status: entry.status,
+        width: entry.width !== undefined ? entry.width : null,
+        height: entry.height !== undefined ? entry.height : null,
+      }));
     }
+    return Object.freeze({
+      descriptors: Object.freeze(descriptors),
+      pending,
+      ready,
+      error,
+    });
+  }
+
+  function loadSummary() {
     // M1374: upload failures are surfaced in the summary so every
     // load()/sync() caller sees them without reaching into getStats().
-    return { pending, ready, error, uploadFailed: uploadFailedTotal, entries };
+    if (!registry || registry.disposed === true) {
+      return { pending: 0, ready: 0, error: 0, uploadFailed: uploadFailedTotal, entries: [] };
+    }
+    const fingerprint = descriptorFingerprint();
+    let state = descriptorCache.get(fingerprint);
+    if (state !== undefined) {
+      descriptorCacheHits += 1;
+      // LRU refresh: re-insert so the oldest unused state evicts first.
+      descriptorCache.delete(fingerprint);
+      descriptorCache.set(fingerprint, state);
+    } else {
+      descriptorCacheMisses += 1;
+      state = buildDescriptorState();
+      descriptorCache.set(fingerprint, state);
+      if (descriptorCache.size > DESCRIPTOR_CACHE_LIMIT) {
+        descriptorCache.delete(descriptorCache.keys().next().value);
+      }
+    }
+    // P3SVGRES: the returned entries array is a caller-owned shallow copy
+    // (mutating it never touches the cached state); the cached descriptor
+    // records are frozen so callers cannot rewrite them either.
+    return {
+      pending: state.pending,
+      ready: state.ready,
+      error: state.error,
+      uploadFailed: uploadFailedTotal,
+      entries: state.descriptors.slice(),
+    };
   }
 
   function load() {
@@ -664,8 +753,10 @@ export function createAssemblySvgResources(options = {}) {
       // Refresh is best-effort frame-entry reconciliation; the registry
       // keeps its last scan state and the next sync retries.
     }
-    for (const key of [...ensureRejected]) {
-      if (!registry.entries.has(key)) ensureRejected.delete(key);
+    if (ensureRejected.size > 0) {
+      for (const key of ensureRejected) {
+        if (!registry.entries.has(key)) ensureRejected.delete(key);
+      }
     }
     ensureResources();
     syncDecodedEntries();
@@ -679,7 +770,7 @@ export function createAssemblySvgResources(options = {}) {
   stampAssemblySvgBridge(merged, svgResourceOf);
   syncDecodedEntries();
 
-  return {
+  const facade = {
     active: true,
     registry,
     resourceMap: merged,
@@ -734,6 +825,10 @@ export function createAssemblySvgResources(options = {}) {
         }
       }
       pageTimers.clear();
+      descriptorCache.clear();
+      descriptorCacheHits = 0;
+      descriptorCacheMisses = 0;
+      publishedSvgKeys.clear();
       try {
         if (registry && typeof registry.dispose === 'function') registry.dispose();
       } catch (_disposeError) {
@@ -743,6 +838,20 @@ export function createAssemblySvgResources(options = {}) {
       return { disposed: true, alreadyDisposed: false };
     },
   };
+  // P3SVGRES: diagnostics for the per-frame descriptor cache; non-enumerable
+  // so existing facade key enumeration stays unchanged.
+  Object.defineProperty(facade, 'descriptorCacheStats', {
+    value: () => ({
+      size: descriptorCache.size,
+      maxEntries: DESCRIPTOR_CACHE_LIMIT,
+      hits: descriptorCacheHits,
+      misses: descriptorCacheMisses,
+    }),
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  return facade;
 }
 
 export default createAssemblySvgResources;
