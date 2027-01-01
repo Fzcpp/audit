@@ -497,15 +497,38 @@ function kernelParseSelectorGroup(selector, selectorArg) {
   }
 }
 
+// 纯选择器字符串解析 memo（M636 HOT04）：只缓存与 DOM 无关的解析产物，
+// 上限 512；缓存 AST 深冻结，调用方篡改抛 TypeError 而非污染缓存。
+const MAX_SELECTOR_PARSE_MEMO = 512;
+const SELECTOR_GROUP_PARSE_MEMO = new Map();
+const SELECTOR_COMPLEX_PARSE_MEMO = new Map();
+function deepFreezeSelectorAst(value) {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) deepFreezeSelectorAst(value[i]);
+  } else {
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) deepFreezeSelectorAst(value[keys[i]]);
+  }
+  return Object.freeze(value);
+}
+function memoPutSelectorAst(memo, key, value) {
+  if (memo.size >= MAX_SELECTOR_PARSE_MEMO) memo.clear();
+  memo.set(key, value);
+  return value;
+}
 function jsParseSelectorGroup(selector) {
   JS_SELECTOR_PARSE_COUNT++;
   const s = toSelectorString(selector).trim();
   if (!s) throw new SelectorSyntaxError('selector must not be empty', selector);
-  return splitTopLevel(s, ',').map((part) => {
+  const hit = SELECTOR_GROUP_PARSE_MEMO.get(s);
+  if (hit !== undefined) return hit;
+  const groups = splitTopLevel(s, ',').map((part) => {
     const t = part.trim();
     if (!t) throw new SelectorSyntaxError('empty selector in list', selector);
     return jsParseComplexSelector(t, selector);
   });
+  return memoPutSelectorAst(SELECTOR_GROUP_PARSE_MEMO, s, deepFreezeSelectorAst(groups));
 }
 export function parseSelectorGroup(selector) {
   const kernelGroups = kernelParseSelectorGroup(selector);
@@ -516,6 +539,8 @@ export function parseSelectorGroup(selector) {
 function jsParseComplexSelector(text, selector) {
   JS_SELECTOR_PARSE_COUNT++;
   const s = String(text);
+  const hit = SELECTOR_COMPLEX_PARSE_MEMO.get(s);
+  if (hit !== undefined) return hit;
   const parts = [];
   let i = 0;
   let combinator = null;
@@ -548,7 +573,7 @@ function jsParseComplexSelector(text, selector) {
   }
   if (combinator !== null) throw new SelectorSyntaxError(`selector "${text}" ends with a combinator`, selector);
   if (parts.length === 0) throw new SelectorSyntaxError('empty selector', selector);
-  return parts;
+  return memoPutSelectorAst(SELECTOR_COMPLEX_PARSE_MEMO, s, deepFreezeSelectorAst(parts));
 }
 export function parseComplexSelector(text, selector) {
   const kernelGroups = kernelParseSelectorGroup(text, selector);
@@ -586,7 +611,9 @@ export function compileSelector(selector) {
     if (err instanceof SelectorSyntaxError && err.selector === undefined) err.selector = key;
     throw err;
   }
-  const compiled = { groups, idList: compileIdList(groups), source: key };
+  const idList = compileIdList(groups);
+  if (idList) Object.freeze(idList);
+  const compiled = Object.freeze({ groups, idList, source: key });
   if (COMPILED_SELECTOR_CACHE.size >= MAX_SELECTOR_CACHE) COMPILED_SELECTOR_CACHE.clear();
   COMPILED_SELECTOR_CACHE.set(key, compiled);
   return compiled;
@@ -1093,7 +1120,12 @@ function matchesComplexAt(el, parts, idx, scopeRoot) {
   return false;
 }
 export function matchesAnyGroup(el, groups, scopeRoot) {
-  return groups.some((parts) => matchesComplexAt(el, parts, parts.length - 1, scopeRoot));
+  for (let i = 0; i < groups.length; i++) {
+    const parts = groups[i];
+    if (parts === undefined) continue;
+    if (matchesComplexAt(el, parts, parts.length - 1, scopeRoot)) return true;
+  }
+  return false;
 }
 /**
  * 收集作用域内的元素（文档序）。`<template>` 内容是惰性的：其子节点位于
