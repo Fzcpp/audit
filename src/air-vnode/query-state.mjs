@@ -78,6 +78,35 @@ export function hasPseudo(el, name) {
   return !!(el && el._pseudo && typeof el._pseudo.has === 'function' && el._pseudo.has(name));
 }
 
+// Encode-local helpers for already-lowercase attribute names on non-SVG VElements
+// where `_attrKey(name) === name`; all other shapes delegate to readAttr/hasAttr.
+function hasAttrLowerFast(el, name) {
+  if (el._svgNamespace !== true && typeof el._attrKey === 'function') {
+    const attrs = el._attrs;
+    if (attrs && typeof attrs.has === 'function') {
+      if (ElementProtoHasAttribute === null) attrProtoOf(el);
+      if (el.hasAttribute === ElementProtoHasAttribute) return attrs.has(name);
+    }
+    return hasAttr(el, name);
+  }
+  return hasAttr(el, name);
+}
+
+function readAttrLowerFast(el, name) {
+  if (el._svgNamespace !== true && typeof el._attrKey === 'function') {
+    const attrs = el._attrs;
+    if (attrs && typeof attrs.get === 'function') {
+      if (ElementProtoGetAttribute === null) attrProtoOf(el);
+      if (el.getAttribute === ElementProtoGetAttribute) {
+        const v = attrs.get(name);
+        return v === undefined ? null : v;
+      }
+    }
+    return readAttr(el, name);
+  }
+  return readAttr(el, name);
+}
+
 const DISABLEABLE_TAGS = new Set(['button', 'input', 'select', 'textarea', 'optgroup', 'option', 'fieldset', 'object']);
 
 export function isDisableable(el) {
@@ -305,24 +334,30 @@ function hasStandardTextContentGetter(el) {
   return p === textContentHolderProto;
 }
 
+function scanCharsStrongDir(s) {
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    if (ch >= 0x0590 && ch <= 0x08ff) return 2;
+    if ((ch >= 0x41 && ch <= 0x5a) || (ch >= 0x61 && ch <= 0x7a)) return 1;
+  }
+  return 0;
+}
+
 function firstStrongDirFromChildren(kids) {
-  const stack = [];
-  for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-  while (stack.length) {
-    const c = stack.pop();
+  for (let i = 0; i < kids.length; i++) {
+    const c = kids[i];
     if (!c) continue;
     const t = c.nodeType;
     if (t === 3 || t === 4) {
       const d = c.data;
-      const s = d === null || d === undefined ? '' : (typeof d === 'string' ? d : String(d));
-      for (let i = 0; i < s.length; i++) {
-        const ch = s.charCodeAt(i);
-        if (ch >= 0x0590 && ch <= 0x08ff) return 2;
-        if ((ch >= 0x41 && ch <= 0x5a) || (ch >= 0x61 && ch <= 0x7a)) return 1;
-      }
+      const dir = d === null || d === undefined ? 0 : scanCharsStrongDir(typeof d === 'string' ? d : String(d));
+      if (dir !== 0) return dir;
     } else if (t === 1 || t === 11) {
       const ck = c.childNodes;
-      if (ck) for (let i = ck.length - 1; i >= 0; i--) stack.push(ck[i]);
+      if (ck && ck.length) {
+        const dir = firstStrongDirFromChildren(ck);
+        if (dir !== 0) return dir;
+      }
     }
   }
   return 0;
@@ -434,7 +469,7 @@ function memoFieldsetDisabled(el, memo) {
 function memoDisabled(el, memo) {
   if (hasPseudo(el, 'disabled')) return true;
   if (el.disabled === true) return true;
-  if (hasAttr(el, 'disabled')) return true;
+  if (hasAttrLowerFast(el, 'disabled')) return true;
   if (memoFieldsetDisabled(el, memo)) return true;
   if (el._tagLower === 'option') {
     let cur = el.parentNode;
@@ -446,21 +481,28 @@ function memoDisabled(el, memo) {
   return false;
 }
 
+function contentEditableStateFast(el) {
+  if (!hasAttrLowerFast(el, 'contenteditable')) return 'inherit';
+  const v = String(readAttrLowerFast(el, 'contenteditable') ?? '').toLowerCase();
+  if (v === '' || v === 'true') return 'true';
+  if (v === 'false') return 'false';
+  return 'inherit';
+}
+
 function memoCeState(el, memo) {
-  const hit = memo.ceState.get(el);
+  const cache = memo.ceState;
+  const hit = cache.get(el);
   if (hit !== undefined) return hit;
-  const chain = [];
   let cur = el;
   let st = 'inherit';
   while (cur && cur.nodeType === 1) {
-    const known = memo.ceState.get(cur);
+    const known = cache.get(cur);
     if (known !== undefined) { st = known; break; }
-    st = contentEditableState(cur);
-    chain.push(cur);
+    st = contentEditableStateFast(cur);
     if (st !== 'inherit') break;
     cur = cur.parentNode;
   }
-  for (let i = 0; i < chain.length; i++) memo.ceState.set(chain[i], st);
+  cache.set(el, st);
   return st;
 }
 
@@ -545,8 +587,9 @@ export function computeQueryFlagsB(el, memo = null) {
   if (DISABLEABLE_TAGS.has(tag)) flags |= VQ1_STATE_BITS.disableable;
   const disabled = memo ? memoDisabled(el, memo) : isDisabled(el);
   if (disabled) flags |= VQ1_STATE_BITS.effectiveDisabled;
-  if (el.checked === true || hasAttr(el, 'checked')) flags |= VQ1_STATE_BITS.checkedNatural;
-  if (hasAttr(el, 'required')) {
+  const has = memo ? hasAttrLowerFast : hasAttr;
+  if (el.checked === true || has(el, 'checked')) flags |= VQ1_STATE_BITS.checkedNatural;
+  if (has(el, 'required')) {
     const t = el._tagLower;
     if (t === 'textarea' || t === 'select') {
       flags |= VQ1_STATE_BITS.requiredNatural;
@@ -564,7 +607,7 @@ export function computeQueryFlagsB(el, memo = null) {
       const it = inputTypeRawForValidation(el);
       candidate = it !== 'hidden' && it !== 'submit' && it !== 'reset' && it !== 'button' && it !== 'image';
     }
-    if (candidate && !(hasPseudo(el, 'required') || hasAttr(el, 'required'))) {
+    if (candidate && !(hasPseudo(el, 'required') || has(el, 'required'))) {
       flags |= VQ1_STATE_BITS.optionalNatural;
     }
   }
@@ -572,10 +615,10 @@ export function computeQueryFlagsB(el, memo = null) {
     let writable = false;
     const t = el._tagLower;
     if (t === 'textarea') {
-      writable = !hasAttr(el, 'readonly') && !disabled;
+      writable = !has(el, 'readonly') && !disabled;
     } else if (t === 'input') {
       const it = inputTypeOf(el);
-      writable = !READ_WRITE_EXCLUDED_INPUT_TYPES.has(it) && !hasAttr(el, 'readonly') && !disabled;
+      writable = !READ_WRITE_EXCLUDED_INPUT_TYPES.has(it) && !has(el, 'readonly') && !disabled;
     } else if (memo ? memoContentEditableTrue(el, memo) : isContentEditableTrue(el)) {
       writable = true;
     }
@@ -622,9 +665,9 @@ export function computeQueryFlagsB(el, memo = null) {
   }
   {
     let linkNatural = false;
-    if (el.nodeType === 1 && hasAttr(el, 'href')) {
-      const ht = el._tagLower;
-      if (ht === 'a' || ht === 'area' || ht === 'link') linkNatural = true;
+    const ht = el._tagLower;
+    if (ht === 'a' || ht === 'area' || ht === 'link') {
+      if (has(el, 'href')) linkNatural = true;
     }
     if (linkNatural) {
       flags |= VQ1_STATE_BITS.linkNatural;

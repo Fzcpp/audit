@@ -249,12 +249,15 @@ export function encodeVq1Snapshot(root, options = {}) {
     let firstChild = VQ1_NO_INDEX;
     let lastChild = VQ1_NO_INDEX;
     let childCount = 0;
-    if (el.childNodes) {
-      const childInfo = childInfoOf(el);
-      childCount = childInfo.els.length;
-      if (childCount) {
-        firstChild = indexByNode.get(childInfo.els[0]);
-        lastChild = indexByNode.get(childInfo.els[childCount - 1]);
+    const ek = el.childNodes;
+    if (ek) {
+      for (let ci = 0; ci < ek.length; ci++) {
+        const c = ek[ci];
+        if (c && c.nodeType === 1) {
+          childCount++;
+          lastChild = indexByNode.get(c);
+          if (childCount === 1) firstChild = lastChild;
+        }
       }
     }
     const parentNode = el.parentNode;
