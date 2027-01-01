@@ -95,9 +95,12 @@
  *     slot — run/glyph text-fill/text-shadow, run-level stroke, glyph-level
  *     decoration/text-gradient, background-clip:text layer-list / legacy
  *     gradient sources, >22 text-gradient stops, gradient directions / length
- *     stops, ellipsis under an ancestor overflow clip (`STAGING_UNSUPPORTED_TEXT`)
- *     and silently dropped legacy paint channels whose row ref is 0
- *     (`STAGING_UNSUPPORTED_STYLE`).
+ *     stops, and silently dropped legacy paint channels whose row ref is 0
+ *     (`STAGING_UNSUPPORTED_STYLE`). Ellipsized nowrap text under an ancestor
+ *     overflow clip is staged with its right edge clamped to that clip
+ *     (mirrors the JS walker) and the synthetic U+2026 probe memoized per font
+ *     style; non-element DOM nodes (comment/doctype/fragment) carry no style
+ *     row and are walked without style pre-scan.
  *   - AD-baked percent-transform contract (M303 Gate B): a layout
  *     `resolvedTransform` (6-number resolved matrix published by layout step
  *     13b for `%`-bearing transforms) is staged through the kernel's existing
@@ -6022,6 +6025,9 @@ export function preparePlanInput(input, env = {}) {
   const resourceMapInput = input.resourceMap !== undefined && input.resourceMap !== null ? input.resourceMap : null;
   // nodeId -> { quadKind, resourceId, src, resource, natural, normalized, rect }
   const s2dNodeBindings = new Map();
+  // M1439 parity: the synthetic "……" U+2026 provider probe is memoized per
+  // font style per plan (same signature as the JS walker's ellipsisGlyphMemo).
+  const ellipsisProbeMemo = new Map();
   const stats = {
     nodes: 0,
     styleRows: 0,
@@ -6246,6 +6252,19 @@ export function preparePlanInput(input, env = {}) {
     const rawLayout = readLayout(node);
     const rect = normalizeRect(rawLayout);
     if (!isTextNodeNode(node)) {
+      // Non-element DOM nodes (comment 8, doctype 10, fragment 11, CDATA 4)
+      // carry no StyleRecord v2 row and emit no paint items; walk any
+      // children with the current ancestor context instead of failing closed.
+      // Only an explicit non-element nodeType takes this path: fixtures without
+      // a numeric nodeType keep the element contract.
+      if (typeof node.nodeType === 'number' && node.nodeType !== 1) {
+        const kids = childrenOf(node);
+        for (const child of kids) {
+          const childRec = walk(child, parentRec, ancestors, false);
+          if (childRec && parentRec) parentRec.children.push(childRec.index);
+        }
+        return null;
+      }
       const rawRow = readRow(node);
       if (rawRow === null || rawRow === undefined) failStyle(nodeId, 'missing-style-record-v2');
       const styleInfo = normalizeRow(rawRow, nodeId, node);
@@ -6337,7 +6356,39 @@ export function preparePlanInput(input, env = {}) {
       const inheritedTextGradient = clipTextGradient || (parentRec ? parentRec.inheritedTextGradient : null);
       const ownClips = (normalized.overflowX !== undefined && (normalized.overflowX >>> 0) !== 0)
         || (normalized.overflowY !== undefined && (normalized.overflowY >>> 0) !== 0);
+      // Ancestor overflow clip in layout space (mirrors the JS walker's
+      // `contentClipRect`: the padding box of an overflow-clipping element
+      // intersected with the parent clip). Ellipsized text clamps its right
+      // edge to this clip instead of failing closed.
       const hasClip = ownClips || (parentRec ? parentRec.hasClip === true : false);
+      const parentClip = parentRec ? parentRec.clipRect : null;
+      let clipRect = parentClip;
+      if (ownClips && rect) {
+        const bw = Array.isArray(normalized.borderWidths) ? normalized.borderWidths : [0, 0, 0, 0];
+        const top = finiteOr(bw[0], 0);
+        const right = finiteOr(bw[1], 0);
+        const bottom = finiteOr(bw[2], 0);
+        const left = finiteOr(bw[3], 0);
+        const own = {
+          x: rect.x + left,
+          y: rect.y + top,
+          w: Math.max(0, rect.w - left - right),
+          h: Math.max(0, rect.h - top - bottom),
+        };
+        // A degenerate own clip (zero width/height) adds no clamp beyond the
+        // parent clip; the kernel's own content clip still culls items.
+        if (own.w > 0 && own.h > 0) {
+          if (!parentClip) {
+            clipRect = own;
+          } else {
+            const x = Math.max(own.x, parentClip.x);
+            const y = Math.max(own.y, parentClip.y);
+            const rightEdge = Math.min(own.x + own.w, parentClip.x + parentClip.w);
+            const bottomEdge = Math.min(own.y + own.h, parentClip.y + parentClip.h);
+            clipRect = { x, y, w: Math.max(0, rightEdge - x), h: Math.max(0, bottomEdge - y) };
+          }
+        }
+      }
       // M296 S2i-0: f64 opacity accumulation + effective raw text-shadow layers
       // (mirrors the JS walker's ctx.opacity / inheritedTextShadow) so the
       // text-shadow table reattach can recompute layer alpha in f64 instead of
@@ -6367,6 +6418,7 @@ export function preparePlanInput(input, env = {}) {
         inheritedSelection,
         inheritedTextGradient,
         hasClip,
+        clipRect,
         accumulatedOpacity,
         inheritedTextShadow,
         s2dProviderLayers: providerLayers,
@@ -6511,8 +6563,8 @@ export function preparePlanInput(input, env = {}) {
       textPaintRef = styleRows.length;
     }
     // M268 S2c ellipsis layout contract: layout-flagged nowrap text node with
-    // a content-width edge (no ancestor overflow clip; clipped layouts fail
-    // closed because the edge is clipped to the ancestor clip rect in JS).
+    // a content-width edge. A layout whose edge is clipped to an ancestor
+    // overflow clip uses the clip's right edge (mirrors the JS walker).
     let ellipsisContext = null;
     if (rawLayout && typeof rawLayout === 'object' && !Array.isArray(rawLayout)
       && readProp(rawLayout, 'ellipsis').value === true && rect) {
@@ -6520,14 +6572,13 @@ export function preparePlanInput(input, env = {}) {
       const softWrap = whiteSpace === 'normal' || whiteSpace === 'pre-wrap' || whiteSpace === 'prewrap'
         || whiteSpace === 'pre-line' || whiteSpace === 'preline' || whiteSpace === 'break-spaces';
       if (!softWrap) {
-        if (parentRec && parentRec.hasClip === true) {
-          failText(nodeId, 'ellipsis-clip');
-        }
         const rawContentW = readProp(rawLayout, 'contentW').value;
         const rawContentX = readProp(rawLayout, 'contentX').value;
         const contentW = typeof rawContentW === 'number' && Number.isFinite(rawContentW) && rawContentW >= 0 ? rawContentW : null;
         const contentX = typeof rawContentX === 'number' && Number.isFinite(rawContentX) ? rawContentX : null;
-        const edge = contentW !== null ? (contentX !== null ? contentX : rect.x) + contentW : rect.x + rect.w;
+        let edge = contentW !== null ? (contentX !== null ? contentX : rect.x) + contentW : rect.x + rect.w;
+        const ancestorClip = parentRec ? parentRec.clipRect : null;
+        if (ancestorClip) edge = Math.min(edge, ancestorClip.x + ancestorClip.w);
         let ellipsisText = null;
         const rawEllipsisText = readProp(rawLayout, 'ellipsisText').value;
         if (typeof rawEllipsisText === 'string') ellipsisText = rawEllipsisText;
@@ -6539,10 +6590,31 @@ export function preparePlanInput(input, env = {}) {
         }
         let probeResolved = false;
         let probeMemo = null;
+        const fontSig = (() => {
+          const s = effectiveStyle;
+          let family = '';
+          if (Array.isArray(s.fontFamilyList) && s.fontFamilyList.length > 0) {
+            family = s.fontFamilyList.filter((name) => typeof name === 'string').join(',');
+          } else if (typeof s.fontFamilyCss === 'string' && s.fontFamilyCss !== '') {
+            family = s.fontFamilyCss;
+          } else if (typeof s.fontFamily === 'string') {
+            family = s.fontFamily;
+          }
+          const size = Number.isFinite(Number(s.fontSize)) ? Number(s.fontSize) : '';
+          const weight = Number.isFinite(Number(s.fontWeight)) ? Number(s.fontWeight) : '';
+          const fontStyle = typeof s.fontStyle === 'string' ? s.fontStyle : '';
+          const spacing = Number.isFinite(Number(s.letterSpacing)) ? Number(s.letterSpacing) : 0;
+          return `${family}|${size}|${weight}|${fontStyle}|${spacing}`;
+        })();
         const getProbe = () => {
           if (!probeResolved) {
             probeResolved = true;
-            probeMemo = probeEllipsisGlyphAdapter(textProvider, providerCtx, rect);
+            if (ellipsisProbeMemo.has(fontSig)) {
+              probeMemo = ellipsisProbeMemo.get(fontSig);
+            } else {
+              probeMemo = probeEllipsisGlyphAdapter(textProvider, providerCtx, rect);
+              ellipsisProbeMemo.set(fontSig, probeMemo);
+            }
           }
           return probeMemo;
         };
