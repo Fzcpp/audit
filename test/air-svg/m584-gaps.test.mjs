@@ -1,7 +1,7 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSvgRasterCache, createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
-import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
+import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
 import { createInlineCoreAdapter, getInlineCoreAdapterProvider, setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { parseSvg, makeDoc, deferred, fakeDecoder, svgCore } from './helpers.mjs';
 

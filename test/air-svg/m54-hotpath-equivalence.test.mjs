@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSvgRasterCache, createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
-import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
+import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { createInlineCoreAdapter, getInlineCoreAdapterProvider, setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { parseSvg, makeDoc, fakeDecoder, svgCore } from './helpers.mjs';
@@ -250,25 +250,32 @@ test('M54 raster cache evicts oldest settled entries first', async () => {
 test('M54 source invariants hold (no node: imports, dead helpers gone)', () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const srcDir = join(here, '../../src/air-svg');
-  const serialize = readFileSync(join(srcDir, 'serialize.mjs'), 'utf8');
+  // The production serializer path is svg-serialize.mjs -> svg-core-adapter.mjs
+  // (air_svg_serialize) with the shared query helpers in svg-query.mjs and the
+  // SVG1 input packer in svg1-packer.mjs. The retired JS oracle serialize.mjs
+  // is no longer read here.
+  const serialize = readFileSync(join(srcDir, 'svg-serialize.mjs'), 'utf8');
+  const adapter = readFileSync(join(srcDir, 'svg-core-adapter.mjs'), 'utf8');
+  const packer = readFileSync(join(srcDir, 'svg1-packer.mjs'), 'utf8');
   const query = readFileSync(join(srcDir, 'svg-query.mjs'), 'utf8');
-  const all = `${serialize}\n${query}`;
+  const all = `${serialize}\n${adapter}\n${packer}\n${query}`;
   // The round-2 dedupes are structural: removed helpers must not return,
   // and the hoisted lists must be defined exactly once at module scope
-  // (shared helpers live in svg-query.mjs; the oracle traversal in
-  // serialize.mjs).
+  // (shared helpers live in svg-query.mjs).
   assert.equal(/function declValue\(/.test(all), false);
   assert.equal(/const computedKeyword =/.test(all), false);
   assert.equal(/const computedOpacity =/.test(all), false);
   assert.equal((all.match(/const PRESENTATION_PLUS_EXTRA_PROPS =/g) || []).length, 1);
   assert.equal((all.match(/const INLINE_ATTR_FOLD_PROPS =/g) || []).length, 1);
   assert.equal(/from\s*['"]node:/.test(serialize), false);
+  assert.equal(/from\s*['"]node:/.test(adapter), false);
+  assert.equal(/from\s*['"]node:/.test(packer), false);
   assert.equal(/from\s*['"]node:/.test(query), false);
-  // M54-r2 P2 rework pin: serializeElement must build the final decl
-  // index exactly once (post-map). The dead pre-filter seed
-  // (`let finalDeclIndex = overrides.size > 0 ? buildDeclIndex(...) : ...`
-  // followed by an unconditional rebuild) made the overrides>0 case build
-  // twice while never being read; re-adding it must fail here.
-  assert.equal((serialize.match(/buildDeclIndex\(finalInlineDecls\)/g) || []).length, 1);
+  // Production serialization routes every call through the core serializer;
+  // no JS-side markup building may reappear in svg-serialize.mjs.
+  assert.equal((serialize.match(/adapter\.serializeSvg1\(words\)/g) || []).length, 1);
+  assert.equal(/<svg/.test(serialize.replace(/\/\*[\s\S]*?\*\//g, '')), false);
+  // M54-r2 P2 rework pin (no double decl-index build): no live serializer
+  // module may re-introduce the dead pre-filter seed.
   assert.equal(/let finalDeclIndex/.test(all), false);
 });
