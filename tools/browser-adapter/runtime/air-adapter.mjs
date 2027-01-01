@@ -14,12 +14,14 @@
  *     `config.legacyWasm`／`options.legacyWasm` 的任何非 false 取值 fail-closed
  *     （`ADAPTER_LEGACY_WASM_RETIRED`）；
  *   - 字体度量唯一真源是构建期烘焙的 FontAsset：scene.prebake.fontAsset 指向 `font.faf1`，
- *     启动时抓取字节并以 FontAsset 注入 boot（FAF1 v2 authority）；可选
+ *     启动时抓取字节并以 FontAsset 注入 boot（FAF1 v2 authority）；可选非默认 `weight`
+ *     （1..1000，缺省 400）在预烘焙 FontAsset / 回退条目上透传为描述符 `weight` 字段，供
+ *     按字重匹配 face 的运行时选择对应烘焙字重；可选
  *     `scene.prebake.fallbackFontAssets` 是有序缺失字形回退链（`font-fallback-<n>.faf1`），
  *     启动时逐项抓取并以 `bootOptions.fontAssets` 数组注入 boot：条目带预烘焙 family /
- *     monospace 绑定时以 `{ family?, monospace?, bytes }` 描述符注入（font-engine 家族匹配与
- *     generic monospace 解析），无绑定时保持原始 FAF1 字节流；任一预烘焙回退资产抓取失败
- *     即 fail-closed（`ADAPTER_FONT_ASSET_FETCH_FAILED`）；
+ *     monospace / 非默认 weight 绑定时以 `{ family?, monospace?, weight?, bytes }` 描述符注入
+ *     （font-engine 家族/字重匹配与 generic monospace 解析），无绑定时保持原始 FAF1 字节流；
+ *     任一预烘焙回退资产抓取失败即 fail-closed（`ADAPTER_FONT_ASSET_FETCH_FAILED`）；
  *     字形栅格走 browser host
  *     自带 canvas rasterizer，无需系统字体文件或 /fonts/manifest。缺少预烘焙 FontAsset 的
  *     产物启动即 fail-closed（`ADAPTER_FONT_ASSET_REQUIRED`），不再回退到 Canvas
@@ -121,11 +123,20 @@ export function resolveAdapterPrebakeBootOptions(config = {}, options = {}, page
     if (rulesUrl) result.prebake.rulesUrl = rulesUrl;
     if (keyframesUrl) result.prebake.keyframesUrl = keyframesUrl;
   }
+  const parsePrebakeWeight = (raw, label) => {
+    if (raw === undefined || raw === null) return 400;
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > 1000) {
+      throw adapterError('ADAPTER_INVALID_PREBAKE', `无效的预烘焙字体字重（${label} 必须是 1..1000 的整数）`);
+    }
+    return raw;
+  };
   if (pb.fontAsset && typeof pb.fontAsset === 'object' && !Array.isArray(pb.fontAsset)) {
     result.fontAssetUrl = resolveRel(pb.fontAsset.file, 'prebake.fontAsset.file');
     result.fontAssetFamily = typeof pb.fontAsset.family === 'string' && pb.fontAsset.family.trim() !== ''
       ? pb.fontAsset.family.trim()
       : null;
+    const fontWeight = parsePrebakeWeight(pb.fontAsset.weight, 'prebake.fontAsset.weight');
+    if (fontWeight !== 400) result.fontAssetWeight = fontWeight;
   }
   if (pb.fallbackFontAssets !== undefined && pb.fallbackFontAssets !== null) {
     if (!Array.isArray(pb.fallbackFontAssets)) {
@@ -140,12 +151,15 @@ export function resolveAdapterPrebakeBootOptions(config = {}, options = {}, page
       if (!url) {
         throw adapterError('ADAPTER_INVALID_PREBAKE', `无效的预烘焙回退字体路径（prebake.fallbackFontAssets[${i}].file 必须是非空字符串）`);
       }
+      const fallbackWeight = parsePrebakeWeight(entry.weight, `prebake.fallbackFontAssets[${i}].weight`);
       result.fallbackFontAssetUrls.push(url);
-      result.fallbackFontAssetBindings.push({
+      const binding = {
         url,
         family: typeof entry.family === 'string' && entry.family.trim() !== '' ? entry.family.trim() : null,
         monospace: entry.monospace === true,
-      });
+      };
+      if (fallbackWeight !== 400) binding.weight = fallbackWeight;
+      result.fallbackFontAssetBindings.push(binding);
     }
   }
   return result;
@@ -836,7 +850,15 @@ export async function bootAirAdapter(config = {}, options = {}) {
       audio: true,
     };
     if (prebakeBoot.prebake) bootOptions.prebake = prebakeBoot.prebake;
-    bootOptions.fontAsset = fontAssetBytes;
+    const primaryFontWeight = Number.isInteger(prebakeBoot.fontAssetWeight) && prebakeBoot.fontAssetWeight !== 400
+      ? prebakeBoot.fontAssetWeight
+      : 400;
+    if (primaryFontWeight !== 400) {
+      bootOptions.fontAsset = { bytes: fontAssetBytes, weight: primaryFontWeight };
+      if (prebakeBoot.fontAssetFamily) bootOptions.fontAsset.family = prebakeBoot.fontAssetFamily;
+    } else {
+      bootOptions.fontAsset = fontAssetBytes;
+    }
     if (fallbackFontAssets.length > 0) {
       bootOptions.fontAssets = fallbackFontAssets.map((bytes, index) => {
         const binding = fallbackFontAssetBindings[index] || null;
@@ -844,10 +866,12 @@ export async function bootAirAdapter(config = {}, options = {}) {
           ? binding.family
           : null;
         const monospace = Boolean(binding && binding.monospace === true);
-        if (!family && !monospace) return bytes;
+        const weight = binding && Number.isInteger(binding.weight) && binding.weight !== 400 ? binding.weight : 400;
+        if (!family && !monospace && weight === 400) return bytes;
         const descriptor = { bytes };
         if (family) descriptor.family = family;
         if (monospace) descriptor.monospace = true;
+        if (weight !== 400) descriptor.weight = weight;
         return descriptor;
       });
     }

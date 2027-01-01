@@ -500,6 +500,37 @@ export function resolveDefaultMonospaceFallback({
 }
 
 
+export const DEFAULT_FONT_WEIGHT = 400;
+
+export function normalizeFontWeight(value, label = 'fontWeight') {
+  if (value === undefined || value === null) return DEFAULT_FONT_WEIGHT;
+  let weight = value;
+  if (typeof weight === 'string') {
+    const trimmed = weight.trim();
+    if (!/^\d+$/.test(trimmed)) fail(`${label} 必须是 1..1000 的整数（收到 ${JSON.stringify(value)}）`);
+    weight = Number(trimmed);
+  }
+  if (typeof weight !== 'number' || !Number.isInteger(weight) || weight < 1 || weight > 1000) {
+    fail(`${label} 必须是 1..1000 的整数（收到 ${JSON.stringify(value)}）`);
+  }
+  return weight;
+}
+
+function normalizeFontFallbackWeights(value, count) {
+  if (value === undefined || value === null) return new Array(count).fill(DEFAULT_FONT_WEIGHT);
+  if (!Array.isArray(value)) fail('options.fontFallbackWeights 必须是整数数组（1..1000，与 fontFallbackPaths 按顺序配对）');
+  if (value.length > count) {
+    fail(`options.fontFallbackWeights 长度（${value.length}）不能超过回退字体数（${count}）`);
+  }
+  const out = new Array(count).fill(DEFAULT_FONT_WEIGHT);
+  for (let i = 0; i < value.length; i += 1) {
+    const raw = value[i];
+    if (raw === undefined || raw === null) continue;
+    out[i] = normalizeFontWeight(raw, `options.fontFallbackWeights[${i}]`);
+  }
+  return out;
+}
+
 function normalizeFontFallbackFamilies(value, count) {
   if (value === undefined || value === null) return new Array(count).fill(null);
   if (!Array.isArray(value)) fail('options.fontFallbackFamilies 必须是字符串数组（与 fontFallbackPaths 按顺序配对）');
@@ -652,7 +683,7 @@ export function deriveTtfFamilyName(fontPath) {
   }
 }
 
-function buildFontAssetScene({ file, bytes, decoded, codePoints, family, monospace = false }) {
+function buildFontAssetScene({ file, bytes, decoded, codePoints, family, monospace = false, weight = DEFAULT_FONT_WEIGHT }) {
   const scene = {
     file,
     format: PREBAKE_FONT_ASSET_FORMAT,
@@ -666,6 +697,8 @@ function buildFontAssetScene({ file, bytes, decoded, codePoints, family, monospa
     family,
   };
   if (monospace === true) scene.monospace = true;
+  const normalizedWeight = weight === undefined || weight === null ? DEFAULT_FONT_WEIGHT : normalizeFontWeight(weight, 'fontWeight');
+  if (normalizedWeight !== DEFAULT_FONT_WEIGHT) scene.weight = normalizedWeight;
   return scene;
 }
 
@@ -691,10 +724,12 @@ export function bakeGameFontAsset({
   siteDir,
   fontPath,
   fontAssetFamily = null,
+  fontWeight = DEFAULT_FONT_WEIGHT,
   kernScope = undefined,
   kernTopN = undefined,
   extraChars = undefined,
 }) {
+  const weight = normalizeFontWeight(fontWeight, 'fontWeight');
   const requestedCodePoints = extractFontRequestedCodePoints({ siteDir, extraChars });
   const entry = bakeFontCoveredSubset({ fontPath, requestedCodePoints, kernScope, kernTopN });
   const coveredIntervals = entry.decoded ? entry.decoded.coverageIntervals : [];
@@ -712,23 +747,28 @@ export function bakeGameFontAsset({
     decoded: entry.decoded,
     codePoints: requestedCodePoints,
     family: normalizeFontAssetFamily(fontAssetFamily),
+    weight,
   });
   return { bytes, scene, decoded: entry.decoded };
 }
 
-function bakeGameFontAssetStack({
+export function bakeGameFontAssetStack({
   siteDir,
   fontPath,
   fontFallbackPaths = [],
   fontFallbackFamilies = [],
+  fontWeight = DEFAULT_FONT_WEIGHT,
+  fontFallbackWeights = [],
   fontAssetFamily = null,
   kernScope = undefined,
   kernTopN = undefined,
   extraChars = undefined,
 }) {
+  const primaryWeight = normalizeFontWeight(fontWeight, 'fontWeight');
   const requestedCodePoints = extractFontRequestedCodePoints({ siteDir, extraChars });
   const fallbackCount = fontFallbackPaths.length;
   const fallbackFamilyList = normalizeFontFallbackFamilies(fontFallbackFamilies, fallbackCount);
+  const fallbackWeightList = normalizeFontFallbackWeights(fontFallbackWeights, fallbackCount);
   const primaryEntry = bakeFontCoveredSubset({ fontPath, requestedCodePoints, kernScope, kernTopN });
   if (primaryEntry.coveredCodePoints.length === 0 && fallbackCount > 0) {
     fail(`主字体 ${toPosix(path.basename(fontPath))} 未覆盖任何站点所需字形（FontAsset 烘焙 fail-closed）`);
@@ -761,6 +801,7 @@ function bakeGameFontAssetStack({
       decoded: primaryEntry.decoded,
       codePoints: primaryEntry.coveredCodePoints,
       family: normalizeFontAssetFamily(fontAssetFamily),
+      weight: primaryWeight,
     }),
     decoded: primaryEntry.decoded,
   };
@@ -777,6 +818,7 @@ function bakeGameFontAssetStack({
       codePoints: item.entry.coveredCodePoints,
       family,
       monospace,
+      weight: fallbackWeightList[idx],
     });
     return { bytes, file, scene, decoded: item.entry.decoded };
   });
@@ -793,6 +835,8 @@ function bakeGamePrebakeInternal({
   fontPath = null,
   fontFallbackPaths = [],
   fontFallbackFamilies = [],
+  fontWeight = DEFAULT_FONT_WEIGHT,
+  fontFallbackWeights = [],
   fontAssetFamily = null,
   fontAssetKernScope = undefined,
   fontAssetKernTopN = undefined,
@@ -837,6 +881,8 @@ function bakeGamePrebakeInternal({
       (p) => path.resolve(p),
     );
     let resolvedFallbackFamilies = normalizeFontFallbackFamilies(fontFallbackFamilies, resolvedFallbacks.length);
+    let resolvedFallbackWeights = normalizeFontFallbackWeights(fontFallbackWeights, resolvedFallbacks.length);
+    const primaryWeight = normalizeFontWeight(fontWeight, 'fontWeight');
     const monoFallback = resolveDefaultMonospaceFallback({
       siteDir,
       primaryFontPath: resolvedPrimaryFontPath,
@@ -847,12 +893,15 @@ function bakeGamePrebakeInternal({
     if (monoFallback) {
       resolvedFallbacks = [...resolvedFallbacks, path.resolve(monoFallback.path)];
       resolvedFallbackFamilies = [...resolvedFallbackFamilies, monoFallback.family];
+      resolvedFallbackWeights = [...resolvedFallbackWeights, DEFAULT_FONT_WEIGHT];
     }
     const stack = bakeGameFontAssetStack({
       siteDir,
       fontPath: resolvedPrimaryFontPath,
       fontFallbackPaths: resolvedFallbacks,
       fontFallbackFamilies: resolvedFallbackFamilies,
+      fontWeight: primaryWeight,
+      fontFallbackWeights: resolvedFallbackWeights,
       fontAssetFamily,
       kernScope: fontAssetKernScope,
       kernTopN: fontAssetKernTopN,
@@ -866,6 +915,9 @@ function bakeGamePrebakeInternal({
     }
   } else if (normalizeFontFallbackPaths(fontFallbackPaths).length > 0) {
     fail('options.fontFallbackPaths 需要同时提供主字体 fontPath/--font（回退字体栈不能脱离主字体单独烘焙）');
+  } else {
+    normalizeFontWeight(fontWeight, 'fontWeight');
+    normalizeFontFallbackWeights(fontFallbackWeights, 0);
   }
   return {
     rulesBytes,
@@ -1079,6 +1131,8 @@ export function buildGameAdapter({
   fontPath = null,
   fontFallbackPaths = [],
   fontFallbackFamilies = [],
+  fontWeight = DEFAULT_FONT_WEIGHT,
+  fontFallbackWeights = [],
   fontAssetFamily = null,
   fontAssetKernScope = undefined,
   fontAssetKernTopN = undefined,
@@ -1095,6 +1149,8 @@ export function buildGameAdapter({
     fontPath,
     fontFallbackPaths,
     fontFallbackFamilies,
+    fontWeight,
+    fontFallbackWeights,
     fontAssetFamily,
     fontAssetKernScope,
     fontAssetKernTopN,
@@ -1113,6 +1169,8 @@ function buildGameAdapterInternal({
   fontPath = null,
   fontFallbackPaths = [],
   fontFallbackFamilies = [],
+  fontWeight = DEFAULT_FONT_WEIGHT,
+  fontFallbackWeights = [],
   fontAssetFamily = null,
   fontAssetKernScope = undefined,
   fontAssetKernTopN = undefined,
@@ -1145,6 +1203,8 @@ function buildGameAdapterInternal({
     fontPath,
     fontFallbackPaths,
     fontFallbackFamilies,
+    fontWeight,
+    fontFallbackWeights,
     fontAssetFamily,
     fontAssetKernScope,
     fontAssetKernTopN,
@@ -1226,6 +1286,8 @@ export function parseArgs(argv = []) {
     font: null,
     fontFallbackPaths: [],
     fontFallbackFamilies: [],
+    fontWeight: DEFAULT_FONT_WEIGHT,
+    fontFallbackWeights: [],
     fontFamily: null,
     noMonoFallback: false,
     help: false,
@@ -1294,6 +1356,14 @@ export function parseArgs(argv = []) {
       }
       if (!paired) fail('命令行参数 --font-fallback-family 必须紧跟对应的 --font-fallback 之后');
       i = r.nextIdx;
+    } else if (flag === '--font-weight') {
+      const r = readValue(i, inlineVal, flag);
+      opts.fontWeight = normalizeFontWeight(String(r.value).trim(), '--font-weight');
+      i = r.nextIdx;
+    } else if (flag === '--font-fallback-weight') {
+      const r = readValue(i, inlineVal, flag);
+      opts.fontFallbackWeights.push(normalizeFontWeight(String(r.value).trim(), '--font-fallback-weight'));
+      i = r.nextIdx;
     } else if (flag === '--font-family') {
       const r = readValue(i, inlineVal, flag);
       opts.fontFamily = String(r.value).trim();
@@ -1307,6 +1377,9 @@ export function parseArgs(argv = []) {
       fail(`不支持的命令行参数：${flag}`);
     }
   }
+  if (opts.fontFallbackWeights.length > opts.fontFallbackPaths.length) {
+    fail(`--font-fallback-weight 数量（${opts.fontFallbackWeights.length}）不能超过 --font-fallback 数量（${opts.fontFallbackPaths.length}）`);
+  }
   return opts;
 }
 
@@ -1315,7 +1388,7 @@ export function main(argv = process.argv.slice(2)) {
   if (opts.help) {
     process.stdout.write([
       'Audit AIR1 浏览器适配版项目构建器',
-      '用法：node tools/browser-adapter/build-game-adapter.mjs --game <id> --games-root <dir> --out-root <dir> [--engine-root <dir>] [--entry <entry.html>] [--font <ttf>] [--font-fallback <ttf> ...] [--font-fallback-family <family> ...] [--font-family <family>] [--no-mono-fallback]',
+      '用法：node tools/browser-adapter/build-game-adapter.mjs --game <id> --games-root <dir> --out-root <dir> [--engine-root <dir>] [--entry <entry.html>] [--font <ttf>] [--font-weight <1..1000>] [--font-fallback <ttf> ...] [--font-fallback-family <family> ...] [--font-fallback-weight <1..1000> ...] [--font-family <family>] [--no-mono-fallback]',
       '批量：node tools/browser-adapter/build-game-adapter.mjs --games <id1,id2> --games-root <dir> --out-root <dir>',
       '统一持久核心 audit_core.wasm + .wasm.br 是唯一 wasm 资产（--legacy-wasm 已退役并 fail-closed）。',
       '单款成功输出一行 JSON：{"game":"<id>","ok":true,"out":"<路径>"}；批量时每款一行。',
@@ -1350,6 +1423,8 @@ export function main(argv = process.argv.slice(2)) {
       fontFallbackFamilies: opts.fontFallbackFamilies.some((family) => typeof family === 'string')
         ? opts.fontFallbackFamilies.slice()
         : undefined,
+      fontWeight: opts.fontWeight,
+      fontFallbackWeights: opts.fontFallbackWeights.length > 0 ? opts.fontFallbackWeights.slice() : undefined,
       fontAssetFamily: opts.fontFamily || deriveTtfFamilyName(opts.font) || undefined,
       noMonoFallback: opts.noMonoFallback === true,
     });
