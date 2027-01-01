@@ -1637,22 +1637,78 @@ const NORMALIZE_STYLE_V2_CONTENT_CACHE = new Map();
 
 // Callers replace top-level fields on the normalized style (clip geometry,
 // host extras, animation overrides), so a cached template is only ever handed
-// out as a fresh top-level shallow copy; the small numeric arrays are copied
-// per call and deeper containers are shared read-only.
-function cloneNormalizedV2Style(template) {
-  const copy = { ...template };
-  copy.bgColor = copy.bgColor.slice();
-  copy.color = copy.color.slice();
-  copy.borderColor = copy.borderColor.slice();
-  copy.borderWidths = copy.borderWidths.slice();
-  copy.radius = copy.radius.slice();
-  copy.paddingWidths = copy.paddingWidths.slice();
-  copy.textShadowRef = copy.textShadowRef.slice();
-  copy.filter = copy.filter.slice();
-  copy.backdropFilter = copy.backdropFilter.slice();
-  if (Array.isArray(copy.fontFamilyList)) copy.fontFamilyList = copy.fontFamilyList.slice();
-  if (Array.isArray(copy.fontVariantNumeric)) copy.fontVariantNumeric = copy.fontVariantNumeric.slice();
-  const meta = template[STYLE_V2_META];
+// out as a fresh top-level object with freshly copied small arrays; deeper
+// containers and the v2 meta object are shared read-only. The literal copy
+// keeps the exact template key order and property shape without the spread
+// enumerate path.
+function cloneNormalizedV2Style(t) {
+  const fontFamilyList = t.fontFamilyList;
+  const fontVariantNumeric = t.fontVariantNumeric;
+  const copy = {
+    bgColor: t.bgColor.slice(),
+    color: t.color.slice(),
+    borderColor: t.borderColor.slice(),
+    borderWidths: t.borderWidths.slice(),
+    borderWidth: t.borderWidth,
+    borderStyle: t.borderStyle,
+    radius: t.radius.slice(),
+    radiusRaw: t.radiusRaw,
+    opacity: t.opacity,
+    mixBlendMode: t.mixBlendMode,
+    isolation: t.isolation,
+    zIndex: t.zIndex,
+    display: t.display,
+    visibility: t.visibility,
+    visibilityExplicit: t.visibilityExplicit,
+    overflowX: t.overflowX,
+    overflowY: t.overflowY,
+    transform: t.transform,
+    transformRef: t.transformRef,
+    shadowRef: t.shadowRef,
+    textShadowRef: t.textShadowRef.slice(),
+    gradRef: t.gradRef,
+    backgroundLayers: t.backgroundLayers,
+    textGradient: t.textGradient,
+    bgImageResId: t.bgImageResId,
+    objectFit: t.objectFit,
+    objectPosition: t.objectPosition,
+    backdropBlur: t.backdropBlur,
+    flags: t.flags,
+    fontSize: t.fontSize,
+    letterSpacing: t.letterSpacing,
+    fontFamilyStrId: t.fontFamilyStrId,
+    lineHeight: t.lineHeight,
+    fontWeight: t.fontWeight,
+    fontStyle: t.fontStyle,
+    fontFamily: t.fontFamily,
+    fontFamilyList: Array.isArray(fontFamilyList) ? fontFamilyList.slice() : fontFamilyList,
+    fontFamilyCss: t.fontFamilyCss,
+    clipPath: t.clipPath,
+    resolvedClipPath: t.resolvedClipPath,
+    clipBox: t.clipBox,
+    filter: t.filter.slice(),
+    backdropFilter: t.backdropFilter.slice(),
+    fontVariantNumeric: Array.isArray(fontVariantNumeric) ? fontVariantNumeric.slice() : fontVariantNumeric,
+    animation: t.animation,
+    transition: t.transition,
+    backgroundClip: t.backgroundClip,
+    textFillColor: t.textFillColor,
+    textStroke: t.textStroke,
+    textOverflow: t.textOverflow,
+    textDecoration: t.textDecoration,
+    selectionStyle: t.selectionStyle,
+    transformOrigin: t.transformOrigin,
+    paddingWidths: t.paddingWidths.slice(),
+    whiteSpace: t.whiteSpace,
+    wordBreak: t.wordBreak,
+    overflowWrap: t.overflowWrap,
+    textAlign: t.textAlign,
+    textTransform: t.textTransform,
+  };
+  if (t.radiusPercent !== undefined) copy.radiusPercent = t.radiusPercent;
+  if (t.outlineStyle !== undefined) copy.outlineStyle = t.outlineStyle;
+  if (t.outlineWidthPresent !== undefined) copy.outlineWidthPresent = t.outlineWidthPresent;
+  const meta = t[STYLE_V2_META];
   if (meta) attachStyleV2Meta(copy, meta);
   return copy;
 }
@@ -1705,24 +1761,28 @@ function v2ContentCacheStore(hash, words, style) {
 
 const NORMALIZE_STYLE_V2_SIDEFORM_CACHE_MAX = 1024;
 // Bounded FIFO memo for rows whose normalization reads side tables. The key
-// combines the 128-word hash with an FNV-1a hash of every referenced row id,
-// row content, refBox and gradientRegistrySize; a hit is only accepted after
-// a full content compare against the stored snapshots (word snapshot, every
-// referenced side-row snapshot, resolved pool/interner values, refBox and
-// gradientRegistrySize). Entries hold copied snapshots; additionally, rows and
-// table rows that were already deeply frozen plain data graphs at store time
-// keep their object reference, so a lookup seeing the same frozen reference
-// may skip the snapshot deep compare for that row (frozen content cannot
-// change in place; anything else still goes through v2SideValueSnapshotEqual).
+// is a numeric 53-bit hash of the 128 words, the clip refBox string and
+// gradientRegistrySize (no per-lookup key string); a hit is only accepted
+// after a full content compare against the stored snapshots (word snapshot,
+// every referenced side-row snapshot, resolved pool/interner values, refBox
+// and gradientRegistrySize). Entries hold copied snapshots; additionally, rows
+// and table rows that were already deeply frozen plain data graphs at store
+// time keep their object reference, so a lookup seeing the same frozen
+// reference may skip the snapshot deep compare for that row (frozen content
+// cannot change in place; anything else still goes through
+// v2SideValueSnapshotEqual).
 const NORMALIZE_STYLE_V2_SIDEFORM_CACHE = new Map();
 const V2_SIDE_SNAPSHOT_UNSUPPORTED = Symbol('v2SideSnapshotUnsupported');
 
 // Positive-only memo for deeply frozen plain data graphs: a frozen plain-only
 // object/array tree has immutable content, so the same object reference later
-// proves content equality without a snapshot deep compare.
+// proves content equality without a snapshot deep compare. Descendants of a
+// non-cyclic traversal are memoized too; a traversal that closed over a trail
+// back-edge only records its root (where isDeeplyFrozenDataGraph re-verified
+// the whole reachable graph) so partial-cycle nodes never poison the memo.
 const DEEP_FROZEN_DATA_GRAPH = new WeakSet();
 
-function isDeeplyFrozenDataGraphOnce(value, trail) {
+function isDeeplyFrozenDataGraphOnce(value, trail, state) {
   if (value === null || typeof value !== 'object') return typeof value !== 'function';
   if (DEEP_FROZEN_DATA_GRAPH.has(value)) return true;
   if (!Object.isFrozen(value)) return false;
@@ -1731,7 +1791,10 @@ function isDeeplyFrozenDataGraphOnce(value, trail) {
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) return false;
   }
-  if (trail.has(value)) return true;
+  if (trail.has(value)) {
+    state.cyclic = true;
+    return true;
+  }
   trail.add(value);
   try {
     const keys = Reflect.ownKeys(value);
@@ -1739,8 +1802,9 @@ function isDeeplyFrozenDataGraphOnce(value, trail) {
       const desc = Object.getOwnPropertyDescriptor(value, keys[i]);
       if (desc === undefined || !('value' in desc)) return false;
       if (desc.get !== undefined || desc.set !== undefined) return false;
-      if (!isDeeplyFrozenDataGraphOnce(desc.value, trail)) return false;
+      if (!isDeeplyFrozenDataGraphOnce(desc.value, trail, state)) return false;
     }
+    if (!state.cyclic) DEEP_FROZEN_DATA_GRAPH.add(value);
     return true;
   } finally {
     trail.delete(value);
@@ -1750,7 +1814,7 @@ function isDeeplyFrozenDataGraphOnce(value, trail) {
 function isDeeplyFrozenDataGraph(value) {
   if (value === null || typeof value !== 'object') return false;
   if (DEEP_FROZEN_DATA_GRAPH.has(value)) return true;
-  if (!isDeeplyFrozenDataGraphOnce(value, new Set())) return false;
+  if (!isDeeplyFrozenDataGraphOnce(value, new Set(), { cyclic: false })) return false;
   DEEP_FROZEN_DATA_GRAPH.add(value);
   return true;
 }
@@ -1814,7 +1878,17 @@ function v2SideValueSnapshotEqual(value, snapshot, depth) {
     const items = snapshot.items;
     if (value.length !== items.length) return false;
     for (let i = 0; i < items.length; i += 1) {
-      if (!v2SideValueSnapshotEqual(value[i], items[i], depth + 1)) return false;
+      const item = items[i];
+      const current = value[i];
+      if (item === null || typeof item !== 'object') {
+        if (current === item) {
+          if (current === 0 && 1 / current !== 1 / item) return false;
+        } else if (!(current !== current && item !== item)) {
+          return false;
+        }
+      } else if (!v2SideValueSnapshotEqual(current, item, depth + 1)) {
+        return false;
+      }
     }
     return true;
   }
@@ -1830,7 +1904,17 @@ function v2SideValueSnapshotEqual(value, snapshot, depth) {
       if (i >= length || key !== keys[i] || !Object.prototype.hasOwnProperty.call(value, key)) {
         return v2SideValueSnapshotObjectEqualSlow(value, snapshot, depth);
       }
-      if (!v2SideValueSnapshotEqual(value[key], values[i], depth + 1)) return false;
+      const item = values[i];
+      const current = value[key];
+      if (item === null || typeof item !== 'object') {
+        if (current === item) {
+          if (current === 0 && 1 / current !== 1 / item) return false;
+        } else if (!(current !== current && item !== item)) {
+          return false;
+        }
+      } else if (!v2SideValueSnapshotEqual(current, item, depth + 1)) {
+        return false;
+      }
       i += 1;
     }
     return i === length;
@@ -1841,7 +1925,13 @@ function v2SideValueSnapshotEqual(value, snapshot, depth) {
     const items = snapshot.items;
     if (ctor !== snapshot.ctor || value.length !== items.length) return false;
     for (let i = 0; i < items.length; i += 1) {
-      if (!Object.is(value[i], items[i])) return false;
+      const current = value[i];
+      const item = items[i];
+      if (current === item) {
+        if (current === 0 && 1 / current !== 1 / item) return false;
+      } else if (!(current !== current && item !== item)) {
+        return false;
+      }
     }
     return true;
   }
@@ -1864,13 +1954,32 @@ function v2SideValueSnapshotObjectEqualSlow(value, snapshot, depth) {
   return true;
 }
 
+// Numeric side-form key: two 32-bit FNV-1a lanes over the 128 words plus
+// gradientRegistrySize and the clip refBox string, folded into one exact
+// 53-bit safe integer (31 + 22 bits), so the hot lookup allocates no key
+// string. Collisions are resolved by the full content compare in
+// v2SideFormCacheLookup (word snapshot, every row/dep snapshot, refBox).
 function v2SideFormCacheKey(words, refBox, gradLen) {
-  const wordsHash = v2WordsHash(words);
-  let key = wordsHash + ':' + gradLen + ':';
-  for (let i = 0; i < SIDE_TABLE_KIND.length; i += 1) {
-    key += (words[SIDE_TABLE_REF_WORD[SIDE_TABLE_KIND[i]]] >>> 0) + ',';
+  let h1 = 0x811c9dc5;
+  let h2 = 0x1b873593;
+  for (let i = 0; i < STYLE_RECORD_V2_STRIDE_WORDS; i += 1) {
+    const word = words[i] >>> 0;
+    h1 = Math.imul(h1 ^ word, 0x01000193);
+    h2 = Math.imul(h2 ^ word, 0x85ebca6b);
   }
-  return refBox === undefined ? key + 'u' : key + 'r' + refBox;
+  const grad = (gradLen | 0) >>> 0;
+  h1 = Math.imul(h1 ^ (grad + 0x9e3779b9), 0x01000193);
+  h2 = Math.imul(h2 ^ (grad + 0x7f4a7c15), 0x85ebca6b);
+  if (refBox !== undefined) {
+    for (let i = 0; i < refBox.length; i += 1) {
+      const code = refBox.charCodeAt(i);
+      h1 = Math.imul(h1 ^ code, 0x01000193);
+      h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b);
+    }
+  } else {
+    h2 = Math.imul(h2 ^ 0xdeadbeef, 0x85ebca6b);
+  }
+  return (h1 >>> 1) * 4194304 + ((h2 >>> 10) & 0x3fffff);
 }
 
 function v2SideFormCacheLookup(key, words, tables, refBox, gradLen) {
@@ -1891,7 +2000,7 @@ function v2SideFormCacheLookup(key, words, tables, refBox, gradLen) {
     if (snapshot === null) return undefined;
     const currentRow = tables[kind][id - 1];
     const rowRef = entry.rowRefs[i];
-    if (!(rowRef !== null && rowRef === currentRow && isDeeplyFrozenDataGraph(currentRow))
+    if (!(rowRef !== null && rowRef === currentRow && DEEP_FROZEN_DATA_GRAPH.has(currentRow))
       && !v2SideValueSnapshotEqual(currentRow, snapshot, 0)) return undefined;
   }
   for (let i = 0; i < entry.deps.length; i += 1) {
@@ -1901,7 +2010,7 @@ function v2SideFormCacheLookup(key, words, tables, refBox, gradLen) {
     } else if (dep.type === 'tableRow') {
       const table = tables ? tables[dep.bucket] : null;
       const current = Array.isArray(table) ? table[dep.index] : undefined;
-      if (!(dep.ref !== undefined && dep.ref === current && isDeeplyFrozenDataGraph(current))
+      if (!(dep.ref !== undefined && dep.ref === current && DEEP_FROZEN_DATA_GRAPH.has(current))
         && !v2SideValueSnapshotEqual(current, dep.snapshot, 0)) return undefined;
     }
   }
@@ -1973,8 +2082,8 @@ function v2SideFormCacheStore(key, words, rows, tables, refBox, gradLen, deps, s
  * Rows that read no side-table content (rev0/rev1, all side ref words zero,
  * no clip refBox tag) are memoized in a bounded 1024-entry FIFO cache keyed by
  * the 128-word content; rows with side-table refs are memoized in a separate
- * bounded 1024-entry FIFO cache keyed by the word hash plus an FNV-1a hash of
- * every referenced row/input. A side-ref cache hit is only accepted after a
+ * bounded 1024-entry FIFO cache keyed by the word hash plus a 53-bit numeric
+ * hash of every referenced row/input. A side-ref cache hit is only accepted after a
  * full content compare: word snapshot, every referenced side-row snapshot
  * (deep), resolved interner/pool values, refBox and gradientRegistrySize, so
  * an in-place row, pool or table edit can never serve a stale style.
