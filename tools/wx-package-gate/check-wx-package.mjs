@@ -3,6 +3,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  AUDIT_CORE_FINAL_FORM_ABI_VERSION,
+  AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK,
+  AUDIT_WASM_FINAL_FORM,
   formatPackageGateReport,
   resolveCliExitCode,
   runPackageGate,
@@ -77,6 +80,12 @@ export function parseCheckWxPackageArgs(argv) {
 }
 
 export function usageText() {
+  const corePin = AUDIT_WASM_FINAL_FORM.core;
+  const requiredCount = corePin.requiredNames.length;
+  const allowedCount = corePin.allowedExports.length;
+  const memoryRequired = corePin.requiredNames.filter((name) => name === 'memory').length;
+  const functionCount = requiredCount - memoryRequired;
+  const capMask = `0x${AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK.toString(16)}`;
   return [
     'Usage:',
     '  node tools/wx-package-gate/check-wx-package.mjs --dir <目录> [--manifest <game.json路径>] [--json <输出json路径>] [--require-audit-wasm]',
@@ -101,9 +110,9 @@ export function usageText() {
     '  audit-wasm/audit_core.wasm must exist at the canonical path, exceed',
     '  50,000 B and match manifest byte sizes when declared; when readable',
     '  bytes are available (dir/ZIP) it must pass final-form validation against',
-    '  the pinned audit-core ABI v3 surface (176 required exports, 178 allowed:',
-    '  175 functions + memory required, content-info trio required; 2 linker',
-    '  globals allowed; import-free) and declared sizes',
+    `  the pinned audit-core ABI v${AUDIT_CORE_FINAL_FORM_ABI_VERSION} surface (${requiredCount} required exports, ${allowedCount} allowed:`,
+    `  ${functionCount} functions + memory required, 0 linker globals allowed; caps`,
+    `  known+required ${capMask}; import-free) and declared sizes`,
     '  must equal readable lengths (M92-R2). Any audit-wasm/audit_core.wasm.br',
     '  twin, when present, must brotli-decompress (budget bounded, floor on',
     '  decompressed bytes) to the same pinned module and agree byte-for-byte',
