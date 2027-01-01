@@ -17,8 +17,10 @@
  *     parser is injected;
  *   - keyless kernel-only boot (M346 retired `styleKernelMode`/`renderPlanMode`:
  *     non-null legacy keys now fail closed with AIR_WEB_BOOT_INVALID_OPTIONS):
- *     the real-assembly kernel-only boot on the committed dist core
- *     parses/queries through the kernel, renders the fixture, and resolves the
+ *     the real-assembly kernel-only boot on the committed dist core parses/
+ *     queries lazily through the kernel (boot init runs no eager selector
+ *     parse; the first real document selector query parses and queries via
+ *     the Rust selector kernel), renders the fixture, and resolves the
  *     StyleRecord v2 paint words for the fixture stylesheet.
  *
  * The committed dist core advertises the live ABI 5 capability mask
@@ -358,7 +360,13 @@ test('M477 real-assembly kernel-only boot: kernel selector parse/query, renderin
     assert.ok(runtimeHandle.styleKernelFacade, 'kernel style facade exposed');
     assert.ok(runtimeHandle.runtime.renderPlanCore, 'kernel render-plan core adapter bound');
     assert.equal(runtimeHandle.runtime.renderPlanCore.mode, 'core', 'render-plan adapter is the kernel core adapter');
-    assert.ok(counts.parses > 0, 'kernel selector parse ran on the keyless kernel-only boot');
+    // Lazy kernel selector parsing (94ecc520 retired the JS selector parser):
+    // boot/assembly init parses no selectors eagerly; the kernel resolver view
+    // has no JS `setSelectorParser` injection path and parsing happens on the
+    // first real selector query below.
+    assert.equal(typeof runtimeHandle.styleResolver.setSelectorParser, 'undefined', 'kernel resolver view has no JS parser injection');
+    assert.equal(counts.parses, 0, 'boot init runs no eager selector parse');
+    assert.equal(counts.queries, 0, 'boot init runs no selector query');
 
     const frame = runtimeHandle.renderFrame(16);
     assert.equal(frame && frame.rendered, true, 'kernel-only assembly renders the fixture');
@@ -368,9 +376,14 @@ test('M477 real-assembly kernel-only boot: kernel selector parse/query, renderin
     assert.equal(stats.kernelPlanBuilds, 1, 'frame built through the kernel render-plan adapter');
     assert.equal(stats.kernelFallbacks, 0, 'no JS render-plan fallback');
     assert.equal(stats.renderPlan.mode, 'kernel', 'render-plan telemetry reports kernel mode');
+    assert.equal(counts.parses, 0, 'rendering precompiled rules runs no selector parse');
+    assert.equal(counts.queries, 0, 'rendering runs no selector query');
     assert.equal(boot.doc.querySelectorAll('.box').length, 1);
-    assert.ok(counts.parses > 0, 'installed rules were parsed through the kernel selector-parse export');
-    assert.ok(counts.queries > 0, 'document querySelectorAll used the selector-query kernel');
+    assert.equal(counts.parses, 1, 'first selector query lazily parsed the selector through the kernel selector-parse export');
+    assert.equal(counts.queries, 1, 'document querySelectorAll used the selector-query kernel');
+    const queryBefore = counts.queries;
+    assert.ok(boot.doc.querySelector('.box'), 'document querySelector finds the styled box through the kernel');
+    assert.ok(counts.queries > queryBefore, 'document querySelector used the selector-query kernel');
 
     // Kernel-mode resolver view: no JS selector parser injection path exists
     // on the kernel resolver (selector parsing is kernel-owned), and the

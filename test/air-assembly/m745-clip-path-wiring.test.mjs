@@ -576,17 +576,34 @@ test('M745 pseudo repeating-gradient strip + backdrop-filter composites after th
     const plans = capturePlans(handle);
     const result = handle.renderFrame(10);
     assert.equal(result.rendered, true, result.error || 'frame failed');
-    const plan = plans[0];
-    const strip = plan.items.filter((entry) => entry.pseudo === '::after' && entry.kind === RENDER_KIND.LINEAR_GRAD);
-    assert.ok(strip.length >= 1, 'repeating pseudo strip tiles paint');
+    // SEGLOCAL: the backdrop run opens the plan, so segment 0 is backdrop-only
+    // and the draw items (panel box, ::after base box, repeating strip tiles)
+    // ride the trailing segment. Merge the segment draw views in draw order.
+    const items = plans.flatMap((segment) => segment.items);
+    const strip = items.filter((entry) => entry.pseudo === '::after' && entry.kind === RENDER_KIND.LINEAR_GRAD);
+    // CSS repeating-linear-gradient(90deg, transparent 0 26px, white 26px 44px,
+    // transparent 44px 70px) repeats with a 70px horizontal period; the 120px
+    // pseudo box paints a full 70px tile then a 50px clipped tail tile.
+    assert.equal(strip.length, 2, 'repeating pseudo strip paints one tile per 70px period across the 120px box');
+    assert.deepEqual(
+      strip.map((entry) => entry.rect),
+      [[0, 0, 70, 12], [70, 0, 50, 12]],
+      'strip tiles cover the pseudo box in draw order (second tile clipped at 120px)',
+    );
+    assert.deepEqual(
+      strip.map((entry) => [entry.gradientRepeat, entry.tileIndex, entry.tileCount]),
+      [['tiles', 0, 2], ['tiles', 1, 2]],
+      'strip tiles carry their repeating-gradient tile ordinals',
+    );
+    assert.ok(strip.every((entry) => entry.pseudo === '::after'), 'strip tiles belong to the ::after pseudo');
     assert.ok(strip.every((entry) => Math.abs(entry.opacity - 0.9) < 1e-6), 'pseudo opacity applies to gradient items');
     assert.equal(compositeCalls.length, 1);
     assert.equal(compositeCalls[0].result.applied, true, 'backdrop blur applied after draw');
     assert.ok(compositeCalls[0].ctx.plan.backdropBlurs.length >= 1);
     assert.equal(
-      plan.items.some((entry) => entry.kind === RENDER_KIND.BACKDROP_BLUR),
-      false,
-      'renderer draw view excludes BACKDROP_BLUR items',
+      plans.every((segment) => segment.items.every((entry) => entry.kind !== RENDER_KIND.BACKDROP_BLUR)),
+      true,
+      'renderer draw views exclude BACKDROP_BLUR items',
     );
   } finally {
     closeHandle(handle);
