@@ -3797,24 +3797,179 @@ export function createAirRuntime(deps) {
     };
   }
 
+  function contentWidthOfBox(el, box) {
+    if (!box) return 0;
+    if (box.contentW !== null && box.contentW > 0) return box.contentW;
+    if (!(box.w > 0)) return 0;
+    let insets = { left: 0, right: 0 };
+    try {
+      insets = horizontalInsetsOf(styleOfSafe(el), el);
+    } catch (_styleError) {
+      insets = { left: 0, right: 0 };
+    }
+    const content = box.w - insets.left - insets.right;
+    return content > 0 ? content : 0;
+  }
+
   // Containing block content width: M515 parent layout content box (`contentW`), else the parent border box
   // minus parent padding/border from `styleOf(parent)`. Returns 0 when no containing-block box is available.
   function containingContentWidth(node) {
     let parent = node && typeof node === 'object' ? node.parentNode : null;
     while (parent && typeof parent === 'object' && looksLikeTextNode(parent)) parent = parent.parentNode;
     if (!parent || typeof parent !== 'object') return 0;
-    const box = readLayoutBoxOf(parent);
-    if (!box) return 0;
-    if (box.contentW !== null && box.contentW > 0) return box.contentW;
-    if (!(box.w > 0)) return 0;
-    let insets = { left: 0, right: 0 };
+    return contentWidthOfBox(parent, readLayoutBoxOf(parent));
+  }
+
+  function styleOfSafe(node) {
     try {
-      insets = horizontalInsetsOf(styleOf(parent), parent);
+      return styleOf(node);
     } catch (_styleError) {
-      insets = { left: 0, right: 0 };
+      return null;
     }
-    const content = box.w - insets.left - insets.right;
-    return content > 0 ? content : 0;
+  }
+
+  // M720: explicit CSS width/max-width constraint on a style record. StyleRecord
+  // v2 rows expose the unit words (autoNone/autoKeyword = auto, unset = none);
+  // plain host style objects keep their own keyword/number fields. v1-shaped
+  // carriers stay fail-safe constrained (legacy wrapping unchanged).
+  function widthConstraintFromStyle(raw) {
+    if (raw === null || raw === undefined || typeof raw !== 'object') return null;
+    if (isStyleRecordV2Row(raw)) {
+      const widthUnit = raw[STYLE_V2_WORD.WIDTH_UNIT] >>> 0;
+      const maxWidthUnit = raw[STYLE_V2_WORD.MAX_WIDTH_UNIT] >>> 0;
+      const widthAuto = widthUnit === STYLE_V2_UNIT.autoNone || widthUnit === STYLE_V2_UNIT.autoKeyword;
+      const maxWidthNone = maxWidthUnit === STYLE_V2_UNIT.autoNone;
+      return !(widthAuto && maxWidthNone);
+    }
+    if (isV1StyleRecordShaped(raw)) return true;
+    for (const key of ['width', 'maxWidth', 'max-width']) {
+      if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
+      const value = raw[key];
+      if (value === undefined || value === null) continue;
+      if (typeof value === 'string') {
+        const token = value.trim().toLowerCase();
+        if (token === '' || token === 'auto' || token === 'none') continue;
+        return true;
+      }
+      if (typeof value === 'number') {
+        if (Number.isFinite(value) && value > 0) return true;
+        continue;
+      }
+      if (value && typeof value === 'object') {
+        const unit = typeof value.unit === 'string' ? value.unit.trim().toLowerCase() : '';
+        const amount = Number(value.value);
+        if (unit !== 'auto' && unit !== 'none' && Number.isFinite(amount) && amount > 0) return true;
+      }
+    }
+    return false;
+  }
+
+  function styleDisplayCode(raw) {
+    if (!raw || typeof raw !== 'object') return { kind: 'unknown' };
+    if (isStyleRecordV2Row(raw)) {
+      return {
+        kind: 'v2',
+        display: raw[STYLE_V2_WORD.DISPLAY] >>> 0,
+        position: raw[STYLE_V2_WORD.POSITION] >>> 0,
+      };
+    }
+    if (isV1StyleRecordShaped(raw)) return { kind: 'unknown' };
+    return { kind: 'plain', display: raw.display, position: raw.position };
+  }
+
+  function v2CodeIn(value, codes) {
+    if (typeof value !== 'number' || value === 0) return false;
+    return codes.some((code) => typeof code === 'number' && code !== 0 && value === code);
+  }
+
+  function displayIsFlexOrGrid(state) {
+    if (!state) return false;
+    if (state.kind === 'v2') {
+      const d = STYLE_V2_ENUM.display;
+      return v2CodeIn(state.display, [d.flex, d['inline-flex'], d.grid, d['inline-grid']]);
+    }
+    if (state.kind === 'plain') {
+      if (typeof state.display === 'string') {
+        const kw = state.display.trim().toLowerCase();
+        return kw === 'flex' || kw === 'inline-flex' || kw === 'grid' || kw === 'inline-grid';
+      }
+      if (typeof state.display === 'number' && Number.isFinite(state.display)) {
+        return [DISPLAY.FLEX, DISPLAY.INLINE_FLEX, DISPLAY.GRID, DISPLAY.INLINE_GRID]
+          .some((code) => typeof code === 'number' && state.display === code);
+      }
+    }
+    return false;
+  }
+
+  function elementShrinksToFit(el, raw) {
+    if (!el || typeof el !== 'object') return false;
+    const state = styleDisplayCode(raw);
+    if (state.kind === 'v2') {
+      const d = STYLE_V2_ENUM.display;
+      if (v2CodeIn(state.display, [d.inline, d['inline-block'], d['inline-flex'], d['inline-table'], d['inline-grid'], d.table, d['table-cell']])) return true;
+      const p = STYLE_V2_ENUM.position;
+      if (v2CodeIn(state.position, [p.absolute, p.fixed, p.sticky])) return true;
+    } else if (state.kind === 'plain') {
+      if (typeof state.display === 'string'
+        && ['inline', 'inline-block', 'inline-flex', 'inline-table', 'inline-grid', 'table', 'table-cell'].includes(state.display.trim().toLowerCase())) return true;
+      if (typeof state.position === 'string'
+        && ['absolute', 'fixed', 'sticky'].includes(state.position.trim().toLowerCase())) return true;
+    }
+    let parentEl = el.parentNode;
+    while (parentEl && typeof parentEl === 'object' && looksLikeTextNode(parentEl)) parentEl = parentEl.parentNode;
+    if (parentEl && typeof parentEl === 'object' && displayIsFlexOrGrid(styleDisplayCode(styleOfSafe(parentEl)))) return true;
+    return false;
+  }
+
+  function nearestElementAncestor(node) {
+    let el = node && typeof node === 'object' ? node.parentNode : null;
+    while (el && typeof el === 'object' && looksLikeTextNode(el)) el = el.parentNode;
+    return el && typeof el === 'object' ? el : null;
+  }
+
+  // M720: classifies the text node's wrapping box. Text directly inside a
+  // flex/grid container is an anonymous flex/grid item (auto width; the
+  // container's own width is its available width, never an explicit item
+  // constraint). Other text inherits its owner element's explicit width or
+  // max-width.
+  function textWrapState(node, ctx) {
+    const owner = nearestElementAncestor(node);
+    const ownerRaw = owner ? styleOfSafe(owner) : null;
+    const anonymousFlexItem = displayIsFlexOrGrid(styleDisplayCode(ownerRaw));
+    let constrained = false;
+    if (!anonymousFlexItem) {
+      const fromOwner = widthConstraintFromStyle(ownerRaw);
+      const ctxRaw = ctx && ctx.rawStyle && ctx.rawStyle !== ownerRaw ? ctx.rawStyle : null;
+      const fromCtx = widthConstraintFromStyle(ctxRaw);
+      const resolved = fromOwner !== null ? fromOwner : fromCtx;
+      constrained = resolved === true;
+    }
+    const shrinksToFit = anonymousFlexItem || elementShrinksToFit(owner, ownerRaw);
+    return { owner, anonymousFlexItem, constrained, shrinksToFit };
+  }
+
+  // M720: width truly available to an auto-width (shrink-to-fit) text box. A
+  // shrink-to-fit owner hugs its measured text width, so its content width
+  // equals the intrinsic measurement; paint-time layout must not reuse that
+  // circular width as the wrap limit. Walk containing blocks upward to the
+  // first content box meaningfully wider than the text box; an explicit
+  // width/max-width containing block caps the walk (returns 0 when it is not
+  // wider, keeping the settled narrow width).
+  function availableContentWidth(node, referenceWidth, state) {
+    if (!(referenceWidth > 0)) return 0;
+    if (!state || !(state.anonymousFlexItem || state.shrinksToFit)) return 0;
+    let el = node && typeof node === 'object' ? node.parentNode : null;
+    while (el && typeof el === 'object') {
+      if (looksLikeTextNode(el)) { el = el.parentNode; continue; }
+      const raw = styleOfSafe(el);
+      const constrainedEl = widthConstraintFromStyle(raw) === true;
+      const box = readLayoutBoxOf(el);
+      const contentW = box ? contentWidthOfBox(el, box) : 0;
+      if (contentW > referenceWidth + 0.5) return contentW;
+      if (constrainedEl) return 0;
+      el = el.parentNode;
+    }
+    return 0;
   }
 
   // M994: true when `node`'s nearest element ancestor is a flex container (the
@@ -4280,11 +4435,30 @@ export function createAirRuntime(deps) {
         }
       }
     }
-    const layoutWidth = (nodeWidth > 0 && hasFlexParent(node)) ? nodeWidth
-      : (ownBoxWidth > 0 ? ownBoxWidth
-        : (containerWidth > 0 ? containerWidth : nodeWidth));
+    // M720: an auto-width shrink-to-fit box hugs its own measured text width;
+    // reusing that circular width as the paint wrap limit wraps single-line
+    // titles/badges into narrow columns when the paint metrics run a hair wider
+    // than the settled measurement. Explicit CSS width/max-width boxes keep
+    // their settled wrap width; auto boxes wrap at the wider containing block.
+    const wrapState = textWrapState(node, ctx);
+    let layoutWidth;
+    let wrapWidth;
+    if (nodeWidth > 0 && hasFlexParent(node)) {
+      layoutWidth = nodeWidth;
+      wrapWidth = nodeWidth;
+    } else if (ownBoxWidth > 0) {
+      layoutWidth = ownBoxWidth;
+      wrapWidth = wrapState.constrained
+        ? ownBoxWidth
+        : Math.max(ownBoxWidth, availableContentWidth(node, Math.max(nodeWidth, ownBoxWidth), wrapState));
+    } else {
+      layoutWidth = containerWidth > 0 ? containerWidth : nodeWidth;
+      wrapWidth = wrapState.constrained
+        ? layoutWidth
+        : Math.max(layoutWidth, availableContentWidth(node, Math.max(nodeWidth, ownBoxWidth), wrapState));
+    }
     if (layoutWidth > 0) {
-      options.maxWidth = layoutWidth;
+      options.maxWidth = wrapWidth > 0 ? wrapWidth : layoutWidth;
       options.width = layoutWidth;
     }
     return options;
@@ -4483,12 +4657,20 @@ export function createAirRuntime(deps) {
         const result = method.call(thisArg, baseOptions);
         if (result && Array.isArray(result.lines) && result.lines.length > 1
           && typeof baseOptions.maxWidth === 'number' && Number.isFinite(baseOptions.maxWidth) && baseOptions.maxWidth > 0) {
-          const containerWidth = containingContentWidth(node);
-          if (Number.isFinite(containerWidth) && containerWidth > baseOptions.maxWidth + 1) {
-            try {
-              const wideResult = method.call(thisArg, { ...baseOptions, maxWidth: containerWidth });
-              if (wideResult && Array.isArray(wideResult.lines) && wideResult.lines.length === 1) return wideResult;
-            } catch (_wideLayoutError) { /* keep original wrapped result */ }
+          // M720: explicit CSS width/max-width boxes MUST keep their wrap; only
+          // auto-width boxes retry against the wider containing block.
+          const wrapState = textWrapState(node, ctx);
+          if (!wrapState.constrained) {
+            const wideWidth = Math.max(
+              containingContentWidth(node),
+              availableContentWidth(node, baseOptions.maxWidth, wrapState),
+            );
+            if (Number.isFinite(wideWidth) && wideWidth > baseOptions.maxWidth + 1) {
+              try {
+                const wideResult = method.call(thisArg, { ...baseOptions, maxWidth: wideWidth });
+                if (wideResult && Array.isArray(wideResult.lines) && wideResult.lines.length === 1) return wideResult;
+              } catch (_wideLayoutError) { /* keep original wrapped result */ }
+            }
           }
         }
         return result;
