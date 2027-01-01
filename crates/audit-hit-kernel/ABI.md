@@ -370,16 +370,18 @@ Rules implemented in the same shape as `src/air-input/hit-test.mjs`:
     multi-root ordering scene, and a deterministic random corpus of 150
     scenes × 16 probes (single target, path, collectAll list, topmost path).
   - `pack.mjs` builds both HIT1 blobs and the mirrored fake JS DOM from one
-    declarative spec; `kernel.mjs` loads the committed wasm artifact. The
+    declarative spec; `kernel.mjs` loads the unified core wasm
+    (`crates/audit-core/dist/audit_core.wasm`; the standalone crate dist is
+    retired). The
     mirror rounds wire values to f32 (boxes, clip, matrix/pct, baked shift,
     origin tokens, opacity, radius), rounds probe points to f32 (the wasm
     point ABI), models StyleRecord word-110 `TRANSFORM_REF` as an identity
     transform object (context without geometry), and mirrors the oracle's
     layout `localMatrix` > style `transform` precedence.
   - `production-adapter-parity.test.mjs` (12): production `hit1-pack` /
-    `hit-core-adapter` / bridge parity against the committed core ABI v2
-    artifact (runs against the linked core; the standalone kernel fixes here
-    reach it on the next core rebuild).
+    `hit-core-adapter` / bridge parity against the unified core
+    (`crates/audit-core/dist/audit_core.wasm`, ABI 5; the standalone kernel
+    fixes here reach it on the next core rebuild).
 
 ## Out of scope / host responsibilities
 
