@@ -62,6 +62,10 @@ function keysSafe(obj) {
   try { return Object.keys(obj); } catch { return []; }
 }
 
+const TIME_VALUE_RE = /^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))(ms|s)\s*$/;
+const TIMING_SHORTHAND_CACHE_MAX = 64;
+const timingShorthandCache = new Map();
+
 function parseTimeMs(value, fallback) {
   if (value === undefined || value === null) return fallback;
   if (typeof value === 'bigint') {
@@ -69,17 +73,14 @@ function parseTimeMs(value, fallback) {
     return Number.isFinite(bn) ? bn : fallback;
   }
   if (typeof value === 'number') return Number.isFinite(value) ? value : fallback;
-  const m = /^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))(ms|s)\s*$/.exec(safeString(value));
+  const m = TIME_VALUE_RE.exec(safeString(value));
   if (!m) return fallback;
   const n = Number(m[1]);
   const ms = m[2] === 's' ? n * 1000 : n;
   return Number.isFinite(ms) ? ms : fallback;
 }
 
-function normalizeTiming(options) {
-  let opts = {};
-  if (typeof options === 'number') opts = { duration: options };
-  else if (options && typeof options === 'object') opts = options;
+function buildNormalizedTiming(opts) {
   // KeyframeAnimationOptions.playbackRate（M901-fix）：animate 的初始速率，
   // 负值从终点反向播放、0 冻结在起点语义；非法/缺省回退 1。
   const rawRate = safeGet(opts, 'playbackRate');
@@ -115,6 +116,21 @@ function normalizeTiming(options) {
     composite: typeof rawComposite === 'string' && rawComposite ? rawComposite : 'replace',
     playbackRate,
   };
+}
+
+function normalizeTiming(options) {
+  if (typeof options === 'number') {
+    // 纯数值简写是值输入（不可变），按值 memo 并冻结；getTiming() 只回副本，
+    // 外部篡改返回值触达不到缓存条目。
+    const cached = timingShorthandCache.get(options);
+    if (cached !== undefined) return cached;
+    const normalized = Object.freeze(buildNormalizedTiming({ duration: options }));
+    if (timingShorthandCache.size >= TIMING_SHORTHAND_CACHE_MAX) timingShorthandCache.clear();
+    timingShorthandCache.set(options, normalized);
+    return normalized;
+  }
+  // 对象 options 不按身份缓存：调用方可能在两次 animate 之间改写同一对象。
+  return buildNormalizedTiming(options && typeof options === 'object' ? options : {});
 }
 
 function normalizeKeyframes(keyframes) {
@@ -168,7 +184,8 @@ function normalizeKeyframes(keyframes) {
   }
   return frames.map((frame) => {
     const out = {};
-    for (const [k, v] of entriesSafe(frame)) {
+    for (const k of keysSafe(frame)) {
+      const v = safeGet(frame, k);
       if (k === 'offset') {
         const n = safeNumber(v);
         out.offset = Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : undefined;
@@ -204,9 +221,17 @@ function assignOffsets(frames) {
 }
 
 const NUM_TOKEN_RE = /[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?[a-z%]*|[^0-9+\-.]+|./g;
+const NUMERIC_TOKEN_RE = /([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)([a-z%]*)/gi;
+const TOKEN_CACHE_MAX = 512;
+// 按字符串值做键（字符串不可变）：同一文本的 token 化结果恒定；条目只在模块
+// 内部读取、返回值不对外暴露，调用方无法借此污染后续查询。
+const tokenCache = new Map();
 function splitNumericTokens(value) {
+  const cached = tokenCache.get(value);
+  if (cached !== undefined) return cached;
   const out = [];
-  const re = /([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)([a-z%]*)/gi;
+  const re = NUMERIC_TOKEN_RE;
+  re.lastIndex = 0;
   let last = 0;
   let m;
   while ((m = re.exec(value)) !== null) {
@@ -215,6 +240,8 @@ function splitNumericTokens(value) {
     last = m.index + m[0].length;
   }
   out.push({ text: value.slice(last) });
+  if (tokenCache.size >= TOKEN_CACHE_MAX) tokenCache.clear();
+  tokenCache.set(value, out);
   return out;
 }
 function formatNumber(n) {
@@ -247,7 +274,7 @@ function interpolateNumeric(a, b, t) {
 }
 function interpolateValue(a, b, t) {
   if (a === b) return a;
-  const numeric = interpolateNumeric(a, b, t);
+  const numeric = interpolateNumeric(typeof a === 'string' ? a : safeString(a), typeof b === 'string' ? b : safeString(b), t);
   if (numeric !== null) return numeric;
   return t < 0.5 ? a : b;
 }
