@@ -2,9 +2,10 @@
 // kernel-only (no JS render-plan fallback path).
 //
 // Terminal contract: the engine always renders through the kernel render-plan
-// adapter. Legacy render-plan mode keys are ignored extra option properties —
-// they are never forwarded to the assembly and never change the kernel build
-// path. Invalid unifiedCore inputs still fail closed.
+// adapter. M346 retired the legacy render-plan mode keys (renderPlanMode,
+// renderPlanFallback): any non-null value fails closed with INVALID_OPTIONS,
+// and they are never forwarded to the assembly. Invalid unifiedCore inputs
+// still fail closed.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -65,65 +66,34 @@ test('M266 boot default: unset legacy render-plan mode keys are not forwarded to
   }
 });
 
-test('M266 boot ignores legacy render-plan mode keys and still forwards render-plan core sources', async () => {
+test('M266 boot: retired render-plan mode keys fail closed and render-plan core sources are still forwarded', async () => {
+  expectInvalidOptions(() => makeStubBoot({ renderPlanMode: 'kernel' }), /renderPlanMode/);
+  expectInvalidOptions(() => makeStubBoot({ renderPlanFallback: 'js' }), /renderPlanFallback/);
+
   const fakeCore = { __m266RenderPlanCore: true };
-  const { boot, createAssembly } = makeStubBoot({
-    renderPlanMode: 'kernel',
-    renderPlanFallback: 'js',
-    renderPlanCore: fakeCore,
-  });
+  const { boot, createAssembly } = makeStubBoot({ renderPlanCore: fakeCore });
   try {
     await boot.init();
     const record = createAssembly.instances[0].record;
-    assert.equal('renderPlanMode' in record.options, false, 'legacy render-plan mode key is never forwarded');
+    assert.equal('renderPlanMode' in record.options, false, 'render-plan mode key is never forwarded');
     assert.equal(record.options.renderPlanCore, fakeCore, 'existing render-plan source forwarding unchanged');
     assert.equal('renderPlanFallback' in record.options, false, 'removed render-plan fallback key is not forwarded');
   } finally {
     boot.dispose();
   }
-
-  // Terminal contract: even the legacy 'js' value is ignored — the boot still
-  // constructs and runs the pure kernel path.
-  const legacyJs = ['j', 's'].join('');
-  const legacyBoot = makeStubBoot({ renderPlanMode: legacyJs, renderPlanFallback: 'js' });
-  try {
-    await legacyBoot.boot.init();
-    assert.equal(legacyBoot.boot.getDiagnostics().state, 'ready', 'boot initializes on the kernel path');
-    const record = legacyBoot.createAssembly.instances[0].record;
-    assert.equal('renderPlanMode' in record.options, false, 'legacy js render-plan mode key ignored');
-    assert.equal('renderPlanFallback' in record.options, false, 'legacy render-plan fallback key ignored');
-    const frame = legacyBoot.boot.render(16);
-    assert.equal(frame.rendered, true, 'kernel frame renders with legacy mode keys present');
-  } finally {
-    legacyBoot.boot.dispose();
-  }
 });
 
-test('M266 boot validation: legacy render-plan mode values are ignored; invalid unifiedCore still fails closed', () => {
+test('M266 boot validation: legacy render-plan mode keys fail closed; invalid unifiedCore still fails closed', () => {
   for (const value of ['wasm', ['j', 's'].join(''), 'JS', '', 1, 0, true, false, {}, []]) {
-    const createAssembly = createStubAssemblyFactory();
-    assert.doesNotThrow(() => {
-      const boot = createAirGameBoot({
-        env: createFakeEnv().env,
-        options: {
-          html: SIMPLE_HTML,
-          deps: { createAssembly },
-          renderPlanMode: value,
-        },
-      });
-      boot.dispose();
-    }, `legacy render-plan mode key ${String(value)} is ignored`);
+    expectInvalidOptions(() => makeStubBoot({ renderPlanMode: value }), /renderPlanMode/);
   }
-  // Valid default-compatible values are accepted.
+  // null matches the legacy option null tolerance.
   assert.doesNotThrow(() => {
     const { boot } = makeStubBoot({ renderPlanMode: null });
     boot.dispose();
   });
-  // The removed render-plan fallback option is no longer validated.
-  assert.doesNotThrow(() => {
-    const { boot } = makeStubBoot({ renderPlanFallback: 'kernel' });
-    boot.dispose();
-  });
+  // The retired render-plan fallback option fails closed too.
+  expectInvalidOptions(() => makeStubBoot({ renderPlanFallback: 'kernel' }), /renderPlanFallback/);
   // Negative fail-closed teeth: an invalid unifiedCore shape is still rejected.
   const err = expectInvalidOptions(
     () => createAirGameBoot({
@@ -135,7 +105,7 @@ test('M266 boot validation: legacy render-plan mode values are ignored; invalid 
   assert.equal(err.name, 'AirWebBootError');
 });
 
-test('M266/M387 real boot: render-plan runs through the kernel adapter regardless of legacy render-plan mode keys', async () => {
+test('M266/M387 real boot: render-plan runs through the kernel adapter and retired render-plan mode keys fail closed', async () => {
   const renderOnce = async (extraOptions) => {
     const gl = createMockGL2({});
     const envBundle = createFakeEnv({ gl });
@@ -184,19 +154,14 @@ test('M266/M387 real boot: render-plan runs through the kernel adapter regardles
   assert.equal(defaultRun.stats.planBuilds, 1);
   assert.equal(defaultRun.stats.renderPlan.mode, 'kernel', 'render-plan telemetry reports kernel mode');
 
-  // Legacy 'js' is ignored: the kernel path still executes with kernel parity.
-  const jsRun = await renderOnce({ renderPlanMode: ['j', 's'].join('') });
-  assert.equal(jsRun.hasHandleRenderPlanMode, false, 'legacy js value cannot switch the render-plan engine');
-  assert.equal(jsRun.hasRuntimeRenderPlanMode, false);
-  assert.equal(jsRun.renderPlanCoreMode, 'core', 'kernel render-plan core adapter still bound with legacy js key');
-  assert.equal(jsRun.hasRenderPlanFallback, false);
-  assert.equal(jsRun.frame.rendered, true, `legacy js boot renders: ${jsRun.frame.error}`);
-  assert.equal(jsRun.frame.assembly.instanceCount, defaultRun.frame.assembly.instanceCount, 'legacy js instance count parity vs default kernel boot');
-  assert.ok(jsRun.draws >= 1, 'WebGL2 draw calls submitted on the kernel path');
-  assert.equal(jsRun.stats.kernelPlanBuilds, 1, 'frame built through the kernel adapter');
-  assert.equal(jsRun.stats.kernelFallbacks, 0, 'no silent JS fallback');
-  assert.equal(jsRun.stats.planBuilds, 1);
-  assert.equal(jsRun.stats.renderPlan.mode, 'kernel');
+  // Retired mode keys fail closed before any real boot init.
+  await assert.rejects(
+    renderOnce({ renderPlanMode: ['j', 's'].join('') }),
+    (err) => err && err.name === 'AirWebBootError'
+      && err.code === CODES.INVALID_OPTIONS
+      && /renderPlanMode/.test(err.message),
+    "retired renderPlanMode 'js' is rejected with INVALID_OPTIONS",
+  );
 
   const kernelRun = await renderOnce({});
   assert.equal(kernelRun.hasHandleRenderPlanMode, false);
@@ -211,13 +176,11 @@ test('M266/M387 real boot: render-plan runs through the kernel adapter regardles
   assert.equal(kernelRun.stats.planBuilds, 1);
   assert.equal(kernelRun.stats.renderPlan.mode, 'kernel');
 
-  const staleFallbackRun = await renderOnce({ renderPlanFallback: 'js' });
-  assert.equal(staleFallbackRun.hasHandleRenderPlanMode, false);
-  assert.equal(staleFallbackRun.hasRuntimeRenderPlanMode, false);
-  assert.equal(staleFallbackRun.renderPlanCoreMode, 'core', 'kernel render-plan core adapter bound despite stale fallback key');
-  assert.equal(staleFallbackRun.hasRenderPlanFallback, false, 'removed fallback option never reaches the runtime');
-  assert.equal(staleFallbackRun.frame.rendered, true);
-  assert.equal(staleFallbackRun.stats.kernelPlanBuilds, 1, 'stale fallback option does not change the kernel build path');
-  assert.equal(staleFallbackRun.stats.kernelFallbacks, 0);
-  assert.equal('fallback' in staleFallbackRun.stats.renderPlan, false, 'renderPlan aggregate has no fallback field');
+  await assert.rejects(
+    renderOnce({ renderPlanFallback: 'js' }),
+    (err) => err && err.name === 'AirWebBootError'
+      && err.code === CODES.INVALID_OPTIONS
+      && /renderPlanFallback/.test(err.message),
+    "retired renderPlanFallback 'js' is rejected with INVALID_OPTIONS",
+  );
 });
