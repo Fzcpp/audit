@@ -516,11 +516,48 @@ function prescriptsFnv1a32(text) {
   return hash >>> 0;
 }
 
+// Memoized URL/rel derivation for prescripts entries. Entries are created
+// inside buildPrescriptsLookup() and stay private to this module: the lookup
+// index is closure-private, matchPrescriptEntry() callers only consume
+// `found.parsed`, and the parts object returned here is only read by the
+// lookup builder and matching predicates, never exposed. A cached record is
+// reused only while entry.url, entry.rel and entry.path are unchanged.
+const prescriptsEntryPartsCache = new WeakMap();
+
+// Memoized prescriptsParsedHash() results keyed by the parsed object
+// reference. The cache record validates the entry URL string, the
+// parsed.code string reference and a signature of the remaining hashed
+// fields, so an in-place mutation of entry.parsed (even when the payload
+// object is supplied by a custom sidecar fetch) recomputes the hash instead
+// of accepting a stale value. Sidecar entries never escape the runtime:
+// buildPrescriptsLookup() returns only lookup maps held in the run closure,
+// matchPrescriptEntry() is module-private and both call sites discard
+// `found.entry`, and evaluator metadata only carries copied import/export
+// descriptors (never the parsed object itself).
+const prescriptsParsedHashCache = new WeakMap();
+
+function prescriptsParsedHashSignature(parsed) {
+  return JSON.stringify([
+    parsed.imports,
+    parsed.dependencies,
+    parsed.localExports,
+    parsed.exportSpecs,
+    parsed.staticExportNames,
+    parsed.passthrough,
+  ]);
+}
+
 function prescriptsParsedHash(moduleUrl, parsed) {
   if (!parsed || typeof parsed !== 'object') return null;
-  return prescriptsFnv1a32(JSON.stringify([
+  const code = parsed.code;
+  const signature = prescriptsParsedHashSignature(parsed);
+  const cached = prescriptsParsedHashCache.get(parsed);
+  if (cached && cached.url === moduleUrl && cached.code === code && cached.signature === signature) {
+    return cached.hash;
+  }
+  const hash = prescriptsFnv1a32(JSON.stringify([
     moduleUrl,
-    parsed.code,
+    code,
     parsed.imports,
     parsed.dependencies,
     parsed.localExports,
@@ -528,6 +565,8 @@ function prescriptsParsedHash(moduleUrl, parsed) {
     parsed.staticExportNames,
     parsed.passthrough,
   ]));
+  prescriptsParsedHashCache.set(parsed, { url: moduleUrl, code, signature, hash });
+  return hash;
 }
 
 function prescriptsIsStr(value) {
@@ -705,12 +744,13 @@ function prescriptsDecodePath(pathname) {
   }
 }
 
-function prescriptsEntryParts(entry) {
-  if (!prescriptsIsNonEmptyObject(entry) || !prescriptsIsStr(entry.url)) return null;
+const PRESCRIPTS_ORIGIN_PATHNAME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*(\/[^?#]*)?/;
+
+function computePrescriptsEntryParts(entry) {
   const parsed = parseUrl(entry.url);
   if (!parsed || !prescriptsIsStr(parsed.pathname)) return null;
   let pathname = prescriptsDecodePath(parsed.pathname);
-  const m = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*(\/[^?#]*)?/.exec(entry.url);
+  const m = PRESCRIPTS_ORIGIN_PATHNAME_RE.exec(entry.url);
   const originPathname = m ? prescriptsDecodePath(m[1] || '/') : pathname;
   const search = prescriptsIsStr(parsed.search) ? parsed.search : '';
   let rel = '';
@@ -719,6 +759,17 @@ function prescriptsEntryParts(entry) {
   if (!pathname) return null;
   if (pathname.charAt(0) !== '/') pathname = originPathname;
   return { pathname, search, rel };
+}
+
+function prescriptsEntryParts(entry) {
+  if (!prescriptsIsNonEmptyObject(entry) || !prescriptsIsStr(entry.url)) return null;
+  const cached = prescriptsEntryPartsCache.get(entry);
+  if (cached && cached.url === entry.url && cached.rel === entry.rel && cached.path === entry.path) {
+    return cached.parts;
+  }
+  const parts = computePrescriptsEntryParts(entry);
+  prescriptsEntryPartsCache.set(entry, { url: entry.url, rel: entry.rel, path: entry.path, parts });
+  return parts;
 }
 
 function buildPrescriptsLookup(doc) {
@@ -861,11 +912,17 @@ function matchPrescriptEntry(index, source, runtimeUrl, allowDynamicImport) {
     if (!sidecarEntryPositivelyMatches(entry, runtimePathname, runtimeSearch, runtimeRel)) continue;
     if (entry.sourceLength !== source.length) continue;
     if (typeof entry.sourceHash !== 'number' || (entry.sourceHash >>> 0) !== entry.sourceHash) continue;
+    // Every predicate below is a pure, side-effect-free read of the candidate,
+    // so checking the cheap source hash before the parsed shape/hash checks
+    // selects exactly the same candidates in the same order while skipping
+    // JSON.stringify of large parsed.code for non-matching candidates. The
+    // source hash itself stays lazy: it is computed at most once per call and
+    // only after a candidate survives the length/type filters.
+    if (hashChecked === null) hashChecked = prescriptsFnv1a32(source);
+    if (hashChecked !== entry.sourceHash) continue;
     if (!isValidSidecarParsed(entry.parsed)) continue;
     if (typeof entry.parsedHash !== 'number' || (entry.parsedHash >>> 0) !== entry.parsedHash) continue;
     if (prescriptsParsedHash(entry.url, entry.parsed) !== entry.parsedHash) continue;
-    if (hashChecked === null) hashChecked = prescriptsFnv1a32(source);
-    if (hashChecked !== entry.sourceHash) continue;
     matches.push(entry);
   }
   if (matches.length === 0) return null;
