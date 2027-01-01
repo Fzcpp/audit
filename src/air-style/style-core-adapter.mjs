@@ -1527,9 +1527,181 @@ function makeStyleCoreAdapter(binding) {
     };
   }
 
+  function prevRowMatchesOf(reuseCache, nodeCount) {
+    return reuseCache !== null
+      && reuseCache.nodeCount === nodeCount
+      && Array.isArray(reuseCache.records)
+      && reuseCache.records.length === nodeCount;
+  }
+
+  function readSessionOutputsReusingRows(handle, reuseCache) {
+    const nodeCount = callU32_1('air_style_node_count', handle);
+    const recomputedCount = callU32_1('air_style_recomputed_count', handle);
+    const stylesPtr = callU32_1('air_style_styles_ptr', handle);
+    const errorsPtr = callU32_1('air_style_errors_ptr', handle);
+    const sidePtr = callU32_1('air_style_side_bytes_ptr', handle);
+    const sideLen = callU32_1('air_style_side_bytes_len', handle);
+
+    const buffer = bufferNow();
+    const records = new Array(nodeCount);
+    const errors = new Array(nodeCount);
+    const nodeErrors = [];
+    const prevMatches = prevRowMatchesOf(reuseCache, nodeCount);
+    const prevRows = prevMatches ? reuseCache.records : null;
+    const prevCodes = prevMatches ? reuseCache.codes : null;
+    const prevNodeErrorByIndex = prevMatches ? reuseCache.nodeErrorByIndex : null;
+    const nextCodes = new Uint32Array(nodeCount);
+    const nextNodeErrorByIndex = new Array(nodeCount).fill(null);
+    let wordScratch = reuseCache.wordScratch;
+    if (!(wordScratch instanceof Uint32Array) || wordScratch.length < nodeCount * STYLE_CORE_RECORD_WORDS) {
+      wordScratch = new Uint32Array(nodeCount * STYLE_CORE_RECORD_WORDS);
+      reuseCache.wordScratch = wordScratch;
+    }
+
+    if (nodeCount > 0) {
+      const words = STYLE_CORE_RECORD_WORDS;
+      const recordWords = nodeCount * words;
+      const recordBytes = recordWords * 4;
+      const errorBytes = nodeCount * 4;
+      if (!Number.isSafeInteger(recordWords) || !Number.isSafeInteger(recordBytes)) {
+        throw abiViolation('record byte size overflow', { nodeCount });
+      }
+      if (stylesPtr === 0) {
+        throw abiViolation('air_style_styles_ptr returned 0 with a non-empty node count', { nodeCount });
+      }
+      if (stylesPtr % 4 !== 0) {
+        throw abiViolation(`air_style_styles_ptr ${stylesPtr} is not 4-byte aligned`, { ptr: stylesPtr, nodeCount });
+      }
+      if (stylesPtr + recordBytes > buffer.byteLength) {
+        throw abiViolation('style records exceed wasm memory', {
+          ptr: stylesPtr,
+          nodeCount,
+          length: recordBytes,
+          memoryBytes: buffer.byteLength,
+        });
+      }
+      if (errorsPtr === 0) {
+        throw abiViolation('air_style_errors_ptr returned 0 with a non-empty node count', { nodeCount });
+      }
+      if (errorsPtr % 4 !== 0) {
+        throw abiViolation(`air_style_errors_ptr ${errorsPtr} is not 4-byte aligned`, { ptr: errorsPtr, nodeCount });
+      }
+      if (errorsPtr + errorBytes > buffer.byteLength) {
+        throw abiViolation('node error rows exceed wasm memory', {
+          ptr: errorsPtr,
+          nodeCount,
+          length: errorBytes,
+          memoryBytes: buffer.byteLength,
+        });
+      }
+      let flat;
+      let errorView;
+      try {
+        flat = new Uint32Array(buffer, stylesPtr, recordWords);
+        errorView = new Uint32Array(buffer, errorsPtr, nodeCount);
+        wordScratch.set(flat);
+      } catch (error) {
+        throw abiViolation('record typed views could not be created', { cause: error });
+      }
+      for (let i = 0, offset = 0; i < nodeCount; i += 1, offset += words) {
+        const prevRow = prevRows !== null ? prevRows[i] : null;
+        let row = prevRow;
+        let changed = !(prevRow instanceof Uint32Array) || prevRow.length !== words;
+        if (!changed) {
+          for (let k = 0; k < words; k += 1) {
+            if (prevRow[k] !== wordScratch[offset + k]) {
+              changed = true;
+              break;
+            }
+          }
+        }
+        if (changed) {
+          row = new Uint32Array(words);
+          for (let k = 0; k < words; k += 1) row[k] = wordScratch[offset + k];
+          setStyleCoreRowIndex(row, i);
+        }
+        records[i] = row;
+        const rowCode = errorView[i] >>> 0;
+        errors[i] = rowCode;
+        nextCodes[i] = rowCode;
+        if (rowCode !== 0) {
+          const cached = prevCodes !== null && prevCodes[i] === rowCode && prevNodeErrorByIndex !== null
+            ? prevNodeErrorByIndex[i]
+            : null;
+          let record = cached !== null && cached !== undefined ? cached : null;
+          if (record === null) {
+            const info = describeStyleCoreNodeErrorCached(rowCode);
+            record = Object.freeze({
+              nodeIndex: i,
+              code: rowCode,
+              name: info.name,
+              errorCode: info.errorCode,
+              message: info.message,
+            });
+          }
+          nextNodeErrorByIndex[i] = record;
+          nodeErrors.push(record);
+        }
+      }
+    }
+
+    let sideBytes = new Uint8Array(0);
+    if (sideLen > 0) {
+      if (sidePtr === 0) {
+        throw abiViolation('air_style_side_bytes_ptr returned 0 with non-empty side bytes', { length: sideLen });
+      }
+      if (!Number.isSafeInteger(sidePtr + sideLen) || sidePtr + sideLen > buffer.byteLength) {
+        throw abiViolation('side-table dump exceeds wasm memory', {
+          ptr: sidePtr,
+          length: sideLen,
+          memoryBytes: buffer.byteLength,
+        });
+      }
+      try {
+        sideBytes = new Uint8Array(sideLen);
+        sideBytes.set(new Uint8Array(buffer, sidePtr, sideLen));
+      } catch (error) {
+        throw abiViolation('side-table dump view could not be created', { ptr: sidePtr, length: sideLen, cause: error });
+      }
+    }
+
+    const sideRowCounts = new Array(STYLE_CORE_SIDE_TABLE_COUNT);
+    for (let kind = 0; kind < STYLE_CORE_SIDE_TABLE_COUNT; kind += 1) {
+      sideRowCounts[kind] = callU32_2('air_style_side_row_count', handle, kind);
+    }
+
+    reuseCache.records = records.slice();
+    reuseCache.codes = nextCodes;
+    reuseCache.nodeErrorByIndex = nextNodeErrorByIndex;
+    reuseCache.nodeCount = nodeCount;
+
+    return {
+      status: 0,
+      rulesStatus: 0,
+      treeStatus: 0,
+      abiVersion: STYLE_KERNEL_ABI_VERSION,
+      nodeCount,
+      recomputedCount,
+      records,
+      errors,
+      nodeErrors,
+      errorCount: nodeErrors.length,
+      ok: nodeErrors.length === 0,
+      sideBytes,
+      sideRowCounts,
+    };
+  }
+
   function makeSession(handle) {
     let sessionDisposed = false;
     let resolved = false;
+    const outputReuseCache = {
+      records: null,
+      codes: null,
+      nodeErrorByIndex: null,
+      nodeCount: -1,
+      wordScratch: null,
+    };
 
     function assertSession(operation) {
       if (sessionDisposed) {
@@ -1568,6 +1740,18 @@ function makeStyleCoreAdapter(binding) {
       if (status !== 0) throw statusError('resolve', status);
       resolved = true;
       return session;
+    }
+
+    function readOutputsWithReuse(reuseCache) {
+      assertSession('readOutputs');
+      if (!resolved) {
+        throw new StyleCoreAdapterError(
+          'style core session has no resolved output; call resolve() first',
+          STYLE_CORE_ADAPTER_ERROR.NOT_RESOLVED,
+          { operation: 'readOutputs' },
+        );
+      }
+      return readSessionOutputsReusingRows(handle, reuseCache || outputReuseCache);
     }
 
     function readOutputs() {
@@ -1612,6 +1796,11 @@ function makeStyleCoreAdapter(binding) {
       } finally {
         sessionDisposed = true;
         resolved = false;
+        outputReuseCache.records = null;
+        outputReuseCache.codes = null;
+        outputReuseCache.nodeErrorByIndex = null;
+        outputReuseCache.nodeCount = -1;
+        outputReuseCache.wordScratch = null;
         live.delete(handle);
         totalFreed += 1;
       }
@@ -1627,6 +1816,7 @@ function makeStyleCoreAdapter(binding) {
       setTree,
       resolve,
       readOutputs,
+      readOutputsWithReuse,
       readRecords,
       readErrors,
       readSideBytes,
