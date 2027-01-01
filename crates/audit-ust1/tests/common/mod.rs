@@ -509,6 +509,7 @@ pub fn sample_document() -> Ust1Document {
         flex_basis_value: 0.0,
         flex_basis_px_term: 0.0,
         font_chain_id: 7,
+        border_colors: [[0.0, 0.0, 0.0, 0.0]; 4],
     };
     let tx2 = TextExtrasRow {
         has_text_stroke: false,
@@ -526,6 +527,7 @@ pub fn sample_document() -> Ust1Document {
         flex_basis_value: 0.0,
         flex_basis_px_term: 0.0,
         font_chain_id: 0,
+        border_colors: [[0.0, 0.0, 0.0, 0.0]; 4],
     };
     tables.text_extras = vec![tx1, tx2];
 

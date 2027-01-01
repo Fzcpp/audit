@@ -1,7 +1,10 @@
 //! Deterministic canonicalization: sort/dedup strings and rows, remap all
 //! StringIds and cross-table row references.
 
-use crate::codec::{compare_words_le_bytes, encode_row_words, grid_tracks_field_mask, SideRowRef};
+use crate::codec::{
+    compare_words_le_bytes, encode_row_words, grid_tracks_field_mask, text_extras_field_mask,
+    SideRowRef,
+};
 use crate::constants::*;
 use crate::error::Ust1Error;
 use crate::types::*;
@@ -121,11 +124,12 @@ pub fn canonicalize(doc: &Ust1Document) -> Result<Ust1Document, Ust1Error> {
     })?;
     tables.animations = animations;
 
+    let text_extras_mask = text_extras_field_mask(&tables.text_extras);
     let (text_extras, _) = canonicalize_rows(&tables.text_extras, |r| {
         encode_row_words(
             TableKind::TextExtras,
             &SideRowRef::TextExtras(r),
-            canonical_field_mask(TableKind::TextExtras),
+            text_extras_mask,
         )
     })?;
     tables.text_extras = text_extras;

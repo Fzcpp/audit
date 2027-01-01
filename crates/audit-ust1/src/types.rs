@@ -280,6 +280,9 @@ pub struct TextExtrasRow {
     pub flex_basis_px_term: f32,
     /// Appended extension field (fieldMask bit0); font chain registry id.
     pub font_chain_id: u32,
+    /// Appended extension fields (fieldMask bit1); four side RGBA colors in
+    /// `[top, right, bottom, left]` order; all zeros when absent.
+    pub border_colors: [[f32; 4]; 4],
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

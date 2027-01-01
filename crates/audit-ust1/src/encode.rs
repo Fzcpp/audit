@@ -2,7 +2,9 @@
 
 use crate::canonical;
 use crate::checksum;
-use crate::codec::{encode_row_words, grid_tracks_field_mask, visit_kind_rows};
+use crate::codec::{
+    encode_row_words, grid_tracks_field_mask, text_extras_field_mask, visit_kind_rows,
+};
 use crate::constants::*;
 use crate::error::Ust1Error;
 use crate::types::*;
@@ -30,6 +32,8 @@ pub(crate) fn build_stream(doc: &Ust1Document, canonical: bool) -> Result<Vec<u8
     for kind in TableKind::ALL {
         let mask = if kind == TableKind::GridTracks {
             grid_tracks_field_mask(&doc.tables.grid_tracks)
+        } else if kind == TableKind::TextExtras {
+            text_extras_field_mask(&doc.tables.text_extras)
         } else {
             canonical_field_mask(kind)
         };
