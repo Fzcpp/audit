@@ -2,7 +2,7 @@
 // 为指定游戏生成可直接静态托管的 <out-root>/<id>/ 项目：
 //   - index.html：AIR1 浏览器宿主页（唯一可见节点由引擎创建 #air-canvas，不注入旧 DOM 覆盖层）
 //   - game/**：原游戏 site/ 整目录逐字节副本（排除 *.map 与旧 __audit）
-//   - rules.apr1：离线预烘焙 APR1 规则表（bakeGameSiteRulesSync，Phase F R-5 默认预烘焙）
+//   - rules.apr1：离线预烘焙 APR1 规则表（bakeGameSiteRulesSync，默认且唯一规则来源）
 //   - keyframes.json：@keyframes 旁路 sidecar（与规则表同源，防止切换预烘焙后静默丢动画）
 //   - font.faf1：FontAsset（显式 --font/options.fontPath 提供宿主 TTF 时烘焙），是浏览器
 //     适配运行时唯一的字体度量真源；可选 --font-fallback/options.fontFallbackPaths 提供
@@ -12,9 +12,8 @@
 //   - scene.json：确定性元数据（schema=audit-air1-project/2，无时间戳/绝对路径；含 prebake 清单）
 // 共享引擎资产写入 <out-root>/__engine/（每次构建幂等重生成/覆盖，不删其它游戏目录）。
 // wasm 资产只有统一持久核心 ABI v5 `crates/audit-core/dist/audit_core.wasm` 及其
-// `.wasm.br` 孪生（M183/M197/M256/M446），运行期以 unifiedCore 驱动 layout/font/render 能力；
-// 独立 layout / font-shaper 内核 dist 复制路径已退役
-// （`--legacy-wasm`／`options.legacyWasm` 一律 fail-closed）。
+// `.wasm.br` 孪生，运行期以 unifiedCore 驱动 layout/font/render 能力；独立 layout /
+// font-shaper 内核 dist 复制路径已退役（`--legacy-wasm`／`options.legacyWasm` 一律 fail-closed）。
 //
 // 用法（与总站 scripts/build-site.mjs 既有调用完全兼容）：
 //   node <auditDir>/tools/browser-adapter/build-game-adapter.mjs \
@@ -288,9 +287,9 @@ function intervalsFromCodePoints(codePoints) {
 /**
  * 按字体真实覆盖的站点字形子集烘焙：先用统一核心 fs_glyph_bbox 权威判定映射子集；
  * 该字体 100% 映射请求字符集时按原样（无显式 coverageIntervals）烘焙并校验覆盖区间
- * （覆盖 100% 即直接返回，与单字体旧行为逐字节一致）；否则只在 mapped 子集上烘焙
- * 并写入显式 coverageIntervals，使 FAF1 的 codePoints/advances/coverage 三者一致，
- * 不含缺失字形的假 .notdef 度量，也防止 advance 探针碰撞造成的假覆盖。
+ * （覆盖 100% 即直接返回）；否则只在 mapped 子集上烘焙并写入显式 coverageIntervals，
+ * 使 FAF1 的 codePoints/advances/coverage 三者一致，不含缺失字形的假 .notdef 度量，
+ * 也防止 advance 探针碰撞造成的假覆盖。
  */
 function bakeFontCoveredSubset({ fontPath, requestedCodePoints, kernScope, kernTopN }) {
   const mapped = probeFontMappedCodePoints(fontPath, requestedCodePoints);
@@ -698,8 +697,8 @@ function buildGameAdapterInternal({
   if (!entryAbs || !fs.existsSync(entryAbs) || !fs.statSync(entryAbs).isFile()) {
     fail(`游戏 ${gameId} 的入口文件不存在：${toPosix(path.relative(gameDir, entryAbs || path.join(siteDir, entry)))}（期望 ${toPosix(path.join(siteDir, entry))}）`);
   }
-  // Phase F R-5: bake precompiled rules/keyframes (and optional FontAsset) before
-  // touching the output tree; a bake failure fails the build closed (no partial game dir).
+  // 预烘焙 rules/keyframes（及可选 FontAsset）在触碰输出目录前完成；烘焙失败即整次
+  // 构建 fail-closed（不留半成品游戏目录）。
   const bakedPrebake = bakeGamePrebake({
     siteDir,
     entry,

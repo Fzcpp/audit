@@ -4,14 +4,15 @@
  * 由 `<out-root>/<id>/index.html` 的模块脚本调用 `bootAirAdapter(config)` 启动：
  *   - 以 `./game/` 作为 baseUrl、`../__engine/` 作为共享引擎资产根（全部相对 URL，
  *     可在 GitHub Pages `/lowpoly-game/audit/<id>/` 子路径下工作）；
- *   - 通过 `createAirGameBoot` 在 VirtualDocument 单树上运行原游戏整页（新 Rust ABI v2
- *     布局 + WebGL2 统一 pass 图），真实页面 DOM 只由引擎创建的唯一 `#air-canvas` 组成；
+ *   - 通过 `createAirGameBoot` 在 VirtualDocument 单树上运行原游戏整页（统一核心
+ *     ABI v5 布局 + WebGL2 统一 pass 图），真实页面 DOM 只由引擎创建的唯一
+ *     `#air-canvas` 组成；
  *   - wasm 源只有统一持久核心 ABI v5 `audit_core.wasm`（`../__engine/crates/audit-core/
  *     dist/audit_core.wasm`，plain 优先、失败后回退 `.wasm.br`）：经 core-loader 校验/
  *     实例化得到 `{ exports, memory, capabilities }` handle，以 `unifiedCore` 交给
- *     `createAirGameBoot` 并转发装配层（layout/font/render 能力由同一核心提供）；不再
- *     抓取任何独立 layout / font-shaper 内核 dist。退役的
- *     `config.legacyWasm`／`options.legacyWasm` 请求 fail-closed（`ADAPTER_LEGACY_WASM_RETIRED`）；
+ *     `createAirGameBoot` 并转发装配层（layout/font/render 能力由同一核心提供）；
+ *     `config.legacyWasm`／`options.legacyWasm` 的任何非 false 取值 fail-closed
+ *     （`ADAPTER_LEGACY_WASM_RETIRED`）；
  *   - 字体度量唯一真源是构建期烘焙的 FontAsset：scene.prebake.fontAsset 指向 `font.faf1`，
  *     启动时抓取字节并以 FontAsset 注入 boot（FAF1 v2 authority）；可选
  *     `scene.prebake.fallbackFontAssets` 是有序缺失字形回退链（`font-fallback-<n>.faf1`），
@@ -21,11 +22,11 @@
  *     自带 canvas rasterizer，无需系统字体文件或 /fonts/manifest。缺少预烘焙 FontAsset 的
  *     产物启动即 fail-closed（`ADAPTER_FONT_ASSET_REQUIRED`），不再回退到 Canvas
  *     `measureText` 度量提供器；
- *   - 预烘焙默认（Phase F R-5）：scene.prebake 存在时向 boot 传 `prebake` 描述符
- *     （rules.apr1 + keyframes.json 相对宿主页解析的绝对 URL），boot 默认 fail-closed
- *     加载且跳过 CSS 文本收集/编译；显式 `options.allowCssTextCompile: true`（或
- *     scene.allowCssTextCompile: true）走旧 CSS 文本编译回退；无 scene.prebake 的
- *     旧产物保持原 CSS 文本路径；
+ *   - 预烘焙终态：scene.prebake 存在时向 boot 传 `prebake` 描述符（rules.apr1 +
+ *     keyframes.json 相对宿主页解析的绝对 URL），boot 始终 fail-closed 加载预烘焙
+ *     产物并跳过 CSS 文本收集/编译；`allowCssTextCompile` 仅为兼容旧 scene 字段的
+ *     解析/转发保留，boot 对任何非空取值 fail-closed（`AIR_WEB_BOOT_INVALID_OPTIONS`）；
+ *     缺 scene.prebake 的产物在 boot 阶段同样 fail-closed；
  *   - 实时 rAF 循环驱动，响应窗口 resize，dpr 钳制在 [1, 2]；
  *   - 对外契约：`window.__auditAdapter = { schema: 'audit-air1-adapter/1', kind: 'air1-webgl2',
  *     ready: false, renderedText: [], error: null }`；首帧成功呈现后 `ready=true` 且
@@ -76,9 +77,9 @@ export function createAdapterState() {
 }
 
 /**
- * 解析 scene.prebake（Phase F R-5）为 boot 选项：rules/keyframes 相对宿主页 URL
- * 解析为绝对 URL；`allowCssTextCompile: true`（显式 options 或 scene 字段）保留
- * 旧 CSS 文本编译回退。无 scene.prebake 时返回 prebake=null（旧产物兼容）。
+ * 解析 scene.prebake 为 boot 选项：rules/keyframes 相对宿主页 URL 解析为绝对 URL；
+ * `allowCssTextCompile` 仅解析并原样返回（boot 对任何非空取值 fail-closed，运行时
+ * CSS 文本编译已移除）。无 scene.prebake 时返回 prebake=null。
  */
 export function resolveAdapterPrebakeBootOptions(config = {}, options = {}, pageHref = null) {
   const cfg = config && typeof config === 'object' ? config : {};
@@ -135,8 +136,9 @@ export function resolveAdapterPrebakeBootOptions(config = {}, options = {}, page
 }
 
 /**
- * M215: 独立 font-shaper/layout-kernel 双 wasm 路径已退役；scene.legacyWasm 或显式
- * options.legacyWasm 的任何非 false 取值都 fail-closed（绝不静默降级或抓取独立 dist）。
+ * 独立 font-shaper/layout-kernel 双 wasm 路径已退役；scene.legacyWasm 或显式
+ * options.legacyWasm 的任何非 false 取值都 fail-closed（统一持久核心
+ * audit_core.wasm 是唯一 wasm 源，绝不静默降级或抓取独立内核 dist）。
  */
 export function assertNoLegacyAdapterWasm(config = {}, options = {}) {
   const cfg = config && typeof config === 'object' ? config : {};

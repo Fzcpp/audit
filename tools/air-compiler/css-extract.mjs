@@ -196,11 +196,11 @@ function airCollectPageRules(pageArg) {
         var effectiveSelector = combineNestedSelector(context.selectorText, selectorText);
         result.rules.push({
           selectorText: effectiveSelector,
-          // M57: no longer copying rule.cssText per rule — a real CSSOM
-          // cssText getter re-serializes the whole rule (expensive on large
-          // sheets) and no Stage-3 consumer reads the field (extractRules
-          // uses selectorText/media/supports/container/declarations only;
-          // the field is kept as '' for shape stability).
+          // rule.cssText is never copied: a real CSSOM cssText getter
+          // re-serializes the whole rule (expensive on large sheets) and no
+          // consumer reads the field (extractRules uses selectorText/media/
+          // supports/container/declarations only; the field is kept as '' for
+          // shape stability).
           cssText: '',
           mediaText: context.mediaText || '',
           supportsText: (context.supportsText || ''),
@@ -465,10 +465,11 @@ export async function extractRulesFromPage(evaluateFn, options = {}) {
     }
     const media = normalizeMediaQuery(rawRule.mediaText == null ? '' : String(rawRule.mediaText));
     // Fail closed on partially understood media: the runtime consumer
-    // (src/air-style/resolver.mjs matchesMedia) ignores media.unsupported on
-    // object media, so emitting such a rule would apply it unconditionally
-    // (fail-open). Drop the rule instead of emitting bounds that ride along
-    // with unsupported features; the drop is recorded in stats/details.
+    // (matchesMedia in src/air-style/media-query.mjs) ignores
+    // media.unsupported on object media, so emitting such a rule would apply
+    // it unconditionally (fail-open). Drop the rule instead of emitting bounds
+    // that ride along with unsupported features; the drop is recorded in
+    // stats/details.
     if (media && Array.isArray(media.unsupported) && media.unsupported.length > 0) {
       droppedUnsupportedMedia++;
       unsupportedMediaDetails.push({

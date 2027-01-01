@@ -1,18 +1,19 @@
 /**
  * Adapter from the air-compiler rule table (`extractRulesFromPage` output,
- * see css-extract.mjs) to the runtime `StyleResolver.setRules` input shape
- * (see src/air-style/resolver.mjs).
+ * see css-extract.mjs) to the precompiled APR1 rule-table rule shape
+ * (encoded by precompiled-rules.mjs, consumed by the Rust style kernel
+ * resolver via `createStyleKernelResolver` in src/air-style/kernel-resolver.mjs).
  *
  * Shapes bridged here:
  *
  *   - selector: producer emits `selectorKey` (canonical serialized selector
  *     text) plus a compiler AST (`selectorAst`, `type`-discriminated). The
- *     resolver accepts a selector string or its own `kind`-discriminated AST
- *     (`setRules`: `typeof rule.selector === 'string' ? parseSelectorList
- *     (rule.selector) : rule.selector`). We map the compiler AST directly to
- *     the resolver AST and pass that as `rule.selector`, so the resolver
- *     never re-tokenizes selector text for adapted rules. `selectorKey` is
- *     kept on the adapted rule and in the list AST `text` field as metadata.
+ *     resolver rule shape accepts a selector string or its own
+ *     `kind`-discriminated AST (`selector` is the AST object for precompiled
+ *     rules). We map the compiler AST directly to the resolver AST and pass
+ *     that as `rule.selector`, so the resolver never re-tokenizes selector
+ *     text for adapted rules. `selectorKey` is kept on the adapted rule and
+ *     in the list AST `text` field as metadata.
  *     Selector-list branches the runtime matcher cannot represent (e.g.
  *     `:lang()`, `:dir()`, `:link`, namespaced attributes) are dropped per
  *     branch with a structured diagnostic `{ selectorKey, reason, order,
@@ -23,42 +24,42 @@
  *     PARSE-1b: when a rule carries no usable compiler AST (the `selectorKey`
  *     string path), resolver selector parsing is `parseResolverSelectorList`,
  *     which is REQUIRED to run through the Rust selector-parse kernel
- *     (`crates/audit-core/dist/audit_core.wasm`, ABI 1, decoded by the
- *     CSP1 program decoder in `src/air-style/selector.mjs`). The kernel is
- *     instantiated lazily via `node:fs`; a missing wasm, missing
- *     `air_style_selector_*` exports, ABI mismatch or kernel-internal failure
- *     fails closed with the typed `SelectorKernelUnavailableError`. Kernel
- *     syntax errors surface as the kernel's `SelectorError` (message and
- *     UTF-16 position match the JS oracle) and are recorded as
- *     `invalid-selector <message>` diagnostics. The previous JS resolver
- *     parser (`parseSelectorList` from `src/air-style/selector.mjs`) is
- *     reachable only through the explicit `{ parser: 'js' }` option used by
- *     oracle parity tests, never on the default path.
+ *     (`crates/audit-core/dist/audit_core.wasm`, unified core ABI 5,
+ *     selector namespace ABI 1, decoded by the CSP1 program decoder in
+ *     `src/air-style/selector.mjs`). The kernel is instantiated lazily via
+ *     `node:fs`; a missing wasm, missing `air_style_selector_*` exports, ABI
+ *     mismatch or kernel-internal failure fails closed with the typed
+ *     `SelectorKernelUnavailableError`. Kernel syntax errors surface as the
+ *     kernel's `SelectorError` (message and UTF-16 position match the JS
+ *     oracle) and are recorded as `invalid-selector <message>` diagnostics.
+ *     The JS parser (`parseSelectorList` from `src/air-style/selector.mjs`)
+ *     is reachable only through the explicit `{ parser: 'js' }` option used
+ *     by oracle parity tests, never on the default path.
  *
  *   - declarations: producer emits `{ prop, raw, important, kind, normalized }`;
- *     the resolver reads `{ prop, value, important }`. `raw` -> `value` for
- *     every kind (the faithful carrier), re-appending ` !important` when the
- *     boolean is set and the raw text does not already carry it. Color values
- *     are passed through verbatim: the Rust value kernel parser reached via
- *     `value-core-adapter.mjs parseColor` natively
- *     parses hex, named colors, `rgb()`/`rgba()`, `hsl()`/`hsla()`, `hwb()`,
+ *     the resolver rule shape reads `{ prop, value, important }`. `raw` ->
+ *     `value` for every kind (the faithful carrier), re-appending
+ *     ` !important` when the boolean is set and the raw text does not already
+ *     carry it. Color values are passed through verbatim: the Rust value
+ *     kernel parser reached via `value-core-adapter.mjs parseColor` parses
+ *     hex, named colors, `rgb()`/`rgba()`, `hsl()`/`hsla()`, `hwb()`,
  *     `lab()`, `lch()`, `oklab()`, `oklch()`, `color(srgb ...)` and
  *     `color-mix(in srgb|srgb-linear, ...)`, so the compiler's 8-bit
  *     `normalized` channels (0-255 integers, lossy) are never forwarded.
  *   - media: producer emits `{ minWidth?, maxWidth?, minHeight?,
- *     maxHeight? }` objects or null, which `matchesMedia` already accepts;
- *     passed through unchanged.
+ *     maxHeight? }` objects or null, which `matchesMedia` accepts; passed
+ *     through unchanged.
  *
- * `supports` / `container` condition strings have no slot in `setRules`
- * (the resolver ignores unknown rule fields); they are preserved on the
- * adapted rules as documented metadata for a future runtime consumer.
+ * `supports` / `container` condition strings are preserved on the adapted
+ * rules as documented metadata (APR1 metadata slots; the resolver ignores
+ * unknown rule fields).
  *
  * Node build-tool module (PARSE-1b): the resolver-selector string parse path
  * runs through the Rust selector-parse kernel (`parseResolverSelectorList`),
- * which reads `crates/audit-core/dist/audit_core.wasm` via `node:fs` and
- * decodes the CSP1 program with `src/air-style/selector.mjs`. The JS resolver
- * oracle is reachable only through the explicit `{ parser: 'js' }` option
- * used by oracle parity tests; it is never the default.
+ * which reads `crates/audit-core/dist/audit_core.wasm` (unified core ABI 5)
+ * via `node:fs` and decodes the CSP1 program with `src/air-style/selector.mjs`.
+ * The JS parser is reachable only through the explicit `{ parser: 'js' }`
+ * option used by oracle parity tests; it is never the default.
  */
 
 import { readFileSync } from 'node:fs';
@@ -108,8 +109,9 @@ function requireKernelParser(parser, label) {
 }
 
 /**
- * Lazily instantiate the Rust selector-parse kernel from the committed dist
- * unified core (selector ABI 1) and return the frozen kernel-mode parser.
+ * Lazily instantiate the Rust selector-parse kernel from the committed
+ * unified core `crates/audit-core/dist/audit_core.wasm` (unified core ABI 5,
+ * selector namespace ABI 1) and return the frozen kernel-mode parser.
  * Missing wasm, missing selector-parse exports or an ABI mismatch fail closed
  * with `SelectorKernelUnavailableError`.
  * @returns {object} frozen parser `{ mode: 'kernel', abiVersion: 1, parseSelectorList }`
@@ -200,11 +202,11 @@ export function parseResolverSelectorList(selectorText, options) {
   }
 }
 
-// Legacy predicate identifying CSS Color 4 color function syntax. The Rust
-// value kernel parser reached via `value-core-adapter.mjs parseColor` now
-// parses all of these natively (hsl/hsla/hwb/lab/
-// lch/oklab/oklch/color/color-mix), so the adapter no longer rewrites them to
-// rgb() text; the export is retained for existing callers.
+// Predicate identifying CSS Color 4 color function syntax. The Rust value
+// kernel parser reached via `value-core-adapter.mjs parseColor` parses all of
+// these natively (hsl/hsla/hwb/lab/lch/oklab/oklch/color/color-mix), so
+// declaration values pass through verbatim without rgb() rewriting; the
+// predicate is exported for callers that count color-function passthrough.
 const COLOR_FUNCTION_RE = /^(?:color-mix|hsl|hsla|lab|lch|oklch|oklab|color|hwb)\s*\(/i;
 
 /**
@@ -610,7 +612,9 @@ function adaptDeclaration(decl, counters) {
 }
 
 /**
- * Adapt air-compiler rule-table entries to `StyleResolver.setRules` input.
+ * Adapt air-compiler rule-table entries to the resolver rule-table input
+ * shape consumed by the style kernel (`createStyleKernelResolver` in
+ * src/air-style/kernel-resolver.mjs).
  * @param {Array<object>} rules producer rules (`{ selectorAst, selectorKey,
  *   media, supports, container, order, declarations }`)
  * @returns {{ rules: Array<object>, skipped: Array<{selectorKey: string|null,
