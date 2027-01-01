@@ -14,8 +14,7 @@
 // - the v2 row refs and decoded side rows carry the same values (clip shape,
 //   filters, transform origin, images object-fit, textExtras, shadows,
 //   backgroundLayers clip, animations entries);
-// - a declared transform exposes the CSS default center origin;
-// - buildStyleRecordV2FromComputed ignores a legacy `boxExtras` snapshot.
+// - a declared transform exposes the CSS default center origin.
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -33,7 +32,7 @@ import {
   STYLE_V2_ENUM,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
-  SIDE_TABLE_KIND,
+  SIDE_TABLE_REF_WORD,
   SIDE_V2_BG_CLIP,
   SIDE_V2_CLIP_KIND,
   SIDE_V2_FONT_STYLE,
@@ -41,17 +40,6 @@ import {
   SIDE_V2_OVERFLOW_WRAP,
   SIDE_V2_WORD_BREAK,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
-import {
-  decodeSideTablesV2,
-  encodeSideTablesV2,
-} from '../../src/air-contracts/style-side-tables.mjs';
-import {
-  buildStyleRecordV2FromComputed,
-  buildStyleRecordV2FromResolved,
-  createComputedFieldBag,
-  createStyleRecordV2EmitContext,
-  decodeStyleRecordV2Fields,
-} from '../../src/air-style/style-record-v2-emit.mjs';
 
 const VP = { width: 400, height: 300 };
 
@@ -126,12 +114,10 @@ function kernelTables(harness) {
   return harness.getStyleRecordV2SideTables();
 }
 
-function roundTripped(tables) {
-  return decodeSideTablesV2(encodeSideTablesV2(tables));
-}
-
-function minimalSnapshot(overrides) {
-  return { computedBag: { ...createComputedFieldBag(), ...overrides } };
+function sideRowOf(words, tables, kind) {
+  const ref = words[SIDE_TABLE_REF_WORD[kind]] >>> 0;
+  if (ref === 0) return null;
+  return tables[kind][ref - 1];
 }
 
 test('M240 computed box carries every migrated box field; irrelevant elements stay default', () => {
@@ -181,150 +167,69 @@ test('M240 kernel v2 rows decode the same side-table values as the computed box'
   try {
     const words = harness.getStyleRecordV2(rich);
     assert.ok(words instanceof Uint32Array, 'kernel emitted v2 words');
-    const decodedWords = decodeStyleRecordV2Fields(words, kernelTables(harness));
+    const tables = kernelTables(harness);
+    const clipRow = sideRowOf(words, tables, 'clipShapes');
+    const filterRow = sideRowOf(words, tables, 'filters');
+    const backdropRow = sideRowOf(words, tables, 'backdropFilters');
+    const transformRow = sideRowOf(words, tables, 'transforms');
+    const imagesRow = sideRowOf(words, tables, 'images');
+    const textExtrasRow = sideRowOf(words, tables, 'textExtras');
+    const shadowRow = sideRowOf(words, tables, 'shadows');
+    const bgLayersRow = sideRowOf(words, tables, 'backgroundLayers');
+    const animationsRow = sideRowOf(words, tables, 'animations');
 
-    assert.equal(decodedWords.sideRefs.clipShapes, words[STYLE_V2_SIDE_REF.clipShapeId] >>> 0);
-    assert.notEqual(decodedWords.sideRefs.clipShapes, 0);
-    assert.equal(decodedWords.side.clipShape.kind, SIDE_V2_CLIP_KIND.polygon);
-    assert.equal(decodedWords.side.filters, undefined); // decoded key is `filter` (singular)
-    assert.equal(decodedWords.side.filter.steps[0].value, 2);
-    assert.equal(decodedWords.side.backdropFilter.steps[0].value, 3);
-    assert.equal(decodedWords.side.transform.originX.value, 10);
-    assert.equal(decodedWords.side.transform.originX.unit, STYLE_V2_UNIT.px);
-    assert.equal(decodedWords.side.transform.originY.value, 20);
-    assert.equal(decodedWords.side.transform.originY.unit, STYLE_V2_UNIT.px);
-    assert.equal(decodedWords.side.images.objectFit, SIDE_V2_OBJECT_FIT.contain);
-    assert.equal(decodedWords.side.images.objectPositionX.value, 25);
-    assert.equal(decodedWords.side.images.objectPositionX.unit, STYLE_V2_UNIT.percent);
-    assert.equal(decodedWords.side.images.objectPositionY.value, 75);
-    assert.equal(decodedWords.side.textExtras.fontStyle, SIDE_V2_FONT_STYLE.italic);
-    assert.equal(decodedWords.side.textExtras.whiteSpace, STYLE_V2_ENUM.whiteSpace['break-spaces']);
-    assert.equal(decodedWords.side.textExtras.wordBreak, SIDE_V2_WORD_BREAK.keepAll);
-    assert.equal(decodedWords.side.textExtras.overflowWrap, SIDE_V2_OVERFLOW_WRAP.anywhere);
-    assert.equal(decodedWords.side.textExtras.hasTextStroke, true);
-    assert.equal(decodedWords.side.textExtras.textStrokeWidth, 2);
-    assert.equal(decodedWords.side.textExtras.hasTextFillColor, true);
-    assert.equal(decodedWords.side.shadow.target, 3, 'combined box+text shadow row');
-    const bgLayer = decodedWords.side.backgroundLayers.layers[0];
+    assert.equal(words[SIDE_TABLE_REF_WORD.clipShapes] >>> 0, words[STYLE_V2_SIDE_REF.clipShapeId] >>> 0);
+    assert.notEqual(clipRow, null);
+    assert.equal(clipRow.kind, SIDE_V2_CLIP_KIND.polygon);
+    assert.equal(filterRow.steps[0].value, 2);
+    assert.equal(backdropRow.steps[0].value, 3);
+    assert.equal(transformRow.originX.value, 10);
+    assert.equal(transformRow.originX.unit, STYLE_V2_UNIT.px);
+    assert.equal(transformRow.originY.value, 20);
+    assert.equal(transformRow.originY.unit, STYLE_V2_UNIT.px);
+    assert.equal(imagesRow.objectFit, SIDE_V2_OBJECT_FIT.contain);
+    assert.equal(imagesRow.objectPositionX.value, 25);
+    assert.equal(imagesRow.objectPositionX.unit, STYLE_V2_UNIT.percent);
+    assert.equal(imagesRow.objectPositionY.value, 75);
+    assert.equal(textExtrasRow.fontStyle, SIDE_V2_FONT_STYLE.italic);
+    assert.equal(textExtrasRow.whiteSpace, STYLE_V2_ENUM.whiteSpace['break-spaces']);
+    assert.equal(textExtrasRow.wordBreak, SIDE_V2_WORD_BREAK.keepAll);
+    assert.equal(textExtrasRow.overflowWrap, SIDE_V2_OVERFLOW_WRAP.anywhere);
+    assert.equal(textExtrasRow.hasTextStroke, true);
+    assert.equal(textExtrasRow.textStrokeWidth, 2);
+    assert.equal(textExtrasRow.hasTextFillColor, true);
+    assert.equal(shadowRow.target, 3, 'combined box+text shadow row');
+    const bgLayer = bgLayersRow.layers[0];
     assert.equal(bgLayer.clip, SIDE_V2_BG_CLIP.text, 'background-clip:text rides the per-layer clip code');
-    assert.ok(decodedWords.side.animations.entries.length >= 2, 'animation + transition entries');
+    assert.ok(animationsRow.entries.length >= 2, 'animation + transition entries');
     // The computed box mirrors the same row values.
     const box = harness.getComputedBox(rich);
     assert.equal(box.clipPath.type, 'polygon');
-    assert.equal(res.stylesV2.get(rich)[STYLE_V2_SIDE_REF.clipShapeId] >>> 0, decodedWords.sideRefs.clipShapes);
+    assert.equal(res.stylesV2.get(rich)[STYLE_V2_SIDE_REF.clipShapeId] >>> 0, words[SIDE_TABLE_REF_WORD.clipShapes] >>> 0);
   } finally {
     harness.dispose();
   }
-});
-
-test('M240 emitter ignores a legacy boxExtras snapshot: rows require computedBox', () => {
-  const computedBox = {
-    relevant: true,
-    objectFit: 'cover',
-    objectPosition: '25% 75%',
-    clipPath: {
-      type: 'polygon',
-      fillRule: 'nonzero',
-      points: [
-        { x: { type: 'length', value: 0, unit: 'px' }, y: { type: 'length', value: 0, unit: 'px' } },
-        { x: { type: 'length', value: 100, unit: '%' }, y: { type: 'length', value: 0, unit: 'px' } },
-        { x: { type: 'length', value: 0, unit: 'px' }, y: { type: 'length', value: 100, unit: '%' } },
-      ],
-    },
-    filter: [{ type: 'blur', value: 2 }],
-    backdropFilter: [{ type: 'blur', value: 3 }],
-    fontVariantNumeric: ['tabular-nums'],
-    fontStyle: 'italic',
-    whiteSpace: 'nowrap',
-    wordBreak: 'break-all',
-    overflowWrap: 'anywhere',
-    animation: null,
-    transition: null,
-    backgroundClip: null,
-    textFillColor: [0.1, 0.2, 0.3, 1],
-    transformOrigin: { x: '50%', y: '50%', z: null },
-    textStroke: { width: 1, color: { r: 0, g: 0, b: 0, a: 1 } },
-  };
-  const ctxComputed = createStyleRecordV2EmitContext({ viewport: VP });
-  const withComputed = buildStyleRecordV2FromResolved(minimalSnapshot({ computedBox }), ctxComputed);
-  const decodedComputed = decodeStyleRecordV2Fields(withComputed, roundTripped(ctxComputed.tables));
-  assert.equal(decodedComputed.side.clipShape.kind, SIDE_V2_CLIP_KIND.polygon);
-  assert.equal(decodedComputed.side.filter.steps[0].value, 2);
-  assert.equal(decodedComputed.side.backdropFilter.steps[0].value, 3);
-  assert.equal(decodedComputed.side.transform.originX.value, 50);
-  assert.equal(decodedComputed.side.transform.originX.unit, STYLE_V2_UNIT.percent);
-  assert.equal(decodedComputed.side.images.objectFit, SIDE_V2_OBJECT_FIT.cover);
-  assert.equal(decodedComputed.side.textExtras.fontStyle, SIDE_V2_FONT_STYLE.italic);
-  assert.equal(decodedComputed.side.textExtras.whiteSpace, STYLE_V2_ENUM.whiteSpace.nowrap);
-  assert.equal(decodedComputed.side.textExtras.wordBreak, SIDE_V2_WORD_BREAK.breakAll);
-  assert.equal(decodedComputed.side.textExtras.overflowWrap, SIDE_V2_OVERFLOW_WRAP.anywhere);
-  assert.equal(decodedComputed.side.textExtras.hasTextStroke, true);
-
-  // Same shape, but the box data arrives through the legacy `boxExtras` snapshot field only.
-  const legacyBoxExtras = {
-    objectFit: 'cover',
-    objectPosition: '25% 75%',
-    clipPath: computedBox.clipPath,
-    filter: computedBox.filter,
-    backdropFilter: computedBox.backdropFilter,
-    fontVariantNumeric: ['tabular-nums'],
-    fontStyle: 'italic',
-    whiteSpace: 'nowrap',
-    wordBreak: 'break-all',
-    overflowWrap: 'anywhere',
-    animation: null,
-    transition: null,
-    backgroundClip: null,
-    textFillColor: computedBox.textFillColor,
-    transformOrigin: computedBox.transformOrigin,
-    textStroke: computedBox.textStroke,
-  };
-  const ctxLegacy = createStyleRecordV2EmitContext({ viewport: VP });
-  const withLegacy = buildStyleRecordV2FromComputed({ ...createComputedFieldBag(), computedBox: null, boxExtras: legacyBoxExtras }, ctxLegacy);
-  const decodedLegacy = decodeStyleRecordV2Fields(withLegacy, roundTripped(ctxLegacy.tables));
-  assert.deepEqual(decodedLegacy.sideRefs, Object.fromEntries(SIDE_TABLE_KIND.map((kind) => [kind, 0])));
-  assert.equal(decodedLegacy.side.clipShape, null, 'legacy boxExtras snapshot does not feed clipShapes');
-  assert.equal(decodedLegacy.side.filter, null, 'legacy boxExtras snapshot does not feed filters');
-  assert.equal(decodedLegacy.side.backdropFilter, null, 'legacy boxExtras snapshot does not feed backdropFilters');
-  assert.equal(decodedLegacy.side.transform, null, 'legacy boxExtras snapshot does not feed transforms');
-  assert.equal(decodedLegacy.side.images, null, 'legacy boxExtras snapshot does not feed images');
-  assert.equal(decodedLegacy.side.textExtras, null, 'legacy boxExtras snapshot does not feed textExtras');
-  assert.equal(decodedLegacy.side.shadow, null);
-  assert.equal(decodedLegacy.side.backgroundLayers, null);
-  assert.equal(decodedLegacy.side.animations, null);
-
-  // relevant:false computedBox also produces no rows.
-  const ctxIrrelevant = createStyleRecordV2EmitContext({ viewport: VP });
-  const irrelevant = buildStyleRecordV2FromResolved(minimalSnapshot({
-    computedBox: { ...computedBox, relevant: false, clipPath: null, filter: [], backdropFilter: [] },
-  }), ctxIrrelevant);
-  const decodedIrrelevant = decodeStyleRecordV2Fields(irrelevant, roundTripped(ctxIrrelevant.tables));
-  assert.equal(decodedIrrelevant.side.clipShape, null);
-  assert.equal(decodedIrrelevant.side.filter, null);
-  assert.equal(decodedIrrelevant.side.backdropFilter, null);
-  assert.equal(decodedIrrelevant.side.images, null);
-  assert.equal(decodedIrrelevant.side.textExtras, null);
-  assert.equal(decodedIrrelevant.side.transform, null);
 });
 
 test('M240 default transform origin and typed text extras decode from the kernel row', () => {
   const { harness, res, shifted, plain } = setup();
   try {
     const shiftedWords = harness.getStyleRecordV2(shifted);
-    const decoded = decodeStyleRecordV2Fields(shiftedWords, kernelTables(harness));
-    assert.equal(decoded.side.transform.originX.value, 50);
-    assert.equal(decoded.side.transform.originX.unit, STYLE_V2_UNIT.percent);
-    assert.equal(decoded.side.transform.originY.value, 50);
-    assert.equal(decoded.side.transform.originY.unit, STYLE_V2_UNIT.percent);
+    const tables = kernelTables(harness);
+    const transformRow = sideRowOf(shiftedWords, tables, 'transforms');
+    assert.equal(transformRow.originX.value, 50);
+    assert.equal(transformRow.originX.unit, STYLE_V2_UNIT.percent);
+    assert.equal(transformRow.originY.value, 50);
+    assert.equal(transformRow.originY.unit, STYLE_V2_UNIT.percent);
     // A declared transform keeps the textExtras row with the default typography values.
-    assert.ok(decoded.side.textExtras, 'declared transform keeps the default textExtras row');
-    assert.equal(decoded.side.textExtras.fontStyle, SIDE_V2_FONT_STYLE.normal);
-    assert.equal(decoded.side.textExtras.fontFamilyId, 0);
+    const textExtrasRow = sideRowOf(shiftedWords, tables, 'textExtras');
+    assert.ok(textExtrasRow, 'declared transform keeps the default textExtras row');
+    assert.equal(textExtrasRow.fontStyle, SIDE_V2_FONT_STYLE.normal);
+    assert.equal(textExtrasRow.fontFamilyId, 0);
     assert.equal(harness.getComputedBox(shifted).fontStyle, 'normal');
     // A node without any box-extras declaration emits no textExtras row.
     const plainWords = harness.getStyleRecordV2(plain);
-    const decodedPlain = decodeStyleRecordV2Fields(plainWords, kernelTables(harness));
-    assert.equal(decodedPlain.side.textExtras, null, 'irrelevant box channel and no fontFamily -> no textExtras row');
+    assert.equal(sideRowOf(plainWords, tables, 'textExtras'), null, 'irrelevant box channel and no fontFamily -> no textExtras row');
     assert.equal(harness.getComputedBox(plain).relevant, false);
     assert.equal(res.stylesV2.get(plain)[STYLE_V2_SIDE_REF.textExtras] >>> 0, 0);
   } finally {

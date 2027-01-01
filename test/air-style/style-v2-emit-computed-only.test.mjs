@@ -1,50 +1,36 @@
 /**
- * M495 StyleRecord v2 emitter computed-only pins (kernel path):
- *   - `src/air-style/style-record-v2-emit.mjs` carries ZERO v1 80-word slot
- *     reads (`readStyleF32(` / `readStyleU32(` / `readStyleI32(`) and no
- *     legacy slot table constants;
+ * M495 StyleRecord v2 kernel emission pins (kernel path):
  *   - kernel-resolved rows are valid 128-word v2 rows decodable by
- *     `decodeStyleRecordV2Strict` / `decodeStyleRecordV2Fields`, with typed
- *     side tables that binary round-trip identically and intern the expected
- *     transforms/shadows/backgroundLayers side refs;
- *   - `buildStyleRecordV2FromResolved` fails closed with a typed
- *     `StyleRecordV2EmitError` (`STYLE_V2_EMIT_ERROR.V1_RECORD_SNAPSHOT_UNSUPPORTED`)
- *     for legacy resolved snapshots — it never reads `.record` v1 slots;
- *   - a snapshot without a computedBag fails closed with
- *     `STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING`, and a direct
- *     `buildStyleRecordV2FromComputed` build is deterministic.
+ *     `decodeStyleRecordV2Strict`, with typed side tables that binary
+ *     round-trip identically and intern the expected transforms/shadows/
+ *     backgroundLayers side refs;
+ *   - resolved rows carry the CSS-spec literal paint/length/scalar values at
+ *     their contract words, and repeated resolutions are deterministic.
  */
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import {
-  STYLE_V2_EMIT_ERROR,
-  StyleRecordV2EmitError,
-  buildStyleRecordV2FromComputed,
-  buildStyleRecordV2FromResolved,
-  createComputedFieldBag,
-  createStyleRecordV2EmitContext,
-  decodeStyleRecordV2Fields,
-  emitStyleRecordV2ForNode,
-} from '../../src/air-style/style-record-v2-emit.mjs';
-import {
+  STYLE_V2_ENUM,
+  STYLE_V2_UNIT,
   STYLE_V2_WORD,
   decodeStyleRecordV2Strict,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
   SIDE_TABLE_KIND,
   SIDE_TABLE_REF_WORD,
+  STYLE_V2_PAINT_WORD,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import {
   decodeSideTablesV2,
   encodeSideTablesV2,
 } from '../../src/air-contracts/style-side-tables.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { doc, el } from './helpers.mjs';
 
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
-const EMIT_SOURCE_PATH = fileURLToPath(new URL('../../src/air-style/style-record-v2-emit.mjs', import.meta.url));
 
 const RULES = [
   {
@@ -230,16 +216,6 @@ function setup() {
   return { nodes, root, harness, res };
 }
 
-test('M495 emitter module carries zero v1 80-word slot reads', () => {
-  const source = readFileSync(EMIT_SOURCE_PATH, 'utf8');
-  assert.equal(/readStyleF32\s*\(/.test(source), false, 'readStyleF32( call sites must be gone');
-  assert.equal(/readStyleU32\s*\(/.test(source), false, 'readStyleU32( call sites must be gone');
-  assert.equal(/readStyleI32\s*\(/.test(source), false, 'readStyleI32( call sites must be gone');
-  assert.equal(/STYLE_U32/.test(source), false, 'STYLE_U32 legacy slot table must not be referenced');
-  assert.equal(/LEGACY_LENGTH_SLOTS|MARGIN_SLOTS|computedBagFromResolved/.test(source), false, 'legacy slot tables and the v1-to-bag normalizer must be deleted');
-  assert.equal(source.includes('\r'), false, 'emit module must keep LF line endings');
-});
-
 test('M495 kernel-resolved rows are valid 128-word v2 rows with typed side tables', () => {
   const { nodes, root, harness, res } = setup();
   try {
@@ -262,10 +238,11 @@ test('M495 kernel-resolved rows are valid 128-word v2 rows with typed side table
         gradientRegistrySize: Array.isArray(tables.gradients) ? tables.gradients.length : 0,
       });
       assert.equal(decoded.schemaRev, words[STYLE_V2_WORD.SCHEMA_REV], `${label}: schema rev decodes`);
-      const fields = decodeStyleRecordV2Fields(words, roundTripped);
-      assert.equal(fields.schemaRev, words[0], `${label}: decoded view schema rev`);
-      assert.ok(fields.enums.display >= 0, `${label}: decoded display enum`);
-      assert.ok(fields.scalars.fontSize.value > 0, `${label}: decoded fontSize scalar`);
+      assert.ok(readV2F32(words, STYLE_V2_WORD.FONT_SIZE_VALUE) > 0, `${label}: decoded fontSize scalar`);
+      for (const kind of SIDE_TABLE_KIND) {
+        const ref = words[SIDE_TABLE_REF_WORD[kind]] >>> 0;
+        if (ref !== 0) assert.ok(ref <= tables[kind].length, `${label}: ${kind} ref ${ref} resolves`);
+      }
       rows.set(node, words);
     }
 
@@ -297,58 +274,64 @@ test('M495 kernel-resolved rows are valid 128-word v2 rows with typed side table
   }
 });
 
-test('M495 buildStyleRecordV2FromResolved fails closed with a typed error (never reads .record)', () => {
-  const context = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
-  const legacyRecord = new Uint32Array(80);
-  const legacySnapshot = { record: legacyRecord, viewport: VIEWPORT };
-
-  assert.throws(
-    () => buildStyleRecordV2FromResolved(legacySnapshot, context),
-    (err) => err instanceof StyleRecordV2EmitError
-      && err instanceof TypeError
-      && err.code === STYLE_V2_EMIT_ERROR.V1_RECORD_SNAPSHOT_UNSUPPORTED
-      && err.field === 'record',
-    'legacy snapshot throws typed V1_RECORD_SNAPSHOT_UNSUPPORTED',
-  );
-  assert.throws(
-    () => buildStyleRecordV2FromResolved(null),
-    (err) => err instanceof StyleRecordV2EmitError
-      && err instanceof TypeError
-      && err.code === STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING,
-    'null input fails closed with the typed error',
-  );
-  assert.throws(
-    () => buildStyleRecordV2FromResolved({}),
-    (err) => err instanceof StyleRecordV2EmitError
-      && err instanceof TypeError
-      && err.code === STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING,
-    'snapshot without computedBag fails closed with COMPUTED_BAG_MISSING',
-  );
-
-  // Computed-bag wrapper: a caller passing a computed bag (directly or wrapped
-  // as `{ computedBag }`) emits the same row as the direct builder.
-  const bag = createComputedFieldBag();
-  const contextA = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
-  const contextB = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
-  const direct = buildStyleRecordV2FromComputed(bag, contextA);
-  const wrapped = buildStyleRecordV2FromResolved({ computedBag: bag }, contextB);
-  assert.deepEqual(Array.from(wrapped), Array.from(direct), 'computed-bag wrapper matches the direct builder');
-  assert.equal(direct[STYLE_V2_WORD.SCHEMA_REV], 1, 'default computed bag emits rev1');
-});
-
-test('M495 emitStyleRecordV2ForNode fails closed for a resolver without computed bags', () => {
-  const harness = createKernelTestHarness([{ selector: '.plain', declarations: { width: '10px' } }]);
+test('M495 kernel rows carry CSS-spec literal layout, paint and extras values at their contract words', () => {
+  const { nodes, harness } = setup();
   try {
-    const node = el('div', { className: 'plain' });
-    harness.resolveTree(doc([node]), { viewport: VIEWPORT });
-    assert.throws(
-      () => emitStyleRecordV2ForNode(harness, node, { viewport: VIEWPORT }),
-      (err) => err instanceof StyleRecordV2EmitError
-        && err.code === STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING
-        && err.field === 'resolver',
-      'kernel facade without _lookupSideEntry throws typed COMPUTED_BAG_MISSING',
-    );
+    const rich = harness.getStyleRecordV2(nodes.rich);
+    assert.equal(rich[STYLE_V2_WORD.DISPLAY], STYLE_V2_ENUM.display.flex, 'display: flex');
+    assert.equal(rich[STYLE_V2_WORD.POSITION], STYLE_V2_ENUM.position.relative, 'position: relative');
+    assert.equal(rich[STYLE_V2_WORD.WIDTH_UNIT], STYLE_V2_UNIT.px, 'width 250px unit');
+    assert.equal(readV2F32(rich, STYLE_V2_WORD.WIDTH_VALUE), 250, 'width 250px');
+    assert.equal(rich[STYLE_V2_WORD.HEIGHT_UNIT], STYLE_V2_UNIT.percent, 'height 50% unit');
+    assert.equal(readV2F32(rich, STYLE_V2_WORD.HEIGHT_VALUE), 50, 'height 50%');
+    assert.equal(rich[STYLE_V2_WORD.FLEX_DIRECTION], STYLE_V2_ENUM.flexDirection.column, 'flex-direction: column');
+    assert.equal(rich[STYLE_V2_WORD.OPACITY_KIND], 1, 'opacity kind set');
+    assert.ok(Math.abs(readV2F32(rich, STYLE_V2_WORD.OPACITY_VALUE) - 0.75) < 1e-6, 'opacity 0.75');
+    assert.equal(rich[STYLE_V2_WORD.Z_INDEX_KIND], 1, 'z-index integer kind');
+    assert.equal(rich[STYLE_V2_WORD.Z_INDEX_VALUE], 7, 'z-index 7');
+    assert.equal(rich[STYLE_V2_WORD.TEXT_ALIGN], STYLE_V2_ENUM.textAlign.center, 'text-align: center');
+    assert.equal(rich[STYLE_V2_WORD.WHITE_SPACE], STYLE_V2_ENUM.whiteSpace['pre-wrap'], 'white-space: pre-wrap');
+    // #112233 = (17, 34, 51) in f32 channels.
+    assert.equal(readV2F32(rich, STYLE_V2_PAINT_WORD.COLOR_R), Math.fround(17 / 255), 'color r');
+    assert.equal(readV2F32(rich, STYLE_V2_PAINT_WORD.COLOR_G), Math.fround(34 / 255), 'color g');
+    assert.equal(readV2F32(rich, STYLE_V2_PAINT_WORD.COLOR_B), Math.fround(51 / 255), 'color b');
+    assert.equal(readV2F32(rich, STYLE_V2_PAINT_WORD.COLOR_A), 1, 'color a');
+    assert.equal(readV2F32(rich, STYLE_V2_PAINT_WORD.FONT_WEIGHT), 600, 'font-weight 600');
+    assert.equal(readV2F32(rich, STYLE_V2_PAINT_WORD.LETTER_SPACING), 1.5, 'letter-spacing 1.5px');
+
+    const rev2 = harness.getStyleRecordV2(nodes.rev2);
+    assert.equal(rev2[0], 3, 'extras node carries the kernel rev3 tree schema rev');
+    const rev2Decoded = decodeStyleRecordV2Strict(rev2);
+    assert.equal(rev2Decoded.mixBlendModeKeyword, 'multiply', 'rev2 mix-blend-mode payload');
+    assert.equal(rev2Decoded.isolationKeyword, 'isolate', 'rev2 isolation payload');
+    assert.equal(rev2Decoded.textDecoration.keyword, 'underline line-through', 'rev2 text-decoration payload');
+    const rev3 = harness.getStyleRecordV2(nodes.rev3);
+    assert.equal(rev3[0], 3, 'rev3 node emits schema rev 3');
+    assert.equal(rev3[STYLE_V2_WORD.WIDTH_UNIT], STYLE_V2_UNIT.px, 'rev3 width unit');
+    assert.equal(readV2F32(rev3, STYLE_V2_WORD.WIDTH_VALUE), 123, 'rev3 width 123px');
   } finally {
     harness.dispose();
+  }
+});
+
+test('M495 kernel resolution is deterministic across independent sessions', () => {
+  const a = setup();
+  const b = setup();
+  try {
+    for (const node of [a.nodes.rich, a.nodes.rev2, a.nodes.rev3, a.nodes.grid, a.nodes.table, a.nodes.plain]) {
+      const label = node.className;
+      const other = b.nodes[label];
+      const wordsA = a.harness.getStyleRecordV2(node);
+      const wordsB = b.harness.getStyleRecordV2(other);
+      assert.deepEqual(Array.from(wordsA), Array.from(wordsB), `${label}: identical 128-word row across sessions`);
+    }
+    assert.deepEqual(
+      Array.from(encodeSideTablesV2(asv2Of(a.harness.getStyleRecordV2SideTables()))),
+      Array.from(encodeSideTablesV2(asv2Of(b.harness.getStyleRecordV2SideTables()))),
+      'identical side-table bytes across sessions',
+    );
+  } finally {
+    a.harness.dispose();
+    b.harness.dispose();
   }
 });

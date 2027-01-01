@@ -47,12 +47,6 @@ import {
   encodeSideTablesV2,
 } from '../../src/air-contracts/style-side-tables.mjs';
 import {
-  buildStyleRecordV2FromResolved,
-  createComputedFieldBag,
-  createStyleRecordV2EmitContext,
-  decodeStyleRecordV2Fields,
-} from '../../src/air-style/style-record-v2-emit.mjs';
-import {
   displayOverrideCodeFromLegacyCode,
   expectedTransformPctFlags,
   textOverflowCode,
@@ -66,10 +60,6 @@ const VP = { width: 1000, height: 800 };
 
 function f32bits(value) {
   return new Uint32Array(new Float32Array([value]).buffer)[0] >>> 0;
-}
-
-function baseBag(overrides = {}) {
-  return { ...createComputedFieldBag(), ...overrides };
 }
 
 const DISPLAY_CASES = [
@@ -316,12 +306,13 @@ test('M167 rev1 only extends word 0 and 120..125: words 1..119 and side rows mat
       }
       const rev0Decoded = decodeStyleRecordV2Strict(rev0Words);
       assert.equal(rev0Decoded.schemaRev, STYLE_RECORD_V2_SCHEMA_REV, `${cls}: strict rev0 decode accepts words 1..119`);
-
-      const rev1View = decodeStyleRecordV2Fields(runtimeWords, runtimeTables);
-      const rev0View = decodeStyleRecordV2Fields(rev0Words, runtimeTables);
-      for (const key of ['lengths', 'enums', 'scalars', 'order', 'aspectRatio', 'lineHeight', 'zIndex', 'paint', 'sideRefs', 'side']) {
-        assert.deepEqual(rev1View[key], rev0View[key], `${cls}: decoded ${key} unchanged by rev1`);
-      }
+      assert.equal(rev0Decoded.displayOverride, 0, `${cls}: rev0 view carries no rev1 payload`);
+      assert.equal(rev0Decoded.textOverflow, 0, `${cls}: rev0 view textOverflow unset`);
+      assert.equal(rev0Decoded.transformPctFlags, 0, `${cls}: rev0 view transformPctFlags unset`);
+      const rev1Decoded = decodeStyleRecordV2Strict(runtimeWords, {
+        expectedTransformPctFlags: runtimeWords[STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS],
+      });
+      assert.equal(rev1Decoded.schemaRev, STYLE_RECORD_V2_SCHEMA_REV_V1, `${cls}: strict rev1 decode accepts the row`);
     }
 
     const byClass = new Map(classes.map((cls, i) => [cls, nodes[i]]));
@@ -379,42 +370,6 @@ test('M167 rev1 only extends word 0 and 120..125: words 1..119 and side rows mat
   } finally {
     harness.dispose();
   }
-});
-
-test('M167 direct builder: resolved textOverflow / verticalAlign produce rev1 words and reject malformed input', () => {
-  const ctx = createStyleRecordV2EmitContext({ viewport: VP });
-  const words = buildStyleRecordV2FromResolved({ computedBag: baseBag({
-    textOverflow: 'ellipsis',
-    verticalAlign: '25%',
-  }) }, ctx);
-  assert.equal(words[STYLE_V2_WORD.SCHEMA_REV], STYLE_RECORD_V2_SCHEMA_REV_V1);
-  assert.equal(words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE], STYLE_V2_REV1_DISPLAY_OVERRIDE.block, 'fresh legacy record defaults to block display');
-  assert.equal(words[STYLE_V2_REV1_WORD.TEXT_OVERFLOW], STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis);
-  assert.equal(words[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT], STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.percent);
-  assert.equal(words[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE], f32bits(25));
-  assert.equal(words[STYLE_V2_REV1_WORD.FONT_CHAIN_ID], 0);
-  assert.equal(words[STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS], 0);
-  decodeStyleRecordV2Strict(words, { expectedTransformPctFlags: 0 });
-
-  // Unknown raw effective strings stay unset (fail-closed to 0), never throw.
-  const unset = buildStyleRecordV2FromResolved({ computedBag: baseBag({
-    textOverflow: 'clip ellipsis',
-    verticalAlign: 'calc(1px + 2px)',
-  }) }, createStyleRecordV2EmitContext({ viewport: VP }));
-  assert.equal(unset[121], 0);
-  assert.equal(unset[122], 0);
-  assert.equal(unset[123], 0);
-  decodeStyleRecordV2Strict(unset, { expectedTransformPctFlags: 0 });
-
-  // Out-of-range legacy display code still throws RangeError (fail-closed).
-  assert.throws(
-    () => buildStyleRecordV2FromResolved({ computedBag: baseBag({ display: 99 }) }, createStyleRecordV2EmitContext({ viewport: VP })),
-    /out of range|displayOverride/,
-  );
-  assert.throws(
-    () => buildStyleRecordV2FromResolved({ record: new Uint32Array(80) }, ctx),
-    /legacy v1 record snapshots are unsupported/,
-  );
 });
 
 test('M167 fail-closed fallback: unrepresentable styles keep getStyleRecordV2Error and strict decoders reject bad rev0/rev1 records', () => {
