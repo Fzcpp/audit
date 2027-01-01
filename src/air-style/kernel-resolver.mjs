@@ -335,7 +335,7 @@ const UNSUPPORTED_METHOD_REASONS = Object.freeze({
   setRules: 'rules are APR1 bytes fixed at construction (no runtime APR1 encoder); create a new resolver with the new APR1 bytes',
 });
 
-// Mirrors STYLE_V2_PAINT_WORD in style-record-v2-emit.mjs (words 86..107).
+// Mirrors STYLE_V2_PAINT_WORD (Rust typed_style_v2 words 86..107 emitted by air_style_resolve).
 const V2_PAINT_LETTER_SPACING = 105;
 const V2_PAINT_FONT_WEIGHT = 106;
 

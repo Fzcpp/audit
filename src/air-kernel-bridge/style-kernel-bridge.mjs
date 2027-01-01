@@ -2256,8 +2256,8 @@ function mapUst1SideTables(decoded) {
 
 /**
  * Decode a non-canonical UST1 v1 side-table stream (the live
- * `air_style_side_bytes_ptr/len` payload) into the raw JS emitter row shapes
- * (`style-record-v2-emit.mjs` `context.tables`, including the M236 gridTracks
+ * `air_style_side_bytes_ptr/len` payload) into the raw JS row shapes that
+ * mirror the Rust `air_style_resolve` emitter tables (including the M236 gridTracks
  * rows with autoFlow / placement GridLines / flags / autoColumns / autoRows)
  * plus the string intern pools (`resources`, `fontFamilies`, `keyframes`,
  * `properties`, and the optional `gridLineNames` pool when named grid lines
