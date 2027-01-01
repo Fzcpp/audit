@@ -241,8 +241,9 @@ test('M250 corpus resolve: 128-word rev1 rows + UST1 side tables over the docume
   // override wins over .card's 250px), #112233 color, 18px/1.5 font, 0.75
   // opacity, z-index 5 ([data-tags~="hot"] wins over .card's 7), 1.5px
   // letter-spacing, centered text, 4px border-left, 10px margin-top. The
-  // cascade folds padding: 1em against the inherited parent font-size (16px),
-  // the same folding the legacy JS resolver applied.
+  // cascade folds padding: 1em against the element's own 18px font-size
+  // (CSS element-own em base), unlike the legacy JS resolver which folded
+  // against the inherited parent 16px font-size.
   const card = elements.find((node) => String(node.className || '').includes('card'));
   const cardFields = decodeFields(result.stylesV2.get(card), tables);
   assert.equal(cardFields.enums.display, STYLE_V2_ENUM.display.flex, '.card display flex');
@@ -256,7 +257,7 @@ test('M250 corpus resolve: 128-word rev1 rows + UST1 side tables over the docume
   assert.equal(cardFields.zIndex.value, 5, '.card z-index 5 via [data-tags~="hot"]');
   assert.equal(cardFields.paint.letterSpacing, 1.5, '.card letter-spacing 1.5px');
   assert.equal(cardFields.enums.textAlign, STYLE_V2_ENUM.textAlign.center, '.card text-align center');
-  assert.equal(cardFields.lengths.paddingTop.value, 16, '.card padding-top 1em folds against parent 16px font-size');
+  assert.equal(cardFields.lengths.paddingTop.value, 18, '.card padding-top 1em folds against own 18px font-size');
   assert.equal(cardFields.lengths.marginTop.value, 10, '.card margin-top 10px');
   assert.equal(cardFields.lengths.borderLeftWidth.value, 4, '.card border-left-width 4px');
 
