@@ -7,9 +7,11 @@ import assert from 'node:assert/strict';
 
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import {
+  INSTANCE_STRIDE_FLOATS,
+  ITEM_STRIDE_FLOATS,
   SceneBuilder,
-  assertParity,
   decodeItemRows,
+  fround,
   loadKernel,
   runKernelTables,
 } from './helpers.mjs';
@@ -21,6 +23,9 @@ const STATUS_UNSUPPORTED_FEATURE = 3;
 const KIND_LINEAR_GRAD = 2;
 const KIND_RADIAL_GRAD = 3;
 const ROLE_GRADIENT = 4;
+const GRAD_TABLE_INITIAL_TEXELS = 16;
+const GRAD_TABLE_INITIAL_FLOATS = GRAD_TABLE_INITIAL_TEXELS * 4;
+const MATRIX_IDENTITY = [1, 0, 0, 1, 0, 0, 0, 0];
 
 const len = (unit, value, pxTerm = 0) => ({ unit, value, pxTerm });
 const unsetLen = () => len(0, 0, 0);
@@ -31,6 +36,7 @@ const COLOR_AMBER = [1, 176 / 255, 58 / 255, 0.1];
 const COLOR_TRANSPARENT = [0, 0, 0, 0];
 const COLOR_RED = [1, 0, 0, 1];
 const COLOR_BLUE = [0, 0, 1, 1];
+const AMBER_F32 = COLOR_AMBER.map((v) => fround(v));
 
 function baseDoc() {
   return {
@@ -161,6 +167,65 @@ function expectedEllipse(w, h, cxPct, cyPct) {
   return { rx: baseRx * k, ry: baseRy * k, cx, cy };
 }
 
+function instanceRow(result, index) {
+  const base = index * INSTANCE_STRIDE_FLOATS;
+  return Array.from(result.instances.slice(base, base + INSTANCE_STRIDE_FLOATS));
+}
+
+function assertPlanShape(result, { label, itemCount, batches, ranges }) {
+  assert.equal(result.status, STATUS_OK, `${label}: status`);
+  assert.equal(result.planVersion, 1, `${label}: plan version`);
+  assert.equal(result.itemCount, itemCount, `${label}: item count`);
+  assert.equal(result.instanceCount, itemCount, `${label}: instance count`);
+  assert.equal(result.batchCount, batches.length / 8, `${label}: batch count`);
+  assert.equal(result.items.length, itemCount * ITEM_STRIDE_FLOATS, `${label}: item table length`);
+  assert.equal(result.itemMatrices.length, itemCount * 8, `${label}: item matrix table length`);
+  assert.equal(result.itemInstanceRanges.length, itemCount * 2, `${label}: range table length`);
+  assert.deepEqual(
+    Array.from(result.itemMatrices),
+    Array.from({ length: itemCount }, () => MATRIX_IDENTITY).flat(),
+    `${label}: identity item matrices`,
+  );
+  assert.deepEqual(Array.from(result.itemInstanceRanges), ranges, `${label}: item instance ranges`);
+  assert.deepEqual(Array.from(result.batches), batches, `${label}: batches`);
+}
+
+// The uGradTable stores 2 texels / 8 floats per stop as
+// [r, g, b, a, offset, 0, 0, 0] over the initial 16-texel capacity.
+function assertKernelGradTable(result, stops, label) {
+  const g = result.gradTable;
+  assert.equal(g.present, true, `${label}: grad table present`);
+  assert.equal(g.version, 1, `${label}: grad table version`);
+  assert.equal(g.width, GRAD_TABLE_INITIAL_TEXELS, `${label}: grad table initial width`);
+  assert.equal(g.len, GRAD_TABLE_INITIAL_FLOATS, `${label}: grad table float length`);
+  assert.equal(g.len, g.width * 4, `${label}: width * 4 == len`);
+  assert.equal(g.stopCount, stops.length, `${label}: grad table stopCount`);
+  assert.equal(g.usedTexels, stops.length * 2, `${label}: grad table usedTexels`);
+  assert.equal(g.usedTexels, g.stopCount * 2, `${label}: stopCount * 2 == usedTexels`);
+  const expected = new Array(GRAD_TABLE_INITIAL_FLOATS).fill(0);
+  for (let i = 0; i < stops.length; i += 1) {
+    const { offset, color } = stops[i];
+    const base = i * 8;
+    expected[base] = fround(color[0]);
+    expected[base + 1] = fround(color[1]);
+    expected[base + 2] = fround(color[2]);
+    expected[base + 3] = fround(color[3]);
+    expected[base + 4] = fround(offset);
+  }
+  assert.deepEqual(Array.from(g.data), expected, `${label}: grad table data`);
+}
+
+function assertRadialInstance(result, index, row, label) {
+  const inst = instanceRow(result, index);
+  assert.deepEqual(inst.slice(0, 4), row.rect, `${label}: instance ${index} rect`);
+  assert.deepEqual(inst.slice(16, 20), row.color, `${label}: instance ${index} color`);
+  assert.equal(inst[20], row.kind, `${label}: instance ${index} kind`);
+  assert.equal(inst[22], row.auxHandle, `${label}: instance ${index} aux`);
+  assert.equal(inst[23], row.flags, `${label}: instance ${index} flags`);
+  assert.deepEqual(inst.slice(24, 28), row.extra, `${label}: instance ${index} radial geometry`);
+  assert.deepEqual(inst.slice(36, 40), row.uvRect, `${label}: instance ${index} grad table slice`);
+}
+
 test('radial center/shape: circle at 80% 24% resolves farthest-corner geometry (legacy GRAD_REF)', async () => {
   const kernel = await kernelPromise;
   const b = new SceneBuilder({ width: 300, height: 200 });
@@ -192,16 +257,32 @@ test('radial center/shape: circle at 80% 24% resolves farthest-corner geometry (
     STATUS_OK,
     `status (feature=${result.unsupportedFeature}, node=${result.unsupportedNode}, error=${result.protocolError})`,
   );
-  assertParity(scene, result, 'radial circle at 80% 24%');
+  assertPlanShape(result, {
+    label: 'radial circle at 80% 24%',
+    itemCount: 1,
+    batches: [0, 1, KIND_RADIAL_GRAD, 0, 1, 0, 0, 176],
+    ranges: [0, 1],
+  });
+  assertKernelGradTable(result, [
+    { offset: 0, color: COLOR_AMBER },
+    { offset: 0.4, color: COLOR_TRANSPARENT },
+  ], 'radial circle at 80% 24%');
   const rows = decodeItemRows(result.items);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].kind, KIND_RADIAL_GRAD);
   assert.equal(rows[0].role, ROLE_GRADIENT);
+  assert.equal(rows[0].nodeId, 71);
+  assert.deepEqual(rows[0].rect, [10, 10, 80, 40]);
+  assert.equal(rows[0].auxHandle, 0);
+  assert.deepEqual(rows[0].color, AMBER_F32);
+  assert.deepEqual(rows[0].uvRect, [0, 2, 0, 0]);
+  assert.deepEqual(rows[0].radius, [0, 0, 0, 0]);
   const expected = expectedCircle(80, 40, 80, 24);
   f32Close(rows[0].extra[0], expected.rx, 1e-3, 'circle rx');
   f32Close(rows[0].extra[1], expected.ry, 1e-3, 'circle ry');
   f32Close(rows[0].extra[2], expected.cx, 1e-3, 'circle cx');
   f32Close(rows[0].extra[3], expected.cy, 1e-3, 'circle cy');
+  assertRadialInstance(result, 0, rows[0], 'radial circle at 80% 24%');
   freeHandle(kernel, result);
 });
 
@@ -236,15 +317,31 @@ test('radial center/shape: ellipse at 50% 34% resolves non-default vertical cent
     STATUS_OK,
     `status (feature=${result.unsupportedFeature}, node=${result.unsupportedNode}, error=${result.protocolError})`,
   );
-  assertParity(scene, result, 'radial ellipse at 50% 34%');
+  assertPlanShape(result, {
+    label: 'radial ellipse at 50% 34%',
+    itemCount: 1,
+    batches: [0, 1, KIND_RADIAL_GRAD, 0, 1, 0, 0, 176],
+    ranges: [0, 1],
+  });
+  assertKernelGradTable(result, [
+    { offset: 0, color: COLOR_RED },
+    { offset: 1, color: COLOR_BLUE },
+  ], 'radial ellipse at 50% 34%');
   const rows = decodeItemRows(result.items);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].kind, KIND_RADIAL_GRAD);
+  assert.equal(rows[0].role, ROLE_GRADIENT);
+  assert.equal(rows[0].nodeId, 72);
+  assert.deepEqual(rows[0].rect, [10, 10, 80, 40]);
+  assert.equal(rows[0].auxHandle, 0);
+  assert.deepEqual(rows[0].color, [1, 0, 0, 1]);
+  assert.deepEqual(rows[0].uvRect, [0, 2, 0, 0]);
   const expected = expectedEllipse(80, 40, 50, 34);
   f32Close(rows[0].extra[0], expected.rx, 1e-3, 'ellipse rx');
   f32Close(rows[0].extra[1], expected.ry, 1e-3, 'ellipse ry');
   f32Close(rows[0].extra[2], expected.cx, 1e-3, 'ellipse cx');
   f32Close(rows[0].extra[3], expected.cy, 1e-3, 'ellipse cy');
+  assertRadialInstance(result, 0, rows[0], 'radial ellipse at 50% 34%');
   freeHandle(kernel, result);
 });
 
@@ -300,16 +397,51 @@ test('radial center/shape: ellipse at 50% 55% inside 2-layer linear+radial backg
     STATUS_OK,
     `status (feature=${result.unsupportedFeature}, node=${result.unsupportedNode}, error=${result.protocolError})`,
   );
-  assertParity(scene, result, 'linear + radial ellipse at 50% 55%');
+  assertPlanShape(result, {
+    label: 'linear + radial ellipse at 50% 55%',
+    itemCount: 2,
+    batches: [0, 2, 0xFFFFFFFF, 0, 1, 0, 0, 352],
+    ranges: [0, 1, 1, 1],
+  });
+  // Background layers emit back-to-front: the radial layer (index 1) is item 0
+  // and interns its stops first, the linear layer is item 1 at stopBase 2.
+  assertKernelGradTable(result, [
+    { offset: 0, color: COLOR_AMBER },
+    { offset: 1, color: COLOR_TRANSPARENT },
+    { offset: 0, color: COLOR_RED },
+    { offset: 1, color: COLOR_BLUE },
+  ], 'linear + radial ellipse at 50% 55%');
   const rows = decodeItemRows(result.items);
   assert.equal(rows.length, 2);
   assert.equal(rows[0].kind, KIND_RADIAL_GRAD);
   assert.equal(rows[1].kind, KIND_LINEAR_GRAD);
+  assert.equal(rows[0].role, ROLE_GRADIENT);
+  assert.equal(rows[1].role, ROLE_GRADIENT);
+  assert.deepEqual(rows.map((row) => row.nodeId), [73, 73]);
+  assert.deepEqual(rows.map((row) => row.rect), [
+    [20, 10, 140, 90],
+    [20, 10, 140, 90],
+  ]);
+  assert.deepEqual(rows[0].color, AMBER_F32);
+  assert.deepEqual(rows[1].color, [1, 0, 0, 1]);
+  assert.equal(rows[0].auxHandle, -1);
+  assert.equal(rows[1].auxHandle, -1);
+  assert.deepEqual(rows[0].uvRect, [0, 2, 0, 0]);
+  assert.equal(rows[1].uvRect, null);
+  assert.deepEqual(rows[1].extra, [90, 2, 2, 0]);
   const expected = expectedEllipse(140, 90, 50, 55);
   f32Close(rows[0].extra[0], expected.rx, 1e-3, 'layer ellipse rx');
   f32Close(rows[0].extra[1], expected.ry, 1e-3, 'layer ellipse ry');
   f32Close(rows[0].extra[2], expected.cx, 1e-3, 'layer ellipse cx');
   f32Close(rows[0].extra[3], expected.cy, 1e-3, 'layer ellipse cy');
+  assertRadialInstance(result, 0, rows[0], 'linear + radial ellipse at 50% 55%');
+  const linearInst = instanceRow(result, 1);
+  assert.deepEqual(linearInst.slice(0, 4), [20, 10, 140, 90]);
+  assert.deepEqual(linearInst.slice(16, 20), [1, 0, 0, 1]);
+  assert.equal(linearInst[20], KIND_LINEAR_GRAD);
+  assert.equal(linearInst[22], -1);
+  assert.equal(linearInst[23], 0);
+  assert.deepEqual(linearInst.slice(24, 28), [90, 2, 2, 0]);
   freeHandle(kernel, result);
 });
 
@@ -350,16 +482,32 @@ test('radial center/shape: px/% centers and explicit size kind resolve exact rad
     STATUS_OK,
     `status (feature=${result.unsupportedFeature}, node=${result.unsupportedNode}, error=${result.protocolError})`,
   );
-  assertParity(scene, result, 'radial px/% center + explicit size');
+  assertPlanShape(result, {
+    label: 'radial px/% center + explicit size',
+    itemCount: 1,
+    batches: [0, 1, KIND_RADIAL_GRAD, 0, 1, 0, 0, 176],
+    ranges: [0, 1],
+  });
+  assertKernelGradTable(result, [
+    { offset: 0, color: COLOR_AMBER },
+    { offset: 1, color: COLOR_TRANSPARENT },
+  ], 'radial px/% center + explicit size');
   const rows = decodeItemRows(result.items);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].kind, KIND_RADIAL_GRAD);
+  assert.equal(rows[0].role, ROLE_GRADIENT);
+  assert.equal(rows[0].nodeId, 74);
+  assert.deepEqual(rows[0].rect, [0, 0, 100, 80]);
+  assert.equal(rows[0].auxHandle, 0);
+  assert.deepEqual(rows[0].color, AMBER_F32);
+  assert.deepEqual(rows[0].uvRect, [0, 2, 0, 0]);
   // Explicit sizes bypass farthest-corner: rx = 50% of 100, ry = 12px.
   f32Close(rows[0].extra[0], 50, 1e-4, 'explicit rx');
   f32Close(rows[0].extra[1], 12, 1e-4, 'explicit ry');
   // Center: 20px from left on a 100px box -> cx = -30; 34% of 80px -> cy = -12.8.
   f32Close(rows[0].extra[2], -30, 1e-4, 'px center cx');
   f32Close(rows[0].extra[3], -12.8, 1e-4, 'percent center cy');
+  assertRadialInstance(result, 0, rows[0], 'radial px/% center + explicit size');
   freeHandle(kernel, result);
 });
 
@@ -400,14 +548,30 @@ test('radial center/shape: explicit percent sizes 75% 70% resolve box-relative r
     STATUS_OK,
     `status (feature=${result.unsupportedFeature}, node=${result.unsupportedNode}, error=${result.protocolError})`,
   );
-  assertParity(scene, result, 'radial explicit 75% 70%');
+  assertPlanShape(result, {
+    label: 'radial explicit 75% 70%',
+    itemCount: 1,
+    batches: [0, 1, KIND_RADIAL_GRAD, 0, 1, 0, 0, 176],
+    ranges: [0, 1],
+  });
+  assertKernelGradTable(result, [
+    { offset: 0, color: COLOR_AMBER },
+    { offset: 1, color: COLOR_TRANSPARENT },
+  ], 'radial explicit 75% 70%');
   const rows = decodeItemRows(result.items);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].kind, KIND_RADIAL_GRAD);
+  assert.equal(rows[0].role, ROLE_GRADIENT);
+  assert.equal(rows[0].nodeId, 76);
+  assert.deepEqual(rows[0].rect, [0, 0, 120, 80]);
+  assert.equal(rows[0].auxHandle, 0);
+  assert.deepEqual(rows[0].color, AMBER_F32);
+  assert.deepEqual(rows[0].uvRect, [0, 2, 0, 0]);
   f32Close(rows[0].extra[0], 0.75 * 120, 1e-4, 'explicit rx 75% of width');
   f32Close(rows[0].extra[1], 0.7 * 80, 1e-4, 'explicit ry 70% of height');
   f32Close(rows[0].extra[2], 0, 1e-4, 'explicit cx');
   f32Close(rows[0].extra[3], 0, 1e-4, 'explicit cy');
+  assertRadialInstance(result, 0, rows[0], 'radial explicit 75% 70%');
   freeHandle(kernel, result);
 });
 
@@ -448,14 +612,30 @@ test('radial center/shape: explicit 120% 90% sizes at 50% 38% resolve box-relati
     STATUS_OK,
     `status (feature=${result.unsupportedFeature}, node=${result.unsupportedNode}, error=${result.protocolError})`,
   );
-  assertParity(scene, result, 'radial explicit 120% 90% at 50% 38%');
+  assertPlanShape(result, {
+    label: 'radial explicit 120% 90% at 50% 38%',
+    itemCount: 1,
+    batches: [0, 1, KIND_RADIAL_GRAD, 0, 1, 0, 0, 176],
+    ranges: [0, 1],
+  });
+  assertKernelGradTable(result, [
+    { offset: 0, color: COLOR_AMBER },
+    { offset: 1, color: COLOR_TRANSPARENT },
+  ], 'radial explicit 120% 90% at 50% 38%');
   const rows = decodeItemRows(result.items);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].kind, KIND_RADIAL_GRAD);
+  assert.equal(rows[0].role, ROLE_GRADIENT);
+  assert.equal(rows[0].nodeId, 77);
+  assert.deepEqual(rows[0].rect, [0, 0, 120, 80]);
+  assert.equal(rows[0].auxHandle, 0);
+  assert.deepEqual(rows[0].color, AMBER_F32);
+  assert.deepEqual(rows[0].uvRect, [0, 2, 0, 0]);
   f32Close(rows[0].extra[0], 1.2 * 120, 1e-4, 'explicit rx 120% of width');
   f32Close(rows[0].extra[1], 0.9 * 80, 1e-4, 'explicit ry 90% of height');
   f32Close(rows[0].extra[2], 0, 1e-4, 'explicit cx');
   f32Close(rows[0].extra[3], (0.38 - 0.5) * 80, 1e-4, 'explicit cy');
+  assertRadialInstance(result, 0, rows[0], 'radial explicit 120% 90% at 50% 38%');
   freeHandle(kernel, result);
 });
 
