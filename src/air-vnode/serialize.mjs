@@ -27,14 +27,31 @@ import { canonicalAttrName, canonicalSvgTagName } from './helpers.mjs';
 // Serializers emit NBSP as &nbsp; (HTML fragment serialization), so a
 // parse->serialize->parse round trip preserves U+00A0 and stays byte stable.
 const ESCAPE_TEXT_FIRST_RE = /[&<>\u00a0]/;
+// HOTB11: escapeText/escapeAttr are pure string functions (same input, same
+// output, no DOM state), so short strings get a bounded memo. Long inputs skip
+// the memo so cache entries stay small; the memo clears when it fills.
+const ESCAPE_MEMO_MAX = 512;
+const ESCAPE_MEMO_MAX_INPUT = 128;
+const ESCAPE_TEXT_MEMO = new Map();
+const ESCAPE_ATTR_MEMO = new Map();
+function escapeMemoPut(memo, key, value) {
+  if (memo.size >= ESCAPE_MEMO_MAX) memo.clear();
+  memo.set(key, value);
+  return value;
+}
 export function escapeText(s) {
   // HOT03: same verdict as the chained-replace oracle (native first-special
   // search, then one manual pass), but the pass copies untouched runs with
   // slice() chunks after a charCodeAt scan instead of concatenating one
   // string per source char.
   const str = String(s);
+  const cacheable = str.length <= ESCAPE_MEMO_MAX_INPUT;
+  if (cacheable) {
+    const hit = ESCAPE_TEXT_MEMO.get(str);
+    if (hit !== undefined) return hit;
+  }
   const first = str.search(ESCAPE_TEXT_FIRST_RE);
-  if (first < 0) return str;
+  if (first < 0) return cacheable ? escapeMemoPut(ESCAPE_TEXT_MEMO, str, str) : str;
   const n = str.length;
   let out = '';
   let start = 0;
@@ -49,14 +66,20 @@ export function escapeText(s) {
     out += str.slice(start, i) + rep;
     start = i + 1;
   }
-  return out + str.slice(start);
+  const result = out + str.slice(start);
+  return cacheable ? escapeMemoPut(ESCAPE_TEXT_MEMO, str, result) : result;
 }
 const ESCAPE_ATTR_FIRST_RE = /[&"\u00a0]/;
 export function escapeAttr(s) {
   // HOT03: same shape as escapeText; oracle = & " NBSP only.
   const str = String(s);
+  const cacheable = str.length <= ESCAPE_MEMO_MAX_INPUT;
+  if (cacheable) {
+    const hit = ESCAPE_ATTR_MEMO.get(str);
+    if (hit !== undefined) return hit;
+  }
   const first = str.search(ESCAPE_ATTR_FIRST_RE);
-  if (first < 0) return str;
+  if (first < 0) return cacheable ? escapeMemoPut(ESCAPE_ATTR_MEMO, str, str) : str;
   const n = str.length;
   let out = '';
   let start = 0;
@@ -70,7 +93,8 @@ export function escapeAttr(s) {
     out += str.slice(start, i) + rep;
     start = i + 1;
   }
-  return out + str.slice(start);
+  const result = out + str.slice(start);
+  return cacheable ? escapeMemoPut(ESCAPE_ATTR_MEMO, str, result) : result;
 }
 function entityTable(cpMap) {
   const out = { __proto__: null };
