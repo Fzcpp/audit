@@ -99,6 +99,7 @@ import {
   expandOutlineSpecs,
   expandFormControlSpecs,
   expandShadowSpecs,
+  writeInstanceWithPerSideBorders,
   ensureGradientTableGLTexture,
   normalizeGradientTableInput,
   ensureClipTableGLTexture,
@@ -145,6 +146,110 @@ export const RENDER_ERROR_CODES = Object.freeze({
 // repack must never run on it even when `items.length === count` (e.g. a
 // gradient-only frame where every item expanded to exactly one instance).
 export const KERNEL_EXPANDED_INSTANCE_STREAM = 'kernel-expanded';
+
+function expandKernelStreamPerSideBorders(instances, drawCount, planItems, metaItems, ranges) {
+  if (!ArrayBuffer.isView(instances) || drawCount <= 0) return null;
+  const stride = INSTANCE_STRIDE_FLOATS;
+  const itemsArr = Array.isArray(planItems) && planItems.length > 0 ? planItems : (Array.isArray(metaItems) ? metaItems : null);
+  if (!itemsArr) return null;
+  const ownerOfInst = new Int32Array(drawCount).fill(-1);
+  const countOfRow = new Int32Array(Math.max(itemsArr.length, 0));
+  let rangesOk = false;
+  if (ranges && (ArrayBuffer.isView(ranges) || Array.isArray(ranges)) && ranges.length >= itemsArr.length * 2) {
+    let expectedStart = 0;
+    let valid = true;
+    for (let r = 0; r < itemsArr.length; r += 1) {
+      const st = Number(ranges[r * 2]) >>> 0;
+      const ct = Number(ranges[r * 2 + 1]) >>> 0;
+      if (st !== expectedStart || ct < 1) { valid = false; break; }
+      expectedStart += ct;
+      countOfRow[r] = ct;
+    }
+    if (valid && expectedStart === drawCount) {
+      for (let r = 0; r < itemsArr.length; r += 1) {
+        const st = Number(ranges[r * 2]) >>> 0;
+        const ct = Number(ranges[r * 2 + 1]) >>> 0;
+        for (let k = 0; k < ct; k += 1) ownerOfInst[st + k] = r;
+      }
+      rangesOk = true;
+    }
+  }
+  if (!rangesOk) {
+    if (itemsArr.length !== drawCount) return null;
+    for (let i = 0; i < drawCount; i += 1) { ownerOfInst[i] = i; countOfRow[i] = 1; }
+  }
+
+  let outBuf = new Float32Array(Math.max(drawCount, 16) * stride);
+  let outCount = 0;
+  let outMeta = [];
+  let anyExpanded = false;
+  const ensureCap = (extraInstances) => {
+    if ((outCount + extraInstances) * stride > outBuf.length) {
+      const grown = new Float32Array(Math.max(outBuf.length * 2, (outCount + extraInstances + 16) * stride));
+      grown.set(outBuf.subarray(0, outCount * stride));
+      outBuf = grown;
+    }
+  };
+  const pushOrig = (srcOff, mItem) => {
+    ensureCap(1);
+    outBuf.set(instances.subarray(srcOff, srcOff + stride), outCount * stride);
+    outMeta.push(mItem);
+    outCount += 1;
+  };
+  for (let i = 0; i < drawCount; i += 1) {
+    const rowIdx = ownerOfInst[i];
+    const it = rowIdx >= 0 ? itemsArr[rowIdx] : null;
+    const rowInstCount = rowIdx >= 0 ? countOfRow[rowIdx] : 1;
+    const need = it && rowInstCount === 1
+      && (planItemHasNonUniformBorderWidths(it) || planItemHasNonUniformBorderColors(it));
+    if (!need) { pushOrig(i * stride, it); continue; }
+    const o = i * stride;
+    const spec = {
+      kind: Math.round(Number(instances[o + 20]) || RENDER_KIND.BOX),
+      role: typeof it.role === 'string' ? it.role : undefined,
+      rect: Array.from(instances.subarray(o, o + 4)),
+      radius: Array.from(instances.subarray(o + 12, o + 16)),
+      radiusY: Array.from(instances.subarray(o + 40, o + 44)),
+      color: Array.from(instances.subarray(o + 16, o + 20)),
+      aPosSize: instances.subarray(o, o + 4),
+      aMatLoc1: instances.subarray(o + 4, o + 8),
+      aMatLoc2: instances.subarray(o + 8, o + 12),
+      aRadius: instances.subarray(o + 12, o + 16),
+      aColor: Array.from(instances.subarray(o + 16, o + 20)),
+      aParams: instances.subarray(o + 20, o + 24),
+      aExtra: instances.subarray(o + 24, o + 28),
+      aBorderColor: Array.from(instances.subarray(o + 28, o + 32)),
+      aClipRect: instances.subarray(o + 32, o + 36),
+      aUVRect: instances.subarray(o + 36, o + 40),
+      aRadiusY: instances.subarray(o + 40, o + 44),
+    };
+    for (const k of ['borderWidths', 'borderColors', 'borderWidthTop', 'borderWidthRight', 'borderWidthBottom', 'borderWidthLeft']) {
+      if (it[k] !== undefined) spec[k] = it[k];
+    }
+    spec.borderWidth = it.borderWidth !== undefined ? Number(it.borderWidth) : (Number(instances[o + 24]) || 0);
+    if (it.borderColor !== undefined) spec.borderColor = it.borderColor;
+    if (it.extra !== undefined && it.aExtra === undefined) spec.extra = spec.aExtra;
+    ensureCap(24);
+    let next;
+    try {
+      next = writeInstanceWithPerSideBorders(outBuf, outCount, spec);
+    } catch (_e) {
+      pushOrig(o, it);
+      continue;
+    }
+    if (!Number.isInteger(next) || next <= outCount + 1) {
+      // No expansion happened (writer wrote 1 identity instance); overwrite slot cleanly via pushOrig semantics
+      if (next === outCount + 1) { outMeta.push(it); outCount = next; anyExpanded = anyExpanded; }
+      continue;
+    }
+    const added = next - outCount;
+    for (let m = 0; m < added; m += 1) outMeta.push(it);
+    outCount = next;
+    anyExpanded = true;
+  }
+  if (!anyExpanded) return null;
+  return { instances: outBuf.subarray(0, outCount * stride), instanceCount: outCount, meta: outMeta };
+}
 
 function isKernelExpandedStream(packedObj, planObj, ctxObj) {
   const candidates = [packedObj, planObj, ctxObj && ctxObj.packed];
@@ -3832,6 +3937,26 @@ export class WebGL2InstancedRenderer {
         if (repacked.clipTable !== undefined) effectivePlanClipTable = repacked.clipTable;
         if (repacked.instanceCount !== undefined) drawCount = repacked.instanceCount;
         legacyRepacked = true;
+      }
+    }
+
+    if (kernelExpandedStream) {
+      const rangesSrc = (packedObj && (ArrayBuffer.isView(packedObj.itemInstanceRanges) || Array.isArray(packedObj.itemInstanceRanges)))
+        ? packedObj.itemInstanceRanges
+        : ((plan && (ArrayBuffer.isView(plan.itemInstanceRanges) || Array.isArray(plan.itemInstanceRanges))) ? plan.itemInstanceRanges : null);
+      const itemsSrc = Array.isArray(planItems) ? planItems : (Array.isArray(meta) ? meta : null);
+      const borderExpanded = expandKernelStreamPerSideBorders(
+        sourceInstances,
+        drawCount,
+        itemsSrc,
+        Array.isArray(meta) ? meta : itemsSrc,
+        rangesSrc,
+      );
+      if (borderExpanded) {
+        sourceInstances = borderExpanded.instances;
+        drawCount = borderExpanded.instanceCount;
+        meta = borderExpanded.meta;
+        batchesSource = null;
       }
     }
 

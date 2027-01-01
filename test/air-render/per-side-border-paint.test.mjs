@@ -305,7 +305,7 @@ test('M996 uniform widths keep the single-instance fast path (identity)', () => 
   assert.deepEqual(expandShadowSpecs(zero), [zero]);
 });
 
-test('M996 guardrails: textured kinds, shadow/outline/form-control carriers, per-side colors, prepacked pass through', () => {
+test('M996 guardrails: textured kinds, shadow/outline/form-control carriers pass through; uniform colors identity and non-uniform colors expand', () => {
   const textured = planSpec({ kind: RENDER_KIND.TEXTURE_QUAD });
   assert.deepEqual(expandPerSideBorderSpecs(textured), [textured]);
   const shadowed = planSpec({ boxShadow: [{ x: 0, y: 0, blur: 4, spread: 0, color: [0, 0, 0, 0.5] }] });
@@ -315,7 +315,9 @@ test('M996 guardrails: textured kinds, shadow/outline/form-control carriers, per
   const control = planSpec({ formControl: { kind: 'checkbox' } });
   assert.deepEqual(expandPerSideBorderSpecs(control), [control]);
   const perColor = planSpec({ borderColors: [[1, 0, 0, 1], [0, 1, 0, 1], [0, 0, 1, 1], [1, 1, 0, 1]] });
-  assert.deepEqual(expandPerSideBorderSpecs(perColor), [perColor]);
+  const uniformColors = planSpec({ borderWidths: [1, 1, 1, 1], borderWidth: 1, borderColors: [[1, 0, 0, 1], [1, 0, 0, 1], [1, 0, 0, 1], [1, 0, 0, 1]] });
+  assert.deepEqual(expandPerSideBorderSpecs(uniformColors), [uniformColors]);
+  assert.ok(expandPerSideBorderSpecs(perColor).length > 1, 'non-uniform borderColors expand per M584 contract');
   assert.deepEqual(expandPerSideBorderSpecs(null), [null]);
   const hostile = {};
   Object.defineProperty(hostile, 'borderWidths', { get() { throw new Error('boom'); } });
