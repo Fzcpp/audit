@@ -1,4 +1,4 @@
-// M1491: Phase E cutover wx-entry / build-wx / engine bundle to wx-air-boot.
+// AIR1 wx-entry kernel contract: wx-entry / build-wx / engine bundle on wx-air-boot.
 // Pure Node, L1-static-file-bytes-only + L1-static-host-shim / mock-wx smoke:
 // no Chrome, no WeChat DevTools, no external assets (mock WebGL2 + mock wx host
 // + committed crates wasm + synthetic TTF built in-test).
@@ -653,16 +653,16 @@ function createMockGlyphCanvas() {
 
 
 // ---------------------------------------------------------------------------
-// Mock wx host for the AIR1 cutover package layout
+// Mock wx host for the AIR1 package layout
 // ---------------------------------------------------------------------------
 const TTF = buildTestTtf();
-const CUTOVER_FAF1 = new Uint8Array((await bakeFontAsset({
+const AIR1_FAF1 = new Uint8Array((await bakeFontAsset({
   fontBytes: TTF,
   codePoints: [65, 86, 0x4e00],
   kernScope: 'all',
 })).bytes);
 
-function createCutoverWxEnv(options = {}) {
+function createAir1WxEnv(options = {}) {
   const state = {
     info: { windowWidth: 390, windowHeight: 844, pixelRatio: 2 },
     gl: createMockGL2({}),
@@ -777,7 +777,7 @@ function liveTouchListeners(state) {
 // runtime checks `imageData.data instanceof Uint8ClampedArray`). This fixture
 // is injected into the vm context and used by the outer mock wx.canvas factory.
 const VM_GLYPH_CANVAS_SOURCE = [
-  'globalThis.__makeCutoverGlyphCanvas = function () {',
+  'globalThis.__makeAir1GlyphCanvas = function () {',
   "  var font = '';",
   "  var fillStyle = '';",
   '  var ctx = {',
@@ -807,7 +807,7 @@ const VM_GLYPH_CANVAS_SOURCE = [
 
 function prepareVmContext(sandbox, ctx, env) {
   vm.runInContext(VM_GLYPH_CANVAS_SOURCE, ctx, { filename: 'vm-glyph-canvas-fixture.js' });
-  env.state.makeGlyphCanvas = () => sandbox.__makeCutoverGlyphCanvas();
+  env.state.makeGlyphCanvas = () => sandbox.__makeAir1GlyphCanvas();
 }
 
 function collectPackageFiles(outDir) {
@@ -827,7 +827,7 @@ function collectPackageFiles(outDir) {
   return map;
 }
 
-function buildCutoverFixture(tmp) {
+function buildAir1Fixture(tmp) {
   const fontHost = path.join(tmp, 'ui.ttf');
   fs.writeFileSync(fontHost, TTF);
   const built = buildWxPackage({
@@ -838,7 +838,7 @@ function buildCutoverFixture(tmp) {
     fontSource: fontHost,
     templateHtml: FIXTURE_HTML,
     fontAssetBake: false,
-    fontAssets: [{ bytes: CUTOVER_FAF1, fileName: 'font.faf1', subpackage: 'audit-smoke' }],
+    fontAssets: [{ bytes: AIR1_FAF1, fileName: 'font.faf1', subpackage: 'audit-smoke' }],
     engineBundle: true,
   });
   const outDir = built.outDir;
@@ -862,8 +862,8 @@ test('M1491 (a) canonical subpackage layout: tiny main launcher, audit-engine + 
   assert.deepEqual({ ...AUDIT_CORE_WASM_PACKAGE_PATHS }, { core: WX_ENTRY_AUDIT_CORE_WASM_PATHS.core });
   assert.equal(AUDIT_CORE_WASM_PACKAGE_PATHS.core, 'audit-wasm/audit_core.wasm');
 
-  withTempDir('m1491-cutover-build-', (tmp) => {
-    const { built, outDir } = buildCutoverFixture(tmp);
+  withTempDir('m1491-air1-build-', (tmp) => {
+    const { built, outDir } = buildAir1Fixture(tmp);
     assert.equal(built.gate.pass, true, `gate must pass: ${JSON.stringify(built.gate.failures)}`);
     assert.equal(built.gate.exitCode, 0);
     assert.deepEqual(built.gate.warnings, [], 'no main-package headroom warning expected');
@@ -985,8 +985,8 @@ test('M1491 (a) canonical subpackage layout: tiny main launcher, audit-engine + 
 // (c) legacy chain zero-reference proof + (d) no eval/new Function in sources
 // ---------------------------------------------------------------------------
 test('M1491 (c/d) legacy mountir chain has zero references in bundle, module list and wx-entry source', () => {
-  withTempDir('m1491-cutover-grep-', (tmp) => {
-    const { built, bundleSrc } = buildCutoverFixture(tmp);
+  withTempDir('m1491-air1-grep-', (tmp) => {
+    const { built, bundleSrc } = buildAir1Fixture(tmp);
     const entrySrc = fs.readFileSync(WX_ENTRY_SRC_PATH, 'utf8');
 
     const forbiddenTokens = [
@@ -1083,10 +1083,10 @@ test('M1491 (c/d) legacy mountir chain has zero references in bundle, module lis
 // (b) vm execution with codeGeneration { strings: false, wasm: true }
 // ---------------------------------------------------------------------------
 test('M1491 (b) engine bundle + createWxEntry().bootGame() renders AIR1 frames in vm strings:false and disposes cleanly', async () => {
-  await withTempDir('m1491-cutover-boot-', async (tmp) => {
-    const { built, bundleSrc, files } = buildCutoverFixture(tmp);
+  await withTempDir('m1491-air1-boot-', async (tmp) => {
+    const { built, bundleSrc, files } = buildAir1Fixture(tmp);
     assert.equal(built.gate.pass, true, JSON.stringify(built.gate.failures));
-    const env = createCutoverWxEnv({ files, autoSuccess: true });
+    const env = createAir1WxEnv({ files, autoSuccess: true });
     const logs = [];
     const sandbox = {
       console: {
@@ -1206,10 +1206,10 @@ test('M1491 (b) engine bundle + createWxEntry().bootGame() renders AIR1 frames i
 });
 
 test('M1491 (b2) generated launcher loads audit-engine + audit-wasm, prewarms, boots AIR1 per game subpackage and renders first frame (vm strings:false)', async () => {
-  await withTempDir('m1491-cutover-launcher-', async (tmp) => {
-    const { built, bundleSrc, launcherSrc, files } = buildCutoverFixture(tmp);
+  await withTempDir('m1491-air1-launcher-', async (tmp) => {
+    const { built, bundleSrc, launcherSrc, files } = buildAir1Fixture(tmp);
     assert.equal(built.gate.pass, true, JSON.stringify(built.gate.failures));
-    const env = createCutoverWxEnv({ files });
+    const env = createAir1WxEnv({ files });
     const logs = [];
     const sandbox = {
       console: {
@@ -1302,9 +1302,9 @@ test('M1491 (b2) generated launcher loads audit-engine + audit-wasm, prewarms, b
 });
 
 test('M1491 (b3) launcher prewarm failure is fail-closed: one structured error line, no game subpackage load, no forged ok', async () => {
-  await withTempDir('m1491-cutover-launcher-fail-', async (tmp) => {
-    const { launcherSrc } = buildCutoverFixture(tmp);
-    const env = createCutoverWxEnv({});
+  await withTempDir('m1491-air1-launcher-fail-', async (tmp) => {
+    const { launcherSrc } = buildAir1Fixture(tmp);
+    const env = createAir1WxEnv({});
     // wasm path present in FS map but mock instantiate rejects for the core wasm (+ br twin).
     env.state.files.set(WX_ENTRY_AUDIT_CORE_WASM_PATHS.core, new Uint8Array([0, 0x61, 0x73, 0x6d]));
     env.wx.WXWebAssembly = {
@@ -1353,14 +1353,14 @@ test('M1491 (b3) launcher prewarm failure is fail-closed: one structured error l
 });
 
 test('M1491 (b4) subpackage factory boots AIR1 via global engine slot without cross-subpackage require', async () => {
-  await withTempDir('m1491-cutover-subpkg-', async (tmp) => {
-    const { built, bundleSrc, subSrc, files } = buildCutoverFixture(tmp);
+  await withTempDir('m1491-air1-subpkg-', async (tmp) => {
+    const { built, bundleSrc, subSrc, files } = buildAir1Fixture(tmp);
     assert.equal(built.gate.pass, true, JSON.stringify(built.gate.failures));
     assert.equal(subSrc.includes('require('), false, 'subpackage factory must not require across subpackages');
     assert.equal(subSrc.includes('shared/audit-engine.js'), false, 'legacy shared require must be gone');
     assert.equal(subSrc.includes('mountEntries'), false);
 
-    const env = createCutoverWxEnv({ files, autoSuccess: true });
+    const env = createAir1WxEnv({ files, autoSuccess: true });
     const sandbox = {
       console: { log: () => undefined, error: () => undefined },
       module: { exports: {} },
@@ -1391,8 +1391,8 @@ test('M1491 (b4) subpackage factory boots AIR1 via global engine slot without cr
 });
 
 test('M223 (b5) retired legacy fontWasmPackagePath is rejected fail-closed through createWxEntry().bootGame() on a legacy-only host', async () => {
-  await withTempDir('m223-cutover-legacy-', async (tmp) => {
-    const { built, bundleSrc, files } = buildCutoverFixture(tmp);
+  await withTempDir('m223-air1-legacy-', async (tmp) => {
+    const { built, bundleSrc, files } = buildAir1Fixture(tmp);
     assert.equal(built.gate.pass, true, JSON.stringify(built.gate.failures));
     // Legacy-only host package: the unified core is absent; only the retired
     // standalone layout + font wasm exist at their old canonical paths.
@@ -1402,7 +1402,7 @@ test('M223 (b5) retired legacy fontWasmPackagePath is rejected fail-closed throu
     legacyFiles.set('audit-wasm/audit_font_shaper.wasm', new Uint8Array(fs.readFileSync(FONT_WASM_PATH)));
     legacyFiles.set('audit-wasm/audit_layout_kernel.wasm', new Uint8Array(fs.readFileSync(LAYOUT_WASM_PATH)));
 
-    const env = createCutoverWxEnv({ files: legacyFiles, autoSuccess: true });
+    const env = createAir1WxEnv({ files: legacyFiles, autoSuccess: true });
     const sandbox = {
       console: { log: () => undefined, error: () => undefined },
       module: { exports: {} },
