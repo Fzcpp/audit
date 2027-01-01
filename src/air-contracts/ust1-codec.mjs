@@ -363,9 +363,27 @@ function utf8EncodeText(text, label) {
   return out;
 }
 
-function utf8DecodeSlice(bytes, start, end, label) {
-  const units = [];
+function utf8DecodeSlice(bytes, start, end, index) {
   let i = start;
+  while (i < end && bytes[i] < 0x80) i += 1;
+  if (i === end) {
+    const len = end - start;
+    if (len <= 4096) {
+      const codes = new Array(len);
+      for (let k = 0; k < len; k += 1) codes[k] = bytes[start + k];
+      return String.fromCharCode.apply(null, codes);
+    }
+    let ascii = '';
+    for (let k = start; k < end; k += 4096) {
+      const chunkEnd = k + 4096 < end ? k + 4096 : end;
+      const codes = new Array(chunkEnd - k);
+      for (let j = k; j < chunkEnd; j += 1) codes[j - k] = bytes[j];
+      ascii += String.fromCharCode.apply(null, codes);
+    }
+    return ascii;
+  }
+  const units = [];
+  for (let k = start; k < i; k += 1) units.push(bytes[k]);
   while (i < end) {
     const b0 = bytes[i];
     let cp;
@@ -373,37 +391,37 @@ function utf8DecodeSlice(bytes, start, end, label) {
       cp = b0;
       i += 1;
     } else if (b0 >= 0xc2 && b0 <= 0xdf) {
-      if (i + 1 >= end) throw new RangeError(`${label} is not valid UTF-8`);
+      if (i + 1 >= end) throw new RangeError(`string ${index} is not valid UTF-8`);
       const b1 = bytes[i + 1];
-      if ((b1 & 0xc0) !== 0x80) throw new RangeError(`${label} is not valid UTF-8`);
+      if ((b1 & 0xc0) !== 0x80) throw new RangeError(`string ${index} is not valid UTF-8`);
       cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
-      if (cp < 0x80) throw new RangeError(`${label} is not valid UTF-8`);
+      if (cp < 0x80) throw new RangeError(`string ${index} is not valid UTF-8`);
       i += 2;
     } else if (b0 >= 0xe0 && b0 <= 0xef) {
-      if (i + 2 >= end) throw new RangeError(`${label} is not valid UTF-8`);
+      if (i + 2 >= end) throw new RangeError(`string ${index} is not valid UTF-8`);
       const b1 = bytes[i + 1];
       const b2 = bytes[i + 2];
-      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) throw new RangeError(`${label} is not valid UTF-8`);
-      if (b0 === 0xe0 && b1 < 0xa0) throw new RangeError(`${label} is not valid UTF-8`);
-      if (b0 === 0xed && b1 >= 0xa0) throw new RangeError(`${label} is not valid UTF-8`);
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) throw new RangeError(`string ${index} is not valid UTF-8`);
+      if (b0 === 0xe0 && b1 < 0xa0) throw new RangeError(`string ${index} is not valid UTF-8`);
+      if (b0 === 0xed && b1 >= 0xa0) throw new RangeError(`string ${index} is not valid UTF-8`);
       cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
-      if (cp < 0x800) throw new RangeError(`${label} is not valid UTF-8`);
+      if (cp < 0x800) throw new RangeError(`string ${index} is not valid UTF-8`);
       i += 3;
     } else if (b0 >= 0xf0 && b0 <= 0xf4) {
-      if (i + 3 >= end) throw new RangeError(`${label} is not valid UTF-8`);
+      if (i + 3 >= end) throw new RangeError(`string ${index} is not valid UTF-8`);
       const b1 = bytes[i + 1];
       const b2 = bytes[i + 2];
       const b3 = bytes[i + 3];
       if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) {
-        throw new RangeError(`${label} is not valid UTF-8`);
+        throw new RangeError(`string ${index} is not valid UTF-8`);
       }
-      if (b0 === 0xf0 && b1 < 0x90) throw new RangeError(`${label} is not valid UTF-8`);
-      if (b0 === 0xf4 && b1 > 0x8f) throw new RangeError(`${label} is not valid UTF-8`);
+      if (b0 === 0xf0 && b1 < 0x90) throw new RangeError(`string ${index} is not valid UTF-8`);
+      if (b0 === 0xf4 && b1 > 0x8f) throw new RangeError(`string ${index} is not valid UTF-8`);
       cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
-      if (cp < 0x10000 || cp > 0x10ffff) throw new RangeError(`${label} is not valid UTF-8`);
+      if (cp < 0x10000 || cp > 0x10ffff) throw new RangeError(`string ${index} is not valid UTF-8`);
       i += 4;
     } else {
-      throw new RangeError(`${label} is not valid UTF-8`);
+      throw new RangeError(`string ${index} is not valid UTF-8`);
     }
     if (cp <= 0xffff) {
       units.push(cp);
@@ -412,8 +430,10 @@ function utf8DecodeSlice(bytes, start, end, label) {
       units.push(0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff));
     }
   }
+  const n = units.length;
+  if (n <= 4096) return String.fromCharCode.apply(null, units);
   let out = '';
-  for (let k = 0; k < units.length; k += 4096) {
+  for (let k = 0; k < n; k += 4096) {
     out += String.fromCharCode.apply(null, units.slice(k, k + 4096));
   }
   return out;
@@ -436,11 +456,13 @@ function compareByteArrays(a, b) {
   return compareByteRanges(a, 0, a.length, b, 0, b.length);
 }
 
-function compareRowWords(a, b) {
-  const common = Math.min(a.length, b.length);
+function compareWordRanges(a, aStart, aEnd, b, bStart, bEnd) {
+  const aLen = aEnd - aStart;
+  const bLen = bEnd - bStart;
+  const common = Math.min(aLen, bLen);
   for (let i = 0; i < common; i += 1) {
-    const x = a[i] >>> 0;
-    const y = b[i] >>> 0;
+    const x = a[aStart + i] >>> 0;
+    const y = b[bStart + i] >>> 0;
     if (x !== y) {
       for (let shift = 0; shift < 32; shift += 8) {
         const xb = (x >>> shift) & 0xff;
@@ -449,12 +471,33 @@ function compareRowWords(a, b) {
       }
     }
   }
-  if (a.length === b.length) return 0;
-  return a.length < b.length ? -1 : 1;
+  if (aLen === bLen) return 0;
+  return aLen < bLen ? -1 : 1;
+}
+
+function compareRowWords(a, b) {
+  return compareWordRanges(a, 0, a.length, b, 0, b.length);
+}
+
+function wordRangesEqual(a, aStart, aEnd, b, bStart, bEnd) {
+  if (aEnd - aStart !== bEnd - bStart) return false;
+  for (let i = aStart, j = bStart; i < aEnd; i += 1, j += 1) {
+    if ((a[i] >>> 0) !== (b[j] >>> 0)) return false;
+  }
+  return true;
+}
+
+function hashWordRange(words, start, end) {
+  let hash = UST1_FNV1A32_OFFSET_BASIS;
+  for (let i = start; i < end; i += 1) {
+    hash = Math.imul(hash ^ (words[i] >>> 0), UST1_FNV1A32_PRIME) >>> 0;
+  }
+  return hash;
 }
 
 const f32Scratch = new Float32Array(1);
 const u32Scratch = new Uint32Array(f32Scratch.buffer);
+const HOST_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
 function f32Bits(value, label) {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -2751,32 +2794,37 @@ function hex32(value) {
   return `0x${(value >>> 0).toString(16).padStart(8, '0')}`;
 }
 
-function decodePool(pool, stringCount, canonical) {
+function decodePool(words, poolStart, poolWordCount, stringCount, canonical) {
   const offsetWords = stringCount + 1;
-  if (offsetWords > pool.length) {
-    throw new RangeError(`stringCount ${stringCount} does not fit pool words ${pool.length}`);
+  if (offsetWords > poolWordCount) {
+    throw new RangeError(`stringCount ${stringCount} does not fit pool words ${poolWordCount}`);
   }
-  const offsets = pool.slice(0, offsetWords);
-  if (offsets[0] !== 0) {
+  if ((words[poolStart] >>> 0) !== 0) {
     throw new RangeError('string offset entry 0 is not monotonic');
   }
-  const byteLen = (pool.length - offsetWords) * 4;
+  const byteLen = (poolWordCount - offsetWords) * 4;
+  let prev = 0;
   for (let i = 1; i < offsetWords; i += 1) {
-    const prev = offsets[i - 1];
-    const cur = offsets[i];
+    const cur = words[poolStart + i] >>> 0;
     if (cur < prev) throw new RangeError(`string offset entry ${i} is not monotonic`);
     if (cur > byteLen) throw new RangeError(`string offset entry ${i} is out of bounds`);
+    prev = cur;
   }
-  const dataLen = offsets[stringCount];
+  const dataLen = words[poolStart + stringCount] >>> 0;
   if (dataLen > byteLen) throw new RangeError(`string offset entry ${stringCount} is out of bounds`);
   const padding = byteLen - dataLen;
   if (padding > 3) {
     throw new RangeError(`value ${padding} exceeds limit 3 at stringPool.padding`);
   }
-  const data = new Uint8Array(byteLen);
-  const dataView = new DataView(data.buffer);
-  for (let w = 0; w < pool.length - offsetWords; w += 1) {
-    dataView.setUint32(w * 4, pool[offsetWords + w] >>> 0, true);
+  let data;
+  if (HOST_LITTLE_ENDIAN) {
+    data = new Uint8Array(words.buffer, words.byteOffset + (poolStart + offsetWords) * 4, byteLen);
+  } else {
+    data = new Uint8Array(byteLen);
+    const dataView = new DataView(data.buffer);
+    for (let w = 0; w < poolWordCount - offsetWords; w += 1) {
+      dataView.setUint32(w * 4, words[poolStart + offsetWords + w] >>> 0, true);
+    }
   }
   for (let i = dataLen; i < byteLen; i += 1) {
     if (data[i] !== 0) throw new RangeError('string pool padding is non-zero');
@@ -2786,9 +2834,9 @@ function decodePool(pool, stringCount, canonical) {
   let prevStart = 0;
   let prevEnd = 0;
   for (let i = 0; i < stringCount; i += 1) {
-    const start = offsets[i];
-    const end = offsets[i + 1];
-    const text = utf8DecodeSlice(data, start, end, `string ${i}`);
+    const start = words[poolStart + i] >>> 0;
+    const end = words[poolStart + i + 1] >>> 0;
+    const text = utf8DecodeSlice(data, start, end, i);
     if (seen.has(text)) throw new RangeError(`string ${i} is a duplicate`);
     seen.add(text);
     if (canonical && i > 0 && compareByteRanges(data, prevStart, prevEnd, data, start, end) >= 0) {
@@ -2811,9 +2859,14 @@ function decodeUst1Bytes(bytes) {
   if (wordLen > UST1_MAX_WORDS) {
     throw new RangeError(`UST1 word count ${wordLen} exceeds maximum ${UST1_MAX_WORDS}`);
   }
-  const dataView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const words = new Array(wordLen);
-  for (let i = 0; i < wordLen; i += 1) words[i] = dataView.getUint32(i * 4, true) >>> 0;
+  let words;
+  if (HOST_LITTLE_ENDIAN && bytes.byteOffset % 4 === 0) {
+    words = new Uint32Array(bytes.buffer, bytes.byteOffset, wordLen);
+  } else {
+    words = new Uint32Array(wordLen);
+    const dataView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    for (let i = 0; i < wordLen; i += 1) words[i] = dataView.getUint32(i * 4, true) >>> 0;
+  }
 
   const magic = words[0];
   if (magic !== UST1_MAGIC_WORD) throw new RangeError(`bad UST1 magic ${hex32(magic)}`);
@@ -2936,8 +2989,7 @@ function decodeUst1Bytes(bytes) {
     if (poolWordCount < available) {
       throw new RangeError(`${available - poolWordCount} trailing word(s) after the last section`);
     }
-    const pool = words.slice(reader.cursor, reader.cursor + poolWordCount);
-    strings = decodePool(pool, stringCount, canonical);
+    strings = decodePool(words, reader.cursor, poolWordCount, stringCount, canonical);
   } else {
     if (reader.cursor !== wordLen) {
       throw new RangeError(`${wordLen - reader.cursor} trailing word(s) after the last section`);
@@ -2950,15 +3002,29 @@ function decodeUst1Bytes(bytes) {
   for (const entry of directory) {
     const kind = SIDE_TABLE_KIND[entry.kind];
     const rows = tables[kind];
-    const seen = new Set();
+    if (rows.length === 0) continue;
+    const seen = new Map();
     let previous = null;
     for (let i = 0; i < rows.length; i += 1) {
       const rowWords = encodeRowWords(kind, rows[i], entry.fieldMaskLo);
-      const key = rowWords.join(',');
-      if (seen.has(key)) {
-        throw new RangeError(`table ${entry.kind} row ${i} duplicates an earlier row`);
+      const len = rowWords.length;
+      const hash = hashWordRange(rowWords, 0, len);
+      const bucket = seen.get(hash);
+      if (bucket === undefined) {
+        seen.set(hash, rowWords);
+      } else if (Array.isArray(bucket[0])) {
+        for (let k = 0; k < bucket.length; k += 1) {
+          if (wordRangesEqual(bucket[k], 0, bucket[k].length, rowWords, 0, len)) {
+            throw new RangeError(`table ${entry.kind} row ${i} duplicates an earlier row`);
+          }
+        }
+        bucket.push(rowWords);
+      } else {
+        if (wordRangesEqual(bucket, 0, bucket.length, rowWords, 0, len)) {
+          throw new RangeError(`table ${entry.kind} row ${i} duplicates an earlier row`);
+        }
+        seen.set(hash, [bucket, rowWords]);
       }
-      seen.add(key);
       if (canonical) {
         if (previous !== null && compareRowWords(previous, rowWords) >= 0) {
           throw new RangeError(`table ${entry.kind} row ${i} is not in canonical ascending order`);
@@ -3004,6 +3070,18 @@ function publicLength(len) {
   return out;
 }
 
+function publicLengths(list) {
+  const out = new Array(list.length);
+  for (let i = 0; i < list.length; i += 1) out[i] = publicLength(list[i]);
+  return out;
+}
+
+function publicTracks(list) {
+  const out = new Array(list.length);
+  for (let i = 0; i < list.length; i += 1) out[i] = publicTrack(list[i]);
+  return out;
+}
+
 function publicAxis(axis) {
   const out = { kind: axis.kind, keyword: axis.keyword, unit: axis.unit, value: axis.value };
   if (axis.pxTerm !== 0 || axis.unit === 8) out.pxTerm = axis.pxTerm;
@@ -3024,16 +3102,26 @@ function publicTrack(node) {
     min: node.min === null ? null : publicTrack(node.min),
     max: node.max === null ? null : publicTrack(node.max),
     fitValue: node.fitValue === null ? null : publicTrack(node.fitValue),
-    tracks: node.tracks.map(publicTrack),
-    nameIds: node.nameIds.slice(),
+    tracks: null,
+    nameIds: node.nameIds,
   };
+  const srcTracks = node.tracks;
+  const tracks = new Array(srcTracks.length);
+  for (let i = 0; i < srcTracks.length; i += 1) tracks[i] = publicTrack(srcTracks[i]);
+  out.tracks = tracks;
   if (node.pxTerm !== 0 || node.unit === 8) out.pxTerm = node.pxTerm;
   return out;
 }
 
 function toPublicRow(kind, row) {
   switch (kind) {
-    case 'gradients':
+    case 'gradients': {
+      const srcStops = row.stops;
+      const stops = new Array(srcStops.length);
+      for (let i = 0; i < srcStops.length; i += 1) {
+        const stop = srcStops[i];
+        stops[i] = { offset: publicLength(stop.offset), color: stop.color };
+      }
       return {
         kind: row.kind,
         angle: publicLength(row.angle),
@@ -3043,23 +3131,29 @@ function toPublicRow(kind, row) {
         sizeKind: row.sizeKind,
         sizeX: publicLength(row.sizeX),
         sizeY: publicLength(row.sizeY),
-        stops: row.stops.map((stop) => ({ offset: publicLength(stop.offset), color: stop.color.slice() })),
+        stops,
       };
+    }
     case 'shadows': {
-      const layers = row.layers.map((layer) => ({
-        offsetX: layer.offsetX,
-        offsetY: layer.offsetY,
-        blur: layer.blur,
-        spread: layer.spread,
-        color: layer.color.slice(),
-        inset: layer.inset,
-      }));
+      const srcLayers = row.layers;
+      const layers = new Array(srcLayers.length);
+      for (let i = 0; i < srcLayers.length; i += 1) {
+        const layer = srcLayers[i];
+        layers[i] = {
+          offsetX: layer.offsetX,
+          offsetY: layer.offsetY,
+          blur: layer.blur,
+          spread: layer.spread,
+          color: layer.color,
+          inset: layer.inset,
+        };
+      }
       if (row.boxLayers === 0 && row.textLayers === 0) return { target: row.target, layers };
       return { target: row.target, boxLayers: row.boxLayers, textLayers: row.textLayers, layers };
     }
     case 'transforms': {
       const out = {
-        matrix: row.matrix.slice(),
+        matrix: row.matrix,
         originX: publicLength(row.originX),
         originY: publicLength(row.originY),
         originZ: publicLength(row.originZ),
@@ -3073,17 +3167,23 @@ function toPublicRow(kind, row) {
       }
       return out;
     }
-    case 'clipShapes':
+    case 'clipShapes': {
+      const srcPoints = row.points;
+      const points = new Array(srcPoints.length);
+      for (let i = 0; i < srcPoints.length; i += 1) {
+        const point = srcPoints[i];
+        points[i] = { x: publicLength(point.x), y: publicLength(point.y) };
+      }
       return {
         kind: row.kind,
         fillRule: row.fillRule,
-        points: row.points.map((point) => ({ x: publicLength(point.x), y: publicLength(point.y) })),
+        points,
         insetTop: publicLength(row.insetTop),
         insetRight: publicLength(row.insetRight),
         insetBottom: publicLength(row.insetBottom),
         insetLeft: publicLength(row.insetLeft),
-        roundHorizontal: row.roundHorizontal.map(publicLength),
-        roundVertical: row.roundVertical.map(publicLength),
+        roundHorizontal: publicLengths(row.roundHorizontal),
+        roundVertical: publicLengths(row.roundVertical),
         radius: publicAxis(row.radius),
         radiusX: publicAxis(row.radiusX),
         radiusY: publicAxis(row.radiusY),
@@ -3094,10 +3194,14 @@ function toPublicRow(kind, row) {
         refBoxW: row.refBoxW,
         refBoxH: row.refBoxH,
       };
+    }
     case 'filters':
-    case 'backdropFilters':
-      return {
-        steps: row.steps.map((step) => ({
+    case 'backdropFilters': {
+      const srcSteps = row.steps;
+      const steps = new Array(srcSteps.length);
+      for (let i = 0; i < srcSteps.length; i += 1) {
+        const step = srcSteps[i];
+        steps[i] = {
           kind: step.kind,
           value: step.value,
           resourceId: step.resourceId,
@@ -3105,14 +3209,19 @@ function toPublicRow(kind, row) {
           offsetX: step.offsetX,
           offsetY: step.offsetY,
           blur: step.blur,
-          color: step.color.slice(),
-        })),
-      };
-    case 'backgroundLayers':
-      return {
-        layers: row.layers.map((layer) => ({
+          color: step.color,
+        };
+      }
+      return { steps };
+    }
+    case 'backgroundLayers': {
+      const srcLayers = row.layers;
+      const layers = new Array(srcLayers.length);
+      for (let i = 0; i < srcLayers.length; i += 1) {
+        const layer = srcLayers[i];
+        layers[i] = {
           kind: layer.kind,
-          color: layer.color.slice(),
+          color: layer.color,
           gradientRef: layer.gradientRef,
           imageRef: layer.imageRef,
           sizeKind: layer.sizeKind,
@@ -3125,38 +3234,48 @@ function toPublicRow(kind, row) {
           clip: layer.clip,
           origin: layer.origin,
           attachment: layer.attachment,
-        })),
-      };
+        };
+      }
+      return { layers };
+    }
     case 'gridTracks': {
       const out = (row.columnTracks.length === 0 && row.rowTracks.length === 0)
-        ? { axis: row.axis, tracks: row.tracks.map(publicTrack) }
+        ? { axis: row.axis, tracks: publicTracks(row.tracks) }
         : {
           axis: row.axis,
-          tracks: row.tracks.map(publicTrack),
-          columnTracks: row.columnTracks.map(publicTrack),
-          rowTracks: row.rowTracks.map(publicTrack),
+          tracks: publicTracks(row.tracks),
+          columnTracks: publicTracks(row.columnTracks),
+          rowTracks: publicTracks(row.rowTracks),
         };
-      const lineSet = (line) => line.kind !== 0 || line.value !== 0 || line.name !== 0;
+      const columnStart = row.columnStart;
+      const columnEnd = row.columnEnd;
+      const rowStart = row.rowStart;
+      const rowEnd = row.rowEnd;
       const hasExt = row.autoFlow !== 0
-        || lineSet(row.columnStart) || lineSet(row.columnEnd)
-        || lineSet(row.rowStart) || lineSet(row.rowEnd)
+        || columnStart.kind !== 0 || columnStart.value !== 0 || columnStart.name !== 0
+        || columnEnd.kind !== 0 || columnEnd.value !== 0 || columnEnd.name !== 0
+        || rowStart.kind !== 0 || rowStart.value !== 0 || rowStart.name !== 0
+        || rowEnd.kind !== 0 || rowEnd.value !== 0 || rowEnd.name !== 0
         || row.flags !== 0
         || row.autoColumns.length !== 0 || row.autoRows.length !== 0;
       if (hasExt) {
         out.autoFlow = row.autoFlow;
-        out.columnStart = publicGridLine(row.columnStart);
-        out.columnEnd = publicGridLine(row.columnEnd);
-        out.rowStart = publicGridLine(row.rowStart);
-        out.rowEnd = publicGridLine(row.rowEnd);
+        out.columnStart = publicGridLine(columnStart);
+        out.columnEnd = publicGridLine(columnEnd);
+        out.rowStart = publicGridLine(rowStart);
+        out.rowEnd = publicGridLine(rowEnd);
         out.flags = row.flags;
-        out.autoColumns = row.autoColumns.map(publicTrack);
-        out.autoRows = row.autoRows.map(publicTrack);
+        out.autoColumns = publicTracks(row.autoColumns);
+        out.autoRows = publicTracks(row.autoRows);
       }
       return out;
     }
-    case 'animations':
-      return {
-        entries: row.entries.map((entry) => ({
+    case 'animations': {
+      const srcEntries = row.entries;
+      const entries = new Array(srcEntries.length);
+      for (let i = 0; i < srcEntries.length; i += 1) {
+        const entry = srcEntries[i];
+        entries[i] = {
           entryKind: entry.entryKind,
           keyframesRef: entry.keyframesRef,
           propertyId: entry.propertyId,
@@ -3175,16 +3294,18 @@ function toPublicRow(kind, row) {
           direction: entry.direction,
           fillMode: entry.fillMode,
           playState: entry.playState,
-          easingStops: entry.easingStops.slice(),
-        })),
-      };
+          easingStops: entry.easingStops,
+        };
+      }
+      return { entries };
+    }
     case 'textExtras': {
       const out = {
         hasTextStroke: row.hasTextStroke,
         textStrokeWidth: row.textStrokeWidth,
-        textStrokeColor: row.textStrokeColor.slice(),
+        textStrokeColor: row.textStrokeColor,
         hasTextFillColor: row.hasTextFillColor,
-        textFillColor: row.textFillColor.slice(),
+        textFillColor: row.textFillColor,
         fontVariantNumericMask: row.fontVariantNumericMask,
         fontFamilyId: row.fontFamilyId,
         fontStyle: row.fontStyle,
@@ -3226,8 +3347,14 @@ function toPublicRow(kind, row) {
 
 function publicTablesFromNormalized(tables) {
   const out = createSideTables();
-  for (const kind of SIDE_TABLE_KIND) {
-    out[kind] = tables[kind].map((row) => toPublicRow(kind, row));
+  for (let kindIndex = 0; kindIndex < UST1_TABLE_COUNT; kindIndex += 1) {
+    const kind = SIDE_TABLE_KIND[kindIndex];
+    const rows = tables[kind];
+    const publicRows = new Array(rows.length);
+    for (let i = 0; i < rows.length; i += 1) {
+      publicRows[i] = toPublicRow(kind, rows[i]);
+    }
+    out[kind] = publicRows;
   }
   return out;
 }
