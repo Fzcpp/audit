@@ -16,7 +16,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import {
   VQ1_MAGIC,
   VQ1_VERSION,

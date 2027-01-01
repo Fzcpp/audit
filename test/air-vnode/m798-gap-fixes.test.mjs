@@ -13,7 +13,7 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { SelectorSyntaxError } from '../../src/air-vnode/query.mjs';
 import {
   createInlineCoreAdapter,

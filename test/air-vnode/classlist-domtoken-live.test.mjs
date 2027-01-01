@@ -12,7 +12,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 
 test('item(i) / [i] / length / value / toString track setAttribute("class", ...) writes', () => {
   const doc = createVirtualDocument();

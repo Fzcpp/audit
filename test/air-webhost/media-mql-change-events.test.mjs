@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import { createMediaTracker } from '../../src/air-webhost/media.mjs';
-import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 
 function blankDoc(html = '<html><body></body></html>') {
   return buildDocumentFromHtml(html);

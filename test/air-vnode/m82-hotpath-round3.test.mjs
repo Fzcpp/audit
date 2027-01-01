@@ -7,7 +7,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { classTokensMatch, parseClassTokenList } from '../../src/air-vnode/helpers.mjs';
 import { decodeEntities, escapeText, escapeAttr } from '../../src/air-vnode/serialize.mjs';
 

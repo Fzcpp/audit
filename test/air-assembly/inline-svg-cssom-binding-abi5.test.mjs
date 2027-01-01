@@ -13,7 +13,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';

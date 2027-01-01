@@ -27,7 +27,7 @@ import {
   normalizeResolverViewport,
   treeNodeCount,
 } from '../../src/air-style/kernel-tree-encode.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 const INSETS = Object.freeze({ top: 47, right: 5, bottom: 34, left: 2 });

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createResizeObserverService } from '../../src/air-webhost/resize-observer.mjs';
 import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import * as airWebHost from '../../src/air-webhost/resize-observer.mjs';
-import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 
 // M1340 runtime checks for the virtual ResizeObserver (src/air-webhost/
 // resize-observer.mjs). Pure Node, no browser:

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { collectScriptElements } from '../../src/air-webhost/scripts.mjs';
 import { createAirWebHost } from '../../src/air-webhost/host.mjs';
-import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 const BASE_URL = 'https://example.com/app/index.html?x=1#top';

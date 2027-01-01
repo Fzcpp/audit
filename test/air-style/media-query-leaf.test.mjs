@@ -9,7 +9,7 @@ import { parseCssTextToRules } from '../../src/air-assembly/css-text.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
 import { createSvgCoreAdapter } from '../../src/air-svg/svg-core-adapter.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

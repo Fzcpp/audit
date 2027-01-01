@@ -2,10 +2,12 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import {
-  createVirtualDocument, VElement, VFragment, VEvent, DIRTY,
-  parseHtmlFragment, SelectorSyntaxError, setEventListenerErrorHandler,
-} from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { VElement, VFragment } from '../../src/air-vnode/nodes.mjs';
+import { VEvent, setEventListenerErrorHandler } from '../../src/air-vnode/events.mjs';
+import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
+import { parseHtmlFragment } from '../../src/air-vnode/html-parser.mjs';
+import { SelectorSyntaxError } from '../../src/air-vnode/query.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

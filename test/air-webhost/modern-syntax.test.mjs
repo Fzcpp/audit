@@ -8,7 +8,7 @@ import {
   transformModuleSource,
 } from '../../src/air-webhost/modules.mjs';
 import { detectModuleImportsExports } from '../../src/air-webhost/scripts.mjs';
-import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 const BASE = 'https://example.com/app/index.html';

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createVirtualDocument, DIRTY } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 
 function tick() {
   return new Promise((resolve) => { setTimeout(resolve, 0); });

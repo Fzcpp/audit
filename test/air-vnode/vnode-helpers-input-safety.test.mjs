@@ -1,14 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  SVG_NS, HTML_NS, SVG_TAG_CASE_MAP, SVG_ATTR_CASE_MAP, ASCII_WHITESPACE_RE,
-  camelToKebab, kebabToCamel, datasetKeyToAttrKey, attrKeyToDatasetKey,
-  validateClassToken, parseClassList, toCamelStyleProp, toKebabStyleProp,
-  canonicalSvgTagName, canonicalAttrName, compareTreeOrder,
-  isAncestorFieldsetDisabled,
-  createVirtualDocument,
-} from '../../src/air-vnode/index.mjs';
+import { SVG_NS, HTML_NS, SVG_TAG_CASE_MAP, SVG_ATTR_CASE_MAP, ASCII_WHITESPACE_RE, camelToKebab, kebabToCamel, datasetKeyToAttrKey, attrKeyToDatasetKey, validateClassToken, parseClassList, toCamelStyleProp, toKebabStyleProp, canonicalSvgTagName, canonicalAttrName, compareTreeOrder, isAncestorFieldsetDisabled } from '../../src/air-vnode/helpers.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 
 test('namespace constants are the SVG/HTML URIs', () => {
   assert.equal(SVG_NS, 'http://www.w3.org/2000/svg');

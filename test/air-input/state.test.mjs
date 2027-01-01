@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { collectAll, ev, makeHarness, names, rect } from './helpers.mjs';
-import { DIRTY } from '../../src/air-vnode/index.mjs';
+import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 
 function scene(bridgeOptions = {}) {
   const h = makeHarness({ bridge: bridgeOptions });

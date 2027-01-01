@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { createMemoryStorage } from '../../src/air-webhost/storage.mjs';
 import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import { formatConsoleArgs } from '../../src/air-webhost/console.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 
 test('M14 storage Object.keys returns stored names in insertion order (builtins follow)', () => {
   const s = createMemoryStorage();

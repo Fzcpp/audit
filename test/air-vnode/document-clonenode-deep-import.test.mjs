@@ -2,9 +2,9 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import {
-  createVirtualDocument, createDocument, VEvent, VElement,
-} from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument, createDocument } from '../../src/air-vnode/document.mjs';
+import { VEvent } from '../../src/air-vnode/events.mjs';
+import { VElement } from '../../src/air-vnode/nodes.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

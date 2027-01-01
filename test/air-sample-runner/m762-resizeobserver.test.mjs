@@ -15,7 +15,7 @@ import {
   createVirtualSafeResizeObserver,
   evaluateGameScript,
 } from '../../tools/air-sample-runner/browser-boot.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { createFakePageGlobals } from './fixtures.mjs';
 
 const BASE = 'http://127.0.0.1:9/game/fruit-ninja/';

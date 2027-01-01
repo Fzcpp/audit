@@ -11,7 +11,7 @@ import {
   normalizeViewport,
   rectContainsPoint,
 } from '../../src/air-input/geometry.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 
 test('finiteNumber accepts only finite numbers', () => {
   assert.equal(finiteNumber(3), 3);

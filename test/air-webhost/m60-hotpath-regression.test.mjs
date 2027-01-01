@@ -41,7 +41,7 @@ import { createLocation } from '../../src/air-webhost/location.mjs';
 import { createMemoryStorage } from '../../src/air-webhost/storage.mjs';
 import { formatConsoleArgs } from '../../src/air-webhost/console.mjs';
 import { parseUrl, resolveUrl, VURL } from '../../src/air-webhost/url.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

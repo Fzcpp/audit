@@ -27,7 +27,7 @@ import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
 import { createFakePlatform, createMockGL2 } from './helpers.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import {

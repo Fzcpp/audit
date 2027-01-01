@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 
 import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
 import { readViewportSize } from '../../src/air-vnode/helpers.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { abi5HitCore, attachHitCore } from './hit-core-fixture.mjs';
 
 const BOX = { x: 0, y: 0, width: 100, height: 100 };

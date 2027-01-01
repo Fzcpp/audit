@@ -161,7 +161,7 @@ test('air-input concrete modules export the documented surface without side effe
 
 test('createAirInputBridge validates doc and returns the documented API surface', async () => {
   const { createAirInputBridge } = await import('../../src/air-input/bridge.mjs');
-  const { createVirtualDocument } = await import('../../src/air-vnode/index.mjs');
+  const { createVirtualDocument } = await import('../../src/air-vnode/document.mjs');
   assert.throws(() => createAirInputBridge(), TypeError);
   assert.throws(() => createAirInputBridge({}), TypeError);
   assert.throws(() => createAirInputBridge({ doc: null }), TypeError);

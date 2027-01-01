@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { createVirtualDocument, parseStyleTextToEntries } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { parseStyleTextToEntries } from '../../src/air-vnode/style.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

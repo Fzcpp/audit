@@ -18,7 +18,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createVirtualDocument, DIRTY } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { matches as styleMatches } from '../../src/air-style/selector.mjs';
 import { createAirInputBridge } from '../../src/air-input/bridge.mjs';
 

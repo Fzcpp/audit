@@ -11,7 +11,7 @@ import { createAirInputBridge as createAirInputBridgeCore } from '../../src/air-
 import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
 import { normalizeWheelDeltas } from '../../src/air-input/geometry.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { ev, makeHarness, rect } from './helpers.mjs';
 import { getHitCore } from './helpers.mjs';
 const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });

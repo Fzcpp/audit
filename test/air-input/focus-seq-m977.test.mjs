@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { focusSequenceEvents, isFocusableElement, moveFocus } from '../../src/air-input/focus.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 
 const TYPES = ['blur', 'focusout', 'focus', 'focusin'];
 

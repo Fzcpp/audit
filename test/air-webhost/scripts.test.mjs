@@ -7,11 +7,9 @@ import {
   decodeUtf8Bytes,
   detectModuleImportsExports,
 } from '../../src/air-webhost/scripts.mjs';
-import {
-  buildDocumentFromHtml,
-  createVirtualDocument,
-  EVENT_PHASE,
-} from '../../src/air-vnode/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { EVENT_PHASE } from '../../src/air-vnode/events.mjs';
 import { createRecordingEvaluator, createFakePlatform } from './helpers.mjs';
 
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };

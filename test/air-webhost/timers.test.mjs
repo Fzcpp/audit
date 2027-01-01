@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirWebHost } from '../../src/air-webhost/host.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { createFakeScheduler, createFakePlatform } from './helpers.mjs';
 
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };

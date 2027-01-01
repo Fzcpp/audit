@@ -5,7 +5,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import * as hitCoreAdapter from '../../src/air-input/hit-core-adapter.mjs';
 import * as hit1Pack from '../../src/air-input/hit1-pack.mjs';
 import * as vnodeHelpers from '../../src/air-vnode/helpers.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

@@ -12,7 +12,7 @@ import {
   tabIndexAttribute,
   tabIndexOf,
 } from '../../src/air-input/focus.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

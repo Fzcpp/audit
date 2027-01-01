@@ -21,7 +21,7 @@ import {
 import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
-import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,

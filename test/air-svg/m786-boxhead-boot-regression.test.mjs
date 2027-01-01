@@ -21,7 +21,7 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSvgResourceRegistry } from '../../src/air-svg/registry.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import {
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,

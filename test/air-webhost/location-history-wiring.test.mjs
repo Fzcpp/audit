@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import { createLocation } from '../../src/air-webhost/location.mjs';
 import { VURLSearchParams } from '../../src/air-webhost/url.mjs';
-import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 
 const BASE = 'https://example.com/app/index.html';
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };

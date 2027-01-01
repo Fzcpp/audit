@@ -21,7 +21,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirWebHost } from '../../src/air-webhost/host.mjs';
-import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 
 const BASE = 'https://example.com/app/index.html';
 const VP = { width: 800, height: 600, dpr: 1 };

@@ -9,7 +9,8 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createVirtualDocument, DIRTY } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 
 test('add("a", "b") adds all tokens in order and dedupes within the call', () => {
   const doc = createVirtualDocument();

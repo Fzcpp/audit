@@ -10,10 +10,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  createVirtualDocument, VEvent,
-  EVENT_PHASE_CAPTURING, EVENT_PHASE_AT_TARGET, EVENT_PHASE_BUBBLING, EVENT_PHASE_NONE,
-} from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
+import { VEvent, EVENT_PHASE_CAPTURING, EVENT_PHASE_AT_TARGET, EVENT_PHASE_BUBBLING, EVENT_PHASE_NONE } from '../../src/air-vnode/events.mjs';
 
 function makeTree() {
   const d = createVirtualDocument();

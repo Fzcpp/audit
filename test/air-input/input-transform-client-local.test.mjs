@@ -22,7 +22,7 @@ import {
   screenToLocalPoint,
   transformPoint,
 } from '../../src/air-input/transform.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { resolveTransformPercentMatrix } from '../../src/air-style/transform-percent.mjs';
 import {
   createValueCoreAdapter,
