@@ -2348,6 +2348,27 @@ function restoreGLState(gl, saved) {
   if (saved.activeTex !== undefined) callIf(gl, 'activeTexture', saved.activeTex);
 }
 
+// M586: within one pass `apply()` call, panels with the same source texture,
+// viewport frame and blur bucket share one full-frame blur chain output; each
+// panel composites its own region/mask from that shared texture. The caller
+// passes a per-call `shareCache` array; entries are matched by source texture
+// identity and the handles are released when the call returns, so no state
+// ever crosses frames.
+function blurBucketKey(blurPx) {
+  return blurPx > 0 ? `b${Math.round(blurPx * 1024)}` : 'b0';
+}
+
+function sharedBackdropKey(plan) {
+  return [
+    plan.algorithm,
+    plan.levels,
+    plan.kawaseEquivalentSigma === true ? 1 : 0,
+    blurBucketKey(plan.blurPx),
+    plan.viewportWidth,
+    plan.viewportHeight,
+  ].join('|');
+}
+
 function drawQuad(gl, state, count = 4) {
   callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, count);
   state.drawCalls += 1;
@@ -2455,6 +2476,7 @@ export function runBackdropPass(options = {}) {
     algorithm,
     kawaseEquivalentSigma: options.kawaseEquivalentSigma === true,
   });
+  plan.kawaseEquivalentSigma = options.kawaseEquivalentSigma === true;
   plan.needsCopy = !sourceTexture;
   const [wx, wy, ww, wh] = plan.windowRect;
 
@@ -2576,13 +2598,31 @@ export function runBackdropPass(options = {}) {
       drawQuad(gl, state);
     };
 
+    const shareCache = options.shareCache && typeof options.shareCache === 'object' ? options.shareCache : null;
+    const shareEnabled = Boolean(shareCache) && Boolean(sourceTexture) && plan.blurPx > 0 && plan.passes.length > 0;
+    const shareKey = shareEnabled ? sharedBackdropKey(plan) : null;
+    const sharedEntry = shareKey
+      ? shareCache.find((entry) => entry.key === shareKey && entry.source === sourceTexture)
+      : null;
+    const framePlan = shareEnabled
+      ? backdropFilterPassPlan({
+        rect: [0, 0, plan.viewportWidth, plan.viewportHeight],
+        blurPx: plan.blurPx,
+        viewportWidth: plan.viewportWidth,
+        viewportHeight: plan.viewportHeight,
+        levels: plan.levels,
+        algorithm: plan.algorithm,
+        kawaseEquivalentSigma: plan.kawaseEquivalentSigma === true,
+      })
+      : null;
+    const chainPlan = framePlan || plan;
     let working;
     if (sourceTexture) {
       working = {
         texture: sourceTexture,
-        uvRect: plan.sourceUvRect.slice(),
-        logicalW: plan.viewportWidth,
-        logicalH: plan.viewportHeight,
+        uvRect: framePlan ? framePlan.sourceUvRect.slice() : plan.sourceUvRect.slice(),
+        logicalW: framePlan ? framePlan.viewportWidth : plan.viewportWidth,
+        logicalH: framePlan ? framePlan.viewportHeight : plan.viewportHeight,
       };
     } else {
       const snapHandle = acquireTracked(ww, wh);
@@ -2707,7 +2747,19 @@ export function runBackdropPass(options = {}) {
     }
 
     let chainPremultiplied = false;
-    for (const step of plan.passes) {
+    if (sharedEntry) {
+      working = {
+        handle: sharedEntry.handle,
+        texture: sharedEntry.handle.texture,
+        uvRect: sharedEntry.uvRect.slice(),
+        logicalW: sharedEntry.logicalW,
+        logicalH: sharedEntry.logicalH,
+      };
+      chainPremultiplied = true;
+      result.premultipliedAlpha = true;
+      result.sharedBackdropReused = true;
+    } else {
+    for (const step of chainPlan.passes) {
       const dst = acquireTracked(step.width, step.height);
       let programKey;
       const uniforms = { uvRect: working.uvRect.slice() };
@@ -2716,19 +2768,19 @@ export function runBackdropPass(options = {}) {
         // M1263: convert the straight snapshot / sourceTexture to premultiplied RGBA once.
         uniforms.premultiply = 0;
       } else if (step.kind === 'gaussianH' || step.kind === 'gaussianV') {
-        const sigma = plan.blurPx / 2;
+        const sigma = chainPlan.blurPx / 2;
         const radiusCap = Math.min(MAX_GAUSSIAN_KERNEL_RADIUS, Math.ceil(sigma * 3));
         const weightsUpload = buildSeparableKernelUpload(sigma, radiusCap);
         const kernelRadius = Math.min(MAX_GAUSSIAN_KERNEL_RADIUS, Math.max(1, (weightsUpload.length - 1) >> 1));
         programKey = step.kind;
-        uniforms.uvClamp = plan.windowUvClamp;
+        uniforms.uvClamp = chainPlan.windowUvClamp;
         uniforms.texelSize = [1 / Math.max(1, working.logicalW), 1 / Math.max(1, working.logicalH)];
         uniforms.weights = weightsUpload;
         uniforms.radius = kernelRadius;
         uniforms.step = step.kind === 'gaussianH' ? [1, 0] : [0, 1];
       } else {
         programKey = step.kind === 'down' ? 'down' : 'up';
-        uniforms.uvClamp = plan.windowUvClamp;
+        uniforms.uvClamp = chainPlan.windowUvClamp;
         uniforms.texelSize = [1 / Math.max(1, working.logicalW), 1 / Math.max(1, working.logicalH)];
         uniforms.offset = step.offset;
       }
@@ -2754,6 +2806,20 @@ export function runBackdropPass(options = {}) {
         logicalH: step.height,
       };
       if (earlyRelease && consumedHandle) releaseTracked(consumedHandle);
+    }
+    if (shareKey && working.handle && framePlan && framePlan.passes.length > 0) {
+      acquiredHandles.delete(working.handle);
+      shareCache.push({
+        key: shareKey,
+        source: sourceTexture,
+        handle: working.handle,
+        uvRect: working.uvRect.slice(),
+        logicalW: working.logicalW,
+        logicalH: working.logicalH,
+      });
+      result.sharedBackdrop = true;
+      result.sharedHandle = working.handle;
+    }
     }
 
     const targetFramebuffer = options.targetFramebuffer !== undefined
@@ -2830,7 +2896,9 @@ export function runBackdropPass(options = {}) {
     setUniform4f(gl, programs, 'composite', 'u_quadRect', compQuadRect);
     setUniform4f(gl, programs, 'composite', 'u_rect', plan.clampedRect);
     setUniform4f(gl, programs, 'composite', 'u_shapeRect', plan.shapeRect);
-    setUniform4f(gl, programs, 'composite', 'u_window', plan.windowRect);
+    setUniform4f(gl, programs, 'composite', 'u_window', framePlan
+      ? [0, 0, plan.viewportWidth, plan.viewportHeight]
+      : plan.windowRect);
     setUniform4f(gl, programs, 'composite', 'u_radius', plan.radii);
     setUniform4f(gl, programs, 'composite', 'u_radiusY', plan.verticalRadii);
     setUniform4f(gl, programs, 'composite', 'u_tintColor', result.tintColor);
