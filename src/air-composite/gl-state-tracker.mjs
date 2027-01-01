@@ -29,7 +29,9 @@
  *     write (a proxied call, boot's bypassed call, or an external method
  *     assignment) so the next read re-queries exactly once; proxies whose
  *     `bypass` never toggles keep per-snapshot reads, and once the proxy is
- *     restored the raw methods are wrapped and tracking resumes;
+ *     restored the raw methods are wrapped and tracking resumes. Proxied
+ *     scissor boxes mirror the same bypassSeen-gated mode cache, observable
+ *     signature and write-trap invalidation as proxied viewports;
  *   - snapshots copy cached values only, never call getParameter per frame;
  *   - contexts whose methods cannot be wrapped (frozen/exotic host objects, no
  *     getParameter) transparently fall back to the previous per-snapshot read.
@@ -221,6 +223,21 @@ function createTrackerState() {
     // Same-tick memo for proxied viewport reads (see markProxyViewportReadFresh).
     proxyViewportFresh: false,
     proxyViewportTickScheduled: false,
+    proxyScissorFresh: false,
+    proxyScissorTickScheduled: false,
+    proxyScissorSigValid: false,
+    proxyScissorSigMapping: null,
+    proxyScissorSigNativeW: undefined,
+    proxyScissorSigNativeH: undefined,
+    proxyScissorWriteSeq: 0,
+    proxyScissorModeCache: [
+      { mapping: null, nativeW: undefined, nativeH: undefined, writeSeq: -1, scissorBox: [0, 0, 0, 0] },
+      { mapping: null, nativeW: undefined, nativeH: undefined, writeSeq: -1, scissorBox: [0, 0, 0, 0] },
+      { mapping: null, nativeW: undefined, nativeH: undefined, writeSeq: -1, scissorBox: [0, 0, 0, 0] },
+      { mapping: null, nativeW: undefined, nativeH: undefined, writeSeq: -1, scissorBox: [0, 0, 0, 0] },
+    ],
+    proxyScissorModeCount: 0,
+    proxyScissorModeCursor: 0,
     // Last applied mapping observed on the viewport proxy, stored as plain
     // fields so steady snapshots compare without allocating a signature object.
     proxyViewportSigValid: false,
@@ -600,12 +617,13 @@ const PROXY_FIELDS = Object.freeze([
   }),
 ]);
 const PROXY_VIEWPORT_FIELD = PROXY_FIELDS[0];
+const PROXY_SCISSOR_FIELD = PROXY_FIELDS[1];
 const PROXY_FIELD_BY_METHOD = new Map(PROXY_FIELDS.map((field) => [field.method, field]));
 const STATE_MUTATOR_BY_NAME = new Map(STATE_MUTATORS);
-// Wrapped mutators after which a proxied viewport read must re-query: the
-// letterbox proxy only maps while the default framebuffer is bound, so a
+// Wrapped mutators after which a proxied viewport/scissor read must re-query:
+// the letterbox proxy only maps while the default framebuffer is bound, so a
 // framebuffer binding change can flip the applied rect — and it is the usual
-// prelude to an external viewport write the unwrapped proxy hides from the
+// prelude to an external transform write the unwrapped proxy hides from the
 // tracker.
 const PROXY_BINDING_MUTATORS = new Set(['bindFramebuffer', 'deleteFramebuffer']);
 
@@ -652,7 +670,10 @@ function installProxyWriteTrap(gl, state, field) {
     if (internalProxyReads > 0) return;
     if (field === PROXY_VIEWPORT_FIELD) {
       dropProxyViewportMemo(state);
-      observeProxyBypassFlag(gl, state, current);
+      observeProxyBypassFlag(gl, state, field, current);
+    } else if (field === PROXY_SCISSOR_FIELD) {
+      dropProxyScissorMemo(state);
+      observeProxyBypassFlag(gl, state, field, current);
     }
   };
   const get = function trackedProxyAccess() {
@@ -734,7 +755,10 @@ function makeTrackedMutator(gl, state, original, update, invalidatesProxy) {
     const result = original.apply(gl, arguments);
     try {
       update(state, gl, arguments);
-      if (invalidatesProxy) dropProxyViewportMemo(state);
+      if (invalidatesProxy) {
+        dropProxyViewportMemo(state);
+        dropProxyScissorMemo(state);
+      }
     } catch {
       // Cache bookkeeping must never turn a successful GL call into a throw.
     }
@@ -917,11 +941,98 @@ function refreshProxiedViewportFromModeCache(gl, state) {
   return true;
 }
 
+// Scissor twin of the bounded viewport mode cache: keyed by the proxy's
+// observable mapping signature (mapping, nativeW, nativeH) and validated by
+// proxyScissorWriteSeq, served only while the same-tick memo is fresh and only
+// once `bypass` has been observed toggling. Untoggled or non-observable proxies
+// keep per-snapshot query behavior, matching VIEWPORT.
+function applyCachedScissorQuad(state, quad) {
+  const target = state.scissorBox;
+  if (Array.isArray(target) && target.length === 4) {
+    target[0] = quad[0];
+    target[1] = quad[1];
+    target[2] = quad[2];
+    target[3] = quad[3];
+  } else {
+    state.scissorBox = [quad[0], quad[1], quad[2], quad[3]];
+  }
+}
+
+function findProxyScissorModeSlot(state, mapping, nativeW, nativeH, create) {
+  const cache = state.proxyScissorModeCache;
+  for (let i = 0; i < state.proxyScissorModeCount; i += 1) {
+    const entry = cache[i];
+    if (entry.mapping === mapping && entry.nativeW === nativeW && entry.nativeH === nativeH) {
+      return entry;
+    }
+  }
+  if (!create) return null;
+  if (state.proxyScissorModeCount < cache.length) {
+    const entry = cache[state.proxyScissorModeCount];
+    state.proxyScissorModeCount += 1;
+    return entry;
+  }
+  const entry = cache[state.proxyScissorModeCursor];
+  state.proxyScissorModeCursor = (state.proxyScissorModeCursor + 1) % cache.length;
+  return entry;
+}
+
+function storeProxyScissorModeEntry(state, mapping, nativeW, nativeH, quad) {
+  if (!quad) return;
+  const entry = findProxyScissorModeSlot(state, mapping, nativeW, nativeH, true);
+  if (!entry) return;
+  entry.mapping = mapping;
+  entry.nativeW = nativeW;
+  entry.nativeH = nativeH;
+  entry.writeSeq = state.proxyScissorWriteSeq;
+  entry.scissorBox[0] = quad[0];
+  entry.scissorBox[1] = quad[1];
+  entry.scissorBox[2] = quad[2];
+  entry.scissorBox[3] = quad[3];
+}
+
+function refreshProxiedScissorFromModeCache(gl, state) {
+  if (!readProxyScissorSignature(gl)) return false;
+  noteProxyScissorBypassObservation(state);
+  const mapping = proxyScissorSigScratch.mapping;
+  const nativeW = proxyScissorSigScratch.nativeW;
+  const nativeH = proxyScissorSigScratch.nativeH;
+  const writeSeq = state.proxyScissorWriteSeq;
+  const cached = state.proxyScissorFresh ? findProxyScissorModeSlot(state, mapping, nativeW, nativeH, false) : null;
+  if (cached && cached.writeSeq === writeSeq) {
+    applyCachedScissorQuad(state, cached.scissorBox);
+    return true;
+  }
+  const quad = queryQuad(gl, PROXY_SCISSOR_FIELD.pname);
+  state.scissorBox = quad;
+  storeProxyScissorModeEntry(state, mapping, nativeW, nativeH, quad);
+  markProxyScissorReadFresh(state);
+  return true;
+}
+
 function refreshProxiedTransform(gl, state, field) {
   if (!state[field.flag]) return;
   if (!transformProxyInstalled(gl, field) && tryAdoptTransform(gl, state, field)) return;
-  if (field === PROXY_VIEWPORT_FIELD && state.proxyBypassSeen && refreshProxiedViewportFromModeCache(gl, state)) return;
+  if (state.proxyBypassSeen) {
+    if (field === PROXY_VIEWPORT_FIELD && refreshProxiedViewportFromModeCache(gl, state)) return;
+    if (field === PROXY_SCISSOR_FIELD && refreshProxiedScissorFromModeCache(gl, state)) return;
+  }
   state[field.stateKey] = queryQuad(gl, field.pname);
+}
+
+function markProxyScissorReadFresh(state) {
+  state.proxyScissorFresh = true;
+  if (state.proxyScissorTickScheduled) return;
+  state.proxyScissorTickScheduled = true;
+  try {
+    Promise.resolve().then(() => {
+      state.proxyScissorTickScheduled = false;
+      state.proxyScissorFresh = false;
+    });
+  } catch {
+    state.proxyScissorTickScheduled = false;
+    state.proxyScissorFresh = false;
+  }
 }
 
 // Same-tick memo for proxied viewport reads. The memo is dropped
@@ -953,28 +1064,29 @@ function markProxyViewportReadFresh(state) {
 // a module-level scratch record and are compared/copied as primitives into the
 // tracker state, so steady proxy snapshots allocate no signature object.
 const proxyViewportSigScratch = { mapping: null, nativeW: undefined, nativeH: undefined, bypass: undefined, hasBypassFlag: false };
+const proxyScissorSigScratch = { mapping: null, nativeW: undefined, nativeH: undefined, bypass: undefined, hasBypassFlag: false };
 
-function readProxyViewportSignature(gl) {
+function readProxySignatureInto(gl, field, scratch) {
   if (!gl) return false;
   internalProxyReads += 1;
-  proxyViewportSigScratch.bypass = undefined;
-  proxyViewportSigScratch.hasBypassFlag = false;
+  scratch.bypass = undefined;
+  scratch.hasBypassFlag = false;
   try {
     let fn;
     try {
-      fn = gl[PROXY_VIEWPORT_FIELD.method];
+      fn = gl[field.method];
     } catch {
       fn = null;
     }
-    const marker = readViewportProxyMarker(gl, fn);
+    const marker = readProxyMarkerForField(gl, field, fn);
     if (!marker) return false;
     try {
-      proxyViewportSigScratch.bypass = marker.bypass;
-      proxyViewportSigScratch.hasBypassFlag = typeof marker.bypass === 'boolean';
+      scratch.bypass = marker.bypass;
+      scratch.hasBypassFlag = typeof marker.bypass === 'boolean';
       if (!('mapping' in marker)) return false;
-      proxyViewportSigScratch.mapping = marker.mapping;
-      proxyViewportSigScratch.nativeW = marker.nativeW;
-      proxyViewportSigScratch.nativeH = marker.nativeH;
+      scratch.mapping = marker.mapping;
+      scratch.nativeW = marker.nativeW;
+      scratch.nativeH = marker.nativeH;
       return true;
     } catch {
       return false;
@@ -982,6 +1094,14 @@ function readProxyViewportSignature(gl) {
   } finally {
     internalProxyReads -= 1;
   }
+}
+
+function readProxyViewportSignature(gl) {
+  return readProxySignatureInto(gl, PROXY_VIEWPORT_FIELD, proxyViewportSigScratch);
+}
+
+function readProxyScissorSignature(gl) {
+  return readProxySignatureInto(gl, PROXY_SCISSOR_FIELD, proxyScissorSigScratch);
 }
 
 function storeProxyViewportSignature(state) {
@@ -996,6 +1116,18 @@ function clearProxyViewportSignature(state) {
   state.proxyViewportSigMapping = null;
 }
 
+function storeProxyScissorSignature(state) {
+  state.proxyScissorSigValid = true;
+  state.proxyScissorSigMapping = proxyScissorSigScratch.mapping;
+  state.proxyScissorSigNativeW = proxyScissorSigScratch.nativeW;
+  state.proxyScissorSigNativeH = proxyScissorSigScratch.nativeH;
+}
+
+function clearProxyScissorSignature(state) {
+  state.proxyScissorSigValid = false;
+  state.proxyScissorSigMapping = null;
+}
+
 function dropProxyViewportMemo(state) {
   state.proxyViewportFresh = false;
   state.proxyViewportSigValid = false;
@@ -1003,22 +1135,33 @@ function dropProxyViewportMemo(state) {
   state.proxyViewportWriteSeq += 1;
 }
 
-function readViewportProxyMarker(gl, fnHint) {
+function dropProxyScissorMemo(state) {
+  state.proxyScissorFresh = false;
+  state.proxyScissorSigValid = false;
+  state.proxyScissorSigMapping = null;
+  state.proxyScissorWriteSeq += 1;
+}
+
+function readProxyMarkerForField(gl, field, fnHint) {
   if (!gl) return null;
   let marker = null;
   try {
-    if (typeof fnHint === 'function') marker = fnHint[PROXY_VIEWPORT_FIELD.marker];
+    if (typeof fnHint === 'function') marker = fnHint[field.marker];
   } catch {
     marker = null;
   }
   if (!marker || typeof marker !== 'object') {
     try {
-      marker = gl[PROXY_VIEWPORT_FIELD.marker];
+      marker = gl[field.marker];
     } catch {
       marker = null;
     }
   }
   return marker && typeof marker === 'object' ? marker : null;
+}
+
+function readViewportProxyMarker(gl, fnHint) {
+  return readProxyMarkerForField(gl, PROXY_VIEWPORT_FIELD, fnHint);
 }
 
 function recordBypassFlag(state, bypass) {
@@ -1036,9 +1179,9 @@ function noteProxyBypassObservation(state) {
   recordBypassFlag(state, proxyViewportSigScratch.bypass);
 }
 
-function observeProxyBypassFlag(gl, state, fnHint) {
+function observeProxyBypassFlag(gl, state, field, fnHint) {
   try {
-    const marker = readViewportProxyMarker(gl, fnHint);
+    const marker = readProxyMarkerForField(gl, field, fnHint);
     if (!marker) return;
     recordBypassFlag(state, marker.bypass);
   } catch {
@@ -1046,11 +1189,23 @@ function observeProxyBypassFlag(gl, state, fnHint) {
   }
 }
 
+function noteProxyScissorBypassObservation(state) {
+  if (!proxyScissorSigScratch.hasBypassFlag) return;
+  recordBypassFlag(state, proxyScissorSigScratch.bypass);
+}
+
 function sameProxyViewportSignature(state) {
   return state.proxyViewportSigValid
     && state.proxyViewportSigMapping === proxyViewportSigScratch.mapping
     && state.proxyViewportSigNativeW === proxyViewportSigScratch.nativeW
     && state.proxyViewportSigNativeH === proxyViewportSigScratch.nativeH;
+}
+
+function sameProxyScissorSignature(state) {
+  return state.proxyScissorSigValid
+    && state.proxyScissorSigMapping === proxyScissorSigScratch.mapping
+    && state.proxyScissorSigNativeW === proxyScissorSigScratch.nativeW
+    && state.proxyScissorSigNativeH === proxyScissorSigScratch.nativeH;
 }
 
 function refreshProxiedViewportForRead(gl, state) {
@@ -1085,6 +1240,40 @@ function refreshProxiedViewportForRead(gl, state) {
     }
   } else clearProxyViewportSignature(state);
   markProxyViewportReadFresh(state);
+}
+
+function refreshProxiedScissorForRead(gl, state) {
+  if (!transformProxyInstalled(gl, PROXY_SCISSOR_FIELD)) {
+    if (tryAdoptTransform(gl, state, PROXY_SCISSOR_FIELD)) return;
+    state.scissorBox = queryQuad(gl, PROXY_SCISSOR_FIELD.pname);
+    clearProxyScissorSignature(state);
+    return;
+  }
+  const observable = readProxyScissorSignature(gl);
+  noteProxyScissorBypassObservation(state);
+  if (state.proxyBypassSeen && observable) {
+    if (refreshProxiedScissorFromModeCache(gl, state)) {
+      storeProxyScissorSignature(state);
+      return;
+    }
+  }
+  if (state.proxyScissorFresh) {
+    if (!observable || sameProxyScissorSignature(state)) return;
+  }
+  state.scissorBox = queryQuad(gl, PROXY_SCISSOR_FIELD.pname);
+  if (observable) {
+    storeProxyScissorSignature(state);
+    if (state.proxyBypassSeen) {
+      storeProxyScissorModeEntry(
+        state,
+        proxyScissorSigScratch.mapping,
+        proxyScissorSigScratch.nativeW,
+        proxyScissorSigScratch.nativeH,
+        state.scissorBox,
+      );
+    }
+  } else clearProxyScissorSignature(state);
+  markProxyScissorReadFresh(state);
 }
 
 const TRACKERS = new WeakMap();
@@ -1180,8 +1369,15 @@ function baseSnapshotFields(gl, state) {
       noteProxyBypassObservation(state);
       if (observable) storeProxyViewportSignature(state);
       else clearProxyViewportSignature(state);
+      markProxyViewportReadFresh(state);
     }
-    markProxyViewportReadFresh(state);
+    if (state.proxyScissor) {
+      const observable = readProxyScissorSignature(gl);
+      noteProxyScissorBypassObservation(state);
+      if (observable) storeProxyScissorSignature(state);
+      else clearProxyScissorSignature(state);
+      markProxyScissorReadFresh(state);
+    }
   }
   const texture0 = enumOf(gl, 'TEXTURE0');
   const activeTex = state.activeTex === undefined ? texture0 : state.activeTex;
@@ -1323,7 +1519,7 @@ export function readTrackedVao(gl) {
 
 export function readTrackedScissorBox(gl) {
   const state = ensureState(gl);
-  if (state.proxyScissor) refreshProxiedTransform(gl, state, PROXY_FIELDS[1]);
+  if (state.proxyScissor) refreshProxiedScissorForRead(gl, state);
   return state.scissorBox ? state.scissorBox.slice() : null;
 }
 
