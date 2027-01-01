@@ -135,76 +135,88 @@ function edgeDistance(a, b) {
 // - merges overlapping / touching rects whose union area <= ratio (default 1.5) x sum of areas;
 // - when more than `maxRects` (default 4) remain, greedily merges the pair with the
 //   smallest extra-area cost (closest / tightest bounding box) until count <= maxRects.
+function readCoalesceOption(opts, key) {
+  try {
+    return opts[key];
+  } catch (_err) {
+    return undefined;
+  }
+}
+
 export function coalesceDirtyRects(rects, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
-  const readOpt = (key) => {
-    try {
-      return opts[key];
-    } catch (_err) {
-      return undefined;
-    }
-  };
-  const rawW = readOpt('width') !== undefined ? readOpt('width') : readOpt('atlasWidth');
-  const rawH = readOpt('height') !== undefined ? readOpt('height') : readOpt('atlasHeight');
+  const rawW = readCoalesceOption(opts, 'width') !== undefined ? readCoalesceOption(opts, 'width') : readCoalesceOption(opts, 'atlasWidth');
+  const rawH = readCoalesceOption(opts, 'height') !== undefined ? readCoalesceOption(opts, 'height') : readCoalesceOption(opts, 'atlasHeight');
   const atlasWidth = rawW !== undefined ? rawW : 0x7fffffff;
   const atlasHeight = rawH !== undefined ? rawH : 0x7fffffff;
-  const maxRectsNum = safeNumberOption(readOpt('maxRects'), ATLAS_DIRTY_DEFAULTS.maxRects);
+  const maxRectsNum = safeNumberOption(readCoalesceOption(opts, 'maxRects'), ATLAS_DIRTY_DEFAULTS.maxRects);
   const maxRects = Number.isInteger(maxRectsNum) && maxRectsNum >= 1 ? maxRectsNum : ATLAS_DIRTY_DEFAULTS.maxRects;
-  const ratioNum = safeNumberOption(readOpt('unionAreaRatio'), ATLAS_DIRTY_DEFAULTS.unionAreaRatio);
+  const ratioNum = safeNumberOption(readCoalesceOption(opts, 'unionAreaRatio'), ATLAS_DIRTY_DEFAULTS.unionAreaRatio);
   const ratio = ratioNum > 0 ? ratioNum : ATLAS_DIRTY_DEFAULTS.unionAreaRatio;
 
-  const list = [];
+  // HOTB05: normalize and fold in a single streaming pass. Each surviving
+  // rect is a freshly normalized plain object updated in place on merge, so
+  // the fold allocates neither a staging list nor a bounding-box object per
+  // merged pair, and the final list is returned as-is (same
+  // `{x, y, w, h, width, height}` shape as before).
+  const merged = [];
   try {
     if (Array.isArray(rects)) {
       for (const item of rects) {
         const n = normalizeDirtyRect(item, atlasWidth, atlasHeight);
-        if (n) list.push(n);
+        if (!n) continue;
+        let current = n;
+        let i = 0;
+        while (i < merged.length) {
+          const other = merged[i];
+          if (rectsOverlapOrShareEdge(current, other) || unionAreaRatioOf(current, other) <= ratio) {
+            const x = Math.min(current.x, other.x);
+            const y = Math.min(current.y, other.y);
+            const right = Math.max(current.x + current.w, other.x + other.w);
+            const bottom = Math.max(current.y + current.h, other.y + other.h);
+            const w = right - x;
+            const h = bottom - y;
+            current.x = x;
+            current.y = y;
+            current.w = w;
+            current.h = h;
+            current.width = w;
+            current.height = h;
+            merged.splice(i, 1);
+            i = 0;
+            continue;
+          }
+          i += 1;
+        }
+        merged.push(current);
       }
     }
   } catch (_listError) {
     // Hostile proxy array: keep whatever items were safely normalized so far.
   }
 
-  // Pass 1: absorb rects into an existing rect whenever they are contained or
-  // their merged bounding box costs <= ratio of the summed areas.
-  const merged = [];
-  for (const item of list) {
-    let current = item;
-    let i = 0;
-    while (i < merged.length) {
-      const other = merged[i];
-      if (rectsOverlapOrShareEdge(current, other) || unionAreaRatioOf(current, other) <= ratio) {
-        current = unionRect(current, other);
-        merged.splice(i, 1);
-        i = 0;
-        continue;
-      }
-      i += 1;
-    }
-    merged.push(current);
-  }
-
   // Bound memory under pathological many-tiny-scattered-glyphs input by
   // folding extra rects into their nearest neighbor until <= maxRects.
-  // M85 R3: cache per-rect areas and compute union areas inline (no
-  // bounding-box allocation per candidate pair); pair scan order and
-  // strict-< tie-breaking are unchanged, so the chosen merges (and the
-  // resulting rects) are identical.
-  const mergedAreas = merged.map(rectArea);
+  // Areas and union bounds are computed inline (no per-pair bounding-box
+  // allocation and no cached area array); pair scan order and strict-<
+  // tie-breaking are unchanged, so the chosen merges (and the resulting
+  // rects) are identical.
   while (merged.length > maxRects) {
     let bestI = 0;
     let bestJ = 1;
     let bestCost = Infinity;
-    for (let i = 0; i < merged.length; i += 1) {
+    const count = merged.length;
+    for (let i = 0; i < count; i += 1) {
       const a = merged[i];
       const aRight = a.x + a.w;
       const aBottom = a.y + a.h;
-      for (let j = i + 1; j < merged.length; j += 1) {
+      const aArea = a.w * a.h;
+      for (let j = i + 1; j < count; j += 1) {
         const b = merged[j];
         const unionW = Math.max(aRight, b.x + b.w) - Math.min(a.x, b.x);
         const unionH = Math.max(aBottom, b.y + b.h) - Math.min(a.y, b.y);
         const uArea = unionW * unionH;
-        const extraArea = uArea - mergedAreas[i] - mergedAreas[j];
+        const extraArea = uArea - aArea - b.w * b.h;
         const cost = extraArea >= 0
           ? extraArea
           : edgeDistance(a, b) + uArea * 1e-3;
@@ -215,14 +227,24 @@ export function coalesceDirtyRects(rects, options = {}) {
         }
       }
     }
-    const combined = unionRect(merged[bestI], merged[bestJ]);
+    const a = merged[bestI];
+    const b = merged[bestJ];
+    const x = Math.min(a.x, b.x);
+    const y = Math.min(a.y, b.y);
+    const right = Math.max(a.x + a.w, b.x + b.w);
+    const bottom = Math.max(a.y + a.h, b.y + b.h);
+    const w = right - x;
+    const h = bottom - y;
     merged.splice(bestJ, 1);
-    mergedAreas.splice(bestJ, 1);
-    merged[bestI] = combined;
-    mergedAreas[bestI] = combined.w * combined.h;
+    a.x = x;
+    a.y = y;
+    a.w = w;
+    a.h = h;
+    a.width = w;
+    a.height = h;
   }
 
-  return merged.map((r) => ({ x: r.x, y: r.y, w: r.w, h: r.h, width: r.w, height: r.h }));
+  return merged;
 }
 
 export function extractTightlyPackedSubRect(pixels, atlasWidth, rect, bytesPerPixel = 1) {
