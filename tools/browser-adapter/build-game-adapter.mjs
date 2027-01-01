@@ -41,6 +41,10 @@ import {
 } from '../font-asset-bake/bake-font-asset.mjs';
 import { codePointInIntervals, decodeFontAsset } from '../font-asset-bake/font-asset-format.mjs';
 import { createFontShaper } from '../../src/air-font/font-shaper.mjs';
+import {
+  resolveModuleSpecifier,
+  transformModuleSource,
+} from '../../src/air-webhost/modules.mjs';
 
 const TOOL_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_ENGINE_ROOT = path.resolve(TOOL_DIR, '..', '..');
@@ -1297,6 +1301,13 @@ function buildGameAdapterInternal({
   });
   fs.writeFileSync(path.join(gameOut, 'index.html'), indexHtml, 'utf8');
 
+  writeModulePrescriptsSidecar({
+    gameId,
+    entry,
+    gameOutDir,
+    engineOutAbs: path.join(outRootAbs, ENGINE_DIR_NAME),
+  });
+
   return {
     game: gameId,
     ok: true,
@@ -1310,6 +1321,188 @@ function buildGameAdapterInternal({
     copiedFiles: copied,
     engineFiles,
   };
+}
+
+const PRESCRIPTS_FILENAME = 'prescripts.json';
+const PRESCRIPTS_VERSION = 1;
+const PRESCRIPTS_MAX_TOTAL_SOURCE_LENGTH = 16 * 1024 * 1024;
+const PRESCRIPTS_PLACEHOLDER_ORIGIN = 'http://audit.local';
+
+function prescriptsFnv1a32(text) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+function decodeHtmlAttributeEntities(value) {
+  return String(value)
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function extractExternalModuleScriptSrcs(htmlText) {
+  const srcs = [];
+  const tagRe = /<script\b([^>]*?)(?:\/>|>([\s\S]*?)<\/script\s*>)/gi;
+  let match;
+  while ((match = tagRe.exec(htmlText)) !== null) {
+    const attrs = match[1] || '';
+    const attrValue = (name) => {
+      const re = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i');
+      const m = re.exec(attrs);
+      if (!m) return null;
+      return decodeHtmlAttributeEntities(m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3]));
+    };
+    const rawType = attrValue('type');
+    if (rawType === null) continue;
+    const type = rawType.trim().toLowerCase().split(';', 1)[0].trim();
+    if (type !== 'module') continue;
+    const src = attrValue('src');
+    if (src !== null && src.trim() !== '') srcs.push(src.trim());
+  }
+  return srcs;
+}
+
+function urlPathnameOf(href) {
+  const m = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*(\/[^?#]*)?/.exec(href);
+  return m ? (m[1] || '/') : '';
+}
+
+function decodeUrlPathname(pathname) {
+  try {
+    return decodeURIComponent(pathname);
+  } catch {
+    return pathname;
+  }
+}
+
+function siteFileAbsForUrl(gameOutDir, predictedGameBasePath, moduleUrl) {
+  let pathname = urlPathnameOf(moduleUrl);
+  try {
+    const parsed = new URL(moduleUrl);
+    if (parsed.origin !== PRESCRIPTS_PLACEHOLDER_ORIGIN) return null;
+    pathname = parsed.pathname;
+  } catch {
+    return null;
+  }
+  const decodedPath = decodeUrlPathname(pathname);
+  const decodedBase = decodeUrlPathname(predictedGameBasePath);
+  if (!decodedPath.startsWith(decodedBase)) return null;
+  const rel = decodedPath.slice(decodedBase.length);
+  if (!rel || rel.endsWith('/') || rel.split('/').includes('..')) return null;
+  const abs = path.resolve(gameOutDir, ...rel.split('/'));
+  return isPathInsideDir(gameOutDir, abs) ? abs : null;
+}
+
+function collectPrescriptCandidates({ htmlText, predictedDocBaseUrl }) {
+  const queue = [];
+  const seenPaths = new Set();
+  for (const src of extractExternalModuleScriptSrcs(htmlText)) {
+    let moduleUrl;
+    try {
+      moduleUrl = resolveModuleSpecifier(src, predictedDocBaseUrl);
+    } catch {
+      continue;
+    }
+    if (seenPaths.has(moduleUrl)) continue;
+    seenPaths.add(moduleUrl);
+    queue.push({ moduleUrl, referrerUrl: predictedDocBaseUrl, specifier: src });
+  }
+  return queue;
+}
+
+function writeModulePrescriptsSidecar({ gameId, entry, gameOutDir, engineOutAbs }) {
+  const engineDir = engineOutAbs || path.resolve(gameOutDir, '..', '..', ENGINE_DIR_NAME);
+  const entries = [];
+  const predictedGameBasePath = `/${gameId}/game/`;
+  const predictedDocBaseUrl = `${PRESCRIPTS_PLACEHOLDER_ORIGIN}${predictedGameBasePath}`;
+  let htmlText = '';
+  try {
+    const htmlAbs = path.resolve(gameOutDir, entry);
+    if (!isPathInsideDir(gameOutDir, htmlAbs) || !fs.existsSync(htmlAbs)) return { entries: 0, bytes: 0 };
+    htmlText = fs.readFileSync(htmlAbs, 'utf8');
+  } catch {
+    return { entries: 0, bytes: 0 };
+  }
+
+  const queue = collectPrescriptCandidates({ htmlText, predictedDocBaseUrl });
+  const visited = new Set();
+  const enqueuedUrls = new Set(queue.map((item) => item.moduleUrl));
+  let totalSourceLength = 0;
+
+  while (queue.length > 0 && totalSourceLength < PRESCRIPTS_MAX_TOTAL_SOURCE_LENGTH) {
+    const item = queue.shift();
+    const { moduleUrl } = item;
+    if (visited.has(moduleUrl)) continue;
+    visited.add(moduleUrl);
+    if (!/\.(?:mjs|js|jsx|mjs\?.*)$/i.test(urlPathnameOf(moduleUrl)) && item.referrerUrl !== predictedDocBaseUrl) {
+      continue;
+    }
+    const fileAbs = siteFileAbsForUrl(gameOutDir, predictedGameBasePath, moduleUrl);
+    if (!fileAbs) continue;
+    let source;
+    try {
+      if (!fs.existsSync(fileAbs) || !fs.statSync(fileAbs).isFile()) continue;
+      if (fs.statSync(fileAbs).size > PRESCRIPTS_MAX_TOTAL_SOURCE_LENGTH) continue;
+      source = fs.readFileSync(fileAbs, 'utf8');
+    } catch {
+      continue;
+    }
+    if (totalSourceLength + source.length > PRESCRIPTS_MAX_TOTAL_SOURCE_LENGTH) continue;
+    totalSourceLength += source.length;
+
+    const sourceHash = prescriptsFnv1a32(source);
+    const byteLength = Buffer.byteLength(source, 'utf8');
+    const sourcePathname = decodeUrlPathname(urlPathnameOf(moduleUrl));
+    let rootParsed = null;
+    for (const allowDynamicImport of [true, false]) {
+      let parsed;
+      try {
+        parsed = transformModuleSource(source, {
+          url: moduleUrl,
+          resolveSpecifier: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
+          allowDynamicImport,
+        });
+      } catch {
+        continue;
+      }
+      if (allowDynamicImport) rootParsed = parsed;
+      entries.push({
+        url: moduleUrl,
+        path: sourcePathname,
+        sourceHash,
+        sourceLength: source.length,
+        byteLength,
+        allowDynamicImport,
+        parsed,
+      });
+    }
+
+    if (rootParsed && Array.isArray(rootParsed.dependencies)) {
+      for (const dep of rootParsed.dependencies) {
+        if (!dep || typeof dep.url !== 'string') continue;
+        if (dep.phase === 'source' || dep.attributeType === 'json') continue;
+        if (enqueuedUrls.has(dep.url) || visited.has(dep.url)) continue;
+        try {
+          resolveModuleSpecifier(dep.specifier, moduleUrl);
+        } catch {
+          continue;
+        }
+        enqueuedUrls.add(dep.url);
+        queue.push({ moduleUrl: dep.url, referrerUrl: moduleUrl, specifier: dep.specifier });
+      }
+    }
+  }
+
+  fs.mkdirSync(engineDir, { recursive: true });
+  const payload = `${JSON.stringify({ version: PRESCRIPTS_VERSION, entries })}\n`;
+  fs.writeFileSync(path.join(engineDir, PRESCRIPTS_FILENAME), payload, 'utf8');
+  return { entries: entries.length, bytes: Buffer.byteLength(payload, 'utf8') };
 }
 
 export function parseArgs(argv = []) {
