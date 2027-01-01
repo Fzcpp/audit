@@ -61,6 +61,22 @@ export const STYLE_KERNEL_PSEUDO_BITS = Object.freeze({
 
 export const STYLE_KERNEL_PSEUDO_STATE_MASK = 0xff;
 
+const F32_SCRATCH = new Float32Array(1);
+const U32_SCRATCH = new Uint32Array(F32_SCRATCH.buffer);
+const F64_SCRATCH_VIEW = new DataView(new ArrayBuffer(8));
+const F64_SCRATCH_BYTES = new Uint8Array(F64_SCRATCH_VIEW.buffer);
+const TEXT_CHUNK_UNITS = 0x800;
+const TEXT_SCRATCH = new Uint16Array(TEXT_CHUNK_UNITS);
+const HEX_NIBBLE_TABLE = new Uint8Array(256).fill(0xff);
+for (let digit = 0; digit < 10; digit += 1) HEX_NIBBLE_TABLE[48 + digit] = digit;
+for (let nibble = 0; nibble < 6; nibble += 1) {
+  HEX_NIBBLE_TABLE[65 + nibble] = 10 + nibble;
+  HEX_NIBBLE_TABLE[97 + nibble] = 10 + nibble;
+}
+const HEX_MEMO_MAX_HEX_LENGTH = 512;
+const HEX_MEMO_MAX_ENTRIES = 256;
+const hexBytesMemo = new Map();
+
 export function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
@@ -101,16 +117,28 @@ export function toUint8Array(value) {
   return null;
 }
 
+function hexNibbleFromCode(code) {
+  const nibble = code < 256 ? HEX_NIBBLE_TABLE[code] : 0xff;
+  return nibble === 0xff ? (code | 32) - 87 : nibble;
+}
+
 /** Decode a lowercase/uppercase hex string into bytes. */
 export function hexToBytes(hex) {
+  const memoizable = typeof hex === 'string' && hex.length <= HEX_MEMO_MAX_HEX_LENGTH;
+  if (memoizable) {
+    const cached = hexBytesMemo.get(hex);
+    if (cached !== undefined) return cached.slice();
+  }
   const length = hex.length >>> 1;
   const out = new Uint8Array(length);
   for (let i = 0; i < length; i += 1) {
     const hi = hex.charCodeAt(i * 2);
     const lo = hex.charCodeAt(i * 2 + 1);
-    const h = hi >= 48 && hi <= 57 ? hi - 48 : (hi | 32) - 87;
-    const l = lo >= 48 && lo <= 57 ? lo - 48 : (lo | 32) - 87;
-    out[i] = ((h << 4) | l) & 0xff;
+    out[i] = ((hexNibbleFromCode(hi) << 4) | hexNibbleFromCode(lo)) & 0xff;
+  }
+  if (memoizable) {
+    if (hexBytesMemo.size >= HEX_MEMO_MAX_ENTRIES) hexBytesMemo.clear();
+    hexBytesMemo.set(hex, out.slice());
   }
   return out;
 }
@@ -156,7 +184,8 @@ export class ByteWriter {
 
   f64(value) {
     this.ensure(8);
-    new DataView(this.buffer.buffer, this.buffer.byteOffset + this.length, 8).setFloat64(0, Number(value), true);
+    F64_SCRATCH_VIEW.setFloat64(0, Number(value), true);
+    this.buffer.set(F64_SCRATCH_BYTES, this.length);
     this.length += 8;
   }
 
@@ -238,8 +267,13 @@ export class ByteReader {
 
   ascii(n, label) {
     this.ensure(n, label);
+    const bytes = this.bytes;
     let text = '';
-    for (let i = 0; i < n; i += 1) text += String.fromCharCode(this.bytes[this.offset + i]);
+    for (let start = 0; start < n; start += TEXT_CHUNK_UNITS) {
+      const count = n - start < TEXT_CHUNK_UNITS ? n - start : TEXT_CHUNK_UNITS;
+      for (let i = 0; i < count; i += 1) TEXT_SCRATCH[i] = bytes[this.offset + start + i];
+      text += String.fromCharCode.apply(null, TEXT_SCRATCH.subarray(0, count));
+    }
     this.offset += n;
     return text;
   }
@@ -250,10 +284,16 @@ export class ByteReader {
       throw this.error(`string length ${units} exceeds limit for ${label}`, { offset: this.offset - 4, field: label });
     }
     this.ensure(units * 2, label);
-    let out = '';
+    const bytes = this.bytes;
     const base = this.offset;
-    for (let i = 0; i < units; i += 1) {
-      out += String.fromCharCode(this.bytes[base + i * 2] | (this.bytes[base + i * 2 + 1] << 8));
+    let out = '';
+    for (let start = 0; start < units; start += TEXT_CHUNK_UNITS) {
+      const count = units - start < TEXT_CHUNK_UNITS ? units - start : TEXT_CHUNK_UNITS;
+      for (let i = 0; i < count; i += 1) {
+        const p = base + (start + i) * 2;
+        TEXT_SCRATCH[i] = bytes[p] | (bytes[p + 1] << 8);
+      }
+      out += String.fromCharCode.apply(null, TEXT_SCRATCH.subarray(0, count));
     }
     this.offset = base + units * 2;
     return out;
@@ -261,15 +301,13 @@ export class ByteReader {
 }
 
 export function f32FromBits(bits) {
-  const scratch = new Float32Array(1);
-  new Uint32Array(scratch.buffer)[0] = bits >>> 0;
-  return scratch[0];
+  U32_SCRATCH[0] = bits >>> 0;
+  return F32_SCRATCH[0];
 }
 
 export function bitsFromF32(value) {
-  const scratch = new Float32Array(1);
-  scratch[0] = value;
-  return new Uint32Array(scratch.buffer)[0] >>> 0;
+  F32_SCRATCH[0] = value;
+  return U32_SCRATCH[0] >>> 0;
 }
 
 export function u32ArraysEqual(a, b) {
