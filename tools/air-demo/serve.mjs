@@ -1,23 +1,23 @@
 /**
  * Tiny zero-dependency Node static HTTP server for the AIR1 static demo.
  *
- * Serves unbundled browser ESM directly from the audit tree:
- *   `/` or `/index.html`       -> audit/demo/air1-static/index.html
- *   `/boot.mjs`, `/styles.css` -> audit/demo/air1-static/...
- *   `/demo/air1-static/*`      -> audit/demo/air1-static/...
- *   `/src/*`                   -> audit/src/* (relative module imports in air-assembly resolve here)
- *   `/crates/*`                -> audit/crates/* (unified ABI v3 `audit-core/dist-v3/audit_core.wasm` + `.wasm.br`)
+ * Serves unbundled browser ESM directly from the repo tree:
+ *   `/` or `/index.html`       -> demo/air1-static/index.html
+ *   `/boot.mjs`, `/styles.css` -> demo/air1-static/...
+ *   `/demo/air1-static/*`      -> demo/air1-static/...
+ *   `/src/*`                   -> src/* (relative module imports in air-assembly resolve here)
+ *   `/crates/*`                -> crates/* (unified ABI 5 `crates/audit-core/dist/audit_core.wasm` + `.wasm.br` twin)
  *   `/__fonts/<name>.ttf`      -> optional read-only system font candidates (never committed fonts)
  *
  * Security / robustness:
  *   - `decodeURIComponent` on pathname; rejects malformed escapes, NUL bytes, backslashes,
  *     any `..` segment (plain or percent-encoded), and absolute path tricks.
- *   - Case-insensitive containment check on Windows (per audit AGENTS.md §1A).
+ *   - Case-insensitive containment check on Windows (per AGENTS.md §1A).
  *   - realpath check prevents symlink escapes outside the mapped root directory.
  *   - Only GET/HEAD allowed; port 0 (ephemeral) by default; host `127.0.0.1`.
  *
  * CLI:
- *   node audit/tools/air-demo/serve.mjs [--port 8080] [--host 127.0.0.1]
+ *   node tools/air-demo/serve.mjs [--port 8080] [--host 127.0.0.1]
  */
 
 import http from 'node:http';
@@ -79,7 +79,7 @@ export function isPathInside(baseDir, candidatePath, platform = process.platform
   // Resolve with the requested platform's semantics, never the host's, so
   // win32 paths behave the same on POSIX hosts and posix paths on Windows.
   // Absolute drive/UNC (win32) and absolute posix paths are 100% host-free.
-  // Relative inputs anchor at cwd via plat.resolve, matching legacy callers
+  // Relative inputs anchor at cwd via plat.resolve, matching callers
   // (mounts[].dir, fontDirs may be relative and pair with path.resolve
   // absolute candidates). Win32 root-relative inputs (\foo) have no drive
   // at all, so plat.resolve would borrow the current drive from cwd; anchor

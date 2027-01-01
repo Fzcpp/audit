@@ -6,10 +6,10 @@
  * FontFace / fetch / createImageBitmap / ResizeObserver / Blob / DecompressionStream) from the page
  * globals, then calls `createAirGameBoot` from `/src/air-web-boot/index.mjs` with `baseUrl`
  * pointing at the sample game site (`<origin>/game/<id>/`). The unified persistent core
- * (`/crates/audit-core/dist/audit_core.wasm`, with the `.wasm.br` twin enabled through M109
+ * (`/crates/audit-core/dist/audit_core.wasm`, ABI 5, with the `.wasm.br` twin enabled through M109
  * mirror fallback) is the only wasm source; the retired standalone shaper/layout kernel inputs
  * (`legacyWasm`, `shaperWasmBytes`, `shaperUrl`, `bootOptions.shaper`, `bootOptions.layoutWasmUrl`)
- * fail closed (`SAMPLE_LEGACY_WASM_RETIRED`) instead of falling back to per-kernel dists. The original game page (HTML/CSS/scripts) is fetched through the
+ * fail closed (`SAMPLE_LEGACY_WASM_RETIRED`). The original game page (HTML/CSS/scripts) is fetched through the
  * same origin; its scripts execute inside the virtual document (VirtualDocument + webhost),
  * while the real page document only ever hosts the single AIR screen canvas.
  *
@@ -1942,7 +1942,7 @@ export function sampleFailureFromDiagnostics(diagnostics, extraErrors) {
  *   env            prebuilt env (default `createBrowserEnvFromPage(globals, baseUrl)`)
  *   coreWasmUrl / coreWasm / unifiedCore  explicit unified-core source forms forwarded to
  *                  `createAirGameBoot` (mutually exclusive). Default: the root-served
- *                  `/crates/audit-core/dist/audit_core.wasm` resolved from `baseUrl` with the
+ *                  `/crates/audit-core/dist/audit_core.wasm` (ABI 5) resolved from `baseUrl` with the
  *                  `.wasm.br` twin fallback enabled (`options.wasmBr` defaults to true).
  *                  The retired standalone-kernel inputs (`legacyWasm`, `shaperWasmBytes`,
  *                  `shaperUrl`, `bootOptions.shaper`, `bootOptions.layoutWasmUrl`) fail closed

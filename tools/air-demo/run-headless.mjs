@@ -20,10 +20,10 @@
  *   - Refuses to start when main-root `.team/air-perf-active` or `.team/chrome.lock` exists (unless
  *     `--ignore-browser-locks` is explicitly passed for hermetic unit tests with a mocked launcher).
  *   - Acquires one `.team/slots/` slot via atomic `wx` create when `.team/slots` exists; releases via
- *     `renameSync` to `released-<name>-<ts>` (never `rm` on `.team`), per audit AGENTS.md §5.
+ *     `renameSync` to `released-<name>-<ts>` (never `rm` on `.team`), per AGENTS.md §5.
  *
  * Usage / CLI flags:
- *   node audit/tools/air-demo/run-headless.mjs
+ *   node tools/air-demo/run-headless.mjs
  *     [--chrome <path>]            (env CHROME; default C:/Program Files/Google/Chrome/Application/chrome.exe)
  *     [--url <demoUrl>]            (default starts local static server on 127.0.0.1:0)
  *     [--out <report.json>]        (default <os.tmpdir()>/air1-static-demo/report.json)
@@ -63,16 +63,15 @@ export const DEFAULT_CDP_CALL_TIMEOUT_MS = 10000;
  * Search order (deliberately `.team`-first):
  *   1. Walk upward from `startDir` (explicit `options.cwd` / `process.cwd()`).
  *   2. Walk upward from this module's own directory (`import.meta.url`).
- *   3. `git rev-parse --git-common-dir` parent (legacy fallback).
+ *   3. `git rev-parse --git-common-dir` parent (fallback).
  *   4. Walk looking for `.git`, then `startDir` itself.
  *
- * Steps 1-2 must precede the git fallback: `audit/` is its own nested git
- * checkout in the main checkout (`audit/.git` exists), so git-common-dir
- * from inside `audit/` resolves to the inner repo and would silently miss
- * the outer `.team/chrome.lock` / `air-perf-active` guards (P2-3). The
- * module-location walk also covers non-git cwd invocations
- * (`node /path/to/run-headless.mjs` from a temp dir), where step 1 finds
- * nothing but step 2 still locates the checkout's `.team`.
+ * Steps 1-2 must precede the git fallback: a nested checkout's git-common-dir
+ * resolves to the inner repo and would silently miss the outer
+ * `.team/chrome.lock` / `air-perf-active` guards (P2-3). The module-location
+ * walk also covers non-git cwd invocations (`node /path/to/run-headless.mjs`
+ * from a temp dir), where step 1 finds nothing but step 2 still locates the
+ * checkout's `.team`.
  */
 function findAncestorWithTeam(startDir) {
   let cur = path.resolve(startDir);
@@ -219,7 +218,7 @@ export function parseRunnerArgs(argv = process.argv.slice(2)) {
 
 export function formatRunnerHelp() {
   return [
-    'Usage: node audit/tools/air-demo/run-headless.mjs [options]',
+    'Usage: node tools/air-demo/run-headless.mjs [options]',
     '  --chrome <path>          Chrome executable (default: $CHROME or ' + DEFAULT_CHROME_PATH + ')',
     '  --url <url>              Existing demo URL (default: start embedded static server)',
     '  --out <file.json>        Report JSON output path (default: OS Temp/air1-static-demo/report.json)',
@@ -297,7 +296,7 @@ export function countActiveBrowserSlots(slotsDir, options = {}) {
 }
 
 /**
- * Atomic slot acquisition + rename-release guard (audit AGENTS.md §5.3/§5.4).
+ * Atomic slot acquisition + rename-release guard (AGENTS.md §5.3/§5.4).
  * Never touches `chrome.lock`; refuses if `chrome.lock` or `air-perf-active` exists.
  * Post-create recount rolls back when the active count exceeds `maxSlots`
  * (check-then-create race), and release verifies slot ownership before rename.
