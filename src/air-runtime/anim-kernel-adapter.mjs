@@ -2584,6 +2584,11 @@ function createSessionObject(binding, animV2Supported = false) {
         throw invalidInputError('sample metadata option must be a boolean');
       }
       const metadataRequested = metadataRaw === true;
+      const skipSideTablesDecodeRaw = readProp(input, 'skipSideTablesDecode').value;
+      if (skipSideTablesDecodeRaw !== undefined && skipSideTablesDecodeRaw !== null && typeof skipSideTablesDecodeRaw !== 'boolean') {
+        throw invalidInputError('sample skipSideTablesDecode option must be a boolean');
+      }
+      const skipSideTablesDecode = skipSideTablesDecodeRaw === true;
       const contextRaw = readProp(input, 'context').value;
       const contextProvided = contextRaw !== undefined && contextRaw !== null;
       if (contextProvided && (!isObjectLike(contextRaw) || Array.isArray(contextRaw))) {
@@ -2722,7 +2727,7 @@ function createSessionObject(binding, animV2Supported = false) {
           { namespace: ANIM_KERNEL_NAMESPACE, actual: last },
         );
       }
-      const sideTables = sideWords.length > 0 ? decodeOutputSideTables(sideWords) : null;
+      const sideTables = (!skipSideTablesDecode && sideWords.length > 0) ? decodeOutputSideTables(sideWords) : null;
       return {
         status: 0,
         flags,
