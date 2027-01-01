@@ -43,19 +43,99 @@ export function collectRootNodeIds(doc) {
   return ids;
 }
 
-function walkRank(root, visit) {
-  if (!root || typeof root !== 'object') return;
+const WALK_GUARD_LIMIT = 200000;
+const EMPTY_ORDER = Object.freeze([]);
+const walkOrderCache = new WeakMap();
+const walkOrderStats = { builds: 0, hits: 0, nodeVisits: 0 };
+
+/**
+ * DFS preorder node order matching the original recursive/stack walkRank traversal, cached per
+ * root element and validated against a flat snapshot of every node's `childNodes` array.
+ */
+function buildWalkEntry(root) {
+  const order = [];
+  const kidsRefs = [];
+  const kidsLens = [];
+  const kidsSnapshots = [];
   const stack = [root];
   let guard = 0;
-  while (stack.length > 0 && guard < 200000) {
+  while (stack.length > 0 && guard < WALK_GUARD_LIMIT) {
     guard += 1;
     const node = stack.pop();
     if (!node || typeof node !== 'object') continue;
-    visit(node);
+    order.push(node);
     const kids = Array.isArray(node.childNodes) ? node.childNodes : null;
-    if (!kids) continue;
+    kidsRefs.push(kids);
+    if (!kids) {
+      kidsLens.push(0);
+      kidsSnapshots.push(null);
+      continue;
+    }
+    kidsLens.push(kids.length);
+    kidsSnapshots.push(kids.length > 0 ? kids.slice() : null);
     for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
   }
+  walkOrderStats.builds += 1;
+  return { order, kidsRefs, kidsLens, kidsSnapshots };
+}
+
+function walkEntryMatches(entry) {
+  const { order, kidsRefs, kidsLens, kidsSnapshots } = entry;
+  for (let i = 0; i < order.length; i += 1) {
+    const node = order[i];
+    if (!node || typeof node !== 'object') return false;
+    const kids = Array.isArray(node.childNodes) ? node.childNodes : null;
+    if (kids !== kidsRefs[i]) return false;
+    const snapshot = kidsSnapshots[i];
+    if (kids === null) {
+      if (snapshot !== null) return false;
+      continue;
+    }
+    if (kids.length !== kidsLens[i]) return false;
+    if (snapshot === null) {
+      if (kids.length !== 0) return false;
+      continue;
+    }
+    for (let j = 0; j < snapshot.length; j += 1) {
+      if (kids[j] !== snapshot[j]) return false;
+    }
+  }
+  return true;
+}
+
+function collectWalkOrder(root) {
+  if (!root || typeof root !== 'object') return EMPTY_ORDER;
+  let entry = walkOrderCache.get(root);
+  if (entry && walkEntryMatches(entry)) {
+    walkOrderStats.hits += 1;
+    walkOrderStats.nodeVisits += entry.order.length;
+    return entry.order;
+  }
+  entry = buildWalkEntry(root);
+  walkOrderCache.set(root, entry);
+  walkOrderStats.nodeVisits += entry.order.length;
+  return entry.order;
+}
+
+export function walkRank(root, visit) {
+  if (!root || typeof root !== 'object') return;
+  if (typeof visit !== 'function') return;
+  const order = collectWalkOrder(root);
+  for (let i = 0; i < order.length; i += 1) visit(order[i]);
+}
+
+export function scenePassWalkOrder(root) {
+  return collectWalkOrder(root);
+}
+
+export function scenePassWalkStats() {
+  return { ...walkOrderStats };
+}
+
+export function resetScenePassWalkStats() {
+  walkOrderStats.builds = 0;
+  walkOrderStats.hits = 0;
+  walkOrderStats.nodeVisits = 0;
 }
 
 function collectAncestorIds(node) {
