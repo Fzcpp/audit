@@ -317,17 +317,36 @@ test('M1057 invalid bogus mid-chain letter-spacing still inherits the grandparen
   assert.equal(hooks.getTextStyle(findByClass(root, 'c'), VP).letterSpacing, 5, 'descendant inherits 5px (bogus never declared)');
 });
 
-// P2-1 (round 2): a descendant that RE-DECLARES the same em/% factor at a
-// different font-size owns its own computed word-spacing. The kernel's SCX1
-// row reports the correct own computed value (20px / 25%), but the row has no
-// own-vs-inherited discriminator, so an inherited em/% re-folded against the
-// child font-size is byte-identical to an own re-declaration of the same
-// factor. The adapter's ancestor walk therefore cannot tell them apart and
-// currently overrides the node's own computed value with the ancestor's
-// (10px instead of 20px, 5px instead of 10px). Genuine Rust carrier gap: the
-// SCX1 row needs an own-declaration flag (e.g. wordSpacingDeclared bit) or
-// the emitter must fold inherited em/% against the declaring ancestor before
-// emission; until then these exact CSS assertions stay as a non-vacuous todo.
+// P2-1 (round 3): an INLINE own word-spacing re-declaration is visible to the
+// adapter (node.style), so the carrier resolves it against the node's own
+// font-size instead of letting the ancestor walk replace it with the parent's
+// computed px.
+test('M1057 inline own word-spacing em keeps the own computed value at the node font-size', () => {
+  const { doc, hooks } = setup(
+    '<div class="p"><span class="c" style="font-size:40px;word-spacing:0.5em">x</span></div>',
+    [
+      decls('.p', [['font-size', '20px'], ['word-spacing', '0.5em']], 0),
+    ],
+  );
+  const root = doc.documentElement;
+  const ws = (cls) => hooks.getTextStyle(findByClass(root, cls), VP).wordSpacing;
+  assert.equal(ws('p'), 10, 'parent own 0.5em * 20px = 10px');
+  assert.equal(ws('c'), 20, 'inline own 0.5em * 40px = 20px (never the parent 10px)');
+});
+
+// P2-1 (round 2): a RULE-declared descendant that RE-DECLARES the same em/%
+// factor at a different font-size owns its own computed word-spacing. The
+// kernel's SCX1 row reports the correct own computed value (20px / 25%), but
+// the row has no own-vs-inherited discriminator, so an inherited em/% re-folded
+// against the child font-size is byte-identical to an own re-declaration of the
+// same factor (the kernel facade exposes no matched-rule channel, so only
+// inline declarations are visible to the adapter). The ancestor walk therefore
+// cannot tell them apart and overrides the node's own computed value with the
+// ancestor's (10px instead of 20px, 5px instead of 10px). Genuine Rust carrier
+// gap: the SCX1 row needs an own-declaration flag (e.g. wordSpacingDeclared
+// bit) or the emitter must fold inherited em/% against the declaring ancestor
+// before emission; until then these exact CSS assertions stay as a non-vacuous
+// todo.
 test('M1057 own word-spacing em/% re-declared at a different font-size keeps the own computed value', { todo: 'kernel style carrier gap (Rust): the SCX1 computed-extras row has no own-vs-inherited word-spacing discriminator (an inherited em/% re-folded against the child font-size is identical to an own re-declaration of the same factor), so the adapter ancestor walk returns the parent px (10/5) instead of the node own computed value (20/10); needs a declared-word-spacing bit in SCX1 or declaring-ancestor folding in the style-kernel emitter' }, () => {
   const { doc, hooks } = setup(
     '<div class="p"><span class="c">x</span></div>'

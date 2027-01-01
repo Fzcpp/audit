@@ -2436,7 +2436,54 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return row ? v2FontSizeOfRow(row) : undefined;
   }
 
+  // Inline `word-spacing` is always the node's own declaration, but the
+  // kernel SCX1 row re-folds an inherited em/% factor against the child
+  // font-size, so an own re-declaration and an inherited value produce the
+  // same row. Resolve a visible inline declaration against this node's own
+  // font-size instead of letting the ancestor walk replace it.
+  function inlineOwnWordSpacing(node) {
+    const style = safeTextField(() => node && node.style);
+    if (!style || typeof style !== 'object') return undefined;
+    let raw;
+    try {
+      raw = typeof style.getPropertyValue === 'function' ? style.getPropertyValue('word-spacing') : undefined;
+    } catch (_inlineWordSpacingError) {
+      raw = undefined;
+    }
+    if (raw === undefined || raw === null || raw === '') {
+      raw = safeTextField(() => style.wordSpacing);
+    }
+    if (typeof raw !== 'string') return undefined;
+    const value = raw.trim();
+    return value ? value : undefined;
+  }
+
+  function ownRowWordSpacingPx(row, fs) {
+    if (row === null) return undefined;
+    if (row.kind === 1) return row.value;
+    return fs !== undefined && Number.isFinite(fs) && fs >= 0 ? (row.value / 100) * fs : undefined;
+  }
+
   function computedExtraWordSpacingFor(node, viewport, fontSize) {
+    const inline = inlineOwnWordSpacing(node);
+    if (inline !== undefined) {
+      const low = inline.toLowerCase();
+      if (low === 'normal' || low === 'initial') return 0;
+      if (low !== 'inherit' && low !== 'unset') {
+        if (low.endsWith('%')) {
+          const pct = Number(low.slice(0, -1));
+          if (Number.isFinite(pct) && fontSize !== undefined && Number.isFinite(fontSize) && fontSize >= 0) {
+            return (pct / 100) * fontSize;
+          }
+        } else {
+          const px = spacingLengthToPx(inline, fontSize, rootFontSizeOf(node, viewport));
+          if (px !== undefined) return px;
+        }
+        // Unresolvable inline value (calc()/min()/...): the node's own SCX1
+        // row is its computed result; never replace it with an ancestor's.
+        return ownRowWordSpacingPx(scxWordSpacingRow(node, viewport), fontSize);
+      }
+    }
     let current = node;
     let currentRow = scxWordSpacingRow(current, viewport);
     if (currentRow === null) return undefined;
