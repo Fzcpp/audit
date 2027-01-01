@@ -8514,48 +8514,68 @@ function decodeClipShapeFromTable(table, slot) {
   return null;
 }
 
+const EMPTY_GLYPH_CANDIDATES = Object.freeze([]);
+
 function buildTextRunsMirror(items, runsInfo, viewport) {
   if (!Array.isArray(runsInfo) || runsInfo.length === 0) return [];
+  // M859: index glyph items by numeric nodeId + pseudo code slots (0/1/2)
+  // instead of allocating one `nodeId:pseudo` key string per glyph item.
   const glyphByNode = new Map();
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
     if (item.kind !== RENDER_KIND.GLYPH) continue;
-    const key = `${item.nodeId}:${pseudoCodeOfItem(item)}`;
-    let list = glyphByNode.get(key);
-    if (!list) {
+    const p = item.pseudo;
+    const pcode = p === '::before' ? 1 : (p === '::after' ? 2 : 0);
+    let slots = glyphByNode.get(item.nodeId);
+    if (slots === undefined) {
+      slots = [undefined, undefined, undefined];
+      glyphByNode.set(item.nodeId, slots);
+    }
+    let list = slots[pcode];
+    if (list === undefined) {
       list = [];
-      glyphByNode.set(key, list);
+      slots[pcode] = list;
     }
     list.push(i);
   }
   const used = new Set();
   const out = [];
-  for (const info of runsInfo) {
-    const screen = [
-      info.rect.x - viewport.scrollX,
-      info.rect.y - viewport.scrollY,
-      info.rect.w,
-      info.rect.h,
-    ];
-    const candidates = glyphByNode.get(`${info.nodeId}:${info.pseudoCode || 0}`) || [];
-    const inside = (idx) => {
-      const r = items[idx].rect;
-      const cx = r[0] + r[2] * 0.5;
-      const cy = r[1] + r[3] * 0.5;
-      return cx >= screen[0] - 0.5 && cx <= screen[0] + screen[2] + 0.5
-        && cy >= screen[1] - 0.5 && cy <= screen[1] + screen[3] + 0.5;
-    };
+  const scrollX = viewport.scrollX;
+  const scrollY = viewport.scrollY;
+  for (let r = 0; r < runsInfo.length; r += 1) {
+    const info = runsInfo[r];
+    const rect = info.rect;
+    const x0 = rect.x - scrollX;
+    const y0 = rect.y - scrollY;
+    const w = rect.w;
+    const h = rect.h;
+    const screen = [x0, y0, w, h];
+    const slots = glyphByNode.get(info.nodeId);
+    const slot = slots !== undefined ? slots[info.pseudoCode || 0] : undefined;
+    const candidates = slot !== undefined ? slot : EMPTY_GLYPH_CANDIDATES;
+    const xMin = x0 - 0.5;
+    const xMax = x0 + w + 0.5;
+    const yMin = y0 - 0.5;
+    const yMax = y0 + h + 0.5;
     let first = -1;
-    for (const idx of candidates) {
+    for (let k = 0; k < candidates.length; k += 1) {
+      const idx = candidates[k];
       if (used.has(idx)) continue;
-      if (inside(idx)) {
+      const cr = items[idx].rect;
+      const cx = cr[0] + cr[2] * 0.5;
+      const cy = cr[1] + cr[3] * 0.5;
+      if (cx >= xMin && cx <= xMax && cy >= yMin && cy <= yMax) {
         first = idx;
         break;
       }
     }
     if (first < 0) continue;
-    for (const idx of candidates) {
-      if (inside(idx)) used.add(idx);
+    for (let k = 0; k < candidates.length; k += 1) {
+      const idx = candidates[k];
+      const cr = items[idx].rect;
+      const cx = cr[0] + cr[2] * 0.5;
+      const cy = cr[1] + cr[3] * 0.5;
+      if (cx >= xMin && cx <= xMax && cy >= yMin && cy <= yMax) used.add(idx);
     }
     const entry = {
       text: info.text,
@@ -8567,8 +8587,17 @@ function buildTextRunsMirror(items, runsInfo, viewport) {
     };
     if (info.pseudo) entry.pseudo = info.pseudo;
     if (info.meta && info.meta.ellipsis === true) {
-      const ellipsisItems = candidates.filter((idx) => inside(idx)
-        && (items[idx].textMeta & TEXT_META_ITEM.ELLIPSIS) !== 0);
+      const ellipsisItems = [];
+      for (let k = 0; k < candidates.length; k += 1) {
+        const idx = candidates[k];
+        const cr = items[idx].rect;
+        const cx = cr[0] + cr[2] * 0.5;
+        const cy = cr[1] + cr[3] * 0.5;
+        if (cx >= xMin && cx <= xMax && cy >= yMin && cy <= yMax
+          && (items[idx].textMeta & TEXT_META_ITEM.ELLIPSIS) !== 0) {
+          ellipsisItems.push(idx);
+        }
+      }
       if (ellipsisItems.length > 0) {
         const chars = Array.from(typeof info.text === 'string' ? info.text : '');
         entry.text = chars.slice(0, Math.max(0, ellipsisItems.length - 1)).join('') + '\u2026';
@@ -9210,31 +9239,87 @@ function attachBgConicRecordToItem(record, item, viewport, rootFontSize) {
 function attachKernelBorderColors(out, items) {
   const prepared = out.prepared || null;
   const byNode = prepared && prepared.borderColorsByNode instanceof Map ? prepared.borderColorsByNode : null;
-  if (byNode === null) return;
-  for (const item of items) {
-    const pcode = pseudoCodeOfItem(item);
-    const sides = byNode.get(`${item.nodeId}:${pcode}`);
+  if (byNode === null || byNode.size === 0) return;
+  // M859: index the nodeId:pseudoCode map by numeric nodeId + pseudo slot so
+  // the per-item probe allocates no key strings; non-numeric keys stay in a
+  // string fallback map with the original lookup semantics.
+  const numericByNode = new Map();
+  const stringByNode = new Map();
+  for (const [key, sides] of byNode) {
+    const sep = key.lastIndexOf(':');
+    const nodePart = sep < 0 ? key : key.slice(0, sep);
+    const pcodePart = sep < 0 ? '' : key.slice(sep + 1);
+    const pcode = Number(pcodePart);
+    const nodeNum = Number(nodePart);
+    if (sep > 0 && (pcode === 0 || pcode === 1 || pcode === 2) && String(nodeNum) === nodePart) {
+      let slots = numericByNode.get(nodeNum);
+      if (slots === undefined) {
+        slots = [undefined, undefined, undefined];
+        numericByNode.set(nodeNum, slots);
+      }
+      slots[pcode] = sides;
+    } else {
+      stringByNode.set(key, sides);
+    }
+  }
+  const hasStringKeys = stringByNode.size > 0;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    let sides;
+    const slots = numericByNode.get(item.nodeId);
+    if (slots !== undefined) {
+      const p = item.pseudo;
+      const pcode = p === '::before' ? 1 : (p === '::after' ? 2 : 0);
+      sides = slots[pcode];
+    }
+    if (sides === undefined && hasStringKeys) {
+      sides = stringByNode.get(`${item.nodeId}:${pseudoCodeOfItem(item)}`);
+    }
     if (!Array.isArray(sides) || sides.length < 4) continue;
     const rawOpacity = Number(item.opacity);
     const opacity = Number.isFinite(rawOpacity) ? clamp01(rawOpacity) : 1;
-    const norm = new Array(4);
-    let uniform = true;
-    let first = null;
-    for (let s = 0; s < 4; s += 1) {
-      const c = sides[s];
-      if (!Array.isArray(c)) {
-        norm[s] = [0, 0, 0, 0];
-      } else {
-        const a = Number.isFinite(Number(c[3])) ? Number(c[3]) : 0;
-        const alpha = a > 0 ? clamp01(a * opacity) : 0;
-        norm[s] = alpha > 0
-          ? [Number(c[0]) || 0, Number(c[1]) || 0, Number(c[2]) || 0, alpha]
-          : [0, 0, 0, 0];
+    // Unrolled side computation: scalar locals first, fresh side arrays only
+    // when the four sides actually differ (the output keeps independent arrays).
+    const s0 = sides[0];
+    const s1 = sides[1];
+    const s2 = sides[2];
+    const s3 = sides[3];
+    let r0 = 0; let g0 = 0; let b0 = 0; let a0 = 0;
+    let r1 = 0; let g1 = 0; let b1 = 0; let a1 = 0;
+    let r2 = 0; let g2 = 0; let b2 = 0; let a2 = 0;
+    let r3 = 0; let g3 = 0; let b3 = 0; let a3 = 0;
+    if (Array.isArray(s0)) {
+      const a = Number.isFinite(Number(s0[3])) ? Number(s0[3]) : 0;
+      if (a > 0) {
+        const alpha = clamp01(a * opacity);
+        if (alpha > 0) { r0 = Number(s0[0]) || 0; g0 = Number(s0[1]) || 0; b0 = Number(s0[2]) || 0; a0 = alpha; }
       }
-      if (first === null) first = norm[s];
-      else if (norm[s][0] !== first[0] || norm[s][1] !== first[1] || norm[s][2] !== first[2] || norm[s][3] !== first[3]) uniform = false;
     }
-    if (!uniform) item.borderColors = norm;
+    if (Array.isArray(s1)) {
+      const a = Number.isFinite(Number(s1[3])) ? Number(s1[3]) : 0;
+      if (a > 0) {
+        const alpha = clamp01(a * opacity);
+        if (alpha > 0) { r1 = Number(s1[0]) || 0; g1 = Number(s1[1]) || 0; b1 = Number(s1[2]) || 0; a1 = alpha; }
+      }
+    }
+    if (Array.isArray(s2)) {
+      const a = Number.isFinite(Number(s2[3])) ? Number(s2[3]) : 0;
+      if (a > 0) {
+        const alpha = clamp01(a * opacity);
+        if (alpha > 0) { r2 = Number(s2[0]) || 0; g2 = Number(s2[1]) || 0; b2 = Number(s2[2]) || 0; a2 = alpha; }
+      }
+    }
+    if (Array.isArray(s3)) {
+      const a = Number.isFinite(Number(s3[3])) ? Number(s3[3]) : 0;
+      if (a > 0) {
+        const alpha = clamp01(a * opacity);
+        if (alpha > 0) { r3 = Number(s3[0]) || 0; g3 = Number(s3[1]) || 0; b3 = Number(s3[2]) || 0; a3 = alpha; }
+      }
+    }
+    if (r1 === r0 && g1 === g0 && b1 === b0 && a1 === a0
+      && r2 === r0 && g2 === g0 && b2 === b0 && a2 === a0
+      && r3 === r0 && g3 === g0 && b3 === b0 && a3 === a0) continue;
+    item.borderColors = [[r0, g0, b0, a0], [r1, g1, b1, a1], [r2, g2, b2, a2], [r3, g3, b3, a3]];
   }
 }
 
@@ -9309,7 +9394,8 @@ function decodeKernelOutputs(out) {
   }
   // Composite items reattach resolvedClipPath decoded from the clip table.
   if (out.clipTable) {
-    for (const item of items) {
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
       if ((item.flags & CLIP_PATH_FLAG) === 0) continue;
       const composite = item.kind === RENDER_KIND.BACKDROP_BLUR
         || item.role === 'filter'
@@ -10225,8 +10311,15 @@ function decodeKernelOutputs(out) {
     packed.itemInstanceRangeCount = itemInstanceRangeCount;
   }
 
-  const identityDrawMap = out.drawItems.length === items.length
-    && out.drawItems.every((value, index) => value === index);
+  let identityDrawMap = out.drawItems.length === items.length;
+  if (identityDrawMap) {
+    for (let i = 0; i < out.drawItems.length; i += 1) {
+      if (out.drawItems[i] !== i) {
+        identityDrawMap = false;
+        break;
+      }
+    }
+  }
   let drawPlan = plan;
   let drawPacked = packed;
   if (!identityDrawMap) {
