@@ -606,7 +606,7 @@ export function buildMountirMeasurementBundle(results, options = {}) {
     unverified.push('[未证实待验] M336 scroll live/prebaked backdrop 分档 drawMsMean 未测量（mountir 原型滚动无 backdrop 渲染）；measuredNoBackdrop 仅为无 backdrop 卡组滚动的非正式参考值');
   }
   if (kernelMode === 'own-rust' && textProviderKind && !/font-shaper/.test(String(textProviderKind))) {
-    unverified.push('[未证实待验] FontShaper 未运行：页面 textProviderKind 非 font-shaper-rs（缺少系统字体或 shaper 字节时回退 synthetic advances）');
+    unverified.push('[未证实待验] FontShaper 未运行：页面 textProviderKind 非 unified core fs_* font-shaper namespace（缺少系统字体或 shaper 字节时回退 synthetic advances）');
   }
   if (kernelMode !== 'own-rust') {
     unverified.push('[未证实待验] 非 own-rust 模式：kernelStep=0 不能作为 own kernel L1 路径证据');

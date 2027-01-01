@@ -1171,7 +1171,7 @@ export function classifyFileKind(relPath) {
     || lowerPath.endsWith('.css.map') || lowerPath.endsWith('.wasm.map') || ext === '.map') {
     return 'source-map';
   }
-  if (ext === '.air1' || ext === '.bin' || ext === '.fbm1' || ext === '.lk2') {
+  if (ext === '.air1' || ext === '.bin' || ext === '.fbm1') {
     return ext === '.air1' ? 'air1' : 'ir-binary';
   }
   if (ext === '.js' || ext === '.mjs' || ext === '.cjs') return 'js';
