@@ -81,11 +81,29 @@ export function normalizeViewportLoose(raw, fallback = DEFAULT_VIEWPORT) {
   return applySafeAreaInsetsToViewport(viewport, readSafeAreaInsetsFromSource(src, width, height));
 }
 
+const VIEWPORT_CACHE_LIMIT = 64;
+const viewportCache = new Map();
+
+function cachedViewport(width, height, dpr) {
+  const key = `${width},${height},${dpr}`;
+  const hit = viewportCache.get(key);
+  if (hit !== undefined) return hit;
+  const frozen = Object.freeze({ width, height, dpr });
+  if (viewportCache.size >= VIEWPORT_CACHE_LIMIT) {
+    viewportCache.delete(viewportCache.keys().next().value);
+  }
+  viewportCache.set(key, frozen);
+  return frozen;
+}
+
 /**
  * Resolve the assembly viewport option.
  * - undefined/null: read platform.getViewport() once (loose fallback on failure).
  * - function: invoke it (a returned invalid viewport throws INVALID_OPTIONS).
  * - object: validated strict shape { width > 0, height > 0, dpr > 0 }.
+ * Plain strict viewports reuse a frozen cached object keyed by the resolved
+ * scalar tuple so repeated reads of an unchanged viewport allocate nothing;
+ * safe-area carriers stay fresh per call because they carry host insets.
  */
 export function resolveViewportOption(platform, option) {
   if (option === undefined || option === null) {
@@ -135,8 +153,8 @@ export function resolveViewportOption(platform, option) {
       `createAir1RuntimeAssembly: viewport dpr must be a positive finite number, got ${safeString(dprValue)}`,
     );
   }
+  if (!hasSafeAreaInsetSource(raw)) return cachedViewport(width, height, dprRaw);
   const viewport = { width, height, dpr: dprRaw };
-  if (!hasSafeAreaInsetSource(raw)) return viewport;
   return applySafeAreaInsetsToViewport(viewport, readSafeAreaInsetsFromSource(raw, width, height));
 }
 
