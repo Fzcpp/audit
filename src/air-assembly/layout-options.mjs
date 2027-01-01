@@ -3090,11 +3090,35 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   return hooks;
 }
 
+function withoutV2AspectRatio(row) {
+  if (!row || typeof row !== 'object') return row;
+  let source = null;
+  if (row instanceof Uint32Array) {
+    source = row;
+  } else if (row.u32 instanceof Uint32Array) {
+    source = row.u32;
+  } else if (ArrayBuffer.isView(row) && typeof row.length === 'number' && row.BYTES_PER_ELEMENT === 4) {
+    source = new Uint32Array(row.buffer, row.byteOffset, row.length);
+  }
+  if (!source || source.length < STYLE_RECORD_V2_STRIDE_WORDS) return row;
+  const copy = new Uint32Array(source);
+  copy[STYLE_V2_WORD.ASPECT_RATIO_KIND] = 0;
+  copy[STYLE_V2_WORD.ASPECT_RATIO_VALUE] = 0;
+  if (row instanceof Uint32Array) return copy;
+  if (row.u32 instanceof Uint32Array) return { ...row, u32: copy };
+  return copy;
+}
+
 /**
  * Merge resolver-backed hooks into a `layoutTree(root, callOptions)` call context. Hooks already
  * present on the call context or in the user's `layoutOptions` win; explicit `rootFontSize`
  * (non-null) in `layoutOptions` or in the per-call context also suppresses the
  * resolver-derived root font size hook.
+ *
+ * A caller-supplied `getAspectRatio` hook owns the ratio: the StyleRecord v2 ratio words
+ * (ASPECT_RATIO_KIND / ASPECT_RATIO_VALUE) are cleared on the row copy handed to the engine so
+ * the engine's side-channel hook path (`onlyMissing`) consults the caller hook instead of the
+ * resolver-computed ratio word.
  *
  * `options.pseudoEnabled === false` omits resolver-backed `getPseudoStyle` / `getPseudoContent`
  * injection (used when the resolver captured no pseudo rules), keeping the legacy layout path.
@@ -3123,7 +3147,26 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
     : null;
   // M790: explicit caller hooks/defaults always win over the resolver-backed
   // text-overflow adapter (engine backfills `layoutOptions.textOverflow`).
-  if (
+  // M926: a caller-supplied `getAspectRatio` hook owns the ratio. The
+  // resolver-computed StyleRecord v2 ratio words (73/74) would otherwise
+  // satisfy the engine's `onlyMissing` side-channel gate and shadow the
+  // caller hook, so the row handed to the engine has those two words cleared.
+  // The caller's own `getStyleRecordV2` provider (per-call or layoutOptions)
+  // still supplies every other word; only the ratio words are masked.
+  const callerAspectRatio = typeof call.getAspectRatio === 'function'
+    || typeof user.getAspectRatio === 'function';
+  if (callerAspectRatio) {
+    const rowSource = typeof call.getStyleRecordV2 === 'function'
+      ? call.getStyleRecordV2
+      : (typeof user.getStyleRecordV2 === 'function'
+        ? user.getStyleRecordV2
+        : (typeof hooks.getStyleRecordV2 === 'function'
+          ? (node, pseudoElement) => hooks.getStyleRecordV2(node, pseudoElement)
+          : null));
+    if (rowSource !== null) {
+      call.getStyleRecordV2 = (node, pseudoElement) => withoutV2AspectRatio(rowSource(node, pseudoElement));
+    }
+  } else if (
     typeof hooks.getStyleRecordV2 === 'function'
     && typeof call.getStyleRecordV2 !== 'function'
     && typeof user.getStyleRecordV2 !== 'function'

@@ -491,7 +491,7 @@ test('M926 buildLayoutCallContext injects bypass hooks only without explicit cal
   assert.equal(withCall.getFlexOrder, callOrder, 'per-call getFlexOrder wins');
 });
 
-test('M926 explicit caller getAspectRatio wins over the resolver declaration in laid-out boxes', { todo: 'kernel aspect-ratio caller-hook precedence: the kernel StyleRecord v2 ratio word (3/4) is authoritative and the caller getAspectRatio hook (3/1) does not override it, so the card lays out h=80 instead of 20; filed as finding' }, () => {
+test('M926 explicit caller getAspectRatio wins over the resolver declaration in laid-out boxes', () => {
   const { doc, resolver, hooks } = setup('<div class="card"></div>', [
     decls({ selector: '.card', declarations: [['width', '60px'], ['aspect-ratio', '3 / 4']] }),
   ]);
