@@ -135,9 +135,7 @@ test('M811 kernel resolver gates pseudo-element rules on the motion state too', 
 
 // --- UA [hidden] (M811 task 2) ---
 
-test('M811 [hidden] hides every tag at UA origin, attribute forms included', {
-  todo: 'kernel AST1 encodes attributes.hidden=false as the present attribute value "false", so UA [hidden] matches',
-}, () => {
+test('M811 [hidden] hides every tag at UA origin, attribute forms included', () => {
   const nodes = [
     el('div', { attributes: { hidden: '' } }),
     el('span', { attributes: { hidden: true } }),

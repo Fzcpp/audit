@@ -270,6 +270,12 @@ function nodeTextOf(node) {
   return '';
 }
 
+function attributeValueText(value) {
+  if (value === false || value === null || value === undefined) return null;
+  if (value === true) return '';
+  return String(value);
+}
+
 function readAttributeEntries(node) {
   const attrs = node.attributes;
   if (!attrs || typeof attrs !== 'object') return [];
@@ -278,13 +284,17 @@ function readAttributeEntries(node) {
     attrs.forEach((value, key) => {
       if (value !== null && typeof value === 'object') return;
       if (typeof value === 'function') return;
-      out.push([String(key), value === true ? '' : String(value)]);
+      const text = attributeValueText(value);
+      if (text === null) return;
+      out.push([String(key), text]);
     });
     return out;
   }
   const out = [];
   for (const [key, value] of Object.entries(attrs)) {
-    out.push([String(key), value === true ? '' : String(value)]);
+    const text = attributeValueText(value);
+    if (text === null) continue;
+    out.push([String(key), text]);
   }
   return out;
 }
