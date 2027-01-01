@@ -88,10 +88,6 @@ function expandShorthandViaValueCore(prop, value) {
   return requireValueCoreAdapter('expandShorthand').expandShorthand(prop, value);
 }
 
-function evaluateTimingFunctionViaValueCore(spec, progress) {
-  return requireValueCoreAdapter('evaluateTimingFunction').evaluateTimingFunction(spec, progress);
-}
-
 function sampleAnimationProgressViaValueCore(spec, elapsedMs) {
   return requireValueCoreAdapter('sampleAnimationProgress').sampleAnimationProgress(spec, elapsedMs);
 }
