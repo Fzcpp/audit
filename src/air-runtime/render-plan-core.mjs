@@ -9712,6 +9712,7 @@ function decodeKernelOutputs(out) {
     if (s2iAvailable) drawPacked.instanceStream = KERNEL_EXPANDED_INSTANCE_STREAM;
   }
   const batches = decodeBatchRows(out.batchWords);
+  packed.batches = batches;
   return {
     ok: true,
     status: RENDER_PLAN_CORE_STATUS.OK,
