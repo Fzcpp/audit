@@ -6,10 +6,6 @@
 //     kernel outputs; `createCoreHandoffBinding` reads descriptors/bytes over
 //     a single shared memory and enforces fail-closed validation, staleness
 //     (re-resolve/re-publish, session free, release) and ABI5-only binding.
-//   - `src/air-kernel-bridge/style-kernel-bridge.mjs`: standalone style-kernel
-//     bridge segments, provider proof with poisoned staged getters, session
-//     lifecycle, handoffRequired / missing-export / bad-kind fail-closed
-//     negatives, and standalone non-handoff capability checks.
 //   - Layout consumer (`air-layout/rust-layout.mjs`) consumes dist
 //     STYLE_ROWS / STYLE_UST1 segments with box parity to the staged path,
 //     publishes LAYOUT_TREE_LINKS (11) + LAYOUT_CHILDREN (12) and siblings,
@@ -19,29 +15,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import {
-  STYLE_KERNEL_ERROR,
-  STYLE_KERNEL_HANDOFF_EXPORTS,
-  STYLE_KERNEL_HANDOFF_SEGMENT_KIND,
-  STYLE_KERNEL_HANDOFF_STATUS,
-  StyleKernelBridge,
-  StyleKernelError,
-  StyleKernelSegmentHandle,
-  createStyleKernelBridge,
-  decodeSideTables,
-  encodeTree,
-} from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+import { decodeSideTables } from '../../src/air-contracts/style-side-tables-kernel-codec.mjs';
 import {
   CORE_HANDOFF_ABI_VERSION,
   CORE_HANDOFF_CAPABILITY,
   CORE_HANDOFF_ERROR,
   CORE_HANDOFF_KNOWN_CAPABILITIES,
+  CORE_HANDOFF_NAMESPACE_EXPORTS,
   CORE_HANDOFF_REQUIRED_EXPORTS,
   CORE_HANDOFF_SUPPORTED_ABI_VERSIONS,
   SEGMENT_ERROR,
   SEGMENT_KIND,
+  STYLE_HANDOFF_ERROR_BASE,
+  STYLE_HANDOFF_OUTPUT_NOT_RESOLVED,
   createCoreHandoffBinding,
 } from '../../src/air-kernel-core/handoff-segments.mjs';
+import { encodeTree } from '../air-style-kernel/tree-encode.mjs';
 import {
   CORE_NAMESPACE_CAPABILITY,
   CORE_WASM_RELATIVE_PATH,
@@ -111,13 +100,6 @@ function assertBytesEqual(actual, expected) {
   }
 }
 
-function packRecordRows(records) {
-  const rowWords = 128;
-  const words = new Uint32Array(records.length * rowWords);
-  for (let i = 0; i < records.length; i += 1) words.set(records[i], i * rowWords);
-  return new Uint8Array(words.buffer, words.byteOffset, words.byteLength);
-}
-
 function stageBytes(ex, bytes) {
   const ptr = ex.air_style_input_ensure(bytes.length) >>> 0;
   assert.ok(ptr > 0 || bytes.length === 0, 'stage pointer valid');
@@ -156,8 +138,8 @@ function publishDistV5StyleSegments({ rules = EMPTY_RULES, tree, publish = true 
     let ust1Id = 0;
     if (publish) {
       assert.equal(ex.air_style_publish_segments(handle) >>> 0, 0, 'publish_segments');
-      rowsId = ex.air_style_segment_id(handle, STYLE_KERNEL_HANDOFF_SEGMENT_KIND.STYLE_ROWS) >>> 0;
-      ust1Id = ex.air_style_segment_id(handle, STYLE_KERNEL_HANDOFF_SEGMENT_KIND.STYLE_UST1) >>> 0;
+      rowsId = ex.air_style_segment_id(handle, SEGMENT_KIND.STYLE_ROWS) >>> 0;
+      ust1Id = ex.air_style_segment_id(handle, SEGMENT_KIND.STYLE_UST1) >>> 0;
       assert.ok(rowsId > 0 && ust1Id > 0);
     }
     return {
@@ -175,14 +157,6 @@ function publishDistV5StyleSegments({ rules = EMPTY_RULES, tree, publish = true 
     ex.air_style_session_free(handle);
     throw err;
   }
-}
-
-/** Bridge over the dist style namespace without core probes (handoff-capable). */
-function createCoreStyleSurfaceBridge(core = loadCoreV5()) {
-  const exportsObj = { ...core.exports };
-  delete exportsObj.air_core_abi_version;
-  delete exportsObj.air_core_capabilities;
-  return createStyleKernelBridge({ exports: exportsObj, memory: core.memory });
 }
 
 function boxesOf(result) {
@@ -215,15 +189,6 @@ function makeLayoutDom(ast, records) {
   return root;
 }
 
-function expectStyleError(fn, code, check) {
-  assert.throws(fn, (err) => {
-    assert.ok(err instanceof StyleKernelError, `expected StyleKernelError(${code}), got ${err && err.name}: ${err && err.message}`);
-    assert.equal(err.code, code, `error code ${err.code} != ${code}: ${err.message}`);
-    if (check) assert.notEqual(check(err), false, `extra check failed for ${code}: ${err.message}`);
-    return true;
-  });
-}
-
 function expectHandoffError(fn, code) {
   assert.throws(fn, (err) => err && err.name === 'CoreHandoffError' && err.code === code, `expected CoreHandoffError(${code})`);
 }
@@ -234,12 +199,15 @@ function expectHandoffError(fn, code) {
 
 test('handoff binding enforces ABI5-only core profile, CAP_ARENA_HANDOFF and shared memory', () => {
   const core = loadCoreV5();
-  assert.deepEqual({ ...STYLE_KERNEL_HANDOFF_SEGMENT_KIND }, { STYLE_ROWS: 1, STYLE_UST1: 2 });
-  assert.equal(STYLE_KERNEL_HANDOFF_STATUS.OUTPUT_NOT_RESOLVED, 22);
-  assert.equal(STYLE_KERNEL_HANDOFF_STATUS.ERROR_BASE, 31);
-  assert.equal(STYLE_KERNEL_HANDOFF_EXPORTS.length, 2);
-  assert.equal(STYLE_KERNEL_HANDOFF_EXPORTS[0], 'air_style_publish_segments');
-  assert.equal(STYLE_KERNEL_HANDOFF_EXPORTS[1], 'air_style_segment_id');
+  assert.deepEqual(
+    { STYLE_ROWS: SEGMENT_KIND.STYLE_ROWS, STYLE_UST1: SEGMENT_KIND.STYLE_UST1 },
+    { STYLE_ROWS: 1, STYLE_UST1: 2 },
+  );
+  assert.equal(STYLE_HANDOFF_OUTPUT_NOT_RESOLVED, 22);
+  assert.equal(STYLE_HANDOFF_ERROR_BASE, 31);
+  assert.equal(CORE_HANDOFF_NAMESPACE_EXPORTS.style.length, 2);
+  assert.equal(CORE_HANDOFF_NAMESPACE_EXPORTS.style[0], 'air_style_publish_segments');
+  assert.equal(CORE_HANDOFF_NAMESPACE_EXPORTS.style[1], 'air_style_segment_id');
   assert.equal(CORE_HANDOFF_ABI_VERSION, 1);
   assert.equal(CORE_HANDOFF_CAPABILITY, 0x1000);
   assert.equal(CORE_HANDOFF_KNOWN_CAPABILITIES, 0x7ffffffe);
@@ -292,7 +260,7 @@ test('dist style producer publishes STYLE_ROWS/STYLE_UST1 segments with byte par
   const core = loadCoreV5();
   assert.ok((core.capabilities & CORE_NAMESPACE_CAPABILITY.style) !== 0);
   assert.ok((core.capabilities & CORE_NAMESPACE_CAPABILITY.arena) !== 0);
-  for (const name of STYLE_KERNEL_HANDOFF_EXPORTS) {
+  for (const name of CORE_HANDOFF_NAMESPACE_EXPORTS.style) {
     assert.equal(typeof core.exports[name], 'function', `dist exports ${name}`);
   }
 
@@ -333,10 +301,10 @@ test('dist style producer publishes STYLE_ROWS/STYLE_UST1 segments with byte par
     // publish allocates fresh live ids and stales the previous generation.
     const ex = core.exports;
     assert.equal(ex.air_style_resolve(scene.handle) >>> 0, 0);
-    assert.equal(ex.air_style_segment_id(scene.handle, STYLE_KERNEL_HANDOFF_SEGMENT_KIND.STYLE_ROWS) >>> 0, 0);
+    assert.equal(ex.air_style_segment_id(scene.handle, SEGMENT_KIND.STYLE_ROWS) >>> 0, 0);
     assert.ok([SEGMENT_ERROR.STALE_GENERATION, SEGMENT_ERROR.STALE_EPOCH].includes(hb.tryDesc(scene.rowsId, scratch).code));
     assert.equal(ex.air_style_publish_segments(scene.handle) >>> 0, 0);
-    const republishedRowsId = ex.air_style_segment_id(scene.handle, STYLE_KERNEL_HANDOFF_SEGMENT_KIND.STYLE_ROWS) >>> 0;
+    const republishedRowsId = ex.air_style_segment_id(scene.handle, SEGMENT_KIND.STYLE_ROWS) >>> 0;
     assert.ok(republishedRowsId > scene.rowsId);
     assert.equal(hb.validate(republishedRowsId, SEGMENT_KIND.STYLE_ROWS, rowsDesc.len, 4), SEGMENT_ERROR.OK);
 
@@ -349,178 +317,6 @@ test('dist style producer publishes STYLE_ROWS/STYLE_UST1 segments with byte par
   } finally {
     scene.free();
   }
-});
-
-test('style kernel surface without handoff exports fails closed HANDOFF_UNAVAILABLE', () => {
-  // The standalone style dist is retired (SDBA); the same negative contract is
-  // modelled on the unified core's style surface with the handoff pair and the
-  // core probes stripped (a non-core style binding with no handoff exports).
-  const exportsObj = { ...loadCoreV5().exports };
-  delete exportsObj.air_core_abi_version;
-  delete exportsObj.air_core_capabilities;
-  delete exportsObj.air_style_publish_segments;
-  delete exportsObj.air_style_segment_id;
-  const memory = loadCoreV5().memory;
-  const standalone = createStyleKernelBridge({ exports: exportsObj, memory });
-  assert.equal(standalone.coreAbiVersion, null);
-  assert.equal(standalone.handoffAvailable, false);
-  expectStyleError(
-    () => createStyleKernelBridge({ exports: exportsObj, memory, handoffRequired: true }),
-    STYLE_KERNEL_ERROR.HANDOFF_UNAVAILABLE,
-  );
-  expectStyleError(
-    () => standalone.resolveToSegments({ rules: CORPUS_RULES_BYTES, tree: CORPUS_TREE_BYTES, allowNodeErrors: true }),
-    STYLE_KERNEL_ERROR.HANDOFF_UNAVAILABLE,
-  );
-  const session = standalone.createSession();
-  session.registerRules(CORPUS_RULES_BYTES);
-  session.setTree(CORPUS_TREE_BYTES);
-  session.resolve();
-  expectStyleError(() => session.publishSegments(), STYLE_KERNEL_ERROR.HANDOFF_UNAVAILABLE);
-  expectStyleError(() => session.segmentId(1), STYLE_KERNEL_ERROR.HANDOFF_UNAVAILABLE);
-  session.dispose();
-});
-
-test('style bridge resolveToSegments publishes byte-identical segments without slicing rows or decoding UST1', () => {
-  const bridge = createCoreStyleSurfaceBridge();
-  assert.ok(bridge instanceof StyleKernelBridge);
-  assert.equal(bridge.handoffAvailable, true);
-  const hb = handoffBinding();
-  const scratch = scratchResolver();
-
-  const baseline = bridge.resolve({ rules: CORPUS_RULES_BYTES, tree: CORPUS_TREE_BYTES, allowNodeErrors: true });
-  assert.equal(baseline.ok, true);
-  assert.ok(baseline.nodeCount > 0);
-  assert.ok(baseline.sideBytes.length > 0);
-
-  const handle = bridge.resolveToSegments({ rules: CORPUS_RULES_BYTES, tree: CORPUS_TREE_BYTES, allowNodeErrors: true });
-  assert.ok(handle instanceof StyleKernelSegmentHandle);
-  assert.equal(handle.disposed, false);
-  assert.equal(handle.nodeCount, baseline.nodeCount);
-  assert.ok(handle.rowsId > 0);
-  assert.ok(handle.ust1Id > handle.rowsId);
-  assert.equal(handle.segmentId('STYLE_ROWS'), handle.rowsId);
-  assert.equal(handle.segmentId('STYLE_UST1'), handle.ust1Id);
-  assert.equal(handle.segmentId(1), handle.rowsId);
-  assert.equal(handle.segmentId(2), handle.ust1Id);
-  assert.equal(handle.records, undefined);
-  assert.equal(handle.sideTables, undefined);
-  assert.equal(handle.sideBytes, undefined);
-
-  const rowsDesc = hb.desc(handle.rowsId, scratch);
-  assert.equal(rowsDesc.len, baseline.nodeCount * 512);
-  assertBytesEqual(hb.bytes(handle.rowsId, scratch), packRecordRows(baseline.records));
-  assertBytesEqual(hb.bytes(handle.ust1Id, scratch), baseline.sideBytes);
-
-  // Provider proof: poison the JS row-slice / UST1 decode exports; staged
-  // resolve() throws, while the segment path publishes byte-identical segments.
-  const cleanRows = hb.bytes(handle.rowsId, scratch).slice();
-  const cleanUst1 = hb.bytes(handle.ust1Id, scratch).slice();
-  const poisoned = { ...handle.exports, memory: loadCoreV5().memory };
-  for (const name of ['air_style_styles_ptr', 'air_style_side_bytes_ptr', 'air_style_side_bytes_len', 'air_style_side_row_count']) {
-    poisoned[name] = () => { throw new Error(`poisoned ${name}`); };
-  }
-  // Rebuild the exact surface exports (handle.exports is not public; wrap the session exports).
-  const poisonedExports = {};
-  for (const name of Object.keys(loadCoreV5().exports)) poisonedExports[name] = loadCoreV5().exports[name];
-  delete poisonedExports.air_core_abi_version;
-  delete poisonedExports.air_core_capabilities;
-  for (const name of ['air_style_styles_ptr', 'air_style_side_bytes_ptr', 'air_style_side_bytes_len', 'air_style_side_row_count']) {
-    poisonedExports[name] = () => { throw new Error(`poisoned ${name}`); };
-  }
-  const poisonedBridge = createStyleKernelBridge({ exports: poisonedExports, memory: loadCoreV5().memory });
-  assert.throws(() => poisonedBridge.resolve({ rules: CORPUS_RULES_BYTES, tree: CORPUS_TREE_BYTES, allowNodeErrors: true }), /poisoned/);
-  const poisonedHandle = poisonedBridge.resolveToSegments({ rules: CORPUS_RULES_BYTES, tree: CORPUS_TREE_BYTES, allowNodeErrors: true });
-  assert.equal(poisonedHandle.nodeCount, baseline.nodeCount);
-  assertBytesEqual(hb.bytes(poisonedHandle.rowsId, scratch), cleanRows);
-  assertBytesEqual(hb.bytes(poisonedHandle.ust1Id, scratch), cleanUst1);
-  poisonedHandle.dispose();
-
-  // Session lifecycle: publish -> re-resolve stales -> re-publish gets new ids;
-  // dispose invalidates published segments and zeroes handle ids.
-  const session = bridge.createSession();
-  session.registerRules(CORPUS_RULES_BYTES);
-  session.setTree(CORPUS_TREE_BYTES);
-  expectStyleError(() => session.publishSegments(), STYLE_KERNEL_ERROR.NOT_RESOLVED);
-  session.resolve();
-  const first = session.publishSegments();
-  assert.ok(first.rowsId > 0 && first.ust1Id > first.rowsId);
-  assert.equal(first.rowsSegmentId, first.rowsId);
-  assert.equal(session.segmentId('STYLE_ROWS'), first.rowsId);
-  session.resolve();
-  assert.equal(session.segmentId('STYLE_ROWS'), 0);
-  assert.ok([SEGMENT_ERROR.STALE_GENERATION, SEGMENT_ERROR.STALE_EPOCH].includes(hb.tryDesc(first.rowsId, scratch).code));
-  const second = session.publishSegments();
-  assert.ok(second.rowsId > first.rowsId);
-  session.dispose();
-  assert.ok([SEGMENT_ERROR.INVALID_ID, SEGMENT_ERROR.STALE_GENERATION, SEGMENT_ERROR.STALE_EPOCH]
-    .includes(hb.tryDesc(second.rowsId, scratch).code));
-  expectStyleError(() => session.publishSegments(), STYLE_KERNEL_ERROR.DISPOSED);
-
-  handle.dispose();
-  assert.equal(handle.disposed, true);
-  assert.equal(handle.rowsId, 0);
-  assert.equal(handle.ust1Id, 0);
-});
-
-test('style bridge handoff surfaces fail closed on missing handoff exports, missing rules, invalid kinds and bridge contract limits', () => {
-  const bridge = createCoreStyleSurfaceBridge();
-  const hb = handoffBinding();
-  const scratch = scratchResolver();
-
-  // Missing handoff pair or half a pair is rejected at construction.
-  for (const mutate of [
-    (e) => { delete e.air_style_publish_segments; },
-    (e) => { delete e.air_style_segment_id; },
-    (e) => { e.air_style_segment_id = undefined; },
-  ]) {
-    const exportsObj = { ...loadCoreV5().exports };
-    delete exportsObj.air_core_abi_version;
-    delete exportsObj.air_core_capabilities;
-    mutate(exportsObj);
-    expectStyleError(
-      () => createStyleKernelBridge({ exports: exportsObj, memory: loadCoreV5().memory }),
-      STYLE_KERNEL_ERROR.MISSING_EXPORT,
-    );
-  }
-
-  // A unified-core surface carrying the ABI 5 probes is accepted by the bridge
-  // contract (core ABI 5 is the only committed profile); a retired ABI 1-4
-  // probe is rejected fail-closed as ABI_VERSION_MISMATCH.
-  const coreWithProbes = { ...loadCoreV5().exports };
-  const coreProbeBridge = createStyleKernelBridge({ exports: coreWithProbes, memory: loadCoreV5().memory });
-  assert.equal(coreProbeBridge.coreAbiVersion, 5);
-  assert.equal(coreProbeBridge.capabilities, 0x7ffffffe);
-  assert.equal(coreProbeBridge.handoffAvailable, true);
-  for (const retiredAbi of [1, 2, 3, 4]) {
-    const retiredAbiExports = { ...coreWithProbes, air_core_abi_version: () => retiredAbi };
-    expectStyleError(
-      () => createStyleKernelBridge({ exports: retiredAbiExports, memory: loadCoreV5().memory }),
-      STYLE_KERNEL_ERROR.ABI_VERSION_MISMATCH,
-    );
-  }
-
-  expectStyleError(
-    () => bridge.resolveToSegments({ rules: undefined, tree: CORPUS_TREE_BYTES }),
-    STYLE_KERNEL_ERROR.INVALID_OPTIONS,
-  );
-  const session = bridge.createSession();
-  expectStyleError(() => session.resolve(), STYLE_KERNEL_ERROR.RULES_NOT_SET);
-  session.dispose();
-  const session4 = bridge.createSession();
-  session4.registerRules(CORPUS_RULES_BYTES);
-  session4.setTree(CORPUS_TREE_BYTES);
-  session4.resolve();
-  expectStyleError(() => session4.segmentId('bogus'), STYLE_KERNEL_ERROR.INVALID_OPTIONS);
-  expectStyleError(() => session4.segmentId(3), STYLE_KERNEL_ERROR.INVALID_OPTIONS);
-  assert.equal(session4.segmentId(1), 0, 'segmentId is 0 before publishSegments');
-  const published4 = session4.publishSegments();
-  const live = published4.rowsId;
-  assert.ok(live > 0);
-  assert.equal(session4.segmentId(1), live);
-  assert.equal(hb.validate(live, SEGMENT_KIND.STYLE_ROWS, hb.desc(live, scratch).len, 4), SEGMENT_ERROR.OK);
-  session4.dispose();
-  assert.notEqual(hb.validate(live, SEGMENT_KIND.STYLE_ROWS, 0, 4), SEGMENT_ERROR.OK);
 });
 
 // ---------------------------------------------------------------------------
