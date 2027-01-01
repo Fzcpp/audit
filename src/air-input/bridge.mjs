@@ -816,6 +816,121 @@ export function createAirInputBridge(options = {}) {
   let activeChain = [];
   let captureNoticeDepth = 0;
 
+  // 指针热路径复用 scratch（均为桥内部纯中间对象，不返回给外部；按调用深度隔离 norm 防重入）。
+  const normScratchPool = [];
+  let normScratchDepth = 0;
+  const pointerIdentityScratch = { pointerId: 1, pointerType: 'mouse' };
+  const coordsScratch = { x: 0, y: 0 };
+  const hitResultScratch = { hit: null, x: 0, y: 0, outside: false };
+  const movementDeltaScratch = { movementX: 0, movementY: 0 };
+  const EMPTY_CHAIN = [];
+  const mouseHoverChainScratch = [];
+  const pointerHoverRememberScratch = {
+    outside: false,
+    channel: 'pointer',
+    pointerId: 1,
+    pointerType: 'mouse',
+    compatSuppressed: false,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    metaKey: false,
+  };
+  const pointerHoverBoundaryScratch = {
+    channel: 'pointer',
+    x: 0,
+    y: 0,
+    pointerId: 1,
+    pointerType: 'mouse',
+    compatSuppressed: false,
+    timeStamp: 0,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    metaKey: false,
+  };
+  const pointerMoveInitScratch = {
+    bubbles: true,
+    cancelable: true,
+    x: 0,
+    y: 0,
+    button: 0,
+    buttons: 0,
+    pointerId: 1,
+    pointerType: 'mouse',
+    isPrimary: true,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    metaKey: false,
+    timeStamp: 0,
+    detail: 0,
+    movementX: 0,
+    movementY: 0,
+  };
+  const mouseMoveInitScratch = {
+    bubbles: true,
+    cancelable: true,
+    x: 0,
+    y: 0,
+    button: 0,
+    buttons: 0,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    metaKey: false,
+    timeStamp: 0,
+    detail: 0,
+    movementX: 0,
+    movementY: 0,
+  };
+  const compatMouseInfoScratch = {
+    x: 0,
+    y: 0,
+    button: 0,
+    buttons: 0,
+    norm: null,
+    pointerType: 'mouse',
+    movementX: 0,
+    movementY: 0,
+  };
+  const compatMouseInitScratch = {
+    bubbles: true,
+    cancelable: true,
+    x: 0,
+    y: 0,
+    button: 0,
+    buttons: 0,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    metaKey: false,
+    timeStamp: 0,
+    detail: 0,
+    movementX: 0,
+    movementY: 0,
+  };
+  const lastEventFieldsScratch = { x: 0, y: 0, timeStamp: 0, pointerId: 0, pointerType: 'mouse' };
+  const eventOptionsScratch = {
+    bubbles: true,
+    cancelable: true,
+    detail: 0,
+    timeStamp: 0,
+    button: 0,
+    buttons: 0,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    x: undefined,
+    y: undefined,
+    clientX: undefined,
+    clientY: undefined,
+    key: undefined,
+    code: undefined,
+    deltaY: undefined,
+    pointerId: undefined,
+  };
+
   // ---- 时钟 / 视口 / 样式 / 布局 ----
   function now() {
     try {
@@ -1000,22 +1115,27 @@ export function createAirInputBridge(options = {}) {
 
   function mapClientCoordinates(rawX, rawY, norm) {
     const rect = resolveHostRect();
-    if (!rect) return { x: rawX, y: rawY };
+    if (!rect) {
+      coordsScratch.x = rawX;
+      coordsScratch.y = rawY;
+      return coordsScratch;
+    }
     const viewport = resolveViewport();
     const scaleX = rect.width > 0 && viewport.width > 0 ? viewport.width / rect.width : 1;
     const scaleY = rect.height > 0 && viewport.height > 0 ? viewport.height / rect.height : 1;
     // 逐轴纠偏：仅 client 来源的那一轴扣矩形原点并缩放；显式 x/y（文档坐标）
     // 来源的那一轴原样透传，混合形态事件（如 {x, clientY}）不得连带污染另一轴。
-    return {
-      x: norm && norm.xFromClient ? (rawX - rect.x) * scaleX : rawX,
-      y: norm && norm.yFromClient ? (rawY - rect.y) * scaleY : rawY,
-    };
+    coordsScratch.x = norm && norm.xFromClient ? (rawX - rect.x) * scaleX : rawX;
+    coordsScratch.y = norm && norm.yFromClient ? (rawY - rect.y) * scaleY : rawY;
+    return coordsScratch;
   }
 
   function mapCoordinates(rawX, rawY, rawEvent, norm) {
     if (!viewportToDocument) {
       if (norm && (norm.xFromClient || norm.yFromClient)) return mapClientCoordinates(rawX, rawY, norm);
-      return { x: rawX, y: rawY };
+      coordsScratch.x = rawX;
+      coordsScratch.y = rawY;
+      return coordsScratch;
     }
     let mapped;
     try {
@@ -1039,7 +1159,9 @@ export function createAirInputBridge(options = {}) {
     if (typeof mx !== 'number' || !Number.isFinite(mx) || typeof my !== 'number' || !Number.isFinite(my)) {
       return null;
     }
-    return { x: mx, y: my };
+    coordsScratch.x = mx;
+    coordsScratch.y = my;
+    return coordsScratch;
   }
 
   function rootElement() {
@@ -1090,7 +1212,15 @@ export function createAirInputBridge(options = {}) {
     }
     if (res) {
       stats.hits += 1;
-      state.lastHit = { target: res.target, path: res.path.slice(), x, y };
+      const lastHit = state.lastHit;
+      if (lastHit) {
+        lastHit.target = res.target;
+        lastHit.path = res.path;
+        lastHit.x = x;
+        lastHit.y = y;
+      } else {
+        state.lastHit = { target: res.target, path: res.path, x, y };
+      }
       return res;
     }
     stats.misses += 1;
@@ -1098,15 +1228,29 @@ export function createAirInputBridge(options = {}) {
     return null;
   }
 
-  function resolveHit(norm) {
+  function resolveHitInto(norm, out) {
     const coords = mapCoordinates(norm.x, norm.y, norm.raw, norm);
     if (!coords) {
       stats.hitTests += 1;
       stats.misses += 1;
       state.lastHit = null;
-      return { hit: null, x: norm.x, y: norm.y, outside: true };
+      out.hit = null;
+      out.x = norm.x;
+      out.y = norm.y;
+      out.outside = true;
+      return out;
     }
-    return { hit: performHitTest(coords.x, coords.y), x: coords.x, y: coords.y, outside: false };
+    const cx = coords.x;
+    const cy = coords.y;
+    out.hit = performHitTest(cx, cy);
+    out.x = cx;
+    out.y = cy;
+    out.outside = false;
+    return out;
+  }
+
+  function resolveHit(norm) {
+    return resolveHitInto(norm, { hit: null, x: 0, y: 0, outside: false });
   }
 
   // ---- 伪类同步 ----
@@ -1141,6 +1285,7 @@ export function createAirInputBridge(options = {}) {
   }
 
   function setHoverChain(chain) {
+    if (chain && sameElementChain(chain, hoverChain)) return;
     const nextArr = [];
     const nextSet = new Set();
     for (const node of chain || []) {
@@ -1226,24 +1371,27 @@ export function createAirInputBridge(options = {}) {
   // M773：触摸劫持期间的可见 hover 链记在 touchHoverChain，便于松开时把鼠标链
   // 边界的 relatedTarget 指向触摸目标（触摸自身不派发边界事件）。
   function syncHoverBoundary(info) {
-    const boundaryInfo = info && info.pointerType === 'touch'
-      ? { ...info, pointerType: 'mouse' }
-      : (info || {});
     const touchTarget = latestTouchHoverTarget();
     if (touchTarget) {
       touchHoverChain = elementChainOf(touchTarget);
       if (boundaryChain.length) {
-        dispatchHoverBoundary(boundaryChain, [], boundaryInfo);
-        boundaryChain = [];
+        const boundaryInfo = info && info.pointerType === 'touch'
+          ? { ...info, pointerType: 'mouse' }
+          : { ...(info || {}) };
+        dispatchHoverBoundary(boundaryChain, EMPTY_CHAIN, boundaryInfo);
+        boundaryChain = EMPTY_CHAIN;
       }
       return;
     }
     const prev = boundaryChain;
-    const next = hoverChain.slice();
-    if (prev.length === next.length && prev.every((n, i) => n === next[i])) {
-      touchHoverChain = [];
+    if (sameElementChain(prev, hoverChain)) {
+      touchHoverChain = EMPTY_CHAIN;
       return;
     }
+    const next = hoverChain.slice();
+    const boundaryInfo = info && info.pointerType === 'touch'
+      ? { ...info, pointerType: 'mouse' }
+      : { ...(info || {}) };
     // M773：刚从触摸劫持恢复（boundaryChain 已空而上一可见链为触摸链）时，
     // 恢复边界的 relatedTarget 指向触摸目标（prev 语义上的旧目标）。触摸目标与
     // 恢复后的鼠标目标相同时，鼠标观察者已在劫持开始时收到 leaves，须按空前链
@@ -1251,18 +1399,18 @@ export function createAirInputBridge(options = {}) {
     // 向鼠标观察者派发）。
     if (!prev.length && touchHoverChain.length) {
       const restoredPrev = touchHoverChain;
-      touchHoverChain = [];
+      touchHoverChain = EMPTY_CHAIN;
       const restoredTarget = restoredPrev.length ? restoredPrev[0] : null;
       const nextTarget = next.length ? next[0] : null;
       dispatchHoverBoundary(
-        nextTarget && restoredTarget !== nextTarget ? restoredPrev : [],
+        nextTarget && restoredTarget !== nextTarget ? restoredPrev : EMPTY_CHAIN,
         next,
         boundaryInfo,
       );
       boundaryChain = next;
       return;
     }
-    touchHoverChain = [];
+    touchHoverChain = EMPTY_CHAIN;
     dispatchHoverBoundary(prev, next, boundaryInfo);
     boundaryChain = next;
   }
@@ -1275,21 +1423,43 @@ export function createAirInputBridge(options = {}) {
     return true;
   }
 
+  function fillElementChain(node, out) {
+    out.length = 0;
+    let cur = node;
+    let guard = 0;
+    while (cur && typeof cur === 'object' && cur.nodeType === 1 && guard < 100000) {
+      out.push(cur);
+      cur = cur.parentNode;
+      guard += 1;
+    }
+    return out;
+  }
+
+  function assignMouseHoverChain(target) {
+    if (!target) {
+      if (mouseHoverChain.length !== 0) mouseHoverChain = EMPTY_CHAIN;
+      return;
+    }
+    fillElementChain(target, mouseHoverChainScratch);
+    if (!sameElementChain(mouseHoverChain, mouseHoverChainScratch)) {
+      mouseHoverChain = mouseHoverChainScratch.slice();
+    }
+  }
+
   function rememberHoverPointer(x, y, info) {
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-    lastHoverPointer = {
-      x,
-      y,
-      outside: info.outside === true,
-      channel: info.channel === 'mouse' ? 'mouse' : 'pointer',
-      pointerId: info.pointerId !== undefined ? info.pointerId : 1,
-      pointerType: info.pointerType || 'mouse',
-      compatSuppressed: info.compatSuppressed === true,
-      ctrlKey: info.ctrlKey === true,
-      shiftKey: info.shiftKey === true,
-      altKey: info.altKey === true,
-      metaKey: info.metaKey === true,
-    };
+    const lp = lastHoverPointer || (lastHoverPointer = {});
+    lp.x = x;
+    lp.y = y;
+    lp.outside = info.outside === true;
+    lp.channel = info.channel === 'mouse' ? 'mouse' : 'pointer';
+    lp.pointerId = info.pointerId !== undefined ? info.pointerId : 1;
+    lp.pointerType = info.pointerType || 'mouse';
+    lp.compatSuppressed = info.compatSuppressed === true;
+    lp.ctrlKey = info.ctrlKey === true;
+    lp.shiftKey = info.shiftKey === true;
+    lp.altKey = info.altKey === true;
+    lp.metaKey = info.metaKey === true;
   }
 
   // M1486：静止指针下的 DOM/布局变化对账。Chrome 在 DOM 重建/布局变化后即使没有
@@ -1302,26 +1472,36 @@ export function createAirInputBridge(options = {}) {
     if (!synthesizeHoverEnabled || state.disposed) return false;
     const lp = lastHoverPointer;
     if (!lp || lp.outside) return false;
+    const lpX = lp.x;
+    const lpY = lp.y;
+    const lpChannel = lp.channel;
+    const lpPointerId = lp.pointerId;
+    const lpPointerType = lp.pointerType;
+    const lpCompatSuppressed = lp.compatSuppressed;
+    const lpCtrlKey = lp.ctrlKey;
+    const lpShiftKey = lp.shiftKey;
+    const lpAltKey = lp.altKey;
+    const lpMetaKey = lp.metaKey;
     if (latestTouchHoverTarget()) return false;
-    const captureId = lp.channel === 'mouse' ? 1 : lp.pointerId;
+    const captureId = lpChannel === 'mouse' ? 1 : lpPointerId;
     if (state.captures.has(captureId)) return false;
-    const hit = performHitTest(lp.x, lp.y);
+    const hit = performHitTest(lpX, lpY);
     const nextChain = hit ? elementChainOf(hit.target) : [];
     if (sameElementChain(mouseHoverChain, nextChain)) return false;
     mouseHoverChain = nextChain;
     applyEffectiveHover();
     syncHoverBoundary({
-      channel: lp.channel,
-      x: lp.x,
-      y: lp.y,
-      pointerId: lp.pointerId,
-      pointerType: lp.pointerType,
-      compatSuppressed: lp.compatSuppressed,
+      channel: lpChannel,
+      x: lpX,
+      y: lpY,
+      pointerId: lpPointerId,
+      pointerType: lpPointerType,
+      compatSuppressed: lpCompatSuppressed,
       timeStamp: now(),
-      ctrlKey: lp.ctrlKey,
-      shiftKey: lp.shiftKey,
-      altKey: lp.altKey,
-      metaKey: lp.metaKey,
+      ctrlKey: lpCtrlKey,
+      shiftKey: lpShiftKey,
+      altKey: lpAltKey,
+      metaKey: lpMetaKey,
     });
     return true;
   }
@@ -1712,10 +1892,28 @@ export function createAirInputBridge(options = {}) {
   }
 
   function consumeMovement(trackKey, x, y) {
-    const prev = state.movementPositions.get(trackKey);
-    rememberMovementPosition(trackKey, x, y);
-    if (!prev) return { movementX: 0, movementY: 0 };
-    return { movementX: x - prev.x, movementY: y - prev.y };
+    const map = state.movementPositions;
+    const prev = map.get(trackKey);
+    let mx = 0;
+    let my = 0;
+    if (prev) {
+      mx = x - prev.x;
+      my = y - prev.y;
+      prev.x = x;
+      prev.y = y;
+      map.delete(trackKey);
+      while (map.size >= MOVEMENT_TRACKER_MAX_ENTRIES) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) break;
+        map.delete(oldest);
+      }
+      map.set(trackKey, prev);
+    } else {
+      rememberMovementPosition(trackKey, x, y);
+    }
+    movementDeltaScratch.movementX = mx;
+    movementDeltaScratch.movementY = my;
+    return movementDeltaScratch;
   }
 
   function snapshotEventForSequence(ev) {
@@ -1818,33 +2016,47 @@ export function createAirInputBridge(options = {}) {
   function buildEvent(type, init = {}) {
     const bubbles = init.bubbles !== false;
     const cancelable = init.cancelable !== false;
-    const eventOptions = {
-      bubbles,
-      cancelable,
-      detail: init.detail !== undefined ? init.detail : 0,
-      timeStamp: init.timeStamp !== undefined ? init.timeStamp : now(),
-      button: init.button !== undefined ? init.button : 0,
-      buttons: init.buttons !== undefined ? init.buttons : 0,
-      ctrlKey: !!init.ctrlKey,
-      shiftKey: !!init.shiftKey,
-      altKey: !!init.altKey,
-    };
-    if (init.x !== undefined && init.y !== undefined) {
-      eventOptions.x = init.x;
-      eventOptions.y = init.y;
-      eventOptions.clientX = init.x;
-      eventOptions.clientY = init.y;
+    const detail = init.detail !== undefined ? init.detail : 0;
+    const timeStamp = init.timeStamp !== undefined ? init.timeStamp : now();
+    const button = init.button !== undefined ? init.button : 0;
+    const buttons = init.buttons !== undefined ? init.buttons : 0;
+    const ctrlKey = !!init.ctrlKey;
+    const shiftKey = !!init.shiftKey;
+    const altKey = !!init.altKey;
+    const hasXY = init.x !== undefined && init.y !== undefined;
+    const initX = init.x;
+    const initY = init.y;
+    const eventOptions = eventOptionsScratch;
+    eventOptions.bubbles = bubbles;
+    eventOptions.cancelable = cancelable;
+    eventOptions.detail = detail;
+    eventOptions.timeStamp = timeStamp;
+    eventOptions.button = button;
+    eventOptions.buttons = buttons;
+    eventOptions.ctrlKey = ctrlKey;
+    eventOptions.shiftKey = shiftKey;
+    eventOptions.altKey = altKey;
+    if (hasXY) {
+      eventOptions.x = initX;
+      eventOptions.y = initY;
+      eventOptions.clientX = initX;
+      eventOptions.clientY = initY;
+    } else {
+      eventOptions.x = undefined;
+      eventOptions.y = undefined;
+      eventOptions.clientX = undefined;
+      eventOptions.clientY = undefined;
     }
-    if (init.key !== undefined) eventOptions.key = init.key;
-    if (init.code !== undefined) eventOptions.code = init.code;
-    if (init.deltaY !== undefined) eventOptions.deltaY = init.deltaY;
-    if (init.pointerId !== undefined) eventOptions.pointerId = init.pointerId;
+    eventOptions.key = init.key !== undefined ? init.key : undefined;
+    eventOptions.code = init.code !== undefined ? init.code : undefined;
+    eventOptions.deltaY = init.deltaY !== undefined ? init.deltaY : undefined;
+    eventOptions.pointerId = init.pointerId !== undefined ? init.pointerId : undefined;
     const ev = new VEvent(type, eventOptions);
-    if (init.x !== undefined && init.y !== undefined) {
+    if (hasXY) {
       // M1486：VEvent 构造只透传 clientX/clientY；hover 边界等坐标事件同时携带
       // pageX/pageY（AIR 无页面滚动语义，与 client 坐标同值）。
-      ev.pageX = init.x;
-      ev.pageY = init.y;
+      ev.pageX = initX;
+      ev.pageY = initY;
     }
     ev.metaKey = !!init.metaKey;
     ev.repeat = !!init.repeat;
@@ -1890,15 +2102,22 @@ export function createAirInputBridge(options = {}) {
   }
 
   function recordLastEvent(type, fields) {
-    const entry = { type };
+    const entry = state.lastEvent || (state.lastEvent = {});
+    entry.type = type;
     if (fields.x !== undefined) entry.x = fields.x;
+    else if (entry.x !== undefined) delete entry.x;
     if (fields.y !== undefined) entry.y = fields.y;
+    else if (entry.y !== undefined) delete entry.y;
     if (fields.timeStamp !== undefined) entry.timeStamp = fields.timeStamp;
+    else if (entry.timeStamp !== undefined) delete entry.timeStamp;
     if (fields.pointerId !== undefined) entry.pointerId = fields.pointerId;
+    else if (entry.pointerId !== undefined) delete entry.pointerId;
     if (fields.pointerType !== undefined) entry.pointerType = fields.pointerType;
+    else if (entry.pointerType !== undefined) delete entry.pointerType;
     if (fields.key !== undefined) entry.key = fields.key;
+    else if (entry.key !== undefined) delete entry.key;
     if (fields.code !== undefined) entry.code = fields.code;
-    state.lastEvent = entry;
+    else if (entry.code !== undefined) delete entry.code;
   }
 
   // ---- 指针捕获 ----
@@ -3090,7 +3309,7 @@ export function createAirInputBridge(options = {}) {
   }
 
   // ---- 输入归一化 ----
-  function readNormalized(raw) {
+  function readNormalized(raw, out) {
     if (!raw || typeof raw !== 'object') return null;
     const rawType = safeField(raw, 'type');
     const rawTypeStr = typeof rawType === 'string' && rawType.length > 0 ? rawType : null;
@@ -3140,49 +3359,49 @@ export function createAirInputBridge(options = {}) {
     // same value-or-undefined outcome per field via safeField.
     const keyRaw = safeField(raw, 'key');
     const codeRaw = safeField(raw, 'code');
-    return {
-      raw,
-      type,
-      x,
-      y,
-      xFromClient,
-      yFromClient,
-      button: button === null ? 0 : button,
-      buttonProvided: button !== null,
-      buttons,
-      pointerIdRaw,
-      pointerTypeRaw,
-      deltaX: deltaX ?? 0,
-      deltaY: deltaY ?? 0,
-      deltaMode: finiteOrNull(safeField(raw, 'deltaMode')) ?? 0,
-      key: typeof keyRaw === 'string' ? keyRaw : '',
-      code: typeof codeRaw === 'string' ? codeRaw : '',
-      ctrlKey: !!safeField(raw, 'ctrlKey'),
-      shiftKey: !!safeField(raw, 'shiftKey'),
-      altKey: !!safeField(raw, 'altKey'),
-      metaKey: !!safeField(raw, 'metaKey'),
-      // M909：宿主显式键盘字段（代码派生在 handleKey 内统一进行，此处只透传显式值）。
-      repeatProvided: typeof repeatRaw === 'boolean',
-      repeat: !!repeatRaw,
-      keyCodeExplicit: explicitLegacyInt(safeField(raw, 'keyCode')),
-      whichExplicit: explicitLegacyInt(safeField(raw, 'which')),
-      charCodeExplicit: explicitLegacyInt(safeField(raw, 'charCode')),
-      locationExplicit: explicitLegacyInt(safeField(raw, 'location')),
-      isComposing: safeField(raw, 'isComposing') === true,
-      capsLock: safeField(raw, 'capsLock') === true,
-      numLock: safeField(raw, 'numLock') === true,
-      scrollLock: safeField(raw, 'scrollLock') === true,
-      isPrimaryRaw: typeof isPrimaryRawVal === 'boolean' ? isPrimaryRawVal : null,
-      timeStamp: finiteOrNull(safeField(raw, 'timeStamp')) ?? now(),
-    };
+    out.raw = raw;
+    out.type = type;
+    out.x = x;
+    out.y = y;
+    out.xFromClient = xFromClient;
+    out.yFromClient = yFromClient;
+    out.button = button === null ? 0 : button;
+    out.buttonProvided = button !== null;
+    out.buttons = buttons;
+    out.pointerIdRaw = pointerIdRaw;
+    out.pointerTypeRaw = pointerTypeRaw;
+    out.deltaX = deltaX ?? 0;
+    out.deltaY = deltaY ?? 0;
+    out.deltaMode = finiteOrNull(safeField(raw, 'deltaMode')) ?? 0;
+    out.key = typeof keyRaw === 'string' ? keyRaw : '';
+    out.code = typeof codeRaw === 'string' ? codeRaw : '';
+    out.ctrlKey = !!safeField(raw, 'ctrlKey');
+    out.shiftKey = !!safeField(raw, 'shiftKey');
+    out.altKey = !!safeField(raw, 'altKey');
+    out.metaKey = !!safeField(raw, 'metaKey');
+    // M909：宿主显式键盘字段（代码派生在 handleKey 内统一进行，此处只透传显式值）。
+    out.repeatProvided = typeof repeatRaw === 'boolean';
+    out.repeat = !!repeatRaw;
+    out.keyCodeExplicit = explicitLegacyInt(safeField(raw, 'keyCode'));
+    out.whichExplicit = explicitLegacyInt(safeField(raw, 'which'));
+    out.charCodeExplicit = explicitLegacyInt(safeField(raw, 'charCode'));
+    out.locationExplicit = explicitLegacyInt(safeField(raw, 'location'));
+    out.isComposing = safeField(raw, 'isComposing') === true;
+    out.capsLock = safeField(raw, 'capsLock') === true;
+    out.numLock = safeField(raw, 'numLock') === true;
+    out.scrollLock = safeField(raw, 'scrollLock') === true;
+    out.isPrimaryRaw = typeof isPrimaryRawVal === 'boolean' ? isPrimaryRawVal : null;
+    out.timeStamp = finiteOrNull(safeField(raw, 'timeStamp')) ?? now();
+    return out;
   }
 
   function pointerIdentity(norm, defaultType) {
     const pointerType = norm.pointerTypeRaw || defaultType;
-    let pointerId;
-    if (norm.pointerIdRaw !== null) pointerId = norm.pointerIdRaw;
-    else pointerId = pointerType === 'touch' ? 0 : 1;
-    return { pointerId, pointerType };
+    pointerIdentityScratch.pointerType = pointerType;
+    pointerIdentityScratch.pointerId = norm.pointerIdRaw !== null
+      ? norm.pointerIdRaw
+      : (pointerType === 'touch' ? 0 : 1);
+    return pointerIdentityScratch;
   }
 
   function mouseButtonsMask() {
@@ -3222,22 +3441,18 @@ export function createAirInputBridge(options = {}) {
     // mousedown/mouseup 与浏览器一致位移为 0。
     const movementX = type === 'mousemove' && typeof info.movementX === 'number' ? info.movementX : 0;
     const movementY = type === 'mousemove' && typeof info.movementY === 'number' ? info.movementY : 0;
-    const ev = buildEvent(type, {
-      bubbles: true,
-      cancelable: true,
-      x,
-      y,
-      button,
-      buttons,
-      ctrlKey: norm.ctrlKey,
-      shiftKey: norm.shiftKey,
-      altKey: norm.altKey,
-      metaKey: norm.metaKey,
-      timeStamp: norm.timeStamp,
-      detail: 0,
-      movementX,
-      movementY,
-    });
+    compatMouseInitScratch.x = x;
+    compatMouseInitScratch.y = y;
+    compatMouseInitScratch.button = button;
+    compatMouseInitScratch.buttons = buttons;
+    compatMouseInitScratch.ctrlKey = norm.ctrlKey;
+    compatMouseInitScratch.shiftKey = norm.shiftKey;
+    compatMouseInitScratch.altKey = norm.altKey;
+    compatMouseInitScratch.metaKey = norm.metaKey;
+    compatMouseInitScratch.timeStamp = norm.timeStamp;
+    compatMouseInitScratch.movementX = movementX;
+    compatMouseInitScratch.movementY = movementY;
+    const ev = buildEvent(type, compatMouseInitScratch);
     dispatchEventSafe(target, ev);
     rememberCompatMouse(type, norm, button);
     stats.compatMouse += 1;
@@ -3488,13 +3703,16 @@ export function createAirInputBridge(options = {}) {
     rememberPointerType(pointerId, pointerType);
     const key = `p:${pointerId}`;
     const press = state.presses.get(key) || null;
-    const resolved = resolveHit(norm);
+    const resolved = resolveHitInto(norm, hitResultScratch);
     const hit = resolved.hit;
     const x = resolved.x;
     const y = resolved.y;
-    const captureTarget = effectiveCaptureTarget(pointerId, {
-      x, y, pointerType, timeStamp: norm.timeStamp,
-    });
+    const outside = resolved.outside;
+    const captureTarget = state.captures.has(pointerId)
+      ? effectiveCaptureTarget(pointerId, {
+        x, y, pointerType, timeStamp: norm.timeStamp,
+      })
+      : implicitCaptureTarget(pointerId);
     // M887：已手势取消的残留序列吞掉（按压已删除、不再派发，含 touchmove 计数口径
     // 与 handleInput 入口 touchmove 统计一致——仅 pointermove 本体不派发）。
     // 按压删除后 press 为 null，故 cancelled 标记本身即残留判据（不得再要求 press）。
@@ -3531,17 +3749,16 @@ export function createAirInputBridge(options = {}) {
     // syncHoverBoundary on every move).
     const compatSuppressed = !!(press && press.compatSuppressed);
     if (pointerType !== 'touch') {
-      rememberHoverPointer(x, y, {
-        outside: resolved.outside,
-        channel: 'pointer',
-        pointerId,
-        pointerType,
-        compatSuppressed,
-        ctrlKey: norm.ctrlKey,
-        shiftKey: norm.shiftKey,
-        altKey: norm.altKey,
-        metaKey: norm.metaKey,
-      });
+      pointerHoverRememberScratch.outside = outside;
+      pointerHoverRememberScratch.channel = 'pointer';
+      pointerHoverRememberScratch.pointerId = pointerId;
+      pointerHoverRememberScratch.pointerType = pointerType;
+      pointerHoverRememberScratch.compatSuppressed = compatSuppressed;
+      pointerHoverRememberScratch.ctrlKey = norm.ctrlKey;
+      pointerHoverRememberScratch.shiftKey = norm.shiftKey;
+      pointerHoverRememberScratch.altKey = norm.altKey;
+      pointerHoverRememberScratch.metaKey = norm.metaKey;
+      rememberHoverPointer(x, y, pointerHoverRememberScratch);
     }
     if (pointerType === 'touch') {
       if (press) {
@@ -3550,10 +3767,21 @@ export function createAirInputBridge(options = {}) {
         applyEffectiveHover();
       }
     } else {
-      mouseHoverChain = hoverTarget ? elementChainOf(hoverTarget) : [];
+      assignMouseHoverChain(hoverTarget);
       applyEffectiveHover();
     }
-    syncHoverBoundary({ channel: 'pointer', x, y, pointerId, pointerType, compatSuppressed, timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
+    pointerHoverBoundaryScratch.channel = 'pointer';
+    pointerHoverBoundaryScratch.x = x;
+    pointerHoverBoundaryScratch.y = y;
+    pointerHoverBoundaryScratch.pointerId = pointerId;
+    pointerHoverBoundaryScratch.pointerType = pointerType;
+    pointerHoverBoundaryScratch.compatSuppressed = compatSuppressed;
+    pointerHoverBoundaryScratch.timeStamp = norm.timeStamp;
+    pointerHoverBoundaryScratch.ctrlKey = norm.ctrlKey;
+    pointerHoverBoundaryScratch.shiftKey = norm.shiftKey;
+    pointerHoverBoundaryScratch.altKey = norm.altKey;
+    pointerHoverBoundaryScratch.metaKey = norm.metaKey;
+    syncHoverBoundary(pointerHoverBoundaryScratch);
     let buttons = norm.buttons;
     if (buttons === null) buttons = press ? press.buttons : 0;
     if (press) {
@@ -3569,34 +3797,42 @@ export function createAirInputBridge(options = {}) {
       : (norm.isPrimaryRaw !== null ? norm.isPrimaryRaw : pointerType === 'mouse');
     ensureCaptureApiOnPath(target);
     const delta = consumeMovement(movementTrackerKeyForPointer(pointerId), x, y);
-    const ev = buildEvent('pointermove', {
-      bubbles: true,
-      cancelable: true,
-      x,
-      y,
-      button: norm.button,
-      buttons,
-      pointerId,
-      pointerType,
-      isPrimary,
-      ctrlKey: norm.ctrlKey,
-      shiftKey: norm.shiftKey,
-      altKey: norm.altKey,
-      metaKey: norm.metaKey,
-      timeStamp: norm.timeStamp,
-      detail: 0,
-      movementX: delta.movementX,
-      movementY: delta.movementY,
-    });
+    const movementX = delta.movementX;
+    const movementY = delta.movementY;
+    pointerMoveInitScratch.x = x;
+    pointerMoveInitScratch.y = y;
+    pointerMoveInitScratch.button = norm.button;
+    pointerMoveInitScratch.buttons = buttons;
+    pointerMoveInitScratch.pointerId = pointerId;
+    pointerMoveInitScratch.pointerType = pointerType;
+    pointerMoveInitScratch.isPrimary = isPrimary;
+    pointerMoveInitScratch.ctrlKey = norm.ctrlKey;
+    pointerMoveInitScratch.shiftKey = norm.shiftKey;
+    pointerMoveInitScratch.altKey = norm.altKey;
+    pointerMoveInitScratch.metaKey = norm.metaKey;
+    pointerMoveInitScratch.timeStamp = norm.timeStamp;
+    pointerMoveInitScratch.movementX = movementX;
+    pointerMoveInitScratch.movementY = movementY;
+    const ev = buildEvent('pointermove', pointerMoveInitScratch);
     dispatchEventSafe(target, ev);
     if (isMouseCompatiblePointer(pointerType, compatEnabled) && !(press && press.compatSuppressed)) {
-      dispatchCompatMouse('mousemove', target, {
-        x, y, button: norm.button, buttons, norm, pointerType,
-        movementX: delta.movementX, movementY: delta.movementY,
-      });
+      compatMouseInfoScratch.x = x;
+      compatMouseInfoScratch.y = y;
+      compatMouseInfoScratch.button = norm.button;
+      compatMouseInfoScratch.buttons = buttons;
+      compatMouseInfoScratch.norm = norm;
+      compatMouseInfoScratch.pointerType = pointerType;
+      compatMouseInfoScratch.movementX = movementX;
+      compatMouseInfoScratch.movementY = movementY;
+      dispatchCompatMouse('mousemove', target, compatMouseInfoScratch);
     }
     stats.pointermove += 1;
-    recordLastEvent('pointermove', { x, y, timeStamp: norm.timeStamp, pointerId, pointerType });
+    lastEventFieldsScratch.x = x;
+    lastEventFieldsScratch.y = y;
+    lastEventFieldsScratch.timeStamp = norm.timeStamp;
+    lastEventFieldsScratch.pointerId = pointerId;
+    lastEventFieldsScratch.pointerType = pointerType;
+    recordLastEvent('pointermove', lastEventFieldsScratch);
     return !ev.defaultPrevented;
   }
 
@@ -3609,9 +3845,11 @@ export function createAirInputBridge(options = {}) {
     const hit = resolved.hit;
     const x = resolved.x;
     const y = resolved.y;
-    const captureTarget = effectiveCaptureTarget(pointerId, {
-      x, y, pointerType, timeStamp: norm.timeStamp,
-    });
+    const captureTarget = state.captures.has(pointerId)
+      ? effectiveCaptureTarget(pointerId, {
+        x, y, pointerType, timeStamp: norm.timeStamp,
+      })
+      : implicitCaptureTarget(pointerId);
     // M887：手势已接管取消的残留抬起——按压已删除，不再派发 pointerup，
     // 仅清理残留标记并计入 pointerup 口径。
     if (state.touchScrollCancelled.has(pointerId)) {
@@ -3723,9 +3961,11 @@ export function createAirInputBridge(options = {}) {
     const hit = resolved.hit;
     const x = resolved.x;
     const y = resolved.y;
-    const captureTarget = effectiveCaptureTarget(pointerId, {
-      x, y, pointerType, timeStamp: norm.timeStamp,
-    });
+    const captureTarget = state.captures.has(pointerId)
+      ? effectiveCaptureTarget(pointerId, {
+        x, y, pointerType, timeStamp: norm.timeStamp,
+      })
+      : implicitCaptureTarget(pointerId);
     // M887：手势已接管取消的残留序列吞掉（pointercancel 已在手势取消时派发过，
     // 不再重复派发；清理残留标记）。
     if (state.touchScrollCancelled.has(pointerId)) {
@@ -3878,24 +4118,36 @@ export function createAirInputBridge(options = {}) {
   function handleMouseMove(norm) {
     const button = norm.button;
     if (consumeDuplicateMouse('mousemove', norm, button)) return false;
-    const resolved = resolveHit(norm);
+    const resolved = resolveHitInto(norm, hitResultScratch);
     const hit = resolved.hit;
     const x = resolved.x;
     const y = resolved.y;
+    const outside = resolved.outside;
     const target = hit ? hit.target : rootElement();
-    rememberHoverPointer(x, y, {
-      outside: resolved.outside,
-      channel: 'mouse',
-      pointerId: 1,
-      pointerType: 'mouse',
-      ctrlKey: norm.ctrlKey,
-      shiftKey: norm.shiftKey,
-      altKey: norm.altKey,
-      metaKey: norm.metaKey,
-    });
-    mouseHoverChain = hit ? elementChainOf(hit.target) : [];
+    pointerHoverRememberScratch.outside = outside;
+    pointerHoverRememberScratch.channel = 'mouse';
+    pointerHoverRememberScratch.pointerId = 1;
+    pointerHoverRememberScratch.pointerType = 'mouse';
+    pointerHoverRememberScratch.compatSuppressed = false;
+    pointerHoverRememberScratch.ctrlKey = norm.ctrlKey;
+    pointerHoverRememberScratch.shiftKey = norm.shiftKey;
+    pointerHoverRememberScratch.altKey = norm.altKey;
+    pointerHoverRememberScratch.metaKey = norm.metaKey;
+    rememberHoverPointer(x, y, pointerHoverRememberScratch);
+    assignMouseHoverChain(hit ? hit.target : null);
     applyEffectiveHover();
-    syncHoverBoundary({ channel: 'mouse', x, y, pointerId: 1, pointerType: 'mouse', timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
+    pointerHoverBoundaryScratch.channel = 'mouse';
+    pointerHoverBoundaryScratch.x = x;
+    pointerHoverBoundaryScratch.y = y;
+    pointerHoverBoundaryScratch.pointerId = 1;
+    pointerHoverBoundaryScratch.pointerType = 'mouse';
+    pointerHoverBoundaryScratch.compatSuppressed = false;
+    pointerHoverBoundaryScratch.timeStamp = norm.timeStamp;
+    pointerHoverBoundaryScratch.ctrlKey = norm.ctrlKey;
+    pointerHoverBoundaryScratch.shiftKey = norm.shiftKey;
+    pointerHoverBoundaryScratch.altKey = norm.altKey;
+    pointerHoverBoundaryScratch.metaKey = norm.metaKey;
+    syncHoverBoundary(pointerHoverBoundaryScratch);
     const buttons = norm.buttons !== null ? norm.buttons : mouseButtonsMask();
     for (const press of state.presses.values()) {
       if (press.channel !== 'mouse') continue;
@@ -3909,25 +4161,28 @@ export function createAirInputBridge(options = {}) {
     // M960：显式鼠标通道用独立设备基线（不与 pointerId 指针按压互相污染）；
     // 同一次宿主重复投递已被上方 consumeDuplicateMouse 去重吞掉，不会二次推进基线。
     const delta = consumeMovement(EXPLICIT_MOUSE_MOVEMENT_KEY, x, y);
-    const ev = buildEvent('mousemove', {
-      bubbles: true,
-      cancelable: true,
-      x,
-      y,
-      button,
-      buttons,
-      ctrlKey: norm.ctrlKey,
-      shiftKey: norm.shiftKey,
-      altKey: norm.altKey,
-      metaKey: norm.metaKey,
-      timeStamp: norm.timeStamp,
-      detail: 0,
-      movementX: delta.movementX,
-      movementY: delta.movementY,
-    });
+    const movementX = delta.movementX;
+    const movementY = delta.movementY;
+    mouseMoveInitScratch.x = x;
+    mouseMoveInitScratch.y = y;
+    mouseMoveInitScratch.button = button;
+    mouseMoveInitScratch.buttons = buttons;
+    mouseMoveInitScratch.ctrlKey = norm.ctrlKey;
+    mouseMoveInitScratch.shiftKey = norm.shiftKey;
+    mouseMoveInitScratch.altKey = norm.altKey;
+    mouseMoveInitScratch.metaKey = norm.metaKey;
+    mouseMoveInitScratch.timeStamp = norm.timeStamp;
+    mouseMoveInitScratch.movementX = movementX;
+    mouseMoveInitScratch.movementY = movementY;
+    const ev = buildEvent('mousemove', mouseMoveInitScratch);
     dispatchEventSafe(target, ev);
     stats.mousemove += 1;
-    recordLastEvent('mousemove', { x, y, timeStamp: norm.timeStamp, pointerId: 1, pointerType: 'mouse' });
+    lastEventFieldsScratch.x = x;
+    lastEventFieldsScratch.y = y;
+    lastEventFieldsScratch.timeStamp = norm.timeStamp;
+    lastEventFieldsScratch.pointerId = 1;
+    lastEventFieldsScratch.pointerType = 'mouse';
+    recordLastEvent('mousemove', lastEventFieldsScratch);
     return !ev.defaultPrevented;
   }
 
@@ -4818,38 +5073,48 @@ export function createAirInputBridge(options = {}) {
       stats.ignored += 1;
       return false;
     }
-    const norm = readNormalized(ev);
+    const depth = normScratchDepth;
+    let norm = normScratchPool[depth];
     if (!norm) {
-      stats.invalid += 1;
-      return false;
+      norm = {};
+      normScratchPool[depth] = norm;
     }
-    reconcileFocusPseudo();
-    let result = false;
-    switch (norm.type) {
-      case 'pointerdown': result = handlePointerDown(norm); break;
-      case 'pointermove': result = handlePointerMove(norm); break;
-      case 'pointerup': result = handlePointerUp(norm); break;
-      case 'pointercancel': result = handlePointerCancel(norm); break;
-      case 'mousedown': result = handleMouseDown(norm); break;
-      case 'mousemove': result = handleMouseMove(norm); break;
-      case 'mouseup': result = handleMouseUp(norm); break;
-      case 'touchstart':
-      case 'touchmove':
-      case 'touchend':
-      case 'touchcancel':
-        result = handleTouch(norm);
-        break;
-      case 'wheel': result = handleWheel(norm); break;
-      case 'contextmenu': result = handleContextMenu(norm); break;
-      case 'keydown': result = handleKey(norm, 'keydown'); break;
-      case 'keyup': result = handleKey(norm, 'keyup'); break;
-      case 'keypress': result = handleKey(norm, 'keypress'); break;
-      default:
-        stats.ignored += 1;
+    normScratchDepth = depth + 1;
+    try {
+      if (!readNormalized(ev, norm)) {
+        stats.invalid += 1;
         return false;
+      }
+      reconcileFocusPseudo();
+      let result = false;
+      switch (norm.type) {
+        case 'pointerdown': result = handlePointerDown(norm); break;
+        case 'pointermove': result = handlePointerMove(norm); break;
+        case 'pointerup': result = handlePointerUp(norm); break;
+        case 'pointercancel': result = handlePointerCancel(norm); break;
+        case 'mousedown': result = handleMouseDown(norm); break;
+        case 'mousemove': result = handleMouseMove(norm); break;
+        case 'mouseup': result = handleMouseUp(norm); break;
+        case 'touchstart':
+        case 'touchmove':
+        case 'touchend':
+        case 'touchcancel':
+          result = handleTouch(norm);
+          break;
+        case 'wheel': result = handleWheel(norm); break;
+        case 'contextmenu': result = handleContextMenu(norm); break;
+        case 'keydown': result = handleKey(norm, 'keydown'); break;
+        case 'keyup': result = handleKey(norm, 'keyup'); break;
+        case 'keypress': result = handleKey(norm, 'keypress'); break;
+        default:
+          stats.ignored += 1;
+          return false;
+      }
+      stats.handled += 1;
+      return result === true;
+    } finally {
+      normScratchDepth = depth;
     }
-    stats.handled += 1;
-    return result === true;
   }
 
   function getState() {
