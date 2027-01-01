@@ -7,16 +7,15 @@
 //     -> assembly `getTextOverflow` layout hook (layout-options.mjs)
 //     -> air-layout M740 truncation (text box clamped to available width)
 //     -> air-runtime normalized layout box (getLayoutBox)
+//     -> render-plan core pre-scan ellipsis staging (ellipsis edge clamped to
+//        the ancestor overflow clip; synthetic U+2026 probe memoized per font)
+//     -> air-runtime / air-render truncated glyph paint (M850/M1439)
 //
-// The paint half stays open by design and is pinned as a documented gap:
-// air-runtime's render plan still measures/paints the full untruncated run
-// (7 glyphs for `ABCDEFGHIJ` at width 60 with the fixture font), so glyph
-// paint follows up in air-runtime/air-render (see
-// `audit/out/m790-ellipsis/report.md`). M167 makes the resolver emit schema
-// rev 1 by default, and M142/M157 give the rev1 `textOverflow` word
-// precedence over legacy `layoutOptions.getTextOverflow` /
-// `layoutOptions.textOverflow` declarations; legacy hooks/defaults still
-// apply when the rev1 word is unset.
+// M167 makes the resolver emit schema rev 1 by default, and M142/M157 give
+// the rev1 `textOverflow` word precedence over legacy
+// `layoutOptions.getTextOverflow` / `layoutOptions.textOverflow`
+// declarations; legacy hooks/defaults still apply when the rev1 word is
+// unset.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -270,7 +269,7 @@ test('M790 engine truncates the nowrap line when the assembly hook declares elli
 // Assembly playout (runtime frame path)
 // ---------------------------------------------------------------------------
 
-test('M790 assembled frame clamps the text box for cssTexts ellipsis (paint truncated by M850/M1439)', { todo: 'kernel render-plan pre-scan fails closed on ellipsis under an ancestor overflow clip (STAGING_UNSUPPORTED_TEXT ellipsis-clip, documented ABI gap); filed as finding' }, async () => {
+test('M790 assembled frame clamps the text box for cssTexts ellipsis (paint truncated by M850/M1439)', async () => {
   const { handle, gl } = buildAssembly({ cssTexts: [ELLIPSIS_CSS] });
   try {
     assert.equal((await handle.ready).ok, true);
@@ -315,7 +314,7 @@ test('M790 assembled frame clamps the text box for cssTexts ellipsis (paint trun
   }
 });
 
-test('M790 assembled frame clamps the text box for inline-style ellipsis', { todo: 'kernel render-plan pre-scan fails closed on ellipsis under an ancestor overflow clip (STAGING_UNSUPPORTED_TEXT ellipsis-clip, documented ABI gap); filed as finding' }, async () => {
+test('M790 assembled frame clamps the text box for inline-style ellipsis', async () => {
   const { handle } = buildAssembly({
     html: '<div style="width:60px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:10px">ABCDEFGHIJ</div>',
   });
@@ -345,7 +344,7 @@ test('M790 without an ellipsis declaration the text box keeps its full measured 
   }
 });
 
-test('M790 rev1 resolver textOverflow wins over legacy layoutOptions.getTextOverflow / textOverflow', { todo: 'kernel render-plan pre-scan fails closed on ellipsis under an ancestor overflow clip (STAGING_UNSUPPORTED_TEXT ellipsis-clip, documented ABI gap); filed as finding' }, async () => {
+test('M790 rev1 resolver textOverflow wins over legacy layoutOptions.getTextOverflow / textOverflow', async () => {
   const elementClipHook = (node) => (node && node.nodeType === 1 ? 'clip' : undefined);
   for (const [label, layoutOptions] of [
     ['getTextOverflow hook', { getTextOverflow: elementClipHook }],
@@ -365,7 +364,7 @@ test('M790 rev1 resolver textOverflow wins over legacy layoutOptions.getTextOver
   }
 });
 
-test('M790 legacy layoutOptions.getTextOverflow still drives ellipsis when the rev1 word is unset', { todo: 'kernel render-plan pre-scan fails closed on ellipsis under an ancestor overflow clip (STAGING_UNSUPPORTED_TEXT ellipsis-clip, documented ABI gap); filed as finding' }, async () => {
+test('M790 legacy layoutOptions.getTextOverflow still drives ellipsis when the rev1 word is unset', async () => {
   const layoutOptions = { getTextOverflow: (node) => (node && node.nodeType === 1 ? 'ellipsis' : undefined) };
   const { handle } = buildAssembly({ cssTexts: [NO_ELLIPSIS_CSS], layoutOptions });
   try {
@@ -397,7 +396,7 @@ test('M790 raw layout flags ellipsis only with the resolver declaration (mutatio
 // M1439: real U+2026 quad UV/advance on the assembled frame path
 // ---------------------------------------------------------------------------
 
-test('M1439 assembled frame with letter-spacing paints layout prefix "ABCD…" with the real U+2026 quad', { todo: 'kernel render-plan pre-scan fails closed on ellipsis under an ancestor overflow clip (STAGING_UNSUPPORTED_TEXT ellipsis-clip, documented ABI gap); filed as finding' }, async () => {
+test('M1439 assembled frame with letter-spacing paints layout prefix "ABCD…" with the real U+2026 quad', async () => {
   const { handle, gl } = buildAssembly({ cssTexts: [LETTERSPACING_CSS] });
   try {
     assert.equal((await handle.ready).ok, true);
@@ -425,7 +424,7 @@ test('M1439 assembled frame with letter-spacing paints layout prefix "ABCD…" w
   }
 });
 
-test('M1439 assembled frame: 20 same-font ellipsized nodes share one synthetic U+2026 probe', { todo: 'kernel render-plan pre-scan fails closed on ellipsis under an ancestor overflow clip (STAGING_UNSUPPORTED_TEXT ellipsis-clip, documented ABI gap); filed as finding' }, async () => {
+test('M1439 assembled frame: 20 same-font ellipsized nodes share one synthetic U+2026 probe', async () => {
   const html = Array.from({ length: 20 }, () => '<div class="c">ABCDEFGHIJ</div>').join('');
   const { handle, gl, platform } = buildAssembly({
     html,
