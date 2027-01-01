@@ -116,11 +116,11 @@ function sanitizeRun(run) {
   if (!run || typeof run !== 'object') return null;
   if (!RENDERED_RUN_KINDS.includes(run.kind)) return null;
   if (!Array.isArray(run.rect) || run.rect.length !== 4) return null;
-  const rect = [];
+  const rect = [0, 0, 0, 0];
   for (let i = 0; i < 4; i++) {
     const v = run.rect[i];
     if (typeof v !== 'number' || !Number.isFinite(v)) return null;
-    rect.push(v);
+    rect[i] = v;
   }
   if (!isNonNegInt(run.instanceIndex)) return null;
   const entry = { kind: run.kind, rect, instanceIndex: run.instanceIndex };
@@ -133,11 +133,13 @@ function sanitizeRun(run) {
  */
 export function sanitizeRenderedRuns(runs) {
   if (!Array.isArray(runs)) return [];
-  const out = [];
-  for (const run of runs) {
-    const entry = sanitizeRun(run);
-    if (entry) out.push(entry);
+  const out = new Array(runs.length);
+  let count = 0;
+  for (let i = 0; i < runs.length; i += 1) {
+    const entry = sanitizeRun(runs[i]);
+    if (entry) out[count++] = entry;
   }
+  out.length = count;
   return out;
 }
 
