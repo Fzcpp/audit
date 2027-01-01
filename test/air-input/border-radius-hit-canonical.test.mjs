@@ -1,5 +1,6 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   cornerRadiusPair,
@@ -9,8 +10,17 @@ import {
   resolveRadiusLength,
   scaleCornerRadiiForOverlap,
 } from '../../src/air-contracts/border-radius-geom.mjs';
-import { hitTestDocument } from '../../src/air-input/hit-test.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+
+const WASM_BYTES = readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
+const CORE = loadCoreWasm({ bytes: WASM_BYTES, abi: 5 });
+const hitAdapter = createHitCoreAdapter({ core: CORE });
+
+after(() => {
+  hitAdapter.dispose();
+});
 
 function assertRadiiClose(actual, expected, label) {
   assert.equal(actual.length, 4, `${label}: four corners`);
@@ -211,7 +221,7 @@ function makeScene() {
       return node;
     },
     idAt(x, y, extra = {}) {
-      const res = hitTestDocument({
+      const res = hitAdapter.hitTestDocument({
         doc: d,
         x,
         y,
