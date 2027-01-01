@@ -2,7 +2,8 @@
  * M549: animation/transition shorthand parsing in render-plan-anim-records is
  * kernel-only through the bound value core adapter
  * (`resolveValueCoreAdapter().parseAnimationShorthand` /
- * `.parseTransitionShorthand`). There is no values.mjs JS oracle fallback: an
+ * `.parseTransitionShorthand`). There is no retired JS value-parser oracle
+ * fallback: an
  * unbound provider (null or a provider resolving to null) fails closed with a
  * typed `ValueCoreAdapterError` (`VALUE_CORE_ADAPTER_MISSING_EXPORTS`,
  * `details.reason === 'value-core-adapter-unbound'`).

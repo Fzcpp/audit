@@ -16,7 +16,8 @@
 //     `createInlineCoreAdapter`) with `set*Provider` bindings restored in
 //     `try/finally` / `afterEach`.
 //
-// No values.mjs / resolver.mjs / StyleResolver is imported anywhere here.
+// No retired legacy JS value/resolver oracle or StyleResolver is imported
+// anywhere here; every source module imports only its allowlisted modules.
 //
 // Known kernel quirk (filed as a finding, NOT asserted as green): an
 // inline-block with a non-zero `margin-bottom` and no in-flow text baseline has
@@ -1332,20 +1333,76 @@ test('hygiene: module sources are kernel-only (0 node: imports, LF) and test fil
     const nodeImportLines = source.split('\n').filter((line) => /^\s*import\b/.test(line) && /\bnode:/.test(line));
     assert.equal(nodeImportLines.length, 0, `${url.pathname} has 0 node: imports`);
   }
-  // The kernel-only modules must not pull the retired JS style oracle.
-  const kernelResolver = readFileSync(new URL('../../src/air-style/kernel-resolver.mjs', import.meta.url), 'utf8');
-  assert.ok(!/from\s+['"][^'"]*values\.mjs['"]/.test(kernelResolver), 'kernel-resolver does not import values.mjs');
-  assert.ok(!/from\s+['"][^'"]*resolver\.mjs['"]/.test(kernelResolver), 'kernel-resolver does not import resolver.mjs');
-  const valueAdapter = readFileSync(new URL('../../src/air-style/value-core-adapter.mjs', import.meta.url), 'utf8');
-  assert.ok(!/from\s+['"][^'"]*values\.mjs['"]/.test(valueAdapter), 'value-core-adapter does not import values.mjs');
-  const inlineAdapter = readFileSync(new URL('../../src/air-vnode/inline-core-adapter.mjs', import.meta.url), 'utf8');
-  assert.ok(!/from\s+['"][^'"]*resolver\.mjs['"]/.test(inlineAdapter), 'inline-core-adapter does not import resolver.mjs');
+  // The kernel-only modules import strictly their allowlisted dependencies.
+  const MODULE_IMPORT_ALLOWLISTS = new Map([
+    ['kernel-resolver.mjs', new Set([
+      './kernel-common.mjs',
+      './kernel-rules.mjs',
+      './kernel-tree-encode.mjs',
+      '../air-kernel-bridge/style-kernel-bridge.mjs',
+      './style-core-adapter.mjs',
+      './selector.mjs',
+      '../air-contracts/style-side-tables-core.mjs',
+      '../air-contracts/style-record-v2.mjs',
+      '../air-contracts/vnode-contract.mjs',
+    ])],
+    ['value-core-adapter.mjs', new Set([])],
+    ['inline-core-adapter.mjs', new Set([])],
+  ]);
+  const collectImportSpecifiers = (source) => {
+    const specs = [];
+    for (const match of source.matchAll(/^\s*(?:import|export)\s+(?:[\w*\s{},$]+)\s+from\s+['"]([^'"]+)['"]/gm)) specs.push(match[1]);
+    for (const match of source.matchAll(/^\s*import\s+['"]([^'"]+)['"]/gm)) specs.push(match[1]);
+    for (const match of source.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) specs.push(match[1]);
+    return specs;
+  };
+  const isAllowlistedSpecifier = (allowed, specifier) => allowed.has(specifier);
+  for (const [name, url] of [
+    ['kernel-resolver.mjs', new URL('../../src/air-style/kernel-resolver.mjs', import.meta.url)],
+    ['value-core-adapter.mjs', new URL('../../src/air-style/value-core-adapter.mjs', import.meta.url)],
+    ['inline-core-adapter.mjs', new URL('../../src/air-vnode/inline-core-adapter.mjs', import.meta.url)],
+  ]) {
+    const source = readFileSync(url, 'utf8');
+    const allowed = MODULE_IMPORT_ALLOWLISTS.get(name);
+    const specs = collectImportSpecifiers(source);
+    assert.deepEqual([...new Set(specs)].sort(), [...allowed].sort(), `${name}: imports equal the allowlist`);
+    for (const spec of specs) {
+      assert.ok(isAllowlistedSpecifier(allowed, spec), `${name}: import ${spec} is outside the allowlist`);
+    }
+    assert.equal(
+      isAllowlistedSpecifier(allowed, './evil-external-value-parser.mjs'),
+      false,
+      `${name}: mutation self-check rejects an unknown external value parser`,
+    );
+  }
 
   const self = readFileSync(new URL(import.meta.url), 'utf8');
   assert.equal(self.includes('\r'), false, 'test file uses LF line endings (0 CR)');
   assert.ok(self.includes('crates/audit-core/dist/audit_core.wasm'), 'test file targets committed dist core');
-  assert.ok(!/from\s+['"][^'"]*air-style\/values\.mjs['"]/.test(self), 'test file does not import values.mjs');
-  assert.ok(!/from\s+['"][^'"]*air-style\/resolver\.mjs['"]/.test(self), 'test file does not import resolver.mjs');
+  const TEST_IMPORT_ALLOWLIST = new Set([
+    'node:test',
+    'node:assert/strict',
+    'node:fs',
+    '../../src/air-layout/rust-layout.mjs',
+    '../../src/air-layout/engine.mjs',
+    '../../src/air-contracts/style-record-v2.mjs',
+    '../../src/air-kernel-core/core-loader.mjs',
+    '../../src/air-style/kernel-resolver.mjs',
+    '../../src/air-style/selector.mjs',
+    '../../tools/air-compiler/precompiled-rules.mjs',
+    '../../src/air-style/value-core-adapter.mjs',
+    '../../src/air-vnode/inline-core-adapter.mjs',
+  ]);
+  const selfSpecs = collectImportSpecifiers(self);
+  assert.deepEqual([...new Set(selfSpecs)].sort(), [...TEST_IMPORT_ALLOWLIST].sort(), 'test imports equal the allowlist');
+  for (const spec of selfSpecs) {
+    assert.ok(isAllowlistedSpecifier(TEST_IMPORT_ALLOWLIST, spec), `test import ${spec} is outside the allowlist`);
+  }
+  assert.equal(
+    isAllowlistedSpecifier(TEST_IMPORT_ALLOWLIST, './evil-external-value-parser.mjs'),
+    false,
+    'mutation self-check: test allowlist rejects an unknown external value parser',
+  );
   assert.ok(!/import\s*\{[^}]*\bStyleResolver\b/.test(self), 'test file does not import StyleResolver');
 
   // Determinism: the same direct ABI call twice yields identical raw f32 boxes.

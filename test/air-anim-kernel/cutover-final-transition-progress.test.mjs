@@ -6,8 +6,8 @@
  *
  * Kernel-only contract: every assertion drives the Rust kernel through the
  * production adapter (`src/air-runtime/anim-kernel-adapter.mjs`) or direct
- * `air_anim_*` wasm exports with staged u32 inputs; no JS oracle
- * (`values.mjs`, `resolver.mjs`, `StyleResolver`) is imported or consulted.
+ * `air_anim_*` wasm exports with staged u32 inputs; no retired legacy JS
+ * value/resolver oracle or `StyleResolver` is imported or consulted.
  * Expected values are literal CSS Easing L1 / CSS Transitions spec numbers
  * (cubic-bezier solve, steps() jump positions, premultiplied color mixing,
  * fill-mode windows, delay/negative-delay windows) checked at f32 tolerance
@@ -68,6 +68,57 @@ import {
 } from '../../src/air-runtime/anim-kernel-adapter.mjs';
 import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
+
+function collectImportSpecifiers(source) {
+  const specs = [];
+  for (const match of source.matchAll(/^\s*(?:import|export)\s+(?:[\w*\s{},$]+)\s+from\s+['"]([^'"]+)['"]/gm)) {
+    specs.push(match[1]);
+  }
+  for (const match of source.matchAll(/^\s*import\s+['"]([^'"]+)['"]/gm)) {
+    specs.push(match[1]);
+  }
+  for (const match of source.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+    specs.push(match[1]);
+  }
+  return specs;
+}
+
+function isAllowlistedSpecifier(allowed, specifier) {
+  return allowed.has(specifier);
+}
+
+function assertImportAllowlist(label, source, allowed) {
+  const specs = collectImportSpecifiers(source);
+  assert.ok(specs.length > 0 || allowed.size === 0, `${label}: expected at least one import specifier`);
+  for (const spec of specs) {
+    assert.ok(isAllowlistedSpecifier(allowed, spec), `${label}: import specifier ${spec} is outside the allowlist`);
+  }
+  assert.deepEqual([...new Set(specs)].sort(), [...allowed].sort(), `${label}: import specifiers must equal the allowlist`);
+  return specs;
+}
+
+const TEST_IMPORT_ALLOWLIST = new Set([
+  'node:test',
+  'node:assert/strict',
+  'node:fs',
+  'node:url',
+  '../../src/air-runtime/anim-kernel-adapter.mjs',
+  '../../src/air-contracts/style-side-tables-core.mjs',
+  '../../src/air-contracts/ust1-codec.mjs',
+]);
+const ANIM_ADAPTER_IMPORT_ALLOWLIST = new Set([
+  '../air-kernel-core/capability-router.mjs',
+  '../air-kernel-core/core-loader.mjs',
+  '../air-contracts/ust1-codec.mjs',
+  '../air-contracts/style-side-tables-core.mjs',
+  '../air-contracts/style-record-v2.mjs',
+]);
+const STYLE_SIDE_TABLES_IMPORT_ALLOWLIST = new Set(['./style-record-v2.mjs']);
+const UST1_CODEC_IMPORT_ALLOWLIST = new Set([
+  './style-side-tables-core.mjs',
+  './style-side-tables-validate.mjs',
+  './style-side-tables-codec.mjs',
+]);
 
 const WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
@@ -1652,40 +1703,39 @@ test('hygiene: deterministic sampling, kernel-only imports, LF source and memory
   assert.deepEqual(Array.from(first.rows[0]), Array.from(second.rows[0]), 'sample output rows are deterministic');
   assertClose(decodeSampleRowFields(first.rows[0], first.sideTables || null).opacity, 0.3318839, 'ease-in-out p=0.4 -> 0.3318839');
 
-  // Source hygiene: this test file stays LF-only and kernel-only (no oracle
-  // imports), and the adapter/contracts it drives carry no oracle imports.
+  // Source hygiene: this test file stays LF-only and kernel-only (positive
+  // import-specifier allowlists reject any unknown oracle dependency), and the
+  // adapter/contracts it drives import only their allowlisted modules.
   const selfPath = fileURLToPath(import.meta.url);
   const selfText = readFileSync(selfPath, 'utf8');
   assert.equal(selfText.includes('\r'), false, 'test file has 0 CR bytes (LF only)');
-  // No static/dynamic import of the JS oracle modules or StyleResolver.
-  const importSpecifiers = [];
-  for (const match of selfText.matchAll(/^\s*(?:import|export)\s[\s\S]*?from\s+['"]([^'"]+)['"]/gm)) {
-    importSpecifiers.push(match[1]);
-  }
-  for (const match of selfText.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
-    importSpecifiers.push(match[1]);
-  }
-  assert.ok(importSpecifiers.length > 0, 'test file imports at least the kernel adapter');
-  for (const spec of importSpecifiers) {
-    assert.equal(/air-style\/(?:values|resolver)\.mjs$/.test(spec), false, `test file must not import ${spec}`);
-    assert.equal(/StyleResolver/.test(spec), false, `test file must not import ${spec}`);
-  }
+  const importSpecifiers = assertImportAllowlist('test file', selfText, TEST_IMPORT_ALLOWLIST);
   assert.equal(importSpecifiers.some((s) => s.includes('air-runtime/anim-kernel-adapter.mjs')), true, 'adapter import present');
+  assert.equal(
+    isAllowlistedSpecifier(TEST_IMPORT_ALLOWLIST, './evil-external-value-parser.mjs'),
+    false,
+    'mutation self-check: test allowlist rejects an unknown external value parser specifier',
+  );
   const adapterText = readFileSync(
     fileURLToPath(new URL('../../src/air-runtime/anim-kernel-adapter.mjs', import.meta.url)),
     'utf8',
   );
-  for (const forbidden of ["from '../air-style/values.mjs'", "from '../air-style/resolver.mjs'", 'StyleResolver']) {
-    assert.equal(adapterText.includes(forbidden), false, `adapter must not import ${forbidden}`);
-  }
+  assertImportAllowlist('anim-kernel-adapter.mjs', adapterText, ANIM_ADAPTER_IMPORT_ALLOWLIST);
+  assert.equal(
+    isAllowlistedSpecifier(ANIM_ADAPTER_IMPORT_ALLOWLIST, './evil-external-value-parser.mjs'),
+    false,
+    'mutation self-check: adapter allowlist rejects an unknown external value parser specifier',
+  );
+  assert.equal(adapterText.includes('StyleResolver'), false, 'adapter must not reference StyleResolver');
   const selfModules = [
-    '../../src/air-runtime/anim-kernel-adapter.mjs',
-    '../../src/air-contracts/style-side-tables-core.mjs',
-    '../../src/air-contracts/ust1-codec.mjs',
+    ['../../src/air-runtime/anim-kernel-adapter.mjs', ANIM_ADAPTER_IMPORT_ALLOWLIST],
+    ['../../src/air-contracts/style-side-tables-core.mjs', STYLE_SIDE_TABLES_IMPORT_ALLOWLIST],
+    ['../../src/air-contracts/ust1-codec.mjs', UST1_CODEC_IMPORT_ALLOWLIST],
   ];
-  for (const rel of selfModules) {
+  for (const [rel, allowed] of selfModules) {
     const text = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
     assert.equal(text.includes('\r\n'), false, `${rel} is LF-only`);
+    assertImportAllowlist(rel, text, allowed);
   }
 
   // Direct wasm memory growth: after air_anim_input_ensure grows memory the

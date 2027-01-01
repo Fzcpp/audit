@@ -44,7 +44,7 @@ const OFF_COLOR = INSTANCE_ATTRIBS.find((a) => a.name === 'aColor').offsetFloats
 const OFF_EXTRA = INSTANCE_ATTRIBS.find((a) => a.name === 'aExtra').offsetFloats;
 const LOC = Object.fromEntries(INSTANCE_ATTRIBS.map((a) => [a.name, a.location]));
 
-// Mirrors the resolver output shape (air-style/values.mjs parseShadowList):
+// Mirrors the kernel resolver output shape (parseShadowList):
 // layers carry offsetX/offsetY (not x/y), spread, color {r,g,b,a}, inset.
 const RESOLVER_LAYER = {
   offsetX: 0, offsetY: 6, blur: 12, spread: 4,

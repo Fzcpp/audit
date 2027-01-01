@@ -1171,14 +1171,54 @@ test('KT16-13 hygiene: production hit path is kernel-backed and test file stays 
   const bridgeSrc = readFileSync(join(REPO_ROOT, 'src', 'air-input', 'bridge.mjs'), 'utf8');
   const testSrc = readFileSync(fileURLToPath(import.meta.url), 'utf8');
 
-  // The production adapter/packer/bridge import no JS hit oracle or value
-  // resolver; the kernel is the only authority.
+  // The production adapter/packer/bridge import only their explicit
+  // allowlisted modules; the kernel is the only authority.
+  const MODULE_IMPORT_ALLOWLISTS = new Map([
+    ['hit-core-adapter.mjs', new Set([
+      '../air-kernel-core/core-loader.mjs',
+      './hit1-pack.mjs',
+    ])],
+    ['hit1-pack.mjs', new Set([
+      '../air-contracts/style-contract.mjs',
+      '../air-contracts/style-record-v2.mjs',
+      '../air-contracts/border-radius-geom.mjs',
+      './geometry.mjs',
+      './transform.mjs',
+    ])],
+    ['bridge.mjs', new Set([
+      '../air-vnode/events.mjs',
+      '../air-contracts/style-contract.mjs',
+      '../air-contracts/style-record-v2.mjs',
+      './geometry.mjs',
+      './hit1-pack.mjs',
+      './hit-core-adapter.mjs',
+      './focus.mjs',
+    ])],
+  ]);
+  const collectImportSpecifiers = (source) => {
+    const specs = [];
+    for (const match of source.matchAll(/^\s*(?:import|export)\s+(?:[\w*\s{},$]+)\s+from\s+['"]([^'"]+)['"]/gm)) specs.push(match[1]);
+    for (const match of source.matchAll(/^\s*import\s+['"]([^'"]+)['"]/gm)) specs.push(match[1]);
+    for (const match of source.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) specs.push(match[1]);
+    return specs;
+  };
+  const isAllowlistedSpecifier = (allowed, specifier) => allowed.has(specifier);
   for (const [name, src] of [['hit-core-adapter.mjs', adapterSrc], ['hit1-pack.mjs', packSrc], ['bridge.mjs', bridgeSrc]]) {
     assert.equal(src.includes('\r'), false, `${name} uses LF line endings`);
     assert.ok(src.endsWith('\n'), `${name} ends with a newline`);
-    assert.doesNotMatch(src, /from\s+['"][^'"]*hit-test\.mjs['"]/, `${name} must not import the JS hit oracle`);
-    assert.doesNotMatch(src, /from\s+['"][^'"]*values\.mjs['"]/, `${name} must not import values.mjs`);
-    assert.doesNotMatch(src, /from\s+['"][^'"]*resolver\.mjs['"]/, `${name} must not import resolver.mjs`);
+    const allowed = MODULE_IMPORT_ALLOWLISTS.get(name);
+    assert.ok(allowed instanceof Set, `${name} allowlist present`);
+    const specs = collectImportSpecifiers(src);
+    assert.ok(specs.length > 0, `${name} has import specifiers`);
+    assert.deepEqual([...new Set(specs)].sort(), [...allowed].sort(), `${name} imports equal the allowlist`);
+    for (const spec of specs) {
+      assert.ok(isAllowlistedSpecifier(allowed, spec), `${name} import ${spec} is outside the allowlist`);
+    }
+    assert.equal(
+      isAllowlistedSpecifier(allowed, './evil-external-value-parser.mjs'),
+      false,
+      `${name} mutation self-check rejects an unknown external value parser`,
+    );
     assert.doesNotMatch(src, new RegExp(['Style', 'Resolver'].join('')), `${name} must not reference the JS style resolver`);
   }
   // The adapter binds the exact air_hit_* namespace exports.
@@ -1189,16 +1229,31 @@ test('KT16-13 hygiene: production hit path is kernel-backed and test file stays 
   assert.ok(bridgeSrc.includes('createHitCoreAdapter'), 'bridge uses the kernel adapter');
   assert.ok(bridgeSrc.includes('hitTestErrors'), 'bridge tracks kernel hit errors');
 
-  // This test file: LF-only, ends with newline, no CR.
+  // This test file: LF-only, ends with newline, no CR, imports strictly the
+  // allowlisted modules (an unknown oracle specifier is rejected).
   assert.equal(testSrc.includes('\r'), false, 'test file uses LF line endings');
   assert.ok(testSrc.endsWith('\n'), 'test file ends with a newline');
-  // No forbidden imports in the test itself (patterns built from fragments so
-  // this assertion does not match its own source text).
-  const forbiddenModules = ['hit' + '-test.mjs', 'values' + '.mjs', 'resolver' + '.mjs'];
-  for (const mod of forbiddenModules) {
-    const pattern = new RegExp(`from\\s+['"][^'"]*${mod.replace('.', '\\.')}['"]`);
-    assert.doesNotMatch(testSrc, pattern, `test must not import ${mod}`);
+  const TEST_IMPORT_ALLOWLIST = new Set([
+    'node:test',
+    'node:assert/strict',
+    'node:fs',
+    'node:path',
+    'node:url',
+    '../../src/air-kernel-core/core-loader.mjs',
+    '../../src/air-input/hit-core-adapter.mjs',
+    '../../src/air-input/hit1-pack.mjs',
+    '../../src/air-input/bridge.mjs',
+  ]);
+  const testSpecs = collectImportSpecifiers(testSrc);
+  assert.deepEqual([...new Set(testSpecs)].sort(), [...TEST_IMPORT_ALLOWLIST].sort(), 'test imports equal the allowlist');
+  for (const spec of testSpecs) {
+    assert.ok(isAllowlistedSpecifier(TEST_IMPORT_ALLOWLIST, spec), `test import ${spec} is outside the allowlist`);
   }
+  assert.equal(
+    isAllowlistedSpecifier(TEST_IMPORT_ALLOWLIST, './evil-external-value-parser.mjs'),
+    false,
+    'mutation self-check: test allowlist rejects an unknown external value parser',
+  );
   const forbiddenClass = ['Style', 'Resolver'].join('');
   assert.equal(testSrc.includes(forbiddenClass), false, `test must not reference ${forbiddenClass}`);
 

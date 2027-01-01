@@ -1,7 +1,8 @@
 // M161 VALCUT VC2: clip-path.mjs, css-text.mjs (parseKeyframes only) and
 // image-resources.mjs resolve every value-kernel operation through the bound
-// value core adapter. Zero `air-style/values.mjs` imports remain in those three
-// source files, and an unbound adapter fails closed with a typed
+// value core adapter. Each of those three source files imports only its
+// explicit allowlisted modules (no retired legacy JS value parser), and an
+// unbound adapter fails closed with a typed
 // `ValueCoreAdapterError` (`adapter-unbound`) instead of a JS fallback.
 //
 // All expected numbers below are computed independently from the CSS Shapes /
@@ -78,14 +79,61 @@ function close(actual, expected, label, eps = EPS) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Source hygiene: zero values.mjs imports, LF only, no node: in src/
+// 1. Source hygiene: allowlisted imports only, LF only, no node: in src/
 // ---------------------------------------------------------------------------
 
-test('VC2 source hygiene: no values.mjs imports/references, LF only, no node: imports', () => {
+const MODULE_IMPORT_ALLOWLISTS = new Map([
+  [CLIP_SRC.href, new Set([
+    '../air-style/value-tokenize.mjs',
+    '../air-style/value-core-adapter.mjs',
+    '../air-contracts/ust1-codec.mjs',
+    '../air-contracts/style-side-tables-core.mjs',
+  ])],
+  [CSS_TEXT_SRC.href, new Set([
+    '../air-style/value-core-adapter.mjs',
+  ])],
+  [IMAGE_SRC.href, new Set([
+    './errors.mjs',
+    '../air-webhost/url.mjs',
+    '../air-style/value-tokenize.mjs',
+    '../air-style/value-core-adapter.mjs',
+  ])],
+]);
+
+function collectImportSpecifiers(source) {
+  const specs = [];
+  for (const match of source.matchAll(/^\s*(?:import|export)\s+(?:[\w*\s{},$]+)\s+from\s+['"]([^'"]+)['"]/gm)) {
+    specs.push(match[1]);
+  }
+  for (const match of source.matchAll(/^\s*import\s+['"]([^'"]+)['"]/gm)) {
+    specs.push(match[1]);
+  }
+  for (const match of source.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+    specs.push(match[1]);
+  }
+  return specs;
+}
+
+function isAllowlistedSpecifier(allowed, specifier) {
+  return allowed.has(specifier);
+}
+
+test('VC2 source hygiene: allowlisted imports only, LF only, no node: imports', () => {
   for (const url of [CLIP_SRC, CSS_TEXT_SRC, IMAGE_SRC]) {
     const source = readFileSync(url, 'utf8');
     const name = url.pathname.slice(url.pathname.lastIndexOf('/') + 1);
-    assert.equal(source.includes('values.mjs'), false, `${name}: no values.mjs reference left`);
+    const allowed = MODULE_IMPORT_ALLOWLISTS.get(url.href);
+    assert.ok(allowed instanceof Set, `${name}: allowlist present`);
+    const specs = collectImportSpecifiers(source);
+    assert.deepEqual([...new Set(specs)].sort(), [...allowed].sort(), `${name}: imports equal the allowlist`);
+    for (const spec of specs) {
+      assert.ok(isAllowlistedSpecifier(allowed, spec), `${name}: import specifier ${spec} is outside the allowlist`);
+    }
+    assert.equal(
+      isAllowlistedSpecifier(allowed, './evil-external-value-parser.mjs'),
+      false,
+      `${name}: mutation self-check rejects an unknown external value parser`,
+    );
     assert.equal(source.includes('\r'), false, `${name}: LF only`);
     assert.equal(source.includes('node:'), false, `${name}: no node: imports`);
   }
@@ -352,7 +400,7 @@ test('VC2 image-resources object-fit path routes object-position through the ada
   assert.deepEqual(contain.visibleRect, { x: 50, y: 0, w: 100, h: 100 });
 });
 
-test('VC2 image-resources unbound adapter fails closed (no values.mjs resolveLength fallback)', () => {
+test('VC2 image-resources unbound adapter fails closed (no retired JS value-parser resolveLength fallback)', () => {
   withProvider(null, () => {
     assert.throws(
       () => resolveObjectPositionOffsets('10px 20px', 300, 200, 120, 80),
