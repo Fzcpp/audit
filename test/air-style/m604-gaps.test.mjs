@@ -203,13 +203,15 @@ test('m604 background layers accept conic and expand too', () => {
 });
 
 test(
-  'm604 background layers accept calc stops (kernel gap: bg layer decoder mis-reads calc stop words)',
+  'm604 background layers accept calc stops (stop base decoded relative to the gradient view)',
   () => {
     const layers = parseBackgroundImageLayers('conic-gradient(red, blue), linear-gradient(red calc(50% - 10px), blue)');
     assert.ok(Array.isArray(layers));
     assert.equal(layers.length, 2);
     assert.equal(layers[0].gradient.type, 'conic');
     assert.deepEqual(layers[1].gradient.stops[0].length, { value: 0, unit: 'calc', expression: 'calc(50% - 10px)' });
+    assert.deepEqual(layers[0].gradient.stops, parseGradient('conic-gradient(red, blue)').stops);
+    assert.deepEqual(layers[1].gradient.stops, parseGradient('linear-gradient(red calc(50% - 10px), blue)').stops);
   },
 );
 
