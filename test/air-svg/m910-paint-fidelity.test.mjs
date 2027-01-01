@@ -392,7 +392,7 @@ test('M910: inherited parent fill does not clobber a child authored fill attribu
   }
 });
 
-test('M910: direct class rule beats the authored presentation attribute', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG fill/stroke 槽位（同 m566）' }, () => {
+test('M910: direct class rule beats the authored presentation attribute', () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -428,7 +428,7 @@ test('M910: inline style beats the presentation attribute without a resolver', (
   assert.match(out, /fill="blue" style="fill: blue; stroke-width: 2px"/);
 });
 
-test('M910: fill-opacity/stroke-opacity inherit resets copy the ancestor value', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 fill-opacity/stroke-opacity 槽位（同 m566）' }, () => {
+test('M910: fill-opacity/stroke-opacity inherit resets copy the ancestor value', () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,

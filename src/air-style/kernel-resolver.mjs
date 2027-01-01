@@ -2640,19 +2640,125 @@ function buildFacade(options, binding) {
       if (!snap || !snap.sgp1ByNode || !node || typeof node !== 'object') return null;
       const row = snap.sgp1ByNode.get(node);
       if (!row || row.length === 0) return null;
-      const effective = new Map();
-      const inheritedOnly = [];
+      const INITIAL = {
+        fill: '#000000', stroke: 'none', opacity: '1', 'fill-opacity': '1', 'stroke-opacity': '1',
+        'stroke-width': '1px', 'stop-opacity': '1', 'flood-opacity': '1', 'font-size': 'medium',
+        'font-family': 'serif', 'font-weight': '400', 'font-style': 'normal', 'letter-spacing': 'normal',
+        'word-spacing': 'normal', 'text-anchor': 'start', 'stroke-dasharray': 'none',
+        'stroke-dashoffset': '0', 'stroke-linecap': 'butt', 'stroke-linejoin': 'miter',
+        'stroke-miterlimit': '4', 'fill-rule': 'nonzero', 'clip-rule': 'nonzero', visibility: 'visible',
+        'text-decoration': 'none', 'paint-order': 'normal', 'vector-effect': 'none',
+        'shape-rendering': 'auto', 'text-rendering': 'auto', 'image-rendering': 'auto',
+        'color-interpolation': 'sRGB', 'color-rendering': 'auto', 'pointer-events': 'visiblePainted',
+        'dominant-baseline': 'auto', 'alignment-baseline': 'baseline', 'baseline-shift': 'baseline',
+        'mix-blend-mode': 'normal', display: 'inline', overflow: 'visible', 'clip-path': 'none',
+        mask: 'none', filter: 'none', 'marker-start': 'none', 'marker-mid': 'none', 'marker-end': 'none',
+        cursor: 'auto', 'font-variant-numeric': 'normal', 'stop-color': '#000000',
+        'flood-color': '#000000', 'lighting-color': '#ffffff',
+      };
+      const NON_INHERITED = {
+        opacity: 1, overflow: 1, 'clip-path': 1, mask: 1, filter: 1,
+        'marker-start': 1, 'marker-mid': 1, 'marker-end': 1, 'mix-blend-mode': 1, display: 1,
+      };
+      const KW_CANON = {
+        crispedges: 'crispEdges', geometricprecision: 'geometricPrecision', optimizespeed: 'optimizeSpeed',
+        optimizelegibility: 'optimizeLegibility', optimizequality: 'optimizeQuality', srgb: 'sRGB',
+        linearrgb: 'linearRGB', visiblepainted: 'visiblePainted', visiblefill: 'visibleFill',
+        visiblestroke: 'visibleStroke',
+      };
+      const ORIGIN = SGP1_ORIGIN;
+      const sameColor = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length >= 3 && b.length >= 3
+        && Math.abs(Number(a[0]) - Number(b[0])) < 1e-3
+        && Math.abs(Number(a[1]) - Number(b[1])) < 1e-3
+        && Math.abs(Number(a[2]) - Number(b[2])) < 1e-3;
+      let rowColor = null;
       for (let i = 0; i < row.length; i += 1) {
         const e = row[i];
-        if (!e || e.propName === 'color' || e.propName === 'opacity') continue;
-        if (e.valueKind === SGP1_VK.NONE) continue;
-        const css = sgp1EntryToCss(e);
-        if (typeof css !== 'string' || css.length === 0) continue;
-        effective.set(e.propName, css);
-        if (e.origin === SGP1_ORIGIN.INHERITED_ONLY && !inheritedOnly.includes(e.propName)) inheritedOnly.push(e.propName);
+        if (e && e.propName === 'color' && e.valueKind === SGP1_VK.COLOR && Array.isArray(e.value)) {
+          rowColor = e.value;
+          break;
+        }
       }
-      if (effective.size === 0) return null;
-      return { effective, inheritedOnly };
+      if (rowColor === null) {
+        let cur = null;
+        try { cur = node.parentNode; } catch { cur = null; }
+        const seen = new Set();
+        while (cur && typeof cur === 'object' && !seen.has(cur) && rowColor === null) {
+          seen.add(cur);
+          const prow = snap.sgp1ByNode.get(cur);
+          if (Array.isArray(prow)) {
+            for (let i = 0; i < prow.length; i += 1) {
+              const e = prow[i];
+              if (e && e.propName === 'color' && e.valueKind === SGP1_VK.COLOR && Array.isArray(e.value)) {
+                rowColor = e.value;
+                break;
+              }
+            }
+          }
+          try { cur = cur.parentNode; } catch { cur = null; }
+        }
+      }
+      const effective = new Map();
+      const inheritedOnly = [];
+      const resets = {};
+      const inheritResets = [];
+      for (let i = 0; i < row.length; i += 1) {
+        const e = row[i];
+        if (!e || e.valueKind === SGP1_VK.NONE) continue;
+        const prop = e.propName;
+        if (prop === 'color') {
+          if (e.origin === ORIGIN.INHERITED_ONLY && !inheritedOnly.includes('color')) inheritedOnly.push('color');
+          continue;
+        }
+        if (e.origin === ORIGIN.INHERITED_ONLY) {
+          if (!inheritedOnly.includes(prop)) inheritedOnly.push(prop);
+          continue;
+        }
+        const origin = e.origin;
+        const isReset = origin === ORIGIN.RESET_INITIAL || origin === ORIGIN.RESET_INHERIT
+          || origin === ORIGIN.RESET_INHERIT_NO_ANCESTOR || origin === ORIGIN.UNRESOLVED_VAR
+          || origin === ORIGIN.UNSET_INHERITED || origin === ORIGIN.UNSET_NON_INHERITED;
+        if (isReset) {
+          const initial = INITIAL[prop];
+          const isInheritKeyword = origin === ORIGIN.RESET_INHERIT || origin === ORIGIN.RESET_INHERIT_NO_ANCESTOR;
+          const isUnsetKeyword = origin === ORIGIN.UNSET_INHERITED || origin === ORIGIN.UNSET_NON_INHERITED;
+          const inheritLike = isInheritKeyword || (isUnsetKeyword && !NON_INHERITED[prop]);
+          if (inheritLike) {
+            if (!inheritResets.includes(prop)) inheritResets.push(prop);
+            resets[prop] = typeof initial === 'string' ? initial : (sgp1EntryToCss(e) || '');
+            continue;
+          }
+          let v = typeof initial === 'string' ? initial : sgp1EntryToCss(e);
+          if (typeof v !== 'string' || v.length === 0) continue;
+          effective.set(prop, v);
+          resets[prop] = v;
+          continue;
+        }
+        if (e.valueKind === SGP1_VK.PAINT && e.paintKind === 2) {
+          const url = e.value && typeof e.value.url === 'string' ? e.value.url : '';
+          if (url.length > 0 && !url.startsWith('#')) {
+            const col = e.value && Array.isArray(e.value.color) ? e.value.color : null;
+            const black = col && Math.abs(col[0]) < 1e-3 && Math.abs(col[1]) < 1e-3 && Math.abs(col[2]) < 1e-3;
+            if (black) continue;
+          }
+        }
+        let css = sgp1EntryToCss(e);
+        if (typeof css !== 'string' || css.length === 0) continue;
+        if (e.valueKind === SGP1_VK.KEYWORD) {
+          const canon = KW_CANON[css.toLowerCase()];
+          if (canon) css = canon;
+        } else if (e.valueKind === SGP1_VK.LENGTH && /^-?(?:\d+\.?\d*|\.\d+)$/.test(css)) {
+          const num = Number(css);
+          if (Number.isFinite(num) && num !== 0) css += 'px';
+        } else if (rowColor && (e.valueKind === SGP1_VK.COLOR
+          || (e.valueKind === SGP1_VK.PAINT && e.paintKind === 1))) {
+          const col = e.valueKind === SGP1_VK.COLOR ? e.value : (e.value && e.value.color);
+          if (sameColor(col, rowColor)) css = 'currentColor';
+        }
+        effective.set(prop, css);
+      }
+      if (effective.size === 0 && inheritedOnly.length === 0 && Object.keys(resets).length === 0) return null;
+      return { effective, inheritedOnly, resets, inheritResets };
     },
 
     getStyleRecordV2Error(node, pseudoElement) {

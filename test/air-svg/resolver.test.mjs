@@ -109,7 +109,7 @@ test('kernel class fill/stroke rules reach standalone SVG and override authored 
   }
 });
 
-test('kernel group class fill/stroke emits inherited presentation attributes (P1-4)', { todo: 'SGP1 residual' }, () => {
+test('kernel group class fill/stroke emits inherited presentation attributes (P1-4)', () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><g class="hot"><path d="M0 0"/></g></svg>');
   const h = harness([{ selector: '.hot', declarations: { fill: '#ff8800', stroke: '#123456' } }]);
@@ -123,7 +123,7 @@ test('kernel group class fill/stroke emits inherited presentation attributes (P1
   }
 });
 
-test('kernel rules with unsafe paint URLs are dropped (P1-4)', { todo: 'SGP1 residual' }, () => {
+test('kernel rules with unsafe paint URLs are dropped (P1-4)', () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path class="icon" d="M0 0" fill="red"/></svg>');
   const h = harness([{
@@ -140,7 +140,7 @@ test('kernel rules with unsafe paint URLs are dropped (P1-4)', { todo: 'SGP1 res
   }
 });
 
-test('kernel opacity 1 !important overrides stale inline opacity (P1-4)', { todo: 'SGP1 residual' }, () => {
+test('kernel opacity 1 !important overrides stale inline opacity (P1-4)', () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path d="M0 0" style="opacity: 0.9"/></svg>');
   const h = harness([{ selector: 'path', declarations: { opacity: '1 !important' } }]);
@@ -168,7 +168,7 @@ test('kernel default opacity does not clobber an authored opacity attribute (P1-
   }
 });
 
-test('kernel rule opacity overrides an authored presentation attribute (P1-4)', { todo: 'SGP1 residual' }, () => {
+test('kernel rule opacity overrides an authored presentation attribute (P1-4)', () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path d="M0 0" opacity="0.5"/></svg>');
   const h = harness([{ selector: 'path', declarations: { opacity: '1' } }]);
@@ -198,7 +198,7 @@ test('computed fill matching inline style still replaces a stale conflicting att
   }
 });
 
-test('P1-3: kernel opacity initial !important overrides stale inline and attribute opacity', { todo: 'SGP1 residual' }, () => {
+test('P1-3: kernel opacity initial !important overrides stale inline and attribute opacity', () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path d="M0 0" style="opacity: 0.9" opacity="0.8"/></svg>');
   const h = harness([{ selector: 'path', declarations: { opacity: 'initial !important' } }]);
@@ -212,7 +212,7 @@ test('P1-3: kernel opacity initial !important overrides stale inline and attribu
   }
 });
 
-test('P1-3: kernel opacity inherit/unset !important overrides stale opacity when parent has no value', { todo: 'SGP1 residual' }, () => {
+test('P1-3: kernel opacity inherit/unset !important overrides stale opacity when parent has no value', () => {
   const doc = makeDoc();
   for (const keyword of ['inherit', 'unset']) {
     const svg = parseSvg(
@@ -294,7 +294,7 @@ test('P1-3: bare StyleRecord bakes non-default computed opacity and explicit pla
   assert.doesNotMatch(plainOut, /opacity: 0\.9/);
 });
 
-test('P1-3: bare StyleRecord lacks cascade provenance for an explicit opacity:1 reset (documented)', { todo: 'SGP1 residual' }, () => {
+test('P1-3: bare StyleRecord lacks cascade provenance for an explicit opacity:1 reset (documented)', () => {
   const doc = makeDoc();
   const h = harness([{ selector: 'path', declarations: { opacity: '1 !important' } }]);
   try {
@@ -314,7 +314,7 @@ test('P1-3: bare StyleRecord lacks cascade provenance for an explicit opacity:1 
   }
 });
 
-test('P2-1: kernel initial/unset resets override stale presentation attributes', { todo: 'SGP1 residual' }, () => {
+test('P2-1: kernel initial/unset resets override stale presentation attributes', () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -346,7 +346,7 @@ test('P2-1: kernel initial/unset resets override stale presentation attributes',
   }
 });
 
-test('P2-1: kernel unset/initial/inherit without parent value resets stale fill', { todo: 'SGP1 residual' }, () => {
+test('P2-1: kernel unset/initial/inherit without parent value resets stale fill', () => {
   const doc = makeDoc();
   for (const keyword of ['unset', 'initial', 'inherit']) {
     const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><g><path class="u" d="M0 0" fill="red"/></g></svg>');
@@ -362,7 +362,7 @@ test('P2-1: kernel unset/initial/inherit without parent value resets stale fill'
   }
 });
 
-test('P1-3/P2-1: inherit resets follow ancestor presentation attributes when resolver has no cascaded value', { todo: 'SGP1 residual' }, () => {
+test('P1-3/P2-1: inherit resets follow ancestor presentation attributes when resolver has no cascaded value', () => {
   const doc = makeDoc();
   const opacitySvg = parseSvg(
     doc,

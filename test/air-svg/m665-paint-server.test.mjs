@@ -41,7 +41,7 @@ test('M665: stylesheet stop-color reaches standalone gradient stops (resolver pa
   }
 });
 
-test('M665: stylesheet stop-color currentColor bakes to the stop effective color', { todo: PAINT_TODO }, () => {
+test('M665: stylesheet stop-color currentColor bakes to the stop effective color', () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,

@@ -564,7 +564,65 @@ function normalizeResolvedPlain(raw) {
   return { record: false, recordOpacityCascade: false, direct: null, props, custom, inheritedOnly: null };
 }
 
-function mergeResolverProps(base, entry) {
+const RESET_INHERIT_INITIAL = Object.freeze({
+  fill: '#000000', stroke: 'none', opacity: '1', 'fill-opacity': '1', 'stroke-opacity': '1', 'stroke-width': '1px',
+  'stop-opacity': '1', 'flood-opacity': '1', 'font-size': 'medium', 'font-family': 'serif', 'font-weight': '400',
+  'font-style': 'normal', 'letter-spacing': 'normal', 'word-spacing': 'normal', 'text-anchor': 'start',
+  'stroke-dasharray': 'none', 'stroke-dashoffset': '0', 'stroke-linecap': 'butt', 'stroke-linejoin': 'miter',
+  'stroke-miterlimit': '4', 'fill-rule': 'nonzero', 'clip-rule': 'nonzero', visibility: 'visible',
+  'text-decoration': 'none', 'paint-order': 'normal', 'vector-effect': 'none', 'shape-rendering': 'auto',
+  'text-rendering': 'auto', 'image-rendering': 'auto', 'color-interpolation': 'sRGB', 'color-rendering': 'auto',
+  'pointer-events': 'visiblePainted', 'dominant-baseline': 'auto', 'alignment-baseline': 'baseline',
+  'baseline-shift': 'baseline', 'mix-blend-mode': 'normal', display: 'inline', overflow: 'visible',
+  'clip-path': 'none', mask: 'none', filter: 'none', 'marker-start': 'none', 'marker-mid': 'none',
+  'marker-end': 'none', cursor: 'auto', 'font-variant-numeric': 'normal', 'stop-color': '#000000',
+  'flood-color': '#000000', 'lighting-color': '#ffffff',
+});
+const RESET_NON_INHERITED = new Set([
+  'opacity', 'overflow', 'clip-path', 'mask', 'filter', 'marker-start', 'marker-mid', 'marker-end',
+  'mix-blend-mode', 'display',
+]);
+function authoredAttrOf(node, prop) {
+  try {
+    for (const [rawName, rawValue] of attrEntries(node)) {
+      if (String(rawName).toLowerCase() === prop) {
+        const t = String(rawValue ?? '').trim();
+        if (t) return t;
+      }
+    }
+  } catch {
+    // hostile node getters degrade to no authored value
+  }
+  return null;
+}
+function resolveInheritedResetValue(node, resolveStyle, prop) {
+  const initial = RESET_INHERIT_INITIAL[prop] ?? null;
+  const nonInherited = RESET_NON_INHERITED.has(prop);
+  const seen = new Set();
+  let cur = safeGet(node, 'parentNode');
+  while (cur && typeof cur === 'object' && !seen.has(cur)) {
+    seen.add(cur);
+    if (safeGet(cur, 'nodeType') === 1) {
+      if (resolveStyle && typeof resolveStyle.getSvgPaintEntry === 'function') {
+        try {
+          const ae = resolveStyle.getSvgPaintEntry(cur);
+          if (ae && ae.effective instanceof Map && ae.effective.has(prop)) {
+            const v = ae.effective.get(prop);
+            if (typeof v === 'string' && v.trim()) return v.trim();
+          }
+        } catch {
+          // ancestor SGP1 read failures fall through to authored attrs
+        }
+      }
+      const attr = authoredAttrOf(cur, prop);
+      if (attr !== null) return attr;
+    }
+    if (nonInherited) break;
+    cur = safeGet(cur, 'parentNode');
+  }
+  return initial;
+}
+function mergeResolverProps(base, entry, node, resolveStyle) {
   const props = [];
   const byProp = new Map();
   const push = (prop, value) => {
@@ -575,11 +633,24 @@ function mergeResolverProps(base, entry) {
       props.push([prop, value]);
     }
   };
-  let cascaded = null;
-  if (entry && entry.effective instanceof Map) {
-    cascaded = entry.effective;
+  const cascaded = entry && entry.effective instanceof Map ? entry.effective : null;
+  const entryResets = entry && entry.resets && typeof entry.resets === 'object' ? entry.resets : null;
+  const inheritResets = entry && Array.isArray(entry.inheritResets) ? entry.inheritResets : [];
+  const cascadeOpacity = Boolean(cascaded && cascaded.has('opacity'))
+    || Boolean(entryResets && Object.prototype.hasOwnProperty.call(entryResets, 'opacity'))
+    || inheritResets.includes('opacity');
+  if (base) {
+    for (const [prop, value] of base.props) {
+      if (prop === 'opacity' && base.record) {
+        const parsed = parseOpacityValue(value);
+        if (parsed !== null && parsed >= 0.9995 && !cascadeOpacity) continue;
+      }
+      push(prop, value);
+    }
+  }
+  if (cascaded) {
     for (const prop of PRESENTATION_PLUS_EXTRA_PROPS) {
-      if (prop === 'color' || prop === 'opacity') continue;
+      if (prop === 'color') continue;
       if (!cascaded.has(prop)) continue;
       const v = cascaded.get(prop);
       if (typeof v === 'number') {
@@ -590,15 +661,9 @@ function mergeResolverProps(base, entry) {
       }
     }
   }
-  if (base) {
-    for (const [prop, value] of base.props) {
-      if (prop === 'opacity' && base.record) {
-        const parsed = parseOpacityValue(value);
-        const cascadeOpacity = Boolean(cascaded && cascaded.has('opacity'));
-        if (parsed !== null && parsed >= 0.9995 && !cascadeOpacity) continue;
-      }
-      push(prop, value);
-    }
+  for (const prop of inheritResets) {
+    const value = resolveInheritedResetValue(node, resolveStyle, prop);
+    if (typeof value === 'string' && value) push(prop, value);
   }
   const custom = [];
   if (entry && entry.rawCustom instanceof Map) {
@@ -610,13 +675,17 @@ function mergeResolverProps(base, entry) {
     }
   }
   if (base && base.custom && base.custom.length > 0) custom.push(...base.custom);
-  const recordOpacityCascade = Boolean(cascaded && cascaded.has('opacity'));
+  let inheritedOnly = base && base.inheritedOnly ? base.inheritedOnly.slice() : [];
+  if (entry && Array.isArray(entry.inheritedOnly)) {
+    for (const p of entry.inheritedOnly) if (!inheritedOnly.includes(p)) inheritedOnly.push(p);
+  }
+  inheritedOnly = inheritedOnly.filter((p) => !byProp.has(p));
   return {
     props,
     custom,
-    recordOpacityCascade,
+    recordOpacityCascade: cascadeOpacity,
     direct: null,
-    inheritedOnly: base && base.inheritedOnly ? base.inheritedOnly : null,
+    inheritedOnly: inheritedOnly.length > 0 ? inheritedOnly : null,
   };
 }
 
@@ -695,7 +764,7 @@ function resolveForNode(node, resolveStyle) {
       let sgp1Entry = null;
       try { if (typeof resolveStyle.getSvgPaintEntry === 'function') sgp1Entry = resolveStyle.getSvgPaintEntry(node); } catch { sgp1Entry = null; }
       if (sgp1Entry && sgp1Entry.effective instanceof Map) {
-        const sgp1Merged = mergeResolverProps(base, sgp1Entry);
+        const sgp1Merged = mergeResolverProps(base, sgp1Entry, node, resolveStyle);
         if (sgp1Entry.inheritedOnly && sgp1Entry.inheritedOnly.length > 0) {
           const inh = Array.isArray(sgp1Merged.inheritedOnly) ? sgp1Merged.inheritedOnly.slice() : [];
           for (const p of sgp1Entry.inheritedOnly) if (!inh.includes(p)) inh.push(p);
@@ -704,7 +773,7 @@ function resolveForNode(node, resolveStyle) {
         return sgp1Merged;
       }
       if (entry && typeof entry === 'object') {
-        const merged = mergeResolverProps(base, entry);
+        const merged = mergeResolverProps(base, entry, node, resolveStyle);
         if (merged.props.length === 0 && merged.custom.length === 0) return null;
         return merged;
       }

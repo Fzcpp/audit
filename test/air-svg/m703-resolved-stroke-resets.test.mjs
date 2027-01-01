@@ -81,7 +81,7 @@ test('M703: camelCase resolved stroke props drop the inline declarations they ov
   assert.match(tag, /style="stroke-width: 3px"/);
 });
 
-test('M703: kernel rules bake stroke detail and group visibility into standalone output' , { todo: 'SGP1 residual' }, () => {
+test('M703: kernel rules bake stroke detail and group visibility into standalone output' , () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -153,7 +153,7 @@ test('M703: registry refresh detects a resolved visibility change', () => {
   registry.dispose();
 });
 
-test('M703: wide-keyword resets of resolved text props replace stale authored attributes' , { todo: 'SGP1 residual' }, () => {
+test('M703: wide-keyword resets of resolved text props replace stale authored attributes' , () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -186,7 +186,7 @@ test('M703: wide-keyword resets of resolved text props replace stale authored at
   );
 });
 
-test('M703: wide-keyword resets of resolved stroke/rule/visibility props replace stale attrs' , { todo: 'SGP1 residual' }, () => {
+test('M703: wide-keyword resets of resolved stroke/rule/visibility props replace stale attrs' , () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -244,7 +244,7 @@ test('M703: initial resets of stop-opacity/flood-opacity replace stale authored 
   assert.doesNotMatch(floodTag, /flood-opacity="0\.7"/);
 });
 
-test('M703: inherit resets copy ancestor attributes for font, stroke and visibility props' , { todo: 'SGP1 residual' }, () => {
+test('M703: inherit resets copy ancestor attributes for font, stroke and visibility props' , () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -267,7 +267,7 @@ test('M703: inherit resets copy ancestor attributes for font, stroke and visibil
   assert.doesNotMatch(pathTag, /stroke-dasharray="1 1"|visibility="visible"/);
 });
 
-test('M703: unset inherits inherited props and resets non-inherited opacity props' , { todo: 'SGP1 residual' }, () => {
+test('M703: unset inherits inherited props and resets non-inherited opacity props' , () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -296,7 +296,7 @@ test('M703: unset inherits inherited props and resets non-inherited opacity prop
   assert.doesNotMatch(stopTag, /stop-opacity="0\.4"/);
 });
 
-test('M703: unresolved var() font-size resets to medium instead of keeping the authored size' , { todo: 'SGP1 residual' }, () => {
+test('M703: unresolved var() font-size resets to medium instead of keeping the authored size' , () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -310,7 +310,7 @@ test('M703: unresolved var() font-size resets to medium instead of keeping the a
   assert.doesNotMatch(tag, /font-size="12"/);
 });
 
-test('M703 (M910-corrected): inherit on stop-opacity copies the ancestor value' , { todo: 'SGP1 residual' }, () => {
+test('M703 (M910-corrected): inherit on stop-opacity copies the ancestor value' , () => {
   // M910: stop-opacity is inherited (SVG2/css-fill-stroke-3), so
   // `inherit` walks the full ancestor chain. The pre-M910 pin asserted
   // the initial value "1" from treating it as non-inherited.
@@ -335,7 +335,7 @@ test('M703 (M910-corrected): inherit on stop-opacity copies the ancestor value' 
 // behavior below walks the full ancestor chain and copies the nearest
 // cascaded value — the test above is kept as a record of the old pin and
 // now asserts the corrected expectation via the M910 test file instead.
-test('M910: stop-opacity inherit copies the nearest ancestor value (inherited prop)' , { todo: 'SGP1 residual' }, () => {
+test('M910: stop-opacity inherit copies the nearest ancestor value (inherited prop)' , () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -395,7 +395,7 @@ test('M703: unsafe resolved stroke-detail and visibility values fail closed over
   assert.match(out, /visibility="hidden"/);
 });
 
-test('M703: reset entries are part of resolvedStyleSignature' , { todo: 'SGP1 residual' }, () => {
+test('M703: reset entries are part of resolvedStyleSignature' , () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
