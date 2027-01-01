@@ -1,7 +1,7 @@
 /**
  * air-input：输入桥 + 生产命中测试适配器/打包器 + 焦点工具公共出口。
  * 导入零副作用；不注册全局监听、不访问宿主全局能力。
- * JS 命中测试 oracle（`hit-test.mjs`）为测试专用，不在本出口再导出。
+ * 旧 JS 命中测试 oracle 模块已退役；生产命中测试走 Rust `air_hit_*`（hit-core-adapter.mjs）。
  */
 export {
   createAirInputBridge,

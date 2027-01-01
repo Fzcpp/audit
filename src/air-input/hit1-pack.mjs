@@ -7,8 +7,8 @@
  * unified core `air_hit_*` namespace (`crates/audit-hit-kernel`, core ABI v2).
  *
  * This module is the production counterpart of the M201 parity harness
- * (`test/air-hit-kernel/pack.mjs`). It never imports the JS hit-test oracle
- * (`src/air-input/hit-test.mjs`); the kernel is the production authority.
+ * (`test/air-hit-kernel/pack.mjs`). The legacy JS hit-test oracle module was
+ * retired; the kernel is the production authority.
  *
  * Packing contract:
  * - Tree: roots follow the canonical document root rules (element doc,

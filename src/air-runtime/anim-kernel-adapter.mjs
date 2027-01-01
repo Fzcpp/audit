@@ -6,7 +6,7 @@
  * The adapter owns every host-side rule for the namespace and performs no
  * wasm loading of its own: a host injects an already-loaded unified core
  * handle (`{ exports, memory, capabilities }` from
- * `src/air-kernel-core/core-loader.mjs` / `core-bootstrap.mjs`), an explicit
+ * `src/air-kernel-core/core-loader.mjs` / boot resources), an explicit
  * exports table plus memory, a bootstrap binding, or raw wasm bytes/module
  * resolved through the existing `loadCoreWasm` helper (the loader selects the
  * core ABI v5 profile, the only accepted artifact).

@@ -14,9 +14,9 @@
  * shared by the font/style/layout/render namespaces of `audit_core.wasm`).
  * JS must never allocate over `core.memory`: offset 0 holds wasm static data
  * and `__heap_base` starts the Rust heap, so a JS bump cursor over the
- * unified core memory would overwrite both. `core-bootstrap.mjs` therefore
- * exposes only non-allocating rust-owned metadata whose constants come from
- * this module.
+ * unified core memory would overwrite both. The `core-loader.mjs` / boot
+ * resource loading path therefore exposes only non-allocating rust-owned
+ * metadata whose constants come from this module.
  *
  * Canonical constants mirrored from `crates/audit-arena/src/lib.rs`:
  * - `SLOT_ALIGN` = 64 B. `ARENA_MAX_ALIGN` = `SLOT_ALIGN`: alignment larger
