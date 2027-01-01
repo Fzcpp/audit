@@ -17,6 +17,7 @@ import { isAncestorFieldsetDisabled } from './helpers.mjs';
 // until then; identity proves no own shadow on getAttribute/hasAttribute).
 let ElementProtoGetAttribute = null;
 let ElementProtoHasAttribute = null;
+let ElementProtoAttrKey = null;
 function attrProtoOf(el) {
   const proto = Object.getPrototypeOf(el);
   if (proto && ElementProtoGetAttribute === null) {
@@ -26,6 +27,7 @@ function attrProtoOf(el) {
       if (typeof ga === 'function' && typeof ha === 'function') {
         ElementProtoGetAttribute = ga;
         ElementProtoHasAttribute = ha;
+        if (typeof proto._attrKey === 'function') ElementProtoAttrKey = proto._attrKey;
       }
     } catch { /* exotic prototype: fast reads stay disabled */ }
   }
@@ -79,30 +81,34 @@ export function hasPseudo(el, name) {
 }
 
 // Encode-local helpers for already-lowercase attribute names on non-SVG VElements
-// where `_attrKey(name) === name`; all other shapes delegate to readAttr/hasAttr.
+// where `_attrKey(name) === name` (canonical HTML attribute names are lowercase);
+// all other shapes delegate to readAttr/hasAttr.
+function attrKeyFastOk(el) {
+  if (el._svgNamespace === true) return false;
+  if (ElementProtoAttrKey === null) {
+    if (ElementProtoGetAttribute === null) attrProtoOf(el);
+    if (ElementProtoAttrKey === null) return false;
+  }
+  return el._attrKey === ElementProtoAttrKey;
+}
+
 function hasAttrLowerFast(el, name) {
-  if (el._svgNamespace !== true && typeof el._attrKey === 'function') {
-    const attrs = el._attrs;
-    if (attrs && typeof attrs.has === 'function') {
-      if (ElementProtoHasAttribute === null) attrProtoOf(el);
-      if (el.hasAttribute === ElementProtoHasAttribute) return attrs.has(name);
-    }
-    return hasAttr(el, name);
+  const attrs = el._attrs;
+  if (attrs && typeof attrs.has === 'function' && attrKeyFastOk(el)) {
+    if (ElementProtoHasAttribute === null) attrProtoOf(el);
+    if (el.hasAttribute === ElementProtoHasAttribute) return attrs.has(name);
   }
   return hasAttr(el, name);
 }
 
 function readAttrLowerFast(el, name) {
-  if (el._svgNamespace !== true && typeof el._attrKey === 'function') {
-    const attrs = el._attrs;
-    if (attrs && typeof attrs.get === 'function') {
-      if (ElementProtoGetAttribute === null) attrProtoOf(el);
-      if (el.getAttribute === ElementProtoGetAttribute) {
-        const v = attrs.get(name);
-        return v === undefined ? null : v;
-      }
+  const attrs = el._attrs;
+  if (attrs && typeof attrs.get === 'function' && attrKeyFastOk(el)) {
+    if (ElementProtoGetAttribute === null) attrProtoOf(el);
+    if (el.getAttribute === ElementProtoGetAttribute) {
+      const v = attrs.get(name);
+      return v === undefined ? null : v;
     }
-    return readAttr(el, name);
   }
   return readAttr(el, name);
 }
@@ -363,11 +369,27 @@ function firstStrongDirFromChildren(kids) {
   return 0;
 }
 
-/** First strong direction of `el.textContent`: 0 none / 1 ltr / 2 rtl (query.mjs :dir(auto) rule). */
-export function firstStrongDirOf(el) {
-  if (el && el.nodeType === 1 && el.childNodes && hasStandardTextContentGetter(el)) {
-    return firstStrongDirFromChildren(el.childNodes);
+function firstStrongDirOfChildrenSlow(kids) {
+  for (let i = 0; i < kids.length; i++) {
+    const c = kids[i];
+    if (!c) continue;
+    const t = c.nodeType;
+    if (t === 3 || t === 4) {
+      const d = c.data;
+      const dir = d === null || d === undefined ? 0 : scanCharsStrongDir(typeof d === 'string' ? d : String(d));
+      if (dir !== 0) return dir;
+    } else if (t === 1 || t === 11) {
+      const ck = c.childNodes;
+      if (ck && ck.length) {
+        const dir = firstStrongDirOfChildrenSlow(ck);
+        if (dir !== 0) return dir;
+      }
+    }
   }
+  return 0;
+}
+
+function firstStrongDirOfText(el) {
   const txt = String(el.textContent ?? '');
   for (let i = 0; i < txt.length; i++) {
     const ch = txt.charCodeAt(i);
@@ -375,6 +397,44 @@ export function firstStrongDirOf(el) {
     if ((ch >= 0x41 && ch <= 0x5a) || (ch >= 0x61 && ch <= 0x7a)) return 1;
   }
   return 0;
+}
+
+function firstStrongDirMemo(el, memo) {
+  const hit = memo.dir.get(el);
+  if (hit !== undefined) return hit;
+  let dir;
+  const kids = el.nodeType === 1 && el.childNodes && hasStandardTextContentGetter(el) ? el.childNodes : null;
+  if (kids === null) {
+    dir = firstStrongDirOfText(el);
+  } else {
+    dir = 0;
+    for (let i = 0; i < kids.length; i++) {
+      const c = kids[i];
+      if (!c) continue;
+      const t = c.nodeType;
+      if (t === 3 || t === 4) {
+        const d = c.data;
+        const cd = d === null || d === undefined ? 0 : scanCharsStrongDir(typeof d === 'string' ? d : String(d));
+        if (cd !== 0) { dir = cd; break; }
+      } else if (t === 1 || t === 11) {
+        let cd = memo.dir.get(c);
+        if (cd === undefined) cd = firstStrongDirMemo(c, memo);
+        if (cd !== 0) { dir = cd; break; }
+      }
+    }
+  }
+  memo.dir.set(el, dir);
+  return dir;
+}
+
+/** First strong direction of `el.textContent`: 0 none / 1 ltr / 2 rtl (query.mjs :dir(auto) rule).
+ *  Optional per-encode `memo` (`{ dir: Map }`) shares direction results across nodes. */
+export function firstStrongDirOf(el, memo = null) {
+  if (memo) return firstStrongDirMemo(el, memo);
+  if (el && el.nodeType === 1 && el.childNodes && hasStandardTextContentGetter(el)) {
+    return firstStrongDirFromChildren(el.childNodes);
+  }
+  return firstStrongDirOfText(el);
 }
 
 /** True for a genuine air-vnode element shape (foreign plain objects fall back to the JS oracle). */
@@ -450,10 +510,6 @@ export function computeQueryFlagsA(el) {
     if (hasPseudo(el, entry[0])) flags |= entry[1];
   }
   return flags >>> 0;
-}
-
-export function createQueryFlagsMemo() {
-  return { disabledFieldset: new Map(), ceState: new Map(), formSubmits: new Map() };
 }
 
 function memoFieldsetDisabled(el, memo) {

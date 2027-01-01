@@ -24,7 +24,6 @@ import {
   readAttr,
   computeQueryFlagsA,
   computeQueryFlagsB,
-  createQueryFlagsMemo,
   firstStrongDirOf,
   isGenuineVElement,
   VQ1_PSEUDO_BITS,
@@ -191,7 +190,12 @@ export function encodeVq1Snapshot(root, options = {}) {
     return info;
   };
 
-  const flagsMemo = createQueryFlagsMemo();
+  const flagsMemo = {
+    disabledFieldset: new Map(),
+    ceState: new Map(),
+    formSubmits: new Map(),
+    dir: new Map(),
+  };
   const ROW_U32 = 18;
   const rowWords = new Uint32Array(nodeCount * ROW_U32);
   const rowBytes = new Uint8Array(nodeCount * 2);
@@ -300,8 +304,11 @@ export function encodeVq1Snapshot(root, options = {}) {
     rowWords[ro + 15] = attrCount;
     rowWords[ro + 16] = computeQueryFlagsA(el);
     rowWords[ro + 17] = computeQueryFlagsB(el, flagsMemo);
-    rowBytes[i * 2] = firstStrongDirOf(el);
+    rowBytes[i * 2] = 0;
     rowBytes[i * 2 + 1] = el._tagLower === 'template' ? 1 : 0;
+  }
+  for (let i = nodeCount - 1; i >= 0; i--) {
+    rowBytes[i * 2] = firstStrongDirOf(nodes[i], flagsMemo);
   }
 
   const nodesOff = VQ1_HEADER_BYTES;
