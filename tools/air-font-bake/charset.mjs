@@ -52,6 +52,69 @@ export function isControlCodePoint(cp) {
   return (cp >= 0x00 && cp <= 0x1f) || (cp >= 0x7f && cp <= 0x9f);
 }
 
+function isHexDigitCode(code) {
+  return (code >= 0x30 && code <= 0x39)
+    || (code >= 0x41 && code <= 0x46)
+    || (code >= 0x61 && code <= 0x66);
+}
+
+function parseHexAt(text, start, length) {
+  if (start < 0 || start + length > text.length) return -1;
+  let value = 0;
+  for (let i = 0; i < length; i += 1) {
+    const code = text.charCodeAt(start + i);
+    if (!isHexDigitCode(code)) return -1;
+    value = value * 16 + parseInt(text[start + i], 16);
+  }
+  return value;
+}
+
+// 按 JS 源码语义扫描 \uXXXX / \u{X..}：跳过已转义的反斜杠（\\ 后不构成转义），
+// 并把相邻的高低位代理对转义合并为单个补充平面 code point；孤立代理项被丢弃。
+function decodeJsEscapesInto(text, fileSet) {
+  let i = 0;
+  while (i < text.length) {
+    if (text.charCodeAt(i) !== 0x5c) {
+      i += 1;
+      continue;
+    }
+    if (text[i + 1] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (text[i + 1] !== 'u') {
+      i += 1;
+      continue;
+    }
+    let cp = -1;
+    let next = i;
+    if (text[i + 2] === '{') {
+      let end = i + 3;
+      while (end < text.length && end < i + 9 && isHexDigitCode(text.charCodeAt(end))) end += 1;
+      if (end > i + 3 && text[end] === '}') {
+        cp = parseInt(text.slice(i + 3, end), 16);
+        next = end + 1;
+      }
+    } else {
+      cp = parseHexAt(text, i + 2, 4);
+      if (cp >= 0) next = i + 6;
+    }
+    if (cp < 0) {
+      i += 1;
+      continue;
+    }
+    if (cp >= 0xd800 && cp <= 0xdbff && text[next] === '\\' && text[next + 1] === 'u') {
+      const lo = parseHexAt(text, next + 2, 4);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+        next += 6;
+      }
+    }
+    if (isValidScalarCodePoint(cp)) fileSet.add(cp);
+    i = next;
+  }
+}
+
 function collectCodePoints(input, out, seen) {
   if (input === undefined || input === null) return;
   if (typeof input === 'number') {
@@ -306,13 +369,7 @@ export function extractCharsetFromSite(siteDir, options = {}) {
       if (cp !== undefined) fileSet.add(cp);
     }
     const ext = path.extname(relPath).toLowerCase();
-    if (ext === '.js' || ext === '.mjs') {
-      for (const match of text.matchAll(/\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})/g)) {
-        const hex = match[1] !== undefined ? match[1] : match[2];
-        const cp = parseInt(hex, 16);
-        if (isValidScalarCodePoint(cp)) fileSet.add(cp);
-      }
-    }
+    if (ext === '.js' || ext === '.mjs') decodeJsEscapesInto(text, fileSet);
     const fileCodePoints = [];
     for (const cp of fileSet) {
       if (!isValidScalarCodePoint(cp)) continue;

@@ -355,3 +355,61 @@ test('extractCharsetFromSite dedupes literal and escaped code points and leaves 
   assert.equal(cssEntry.codePoints.includes(0x6ce2), false);
   assert.equal(result.codePoints.includes(0x6ce2), true);
 });
+
+const BS = String.fromCharCode(92);
+
+test('extractCharsetFromSite does not decode unicode escapes preceded by an escaped backslash (M396)', (t) => {
+  const site = makeTempDir(t, 'air-font-bake-charset-esc-backslash-');
+  writeFile(
+    site,
+    'literal.js',
+    `const a = '${BS}${BS}u6CE2'; const b = '${BS}${BS}u{1F600}';`,
+  );
+  writeFile(site, 'real.js', `const a = '${BS}u6CE2'; const b = '${BS}u{1F600}';`);
+  writeFile(site, 'triple.js', `const a = '${BS}${BS}${BS}u6CE2';`);
+
+  const result = extractCharsetFromSite(site, { includeAsciiPrintable: false });
+  const literal = result.perFile.find((f) => f.path === 'literal.js');
+  assert.equal(literal.codePoints.includes(0x6ce2), false);
+  assert.equal(literal.codePoints.includes(0x1f600), false);
+  assert.equal(literal.codePoints.includes(0x5c), true);
+  assert.equal(literal.codePoints.includes(0x75), true);
+
+  const real = result.perFile.find((f) => f.path === 'real.js');
+  assert.equal(real.codePoints.includes(0x6ce2), true);
+  assert.equal(real.codePoints.includes(0x1f600), true);
+
+  // \\ + \u6CE2：前两个反斜杠成对跳过，第三个反斜杠起才是真正的转义
+  const triple = result.perFile.find((f) => f.path === 'triple.js');
+  assert.equal(triple.codePoints.includes(0x6ce2), true);
+  assert.equal(triple.codePoints.includes(0x5c), true);
+});
+
+test('extractCharsetFromSite combines surrogate pair escapes and skips lone surrogates (M396)', (t) => {
+  const site = makeTempDir(t, 'air-font-bake-charset-esc-surrogate-');
+  writeFile(
+    site,
+    'pair.js',
+    `const e = '${BS}uD83D${BS}uDE00'; const m = '${BS}u6CE2${BS}uD83D${BS}uDE00${BS}u{5B57}';`,
+  );
+  writeFile(site, 'mixed.js', `const x = '${BS}uD83D${BS}u6CE2${BS}u{1F600}${BS}uDE00';`);
+  writeFile(site, 'lone.js', `const h = '${BS}uD83D'; const l = '${BS}uDE00';`);
+
+  const result = extractCharsetFromSite(site, { includeAsciiPrintable: false });
+  const pair = result.perFile.find((f) => f.path === 'pair.js');
+  assert.equal(pair.codePoints.includes(0x1f600), true);
+  assert.equal(pair.codePoints.includes(0x6ce2), true);
+  assert.equal(pair.codePoints.includes(0x5b57), true);
+  for (const cp of pair.codePoints) assert.equal(isValidScalarCodePoint(cp), true);
+
+  // 高位代理后紧跟非低位转义：不合并，但后续转义仍被正常解码
+  const mixed = result.perFile.find((f) => f.path === 'mixed.js');
+  assert.equal(mixed.codePoints.includes(0x6ce2), true);
+  assert.equal(mixed.codePoints.includes(0x1f600), true);
+  assert.equal(mixed.codePoints.some((cp) => cp >= 0xd800 && cp <= 0xdfff), false);
+
+  const lone = result.perFile.find((f) => f.path === 'lone.js');
+  assert.equal(lone.codePoints.some((cp) => cp >= 0xd800 && cp <= 0xdfff), false);
+  assert.equal(lone.codePoints.includes(0x1f600), false);
+  for (const cp of lone.codePoints) assert.equal(isValidScalarCodePoint(cp), true);
+});
