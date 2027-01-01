@@ -218,7 +218,27 @@ test('transform-percent.mjs is a resolver-free leaf, consumers import it, and ex
   assert.equal(leafSource.includes('node:'), false, 'transform-percent.mjs must not reference node:');
   assert.equal(leafSource.includes('resolver.mjs'), false, 'transform-percent.mjs must not reference resolver.mjs');
   assert.doesNotMatch(leafSource, /\bfrom\s+['"][^'"]*resolver[^'"]*['"]/);
-  assert.equal(leafSource.includes('values.mjs'), false, 'transform-percent.mjs must not import or reference values.mjs');
+  const leafSpecifiers = [...leafSource.matchAll(/\bfrom\s+['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]/g)]
+    .map((match) => match[1] || match[2]);
+  const allowedLeafSpecifiers = new Set(['./value-core-adapter.mjs']);
+  assert.ok(leafSpecifiers.length > 0, 'transform-percent.mjs has at least one import specifier');
+  for (const specifier of leafSpecifiers) {
+    assert.equal(
+      allowedLeafSpecifiers.has(specifier),
+      true,
+      `transform-percent.mjs import specifier must be on the positive allowlist (got ${specifier})`,
+    );
+  }
+  assert.deepEqual(
+    [...new Set(leafSpecifiers)].sort(),
+    [...allowedLeafSpecifiers].sort(),
+    'transform-percent.mjs import specifier set equals the positive allowlist',
+  );
+  assert.equal(
+    allowedLeafSpecifiers.has('./evil-external-value-parser.mjs'),
+    false,
+    'allowlist predicate rejects a forged specifier outside the allowlist',
+  );
   const adapterImport = leafSource.match(/import\s*\{([^}]*)\}\s*from\s*'\.\/value-core-adapter\.mjs'/);
   assert.notEqual(adapterImport, null, 'transform-percent.mjs must import from ./value-core-adapter.mjs');
   assert.deepEqual(

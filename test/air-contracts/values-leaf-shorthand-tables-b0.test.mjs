@@ -272,7 +272,28 @@ test('(d) leaf structural invariants on sampled properties and helpers', async (
   assert.ok(parsedKeywords > 0, 'the table exercises at least one accepted text-overflow keyword');
   assert.equal(sideRecords.parseTextOverflow(Symbol('clip')), null, 'symbol input fails closed to null');
 
-  // The leaf must not import the retired legacy JS value parser (pure side-records dependency direction).
+  // The leaf imports only its single style-contract dependency (pure leaf
+  // dependency direction); the predicate rejects any forged specifier.
   const sideSource = await import('node:fs').then((fs) => fs.readFileSync(PATHS.sideRecords, 'utf8'));
-  assert.equal(sideSource.includes('values.mjs'), false, 'side-records.mjs has zero values.mjs references');
+  const sideSpecifiers = [...sideSource.matchAll(/\bfrom\s+['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]/g)]
+    .map((match) => match[1] || match[2]);
+  const allowedSideSpecifiers = new Set(['./style-contract.mjs']);
+  assert.ok(sideSpecifiers.length > 0, 'side-records.mjs has at least one import specifier');
+  for (const specifier of sideSpecifiers) {
+    assert.equal(
+      allowedSideSpecifiers.has(specifier),
+      true,
+      `side-records.mjs import specifier must be on the positive allowlist (got ${specifier})`,
+    );
+  }
+  assert.deepEqual(
+    [...new Set(sideSpecifiers)].sort(),
+    [...allowedSideSpecifiers].sort(),
+    'side-records.mjs import specifier set equals the positive allowlist',
+  );
+  assert.equal(
+    allowedSideSpecifiers.has('./evil-external-value-parser.mjs'),
+    false,
+    'allowlist predicate rejects a forged specifier outside the allowlist',
+  );
 });

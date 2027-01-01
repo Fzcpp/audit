@@ -1,7 +1,8 @@
 /**
  * ANFB (M140): animation/transition shorthand parsing in render-plan-anim-records.mjs
- * is kernel-only — the values.mjs `parseAnimationShorthand` / `parseTransitionShorthand`
- * JS oracle import and its `*ViaCoreOrOracle` fallback branches are gone.
+ * is kernel-only — the retired JS value parser's `parseAnimationShorthand` /
+ * `parseTransitionShorthand` oracle import and its `*ViaCoreOrOracle` fallback
+ * branches are gone.
  *
  * Self-contained (no cargo, never skipped): instantiates the committed unified core
  * `crates/audit-core/dist/audit_core.wasm` and drives the public shorthand-resolving
@@ -15,8 +16,8 @@
  *      throwing a typed `ValueCoreAdapterError` all propagate out of the public entries
  *      (never a silent null / JS oracle fallback); kernel status 11 (OOB) propagates
  *      with `details.operation` naming the shorthand parse;
- *   4. source assertions: the module no longer imports values.mjs at all and
- *      carries no `ViaCoreOrOracle` fallback helper.
+ *   4. source assertions: every import specifier stays inside the exact positive
+ *      allowlist and the module carries no `ViaCoreOrOracle` fallback helper.
  */
 
 import test from 'node:test';
@@ -295,18 +296,45 @@ test('ANFB fail-closed: provider throwing ValueCoreAdapterError propagates by id
 });
 
 // ---------------------------------------------------------------------------
-// 4. Source assertions: no values.mjs shorthand import, no oracle fallback
+// 4. Source assertions: positive import allowlist, no oracle fallback
 // ---------------------------------------------------------------------------
 
-test('ANFB source: render-plan-anim-records.mjs imports nothing from values.mjs and has no ViaCoreOrOracle fallback', () => {
+const ANIMFB_IMPORT_ALLOWLIST = Object.freeze([
+  '../air-contracts/style-contract.mjs',
+  '../air-style/value-core-adapter.mjs',
+  '../air-style/value-tokenize.mjs',
+  './anim-kernel-adapter.mjs',
+  './render-plan-base.mjs',
+  './render-plan-style.mjs',
+  './style-record-v2-normalize.mjs',
+]);
+
+test('ANFB source: render-plan-anim-records.mjs imports only allowlisted leaf modules and has no ViaCoreOrOracle fallback', () => {
   const source = readFileSync(MODULE_PATH, 'utf8').replace(/\r\n?/g, '\n');
   assert.equal(source.includes('\r'), false, 'module source must be LF');
 
-  // M164 cut the module off values.mjs entirely: no import statement may remain.
-  const valuesImport = /import\s*\{([^}]*)\}\s*from\s*['"][^'"]*values\.mjs['"]/.exec(source);
-  assert.equal(valuesImport, null, 'module must not import values.mjs');
-  assert.equal(/from\s*['"][^'"]*values\.mjs['"]/.test(source), false, 'no values.mjs import specifier may remain');
-  assert.equal(source.includes('values.mjs'), false, 'no values.mjs reference may remain');
+  // M164 cut the module off the retired JS value parser entirely: every import
+  // specifier must be on the exact positive allowlist.
+  const specifiers = [...source.matchAll(/\bfrom\s+['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]/g)]
+    .map((match) => match[1] || match[2]);
+  assert.ok(specifiers.length > 0, 'module declares at least one import specifier');
+  for (const specifier of specifiers) {
+    assert.equal(
+      ANIMFB_IMPORT_ALLOWLIST.includes(specifier),
+      true,
+      `module import specifier must be on the positive allowlist (got ${specifier})`,
+    );
+  }
+  assert.deepEqual(
+    [...new Set(specifiers)].sort(),
+    [...ANIMFB_IMPORT_ALLOWLIST].sort(),
+    'module import specifier set equals the positive allowlist',
+  );
+  assert.equal(
+    ANIMFB_IMPORT_ALLOWLIST.includes('./evil-external-value-parser.mjs'),
+    false,
+    'allowlist predicate rejects a forged specifier outside the allowlist',
+  );
   for (const gone of ['parseAnimationShorthand', 'parseTransitionShorthand']) {
     assert.equal(
       new RegExp(`\\b${gone}\\s*\\(`).test(source.replace(/adapter\.parse\w+\(/g, '')),

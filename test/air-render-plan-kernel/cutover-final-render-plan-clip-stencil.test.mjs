@@ -1782,24 +1782,94 @@ test('hygiene: LF-only test source, no direct JS resolver/value-parser imports, 
 
   const imports = [...source.matchAll(/^import[\s\S]*?from\s+'([^']+)'/gm)].map((m) => m[1]);
   assert.ok(imports.length >= 8, 'expected several static imports');
+  const allowedTestImports = new Set([
+    'node:assert/strict',
+    'node:crypto',
+    'node:fs',
+    'node:test',
+    'node:url',
+    '../../src/air-contracts/ust1-codec.mjs',
+    '../../src/air-runtime/render-plan-core.mjs',
+    '../../src/air-style/kernel-resolver.mjs',
+    '../../src/air-style/selector.mjs',
+    '../../src/air-style/value-core-adapter.mjs',
+    '../../tools/air-compiler/precompiled-rules.mjs',
+  ]);
   for (const spec of imports) {
-    const allowed = spec.startsWith('node:')
-      || spec.startsWith('../../src/')
-      || spec === '../../tools/air-compiler/precompiled-rules.mjs';
-    assert.ok(allowed, `disallowed import specifier ${spec}`);
-    assert.equal(/(^|\/)(values|resolver)\.mjs$/.test(spec), false, `test must not import ${spec}`);
+    assert.equal(
+      allowedTestImports.has(spec),
+      true,
+      `test import specifier must be on the positive allowlist (got ${spec})`,
+    );
   }
+  assert.deepEqual(
+    [...new Set(imports)].sort(),
+    [...allowedTestImports].sort(),
+    'test import specifier set equals the positive allowlist',
+  );
+  assert.equal(
+    allowedTestImports.has('./evil-external-value-parser.mjs'),
+    false,
+    'allowlist predicate rejects a forged specifier outside the allowlist',
+  );
 
-  // Production modules on the exercised path do not reference the JS value
-  // parser / JS style resolver sources.
-  for (const rel of [
-    'src/air-runtime/render-plan-core.mjs',
-    'src/air-style/kernel-resolver.mjs',
-  ]) {
+  // Production modules on the exercised path import only allowlisted leaf
+  // modules and never reference the JS style resolver class.
+  const moduleAllowlists = Object.freeze({
+    'src/air-runtime/render-plan-core.mjs': Object.freeze([
+      '../air-composite/group-layer.mjs',
+      '../air-contracts/abi.mjs',
+      '../air-contracts/instance-layout.mjs',
+      '../air-contracts/style-contract.mjs',
+      '../air-contracts/style-record-v2.mjs',
+      '../air-contracts/style-side-tables-core.mjs',
+      '../air-contracts/ust1-codec.mjs',
+      '../air-kernel-core/capability-router.mjs',
+      '../air-kernel-core/core-loader.mjs',
+      '../air-kernel-core/handoff-segments.mjs',
+      '../air-style/style-core-adapter.mjs',
+      '../air-vnode/helpers.mjs',
+      './anim-kernel-adapter.mjs',
+      './render-plan-base.mjs',
+      './render-plan-style.mjs',
+      './render-plan-view.mjs',
+      './style-record-v2-normalize.mjs',
+    ]),
+    'src/air-style/kernel-resolver.mjs': Object.freeze([
+      '../air-contracts/style-record-v2.mjs',
+      '../air-contracts/style-side-tables-core.mjs',
+      '../air-contracts/vnode-contract.mjs',
+      '../air-kernel-bridge/style-kernel-bridge.mjs',
+      './kernel-common.mjs',
+      './kernel-rules.mjs',
+      './kernel-tree-encode.mjs',
+      './selector.mjs',
+      './style-core-adapter.mjs',
+    ]),
+  });
+  for (const [rel, allowlist] of Object.entries(moduleAllowlists)) {
     const text = readFileSync(fileURLToPath(new URL(`../../${rel}`, import.meta.url)), 'utf8');
     assert.equal(text.includes('StyleResolver'), false, `${rel} has no StyleResolver reference`);
-    assert.equal(text.includes("'./values.mjs'"), false, `${rel} has no direct values.mjs import`);
-    assert.equal(text.includes("'./resolver.mjs'"), false, `${rel} has no direct resolver.mjs import`);
+    const specs = [...text.matchAll(/\bfrom\s+['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]/g)]
+      .map((match) => match[1] || match[2]);
+    assert.ok(specs.length > 0, `${rel} has at least one import specifier`);
+    for (const spec of specs) {
+      assert.equal(
+        allowlist.includes(spec),
+        true,
+        `${rel} import specifier must be on its positive allowlist (got ${spec})`,
+      );
+    }
+    assert.deepEqual(
+      [...new Set(specs)].sort(),
+      [...allowlist].sort(),
+      `${rel} import specifier set equals its positive allowlist`,
+    );
+    assert.equal(
+      allowlist.includes('./evil-external-value-parser.mjs'),
+      false,
+      `${rel} allowlist predicate rejects a forged specifier outside the allowlist`,
+    );
   }
 
   // Determinism: two fresh core instances build byte-identical clip tables and

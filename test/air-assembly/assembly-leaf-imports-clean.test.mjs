@@ -2,11 +2,11 @@
 // leaf and the StyleRecord v2 interner leaf directly instead of routing through
 // the air-style resolver / style-record-v2-emit re-export facades.
 //
-// 1. Source assertions: no import/export from ../air-style/resolver.mjs,
-//    values.mjs or style-record-v2-emit.mjs; matchesMedia comes from
-//    ../air-style/media-query.mjs and getStyleRecordV2Interner from
-//    ../air-contracts/style-side-tables-core.mjs; kernel-resolver.mjs stays.
-//    The named export surface is unchanged.
+// 1. Source assertions: assembly.mjs import specifiers stay inside the exact
+//    positive leaf allowlist (no retired resolver / style-record-v2-emit
+//    facades); matchesMedia comes from ../air-style/media-query.mjs and
+//    getStyleRecordV2Interner from ../air-contracts/style-side-tables-core.mjs;
+//    kernel-resolver.mjs stays. The named export surface is unchanged.
 // 2. Leaf behavior on real code: matchesMedia evaluates media queries against
 //    viewports; getStyleRecordV2Interner returns the live string->id interner
 //    attached to a side-tables container.
@@ -63,6 +63,41 @@ const EXPECTED_EXPORT_KEYS = [
   'default',
   'normalizePrecompiledRulesOption',
 ];
+
+const ASSEMBLY_IMPORT_ALLOWLIST = Object.freeze([
+  '../air-composite/composite-pipeline.mjs',
+  '../air-contracts/platform-contract.mjs',
+  '../air-contracts/style-record-v2.mjs',
+  '../air-contracts/style-side-tables-core.mjs',
+  '../air-layout/engine.mjs',
+  '../air-layout/rust-layout.mjs',
+  '../air-render/renderer.mjs',
+  '../air-runtime/render-plan-anim-records.mjs',
+  '../air-runtime/render-plan-pack.mjs',
+  '../air-runtime/runtime.mjs',
+  '../air-style/kernel-common.mjs',
+  '../air-style/kernel-resolver.mjs',
+  '../air-style/media-query.mjs',
+  '../air-style/value-core-adapter.mjs',
+  '../air-vnode/html-builder.mjs',
+  '../air-vnode/inline-core-adapter.mjs',
+  '../air-vnode/query-core-adapter.mjs',
+  './background-geometry.mjs',
+  './background-layers-adapter.mjs',
+  './clip-path.mjs',
+  './errors.mjs',
+  './font-engine.mjs',
+  './image-resources.mjs',
+  './layout-options.mjs',
+  './platform-view.mjs',
+  './pseudo-elements.mjs',
+  './svg-resources.mjs',
+  './texture-pipeline.mjs',
+]);
+
+function isAllowedAssemblyImport(specifier) {
+  return ASSEMBLY_IMPORT_ALLOWLIST.includes(specifier);
+}
 
 const INITIAL_INLINE_PROVIDER = getInlineCoreAdapterProvider();
 const INITIAL_VALUE_PROVIDER = getValueCoreAdapterProvider();
@@ -140,23 +175,27 @@ function makeAssemblyOptions(extra = {}) {
 // 1. Source assertions: leaf imports only, no retired facade imports
 // ---------------------------------------------------------------------------
 
-test('ASMLEAF assembly.mjs imports matchesMedia and getStyleRecordV2Interner from leaf modules', () => {
+test('ASMLEAF assembly.mjs imports only allowlisted leaf modules (matchesMedia and getStyleRecordV2Interner included)', () => {
   const source = fs.readFileSync(ASSEMBLY_SOURCE_URL, 'utf8');
   const specifiers = [...source.matchAll(/(?:from\s+|import\s*)['"]([^'"]+)['"]/g)].map((match) => match[1]);
 
   for (const specifier of specifiers) {
     assert.equal(
-      /(?:^|\/)resolver\.mjs$/.test(specifier) && !/kernel-resolver\.mjs$/.test(specifier),
-      false,
-      `assembly.mjs must not import resolver.mjs (got ${specifier})`,
-    );
-    assert.equal(/(?:^|\/)values\.mjs$/.test(specifier), false, `assembly.mjs must not import values.mjs (got ${specifier})`);
-    assert.equal(
-      /(?:^|\/)style-record-v2-emit\.mjs$/.test(specifier),
-      false,
-      `assembly.mjs must not import style-record-v2-emit.mjs (got ${specifier})`,
+      isAllowedAssemblyImport(specifier),
+      true,
+      `assembly.mjs import specifier must be on the positive allowlist (got ${specifier})`,
     );
   }
+  assert.deepEqual(
+    [...new Set(specifiers)].sort(),
+    [...ASSEMBLY_IMPORT_ALLOWLIST].sort(),
+    'assembly.mjs import specifier set equals the positive allowlist',
+  );
+  assert.equal(
+    isAllowedAssemblyImport('./evil-external-value-parser.mjs'),
+    false,
+    'allowlist predicate rejects a forged specifier outside the allowlist',
+  );
 
   assert.ok(specifiers.includes('../air-style/media-query.mjs'), 'matchesMedia leaf module is imported');
   assert.ok(
@@ -177,7 +216,6 @@ test('ASMLEAF assembly.mjs imports matchesMedia and getStyleRecordV2Interner fro
 
   const withoutKernelResolver = source.replace(/kernel-resolver\.mjs/g, '');
   assert.equal(withoutKernelResolver.includes('resolver.mjs'), false, 'no stale resolver.mjs comment mentions remain');
-  assert.equal(source.includes('values.mjs'), false, 'no stale values.mjs comment mentions remain');
   assert.equal(source.includes('style-record-v2-emit'), false, 'no stale style-record-v2-emit comment mentions remain');
   assert.equal(source.includes('\r'), false, 'assembly.mjs stays LF-only');
   assert.equal(/\bfrom\s+['"]node:/.test(source), false, 'assembly.mjs has no node: imports');

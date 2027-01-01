@@ -1,6 +1,6 @@
 /**
  * M164 (VALCUT VC5): render-plan-anim-records.mjs, render-plan-style.mjs and
- * style-record-v2-normalize.mjs are cut off `src/air-style/values.mjs` and
+ * style-record-v2-normalize.mjs are cut off the retired JS value parser and
  * route every remaining value operation (resolveLength, expandShorthand,
  * evaluateTimingFunction, sampleAnimationProgress, resolveClipPath,
  * serializeAnimationShorthand, serializeTransitionShorthand) through the bound
@@ -11,7 +11,7 @@
  * saving/restoring the previous provider so global state never leaks. Expected
  * values are derived independently from the CSS spec (cubic-bezier math, TRBL
  * shorthand rules, length unit math, shorthand serialization elision rules),
- * never from values.mjs.
+ * never from the retired JS parser.
  */
 
 import test from 'node:test';
@@ -210,11 +210,64 @@ function assertTypedAdapterError(fn, code, label) {
   return caught;
 }
 
-test('VC5 source: zero values.mjs references in the three cut modules, LF only, zero node: imports', () => {
+const VC5_IMPORT_ALLOWLISTS = Object.freeze({
+  '../../src/air-runtime/render-plan-anim-records.mjs': Object.freeze([
+    '../air-contracts/style-contract.mjs',
+    '../air-style/value-core-adapter.mjs',
+    '../air-style/value-tokenize.mjs',
+    './anim-kernel-adapter.mjs',
+    './render-plan-base.mjs',
+    './render-plan-style.mjs',
+    './style-record-v2-normalize.mjs',
+  ]),
+  '../../src/air-runtime/render-plan-style.mjs': Object.freeze([
+    '../air-composite/filters.mjs',
+    '../air-composite/group-layer.mjs',
+    '../air-contracts/scene-validate.mjs',
+    '../air-contracts/style-contract.mjs',
+    '../air-contracts/style-record-v2.mjs',
+    '../air-contracts/style-side-tables-core.mjs',
+    '../air-style/value-core-adapter.mjs',
+    '../air-style/value-tokenize.mjs',
+    './render-plan-base.mjs',
+    './render-plan-view.mjs',
+    './style-record-v2-normalize.mjs',
+  ]),
+  '../../src/air-runtime/style-record-v2-normalize.mjs': Object.freeze([
+    '../air-contracts/style-contract.mjs',
+    '../air-contracts/style-record-v2.mjs',
+    '../air-contracts/style-side-tables-core.mjs',
+    '../air-font-stack/index.mjs',
+    '../air-style/value-core-adapter.mjs',
+  ]),
+});
+
+test('VC5 source: positive import allowlists in the three cut modules, LF only, zero node: imports', () => {
   for (const rel of SCOPE_SRC_FILES) {
+    const allowlist = VC5_IMPORT_ALLOWLISTS[rel];
+    assert.ok(Array.isArray(allowlist), `${rel}: positive allowlist is declared`);
     const source = readFileSync(new URL(rel, import.meta.url), 'utf8');
     assert.equal(source.includes('\r'), false, `${rel}: LF only`);
-    assert.equal(source.includes('values.mjs'), false, `${rel}: must not reference values.mjs`);
+    const specifiers = [...source.matchAll(/\bfrom\s+['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]/g)]
+      .map((match) => match[1] || match[2]);
+    assert.ok(specifiers.length > 0, `${rel}: has at least one import specifier`);
+    for (const specifier of specifiers) {
+      assert.equal(
+        allowlist.includes(specifier),
+        true,
+        `${rel}: import specifier must be on the positive allowlist (got ${specifier})`,
+      );
+    }
+    assert.deepEqual(
+      [...new Set(specifiers)].sort(),
+      [...allowlist].sort(),
+      `${rel}: import specifier set equals the positive allowlist`,
+    );
+    assert.equal(
+      allowlist.includes('./evil-external-value-parser.mjs'),
+      false,
+      `${rel}: allowlist predicate rejects a forged specifier outside the allowlist`,
+    );
     assert.doesNotMatch(source, /\bfrom\s*['"]node:/, `${rel}: must not import node:*`);
     assert.doesNotMatch(source, /import\s*\(\s*['"]node:/, `${rel}: must not dynamic import node:*`);
   }

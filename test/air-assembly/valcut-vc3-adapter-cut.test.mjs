@@ -1,8 +1,8 @@
 // M162 VC3: `background-geometry.mjs` and `layout-options.mjs` are cut off
-// `air-style/values.mjs` (ADR-030/033). Coverage:
-//   1. Source hygiene: zero `values.mjs` references (imports, comments) and
-//      zero `node:` imports in both scope modules; LF line endings; the named
-//      export surface is unchanged.
+// the retired JS value parser (ADR-030/033). Coverage:
+//   1. Source hygiene: every import specifier stays inside the exact positive
+//      leaf allowlist per module; zero `node:` imports; LF line endings; the
+//      named export surface is unchanged.
 //   2. Bound real dist kernel: background-geometry entry parsers,
 //      geometry/tile helpers, conic params (incl. var() stop tokens through
 //      Map / plain object / lookup function carriers) produce the CSS-derived
@@ -131,13 +131,60 @@ function assertUnbound(run, expectedOperation, label) {
 // 1. Source hygiene
 // ---------------------------------------------------------------------------
 
-test('M162 source hygiene: zero values.mjs references, zero node: imports, LF endings', () => {
-  for (const rel of [
-    '../../src/air-assembly/background-geometry.mjs',
-    '../../src/air-assembly/layout-options.mjs',
-  ]) {
+const VC3_IMPORT_ALLOWLISTS = Object.freeze({
+  '../../src/air-assembly/background-geometry.mjs': Object.freeze([
+    '../air-contracts/style-side-tables-core.mjs',
+    '../air-style/value-core-adapter.mjs',
+    '../air-style/value-tokenize.mjs',
+  ]),
+  '../../src/air-assembly/layout-options.mjs': Object.freeze([
+    '../air-contracts/side-records.mjs',
+    '../air-contracts/style-contract.mjs',
+    '../air-contracts/style-record-v2.mjs',
+    '../air-contracts/style-side-tables-core.mjs',
+    '../air-style/kernel-common.mjs',
+    '../air-style/media-query.mjs',
+    '../air-style/selector.mjs',
+    '../air-style/table-style.mjs',
+    '../air-style/value-core-adapter.mjs',
+    './css-text.mjs',
+    './errors.mjs',
+    './pseudo-elements.mjs',
+  ]),
+});
+
+const MODULE_IMPORT_SPECIFIER_RE = /\bfrom\s+['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]/g;
+
+function extractImportSpecifiers(source) {
+  return [...source.matchAll(MODULE_IMPORT_SPECIFIER_RE)].map((match) => match[1] || match[2]);
+}
+
+function isAllowlistedSpecifier(specifier, allowlist) {
+  return allowlist.includes(specifier);
+}
+
+test('M162 source hygiene: positive import allowlists, zero node: imports, LF endings', () => {
+  for (const [rel, allowlist] of Object.entries(VC3_IMPORT_ALLOWLISTS)) {
     const source = readFileSync(new URL(rel, import.meta.url), 'utf8');
-    assert.equal(source.split('values.mjs').length - 1, 0, `${rel} must not reference values.mjs`);
+    const specifiers = extractImportSpecifiers(source);
+    assert.ok(specifiers.length > 0, `${rel} has at least one import specifier`);
+    for (const specifier of specifiers) {
+      assert.equal(
+        isAllowlistedSpecifier(specifier, allowlist),
+        true,
+        `${rel} import specifier must be on its positive allowlist (got ${specifier})`,
+      );
+    }
+    assert.deepEqual(
+      [...new Set(specifiers)].sort(),
+      [...allowlist].sort(),
+      `${rel} import specifier set equals its positive allowlist`,
+    );
+    assert.equal(
+      isAllowlistedSpecifier('./evil-external-value-parser.mjs', allowlist),
+      false,
+      `${rel} allowlist predicate rejects a forged specifier outside the allowlist`,
+    );
     assert.doesNotMatch(source, /from\s*['"]node:/, `${rel} must not import node: modules`);
     assert.doesNotMatch(source, /import\s*\(\s*['"]node:/, `${rel} must not dynamically import node: modules`);
     assert.doesNotMatch(source, /import\s+['"]node:/, `${rel} must not bare-import node: modules`);
