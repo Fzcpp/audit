@@ -1143,16 +1143,35 @@ export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
     if (!Array.isArray(list)) return list;
     const out = new Array(list.length);
     let n = 0;
-    for (let k = 0; k < list.length; k += 1) {
-      const entry = list[k];
-      if (!entry || typeof entry !== 'object') continue;
-      const idx = entry[key];
-      if (!Number.isInteger(idx)) continue;
-      const mapped = remapLocal(idx);
-      if (mapped < 0) continue;
-      const copy = { ...entry };
-      copy[key] = mapped;
-      out[n++] = copy;
+    if (ordinalLut !== null) {
+      const lut = ordinalLut;
+      const base = ordinalBase;
+      const span = ordinalSpan;
+      for (let k = 0; k < list.length; k += 1) {
+        const entry = list[k];
+        if (!entry || typeof entry !== 'object') continue;
+        const idx = entry[key];
+        if (!Number.isInteger(idx)) continue;
+        const off = idx - base;
+        if (off < 0 || off >= span) continue;
+        const mapped = lut[off];
+        if (mapped < 0) continue;
+        const copy = { ...entry };
+        copy[key] = mapped;
+        out[n++] = copy;
+      }
+    } else {
+      for (let k = 0; k < list.length; k += 1) {
+        const entry = list[k];
+        if (!entry || typeof entry !== 'object') continue;
+        const idx = entry[key];
+        if (!Number.isInteger(idx)) continue;
+        const mapped = localOrdinal.get(idx);
+        if (mapped === undefined) continue;
+        const copy = { ...entry };
+        copy[key] = mapped;
+        out[n++] = copy;
+      }
     }
     out.length = n;
     return out;
