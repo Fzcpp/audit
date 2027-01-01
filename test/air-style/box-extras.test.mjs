@@ -568,8 +568,8 @@ test('font-variant-numeric side field inherits and honors inherit initial unset'
 });
 
 test(
-  'animation and transition keep verbatim declarations with cascade priority (kernel gap: structured entries only)',
-  { todo: 'style kernel exposes structured getAnimationStyle entries (name/duration/timing/property), not the verbatim authored animation/transition shorthand strings that legacy getBoxExtras carried' },
+  'animation and transition keep verbatim declarations with cascade priority (kernel gap: getComputedBox omits animation/transition slots)',
+  { todo: 'genuine kernel gap: reconstructComputedBox in src/air-style/kernel-resolver.mjs has no animation/transition slot and omits both fields; the style kernel only exposes structured getAnimationStyle entries (name/duration/timing/property), never the verbatim authored animation/transition shorthand strings that legacy getBoxExtras carried' },
   () => {
     const harness = createKernelTestHarness([
       { selector: '.p', declarations: { animation: 'float 2s ease-in-out infinite, pulse 1s linear', transition: 'transform .2s ease, opacity 1s' } },
