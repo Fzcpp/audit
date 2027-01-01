@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { matchesMedia } from '../../src/air-style/media-query.mjs';
 import { parseCssTextToRules } from '../../src/air-assembly/css-text.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
-import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
+import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
+import { createSvgCoreAdapter } from '../../src/air-svg/svg-core-adapter.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {
   createInlineCoreAdapter,
@@ -18,13 +19,15 @@ import {
 const here = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(here, '../..');
 
-// The serialize.mjs candidate walk reads the VNode style proxy, which is
-// kernel-only, so the serializer fixture needs an inline core provider.
+// The VNode style proxy is kernel-only, so the serializer fixture needs an
+// inline core provider; the production serializer path additionally binds the
+// unified core SVG adapter (air_svg_* ABI 5).
 const coreInstance = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)))),
   {},
 );
 const coreBinding = { exports: coreInstance.exports, memory: coreInstance.exports.memory };
+const svgCoreAdapter = createSvgCoreAdapter(coreBinding);
 const initialInlineProvider = getInlineCoreAdapterProvider();
 before(() => {
   setInlineCoreAdapterProvider(createInlineCoreAdapter(coreBinding));
@@ -256,11 +259,19 @@ test('media-query.mjs is a resolver-free leaf', () => {
 
   for (const rel of [
     'src/air-style/media-query.mjs',
-    'src/air-svg/serialize.mjs',
+    'src/air-svg/svg-serialize.mjs',
+    'src/air-svg/svg-core-adapter.mjs',
+    'src/air-svg/svg1-packer.mjs',
+    'src/air-svg/svg-query.mjs',
   ]) {
     const text = readFileSync(join(rootDir, rel), 'utf8');
     assert.equal(text.includes('\r'), false, `${rel} must use LF line endings`);
     assert.doesNotMatch(text, /from\s+['"]node:/, `${rel} must not import node: builtins`);
+    assert.doesNotMatch(
+      text,
+      /(?:from\s+|import\s*\(\s*)['"][^'"]*serialize\.mjs['"]/,
+      `${rel} must not import the retired JS serializer`,
+    );
   }
 });
 
@@ -271,10 +282,11 @@ function buildSvgFixture() {
   return host.firstChild;
 }
 
-// Minimal resolver-shaped style source for the serialize.mjs candidate walk:
-// `_rules` carries a parsed selector AST + media query and `_cache` carries the
-// node's effective declaration map. The media query is evaluated against the
-// serializer's DEFAULT_RESOLVER_VIEWPORT ({ width: 0, height: 0 }).
+// Minimal resolver-shaped style source for the production serializer's
+// candidate walk: `_rules` carries a parsed selector AST + media query and
+// `_cache` carries the node's effective declaration map. The media query is
+// evaluated against the serializer's DEFAULT_RESOLVER_VIEWPORT ({ width: 0,
+// height: 0 }).
 function mediaStyleSource(media) {
   const ast = parseSelectorList('.m');
   const rules = [{
@@ -299,41 +311,50 @@ function mediaStyleSource(media) {
   };
 }
 
-test('serialize.mjs has no resolver.mjs import and honors media matching via serializeSvgNode', () => {
-  const serSource = readFileSync(join(rootDir, 'src/air-svg/serialize.mjs'), 'utf8');
-  assert.doesNotMatch(serSource, /\bfrom\s+['"][^'"]*resolver\.mjs['"]/, 'serialize.mjs must not import resolver.mjs');
-  assert.match(serSource, /import\s*\{\s*matchesMedia\s*\}\s*from\s*'\.\.\/air-style\/media-query\.mjs'/, 'serialize.mjs imports matchesMedia from the leaf');
+function serializeFixture(resolveStyle) {
+  return serializeSvgNode(buildSvgFixture(), { svgCore: svgCoreAdapter, resolveStyle });
+}
 
-  // serializeSvgNode's resolveStyle candidate walk evaluates rule.media against
-  // DEFAULT_RESOLVER_VIEWPORT ({ width: 0, height: 0 }). A rule gated on a media
-  // query that matches {0, 0} applies `display: none` and omits the path;
-  // a non-matching media query skips the rule and preserves the authored path.
+test('svg-serialize.mjs has no resolver.mjs import and honors media matching via serializeSvgNode', () => {
+  const serSource = readFileSync(join(rootDir, 'src/air-svg/svg-serialize.mjs'), 'utf8');
+  const querySource = readFileSync(join(rootDir, 'src/air-svg/svg-query.mjs'), 'utf8');
+  assert.doesNotMatch(serSource, /\bfrom\s+['"][^'"]*resolver\.mjs['"]/, 'svg-serialize.mjs must not import resolver.mjs');
+  assert.doesNotMatch(querySource, /\bfrom\s+['"][^'"]*resolver\.mjs['"]/, 'svg-query.mjs must not import resolver.mjs');
+  assert.match(
+    querySource,
+    /import\s*\{\s*matchesMedia\s*\}\s*from\s*'\.\.\/air-style\/media-query\.mjs'/,
+    'svg-query.mjs imports matchesMedia from the leaf',
+  );
+
+  // The production serializer's resolveStyle candidate walk evaluates rule.media
+  // against DEFAULT_RESOLVER_VIEWPORT ({ width: 0, height: 0 }). A rule gated on
+  // a media query that matches {0, 0} applies `display: none` to the path; a
+  // non-matching media query skips the rule and preserves the authored path
+  // without any display attribute.
   const matchingRule = mediaStyleSource('(max-width: 100px)');
   const nonMatchingRule = mediaStyleSource('(min-width: 100px)');
 
-  const omitted = serializeSvgNode(buildSvgFixture(), { resolveStyle: matchingRule });
-  assert.doesNotMatch(omitted, /<path/, 'media-matching rule omits the path element');
+  const matched = serializeFixture(matchingRule);
+  assert.match(matched, /<path[^>]*display="none"/, 'media-matching rule applies display:none to the path');
 
-  const kept = serializeSvgNode(buildSvgFixture(), { resolveStyle: nonMatchingRule });
+  const kept = serializeFixture(nonMatchingRule);
   assert.match(kept, /<path[^>]*fill="red"/, 'non-matching media rule leaves the authored path intact');
   assert.match(kept, /opacity="0\.8"/, 'non-matching media rule leaves opacity intact');
+  assert.doesNotMatch(kept, /display=/, 'non-matching media rule applies no display declaration');
 
   const pointerMatching = mediaStyleSource('(pointer: fine)');
   const pointerNonMatching = mediaStyleSource('(pointer: coarse)');
-  assert.doesNotMatch(serializeSvgNode(buildSvgFixture(), { resolveStyle: pointerMatching }), /<path/);
-  assert.match(serializeSvgNode(buildSvgFixture(), { resolveStyle: pointerNonMatching }), /<path/);
+  assert.match(serializeFixture(pointerMatching), /<path[^>]*display="none"/);
+  assert.doesNotMatch(serializeFixture(pointerNonMatching), /display=/);
 
   // Real @media stylesheet blocks parsed from CSS text into rule records.
   const cssMatch = parseCssTextToRules('@media (max-width: 100px) { .m { display: none; } }').rules;
   const cssMiss = parseCssTextToRules('@media (min-width: 100px) { .m { display: none; } }').rules;
   assert.equal(cssMatch.length, 1);
   assert.equal(cssMatch[0].media, '(max-width: 100px)');
-  const cssMatchOut = serializeSvgNode(buildSvgFixture(), {
-    resolveStyle: mediaStyleSource(cssMatch[0].media),
-  });
-  const cssMissOut = serializeSvgNode(buildSvgFixture(), {
-    resolveStyle: mediaStyleSource(cssMiss[0].media),
-  });
-  assert.doesNotMatch(cssMatchOut, /<path/, 'matching @media block applies display:none and omits the path');
+  const cssMatchOut = serializeFixture(mediaStyleSource(cssMatch[0].media));
+  const cssMissOut = serializeFixture(mediaStyleSource(cssMiss[0].media));
+  assert.match(cssMatchOut, /<path[^>]*display="none"/, 'matching @media block applies display:none to the path');
   assert.match(cssMissOut, /<path[^>]*fill="red"/, 'non-matching @media block leaves the path visible');
+  assert.doesNotMatch(cssMissOut, /display=/, 'non-matching @media block applies no display declaration');
 });
