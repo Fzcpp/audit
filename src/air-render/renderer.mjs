@@ -19,7 +19,8 @@
  *   clearColor（COLOR_CLEAR_VALUE 的 RGBA，beginFrame 清屏覆盖前快照、还原时以 gl.clearColor 写回）/
  *   caps（isEnabled 开关）/scissor 矩形/depthFunc+cullFace+depthMask+frontFace/framebuffer 绑定（FRAMEBUFFER 及
  *   READ/DRAW_FRAMEBUFFER_BINDING，绑定目标顺序为整体优先、缺失时回退到 READ/DRAW 双目标）；
- *   快照覆盖的全部字段均为外部（如 Three.js）可在帧间修改的可变管线状态，逐帧实时查询、绝不跨帧缓存，
+ *   快照覆盖的全部字段均为外部（如 Three.js）可在帧间修改的可变管线状态：部分受管或未完全受管的上下
+ *   文逐帧实时查询，完全受管上下文（gl-state-tracker 包装未被打断）通过随 setter 同步的 tracker 镜像读取，
  *   且每次快照返回独立对象/数组，保留多份快照无别名污染。不可变 MAX_* 能力常量经 _staticContextCaps()
  *   按 gl WeakMap 缓存一次（上下文丢失或 _invalidateContextStateCache() 后自动失效重查）；
  *   scissor 采用 GL 左下原点（top-left CSS y 转换为 pixelHeight-(y+h)*dpr）。
@@ -126,7 +127,7 @@ import {
 import { createStencilClipStack, STENCIL_CLIP_ERROR_CODES } from './stencil-clip.mjs';
 import { STENCIL_CLIP_PRE_NORMALIZED, normalizeClipShape } from './stencil-clip.mjs';
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
-import { readTrackedViewport, readTrackedCapEnabled, readTrackedCurrentProgram, readTrackedActiveTexture, readTrackedTextureBinding, readTrackedBlend, readTrackedVao, readTrackedScissorBox } from '../air-composite/gl-state-tracker.mjs';
+import { readTrackedViewport, readTrackedCapEnabled, readTrackedCurrentProgram, readTrackedActiveTexture, readTrackedTextureBinding, readTrackedBlend, readTrackedVao, readTrackedScissorBox, isFullyTrackedContext, readCachedTrackedParameter } from '../air-composite/gl-state-tracker.mjs';
 
 export const WEBGL2_REQUIRED_METHODS = Object.freeze([
   'createVertexArray',
@@ -419,6 +420,15 @@ function safeGetParameter(gl, pname) {
 function optionalContextParam(gl, name) {
   if (gl[name] === undefined) return undefined;
   return safeGetParameter(gl, gl[name]);
+}
+
+function cachedOptionalContextParam(gl, fullyTracked, name) {
+  if (gl[name] === undefined) return undefined;
+  if (fullyTracked) {
+    const cached = readCachedTrackedParameter(gl, gl[name]);
+    if (cached && cached.hit) return cached.value;
+  }
+  return optionalContextParam(gl, name);
 }
 
 const QUAD_VERTICES = new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]);
@@ -1816,6 +1826,7 @@ export class WebGL2InstancedRenderer {
     const gl = this.gl;
     if (typeof gl.getParameter !== 'function') return null;
     try {
+      const fullyTracked = isFullyTrackedContext(gl) === true;
       const activeTexture = readTrackedActiveTexture(gl);
       const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0;
       const hasActiveTexture = typeof gl.activeTexture === 'function';
@@ -1838,13 +1849,15 @@ export class WebGL2InstancedRenderer {
       } : EMPTY_CONTEXT_CAPS;
       // M738: the trackers already return fresh quad copies (slice()).
       const viewport = readTrackedViewport(gl);
-      const colorMask = copyQuadParam(gl.getParameter(GL.COLOR_WRITEMASK));
-      // M1339: the external clear color is mutable shared state too.
-      // beginFrame({clear}) overwrites it and a foreign Three renderer (and
-      // air-composite) cache and rely on their own value surviving AIR.
-      // Kept on the raw query: hosts/tests can replace the clear color
-      // outside the tracked mutator, and the tracker cannot observe that.
-      const clearColor = copyQuadParam(optionalContextParam(gl, 'COLOR_CLEAR_VALUE'));
+      const cachedColorMask = fullyTracked ? readCachedTrackedParameter(gl, GL.COLOR_WRITEMASK) : null;
+      const colorMask = cachedColorMask && cachedColorMask.hit
+        ? copyQuadParam(cachedColorMask.value)
+        : copyQuadParam(gl.getParameter(GL.COLOR_WRITEMASK));
+      // M1339: the external clear color is mutable shared state too. When the
+      // context is fully tracked, clearColor writes (renderer, Three, host)
+      // pass through the tracker's clearColor wrapper, so the mirror is live;
+      // otherwise keep the raw query.
+      const clearColor = copyQuadParam(cachedOptionalContextParam(gl, fullyTracked, 'COLOR_CLEAR_VALUE'));
       const scissorBox = readTrackedScissorBox(gl);
       const trackedBlend = readTrackedBlend(gl);
       return {
@@ -1869,14 +1882,14 @@ export class WebGL2InstancedRenderer {
         blendDstAlpha: trackedBlend[3] !== undefined ? trackedBlend[3] : safeGetParameter(gl, GL.BLEND_DST_ALPHA),
         blendEquation: trackedBlend[4] !== undefined ? trackedBlend[4] : safeGetParameter(gl, GL.BLEND_EQUATION_RGB),
         blendEquationAlpha: trackedBlend[5] !== undefined ? trackedBlend[5] : safeGetParameter(gl, GL.BLEND_EQUATION_ALPHA),
-        blendColor: copyQuadParam(optionalContextParam(gl, 'BLEND_COLOR')),
-        depthMask: optionalContextParam(gl, 'DEPTH_WRITEMASK'),
-        depthFunc: optionalContextParam(gl, 'DEPTH_FUNC'),
-        cullFaceMode: optionalContextParam(gl, 'CULL_FACE_MODE'),
-        frontFace: optionalContextParam(gl, 'FRONT_FACE'),
-        framebuffer: optionalContextParam(gl, 'FRAMEBUFFER_BINDING'),
-        readFramebuffer: optionalContextParam(gl, 'READ_FRAMEBUFFER_BINDING'),
-        drawFramebuffer: optionalContextParam(gl, 'DRAW_FRAMEBUFFER_BINDING'),
+        blendColor: copyQuadParam(cachedOptionalContextParam(gl, fullyTracked, 'BLEND_COLOR')),
+        depthMask: cachedOptionalContextParam(gl, fullyTracked, 'DEPTH_WRITEMASK'),
+        depthFunc: cachedOptionalContextParam(gl, fullyTracked, 'DEPTH_FUNC'),
+        cullFaceMode: cachedOptionalContextParam(gl, fullyTracked, 'CULL_FACE_MODE'),
+        frontFace: cachedOptionalContextParam(gl, fullyTracked, 'FRONT_FACE'),
+        framebuffer: cachedOptionalContextParam(gl, fullyTracked, 'FRAMEBUFFER_BINDING'),
+        readFramebuffer: cachedOptionalContextParam(gl, fullyTracked, 'READ_FRAMEBUFFER_BINDING'),
+        drawFramebuffer: cachedOptionalContextParam(gl, fullyTracked, 'DRAW_FRAMEBUFFER_BINDING'),
         caps,
       };
     } catch (err) {

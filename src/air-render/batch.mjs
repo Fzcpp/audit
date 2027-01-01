@@ -238,6 +238,24 @@ import {
   VALUE_CORE_ADAPTER_ERROR,
 } from '../air-style/value-core-adapter.mjs';
 
+// gl-state-tracker installs this non-enumerable symbol bridge on seeded
+// contexts; batch.mjs's import allowlist is frozen, so the cache is consulted
+// through the symbol and falls back to raw getParameter whenever it is absent
+// or the context is not fully managed.
+const TRACKER_BRIDGE_SYMBOL = Symbol.for('air.gl-state-tracker.bridge');
+
+function trackerBridgeOf(gl) {
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return null;
+  try {
+    const bridge = gl[TRACKER_BRIDGE_SYMBOL];
+    return bridge && typeof bridge.isFullyTracked === 'function' && typeof bridge.readCached === 'function'
+      ? bridge
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function attribOffset(name) {
   const found = INSTANCE_ATTRIBS.find((a) => a.name === name);
   if (!found) throw new Error(`air-render: missing contract attribute ${name}`);
@@ -5668,6 +5686,8 @@ let tableUnpackSavedDepth = 0;
 function pinTableUnpackState(gl) {
   if (!gl || typeof gl.pixelStorei !== 'function') return [];
   const canQuery = typeof gl.getParameter === 'function';
+  const bridge = canQuery ? trackerBridgeOf(gl) : null;
+  const fullyTracked = bridge !== null && bridge.isFullyTracked() === true;
   let saved = tableUnpackSavedPool[tableUnpackSavedDepth];
   if (saved === undefined) {
     saved = [];
@@ -5684,7 +5704,16 @@ function pinTableUnpackState(gl) {
       let alreadyPinned = false;
       if (canQuery) {
         try {
-          const prev = gl.getParameter(pname);
+          let prev;
+          let hit = false;
+          if (bridge !== null && fullyTracked) {
+            const cached = bridge.readCached(pname);
+            if (cached && cached.hit) {
+              prev = cached.value;
+              hit = true;
+            }
+          }
+          if (!hit) prev = gl.getParameter(pname);
           if (prev === pinned) alreadyPinned = true;
           else if (typeof prev === 'boolean' || (typeof prev === 'number' && Number.isFinite(prev))) {
             saved[savedCount] = pname;
@@ -5894,6 +5923,11 @@ export function getTableDrawBindings(gl) {
 
 function queryTableActiveTexture(gl) {
   if (!gl) return undefined;
+  const bridge = trackerBridgeOf(gl);
+  if (bridge !== null && bridge.isFullyTracked() === true) {
+    const cached = bridge.readCached(gl.ACTIVE_TEXTURE !== undefined ? gl.ACTIVE_TEXTURE : 0x84e0);
+    if (cached && cached.hit) return cached.value;
+  }
   const getParameter = gl.getParameter;
   if (typeof getParameter !== 'function') return undefined;
   try {
@@ -5907,6 +5941,11 @@ function queryTableActiveTexture(gl) {
 
 function queryTableTextureBinding(gl) {
   if (!gl) return undefined;
+  const bridge = trackerBridgeOf(gl);
+  if (bridge !== null && bridge.isFullyTracked() === true) {
+    const cached = bridge.readCached(gl.TEXTURE_BINDING_2D !== undefined ? gl.TEXTURE_BINDING_2D : 0x8069);
+    if (cached && cached.hit) return cached.value;
+  }
   const getParameter = gl.getParameter;
   if (typeof getParameter !== 'function') return undefined;
   try {

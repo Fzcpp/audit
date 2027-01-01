@@ -65,6 +65,12 @@ const GL_FALLBACK = Object.freeze({
   BLEND_DST_ALPHA: 0x80ca,
   BLEND_EQUATION_RGB: 0x8009,
   BLEND_EQUATION_ALPHA: 0x883d,
+  COLOR_WRITEMASK: 0x0c23,
+  BLEND_COLOR: 0x8005,
+  DEPTH_WRITEMASK: 0x0b70,
+  DEPTH_FUNC: 0x0b74,
+  CULL_FACE_MODE: 0x0b45,
+  FRONT_FACE: 0x0b46,
   UNPACK_FLIP_Y_WEBGL: 0x9240,
   UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
   UNPACK_ROW_LENGTH: 0x0cf2,
@@ -175,6 +181,27 @@ function toQuad(raw) {
   return [Number(raw[0]), Number(raw[1]), Number(raw[2]), Number(raw[3])];
 }
 
+function toRawQuad(raw) {
+  if (!raw || typeof raw.length !== 'number' || raw.length < 4) return null;
+  return [raw[0], raw[1], raw[2], raw[3]];
+}
+
+function normalizeBooleanParam(value) {
+  if (value === undefined) return undefined;
+  return Boolean(value);
+}
+
+function normalizeFiniteNumberParam(value) {
+  if (value === undefined) return undefined;
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function normalizeBooleanQuad(raw) {
+  const quad = toRawQuad(raw);
+  if (!quad) return null;
+  return [Boolean(quad[0]), Boolean(quad[1]), Boolean(quad[2]), Boolean(quad[3])];
+}
+
 function normalizeBinding(value) {
   return value === undefined ? null : value;
 }
@@ -217,6 +244,15 @@ function createTrackerState() {
     // reads: a host replacement bypasses the mutator and would leave the
     // cache stale. `false` = unwrappable: reseed per read instead.
     pixelStoreiWrapped: undefined,
+    depthMask: undefined,
+    depthFunc: undefined,
+    cullFaceMode: undefined,
+    frontFace: undefined,
+    colorMask: null,
+    blendColor: null,
+    originalGetParameter: undefined,
+    installedWrappers: null,
+    extraSeeded: false,
   };
 }
 
@@ -348,6 +384,61 @@ function setBlendEquation(state, rgb, alpha) {
   blend[5] = alpha;
 }
 
+const EXTRA_TRACKED_PARAM_READS = Object.freeze([
+  Object.freeze({ key: 'depthMask', name: 'DEPTH_WRITEMASK', quad: false, normalize: normalizeBooleanParam }),
+  Object.freeze({ key: 'depthFunc', name: 'DEPTH_FUNC', quad: false, normalize: normalizeFiniteNumberParam }),
+  Object.freeze({ key: 'cullFaceMode', name: 'CULL_FACE_MODE', quad: false, normalize: normalizeFiniteNumberParam }),
+  Object.freeze({ key: 'frontFace', name: 'FRONT_FACE', quad: false, normalize: normalizeFiniteNumberParam }),
+  Object.freeze({ key: 'colorMask', name: 'COLOR_WRITEMASK', quad: true, normalize: normalizeBooleanQuad }),
+  Object.freeze({ key: 'blendColor', name: 'BLEND_COLOR', quad: true, normalize: toRawQuad }),
+]);
+
+function seedExtraParam(state, gl, entry) {
+  try {
+    state[entry.key] = entry.normalize(safeGetParameter(gl, enumOf(gl, entry.name)));
+  } catch {
+    state[entry.key] = entry.quad ? null : undefined;
+  }
+}
+
+function readExtraTrackedParamsFromGL(state, gl) {
+  state.extraSeeded = true;
+  for (const entry of EXTRA_TRACKED_PARAM_READS) seedExtraParam(state, gl, entry);
+}
+
+const FULL_TRACK_SETTLERS = Object.freeze([
+  'pixelStorei',
+  'depthMask',
+  'depthFunc',
+  'cullFace',
+  'frontFace',
+  'colorMask',
+  'blendColor',
+  'clearColor',
+  'bindFramebuffer',
+  'deleteFramebuffer',
+  'activeTexture',
+  'bindTexture',
+  'deleteTexture',
+  'blendFunc',
+  'blendFuncSeparate',
+  'blendEquation',
+  'blendEquationSeparate',
+  'useProgram',
+  'bindVertexArray',
+  'deleteVertexArray',
+  'bindRenderbuffer',
+  'deleteRenderbuffer',
+]);
+
+function hasFullTrackCoverage(state) {
+  if (!(state.installedWrappers instanceof Map)) return false;
+  for (const name of FULL_TRACK_SETTLERS) {
+    if (typeof state.installedWrappers.get(name) !== 'function') return false;
+  }
+  return true;
+}
+
 const STATE_MUTATORS = Object.freeze([
   ['bindFramebuffer', (state, gl, args) => {
     const target = args[0];
@@ -454,6 +545,26 @@ const STATE_MUTATORS = Object.freeze([
       if (!(state.pixelStore instanceof Map)) state.pixelStore = new Map();
       state.pixelStore.set(pname, value);
     }
+  }],
+  ['depthMask', (state, gl, args) => {
+    state.depthMask = Boolean(args[0]);
+  }],
+  ['depthFunc', (state, gl, args) => {
+    state.depthFunc = args[0];
+  }],
+  ['cullFace', (state, gl, args) => {
+    state.cullFaceMode = args[0];
+  }],
+  ['frontFace', (state, gl, args) => {
+    state.frontFace = args[0];
+  }],
+  ['colorMask', (state, gl, args) => {
+    if (args.length < 4) return;
+    state.colorMask = [Boolean(args[0]), Boolean(args[1]), Boolean(args[2]), Boolean(args[3])];
+  }],
+  ['blendColor', (state, gl, args) => {
+    if (args.length < 4) return;
+    state.blendColor = [args[0], args[1], args[2], args[3]];
   }],
 ]);
 
@@ -615,7 +726,9 @@ function makeTrackedMutator(gl, state, original, update, invalidatesProxy) {
 
 function installStateWrappers(gl, state) {
   const installed = [];
+  const installedWrappers = new Map();
   state.pixelStoreiWrapped = false;
+  state.installedWrappers = null;
   const prevProxyViewport = state.proxyViewport;
   const prevProxyScissor = state.proxyScissor;
   state.proxyViewport = false;
@@ -643,8 +756,10 @@ function installStateWrappers(gl, state) {
       gl[name] = wrapped;
       if (gl[name] !== wrapped) throw new Error('GL state tracker wrapper was not installed');
       installed.push([name, original]);
+      installedWrappers.set(name, wrapped);
       if (name === 'pixelStorei') state.pixelStoreiWrapped = wrapped;
     }
+    state.installedWrappers = installedWrappers;
     return true;
   } catch {
     for (let i = installed.length - 1; i >= 0; i -= 1) {
@@ -657,6 +772,7 @@ function installStateWrappers(gl, state) {
     state.proxyViewport = prevProxyViewport;
     state.proxyScissor = prevProxyScissor;
     state.pixelStoreiWrapped = false;
+    state.installedWrappers = null;
     return false;
   }
 }
@@ -822,6 +938,27 @@ function refreshProxiedViewportForRead(gl, state) {
 }
 
 const TRACKERS = new WeakMap();
+const TRACKER_BRIDGE_SYMBOL = Symbol.for('air.gl-state-tracker.bridge');
+
+// Non-enumerable symbol bridge so modules whose import allowlist is frozen
+// (air-render/batch.mjs) can consult the tracker without importing this module.
+function installTrackerBridge(gl) {
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return;
+  try {
+    if (gl[TRACKER_BRIDGE_SYMBOL]) return;
+    Object.defineProperty(gl, TRACKER_BRIDGE_SYMBOL, {
+      value: Object.freeze({
+        isFullyTracked: () => isFullyTrackedContext(gl),
+        readCached: (pname) => readCachedTrackedParameter(gl, pname),
+      }),
+      enumerable: false,
+      configurable: true,
+      writable: false,
+    });
+  } catch {
+    // Non-extensible context: batch keeps the raw-query fallback.
+  }
+}
 
 function getTracker(gl) {
   let tracker = TRACKERS.get(gl);
@@ -838,9 +975,18 @@ function ensureState(gl) {
   const tracker = getTracker(gl);
   const state = tracker.state;
   if (!state.seeded) {
+    try {
+      state.originalGetParameter = gl && typeof gl.getParameter === 'function' ? gl.getParameter : undefined;
+    } catch {
+      state.originalGetParameter = undefined;
+    }
     readStateFromGL(state, gl);
     state.seeded = true;
     state.tracked = state.hasGetParameter ? installStateWrappers(gl, state) : false;
+    if (state.tracked && !state.extraSeeded && hasFullTrackCoverage(state)) {
+      readExtraTrackedParamsFromGL(state, gl);
+    }
+    installTrackerBridge(gl);
   } else if (!state.tracked) {
     readStateFromGL(state, gl);
   }
@@ -1039,6 +1185,137 @@ export function readTrackedRenderbuffer(gl) {
   return state.renderbuffer === undefined ? null : state.renderbuffer;
 }
 
+function hasUnwrappedSetterSurface(gl) {
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return false;
+  try {
+    if (typeof gl.getParameter !== 'function') return false;
+    for (const name of FULL_TRACK_SETTLERS) {
+      if (typeof gl[name] !== 'function') return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True only when every setter feeding the cached parameter mirror below is
+ * still the exact wrapper this tracker installed and getParameter was not
+ * replaced after seeding. Prechecks the method surface before seeding so bare
+ * or partial mock contexts never get seeded/wrapped just to answer false.
+ */
+export function isFullyTrackedContext(gl) {
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return false;
+  const existing = TRACKERS.get(gl);
+  if (existing && existing.state.seeded && !existing.state.tracked) return false;
+  if (!hasUnwrappedSetterSurface(gl)) return false;
+  const state = ensureState(gl);
+  if (!state.tracked || !state.hasGetParameter || !state.extraSeeded) return false;
+  if (!state.installedWrappers || !(state.installedWrappers instanceof Map)) return false;
+  if (!hasFullTrackCoverage(state)) return false;
+  try {
+    if (typeof state.originalGetParameter !== 'function' || gl.getParameter !== state.originalGetParameter) {
+      return false;
+    }
+    if (!state.pixelStoreiWrapped || gl.pixelStorei !== state.pixelStoreiWrapped) {
+      return false;
+    }
+    for (const name of FULL_TRACK_SETTLERS) {
+      if (gl[name] !== state.installedWrappers.get(name)) return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function cloneCachedValue(value) {
+  if (value === null || typeof value !== 'object') return value;
+  if (typeof value.slice === 'function') return value.slice();
+  if (ArrayBuffer.isView(value)) return Array.from(value);
+  return value;
+}
+
+function cachedBlendSlot(state, index) {
+  if (!Array.isArray(state.blend) || state.blend[index] === undefined) return { hit: false };
+  return { hit: true, value: state.blend[index] };
+}
+
+/**
+ * Pure cache lookup for a parameter tracked by this module: never queries GL
+ * and never seeds an unseeded context. Arrays/typed arrays come back as fresh
+ * copies. Callers use isFullyTrackedContext first to guarantee cache currency.
+ */
+export function readCachedTrackedParameter(gl, pname) {
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return { hit: false };
+  const tracker = TRACKERS.get(gl);
+  if (!tracker || !tracker.state.seeded) return { hit: false };
+  const state = tracker.state;
+  if (pname === undefined || pname === null) return { hit: false };
+  if (state.pixelStore instanceof Map && state.pixelStore.has(pname)) {
+    return { hit: true, value: state.pixelStore.get(pname) };
+  }
+  if (pname === enumOf(gl, 'DEPTH_WRITEMASK')) {
+    return state.depthMask === undefined ? { hit: false } : { hit: true, value: state.depthMask };
+  }
+  if (pname === enumOf(gl, 'DEPTH_FUNC')) {
+    return state.depthFunc === undefined ? { hit: false } : { hit: true, value: state.depthFunc };
+  }
+  if (pname === enumOf(gl, 'CULL_FACE_MODE')) {
+    return state.cullFaceMode === undefined ? { hit: false } : { hit: true, value: state.cullFaceMode };
+  }
+  if (pname === enumOf(gl, 'FRONT_FACE')) {
+    return state.frontFace === undefined ? { hit: false } : { hit: true, value: state.frontFace };
+  }
+  if (pname === enumOf(gl, 'COLOR_WRITEMASK')) {
+    return Array.isArray(state.colorMask) ? { hit: true, value: state.colorMask.slice() } : { hit: false };
+  }
+  if (pname === enumOf(gl, 'BLEND_COLOR')) {
+    return Array.isArray(state.blendColor) ? { hit: true, value: state.blendColor.slice() } : { hit: false };
+  }
+  if (pname === enumOf(gl, 'COLOR_CLEAR_VALUE')) {
+    return Array.isArray(state.clearColor) ? { hit: true, value: state.clearColor.slice() } : { hit: false };
+  }
+  if (pname === enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING') || pname === enumOf(gl, 'FRAMEBUFFER_BINDING')) {
+    return state.drawFb !== undefined ? { hit: true, value: state.drawFb } : { hit: false };
+  }
+  if (pname === enumOf(gl, 'READ_FRAMEBUFFER_BINDING')) {
+    return state.readFb !== undefined ? { hit: true, value: state.readFb } : { hit: false };
+  }
+  if (pname === enumOf(gl, 'ACTIVE_TEXTURE')) {
+    return state.activeTex !== undefined ? { hit: true, value: state.activeTex } : { hit: false };
+  }
+  if (pname === enumOf(gl, 'TEXTURE_BINDING_2D')) {
+    const unit = state.activeTex === undefined ? enumOf(gl, 'TEXTURE0') : state.activeTex;
+    if (state.textures instanceof Map && state.textures.has(unit)) {
+      return { hit: true, value: state.textures.get(unit) };
+    }
+    return { hit: false };
+  }
+  if (pname === enumOf(gl, 'BLEND_SRC_RGB')) return cachedBlendSlot(state, 0);
+  if (pname === enumOf(gl, 'BLEND_DST_RGB')) return cachedBlendSlot(state, 1);
+  if (pname === enumOf(gl, 'BLEND_SRC_ALPHA')) return cachedBlendSlot(state, 2);
+  if (pname === enumOf(gl, 'BLEND_DST_ALPHA')) return cachedBlendSlot(state, 3);
+  if (pname === enumOf(gl, 'BLEND_EQUATION_RGB')) return cachedBlendSlot(state, 4);
+  if (pname === enumOf(gl, 'BLEND_EQUATION_ALPHA')) return cachedBlendSlot(state, 5);
+  if (pname === enumOf(gl, 'CURRENT_PROGRAM')) {
+    return state.prog !== undefined ? { hit: true, value: state.prog } : { hit: false };
+  }
+  if (pname === enumOf(gl, 'VERTEX_ARRAY_BINDING')) {
+    return state.vao !== undefined ? { hit: true, value: state.vao } : { hit: false };
+  }
+  if (pname === enumOf(gl, 'RENDERBUFFER_BINDING')) {
+    return state.renderbuffer !== undefined ? { hit: true, value: state.renderbuffer } : { hit: false };
+  }
+  if (pname === enumOf(gl, 'VIEWPORT') && !state.proxyViewport) {
+    return Array.isArray(state.viewport) ? { hit: true, value: cloneCachedValue(state.viewport) } : { hit: false };
+  }
+  if (pname === enumOf(gl, 'SCISSOR_BOX') && !state.proxyScissor) {
+    return Array.isArray(state.scissorBox) ? { hit: true, value: cloneCachedValue(state.scissorBox) } : { hit: false };
+  }
+  return { hit: false };
+}
+
 // The wrapped pixelStorei mutator is the only thing keeping the pixel-store
 // cache current, so a post-seed replacement of `gl.pixelStorei` (host-side
 // instrumentation, test doubles, another module's pin wrapper) silently
@@ -1058,13 +1335,17 @@ function refreshPixelStoreTracking(gl, state) {
   if (current === state.pixelStoreiWrapped) return;
   state.pixelStore = readPixelStoreFromGL(state, gl);
   state.pixelStoreiWrapped = false;
+  if (state.installedWrappers) state.installedWrappers.delete('pixelStorei');
   if (typeof current !== 'function') return;
   const update = STATE_MUTATOR_BY_NAME.get('pixelStorei');
   if (!update) return;
   const wrapped = makeTrackedMutator(gl, state, current, update);
   try {
     gl.pixelStorei = wrapped;
-    if (gl.pixelStorei === wrapped) state.pixelStoreiWrapped = wrapped;
+    if (gl.pixelStorei === wrapped) {
+      state.pixelStoreiWrapped = wrapped;
+      if (state.installedWrappers) state.installedWrappers.set('pixelStorei', wrapped);
+    }
   } catch {
     // Unwrappable replacement: the `false` sentinel keeps later reads live.
   }
