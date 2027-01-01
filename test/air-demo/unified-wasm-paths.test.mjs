@@ -50,6 +50,7 @@ function readCoreWasm() {
 test('WP-UNI (a): demo boot.mjs references dist paths only and .br twin round-trips byte-identical', () => {
   const source = fs.readFileSync(path.join(ROOT, 'demo', 'air1-static', 'boot.mjs'), 'utf8');
   assert.equal(source.includes(DELETED_CORE_SUBSTR), false, 'demo boot must not reference retired audit-core/dist-v5');
+  assert.equal(source.includes('audit-core/dist-v1/'), false, 'demo boot must not reference retired audit-core/dist-v1/');
   assert.equal(source.includes('audit-core/dist-v2/'), false, 'demo boot must not reference retired audit-core/dist-v2/');
   assert.equal(source.includes('audit-core/dist-v3/'), false, 'demo boot must not reference retired audit-core/dist-v3/');
   assert.equal(source.includes('audit-core/dist-v4/'), false, 'demo boot must not reference retired audit-core/dist-v4/');

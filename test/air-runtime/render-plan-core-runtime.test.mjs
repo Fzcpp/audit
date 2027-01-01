@@ -268,7 +268,7 @@ test('M259 runtime: legacy mode option keys are ignored and the kernel-only path
 });
 
 test('M259 runtime: kernel mode (Core ABI 5 raw binding) renders frame + cache reuse + text', () => {
-  const kernelRig = makeRig({ mode: 'kernel', text: true, deps: { renderPlanCore: V5_BINDING } });
+  const kernelRig = makeRig({ text: true, deps: { renderPlanCore: V5_BINDING } });
   assert.equal(kernelRig.runtime.getStats().renderPlan.mode, 'kernel');
   assert.equal('renderPlanMode' in kernelRig.runtime, false, 'runtime exposes no renderPlanMode getter');
   assert.equal(isRenderPlanCoreAdapter(kernelRig.runtime.renderPlanCore), true);
@@ -344,7 +344,6 @@ test('M259 runtime: retired ABI 1-4 mock core versions fail closed with CORE_ABI
   }
   assert.throws(
     () => makeRig({
-      mode: 'kernel',
       deps: { unifiedCore: { exports: { ...V5_CORE.exports, air_core_abi_version: () => 4 }, memory: V5_CORE.memory } },
     }),
     (err) => {
@@ -360,7 +359,7 @@ test('M259 runtime: backdrop blur kernel plan draw view excludes composite marke
     selector: '.card',
     declarations: { 'background-color': 'rgb(9, 9, 9)', 'backdrop-filter': 'blur(3px)' },
   }];
-  const kernelRig = makeRig({ rules, mode: 'kernel', deps: { renderPlanCore: V5_BINDING } });
+  const kernelRig = makeRig({ rules, deps: { renderPlanCore: V5_BINDING } });
   const res = renderRig(kernelRig);
   assert.equal(res.rendered, true);
   assert.deepEqual(drawRoles(kernelRig.drawn[0].input), ['background:1']);
@@ -371,7 +370,7 @@ test('M259 runtime: backdrop blur kernel plan draw view excludes composite marke
 
 test('M259 runtime: kernel mode fails closed without a core and on synthetic unsupported features, and host-samples animations', () => {
   // No core adapter configured.
-  const noCore = makeRig({ mode: 'kernel' });
+  const noCore = makeRig({});
   const noCoreRes = renderRig(noCore);
   assert.equal(noCoreRes.rendered, false);
   assert.equal(noCoreRes.code, RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE);
@@ -382,7 +381,7 @@ test('M259 runtime: kernel mode fails closed without a core and on synthetic uns
 
   // Kernel UNSUPPORTED_FEATURE (status 3 with feature 17) fails closed by
   // default (no silent JS fallback) and prescribes the previous-frame guard.
-  const failRig = makeRig({ mode: 'kernel', deps: { renderPlanCore: forcedFeatureBinding(17) } });
+  const failRig = makeRig({ deps: { renderPlanCore: forcedFeatureBinding(17) } });
   const failRes = renderRig(failRig);
   assert.equal(failRes.rendered, false);
   assert.equal(failRes.code, RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE);
@@ -405,7 +404,6 @@ test('M259 runtime: kernel mode fails closed without a core and on synthetic uns
   }];
   const animRig = makeRig({
     rules: animatedRules,
-    mode: 'kernel',
     deps: { renderPlanCore: core, keyframesOf: () => null },
   });
   const animRes = renderRig(animRig);
@@ -422,7 +420,6 @@ test('M259 runtime: kernel mode fails closed without a core and on synthetic uns
   let kernelRegistryAdvanceCalls = 0;
   const animRegistryRig = makeRig({
     rules: animatedRules,
-    mode: 'kernel',
     deps: {
       renderPlanCore: core,
       transitionRegistry: {
@@ -441,7 +438,7 @@ test('M259 runtime: kernel mode fails closed without a core and on synthetic uns
 
   // A static page (no word 116 animation side rows) stays permitted even when
   // the runtime exposes a keyframes lookup + clock.
-  const staticRig = makeRig({ mode: 'kernel', deps: { renderPlanCore: core, keyframesOf: () => null } });
+  const staticRig = makeRig({ deps: { renderPlanCore: core, keyframesOf: () => null } });
   const staticRes = renderRig(staticRig);
   assert.equal(staticRes.rendered, true);
   staticRig.runtime.stop();
@@ -449,7 +446,6 @@ test('M259 runtime: kernel mode fails closed without a core and on synthetic uns
 
 test('M413 runtime: removed deps.renderPlanFallback cannot rescue a typed kernel error (fail-closed)', () => {
   const rig = makeRig({
-    mode: 'kernel',
     fallback: 'js',
     deps: { renderPlanCore: forcedFeatureBinding(17) },
   });
@@ -469,7 +465,7 @@ test('M413 runtime: removed deps.renderPlanFallback cannot rescue a typed kernel
 
 test('M259 runtime: kernel mode late wiring via setRenderPlanKernel (adapter / raw core binding / legacy handle rejected)', () => {
   const core = { exports: V5_CORE.exports, memory: V5_CORE.memory };
-  const rig = makeRig({ mode: 'kernel' });
+  const rig = makeRig({});
   assert.equal(rig.runtime.renderPlanCore, null);
   // Legacy bridge-based kernel handle is rejected in kernel mode.
   expectKernelError(
@@ -522,7 +518,7 @@ test('M259/M437 index re-exports the render-plan core adapter API; kernel-mode r
   assert.equal(airRuntime.resolveRuntimeRenderPlanCore({ renderPlanKernel: adapter }), adapter);
 
   // Kernel-mode runtime accepts deps.renderPlanKernel = adapter handle.
-  const rig = makeRig({ mode: 'kernel', deps: { renderPlanKernel: adapter } });
+  const rig = makeRig({ deps: { renderPlanKernel: adapter } });
   assert.equal(rig.runtime.renderPlanCore, adapter);
   const res = renderRig(rig);
   assert.equal(res.rendered, true);
@@ -557,7 +553,6 @@ test('M259 runtime: kernel mode works directly with the real style-kernel resolv
     renderer: { drawPlan(input, packed) { drawCount += 1; return { drawCalls: 1, instanceCount: packed.instanceCount }; } },
     viewport: VP,
     now: () => 1000,
-    renderPlanMode: 'kernel',
     renderPlanCore: V5_BINDING,
   });
   runtime.init({ root });
@@ -605,14 +600,14 @@ test('M259 P2: typed corrupt-core INVALID_OUTPUT_POINTER fails closed (no render
     exports: { ...V5_CORE.exports, air_render_item_count: () => 0x100000 },
     memory: V5_CORE.memory,
   };
-  const strict = makeRig({ mode: 'kernel', deps: { renderPlanCore: corruptCore } });
+  const strict = makeRig({ deps: { renderPlanCore: corruptCore } });
   const strictRes = renderRig(strict);
   assert.equal(strictRes.rendered, false);
   assert.equal(strictRes.code, RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER);
   assert.equal(strict.runtime.getStats().failedFrames, 1);
   strict.runtime.stop();
 
-  const staleFallback = makeRig({ mode: 'kernel', fallback: 'js', deps: { renderPlanCore: corruptCore } });
+  const staleFallback = makeRig({ fallback: 'js', deps: { renderPlanCore: corruptCore } });
   assert.equal('renderPlanFallback' in staleFallback.runtime, false);
   const staleRes = renderRig(staleFallback);
   assert.equal(staleRes.rendered, false, 'typed adapter error fails closed even with a stale fallback dep');
@@ -701,7 +696,6 @@ test('M315 runtime: kernel mode stages pseudo elements (before/after) from the r
     },
     viewport: VP,
     now: () => 1000,
-    renderPlanMode: 'kernel',
     renderPlanCore: V5_BINDING,
     pseudoElements,
     textRunsProvider: pseudoProvider,

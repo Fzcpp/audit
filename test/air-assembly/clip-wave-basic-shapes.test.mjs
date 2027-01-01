@@ -113,7 +113,6 @@ function build(options = {}) {
     html: options.html === undefined ? '' : options.html,
     precompiledRules: bakeCssTextsToPrecompiledTable(options.cssTexts || []).bytes,
     viewport: options.pinnedViewport,
-    renderPlanMode: 'kernel',
     unifiedCore: unifiedCore(),
     fontAsset: TEST_FONT_ASSET,
   });

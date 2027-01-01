@@ -1327,7 +1327,6 @@ test('M1493 reentrant ensureLayoutCurrent during text layout callback returns sa
   const core = instantiateUnifiedCore();
   let runtime = null;
   const deps = {
-    renderPlanMode: 'kernel',
     renderPlanCore: { exports: core.exports, memory: core.memory },
     styleResolver: {
       styleOf: () => null,
@@ -1469,7 +1468,6 @@ test('M1493 resolver without side-entry introspection falls back to conservative
   const counts = { resolveTree: 0, resolveDirty: 0, layout: 0 };
   const core = instantiateUnifiedCore();
   const runtime = createAirRuntime({
-    renderPlanMode: 'kernel',
     renderPlanCore: { exports: core.exports, memory: core.memory },
     styleResolver: {
       styleOf: () => null,
