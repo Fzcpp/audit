@@ -14,9 +14,12 @@ import { matchSelector } from '../air-style/selector.mjs';
 import { matchesMedia } from '../air-style/media-query.mjs';
 import { SVG_NS, canonicalAttrName, canonicalSvgTagName, kebabToCamel } from '../air-vnode/helpers.mjs';
 import { XLINK_NS, MAX_DEPTH, DEFAULT_COLOR, DROP_TAGS, SVG_ELEMENT_ALLOWLIST, SVG_TAG_CANONICAL_EXTRA, SVG_LOCAL_NAME_RE, XML_ATTR_NAME_RE, ALLOWED_XML_ATTRS, CSS_PROP_NAME_RE, VAR_TOKEN_RE, UNSAFE_ATTR_TOKEN_RE, TEXT_ESCAPE_MAP, ATTR_ESCAPE_MAP, CSS_PAINT_SAFE_NOSCAN_RE, CSS_DECL_SAFE_NOSCAN_RE, URL_ATTRS, PRESENTATION_PROPS, OPACITY_PROPS, RESOLVED_KEYWORD_PROPS, STRICT_VAR_PROPS, RESOLVED_URL_PROPS, KEYWORD_ONLY_PROPS, INHERITABLE_BAKE_PROPS, RESOLVED_EXTRA_PROPS, RESET_EXTRA_INITIAL_VALUES, CSS_PRESENTATION_ATTRS, BAKE_PROPS, PRESENTATION_PLUS_EXTRA_PROPS, PRESENTATION_CAMEL_NAMES, BAKE_PROPS_LIST, INLINE_ATTR_FOLD_PROPS, RECORD_NORMALIZED, RECORD_OPACITY_CASCADE, RESOLVED_RESETS, RESOLVED_DIRECT_CASCADES, DEFAULT_RESOLVER_VIEWPORT, RESET_CAPABLE_PROPS, RESET_NON_INHERITED_PROPS, CSS_INITIAL_VALUES, hasUnpairedSurrogate, isXmlNoncharacter, isXmlSafeBmpCode, hasXmlInvalidChar, xmlSafeText, escapeText, escapeAttr, clamp01, fmtNum, fmtDim, isCurrentColorValue, isCssIdentChar, findMatchingParen, indexOfTopLevelComma, bakeCurrentColor, PAINT_ALPHA_PROPS, PAINT_ALPHA_PAIRS, splitTopLevelSlash, parsePaintAlphaToken, hslChannelsToOpaqueRgb, splitOpaquePaintColor, tagLowerOf, resolveElementTag, childrenOf, textDataOf, attrEntries, nodeAttrValue, cssNewlineLengthAt, isCssValidEscapeAt, consumeCssEscapeEnd, isCssIdentStartAt, consumeCssIdentEnd, stripCssComments, decodeCssEscapes, decodeCssForScan, scanCssUrls, maskCssUrlTokens, RESOURCE_FN_NAMES, normalizeResourceFunctionName, resourceArgIsUnsafe, isAllowedResourceBareToken, validateResourceFunctionArgs, cssResourceFunctionsAreSafe, hasOddTrailingBackslash, isStructuralCssEscapeCode, hasStructuralCssEscape, hasUnclosedCssString, quotesOnlyInsideUrls, normalizeUrlProbe, isSafeFragmentUrl, isSafeDataImageUrl, isSafeDataFontUrl, isSafeStyleUrlTarget, isSafeUrlAttrValue, analyzeCssTokens, sanitizeCssPaintValue, sanitizeCssDeclarationValue, PAINT_FALLBACK_FN_NAMES, PAINT_FALLBACK_WIDE_KEYWORDS, isValidStrictFoldValue, isPaintServerProp, isValidPaintFallbackToken, recoverPaintServerFallback, sanitizePaintServerValue, sanitizeFontFamilyValue, sanitizeResolvedPresentationValue, STYLE_VAR_PROPS, rewriteStyleVarTokens, rewriteStylePaintFallbacks, isSafeAttrValue, isSafeAttrValueClean, buildAttrMap, normalizeStyleProp, indexOfTopColon, parseStyleDecls, BACKGROUND_SYNTH_NAMES, LOWER_VENDOR_STYLE_RE, backgroundShorthandWouldSynth, entriesStyleDecls, plainStyleObjectDecls, collectInlineDecls, sanitizeStyleDecls, formatDecls, buildDeclIndex, winnerOf, lastValueOf, winningInlineDecl, parseOpacityValue, isStyleRecord, formatRecordColor, CUSTOM_PROP_NAME_RE, resolveVarTokens, fallbackResolvesConcretely, customScopeFor, resolvedCustomScopeFor, normalizeResolved, CUSTOM_PROPS, readResolverEntry, normalizeCascadePropName, compareCascadeDecl, collectResolverCandidates, formatInheritedResetValue, resolveInheritedResetValue, computeResolverResets, computeResolverDirectCascades, readResolverCascaded, resolveStyleFor, safeGet, parseViewBox, PAR_ALIGN_RE, parsePreserveAspectRatio, parAlignOffset, allFiniteMatrix, viewportTransform, svgViewportTransform, resolveNestedViewport, svgNestedViewportSize, fmtMatrixNum, matrixTransformAttr, attrValueFor, parseSvgLengthAttr, svgIntrinsicSizeOf, svgAspectRatioOf, parseCssLengthPx, recordLengthPx, cssWidthFromRaw, svgCssWidthPxOf, mergeCustomPropsIntoScope, buildCustomScopeFor, resolveVarTokenValue, rootScopePieces, rootColorFromPieces, rootFillFromPieces, rootEffectiveColor, rootEffectiveColorAndFill, rootEffectiveFill, resolvedStyleSignature, normalizeColorCandidate } from './svg-query.mjs';
-// M241: carrier flag shared with svg-query through the global symbol registry
-// (svg-query's export list is pinned by the M583 leaf-import contract).
+// M241: carrier flags shared with svg-query through the global symbol
+// registry (svg-query's export list is pinned by the M583 leaf-import
+// contract).
 const RECORD_VISIBILITY = Symbol.for('airSvgRecordVisibility');
+const RECORD_INHERITED_ONLY = Symbol.for('airSvgRecordInheritedOnly');
+const RECORD_VISIBILITY_DIRECT = Symbol.for('airSvgRecordVisibilityDirect');
 export { svgToDataUrl, svgViewportTransform, svgNestedViewportSize, svgIntrinsicSizeOf, svgAspectRatioOf, svgCssWidthPxOf, mergeCustomPropsIntoScope, buildCustomScopeFor, resolveVarTokenValue, rootEffectiveColor, rootEffectiveColorAndFill, rootEffectiveFill, resolvedStyleSignature } from './svg-query.mjs';
 
 function serializeStyleElement(node, ctx, tag) {
@@ -224,6 +227,12 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   const directCascades = resolved && resolved[RESOLVED_DIRECT_CASCADES] instanceof Set
     ? resolved[RESOLVED_DIRECT_CASCADES]
     : null;
+  // M241: kernel v2 records carry their computed (possibly inherited) values;
+  // svg-query marks the inheritable ones that equal the parent's computed
+  // value, so they never clobber an authored presentation attribute.
+  const recordInheritedOnly = resolved && Array.isArray(resolved[RECORD_INHERITED_ONLY])
+    ? resolved[RECORD_INHERITED_ONLY]
+    : null;
   const colorFromResolver = resolved && resolved.color !== undefined
     ? normalizeColorCandidate(resolveVarsIn(resolved.color))
     : null;
@@ -330,9 +339,9 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
         // and always win, as before.
         if (prop !== 'color'
           && INHERITABLE_BAKE_PROPS.has(prop)
-          && directCascades !== null
-          && !directCascades.has(prop)
-          && attrs.has(prop)) {
+          && attrs.has(prop)
+          && ((directCascades !== null && !directCascades.has(prop))
+            || (recordInheritedOnly !== null && recordInheritedOnly.includes(prop)))) {
           continue;
         }
         if (prop !== 'color' && inlineSuppliesPaintValue(declIndex, prop, safe)) {
@@ -347,14 +356,16 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       overrides.set(prop, v);
     }
   }
-  // M241: a kernel v2 record's computed visibility is carried even when it is
-  // the initial `visible`, but only when the standalone parent emits a
-  // hiding value: without the explicit child carrier the viewer would
-  // inherit `hidden` from the emitted ancestor attribute, while the kernel
-  // computed this element as visible (a descendant `visibility: visible`
-  // override). The kernel-computed value is authoritative, not fabricated.
+  // M241: a kernel v2 record's *directly declared* `visibility: visible` must
+  // be carried when the standalone parent emits a hiding value: without the
+  // explicit child carrier the viewer would inherit `hidden` from the emitted
+  // ancestor attribute. Only a direct declaration qualifies — the kernel's
+  // initial/inherited `visible` (same as the parent's computed value) must
+  // not un-hide a subtree whose hide came from an authored ancestor attribute
+  // the kernel never reads.
   if (resolved && resolved[RECORD_NORMALIZED] === true
     && resolved[RECORD_VISIBILITY] === 'visible'
+    && resolved[RECORD_VISIBILITY_DIRECT] === true
     && !overrides.has('visibility')
     && (inheritedVisibility === 'hidden' || inheritedVisibility === 'collapse')) {
     overrides.set('visibility', 'visible');

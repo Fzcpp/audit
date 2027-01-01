@@ -54,9 +54,10 @@ import {
   textDataOf,
 } from './svg-query.mjs';
 import {
-  STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_KIND, STYLE_V2_REV2_FLAG,
-  STYLE_V2_REV2_WORD, STYLE_V2_WORD,
+  STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_ENUM, STYLE_V2_KIND, STYLE_V2_REV2_BLEND,
+  STYLE_V2_REV2_FLAG, STYLE_V2_REV2_WORD, STYLE_V2_WORD,
 } from '../air-contracts/style-record-v2.mjs';
+import { VISIBILITY, POINTER_EVENTS } from '../air-contracts/style-contract.mjs';
 import { STYLE_V2_PAINT_WORD } from '../air-contracts/style-side-tables-core.mjs';
 import {
   SIDE_TABLE_REF_WORD,
@@ -336,21 +337,37 @@ function mapToPlainObject(map) {
 // letter-spacing word 105, font-weight word 106 and the rev2 word-126 flags
 // (mix-blend-mode bits 0..4, text-decoration bits 7..8). Defaults emit
 // nothing (the standalone viewer's initial value already matches the
-// kernel's computed value).
-const V2_DISPLAY_KEYWORD_BY_CODE = Object.freeze([
-  '', 'none', 'block', 'inline', 'inline-block', 'flex', 'inline-flex',
-  'grid', 'inline-grid', 'table', 'list-item', 'contents', 'inline-table',
-  'table-cell', 'flow-root',
-]);
-const V2_VISIBILITY_KEYWORD_BY_CODE = Object.freeze(['visible', 'hidden', 'collapse']);
-const V2_POINTER_EVENTS_KEYWORD_BY_CODE = Object.freeze(['auto', 'none']);
-const V2_BLEND_KEYWORD_BY_CODE = Object.freeze([
-  'normal', 'multiply', 'screen', 'overlay', 'darken', 'lighten',
-  'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference',
-  'exclusion', 'hue', 'saturation', 'color', 'luminosity',
-]);
-const V2_FONT_SIZE_DEFAULT_PX = 16;
-const V2_FONT_WEIGHT_DEFAULT = 400;
+// kernel's computed value). Keyword tables derive from the style-contract
+// and style-record-v2 enums so the decoder cannot drift from the kernel's
+// wire codes.
+function maxEnumCode(table) {
+  let max = 0;
+  for (const key of Object.keys(table)) {
+    const value = table[key];
+    if (Number.isInteger(value) && value > max) max = value;
+  }
+  return max;
+}
+function keywordByCodeTable(table, max) {
+  const out = new Array(max + 1).fill('');
+  for (const key of Object.keys(table)) {
+    const code = table[key];
+    if (Number.isInteger(code) && code >= 0 && code <= max) out[code] = key.toLowerCase();
+  }
+  return Object.freeze(out);
+}
+const V2_DISPLAY_KEYWORD_BY_CODE = keywordByCodeTable(
+  STYLE_V2_ENUM.display, maxEnumCode(STYLE_V2_ENUM.display),
+);
+const V2_VISIBILITY_KEYWORD_BY_CODE = keywordByCodeTable(
+  VISIBILITY, maxEnumCode(VISIBILITY),
+);
+const V2_POINTER_EVENTS_KEYWORD_BY_CODE = keywordByCodeTable(
+  POINTER_EVENTS, maxEnumCode(POINTER_EVENTS),
+);
+const V2_BLEND_KEYWORD_BY_CODE = keywordByCodeTable(
+  STYLE_V2_REV2_BLEND, maxEnumCode(STYLE_V2_REV2_BLEND),
+);
 const V2_FONT_STYLE_KEYWORD_BY_CODE = Object.freeze({
   [SIDE_V2_FONT_STYLE.normal]: 'normal',
   [SIDE_V2_FONT_STYLE.italic]: 'italic',
@@ -366,6 +383,12 @@ const V2_FONT_VARIANT_NUMERIC_BITS = Object.freeze([
   [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.ordinal, 'ordinal'],
   [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.slashedZero, 'slashed-zero'],
 ]);
+const V2_LIFTED_INHERITED_PROPS = Object.freeze([
+  'visibility', 'pointer-events', 'font-size', 'letter-spacing', 'font-weight',
+  'font-family', 'font-style', 'font-variant-numeric',
+]);
+const V2_FONT_SIZE_DEFAULT_PX = 16;
+const V2_FONT_WEIGHT_DEFAULT = 400;
 
 // M241: same textExtras side-record lift as svg-query normalizeResolved.
 // Reads only kernel-emitted fields: the interned font-family string pool
@@ -443,6 +466,56 @@ function liftV2RecordProps(words, props) {
   }
 }
 
+function v2LiftedFieldsOf(row, sideTables) {
+  const words = v2WordsOf(row);
+  if (words === null) return null;
+  const props = [];
+  liftV2RecordProps(words, props);
+  if (sideTables !== null && sideTables !== undefined) {
+    const side = v2SideRecordFieldsOf(words, sideTables);
+    if (side !== null) {
+      for (const [prop, value] of Object.entries(side)) props.push([prop, value]);
+    }
+  }
+  const fields = {};
+  for (const [prop, value] of props) fields[prop] = value;
+  fields.visibility = v2WordsVisibilityOf(words);
+  return fields;
+}
+
+function v2WordsVisibilityOf(words) {
+  const code = words[STYLE_V2_PAINT_WORD.VISIBILITY] >>> 0;
+  return code < V2_VISIBILITY_KEYWORD_BY_CODE.length ? V2_VISIBILITY_KEYWORD_BY_CODE[code] : '';
+}
+
+// M241: which lifted inheritable props equal the parent's computed value
+// (inherited-only, so an authored presentation attribute outranks them).
+function v2InheritedOnlyProps(node, resolveStyle, recordInput, sideTables) {
+  if (typeof resolveStyle.getStyleRecordV2 !== 'function') return null;
+  const ownFields = v2LiftedFieldsOf(recordInput, sideTables);
+  if (ownFields === null) return null;
+  let parent = null;
+  try {
+    parent = safeGet(node, 'parentNode');
+  } catch {
+    parent = null;
+  }
+  if (!parent || typeof parent !== 'object') return null;
+  let parentFields = null;
+  try {
+    parentFields = v2LiftedFieldsOf(resolveStyle.getStyleRecordV2(parent), sideTables);
+  } catch {
+    parentFields = null;
+  }
+  if (parentFields === null) return null;
+  const inheritedOnly = [];
+  for (const prop of V2_LIFTED_INHERITED_PROPS) {
+    if (ownFields[prop] === undefined) continue;
+    if (parentFields[prop] === ownFields[prop]) inheritedOnly.push(prop);
+  }
+  return inheritedOnly;
+}
+
 function normalizeResolvedPlain(raw) {
   if (raw === null || raw === undefined) return null;
   // M492 (S6-5d): v2 rows are the sole record source. A legacy 80-word v1
@@ -459,7 +532,7 @@ function normalizeResolvedPlain(raw) {
       }
       const props = [['color', color], ['opacity', fmtNum(op)]];
       liftV2RecordProps(words, props);
-      return { record: true, recordOpacityCascade: false, direct: null, props, custom: [] };
+      return { record: true, recordOpacityCascade: false, direct: null, props, custom: [], inheritedOnly: null };
     }
   }
   if (isStyleRecord(raw) || raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) return null;
@@ -487,7 +560,7 @@ function normalizeResolvedPlain(raw) {
   // Mirrors normalizeResolved: a custom-only plain value resolves to null
   // (the custom bag lives on a symbol key, so Object.keys(out) is empty).
   if (props.length === 0) return null;
-  return { record: false, recordOpacityCascade: false, direct: null, props, custom };
+  return { record: false, recordOpacityCascade: false, direct: null, props, custom, inheritedOnly: null };
 }
 
 function mergeResolverProps(base, entry) {
@@ -537,7 +610,13 @@ function mergeResolverProps(base, entry) {
   }
   if (base && base.custom && base.custom.length > 0) custom.push(...base.custom);
   const recordOpacityCascade = Boolean(cascaded && cascaded.has('opacity'));
-  return { props, custom, recordOpacityCascade, direct: null };
+  return {
+    props,
+    custom,
+    recordOpacityCascade,
+    direct: null,
+    inheritedOnly: base && base.inheritedOnly ? base.inheritedOnly : null,
+  };
 }
 
 function resolveForNode(node, resolveStyle) {
@@ -587,21 +666,30 @@ function resolveForNode(node, resolveStyle) {
       // pool entry, font-style code, font-variant-numeric bit mask) when the
       // resolver exposes the kernel side tables. Nothing is fabricated for
       // resolvers without them (plain Map/function sources).
-      if (base && base.record && typeof resolveStyle.getStyleRecordV2SideTables === 'function') {
+      if (base && base.record) {
         let sideTables = null;
-        try {
-          sideTables = resolveStyle.getStyleRecordV2SideTables();
-        } catch {
-          sideTables = null;
-        }
-        const sideFields = sideTables === null
-          ? null
-          : v2SideRecordFieldsOf(v2WordsOf(recordInput), sideTables);
-        if (sideFields !== null) {
-          for (const [prop, value] of Object.entries(sideFields)) {
-            base.props.push([prop, value]);
+        if (typeof resolveStyle.getStyleRecordV2SideTables === 'function') {
+          try {
+            sideTables = resolveStyle.getStyleRecordV2SideTables();
+          } catch {
+            sideTables = null;
           }
         }
+        if (sideTables !== null) {
+          const sideFields = v2SideRecordFieldsOf(v2WordsOf(recordInput), sideTables);
+          if (sideFields !== null) {
+            for (const [prop, value] of Object.entries(sideFields)) {
+              base.props.push([prop, value]);
+            }
+          }
+        }
+        // M241: the kernel row is the element's computed style (inherited
+        // values included) and the kernel never reads SVG presentation
+        // attributes. A lifted inheritable value equal to the parent's row
+        // came from inheritance, so it must not outrank an authored
+        // presentation attribute (CSS: attribute beats inheritance).
+        const inheritedOnly = v2InheritedOnlyProps(node, resolveStyle, recordInput, sideTables);
+        if (inheritedOnly !== null && inheritedOnly.length > 0) base.inheritedOnly = inheritedOnly;
       }
       if (entry && typeof entry === 'object') {
         const merged = mergeResolverProps(base, entry);
@@ -796,6 +884,8 @@ function packResolvedStyle(node, resolveStyle, styleRows, customRows, sid) {
       if (prop === 'color' && hasAuthoredAttr(node, 'color')) continue;
       if (prop !== 'color' && hasAuthoredAttr(node, prop)) continue;
     }
+    if (resolved.inheritedOnly && resolved.inheritedOnly.includes(prop)
+      && hasAuthoredAttr(node, prop)) continue;
     styleRows.push([sid(prop), sid(value), 0]);
   }
   for (const [name, value] of resolved.custom) {
