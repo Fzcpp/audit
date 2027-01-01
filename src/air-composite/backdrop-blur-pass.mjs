@@ -2055,6 +2055,8 @@ export function createBackdropBlurPass(options = {}) {
       return outerSaved;
     };
     let currentItemIndex = null;
+    const sharedBackdropCache = [];
+    let releaseRetainedShared = null;
 
     try {
       const segmentItems = extractBackdropSegmentItems(input, callOpts);
@@ -2199,6 +2201,22 @@ export function createBackdropBlurPass(options = {}) {
       // Live-canvas mode (M746): true only when no pre-captured texture overrides
       // the snapshot, i.e. each item snapshots the current (live canvas) target.
       result.liveCanvas = sourceTexture === undefined || sourceTexture === null;
+      const shareGroupCounts = new Map();
+      const shareGroupKey = (geo) => [
+        Math.round(geo.blurPx * 1024),
+        geo.algorithm,
+        geo.levels,
+        geo.kawaseEquivalentSigma === true ? 1 : 0,
+        vpInfo.width,
+        vpInfo.height,
+      ].join('|');
+      if (sourceTexture !== undefined && sourceTexture !== null) {
+        for (const { geo } of prepared) {
+          if (geo.skipped || !(geo.blurPx > 0)) continue;
+          const key = shareGroupKey(geo);
+          shareGroupCounts.set(key, (shareGroupCounts.get(key) || 0) + 1);
+        }
+      }
       const tintColor = callOpts.tintColor !== undefined && callOpts.tintColor !== null
         ? parseTintColor(callOpts.tintColor, BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS)
         : defaultTint.slice();
@@ -2298,6 +2316,13 @@ export function createBackdropBlurPass(options = {}) {
         };
         if (sourceTexture !== undefined && sourceTexture !== null) {
           passOpts.sourceTexture = sourceTexture;
+        }
+        if (useDefaultExecutor && sourceTexture !== undefined && sourceTexture !== null
+          && !geo.skipped && geo.blurPx > 0 && (shareGroupCounts.get(shareGroupKey(geo)) || 0) >= 2) {
+          passOpts.shareCache = sharedBackdropCache;
+          releaseRetainedShared = (handle) => {
+            if (passPool && typeof passPool.release === 'function') passPool.release(handle);
+          };
         }
         for (const key of ['sourceBounds', 'sourceWidth', 'sourceHeight']) {
           const value = callOpts[key] !== undefined
@@ -2544,6 +2569,11 @@ export function createBackdropBlurPass(options = {}) {
       if (throwOnError) throw wrapped;
       return result;
     } finally {
+      if (releaseRetainedShared) {
+        for (const entry of sharedBackdropCache) {
+          try { releaseRetainedShared(entry.handle); } catch { /* best-effort shared-chain release */ }
+        }
+      }
       restoreGLState(gl, outerSaved);
     }
   }
