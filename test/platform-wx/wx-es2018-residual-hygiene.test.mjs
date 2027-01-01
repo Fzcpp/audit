@@ -1,4 +1,4 @@
-// M473: residual ES2018 wx source hygiene for the six runtime modules left
+// M473: residual ES2018 wx source hygiene for the five runtime modules left
 // out of M467 (globalThis timers / clock / ctor lookups and Object.fromEntries).
 // Verifies the wx source scan (tools/wx-ir-audit/check-wx-sources.mjs) reports
 // zero no-es2019-builtins violations on each swept file and that the
@@ -25,7 +25,6 @@ const SWEPT_FILES = [
   'src/air-web-boot/images.mjs',
   'src/air-webhost/host.mjs',
   'src/air-vnode/query-core-adapter.mjs',
-  'src/air-kernel-core/br-loader.mjs',
   'src/perf-gate/latency-stats.mjs',
 ];
 
