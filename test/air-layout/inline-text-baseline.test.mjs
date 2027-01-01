@@ -353,17 +353,23 @@ test('KT11 keyword matrix: baseline/top/text-top/middle/bottom/text-bottom/sub/s
   // FONT_LO @20px: ascent 16, descent 4, natural 20; root line-height 28px =>
   // half-leading 4; strut ascent 20, descent 8. Text "A" = 15px wide, line box 28.
   // Shared baseline = 20 (text ascent), span height 10 => baseline y = 10.
+  // M535 / CSS 2.1 §10.8.1 vertical-align:middle: the box's vertical midpoint
+  // aligns with the parent baseline minus half the parent x-height
+  // (x_height = 0.5em = 10, x_height/2 = 5), i.e. offset = shared_ascent - x_height/2 - outer/2
+  // = 20 - 5 - 5 = 10; the midpoint then sits at 10 + 5 = 15 = baseline 20 - 5.
   const expectedY = {
     baseline: 10,
     top: 0,
     'text-top': 0,
-    middle: 20, // 20 + xHeight/2 (5) - outer/2 (5)
+    middle: 10, // 20 - xHeight/2 (5) - outer/2 (5) = 10, midpoint 15 = baseline 20 - xHeight/2
     bottom: 18, // line bottom 28 - 10
     'text-bottom': 18,
     sub: 14, // 20 - (-0.2*20) - 10
     super: 3.2, // 20 - 0.34*20 - 10
   };
-  const expectedRootH = { middle: 30 };
+  // middle box stays inside the 28px line (bottom = 10 + 10 = 20 <= 28); the old
+  // `+ xHeight/2` sign pushed it to y=20 and inflated the root line box to 30.
+  const expectedRootH = { middle: 28 };
 
   for (const [keyword, y] of Object.entries(expectedY)) {
     const { root, t, ib } = baselineScene(keyword);
@@ -393,13 +399,18 @@ test('KT11 keyword matrix: baseline/top/text-top/middle/bottom/text-bottom/sub/s
 // 3. Font metrics drive the shared baseline (ascent 17 vs 16)
 // ---------------------------------------------------------------------------
 test('KT11 font metrics: FontAsset ascent/descent change the shared baseline and line box', () => {
-  // FONT_HI @20px: ascent 17, descent 3; line-height 28 => half-leading 4 =>
-  // text line ascent 21, descent 7. Shared ascent = 21 => span baseline y = 11.
+  // FONT_HI @20px: ascent 17, descent 3; line-height 28 => half-leading (28 - 20)/2 = 4
+  // => text line ascent 17 + 4 = 21, descent 3 + 4 = 7, line box 21 + 7 = 28 (Chrome
+  // half-leading). M852: the container row has no own font_metrics, so the M852 strut
+  // is derived from the primary text item's real metrics instead of the synthetic
+  // 0.8em/0.2em split (which gave max(20,21)+max(8,7) = 29, the same drift M852 fixes).
+  // Shared ascent = 21 => span baseline y = 21 - 10 = 11.
   const hi = baselineScene('baseline');
   const hiRes = layoutScene(hi.root, FONT_HI_OPT);
   close(boxOf(hiRes, hi.ib).y, 11, 'FONT_HI baseline span y');
-  close(boxOf(hiRes, hi.root).h, 29, 'FONT_HI root height');
-  close(boxOf(hiRes, hi.t).h, 29, 'FONT_HI text box height');
+  close(boxOf(hiRes, hi.root).h, 28, 'FONT_HI root height');
+  close(boxOf(hiRes, hi.t).h, 28, 'FONT_HI text box height');
+  assert.ok(Math.abs(boxOf(hiRes, hi.root).h - 29) > 0.5, 'FONT_HI root height must not equal the synthetic-strut 29');
 
   // FONT_LO @20px: ascent 16, descent 4 => line ascent 20 => span y = 10, root 28.
   const lo = baselineScene('baseline');
@@ -407,10 +418,10 @@ test('KT11 font metrics: FontAsset ascent/descent change the shared baseline and
   close(boxOf(loRes, lo.ib).y, 10, 'FONT_LO baseline span y');
   close(boxOf(loRes, lo.root).h, 28, 'FONT_LO root height');
 
-  // HI metrics also shift bottom-aligned boxes: root line box 29 -> span y = 19.
+  // HI metrics also shift bottom-aligned boxes: line box 28 -> span y = 28 - 10 = 18.
   const hiBottom = baselineScene('bottom');
   const hiBottomRes = layoutScene(hiBottom.root, FONT_HI_OPT);
-  close(boxOf(hiBottomRes, hiBottom.ib).y, 19, 'FONT_HI bottom span y');
+  close(boxOf(hiBottomRes, hiBottom.ib).y, 18, 'FONT_HI bottom span y');
 });
 
 // ---------------------------------------------------------------------------
@@ -533,9 +544,11 @@ test('KT11 inner text baseline: single-line and wrapped two-line inline-block al
   close(boxOf(res3, outer3).lines[0].y, 18, 'overflow hidden multiline: sibling text line frame y = 38 - 20');
   close(boxOf(res3, root3).h, 46, 'overflow hidden multiline: root height');
 
-  // Inner text with other keywords: middle y = 17 (root 33), bottom y = 12,
-  // top y = 0 (outer single line span height 16, shared ascent 20).
-  for (const [keyword, expectedY, expectedRootH] of [['middle', 17, 33], ['bottom', 12, 28], ['top', 0, 28]]) {
+  // Inner text with other keywords: outer line shared_ascent = 20 (text 'A' line ascent),
+  // container x_height = 0.5 * fontSize 20 = 10 (x_height/2 = 5), inline-block span
+  // height 16 (outer/2 = 8). Kernel offset = shared_ascent - x_height/2 - outer/2
+  // = 20 - 5 - 8 = 7; bottom y = 28 - 16 = 12; top y = 0. All stay within 28px root line.
+  for (const [keyword, expectedY, expectedRootH] of [['middle', 7, 28], ['bottom', 12, 28], ['top', 0, 28]]) {
     const innerK = txt('hi');
     const ibK = el('span', { display: 'inline-block', fontSize: 10, lineHeight: '16px', verticalAlign: keyword }, [innerK]);
     const rootK = el('div', { width: 800, fontSize: 20, lineHeight: '28px' }, [txt('A'), ibK]);
@@ -575,7 +588,8 @@ test('KT11 style kernel handoff: CSS vertical-align keywords and numeric values 
     baseline: { y: 10, rootH: 28, word85: 1, unit: 0, bits: 0 },
     top: { y: 0, rootH: 28, word85: 3, unit: 0, bits: 0 },
     'text-top': { y: 0, rootH: 28, word85: 5, unit: 0, bits: 0 },
-    middle: { y: 20, rootH: 30, word85: 2, unit: 0, bits: 0 },
+    // M535 CSS 2.1 vertical-align:middle: y = shared_ascent 20 - x_height/2 5 - outer/2 5 = 10.
+    middle: { y: 10, rootH: 28, word85: 2, unit: 0, bits: 0 },
     bottom: { y: 18, rootH: 28, word85: 4, unit: 0, bits: 0 },
     'text-bottom': { y: 0, rootH: 28, word85: 6, unit: 0, bits: 0 },
     sub: { y: 14, rootH: 28, word85: 7, unit: 0, bits: 0 },
@@ -853,8 +867,8 @@ test('KT11 engine adapter/cache: layoutEngine + wasm adapter produce identical g
     const opts = { viewport: VIEWPORT, measureTextRun, ...FONT_LO_OPT };
     const r1 = engine.layoutTree(root, opts);
     const s1 = engine.getStats();
-    close(boxOf(r1, ib).y, 20, 'engine middle span y');
-    close(boxOf(r1, root).h, 30, 'engine middle root h');
+    close(boxOf(r1, ib).y, 10, 'engine middle span y');
+    close(boxOf(r1, root).h, 28, 'engine middle root h');
     close(boxOf(r1, t).w, 15, 'engine text width');
     assert.equal(s1.layoutPasses, 1, 'first pass runs layout');
     assert.equal(s1.cacheHits, 0);
@@ -870,7 +884,7 @@ test('KT11 engine adapter/cache: layoutEngine + wasm adapter produce identical g
     const s3 = engine.getStats();
     assert.notEqual(r3, r1, 'invalidateCache forces a fresh result');
     assert.equal(s3.layoutPasses, 2, 'invalidation runs a second layout pass');
-    close(boxOf(r3, ib).y, 20, 'post-invalidate middle span y');
+    close(boxOf(r3, ib).y, 10, 'post-invalidate middle span y');
   } finally {
     engine.dispose();
   }
@@ -880,7 +894,7 @@ test('KT11 engine adapter/cache: layoutEngine + wasm adapter produce identical g
     const res = adapter.layoutTree(root, { viewport: VIEWPORT, measureTextRun, ...FONT_LO_OPT });
     const ibBox = boxOf(res, ib);
     close(ibBox.x, 15, 'wasm adapter span x');
-    close(ibBox.y, 20, 'wasm adapter span y');
+    close(ibBox.y, 10, 'wasm adapter span y');
     close(ibBox.w, 30, 'wasm adapter span w');
     close(ibBox.h, 10, 'wasm adapter span h');
   } finally {
