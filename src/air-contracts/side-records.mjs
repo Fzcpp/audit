@@ -95,9 +95,12 @@
  *
  * - clipPath（BoxExtras 字段，M775）：resolver getBoxExtras 交付 parseClipPath
  *   符号形（polygon/inset/circle/ellipse）；normalizeBoxExtras 保留对象形。
- *   校验：validateClipPathInner 按四形、长度载体与关键字形校验，非负半径拒绝
- *   负值与 provablyNegative calc（与 parseClipLengthToken 同型）；未知 type
- *   在契约层拒绝（render-plan 对未知 type 的宽容克隆属消费侧回退，不在此定义）。
+ *   校验：validateClipPathInner 按四形、长度载体与关键字形校验，长度单位取
+ *   CLIP_LENGTH_UNITS（含生产方 LenUnit 可发射的 ch；ex 不列入），circle/ellipse
+ *   的 at 位置项接受 keyword / length / offset（{ type:'offset', keyword, offset }，
+ *   镜像 computed-style clipLengthToCss），非负半径拒绝负值与 provablyNegative
+ *   calc（与 parseClipLengthToken 同型）；未知 type 在契约层拒绝（render-plan
+ *   对未知 type 的宽容克隆属消费侧回退，不在此定义）。
  * - resolvedClipPath / clipBox（显式 clip 几何计算通道，M775；M833 补严；M240 移出 BoxExtras）：
  *   air-assembly attachResolvedClipPath 产出（resolveClipPathForBox 绝对 px
  *   几何 + 归一化参考盒）。二者是依赖布局盒的派生几何，没有 rev0 side 表槽位，
@@ -503,7 +506,7 @@ const MAX_TRACK_DEPTH = 8;
 const MAX_TRACK_LIST_LENGTH = 4096;
 const MAX_CALC_EXPRESSION_LENGTH = 4096;
 const MAX_CALC_DEPTH = 64;
-const CLIP_LENGTH_UNITS = Object.freeze(['px', '%', 'em', 'rem', 'vw', 'vh', 'calc']);
+const CLIP_LENGTH_UNITS = Object.freeze(['px', '%', 'em', 'rem', 'vw', 'vh', 'ch', 'calc']);
 const CLIP_RADIUS_KEYWORDS = Object.freeze(['closest-side', 'farthest-side', 'closest-corner', 'farthest-corner']);
 const CLIP_POSITION_KEYWORDS = Object.freeze(['left', 'right', 'top', 'bottom', 'center']);
 const CLIP_FILL_RULES = Object.freeze(['nonzero', 'evenodd']);
@@ -1922,6 +1925,7 @@ export function validateGridStyleRecord(record, options) {
 
 const CLIP_LENGTH_FIELDS = Object.freeze(['type', 'value', 'unit', 'expression']);
 const CLIP_KEYWORD_FIELDS = Object.freeze(['type', 'value']);
+const CLIP_OFFSET_FIELDS = Object.freeze(['type', 'keyword', 'offset']);
 const CLIP_POLYGON_FIELDS = Object.freeze(['type', 'fillRule', 'points']);
 const CLIP_INSET_FIELDS = Object.freeze(['type', 'top', 'right', 'bottom', 'left', 'round']);
 const CLIP_ROUND_FIELDS = Object.freeze(['horizontal', 'vertical']);
@@ -2023,6 +2027,18 @@ function validateClipPositionInner(position, label, errors, strict) {
       else if (typeof vRes.value !== 'string' || !CLIP_POSITION_KEYWORDS.includes(vRes.value)) {
         errors.push(`${itemLabel}.value must be one of ${CLIP_POSITION_KEYWORDS.join('|')}, got ${describeValue(vRes.value)}`);
       }
+    } else if (typeRes.value === 'offset') {
+      // Producer edge-offset position token: { type:'offset', keyword, offset }
+      // ({ type:'length', value, unit }); computed-style clipLengthToCss mirrors it.
+      checkUnknownFields(item, CLIP_OFFSET_FIELDS, itemLabel, strict, errors);
+      const kwRes = safeGet(item, 'keyword');
+      if (!kwRes.ok) errors.push(`${itemLabel}.keyword could not be read`);
+      else if (typeof kwRes.value !== 'string' || !CLIP_POSITION_KEYWORDS.includes(kwRes.value)) {
+        errors.push(`${itemLabel}.keyword must be one of ${CLIP_POSITION_KEYWORDS.join('|')}, got ${describeValue(kwRes.value)}`);
+      }
+      const offRes = safeGet(item, 'offset');
+      if (!offRes.ok) errors.push(`${itemLabel}.offset could not be read`);
+      else validateClipLengthInner(offRes.value, `${itemLabel}.offset`, errors, { nonNegative: false, strict });
     } else {
       validateClipLengthInner(item, itemLabel, errors, { nonNegative: false, strict });
     }
