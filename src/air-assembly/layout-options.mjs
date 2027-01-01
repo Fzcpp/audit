@@ -142,13 +142,22 @@
  *     side-entry fields, and the resolver computed box side channel
  *     (`entry.computedBox`, M240) as the fallback used only when the v2 row is
  *     absent (word 0) or undecodable (the legacy getBoxExtras record is no
- *     longer read here). Synthetic
+ *     longer read here). `word-spacing` has no StyleRecord v2 slot, so a
+ *     kernel-mode resolver's SCX1 computed-extras row
+ *     (`getComputedExtraStyle`, kind 1 px / kind 2 percentage number) is the
+ *     carrier: inherited em/% values are resolved against the declaring
+ *     ancestor's font-size (the kernel recomputes them per descendant).
+ *     Synthetic
  *     pseudo layout nodes (`{ pseudoOf, pseudo }`) resolve through
  *     `resolvePseudo` / `_lookupSideEntry(origin, pseudo)` and read the same
  *     v2 row / extras channels with the pseudo element. The hook is only exposed
  *     when the resolver can answer through one of those channels, and
  *     explicit caller hooks in `layoutOptions` or per-call context always
- *     win. M1375: `fontSize` is emitted as a finite px number from every
+ *     win. M926: a caller-supplied `getAspectRatio` hook owns the ratio —
+ *     `buildLayoutCallContext` clears the StyleRecord v2 ratio words
+ *     (ASPECT_RATIO_KIND / ASPECT_RATIO_VALUE) on the row copy it hands to the
+ *     engine so the engine's `onlyMissing` side-channel gate consults the
+ *     caller hook instead of the resolver-computed ratio word. M1375: `fontSize` is emitted as a finite px number from every
  *     channel (purpose-built accessor, computed StyleRecord slot, side entry
  *     `fontSize`, raw effective `font-size`, inherited parent): CSS strings
  *     (`"20px"`, `"1.25rem"`, `"1.5em"`, `"150%"`) convert to px once,
@@ -2383,6 +2392,130 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return undefined;
   }
 
+  // SCX1 computed-extras row (M112): the StyleRecord v2 has no `word-spacing`
+  // slot, so a kernel-mode resolver exposes computed word-spacing only on its
+  // SCX1 row (`getComputedExtraStyle`). Kind 0 is normal/unset (no
+  // declaration), kind 1 is a px value, kind 2 is the percentage number.
+  // CSS inherits the declaring element's COMPUTED px: the kernel recomputes
+  // inherited em/% declarations against each descendant's own font-size, so
+  // the adapter walks back to the declaring ancestor (same kind and same
+  // value, or the same value/font-size ratio for recomputed em lengths) and
+  // resolves the declaration against that ancestor's font-size.
+  function scxWordSpacingRow(node, viewport) {
+    if (!hasResolver || typeof resolver.getComputedExtraStyle !== 'function') return null;
+    if (!node || typeof node !== 'object') return null;
+    const accessor = callResolverAccessor('getComputedExtraStyle', node, viewport);
+    if (!accessor.present) return null;
+    const row = accessor.value;
+    if (!row || typeof row !== 'object') return null;
+    let kind;
+    let value;
+    try {
+      kind = row.wordSpacingKind;
+      value = row.wordSpacingValue;
+    } catch (_scxReadError) {
+      rethrowKernelFailure(_scxReadError);
+      return null;
+    }
+    if (kind !== 1 && kind !== 2) return null;
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) return null;
+    return { kind, value: numeric };
+  }
+
+  function v2FontSizeForNode(node) {
+    if (!hasResolver || typeof resolver.getStyleRecordV2 !== 'function') return undefined;
+    if (!node || typeof node !== 'object') return undefined;
+    let row = null;
+    try {
+      row = resolver.getStyleRecordV2(node, null);
+    } catch (_scxFontSizeError) {
+      rethrowKernelFailure(_scxFontSizeError);
+      row = null;
+    }
+    return row ? v2FontSizeOfRow(row) : undefined;
+  }
+
+  // Inline `word-spacing` is always the node's own declaration, but the
+  // kernel SCX1 row re-folds an inherited em/% factor against the child
+  // font-size, so an own re-declaration and an inherited value produce the
+  // same row. Resolve a visible inline declaration against this node's own
+  // font-size instead of letting the ancestor walk replace it.
+  function inlineOwnWordSpacing(node) {
+    const style = safeTextField(() => node && node.style);
+    if (!style || typeof style !== 'object') return undefined;
+    let raw;
+    try {
+      raw = typeof style.getPropertyValue === 'function' ? style.getPropertyValue('word-spacing') : undefined;
+    } catch (_inlineWordSpacingError) {
+      raw = undefined;
+    }
+    if (raw === undefined || raw === null || raw === '') {
+      raw = safeTextField(() => style.wordSpacing);
+    }
+    if (typeof raw !== 'string') return undefined;
+    const value = raw.trim();
+    return value ? value : undefined;
+  }
+
+  function ownRowWordSpacingPx(row, fs) {
+    if (row === null) return undefined;
+    if (row.kind === 1) return row.value;
+    return fs !== undefined && Number.isFinite(fs) && fs >= 0 ? (row.value / 100) * fs : undefined;
+  }
+
+  function computedExtraWordSpacingFor(node, viewport, fontSize) {
+    const inline = inlineOwnWordSpacing(node);
+    if (inline !== undefined) {
+      const low = inline.toLowerCase();
+      if (low === 'normal' || low === 'initial') return 0;
+      if (low !== 'inherit' && low !== 'unset') {
+        if (low.endsWith('%')) {
+          const pct = Number(low.slice(0, -1));
+          if (Number.isFinite(pct) && fontSize !== undefined && Number.isFinite(fontSize) && fontSize >= 0) {
+            return (pct / 100) * fontSize;
+          }
+        } else {
+          const px = spacingLengthToPx(inline, fontSize, rootFontSizeOf(node, viewport));
+          if (px !== undefined) return px;
+        }
+        // Unresolvable inline value (calc()/min()/...): the node's own SCX1
+        // row is its computed result; never replace it with an ancestor's.
+        return ownRowWordSpacingPx(scxWordSpacingRow(node, viewport), fontSize);
+      }
+    }
+    let current = node;
+    let currentRow = scxWordSpacingRow(current, viewport);
+    if (currentRow === null) return undefined;
+    let currentFs = fontSize;
+    const seen = new Set();
+    for (let guard = 0; guard < 256; guard += 1) {
+      if (seen.has(current)) break;
+      seen.add(current);
+      const parent = safeTextField(() => current.parentNode);
+      if (!parent || typeof parent !== 'object') break;
+      const parentRow = scxWordSpacingRow(parent, viewport);
+      if (parentRow === null || parentRow.kind !== currentRow.kind) break;
+      const parentFs = v2FontSizeForNode(parent);
+      if (currentRow.kind === 2) {
+        if (parentRow.value !== currentRow.value) break;
+      } else {
+        const sameValue = parentRow.value === currentRow.value;
+        const sameRatio = currentFs !== undefined && parentFs !== undefined
+          && currentFs > 0 && parentFs > 0
+          && Math.abs(parentRow.value / parentFs - currentRow.value / currentFs) <= 1e-6;
+        if (!sameValue && !sameRatio) break;
+      }
+      current = parent;
+      currentRow = parentRow;
+      currentFs = parentFs;
+    }
+    if (currentRow.kind === 1) return currentRow.value;
+    return currentFs !== undefined && Number.isFinite(currentFs) && currentFs >= 0
+      ? (currentRow.value / 100) * currentFs
+      : undefined;
+  }
+
   function textStyleFor(node, viewport, validation) {
     if (!hasResolver || !node || typeof node !== 'object') return undefined;
     try {
@@ -2948,6 +3081,14 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         const inherited = inheritedWordSpacingPx();
         if (inherited !== undefined) out.wordSpacing = inherited;
       }
+      // Kernel-mode resolvers expose the computed word-spacing only on their
+      // SCX1 computed-extras row (the StyleRecord v2 has no word-spacing slot
+      // and there is no side entry). Read that carrier instead of dropping
+      // the declaration; explicit own declarations above still win.
+      if (out.wordSpacing === undefined && !own.has('word-spacing')) {
+        const scxWordSpacing = computedExtraWordSpacingFor(node, viewport, fontSize);
+        if (scxWordSpacing !== undefined) out.wordSpacing = scxWordSpacing;
+      }
       return Object.keys(out).length > 0 ? out : undefined;
     } catch (textStyleError) {
       if (textStyleError instanceof ValueCoreAdapterError) throw textStyleError;
@@ -3090,11 +3231,55 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   return hooks;
 }
 
+function withoutV2AspectRatio(row) {
+  if (!row || typeof row !== 'object') return row;
+  let source = null;
+  if (row instanceof Uint32Array) {
+    source = row;
+  } else if (row.u32 instanceof Uint32Array) {
+    source = row.u32;
+  } else if (ArrayBuffer.isView(row) && typeof row.length === 'number' && row.BYTES_PER_ELEMENT === 4) {
+    source = new Uint32Array(row.buffer, row.byteOffset, row.length);
+  }
+  if (!source || source.length < STYLE_RECORD_V2_STRIDE_WORDS) return row;
+  const copy = new Uint32Array(source);
+  copy[STYLE_V2_WORD.ASPECT_RATIO_KIND] = 0;
+  copy[STYLE_V2_WORD.ASPECT_RATIO_VALUE] = 0;
+  if (row instanceof Uint32Array) return copy;
+  if (row.u32 instanceof Uint32Array) return { ...row, u32: copy };
+  return copy;
+}
+
+// M926: the caller's `getAspectRatio` hook only owns the ratio for the nodes
+// it actually answers for. A selective hook (e.g. only `.card`) that returns
+// undefined/null/'' for a node must leave the resolver's computed ratio word
+// intact so the engine keeps that node's declared aspect-ratio instead of
+// dropping it. Mirrors the engine's own `hooked !== undefined && hooked !==
+// null && hooked !== ''` gate (rust-layout.mjs applySideChannelOverrides).
+function aspectRatioHookYieldsValue(hook, node, pseudoElement) {
+  if (typeof hook !== 'function') return false;
+  let value;
+  try {
+    value = pseudoElement === null || pseudoElement === undefined
+      ? hook(node)
+      : hook(node, pseudoElement);
+  } catch (hookError) {
+    rethrowKernelFailure(hookError);
+    return false;
+  }
+  return value !== undefined && value !== null && value !== '';
+}
+
 /**
  * Merge resolver-backed hooks into a `layoutTree(root, callOptions)` call context. Hooks already
  * present on the call context or in the user's `layoutOptions` win; explicit `rootFontSize`
  * (non-null) in `layoutOptions` or in the per-call context also suppresses the
  * resolver-derived root font size hook.
+ *
+ * A caller-supplied `getAspectRatio` hook owns the ratio: the StyleRecord v2 ratio words
+ * (ASPECT_RATIO_KIND / ASPECT_RATIO_VALUE) are cleared on the row copy handed to the engine so
+ * the engine's side-channel hook path (`onlyMissing`) consults the caller hook instead of the
+ * resolver-computed ratio word.
  *
  * `options.pseudoEnabled === false` omits resolver-backed `getPseudoStyle` / `getPseudoContent`
  * injection (used when the resolver captured no pseudo rules), keeping the legacy layout path.
@@ -3123,7 +3308,32 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
     : null;
   // M790: explicit caller hooks/defaults always win over the resolver-backed
   // text-overflow adapter (engine backfills `layoutOptions.textOverflow`).
-  if (
+  // M926: a caller-supplied `getAspectRatio` hook owns the ratio. The
+  // resolver-computed StyleRecord v2 ratio words (73/74) would otherwise
+  // satisfy the engine's `onlyMissing` side-channel gate and shadow the
+  // caller hook, so the row handed to the engine has those two words cleared.
+  // The caller's own `getStyleRecordV2` provider (per-call or layoutOptions)
+  // still supplies every other word; only the ratio words are masked.
+  const callerAspectRatioHook = typeof call.getAspectRatio === 'function'
+    ? call.getAspectRatio
+    : (typeof user.getAspectRatio === 'function' ? user.getAspectRatio : null);
+  if (callerAspectRatioHook !== null) {
+    const rowSource = typeof call.getStyleRecordV2 === 'function'
+      ? call.getStyleRecordV2
+      : (typeof user.getStyleRecordV2 === 'function'
+        ? user.getStyleRecordV2
+        : (typeof hooks.getStyleRecordV2 === 'function'
+          ? (node, pseudoElement) => hooks.getStyleRecordV2(node, pseudoElement)
+          : null));
+    if (rowSource !== null) {
+      call.getStyleRecordV2 = (node, pseudoElement) => {
+        const row = rowSource(node, pseudoElement);
+        return aspectRatioHookYieldsValue(callerAspectRatioHook, node, pseudoElement)
+          ? withoutV2AspectRatio(row)
+          : row;
+      };
+    }
+  } else if (
     typeof hooks.getStyleRecordV2 === 'function'
     && typeof call.getStyleRecordV2 !== 'function'
     && typeof user.getStyleRecordV2 !== 'function'

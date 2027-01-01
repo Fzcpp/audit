@@ -63,7 +63,7 @@ function findByClass(node, cls) {
 }
 
 // 1a (P1): inherited line-height <em> length inherits the parent's computed px.
-test('M1057 inherited line-height em length inherits computed px at every depth', { todo: 'kernel style carrier gap: line-height em resolves against the parent font-size, inherited %/em letter-spacing folds against the viewport width (no declaring-ancestor slot), and word-spacing is absent from getTextStyle; filed as finding' }, () => {
+test('M1057 inherited line-height em length inherits computed px at every depth', { todo: 'kernel style carrier gap (Rust): line-height em folds against the parent font-size (1.5em at 20px emits 24px = 1.5*16) instead of the element own font-size; needs the style-kernel line-height emitter to resolve em against own font-size' }, () => {
   const { doc, hooks } = setup(
     '<div class="p"><span class="c">x</span></div>'
     + '<div class="gp"><div class="mid"><span class="gc">y</span></div></div>',
@@ -84,7 +84,7 @@ test('M1057 inherited line-height em length inherits computed px at every depth'
 });
 
 // 1a counterpart: inherited % line-height length behaves the same way.
-test('M1057 inherited line-height % length inherits computed px at every depth', { todo: 'kernel style carrier gap: line-height em resolves against the parent font-size, inherited %/em letter-spacing folds against the viewport width (no declaring-ancestor slot), and word-spacing is absent from getTextStyle; filed as finding' }, () => {
+test('M1057 inherited line-height % length inherits computed px at every depth', { todo: 'kernel style carrier gap (Rust): descendants inherit the raw percentage line-height and recompute it against their own font-size (150% at 30px emits 45px) instead of inheriting the declaring ancestor computed 30px; needs a computed-px line-height inheritance carrier in the style kernel' }, () => {
   const { doc, hooks } = setup(
     '<div class="gp"><div class="mid"><span class="gc">y</span></div></div>',
     [
@@ -117,7 +117,7 @@ test('M1057 inherited unitless line-height factor applies per-element font-size 
 
 // 1b (P1): multi-generation inherited letter-spacing % never hits the
 // resolver's viewport-width slot (80px at VP width 800).
-test('M1057 inherited letter-spacing % resolves at declaring ancestor, identical through 3 generations', { todo: 'kernel style carrier gap: line-height em resolves against the parent font-size, inherited %/em letter-spacing folds against the viewport width (no declaring-ancestor slot), and word-spacing is absent from getTextStyle; filed as finding' }, () => {
+test('M1057 inherited letter-spacing % resolves at declaring ancestor, identical through 3 generations', { todo: 'kernel style carrier gap (Rust): letter-spacing percentage folds against the viewport width (10% at 800px viewport emits 80px) instead of the element font-size (2px); needs the style-kernel letter-spacing resolver to use a font-size percent base' }, () => {
   const { doc, hooks } = setup(
     '<div class="gp"><div class="p"><span class="c">x</span></div></div>',
     [
@@ -159,7 +159,7 @@ test('M1057 inherited letter-spacing em/rem lengths keep declaring px through ge
 
 // P2: word-spacing IS inherited (CSS Text 3) — children inherit the
 // declaring computed px even when the resolver record omits it.
-test('M1057 word-spacing inherits computed px through generations; explicit inherit and own 0 work', { todo: 'kernel style carrier gap: line-height em resolves against the parent font-size, inherited %/em letter-spacing folds against the viewport width (no declaring-ancestor slot), and word-spacing is absent from getTextStyle; filed as finding' }, () => {
+test('M1057 word-spacing inherits computed px through generations; explicit inherit and own 0 work', () => {
   const { doc, hooks } = setup(
     '<div class="p"><span class="plain">a</span><span class="inh">b</span><span class="zero">c</span><span class="own">d</span></div>'
     + '<div class="ep2"><div class="emid"><span class="einh">e</span></div></div>',
@@ -187,7 +187,7 @@ test('M1057 word-spacing inherits computed px through generations; explicit inhe
 });
 
 // word-spacing % must resolve against the declaring element's font-size.
-test('M1057 inherited word-spacing % resolves against declaring font-size at every depth', { todo: 'kernel style carrier gap: line-height em resolves against the parent font-size, inherited %/em letter-spacing folds against the viewport width (no declaring-ancestor slot), and word-spacing is absent from getTextStyle; filed as finding' }, () => {
+test('M1057 inherited word-spacing % resolves against declaring font-size at every depth', () => {
   const { doc, hooks } = setup(
     '<div class="gp"><div class="mid"><span class="gc">x</span></div></div>',
     [
@@ -262,7 +262,7 @@ test('M1057 calc() letter-spacing stays the inherited value through a non-declar
 
 // Round-1 P1 residue: calc() line-height inherits identically at every
 // depth (the resolver-folded slot), never jumping mid-chain.
-test('M1057 calc() line-height is identical at every depth (no mid-chain jump)', { todo: 'kernel style carrier gap: line-height em resolves against the parent font-size, inherited %/em letter-spacing folds against the viewport width (no declaring-ancestor slot), and word-spacing is absent from getTextStyle; filed as finding' }, () => {
+test('M1057 calc() line-height is identical at every depth (no mid-chain jump)', { todo: 'kernel style carrier gap (Rust): a calc() line-height is re-folded per descendant against its own font-size (32px at 20px font emits 40px at 30px font) instead of inheriting the declaring ancestor computed px; same computed-px line-height inheritance carrier as the percentage case' }, () => {
   const { doc, hooks } = setup(
     '<div class="gp"><div class="m"><span class="gc">y</span></div></div>',
     [
@@ -279,10 +279,11 @@ test('M1057 calc() line-height is identical at every depth (no mid-chain jump)',
   assert.equal(lh('gc'), gp, 'grandchild inherits the identical computed px (no 32/32/40 depth jump)');
 });
 
-// Round-1 P1 residue: word-spacing has no resolver slot, so a calc()
-// declaration yields `undefined` at the declaring ancestor — and the
-// grandparent value must never leak through it to descendants.
-test('M1057 calc() word-spacing never leaks the grandparent value past the declaring ancestor', { todo: 'kernel style carrier gap: line-height em resolves against the parent font-size, inherited %/em letter-spacing folds against the viewport width (no declaring-ancestor slot), and word-spacing is absent from getTextStyle; filed as finding' }, () => {
+// Round-1 P1 residue: word-spacing has no v2 slot, but the kernel SCX1
+// computed-extras row carries the folded calc() px — the declaring
+// ancestor resolves 5px and descendants inherit that identical px; the
+// grandparent 7px must never leak through it.
+test('M1057 calc() word-spacing never leaks the grandparent value past the declaring ancestor', () => {
   const { doc, hooks } = setup(
     '<div class="gp"><div class="p"><span class="c">x</span></div></div>',
     [
@@ -294,8 +295,8 @@ test('M1057 calc() word-spacing never leaks the grandparent value past the decla
   const root = doc.documentElement;
   const ws = (cls) => hooks.getTextStyle(findByClass(root, cls), VP).wordSpacing;
   assert.equal(ws('gp'), 7, 'grandparent own 7px');
-  assert.equal(ws('p'), undefined, 'calc() word-spacing has no slot to fall back to');
-  assert.equal(ws('c'), undefined, 'descendant stays undefined — never the grandparent 7px past the calc declaration');
+  assert.equal(ws('p'), 5, 'calc(0.25em) at 20px folds through the SCX1 computed-extras carrier to 5px');
+  assert.equal(ws('c'), 5, 'descendant inherits the declaring ancestor 5px — never the grandparent 7px past the calc declaration');
 });
 
 // Counter-case: an INVALID (bogus) mid-chain value is dropped at parse
@@ -316,8 +317,57 @@ test('M1057 invalid bogus mid-chain letter-spacing still inherits the grandparen
   assert.equal(hooks.getTextStyle(findByClass(root, 'c'), VP).letterSpacing, 5, 'descendant inherits 5px (bogus never declared)');
 });
 
+// P2-1 (round 3): an INLINE own word-spacing re-declaration is visible to the
+// adapter (node.style), so the carrier resolves it against the node's own
+// font-size instead of letting the ancestor walk replace it with the parent's
+// computed px.
+test('M1057 inline own word-spacing em keeps the own computed value at the node font-size', () => {
+  const { doc, hooks } = setup(
+    '<div class="p"><span class="c" style="font-size:40px;word-spacing:0.5em">x</span></div>',
+    [
+      decls('.p', [['font-size', '20px'], ['word-spacing', '0.5em']], 0),
+    ],
+  );
+  const root = doc.documentElement;
+  const ws = (cls) => hooks.getTextStyle(findByClass(root, cls), VP).wordSpacing;
+  assert.equal(ws('p'), 10, 'parent own 0.5em * 20px = 10px');
+  assert.equal(ws('c'), 20, 'inline own 0.5em * 40px = 20px (never the parent 10px)');
+});
+
+// P2-1 (round 2): a RULE-declared descendant that RE-DECLARES the same em/%
+// factor at a different font-size owns its own computed word-spacing. The
+// kernel's SCX1 row reports the correct own computed value (20px / 25%), but
+// the row has no own-vs-inherited discriminator, so an inherited em/% re-folded
+// against the child font-size is byte-identical to an own re-declaration of the
+// same factor (the kernel facade exposes no matched-rule channel, so only
+// inline declarations are visible to the adapter). The ancestor walk therefore
+// cannot tell them apart and overrides the node's own computed value with the
+// ancestor's (10px instead of 20px, 5px instead of 10px). Genuine Rust carrier
+// gap: the SCX1 row needs an own-declaration flag (e.g. wordSpacingDeclared
+// bit) or the emitter must fold inherited em/% against the declaring ancestor
+// before emission; until then these exact CSS assertions stay as a non-vacuous
+// todo.
+test('M1057 own word-spacing em/% re-declared at a different font-size keeps the own computed value', { todo: 'kernel style carrier gap (Rust): the SCX1 computed-extras row has no own-vs-inherited word-spacing discriminator (an inherited em/% re-folded against the child font-size is identical to an own re-declaration of the same factor), so the adapter ancestor walk returns the parent px (10/5) instead of the node own computed value (20/10); needs a declared-word-spacing bit in SCX1 or declaring-ancestor folding in the style-kernel emitter' }, () => {
+  const { doc, hooks } = setup(
+    '<div class="p"><span class="c">x</span></div>'
+    + '<div class="gp"><span class="gc">y</span></div>',
+    [
+      decls('.p', [['font-size', '20px'], ['word-spacing', '0.5em']], 0),
+      decls('.c', [['font-size', '40px'], ['word-spacing', '0.5em']], 1),
+      decls('.gp', [['font-size', '20px'], ['word-spacing', '25%']], 2),
+      decls('.gc', [['font-size', '40px'], ['word-spacing', '25%']], 3),
+    ],
+  );
+  const root = doc.documentElement;
+  const ws = (cls) => hooks.getTextStyle(findByClass(root, cls), VP).wordSpacing;
+  assert.equal(ws('p'), 10, 'parent own 0.5em * 20px = 10px');
+  assert.equal(ws('c'), 20, 'own re-declared 0.5em * 40px = 20px (never the parent 10px)');
+  assert.equal(ws('gp'), 5, 'parent own 25% of 20px = 5px');
+  assert.equal(ws('gc'), 10, 'own re-declared 25% of 40px = 10px (never the parent 5px)');
+});
+
 // unset on an inherited property behaves as inherit (TEXT_INHERITED_PROPS).
-test('M1057 unset word-spacing inherits (inherited property); unset letter-spacing inherits too', { todo: 'kernel style carrier gap: line-height em resolves against the parent font-size, inherited %/em letter-spacing folds against the viewport width (no declaring-ancestor slot), and word-spacing is absent from getTextStyle; filed as finding' }, () => {
+test('M1057 unset word-spacing inherits (inherited property); unset letter-spacing inherits too', () => {
   const { doc, hooks } = setup(
     '<div class="p"><span class="ws">a</span><span class="ls">b</span></div>',
     [

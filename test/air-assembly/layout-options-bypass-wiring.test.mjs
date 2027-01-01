@@ -491,7 +491,7 @@ test('M926 buildLayoutCallContext injects bypass hooks only without explicit cal
   assert.equal(withCall.getFlexOrder, callOrder, 'per-call getFlexOrder wins');
 });
 
-test('M926 explicit caller getAspectRatio wins over the resolver declaration in laid-out boxes', { todo: 'kernel aspect-ratio caller-hook precedence: the kernel StyleRecord v2 ratio word (3/4) is authoritative and the caller getAspectRatio hook (3/1) does not override it, so the card lays out h=80 instead of 20; filed as finding' }, () => {
+test('M926 explicit caller getAspectRatio wins over the resolver declaration in laid-out boxes', () => {
   const { doc, resolver, hooks } = setup('<div class="card"></div>', [
     decls({ selector: '.card', declarations: [['width', '60px'], ['aspect-ratio', '3 / 4']] }),
   ]);
@@ -507,6 +507,20 @@ test('M926 caller getAspectRatio fills boxes whose computed record carries no ra
   const card = findByClass(doc.documentElement, 'card');
   const res = layoutWithHooks(doc, resolver, hooks, { getAspectRatio: () => '3 / 1' });
   assert.equal(res.nodes.get(card).h, 20, 'caller ratio 3/1 applies when the record carries no ratio (60 * 1/3)');
+});
+
+test('M926 selective caller getAspectRatio hook leaves resolver ratios intact for nodes it does not answer for', () => {
+  const { doc, resolver, hooks } = setup('<div class="card"></div><div class="other"></div>', [
+    decls({ selector: '.card', declarations: [['width', '60px'], ['aspect-ratio', '3 / 4']] }),
+    decls({ selector: '.other', declarations: [['width', '60px'], ['aspect-ratio', '1 / 2']] }, 1),
+  ]);
+  const card = findByClass(doc.documentElement, 'card');
+  const other = findByClass(doc.documentElement, 'other');
+  const res = layoutWithHooks(doc, resolver, hooks, {
+    getAspectRatio: (node) => (findByClass(node, 'card') ? '3 / 1' : undefined),
+  });
+  assert.equal(res.nodes.get(card).h, 20, 'hook answer 3/1 overrides the resolver 3/4 (60 * 1/3)');
+  assert.equal(res.nodes.get(other).h, 120, 'hook returning undefined keeps the resolver 1/2 ratio (60 * 2)');
 });
 
 test('M926 never-throws when resolver / side table is absent or hostile', () => {
