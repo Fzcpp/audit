@@ -538,7 +538,63 @@ function compileFontKeyPlan(font) {
 // independent of plan object identity).
 const FONT_KEY_PLAN_CACHE = new WeakMap();
 
-function compileFontKeyPlanCached(font) {
+// GLYPHKEY: emitGlyphQuads callers (runtime.mjs) hand over a fresh font
+// descriptor object on every call, so the WeakMap above misses each frame and
+// the prefixes/signature would be rebuilt per call. A bounded descriptor-field
+// intern table maps equal field tuples to one canonical plan object, so the
+// per-atlas (plan, codePoint) resolve tables stay valid across fresh font
+// objects and key compilation runs once per distinct descriptor. FIFO-evicts
+// the oldest plan past FONT_KEY_PLAN_INTERN_LIMIT (bounded memory).
+const FONT_KEY_PLAN_INTERN = new Map();
+const FONT_KEY_PLAN_INTERN_LIMIT = 64;
+
+function fontPlanFieldPiece(value) {
+  if (value === undefined) return 'u';
+  if (value === null) return 'l';
+  const type = typeof value;
+  if (type === 'string') return `s${value.length}:${value}`;
+  if (type === 'number') return `n${Object.is(value, -0) ? '-0' : String(value)}`;
+  if (type === 'boolean') return value ? 'bt' : 'bf';
+  return null;
+}
+
+function fontPlanInternKey(rawFamily, rawFontFamily, rawWeight, rawStyle, rawSizePx, rawFontSizePx, rawKeyPrefix, rawCacheKey) {
+  const p0 = fontPlanFieldPiece(rawFamily);
+  const p1 = fontPlanFieldPiece(rawFontFamily);
+  const p2 = fontPlanFieldPiece(rawWeight);
+  const p3 = fontPlanFieldPiece(rawStyle);
+  const p4 = fontPlanFieldPiece(rawSizePx);
+  const p5 = fontPlanFieldPiece(rawFontSizePx);
+  const p6 = fontPlanFieldPiece(rawKeyPrefix);
+  const p7 = fontPlanFieldPiece(rawCacheKey);
+  if (p0 === null || p1 === null || p2 === null || p3 === null
+    || p4 === null || p5 === null || p6 === null || p7 === null) return null;
+  return `${p0}\u0001${p1}\u0001${p2}\u0001${p3}\u0001${p4}\u0001${p5}\u0001${p6}\u0001${p7}`;
+}
+
+function buildFontKeyPlan(font, rawFamily, rawFontFamily, rawWeight, rawStyle, rawSizePx, rawFontSizePx, rawKeyPrefix, rawCacheKey) {
+  const prefixes = compileFontKeyPlan(font);
+  let signature = '';
+  for (let i = 0; i < prefixes.length; i += 1) {
+    const prefix = prefixes[i];
+    const piece = `${prefix.length}:${prefix}`;
+    signature = i === 0 ? piece : `${signature}|${piece}`;
+  }
+  return {
+    prefixes,
+    signature,
+    rawFamily,
+    rawFontFamily,
+    rawWeight,
+    rawStyle,
+    rawSizePx,
+    rawFontSizePx,
+    rawKeyPrefix,
+    rawCacheKey,
+  };
+}
+
+function compileFontKeyPlanCached(font, stats) {
   if (!font || typeof font !== 'object') return null;
   const rawFamily = safeGet(font, 'family');
   const rawFontFamily = safeGet(font, 'fontFamily');
@@ -560,25 +616,23 @@ function compileFontKeyPlanCached(font) {
     && Object.is(cached.rawCacheKey, rawCacheKey)) {
     return cached;
   }
-  const prefixes = compileFontKeyPlan(font);
-  let signature = '';
-  for (let i = 0; i < prefixes.length; i += 1) {
-    const prefix = prefixes[i];
-    const piece = `${prefix.length}:${prefix}`;
-    signature = i === 0 ? piece : `${signature}|${piece}`;
+  const internKey = fontPlanInternKey(rawFamily, rawFontFamily, rawWeight, rawStyle, rawSizePx, rawFontSizePx, rawKeyPrefix, rawCacheKey);
+  let plan;
+  if (internKey !== null) {
+    plan = FONT_KEY_PLAN_INTERN.get(internKey);
+    if (plan !== undefined) {
+      if (stats) stats.planInternHits += 1;
+    } else {
+      plan = buildFontKeyPlan(font, rawFamily, rawFontFamily, rawWeight, rawStyle, rawSizePx, rawFontSizePx, rawKeyPrefix, rawCacheKey);
+      if (stats) stats.planInternMisses += 1;
+      if (FONT_KEY_PLAN_INTERN.size >= FONT_KEY_PLAN_INTERN_LIMIT) {
+        FONT_KEY_PLAN_INTERN.delete(FONT_KEY_PLAN_INTERN.keys().next().value);
+      }
+      FONT_KEY_PLAN_INTERN.set(internKey, plan);
+    }
+  } else {
+    plan = buildFontKeyPlan(font, rawFamily, rawFontFamily, rawWeight, rawStyle, rawSizePx, rawFontSizePx, rawKeyPrefix, rawCacheKey);
   }
-  const plan = {
-    prefixes,
-    signature,
-    rawFamily,
-    rawFontFamily,
-    rawWeight,
-    rawStyle,
-    rawSizePx,
-    rawFontSizePx,
-    rawKeyPrefix,
-    rawCacheKey,
-  };
   FONT_KEY_PLAN_CACHE.set(font, plan);
   return plan;
 }
@@ -1170,6 +1224,8 @@ export function createGlyphAtlas(options = {}) {
   const FALLBACK_MEMO_LIMIT = 4096;
   function invalidateLookupMemo() {
     fallbackKeyMemo.clear();
+    fontKeyRecordBuckets.clear();
+    fontKeyBucketList.length = 0;
   }
   const placements = [];
   // O(1) placement removal (M52 round 2): each placement carries its index in
@@ -1197,30 +1253,83 @@ export function createGlyphAtlas(options = {}) {
   // Monotonic mutation counter exposed to emitGlyphQuads' per-call lookup memo:
   // any table change (add/replace/clear/evict/alias) invalidates cached hits.
   let mutationVersion = 0;
-  // Persistent code-point resolution memo (fast path only): candidate-key
-  // signature → (cp*5 + phase slot) → live record | null. The signature encodes
-  // the exact font key candidates of the call (primary + fallback chain), so a
-  // scale/style/font change lands in a different table; every table mutation
-  // bumps mutationVersion and drops all cached entries, so repack, eviction,
-  // alias registration, preset load and clear() can never resolve a stale
-  // record. Entries hold record references (never GlyphInfo objects), so each
-  // lookup still returns a fresh public GlyphInfo.
-  const RESOLVE_MEMO_TABLE_LIMIT = 4096;
-  const RESOLVE_MEMO_SIGNATURE_LIMIT = 64;
-  const resolveMemo = new Map();
-  let resolveMemoVersion = -1;
-  function resolveMemoTable(signature) {
-    if (resolveMemoVersion !== mutationVersion) {
-      resolveMemo.clear();
-      resolveMemoVersion = mutationVersion;
-    }
-    let table = resolveMemo.get(signature);
+  // GLYPHKEY: bounded two-level (fontKey → Map<codePointSlot, entry>) record cache.
+  // - Outer key is the canonical interned font key plan object (or a canonical
+  //   fallback-chain plan-key token), never a freshly concatenated string per glyph.
+  // - Inner key is the integer codePoint slot (cp*5 + phase slot), never a string.
+  // - Positive entries hold internal record references and are verified on hit by
+  //   one O(1) authoritative check: glyphs.get(rec.key) === rec (record still owns
+  //   its slot in the authoritative glyph Map — not evicted or replaced).
+  // - Negative entries (entry.rec === null) are verified by mutationVersion equality:
+  //   every glyph insertion, page alloc, eviction (clearDynamicPage), alias insert,
+  //   preset load and clear() bumps mutationVersion, invalidating stale misses.
+  // - Bounds: at most GLYPH_RECORD_FONT_BUCKET_LIMIT (8) fontKey buckets and
+  //   GLYPH_RECORD_BUCKET_ENTRY_LIMIT (8192) entries per bucket; exceeding buckets
+  //   evicts the oldest bucket, exceeding per-bucket entries clears that bucket.
+  const GLYPH_RECORD_FONT_BUCKET_LIMIT = 8;
+  const GLYPH_RECORD_BUCKET_ENTRY_LIMIT = 8192;
+  const fontKeyRecordBuckets = new Map();
+  const fontKeyBucketList = [];
+  // Per-instance GLYPHKEY cache counters (never shared across atlas instances).
+  const glyphKeyCacheStats = {
+    planInternHits: 0,
+    planInternMisses: 0,
+    recordCacheHits: 0,
+    recordCacheMisses: 0,
+    bucketEvictions: 0,
+    entryEvictions: 0,
+  };
+  function readGlyphKeyCacheStats() {
+    return {
+      planInternHits: glyphKeyCacheStats.planInternHits,
+      planInternMisses: glyphKeyCacheStats.planInternMisses,
+      planInternSize: FONT_KEY_PLAN_INTERN.size,
+      recordCacheHits: glyphKeyCacheStats.recordCacheHits,
+      recordCacheMisses: glyphKeyCacheStats.recordCacheMisses,
+      bucketEvictions: glyphKeyCacheStats.bucketEvictions,
+      entryEvictions: glyphKeyCacheStats.entryEvictions,
+    };
+  }
+  function resetGlyphKeyCacheStats() {
+    glyphKeyCacheStats.planInternHits = 0;
+    glyphKeyCacheStats.planInternMisses = 0;
+    glyphKeyCacheStats.recordCacheHits = 0;
+    glyphKeyCacheStats.recordCacheMisses = 0;
+    glyphKeyCacheStats.bucketEvictions = 0;
+    glyphKeyCacheStats.entryEvictions = 0;
+  }
+  function recordCacheBucketFor(planKey) {
+    let table = fontKeyRecordBuckets.get(planKey);
     if (table === undefined) {
-      if (resolveMemo.size >= RESOLVE_MEMO_SIGNATURE_LIMIT) resolveMemo.clear();
       table = new Map();
-      resolveMemo.set(signature, table);
+      fontKeyRecordBuckets.set(planKey, table);
+      if (fontKeyRecordBuckets.size > GLYPH_RECORD_FONT_BUCKET_LIMIT) {
+        const oldest = fontKeyBucketList.shift();
+        fontKeyRecordBuckets.delete(oldest);
+        glyphKeyCacheStats.bucketEvictions += 1;
+      }
+      fontKeyBucketList.push(planKey);
     }
     return table;
+  }
+
+  // Interns fallback-chain candidate plans into a bounded set of canonical key tokens
+  // so (primaryPlan, fallbackChain) combinations reuse one cache bucket per unique
+  // candidate signature without per-call string concatenation on cache hits.
+  const CHAIN_PLAN_KEY_LIMIT = 32;
+  const chainPlanKeys = new Map();
+  function chainPlanKey(plan, fallbackPlanList) {
+    if (fallbackPlanList.length === 0) return plan;
+    const parts = [plan.signature];
+    for (let i = 0; i < fallbackPlanList.length; i += 1) parts.push(fallbackPlanList[i].signature);
+    const sig = parts.join('\u0002');
+    let token = chainPlanKeys.get(sig);
+    if (token === undefined) {
+      if (chainPlanKeys.size >= CHAIN_PLAN_KEY_LIMIT) chainPlanKeys.clear();
+      token = { signature: sig };
+      chainPlanKeys.set(sig, token);
+    }
+    return token;
   }
 
   function makePage({
@@ -2038,24 +2147,37 @@ export function createGlyphAtlas(options = {}) {
   Object.defineProperty(atlasApi, ATLAS_FAST, {
     value: {
       getRecord: fastGetRecord,
-      // Persistent per-atlas code-point resolution memo (emitGlyphQuads fast
-      // path): keyed by the call's candidate-key signature plus the (cp, phase)
-      // slot, dropped wholesale whenever mutationVersion moves (add/replace/
-      // eviction/alias/preset load/clear), so repack, eviction, font unload or
-      // a scale change can never resolve a stale record. A fresh resolve
-      // already touched the hit record through getRecord; cached hits touch
-      // here so LRU order matches the uncached path.
-      resolveCodePoint(signature, memoKey, rawChar, cp, font, primaryPrefixes, fallbackEntries, fallbackCount, glyphPhase, phaseSuffix) {
-        const table = resolveMemoTable(signature);
-        let rec = table.get(memoKey);
-        if (rec === undefined) {
-          rec = resolveCodePointGlyph(fastLookup, rawChar, cp, font, primaryPrefixes, fallbackEntries, fallbackCount, glyphPhase, phaseSuffix);
-          if (table.size >= RESOLVE_MEMO_TABLE_LIMIT) table.clear();
-          table.set(memoKey, rec);
-          return rec;
+      resolveCodePoint(planKey, memoKey, rawChar, cp, font, primaryPrefixes, fallbackEntries, fallbackCount, glyphPhase, phaseSuffix) {
+        const table = recordCacheBucketFor(planKey);
+        const entry = table.get(memoKey);
+        if (entry !== undefined) {
+          const rec = entry.rec;
+          if (rec !== null) {
+            if (glyphs.get(rec.key) === rec) {
+              glyphKeyCacheStats.recordCacheHits += 1;
+              rec.lastUsed = ++clock;
+              return rec;
+            }
+          } else if (entry.version === mutationVersion) {
+            glyphKeyCacheStats.recordCacheHits += 1;
+            return null;
+          }
+          // Stale slot reference or stale negative entry: recompute and overwrite.
         }
-        if (rec) rec.lastUsed = ++clock;
+        glyphKeyCacheStats.recordCacheMisses += 1;
+        const rec = resolveCodePointGlyph(fastLookup, rawChar, cp, font, primaryPrefixes, fallbackEntries, fallbackCount, glyphPhase, phaseSuffix);
+        if (table.size >= GLYPH_RECORD_BUCKET_ENTRY_LIMIT && !table.has(memoKey)) {
+          table.clear();
+          glyphKeyCacheStats.entryEvictions += 1;
+        }
+        table.set(memoKey, { rec, version: mutationVersion });
         return rec;
+      },
+      chainPlanKey(plan, fallbackPlanList) {
+        return chainPlanKey(plan, fallbackPlanList);
+      },
+      cacheStats() {
+        return glyphKeyCacheStats;
       },
       touch(rec) {
         rec.lastUsed = ++clock;
@@ -2065,6 +2187,21 @@ export function createGlyphAtlas(options = {}) {
       },
     },
     enumerable: false,
+  });
+  // Non-enumerable per-instance observation hooks for the GLYPHKEY cache
+  // (counters live inside this atlas closure; never module-global, never
+  // enumerable, never part of the module export surface).
+  Object.defineProperty(atlasApi, '_glyphKeyCacheStats', {
+    value: readGlyphKeyCacheStats,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(atlasApi, '_resetGlyphKeyCacheStats', {
+    value: resetGlyphKeyCacheStats,
+    writable: true,
+    enumerable: false,
+    configurable: true,
   });
   return atlasApi;
 }
@@ -2158,29 +2295,33 @@ export function emitGlyphQuads(options = {}) {
   // Key prefixes and fallback descriptors depend only on the fixed font/fonts
   // of this call, so reuse the cached plan (validated against the raw font
   // descriptor fields) instead of recompiling them per glyph.
-  const primaryPlan = fontIsObject ? compileFontKeyPlanCached(font) : null;
+  const planStats = lookup.cacheStats || null;
+  const primaryPlan = fontIsObject ? compileFontKeyPlanCached(font, planStats) : null;
   const primaryPrefixes = primaryPlan !== null ? primaryPlan.prefixes : null;
   const fallbackEntries = [];
-  let fallbackSignature = '';
   for (let fi = 0; fi < fallbackCount; fi += 1) {
     const fbFont = normalizeFallbackFont(fallbackList[fi]);
     if (!fbFont || fbFont === font) continue;
-    const plan = compileFontKeyPlanCached(fbFont);
+    const plan = compileFontKeyPlanCached(fbFont, planStats);
     if (!plan) continue;
     fallbackEntries.push({ font: fbFont, plan });
-    fallbackSignature += `${plan.signature.length}#${plan.signature}`;
   }
-  // Signature for the atlas-persistent code-point resolution memo: it encodes
-  // the exact candidate-key lists of this call (primary font plan plus the
-  // fallback chain), so a scale/style/font change never reads entries that
-  // were resolved for another font.
-  const resolveSignature = `${fontIsObject && primaryPlan !== null ? `font:${primaryPlan.signature}` : 'cp'}|${fallbackSignature}`;
+  // Bucket key for the atlas-persistent (fontKey, codePoint) record cache: the
+  // canonical interned primary plan object when there is no fallback chain (so
+  // fresh per-frame font objects share the bucket), or an interned chain token.
+  const nonMemoFallbackFont = fallbackCount > fallbackEntries.length;
+  const fallbackPlanList = fallbackEntries.length === 0 ? EMPTY_PLAN_LIST : fallbackEntries.map((entry) => entry.plan);
   const runStroke = textStroke !== undefined && textStroke !== null
     ? normalizeTextStroke(textStroke, defaultColor)
     : null;
-  // Own atlases resolve code points through the atlas-persistent memo (dropped
-  // on every atlas mutation); foreign atlas mocks keep the getGlyph path.
+  // Own atlases resolve code points through the atlas-persistent (fontKey, codePoint)
+  // record cache (dropped on every atlas mutation); foreign atlas mocks keep getGlyph.
   const resolveMemoFn = lookup.resolveCodePoint;
+  const resolvePlanKey = nonMemoFallbackFont
+    ? null
+    : (fallbackPlanList.length > 0
+      ? (lookup.chainPlanKey !== null ? lookup.chainPlanKey(primaryPlan || BARE_CP_PLAN_KEY, fallbackPlanList) : null)
+      : (primaryPlan || BARE_CP_PLAN_KEY));
 
   for (let li = 0; li < linesLength; li += 1) {
     let line;
@@ -2280,11 +2421,12 @@ export function emitGlyphQuads(options = {}) {
         const phaseSuffix = glyphPhase === undefined ? '' : PHASE_KEY_SUFFIXES[glyphPhase];
         const memoEligible = cp !== null && (fontIsObject
           || rawChar === undefined || rawChar === null
-          || charMatchesCodePoint(rawChar, cp));
+          || charMatchesCodePoint(rawChar, cp))
+          && resolvePlanKey !== null;
         if (resolveMemoFn !== null && memoEligible) {
           const memoKey = cp * 5 + (glyphPhase === undefined ? 0 : glyphPhase + 1);
           info = resolveMemoFn(
-            resolveSignature, memoKey, rawChar, cp, font, primaryPrefixes, fallbackEntries, fallbackCount, glyphPhase, phaseSuffix,
+            resolvePlanKey, memoKey, rawChar, cp, font, primaryPrefixes, fallbackEntries, fallbackCount, glyphPhase, phaseSuffix,
           );
         } else {
           info = resolveCodePointGlyph(lookup, rawChar, cp, font, primaryPrefixes, fallbackEntries, fallbackCount, glyphPhase, phaseSuffix);
@@ -2413,6 +2555,12 @@ export function emitGlyphQuads(options = {}) {
   return quads;
 }
 
+// Shared empty list / opaque cache-bucket token for code-point resolution with no
+// primary font descriptor (`font` absent): bare code point / char / `cp:` lookups
+// depend only on (codePoint, phase, fallback candidates), never on a font object.
+const EMPTY_PLAN_LIST = Object.freeze([]);
+const BARE_CP_PLAN_KEY = Object.freeze({ bareCodePoint: true });
+
 // Reused fast-lookup wrapper per atlas: the wrapper is stateless (its methods
 // close over the atlas fast API), so emitGlyphQuads calls share one object
 // instead of allocating a wrapper plus closures on every call.
@@ -2429,6 +2577,8 @@ function makeAtlasLookup(atlas, fastApi) {
         touch: typeof fastApi.touch === 'function' ? fastApi.touch.bind(fastApi) : () => {},
         version: typeof fastApi.version === 'function' ? fastApi.version.bind(fastApi) : () => 0,
         resolveCodePoint: typeof fastApi.resolveCodePoint === 'function' ? fastApi.resolveCodePoint : null,
+        chainPlanKey: typeof fastApi.chainPlanKey === 'function' ? fastApi.chainPlanKey.bind(fastApi) : null,
+        cacheStats: typeof fastApi.cacheStats === 'function' ? fastApi.cacheStats() : null,
       };
       FAST_LOOKUP_CACHE.set(fastApi, lookup);
     }
@@ -2439,6 +2589,8 @@ function makeAtlasLookup(atlas, fastApi) {
   return {
     fast: false,
     atlas,
+    chainPlanKey: null,
+    cacheStats: null,
     getRecord(key) {
       try {
         return getGlyphFn.call(atlas, key);
