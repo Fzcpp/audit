@@ -373,8 +373,21 @@ function restoreGLState(gl, saved) {
   if (saved.clearColor && typeof gl.clearColor === 'function') {
     attempt(() => gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]));
   }
+  // M462: skip cap restores whose live tracked value already equals the
+  // saved entry value (the tracker snapshot is query-free once seeded). An
+  // untracked or isEnabled-less context yields an empty `caps` object, so
+  // the loop falls back to the unconditional restore.
+  let liveCaps = null;
+  if (typeof gl.isEnabled === 'function') {
+    try {
+      liveCaps = snapshotGLState(gl).caps;
+    } catch {
+      liveCaps = null;
+    }
+  }
   for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
     if (saved.caps[key] === undefined) continue;
+    if (liveCaps && liveCaps[key] === saved.caps[key]) continue;
     if (saved.caps[key]) attempt(() => callIf(gl, 'enable', enumOf(gl, key)));
     else attempt(() => callIf(gl, 'disable', enumOf(gl, key)));
   }
