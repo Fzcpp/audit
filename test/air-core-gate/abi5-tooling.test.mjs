@@ -193,7 +193,7 @@ test('ABI 5 verifyCoreWasm and verify-wasm CLI --abi 5 accept dist and reject wr
   assert.equal(verified.functionCount, 324);
   assert.equal(verified.abiVersion, 5);
   assert.equal(verified.capabilities, 0x7ffffffe);
-  assert.equal(verified.optionalFunctionExports.presentCount, 0);
+  assert.equal(Object.hasOwn(verified, 'optionalFunctionExports'), false);
 
   assert.throws(
     () => verifyCoreWasm(syntheticWasm({ capabilities: 0xffe }), { abi: 5 }),
