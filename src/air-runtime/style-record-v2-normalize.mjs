@@ -1626,7 +1626,7 @@ function cloneNormalizedV2Style(template) {
   copy.backdropFilter = copy.backdropFilter.slice();
   if (Array.isArray(copy.fontFamilyList)) copy.fontFamilyList = copy.fontFamilyList.slice();
   if (Array.isArray(copy.fontVariantNumeric)) copy.fontVariantNumeric = copy.fontVariantNumeric.slice();
-  const meta = styleV2MetaOf(template);
+  const meta = template[STYLE_V2_META];
   if (meta) attachStyleV2Meta(copy, meta);
   return copy;
 }
@@ -1688,32 +1688,35 @@ const NORMALIZE_STYLE_V2_SIDEFORM_CACHE_MAX = 1024;
 const NORMALIZE_STYLE_V2_SIDEFORM_CACHE = new Map();
 const V2_SIDE_SNAPSHOT_UNSUPPORTED = Symbol('v2SideSnapshotUnsupported');
 
-function v2SideValueSnapshot(value, depth, seen) {
+// `stack` holds the ancestor chain indexed by depth (depth is capped at 32),
+// so cycle detection needs no per-node Set add/delete churn.
+function v2SideValueSnapshot(value, depth, stack) {
   if (depth > 32) return V2_SIDE_SNAPSHOT_UNSUPPORTED;
   if (value === null || value === undefined) return value;
   const t = typeof value;
   if (t === 'number' || t === 'string' || t === 'boolean') return value;
   if (t !== 'object') return V2_SIDE_SNAPSHOT_UNSUPPORTED;
-  if (seen.has(value)) return V2_SIDE_SNAPSHOT_UNSUPPORTED;
+  for (let i = 0; i < depth; i += 1) {
+    if (stack[i] === value) return V2_SIDE_SNAPSHOT_UNSUPPORTED;
+  }
   if (Array.isArray(value)) {
-    seen.add(value);
-    const items = new Array(value.length);
-    for (let i = 0; i < value.length; i += 1) {
-      const item = v2SideValueSnapshot(value[i], depth + 1, seen);
-      if (item === V2_SIDE_SNAPSHOT_UNSUPPORTED) {
-        seen.delete(value);
-        return V2_SIDE_SNAPSHOT_UNSUPPORTED;
-      }
+    stack[depth] = value;
+    const length = value.length;
+    const items = new Array(length);
+    for (let i = 0; i < length; i += 1) {
+      const item = v2SideValueSnapshot(value[i], depth + 1, stack);
+      if (item === V2_SIDE_SNAPSHOT_UNSUPPORTED) return V2_SIDE_SNAPSHOT_UNSUPPORTED;
       items[i] = item;
     }
-    seen.delete(value);
-    return { tag: 'array', items };
+    return { kind: 0, tag: 'array', items };
   }
   if (ArrayBuffer.isView(value)) {
     if (typeof value.length !== 'number') return V2_SIDE_SNAPSHOT_UNSUPPORTED;
-    const items = new Array(value.length);
-    for (let i = 0; i < value.length; i += 1) items[i] = value[i];
+    const length = value.length;
+    const items = new Array(length);
+    for (let i = 0; i < length; i += 1) items[i] = value[i];
     return {
+      kind: 1,
       tag: 'typed',
       ctor: value.constructor && typeof value.constructor.name === 'string' ? value.constructor.name : '',
       items,
@@ -1721,19 +1724,16 @@ function v2SideValueSnapshot(value, depth, seen) {
   }
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) return V2_SIDE_SNAPSHOT_UNSUPPORTED;
-  seen.add(value);
+  stack[depth] = value;
   const keys = Object.keys(value);
-  const values = new Array(keys.length);
-  for (let i = 0; i < keys.length; i += 1) {
-    const item = v2SideValueSnapshot(value[keys[i]], depth + 1, seen);
-    if (item === V2_SIDE_SNAPSHOT_UNSUPPORTED) {
-      seen.delete(value);
-      return V2_SIDE_SNAPSHOT_UNSUPPORTED;
-    }
+  const length = keys.length;
+  const values = new Array(length);
+  for (let i = 0; i < length; i += 1) {
+    const item = v2SideValueSnapshot(value[keys[i]], depth + 1, stack);
+    if (item === V2_SIDE_SNAPSHOT_UNSUPPORTED) return V2_SIDE_SNAPSHOT_UNSUPPORTED;
     values[i] = item;
   }
-  seen.delete(value);
-  return { tag: 'object', keys, values };
+  return { kind: 2, tag: 'object', keys, values };
 }
 
 function v2SideValueSnapshotEqual(value, snapshot, depth) {
@@ -1741,39 +1741,60 @@ function v2SideValueSnapshotEqual(value, snapshot, depth) {
   if (snapshot === null || snapshot === undefined || typeof snapshot !== 'object') {
     return Object.is(value, snapshot);
   }
-  if (snapshot.tag === 'array') {
-    if (!Array.isArray(value) || value.length !== snapshot.items.length) return false;
-    for (let i = 0; i < snapshot.items.length; i += 1) {
-      if (!v2SideValueSnapshotEqual(value[i], snapshot.items[i], depth + 1)) return false;
+  const kind = snapshot.kind;
+  if (kind === 0) {
+    if (!Array.isArray(value)) return false;
+    const items = snapshot.items;
+    if (value.length !== items.length) return false;
+    for (let i = 0; i < items.length; i += 1) {
+      if (!v2SideValueSnapshotEqual(value[i], items[i], depth + 1)) return false;
     }
     return true;
   }
-  if (snapshot.tag === 'typed') {
-    if (!ArrayBuffer.isView(value) || typeof value.length !== 'number') return false;
-    const ctor = value.constructor && typeof value.constructor.name === 'string' ? value.constructor.name : '';
-    if (ctor !== snapshot.ctor || value.length !== snapshot.items.length) return false;
-    for (let i = 0; i < snapshot.items.length; i += 1) {
-      if (!Object.is(value[i], snapshot.items[i])) return false;
-    }
-    return true;
-  }
-  if (snapshot.tag === 'object') {
+  if (kind === 2) {
     if (value === null || typeof value !== 'object' || Array.isArray(value) || ArrayBuffer.isView(value)) return false;
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) return false;
-    let count = 0;
+    const keys = snapshot.keys;
+    const values = snapshot.values;
+    const length = keys.length;
+    let i = 0;
     for (const key in value) {
-      if (Object.prototype.hasOwnProperty.call(value, key)) count += 1;
+      if (i >= length || key !== keys[i] || !Object.prototype.hasOwnProperty.call(value, key)) {
+        return v2SideValueSnapshotObjectEqualSlow(value, snapshot, depth);
+      }
+      if (!v2SideValueSnapshotEqual(value[key], values[i], depth + 1)) return false;
+      i += 1;
     }
-    if (count !== snapshot.keys.length) return false;
-    for (let i = 0; i < snapshot.keys.length; i += 1) {
-      const key = snapshot.keys[i];
-      if (!Object.prototype.hasOwnProperty.call(value, key)) return false;
-      if (!v2SideValueSnapshotEqual(value[key], snapshot.values[i], depth + 1)) return false;
+    return i === length;
+  }
+  if (kind === 1) {
+    if (!ArrayBuffer.isView(value) || typeof value.length !== 'number') return false;
+    const ctor = value.constructor && typeof value.constructor.name === 'string' ? value.constructor.name : '';
+    const items = snapshot.items;
+    if (ctor !== snapshot.ctor || value.length !== items.length) return false;
+    for (let i = 0; i < items.length; i += 1) {
+      if (!Object.is(value[i], items[i])) return false;
     }
     return true;
   }
   return false;
+}
+
+function v2SideValueSnapshotObjectEqualSlow(value, snapshot, depth) {
+  const keys = snapshot.keys;
+  const values = snapshot.values;
+  let count = 0;
+  for (const key in value) {
+    if (Object.prototype.hasOwnProperty.call(value, key)) count += 1;
+  }
+  if (count !== keys.length) return false;
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (!Object.prototype.hasOwnProperty.call(value, key)) return false;
+    if (!v2SideValueSnapshotEqual(value[key], values[i], depth + 1)) return false;
+  }
+  return true;
 }
 
 function v2SideFormCacheKey(words, rows, refBox, gradLen) {
@@ -1825,7 +1846,7 @@ function v2SideFormCacheStore(key, words, rows, tables, refBox, gradLen, deps, s
       rowSnapshots[i] = null;
       continue;
     }
-    const snapshot = v2SideValueSnapshot(state.row, 0, new Set());
+    const snapshot = v2SideValueSnapshot(state.row, 0, []);
     if (snapshot === V2_SIDE_SNAPSHOT_UNSUPPORTED) return false;
     rowSnapshots[i] = snapshot;
   }
@@ -1843,7 +1864,7 @@ function v2SideFormCacheStore(key, words, rows, tables, refBox, gradLen, deps, s
     }
     const table = tables ? tables[dep.bucket] : null;
     const current = Array.isArray(table) ? table[dep.index] : undefined;
-    const snapshot = v2SideValueSnapshot(current, 0, new Set());
+    const snapshot = v2SideValueSnapshot(current, 0, []);
     if (snapshot === V2_SIDE_SNAPSHOT_UNSUPPORTED) return false;
     depEntries.push({ type: 'tableRow', bucket: dep.bucket, index: dep.index, snapshot });
   }
