@@ -2028,54 +2028,6 @@ function ensureMaskPointsTexture(gl, points) {
   }
 }
 
-function compileShader(gl, type, source) {
-  const shader = gl.createShader(type);
-  gl.shaderSource(shader, source);
-  gl.compileShader(shader);
-  if (typeof gl.getShaderParameter === 'function') {
-    const ok = gl.getShaderParameter(shader, enumOf(gl, 'COMPILE_STATUS'));
-    if (ok === false) {
-      const log = typeof gl.getShaderInfoLog === 'function' ? gl.getShaderInfoLog(shader) : '';
-      callIf(gl, 'deleteShader', shader);
-      throw new Error(`blur: shader compile failed: ${String(log || '')}`);
-    }
-  }
-  return shader;
-}
-
-function createProgram(gl, fragmentSource, vertexSource = FULLSCREEN_VERTEX) {
-  const program = gl.createProgram();
-  let vs = null;
-  let fs = null;
-  try {
-    vs = compileShader(gl, enumOf(gl, 'VERTEX_SHADER'), vertexSource);
-    fs = compileShader(gl, enumOf(gl, 'FRAGMENT_SHADER'), fragmentSource);
-    gl.attachShader(program, vs);
-    gl.attachShader(program, fs);
-    gl.linkProgram(program);
-    if (typeof gl.deleteShader === 'function') {
-      gl.deleteShader(vs);
-      gl.deleteShader(fs);
-      vs = null;
-      fs = null;
-    }
-    if (typeof gl.getProgramParameter === 'function') {
-      const ok = gl.getProgramParameter(program, enumOf(gl, 'LINK_STATUS'));
-      if (ok === false) {
-        const log = typeof gl.getProgramInfoLog === 'function' ? gl.getProgramInfoLog(program) : '';
-        callIf(gl, 'deleteProgram', program);
-        throw new Error(`blur: program link failed: ${String(log || '')}`);
-      }
-    }
-  } catch (err) {
-    if (vs) callIf(gl, 'deleteShader', vs);
-    if (fs) callIf(gl, 'deleteShader', fs);
-    callIf(gl, 'deleteProgram', program);
-    throw err;
-  }
-  return program;
-}
-
 // Seed the non-default program states once at creation so non-backdrop
 // callers that draw the copy program without uploading u_premultiply (the
 // filter-exec element-filter path, whose working texture is already
@@ -2111,6 +2063,111 @@ function seedPremultiplyDefaults(gl, programs) {
   seed('composite', 'u_maskPointsTex', MASK_POINT_TEXTURE_UNIT);
 }
 
+const COMPOSITE_PROGRAM_SPECS = Object.freeze([
+  ['copy', COPY_FRAGMENT, FULLSCREEN_VERTEX],
+  ['gaussianH', GAUSSIAN_FRAGMENT, FULLSCREEN_VERTEX],
+  ['gaussianV', GAUSSIAN_FRAGMENT, FULLSCREEN_VERTEX],
+  ['down', DUAL_KAWASE_DOWN_FRAGMENT, FULLSCREEN_VERTEX],
+  ['up', DUAL_KAWASE_UP_FRAGMENT, FULLSCREEN_VERTEX],
+  ['composite', BACKDROP_COMPOSITE_FRAGMENT, FULLSCREEN_VERTEX],
+  ['groupLayer', GROUP_LAYER_FRAGMENT, GROUP_LAYER_VERTEX],
+  ['shadow', SHADOW_FRAGMENT, FULLSCREEN_VERTEX],
+]);
+
+function cleanupProgramBatch(gl, entries) {
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (entry.vs) {
+      try { callIf(gl, 'deleteShader', entry.vs); } catch { /* best-effort cleanup */ }
+      entry.vs = null;
+    }
+    if (entry.fs) {
+      try { callIf(gl, 'deleteShader', entry.fs); } catch { /* best-effort cleanup */ }
+      entry.fs = null;
+    }
+  }
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (entry.program) {
+      try { callIf(gl, 'deleteProgram', entry.program); } catch { /* best-effort cleanup */ }
+      entry.program = null;
+    }
+  }
+}
+
+// Phase 1 posts every shader compile and program link without querying
+// COMPILE_STATUS / LINK_STATUS so ANGLE can compile and link in parallel.
+// Shaders stay alive until Phase 2 checks COMPILE_STATUS (querying a
+// deleteShader'd handle is INVALID_OPERATION in WebGL), then are released
+// before each LINK_STATUS query as single-program creation did.
+function compileAndLinkCompositePrograms(gl) {
+  const entries = [];
+  try {
+    for (let i = 0; i < COMPOSITE_PROGRAM_SPECS.length; i += 1) {
+      const [key, fragmentSource, vertexSource] = COMPOSITE_PROGRAM_SPECS[i];
+      const program = gl.createProgram();
+      const entry = { key, program, vs: null, fs: null };
+      entries.push(entry);
+      if (!program) {
+        throw new Error('blur: program link failed: ');
+      }
+      const vs = gl.createShader(enumOf(gl, 'VERTEX_SHADER'));
+      if (!vs) {
+        throw new Error('blur: shader compile failed: ');
+      }
+      entry.vs = vs;
+      gl.shaderSource(vs, vertexSource);
+      gl.compileShader(vs);
+      const fs = gl.createShader(enumOf(gl, 'FRAGMENT_SHADER'));
+      if (!fs) {
+        throw new Error('blur: shader compile failed: ');
+      }
+      entry.fs = fs;
+      gl.shaderSource(fs, fragmentSource);
+      gl.compileShader(fs);
+      gl.attachShader(program, vs);
+      gl.attachShader(program, fs);
+      gl.linkProgram(program);
+    }
+
+    // Phase 2 checks each program in posting order: shader COMPILE_STATUS,
+    // shader release, then LINK_STATUS, keeping the original per-program error
+    // precedence. Any failure cleans up every created shader and program.
+    const compileStatus = typeof gl.getShaderParameter === 'function' ? enumOf(gl, 'COMPILE_STATUS') : undefined;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (compileStatus !== undefined) {
+        if (gl.getShaderParameter(entry.vs, compileStatus) === false) {
+          const log = typeof gl.getShaderInfoLog === 'function' ? gl.getShaderInfoLog(entry.vs) : '';
+          throw new Error(`blur: shader compile failed: ${String(log || '')}`);
+        }
+        if (gl.getShaderParameter(entry.fs, compileStatus) === false) {
+          const log = typeof gl.getShaderInfoLog === 'function' ? gl.getShaderInfoLog(entry.fs) : '';
+          throw new Error(`blur: shader compile failed: ${String(log || '')}`);
+        }
+      }
+      if (typeof gl.deleteShader === 'function') {
+        gl.deleteShader(entry.vs);
+        gl.deleteShader(entry.fs);
+        entry.vs = null;
+        entry.fs = null;
+      }
+      if (typeof gl.getProgramParameter === 'function') {
+        const ok = gl.getProgramParameter(entry.program, enumOf(gl, 'LINK_STATUS'));
+        if (ok === false) {
+          const log = typeof gl.getProgramInfoLog === 'function' ? gl.getProgramInfoLog(entry.program) : '';
+          throw new Error(`blur: program link failed: ${String(log || '')}`);
+        }
+      }
+    }
+  } catch (err) {
+    cleanupProgramBatch(gl, entries);
+    throw err;
+  }
+
+  return entries;
+}
+
 export function createCompositePrograms(gl) {
   if (!gl || typeof gl.createProgram !== 'function' || typeof gl.createShader !== 'function') {
     return null;
@@ -2120,17 +2177,21 @@ export function createCompositePrograms(gl) {
   if (typeof gl.attachShader !== 'function' || typeof gl.shaderSource !== 'function') {
     return null;
   }
+  const entries = compileAndLinkCompositePrograms(gl);
   const programs = {
-    copy: createProgram(gl, COPY_FRAGMENT),
-    gaussianH: createProgram(gl, GAUSSIAN_FRAGMENT),
-    gaussianV: createProgram(gl, GAUSSIAN_FRAGMENT),
-    down: createProgram(gl, DUAL_KAWASE_DOWN_FRAGMENT),
-    up: createProgram(gl, DUAL_KAWASE_UP_FRAGMENT),
-    composite: createProgram(gl, BACKDROP_COMPOSITE_FRAGMENT),
-    groupLayer: createProgram(gl, GROUP_LAYER_FRAGMENT, GROUP_LAYER_VERTEX),
-    shadow: createProgram(gl, SHADOW_FRAGMENT),
+    copy: null,
+    gaussianH: null,
+    gaussianV: null,
+    down: null,
+    up: null,
+    composite: null,
+    groupLayer: null,
+    shadow: null,
     locations: new Map(),
   };
+  for (let i = 0; i < entries.length; i += 1) {
+    programs[entries[i].key] = entries[i].program;
+  }
   seedPremultiplyDefaults(gl, programs);
   PROGRAM_CACHE.set(gl, programs);
   return programs;

@@ -183,6 +183,7 @@ test('blend-layer-gaps: shader compile failure deletes created shaders and the p
   assert.throws(() => createCompositePrograms(gl), /shader compile failed/);
   assert.equal(env.state.shaders.size, 0, 'compiled vertex shader deleted on fragment failure');
   assert.equal(env.state.programs.size, 0, 'partial program deleted on compile failure');
-  assert.equal(programCount, 1);
+  // Two-phase parallel link posts all 8 programs before checking COMPILE_STATUS.
+  assert.equal(programCount, 8);
   assert.ok(okSource.includes('u_texture'));
 });
