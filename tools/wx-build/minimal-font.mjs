@@ -1,5 +1,6 @@
 // M478: 构建期生成式探针字体（--probe-font minimal）的纯 JS 生成器。
-// 移植自 test/font-shaper-rs/fixture.mjs 的 buildMinimalTtf，输出同一字节布局
+// 移植自已退役的 font-shaper 测试夹具（原 test/font-shaper-rs/fixture.mjs，目录已删除）
+// 的 buildMinimalTtf，输出同一字节布局
 // （7 张表 + 可选 kern：cmap format 4 / head / hhea / hmtx / loca / maxp / 空 glyf），
 // 零第三方依赖、零 node: 导入、确定性 400 B 字节；供 tools/wx-build/build-wx.mjs
 // 在构建期写入包内 fonts/<name>.ttf（不提交任何字体二进制、不依赖宿主字体）。

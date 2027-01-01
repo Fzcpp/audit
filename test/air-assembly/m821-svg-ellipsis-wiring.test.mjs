@@ -31,7 +31,8 @@ import { createFakePlatform, createMockGL2, readFontShaperWasm, buildTestTtf, de
 import { installSvgCoreForTest } from './real-core-test-helper.mjs';
 
 // M214/M318: production SVG serialization/registry routes through the unified
-// core `air_svg_*` namespace; bind the committed dist-v3 core like boot.mjs.
+// core `air_svg_*` namespace; bind the committed unified core
+// (`crates/audit-core/dist/audit_core.wasm`) via the shared test helper like boot.mjs.
 installSvgCoreForTest();
 
 const WASM = readFontShaperWasm();

@@ -3,12 +3,12 @@
  * `src/air-style/selector.mjs` `parseSelectorList`.
  *
  * The Rust slice lives in `crates/audit-style-kernel/src/selector_parse.rs`
- * behind the default-off `selector-parse` Cargo feature
- * (`crates/audit-style-kernel/dist-selector/audit_style_kernel.wasm`); the JS
+ * behind the default-off `selector-parse` Cargo feature, enabled in the
+ * unified core (`crates/audit-core/dist/audit_core.wasm`); the JS
  * oracle path is kept intact. Tests cover:
- *   - ABI surface: new dist exposes the 8 `air_style_selector_*` exports with
- *     0 imports; the committed default / abi-v3 / content-info dists stay
- *     frozen without any selector export;
+ *   - ABI surface: the unified core exposes the 8 `air_style_selector_*`
+ *     exports with 0 imports; the retired standalone style-kernel dists
+ *     (default / abi-v3 / content-info) are gone, ADR-033;
  *   - AST + specificity parity over a broad valid corpus (decode the CSP1
  *     program and deepEqual against the JS AST);
  *   - error parity (message + UTF-16 position + status category) over the

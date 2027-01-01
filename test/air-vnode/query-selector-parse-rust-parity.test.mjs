@@ -4,8 +4,8 @@
  * `parseCompound` / `parseAttrSelector` / `parseNth`).
  *
  * The Rust slice lives in `crates/audit-style-kernel/src/selector_parse.rs`
- * behind the default-off `selector-parse` Cargo feature
- * (`crates/audit-style-kernel/dist-selector/audit_style_kernel.wasm`); the JS
+ * behind the default-off `selector-parse` Cargo feature, enabled in the
+ * unified core (`crates/audit-core/dist/audit_core.wasm`); the JS
  * oracle path is kept intact. Tests cover:
  *   - AST parity over a broad valid corpus (decode the CSP1 program and
  *     deepEqual against the `parseSelectorGroup` result, including
