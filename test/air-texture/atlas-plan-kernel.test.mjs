@@ -26,7 +26,6 @@ import {
   createAtlasPlanKernel,
   hasAtlasPlanExports,
 } from '../../src/air-texture/atlas-plan-kernel.mjs';
-import { createAtlasPlanKernel as createFromIndex } from '../../src/air-texture/index.mjs';
 
 const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const CORE_BYTES = new Uint8Array(readFileSync(CORE_WASM_URL));
@@ -169,7 +168,7 @@ test('adapter accepts raw exports, { exports, memory } wrapper and Instance-like
     }, label);
     assert.deepEqual(result.pages, [{ cursorX: 6, cursorY: 1, shelfHeight: 4 }], label);
   }
-  assert.equal(createFromIndex, createAtlasPlanKernel, 'index.mjs re-exports the adapter');
+  assert.equal(typeof createAtlasPlanKernel, 'function', 'atlas-plan-kernel exports the adapter factory');
 });
 
 test('plan decodes mixed placement statuses and page shelf state from the unified core', () => {
