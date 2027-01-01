@@ -84,13 +84,22 @@ function isSpaceChar(ch) {
   return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
 }
 
-const IDENT_CHAR_RE = /[A-Za-z0-9_-]/;
-const HEX_RE = /[0-9A-Fa-f]/;
 function isIdentChar(ch) {
-  return ch !== undefined && (IDENT_CHAR_RE.test(ch) || ch.charCodeAt(0) >= 0x80);
+  if (ch === undefined) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 45 ||
+    code >= 0x80
+  );
 }
 function isHexChar(ch) {
-  return ch !== undefined && HEX_RE.test(ch);
+  if (ch === undefined) return false;
+  const code = ch.charCodeAt(0);
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
 }
 
 /** Width of the CSS escape starting at `i` (backslash included), or 0 when there is none. */
