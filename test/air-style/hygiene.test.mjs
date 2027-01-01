@@ -12,16 +12,16 @@ import {
 } from '../../src/air-style/value-core-adapter.mjs';
 import * as kernelResolverMod from '../../src/air-style/kernel-resolver.mjs';
 import * as mediaQueryMod from '../../src/air-style/media-query.mjs';
-import * as transformOriginMod from '../../src/air-style/transform-origin.mjs';
 import * as transformPercentMod from '../../src/air-style/transform-percent.mjs';
 import * as transformParseMod from '../../src/air-contracts/transform-parse.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const srcDir = resolve(here, '../../src/air-style');
 
-// Retired JS value module filename and the VALTAB leaf tables filename, built
-// from parts so this test's own source never carries the legacy specifier.
+// Retired JS value module and transform-origin leaf filenames, built from
+// parts so this test's own source never carries the legacy specifiers.
 const LEGACY_VALUES_FILE = ['values', 'mjs'].join('.');
+const RETIRED_TRANSFORM_ORIGIN_FILE = ['transform-origin', 'mjs'].join('.');
 const VALUE_TABLES_FILE = ['value-tables', 'mjs'].join('.');
 
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
@@ -76,8 +76,9 @@ function containsForbiddenToken(text, token) {
   return text.includes(token);
 }
 
-// The retired JS value module is deleted and is pinned absent below.
-const expectedFiles = ['selector.mjs', 'kernel-resolver.mjs'];
+// The retired JS value module and transform-origin leaf are deleted and are
+// pinned absent below; the live air-style leaves stay pinned present.
+const expectedFiles = ['selector.mjs', 'kernel-resolver.mjs', 'value-core-adapter.mjs'];
 
 // Public API pinned on the real source modules each symbol is owned by (no
 // barrel re-export import: consumers import the owning leaf directly).
@@ -97,7 +98,6 @@ const EXPECTED_EXPORTS_BY_MODULE = [
     'STYLE_KERNEL_RESOLVER_BINDING_KEYS',
   ]],
   ['media-query.mjs', mediaQueryMod, ['matchesMedia']],
-  ['transform-origin.mjs', transformOriginMod, ['parseTransformOrigin']],
   ['transform-percent.mjs', transformPercentMod, ['resolveTransformPercentMatrix']],
   ['air-contracts/transform-parse.mjs', transformParseMod, ['parseCssTransformList', 'multiplyMatrices']],
 ];
@@ -124,6 +124,7 @@ test('air-style source files exist and are LF normalized', () => {
   const names = readdirSync(srcDir).filter((n) => n.endsWith('.mjs')).sort();
   for (const f of expectedFiles) assert.ok(names.includes(f), `missing ${f}`);
   assert.equal(names.includes(LEGACY_VALUES_FILE), false, 'legacy JS values module must stay deleted');
+  assert.equal(names.includes(RETIRED_TRANSFORM_ORIGIN_FILE), false, 'retired transform-origin leaf must stay deleted');
   for (const f of names) {
     const text = readFileSync(join(srcDir, f), 'utf8');
     assert.equal(text.includes('\r'), false, `${f} must use LF line endings`);
@@ -201,7 +202,6 @@ test('air-style real source modules expose the public API', () => {
   assert.equal(typeof selectorMod.parseSelectorList, 'function');
   assert.equal(typeof kernelResolverMod.createStyleKernelResolver, 'function');
   assert.equal(typeof mediaQueryMod.matchesMedia, 'function');
-  assert.equal(typeof transformOriginMod.parseTransformOrigin, 'function');
   assert.equal(typeof transformPercentMod.resolveTransformPercentMatrix, 'function');
   assert.equal(typeof transformParseMod.parseCssTransformList, 'function');
   assert.equal(typeof transformParseMod.multiplyMatrices, 'function');

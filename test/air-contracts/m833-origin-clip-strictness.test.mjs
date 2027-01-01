@@ -2,19 +2,19 @@
 // (1) BoxExtras.transformOrigin token axes were only checked as non-empty
 // strings, so {x:'bogus',y:'junk',z:'nope'}, degree tokens, garbage calc,
 // keyword z and wrong-axis keywords all passed strict validation. The
-// contract now mirrors the two real producer channels: resolver
-// parseTransformOrigin (keywords folded to 0%/50%/100%, length tokens kept
-// verbatim, calc +/- must be space-separated) and air-runtime
+// contract now mirrors the two real producer channels: the live style kernel
+// computed transform-origin (keywords folded to 0%/50%/100%, length tokens
+// resolved verbatim, calc +/- must be space-separated) and air-runtime
 // normalizeTransformOriginRecord (keyword strings kept verbatim, missing
 // axis filled with '50%', numeric pixels kept). Axis rules follow the
 // normalize channel grammar (x: left|right|center, y: top|bottom|center),
-// which is a superset of the resolver folded output. Two parity limits are
-// pinned explicitly (review round 1): math tokens mirror the resolver only
+// which is a superset of the kernel folded output. Two parity limits are
+// pinned explicitly (review round 1): math tokens mirror the kernel only
 // for length-result expressions — unitless calc results (calc(100),
-// clamp(1,2,3), calc(1 + 2)) are rejected here although the resolver keeps
-// them, because CSS length-percentage cannot be a bare number and the
-// consumer (resolveOriginAxisPx) falls back to the default origin for
-// them; and the normalize channel's pixel-axes + z hybrid
+// clamp(1,2,3), calc(1 + 2)) are rejected here because CSS length-percentage
+// cannot be a bare number and the consumer (resolveOriginAxisPx) falls back
+// to the default origin for them (the kernel also fails closed on them);
+// and the normalize channel's pixel-axes + z hybrid
 // ({x:10,y:20,z:'5px'} / z:null) is accepted (pixel axes + valid z token).
 // (2) Resolved polygon points / circle+ellipse centers accepted undeclared
 // fields in strict mode while the resolved inset rect rejected them.
@@ -34,7 +34,6 @@ import {
   validateTransformOriginRecord,
 } from '../../src/air-contracts/side-records.mjs';
 import { attachResolvedClipPath, resolveClipPathForBox } from '../../src/air-assembly/clip-path.mjs';
-import { parseTransformOrigin } from '../../src/air-style/transform-origin.mjs';
 import { multiplyMatrices as leafMultiplyMatrices } from '../../src/air-contracts/transform-parse.mjs';
 import {
   createValueCoreAdapter,
@@ -78,33 +77,13 @@ function kernelOrigin(css) {
   }
 }
 
-test('M833 parseTransformOrigin leaf outputs strict-validate (folded keywords + verbatim lengths)', () => {
-  const inputs = [
-    'left top', '50% 50%', '10px 20px', 'center', '10px', 'top', 'bottom',
-    '0 0', '-10px -5px', '.5em 1.5rem', '10vh 10vw', '10PX 20px',
-    'calc(100% - 10px) 50%', 'calc(100% - 10px) calc(50% - 5px)',
-    'clamp(10px,50%,100px) 50%', 'min(10px,50%) 50%', 'CALC(100% - 10px) 50%',
-    'center top', 'top center', 'left center', 'center left', 'right center',
-    'bottom center', 'center 10px', '10px center',
-    '10px 20px 30px', 'left top 5px', '10px 20px calc(1px + 2px)',
-    'calc(100% - 10px) 50% 5px',
-  ];
-  for (const css of inputs) {
-    const parsed = parseTransformOrigin(css);
-    assert.ok(parsed, `producer must parse ${css}`);
-    const record = { transformOrigin: parsed };
-    assert.deepEqual(validateBoxExtrasRecord(record, { strict: true }), { ok: true, errors: [] }, `${css} -> ${JSON.stringify(parsed)}`);
-    // normalized channel keeps these shapes too (normalizeBoxExtras routes
-    // the token form through normalizeTransformOriginRecord)
-    assert.equal(validateBoxExtrasRecord(normalizeBoxExtras({ transformOrigin: parsed }), { strict: true }).ok, true, `normalized ${css}`);
-  }
+test('M833 kernel computed transform-origin outputs strict-validate (folded keywords + resolved lengths)', () => {
   // Kernel computed transform-origin: CSS-spec folded keywords and resolved
   // lengths (keywords fold to 0%/50%/100%, plain lengths stay as written and
   // f32-fold like calc(1px + 2px) -> 3px). CSS literals here, never a JS
-  // resolver oracle. The six linear-unit axes from the base input list
-  // (calc/clamp/min) are pinned in the TODO test below: the kernel side row
-  // carries them as SIDE_V2_UNIT.linear (8) and the computed-box decoder has
-  // no mapping for that unit.
+  // resolver oracle. clamp()/min() linear-unit axes are pinned in the TODO
+  // test below: the kernel side row carries them as SIDE_V2_UNIT.linear (8)
+  // and resolveTree currently reports them NON_REPRESENTABLE.
   const kernelCases = [
     ['left top', { x: '0%', y: '0%', z: null }],
     ['50% 50%', { x: '50%', y: '50%', z: null }],
@@ -129,31 +108,51 @@ test('M833 parseTransformOrigin leaf outputs strict-validate (folded keywords + 
     ['10px 20px 30px', { x: '10px', y: '20px', z: '30px' }],
     ['left top 5px', { x: '0%', y: '0%', z: '5px' }],
     ['10px 20px calc(1px + 2px)', { x: '10px', y: '20px', z: '3px' }],
+    ['calc(100% - 10px) 50%', { x: 'calc(100% - 10px)', y: '50%', z: null }],
+    ['calc(100% - 10px) calc(50% - 5px)', { x: 'calc(100% - 10px)', y: 'calc(50% - 5px)', z: null }],
+    ['CALC(100% - 10px) 50%', { x: 'calc(100% - 10px)', y: '50%', z: null }],
+    ['calc(100% - 10px) 50% 5px', { x: 'calc(100% - 10px)', y: '50%', z: '5px' }],
   ];
   for (const [css, expected] of kernelCases) {
     const viaKernel = kernelOrigin(css);
     assert.deepEqual(viaKernel, expected, `${css} kernel computed origin`);
     assert.equal(validateBoxExtrasRecord({ transformOrigin: viaKernel }, { strict: true }).ok, true, css);
+    // normalized channel keeps these shapes too (normalizeBoxExtras routes
+    // the token form through normalizeTransformOriginRecord)
+    assert.equal(validateBoxExtrasRecord(normalizeBoxExtras({ transformOrigin: viaKernel }), { strict: true }).ok, true, `normalized ${css}`);
   }
-  // Parity limit (F2): the leaf parser also keeps unitless calc results as
-  // length tokens, but they are invalid CSS length-percentages and the
-  // consumer falls back to the default origin for them, so the contract
-  // rejects them on purpose.
+  // Parity limit (F2): a unitless calc result is invalid CSS length-percentage
+  // and the consumer falls back to the default origin for it, so the contract
+  // rejects it on purpose. The kernel already fails closed on these inputs
+  // (computed origin null, declaration dropped), and the token-form records
+  // below must stay rejected in both strict and non-strict modes.
   for (const css of ['calc(100) 50%', 'clamp(1,2,3) 50%', 'calc(1 + 2) 50%', '10px 20px calc(100)']) {
-    const parsed = parseTransformOrigin(css);
-    assert.ok(parsed, `leaf keeps unitless calc token: ${css}`);
-    assert.equal(validateBoxExtrasRecord({ transformOrigin: parsed }, { strict: true }).ok, false, `${css} -> ${JSON.stringify(parsed)} must fail`);
-    assert.equal(validateBoxExtrasRecord({ transformOrigin: parsed }).ok, false, `${css} must fail in non-strict mode too`);
+    assert.equal(kernelOrigin(css), null, `${css} kernel computed origin must be null`);
+  }
+  for (const record of [
+    { x: 'calc(100)', y: '50%', z: null },
+    { x: 'clamp(1,2,3)', y: '50%', z: null },
+    { x: 'calc(1 + 2)', y: '50%', z: null },
+    { x: '10px', y: '20px', z: 'calc(100)' },
+  ]) {
+    const label = JSON.stringify(record);
+    assert.equal(validateBoxExtrasRecord({ transformOrigin: record }, { strict: true }).ok, false, `${label} must fail`);
+    assert.equal(validateBoxExtrasRecord({ transformOrigin: record }).ok, false, `${label} must fail in non-strict mode too`);
+    assert.equal(
+      validateBoxExtrasRecord(normalizeBoxExtras({ transformOrigin: record }), { strict: true }).ok,
+      false,
+      `${label} normalized must fail`,
+    );
   }
 });
 
 test('M833 kernel computed transform-origin for linear-unit axes strict-validates as BoxExtras', {
-  todo: 'kernel-resolver sideLengthCss has no SIDE_V2_UNIT.linear (8) mapping: calc(...) transform-origin axes decode to null on getComputedBox, clamp()/min() axes throw STYLE_KERNEL_RESOLVER_NODE_NON_REPRESENTABLE at resolveTree, and normalizeStyleRecordV2Only rejects the transforms row as INVALID_TRANSFORM_ROW — tracked by SR-LIN',
+  todo: 'kernel-resolver getComputedBox cannot represent clamp()/min() transform-origin axes: resolveTree reports those declarations STYLE_KERNEL_RESOLVER_NODE_NON_REPRESENTABLE while calc(...) linear axes already decode (tracked by SR-LIN)',
 }, () => {
   // Every linear-unit input from the base resolver list: the kernel must
-  // produce a strict-valid transform-origin record with non-null x/y tokens
-  // (the base resolver channel did, via parseTransformOrigin's verbatim calc
-  // tokens). The leaf parser still covers these strings in the first test.
+  // produce a strict-valid transform-origin record with non-null x/y tokens.
+  // The calc(...) cases are also pinned in the first test; clamp()/min() still
+  // fail closed until the kernel represents those axes.
   const linearCases = [
     'calc(100% - 10px) 50%',
     'calc(100% - 10px) calc(50% - 5px)',
@@ -335,8 +334,7 @@ test('M833 over-inset resolved rects (negative w/h) stay legal; finite-number ru
   assert.equal(validateResolvedClipPathRecord({ type: 'inset', rect: { x: 0, y: 0, h: 10 }, round: null }).ok, false);
 });
 
-test('M133 leaves are single canonical exports; multiplyMatrices math is exact', () => {
-  assert.equal(typeof parseTransformOrigin, 'function');
+test('M133 transform-parse leaf is a single canonical export; multiplyMatrices math is exact', () => {
   assert.equal(typeof leafMultiplyMatrices, 'function');
 
   // Affine composition: m1 applied after m2. rotate(90deg) * translate(10, 20):

@@ -10,7 +10,6 @@ import {
   setValueCoreAdapterProvider,
   ValueCoreAdapterError,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { parseTransformOrigin } from '../../src/air-style/transform-origin.mjs';
 import {
   keyframesLookupOf,
   sampleAnimatedStyle,
@@ -244,20 +243,41 @@ test('m604 kernel interns calc-stop linear but keeps conic and calc stops out of
   }
 });
 
-test('m604 parseTransformOrigin keyword and length forms', () => {
-  assert.deepEqual(parseTransformOrigin('left top'), { x: '0%', y: '0%', z: null });
-  assert.deepEqual(parseTransformOrigin('center'), { x: '50%', y: '50%', z: null });
-  assert.deepEqual(parseTransformOrigin('25% 10px'), { x: '25%', y: '10px', z: null });
-  assert.deepEqual(parseTransformOrigin('10px 20px 5px'), { x: '10px', y: '20px', z: '5px' });
-  assert.deepEqual(parseTransformOrigin('left calc(50% - 10px)'), { x: '0%', y: 'calc(50% - 10px)', z: null });
-  assert.deepEqual(parseTransformOrigin('calc(100% - 10px) top'), { x: 'calc(100% - 10px)', y: '0%', z: null });
-  assert.deepEqual(parseTransformOrigin('calc(50%) calc(25%)'), { x: 'calc(50%)', y: 'calc(25%)', z: null });
-  assert.equal(parseTransformOrigin('calc(50%-10px)'), null);
-  assert.equal(parseTransformOrigin('left calc(50%-10px)'), null);
-  assert.equal(parseTransformOrigin('bogus'), null);
-  assert.equal(parseTransformOrigin(null), null);
-  assert.equal(parseTransformOrigin(42), null);
-  assert.equal(parseTransformOrigin(''), null);
+test('m604 transform-origin keyword and length forms resolve via the live style kernel', () => {
+  const forms = [
+    ['left top', { x: '0%', y: '0%', z: null }],
+    ['center', { x: '50%', y: '50%', z: null }],
+    ['25% 10px', { x: '25%', y: '10px', z: null }],
+    ['10px 20px 5px', { x: '10px', y: '20px', z: '5px' }],
+    ['left calc(50% - 10px)', { x: '0%', y: 'calc(50% - 10px)', z: null }],
+    ['calc(100% - 10px) top', { x: 'calc(100% - 10px)', y: '0%', z: null }],
+    // the kernel folds a single-term calc() to its base length token (CSS
+    // computed-value form) instead of keeping the calc() wrapper
+    ['calc(50%) calc(25%)', { x: '50%', y: '25%', z: null }],
+  ];
+  const rejected = ['calc(50%-10px)', 'left calc(50%-10px)', 'bogus', '', '42', null];
+  const all = [...forms.map(([css]) => css), ...rejected];
+  const rules = all.map((value, index) => ({
+    selector: `.o${index}`,
+    declarations: { transformOrigin: value },
+  }));
+  const nodes = all.map((_, index) => el('div', { className: `o${index}` }));
+  const { harness, res } = resolve(nodes, rules, { allowNodeErrors: true });
+  try {
+    assert.equal(res.nodeErrors.length, 0, 'invalid transform-origin declarations are dropped by the cascade, not row errors');
+    for (let i = 0; i < forms.length; i += 1) {
+      assert.deepEqual(harness.getComputedBox(nodes[i]).transformOrigin, forms[i][1], forms[i][0]);
+    }
+    for (let i = 0; i < rejected.length; i += 1) {
+      assert.equal(
+        harness.getComputedBox(nodes[forms.length + i]).transformOrigin,
+        null,
+        `${JSON.stringify(rejected[i])} must fail closed`,
+      );
+    }
+  } finally {
+    harness.dispose();
+  }
 });
 
 test('m604 parseTransform adds z-axis exact projections and keeps 3D null', () => {
