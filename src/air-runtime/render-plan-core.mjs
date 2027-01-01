@@ -1969,6 +1969,9 @@ export function validateRenderPlanCoreBinding(coreInput) {
 // ---------------------------------------------------------------------------
 
 const EMPTY_UST1_WORDS = packUst1SideTables(null);
+// Shared empty lookup for an all-empty style clip-refbox map (read-only: the
+// staging walk only calls `Map.prototype.get` on it).
+const EMPTY_STYLE_REFBOX_MAP = new Map();
 const ADAPTER_INSTANCES = new WeakSet();
 
 export function isRenderPlanCoreAdapter(value) {
@@ -2051,7 +2054,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
           { pointer: ptr, length: len },
         );
       }
-      return new Map();
+      return EMPTY_STYLE_REFBOX_MAP;
     }
     if ((len % 2) !== 0) {
       throw coreError(
@@ -2076,7 +2079,9 @@ export function createRenderPlanCoreAdapter(coreInput) {
         { pointer: ptr, length: len, bytes, memoryBytes },
       );
     }
-    const words = new Uint32Array(memory.buffer, ptr, len).slice();
+    // The map is materialized synchronously below with no wasm call in
+    // between, so the live view is read directly (no defensive copy).
+    const words = new Uint32Array(memory.buffer, ptr, len);
     const out = new Map();
     for (let i = 0; i < len; i += 2) {
       const nodeIndex = words[i] >>> 0;
@@ -2231,6 +2236,31 @@ export function createRenderPlanCoreAdapter(coreInput) {
       offsets[i] = offsets[i] < 0 ? 0 : basePtr + offsets[i] * 4;
     }
     return offsets;
+  }
+
+  // Allocation-free single-array staging: identical wasm call sequence and
+  // pointer semantics to `stageMany([words])[0]` (returns 0 for empty input
+  // without touching `air_render_input_ensure_capacity`).
+  function stageSingle(words) {
+    const len = words.length;
+    if (len === 0) return 0;
+    const basePtr = ensureStagingPtr(len * 4);
+    new Uint32Array(memory.buffer, basePtr, len).set(words);
+    return basePtr;
+  }
+
+  // Allocation-free two-array staging: identical wasm call sequence and
+  // pointer semantics to `stageMany([first, second])` (one `ensure_capacity`
+  // call for the combined words; an empty array yields pointer 0).
+  function stagePairBase(first, second) {
+    const firstLen = first.length;
+    const secondLen = second.length;
+    if (firstLen === 0 && secondLen === 0) return 0;
+    const basePtr = ensureStagingPtr((firstLen + secondLen) * 4);
+    const view = new Uint32Array(memory.buffer, basePtr, firstLen + secondLen);
+    if (firstLen > 0) view.set(first, 0);
+    if (secondLen > 0) view.set(second, firstLen);
+    return basePtr;
   }
 
   function requireHandoff(operation) {
@@ -2679,28 +2709,36 @@ export function createRenderPlanCoreAdapter(coreInput) {
         if (status !== RENDER_PLAN_CORE_STATUS.OK) throw handoffStatusError(handle, status, 'set_side_tables_from_segment');
       }
     } else {
-      const [nodesPtr, childrenPtr] = stageMany([prepared.nodeWords, prepared.childrenWords]);
+      const treeBase = stagePairBase(prepared.nodeWords, prepared.childrenWords);
+      const nodesPtr = prepared.nodeWords.length === 0 ? 0 : treeBase;
+      const childrenPtr = prepared.childrenWords.length === 0
+        ? 0
+        : treeBase + prepared.nodeWords.length * 4;
       status = e.air_render_set_tree(handle, nodesPtr, prepared.nodeWords.length, childrenPtr, prepared.childrenWords.length) >>> 0;
       if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_tree');
-      const [stylesPtr] = stageMany([prepared.styleWords]);
+      const stylesPtr = stageSingle(prepared.styleWords);
       status = e.air_render_set_styles(handle, stylesPtr, prepared.styleWords.length) >>> 0;
       if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_styles');
     }
 
-    const [runsPtr, glyphsPtr] = stageMany([prepared.runWords, prepared.glyphWords]);
+    const textBase = stagePairBase(prepared.runWords, prepared.glyphWords);
+    const runsPtr = prepared.runWords.length === 0 ? 0 : textBase;
+    const glyphsPtr = prepared.glyphWords.length === 0
+      ? 0
+      : textBase + prepared.runWords.length * 4;
     status = e.air_render_set_text(handle, runsPtr, prepared.runWords.length, glyphsPtr, prepared.glyphWords.length) >>> 0;
     if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_text');
 
     const sideTablesDoneBySegment = useSegments && prepared.segments.sideTablesSegmentId !== null;
     if (!sideTablesDoneBySegment) {
       const ust1Words = prepared.ust1Words !== null ? prepared.ust1Words : EMPTY_UST1_WORDS;
-      const [ust1Ptr] = stageMany([ust1Words]);
+      const ust1Ptr = stageSingle(ust1Words);
       status = e.air_render_set_side_tables(handle, ust1Ptr, ust1Words.length) >>> 0;
       if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_side_tables');
       // AD-baked: the legacy transform override must follow set_side_tables
       // (which clears it); segment builds fail closed before staging.
       if (prepared.legacyTransformsWords !== null) {
-        const [transformsPtr] = stageMany([prepared.legacyTransformsWords]);
+        const transformsPtr = stageSingle(prepared.legacyTransformsWords);
         status = e.air_render_set_transforms(handle, transformsPtr, prepared.legacyTransformsWords.length) >>> 0;
         if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_transforms');
       }
@@ -2712,7 +2750,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     // rows from an earlier one).
     if (binding.s2dAvailable) {
       const resourceWords = prepared.resourceWords !== null ? prepared.resourceWords : new Uint32Array(0);
-      const [resourcesPtr] = stageMany([resourceWords]);
+      const resourcesPtr = stageSingle(resourceWords);
       status = e.air_render_set_resources(handle, resourcesPtr, resourceWords.length / RESOURCE_STRIDE_U32) >>> 0;
       if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_resources');
     }
@@ -2723,7 +2761,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     // earlier tree shape).
     if (binding.s2eAvailable) {
       const blendWords = prepared.blendWords !== null ? prepared.blendWords : new Uint32Array(0);
-      const [blendPtr] = stageMany([blendWords]);
+      const blendPtr = stageSingle(blendWords);
       status = e.air_render_set_blend(handle, blendPtr, blendWords.length / BLEND_STRIDE_U32) >>> 0;
       if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_blend');
     }
@@ -2735,7 +2773,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     // earlier tree shape). Rows must align 1:1 with the staged node rows.
     if (binding.clipRefboxAvailable) {
       const clipRefboxWords = prepared.clipRefboxWords !== null ? prepared.clipRefboxWords : new Uint32Array(0);
-      const [clipRefboxPtr] = stageMany([clipRefboxWords]);
+      const clipRefboxPtr = stageSingle(clipRefboxWords);
       status = e.air_render_set_clip_refbox(
         handle,
         clipRefboxPtr,
@@ -7523,7 +7561,9 @@ export function preparePlanInput(input, env = {}) {
   // a legacy stride-20 transform table staged through air_render_set_transforms
   // (the kernel's existing BAKED_SHIFT override). Frames without baked elements
   // keep the UST1 path untouched and never call set_transforms.
-  const bakedElements = [];
+  // Allocated lazily so frames without baked elements (the common case) skip
+  // the per-build array allocation.
+  let bakedElements = null;
   for (let i = 0; i < nodes.length; i += 1) {
     const rec = nodes[i];
     if (rec.kind !== 0 || !rec.resolvedTransform) continue;
@@ -7532,10 +7572,11 @@ export function preparePlanInput(input, env = {}) {
     // kernel (`transform = if visible`) and in the JS walk (matrix only feeds
     // own paint / group, both skipped), so it is never baked.
     if (rowIsHidden(rec.stagedRow || rec.originalRow)) continue;
+    if (bakedElements === null) bakedElements = [];
     bakedElements.push(rec);
   }
   let legacyTransformsWords = null;
-  if (bakedElements.length > 0) {
+  if (bakedElements !== null) {
     if (normalizedSegments !== null) failBakedTransform(bakedElements[0].nodeId, 'segment-build');
     let decoded = null;
     if (ust1Words !== null) {
