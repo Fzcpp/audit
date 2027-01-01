@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { performance as nodePerformance } from 'node:perf_hooks';
 
-import { createAirWebHost } from '../../src/air-webhost/index.mjs';
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import { createFakePlatform, createFakeScheduler } from './helpers.mjs';
 
 function blankDoc() {

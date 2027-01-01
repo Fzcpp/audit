@@ -453,7 +453,7 @@
 import { validatePlatform } from '../air-contracts/platform-contract.mjs';
 import { DIRTY } from '../air-contracts/vnode-contract.mjs';
 import { buildDocumentFromHtml } from '../air-vnode/html-builder.mjs';
-import { createAirWebHost } from '../air-webhost/index.mjs';
+import { createAirWebHost } from '../air-webhost/host.mjs';
 import { defaultBaseHref } from '../air-webhost/url.mjs';
 import { createBrowserHost } from '../air-platform/browser-host.mjs';
 import { createCanvasBackend } from '../air-canvas-host/canvas-backend.mjs';
@@ -480,8 +480,9 @@ import {
   resolveSafeAreaInsets,
 } from '../viewport-env/safe-area.mjs';
 import { normalizeImageDescriptors, IMAGE_PAGE_BASE } from '../air-assembly/image-resources.mjs';
-import { createAudioShim } from '../air-audio/index.mjs';
-import { createSvgResourceRegistry, configureSvgCore, getConfiguredSvgCore, clearConfiguredSvgCore } from '../air-svg/index.mjs';
+import { createAudioShim } from '../air-audio/shim.mjs';
+import { createSvgResourceRegistry } from '../air-svg/registry.mjs';
+import { configureSvgCore, getConfiguredSvgCore, clearConfiguredSvgCore } from '../air-svg/svg-core-adapter.mjs';
 import {
   createDocumentImageLoader,
   createSvgResolverBridge,

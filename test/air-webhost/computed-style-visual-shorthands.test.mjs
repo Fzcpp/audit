@@ -19,7 +19,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { createAirWebHost } from '../../src/air-webhost/index.mjs';
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 import { encodeKernelRules } from '../air-style/helpers/kernel-test-harness.mjs';
 import {

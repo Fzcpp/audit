@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import {
-  createAirWebHost,
   MODULE_ERROR_CODES,
   transformModuleSource,
-} from '../../src/air-webhost/index.mjs';
+} from '../../src/air-webhost/modules.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };

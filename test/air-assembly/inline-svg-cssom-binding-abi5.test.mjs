@@ -28,8 +28,8 @@ import {
 import {
   clearConfiguredSvgCore,
   configureSvgCore,
-  createSvgResourceRegistry,
-} from '../../src/air-svg/index.mjs';
+} from '../../src/air-svg/svg-core-adapter.mjs';
+import { createSvgResourceRegistry } from '../../src/air-svg/registry.mjs';
 import {
   SVG_PAGE_BASE,
   createAssemblySvgResources,

@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import {
-  createAirWebHost,
   VCustomEvent,
   VErrorEvent,
   VKeyboardEvent,
@@ -10,7 +10,7 @@ import {
   VPointerEvent,
   VUIEvent,
   VWheelEvent,
-} from '../../src/air-webhost/index.mjs';
+} from '../../src/air-webhost/events.mjs';
 import {
   createVirtualDocument,
   buildDocumentFromHtml,

@@ -13,7 +13,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { createSvgCoreAdapter } from '../../src/air-svg/index.mjs';
+import { createSvgCoreAdapter } from '../../src/air-svg/svg-core-adapter.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { el, text, comment, chain, packSvg1 } from './svg1-pack.mjs';
 import { runRust, STATUS_OK } from './svg-kernel-wasm.mjs';

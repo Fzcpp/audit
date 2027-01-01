@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirWebHost } from '../../src/air-webhost/index.mjs';
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { createFakeScheduler, createFakePlatform } from './helpers.mjs';
 

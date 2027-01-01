@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import {
-  createAirWebHost,
   collectScriptElements,
   decodeUtf8Bytes,
   detectModuleImportsExports,
-} from '../../src/air-webhost/index.mjs';
+} from '../../src/air-webhost/scripts.mjs';
 import {
   buildDocumentFromHtml,
   createVirtualDocument,

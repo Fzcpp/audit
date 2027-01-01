@@ -1,5 +1,5 @@
 /**
- * M214 production wiring: index.mjs serializeSvgNode, createSvgRasterCache
+ * M214 production wiring: svg-serialize.mjs serializeSvgNode, createSvgRasterCache
  * and createSvgResourceRegistry route SVG serialization through the unified
  * core (`air_svg_serialize`) via svg-core-adapter, and fail closed when no
  * CAP_SVG core is bound. The ABI 5 unified core (`dist`) also supplies the
@@ -10,10 +10,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
+import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
 import {
-  serializeSvgNode,
   createSvgRasterCache,
-  createSvgResourceRegistry,
+  SvgRasterError,
+} from '../../src/air-svg/raster-cache.mjs';
+import { createSvgResourceRegistry } from '../../src/air-svg/registry.mjs';
+import {
   createSvgCoreAdapter,
   configureSvgCore,
   getConfiguredSvgCore,
@@ -21,8 +24,7 @@ import {
   SvgCoreAdapterError,
   SVG_CORE_ERROR,
   SVG_CORE_CAP_SVG,
-  SvgRasterError,
-} from '../../src/air-svg/index.mjs';
+} from '../../src/air-svg/svg-core-adapter.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { makeDoc, fakeDecoder, svgCore } from './helpers.mjs';

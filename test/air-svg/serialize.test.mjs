@@ -2,7 +2,7 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { svgToDataUrl } from '../../src/air-svg/index.mjs';
+import { svgToDataUrl } from '../../src/air-svg/svg-query.mjs';
 import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
 import { collectInlineDecls, sanitizeStyleDecls, formatDecls } from '../../src/air-svg/svg-query.mjs';
 import { parseSvg, makeDoc } from './helpers.mjs';
@@ -282,16 +282,16 @@ test('resolveStyle resolver object receives each element node', () => {
   assert.match(out, /<path d="M0 0" color="#abcdef" stroke-width="4"\/>/);
 });
 
-test('index exports the adapter-backed serializeSvgNode backed by svg-serialize.mjs', async () => {
-  const idx = await import('../../src/air-svg/index.mjs');
+test('concrete svg modules expose the adapter-backed serializeSvgNode backed by svg-serialize.mjs', async () => {
+  const adapter = await import('../../src/air-svg/svg-core-adapter.mjs');
   const direct = await import('../../src/air-svg/svg-serialize.mjs');
   const query = await import('../../src/air-svg/svg-query.mjs');
-  assert.equal(typeof idx.serializeSvgNode, 'function');
   assert.equal(typeof direct.serializeSvgNode, 'function');
-  assert.equal(idx.serializeSvgNode, direct.serializeSvgNode);
-  assert.equal(idx.svgToDataUrl, query.svgToDataUrl);
-  assert.equal(typeof idx.createSvgCoreAdapter, 'function');
-  assert.equal(typeof idx.configureSvgCore, 'function');
+  assert.equal(direct.serializeSvgNode, serializeSvgNode);
+  assert.equal(typeof query.svgToDataUrl, 'function');
+  assert.equal(query.svgToDataUrl, svgToDataUrl);
+  assert.equal(typeof adapter.createSvgCoreAdapter, 'function');
+  assert.equal(typeof adapter.configureSvgCore, 'function');
 });
 
 test('svgToDataUrl encodes markup and rejects non-strings', () => {

@@ -1,6 +1,8 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { rootEffectiveColor, rootEffectiveFill, rootEffectiveColorAndFill, createSvgRasterCache, createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
+import { rootEffectiveColor, rootEffectiveFill, rootEffectiveColorAndFill } from '../../src/air-svg/svg-query.mjs';
+import { createSvgRasterCache } from '../../src/air-svg/raster-cache.mjs';
+import { createSvgResourceRegistry } from '../../src/air-svg/registry.mjs';
 import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { createInlineCoreAdapter, getInlineCoreAdapterProvider, setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';

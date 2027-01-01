@@ -5,7 +5,7 @@ import { AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
 import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import { createAudioShim } from '../../src/air-audio/index.mjs';
+import { createAudioShim } from '../../src/air-audio/shim.mjs';
 import { IMAGE_PAGE_BASE } from '../../src/air-assembly/image-resources.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {

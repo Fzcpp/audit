@@ -1,75 +1,11 @@
-// air-audio: minimal silent WebAudio graph shim for host audio.
+// air-audio: silent WebAudio graph shim implementation.
 //
 // createAudioShim({ env, output?, decodeAudioData?, sampleRate?, now? }) returns
 // { AudioContext, webkitAudioContext, installOn(win), dispose, diagnostics }.
-// The returned AudioContext constructor builds a recorded node graph
-// (gain / oscillator / buffer-source / biquad / compressor / stereo-panner /
-// panner / delay / analyser / channel merger+splitter) whose AudioParam automation is
-// captured event-by-event; nothing produces sound unless a real host sink is
-// injected via output.sink. installOn(window) wires AudioContext and
-// webkitAudioContext onto the given window-like object and returns an
-// (M865) createWaveShaper()/createConvolver() factories are available with
-// validated curve/buffer accessors.
-// uninstall handle; dispose() closes every created context and removes any
-// installed globals. diagnostics() snapshots context/node/buffer/decode and
-// graph-edge counts plus recent automation events.
-//
-// Options:
-//   env               virtual window / environment bag (clock, performance,
-//                     decode hook). Never read from bare globals.
-//   output            optional { sink } real-host sink with optional
-//                     onConnect/onDisconnect/onOscillatorStart/
-//                     onOscillatorStop/onBufferSourceStart/
-//                     onBufferSourceStop/onParam/onParamEvent/
-//                     onStateChange hooks (all fail-safe).
-//   decodeAudioData   injected decoder (data, context) => AudioBuffer|Promise.
-//                     Falls back to env.decodeAudioData / env.audioDecode,
-//                     then to a silent length estimate (see audio.mjs).
-//   sampleRate        context sample rate (default 48000).
-//   now               clock returning seconds (tests inject a fake clock).
-//   clock             object with now() returning seconds.
+// See audio.mjs for the recorded node graph and errors.mjs for structured codes.
 
-import {
-  AudioBufferShim,
-  AudioContextShim,
-  AudioNodeShim,
-  AudioParamShim,
-  BiquadFilterNodeShim,
-  BufferSourceNodeShim,
-  DelayNodeShim,
-  DestinationNodeShim,
-  DynamicsCompressorNodeShim,
-  ConvolverNodeShim,
-  GainNodeShim,
-  HTMLAudioElementShim,
-  initMediaElementState,
-  OscillatorNodeShim,
-  PannerNodeShim,
-  StereoPannerNodeShim,
-  WaveShaperNodeShim,
-} from './audio.mjs';
+import { AudioContextShim, HTMLAudioElementShim, initMediaElementState } from './audio.mjs';
 import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from './errors.mjs';
-
-export { AIR_AUDIO_ERROR_CODES } from './errors.mjs';
-export {
-  AudioBufferShim,
-  AudioContextShim,
-  AudioNodeShim,
-  AudioParamShim,
-  BiquadFilterNodeShim,
-  BufferSourceNodeShim,
-  DelayNodeShim,
-  DestinationNodeShim,
-  DynamicsCompressorNodeShim,
-  ConvolverNodeShim,
-  GainNodeShim,
-  HTMLAudioElementShim,
-  initMediaElementState,
-  OscillatorNodeShim,
-  PannerNodeShim,
-  StereoPannerNodeShim,
-  WaveShaperNodeShim,
-} from './audio.mjs';
 
 const MAX_AUTOMATION_LOG = 512;
 

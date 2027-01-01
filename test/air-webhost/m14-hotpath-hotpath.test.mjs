@@ -4,7 +4,8 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createMemoryStorage, createAirWebHost } from '../../src/air-webhost/index.mjs';
+import { createMemoryStorage } from '../../src/air-webhost/storage.mjs';
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import { formatConsoleArgs } from '../../src/air-webhost/console.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 

@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createAudioShim, AudioBufferShim, AIR_AUDIO_ERROR_CODES as CODES } from '../../src/air-audio/index.mjs';
+import { createAudioShim } from '../../src/air-audio/shim.mjs';
+import { AudioBufferShim } from '../../src/air-audio/audio.mjs';
+import { AIR_AUDIO_ERROR_CODES as CODES } from '../../src/air-audio/errors.mjs';
 
 function makeShim(extra = {}) {
   let t = 0;

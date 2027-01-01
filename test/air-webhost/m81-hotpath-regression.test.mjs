@@ -36,7 +36,7 @@ import {
   ComputedStyleSnapshot,
   COMPUTED_STYLE_PROPERTIES,
   COMPUTED_STYLE_INITIAL_VALUES,
-} from '../../src/air-webhost/index.mjs';
+} from '../../src/air-webhost/computed-style.mjs';
 import { getSnapshotFastPathAdoptions } from '../../src/air-webhost/computed-style.mjs';
 import { createPlatformTimerQueue } from '../../src/air-webhost/timers.mjs';
 import { VURL, VURLSearchParams } from '../../src/air-webhost/url.mjs';

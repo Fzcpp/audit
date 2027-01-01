@@ -5,7 +5,7 @@ import { createSvgResolverBridge, resolveDocumentImageUrl } from '../../src/air-
 import { IMAGE_PAGE_BASE } from '../../src/air-assembly/image-resources.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
-import { serializeSvgNode } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
 import { CORE_ABI_VERSION, loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import {
   createInlineCoreAdapter,

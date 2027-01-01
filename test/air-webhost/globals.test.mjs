@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import {
-  createAirWebHost,
   VCustomEvent,
   VErrorEvent,
-  createMemoryStorage,
-} from '../../src/air-webhost/index.mjs';
+} from '../../src/air-webhost/events.mjs';
+import { createMemoryStorage } from '../../src/air-webhost/storage.mjs';
 import {
   createVirtualDocument,
   buildDocumentFromHtml,

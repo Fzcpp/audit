@@ -1,7 +1,8 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
-import { svgToDataUrl, svgViewportTransform, createSvgRasterCache } from '../../src/air-svg/index.mjs';
+import { svgToDataUrl, svgViewportTransform } from '../../src/air-svg/svg-query.mjs';
+import { createSvgRasterCache } from '../../src/air-svg/raster-cache.mjs';
 import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
 import {
   getInlineCoreAdapterProvider,

@@ -21,7 +21,7 @@ import {
   sampleFailureFromDiagnostics,
 } from '../../tools/air-sample-runner/browser-boot.mjs';
 import { buildSampleReport, runSample } from '../../tools/air-sample-runner/run-sample.mjs';
-import { createAirWebHost } from '../../src/air-webhost/index.mjs';
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 import {
   createFakeBootFactory,

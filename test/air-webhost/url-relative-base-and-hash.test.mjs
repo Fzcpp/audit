@@ -5,7 +5,7 @@ import {
   defaultBaseHref,
   parseUrl,
   resolveUrl,
-} from '../../src/air-webhost/index.mjs';
+} from '../../src/air-webhost/url.mjs';
 import { VURL } from '../../src/air-webhost/url.mjs';
 
 const B = String.fromCharCode(92);

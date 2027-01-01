@@ -1,10 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  collectScriptElements,
-  createAirWebHost,
-} from '../../src/air-webhost/index.mjs';
+import { collectScriptElements } from '../../src/air-webhost/scripts.mjs';
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
