@@ -505,6 +505,7 @@ fn core_embed_registers_only_the_two_map_exports() {
             + if cfg!(feature = "inline-parse-ext") { 3 } else { 0 }
             + if cfg!(feature = "computed-extras") { 8 } else { 0 }
             + if cfg!(feature = "clip-geometry-box") { 2 } else { 0 }
+            + if cfg!(feature = "svg-paint") { 3 } else { 0 }
     );
 }
 

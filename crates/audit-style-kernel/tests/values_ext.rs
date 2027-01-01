@@ -64,7 +64,8 @@ mod values_ext_tests {
             + if cfg!(feature = "clip-geometry-box") { 2 } else { 0 }
             + if cfg!(feature = "values-parse-ext") { 9 } else { 0 }
             + if cfg!(feature = "inline-parse-ext") { 3 } else { 0 }
-            + if cfg!(feature = "computed-extras") { 8 } else { 0 };
+            + if cfg!(feature = "computed-extras") { 8 } else { 0 }
+            + if cfg!(feature = "svg-paint") { 3 } else { 0 };
         assert_eq!(ABI_FUNCTION_EXPORTS.len(), expected);
     }
 
