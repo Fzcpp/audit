@@ -357,21 +357,9 @@ fn is_math_expression(text: &str) -> bool {
         || lower.starts_with("max(")
 }
 
-fn parse_length_core(trimmed: &str, lower: &str) -> Option<Length> {
-    if lower == "auto" {
-        return Some(Length::simple(0.0, LenUnit::Auto));
-    }
-    if lower == "none" {
-        return Some(Length::simple(0.0, LenUnit::None));
-    }
-    if is_math_expression(trimmed) {
-        return Some(Length {
-            value: 0.0,
-            unit: LenUnit::Calc,
-            expression: trimmed.to_string(),
-        });
-    }
-    // LENGTH_RE: ^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)([a-zA-Z%]*)$
+/// Scan the `LENGTH_RE` shape `NUMBER[unit]` from a trimmed token and return
+/// `(value, lowercase_unit, numeric_text)`.
+fn scan_length_dimension(trimmed: &str) -> Option<(f64, String, String)> {
     let chars: Vec<char> = trimmed.chars().collect();
     let n = chars.len();
     let mut i = 0usize;
@@ -427,6 +415,24 @@ fn parse_length_core(trimmed: &str, lower: &str) -> Option<Length> {
         return None;
     }
     let unit: String = chars[num_end..unit_end].iter().collect::<String>().to_lowercase();
+    Some((value, unit, num_str))
+}
+
+fn parse_length_core(trimmed: &str, lower: &str) -> Option<Length> {
+    if lower == "auto" {
+        return Some(Length::simple(0.0, LenUnit::Auto));
+    }
+    if lower == "none" {
+        return Some(Length::simple(0.0, LenUnit::None));
+    }
+    if is_math_expression(trimmed) {
+        return Some(Length {
+            value: 0.0,
+            unit: LenUnit::Calc,
+            expression: trimmed.to_string(),
+        });
+    }
+    let (value, unit, _num_str) = scan_length_dimension(trimmed)?;
     if unit.is_empty() {
         if value != 0.0 {
             return None;
@@ -453,6 +459,168 @@ pub fn parse_length(text: &str) -> Option<Length> {
     }
     let lower = trimmed.to_lowercase();
     parse_length_core(trimmed, &lower)
+}
+
+/// Replacement text for an extended-unit dimension inside a margin math
+/// expression, expressed with the base units the math evaluator understands.
+fn extended_math_unit_replacement(value: f64, num_text: &str, unit: &str) -> Option<String> {
+    match unit {
+        "in" => Some(format!("{}px", format_js_number(value * 96.0))),
+        "cm" => Some(format!("{}px", format_js_number(value * 96.0 / 2.54))),
+        "mm" => Some(format!("{}px", format_js_number(value * 96.0 / 25.4))),
+        "q" => Some(format!("{}px", format_js_number(value * 96.0 / 101.6))),
+        "pt" => Some(format!("{}px", format_js_number(value * 96.0 / 72.0))),
+        "pc" => Some(format!("{}px", format_js_number(value * 16.0))),
+        "vmin" | "svmin" | "lvmin" | "dvmin" => Some(format!("min({}vw, {}vh)", num_text, num_text)),
+        "vmax" | "svmax" | "lvmax" | "dvmax" => Some(format!("max({}vw, {}vh)", num_text, num_text)),
+        "svw" | "lvw" | "dvw" | "vi" | "svi" | "lvi" | "dvi" => Some(format!("{}vw", num_text)),
+        "svh" | "lvh" | "dvh" | "vb" | "svb" | "lvb" | "dvb" => Some(format!("{}vh", num_text)),
+        "ex" => Some(format!("{}em", format_js_number(value * 0.5))),
+        "cap" => Some(format!("{}em", format_js_number(value * 0.7))),
+        "ic" => Some(format!("{}em", format_js_number(value))),
+        "lh" => Some(format!("{}em", format_js_number(value * 1.2))),
+        "rlh" => Some(format!("{}rem", format_js_number(value * 1.2))),
+        _ => None,
+    }
+}
+
+/// Rewrite extended-unit dimensions inside a math expression to base units;
+/// base units and unknown tokens stay verbatim (unknown units fail closed in
+/// the evaluator).
+fn rewrite_margin_math_units(expr: &str) -> String {
+    let chars: Vec<char> = expr.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(expr.len() + 16);
+    let mut i = 0usize;
+    while i < n {
+        let c = chars[i];
+        let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+        let prev_allows_sign = match prev {
+            None => true,
+            Some(p) => !(p.is_ascii_alphanumeric() || p == '%' || p == ')'),
+        };
+        let signed_start = (c == '+' || c == '-')
+            && prev_allows_sign
+            && i + 1 < n
+            && (chars[i + 1].is_ascii_digit()
+                || (chars[i + 1] == '.' && i + 2 < n && chars[i + 2].is_ascii_digit()));
+        let starts_number = c.is_ascii_digit()
+            || (c == '.' && i + 1 < n && chars[i + 1].is_ascii_digit());
+        if !signed_start && !starts_number {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        if signed_start {
+            i += 1;
+        }
+        while i < n && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < n && chars[i] == '.' {
+            i += 1;
+            while i < n && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        if i < n && (chars[i] == 'e' || chars[i] == 'E') {
+            let save = i;
+            i += 1;
+            if i < n && (chars[i] == '+' || chars[i] == '-') {
+                i += 1;
+            }
+            let exp_start = i;
+            while i < n && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == exp_start {
+                i = save;
+            }
+        }
+        let num_end = i;
+        while i < n && chars[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let original: String = chars[start..i].iter().collect();
+        let num_text: String = chars[start..num_end].iter().collect();
+        let unit: String = chars[num_end..i].iter().collect::<String>().to_lowercase();
+        let value: f64 = num_text.parse().unwrap_or(f64::NAN);
+        let replacement = if value.is_finite() {
+            extended_math_unit_replacement(value, &num_text, &unit)
+        } else {
+            None
+        };
+        match replacement {
+            Some(rep) => out.push_str(&rep),
+            None => out.push_str(&original),
+        }
+    }
+    out
+}
+
+/// Margin-only extended length parser used by the cascade margin validator and
+/// resolver. Accepts the base [`parse_length`] grammar plus CSS absolute units
+/// (96dpi px conversion: `1in`=96px, `1cm`=96/2.54px, `1mm`=96/25.4px,
+/// `1q`=96/101.6px, `1pt`=96/72px, `1pc`=16px), small/large/dynamic viewport
+/// units, and font-relative/logical units mapped to the project's existing
+/// fallbacks (`ex`/`ch`=0.5em, `cap`=0.7em, `ic`=1em, `lh`=1.2em,
+/// `rlh`=1.2rem, `vi`/`vb`=`vw`/`vh` in horizontal writing mode). Math
+/// expressions have extended unit tokens rewritten before evaluation.
+/// Unknown units and malformed tokens fail closed with `None`.
+pub fn parse_margin_length(text: &str) -> Option<Length> {
+    let trimmed = trim_ws(text);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower == "auto" || lower == "none" {
+        return parse_length(trimmed);
+    }
+    if is_math_expression(trimmed) {
+        if has_env_call(trimmed) {
+            return parse_length(trimmed);
+        }
+        return Some(Length {
+            value: 0.0,
+            unit: LenUnit::Calc,
+            expression: rewrite_margin_math_units(trimmed),
+        });
+    }
+    if let Some(len) = parse_length(trimmed) {
+        return Some(len);
+    }
+    let (value, unit, num_text) = scan_length_dimension(trimmed)?;
+    let len = match unit.as_str() {
+        "in" => Length::simple(value * 96.0, LenUnit::Px),
+        "cm" => Length::simple(value * 96.0 / 2.54, LenUnit::Px),
+        "mm" => Length::simple(value * 96.0 / 25.4, LenUnit::Px),
+        "q" => Length::simple(value * 96.0 / 101.6, LenUnit::Px),
+        "pt" => Length::simple(value * 96.0 / 72.0, LenUnit::Px),
+        "pc" => Length::simple(value * 16.0, LenUnit::Px),
+        "vmin" | "svmin" | "lvmin" | "dvmin" => Length {
+            value: 0.0,
+            unit: LenUnit::Calc,
+            expression: format!("min({}vw, {}vh)", num_text, num_text),
+        },
+        "vmax" | "svmax" | "lvmax" | "dvmax" => Length {
+            value: 0.0,
+            unit: LenUnit::Calc,
+            expression: format!("max({}vw, {}vh)", num_text, num_text),
+        },
+        "svw" | "lvw" | "dvw" | "vi" | "svi" | "lvi" | "dvi" => Length::simple(value, LenUnit::Vw),
+        "svh" | "lvh" | "dvh" | "vb" | "svb" | "lvb" | "dvb" => Length::simple(value, LenUnit::Vh),
+        "ex" => Length::simple(value * 0.5, LenUnit::Em),
+        "cap" => Length::simple(value * 0.7, LenUnit::Em),
+        "ic" => Length::simple(value, LenUnit::Em),
+        "lh" => Length::simple(value * 1.2, LenUnit::Em),
+        "rlh" => Length::simple(value * 1.2, LenUnit::Rem),
+        _ => return None,
+    };
+    if !len.value.is_finite() {
+        return None;
+    }
+    Some(len)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1690,6 +1858,19 @@ pub fn resolve_px_value(raw: &str, ctx: &LengthCtx) -> Option<f64> {
         return resolve_env_length_px(raw, ctx);
     }
     let len = parse_length(raw)?;
+    if len.unit == LenUnit::Auto || len.unit == LenUnit::None {
+        return None;
+    }
+    resolve_length(&len, ctx)
+}
+
+/// Margin cascade resolver: like [`resolve_px_value`] but also accepts the
+/// extended CSS units handled by [`parse_margin_length`].
+pub fn resolve_margin_px_value(raw: &str, ctx: &LengthCtx) -> Option<f64> {
+    if has_env_call(raw) {
+        return resolve_env_length_px(raw, ctx);
+    }
+    let len = parse_margin_length(raw)?;
     if len.unit == LenUnit::Auto || len.unit == LenUnit::None {
         return None;
     }

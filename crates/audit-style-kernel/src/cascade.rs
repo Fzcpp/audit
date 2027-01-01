@@ -34,9 +34,10 @@ use crate::tree::Tree;
     parse_alignment_keyword, parse_animation_longhands, parse_background_image_layers,
     parse_border_collapse, parse_border_spacing, parse_caption_side, parse_clip_path, parse_color,
     parse_empty_cells, parse_filter_list, parse_flex_basis, parse_font_style,
-    parse_font_variant_numeric, parse_length, parse_number_or_percent, parse_shadow_list,
+    parse_font_variant_numeric, parse_length, parse_margin_length, parse_number_or_percent, parse_shadow_list,
     parse_table_layout, parse_transform, parse_transform_origin, parse_transition_longhands,
-    resolve_font_size, resolve_font_weight, resolve_length, resolve_line_height, resolve_px_value,
+    resolve_font_size, resolve_font_weight, resolve_length, resolve_line_height, resolve_margin_px_value,
+    resolve_px_value,
     resolve_vars, split_top_level, split_value_tokens, shorthand_longhands, trim_ws,
     AnimationRecord, BgImageLayer, ClipShape, Color,
     FilterStep, FlexBasis, Gradient, GradientType, LenUnit, LengthCtx, ShadowLayer,
@@ -777,7 +778,7 @@ fn is_valid_margin_value(text: &str, opts: &FilterOpts) -> bool {
     if t.to_lowercase() == "auto" {
         return true;
     }
-    if let Some(len) = parse_length(t) {
+    if let Some(len) = parse_margin_length(t) {
         if len.unit == LenUnit::None {
             return false;
         }
@@ -2692,7 +2693,11 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             }
         } else {
             let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
-            resolve_px_value(raw, &ctx)
+            if prop.starts_with("margin-") {
+                resolve_margin_px_value(raw, &ctx)
+            } else {
+                resolve_px_value(raw, &ctx)
+            }
         };
         if let Some(px) = px {
             rec.write_f32(*slot, px);

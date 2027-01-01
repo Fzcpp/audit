@@ -483,8 +483,7 @@ test('margin auto works with array and object declaration forms plus camelCase s
 });
 
 test(
-  'valid non-parseLength length units override auto margins (kernel gap: only px/em/rem/ch/%/vw/vh parse)',
-  { todo: 'style kernel margin length parser accepts only px/em/rem/ch/%/vw/vh; pt/in/cm/mm/pc/ex/q/lh/cap/ic/vi/vb/vmin/vmax and small/large/dynamic viewport units fail closed and are dropped' },
+  'valid extended CSS length units override auto margins',
   () => {
     const units = ['12pt', '1in', '5vmin', '3ex', '1cm', '10mm', '2pc', '5vmax', '3svw', '2dvh', '1q', '2lh', '1cap', '1ic', '2vi', '2vb', '2lvh', '3svh', '1rlh'];
     for (const unitValue of units) {
@@ -504,7 +503,7 @@ test(
   },
 );
 
-test('extended units in margin stay invalid over auto margins and supported units resolve', () => {
+test('extended units in margin resolve over auto margins while invalid units stay fail-closed', () => {
   for (const unitValue of ['12pt', '1in', '5vmin', '3svw', '2dvh', '1rlh']) {
     const harness = createKernelTestHarness([
       { selector: '.a', declarations: { margin: '0 auto' } },
@@ -513,7 +512,23 @@ test('extended units in margin stay invalid over auto margins and supported unit
     try {
       const node = el('div', { className: 'a b' });
       harness.resolveTree(node, { viewport: VP });
-      assert.equal(harness.getMarginAuto(node).left, true, `unsupported margin-left: ${unitValue} is dropped`);
+      assert.equal(harness.getMarginAuto(node).left, false, `valid extended margin-left: ${unitValue} must win over margin: 0 auto`);
+      assert.equal(harness.getMarginAuto(node).right, true, 'margin-right stays auto');
+    } finally {
+      harness.dispose();
+    }
+  }
+  // Negative teeth: genuinely invalid length tokens still fail closed and are
+  // dropped, so the auto margin from the shorthand survives.
+  for (const bad of ['12foo', '1unknownunit', 'abc', '12pxjunk']) {
+    const harness = createKernelTestHarness([
+      { selector: '.a', declarations: { margin: '0 auto' } },
+      { selector: '.b', declarations: { marginLeft: bad } },
+    ]);
+    try {
+      const node = el('div', { className: 'a b' });
+      harness.resolveTree(node, { viewport: VP });
+      assert.equal(harness.getMarginAuto(node).left, true, `invalid margin-left: ${bad} is dropped and leaves the auto margin`);
       assert.equal(harness.getMarginAuto(node).right, true, 'margin-right stays auto');
     } finally {
       harness.dispose();
@@ -534,8 +549,7 @@ test('extended units in margin stay invalid over auto margins and supported unit
 });
 
 test(
-  'StyleRecord margin v2 margin words keep base winners for non-auto extended units (kernel gap: pt does not parse)',
-  { todo: 'kernel margin length parser lacks pt (and the other non-px/em/rem/ch/%/vw/vh units); margin-left: 12pt (CSS: 16px at 96dpi) is dropped instead of overriding the base px value' },
+  'StyleRecord margin v2 margin words resolve 12pt to 16px over the base px winner',
   () => {
     const harness = createKernelTestHarness([
       { selector: '.x', declarations: { margin: '10px' } },
