@@ -637,6 +637,44 @@ export function createInstanceBufferUploader(gl, options = {}) {
     else dst.set(src.subarray(0, length), dstOffset);
   }
 
+  // Per-range byte views handed to gl.bufferSubData from flushUploads.
+  // Steady-state frames re-dirty the same merged ranges every frame, so a
+  // view over the uploader-owned staging buffer is cached per (buffer,
+  // byteOffset, length) triple and reused instead of allocating a fresh
+  // Uint8Array per range per frame. Views alias staging, so payload bytes are
+  // unchanged; only the object identity is reused. Cleared whenever staging
+  // is reallocated so old staging buffers are never retained.
+  const RANGE_VIEW_SLOTS = 16;
+  const rangeViewBuffers = new Array(RANGE_VIEW_SLOTS).fill(null);
+  const rangeViewOffsets = new Float64Array(RANGE_VIEW_SLOTS);
+  const rangeViewLengths = new Float64Array(RANGE_VIEW_SLOTS);
+  const rangeViewBytes = new Array(RANGE_VIEW_SLOTS).fill(null);
+  let rangeViewNext = 0;
+
+  function clearRangeViewCache() {
+    rangeViewBuffers.fill(null);
+    rangeViewBytes.fill(null);
+  }
+
+  function rangeViewOf(buffer, byteOffset, length) {
+    for (let i = 0; i < RANGE_VIEW_SLOTS; i += 1) {
+      const view = rangeViewBytes[i];
+      if (view !== null && rangeViewBuffers[i] === buffer
+        && rangeViewOffsets[i] === byteOffset && rangeViewLengths[i] === length
+        && view.byteLength === length) {
+        return view;
+      }
+    }
+    const view = new Uint8Array(buffer, byteOffset, length);
+    const slot = rangeViewNext;
+    rangeViewNext = slot + 1 === RANGE_VIEW_SLOTS ? 0 : slot + 1;
+    rangeViewBuffers[slot] = buffer;
+    rangeViewOffsets[slot] = byteOffset;
+    rangeViewLengths[slot] = length;
+    rangeViewBytes[slot] = view;
+    return view;
+  }
+
   function invalidateDirtyTail() {
     dirtyTailIndex = -1;
   }
@@ -810,6 +848,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
     gl.bufferData(target, nextStaging, usage);
     instanceBufferDataCalls += 1;
     staging = nextStaging;
+    clearRangeViewCache();
     stagingF32 = new Float32Array(staging.buffer, staging.byteOffset, Math.floor(staging.byteLength / 4));
     capacityInstances = cap;
     strideBytes = stride;
@@ -1165,10 +1204,12 @@ export function createInstanceBufferUploader(gl, options = {}) {
           // A nested upload (this uploader or another sharing the state
           // cache) may have rebound the raw GL target; re-assert the owner buffer.
           if (bindingMark !== bindingEpochOf(stateCache)) bindingMark = bindOwnerForUpload(target, buffer);
-          // Constructor view over the staging ArrayBuffer (staging is always
-          // allocated at byteOffset 0) instead of TypedArray.subarray: same
-          // one-view-per-range geometry, no species/subarray dispatch.
-          gl.bufferSubData(target, start, new Uint8Array(staging.buffer, staging.byteOffset + start, end - start));
+          // Cached view over the staging ArrayBuffer (staging is always
+          // allocated at byteOffset 0): steady-state frames re-dirty the same
+          // merged ranges, so rangeViewOf reuses the per-range view instead of
+          // allocating a fresh Uint8Array per range per frame (no
+          // species/subarray dispatch either).
+          gl.bufferSubData(target, start, rangeViewOf(staging.buffer, staging.byteOffset + start, end - start));
           calls += 1;
           bytesUploaded += end - start;
         }
