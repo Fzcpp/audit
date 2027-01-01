@@ -229,6 +229,12 @@ export function cycleBackgroundLayerList(list, layerCount, fallback) {
  * @param {*} layerCount
  * @returns {number[]}
  */
+// HOT20: memoized reverse paint-order tables for the common small layer counts
+// (CSS backgrounds rarely exceed a handful of layers). Each call returns a
+// fresh copy so caller mutation can never poison the cached table.
+const BG_PAINT_ORDER_CACHE_LIMIT = 16;
+const BG_PAINT_ORDER_CACHE = new Array(BG_PAINT_ORDER_CACHE_LIMIT + 1);
+
 export function backgroundLayerPaintOrder(layerCount) {
   let count = 0;
   try {
@@ -236,6 +242,15 @@ export function backgroundLayerPaintOrder(layerCount) {
       && layerCount > 0 ? Math.floor(layerCount) : 0;
   } catch {
     count = 0;
+  }
+  if (count <= BG_PAINT_ORDER_CACHE_LIMIT) {
+    let cached = BG_PAINT_ORDER_CACHE[count];
+    if (cached === undefined) {
+      cached = [];
+      for (let i = count - 1; i >= 0; i -= 1) cached.push(i);
+      BG_PAINT_ORDER_CACHE[count] = cached;
+    }
+    return cached.slice();
   }
   const order = [];
   for (let i = count - 1; i >= 0; i -= 1) order.push(i);
@@ -304,6 +319,14 @@ export function isConicGradientLayer(layer) {
 
 const BG_REPEAT_STYLES = new Set(['repeat', 'no-repeat', 'repeat-x', 'repeat-y', 'round', 'space']);
 const BG_REPEAT_AXIS_KEYWORDS = new Set(['repeat', 'no-repeat', 'round', 'space']);
+const BG_REPEAT_AXIS_CANONICAL = new Map([
+  ['repeat', 'repeat'],
+  ['no-repeat', 'no-repeat'],
+  ['round', 'round'],
+  ['space', 'space'],
+  ['repeat-x', 'repeat'],
+  ['repeat-y', 'no-repeat'],
+]);
 
 // M935: normalize any repeat carrier into the `{ x, y }` axis record that
 // `background-geometry` emits (CSS Backgrounds 3 computed form: one pair
@@ -334,12 +357,10 @@ export function normalizeBackgroundRepeatEntry(layer) {
       const xRead = safeGet(raw, 'x');
       const yRead = safeGet(raw, 'y');
       if (!xRead.ok && !yRead.ok) return null;
+      // HOT20: single-axis keyword map replaces trim/lowercase/has chain per axis.
       const axis = (value) => {
         if (typeof value !== 'string') return null;
-        const keyword = value.trim().toLowerCase();
-        if (keyword === 'repeat-x') return 'repeat';
-        if (keyword === 'repeat-y') return 'no-repeat';
-        return BG_REPEAT_AXIS_KEYWORDS.has(keyword) ? keyword : null;
+        return BG_REPEAT_AXIS_CANONICAL.get(value.trim().toLowerCase()) ?? null;
       };
       const x = axis(xRead.value);
       const y = axis(yRead.value);
