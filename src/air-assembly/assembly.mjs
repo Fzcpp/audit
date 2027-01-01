@@ -4106,9 +4106,11 @@ export function createAir1RuntimeAssembly(options = {}) {
       }
       applyViewportChange(null);
       try {
-        backgroundInfoByKey = new Map();
+        // M490: reuse the per-frame background cache Map instead of
+        // allocating a fresh Map instance on every frame.
+        backgroundInfoByKey.clear();
       } catch {
-        // ignore
+        backgroundInfoByKey = new Map();
       }
       if (fontState === 'pending') {
         return { rendered: false, reason: 'font-pending', pending: true };
