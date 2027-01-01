@@ -1,4 +1,4 @@
-// M1491: Phase E cutover wx-entry / build-wx / engine bundle to wx-air-boot.
+// AIR1 wx-entry kernel contract: wx-entry / build-wx / engine bundle on wx-air-boot.
 // Pure Node, L1-static-file-bytes-only + L1-static-host-shim / mock-wx smoke:
 // no Chrome, no WeChat DevTools, no external assets (mock WebGL2 + mock wx host
 // + committed crates wasm + synthetic TTF built in-test).
@@ -653,7 +653,7 @@ function createMockGlyphCanvas() {
 
 
 // ---------------------------------------------------------------------------
-// Mock wx host for the AIR1 cutover package layout
+// Mock wx host for the AIR1 package layout
 // ---------------------------------------------------------------------------
 const TTF = buildTestTtf();
 const CUTOVER_FAF1 = new Uint8Array((await bakeFontAsset({
