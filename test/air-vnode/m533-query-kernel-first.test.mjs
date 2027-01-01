@@ -242,10 +242,10 @@ test('M533 kernel-first: bound kernel failures fail closed with typed errors (no
   delete host.tagName;
 });
 
-test('M533 query-core-adapter: partial selector-query surface throws INVALID_EXPORTS; absent surface (dist-v4-like / selector-parse-only) returns null', async () => {
+test('M533 query-core-adapter: partial selector-query surface throws INVALID_EXPORTS; absent surface (reduced core / selector-parse-only) returns null', async () => {
   const realExports = await loadCoreV5();
 
-  // Absent surface: only the shared air_style_input_ensure (like dist-v4) or
+  // Absent surface: only the shared air_style_input_ensure (reduced core) or
   // selector-parse-only exports => null (documented absent contract, JS oracle).
   assert.equal(createQueryCoreAdapter({ core: { air_style_input_ensure: realExports.air_style_input_ensure } }), null);
   const parseOnly = {};
@@ -383,7 +383,7 @@ test('M533 query-core-adapter: module provider throwing / invalid binding fails 
   }
 });
 
-test('M533 unbound document keeps the JS oracle (dist-v4-like core without selector-query returns null adapter)', async () => {
+test('M533 unbound document keeps the JS oracle (reduced core without selector-query returns null adapter)', async () => {
   const realExports = await loadCoreV5();
   const doc = buildDoc();
 
@@ -394,7 +394,7 @@ test('M533 unbound document keeps the JS oracle (dist-v4-like core without selec
   assert.equal(doc.getElementById('a').matches('#a'), true);
   assert.strictEqual(doc.getElementById('a').closest('#root'), doc.getElementById('root'));
 
-  // dist-v4-like core surface (only shared air_style_input_ensure): adapter
+  // Reduced core surface (only shared air_style_input_ensure): adapter
   // resolves to null and the JS oracle stays in effect with identical results.
   doc.setQueryCoreProvider({ air_style_input_ensure: realExports.air_style_input_ensure });
   assert.equal(resolveQueryCoreAdapter(doc), null);
