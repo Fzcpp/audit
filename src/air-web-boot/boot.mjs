@@ -3316,19 +3316,26 @@ export function createAirGameBoot(input = {}) {
 
   let externalGlInitialDefaultDone = false;
 
+  // M477: single place that publishes a pre/post-drain GL snapshot as the shared
+  // external mirror. Shared by the fresh-capture path and by the beginFrame reuse
+  // path (the renderer's own _startFrame snapshot, taken with no GL writes between).
+  function adoptSharedExternalGlSnapshot(renderer, snap, allowInitialViewportDefault) {
+    if (!snap) return false;
+    const gl = sharedGlState && sharedGlState.gl;
+    if (snap.valid && allowInitialViewportDefault && !externalGlInitialDefaultDone) {
+      externalGlInitialDefaultDone = true;
+      snap = externalSnapshotWithInitialDefault(gl, snap);
+    }
+    sharedGlState.externalGl = snap;
+    try { renderer.captureExternalGlState(snap); } catch { /* renderer mirror best-effort */ }
+    return true;
+  }
+
   function snapshotSharedExternalGl(renderer, allowInitialViewportDefault) {
     const gl = sharedGlState && sharedGlState.gl;
     if (!gl || typeof renderer._snapshotContextState !== 'function') return null;
     try {
-      let snap = renderer._snapshotContextState();
-      if (snap && snap.valid && allowInitialViewportDefault && !externalGlInitialDefaultDone) {
-        externalGlInitialDefaultDone = true;
-        snap = externalSnapshotWithInitialDefault(gl, snap);
-      }
-      if (snap) {
-        sharedGlState.externalGl = snap;
-        try { renderer.captureExternalGlState(snap); } catch { /* renderer mirror best-effort */ }
-      }
+      adoptSharedExternalGlSnapshot(renderer, renderer._snapshotContextState(), allowInitialViewportDefault);
       return sharedGlState.externalGl;
     } catch {
       return sharedGlState.externalGl;
@@ -4903,8 +4910,23 @@ export function createAirGameBoot(input = {}) {
       if (noClear) merged.clear = false;
       if (clearColor) merged.color = clearColor;
       const midFrameReback = Boolean(renderer && typeof renderer === 'object' && renderer._inFrame === true);
-      if (!midFrameReback && supportsExternalGlHandoff(renderer)) snapshotSharedExternalGl(renderer, true);
-      return withViewportProxyBypassed(() => original.call(this, merged));
+      const externalHandoff = !midFrameReback && supportsExternalGlHandoff(renderer);
+      // M477: the renderer's own beginFrame calls _startFrame(), which snapshots
+      // the exact same pre-AIR GL state via _snapshotContextState() with no GL
+      // writes in between. When that snapshot is guaranteed to be (re)captured on
+      // this call, reuse it instead of sweeping every GL parameter twice.
+      const reuseRendererStartSnapshot = externalHandoff
+        && typeof renderer._startFrame === 'function'
+        && typeof renderer._snapshotContextState === 'function'
+        && renderer._savedState == null;
+      if (externalHandoff && !reuseRendererStartSnapshot) snapshotSharedExternalGl(renderer, true);
+      try {
+        return withViewportProxyBypassed(() => original.call(this, merged));
+      } finally {
+        if (reuseRendererStartSnapshot && renderer._savedState != null) {
+          adoptSharedExternalGlSnapshot(renderer, renderer._savedState, true);
+        }
+      }
     };
     renderer.beginFrame = wrapped;
     rendererHookRecord.wrappedBegin = wrapped;
