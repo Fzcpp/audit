@@ -27,7 +27,8 @@ import {
   createCoreHandoffBinding,
 } from '../../src/air-kernel-core/handoff-segments.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
-import { decodeSideTables, encodeTree } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+import { decodeSideTables } from '../../src/air-contracts/style-side-tables-kernel-codec.mjs';
+import { encodeTreeV2 as encodeTree } from '../../src/air-style/kernel-tree-encode.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 
 const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);

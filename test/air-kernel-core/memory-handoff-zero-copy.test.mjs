@@ -78,7 +78,7 @@ import {
 import { normalizeTextDecoration, normalizeTextShadowLayers, normalizeStyle, shadowHasPercentageLength } from '../../src/air-runtime/render-plan-style.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
-import { encodeTree } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+import { encodeTreeV2 as encodeTree } from '../../src/air-style/kernel-tree-encode.mjs';
 import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { decodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
@@ -1477,7 +1477,7 @@ test('source hygiene: LF-only test file, no JS oracle imports, deterministic ker
     '../../src/air-contracts/style-record-v2.mjs',
     '../../src/air-contracts/style-side-tables-core.mjs',
     '../../src/air-contracts/ust1-codec.mjs',
-    '../../src/air-kernel-bridge/style-kernel-bridge.mjs',
+    '../../src/air-style/kernel-tree-encode.mjs',
     '../../src/air-kernel-core/core-loader.mjs',
     '../../src/air-kernel-core/handoff-segments.mjs',
     '../../src/air-layout/rust-layout.mjs',
@@ -1505,10 +1505,11 @@ test('source hygiene: LF-only test file, no JS oracle imports, deterministic ker
   const styleImports = specifiers.filter((spec) => /air-style\//.test(spec));
   assert.deepEqual(styleImports.sort(), [
     '../../src/air-style/kernel-resolver.mjs',
+    '../../src/air-style/kernel-tree-encode.mjs',
     '../../src/air-style/selector.mjs',
     '../../src/air-style/style-core-adapter.mjs',
     '../../src/air-style/value-core-adapter.mjs',
-  ], 'exactly four air-style imports (selector, style-core-adapter, value-core-adapter, kernel-resolver)');
+  ], 'exactly five air-style imports (selector, style-core-adapter, value-core-adapter, kernel-resolver, kernel-tree-encode)');
 
   // No dynamic code generation and no test skips.
   assert.doesNotMatch(src, /\beval\s*\(/);

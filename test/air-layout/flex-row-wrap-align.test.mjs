@@ -31,7 +31,7 @@ import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { createRustLayout, RustLayoutError } from '../../src/air-layout/rust-layout.mjs';
 import { createLayoutEngine, createWasmLayoutAdapter } from '../../src/air-layout/engine.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
-import { encodeTree } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+import { encodeTreeV2 as encodeTree } from '../../src/air-style/kernel-tree-encode.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import {
   createValueCoreAdapter,

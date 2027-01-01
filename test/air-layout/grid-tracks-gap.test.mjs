@@ -32,7 +32,8 @@ import {
 } from '../../src/air-style/style-core-adapter.mjs';
 import { createStyleKernelResolver } from '../../src/air-style/kernel-resolver.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
-import { decodeSideTables, encodeTree } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+import { decodeSideTables } from '../../src/air-contracts/style-side-tables-kernel-codec.mjs';
+import { encodeTreeV2 as encodeTree } from '../../src/air-style/kernel-tree-encode.mjs';
 import {
   SIDE_TABLE_KIND,
   SIDE_TABLE_REF_WORD,
@@ -1186,10 +1187,11 @@ test('KT08-15 dist export surface, non-writable wasm exports, determinism and mo
     'node:test',
     '../../src/air-contracts/style-record-v2.mjs',
     '../../src/air-contracts/style-side-tables-core.mjs',
-    '../../src/air-kernel-bridge/style-kernel-bridge.mjs',
+    '../../src/air-contracts/style-side-tables-kernel-codec.mjs',
     '../../src/air-layout/engine.mjs',
     '../../src/air-layout/rust-layout.mjs',
     '../../src/air-style/kernel-resolver.mjs',
+    '../../src/air-style/kernel-tree-encode.mjs',
     '../../src/air-style/style-core-adapter.mjs',
     '../../tools/air-compiler/precompiled-rules.mjs',
   ]);
