@@ -1,17 +1,16 @@
 /**
  * Production style-kernel resolver facade (M250, stage 1).
  *
- * Wraps the Rust `audit-style-kernel` (standalone wasm or the unified core's
- * `air_style_*` namespace) behind the resolver-shaped API the assembly/runtime
- * consume, reusing the existing validated bindings:
+ * Wraps the Rust `audit-style-kernel` (the unified core's `air_style_*`
+ * namespace) behind the resolver-shaped API the assembly/runtime consume,
+ * reusing the existing validated bindings:
  *   - injected unified-core / exports bindings go through
  *     `style-core-adapter.mjs` (core ABI + capability STYLE bit validation);
- *   - wasm bytes / module / loadBytes sources go through
- *     `style-kernel-bridge.mjs` (export + ABI validation, UST1 side-table
- *     decode).
+ *   - standalone wasm byte/module/loader sources and prebuilt bridge options
+ *     are retired and fail closed with typed INVALID_OPTIONS errors.
  *
  * Lifecycle: `createStyleKernelResolver(options)` (sync) or
- * `createStyleKernelResolverAsync(options)` (async `loadBytes`). Rules are
+ * `createStyleKernelResolverAsync(options)` (async binding open). Rules are
  * APR1 v1 bytes registered once on a persistent kernel session; the
  * `BASE_HIDE_RULES` entry is merged into the rule table at the rule-record
  * level (see `kernel-rules.mjs`). Every resolve builds a fresh AST1 v2 tree
@@ -155,8 +154,6 @@ import {
   normalizeResolverViewport,
 } from './kernel-tree-encode.mjs';
 import {
-  createStyleKernelBridge,
-  createStyleKernelBridgeAsync,
   decodeSideTables,
   inspectStyleKernelContentExports,
   inspectStyleKernelCustomPropsExports,
@@ -1291,11 +1288,11 @@ function openKernelBinding(options) {
     return { kind: 'adapter', adapter: options.adapter, mode: options.adapter.mode || 'unified-core' };
   }
   if (options.bridge !== undefined && options.bridge !== null) {
-    const bridge = options.bridge;
-    if (typeof bridge.createSession !== 'function' || typeof bridge.resolve !== 'function') {
-      throw resolverError('style kernel resolver: options.bridge must be a style-kernel-bridge instance', STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS, { key: 'bridge' });
-    }
-    return { kind: 'bridge', bridge, mode: 'standalone-kernel' };
+    throw resolverError(
+      'style kernel resolver: options.bridge is retired; bind the unified core instead',
+      STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+      { key: 'bridge' },
+    );
   }
   const hasWasmSource = hasAnyOptionKey(options, WASM_SOURCE_KEYS);
   const hasBinding = hasAnyOptionKey(options, BINDING_KEYS);
@@ -1307,14 +1304,18 @@ function openKernelBinding(options) {
     );
   }
   if (hasWasmSource) {
-    return { kind: 'bridge', bridge: createStyleKernelBridge(options), mode: 'standalone-kernel' };
+    throw resolverError(
+      'style kernel resolver: standalone wasm source options are retired; bind the unified core instead',
+      STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+      { key: 'standaloneWasmSource' },
+    );
   }
   if (hasBinding) {
     const adapter = createStyleCoreAdapter(options);
     return { kind: 'adapter', adapter, mode: adapter.mode || 'unified-core' };
   }
   throw resolverError(
-    'style kernel resolver: a style kernel binding is required (wasmBytes/loadBytes/wasmModule, or a unified core / style exports binding); no JS fallback is provided',
+    'style kernel resolver: a style kernel binding is required (a unified core / style exports binding); no JS fallback is provided',
     STYLE_KERNEL_RESOLVER_ERROR.KERNEL_REQUIRED,
   );
 }
@@ -2815,9 +2816,9 @@ function buildFacade(options, binding) {
  * @param {boolean} [options.uaDefaults=true]
  * @param {boolean} [options.allowNodeErrors=false]
  * @param {Function|object} [options.contentDelegate]
- * @param {object} [options.bridge] prebuilt StyleKernelBridge
+ * @param {object} [options.bridge] retired standalone bridge option (fails closed)
  * @param {object} [options.adapter] prebuilt StyleCoreAdapter
- * @param {...*} kernel binding keys (`wasmBytes`, `wasmModule`, `loadBytes`, `core`, `exports`, `memory`, ...)
+ * @param {...*} unified-core binding keys (`core`, `exports`, `memory`, `adapter`); retired standalone wasm source keys fail closed
  * @returns {object} frozen resolver facade
  */
 export function createStyleKernelResolver(options = {}) {
@@ -2839,8 +2840,8 @@ export function createStyleKernelResolver(options = {}) {
 }
 
 /**
- * Async variant for `loadBytes` loaders returning promises (or promise
- * bindings). Validates the kernel binding, then builds the same facade.
+ * Async variant kept for API compatibility: opens the same unified-core
+ * bindings as the sync entry point, then builds the same facade.
  */
 export async function createStyleKernelResolverAsync(options = {}) {
   if (options === null || typeof options !== 'object' || Array.isArray(options)) {
@@ -2852,26 +2853,7 @@ export async function createStyleKernelResolverAsync(options = {}) {
   }
   let binding;
   try {
-    if (options.adapter !== undefined && options.adapter !== null) {
-      binding = openKernelBinding(options);
-    } else if (options.bridge !== undefined && options.bridge !== null) {
-      binding = openKernelBinding(options);
-    } else {
-      const hasWasmSource = hasAnyOptionKey(options, WASM_SOURCE_KEYS);
-      const hasBinding = hasAnyOptionKey(options, BINDING_KEYS);
-      if (hasWasmSource && hasBinding) {
-        throw resolverError(
-          'style kernel resolver: options mix wasm byte sources with injected core/exports bindings; provide exactly one kernel binding',
-          STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
-          { wasmSource: true, binding: true },
-        );
-      }
-      if (hasWasmSource) {
-        binding = { kind: 'bridge', bridge: await createStyleKernelBridgeAsync(options), mode: 'standalone-kernel' };
-      } else {
-        binding = openKernelBinding(options);
-      }
-    }
+    binding = openKernelBinding(options);
   } catch (err) {
     if (err instanceof StyleKernelResolverError) throw err;
     throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.KERNEL_REQUIRED, 'style kernel resolver: failed to open the style kernel binding');
