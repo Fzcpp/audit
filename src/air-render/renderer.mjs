@@ -89,6 +89,7 @@ import {
 import {
   RenderBatcher,
   GradientTableBuilder,
+  parseColor,
   groupInstances,
   writeRenderInstance,
   writeInstanceWithTextShadow,
@@ -582,6 +583,7 @@ const PLAN_CANONICALIZATION_KEYS = Object.freeze([
   'textStroke', 'strokeWidth', 'strokeColor',
   'gradient', 'resolvedClipPath', 'clipPath', 'clipSlot', 'clipHandle',
   'borderWidths', 'borderWidthTop', 'borderWidthRight', 'borderWidthBottom', 'borderWidthLeft',
+  'borderColors',
 ]);
 
 function planItemHasCanonicalizationCarrier(item) {
@@ -674,6 +676,10 @@ function planItemRequiresCanonicalization(item, clipAncestry) {
   // it into a zero-border fill plus per-side strips. Uniform 4-tuples,
   // scalar-only `borderWidth`, and all-zero widths keep the direct fast path.
   if (planItemHasNonUniformBorderWidths(item)) return true;
+  // M584: non-uniform per-side `borderColors` ([t, r, b, l]) takes the same
+  // repack so the batch expansion can paint each side its own single-color
+  // strip. Uniform / all-transparent tuples keep the direct fast path.
+  if (planItemHasNonUniformBorderColors(item)) return true;
   // M788 R2 (P2-1): a plain descendant of a clipped ancestor also forces
   // the repack so the propagation sweep can stamp the inherited shape.
   if (planItemClipSignal(item).hasSignal) return true;
@@ -735,7 +741,6 @@ function planItemHasNonUniformBorderWidths(item) {
       && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD
       && kind !== CONIC_GRAD_KIND) return false;
 
-    if (pick('borderColors') !== undefined) return false;
     const role = pick('role');
     if (role === 'form-control' || role === 'outline' || role === 'per-side-border') return false;
     let flagsRaw = pick('flags');
@@ -777,6 +782,142 @@ function planItemHasNonUniformBorderWidths(item) {
       rh = finiteNumber(hRaw !== undefined ? hRaw : pick('height'), 0);
     }
     return rw > 0 && rh > 0;
+  } catch (_e) {
+    return false;
+  }
+}
+
+// M584: mirrors the acceptance guardrails of the canonical per-side border
+// color decomposition in `batch.mjs` (`normalizePerSideBorderColors` +
+// `expandPerSideBorderSpecs`) without importing the normalizer, so the two
+// modules stay independently loadable. A tuple is non-uniform only when at
+// least one side is visibly different from another (fully transparent sides
+// compare equal regardless of rgb); the item must also resolve a box-family
+// kind, a positive rect, no shadow/outline/form-control carrier, and at
+// least one side that is both visible-width and non-transparent — otherwise
+// the batch expansion would be the identity and the repack a needless copy.
+// Never throws; hostile getters degrade to false (direct fast path).
+function planItemHasNonUniformBorderColors(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item) || ArrayBuffer.isView(item)) return false;
+  try {
+    const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+    const outerHas = ('borderColors' in item);
+    const innerHas = inner !== null && ('borderColors' in inner);
+    if (!outerHas && !innerHas) return false;
+    const pick = (key) => pickItemField(item, inner, key);
+    const raw = pick('borderColors');
+    if (!Array.isArray(raw) && !ArrayBuffer.isView(raw)) return false;
+    if (raw.length < 4) return false;
+    let fallback = [0, 0, 0, 0];
+    const singleRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
+    if (singleRaw !== undefined) fallback = parseColor(singleRaw);
+    const colors = [];
+    for (let i = 0; i < 4; i += 1) {
+      const entry = raw[i];
+      if (entry === undefined || entry === null) {
+        colors.push(fallback.slice());
+        continue;
+      }
+      try {
+        colors.push(parseColor(entry));
+      } catch (_e) {
+        colors.push(fallback.slice());
+      }
+    }
+    const visible = (c) => (c[3] > 0 ? c : [0, 0, 0, 0]);
+    const first = visible(colors[0]);
+    let nonUniform = false;
+    for (let i = 1; i < 4; i += 1) {
+      const c = visible(colors[i]);
+      if (c[0] !== first[0] || c[1] !== first[1] || c[2] !== first[2] || c[3] !== first[3]) {
+        nonUniform = true;
+        break;
+      }
+    }
+    if (!nonUniform) return false;
+
+    let kindRaw = pick('kind');
+    if (kindRaw === undefined) {
+      const params = pick('aParams');
+      kindRaw = params ? params[0] : undefined;
+    }
+    const kind = kindRaw !== undefined ? Math.round(finiteNumber(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
+    if (kind !== RENDER_KIND.BOX && kind !== 0
+      && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD
+      && kind !== CONIC_GRAD_KIND) return false;
+
+    const role = pick('role');
+    if (role === 'form-control' || role === 'outline' || role === 'per-side-border') return false;
+    let flagsRaw = pick('flags');
+    if (flagsRaw === undefined) {
+      const params = pick('aParams');
+      flagsRaw = params ? params[3] : 0;
+    }
+    if (flagsRaw !== null && flagsRaw !== undefined && (typeof flagsRaw === 'object' || typeof flagsRaw === 'function')) return false;
+    const flags = Math.max(0, Math.round(finiteNumber(flagsRaw, 0))) & 0x7ff;
+    const guardMask = INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW
+      | INSTANCE_FLAGS.OUTLINE | INSTANCE_FLAGS.FORM_CONTROL;
+    if ((flags & guardMask) !== 0) return false;
+    if (pick('outerShadow') === true || pick('insetShadow') === true) return false;
+    const shadowObj = pick('shadow');
+    if (shadowObj && typeof shadowObj === 'object') return false;
+    if (pick('boxShadow') !== undefined || pick('boxShadows') !== undefined) return false;
+    if (pick('outline') !== undefined || pick('outlines') !== undefined) return false;
+    if (pick('formControl') !== undefined) return false;
+
+    const posSizeRaw = pick('aPosSize');
+    const rectRaw = pick('rect');
+    let rw = 0;
+    let rh = 0;
+    if (posSizeRaw) {
+      rw = posSizeRaw && typeof posSizeRaw.length === 'number' && posSizeRaw.length >= 4
+        ? finiteNumber(posSizeRaw[2], 0) : 0;
+      rh = posSizeRaw && typeof posSizeRaw.length === 'number' && posSizeRaw.length >= 4
+        ? finiteNumber(posSizeRaw[3], 0) : 0;
+    } else if (rectRaw && typeof rectRaw.length === 'number') {
+      rw = finiteNumber(rectRaw[2], 0);
+      rh = finiteNumber(rectRaw[3], 0);
+    } else if (rectRaw && typeof rectRaw === 'object') {
+      rw = finiteNumber(rectRaw.w !== undefined ? rectRaw.w : rectRaw.width, 0);
+      rh = finiteNumber(rectRaw.h !== undefined ? rectRaw.h : rectRaw.height, 0);
+    } else {
+      const wRaw = pick('w');
+      const hRaw = pick('h');
+      rw = finiteNumber(wRaw !== undefined ? wRaw : pick('width'), 0);
+      rh = finiteNumber(hRaw !== undefined ? hRaw : pick('height'), 0);
+    }
+    if (!(rw > 0) || !(rh > 0)) return false;
+
+    let widths = null;
+    const rawWidths = pick('borderWidths');
+    if (Array.isArray(rawWidths) || ArrayBuffer.isView(rawWidths)) {
+      widths = [0, 1, 2, 3].map((i) => Math.max(0, finiteNumber(rawWidths[i], 0)));
+    } else if (typeof rawWidths === 'number' && Number.isFinite(rawWidths)) {
+      const v = Math.max(0, rawWidths);
+      widths = [v, v, v, v];
+    }
+    if (widths === null) {
+      const longhands = [pick('borderWidthTop'), pick('borderWidthRight'), pick('borderWidthBottom'), pick('borderWidthLeft')];
+      if (longhands.some((v) => v !== undefined)) {
+        widths = longhands.map((v) => Math.max(0, finiteNumber(v, 0)));
+      }
+    }
+    if (widths === null) {
+      let scalar = pick('borderWidth');
+      if (scalar === undefined) scalar = pick('border');
+      if (Array.isArray(scalar)) scalar = scalar[0];
+      if (scalar === undefined) {
+        const extraRaw = pick('extra') !== undefined ? pick('extra') : pick('aExtra');
+        const slot = (kind === RENDER_KIND.LINEAR_GRAD || kind === CONIC_GRAD_KIND) ? 3 : 0;
+        if (extraRaw && typeof extraRaw.length === 'number' && extraRaw.length > slot) scalar = extraRaw[slot];
+      }
+      const v = Math.max(0, finiteNumber(scalar, 0));
+      widths = [v, v, v, v];
+    }
+    for (let i = 0; i < 4; i += 1) {
+      if (widths[i] > 0 && colors[i][3] > 0) return true;
+    }
+    return false;
   } catch (_e) {
     return false;
   }

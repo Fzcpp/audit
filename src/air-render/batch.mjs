@@ -333,6 +333,7 @@ const SHADOW_EXPANSION_KEYS = Object.freeze([
   'boxShadow', 'boxShadows',
   'outline', 'outlineWidth', 'outlineColor', 'outlineOffset', 'outlineStyle',
   'borderWidths', 'borderWidthTop', 'borderWidthRight', 'borderWidthBottom', 'borderWidthLeft',
+  'borderColors',
   'textShadow', 'textShadows', 'textStroke', 'strokeWidth', 'strokeColor',
 ]);
 const BOX_SHADOW_KEYS = Object.freeze(['boxShadow', 'boxShadows']);
