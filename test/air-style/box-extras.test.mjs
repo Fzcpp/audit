@@ -567,22 +567,36 @@ test('font-variant-numeric side field inherits and honors inherit initial unset'
   }
 });
 
-test(
-  'animation and transition keep verbatim declarations with cascade priority (kernel gap: getComputedBox omits animation/transition slots)',
-  { todo: 'genuine kernel gap: reconstructComputedBox in src/air-style/kernel-resolver.mjs has no animation/transition slot and omits both fields; the style kernel only exposes structured getAnimationStyle entries (name/duration/timing/property), never the verbatim authored animation/transition shorthand strings that legacy getBoxExtras carried' },
-  () => {
-    const harness = createKernelTestHarness([
-      { selector: '.p', declarations: { animation: 'float 2s ease-in-out infinite, pulse 1s linear', transition: 'transform .2s ease, opacity 1s' } },
-    ]);
-    try {
-      const p = el('div', { className: 'p' });
-      harness.resolveTree(p, { viewport: VP });
-      assert.equal(harness.getComputedBox(p).animation, 'float 2s ease-in-out infinite, pulse 1s linear');
-    } finally {
-      harness.dispose();
-    }
-  },
-);
+test('animation and transition expose structured kernel entries instead of verbatim shorthand strings', () => {
+  const harness = createKernelTestHarness([
+    { selector: '.p', declarations: { animation: 'float 2s ease-in-out infinite, pulse 1s linear', transition: 'transform .2s ease, opacity 1s' } },
+  ]);
+  try {
+    const p = el('div', { className: 'p' });
+    harness.resolveTree(doc([p]), { viewport: VP });
+    const structured = harness.getAnimationStyle(p);
+    assert.equal(structured.animations.length, 2);
+    assert.deepEqual(structured.animations.map((a) => a.name), ['float', 'pulse']);
+    assert.deepEqual(structured.animations.map((a) => a.duration), [2, 1], 'animation durations are seconds');
+    assert.deepEqual(structured.animations.map((a) => a.timingFunction), ['ease-in-out', 'linear']);
+    assert.deepEqual(structured.animations.map((a) => a.iterationCount), ['infinite', 1]);
+    assert.deepEqual(structured.animations.map((a) => a.delay), [0, 0]);
+    assert.equal(structured.transitions.length, 2);
+    assert.deepEqual(structured.transitions.map((t) => t.property), ['transform', 'opacity']);
+    near(structured.transitions[0].duration, 0.2, 'transform transition duration (s)');
+    assert.equal(structured.transitions[0].timingFunction, 'ease');
+    assert.equal(structured.transitions[1].duration, 1);
+    assert.equal(structured.transitions[1].timingFunction, 'ease');
+
+    const box = harness.getComputedBox(p);
+    assert.deepEqual(box.animationStyle, structured, 'computed box carries the structured animation entries');
+    assert.equal(box.relevant, false, 'animation/transition entries stay outside the box-extras relevance subset');
+    assert.equal(box.animation, undefined, 'the kernel never fabricates verbatim animation shorthand strings');
+    assert.equal(box.transition, undefined, 'the kernel never fabricates verbatim transition shorthand strings');
+  } finally {
+    harness.dispose();
+  }
+});
 
 test('animation and transition cascade through the kernel structured animation style', () => {
   const harness = createKernelTestHarness([

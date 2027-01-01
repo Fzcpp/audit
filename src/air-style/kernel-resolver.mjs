@@ -69,7 +69,9 @@
  *   65-70), getAspectRatio (words 73/74), getTextStyle (record/paint words +
  *   textExtras row; `wordSpacing` is an unrepresented residual with no slot),
  *   getComputedBox (representable subset from record words + side rows;
- *   `animation` / `transition` have no existing slot and are omitted;
+ *   `animationStyle` carries the structured UST1 animations row entries
+ *   exactly as getAnimationStyle decodes them — the kernel stores no
+ *   verbatim shorthand strings, so `animation` / `transition` stay omitted;
  *   `backgroundClip: 'text'` is surfaced from rev3 word 126 bit 20 when
  *   set). Under schema rev 2 the kernel carries the extras-only
  *   fields in StyleRecord v2 words 126/127 (`mix-blend-mode`, `isolation`,
@@ -1185,6 +1187,7 @@ function reconstructComputedBox(row, sideTables) {
   }
   const shadows = reconstructShadows(row, sideTables);
   const backgroundLayers = reconstructBackgroundLayers(row, sideTables);
+  const animationStyle = reconstructAnimationStyle(row, sideTables);
   const backgroundClipText = ((row[STYLE_V2_REV3_WORD.EXTRAS_FLAGS] >>> 0) & STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT) !== 0;
   const relevant = clipPath !== null
     || filter.length > 0
@@ -1221,6 +1224,7 @@ function reconstructComputedBox(row, sideTables) {
     boxShadow: shadows.boxShadow,
     textShadow: shadows.textShadow,
     backgroundLayers,
+    animationStyle,
     ...(backgroundClipText ? { backgroundClip: 'text' } : {}),
   };
 }
