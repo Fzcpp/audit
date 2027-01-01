@@ -25,7 +25,6 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
-import { bootstrapCore } from '../../src/air-kernel-core/core-bootstrap.mjs';
 import {
   ANIM_KERNEL_ABI_VERSION,
   ANIM_KERNEL_CAPABILITY,
@@ -203,18 +202,19 @@ test('core ABI v5 (caps 0x7ffffffe) is accepted and retired ABI 1-4 versions are
     ANIM_KERNEL_ERROR.CAPABILITY_MISSING, 'v5 missing CAP_ANIM');
 });
 
-test('adapter source resolution: core, unifiedCore, exports+memory, bootstrap, wasmBytes, adapter passthrough', () => {
+test('adapter source resolution: core, unifiedCore, exports+memory, bootstrap binding, wasmBytes, adapter passthrough', () => {
   const core = loadRealCore();
   assert.equal(resolveAnimKernelAdapter(null), null);
   assert.equal(resolveAnimKernelAdapter(undefined), null);
-  const boot = bootstrapCore(core, { abi: 5, require: ['anim'] });
+  const binding = { exports: core.exports, memory: core.memory, capabilities: core.capabilities };
+  const boot = { bindings: { anim: binding } };
   const a = resolveAnimKernelAdapter({ core });
   assert.equal(isAnimKernelAdapter(a), true);
   assert.equal(resolveAnimKernelAdapter(a), a, 'adapter passthrough');
   assert.equal(resolveAnimKernelAdapter({ adapter: a }), a);
   // `{ adapter: <core source> }` resolves like `{ core }` / `{ unifiedCore }`.
   assert.equal(isAnimKernelAdapter(resolveAnimKernelAdapter({ adapter: core })), true);
-  assert.equal(isAnimKernelAdapter(resolveAnimKernelAdapter({ adapter: boot })), true);
+  assert.equal(isAnimKernelAdapter(resolveAnimKernelAdapter({ adapter: binding })), true);
   assert.equal(isAnimKernelAdapter(resolveAnimKernelAdapter({ adapter: { exports: core.exports, memory: core.memory } })), true);
   assert.equal(isAnimKernelAdapter(resolveAnimKernelAdapter({ unifiedCore: core })), true);
   assert.equal(isAnimKernelAdapter(resolveAnimKernelAdapter({ animCore: core })), true);
@@ -243,10 +243,9 @@ test('capability check is fail-closed: core without CAP_ANIM throws CAPABILITY_M
     return null;
   })();
   assert.ok(adapter);
-  // bootstrap result without the anim namespace binding is rejected too.
-  const boot = bootstrapCore(loadRealCore(), { abi: 5 });
-  const noAnimBoot = { ...boot, bindings: { ...boot.bindings, anim: null } };
-  expectError(() => createAnimKernelAdapter({ bootstrap: noAnimBoot }), ANIM_KERNEL_ERROR.CAPABILITY_MISSING, 'bootstrap without anim');
+  // A binding wrapper without the anim namespace binding is rejected too.
+  const noAnimBoot = { bindings: { anim: null } };
+  expectError(() => createAnimKernelAdapter({ bootstrap: noAnimBoot }), ANIM_KERNEL_ERROR.CAPABILITY_MISSING, 'binding without anim');
 });
 
 test('validation rejects missing probes, ABI mismatch, invalid masks, export gaps and memory conflicts', () => {

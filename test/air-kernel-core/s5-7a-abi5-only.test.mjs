@@ -1,8 +1,8 @@
 // M483 S5-7a: core ABI 1-4 JS profile retirement. Core ABI 5 (dist, 322
 // exports / caps 0x7ffffffe) is the only accepted profile across
-// core-loader, capability-router, core-bootstrap, handoff-segments and the
-// air-core-gate tool; the retired ABI 1-4 profile values fail closed with
-// typed errors, and the ABI 1-4 artifacts fail closed as missing exports.
+// core-loader, capability-router, handoff-segments and the air-core-gate tool;
+// the retired ABI 1-4 profile values fail closed with typed errors, and the
+// ABI 1-4 artifacts fail closed as missing exports.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -34,17 +34,10 @@ import {
   CORE_NAMESPACES_V5,
   CAPABILITY_ROUTER_ERROR,
   CapabilityRouterError,
+  canUseCore,
   resolveCapabilityProfile,
   validateCapabilities,
 } from '../../src/air-kernel-core/capability-router.mjs';
-import {
-  CORE_BOOTSTRAP_ABI_PROFILES,
-  CORE_BOOTSTRAP_ERROR,
-  CORE_NAMESPACE_ABI_VERSION_V5,
-  bootstrapCore,
-  resolveBootstrapAbiProfile,
-  validateBootstrapCore,
-} from '../../src/air-kernel-core/core-bootstrap.mjs';
 import {
   CORE_HANDOFF_ERROR,
   CORE_HANDOFF_KNOWN_CAPABILITIES,
@@ -218,40 +211,33 @@ test('M483 capability-router: CORE_CAPABILITY_PROFILES only ABI 5; abi != 5 fail
   );
 });
 
-test('M483 core-bootstrap: profiles 1..4 retired, default/only 5; dist bootstraps', () => {
-  assert.deepEqual(Object.keys(CORE_BOOTSTRAP_ABI_PROFILES), ['5']);
-  assert.equal(CORE_BOOTSTRAP_ABI_PROFILES[5].abiVersion, 5);
-  assert.equal(CORE_NAMESPACE_ABI_VERSION_V5.layout, 2);
-  assert.equal(CORE_NAMESPACE_ABI_VERSION_V5.arena, 1);
-  assert.equal(resolveBootstrapAbiProfile(undefined), CORE_BOOTSTRAP_ABI_PROFILES[5]);
+test('M483 capability-router: profiles 1..4 retired, default/only 5; dist loads under ABI 5', () => {
+  assert.deepEqual(Object.keys(CORE_CAPABILITY_PROFILES), ['5']);
+  assert.equal(CORE_CAPABILITY_PROFILES[5].abi, 5);
+  assert.equal(CORE_CAPABILITY_PROFILES[5].knownMask, 0x7ffffffe);
+  assert.equal(CORE_KNOWN_MASK_V5, 0x7ffffffe);
+  assert.equal(resolveCapabilityProfile(undefined), CORE_CAPABILITY_PROFILES[5]);
+  assert.equal(resolveCapabilityProfile(5), CORE_CAPABILITY_PROFILES[5]);
 
   for (const abi of [1, 2, 3, 4, 6, '5']) {
     assert.throws(
-      () => resolveBootstrapAbiProfile(abi),
-      (err) => err.name === 'CoreBootstrapError' && err.code === CORE_BOOTSTRAP_ERROR.INVALID_OPTIONS,
-      `resolveBootstrapAbiProfile(${String(abi)}) must fail closed`,
+      () => resolveCapabilityProfile(abi),
+      (err) => err.name === 'CapabilityRouterError' && err.code === CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+      `resolveCapabilityProfile(${String(abi)}) must fail closed`,
+    );
+    assert.throws(
+      () => validateCapabilities(0x7ffffffe, { abi }),
+      (err) => err.name === 'CapabilityRouterError' && err.code === CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+      `validateCapabilities(abi=${String(abi)}) must fail closed`,
     );
   }
 
   const loaded = loadCoreWasm({ wasmBytes: V5_BYTES });
-  const validated = validateBootstrapCore(loaded);
-  assert.equal(validated.capabilities, 0x7ffffffe);
-  const boot = bootstrapCore(loaded);
-  assert.equal(boot.abiVersion, 5);
-  assert.deepEqual(Object.keys(boot.namespaces).sort(), ['anim', 'arena', 'font', 'hit', 'layout', 'render', 'style', 'svg']);
-  assert.equal(boot.capabilities, 0x7ffffffe);
-
-  for (const abi of [1, 2, 3, 4]) {
-    assert.throws(
-      () => bootstrapCore(loaded, { abi }),
-      (err) => err.name === 'CoreBootstrapError' && err.code === CORE_BOOTSTRAP_ERROR.INVALID_OPTIONS,
-      `bootstrapCore(abi=${abi}) must fail closed`,
-    );
-    assert.throws(
-      () => validateBootstrapCore(loaded, { abi }),
-      (err) => err.name === 'CoreBootstrapError' && err.code === CORE_BOOTSTRAP_ERROR.INVALID_OPTIONS,
-      `validateBootstrapCore(abi=${abi}) must fail closed`,
-    );
+  assert.equal(loaded.exports.air_core_abi_version(), 5);
+  assert.equal(loaded.capabilities, 0x7ffffffe);
+  assert.deepEqual([...CORE_NAMESPACES_V5].sort(), ['anim', 'arena', 'font', 'hit', 'layout', 'render', 'style', 'svg']);
+  for (const ns of CORE_NAMESPACES_V5) {
+    assert.equal(canUseCore(loaded, ns), true, `${ns} advertised on dist`);
   }
 });
 

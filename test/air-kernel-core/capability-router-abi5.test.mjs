@@ -14,8 +14,8 @@
  *   - the anim kernel adapter (`air-runtime/anim-kernel-adapter.mjs`) for
  *     spec-derived easing curves (linear, ease, ease-in, ease-out,
  *     ease-in-out, cubic-bezier, steps);
- *   - the layout kernel through `bootstrapCore` (`core-bootstrap.mjs`) +
- *     `createRustLayout` (`air-layout/rust-layout.mjs`) for concrete geometry;
+ *   - the layout kernel through `createRustLayout` (`air-layout/rust-layout.mjs`)
+ *     with the live core binding for concrete geometry;
  *   - direct wasm export calls with manual ptr/len staging and fresh memory
  *     views for the value record ABI.
  *
@@ -45,12 +45,14 @@ import {
   readCapabilitiesFromExports,
   validateCapabilities,
 } from '../../src/air-kernel-core/capability-router.mjs';
-import { loadCoreWasm, CORE_FUNCTION_EXPORT_COUNT_V5 } from '../../src/air-kernel-core/core-loader.mjs';
 import {
-  CORE_BOOTSTRAP_ERROR,
-  CORE_BOOTSTRAP_NAMESPACES,
-  bootstrapCore,
-} from '../../src/air-kernel-core/core-bootstrap.mjs';
+  loadCoreWasm,
+  CORE_FUNCTION_EXPORT_COUNT_V5,
+  CORE_LOADER_ERROR,
+  CoreLoaderError,
+  validateCoreCapabilities,
+  validateCoreExports,
+} from '../../src/air-kernel-core/core-loader.mjs';
 import {
   STYLE_CORE_ADAPTER_ERROR,
   STYLE_CORE_CAPABILITY,
@@ -217,9 +219,10 @@ function assertAnimAdapterError(fn, code, label, check) {
   }, label);
 }
 
-function assertBootstrapError(fn, code, label, check) {
+function assertLoaderError(fn, code, label, check) {
   assert.throws(fn, (err) => {
-    assert.ok(err && err.name === 'CoreBootstrapError', `${label}: expected CoreBootstrapError, got ${err && err.name}`);
+    assert.ok(err instanceof CoreLoaderError, `${label}: expected CoreLoaderError, got ${err && err.name}`);
+    assert.equal(err.name, 'CoreLoaderError', label);
     assert.equal(err.code, code, `${label}: expected ${code}, got ${err.code}: ${err.message}`);
     if (check) assert.notEqual(check(err), false, `${label}: extra check failed`);
     return true;
@@ -863,20 +866,26 @@ test('KT13 anim kernel: linear/ease/ease-in/ease-out/ease-in-out/cubic-bezier/st
 });
 
 // ---------------------------------------------------------------------------
-// 6. Layout kernel through bootstrapCore + createRustLayout: concrete geometry
+// 6. Layout kernel through the live core binding + createRustLayout: geometry
 // ---------------------------------------------------------------------------
 
-test('KT13 layout kernel: bootstrap bindings drive createRustLayout with spec box geometry', () => {
-  const boot = bootstrapCore(CORE);
-  assert.equal(boot.abiVersion, 5);
-  assert.equal(boot.capabilities, 0x7ffffffe);
-  for (const ns of CORE_BOOTSTRAP_NAMESPACES) {
-    assert.equal(boot.namespaces[ns].available, true, `${ns} available`);
-    assert.equal(boot.canUse(ns), true, `${ns} canUse`);
-    assert.equal(boot.namespaces[ns].abiVersionActual, { layout: 2, style: 1, render: 3, font: null, hit: 1, svg: 1, anim: 1, arena: 1 }[ns], `${ns} ABI`);
+test('KT13 layout kernel: live core binding drives createRustLayout with spec box geometry', () => {
+  assert.equal(CORE.exports.air_core_abi_version(), 5);
+  assert.equal(CORE.capabilities, 0x7ffffffe);
+  const described = describeCapabilities(CORE.capabilities);
+  for (const ns of CORE_NAMESPACES_V5) {
+    assert.equal(described.namespaces[ns], true, `${ns} available`);
+    assert.equal(canUseCore(CORE, ns), true, `${ns} canUse`);
   }
+  assert.equal(CORE.exports.air_layout_abi_version(), 2);
+  assert.equal(CORE.exports.air_style_abi_version(), 1);
+  assert.equal(CORE.exports.air_render_abi_version(), 3);
+  assert.equal(CORE.exports.air_hit_abi_version(), 1);
+  assert.equal(CORE.exports.air_svg_abi_version(), 1);
+  assert.equal(CORE.exports.air_anim_abi_version(), 1);
+  assert.equal(CORE.exports.air_arena_handoff_abi_version(), 1);
 
-  const engine = createRustLayout(boot.bindings.layout);
+  const engine = createRustLayout({ core: CORE });
   try {
     const caps = engine.getCapabilities();
     assert.equal(caps.wasm.available, true);
@@ -1147,28 +1156,22 @@ test('KT13 wrong-cap rejection: missing namespace bits fail closed in style, ani
     'layout rejects mask without layout bit',
   );
 
-  // Bootstrap builds only advertised bindings and fails closed on require().
+  // The router advertises only namespaces whose capability bits are set and
+  // rejects unknown namespaces fail-closed.
   const noStyleCore = { exports: wrapExports({ air_core_capabilities: () => 0x7ffffffe & ~CORE_CAP_V5.STYLE }), memory: REAL_MEMORY, capabilities: 0x7ffffffe & ~CORE_CAP_V5.STYLE };
-  const boot = bootstrapCore(noStyleCore);
-  assert.equal(boot.namespaces.style.available, false);
-  assert.equal(boot.namespaces.style.claimed, false);
-  assert.equal(boot.namespaces.style.reason, 'capability-bit-not-set');
-  assert.equal(boot.namespaces.style.exports, null);
-  assert.equal(boot.namespaces.style.sessions, null);
-  assert.equal(boot.bindings.style, null);
-  assert.equal(boot.bindings.layout === null, false, 'layout stays bound');
-  assert.equal(boot.canUse('style'), false);
-  assert.equal(boot.canUse('layout'), true);
-  assertBootstrapError(
-    () => bootstrapCore(noStyleCore, { require: ['style'] }),
-    CORE_BOOTSTRAP_ERROR.CAPABILITY_MISSING,
-    'bootstrap require style without bit',
-    (err) => err.namespace === 'style' && err.capabilityBit === CORE_CAP_V5.STYLE,
-  );
-  assertBootstrapError(
-    () => bootstrapCore(noStyleCore, { require: ['bogus'] }),
-    CORE_BOOTSTRAP_ERROR.UNKNOWN_NAMESPACE,
-    'bootstrap require unknown namespace',
+  const router = createCapabilityRouter({ exports: noStyleCore.exports, abi: 5 });
+  const described = router.describe();
+  assert.equal(described.namespaces.style, false);
+  assert.equal(described.namespaces.layout, true);
+  assert.equal(router.canUseCore('style'), false);
+  assert.equal(router.canUseCore('layout'), true);
+  assert.equal(router.decide('style').reason, 'capability-bit-clear');
+  assert.equal(canUseCore(noStyleCore.capabilities, 'style'), false);
+  assert.equal(canUseCore(noStyleCore.capabilities, 'layout'), true);
+  assert.throws(
+    () => createCapabilityRouter({ exports: noStyleCore.exports, abi: 5, force: { bogus: true } }),
+    (err) => err instanceof CapabilityRouterError && err.code === CAPABILITY_ROUTER_ERROR.UNKNOWN_NAMESPACE,
+    'router force unknown namespace',
   );
 });
 
@@ -1483,26 +1486,27 @@ test('KT13 fault injection: inline, anim, style, layout and bootstrap reject fau
   expectLayoutError({ air_core_capabilities: undefined }, 'AIR_LAYOUT_CORE_EXPORTS_INCOMPLETE', 'layout missing cap export');
   expectLayoutError({ air_layout_session_new: undefined }, 'AIR_LAYOUT_WASM_INCOMPLETE', 'layout missing namespace export');
 
-  // Bootstrap: probe/ABI/capability mismatches fail closed with typed errors.
-  assertBootstrapError(
-    () => bootstrapCore({ exports: REAL_EXPORTS, memory: REAL_MEMORY, capabilities: 0x7e }),
-    CORE_BOOTSTRAP_ERROR.CAPABILITIES_MISMATCH,
-    'bootstrap wrapper mask disagrees with probe',
+  // Loader: probe/ABI/capability mismatches fail closed with typed errors.
+  assertLoaderError(
+    () => validateCoreExports(wrapExports({ air_core_abi_version: () => 4 }), { abi: 5 }),
+    CORE_LOADER_ERROR.ABI_VERSION_MISMATCH,
+    'loader export validation rejects ABI 4 probe',
   );
-  assertBootstrapError(
-    () => bootstrapCore(CORE, { abi: 4 }),
-    CORE_BOOTSTRAP_ERROR.INVALID_OPTIONS,
-    'bootstrap retired ABI 4',
+  assertLoaderError(
+    () => loadCoreWasm({ wasmBytes: WASM_BYTES.slice(), abi: 4 }),
+    CORE_LOADER_ERROR.INVALID_OPTIONS,
+    'loader retired ABI 4',
   );
-  assertBootstrapError(
-    () => bootstrapCore({ exports: wrapExports({ air_core_capabilities: () => 0x80000000 }), memory: REAL_MEMORY, capabilities: 0x80000000 }),
-    CORE_BOOTSTRAP_ERROR.CAPABILITIES_INVALID,
-    'bootstrap invalid probe mask',
+  assertLoaderError(
+    () => validateCoreCapabilities(0x80000000, { abi: 5 }),
+    CORE_LOADER_ERROR.INVALID_CAPABILITIES,
+    'loader invalid capability mask',
+    (err) => err.capabilities === 0x80000000,
   );
-  assertBootstrapError(
-    () => bootstrapCore(CORE, { require: ['bogus'] }),
-    CORE_BOOTSTRAP_ERROR.UNKNOWN_NAMESPACE,
-    'bootstrap require unknown namespace',
+  assertLoaderError(
+    () => loadCoreWasm({ wasmBytes: new Uint8Array(4) }),
+    CORE_LOADER_ERROR.INVALID_BYTES,
+    'loader truncated wasm bytes',
   );
 });
 
@@ -1513,7 +1517,7 @@ test('KT13 fault injection: inline, anim, style, layout and bootstrap reject fau
 test('KT13 hygiene: router/adapter sources are pure ESM (no node: imports, LF) and results are deterministic', () => {
   const sources = [
     new URL('../../src/air-kernel-core/capability-router.mjs', import.meta.url),
-    new URL('../../src/air-kernel-core/core-bootstrap.mjs', import.meta.url),
+    new URL('../../src/air-kernel-core/core-loader.mjs', import.meta.url),
     new URL('../../src/air-style/style-core-adapter.mjs', import.meta.url),
     new URL('../../src/air-style/value-core-adapter.mjs', import.meta.url),
     new URL('../../src/air-vnode/inline-core-adapter.mjs', import.meta.url),
