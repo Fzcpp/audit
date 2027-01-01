@@ -35,28 +35,14 @@ import {
   TIMING_REQUIRED_FIELDS,
 } from '../air-contracts/diagnostics-contract.mjs';
 
+const RENDERED_RUN_KIND_SET = new Set(RENDERED_RUN_KINDS);
+
 function isNonNegInt(value) {
   return Number.isInteger(value) && value >= 0;
 }
 
 function nullableMs(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
-}
-
-function safeCount(value) {
-  try {
-    return isNonNegInt(value) ? value : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function safeNullableMs(value) {
-  try {
-    return nullableMs(value);
-  } catch {
-    return null;
-  }
 }
 
 function safeRead(obj, key) {
@@ -67,11 +53,21 @@ function safeRead(obj, key) {
   }
 }
 
-function safeHasOwn(obj, key) {
+const hasOwnProperty = Object.prototype.hasOwnProperty;
+const MISSING_OWN_VALUE = Symbol('diagnostics.missingOwnValue');
+
+function readOwnValue(obj, key) {
+  let present;
   try {
-    return Object.prototype.hasOwnProperty.call(obj, key);
+    present = hasOwnProperty.call(obj, key);
   } catch {
-    return false;
+    return MISSING_OWN_VALUE;
+  }
+  if (!present) return MISSING_OWN_VALUE;
+  try {
+    return obj[key];
+  } catch {
+    return undefined;
   }
 }
 
@@ -114,7 +110,7 @@ function ratioOrZero(value) {
 
 function sanitizeRun(run) {
   if (!run || typeof run !== 'object') return null;
-  if (!RENDERED_RUN_KINDS.includes(run.kind)) return null;
+  if (!RENDERED_RUN_KIND_SET.has(run.kind)) return null;
   if (!Array.isArray(run.rect) || run.rect.length !== 4) return null;
   const rect = [0, 0, 0, 0];
   for (let i = 0; i < 4; i++) {
@@ -265,8 +261,9 @@ export function createDiagnosticsCollector(options = {}) {
   function recordMountTimings(timings) {
     if (timings && typeof timings === 'object') {
       for (const key of TIMING_REQUIRED_FIELDS) {
-        if (safeHasOwn(timings, key)) {
-          timing[key] = safeNullableMs(safeRead(timings, key));
+        const value = readOwnValue(timings, key);
+        if (value !== MISSING_OWN_VALUE) {
+          timing[key] = nullableMs(value);
         }
       }
     }
@@ -288,20 +285,20 @@ export function createDiagnosticsCollector(options = {}) {
     if (frameDepth > 0) frameDepth -= 1;
     inFlight = frameDepth > 0;
     frameCount += 1;
-    lastFrameLayoutMs = safeNullableMs(safeRead(s, 'layoutMs'));
+    lastFrameLayoutMs = nullableMs(safeRead(s, 'layoutMs'));
     const layoutRan = safeRead(s, 'layoutRan') === true || lastFrameLayoutMs !== null;
     if (layoutRan) layoutCount += 1;
-    let frameMs = safeNullableMs(safeRead(s, 'frameMs'));
+    let frameMs = nullableMs(safeRead(s, 'frameMs'));
     if (frameMs === null && isOutermost && frameStartNow !== null) {
       frameMs = deltaMs(frameStartNow, readNowSafe(nowFn));
     }
     lastFrameFrameMs = frameMs;
-    lastFrameBuildMs = safeNullableMs(safeRead(s, 'buildMs'));
-    lastFrameUploadMs = safeNullableMs(safeRead(s, 'uploadMs'));
-    lastFrameDrawMs = safeNullableMs(safeRead(s, 'drawMs'));
-    lastFrameInstanceCount = safeCount(safeRead(s, 'instanceCount'));
-    lastFrameDrawCalls = safeCount(safeRead(s, 'drawCalls'));
-    lastFrameTextureUploads = safeCount(safeRead(s, 'textureUploads'));
+    lastFrameBuildMs = nullableMs(safeRead(s, 'buildMs'));
+    lastFrameUploadMs = nullableMs(safeRead(s, 'uploadMs'));
+    lastFrameDrawMs = nullableMs(safeRead(s, 'drawMs'));
+    lastFrameInstanceCount = countOrZero(safeRead(s, 'instanceCount'));
+    lastFrameDrawCalls = countOrZero(safeRead(s, 'drawCalls'));
+    lastFrameTextureUploads = countOrZero(safeRead(s, 'textureUploads'));
     drawCalls = lastFrameDrawCalls;
     if (isOutermost) frameStartNow = null;
     return copyLastFrame();
@@ -316,12 +313,18 @@ export function createDiagnosticsCollector(options = {}) {
 
   function setCounts(counts = EMPTY_COUNT_INPUT) {
     const c = counts && typeof counts === 'object' ? counts : EMPTY_COUNT_INPUT;
-    if (safeHasOwn(c, 'drawnBoxes')) drawnBoxes = safeCount(safeRead(c, 'drawnBoxes'));
-    if (safeHasOwn(c, 'drawnTextRuns')) drawnTextRuns = safeCount(safeRead(c, 'drawnTextRuns'));
-    if (safeHasOwn(c, 'drawnGlyphs')) drawnGlyphs = safeCount(safeRead(c, 'drawnGlyphs'));
-    if (safeHasOwn(c, 'drawCalls')) drawCalls = safeCount(safeRead(c, 'drawCalls'));
-    if (safeHasOwn(c, 'renderedRuns')) renderedRuns = sanitizeRenderedRuns(safeRead(c, 'renderedRuns'));
-    if (safeHasOwn(c, 'nonBlankAlphaRatio')) alphaPixelRatio = ratioOrZero(safeRead(c, 'nonBlankAlphaRatio'));
+    let value = readOwnValue(c, 'drawnBoxes');
+    if (value !== MISSING_OWN_VALUE) drawnBoxes = countOrZero(value);
+    value = readOwnValue(c, 'drawnTextRuns');
+    if (value !== MISSING_OWN_VALUE) drawnTextRuns = countOrZero(value);
+    value = readOwnValue(c, 'drawnGlyphs');
+    if (value !== MISSING_OWN_VALUE) drawnGlyphs = countOrZero(value);
+    value = readOwnValue(c, 'drawCalls');
+    if (value !== MISSING_OWN_VALUE) drawCalls = countOrZero(value);
+    value = readOwnValue(c, 'renderedRuns');
+    if (value !== MISSING_OWN_VALUE) renderedRuns = sanitizeRenderedRuns(value);
+    value = readOwnValue(c, 'nonBlankAlphaRatio');
+    if (value !== MISSING_OWN_VALUE) alphaPixelRatio = ratioOrZero(value);
     return getCounts();
   }
 
