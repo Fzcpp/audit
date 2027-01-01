@@ -82,7 +82,104 @@ function cleanZeroOr0(v) {
 }
 
 
+// `finiteOr(Number(value), fallback)` without the Number() call for numbers.
+function numOr(value, fallback) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : fallback;
+  return finiteOr(Number(value), fallback);
+}
+
+
+function clampUnit(value) {
+  return value <= 0 ? 0 : (value >= 1 ? 1 : value);
+}
+
+
 const FROZEN_ZERO4 = Object.freeze([0, 0, 0, 0]);
+
+
+// Reusable scratch slots for the allocation-free pack path (single-threaded JS;
+// every value is copied out before the next item is processed).
+const COLOR_SCRATCH = new Float64Array(4);
+const STROKE_SCRATCH = new Float64Array(4);
+const ORIGIN_SCRATCH = new Float64Array(2);
+
+
+// Mirrors `normalizeColor4(raw, null)` (style-record-v2-normalize.mjs) without
+// allocating the RGBA array: clamped components are stored into out[offset..].
+function readColor4(raw, out, offset) {
+  if (raw === null || raw === undefined) return false;
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    if (raw.length < 3) return false;
+    const r = Number(raw[0]);
+    const g = Number(raw[1]);
+    const b = Number(raw[2]);
+    const a = raw.length >= 4 ? Number(raw[3]) : 1;
+    if (!(Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a))) return false;
+    out[offset] = clampUnit(r);
+    out[offset + 1] = clampUnit(g);
+    out[offset + 2] = clampUnit(b);
+    out[offset + 3] = clampUnit(a);
+    return true;
+  }
+  if (typeof raw === 'object') {
+    const r = raw.r !== undefined ? raw.r : raw.R;
+    const g = raw.g !== undefined ? raw.g : raw.G;
+    const b = raw.b !== undefined ? raw.b : raw.B;
+    const a = raw.a !== undefined ? raw.a
+      : (raw.A !== undefined ? raw.A : (raw.alpha !== undefined ? raw.alpha : 1));
+    if (!(typeof r === 'number' && Number.isFinite(r)
+      && typeof g === 'number' && Number.isFinite(g)
+      && typeof b === 'number' && Number.isFinite(b)
+      && typeof a === 'number' && Number.isFinite(a))) return false;
+    out[offset] = clampUnit(r);
+    out[offset + 1] = clampUnit(g);
+    out[offset + 2] = clampUnit(b);
+    out[offset + 3] = clampUnit(a);
+    return true;
+  }
+  return false;
+}
+
+
+// Mirrors normalizeTextStrokeRecord without allocating: returns the positive
+// stroke width and stores the clamped stroke color in STROKE_SCRATCH, or 0 when
+// the stroke is absent/invalid/transparent (never throws on hostile getters).
+function readTextStrokeWidth(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) return 0;
+  let width = 0;
+  try {
+    width = Number(raw.width !== undefined ? raw.width : raw.widthPx);
+  } catch (_strokeWidthError) {
+    return 0;
+  }
+  if (!Number.isFinite(width) || width <= 0) return 0;
+  let ok = false;
+  try {
+    ok = readColor4(raw.color !== undefined ? raw.color : raw.strokeColor, STROKE_SCRATCH, 0);
+  } catch (_strokeColorError) {
+    return 0;
+  }
+  if (!ok || STROKE_SCRATCH[3] <= 0) return 0;
+  return width;
+}
+
+
+// Mirrors resolveTransformOriginPx for the direct writer: stores [ox, oy] in
+// ORIGIN_SCRATCH instead of returning a fresh array.
+function resolveOriginPair(origin, width, height) {
+  const normalized = normalizeTransformOriginRecord(origin);
+  if (!normalized) {
+    ORIGIN_SCRATCH[0] = 0;
+    ORIGIN_SCRATCH[1] = 0;
+    return;
+  }
+  const w = Math.max(0, width);
+  const h = Math.max(0, height);
+  const ox = resolveOriginAxisPx(normalized.x, 'x', w, h);
+  const oy = resolveOriginAxisPx(normalized.y, 'y', w, h);
+  ORIGIN_SCRATCH[0] = cleanZeroOr0(ox === null ? 0 : ox);
+  ORIGIN_SCRATCH[1] = cleanZeroOr0(oy === null ? 0 : oy);
+}
 
 
 /**
@@ -95,14 +192,14 @@ const FROZEN_ZERO4 = Object.freeze([0, 0, 0, 0]);
  */
 export function renderPlanItemToInstanceFields(item) {
   if (!item || typeof item !== 'object') throw new TypeError('renderPlanItemToInstanceFields: item is required');
-  const hasRect = Array.isArray(item.rect) && item.rect.length >= 4;
-  const rect = hasRect ? item.rect : FROZEN_ZERO4;
+  const rawRect = item.rect;
+  const hasRect = Array.isArray(rawRect) && rawRect.length >= 4;
   const values = hasRect
     ? [
-      finiteOr(Number(rect[0]), 0),
-      finiteOr(Number(rect[1]), 0),
-      finiteOr(Number(rect[2]), 0),
-      finiteOr(Number(rect[3]), 0),
+      numOr(rawRect[0], 0),
+      numOr(rawRect[1], 0),
+      numOr(rawRect[2], 0),
+      numOr(rawRect[3], 0),
     ]
     : FROZEN_ZERO4;
   let m0 = IDENTITY_MATRIX[0];
@@ -111,31 +208,34 @@ export function renderPlanItemToInstanceFields(item) {
   let m3 = IDENTITY_MATRIX[3];
   let m4 = IDENTITY_MATRIX[4];
   let m5 = IDENTITY_MATRIX[5];
-  if (Array.isArray(item.matrix) && item.matrix.length === 6) {
-    m0 = finiteOr(Number(item.matrix[0]), 0);
-    m1 = finiteOr(Number(item.matrix[1]), 0);
-    m2 = finiteOr(Number(item.matrix[2]), 0);
-    m3 = finiteOr(Number(item.matrix[3]), 0);
-    m4 = finiteOr(Number(item.matrix[4]), 0);
-    m5 = finiteOr(Number(item.matrix[5]), 0);
+  const rawMatrix = item.matrix;
+  if (Array.isArray(rawMatrix) && rawMatrix.length === 6) {
+    m0 = numOr(rawMatrix[0], 0);
+    m1 = numOr(rawMatrix[1], 0);
+    m2 = numOr(rawMatrix[2], 0);
+    m3 = numOr(rawMatrix[3], 0);
+    m4 = numOr(rawMatrix[4], 0);
+    m5 = numOr(rawMatrix[5], 0);
   }
-  const hasRadius = Array.isArray(item.radius) && item.radius.length >= 4;
+  const rawRadius = item.radius;
+  const hasRadius = Array.isArray(rawRadius) && rawRadius.length >= 4;
   const radius = hasRadius
     ? [
-      Math.max(0, finiteOr(Number(item.radius[0]), 0)),
-      Math.max(0, finiteOr(Number(item.radius[1]), 0)),
-      Math.max(0, finiteOr(Number(item.radius[2]), 0)),
-      Math.max(0, finiteOr(Number(item.radius[3]), 0)),
+      Math.max(0, numOr(rawRadius[0], 0)),
+      Math.max(0, numOr(rawRadius[1], 0)),
+      Math.max(0, numOr(rawRadius[2], 0)),
+      Math.max(0, numOr(rawRadius[3], 0)),
     ]
     : FROZEN_ZERO4;
   // M1492: vertical ellipse radii travel in item.radiusY; absent means circle
   // (ry mirrors rx), keeping legacy items unchanged.
-  const radiusY = Array.isArray(item.radiusY) && item.radiusY.length >= 4
+  const rawRadiusY = item.radiusY;
+  const radiusY = Array.isArray(rawRadiusY) && rawRadiusY.length >= 4
     ? [
-      Math.max(0, finiteOr(Number(item.radiusY[0]), 0)),
-      Math.max(0, finiteOr(Number(item.radiusY[1]), 0)),
-      Math.max(0, finiteOr(Number(item.radiusY[2]), 0)),
-      Math.max(0, finiteOr(Number(item.radiusY[3]), 0)),
+      Math.max(0, numOr(rawRadiusY[0], 0)),
+      Math.max(0, numOr(rawRadiusY[1], 0)),
+      Math.max(0, numOr(rawRadiusY[2], 0)),
+      Math.max(0, numOr(rawRadiusY[3], 0)),
     ]
     : (hasRadius ? [radius[0], radius[1], radius[2], radius[3]] : FROZEN_ZERO4);
   const color = item.color === null || item.color === undefined
@@ -144,20 +244,22 @@ export function renderPlanItemToInstanceFields(item) {
   const borderColor = item.borderColor === null || item.borderColor === undefined
     ? TRANSPARENT
     : normalizeColor4(item.borderColor, TRANSPARENT);
-  const extra = Array.isArray(item.extra) && item.extra.length >= 4
+  const rawExtra = item.extra;
+  const extra = Array.isArray(rawExtra) && rawExtra.length >= 4
     ? [
-      finiteOr(Number(item.extra[0]), 0),
-      finiteOr(Number(item.extra[1]), 0),
-      finiteOr(Number(item.extra[2]), 0),
-      finiteOr(Number(item.extra[3]), 0),
+      numOr(rawExtra[0], 0),
+      numOr(rawExtra[1], 0),
+      numOr(rawExtra[2], 0),
+      numOr(rawExtra[3], 0),
     ]
     : FROZEN_ZERO4;
-  const clip = Array.isArray(item.clipRect) && item.clipRect.length >= 4
+  const rawClip = item.clipRect;
+  const clip = Array.isArray(rawClip) && rawClip.length >= 4
     ? [
-      finiteOr(Number(item.clipRect[0]), 0),
-      finiteOr(Number(item.clipRect[1]), 0),
-      finiteOr(Number(item.clipRect[2]), 0),
-      finiteOr(Number(item.clipRect[3]), 0),
+      numOr(rawClip[0], 0),
+      numOr(rawClip[1], 0),
+      numOr(rawClip[2], 0),
+      numOr(rawClip[3], 0),
     ]
     : NO_CLIP;
   const uvSource = item.glyphUvs || item.uvRect || DEFAULT_UV;
@@ -165,13 +267,13 @@ export function renderPlanItemToInstanceFields(item) {
     ? DEFAULT_UV
     : (Array.isArray(uvSource) && uvSource.length >= 4
       ? [
-        finiteOr(Number(uvSource[0]), 0),
-        finiteOr(Number(uvSource[1]), 0),
-        finiteOr(Number(uvSource[2]), 1),
-        finiteOr(Number(uvSource[3]), 1),
+        numOr(uvSource[0], 0),
+        numOr(uvSource[1], 0),
+        numOr(uvSource[2], 1),
+        numOr(uvSource[3], 1),
       ]
       : DEFAULT_UV);
-  const kind = finiteOr(Number(item.kind), RENDER_KIND.BOX);
+  const kind = numOr(item.kind, RENDER_KIND.BOX);
   const texPage = exactInt(item.texOrAtlasPage !== undefined ? item.texOrAtlasPage : (typeof item.textureRef === 'number' ? item.textureRef : 0), 0);
   const aux = exactInt(item.auxHandle !== undefined ? item.auxHandle : -1, -1);
   let flags = exactInt(item.flags, 0);
@@ -187,8 +289,14 @@ export function renderPlanItemToInstanceFields(item) {
   // dotted border items carry the explicit `aExtra` quad; manually built items with only
   // `borderStyle` derive the same slot so the two paths never drift.
   if (kind === RENDER_KIND.BOX || kind === 0) {
-    if (Array.isArray(item.aExtra) && item.aExtra.length >= 4) {
-      packedExtra = [0, 1, 2, 3].map((i) => finiteOr(Number(item.aExtra[i]), 0));
+    const rawAExtra = item.aExtra;
+    if (Array.isArray(rawAExtra) && rawAExtra.length >= 4) {
+      packedExtra = [
+        numOr(rawAExtra[0], 0),
+        numOr(rawAExtra[1], 0),
+        numOr(rawAExtra[2], 0),
+        numOr(rawAExtra[3], 0),
+      ];
     } else if (!shadowItem) {
       const pattern = enumFrom(item.borderStyle, BORDER_STYLE_BY_NAME, 0);
       if (pattern === BORDER_STYLE.DASHED || pattern === BORDER_STYLE.DOTTED) {
@@ -205,8 +313,14 @@ export function renderPlanItemToInstanceFields(item) {
   if (!shadowItem && (kind === RENDER_KIND.BOX || kind === 0)) {
     const packedPattern = Math.round(finiteOr(packedExtra[1], 0));
     if (packedPattern === BORDER_STYLE.DASHED || packedPattern === BORDER_STYLE.DOTTED) {
-      if (Array.isArray(item.borderWidths) && item.borderWidths.length >= 4) {
-        const widths4 = [0, 1, 2, 3].map((i) => Math.max(0, finiteOr(Number(item.borderWidths[i]), 0)));
+      const rawBorderWidths = item.borderWidths;
+      if (Array.isArray(rawBorderWidths) && rawBorderWidths.length >= 4) {
+        const widths4 = [
+          Math.max(0, numOr(rawBorderWidths[0], 0)),
+          Math.max(0, numOr(rawBorderWidths[1], 0)),
+          Math.max(0, numOr(rawBorderWidths[2], 0)),
+          Math.max(0, numOr(rawBorderWidths[3], 0)),
+        ];
         packedUV = (widths4[0] === widths4[1] && widths4[1] === widths4[2] && widths4[2] === widths4[3])
           ? [0, 0, 0, 0]
           : widths4;
@@ -243,11 +357,11 @@ export function renderPlanItemToInstanceFields(item) {
     originY = resolved[1];
   }
   if (Array.isArray(item.originPx) && item.originPx.length >= 2) {
-    originX = finiteOr(Number(item.originPx[0]), 0);
-    originY = finiteOr(Number(item.originPx[1]), 0);
+    originX = numOr(item.originPx[0], 0);
+    originY = numOr(item.originPx[1], 0);
   } else if (item.originX !== undefined || item.originY !== undefined) {
-    originX = finiteOr(Number(item.originX), 0);
-    originY = finiteOr(Number(item.originY), 0);
+    originX = numOr(item.originX, 0);
+    originY = numOr(item.originY, 0);
   }
   return {
     aPosSize: values,
@@ -262,6 +376,272 @@ export function renderPlanItemToInstanceFields(item) {
     aClipRect: clip,
     aUVRect: packedUV,
   };
+}
+
+
+// Allocation-free twin of renderPlanItemToInstanceFields + writeInstance (+ the
+// packRenderPlan clip stamping): computes the same values in the same order and
+// writes the 44 instance floats straight into the packed Float32Array without
+// per-item field objects/arrays. Scratch colors/origins are copied out before
+// the next item runs, and `|| 0` matches writeInstance's `(v || 0)` (-0/NaN).
+function writeRenderPlanItemInstance(target, base, item, clipped, clipShape, clipSlot, ensureClipBuilder) {
+  if (!item || typeof item !== 'object') throw new TypeError('renderPlanItemToInstanceFields: item is required');
+  const rawRect = item.rect;
+  const hasRect = Array.isArray(rawRect) && rawRect.length >= 4;
+  let r0 = 0;
+  let r1 = 0;
+  let r2 = 0;
+  let r3 = 0;
+  if (hasRect) {
+    r0 = numOr(rawRect[0], 0);
+    r1 = numOr(rawRect[1], 0);
+    r2 = numOr(rawRect[2], 0);
+    r3 = numOr(rawRect[3], 0);
+  }
+  let m0 = IDENTITY_MATRIX[0];
+  let m1 = IDENTITY_MATRIX[1];
+  let m2 = IDENTITY_MATRIX[2];
+  let m3 = IDENTITY_MATRIX[3];
+  let m4 = IDENTITY_MATRIX[4];
+  let m5 = IDENTITY_MATRIX[5];
+  const rawMatrix = item.matrix;
+  if (Array.isArray(rawMatrix) && rawMatrix.length === 6) {
+    m0 = numOr(rawMatrix[0], 0);
+    m1 = numOr(rawMatrix[1], 0);
+    m2 = numOr(rawMatrix[2], 0);
+    m3 = numOr(rawMatrix[3], 0);
+    m4 = numOr(rawMatrix[4], 0);
+    m5 = numOr(rawMatrix[5], 0);
+  }
+  const rawRadius = item.radius;
+  const hasRadius = Array.isArray(rawRadius) && rawRadius.length >= 4;
+  let rx0 = 0;
+  let rx1 = 0;
+  let rx2 = 0;
+  let rx3 = 0;
+  if (hasRadius) {
+    rx0 = Math.max(0, numOr(rawRadius[0], 0));
+    rx1 = Math.max(0, numOr(rawRadius[1], 0));
+    rx2 = Math.max(0, numOr(rawRadius[2], 0));
+    rx3 = Math.max(0, numOr(rawRadius[3], 0));
+  }
+  let ry0 = 0;
+  let ry1 = 0;
+  let ry2 = 0;
+  let ry3 = 0;
+  const rawRadiusY = item.radiusY;
+  if (Array.isArray(rawRadiusY) && rawRadiusY.length >= 4) {
+    ry0 = Math.max(0, numOr(rawRadiusY[0], 0));
+    ry1 = Math.max(0, numOr(rawRadiusY[1], 0));
+    ry2 = Math.max(0, numOr(rawRadiusY[2], 0));
+    ry3 = Math.max(0, numOr(rawRadiusY[3], 0));
+  } else if (hasRadius) {
+    ry0 = rx0;
+    ry1 = rx1;
+    ry2 = rx2;
+    ry3 = rx3;
+  }
+  let fc0 = 0;
+  let fc1 = 0;
+  let fc2 = 0;
+  let fc3 = 1;
+  const rawColor = item.color;
+  if (rawColor !== null && rawColor !== undefined && readColor4(rawColor, COLOR_SCRATCH, 0)) {
+    fc0 = COLOR_SCRATCH[0];
+    fc1 = COLOR_SCRATCH[1];
+    fc2 = COLOR_SCRATCH[2];
+    fc3 = COLOR_SCRATCH[3];
+  }
+  let bc0 = 0;
+  let bc1 = 0;
+  let bc2 = 0;
+  let bc3 = 0;
+  const rawBorderColor = item.borderColor;
+  if (rawBorderColor !== null && rawBorderColor !== undefined && readColor4(rawBorderColor, COLOR_SCRATCH, 0)) {
+    bc0 = COLOR_SCRATCH[0];
+    bc1 = COLOR_SCRATCH[1];
+    bc2 = COLOR_SCRATCH[2];
+    bc3 = COLOR_SCRATCH[3];
+  }
+  const rawExtra = item.extra;
+  let e0 = 0;
+  let e1 = 0;
+  let e2 = 0;
+  let e3 = 0;
+  if (Array.isArray(rawExtra) && rawExtra.length >= 4) {
+    e0 = numOr(rawExtra[0], 0);
+    e1 = numOr(rawExtra[1], 0);
+    e2 = numOr(rawExtra[2], 0);
+    e3 = numOr(rawExtra[3], 0);
+  }
+  const rawClip = item.clipRect;
+  let c0 = 0;
+  let c1 = 0;
+  let c2 = -1;
+  let c3 = 0;
+  if (Array.isArray(rawClip) && rawClip.length >= 4) {
+    c0 = numOr(rawClip[0], 0);
+    c1 = numOr(rawClip[1], 0);
+    c2 = numOr(rawClip[2], 0);
+    c3 = numOr(rawClip[3], 0);
+  }
+  const uvSource = item.glyphUvs || item.uvRect || DEFAULT_UV;
+  let u0 = 0;
+  let u1 = 0;
+  let u2 = 1;
+  let u3 = 1;
+  if (Array.isArray(uvSource) && uvSource.length >= 4) {
+    u0 = numOr(uvSource[0], 0);
+    u1 = numOr(uvSource[1], 0);
+    u2 = numOr(uvSource[2], 1);
+    u3 = numOr(uvSource[3], 1);
+  }
+  const kind = numOr(item.kind, RENDER_KIND.BOX);
+  const texPage = exactInt(item.texOrAtlasPage !== undefined ? item.texOrAtlasPage : (typeof item.textureRef === 'number' ? item.textureRef : 0), 0);
+  const aux = exactInt(item.auxHandle !== undefined ? item.auxHandle : -1, -1);
+  let flags = exactInt(item.flags, 0);
+  const shadowItem = item.role === 'shadow'
+    || (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
+  let pe0 = e0;
+  let pe1 = e1;
+  let pe2 = e2;
+  let pe3 = e3;
+  const isBox = kind === RENDER_KIND.BOX || kind === 0;
+  if (isBox) {
+    const rawAExtra = item.aExtra;
+    if (Array.isArray(rawAExtra) && rawAExtra.length >= 4) {
+      pe0 = numOr(rawAExtra[0], 0);
+      pe1 = numOr(rawAExtra[1], 0);
+      pe2 = numOr(rawAExtra[2], 0);
+      pe3 = numOr(rawAExtra[3], 0);
+    } else if (!shadowItem) {
+      const pattern = enumFrom(item.borderStyle, BORDER_STYLE_BY_NAME, 0);
+      if (pattern === BORDER_STYLE.DASHED || pattern === BORDER_STYLE.DOTTED) {
+        pe1 = pattern;
+      }
+    }
+  }
+  if (!shadowItem && isBox) {
+    const packedPattern = Math.round(finiteOr(pe1, 0));
+    if (packedPattern === BORDER_STYLE.DASHED || packedPattern === BORDER_STYLE.DOTTED) {
+      const rawBorderWidths = item.borderWidths;
+      if (Array.isArray(rawBorderWidths) && rawBorderWidths.length >= 4) {
+        const w0 = Math.max(0, numOr(rawBorderWidths[0], 0));
+        const w1 = Math.max(0, numOr(rawBorderWidths[1], 0));
+        const w2 = Math.max(0, numOr(rawBorderWidths[2], 0));
+        const w3 = Math.max(0, numOr(rawBorderWidths[3], 0));
+        if (w0 === w1 && w1 === w2 && w2 === w3) {
+          u0 = 0;
+          u1 = 0;
+          u2 = 0;
+          u3 = 0;
+        } else {
+          u0 = w0;
+          u1 = w1;
+          u2 = w2;
+          u3 = w3;
+        }
+      } else if (!Array.isArray(item.uvRect)) {
+        u0 = 0;
+        u1 = 0;
+        u2 = 0;
+        u3 = 0;
+      }
+    }
+  }
+  if (kind === RENDER_KIND.GLYPH) {
+    const strokeWidth = readTextStrokeWidth(item.textStroke);
+    if (strokeWidth !== 0) {
+      flags |= INSTANCE_FLAGS.GLYPH_STROKE;
+      pe0 = strokeWidth;
+      pe1 = 1.5;
+      pe2 = 0;
+      pe3 = 0;
+      bc0 = STROKE_SCRATCH[0];
+      bc1 = STROKE_SCRATCH[1];
+      bc2 = STROKE_SCRATCH[2];
+      bc3 = STROKE_SCRATCH[3];
+    }
+  }
+  let originX = 0;
+  let originY = 0;
+  if (item.transformOrigin !== undefined && item.transformOrigin !== null) {
+    resolveOriginPair(item.transformOrigin, r2, r3);
+    originX = ORIGIN_SCRATCH[0];
+    originY = ORIGIN_SCRATCH[1];
+  } else if (item.origin !== undefined && item.origin !== null) {
+    resolveOriginPair(item.origin, r2, r3);
+    originX = ORIGIN_SCRATCH[0];
+    originY = ORIGIN_SCRATCH[1];
+  }
+  if (Array.isArray(item.originPx) && item.originPx.length >= 2) {
+    originX = numOr(item.originPx[0], 0);
+    originY = numOr(item.originPx[1], 0);
+  } else if (item.originX !== undefined || item.originY !== undefined) {
+    originX = numOr(item.originX, 0);
+    originY = numOr(item.originY, 0);
+  }
+  let p2 = aux;
+  let p3 = flags;
+  if (clipped) {
+    if (clipShape !== null && clipShape !== undefined) {
+      const slot = ensureClipBuilder().addShape(clipShape);
+      if (slot >= 0) {
+        p2 = slot;
+        p3 = Math.round(finiteOr(p3, 0)) | INSTANCE_FLAGS.CLIP_PATH;
+      } else {
+        p3 = Math.round(finiteOr(p3, 0)) & ~INSTANCE_FLAGS.CLIP_PATH;
+        p2 = -1;
+      }
+    } else if (clipSlot !== null) {
+      p2 = clipSlot;
+      p3 = Math.round(finiteOr(p3, 0)) | INSTANCE_FLAGS.CLIP_PATH;
+    }
+  }
+  target[base] = r0 || 0;
+  target[base + 1] = r1 || 0;
+  target[base + 2] = r2 || 0;
+  target[base + 3] = r3 || 0;
+  target[base + 4] = m0 || 0;
+  target[base + 5] = m1 || 0;
+  target[base + 6] = m2 || 0;
+  target[base + 7] = m3 || 0;
+  target[base + 8] = m4 || 0;
+  target[base + 9] = m5 || 0;
+  target[base + 10] = originX || 0;
+  target[base + 11] = originY || 0;
+  target[base + 12] = rx0 || 0;
+  target[base + 13] = rx1 || 0;
+  target[base + 14] = rx2 || 0;
+  target[base + 15] = rx3 || 0;
+  target[base + 16] = fc0 || 0;
+  target[base + 17] = fc1 || 0;
+  target[base + 18] = fc2 || 0;
+  target[base + 19] = fc3 || 0;
+  target[base + 20] = kind || 0;
+  target[base + 21] = Math.max(0, texPage) || 0;
+  target[base + 22] = p2 || 0;
+  target[base + 23] = p3 || 0;
+  target[base + 24] = pe0 || 0;
+  target[base + 25] = pe1 || 0;
+  target[base + 26] = pe2 || 0;
+  target[base + 27] = pe3 || 0;
+  target[base + 28] = bc0 || 0;
+  target[base + 29] = bc1 || 0;
+  target[base + 30] = bc2 || 0;
+  target[base + 31] = bc3 || 0;
+  target[base + 32] = c0 || 0;
+  target[base + 33] = c1 || 0;
+  target[base + 34] = c2 || 0;
+  target[base + 35] = c3 || 0;
+  target[base + 36] = u0 || 0;
+  target[base + 37] = u1 || 0;
+  target[base + 38] = u2 || 0;
+  target[base + 39] = u3 || 0;
+  target[base + 40] = ry0 || 0;
+  target[base + 41] = ry1 || 0;
+  target[base + 42] = ry2 || 0;
+  target[base + 43] = ry3 || 0;
 }
 
 
@@ -327,8 +707,12 @@ function packClipItemPick(item, key) {
 }
 
 
-function packClipItemInfo(item) {
-  const info = { shape: null, hasSignal: false, hasSlot: false, slot: null };
+function packClipItemInfo(item, out) {
+  const info = out || { shape: null, hasSignal: false, hasSlot: false, slot: null };
+  info.shape = null;
+  info.hasSignal = false;
+  info.hasSlot = false;
+  info.slot = null;
   if (!item || typeof item !== 'object') return info;
   try {
     const shape = packClipItemPick(item, 'resolvedClipPath');
@@ -451,9 +835,10 @@ function packClipRectsOverlap(a, b) {
 function packClipLegacyInherited(items) {
   const inherited = new Map();
   const stack = [];
+  const info = { shape: null, hasSignal: false, hasSlot: false, slot: null };
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
-    const info = packClipItemInfo(item);
+    packClipItemInfo(item, info);
     const rect = packClipItemRect(item);
     if (!info.hasSignal && !info.hasSlot) {
       while (stack.length > 0 && rect && !packClipRectsOverlap(rect, stack[stack.length - 1].rect)) stack.pop();
@@ -470,14 +855,15 @@ function packClipLegacyInherited(items) {
 
 
 // Returns null when the plan carries no clip geometry/slot/ancestry shapes at
-// all (clip-free fast path); otherwise one `{ shape, slot }` entry per item
-// (shape/slot null for unclipped items) so multi-call packs with shared
+// all (clip-free fast path); otherwise parallel `{ shapes, slots }` arrays
+// (one entry per item, null for unclipped items) so multi-call packs with shared
 // options still return the shared clip table descriptor on clip-free slices.
 function resolvePackClipInputs(items, ancestry) {
   if (!Array.isArray(items) || items.length === 0) return null;
+  const info = { shape: null, hasSignal: false, hasSlot: false, slot: null };
   let anyShapeOrSlot = false;
   for (let i = 0; i < items.length; i += 1) {
-    const info = packClipItemInfo(items[i]);
+    packClipItemInfo(items[i], info);
     if (info.shape !== null || info.slot !== null) anyShapeOrSlot = true;
   }
   const ancestryShapes = packClipAncestryHasShapes(ancestry);
@@ -488,19 +874,21 @@ function resolvePackClipInputs(items, ancestry) {
     if (legacy === null) legacy = packClipLegacyInherited(items);
     return legacy;
   };
-  const inputs = new Array(items.length);
+  const shapes = new Array(items.length);
+  const slots = new Array(items.length);
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
-    const info = packClipItemInfo(item);
+    packClipItemInfo(item, info);
     let shape = info.shape;
     if (shape === null && !info.hasSignal && !info.hasSlot) {
       const nodeId = packClipItemNodeId(item);
       if (hasAncestry && nodeId >= 0) shape = packClipTreeShape(nodeId, ancestry);
       else shape = legacyShapes().get(i) || null;
     }
-    inputs[i] = { shape, slot: info.slot };
+    shapes[i] = shape;
+    slots[i] = info.slot;
   }
-  return inputs;
+  return { shapes, slots };
 }
 
 
@@ -535,8 +923,9 @@ export function packRenderPlan(plan, options = {}) {
     : null;
   let clipInputsHaveShapes = false;
   if (clipInputs !== null) {
-    for (let i = 0; i < clipInputs.length; i += 1) {
-      if (clipInputs[i].shape !== null && clipInputs[i].shape !== undefined) {
+    const clipShapes = clipInputs.shapes;
+    for (let i = 0; i < clipShapes.length; i += 1) {
+      if (clipShapes[i] !== null && clipShapes[i] !== undefined) {
         clipInputsHaveShapes = true;
         break;
       }
@@ -586,16 +975,32 @@ export function packRenderPlan(plan, options = {}) {
     return clipBuilder;
   };
   if (clipInputs !== null && !useSuppliedTableOnly) ensureClipBuilder();
+  const clipShapes = clipInputs !== null ? clipInputs.shapes : null;
+  const clipSlots = clipInputs !== null ? clipInputs.slots : null;
+  const directWrite = customWriter === null;
   for (let i = 0; i < count; i++) {
+    if (directWrite) {
+      writeRenderPlanItemInstance(
+        buffer,
+        i * INSTANCE_STRIDE_FLOATS,
+        items[i],
+        clipInputs !== null,
+        clipShapes !== null ? clipShapes[i] : null,
+        clipSlots !== null ? clipSlots[i] : null,
+        ensureClipBuilder,
+      );
+      continue;
+    }
     const fields = renderPlanItemToInstanceFields(items[i]);
     if (clipInputs !== null) {
-      const entry = clipInputs[i];
+      const shape = clipShapes[i];
+      const slot = clipSlots[i];
       const params = Array.isArray(fields.aParams) ? fields.aParams : null;
       if (params) {
-        if (entry.shape !== null && entry.shape !== undefined) {
-          const slot = ensureClipBuilder().addShape(entry.shape);
-          if (slot >= 0) {
-            params[2] = slot;
+        if (shape !== null && shape !== undefined) {
+          const shapeSlot = ensureClipBuilder().addShape(shape);
+          if (shapeSlot >= 0) {
+            params[2] = shapeSlot;
             params[3] = Math.round(finiteOr(params[3], 0)) | INSTANCE_FLAGS.CLIP_PATH;
           } else {
             // Present-but-invalid shape: fail closed to rect-only (mirrors
@@ -603,8 +1008,8 @@ export function packRenderPlan(plan, options = {}) {
             params[3] = Math.round(finiteOr(params[3], 0)) & ~INSTANCE_FLAGS.CLIP_PATH;
             params[2] = -1;
           }
-        } else if (entry.slot !== null) {
-          params[2] = entry.slot;
+        } else if (slot !== null) {
+          params[2] = slot;
           params[3] = Math.round(finiteOr(params[3], 0)) | INSTANCE_FLAGS.CLIP_PATH;
         }
       }
