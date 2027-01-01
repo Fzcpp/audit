@@ -2085,6 +2085,30 @@ function windowUvClampFor(contentTarget, region) {
   ];
 }
 
+// M649: dual-kawase step plans are a pure function of (blurPx, levels,
+// half width/height) and the chain rebuilds the identical plan for every
+// item and shadow on every frame. Memoize the plan (bounded) and reuse
+// read-only upload scratch for the per-pass uv/texel uniforms.
+const DUAL_KAWASE_PLAN_CACHE = new Map();
+const DUAL_KAWASE_PLAN_CACHE_MAX = 64;
+const BLUR_UV_SCRATCH = new Float64Array(4);
+const BLUR_TEXEL_SCRATCH = new Float64Array(2);
+const GAUSSIAN_STEP_H = [1, 0];
+const GAUSSIAN_STEP_V = [0, 1];
+
+function cachedDualKawasePasses(blurPx, levels, halfW, halfH) {
+  const cacheable = typeof blurPx === 'number' && Number.isFinite(blurPx)
+    && Number.isInteger(levels) && levels >= 0;
+  if (!cacheable) return buildDualKawasePasses(blurPx, levels, { width: halfW, height: halfH });
+  const cacheKey = `${blurPx}|${levels}|${halfW}|${halfH}`;
+  const cached = DUAL_KAWASE_PLAN_CACHE.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const plan = buildDualKawasePasses(blurPx, levels, { width: halfW, height: halfH });
+  if (DUAL_KAWASE_PLAN_CACHE.size >= DUAL_KAWASE_PLAN_CACHE_MAX) DUAL_KAWASE_PLAN_CACHE.clear();
+  DUAL_KAWASE_PLAN_CACHE.set(cacheKey, plan);
+  return plan;
+}
+
 function runBlurChain(a) {
   const { gl, programs, setU, acquireTracked, releaseTracked, state, blurPx, algorithm, levels, windowUvClamp, earlyRelease } = a;
   let working = a.working;
@@ -2175,6 +2199,19 @@ function runBlurChain(a) {
     };
     if (earlyRelease && consumed) releaseTracked(consumed);
   };
+  const uvScratch = BLUR_UV_SCRATCH;
+  const copyUvRect = (src) => {
+    uvScratch[0] = src[0];
+    uvScratch[1] = src[1];
+    uvScratch[2] = src[2];
+    uvScratch[3] = src[3];
+    return uvScratch;
+  };
+  const currentTexelSize = () => {
+    BLUR_TEXEL_SCRATCH[0] = 1 / Math.max(1, working.logicalW);
+    BLUR_TEXEL_SCRATCH[1] = 1 / Math.max(1, working.logicalH);
+    return BLUR_TEXEL_SCRATCH;
+  };
   if (algorithm === 'gaussian') {
     const sigma = blurPx / 2;
     const radiusCap = Math.min(64, Math.ceil(sigma * 3));
@@ -2184,29 +2221,29 @@ function runBlurChain(a) {
       const dstW = working.logicalW;
       const dstH = working.logicalH;
       const dst = drawTo(key, dstW, dstH, working.texture, {
-        uvRect: working.uvRect.slice(),
+        uvRect: copyUvRect(working.uvRect),
         uvClamp: windowUvClamp,
-        texelSize: [1 / Math.max(1, working.logicalW), 1 / Math.max(1, working.logicalH)],
+        texelSize: currentTexelSize(),
         weights: weightsUpload,
         radius: kernelRadius,
-        step: key === 'gaussianH' ? [1, 0] : [0, 1],
+        step: key === 'gaussianH' ? GAUSSIAN_STEP_H : GAUSSIAN_STEP_V,
       });
       advance(dst, dstW, dstH);
     }
   } else {
     const halfW = Math.max(1, Math.ceil(working.logicalW / 2));
     const halfH = Math.max(1, Math.ceil(working.logicalH / 2));
-    const halfDst = drawTo('copy', halfW, halfH, working.texture, { uvRect: working.uvRect.slice() });
+    const halfDst = drawTo('copy', halfW, halfH, working.texture, { uvRect: copyUvRect(working.uvRect) });
     advance(halfDst, halfW, halfH);
-    const chain = buildDualKawasePasses(blurPx, levels, { width: halfW, height: halfH });
+    const chain = cachedDualKawasePasses(blurPx, levels, halfW, halfH);
     for (const step of chain) {
       const dstW = Math.max(1, step.width !== undefined ? step.width : Math.ceil(halfW * step.scale));
       const dstH = Math.max(1, step.height !== undefined ? step.height : Math.ceil(halfH * step.scale));
       const key = step.kind === 'down' ? 'down' : 'up';
       const dst = drawTo(key, dstW, dstH, working.texture, {
-        uvRect: working.uvRect.slice(),
+        uvRect: copyUvRect(working.uvRect),
         uvClamp: windowUvClamp,
-        texelSize: [1 / Math.max(1, working.logicalW), 1 / Math.max(1, working.logicalH)],
+        texelSize: currentTexelSize(),
         offset: step.offset,
       });
       advance(dst, dstW, dstH);
