@@ -2,7 +2,7 @@
 //
 // Pins the unified final-form semantics:
 //   - createAirGameBoot ignores extra legacy mode option properties
-//     (styleKernelMode / renderPlanMode with any value, including 'js'): the
+//     (style / render-plan mode keys with any value, including 'js'): the
 //     boot still reaches ready on the real dist ABI 5 core, renders a frame,
 //     runs the pure kernel path (kernel render-plan builds, kernel resolver
 //     view) and its diagnostics no longer expose mode knobs;
@@ -79,7 +79,7 @@ function expectBootInvalidOptions(fn, label) {
   return caught;
 }
 
-test('M510/M226 web boot ignores legacy styleKernelMode/renderPlanMode option keys and runs the pure kernel path', async () => {
+test('M510/M226 web boot ignores legacy style/render-plan mode option keys and runs the pure kernel path', async () => {
   const legacyShapes = [
     ['omitted', {}],
     ['legacy js', { styleKernelMode: 'js', renderPlanMode: 'js' }],
@@ -125,7 +125,7 @@ test('M510/M226 web boot ignores legacy styleKernelMode/renderPlanMode option ke
       assert.equal(renderPlanCore.mode, 'core', `${label}: render-plan adapter is the kernel core adapter`);
       assert.equal(renderPlanCore.coreAbiVersion, 5, `${label}: render-plan adapter bound to the ABI 5 core`);
       const frame = boot.render(16);
-      assert.equal(frame.rendered, true, `${label}: kernel-mode boot renders a frame`);
+      assert.equal(frame.rendered, true, `${label}: kernel-only boot renders a frame`);
       const stats = handle.getStats();
       assert.equal(stats.kernelPlanBuilds, 1, `${label}: frame built through the kernel render-plan adapter`);
       assert.equal(stats.kernelFallbacks, 0, `${label}: no JS render-plan fallback`);
@@ -163,7 +163,7 @@ test('M510/M226 web boot still fails closed typed on an invalid unifiedCore', as
   assert.match(wrongShape.message, /unifiedCore/, 'message names unifiedCore');
 });
 
-test('M510/M226 wx-air-boot strict allowlist: removed styleKernelMode/renderPlanMode keys fail closed generic INVALID_OPTIONS', async () => {
+test('M510/M226 wx-air-boot strict allowlist: removed style/render-plan mode keys fail closed generic INVALID_OPTIONS', async () => {
   const wx = {};
   for (const key of ['styleKernelMode', 'renderPlanMode']) {
     for (const value of ['js', 'kernel', null, 'wasm', 'JS', '', 1, true, {}, []]) {
