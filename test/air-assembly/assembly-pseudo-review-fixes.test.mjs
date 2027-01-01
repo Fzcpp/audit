@@ -81,7 +81,6 @@ function build(options = {}) {
     composite: options.composite,
     viewport: { width: 300, height: 200, dpr: 1 },
     unifiedCore: UNIFIED_CORE_V5,
-    renderPlanMode: 'kernel',
   });
   return { gl, platform, handle };
 }

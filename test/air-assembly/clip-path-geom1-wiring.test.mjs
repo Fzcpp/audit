@@ -452,7 +452,7 @@ const WIRING_HTML = [
 ].join('');
 
 // Baked APR1 v1 bytes for the static stylesheet (assembly requires APR1 bytes
-// in kernel-only style mode; decoded rule tables have no runtime encoder).
+// on the kernel-only style path; decoded rule tables have no runtime encoder).
 const WIRING_RULES_BYTES = await bakeCssTextsToPrecompiled([
   '#poly { width: 100px; height: 40px; background: #ff0000; clip-path: polygon(0 0, 100% 0, 50% 100%); }',
   '#inset { width: 100px; height: 60px; padding: 10px; border: 5px solid #000000; background: #00ff00; clip-path: padding-box inset(0); }',
@@ -499,7 +499,6 @@ function buildWiringAssembly(coreExports, memory) {
     platform,
     html: WIRING_HTML,
     precompiledRules: WIRING_RULES_BYTES,
-    renderPlanMode: 'kernel',
     unifiedCore: { exports: coreExports, memory },
     fontAsset: WIRING_FONT_ASSET,
   });

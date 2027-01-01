@@ -61,7 +61,6 @@ function build(options = {}) {
     shaperWasmBytes: WASM,
     html: options.html === undefined ? '' : options.html,
     precompiledRules: bakeCssTextsToPrecompiledTable(options.cssTexts || []).bytes,
-    renderPlanMode: 'kernel',
     unifiedCore: unifiedCore(),
     fontAsset: TEST_FONT_ASSET,
   });

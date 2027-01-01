@@ -7,7 +7,7 @@
 // word 113 (`backdropFilters`) plus the v2 side tables, and render-plan-core
 // stages them directly into the plan `backdropBlurs` mirror and the composite
 // BACKDROP_BLUR items (item `extra[0]` carries the quadrature-combined blur
-// radius). The assembly installs no JS `getBoxExtras` bridge in kernel mode.
+// radius). The assembly installs no JS `getBoxExtras` bridge on the kernel path.
 //
 // Pure Node, deterministic: assertions use v2 side-table rows, plan mirror
 // entries, item `extra[0]` blur sums and resolver recompute counts.
@@ -60,7 +60,6 @@ function build(options = {}) {
     precompiledRules: bakeCssTextsToPrecompiledTable(options.cssTexts || []).bytes,
     viewport: options.pinnedViewport,
     composite: pass,
-    renderPlanMode: 'kernel',
     unifiedCore: unifiedCore(),
   });
   return { gl, handle, compositeCtxs };
