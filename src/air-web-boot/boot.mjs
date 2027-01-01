@@ -4911,19 +4911,22 @@ export function createAirGameBoot(input = {}) {
       if (clearColor) merged.color = clearColor;
       const midFrameReback = Boolean(renderer && typeof renderer === 'object' && renderer._inFrame === true);
       const externalHandoff = !midFrameReback && supportsExternalGlHandoff(renderer);
-      // M477: the renderer's own beginFrame calls _startFrame(), which snapshots
-      // the exact same pre-AIR GL state via _snapshotContextState() with no GL
-      // writes in between. When that snapshot is guaranteed to be (re)captured on
-      // this call, reuse it instead of sweeping every GL parameter twice.
+      // M477/M494: the renderer's own beginFrame calls _startFrame(), which
+      // snapshots the exact same pre-AIR GL state via _snapshotContextState()
+      // with no GL writes in between. When that snapshot is guaranteed to be
+      // (re)captured on this call, reuse it instead of sweeping every GL
+      // parameter twice. Freshness is proven by reference identity: a stale
+      // non-null _savedState from an earlier stand-alone frame is not adopted
+      // unless _startFrame replaced it during this beginFrame.
       const reuseRendererStartSnapshot = externalHandoff
         && typeof renderer._startFrame === 'function'
-        && typeof renderer._snapshotContextState === 'function'
-        && renderer._savedState == null;
+        && typeof renderer._snapshotContextState === 'function';
+      const prevSavedState = renderer._savedState;
       if (externalHandoff && !reuseRendererStartSnapshot) snapshotSharedExternalGl(renderer, true);
       try {
         return withViewportProxyBypassed(() => original.call(this, merged));
       } finally {
-        if (reuseRendererStartSnapshot && renderer._savedState != null) {
+        if (reuseRendererStartSnapshot && renderer._savedState != null && renderer._savedState !== prevSavedState) {
           adoptSharedExternalGlSnapshot(renderer, renderer._savedState, true);
         }
       }
