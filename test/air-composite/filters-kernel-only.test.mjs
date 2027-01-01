@@ -1,4 +1,4 @@
-// Kernel-only cutover of filter-list parsing in src/air-composite/filters.mjs.
+// Kernel-only verification of filter-list parsing in src/air-composite/filters.mjs.
 //
 // Loads the committed unified core `crates/audit-core/dist/audit_core.wasm`,
 // wraps its filter-list parse export (`air_style_value_parse_filter` — the ABI

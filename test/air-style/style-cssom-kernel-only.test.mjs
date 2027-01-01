@@ -1,5 +1,5 @@
 /**
- * M571: VStyleDeclaration CSSOM cutover to the inline Rust kernel only (zero JS
+ * M571: VStyleDeclaration CSSOM runs on the inline Rust kernel only (zero JS
  * parser/expansion/validation/serializer fallback).
  *
  * Pure Node suite against committed `crates/audit-core/dist/audit_core.wasm`:
