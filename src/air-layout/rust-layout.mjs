@@ -6853,6 +6853,16 @@ export function createRustLayout(options = {}) {
     // geometry and is left untouched.
     {
       const inlineDisplay = enumCodeOf(STYLE_V2_ENUM.display, 'inline');
+      // Flex and grid items are blockified (CSS Display 3 §2.7), so an
+      // `inline` child of a flex/grid container is laid out as a block box;
+      // repairing it from descendant text widths would overwrite its
+      // explicit width with the intrinsic text width.
+      const blockifyingParentDisplays = new Set([
+        enumCodeOf(STYLE_V2_ENUM.display, 'flex'),
+        enumCodeOf(STYLE_V2_ENUM.display, 'inline-flex'),
+        enumCodeOf(STYLE_V2_ENUM.display, 'grid'),
+        enumCodeOf(STYLE_V2_ENUM.display, 'inline-grid'),
+      ]);
       const subtreeEnd = new Int32Array(n);
       for (let row = 0; row < n; row += 1) subtreeEnd[row] = row + 1;
       for (let row = n - 1; row >= 0; row -= 1) {
@@ -6876,6 +6886,9 @@ export function createRustLayout(options = {}) {
         const info = meta[row];
         if (!info || info.displayNone || info.fixed || info.absolute || info.sticky) continue;
         if ((info.words[V2W.DISPLAY] >>> 0) !== inlineDisplay) continue;
+        const parentRow = parentRows[row];
+        if (parentRow >= 0 && !isTextRows[parentRow]
+          && blockifyingParentDisplays.has(meta[parentRow].words[V2W.DISPLAY] >>> 0)) continue;
         const box = boxByRow[row];
         if (!box || !Array.isArray(box.lines)) continue;
         if (box.lines.length > 0) continue;
