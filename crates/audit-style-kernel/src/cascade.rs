@@ -2641,7 +2641,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             LenUnit::Percent => write_unit_slot(&mut rec, *slot, U1_PCT, len.value),
             LenUnit::Vw => write_unit_slot(&mut rec, *slot, U1_VW, len.value),
             LenUnit::Vh => write_unit_slot(&mut rec, *slot, U1_VH, len.value),
-            LenUnit::Ch => continue,
+            LenUnit::Ch => write_unit_slot(&mut rec, *slot, U1_PX, len.value * (parent_font_size * 0.5)),
         }
     }
 
