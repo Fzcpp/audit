@@ -119,22 +119,18 @@ const NEVER_RENDERED_TAGS = new Set(['script', 'style', 'head', 'meta', 'link', 
 const GLOBAL_CSS_KEYWORDS = new Set(['inherit', 'unset', 'revert', 'revert-layer']);
 const CLIP_OVERFLOW_VALUES = new Set(['hidden', 'clip', 'scroll', 'auto', 'overlay']);
 
-const V1_DISPLAY_TO_V2 = Object.freeze({
-  0: 1,
-  1: 2,
-  2: 3,
-  3: 4,
-  4: 5,
-  5: 6,
-  6: 7,
-  7: 8,
-  8: 11,
-  9: 9,
-  10: 12,
-  15: 13,
-});
+// Plain style `display` / `position` source values (live air-contracts
+// `DISPLAY` 0..18 and `POSITION` 0..4 enums, or their CSS keywords) map to
+// StyleRecord v2 word codes (`STYLE_V2_ENUM.display` 1..14 /
+// `STYLE_V2_ENUM.position` 1..5). Table-internal displays map to the base
+// `table` code (or `table-cell`), matching the kernel emitter which degrades
+// table internals to `block` in word 1 and carries the exact keyword in rev1
+// word 120.
+const PLAIN_DISPLAY_CODE_TO_V2 = new Uint8Array([
+  1, 2, 3, 4, 5, 6, 7, 8, 11, 9, 12, 9, 9, 9, 9, 13, 9, 9, 9,
+]);
 
-const STRING_DISPLAY_TO_V2 = Object.freeze({
+const PLAIN_DISPLAY_KEYWORD_TO_V2 = new Map(Object.entries({
   none: 1,
   block: 2,
   inline: 3,
@@ -149,16 +145,16 @@ const STRING_DISPLAY_TO_V2 = Object.freeze({
   'inline-table': 12,
   'table-cell': 13,
   'flow-root': 14,
-});
+}));
 
-const PLAIN_NUMBER_POSITION_TO_V2 = Object.freeze({ 0: 1, 1: 2, 2: 3, 3: 4, 4: 5 });
-const STRING_POSITION_TO_V2 = Object.freeze({
+const PLAIN_POSITION_CODE_TO_V2 = new Uint8Array([1, 2, 3, 4, 5]);
+const PLAIN_POSITION_KEYWORD_TO_V2 = new Map(Object.entries({
   static: 1,
   relative: 2,
   absolute: 3,
   fixed: 4,
   sticky: 5,
-});
+}));
 
 const ORIGIN_AXIS_NUMBER_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(px|em|rem|vw|vh|%)?$/i;
 
@@ -495,7 +491,7 @@ function plainDisplay(rawDisplay) {
       return { displayCode: 2, displaySpecified: true, displayNone: false, displayContents: false };
     }
     return {
-      displayCode: v1DisplayToV2(rawDisplay),
+      displayCode: plainDisplayCodeToV2(rawDisplay),
       displaySpecified: true,
       displayNone: rawDisplay === DISPLAY.NONE,
       displayContents: rawDisplay === DISPLAY.CONTENTS,
@@ -506,7 +502,7 @@ function plainDisplay(rawDisplay) {
       return { displayCode: 0, displaySpecified: false, displayNone: false, displayContents: false };
     }
     const t = rawDisplay.trim().toLowerCase();
-    const mapped = STRING_DISPLAY_TO_V2[t];
+    const mapped = PLAIN_DISPLAY_KEYWORD_TO_V2.get(t);
     return {
       displayCode: mapped !== undefined ? mapped : 2,
       displaySpecified: true,
@@ -520,23 +516,21 @@ function plainDisplay(rawDisplay) {
   return { displayCode: 2, displaySpecified: true, displayNone: false, displayContents: false };
 }
 
-function v1DisplayToV2(code) {
-  if (code === 0) return 1;
-  const direct = V1_DISPLAY_TO_V2[code];
-  if (direct !== undefined) return direct;
-  if (code >= 11 && code <= 18) return 9;
+function plainDisplayCodeToV2(code) {
+  if (Number.isInteger(code) && code >= 0 && code < PLAIN_DISPLAY_CODE_TO_V2.length) {
+    return PLAIN_DISPLAY_CODE_TO_V2[code];
+  }
   return 2;
 }
 
 function plainPositionCode(rawPos) {
   if (typeof rawPos === 'string') {
-    const t = rawPos.trim().toLowerCase();
-    const mapped = STRING_POSITION_TO_V2[t];
+    const mapped = PLAIN_POSITION_KEYWORD_TO_V2.get(rawPos.trim().toLowerCase());
     return mapped !== undefined ? mapped : 0;
   }
-  if (typeof rawPos === 'number' && Number.isFinite(rawPos)) {
-    const mapped = PLAIN_NUMBER_POSITION_TO_V2[rawPos];
-    return mapped !== undefined ? mapped : 0;
+  if (typeof rawPos === 'number' && Number.isInteger(rawPos)
+    && rawPos >= 0 && rawPos < PLAIN_POSITION_CODE_TO_V2.length) {
+    return PLAIN_POSITION_CODE_TO_V2[rawPos];
   }
   return 0;
 }
@@ -635,21 +629,29 @@ function resolvePlainRadii(style, extras, rawFirst, box) {
   return [0, 0, 0, 0];
 }
 
-function analyzeV2Style(words) {
+function downcastV2Row(words) {
   const row = copyV2Row(words);
-  const rev = row[0] >>> 0;
+  row[0] = STYLE_RECORD_V2_SCHEMA_REV_V1;
+  row[126] = 0;
+  row[127] = 0;
+  return row;
+}
+
+function analyzeV2Style(words) {
+  const rev = words[0] >>> 0;
   // Hit decode_style accepts only rev0/rev1 (rev1 requires words 126..127 == 0
-  // and validates rev1 words 120..125, which rev2/rev3 share verbatim). Border
-  // radii are read from f32 px words 101..104, never from word 126 extras flags.
-  // Rev0/rev1 and unknown revs (which must still fail closed) copy verbatim.
-  if (rev === STYLE_RECORD_V2_SCHEMA_REV_V2 || rev === STYLE_RECORD_V2_SCHEMA_REV_V3) {
-    row[0] = STYLE_RECORD_V2_SCHEMA_REV_V1;
-    row[126] = 0;
-    row[127] = 0;
-  }
-  const base = row[1] >>> 0;
-  const override = row[0] === STYLE_RECORD_V2_SCHEMA_REV_V1
-    ? (row[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0)
+  // and validates rev1 words 120..125, which rev2/rev3 share verbatim). Live
+  // kernel rows that carry the rev2/rev3 extras payload (words 126..127) are
+  // therefore packed as a private rev1 copy with words 126..127 zeroed. The
+  // copy is deferred to the first style-cache miss (`downcastV2Row`). Border
+  // radii are read from f32 px words 101..104, never from word 126 extras
+  // flags. Rev0/rev1 and unknown revs (which must still fail closed) copy
+  // verbatim.
+  const downcast = rev === STYLE_RECORD_V2_SCHEMA_REV_V2 || rev === STYLE_RECORD_V2_SCHEMA_REV_V3;
+  const effectiveRev = downcast ? STYLE_RECORD_V2_SCHEMA_REV_V1 : rev;
+  const base = words[1] >>> 0;
+  const override = effectiveRev === STYLE_RECORD_V2_SCHEMA_REV_V1
+    ? (words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0)
     : 0;
   let displayNone;
   let displayContents;
@@ -669,7 +671,8 @@ function analyzeV2Style(words) {
   const pointerNone = pointer === 1;
   return {
     kind: 'v2',
-    row,
+    words,
+    downcast,
     displayNone,
     displayContents,
     displaySpecified,
@@ -1046,7 +1049,7 @@ function resolveNodeTransform(node, rawFirst, rawStyle, desc, fallbackStyle, box
   }
   let info = null;
   if (desc && desc.kind === 'v2') {
-    const v2Words = desc.row;
+    const v2Words = desc.words;
     if (fallbackStyle && typeof fallbackStyle === 'object' && !isV2StyleSource(fallbackStyle)) {
       info = readStyleTransform(fallbackStyle, sideTables, { boxWidth: box.width, boxHeight: box.height });
     }
@@ -1289,7 +1292,7 @@ export function packHit1(doc, options = {}) {
   };
 
   const appendStyleRow = (styleRaw, desc, ctx, effVisHidden, effPtrNone) => {
-    const key = `${effVisHidden ? 1 : 0}${effPtrNone ? 1 : 0}`;
+    const key = (effVisHidden ? 1 : 0) | (effPtrNone ? 2 : 0);
     let perStyle = styleCache.get(styleRaw);
     if (!perStyle) {
       perStyle = new Map();
@@ -1297,7 +1300,9 @@ export function packHit1(doc, options = {}) {
     }
     const cached = perStyle.get(key);
     if (cached !== undefined) return cached;
-    const row = desc.kind === 'v2' ? desc.row : encodeMappedStyleRow(desc, effVisHidden, effPtrNone);
+    const row = desc.kind === 'v2'
+      ? (desc.downcast ? downcastV2Row(desc.words) : copyV2Row(desc.words))
+      : encodeMappedStyleRow(desc, effVisHidden, effPtrNone);
     const index = styleRows.length;
     styleRows.push(row);
     perStyle.set(key, index);
