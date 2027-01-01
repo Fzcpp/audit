@@ -221,7 +221,7 @@ test('新增 crate 映射（M217）：svg/hit/anim/ust1/arena/render-plan/style/
     [
       'audit-arena',
       ['air-font', 'air-kernel-core', 'air-layout', 'air-render-plan-kernel', 'air-style-kernel', 'kernel'],
-      join('test', 'air-kernel-core', 'core-arena-layout.test.mjs'),
+      join('test', 'air-style-kernel', 'arena-zero-copy-input.test.mjs'),
     ],
   ];
   for (const [crate, expectedMapped, expectedFile] of cases) {
@@ -232,14 +232,14 @@ test('新增 crate 映射（M217）：svg/hit/anim/ust1/arena/render-plan/style/
     assert.ok(result.testFiles.some((f) => f.endsWith(expectedFile)), `${crate} 应覆盖 ${expectedFile}`);
     assert.ok(result.testFiles.every((f) => existsSync(f)), crate);
   }
-  // audit-arena 无独立 test/air-arena 目录：映射覆盖所有 staging 消费方与 core Arena 参考模型测试。
+  // audit-arena 无独立 test/air-arena 目录：映射覆盖所有 staging 消费方与 arena 零拷贝测试。
   const arena = resolveDirectedTests({ changedFiles: ['crates/audit-arena/src/lib.rs'] });
   for (const expectedFile of [
     join('test', 'kernel', 'input-arena.test.mjs'),
     join('test', 'air-layout', 'input-arena-capacity.test.mjs'),
     join('test', 'air-style-kernel', 'input-staging.test.mjs'),
     join('test', 'air-font', 'font-input-arena.test.mjs'),
-    join('test', 'air-kernel-core', 'core-arena-layout.test.mjs'),
+    join('test', 'kernel', 'm209-arena-zero-copy-input.test.mjs'),
   ]) {
     assert.ok(arena.testFiles.some((f) => f.endsWith(expectedFile)), `audit-arena 应覆盖 ${expectedFile}`);
   }
