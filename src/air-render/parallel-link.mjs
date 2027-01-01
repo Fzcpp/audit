@@ -1,0 +1,187 @@
+// M829: non-blocking KHR_parallel_shader_compile program link warmer.
+//
+// Fires compileShader(vs) / compileShader(fs) / linkProgram(program) without
+// querying any STATUS parameter on the posting path, then polls
+// COMPLETION_STATUS_KHR from a timer so ANGLE links on a worker/background
+// thread while the main thread stays free. Once complete, the temporary
+// program/shader objects are deleted; ANGLE's program cache keeps the linked
+// binary, so the later synchronous compileShaderProgram on the same sources
+// hits the warm cache. Fail-open: every outcome (unsupported extension,
+// compile/link failure, timeout, cancel, hostile GL) resolves `done` to false
+// and never rejects.
+
+export const PARALLEL_LINK_DEFAULT_POLL_INTERVAL_MS = 25;
+export const PARALLEL_LINK_DEFAULT_TIMEOUT_MS = 12000;
+
+const REQUIRED_GL_METHODS = [
+  'createShader',
+  'shaderSource',
+  'compileShader',
+  'createProgram',
+  'attachShader',
+  'linkProgram',
+];
+
+function isFiniteNonNegative(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+export function startParallelProgramLinkWarmup(gl, vertexSource, fragmentSource, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const pollIntervalMs = typeof opts.pollIntervalMs === 'number' && Number.isFinite(opts.pollIntervalMs) && opts.pollIntervalMs > 0
+    ? opts.pollIntervalMs
+    : PARALLEL_LINK_DEFAULT_POLL_INTERVAL_MS;
+  const timeoutMs = isFiniteNonNegative(opts.timeoutMs) ? opts.timeoutMs : PARALLEL_LINK_DEFAULT_TIMEOUT_MS;
+  const globalScope = typeof globalThis !== 'undefined' ? globalThis : null;
+  const setTimeoutFn = typeof opts.setTimeoutFn === 'function'
+    ? opts.setTimeoutFn
+    : (globalScope && typeof globalScope.setTimeout === 'function' ? globalScope.setTimeout.bind(globalScope) : null);
+  const clearTimeoutFn = typeof opts.clearTimeoutFn === 'function'
+    ? opts.clearTimeoutFn
+    : (globalScope && typeof globalScope.clearTimeout === 'function' ? globalScope.clearTimeout.bind(globalScope) : null);
+  const nowFn = typeof opts.now === 'function' ? opts.now : () => Date.now();
+
+  let settled = false;
+  let resolveDone = null;
+  const done = new Promise((resolve) => { resolveDone = resolve; });
+
+  let timerId = null;
+  let completionStatusPname = null;
+  let vs = null;
+  let fs = null;
+  let program = null;
+  let startedAt = 0;
+
+  // Single exit for every path: clear the timer, delete temporary GL objects
+  // (program first, then shaders — WebGL detaches on program deletion), and
+  // settle `done` exactly once. Never queries any blocking GL status.
+  function finish(value) {
+    if (settled) return;
+    settled = true;
+    if (timerId !== null) {
+      const id = timerId;
+      timerId = null;
+      try { clearTimeoutFn(id); } catch { /* best-effort */ }
+    }
+    const p = program;
+    const v = vs;
+    const f = fs;
+    program = null;
+    vs = null;
+    fs = null;
+    if (gl && (typeof gl === 'object' || typeof gl === 'function')) {
+      try { if (p && typeof gl.deleteProgram === 'function') gl.deleteProgram(p); } catch { /* best-effort */ }
+      try { if (v && typeof gl.deleteShader === 'function') gl.deleteShader(v); } catch { /* best-effort */ }
+      try { if (f && typeof gl.deleteShader === 'function') gl.deleteShader(f); } catch { /* best-effort */ }
+    }
+    try { resolveDone(Boolean(value)); } catch { /* listener errors are not ours */ }
+  }
+
+  function cancel() {
+    finish(false);
+  }
+
+  function schedule() {
+    if (settled) return;
+    try {
+      timerId = setTimeoutFn(tick, pollIntervalMs);
+    } catch {
+      finish(false);
+    }
+  }
+
+  function tick() {
+    timerId = null;
+    if (settled) return;
+    try {
+      let elapsed = 0;
+      try { elapsed = nowFn() - startedAt; } catch { elapsed = 0; }
+      if (elapsed >= timeoutMs) {
+        finish(false);
+        return;
+      }
+      if (completionStatusPname !== null) {
+        let complete = false;
+        try {
+          complete = gl.getProgramParameter(program, completionStatusPname) === true;
+        } catch {
+          complete = false;
+        }
+        if (complete !== true) {
+          schedule();
+          return;
+        }
+      }
+      // Link is complete (or the extension is absent and this async tick is the
+      // standard fallback): LINK_STATUS now returns immediately. Shader
+      // COMPILE_STATUS needs no separate probe — a successful link implies both
+      // shaders compiled.
+      let linkOk = false;
+      try {
+        linkOk = gl.getProgramParameter(program, gl.LINK_STATUS) === true;
+      } catch {
+        linkOk = false;
+      }
+      finish(linkOk);
+    } catch {
+      finish(false);
+    }
+  }
+
+  const handle = Object.freeze({ done, cancel });
+
+  // Posting phase: synchronous, no STATUS queries, no extension lookup that
+  // could block; any thrown error cleans up and settles false.
+  try {
+    if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) {
+      finish(false);
+      return handle;
+    }
+    if (typeof setTimeoutFn !== 'function' || typeof clearTimeoutFn !== 'function') {
+      finish(false);
+      return handle;
+    }
+    for (const name of REQUIRED_GL_METHODS) {
+      if (typeof gl[name] !== 'function') {
+        finish(false);
+        return handle;
+      }
+    }
+    vs = gl.createShader(gl.VERTEX_SHADER);
+    if (!vs) {
+      finish(false);
+      return handle;
+    }
+    gl.shaderSource(vs, vertexSource);
+    gl.compileShader(vs);
+    fs = gl.createShader(gl.FRAGMENT_SHADER);
+    if (!fs) {
+      finish(false);
+      return handle;
+    }
+    gl.shaderSource(fs, fragmentSource);
+    gl.compileShader(fs);
+    program = gl.createProgram();
+    if (!program) {
+      finish(false);
+      return handle;
+    }
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    let ext = null;
+    try {
+      ext = typeof gl.getExtension === 'function' ? gl.getExtension('KHR_parallel_shader_compile') : null;
+    } catch {
+      ext = null;
+    }
+    if (ext && ext.COMPLETION_STATUS_KHR !== undefined && ext.COMPLETION_STATUS_KHR !== null) {
+      completionStatusPname = ext.COMPLETION_STATUS_KHR;
+    }
+    startedAt = nowFn();
+    schedule();
+  } catch {
+    finish(false);
+  }
+  return handle;
+}
