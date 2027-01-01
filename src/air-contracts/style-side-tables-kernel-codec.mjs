@@ -1358,9 +1358,10 @@ const STYLE_KERNEL_SCX1_FLAG = Object.freeze({
   PERSPECTIVE_RAW: 1 << 3,
   OUTLINE_COLOR_SPECIFIED: 1 << 4,
   OUTLINE_WIDTH_SPECIFIED: 1 << 5,
+  WORD_SPACING_DECLARED: 1 << 6,
 });
 
-const STYLE_KERNEL_SCX1_FLAGS_KNOWN = 0x3f;
+const STYLE_KERNEL_SCX1_FLAGS_KNOWN = 0x7f;
 
 const STYLE_KERNEL_SCX1_CURSOR_KEYWORDS = Object.freeze([
   'auto', 'default', 'none', 'context-menu', 'help', 'pointer', 'progress', 'wait',
@@ -1789,6 +1790,7 @@ function decodeStyleExtrasTable(bytes) {
       perspectiveRaw: (flags & STYLE_KERNEL_SCX1_FLAG.PERSPECTIVE_RAW) !== 0,
       outlineColorSpecified: (flags & STYLE_KERNEL_SCX1_FLAG.OUTLINE_COLOR_SPECIFIED) !== 0,
       outlineWidthSpecified: (flags & STYLE_KERNEL_SCX1_FLAG.OUTLINE_WIDTH_SPECIFIED) !== 0,
+      wordSpacingDeclared: (flags & STYLE_KERNEL_SCX1_FLAG.WORD_SPACING_DECLARED) !== 0,
       cursorCode,
       cursorKeyword,
       cursorUrlPrefix,

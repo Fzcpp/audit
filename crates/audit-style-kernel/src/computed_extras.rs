@@ -24,13 +24,14 @@ pub const SCX1_VERSION: u32 = 1;
 pub const SCX1_HEADER_BYTES: usize = 24;
 pub const SCX1_STRIDE_U32: usize = 48;
 pub const SCX1_ROW_BYTES: usize = SCX1_STRIDE_U32 * 4;
-pub const SCX1_FLAGS_KNOWN: u32 = 0x3f;
+pub const SCX1_FLAGS_KNOWN: u32 = 0x7f;
 pub const SCX1_FLAG_TRANSLATE_RAW: u32 = 1 << 0;
 pub const SCX1_FLAG_ROTATE_RAW: u32 = 1 << 1;
 pub const SCX1_FLAG_SCALE_RAW: u32 = 1 << 2;
 pub const SCX1_FLAG_PERSPECTIVE_RAW: u32 = 1 << 3;
 pub const SCX1_FLAG_OUTLINE_COLOR_SPECIFIED: u32 = 1 << 4;
 pub const SCX1_FLAG_OUTLINE_WIDTH_SPECIFIED: u32 = 1 << 5;
+pub const SCX1_FLAG_WORD_SPACING_DECLARED: u32 = 1 << 6;
 
 pub const SCR1_MAGIC: u32 = 0x3152_4353;
 pub const SCR1_VERSION: u32 = 1;
@@ -662,6 +663,9 @@ pub(crate) fn build_computed_extra_row(entry: &ComputedEntry, tree: &Tree) -> Co
     w[13] = omode;
 
     let mut flags = 0u32;
+    if entry.word_spacing_declared {
+        flags |= SCX1_FLAG_WORD_SPACING_DECLARED;
+    }
     if ospec_c {
         flags |= SCX1_FLAG_OUTLINE_COLOR_SPECIFIED;
     }

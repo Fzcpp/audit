@@ -2437,11 +2437,13 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // slot, so a kernel-mode resolver exposes computed word-spacing only on its
   // SCX1 row (`getComputedExtraStyle`). Kind 0 is normal/unset (no
   // declaration), kind 1 is a px value, kind 2 is the percentage number.
-  // CSS inherits the declaring element's COMPUTED px: the kernel recomputes
-  // inherited em/% declarations against each descendant's own font-size, so
-  // the adapter walks back to the declaring ancestor (same kind and same
-  // value, or the same value/font-size ratio for recomputed em lengths) and
-  // resolves the declaration against that ancestor's font-size.
+  // Flag bit 6 (`wordSpacingDeclared`, M441) marks an own declaration on the
+  // node: the kernel folded it against THIS node's font-size, so the row is
+  // the node's own computed value. Inherited em/% declarations are re-folded
+  // against each descendant's font-size without the bit, so the adapter walks
+  // back to the nearest declaring ancestor (same kind and same value, or the
+  // same value/font-size ratio for recomputed em lengths) and resolves the
+  // declaration against that ancestor's font-size.
   function scxWordSpacingRow(node, viewport) {
     if (!hasResolver || typeof resolver.getComputedExtraStyle !== 'function') return null;
     if (!node || typeof node !== 'object') return null;
@@ -2451,9 +2453,11 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     if (!row || typeof row !== 'object') return null;
     let kind;
     let value;
+    let declared;
     try {
       kind = row.wordSpacingKind;
       value = row.wordSpacingValue;
+      declared = row.wordSpacingDeclared === true;
     } catch (_scxReadError) {
       rethrowKernelFailure(_scxReadError);
       return null;
@@ -2461,7 +2465,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     if (kind !== 1 && kind !== 2) return null;
     const numeric = Number(value);
     if (!Number.isFinite(numeric)) return null;
-    return { kind, value: numeric };
+    return { kind, value: numeric, declared };
   }
 
   function v2FontSizeForNode(node) {
@@ -2477,10 +2481,11 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return row ? v2FontSizeOfRow(row) : undefined;
   }
 
-  // Inline `word-spacing` is always the node's own declaration, but the
-  // kernel SCX1 row re-folds an inherited em/% factor against the child
-  // font-size, so an own re-declaration and an inherited value produce the
-  // same row. Resolve a visible inline declaration against this node's own
+  // Inline `word-spacing` is always the node's own declaration, but a
+  // resolver that predates the SCX1 declared bit re-folds an inherited em/%
+  // factor against the child font-size, so an own re-declaration and an
+  // inherited value can produce the same row. Resolve a visible inline
+  // declaration against this node's own
   // font-size instead of letting the ancestor walk replace it.
   function inlineOwnWordSpacing(node) {
     const style = safeTextField(() => node && node.style);
@@ -2528,6 +2533,11 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     let current = node;
     let currentRow = scxWordSpacingRow(current, viewport);
     if (currentRow === null) return undefined;
+    // SCX1 bit 6 (`wordSpacingDeclared`) marks an own `word-spacing`
+    // declaration: the kernel folded it against THIS node's font-size, so
+    // the row is already the node's own computed value — never replace it
+    // with an ancestor's px.
+    if (currentRow.declared) return ownRowWordSpacingPx(currentRow, fontSize);
     let currentFs = fontSize;
     const seen = new Set();
     for (let guard = 0; guard < 256; guard += 1) {
@@ -2538,6 +2548,14 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       const parentRow = scxWordSpacingRow(parent, viewport);
       if (parentRow === null || parentRow.kind !== currentRow.kind) break;
       const parentFs = v2FontSizeForNode(parent);
+      if (parentRow.declared) {
+        // The nearest declaring ancestor's row is its own computed value:
+        // stop there and inherit exactly that px.
+        current = parent;
+        currentRow = parentRow;
+        currentFs = parentFs;
+        break;
+      }
       if (currentRow.kind === 2) {
         if (parentRow.value !== currentRow.value) break;
       } else {

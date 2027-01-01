@@ -336,18 +336,11 @@ test('M1057 inline own word-spacing em keeps the own computed value at the node 
 
 // P2-1 (round 2): a RULE-declared descendant that RE-DECLARES the same em/%
 // factor at a different font-size owns its own computed word-spacing. The
-// kernel's SCX1 row reports the correct own computed value (20px / 25%), but
-// the row has no own-vs-inherited discriminator, so an inherited em/% re-folded
-// against the child font-size is byte-identical to an own re-declaration of the
-// same factor (the kernel facade exposes no matched-rule channel, so only
-// inline declarations are visible to the adapter). The ancestor walk therefore
-// cannot tell them apart and overrides the node's own computed value with the
-// ancestor's (10px instead of 20px, 5px instead of 10px). Genuine Rust carrier
-// gap: the SCX1 row needs an own-declaration flag (e.g. wordSpacingDeclared
-// bit) or the emitter must fold inherited em/% against the declaring ancestor
-// before emission; until then these exact CSS assertions stay as a non-vacuous
-// todo.
-test('M1057 own word-spacing em/% re-declared at a different font-size keeps the own computed value', { todo: 'kernel style carrier gap (Rust): the SCX1 computed-extras row has no own-vs-inherited word-spacing discriminator (an inherited em/% re-folded against the child font-size is identical to an own re-declaration of the same factor), so the adapter ancestor walk returns the parent px (10/5) instead of the node own computed value (20/10); needs a declared-word-spacing bit in SCX1 or declaring-ancestor folding in the style-kernel emitter' }, () => {
+// SCX1 row carries the own-declaration flag (bit 6, `wordSpacingDeclared`),
+// so the adapter trusts the kernel's own computed value (20px / 10px) at the
+// declaring node and inherits that exact px in descendants instead of walking
+// past it to the parent's (10px / 5px).
+test('M1057 own word-spacing em/% re-declared at a different font-size keeps the own computed value', () => {
   const { doc, hooks } = setup(
     '<div class="p"><span class="c">x</span></div>'
     + '<div class="gp"><span class="gc">y</span></div>',
