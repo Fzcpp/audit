@@ -3,8 +3,8 @@
  *
  * Source + runtime checks that svg-query.mjs imports STYLE_V2_PAINT_WORD from
  * air-contracts/style-side-tables-core.mjs and matchesMedia from
- * air-style/media-query.mjs (zero references to style-record-v2-emit.mjs or
- * resolver.mjs), that svg-core-adapter.mjs no longer exports
+ * air-style/media-query.mjs (zero references to the retired JS emitter or
+ * resolver facades), that svg-core-adapter.mjs no longer exports
  * SVG_CORE_CORE_ABI_VERSION_V4, and that real svg-query behavior (matchesMedia
  * media filtering, STYLE_V2_PAINT_WORD color slots, kernel-routed helpers and
  * serializeSvgNode on the configured dist core) works unchanged.
