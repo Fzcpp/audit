@@ -136,6 +136,14 @@ import {
 } from './gl-state-tracker.mjs';
 
 const FILTER_CAP_NAMES = Object.freeze(['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST', 'CULL_FACE']);
+const GAUSSIAN_PASS_KEYS = Object.freeze(['gaussianH', 'gaussianV']);
+const IDENTITY_UV_RECT = Object.freeze([0, 0, 1, 1]);
+const QUAD_UV_CORNERS = Object.freeze([[0, 0], [1, 0], [0, 1], [1, 1]]);
+const RADIUS_KEYS = Object.freeze(['topLeft', 'topRight', 'bottomRight', 'bottomLeft']);
+const RADIUS_ALIASES = Object.freeze(['tl', 'tr', 'br', 'bl']);
+const COMPOSITE_DIRECT_COPY_KEYS = Object.freeze(['sourceBounds', 'sourceWidth', 'sourceHeight', 'targetOriginX', 'targetOriginY']);
+const COMPOSITE_PASSTHROUGH_KEYS = Object.freeze(['earlyRelease', 'levels', 'algorithm']);
+const PRESENT_CALL_COPY_KEYS = Object.freeze(['levels', 'algorithm', 'targetViewport', 'targetOriginX', 'targetOriginY', 'sourceBounds', 'sourceWidth', 'sourceHeight']);
 
 export { isIdentityFilterDescriptor, isIdentityFilterPlan };
 
@@ -217,9 +225,16 @@ function enumOf(gl, key) {
   return value === undefined || value === null ? GL_FALLBACK[key] : value;
 }
 
-function callIf(gl, method, ...args) {
-  if (gl && typeof gl[method] === 'function') return gl[method](...args);
-  return undefined;
+function callIf(gl, method) {
+  if (!gl || typeof gl[method] !== 'function') return undefined;
+  switch (arguments.length) {
+    case 2: return gl[method]();
+    case 3: return gl[method](arguments[2]);
+    case 4: return gl[method](arguments[2], arguments[3]);
+    case 5: return gl[method](arguments[2], arguments[3], arguments[4]);
+    case 6: return gl[method](arguments[2], arguments[3], arguments[4], arguments[5]);
+    default: return gl[method](...Array.prototype.slice.call(arguments, 2));
+  }
 }
 
 function isObjectLike(value) {
@@ -385,7 +400,8 @@ function restoreGLState(gl, saved) {
   if (saved.clearColor && typeof gl.clearColor === 'function') {
     gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
   }
-  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST', 'CULL_FACE']) {
+  for (let i = 0; i < FILTER_CAP_NAMES.length; i += 1) {
+    const key = FILTER_CAP_NAMES[i];
     if (saved.caps[key] === undefined) continue;
     if (saved.caps[key]) callIf(gl, 'enable', enumOf(gl, key));
     else callIf(gl, 'disable', enumOf(gl, key));
@@ -443,10 +459,10 @@ function parseRect(raw, label, code) {
   } else {
     throw fail(code, `${label}: expected [x, y, width, height] or rect object`, { value: raw }, undefined, TypeError);
   }
-  if (![x, y, w, h].every(Number.isFinite) || w < 0 || h < 0) {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) || w < 0 || h < 0) {
     throw fail(
       code,
-      `${label}: rect components must be finite with width/height >= 0, got [${[x, y, w, h].join(', ')}]`,
+      `${label}: rect components must be finite with width/height >= 0, got [${x}, ${y}, ${w}, ${h}]`,
       { x, y, width: w, height: h },
       undefined,
       RangeError,
@@ -527,9 +543,10 @@ function normalizeBlurScale(value, label, fallback) {
   return n;
 }
 
-function resolveDprAndScales(callOpts, factoryOpts) {
-  const vp = callOpts.viewport && typeof callOpts.viewport === 'object' && !Array.isArray(callOpts.viewport)
-    ? callOpts.viewport
+function resolveDprAndScales(callOpts, factoryOpts, viewportOverride, hasViewportOverride = false) {
+  const callViewport = hasViewportOverride ? viewportOverride : callOpts.viewport;
+  const vp = callViewport && typeof callViewport === 'object' && !Array.isArray(callViewport)
+    ? callViewport
     : (factoryOpts.viewport && typeof factoryOpts.viewport === 'object' && !Array.isArray(factoryOpts.viewport)
       ? factoryOpts.viewport
       : null);
@@ -736,6 +753,25 @@ function itemRawBounds(item) {
   };
 }
 
+function unwrapFilterList(list) {
+  const out = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const entry = list[i];
+    const value = entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry;
+    if (value) out.push(value);
+  }
+  return out;
+}
+
+function filterTruthyList(list) {
+  const out = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const value = list[i];
+    if (value) out.push(value);
+  }
+  return out;
+}
+
 export function extractFilterSegmentItems(ctx, callOpts = {}) {
   const callItems = callOpts && typeof callOpts === 'object' ? callOpts.filterItems : undefined;
   const callFilters = callOpts && typeof callOpts === 'object' ? callOpts.filters : undefined;
@@ -750,7 +786,7 @@ export function extractFilterSegmentItems(ctx, callOpts = {}) {
         TypeError,
       );
     }
-    return fromCall.map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry)).filter(Boolean);
+    return unwrapFilterList(fromCall);
   }
   const ctxItems = ctx && typeof ctx === 'object' ? ctx.filterItems : undefined;
   if (ctxItems !== undefined && ctxItems !== null) {
@@ -763,7 +799,7 @@ export function extractFilterSegmentItems(ctx, callOpts = {}) {
         TypeError,
       );
     }
-    return ctxItems.map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry)).filter(Boolean);
+    return unwrapFilterList(ctxItems);
   }
   const ctxFilters = ctx && typeof ctx === 'object' ? ctx.filters : undefined;
   if (ctxFilters !== undefined && ctxFilters !== null) {
@@ -780,7 +816,7 @@ export function extractFilterSegmentItems(ctx, callOpts = {}) {
     // ctx IS the plan (apply(plan) path), mirrors must not shadow the real
     // items — segment extraction is only for segment-shaped ctxs (no items).
     if (ctx && Array.isArray(ctx.items)) return null;
-    return ctxFilters.filter(Boolean);
+    return filterTruthyList(ctxFilters);
   }
   return null;
 }
@@ -872,7 +908,9 @@ function parseRadiiTarget(rawRadius, width, height, scale) {
   }
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
     if (value.length >= 1 && value.length <= 4) {
-      const list = Array.from(value, (entry, i) => {
+      const list = new Array(value.length);
+      for (let i = 0; i < value.length; i += 1) {
+        const entry = value[i];
         const n = Number(entry);
         if (!Number.isFinite(n)) {
           throw fail(
@@ -883,16 +921,16 @@ function parseRadiiTarget(rawRadius, width, height, scale) {
             RangeError,
           );
         }
-        return Math.max(0, n) * scale;
-      });
+        list[i] = Math.max(0, n) * scale;
+      }
       return normalizeRadii(list, width, height);
     }
   }
   if (typeof value === 'object') {
-    const keys = ['topLeft', 'topRight', 'bottomRight', 'bottomLeft'];
-    const aliases = ['tl', 'tr', 'br', 'bl'];
-    const scaled = keys.map((key, i) => {
-      const rawVal = value[key] !== undefined ? value[key] : value[aliases[i]];
+    const scaled = new Array(4);
+    for (let i = 0; i < 4; i += 1) {
+      const key = RADIUS_KEYS[i];
+      const rawVal = value[key] !== undefined ? value[key] : value[RADIUS_ALIASES[i]];
       const n = Number(rawVal);
       if (!Number.isFinite(n)) {
         throw fail(
@@ -903,8 +941,8 @@ function parseRadiiTarget(rawRadius, width, height, scale) {
           RangeError,
         );
       }
-      return Math.max(0, n) * scale;
-    });
+      scaled[i] = Math.max(0, n) * scale;
+    }
     return normalizeRadii(scaled, width, height);
   }
   throw fail(
@@ -1119,9 +1157,10 @@ function transformRectAabb(rect, matrix) {
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
-  for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
-    const px = rect[0] + u * rect[2];
-    const py = rect[1] + v * rect[3];
+  for (let i = 0; i < QUAD_UV_CORNERS.length; i += 1) {
+    const corner = QUAD_UV_CORNERS[i];
+    const px = rect[0] + corner[0] * rect[2];
+    const py = rect[1] + corner[1] * rect[3];
     const qx = a * px + c * py + tx;
     const qy = b * px + d * py + ty;
     if (qx < minX) minX = qx;
@@ -1164,16 +1203,9 @@ function guardedIdentityFilterPlan(item, label) {
 }
 
 function resolveItemFilter(item, label) {
-  const seatCache = new Map();
-  const seatValue = (key) => {
-    if (seatCache.has(key)) return seatCache.get(key);
-    const value = requireItemField(item, key, label);
-    seatCache.set(key, value);
-    return value;
-  };
-  const filterStateSeat = seatValue('filterState');
-  const filterSeat = seatValue('filter');
-  const stepsSeat = seatValue('steps');
+  const filterStateSeat = requireItemField(item, 'filterState', label);
+  const filterSeat = requireItemField(item, 'filter', label);
+  const stepsSeat = requireItemField(item, 'steps', label);
   let source = null;
   if (filterStateSeat && typeof filterStateSeat === 'object') {
     source = filterStateSeat;
@@ -1537,6 +1569,26 @@ function resolveItemFilter(item, label) {
   };
 }
 
+function blurReachCssValue(blurValue) {
+  const b = Number.isFinite(blurValue) && blurValue > 0 ? blurValue : 0;
+  if (b <= 0) return 2;
+  const sigma = b / 2;
+  const kernelRadius = Math.min(64, Math.ceil(sigma * 3));
+  const kawaseFootprint = Math.ceil(b * 1.5);
+  return Math.max(kernelRadius, kawaseFootprint) + 2;
+}
+
+function growExtentCss(extent, dx0, dy0, dx1, dy1) {
+  const x0 = Math.min(extent[0], extent[0] + dx0);
+  const y0 = Math.min(extent[1], extent[1] + dy0);
+  const x1 = Math.max(extent[0] + extent[2], extent[0] + extent[2] + dx1);
+  const y1 = Math.max(extent[1] + extent[3], extent[1] + extent[3] + dy1);
+  extent[0] = x0;
+  extent[1] = y0;
+  extent[2] = x1 - x0;
+  extent[3] = y1 - y0;
+}
+
 function computeFilterRegion(item, context) {
   const {
     scale = 1,
@@ -1590,7 +1642,7 @@ function computeFilterRegion(item, context) {
     }
   }
   const contentCss = matrix ? transformRectAabb(boundsCss, matrix) : boundsCss.slice();
-  if (!contentCss.every(Number.isFinite)) {
+  if (!Number.isFinite(contentCss[0]) || !Number.isFinite(contentCss[1]) || !Number.isFinite(contentCss[2]) || !Number.isFinite(contentCss[3])) {
     throw fail(
       ELEMENT_FILTER_ERROR_CODES.INVALID_BOUNDS,
       `${label}: transformed content rect must be finite, got [${contentCss.join(', ')}]`,
@@ -1602,49 +1654,42 @@ function computeFilterRegion(item, context) {
 
   const blurCss = Math.max(0, filter.blurPx);
 
-  let extentCss = [contentCss[0], contentCss[1], contentCss[2], contentCss[3]];
-  const growBy = (dx0, dy0, dx1, dy1) => {
-    const x0 = Math.min(extentCss[0], extentCss[0] + dx0);
-    const y0 = Math.min(extentCss[1], extentCss[1] + dy0);
-    const x1 = Math.max(extentCss[0] + extentCss[2], extentCss[0] + extentCss[2] + dx1);
-    const y1 = Math.max(extentCss[1] + extentCss[3], extentCss[1] + extentCss[3] + dy1);
-    extentCss = [x0, y0, x1 - x0, y1 - y0];
-  };
-  const blurReachCss = (blurValue) => {
-    const b = Number.isFinite(blurValue) && blurValue > 0 ? blurValue : 0;
-    if (b <= 0) return 2;
-    const sigma = b / 2;
-    const kernelRadius = Math.min(64, Math.ceil(sigma * 3));
-    const kawaseFootprint = Math.ceil(b * 1.5);
-    return Math.max(kernelRadius, kawaseFootprint) + 2;
-  };
+  const extentCss = [contentCss[0], contentCss[1], contentCss[2], contentCss[3]];
   if (blurCss > 0) {
-    const reach = blurReachCss(blurCss);
-    growBy(-reach, -reach, reach, reach);
+    const reach = blurReachCssValue(blurCss);
+    growExtentCss(extentCss, -reach, -reach, reach, reach);
   }
-  for (const shadow of filter.shadows) {
-    const reach = blurReachCss(shadow.blur);
+  const shadows = filter.shadows;
+  for (let si = 0; si < shadows.length; si += 1) {
+    const shadow = shadows[si];
+    const reach = blurReachCssValue(shadow.blur);
     const sx0 = contentCss[0] + shadow.dx - reach;
     const sy0 = contentCss[1] + shadow.dy - reach;
     const sx1 = contentCss[0] + contentCss[2] + shadow.dx + reach;
     const sy1 = contentCss[1] + contentCss[3] + shadow.dy + reach;
-    growBy(sx0 - extentCss[0], sy0 - extentCss[1],
+    growExtentCss(extentCss, sx0 - extentCss[0], sy0 - extentCss[1],
       sx1 - (extentCss[0] + extentCss[2]), sy1 - (extentCss[1] + extentCss[3]));
   }
 
-  const scaledExtentRaw = rectScale(extentCss, scale, scale);
+  const extentX = extentCss[0] * scale;
+  const extentY = extentCss[1] * scale;
+  const extentFloorX = Math.floor(extentX);
+  const extentFloorY = Math.floor(extentY);
   const scaledExtent = [
-    Math.floor(scaledExtentRaw[0]),
-    Math.floor(scaledExtentRaw[1]),
-    Math.ceil(scaledExtentRaw[0] + scaledExtentRaw[2]) - Math.floor(scaledExtentRaw[0]),
-    Math.ceil(scaledExtentRaw[1] + scaledExtentRaw[3]) - Math.floor(scaledExtentRaw[1]),
+    extentFloorX,
+    extentFloorY,
+    Math.ceil(extentX + extentCss[2] * scale) - extentFloorX,
+    Math.ceil(extentY + extentCss[3] * scale) - extentFloorY,
   ];
-  const scaledContentRaw = rectScale(contentCss, scale, scale);
+  const contentX = contentCss[0] * scale;
+  const contentY = contentCss[1] * scale;
+  const contentFloorX = Math.floor(contentX);
+  const contentFloorY = Math.floor(contentY);
   const scaledContent = [
-    Math.floor(scaledContentRaw[0]),
-    Math.floor(scaledContentRaw[1]),
-    Math.ceil(scaledContentRaw[0] + scaledContentRaw[2]) - Math.floor(scaledContentRaw[0]),
-    Math.ceil(scaledContentRaw[1] + scaledContentRaw[3]) - Math.floor(scaledContentRaw[1]),
+    contentFloorX,
+    contentFloorY,
+    Math.ceil(contentX + contentCss[2] * scale) - contentFloorX,
+    Math.ceil(contentY + contentCss[3] * scale) - contentFloorY,
   ];
   let region = scaledExtent.slice();
   const clipRectRes = safeGetValue(item, 'clipRect');
@@ -1654,7 +1699,10 @@ function computeFilterRegion(item, context) {
   let clipRectTarget = parseClipRect(clipRes.value, `${label}.clipRect`);
   const clipIntersected = Boolean(clipRectTarget);
   if (clipRectTarget) {
-    clipRectTarget = rectScale(clipRectTarget, scale, scale);
+    clipRectTarget[0] *= scale;
+    clipRectTarget[1] *= scale;
+    clipRectTarget[2] *= scale;
+    clipRectTarget[3] *= scale;
     region = intersectRects(region, clipRectTarget);
   }
   let reason = null;
@@ -1687,8 +1735,8 @@ function computeFilterRegion(item, context) {
   }
 
   const skipped = Boolean(reason);
-  const radiiRefW = skipped ? Math.max(0, scaledContent[2]) : Math.max(0, scaledContent[2]);
-  const radiiRefH = skipped ? Math.max(0, scaledContent[3]) : Math.max(0, scaledContent[3]);
+  const radiiRefW = Math.max(0, scaledContent[2]);
+  const radiiRefH = Math.max(0, scaledContent[3]);
   const radiusRes = safeGetValue(item, 'radius');
   if (!radiusRes.ok) throw invalidItemFromGet(label, "item field 'radius'", radiusRes, item);
   const rawRadius = radiusRes.value !== undefined && radiusRes.value !== null ? radiusRes.value : 0;
@@ -1707,10 +1755,14 @@ function computeFilterRegion(item, context) {
   const parsedVerticalRadii = rawRadiusY !== null
     ? parseRadiiTarget(rawRadiusY, radiiRefW, radiiRefH, scale)
     : null;
-  const verticalRadii = parsedVerticalRadii !== null
-    && !parsedVerticalRadii.every((v, i) => v === radii[i])
-    ? parsedVerticalRadii.slice()
-    : null;
+  let verticalRadii = null;
+  if (parsedVerticalRadii !== null) {
+    let matchesRadii = true;
+    for (let i = 0; i < 4; i += 1) {
+      if (parsedVerticalRadii[i] !== radii[i]) { matchesRadii = false; break; }
+    }
+    if (!matchesRadii) verticalRadii = parsedVerticalRadii;
+  }
   // Mask metadata in the blur.mjs inset shape (round.radii horizontal +
   // round.verticalRadii vertical; content rect page px) so downstream mask
   // consumers receive the same horizontal/vertical pairing.
@@ -1724,8 +1776,14 @@ function computeFilterRegion(item, context) {
   const blurPx = blurCss * blurScale;
 
   const identityFilter = !skipped && filter.identity === true;
+  const algorithmRes = safeGetValue(item, 'algorithm');
+  if (!algorithmRes.ok) throw invalidItemFromGet(label, "item field 'algorithm'", algorithmRes, item);
+  const itemAlgorithm = normalizeAlgorithm(algorithmRes.value !== undefined ? algorithmRes.value : algorithm);
+  const levelsRes = safeGetValue(item, 'levels');
+  if (!levelsRes.ok) throw invalidItemFromGet(label, "item field 'levels'", levelsRes, item);
+  const itemLevels = normalizeLevels(levelsRes.value !== undefined ? levelsRes.value : levels);
 
-  return {
+  const geo = {
     bounds: boundsCss,
     content: contentCss,
     contentTarget: scaledContent,
@@ -1735,9 +1793,6 @@ function computeFilterRegion(item, context) {
     region: skipped ? [0, 0, 0, 0] : region,
     rect: skipped ? [0, 0, 0, 0] : region.slice(),
     radius: radii,
-    radii: radii.slice(),
-    ...(verticalRadii ? { verticalRadii: verticalRadii.slice() } : {}),
-    ...(ellipticalMask ? { mask: ellipticalMask } : {}),
     blurCss,
     blurPx,
     blur: blurPx,
@@ -1754,11 +1809,14 @@ function computeFilterRegion(item, context) {
     unsupported: filter.unsupported,
     chainTooLong: filter.chainTooLong,
     blocked: filter.blocked,
-    algorithm: normalizeAlgorithm((() => { const r = safeGetValue(item, 'algorithm'); if (!r.ok) throw invalidItemFromGet(label, "item field 'algorithm'", r, item); return r.value !== undefined ? r.value : algorithm; })()),
-    levels: normalizeLevels((() => { const r = safeGetValue(item, 'levels'); if (!r.ok) throw invalidItemFromGet(label, "item field 'levels'", r, item); return r.value !== undefined ? r.value : levels; })()),
+    algorithm: itemAlgorithm,
+    levels: itemLevels,
     skipped,
     reason,
   };
+  if (verticalRadii !== null) geo.verticalRadii = verticalRadii;
+  if (ellipticalMask !== null) geo.mask = ellipticalMask;
+  return geo;
 }
 
 export function computeElementFilterRegion(item, options = {}) {
@@ -1804,6 +1862,11 @@ export function computeElementFilterRegion(item, options = {}) {
     algorithm: opts.algorithm !== undefined ? opts.algorithm : 'kawase',
     levels: opts.levels !== undefined ? opts.levels : 2,
   });
+  const shadowsOut = new Array(geo.shadows.length);
+  for (let i = 0; i < geo.shadows.length; i += 1) {
+    const s = geo.shadows[i];
+    shadowsOut[i] = { dx: s.dx, dy: s.dy, blur: s.blur, color: s.color.slice() };
+  }
   return {
     bounds: geo.bounds.slice(),
     content: geo.content.slice(),
@@ -1829,7 +1892,7 @@ export function computeElementFilterRegion(item, options = {}) {
     levels: geo.levels,
     skipped: geo.skipped,
     reason: geo.reason,
-    shadows: geo.shadows.map((s) => ({ dx: s.dx, dy: s.dy, blur: s.blur, color: s.color.slice() })),
+    shadows: shadowsOut,
     unsupportedFilter: geo.unsupportedFilter,
     supported: geo.supported,
     unsupported: geo.unsupported ? geo.unsupported.slice() : [],
@@ -1850,10 +1913,12 @@ function makeUniformSetter(gl) {
     if (!program || typeof gl.getUniformLocation !== 'function') return null;
     let map = cache.get(program);
     if (!map) { map = new Map(); cache.set(program, map); }
-    if (map.has(name)) return map.get(name);
-    const found = gl.getUniformLocation(program, name);
-    map.set(name, found === undefined ? null : found);
-    return map.get(name);
+    let found = map.get(name);
+    if (found !== undefined) return found;
+    found = gl.getUniformLocation(program, name);
+    if (found === undefined) found = null;
+    map.set(name, found);
+    return found;
   };
   return {
     loc,
@@ -2109,16 +2174,14 @@ function cachedDualKawasePasses(blurPx, levels, halfW, halfH) {
   return plan;
 }
 
-function runBlurChain(a) {
-  const { gl, programs, setU, acquireTracked, releaseTracked, state, blurPx, algorithm, levels, windowUvClamp, earlyRelease } = a;
-  let working = a.working;
+function runBlurChain(gl, programs, setU, acquireTracked, releaseTracked, state, startWorking, blurPx, algorithm, levels, windowUvClamp, earlyRelease, customBlur, baseOpts) {
+  let working = startWorking;
   let passCount = 0;
   let draws = 0;
-  const passes = [];
-  if (!(blurPx > 0)) return { working, passCount, draws, passes };
-  if (a.customBlur) {
-    const res = a.customBlur({
-      ...a.baseOpts,
+  if (!(blurPx > 0)) return { working, passCount, draws };
+  if (customBlur) {
+    const res = customBlur({
+      ...baseOpts,
       sourceTexture: working.texture,
       uvRect: working.uvRect.slice(),
       logicalWidth: working.logicalW,
@@ -2155,48 +2218,50 @@ function runBlurChain(a) {
         logicalH: res.logicalHeight || working.logicalH,
       };
     }
-    return { working, passCount, draws, passes };
+    return { working, passCount, draws };
   }
   const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
   const textureTarget = enumOf(gl, 'TEXTURE_2D');
   const texture0 = enumOf(gl, 'TEXTURE0');
-  const drawTo = (key, dstW, dstH, srcTex, uniforms) => {
+  const drawTo = (key, dstW, dstH, srcTex, uvRect, uvClamp, texelSize, offset, weights, radius, step) => {
     const dst = acquireTracked(dstW, dstH);
+    const program = programs[key];
     callIf(gl, 'bindFramebuffer', drawTarget, dst.framebuffer);
     callIf(gl, 'viewport', 0, 0, dstW, dstH);
     callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
     callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
     callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
     callIf(gl, 'disable', enumOf(gl, 'BLEND'));
-    callIf(gl, 'useProgram', programs[key]);
+    callIf(gl, 'useProgram', program);
     callIf(gl, 'activeTexture', texture0);
     callIf(gl, 'bindTexture', textureTarget, srcTex);
-    setU.i1(programs[key], 'u_texture', 0);
-    setU.f4(programs[key], 'u_uvRect', uniforms.uvRect);
-    if (uniforms.uvClamp) setU.f4(programs[key], 'u_uvClamp', uniforms.uvClamp);
-    if (uniforms.texelSize) setU.f2(programs[key], 'u_texelSize', uniforms.texelSize[0], uniforms.texelSize[1]);
-    if (uniforms.offset !== undefined) setU.f1(programs[key], 'u_offset', uniforms.offset);
-    if (uniforms.weights) {
-      setU.fv1(programs[key], 'u_weights', uniforms.weights);
-      setU.i1(programs[key], 'u_radius', uniforms.radius);
-      setU.f2(programs[key], 'u_step', uniforms.step[0], uniforms.step[1]);
+    setU.i1(program, 'u_texture', 0);
+    setU.f4(program, 'u_uvRect', uvRect);
+    if (uvClamp) setU.f4(program, 'u_uvClamp', uvClamp);
+    if (texelSize) setU.f2(program, 'u_texelSize', texelSize[0], texelSize[1]);
+    if (offset !== undefined) setU.f1(program, 'u_offset', offset);
+    if (weights) {
+      setU.fv1(program, 'u_weights', weights);
+      setU.i1(program, 'u_radius', radius);
+      setU.f2(program, 'u_step', step[0], step[1]);
     }
     callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
     state.drawCalls += 1;
     draws += 1;
     passCount += 1;
-    passes.push({ kind: key, width: dstW, height: dstH, target: dst });
     return dst;
   };
   const advance = (dst, dstW, dstH) => {
     const consumed = working.handle || null;
-    working = {
-      handle: dst,
-      texture: dst.texture,
-      uvRect: [0, 0, dstW / dst.width, dstH / dst.height],
-      logicalW: dstW,
-      logicalH: dstH,
-    };
+    working.handle = dst;
+    working.texture = dst.texture;
+    const uv = working.uvRect;
+    uv[0] = 0;
+    uv[1] = 0;
+    uv[2] = dstW / dst.width;
+    uv[3] = dstH / dst.height;
+    working.logicalW = dstW;
+    working.logicalH = dstH;
     if (earlyRelease && consumed) releaseTracked(consumed);
   };
   const uvScratch = BLUR_UV_SCRATCH;
@@ -2217,39 +2282,34 @@ function runBlurChain(a) {
     const radiusCap = Math.min(64, Math.ceil(sigma * 3));
     const weightsUpload = buildSeparableKernelUpload(sigma, radiusCap);
     const kernelRadius = Math.min(64, Math.max(1, (weightsUpload.length - 1) >> 1));
-    for (const key of ['gaussianH', 'gaussianV']) {
+    for (let gi = 0; gi < GAUSSIAN_PASS_KEYS.length; gi += 1) {
+      const key = GAUSSIAN_PASS_KEYS[gi];
       const dstW = working.logicalW;
       const dstH = working.logicalH;
-      const dst = drawTo(key, dstW, dstH, working.texture, {
-        uvRect: copyUvRect(working.uvRect),
-        uvClamp: windowUvClamp,
-        texelSize: currentTexelSize(),
-        weights: weightsUpload,
-        radius: kernelRadius,
-        step: key === 'gaussianH' ? GAUSSIAN_STEP_H : GAUSSIAN_STEP_V,
-      });
+      const dst = drawTo(
+        key, dstW, dstH, working.texture, copyUvRect(working.uvRect), windowUvClamp, currentTexelSize(), undefined,
+        weightsUpload, kernelRadius, key === 'gaussianH' ? GAUSSIAN_STEP_H : GAUSSIAN_STEP_V,
+      );
       advance(dst, dstW, dstH);
     }
   } else {
     const halfW = Math.max(1, Math.ceil(working.logicalW / 2));
     const halfH = Math.max(1, Math.ceil(working.logicalH / 2));
-    const halfDst = drawTo('copy', halfW, halfH, working.texture, { uvRect: copyUvRect(working.uvRect) });
+    const halfDst = drawTo('copy', halfW, halfH, working.texture, copyUvRect(working.uvRect), null, null, undefined, null, 0, null);
     advance(halfDst, halfW, halfH);
     const chain = cachedDualKawasePasses(blurPx, levels, halfW, halfH);
-    for (const step of chain) {
+    for (let ci = 0; ci < chain.length; ci += 1) {
+      const step = chain[ci];
       const dstW = Math.max(1, step.width !== undefined ? step.width : Math.ceil(halfW * step.scale));
       const dstH = Math.max(1, step.height !== undefined ? step.height : Math.ceil(halfH * step.scale));
       const key = step.kind === 'down' ? 'down' : 'up';
-      const dst = drawTo(key, dstW, dstH, working.texture, {
-        uvRect: copyUvRect(working.uvRect),
-        uvClamp: windowUvClamp,
-        texelSize: currentTexelSize(),
-        offset: step.offset,
-      });
+      const dst = drawTo(
+        key, dstW, dstH, working.texture, copyUvRect(working.uvRect), windowUvClamp, currentTexelSize(), step.offset, null, 0, null,
+      );
       advance(dst, dstW, dstH);
     }
   }
-  return { working, passCount, draws, passes };
+  return { working, passCount, draws };
 }
 
 function resolveBlurExecutor(value, label) {
@@ -2282,7 +2342,7 @@ function itemIdentityFields(item, itemIndex) {
 
 function makeSkippedItemResult(item, itemIndex, order, geo) {
   const ids = itemIdentityFields(item, itemIndex);
-  return {
+  const itemResult = {
     order,
     itemIndex,
     planItemIndex: ids.planItemIndex,
@@ -2291,8 +2351,6 @@ function makeSkippedItemResult(item, itemIndex, order, geo) {
     region: geo.region.slice(),
     rect: geo.region.slice(),
     radius: geo.radius.slice(),
-    ...(geo.verticalRadii ? { verticalRadii: geo.verticalRadii.slice() } : {}),
-    ...(geo.mask ? { mask: JSON.parse(JSON.stringify(geo.mask)) } : {}),
     blurPx: geo.blurPx,
     blur: geo.blurPx,
     blurCss: geo.blurCss,
@@ -2311,6 +2369,9 @@ function makeSkippedItemResult(item, itemIndex, order, geo) {
     supported: geo.supported,
     unsupported: geo.unsupported ? geo.unsupported.slice() : [],
   };
+  if (geo.verticalRadii) itemResult.verticalRadii = geo.verticalRadii.slice();
+  if (geo.mask) itemResult.mask = JSON.parse(JSON.stringify(geo.mask));
+  return itemResult;
 }
 
 export function createElementFilterPass(options = {}) {
@@ -2525,7 +2586,7 @@ export function createElementFilterPass(options = {}) {
       const vpInput = callOpts.viewport !== undefined
         ? callOpts.viewport
         : (extractedVpUsable ? extracted.viewport : factoryOptions.viewport);
-      const scales = resolveDprAndScales({ ...callOpts, viewport: vpInput }, factoryOptions);
+      const scales = resolveDprAndScales(callOpts, factoryOptions, vpInput, true);
       const algorithm = normalizeAlgorithm(callOpts.algorithm !== undefined ? callOpts.algorithm : factoryAlgorithm);
       const levels = normalizeLevels(callOpts.levels !== undefined ? callOpts.levels : factoryLevels);
       const customBlur = callOpts.blur !== undefined && callOpts.blur !== null && typeof callOpts.blur !== 'string'
@@ -2541,10 +2602,12 @@ export function createElementFilterPass(options = {}) {
         'options.clipRect',
       );
 
-      const prepared = [];
-      for (let idx = 0; idx < matched.length; idx += 1) {
-        const { item, itemIndex } = matched[idx];
-        const itemForRegion = globalClip
+      const prepared = matched;
+      for (let idx = 0; idx < prepared.length; idx += 1) {
+        const entry = prepared[idx];
+        const item = entry.item;
+        const itemIndex = entry.itemIndex;
+        entry.itemForRegion = globalClip
           ? {
             ...item,
             clipRect: (() => {
@@ -2557,14 +2620,16 @@ export function createElementFilterPass(options = {}) {
             })(),
           }
           : item;
-        prepared.push({ item, itemIndex, itemForRegion });
       }
 
-      const hasNonSkippedCandidate = prepared.some(({ itemForRegion }) => {
-        const b = parseRect(itemRawBounds(itemForRegion), 'bounds', ELEMENT_FILTER_ERROR_CODES.INVALID_BOUNDS);
-        if (b[2] <= 0 || b[3] <= 0) return false;
-        return true;
-      });
+      let hasNonSkippedCandidate = false;
+      for (let idx = 0; idx < prepared.length; idx += 1) {
+        const b = parseRect(itemRawBounds(prepared[idx].itemForRegion), 'bounds', ELEMENT_FILTER_ERROR_CODES.INVALID_BOUNDS);
+        if (b[2] > 0 && b[3] > 0) {
+          hasNonSkippedCandidate = true;
+          break;
+        }
+      }
       const needsGlViewport = hasNonSkippedCandidate
         && vpInput === undefined
         && !(callOpts.targetViewport !== undefined && callOpts.targetViewport !== null);
@@ -2575,17 +2640,27 @@ export function createElementFilterPass(options = {}) {
         : resolveTargetViewport(gl, vpInput, scales.scale, 'apply');
       result.viewport = vpInfo.viewport ? vpInfo.viewport.slice() : null;
 
-      const geos = prepared.map(({ itemForRegion }) => computeFilterRegion(itemForRegion, {
-        scale: scales.scale,
-        blurScale: scales.blurScale,
-        viewport: vpInfo.viewport,
-        viewportWidth: vpInfo.width,
-        viewportHeight: vpInfo.height,
-        algorithm: callAlgorithm,
-        levels,
-      }));
+      const geos = new Array(prepared.length);
+      for (let idx = 0; idx < prepared.length; idx += 1) {
+        geos[idx] = computeFilterRegion(prepared[idx].itemForRegion, {
+          scale: scales.scale,
+          blurScale: scales.blurScale,
+          viewport: vpInfo.viewport,
+          viewportWidth: vpInfo.width,
+          viewportHeight: vpInfo.height,
+          algorithm: callAlgorithm,
+          levels,
+        });
+      }
 
-      if (geos.every((geo) => geo.skipped)) {
+      let allSkipped = true;
+      for (let idx = 0; idx < geos.length; idx += 1) {
+        if (!geos[idx].skipped) {
+          allSkipped = false;
+          break;
+        }
+      }
+      if (allSkipped) {
         for (let idx = 0; idx < prepared.length; idx += 1) {
           stats.skipped += 1;
           const itemResult = makeSkippedItemResult(prepared[idx].item, prepared[idx].itemIndex, result.items.length, geos[idx]);
@@ -2608,7 +2683,13 @@ export function createElementFilterPass(options = {}) {
           TypeError,
         );
       }
-      const hasOffscreenItems = geos.some((geo) => !geo.skipped && !geo.identityFilter);
+      let hasOffscreenItems = false;
+      for (let idx = 0; idx < geos.length; idx += 1) {
+        if (!geos[idx].skipped && !geos[idx].identityFilter) {
+          hasOffscreenItems = true;
+          break;
+        }
+      }
       const pool = hasOffscreenItems ? (callPool || resolvePoolForCall(useDefaultExecutor)) : callPool || null;
 
       const targetFramebuffer = callOpts.targetFramebuffer !== undefined
@@ -2627,6 +2708,9 @@ export function createElementFilterPass(options = {}) {
       const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
       const textureTarget = enumOf(gl, 'TEXTURE_2D');
       const texture0 = enumOf(gl, 'TEXTURE0');
+      const identityColorScratch = [0, 0, 0, 0];
+      const identityMatrixScratch = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+      const groupQuadMatrixScratch = [1, 0, 0, 0, 1, 0, 0, 0, 1];
 
       for (let order = 0; order < prepared.length; order += 1) {
         const { item, itemIndex } = prepared[order];
@@ -2644,8 +2728,6 @@ export function createElementFilterPass(options = {}) {
           region: geo.region.slice(),
           rect: geo.region.slice(),
           radius: geo.radius.slice(),
-          ...(geo.verticalRadii ? { verticalRadii: geo.verticalRadii.slice() } : {}),
-          ...(geo.mask ? { mask: JSON.parse(JSON.stringify(geo.mask)) } : {}),
           blurPx: geo.blurPx,
           blur: geo.blurPx,
           blurCss: geo.blurCss,
@@ -2667,6 +2749,8 @@ export function createElementFilterPass(options = {}) {
           identity: false,
           identityFilter: false,
         };
+        if (geo.verticalRadii) itemResult.verticalRadii = geo.verticalRadii.slice();
+        if (geo.mask) itemResult.mask = JSON.parse(JSON.stringify(geo.mask));
 
         if (geo.skipped) {
           result.skippedCount += 1;
@@ -2743,13 +2827,23 @@ export function createElementFilterPass(options = {}) {
               const colorRes = safeGetValue(item, 'color');
               if (!colorRes.ok) throw invalidItemFromGet(`item[${itemIndex}]`, "item field 'color'", colorRes, item);
               const colorRaw = colorRes.value && (Array.isArray(colorRes.value) || ArrayBuffer.isView(colorRes.value)) ? colorRes.value : null;
-              const drawColor = colorRaw && colorRaw.length >= 4
-                ? [Number(colorRaw[0]), Number(colorRaw[1]), Number(colorRaw[2]), 1]
-                : [0, 0, 0, 0];
+              if (colorRaw && colorRaw.length >= 4) {
+                identityColorScratch[0] = Number(colorRaw[0]);
+                identityColorScratch[1] = Number(colorRaw[1]);
+                identityColorScratch[2] = Number(colorRaw[2]);
+                identityColorScratch[3] = 1;
+              } else {
+                identityColorScratch[0] = 0;
+                identityColorScratch[1] = 0;
+                identityColorScratch[2] = 0;
+                identityColorScratch[3] = 0;
+              }
+              identityMatrixScratch[6] = content[0];
+              identityMatrixScratch[7] = content[1];
               setU.i1(prog, 'u_useTexture', 0);
               setU.i1(prog, 'u_texture', 0);
-              setU.f4(prog, 'u_uvRect', [0, 0, 1, 1]);
-              setU.f4(prog, 'u_color', drawColor);
+              setU.f4(prog, 'u_uvRect', IDENTITY_UV_RECT);
+              setU.f4(prog, 'u_color', identityColorScratch);
               setU.f1(prog, 'u_opacity', geo.opacity);
               setU.f1(prog, 'u_filterAlpha', 1);
               setU.i1(prog, 'u_filterStepCount', 0);
@@ -2759,7 +2853,7 @@ export function createElementFilterPass(options = {}) {
               setU.f2(prog, 'u_contentOffsetPx', 0, 0);
               setU.f4(prog, 'u_viewport', parentViewport);
               setU.f4(prog, 'u_radius', geo.radius);
-              setU.m3(prog, 'u_matrix', [1, 0, 0, 0, 1, 0, content[0], content[1], 1]);
+              setU.m3(prog, 'u_matrix', identityMatrixScratch);
               callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
               callIf(gl, 'bindTexture', textureTarget, null);
               itemDrawCalls = 1;
@@ -3033,34 +3127,37 @@ export function createElementFilterPass(options = {}) {
           // samples it; blur-chain intermediates stay tracked and are
           // released by the per-item `finally`.
           let priorShadowHandle = null;
-          for (const shadow of geo.shadows) {
+          const shadowWorking = {
+            handle: null,
+            texture: null,
+            uvRect: [0, 0, 0, 0],
+            logicalW: 0,
+            logicalH: 0,
+          };
+          const shadows = geo.shadows;
+          for (let si = 0; si < shadows.length; si += 1) {
+            const shadow = shadows[si];
             if (priorShadowHandle && priorShadowHandle !== working.handle) {
               releaseTracked(priorShadowHandle);
               priorShadowHandle = null;
             }
             const blurPxShadow = shadow.blur * scales.blurScale;
-            let shadowWorking = { ...working, uvRect: working.uvRect.slice() };
             shadowWorking.handle = working.handle;
+            shadowWorking.texture = working.texture;
+            shadowWorking.uvRect[0] = working.uvRect[0];
+            shadowWorking.uvRect[1] = working.uvRect[1];
+            shadowWorking.uvRect[2] = working.uvRect[2];
+            shadowWorking.uvRect[3] = working.uvRect[3];
+            shadowWorking.logicalW = working.logicalW;
+            shadowWorking.logicalH = working.logicalH;
             if (blurPxShadow > 0) {
-              const chained = runBlurChain({
-                gl,
-                programs,
-                setU,
-                acquireTracked,
-                releaseTracked,
-                state,
-                working: shadowWorking,
-                blurPx: blurPxShadow,
-                algorithm: geo.algorithm,
-                levels: geo.levels,
-                windowUvClamp,
+              const chained = runBlurChain(
+                gl, programs, setU, acquireTracked, releaseTracked, state, shadowWorking,
+                blurPxShadow, geo.algorithm, geo.levels, windowUvClamp,
                 // Shadow blur must never early-release the snapshot handle:
                 // the main content composite below still samples it.
-                earlyRelease: false,
-                customBlur: null,
-                baseOpts: {},
-              });
-              shadowWorking = chained.working;
+                false, null, null,
+              );
               itemPassCount += chained.passCount;
             }
             const dxPx = Math.round(shadow.dx * scales.scale);
@@ -3101,41 +3198,34 @@ export function createElementFilterPass(options = {}) {
 
           if (geo.blurPx > 0) {
             stats.blurCalls += 1;
-            const chained = runBlurChain({
-              gl,
-              programs,
-              setU,
-              acquireTracked,
-              releaseTracked,
-              state,
-              working,
-              blurPx: geo.blurPx,
-              algorithm: geo.algorithm,
-              levels: geo.levels,
-              windowUvClamp,
-              earlyRelease,
-              customBlur,
-              baseOpts: {
+            let blurBaseOpts = null;
+            if (customBlur) {
+              blurBaseOpts = {
                 region: region.slice(),
                 radius: geo.radius.slice(),
-                ...(geo.verticalRadii ? { verticalRadii: geo.verticalRadii.slice() } : {}),
-                ...(geo.mask ? { mask: JSON.parse(JSON.stringify(geo.mask)) } : {}),
-                blurPx: geo.blurPx,
-                blurCss: geo.blurCss,
-                opacity: geo.opacity,
-                filterAlpha: geo.filterAlpha,
-                algorithm: geo.algorithm,
-                levels: geo.levels,
-                viewportWidth: vpInfo.width,
-                viewportHeight: vpInfo.height,
-                item,
-                itemIndex,
-                order,
-                nodeId: itemResult.nodeId,
-                earlyRelease,
-                targetFramebuffer: targetFb,
-              },
-            });
+              };
+              if (geo.verticalRadii) blurBaseOpts.verticalRadii = geo.verticalRadii.slice();
+              if (geo.mask) blurBaseOpts.mask = JSON.parse(JSON.stringify(geo.mask));
+              blurBaseOpts.blurPx = geo.blurPx;
+              blurBaseOpts.blurCss = geo.blurCss;
+              blurBaseOpts.opacity = geo.opacity;
+              blurBaseOpts.filterAlpha = geo.filterAlpha;
+              blurBaseOpts.algorithm = geo.algorithm;
+              blurBaseOpts.levels = geo.levels;
+              blurBaseOpts.viewportWidth = vpInfo.width;
+              blurBaseOpts.viewportHeight = vpInfo.height;
+              blurBaseOpts.item = item;
+              blurBaseOpts.itemIndex = itemIndex;
+              blurBaseOpts.order = order;
+              blurBaseOpts.nodeId = itemResult.nodeId;
+              blurBaseOpts.earlyRelease = earlyRelease;
+              blurBaseOpts.targetFramebuffer = targetFb;
+            }
+            const chained = runBlurChain(
+              gl, programs, setU, acquireTracked, releaseTracked, state, working,
+              geo.blurPx, geo.algorithm, geo.levels, windowUvClamp,
+              earlyRelease, customBlur, blurBaseOpts,
+            );
             working = chained.working;
             itemPassCount += chained.passCount;
           }
@@ -3166,19 +3256,13 @@ export function createElementFilterPass(options = {}) {
           setU.i1(groupProgram, 'u_premult', 1);
           setU.i1(groupProgram, 'u_backdropPremult', 1);
 
-          const contentOffsetPx = [
-            contentTarget[0] - region[0],
-            contentTarget[1] - region[1],
-          ];
-          const quadSizePx = [rw, rh];
-          const quadMatrix = [
-            1, 0, 0,
-            0, 1, 0,
-            region[0], region[1], 1,
-          ];
-          setU.m3(groupProgram, 'u_matrix', quadMatrix);
-          setU.f2(groupProgram, 'u_contentOffsetPx', contentOffsetPx[0], contentOffsetPx[1]);
-          setU.f2(groupProgram, 'u_quadSizePx', quadSizePx[0], quadSizePx[1]);
+          const contentOffsetX = contentTarget[0] - region[0];
+          const contentOffsetY = contentTarget[1] - region[1];
+          groupQuadMatrixScratch[6] = region[0];
+          groupQuadMatrixScratch[7] = region[1];
+          setU.m3(groupProgram, 'u_matrix', groupQuadMatrixScratch);
+          setU.f2(groupProgram, 'u_contentOffsetPx', contentOffsetX, contentOffsetY);
+          setU.f2(groupProgram, 'u_quadSizePx', rw, rh);
 
           const gf = geo.groupFilter;
           setU.i1(groupProgram, 'u_filterStepCount', gf ? gf.stepCount : 0);
@@ -3271,10 +3355,12 @@ export function createElementFilterPass(options = {}) {
     if (mergedOpts.clipRect === undefined && mergedOpts.clip === undefined && ctx.clip !== undefined) {
       mergedOpts.clipRect = ctx.clip;
     }
-    for (const key of ['sourceBounds', 'sourceWidth', 'sourceHeight', 'targetOriginX', 'targetOriginY']) {
+    for (let i = 0; i < COMPOSITE_DIRECT_COPY_KEYS.length; i += 1) {
+      const key = COMPOSITE_DIRECT_COPY_KEYS[i];
       if (ctx[key] !== undefined && mergedOpts[key] === undefined) mergedOpts[key] = ctx[key];
     }
-    for (const key of ['earlyRelease', 'levels', 'algorithm']) {
+    for (let i = 0; i < COMPOSITE_PASSTHROUGH_KEYS.length; i += 1) {
+      const key = COMPOSITE_PASSTHROUGH_KEYS[i];
       if (ctx[key] !== undefined && mergedOpts[key] === undefined) mergedOpts[key] = ctx[key];
     }
     if (mergedOpts.filterItems === undefined && ctx.filterItems !== undefined) mergedOpts.filterItems = ctx.filterItems;
@@ -3305,7 +3391,7 @@ export function createElementFilterPass(options = {}) {
       );
     }
     const vpInput = callOpts.viewport !== undefined ? callOpts.viewport : ctx.viewport;
-    const scales = resolveDprAndScales({ ...callOpts, viewport: vpInput }, factoryOptions);
+    const scales = resolveDprAndScales(callOpts, factoryOptions, vpInput, true);
     const vpInfo = resolveTargetViewport(gl, vpInput, scales.scale, 'snapshot');
     if (!vpInfo.viewport || vpInfo.width <= 0 || vpInfo.height <= 0) {
       throw fail(
@@ -3319,7 +3405,13 @@ export function createElementFilterPass(options = {}) {
     // M958: an all-identity filter segment needs no offscreen pre-draw snapshot
     // at all — present() draws each item directly once with original alpha and
     // never acquires an FBO or copies pixels.
-    const needsSnapshot = segmentItems.some((entry) => !isIdentityFilterPlan(entry));
+    let needsSnapshot = false;
+    for (let i = 0; i < segmentItems.length; i += 1) {
+      if (!isIdentityFilterPlan(segmentItems[i])) {
+        needsSnapshot = true;
+        break;
+      }
+    }
     if (!needsSnapshot) {
       const presentIdentitySegment = (presentCtx, presentOpts = {}) => {
         const presentCallOpts = presentOpts && typeof presentOpts === 'object' ? presentOpts : {};
@@ -3433,8 +3525,8 @@ export function createElementFilterPass(options = {}) {
         if (mergedOpts.filterItems === undefined && presentCtx && presentCtx.filterItems !== undefined) mergedOpts.filterItems = presentCtx.filterItems;
         if (mergedOpts.filters === undefined && presentCtx && presentCtx.filters !== undefined) mergedOpts.filters = presentCtx.filters;
         if (mergedOpts.phase === undefined && presentCtx && presentCtx.phase !== undefined) mergedOpts.phase = presentCtx.phase;
-        for (const key of ['levels', 'algorithm', 'targetViewport', 'targetOriginX', 'targetOriginY',
-          'sourceBounds', 'sourceWidth', 'sourceHeight']) {
+        for (let i = 0; i < PRESENT_CALL_COPY_KEYS.length; i += 1) {
+          const key = PRESENT_CALL_COPY_KEYS[i];
           if (mergedOpts[key] === undefined && presentCtx && presentCtx[key] !== undefined) mergedOpts[key] = presentCtx[key];
         }
         if (mergedOpts.clipRect === undefined && mergedOpts.clip === undefined && presentCtx && presentCtx.clipRect !== undefined) {
