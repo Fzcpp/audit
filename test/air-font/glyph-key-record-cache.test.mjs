@@ -1,12 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  createGlyphAtlas,
-  emitGlyphQuads,
-  getGlyphKeyCacheStats,
-  resetGlyphKeyCacheStats,
-} from '../../src/air-font/glyph-atlas.mjs';
+import * as glyphAtlasModule from '../../src/air-font/glyph-atlas.mjs';
+import { createGlyphAtlas, emitGlyphQuads } from '../../src/air-font/glyph-atlas.mjs';
+
+const BASELINE_EXPORT_KEYS = [
+  'ATLAS_ADD_ERROR',
+  'ATLAS_DEFAULTS',
+  'ATLAS_FORMAT_BYTES_PER_PIXEL',
+  'GLYPH_ATLAS_PLAN_BACKEND',
+  'createGlyphAtlas',
+  'default',
+  'detectAtlasPlanKernel',
+  'emitGlyphQuads',
+  'getAtlasPlanKernelProvider',
+  'hasAtlasPlanKernelOption',
+  'normalizeTextStrokeInput',
+  'planGlyphAtlas',
+  'setAtlasPlanKernelProvider',
+];
+
+function cacheStatsOf(atlas) {
+  return atlas._glyphKeyCacheStats();
+}
 
 const FONT_A = Object.freeze({ family: 'DengXian', weight: 400, style: 'normal', sizePx: 16 });
 const FONT_B = Object.freeze({ family: 'DengXian', weight: 400, style: 'normal', sizePx: 20 });
@@ -59,7 +75,7 @@ test('GLYPHKEY repeated (fontKey, codePoint) lookups hit the bounded cache and s
   const first = emitGlyphQuads({ ...options, font: freshFont(FONT_A) });
   assert.equal(first.length, codes.length);
 
-  resetGlyphKeyCacheStats();
+  atlas._resetGlyphKeyCacheStats();
   for (let frame = 0; frame < 20; frame += 1) {
     const again = emitGlyphQuads({ ...options, font: freshFont(FONT_A) });
     assert.deepEqual(again, first, `frame ${frame} quads deepEqual first`);
@@ -67,10 +83,15 @@ test('GLYPHKEY repeated (fontKey, codePoint) lookups hit the bounded cache and s
     assert.equal(Object.getOwnPropertySymbols(again[0]).length, 1);
     assert.equal(Object.getOwnPropertyDescriptor(again[0], Object.getOwnPropertySymbols(again[0])[0]).enumerable, false);
   }
-  const stats = getGlyphKeyCacheStats();
+  const stats = cacheStatsOf(atlas);
   assert.equal(stats.recordCacheMisses, 0, `steady-state frames must not re-resolve: ${JSON.stringify(stats)}`);
   assert.equal(stats.recordCacheHits, codes.length * 20, `every glyph lookup must hit the record cache: ${JSON.stringify(stats)}`);
-  assert.equal(stats.fontPlanInternHits, 20, 'fresh font descriptors share the interned font key plan');
+  assert.equal(stats.planInternHits, 20, 'fresh font descriptors share the interned font key plan');
+  // Per-instance observation hooks stay non-enumerable on the atlas API and
+  // never leak into Object.keys(atlas).
+  assert.equal(Object.keys(atlas).includes('_glyphKeyCacheStats'), false);
+  assert.equal(Object.keys(atlas).includes('_resetGlyphKeyCacheStats'), false);
+  assert.equal(Object.keys(atlas).includes('_pagesRef'), true);
 
   // Mutating returned quad fields / hidden metadata never poisons cached records.
   first[0].color[0] = 99;
@@ -125,11 +146,11 @@ test('GLYPHKEY negative missing lookups are cached and invalidated when glyphs a
   assert.equal(missPlaceholder[0].missing, true);
   assert.equal(missPlaceholder[0].codePoint, 0x4e2d);
 
-  resetGlyphKeyCacheStats();
+  atlas._resetGlyphKeyCacheStats();
   for (let i = 0; i < 10; i += 1) {
     assert.deepEqual(emitGlyphQuads({ lines, atlas, font: freshFont(font) }), []);
   }
-  const negStats = getGlyphKeyCacheStats();
+  const negStats = cacheStatsOf(atlas);
   assert.equal(negStats.recordCacheHits, 30, 'negative hits must come from the cache');
   assert.equal(negStats.recordCacheMisses, 0, 'negative entries must not be recomputed while atlas is unchanged');
 
@@ -229,7 +250,7 @@ test('GLYPHKEY clear() and re-population with identical keys never return stale 
 
 test('GLYPHKEY caches are bounded: bucket count, per-bucket entries and font-plan intern limits hold', () => {
   const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64, padding: 1 });
-  resetGlyphKeyCacheStats();
+  atlas._resetGlyphKeyCacheStats();
 
   // 1) Outer fontKey bucket bound (8 buckets): use 14 distinct font keys.
   const fonts = [];
@@ -246,10 +267,10 @@ test('GLYPHKEY caches are bounded: bucket count, per-bucket entries and font-pla
       assert.equal(q[0].w, 6 + i, `round ${round} font ${i} exact width after bucket eviction`);
     }
   }
-  assert.ok(getGlyphKeyCacheStats().bucketEvictions >= 12, 'oldest fontKey buckets are evicted past 8 buckets');
+  assert.ok(cacheStatsOf(atlas).bucketEvictions >= 12, 'oldest fontKey buckets are evicted past 8 buckets');
 
   // 2) Inner per-bucket entry bound (8192 entries): miss-heavy codePoint sweep.
-  resetGlyphKeyCacheStats();
+  atlas._resetGlyphKeyCacheStats();
   const sweepFont = { family: 'Sweep', weight: 400, style: 'normal', sizePx: 16 };
   const batchLines = (start) => [{
     baselineY: 10,
@@ -259,13 +280,40 @@ test('GLYPHKEY caches are bounded: bucket count, per-bucket entries and font-pla
     const out = emitGlyphQuads({ lines: batchLines(b * 1000), atlas, font: sweepFont });
     assert.deepEqual(out, []);
   }
-  assert.ok(getGlyphKeyCacheStats().entryEvictions >= 1, 'bucket entries are cleared past 8192 entries');
+  assert.ok(cacheStatsOf(atlas).entryEvictions >= 1, 'bucket entries are cleared past 8192 entries');
 
   // 3) Font key plan intern bound (64 plans).
   for (let i = 0; i < 80; i += 1) {
     emitGlyphQuads({ lines: linesOf([65]), atlas, font: { family: `PlanIntern${i}`, sizePx: 16 } });
   }
-  assert.ok(getGlyphKeyCacheStats().fontPlanInternSize <= 64, `plan intern bounded: ${getGlyphKeyCacheStats().fontPlanInternSize}`);
+  assert.ok(cacheStatsOf(atlas).planInternSize <= 64, `plan intern bounded: ${cacheStatsOf(atlas).planInternSize}`);
+
+  // 4) Counters are per-instance: a second atlas starts at zero regardless of the first.
+  const other = createGlyphAtlas({ maxWidth: 64, maxHeight: 64, padding: 1 });
+  assert.deepEqual(cacheStatsOf(other), {
+    planInternHits: 0,
+    planInternMisses: 0,
+    planInternSize: cacheStatsOf(atlas).planInternSize,
+    recordCacheHits: 0,
+    recordCacheMisses: 0,
+    bucketEvictions: 0,
+    entryEvictions: 0,
+  });
+});
+
+test('GLYPHKEY module export surface stays at the baseline 13 keys (no new public exports)', () => {
+  assert.deepEqual(Object.keys(glyphAtlasModule).sort(), BASELINE_EXPORT_KEYS);
+  const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64, padding: 1 });
+  assert.equal(typeof atlas._glyphKeyCacheStats, 'function');
+  assert.equal(typeof atlas._resetGlyphKeyCacheStats, 'function');
+  for (const hook of ['_glyphKeyCacheStats', '_resetGlyphKeyCacheStats']) {
+    const desc = Object.getOwnPropertyDescriptor(atlas, hook);
+    assert.equal(desc.enumerable, false, `${hook} stays non-enumerable`);
+    assert.equal(desc.configurable, true);
+    assert.equal(desc.writable, true);
+  }
+  assert.equal(Object.keys(atlas).includes('_glyphKeyCacheStats'), false);
+  assert.equal(JSON.stringify(atlas).includes('_glyphKeyCacheStats'), false);
 });
 
 test('GLYPHKEY emit with font cache path matches keyResolver and foreign-atlas getGlyph paths byte for byte', () => {

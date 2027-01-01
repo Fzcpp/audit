@@ -547,38 +547,6 @@ const FONT_KEY_PLAN_CACHE = new WeakMap();
 // the oldest plan past FONT_KEY_PLAN_INTERN_LIMIT (bounded memory).
 const FONT_KEY_PLAN_INTERN = new Map();
 const FONT_KEY_PLAN_INTERN_LIMIT = 64;
-let fontKeyPlanInternHits = 0;
-let fontKeyPlanInternMisses = 0;
-let glyphRecordCacheHits = 0;
-let glyphRecordCacheMisses = 0;
-let glyphRecordCacheBucketEvictions = 0;
-let glyphRecordCacheEntryEvictions = 0;
-
-/**
- * GLYPHKEY cache counters (read-only snapshot). Lets tests/diagnostics verify that
- * repeated (fontKey, codePoint) lookups hit the bounded cache instead of re-resolving.
- * All counters are monotonic since construction or last resetGlyphKeyCacheStats().
- */
-export function getGlyphKeyCacheStats() {
-  return {
-    fontPlanInternHits: fontKeyPlanInternHits,
-    fontPlanInternMisses: fontKeyPlanInternMisses,
-    fontPlanInternSize: FONT_KEY_PLAN_INTERN.size,
-    recordCacheHits: glyphRecordCacheHits,
-    recordCacheMisses: glyphRecordCacheMisses,
-    bucketEvictions: glyphRecordCacheBucketEvictions,
-    entryEvictions: glyphRecordCacheEntryEvictions,
-  };
-}
-
-export function resetGlyphKeyCacheStats() {
-  fontKeyPlanInternHits = 0;
-  fontKeyPlanInternMisses = 0;
-  glyphRecordCacheHits = 0;
-  glyphRecordCacheMisses = 0;
-  glyphRecordCacheBucketEvictions = 0;
-  glyphRecordCacheEntryEvictions = 0;
-}
 
 function fontPlanFieldPiece(value) {
   if (value === undefined) return 'u';
@@ -626,7 +594,7 @@ function buildFontKeyPlan(font, rawFamily, rawFontFamily, rawWeight, rawStyle, r
   };
 }
 
-function compileFontKeyPlanCached(font) {
+function compileFontKeyPlanCached(font, stats) {
   if (!font || typeof font !== 'object') return null;
   const rawFamily = safeGet(font, 'family');
   const rawFontFamily = safeGet(font, 'fontFamily');
@@ -653,10 +621,10 @@ function compileFontKeyPlanCached(font) {
   if (internKey !== null) {
     plan = FONT_KEY_PLAN_INTERN.get(internKey);
     if (plan !== undefined) {
-      fontKeyPlanInternHits += 1;
+      if (stats) stats.planInternHits += 1;
     } else {
       plan = buildFontKeyPlan(font, rawFamily, rawFontFamily, rawWeight, rawStyle, rawSizePx, rawFontSizePx, rawKeyPrefix, rawCacheKey);
-      fontKeyPlanInternMisses += 1;
+      if (stats) stats.planInternMisses += 1;
       if (FONT_KEY_PLAN_INTERN.size >= FONT_KEY_PLAN_INTERN_LIMIT) {
         FONT_KEY_PLAN_INTERN.delete(FONT_KEY_PLAN_INTERN.keys().next().value);
       }
@@ -1302,6 +1270,34 @@ export function createGlyphAtlas(options = {}) {
   const GLYPH_RECORD_BUCKET_ENTRY_LIMIT = 8192;
   const fontKeyRecordBuckets = new Map();
   const fontKeyBucketList = [];
+  // Per-instance GLYPHKEY cache counters (never shared across atlas instances).
+  const glyphKeyCacheStats = {
+    planInternHits: 0,
+    planInternMisses: 0,
+    recordCacheHits: 0,
+    recordCacheMisses: 0,
+    bucketEvictions: 0,
+    entryEvictions: 0,
+  };
+  function readGlyphKeyCacheStats() {
+    return {
+      planInternHits: glyphKeyCacheStats.planInternHits,
+      planInternMisses: glyphKeyCacheStats.planInternMisses,
+      planInternSize: FONT_KEY_PLAN_INTERN.size,
+      recordCacheHits: glyphKeyCacheStats.recordCacheHits,
+      recordCacheMisses: glyphKeyCacheStats.recordCacheMisses,
+      bucketEvictions: glyphKeyCacheStats.bucketEvictions,
+      entryEvictions: glyphKeyCacheStats.entryEvictions,
+    };
+  }
+  function resetGlyphKeyCacheStats() {
+    glyphKeyCacheStats.planInternHits = 0;
+    glyphKeyCacheStats.planInternMisses = 0;
+    glyphKeyCacheStats.recordCacheHits = 0;
+    glyphKeyCacheStats.recordCacheMisses = 0;
+    glyphKeyCacheStats.bucketEvictions = 0;
+    glyphKeyCacheStats.entryEvictions = 0;
+  }
   function recordCacheBucketFor(planKey) {
     let table = fontKeyRecordBuckets.get(planKey);
     if (table === undefined) {
@@ -1310,7 +1306,7 @@ export function createGlyphAtlas(options = {}) {
       if (fontKeyRecordBuckets.size > GLYPH_RECORD_FONT_BUCKET_LIMIT) {
         const oldest = fontKeyBucketList.shift();
         fontKeyRecordBuckets.delete(oldest);
-        glyphRecordCacheBucketEvictions += 1;
+        glyphKeyCacheStats.bucketEvictions += 1;
       }
       fontKeyBucketList.push(planKey);
     }
@@ -2158,27 +2154,30 @@ export function createGlyphAtlas(options = {}) {
           const rec = entry.rec;
           if (rec !== null) {
             if (glyphs.get(rec.key) === rec) {
-              glyphRecordCacheHits += 1;
+              glyphKeyCacheStats.recordCacheHits += 1;
               rec.lastUsed = ++clock;
               return rec;
             }
           } else if (entry.version === mutationVersion) {
-            glyphRecordCacheHits += 1;
+            glyphKeyCacheStats.recordCacheHits += 1;
             return null;
           }
           // Stale slot reference or stale negative entry: recompute and overwrite.
         }
-        glyphRecordCacheMisses += 1;
+        glyphKeyCacheStats.recordCacheMisses += 1;
         const rec = resolveCodePointGlyph(fastLookup, rawChar, cp, font, primaryPrefixes, fallbackEntries, fallbackCount, glyphPhase, phaseSuffix);
         if (table.size >= GLYPH_RECORD_BUCKET_ENTRY_LIMIT && !table.has(memoKey)) {
           table.clear();
-          glyphRecordCacheEntryEvictions += 1;
+          glyphKeyCacheStats.entryEvictions += 1;
         }
         table.set(memoKey, { rec, version: mutationVersion });
         return rec;
       },
       chainPlanKey(plan, fallbackPlanList) {
         return chainPlanKey(plan, fallbackPlanList);
+      },
+      cacheStats() {
+        return glyphKeyCacheStats;
       },
       touch(rec) {
         rec.lastUsed = ++clock;
@@ -2188,6 +2187,21 @@ export function createGlyphAtlas(options = {}) {
       },
     },
     enumerable: false,
+  });
+  // Non-enumerable per-instance observation hooks for the GLYPHKEY cache
+  // (counters live inside this atlas closure; never module-global, never
+  // enumerable, never part of the module export surface).
+  Object.defineProperty(atlasApi, '_glyphKeyCacheStats', {
+    value: readGlyphKeyCacheStats,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(atlasApi, '_resetGlyphKeyCacheStats', {
+    value: resetGlyphKeyCacheStats,
+    writable: true,
+    enumerable: false,
+    configurable: true,
   });
   return atlasApi;
 }
@@ -2281,13 +2295,14 @@ export function emitGlyphQuads(options = {}) {
   // Key prefixes and fallback descriptors depend only on the fixed font/fonts
   // of this call, so reuse the cached plan (validated against the raw font
   // descriptor fields) instead of recompiling them per glyph.
-  const primaryPlan = fontIsObject ? compileFontKeyPlanCached(font) : null;
+  const planStats = lookup.cacheStats || null;
+  const primaryPlan = fontIsObject ? compileFontKeyPlanCached(font, planStats) : null;
   const primaryPrefixes = primaryPlan !== null ? primaryPlan.prefixes : null;
   const fallbackEntries = [];
   for (let fi = 0; fi < fallbackCount; fi += 1) {
     const fbFont = normalizeFallbackFont(fallbackList[fi]);
     if (!fbFont || fbFont === font) continue;
-    const plan = compileFontKeyPlanCached(fbFont);
+    const plan = compileFontKeyPlanCached(fbFont, planStats);
     if (!plan) continue;
     fallbackEntries.push({ font: fbFont, plan });
   }
@@ -2563,6 +2578,7 @@ function makeAtlasLookup(atlas, fastApi) {
         version: typeof fastApi.version === 'function' ? fastApi.version.bind(fastApi) : () => 0,
         resolveCodePoint: typeof fastApi.resolveCodePoint === 'function' ? fastApi.resolveCodePoint : null,
         chainPlanKey: typeof fastApi.chainPlanKey === 'function' ? fastApi.chainPlanKey.bind(fastApi) : null,
+        cacheStats: typeof fastApi.cacheStats === 'function' ? fastApi.cacheStats() : null,
       };
       FAST_LOOKUP_CACHE.set(fastApi, lookup);
     }
@@ -2574,6 +2590,7 @@ function makeAtlasLookup(atlas, fastApi) {
     fast: false,
     atlas,
     chainPlanKey: null,
+    cacheStats: null,
     getRecord(key) {
       try {
         return getGlyphFn.call(atlas, key);
