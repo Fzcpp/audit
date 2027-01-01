@@ -430,6 +430,30 @@ function resolverStyleRecordV2(resolver, node, pseudoElement) {
 // string->id interner instead. Read the origin row's textExtras
 // `fontFamilyId` so plain pseudo styles inherit the kernel font family
 // without the JS resolver's `entry.effective` side entry.
+// Allocation-free interner fallback: a module-level `Map.prototype.forEach` visitor avoids the
+// iterator and per-entry `[value, id]` tuple arrays a `for...of` loop allocates on every call.
+// The forward Map is mutated in place (kernel pool seeding appends entries), so the scan reads
+// live contents with the original first-match rule: first non-empty string whose strict id
+// matches the requested familyId.
+let internerFamilyScanId = 0;
+let internerFamilyScanResult;
+function internerFamilyScanVisitor(id, value) {
+  if (internerFamilyScanResult === undefined && id === internerFamilyScanId
+    && typeof value === 'string' && value !== '') {
+    internerFamilyScanResult = value;
+  }
+}
+
+function internerFontFamilyById(families, familyId) {
+  if (families.size === 0) return undefined;
+  internerFamilyScanId = familyId;
+  internerFamilyScanResult = undefined;
+  families.forEach(internerFamilyScanVisitor);
+  const result = internerFamilyScanResult;
+  internerFamilyScanResult = undefined;
+  return result;
+}
+
 function recordV2FontFamily(words, resolver) {
   if (!words || typeof resolver.getStyleRecordV2SideTables !== 'function') return undefined;
   const extrasId = words[SIDE_TABLE_REF_WORD.textExtras] >>> 0;
@@ -459,9 +483,7 @@ function recordV2FontFamily(words, resolver) {
   }
   const families = interner && interner.fontFamilies;
   if (families instanceof Map) {
-    for (const [value, id] of families) {
-      if (id === familyId && typeof value === 'string' && value !== '') return value;
-    }
+    return internerFontFamilyById(families, familyId);
   }
   return undefined;
 }
