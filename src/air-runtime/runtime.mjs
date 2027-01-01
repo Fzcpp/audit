@@ -876,7 +876,7 @@ function svgResolverVersionOf(resourceMap) {
       }
     }
     if (typeof raw === 'number' && Number.isFinite(raw)) return `n:${raw}`;
-    if (typeof raw === 'string' && raw.length > 0 && raw.length <= 256) return `s:${raw}`;
+    if (typeof raw === 'string' && raw.length > 0) return `s:${raw}`;
   } catch (_svgVersionError) {
     return null;
   }
@@ -4581,7 +4581,7 @@ export function createAirRuntime(deps) {
       return null;
     }
     if (typeof value === 'number' && Number.isFinite(value)) return `n:${value}`;
-    if (typeof value === 'string' && value.length > 0 && value.length <= 256) return `s:${value}`;
+    if (typeof value === 'string' && value.length > 0) return `s:${value}`;
     return null;
   }
 
