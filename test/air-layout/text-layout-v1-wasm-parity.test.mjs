@@ -1,28 +1,23 @@
-// M389 TEXT-1: optional wasm-level parity test for the `text-layout-v1` slice.
+// M389 TEXT-1: wasm-level parity test for the `text-layout-v1` slice.
 //
-// Runs against a feature-built layout kernel wasm (env AUDIT_LAYOUT_TEXT_V1_WASM
-// or out/text-layout-v1/audit_layout_kernel.wasm, built with
-// `cargo build --release --offline --locked --target wasm32-unknown-unknown
-// --features text-layout-v1`); M131 retired the standalone layout dist, so when
-// no feature-built artifact is present the parity matrix runs against the
-// committed unified core (`crates/audit-core/dist/audit_core.wasm`), which
-// links the 5 additive `air_layout_text_*` exports.
+// Runs against the committed unified core
+// (`crates/audit-core/dist/audit_core.wasm`), which links the 5 additive
+// `air_layout_text_*` exports. The standalone `out/text-layout-v1` feature
+// build and its `AUDIT_LAYOUT_TEXT_V1_WASM` override are retired: every test
+// below runs unconditionally against the unified core.
 // Every corpus case (grapheme clusters, break opportunities, kinsoku intervals,
 // letter-spacing / word-spacing / tabular-nums advances + metrics) is compared
 // against the same committed JS-oracle JSON the Rust tests embed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   AUDIT_DIR,
   readCommittedCorpus,
   readCommittedFontBytes,
 } from './text-layout-v1-corpus.mjs';
 
-const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
-const OUT_WASM = path.join(AUDIT_DIR, 'out', 'text-layout-v1', 'audit_layout_kernel.wasm');
 const UNIFIED_CORE_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 const TEXT_LAYOUT_EXPORTS = Object.freeze([
@@ -157,48 +152,31 @@ function approxEqual(actual, expected, eps, label) {
 }
 
 async function loadFeatureApi() {
-  const requested = process.env.AUDIT_LAYOUT_TEXT_V1_WASM || OUT_WASM;
-  const unifiedCore = !existsSync(requested);
-  const wasmPath = unifiedCore ? UNIFIED_CORE_WASM : requested;
-  if (!existsSync(wasmPath)) return null;
-  const bytes = readFileSync(wasmPath);
+  const bytes = readFileSync(UNIFIED_CORE_WASM);
   const module = new WebAssembly.Module(bytes);
-  assert.equal(WebAssembly.Module.imports(module).length, 0, 'text-layout-v1 wasm must have 0 imports');
+  assert.equal(WebAssembly.Module.imports(module).length, 0, 'unified core must have 0 imports');
   const instance = await WebAssembly.instantiate(module, {});
-  return { api: instance.exports, wasmPath, unifiedCore };
+  return { api: instance.exports };
 }
 
-test('M389 text-layout-v1 wasm surface exposes the 5 additive exports', async (t) => {
-  const loaded = await loadFeatureApi();
-  if (!loaded) {
-    t.skip('text-layout-v1 wasm artifact not built; run cargo build --release --target wasm32-unknown-unknown --features text-layout-v1');
-    return;
-  }
-  const { api, unifiedCore } = loaded;
+test('M389 text-layout-v1 wasm surface exposes the 5 additive exports', async () => {
+  const { api } = await loadFeatureApi();
   const names = Object.keys(api);
   const airLayout = names.filter((name) => name.startsWith('air_layout_'));
-  if (unifiedCore) {
-    // The unified core links text-layout-v1 alongside the rest of the layout
-    // and kernel namespaces (54 air_layout_* / 298 exports, 0 linker globals).
-    assert.ok(airLayout.length >= 54, 'unified core links 54 air_layout_* exports');
-    assert.ok(names.length >= 298, 'unified core exports at least 298 names');
-  } else {
-    assert.equal(airLayout.length, 45, '45 air_layout_* = 40 abi-v2 + 5 text-layout-v1');
-    assert.equal(names.length, 48, '45 functions + memory + __data_end + __heap_base');
-  }
+  // Unified core: 322 exports (321 functions + 1 memory), 0 imports, 54
+  // air_layout_* exports (text-layout-v1 linked alongside the rest).
+  assert.equal(names.length, 322, 'unified core export count');
+  assert.equal(names.filter((name) => typeof api[name] === 'function').length, 321, '321 callable exports');
+  assert.equal(names.filter((name) => name === 'memory').length, 1, 'single memory export');
+  assert.equal(airLayout.length, 54, 'unified core links 54 air_layout_* exports');
   for (const name of TEXT_LAYOUT_EXPORTS) {
     assert.equal(typeof api[name], 'function', `${name} exported`);
   }
   assert.equal(api.air_layout_text_abi_version(), 1);
 });
 
-test('M389 text-layout-v1 wasm parity vs JS oracle corpus', async (t) => {
-  const loaded = await loadFeatureApi();
-  if (!loaded) {
-    t.skip('text-layout-v1 wasm artifact not built; run cargo build --release --target wasm32-unknown-unknown --features text-layout-v1');
-    return;
-  }
-  const { api } = loaded;
+test('M389 text-layout-v1 wasm parity vs JS oracle corpus', async () => {
+  const { api } = await loadFeatureApi();
   const corpus = readCommittedCorpus();
   const fontBytes = readCommittedFontBytes();
   const arena = new Arena(api);
