@@ -36,10 +36,10 @@ function nodeIdOf(node) {
 export function collectRootNodeIds(doc) {
   const ids = new Set();
   if (!doc || typeof doc !== 'object') return ids;
-  for (const node of [doc.documentElement, doc.body]) {
-    const id = nodeIdOf(node);
-    if (id >= 0) ids.add(id);
-  }
+  const documentElementId = nodeIdOf(doc.documentElement);
+  if (documentElementId >= 0) ids.add(documentElementId);
+  const bodyId = nodeIdOf(doc.body);
+  if (bodyId >= 0) ids.add(bodyId);
   return ids;
 }
 
@@ -74,23 +74,28 @@ function buildWalkEntry(root) {
       ranks.set(id, rank);
       rank += 1;
     }
-    const kids = Array.isArray(node.childNodes) ? node.childNodes : null;
+    const rawKids = node.childNodes;
+    const kids = Array.isArray(rawKids) ? rawKids : null;
     kidsRefs.push(kids);
     if (!kids) {
       kidsLens.push(0);
       kidsSnapshots.push(null);
       continue;
     }
-    kidsLens.push(kids.length);
-    kidsSnapshots.push(kids.length > 0 ? kids.slice() : null);
-    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    const kidCount = kids.length;
+    kidsLens.push(kidCount);
+    kidsSnapshots.push(kidCount > 0 ? kids.slice() : null);
+    for (let i = kidCount - 1; i >= 0; i -= 1) stack.push(kids[i]);
   }
   walkOrderStats.builds += 1;
   return { order, kidsRefs, kidsLens, kidsSnapshots, ranks };
 }
 
 function walkEntryMatches(entry) {
-  const { order, kidsRefs, kidsLens, kidsSnapshots } = entry;
+  const order = entry.order;
+  const kidsRefs = entry.kidsRefs;
+  const kidsLens = entry.kidsLens;
+  const kidsSnapshots = entry.kidsSnapshots;
   const length = order.length;
   for (let i = 0; i < length; i += 1) {
     const node = order[i];
@@ -102,8 +107,8 @@ function walkEntryMatches(entry) {
       if (kids !== expected) return false;
     } else {
       const raw = node.childNodes;
-      kids = Array.isArray(raw) ? raw : null;
-      if (kids !== null) return false;
+      if (Array.isArray(raw)) return false;
+      kids = null;
     }
     const snapshot = kidsSnapshots[i];
     if (kids === null) {
@@ -162,12 +167,15 @@ export function resetScenePassWalkStats() {
 }
 
 function collectAncestorIds(node) {
-  const ids = new Set();
+  let ids = null;
   let cur = node && typeof node === 'object' ? node.parentNode : null;
   let guard = 0;
   while (cur && typeof cur === 'object' && guard < 1024) {
     const id = nodeIdOf(cur);
-    if (id >= 0) ids.add(id);
+    if (id >= 0) {
+      if (ids === null) ids = new Set();
+      ids.add(id);
+    }
     cur = cur.parentNode;
     guard += 1;
   }
@@ -201,7 +209,8 @@ export function buildScenePassGraph(input = {}) {
       ranks = walkEntry ? walkEntry.ranks : null;
     }
     if (!ranks) ranks = EMPTY_RANKS;
-    const canvasRank = nodeIdOf(mainCanvas) >= 0 ? ranks.get(nodeIdOf(mainCanvas)) : undefined;
+    const canvasId = nodeIdOf(mainCanvas);
+    const canvasRank = canvasId >= 0 ? ranks.get(canvasId) : undefined;
     const ancestorIds = collectAncestorIds(mainCanvas);
     let count = 0;
     while (count < total) {
@@ -215,7 +224,7 @@ export function buildScenePassGraph(input = {}) {
         count += 1;
         continue;
       }
-      if (ancestorIds.has(nodeId)) {
+      if (ancestorIds !== null && ancestorIds.has(nodeId)) {
         count += 1;
         continue;
       }
@@ -277,11 +286,17 @@ function remapIndex(index, start, count) {
   return Number.isInteger(index) && index >= start && index < start + count ? index - start : -1;
 }
 
+function compareAscending(a, b) {
+  return a - b;
+}
+
 function sliceMirrorEntries(entries, start, end) {
   if (!Array.isArray(entries)) return entries;
   const count = end - start;
   const out = [];
-  for (const entry of entries) {
+  const entryCount = entries.length;
+  for (let i = 0; i < entryCount; i += 1) {
+    const entry = entries[i];
     if (!entry || typeof entry !== 'object' || !Number.isInteger(entry.itemIndex)) continue;
     const mapped = remapIndex(entry.itemIndex, start, count);
     if (mapped < 0) continue;
@@ -294,7 +309,9 @@ function sliceTextRunMirror(runs, start, end) {
   if (!Array.isArray(runs)) return runs;
   const count = end - start;
   const out = [];
-  for (const run of runs) {
+  const runCount = runs.length;
+  for (let i = 0; i < runCount; i += 1) {
+    const run = runs[i];
     if (!run || typeof run !== 'object' || !Number.isInteger(run.instanceIndex)) continue;
     const mapped = remapIndex(run.instanceIndex, start, count);
     if (mapped < 0) continue;
@@ -307,11 +324,16 @@ function sliceBackgroundLayersMirror(entries, start, end) {
   if (!Array.isArray(entries)) return entries;
   const count = end - start;
   const out = [];
-  for (const entry of entries) {
+  const entryCount = entries.length;
+  for (let i = 0; i < entryCount; i += 1) {
+    const entry = entries[i];
     if (!entry || typeof entry !== 'object') continue;
     const layers = [];
     if (Array.isArray(entry.layers)) {
-      for (const layer of entry.layers) {
+      const sourceLayers = entry.layers;
+      const layerCount = sourceLayers.length;
+      for (let j = 0; j < layerCount; j += 1) {
+        const layer = sourceLayers[j];
         if (!layer || typeof layer !== 'object' || !Number.isInteger(layer.itemIndex)) continue;
         const mapped = remapIndex(layer.itemIndex, start, count);
         if (mapped >= 0) layers.push({ ...layer, itemIndex: mapped });
@@ -386,12 +408,22 @@ export function sliceDrawPlanView(planArg, packedArg, start, end) {
   if ('textRuns' in planArg) plan.textRuns = sliceTextRunMirror(planArg.textRuns, start, end);
   if ('backgroundLayers' in planArg) plan.backgroundLayers = sliceBackgroundLayersMirror(planArg.backgroundLayers, start, end);
   if (Array.isArray(planArg.texturePages)) {
-    const pages = new Set();
+    const pages = [];
+    const sourceItems = planArg.items;
     for (let i = start; i < end; i += 1) {
-      const it = planArg.items[i];
-      if (it && Number.isFinite(it.texOrAtlasPage)) pages.add(Math.max(0, Math.trunc(it.texOrAtlasPage)));
+      const it = sourceItems[i];
+      if (it && Number.isFinite(it.texOrAtlasPage)) pages.push(Math.max(0, Math.trunc(it.texOrAtlasPage)));
     }
-    plan.texturePages = [...pages].sort((a, b) => a - b);
+    pages.sort(compareAscending);
+    let unique = 0;
+    for (let i = 0; i < pages.length; i += 1) {
+      if (i === 0 || pages[i] !== pages[unique - 1]) {
+        pages[unique] = pages[i];
+        unique += 1;
+      }
+    }
+    pages.length = unique;
+    plan.texturePages = pages;
   }
   return { plan, packed };
 }
