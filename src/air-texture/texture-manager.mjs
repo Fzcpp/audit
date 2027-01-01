@@ -469,24 +469,49 @@ function transformUploadPixels(pixels, width, height, formatName, flipY, premult
   return out;
 }
 
-// M1277 cache key: caller key + canonical effective-option suffix. Two
-// textures share a record only when every upload-affecting option
-// resolves identically; any difference lands in a distinct entry under
-// the same caller key. (The legacy single-axis `filter`/`wrap` spellings
-// additionally keep the module's strict same-key mismatch contract —
-// see the anchor checks in createTexture.)
-function textureVariantKey(baseKey, variant) {
-  if (baseKey === undefined || baseKey === null) return null;
+// M1277 cache identity: caller key + canonical effective-option tuple. Two
+// textures share a record only when every upload-affecting option resolves
+// identically; any difference lands in a distinct entry under the same
+// caller key. The option tuple folds into a small integer code (no
+// per-lookup composite string) indexed in a nested Map under the caller
+// key, so lookups allocate nothing. (The legacy single-axis `filter`/`wrap`
+// spellings additionally keep the module's strict same-key mismatch
+// contract — see the anchor checks in createTexture.)
+const VARIANT_COLORSPACE_CODES = new Map([['linear', 0], ['srgb', 1]]);
+const VARIANT_WRAP_CODES = new Map([['clamp', 0], ['repeat', 1], ['mirrored-repeat', 2]]);
+const VARIANT_FILTER_CODES = new Map(MIN_FILTER_NAMES.map((name, index) => [name, index]));
+
+function textureVariantCode(colorSpace, flipY, premultiplyAlpha, wrapS, wrapT, minFilter, magFilter, mipmaps) {
+  const cs = VARIANT_COLORSPACE_CODES.get(colorSpace);
+  const ws = VARIANT_WRAP_CODES.get(wrapS);
+  const wt = VARIANT_WRAP_CODES.get(wrapT);
+  const mn = VARIANT_FILTER_CODES.get(minFilter);
+  const mg = VARIANT_FILTER_CODES.get(magFilter);
+  if (cs === undefined || ws === undefined || wt === undefined || mn === undefined || mg === undefined) return -1;
+  let code = cs;
+  code = code * 2 + (flipY ? 1 : 0);
+  code = code * 2 + (premultiplyAlpha ? 1 : 0);
+  code = code * 3 + ws;
+  code = code * 3 + wt;
+  code = code * 6 + mn;
+  code = code * 6 + mg;
+  code = code * 2 + (mipmaps ? 1 : 0);
+  return code;
+}
+
+// Human-readable variant spelling, built only for the cold key-collision
+// error details (never on the lookup hot path).
+function textureVariantLabel(baseKey, colorSpace, flipY, premultiplyAlpha, wrapS, wrapT, minFilter, magFilter, mipmaps) {
   return [
     String(baseKey),
-    variant.colorSpace,
-    variant.flipY ? '1' : '0',
-    variant.premultiplyAlpha ? '1' : '0',
-    variant.wrapS,
-    variant.wrapT,
-    variant.minFilter,
-    variant.magFilter,
-    variant.mipmaps ? '1' : '0',
+    colorSpace,
+    flipY ? '1' : '0',
+    premultiplyAlpha ? '1' : '0',
+    wrapS,
+    wrapT,
+    minFilter,
+    magFilter,
+    mipmaps ? '1' : '0',
   ].join('');
 }
 
@@ -666,6 +691,8 @@ export function createTextureManager(options = {}) {
   const pinnedTexIds = new Set();
 
   const byId = new Map();
+  // M1277: String(callerKey) -> Map<variantCode, texId>. Nested maps keep
+  // variant lookups allocation-free (no composite string concat/join).
   const byKey = new Map();
   const byHandle = new Map();
   let nextTexId = 1;
@@ -1907,24 +1934,54 @@ export function createTextureManager(options = {}) {
     ensureDrawHooks();
   }
 
+  function variantBucketString(key) {
+    return typeof key === 'string' ? key : String(key);
+  }
+
+  function variantIndexGet(key, code) {
+    if (key === undefined || key === null || code < 0) return undefined;
+    const bucket = byKey.get(variantBucketString(key));
+    return bucket === undefined ? undefined : bucket.get(code);
+  }
+
+  function variantIndexSet(key, code, texId) {
+    if (key === undefined || key === null || code < 0) return;
+    const stringKey = variantBucketString(key);
+    let bucket = byKey.get(stringKey);
+    if (bucket === undefined) {
+      bucket = new Map();
+      byKey.set(stringKey, bucket);
+    }
+    bucket.set(code, texId);
+  }
+
+  function variantIndexDelete(key, code, texId) {
+    if (key === undefined || key === null || code < 0) return;
+    const stringKey = variantBucketString(key);
+    const bucket = byKey.get(stringKey);
+    if (bucket === undefined) return;
+    if (bucket.get(code) === texId) bucket.delete(code);
+    if (bucket.size === 0) byKey.delete(stringKey);
+  }
+
   function resolveRecord(texIdOrKey) {
     if (texIdOrKey === null || texIdOrKey === undefined) return null;
     if (typeof texIdOrKey === 'number') {
       return byId.get(texIdOrKey) || null;
     }
-    if (byKey.has(texIdOrKey)) {
-      return byId.get(byKey.get(texIdOrKey)) || null;
-    }
-    // M1277: byKey now indexes canonical variant keys, so a bare caller
-    // key must resolve through the records' stored caller key (first
-    // live record wins, oldest texId first for determinism). Exact
-    // variant-key lookups above still take precedence.
-    if (typeof texIdOrKey === 'string' || typeof texIdOrKey === 'number') {
-      let best = null;
-      for (const rec of byId.values()) {
-        if (rec.key === texIdOrKey && (best === null || rec.texId < best.texId)) best = rec;
+    // M1277: the nested index is keyed by String(caller key), so a bare
+    // caller key only visits its own variant bucket (first live record
+    // wins, oldest texId first for determinism) instead of every texture.
+    if (typeof texIdOrKey === 'string') {
+      const bucket = byKey.get(texIdOrKey);
+      if (bucket !== undefined) {
+        let best = null;
+        for (const id of bucket.values()) {
+          const rec = byId.get(id);
+          if (rec !== undefined && rec.key === texIdOrKey && (best === null || rec.texId < best.texId)) best = rec;
+        }
+        if (best !== null) return best;
       }
-      if (best !== null) return best;
     }
     if (isObjectLike(texIdOrKey)) {
       // Single guarded read (M861): a throwing texId getter resolves as
@@ -2000,12 +2057,9 @@ export function createTextureManager(options = {}) {
     // mirrors the create-failure rollback below).
     byId.delete(rec.texId);
     byHandle.delete(rec.handle);
-    // M1277: byKey is keyed by the canonical variant key; fall back to the
-    // caller key for any legacy-shaped record.
-    const indexKey = rec.variantKey !== undefined && rec.variantKey !== null ? rec.variantKey : rec.key;
-    if (indexKey !== undefined && indexKey !== null && byKey.get(indexKey) === rec.texId) {
-      byKey.delete(indexKey);
-    }
+    // M1277: the nested key index is keyed by caller key + variant code;
+    // drop only this record's own entry.
+    variantIndexDelete(rec.key, rec.variantCode, rec.texId);
     texturesReleasedTotal += 1;
     totalTextureBytes -= rec.byteLength;
     for (const [unit, boundHandle] of Array.from(boundHandleByUnit.entries())) {
@@ -2115,17 +2169,9 @@ export function createTextureManager(options = {}) {
       }
       const mipmaps = MIPMAP_MIN_FILTERS.has(resolvedMinFilter);
       const wrapName = wrapSName === wrapTName ? wrapSName : `${wrapSName}/${wrapTName}`;
-      const variant = {
-        colorSpace: colorSpaceName,
-        flipY,
-        premultiplyAlpha,
-        wrapS: wrapSName,
-        wrapT: wrapTName,
-        minFilter: resolvedMinFilter,
-        magFilter: resolvedMagFilter,
-        mipmaps,
-      };
-      const variantKey = textureVariantKey(key, variant);
+      const variantCode = key !== undefined
+        ? textureVariantCode(colorSpaceName, flipY, premultiplyAlpha, wrapSName, wrapTName, resolvedMinFilter, resolvedMagFilter, mipmaps)
+        : -1;
 
       // M1277 legacy anchor contract: a keyed re-create that spells the
       // legacy single-axis fields (`filter`/`sampling` hints, `wrap`)
@@ -2146,8 +2192,12 @@ export function createTextureManager(options = {}) {
         if (spellsLegacy) {
           // Anchor = oldest live record under this caller key.
           let anchor = null;
-          for (const rec of byId.values()) {
-            if (rec.key === key && rec.refCount > 0 && (anchor === null || rec.texId < anchor.texId)) anchor = rec;
+          const anchorBucket = byKey.get(variantBucketString(key));
+          if (anchorBucket !== undefined) {
+            for (const id of anchorBucket.values()) {
+              const rec = byId.get(id);
+              if (rec !== undefined && rec.key === key && rec.refCount > 0 && (anchor === null || rec.texId < anchor.texId)) anchor = rec;
+            }
           }
           if (anchor) {
             if (anchor.width !== width) throw keyMismatchError(key, 'width', width, anchor.width);
@@ -2187,39 +2237,41 @@ export function createTextureManager(options = {}) {
         }
       }
 
-      if (key !== undefined && variantKey !== null && byKey.has(variantKey)) {
-        const existing = byId.get(byKey.get(variantKey));
-        if (existing && existing.refCount <= 0) {
-          // M1037: a zero-ref record parked via releaseToZero() belongs to a
-          // previous owner. Never hand it back with stale pixels or pending
-          // uploads — retire it and create a fresh texture for this caller.
-          destroyRecord(existing);
-          byKey.delete(variantKey);
-        } else if (existing) {
-          if (existing.width !== width) {
-            throw keyMismatchError(key, 'width', width, existing.width);
+      if (key !== undefined && variantCode >= 0) {
+        const existingId = variantIndexGet(key, variantCode);
+        if (existingId !== undefined) {
+          const existing = byId.get(existingId);
+          if (existing !== undefined && existing.refCount <= 0) {
+            // M1037: a zero-ref record parked via releaseToZero() belongs to a
+            // previous owner. Never hand it back with stale pixels or pending
+            // uploads — retire it and create a fresh texture for this caller.
+            destroyRecord(existing);
+          } else if (existing !== undefined) {
+            if (existing.width !== width) {
+              throw keyMismatchError(key, 'width', width, existing.width);
+            }
+            if (existing.height !== height) {
+              throw keyMismatchError(key, 'height', height, existing.height);
+            }
+            if (existing.format !== formatName) {
+              throw keyMismatchError(key, 'format', formatName, existing.format);
+            }
+            if (existing.filter !== resolvedMagFilter) {
+              throw keyMismatchError(key, 'filter', resolvedMagFilter, existing.filter);
+            }
+            // M934: a keyed re-create whose sampling hint resolves to a
+            // different effective filter than the stored one is a mismatch
+            // too (existing.filter already reflects any hint applied at
+            // creation); the same key with the same effective filter is an
+            // idempotent refcount hit below.
+            if (existing.sampling !== resolvedMagFilter) {
+              throw keyMismatchError(key, 'sampling', resolvedMagFilter, existing.sampling);
+            }
+            existing.refCount += 1;
+            return existing.texId;
           }
-          if (existing.height !== height) {
-            throw keyMismatchError(key, 'height', height, existing.height);
-          }
-          if (existing.format !== formatName) {
-            throw keyMismatchError(key, 'format', formatName, existing.format);
-          }
-          if (existing.filter !== resolvedMagFilter) {
-            throw keyMismatchError(key, 'filter', resolvedMagFilter, existing.filter);
-          }
-          // M934: a keyed re-create whose sampling hint resolves to a
-          // different effective filter than the stored one is a mismatch
-          // too (existing.filter already reflects any hint applied at
-          // creation); the same key with the same effective filter is an
-          // idempotent refcount hit below.
-          if (existing.sampling !== resolvedMagFilter) {
-            throw keyMismatchError(key, 'sampling', resolvedMagFilter, existing.sampling);
-          }
-          existing.refCount += 1;
-          return existing.texId;
+          variantIndexDelete(key, variantCode, existingId);
         }
-        byKey.delete(variantKey);
       }
 
       const byteLength = width * height * enums.bytesPerPixel;
@@ -2381,9 +2433,9 @@ export function createTextureManager(options = {}) {
         texId,
         handle,
         key,
-        variantKey,
+        variantCode,
         // M1277: canonical effective upload/sampling options. These are
-        // part of cache identity (see textureVariantKey) so variants of
+        // part of cache identity (see textureVariantCode) so variants of
         // one image can never alias onto each other's GL handle.
         colorSpace: colorSpaceName,
         flipY,
@@ -2434,7 +2486,7 @@ export function createTextureManager(options = {}) {
           atlasGpuShadows.set(texId, new Uint8Array(byteLength));
         }
       }
-      if (variantKey !== null) byKey.set(variantKey, texId);
+      if (variantCode >= 0) variantIndexSet(key, variantCode, texId);
       if (isCachedBound(0, handle)) {
         boundTexIdByUnit.set(0, texId);
         primaryBoundTexId = texId;
@@ -2576,31 +2628,28 @@ export function createTextureManager(options = {}) {
         if (MIPMAP_MIN_FILTERS.has(minName) && rec.mipmaps !== true) {
           throw new RangeError('applyTextureParams: mipmap minFilter requires a texture created with mipmaps:true');
         }
-        const nextVariant = {
-          colorSpace: rec.colorSpace,
-          flipY: rec.flipY,
-          premultiplyAlpha: rec.premultiplyAlpha,
-          wrapS: wrapSName,
-          wrapT: wrapTName,
-          minFilter: minName,
-          magFilter: magName,
-          mipmaps: rec.mipmaps === true,
-        };
-        const nextVariantKey = textureVariantKey(rec.key, nextVariant);
-        if (rec.key !== undefined && nextVariantKey !== null && nextVariantKey !== rec.variantKey) {
-          const owner = byKey.get(nextVariantKey);
+        const nextMipmaps = rec.mipmaps === true;
+        const nextVariantCode = rec.key !== undefined
+          ? textureVariantCode(rec.colorSpace, rec.flipY, rec.premultiplyAlpha, wrapSName, wrapTName, minName, magName, nextMipmaps)
+          : -1;
+        if (rec.key !== undefined && nextVariantCode >= 0 && nextVariantCode !== rec.variantCode) {
+          const owner = variantIndexGet(rec.key, nextVariantCode);
           if (owner !== undefined && owner !== rec.texId) {
             throw structuredError(
               Error,
               'ERR_AIR_TEXTURE_KEY_MISMATCH',
               `applyTextureParams: params for key "${describeValue(rec.key)}" would collide with texture ${owner}`,
-              { key: rec.key, field: 'params', requested: nextVariantKey, existing: owner },
+              {
+                key: rec.key,
+                field: 'params',
+                requested: textureVariantLabel(rec.key, rec.colorSpace, rec.flipY, rec.premultiplyAlpha, wrapSName, wrapTName, minName, magName, nextMipmaps),
+                existing: owner,
+              },
             );
           }
-          const oldKey = rec.variantKey;
-          if (oldKey !== undefined && oldKey !== null && byKey.get(oldKey) === rec.texId) byKey.delete(oldKey);
-          rec.variantKey = nextVariantKey;
-          byKey.set(nextVariantKey, rec.texId);
+          variantIndexDelete(rec.key, rec.variantCode, rec.texId);
+          rec.variantCode = nextVariantCode;
+          variantIndexSet(rec.key, nextVariantCode, rec.texId);
         }
         rec.minFilter = minName;
         rec.magFilter = magName;
