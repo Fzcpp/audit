@@ -377,7 +377,7 @@ test('M1425 nested flippy-like chain at 800: start-inner width == cbWidth and 4t
   }
 });
 
-test('M1425 nested flippy-like chain at 1000: 880px item centered in the 960px content box', { todo: 'kernel gridTracks side row requires >= 1 template track; a track-less display:grid container loses justify-items/align-items through getGridStyle, so the 880px item is not centered (CSS Grid §10.1 expects x=60)' }, () => {
+test('M1425 nested flippy-like chain at 1000: 880px item centered in the 960px content box', () => {
   {
     const { res, screen, startInner, cardsGrid, cards } = layoutFlippyChain(VP1000);
     const sb = boxOf(res, screen);

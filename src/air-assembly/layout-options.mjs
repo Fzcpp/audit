@@ -350,6 +350,9 @@ const V2_ROW_TEXT_ALIGN_BY_CODE = new Map(
 const V2_ROW_WHITE_SPACE_BY_CODE = new Map(
   Object.entries(STYLE_V2_ENUM.whiteSpace).map(([keyword, code]) => [code, keyword]),
 );
+const V2_ROW_ALIGNMENT_BY_CODE = new Map(
+  Object.entries(STYLE_V2_ENUM.alignment).map(([keyword, code]) => [code, keyword]),
+);
 const TEXT_ALIGN_KEYWORDS = new Set(['left', 'center', 'right', 'justify', 'start', 'end']);
 
 // M184: StyleRecord v2 textExtras row (word 117) decoding tables. The row
@@ -900,6 +903,30 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       }
     }
     return isPlainObject(structured) ? structured : null;
+  }
+
+  // M422 LOGRID: a track-less `display: grid` container emits no gridTracks
+  // side row, so `resolver.getGridStyle` returns null and the grid alignment
+  // words carried by the StyleRecord v2 row would be dropped. Rebuild a
+  // minimal structured record from those words for grid containers only;
+  // non-grid rows, missing/invalid v2 rows and resolver errors keep the
+  // null answer (fail-closed).
+  function gridAlignmentFallback(node) {
+    if (!hasResolver || typeof resolver.getStyleRecordV2 !== 'function') return null;
+    const record = v2RecordOf(node, undefined, null);
+    const words = v2RowWords(record);
+    if (!words) return null;
+    const displayCode = words[STYLE_V2_WORD.DISPLAY] >>> 0;
+    if (displayCode !== STYLE_V2_ENUM.display.grid && displayCode !== STYLE_V2_ENUM.display['inline-grid']) {
+      return null;
+    }
+    const justifyItems = V2_ROW_ALIGNMENT_BY_CODE.get(words[STYLE_V2_WORD.JUSTIFY_ITEMS] >>> 0);
+    const alignItems = V2_ROW_ALIGNMENT_BY_CODE.get(words[STYLE_V2_WORD.ALIGN_ITEMS] >>> 0);
+    if (justifyItems === undefined && alignItems === undefined) return null;
+    const fallback = { templateColumns: [], templateRows: [] };
+    if (justifyItems !== undefined) fallback.justifyItems = justifyItems;
+    if (alignItems !== undefined) fallback.alignItems = alignItems;
+    return fallback;
   }
 
   function calcContextForNode(node, viewport, validation) {
@@ -3115,7 +3142,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     getGridStyle(node, viewport, validation) {
       if (!node || typeof node !== 'object') return null;
       const vp = resolveViewport(viewport);
-      const structured = loadStructured(node, vp, validation);
+      let structured = loadStructured(node, vp, validation);
+      if (!structured) structured = gridAlignmentFallback(node);
       if (!structured) return null;
       const cached = gridCache.get(structured);
       if (cached !== undefined) return cached;
