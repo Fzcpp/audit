@@ -98,6 +98,28 @@ function spiedExports(counters) {
   };
   spy.air_layout_apply_delta = (...args) => {
     counters.applyDelta += 1;
+    // Record the descriptor fields the bridge wrote: patch masks/parents and
+    // the has_text_run_count / text_run_count / run-update header words.
+    const deltaPtr = args[1] >>> 0;
+    const dv = new DataView(BASE_EXPORTS.memory.buffer);
+    const patchCount = dv.getUint32(deltaPtr + 76, true);
+    const patchPtr = dv.getUint32(deltaPtr + 36, true);
+    const masks = [];
+    const parents = [];
+    for (let i = 0; i < patchCount; i += 1) {
+      const p = patchPtr + i * 52;
+      masks.push(dv.getUint32(p + 8, true));
+      parents.push(dv.getInt32(p + 12, true));
+    }
+    counters.lastDelta = {
+      patchCount,
+      masks,
+      parents,
+      hasTextRunCount: dv.getUint32(deltaPtr + 96, true),
+      textRunCount: dv.getUint32(deltaPtr + 100, true),
+      runUpdateCount: dv.getUint32(deltaPtr + 104, true),
+      styleUpsertCount: dv.getUint32(deltaPtr + 88, true),
+    };
     return BASE_EXPORTS.air_layout_apply_delta(...args);
   };
   spy.air_layout_relayout = (...args) => {
@@ -640,5 +662,157 @@ test("M42 delta dirty: StyleRecord v2 row mutations stay bit-identical to fresh 
     compareBoxes("v2 pass " + i, engine.layoutTree(root, opts), freshBoxes(root, opts));
     assert.equal(counters.setTree, 1, "v2 pass " + i + ": stays on the delta path");
   }
+  engine.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// INCDELTA: parent_index reparent + textRunCount growth on the delta path.
+//
+// The shipped `air_layout_apply_delta` supports both relaxations (parent
+// patches via `V2_ABI_PATCH_PARENT_INDEX` and a new text-run count via
+// `has_text_run_count`/`text_run_count` with new run ids staged through
+// `text_run_updates`). Every pass must stay bit-identical to a fresh full
+// `set_tree` session and must not increase the `set_tree` counter.
+// ---------------------------------------------------------------------------
+
+function incDeltaNode(fields, kids = []) {
+  const item = { nodeType: 1, tagName: 'DIV', childNodes: kids, __fields: fields };
+  item.styleRecordV2 = encodeStyleRecordV2(fields);
+  return item;
+}
+
+test('INCDELTA delta dirty: reparented subtree stays on the delta path and bit-identical to fresh set_tree', () => {
+  const labelA = { nodeType: 3, data: 'alpha' };
+  const labelB = { nodeType: 3, data: 'beta beta' };
+  const child1 = incDeltaNode({ display: 'block', width: 70, height: 18 }, [labelA]);
+  const child2 = incDeltaNode({ display: 'block', width: 90, height: 22 }, [labelB]);
+  const left = incDeltaNode({ display: 'block', width: 140, paddingTop: 3 }, [child1]);
+  const right = incDeltaNode({ display: 'flex', flexDirection: 'column', width: 150, gap: 2 }, [child2]);
+  const root = incDeltaNode({ display: 'flex', flexDirection: 'row', alignItems: 'flex-start', width: 360, gap: 5 }, [left, right]);
+
+  const counters = { setTree: 0, applyDelta: 0, relayout: 0, lastDirty: 0, dirtyCounts: [], lastDelta: null };
+  const engine = createRustLayout({ layoutExports: spiedExports(counters) });
+  const opts = () => ({ viewport: { width: 400, height: 300 }, measureTextRun });
+
+  compareBoxes('reparent initial', engine.layoutTree(root, opts()), freshBoxes(root, opts()));
+  assert.equal(counters.setTree, 1, 'first pass submits the full tree');
+
+  // Move child1 from `left` to `right` (the new parent sorts before the old
+  // parent in preorder, so row order changes and both parents must be dirty).
+  left.childNodes.pop();
+  right.childNodes.push(child1);
+
+  const beforeSetTree = counters.setTree;
+  const beforeRelayout = counters.relayout;
+  const beforeDelta = counters.applyDelta;
+  const result = engine.layoutTree(root, opts());
+  compareBoxes('reparent pass', result, freshBoxes(root, opts()));
+  assert.equal(counters.setTree, beforeSetTree, 'reparent stays on the delta path');
+  assert.ok(counters.relayout > beforeRelayout, 'reparent pass relayouted');
+  assert.ok(counters.applyDelta > beforeDelta, 'reparent rides apply_delta');
+  const delta = counters.lastDelta;
+  assert.ok(delta && delta.patchCount >= 1, 'delta submitted node patches');
+  const parentMask = 1;
+  const reparentPatch = delta.masks.findIndex((mask) => (mask & parentMask) !== 0);
+  assert.ok(reparentPatch >= 0, 'reparent patch carries PATCH_PARENT_INDEX');
+  assert.ok(delta.parents[reparentPatch] >= 0, 'reparented patch carries the new parent row');
+
+  // Move it back: second reparent pass stays on the delta path too.
+  right.childNodes.pop();
+  left.childNodes.push(child1);
+  const beforeSecond = counters.setTree;
+  compareBoxes('reparent back', engine.layoutTree(root, opts()), freshBoxes(root, opts()));
+  assert.equal(counters.setTree, beforeSecond, 'reparent back stays on the delta path');
+  engine.dispose();
+});
+
+test('INCDELTA delta dirty: reparent invalid/cyclic candidate falls back to full set_tree with identical boxes', () => {
+  // Exercise the delta ABI failure fallback for a reparent-style delta: the
+  // spy rejects the second apply_delta (as Rust would for a rejected cyclic
+  // candidate) and the bridge must rebuild the session through set_tree.
+  const counters = { setTree: 0, applyDelta: 0, relayout: 0, lastDirty: 0, dirtyCounts: [], lastDelta: null };
+  const spy = spiedExports(counters);
+  const baseApply = spy.air_layout_apply_delta;
+  let rejectDelta = false;
+  spy.air_layout_apply_delta = (...args) => {
+    if (rejectDelta) {
+      counters.applyDelta += 1;
+      return 10; // V2_ABI_ERR_TREE (rejected candidate tree)
+    }
+    return baseApply(...args);
+  };
+  const child = incDeltaNode({ display: 'block', width: 60, height: 20 });
+  const a = incDeltaNode({ display: 'block', width: 100 }, [child]);
+  const b = incDeltaNode({ display: 'block', width: 100 });
+  const root = incDeltaNode({ display: 'flex', flexDirection: 'column', width: 300 }, [a, b]);
+
+  const engine = createRustLayout({ layoutExports: spy });
+  const opts = () => ({ viewport: { width: 400, height: 300 }, measureTextRun });
+  compareBoxes('reparent fallback initial', engine.layoutTree(root, opts()), freshBoxes(root, opts()));
+  assert.equal(counters.setTree, 1);
+
+  a.childNodes.pop();
+  b.childNodes.push(child);
+  rejectDelta = true;
+  const result = engine.layoutTree(root, opts());
+  compareBoxes('reparent fallback after reject', result, freshBoxes(root, opts()));
+  assert.equal(counters.setTree, 2, 'rejected reparent delta falls back to set_tree');
+  engine.dispose();
+});
+
+test('INCDELTA delta dirty: textRunCount growth (element row swapped for a text row) stays on the delta path', () => {
+  // Swapping an element child for a text node keeps nodeCount unchanged while
+  // textRunCount grows by one (the new text row stages a new run id), so the
+  // delta must carry has_text_run_count=1 / text_run_count=newCount plus the
+  // new run staged through text_run_updates. The pass must stay on the delta
+  // path (no set_tree) and match a fresh full set_tree oracle bit-for-bit.
+  const counters = { setTree: 0, applyDelta: 0, relayout: 0, lastDirty: 0, dirtyCounts: [], lastDelta: null };
+  const engine = createRustLayout({ layoutExports: spiedExports(counters) });
+  const opts = () => ({ viewport: { width: 400, height: 300 }, measureTextRun });
+  const existingText = { nodeType: 3, data: 'x' };
+  const placeholder = incDeltaNode({ display: 'block', width: 10, height: 10 });
+  const container = incDeltaNode({ display: 'block', width: 200, height: 40 }, [placeholder]);
+  const root = incDeltaNode({ display: 'block', width: 300 }, [container, existingText]);
+
+  compareBoxes('run growth initial', engine.layoutTree(root, opts()), freshBoxes(root, opts()));
+  assert.equal(counters.setTree, 1);
+
+  // Replace the element row with a text row: nodeCount stays 4, textRunCount 1 -> 2.
+  container.childNodes[0] = { nodeType: 3, data: 'new run' };
+  const beforeSetTree = counters.setTree;
+  compareBoxes('run growth pass', engine.layoutTree(root, opts()), freshBoxes(root, opts()));
+  assert.equal(counters.setTree, beforeSetTree, 'textRunCount growth stays on the delta path');
+  const delta = counters.lastDelta;
+  assert.ok(delta && delta.hasTextRunCount === 1, 'delta sets has_text_run_count=1');
+  assert.equal(delta.textRunCount, 2, 'delta carries the new text_run_count');
+  assert.ok(delta.runUpdateCount >= 1, 'new/changed runs staged through text_run_updates');
+
+  // Text run content change (count unchanged) clears the run-count header words.
+  container.childNodes[0].data = 'new run with more words';
+  compareBoxes('run text change', engine.layoutTree(root, opts()), freshBoxes(root, opts()));
+  assert.equal(counters.setTree, beforeSetTree, 'text run content change stays on the delta path');
+  assert.equal(counters.lastDelta.hasTextRunCount, 0, 'unchanged textRunCount sends has_text_run_count=0');
+  assert.equal(counters.lastDelta.textRunCount, 0, 'unchanged textRunCount sends text_run_count=0');
+  assert.ok(counters.lastDelta.runUpdateCount >= 1, 'run update submitted for changed text');
+  engine.dispose();
+});
+
+test('INCDELTA delta dirty: textRunCount shrink keeps the full set_tree fallback', () => {
+  // Swapping a text row for an element row shrinks textRunCount: the bridge
+  // must reject the delta and rebuild through set_tree, with identical boxes.
+  const counters = { setTree: 0, applyDelta: 0, relayout: 0, lastDirty: 0, dirtyCounts: [], lastDelta: null };
+  const engine = createRustLayout({ layoutExports: spiedExports(counters) });
+  const opts = () => ({ viewport: { width: 400, height: 300 }, measureTextRun });
+  const textChild = { nodeType: 3, data: 'shrinks' };
+  const container = incDeltaNode({ display: 'block', width: 200, height: 40 }, [textChild]);
+  const root = incDeltaNode({ display: 'block', width: 300 }, [container]);
+
+  compareBoxes('run shrink initial', engine.layoutTree(root, opts()), freshBoxes(root, opts()));
+  assert.equal(counters.setTree, 1);
+
+  container.childNodes[0] = incDeltaNode({ display: 'block', width: 12, height: 12 });
+  const beforeSetTree = counters.setTree;
+  compareBoxes('run shrink pass', engine.layoutTree(root, opts()), freshBoxes(root, opts()));
+  assert.equal(counters.setTree, beforeSetTree + 1, 'textRunCount shrink falls back to set_tree');
   engine.dispose();
 });

@@ -132,6 +132,21 @@ test('M401 rust-layout without wasm: getTextLayoutCapabilities reports wasm-unav
   }
 });
 
+test('M421 rust-layout without wasm: missing ABI error names the unified core air_layout_* exports', () => {
+  clearDefaultLayoutWasmExports();
+  const engine = createRustLayout();
+  try {
+    assert.throws(
+      () => engine.layoutTree({ nodeType: 1, tagName: 'DIV', childNodes: [] }, { viewport: { width: 100, height: 100 } }),
+      (error) => error
+        && error.code === 'AIR_LAYOUT_WASM_REQUIRED'
+        && error.message === 'rust-layout: unified core air_layout_* ABI exports are required (pass layoutExports / layoutWasmBytes / layoutWasmModule)',
+    );
+  } finally {
+    engine.dispose();
+  }
+});
+
 test('M401 rust-layout validates the layout binding before exposing a text-layout kernel', () => {
   const instance = new WebAssembly.Instance(
     new WebAssembly.Module(readFileSync(DEFAULT_DIST_WASM)),
