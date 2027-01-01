@@ -254,16 +254,42 @@ test('radial-gradient background renders RADIAL_GRAD instances', () => {
   }
 });
 
-test('radial-gradient with explicit shape descriptor fails closed at the kernel gate', () => {
-  const { handle } = build({
-    html: '<div style="width:80px;height:80px;background-image: radial-gradient(circle at center, #ff0000, #0000ff)"></div>',
+test('radial-gradient with explicit shape descriptor renders through the kernel gate', () => {
+  const circle = build({
+    html: '<div style="width:80px;height:40px;background-image: radial-gradient(circle at center, #ff0000, #0000ff)"></div>',
+  });
+  const ellipse = build({
+    html: '<div style="width:80px;height:40px;background-image: radial-gradient(ellipse at center, #ff0000, #0000ff)"></div>',
   });
   try {
-    const result = handle.renderFrame(10);
-    assert.equal(result.rendered, false, 'explicit radial shape descriptor is outside the kernel grammar');
-    assert.equal(result.feature, 1, 'gradient-ref-without-table feature gate');
+    const circleResult = circle.handle.renderFrame(10);
+    assert.equal(circleResult.rendered, true, circleResult.error || 'explicit circle shape must render');
+    const circleGrad = decodeNewInstances(circle.gl).find((i) => i.params[0] === RENDER_KIND.RADIAL_GRAD);
+    assert.ok(circleGrad, 'explicit circle radial gradient instance emitted');
+    assertClose(assert, circleGrad.posSize[2], 80);
+    assertClose(assert, circleGrad.posSize[3], 40);
+    // circle farthest-corner on an 80x40 box: r = hypot(40, 20), both axes equal.
+    assertClose(assert, circleGrad.extra[0], Math.hypot(40, 20), 1e-3, 'circle rx');
+    assertClose(assert, circleGrad.extra[1], Math.hypot(40, 20), 1e-3, 'circle ry');
+    assertClose(assert, circleGrad.extra[0], circleGrad.extra[1], 1e-4, 'circle radii are equal');
+    assertClose(assert, circleGrad.extra[2], 0, 1e-4, 'circle center x');
+    assertClose(assert, circleGrad.extra[3], 0, 1e-4, 'circle center y');
+
+    const ellipseResult = ellipse.handle.renderFrame(10);
+    assert.equal(ellipseResult.rendered, true, ellipseResult.error || 'explicit ellipse shape must render');
+    const ellipseGrad = decodeNewInstances(ellipse.gl).find((i) => i.params[0] === RENDER_KIND.RADIAL_GRAD);
+    assert.ok(ellipseGrad, 'explicit ellipse radial gradient instance emitted');
+    assertClose(assert, ellipseGrad.posSize[2], 80);
+    assertClose(assert, ellipseGrad.posSize[3], 40);
+    // ellipse farthest-corner on an 80x40 box: base 40x20 scaled by hypot(1, 1).
+    assertClose(assert, ellipseGrad.extra[0], 40 * Math.SQRT2, 1e-3, 'ellipse rx');
+    assertClose(assert, ellipseGrad.extra[1], 20 * Math.SQRT2, 1e-3, 'ellipse ry');
+    assert.ok(ellipseGrad.extra[0] > ellipseGrad.extra[1], 'ellipse radii stay anisotropic');
+    assertClose(assert, ellipseGrad.extra[2], 0, 1e-4, 'ellipse center x');
+    assertClose(assert, ellipseGrad.extra[3], 0, 1e-4, 'ellipse center y');
   } finally {
-    closeHandle(handle);
+    closeHandle(circle.handle);
+    closeHandle(ellipse.handle);
   }
 });
 
