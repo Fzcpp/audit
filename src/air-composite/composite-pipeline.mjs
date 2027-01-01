@@ -171,13 +171,51 @@ function enumOf(gl, key) {
   return value === undefined || value === null ? GL_FALLBACK[key] : value;
 }
 
-function callIf(gl, method, ...args) {
-  if (gl && typeof gl[method] === 'function') return gl[method](...args);
-  return undefined;
+function callIf(gl, method, a, b, c, d) {
+  if (!gl || typeof gl[method] !== 'function') return undefined;
+  switch (arguments.length) {
+    case 2: return gl[method]();
+    case 3: return gl[method](a);
+    case 4: return gl[method](a, b);
+    case 5: return gl[method](a, b, c);
+    default: return gl[method](a, b, c, d);
+  }
 }
 
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+const CAP_RESTORE_KEYS = Object.freeze(['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']);
+const BACKDROP_SCROLL_KEYS = Object.freeze(['scrollX', 'scrollY', 'maskOffsetX', 'maskOffsetY']);
+const BACKDROP_CTX_BLUR_KEYS = Object.freeze(['tintColor', 'earlyRelease', 'levels', 'algorithm']);
+const PIXEL_MAPPING_KEYS = Object.freeze(['dpr', 'scale', 'blurScale', 'pixelScale']);
+const SNAPSHOT_FORWARD_KEYS = Object.freeze(['viewport', 'dpr', 'scale', 'blurScale', 'pixelScale']);
+const SNAPSHOT_PIXEL_MAPPING_KEYS = Object.freeze(['dpr', 'scale', 'blurScale', 'pixelScale', 'viewport']);
+const GROUP_PAINT_EFFECT_KEYS = Object.freeze(['boxShadow', 'textShadow', 'filter']);
+
+function isDegenerateViewport(vp) {
+  if (Array.isArray(vp) || ArrayBuffer.isView(vp)) {
+    if (vp.length >= 4) return !(Number(vp[2]) > 0) && !(Number(vp[3]) > 0);
+    if (vp.length === 2) return !(Number(vp[0]) > 0) && !(Number(vp[1]) > 0);
+    return false;
+  }
+  if (vp && typeof vp === 'object') {
+    const w = Number(vp.width !== undefined ? vp.width : vp.w);
+    const h = Number(vp.height !== undefined ? vp.height : vp.h);
+    return !(w > 0) && !(h > 0);
+  }
+  return false;
+}
+
+function segmentEntryItem(entry) {
+  return entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry;
+}
+
+function mapSegmentItems(segEntries) {
+  const out = new Array(segEntries.length);
+  for (let i = 0; i < segEntries.length; i += 1) out[i] = segmentEntryItem(segEntries[i]);
+  return out;
 }
 
 const GROUP_DRAW_SKIP_ROLES = new Set([
@@ -215,7 +253,8 @@ function readGroupBounds(raw) {
   } catch {
     return null;
   }
-  if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) return null;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)
+    || w <= 0 || h <= 0) return null;
   return [x, y, w, h];
 }
 
@@ -358,7 +397,8 @@ function readTrackedCapsForRestore(gl) {
       return null;
     }
     const liveCaps = {};
-    for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
+    for (let i = 0; i < CAP_RESTORE_KEYS.length; i += 1) {
+      const key = CAP_RESTORE_KEYS[i];
       liveCaps[key] = readTrackedCapEnabled(gl, key);
     }
     return liveCaps;
@@ -393,7 +433,8 @@ function restoreGLState(gl, saved) {
   // proxied viewport/scissor state. A null result (untracked context or a
   // post-seed method replacement) restores every saved cap as before.
   const liveCaps = readTrackedCapsForRestore(gl);
-  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
+  for (let i = 0; i < CAP_RESTORE_KEYS.length; i += 1) {
+    const key = CAP_RESTORE_KEYS[i];
     if (saved.caps[key] === undefined) continue;
     if (liveCaps && liveCaps[key] === saved.caps[key]) continue;
     if (saved.caps[key]) callIf(gl, 'enable', enumOf(gl, key));
@@ -984,14 +1025,14 @@ export function createCompositePipeline(options = {}) {
     return blurs.map((item) => ({ itemIndex: item && Number.isInteger(item.itemIndex) ? item.itemIndex : undefined, item }));
   }
 
-  function runBackdrop(exec, rawCtx, planLike, packed, callOpts) {
+  function runBackdrop(exec, rawCtx, planLike, packed, callOpts, precomputed = null) {
     exec.stage = 'backdrop-blur';
     exec.phase = 'backdrop-blur';
     const backdropCtx = { plan: planLike, packed, timestamp: exec.timestamp };
-    const segEntries = segmentEntries(rawCtx, callOpts);
+    const segEntries = precomputed !== null ? precomputed.segEntries : segmentEntries(rawCtx, callOpts);
     if (segEntries !== null) {
       backdropCtx.backdropItems = segEntries;
-      backdropCtx.backdropBlurs = segEntries.map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry));
+      backdropCtx.backdropBlurs = precomputed !== null ? precomputed.segBlurs : mapSegmentItems(segEntries);
     }
     if (exec.viewport !== null && exec.viewport !== undefined) backdropCtx.viewport = exec.viewport;
     if (rawCtx.targetFramebuffer !== undefined) backdropCtx.targetFramebuffer = rawCtx.targetFramebuffer;
@@ -1002,28 +1043,33 @@ export function createCompositePipeline(options = {}) {
     if (rawCtx.sourceHeight !== undefined) backdropCtx.sourceHeight = rawCtx.sourceHeight;
     if (rawCtx.targetOriginX !== undefined) backdropCtx.targetOriginX = rawCtx.targetOriginX;
     if (rawCtx.targetOriginY !== undefined) backdropCtx.targetOriginY = rawCtx.targetOriginY;
-    for (const key of ['scrollX', 'scrollY', 'maskOffsetX', 'maskOffsetY']) {
+    for (let i = 0; i < BACKDROP_SCROLL_KEYS.length; i += 1) {
+      const key = BACKDROP_SCROLL_KEYS[i];
       if (rawCtx[key] !== undefined) backdropCtx[key] = rawCtx[key];
     }
     // M826: ctx-level blur controls (pipeline hosts pass these on the ctx,
     // like scroll above). Per-call opts still win via `forward` below; the
     // ctx values must not override an explicit call-opt value.
-    for (const key of ['tintColor', 'earlyRelease', 'levels', 'algorithm']) {
+    for (let i = 0; i < BACKDROP_CTX_BLUR_KEYS.length; i += 1) {
+      const key = BACKDROP_CTX_BLUR_KEYS[i];
       if (rawCtx[key] !== undefined && callOpts[key] === undefined) backdropCtx[key] = rawCtx[key];
     }
     // M1311: ctx-level pixel mapping like ctx.viewport.dpr — without these the
     // pass resolves dpr/scale against the wrong frame on `composite(ctx, {dpr})`-less hosts.
-    for (const key of ['dpr', 'scale', 'blurScale', 'pixelScale']) {
+    for (let i = 0; i < PIXEL_MAPPING_KEYS.length; i += 1) {
+      const key = PIXEL_MAPPING_KEYS[i];
       if (rawCtx[key] !== undefined && callOpts[key] === undefined) backdropCtx[key] = rawCtx[key];
     }
     const forward = { throwOnError: false, errorMode: 'return' };
-    for (const key of BACKDROP_FORWARD_KEYS) {
+    for (let i = 0; i < BACKDROP_FORWARD_KEYS.length; i += 1) {
+      const key = BACKDROP_FORWARD_KEYS[i];
       if (callOpts[key] !== undefined) forward[key] = callOpts[key];
     }
     // M1311: the pass composite() merges only whitelisted ctx keys (dpr/scale/
     // blurScale/pixelScale are not among them), so seed the forward call opts
     // from the ctx mapping — call opts still win above.
-    for (const key of ['dpr', 'scale', 'blurScale', 'pixelScale']) {
+    for (let i = 0; i < PIXEL_MAPPING_KEYS.length; i += 1) {
+      const key = PIXEL_MAPPING_KEYS[i];
       if (forward[key] === undefined && rawCtx[key] !== undefined) forward[key] = rawCtx[key];
     }
     if (forward.earlyRelease === undefined && factoryEarlyRelease !== undefined) {
@@ -1076,7 +1122,7 @@ export function createCompositePipeline(options = {}) {
     return null;
   }
 
-  function runFilter(exec, rawCtx, planLike, packed, callOpts) {
+  function runFilter(exec, rawCtx, planLike, packed, callOpts, precomputed = null) {
     exec.stage = 'element-filter';
     exec.phase = 'element-filter';
     if (!elementFilterPass) {
@@ -1089,10 +1135,10 @@ export function createCompositePipeline(options = {}) {
       );
     }
     const filterCtx = { plan: planLike, packed, timestamp: exec.timestamp };
-    const segEntries = segmentFilterEntries(rawCtx, callOpts);
+    const segEntries = precomputed !== null ? precomputed.segEntries : segmentFilterEntries(rawCtx, callOpts);
     if (segEntries !== null) {
       filterCtx.filterItems = segEntries;
-      filterCtx.filters = segEntries.map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry));
+      filterCtx.filters = precomputed !== null ? precomputed.segBlurs : mapSegmentItems(segEntries);
     }
     if (exec.viewport !== null && exec.viewport !== undefined) filterCtx.viewport = exec.viewport;
     if (rawCtx.targetFramebuffer !== undefined) filterCtx.targetFramebuffer = rawCtx.targetFramebuffer;
@@ -1106,15 +1152,18 @@ export function createCompositePipeline(options = {}) {
     if (rawCtx.scrollX !== undefined && callOpts.scrollX === undefined) filterCtx.scrollX = rawCtx.scrollX;
     if (rawCtx.scrollY !== undefined && callOpts.scrollY === undefined) filterCtx.scrollY = rawCtx.scrollY;
     // M1311: same ctx-level pixel mapping as the backdrop step (see runBackdrop).
-    for (const key of ['dpr', 'scale', 'blurScale', 'pixelScale']) {
+    for (let i = 0; i < PIXEL_MAPPING_KEYS.length; i += 1) {
+      const key = PIXEL_MAPPING_KEYS[i];
       if (rawCtx[key] !== undefined && callOpts[key] === undefined) filterCtx[key] = rawCtx[key];
     }
     const forward = { throwOnError: false, errorMode: 'return' };
-    for (const key of FILTER_FORWARD_KEYS) {
+    for (let i = 0; i < FILTER_FORWARD_KEYS.length; i += 1) {
+      const key = FILTER_FORWARD_KEYS[i];
       if (callOpts[key] !== undefined) forward[key] = callOpts[key];
     }
     // M1311: seed ctx pixel mapping into the forward opts (see runBackdrop).
-    for (const key of ['dpr', 'scale', 'blurScale', 'pixelScale']) {
+    for (let i = 0; i < PIXEL_MAPPING_KEYS.length; i += 1) {
+      const key = PIXEL_MAPPING_KEYS[i];
       if (forward[key] === undefined && rawCtx[key] !== undefined) forward[key] = rawCtx[key];
     }
     if (forward.earlyRelease === undefined && factoryEarlyRelease !== undefined) {
@@ -1163,24 +1212,13 @@ export function createCompositePipeline(options = {}) {
       const extracted = extractPlan(ctxInput);
       const rawCtx = extracted.ctx;
       const planLike = extracted.planLike;
-      const isDegenerateViewport = (vp) => {
-        if (Array.isArray(vp) || ArrayBuffer.isView(vp)) {
-          if (vp.length >= 4) return !(Number(vp[2]) > 0) && !(Number(vp[3]) > 0);
-          if (vp.length === 2) return !(Number(vp[0]) > 0) && !(Number(vp[1]) > 0);
-          return false;
-        }
-        if (vp && typeof vp === 'object') {
-          const w = Number(vp.width !== undefined ? vp.width : vp.w);
-          const h = Number(vp.height !== undefined ? vp.height : vp.h);
-          return !(w > 0) && !(h > 0);
-        }
-        return false;
-      };
       exec.viewport = null;
-      for (const candidate of [callOpts.viewport, rawCtx.viewport, factoryViewport]) {
-        if (candidate === undefined || candidate === null || isDegenerateViewport(candidate)) continue;
-        exec.viewport = candidate;
-        break;
+      if (callOpts.viewport !== undefined && callOpts.viewport !== null && !isDegenerateViewport(callOpts.viewport)) {
+        exec.viewport = callOpts.viewport;
+      } else if (rawCtx.viewport !== undefined && rawCtx.viewport !== null && !isDegenerateViewport(rawCtx.viewport)) {
+        exec.viewport = rawCtx.viewport;
+      } else if (factoryViewport !== undefined && factoryViewport !== null && !isDegenerateViewport(factoryViewport)) {
+        exec.viewport = factoryViewport;
       }
       exec.timestamp = rawCtx.timestamp !== undefined ? rawCtx.timestamp : null;
       const packed = rawCtx.packed !== undefined
@@ -1189,11 +1227,12 @@ export function createCompositePipeline(options = {}) {
 
       let matched = [];
       const segEntriesPre = segmentEntries(rawCtx, callOpts);
+      let segPrecomputed = null;
       if (segEntriesPre !== null) {
-        const segItems = segEntriesPre
-          .map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry))
-          .filter(Boolean);
+        const segItems = mapSegmentItems(segEntriesPre);
+        segPrecomputed = { segEntries: segEntriesPre, segBlurs: segItems };
         for (let i = 0; i < segItems.length; i += 1) {
+          if (!segItems[i]) continue;
           const entry = segEntriesPre[i];
           matched.push({
             item: segItems[i],
@@ -1210,11 +1249,12 @@ export function createCompositePipeline(options = {}) {
 
       let filterMatched = [];
       const filterSegPre = segmentFilterEntries(rawCtx, callOpts);
+      let filterPrecomputed = null;
       if (filterSegPre !== null) {
-        const segFilterItems = filterSegPre
-          .map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry))
-          .filter(Boolean);
+        const segFilterItems = mapSegmentItems(filterSegPre);
+        filterPrecomputed = { segEntries: filterSegPre, segBlurs: segFilterItems };
         for (let i = 0; i < segFilterItems.length; i += 1) {
+          if (!segFilterItems[i]) continue;
           const entry = filterSegPre[i];
           filterMatched.push({
             item: segFilterItems[i],
@@ -1242,13 +1282,13 @@ export function createCompositePipeline(options = {}) {
       try {
         runPhase('before-blur', exec, rawCtx, planLike, packed);
         if (matched.length > 0 && !observeOnly) {
-          const backdropResult = runBackdrop(exec, rawCtx, planLike, packed, callOpts);
+          const backdropResult = runBackdrop(exec, rawCtx, planLike, packed, callOpts, segPrecomputed);
           if (!backdropResult || !backdropResult.ok) throw wrapBackdropFailure(backdropResult);
         } else if (matched.length > 0 && observeOnly) {
           exec.backdropResult = { ok: true, appliedCount: 1, itemCount: matched.length, skippedCount: 0, liveCanvas: true, liveCanvasItems: 1, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
         }
         if (filterMatched.length > 0 && !observeOnly) {
-          const filterResult = runFilter(exec, rawCtx, planLike, packed, callOpts);
+          const filterResult = runFilter(exec, rawCtx, planLike, packed, callOpts, filterPrecomputed);
           if (!filterResult || !filterResult.ok) throw wrapFilterFailure(filterResult);
         } else if (filterMatched.length > 0 && observeOnly) {
           exec.filterResult = { ok: true, appliedCount: 1, itemCount: filterMatched.length, skippedCount: 0, liveCanvas: true, liveCanvasItems: 1, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
@@ -1301,24 +1341,13 @@ export function createCompositePipeline(options = {}) {
       const extracted = extractPlan(ctxInput);
       const rawCtx = extracted.ctx;
       const planLike = extracted.planLike;
-      const isDegenerateViewport = (vp) => {
-        if (Array.isArray(vp) || ArrayBuffer.isView(vp)) {
-          if (vp.length >= 4) return !(Number(vp[2]) > 0) && !(Number(vp[3]) > 0);
-          if (vp.length === 2) return !(Number(vp[0]) > 0) && !(Number(vp[1]) > 0);
-          return false;
-        }
-        if (vp && typeof vp === 'object') {
-          const w = Number(vp.width !== undefined ? vp.width : vp.w);
-          const h = Number(vp.height !== undefined ? vp.height : vp.h);
-          return !(w > 0) && !(h > 0);
-        }
-        return false;
-      };
       exec.viewport = null;
-      for (const candidate of [callOpts.viewport, rawCtx.viewport, factoryViewport]) {
-        if (candidate === undefined || candidate === null || isDegenerateViewport(candidate)) continue;
-        exec.viewport = candidate;
-        break;
+      if (callOpts.viewport !== undefined && callOpts.viewport !== null && !isDegenerateViewport(callOpts.viewport)) {
+        exec.viewport = callOpts.viewport;
+      } else if (rawCtx.viewport !== undefined && rawCtx.viewport !== null && !isDegenerateViewport(rawCtx.viewport)) {
+        exec.viewport = rawCtx.viewport;
+      } else if (factoryViewport !== undefined && factoryViewport !== null && !isDegenerateViewport(factoryViewport)) {
+        exec.viewport = factoryViewport;
       }
       exec.timestamp = rawCtx.timestamp !== undefined ? rawCtx.timestamp : null;
       // M872: explicit filterItems segment wins verbatim and bypasses backdrop
@@ -1388,12 +1417,14 @@ export function createCompositePipeline(options = {}) {
       if (rawCtx.backdropHover !== undefined) snapshotCtx.backdropHover = rawCtx.backdropHover;
       if (rawCtx.phase !== undefined) snapshotCtx.phase = rawCtx.phase;
       const snapshotForward = { throwOnError: true };
-      for (const key of ['viewport', 'dpr', 'scale', 'blurScale', 'pixelScale']) {
+      for (let i = 0; i < SNAPSHOT_FORWARD_KEYS.length; i += 1) {
+        const key = SNAPSHOT_FORWARD_KEYS[i];
         if (callOpts[key] !== undefined) snapshotForward[key] = callOpts[key];
       }
       // M1311: ctx-level pixel mapping must reach the pass snapshot too, else a
       // 2x host captures a CSS-sized texture and presents it against a 2x region.
-      for (const key of ['dpr', 'scale', 'blurScale', 'pixelScale']) {
+      for (let i = 0; i < PIXEL_MAPPING_KEYS.length; i += 1) {
+        const key = PIXEL_MAPPING_KEYS[i];
         if (snapshotForward[key] === undefined && rawCtx[key] !== undefined) snapshotForward[key] = rawCtx[key];
       }
       if (snapshotForward.scale === undefined && snapshotForward.pixelScale !== undefined) {
@@ -1442,24 +1473,19 @@ export function createCompositePipeline(options = {}) {
           const pExtracted = extractPlan(presentCtx);
           const pRaw = pExtracted.ctx;
           const pPlan = pExtracted.planLike;
-          const isDegen = (vp) => {
-            if (Array.isArray(vp) || ArrayBuffer.isView(vp)) {
-              if (vp.length >= 4) return !(Number(vp[2]) > 0) && !(Number(vp[3]) > 0);
-              if (vp.length === 2) return !(Number(vp[0]) > 0) && !(Number(vp[1]) > 0);
-              return false;
-            }
-            if (vp && typeof vp === 'object') {
-              const w = Number(vp.width !== undefined ? vp.width : vp.w);
-              const h = Number(vp.height !== undefined ? vp.height : vp.h);
-              return !(w > 0) && !(h > 0);
-            }
-            return false;
-          };
           pExec.viewport = null;
-          for (const candidate of [presentCallOpts.viewport, pRaw.viewport, exec.viewport, factoryViewport]) {
-            if (candidate === undefined || candidate === null || isDegen(candidate)) continue;
-            pExec.viewport = candidate;
-            break;
+          if (presentCallOpts.viewport !== undefined && presentCallOpts.viewport !== null
+            && !isDegenerateViewport(presentCallOpts.viewport)) {
+            pExec.viewport = presentCallOpts.viewport;
+          } else if (pRaw.viewport !== undefined && pRaw.viewport !== null
+            && !isDegenerateViewport(pRaw.viewport)) {
+            pExec.viewport = pRaw.viewport;
+          } else if (exec.viewport !== undefined && exec.viewport !== null
+            && !isDegenerateViewport(exec.viewport)) {
+            pExec.viewport = exec.viewport;
+          } else if (factoryViewport !== undefined && factoryViewport !== null
+            && !isDegenerateViewport(factoryViewport)) {
+            pExec.viewport = factoryViewport;
           }
           pExec.timestamp = pRaw.timestamp !== undefined ? pRaw.timestamp : exec.timestamp;
           const pPacked = pRaw.packed !== undefined
@@ -1502,7 +1528,8 @@ export function createCompositePipeline(options = {}) {
               const mergedCallOpts = { ...presentCallOpts, backdropItems: pItems };
               // M1311: present through the same pixel mapping the snapshot
               // captured with, so region/viewport stay in the snapshot frame.
-              for (const key of Object.keys(snapshotPixelMapping)) {
+              for (let i = 0; i < SNAPSHOT_PIXEL_MAPPING_KEYS.length; i += 1) {
+                const key = SNAPSHOT_PIXEL_MAPPING_KEYS[i];
                 if (mergedCallOpts[key] === undefined && snapshotPixelMapping[key] !== undefined) {
                   mergedCallOpts[key] = snapshotPixelMapping[key];
                 }
@@ -1520,7 +1547,8 @@ export function createCompositePipeline(options = {}) {
             if (pFilterMatched.length > 0 && !(pRaw && pRaw.__m765ObserveOnly === true)) {
               const filterCallOpts = { ...presentCallOpts, filterItems: pFilterMatched };
               // M1311: same snapshot-frame mapping as the backdrop present above.
-              for (const key of Object.keys(snapshotPixelMapping)) {
+              for (let i = 0; i < SNAPSHOT_PIXEL_MAPPING_KEYS.length; i += 1) {
+                const key = SNAPSHOT_PIXEL_MAPPING_KEYS[i];
                 if (filterCallOpts[key] === undefined && snapshotPixelMapping[key] !== undefined) {
                   filterCallOpts[key] = snapshotPixelMapping[key];
                 }
@@ -1790,32 +1818,29 @@ export function createCompositePipeline(options = {}) {
   // keywords, or a missing content drawer all abort with zero leaks. With no
   // groups (or an empty group list) no GL state is touched at all.
   function resolveGroupViewport(rawCtx, planLike) {
-    const candidates = [
-      rawCtx && rawCtx.viewport,
-      planLike && planLike.viewport,
-      factoryViewport,
-      gl && (gl.drawingBufferWidth || gl.drawingBufferHeight)
-        ? { width: gl.drawingBufferWidth, height: gl.drawingBufferHeight, dpr: 1 }
-        : null,
-    ];
-    for (const candidate of candidates) {
-      const vp = readViewportSize(candidate);
-      if (vp) return vp;
+    let vp = readViewportSize(rawCtx && rawCtx.viewport);
+    if (vp) return vp;
+    vp = readViewportSize(planLike && planLike.viewport);
+    if (vp) return vp;
+    vp = readViewportSize(factoryViewport);
+    if (vp) return vp;
+    if (gl && (gl.drawingBufferWidth || gl.drawingBufferHeight)) {
+      return readViewportSize({ width: gl.drawingBufferWidth, height: gl.drawingBufferHeight, dpr: 1 });
     }
     return null;
   }
 
   function resolveGroupTextures(callOpts, rawCtx) {
-    const candidates = [
-      callOpts && callOpts.textures,
-      rawCtx && rawCtx.textures,
-      rawCtx && rawCtx.textureBindings,
-      options.textures,
-      options.textureBindings,
-    ];
-    for (const candidate of candidates) {
-      if (candidate !== undefined && candidate !== null) return candidate;
-    }
+    let candidate = callOpts ? callOpts.textures : undefined;
+    if (candidate !== undefined && candidate !== null) return candidate;
+    candidate = rawCtx ? rawCtx.textures : undefined;
+    if (candidate !== undefined && candidate !== null) return candidate;
+    candidate = rawCtx ? rawCtx.textureBindings : undefined;
+    if (candidate !== undefined && candidate !== null) return candidate;
+    candidate = options.textures;
+    if (candidate !== undefined && candidate !== null) return candidate;
+    candidate = options.textureBindings;
+    if (candidate !== undefined && candidate !== null) return candidate;
     return undefined;
   }
 
@@ -2046,7 +2071,8 @@ export function createCompositePipeline(options = {}) {
   function groupDescriptorPaintEffects(descriptor) {
     const effects = {};
     if (!descriptor || typeof descriptor !== 'object') return effects;
-    for (const key of ['boxShadow', 'textShadow', 'filter']) {
+    for (let i = 0; i < GROUP_PAINT_EFFECT_KEYS.length; i += 1) {
+      const key = GROUP_PAINT_EFFECT_KEYS[i];
       let value;
       try {
         value = descriptor[key];
