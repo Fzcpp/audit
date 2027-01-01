@@ -1972,6 +1972,10 @@ const EMPTY_UST1_WORDS = packUst1SideTables(null);
 // Shared empty lookup for an all-empty style clip-refbox map (read-only: the
 // staging walk only calls `Map.prototype.get` on it).
 const EMPTY_STYLE_REFBOX_MAP = new Map();
+// Shared zero-length staging words for absent resource/blend/clip-refbox rows:
+// a length-0 typed array exposes no writable elements and `stageSingle` returns
+// pointer 0 before touching wasm memory.
+const EMPTY_STAGE_U32 = new Uint32Array(0);
 const ADAPTER_INSTANCES = new WeakSet();
 
 export function isRenderPlanCoreAdapter(value) {
@@ -2749,7 +2753,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     // when the plan has no resources, so a later build never observes stale
     // rows from an earlier one).
     if (binding.s2dAvailable) {
-      const resourceWords = prepared.resourceWords !== null ? prepared.resourceWords : new Uint32Array(0);
+      const resourceWords = prepared.resourceWords !== null ? prepared.resourceWords : EMPTY_STAGE_U32;
       const resourcesPtr = stageSingle(resourceWords);
       status = e.air_render_set_resources(handle, resourcesPtr, resourceWords.length / RESOURCE_STRIDE_U32) >>> 0;
       if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_resources');
@@ -2760,7 +2764,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     // every node is normal/auto, so a later build never observes rows from an
     // earlier tree shape).
     if (binding.s2eAvailable) {
-      const blendWords = prepared.blendWords !== null ? prepared.blendWords : new Uint32Array(0);
+      const blendWords = prepared.blendWords !== null ? prepared.blendWords : EMPTY_STAGE_U32;
       const blendPtr = stageSingle(blendWords);
       status = e.air_render_set_blend(handle, blendPtr, blendWords.length / BLEND_STRIDE_U32) >>> 0;
       if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_blend');
@@ -2772,7 +2776,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     // explicit geometry-box clip, so a later build never observes rows from an
     // earlier tree shape). Rows must align 1:1 with the staged node rows.
     if (binding.clipRefboxAvailable) {
-      const clipRefboxWords = prepared.clipRefboxWords !== null ? prepared.clipRefboxWords : new Uint32Array(0);
+      const clipRefboxWords = prepared.clipRefboxWords !== null ? prepared.clipRefboxWords : EMPTY_STAGE_U32;
       const clipRefboxPtr = stageSingle(clipRefboxWords);
       status = e.air_render_set_clip_refbox(
         handle,
@@ -3246,7 +3250,10 @@ function writeLegacyTransformRow(table, index, info) {
 function coerceStyleWords(value) {
   if (value instanceof Uint32Array) {
     if (value.length !== STYLE_STRIDE_U32) return null;
-    return value.slice();
+    // Fresh view per call: callers only read `original` and compare it by
+    // object identity (text-node `sharesParentRow` / `distinctOwn`), so a
+    // view avoids the 512-byte copy while staying a distinct object.
+    return value.subarray(0);
   }
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
     if (value.length !== STYLE_STRIDE_U32) return null;
