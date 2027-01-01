@@ -158,6 +158,27 @@ const PLAIN_POSITION_KEYWORD_TO_V2 = new Map(Object.entries({
 
 const ORIGIN_AXIS_NUMBER_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(px|em|rem|vw|vh|%)?$/i;
 
+const TRANSFORM_STRING_CACHE_LIMIT = 256;
+const transformStringCache = new Map();
+
+function normalizeTransformMemo(raw, boxWidth, boxHeight) {
+  const bw = typeof boxWidth === 'number' && Number.isFinite(boxWidth) ? boxWidth : 0;
+  const bh = typeof boxHeight === 'number' && Number.isFinite(boxHeight) ? boxHeight : 0;
+  if (typeof raw !== 'string') {
+    return normalizeTransformMatrix(raw, { boxWidth: bw, boxHeight: bh });
+  }
+  const key = `${bw},${bh}:${raw}`;
+  const cached = transformStringCache.get(key);
+  if (cached !== undefined) return cached;
+  const matrix = normalizeTransformMatrix(raw, { boxWidth: bw, boxHeight: bh });
+  const value = matrix ? Object.freeze(matrix) : null;
+  if (transformStringCache.size >= TRANSFORM_STRING_CACHE_LIMIT) {
+    transformStringCache.delete(transformStringCache.keys().next().value);
+  }
+  transformStringCache.set(key, value);
+  return value;
+}
+
 const scratchF32 = new Float32Array(1);
 const scratchU32 = new Uint32Array(scratchF32.buffer);
 
@@ -567,7 +588,7 @@ function plainTransformFormsContext(style) {
   if (raw === undefined || raw === null || raw === '') return false;
   if (typeof raw === 'string') {
     if (raw.trim().toLowerCase() === 'none' || raw.trim() === '') return false;
-    const m = normalizeTransformMatrix(raw);
+    const m = normalizeTransformMemo(raw);
     if (!m) return true;
     return !isIdentityMatrix6(m);
   }
@@ -1014,7 +1035,7 @@ function resolveV2StyleTransform(words, sideTables, box) {
     const pctH = [Number(row.translatePercentCrossX) || 0, Number(row.translatePercentY) || 0];
     matrixInput = { matrix: row.matrix, pctW, pctH };
   }
-  const matrix = normalizeTransformMatrix(matrixInput, { boxWidth: box.width, boxHeight: box.height });
+  const matrix = normalizeTransformMemo(matrixInput, box.width, box.height);
   if (!matrix || isIdentityMatrix6(matrix)) return null;
   return { matrix, origin: undefined };
 }
@@ -1038,7 +1059,7 @@ function resolveNodeTransform(node, rawFirst, rawStyle, desc, fallbackStyle, box
   else if (pick(node)) haveSrc = true;
   else if (extras && pick(extras)) haveSrc = true;
   if (haveSrc) {
-    const m = normalizeTransformMatrix(srcV, { boxWidth: box.width, boxHeight: box.height });
+    const m = normalizeTransformMemo(srcV, box.width, box.height);
     if (m && !isIdentityMatrix6(m)) {
       if (srcLM) return { composesChildren: true, matrix: m, originRaw: undefined };
       const extrasOrigin = extrasOriginOf(extras);
@@ -1559,3 +1580,801 @@ export function packHit1(doc, options = {}) {
     fingerprint: fingerprintWords(words),
   };
 }
+
+const PACKED_SCENE_MEMO_KEY = Symbol.for('audit.hit1-pack.memo');
+const MEMO_MISS = { memoMiss: true };
+const SCENE_MEMO_MAX_ENTRIES_PER_DOC = 8;
+const nodeContribCache = new WeakMap();
+const scenePackMemo = new WeakMap();
+
+const PLAIN_STYLE_FIELDS = [
+  'display', 'position', 'overflowX', 'overflowY', 'overflow-x', 'overflow-y', 'overflow',
+  'zIndex', 'z-index', 'opacity', 'visibility', 'pointerEvents', 'pointer-events', 'isolation',
+  'fontSize', 'borderRadius', 'border-radius', 'radius',
+  'borderTopLeftRadius', 'border-top-left-radius',
+  'borderTopRightRadius', 'border-top-right-radius',
+  'borderBottomRightRadius', 'border-bottom-right-radius',
+  'borderBottomLeftRadius', 'border-bottom-left-radius',
+];
+const RECT_FIELDS = ['x', 'y', 'width', 'w', 'height', 'h', 'left', 'top', 'right', 'bottom'];
+const CLIP_FIELDS = ['clipRect', 'clip', 'overflowClip'];
+
+const memoScratchNums = new Float64Array(8192);
+const memoScratchTags = new Uint8Array(8192);
+const memoScratchStr = new Array(2048).fill('');
+
+function pushNum(buf, idx, tag, value) {
+  buf.nums[idx] = value;
+  buf.tags[idx] = tag;
+  return idx + 1;
+}
+
+function pushValBuf(buf, v) {
+  let idx = buf.pos;
+  if (v === undefined || v === null) {
+    if (idx + 1 >= 8192) throw MEMO_MISS;
+    idx = pushNum(buf, idx, 0, 0);
+  } else {
+    const t = typeof v;
+    if (t === 'number') {
+      if (idx + 1 >= 8192) throw MEMO_MISS;
+      idx = pushNum(buf, idx, 1, v);
+    } else if (t === 'string') {
+      if (idx + 3 >= 8192 || buf.strN >= 2048) throw MEMO_MISS;
+      buf.tags[idx] = 2;
+      buf.nums[idx] = 0;
+      buf.str[buf.strN] = v;
+      buf.tags[idx + 1] = 20;
+      buf.nums[idx + 1] = buf.strN;
+      buf.strN += 1;
+      idx += 2;
+    } else if (t === 'boolean') {
+      if (idx + 1 >= 8192) throw MEMO_MISS;
+      idx = pushNum(buf, idx, v ? 3 : 4, 0);
+    } else {
+      throw MEMO_MISS;
+    }
+  }
+  buf.pos = idx;
+}
+
+function pushOriginBuf(buf, v) {
+  if (v === undefined || v === null) return;
+  if (typeof v === 'string' || typeof v === 'number') {
+    pushValBuf(buf, v);
+    return;
+  }
+  if (Array.isArray(v) || ArrayBuffer.isView(v)) {
+    if (v.length > 4) throw MEMO_MISS;
+    if (buf.pos + 1 >= 8192) throw MEMO_MISS;
+    buf.pos = pushNum(buf, buf.pos, 101, v.length >>> 0);
+    for (let i = 0; i < v.length; i += 1) pushValBuf(buf, v[i]);
+    return;
+  }
+  if (typeof v === 'object') {
+    const x = v.x;
+    const y = v.y;
+    if (x !== undefined || y !== undefined) {
+      if (buf.pos + 1 >= 8192) throw MEMO_MISS;
+      buf.pos = pushNum(buf, buf.pos, 102, 0);
+      pushValBuf(buf, x);
+      pushValBuf(buf, y);
+      return;
+    }
+  }
+  throw MEMO_MISS;
+}
+
+function pushBoxValsBuf(buf, item) {
+  if (!item || typeof item !== 'object') throw MEMO_MISS;
+  pushValBuf(buf, item.x);
+  pushValBuf(buf, item.y);
+  pushValBuf(buf, item.width);
+  pushValBuf(buf, item.w);
+  pushValBuf(buf, item.height);
+  pushValBuf(buf, item.h);
+  pushValBuf(buf, item.left);
+  pushValBuf(buf, item.top);
+  pushValBuf(buf, item.right);
+  pushValBuf(buf, item.bottom);
+  const c0 = item.clipRect;
+  const c1 = c0 !== undefined && c0 !== null ? c0 : item.clip;
+  const clip = c1 !== undefined && c1 !== null ? c1 : item.overflowClip;
+  if (clip !== undefined && clip !== null) {
+    if (buf.pos + 1 >= 8192) throw MEMO_MISS;
+    buf.pos = pushNum(buf, buf.pos, 110, 0);
+    pushValBuf(buf, clip.x);
+    pushValBuf(buf, clip.y);
+    pushValBuf(buf, clip.width);
+    pushValBuf(buf, clip.w);
+    pushValBuf(buf, clip.height);
+    pushValBuf(buf, clip.h);
+    pushValBuf(buf, clip.left);
+    pushValBuf(buf, clip.top);
+    pushValBuf(buf, clip.right);
+    pushValBuf(buf, clip.bottom);
+  }
+  pushValBuf(buf, item.localMatrix);
+  pushValBuf(buf, item.transform);
+  pushValBuf(buf, item.matrix);
+  pushOriginBuf(buf, item.transformOrigin);
+  pushOriginBuf(buf, item['transform-origin']);
+  pushOriginBuf(buf, item.origin);
+  for (let i = 14; i < PLAIN_STYLE_FIELDS.length; i += 1) pushValBuf(buf, item[PLAIN_STYLE_FIELDS[i]]);
+  pushSideTableRowVals(buf, item, undefined);
+}
+
+function pushLayoutValsBuf(buf, raw) {
+  if (!raw || typeof raw !== 'object') {
+    if (buf.pos + 2 >= 8192) throw MEMO_MISS;
+    buf.pos = pushNum(buf, buf.pos, 200, 0);
+    return;
+  }
+  const lenProp = raw.length;
+  const isList = Array.isArray(raw)
+    || (typeof lenProp === 'number' && typeof raw.width !== 'number' && typeof raw.w !== 'number');
+  if (!isList) {
+    if (buf.pos + 1 >= 8192) throw MEMO_MISS;
+    buf.pos = pushNum(buf, buf.pos, 201, 0);
+    pushBoxValsBuf(buf, raw);
+    return;
+  }
+  if (typeof raw.item === 'function') throw MEMO_MISS;
+  const rawLen = Number(lenProp);
+  const limit = Number.isFinite(rawLen) ? Math.min(Math.floor(rawLen), HIT1_MAX_BOXES) : 0;
+  if (buf.pos + 2 >= 8192) throw MEMO_MISS;
+  buf.pos = pushNum(buf, buf.pos, 202, limit);
+  for (let i = 0; i < limit; i += 1) {
+    const item = raw[i];
+    if (item && typeof item === 'object') {
+      if (buf.pos + 1 >= 8192) throw MEMO_MISS;
+      buf.pos = pushNum(buf, buf.pos, 1, 1);
+      pushBoxValsBuf(buf, item);
+    } else {
+      if (buf.pos + 1 >= 8192) throw MEMO_MISS;
+      buf.pos = pushNum(buf, buf.pos, 0, 0);
+    }
+  }
+}
+
+function pushOneSideTableRow(buf, sideTables, ref, preferV2Table) {
+  if (!Number.isFinite(ref) || ref < 0 || ref === 0xffffffff) return;
+  if (!sideTables || typeof sideTables !== 'object') {
+    buf.pos = pushNum(buf, buf.pos, 4, 0);
+    return;
+  }
+  const lookup = (table, idx) => {
+    if (!table) return undefined;
+    if (Array.isArray(table) || ArrayBuffer.isView(table)) return table[idx];
+    if (typeof table === 'function' || typeof table.get === 'function') throw MEMO_MISS;
+    if (typeof table === 'object' && Object.prototype.hasOwnProperty.call(table, idx)) return table[idx];
+    return undefined;
+  };
+  let row;
+  if (preferV2Table) {
+    row = lookup(sideTables.transforms, ref - 1);
+    if (row === undefined || row === null) row = lookup(sideTables.transform, ref - 1);
+  } else {
+    row = lookup(sideTables.transform, ref);
+    if (row === undefined || row === null) row = lookup(sideTables.transforms, ref);
+  }
+  if (row === undefined || row === null) {
+    buf.pos = pushNum(buf, buf.pos, 4, 0);
+    return;
+  }
+  buf.pos = pushNum(buf, buf.pos, 4, 1);
+  if (typeof row === 'string' || typeof row === 'number') {
+    pushValBuf(buf, row);
+    return;
+  }
+  if (typeof row !== 'object') throw MEMO_MISS;
+  if (Array.isArray(row) || ArrayBuffer.isView(row)) {
+    if (row.length < 6) throw MEMO_MISS;
+    for (let i = 0; i < 6; i += 1) pushValBuf(buf, row[i]);
+    return;
+  }
+  const m = row.matrix !== undefined && row.matrix !== null ? row.matrix : row;
+  if (Array.isArray(m) || ArrayBuffer.isView(m)) {
+    for (let i = 0; i < 6; i += 1) pushValBuf(buf, m[i]);
+    pushValBuf(buf, row.translatePercentX);
+    pushValBuf(buf, row.translatePercentY);
+    pushValBuf(buf, row.translatePercentCrossX);
+    pushValBuf(buf, row.translatePercentCrossY);
+    return;
+  }
+  pushValBuf(buf, m.a);
+  pushValBuf(buf, m.b);
+  pushValBuf(buf, m.c);
+  pushValBuf(buf, m.d);
+  pushValBuf(buf, m.tx !== undefined ? m.tx : m.e);
+  pushValBuf(buf, m.ty !== undefined ? m.ty : m.f);
+  pushValBuf(buf, row.translatePercentX);
+  pushValBuf(buf, row.translatePercentY);
+  pushValBuf(buf, row.translatePercentCrossX);
+  pushValBuf(buf, row.translatePercentCrossY);
+}
+
+function pushSideTableRowVals(buf, styleRaw, sideTables) {
+  if (typeof styleRaw.transform === 'number') pushOneSideTableRow(buf, sideTables, styleRaw.transform, false);
+  if (typeof styleRaw.transformRef === 'number') pushOneSideTableRow(buf, sideTables, styleRaw.transformRef, false);
+}
+
+function pushStyleOriginAndSideBuf(buf, styleRaw, sideTables) {
+  pushValBuf(buf, styleRaw.transform);
+  pushValBuf(buf, styleRaw.transformRef);
+  if (typeof styleRaw.transform === 'number' || typeof styleRaw.transformRef === 'number') {
+    pushSideTableRowVals(buf, styleRaw, sideTables);
+  }
+  pushOriginBuf(buf, styleRaw.transformOrigin);
+  pushOriginBuf(buf, styleRaw['transform-origin']);
+  pushOriginBuf(buf, styleRaw.origin);
+  const be = styleRaw.boxExtras;
+  if (be && typeof be === 'object') {
+    buf.pos = pushNum(buf, buf.pos, 1, 0);
+    pushOriginBuf(buf, be.transformOrigin);
+  } else {
+    buf.pos = pushNum(buf, buf.pos, 0, 0);
+  }
+}
+
+function pushStyleValsBuf(buf, styleRaw, sideTables) {
+  if (!styleRaw || typeof styleRaw !== 'object') {
+    buf.pos = pushNum(buf, buf.pos, 0, 0);
+    return;
+  }
+  if (isV2StyleSource(styleRaw)) {
+    const words = v2WordsOf(styleRaw);
+    if (!words) throw MEMO_MISS;
+    const ref = words[110] >>> 0;
+    if (ref !== 0 && ref !== HIT1_AUX_NONE) {
+      if (!sideTables || typeof sideTables !== 'object') {
+        buf.pos = pushNum(buf, buf.pos, 4, 0);
+      } else {
+        const table = sideTables.transforms;
+        if (table && (typeof table.get === 'function' || typeof table === 'function')) throw MEMO_MISS;
+        pushOneSideTableRow(buf, { transforms: table }, ref, true);
+      }
+    }
+    if (buf.pos + 130 >= 8192) throw MEMO_MISS;
+    buf.pos = pushNum(buf, buf.pos, 1, 0);
+    for (let i = 0; i < STYLE_RECORD_V2_STRIDE_WORDS; i += 1) {
+      buf.nums[buf.pos] = words[i] >>> 0;
+      buf.tags[buf.pos] = 30;
+      buf.pos += 1;
+    }
+    pushValBuf(buf, styleRaw.fontSize);
+    pushStyleOriginAndSideBuf(buf, styleRaw, sideTables);
+    return;
+  }
+  if (isTypedStyleRow(styleRaw)) {
+    buf.pos = pushNum(buf, buf.pos, 2, 0);
+    pushValBuf(buf, styleRaw.fontSize);
+    pushStyleOriginAndSideBuf(buf, styleRaw, sideTables);
+    return;
+  }
+  buf.pos = pushNum(buf, buf.pos, 3, 0);
+  for (let i = 0; i < PLAIN_STYLE_FIELDS.length; i += 1) pushValBuf(buf, styleRaw[PLAIN_STYLE_FIELDS[i]]);
+  pushStyleOriginAndSideBuf(buf, styleRaw, sideTables);
+}
+
+function sameValList(buf, entry) {
+  const n = buf.pos;
+  if (entry.numLen !== n) return false;
+  const en = entry.nums;
+  const et = entry.tags;
+  const enStr = entry.strIds;
+  let sIdx = 0;
+  for (let i = 0; i < n; i += 1) {
+    if (et[i] !== buf.tags[i] || en[i] !== buf.nums[i]) return false;
+    if (buf.tags[i] === 20) {
+      if (enStr[sIdx] !== buf.nums[i]) return false;
+      sIdx += 1;
+    }
+  }
+  return entry.strIdsLen === buf.strN && sameStringRefs(entry.strs, buf.str, buf.strN);
+}
+
+function sameStringRefs(a, b, n) {
+  for (let i = 0; i < n; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function snapshotValBuf(buf) {
+  const strIds = [];
+  for (let i = 0; i < buf.pos; i += 1) if (buf.tags[i] === 20) strIds.push(buf.nums[i]);
+  return {
+    nums: buf.nums.slice(0, buf.pos),
+    tags: buf.tags.slice(0, buf.pos),
+    numLen: buf.pos,
+    strs: buf.str.slice(0, buf.strN),
+    strIds: Int32Array.from(strIds),
+    strIdsLen: strIds.length,
+  };
+}
+
+function memoSideTablesSame(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  return a.transform === b.transform && a.transforms === b.transforms;
+}
+
+function copyV2WordsSnapshot(styleRaw) {
+  const words = v2WordsOf(styleRaw);
+  if (!words) return null;
+  const out = new Uint32Array(STYLE_RECORD_V2_STRIDE_WORDS);
+  for (let i = 0; i < STYLE_RECORD_V2_STRIDE_WORDS; i += 1) out[i] = words[i] >>> 0;
+  return out;
+}
+
+function memoV2WordsEqual(saved, current) {
+  if (!saved) return true;
+  if (!current) return false;
+  for (let i = 0; i < STYLE_RECORD_V2_STRIDE_WORDS; i += 1) {
+    if (saved[i] !== (current[i] >>> 0)) return false;
+  }
+  return true;
+}
+
+function packHit1Memo(doc, options = {}) {
+  if (!doc || typeof doc !== 'object') return packHit1(doc, options);
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.getStyleRecordV2 !== undefined
+    || opts.styleRecordV2SideTables !== undefined
+    || opts.getStyleRecordV2SideTables !== undefined) {
+    return packHit1(doc, opts);
+  }
+  try {
+    return packHit1MemoInner(doc, opts);
+  } catch (err) {
+    if (err === MEMO_MISS) return packHit1(doc, opts);
+    throw err;
+  }
+}
+
+function packHit1MemoInner(doc, opts) {
+  const customLayoutOf = typeof opts.getLayoutOf === 'function' ? opts.getLayoutOf : null;
+  const styleOf = typeof opts.styleOf === 'function' ? opts.styleOf : null;
+  const boxExtrasFn = typeof opts.boxExtrasOf === 'function'
+    ? opts.boxExtrasOf
+    : (typeof opts.getBoxExtras === 'function' ? opts.getBoxExtras : null);
+  const sideTables = resolveSideTables(opts, doc);
+
+  let docList = scenePackMemo.get(doc);
+  if (!docList) {
+    docList = [];
+    scenePackMemo.set(doc, docList);
+  }
+  let entry = null;
+  for (let i = 0; i < docList.length; i += 1) {
+    const e = docList[i];
+    if (e.getLayoutOf === customLayoutOf
+      && e.styleOf === styleOf
+      && e.boxExtrasOf === boxExtrasFn
+      && memoSideTablesSame(e.sideTables, sideTables)) {
+      entry = e;
+      break;
+    }
+  }
+
+  const fullPack = () => {
+    const packed = packHit1(doc, opts);
+    const fresh = {
+      packed,
+      getLayoutOf: customLayoutOf,
+      styleOf,
+      boxExtrasOf: boxExtrasFn,
+      sideTables,
+    };
+    const oldIdx = entry ? docList.indexOf(entry) : -1;
+    if (oldIdx >= 0) docList.splice(oldIdx, 1);
+    docList.push(fresh);
+    if (docList.length > SCENE_MEMO_MAX_ENTRIES_PER_DOC) docList.shift();
+    entry = fresh;
+    return packed;
+  };
+
+  if (!entry) return fullPack();
+
+  const cached = entry.packed;
+  const cw = cached.words;
+  const nodeOffset = cw[5] >>> 0;
+  const styleOffset = cw[9] >>> 0;
+  const boxOffset = cw[11] >>> 0;
+  const transformOffset = cw[13] >>> 0;
+
+  const layoutFn = (node) => (customLayoutOf ? safeCall(() => customLayoutOf(node), null) : defaultHitLayoutOf(doc, node));
+  const styleFn = (node) => {
+    let provided;
+    let usedProvider = false;
+    if (styleOf) {
+      usedProvider = true;
+      provided = safeCall(() => styleOf(node), null);
+    }
+    const nodeV2 = safeGetProp(node, 'styleRecordV2');
+    if (isV2StyleSource(nodeV2) && (!usedProvider || provided === nodeV2)) return nodeV2;
+    if (!usedProvider) {
+      const inline = safeGetProp(node, 'style');
+      if (inline && typeof inline === 'object') return inline;
+      return null;
+    }
+    return provided;
+  };
+
+  const memoScratch = { nums: memoScratchNums, tags: memoScratchTags, str: memoScratchStr, pos: 0, strN: 0 };
+  const styleCache = new Map();
+  const styleParts = [];
+  const boxParts = [];
+  const transformParts = [];
+  const nodeParts = [];
+  const childRowsOut = [];
+  const onPath = new Set();
+  let visited = 0;
+  let ok = true;
+
+  const pushStyle = (styleRaw, effVisHidden, effPtrNone, rowOverride, synthetic) => {
+    const cacheOwner = synthetic ? null : styleRaw;
+    const key = (effVisHidden ? 1 : 0) | (effPtrNone ? 2 : 0);
+    let perStyle = styleCache.get(cacheOwner);
+    if (!perStyle) {
+      perStyle = new Map();
+      styleCache.set(cacheOwner, perStyle);
+    }
+    const hit = perStyle.get(key);
+    if (hit !== undefined) return hit;
+    const row = rowOverride || (desc.kind === 'v2'
+      ? (desc.downcast ? downcastV2Row(desc.words) : copyV2Row(desc.words))
+      : encodeMappedStyleRow(desc, effVisHidden, effPtrNone));
+    const idx = styleParts.length;
+    styleParts.push(row);
+    perStyle.set(key, idx);
+    return idx;
+  };
+
+  const computeSelf = (node, kind, ctx, styleRaw, desc, rawLayout) => {
+    const isText = kind === 'text';
+    const tag = isText ? '' : tagLowerOf(node);
+    const effVisHidden = desc && desc.explicitVisHidden !== null ? desc.explicitVisHidden : ctx.effVisHidden;
+    const effPtrNone = desc && desc.explicitPtrNone !== null ? desc.explicitPtrNone : ctx.effPtrNone;
+    const childCtx = { effVisHidden, effPtrNone, parentRawStyle: styleRaw };
+
+    if (desc && desc.displayNone) {
+      const row = desc.kind === 'v2' ? (desc.downcast ? downcastV2Row(desc.words) : copyV2Row(desc.words)) : encodeMappedStyleRow(desc, effVisHidden, effPtrNone);
+      return { mode: 1, kind: isText ? HIT1_NODE_KIND_TEXT : HIT1_NODE_KIND_ELEMENT, flags: isText ? HIT1_NODE_FLAG_TEXT : 0, styleRaw, row, effVisHidden, effPtrNone, synthetic: false, prebuiltBoxes: null, tRow: null, ctx };
+    }
+    if (!isText && desc && desc.displayContents) {
+      const row = desc.kind === 'v2' ? (desc.downcast ? downcastV2Row(desc.words) : copyV2Row(desc.words)) : encodeMappedStyleRow(desc, effVisHidden, effPtrNone);
+      return { mode: 2, kind: HIT1_NODE_KIND_ELEMENT, flags: 0, styleRaw, row, effVisHidden, effPtrNone, synthetic: false, prebuiltBoxes: null, tRow: null, ctx: childCtx };
+    }
+
+    const extracted = extractBoxes(rawLayout);
+    if (isText && (!extracted || extracted.boxes.length === 0)) return { mode: 0 };
+    const boxes = extracted ? extracted.boxes : null;
+    const rawFirst = extracted ? extracted.rawFirst : null;
+    const extras = !isText && boxExtrasFn ? safeCall(() => boxExtrasFn(node), null) : null;
+    const extrasObj = extras && typeof extras === 'object' ? extras : null;
+
+    let flags = isText ? HIT1_NODE_FLAG_TEXT : 0;
+    if (!isText) {
+      if (isHiddenNode(node, tag)) {
+        flags |= HIT1_NODE_FLAG_HIDDEN_ATTR;
+        if (tag === 'input') flags |= HIT1_NODE_FLAG_HIDDEN_INPUT;
+      }
+      if (NEVER_RENDERED_TAGS.has(tag)) flags |= HIT1_NODE_FLAG_DISPLAY_NONE;
+      if (desc) {
+        if (desc.isolation) flags |= HIT1_NODE_FLAG_STACKING_ISOLATION;
+        if (desc.kind === 'plain' && desc.transformCtxFlag) flags |= HIT1_NODE_FLAG_STACKING_TRANSFORM;
+      }
+    }
+
+    const firstBox = boxes ? boxes[0] : null;
+    let radii = [0, 0, 0, 0];
+    if (firstBox && styleRaw && typeof styleRaw === 'object') {
+      if (!(desc && (desc.kind === 'v2' || desc.kind === 'typed-unreadable'))) {
+        radii = resolvePlainRadii(styleRaw, isText ? null : extrasObj, rawFirst, firstBox);
+      }
+    } else if (firstBox && !styleRaw) {
+      radii = resolvePlainRadii(null, isText ? null : extrasObj, rawFirst, firstBox);
+    }
+
+    const prebuiltBoxes = [];
+    if (boxes) {
+      let accepted = 0;
+      for (let i = 0; i < boxes.length; i += 1) {
+        const tmp = [];
+        if (packBoxRow(0, accepted, boxes[i], tmp)) {
+          tmp[0][1] = accepted >>> 0;
+          prebuiltBoxes.push(tmp[0]);
+          accepted += 1;
+        }
+      }
+    }
+    if (isText && prebuiltBoxes.length === 0) return { mode: 0 };
+
+    let row = null;
+    let synthetic = false;
+    if (desc) {
+      if (desc.kind === 'plain') desc.radius = radii;
+      row = desc.kind === 'v2' ? (desc.downcast ? downcastV2Row(desc.words) : copyV2Row(desc.words)) : encodeMappedStyleRow(desc, effVisHidden, effPtrNone);
+    } else if (radii.some((r) => r > 0)) {
+      synthetic = true;
+      const syn = analyzePlainStyle({});
+      syn.radius = radii;
+      row = encodeMappedStyleRow(syn, effVisHidden, effPtrNone);
+    }
+
+    let tRow = null;
+    const distinct = !isText || (styleRaw !== null && styleRaw !== undefined && styleRaw !== ctx.parentRawStyle);
+    if (firstBox && distinct) {
+      const spec = resolveNodeTransform(node, rawFirst, styleRaw, desc, null, firstBox, extrasObj, sideTables);
+      if (spec) tRow = encodeTransformRow(spec);
+    }
+
+    return {
+      mode: 3,
+      kind: isText ? HIT1_NODE_KIND_TEXT : HIT1_NODE_KIND_ELEMENT,
+      flags,
+      styleRaw,
+      row,
+      synthetic,
+      effVisHidden,
+      effPtrNone,
+      prebuiltBoxes,
+      tRow,
+      ctx: isText ? ctx : childCtx,
+    };
+  };
+
+  const visit = (node, parentRow, depth, ctx, siblings) => {
+    if (!ok || !node || typeof node !== 'object') return;
+    if (depth > HIT1_MAX_CHAIN_DEPTH || visited >= HIT1_MAX_VISITED || onPath.has(node)) return;
+    visited += 1;
+    if (nodeParts.length >= HIT1_MAX_NODES) { ok = false; return; }
+    const nt = safeGetProp(node, 'nodeType');
+    if (nt === 9 || nt === 11) {
+      const idx = emitNodeRow(node, parentRow, HIT1_NODE_KIND_DOCUMENT, 0, HIT1_AUX_NONE, 0, 0, HIT1_AUX_NONE);
+      if (idx < 0) return;
+      siblings.push(idx);
+      visitChildren(node, idx, depth, ctx);
+    } else if (nt === 8) {
+      const idx = emitNodeRow(node, parentRow, HIT1_NODE_KIND_COMMENT, 0, HIT1_AUX_NONE, 0, 0, HIT1_AUX_NONE);
+      if (idx < 0) return;
+      siblings.push(idx);
+    } else if (nt === 3) {
+      visitMemoElement(node, parentRow, depth, ctx, siblings, 'text');
+    } else if (nt === 1) {
+      const tag = tagLowerOf(node);
+      if (tag === 'template') {
+        const idx = emitNodeRow(node, parentRow, HIT1_NODE_KIND_ELEMENT, HIT1_NODE_FLAG_DISPLAY_NONE, HIT1_AUX_NONE, 0, 0, HIT1_AUX_NONE);
+        if (idx < 0) return;
+        siblings.push(idx);
+        return;
+      }
+      visitMemoElement(node, parentRow, depth, ctx, siblings, 'element');
+    }
+  };
+
+  const emitNodeRow = (node, parentRow, kind, flags, styleRow, boxStart, bCount, transformRow) => {
+    const index = nodeParts.length;
+    if (index >= cached.nodeCount || cached.nodes[index] !== node) { ok = false; return -1; }
+    const row = [parentRow, 0, 0, index, styleRow, boxStart, bCount, kind, flags, transformRow];
+    nodeParts.push(row);
+    return index;
+  };
+
+  const visitMemoElement = (node, parentRow, depth, ctx, siblings, kind) => {
+    const styleRaw = styleFn(node);
+    const preDesc = analyzeStyleSource(styleRaw);
+    const displayNone = !!(preDesc && preDesc.displayNone);
+    const rawLayout = displayNone ? null : layoutFn(node);
+    memoScratch.pos = 0;
+    memoScratch.strN = 0;
+    if (kind === 'element') {
+      const tag = tagLowerOf(node);
+      memoScratch.pos = pushNum(memoScratch, memoScratch.pos, 400, 0);
+      pushValBuf(memoScratch, tag);
+      memoScratch.pos = pushNum(memoScratch, memoScratch.pos, 401, isHiddenNode(node, tag) ? 1 : 0);
+    }
+    pushStyleValsBuf(memoScratch, styleRaw, sideTables);
+    pushValBuf(memoScratch, node.localMatrix);
+    pushValBuf(memoScratch, node.transform);
+    pushValBuf(memoScratch, node.matrix);
+    pushOriginBuf(memoScratch, node.transformOrigin);
+    pushOriginBuf(memoScratch, node['transform-origin']);
+    pushOriginBuf(memoScratch, node.origin);
+    pushLayoutValsBuf(memoScratch, rawLayout);
+    if (kind === 'element') {
+      const extras = !displayNone && boxExtrasFn ? safeCall(() => boxExtrasFn(node), null) : null;
+      if (extras && typeof extras === 'object') {
+        memoScratch.pos = pushNum(memoScratch, memoScratch.pos, 1, 1);
+        pushBoxValsBuf(memoScratch, extras);
+      } else {
+        memoScratch.pos = pushNum(memoScratch, memoScratch.pos, 0, 0);
+      }
+    }
+    const ctxKey = (ctx.effVisHidden ? 1 : 0) | (ctx.effPtrNone ? 2 : 0) | (kind === 'text' ? (ctx.parentRawStyle === styleRaw ? 4 : 8) : 0);
+
+    let variants = nodeContribCache.get(node);
+    if (!variants) {
+      variants = [];
+      nodeContribCache.set(node, variants);
+    }
+    let found = null;
+    for (let i = 0; i < variants.length; i += 1) {
+      const v = variants[i];
+      if (v.kind === kind
+        && v.styleRaw === styleRaw
+        && v.ctxKey === ctxKey
+        && v.layoutOf === customLayoutOf
+        && v.boxExtrasFn === boxExtrasFn
+        && sameValList(memoScratch, v.snap)) {
+        found = v;
+        break;
+      }
+    }
+
+    let self;
+    if (found && memoV2WordsEqual(found.v2Words, isV2StyleSource(styleRaw) ? v2WordsOf(styleRaw) : null)) {
+      self = found.self;
+    } else {
+      self = computeSelf(node, kind, ctx, styleRaw, preDesc, rawLayout);
+      const nextV = {
+        kind,
+        styleRaw,
+        ctxKey,
+        layoutOf: customLayoutOf,
+        boxExtrasFn,
+        snap: snapshotValBuf(memoScratch),
+        v2Words: isV2StyleSource(styleRaw) ? copyV2WordsSnapshot(styleRaw) : null,
+        self,
+      };
+      variants[0] = nextV;
+    }
+
+    if (self.mode === 0) return;
+    let styleRow = HIT1_AUX_NONE;
+    if (self.row) {
+      const owner = self.synthetic ? node : self.styleRaw;
+      styleRow = pushStyle(owner, self.effVisHidden, self.effPtrNone, self.row, self.synthetic);
+    }
+
+    const nodeRowIndex = nodeParts.length;
+    const boxStart = boxParts.length;
+    let bCount = 0;
+    if (self.prebuiltBoxes) {
+      for (let i = 0; i < self.prebuiltBoxes.length; i += 1) {
+        const copy = new Uint32Array(HIT1_BOX_STRIDE_U32);
+        copy.set(self.prebuiltBoxes[i]);
+        copy[0] = nodeRowIndex >>> 0;
+        boxParts.push(copy);
+        bCount += 1;
+      }
+    }
+
+    let transformRow = HIT1_AUX_NONE;
+    if (self.tRow) {
+      transformRow = transformParts.length;
+      transformParts.push(self.tRow);
+    }
+
+    const rowIndex = emitNodeRow(node, parentRow, self.kind, self.flags, styleRow, boxStart, bCount, transformRow);
+    if (rowIndex < 0) return;
+    siblings.push(rowIndex);
+    if (self.mode === 2 || self.mode === 3) visitChildren(node, rowIndex, depth, self.ctx);
+  };
+
+  const visitChildren = (node, parentRow, depth, ctx) => {
+    if (!ok) return;
+    const snapshot = snapshotChildNodes(node);
+    if (!snapshot || onPath.has(node)) return;
+    onPath.add(node);
+    try {
+      const childRows = [];
+      for (let i = 0; i < snapshot.length && ok; i += 1) visit(snapshot[i], parentRow, depth + 1, ctx, childRows);
+      if (!ok) return;
+      const start = childRowsOut.length;
+      for (let i = 0; i < childRows.length; i += 1) childRowsOut.push(childRows[i]);
+      nodeParts[parentRow][1] = start;
+      nodeParts[parentRow][2] = childRows.length;
+    } finally {
+      onPath.delete(node);
+    }
+  };
+
+  const roots = rootNodesOf(doc);
+  const rootRows = [];
+  if (roots) {
+    for (let i = 0; i < roots.length && ok; i += 1) {
+      visit(roots[i], -1, 0, { effVisHidden: false, effPtrNone: false, parentRawStyle: null }, rootRows);
+    }
+  }
+
+  if (!ok
+    || nodeParts.length !== cached.nodeCount
+    || styleParts.length !== cached.styleCount
+    || boxParts.length !== cached.boxCount
+    || transformParts.length !== cached.transformCount
+    || childRowsOut.length !== (cw[6] >>> 0)) {
+    return fullPack();
+  }
+
+  // Exact packHit1 layout math: zero-section offsets collapse to 0 in the header.
+  const n = nodeParts.length;
+  const childCount = childRowsOut.length;
+  const styleCount = styleParts.length;
+  const boxCount = boxParts.length;
+  const transformCount = transformParts.length;
+  const childOffsetRaw = nodeOffset + n * HIT1_NODE_STRIDE_U32;
+  const styleOffsetRaw = childOffsetRaw + childCount;
+  const boxOffsetRaw = styleOffsetRaw + styleCount * HIT1_STYLE_STRIDE_U32;
+  const transformOffsetRaw = boxOffsetRaw + boxCount * HIT1_BOX_STRIDE_U32;
+  const total = transformOffsetRaw + transformCount * HIT1_TRANSFORM_STRIDE_U32;
+  if (total !== cw.length) return fullPack();
+  const childOff = childCount === 0 ? 0 : childOffsetRaw;
+  const styleOff = styleCount === 0 ? 0 : styleOffsetRaw;
+  const boxOff = boxCount === 0 ? 0 : boxOffsetRaw;
+  const transformOff = transformCount === 0 ? 0 : transformOffsetRaw;
+
+  const candidate = new Uint32Array(total);
+  candidate[0] = HIT1_MAGIC;
+  candidate[1] = HIT1_VERSION;
+  candidate[2] = transformCount > 0 ? HIT1_FLAG_HAS_TRANSFORMS : 0;
+  candidate[3] = total >>> 0;
+  candidate[4] = n >>> 0;
+  candidate[5] = nodeOffset;
+  candidate[6] = childCount >>> 0;
+  candidate[7] = childOff;
+  candidate[8] = styleCount >>> 0;
+  candidate[9] = styleOff;
+  candidate[10] = boxCount >>> 0;
+  candidate[11] = boxOff;
+  candidate[12] = transformCount >>> 0;
+  candidate[13] = transformOff;
+  candidate[14] = 0;
+  candidate[15] = 0;
+
+  let cur = nodeOffset;
+  for (let i = 0; i < n; i += 1) {
+    const r = nodeParts[i];
+    candidate[cur] = r[0] >= 0 ? r[0] >>> 0 : HIT1_AUX_NONE;
+    candidate[cur + 1] = r[1] >>> 0;
+    candidate[cur + 2] = r[2] >>> 0;
+    candidate[cur + 3] = r[3] >>> 0;
+    candidate[cur + 4] = r[4] >>> 0;
+    candidate[cur + 5] = r[5] >>> 0;
+    candidate[cur + 6] = r[6] >>> 0;
+    candidate[cur + 7] = r[7] >>> 0;
+    candidate[cur + 8] = r[8] >>> 0;
+    candidate[cur + 9] = r[9] >>> 0;
+    cur += HIT1_NODE_STRIDE_U32;
+  }
+  if (childCount > 0) candidate.set(childRowsOut, childOffsetRaw);
+  cur = styleOffsetRaw;
+  for (let i = 0; i < styleCount; i += 1) {
+    candidate.set(styleParts[i], cur);
+    cur += HIT1_STYLE_STRIDE_U32;
+  }
+  cur = boxOffsetRaw;
+  for (let i = 0; i < boxCount; i += 1) {
+    candidate.set(boxParts[i], cur);
+    cur += HIT1_BOX_STRIDE_U32;
+  }
+  cur = transformOffsetRaw;
+  for (let i = 0; i < transformCount; i += 1) {
+    candidate.set(transformParts[i], cur);
+    cur += HIT1_TRANSFORM_STRIDE_U32;
+  }
+
+  for (let i = 0; i < total; i += 1) {
+    if (candidate[i] !== cw[i]) return fullPack();
+  }
+  return cached;
+}
+
+Object.defineProperty(packHit1, PACKED_SCENE_MEMO_KEY, {
+  value: packHit1Memo,
+  enumerable: false,
+  configurable: false,
+  writable: false,
+});
