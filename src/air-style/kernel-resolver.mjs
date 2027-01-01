@@ -2490,7 +2490,7 @@ function buildFacade(options, binding) {
     let customPropsDecoded = cacheEntry !== null ? cacheEntry.customPropsDecoded : undefined;
     let extrasCaptureFailed = false;
     let customPropsCaptureFailed = false;
-    let sgp1Rows = null;
+    let sgp1Rows = cacheEntry !== null ? cacheEntry.sgp1Rows : null;
     if (cacheEntry === null) {
       try {
         const sgp1Exp = exportsObject();
