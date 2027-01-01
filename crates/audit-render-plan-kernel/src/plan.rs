@@ -4282,7 +4282,14 @@ impl<'a> Walker<'a> {
         } else {
             0
         };
+        // JS `paintBoxSurface`: under `background-clip: text` the background
+        // color, gradient layers and image layers paint through the glyphs
+        // only (the gradient stays metadata on the glyph items), so no
+        // full-box background surface is emitted; the border box still paints.
+        let clip_text = style.background_clip_text;
         let bg_visible = style.bg_color[3] > 0.0;
+        let bg_paint = bg_visible && !clip_text;
+        let gradient = if clip_text { None } else { gradient };
         let box_radius = resolve_box_radii(style, rect);
 
         #[cfg(feature = "abi-v2")]
@@ -4314,7 +4321,7 @@ impl<'a> Walker<'a> {
         #[cfg(all(feature = "abi-v2", not(feature = "abi-v5")))]
         if let Some(layers) = extras.bg_layers {
             if !layers.is_empty() {
-                if bg_visible {
+                if bg_paint {
                     let mut fill = style.bg_color;
                     fill[3] = clamp01(fill[3] * opacity);
                     self.push_box_item(
@@ -4342,21 +4349,23 @@ impl<'a> Walker<'a> {
                         .map(|r| (r - 1) as f64)
                         .unwrap_or(-1.0)
                 };
-                for layer in layers.iter().rev() {
-                    self.emit_gradient_item(
-                        node_id,
-                        single_aux,
-                        &layer.gradient,
-                        &box_radius,
-                        rect,
-                        screen,
-                        clip,
-                        opacity,
-                        matrix,
-                        transform_origin,
-                        Some(layer.flags),
-                        layer.geometry,
-                    );
+                if !clip_text {
+                    for layer in layers.iter().rev() {
+                        self.emit_gradient_item(
+                            node_id,
+                            single_aux,
+                            &layer.gradient,
+                            &box_radius,
+                            rect,
+                            screen,
+                            clip,
+                            opacity,
+                            matrix,
+                            transform_origin,
+                            Some(layer.flags),
+                            layer.geometry,
+                        );
+                    }
                 }
                 if border_visible {
                     self.emit_border_only_box(
@@ -4399,7 +4408,7 @@ impl<'a> Walker<'a> {
         #[cfg(feature = "abi-v6")]
         if let Some(layers) = extras.bg_layers {
             if !layers.is_empty() && self.s2f_take_layer_path(layers, extras) {
-                if bg_visible {
+                if bg_paint {
                     let mut fill = style.bg_color;
                     fill[3] = clamp01(fill[3] * opacity);
                     self.push_box_item(
@@ -4429,6 +4438,9 @@ impl<'a> Walker<'a> {
                 };
                 let layer_count = layers.len() as u32;
                 for (index, layer) in layers.iter().enumerate().rev() {
+                    if clip_text {
+                        break;
+                    }
                     match layer {
                         s2f::S2fLayerPlan::Gradient(layer) => {
                             if let Some(tiles) = &layer.tiles {
@@ -4598,7 +4610,7 @@ impl<'a> Walker<'a> {
         #[cfg(all(feature = "abi-v5", not(feature = "abi-v6")))]
         if let Some(layers) = extras.bg_layers {
             if !layers.is_empty() && self.s2d_take_layer_path(layers, extras) {
-                if bg_visible {
+                if bg_paint {
                     let mut fill = style.bg_color;
                     fill[3] = clamp01(fill[3] * opacity);
                     self.push_box_item(
@@ -4628,6 +4640,9 @@ impl<'a> Walker<'a> {
                 };
                 let layer_count = layers.len() as u32;
                 for (index, layer) in layers.iter().enumerate().rev() {
+                    if clip_text {
+                        break;
+                    }
                     match layer {
                         BackgroundLayerPlan::Gradient(layer) => {
                             self.emit_gradient_item(
@@ -4785,7 +4800,7 @@ impl<'a> Walker<'a> {
         // the JS page-0 placeholder quad. Item order mirrors JS: image item,
         // border-only box, inset shadows, node SVG/IMG quads.
         #[cfg(feature = "abi-v5")]
-        if let Some(res) = extras.legacy_bg_image {
+        if let Some(res) = extras.legacy_bg_image.filter(|_| !clip_text) {
             let uv = res.uv_or_default();
             let meta_flags = if res.row_id == 0 {
                 s2d::IMAGE_ITEM_FLAG_PLACEHOLDER
@@ -4886,7 +4901,7 @@ impl<'a> Walker<'a> {
             return;
         }
 
-        let mut fill = if bg_visible {
+        let mut fill = if bg_paint {
             style.bg_color
         } else {
             crate::TRANSPARENT
@@ -4903,7 +4918,7 @@ impl<'a> Walker<'a> {
         } else {
             0.0
         };
-        let role = if bg_visible {
+        let role = if bg_paint {
             ROLE_CODE_BACKGROUND
         } else {
             ROLE_CODE_BORDER

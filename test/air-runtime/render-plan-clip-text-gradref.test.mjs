@@ -13,8 +13,10 @@
 //     clipTextGradient text-meta row and the kernel build succeeds;
 //   - glyph items carry the decoded textGradient (kind linear, 90deg, the two
 //     gradient stops) instead of a faked solid color;
-//   - the background is kept: the plan still paints its gradient background
-//     items (nothing is dropped);
+//   - the background surface is suppressed: no background gradient item and
+//     no background box is emitted for the clipped element (JS
+//     `paintBoxSurface` paints the gradient through the glyphs only), while
+//     the bgGeometry metadata still records clip=text;
 //   - multi-layer background lists (2 gradients), url layers, and non-gradient
 //     layers stay fail-closed with `background-clip-text-layers`;
 //   - an undecodable gradient side-table ref stays fail-closed.
@@ -170,8 +172,19 @@ test('M268 clip:text gradRef: single linear-gradient background stages a text gr
   try {
     const out = adapter.buildPlan(fixture.input);
     assert.ok(out.items.length > 0, 'kernel emitted items');
+    const cardId = fixture.card.nodeId;
     const gradientItems = out.items.filter((item) => item.role === 'gradient');
-    assert.ok(gradientItems.length > 0, 'background gradient is kept (never dropped)');
+    assert.equal(gradientItems.length, 0, 'background-clip:text suppresses the background gradient surface');
+    const backgroundItems = out.items.filter((item) => item.role === 'background');
+    assert.equal(
+      backgroundItems.filter((item) => item.nodeId === cardId).length,
+      0,
+      'no background box surface for the clipped element',
+    );
+    const cardBoxItems = out.items.filter(
+      (item) => item.nodeId === cardId && (item.role === 'background' || item.role === 'gradient' || item.role === 'background-image'),
+    );
+    assert.equal(cardBoxItems.length, 0, 'clipped element emits no full-box background item');
     const textItems = out.items.filter((item) => item.role === 'glyph' || item.role === 'text');
     assert.ok(textItems.length > 0, 'text paint items emitted');
     const withGradient = out.items.filter((item) => item.textGradient);
@@ -182,6 +195,11 @@ test('M268 clip:text gradRef: single linear-gradient background stages a text gr
     assert.equal(gradient.stops.length, 2, 'both gradient stops staged');
     assert.deepEqual(gradient.stops[0].color, [1, 0, 0, 1], 'first stop color is red (never a faked solid color)');
     assert.deepEqual(gradient.stops[1].color, [0, 0, 1, 1], 'second stop color is blue');
+    const geomRows = (out.bgGeometryRows || []).filter((row) => row.nodeId === cardId);
+    assert.equal(geomRows.length, 1, 'bgGeometry metadata row still emitted for the clipped element');
+    assert.equal(geomRows[0].clip, 4, 'bgGeometry clip stays background-clip:text (code 4)');
+    assert.equal(geomRows[0].clipText, true, 'bgGeometry clipText flag stays true');
+    assert.notEqual(geomRows[0].flags & 8, 0, 'BG_GEOMETRY_FLAG_CLIP_TEXT bit stays set');
   } finally {
     adapter.dispose();
   }
