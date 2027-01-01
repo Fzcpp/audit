@@ -516,6 +516,20 @@ function prescriptsFnv1a32(text) {
   return hash >>> 0;
 }
 
+function prescriptsParsedHash(moduleUrl, parsed) {
+  if (!parsed || typeof parsed !== 'object') return null;
+  return prescriptsFnv1a32(JSON.stringify([
+    moduleUrl,
+    parsed.code,
+    parsed.imports,
+    parsed.dependencies,
+    parsed.localExports,
+    parsed.exportSpecs,
+    parsed.staticExportNames,
+    parsed.passthrough,
+  ]));
+}
+
 function prescriptsIsStr(value) {
   return typeof value === 'string';
 }
@@ -848,6 +862,8 @@ function matchPrescriptEntry(index, source, runtimeUrl, allowDynamicImport) {
     if (entry.sourceLength !== source.length) continue;
     if (typeof entry.sourceHash !== 'number' || (entry.sourceHash >>> 0) !== entry.sourceHash) continue;
     if (!isValidSidecarParsed(entry.parsed)) continue;
+    if (typeof entry.parsedHash !== 'number' || (entry.parsedHash >>> 0) !== entry.parsedHash) continue;
+    if (prescriptsParsedHash(entry.url, entry.parsed) !== entry.parsedHash) continue;
     if (hashChecked === null) hashChecked = prescriptsFnv1a32(source);
     if (hashChecked !== entry.sourceHash) continue;
     matches.push(entry);

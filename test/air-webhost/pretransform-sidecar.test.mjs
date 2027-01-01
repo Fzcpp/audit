@@ -48,8 +48,22 @@ function makeEntry({ source, url, allowDynamicImport = true, mutate = null, pars
     sourceLength: source.length,
     byteLength: Buffer.byteLength(source, 'utf8'),
     allowDynamicImport,
+    parsedHash: parsedHashOf(url, parsed),
     parsed,
   };
+}
+
+function parsedHashOf(url, parsed) {
+  return fnv1a32(JSON.stringify([
+    url,
+    parsed.code,
+    parsed.imports,
+    parsed.dependencies,
+    parsed.localExports,
+    parsed.exportSpecs,
+    parsed.staticExportNames,
+    parsed.passthrough,
+  ]));
 }
 
 function setupRuntime(html, { baseUrl, files = {}, sidecarFetch, sidecarPayload = null, useWinFetch = false, fetchImpl = null }) {
@@ -399,8 +413,7 @@ test('allowDynamicImport=false never consumes sidecar and runtime rejects dynami
   const source = 'import("./lazy.js").then((m) => { globalThis.__lazyLoaded = m.v; }); export const kind = "dyn";\n';
   const lazySource = 'export const v = 123;\n';
   const url = `${BUILD_ORIGIN}/alpha/game/game.js`;
-  const entry = makeEntry({ source, url });
-  entry.parsed.code += '\n;globalThis.__dynSidecarMarker = true;\n';
+  const entry = makeEntry({ source, url, mutate: (p) => { p.code += '\n;globalThis.__dynSidecarMarker = true;\n'; } });
   const rtFalse = setupRuntime('<script type="module" src="./game.js"></script>', {
     baseUrl: DEPLOY_BASE,
     files: { [`${DEPLOY_BASE}game.js`]: source },
@@ -427,8 +440,7 @@ test('allowDynamicImport=false never consumes sidecar and runtime rejects dynami
 
 test('prescriptsUrl override, engineBase override and prescripts:false opt-out control sidecar fetching', async () => {
   const source = 'export const a = 1;\n';
-  const customEntry = makeEntry({ source, url: 'https://deploy.example.com/audit/alpha/game/game.js' });
-  customEntry.parsed.code += '\n;globalThis.__customSidecarUrlHit = 1;\n';
+  const customEntry = makeEntry({ source, url: 'https://deploy.example.com/audit/alpha/game/game.js', mutate: (p) => { p.code += '\n;globalThis.__customSidecarUrlHit = 1;\n'; } });
   const seenUrls = [];
   const rt = setupRuntime('<script type="module" src="./game.js"></script>', {
     baseUrl: DEPLOY_BASE,
@@ -670,5 +682,87 @@ test('P1 r3 shared module with ghost-dependency tampering still executes side ef
   assert.equal(rt.win.__a2Val, 9);
   assert.ok(!rt.loadedUrls.some((u) => u.includes('ghost-shared.js')));
   assert.equal(rt.win.__sidecarGhostShouldNotRun, undefined);
+  rt.host.dispose();
+});
+
+test('P1 r4 forged side-effect ghost edge (dependencies + imports bindings:[]) with ghost file present is never fetched or executed', async () => {
+  const source = 'export const ok = 1; globalThis.__r4Ok = ok;\n';
+  const ghostSource = 'globalThis.__GHOST_EXEC = 1;\n';
+  const ghostBuildUrl = `${BUILD_ORIGIN}/alpha/game/ghost.js`;
+  const ghostRuntimeUrl = `${DEPLOY_BASE}ghost.js`;
+  const entry = makeEntry({ source, url: `${BUILD_ORIGIN}/alpha/game/game.js` });
+  // Forge the same pure side-effect edge in BOTH dependencies and imports, WITHOUT updating parsedHash.
+  entry.parsed.dependencies.push({ specifier: './ghost.js', url: ghostBuildUrl });
+  entry.parsed.imports.push({ specifier: './ghost.js', url: ghostBuildUrl, bindings: [] });
+  const rt = setupRuntime('<script type="module" src="./game.js"></script>', {
+    baseUrl: DEPLOY_BASE,
+    files: { [`${DEPLOY_BASE}game.js`]: source, [ghostRuntimeUrl]: ghostSource },
+    sidecarPayload: { version: 1, entries: [entry] },
+  });
+  const summary = await withTimeout(rt.run(), 5000, 'forged ghost present');
+  assert.equal(summary.failed, 0, JSON.stringify(summary.errors));
+  assert.equal(rt.win.__r4Ok, 1);
+  assert.ok(!rt.loadedUrls.some((u) => u.includes('ghost.js')), `ghost.js must never be fetched: ${JSON.stringify(rt.loadedUrls)}`);
+  assert.equal(rt.win.__GHOST_EXEC, undefined, 'ghost module side effect must never execute');
+  rt.host.dispose();
+});
+
+test('P1 r4 forged side-effect ghost edge with ghost 404 still evaluates legitimate source successfully', async () => {
+  const source = 'export const ok = 2; globalThis.__r4Ghost404Ok = ok;\n';
+  const entry = makeEntry({ source, url: `${BUILD_ORIGIN}/alpha/game/game.js` });
+  entry.parsed.dependencies.push({ specifier: './ghost.js', url: `${BUILD_ORIGIN}/alpha/game/ghost.js` });
+  entry.parsed.imports.push({ specifier: './ghost.js', url: `${BUILD_ORIGIN}/alpha/game/ghost.js`, bindings: [] });
+  const rt = setupRuntime('<script type="module" src="./game.js"></script>', {
+    baseUrl: DEPLOY_BASE,
+    files: { [`${DEPLOY_BASE}game.js`]: source },
+    sidecarPayload: { version: 1, entries: [entry] },
+  });
+  const summary = await withTimeout(rt.run(), 5000, 'forged ghost 404');
+  assert.equal(summary.failed, 0, JSON.stringify(summary.errors));
+  assert.equal(rt.win.__r4Ghost404Ok, 2);
+  assert.ok(!rt.loadedUrls.some((u) => u.includes('ghost.js')), `ghost.js must never be fetched: ${JSON.stringify(rt.loadedUrls)}`);
+  rt.host.dispose();
+});
+
+test('P1 r4 forged side-effect ghost edge inside dynamic-import target never runs ghost module', async () => {
+  const lazySource = 'export const ok = 7; globalThis.__r4LazyOk = ok;\n';
+  const ghostSource = 'globalThis.__DYN_GHOST = 99;\n';
+  const lazyBuildUrl = `${BUILD_ORIGIN}/alpha/game/lazy.js`;
+  const ghostBuildUrl = `${BUILD_ORIGIN}/alpha/game/ghost.js`;
+  const lazyEntry = makeEntry({ source: lazySource, url: lazyBuildUrl });
+  lazyEntry.parsed.dependencies.push({ specifier: './ghost.js', url: ghostBuildUrl });
+  lazyEntry.parsed.imports.push({ specifier: './ghost.js', url: ghostBuildUrl, bindings: [] });
+  const inlineMain = 'const m = await import("./lazy.js"); globalThis.__r4MainGot = m.ok;\n';
+  const rt = setupRuntime(`<script type="module">${inlineMain}</script>`, {
+    baseUrl: DEPLOY_BASE,
+    files: { [`${DEPLOY_BASE}lazy.js`]: lazySource, [`${DEPLOY_BASE}ghost.js`]: ghostSource },
+    sidecarPayload: { version: 1, entries: [lazyEntry] },
+  });
+  const summary = await withTimeout(rt.run(), 5000, 'forged ghost dynamic import');
+  assert.equal(summary.failed, 0, JSON.stringify(summary.errors));
+  assert.equal(rt.win.__r4MainGot, 7);
+  assert.equal(rt.win.__r4LazyOk, 7);
+  assert.ok(!rt.loadedUrls.some((u) => u.includes('ghost.js')), `ghost.js must never be fetched: ${JSON.stringify(rt.loadedUrls)}`);
+  assert.equal(rt.win.__DYN_GHOST, undefined, 'dynamic-import ghost side effect must never execute');
+  rt.host.dispose();
+});
+
+test('P1 r4 sidecar entry missing parsedHash is treated as untrusted and falls back to source transform', async () => {
+  const source = 'export const ok = 3; globalThis.__r4NoHashOk = ok;\n';
+  const entry = makeEntry({
+    source,
+    url: `${BUILD_ORIGIN}/alpha/game/game.js`,
+    mutate: (p) => { p.code += '\n;globalThis.__r4NoHashMarker = true;\n'; },
+  });
+  delete entry.parsedHash;
+  const rt = setupRuntime('<script type="module" src="./game.js"></script>', {
+    baseUrl: DEPLOY_BASE,
+    files: { [`${DEPLOY_BASE}game.js`]: source },
+    sidecarPayload: { version: 1, entries: [entry] },
+  });
+  const summary = await withTimeout(rt.run(), 5000, 'missing parsedHash');
+  assert.equal(summary.failed, 0, JSON.stringify(summary.errors));
+  assert.equal(rt.win.__r4NoHashOk, 3);
+  assert.equal(rt.win.__r4NoHashMarker, undefined, 'entry without parsedHash must not execute sidecar parsed.code');
   rt.host.dispose();
 });

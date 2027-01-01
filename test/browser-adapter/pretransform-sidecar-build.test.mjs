@@ -129,6 +129,17 @@ test('buildGameAdapter emits __engine/prescripts/<gameId>.json for external type
       allowDynamicImport: true,
     });
     assert.deepEqual(e.parsed, expected, `parsed deep-equals transformModuleSource for ${e.url}`);
+    let expectedParsedHash = 0x811c9dc5;
+    const parsedHashText = JSON.stringify([
+      e.url, e.parsed.code, e.parsed.imports, e.parsed.dependencies, e.parsed.localExports,
+      e.parsed.exportSpecs, e.parsed.staticExportNames, e.parsed.passthrough,
+    ]);
+    for (let i = 0; i < parsedHashText.length; i += 1) {
+      expectedParsedHash ^= parsedHashText.charCodeAt(i);
+      expectedParsedHash = Math.imul(expectedParsedHash, 0x01000193);
+    }
+    expectedParsedHash >>>= 0;
+    assert.equal(e.parsedHash, expectedParsedHash, `parsedHash matches runtime FNV-1a of parsed fields for ${e.url}`);
   }
 
   assert.equal(entryUrls.some((u) => u.includes('broken.js')), false, 'syntax-error script skipped from sidecar');
@@ -306,12 +317,47 @@ test('CLI build writes __engine/prescripts/<gameId>.json and runtime consumes th
   assert.deepEqual(summary.entries[0].dependencies, [runtimeCounterUrl]);
   host.dispose();
 
-  // Prove runtime actually executes sidecar parsed output rather than tokenizer output on built entries.
+  // Prove runtime actually executes sidecar parsed output rather than tokenizer output on built entries:
+  // the built sidecar carries a correct parsedHash, so mutating parsed without rehashing is rejected as
+  // untrusted and must fall back to the real transform (no marker). A properly rehashed mutation is
+  // accepted and executed (marker), proving the hit path really runs sidecar parsed.code.
   const mutated = JSON.parse(JSON.stringify(doc));
   for (const e of mutated.entries) {
     if (e.url.endsWith('/game/game.js?v=25')) {
       e.parsed.code += '\n;globalThis.__fromSidecarMarker = true;\n';
     }
+  }
+  const hostTampered = createAirWebHost({
+    doc: buildDocumentFromHtml('<script type="module" src="game.js?v=25"></script>'),
+    viewport: { width: 800, height: 600, dpr: 1 },
+    baseUrl: deployBaseUrl,
+  });
+  const contextTampered = vm.createContext(hostTampered.window);
+  const summaryTampered = await hostTampered.runScripts({
+    evaluator: (code) => vm.runInContext(code, contextTampered),
+    loadBytes: (url) => (url === runtimeCounterUrl ? 'export function bump(n) { return n + 2; }\n' : gameJs),
+    prescriptsFetch: async () => ({ ok: true, status: 200, json: async () => mutated }),
+  });
+  assert.equal(summaryTampered.failed, 0, JSON.stringify(summaryTampered.errors));
+  assert.equal(hostTampered.window.__metroBootCount, 22);
+  assert.equal(hostTampered.window.__fromSidecarMarker, false, 'parsedHash mismatch rejects tampered parsed and falls back to real source');
+  hostTampered.dispose();
+
+  const rehashed = (moduleUrl, parsed) => {
+    let hash = 0x811c9dc5;
+    const text = JSON.stringify([
+      moduleUrl, parsed.code, parsed.imports, parsed.dependencies, parsed.localExports,
+      parsed.exportSpecs, parsed.staticExportNames, parsed.passthrough,
+    ]);
+    for (let i = 0; i < text.length; i += 1) {
+      hash ^= text.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return hash >>> 0;
+  };
+  const trusted = JSON.parse(JSON.stringify(mutated));
+  for (const e of trusted.entries) {
+    if (e.url.endsWith('/game/game.js?v=25')) e.parsedHash = rehashed(e.url, e.parsed);
   }
   const host2 = createAirWebHost({
     doc: buildDocumentFromHtml('<script type="module" src="game.js?v=25"></script>'),
@@ -322,7 +368,7 @@ test('CLI build writes __engine/prescripts/<gameId>.json and runtime consumes th
   const summary2 = await host2.runScripts({
     evaluator: (code) => vm.runInContext(code, context2),
     loadBytes: (url) => (url === runtimeCounterUrl ? 'export function bump(n) { return n + 2; }\n' : gameJs),
-    prescriptsFetch: async () => ({ ok: true, status: 200, json: async () => mutated }),
+    prescriptsFetch: async () => ({ ok: true, status: 200, json: async () => trusted }),
   });
   assert.equal(summary2.failed, 0, JSON.stringify(summary2.errors));
   assert.equal(host2.window.__metroBootCount, 22);

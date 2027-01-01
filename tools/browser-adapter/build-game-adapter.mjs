@@ -1358,6 +1358,19 @@ function prescriptsFnv1a32(text) {
   return hash >>> 0;
 }
 
+function prescriptsParsedHash(moduleUrl, parsed) {
+  return prescriptsFnv1a32(JSON.stringify([
+    moduleUrl,
+    parsed.code,
+    parsed.imports,
+    parsed.dependencies,
+    parsed.localExports,
+    parsed.exportSpecs,
+    parsed.staticExportNames,
+    parsed.passthrough,
+  ]));
+}
+
 function decodeHtmlAttributeEntities(value) {
   return String(value)
     .replace(/&quot;/g, '"')
@@ -1495,6 +1508,7 @@ function writeModulePrescriptsSidecar({ gameId, entry, gameOutDir, engineOutAbs 
       sourceLength: source.length,
       byteLength,
       allowDynamicImport: true,
+      parsedHash: prescriptsParsedHash(moduleUrl, parsed),
       parsed,
     });
 
