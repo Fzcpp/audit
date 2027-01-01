@@ -28,41 +28,49 @@ import { canonicalAttrName, canonicalSvgTagName } from './helpers.mjs';
 // parse->serialize->parse round trip preserves U+00A0 and stays byte stable.
 const ESCAPE_TEXT_FIRST_RE = /[&<>\u00a0]/;
 export function escapeText(s) {
-  // M82 round 3: native search for the first special (fast no-special path,
-  // byte-identical verdict to the chained-replace oracle), then a single
-  // manual pass from there (each source char emitted once, so &amp; stays
-  // &amp;amp; exactly like the oracle).
+  // HOT03: same verdict as the chained-replace oracle (native first-special
+  // search, then one manual pass), but the pass copies untouched runs with
+  // slice() chunks after a charCodeAt scan instead of concatenating one
+  // string per source char.
   const str = String(s);
   const first = str.search(ESCAPE_TEXT_FIRST_RE);
   if (first < 0) return str;
   const n = str.length;
-  let out = str.slice(0, first);
+  let out = '';
+  let start = 0;
   for (let i = first; i < n; i++) {
-    const c = str[i];
-    if (c === '&') out += '&amp;';
-    else if (c === '<') out += '&lt;';
-    else if (c === '>') out += '&gt;';
-    else if (c === '\u00a0') out += '&nbsp;';
-    else out += c;
+    const c = str.charCodeAt(i);
+    let rep;
+    if (c === 38) rep = '&amp;';
+    else if (c === 60) rep = '&lt;';
+    else if (c === 62) rep = '&gt;';
+    else if (c === 160) rep = '&nbsp;';
+    else continue;
+    out += str.slice(start, i) + rep;
+    start = i + 1;
   }
-  return out;
+  return out + str.slice(start);
 }
 const ESCAPE_ATTR_FIRST_RE = /[&"\u00a0]/;
 export function escapeAttr(s) {
-  // M82 round 3: same shape as escapeText; oracle = & " NBSP only.
+  // HOT03: same shape as escapeText; oracle = & " NBSP only.
   const str = String(s);
   const first = str.search(ESCAPE_ATTR_FIRST_RE);
   if (first < 0) return str;
   const n = str.length;
-  let out = str.slice(0, first);
+  let out = '';
+  let start = 0;
   for (let i = first; i < n; i++) {
-    const c = str[i];
-    if (c === '&') out += '&amp;';
-    else if (c === '"') out += '&quot;';
-    else if (c === '\u00a0') out += '&nbsp;';
-    else out += c;
+    const c = str.charCodeAt(i);
+    let rep;
+    if (c === 38) rep = '&amp;';
+    else if (c === 34) rep = '&quot;';
+    else if (c === 160) rep = '&nbsp;';
+    else continue;
+    out += str.slice(start, i) + rep;
+    start = i + 1;
   }
-  return out;
+  return out + str.slice(start);
 }
 function entityTable(cpMap) {
   const out = { __proto__: null };
@@ -135,7 +143,8 @@ const RAWTEXT_TAGS_FOR_SERIALIZE = new Set(['script', 'style']);
 // RCDATA (textarea/title) needs no special case here: its text children
 // take the ordinary escapeText path, which is exactly the RCDATA rule.
 function serializeChildren(node, rawText) {
-  const kids = node.childNodes || [];
+  const kids = node.childNodes;
+  if (!kids || !kids.length) return '';
   let out = '';
   for (let i = 0; i < kids.length; i++) {
     const c = kids[i];
@@ -148,6 +157,23 @@ function isRawTextParent(node) {
   const parent = node && node.parentNode;
   if (!parent || parent.nodeType !== 1 || parent._svgNamespace === true) return false;
   return RAWTEXT_TAGS_FOR_SERIALIZE.has(String(parent._tagLower || parent.tagName || '').toLowerCase());
+}
+function serializeAttrs(node, isSvg) {
+  let attrs = '';
+  const map = node._attrs;
+  if (map && typeof map.entries === 'function') {
+    for (const [name, value] of map) {
+      attrs += ' ' + canonicalAttrName(name, isSvg) + '="' + escapeAttr(value ?? '') + '"';
+    }
+    return attrs;
+  }
+  const names = typeof node.getAttributeNames === 'function' ? node.getAttributeNames() : [];
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    const v = typeof node.getAttribute === 'function' ? node.getAttribute(name) : '';
+    attrs += ' ' + canonicalAttrName(name, isSvg) + '="' + escapeAttr(v ?? '') + '"';
+  }
+  return attrs;
 }
 export function serializeNode(node) {
   if (!node) return '';
@@ -171,23 +197,11 @@ export function serializeNode(node) {
         ? node._tagCanonical
         : canonicalSvgTagName(tagLower))
       : tagLower;
-    let attrs = '';
-    const emitAttr = (name, value) => {
-      attrs += ` ${canonicalAttrName(name, isSvg)}="${escapeAttr(value ?? '')}"`;
-    };
-    if (node._attrs && typeof node._attrs.entries === 'function') {
-      for (const [name, value] of node._attrs) emitAttr(name, value);
-    } else {
-      const names = typeof node.getAttributeNames === 'function' ? node.getAttributeNames() : [];
-      for (const name of names) {
-        const v = typeof node.getAttribute === 'function' ? node.getAttribute(name) : '';
-        emitAttr(name, v);
-      }
-    }
+    const attrs = serializeAttrs(node, isSvg);
     const raw = !isSvg && RAWTEXT_TAGS_FOR_SERIALIZE.has(tagLower);
-    const kids = node.childNodes || [];
+    const kids = node.childNodes;
     const inner = serializeChildren(node, raw);
-    if (!isSvg && VOID_TAGS_FOR_SERIALIZE.has(tagLower) && !kids.length) return `<${tag}${attrs}>`;
+    if (!isSvg && VOID_TAGS_FOR_SERIALIZE.has(tagLower) && !(kids && kids.length)) return `<${tag}${attrs}>`;
     return `<${tag}${attrs}>${inner}</${tag}>`;
   }
   return '';
