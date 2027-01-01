@@ -410,7 +410,6 @@ test('all src importers of air-render/batch.mjs dynamically import and work with
   walk(join(REPO_ROOT, 'src'));
   const relImporters = importers.map((p) => p.slice(REPO_ROOT.length + 1).replace(/\\/g, '/')).sort();
   assert.deepEqual(relImporters, [
-    'src/air-render/index.mjs',
     'src/air-render/renderer.mjs',
     'src/air-runtime/render-plan-pack.mjs',
   ]);
@@ -423,15 +422,13 @@ test('all src importers of air-render/batch.mjs dynamically import and work with
       const ns = await import(pathToFileURL(file).href);
       assert.ok(ns && typeof ns === 'object', `${file} imported cleanly`);
     }
-    const indexNs = await import('../../src/air-render/index.mjs');
-    assert.equal(indexNs.parseColor, batchNs.parseColor);
-    const beforeIndexParse = spy.calls;
+    const beforeBatchParse = spy.calls;
     assertColorChannels(
-      indexNs.parseColor('#f80'),
+      batchNs.parseColor('#f80'),
       kernelChannels(makeKernelReference().parseColor('#f80')),
-      'index re-export parseColor',
+      'batch parseColor',
     );
-    assert.ok(spy.calls - beforeIndexParse > 0, 'index re-export parseColor invokes bound kernel');
+    assert.ok(spy.calls - beforeBatchParse > 0, 'batch parseColor invokes bound kernel');
 
     const packNs = await import('../../src/air-runtime/render-plan-pack.mjs');
     const fields = packNs.renderPlanItemToInstanceFields({
