@@ -501,6 +501,31 @@ export function parseColor(input, currentColor = null) {
   throw new TypeError('parseColor: unsupported color value');
 }
 
+// parseColor writing into `out[offset..offset+4)` without allocating a fresh
+// 4-element array for array/typed-array/object inputs (hot stop loops).
+function parseColorInto(input, out, offset) {
+  if (Array.isArray(input) || ArrayBuffer.isView(input)) {
+    if (input.length < 3) throw new RangeError('parseColor: expected at least 3 components');
+    out[offset] = clamp01(finiteOr(input[0], 0));
+    out[offset + 1] = clamp01(finiteOr(input[1], 0));
+    out[offset + 2] = clamp01(finiteOr(input[2], 0));
+    out[offset + 3] = clamp01(input.length > 3 ? finiteOr(input[3], 1) : 1);
+    return;
+  }
+  if (input && typeof input === 'object') {
+    out[offset] = clamp01(finiteOr(input.r, 0));
+    out[offset + 1] = clamp01(finiteOr(input.g, 0));
+    out[offset + 2] = clamp01(finiteOr(input.b, 0));
+    out[offset + 3] = clamp01(input.a !== undefined ? finiteOr(input.a, 1) : 1);
+    return;
+  }
+  const c = parseColor(input);
+  out[offset] = c[0];
+  out[offset + 1] = c[1];
+  out[offset + 2] = c[2];
+  out[offset + 3] = c[3];
+}
+
 export const parseColorRGBA = parseColor;
 
 function readStopPosition(raw) {
@@ -559,51 +584,114 @@ function parseStopEntry(raw, index) {
  * Accepts stop entries: string color, `{ color, pos|offset|position }`, `{ r, g, b, a, pos }`,
  * `[r, g, b, a, pos]`, `[color, pos]`, `[r, g, b, a]`.
  */
-export function normalizeStops(stops) {
+// Allocation-free core shared by normalizeStops (object materialization) and
+// GradientTableBuilder.addStops (flat scratch buffers). Writes positions for
+// all n stops (NaN marks an omitted position until the CSS fixup pass) and
+// colors for the first min(n, keep) stops; `discard` is a 4-slot sink that
+// still validates colors past `keep`. Scratch arrays are caller-owned and
+// never handed back to callers.
+function readNormalizedStops(stops, keep, pos, colors, discard) {
   if (!stops || typeof stops.length !== 'number' || stops.length < 1) {
     throw new RangeError('gradient stops: expected a non-empty array');
   }
   const n = stops.length;
-  const out = new Array(n);
-  for (let i = 0; i < n; i += 1) out[i] = parseStopEntry(stops[i], i);
-
-  if (out[0].pos === undefined) out[0].pos = 0;
-  if (n > 1 && out[n - 1].pos === undefined) out[n - 1].pos = 1;
+  if (n !== Math.floor(n)) throw new RangeError('Invalid array length');
+  const keepCount = n < keep ? n : keep;
+  for (let i = 0; i < n; i += 1) {
+    const raw = stops[i];
+    let colorValue;
+    let posRaw;
+    if (typeof raw === 'string') {
+      colorValue = raw;
+    } else if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      if (raw.length >= 5 && typeof raw[0] === 'number') {
+        colorValue = raw;
+        posRaw = raw[4];
+      } else if (raw.length === 2 && typeof raw[0] === 'number'
+        && (Array.isArray(raw[1]) || ArrayBuffer.isView(raw[1]) || typeof raw[1] === 'string' || (raw[1] && typeof raw[1] === 'object'))) {
+        colorValue = raw[1];
+        posRaw = raw[0];
+      } else if (raw.length === 2 && (Array.isArray(raw[0]) || ArrayBuffer.isView(raw[0]) || typeof raw[0] === 'string' || (raw[0] && typeof raw[0] === 'object'))) {
+        colorValue = raw[0];
+        posRaw = raw[1];
+      } else if (raw.length >= 3) {
+        colorValue = raw;
+        posRaw = undefined;
+      } else {
+        throw new TypeError(`gradient stop[${i}]: unsupported stop entry`);
+      }
+    } else if (raw && typeof raw === 'object') {
+      if (hasOwn(raw, 'color')) colorValue = raw.color;
+      else colorValue = raw;
+      posRaw = raw.pos ?? raw.offset ?? raw.position;
+    } else {
+      throw new TypeError(`gradient stop[${i}]: unsupported stop entry`);
+    }
+    if (i < keepCount) parseColorInto(colorValue, colors, i * 4);
+    else parseColorInto(colorValue, discard, 0);
+    const p = readStopPosition(posRaw);
+    pos[i] = p === undefined ? NaN : p;
+  }
+  if (Number.isNaN(pos[0])) pos[0] = 0;
+  if (n > 1 && Number.isNaN(pos[n - 1])) pos[n - 1] = 1;
 
   let i = 0;
   while (i < n) {
-    if (out[i].pos !== undefined) {
+    if (!Number.isNaN(pos[i])) {
       i += 1;
       continue;
     }
     const prev = i - 1;
     let next = i;
-    while (next < n && out[next].pos === undefined) next += 1;
+    while (next < n && Number.isNaN(pos[next])) next += 1;
     if (prev < 0 || next >= n) break;
-    const p0 = out[prev].pos;
-    const p1 = out[next].pos;
+    const p0 = pos[prev];
+    const p1 = pos[next];
     const span = next - prev;
-    for (let k = i; k < next; k += 1) out[k].pos = p0 + ((p1 - p0) * (k - prev)) / span;
+    for (let k = i; k < next; k += 1) pos[k] = p0 + ((p1 - p0) * (k - prev)) / span;
     i = next;
   }
 
   let prevPos = 0;
   for (let k = 0; k < n; k += 1) {
-    let p = clamp01(finiteOr(out[k].pos, 0));
+    let p = clamp01(finiteOr(pos[k], 0));
     if (p < prevPos) p = prevPos;
-    out[k].pos = p === 0 ? 0 : p;
+    pos[k] = p === 0 ? 0 : p;
     prevPos = p;
+  }
+  return n;
+}
+
+export function normalizeStops(stops) {
+  if (!stops || typeof stops.length !== 'number' || stops.length < 1) {
+    throw new RangeError('gradient stops: expected a non-empty array');
+  }
+  const n = stops.length;
+  const pos = new Float64Array(n);
+  const colors = new Float64Array(n * 4);
+  const discard = new Float64Array(4);
+  readNormalizedStops(stops, n, pos, colors, discard);
+  const out = new Array(n);
+  for (let i = 0; i < n; i += 1) {
+    const c = i * 4;
+    out[i] = {
+      color: [colors[c], colors[c + 1], colors[c + 2], colors[c + 3]],
+      pos: pos[i],
+    };
   }
   return out;
 }
 
-function stopsKey(normalized) {
-  const parts = new Array(normalized.length);
-  for (let i = 0; i < normalized.length; i += 1) {
-    const s = normalized[i];
-    parts[i] = `${s.pos}:${s.color[0]},${s.color[1]},${s.color[2]},${s.color[3]}`;
+// Same dedup key as the historical per-stop template join, built directly
+// from the flat scratch buffers (no intermediate parts array).
+function stopsKey(colors, pos, count) {
+  let key = '';
+  for (let i = 0; i < count; i += 1) {
+    const c = i * 4;
+    const part = `${pos[i]}:${colors[c]},${colors[c + 1]},${colors[c + 2]},${colors[c + 3]}`;
+    key = i === 0 ? part : `${key}|${part}`;
   }
-  return parts.join('|');
+  return key;
 }
 
 export class GradientTableBuilder {
@@ -614,6 +702,10 @@ export class GradientTableBuilder {
     this._map = new Map();
     this._stopCount = 0;
     this._seededStopCount = 0;
+    this._stopPos = null;
+    this._stopColors = null;
+    this._stopDiscard = new Float64Array(4);
+    this._stopsBusy = false;
     this.version = 1;
     this._descriptor = {
       data: this._data,
@@ -775,12 +867,44 @@ export class GradientTableBuilder {
     // The fragment shader samples at most MAX_STOPS stops per gradient
     // (shaders.mjs sampleGradientPremul), so intern only the kept prefix:
     // slot counts, table content and shader reads then agree by construction.
-    const normalized = normalizeStops(stops).slice(0, GRADIENT_TABLE_LAYOUT.MAX_STOPS);
-    const key = stopsKey(normalized);
+    // Normalization runs on caller-owned flat scratch buffers (positions in
+    // `pos`, colors in `colors[j*4..j*4+4)`), avoiding per-stop objects and
+    // the intermediate `.slice()` copy; the dedup key is built from the same
+    // scratch values, so LUT floats and keys stay byte-identical.
+    const n = stops && typeof stops.length === 'number' ? stops.length : 0;
+    if (n !== Math.floor(n)) throw new RangeError('Invalid array length');
+    const keep = n < GRADIENT_TABLE_LAYOUT.MAX_STOPS ? n : GRADIENT_TABLE_LAYOUT.MAX_STOPS;
+    let pos;
+    let colors;
+    if (!this._stopsBusy) {
+      if (!this._stopPos || this._stopPos.length < n) {
+        const size = Math.max(n, GRADIENT_TABLE_LAYOUT.MAX_STOPS, 1);
+        this._stopPos = new Float64Array(size);
+        this._stopColors = new Float64Array(size * 4);
+      }
+      pos = this._stopPos;
+      colors = this._stopColors;
+      this._stopsBusy = true;
+      try {
+        readNormalizedStops(stops, keep, pos, colors, this._stopDiscard);
+      } finally {
+        this._stopsBusy = false;
+      }
+    } else {
+      // Re-entrant call from a hostile stop getter: use fresh scratch so the
+      // outer call's in-progress normalization is not clobbered.
+      pos = new Float64Array(Math.max(n, 1));
+      colors = new Float64Array(Math.max(keep, 1) * 4);
+      readNormalizedStops(stops, keep, pos, colors, this._stopDiscard);
+    }
+    return this._internStops(keep, pos, colors);
+  }
+
+  _internStops(count, pos, colors) {
+    const key = stopsKey(colors, pos, count);
     const cached = this._map.get(key);
     if (cached !== undefined) return cached;
 
-    const count = normalized.length;
     const neededTexels = (this._stopCount + count) * GRADIENT_TABLE_LAYOUT.TEXELS_PER_STOP;
     if (neededTexels > this.capacityTexels) {
       const nextCapTexels = nextPowerOfTwo(Math.max(neededTexels, this.capacityTexels * 2));
@@ -801,13 +925,13 @@ export class GradientTableBuilder {
     // behaviour the repack invariant needs.
     const data = this._data;
     for (let j = 0; j < count; j += 1) {
-      const s = normalized[j];
+      const c = j * 4;
       const base = (stopBase + j) * GRADIENT_TABLE_LAYOUT.FLOATS_PER_STOP;
-      data[base] = s.color[0];
-      data[base + 1] = s.color[1];
-      data[base + 2] = s.color[2];
-      data[base + 3] = s.color[3];
-      data[base + 4] = s.pos;
+      data[base] = colors[c];
+      data[base + 1] = colors[c + 1];
+      data[base + 2] = colors[c + 2];
+      data[base + 3] = colors[c + 3];
+      data[base + 4] = pos[j];
       data[base + 5] = 0;
       data[base + 6] = 0;
       data[base + 7] = 0;
