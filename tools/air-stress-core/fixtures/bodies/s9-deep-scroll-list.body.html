@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>s9-deep-scroll-list</title>
+<link rel="icon" href="data:,">
+<style>
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background-color: #0d121c; font-family: SimHei, "Microsoft YaHei", Arial, sans-serif; }
+#scroller { position: fixed; left: 12px; top: 150px; width: 1240px; height: 560px; overflow-y: auto; overflow-x: hidden; background-color: #111a2a; border: 1px solid #334155; box-sizing: border-box; }
+#rows { position: relative; width: 1214px; }
+.row { height: 24px; line-height: 24px; padding: 0px 8px; box-sizing: border-box; font-size: 12px; color: #dbeafe; border-bottom: 1px solid rgba(51,65,85,0.5); background-color: #162236; white-space: nowrap; overflow: hidden; }
+.row.alt { background-color: #1b2a44; }
+.row.hot { background-color: #3b2f0b; color: #fde047; }
+.rid { color: #7dd3fc; }
+.rtxt { color: #dbeafe; }
+.rbadge { color: #fde047; padding-left: 8px; }
+</style>
+</head>
+<body>
+<script>
+__STRESS_PRELUDE__
+(function() {
+  var rand = window.__stressMulberry32(window.__stressSeed ^ 0x59c3);
+  window.__stressApi._setPeriodMs(80);
+  var isVirtual = window.__stressIsVirtual === true;
+  var scroller = document.createElement('div');
+  scroller.id = 'scroller';
+  var rowsEl = document.createElement('div');
+  rowsEl.id = 'rows';
+  scroller.appendChild(rowsEl);
+  document.body.appendChild(scroller);
+  var ROWS = 6000;
+  var ROW_H = 24;
+  var VIEW_H = 560;
+  var VISIBLE_UPDATES = 8;
+  var MAX_SCROLL = ROWS * ROW_H - VIEW_H;
+  var rowEls = new Array(ROWS);
+  var txtEls = new Array(ROWS);
+  var badgeEls = new Array(ROWS);
+  for (var i = 0; i < ROWS; i++) {
+    var row = document.createElement('div');
+    row.setAttribute('class', (i % 2 === 0) ? 'row' : 'row alt');
+    var id = document.createElement('span');
+    id.setAttribute('class', 'rid');
+    id.textContent = 'R' + ('00000' + i).slice(-5);
+    var txt = document.createElement('span');
+    txt.setAttribute('class', 'rtxt');
+    txt.textContent = '组' + (i % 37) + '·条目' + i + '-' + (1000 + Math.floor(rand() * 9000));
+    var badge = document.createElement('span');
+    badge.setAttribute('class', 'rbadge');
+    badge.textContent = 'B' + (i % 9);
+    row.appendChild(id);
+    row.appendChild(txt);
+    row.appendChild(badge);
+    rowsEl.appendChild(row);
+    rowEls[i] = row;
+    txtEls[i] = txt;
+    badgeEls[i] = badge;
+  }
+  var seq = 0;
+  function update() {
+    seq += 1;
+    var cycle = seq % 200;
+    var tri = cycle < 100 ? (cycle / 100) : ((200 - cycle) / 100);
+    var s = Math.round(tri * MAX_SCROLL);
+    scroller.scrollTop = s;
+    if (isVirtual) rowsEl.style.marginTop = (-s).toFixed(2) + 'px';
+    scroller.dispatchEvent(new Event('scroll', { bubbles: false }));
+    var topVisible = Math.ceil(s / ROW_H);
+    if (topVisible < 0) topVisible = 0;
+    if (topVisible > ROWS - 1) topVisible = ROWS - 1;
+    var sample = '';
+    for (var k = 0; k < VISIBLE_UPDATES; k++) {
+      var idx = (topVisible + k) % ROWS;
+      var val = 1000 + Math.floor(rand() * 9000);
+      var txt = '组' + (idx % 37) + '·改' + seq + '-' + val;
+      txtEls[idx].textContent = txt;
+      var badgeText = 'B' + ((idx + seq) % 9);
+      badgeEls[idx].textContent = badgeText;
+      if (k === 0) {
+        rowEls[idx].setAttribute('class', 'row hot');
+        sample = txt + '|' + badgeText;
+      } else {
+        rowEls[idx].setAttribute('class', (idx % 2 === 0) ? 'row' : 'row alt');
+      }
+    }
+    window.__stressApi._bumpBatch();
+    var probe = window.__stressSetProbe('P:s9#' + seq + '|S' + s + '|' + sample);
+    window.__stressUpdateHud(seq, [probe]);
+  }
+  update();
+  setInterval(update, 80);
+})();
+</script>
+</body>
+</html>

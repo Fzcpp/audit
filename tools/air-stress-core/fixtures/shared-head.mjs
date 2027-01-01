@@ -226,6 +226,10 @@ export const FIXTURE_IDS = Object.freeze([
   's4-text-ticker',
   's5-blur-clips',
   's6-mutation-burst',
+  's7-grid-churn',
+  's8-overlay-blur-stack',
+  's9-deep-scroll-list',
+  's10-style-cascade-storm',
 ]);
 
 export const FIXTURE_TITLES = Object.freeze({
@@ -235,4 +239,8 @@ export const FIXTURE_TITLES = Object.freeze({
   's4-text-ticker': '400 mixed CJK/number tickers + big HUD tick counter, 40ms batch text updates',
   's5-blur-clips': '30 drifting backdrop-filter blur cards over multicolor gradient strips',
   's6-mutation-burst': 'standard DOM mutation burst every 50ms within a bounded 400-node container',
+  's7-grid-churn': '120-cell 12x10 CSS grid of nested flex chip groups (~9k nodes), 100ms grid track/class/text churn',
+  's8-overlay-blur-stack': '90 stacked translucent backdrop-filter/filter blur panels moving over 14 gradient bands every 60ms',
+  's9-deep-scroll-list': '6000-row overflow scroll list driven by deterministic scrollTop sweeps with visible-segment text mutation',
+  's10-style-cascade-storm': '40 nested containers (~10k nodes) under CSS var + descendant + nth-child cascade, 100ms class/style churn',
 });

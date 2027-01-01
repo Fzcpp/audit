@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>s10-style-cascade-storm</title>
+<link rel="icon" href="data:,">
+<style>
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background-color: #0d121c; font-family: SimHei, "Microsoft YaHei", Arial, sans-serif; }
+:root { --c1: #f87171; --c2: #60a5fa; --pad: 3px; --b1: #1e293b; }
+#storm { position: fixed; left: 0; top: 150px; width: 1280px; height: 570px; padding: 4px; box-sizing: border-box; display: flex; flex-wrap: wrap; align-content: flex-start; overflow: hidden; background-color: #0d121c; }
+.a { width: 124px; height: 134px; margin: 1px; padding: 2px; box-sizing: border-box; border: 1px solid #334155; border-radius: 4px; background-color: #111827; overflow: hidden; }
+.a.v1 { --c1: #34d399; --pad: 5px; border-color: #10b981; }
+.a.v2 { --c1: #fbbf24; --pad: 2px; border-color: #f59e0b; }
+.a.v3 { --c1: #a78bfa; --pad: 6px; border-color: #8b5cf6; }
+.a .b { height: 42px; overflow: hidden; }
+.a .b > .c { display: inline-block; width: 24px; height: 42px; vertical-align: top; overflow: hidden; }
+.a .b > .c .d { display: block; width: 22px; height: 5px; line-height: 5px; font-size: 6px; padding-left: var(--pad); box-sizing: border-box; color: var(--c1); background-color: var(--b1); border-radius: 2px; white-space: nowrap; overflow: hidden; }
+.a .b > .c:nth-child(2n+1) .d { background-color: #263449; }
+.a .b > .c:nth-child(2n) .d { background-color: #1b2637; }
+.a.v1 .b > .c .d.k { background-color: #064e3b; }
+.a.v2 .b > .c .d.k { background-color: #7c2d12; }
+.a.v3 .b > .c .d.k { background-color: #4c1d95; }
+.a .b > .c .d.hot { background-color: var(--c2); color: #0d121c; }
+.a.v2 .b > .c:nth-child(2n+1) .d.hot { background-color: #fde047; }
+</style>
+</head>
+<body>
+<script>
+(function() {
+  if (window.__stressBooted) return;
+  window.__stressBooted = true;
+  var hs = (typeof __stressHostState !== 'undefined' && __stressHostState) ? __stressHostState : null;
+  var hostWin = hs && hs.hostWindow ? hs.hostWindow : null;
+  var isVirtual = !!(hostWin && window !== hostWin);
+  window.__stressIsVirtual = isVirtual;
+  function recordScriptError(kind, detail) {
+    try {
+      if (!hostWin) return;
+      var arr = hostWin.__stressScriptErrors || (hostWin.__stressScriptErrors = []);
+      if (arr.length < 200) arr.push(kind + ': ' + String(detail));
+    } catch (e) {}
+  }
+  window.addEventListener('error', function(ev) {
+    recordScriptError('script-error', (ev && ev.message ? ev.message : String(ev)) + ' @' + (ev && ev.filename ? ev.filename : '') + ':' + (ev && ev.lineno ? ev.lineno : 0));
+  });
+  window.addEventListener('unhandledrejection', function(ev) {
+    var r = ev && ev.reason;
+    recordScriptError('unhandledrejection', r && r.message ? r.message : String(r));
+  });
+  function mulberry32(a) {
+    var t0 = a >>> 0;
+    return function() {
+      t0 = (t0 + 0x6D2B79F5) >>> 0;
+      var t = t0;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  window.__stressMulberry32 = mulberry32;
+  var DEFAULT_SEED = 20261231;
+  function readSeedParam() {
+    try {
+      if (location && location.search) {
+        var raw = String(location.search).replace(/^\?/, '').split('&');
+        for (var i = 0; i < raw.length; i++) {
+          if (!raw[i]) continue;
+          var kv = raw[i].split('=');
+          if (decodeURIComponent(kv[0]) === 'seed') return decodeURIComponent(kv.slice(1).join('=') || '');
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+  function resolveSeed() {
+    var candidate = readSeedParam();
+    if ((candidate === null || candidate === '') && hs && hs.seedParam !== undefined && hs.seedParam !== null && hs.seedParam !== '') {
+      candidate = hs.seedParam;
+    }
+    var n = Number(candidate);
+    if (candidate !== null && candidate !== undefined && candidate !== '' && isFinite(n)) return (Math.floor(n) >>> 0);
+    return DEFAULT_SEED;
+  }
+  var seed = resolveSeed();
+  window.__stressSeed = seed;
+  function fnv1a(str) {
+    var h = 2166136261 >>> 0;
+    var s = String(str);
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return ('0000000' + h.toString(16)).slice(-7);
+  }
+  function styleEl(el, props) {
+    for (var key in props) {
+      if (!Object.prototype.hasOwnProperty.call(props, key)) continue;
+      try { el.style[key] = props[key]; } catch (e) {}
+    }
+    return el;
+  }
+  var FONT = 'SimHei, "Microsoft YaHei", Arial, sans-serif';
+  var hud = document.createElement('div');
+  hud.id = 'stress-hud';
+  styleEl(hud, { position: 'fixed', left: '12px', top: '12px', width: '344px', height: '72px', zIndex: '9999', backgroundColor: 'rgba(10,14,22,0.92)', color: '#ffffff', border: '1px solid #3b82f6', borderRadius: '8px', padding: '6px 10px', fontFamily: FONT, fontSize: '13px', fontWeight: '600', lineHeight: '20px', boxSizing: 'border-box', overflow: 'hidden', whiteSpace: 'nowrap' });
+  var seqEl = document.createElement('div');
+  seqEl.id = 'stress-hud-seq';
+  styleEl(seqEl, { color: '#7dd3fc', fontSize: '13px', lineHeight: '20px' });
+  seqEl.textContent = 'S-0';
+  var hashEl = document.createElement('div');
+  hashEl.id = 'stress-hud-hash';
+  styleEl(hashEl, { color: '#fde047', fontSize: '13px', lineHeight: '20px' });
+  hashEl.textContent = 'H-0-0000000';
+  var clicksEl = document.createElement('div');
+  clicksEl.id = 'stress-clicks';
+  styleEl(clicksEl, { color: '#4ade80', fontSize: '13px', lineHeight: '20px' });
+  clicksEl.textContent = 'C:0';
+  hud.appendChild(seqEl);
+  hud.appendChild(hashEl);
+  hud.appendChild(clicksEl);
+  document.body.appendChild(hud);
+  var btn = document.createElement('button');
+  btn.id = 'stress-btn';
+  btn.setAttribute('type', 'button');
+  btn.textContent = 'STRESS';
+  styleEl(btn, { position: 'fixed', left: '12px', top: '96px', width: '120px', height: '36px', zIndex: '9999', backgroundColor: '#1d4ed8', color: '#ffffff', border: '2px solid #93c5fd', borderRadius: '6px', fontFamily: FONT, fontSize: '14px', fontWeight: '700', lineHeight: '32px', padding: '0', margin: '0', textAlign: 'center', boxSizing: 'border-box' });
+  document.body.appendChild(btn);
+  var probeEl = document.createElement('div');
+  probeEl.id = 'stress-probe';
+  styleEl(probeEl, { position: 'fixed', left: '380px', top: '12px', width: '860px', height: '72px', zIndex: '9998', backgroundColor: 'rgba(10,14,22,0.92)', color: '#f8fafc', border: '1px solid #0ea5e9', borderRadius: '8px', padding: '6px 10px', fontFamily: FONT, fontSize: '13px', fontWeight: '600', lineHeight: '20px', boxSizing: 'border-box', overflow: 'hidden', whiteSpace: 'nowrap' });
+  probeEl.textContent = 'P:' + 's10-style-cascade-storm';
+  document.body.appendChild(probeEl);
+  window.__stressSetProbe = function(text) { probeEl.textContent = String(text === undefined ? '' : text); return probeEl.textContent; };
+  var state = { fixture: 's10-style-cascade-storm', seed: seed, seq: 0, hashSeq: 0, hash: '0000000', clicks: 0, batches: 0, extras: [], prevBatch: null, updatePeriodMs: 100, tokens: [] };
+  var seqTimes = new Float64Array(512);
+  for (var stI = 0; stI < 512; stI++) seqTimes[stI] = -1;
+  function extrasFrom(extraText) {
+    var out = [];
+    if (extraText === undefined || extraText === null) return out;
+    var list = Array.isArray(extraText) ? extraText : [extraText];
+    for (var i = 0; i < list.length && out.length < 3; i++) {
+      var s = String(list[i]);
+      if (s.length > 0 && out.indexOf(s) === -1) out.push(s);
+    }
+    return out;
+  }
+  function expectedFrom(seq, hash, clicks, extras) {
+    var out = ['S-' + seq, 'H-' + seq + '-' + hash, 'C:' + clicks];
+    for (var i = 0; i < extras.length && out.length < 6; i++) {
+      if (extras[i] && out.indexOf(extras[i]) === -1) out.push(extras[i]);
+    }
+    return out.slice(0, 6);
+  }
+  function currentExpected() { return expectedFrom(state.seq, state.hash, state.clicks, state.extras); }
+  function previousExpected() {
+    var pb = state.prevBatch;
+    if (!pb) return [];
+    return expectedFrom(pb.seq, pb.hash, state.clicks, pb.extras);
+  }
+  function publishProbe() {
+    var cur = currentExpected();
+    var prev = previousExpected();
+    state.tokens = cur;
+    if (!hostWin) return;
+    try {
+      hostWin.__stressBridge = {
+        fixture: state.fixture, seed: state.seed, isVirtual: isVirtual,
+        seq: state.seq, hashSeq: state.hashSeq, hash: state.hash,
+        clicks: state.clicks, batches: state.batches,
+        seqText: seqEl.textContent, hashText: hashEl.textContent, clicksText: clicksEl.textContent,
+        tokens: cur, prevTokens: prev,
+        updatePeriodMs: state.updatePeriodMs, ready: true,
+        getSeqAgeMs: window.__stressGetSeqAgeMs || null
+      };
+    } catch (e) {}
+  }
+  window.__stressUpdateHud = function(seq, extraText) {
+    if (state.seq > 0) state.prevBatch = { seq: state.seq, hash: state.hash, extras: state.extras.slice() };
+    state.seq = seq;
+    state.hashSeq = seq;
+    seqTimes[seq % 512] = performance.now();
+    var extras = extrasFrom(extraText);
+    state.hash = fnv1a('s10-style-cascade-storm|' + seq + '|' + extras.join('|') + '|' + state.clicks);
+    state.extras = extras;
+    seqEl.textContent = 'S-' + seq;
+    hashEl.textContent = 'H-' + seq + '-' + state.hash;
+    publishProbe();
+  };
+  window.__stressBumpClick = function() {
+    state.clicks += 1;
+    clicksEl.textContent = 'C:' + state.clicks;
+    publishProbe();
+  };
+  btn.addEventListener('click', function() { window.__stressBumpClick(); });
+  window.__stressGetSeqAgeMs = function(qseq) {
+    var t = seqTimes[qseq % 512];
+    if (t < 0) return null;
+    var back = state.seq - qseq;
+    if (back < 0 || back >= 512) return null;
+    return Math.max(0, performance.now() - t);
+  };
+  window.__stressApi = {
+    getExpectedTokens: function() { return currentExpected(); },
+    getSeqAgeMs: function(qseq) { return window.__stressGetSeqAgeMs(qseq); },
+    getPreviousExpectedTokens: function() { return previousExpected(); },
+    getState: function() {
+      return {
+        fixture: state.fixture, seed: state.seed, seq: state.seq, hashSeq: state.hashSeq, hash: state.hash,
+        seqText: seqEl.textContent, hashText: hashEl.textContent, clicksText: clicksEl.textContent,
+        clicks: state.clicks, batches: state.batches, updatePeriodMs: state.updatePeriodMs,
+        isVirtual: isVirtual, tokens: currentExpected(), prevTokens: previousExpected()
+      };
+    },
+    _setPeriodMs: function(ms) { state.updatePeriodMs = ms; },
+    _bumpBatch: function() { state.batches += 1; }
+  };
+  window.__stressState = state;
+  publishProbe();
+  var meter = document.createElement('div');
+  meter.id = 'stress-meter';
+  styleEl(meter, { position: 'fixed', left: '14px', top: '84px', width: '100px', height: '6px', zIndex: '9998', backgroundColor: '#38bdf8', margin: '0', padding: '0' });
+  document.body.appendChild(meter);
+  var meterTick = 0;
+  var meterStart = null;
+  function meterLoop(ts) {
+    if (meterStart === null) meterStart = ts;
+    var t = (ts - meterStart) * 0.001;
+    meterTick += 1;
+    var w = 40 + Math.round(50 * (0.5 + 0.5 * Math.sin(t * 4)));
+    meter.style.width = w + 'px';
+    meter.style.opacity = (0.7 + 0.3 * Math.cos(t * 3)).toFixed(2);
+    requestAnimationFrame(meterLoop);
+  }
+  requestAnimationFrame(meterLoop);
+})();
+(function() {
+  var rand = window.__stressMulberry32(window.__stressSeed ^ 0x5ad4);
+  window.__stressApi._setPeriodMs(100);
+  var storm = document.createElement('div');
+  storm.id = 'storm';
+  document.body.appendChild(storm);
+  var CONTAINERS = 40;
+  var GROUPS = 3;
+  var CELLS = 5;
+  var LEAVES = 8;
+  var UPDATE_CONTAINERS = 8;
+  var UPDATE_LEAVES = 6;
+  var ROOT_C1 = ['#f87171', '#34d399', '#fbbf24', '#a78bfa', '#38bdf8'];
+  var ROOT_C2 = ['#60a5fa', '#f472b6', '#4ade80', '#facc15'];
+  var ROOT_PAD = ['2px', '3px', '4px', '5px', '6px'];
+  var CONT_CLASSES = ['a', 'a v1', 'a v2', 'a v3'];
+  var LEAF_BG = ['#0f766e', '#7f1d1d', '#3730a3', '#854d0e', '#166534', '#831843'];
+  var LEAF_FG = ['#f0fdfa', '#fee2e2', '#e0e7ff', '#fef3c7', '#dcfce7', '#fce7f3'];
+  var containers = new Array(CONTAINERS);
+  var leaves = new Array(CONTAINERS);
+  var leafIdx = 0;
+  for (var a = 0; a < CONTAINERS; a++) {
+    var cont = document.createElement('div');
+    cont.setAttribute('class', 'a');
+    var list = new Array(GROUPS * CELLS * LEAVES);
+    for (var b = 0; b < GROUPS; b++) {
+      var grp = document.createElement('div');
+      grp.setAttribute('class', 'b');
+      for (var c = 0; c < CELLS; c++) {
+        var cell = document.createElement('div');
+        cell.setAttribute('class', 'c');
+        for (var d = 0; d < LEAVES; d++) {
+          var leaf = document.createElement('div');
+          leaf.setAttribute('class', 'd');
+          leaf.textContent = 'D' + (leafIdx % 100) + '·' + (Math.floor(rand() * 90) + 10);
+          cell.appendChild(leaf);
+          list[(b * CELLS + c) * LEAVES + d] = leaf;
+          leafIdx++;
+        }
+        grp.appendChild(cell);
+      }
+      cont.appendChild(grp);
+    }
+    storm.appendChild(cont);
+    containers[a] = cont;
+    leaves[a] = list;
+  }
+  var rootEl = document.documentElement;
+  var seq = 0;
+  var cursor = 0;
+  function update() {
+    seq += 1;
+    rootEl.style.setProperty('--c1', ROOT_C1[seq % ROOT_C1.length]);
+    rootEl.style.setProperty('--c2', ROOT_C2[seq % ROOT_C2.length]);
+    rootEl.style.setProperty('--pad', ROOT_PAD[seq % ROOT_PAD.length]);
+    var sample = '';
+    for (var u = 0; u < UPDATE_CONTAINERS; u++) {
+      var ci = (cursor + u) % CONTAINERS;
+      var cont = containers[ci];
+      cont.setAttribute('class', CONT_CLASSES[(ci + seq) % CONT_CLASSES.length]);
+      var list = leaves[ci];
+      for (var t = 0; t < UPDATE_LEAVES; t++) {
+        var li = (ci * 11 + seq * 7 + t * 17) % list.length;
+        var leaf = list[li];
+        var nextCls = (t % 3 === 0) ? 'd k' : ((t % 3 === 1) ? 'd hot' : 'd');
+        leaf.setAttribute('class', nextCls);
+        leaf.style.color = LEAF_FG[(li + seq) % LEAF_FG.length];
+        leaf.style.paddingLeft = (((li + seq) % 5) + 1) + 'px';
+        leaf.style.backgroundColor = (t % 2 === 0) ? LEAF_BG[(li + seq * 3) % LEAF_BG.length] : '';
+        var txt = 'D' + (li % 100) + '·' + ((seq * 13 + t * 7 + li) % 100);
+        leaf.textContent = txt;
+        if (u === 0 && t === 0) sample = txt;
+      }
+    }
+    cursor = (cursor + UPDATE_CONTAINERS) % CONTAINERS;
+    window.__stressApi._bumpBatch();
+    var probe = window.__stressSetProbe('P:s10#' + seq + '|' + sample);
+    window.__stressUpdateHud(seq, [probe]);
+  }
+  update();
+  setInterval(update, 100);
+})();
+</script>
+</body>
+</html>
