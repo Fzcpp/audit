@@ -154,10 +154,13 @@ test('M266/M387 real boot: render-plan runs through the kernel adapter regardles
       const handle = boot.runtimeHandle;
       assert.ok(handle, 'real assembly handle exposed');
       const frame = boot.render(16);
+      const renderPlanCore = handle.runtime.renderPlanCore;
       return {
-        renderPlanMode: handle.renderPlanMode,
-        runtimeMode: handle.runtime.renderPlanMode,
+        hasHandleRenderPlanMode: 'renderPlanMode' in handle,
+        hasRuntimeRenderPlanMode: 'renderPlanMode' in handle.runtime,
         hasRenderPlanFallback: 'renderPlanFallback' in handle,
+        renderPlanCoreMode: renderPlanCore ? renderPlanCore.mode : null,
+        renderPlanCoreAbi: renderPlanCore ? renderPlanCore.coreAbiVersion : null,
         frame,
         draws: gl.state.draws.length,
         stats: handle.getStats(),
@@ -168,8 +171,10 @@ test('M266/M387 real boot: render-plan runs through the kernel adapter regardles
   };
 
   const defaultRun = await renderOnce({});
-  assert.equal(defaultRun.renderPlanMode, 'kernel');
-  assert.equal(defaultRun.runtimeMode, 'kernel');
+  assert.equal(defaultRun.hasHandleRenderPlanMode, false, 'handle exposes no renderPlanMode getter');
+  assert.equal(defaultRun.hasRuntimeRenderPlanMode, false, 'runtime exposes no renderPlanMode getter');
+  assert.equal(defaultRun.renderPlanCoreMode, 'core', 'kernel render-plan core adapter bound by default');
+  assert.equal(defaultRun.renderPlanCoreAbi, 5, 'kernel render-plan core adapter bound to the ABI 5 core');
   assert.equal(defaultRun.hasRenderPlanFallback, false, 'handle exposes no renderPlanFallback');
   assert.equal(defaultRun.frame.rendered, true, `default boot renders: ${defaultRun.frame.error}`);
   assert.ok(defaultRun.frame.assembly.instanceCount > 0, 'default boot drew instances');
@@ -177,11 +182,13 @@ test('M266/M387 real boot: render-plan runs through the kernel adapter regardles
   assert.equal(defaultRun.stats.kernelPlanBuilds, 1, 'default frame built through the kernel adapter');
   assert.equal(defaultRun.stats.kernelFallbacks, 0, 'no silent JS fallback');
   assert.equal(defaultRun.stats.planBuilds, 1);
+  assert.equal(defaultRun.stats.renderPlan.mode, 'kernel', 'render-plan telemetry reports kernel mode');
 
   // Legacy 'js' is ignored: the kernel path still executes with kernel parity.
   const jsRun = await renderOnce({ renderPlanMode: ['j', 's'].join('') });
-  assert.equal(jsRun.renderPlanMode, 'kernel', 'legacy js value cannot switch the render-plan engine');
-  assert.equal(jsRun.runtimeMode, 'kernel');
+  assert.equal(jsRun.hasHandleRenderPlanMode, false, 'legacy js value cannot switch the render-plan engine');
+  assert.equal(jsRun.hasRuntimeRenderPlanMode, false);
+  assert.equal(jsRun.renderPlanCoreMode, 'core', 'kernel render-plan core adapter still bound with legacy js key');
   assert.equal(jsRun.hasRenderPlanFallback, false);
   assert.equal(jsRun.frame.rendered, true, `legacy js boot renders: ${jsRun.frame.error}`);
   assert.equal(jsRun.frame.assembly.instanceCount, defaultRun.frame.assembly.instanceCount, 'legacy js instance count parity vs default kernel boot');
@@ -189,10 +196,12 @@ test('M266/M387 real boot: render-plan runs through the kernel adapter regardles
   assert.equal(jsRun.stats.kernelPlanBuilds, 1, 'frame built through the kernel adapter');
   assert.equal(jsRun.stats.kernelFallbacks, 0, 'no silent JS fallback');
   assert.equal(jsRun.stats.planBuilds, 1);
+  assert.equal(jsRun.stats.renderPlan.mode, 'kernel');
 
   const kernelRun = await renderOnce({ renderPlanMode: 'kernel' });
-  assert.equal(kernelRun.renderPlanMode, 'kernel');
-  assert.equal(kernelRun.runtimeMode, 'kernel');
+  assert.equal(kernelRun.hasHandleRenderPlanMode, false);
+  assert.equal(kernelRun.hasRuntimeRenderPlanMode, false);
+  assert.equal(kernelRun.renderPlanCoreMode, 'core');
   assert.equal(kernelRun.hasRenderPlanFallback, false, 'handle exposes no renderPlanFallback');
   assert.equal(kernelRun.frame.rendered, true, `kernel boot renders: ${kernelRun.frame.error}`);
   assert.equal(kernelRun.frame.assembly.instanceCount, defaultRun.frame.assembly.instanceCount, 'instance count parity vs default kernel boot');
@@ -200,9 +209,12 @@ test('M266/M387 real boot: render-plan runs through the kernel adapter regardles
   assert.equal(kernelRun.stats.kernelPlanBuilds, 1, 'frame built through the kernel adapter');
   assert.equal(kernelRun.stats.kernelFallbacks, 0, 'no silent JS fallback');
   assert.equal(kernelRun.stats.planBuilds, 1);
+  assert.equal(kernelRun.stats.renderPlan.mode, 'kernel');
 
   const staleFallbackRun = await renderOnce({ renderPlanMode: 'kernel', renderPlanFallback: 'js' });
-  assert.equal(staleFallbackRun.renderPlanMode, 'kernel');
+  assert.equal(staleFallbackRun.hasHandleRenderPlanMode, false);
+  assert.equal(staleFallbackRun.hasRuntimeRenderPlanMode, false);
+  assert.equal(staleFallbackRun.renderPlanCoreMode, 'core', 'kernel render-plan core adapter bound despite stale fallback key');
   assert.equal(staleFallbackRun.hasRenderPlanFallback, false, 'removed fallback option never reaches the runtime');
   assert.equal(staleFallbackRun.frame.rendered, true);
   assert.equal(staleFallbackRun.stats.kernelPlanBuilds, 1, 'stale fallback option does not change the kernel build path');

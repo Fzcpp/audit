@@ -150,10 +150,12 @@ test('M275 real boot: style resolver is the kernel view regardless of legacy sty
       assert.ok(handle, 'real assembly handle exposed');
       const frame = handle.renderFrame(16);
       return {
-        styleKernelMode: handle.styleKernelMode,
+        hasHandleStyleKernelMode: 'styleKernelMode' in handle,
+        hasRuntimeStyleKernelMode: 'styleKernelMode' in handle.runtime,
         hasFacade: handle.styleKernelFacade !== null && handle.styleKernelFacade !== undefined,
-        resolverMode: handle.styleResolver && handle.styleResolver.styleKernelMode,
         resolverName: handle.styleResolver && handle.styleResolver.name,
+        resolverMode: handle.styleResolver && handle.styleResolver.mode,
+        resolverKernelKind: handle.styleResolver && handle.styleResolver.kernelKind,
         diagnosticsHasModeKnob: 'styleKernelMode' in boot.getDiagnostics() || 'renderPlanMode' in boot.getDiagnostics(),
         frameRendered: frame && frame.rendered,
         frameInstanceCount: frame && frame.instanceCount,
@@ -165,29 +167,35 @@ test('M275 real boot: style resolver is the kernel view regardless of legacy sty
   };
 
   const defaultRun = await runOnce({});
-  assert.equal(defaultRun.styleKernelMode, 'kernel', 'unset styleKernelMode defaults to kernel (M453)');
+  assert.equal(defaultRun.hasHandleStyleKernelMode, false, 'handle exposes no styleKernelMode getter');
+  assert.equal(defaultRun.hasRuntimeStyleKernelMode, false, 'runtime exposes no styleKernelMode getter');
   assert.equal(defaultRun.hasFacade, true, 'default kernel mode built the style kernel resolver facade');
-  assert.equal(defaultRun.resolverMode, 'kernel', 'assembly style resolver is the kernel view');
   assert.equal(defaultRun.resolverName, 'style-kernel-resolver');
+  assert.equal(defaultRun.resolverMode, 'unified-core', 'assembly style resolver is bound to the unified core');
+  assert.equal(defaultRun.resolverKernelKind, 'adapter', 'assembly style resolver runs on the kernel adapter');
   assert.equal(defaultRun.diagnosticsHasModeKnob, false, 'terminal diagnostics expose no mode knobs');
   assert.equal(defaultRun.frameRendered, true, 'default kernel mode renders through the real boot path');
   assert.equal(defaultRun.frameError, undefined, 'default kernel frame reports no error');
 
   // Legacy 'js' value is ignored: the pure kernel path still executes.
   const jsRun = await runOnce({ styleKernelMode: ['j', 's'].join('') });
-  assert.equal(jsRun.styleKernelMode, 'kernel', "legacy styleKernelMode 'js' cannot switch the style engine");
+  assert.equal(jsRun.hasHandleStyleKernelMode, false, "legacy styleKernelMode 'js' cannot switch the style engine");
+  assert.equal(jsRun.hasRuntimeStyleKernelMode, false);
   assert.equal(jsRun.hasFacade, true, 'kernel facade built despite the legacy js key');
-  assert.equal(jsRun.resolverMode, 'kernel', 'assembly style resolver stays the kernel view');
   assert.equal(jsRun.resolverName, 'style-kernel-resolver');
+  assert.equal(jsRun.resolverMode, 'unified-core', 'assembly style resolver stays bound to the unified core');
+  assert.equal(jsRun.resolverKernelKind, 'adapter');
   assert.equal(jsRun.frameRendered, true, 'legacy js boot still renders through the kernel path');
   assert.equal(jsRun.frameError, undefined, 'legacy js kernel frame reports no error');
   assert.deepEqual(jsRun, defaultRun, "legacy styleKernelMode 'js' matches the default kernel fingerprint");
 
   const kernelRun = await runOnce({ styleKernelMode: 'kernel' });
-  assert.equal(kernelRun.styleKernelMode, 'kernel', 'explicit kernel key leaves the kernel engine active');
+  assert.equal(kernelRun.hasHandleStyleKernelMode, false, 'explicit kernel key leaves no styleKernelMode getter');
+  assert.equal(kernelRun.hasRuntimeStyleKernelMode, false);
   assert.equal(kernelRun.hasFacade, true, 'kernel mode built the style kernel resolver facade');
-  assert.equal(kernelRun.resolverMode, 'kernel', 'assembly style resolver is the kernel view');
   assert.equal(kernelRun.resolverName, 'style-kernel-resolver');
+  assert.equal(kernelRun.resolverMode, 'unified-core', 'assembly style resolver is bound to the unified core');
+  assert.equal(kernelRun.resolverKernelKind, 'adapter');
   assert.equal(kernelRun.frameRendered, true, 'kernel mode renders through the real boot path');
   assert.equal(kernelRun.frameError, undefined, 'kernel frame reports no error');
   assert.deepEqual(kernelRun, defaultRun, 'explicit kernel mode matches the default kernel fingerprint');
