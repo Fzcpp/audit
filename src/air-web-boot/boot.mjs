@@ -474,7 +474,11 @@ import {
 } from '../air-style/value-core-adapter.mjs';
 import { createAir1RuntimeAssembly, normalizePrecompiledRulesOption as decodePrecompiledRuleTable } from '../air-assembly/assembly.mjs';
 import { setAnimKernelAdapter, getAnimKernelAdapter } from '../air-runtime/render-plan-anim-records.mjs';
-import { normalizeSafeAreaInsetsInput } from '../viewport-env/safe-area.mjs';
+import {
+  applySafeAreaInsetsToViewport,
+  normalizeSafeAreaInsetsInput,
+  resolveSafeAreaInsets,
+} from '../viewport-env/safe-area.mjs';
 import { normalizeImageDescriptors, IMAGE_PAGE_BASE } from '../air-assembly/image-resources.mjs';
 import { createAudioShim } from '../air-audio/index.mjs';
 import { createSvgResourceRegistry, configureSvgCore, getConfiguredSvgCore, clearConfiguredSvgCore } from '../air-svg/index.mjs';
@@ -2454,55 +2458,34 @@ export function createAirGameBoot(input = {}) {
       && typeof cfg.viewportOption === 'object'
       ? cfg.viewportOption
       : null;
-    const fromViewport = optionValue ? safeAreaInsetsFromSource(optionValue, width, height) : null;
-    if (fromViewport && (anyInsetPositive(fromViewport) || hasAnySafeAreaSource(optionValue))) return fromViewport;
-    if (cfg.safeAreaInsetsOption) {
-      const fromOption = safeAreaInsetsFromSource(cfg.safeAreaInsetsOption, width, height);
-      if (fromOption) return fromOption;
-    }
-    if (cfg.safeAreaOption) {
-      const fromOption = safeAreaInsetsFromSource({ safeArea: cfg.safeAreaOption }, width, height);
-      if (fromOption) return fromOption;
-    }
-    const fromOptionsFlat = safeAreaInsetsFromSource(options, width, height);
-    if (fromOptionsFlat && (anyInsetPositive(fromOptionsFlat) || hasAnySafeAreaSource(options))) {
-      return fromOptionsFlat;
-    }
-    const fromHostViewport = host && typeof host.getViewport === 'function'
+    const hostViewport = () => (host && typeof host.getViewport === 'function'
       ? (() => { try { return host.getViewport(); } catch { return null; } })()
-      : null;
-    const hostInsets = safeAreaInsetsFromSource(fromHostViewport, width, height);
-    if (hostInsets && (anyInsetPositive(hostInsets) || hasAnySafeAreaSource(fromHostViewport))) return hostInsets;
-    const hostMedia = host && typeof host.getMediaState === 'function'
+      : null);
+    const hostMedia = () => (host && typeof host.getMediaState === 'function'
       ? (() => { try { return host.getMediaState(); } catch { return null; } })()
-      : null;
-    const mediaInsets = safeAreaInsetsFromSource(hostMedia, width, height);
-    if (mediaInsets && (anyInsetPositive(mediaInsets) || hasAnySafeAreaSource(hostMedia))) return mediaInsets;
-    const envInsets = safeAreaInsetsFromSource(hasAnySafeAreaSource(env) ? env : null, width, height);
-    if (envInsets && (anyInsetPositive(envInsets) || hasAnySafeAreaSource(env))) {
-      // An env-level `safeArea` rect without window geometry yet derives
-      // zeros here; keep walking so the wx leg below (which carries the
-      // window size) can still supply the real insets.
-      if (anyInsetPositive(envInsets)) return envInsets;
-    }
-    const envWindow = env && env.window && typeof env.window === 'object' ? env.window : null;
-    const windowInsets = envWindow && hasAnySafeAreaSource(envWindow)
-      ? safeAreaInsetsFromSource(envWindow, width, height)
-      : null;
-    if (windowInsets && anyInsetPositive(windowInsets)) return windowInsets;
-    const wxValue = env && env.wx && typeof env.wx.getSystemInfoSync === 'function'
-      ? (() => {
-        if (wxSafeAreaCache && wxSafeAreaCache.width === width && wxSafeAreaCache.height === height) return wxSafeAreaCache.value;
-        try {
-          const value = env.wx.getSystemInfoSync();
-          wxSafeAreaCache = { width, height, value };
-          return value;
-        } catch { return null; }
-      })()
-      : null;
-    const wxInsets = safeAreaInsetsFromSource(wxValue, width, height);
-    if (wxInsets && (anyInsetPositive(wxInsets) || hasAnySafeAreaSource(wxValue))) return wxInsets;
-    return { top: 0, right: 0, bottom: 0, left: 0 };
+      : null);
+    const wxInfo = () => {
+      if (!env || !env.wx || typeof env.wx.getSystemInfoSync !== 'function') return null;
+      if (wxSafeAreaCache && wxSafeAreaCache.width === width && wxSafeAreaCache.height === height) {
+        return wxSafeAreaCache.value;
+      }
+      try {
+        const value = env.wx.getSystemInfoSync();
+        if (value) wxSafeAreaCache = { width, height, value };
+        return value;
+      } catch { return null; }
+    };
+    return { ...resolveSafeAreaInsets([
+      optionValue,
+      cfg.safeAreaInsetsOption,
+      cfg.safeAreaOption ? { safeArea: cfg.safeAreaOption } : null,
+      options,
+      hostViewport,
+      hostMedia,
+      env,
+      env && env.window,
+      wxInfo,
+    ], width, height) };
   }
 
   function viewportWithSafeArea() {
@@ -8299,118 +8282,44 @@ export function createAirGameBoot(input = {}) {
       };
       boot.animation = { ...animationInfo };
     }
-    // M897: the runtime normalizes the platform viewport to
-    // `{width,height,scrollX,scrollY,dpr}` before style resolution, so
-    // safe-area insets must ride the resolve OPTIONS env channel instead:
-    // wrap the assembly resolver's resolve entry points to inject the live
-    // `env` (viewport fields still win inside the resolver) and invalidate
-    // its cache whenever the insets actually move. Restored on dispose /
-    // cleanup below via `resolverEnvWrap`.
+    // M897: the assembly captures its layout-hook resolver at construction, so
+    // the frozen kernel resolver view cannot be wrapped after the fact. Live
+    // safe-area insets reach style resolution through the runtime's normalized
+    // viewport (platform.getViewport -> normalizeViewportInput) and through a
+    // non-mutating enrichment of the layout call context viewport: direct
+    // layoutTree calls (runInitialLayout, host layout probes) hand bare
+    // `{width,height,dpr}` viewports, so mirror the live insets onto a copy of
+    // that viewport. Restored on dispose / cleanup via `resolverEnvWrap`.
     {
-      const resolver = created && created.styleResolver && typeof created.styleResolver === 'object'
-        ? created.styleResolver
+      const engine = created
+        && created.layoutEngine
+        && typeof created.layoutEngine === 'object'
+        && typeof created.layoutEngine.layoutTree === 'function'
+        ? created.layoutEngine
         : null;
-      const wrappedNames = ['resolveTree', 'resolveNode', 'resolveDirty', 'resolvePseudo'];
-      if (resolver && usingRealAssembly) {
-        const originals = {};
-        let wrapOk = true;
-        for (const name of wrappedNames) {
-          if (typeof resolver[name] !== 'function') { wrapOk = false; break; }
-          originals[name] = resolver[name];
-        }
-        if (wrapOk) {
-          // Per-method options index:
-          // resolvePseudo(node, pseudoElement, options) carries options at
-          // args[2]; injecting at args[1] would clobber the pseudo name.
-          const optionsIndexByName = {
-            resolveTree: 1,
-            resolveNode: 1,
-            resolveDirty: 1,
-            resolvePseudo: 2,
+      if (engine && usingRealAssembly) {
+        const originalLayoutTree = engine.layoutTree;
+        const enrichLayoutContext = (ctx) => {
+          if (!ctx || typeof ctx !== 'object') return ctx;
+          const baseVp = ctx.viewport && typeof ctx.viewport === 'object' ? ctx.viewport : null;
+          if (!baseVp) return ctx;
+          return { ...ctx, viewport: applySafeAreaInsetsToViewport(baseVp, safeAreaInsets) };
+        };
+        const wrappedLayoutTreeWithSafeArea = function wrappedLayoutTreeWithSafeArea(rootNode, ctx) {
+          return originalLayoutTree.call(this, rootNode, enrichLayoutContext(ctx));
+        };
+        try {
+          engine.layoutTree = wrappedLayoutTreeWithSafeArea;
+          resolverEnvWrap = {
+            resolver: engine,
+            originals: { layoutTree: originalLayoutTree },
+            restore() {
+              try {
+                if (engine.layoutTree === wrappedLayoutTreeWithSafeArea) engine.layoutTree = originalLayoutTree;
+              } catch { /* best-effort restore */ }
+            },
           };
-          const injectEnv = (args, optionsIndex) => {
-            const opts = args[optionsIndex] && typeof args[optionsIndex] === 'object' ? args[optionsIndex] : {};
-            // The resolver reads safe-area insets from the VIEWPORT object
-            // (`getSafeAreaInsets(viewport)` in normalizeViewport) — the
-            // top-level resolve-options `env` only feeds pointer/hover
-            // media state. The runtime hands resolution a viewport it has
-            // already normalized to `{width,height,scrollX,scrollY,dpr}`,
-            // stripping insets, so mirror the live insets onto that
-            // viewport object as top-level fields (any viewport-supplied
-            // inset already present wins by only filling missing edges).
-            const live = viewportWithSafeArea();
-            const baseVp = opts.viewport && typeof opts.viewport === 'object' ? opts.viewport : {};
-            const baseInsets = baseVp.safeAreaInsets && typeof baseVp.safeAreaInsets === 'object' ? baseVp.safeAreaInsets : null;
-            const mergedInsets = {};
-            for (const edge of SAFE_AREA_EDGES) {
-              mergedInsets[edge] = baseInsets && typeof baseInsets[edge] === 'number' && Number.isFinite(baseInsets[edge])
-                ? baseInsets[edge]
-                : safeAreaInsets[edge];
-            }
-            const withVp = {
-              ...baseVp,
-              safeAreaInsets: mergedInsets,
-              safeAreaInsetTop: mergedInsets.top,
-              safeAreaInsetRight: mergedInsets.right,
-              safeAreaInsetBottom: mergedInsets.bottom,
-              safeAreaInsetLeft: mergedInsets.left,
-              'safe-area-inset-top': mergedInsets.top,
-              'safe-area-inset-right': mergedInsets.right,
-              'safe-area-inset-bottom': mergedInsets.bottom,
-              'safe-area-inset-left': mergedInsets.left,
-            };
-            const withEnv = {
-              ...opts,
-              viewport: withVp,
-              env: { ...live.env, ...(opts.env && typeof opts.env === 'object' ? opts.env : {}) },
-            };
-            args[optionsIndex] = withEnv;
-            return args;
-          };
-          for (const name of wrappedNames) {
-            const original = originals[name];
-            const optionsIndex = optionsIndexByName[name] ?? 1;
-            const wrapped = function wrappedResolverCall(...callArgs) {
-              return original.apply(this, injectEnv(callArgs.slice(), optionsIndex));
-            };
-            try {
-              resolver[name] = wrapped;
-            } catch {
-              wrapOk = false;
-              break;
-            }
-          }
-          if (wrapOk) {
-            for (const name of wrappedNames) {
-              try { resolver[name].__m897EnvWrapped = true; } catch { /* frozen wrapper still functions */ }
-            }
-            resolverEnvWrap = {
-              resolver,
-              originals,
-              restore() {
-                // Only boot's env-injection layer wraps this resolver; restore
-                // each method whose current value is still our marked wrapper
-                // back to the captured original.
-                let restored = 0;
-                for (const name of wrappedNames) {
-                  try {
-                    const current = resolver[name];
-                    if (!current || current === originals[name]) continue;
-                    if (current.__m897EnvWrapped === true) {
-                      resolver[name] = originals[name];
-                      restored += 1;
-                    }
-                  } catch { /* best-effort restore */ }
-                }
-                return restored;
-              },
-            };
-          } else {
-            for (const name of wrappedNames) {
-              try { if (originals[name] && resolver[name] !== originals[name]) resolver[name] = originals[name]; } catch { /* best-effort */ }
-            }
-          }
-        }
+        } catch { /* frozen engine: runtime viewport still carries the insets */ }
       }
     }
     // Track the handle before the disposed check so a dispose racing the awaited factory

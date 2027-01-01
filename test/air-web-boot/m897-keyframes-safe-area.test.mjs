@@ -467,7 +467,7 @@ test('m897 real: animated frames keep presenting (no clean shortcut while @keyfr
 
 // ---------- real assembly: safe-area env() resolution through boot ----------
 
-test('m897 real: env(safe-area-inset-bottom) padding resolves non-zero from the explicit viewport', { todo: 'kernel-only boot safe-area env() gap: boot env-wrap cannot write the frozen kernel resolver view and runtime normalizeViewportInput strips insets (see tower finding)' }, async () => {
+test('m897 real: env(safe-area-inset-bottom) padding resolves non-zero from the explicit viewport', async () => {
   const { boot, gl } = await realBoot({
     html: SAFE_AREA_HTML,
     viewportOption: {
@@ -502,7 +502,7 @@ test('m897 real: env(safe-area-inset-bottom) resolves 0 with no inset source (de
   }
 });
 
-test('m897 real: wx-style safeArea rect derives the bottom inset against the window size', { todo: 'kernel-only boot safe-area env() gap: boot env-wrap cannot write the frozen kernel resolver view and runtime normalizeViewportInput strips insets (see tower finding)' }, async () => {
+test('m897 real: wx-style safeArea rect derives the bottom inset against the window size', async () => {
   const sharedGl = createMockGL2({});
   const envBundle = createFakeEnv({ gl: sharedGl });
   // wx getSystemInfoSync safeArea rect: window 390x844, bottom edge at 810
@@ -550,7 +550,7 @@ const PSEUDO_SAFE_AREA_HTML = '<html><head><style>'
   + ' .card::before { content: ""; display: block; width: 10px; height: 10px; background: #ff0000; padding-bottom: env(safe-area-inset-bottom); }'
   + '</style></head><body><div class="card"></div></body></html>';
 
-test('m897 real: env(safe-area-inset-bottom) inside ::before resolves through the boot resolver wrapper (P1-2)', { todo: 'kernel-only boot safe-area env() gap: boot env-wrap cannot write the frozen kernel resolver view and runtime normalizeViewportInput strips insets (see tower finding)' }, async () => {
+test('m897 real: env(safe-area-inset-bottom) inside ::before resolves through the boot layout-tree context viewport (P1-2)', async () => {
   const { boot } = await realBoot({
     html: PSEUDO_SAFE_AREA_HTML,
     viewportOption: {
