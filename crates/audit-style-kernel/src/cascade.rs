@@ -2581,7 +2581,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             // percentBase) with the tree safe-area insets; null/!finite keeps
             // the slot unset.
             let percent_base = if *height_base { viewport_h } else { viewport_w };
-            let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h)
+            let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h)
                 .with_percent_base(percent_base)
                 .with_safe_area(tree.safe_area);
             if let Some(px) = values::resolve_env_length_px(raw, &ctx) {
@@ -2605,7 +2605,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             }
             LenUnit::Calc => {
                 if matches!(*prop, "left" | "right" | "top" | "bottom") {
-                    let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
+                    let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
                     if let Some((pct, px)) = percent_decomp(&len.expression, ctx) {
                         if pct != 0.0 {
                             let margin_prop = format!("margin-{prop}");
@@ -2621,7 +2621,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
                         }
                     }
                 }
-                let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area)
+                let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area)
                     .with_percent_base(percent_base);
                 if let Some(px) = resolve_length(&len, &ctx) {
                     if px.is_finite() {
@@ -2636,12 +2636,12 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
                 write_unit_slot(&mut rec, *slot, U1_AUTO, 0.0);
             }
             LenUnit::Px => write_unit_slot(&mut rec, *slot, U1_PX, len.value),
-            LenUnit::Em => write_unit_slot(&mut rec, *slot, U1_PX, len.value * parent_font_size),
+            LenUnit::Em => write_unit_slot(&mut rec, *slot, U1_PX, len.value * font_size),
             LenUnit::Rem => write_unit_slot(&mut rec, *slot, U1_PX, len.value * rem_base),
             LenUnit::Percent => write_unit_slot(&mut rec, *slot, U1_PCT, len.value),
             LenUnit::Vw => write_unit_slot(&mut rec, *slot, U1_VW, len.value),
             LenUnit::Vh => write_unit_slot(&mut rec, *slot, U1_VH, len.value),
-            LenUnit::Ch => write_unit_slot(&mut rec, *slot, U1_PX, len.value * (parent_font_size * 0.5)),
+            LenUnit::Ch => write_unit_slot(&mut rec, *slot, U1_PX, len.value * (font_size * 0.5)),
         }
     }
 
@@ -2687,12 +2687,12 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
                 if let Some((_, v)) = BORDER_WIDTH_KEYWORDS.iter().find(|(k, _)| *k == low) {
                     Some(*v)
                 } else {
-                    let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
+                    let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
                     resolve_px_value(raw, &ctx)
                 }
             }
         } else {
-            let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
+            let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
             if prop.starts_with("margin-") {
                 resolve_margin_px_value(raw, &ctx)
             } else {
@@ -2742,7 +2742,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
 
     // opacity
     if let Some(raw) = effective.get("opacity") {
-        let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
+        let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
         if let Some(v) = parse_number_or_percent(raw, &ctx) {
             rec.write_f32(L_OPACITY, v.min(1.0).max(0.0));
         }
@@ -2776,7 +2776,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             || lower.starts_with("min(")
             || lower.starts_with("max(")
         {
-            let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
+            let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
             if let Some(res) = evaluate_calc(&s, &ctx) {
                 if !res.is_length && res.value.is_finite() && res.value >= 0.0 {
                     rec.write_f32(slot, res.value);
@@ -2823,7 +2823,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
                     let _ = lower_chars;
                     let arg: String = chars[arg_start..end].iter().collect();
                     let arg = trim_ws(&arg);
-                    let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
+                    let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
                     if let Some(px) = resolve_px_value(arg, &ctx) {
                         rec.write_f32(L_BACKDROP_BLUR, px.max(0.0));
                     }
