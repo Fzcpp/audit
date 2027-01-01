@@ -162,6 +162,7 @@ import {
   SIDE_V2_GRID_TRACK_KIND,
   SIDE_V2_TABLE_LAYOUT,
   SIDE_V2_UNIT as V2_SIDE_UNIT,
+  STYLE_V2_PAINT_WORD,
   getStyleRecordV2Interner,
 } from '../air-contracts/style-side-tables-core.mjs';
 import {
@@ -2100,15 +2101,25 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
   }
 }
 
+// Canonical CSS text-transform keywords indexed by the
+// `STYLE_V2_PAINT_WORD.TEXT_TRANSFORM` enum code. Mirrors `TEXT_TRANSFORM_NAMES`
+// in src/air-runtime/style-record-v2-normalize.mjs (line 1293) and
+// `TEXT_TRANSFORM` in src/air-contracts/style-contract.mjs; the paint word has
+// no `STYLE_V2_ENUM` keyword table.
+const TEXT_TRANSFORM_KEYWORDS = Object.freeze(['none', 'uppercase', 'lowercase', 'capitalize']);
+
 // ---------------------------------------------------------------------------
 // JS style snapshot for the measureTextRun hook (same field names the previous
-// JS engine snapshot exposed).
+// JS engine snapshot exposed). `whiteSpace` / `textAlign` / `textTransform`
+// carry CSS keyword strings because the downstream consumers read them as
+// strings (src/air-runtime/runtime.mjs:4148-4150, src/air-assembly/font-engine.mjs:2546-2558).
 // ---------------------------------------------------------------------------
 
 function styleSnapshotFromV2(words) {
   const w = words;
   const enumName = (tableName, word) => {
     const table = STYLE_V2_ENUM[tableName];
+    if (!table || typeof table !== 'object') return undefined;
     const code = w[word] >>> 0;
     if (code === 0) return undefined;
     for (const key of Object.keys(table)) {
@@ -2131,7 +2142,10 @@ function styleSnapshotFromV2(words) {
   };
   const wsKw = enumName('whiteSpace', V2W.WHITE_SPACE) || 'normal';
   const taKw = enumName('textAlign', V2W.TEXT_ALIGN) || 'left';
-  const ttKw = enumName('textTransform', 107) || 'none';
+  const ttCode = w[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] >>> 0;
+  const ttKw = ttCode < TEXT_TRANSFORM_KEYWORDS.length ? TEXT_TRANSFORM_KEYWORDS[ttCode] : 'none';
+  const letterSpacing = bitsF32(w[STYLE_V2_PAINT_WORD.LETTER_SPACING] >>> 0);
+  const fontWeight = bitsF32(w[STYLE_V2_PAINT_WORD.FONT_WEIGHT] >>> 0);
   return {
     display: 1,
     position: 0,
@@ -2150,11 +2164,11 @@ function styleSnapshotFromV2(words) {
       if (kind === STYLE_V2_KIND.lineHeight.unitless && Number.isFinite(v) && v > 0) return v * scalar(V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE, 16);
       return 19.2;
     })(),
-    letterSpacing: bitsF32(w[105] >>> 0) || 0,
-    fontWeight: bitsF32(w[106] >>> 0) || 400,
-    textAlign: 0,
-    whiteSpace: 0,
-    textTransform: 0,
+    letterSpacing: Number.isFinite(letterSpacing) ? letterSpacing : 0,
+    fontWeight: Number.isFinite(fontWeight) && fontWeight > 0 ? fontWeight : 400,
+    textAlign: taKw,
+    whiteSpace: wsKw,
+    textTransform: ttKw,
     visibility: 0,
     opacity: scalar(V2W.OPACITY_KIND, V2W.OPACITY_VALUE, 1),
     zIndex: (w[V2W.Z_INDEX_KIND] >>> 0) === STYLE_V2_KIND.zIndex.integer ? (w[V2W.Z_INDEX_VALUE] | 0) : 0,
@@ -5521,11 +5535,12 @@ export function createRustLayout(options = {}) {
           V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE,
           V2W.LINE_HEIGHT_KIND, V2W.LINE_HEIGHT_VALUE,
           V2W.WHITE_SPACE, V2W.TEXT_ALIGN, V2W.VERTICAL_ALIGN,
+          STYLE_V2_PAINT_WORD.LETTER_SPACING,
+          STYLE_V2_PAINT_WORD.FONT_WEIGHT,
+          STYLE_V2_PAINT_WORD.TEXT_TRANSFORM,
         ]) {
           textWords[w] = src[w] >>> 0;
         }
-        textWords[105] = src[105] >>> 0;
-        textWords[106] = src[106] >>> 0;
         // Shrink-to-fit clamp: wrapping inline-block text runs wrap at the
         // containing block content width and shrink to the measured run width.
         // Nowrap/pre runs keep their full measured width (overflowing the
