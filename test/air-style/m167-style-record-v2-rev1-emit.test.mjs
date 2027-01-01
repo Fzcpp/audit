@@ -14,14 +14,12 @@
  *     emitted record;
  *   - words 1..119 and the typed side rows stay unchanged relative to the
  *     rev0 view (rev1 only extends word 0 and words 120..125);
- *   - v1 record snapshots are rejected fail-closed by buildStyleRecordV2FromResolved;
  *   - fail-closed fallback semantics: unrepresentable styles fail closed with a
  *     typed kernel row error / `getStyleRecordV2Error(node)`, and strict
  *     rev0/rev1 decoders reject malformed records.
  *
  * Expected values are CSS-spec literals checked against the style-kernel
- * resolver facade (`createKernelTestHarness`) plus the pure v2 emitter builder
- * (`createComputedFieldBag` + `buildStyleRecordV2FromResolved`).
+ * resolver facade (`createKernelTestHarness`).
  */
 
 import test from 'node:test';

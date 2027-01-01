@@ -5,11 +5,7 @@
  *   - the rev2 contract (STYLE_RECORD_V2_SCHEMA_REV_V2, STYLE_V2_REV2_WORD /
  *     STYLE_V2_REV2_FLAG / enum tables) and the strict decoder rules;
  *   - rev0 / rev1 records keep their exact decode rules (rev0 rejects words
- *     120..127, rev1 requires 126/127 zero, a record without extras slots
- *     emits the same rev1 bytes);
- *   - the emitter packs the extras payload from `computedBag.extrasRev2`
- *     (pure `packStyleRecordV2Rev2Extras`) and interns an explicit
- *     `text-gradient` into the gradients side table (word 127 ref);
+ *     120..127, rev1 requires 126/127 zero);
  *   - kernel-resolved rows decode the rev2 extras payload (mix-blend-mode /
  *     isolation / text-decoration / outline / radius % / text-gradient);
  *   - strict validation negatives: reserved bits, enum ranges, textGradient
@@ -78,10 +74,6 @@ function rev2Words(flags, ref) {
   words[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = flags >>> 0;
   words[STYLE_V2_REV2_WORD.EXTRAS_REF] = ref >>> 0;
   return words;
-}
-
-function packField(flags, shift, mask) {
-  return (flags >>> shift) & mask;
 }
 
 function asv2Of(tables) {

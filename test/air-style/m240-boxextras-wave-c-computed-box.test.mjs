@@ -231,7 +231,7 @@ test('M240 default transform origin and typed text extras decode from the kernel
     const plainWords = harness.getStyleRecordV2(plain);
     assert.equal(sideRowOf(plainWords, tables, 'textExtras'), null, 'irrelevant box channel and no fontFamily -> no textExtras row');
     assert.equal(harness.getComputedBox(plain).relevant, false);
-    assert.equal(res.stylesV2.get(plain)[STYLE_V2_SIDE_REF.textExtras] >>> 0, 0);
+    assert.equal(res.stylesV2.get(plain)[SIDE_TABLE_REF_WORD.textExtras] >>> 0, 0);
   } finally {
     harness.dispose();
   }
