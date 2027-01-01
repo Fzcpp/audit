@@ -900,12 +900,25 @@ test('M347 style kernel mode: render plan determinism and fixture geometry on AB
       }
       return out;
     };
+    const pseudosOf = (built) => {
+      const map = built.handle.layoutEngine.layoutPseudos(built.handle.root, { viewport: DEFAULT_VIEWPORT });
+      const byPseudo = map.get(built.doc.getElementById('badge'));
+      assert.ok(byPseudo, 'badge pseudo boxes laid out');
+      const out = {};
+      for (const [pseudo, box] of byPseudo) {
+        out[pseudo] = { x: box.x, y: box.y, w: box.w, h: box.h };
+      }
+      return out;
+    };
     const boxesFirst = boxesOf(first);
     const boxesSecond = boxesOf(second);
     assert.deepEqual(boxesSecond, boxesFirst, 'two independent kernel assemblies produce identical layout boxes');
+    const pseudosFirst = pseudosOf(first);
+    const pseudosSecond = pseudosOf(second);
+    assert.deepEqual(pseudosSecond, pseudosFirst, 'two independent kernel assemblies produce identical pseudo boxes');
 
     // Fixture geometry: border-box box, margin-auto centering, flex gap,
-    // aspect-ratio box, pseudo-expanded badge and 1fr/2fr grid tracks.
+    // aspect-ratio box, badge line box with pseudo boxes and 1fr/2fr grid tracks.
     assert.deepEqual(boxesFirst.box, { x: 0, y: 0, w: 124, h: 44 });
     assert.deepEqual(boxesFirst.auto, { x: 370, y: 44, w: 60, h: 20 });
     assert.equal(boxesFirst.row.w, 800);
@@ -913,7 +926,18 @@ test('M347 style kernel mode: render plan determinism and fixture geometry on AB
     assert.deepEqual(boxesFirst.i2, { x: 54, y: 64, w: 50, h: 20 });
     assert.equal(boxesFirst.ar.w, 40);
     assert.equal(boxesFirst.ar.h, 20);
-    assert.ok(boxesFirst.badge.h > 20, 'pseudo ::before/::after expand the badge box');
+    // The badge's ::before (12x12 inline-block) and ::after (8x8 inline box) sit
+    // in one line box whose height is the 19.2px strut (16px font, default
+    // line-height 1.2): a 12px inline-block does not outgrow the strut, so the
+    // badge stays 19.2px tall and the next block starts at y=123.2.
+    assert.deepEqual(boxesFirst.badge, { x: 0, y: 104, w: 800, h: Math.fround(19.2) });
+    assert.deepEqual(boxesFirst.g, { x: 0, y: Math.fround(104 + 19.2), w: 150, h: 20 });
+    // Pseudo boxes are laid out on the badge baseline (strut ascent 14.4 from the
+    // line box top at y=104): ::before sits at x=0 (12x12), ::after at x=12 (8x8).
+    assert.deepEqual(pseudosFirst, {
+      '::before': { x: 0, y: Math.fround(106.4), w: 12, h: 12 },
+      '::after': { x: 12, y: Math.fround(110.4), w: 8, h: 8 },
+    });
     assert.equal(boxesFirst.g.w, 150);
     assert.deepEqual({ x: boxesFirst.g1.x, w: boxesFirst.g1.w }, { x: 0, w: 50 });
     assert.deepEqual({ x: boxesFirst.g2.x, w: boxesFirst.g2.w }, { x: 50, w: 100 });
