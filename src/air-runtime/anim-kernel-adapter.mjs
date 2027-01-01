@@ -3535,17 +3535,6 @@ function encodeResolvedUst1Words(tables, strings) {
       { namespace: ANIM_KERNEL_NAMESPACE, cause: error },
     );
   }
-  let decoded;
-  try {
-    decoded = decodeUst1FrozenShared(bytes);
-  } catch (error) {
-    throw adapterError(
-      `anim-kernel: transition input UST1 decode failed: ${errorText(error)}`,
-      ANIM_KERNEL_ERROR.INVALID_SIDE_TABLES,
-      { namespace: ANIM_KERNEL_NAMESPACE, cause: error },
-    );
-  }
-  void decoded;
   return bytesToWordsLittleEndian(bytes, 'transition input UST1');
 }
 
