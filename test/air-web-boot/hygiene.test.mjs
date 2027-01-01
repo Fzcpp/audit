@@ -4,7 +4,8 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import * as webBoot from '../../src/air-web-boot/index.mjs';
+import * as bootModule from '../../src/air-web-boot/boot.mjs';
+import * as errorsModule from '../../src/air-web-boot/errors.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const srcDir = resolve(here, '../../src/air-web-boot');
@@ -14,21 +15,24 @@ const expectedSrcFiles = [
   'errors.mjs',
   'gl-sources.mjs',
   'images.mjs',
-  'index.mjs',
   'layout.mjs',
   'platform.mjs',
   'resources.mjs',
   'scene-pass-graph.mjs',
 ];
 
-const expectedExports = [
+const expectedBootExports = [
+  'createAirGameBoot',
+  'DEFAULT_MEDIA_GATE_TIMEOUT_MS',
+];
+
+const expectedErrorExports = [
   'AIR_WEB_BOOT_VERSION',
   'AIR_WEB_BOOT_ERROR',
   'AirWebBootError',
   'airWebBootError',
   'errorMessage',
   'isAirWebBootError',
-  'createAirGameBoot',
 ];
 
 function readSources() {
@@ -125,14 +129,18 @@ test('air-web-boot sources stay browser-safe: zero node: imports, host globals, 
   }
 });
 
-test('air-web-boot exports the documented surface and test suite has >= 25 test cases', () => {
-  assert.equal('AIR_WEB_BOOT_MODES' in webBoot, false, 'the three-mode machine enum is deleted; one unified WebGL2 path remains');
-  for (const name of expectedExports) {
-    assert.ok(name in webBoot, `missing export ${name}`);
+test('air-web-boot concrete modules (boot.mjs, errors.mjs) export the documented surface and test suite has >= 25 test cases', () => {
+  assert.equal('AIR_WEB_BOOT_MODES' in bootModule, false, 'the three-mode machine enum is deleted; one unified WebGL2 path remains');
+  assert.equal('AIR_WEB_BOOT_MODES' in errorsModule, false, 'the three-mode machine enum is deleted; one unified WebGL2 path remains');
+  for (const name of expectedBootExports) {
+    assert.ok(name in bootModule, `missing boot.mjs export ${name}`);
   }
-  assert.equal(typeof webBoot.createAirGameBoot, 'function');
-  assert.equal(typeof webBoot.AirWebBootError, 'function');
-  assert.equal(typeof webBoot.default, 'function');
+  for (const name of expectedErrorExports) {
+    assert.ok(name in errorsModule, `missing errors.mjs export ${name}`);
+  }
+  assert.equal(typeof bootModule.createAirGameBoot, 'function');
+  assert.equal(typeof errorsModule.AirWebBootError, 'function');
+  assert.equal(typeof bootModule.default, 'function');
   const testFiles = readdirSync(here).filter((f) => f.endsWith('.test.mjs')).sort();
   let declarations = 0;
   for (const file of testFiles) {
