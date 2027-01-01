@@ -86,9 +86,9 @@ export function collectGroupItems(planOrItems) {
   if (planOrItems && typeof planOrItems === 'object' && !Array.isArray(planOrItems) && Array.isArray(planOrItems.groups)) {
     return planOrItems.groups;
   }
-  const list = Array.isArray(planOrItems)
-    ? planOrItems
-    : (planOrItems && typeof planOrItems === 'object' && Array.isArray(planOrItems.items) ? planOrItems.items : null);
+  let list = null;
+  if (Array.isArray(planOrItems)) list = planOrItems;
+  else if (planOrItems && typeof planOrItems === 'object' && Array.isArray(planOrItems.items)) list = planOrItems.items;
   if (!list) return [];
   const out = [];
   for (let i = 0; i < list.length; i++) {
@@ -124,6 +124,57 @@ export function collectFilterItems(planOrItems) {
 }
 
 
+// Module-level composite marker and remap helpers: the draw-view projection runs per
+// plan item on every frame, so no per-call closures or intermediate `.map().filter()`
+// arrays are allocated here.
+function isCompositeMarkerItem(item) {
+  return isBackdropBlurRenderItem(item) || isFilterRenderItem(item) || isGroupRenderItem(item);
+}
+
+function isExcludedDrawItem(item, index, excludedGroupIndices) {
+  return isCompositeMarkerItem(item)
+    || (excludedGroupIndices !== null && excludedGroupIndices.has(index));
+}
+
+function remapDrawIndex(index, indexMap) {
+  return (Number.isInteger(index) && index >= 0 && index < indexMap.length && indexMap[index] >= 0
+    ? indexMap[index]
+    : index);
+}
+
+function remapDrawIndexEntry(entry, key, indexMap, excludedGroupIndices) {
+  if (!entry || !Number.isInteger(entry[key])) return entry;
+  if (excludedGroupIndices !== null && excludedGroupIndices.has(entry[key])) return null;
+  return { ...entry, [key]: remapDrawIndex(entry[key], indexMap) };
+}
+
+function remapDrawIndexList(list, key, indexMap, excludedGroupIndices) {
+  if (!Array.isArray(list)) return list;
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    const remapped = remapDrawIndexEntry(entry, key, indexMap, excludedGroupIndices);
+    if (remapped !== null) out.push(remapped);
+  }
+  return out;
+}
+
+function remapBackgroundLayers(backgroundLayers, indexMap, excludedGroupIndices) {
+  if (!Array.isArray(backgroundLayers)) return backgroundLayers;
+  const out = [];
+  for (let i = 0; i < backgroundLayers.length; i++) {
+    const entry = backgroundLayers[i];
+    let mapped = entry;
+    if (entry && typeof entry === 'object' && Array.isArray(entry.layers)) {
+      const layers = remapDrawIndexList(entry.layers, 'itemIndex', indexMap, excludedGroupIndices);
+      mapped = entry.layers.length > 0 && layers.length === 0 ? null : { ...entry, layers };
+    }
+    if (mapped !== null) out.push(mapped);
+  }
+  return out;
+}
+
+
 /**
  * Pure: derive the renderer draw view of a RenderPlan. `RENDER_KIND.BACKDROP_BLUR` items are consumed by
  * the composite pass (`plan.items` / `plan.backdropBlurs`), never drawn as textured quads by `air-render`:
@@ -141,8 +192,8 @@ export function collectFilterItems(planOrItems) {
  */
 export function createDrawRenderPlan(plan, options = undefined) {
   if (!plan || typeof plan !== 'object') return plan;
-  const items = Array.isArray(plan.items) ? plan.items : [];
-  const isCompositeMarker = (item) => isBackdropBlurRenderItem(item) || isFilterRenderItem(item) || isGroupRenderItem(item);
+  if (!Array.isArray(plan.items) || plan.items.length === 0) return plan;
+  const items = plan.items;
   // M1474 group-FBO ownership: when the composite hook executes group
   // boundaries itself (`excludeGroupContent`), items inside any `plan.groups`
   // `[itemStart, itemEnd)` range are excluded from the renderer draw view so
@@ -151,7 +202,9 @@ export function createDrawRenderPlan(plan, options = undefined) {
   const excludeGroupContent = Boolean(options && typeof options === 'object' && options.excludeGroupContent === true);
   let excludedGroupIndices = null;
   if (excludeGroupContent && Array.isArray(plan.groups) && plan.groups.length > 0) {
-    for (const group of plan.groups) {
+    const groups = plan.groups;
+    for (let g = 0; g < groups.length; g++) {
+      const group = groups[g];
       if (!group || typeof group !== 'object') continue;
       const start = Number.isInteger(group.itemStart) ? Math.max(0, group.itemStart) : null;
       const end = Number.isInteger(group.itemEnd) ? Math.min(items.length, group.itemEnd) : null;
@@ -160,52 +213,36 @@ export function createDrawRenderPlan(plan, options = undefined) {
       for (let i = start; i < end; i += 1) excludedGroupIndices.add(i);
     }
   }
-  const isExcludedItem = (item, index) => isCompositeMarker(item)
-    || (excludedGroupIndices !== null && excludedGroupIndices.has(index));
   let excludedCount = 0;
   for (let i = 0; i < items.length; i++) {
-    if (isExcludedItem(items[i], i)) excludedCount += 1;
+    if (isExcludedDrawItem(items[i], i, excludedGroupIndices)) excludedCount += 1;
   }
   if (excludedCount === 0) return plan;
   const indexMap = new Int32Array(items.length).fill(-1);
   const drawItems = [];
   const pageSet = new Set();
+  const texturePages = [];
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    if (isExcludedItem(item, i)) continue;
+    if (isExcludedDrawItem(item, i, excludedGroupIndices)) continue;
     indexMap[i] = drawItems.length;
     drawItems.push(item);
-    pageSet.add(item && Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0);
+    const page = item && Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0;
+    if (!pageSet.has(page)) {
+      pageSet.add(page);
+      texturePages.push(page);
+    }
   }
-  const remap = (index) => (Number.isInteger(index) && index >= 0 && index < indexMap.length && indexMap[index] >= 0
-    ? indexMap[index]
-    : index);
-  const remapEntry = (entry, key) => {
-    if (!entry || !Number.isInteger(entry[key])) return entry;
-    if (excludedGroupIndices !== null && excludedGroupIndices.has(entry[key])) return null;
-    return { ...entry, [key]: remap(entry[key]) };
-  };
-  const remapList = (list, key) => (Array.isArray(list)
-    ? list.map((entry) => remapEntry(entry, key)).filter((entry) => entry !== null)
-    : list);
-  const boxes = remapList(plan.boxes, 'itemIndex');
-  const textRuns = remapList(plan.textRuns, 'instanceIndex');
+  const boxes = remapDrawIndexList(plan.boxes, 'itemIndex', indexMap, excludedGroupIndices);
+  const textRuns = remapDrawIndexList(plan.textRuns, 'instanceIndex', indexMap, excludedGroupIndices);
   // M850: decoration bar indices remap like textRuns so a draw view never points at a
   // dropped backdrop-blur slot.
-  const textDecorations = remapList(plan.textDecorations, 'itemIndex');
+  const textDecorations = remapDrawIndexList(plan.textDecorations, 'itemIndex', indexMap, excludedGroupIndices);
   // M871: selection highlight indices remap the same way.
-  const selectionHighlights = remapList(plan.selectionHighlights, 'itemIndex');
-  const images = remapList(plan.images, 'itemIndex');
-  const backgroundLayers = Array.isArray(plan.backgroundLayers)
-    ? plan.backgroundLayers.map((entry) => {
-      if (!entry || typeof entry !== 'object' || !Array.isArray(entry.layers)) return entry;
-      const layers = entry.layers
-        .map((layer) => remapEntry(layer, 'itemIndex'))
-        .filter((layer) => layer !== null);
-      if (entry.layers.length > 0 && layers.length === 0) return null;
-      return { ...entry, layers };
-    }).filter((entry) => entry !== null)
-    : plan.backgroundLayers;
+  const selectionHighlights = remapDrawIndexList(plan.selectionHighlights, 'itemIndex', indexMap, excludedGroupIndices);
+  const images = remapDrawIndexList(plan.images, 'itemIndex', indexMap, excludedGroupIndices);
+  const backgroundLayers = remapBackgroundLayers(plan.backgroundLayers, indexMap, excludedGroupIndices);
+  texturePages.sort((a, b) => a - b);
   return {
     ...plan,
     items: drawItems,
@@ -216,6 +253,6 @@ export function createDrawRenderPlan(plan, options = undefined) {
     images,
     backgroundLayers,
     itemCount: drawItems.length,
-    texturePages: [...pageSet].sort((a, b) => a - b),
+    texturePages,
   };
 }
