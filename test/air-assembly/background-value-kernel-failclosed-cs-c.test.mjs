@@ -403,7 +403,7 @@ test('CSC P0-3 applyKernelBackgroundGeometryToPlan propagates ValueCoreAdapterEr
 // Load assembly.mjs with relative imports rewritten to absolute file URLs and
 // one test-only hook exported for the module-internal collectBackgroundInfo,
 // mirroring the established `loadAssemblyFilterHelpers` pattern in
-// cutover-assembly-mode-and-filter-kernel.test.mjs.
+// assembly-kernel-mode-and-filter.test.mjs.
 let helperModulePromise = null;
 const ASSEMBLY_URL = new URL('../../src/air-assembly/assembly.mjs', import.meta.url);
 function loadAssemblyBackgroundHook() {

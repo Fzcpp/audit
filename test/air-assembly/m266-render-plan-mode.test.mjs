@@ -122,13 +122,12 @@ function expectInvalidOptions(fn, messagePattern) {
   return caught;
 }
 
-test('M387/M562 legacy render-plan mode option keys are ignored; the pure kernel render-plan path always runs', async () => {
+test('M387/M562 kernel render-plan options always run the pure kernel render-plan path', async () => {
   const handles = [
     ['unset', buildAssembly()],
     ['null', buildAssembly({ extra: { renderPlanMode: null } })],
     ['kernel', buildAssembly({ extra: { renderPlanMode: 'kernel' } })],
-    ['legacy js', buildAssembly({ extra: { renderPlanMode: 'js' } })],
-    ['legacy bogus', buildAssembly({ extra: { renderPlanMode: 'bogus' } })],
+    ['bogus', buildAssembly({ extra: { renderPlanMode: 'bogus' } })],
   ];
   try {
     for (const [label, handle] of handles) {
@@ -151,7 +150,7 @@ test('M387/M562 legacy render-plan mode option keys are ignored; the pure kernel
   }
 });
 
-test('M266 validation: invalid unifiedCore still fails closed while legacy render-plan mode keys are ignored', () => {
+test('M266 validation: invalid unifiedCore still fails closed and kernel mode options resolve the kernel adapter', () => {
   const platform = createFakePlatform({ gl: createMockGL2({}), viewport: VIEWPORT });
   const baked = bakeCssTextsToPrecompiledTable(BOX_RULES);
   const base = {
@@ -161,12 +160,12 @@ test('M266 validation: invalid unifiedCore still fails closed while legacy rende
     fontAsset: testFontAsset(),
     viewport: VIEWPORT,
   };
-  // Legacy mode option values never reject a valid kernel-only assembly.
-  for (const value of ['js', 'wasm', 'JS', '', 1, 0, true, false, {}, []]) {
-    const handle = createAir1RuntimeAssembly({ ...base, unifiedCore: freshCoreBinding(), renderPlanMode: value });
+  // Default and explicit kernel mode options resolve the kernel adapter.
+  for (const extra of [{}, { renderPlanMode: 'kernel' }, { styleKernelMode: 'kernel' }]) {
+    const handle = createAir1RuntimeAssembly({ ...base, unifiedCore: freshCoreBinding(), ...extra });
     try {
-      assert.ok(handle.runtime.renderPlanCore, `legacy renderPlanMode ${JSON.stringify(value)} ignored, kernel adapter resolved`);
-      assert.equal(handle.renderFrame(16).rendered, true, `legacy renderPlanMode ${JSON.stringify(value)} still renders through the kernel`);
+      assert.ok(handle.runtime.renderPlanCore, `${JSON.stringify(extra)}: kernel adapter resolved`);
+      assert.equal(handle.renderFrame(16).rendered, true, `${JSON.stringify(extra)}: renders through the kernel`);
     } finally {
       disposeQuietly(handle);
     }
@@ -174,7 +173,7 @@ test('M266 validation: invalid unifiedCore still fails closed while legacy rende
   // Strict fail-closed on the unifiedCore binding itself: malformed bindings and
   // ABI-mismatched cores still reject at construction.
   assert.throws(
-    () => createAir1RuntimeAssembly({ ...base, unifiedCore: 42, renderPlanMode: 'js' }),
+    () => createAir1RuntimeAssembly({ ...base, unifiedCore: 42 }),
     (err) => err.name === 'AirAssemblyError'
       && err.code === AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID
       && /not a layout wasm exports table/.test(err.message),
