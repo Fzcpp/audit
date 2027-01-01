@@ -112,21 +112,22 @@ function splitAuthority(authority, scheme) {
   };
 }
 
-function utf8BytesOfCodePoint(cp) {
-  if (cp <= 0x7f) return [cp];
-  if (cp <= 0x7ff) return [0xc0 | (cp >> 6), 0x80 | (cp & 0x3f)];
-  if (cp <= 0xffff) return [0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)];
-  return [0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)];
-}
-
 function hexByte(byte) {
   return '%' + (byte < 16 ? '0' : '') + byte.toString(16).toUpperCase();
 }
 
+// Byte-sequence percent-encoding without the intermediate code-point array:
+// each branch wires the UTF-8 bytes straight through hexByte.
 function utf8PercentEncode(cp) {
-  let out = '';
-  for (const byte of utf8BytesOfCodePoint(cp)) out += hexByte(byte);
-  return out;
+  if (cp <= 0x7f) return hexByte(cp);
+  if (cp <= 0x7ff) {
+    return hexByte(0xc0 | (cp >> 6)) + hexByte(0x80 | (cp & 0x3f));
+  }
+  if (cp <= 0xffff) {
+    return hexByte(0xe0 | (cp >> 12)) + hexByte(0x80 | ((cp >> 6) & 0x3f)) + hexByte(0x80 | (cp & 0x3f));
+  }
+  return hexByte(0xf0 | (cp >> 18)) + hexByte(0x80 | ((cp >> 12) & 0x3f))
+    + hexByte(0x80 | ((cp >> 6) & 0x3f)) + hexByte(0x80 | (cp & 0x3f));
 }
 
 function isSurrogatePairAt(s, i) {
@@ -247,12 +248,68 @@ function encodeUserinfoPart(text) {
   return out;
 }
 
+// Scheme scan without RegExp: returns the index just past the ':' that ends
+// a leading scheme, or -1 when the text has no such prefix. Keeps the parse
+// hot path free of the anchored RegExp match array.
+function schemePrefixEnd(s) {
+  const len = s.length;
+  if (len === 0) return -1;
+  const c0 = s.charCodeAt(0);
+  if (!((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122))) return -1;
+  for (let i = 1; i < len; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c === 58) return i + 1;
+    const isAlpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+    if (!isAlpha && !(c >= 48 && c <= 57) && c !== 43 && c !== 45 && c !== 46) return -1;
+  }
+  return -1;
+}
+
+function indexOfQueryOrHash(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c === 63 || c === 35) return i;
+  }
+  return -1;
+}
+
+function indexOfPathDelimiter(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c === 47 || c === 63 || c === 35) return i;
+  }
+  return -1;
+}
+
+function backslashesToSlashes(s) {
+  return s.indexOf('\\') < 0 ? s : s.replace(/\\/g, '/');
+}
+
 // Strip C0 controls and space from both ends, then remove every ASCII tab /
-// LF / CR anywhere (WHATWG basic URL parser preprocessing).
+// LF / CR anywhere (WHATWG basic URL parser preprocessing). Clean input
+// returns itself without regex or a rebuilt string.
 function preprocessUrlText(input) {
   let s = String(input == null ? '' : input);
-  s = s.replace(/^[\u0000-\u0020]+/, '').replace(/[\u0000-\u0020]+$/, '');
-  return s.replace(/[\t\n\r]/g, '');
+  const n = s.length;
+  let start = 0;
+  while (start < n && s.charCodeAt(start) <= 0x20) start += 1;
+  let end = n;
+  while (end > start && s.charCodeAt(end - 1) <= 0x20) end -= 1;
+  if (start !== 0 || end !== n) s = s.slice(start, end);
+  const m = s.length;
+  let i = 0;
+  while (i < m) {
+    const c = s.charCodeAt(i);
+    if (c === 0x09 || c === 0x0a || c === 0x0d) break;
+    i += 1;
+  }
+  if (i === m) return s;
+  let out = s.slice(0, i);
+  for (; i < m; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c !== 0x09 && c !== 0x0a && c !== 0x0d) out += s[i];
+  }
+  return out;
 }
 
 // Dot-segment tests without RegExp: a segment is a single dot iff it is
@@ -267,43 +324,57 @@ function isSingleDotSegment(seg) {
   return (c1 === 50 || c1 === 69 || c1 === 101) && (c2 === 69 || c2 === 101); // '2'/'E'/'e'
 }
 
+function isPercent2eAt(seg, off) {
+  if (seg.charCodeAt(off) !== 37) return false; // '%'
+  const c1 = seg.charCodeAt(off + 1);
+  const c2 = seg.charCodeAt(off + 2);
+  return (c1 === 50 || c1 === 69 || c1 === 101) && (c2 === 69 || c2 === 101);
+}
+
 function isDoubleDotSegment(seg) {
   if (seg === '..') return true;
   // Two halves, each '.' (1 char) or '%2e' (3 chars): total length 2, 4 or 6.
   const len = seg.length;
-  if (len === 2) {
-    // '..' handled above; '.%' style two-char halves are impossible here.
-    return false;
-  }
   if (len === 4) {
     // '.%2e' or '%2e.'
-    if (seg.charCodeAt(0) === 46) return isSingleDotSegment(seg.slice(1)); // '.'
-    if (seg.charCodeAt(3) === 46) return isSingleDotSegment(seg.slice(0, 3)); // '.'
+    if (seg.charCodeAt(0) === 46) return isPercent2eAt(seg, 1); // '.'
+    if (seg.charCodeAt(3) === 46) return isPercent2eAt(seg, 0); // '.'
     return false;
   }
   if (len !== 6) return false;
-  return isSingleDotSegment(seg.slice(0, 3)) && isSingleDotSegment(seg.slice(3));
+  return isPercent2eAt(seg, 0) && isPercent2eAt(seg, 3);
 }
 
 // WHATWG path normalization. Rooted paths retain empty segments ('//'
 // stays). The one WHATWG exception (single-dot handling): a '..' segment
 // pops the previous segment even when that segment is empty, so
-// '/a//../b' -> '/a/b' while '/a//b' stays '/a//b'.
+// '/a//../b' -> '/a/b' while '/a//b' stays '/a//b'. Segments are scanned
+// in place (indexOf + slice) instead of materializing split()'s array.
 function normalizePath(raw, rooted) {
   const input = String(raw == null ? '/' : raw);
-  const segments = input.split('/');
-  const last = segments[segments.length - 1];
-  const trailingDot = isSingleDotSegment(last) || isDoubleDotSegment(last);
+  const len = input.length;
+  const lastSegment = input.slice(input.lastIndexOf('/') + 1);
+  const trailingDot = isSingleDotSegment(lastSegment) || isDoubleDotSegment(lastSegment);
   const stack = [];
   if (rooted) stack.push('');
-  for (let i = rooted ? 1 : 0; i < segments.length; i += 1) {
-    const segment = segments[i];
-    if (isSingleDotSegment(segment)) continue;
-    if (isDoubleDotSegment(segment)) {
+  let pos = 0;
+  if (rooted) {
+    const firstSlash = input.indexOf('/');
+    pos = firstSlash < 0 ? -1 : firstSlash + 1;
+  }
+  while (pos >= 0) {
+    const slash = input.indexOf('/', pos);
+    const end = slash < 0 ? len : slash;
+    const segment = input.slice(pos, end);
+    if (isSingleDotSegment(segment)) {
+      // dropped
+    } else if (isDoubleDotSegment(segment)) {
       if (stack.length > (rooted ? 1 : 0)) stack.pop();
-      continue;
+    } else {
+      stack.push(segment);
     }
-    stack.push(segment);
+    if (slash < 0) break;
+    pos = slash + 1;
   }
   // A trailing '.'/'..' leaves an empty final segment per WHATWG, so
   // '/a//b/..' serializes as '/a//' rather than '/a/'.
@@ -324,12 +395,12 @@ function normalizePath(raw, rooted) {
  */
 export function parseUrl(input) {
   const s = preprocessUrlText(input);
-  const match = /^([A-Za-z][A-Za-z0-9+.-]*):([\s\S]*)$/.exec(s);
-  if (!match) return null;
-  const scheme = match[1].toLowerCase();
+  const schemeEnd = schemePrefixEnd(s);
+  if (schemeEnd < 0) return null;
+  const scheme = s.slice(0, schemeEnd - 1).toLowerCase();
   const protocol = scheme + ':';
   const special = isSpecialScheme(scheme);
-  let rest = match[2];
+  let rest = s.slice(schemeEnd);
   // Special schemes collapse every leading slash run (with optional
   // backslashes) onto exactly '//host'; a missing host is a hard failure
   // (except file:, whose host may be empty).
@@ -346,17 +417,17 @@ export function parseUrl(input) {
     // zero/one slash leaves the first segment as the host. file:
     // additionally treats 0/1-slash forms as an empty host with a rooted
     // path, and a two-slash form as a named host.
-    const rawAfterScheme = match[2];
-    const qfIdx = rawAfterScheme.search(/[?#]/);
+    const rawAfterScheme = rest;
+    const qfIdx = indexOfQueryOrHash(rawAfterScheme);
     const slashed = qfIdx >= 0
-      ? rawAfterScheme.slice(0, qfIdx).replace(/\\/g, '/') + rawAfterScheme.slice(qfIdx)
-      : rawAfterScheme.replace(/\\/g, '/');
+      ? backslashesToSlashes(rawAfterScheme.slice(0, qfIdx)) + rawAfterScheme.slice(qfIdx)
+      : backslashesToSlashes(rawAfterScheme);
     let slashCount = 0;
     while (slashCount < slashed.length && slashed[slashCount] === '/') slashCount += 1;
     rest = slashed.slice(slashCount);
     if (scheme === 'file') {
       if (slashCount === 2) {
-        const cut = rest.search(/[/?#]/);
+        const cut = indexOfPathDelimiter(rest);
         if (cut >= 0) {
           authority = rest.slice(0, cut);
           rest = rest.slice(cut);
@@ -384,7 +455,7 @@ export function parseUrl(input) {
         const afterRun = slashed.slice(slashCount);
         rest = afterRun.startsWith('/') ? afterRun.slice(1) : afterRun;
       }
-      const cut = rest.search(/[/?#]/);
+      const cut = indexOfPathDelimiter(rest);
       if (cut >= 0) {
         authority = rest.slice(0, cut);
         rest = rest.slice(cut);
@@ -398,7 +469,7 @@ export function parseUrl(input) {
   } else if (rest.startsWith('//')) {
     hasAuthority = true;
     rest = rest.slice(2);
-    const cut = rest.search(/[/?#]/);
+    const cut = indexOfPathDelimiter(rest);
     if (cut >= 0) {
       authority = rest.slice(0, cut);
       rest = rest.slice(cut);
@@ -472,18 +543,36 @@ export function parseUrl(input) {
  * @param {string} baseHref
  * @returns {string|null}
  */
+// parseUrl returns a fresh immutable component record and resolveUrl only
+// reads it, so repeated resolutions against the same absolute base reuse
+// one parse. Non-string bases skip the memo so their coercion side effects
+// stay per-call.
+const BASE_CACHE_LIMIT = 32;
+const BASE_CACHE = new Map();
+
+function parseBaseHref(baseHref) {
+  if (typeof baseHref !== 'string') return parseUrl(baseHref) || parseUrl(defaultBaseHref());
+  const key = preprocessUrlText(baseHref);
+  const cached = BASE_CACHE.get(key);
+  if (cached !== undefined) return cached;
+  const parsed = parseUrl(key) || parseUrl(defaultBaseHref());
+  if (BASE_CACHE.size >= BASE_CACHE_LIMIT) BASE_CACHE.clear();
+  BASE_CACHE.set(key, parsed);
+  return parsed;
+}
+
 export function resolveUrl(input, baseHref) {
   let rawInput = preprocessUrlText(input);
-  const base = parseUrl(baseHref) || parseUrl(defaultBaseHref());
+  const base = parseBaseHref(baseHref);
   const special = isSpecialScheme(base.scheme);
-  const absoluteMatch = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(rawInput);
-  if (absoluteMatch) {
-    const scheme = absoluteMatch[1].toLowerCase();
+  const schemeEnd = schemePrefixEnd(rawInput);
+  if (schemeEnd > 0) {
+    const scheme = rawInput.slice(0, schemeEnd - 1).toLowerCase();
     if (special && scheme === base.scheme) {
       // WHATWG special relative-or-authority: a same-scheme special
       // reference written without a host authority resolves against the
       // base instead of starting a fresh host parse.
-      rawInput = rawInput.slice(absoluteMatch[0].length);
+      rawInput = rawInput.slice(schemeEnd);
     } else {
       const absolute = parseUrl(rawInput);
       if (absolute) return absolute.href;
@@ -500,8 +589,8 @@ export function resolveUrl(input, baseHref) {
     // two leading slash-like characters (any '/' + '\' mix) open a
     // scheme-relative reference; a single leading backslash stays a
     // relative path segment.
-    const qfIdx = rawInput.search(/[?#]/);
-    const head = (qfIdx >= 0 ? rawInput.slice(0, qfIdx) : rawInput).replace(/\\/g, '/');
+    const qfIdx = indexOfQueryOrHash(rawInput);
+    const head = backslashesToSlashes(qfIdx >= 0 ? rawInput.slice(0, qfIdx) : rawInput);
     if (head.startsWith('//')) {
       const absolute = parseUrl(base.protocol + rawInput);
       return absolute ? absolute.href : null;
@@ -528,10 +617,10 @@ export function resolveUrl(input, baseHref) {
   if (special) {
     // Backslashes become separators only in the path portion; the query
     // and fragment keep them verbatim (native '?q=a\b' stays '?q=a\b').
-    const qsIdx = rest.search(/[?#]/);
+    const qsIdx = indexOfQueryOrHash(rest);
     rest = qsIdx >= 0
-      ? rest.slice(0, qsIdx).replace(/\\/g, '/') + rest.slice(qsIdx)
-      : rest.replace(/\\/g, '/');
+      ? backslashesToSlashes(rest.slice(0, qsIdx)) + rest.slice(qsIdx)
+      : backslashesToSlashes(rest);
   }
   // Fragment-only input (rest starts with '#') and the empty reference
   // are resolved before this point; reaching here with a leading '#'
