@@ -110,7 +110,7 @@ test('M720: camelCase resolved keyword props drop the inline declarations they o
   assert.match(tag, /style="stroke-width: 3px"/);
 });
 
-test('M720: kernel keyword rules bake; parent visibility inherits to child', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG keyword/URL 槽位与 cascade provenance（同 m566）' } , () => {
+test('M720: kernel keyword rules bake; parent visibility inherits to child' , { todo: 'SGP1 residual' }, () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -179,7 +179,7 @@ test('M720: resolvedStyleSignature covers keyword/URL props; registry refresh de
   registry.dispose();
 });
 
-test('M720: wide-keyword resets of keyword/URL props replace stale authored attrs', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG keyword/URL 槽位与 cascade provenance（同 m566）' } , () => {
+test('M720: wide-keyword resets of keyword/URL props replace stale authored attrs' , { todo: 'SGP1 residual' }, () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -238,7 +238,7 @@ test('M720: wide-keyword resets of keyword/URL props replace stale authored attr
   assert.doesNotMatch(tag, /text-decoration="underline"|paint-order="fill"|display="none"|pointer-events="none"|mix-blend-mode="multiply"|clip-path="url\(#c\)"|cursor="pointer"/);
 });
 
-test('M720: unset inherits inherited keyword props and resets non-inherited ones', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG keyword/URL 槽位与 cascade provenance（同 m566）' } , () => {
+test('M720: unset inherits inherited keyword props and resets non-inherited ones' , { todo: 'SGP1 residual' }, () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -264,7 +264,7 @@ test('M720: unset inherits inherited keyword props and resets non-inherited ones
   assert.doesNotMatch(tag, /dominant-baseline="auto"|pointer-events="auto"|mix-blend-mode="multiply"|display="block"/);
 });
 
-test('M720: inherit on non-inherited clip-path reads only the direct parent', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG keyword/URL 槽位与 cascade provenance（同 m566）' } , () => {
+test('M720: inherit on non-inherited clip-path reads only the direct parent' , () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -343,7 +343,7 @@ test('M720: inherited-only cascade values do not clobber authored attrs; direct 
   assert.doesNotMatch(outInline.match(/<rect[^>]*\/>/)[0], /visibility="hidden"/);
 });
 
-test('M720: inherited color does not outrank an authored color attribute', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG keyword/URL 槽位与 cascade provenance（同 m566）' } , () => {
+test('M720: inherited color does not outrank an authored color attribute' , { todo: 'SGP1 residual' }, () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
