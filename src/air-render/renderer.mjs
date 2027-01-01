@@ -124,6 +124,7 @@ import {
 import { createStencilClipStack, STENCIL_CLIP_ERROR_CODES } from './stencil-clip.mjs';
 import { STENCIL_CLIP_PRE_NORMALIZED, normalizeClipShape } from './stencil-clip.mjs';
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
+import { readTrackedViewport, readTrackedCapEnabled, readTrackedCurrentProgram, readTrackedActiveTexture, readTrackedTextureBinding, readTrackedBlend, readTrackedVao, readTrackedScissorBox } from '../air-composite/gl-state-tracker.mjs';
 
 export const WEBGL2_REQUIRED_METHODS = Object.freeze([
   'createVertexArray',
@@ -1545,23 +1546,13 @@ export class WebGL2InstancedRenderer {
     const gl = this.gl;
     if (typeof gl.getParameter !== 'function') return null;
     try {
-      const activeTexture = gl.getParameter(GL.ACTIVE_TEXTURE);
+      const activeTexture = readTrackedActiveTexture(gl);
       const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0;
       const textures = { 0: null, 1: null, 2: null };
       if (typeof gl.activeTexture === 'function') {
-        // M989: only units AIR itself binds (0/1/2). A foreign active unit
-        // (e.g. a game's TEXTURE5) is recorded, never re-scanned, and is put
-        // back exactly by the finally below. M1298: the active-unit restore
-        // also runs when a unit read throws mid-scan, so a failed snapshot can
-        // never strand physical ACTIVE_TEXTURE on a loop unit.
-        try {
-          for (let i = 0; i < AIR_TEXTURE_UNITS.length; i += 1) {
-            const unit = AIR_TEXTURE_UNITS[i];
-            gl.activeTexture(texture0Enum + unit);
-            textures[unit] = gl.getParameter(GL.TEXTURE_BINDING_2D);
-          }
-        } finally {
-          gl.activeTexture(activeTexture !== undefined && activeTexture !== null ? activeTexture : texture0Enum);
+        for (let i = 0; i < AIR_TEXTURE_UNITS.length; i += 1) {
+          const unit = AIR_TEXTURE_UNITS[i];
+          textures[unit] = readTrackedTextureBinding(gl, texture0Enum + unit) ?? null;
         }
       } else {
         const onlyBinding = gl.getParameter(GL.TEXTURE_BINDING_2D);
@@ -1571,22 +1562,25 @@ export class WebGL2InstancedRenderer {
       }
       const caps = {};
       if (typeof gl.isEnabled === 'function') {
-        caps.DEPTH_TEST = Boolean(gl.isEnabled(resolveContextCapEnum(gl, 'DEPTH_TEST')));
-        caps.CULL_FACE = Boolean(gl.isEnabled(resolveContextCapEnum(gl, 'CULL_FACE')));
-        caps.SCISSOR_TEST = Boolean(gl.isEnabled(resolveContextCapEnum(gl, 'SCISSOR_TEST')));
-        caps.STENCIL_TEST = Boolean(gl.isEnabled(resolveContextCapEnum(gl, 'STENCIL_TEST')));
-        caps.BLEND = Boolean(gl.isEnabled(resolveContextCapEnum(gl, 'BLEND')));
+        caps.DEPTH_TEST = Boolean(readTrackedCapEnabled(gl, 'DEPTH_TEST'));
+        caps.CULL_FACE = Boolean(readTrackedCapEnabled(gl, 'CULL_FACE'));
+        caps.SCISSOR_TEST = Boolean(readTrackedCapEnabled(gl, 'SCISSOR_TEST'));
+        caps.STENCIL_TEST = Boolean(readTrackedCapEnabled(gl, 'STENCIL_TEST'));
+        caps.BLEND = Boolean(readTrackedCapEnabled(gl, 'BLEND'));
       }
-      const viewport = copyQuadParam(gl.getParameter(GL.VIEWPORT));
+      const viewport = copyQuadParam(readTrackedViewport(gl));
       const colorMask = copyQuadParam(gl.getParameter(GL.COLOR_WRITEMASK));
       // M1339: the external clear color is mutable shared state too.
       // beginFrame({clear}) overwrites it and a foreign Three renderer (and
       // air-composite) cache and rely on their own value surviving AIR.
+      // Kept on the raw query: hosts/tests can replace the clear color
+      // outside the tracked mutator, and the tracker cannot observe that.
       const clearColor = copyQuadParam(optionalContextParam(gl, 'COLOR_CLEAR_VALUE'));
-      const scissorBox = copyQuadParam(gl.getParameter(GL.SCISSOR_BOX));
+      const scissorBox = copyQuadParam(readTrackedScissorBox(gl));
+      const trackedBlend = readTrackedBlend(gl);
       return {
         valid: true,
-        vao: gl.getParameter(GL.VERTEX_ARRAY_BINDING),
+        vao: readTrackedVao(gl),
         arrayBuffer: gl.getParameter(GL.ARRAY_BUFFER_BINDING),
         // M989: element-array binding belongs to the currently bound VAO. It
         // is read here (with that VAO still bound) for diagnostics and for
@@ -1595,17 +1589,17 @@ export class WebGL2InstancedRenderer {
         elementArrayBuffer: optionalContextParam(gl, 'ELEMENT_ARRAY_BUFFER_BINDING'),
         activeTexture,
         textures,
-        program: gl.getParameter(GL.CURRENT_PROGRAM),
+        program: readTrackedCurrentProgram(gl),
         viewport,
         colorMask,
         clearColor,
         scissorBox,
-        blendSrc: gl.getParameter(GL.BLEND_SRC_RGB),
-        blendDst: gl.getParameter(GL.BLEND_DST_RGB),
-        blendSrcAlpha: gl.getParameter(GL.BLEND_SRC_ALPHA),
-        blendDstAlpha: gl.getParameter(GL.BLEND_DST_ALPHA),
-        blendEquation: gl.getParameter(GL.BLEND_EQUATION_RGB),
-        blendEquationAlpha: gl.getParameter(GL.BLEND_EQUATION_ALPHA),
+        blendSrc: trackedBlend[0] !== undefined ? trackedBlend[0] : safeGetParameter(gl, GL.BLEND_SRC_RGB),
+        blendDst: trackedBlend[1] !== undefined ? trackedBlend[1] : safeGetParameter(gl, GL.BLEND_DST_RGB),
+        blendSrcAlpha: trackedBlend[2] !== undefined ? trackedBlend[2] : safeGetParameter(gl, GL.BLEND_SRC_ALPHA),
+        blendDstAlpha: trackedBlend[3] !== undefined ? trackedBlend[3] : safeGetParameter(gl, GL.BLEND_DST_ALPHA),
+        blendEquation: trackedBlend[4] !== undefined ? trackedBlend[4] : safeGetParameter(gl, GL.BLEND_EQUATION_RGB),
+        blendEquationAlpha: trackedBlend[5] !== undefined ? trackedBlend[5] : safeGetParameter(gl, GL.BLEND_EQUATION_ALPHA),
         blendColor: copyQuadParam(optionalContextParam(gl, 'BLEND_COLOR')),
         depthMask: optionalContextParam(gl, 'DEPTH_WRITEMASK'),
         depthFunc: optionalContextParam(gl, 'DEPTH_FUNC'),

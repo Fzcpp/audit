@@ -237,15 +237,21 @@ function readStateFromGL(state, gl) {
   state.activeTex = activeTex;
   // GL has no query for an arbitrary unit's binding without selecting the
   // unit first; seed unit 0 and the caller's active unit once and restore the
-  // caller's active unit exactly as the previous snapshot did.
-  callIf(gl, 'activeTexture', texture0);
-  const unit0Raw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+  // caller's active unit exactly as the previous snapshot did. The restore is
+  // in a finally so a throwing binding query never strands ACTIVE_TEXTURE on
+  // a loop unit.
+  let unit0Raw;
   let activeRawBinding;
-  if (activeTex !== texture0) {
+  try {
+    callIf(gl, 'activeTexture', texture0);
+    unit0Raw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+    if (activeTex !== texture0) {
+      callIf(gl, 'activeTexture', activeTex);
+      activeRawBinding = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+    }
+  } finally {
     callIf(gl, 'activeTexture', activeTex);
-    activeRawBinding = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
   }
-  callIf(gl, 'activeTexture', activeTex);
   const textures = new Map();
   textures.set(texture0, normalizeBinding(unit0Raw));
   if (activeTex !== texture0) textures.set(activeTex, normalizeBinding(activeRawBinding));
@@ -915,6 +921,22 @@ export function readTrackedCurrentProgram(gl) {
 export function readTrackedActiveTexture(gl) {
   const state = ensureState(gl);
   return state.activeTex === undefined ? enumOf(gl, 'TEXTURE0') : state.activeTex;
+}
+
+export function readTrackedBlend(gl) {
+  const state = ensureState(gl);
+  return Array.isArray(state.blend) ? state.blend.slice() : [undefined, undefined, undefined, undefined, undefined, undefined];
+}
+
+export function readTrackedVao(gl) {
+  const state = ensureState(gl);
+  return state.vao === undefined ? null : state.vao;
+}
+
+export function readTrackedScissorBox(gl) {
+  const state = ensureState(gl);
+  if (state.proxyScissor) refreshProxiedTransform(gl, state, PROXY_FIELDS[1]);
+  return state.scissorBox ? state.scissorBox.slice() : null;
 }
 
 export function readTrackedTextureBinding(gl, unit) {
