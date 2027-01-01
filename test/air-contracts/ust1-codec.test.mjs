@@ -726,7 +726,7 @@ test('M135 UST1 constants mirror the M112 / audit-ust1 wire spec', () => {
   assert.equal(UST1_GRID_CANONICAL_FIELD_MASK, 0x07);
   assert.equal(UST1_GRID_PAYLOAD_FIELD_MASK, 0x18);
   assert.equal(UST1_TEXT_EXTRAS_EXT_FONT_CHAIN_ID, 1);
-  assert.equal(UST1_TEXT_EXTRAS_KNOWN_FIELD_MASK, 1);
+  assert.equal(UST1_TEXT_EXTRAS_KNOWN_FIELD_MASK, 3);
   assert.equal(UST1_TEXT_EXTRAS_CANONICAL_FIELD_MASK, 1);
   assert.equal(UST1_GRID_AUTO_FLOW_ROW, 1);
   assert.equal(UST1_GRID_AUTO_FLOW_COLUMN, 2);

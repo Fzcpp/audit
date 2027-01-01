@@ -7808,6 +7808,36 @@ export function preparePlanInput(input, env = {}) {
     return words;
   })();
 
+  // M674: map nodeId:pseudoCode -> raw four-side border RGBA decoded from the
+  // UST1 textExtras rows (fieldMask bit1). Only rows the style kernel emitted
+  // with non-zero borderColors appear; older streams yield no map entries.
+  let borderColorsByNode = null;
+  if (ust1Words !== null) {
+    let textExtrasRows = null;
+    try {
+      const decodedUst1 = decodeUst1TablesCached(ust1Words);
+      textExtrasRows = decodedUst1 && decodedUst1.tables && Array.isArray(decodedUst1.tables.textExtras)
+        ? decodedUst1.tables.textExtras
+        : null;
+    } catch (_e) {
+      textExtrasRows = null;
+    }
+    if (textExtrasRows !== null) {
+      for (const rec of nodes) {
+        if (!rec || typeof rec !== 'object') continue;
+        const row = rec.stagedRow;
+        if (!row || typeof row.length !== 'number') continue;
+        const ref = row[117] >>> 0;
+        if (ref === 0 || ref > textExtrasRows.length) continue;
+        const te = textExtrasRows[ref - 1];
+        if (!te || !Array.isArray(te.borderColors) || te.borderColors.length < 4) continue;
+        const key = rec.kind === 2 ? `${rec.nodeId}:${rec.pseudoCode >>> 0}` : `${rec.nodeId}:0`;
+        if (borderColorsByNode === null) borderColorsByNode = new Map();
+        borderColorsByNode.set(key, te.borderColors);
+      }
+    }
+  }
+
   return {
     viewport,
     rootFontSize,
@@ -7833,6 +7863,7 @@ export function preparePlanInput(input, env = {}) {
     nodeTextShadowMeta,
     pseudoItemMeta,
     pseudoTextShadowMeta,
+    borderColorsByNode,
     stats,
   };
 }
@@ -8721,9 +8752,46 @@ function attachBgConicRecordToItem(record, item, viewport, rootFontSize) {
   }
 }
 
+// M674: attach per-side border colors decoded from the kernel UST1 textExtras
+// rows (fieldMask bit1) onto non-uniform plan items. Alpha is premultiplied by
+// the item opacity exactly like the kernel's single borderColor word
+// (batch.mjs expandPerSideBorderSpecs drops opacity on the strips). Uniform or
+// fully transparent sides stay on the single borderColor path.
+function attachKernelBorderColors(out, items) {
+  const prepared = out.prepared || null;
+  const byNode = prepared && prepared.borderColorsByNode instanceof Map ? prepared.borderColorsByNode : null;
+  if (byNode === null) return;
+  for (const item of items) {
+    const pcode = pseudoCodeOfItem(item);
+    const sides = byNode.get(`${item.nodeId}:${pcode}`);
+    if (!Array.isArray(sides) || sides.length < 4) continue;
+    const rawOpacity = Number(item.opacity);
+    const opacity = Number.isFinite(rawOpacity) ? clamp01(rawOpacity) : 1;
+    const norm = new Array(4);
+    let uniform = true;
+    let first = null;
+    for (let s = 0; s < 4; s += 1) {
+      const c = sides[s];
+      if (!Array.isArray(c)) {
+        norm[s] = [0, 0, 0, 0];
+      } else {
+        const a = Number.isFinite(Number(c[3])) ? Number(c[3]) : 0;
+        const alpha = a > 0 ? clamp01(a * opacity) : 0;
+        norm[s] = alpha > 0
+          ? [Number(c[0]) || 0, Number(c[1]) || 0, Number(c[2]) || 0, alpha]
+          : [0, 0, 0, 0];
+      }
+      if (first === null) first = norm[s];
+      else if (norm[s][0] !== first[0] || norm[s][1] !== first[1] || norm[s][2] !== first[2] || norm[s][3] !== first[3]) uniform = false;
+    }
+    if (!uniform) item.borderColors = norm;
+  }
+}
+
 function decodeKernelOutputs(out) {
   const viewport = out.prepared.viewport;
   const items = decodeItemRows(out.itemWords);
+  attachKernelBorderColors(out, items);
   const matrices = decodeItemMatrixRows(out.itemMatrixWords);
   for (let i = 0; i < items.length; i += 1) {
     const matrixInfo = matrices[i];

@@ -499,6 +499,15 @@ fn convert_text_extras(row: &TextExtrasRow, pool: &PoolMap) -> Result<UstTextExt
         flex_basis_value: f32_of(row.flex_basis_value, "ust1.textExtras.flexBasisValue")?,
         flex_basis_px_term: f32_of(row.flex_basis_px_term, "ust1.textExtras.flexBasisPxTerm")?,
         font_chain_id: 0,
+        border_colors: match &row.border_colors {
+            Some(sides) => [
+                color_of(sides[0], "ust1.textExtras.borderColors")?,
+                color_of(sides[1], "ust1.textExtras.borderColors")?,
+                color_of(sides[2], "ust1.textExtras.borderColors")?,
+                color_of(sides[3], "ust1.textExtras.borderColors")?,
+            ],
+            None => [[0.0; 4]; 4],
+        },
     })
 }
 
@@ -707,6 +716,7 @@ mod tests {
             flex_basis_kind: 0,
             flex_basis_value: 0.0,
             flex_basis_px_term: 0.0,
+            border_colors: None,
         });
         tables.table_styles.push(TableStylesRow {
             table_layout: 1,
@@ -790,6 +800,7 @@ mod tests {
             flex_basis_kind: 0,
             flex_basis_value: 0.0,
             flex_basis_px_term: 0.0,
+            border_colors: None,
         });
         tables.animations.push(AnimationsRow {
             entries: vec![AnimationEntryRow {

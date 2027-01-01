@@ -314,6 +314,10 @@ pub struct TextExtrasRow {
     pub flex_basis_kind: u32,
     pub flex_basis_value: f64,
     pub flex_basis_px_term: f64,
+    /// M674: non-uniform four-side border RGBA (f64 0..1, top/right/bottom/
+    /// left). Not serialized in SST1; mapped only into the UST1 textExtras
+    /// fieldMask bit1 payload by `ust1.rs`.
+    pub border_colors: Option<[[f64; 4]; 4]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1373,6 +1377,7 @@ pub fn decode_side_tables(bytes: &[u8]) -> Result<SideTables, Sst1Error> {
             flex_basis_kind,
             flex_basis_value,
             flex_basis_px_term,
+            border_colors: None,
         });
     }
 
@@ -1453,6 +1458,7 @@ mod tests {
             flex_basis_kind: 2,
             flex_basis_value: 42.5,
             flex_basis_px_term: 3.25,
+            border_colors: None,
         }
     }
 

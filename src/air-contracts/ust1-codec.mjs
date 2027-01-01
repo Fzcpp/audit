@@ -37,8 +37,10 @@
  *          set in the table mask iff at least one row has a non-empty list;
  *          absent/empty means the CSS initial `auto` track.
  *     bit4 autoRows track list (same rules as bit3).
- *   - textExtras tableVersion 1 fieldMask bit0 (known 0x01, canonical 0x01):
- *     fontChainId u32 appended after flexBasisPxTerm.
+ *   - textExtras tableVersion 1 fieldMask bit0 (canonical base 0x01):
+ *     fontChainId u32 appended after flexBasisPxTerm; bit1 (payload-derived,
+ *     set iff at least one row carries non-zero borderColors): 16 f32 words
+ *     top/right/bottom/left RGBA appended after the bit0 words.
  *   The encoder writes the canonical base masks (0x07 / 0x01 / 0) plus
  *   gridTracks bits 3/4 derived from the table payload, so gridTracks
  *   tables without auto-track payload keep mask 0x07. Non-canonical decoders
@@ -122,8 +124,11 @@ export const UST1_GRID_CANONICAL_FIELD_MASK = UST1_GRID_CANONICAL_BASE_FIELD_MAS
 export const UST1_GRID_PAYLOAD_FIELD_MASK = UST1_GRID_EXT_AUTO_COLUMNS | UST1_GRID_EXT_AUTO_ROWS;
 
 export const UST1_TEXT_EXTRAS_EXT_FONT_CHAIN_ID = 1 << 0;
-export const UST1_TEXT_EXTRAS_KNOWN_FIELD_MASK = UST1_TEXT_EXTRAS_EXT_FONT_CHAIN_ID;
-export const UST1_TEXT_EXTRAS_CANONICAL_FIELD_MASK = UST1_TEXT_EXTRAS_KNOWN_FIELD_MASK;
+export const UST1_TEXT_EXTRAS_EXT_BORDER_COLORS = 1 << 1;
+export const UST1_TEXT_EXTRAS_KNOWN_FIELD_MASK = UST1_TEXT_EXTRAS_EXT_FONT_CHAIN_ID
+  | UST1_TEXT_EXTRAS_EXT_BORDER_COLORS;
+export const UST1_TEXT_EXTRAS_CANONICAL_FIELD_MASK = UST1_TEXT_EXTRAS_EXT_FONT_CHAIN_ID;
+export const UST1_TEXT_EXTRAS_PAYLOAD_FIELD_MASK = UST1_TEXT_EXTRAS_EXT_BORDER_COLORS;
 
 export const UST1_GRID_AUTO_FLOW_ROW = 1 << 0;
 export const UST1_GRID_AUTO_FLOW_COLUMN = 1 << 1;
@@ -150,6 +155,7 @@ const GRID_EXT_FLAGS_BIT = UST1_GRID_EXT_FLAGS;
 const GRID_EXT_AUTO_COLUMNS_BIT = UST1_GRID_EXT_AUTO_COLUMNS;
 const GRID_EXT_AUTO_ROWS_BIT = UST1_GRID_EXT_AUTO_ROWS;
 const TEXT_EXTRAS_FONT_CHAIN_BIT = UST1_TEXT_EXTRAS_EXT_FONT_CHAIN_ID;
+const TEXT_EXTRAS_BORDER_COLORS_BIT = UST1_TEXT_EXTRAS_EXT_BORDER_COLORS;
 
 const KIND_GRID_TRACKS = SIDE_TABLE_INDEX.gridTracks;
 const KIND_TEXT_EXTRAS = SIDE_TABLE_INDEX.textExtras;
@@ -198,6 +204,18 @@ export function ust1GridTracksFieldMask(rows) {
   return mask;
 }
 
+export function ust1TextExtrasFieldMask(rows) {
+  let mask = UST1_TEXT_EXTRAS_CANONICAL_FIELD_MASK;
+  if (!Array.isArray(rows)) return mask;
+  for (const row of rows) {
+    if (row === null || typeof row !== 'object') continue;
+    if (borderColorsNonZero(row.borderColors)) {
+      mask |= UST1_TEXT_EXTRAS_EXT_BORDER_COLORS;
+    }
+  }
+  return mask;
+}
+
 function minRowWords(kind, fieldMaskLo) {
   switch (kind) {
     case 0: return 25;
@@ -217,7 +235,9 @@ function minRowWords(kind, fieldMaskLo) {
       return n;
     }
     case 8: return 1;
-    case 9: return (fieldMaskLo & TEXT_EXTRAS_FONT_CHAIN_BIT) ? 21 : 20;
+    case 9: return 20
+      + ((fieldMaskLo & TEXT_EXTRAS_FONT_CHAIN_BIT) ? 1 : 0)
+      + ((fieldMaskLo & TEXT_EXTRAS_BORDER_COLORS_BIT) ? 16 : 0);
     case 10: return 11;
     case 11: return 14;
     default: throw new RangeError(`unknown side table kind index ${kind}`);
@@ -626,7 +646,7 @@ const ROW_KEYS_BY_KIND = Object.freeze({
   textExtras: new Set([
     'hasTextStroke', 'textStrokeWidth', 'textStrokeColor', 'hasTextFillColor', 'textFillColor',
     'fontVariantNumericMask', 'fontFamilyId', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap',
-    'flexBasisKind', 'flexBasisValue', 'flexBasisPxTerm', 'fontChainId',
+    'flexBasisKind', 'flexBasisValue', 'flexBasisPxTerm', 'fontChainId', 'borderColors',
   ]),
   tableStyles: new Set(['tableLayout', 'borderCollapse', 'borderSpacingX', 'borderSpacingY', 'borderSpacingCount', 'captionSide', 'emptyCells']),
   images: new Set(['resourceId', 'intrinsicWidth', 'intrinsicHeight', 'objectFit', 'objectPositionX', 'objectPositionY']),
@@ -741,6 +761,29 @@ function normalizeColor(value, label) {
       throw new RangeError(`${label}[${i}] value ${channel} overflows f32`);
     }
     out[i] = rounded === 0 ? 0 : rounded;
+  }
+  return out;
+}
+
+function borderColorsNonZero(colors) {
+  if (!Array.isArray(colors) || colors.length < 4) return false;
+  for (let side = 0; side < 4; side += 1) {
+    const c = colors[side];
+    if (!Array.isArray(c)) continue;
+    for (let k = 0; k < 4; k += 1) {
+      if (c[k] !== 0) return true;
+    }
+  }
+  return false;
+}
+
+function normalizeBorderColors(value, label) {
+  if (!Array.isArray(value) || value.length !== 4) {
+    throw new TypeError(`${label} must be an array of 4 [r, g, b, a] color arrays`);
+  }
+  const out = new Array(4);
+  for (let side = 0; side < 4; side += 1) {
+    out[side] = normalizeColor(value[side], `${label}[${side}]`);
   }
   return out;
 }
@@ -1106,7 +1149,7 @@ function normalizeRow(kind, row, label) {
       return { entries };
     }
     case 'textExtras': {
-      return {
+      const out = {
         hasTextStroke: readBoolField(row, 'hasTextStroke', label),
         textStrokeWidth: readF32Field(row, 'textStrokeWidth', label),
         textStrokeColor: normalizeColor(readRequiredProp(row, 'textStrokeColor', label), `${label}.textStrokeColor`),
@@ -1123,6 +1166,11 @@ function normalizeRow(kind, row, label) {
         flexBasisPxTerm: readF32Field(row, 'flexBasisPxTerm', label, OPTIONAL_ZERO),
         fontChainId: readU32Field(row, 'fontChainId', label, OPTIONAL_ZERO),
       };
+      const borderRaw = readOptionalValue(row, 'borderColors', label);
+      if (borderRaw !== undefined) {
+        out.borderColors = normalizeBorderColors(borderRaw, `${label}.borderColors`);
+      }
+      return out;
     }
     case 'tableStyles': {
       return {
@@ -1754,6 +1802,12 @@ function validateTextExtrasRow(row, ctx) {
   if (row.textStrokeWidth < 0) checkInvalidValue(row.textStrokeWidth, 'textExtras.textStrokeWidth');
   checkColor(row.textStrokeColor, 'textExtras.textStrokeColor');
   checkColor(row.textFillColor, 'textExtras.textFillColor');
+  if (row.borderColors !== undefined) {
+    if (!Array.isArray(row.borderColors) || row.borderColors.length !== 4) {
+      throw new RangeError('textExtras.borderColors must carry 4 side colors');
+    }
+    for (let side = 0; side < 4; side += 1) checkColor(row.borderColors[side], 'textExtras.borderColors');
+  }
   const mask = row.fontVariantNumericMask;
   if ((mask & ~FONT_VARIANT_NUMERIC_KNOWN) !== 0) {
     throw new RangeError(`invalid enum code ${mask} at textExtras.fontVariantNumericMask`);
@@ -2087,6 +2141,12 @@ function encodeRowWordsInto(out, kind, row, fieldMaskLo) {
       pushF32Word(out, row.flexBasisValue, 'textExtras.flexBasisValue');
       pushF32Word(out, row.flexBasisPxTerm, 'textExtras.flexBasisPxTerm');
       if (fieldMaskLo & TEXT_EXTRAS_FONT_CHAIN_BIT) out.push(row.fontChainId >>> 0);
+      if (fieldMaskLo & TEXT_EXTRAS_BORDER_COLORS_BIT) {
+        const sides = Array.isArray(row.borderColors) ? row.borderColors : null;
+        for (let side = 0; side < 4; side += 1) {
+          pushColorWords(out, sides !== null && sides[side] !== undefined ? sides[side] : [0, 0, 0, 0], 'textExtras.borderColors');
+        }
+      }
       break;
     }
     case 'tableStyles': {
@@ -2491,6 +2551,11 @@ function decodeTextExtrasRow(r, fieldMaskLo) {
   const fontChainId = (fieldMaskLo & TEXT_EXTRAS_FONT_CHAIN_BIT)
     ? r.u32('textExtras.fontChainId')
     : 0;
+  let borderColors = null;
+  if (fieldMaskLo & TEXT_EXTRAS_BORDER_COLORS_BIT) {
+    borderColors = new Array(4);
+    for (let side = 0; side < 4; side += 1) borderColors[side] = r.color('textExtras.borderColors');
+  }
   return {
     hasTextStroke,
     textStrokeWidth,
@@ -2507,6 +2572,7 @@ function decodeTextExtrasRow(r, fieldMaskLo) {
     flexBasisValue,
     flexBasisPxTerm,
     fontChainId,
+    ...(borderColors !== null ? { borderColors } : {}),
   };
 }
 
@@ -2579,7 +2645,7 @@ function validateTablesRows(tables, strings, rejectDuplicates) {
     const seen = rejectDuplicates ? new Map() : null;
     const mask = kindIndex === KIND_GRID_TRACKS
       ? ust1GridTracksFieldMask(rows)
-      : canonicalFieldMask(kindIndex);
+      : (kindIndex === KIND_TEXT_EXTRAS ? ust1TextExtrasFieldMask(rows) : canonicalFieldMask(kindIndex));
     for (let i = 0; i < rows.length; i += 1) {
       const row = rows[i];
       validateRow(kind, row, ctx);
@@ -2706,7 +2772,7 @@ function canonicalizeRows(kind, rows) {
   const kindIndex = SIDE_TABLE_INDEX[kind];
   const mask = kind === 'gridTracks'
     ? ust1GridTracksFieldMask(rows)
-    : canonicalFieldMask(kindIndex);
+    : (kindIndex === KIND_TEXT_EXTRAS ? ust1TextExtrasFieldMask(rows) : canonicalFieldMask(kindIndex));
   const items = new Array(rows.length);
   const sink = createRowSink();
   for (let i = 0; i < rows.length; i += 1) {
@@ -2836,7 +2902,7 @@ function buildUst1Stream(doc, canonical) {
     const kind = SIDE_TABLE_KIND[index];
     const mask = index === KIND_GRID_TRACKS
       ? ust1GridTracksFieldMask(doc.tables.gridTracks)
-      : canonicalFieldMask(index);
+      : (index === KIND_TEXT_EXTRAS ? ust1TextExtrasFieldMask(doc.tables.textExtras) : canonicalFieldMask(index));
     const rows = doc.tables[kind];
     if (rows.length > UST1_MAX_ROWS_PER_TABLE) {
       throw new RangeError(`table ${index} row count ${rows.length} exceeds limit ${UST1_MAX_ROWS_PER_TABLE}`);
@@ -3157,7 +3223,9 @@ function decodeUst1Bytes(bytes) {
     }
     const canonicalMaskOk = kind === KIND_GRID_TRACKS
       ? (fieldMaskLo & UST1_GRID_CANONICAL_BASE_FIELD_MASK) === UST1_GRID_CANONICAL_BASE_FIELD_MASK
-      : fieldMaskLo === canonicalFieldMask(kind);
+      : (kind === KIND_TEXT_EXTRAS
+        ? (fieldMaskLo & UST1_TEXT_EXTRAS_CANONICAL_FIELD_MASK) === UST1_TEXT_EXTRAS_CANONICAL_FIELD_MASK
+        : fieldMaskLo === canonicalFieldMask(kind));
     if (canonical && (!canonicalMaskOk || fieldMaskHi !== 0)) {
       throw new RangeError(`table ${kind} field mask 0x${hex32(fieldMaskHi).slice(2)}${hex32(fieldMaskLo).slice(2)} is not canonical`);
     }
@@ -3188,6 +3256,12 @@ function decodeUst1Bytes(bytes) {
     if (entry.kind === KIND_GRID_TRACKS) {
       const derived = ust1GridTracksFieldMask(rows) & UST1_GRID_PAYLOAD_FIELD_MASK;
       if ((entry.fieldMaskLo & UST1_GRID_PAYLOAD_FIELD_MASK) !== derived) {
+        throw new RangeError(`table ${entry.kind} field mask 0x${hex32(entry.fieldMaskHi).slice(2)}${hex32(entry.fieldMaskLo).slice(2)} is not canonical`);
+      }
+    }
+    if (entry.kind === KIND_TEXT_EXTRAS) {
+      const derived = ust1TextExtrasFieldMask(rows) & UST1_TEXT_EXTRAS_PAYLOAD_FIELD_MASK;
+      if ((entry.fieldMaskLo & UST1_TEXT_EXTRAS_PAYLOAD_FIELD_MASK) !== derived) {
         throw new RangeError(`table ${entry.kind} field mask 0x${hex32(entry.fieldMaskHi).slice(2)}${hex32(entry.fieldMaskLo).slice(2)} is not canonical`);
       }
     }
@@ -3549,6 +3623,7 @@ function toPublicRow(kind, row) {
         out.flexBasisPxTerm = row.flexBasisPxTerm;
       }
       if (row.fontChainId !== 0) out.fontChainId = row.fontChainId;
+      if (borderColorsNonZero(row.borderColors)) out.borderColors = row.borderColors;
       return out;
     }
     case 'tableStyles':
@@ -4042,6 +4117,9 @@ function ust1ToAsv2Internal(input, options) {
       const src = rows[i];
       if (kind === 'textExtras' && OWN.call(src, 'fontChainId')) {
         throw new RangeError(`textExtras row ${i} carries UST1 fontChainId not representable in ASV2`);
+      }
+      if (kind === 'textExtras' && borderColorsNonZero(src.borderColors)) {
+        throw new RangeError(`textExtras row ${i} carries UST1 borderColors not representable in ASV2`);
       }
       const row = cloneSideRow(src);
       switch (kind) {
