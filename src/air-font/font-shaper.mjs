@@ -88,6 +88,7 @@ export const FONT_SHAPER_ERROR = Object.freeze({
 
 const FACE_REC = Symbol('airFontFaceRecord');
 const MAX_U32 = 0xffffffff;
+const MAX_CODE_POINT = 0x10ffff;
 
 // 同一份 wasm exports（同一 engine 实例 / 线性内存）可能被多个 AirFontShaper 包装共享：
 // 引擎内部只有一个全局「当前已解析 face」状态，因此加载状态必须挂在 exports 对象上共享，
@@ -163,7 +164,32 @@ export function validateFontShaperExports(exportsObj) {
 
 function normalizeCodePoint(value) {
   // 只接受恰好单个 code point 的字符串（'A'、'😀'）；多字符字符串如 'AV' 必须被拒绝而不是静默取首字符
-  return adapterCore.normalizeCodePointValue(value);
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value >= 0 && value <= MAX_CODE_POINT ? value : -1;
+  }
+  if (typeof value === 'string') {
+    const len = value.length;
+    if (len === 1) return value.charCodeAt(0);
+    if (len === 2) {
+      const hi = value.charCodeAt(0);
+      const lo = value.charCodeAt(1);
+      if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) {
+        return ((hi - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
+      }
+    }
+    return -1;
+  }
+  return -1;
+}
+
+function isSingleCodePointString(value) {
+  if (typeof value !== 'string') return false;
+  const len = value.length;
+  if (len === 1) return true;
+  if (len !== 2) return false;
+  const hi = value.charCodeAt(0);
+  const lo = value.charCodeAt(1);
+  return hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff;
 }
 
 function isByteSource(value) {
@@ -724,6 +750,39 @@ function boundedCachePut(map, key, value, limit) {
   map.set(key, value);
 }
 
+const CP_KEY_CACHE_LIMIT = 4096;
+
+function advanceKeyFor(faceRec, keyPrefix, keySuffix, cp) {
+  let memo = faceRec.advanceKeyMemo;
+  if (memo === undefined || memo.prefix !== keyPrefix || memo.suffix !== keySuffix) {
+    memo = { prefix: keyPrefix, suffix: keySuffix, map: new Map() };
+    faceRec.advanceKeyMemo = memo;
+  }
+  let key = memo.map.get(cp);
+  if (key === undefined) {
+    key = `${keyPrefix}${cp}${keySuffix}`;
+    if (memo.map.size >= CP_KEY_CACHE_LIMIT) memo.map.clear();
+    memo.map.set(cp, key);
+  }
+  return key;
+}
+
+function kernKeyFor(faceRec, keyPrefix, keySuffix, left, right) {
+  let memo = faceRec.kernKeyMemo;
+  if (memo === undefined || memo.prefix !== keyPrefix || memo.suffix !== keySuffix) {
+    memo = { prefix: keyPrefix, suffix: keySuffix, map: new Map() };
+    faceRec.kernKeyMemo = memo;
+  }
+  const pair = left * 0x110000 + right;
+  let key = memo.map.get(pair);
+  if (key === undefined) {
+    key = `${keyPrefix}${left}|${right}${keySuffix}`;
+    if (memo.map.size >= CP_KEY_CACHE_LIMIT) memo.map.clear();
+    memo.map.set(pair, key);
+  }
+  return key;
+}
+
 export class AirFontShaper {
   constructor(exportsObj, options = {}) {
     const adapter = isFontCoreAdapter(exportsObj) ? exportsObj : null;
@@ -747,6 +806,14 @@ export class AirFontShaper {
     this._defaultFace = null;
     this._disposed = false;
     this._shared = getSharedWasmState(rawExports);
+    this._fnsSource = null;
+    this._fns = null;
+    this._viewBuffer = null;
+    this._viewBufferLen = 0;
+    this._dvView = null;
+    this._f32View = null;
+    this._cpScratch = [];
+    this._advScratch = null;
     // Face-list epoch + value-keyed resolution memo: invalidated on openFace/dispose.
     this._facesEpoch = 0;
     this._resolveCache = new Map();
@@ -759,6 +826,64 @@ export class AirFontShaper {
     if (this._disposed) {
       throw new FontShaperError('font shaper has been disposed', FONT_SHAPER_ERROR.DISPOSED);
     }
+  }
+
+  _exportFns() {
+    const src = this.exports;
+    if (this._fns !== null && this._fnsSource === src) return this._fns;
+    const bind = (name) => {
+      const fn = src[name];
+      return typeof fn === 'function' ? fn.bind(src) : fn;
+    };
+    const fns = {
+      fs_input_capacity: bind('fs_input_capacity'),
+      fs_input_ensure_capacity: bind('fs_input_ensure_capacity'),
+      fs_input_ptr: bind('fs_input_ptr'),
+      fs_parse_face: bind('fs_parse_face'),
+      fs_units_per_em: bind('fs_units_per_em'),
+      fs_font_hash: bind('fs_font_hash'),
+      fs_ascender_px: bind('fs_ascender_px'),
+      fs_descender_px: bind('fs_descender_px'),
+      fs_line_height_px: bind('fs_line_height_px'),
+      fs_advance_of: bind('fs_advance_of'),
+      fs_kern_of: bind('fs_kern_of'),
+      fs_output_ptr: bind('fs_output_ptr'),
+      fs_fill_advances: bind('fs_fill_advances'),
+      fs_check_shaping: bind('fs_check_shaping'),
+    };
+    this._fnsSource = src;
+    this._fns = fns;
+    return fns;
+  }
+
+  _dataViewFor(buffer) {
+    const len = buffer.byteLength;
+    if (this._viewBuffer !== buffer || this._viewBufferLen !== len || this._dvView === null) {
+      this._viewBuffer = buffer;
+      this._viewBufferLen = len;
+      this._dvView = new DataView(buffer);
+      this._f32View = null;
+    }
+    return this._dvView;
+  }
+
+  _readOutputFloats(result, outPtr, written) {
+    if (written <= 0) return;
+    const buffer = this.memory.buffer;
+    if ((outPtr & 3) === 0 && (buffer.byteLength & 3) === 0 && outPtr + written * 4 <= buffer.byteLength) {
+      if (this._viewBuffer !== buffer || this._viewBufferLen !== buffer.byteLength) {
+        this._viewBuffer = buffer;
+        this._viewBufferLen = buffer.byteLength;
+        this._dvView = new DataView(buffer);
+        this._f32View = null;
+      }
+      if (this._f32View === null) this._f32View = new Float32Array(buffer);
+      const base = outPtr >>> 2;
+      const f32 = this._f32View;
+      for (let i = 0; i < written; i += 1) result[i] = f32[base + i];
+      return;
+    }
+    result.set(adapterCore.readRawFloat32(this.memory, outPtr, written), 0);
   }
 
   _writeBytesToInput(bytes) {
@@ -801,6 +926,7 @@ export class AirFontShaper {
   }
 
   _ensureFaceSize(faceRec, sizePx, variationsOverride) {
+    const fns = this._exportFns();
     if (!Number.isFinite(sizePx) || sizePx <= 0) {
       throw new FontShaperError(`fontSizePx must be a positive finite number, got ${String(sizePx)}`, FONT_SHAPER_ERROR.INVALID_FONT_SIZE);
     }
@@ -824,7 +950,7 @@ export class AirFontShaper {
       && (state.variationKey || '') === vKey) {
       const cached = faceRec.metricsBySize.get(mKey);
       if (cached) {
-        if ((this.exports.fs_font_hash() >>> 0) === cached.fontHash) {
+        if ((fns.fs_font_hash() >>> 0) === cached.fontHash) {
           // LRU touch: reinsert so the bound below evicts the least-recent size.
           faceRec.metricsBySize.delete(mKey);
           faceRec.metricsBySize.set(mKey, cached);
@@ -848,9 +974,9 @@ export class AirFontShaper {
       state.inputOwner = owner;
     }
     state.loaded = false;
-    let rc = this.exports.fs_parse_face(faceRec.faceIndex >>> 0, sizePx);
+    let rc = fns.fs_parse_face(faceRec.faceIndex >>> 0, sizePx);
     this.lastErrorCode = rc;
-    let fontHash = rc === 0 ? (this.exports.fs_font_hash() >>> 0) : 0;
+    let fontHash = rc === 0 ? (fns.fs_font_hash() >>> 0) : 0;
     const hashMismatch = rc === 0 && faceRec.fontHash !== undefined && fontHash !== faceRec.fontHash;
     if (canSkipCopy && (rc !== 0 || hashMismatch)) {
       // 跳过重写的前提是 input 字节仍是本 face 的字节；若外部裸调用方动过 input，parse 可能报 UnknownMagic
@@ -858,9 +984,9 @@ export class AirFontShaper {
       this._writeBytesToInput(faceRec.bytes);
       state.inputOwner = owner;
       state.loaded = false;
-      rc = this.exports.fs_parse_face(faceRec.faceIndex >>> 0, sizePx);
+      rc = fns.fs_parse_face(faceRec.faceIndex >>> 0, sizePx);
       this.lastErrorCode = rc;
-      fontHash = rc === 0 ? (this.exports.fs_font_hash() >>> 0) : 0;
+      fontHash = rc === 0 ? (fns.fs_font_hash() >>> 0) : 0;
     }
     if (rc !== 0) {
       state.loaded = false;
@@ -879,10 +1005,10 @@ export class AirFontShaper {
       faceRec.wghtApplied = this._applyVariationsToWasm(variations);
     }
 
-    const unitsPerEm = this.exports.fs_units_per_em() >>> 0;
-    const ascPx = this.exports.fs_ascender_px();
-    const descSignedPx = this.exports.fs_descender_px();
-    const lineHeightPx = this.exports.fs_line_height_px();
+    const unitsPerEm = fns.fs_units_per_em() >>> 0;
+    const ascPx = fns.fs_ascender_px();
+    const descSignedPx = fns.fs_descender_px();
+    const lineHeightPx = fns.fs_line_height_px();
     const ascent = Math.abs(ascPx);
     const descent = Math.abs(descSignedPx);
     const lineGap = lineHeightPx - (ascent + descent);
@@ -1224,7 +1350,7 @@ export class AirFontShaper {
     if (arguments.length >= 2) {
       // 支持 (face, codePoint) 与 (codePoint, font) 两种参数顺序
       const firstIsCp = typeof faceOrCodePoint === 'number'
-        || (typeof faceOrCodePoint === 'string' && Array.from(faceOrCodePoint).length === 1);
+        || (typeof faceOrCodePoint === 'string' && isSingleCodePointString(faceOrCodePoint));
       const secondIsFaceLike = maybeCodePoint && typeof maybeCodePoint === 'object';
       if (firstIsCp && secondIsFaceLike) {
         // (codePoint, face)：face 可以是 font spec 对象，也可以是 openFace 返回的句柄（含 FACE_REC 内部记录）
@@ -1247,7 +1373,7 @@ export class AirFontShaper {
     // fs_advance_of 对给定 (bytes, faceIndex, sizePx, variations, cp) 是纯函数，
     // 缓存其精确 f32 返回值逐位一致（M1022：key 含 variationKey 防 wght 碰撞）。
     const cache = faceRec.advanceCache || (faceRec.advanceCache = new Map());
-    const key = vKey ? `${sizePx}|${cp}|${vKey}` : `${sizePx}|${cp}`;
+    const key = advanceKeyFor(faceRec, `${sizePx}|`, vKey ? `|${vKey}` : '', cp);
     const hit = cache.get(key);
     if (hit !== undefined) {
       // A cached value stays correct, but with variations in play the wasm
@@ -1259,7 +1385,7 @@ export class AirFontShaper {
       return hit;
     }
     this._ensureFaceSize(faceRec, sizePx, variations);
-    const value = this.exports.fs_advance_of(cp >>> 0);
+    const value = this._exportFns().fs_advance_of(cp >>> 0);
     boundedCachePut(cache, key, value, ADVANCE_QUERY_CACHE_LIMIT);
     return value;
   }
@@ -1286,25 +1412,27 @@ export class AirFontShaper {
     const { faceRec, sizePx, variations } = this._resolveFace(faceTarget);
     const vKey = variations !== undefined ? variationKeyOf(variations) : (faceRec.variationKey || '');
     const cache = faceRec.advanceCache || (faceRec.advanceCache = new Map());
-    const keyPrefix = vKey ? `${sizePx}|` : `${sizePx}|`;
+    const keyPrefix = `${sizePx}|`;
     const keySuffix = vKey ? `|${vKey}` : '';
 
-    const cps = [];
+    const cps = this._cpScratch;
+    let count = 0;
     if (typeof cpsIterable === 'string') {
-      for (const ch of cpsIterable) {
-        cps.push(ch.codePointAt(0));
+      for (let i = 0; i < cpsIterable.length;) {
+        const cp = cpsIterable.codePointAt(i);
+        cps[count++] = cp;
+        i += cp > 0xffff ? 2 : 1;
       }
     } else if (cpsIterable != null && typeof cpsIterable[Symbol.iterator] === 'function') {
       for (const item of cpsIterable) {
         const cp = normalizeCodePoint(item);
         if (cp < 0) throw new FontShaperError(`invalid codePoint ${String(item)}`, FONT_SHAPER_ERROR.INVALID_CODE_POINT);
-        cps.push(cp);
+        cps[count++] = cp;
       }
     } else {
       throw new FontShaperError('getAdvances requires an iterable or string of code points', FONT_SHAPER_ERROR.INVALID_CODE_POINT);
     }
 
-    const count = cps.length;
     // Fully-cached batches skip the wasm round-trip entirely (M52 round 2):
     // fs_fill_advances always re-stages codepoints + recomputes even when
     // every (size, cp, variations) key is already in advanceCache. Serving
@@ -1316,9 +1444,16 @@ export class AirFontShaper {
     // outline instance. Partial hits still fill the whole batch in wasm
     // (fill semantics are all-or-nothing per call) and refresh the cache.
     let allCached = count > 0;
+    let scratchVals = null;
     if (allCached) {
+      if (this._advScratch === null || this._advScratch.length < count) {
+        this._advScratch = new Float32Array(Math.max(count, 16));
+      }
+      scratchVals = this._advScratch;
       for (let i = 0; i < count; i += 1) {
-        if (!cache.has(keyPrefix + cps[i] + keySuffix)) { allCached = false; break; }
+        const hit = cache.get(advanceKeyFor(faceRec, keyPrefix, keySuffix, cps[i]));
+        if (hit === undefined) { allCached = false; break; }
+        scratchVals[i] = hit;
       }
     }
     if (allCached) {
@@ -1327,9 +1462,7 @@ export class AirFontShaper {
       if (cachedResult.length < count) {
         throw new FontShaperError(`output Float32Array length ${cachedResult.length} < ${count}`, FONT_SHAPER_ERROR.INVALID_CODE_POINT);
       }
-      for (let i = 0; i < count; i += 1) {
-        cachedResult[i] = cache.get(keyPrefix + cps[i] + keySuffix);
-      }
+      for (let i = 0; i < count; i += 1) cachedResult[i] = scratchVals[i];
       return cachedResult;
     }
     this._ensureFaceSize(faceRec, sizePx, variations);
@@ -1338,24 +1471,24 @@ export class AirFontShaper {
     // 只需在覆写了字节时把 inputOwner 标为 'cps'（下次真正 fs_parse_face 前会重写 face 字节），
     // 绝不清 loaded/faceId/sizePx——下一次同 face+size 的单字 getAdvance/getKern 直接命中驻留 face。
     if (byteCount > 0) {
+      cps.length = count;
       this._stageInputCodePoints(cps);
       this._shared.inputOwner = 'cps';
       this._shared.inputByteLength = 0;
     }
 
-    const writtenRaw = this.exports.fs_fill_advances(count >>> 0) >>> 0;
+    const fns = this._exportFns();
+    const writtenRaw = fns.fs_fill_advances(count >>> 0) >>> 0;
     const written = Math.min(writtenRaw, count);
-    const outPtr = this.exports.fs_output_ptr() >>> 0;
+    const outPtr = fns.fs_output_ptr() >>> 0;
     const result = out instanceof Float32Array ? out : new Float32Array(count);
     if (result.length < written) {
       throw new FontShaperError(`output Float32Array length ${result.length} < ${written}`, FONT_SHAPER_ERROR.INVALID_CODE_POINT);
     }
-    if (written > 0) {
-      result.set(adapterCore.readRawFloat32(this.memory, outPtr, written), 0);
-    }
+    this._readOutputFloats(result, outPtr, written);
     if (written > 0) {
       for (let i = 0; i < written; i += 1) {
-        const key = keyPrefix + cps[i] + keySuffix;
+        const key = advanceKeyFor(faceRec, keyPrefix, keySuffix, cps[i]);
         if (cache.has(key)) continue;
         if (cache.size >= ADVANCE_QUERY_CACHE_LIMIT) {
           const oldest = cache.keys().next().value;
@@ -1389,14 +1522,14 @@ export class AirFontShaper {
     const { faceRec, sizePx, variations } = this._resolveFace(faceTarget);
     const vKey = variations !== undefined ? variationKeyOf(variations) : (faceRec.variationKey || '');
     const cache = faceRec.kernCache || (faceRec.kernCache = new Map());
-    const key = vKey ? `${sizePx}|${left}|${right}|${vKey}` : `${sizePx}|${left}|${right}`;
+    const key = kernKeyFor(faceRec, `${sizePx}|`, vKey ? `|${vKey}` : '', left, right);
     const hit = cache.get(key);
     if (hit !== undefined) {
       if (vKey || (this._shared.variationKey || '')) this._ensureFaceSize(faceRec, sizePx, variations);
       return hit;
     }
     this._ensureFaceSize(faceRec, sizePx, variations);
-    const value = this.exports.fs_kern_of(left >>> 0, right >>> 0);
+    const value = this._exportFns().fs_kern_of(left >>> 0, right >>> 0);
     boundedCachePut(cache, key, value, KERN_QUERY_CACHE_LIMIT);
     return value;
   }
@@ -1419,23 +1552,33 @@ export class AirFontShaper {
     const { faceRec, sizePx, variations } = this._resolveFace(faceTarget);
     this._ensureFaceSize(faceRec, sizePx, variations);
 
-    const cps = [];
-    for (const item of input) {
-      const cp = normalizeCodePoint(item);
-      if (cp < 0) throw new FontShaperError(`invalid codePoint ${String(item)}`, FONT_SHAPER_ERROR.INVALID_CODE_POINT);
-      cps.push(cp);
+    const cps = this._cpScratch;
+    let count = 0;
+    if (typeof input === 'string') {
+      for (let i = 0; i < input.length;) {
+        const cp = input.codePointAt(i);
+        cps[count++] = cp;
+        i += cp > 0xffff ? 2 : 1;
+      }
+    } else {
+      for (const item of input) {
+        const cp = normalizeCodePoint(item);
+        if (cp < 0) throw new FontShaperError(`invalid codePoint ${String(item)}`, FONT_SHAPER_ERROR.INVALID_CODE_POINT);
+        cps[count++] = cp;
+      }
     }
-    const fn = this.exports.fs_check_shaping;
+    const fn = this._exportFns().fs_check_shaping;
     if (typeof fn !== 'function') return { code: 0, ok: true, reason: 'ok' };
 
-    const byteCount = cps.length * 4;
+    const byteCount = count * 4;
     if (byteCount > 0) {
+      cps.length = count;
       this._stageInputCodePoints(cps);
       this._shared.inputOwner = 'cps';
       this._shared.inputByteLength = 0;
     }
     // fs_check_shaping 在 Rust 中是 &self 只读调用，不改写已解析 metrics，无需失效 loaded
-    const code = fn.call(this.exports, cps.length >>> 0);
+    const code = fn(count >>> 0);
     return { code, ok: code === SHAPING_OK, reason: shapingReasonForCode(code) };
   }
 
