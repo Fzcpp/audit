@@ -279,7 +279,6 @@
  * from value-kernel animation shorthand parsing (unbound adapter or kernel fault) rethrow after cleanup.
  */
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
-import { applySafeAreaInsetsToViewport } from '../viewport-env/safe-area.mjs';
 import { DISPLAY, FLEX_DIRECTION, OVERFLOW } from '../air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS,
@@ -599,6 +598,74 @@ function mapEntriesToObject(map) {
   return out;
 }
 
+const SAFE_AREA_VIEWPORT_EDGES = Object.freeze(['top', 'right', 'bottom', 'left']);
+
+function safeAreaViewportFiniteOrZero(raw) {
+  let n;
+  try {
+    n = Number(raw);
+  } catch {
+    return 0;
+  }
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function safeAreaViewportInsets(source) {
+  const out = { top: 0, right: 0, bottom: 0, left: 0 };
+  if (!source || typeof source !== 'object') return out;
+  for (const edge of SAFE_AREA_VIEWPORT_EDGES) {
+    const camel = `safeAreaInset${edge[0].toUpperCase()}${edge.slice(1)}`;
+    const kebab = `safe-area-inset-${edge}`;
+    let raw;
+    if (Object.prototype.hasOwnProperty.call(source, edge) && source[edge] !== undefined) raw = source[edge];
+    else if (Object.prototype.hasOwnProperty.call(source, camel) && source[camel] !== undefined) raw = source[camel];
+    else if (Object.prototype.hasOwnProperty.call(source, kebab) && source[kebab] !== undefined) raw = source[kebab];
+    else continue;
+    out[edge] = safeAreaViewportFiniteOrZero(raw);
+  }
+  return out;
+}
+
+function safeAreaViewportInsetSource(viewport) {
+  const own = viewport.safeAreaInsets;
+  if (own && typeof own === 'object' && !Array.isArray(own)) return own;
+  const env = viewport.env;
+  if (env && typeof env === 'object' && !Array.isArray(env)) {
+    const nested = env.safeAreaInsets;
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) return nested;
+    return env;
+  }
+  return viewport;
+}
+
+function applySafeAreaViewportInsets(base, viewport) {
+  const source = safeAreaViewportInsetSource(viewport);
+  const live = safeAreaViewportInsets(source);
+  const own = viewport.safeAreaInsets;
+  if (own && typeof own === 'object' && !Array.isArray(own)) {
+    for (const edge of SAFE_AREA_VIEWPORT_EDGES) {
+      const value = own[edge];
+      if (typeof value === 'number' && Number.isFinite(value)) live[edge] = value > 0 ? value : 0;
+    }
+  }
+  const safeAreaInsets = Object.freeze(live);
+  const flat = {
+    safeAreaInsets,
+    safeAreaInsetTop: live.top,
+    safeAreaInsetRight: live.right,
+    safeAreaInsetBottom: live.bottom,
+    safeAreaInsetLeft: live.left,
+    'safe-area-inset-top': live.top,
+    'safe-area-inset-right': live.right,
+    'safe-area-inset-bottom': live.bottom,
+    'safe-area-inset-left': live.left,
+  };
+  const baseEnv = viewport.env && typeof viewport.env === 'object' && !Array.isArray(viewport.env)
+    ? viewport.env
+    : {};
+  return { ...base, ...flat, env: { ...baseEnv, ...flat } };
+}
+
 function normalizeViewportInput(raw) {
   const v = raw && typeof raw === 'object' ? raw : {};
   const base = {
@@ -616,8 +683,7 @@ function normalizeViewportInput(raw) {
       || (envBag && (envBag.safeAreaInsets || envBag['safe-area-inset-top'] !== undefined)),
   );
   if (!hasInsets) return base;
-  const insets = v.safeAreaInsets || (envBag && envBag.safeAreaInsets) || null;
-  return applySafeAreaInsetsToViewport(base, insets);
+  return applySafeAreaViewportInsets(base, v);
 }
 
 // M1400: bounded deterministic signature for plan inputs that can change between frames

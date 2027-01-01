@@ -550,7 +550,7 @@ const PSEUDO_SAFE_AREA_HTML = '<html><head><style>'
   + ' .card::before { content: ""; display: block; width: 10px; height: 10px; background: #ff0000; padding-bottom: env(safe-area-inset-bottom); }'
   + '</style></head><body><div class="card"></div></body></html>';
 
-test('m897 real: env(safe-area-inset-bottom) inside ::before resolves through the boot resolver wrapper (P1-2)', async () => {
+test('m897 real: env(safe-area-inset-bottom) inside ::before resolves through the boot layout-tree context viewport (P1-2)', async () => {
   const { boot } = await realBoot({
     html: PSEUDO_SAFE_AREA_HTML,
     viewportOption: {
