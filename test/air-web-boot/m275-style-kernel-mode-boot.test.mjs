@@ -1,9 +1,10 @@
 // M275/M226: kernel-only style resolver plumbing through air-web-boot.
 //
 // Terminal contract: the style resolver is kernel-only (there is no JS style
-// fallback path). Legacy styleKernelMode keys are ignored extra option
-// properties — never forwarded to the assembly and never able to switch the
-// style engine. The default assembly option fingerprint stays unchanged.
+// fallback path). M346 retired the legacy styleKernelMode/styleKernelFallback
+// keys: any non-null value fails closed with INVALID_OPTIONS, and the keys are
+// never forwarded to the assembly. The default assembly option fingerprint
+// stays unchanged.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -87,23 +88,20 @@ test('M275 boot default: unset legacy mode keys are not forwarded and the defaul
   }
 });
 
-test('M275 boot ignores legacy styleKernelMode keys (never forwarded, kernel path unchanged)', async () => {
-  for (const value of ['kernel', 'js', null, ['j', 's'].join(''), 'wasm', 1, true, {}, []]) {
-    const { boot, createAssembly } = makeStubBoot({ styleKernelMode: value });
-    try {
-      await boot.init();
-      const record = createAssembly.instances[0].record;
-      assert.equal('styleKernelMode' in record.options, false, `legacy styleKernelMode ${String(value)} is never forwarded`);
-      assert.equal(boot.getDiagnostics().state, 'ready', `boot initializes with legacy styleKernelMode ${String(value)}`);
-      const frame = boot.render(16);
-      assert.equal(frame.rendered, true, `kernel frame renders with legacy styleKernelMode ${String(value)}`);
-    } finally {
-      boot.dispose();
-    }
+test('M275 boot validation: retired styleKernelMode keys fail closed INVALID_OPTIONS', () => {
+  for (const value of ['kernel', 'js', ['j', 's'].join(''), 'wasm', 1, true, {}, []]) {
+    expectInvalidOptions(
+      () => makeStubBoot({ styleKernelMode: value }),
+      /styleKernelMode/,
+    );
   }
+  assert.doesNotThrow(() => {
+    const { boot } = makeStubBoot({ styleKernelMode: null });
+    boot.dispose();
+  }, 'null styleKernelMode matches legacy option null tolerance');
 });
 
-test('M275 boot validation: invalid unifiedCore still fails closed INVALID_OPTIONS at factory time', () => {
+test('M275 boot validation: invalid unifiedCore and retired styleKernelMode keys fail closed INVALID_OPTIONS at factory time', () => {
   const err = expectInvalidOptions(
     () => createAirGameBoot({
       env: createFakeEnv().env,
@@ -112,23 +110,20 @@ test('M275 boot validation: invalid unifiedCore still fails closed INVALID_OPTIO
     /unifiedCore/,
   );
   assert.equal(err.code, CODES.INVALID_OPTIONS, 'invalid unifiedCore shape is INVALID_OPTIONS');
-  // Legacy mode values are ignored (factory constructs).
+  // Retired style mode values fail closed at factory time.
   for (const value of ['wasm', 'JS', 'Kernel', '', 'js ', 1, 0, true, false, {}, []]) {
-    assert.doesNotThrow(() => {
-      const boot = createAirGameBoot({
-        env: createFakeEnv().env,
-        options: {
-          html: SIMPLE_HTML,
-          deps: { createAssembly: createStubAssemblyFactory() },
-          styleKernelMode: value,
-        },
-      });
-      boot.dispose();
-    }, `legacy styleKernelMode ${String(value)} is ignored`);
+    expectInvalidOptions(
+      () => makeStubBoot({ styleKernelMode: value }),
+      /styleKernelMode/,
+    );
   }
+  assert.doesNotThrow(() => {
+    const { boot } = makeStubBoot({ styleKernelMode: null });
+    boot.dispose();
+  }, 'null styleKernelMode matches legacy option null tolerance');
 });
 
-test('M275 real boot: style resolver is the kernel view regardless of legacy styleKernelMode keys', async () => {
+test('M275 real boot: style resolver is the kernel view and legacy styleKernelMode keys fail closed', async () => {
   const baked = bakeCssTextsToPrecompiledTable([STYLED_CSS]);
 
   const runOnce = async (extraOptions) => {
@@ -177,15 +172,12 @@ test('M275 real boot: style resolver is the kernel view regardless of legacy sty
   assert.equal(defaultRun.frameRendered, true, 'default kernel-only boot renders through the real boot path');
   assert.equal(defaultRun.frameError, undefined, 'default kernel frame reports no error');
 
-  // Legacy 'js' value is ignored: the pure kernel path still executes.
-  const jsRun = await runOnce({ styleKernelMode: ['j', 's'].join('') });
-  assert.equal(jsRun.hasHandleStyleKernelMode, false, "legacy styleKernelMode 'js' cannot switch the style engine");
-  assert.equal(jsRun.hasRuntimeStyleKernelMode, false);
-  assert.equal(jsRun.hasFacade, true, 'kernel facade built despite the legacy js key');
-  assert.equal(jsRun.resolverName, 'style-kernel-resolver');
-  assert.equal(jsRun.resolverMode, 'unified-core', 'assembly style resolver stays bound to the unified core');
-  assert.equal(jsRun.resolverKernelKind, 'adapter');
-  assert.equal(jsRun.frameRendered, true, 'legacy js boot still renders through the kernel path');
-  assert.equal(jsRun.frameError, undefined, 'legacy js kernel frame reports no error');
-  assert.deepEqual(jsRun, defaultRun, "legacy styleKernelMode 'js' matches the default kernel fingerprint");
+  // Legacy 'js' value fails closed before any real boot init.
+  await assert.rejects(
+    runOnce({ styleKernelMode: ['j', 's'].join('') }),
+    (err) => err && err.name === 'AirWebBootError'
+      && err.code === CODES.INVALID_OPTIONS
+      && /styleKernelMode/.test(err.message),
+    "legacy styleKernelMode 'js' is rejected with INVALID_OPTIONS",
+  );
 });

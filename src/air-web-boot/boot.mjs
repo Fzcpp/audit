@@ -906,10 +906,13 @@ function validateFactoryInput(input) {
   // removed — the baked FontAsset contract (fontAsset/fontAssets) and the
   // unified core supersede them. M273 also deleted `strictFontAsset` (uncovered
   // code points always throw FontAssetMissingAdvanceError; no relaxed mode).
+  // M346 also retired the style/render-plan mode & fallback knobs
+  // (styleKernelMode, styleKernelFallback, renderPlanMode, renderPlanFallback).
   // Passing any of these fails closed.
   const LEGACY_BOOT_OPTION_KEYS = [
     'shaper', 'fontBytes', 'fontFaces', 'fontFamilies',
     'metricsProvider', 'strictFontAsset', 'rasterizeGlyph', 'rasterizeMissingGlyphs',
+    'styleKernelMode', 'styleKernelFallback', 'renderPlanMode', 'renderPlanFallback',
   ];
   const passedLegacyKeys = LEGACY_BOOT_OPTION_KEYS.filter((key) => (
     (input[key] !== undefined && input[key] !== null)
