@@ -45,6 +45,7 @@ import {
   resolveModuleSpecifier,
   transformModuleSource,
 } from '../../src/air-webhost/modules.mjs';
+import { resolveUrl as resolveWebHostUrl } from '../../src/air-webhost/url.mjs';
 
 const TOOL_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_ENGINE_ROOT = path.resolve(TOOL_DIR, '..', '..');
@@ -1403,12 +1404,8 @@ function collectPrescriptCandidates({ htmlText, predictedDocBaseUrl }) {
   const queue = [];
   const seenPaths = new Set();
   for (const src of extractExternalModuleScriptSrcs(htmlText)) {
-    let moduleUrl;
-    try {
-      moduleUrl = resolveModuleSpecifier(src, predictedDocBaseUrl);
-    } catch {
-      continue;
-    }
+    const moduleUrl = resolveWebHostUrl(src, predictedDocBaseUrl);
+    if (typeof moduleUrl !== 'string' || moduleUrl.length === 0) continue;
     if (seenPaths.has(moduleUrl)) continue;
     seenPaths.add(moduleUrl);
     queue.push({ moduleUrl, referrerUrl: predictedDocBaseUrl, specifier: src });
@@ -1488,11 +1485,6 @@ function writeModulePrescriptsSidecar({ gameId, entry, gameOutDir, engineOutAbs 
         if (!dep || typeof dep.url !== 'string') continue;
         if (dep.phase === 'source' || dep.attributeType === 'json') continue;
         if (enqueuedUrls.has(dep.url) || visited.has(dep.url)) continue;
-        try {
-          resolveModuleSpecifier(dep.specifier, moduleUrl);
-        } catch {
-          continue;
-        }
         enqueuedUrls.add(dep.url);
         queue.push({ moduleUrl: dep.url, referrerUrl: moduleUrl, specifier: dep.specifier });
       }
