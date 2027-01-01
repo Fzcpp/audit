@@ -2620,7 +2620,14 @@ export function runBackdropPass(options = {}) {
     const sharedEntry = shareKey
       ? shareCache.find((entry) => entry.key === shareKey && entry.source === sourceTexture)
       : null;
-    const framePlan = shareEnabled
+    // M854 (BLURREGIONS): only a shared chain (shareCache producer/reuse keyed by
+    // sharedBackdropKey) needs the full-viewport frame. Every non-shared pass —
+    // including the single-panel segment hot path — keeps `plan`, whose windowRect is
+    // the clamped item rect expanded by the kernel reach and clipped to the viewport,
+    // so its downsample/blur passes stay panel-sized while sourceUvRect /
+    // windowUvClamp / composite u_window still map page pixels to the same source
+    // texels as the full-viewport frame.
+    const sharedFramePlan = shareEnabled
       ? backdropFilterPassPlan({
         rect: [0, 0, plan.viewportWidth, plan.viewportHeight],
         blurPx: plan.blurPx,
@@ -2631,14 +2638,14 @@ export function runBackdropPass(options = {}) {
         kawaseEquivalentSigma: plan.kawaseEquivalentSigma === true,
       })
       : null;
-    const chainPlan = framePlan || plan;
+    const chainPlan = sharedFramePlan || plan;
     let working;
     if (sourceTexture) {
       working = {
         texture: sourceTexture,
-        uvRect: framePlan ? framePlan.sourceUvRect.slice() : plan.sourceUvRect.slice(),
-        logicalW: framePlan ? framePlan.viewportWidth : plan.viewportWidth,
-        logicalH: framePlan ? framePlan.viewportHeight : plan.viewportHeight,
+        uvRect: sharedFramePlan ? sharedFramePlan.sourceUvRect.slice() : plan.sourceUvRect.slice(),
+        logicalW: sharedFramePlan ? sharedFramePlan.viewportWidth : plan.viewportWidth,
+        logicalH: sharedFramePlan ? sharedFramePlan.viewportHeight : plan.viewportHeight,
       };
     } else {
       const snapHandle = acquireTracked(ww, wh);
@@ -2823,7 +2830,7 @@ export function runBackdropPass(options = {}) {
       };
       if (earlyRelease && consumedHandle) releaseTracked(consumedHandle);
     }
-    if (shareKey && working.handle && framePlan && framePlan.passes.length > 0) {
+    if (shareKey && working.handle && sharedFramePlan && sharedFramePlan.passes.length > 0) {
       acquiredHandles.delete(working.handle);
       shareCache.push({
         key: shareKey,
@@ -2912,7 +2919,7 @@ export function runBackdropPass(options = {}) {
     setUniform4f(gl, programs, 'composite', 'u_quadRect', compQuadRect);
     setUniform4f(gl, programs, 'composite', 'u_rect', plan.clampedRect);
     setUniform4f(gl, programs, 'composite', 'u_shapeRect', plan.shapeRect);
-    setUniform4f(gl, programs, 'composite', 'u_window', framePlan
+    setUniform4f(gl, programs, 'composite', 'u_window', sharedFramePlan
       ? [0, 0, plan.viewportWidth, plan.viewportHeight]
       : plan.windowRect);
     setUniform4f(gl, programs, 'composite', 'u_radius', plan.radii);
