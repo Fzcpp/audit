@@ -18,6 +18,11 @@ import path from 'node:path';
 
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+import {
   resolveLayerImageGeometry,
   resolveLayerTileRects,
 } from '../../src/air-assembly/background-geometry.mjs';
@@ -89,6 +94,27 @@ function abiV10Kernel() {
   }
   return kernelPromise;
 }
+
+let valueCoreAdapterPromise = null;
+function valueCoreAdapter() {
+  if (!valueCoreAdapterPromise) {
+    const instance = new WebAssembly.Instance(abiV10Kernel().module, {});
+    valueCoreAdapterPromise = createValueCoreAdapter({
+      exports: instance.exports,
+      memory: instance.exports.memory,
+    });
+  }
+  return valueCoreAdapterPromise;
+}
+const PRIOR_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+
+test.before(() => {
+  setValueCoreAdapterProvider(valueCoreAdapter());
+});
+
+test.after(() => {
+  setValueCoreAdapterProvider(PRIOR_VALUE_CORE_PROVIDER ?? null);
+});
 
 const unsetLen = () => ({ unit: 0, value: 0, pxTerm: 0 });
 const len = (unit, value, pxTerm = 0) => ({ unit, value, pxTerm });
