@@ -169,8 +169,6 @@ test('air-runtime test files are pure Node with no third-party imports', () => {
         || spec.startsWith('../../src/air-render/')
         || spec.startsWith('../../src/air-layout/')
         || spec.startsWith('../../src/air-assembly/')
-        || spec.startsWith('./oracle/')
-        || spec.startsWith('../air-contracts/oracle/')
         || spec.startsWith('../air-style/oracle/')
         || spec === '../air-style/helpers/kernel-test-harness.mjs'
         || spec.startsWith('../../tools/wx-ir-audit/');
