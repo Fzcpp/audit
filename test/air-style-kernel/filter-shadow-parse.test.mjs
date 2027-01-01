@@ -1175,6 +1175,7 @@ test('kernel-only hygiene: consumer imports match exact kernel allowlists and pa
       '../air-contracts/style-side-tables-core.mjs',
       '../air-contracts/vnode-contract.mjs',
       '../air-contracts/style-side-tables-kernel-codec.mjs',
+      '../air-contracts/sgp1-codec.mjs',
       './kernel-common.mjs',
       './kernel-rules.mjs',
       './kernel-tree-encode.mjs',

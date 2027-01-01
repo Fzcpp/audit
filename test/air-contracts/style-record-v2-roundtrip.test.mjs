@@ -408,6 +408,7 @@ const KT29_IMPORT_GRAPH_ALLOWLIST = new Set([
   'src/air-contracts/style-side-tables-core.mjs',
   'src/air-contracts/style-side-tables-validate.mjs',
   'src/air-contracts/ust1-codec.mjs',
+  'src/air-contracts/sgp1-codec.mjs',
   'src/air-contracts/vnode-contract.mjs',
   'src/air-contracts/style-side-tables-kernel-codec.mjs',
   'src/air-kernel-core/capability-router.mjs',

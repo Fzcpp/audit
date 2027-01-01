@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SGP1_VK, SGP1_PAINT_KIND, SVG_PAINT_PROP_IDS as P, sgp1EntryToCss, sgp1ColorToCss } from '../../src/air-svg/sgp1-reader.mjs';
+import { SGP1_VK, SGP1_PAINT_KIND, SVG_PAINT_PROP_IDS as P, sgp1EntryToCss, sgp1ColorToCss } from '../../src/air-contracts/sgp1-codec.mjs';
 
 test('sgp1EntryToCss formats colors, paint, keywords, lengths, dashes and url refs per SGP1 tables', () => {
   assert.equal(sgp1ColorToCss([0, 1, 0, 1]), '#00ff00');

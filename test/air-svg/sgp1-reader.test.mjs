@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   SGP1_MAGIC, SGP1_VK, SGP1_ORIGIN, SGP1_PAINT_KIND, SVG_PAINT_PROP_NAMES, SVG_PAINT_PROP_IDS,
   Sgp1DecodeError, decodeSgp1, sgp1Checksum, getSgp1Entries, readSessionSgp1Bytes, readSessionSgp1,
-} from '../../src/air-svg/sgp1-reader.mjs';
+} from '../../src/air-contracts/sgp1-codec.mjs';
 
 function pushU32(words, v) { words.push(v >>> 0); }
 function pushF32(words, v) { const b = new ArrayBuffer(4); new DataView(b).setFloat32(0, v, true); pushU32(words, new DataView(b).getUint32(0, true)); }

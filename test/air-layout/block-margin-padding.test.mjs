@@ -1346,6 +1346,7 @@ test('hygiene: module sources are kernel-only (0 node: imports, LF) and test fil
       '../air-contracts/style-side-tables-core.mjs',
       '../air-contracts/style-record-v2.mjs',
       '../air-contracts/vnode-contract.mjs',
+      '../air-contracts/sgp1-codec.mjs',
     ])],
     ['value-core-adapter.mjs', new Set([])],
     ['inline-core-adapter.mjs', new Set([])],
