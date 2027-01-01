@@ -375,7 +375,7 @@ test('M910: <use> inline color stays authoritative for its shadow content', () =
 // Style cascade priority: presentation attr vs inline vs class
 // ---------------------------------------------------------------------------
 
-test('M910: inherited parent fill does not clobber a child authored fill attribute', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG fill/stroke 槽位（同 m566）' }, () => {
+test('M910: inherited parent fill does not clobber a child authored fill attribute', () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
