@@ -271,10 +271,15 @@ test('nine air_style_value_parse_* ext exports parse valid and reject invalid in
     const ok = stageUtf8(ex, 'inset(10% 20%) padding-box');
     assert.equal(ex.air_style_value_parse_clip_path(ok.ptr, ok.len), 0);
     assert.equal(ex.air_style_value_result_count(), 1);
-    assert.equal(ex.air_style_value_result_stride(), 2496);
+    // Dynamic single-record stride: non-polygon shapes carry the 112-word
+    // (448-byte) fixed prefix; polygons add pointCount * 8 words.
+    assert.equal(ex.air_style_value_result_stride(), 448);
     const w = readResultWords(ex, 4);
     assert.equal(w[0], 2, 'shape kind 2 = inset');
     assert.equal(w[1], 2, 'reference box 2 = padding-box');
+    const poly = stageUtf8(ex, 'polygon(0 0, 10px 0, 0 10px)');
+    assert.equal(ex.air_style_value_parse_clip_path(poly.ptr, poly.len), 0);
+    assert.equal(ex.air_style_value_result_stride(), (112 + 3 * 8) * 4);
 
     const bad = stageUtf8(ex, 'rect(1px, 2px, 3px, 4px)');
     assert.equal(ex.air_style_value_parse_clip_path(bad.ptr, bad.len), 2);

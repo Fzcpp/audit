@@ -1229,7 +1229,7 @@ test('KT25 hygiene: LF sources, no forbidden imports, ABI pins, artifact sha256,
   // The committed artifact matches its pack manifest sha256.
   const manifest = JSON.parse(readFileSync(MANIFEST_URL, 'utf8'));
   assert.equal(manifest.core, 'audit_core.wasm');
-  assert.equal(manifest.files[0].originalBytes, 3014662);
+  assert.equal(manifest.files[0].originalBytes, 3017540);
   const sha256 = sha256Hex(WASM_BYTES);
   assert.equal(sha256, manifest.files[0].sha256, 'dist bytes must match the pack manifest sha256');
 

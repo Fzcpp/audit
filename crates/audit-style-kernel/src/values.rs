@@ -1102,13 +1102,13 @@ fn norm_zero(value: f64) -> f64 {
     }
 }
 
-fn resolve_plain_length_px(text: &str, ctx: &LengthCtx) -> Option<f64> {
+fn resolve_plain_length_px_ch(text: &str, ctx: &LengthCtx, ch: Option<f64>) -> Option<f64> {
     let trimmed = trim_ws(text);
     if trimmed.is_empty() {
         return None;
     }
     if is_math_expression(trimmed) {
-        let res = evaluate_calc_core(trimmed, ctx)?;
+        let res = evaluate_calc_core_ch(trimmed, ctx, ch)?;
         return if res.is_length && res.value.is_finite() {
             Some(norm_zero(res.value))
         } else {
@@ -1119,7 +1119,7 @@ fn resolve_plain_length_px(text: &str, ctx: &LengthCtx) -> Option<f64> {
     if len.unit == LenUnit::Calc {
         return None;
     }
-    resolve_length(&len, ctx).map(norm_zero)
+    resolve_length_ch(&len, ctx, ch).map(norm_zero)
 }
 
 /// JS `resolveSafeAreaLengthPx`: resolve a plain length, a bare
@@ -1129,6 +1129,10 @@ fn resolve_plain_length_px(text: &str, ctx: &LengthCtx) -> Option<f64> {
 /// fallback and malformed calls fail closed (`None`). Mirrors the 8-round
 /// nested-fallback substitution loop and the usable-viewport gate.
 pub fn resolve_env_length_px(text: &str, ctx: &LengthCtx) -> Option<f64> {
+    resolve_env_length_px_ch(text, ctx, None)
+}
+
+pub fn resolve_env_length_px_ch(text: &str, ctx: &LengthCtx, ch: Option<f64>) -> Option<f64> {
     if !ctx.has_usable_viewport() {
         return None;
     }
@@ -1147,9 +1151,9 @@ pub fn resolve_env_length_px(text: &str, ctx: &LengthCtx) -> Option<f64> {
         return None;
     }
     if substituted == trim_ws(text) {
-        return resolve_plain_length_px(text, ctx);
+        return resolve_plain_length_px_ch(text, ctx, ch);
     }
-    let res = evaluate_calc_core(&substituted, ctx)?;
+    let res = evaluate_calc_core_ch(&substituted, ctx, ch)?;
     if res.is_length && res.value.is_finite() {
         Some(norm_zero(res.value))
     } else {
@@ -1190,10 +1194,14 @@ pub fn env_terms_resolvable(text: &str, ctx: &LengthCtx) -> bool {
 }
 
 pub fn evaluate_calc(text: &str, ctx: &LengthCtx) -> Option<CalcResult> {
+    evaluate_calc_ch(text, ctx, None)
+}
+
+pub fn evaluate_calc_ch(text: &str, ctx: &LengthCtx, ch: Option<f64>) -> Option<CalcResult> {
     if has_env_call(text) {
         // JS `evaluateCalcInner`: any expression containing an env() call is
         // routed through resolveSafeAreaLengthPx and yields a px length.
-        let value = resolve_env_length_px(text, ctx)?;
+        let value = resolve_env_length_px_ch(text, ctx, ch)?;
         if !value.is_finite() {
             return None;
         }
@@ -1202,10 +1210,10 @@ pub fn evaluate_calc(text: &str, ctx: &LengthCtx) -> Option<CalcResult> {
             is_length: true,
         });
     }
-    evaluate_calc_core(text, ctx)
+    evaluate_calc_core_ch(text, ctx, ch)
 }
 
-fn evaluate_calc_core(text: &str, ctx: &LengthCtx) -> Option<CalcResult> {
+fn evaluate_calc_core_ch(text: &str, ctx: &LengthCtx, ch: Option<f64>) -> Option<CalcResult> {
     let source = text.trim();
     if source.is_empty() {
         return None;
@@ -1218,7 +1226,7 @@ fn evaluate_calc_core(text: &str, ctx: &LengthCtx) -> Option<CalcResult> {
         Some(v) if v.is_finite() => v,
         _ => vw_base,
     };
-    let ch_base = parent_font_size * 0.5;
+    let ch_base = ch.unwrap_or(parent_font_size * 0.5);
     let mut parser = CalcParser {
         chars: source.chars().collect(),
         pos: 0,
@@ -1760,6 +1768,14 @@ impl AffineCalcParser {
 /// expression (JS `decomposeAffinePercentCalc`). Returns `None` for env(),
 /// malformed expressions, non-length results and piecewise min/max/clamp.
 pub fn decompose_affine_percent_calc(text: &str, ctx: &LengthCtx) -> Option<(f64, f64)> {
+    decompose_affine_percent_calc_ch(text, ctx, None)
+}
+
+pub fn decompose_affine_percent_calc_ch(
+    text: &str,
+    ctx: &LengthCtx,
+    ch: Option<f64>,
+) -> Option<(f64, f64)> {
     if has_env_call(text) {
         return None;
     }
@@ -1771,7 +1787,7 @@ pub fn decompose_affine_percent_calc(text: &str, ctx: &LengthCtx) -> Option<(f64
     let vh_base = if ctx.viewport_h.is_finite() && ctx.viewport_h >= 0.0 { ctx.viewport_h } else { 0.0 };
     let parent_font_size = font_size_base_or_default(ctx.parent_font_size);
     let root_font_size = font_size_base_or_default(ctx.root_font_size);
-    let ch_base = parent_font_size * 0.5;
+    let ch_base = ch.unwrap_or(parent_font_size * 0.5);
     let mut parser = AffineCalcParser {
         chars: source.chars().collect(),
         pos: 0,
@@ -1799,8 +1815,12 @@ pub fn decompose_affine_percent_calc(text: &str, ctx: &LengthCtx) -> Option<(f64
 }
 
 pub fn resolve_length(len: &Length, ctx: &LengthCtx) -> Option<f64> {
+    resolve_length_ch(len, ctx, None)
+}
+
+pub fn resolve_length_ch(len: &Length, ctx: &LengthCtx, ch: Option<f64>) -> Option<f64> {
     if len.unit == LenUnit::Calc && has_env_call(&len.expression) {
-        return resolve_env_length_px(&len.expression, ctx);
+        return resolve_env_length_px_ch(&len.expression, ctx, ch);
     }
     let len_value = if len.unit == LenUnit::Calc {
         0.0
@@ -1817,7 +1837,7 @@ pub fn resolve_length(len: &Length, ctx: &LengthCtx) -> Option<f64> {
         LenUnit::Px => Some(len_value),
         LenUnit::Em => finite_or_none(len_value * parent_font_size),
         LenUnit::Rem => finite_or_none(len_value * root_font_size),
-        LenUnit::Ch => finite_or_none(len_value * (parent_font_size * 0.5)),
+        LenUnit::Ch => finite_or_none(len_value * ch.unwrap_or(parent_font_size * 0.5)),
         LenUnit::Percent => {
             let base = ctx.percent_base.unwrap_or(vw);
             percent_base_to_px(len_value, base)
@@ -1833,7 +1853,7 @@ pub fn resolve_length(len: &Length, ctx: &LengthCtx) -> Option<f64> {
                 percent_base: Some(ctx.percent_base.unwrap_or(vw)),
                 safe_area: ctx.safe_area,
             };
-            let res = evaluate_calc(&len.expression, &calc_ctx)?;
+            let res = evaluate_calc_ch(&len.expression, &calc_ctx, ch)?;
             if res.is_length {
                 Some(res.value)
             } else {
@@ -7186,10 +7206,15 @@ fn parse_filter_length_token(tok: &str) -> Option<Length> {
     None
 }
 
-fn resolve_filter_length(len: &Length, ctx: &LengthCtx, allow_negative: bool) -> Option<f64> {
+fn resolve_filter_length(
+    len: &Length,
+    ctx: &LengthCtx,
+    allow_negative: bool,
+    ch: Option<f64>,
+) -> Option<f64> {
     let px = match len.unit {
         LenUnit::Px => len.value,
-        LenUnit::Rem | LenUnit::Em | LenUnit::Ch => resolve_length(len, ctx)?,
+        LenUnit::Rem | LenUnit::Em | LenUnit::Ch => resolve_length_ch(len, ctx, ch)?,
         LenUnit::Calc => {
             // JS gates calc()/viewport/env terms on a usable lengthCtx
             // viewport; env() then resolves through resolveLength with the
@@ -7201,7 +7226,7 @@ fn resolve_filter_length(len: &Length, ctx: &LengthCtx, allow_negative: bool) ->
             if has_viewport_term && !ctx.has_usable_viewport() {
                 return None;
             }
-            resolve_length(len, ctx)?
+            resolve_length_ch(len, ctx, ch)?
         }
         LenUnit::Vw | LenUnit::Vh => {
             // JS gates literal vw/vh filter lengths on a usable viewport
@@ -7209,7 +7234,7 @@ fn resolve_filter_length(len: &Length, ctx: &LengthCtx, allow_negative: bool) ->
             if !ctx.has_usable_viewport() {
                 return None;
             }
-            resolve_length(len, ctx)?
+            resolve_length_ch(len, ctx, ch)?
         }
         LenUnit::Percent => return None,
         _ => return None,
@@ -7228,6 +7253,15 @@ fn filter_number_re(s: &str) -> bool {
 }
 
 pub fn parse_filter_list(text: &str, current: Color, ctx: &LengthCtx) -> Option<Vec<FilterStep>> {
+    parse_filter_list_ch(text, current, ctx, None)
+}
+
+pub fn parse_filter_list_ch(
+    text: &str,
+    current: Color,
+    ctx: &LengthCtx,
+    ch: Option<f64>,
+) -> Option<Vec<FilterStep>> {
     let trimmed = trim_ws(text);
     if trimmed.is_empty() {
         return None;
@@ -7297,7 +7331,7 @@ pub fn parse_filter_list(text: &str, current: Color, ctx: &LengthCtx) -> Option<
                         return None;
                     }
                     let allow_negative = lengths.len() < 2;
-                    let px = resolve_filter_length(&len, ctx, allow_negative)?;
+                    let px = resolve_filter_length(&len, ctx, allow_negative, ch)?;
                     lengths.push(px);
                 }
                 if lengths.len() < 2 || lengths.len() > 3 {
@@ -7321,7 +7355,7 @@ pub fn parse_filter_list(text: &str, current: Color, ctx: &LengthCtx) -> Option<
                     if len.unit == LenUnit::Percent || len.unit == LenUnit::Auto || len.unit == LenUnit::None {
                         return None;
                     }
-                    radius = resolve_filter_length(&len, ctx, false)?;
+                    radius = resolve_filter_length(&len, ctx, false, ch)?;
                     if radius < 0.0 {
                         return None;
                     }
@@ -7343,7 +7377,7 @@ pub fn parse_filter_list(text: &str, current: Color, ctx: &LengthCtx) -> Option<
                             || lower.starts_with("min(")
                             || lower.starts_with("max(")
                         {
-                            if let Some(res) = evaluate_calc(&args[0], ctx) {
+                            if let Some(res) = evaluate_calc_ch(&args[0], ctx, ch) {
                                 if !res.is_length && res.value.is_finite() {
                                     deg = Some(res.value);
                                 }
@@ -7385,7 +7419,7 @@ pub fn parse_filter_list(text: &str, current: Color, ctx: &LengthCtx) -> Option<
                             || lower.starts_with("min(")
                             || lower.starts_with("max(")
                         {
-                            parsed = evaluate_calc(tok, ctx)
+                            parsed = evaluate_calc_ch(tok, ctx, ch)
                                 .filter(|r| !r.is_length && r.value.is_finite())
                                 .map(|r| r.value);
                         } else {

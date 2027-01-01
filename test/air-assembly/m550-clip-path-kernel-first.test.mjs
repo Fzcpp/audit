@@ -523,14 +523,7 @@ test('M550 kernel-first parity: kernel-covered shapes match JS bounds, points an
   assert.equal(getClipPathKernel(), null);
 });
 
-// Known kernel capability gap (documented in project notes): the values-parse-ext
-// clip-path kernel record carries a fixed-width CLIP_WORDS carrier capped at
-// MAX_CLIP_POINTS = 64 points, so polygons with 65..4096 vertices fail with
-// kernel status 4 (LIMIT) even though the UST1 side table supports 4096. The
-// spec expectation stays: these declarations must resolve like the JS oracle.
-test('M550 kernel-cap: 96/128-point polygon stars resolve like the JS oracle', {
-  todo: 'values-parse-ext fixed-width CLIP_WORDS cap MAX_CLIP_POINTS=64: polygons >64 vertices fail parseClipPath with kernel status 4 (LIMIT)',
-}, () => {
+test('M550 kernel-cap: 96/128-point polygon stars resolve like the JS oracle', () => {
   const overCap = buildParityCases().filter((c) => c.overKernelClipCap);
   assert.ok(overCap.length >= 4, `expected >=4 over-cap catalog cases, got ${overCap.length}`);
   for (const { label, decl, ctx, box } of overCap) {

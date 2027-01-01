@@ -1224,7 +1224,9 @@ pub fn values_parse_filter_arena(
 
 /// Parse a `filter` / `backdrop-filter` function chain staged in the shared
 /// Style-slot input window into 44-byte step records in the thread-local
-/// values buffer (`values-parse`, M489).
+/// values buffer (`values-parse`, M489). An optional 24-byte magic-tagged
+/// trailer after the UTF-8 text carries the four safe-area insets and an
+/// optional measured `ch` advance (`split_value_input_tail`).
 #[cfg(feature = "values-parse")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_filter(
@@ -1240,20 +1242,126 @@ pub extern "C" fn air_style_value_parse_filter(
     viewport_h: f32,
 ) -> u32 {
     value_abi_status((|| {
+        let bytes = match borrow_style_input(ptr as usize as *const u8, len as usize) {
+            Ok(bytes) => bytes,
+            Err(err) => return err.status(),
+        };
+        let input = match split_value_input_tail(bytes) {
+            Ok(input) => input,
+            Err(status) => return status,
+        };
         let current = crate::values::Color {
             r: cur_r as f64,
             g: cur_g as f64,
             b: cur_b as f64,
             a: cur_a as f64,
         };
-        let ctx = crate::values::LengthCtx::new(
+        let mut ctx = crate::values::LengthCtx::new(
             parent_font_size as f64,
             root_font_size as f64,
             viewport_w as f64,
             viewport_h as f64,
         );
-        values_parse_filter_arena(ptr as usize as *const u8, len as usize, current, &ctx)
+        if let Some(safe_area) = input.safe_area {
+            ctx = ctx.with_safe_area(safe_area);
+        }
+        crate::values_parse::parse_filter_list_record_ch(input.text, current, &ctx, input.ch)
     })())
+}
+
+/// Magic trailer tag for the values ABI input staging buffer: the last 24
+/// bytes `[safe_top f32, safe_right f32, safe_bottom f32, safe_left f32,
+/// ch_advance f32 (NaN = absent), magic u32]` are split off the borrowed UTF-8
+/// text when present. This keeps every exported signature frozen (no extra
+/// parameters, no thread-local hidden state) while carrying the filter
+/// safe-area insets and the measured `ch` advance.
+#[cfg(any(feature = "values-parse", feature = "values-parse-ext"))]
+const VALUE_INPUT_TAIL_MAGIC: u32 = 0x4C54_5843; // "CXTL"
+#[cfg(any(feature = "values-parse", feature = "values-parse-ext"))]
+const VALUE_INPUT_TAIL_BYTES: usize = 24;
+
+#[cfg(any(feature = "values-parse", feature = "values-parse-ext"))]
+struct ValueInputTail<'a> {
+    text: &'a str,
+    safe_area: Option<[f64; 4]>,
+    ch: Option<f64>,
+}
+
+#[cfg(any(feature = "values-parse", feature = "values-parse-ext"))]
+fn split_value_input_tail(bytes: &[u8]) -> Result<ValueInputTail<'_>, u32> {
+    let tail_start = if bytes.len() >= VALUE_INPUT_TAIL_BYTES {
+        let m = bytes.len() - 4;
+        let magic = u32::from_le_bytes([bytes[m], bytes[m + 1], bytes[m + 2], bytes[m + 3]]);
+        if magic == VALUE_INPUT_TAIL_MAGIC {
+            Some(bytes.len() - VALUE_INPUT_TAIL_BYTES)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (text_bytes, safe_area, ch) = match tail_start {
+        Some(start) => {
+            let tail = &bytes[start..];
+            let f = |i: usize| -> f64 {
+                f32::from_le_bytes([tail[i], tail[i + 1], tail[i + 2], tail[i + 3]]) as f64
+            };
+            let safe = [f(0), f(4), f(8), f(12)];
+            let ch_raw = f32::from_le_bytes([tail[16], tail[17], tail[18], tail[19]]) as f64;
+            let ch = if ch_raw.is_finite() && ch_raw > 0.0 {
+                Some(ch_raw)
+            } else {
+                None
+            };
+            (&bytes[..start], Some(safe), ch)
+        }
+        None => (bytes, None, None),
+    };
+    let text = std::str::from_utf8(text_bytes)
+        .map_err(|_| crate::values_parse::VALUE_ERR_BAD_INPUT)?;
+    Ok(ValueInputTail {
+        text,
+        safe_area,
+        ch,
+    })
+}
+
+/// Magic trailer tag for the clip-path box dimensions: the last 24 bytes
+/// `[width f64 LE, height f64 LE, reserved u32, magic u32]` are split off the
+/// borrowed CLIP blob when present. `air_style_value_resolve_clip_path` keeps
+/// its frozen `width: f32, height: f32` ABI parameters while resolving against
+/// the full f64 box extents carried by the tail.
+#[cfg(feature = "values-parse-ext")]
+const VALUE_BOX_TAIL_MAGIC: u32 = 0x3246_5842; // "BXF2" little-endian
+#[cfg(feature = "values-parse-ext")]
+const VALUE_BOX_TAIL_BYTES: usize = 24;
+
+#[cfg(feature = "values-parse-ext")]
+fn split_value_box_tail<'a>(
+    blob: &'a [u8],
+    width: f64,
+    height: f64,
+) -> Result<(&'a [u8], f64, f64), u32> {
+    if blob.len() < VALUE_BOX_TAIL_BYTES {
+        return Ok((blob, width, height));
+    }
+    let m = blob.len() - 4;
+    let magic = u32::from_le_bytes([blob[m], blob[m + 1], blob[m + 2], blob[m + 3]]);
+    if magic != VALUE_BOX_TAIL_MAGIC {
+        return Ok((blob, width, height));
+    }
+    let start = blob.len() - VALUE_BOX_TAIL_BYTES;
+    let tail = &blob[start..];
+    let mut w_bytes = [0u8; 8];
+    let mut h_bytes = [0u8; 8];
+    w_bytes.copy_from_slice(&tail[0..8]);
+    h_bytes.copy_from_slice(&tail[8..16]);
+    let box_width = f64::from_le_bytes(w_bytes);
+    let box_height = f64::from_le_bytes(h_bytes);
+    if !box_width.is_finite() || !box_height.is_finite() || box_width <= 0.0 || box_height <= 0.0 {
+        return Err(crate::values_parse::VALUE_ERR_INVALID);
+    }
+    Ok((&blob[..start], box_width, box_height))
 }
 
 /// Pointer/usize analogue of [`air_style_value_parse_transform`]
@@ -2299,13 +2407,15 @@ pub extern "C" fn air_style_value_evaluate_calc(
             safe_bottom,
             safe_left,
         );
-        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-            Ok(text) => crate::values_ext::evaluate_calc_record(text, &ctx),
-            Err(status) => {
-                crate::values_parse::abi_state::set_err(status);
-                status
-            }
-        }
+        let bytes = match borrow_style_input(ptr as usize as *const u8, len as usize) {
+            Ok(bytes) => bytes,
+            Err(err) => return err.status(),
+        };
+        let input = match split_value_input_tail(bytes) {
+            Ok(input) => input,
+            Err(status) => return status,
+        };
+        crate::values_ext::evaluate_calc_record_ch(input.text, &ctx, input.ch)
     })())
 }
 
@@ -2342,13 +2452,21 @@ pub extern "C" fn air_style_value_resolve_length(
             safe_bottom,
             safe_left,
         );
-        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-            Ok(text) => crate::values_ext::resolve_length_record(text, unit, value as f64, &ctx),
-            Err(status) => {
-                crate::values_parse::abi_state::set_err(status);
-                status
-            }
-        }
+        let bytes = match borrow_style_input(ptr as usize as *const u8, len as usize) {
+            Ok(bytes) => bytes,
+            Err(err) => return err.status(),
+        };
+        let input = match split_value_input_tail(bytes) {
+            Ok(input) => input,
+            Err(status) => return status,
+        };
+        crate::values_ext::resolve_length_record_ch(
+            input.text,
+            unit,
+            value as f64,
+            &ctx,
+            input.ch,
+        )
     })())
 }
 
@@ -2467,21 +2585,30 @@ pub extern "C" fn air_style_value_resolve_clip_path(
     root_font_size: f32,
 ) -> u32 {
     value_abi_status((|| {
+        let blob = match values_ext_blob(ptr as usize as *const u8, len as usize) {
+            Ok(blob) => blob,
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                return status;
+            }
+        };
+        let (blob, box_width, box_height) =
+            match split_value_box_tail(blob, width as f64, height as f64) {
+                Ok(parts) => parts,
+                Err(status) => {
+                    crate::values_parse::abi_state::set_err(status);
+                    return status;
+                }
+            };
         let box_ = crate::values::ResolveBox {
-            width: width as f64,
-            height: height as f64,
+            width: box_width,
+            height: box_height,
             viewport_w: viewport_w as f64,
             viewport_h: viewport_h as f64,
             parent_font_size: parent_font_size as f64,
             root_font_size: root_font_size as f64,
         };
-        match values_ext_blob(ptr as usize as *const u8, len as usize) {
-            Ok(blob) => crate::values_ext::resolve_clip_path_record(blob, &box_),
-            Err(status) => {
-                crate::values_parse::abi_state::set_err(status);
-                status
-            }
-        }
+        crate::values_ext::resolve_clip_path_record(blob, &box_)
     })())
 }
 

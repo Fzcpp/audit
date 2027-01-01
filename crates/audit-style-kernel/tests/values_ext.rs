@@ -636,9 +636,12 @@ mod values_ext_tests {
             VALUE_OK
         );
         assert_eq!(abi::air_style_value_result_count(), 1);
-        assert_eq!(abi::air_style_value_result_stride(), CLIP_STRIDE);
+        assert_eq!(
+            abi::air_style_value_result_stride(),
+            clip_record_stride(3)
+        );
         let rec = abi_state::records();
-        assert_eq!(rec.len(), CLIP_WORDS);
+        assert_eq!(rec.len(), clip_record_words(3));
         assert_eq!(rec[0], CLIP_SHAPE_POLYGON);
         assert_eq!(rec[1], CLIP_REFBOX_NONE);
         assert_eq!(rec[2], 0);
@@ -654,11 +657,9 @@ mod values_ext_tests {
         let p2 = CLIP_POINT_BASE + 2 * CLIP_POINT_WORDS;
         assert_eq!(f32_at(&rec, p2 + 4), 100.0);
         assert_eq!(rec[p2 + 5], LEN_UNIT_PERCENT);
-        // Unused point slots keep NO_TEXT calc offsets.
-        let p3 = CLIP_POINT_BASE + 3 * CLIP_POINT_WORDS;
-        assert_eq!(rec[p3], 0);
-        assert_eq!(rec[p3 + 2], NO_TEXT);
-        assert_eq!(rec[p3 + 6], NO_TEXT);
+        // Unused point slots are not emitted in the dynamic record: the record
+        // ends at the declared point count (112 + 3 * 8 words).
+        assert_eq!(abi_state::records().len(), CLIP_POINT_BASE + 3 * CLIP_POINT_WORDS);
     }
 
     #[test]

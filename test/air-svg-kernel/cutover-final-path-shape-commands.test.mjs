@@ -167,7 +167,7 @@ const svgAdapter = createSvgCoreAdapter({
 // ---------------------------------------------------------------------------
 
 test('KT22 core surface: 325 exports, 0 imports, ABI 5, CAP_SVG, SVG/query/value/inline ABI 1', () => {
-  assert.equal(coreBytes.length, 3014662, 'committed dist wasm byte length');
+  assert.equal(coreBytes.length, 3017540, 'committed dist wasm byte length');
   assert.deepEqual(Array.from(coreBytes.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
   assert.deepEqual(WebAssembly.Module.imports(coreModule), [], 'wasm32 core must have 0 imports');
   const exportNames = WebAssembly.Module.exports(coreModule).map((entry) => entry.name);
@@ -517,18 +517,19 @@ test('KT22 clip-path polygon geometry: points, fill rule and calc coordinate', (
   assert.equal(negative.fillRule, 'nonzero');
   assert.deepEqual(negative.points[0], { x: len(-10, 'px'), y: len(5, '%') });
 
-  // Direct raw record cross-check: stride 2496 bytes, shape kind 1, fill rule
-  // word 2 = 1 (evenodd), point count word 3 = 3, points at word 112, stride 8
-  // words with x = (f32 value, u32 unit) at +0/+1 and y at +4/+5.
+  // Direct raw record cross-check: dynamic stride (112 + 3 * 8) * 4 = 544
+  // bytes, shape kind 1, fill rule word 2 = 1 (evenodd), point count word 3 =
+  // 3, points at word 112, stride 8 words with x = (f32 value, u32 unit) at
+  // +0/+1 and y at +4/+5.
   const staged = stageStyleText(coreExports, 'polygon(evenodd, 10px 20px, 30px 40px, 50% 60%)');
   const status = coreExports.air_style_value_parse_clip_path(staged.ptr, staged.len) >>> 0;
   assert.equal(status, 0, 'raw clip_path status');
   assert.equal(coreExports.air_style_value_error_code() >>> 0, 0);
   assert.equal(coreExports.air_style_value_result_count() >>> 0, 1);
-  assert.equal(coreExports.air_style_value_result_stride() >>> 0, 2496);
+  assert.equal(coreExports.air_style_value_result_stride() >>> 0, 544);
   const recPtr = coreExports.air_style_value_result_ptr() >>> 0;
   assert.notEqual(recPtr, 0);
-  const dv = new DataView(coreExports.memory.buffer, recPtr, 2496);
+  const dv = new DataView(coreExports.memory.buffer, recPtr, 544);
   assert.equal(dv.getUint32(0, true), 1, 'CLIP_SHAPE_POLYGON');
   assert.equal(dv.getUint32(1 * 4, true), 0, 'refbox none');
   assert.equal(dv.getUint32(2 * 4, true), 1, 'evenodd fill rule');
@@ -584,7 +585,7 @@ test('KT22 clip-path inset geometry: 1/2/3/4-value expansion and round radii', (
   const staged = stageStyleText(coreExports, 'inset(10px 20px 30px 40px round 8px 12px / 4px)');
   assert.equal(coreExports.air_style_value_parse_clip_path(staged.ptr, staged.len) >>> 0, 0);
   const recPtr = coreExports.air_style_value_result_ptr() >>> 0;
-  const dv = new DataView(coreExports.memory.buffer, recPtr, 2496);
+  const dv = new DataView(coreExports.memory.buffer, recPtr, 448);
   assert.equal(dv.getUint32(0, true), 2, 'CLIP_SHAPE_INSET');
   assert.equal(dv.getUint32(4 * 4, true), 1, 'round horizontal flag');
   assert.equal(dv.getUint32(5 * 4, true), 1, 'round vertical flag');
@@ -648,7 +649,7 @@ test('KT22 clip-path circle/ellipse geometry: default radius, keywords, position
   const staged = stageStyleText(coreExports, 'circle(40% at 30% 40%)');
   assert.equal(coreExports.air_style_value_parse_clip_path(staged.ptr, staged.len) >>> 0, 0);
   const recPtr = coreExports.air_style_value_result_ptr() >>> 0;
-  const dv = new DataView(coreExports.memory.buffer, recPtr, 2496);
+  const dv = new DataView(coreExports.memory.buffer, recPtr, 448);
   assert.equal(dv.getUint32(0, true), 3, 'CLIP_SHAPE_CIRCLE');
   assert.equal(dv.getUint32(64 * 4, true), 2, 'radius kind length');
   near(dv.getFloat32(66 * 4, true), 40, F32_TOL, 'radius value');
@@ -663,7 +664,7 @@ test('KT22 clip-path circle/ellipse geometry: default radius, keywords, position
   const stagedDefault = stageStyleText(coreExports, 'circle()');
   assert.equal(coreExports.air_style_value_parse_clip_path(stagedDefault.ptr, stagedDefault.len) >>> 0, 0);
   const recPtr2 = coreExports.air_style_value_result_ptr() >>> 0;
-  const dv2 = new DataView(coreExports.memory.buffer, recPtr2, 2496);
+  const dv2 = new DataView(coreExports.memory.buffer, recPtr2, 448);
   assert.equal(dv2.getUint32(64 * 4, true), 1, 'radius kind keyword');
   assert.equal(dv2.getUint32(65 * 4, true), 6, 'closest-side keyword code');
   assert.equal(dv2.getUint32(88 * 4, true), 1, 'position x keyword');
@@ -839,15 +840,15 @@ test('KT22 fail-closed negative geometry: malformed clip-path / transform / colo
     () => valueAdapter.parseClipPath('', { strict: true }),
     (error) => error instanceof Error && error.code === VALUE_CORE_ADAPTER_ERROR.STATUS_EMPTY && error.status === 1,
   );
-  // 65 polygon points exceed the 64-point kernel cap -> typed LIMIT (status 4).
-  const sixtyFive = `polygon(${Array.from({ length: 65 }, (_, i) => `${i}px ${i}px`).join(', ')})`;
+  // 4097 polygon points exceed the 4096-point kernel cap -> typed LIMIT (status 4).
+  const overCap = `polygon(${Array.from({ length: 4097 }, (_, i) => `${i}px ${i}px`).join(', ')})`;
   assert.throws(
-    () => valueAdapter.parseClipPath(sixtyFive),
+    () => valueAdapter.parseClipPath(overCap),
     (error) => error instanceof Error && error.code === VALUE_CORE_ADAPTER_ERROR.LIMIT_EXCEEDED && error.status === 4,
   );
-  // Exactly 64 points is accepted.
-  const sixtyFour = `polygon(${Array.from({ length: 64 }, (_, i) => `${i}px ${i}px`).join(', ')})`;
-  assert.equal(valueAdapter.parseClipPath(sixtyFour).points.length, 64);
+  // Exactly 4096 points is accepted (dynamic-stride clip carrier).
+  const atCap = `polygon(${Array.from({ length: 4096 }, (_, i) => `${i}px ${i}px`).join(', ')})`;
+  assert.equal(valueAdapter.parseClipPath(atCap).points.length, 4096);
 
   // Invalid transform / color / transition inputs yield null, strict throws.
   for (const bad of ['rotate(90)', 'translate(10px, 20px', 'scale()', 'translate(10px 20px 30px)', 'matrix(1,2,3,4,5)', 'rotate(90deg', 'foo(1)', 'scale(2) foo(1)']) {

@@ -831,11 +831,11 @@ test('M542 limit: status 4 (33+ gradient stops, 257 shadows/positions, 65 clip p
     VALUE_CORE_ADAPTER_ERROR.LIMIT_EXCEEDED,
     'gradient 33 stops',
   );
-  const pts65 = `polygon(${Array.from({ length: 65 }, (_, i) => `${i}px ${i}px`).join(', ')})`;
+  const pts4097 = `polygon(${Array.from({ length: 4097 }, (_, i) => `${i}px ${i}px`).join(', ')})`;
   assertTypedValueError(
-    () => extAdapter.parseClipPath(pts65),
+    () => extAdapter.parseClipPath(pts4097),
     VALUE_CORE_ADAPTER_ERROR.LIMIT_EXCEEDED,
-    'clip 65 points',
+    'clip 4097 points',
   );
   const pos257 = Array.from({ length: 257 }, () => 'left top').join(', ');
   assertTypedValueError(

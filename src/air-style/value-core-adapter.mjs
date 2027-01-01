@@ -175,7 +175,7 @@ const VALUE_CORE_EXT_STRIDE = Object.freeze({
   gradient: 1184,
   position: 48,
   backgroundSize: 48,
-  clipPath: 2496,
+  clipPath: 448,
   animation: 64,
   transition: 48,
   f64: 16,
@@ -191,7 +191,7 @@ const VALUE_CORE_EXT_STRIDE = Object.freeze({
 });
 const VALUE_CORE_EXT_MAX_LAYERS = 256;
 const VALUE_CORE_EXT_MAX_GRADIENT_STOPS = 32;
-const VALUE_CORE_EXT_MAX_CLIP_POINTS = 64;
+const VALUE_CORE_EXT_MAX_CLIP_POINTS = 4096;
 const VALUE_CORE_EXT_GRADIENT_HEADER_WORDS = 8;
 const VALUE_CORE_EXT_GRADIENT_STOP_WORDS = 9;
 const VALUE_CORE_EXT_CLIP_HEADER_WORDS = 16;
@@ -702,6 +702,101 @@ function clipGeometryBoxKeywordFromText(text) {
     if (isKeyword(tokens[1])) return tokens[1].toLowerCase();
   }
   return null;
+}
+
+// Optional 24-byte magic trailer appended after the staged UTF-8 text for the
+// values ABI exports that accept context extras without changing their
+// exported parameter lists: [safeTop, safeRight, safeBottom, safeLeft,
+// chAdvancePx (NaN = absent)] as LE f32 + magic u32 "CXTL". Mirrors
+// `split_value_input_tail` in crates/audit-style-kernel/src/abi.rs.
+const VALUE_CORE_INPUT_TAIL_MAGIC = 0x4C545843;
+const VALUE_CORE_INPUT_TAIL_BYTES = 24;
+
+function encodeValueInputTail(safeArea, ch) {
+  const safe = Array.isArray(safeArea) ? safeArea : [0, 0, 0, 0];
+  const hasSafe = safe.some((v) => typeof v === 'number' && Number.isFinite(v) && v !== 0);
+  const hasCh = typeof ch === 'number' && Number.isFinite(ch);
+  if (!hasSafe && !hasCh) return null;
+  const tail = new Uint8Array(VALUE_CORE_INPUT_TAIL_BYTES);
+  const view = new DataView(tail.buffer);
+  for (let i = 0; i < 4; i += 1) {
+    const v = typeof safe[i] === 'number' && Number.isFinite(safe[i]) ? Math.fround(safe[i]) : 0;
+    view.setFloat32(i * 4, Number.isFinite(v) ? v : 0, true);
+  }
+  view.setFloat32(16, hasCh ? Math.fround(ch) : NaN, true);
+  view.setUint32(20, VALUE_CORE_INPUT_TAIL_MAGIC, true);
+  return tail;
+}
+
+// Fixed 24-byte box-dimension trailer for `air_style_value_resolve_clip_path`:
+// its frozen `width`/`height` f32 ABI parameters cannot carry f64 box extents,
+// so [width f64 LE, height f64 LE, reserved u32, magic u32 "BXF2"] is appended
+// after the CLIP blob. Mirrors `split_value_box_tail` in
+// crates/audit-style-kernel/src/abi.rs.
+const VALUE_CORE_BOX_TAIL_MAGIC = 0x32465842;
+const VALUE_CORE_BOX_TAIL_BYTES = 24;
+
+function encodeClipBoxTail(width, height) {
+  const tail = new Uint8Array(VALUE_CORE_BOX_TAIL_BYTES);
+  const view = new DataView(tail.buffer);
+  view.setFloat64(0, width, true);
+  view.setFloat64(8, height, true);
+  view.setUint32(16, 0, true);
+  view.setUint32(20, VALUE_CORE_BOX_TAIL_MAGIC, true);
+  return tail;
+}
+
+function probeMeasuredCh(root, operation) {
+  const seen = new Set();
+  const readOrThrow = (target, key, label) => {
+    const got = readProp(target, key);
+    if (!got.ok) {
+      throw new ValueCoreAdapterError(
+        `value core adapter: ${operation} ${label}.${key} getter threw: ${errorText(got.error)}`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation, reason: 'measured-ch-unsupported', cause: got.error },
+      );
+    }
+    return got.value;
+  };
+  let present = false;
+  let found = null;
+  const visit = (ctx, depth, label) => {
+    if (ctx === null || typeof ctx !== 'object' || depth > 3 || seen.has(ctx)) return;
+    seen.add(ctx);
+    for (const key of VALUE_CORE_EXT_MEASURED_CH_NUMBER_KEYS) {
+      const value = readOrThrow(ctx, key, label);
+      if (value === undefined || value === null) continue;
+      present = true;
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0
+        && Number.isFinite(Math.fround(value)) && found === null) {
+        found = value;
+      }
+    }
+    for (const key of VALUE_CORE_EXT_MEASURED_CH_FN_KEYS) {
+      const fn = readOrThrow(ctx, key, label);
+      if (fn === undefined || fn === null) continue;
+      present = true;
+      if (typeof fn !== 'function') continue;
+      try {
+        const n = Reflect.apply(fn, ctx, []);
+        if (typeof n === 'number' && Number.isFinite(n) && n > 0
+          && Number.isFinite(Math.fround(n)) && found === null) {
+          found = n;
+        }
+      } catch (_callbackError) {
+        // Unusable callback value: remains `present` so callers fail closed.
+      }
+    }
+    for (const key of ['font', 'metrics']) {
+      const nested = readOrThrow(ctx, key, label);
+      if (nested === undefined || nested === null) continue;
+      present = true;
+      if (typeof nested === 'object') visit(nested, depth + 1, `${label}.${key}`);
+    }
+  };
+  visit(root, 0, 'options');
+  return { present, value: found };
 }
 
 function normalizeOptions(options, operation) {
@@ -1225,7 +1320,8 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
 
   function runFilter(text, current, ctx, operation) {
     const encoded = encodeUtf8(text);
-    const span = stageInput(encoded, operation);
+    const tail = encodeValueInputTail(ctx.safeArea, ctx.chAdvance);
+    const span = stageInput(tail === null ? encoded : concatBytes([encoded, tail]), operation);
     const status = callU32(
       'air_style_value_parse_filter',
       [
@@ -1347,7 +1443,14 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     }
     const raw = res.value;
     if (raw === undefined || raw === null) {
-      return { parentFontSize: 16, rootFontSize: 16, viewportWidth: NaN, viewportHeight: NaN };
+      return {
+        parentFontSize: 16,
+        rootFontSize: 16,
+        viewportWidth: NaN,
+        viewportHeight: NaN,
+        safeArea: [0, 0, 0, 0],
+        chAdvance: null,
+      };
     }
     if (typeof raw !== 'object' || Array.isArray(raw)) {
       throw new ValueCoreAdapterError(
@@ -1359,12 +1462,79 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const parent = readFiniteNumberOption(raw, 'parentFontSize', 'parseFilterList', 'lengthCtx', 16);
     const root = readFiniteNumberOption(raw, 'rootFontSize', 'parseFilterList', 'lengthCtx', 16);
     const viewport = readViewportOption(raw, 'parseFilterList', 'lengthCtx', true);
+    const safeArea = readSafeAreaFrom(raw, 'parseFilterList', 'lengthCtx');
+    const chProbe = probeMeasuredCh(raw, 'parseFilterList');
+    if (chProbe.present && chProbe.value === null) {
+      throw new ValueCoreAdapterError(
+        'value core adapter: parseFilterList options.lengthCtx carries an unusable measured-ch value',
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation: 'parseFilterList', reason: 'measured-ch-unsupported' },
+      );
+    }
     return {
       parentFontSize: parent >= 0 ? parent : 16,
       rootFontSize: root >= 0 ? root : 16,
       viewportWidth: viewport.usable ? viewport.width : NaN,
       viewportHeight: viewport.usable ? viewport.height : NaN,
+      safeArea,
+      chAdvance: chProbe.value,
     };
+  }
+
+  function readSafeAreaFrom(target, operation, label) {
+    const safe = [0, 0, 0, 0];
+    const safeIndex = {
+      safeAreaInsetTop: 0, 'safe-area-inset-top': 0,
+      safeAreaInsetRight: 1, 'safe-area-inset-right': 1,
+      safeAreaInsetBottom: 2, 'safe-area-inset-bottom': 2,
+      safeAreaInsetLeft: 3, 'safe-area-inset-left': 3,
+    };
+    const readSafeInset = (obj, key, index, where) => {
+      const got = readProp(obj, key);
+      if (!got.ok) {
+        throw new ValueCoreAdapterError(
+          `value core adapter: ${operation} ${where}.${key} getter threw: ${errorText(got.error)}`,
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation, reason: 'safearea-getter', cause: got.error },
+        );
+      }
+      if (got.value === undefined || got.value === null) return;
+      if (typeof got.value !== 'number' || !Number.isFinite(got.value)
+        || !Number.isFinite(Math.fround(got.value))) {
+        throw new ValueCoreAdapterError(
+          `value core adapter: ${operation} ${where}.${key} must be a finite number`,
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation, reason: 'safearea-type' },
+        );
+      }
+      safe[index] = got.value;
+    };
+    for (const [key, index] of Object.entries(safeIndex)) readSafeInset(target, key, index, label);
+    const vpRaw = readProp(target, 'viewport');
+    if (vpRaw.ok && vpRaw.value !== null && typeof vpRaw.value === 'object' && !Array.isArray(vpRaw.value)) {
+      for (const [key, index] of Object.entries(safeIndex)) {
+        readSafeInset(vpRaw.value, key, index, `${label}.viewport`);
+      }
+      for (const nested of ['safeAreaInsets', 'safeArea']) {
+        const got = readProp(vpRaw.value, nested);
+        if (!got.ok || got.value === undefined || got.value === null) continue;
+        if (typeof got.value !== 'object' || Array.isArray(got.value)) {
+          throw new ValueCoreAdapterError(
+            `value core adapter: ${operation} ${label}.viewport.${nested} must be an object`,
+            VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+            { operation, reason: 'safearea-type' },
+          );
+        }
+        const sides = [['top', 0], ['right', 1], ['bottom', 2], ['left', 3]];
+        for (const [side, index] of sides) {
+          readSafeInset(got.value, side, index, `${label}.viewport.${nested}`);
+        }
+        for (const [key, index] of Object.entries(safeIndex)) {
+          readSafeInset(got.value, key, index, `${label}.viewport.${nested}`);
+        }
+      }
+    }
+    return safe;
   }
 
   function parseFilterList(text, options) {
@@ -1470,7 +1640,13 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
         expected: maxCount,
       });
     }
-    if (stride !== expectedStride) {
+    if (expectedStride === null) {
+      if (stride === 0 || stride % 4 !== 0) {
+        throw structuralError(operation, `unexpected record stride ${stride} (expected a non-zero multiple of 4)`, {
+          actual: stride,
+        });
+      }
+    } else if (stride !== expectedStride) {
       throw structuralError(operation, `unexpected record stride ${stride} (expected ${expectedStride})`, {
         expected: expectedStride,
         actual: stride,
@@ -2390,7 +2566,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
   }
 
   function decodeClipPath(envelope, operation) {
-    const stride = VALUE_CORE_EXT_STRIDE.clipPath;
+    const stride = envelope.stride;
     const view = new DataView(envelope.buffer, envelope.ptr, stride);
     const word = (i) => view.getUint32(i * 4, true);
     const shapeKind = word(0);
@@ -2399,6 +2575,15 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const pointCount = word(3);
     const hasRound = word(4);
     const hasRoundVertical = word(5);
+    const expectedStride = shapeKind === 1
+      ? (VALUE_CORE_EXT_CLIP_POINT_BASE + pointCount * 8) * 4
+      : VALUE_CORE_EXT_STRIDE.clipPath;
+    if (stride !== expectedStride) {
+      throw structuralError(operation, `clip-path record stride ${stride} disagrees with the dynamic record length ${expectedStride}`, {
+        actual: stride,
+        expected: expectedStride,
+      });
+    }
     for (let i = 6; i < VALUE_CORE_EXT_CLIP_HEADER_WORDS; i += 1) {
       if (word(i) !== 0) {
         throw structuralError(operation, 'clip-path header reserved word is non-zero', { word: i });
@@ -2506,7 +2691,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       [],
       'one',
       1,
-      VALUE_CORE_EXT_STRIDE.clipPath,
+      null,
       decodeClipPath,
       'parseClipPath',
     );
@@ -2762,10 +2947,10 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     throw kernelStatusError(status, operation);
   }
 
-  function runExtText(exportName, text, extraArgs, countMode, maxCount, expectedStride, decoder, operation) {
+  function runExtText(exportName, text, extraArgs, countMode, maxCount, expectedStride, decoder, operation, tail = null) {
     extFunction(exportName, operation);
     const encoded = encodeUtf8(text);
-    const span = stageInput(encoded, operation);
+    const span = stageInput(tail === null ? encoded : concatBytes([encoded, tail]), operation);
     const status = callExtU32(exportName, [span.ptr, span.len, ...extraArgs], operation);
     verifyErrorSlot(status, operation);
     if (status === 0) {
@@ -2859,16 +3044,13 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
         }
       }
     }
-    for (const key of [...VALUE_CORE_EXT_MEASURED_CH_NUMBER_KEYS, ...VALUE_CORE_EXT_MEASURED_CH_FN_KEYS, 'font', 'metrics']) {
-      const got = readProp(opts, key);
-      if (!got.ok) continue;
-      if (got.value !== undefined && got.value !== null) {
-        throw new ValueCoreAdapterError(
-          `value core adapter: ${operation} options.${key} is not supported by the kernel length context`,
-          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-          { operation, reason: 'measured-ch-unsupported' },
-        );
-      }
+    const chProbe = probeMeasuredCh(opts, operation);
+    if (chProbe.present && chProbe.value === null) {
+      throw new ValueCoreAdapterError(
+        `value core adapter: ${operation} options carries an unusable measured-ch value`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation, reason: 'measured-ch-unsupported' },
+      );
     }
     return {
       parentFontSize: parent >= 0 ? parent : 16,
@@ -2878,6 +3060,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       hasPercentBase,
       percentBase,
       safeArea: safe,
+      chAdvance: chProbe.value,
     };
   }
 
@@ -2911,6 +3094,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
         return { value: rec.value, unit: rec.flags === 1 ? 'px' : 'number' };
       },
       'evaluateCalc',
+      encodeValueInputTail(ctx.safeArea, ctx.chAdvance),
     );
     return settleOutcome(outcome, strict, 'evaluateCalc');
   }
@@ -2983,6 +3167,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
         VALUE_CORE_EXT_STRIDE.f64,
         (envelope, operation) => decodeF64Record(envelope, operation, 'resolve_length').value,
         'resolveLength',
+        encodeValueInputTail(ctx.safeArea, ctx.chAdvance),
       );
       return settleOutcome(outcome, strict, 'resolveLength');
     }
@@ -3024,6 +3209,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       VALUE_CORE_EXT_STRIDE.f64,
       (envelope, operation) => decodeF64Record(envelope, operation, 'resolve_length').value,
       'resolveLength',
+      encodeValueInputTail(ctx.safeArea, ctx.chAdvance),
     );
     return settleOutcome(outcome, strict, 'resolveLength');
   }
@@ -3448,10 +3634,10 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const extra = [width, height, viewportWidth, viewportHeight, parentFontSize, rootFontSize];
     const outcome = runExtBlob(
       'air_style_value_resolve_clip_path',
-      blob,
+      concatBytes([blob, encodeClipBoxTail(width, height)]),
       extra,
       'at-least-one',
-      1024,
+      VALUE_CORE_EXT_MAX_CLIP_POINTS + 1,
       VALUE_CORE_EXT_STRIDE.tagged,
       (envelope, operation) => decodeResolvedClipPath(envelope, operation),
       'resolveClipPath',
@@ -3524,9 +3710,15 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     );
   }
 
-  /** Re-encode a parsed clip-path shape into the 2496-byte CLIP record. */
+  /** Re-encode a parsed clip-path shape into the dynamic CLIP record. */
   function encodeClipShapeRecord(shape, operation) {
-    const words = new Uint32Array(VALUE_CORE_EXT_STRIDE.clipPath / 4);
+    let pointCount = 0;
+    if (shape.type === 'polygon') {
+      if (!Array.isArray(shape.points) || shape.points.length < 3
+        || shape.points.length > VALUE_CORE_EXT_MAX_CLIP_POINTS) return null;
+      pointCount = shape.points.length;
+    }
+    const words = new Uint32Array(VALUE_CORE_EXT_CLIP_POINT_BASE + pointCount * 8);
     const textParts = [];
     let textLen = 0;
     const pushText = (s) => {
@@ -3536,9 +3728,20 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       textLen += bytes.length;
       return { off, len: bytes.length };
     };
+    let nonRepresentable = false;
     const setF32 = (wordIdx, value) => {
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        nonRepresentable = true;
+        words[wordIdx] = 0;
+        return;
+      }
       const v = Math.fround(value);
-      words[wordIdx] = new Uint32Array(new Float32Array([Number.isFinite(v) ? v : 0]).buffer)[0];
+      if (!Number.isFinite(v)) {
+        nonRepresentable = true;
+        words[wordIdx] = 0;
+        return;
+      }
+      words[wordIdx] = new Uint32Array(new Float32Array([v]).buffer)[0];
     };
     const writeLen = (wordIdx, rec) => {
       setF32(wordIdx, rec.value);
@@ -3576,12 +3779,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     // Initialize all NO_TEXT calc offsets like the kernel encoder does.
     for (let k = 0; k < 12; k += 1) words[16 + k * 4 + 2] = VALUE_CORE_NO_TEXT;
     for (let s = 0; s < 6; s += 1) words[64 + s * 8 + 4] = VALUE_CORE_NO_TEXT;
-    for (let p = 0; p < 64; p += 1) {
+    for (let p = 0; p < pointCount; p += 1) {
       words[112 + p * 8 + 2] = VALUE_CORE_NO_TEXT;
       words[112 + p * 8 + 6] = VALUE_CORE_NO_TEXT;
     }
     if (shape.type === 'polygon') {
-      if (!Array.isArray(shape.points) || shape.points.length < 3 || shape.points.length > 64) return null;
       words[0] = 1;
       words[2] = shape.fillRule === 'evenodd' ? 1 : 0;
       words[3] = shape.points.length;
@@ -3624,6 +3826,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     } else {
       return null;
     }
+    if (nonRepresentable) return null;
     const header = new Uint8Array(words.buffer);
     return concatBytes([header, ...textParts]);
   }

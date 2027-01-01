@@ -30,7 +30,7 @@ use crate::values::{
     parse_background_size, parse_clip_path, parse_font_style, parse_gradient, parse_length,
     parse_object_position, parse_shadow_list, parse_transition_shorthand, split_top_level,
     split_value_tokens, trim_ws, AnimationIteration, ClipLength, ClipShape, ClipValue, Color,
-    GradientType, LenUnit, LengthCtx,
+    GradientType, LenUnit, LengthCtx, evaluate_calc_ch, resolve_length_ch,
 };
 use crate::values_parse::abi_state;
 use crate::values_parse::{
@@ -110,8 +110,11 @@ pub const POSITION_STRIDE: u32 = (POSITION_WORDS * 4) as u32;
 pub const SIZE_WORDS: usize = 12;
 pub const SIZE_STRIDE: u32 = (SIZE_WORDS * 4) as u32;
 
-/// `clip_path` record stride: one record per shape (`count = 1`), 624 words
-/// (2496 bytes) with the following word offsets:
+/// `clip_path` record: one record per shape (`count = 1`) with a **dynamic**
+/// single-record stride: the 112-word (448-byte) fixed prefix plus
+/// `point_count * 8` words for polygons, i.e. `(112 + point_count * 8) * 4`
+/// bytes (at most [`MAX_CLIP_POINTS`] = 4096 points -> 32880 words / 131520
+/// bytes; non-polygon shapes use the 112-word prefix only). Word offsets:
 ///
 /// - Header words `0..15`: `[0]` shape kind ([`CLIP_SHAPE_POLYGON`] /
 ///   [`CLIP_SHAPE_INSET`] / [`CLIP_SHAPE_CIRCLE`] / [`CLIP_SHAPE_ELLIPSE`]),
@@ -134,17 +137,17 @@ pub const SIZE_STRIDE: u32 = (SIZE_WORDS * 4) as u32;
 ///   keyword, `2` length, `3` keyword+offset. Keyword codes: `0` none, `1`
 ///   left, `2` right, `3` top, `4` bottom, `5` center, `6` closest-side, `7`
 ///   farthest-side, `8` closest-corner, `9` farthest-corner.
-/// - Polygon points at words `112..623`: up to [`MAX_CLIP_POINTS`] points of 8
+/// - Polygon points at words `112..`: up to [`MAX_CLIP_POINTS`] points of 8
 ///   words each — point `i` is `x` `ClipLength` @`112 + i * 8` and `y`
-///   `ClipLength` @`116 + i * 8`. Slots at or past the point count are
-///   zero-filled except their calc offset word (`NO_TEXT`).
+///   `ClipLength` @`116 + i * 8`. The record ends after the last declared
+///   point slot (no unused fixed-capacity slots are emitted).
 ///
 /// `rect()` / `xywh()` are not part of the `values::parse_clip_path` grammar,
 /// so shape kinds `1..=4` are the complete set. A geometry-box prefix
 /// (`padding-box inset(0)`), suffix (`inset(0) padding-box`) or bare keyword
 /// (`padding-box` -> `inset(0)` on that box) is accepted exactly like
 /// `values::parse_clip_path_with_box`; plain shapes report code `0`.
-pub const MAX_CLIP_POINTS: usize = 64;
+pub const MAX_CLIP_POINTS: usize = 4096;
 pub const CLIP_HEADER_WORDS: usize = 16;
 pub const CLIP_INSET_BASE: usize = 16;
 pub const CLIP_VALUE_BASE: usize = 64;
@@ -152,8 +155,21 @@ pub const CLIP_POINT_BASE: usize = 112;
 pub const CLIP_LENGTH_WORDS: usize = 4;
 pub const CLIP_VALUE_WORDS: usize = 8;
 pub const CLIP_POINT_WORDS: usize = 8;
+/// Maximum clip record size (a polygon carrying [`MAX_CLIP_POINTS`] vertices).
 pub const CLIP_WORDS: usize = CLIP_POINT_BASE + MAX_CLIP_POINTS * CLIP_POINT_WORDS;
 pub const CLIP_STRIDE: u32 = (CLIP_WORDS * 4) as u32;
+
+/// Dynamic single-record clip stride: the record only carries its own
+/// `point_count` polygon slots (`112 + n * 8` words); non-polygon shapes use
+/// the fixed 112-word prefix. `air_style_value_result_stride` reports the
+/// exact byte length of the record the parse wrote.
+pub fn clip_record_words(point_count: usize) -> usize {
+    CLIP_POINT_BASE + point_count * CLIP_POINT_WORDS
+}
+
+pub fn clip_record_stride(point_count: usize) -> u32 {
+    (clip_record_words(point_count) * 4) as u32
+}
 
 /// `animation_shorthand` record stride: one record per comma-separated
 /// animation, 16 words (64 bytes). Word layout: `[0]` name byte offset
@@ -893,8 +909,17 @@ fn split_clip_geometry_box(text: &str) -> (String, u32) {
 fn build_clip_path(text: &str) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
     let (shape_text, refbox) = split_clip_geometry_box(text);
     let shape = parse_clip_path(&shape_text).ok_or(VALUE_ERR_INVALID)?;
+    let point_count = match &shape {
+        ClipShape::Polygon { points, .. } => {
+            if points.len() > MAX_CLIP_POINTS {
+                return Err(VALUE_ERR_LIMIT);
+            }
+            points.len()
+        }
+        _ => 0,
+    };
     let mut text_buf = TextBuf::new();
-    let mut record = vec![0u32; CLIP_WORDS];
+    let mut record = vec![0u32; clip_record_words(point_count)];
     record[1] = refbox;
     for k in 0..12 {
         record[CLIP_INSET_BASE + k * CLIP_LENGTH_WORDS + 2] = NO_TEXT;
@@ -902,15 +927,12 @@ fn build_clip_path(text: &str) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
     for slot in 0..6 {
         record[CLIP_VALUE_BASE + slot * CLIP_VALUE_WORDS + 4] = NO_TEXT;
     }
-    for point in 0..MAX_CLIP_POINTS {
+    for point in 0..point_count {
         record[CLIP_POINT_BASE + point * CLIP_POINT_WORDS + 2] = NO_TEXT;
         record[CLIP_POINT_BASE + point * CLIP_POINT_WORDS + 6] = NO_TEXT;
     }
     match shape {
         ClipShape::Polygon { fill_rule, points } => {
-            if points.len() > MAX_CLIP_POINTS {
-                return Err(VALUE_ERR_LIMIT);
-            }
             record[0] = CLIP_SHAPE_POLYGON;
             record[2] = if fill_rule == "evenodd" { 1 } else { 0 };
             record[3] = points.len() as u32;
@@ -969,12 +991,13 @@ fn build_clip_path(text: &str) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
             write_clip_value(&mut record, CLIP_VALUE_BASE + 32, &position_y, &mut text_buf)?;
         }
     }
-    Ok((record, 1, CLIP_STRIDE, text_buf.bytes))
+    Ok((record, 1, clip_record_stride(point_count), text_buf.bytes))
 }
 
 /// Parse `text` with [`crate::values::parse_clip_path`] (plus the M514
-/// geometry-box prefix/suffix/bare-keyword rule) into one [`CLIP_STRIDE`]
-/// (2496-byte) record. More than [`MAX_CLIP_POINTS`] polygon vertices fails
+/// geometry-box prefix/suffix/bare-keyword rule) into one dynamic-stride
+/// record (`(112 + point_count * 8) * 4` bytes for polygons, 448 bytes for
+/// non-polygon shapes). More than [`MAX_CLIP_POINTS`] polygon vertices fails
 /// closed with [`VALUE_ERR_LIMIT`].
 pub fn parse_clip_path_record(text: &str) -> u32 {
     if trim_ws(text).is_empty() {
@@ -1284,18 +1307,23 @@ fn length_unit_from_code(code: u32) -> Option<LenUnit> {
 
 /// `evaluate_calc` record: `R16_F64` (`flags` bit0 = `is_length`).
 pub fn evaluate_calc_record(text: &str, ctx: &LengthCtx) -> u32 {
+    evaluate_calc_record_ch(text, ctx, None)
+}
+
+pub fn evaluate_calc_record_ch(text: &str, ctx: &LengthCtx, ch: Option<f64>) -> u32 {
     if trim_ws(text).is_empty() {
         abi_state::set_err(VALUE_ERR_EMPTY);
         return VALUE_ERR_EMPTY;
     }
-    finish(build_evaluate_calc(text, ctx))
+    finish(build_evaluate_calc(text, ctx, ch))
 }
 
 fn build_evaluate_calc(
     text: &str,
     ctx: &LengthCtx,
+    ch: Option<f64>,
 ) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
-    let result = evaluate_calc(text, ctx).ok_or(VALUE_ERR_INVALID)?;
+    let result = evaluate_calc_ch(text, ctx, ch).ok_or(VALUE_ERR_INVALID)?;
     let mut record = vec![if result.is_length { 1u32 } else { 0u32 }, 0];
     push_f64(&mut record, result.value)?;
     Ok((record, 1, F64_STRIDE, Vec::new()))
@@ -1307,6 +1335,16 @@ pub fn resolve_length_record(
     unit_code: u32,
     value: f64,
     ctx: &LengthCtx,
+) -> u32 {
+    resolve_length_record_ch(text, unit_code, value, ctx, None)
+}
+
+pub fn resolve_length_record_ch(
+    text: &str,
+    unit_code: u32,
+    value: f64,
+    ctx: &LengthCtx,
+    ch: Option<f64>,
 ) -> u32 {
     if !value.is_finite() {
         abi_state::set_err(VALUE_ERR_LIMIT);
@@ -1323,7 +1361,7 @@ pub fn resolve_length_record(
         abi_state::set_err(VALUE_ERR_EMPTY);
         return VALUE_ERR_EMPTY;
     }
-    finish(build_resolve_length(text, unit, value, ctx))
+    finish(build_resolve_length(text, unit, value, ctx, ch))
 }
 
 fn build_resolve_length(
@@ -1331,6 +1369,7 @@ fn build_resolve_length(
     unit: LenUnit,
     value: f64,
     ctx: &LengthCtx,
+    ch: Option<f64>,
 ) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
     let expression = if unit == LenUnit::Calc {
         trim_ws(text).to_string()
@@ -1342,7 +1381,7 @@ fn build_resolve_length(
         unit,
         expression,
     };
-    let px = resolve_length(&len, ctx).ok_or(VALUE_ERR_INVALID)?;
+    let px = resolve_length_ch(&len, ctx, ch).ok_or(VALUE_ERR_INVALID)?;
     let mut record = vec![1u32, 0];
     push_f64(&mut record, px)?;
     Ok((record, 1, F64_STRIDE, Vec::new()))
@@ -1721,6 +1760,19 @@ fn decode_clip_shape(blob: &[u8], text: &[u8]) -> Option<ClipShape> {
             return None;
         }
     }
+    let expected_words = match shape_kind {
+        CLIP_SHAPE_POLYGON => {
+            if point_count < 3 || point_count > MAX_CLIP_POINTS {
+                return None;
+            }
+            clip_record_words(point_count)
+        }
+        CLIP_SHAPE_INSET | CLIP_SHAPE_CIRCLE | CLIP_SHAPE_ELLIPSE => CLIP_POINT_BASE,
+        _ => return None,
+    };
+    if blob.len() != expected_words * 4 {
+        return None;
+    }
     match shape_kind {
         CLIP_SHAPE_POLYGON => {
             if fill_rule_code > 1 || has_round != 0 || has_round_vertical != 0 {
@@ -1830,10 +1882,29 @@ fn build_resolve_clip_path(
     blob: &[u8],
     box_: &ResolveBox,
 ) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
-    if blob.len() < CLIP_STRIDE as usize {
+    if blob.len() < CLIP_POINT_BASE * 4 {
         return Err(VALUE_ERR_INVALID);
     }
-    let (record, text) = blob.split_at(CLIP_STRIDE as usize);
+    let shape_kind = read_u32_le(blob, 0).ok_or(VALUE_ERR_INVALID)?;
+    let point_count = read_u32_le(blob, 12).ok_or(VALUE_ERR_INVALID)? as usize;
+    let record_words = match shape_kind {
+        CLIP_SHAPE_POLYGON => {
+            if point_count < 3 {
+                return Err(VALUE_ERR_INVALID);
+            }
+            if point_count > MAX_CLIP_POINTS {
+                return Err(VALUE_ERR_LIMIT);
+            }
+            clip_record_words(point_count)
+        }
+        CLIP_SHAPE_INSET | CLIP_SHAPE_CIRCLE | CLIP_SHAPE_ELLIPSE => CLIP_POINT_BASE,
+        _ => return Err(VALUE_ERR_INVALID),
+    };
+    let record_bytes = record_words * 4;
+    if blob.len() < record_bytes {
+        return Err(VALUE_ERR_INVALID);
+    }
+    let (record, text) = blob.split_at(record_bytes);
     let shape = decode_clip_shape(record, text).ok_or(VALUE_ERR_INVALID)?;
     let resolved = resolve_clip_path(&shape, box_).ok_or(VALUE_ERR_INVALID)?;
     let mut records: Vec<u32> = Vec::new();

@@ -161,9 +161,11 @@ test('M142 evaluateCalc: px/number results, percent base, env() and invalid inpu
     () => adapter.evaluateCalc('calc(10px +)', { strict: true }),
     (err) => err instanceof ValueCoreAdapterError && err.code === VALUE_CORE_ADAPTER_ERROR.INVALID_VALUE,
   );
-  // measured-ch / unsupported context keys fail closed.
+  // Measured-ch context keys resolve through the kernel LengthCtx; an
+  // unusable measured-ch value still fails closed typed.
+  assert.deepEqual(adapter.evaluateCalc('1ch', { chAdvancePx: 10 }), { value: 10, unit: 'px' });
   assert.throws(
-    () => adapter.evaluateCalc('1ch', { chAdvancePx: 10 }),
+    () => adapter.evaluateCalc('1ch', { chAdvance: () => { throw new Error('no metrics'); } }),
     (err) => err instanceof ValueCoreAdapterError && err.code === VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
   );
   assert.throws(() => adapter.evaluateCalc(42), (err) => err.code === VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID);
