@@ -161,8 +161,9 @@ Live `src/` modules the parity oracle calls:
   packing slots (`renderPlanItemToInstanceFields`).
 
 The kernel parity tests (`test/air-render-plan-kernel/fuzz.test.mjs` and the
-`abi*.test.mjs` suites, all driven through `test/air-render-plan-kernel/helpers.mjs`)
-assert:
+`abi*.test.mjs` suites; item/instance parity runs through
+`test/air-render-plan-kernel/helpers.mjs`, while `abi-v13-group-bounds.test.mjs`
+tests group bounds directly) assert:
 item rows deep-equal to a projection of JS `plan.items` (all numbers f32-rounded
 as the item row stores f32), the item matrix / origin table deep-equal to
 `[...aMatLoc1, ...aMatLoc2]` of `renderPlanItemToInstanceFields(item)` (f32),
@@ -1557,7 +1558,7 @@ mission's scope.
 
 M258 extends the tree input with node kind 2 (`::before` / `::after`) and the
 output with pseudo / placeholder item markers, mirroring JS `visitPseudo` and
-`emitPseudoContent` (`src/air-runtime/render-plan-pseudo.mjs`). No export is added:
+`emitPseudoContent` (`test/air-render-plan-kernel/helpers.mjs`). No export is added:
 the feature-off artifact stays 43 functions / 46 exports, `abi-v2` 52/55 and
 `abi-v3` 55/58.
 
