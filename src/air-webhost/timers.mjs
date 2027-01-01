@@ -180,34 +180,47 @@ export function createPlatformTimerQueue(options = {}) {
     }
   }
 
+  const dueScratch = [];
+  let dueDepth = 0;
+
   function runDue(time, frameTimestamp) {
-    const due = [];
-    for (const rec of records.values()) {
-      if (rec.kind === 'frame' && platformFrameHandles.has(rec.id)) continue;
-      if (rec.due <= time) due.push(rec);
-    }
-    due.sort((a, b) => (a.due - b.due) || (a.seq - b.seq));
-    for (const rec of due) {
-      if (!records.has(rec.id)) continue;
-      if (rec.kind === 'interval') {
-        // Re-arm before invoking: the interval stays in the active map while
-        // its callback runs, so clearTimeout/clearInterval(ownId) inside the
-        // callback can remove it and it never fires again.
-        const previousDue = rec.due;
-        rec.due = time + rec.delay;
-        if (previousDue === earliestDue) recomputeEarliestDue();
-        else if (rec.due < earliestDue) earliestDue = rec.due;
-        invokeRecord(rec, time, frameTimestamp);
-      } else {
-        // One-shot timers leave the active set before the callback runs, so
-        // clearTimeout(ownId) inside the callback is a safe no-op and
-        // re-scheduling from inside the callback works.
-        const removedDue = rec.due;
-        records.delete(rec.id);
-        if (rec.counted) pumpPendingCount -= 1;
-        if (removedDue === earliestDue) recomputeEarliestDue();
-        invokeRecord(rec, time, frameTimestamp);
+    // Reuse one scratch array across ticks (reentrant frames get a private
+    // one) so the hot tick path does not allocate and sort a fresh array.
+    dueDepth += 1;
+    const due = dueDepth === 1 ? dueScratch : [];
+    due.length = 0;
+    try {
+      for (const rec of records.values()) {
+        if (rec.kind === 'frame' && platformFrameHandles.has(rec.id)) continue;
+        if (rec.due <= time) due.push(rec);
       }
+      if (due.length > 1) due.sort((a, b) => (a.due - b.due) || (a.seq - b.seq));
+      for (let i = 0; i < due.length; i += 1) {
+        const rec = due[i];
+        if (!records.has(rec.id)) continue;
+        if (rec.kind === 'interval') {
+          // Re-arm before invoking: the interval stays in the active map while
+          // its callback runs, so clearTimeout/clearInterval(ownId) inside the
+          // callback can remove it and it never fires again.
+          const previousDue = rec.due;
+          rec.due = time + rec.delay;
+          if (previousDue === earliestDue) recomputeEarliestDue();
+          else if (rec.due < earliestDue) earliestDue = rec.due;
+          invokeRecord(rec, time, frameTimestamp);
+        } else {
+          // One-shot timers leave the active set before the callback runs, so
+          // clearTimeout(ownId) inside the callback is a safe no-op and
+          // re-scheduling from inside the callback works.
+          const removedDue = rec.due;
+          records.delete(rec.id);
+          if (rec.counted) pumpPendingCount -= 1;
+          if (removedDue === earliestDue) recomputeEarliestDue();
+          invokeRecord(rec, time, frameTimestamp);
+        }
+      }
+    } finally {
+      due.length = 0;
+      dueDepth -= 1;
     }
   }
 
