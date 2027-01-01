@@ -389,7 +389,7 @@
 | PARSE-1c inline CSSOM parse + shorthand ABI | M501 `5092a8eb` | `inline.rs`/`inline_grammar.rs`（149 named colors 表）+ `dist-inline-parse` |
 | PARSE-1a query selector kernel parse | M497 `6618a7a8` | `src/air-vnode/*` 走内核解析 |
 | S6-5d runtime v1 slot reader 移除 | M498 `5a98e7b9` | `runtime.mjs` v2-only |
-| 测试 import 改指 render-plan oracle | M505 `017fea4b` | **117 文件（114 个 `.test.mjs` + 3 helper）** → `test/air-runtime/oracle/render-plan-oracle.mjs`（5,453 行 / 270,295 B）；当前 117 个 `.test.mjs` 引用 |
+| 测试 import 改指 render-plan oracle | M505 `017fea4b` | **117 文件（114 个 `.test.mjs` + 3 helper）** → `test/air-runtime/oracle/render-plan-oracle.mjs`（5,453 行 / 270,295 B）；该 oracle 已随 **M596 `fd31f2ca`** 物理删除（同提交删 100 个 v1-only 测试文件、改写 52 个） |
 | S5-7a Web boot 仅 ABI 5 | M503 `7bdf5295` | `src/air-web-boot/boot.mjs` |
 | assembly 退役 `styleKernelMode 'js'` | M508 `4e8bbc23` | `assembly.mjs:410` 仅 `'kernel'`，`'js'` 抛 `INVALID_OPTIONS`；`STYLE_KERNEL_MODE_JS` 仅历史导出 |
 | 清 dead v1 `readStyle` re-export | M509 `9f3efc65` | `resolver.mjs`/`air-svg` 0 处 `readStyle*` 导出 |
@@ -404,11 +404,11 @@
 | style v2 word 85 `vertical-align` | M504 `280ec298` | `style-record-v2-emit.mjs` |
 | style kernel `clip-path <geometry-box>` | M514 `1c81ce87` | `clip_geometry_box.rs` + `dist-clip-geometry-box` 711,386 B / 21 |
 | TEXT-1 font-engine 默认消费 text-layout 内核 | M512 `bbdd7c6b` | `font-engine.mjs:1975`；`textLayoutKernel: null/false` 可关 |
-| v1 style-contract oracle + 测试改指 | **M517 `8a89f2ef`** | 新 `test/air-contracts/oracle/v1-style-contract-oracle.mjs`（627 行 / 21,838 B）；154 文件（152 `.test.mjs` + 2 helper）改指；当前 152 个 `.test.mjs` 引用 |
+| v1 style-contract oracle + 测试改指 | **M517 `8a89f2ef`** | 新 `test/air-contracts/oracle/v1-style-contract-oracle.mjs`（627 行 / 21,838 B）；154 文件（152 `.test.mjs` + 2 helper）改指；该 oracle 已随 **M596 `fd31f2ca`** 物理删除（同提交删 100 个 v1-only 测试文件、改写 52 个） |
 | assembly inline/value provider 生命周期绑定 | **M520 `c819601a`** | `assembly.mjs:2549` `bindCoreAdapterProviders`（`:4217` 构造成功后安装、dispose 回滚）；新 `inline-value-core-provider-wiring.test.mjs` 380 行 |
 
 - **资产计数（`c819601a` 实测）【代码实证】**：`src/` **25 目录 / 197 个 `.mjs`**（`452ea28e` 195；+2 新文件、0 删除；0 个 `node:` 导入）、`tools/` **34 目录 / 232 文件**（9 文件修改）、`test/` **69 子目录 + `smoke.test.mjs`**（**1,432 个 `.test.mjs` / 1,487 个 `.mjs`**；+29 = 28 个 `.test.mjs` + 1 oracle，0 删除；顶层 `^test(` 16,377）、`reports/` 23 / 278、`docs/` 17 篇、`crates/` 11 个 crate。
-- **oracle 策略（【代码实证】）**：v1 StyleRecord 契约删除后，历史测试仍读 80-word 槽位的场景迁到**独立 oracle 文件**（`test/air-contracts/oracle/v1-style-contract-oracle.mjs`，M517）与 render-plan JS planner oracle（`test/air-runtime/oracle/render-plan-oracle.mjs`，M482/M505）；`src/` 不再保留 v1 兼容层，oracle 只服务测试。
+- **oracle 策略（【代码实证】）**：v1 StyleRecord 契约删除后，历史测试仍读 80-word 槽位的场景曾迁到**独立 oracle 文件**（`test/air-contracts/oracle/v1-style-contract-oracle.mjs`，M517）与 render-plan JS planner oracle（`test/air-runtime/oracle/render-plan-oracle.mjs`，M482/M505）；`src/` 不再保留 v1 兼容层，oracle 只服务测试。**两 oracle 文件及 `oracle/` 目录已于 M596 `fd31f2ca` 物理删除**（同提交删 100 个 v1-only 测试文件、改写 52 个）；剩余清理为 `test/air-layout/helpers.mjs` 内联 80-word shim、`source-scan.test.mjs` 孤儿白名单行、`test/air-render-plan-kernel/helpers.mjs` 内 `buildReferencePlan` 参考模型（约 3158–6623 行）移除。
 - **在途（未合入 `c819601a`）**：**M519**（`completed`，尖 `64f08f40`）、**M521**（`completed`，尖 `bd72fc61`）、**M522**（`completed`，尖 `df743408`，改指 15 个 `resolver.mjs` `readStyle*` 测试到 v1 oracle）均不在祖先内；**M518**（core ABI5 原子链接 render `abi-v13` + style values/inline）、**M523**（补齐 Rust 149 named colors）、**M524**（`abi-v13` group bounds 接线）、M526（survey）`active`、M527/M528 `planned`，分支尖无自有提交。
 - **红债 / 开放缺口（本任务实测与静态扫描，【代码实证】）**：① 15 个测试文件仍从 `src/air-style/resolver.mjs` 导入已删 `readStyle*`（探针实测 `SyntaxError`，M522 在途）；② 2 个测试仍 `readFileSync` 已删 `src/air-runtime/render-plan.mjs`；③ 41 个 `.test.mjs` 含 `renderPlanMode: 'js'`、6 个含 `styleKernelMode: 'js'`、45 个引用 `dist-v4`、4 个含 `abiVersion: 4` mock；④ `getComputedStyle` 缺 5 个 v2 未携带属性（`cursor`/`direction`/`writing-mode`/`word-spacing`/`outline-offset`；`computed-style.mjs:1933/2122` 硬编码回初始值）；⑤ Rust `values.rs` `named_color()` 仅 47/149（缺 102 名，M523 在途）；⑥ `dist-v5` 未链 `inline-parse`/`values-parse`；`selector-query` 已链且 `createQueryCoreAdapter` 实测绑定成功（`boot.mjs:6739` 注入 `doc.setQueryCoreProvider`）。
 - **诚实红线（不变，【未证实待验】）**：**M1 正式 `windowValid=true` 硬门、M2 十五门、M3、L3 模拟器/L4 真机均仍未通过/未验**；本任务为纯文档同步，未跑 cargo/全量 `node --test`/浏览器；wasm 字节/sha 仅 provenance；「已合入」为 `git log`/祖先关系事实，不冒称运行时全绿或正式门通过；ADR-032 延后稳定化阶段统一恢复。
