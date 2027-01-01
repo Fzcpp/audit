@@ -192,14 +192,25 @@ const DEFAULT_STENCIL_OP = Object.freeze({
   dppass: GL_FALLBACK.KEEP,
 });
 
+const REQUIRED_GL_METHODS = Object.freeze(['enable', 'disable', 'colorMask', 'stencilMask', 'stencilFunc', 'stencilOp']);
+
 function enumOf(gl, key) {
   const value = gl ? gl[key] : undefined;
   return value === undefined || value === null ? GL_FALLBACK[key] : value;
 }
 
-function callIf(gl, method, ...args) {
-  if (gl && typeof gl[method] === 'function') return gl[method](...args);
-  return undefined;
+function callIf(gl, method, arg0, arg1, arg2, arg3) {
+  if (!gl) return undefined;
+  const fn = gl[method];
+  if (typeof fn !== 'function') return undefined;
+  switch (arguments.length) {
+    case 2: return fn.call(gl);
+    case 3: return fn.call(gl, arg0);
+    case 4: return fn.call(gl, arg0, arg1);
+    case 5: return fn.call(gl, arg0, arg1, arg2);
+    case 6: return fn.call(gl, arg0, arg1, arg2, arg3);
+    default: return fn.apply(gl, Array.prototype.slice.call(arguments, 2));
+  }
 }
 
 function safeGetParameter(gl, pname) {
@@ -278,7 +289,10 @@ function readBoxParam(gl, key) {
   const value = safeGetParameter(gl, pname);
   if (!isArrayLike4(value)) return null;
   const out = [Number(value[0]), Number(value[1]), Number(value[2]), Number(value[3])];
-  return out.every((n) => Number.isFinite(n)) ? out : null;
+  for (let i = 0; i < 4; i += 1) {
+    if (!Number.isFinite(out[i])) return null;
+  }
+  return out;
 }
 
 function readEnabled(gl, key) {
@@ -567,18 +581,25 @@ function readTriangleList(triangles, label, codeKey) {
 
 function cleanPolygonPoints(rawPoints) {
   const eps = 1e-12;
-  const cleaned = [];
-  for (const p of rawPoints) {
-    const last = cleaned[cleaned.length - 1];
-    if (last && Math.abs(last[0] - p[0]) <= eps && Math.abs(last[1] - p[1]) <= eps) continue;
-    cleaned.push([p[0], p[1]]);
+  const n = rawPoints.length;
+  const cleaned = new Array(n);
+  let count = 0;
+  for (let i = 0; i < n; i += 1) {
+    const p = rawPoints[i];
+    if (count > 0) {
+      const last = cleaned[count - 1];
+      if (Math.abs(last[0] - p[0]) <= eps && Math.abs(last[1] - p[1]) <= eps) continue;
+    }
+    cleaned[count] = [p[0], p[1]];
+    count += 1;
   }
-  while (cleaned.length > 1) {
+  while (count > 1) {
     const first = cleaned[0];
-    const last = cleaned[cleaned.length - 1];
-    if (Math.abs(first[0] - last[0]) <= eps && Math.abs(first[1] - last[1]) <= eps) cleaned.pop();
+    const last = cleaned[count - 1];
+    if (Math.abs(first[0] - last[0]) <= eps && Math.abs(first[1] - last[1]) <= eps) count -= 1;
     else break;
   }
+  cleaned.length = count;
   return cleaned;
 }
 
@@ -621,8 +642,8 @@ function cross3(a, b, c) {
   return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
 }
 
-function orient2(origin, a, b) {
-  return (a[0] - origin[0]) * (b[1] - origin[1]) - (a[1] - origin[1]) * (b[0] - origin[0]);
+function orient2(ox, oy, a, b) {
+  return (a[0] - ox) * (b[1] - oy) - (a[1] - oy) * (b[0] - ox);
 }
 
 function boundsOfPoints(points) {
@@ -630,7 +651,8 @@ function boundsOfPoints(points) {
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
-  for (const p of points) {
+  for (let i = 0; i < points.length; i += 1) {
+    const p = points[i];
     if (p[0] < minX) minX = p[0];
     if (p[0] > maxX) maxX = p[0];
     if (p[1] < minY) minY = p[1];
@@ -644,8 +666,10 @@ function boundsOfTriangles(triangles) {
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
-  for (const tri of triangles) {
-    for (const p of tri) {
+  for (let i = 0; i < triangles.length; i += 1) {
+    const tri = triangles[i];
+    for (let j = 0; j < tri.length; j += 1) {
+      const p = tri[j];
       if (p[0] < minX) minX = p[0];
       if (p[0] > maxX) maxX = p[0];
       if (p[1] < minY) minY = p[1];
@@ -732,7 +756,8 @@ function segmentsIntersectClosed(a, b, c, d, eps) {
 function polygonSelfIntersects(points) {
   const n = points.length;
   let scale = 1;
-  for (const p of points) {
+  for (let i = 0; i < n; i += 1) {
+    const p = points[i];
     scale = Math.max(scale, Math.abs(p[0]), Math.abs(p[1]));
   }
   const eps = 1e-12 * scale;
@@ -765,14 +790,16 @@ function earClipTriangulate(ccwPoints) {
     ]];
   }
   let scale = 1;
-  for (const p of ccwPoints) {
+  for (let i = 0; i < n; i += 1) {
+    const p = ccwPoints[i];
     scale = Math.max(scale, Math.abs(p[0]), Math.abs(p[1]));
   }
   const polyArea = Math.abs(signedAreaOf(ccwPoints));
   const eps = Math.max(1e-15, scale * scale * 1e-13, polyArea * 1e-13);
   const idx = new Array(n);
   for (let i = 0; i < n; i += 1) idx[i] = i;
-  const triangles = [];
+  const triangles = new Array(n > 2 ? n - 2 : 0);
+  let triangleCount = 0;
   let guard = 0;
   while (idx.length > 3) {
     const m = idx.length;
@@ -796,7 +823,8 @@ function earClipTriangulate(ccwPoints) {
         }
       }
       if (blocked) continue;
-      triangles.push([[a[0], a[1]], [b[0], b[1]], [c[0], c[1]]]);
+      triangles[triangleCount] = [[a[0], a[1]], [b[0], b[1]], [c[0], c[1]]];
+      triangleCount += 1;
       idx.splice(i, 1);
       clipped = true;
       break;
@@ -828,11 +856,13 @@ function earClipTriangulate(ccwPoints) {
     const b = ccwPoints[idx[1]];
     const c = ccwPoints[idx[2]];
     if (Math.abs(cross3(a, b, c)) > eps) {
-      triangles.push([[a[0], a[1]], [b[0], b[1]], [c[0], c[1]]]);
+      triangles[triangleCount] = [[a[0], a[1]], [b[0], b[1]], [c[0], c[1]]];
+      triangleCount += 1;
     }
   }
+  triangles.length = triangleCount;
   let sum = 0;
-  for (const tri of triangles) sum += Math.abs(signedAreaOf(tri));
+  for (let i = 0; i < triangles.length; i += 1) sum += Math.abs(signedAreaOf(triangles[i]));
   if (Math.abs(sum - polyArea) > Math.max(1e-9, polyArea * 1e-6)) {
     throw clipRangeError('TRIANGULATION_FAILED', `ear clipping area mismatch (triangles=${sum}, polygon=${polyArea})`);
   }
@@ -858,10 +888,22 @@ export function triangulateSimplePolygon(points) {
   if (!(Math.abs(area) > 0)) {
     throw clipRangeError('DEGENERATE_POLYGON', 'triangulateSimplePolygon polygon area is zero');
   }
-  const ccw = area > 0 ? cleaned : cleaned.slice().reverse();
+  let ccw;
+  if (area > 0) {
+    ccw = cleaned;
+  } else {
+    const n = cleaned.length;
+    ccw = new Array(n);
+    for (let i = 0; i < n; i += 1) ccw[i] = cleaned[n - 1 - i];
+  }
   const triangles = earClipTriangulate(ccw);
   if (area < 0) {
-    return triangles.map((t) => [[t[0][0], t[0][1]], [t[2][0], t[2][1]], [t[1][0], t[1][1]]]);
+    const out = new Array(triangles.length);
+    for (let i = 0; i < triangles.length; i += 1) {
+      const t = triangles[i];
+      out[i] = [[t[0][0], t[0][1]], [t[2][0], t[2][1]], [t[1][0], t[1][1]]];
+    }
+    return out;
   }
   return triangles;
 }
@@ -873,32 +915,41 @@ function arcSegments(rx, ry) {
   return Math.max(8, Math.min(64, Math.ceil(maxRadius)));
 }
 
-function dedupeConsecutive(points) {
+function dedupeConsecutive(points, length = points.length) {
   const eps = 1e-12;
-  const out = [];
-  for (const p of points) {
-    const last = out[out.length - 1];
-    if (last && Math.abs(last[0] - p[0]) <= eps && Math.abs(last[1] - p[1]) <= eps) continue;
-    out.push(p);
+  const out = new Array(length);
+  let count = 0;
+  for (let i = 0; i < length; i += 1) {
+    const p = points[i];
+    if (count > 0) {
+      const last = out[count - 1];
+      if (Math.abs(last[0] - p[0]) <= eps && Math.abs(last[1] - p[1]) <= eps) continue;
+    }
+    out[count] = p;
+    count += 1;
   }
-  while (out.length > 1) {
+  while (count > 1) {
     const first = out[0];
-    const last = out[out.length - 1];
-    if (Math.abs(first[0] - last[0]) <= eps && Math.abs(first[1] - last[1]) <= eps) out.pop();
+    const last = out[count - 1];
+    if (Math.abs(first[0] - last[0]) <= eps && Math.abs(first[1] - last[1]) <= eps) count -= 1;
     else break;
   }
+  out.length = count;
   return out;
 }
 
-function fanFromCenter(boundary, center) {
-  const triangles = [];
+function fanFromCenter(boundary, cx, cy) {
   const n = boundary.length;
+  const triangles = new Array(n);
+  let count = 0;
   for (let i = 0; i < n; i += 1) {
     const a = boundary[i];
     const b = boundary[(i + 1) % n];
-    if (orient2(center, a, b) === 0) continue;
-    triangles.push([[center[0], center[1]], [a[0], a[1]], [b[0], b[1]]]);
+    if (orient2(cx, cy, a, b) === 0) continue;
+    triangles[count] = [[cx, cy], [a[0], a[1]], [b[0], b[1]]];
+    count += 1;
   }
+  triangles.length = count;
   return triangles;
 }
 
@@ -923,34 +974,83 @@ function normalizeRadii4(radiiInput, w, h) {
   // CSS border-radius overlap correction: scale all radii uniformly so adjacent corner
   // radii never overlap along any side.
   let factor = 1;
-  const horizontalSums = [radii[0][0] + radii[1][0], radii[3][0] + radii[2][0]];
-  const verticalSums = [radii[0][1] + radii[3][1], radii[1][1] + radii[2][1]];
-  for (const sum of horizontalSums) if (sum > w) factor = Math.min(factor, w / sum);
-  for (const sum of verticalSums) if (sum > h) factor = Math.min(factor, h / sum);
-  return radii.map(([rx, ry]) => [rx * factor, ry * factor]);
+  const h0 = radii[0][0] + radii[1][0];
+  if (h0 > w) factor = Math.min(factor, w / h0);
+  const h1 = radii[3][0] + radii[2][0];
+  if (h1 > w) factor = Math.min(factor, w / h1);
+  const v0 = radii[0][1] + radii[3][1];
+  if (v0 > h) factor = Math.min(factor, h / v0);
+  const v1 = radii[1][1] + radii[2][1];
+  if (v1 > h) factor = Math.min(factor, h / v1);
+  for (let i = 0; i < 4; i += 1) {
+    const rx = radii[i][0];
+    const ry = radii[i][1];
+    radii[i] = [rx * factor, ry * factor];
+  }
+  return radii;
 }
 
 function buildRoundedRectBoundary(x, y, w, h, radii) {
   // CCW (y-up) boundary: BL arc -> BR arc -> TR arc -> TL arc.
-  const corners = [
-    { cx: x + radii[3][0], cy: y + radii[3][1], rx: radii[3][0], ry: radii[3][1], start: Math.PI, end: Math.PI * 1.5, sharp: [x, y] },
-    { cx: x + w - radii[2][0], cy: y + radii[2][1], rx: radii[2][0], ry: radii[2][1], start: Math.PI * 1.5, end: Math.PI * 2, sharp: [x + w, y] },
-    { cx: x + w - radii[1][0], cy: y + h - radii[1][1], rx: radii[1][0], ry: radii[1][1], start: 0, end: Math.PI * 0.5, sharp: [x + w, y + h] },
-    { cx: x + radii[0][0], cy: y + h - radii[0][1], rx: radii[0][0], ry: radii[0][1], start: Math.PI * 0.5, end: Math.PI, sharp: [x, y + h] },
-  ];
-  const points = [];
-  for (const corner of corners) {
-    if (!(corner.rx > 0 && corner.ry > 0)) {
-      points.push([corner.sharp[0], corner.sharp[1]]);
+  const points = new Array(260);
+  let count = 0;
+  for (let c = 0; c < 4; c += 1) {
+    const r = radii[3 - c];
+    const rx = r[0];
+    const ry = r[1];
+    if (!(rx > 0 && ry > 0)) {
+      let sx;
+      let sy;
+      if (c === 0) {
+        sx = x;
+        sy = y;
+      } else if (c === 1) {
+        sx = x + w;
+        sy = y;
+      } else if (c === 2) {
+        sx = x + w;
+        sy = y + h;
+      } else {
+        sx = x;
+        sy = y + h;
+      }
+      points[count] = [sx, sy];
+      count += 1;
       continue;
     }
-    const segments = arcSegments(corner.rx, corner.ry);
+    let cx;
+    let cy;
+    let start;
+    let end;
+    if (c === 0) {
+      cx = x + rx;
+      cy = y + ry;
+      start = Math.PI;
+      end = Math.PI * 1.5;
+    } else if (c === 1) {
+      cx = x + w - rx;
+      cy = y + ry;
+      start = Math.PI * 1.5;
+      end = Math.PI * 2;
+    } else if (c === 2) {
+      cx = x + w - rx;
+      cy = y + h - ry;
+      start = 0;
+      end = Math.PI * 0.5;
+    } else {
+      cx = x + rx;
+      cy = y + h - ry;
+      start = Math.PI * 0.5;
+      end = Math.PI;
+    }
+    const segments = arcSegments(rx, ry);
     for (let i = 0; i <= segments; i += 1) {
-      const t = corner.start + ((corner.end - corner.start) * i) / segments;
-      points.push([corner.cx + corner.rx * Math.cos(t), corner.cy + corner.ry * Math.sin(t)]);
+      const t = start + ((end - start) * i) / segments;
+      points[count] = [cx + rx * Math.cos(t), cy + ry * Math.sin(t)];
+      count += 1;
     }
   }
-  return dedupeConsecutive(points);
+  return dedupeConsecutive(points, count);
 }
 
 function buildEvenOddFan(points, bbox) {
@@ -970,20 +1070,23 @@ function buildEvenOddFan(points, bbox) {
   if (!(ox < minX) || !(oy < minY)) {
     throw clipRangeError('INVALID_POLYGON', 'polygon coordinates are too large to derive an exterior fan origin');
   }
-  const triangles = [];
   const n = points.length;
+  const triangles = new Array(n);
+  let count = 0;
   for (let i = 0; i < n; i += 1) {
     const a = points[i];
     const b = points[(i + 1) % n];
-    if (orient2([ox, oy], a, b) === 0) continue;
-    triangles.push([[ox, oy], [a[0], a[1]], [b[0], b[1]]]);
+    if (orient2(ox, oy, a, b) === 0) continue;
+    triangles[count] = [[ox, oy], [a[0], a[1]], [b[0], b[1]]];
+    count += 1;
   }
+  triangles.length = count;
   return triangles;
 }
 
 function sumTriangleAreas(triangles) {
   let sum = 0;
-  for (const tri of triangles) sum += Math.abs(signedAreaOf(tri));
+  for (let i = 0; i < triangles.length; i += 1) sum += Math.abs(signedAreaOf(triangles[i]));
   return sum;
 }
 
@@ -1034,13 +1137,22 @@ function normalizePolygonShape(shape, triangulateOverride) {
         throw clipRangeError('DEGENERATE_POLYGON', 'polygon shoelace area is zero');
       }
       if (triangulateOverride) {
+        const overridePoints = new Array(cleanedPoints.length);
+        for (let i = 0; i < cleanedPoints.length; i += 1) {
+          const p = cleanedPoints[i];
+          overridePoints[i] = [p[0], p[1]];
+        }
         triangles = readTriangleList(
-          triangulateOverride(cleanedPoints.map((p) => [p[0], p[1]])),
+          triangulateOverride(overridePoints),
           'options.triangulate()',
           'TRIANGULATION_FAILED',
         );
+      } else if (area > 0) {
+        triangles = earClipTriangulate(cleanedPoints);
       } else {
-        const ccw = area > 0 ? cleanedPoints : cleanedPoints.slice().reverse();
+        const n = cleanedPoints.length;
+        const ccw = new Array(n);
+        for (let i = 0; i < n; i += 1) ccw[i] = cleanedPoints[n - 1 - i];
         triangles = earClipTriangulate(ccw);
       }
     }
@@ -1055,11 +1167,17 @@ function normalizePolygonShape(shape, triangulateOverride) {
 function normalizeRectShape(shape, kind) {
   const [x, y, w, h] = readRect(shape.rect, `${kind}.rect`);
   const radii = normalizeRadii4(shape.radii, w, h);
-  const anyRounded = radii.some(([rx, ry]) => rx > 0 && ry > 0);
+  let anyRounded = false;
+  for (let i = 0; i < 4; i += 1) {
+    if (radii[i][0] > 0 && radii[i][1] > 0) {
+      anyRounded = true;
+      break;
+    }
+  }
   const boundary = anyRounded
     ? buildRoundedRectBoundary(x, y, w, h, radii)
     : [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
-  const triangles = fanFromCenter(boundary, [x + w / 2, y + h / 2]);
+  const triangles = fanFromCenter(boundary, x + w / 2, y + h / 2);
   if (triangles.length === 0) {
     throw clipRangeError('DEGENERATE_POLYGON', `${kind} produced no triangles`);
   }
@@ -1083,7 +1201,7 @@ function normalizeEllipseShape(shape, kind) {
     const angle = (i / total) * Math.PI * 2;
     boundary[i] = [cx + rx * Math.cos(angle), cy + ry * Math.sin(angle)];
   }
-  const triangles = fanFromCenter(boundary, [cx, cy]);
+  const triangles = fanFromCenter(boundary, cx, cy);
   if (triangles.length === 0) {
     throw clipRangeError('DEGENERATE_POLYGON', `${kind} produced no triangles`);
   }
@@ -1125,10 +1243,12 @@ function flattenTriangles(triangles) {
   }
   const out = new Float32Array(triangles.length * 6);
   let o = 0;
-  for (const tri of triangles) {
+  for (let i = 0; i < triangles.length; i += 1) {
+    const tri = triangles[i];
     for (let k = 0; k < 3; k += 1) {
-      out[o] = tri[k][0];
-      out[o + 1] = tri[k][1];
+      const p = tri[k];
+      out[o] = p[0];
+      out[o + 1] = p[1];
       o += 2;
     }
   }
@@ -1148,10 +1268,19 @@ function bboxQuadVertices(bounds) {
   const [x, y, w, h] = bounds;
   const x1 = x + w;
   const y1 = y + h;
-  const out = new Float32Array([
-    x, y, x1, y, x1, y1,
-    x, y, x1, y1, x, y1,
-  ]);
+  const out = new Float32Array(12);
+  out[0] = x;
+  out[1] = y;
+  out[2] = x1;
+  out[3] = y;
+  out[4] = x1;
+  out[5] = y1;
+  out[6] = x;
+  out[7] = y;
+  out[8] = x1;
+  out[9] = y1;
+  out[10] = x;
+  out[11] = y1;
   if (bounds && typeof bounds === 'object') {
     try {
       Object.defineProperty(bounds, BBOX_QUAD_CACHE, { value: out, enumerable: false, configurable: true });
@@ -1172,7 +1301,8 @@ export function createStencilClipStack(gl, options = {}) {
   if (!isObjectLike(gl)) {
     throw clipTypeError('INVALID_GL', 'createStencilClipStack requires a GL context object');
   }
-  for (const method of ['enable', 'disable', 'colorMask', 'stencilMask', 'stencilFunc', 'stencilOp']) {
+  for (let mi = 0; mi < REQUIRED_GL_METHODS.length; mi += 1) {
+    const method = REQUIRED_GL_METHODS[mi];
     if (typeof gl[method] !== 'function') {
       throw clipTypeError('INVALID_GL', `gl.${method} must be a function`);
     }
@@ -1227,7 +1357,8 @@ export function createStencilClipStack(gl, options = {}) {
     let mask = 0;
     let overflow = 0;
     let empty = 0;
-    for (const frame of frames) {
+    for (let i = 0; i < frames.length; i += 1) {
+      const frame = frames[i];
       if (frame.mode === 'stencil') mask |= frame.bit;
       else if (frame.mode === 'fbo-overflow') overflow += 1;
       else empty += 1;
@@ -1254,8 +1385,8 @@ export function createStencilClipStack(gl, options = {}) {
 
   function pushNormalized(normalized) {
     let stencilLevel = 0;
-    for (const frame of frames) {
-      if (frame.mode === 'stencil') stencilLevel += 1;
+    for (let i = 0; i < frames.length; i += 1) {
+      if (frames[i].mode === 'stencil') stencilLevel += 1;
     }
     const depth = frames.length + 1;
     if (stencilLevel >= maxDepth) {
@@ -1426,14 +1557,19 @@ export function createStencilClipStack(gl, options = {}) {
 
   function buildDescriptor() {
     const depth = frames.length;
-    const bits = [];
+    const bits = new Array(depth);
+    let bitCount = 0;
     let overflowCount = 0;
     let emptyCount = 0;
-    for (const frame of frames) {
-      if (frame.mode === 'stencil') bits.push(frame.bit);
-      else if (frame.mode === 'fbo-overflow') overflowCount += 1;
+    for (let i = 0; i < depth; i += 1) {
+      const frame = frames[i];
+      if (frame.mode === 'stencil') {
+        bits[bitCount] = frame.bit;
+        bitCount += 1;
+      } else if (frame.mode === 'fbo-overflow') overflowCount += 1;
       else emptyCount += 1;
     }
+    bits.length = bitCount;
     const mask = activeMask;
     const overflow = overflowCount > 0;
     if (emptyCount > 0) {
@@ -1533,15 +1669,18 @@ export function createStencilClipStack(gl, options = {}) {
     }
     // Validate and normalize every shape before touching GL so invalid input never
     // leaves partial stack or GL state behind.
-    const normalizedList = list.map((shape) => normalizeShapeOrThrow(shape));
+    const normalizedList = new Array(list.length);
+    for (let i = 0; i < list.length; i += 1) normalizedList[i] = normalizeShapeOrThrow(list[i]);
     const beforeState = captureGlState(gl);
-    const pushed = [];
+    const pushed = new Array(normalizedList.length);
+    let pushedCount = 0;
     let result;
     let primaryError = null;
     let cleanupError = null;
     try {
-      for (const normalized of normalizedList) {
-        pushed.push(pushNormalized(normalized));
+      for (let i = 0; i < normalizedList.length; i += 1) {
+        pushed[pushedCount] = pushNormalized(normalizedList[i]);
+        pushedCount += 1;
       }
       const descriptor = buildDescriptor();
       try {
@@ -1552,7 +1691,7 @@ export function createStencilClipStack(gl, options = {}) {
     } catch (err) {
       primaryError = err;
     } finally {
-      for (let i = pushed.length - 1; i >= 0; i -= 1) {
+      for (let i = pushedCount - 1; i >= 0; i -= 1) {
         try {
           pop();
         } catch (popErr) {
@@ -1587,8 +1726,8 @@ export function createStencilClipStack(gl, options = {}) {
     }
     const normalized = normalizeShapeOrThrow(shape);
     let stencilLevel = 0;
-    for (const frame of frames) {
-      if (frame.mode === 'stencil') stencilLevel += 1;
+    for (let i = 0; i < frames.length; i += 1) {
+      if (frames[i].mode === 'stencil') stencilLevel += 1;
     }
     const depth = frames.length + 1;
     if (stencilLevel >= maxDepth) {
@@ -1702,22 +1841,31 @@ export function createStencilClipStack(gl, options = {}) {
   }
 
   function getState() {
-    const replay = frames.map((frame) => ({
-      mode: frame.mode,
-      level: frame.level,
-      bit: frame.bit,
-      depth: frame.depth,
-      bounds: frame.bounds.slice(),
-      activeMask: frame.activeMask,
-    }));
-    const bits = [];
+    const replay = new Array(frames.length);
+    for (let i = 0; i < frames.length; i += 1) {
+      const frame = frames[i];
+      replay[i] = {
+        mode: frame.mode,
+        level: frame.level,
+        bit: frame.bit,
+        depth: frame.depth,
+        bounds: frame.bounds.slice(),
+        activeMask: frame.activeMask,
+      };
+    }
+    const bits = new Array(replay.length);
+    let bitCount = 0;
     let overflowCount = 0;
     let emptyCount = 0;
-    for (const frame of replay) {
-      if (frame.mode === 'stencil') bits.push(frame.bit);
-      else if (frame.mode === 'fbo-overflow') overflowCount += 1;
+    for (let i = 0; i < replay.length; i += 1) {
+      const frame = replay[i];
+      if (frame.mode === 'stencil') {
+        bits[bitCount] = frame.bit;
+        bitCount += 1;
+      } else if (frame.mode === 'fbo-overflow') overflowCount += 1;
       else emptyCount += 1;
     }
+    bits.length = bitCount;
     return {
       depth: replay.length,
       activeStencilDepth: bits.length,
