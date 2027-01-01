@@ -18,6 +18,211 @@ export const LAYOUT_ENGINE_SOURCE = RUST_LAYOUT_SOURCE;
 
 export const LAYOUT_ENGINE_NAME = 'air-layout';
 
+const V2_WORDS = 128;
+
+function safeGet(obj, key) {
+  try { return obj ? obj[key] : undefined; } catch (_e) { return undefined; }
+}
+
+function isStyleRecordLike(value) {
+  if (!value || typeof value !== 'object') return false;
+  if (value instanceof ArrayBuffer || Object.prototype.toString.call(value) === '[object ArrayBuffer]') return true;
+  if (ArrayBuffer.isView(value)) return true;
+  const bufIsAB = value.buffer instanceof ArrayBuffer
+    || Object.prototype.toString.call(value.buffer) === '[object ArrayBuffer]';
+  if (bufIsAB && (!value.u32 || !value.f32)) return true;
+  return !!value.f32 && !!value.u32 && ArrayBuffer.isView(value.f32) && ArrayBuffer.isView(value.u32);
+}
+
+// Raw 128-word StyleRecord v2 view (null for 80-word v1 records). v1
+// readers cannot index past word 79 and v2 layout/paint words do not line
+// up with v1 slots, so v2 rows are fingerprinted/compared by raw u32 words.
+function rawV2Words(record) {
+  try {
+    if (record instanceof ArrayBuffer || Object.prototype.toString.call(record) === '[object ArrayBuffer]') {
+      if (record.byteLength >= V2_WORDS * 4) return new Uint32Array(record, 0, V2_WORDS);
+      return null;
+    }
+    if (ArrayBuffer.isView(record)) {
+      if (record.byteLength >= V2_WORDS * 4) {
+        return new Uint32Array(record.buffer, record.byteOffset, V2_WORDS);
+      }
+      return null;
+    }
+    if (record.buffer instanceof ArrayBuffer && (!record.u32 || !record.f32)) {
+      if (record.buffer.byteLength >= V2_WORDS * 4) return new Uint32Array(record.buffer, 0, V2_WORDS);
+      return null;
+    }
+    if (record.u32 && typeof record.u32.length === 'number' && record.u32.length >= V2_WORDS) {
+      return record.u32;
+    }
+  } catch (_e) { /* ignore */ }
+  return null;
+}
+
+function recordBitsText(record) {
+  const v2 = rawV2Words(record);
+  if (!v2) return 'rec-v1-unsupported';
+  let s = '';
+  for (let i = 0; i < V2_WORDS; i++) s += (v2[i] >>> 0).toString(36) + '.';
+  return s;
+}
+
+function scalarValue(v, depth) {
+  if (v == null) return v === null ? null : undefined;
+  const t = typeof v;
+  if (t !== 'object') return t === 'string' || t === 'number' || t === 'boolean' ? v : String(v);
+  return scalarText(v, depth);
+}
+
+function scalarText(v, depth) {
+  if (v == null) return '';
+  const t = typeof v;
+  if (t === 'string') return v;
+  if (t === 'number') return Number.isNaN(v) ? 'NaN' : String(v);
+  if (t === 'boolean' || t === 'bigint') return String(v);
+  if (t !== 'object') return '';
+  if (isStyleRecordLike(v)) return 'SR:' + recordBitsText(v) + '|' + styleFieldsPartsText(v);
+  if (ArrayBuffer.isView(v)) {
+    const len = Math.min(v.length, 64);
+    let s = 'TA:';
+    for (let i = 0; i < len; i++) s += String(v[i]) + ',';
+    return s;
+  }
+  if (v instanceof ArrayBuffer || Object.prototype.toString.call(v) === '[object ArrayBuffer]') {
+    return 'AB:' + new Uint32Array(v, 0, Math.min(V2_WORDS, Math.floor(v.byteLength / 4))).join(',');
+  }
+  if (depth <= 0) return 'obj';
+  if (Array.isArray(v)) {
+    let s = '[';
+    for (let i = 0; i < v.length && i < 64; i++) s += scalarText(v[i], depth - 1) + ',';
+    return s + ']';
+  }
+  let s = '{';
+  try {
+    const keys = Object.keys(v).sort();
+    for (let i = 0; i < keys.length && i < 64; i++) s += keys[i] + ':' + scalarText(safeGet(v, keys[i]), depth - 1) + ',';
+  } catch (_e) { return s + 'err'; }
+  return s + '}';
+}
+
+function styleFieldsPartsText(source) {
+  const parts = [];
+  styleFieldsParts(source, parts, 0);
+  return parts.join('|');
+}
+
+const MARGIN_ALIAS_KEYS = [
+  'top', 'mt', 'marginTop', 'margin-top',
+  'right', 'mr', 'marginRight', 'margin-right',
+  'bottom', 'mb', 'marginBottom', 'margin-bottom',
+  'left', 'ml', 'marginLeft', 'margin-left',
+  'block-start', 'block-end', 'inline-start', 'inline-end', 'marginAll', 'margins',
+];
+const STYLE_DIRECT_KEYS = [
+  'aspectRatio', 'aspect-ratio', 'verticalAlign', 'vertical-align',
+  'textOverflow', 'text-overflow', 'alignSelf', 'align-self', 'alignContent', 'align-content',
+  'order', 'tableLayout', 'table-layout', 'borderCollapse', 'border-collapse', 'borderSpacing',
+  'border-spacing', 'captionSide', 'caption-side', 'emptyCells', 'empty-cells',
+  'margin',
+  ...MARGIN_ALIAS_KEYS,
+];
+const MARGIN_LOWER_KEYS = new Set([
+  'margin', 'marginall',
+  'top', 'mt', 'margintop', 'margin-top',
+  'right', 'mr', 'marginright', 'margin-right',
+  'bottom', 'mb', 'marginbottom', 'margin-bottom',
+  'left', 'ml', 'marginleft', 'margin-left',
+  'block-start', 'block-end', 'inline-start', 'inline-end',
+]);
+// Canonical spellings of MARGIN_LOWER_KEYS: avoids trim().toLowerCase()
+// allocations for the common keys. Arbitrary case/whitespace variants fall
+// back to a bounded memo keyed by the raw key string (pure lookup).
+const MARGIN_KEY_EXACT = new Set([
+  'margin', 'marginAll',
+  'top', 'mt', 'marginTop', 'margin-top',
+  'right', 'mr', 'marginRight', 'margin-right',
+  'bottom', 'mb', 'marginBottom', 'margin-bottom',
+  'left', 'ml', 'marginLeft', 'margin-left',
+  'block-start', 'block-end', 'inline-start', 'inline-end',
+]);
+const MARGIN_KEY_MEMO_LIMIT = 512;
+const marginKeyMemo = new Map();
+function isMarginAliasKey(key) {
+  if (MARGIN_KEY_EXACT.has(key)) return true;
+  let hit = marginKeyMemo.get(key);
+  if (hit === undefined) {
+    hit = MARGIN_LOWER_KEYS.has(key.trim().toLowerCase());
+    if (marginKeyMemo.size >= MARGIN_KEY_MEMO_LIMIT) marginKeyMemo.clear();
+    marginKeyMemo.set(key, hit);
+  }
+  return hit;
+}
+
+const GP_PROPS = [
+  'aspect-ratio', 'vertical-align', 'text-overflow', 'align-self', 'align-content', 'order',
+  'table-layout', 'border-collapse', 'border-spacing', 'caption-side', 'empty-cells',
+  'margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left',
+];
+const GP_SINK_KEYS = GP_PROPS.map((prop) => 'gp:' + prop);
+
+function styleFieldsParts(source, sink, depth) {
+  if (source == null || depth > 3) return;
+  if (typeof source === 'string') {
+    if (source) sink.push('#css', source);
+    return;
+  }
+  if (typeof source !== 'object') return;
+  try {
+    for (let i = 0; i < STYLE_DIRECT_KEYS.length; i++) {
+      const key = STYLE_DIRECT_KEYS[i];
+      const v = source[key];
+      if (v === undefined || v === null || v === '') continue;
+      const t = typeof v;
+      const val = t === 'string' || t === 'number' || t === 'boolean' ? v : scalarValue(v, 3);
+      if (val !== null && val !== undefined && val !== '') sink.push(key, val);
+    }
+    const css = source.cssText;
+    if (typeof css === 'string') {
+      if (css) sink.push('#css', css);
+    }
+    if (typeof source.getPropertyValue === 'function') {
+      const gp = source.getPropertyValue;
+      for (let i = 0; i < GP_PROPS.length; i++) {
+        try {
+          const v = gp.call(source, GP_PROPS[i]);
+          if (typeof v === 'string' && v.trim()) sink.push(GP_SINK_KEYS[i], v);
+        } catch (_e) { /* ignore */ }
+      }
+    }
+    try {
+      const keys = Object.keys(source);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const c0 = key.charCodeAt(0);
+        if (c0 >= 48 && c0 <= 57) continue;
+        if (!isMarginAliasKey(key)) continue;
+        const v = source[key];
+        if (v === undefined || v === null || v === '') continue;
+        const t = typeof v;
+        const val = t === 'string' || t === 'number' || t === 'boolean' ? v : scalarValue(v, 3);
+        if (val !== null && val !== undefined && val !== '') sink.push(key, val);
+      }
+    } catch (_e) { /* ignore */ }
+    const margins = source.margins;
+    if (margins && typeof margins === 'object' && margins !== source) {
+      styleFieldsParts(margins, sink, depth + 1);
+    }
+  } catch (_e) { sink.push('#err'); }
+}
+
+/** Read-only diagnostic snapshot of the style-fields cache fingerprint parts. */
+export function styleFieldsPartsSnapshot(source) {
+  const parts = [];
+  styleFieldsParts(source, parts, 0);
+  return parts;
+}
+
 // Style-kernel resolver faults must fail the layout pass instead of degrading
 // to a missing side-table snapshot. Name/code check keeps this module free of
 // air-style kernel imports.
@@ -145,9 +350,6 @@ export function createLayoutEngine(options = {}) {
   ];
   const hookSources = HOOK_NAMES;
 
-  function safeGet(obj, key) {
-    try { return obj ? obj[key] : undefined; } catch (_e) { return undefined; }
-  }
   function isTextLike(node) {
     if (!node || typeof node !== 'object') return false;
     if (typeof node.nodeType === 'number') return node.nodeType === 3;
@@ -188,163 +390,9 @@ export function createLayoutEngine(options = {}) {
     }
     return out;
   }
-  function isStyleRecordLike(value) {
-    if (!value || typeof value !== 'object') return false;
-    if (value instanceof ArrayBuffer || Object.prototype.toString.call(value) === '[object ArrayBuffer]') return true;
-    if (ArrayBuffer.isView(value)) return true;
-    const bufIsAB = value.buffer instanceof ArrayBuffer
-      || Object.prototype.toString.call(value.buffer) === '[object ArrayBuffer]';
-    if (bufIsAB && (!value.u32 || !value.f32)) return true;
-    return !!value.f32 && !!value.u32 && ArrayBuffer.isView(value.f32) && ArrayBuffer.isView(value.u32);
-  }
-  function scalarValue(v, depth) {
-    if (v == null) return v === null ? null : undefined;
-    const t = typeof v;
-    if (t !== 'object') return t === 'string' || t === 'number' || t === 'boolean' ? v : String(v);
-    return scalarText(v, depth);
-  }
   function fieldValue(v) {
     return v == null || v === '' ? null : scalarValue(v, 3);
   }
-
-  // Raw 128-word StyleRecord v2 view (null for 80-word v1 records). v1
-  // readers cannot index past word 79 and v2 layout/paint words do not line
-  // up with v1 slots, so v2 rows are fingerprinted/compared by raw u32 words.
-  function rawV2Words(record) {
-    try {
-      if (record instanceof ArrayBuffer || Object.prototype.toString.call(record) === '[object ArrayBuffer]') {
-        if (record.byteLength >= V2_WORDS * 4) return new Uint32Array(record, 0, V2_WORDS);
-        return null;
-      }
-      if (ArrayBuffer.isView(record)) {
-        if (record.byteLength >= V2_WORDS * 4) {
-          return new Uint32Array(record.buffer, record.byteOffset, V2_WORDS);
-        }
-        return null;
-      }
-      if (record.buffer instanceof ArrayBuffer && (!record.u32 || !record.f32)) {
-        if (record.buffer.byteLength >= V2_WORDS * 4) return new Uint32Array(record.buffer, 0, V2_WORDS);
-        return null;
-      }
-      if (record.u32 && typeof record.u32.length === 'number' && record.u32.length >= V2_WORDS) {
-        return record.u32;
-      }
-    } catch (_e) { /* ignore */ }
-    return null;
-  }
-  function recordBitsText(record) {
-    const v2 = rawV2Words(record);
-    if (!v2) return 'rec-v1-unsupported';
-    let s = '';
-    for (let i = 0; i < V2_WORDS; i++) s += (v2[i] >>> 0).toString(36) + '.';
-    return s;
-  }
-  function styleFieldsPartsText(source) {
-    const parts = [];
-    styleFieldsParts(source, parts, 0);
-    return parts.join('|');
-  }
-  function scalarText(v, depth) {
-    if (v == null) return '';
-    const t = typeof v;
-    if (t === 'string') return v;
-    if (t === 'number') return Number.isNaN(v) ? 'NaN' : String(v);
-    if (t === 'boolean' || t === 'bigint') return String(v);
-    if (t !== 'object') return '';
-    if (isStyleRecordLike(v)) return 'SR:' + recordBitsText(v) + '|' + styleFieldsPartsText(v);
-    if (ArrayBuffer.isView(v)) {
-      const len = Math.min(v.length, 64);
-      let s = 'TA:';
-      for (let i = 0; i < len; i++) s += String(v[i]) + ',';
-      return s;
-    }
-    if (v instanceof ArrayBuffer || Object.prototype.toString.call(v) === '[object ArrayBuffer]') {
-      return 'AB:' + new Uint32Array(v, 0, Math.min(V2_WORDS, Math.floor(v.byteLength / 4))).join(',');
-    }
-    if (depth <= 0) return 'obj';
-    if (Array.isArray(v)) {
-      let s = '[';
-      for (let i = 0; i < v.length && i < 64; i++) s += scalarText(v[i], depth - 1) + ',';
-      return s + ']';
-    }
-    let s = '{';
-    try {
-      const keys = Object.keys(v).sort();
-      for (let i = 0; i < keys.length && i < 64; i++) s += keys[i] + ':' + scalarText(safeGet(v, keys[i]), depth - 1) + ',';
-    } catch (_e) { return s + 'err'; }
-    return s + '}';
-  }
-
-  const MARGIN_ALIAS_KEYS = [
-    'top', 'mt', 'marginTop', 'margin-top',
-    'right', 'mr', 'marginRight', 'margin-right',
-    'bottom', 'mb', 'marginBottom', 'margin-bottom',
-    'left', 'ml', 'marginLeft', 'margin-left',
-    'block-start', 'block-end', 'inline-start', 'inline-end', 'marginAll', 'margins',
-  ];
-  const STYLE_DIRECT_KEYS = [
-    'aspectRatio', 'aspect-ratio', 'verticalAlign', 'vertical-align',
-    'textOverflow', 'text-overflow', 'alignSelf', 'align-self', 'alignContent', 'align-content',
-    'order', 'tableLayout', 'table-layout', 'borderCollapse', 'border-collapse', 'borderSpacing',
-    'border-spacing', 'captionSide', 'caption-side', 'emptyCells', 'empty-cells',
-    'margin',
-    ...MARGIN_ALIAS_KEYS,
-  ];
-  const MARGIN_LOWER_KEYS = new Set([
-    'margin', 'marginall',
-    'top', 'mt', 'margintop', 'margin-top',
-    'right', 'mr', 'marginright', 'margin-right',
-    'bottom', 'mb', 'marginbottom', 'margin-bottom',
-    'left', 'ml', 'marginleft', 'margin-left',
-    'block-start', 'block-end', 'inline-start', 'inline-end',
-  ]);
-  function styleFieldsParts(source, sink, depth) {
-    if (source == null || depth > 3) return;
-    if (typeof source === 'string') {
-      if (source) sink.push('#css', source);
-      return;
-    }
-    if (typeof source !== 'object') return;
-    try {
-      for (let i = 0; i < STYLE_DIRECT_KEYS.length; i++) {
-        const key = STYLE_DIRECT_KEYS[i];
-        const val = fieldValue(source[key]);
-        if (val !== null && val !== undefined && val !== '') sink.push(key, val);
-      }
-      const css = source.cssText;
-      if (typeof css === 'string') {
-        if (css) sink.push('#css', css);
-      }
-      if (typeof source.getPropertyValue === 'function') {
-        const gp = source.getPropertyValue;
-        for (let i = 0; i < GP_PROPS.length; i++) {
-          const prop = GP_PROPS[i];
-          try {
-            const v = gp.call(source, prop);
-            if (typeof v === 'string' && v.trim()) sink.push('gp:' + prop, v);
-          } catch (_e) { /* ignore */ }
-        }
-      }
-      try {
-        const keys = Object.keys(source);
-        for (let i = 0; i < keys.length; i++) {
-          const key = keys[i];
-          if (!MARGIN_LOWER_KEYS.has(key.trim().toLowerCase())) continue;
-          const val = fieldValue(source[key]);
-          if (val !== null && val !== undefined && val !== '') sink.push(key, val);
-        }
-      } catch (_e) { /* ignore */ }
-      const margins = source.margins;
-      if (margins && typeof margins === 'object' && margins !== source) {
-        styleFieldsParts(margins, sink, depth + 1);
-      }
-    } catch (_e) { sink.push('#err'); }
-  }
-  const GP_PROPS = [
-    'aspect-ratio', 'vertical-align', 'text-overflow', 'align-self', 'align-content', 'order',
-    'table-layout', 'border-collapse', 'border-spacing', 'caption-side', 'empty-cells',
-    'margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left',
-  ];
 
   const NODE_EXTRA_KEYS = [
     'pseudoAspectRatio', 'aspectRatio', 'pseudoVerticalAlign', 'verticalAlign',
@@ -586,7 +634,6 @@ export function createLayoutEngine(options = {}) {
   // StyleRecord v2: 128-word rows; ref words 108..119 address the typed
   // side tables (SIDE_TABLE_KIND order). rust-layout reads all 128 words,
   // so the cache fingerprint must cover every word, not just v1's 80.
-  const V2_WORDS = 128;
   const V2_REF_FIRST = 108;
   const V2_REF_COUNT = SIDE_TABLE_KIND.length;
   // Schema rev 1/2/3 acceptance mirrors rust-layout readV2Words exactly
