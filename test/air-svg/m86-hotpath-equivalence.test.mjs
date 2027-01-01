@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
-import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
+import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   INLINE_CORE_ADAPTER_ERROR,
@@ -13,6 +13,7 @@ import {
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { parseSvg, makeDoc, fakeDecoder, svgCore } from './helpers.mjs';
+import { collectInlineDecls, sanitizeStyleDecls, formatDecls } from '../../src/air-svg/svg-query.mjs';
 
 const previousInlineProvider = getInlineCoreAdapterProvider();
 
@@ -69,6 +70,10 @@ function duckSvg(pathStyle, pathAttrs) {
     _attrs: new Map([['viewBox', '0 0 24 24']]),
     style: {},
   };
+}
+
+function declsTextOf(node) {
+  return formatDecls(sanitizeStyleDecls(collectInlineDecls(node)));
 }
 
 function corroboratedStyle(entries, cssText) {
@@ -180,24 +185,24 @@ test('M86 uncorroborated _entries fakes keep the plain-object verdicts', () => {
   const bare = duckSvg({
     _entries: [['fill', ' red ', ''], ['strokeWidth', '3', 'important']],
   });
-  const bareOut = serializeSvgNode(bare, { width: 24, height: 24 });
-  assert.equal(bareOut.includes('fill:'), false, bareOut);
-  assert.equal(bareOut.includes('stroke-width'), false, bareOut);
+  const bareDecls = declsTextOf(bare.childNodes[0]);
+  assert.equal(bareDecls.includes('fill:'), false, bareDecls);
+  assert.equal(bareDecls.includes('stroke-width'), false, bareDecls);
   // A malformed triple (non-string priority) likewise keeps the old walk.
   const bad = duckSvg({
     _entries: [['fill', ' red ', ''], ['strokeWidth', '3', 7]],
   });
-  const badOut = serializeSvgNode(bad, { width: 24, height: 24 });
-  assert.equal(badOut.includes('stroke-width'), false, badOut);
+  const badDecls = declsTextOf(bad.childNodes[0]);
+  assert.equal(badDecls.includes('stroke-width'), false, badDecls);
   // Plain-object styles (no _entries at all) behave exactly as before.
   const plain = duckSvg({
     fill: 'red', strokeWidth: '2', opacity: '0.5',
     bogus: { value: 'x', important: true }, skip: null, fn: () => 1,
   });
-  const plainOut = serializeSvgNode(plain, { width: 24, height: 24 });
-  assert.match(plainOut, /fill: red/);
-  assert.match(plainOut, /stroke-width: 2/);
-  assert.match(plainOut, /opacity: 0\.5/);
+  const plainDecls = declsTextOf(plain.childNodes[0]);
+  assert.match(plainDecls, /fill: red/);
+  assert.match(plainDecls, /stroke-width: 2/);
+  assert.match(plainDecls, /opacity: 0\.5/);
 });
 
 test('M86 empty _entries result is final (no stale style-attribute fallthrough)', () => {
@@ -262,13 +267,13 @@ test('M86 r1 paint declarations keep clean-then-validate verdicts', () => {
       || (err instanceof InlineCoreAdapterError && err.code === INLINE_CORE_ADAPTER_ERROR.INVALID_UTF8),
   );
   // Plain-object paint values take the same clean-then-validate path.
-  assert.match(serializeSvgNode(duckSvg({ fill: 'red\ufffeX' }), { width: 24, height: 24 }), /fill: redX/);
+  assert.match(declsTextOf(duckSvg({ fill: 'red\ufffeX' }).childNodes[0]), /fill: redX/);
   assert.throws(
-    () => serializeSvgNode(duckSvg({ fill: 'red\ud800X' }), { width: 24, height: 24 }),
+    () => declsTextOf(duckSvg({ fill: 'red\ud800X' }).childNodes[0]),
     TypeError,
   );
-  const plainComment = serializeSvgNode(duckSvg({ fill: 'red /*c*/' }), { width: 24, height: 24 });
-  assert.equal(plainComment.includes('style='), false, plainComment);
+  const plainComment = declsTextOf(duckSvg({ fill: 'red /*c*/' }).childNodes[0]);
+  assert.equal(plainComment.includes('fill'), false, plainComment);
 });
 
 test('M86 r1 entries fast path defers cssText-only shapes', () => {
@@ -286,33 +291,31 @@ test('M86 r1 entries fast path defers cssText-only shapes', () => {
     ['backgroundSize', 'auto', ''], ['backgroundRepeat', 'repeat', ''], ['backgroundAttachment', 'scroll', ''],
     ['backgroundOrigin', 'border-box', ''], ['backgroundClip', 'border-box', ''], ['backgroundColor', 'red', ''],
   ], 'background: red'));
-  const bgFakeOut = serializeSvgNode(bgFake, { width: 24, height: 24 });
-  assert.match(bgFakeOut, /style="background: red"/);
-  assert.equal(bgFakeOut.includes('background-image'), false, bgFakeOut);
+  const bgFakeDecls = declsTextOf(bgFake.childNodes[0]);
+  assert.match(bgFakeDecls, /^background: red$/);
+  assert.equal(bgFakeDecls.includes('background-image'), false, bgFakeDecls);
 
   const floatFake = duckSvg(corroboratedStyle([['cssFloat', 'left', '']], 'float: left'));
-  const floatOut = serializeSvgNode(floatFake, { width: 24, height: 24 });
-  assert.match(floatOut, /style="float: left"/);
-  assert.equal(floatOut.includes('css-float'), false, floatOut);
+  const floatDecls = declsTextOf(floatFake.childNodes[0]);
+  assert.match(floatDecls, /^float: left$/);
+  assert.equal(floatDecls.includes('css-float'), false, floatDecls);
 
   const commentFake = duckSvg(corroboratedStyle([['fill', 'red /*c*/', '']], 'fill: red /*c*/'));
-  assert.match(serializeSvgNode(commentFake, { width: 24, height: 24 }), /style="fill: red"/);
+  assert.match(declsTextOf(commentFake.childNodes[0]), /^fill: red$/);
 
   const vendorFake = duckSvg(corroboratedStyle([['webkitTransform', 'scale(2)', '']], '-webkit-transform: scale(3)'));
-  assert.match(
-    serializeSvgNode(vendorFake, { width: 24, height: 24 }),
-    /style="-webkit-transform: scale\(3\)"/,
-  );
+  assert.match(declsTextOf(vendorFake.childNodes[0]), /^-webkit-transform: scale\(3\)$/);
 
   const priorityFake = duckSvg(corroboratedStyle([['fill', 'red', 'foo']], 'fill: red !important'));
-  assert.match(serializeSvgNode(priorityFake, { width: 24, height: 24 }), /style="fill: red !important"/);
+  assert.match(declsTextOf(priorityFake.childNodes[0]), /^fill: red !important$/);
 
   const quoteFake = duckSvg(corroboratedStyle(
     [['fill', 'red "oops', ''], ['stroke', 'blue', '']],
     'fill: red "oops; stroke: blue',
   ));
-  const quoteOut = serializeSvgNode(quoteFake, { width: 24, height: 24 });
-  assert.equal(quoteOut.includes('style='), false, quoteOut);
+  const quoteDecls = declsTextOf(quoteFake.childNodes[0]);
+  assert.equal(quoteDecls.includes('fill'), false, quoteDecls);
+  assert.equal(quoteDecls.includes('stroke'), false, quoteDecls);
 });
 
 test('M86 registry signature walk over live entries keeps invalidation verdicts', () => {
@@ -377,7 +380,7 @@ test('M86 kernel cascade bakes a stylesheet fill declaration', { todo: '内核 S
 test('M86 source invariants hold (fused scan, shared clean, entries guard)', () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const srcDir = join(here, '../../src/air-svg');
-  const serialize = readFileSync(join(srcDir, 'serialize.mjs'), 'utf8');
+  const serialize = readFileSync(join(srcDir, 'svg-serialize.mjs'), 'utf8');
   const query = readFileSync(join(srcDir, 'svg-query.mjs'), 'utf8');
   const registry = readFileSync(join(srcDir, 'registry.mjs'), 'utf8');
   assert.equal(/from\s*['"]node:/.test(serialize), false);

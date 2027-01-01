@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { makeDoc, parseSvg } from './helpers.mjs';
 import { svgViewportTransform, svgNestedViewportSize, svgIntrinsicSizeOf, svgAspectRatioOf } from '../../src/air-svg/index.mjs';
-import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
+import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
 
 // M1053: viewBox -> viewport transform parity for preserveAspectRatio.
 // Reference formulas (SVG 1.1 §7.8 / SVG2 §8):
