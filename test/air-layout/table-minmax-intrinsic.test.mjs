@@ -1582,7 +1582,7 @@ test('KT10 hygiene: kernel-only imports, LF source, deterministic boxes across f
     '../air-contracts/style-record-v2.mjs',
     '../air-contracts/style-side-tables-core.mjs',
     '../air-contracts/vnode-contract.mjs',
-    '../air-kernel-bridge/style-kernel-bridge.mjs',
+    '../air-contracts/style-side-tables-kernel-codec.mjs',
     './kernel-common.mjs',
     './kernel-rules.mjs',
     './kernel-tree-encode.mjs',
