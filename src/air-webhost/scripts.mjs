@@ -192,7 +192,7 @@
  * No eval / new Function / dynamic import here: the evaluator is always injected.
  */
 import { VEvent } from '../air-vnode/events.mjs';
-import { resolveUrl } from './url.mjs';
+import { parseUrl, resolveUrl } from './url.mjs';
 import {
   MODULE_ERROR_CODES,
   MODULE_RUNTIME_KEY,
@@ -504,6 +504,159 @@ export function createSyntheticModuleForNamespace(namespace, SyntheticModuleClas
   return mod;
 }
 
+const PRESCRIPTS_VERSION = 1;
+const PRESCRIPTS_DEFAULT_TIMEOUT_MS = 1200;
+
+function prescriptsFnv1a32(text) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+function prescriptsDecodePath(pathname) {
+  try {
+    return decodeURIComponent(pathname);
+  } catch {
+    return pathname;
+  }
+}
+
+function prescriptsPathTail(pathname) {
+  const parts = String(pathname || '').split('/').filter((part) => part.length > 0);
+  return parts.length > 0 ? parts[parts.length - 1] : '';
+}
+
+function isValidSidecarParsed(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  if (typeof parsed.code !== 'string' || typeof parsed.passthrough !== 'boolean') return false;
+  if (parsed.json) return false;
+  if (!Array.isArray(parsed.dependencies) || !Array.isArray(parsed.imports)) return false;
+  if (!Array.isArray(parsed.staticExportNames) || !Array.isArray(parsed.localExports)) return false;
+  if (!Array.isArray(parsed.exportSpecs) || !Array.isArray(parsed.namedReexports)) return false;
+  if (!Array.isArray(parsed.namespaceReexports) || !Array.isArray(parsed.starReexports)) return false;
+  for (const dep of parsed.dependencies) {
+    if (!dep || typeof dep !== 'object' || typeof dep.url !== 'string') return false;
+  }
+  return true;
+}
+
+function buildPrescriptsLookup(doc) {
+  const byUrl = new Map();
+  const byTail = new Map();
+  const pushTo = (map, key, entry) => {
+    let bucket = map.get(key);
+    if (!bucket) {
+      bucket = [];
+      map.set(key, bucket);
+    }
+    if (bucket.length < 8) bucket.push(entry);
+  };
+  for (const entry of doc.entries) {
+    if (!entry || typeof entry !== 'object' || typeof entry.url !== 'string') continue;
+    if (typeof entry.allowDynamicImport !== 'boolean') continue;
+    const flag = entry.allowDynamicImport ? '1' : '0';
+    pushTo(byUrl, `${flag}|${entry.url}`, entry);
+    const parsedEntryUrl = parseUrl(entry.url);
+    if (!parsedEntryUrl || typeof parsedEntryUrl.pathname !== 'string') continue;
+    const entryPathname = prescriptsDecodePath(parsedEntryUrl.pathname);
+    const entrySearch = typeof parsedEntryUrl.search === 'string' ? parsedEntryUrl.search : '';
+    pushTo(byTail, `${flag}|${entrySearch}|${prescriptsPathTail(entryPathname)}`, entry);
+  }
+  return { byUrl, byTail };
+}
+
+function sidecarEntryMatchesOptions(entry, runtimeUrl, runtimePathname, runtimeSearch, allowDynamicImport) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (entry.allowDynamicImport !== allowDynamicImport) return false;
+  if (typeof entry.url !== 'string') return false;
+  if (entry.url === runtimeUrl) return true;
+  if (runtimePathname.length === 0) return false;
+  const parsedEntryUrl = parseUrl(entry.url);
+  if (!parsedEntryUrl || typeof parsedEntryUrl.pathname !== 'string') return false;
+  const entrySearch = typeof parsedEntryUrl.search === 'string' ? parsedEntryUrl.search : '';
+  if (entrySearch !== runtimeSearch) return false;
+  const entryPathname = prescriptsDecodePath(parsedEntryUrl.pathname);
+  return entryPathname.length > 0
+    && (runtimePathname === entryPathname || runtimePathname.endsWith(entryPathname));
+}
+
+function rebindSidecarParsed(parsed, entryUrl, runtimeUrl) {
+  if (entryUrl === runtimeUrl && parsed.url === runtimeUrl) return parsed;
+  const urlMap = new Map();
+  if (typeof parsed.url === 'string') urlMap.set(parsed.url, runtimeUrl);
+  urlMap.set(entryUrl, runtimeUrl);
+  for (const dep of parsed.dependencies) {
+    if (!dep || typeof dep.url !== 'string' || typeof dep.specifier !== 'string') return null;
+    let resolved;
+    try {
+      resolved = resolveModuleSpecifier(dep.specifier, runtimeUrl);
+    } catch {
+      return null;
+    }
+    urlMap.set(dep.url, resolved);
+  }
+  const replacements = [];
+  for (const [fromUrl, toUrl] of urlMap) {
+    if (fromUrl === toUrl) continue;
+    replacements.push([JSON.stringify(fromUrl), JSON.stringify(toUrl)]);
+  }
+  replacements.sort((a, b) => b[0].length - a[0].length);
+  let code = parsed.code;
+  for (const [from, to] of replacements) {
+    code = code.split(from).join(to);
+  }
+  const rebindList = (list) => list.map((item) => {
+    if (item && typeof item === 'object' && typeof item.url === 'string' && urlMap.has(item.url)) {
+      return Object.assign({}, item, { url: urlMap.get(item.url) });
+    }
+    return item;
+  });
+  return Object.assign({}, parsed, {
+    code,
+    url: runtimeUrl,
+    imports: rebindList(parsed.imports),
+    dependencies: rebindList(parsed.dependencies),
+    namedReexports: rebindList(parsed.namedReexports),
+    namespaceReexports: rebindList(parsed.namespaceReexports),
+    starReexports: rebindList(parsed.starReexports),
+    exportSpecs: rebindList(parsed.exportSpecs),
+  });
+}
+
+function matchPrescriptEntry(index, source, runtimeUrl, allowDynamicImport) {
+  const flag = allowDynamicImport ? '1' : '0';
+  const parsedRuntimeUrl = parseUrl(runtimeUrl);
+  const runtimePathname = parsedRuntimeUrl && typeof parsedRuntimeUrl.pathname === 'string'
+    ? prescriptsDecodePath(parsedRuntimeUrl.pathname)
+    : '';
+  const runtimeSearch = parsedRuntimeUrl && typeof parsedRuntimeUrl.search === 'string'
+    ? parsedRuntimeUrl.search
+    : '';
+  const candidates = [];
+  const exactBucket = index.byUrl.get(`${flag}|${runtimeUrl}`);
+  if (Array.isArray(exactBucket)) candidates.push(...exactBucket);
+  const tailBucket = index.byTail.get(`${flag}|${runtimeSearch}|${prescriptsPathTail(runtimePathname)}`);
+  if (Array.isArray(tailBucket)) candidates.push(...tailBucket);
+
+  let hashChecked = null;
+  const matches = [];
+  for (const entry of candidates) {
+    if (matches.includes(entry)) continue;
+    if (!sidecarEntryMatchesOptions(entry, runtimeUrl, runtimePathname, runtimeSearch, allowDynamicImport)) continue;
+    if (entry.sourceLength !== source.length) continue;
+    if (typeof entry.sourceHash !== 'number' || (entry.sourceHash >>> 0) !== entry.sourceHash) continue;
+    if (!isValidSidecarParsed(entry.parsed)) continue;
+    if (hashChecked === null) hashChecked = prescriptsFnv1a32(source);
+    if (hashChecked !== entry.sourceHash) continue;
+    matches.push(entry);
+  }
+  if (matches.length !== 1) return null;
+  return rebindSidecarParsed(matches[0].parsed, matches[0].url, runtimeUrl);
+}
+
 /**
  * Create a runScripts(options) function bound to a virtual document/window.
  *
@@ -566,6 +719,115 @@ export function createScriptRunner(context) {
     const loadBytes = resolveLoader(options);
     const stopOnError = options.stopOnError === true;
     const allowDynamicImport = options.allowDynamicImport !== false;
+
+    const sidecarFetch = typeof options.prescriptsFetch === 'function'
+      ? options.prescriptsFetch
+      : (ctx && typeof ctx.fetch === 'function'
+        ? ctx.fetch
+        : (win && typeof win.fetch === 'function' ? win.fetch : null));
+    const sidecarExplicitUrl = typeof options.prescriptsUrl === 'string' && options.prescriptsUrl.trim() !== ''
+      ? options.prescriptsUrl
+      : (ctx && typeof ctx.prescriptsUrl === 'string' && ctx.prescriptsUrl.trim() !== ''
+        ? ctx.prescriptsUrl
+        : null);
+    const sidecarEngineBase = typeof options.engineBase === 'string' && options.engineBase.trim() !== ''
+      ? options.engineBase
+      : (ctx && typeof ctx.engineBase === 'string' && ctx.engineBase.trim() !== '' ? ctx.engineBase : null);
+    const sidecarDisabled = options.prescripts === false || (ctx && ctx.prescripts === false);
+    const sidecarTimeoutMs = (() => {
+      const raw = options.prescriptsTimeoutMs !== undefined
+        ? options.prescriptsTimeoutMs
+        : (ctx ? ctx.prescriptsTimeoutMs : undefined);
+      const value = Number(raw);
+      return Number.isFinite(value) && value >= 0 ? value : PRESCRIPTS_DEFAULT_TIMEOUT_MS;
+    })();
+    let sidecarPromise = null;
+
+    function resolveSidecarFetchUrl() {
+      const pageHref = getHref();
+      const documentBase = resolveDocumentBase(doc, pageHref);
+      if (sidecarExplicitUrl) return resolveUrl(sidecarExplicitUrl, documentBase);
+      if (sidecarEngineBase) return resolveUrl('prescripts.json', resolveUrl(sidecarEngineBase, documentBase));
+      const parsedDoc = parseUrl(documentBase);
+      const docPath = parsedDoc && typeof parsedDoc.pathname === 'string' ? parsedDoc.pathname : '';
+      if (docPath.indexOf('/game/') >= 0) {
+        return resolveUrl('../../__engine/prescripts.json', documentBase);
+      }
+      return resolveUrl('./prescripts.json', documentBase);
+    }
+
+    function readSidecarResponseJson(response) {
+      if (!response || typeof response !== 'object') return Promise.resolve(null);
+      if (response.ok === false
+        || (response.ok === undefined && typeof response.status === 'number' && response.status >= 400)) {
+        return Promise.resolve(null);
+      }
+      if (typeof response.json === 'function') {
+        return Promise.resolve().then(() => response.json()).catch(() => null);
+      }
+      if (typeof response.text === 'function') {
+        return Promise.resolve().then(() => response.text()).then((text) => {
+          try { return JSON.parse(String(text)); } catch { return null; }
+        }).catch(() => null);
+      }
+      return Promise.resolve(null);
+    }
+
+    function getSidecarLookup() {
+      if (sidecarDisabled || typeof sidecarFetch !== 'function') return Promise.resolve(null);
+      if (sidecarPromise) return sidecarPromise;
+      const url = resolveSidecarFetchUrl();
+      if (!url || typeof url !== 'string') {
+        sidecarPromise = Promise.resolve(null);
+        return sidecarPromise;
+      }
+      sidecarPromise = new Promise((resolve) => {
+        let settled = false;
+        let timer = null;
+        const finish = (value) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) {
+            try { globalThis.clearTimeout(timer); } catch { /* ignore timer cleanup failure */ }
+            timer = null;
+          }
+          resolve(value);
+        };
+        try {
+          if (typeof globalThis !== 'undefined' && typeof globalThis.setTimeout === 'function' && sidecarTimeoutMs > 0) {
+            timer = globalThis.setTimeout(() => finish(null), sidecarTimeoutMs);
+            if (timer && typeof timer.unref === 'function') timer.unref();
+          }
+        } catch {
+          timer = null;
+        }
+        Promise.resolve()
+          .then(() => sidecarFetch(url, { credentials: 'same-origin' }))
+          .then(readSidecarResponseJson)
+          .then((payload) => {
+            if (!payload || typeof payload !== 'object' || payload.version !== PRESCRIPTS_VERSION || !Array.isArray(payload.entries)) {
+              finish(null);
+              return;
+            }
+            try {
+              finish(buildPrescriptsLookup(payload));
+            } catch {
+              finish(null);
+            }
+          }, () => finish(null));
+      });
+      return sidecarPromise;
+    }
+
+    function runTransformModuleSource(code, url) {
+      return transformModuleSource(code, {
+        url,
+        resolveSpecifier: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
+        allowDynamicImport,
+      });
+    }
+
+
 
     const runErrors = [];
     let executed = 0;
@@ -1496,11 +1758,9 @@ export function createScriptRunner(context) {
         if (record.attributeType === 'json') {
           record.parsed = parseJsonModuleSource(record.source, record.url);
         } else {
-          record.parsed = transformModuleSource(record.source, {
-            url: record.url,
-            resolveSpecifier: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
-            allowDynamicImport,
-          });
+          const index = await getSidecarLookup();
+          const hit = index ? matchPrescriptEntry(index, record.source, record.url, allowDynamicImport) : null;
+          record.parsed = hit || runTransformModuleSource(record.source, record.url);
         }
         record.state = 'prepared';
       } catch (err) {
@@ -1871,14 +2131,7 @@ export function createScriptRunner(context) {
           return;
         }
       }
-      let parsed;
-      try {
-        parsed = transformModuleSource(code, {
-          url: moduleBase,
-          resolveSpecifier: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
-          allowDynamicImport,
-        });
-      } catch (err) {
+      function reportEntryTransformFailure(err) {
         const failure = normalizeModuleFailure(err, { url: moduleBase });
         let failedRecord = isExternal ? moduleCache.get(recordKey) : null;
         if (!failedRecord) {
@@ -1887,14 +2140,52 @@ export function createScriptRunner(context) {
         }
         failedRecord.source = code;
         failedRecord.sourceLoaded = true;
-        failedRecord.state = 'failed';
+        failedRecord.state = "failed";
         failedRecord.failure = failure;
-        failedRecord.failureKind = 'module';
+        failedRecord.failureKind = "module";
         hooks.reportModuleFailure(failedRecord, failure);
-        return;
       }
-      if (parsed.passthrough) {
-        let record = moduleCache.get(recordKey) || null;
+
+      function applyModuleEntryParsed(parsed) {
+        if (parsed.passthrough) {
+          let record = moduleCache.get(recordKey) || null;
+          if (!record) {
+            record = createModuleRecord(recordKey, moduleBase, !isExternal);
+            moduleCache.set(recordKey, record);
+          }
+          record.source = code;
+          record.sourceLoaded = true;
+          record.parsed = parsed;
+          record.failure = null;
+          record.failureKind = null;
+          record.state = "evaluating";
+          record.visitState = "done";
+          hooks.evaluateRaw(parsed.code, (error) => {
+            if (error) {
+              record.state = "failed";
+              record.failure = error;
+              record.failureKind = "entry-evaluate";
+              record.ownEvaluationError = error;
+              record.visitState = "failed";
+              return;
+            }
+            record.state = "evaluated";
+            if (!record.namespace) record.namespace = Object.create(null);
+            record.namespaceTagged = true;
+            if (typeof Symbol === "function" && Symbol.toStringTag) {
+              try {
+                Object.defineProperty(record.namespace, Symbol.toStringTag, { value: "Module", configurable: true });
+              } catch {
+              }
+            }
+            fillModuleEntry(entry, record);
+          });
+          return;
+        }
+        entry.imports = importMetadataOf(parsed);
+        meta.imports = importMetadataOf(parsed);
+        meta.exportNames = parsed.staticExportNames.slice();
+        let record = isExternal ? (moduleCache.get(recordKey) || null) : null;
         if (!record) {
           record = createModuleRecord(recordKey, moduleBase, !isExternal);
           moduleCache.set(recordKey, record);
@@ -1902,80 +2193,67 @@ export function createScriptRunner(context) {
         record.source = code;
         record.sourceLoaded = true;
         record.parsed = parsed;
+        record.state = "prepared";
+        record.visitState = "new";
         record.failure = null;
-        record.failureKind = null;
-        record.state = 'evaluating';
-        record.visitState = 'done';
-        hooks.evaluateRaw(code, (error) => {
-          if (error) {
-            record.state = 'failed';
-            record.failure = error;
-            record.failureKind = 'entry-evaluate';
-            record.ownEvaluationError = error;
-            record.visitState = 'failed';
+        record.failureKind = "module";
+        record.ownEvaluationError = null;
+        record.ownLoadError = null;
+        record.namespace = null;
+        record.rawExports = null;
+        record.refreshImports = null;
+        record.namespaceTagged = false;
+        const evalContext = {
+          index: plan.index,
+          entryRecord: record,
+          entryMeta: meta,
+          evaluatedOrder: [],
+        };
+        (async () => {
+          await visitModuleGraph(record, plan.index);
+          try {
+            validateModuleLinks(record, new Set());
+          } catch (err) {
+            if (record.state !== "failed") {
+              record.state = "failed";
+              record.failure = err;
+              record.failureKind = "module";
+            }
+            throw err;
+          }
+          await evaluateModuleGraph(record, evalContext);
+        })().then(() => {
+          fillModuleEntry(entry, record);
+          hooks.markExecuted();
+        }, () => {
+          entry.dependencies = dependencyOrderOf(record);
+          hooks.reportModuleFailure(record, record.failure);
+        });
+      }
+
+      if (!sidecarDisabled && typeof sidecarFetch === "function") {
+        getSidecarLookup().then((index) => {
+          let parsed;
+          try {
+            const hit = index ? matchPrescriptEntry(index, code, moduleBase, allowDynamicImport) : null;
+            parsed = hit || runTransformModuleSource(code, moduleBase);
+          } catch (err) {
+            reportEntryTransformFailure(err);
             return;
           }
-          record.state = 'evaluated';
-          if (!record.namespace) record.namespace = Object.create(null);
-          record.namespaceTagged = true;
-          if (typeof Symbol === 'function' && Symbol.toStringTag) {
-            try {
-              Object.defineProperty(record.namespace, Symbol.toStringTag, { value: 'Module', configurable: true });
-            } catch {
-              // Symbol tagging is best-effort.
-            }
-          }
-          fillModuleEntry(entry, record);
+          applyModuleEntryParsed(parsed);
         });
         return;
       }
-      entry.imports = importMetadataOf(parsed);
-      meta.imports = importMetadataOf(parsed);
-      meta.exportNames = parsed.staticExportNames.slice();
-      let record = isExternal ? (moduleCache.get(recordKey) || null) : null;
-      if (!record) {
-        record = createModuleRecord(recordKey, moduleBase, !isExternal);
-        moduleCache.set(recordKey, record);
+
+      let parsed;
+      try {
+        parsed = runTransformModuleSource(code, moduleBase);
+      } catch (err) {
+        reportEntryTransformFailure(err);
+        return;
       }
-      record.source = code;
-      record.sourceLoaded = true;
-      record.parsed = parsed;
-      record.state = 'prepared';
-      record.visitState = 'new';
-      record.failure = null;
-      record.failureKind = null;
-      record.ownEvaluationError = null;
-      record.ownLoadError = null;
-      record.namespace = null;
-      record.rawExports = null;
-      record.refreshImports = null;
-      record.namespaceTagged = false;
-      const evalContext = {
-        index: plan.index,
-        entryRecord: record,
-        entryMeta: meta,
-        evaluatedOrder: [],
-      };
-      (async () => {
-        await visitModuleGraph(record, plan.index);
-        try {
-          validateModuleLinks(record, new Set());
-        } catch (err) {
-          if (record.state !== 'failed') {
-            record.state = 'failed';
-            record.failure = err;
-            record.failureKind = 'module';
-          }
-          throw err;
-        }
-        await evaluateModuleGraph(record, evalContext);
-      })().then(() => {
-        fillModuleEntry(entry, record);
-        hooks.markExecuted();
-      }, () => {
-        entry.dependencies = dependencyOrderOf(record);
-        hooks.reportModuleFailure(record, record.failure);
-      });
+      applyModuleEntryParsed(parsed);
     }
 
     function dispatchDomContentLoaded() {
