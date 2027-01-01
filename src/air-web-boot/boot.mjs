@@ -3579,7 +3579,7 @@ export function createAirGameBoot(input = {}) {
   function pendingMediaBaseSignature() {
     let queue = null;
     try {
-      queue = doc && doc._dirtyQueue ? doc._dirtyQueue : null;
+      queue = doc && doc._dirtyRecords ? doc._dirtyRecords : null;
     } catch {
       queue = null;
     }
