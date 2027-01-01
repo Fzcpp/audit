@@ -438,7 +438,8 @@ test('M1510 (8): shader constants, fixed loop bound and chord-slab formula canno
   for (const v of [...SHADOW_GL12_X, ...SHADOW_GL12_W]) {
     assert.ok(fragment.includes(String(v)), `GLSL contains quadrature literal ${String(v)}`);
   }
-  assert.ok(fragment.includes('for (int i = 0; i < SHADOW_GL_NODES; i++) {'), 'fixed const loop bound');
+  assert.ok(fragment.includes('for (int i = 0; i < shadowCount; i++) {'), 'non-constant shadow loop bound with 12-node fallback');
+  assert.ok(fragment.includes('shadowCount = SHADOW_GL_NODES;'), 'shadow loop fallback keeps SHADOW_GL_NODES node count');
   assert.ok(fragment.includes('float lo = max(-by, p.y - 4.0 * sigma);'));
   assert.ok(fragment.includes('float hi = min(by, p.y + 4.0 * sigma);'));
   assert.ok(fragment.includes('float pdfScale = 0.3989422804014327 / sigma;'));

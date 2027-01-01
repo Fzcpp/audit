@@ -158,7 +158,8 @@ test('M1510 shadow shader uses true 2D chord-slab Gaussian convolution with fixe
   for (const v of SHADOW_GL12_W) {
     assert.ok(MAIN_FRAGMENT_SHADER.includes(String(v)), `GLSL contains weight ${String(v)}`);
   }
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('for (int i = 0; i < SHADOW_GL_NODES; i++) {'), 'fixed const loop bound only');
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('for (int i = 0; i < shadowCount; i++) {'), 'non-constant shadow loop bound with 12-node fallback');
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('shadowCount = SHADOW_GL_NODES;'), 'shadow loop fallback keeps SHADOW_GL_NODES node count');
   assert.ok(MAIN_FRAGMENT_SHADER.includes('float lo = max(-by, p.y - 4.0 * sigma);'));
   assert.ok(MAIN_FRAGMENT_SHADER.includes('float hi = min(by, p.y + 4.0 * sigma);'));
   assert.ok(MAIN_FRAGMENT_SHADER.includes(
@@ -206,7 +207,7 @@ test('uniforms and constants for gradTable 1D layout and texture units are expor
 
 test('runtime source files have zero node: imports, DOM globals, eval, drive letters or bare package imports, and LF endings', () => {
   const files = readdirSync(SRC_DIR).filter((f) => f.endsWith('.mjs')).sort();
-  assert.deepEqual(files, ['batch.mjs', 'renderer.mjs', 'shaders.mjs', 'stencil-clip.mjs']);
+  assert.deepEqual(files, ['batch.mjs', 'parallel-link.mjs', 'renderer.mjs', 'shaders.mjs', 'stencil-clip.mjs']);
   const domGlobals = ['document', 'window', 'HTMLElement', 'getComputedStyle', 'elementFromPoint', 'MutationObserver', 'customElements'];
   for (const file of files) {
     const text = readFileSync(path.join(SRC_DIR, file), 'utf8');

@@ -212,7 +212,7 @@ test('normalizeBorderPattern string memoization preserves numeric/string/invalid
 test('exported GLSL shader sources stay byte-identical (length + FNV-1a)', () => {
   const pins = [
     [MAIN_VERTEX_SHADER, 2192, 0xb5a9e5de],
-    [MAIN_FRAGMENT_SHADER, 39418, 0x69d463de],
+    [MAIN_FRAGMENT_SHADER, 39881, 0x51e99144],
     [STENCIL_CLIP_VERTEX_SHADER, 304, 0x78bdbfe2],
     [STENCIL_CLIP_FRAGMENT_SHADER, 99, 0x7333d65b],
     [FULLSCREEN_VERTEX_SHADER, 198, 0x7ef7477d],

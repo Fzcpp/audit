@@ -123,6 +123,8 @@ test('air-web-boot sources stay browser-safe: zero node: imports, host globals, 
         || spec.startsWith('../air-composite/')
         || spec.startsWith('../air-svg/')
         || spec.startsWith('../air-runtime/render-plan-')
+        || spec === '../air-render/shaders.mjs'
+        || spec === '../air-render/parallel-link.mjs'
         || spec.startsWith('../viewport-env/');
       assert.ok(allowed, `${name} has disallowed relative import ${spec}`);
     }
