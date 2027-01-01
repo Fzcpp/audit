@@ -518,6 +518,72 @@ function readFontFamilyNameFromFile(fontPath) {
   }
 }
 
+/**
+ * 从 TTF/TTC 的 name 表解析 family 名：TTC 取首个 face；nameID 16（排版 family）
+ * 优先于 nameID 1；同一 nameID 下 Windows(platform 3, UTF-16BE) 优先于
+ * Mac(platform 1, latin1) 与 Unicode(platform 0)；Windows 记录优先 en-US(0x409)。
+ * 读盘失败、缺少 name 表、越界或空名一律返回 null，永不抛错阻断构建。
+ */
+export function deriveTtfFamilyName(fontPath) {
+  if (typeof fontPath !== 'string' || fontPath.trim() === '') return null;
+  let bytes;
+  try {
+    bytes = fs.readFileSync(fontPath.trim());
+  } catch (_readError) {
+    return null;
+  }
+  try {
+    if (bytes.length < 12) return null;
+    let base = 0;
+    if (bytes.toString('latin1', 0, 4) === 'ttcf') {
+      if (bytes.length < 16) return null;
+      base = bytes.readUInt32BE(12);
+    }
+    if (base + 12 > bytes.length) return null;
+    const sfntVersion = bytes.readUInt32BE(base);
+    if (sfntVersion !== 0x00010000 && sfntVersion !== 0x4f54544f && sfntVersion !== 0x74727565) return null;
+    const numTables = bytes.readUInt16BE(base + 4);
+    let nameOffset = -1;
+    for (let i = 0; i < numTables; i += 1) {
+      const rec = base + 12 + i * 16;
+      if (rec + 16 > bytes.length) break;
+      if (bytes.toString('latin1', rec, rec + 4) === 'name') {
+        nameOffset = bytes.readUInt32BE(rec + 8);
+        break;
+      }
+    }
+    if (nameOffset < 0 || nameOffset + 6 > bytes.length) return null;
+    const count = bytes.readUInt16BE(nameOffset + 2);
+    const stringOffset = nameOffset + bytes.readUInt16BE(nameOffset + 4);
+    let best = null;
+    for (let i = 0; i < count; i += 1) {
+      const rec = nameOffset + 6 + i * 12;
+      if (rec + 12 > bytes.length) break;
+      const platformId = bytes.readUInt16BE(rec);
+      const encodingId = bytes.readUInt16BE(rec + 2);
+      const languageId = bytes.readUInt16BE(rec + 4);
+      const nameId = bytes.readUInt16BE(rec + 6);
+      if (nameId !== 16 && nameId !== 1) continue;
+      const len = bytes.readUInt16BE(rec + 8);
+      const off = stringOffset + bytes.readUInt16BE(rec + 10);
+      if (len === 0 || off < 0 || off + len > bytes.length) continue;
+      let value = null;
+      if (platformId === 3 || platformId === 0) value = decodeUtf16BeString(bytes, off, len);
+      else if (platformId === 1 && encodingId === 0) value = bytes.toString('latin1', off, off + len);
+      if (value === null) continue;
+      const cleaned = value.replace(/[\u0000-\u001f]/g, '').trim();
+      if (cleaned === '') continue;
+      const platformRank = platformId === 3 ? 0 : platformId === 1 ? 2 : 1;
+      const languageRank = platformId === 3 && languageId !== 0x409 ? 1 : 0;
+      const priority = (nameId === 16 ? 0 : 4) + platformRank + languageRank;
+      if (best === null || priority < best.priority) best = { priority, value: cleaned };
+    }
+    return best !== null ? best.value : null;
+  } catch (_parseError) {
+    return null;
+  }
+}
+
 function buildFontAssetScene({ file, bytes, decoded, codePoints, family, monospace = false }) {
   const scene = {
     file,
@@ -759,13 +825,102 @@ export function buildSceneMetadata({ gameId, title, entry, prebake = null, legac
   return scene;
 }
 
+const HOST_BODY_BACKGROUND_FALLBACK = '#05080f';
+const PURE_BACKGROUND_COLOR_RE = /^(?:#[0-9a-fA-F]{3}|#[0-9a-fA-F]{4}|#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8}|rgba?\(\s*[0-9.%,\s/]+\))$/;
+
+function normalizePureBackgroundColor(rawValue) {
+  if (typeof rawValue !== 'string') return null;
+  let value = rawValue.replace(/\/\*[\s\S]*?\*\//g, ' ').trim();
+  value = value.replace(/\s*!important\s*$/i, '').trim();
+  if (value === '') return null;
+  if (/gradient\s*\(|url\s*\(|var\s*\(/i.test(value)) return null;
+  if (!PURE_BACKGROUND_COLOR_RE.test(value)) return null;
+  return value;
+}
+
+function isHostBodySelector(selector) {
+  const parts = String(selector).split(',').map((part) => part.trim().toLowerCase()).filter((part) => part !== '');
+  if (parts.length === 0) return false;
+  return parts.every((part) => part === 'html' || part === 'body');
+}
+
+/**
+ * 从站点 CSS 文本保守提取宿主页 solid body 背景色：只接受选择器恰为 html / body /
+ * html, body 组合的规则块内的 background / background-color 声明，取值必须是
+ * #rgb / #rgba / #rrggbb / #rrggbbaa 或 rgb()/rgba() 纯色（含 gradient / url / var
+ * 的复杂值一律忽略）；多规则与多声明按出现顺序后者优先，无合法纯色时回退 '#05080f'。
+ */
+export function deriveHostBodyBackgroundColor(cssText) {
+  if (typeof cssText !== 'string' || cssText.trim() === '') return HOST_BODY_BACKGROUND_FALLBACK;
+  const stripped = cssText.replace(/\/\*[\s\S]*?\*\//g, ' ');
+  let resolved = null;
+  const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
+  let match;
+  while ((match = ruleRe.exec(stripped)) !== null) {
+    if (!isHostBodySelector(match[1])) continue;
+    for (const declaration of match[2].split(';')) {
+      const colon = declaration.indexOf(':');
+      if (colon < 0) continue;
+      const property = declaration.slice(0, colon).trim().toLowerCase();
+      if (property !== 'background' && property !== 'background-color') continue;
+      const color = normalizePureBackgroundColor(declaration.slice(colon + 1));
+      if (color !== null) resolved = color;
+    }
+  }
+  return resolved !== null ? resolved : HOST_BODY_BACKGROUND_FALLBACK;
+}
+
+const SITE_HOST_BACKGROUND_CSS_EXTENSIONS = Object.freeze(['.css', '.html', '.htm']);
+const SITE_HOST_BACKGROUND_SCAN_MAX_BYTES = 4 * 1024 * 1024;
+
+// 保守收集站点背景色来源：先按路径序收集 .css 全文，再按路径序收集 HTML 内联 <style>
+// 文本（同一文档内联样式通常位于外链样式之后并覆盖之）。只读盘、不抛错。
+function collectSiteHostBackgroundCssText(siteDir) {
+  if (typeof siteDir !== 'string' || siteDir.trim() === '' || !fs.existsSync(siteDir)) return '';
+  let files;
+  try {
+    files = listFilesSorted(path.resolve(siteDir));
+  } catch (_listError) {
+    return '';
+  }
+  const cssChunks = [];
+  const inlineStyleChunks = [];
+  for (const fileAbs of files) {
+    const ext = path.extname(fileAbs).toLowerCase();
+    if (!SITE_HOST_BACKGROUND_CSS_EXTENSIONS.includes(ext)) continue;
+    let stat;
+    try {
+      stat = fs.statSync(fileAbs);
+    } catch (_statError) {
+      continue;
+    }
+    if (!stat.isFile() || stat.size > SITE_HOST_BACKGROUND_SCAN_MAX_BYTES) continue;
+    let text;
+    try {
+      text = fs.readFileSync(fileAbs, 'utf8');
+    } catch (_readError) {
+      continue;
+    }
+    if (ext === '.css') {
+      cssChunks.push(text);
+    } else {
+      const styleRe = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+      let styleMatch;
+      while ((styleMatch = styleRe.exec(text)) !== null) inlineStyleChunks.push(styleMatch[1]);
+    }
+  }
+  return cssChunks.concat(inlineStyleChunks).join('\n');
+}
+
 /**
  * 渲染 AIR1 浏览器宿主页。所有资源 URL 均为相对宿主页路径，不含绝对 `/src`；
  * 真实 DOM 只有宿主脚本；唯一可见画布由引擎 BrowserHost 创建为 `#air-canvas`。
  */
-export function renderGameIndexHtml({ title, scene }) {
+export function renderGameIndexHtml({ title, scene, backgroundColor = HOST_BODY_BACKGROUND_FALLBACK }) {
   const configJson = escapeJsJson(scene);
   const titleHtml = escapeHtml(title || scene.gameId);
+  const normalizedBackground = normalizePureBackgroundColor(backgroundColor);
+  const hostBodyBackgroundColor = normalizedBackground !== null ? normalizedBackground : HOST_BODY_BACKGROUND_FALLBACK;
   return [
     '<!doctype html>',
     '<html lang="zh-CN">',
@@ -774,7 +929,7 @@ export function renderGameIndexHtml({ title, scene }) {
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     `<title>${titleHtml}</title>`,
     '<link rel="icon" href="data:,">',
-    '<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#05080f}canvas#air-canvas{display:block;width:100vw !important;height:100vh !important}</style>',
+    `<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:${hostBodyBackgroundColor}}canvas#air-canvas{display:block;width:100vw !important;height:100vh !important}</style>`,
     '</head>',
     '<body>',
     '<script>',
@@ -965,7 +1120,11 @@ function buildGameAdapterInternal({
   // 5) 确定性 scene 元数据与 AIR1 宿主页。
   const scene = buildSceneMetadata({ gameId, title, entry, prebake: bakedPrebake.prebake });
   fs.writeFileSync(path.join(gameOut, 'scene.json'), renderSceneText(scene), 'utf8');
-  const indexHtml = renderGameIndexHtml({ title, scene });
+  const indexHtml = renderGameIndexHtml({
+    title,
+    scene,
+    backgroundColor: deriveHostBodyBackgroundColor(collectSiteHostBackgroundCssText(siteDir)),
+  });
   fs.writeFileSync(path.join(gameOut, 'index.html'), indexHtml, 'utf8');
 
   return {
@@ -1118,7 +1277,7 @@ export function main(argv = process.argv.slice(2)) {
       fontFallbackFamilies: opts.fontFallbackFamilies.some((family) => typeof family === 'string')
         ? opts.fontFallbackFamilies.slice()
         : undefined,
-      fontAssetFamily: opts.fontFamily || undefined,
+      fontAssetFamily: opts.fontFamily || deriveTtfFamilyName(opts.font) || undefined,
       noMonoFallback: opts.noMonoFallback === true,
     });
     process.stdout.write(`${JSON.stringify({ game: result.game, ok: true, out: result.out })}\n`);
