@@ -162,6 +162,138 @@ function sstError(message, details = {}) {
   return new StyleKernelError(`style kernel SST1 side tables invalid: ${message}`, STYLE_KERNEL_ERROR.SST1_INVALID, details);
 }
 
+const SIDE_CODEC_MEMO_SOURCE_LIMIT = 4;
+
+const SIDE_CODEC_MEMO_CONTENT_LIMIT = 16;
+
+const sideCodecMemoBySource = new WeakMap();
+
+const sideCodecMemoByContent = new Map();
+
+function sideCodecHashBytes(bytes) {
+  const length = bytes.byteLength;
+  if ((bytes.byteOffset & 3) === 0 && (length & 3) === 0) {
+    const words = new Uint32Array(bytes.buffer, bytes.byteOffset, length >>> 2);
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < words.length; i += 1) {
+      hash ^= words[i];
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return hash >>> 0;
+  }
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < length; i += 1) {
+    hash ^= bytes[i];
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+function sideCodecBytesEqual(a, b) {
+  const length = a.byteLength;
+  if (length !== b.byteLength) return false;
+  if ((a.byteOffset & 3) === 0 && (b.byteOffset & 3) === 0 && (length & 3) === 0) {
+    const wordsA = new Uint32Array(a.buffer, a.byteOffset, length >>> 2);
+    const wordsB = new Uint32Array(b.buffer, b.byteOffset, length >>> 2);
+    for (let i = 0; i < wordsA.length; i += 1) {
+      if (wordsA[i] !== wordsB[i]) return false;
+    }
+    return true;
+  }
+  for (let i = 0; i < length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function rememberSideCodecSource(buffer, key, entry) {
+  if (!isObjectLike(buffer)) return;
+  let map = sideCodecMemoBySource.get(buffer);
+  if (map === undefined) {
+    map = new Map();
+    sideCodecMemoBySource.set(buffer, map);
+  }
+  map.delete(key);
+  map.set(key, entry);
+  while (map.size > SIDE_CODEC_MEMO_SOURCE_LIMIT) {
+    map.delete(map.keys().next().value);
+  }
+}
+
+function memoizeSideCodec(kind, input, variant, compute, clone) {
+  const hash = sideCodecHashBytes(input);
+  const sourceKey = `${kind}:${variant}:${input.byteOffset}:${input.byteLength}:${hash}`;
+  const buffer = input.buffer;
+  const sourceMap = isObjectLike(buffer) ? sideCodecMemoBySource.get(buffer) : undefined;
+  if (sourceMap !== undefined) {
+    const entry = sourceMap.get(sourceKey);
+    if (entry !== undefined && sideCodecBytesEqual(entry.bytes, input)) {
+      sourceMap.delete(sourceKey);
+      sourceMap.set(sourceKey, entry);
+      return clone(entry.value);
+    }
+  }
+  const contentKey = `${kind}:${variant}:${input.byteLength}:${hash}`;
+  const cached = sideCodecMemoByContent.get(contentKey);
+  if (cached !== undefined && sideCodecBytesEqual(cached.bytes, input)) {
+    sideCodecMemoByContent.delete(contentKey);
+    sideCodecMemoByContent.set(contentKey, cached);
+    rememberSideCodecSource(buffer, sourceKey, cached);
+    return clone(cached.value);
+  }
+  const value = compute();
+  const entry = { bytes: input.slice(), value };
+  sideCodecMemoByContent.delete(contentKey);
+  sideCodecMemoByContent.set(contentKey, entry);
+  while (sideCodecMemoByContent.size > SIDE_CODEC_MEMO_CONTENT_LIMIT) {
+    sideCodecMemoByContent.delete(sideCodecMemoByContent.keys().next().value);
+  }
+  rememberSideCodecSource(buffer, sourceKey, entry);
+  return clone(value);
+}
+
+function cloneSideCodecValue(value) {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) out[i] = cloneSideCodecValue(value[i]);
+    return out;
+  }
+  const out = {};
+  for (const key in value) out[key] = cloneSideCodecValue(value[key]);
+  return out;
+}
+
+function cloneStyleExtrasResult(template) {
+  return {
+    version: template.version,
+    flags: template.flags,
+    nodeCount: template.nodeCount,
+    stringCount: template.stringCount,
+    poolBytes: template.poolBytes,
+    rowsOffset: template.rowsOffset,
+    strings: template.strings,
+    rows: template.rows,
+  };
+}
+
+function cloneStyleCustomPropsResult(template) {
+  const byRow = new Map();
+  for (const [rowIndex, rowMap] of template.byRow) {
+    byRow.set(rowIndex, new Map(rowMap));
+  }
+  return {
+    version: template.version,
+    entryCount: template.entryCount,
+    stringCount: template.stringCount,
+    poolBytes: template.poolBytes,
+    poolOffset: template.poolOffset,
+    strings: template.strings,
+    entries: template.entries,
+    byRow,
+  };
+}
+
 class SstReader {
   constructor(bytes) {
     this.bytes = bytes;
@@ -283,6 +415,10 @@ class SstReader {
  */
 function decodeSst1SideTables(bytes) {
   const input = normalizeInputBytes(bytes, 'sideBytes');
+  return memoizeSideCodec('sst1', input, '', () => decodeSst1SideTablesUncached(input), cloneSideCodecValue);
+}
+
+function decodeSst1SideTablesUncached(input) {
   const r = new SstReader(input);
   const magic = r.ascii(4);
   if (magic !== 'SST1') throw sstError(`bad magic ${JSON.stringify(magic)}`, { offset: 0 });
@@ -946,6 +1082,10 @@ function mapUst1SideTables(decoded) {
 
 function decodeUst1SideTables(bytes) {
   const input = normalizeInputBytes(bytes, 'sideBytes');
+  return memoizeSideCodec('ust1', input, '', () => decodeUst1SideTablesUncached(input), cloneSideCodecValue);
+}
+
+function decodeUst1SideTablesUncached(input) {
   let decoded;
   try {
     decoded = decodeUst1(input);
@@ -1070,6 +1210,10 @@ function decodeSct1Utf8(bytes, start, length) {
 
 function decodeSct1ContentTable(bytes) {
   const input = normalizeInputBytes(bytes, 'contentBytes');
+  return memoizeSideCodec('sct1', input, '', () => decodeSct1ContentTableUncached(input), cloneSideCodecValue);
+}
+
+function decodeSct1ContentTableUncached(input) {
   if (input.length < STYLE_KERNEL_SCT1_HEADER_BYTES) {
     throw sct1Error(`truncated header (${input.length} bytes, need ${STYLE_KERNEL_SCT1_HEADER_BYTES})`, {
       byteLength: input.length,
@@ -1602,6 +1746,10 @@ function readScxFiniteF32(view, offset, errorFactory, context) {
 
 function decodeStyleExtrasTable(bytes) {
   const input = normalizeInputBytes(bytes, 'extrasBytes');
+  return memoizeSideCodec('scx1', input, '', () => decodeStyleExtrasTableUncached(input), cloneStyleExtrasResult);
+}
+
+function decodeStyleExtrasTableUncached(input) {
   if (input.length < STYLE_KERNEL_SCX1_HEADER_BYTES) {
     throw scx1Error(`truncated header (${input.length} bytes, need ${STYLE_KERNEL_SCX1_HEADER_BYTES})`, {
       byteLength: input.length,
@@ -1866,6 +2014,11 @@ function decodeStyleExtrasTable(bytes) {
 
 function decodeStyleCustomPropsTable(bytes, expectedNodeCount = undefined) {
   const input = normalizeInputBytes(bytes, 'customPropsBytes');
+  const variant = expectedNodeCount === undefined ? 'u' : `n:${String(expectedNodeCount)}`;
+  return memoizeSideCodec('scr1', input, variant, () => decodeStyleCustomPropsTableUncached(input, expectedNodeCount), cloneStyleCustomPropsResult);
+}
+
+function decodeStyleCustomPropsTableUncached(input, expectedNodeCount = undefined) {
   if (expectedNodeCount !== undefined
     && (typeof expectedNodeCount !== 'number' || !Number.isInteger(expectedNodeCount) || expectedNodeCount < 0)) {
     throw scr1Error(`expectedNodeCount must be a non-negative integer (got ${String(expectedNodeCount)})`, {
