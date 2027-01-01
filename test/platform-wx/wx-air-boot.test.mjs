@@ -1858,7 +1858,7 @@ test('Phase F precompiledRules: byte/ArrayBuffer/view/table normalization reache
     }
   }
 
-  // M453/M508/M226: default kernel style mode requires APR1 bytes; a decoded
+  // M453/M508/M226: the kernel-only style path requires APR1 bytes; a decoded
   // rule table object is rejected fail-closed. The removed mode option key is
   // an unknown option and fails closed via the strict schema allowlist.
   await assert.rejects(
@@ -2327,7 +2327,7 @@ test('M269/M387 boot default fingerprint: unset boot options run the kernel-only
   }
 });
 
-test('M269/M226 boot kernel modes: default kernel style/render-plan path resolves the unified core', async () => {
+test('M269/M226 boot kernel-only: default style/render-plan path resolves the unified core', async () => {
   const renderMock = createMockWx();
   const renderBoot = await createWxAirBoot({
     wx: renderMock.wx,
@@ -2343,7 +2343,7 @@ test('M269/M226 boot kernel modes: default kernel style/render-plan path resolve
     assert.equal(renderBoot.assembly.runtime.getStats().renderPlan.mode, 'kernel', 'runtime render-plan telemetry reports kernel mode');
     const frame = renderBoot.renderFrame(16);
     assert.equal(frame.rendered, true, JSON.stringify(frame));
-    assert.ok(frame.drawCalls >= 1, 'kernel-mode frame submitted WebGL2 draws');
+    assert.ok(frame.drawCalls >= 1, 'kernel-only frame submitted WebGL2 draws');
     const stats = renderBoot.assembly.getStats();
     assert.equal(stats.kernelPlanBuilds, 1, 'render plan built through the kernel adapter');
     assert.equal(stats.kernelFallbacks, 0, 'no silent JS fallback');

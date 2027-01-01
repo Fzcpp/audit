@@ -5,8 +5,8 @@
 // air_core_capabilities() = 0x7ffffffe, 300 exports) so the web boot path
 // stays valid both on the current core-loader (ABI 1..5 profiles) and after
 // the ABI 1-4 retirement (M483):
-//   - default real-assembly init (default kernel render-plan/style modes, no
-//     explicit renderPlanMode) fetches only the dist core candidate and
+//   - default real-assembly init (kernel-only render-plan/style paths, no
+//     explicit mode option) fetches only the dist core candidate and
 //     loads core abi 5 / capabilities 0x7ffffffe;
 //   - boot passes the single candidate profile `abi: [5]` to the core loader;
 //   - retired ABI v4 / v3 core artifacts, a synthetic abi 3/4 probe on a full
@@ -148,7 +148,7 @@ test('M503/M518 boot core ABI pins: core-loader v5 constants match committed dis
   assert.equal(probe.air_core_capabilities() >>> 0, CORE_CAPABILITY_BITS_V5.KNOWN_MASK);
 });
 
-test('M503/M518 default boot init (default kernel mode) loads real dist core abi 5 / caps 0x7ffffffe and fetches only the dist URL', async () => {
+test('M503/M518 default boot init (kernel-only default) loads real dist core abi 5 / caps 0x7ffffffe and fetches only the dist URL', async () => {
   const calls = [];
   const envBundle = createFakeEnv({ gl: createMockGL2({}) });
   let boot;
@@ -197,12 +197,12 @@ test('M503/M518 default boot init (default kernel mode) loads real dist core abi
         abiVersion: 5,
       },
     );
-    assert.equal(diag.renderPlan.mode, 'kernel', 'render-plan telemetry reports kernel mode (not js)');
+    assert.equal(diag.renderPlan.mode, 'kernel', 'render-plan telemetry reports kernel mode');
     assert.equal('renderPlanMode' in diag, false, 'terminal diagnostics expose no renderPlanMode knob');
     assert.equal('styleKernelMode' in diag, false, 'terminal diagnostics expose no styleKernelMode knob');
 
     const frame = boot.render(16);
-    assert.equal(frame.rendered, true, 'default kernel-mode boot renders a frame from the ABI v5 core');
+    assert.equal(frame.rendered, true, 'default kernel-only boot renders a frame from the ABI v5 core');
   } finally {
     if (boot) boot.dispose();
   }
