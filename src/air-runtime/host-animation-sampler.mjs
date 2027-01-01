@@ -169,7 +169,10 @@ function coerceRowWords(row, visitIndex, label) {
     if (row.length !== STYLE_STRIDE_WORDS) {
       throw invalidRow(`${label} must be a 128-word StyleRecord v2 row, got ${row.length} words`, { visitIndex, label });
     }
-    out = row.slice();
+    // The input row is read-only for the whole synchronous sample(): the kernel
+    // stages its own copy and the sampler only copies a row before rewriting
+    // word 116 for synthesis, so the caller's Uint32Array is referenced directly.
+    return row;
   } else if (Array.isArray(row) || ArrayBuffer.isView(row)) {
     if (row.length !== STYLE_STRIDE_WORDS) {
       throw invalidRow(`${label} must be a 128-word StyleRecord v2 row, got ${row.length} words`, { visitIndex, label });
@@ -250,6 +253,120 @@ function readProvider(frameInput, primary, alias) {
   return null;
 }
 
+const EMPTY_RECORDS = Object.freeze([]);
+const SHORTHAND_CACHE_LIMIT = 128;
+const KEYFRAMES_CACHE_LIMIT = 256;
+const SYNTHESIS_ENTRY_LIMIT = 256;
+
+function keyframeNamesSignature(names) {
+  return names.map((name) => name.toLowerCase()).sort().join('\u0000');
+}
+
+function memoGet(map, key, compute, limit) {
+  if (map.has(key)) return map.get(key);
+  const value = compute();
+  if (map.size >= limit) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+  map.set(key, value);
+  return value;
+}
+
+// Shorthand parsing results are shared across visits and frames, so the memo
+// hands out a frozen copy of the parsed record list. Anything that needs a
+// playState override goes through the uncached resolve path instead.
+function immutableRecords(records) {
+  if (!Array.isArray(records)) return records;
+  const out = new Array(records.length);
+  for (let i = 0; i < records.length; i += 1) {
+    const record = records[i];
+    out[i] = record && typeof record === 'object' && !Array.isArray(record)
+      ? Object.freeze({ ...record })
+      : record;
+  }
+  return Object.freeze(out);
+}
+
+function validStructuredAnimationRecords(records) {
+  if (records === undefined || records === null) return false;
+  const list = Array.isArray(records) ? records : [records];
+  return list.length > 0 && list.every((record) => record && typeof record === 'object' && !Array.isArray(record));
+}
+
+function validStructuredTransitionRecords(records) {
+  if (!Array.isArray(records) || records.length === 0) return false;
+  return records.every((record) => record && typeof record === 'object' && !Array.isArray(record));
+}
+
+function hasStructuredAnimationSource(style, styleMeta) {
+  if (style === null || typeof style !== 'object') return false;
+  let raw = style.animations;
+  if (raw === undefined && style.animationStyle && typeof style.animationStyle === 'object') {
+    raw = style.animationStyle.animations;
+  }
+  if (raw === undefined || raw === null) {
+    const metaAnim = styleMeta && styleMeta.animationStyle;
+    if (metaAnim && Array.isArray(metaAnim.animations) && metaAnim.animations.length > 0) {
+      raw = metaAnim.animations;
+    }
+  }
+  return validStructuredAnimationRecords(raw);
+}
+
+function hasStructuredTransitionSource(style, styleMeta) {
+  if (style === null || typeof style !== 'object') return false;
+  if (style.transitions !== undefined && style.transitions !== null) return true;
+  if (style.transitionStyle && typeof style.transitionStyle === 'object'
+    && style.transitionStyle.transitions !== undefined && style.transitionStyle.transitions !== null) {
+    return true;
+  }
+  const metaAnim = styleMeta && styleMeta.animationStyle;
+  return Boolean(metaAnim && Array.isArray(metaAnim.transitions) && metaAnim.transitions.length > 0);
+}
+
+// Stable identity of the pure record list a synthesized animations row is
+// built from: two visits with equal record values (e.g. the same shorthand
+// resolved on every element of a frame) share one synthesized UST1 row.
+// Record signature strings are memoized per (frozen) record array so repeated
+// frames with the same shorthand or keyframe records do not re-serialize.
+const recordSignatureCache = new WeakMap();
+
+function listSignature(list) {
+  const cached = recordSignatureCache.get(list);
+  if (cached !== undefined) return cached;
+  let signature;
+  try {
+    signature = JSON.stringify(list.map((record) => (record && typeof record === 'object' ? record : String(record))));
+  } catch (_signatureError) {
+    return null;
+  }
+  recordSignatureCache.set(list, signature);
+  return signature;
+}
+
+function recordsRowSignature(animations, transitions) {
+  const a = listSignature(animations);
+  if (a === null) return null;
+  const t = listSignature(transitions);
+  if (t === null) return null;
+  return `${a}\u0000${t}`;
+}
+
+function animationRowKey(row) {
+  if (!row || !Array.isArray(row.entries)) return null;
+  return JSON.stringify(row.entries.map((entry) => [
+    Number(entry.entryKind), Number(entry.keyframesRef), Number(entry.propertyId),
+    Number(entry.duration), Number(entry.delay),
+    Number(entry.easingKind), Number(entry.easingKeyword),
+    Number(entry.bezierX1), Number(entry.bezierY1), Number(entry.bezierX2), Number(entry.bezierY2),
+    Number(entry.stepsCount), Number(entry.stepsPosition),
+    Number(entry.iterationKind), Number(entry.iterationCount),
+    Number(entry.direction), Number(entry.fillMode), Number(entry.playState),
+    Array.isArray(entry.easingStops) ? entry.easingStops.map(Number) : [],
+  ]));
+}
+
 function createHostAnimationSamplerInternal(adapter, options = {}) {
   const animV2Supported = adapter.animV2Supported === true;
   const session = adapter.createSession();
@@ -286,6 +403,14 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
   const pauseElapsedScratch = [];
   const keyframeNamesScratch = new Set();
   const transitionStructuredScratch = { transitions: null };
+  // Bounded memos for pure string/object-keyed parse results: shorthand
+  // animation/transition strings (easing + timing parsing through the value
+  // core) and KEY1 keyframe blobs keyed by the referenced name set.
+  const animationShorthandCache = new Map();
+  const transitionShorthandCache = new Map();
+  const rowAnimStyleCache = new WeakMap();
+  let synthesisDoc = null;
+  let synthesisDocBase = null;
 
   function ensureOpen() {
     if (disposed) {
@@ -311,13 +436,71 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     }
   }
 
-  function keyframesWordsFor(lookup, names) {
-    const signature = names.map((name) => name.toLowerCase()).sort().join('\u0000');
-    if (keyframesCache.has(signature)) return keyframesCache.get(signature);
-    const spec = keyframesFromLookup(lookup, names);
-    const words = spec.keyframes.length === 0 ? null : encodeKey1Keyframes(spec);
-    keyframesCache.set(signature, words);
-    return words;
+  function keyframesWordsFor(lookup, names, signature) {
+    return memoGet(keyframesCache, signature, () => {
+      const spec = keyframesFromLookup(lookup, names);
+      return spec.keyframes.length === 0 ? null : encodeKey1Keyframes(spec);
+    }, KEYFRAMES_CACHE_LIMIT);
+  }
+
+  function decodeVisitAnimationStyleCached(row, tables) {
+    if ((row[WORD_ANIMATIONS_REF] >>> 0) === 0) return null;
+    const ref = row[WORD_ANIMATIONS_REF] >>> 0;
+    const hit = rowAnimStyleCache.get(row);
+    if (hit !== undefined && hit.ref === ref && hit.tables === tables) return hit.style;
+    const style = decodeVisitAnimationStyle(row, tables);
+    // WeakMap entries are bounded by row identity; the ref/tables check keeps a
+    // reused row buffer correct when word 116 or the tables object changes.
+    rowAnimStyleCache.set(row, { ref, tables, style });
+    return style;
+  }
+
+  function resolveVisitAnimationRecords(style, styleMeta, structured) {
+    if (!structured && !hasStructuredAnimationSource(style, styleMeta)) {
+      if (style !== null && typeof style.animation === 'string' && style.animation.trim().length > 0) {
+        const psRaw = style.animationPlayState !== undefined
+          ? style.animationPlayState
+          : style['animation-play-state'];
+        const psKey = psRaw === undefined || psRaw === null
+          ? ''
+          : (Array.isArray(psRaw) ? psRaw.map((s) => String(s)).join('\u0001') : String(psRaw));
+        const key = `${style.animation}\u0000${psKey}`;
+        const cached = memoGet(animationShorthandCache, key, () => {
+          const resolved = resolveAnimationRecordsForStyle(style);
+          return Array.isArray(resolved) ? immutableRecords(resolved) : null;
+        }, SHORTHAND_CACHE_LIMIT);
+        return {
+          effectiveStyle: style,
+          records: cached === null ? EMPTY_RECORDS : cached,
+          hasAny: cached !== null && cached.length > 0,
+        };
+      }
+      return { effectiveStyle: style, records: EMPTY_RECORDS, hasAny: false };
+    }
+    let effectiveStyle = style;
+    if (structured) {
+      const records = structured.animations !== undefined ? structured.animations : structured;
+      if (records && (Array.isArray(records) || typeof records === 'object')) {
+        effectiveStyle = style !== null ? { ...style, animations: records } : { animations: records };
+      }
+    }
+    const resolvedRecords = resolveAnimationRecordsForStyle(effectiveStyle);
+    return {
+      effectiveStyle,
+      records: Array.isArray(resolvedRecords) ? resolvedRecords : EMPTY_RECORDS,
+      hasAny: Array.isArray(resolvedRecords),
+    };
+  }
+
+  function resolveTransitionRecordsCached(style, styleMeta, transitionStructured) {
+    if (transitionStructured === null && !hasStructuredTransitionSource(style, styleMeta)
+      && style !== null && typeof style.transition === 'string' && style.transition.trim().length > 0) {
+      return memoGet(transitionShorthandCache, style.transition, () => {
+        const resolved = resolveTransitionRecordsForStyle(style, null);
+        return Array.isArray(resolved) ? immutableRecords(resolved) : null;
+      }, SHORTHAND_CACHE_LIMIT);
+    }
+    return resolveTransitionRecordsForStyle(style, transitionStructured);
   }
 
   function sample(frameInput) {
@@ -387,21 +570,12 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     if (animationSamplingActive && keyframesLookup !== null) resetKeyframesCacheIfLookupChanged(keyframesLookup);
 
     let ust1Words = ust1WordsFor(effectiveTables);
-    let synthesisDoc = null;
-    let synthesizedRows = 0;
-    function animationRowKey(row) {
-      if (!row || !Array.isArray(row.entries)) return null;
-      return JSON.stringify(row.entries.map((entry) => [
-        Number(entry.entryKind), Number(entry.keyframesRef), Number(entry.propertyId),
-        Number(entry.duration), Number(entry.delay),
-        Number(entry.easingKind), Number(entry.easingKeyword),
-        Number(entry.bezierX1), Number(entry.bezierY1), Number(entry.bezierX2), Number(entry.bezierY2),
-        Number(entry.stepsCount), Number(entry.stepsPosition),
-        Number(entry.iterationKind), Number(entry.iterationCount),
-        Number(entry.direction), Number(entry.fillMode), Number(entry.playState),
-        Array.isArray(entry.easingStops) ? entry.easingStops.map(Number) : [],
-      ]));
+    if (synthesisDoc !== null && synthesisDocBase !== ust1Words) {
+      synthesisDoc = null;
+      synthesisDocBase = null;
     }
+    let synthesizedRows = 0;
+    let synthesisTouched = false;
     function ensureSynthesisDoc() {
       if (synthesisDoc !== null) return synthesisDoc;
       const decoded = decodeOutputSideTables(ust1Words);
@@ -428,6 +602,8 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
         styleCount: Number.isFinite(Number(decoded.styleCount)) ? Number(decoded.styleCount) : 0,
         dirty: false,
         animationRowIds,
+        packedWords: null,
+        entryCache: new Map(),
         intern(text) {
           const key = String(text);
           if (stringIds.has(key)) return stringIds.get(key);
@@ -436,6 +612,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
           return strings.length;
         },
       };
+      synthesisDocBase = ust1Words;
       return synthesisDoc;
     }
 
@@ -469,9 +646,9 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       const style = isObjectLike(visit.style) && !Array.isArray(visit.style) ? visit.style : null;
       const styleMeta = style !== null ? styleV2MetaOf(style) : null;
       const metaAnimationStyle = styleMeta && styleMeta.animationStyle ? styleMeta.animationStyle : null;
-      const rowAnimStyle = decodeVisitAnimationStyle(row, visitTables) || metaAnimationStyle;
-      const rowAnimations = rowAnimStyle && Array.isArray(rowAnimStyle.animations) ? rowAnimStyle.animations : [];
-      const rowTransitions = rowAnimStyle && Array.isArray(rowAnimStyle.transitions) ? rowAnimStyle.transitions : [];
+      const rowAnimStyle = decodeVisitAnimationStyleCached(row, visitTables) || metaAnimationStyle;
+      const rowAnimations = rowAnimStyle && Array.isArray(rowAnimStyle.animations) ? rowAnimStyle.animations : EMPTY_RECORDS;
+      const rowTransitions = rowAnimStyle && Array.isArray(rowAnimStyle.transitions) ? rowAnimStyle.transitions : EMPTY_RECORDS;
 
       // Animations: row word 116 > animationStyleOf provider > style shorthand
       // (structured records win over the shorthand inside resolveAnimationRecordsForStyle).
@@ -490,16 +667,11 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       const hasShorthand = styleAnimationShorthand || rowAnimations.length > 0;
       const hasAnimationInput = hasShorthand || Boolean(structured);
       let effectiveStyle = style;
-      if (structured) {
-        const records = structured.animations !== undefined ? structured.animations : structured;
-        if (records && (Array.isArray(records) || typeof records === 'object')) {
-          effectiveStyle = style !== null ? { ...style, animations: records } : { animations: records };
-        }
-      }
-      let animationRecords = [];
+      let animationRecords = EMPTY_RECORDS;
       if (hasAnimationInput) {
-        const resolvedRecords = resolveAnimationRecordsForStyle(effectiveStyle);
-        if (Array.isArray(resolvedRecords)) animationRecords = resolvedRecords;
+        const resolved = resolveVisitAnimationRecords(style, styleMeta, structured);
+        effectiveStyle = resolved.effectiveStyle;
+        if (resolved.hasAny) animationRecords = resolved.records;
       }
 
       // Transitions: row transition entries > transitionStyleOf provider >
@@ -518,7 +690,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
             transitionStructured = null;
           }
         }
-        transitionRecords = resolveTransitionRecordsForStyle(style, transitionStructured);
+        transitionRecords = resolveTransitionRecordsCached(style, styleMeta, transitionStructured);
       }
 
       if (animationSamplingActive && animationRecords.length > 0) {
@@ -567,22 +739,33 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       // Synthesize a UST1 animations row when the resolver row lacks the
       // records the kernel must sample (provider / shorthand fallback, or
       // transition records absent from a row that only carries animations).
-      const kernelAnimationRecords = animationSamplingActive ? animationRecords : [];
+      const kernelAnimationRecords = animationSamplingActive ? animationRecords : EMPTY_RECORDS;
       const kernelTransitionRecords = transitionSamplingActive && Array.isArray(transitionRecords)
         ? transitionRecords
-        : [];
+        : EMPTY_RECORDS;
       const animationsFromRow = kernelAnimationRecords.length > 0 && rowAnimations.length > 0;
       const transitionsFromRow = kernelTransitionRecords.length === 0 || rowTransitions.length > 0;
       let kernelRow = row;
       if ((kernelAnimationRecords.length > 0 && !animationsFromRow)
         || (kernelTransitionRecords.length > 0 && !transitionsFromRow)) {
         const doc = ensureSynthesisDoc();
-        const synthesized = buildAnimationsRowEntries(
-          { animations: kernelAnimationRecords, transitions: kernelTransitionRecords },
-          doc.intern,
-        );
+        synthesisTouched = true;
+        const recordKey = recordsRowSignature(kernelAnimationRecords, kernelTransitionRecords);
+        let cachedEntry = recordKey !== null ? doc.entryCache.get(recordKey) : undefined;
+        if (cachedEntry === undefined) {
+          const built = buildAnimationsRowEntries(
+            { animations: kernelAnimationRecords, transitions: kernelTransitionRecords },
+            doc.intern,
+          );
+          cachedEntry = { synthesized: built, rowKey: built !== null ? animationRowKey(built) : null };
+          if (recordKey !== null) {
+            if (doc.entryCache.size >= SYNTHESIS_ENTRY_LIMIT) doc.entryCache.clear();
+            doc.entryCache.set(recordKey, cachedEntry);
+          }
+        }
+        const synthesized = cachedEntry.synthesized;
+        const rowKey = cachedEntry.rowKey;
         if (synthesized !== null) {
-          const rowKey = animationRowKey(synthesized);
           let rowId = rowKey !== null ? doc.animationRowIds.get(rowKey) : undefined;
           if (rowId === undefined) {
             doc.tables.animations = doc.tables.animations.concat([synthesized]);
@@ -638,12 +821,16 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       visitStates.push(state);
     }
 
-    if (synthesisDoc !== null && synthesisDoc.dirty) {
-      ust1Words = packUst1SideTables({
-        tables: synthesisDoc.tables,
-        strings: synthesisDoc.strings,
-        styleCount: synthesisDoc.styleCount,
-      });
+    if (synthesisDoc !== null && synthesisTouched) {
+      if (synthesisDoc.dirty || synthesisDoc.packedWords === null) {
+        synthesisDoc.packedWords = packUst1SideTables({
+          tables: synthesisDoc.tables,
+          strings: synthesisDoc.strings,
+          styleCount: synthesisDoc.styleCount,
+        });
+        synthesisDoc.dirty = false;
+      }
+      ust1Words = synthesisDoc.packedWords;
     }
 
     // Keyframes: set only when the referenced name set changes (mirrors the JS
@@ -652,8 +839,8 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     let keyframesWords = null;
     if (animationSamplingActive) {
       const names = [...keyframeNames];
-      keyframesWords = names.length === 0 ? null : keyframesWordsFor(keyframesLookup, names);
       const signature = names.slice().sort().join('\u0000');
+      keyframesWords = names.length === 0 ? null : keyframesWordsFor(keyframesLookup, names, keyframeNamesSignature(names));
       if (keyframesWords !== sessionKeyframes || signature !== sessionKeyframesSignature) {
         if (keyframesWords !== null) session.setKeyframes(keyframesWords);
         sessionKeyframes = keyframesWords;
