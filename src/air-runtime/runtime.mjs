@@ -967,6 +967,9 @@ export function planBackdropDrawSegments(plan, options = undefined) {
   let inBackdropRun = false;
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
+    if (excludedGroupIndices !== null && excludedGroupIndices.has(i)) {
+      continue;
+    }
     if (isBackdropBlurRenderItem(item)) {
       current.backdropItems.push({ item, itemIndex: i });
       inBackdropRun = true;
@@ -984,10 +987,6 @@ export function planBackdropDrawSegments(plan, options = undefined) {
       // items — never draw items and never a segment boundary. The group
       // descriptor mirror (`plan.groups`, full-plan indices) rides every
       // segment's composite ctx through `compositeCtx.groups`.
-      continue;
-    }
-    if (excludedGroupIndices !== null && excludedGroupIndices.has(i)) {
-      // Group content is drawn into its group FBO by applyGroups(ctx).
       continue;
     }
     if (inBackdropRun) {
@@ -4479,7 +4478,21 @@ export function createAirRuntime(deps) {
           if (settledResult) return adaptLayoutResult(node, ctx, settledResult);
         }
       }
-      const callOptionsForm = () => method.call(thisArg, layoutOptionsFor(node, ctx));
+      const callOptionsForm = () => {
+        const baseOptions = layoutOptionsFor(node, ctx);
+        const result = method.call(thisArg, baseOptions);
+        if (result && Array.isArray(result.lines) && result.lines.length > 1
+          && typeof baseOptions.maxWidth === 'number' && Number.isFinite(baseOptions.maxWidth) && baseOptions.maxWidth > 0) {
+          const containerWidth = containingContentWidth(node);
+          if (Number.isFinite(containerWidth) && containerWidth > baseOptions.maxWidth + 1) {
+            try {
+              const wideResult = method.call(thisArg, { ...baseOptions, maxWidth: containerWidth });
+              if (wideResult && Array.isArray(wideResult.lines) && wideResult.lines.length === 1) return wideResult;
+            } catch (_wideLayoutError) { /* keep original wrapped result */ }
+          }
+        }
+        return result;
+      };
       const callLegacyForm = () => method.call(thisArg, node, ctx);
       const attempts = optionsFirst
         ? [callOptionsForm, callLegacyForm]
@@ -6075,7 +6088,7 @@ export function createAirRuntime(deps) {
       // (drawMs falls back to null without one).
       const drawT0 = renderer ? readNow() : null;
       let drawStats = null;
-      let frameInstanceCount = drawPacked ? drawPacked.instanceCount : 0;
+      let frameInstanceCount = drawSegments ? 0 : (drawPacked ? drawPacked.instanceCount : 0);
       let drawCallsTotal = 0;
       let groupDrawCalls = 0;
       const drawSegmentPart = (segmentPlan, segmentPacked, segmentInstanceCount, segmentIndex) => {
@@ -6093,15 +6106,15 @@ export function createAirRuntime(deps) {
           drawStats = segStats;
         }
         if (segStats && Number.isInteger(segStats.instanceCount) && segStats.instanceCount >= 0) {
-          frameInstanceCount = segStats.instanceCount;
+          frameInstanceCount += segStats.instanceCount;
         } else {
-          frameInstanceCount = segmentInstanceCount;
+          frameInstanceCount += segmentInstanceCount;
         }
         return segStats;
       };
       if (drawSegments) {
-        // Segment views are slice-relative (mirroring sliceDrawPlanView): each
-        // segment packs/draws its own instances with local ordinals.
+        // Segment views are slice-relative: each segment packs and draws only its
+        // own items with local ordinals, once per frame (no cumulative VBO replay).
         // M765 P1-2: beginFrame/endFrame run ONCE for the whole segmented
         // frame. The real WebGL2 renderer clears on every beginFrame
         // (default clear:true) and resets/restores frame state on endFrame,
@@ -6111,48 +6124,6 @@ export function createAirRuntime(deps) {
         const segmentPackOptions = basePackOptions.target instanceof Float32Array
           ? { ...basePackOptions, target: undefined }
           : basePackOptions;
-        // Cumulative pack for the whole segmented frame: each segment's
-        // instances are copied to a running offset so the real renderer's
-        // single instance VBO (rewritten from offset 0 on every drawPlan)
-        // never replays only the last segment. One begin/end frame.
-        let cumulativePacked = null;
-        let cumulativeOffset = 0;
-        const packSegmentCumulative = (segPlan) => {
-          const segPacked = packRenderPlan(segPlan, segmentPackOptions);
-          const count = segPacked.instanceCount;
-          if (count === 0) {
-            return { packed: segPacked, instanceCount: 0, offset: cumulativeOffset };
-          }
-          const needed = (cumulativeOffset + count) * INSTANCE_STRIDE_FLOATS;
-          if (!cumulativePacked || cumulativePacked.buffer.length < needed) {
-            const grown = new Float32Array(Math.max(needed, cumulativePacked ? cumulativePacked.buffer.length * 2 : needed));
-            if (cumulativePacked) grown.set(cumulativePacked.buffer);
-            cumulativePacked = { ...segPacked, buffer: grown };
-          }
-          cumulativePacked.buffer.set(segPacked.buffer.subarray(0, count * INSTANCE_STRIDE_FLOATS), cumulativeOffset * INSTANCE_STRIDE_FLOATS);
-          cumulativePacked.instanceCount = cumulativeOffset + count;
-          cumulativePacked.floatLength = cumulativePacked.instanceCount * INSTANCE_STRIDE_FLOATS;
-          cumulativePacked.byteLength = cumulativePacked.floatLength * 4;
-          const view = {
-            ...cumulativePacked,
-            buffer: cumulativePacked.buffer.subarray(0, cumulativePacked.instanceCount * INSTANCE_STRIDE_FLOATS),
-            instanceCount: cumulativePacked.instanceCount,
-            floatLength: cumulativePacked.instanceCount * INSTANCE_STRIDE_FLOATS,
-            byteLength: cumulativePacked.instanceCount * INSTANCE_STRIDE_FLOATS * 4,
-            gradTable: segPlan.gradTable || cumulativePacked.gradTable || null,
-          };
-          if (Array.isArray(segPlan.items)) {
-            // Cumulative replay: meta must align with the cumulative buffer
-            // (earlier segments + this one), not just this segment.
-            const priorItems = cumulativePacked._m765Items || [];
-            const allItems = priorItems.concat(segPlan.items);
-            cumulativePacked._m765Items = allItems;
-            view.meta = allItems;
-          }
-          const result = { packed: view, instanceCount: view.instanceCount, offset: cumulativeOffset };
-          cumulativeOffset += count;
-          return result;
-        };
         const segBegin = (segmentPlan, segmentPacked) => {
           if (renderer && typeof renderer.beginFrame === 'function') {
             renderer.beginFrame({ plan: segmentPlan, packed: segmentPacked, viewport, timestamp, segmentIndex: 0 });
@@ -6186,9 +6157,9 @@ export function createAirRuntime(deps) {
               segDrawPacked = drawPacked;
               segInstanceCount = segDrawPacked.instanceCount;
             } else {
-              const cum = packSegmentCumulative(segPlan);
-              segDrawPacked = cum.packed;
-              segInstanceCount = cum.instanceCount;
+              const segPackedOwn = packRenderPlan(segPlan, segmentPackOptions);
+              segDrawPacked = { ...segPackedOwn, meta: segPlan.items };
+              segInstanceCount = segDrawPacked.instanceCount;
             }
             if (!frameOpened) {
               segBegin(segDrawPlan, segDrawPacked);
@@ -6197,7 +6168,7 @@ export function createAirRuntime(deps) {
               segRebegin(segDrawPlan, segDrawPacked);
             }
             drawSegmentPart(
-              wholeDraw ? segDrawPlan : { ...segDrawPlan, items: drawPlan.items },
+              segDrawPlan,
               segDrawPacked,
               segInstanceCount,
               segIndex,

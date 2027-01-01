@@ -5242,49 +5242,30 @@ export function createAirGameBoot(input = {}) {
       updateSceneDrawDiagnostics(planArg, packedArg, ctxArg, segmentIndex, timestamp, totalItems, viewEnd, graph);
 
       if (segmentIndex !== null) {
-        // Cumulative backdrop-replay segments: each drawPlan call carries a running packed
-        // prefix of the full draw items. Emit only the not-yet-emitted range [emitted, viewEnd)
-        // and insert the game node pass at the scene graph's canvas position if it falls here.
-        if (segmentIndex === 0) frame.emitted = 0;
-        const start = Number.isInteger(frame.emitted) ? Math.max(0, Math.min(frame.emitted, viewEnd)) : 0;
-        if (start >= viewEnd) {
-          if (!frame.gameDone && insertionRaw <= start) runGamePass(timestamp);
+        // Slice-local segments: each drawPlan call carries only this segment's items
+        // and packed instances ([0, viewEnd) in segment-local coordinates). Draw
+        // [0, viewEnd) once without replaying earlier segments; insert the game
+        // node pass once at its scene graph position.
+        frame.emitted = viewEnd;
+        if (viewEnd === 0) {
+          if (!frame.gameDone) runGamePass(timestamp);
           return { drawCalls: 0, instanceCount: 0 };
         }
-        let result;
-        if (!frame.gameDone && insertionRaw <= viewEnd) {
-          if (insertionRaw > start) {
-            const pre = sliceDrawPlanView(planArg, packedArg, start, insertionRaw);
+        if (!frame.gameDone) {
+          let result;
+          if (insertionRaw > 0) {
+            const pre = sliceDrawPlanView(planArg, packedArg, 0, insertionRaw);
             result = originalDrawPlan.call(this, pre.plan, pre.packed, ctxArg);
           }
           runGamePass(timestamp);
           if (disposed) return result === undefined ? undefined : result;
           if (insertionRaw < viewEnd) {
-            const post = sliceDrawPlanView(planArg, packedArg, Math.max(insertionRaw, start), viewEnd);
+            const post = sliceDrawPlanView(planArg, packedArg, insertionRaw, viewEnd);
             result = originalDrawPlan.call(this, post.plan, post.packed, ctxArg);
           }
-          frame.emitted = viewEnd;
           return result === undefined ? { drawCalls: 0, instanceCount: 0 } : result;
         }
-        const skipPrefix = frame.gameDone ? insertionRaw : start;
-        const sliceStart = Math.max(start, skipPrefix);
-        if (sliceStart > 0) {
-          stats.segmentPrefixSkips += 1;
-          stats.segmentPrefixSkippedInstances += sliceStart;
-        }
-        if (sliceStart >= viewEnd) {
-          frame.emitted = viewEnd;
-          backdropGates.lastLaterSegmentSkipStart = start;
-          backdropGates.lastLaterSegmentSkipEnd = viewEnd;
-          return { drawCalls: 0, instanceCount: 0 };
-        }
-        const view = sliceDrawPlanView(planArg, packedArg, sliceStart, viewEnd);
-        result = originalDrawPlan.call(this, view.plan, view.packed, ctxArg);
-        frame.emitted = viewEnd;
-        backdropGates.lastLaterSegmentSkipStart = sliceStart;
-        backdropGates.lastLaterSegmentSkipEnd = viewEnd;
-        backdropGates.totalInstancesDrawnEstimate = Math.max(0, viewEnd - sliceStart);
-        return result;
+        return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
       }
 
       // Segment-less draw: split at the scene pass graph's game node position.
