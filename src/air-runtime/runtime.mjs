@@ -2091,9 +2091,13 @@ export function createAirRuntime(deps) {
       return null;
     };
     const pseudoRowFor = (node, entry) => {
+      // Mirror render-plan-core readPseudoRow precedence so layout and paint
+      // agree: the caller descriptor hook row (getPseudoStyle/getPseudoBox
+      // styleRecordV2) wins over the resolver pseudo row; the resolver row is
+      // the fallback when the descriptor carries no host-sampled row.
+      if (isHostSampledRowLike(entry.styleRecordV2)) return entry.styleRecordV2;
       const row = styleRecordV2Of(node, entry.pseudo);
       if (isHostSampledRowLike(row)) return row;
-      if (isHostSampledRowLike(entry.styleRecordV2)) return entry.styleRecordV2;
       return null;
     };
     const visitNode = (node) => {
