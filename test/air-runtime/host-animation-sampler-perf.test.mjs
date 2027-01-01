@@ -1,20 +1,33 @@
-// M471: host-animation-sampler per-frame allocation + empty transition walk.
+// M471: host-animation-sampler per-frame allocation reduction.
 //
-// `sample()` used to run the full kernel transition walk whenever `timeMs` was
-// finite, even for pages with no transition records at all. The sampler now
-// drops the TRANSITIONS sample flag while the frame has no transition records
-// and the session's transition registry has never held a track, and reuses
-// per-frame scratch containers instead of allocating them every frame.
+// `sample()` used to allocate fresh temporary containers on every frame
+// (viewport literal, rows / kernelRows / nodeRows / visitStates / pauseElapsed
+// arrays, a keyframe-name Set, per-visit node + state objects, a `{ transitions }`
+// wrapper). Those internal containers are now pooled on the sampler instance and
+// reused across frames; the returned contract still owns fresh per-frame maps
+// and fresh kernel output rows.
+//
+// An earlier revision also dropped the kernel TRANSITIONS sample flag on frames
+// with no transition records. That was reverted: the anim kernel's transition
+// registry is session-persistent state, and `registry.advance` seeds/refreshes
+// the per-(node_id, pseudo) computed baseline on every frame even when the frame
+// has no transition records. Skipping quiet frames silently dropped a transition
+// introduced after a quiet frame.
 //
 // Pins:
-//   - a frame with `timeMs` but zero transition records returns the exact
-//     slow-path contract (fields, counters, stats flags and sampled rows);
-//   - repeated identical frames stay numerically stable and never alias a
+//   - the review's 3-frame A/B repro: quiet frame -> frame that adds a
+//     transition and changes opacity -> later frame; the transition must start
+//     and interpolate exactly as on the base revision;
+//   - quiet frames with changing computed values keep refreshing the registry
+//     baseline before a transition is introduced;
+//   - TRANSITIONS is passed to the kernel on every frame while the transition
+//     channel is active, including frames with no transition records;
+//   - repeated identical frames are numerically stable and never alias a
 //     returned row into later frames;
-//   - providers are queried exactly once per visit per frame (no amplification
-//     across frames);
-//   - adding a transition to a visit updates the very next frame;
-//   - fail-closed row validation still runs on the empty-transition shortcut.
+//   - providers are queried once per visit per frame;
+//   - pooled scratch objects are allocated once per visit slot and reused on
+//     later frames;
+//   - fail-closed row validation is unaffected.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -95,6 +108,12 @@ function rev3Row(opacity = 1) {
   return row;
 }
 
+function opacityOf(contract, node) {
+  const hit = contract.rowOf(node, null);
+  assert.ok(hit && hit.row instanceof Uint32Array, 'sampled row returned');
+  return f32Of(hit.row[WORD_OPACITY_VALUE]);
+}
+
 function snapshot(contract, nodes) {
   return {
     active: contract.active,
@@ -109,34 +128,143 @@ function snapshot(contract, nodes) {
   };
 }
 
-test('M471 empty-transition frame matches the slow-path contract and rows', () => {
+// Captures the flags word handed to `air_anim_sample` so the test can assert the
+// TRANSITIONS bit is never dropped for a stateful session.
+function instrumentedCore() {
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
+  const real = instance.exports;
+  const sampleFlags = [];
+  const exportsObj = { memory: real.memory };
+  for (const key of Object.keys(real)) {
+    if (key === 'memory') continue;
+    exportsObj[key] = key === 'air_anim_sample'
+      ? (...args) => {
+        sampleFlags.push(args[6]);
+        return real[key](...args);
+      }
+      : real[key];
+  }
+  return { core: { exports: exportsObj, memory: real.memory }, sampleFlags };
+}
+
+test('M471 quiet frame -> transition + property change starts and interpolates (review 3-frame repro)', () => {
+  const tables = emptyTables();
+  const node = { nodeId: 11, nodeType: 1 };
+  const { core, sampleFlags } = instrumentedCore();
+  const sampler = createHostAnimationSampler({ core });
+  try {
+    const frame = (timeMs, opacity, style) => sampler.sample({
+      visits: [{ node, styleRecordV2: rev3Row(opacity), style }],
+      tables,
+      timeMs,
+    });
+
+    // Frame 0: quiet, no transition record. Must still advance the kernel
+    // registry so the baseline entry is seeded.
+    const f0 = frame(0, 1, {});
+    assert.ok(Math.abs(opacityOf(f0, node) - 1) < 1e-6, 'f0 opacity 1');
+    assert.equal(f0.transitionMeta.count, 1);
+    assert.equal(f0.transitionMeta.runningCount, 0);
+    assert.equal(f0.transitionMeta.trackCount, 0);
+    assert.equal(f0.transitionMeta.startedCount, 0);
+
+    // Frame 1: transition appears and opacity changes 1 -> 0.2 in the same
+    // frame. Base behaviour: paints the before-change value (1) and starts the
+    // transition track.
+    const f1 = frame(100, 0.2, { transition: 'opacity 400ms linear' });
+    assert.ok(Math.abs(opacityOf(f1, node) - 1) < 1e-6, `f1 opacity before-change 1, got ${opacityOf(f1, node)}`);
+    assert.equal(f1.transitionMeta.count, 1);
+    assert.equal(f1.transitionMeta.runningCount, 1, 'f1 runningCount 1');
+    assert.equal(f1.transitionMeta.trackCount, 1, 'f1 trackCount 1');
+    assert.equal(f1.transitionMeta.startedCount, 1, 'f1 startedCount 1');
+    assert.equal(f1.transitionMeta.retargetedCount, 0);
+    assert.equal(f1.transitionMeta.settledCount, 0);
+    assert.equal(f1.stats.flags, 14, 'stats.flags keeps the logical channel mask');
+
+    // Frame 2: 200ms into a 400ms transition => halfway between 1 and 0.2.
+    const f2 = frame(300, 0.2, { transition: 'opacity 400ms linear' });
+    assert.ok(Math.abs(opacityOf(f2, node) - 0.6) < 1e-5, `f2 opacity 0.6, got ${opacityOf(f2, node)}`);
+    assert.equal(f2.transitionMeta.runningCount, 1, 'f2 runningCount 1');
+    assert.equal(f2.transitionMeta.trackCount, 1, 'f2 trackCount 1');
+    assert.equal(f2.transitionMeta.startedCount, 0);
+    assert.equal(f2.transitionMeta.settledCount, 0);
+
+    // Every sampled frame must carry the TRANSITIONS bit (1 << 1) plus CONTEXT
+    // | METADATA (12), the quiet frame included. The adapter's session-creation
+    // capability probe (flags 8, no CONTEXT bit) is filtered out.
+    const frameFlags = sampleFlags.filter((flags) => (flags & 4) !== 0);
+    assert.deepEqual(frameFlags, [14, 14, 14], 'kernel sample flags per frame');
+    assert.ok(frameFlags.every((flags) => (flags & 2) !== 0), 'TRANSITIONS bit kept on every frame');
+  } finally {
+    sampler.dispose();
+  }
+});
+
+test('M471 quiet frames with changing computed values refresh the registry baseline before a transition', () => {
+  const tables = emptyTables();
+  const node = { nodeId: 11, nodeType: 1 };
+  const transitionStyle = { transition: 'opacity 400ms linear' };
+  const sampler = createHostAnimationSampler({ core: CORE });
+  try {
+    const frame = (timeMs, opacity, style) => sampler.sample({
+      visits: [{ node, styleRecordV2: rev3Row(opacity), style }],
+      tables,
+      timeMs,
+    });
+
+    // Quiet frames with changing computed values (1 -> 0.8 -> 0.5), no
+    // transition record yet: each must update the registry baseline.
+    const q0 = frame(0, 1, {});
+    const q1 = frame(50, 0.8, {});
+    const q2 = frame(100, 0.5, {});
+    assert.ok(Math.abs(opacityOf(q0, node) - 1) < 1e-6, 'q0 opacity 1');
+    assert.ok(Math.abs(opacityOf(q1, node) - 0.8) < 1e-6, 'q1 opacity 0.8');
+    assert.ok(Math.abs(opacityOf(q2, node) - 0.5) < 1e-6, 'q2 opacity 0.5');
+    for (const quiet of [q0, q1, q2]) {
+      assert.equal(quiet.transitionMeta.runningCount, 0);
+      assert.equal(quiet.transitionMeta.trackCount, 0);
+      assert.equal(quiet.transitionMeta.startedCount, 0);
+    }
+
+    // Transition appears with opacity 0.5 -> 0.2: the diff must run against the
+    // last quiet computed value (0.5), not a stale earlier baseline.
+    const t1 = frame(150, 0.2, transitionStyle);
+    assert.ok(Math.abs(opacityOf(t1, node) - 0.5) < 1e-6, `t1 opacity 0.5, got ${opacityOf(t1, node)}`);
+    assert.equal(t1.transitionMeta.runningCount, 1);
+    assert.equal(t1.transitionMeta.startedCount, 1);
+    assert.equal(t1.transitionMeta.trackCount, 1);
+    assert.equal(t1.transitionMeta.settledCount, 0);
+
+    // 200ms into a 400ms transition 0.5 -> 0.2 => 0.35.
+    const t2 = frame(350, 0.2, transitionStyle);
+    assert.ok(Math.abs(opacityOf(t2, node) - 0.35) < 1e-5, `t2 opacity 0.35, got ${opacityOf(t2, node)}`);
+    assert.equal(t2.transitionMeta.runningCount, 1);
+    assert.equal(t2.transitionMeta.startedCount, 0);
+    assert.equal(t2.transitionMeta.trackCount, 1);
+
+    // Settled at 0.2.
+    const t3 = frame(650, 0.2, transitionStyle);
+    assert.ok(Math.abs(opacityOf(t3, node) - 0.2) < 1e-6, `t3 opacity 0.2, got ${opacityOf(t3, node)}`);
+    assert.equal(t3.transitionMeta.runningCount, 0);
+    assert.equal(t3.transitionMeta.trackCount, 0);
+    assert.equal(t3.transitionMeta.settledCount, 1);
+  } finally {
+    sampler.dispose();
+  }
+});
+
+test('M471 empty-transition frame keeps the full slow-path contract and rows', () => {
   const tables = emptyTables();
   const nodes = Array.from({ length: 8 }, (_, i) => ({ nodeId: i + 1, nodeType: 1 }));
   const row = rev3Row(1);
   const visits = nodes.map((node) => ({ node, styleRecordV2: row, style: {} }));
-  const fast = createHostAnimationSampler({ core: CORE });
-  const slow = createHostAnimationSampler({ core: CORE });
+  const sampler = createHostAnimationSampler({ core: CORE });
   try {
-    // Prime the slow sampler with one transition record so its persistent
-    // transition registry is live and the measured frame runs the full
-    // transition walk. Node 9001 is absent from the measured frame, so it
-    // only affects the registry, not the sampled rows or counters.
-    slow.sample({
-      visits: [{
-        node: { nodeId: 9001, nodeType: 1 },
-        styleRecordV2: rev3Row(1),
-        style: { transition: 'opacity 400ms linear' },
-      }],
-      tables,
-      timeMs: 0,
-    });
-    const fastOut = fast.sample({ visits, tables, timeMs: 100 });
-    const slowOut = slow.sample({ visits, tables, timeMs: 100 });
-    assert.deepEqual(snapshot(fastOut, nodes), snapshot(slowOut, nodes), 'shortcut frame equals slow-path frame');
-    assert.equal(fastOut.active, true);
-    assert.equal(fastOut.sideTables, null);
-    assert.equal(fastOut.animationMeta, null);
-    assert.deepEqual(fastOut.transitionMeta, {
+    const out = sampler.sample({ visits, tables, timeMs: 100 });
+    assert.equal(out.active, true);
+    assert.equal(out.sideTables, null);
+    assert.equal(out.animationMeta, null);
+    assert.deepEqual(out.transitionMeta, {
       count: nodes.length,
       runningCount: 0,
       trackCount: 0,
@@ -146,7 +274,7 @@ test('M471 empty-transition frame matches the slow-path contract and rows', () =
       timeMs: 100,
       originMs: 0,
     });
-    assert.deepEqual(fastOut.stats, {
+    assert.deepEqual(out.stats, {
       sampledRows: nodes.length,
       overridesApplied: 0,
       metadataAvailable: 1,
@@ -157,7 +285,7 @@ test('M471 empty-transition frame matches the slow-path contract and rows', () =
       timeMs: 100,
       startMs: 0,
     });
-    const hit = fastOut.rowOf(nodes[0]);
+    const hit = out.rowOf(nodes[0]);
     assert.ok(hit && hit.row instanceof Uint32Array, 'sampled row returned');
     assert.equal(hit.row.length, 128);
     assert.equal(hit.row[STYLE_V2_WORD.SCHEMA_REV], 3);
@@ -167,10 +295,9 @@ test('M471 empty-transition frame matches the slow-path contract and rows', () =
       STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT,
       'rev3 extras bit preserved',
     );
-    assert.equal(fastOut.rowOf(nodes[0], '::before'), null, 'missing pseudo visit stays null');
+    assert.equal(out.rowOf(nodes[0], '::before'), null, 'missing pseudo visit stays null');
   } finally {
-    fast.dispose();
-    slow.dispose();
+    sampler.dispose();
   }
 });
 
@@ -237,56 +364,35 @@ test('M471 providers are queried exactly once per visit per frame', () => {
   }
 });
 
-test('M471 adding a transition to a visit updates the next frame', () => {
+test('M471 pooled per-visit scratch is allocated once and reused on later frames', () => {
   const tables = emptyTables();
-  const node = { nodeId: 11, nodeType: 1 };
+  const nodes = Array.from({ length: 6 }, (_, i) => ({ nodeId: i + 1, nodeType: 1 }));
+  const row = rev3Row(1);
+  const visits = nodes.map((node) => ({ node, styleRecordV2: row, style: {} }));
   const sampler = createHostAnimationSampler({ core: CORE });
   try {
-    const quiet = sampler.sample({
-      visits: [{ node, styleRecordV2: rev3Row(1), style: {} }],
-      tables,
-      timeMs: 0,
-    });
-    assert.equal(quiet.transitionMeta.count, 1);
-    assert.equal(quiet.transitionMeta.runningCount, 0);
-    assert.equal(quiet.transitionMeta.trackCount, 0);
-    assert.ok(Math.abs(f32Of(quiet.rowOf(node).row[WORD_OPACITY_VALUE]) - 1) < 1e-6, 'quiet opacity 1');
+    const first = sampler.sample({ visits, tables, timeMs: 0 });
+    const afterFirst = sampler.report().stats;
+    // 6 node-row slots + 6 visit-state slots allocated on the first frame.
+    assert.equal(afterFirst.scratchAllocations, nodes.length * 2, 'one allocation per visit slot');
+    assert.equal(afterFirst.scratchReuses, 0, 'nothing reused on the first frame');
+    assert.equal(first.stats.sampledRows, nodes.length);
 
-    const frame = (timeMs, opacity, style) => sampler.sample({
-      visits: [{ node, styleRecordV2: rev3Row(opacity), style }],
-      tables,
-      timeMs,
-    });
-    // Transition style appears: the next frame registers the baseline track.
-    const baseline = frame(0, 1, { transition: 'opacity 400ms linear' });
-    assert.equal(baseline.transitionMeta.count, 1);
-    assert.ok(Math.abs(f32Of(baseline.rowOf(node).row[WORD_OPACITY_VALUE]) - 1) < 1e-6, 'baseline opacity 1');
-
-    const started = frame(100, 0.2, { transition: 'opacity 400ms linear' });
-    assert.equal(started.transitionMeta.count, 1);
-    assert.ok(started.transitionMeta.trackCount >= 1, 'transition track registered on the next frame');
-    assert.ok(
-      Math.abs(f32Of(started.rowOf(node).row[WORD_OPACITY_VALUE]) - 1) < 1e-6,
-      'change frame paints before-change value',
-    );
-
-    const mid = frame(300, 0.2, { transition: 'opacity 400ms linear' });
-    assert.ok(mid.transitionMeta.runningCount >= 1, 'mid-transition frame reports a running transition');
-    const midOpacity = f32Of(mid.rowOf(node).row[WORD_OPACITY_VALUE]);
-    assert.ok(Math.abs(midOpacity - 0.6) < 1e-5, `mid opacity ${midOpacity}`);
-
-    const settled = frame(700, 0.2, { transition: 'opacity 400ms linear' });
-    assert.equal(settled.transitionMeta.runningCount, 0);
-    assert.ok(
-      Math.abs(f32Of(settled.rowOf(node).row[WORD_OPACITY_VALUE]) - 0.2) < 1e-6,
-      'settled opacity 0.2',
-    );
+    const frames = 5;
+    for (let f = 1; f <= frames; f += 1) {
+      const out = sampler.sample({ visits, tables, timeMs: f * 16 });
+      assert.equal(out.stats.sampledRows, nodes.length);
+    }
+    const afterFrames = sampler.report().stats;
+    assert.equal(afterFrames.scratchAllocations, nodes.length * 2, 'no new scratch objects after the first frame');
+    assert.equal(afterFrames.scratchReuses, nodes.length * 2 * frames, 'both slots reused every later frame');
+    assert.equal(afterFrames.frames, frames + 1);
   } finally {
     sampler.dispose();
   }
 });
 
-test('M471 empty-transition shortcut keeps fail-closed row validation', () => {
+test('M471 fail-closed row validation is unaffected by scratch reuse', () => {
   const tables = emptyTables();
   const node = { nodeId: 3, nodeType: 1 };
   const sampler = createHostAnimationSampler({ core: CORE });
@@ -296,14 +402,14 @@ test('M471 empty-transition shortcut keeps fail-closed row validation', () => {
     assert.throws(
       () => sampler.sample({ visits: [{ node, styleRecordV2: rev4 }], tables, timeMs: 0 }),
       (err) => err && err.code === 'HOST_SAMPLER_KERNEL',
-      'rev4 row rejected on the shortcut path',
+      'rev4 row rejected',
     );
     const badBit = rev3Row(1);
     badBit[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] = (1 << 21) | STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT;
     assert.throws(
       () => sampler.sample({ visits: [{ node, styleRecordV2: badBit }], tables, timeMs: 0 }),
       (err) => err && err.code === 'HOST_SAMPLER_KERNEL',
-      'rev3 reserved bit 21 rejected on the shortcut path',
+      'rev3 reserved bit 21 rejected',
     );
     // A failed frame must not leave stale scratch state for the next sample.
     const ok = sampler.sample({ visits: [{ node, styleRecordV2: rev3Row(1) }], tables, timeMs: 0 });
@@ -311,6 +417,7 @@ test('M471 empty-transition shortcut keeps fail-closed row validation', () => {
     assert.equal(ok.stats.sampledRows, 1);
     assert.equal(ok.transitionMeta.count, 1);
     assert.equal(ok.transitionMeta.runningCount, 0);
+    assert.equal(ok.rowOf(node).row[WORD_OPACITY_VALUE], f32Bits(1));
   } finally {
     sampler.dispose();
   }
