@@ -105,6 +105,16 @@ function strictFiniteNumber(value) {
 // out a copy so callers can never mutate the cached entry.
 const SEPARABLE_KERNEL_CACHE = new Map();
 const SEPARABLE_KERNEL_CACHE_MAX = 256;
+// Frozen single-tap result shared by every degenerate kernel; public callers
+// only ever receive copies (cached.slice() or a fresh [1]).
+const SINGLE_TAP_KERNEL = Object.freeze([1]);
+
+function cacheSetBounded(cache, key, value) {
+  if (cache.size >= SEPARABLE_KERNEL_CACHE_MAX) {
+    cache.delete(cache.keys().next().value);
+  }
+  cache.set(key, value);
+}
 
 export function buildSeparableKernel(sigma, radius) {
   // Only genuine finite-number inputs may hit the cache: a string-keyed
@@ -112,15 +122,15 @@ export function buildSeparableKernel(sigma, radius) {
   // garbage the strict validator below rejects (m1014).
   const cacheable = (typeof sigma === 'number' || sigma === undefined || sigma === null)
     && (typeof radius === 'number' || radius === undefined);
-  if (!cacheable) return computeSeparableKernel(sigma, radius);
+  if (!cacheable) {
+    const values = computeSeparableKernel(sigma, radius);
+    return values === SINGLE_TAP_KERNEL ? [1] : values;
+  }
   const cacheKey = `${sigma}|${radius}`;
   const cached = SEPARABLE_KERNEL_CACHE.get(cacheKey);
   if (cached !== undefined) return cached.slice();
   const weights = computeSeparableKernel(sigma, radius);
-  if (SEPARABLE_KERNEL_CACHE.size >= SEPARABLE_KERNEL_CACHE_MAX) {
-    SEPARABLE_KERNEL_CACHE.clear();
-  }
-  SEPARABLE_KERNEL_CACHE.set(cacheKey, weights);
+  cacheSetBounded(SEPARABLE_KERNEL_CACHE, cacheKey, weights);
   return weights.slice();
 }
 
@@ -129,27 +139,28 @@ export function buildSeparableKernel(sigma, radius) {
 // frame). The cached Float32Array is shared read-only: WebGL uniform
 // uploads never mutate the source array, and the mock records a copy.
 // Public buildSeparableKernel keeps its copy-per-call contract above.
+// M769: the upload memo is keyed on the exact (sigma, radius) inputs and
+// built straight from the float64 kernel computation, so a cache miss no
+// longer copies the float64 weights and converts them twice; eviction drops
+// only the oldest entry instead of clearing the whole map.
 const SEPARABLE_KERNEL_UPLOAD_CACHE = new Map();
 
 export function buildSeparableKernelUpload(sigma, radius) {
   const cacheable = (typeof sigma === 'number' || sigma === undefined || sigma === null)
     && (typeof radius === 'number' || radius === undefined);
-  if (!cacheable) return new Float32Array(buildSeparableKernel(sigma, radius));
+  if (!cacheable) return new Float32Array(computeSeparableKernel(sigma, radius));
   const cacheKey = `${sigma}|${radius}`;
   const cached = SEPARABLE_KERNEL_UPLOAD_CACHE.get(cacheKey);
   if (cached !== undefined) return cached;
-  const uploaded = new Float32Array(buildSeparableKernel(sigma, radius));
-  if (SEPARABLE_KERNEL_UPLOAD_CACHE.size >= SEPARABLE_KERNEL_CACHE_MAX) {
-    SEPARABLE_KERNEL_UPLOAD_CACHE.clear();
-  }
-  SEPARABLE_KERNEL_UPLOAD_CACHE.set(cacheKey, uploaded);
+  const uploaded = new Float32Array(computeSeparableKernel(sigma, radius));
+  cacheSetBounded(SEPARABLE_KERNEL_UPLOAD_CACHE, cacheKey, uploaded);
   return uploaded;
 }
 
 function computeSeparableKernel(sigma, radius) {
   const s = strictFiniteNumber(sigma);
   if (sigma === undefined || sigma === null || (Number.isFinite(s) && s <= 0)) {
-    return [1];
+    return SINGLE_TAP_KERNEL;
   }
   if (!Number.isFinite(s)) {
     throw new RangeError(`buildSeparableKernel: sigma must be finite, got ${String(sigma)}`);
@@ -167,7 +178,7 @@ function computeSeparableKernel(sigma, radius) {
   if (r > MAX_GAUSSIAN_KERNEL_RADIUS) {
     throw new RangeError(`buildSeparableKernel: radius ${r} exceeds maximum ${MAX_GAUSSIAN_KERNEL_RADIUS}`);
   }
-  if (r === 0) return [1];
+  if (r === 0) return SINGLE_TAP_KERNEL;
   const weights = new Array(2 * r + 1);
   let sum = 0;
   for (let i = -r; i <= r; i += 1) {
@@ -180,22 +191,27 @@ function computeSeparableKernel(sigma, radius) {
     weights[i + r] = w;
     sum += w;
   }
-  if (!Number.isFinite(sum) || sum <= 0) return [1];
-  for (let i = 0; i < weights.length; i += 1) {
+  if (!Number.isFinite(sum) || sum <= 0) return SINGLE_TAP_KERNEL;
+  const n = weights.length;
+  for (let i = 0; i < n; i += 1) {
     weights[i] = weights[i] / sum;
   }
-  const half = (weights.length - 1) >> 1;
+  const half = (n - 1) >> 1;
   for (let i = 1; i <= half; i += 1) {
     const sym = (weights[half - i] + weights[half + i]) / 2;
     weights[half - i] = sym;
     weights[half + i] = sym;
   }
-  const sum2 = weights.reduce((a, b) => a + b, 0);
-  if (!Number.isFinite(sum2)) return [1];
-  const centerIdx = half;
-  weights[centerIdx] += 1 - sum2;
-  if (weights.every((w) => Number.isFinite(w))) return weights;
-  return [1];
+  // Plain loops instead of reduce/every closures: this runs per frame on
+  // every gaussian blur item and the array helpers allocated per call (M769).
+  let sum2 = 0;
+  for (let i = 0; i < n; i += 1) sum2 += weights[i];
+  if (!Number.isFinite(sum2)) return SINGLE_TAP_KERNEL;
+  weights[half] += 1 - sum2;
+  for (let i = 0; i < n; i += 1) {
+    if (!Number.isFinite(weights[i])) return SINGLE_TAP_KERNEL;
+  }
+  return weights;
 }
 
 export function buildDualKawasePasses(blurPx, levels = 2, baseSize, options = {}) {
