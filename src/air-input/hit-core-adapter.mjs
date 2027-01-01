@@ -536,15 +536,20 @@ export function createHitCoreAdapter(options) {
     }
   }
 
+  const packOptionsCache = new WeakMap();
+
   function packOptionsOf(input) {
+    if (!input || typeof input !== 'object') return {};
+    const cached = packOptionsCache.get(input);
+    if (cached !== undefined) return cached;
     const out = {};
-    if (!input || typeof input !== 'object') return out;
     if (typeof input.getLayoutOf === 'function') out.getLayoutOf = input.getLayoutOf;
     if (typeof input.styleOf === 'function') out.styleOf = input.styleOf;
     if (typeof input.boxExtrasOf === 'function') out.boxExtrasOf = input.boxExtrasOf;
     if (typeof input.getBoxExtras === 'function') out.getBoxExtras = input.getBoxExtras;
     if (input.sideTables !== undefined) out.sideTables = input.sideTables;
     if (typeof input.getSideTables === 'function') out.getSideTables = input.getSideTables;
+    packOptionsCache.set(input, out);
     return out;
   }
 
@@ -796,7 +801,7 @@ export function createHitCoreAdapter(options) {
     const activeScene = packAndUpload(doc, packOptionsOf(input), expectedToken);
     const result = runTest(activeScene, x, y, false);
     if (result.hitRows.length === 0) return null;
-    return { target: result.hits[0], path: result.path.slice() };
+    return { target: result.hits[0], path: result.path };
   }
 
   function collectHitElementsAtPoint(docOrInput, x, y, options) {
