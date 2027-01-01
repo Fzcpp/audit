@@ -10231,6 +10231,7 @@ function decodeKernelOutputs(out) {
       texturePages: [...drawPageSet].sort((a, b) => a - b),
     };
     let drawInstances = out.instances;
+    let drawItemInstanceRanges = null;
     if (s2iAvailable) {
       // M394 S2i: the kernel-expanded stream is compacted for the draw view by
       // concatenating each draw item's instance range in draw-map order.
@@ -10239,10 +10240,19 @@ function decodeKernelOutputs(out) {
         drawInstanceTotal += itemInstanceRanges[src * ITEM_INSTANCE_RANGE_STRIDE_U32 + 1] >>> 0;
       }
       drawInstances = new Float32Array(drawInstanceTotal * INSTANCE_STRIDE_FLOATS);
+      // M853 A1b: draw-order per-item instance ranges for the compacted
+      // drawPacked stream (contiguous starts, counts copied from the source
+      // item rows, rows summing to drawPacked.instanceCount).
+      drawItemInstanceRanges = new Uint32Array(drawSources.length * ITEM_INSTANCE_RANGE_STRIDE_U32);
       let drawCursor = 0;
-      for (const src of drawSources) {
+      let drawRangeStart = 0;
+      for (let d = 0; d < drawSources.length; d += 1) {
+        const src = drawSources[d];
         const start = itemInstanceRanges[src * ITEM_INSTANCE_RANGE_STRIDE_U32] >>> 0;
         const count = itemInstanceRanges[src * ITEM_INSTANCE_RANGE_STRIDE_U32 + 1] >>> 0;
+        drawItemInstanceRanges[d * ITEM_INSTANCE_RANGE_STRIDE_U32] = drawRangeStart;
+        drawItemInstanceRanges[d * ITEM_INSTANCE_RANGE_STRIDE_U32 + 1] = count;
+        drawRangeStart += count;
         drawInstances.set(
           out.instances.subarray(
             start * INSTANCE_STRIDE_FLOATS,
@@ -10271,7 +10281,13 @@ function decodeKernelOutputs(out) {
       gradTable: out.gradTable,
     };
     if (out.clipTable) drawPacked.clipTable = out.clipTable;
-    if (s2iAvailable) drawPacked.instanceStream = KERNEL_EXPANDED_INSTANCE_STREAM;
+    if (s2iAvailable) {
+      drawPacked.instanceStream = KERNEL_EXPANDED_INSTANCE_STREAM;
+      if (drawItemInstanceRanges !== null) {
+        drawPacked.itemInstanceRanges = drawItemInstanceRanges;
+        drawPacked.itemInstanceRangeCount = drawSources.length;
+      }
+    }
   }
   const batches = decodeBatchRows(out.batchWords);
   packed.batches = batches;
