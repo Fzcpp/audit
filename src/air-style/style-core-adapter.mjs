@@ -112,6 +112,15 @@ export const STYLE_CORE_SIDE_TABLE_KINDS = SIDE_TABLE_KIND;
 // the row; rows decoded from other sources (JS emitter, binary UST1) carry no
 // entry and read as `undefined`.
 const STYLE_CORE_ROW_INDEX = new WeakMap();
+const NODE_ERROR_INFO_CACHE = new Map();
+
+function describeStyleCoreNodeErrorCached(rowCode) {
+  const cached = NODE_ERROR_INFO_CACHE.get(rowCode);
+  if (cached !== undefined) return cached;
+  const info = describeStyleCoreNodeError(rowCode);
+  if (NODE_ERROR_INFO_CACHE.size < 64) NODE_ERROR_INFO_CACHE.set(rowCode, info);
+  return info;
+}
 
 /** Record the 0-based kernel row index for a sliced StyleRecord v2 row. */
 export function setStyleCoreRowIndex(words, index) {
@@ -1412,6 +1421,7 @@ function makeStyleCoreAdapter(binding) {
     const buffer = bufferNow();
     const records = new Array(nodeCount);
     const errors = new Array(nodeCount);
+    const nodeErrors = [];
     if (nodeCount > 0) {
       const recordWords = nodeCount * STYLE_CORE_RECORD_WORDS;
       const recordBytes = recordWords * 4;
@@ -1455,13 +1465,23 @@ function makeStyleCoreAdapter(binding) {
       } catch (error) {
         throw abiViolation('record typed views could not be created', { cause: error });
       }
-      for (let i = 0; i < nodeCount; i += 1) {
-        const row = flat.slice(i * STYLE_CORE_RECORD_WORDS, (i + 1) * STYLE_CORE_RECORD_WORDS);
-        // M531: tag the row with its 0-based kernel node index (the exact
-        // index the clip refbox map keys on) before it leaves the adapter.
+      const words = STYLE_CORE_RECORD_WORDS;
+      for (let i = 0, offset = 0; i < nodeCount; i += 1, offset += words) {
+        const row = flat.slice(offset, offset + words);
         setStyleCoreRowIndex(row, i);
         records[i] = row;
-        errors[i] = errorView[i] >>> 0;
+        const rowCode = errorView[i] >>> 0;
+        errors[i] = rowCode;
+        if (rowCode !== 0) {
+          const info = describeStyleCoreNodeErrorCached(rowCode);
+          nodeErrors.push(Object.freeze({
+            nodeIndex: i,
+            code: rowCode,
+            name: info.name,
+            errorCode: info.errorCode,
+            message: info.message,
+          }));
+        }
       }
     }
 
@@ -1478,7 +1498,8 @@ function makeStyleCoreAdapter(binding) {
         });
       }
       try {
-        sideBytes = new Uint8Array(buffer, sidePtr, sideLen).slice();
+        sideBytes = new Uint8Array(sideLen);
+        sideBytes.set(new Uint8Array(buffer, sidePtr, sideLen));
       } catch (error) {
         throw abiViolation('side-table dump view could not be created', { ptr: sidePtr, length: sideLen, cause: error });
       }
@@ -1487,20 +1508,6 @@ function makeStyleCoreAdapter(binding) {
     const sideRowCounts = new Array(STYLE_CORE_SIDE_TABLE_COUNT);
     for (let kind = 0; kind < STYLE_CORE_SIDE_TABLE_COUNT; kind += 1) {
       sideRowCounts[kind] = callU32_2('air_style_side_row_count', handle, kind);
-    }
-
-    const nodeErrors = [];
-    for (let i = 0; i < errors.length; i += 1) {
-      const rowCode = errors[i];
-      if (rowCode === 0) continue;
-      const info = describeStyleCoreNodeError(rowCode);
-      nodeErrors.push(Object.freeze({
-        nodeIndex: i,
-        code: rowCode,
-        name: info.name,
-        errorCode: info.errorCode,
-        message: info.message,
-      }));
     }
 
     return {

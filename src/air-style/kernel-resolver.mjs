@@ -1702,6 +1702,48 @@ function buildFacade(options, binding) {
     treeUploadCache.rulesGeneration = -1;
   }
 
+  // M840: bounded LRU of pure kernel resolutions keyed by (rules generation,
+  // cacheable context key, exact AST1 bytes). `resolve_all` in the Rust style
+  // kernel depends only on (rules, decoded AST1 tree), so non-empty HUD
+  // `textContent` edits (which encode to the same AST1 bytes because AST1 only
+  // carries `NODE_FLAG_HAS_TEXT`, never text characters) skip `air_style_resolve`,
+  // `readOutputs` and side-table / SCT1 / SGP1 decoding on byte-identical passes.
+  const RESOLVE_CACHE_LIMIT = 8;
+  const RESOLVE_CACHE_MAX_TREE_BYTES = 8 * 1024 * 1024;
+  const resolveLruCache = new Map();
+
+  function clearResolveCache() {
+    resolveLruCache.clear();
+  }
+
+  function isDirtyPassRequest(kind, options) {
+    if (kind === 'dirty') return true;
+    if (!options || typeof options !== 'object') return false;
+    const dirty = options.dirtyNodes;
+    if (dirty === undefined || dirty === null) return false;
+    if (typeof dirty.length === 'number') return dirty.length > 0;
+    if (typeof dirty.size === 'number') return dirty.size > 0;
+    return true;
+  }
+
+  function isResolveCacheEligible(options, contextKey, treeBytes) {
+    if (!contextKey.cacheable || treeBytes.length > RESOLVE_CACHE_MAX_TREE_BYTES) return false;
+    // Only known-benign options may reuse a memoized kernel resolution.
+    // Callers passing custom/extra option fields (e.g. animation sampling
+    // hooks or per-call overrides) always take the live WASM resolve path.
+    if (options && typeof options === 'object') {
+      for (const key of Object.keys(options)) {
+        if (key === 'viewport' || key === 'env' || key === 'media' || key === 'pseudoStates'
+          || key === 'allowNodeErrors' || key === 'dirtyNodes' || key === 'timestamp'
+          || key === 'root') {
+          continue;
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
   // M460: bounded LRU of decoded side-table graphs keyed by content
   // fingerprint. See `sideBytesFingerprint` / `freezeSideTablesDeep`.
   const sideTableCache = new Map();
@@ -1863,6 +1905,8 @@ function buildFacade(options, binding) {
       setTreeSkipCount: 0,
       sideTableDecodeCount: 0,
       sideTableCacheHitCount: 0,
+      resolveMemoHitCount: 0,
+      resolveMemoMissCount: 0,
     },
   };
 
@@ -2197,7 +2241,31 @@ function buildFacade(options, binding) {
     };
   }
 
-  function resolveSnapshot(root, options, allowOverride) {
+  function cacheEntryMatchesNodes(entry, entries, pseudoEntries) {
+    const elementNodes = entry.elementNodes;
+    const elementIndexes = entry.elementIndexes;
+    let ei = 0;
+    for (let i = 0; i < entries.length; i += 1) {
+      const e = entries[i];
+      if (!e.isElement) continue;
+      if (ei >= elementNodes.length || elementNodes[ei] !== e.node || elementIndexes[ei] !== e.index) return false;
+      ei += 1;
+    }
+    if (ei !== elementNodes.length) return false;
+    const pseudoNodes = entry.pseudoNodes;
+    const pseudoNames = entry.pseudoNames;
+    if (pseudoNodes.length !== pseudoEntries.length) return false;
+    for (let i = 0; i < pseudoEntries.length; i += 1) {
+      const p = pseudoEntries[i];
+      const name = p.normalizedPseudo !== null && p.normalizedPseudo !== undefined
+        ? p.normalizedPseudo
+        : normalizePseudoElement(p.pseudo);
+      if (pseudoNodes[i] !== p.node || pseudoNames[i] !== name) return false;
+    }
+    return true;
+  }
+
+  function resolveSnapshot(root, options, allowOverride, resolveKind = 'tree') {
     assertActive('resolve');
     if (!root || typeof root !== 'object') {
       throw resolverError('style kernel resolver: resolve root must be an object node', STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS, { key: 'root' });
@@ -2225,17 +2293,55 @@ function buildFacade(options, binding) {
     } catch (err) {
       throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.TREE_INVALID, 'style kernel resolver: AST1 tree encoding failed');
     }
-    try {
-      if (uploadTreeOnSession(state.session, treeBytes)) {
-        state.stats.setTreeUploadCount += 1;
-      } else {
-        state.stats.setTreeSkipCount += 1;
+    const allowNodeErrors = allowOverride === true
+      || (allowOverride === undefined && defaultAllowNodeErrors)
+      || (allowOverride === undefined && opts.allowNodeErrors === true);
+
+    const cacheEligible = isResolveCacheEligible(opts, contextKey, treeBytes);
+    const useResolveMemo = isDirtyPassRequest(resolveKind, opts);
+    const treeHash = treeBytesHash(treeBytes);
+    let cacheKey = null;
+    let cacheEntry = null;
+    if (cacheEligible) {
+      cacheKey = `${rulesGeneration}:${contextKey.key}:${treeHash}:${treeBytes.length}`;
+      const candidate = useResolveMemo ? resolveLruCache.get(cacheKey) : undefined;
+      if (candidate
+        && candidate.rulesGeneration === rulesGeneration
+        && candidate.contextKey === contextKey.key
+        && candidate.treeHash === treeHash
+        && treeBytesEqual(candidate.treeBytes, treeBytes)
+        && (!candidate.hasErrors || allowNodeErrors)) {
+        resolveLruCache.delete(cacheKey);
+        resolveLruCache.set(cacheKey, candidate);
+        cacheEntry = candidate;
       }
-      state.session.resolve();
-    } catch (err) {
-      throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: kernel resolve failed');
     }
-    const { out, sideTables, contentRows } = readOutputsFromSession();
+
+    let out;
+    let sideTables;
+    let contentRows;
+    if (cacheEntry !== null) {
+      out = cacheEntry.out;
+      sideTables = cacheEntry.sideTables;
+      contentRows = cacheEntry.contentRows;
+      state.stats.setTreeSkipCount += 1;
+      state.stats.resolveMemoHitCount += 1;
+    } else {
+      try {
+        if (uploadTreeOnSession(state.session, treeBytes)) {
+          state.stats.setTreeUploadCount += 1;
+        } else {
+          state.stats.setTreeSkipCount += 1;
+        }
+        state.session.resolve();
+      } catch (err) {
+        clearTreeUploadCache();
+        clearResolveCache();
+        throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: kernel resolve failed');
+      }
+      ({ out, sideTables, contentRows } = readOutputsFromSession());
+      state.stats.resolveMemoMissCount += 1;
+    }
     const { entries, pseudoEntries } = collectTreeEntries(root, { pseudoElements: rulePseudoElements });
     const expectedNodeCount = entries.length + pseudoEntries.length;
     if (out.nodeCount !== expectedNodeCount) {
@@ -2245,73 +2351,88 @@ function buildFacade(options, binding) {
         { nodeCount: out.nodeCount, expectedNodeCount },
       );
     }
-    const allowNodeErrors = allowOverride === true
-      || (allowOverride === undefined && defaultAllowNodeErrors)
-      || (allowOverride === undefined && opts.allowNodeErrors === true);
 
-    const stylesV2 = new Map();
-    const elementInfo = new Map();
-    const pseudoByNode = new Map();
-    const nodeErrors = [];
-    const pushError = (entry) => {
-      const info = describeRowError(entry.error);
-      const node = entry.node;
-      const record = Object.freeze({
-        nodeIndex: entry.index,
-        code: entry.error,
-        name: info.name,
-        errorCode: info.errorCode,
-        message: info.message,
-        kind: entry.kind,
-        node,
-        ...(entry.pseudo !== undefined ? { pseudo: entry.pseudo } : {}),
-      });
-      nodeErrors.push(record);
-    };
-    for (const entry of entries) {
-      if (!entry.isElement) continue;
-      const row = out.records[entry.index];
-      const error = (out.errors[entry.index] >>> 0);
-      elementInfo.set(entry.node, { index: entry.index, row, error });
-      if (error === 0) stylesV2.set(entry.node, row);
-      else {
-        stylesV2.set(entry.node, null);
+    let stylesV2;
+    let elementInfo;
+    let pseudoByNode;
+    let nodeErrors;
+    let sgp1ByNode = null;
+    let reusedSnapshotMaps = false;
+    if (cacheEntry !== null && cacheEntryMatchesNodes(cacheEntry, entries, pseudoEntries)) {
+      elementInfo = cacheEntry.elementInfo;
+      pseudoByNode = cacheEntry.pseudoByNode;
+      sgp1ByNode = cacheEntry.sgp1ByNode;
+      nodeErrors = cacheEntry.nodeErrors;
+      stylesV2 = new Map();
+      for (const [node, info] of elementInfo) {
+        stylesV2.set(node, info.error === 0 ? info.row : null);
+      }
+      reusedSnapshotMaps = true;
+    } else {
+      stylesV2 = new Map();
+      elementInfo = new Map();
+      pseudoByNode = new Map();
+      nodeErrors = [];
+      const pushError = (entry) => {
+        const info = describeRowError(entry.error);
         const node = entry.node;
-        pushError({ index: entry.index, error, kind: 'element', node });
-      }
-    }
-    for (const pseudoEntry of pseudoEntries) {
-      const row = out.records[pseudoEntry.index];
-      const error = (out.errors[pseudoEntry.index] >>> 0);
-      const normalizedPseudo = normalizePseudoElement(pseudoEntry.pseudo) || pseudoEntry.normalizedPseudo;
-      if (normalizedPseudo === null) {
-        throw resolverError(
-          `style kernel resolver: invalid pseudo-element name ${JSON.stringify(pseudoEntry.pseudo)} in AST1 tree`,
-          STYLE_KERNEL_RESOLVER_ERROR.TREE_INVALID,
-          { pseudo: pseudoEntry.pseudo },
-        );
-      }
-      let byPseudo = pseudoByNode.get(pseudoEntry.node);
-      if (!byPseudo) {
-        byPseudo = new Map();
-        pseudoByNode.set(pseudoEntry.node, byPseudo);
-      }
-      const resolved = error === 0 && row[0] !== 0;
-      byPseudo.set(normalizedPseudo, {
-        index: pseudoEntry.index,
-        row,
-        error,
-        resolved,
-      });
-      if (error !== 0) {
-        const node = pseudoEntry.node;
-        pushError({
-          index: pseudoEntry.index,
-          error,
-          kind: 'pseudo',
+        const record = Object.freeze({
+          nodeIndex: entry.index,
+          code: entry.error,
+          name: info.name,
+          errorCode: info.errorCode,
+          message: info.message,
+          kind: entry.kind,
           node,
-          pseudo: normalizedPseudo,
+          ...(entry.pseudo !== undefined ? { pseudo: entry.pseudo } : {}),
         });
+        nodeErrors.push(record);
+      };
+      for (const entry of entries) {
+        if (!entry.isElement) continue;
+        const row = out.records[entry.index];
+        const error = (out.errors[entry.index] >>> 0);
+        elementInfo.set(entry.node, { index: entry.index, row, error });
+        if (error === 0) stylesV2.set(entry.node, row);
+        else {
+          stylesV2.set(entry.node, null);
+          const node = entry.node;
+          pushError({ index: entry.index, error, kind: 'element', node });
+        }
+      }
+      for (const pseudoEntry of pseudoEntries) {
+        const row = out.records[pseudoEntry.index];
+        const error = (out.errors[pseudoEntry.index] >>> 0);
+        const normalizedPseudo = normalizePseudoElement(pseudoEntry.pseudo) || pseudoEntry.normalizedPseudo;
+        if (normalizedPseudo === null) {
+          throw resolverError(
+            `style kernel resolver: invalid pseudo-element name ${JSON.stringify(pseudoEntry.pseudo)} in AST1 tree`,
+            STYLE_KERNEL_RESOLVER_ERROR.TREE_INVALID,
+            { pseudo: pseudoEntry.pseudo },
+          );
+        }
+        let byPseudo = pseudoByNode.get(pseudoEntry.node);
+        if (!byPseudo) {
+          byPseudo = new Map();
+          pseudoByNode.set(pseudoEntry.node, byPseudo);
+        }
+        const resolved = error === 0 && row[0] !== 0;
+        byPseudo.set(normalizedPseudo, {
+          index: pseudoEntry.index,
+          row,
+          error,
+          resolved,
+        });
+        if (error !== 0) {
+          const node = pseudoEntry.node;
+          pushError({
+            index: pseudoEntry.index,
+            error,
+            kind: 'pseudo',
+            node,
+            pseudo: normalizedPseudo,
+          });
+        }
       }
     }
     if (nodeErrors.length > 0 && !allowNodeErrors) {
@@ -2336,36 +2457,126 @@ function buildFacade(options, binding) {
     }
 
     const prevElementRows = state.prevElementRows;
-    const recomputedNodes = [];
-    for (const [node, info] of elementInfo) {
-      const prev = prevElementRows ? prevElementRows.get(node) : undefined;
-      const changed = !prev
-        || prev.error !== info.error
-        || !u32ArraysEqual(prev.row, info.row);
-      if (changed) recomputedNodes.push(node);
+    let recomputedNodes;
+    let nextPrev;
+    let cacheHitCount;
+    if (reusedSnapshotMaps) {
+      if (prevElementRows === cacheEntry.prevElementRows) {
+        recomputedNodes = [];
+        cacheHitCount = elementInfo.size;
+      } else {
+        recomputedNodes = [];
+        for (const [node, info] of elementInfo) {
+          const prev = prevElementRows ? prevElementRows.get(node) : undefined;
+          if (!prev || prev.error !== info.error || prev.row !== info.row) recomputedNodes.push(node);
+        }
+        cacheHitCount = elementInfo.size - recomputedNodes.length;
+      }
+      nextPrev = cacheEntry.prevElementRows;
+    } else {
+      recomputedNodes = [];
+      for (const [node, info] of elementInfo) {
+        const prev = prevElementRows ? prevElementRows.get(node) : undefined;
+        const changed = !prev
+          || prev.error !== info.error
+          || !u32ArraysEqual(prev.row, info.row);
+        if (changed) recomputedNodes.push(node);
+      }
+      cacheHitCount = elementInfo.size - recomputedNodes.length;
+      nextPrev = new Map();
+      for (const [node, info] of elementInfo) nextPrev.set(node, { row: info.row, error: info.error });
     }
-    const cacheHitCount = elementInfo.size - recomputedNodes.length;
-    const nextPrev = new Map();
-    for (const [node, info] of elementInfo) nextPrev.set(node, { row: info.row, error: info.error });
+    let extrasDecoded = cacheEntry !== null ? cacheEntry.extrasDecoded : undefined;
+    let customPropsDecoded = cacheEntry !== null ? cacheEntry.customPropsDecoded : undefined;
+    let extrasCaptureFailed = false;
+    let customPropsCaptureFailed = false;
+    let sgp1Rows = cacheEntry !== null ? cacheEntry.sgp1Rows : null;
+    if (cacheEntry === null) {
+      try {
+        const sgp1Exp = exportsObject();
+        const sgp1Mem = memoryObject();
+        const sgp1Handle = state.session && state.session.handle !== undefined ? state.session.handle : null;
+        if (sgp1Exp && sgp1Mem && sgp1Handle !== null && typeof sgp1Exp.air_style_svg_paint_ptr === 'function') {
+          const tbl = readSessionSgp1(sgp1Exp, sgp1Mem, sgp1Handle);
+          if (tbl && Array.isArray(tbl.rows) && tbl.nodeCount === out.nodeCount) sgp1Rows = tbl.rows;
+        }
+      } catch (_sgp1ReadErr) { sgp1Rows = null; }
 
-    let sgp1ByNode = null;
-    try {
-      const sgp1Exp = exportsObject();
-      const sgp1Mem = memoryObject();
-      const sgp1Handle = state.session && state.session.handle !== undefined ? state.session.handle : null;
-      if (sgp1Exp && sgp1Mem && sgp1Handle !== null && typeof sgp1Exp.air_style_svg_paint_ptr === 'function') {
-        const tbl = readSessionSgp1(sgp1Exp, sgp1Mem, sgp1Handle);
-        if (tbl && Array.isArray(tbl.rows) && tbl.nodeCount === out.nodeCount) {
-          sgp1ByNode = new Map();
-          for (let ei = 0; ei < entries.length; ei += 1) {
-            const entry = entries[ei];
-            if (!entry || !entry.isElement) continue;
-            const r = tbl.rows[entry.index];
-            if (Array.isArray(r) && r.length > 0) sgp1ByNode.set(entry.node, r);
-          }
+      // Decode SCX1/SCR1 against this session's live output before any later
+      // cache hit could leave the WASM session on a different cached state.
+      const expForExtras = exportsObject();
+      const memForExtras = memoryObject();
+      if (expForExtras !== null && state.session && state.session.handle !== undefined && state.session.handle !== null) {
+        if (kernelExtrasAvailable !== false) {
+          try {
+            const tbl = readStyleKernelExtrasTable(expForExtras, state.session.handle, memForExtras);
+            extrasDecoded = tbl === undefined ? null : tbl;
+          } catch { extrasCaptureFailed = true; }
+        }
+        if (kernelCustomPropsAvailable !== false) {
+          try {
+            const byRow = readStyleKernelCustomPropsTable(expForExtras, state.session.handle, memForExtras, out.nodeCount);
+            customPropsDecoded = byRow === undefined ? null : byRow;
+          } catch { customPropsCaptureFailed = true; }
         }
       }
-    } catch (_sgp1ReadErr) { sgp1ByNode = null; }
+    }
+    if (!reusedSnapshotMaps && sgp1Rows !== null && sgp1Rows !== undefined) {
+      sgp1ByNode = new Map();
+      for (let ei = 0; ei < entries.length; ei += 1) {
+        const entry = entries[ei];
+        if (!entry || !entry.isElement) continue;
+        const r = sgp1Rows[entry.index];
+        if (Array.isArray(r) && r.length > 0) sgp1ByNode.set(entry.node, r);
+      }
+    }
+    if (cacheEntry === null && cacheEligible && cacheKey !== null && nodeErrors.length === 0
+      && !extrasCaptureFailed && !customPropsCaptureFailed) {
+      const elementNodes = [];
+      const elementIndexes = [];
+      for (const entry of entries) {
+        if (!entry.isElement) continue;
+        elementNodes.push(entry.node);
+        elementIndexes.push(entry.index);
+      }
+      const pseudoNodes = [];
+      const pseudoNames = [];
+      for (const pseudoEntry of pseudoEntries) {
+        pseudoNodes.push(pseudoEntry.node);
+        pseudoNames.push(pseudoEntry.normalizedPseudo !== null && pseudoEntry.normalizedPseudo !== undefined
+          ? pseudoEntry.normalizedPseudo
+          : normalizePseudoElement(pseudoEntry.pseudo));
+      }
+      const entryToStore = {
+        rulesGeneration,
+        contextKey: contextKey.key,
+        treeHash,
+        treeBytes: treeBytes.slice(),
+        out,
+        sideTables,
+        contentRows,
+        sgp1Rows,
+        sgp1ByNode,
+        extrasDecoded,
+        customPropsDecoded,
+        nodeErrors: Object.freeze(nodeErrors.slice()),
+        elementInfo,
+        pseudoByNode,
+        prevElementRows: nextPrev,
+        recomputedNodes: Object.freeze(recomputedNodes.slice()),
+        cacheHitCount,
+        elementNodes,
+        elementIndexes,
+        pseudoNodes,
+        pseudoNames,
+        hasErrors: nodeErrors.length > 0,
+      };
+      if (resolveLruCache.has(cacheKey)) resolveLruCache.delete(cacheKey);
+      resolveLruCache.set(cacheKey, entryToStore);
+      while (resolveLruCache.size > RESOLVE_CACHE_LIMIT) {
+        resolveLruCache.delete(resolveLruCache.keys().next().value);
+      }
+    }
     state.snapshot = {
       root,
       sgp1ByNode,
@@ -2375,9 +2586,11 @@ function buildFacade(options, binding) {
       sideTables,
       contentRows,
       nodeCount: out.nodeCount,
+      ...(extrasDecoded !== undefined ? { extrasDecoded } : {}),
+      ...(customPropsDecoded !== undefined ? { customPropsDecoded } : {}),
       ...(out.extrasTable !== undefined ? { extrasTable: out.extrasTable } : {}),
       ...(out.customPropsByRow !== undefined ? { customPropsByRow: out.customPropsByRow } : {}),
-      nodeErrors: Object.freeze(nodeErrors.slice()),
+      nodeErrors: reusedSnapshotMaps ? cacheEntry.nodeErrors : Object.freeze(nodeErrors.slice()),
       viewportWidth: normalized.width,
       viewportHeight: normalized.height,
       contextKey: contextKey.key,
@@ -2399,7 +2612,7 @@ function buildFacade(options, binding) {
       recomputedNodes,
       recomputedCount: recomputedNodes.length,
       cacheHitCount,
-      nodeErrors: Object.freeze(nodeErrors.slice()),
+      nodeErrors: reusedSnapshotMaps ? cacheEntry.nodeErrors : Object.freeze(nodeErrors.slice()),
       nodeCount: out.nodeCount,
       kernelRecomputedCount: out.recomputedCount >>> 0,
     };
@@ -2579,8 +2792,9 @@ function buildFacade(options, binding) {
         );
       }
       // Stage-1: the kernel exposes no incremental/dirty ABI yet. Re-resolve
-      // the full tree and derive recomputedNodes from the row diff.
-      return resolveSnapshot(root, opts);
+      // the full tree and derive recomputedNodes from the row diff (reusing
+      // the last kernel result when the AST1 input bytes are unchanged).
+      return resolveSnapshot(root, opts, undefined, 'dirty');
     },
 
     expandDirty(records) {
@@ -3291,6 +3505,7 @@ function buildFacade(options, binding) {
     setRules() { throw unsupported('setRules'); },
 
     invalidate() {
+      clearResolveCache();
       return 0;
     },
 
@@ -3299,10 +3514,12 @@ function buildFacade(options, binding) {
       state.snapshot = null;
       clearTreeUploadCache();
       clearSideTableCache();
+      clearResolveCache();
       state.generation += 1;
       return undefined;
     },
     invalidatePseudoState() {
+      clearResolveCache();
       state.generation += 1;
       return 0;
     },
@@ -3351,6 +3568,7 @@ function buildFacade(options, binding) {
         state.session = null;
         clearTreeUploadCache();
         clearSideTableCache();
+        clearResolveCache();
       }
       return true;
     },
