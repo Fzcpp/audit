@@ -74,6 +74,26 @@ import {
 
 export const PSEUDO_LAYOUT_ELEMENTS = Object.freeze(['::before', '::after']);
 
+// Module-level canonical lookup table plus a bounded memo for the pure string normalization.
+// Layout and paint loops normalize the same pseudo names per node; the memo keeps repeats to a
+// single Map hit while the first sighting still delegates to the air-runtime normalizer.
+const PSEUDO_NAME_MEMO_MAX_ENTRIES = 64;
+const PSEUDO_NAME_MEMO_MAX_LENGTH = 32;
+const pseudoNameMemo = new Map(
+  PSEUDO_LAYOUT_ELEMENTS.map((name) => [name, normalizePseudoElementName(name)]),
+);
+
+function normalizePseudoNameCached(value) {
+  if (typeof value !== 'string') return normalizePseudoElementName(value);
+  const memoized = pseudoNameMemo.get(value);
+  if (memoized !== undefined) return memoized;
+  const normalized = normalizePseudoElementName(value);
+  if (value.length <= PSEUDO_NAME_MEMO_MAX_LENGTH && pseudoNameMemo.size < PSEUDO_NAME_MEMO_MAX_ENTRIES) {
+    pseudoNameMemo.set(value, normalized);
+  }
+  return normalized;
+}
+
 /**
  * Normalize a pseudo-element selector to `'::before'` / `'::after'` (or null for other/malformed
  * names). Re-exports the air-runtime normalization so layout hooks and paint descriptors agree.
@@ -82,7 +102,7 @@ export const PSEUDO_LAYOUT_ELEMENTS = Object.freeze(['::before', '::after']);
  * @returns {'::before'|'::after'|null}
  */
 export function normalizePseudoName(value) {
-  return normalizePseudoElementName(value);
+  return normalizePseudoNameCached(value);
 }
 
 /**
@@ -96,7 +116,7 @@ export function normalizePseudoName(value) {
  */
 export function isPseudoLayoutNode(node) {
   if (!node || typeof node !== 'object') return false;
-  if (normalizePseudoElementName(node.pseudo) === null) return false;
+  if (normalizePseudoNameCached(node.pseudo) === null) return false;
   const origin = node.pseudoOf;
   return origin !== undefined && origin !== null && typeof origin === 'object';
 }
@@ -139,8 +159,11 @@ const PSEUDO_CONTENT_KEYWORDS = new Set(['none', 'normal']);
 // Classify a raw `kind: 'string'` content value by CSS `content` grammar. A string component
 // requires quotes; bare identifiers other than `none`/`normal` are invalid declarations (no
 // generated content), and empty/whitespace raw falls back to the resolver's decoded `text`.
-function classifyPseudoContentRaw(raw) {
-  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+const PSEUDO_RAW_KIND_MEMO_MAX_ENTRIES = 64;
+const PSEUDO_RAW_KIND_MEMO_MAX_LENGTH = 64;
+const pseudoRawKindMemo = new Map();
+
+function classifyPseudoContentRawUncached(trimmed) {
   if (trimmed === '') return 'empty';
   if (PSEUDO_CONTENT_KEYWORDS.has(trimmed.toLowerCase())) return 'keyword';
   const outside = pseudoContentOutsideQuotes(trimmed);
@@ -148,6 +171,17 @@ function classifyPseudoContentRaw(raw) {
   if (PSEUDO_UNRESOLVED_FUNCTION.test(outside)) return 'unsupported';
   if (trimmed[0] === '"' || trimmed[0] === "'") return 'quoted';
   return 'invalid';
+}
+
+function classifyPseudoContentRaw(raw) {
+  if (typeof raw !== 'string') return 'empty';
+  const memoized = pseudoRawKindMemo.get(raw);
+  if (memoized !== undefined) return memoized;
+  const kind = classifyPseudoContentRawUncached(raw.trim());
+  if (raw.length <= PSEUDO_RAW_KIND_MEMO_MAX_LENGTH && pseudoRawKindMemo.size < PSEUDO_RAW_KIND_MEMO_MAX_ENTRIES) {
+    pseudoRawKindMemo.set(raw, kind);
+  }
+  return kind;
 }
 
 function quotePseudoContentText(text) {
@@ -679,7 +713,7 @@ export function createPseudoElementsFromLayout(input = {}) {
 
   function getPseudoStyle(node, pseudo) {
     if (!lookupPseudoBox(layoutPseudos, node, pseudo)) return null;
-    const name = normalizePseudoElementName(pseudo);
+    const name = normalizePseudoNameCached(pseudo);
     if (name === null) return null;
     if (pseudoHooks) {
       return withPseudoV2Descriptor(
@@ -693,7 +727,7 @@ export function createPseudoElementsFromLayout(input = {}) {
   }
 
   function getPseudoContent(node, pseudo) {
-    const name = normalizePseudoElementName(pseudo);
+    const name = normalizePseudoNameCached(pseudo);
     if (name === null) return '';
     if (pseudoHooks) {
       if (!hookContent) return undefined;
