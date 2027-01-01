@@ -6814,6 +6814,82 @@ export function createRustLayout(options = {}) {
     }
 
 
+    // 13a. Inline element box repair. The kernel emits corrupt border/content
+    // left/top (and therefore w/h) for in-flow `display:inline` element rows
+    // (e.g. `<kbd>` with padding/border inside a `<p>`), while the anonymous
+    // text rows for their children in the same pass are exact. Rebuild an
+    // inline box from its descendant text-row boxes: border box spans the
+    // fragment span expanded by the inline padding/border chrome, anchored at
+    // the fragment's own line box. A healthy kernel box already matches this
+    // geometry and is left untouched.
+    {
+      const inlineDisplay = enumCodeOf(STYLE_V2_ENUM.display, 'inline');
+      const relativePosition = enumCodeOf(STYLE_V2_ENUM.position, 'relative');
+      const subtreeEnd = new Int32Array(n);
+      for (let row = 0; row < n; row += 1) subtreeEnd[row] = row + 1;
+      for (let row = n - 1; row >= 0; row -= 1) {
+        const p = parentRows[row];
+        if (p >= 0 && subtreeEnd[row] > subtreeEnd[p]) subtreeEnd[p] = subtreeEnd[row];
+      }
+      const inlineChrome = (row) => {
+        const src = meta[row].words;
+        const px = (unitWord, valueWord) => {
+          if ((src[unitWord] >>> 0) !== V2U.px) return 0;
+          const v = bitsF32(src[valueWord] >>> 0);
+          return Number.isFinite(v) && v > 0 ? v : 0;
+        };
+        return {
+          left: px(V2W.PADDING_LEFT_UNIT, V2W.PADDING_LEFT_VALUE) + meta[row].borderLeft,
+          right: px(V2W.PADDING_RIGHT_UNIT, V2W.PADDING_RIGHT_VALUE) + meta[row].borderRight,
+        };
+      };
+      for (let row = n - 1; row >= 0; row -= 1) {
+        if (row < 0 || row >= n || isTextRows[row]) continue;
+        const info = meta[row];
+        if (!info || info.displayNone || info.fixed || info.absolute || info.sticky) continue;
+        if ((info.words[V2W.DISPLAY] >>> 0) !== inlineDisplay) continue;
+        if ((info.words[V2W.POSITION] >>> 0) === relativePosition) continue;
+        const box = boxByRow[row];
+        if (!box || !Array.isArray(box.lines)) continue;
+        if (box.lines.length > 0) continue;
+        let minX = Infinity; let maxX = -Infinity; let minY = Infinity; let maxY = -Infinity;
+        let hasFragment = false;
+        for (let d = row + 1; d < subtreeEnd[row]; d += 1) {
+          if (!isTextRows[d]) continue;
+          const tb = boxByRow[d];
+          if (!tb || !(tb.w > 0) || !(tb.h > 0)) continue;
+          if (!Number.isFinite(tb.x) || !Number.isFinite(tb.y)) continue;
+          minX = Math.min(minX, tb.x);
+          maxX = Math.max(maxX, tb.x + tb.w);
+          minY = Math.min(minY, tb.y);
+          maxY = Math.max(maxY, tb.y + tb.h);
+          hasFragment = true;
+        }
+        if (!hasFragment || !(maxX > minX) || !(maxY > minY)) continue;
+        const chrome = inlineChrome(row);
+        const spanW = maxX - minX;
+        const expectedX = minX - chrome.left;
+        const expectedY = minY;
+        const expectedW = spanW + chrome.left + chrome.right;
+        const expectedH = maxY - minY;
+        const tol = 0.05;
+        if (
+          Math.abs(box.x - expectedX) <= tol
+          && Math.abs(box.y - expectedY) <= tol
+          && Math.abs(box.w - expectedW) <= tol
+          && Math.abs(box.h - expectedH) <= tol
+        ) continue;
+        box.x = expectedX;
+        box.y = expectedY;
+        box.w = expectedW;
+        box.h = expectedH;
+        box.contentX = minX;
+        box.contentY = expectedY;
+        box.contentW = spanW;
+        box.contentH = expectedH;
+      }
+    }
+
     // 13b. Percent-bearing transform records: publish resolvedTransform and shift
     // pure-translation subtrees (M922 / M947 parity with the previous engine).
     // S6-5d: only the resolver's typed StyleRecord v2 `transforms` side table
