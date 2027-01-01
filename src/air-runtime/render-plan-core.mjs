@@ -3278,16 +3278,18 @@ function coerceStyleWords(value) {
   return null;
 }
 
-/**
- * Normalize one StyleRecord v2 row for kernel staging: validate the schema
- * rev, strip host-owned words 115/116/118 (never paint-relevant words
- * 108..114/117/119), and stage rev1, rev2 and rev3 rows unchanged after
- * `decodeStyleRecordV2Strict` validates the payload. S5-7b (M496): the kernel
- * staging path targets Core ABI 5 only; a non-ABI-5 coreAbiVersion still
- * stages the row unchanged (no rev0 downgrade path survives) and schema
- * rev > 3 fails closed.
- */
-export function normalizeStyleRowForKernel(rawRow, coreAbiVersion, nodeId = -1) {
+const NORMALIZE_ROW_FOR_KERNEL_CACHE_MAX = 1024;
+const normalizeRowForKernelContentCache = new Map();
+const normalizeRowForKernelIdentityCache = new WeakMap();
+
+function styleRowWordsEqual128(words, snapshot) {
+  for (let i = 0; i < STYLE_STRIDE_U32; i += 1) {
+    if ((words[i] >>> 0) !== snapshot[i]) return false;
+  }
+  return true;
+}
+
+function normalizeStyleRowForKernelUncached(rawRow, coreAbiVersion, nodeId) {
   const original = coerceStyleWords(rawRow);
   if (original === null) {
     failStyle(nodeId, 'style-row-shape');
@@ -3322,6 +3324,75 @@ export function normalizeStyleRowForKernel(rawRow, coreAbiVersion, nodeId = -1) 
     }
   }
   return { row, original, stripped, revDowngraded };
+}
+
+function memoizeNormalizeRowForKernel(rawRow, coreAbiVersion, nodeId) {
+  const words = coerceStyleWords(rawRow);
+  if (words === null) {
+    return normalizeStyleRowForKernelUncached(rawRow, coreAbiVersion, nodeId);
+  }
+  const freshOriginal = () => (rawRow instanceof Uint32Array ? rawRow.subarray(0) : words);
+  if (rawRow !== null && typeof rawRow === 'object') {
+    const entry = normalizeRowForKernelIdentityCache.get(rawRow);
+    if (entry !== undefined && styleRowWordsEqual128(words, entry.words)) {
+      return {
+        row: entry.row.slice(),
+        original: freshOriginal(),
+        stripped: entry.stripped,
+        revDowngraded: false,
+      };
+    }
+  }
+  let h1 = 0x811c9dc5;
+  let h2 = 0x1b873593;
+  for (let i = 0; i < STYLE_STRIDE_U32; i += 1) {
+    const word = words[i] >>> 0;
+    h1 = Math.imul(h1 ^ word, 0x01000193);
+    h2 = Math.imul(h2 ^ word, 0x85ebca6b);
+  }
+  const key = (h1 >>> 1) * 4194304 + ((h2 >>> 10) & 0x3fffff);
+  const hit = normalizeRowForKernelContentCache.get(key);
+  if (hit !== undefined && hit.length === words.length && styleRowWordsEqual128(words, hit.words)) {
+    if (rawRow !== null && typeof rawRow === 'object') {
+      normalizeRowForKernelIdentityCache.set(rawRow, hit);
+    }
+    return {
+      row: hit.row.slice(),
+      original: freshOriginal(),
+      stripped: hit.stripped,
+      revDowngraded: false,
+    };
+  }
+  const result = normalizeStyleRowForKernelUncached(rawRow, coreAbiVersion, nodeId);
+  const template = {
+    words: words.slice(),
+    row: result.row.slice(),
+    stripped: result.stripped,
+    length: words.length,
+  };
+  if (normalizeRowForKernelContentCache.size >= NORMALIZE_ROW_FOR_KERNEL_CACHE_MAX) {
+    normalizeRowForKernelContentCache.clear();
+  }
+  normalizeRowForKernelContentCache.set(key, template);
+  if (rawRow !== null && typeof rawRow === 'object') {
+    normalizeRowForKernelIdentityCache.set(rawRow, template);
+  }
+  return result;
+}
+
+/**
+ * Normalize one StyleRecord v2 row for kernel staging: validate the schema
+ * rev, strip host-owned words 115/116/118 (never paint-relevant words
+ * 108..114/117/119), and stage rev1, rev2 and rev3 rows unchanged after
+ * `decodeStyleRecordV2Strict` validates the payload. S5-7b (M496): the kernel
+ * staging path targets Core ABI 5 only; a non-ABI-5 coreAbiVersion still
+ * stages the row unchanged (no rev0 downgrade path survives) and schema
+ * rev > 3 fails closed. Bounded memo skips repeated strict decode and word
+ * stripping for unchanged word content while returning fresh `row` and
+ * `original` arrays on every call.
+ */
+export function normalizeStyleRowForKernel(rawRow, coreAbiVersion, nodeId = -1) {
+  return memoizeNormalizeRowForKernel(rawRow, coreAbiVersion, nodeId);
 }
 
 // W3.5 S5: the kernel style resolver exposes its side tables as a decoded
