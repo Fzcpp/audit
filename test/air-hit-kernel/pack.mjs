@@ -1,17 +1,16 @@
 /**
- * M201 HIT1 packer + JS oracle scene builder for the audit-hit-kernel parity
- * harness. One declarative node spec produces BOTH:
+ * M201 HIT1 packer + parity scene builder for the audit-hit-kernel parity
+ * harness. One declarative node spec produces:
  *   - the HIT1 u32-word blob consumed by the unified core `air_hit_*`
  *     namespace (`crates/audit-core/dist/audit_core.wasm`), and
- *   - a plain JS object tree driven through the canonical M194 oracle
- *     (`src/air-input/hit-test.mjs`: `hitTestDocument` +
- *     `collectHitElementsAtPoint`).
+ *   - a plain JS object tree driven through the production kernel adapter
+ *     (`src/air-input/hit-core-adapter.mjs`).
  *
  * The spec targets computed-style semantics: a node with `style` gets a full
  * computed StyleRecord v2 row (defaults block/static/visible/auto/opacity 1)
  * and an equivalent explicit plain-object JS style; a node without `style`
  * gets no style row and `styleOf(node) === null`, so both sides inherit
- * ancestor pointer-events/visibility exactly like the oracle.
+ * ancestor pointer-events/visibility exactly like the kernel.
  *
  * M277 wire mirroring rules (the JS mirror must see the same values the kernel
  * decodes from HIT1):
@@ -24,15 +23,14 @@
  *   - layout `localMatrix` wins over `style.transform` in both the HIT1 row
  *     selection and the JS mirror (oracle `nodeOwnTransform` precedence);
  *   - unresolved origin tokens (em/rem/vw/vh/calc/wrong-axis/empty/non-finite)
- *     encode the kernel's unresolved unit 6, which resolves to the box center
- *     exactly like the oracle's `parseCssTransformOrigin` fallback.
+ *     encode the kernel's unresolved unit 6, which resolves to the box center.
  */
 
+import { readFileSync } from 'node:fs';
+
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
-import {
-  collectHitElementsAtPoint,
-  hitTestDocument,
-} from '../../src/air-input/hit-test.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
 
 export const HIT1_MAGIC = 0x31544948;
 export const HIT1_VERSION = 1;
@@ -404,7 +402,7 @@ function buildJsLayoutRaw(node) {
 }
 
 /**
- * Build the JS oracle scene mirroring the declarative node spec.
+ * Build the JS scene mirroring the declarative node spec.
  * Returns `{ doc, layout, styleOf, getLayoutOf, nodeIndexOf, nodesById, nodeObjects }`.
  */
 export function buildJsScene(specNodes) {
@@ -684,27 +682,47 @@ export function buildHit1(specNodes) {
   };
 }
 
-/** Run the canonical JS oracle at (x, y): single hit + path and collect list. */
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
+let parityCore = null;
+function loadParityCore() {
+  if (parityCore === null) {
+    parityCore = loadCoreWasm({ bytes: readFileSync(WASM_URL), abi: 5 });
+  }
+  return parityCore;
+}
+
+/** Run the production kernel adapter at (x, y): single hit + path and collect list. */
 export function oracleAt(jsScene, x, y) {
   const { doc, nodeIndexOf } = jsScene;
-  // Mirror the wasm f32 point ABI so the oracle evaluates the same point.
+  // Mirror the wasm f32 point ABI so the kernel evaluates the same point.
   const px = Math.fround(x);
   const py = Math.fround(y);
-  const single = hitTestDocument({
-    doc,
-    x: px,
-    y: py,
-    getLayoutOf: jsScene.getLayoutOf,
-    styleOf: jsScene.styleOf,
-  });
-  const singleResult = single
-    ? {
-      target: nodeIndexOf.get(single.target),
-      path: single.path.map((n) => nodeIndexOf.get(n)),
-    }
-    : null;
-  const collected = collectHitElementsAtPoint(doc, px, py).map((n) => nodeIndexOf.get(n));
-  return { single: singleResult, collect: collected };
+  const adapter = createHitCoreAdapter({ core: loadParityCore() });
+  try {
+    const single = adapter.hitTestDocument({
+      doc,
+      x: px,
+      y: py,
+      getLayoutOf: jsScene.getLayoutOf,
+      styleOf: jsScene.styleOf,
+    });
+    const singleResult = single
+      ? {
+        target: nodeIndexOf.get(single.target),
+        path: single.path.map((n) => nodeIndexOf.get(n)),
+      }
+      : null;
+    const collected = adapter.collectHitElementsAtPoint({
+      doc,
+      x: px,
+      y: py,
+      getLayoutOf: jsScene.getLayoutOf,
+      styleOf: jsScene.styleOf,
+    }).map((n) => nodeIndexOf.get(n));
+    return { single: singleResult, collect: collected };
+  } finally {
+    adapter.dispose();
+  }
 }
 
 /** Build both sides from one spec: `{ js, hit1 }`. */
