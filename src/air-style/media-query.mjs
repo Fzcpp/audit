@@ -295,7 +295,7 @@ function viewportMediaKey(vp) {
  * @param {{width:number,height:number,prefersReducedMotion?:string|boolean,pointer?:string,hover?:string,anyPointer?:string,anyHover?:string,aspectRatio?:number|string,env?:object,media?:object}} [viewport]
  * @returns {boolean}
  */
-const MEDIA_RESULT_MEMO_LIMIT = 4096;
+const MEDIA_RESULT_MEMO_LIMIT = 1024;
 const standaloneMediaStringMemo = new Map();
 const standaloneMediaObjMemo = new WeakMap();
 
@@ -441,91 +441,134 @@ const MEDIA_HOVER_RE = /^\(\s*(hover|any-hover)\s*:\s*(hover|none)\s*\)$/;
 const MEDIA_ASPECT_RE = /^\(\s*(min-aspect-ratio|max-aspect-ratio|aspect-ratio)\s*:\s*([0-9]*\.?[0-9]+\s*(?:\/\s*[0-9]*\.?[0-9]+)?)\s*\)$/;
 const MEDIA_DIMENSION_RE = /^\(\s*(min-width|max-width|min-height|max-height|width|height)\s*:\s*([0-9]*\.?[0-9]+)(px)?\s*\)$/;
 
+const MEDIA_EVAL_MEMO_LIMIT = 1024;
+const MEDIA_PARSE_MEMO_LIMIT = 512;
 const matchMediaGroupMemo = new Map();
+const mediaGroupParseMemo = new Map();
 
 function matchMediaGroup(group, vp) {
   const key = `${viewportMediaKey(vp)}|${group}`;
   const hit = matchMediaGroupMemo.get(key);
   if (hit !== undefined) return hit;
-  const result = matchMediaGroupCompute(group, vp);
-  if (matchMediaGroupMemo.size >= 4096) matchMediaGroupMemo.clear();
+  const terms = parseMediaGroup(group);
+  const result = terms !== null && evaluateMediaGroupTerms(terms, vp);
+  if (matchMediaGroupMemo.size >= MEDIA_EVAL_MEMO_LIMIT) matchMediaGroupMemo.clear();
   matchMediaGroupMemo.set(key, result);
   return result;
 }
 
-function matchMediaGroupCompute(group, vp) {
+// M619: media-query grammar parsing is pure and independent of the viewport;
+// parse each comma group once into a typed term list (null = unmatchable) on a
+// bounded map keyed by the raw group string, then evaluate terms per viewport.
+function parseMediaGroup(group) {
+  const hit = mediaGroupParseMemo.get(group);
+  if (hit !== undefined) return hit;
+  const parsed = parseMediaGroupUncached(group);
+  if (mediaGroupParseMemo.size >= MEDIA_PARSE_MEMO_LIMIT) mediaGroupParseMemo.clear();
+  mediaGroupParseMemo.set(group, parsed);
+  return parsed;
+}
+
+function parseMediaGroupUncached(group) {
   const trimmed = group.trim();
-  if (!trimmed) return false;
+  if (!trimmed) return null;
   const parts = trimmed.split(/\s+and\s+/i);
+  const terms = [];
   for (const part of parts) {
     const p = part.trim().toLowerCase();
-    if (!p) return false;
+    if (!p) return null;
     if (p === 'all' || p === 'screen' || p === 'only screen') continue;
     const bare = MEDIA_BARE_RE.exec(p);
     if (bare) {
-      const feat = bare[1];
-      if (feat === 'prefers-reduced-motion') {
-        if (vp.prefersReducedMotion !== 'reduce') return false;
-      } else if (feat === 'pointer') {
-        if (vp.pointer === 'none') return false;
-      } else if (feat === 'any-pointer') {
-        if (vp.anyPointer === 'none') return false;
-      } else if (feat === 'hover') {
-        if (vp.hover === 'none') return false;
-      } else if (feat === 'any-hover') {
-        if (vp.anyHover === 'none') return false;
-      }
+      terms.push({ kind: 'bare', feature: bare[1] });
       continue;
     }
     const motionValued = MEDIA_PREFERRED_RE.exec(p);
     if (motionValued) {
-      if (vp.prefersReducedMotion !== motionValued[1]) return false;
+      terms.push({ kind: 'motion', value: motionValued[1] });
       continue;
     }
     const pointerValued = MEDIA_POINTER_RE.exec(p);
     if (pointerValued) {
-      const actual = pointerValued[1] === 'pointer' ? vp.pointer : vp.anyPointer;
-      if (actual !== pointerValued[2]) return false;
+      terms.push({ kind: 'pointer', feature: pointerValued[1], value: pointerValued[2] });
       continue;
     }
     const hoverValued = MEDIA_HOVER_RE.exec(p);
     if (hoverValued) {
-      const actual = hoverValued[1] === 'hover' ? vp.hover : vp.anyHover;
-      if (actual !== hoverValued[2]) return false;
+      terms.push({ kind: 'hover', feature: hoverValued[1], value: hoverValued[2] });
       continue;
     }
     const aspectValued = MEDIA_ASPECT_RE.exec(p);
     if (aspectValued) {
       const target = parseAspectRatioValue(aspectValued[2]);
-      if (target === null || vp.aspectRatio === null) return false;
-      if (aspectValued[1] === 'aspect-ratio') {
-        if (!aspectRatioEquals(vp.aspectRatio, target)) return false;
-      } else if (aspectValued[1] === 'min-aspect-ratio') {
-        if (!(vp.aspectRatio >= target)) return false;
-      } else if (!(vp.aspectRatio <= target)) return false;
+      if (target === null) return null;
+      terms.push({ kind: 'aspect', feature: aspectValued[1], target });
       continue;
     }
     const m = MEDIA_DIMENSION_RE.exec(p);
-    if (!m) return false;
-    const value = parseFloat(m[2]);
-    switch (m[1]) {
-      case 'min-width':
-        if (!(vp.width >= value)) return false;
+    if (!m) return null;
+    terms.push({ kind: 'dim', feature: m[1], value: parseFloat(m[2]) });
+  }
+  return terms;
+}
+
+function evaluateMediaGroupTerms(terms, vp) {
+  for (let i = 0; i < terms.length; i += 1) {
+    const term = terms[i];
+    switch (term.kind) {
+      case 'bare':
+        if (term.feature === 'prefers-reduced-motion') {
+          if (vp.prefersReducedMotion !== 'reduce') return false;
+        } else if (term.feature === 'pointer') {
+          if (vp.pointer === 'none') return false;
+        } else if (term.feature === 'any-pointer') {
+          if (vp.anyPointer === 'none') return false;
+        } else if (term.feature === 'hover') {
+          if (vp.hover === 'none') return false;
+        } else if (term.feature === 'any-hover') {
+          if (vp.anyHover === 'none') return false;
+        }
         break;
-      case 'max-width':
-        if (!(vp.width <= value)) return false;
+      case 'motion':
+        if (vp.prefersReducedMotion !== term.value) return false;
         break;
-      case 'min-height':
-        if (!(vp.height >= value)) return false;
+      case 'pointer':
+        if ((term.feature === 'pointer' ? vp.pointer : vp.anyPointer) !== term.value) return false;
         break;
-      case 'max-height':
-        if (!(vp.height <= value)) return false;
+      case 'hover':
+        if ((term.feature === 'hover' ? vp.hover : vp.anyHover) !== term.value) return false;
         break;
-      case 'width':
-        if (vp.width !== value) return false;
+      case 'aspect':
+        if (vp.aspectRatio === null) return false;
+        if (term.feature === 'aspect-ratio') {
+          if (!aspectRatioEquals(vp.aspectRatio, term.target)) return false;
+        } else if (term.feature === 'min-aspect-ratio') {
+          if (!(vp.aspectRatio >= term.target)) return false;
+        } else if (!(vp.aspectRatio <= term.target)) return false;
         break;
-      case 'height':
-        if (vp.height !== value) return false;
+      case 'dim':
+        switch (term.feature) {
+          case 'min-width':
+            if (!(vp.width >= term.value)) return false;
+            break;
+          case 'max-width':
+            if (!(vp.width <= term.value)) return false;
+            break;
+          case 'min-height':
+            if (!(vp.height >= term.value)) return false;
+            break;
+          case 'max-height':
+            if (!(vp.height <= term.value)) return false;
+            break;
+          case 'width':
+            if (vp.width !== term.value) return false;
+            break;
+          case 'height':
+            if (vp.height !== term.value) return false;
+            break;
+          default:
+            return false;
+        }
         break;
       default:
         return false;

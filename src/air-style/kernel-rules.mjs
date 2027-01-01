@@ -355,6 +355,48 @@ function scanDiagnostic(reader, index) {
   }
 }
 
+// M619: scanApr1Table is a pure parse of the APR1 bytes. Resolver facades
+// rebuild from the same baked rule table repeatedly, so memoize the scan
+// summary on a bounded content-keyed map (content hash plus byte equality
+// against a stored copy, so an in-place mutated buffer is never served a
+// stale summary). Each caller gets a fresh summary with its own
+// pseudoElements array; stored byte copies share a hard byte budget.
+const APR1_SCAN_MEMO_LIMIT = 32;
+const APR1_SCAN_MEMO_MAX_BYTES = 4 * 1024 * 1024;
+const apr1ScanMemo = new Map();
+let apr1ScanMemoBytes = 0;
+
+function apr1ContentHash(bytes) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i];
+    h1 = Math.imul(h1 ^ b, 0x01000193);
+    h2 = Math.imul(h2 ^ (b + i), 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+}
+
+function apr1BytesEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function cloneApr1ScanSummary(result) {
+  return {
+    ruleCount: result.ruleCount,
+    rulesStart: result.rulesStart,
+    rulesEnd: result.rulesEnd,
+    flags: result.flags,
+    diagnosticCount: result.diagnosticCount,
+    bucketCount: result.bucketCount,
+    pseudoElements: result.pseudoElements.slice(),
+  };
+}
+
 /**
  * Structurally scan an APR1 v1 table: validates the header, every rule record
  * (selector AST, declarations, media, specificity, order, metadata),
@@ -370,6 +412,27 @@ export function scanApr1Table(bytes, label = 'rulesBytes') {
   if (input === null) {
     throw rulesError(`${label} must be a Uint8Array, ArrayBuffer, or ArrayBufferView`, { label });
   }
+  const key = `${input.length}:${apr1ContentHash(input)}`;
+  const entry = apr1ScanMemo.get(key);
+  if (entry !== undefined && apr1BytesEqual(entry.source, input)) {
+    return cloneApr1ScanSummary(entry.result);
+  }
+  const result = scanApr1TableUncached(input, label);
+  if (input.length > 0 && input.length <= APR1_SCAN_MEMO_MAX_BYTES) {
+    if (
+      apr1ScanMemo.size >= APR1_SCAN_MEMO_LIMIT
+      || apr1ScanMemoBytes + input.length > APR1_SCAN_MEMO_MAX_BYTES
+    ) {
+      apr1ScanMemo.clear();
+      apr1ScanMemoBytes = 0;
+    }
+    apr1ScanMemo.set(key, { source: input.slice(), result: cloneApr1ScanSummary(result) });
+    apr1ScanMemoBytes += input.length;
+  }
+  return result;
+}
+
+function scanApr1TableUncached(input, label) {
   const reader = makeReader(input);
   const magic = reader.ascii(4, 'magic');
   if (magic !== APR1_MAGIC) {
