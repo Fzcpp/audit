@@ -163,6 +163,26 @@ function copyRenderedRuns(runs) {
 // the committed run list, while the value keeps plain-object enumeration
 // semantics (`Object.keys` / spread / `structuredClone` / deep-strict equality
 // all include `renderedRuns`, M50-r1).
+// HOT09: the getter and its descriptor are module-level singletons and each view
+// binds its committed run list in a WeakMap, so building a counts view on the
+// per-frame setCounts/getCounts path allocates neither a closure nor a
+// descriptor literal.
+const countsRunsByView = new WeakMap();
+
+function readCountsRenderedRuns() {
+  const runs = countsRunsByView.get(this);
+  return runs === undefined ? [] : copyRenderedRuns(runs);
+}
+
+const RENDERED_RUNS_ACCESSOR = Object.freeze({
+  enumerable: true,
+  configurable: true,
+  get: readCountsRenderedRuns,
+});
+
+const EMPTY_FRAME_STATS = Object.freeze({});
+const EMPTY_COUNT_INPUT = Object.freeze({});
+
 function createCountsView(boxes, textRuns, glyphs, calls, alpha, runs) {
   const view = {
     drawnBoxes: boxes,
@@ -171,27 +191,9 @@ function createCountsView(boxes, textRuns, glyphs, calls, alpha, runs) {
     drawCalls: calls,
     nonBlankSample: { alphaPixelRatio: alpha },
   };
-  Object.defineProperty(view, 'renderedRuns', {
-    enumerable: true,
-    configurable: true,
-    get: function renderedRuns() {
-      return copyRenderedRuns(runs);
-    },
-  });
+  countsRunsByView.set(view, runs);
+  Object.defineProperty(view, 'renderedRuns', RENDERED_RUNS_ACCESSOR);
   return view;
-}
-
-function emptyLastFrame() {
-  return {
-    frameMs: null,
-    layoutMs: null,
-    buildMs: null,
-    uploadMs: null,
-    drawMs: null,
-    instanceCount: 0,
-    drawCalls: 0,
-    textureUploads: 0,
-  };
 }
 
 function emptyTiming() {
@@ -219,7 +221,14 @@ export function createDiagnosticsCollector(options = {}) {
   let drawCalls = 0;
   let alphaPixelRatio = 0;
   let renderedRuns = [];
-  let lastFrame = emptyLastFrame();
+  let lastFrameFrameMs = null;
+  let lastFrameLayoutMs = null;
+  let lastFrameBuildMs = null;
+  let lastFrameUploadMs = null;
+  let lastFrameDrawMs = null;
+  let lastFrameInstanceCount = 0;
+  let lastFrameDrawCalls = 0;
+  let lastFrameTextureUploads = 0;
   let timing = emptyTiming();
   let lastError = null;
   let errorCount = 0;
@@ -238,14 +247,14 @@ export function createDiagnosticsCollector(options = {}) {
 
   function copyLastFrame() {
     return {
-      frameMs: lastFrame.frameMs,
-      layoutMs: lastFrame.layoutMs,
-      buildMs: lastFrame.buildMs,
-      uploadMs: lastFrame.uploadMs,
-      drawMs: lastFrame.drawMs,
-      instanceCount: lastFrame.instanceCount,
-      drawCalls: lastFrame.drawCalls,
-      textureUploads: lastFrame.textureUploads,
+      frameMs: lastFrameFrameMs,
+      layoutMs: lastFrameLayoutMs,
+      buildMs: lastFrameBuildMs,
+      uploadMs: lastFrameUploadMs,
+      drawMs: lastFrameDrawMs,
+      instanceCount: lastFrameInstanceCount,
+      drawCalls: lastFrameDrawCalls,
+      textureUploads: lastFrameTextureUploads,
     };
   }
 
@@ -273,30 +282,27 @@ export function createDiagnosticsCollector(options = {}) {
     return frameCount + 1;
   }
 
-  function endFrame(stats = {}) {
-    const s = stats && typeof stats === 'object' ? stats : {};
+  function endFrame(stats = EMPTY_FRAME_STATS) {
+    const s = stats && typeof stats === 'object' ? stats : EMPTY_FRAME_STATS;
     const isOutermost = frameDepth <= 1;
     if (frameDepth > 0) frameDepth -= 1;
     inFlight = frameDepth > 0;
     frameCount += 1;
-    const layoutMs = safeNullableMs(safeRead(s, 'layoutMs'));
-    const layoutRan = safeRead(s, 'layoutRan') === true || layoutMs !== null;
+    lastFrameLayoutMs = safeNullableMs(safeRead(s, 'layoutMs'));
+    const layoutRan = safeRead(s, 'layoutRan') === true || lastFrameLayoutMs !== null;
     if (layoutRan) layoutCount += 1;
     let frameMs = safeNullableMs(safeRead(s, 'frameMs'));
     if (frameMs === null && isOutermost && frameStartNow !== null) {
       frameMs = deltaMs(frameStartNow, readNowSafe(nowFn));
     }
-    lastFrame = {
-      frameMs,
-      layoutMs,
-      buildMs: safeNullableMs(safeRead(s, 'buildMs')),
-      uploadMs: safeNullableMs(safeRead(s, 'uploadMs')),
-      drawMs: safeNullableMs(safeRead(s, 'drawMs')),
-      instanceCount: safeCount(safeRead(s, 'instanceCount')),
-      drawCalls: safeCount(safeRead(s, 'drawCalls')),
-      textureUploads: safeCount(safeRead(s, 'textureUploads')),
-    };
-    drawCalls = lastFrame.drawCalls;
+    lastFrameFrameMs = frameMs;
+    lastFrameBuildMs = safeNullableMs(safeRead(s, 'buildMs'));
+    lastFrameUploadMs = safeNullableMs(safeRead(s, 'uploadMs'));
+    lastFrameDrawMs = safeNullableMs(safeRead(s, 'drawMs'));
+    lastFrameInstanceCount = safeCount(safeRead(s, 'instanceCount'));
+    lastFrameDrawCalls = safeCount(safeRead(s, 'drawCalls'));
+    lastFrameTextureUploads = safeCount(safeRead(s, 'textureUploads'));
+    drawCalls = lastFrameDrawCalls;
     if (isOutermost) frameStartNow = null;
     return copyLastFrame();
   }
@@ -308,8 +314,8 @@ export function createDiagnosticsCollector(options = {}) {
     return copyLastFrame();
   }
 
-  function setCounts(counts = {}) {
-    const c = counts && typeof counts === 'object' ? counts : {};
+  function setCounts(counts = EMPTY_COUNT_INPUT) {
+    const c = counts && typeof counts === 'object' ? counts : EMPTY_COUNT_INPUT;
     if (safeHasOwn(c, 'drawnBoxes')) drawnBoxes = safeCount(safeRead(c, 'drawnBoxes'));
     if (safeHasOwn(c, 'drawnTextRuns')) drawnTextRuns = safeCount(safeRead(c, 'drawnTextRuns'));
     if (safeHasOwn(c, 'drawnGlyphs')) drawnGlyphs = safeCount(safeRead(c, 'drawnGlyphs'));
