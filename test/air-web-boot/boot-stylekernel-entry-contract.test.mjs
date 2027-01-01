@@ -1,11 +1,10 @@
 // M510/M226: terminal kernel-only option contract for Web boot and wx-air-boot.
 //
 // Pins the unified final-form semantics:
-//   - createAirGameBoot ignores extra legacy mode option properties
-//     (style / render-plan mode keys with any value, including 'js'): the
-//     boot still reaches ready on the real dist ABI 5 core, renders a frame,
-//     runs the pure kernel path (kernel render-plan builds, kernel resolver
-//     view) and its diagnostics no longer expose mode knobs;
+//   - retired styleKernelMode/renderPlanMode values (including 'js') select no
+//     JS path: createAirGameBoot runs the pure kernel path on the real dist ABI 5
+//     core (kernel render-plan builds, zero JS fallbacks, kernel resolver view)
+//     and its diagnostics no longer expose mode knobs;
 //   - an invalid unifiedCore (non-ABI 5) still fails closed typed;
 //   - createWxAirBoot enforces the strict WX_AIR_BOOT_OPTION_KEYS schema
 //     allowlist: the removed mode keys are unknown options and fail closed with
@@ -79,15 +78,15 @@ function expectBootInvalidOptions(fn, label) {
   return caught;
 }
 
-test('M510/M226 web boot ignores legacy style/render-plan mode option keys and runs the pure kernel path', async () => {
-  const legacyShapes = [
+test('M510/M226/M341 web boot retired style/render-plan mode keys (including js) select no JS path', async () => {
+  const retiredModeShapes = [
     ['omitted', {}],
-    ['legacy js', { styleKernelMode: 'js', renderPlanMode: 'js' }],
-    ['legacy kernel', { styleKernelMode: 'kernel', renderPlanMode: 'kernel' }],
-    ['legacy null', { styleKernelMode: null, renderPlanMode: null }],
-    ['legacy arbitrary', { styleKernelMode: 'wasm', renderPlanMode: 42 }],
+    ['retired js', { styleKernelMode: 'js', renderPlanMode: 'js' }],
+    ['retired kernel', { styleKernelMode: 'kernel', renderPlanMode: 'kernel' }],
+    ['retired null', { styleKernelMode: null, renderPlanMode: null }],
+    ['retired arbitrary', { styleKernelMode: 'wasm', renderPlanMode: 42 }],
   ];
-  for (const [label, modes] of legacyShapes) {
+  for (const [label, modes] of retiredModeShapes) {
     const envBundle = createFakeEnv({ gl: createMockGL2({}) });
     const calls = [];
     let boot;
