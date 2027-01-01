@@ -36,9 +36,9 @@
  *     ready: false, renderedText: [], error: null }`；首帧成功呈现后 `ready=true` 且
  *     `document.documentElement.dataset.auditAdapterState = 'ready'`；启动失败时 `ready`
  *     保持 false、`error = { name, code, message }`、dataset 置 `'error'` 并显示极简错误文字；
- *   - `renderedText` 从 runtime diagnostics 的 `renderedRuns`（kind === 'text'）逐帧覆盖写
- *     `{ text, rect: [x, y, w, h], source: 'webgl' }`，不编造占位串；runtime 通过
- *     `BrowserHost.publishDiagnostics` 发布 `window.__audit` 诊断快照。
+ *   - `renderedText` 是惰性 getter：外部读取时从最近一次已发布的 runtime diagnostics
+ *     快照的 `renderedRuns`（kind === 'text'）即时提取 `{ text, rect: [x, y, w, h], source: 'webgl' }`，
+ *     不编造占位串；runtime 通过 `BrowserHost.publishDiagnostics` 发布 `window.__audit` 诊断快照。
  *
  * 浏览器模块：零 `node:` 导入、无第三方依赖；浏览器能力经注入的 `window`/`document`
  * 与 `createBrowserEnvFromPage` 构造的 env 取得，纯函数可在 Node 单测中直接导入验证。
@@ -368,6 +368,8 @@ export function clampViewport(viewport) {
   return { width: Math.max(1, width), height: Math.max(1, height), dpr: clampDpr(raw.dpr) };
 }
 
+const NON_WS_RE = /[^\s]/;
+
 /**
  * 从 runtime diagnostics 快照的 `renderedRuns` 提取最终绘制文字真值。
  * 仅接受 `{ kind: 'text', text, rect: [x,y,w,h] }` 且数值有限的条目；没有则返回 []。
@@ -381,14 +383,14 @@ export function extractRenderedText(snapshot) {
     const run = runs[i];
     if (!run || typeof run !== 'object') continue;
     if (run.kind !== 'text') continue;
-    if (typeof run.text !== 'string' || run.text.length === 0 || run.text.trim().length === 0) continue;
+    if (typeof run.text !== 'string' || run.text.length === 0 || !NON_WS_RE.test(run.text)) continue;
     const rect = run.rect;
     if (!Array.isArray(rect) || rect.length !== 4) continue;
     const x = Number(rect[0]);
     const y = Number(rect[1]);
     const w = Number(rect[2]);
     const h = Number(rect[3]);
-    if (![x, y, w, h].every((v) => Number.isFinite(v))) continue;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) continue;
     out.push({ text: run.text, rect: [x, y, w, h], source: 'webgl' });
   }
   return out;
@@ -677,6 +679,14 @@ export async function bootAirAdapter(config = {}, options = {}) {
   const win = options.window || (typeof globalThis !== 'undefined' ? globalThis : null);
   const doc = options.document || (win && win.document) || null;
   const adapter = createAdapterState();
+  let latestSnapshot = null;
+  Object.defineProperty(adapter, 'renderedText', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      return latestSnapshot ? extractRenderedText(latestSnapshot) : [];
+    },
+  });
   if (win && typeof win === 'object') win.__auditAdapter = adapter;
 
   let baseHost = null;
@@ -699,22 +709,8 @@ export async function bootAirAdapter(config = {}, options = {}) {
     return adapter;
   };
 
-  const syncRenderedTextFromBoot = () => {
-    if (!boot) return;
-    try {
-      const handle = boot.runtimeHandle;
-      const snapshot = handle && typeof handle.diagnostics === 'function' ? handle.diagnostics() : null;
-      if (snapshot && Array.isArray(snapshot.renderedRuns)) {
-        adapter.renderedText = extractRenderedText(snapshot);
-      }
-    } catch {
-      // keep the last published rendered text
-    }
-  };
-
   const markReady = () => {
     if (readyMarked || failed) return;
-    syncRenderedTextFromBoot();
     readyMarked = true;
     adapter.ready = true;
     adapter.error = null;
@@ -762,10 +758,7 @@ export async function bootAirAdapter(config = {}, options = {}) {
       checkScheduled = false;
       if (readyMarked || failed) return;
       checkState();
-      if (!readyMarked && !failed) {
-        syncRenderedTextFromBoot();
-        scheduleCheck();
-      }
+      if (!readyMarked && !failed) scheduleCheck();
     });
   }
 
@@ -890,15 +883,12 @@ export async function bootAirAdapter(config = {}, options = {}) {
 
     hostHooks.onSnapshot = (snapshot) => {
       if (!snapshot || typeof snapshot !== 'object') return;
-      if (Array.isArray(snapshot.renderedRuns)) {
-        adapter.renderedText = extractRenderedText(snapshot);
-      }
+      latestSnapshot = snapshot;
       if (!readyMarked && !failed) scheduleCheck();
     };
 
     await boot.init();
     await boot.start();
-    syncRenderedTextFromBoot();
     checkState();
     if (!readyMarked && !failed) scheduleCheck();
     return adapter;
