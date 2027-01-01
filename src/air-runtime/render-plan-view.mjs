@@ -30,11 +30,17 @@ export function createGlyphsUnavailableError(detail) {
 }
 
 
+// Hoisted enum lookup: the predicate runs per plan item on every draw-view
+// projection, so the frozen enum member is read once at module load.
+const BACKDROP_BLUR_KIND = RENDER_KIND.BACKDROP_BLUR;
+
+
 export function isBackdropBlurRenderItem(item) {
   if (!item || typeof item !== 'object') return false;
   const kind = item.kind;
-  if (kind === RENDER_KIND.BACKDROP_BLUR || kind === 'BACKDROP_BLUR' || kind === 'backdrop-blur') return true;
-  return (kind === undefined || kind === null) && (item.role === 'backdrop-blur' || item.blur !== undefined || item.backdropBlur !== undefined);
+  if (kind === BACKDROP_BLUR_KIND || kind === 'BACKDROP_BLUR' || kind === 'backdrop-blur') return true;
+  if (kind !== undefined && kind !== null) return false;
+  return item.role === 'backdrop-blur' || item.blur !== undefined || item.backdropBlur !== undefined;
 }
 
 
