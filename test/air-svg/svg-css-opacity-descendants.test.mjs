@@ -175,7 +175,7 @@ test('M1007 visibility hidden rides as attribute and a visible child still shows
   resolver.dispose();
 });
 
-test('M1007 :root CSS variable fill and stroke on a class path bake concretely', { todo: 'StyleRecord v2 has no SVG fill/stroke carrier (finding 20270101-wk-fma-41041): stylesheet fill/stroke declarations cannot reach standalone SVG markup on the kernel-only path' }, () => {
+test('M1007 :root CSS variable fill and stroke on a class path bake concretely', () => {
   const doc = makeDoc();
   const host = doc.createElement('div');
   host.innerHTML = '<button class="hud-icon"><svg viewBox="0 0 24 24">'

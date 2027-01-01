@@ -133,7 +133,7 @@ test('M982: resolved fill:none / stroke values win over attrs and inline paint',
   assert.doesNotMatch(tag, /blue|green|stroke="red"/);
 });
 
-test('M982: kernel fill:none rule beats authored fill attr; inline beats a normal rule', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG fill/stroke 槽位（同 m566）' }, () => {
+test('M982: kernel fill:none rule beats authored fill attr; inline beats a normal rule', () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -219,7 +219,7 @@ test('M982: stroke-width scales with the viewBox transform unless non-scaling (m
   assert.match(pathTag(resolvedOut), /stroke-width="1"/);
 });
 
-test('M982: resolved vector-effect camelCase and kernel rule bake non-scaling-stroke', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 vector-effect/stroke-width 槽位（同 m566）' }, () => {
+test('M982: resolved vector-effect camelCase and kernel rule bake non-scaling-stroke', () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,

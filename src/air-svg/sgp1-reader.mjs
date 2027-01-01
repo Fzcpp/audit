@@ -351,3 +351,82 @@ export function readSessionSgp1(exportsObj, memory, sessionHandle) {
   const bytes = readSessionSgp1Bytes(exportsObj, memory, sessionHandle);
   return bytes === null ? null : decodeSgp1(bytes);
 }
+
+const SGP1_UNIT_SUFFIX = Object.freeze({ 2: '%', 3: 'em', 4: 'rem', 5: 'vw', 6: 'vh', 9: 'ch' });
+function sgp1FmtNum(v) { if (typeof v !== 'number' || !Number.isFinite(v)) return '0'; return String(Math.round(v * 1e6) / 1e6); }
+export function sgp1ColorToCss(color) {
+  if (!Array.isArray(color) || color.length < 4) return '#000000';
+  const cl = (x) => Math.max(0, Math.min(255, Math.round(x)));
+  const r = cl(color[0] * 255), g = cl(color[1] * 255), b = cl(color[2] * 255);
+  const a = Math.max(0, Math.min(1, Number(color[3])));
+  if (a >= 0.999) return '#' + [r, g, b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  return 'rgba(' + r + ', ' + g + ', ' + b + ', ' + sgp1FmtNum(a) + ')';
+}
+const SGP1_BASIC_NAMED = Object.freeze({
+  '#008000': 'green', '#ff0000': 'red', '#0000ff': 'blue', '#000000': 'black',
+  '#ffffff': 'white', '#ffff00': 'yellow', '#00ffff': 'aqua', '#ff00ff': 'fuchsia',
+  '#808080': 'gray', '#c0c0c0': 'silver', '#800000': 'maroon', '#808000': 'olive',
+  '#800080': 'purple', '#008080': 'teal', '#000080': 'navy',
+});
+function sgp1PaintColorCss(color) {
+  const hex = sgp1ColorToCss(color);
+  return SGP1_BASIC_NAMED[hex] || hex;
+}
+function sgp1UnitNumCss(unit, v) { if (unit === 1 || unit === 0 || unit === undefined) return sgp1FmtNum(v); const suf = SGP1_UNIT_SUFFIX[unit]; return suf ? sgp1FmtNum(v) + suf : (unit === 7 ? 'auto' : sgp1FmtNum(v)); }
+const SGP1_KW = {
+  8: ["butt", "round", "square"],
+  9: ["miter", "miter-clip", "round", "bevel", "arcs"],
+  11: ["nonzero", "evenodd"], 12: ["nonzero", "evenodd"],
+  18: ["none", "non-scaling-stroke", "non-scaling-size", "non-rotation", "fixed-position"],
+  19: ["normal"],
+  22: ["visible", "hidden", "collapse"],
+  30: ["none", "inline", "block", "inline-block", "flex", "inline-flex", "grid", "inline-grid", "contents", "table", "list-item"],
+  31: ["visible", "hidden", "scroll", "auto", "clip"],
+  32: ["auto", "none", "visiblepainted", "visiblefill", "visiblestroke", "visible", "painted", "fill", "stroke", "all"],
+  33: ["normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity"],
+  34: ["none"],
+  35: ["normal", "ordinal", "slashed-zero", "lining-nums", "oldstyle-nums", "proportional-nums", "tabular-nums", "diagonal-fractions", "stacked-fractions"],
+  36: ["auto", "optimizespeed", "crispedges", "geometricprecision"],
+  37: ["auto", "optimizespeed", "optimizelegibility", "geometricprecision"],
+  38: ["auto", "optimizespeed", "optimizequality", "smooth", "high-quality", "pixelated", "crisp-edges"],
+  39: ["auto", "srgb", "linearrgb"],
+  40: ["auto", "optimizespeed", "optimizequality"],
+  41: ["auto", "text-bottom", "alphabetic", "ideographic", "middle", "central", "mathematical", "text-top", "hanging"],
+  42: ["auto", "baseline", "before-edge", "text-before-edge", "middle", "central", "after-edge", "text-after-edge", "ideographic", "alphabetic", "mathematical", "hanging"],
+  43: ["baseline"],
+  46: ["normal", "bold", "bolder", "lighter"],
+  47: ["normal", "italic", "oblique"],
+  50: ["start", "middle", "end"],
+};
+export const SGP1_KEYWORD_LISTS = SGP1_KW;
+export function sgp1EntryToCss(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const k = entry.valueKind;
+  const v = entry.value;
+  switch (k) {
+    case SGP1_VK.COLOR: return sgp1ColorToCss(v);
+    case SGP1_VK.PAINT: {
+      const pk = entry.paintKind;
+      if (pk === SGP1_PAINT_KIND.NONE) return 'none';
+      if (pk === SGP1_PAINT_KIND.URL) return v && typeof v.url === 'string' && v.url.startsWith('#') ? 'url(' + v.url + ')' : sgp1PaintColorCss(v && v.color);
+      if (pk === SGP1_PAINT_KIND.CURRENT_COLOR) return 'currentColor';
+      if (pk === SGP1_PAINT_KIND.CONTEXT_STROKE) return 'context-stroke';
+      return sgp1PaintColorCss(v && v.color);
+    }
+    case SGP1_VK.OPACITY:
+    case SGP1_VK.NUMBER: return sgp1FmtNum(v);
+    case SGP1_VK.LENGTH: return v && typeof v === 'object' ? sgp1UnitNumCss(v.unit, v.value) : null;
+    case SGP1_VK.KEYWORD: {
+      const list = SGP1_KW[entry.propId];
+      return list && Number.isInteger(v) && v >= 1 && v <= list.length ? list[v - 1] : null;
+    }
+    case SGP1_VK.IDENT: return typeof v === 'string' ? v : null;
+    case SGP1_VK.DASH_LIST: return Array.isArray(v) ? v.map((p) => Array.isArray(p) ? sgp1UnitNumCss(p[1], p[0]) : '0').join(' ') : null;
+    case SGP1_VK.URL_REF: {
+      if (typeof v !== 'string' || v.length === 0) return null;
+      if (v === 'none' || v.startsWith('url(')) return v;
+      return v.startsWith('#') ? 'url(' + v + ')' : v;
+    }
+    default: return null;
+  }
+}

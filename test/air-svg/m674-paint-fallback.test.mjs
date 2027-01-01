@@ -95,7 +95,7 @@ test('M674: resolveStyle values recover paint fallback and override authored pai
   assert.doesNotMatch(mapOut, /ext\.example/);
 });
 
-test('M674: kernel rules recover paint fallback and override authored paint', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG fill/stroke 槽位（同 m566）' }, () => {
+test('M674: kernel rules recover paint fallback and override authored paint', () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,

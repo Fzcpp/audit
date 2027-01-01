@@ -164,6 +164,7 @@
  * Pure ESM leaf: no host built-ins, no DOM, no host encoding globals, LF.
  */
 
+import { readSessionSgp1, sgp1EntryToCss, SGP1_ORIGIN, SGP1_VK } from '../air-svg/sgp1-reader.mjs';
 import {
   STYLE_KERNEL_RESOLVER_ERROR,
   STYLE_KERNEL_RESOLVER_NAME,
@@ -2288,8 +2289,27 @@ function buildFacade(options, binding) {
     const nextPrev = new Map();
     for (const [node, info] of elementInfo) nextPrev.set(node, { row: info.row, error: info.error });
 
+    let sgp1ByNode = null;
+    try {
+      const sgp1Exp = exportsObject();
+      const sgp1Mem = memoryObject();
+      const sgp1Handle = state.session && state.session.handle !== undefined ? state.session.handle : null;
+      if (sgp1Exp && sgp1Mem && sgp1Handle !== null && typeof sgp1Exp.air_style_svg_paint_ptr === 'function') {
+        const tbl = readSessionSgp1(sgp1Exp, sgp1Mem, sgp1Handle);
+        if (tbl && Array.isArray(tbl.rows) && tbl.nodeCount === out.nodeCount) {
+          sgp1ByNode = new Map();
+          for (let ei = 0; ei < entries.length; ei += 1) {
+            const entry = entries[ei];
+            if (!entry || !entry.isElement) continue;
+            const r = tbl.rows[entry.index];
+            if (Array.isArray(r) && r.length > 0) sgp1ByNode.set(entry.node, r);
+          }
+        }
+      }
+    } catch (_sgp1ReadErr) { sgp1ByNode = null; }
     state.snapshot = {
       root,
+      sgp1ByNode,
       stylesV2,
       elementInfo,
       pseudoByNode,
@@ -2613,6 +2633,26 @@ function buildFacade(options, binding) {
       const info = lookupElementInfo(node);
       if (!info || info.error !== 0) return null;
       return info.row;
+    },
+
+    getSvgPaintEntry(node) {
+      const snap = state.snapshot;
+      if (!snap || !snap.sgp1ByNode || !node || typeof node !== 'object') return null;
+      const row = snap.sgp1ByNode.get(node);
+      if (!row || row.length === 0) return null;
+      const effective = new Map();
+      const inheritedOnly = [];
+      for (let i = 0; i < row.length; i += 1) {
+        const e = row[i];
+        if (!e || e.propName === 'color' || e.propName === 'opacity') continue;
+        if (e.valueKind === SGP1_VK.NONE) continue;
+        const css = sgp1EntryToCss(e);
+        if (typeof css !== 'string' || css.length === 0) continue;
+        effective.set(e.propName, css);
+        if (e.origin === SGP1_ORIGIN.INHERITED_ONLY && !inheritedOnly.includes(e.propName)) inheritedOnly.push(e.propName);
+      }
+      if (effective.size === 0) return null;
+      return { effective, inheritedOnly };
     },
 
     getStyleRecordV2Error(node, pseudoElement) {

@@ -692,6 +692,17 @@ function resolveForNode(node, resolveStyle) {
         const inheritedOnly = v2InheritedOnlyProps(node, resolveStyle, recordInput, sideTables);
         if (inheritedOnly !== null && inheritedOnly.length > 0) base.inheritedOnly = inheritedOnly;
       }
+      let sgp1Entry = null;
+      try { if (typeof resolveStyle.getSvgPaintEntry === 'function') sgp1Entry = resolveStyle.getSvgPaintEntry(node); } catch { sgp1Entry = null; }
+      if (sgp1Entry && sgp1Entry.effective instanceof Map) {
+        const sgp1Merged = mergeResolverProps(base, sgp1Entry);
+        if (sgp1Entry.inheritedOnly && sgp1Entry.inheritedOnly.length > 0) {
+          const inh = Array.isArray(sgp1Merged.inheritedOnly) ? sgp1Merged.inheritedOnly.slice() : [];
+          for (const p of sgp1Entry.inheritedOnly) if (!inh.includes(p)) inh.push(p);
+          sgp1Merged.inheritedOnly = inh;
+        }
+        return sgp1Merged;
+      }
       if (entry && typeof entry === 'object') {
         const merged = mergeResolverProps(base, entry);
         if (merged.props.length === 0 && merged.custom.length === 0) return null;
