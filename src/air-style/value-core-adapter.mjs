@@ -728,6 +728,24 @@ function encodeValueInputTail(safeArea, ch) {
   return tail;
 }
 
+// Fixed 24-byte box-dimension trailer for `air_style_value_resolve_clip_path`:
+// its frozen `width`/`height` f32 ABI parameters cannot carry f64 box extents,
+// so [width f64 LE, height f64 LE, reserved u32, magic u32 "BXF2"] is appended
+// after the CLIP blob. Mirrors `split_value_box_tail` in
+// crates/audit-style-kernel/src/abi.rs.
+const VALUE_CORE_BOX_TAIL_MAGIC = 0x32465842;
+const VALUE_CORE_BOX_TAIL_BYTES = 24;
+
+function encodeClipBoxTail(width, height) {
+  const tail = new Uint8Array(VALUE_CORE_BOX_TAIL_BYTES);
+  const view = new DataView(tail.buffer);
+  view.setFloat64(0, width, true);
+  view.setFloat64(8, height, true);
+  view.setUint32(16, 0, true);
+  view.setUint32(20, VALUE_CORE_BOX_TAIL_MAGIC, true);
+  return tail;
+}
+
 function probeMeasuredCh(root, operation) {
   const seen = new Set();
   const readOrThrow = (target, key, label) => {
@@ -3616,7 +3634,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const extra = [width, height, viewportWidth, viewportHeight, parentFontSize, rootFontSize];
     const outcome = runExtBlob(
       'air_style_value_resolve_clip_path',
-      blob,
+      concatBytes([blob, encodeClipBoxTail(width, height)]),
       extra,
       'at-least-one',
       VALUE_CORE_EXT_MAX_CLIP_POINTS + 1,
