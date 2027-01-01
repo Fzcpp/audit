@@ -703,6 +703,38 @@ export function serializeGridTrackList(tracks, context = null) {
   return parts.join(' ');
 }
 
+function trackUsesCalc(track) {
+  if (!track || typeof track !== 'object') return false;
+  if (track.unit === 'calc') return true;
+  if (track.type === 'minmax') return trackUsesCalc(track.min) || trackUsesCalc(track.max);
+  if (track.type === 'fit-content') return trackUsesCalc(track.value);
+  if (track.type === 'repeat') {
+    if (!Array.isArray(track.tracks)) return false;
+    for (let i = 0; i < track.tracks.length; i += 1) {
+      if (trackUsesCalc(track.tracks[i])) return true;
+    }
+  }
+  return false;
+}
+
+function trackListUsesCalc(tracks) {
+  if (!Array.isArray(tracks)) return false;
+  for (let i = 0; i < tracks.length; i += 1) {
+    if (trackUsesCalc(tracks[i])) return true;
+  }
+  return false;
+}
+
+// `serializeLengthTrack` only reads the calc context for `unit: 'calc'`
+// tracks, so a structured grid record without any calc track adapts the same
+// with or without a context object.
+function structuredHasCalcTrack(structured) {
+  return trackListUsesCalc(structured.templateColumns)
+    || trackListUsesCalc(structured.templateRows)
+    || trackListUsesCalc(structured.autoColumns)
+    || trackListUsesCalc(structured.autoRows);
+}
+
 /**
  * Convert the structured grid side record produced by `resolver.getGridStyle(node)` into the
  * raw CSS declaration object consumed by air-layout's `getGridStyle(node)` hook. Returns null for
@@ -743,6 +775,8 @@ export function adaptGridStyleRecord(structured, context = null) {
 function isPseudoNameSupported(pseudo) {
   return normalizePseudoName(pseudo) !== null;
 }
+
+const VALIDATION_CACHE_MISS = Symbol('layout-options.validation-cache-miss');
 
 /**
  * Build resolver-backed layout hooks. The returned functions accept `(node, viewport)` and can
@@ -818,12 +852,15 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // buildLayoutCallContext: within one synchronous layout pass a node's
   // inputs cannot change, so the side-entry lookup verdict is computed once
   // per node instead of once per hook call. Direct hook callers pass no
-  // token and look the entry up per call.
+  // token and look the entry up per call. Misses return a shared sentinel so
+  // a cache hit allocates no wrapper object on the per-node hook path.
   function validationCacheGet(validation, node, viewport) {
-    if (!validation || !validation.entryCache) return { hit: false, entry: undefined };
-    if (validation.viewport !== resolveViewport(viewport)) return { hit: false, entry: undefined };
-    if (!validation.entryCache.has(node)) return { hit: false, entry: undefined };
-    return { hit: true, entry: validation.entryCache.get(node) };
+    if (!validation || !validation.entryCache) return VALIDATION_CACHE_MISS;
+    if (validation.viewport !== resolveViewport(viewport)) return VALIDATION_CACHE_MISS;
+    const cache = validation.entryCache;
+    const entry = cache.get(node);
+    if (entry !== undefined || cache.has(node)) return entry;
+    return VALIDATION_CACHE_MISS;
   }
 
   function validationCacheSet(validation, node, viewport, entry) {
@@ -839,7 +876,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // so a dirty or pre-mutation record must never be served stale.
   function freshSideEntryOf(node, viewport, validation) {
     const cached = validationCacheGet(validation, node, viewport);
-    if (cached.hit) return cached.entry;
+    if (cached !== VALIDATION_CACHE_MISS) return cached;
     let entry = sideEntryOf(node);
     if (sideEntryIsResolverCacheRecord(entry)) {
       revalidateSideEntry(node, viewport);
@@ -851,11 +888,16 @@ export function createResolverLayoutHooks(resolver, options = {}) {
 
   // Fresh cached entry when available; missing element entries are refreshed
   // through the resolver's own revalidation path (`resolveNode`) before
-  // falling back to the raw lookup (legacy behavior for fakes).
+  // falling back to the raw lookup (legacy behavior for fakes). The cache
+  // probe is shared with `freshSideEntryOf` so the entry is looked up once.
   function refreshedSideEntryOf(node, viewport, validation) {
     const cached = validationCacheGet(validation, node, viewport);
-    if (cached.hit) return cached.entry;
-    let entry = freshSideEntryOf(node, viewport, validation);
+    if (cached !== VALIDATION_CACHE_MISS) return cached;
+    let entry = sideEntryOf(node);
+    if (sideEntryIsResolverCacheRecord(entry)) {
+      revalidateSideEntry(node, viewport);
+      entry = sideEntryOf(node);
+    }
     if (!entry && isElementNode(node) && viewport && typeof resolver.resolveNode === 'function') {
       try {
         resolver.resolveNode(node, { viewport });
@@ -3167,8 +3209,11 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       if (!structured) return null;
       const cached = gridCache.get(structured);
       if (cached !== undefined) return cached;
-      const context = { getCalcContext: () => calcContextForNode(node, vp, validation) };
-      const adapted = adaptGridStyleRecord(structured, context);
+      // Only calc() tracks read the lazy calc context; skip the closure and
+      // adapter lookup for the common plain length/fr track record.
+      const adapted = structuredHasCalcTrack(structured)
+        ? adaptGridStyleRecord(structured, { getCalcContext: () => calcContextForNode(node, vp, validation) })
+        : adaptGridStyleRecord(structured);
       gridCache.set(structured, adapted);
       return adapted;
     },
@@ -3358,9 +3403,11 @@ function aspectRatioHookYieldsValue(hook, node, pseudoElement) {
  * @param {{ pseudoEnabled?: boolean }} [options]
  * @returns {object} new call context
  */
+const EMPTY_LAYOUT_OPTIONS = Object.freeze({});
+
 export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {}, fallbackViewport = null, options = {}) {
   const call = isPlainObject(callOptions) ? { ...callOptions } : {};
-  const user = isPlainObject(userLayoutOptions) ? userLayoutOptions : {};
+  const user = isPlainObject(userLayoutOptions) ? userLayoutOptions : EMPTY_LAYOUT_OPTIONS;
   if (!hooks || typeof hooks !== 'object') return call;
   const viewport = call.viewport !== undefined ? call.viewport : fallbackViewport;
   // Per-call validation token for resolver-backed hooks: a synchronous
