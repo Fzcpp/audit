@@ -75,9 +75,17 @@ function enumOf(gl, key) {
   return v === undefined || v === null ? GL_FALLBACK[key] : v;
 }
 
-function callIf(gl, method, ...args) {
-  if (typeof gl[method] === 'function') return gl[method](...args);
-  return undefined;
+function callIf(gl, method, a, b, c, d, e) {
+  const fn = gl[method];
+  if (typeof fn !== 'function') return undefined;
+  const argc = arguments.length;
+  if (argc === 2) return fn.call(gl);
+  if (argc === 3) return fn.call(gl, a);
+  if (argc === 4) return fn.call(gl, a, b);
+  if (argc === 5) return fn.call(gl, a, b, c);
+  if (argc === 6) return fn.call(gl, a, b, c, d);
+  if (argc === 7) return fn.call(gl, a, b, c, d, e);
+  return fn.apply(gl, Array.prototype.slice.call(arguments, 2));
 }
 
 function drainGlError(gl) {
@@ -101,6 +109,11 @@ function assertNoGlError(gl, context) {
 }
 
 export const IDENTITY_MATRIX_2D = Object.freeze([1, 0, 0, 1, 0, 0]);
+
+const EMPTY_LIST = Object.freeze([]);
+const EMPTY_OUTSETS = Object.freeze([]);
+const ZERO_RADII = Object.freeze([0, 0, 0, 0]);
+const RESTORE_CAP_NAMES = Object.freeze(['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST', 'CULL_FACE']);
 
 function finiteMatrixElement(value) {
   const n = Number(value);
@@ -166,21 +179,29 @@ function invertAffine2D(m) {
 }
 
 function transformRectAABB(rect, matrix) {
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
-    const px = rect.x + u * rect.width;
-    const py = rect.y + v * rect.height;
-    const qx = matrix[0] * px + matrix[2] * py + matrix[4];
-    const qy = matrix[1] * px + matrix[3] * py + matrix[5];
-    if (qx < minX) minX = qx;
-    if (qx > maxX) maxX = qx;
-    if (qy < minY) minY = qy;
-    if (qy > maxY) maxY = qy;
-  }
-  if (![minX, minY, maxX, maxY].every(Number.isFinite)) return null;
+  const a = matrix[0];
+  const b = matrix[1];
+  const c = matrix[2];
+  const d = matrix[3];
+  const tx = matrix[4];
+  const ty = matrix[5];
+  const x0 = rect.x;
+  const y0 = rect.y;
+  const x1 = rect.x + rect.width;
+  const y1 = rect.y + rect.height;
+  const qx0 = a * x0 + c * y0 + tx;
+  const qy0 = b * x0 + d * y0 + ty;
+  const qx1 = a * x1 + c * y0 + tx;
+  const qy1 = b * x1 + d * y0 + ty;
+  const qx2 = a * x0 + c * y1 + tx;
+  const qy2 = b * x0 + d * y1 + ty;
+  const qx3 = a * x1 + c * y1 + tx;
+  const qy3 = b * x1 + d * y1 + ty;
+  const minX = Math.min(qx0, qx1, qx2, qx3);
+  const maxX = Math.max(qx0, qx1, qx2, qx3);
+  const minY = Math.min(qy0, qy1, qy2, qy3);
+  const maxY = Math.max(qy0, qy1, qy2, qy3);
+  if (!Number.isFinite(minX) || !Number.isFinite(minY) || !Number.isFinite(maxX) || !Number.isFinite(maxY)) return null;
   return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
 }
 
@@ -1685,9 +1706,9 @@ function filterOutsetsFor(child) {
 }
 
 function filterOutsetsForWithBinding(binding, child) {
-  const outsets = [];
   const filter = safeField(child, 'filter');
-  if (filter === null || filter === undefined) return outsets;
+  if (filter === null || filter === undefined) return EMPTY_OUTSETS;
+  const outsets = [];
   const blurReach = (b) => (binding !== null
     ? kernelBlurOutset(binding, b)
     : filterBlurOutset(b, { groupBoundsKernel: null }));
@@ -1751,6 +1772,7 @@ function shadowListOutset(value, { boxShadow = false } = {}) {
 }
 
 function shadowListOutsetWithBinding(binding, value, { boxShadow = false } = {}) {
+  if (value === undefined || value === null) return 0;
   const shadowReach = (layer) => parseShadowOutsetWithBinding(binding, layer, boxShadow);
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
     // A flat numeric tuple (render-plan `[x, y, blur, spread, ...]` whose
@@ -2363,7 +2385,7 @@ function restoreState(gl, saved) {
       gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
     }
   }
-  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST', 'CULL_FACE']) {
+  for (const key of RESTORE_CAP_NAMES) {
     if (saved.caps[key] === undefined) continue;
     if (saved.caps[key]) callIf(gl, 'enable', enumOf(gl, key));
     else callIf(gl, 'disable', enumOf(gl, key));
@@ -2452,6 +2474,7 @@ export function createLayerCompositor(options = {}) {
   let glErrorSnapshotCount = 0;
   let filteredGroupCount = 0;
   let skippedDraws = 0;
+  let skippedGroupCount = 0;
   let acquireCount = 0;
   let releaseCount = 0;
   let disposed = false;
@@ -2528,7 +2551,7 @@ export function createLayerCompositor(options = {}) {
       w = Number(bounds.width !== undefined ? bounds.width : bounds.w);
       h = Number(bounds.height !== undefined ? bounds.height : bounds.h);
     }
-    if (![x, y, w, h].every(Number.isFinite)) {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) {
       throw new RangeError(`beginGroup: bounds must be finite numbers, got [${[x, y, w, h].join(', ')}]`);
     }
     if (w <= 0 || h <= 0) {
@@ -2550,24 +2573,69 @@ export function createLayerCompositor(options = {}) {
   // Informational only (`placementRect` metadata); the draw itself uses layerQuadMatrix in the
   // vertex stage, which preserves rotation, mirroring and skew.
   function transformRectBounds(rect, matrix) {
-    if (matrix[0] === 1 && matrix[1] === 0 && matrix[2] === 0 && matrix[3] === 1 && matrix[4] === 0 && matrix[5] === 0) {
+    const a = matrix[0];
+    const b = matrix[1];
+    const c = matrix[2];
+    const d = matrix[3];
+    const tx = matrix[4];
+    const ty = matrix[5];
+    if (a === 1 && b === 0 && c === 0 && d === 1 && tx === 0 && ty === 0) {
       return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
     }
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
-      const px = rect.x + u * rect.width;
-      const py = rect.y + v * rect.height;
-      const qx = matrix[0] * px + matrix[2] * py + matrix[4];
-      const qy = matrix[1] * px + matrix[3] * py + matrix[5];
-      if (qx < minX) minX = qx;
-      if (qx > maxX) maxX = qx;
-      if (qy < minY) minY = qy;
-      if (qy > maxY) maxY = qy;
-    }
+    const x0 = rect.x;
+    const y0 = rect.y;
+    const x1 = rect.x + rect.width;
+    const y1 = rect.y + rect.height;
+    const qx0 = a * x0 + c * y0 + tx;
+    const qy0 = b * x0 + d * y0 + ty;
+    const qx1 = a * x1 + c * y0 + tx;
+    const qy1 = b * x1 + d * y0 + ty;
+    const qx2 = a * x0 + c * y1 + tx;
+    const qy2 = b * x0 + d * y1 + ty;
+    const qx3 = a * x1 + c * y1 + tx;
+    const qy3 = b * x1 + d * y1 + ty;
+    const minX = Math.min(qx0, qx1, qx2, qx3);
+    const maxX = Math.max(qx0, qx1, qx2, qx3);
+    const minY = Math.min(qy0, qy1, qy2, qy3);
+    const maxY = Math.max(qy0, qy1, qy2, qy3);
     return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+  }
+
+  function transformRectBoundsArray(rect, matrix, out) {
+    const a = matrix[0];
+    const b = matrix[1];
+    const c = matrix[2];
+    const d = matrix[3];
+    const tx = matrix[4];
+    const ty = matrix[5];
+    if (a === 1 && b === 0 && c === 0 && d === 1 && tx === 0 && ty === 0) {
+      out[0] = rect.x;
+      out[1] = rect.y;
+      out[2] = rect.width;
+      out[3] = rect.height;
+      return out;
+    }
+    const x0 = rect.x;
+    const y0 = rect.y;
+    const x1 = rect.x + rect.width;
+    const y1 = rect.y + rect.height;
+    const qx0 = a * x0 + c * y0 + tx;
+    const qy0 = b * x0 + d * y0 + ty;
+    const qx1 = a * x1 + c * y0 + tx;
+    const qy1 = b * x1 + d * y0 + ty;
+    const qx2 = a * x0 + c * y1 + tx;
+    const qy2 = b * x0 + d * y1 + ty;
+    const qx3 = a * x1 + c * y1 + tx;
+    const qy3 = b * x1 + d * y1 + ty;
+    const minX = Math.min(qx0, qx1, qx2, qx3);
+    const maxX = Math.max(qx0, qx1, qx2, qx3);
+    const minY = Math.min(qy0, qy1, qy2, qy3);
+    const maxY = Math.max(qy0, qy1, qy2, qy3);
+    out[0] = minX;
+    out[1] = minY;
+    out[2] = maxX - minX;
+    out[3] = maxY - minY;
+    return out;
   }
 
   // Column-major 3x3 affine mapping layer-local pixel coordinates to parent-target page
@@ -2588,9 +2656,9 @@ export function createLayerCompositor(options = {}) {
 
   function buildCompositeParams(entry) {
     const rect = entry.rect;
-    // M872 extended quads: the layer FBO covers `layerRect` (the extent), so
+    // M872 extended quads: the layer FBO covers layerRect (the extent), so
     // the sampled uv spans the whole attachment; content-local coordinates in
-    // the shader come from subtracting `contentOffsetPx` (u_contentOffsetPx).
+    // the shader come from subtracting contentOffsetPx (u_contentOffsetPx).
     const layerRect = entry.layerRect || rect;
     // M1477 (blueprint §4.3): explicit contentRect UV mapping. The pooled
     // attachment is a 32px bucket (bucketW x bucketH) while the rendered
@@ -2604,30 +2672,29 @@ export function createLayerCompositor(options = {}) {
     const contentH = Number.isFinite(entry.contentH) && entry.contentH > 0
       ? entry.contentH
       : Math.ceil(layerRect.height * entryDpr);
-    const contentRect = [0, 0, contentW / entry.fboHandle.width, contentH / entry.fboHandle.height];
-    const uvRect = contentRect.slice();
+    const uvRect = [0, 0, contentW / entry.fboHandle.width, contentH / entry.fboHandle.height];
     // Composite contract (vertex-stage affine transform, arbitrary 2D affine matrices):
-    // - Each group's layer is rasterized in page coordinates inside `rect` (layer FBO).
+    // - Each group's layer is rasterized in page coordinates inside rect (layer FBO).
     // - The composite draws a unit quad whose layer-local pixels (top-left origin, y down) are
-    //   transformed by the group's own localMatrix (via `u_matrix`, column-major 3x3) into
+    //   transformed by the group's own localMatrix (via u_matrix, column-major 3x3) into
     //   parent-target page coordinates. Ancestors apply their own localMatrix once when they
     //   composite, matching world = parent * local; nested transforms never accumulate twice.
-    // - The GL viewport is fixed to the parent target viewport (`entry.parentViewport`), and
-    //   the vertex shader projects parent page coordinates through `u_viewport` (same
-    //   page->window mapping the parent target uses to capture content). Rotation, mirroring,
-    //   skew, translate and scale all work through this single vertex transform for both the
+    // - The GL viewport is fixed to the parent target viewport (entry.parentViewport), and the
+    //   vertex shader projects parent page coordinates through u_viewport (same page->window
+    //   mapping the parent target uses to capture content). Rotation, mirroring, skew,
+    //   translate and scale all work through this single vertex transform for both the
     //   default groupLayer program and caller-supplied custom programs.
-    const placement = transformRectBounds(rect, entry.localMatrix);
+    const placementRect = transformRectBoundsArray(rect, entry.localMatrix, [0, 0, 0, 0]);
     const drawViewport = entry.parentViewport.slice();
     // Vertex quad spans the layer (extent) rect: layer-local pixels are
-    // extent-local, and `layerQuadMatrix` anchors them at the extent origin.
+    // extent-local, and layerQuadMatrix anchors them at the extent origin.
     // Content placement (placementRect) above stays on the content rect.
     const quadMatrix = layerQuadMatrix(layerRect, entry.localMatrix);
     // Content-origin matrix: maps content-local shader coords (localPos) to
     // parent page = localMatrix * (rect + localPos). Exposed for hosts/custom
     // programs that composite in their own draw loop; the built-in blend path
     // does NOT upload it to the shared u_matrix (the vertex stage needs
-    // quadMatrix — see drawCompositeQuad, P2-1 r4). It equals quadMatrix
+    // quadMatrix - see drawCompositeQuad, P2-1 r4). It equals quadMatrix
     // byte-identically when contentOffsetPx is [0, 0].
     const contentMatrix = layerQuadMatrix(rect, entry.localMatrix);
     const layerSize = entry.quadSizePx ? entry.quadSizePx.slice() : [rect.width, rect.height];
@@ -2641,35 +2708,34 @@ export function createLayerCompositor(options = {}) {
       contentHeight: rect.height,
       contentW,
       contentH,
-      contentRect: contentRect.slice(),
+      contentRect: uvRect.slice(),
       dpr: entryDpr,
       uvRect,
       opacity: entry.opacity,
       alpha: entry.opacity,
-      matrix: entry.matrix.slice(),
-      localMatrix: entry.localMatrix.slice(),
-      quadMatrix: quadMatrix.slice(),
-      contentMatrix: contentMatrix.slice(),
-      matrix3: quadMatrix.slice(),
-      layerSize: layerSize.slice(),
-      frameSize: entry.frameSize.slice(),
+      matrix: entry.matrix,
+      localMatrix: entry.localMatrix,
+      quadMatrix,
+      contentMatrix,
+      matrix3: quadMatrix,
+      layerSize,
+      frameSize: entry.frameSize,
       blendMode: entry.blendMode,
       cssBlendMode: entry.cssBlendMode,
       premultiplied: entry.premultiplied,
       rect: [rect.x, rect.y, rect.width, rect.height],
-      placementRect: [placement.x, placement.y, placement.width, placement.height],
-      viewport: drawViewport.slice(),
+      placementRect,
+      viewport: drawViewport,
       drawViewport,
-      layerViewport: entry.layerViewport.slice(),
-      parentAttachmentSize: entry.parentAttachmentSize ? entry.parentAttachmentSize.slice() : null,
+      layerViewport: entry.layerViewport,
+      parentAttachmentSize: entry.parentAttachmentSize || null,
       filter: entry.filter || null,
       isolated: Boolean(entry.isolated),
-      contentOffsetPx: entry.contentOffsetPx ? entry.contentOffsetPx.slice() : [0, 0],
-      quadSizePx: entry.quadSizePx ? entry.quadSizePx.slice() : null,
-      radii: entry.radii || [0, 0, 0, 0],
+      contentOffsetPx: entry.contentOffsetPx,
+      quadSizePx: entry.quadSizePx || null,
+      radii: entry.radii || ZERO_RADII,
       clipPath: entry.clipPath || null,
       clipRect: entry.clipRect ? { ...entry.clipRect } : null,
-      ...(entry.clipScissor ? { clipScissor: entry.clipScissor.slice() } : {}),
       stencil: entry.stencil || null,
       blendHook: entry.blendHook || null,
       blendId: entry.blendId,
@@ -2680,8 +2746,9 @@ export function createLayerCompositor(options = {}) {
       backdropSampleRect: null,
       mixBlendMode: entry.cssBlendMode,
       targetFramebuffer: entry.parentFramebuffer,
-      targetViewport: drawViewport.slice(),
+      targetViewport: drawViewport,
     };
+    if (entry.clipScissor) params.clipScissor = entry.clipScissor;
     return params;
   }
 
@@ -2691,6 +2758,7 @@ export function createLayerCompositor(options = {}) {
 
     if (entry.opacity <= 0) {
       params.skipped = true;
+      params.transparent = true;
       skippedDraws += 1;
       return params;
     }
@@ -3109,6 +3177,8 @@ export function createLayerCompositor(options = {}) {
     // default. Layer FBO content size is exact device pixels
     // contentW=ceil(R.w*dpr), contentH=ceil(R.h*dpr). Non-finite/non-positive
     // dpr fails closed before any acquire.
+    const isZeroOpacity = opacity === 0;
+
     let dprRaw;
     try {
       dprRaw = opts.dpr !== undefined && opts.dpr !== null ? opts.dpr : defaultDpr;
@@ -3165,7 +3235,7 @@ export function createLayerCompositor(options = {}) {
       }
       const derivedList = Array.isArray(derivedChildren)
         ? derivedChildren
-        : (derivedChildren === undefined || derivedChildren === null ? [] : [derivedChildren]);
+        : (derivedChildren === undefined || derivedChildren === null ? EMPTY_LIST : [derivedChildren]);
       let derived = null;
       for (const derivedChild of derivedList) {
         const childRect = normalizePaintRect(derivedChild);
@@ -3225,13 +3295,14 @@ export function createLayerCompositor(options = {}) {
     if (rawClearColor.length !== 4) {
       throw new RangeError('beginGroup: clearColor must have exactly 4 finite components [r, g, b, a]');
     }
-    const clearColor = [0, 1, 2, 3].map((i) => {
+    const clearColor = [0, 0, 0, 0];
+    for (let i = 0; i < 4; i += 1) {
       const n = Number(rawClearColor[i]);
       if (!Number.isFinite(n)) {
         throw new RangeError('beginGroup: clearColor must have exactly 4 finite components [r, g, b, a]');
       }
-      return n;
-    }).map((n) => (opacity < 1 ? 0 : n));
+      clearColor[i] = opacity < 1 ? 0 : n;
+    }
 
     // M872 extended quad: callers (element-filter execution) may rasterize a
     // window larger than the element content rect (blur/drop-shadow reach).
@@ -3458,7 +3529,9 @@ export function createLayerCompositor(options = {}) {
     // state intact and never touches the pool.
     const layerLimits = effectiveLayerLimits(gl, fboPool);
     const { contentW, contentH } = assertLayerExtentWithinLimit(layerRect, dpr, layerLimits);
-    const savedState = snapshotState(gl);
+    // Zero-opacity groups composite as fully transparent: no GL state is
+    // snapshotted, bound, cleared, blended or restored for them.
+    const savedState = isZeroOpacity ? null : snapshotState(gl);
     let fboHandle = null;
     let entry = null;
     let pushed = false;
@@ -3477,6 +3550,7 @@ export function createLayerCompositor(options = {}) {
       acquireCount += 1;
 
       const groupId = nextGroupId++;
+      const interiorBlend = interiorBlendFactors(gl, premultiplied);
       entry = {
         groupId,
         kind: opts.kind || 'opacity',
@@ -3485,15 +3559,15 @@ export function createLayerCompositor(options = {}) {
         cssBlendMode: blendInfo.cssBlendMode,
         requestedBlendMode: blendInfo.requested,
         premultiplied,
-        interiorBlend: interiorBlendFactors(gl, premultiplied),
+        interiorBlend,
         matrix: worldMatrix,
         localMatrix,
         bounds: opts.bounds !== undefined && opts.bounds !== null ? opts.bounds : [rect.x, rect.y, rect.width, rect.height],
         extent: hasExtent ? opts.extent : null,
         clipRect: clipRectBounds ? { ...clipRectBounds } : null,
         clipScissor,
-        parentScissorBox: savedState.scissorBox ? savedState.scissorBox.slice() : null,
-        parentScissorEnabled: savedState.caps.SCISSOR_TEST === true,
+        parentScissorBox: savedState && savedState.scissorBox ? savedState.scissorBox.slice() : null,
+        parentScissorEnabled: savedState ? savedState.caps.SCISSOR_TEST === true : false,
         rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
         layerRect: { x: layerRect.x, y: layerRect.y, width: layerRect.width, height: layerRect.height },
         contentOffsetPx,
@@ -3543,47 +3617,53 @@ export function createLayerCompositor(options = {}) {
         savedState,
         userData: opts.userData,
       };
+      if (isZeroOpacity) {
+        entry.skipped = true;
+        entry.transparent = true;
+      }
       handleEntries.set(fboHandle, entry);
       handleEntries.set(entry, entry);
 
-      bindDrawFramebuffer(gl, fboHandle.framebuffer);
-      callIf(gl, 'viewport', layerDeviceViewport[0], layerDeviceViewport[1], layerDeviceViewport[2], layerDeviceViewport[3]);
+      if (!isZeroOpacity) {
+        bindDrawFramebuffer(gl, fboHandle.framebuffer);
+        callIf(gl, 'viewport', layerDeviceViewport[0], layerDeviceViewport[1], layerDeviceViewport[2], layerDeviceViewport[3]);
 
-      if (opts.clear !== false) {
-        callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
-        callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
-        if (typeof gl.clearColor === 'function') {
-          gl.clearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
+        if (opts.clear !== false) {
+          callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+          callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
+          if (typeof gl.clearColor === 'function') {
+            gl.clearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
+          }
+          callIf(
+            gl,
+            'clear',
+            enumOf(gl, 'COLOR_BUFFER_BIT') | (fboHandle.depthStencil ? enumOf(gl, 'DEPTH_BUFFER_BIT') | enumOf(gl, 'STENCIL_BUFFER_BIT') : 0),
+          );
+          entry.cleared = true;
+          entry.paddingCleared = true;
+        } else {
+          // M1477 (blueprint §4.3): padding mandatory clear. The pool never
+          // clears on acquire (clearOnAcquire defaults false), so a recycled
+          // bucket keeps stale pixels in the [contentW, bucketW) x
+          // [contentH, bucketH) padding strips. Even when the caller opts out
+          // of clearing the content region (clear: false), the padding is
+          // cleared to transparent black under scissor so linear edge sampling
+          // can never bleed stale pool pixels into the composite.
+          clearLayerPadding(gl, {
+            width: fboHandle.width,
+            height: fboHandle.height,
+            contentW,
+            contentH,
+            depthStencil: Boolean(fboHandle.depthStencil),
+            savedState,
+          });
+          entry.paddingCleared = true;
         }
-        callIf(
-          gl,
-          'clear',
-          enumOf(gl, 'COLOR_BUFFER_BIT') | (fboHandle.depthStencil ? enumOf(gl, 'DEPTH_BUFFER_BIT') | enumOf(gl, 'STENCIL_BUFFER_BIT') : 0),
-        );
-        entry.cleared = true;
-        entry.paddingCleared = true;
-      } else {
-        // M1477 (blueprint §4.3): padding mandatory clear. The pool never
-        // clears on acquire (clearOnAcquire defaults false), so a recycled
-        // bucket keeps stale pixels in the [contentW, bucketW) x
-        // [contentH, bucketH) padding strips. Even when the caller opts out
-        // of clearing the content region (`clear: false`), the padding is
-        // cleared to transparent black under scissor so linear edge sampling
-        // can never bleed stale pool pixels into the composite.
-        clearLayerPadding(gl, {
-          width: fboHandle.width,
-          height: fboHandle.height,
-          contentW,
-          contentH,
-          depthStencil: Boolean(fboHandle.depthStencil),
-          savedState,
-        });
-        entry.paddingCleared = true;
-      }
 
-      callIf(gl, 'enable', enumOf(gl, 'BLEND'));
-      applyBlendFuncSeparate(gl, interiorBlendFactors(gl, premultiplied));
-      applyBlendEquationSeparate(gl, enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
+        callIf(gl, 'enable', enumOf(gl, 'BLEND'));
+        applyBlendFuncSeparate(gl, interiorBlend);
+        applyBlendEquationSeparate(gl, enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
+      }
 
       // Interior child state is deliberately alpha-neutral: no group-opacity
       // multiplier is installed for the children to pick up (see the
@@ -3597,6 +3677,7 @@ export function createLayerCompositor(options = {}) {
       if (renderer && typeof renderer.onBeginGroup === 'function') {
         renderer.onBeginGroup(entry);
       }
+      if (isZeroOpacity) skippedGroupCount += 1;
       openedCount += 1;
       return entry;
     } catch (err) {
@@ -3679,7 +3760,7 @@ export function createLayerCompositor(options = {}) {
       handleEntries.delete(top.fboHandle);
       handleEntries.delete(top);
       closedCount += 1;
-      finalState = top.savedState;
+      if (top.savedState) finalState = top.savedState;
       top.savedState = null;
       results.push(top.groupId);
       try {
@@ -3739,6 +3820,7 @@ export function createLayerCompositor(options = {}) {
       compositeDraws,
       drawCount: compositeDraws,
       skippedDraws,
+      skippedGroups: skippedGroupCount,
       acquireCount,
       releaseCount,
       leaked: acquireCount - releaseCount,
