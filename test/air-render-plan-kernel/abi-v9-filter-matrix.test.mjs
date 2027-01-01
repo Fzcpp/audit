@@ -4,31 +4,21 @@
 // `filterMatrixFor` / `composeFilterMatrices`) and exposes it through
 // `air_render_filter_matrix_count` / `_ptr` / `_stride_floats` (stride 20 f32:
 // `[itemIndex, matrix 9, offset 3, alpha, blurPx, flags, reserved x4]`).
-// Skips unless `out/abi-v9/audit_render_plan_kernel.wasm` is built.
+// Runs against the committed unified core `crates/audit-core/dist/audit_core.wasm`
+// (ABI 5, which links abi-v2..abi-v13 including the abi-v9 filter slice).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
+import { readFileSync } from 'node:fs';
 
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import { composeFilterMatrices, filterMatrixFor } from '../../src/air-composite/filters.mjs';
 import {
   FILTER_KIND_NAME_BY_CODE,
-  REPO_ROOT,
+  WASM_PATH,
   SceneBuilder,
   buildReference,
   runKernelTables,
 } from './helpers.mjs';
-
-const ABI_V9_WASM_PATH = process.env.AUDIT_RENDER_ABI_V9_WASM
-  || path.join(REPO_ROOT, 'out', 'abi-v9', 'audit_render_plan_kernel.wasm');
-const ABI_V9_SKIP = existsSync(ABI_V9_WASM_PATH)
-  ? false
-  : `abi-v9 wasm not built at ${ABI_V9_WASM_PATH} (cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v9 --manifest-path crates/audit-render-plan-kernel/Cargo.toml, then copy to out/abi-v9/audit_render_plan_kernel.wasm)`;
-
-function abiV9Test(name, fn) {
-  test(name, { skip: ABI_V9_SKIP }, fn);
-}
 
 const STATUS_OK = 0;
 const FILTER_MATRIX_STRIDE_FLOATS = 20;
@@ -70,7 +60,7 @@ const URL_A = 'https://example.invalid/a.svg';
 let kernelPromise = null;
 function abiV9Kernel() {
   if (!kernelPromise) {
-    const bytes = readFileSync(ABI_V9_WASM_PATH);
+    const bytes = readFileSync(WASM_PATH);
     const module = new WebAssembly.Module(bytes);
     kernelPromise = {
       bytes,
@@ -244,12 +234,25 @@ function assertCloseArray(actual, expected, label, tolerance = 1e-6) {
 // Export surface / stride probes
 // ---------------------------------------------------------------------------
 
-abiV9Test('abi-v9 surface: 85 functions / 88 exports, 0 imports, stride 20, abi version 3', () => {
+test('abi-v9 surface: unified core export contract, 0 imports, stride 20, abi version 3', () => {
   const kernel = abiV9Kernel();
   assert.equal(kernel.imports.length, 0);
   const funcExports = kernel.exports.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(funcExports.length, 85);
-  assert.equal(kernel.exports.length, 88);
+  assert.equal(kernel.exports.length, 322, 'unified core total exports');
+  assert.equal(funcExports.length, 321, 'unified core function exports');
+  assert.equal(
+    funcExports.filter((name) => name.startsWith('air_render_')).length,
+    101,
+    'unified core air_render_* exports',
+  );
+  const memoryExports = kernel.exports.filter((e) => e.kind === 'memory');
+  assert.equal(memoryExports.length, 1, 'unified core memory exports');
+  assert.equal(memoryExports[0].name, 'memory');
+  assert.equal(
+    kernel.exports.filter((e) => e.kind === 'global').length,
+    0,
+    'unified core global exports',
+  );
   for (const name of [
     'air_render_filter_matrix_count',
     'air_render_filter_matrix_ptr',
@@ -294,7 +297,7 @@ abiV9Test('abi-v9 surface: 85 functions / 88 exports, 0 imports, stride 20, abi 
 // Composed matrix parity against JS composeFilterMatrices / filterMatrixFor
 // ---------------------------------------------------------------------------
 
-abiV9Test('abi-v9 parity: composed filter matrix rows match JS composeFilterMatrices', () => {
+test('abi-v9 parity: composed filter matrix rows match JS composeFilterMatrices', () => {
   const kernel = abiV9Kernel();
   const b = new SceneBuilder({ width: 400, height: 240 });
   const cases = [
@@ -444,7 +447,7 @@ abiV9Test('abi-v9 parity: composed filter matrix rows match JS composeFilterMatr
 // Empty / failed builds
 // ---------------------------------------------------------------------------
 
-abiV9Test('abi-v9: matrix table is empty without filter states and cleared on failure', () => {
+test('abi-v9: matrix table is empty without filter states and cleared on failure', () => {
   const kernel = abiV9Kernel();
   const e = kernel.wasm;
 
