@@ -53,8 +53,7 @@ test('getMarginAuto returns an all-false object for resolved nodes without auto 
 });
 
 test(
-  'getMarginAuto returns a frozen shared all-false object (kernel gap: fresh plain object per call)',
-  { todo: 'kernel getMarginAuto builds a fresh plain object per call (not frozen / not a shared singleton); the all-false value contract is verified above' },
+  'getMarginAuto returns a frozen shared all-false object',
   () => {
     const harness = createKernelTestHarness([{ selector: '.px', declarations: { margin: '10px 20px' } }]);
     try {
@@ -417,8 +416,7 @@ test('snapshot membership tracks removed nodes, re-resolution and invalidateAll'
 });
 
 test(
-  'getMarginAuto returns null for a removed node (kernel gap: on-demand getter re-resolves detached nodes)',
-  { todo: 'kernel getMarginAuto resolves on demand from the node own root, so a removed node still resolves its own class rules; snapshot membership (getStyleRecordV2) is the kernel removal signal' },
+  'getMarginAuto returns null for a removed node',
   () => {
     const harness = createKernelTestHarness([{ selector: '.x', declarations: { margin: '0 auto' } }]);
     try {

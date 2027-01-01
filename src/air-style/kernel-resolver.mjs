@@ -43,7 +43,9 @@
  *
  * M309 facade getters over existing M272 kernel outputs (no wire/schema
  * change; all derived from record words + decoded UST1 rows):
- *   getMarginAuto (margin unit words `U2_AUTO` 19/21/23/25),
+ *   getMarginAuto (margin unit words `U2_AUTO` 19/21/23/25; all-false
+ *   results share one frozen object, and a detached node outside the
+ *   resolved snapshot returns null instead of re-resolving),
  *   getGridStyle (gridTracks row + record words),
  *   getBackgroundLayers (backgroundLayers row + gradients/images/resources),
  *   getStyleShadows (shadows row), getAnimationStyle (animations row),
@@ -346,6 +348,9 @@ const UNSUPPORTED_METHOD_REASONS = Object.freeze({
 // Mirrors STYLE_V2_PAINT_WORD (Rust typed_style_v2 words 86..107 emitted by air_style_resolve).
 const V2_PAINT_LETTER_SPACING = 105;
 const V2_PAINT_FONT_WEIGHT = 106;
+
+// Shared frozen result for nodes whose four margin sides are all non-auto.
+const ALL_FALSE_MARGIN_AUTO = Object.freeze({ top: false, right: false, bottom: false, left: false });
 
 // SCX1 math carrier properties, in kernel emission order.
 const MATH_LENGTH_PROPERTIES = Object.freeze([
@@ -2730,15 +2735,22 @@ function buildFacade(options, binding) {
     },
 
     getMarginAuto(node, pseudoOrOptions) {
+      const snap = state.snapshot;
+      if (snap !== null && isObjectLike(node) && isElementNodeLike(node)
+        && !snap.elementInfo.has(node) && rootForNode(node) === node) {
+        // A detached node outside the resolved snapshot (e.g. removed from the
+        // resolved tree) has no computed style; never re-resolve it on demand.
+        return null;
+      }
       const row = rowForNodeOrPseudo(node, pseudoOrOptions);
       if (!row) return null;
       const auto = STYLE_V2_UNIT.autoKeyword;
-      return {
-        top: (row[STYLE_V2_WORD.MARGIN_TOP_UNIT] >>> 0) === auto,
-        right: (row[STYLE_V2_WORD.MARGIN_RIGHT_UNIT] >>> 0) === auto,
-        bottom: (row[STYLE_V2_WORD.MARGIN_BOTTOM_UNIT] >>> 0) === auto,
-        left: (row[STYLE_V2_WORD.MARGIN_LEFT_UNIT] >>> 0) === auto,
-      };
+      const top = (row[STYLE_V2_WORD.MARGIN_TOP_UNIT] >>> 0) === auto;
+      const right = (row[STYLE_V2_WORD.MARGIN_RIGHT_UNIT] >>> 0) === auto;
+      const bottom = (row[STYLE_V2_WORD.MARGIN_BOTTOM_UNIT] >>> 0) === auto;
+      const left = (row[STYLE_V2_WORD.MARGIN_LEFT_UNIT] >>> 0) === auto;
+      if (!top && !right && !bottom && !left) return ALL_FALSE_MARGIN_AUTO;
+      return { top, right, bottom, left };
     },
 
     getGridStyle(node, pseudoElement) {

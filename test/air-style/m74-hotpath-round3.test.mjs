@@ -404,9 +404,7 @@ test('M74 font shorthand and font-size cascade keep targeted resolution parity',
   });
 });
 
-test('M74 font shorthand declaration order and font: initial reset follow CSS semantics', {
-  todo: 'kernel font shorthand expansion ignores declaration order within a rule and font: initial keeps the inherited font size',
-}, () => {
+test('M74 font shorthand declaration order and font: initial reset follow CSS semantics', () => {
   const rules = [
     { selector: '.parent', declarations: { 'font-size': '20px' } },
     { selector: '.f4', declarations: { 'font-size': '18px', font: '12px serif' } },
