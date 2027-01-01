@@ -65,7 +65,7 @@
  * `getQueryCoreProvider()` 返回当前 provider；provider 函数抛出的异常按
  * fail-closed 原样抛出（不回退 JS 匹配器），provider 返回 null/非对象才回退。
  */
-import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
+import { DIRTY, mergeDirtyMask } from '../air-contracts/vnode-contract.mjs';
 import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto, formElementsOf } from './nodes.mjs';
 import { VEvent, EVENT_PHASE, installEventHandlerProperties } from './events.mjs';
 import { queryAll, queryOne, collectElements, collectMatchingElements, makeNodeList, hasAttrFastOk } from './query.mjs';

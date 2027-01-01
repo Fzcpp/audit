@@ -10,7 +10,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import * as air from '../../src/air-contracts/index.mjs';
 import {
   BOX_EXTRAS_FIELDS,
   CLIP_GEOMETRY_FIELDS,
@@ -20,7 +19,7 @@ import {
   validateClipPathRecord,
   validateResolvedClipPathRecord,
 } from '../../src/air-contracts/side-records.mjs';
-import { validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
+import { validateAllContracts, validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
 import { attachResolvedClipPath } from '../../src/air-assembly/clip-path.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { normalizeStyleRecordV2Only } from '../../src/air-runtime/style-record-v2-normalize.mjs';
@@ -280,9 +279,9 @@ test('M775 self-check pins clipPath declaration, retired clip geometry and canon
     assert.match(broken.errors.join(' '), pattern);
   }
   assert.equal(validateSideRecordContracts().ok, true);
-  assert.equal(air.validateAllContracts().ok, true);
-  assert.equal(typeof air.validateClipPathRecord, 'function');
-  assert.equal(typeof air.validateResolvedClipPathRecord, 'function');
-  assert.equal(typeof air.validateClipBoxRecord, 'function');
-  assert.equal(typeof air.validateClipGeometryRecord, 'function');
+  assert.equal(validateAllContracts().ok, true);
+  assert.equal(typeof validateClipPathRecord, 'function');
+  assert.equal(typeof validateResolvedClipPathRecord, 'function');
+  assert.equal(typeof validateClipBoxRecord, 'function');
+  assert.equal(typeof validateClipGeometryRecord, 'function');
 });

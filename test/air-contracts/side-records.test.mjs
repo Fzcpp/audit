@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import * as air from '../../src/air-contracts/index.mjs';
+import * as styleContract from '../../src/air-contracts/style-contract.mjs';
 import {
   ANIMATION_DEFAULT,
   ANIMATION_DIRECTION_KEYWORDS,
@@ -31,7 +31,7 @@ import {
   validateTransitionRecord,
 } from '../../src/air-contracts/side-records.mjs';
 import { GRID_AUTO_FLOW, GRID_TRACK_KIND, TRANSFORM_ORIGIN } from '../../src/air-contracts/style-contract.mjs';
-import { validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
+import { validateAllContracts, validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   createValueCoreAdapter,
@@ -919,23 +919,23 @@ test('validateSideRecordContracts covers negative branches and validateAllContra
   const nullResult = validateSideRecordContracts({ validators: { validateBoxExtrasRecord: () => null } });
   assert.equal(nullResult.ok, false);
   assert.match(nullResult.errors.join(' '), /validateBoxExtrasRecord rejects its canonical verbatim-string shape/);
-  assert.equal(air.validateAllContracts().ok, true);
+  assert.equal(validateAllContracts().ok, true);
 });
 
-test('side-record validators are reachable from the barrel and StyleRecord v2 contract is untouched', () => {
-  assert.equal(typeof air.validateTextStrokeRecord, 'function');
-  assert.equal(typeof air.validateGridStyleRecord, 'function');
-  assert.equal(typeof air.validateTransformOriginRecord, 'function');
-  assert.equal(typeof air.validateAnimationRecord, 'function');
-  assert.equal(typeof air.validateTransitionRecord, 'function');
-  assert.equal(typeof air.validateBoxExtrasRecord, 'function');
-  assert.equal(typeof air.validateSideRecordContracts, 'function');
-  assert.equal('STYLE_STRIDE_U32' in air, false, 'v1 80-word stride retired (M513); side records are additive');
-  assert.equal('createStyleRecord' in air, false);
+test('side-record validators are reachable from the concrete contract modules and StyleRecord v2 contract is untouched', () => {
+  assert.equal(typeof validateTextStrokeRecord, 'function');
+  assert.equal(typeof validateGridStyleRecord, 'function');
+  assert.equal(typeof validateTransformOriginRecord, 'function');
+  assert.equal(typeof validateAnimationRecord, 'function');
+  assert.equal(typeof validateTransitionRecord, 'function');
+  assert.equal(typeof validateBoxExtrasRecord, 'function');
+  assert.equal(typeof validateSideRecordContracts, 'function');
+  assert.equal('STYLE_STRIDE_U32' in styleContract, false, 'v1 80-word stride retired (M513); side records are additive');
+  assert.equal('createStyleRecord' in styleContract, false);
   const row = encodeStyleRecordV2({ width: 40 });
   assert.equal(row.length, STYLE_RECORD_V2_STRIDE_WORDS);
   assert.equal(row.byteLength, 512);
-  assert.equal(air.validateAllContracts().ok, true);
+  assert.equal(validateAllContracts().ok, true);
 });
 
 test('textStroke array color form from normalizeBoxExtras validates strictly (M652)', () => {

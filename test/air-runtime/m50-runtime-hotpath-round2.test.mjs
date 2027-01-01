@@ -10,7 +10,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { DIRTY, validateDiagnosticsSnapshot } from '../../src/air-contracts/index.mjs';
+import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
+import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import { createSideTables, STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { createDiagnosticsCollector } from '../../src/air-runtime/diagnostics.mjs';

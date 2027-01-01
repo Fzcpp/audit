@@ -9,7 +9,7 @@ import {
   RENDER_KIND,
   INSTANCE_STRIDE_FLOATS,
   INSTANCE_ATTRIBS,
-} from '../../src/air-contracts/index.mjs';
+} from '../../src/air-contracts/instance-layout.mjs';
 import {
   normalizeBoxExtras,
   normalizeStyle,

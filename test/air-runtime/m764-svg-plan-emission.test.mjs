@@ -14,7 +14,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
+import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { readFileSync } from 'node:fs';
 
 import { createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';

@@ -124,7 +124,7 @@
  *   `innerHTML` 不再丢失刚插入的文本/元素子节点（M599 G11 文档化容错；
  *   静态 HTML 解析的 void 子内容仍由解析器规则决定）。
  */
-import { DIRTY } from '../air-contracts/index.mjs';
+import { DIRTY } from '../air-contracts/vnode-contract.mjs';
 import {
   validateClassToken, parseClassList, classTokensMatch, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName, canonicalSvgTagName,
   ASCII_WHITESPACE_RE, isAncestorFieldsetDisabled, compareTreeOrder, tagUpperMatches,

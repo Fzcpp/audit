@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import * as air from '../../src/air-contracts/index.mjs';
 import {
   ANIMATION_STYLE_FIELDS,
   BOX_EXTRAS_FIELDS,
@@ -14,7 +13,7 @@ import {
   validateTransitionRecord,
   validateTransitionRecords,
 } from '../../src/air-contracts/side-records.mjs';
-import { validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
+import { validateAllContracts, validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   createValueCoreAdapter,
@@ -133,8 +132,8 @@ test('M752 validateSideRecordContracts requires backgroundClip/textFillColor dec
   });
   assert.equal(noValidator.ok, false);
   assert.match(noValidator.errors.join(' '), /backgroundClip\/textFillColor/);
-  assert.equal(air.validateSideRecordContracts().ok, true);
-  assert.equal(air.validateAllContracts().ok, true);
+  assert.equal(validateSideRecordContracts().ok, true);
+  assert.equal(validateAllContracts().ok, true);
 });
 
 test('M752 textFillColor object form is a closed shape in strict mode', () => {
@@ -152,9 +151,9 @@ test('M752 textFillColor object form is a closed shape in strict mode', () => {
   assert.equal(validateBoxExtrasRecord({ textFillColor: bombColor }, { strict: true }).ok, false);
 });
 
-test('M752 new validators are reachable from the barrel', () => {
-  assert.equal(typeof air.validateAnimationRecords, 'function');
-  assert.equal(typeof air.validateTransitionRecords, 'function');
-  assert.equal(typeof air.validateAnimationStyleRecord, 'function');
-  assert.deepEqual([...air.ANIMATION_STYLE_FIELDS], ['animations', 'transitions']);
+test('M752 new validators are reachable from the concrete contract modules', () => {
+  assert.equal(typeof validateAnimationRecords, 'function');
+  assert.equal(typeof validateTransitionRecords, 'function');
+  assert.equal(typeof validateAnimationStyleRecord, 'function');
+  assert.deepEqual([...ANIMATION_STYLE_FIELDS], ['animations', 'transitions']);
 });
