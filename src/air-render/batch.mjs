@@ -5316,17 +5316,16 @@ function pinTableUnpackState(gl) {
   for (let i = 0; i < UNPACK_PIN_NAMES.length; i += 1) {
     const [name, fallbackEnum, pinned] = UNPACK_PIN_NAMES[i];
     const pname = tableEnumOf(gl, name, fallbackEnum);
+    let alreadyPinned = false;
     if (canQuery) {
       try {
         const prev = gl.getParameter(pname);
-        if (typeof prev === 'boolean' || (typeof prev === 'number' && Number.isFinite(prev))) {
-          saved.push([pname, prev]);
-        }
-      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* unreadable flag: skip restore, still pin */ }
+        if (prev === pinned) alreadyPinned = true;
+        else if (typeof prev === 'boolean' || (typeof prev === 'number' && Number.isFinite(prev))) saved.push([pname, prev]);
+      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; }
     }
-    try {
-      gl.pixelStorei(pname, pinned);
-    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* unsupported enum on a minimal mock: best-effort */ }
+    if (alreadyPinned) continue;
+    try { gl.pixelStorei(pname, pinned); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; }
   }
   return saved;
 }
