@@ -12,6 +12,10 @@ import {
 } from '../../src/air-style/value-core-adapter.mjs';
 import { parseTransformOrigin } from '../../src/air-style/transform-origin.mjs';
 import {
+  keyframesLookupOf,
+  sampleAnimatedStyle,
+} from '../../src/air-runtime/render-plan-anim-records.mjs';
+import {
   STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_V2_SIDE_REF,
 } from '../../src/air-contracts/style-record-v2.mjs';
@@ -324,18 +328,71 @@ test('m604 parseTransformOrigin forms via kernel computed box', () => {
   }
 });
 
-test(
-  'm604 keyframes capture prerequisites (kernel gap: keyframes live on the host sidecar)',
-  { todo: 'kernel style resolver intentionally exposes no keyframe frame storage or setKeyframes/getKeyframes (kernel-resolver.mjs); the host owns keyframes via options.keyframesOf / getKeyframes' },
-  () => {
-    const harness = createKernelTestHarness([]);
-    try {
-      assert.equal(typeof harness.setKeyframes, 'function');
-    } finally {
-      harness.dispose();
-    }
-  },
-);
+test('m604 keyframes live on the host sidecar (kernel facade has no keyframe storage)', () => {
+  // Contract: the style-kernel resolver owns animation-name records only.
+  // Keyframe frame storage is host-owned (`options.keyframesOf` /
+  // `getKeyframes`), so the facade intentionally omits setKeyframes/getKeyframes.
+  const node = el('div', { className: 'anim' });
+  const { harness } = resolve([node], [
+    { selector: '.anim', declarations: { animation: 'fade 1s linear', opacity: '0' } },
+  ]);
+  const frames = [
+    { offset: 0, declarations: { opacity: '0' } },
+    { offset: 1, declarations: { opacity: '1' } },
+  ];
+  try {
+    assert.equal('setKeyframes' in harness, false, 'kernel facade has no keyframe frame storage');
+    assert.equal('getKeyframes' in harness, false, 'kernel facade has no keyframe frame storage');
+    const anim = harness.getAnimationStyle(node);
+    assert.equal(anim.animations.name, 'fade', 'kernel resolves the animation-name record');
+    assert.ok(Math.abs(anim.animations.duration - 1) <= 1e-6, 'kernel resolves the 1s duration');
+
+    // Host sidecar delivery: the frames are supplied by the host provider and
+    // sampled through the real runtime path (`keyframesOf` / `getKeyframes`).
+    const seen = [];
+    const provider = (name) => {
+      seen.push(name);
+      return name.toLowerCase() === 'fade' ? frames : null;
+    };
+    const lookup = keyframesLookupOf(provider);
+    assert.equal(lookup('FADE').length, 2, 'host provider lookup is case-insensitive');
+    const byFunction = sampleAnimatedStyle({
+      style: { animation: 'fade 1s linear', opacity: 0 },
+      keyframesOf: provider,
+      timeMs: 350,
+    });
+    assert.ok(byFunction && Math.abs(byFunction.opacity - 0.35) <= 1e-6, 'host keyframesOf frames sample at 350ms');
+    assert.ok(seen.some((name) => name.toLowerCase() === 'fade'), 'host provider is the frame lookup source');
+
+    const byMap = sampleAnimatedStyle({
+      style: { animation: 'fade 1s linear', opacity: 0 },
+      keyframesOf: new Map([['fade', frames]]),
+      timeMs: 350,
+    });
+    assert.ok(byMap && Math.abs(byMap.opacity - 0.35) <= 1e-6, 'Map host provider delivers frames');
+
+    const byAlias = sampleAnimatedStyle({
+      style: { animation: 'fade 1s linear', opacity: 0 },
+      getKeyframes: provider,
+      timeMs: 350,
+    });
+    assert.ok(byAlias && Math.abs(byAlias.opacity - 0.35) <= 1e-6, 'getKeyframes alias delivers frames');
+
+    // Host sidecar is authoritative: no provider (or an unknown name) leaves the
+    // element static instead of inventing kernel-side frame data.
+    assert.equal(sampleAnimatedStyle({
+      style: { animation: 'fade 1s linear', opacity: 0 },
+      timeMs: 350,
+    }), null, 'no host provider leaves the plan static');
+    assert.equal(sampleAnimatedStyle({
+      style: { animation: 'unknown 1s linear', opacity: 0 },
+      keyframesOf: provider,
+      timeMs: 350,
+    }), null, 'unknown host keyframes name leaves the plan static');
+  } finally {
+    harness.dispose();
+  }
+});
 
 test('m604 keyframes css blocks and @keyframes-ish input parse', () => {
   const parsed = parseKeyframes('@keyframes pulse { from { opacity: 0 } 50% { opacity: .5 } to { opacity: 1 } }');
