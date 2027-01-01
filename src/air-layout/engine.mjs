@@ -459,6 +459,145 @@ export function styleFieldsPartsSnapshot(source) {
   return parts;
 }
 
+// Per-node layout snapshot style-source memo (M878). Keys the WeakMap by layout
+// node only (never by style/record/margins objects), and never alters
+// styleFieldsParts / styleFieldsPartsSnapshot semantics above. Each node entry
+// stores an immutable `parts` array (rebuilt into a fresh array on miss, never
+// mutated in place) plus one verifier segment per distinct source object:
+// - Clean VStyleDeclaration sources (exact brand prototype, raw target carrying
+//   only `_entries`/`_onChange`, string triples, unchanged VStyleDeclaration and
+//   Object prototype descriptors, live inline adapter with same serializeEntries)
+//   verify via the Proxy identity anchors `src.getPropertyValue`, `src.valueOf`
+//   and `src._entries` plus raw `_entries` triple values, raw own-key shape, and
+//   raw target prototype. Their Proxy get/ownKeys/getOwnPropertyDescriptor
+//   results are then pure functions of the verified triples, prototypes and
+//   adapter, so the 44 direct-key gets, cssText serialization, the 16
+//   getPropertyValue calls, and the Object.keys ownKeys/gopd sweep are skipped
+//   on hit while every in-place edit still misses.
+// - All other object sources (typed rows, plain objects, cssText/getPropertyValue
+//   doubles, VStyleDeclaration expandos or non-string entries) replay through
+//   `styleFieldsParts` into a per-segment comparison sink so closure-state,
+//   nested `margins`, and throwing getters invalidate exactly as uncached.
+const VS_STYLE_PROTO = VStyleDeclaration.prototype;
+const OBJ_STYLE_PROTO = Object.prototype;
+const VS_STYLE_PROTO_NAMES = Object.getOwnPropertyNames(VS_STYLE_PROTO);
+const OBJ_STYLE_PROTO_NAMES = Object.getOwnPropertyNames(OBJ_STYLE_PROTO);
+const VS_STYLE_PROTO_SYMS_N = Object.getOwnPropertySymbols(VS_STYLE_PROTO).length;
+const OBJ_STYLE_PROTO_SYMS_N = Object.getOwnPropertySymbols(OBJ_STYLE_PROTO).length;
+const VS_STYLE_PROTO_DESC_BASE = VS_STYLE_PROTO_NAMES.map((k) => {
+  const d = Object.getOwnPropertyDescriptor(VS_STYLE_PROTO, k);
+  return [d.value, d.get, d.set, d.writable, d.enumerable, d.configurable];
+});
+const SF_KEY_COUNT = STYLE_DIRECT_KEYS.length;
+
+function vsStyleProtosClean() {
+  if (Object.getPrototypeOf(VS_STYLE_PROTO) !== OBJ_STYLE_PROTO || Object.getPrototypeOf(OBJ_STYLE_PROTO) !== null) return false;
+  if (Object.getOwnPropertySymbols(VS_STYLE_PROTO).length !== VS_STYLE_PROTO_SYMS_N) return false;
+  if (Object.getOwnPropertySymbols(OBJ_STYLE_PROTO).length !== OBJ_STYLE_PROTO_SYMS_N) return false;
+  if (Object.getOwnPropertyNames(OBJ_STYLE_PROTO).length !== OBJ_STYLE_PROTO_NAMES.length) return false;
+  for (let i = 0; i < OBJ_STYLE_PROTO_NAMES.length; i++) {
+    if (!Object.prototype.hasOwnProperty.call(OBJ_STYLE_PROTO, OBJ_STYLE_PROTO_NAMES[i])) return false;
+  }
+  if (Object.getOwnPropertyNames(VS_STYLE_PROTO).length !== VS_STYLE_PROTO_NAMES.length) return false;
+  for (let i = 0; i < VS_STYLE_PROTO_NAMES.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(VS_STYLE_PROTO, VS_STYLE_PROTO_NAMES[i]);
+    const b = VS_STYLE_PROTO_DESC_BASE[i];
+    if (!d || d.value !== b[0] || d.get !== b[1] || d.set !== b[2] || d.writable !== b[3] || d.enumerable !== b[4] || d.configurable !== b[5]) return false;
+  }
+  return true;
+}
+
+function buildVsStyleSeg(src) {
+  try {
+    if (!(src instanceof VStyleDeclaration) || Object.getPrototypeOf(src) !== VS_STYLE_PROTO) return null;
+    let adapter;
+    try { adapter = resolveInlineCoreAdapter(); } catch (_e) { return null; }
+    if (!adapter || adapter.isDisposed || typeof adapter.serializeEntries !== 'function') return null;
+    if (!vsStyleProtosClean()) return null;
+    const raw = src.valueOf();
+    if (!raw || raw === src || typeof raw !== 'object' || Object.getPrototypeOf(raw) !== VS_STYLE_PROTO) return null;
+    const entries = raw._entries;
+    if (!Array.isArray(entries) || src._entries !== entries) return null;
+    const ns = Object.getOwnPropertyNames(raw);
+    if (ns.length !== 2 || !((ns[0] === '_entries' && ns[1] === '_onChange') || (ns[0] === '_onChange' && ns[1] === '_entries'))) return null;
+    if (Object.getOwnPropertySymbols(raw).length !== 0) return null;
+    const desc = Object.getOwnPropertyDescriptor(raw, '_entries');
+    if (!desc || desc.get || desc.set || desc.value !== entries) return null;
+    const entriesShapeOk = verifyEntriesShape(entries);
+    if (entriesShapeOk === null) return null;
+    return {
+      kind: 1, raw, triples: entriesShapeOk, gpRef: src.getPropertyValue, valOfRef: src.valueOf, adapter, serializeFn: adapter.serializeEntries,
+    };
+  } catch (_e) { return null; }
+}
+
+function verifyEntriesShape(entries) {
+  const triples = new Array(entries.length * 3);
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (!Array.isArray(e) || typeof e[0] !== 'string' || typeof e[1] !== 'string' || typeof e[2] !== 'string') return null;
+    if (e[0] === '_entries' || e[0] === '_onChange') return null;
+    if (e[0] === 'margins' || e[0] === 'cssText' || e[0] === 'getPropertyValue') return null;
+    triples[i * 3] = e[0];
+    triples[i * 3 + 1] = e[1];
+    triples[i * 3 + 2] = e[2];
+  }
+  return triples;
+}
+
+function matchVsStyleSeg(src, seg, protoOk) {
+  if (!protoOk) return false;
+  let liveAdapter;
+  try { liveAdapter = resolveInlineCoreAdapter(); } catch (_e) { return false; }
+  const a = seg.adapter;
+  if (a !== liveAdapter || !liveAdapter || liveAdapter.isDisposed || typeof liveAdapter.serializeEntries !== 'function' || liveAdapter.serializeEntries !== seg.serializeFn) return false;
+  // Verify the source is still the genuine VStyleDeclaration Proxy over the
+  // cached raw target and that the raw target carries no expandos: every Proxy
+  // `get`/`ownKeys`/`getOwnPropertyDescriptor` result is then a pure function of
+  // the raw `_entries` triples, prototype methods, and adapter verified above,
+  // so the 44 style key gets, cssText serialization, 16 getPropertyValue calls
+  // and Object.keys sweep can be skipped without re-reading Proxy fields.
+  if (src.getPropertyValue !== seg.gpRef || src.valueOf !== seg.valOfRef || src._entries !== seg.raw._entries) return false;
+  const raw = seg.raw;
+  if (Object.getPrototypeOf(raw) !== VS_STYLE_PROTO) return false;
+  const es = raw._entries;
+  const t = seg.triples;
+  if (!Array.isArray(es) || es.length * 3 !== t.length) return false;
+  for (let i = 0, j = 0; i < es.length; i++, j += 3) {
+    const en = es[i];
+    if (!en || en[0] !== t[j] || en[1] !== t[j + 1] || en[2] !== t[j + 2]) return false;
+  }
+  const ns = Object.getOwnPropertyNames(raw);
+  if (ns.length !== 2) return false;
+  if (!((ns[0] === '_entries' && ns[1] === '_onChange') || (ns[0] === '_onChange' && ns[1] === '_entries'))) return false;
+  if (Object.getOwnPropertySymbols(raw).length !== 0) return false;
+  return true;
+}
+
+function makeSegCompareSink() {
+  return {
+    arr: null,
+    idx: 0,
+    bad: false,
+    push() {
+      if (this.bad) return;
+      const arr = this.arr;
+      const i = this.idx;
+      const count = arguments.length;
+      if (i + count > arr.length) { this.bad = true; return; }
+      for (let k = 0; k < count; k++) {
+        const a = arguments[k];
+        const x = arr[i + k];
+        if (x !== a && !(typeof x === 'number' && typeof a === 'number' && Number.isNaN(x) && Number.isNaN(a))) {
+          this.bad = true;
+          return;
+        }
+      }
+      this.idx = i + count;
+    },
+  };
+}
+
 // Style-kernel resolver faults must fail the layout pass instead of degrading
 // to a missing side-table snapshot. Name/code check keeps this module free of
 // air-style kernel imports.
@@ -682,68 +821,212 @@ export function createLayoutEngine(options = {}) {
   const SPAN_ATTR_NAMES = ['colspan', 'rowspan', 'colSpan', 'rowSpan', 'span'];
   const SPAN_MAP_KEYS = ['colspan', 'colSpan', 'rowspan', 'rowSpan', 'span'];
   const AT_KEYS = NODE_EXTRA_KEYS.map((k) => '@' + k);
-  function styleFieldsOfNode(node, record, sink) {
-    const parts = sink;
+  const nodeStylePartsMemo = new WeakMap();
+  let passProtoChecked = false;
+  let passProtoOk = false;
+
+  function beginStyleMemoPass() {
+    passProtoChecked = false;
+    passProtoOk = false;
+  }
+
+  function vsStylePassProtoOk() {
+    if (!passProtoChecked) {
+      passProtoChecked = true;
+      passProtoOk = vsStyleProtosClean();
+    }
+    return passProtoOk;
+  }
+
+  function buildNodeSourceSeg(src, start, end) {
+    if (src !== null && typeof src === 'object') {
+      const vsSeg = buildVsStyleSeg(src);
+      if (vsSeg !== null) return vsSeg;
+    }
+    const isObj = src !== null && typeof src === 'object';
+    return { kind: 0, start, end, checking: false, sink: isObj ? makeSegCompareSink() : null };
+  }
+
+  function matchWalkSeg(src, seg, entParts) {
+    if (seg.checking) return false;
+    const sink = seg.sink;
+    seg.checking = true;
     try {
-      styleFieldsParts(record, parts, 0);
-      const style = node.style;
-      if (style !== record) styleFieldsParts(style, parts, 0);
-      const styleRecord = node.styleRecord;
-      if (styleRecord !== record && styleRecord !== style) styleFieldsParts(styleRecord, parts, 0);
-      const recordField = node.record;
-      if (recordField !== record && recordField !== style && recordField !== styleRecord) styleFieldsParts(recordField, parts, 0);
-      for (let i = 0; i < NODE_EXTRA_KEYS.length; i++) {
-        const v = fieldValue(node[NODE_EXTRA_KEYS[i]]);
-        if (v !== null && v !== undefined && v !== '') parts.push(AT_KEYS[i], v);
-      }
-      const tag = node._tagLower || node.tagName || node.tag || node.localName || node.nodeName;
-      const isSvg = typeof tag === 'string' && tag.length === 3 && tag.toLowerCase() === 'svg';
-      const hasGetAttr = typeof node.getAttribute === 'function';
-      if (isSvg && hasGetAttr) {
-        for (let i = 0; i < SVG_ATTR_NAMES.length; i++) {
-          const name = SVG_ATTR_NAMES[i];
-          const v = node.getAttribute(name);
-          parts.push(SVG_ATTR_NAMES[i], v == null ? '' : String(v));
+      sink.arr = entParts;
+      sink.idx = seg.start;
+      sink.bad = false;
+      styleFieldsParts(src, sink, 0);
+      return !sink.bad && sink.idx === seg.end;
+    } catch (_e) {
+      return false;
+    } finally {
+      seg.checking = false;
+      sink.arr = null;
+    }
+  }
+
+  function buildNodeStyleSlice(a0, a1, a2, a3, n) {
+    const sliceParts = [];
+    const segs = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const src = i === 0 ? a0 : (i === 1 ? a1 : (i === 2 ? a2 : a3));
+      const start = sliceParts.length;
+      styleFieldsParts(src, sliceParts, 0);
+      segs[i] = buildNodeSourceSeg(src, start, sliceParts.length);
+    }
+    return { n, a0, a1, a2, a3, segs, parts: sliceParts };
+  }
+
+  function matchNodeStyleSlice(ent, a0, a1, a2, a3, n) {
+    if (ent === undefined || ent.n !== n || ent.a0 !== a0 || ent.a1 !== a1 || ent.a2 !== a2 || ent.a3 !== a3) return false;
+    const entParts = ent.parts;
+    try {
+      for (let i = 0; i < n; i++) {
+        const src = i === 0 ? a0 : (i === 1 ? a1 : (i === 2 ? a2 : a3));
+        const seg = ent.segs[i];
+        if (seg.kind === 1) {
+          if (!matchVsStyleSeg(src, seg, vsStylePassProtoOk())) return false;
+        } else if (src !== null && typeof src === 'object') {
+          if (!matchWalkSeg(src, seg, entParts)) return false;
         }
       }
-      if (hasGetAttr) {
-        for (let i = 0; i < SPAN_ATTR_NAMES.length; i++) {
-          const v = node.getAttribute(SPAN_ATTR_NAMES[i]);
-          if (v !== null && v !== undefined && v !== '') parts.push(SPAN_ATTR_NAMES[i], v);
-        }
+      return true;
+    } catch (_e) { return false; }
+  }
+
+  // Reusable scratch tuple [n, a0, a1, a2, a3] for the distinct style source
+  // list of a node (record, node.style, node.styleRecord, node.record in the
+  // same order as the pre-memo walker). Synchronous use only.
+  const nodeStyleSrcScratch = [0, undefined, undefined, undefined, undefined];
+  function collectNodeStyleSources(node, record) {
+    const style = node.style;
+    const styleRecord = node.styleRecord;
+    const recordField = node.record;
+    let n = 0;
+    let a0;
+    let a1;
+    let a2;
+    let a3;
+    if (record !== null && record !== undefined) { a0 = record; n = 1; }
+    if (style !== record && style !== null && style !== undefined) {
+      if (n === 0) a0 = style; else a1 = style;
+      n += 1;
+    }
+    if (styleRecord !== record && styleRecord !== style && styleRecord !== null && styleRecord !== undefined) {
+      if (n === 0) a0 = styleRecord; else if (n === 1) a1 = styleRecord; else a2 = styleRecord;
+      n += 1;
+    }
+    if (recordField !== record && recordField !== style && recordField !== styleRecord && recordField !== null && recordField !== undefined) {
+      if (n === 0) a0 = recordField; else if (n === 1) a1 = recordField; else if (n === 2) a2 = recordField; else a3 = recordField;
+      n += 1;
+    }
+    nodeStyleSrcScratch[0] = n;
+    nodeStyleSrcScratch[1] = a0;
+    nodeStyleSrcScratch[2] = a1;
+    nodeStyleSrcScratch[3] = a2;
+    nodeStyleSrcScratch[4] = a3;
+    return nodeStyleSrcScratch;
+  }
+
+  function pushMemoNodeStyleSlice(node, record, sink) {
+    const srcs = collectNodeStyleSources(node, record);
+    const n = srcs[0];
+    const a0 = srcs[1];
+    const a1 = srcs[2];
+    const a2 = srcs[3];
+    const a3 = srcs[4];
+    const ent = nodeStylePartsMemo.get(node);
+    if (matchNodeStyleSlice(ent, a0, a1, a2, a3, n)) {
+      const sliceParts = ent.parts;
+      for (let i = 0; i < sliceParts.length; i++) sink.push(sliceParts[i]);
+      return;
+    }
+    const built = buildNodeStyleSlice(a0, a1, a2, a3, n);
+    nodeStylePartsMemo.set(node, built);
+    const sliceParts = built.parts;
+    for (let i = 0; i < sliceParts.length; i++) sink.push(sliceParts[i]);
+  }
+
+  function matchMemoNodeStyleSlice(node, record, cachedFields) {
+    const srcs = collectNodeStyleSources(node, record);
+    const n = srcs[0];
+    const a0 = srcs[1];
+    const a1 = srcs[2];
+    const a2 = srcs[3];
+    const a3 = srcs[4];
+    const ent = nodeStylePartsMemo.get(node);
+    if (!matchNodeStyleSlice(ent, a0, a1, a2, a3, n)) return -1;
+    const sliceParts = ent.parts;
+    const len = sliceParts.length;
+    if (len > cachedFields.length) return -1;
+    for (let i = 0; i < len; i++) {
+      const a = sliceParts[i];
+      const b = cachedFields[i];
+      if (a !== b && !(typeof a === 'number' && typeof b === 'number' && Number.isNaN(a) && Number.isNaN(b))) return -1;
+    }
+    return len;
+  }
+
+  function styleFieldsOfNodeExtras(node, parts) {
+    for (let i = 0; i < NODE_EXTRA_KEYS.length; i++) {
+      const v = fieldValue(node[NODE_EXTRA_KEYS[i]]);
+      if (v !== null && v !== undefined && v !== '') parts.push(AT_KEYS[i], v);
+    }
+    const tag = node._tagLower || node.tagName || node.tag || node.localName || node.nodeName;
+    const isSvg = typeof tag === 'string' && tag.length === 3 && tag.toLowerCase() === 'svg';
+    const hasGetAttr = typeof node.getAttribute === 'function';
+    if (isSvg && hasGetAttr) {
+      for (let i = 0; i < SVG_ATTR_NAMES.length; i++) {
+        const name = SVG_ATTR_NAMES[i];
+        const v = node.getAttribute(name);
+        parts.push(SVG_ATTR_NAMES[i], v == null ? '' : String(v));
       }
-      if (isSvg) {
-        const maps = [node._attrs, node.attributes];
-        for (let m = 0; m < 2; m++) {
-          const map = maps[m];
-          if (!map || typeof map !== 'object') continue;
-          try {
-            if (map instanceof Map || typeof map.keys === 'function') {
-              for (const k of map.keys()) {
-                const lk = String(k).toLowerCase();
-                if (lk === 'viewbox' || lk === 'width' || lk === 'height') parts.push('#sm', lk, map.get(k));
-              }
-            } else {
-              const oks = Object.keys(map);
-              for (let oi = 0; oi < oks.length; oi++) {
-                const lk = String(oks[oi]).toLowerCase();
-                if (lk === 'viewbox' || lk === 'width' || lk === 'height') parts.push('#sm', lk, map[oks[oi]]);
-              }
+    }
+    if (hasGetAttr) {
+      for (let i = 0; i < SPAN_ATTR_NAMES.length; i++) {
+        const v = node.getAttribute(SPAN_ATTR_NAMES[i]);
+        if (v !== null && v !== undefined && v !== '') parts.push(SPAN_ATTR_NAMES[i], v);
+      }
+    }
+    if (isSvg) {
+      const maps = [node._attrs, node.attributes];
+      for (let m = 0; m < 2; m++) {
+        const map = maps[m];
+        if (!map || typeof map !== 'object') continue;
+        try {
+          if (map instanceof Map || typeof map.keys === 'function') {
+            for (const k of map.keys()) {
+              const lk = String(k).toLowerCase();
+              if (lk === 'viewbox' || lk === 'width' || lk === 'height') parts.push('#sm', lk, map.get(k));
             }
-          } catch (_e) { /* ignore */ }
-        }
+          } else {
+            const oks = Object.keys(map);
+            for (let oi = 0; oi < oks.length; oi++) {
+              const lk = String(oks[oi]).toLowerCase();
+              if (lk === 'viewbox' || lk === 'width' || lk === 'height') parts.push('#sm', lk, map[oks[oi]]);
+            }
+          }
+        } catch (_e) { /* ignore */ }
       }
-      const am = node.attributes;
-      const am2 = node._attrs;
-      for (let m = 0; m < SPAN_MAP_KEYS.length; m++) {
-        const k = SPAN_MAP_KEYS[m];
-        const v1 = am instanceof Map ? am.get(k) : am && typeof am === 'object' ? am[k] : undefined;
-        const v2 = am2 instanceof Map ? am2.get(k) : am2 && typeof am2 === 'object' ? am2[k] : undefined;
-        if (v1 !== undefined && v1 !== null && v1 !== '') parts.push('#m1', k, v1);
-        if (v2 !== undefined && v2 !== null && v2 !== '') parts.push('#m2', k, v2);
-      }
-    } catch (_e) { parts.push('#node-err'); }
+    }
+    const am = node.attributes;
+    const am2 = node._attrs;
+    for (let m = 0; m < SPAN_MAP_KEYS.length; m++) {
+      const k = SPAN_MAP_KEYS[m];
+      const v1 = am instanceof Map ? am.get(k) : am && typeof am === 'object' ? am[k] : undefined;
+      const v2 = am2 instanceof Map ? am2.get(k) : am2 && typeof am2 === 'object' ? am2[k] : undefined;
+      if (v1 !== undefined && v1 !== null && v1 !== '') parts.push('#m1', k, v1);
+      if (v2 !== undefined && v2 !== null && v2 !== '') parts.push('#m2', k, v2);
+    }
     return parts;
+  }
+
+  function styleFieldsOfNode(node, record, sink) {
+    try {
+      pushMemoNodeStyleSlice(node, record, sink);
+      styleFieldsOfNodeExtras(node, sink);
+    } catch (_e) { sink.push('#node-err'); }
+    return sink;
   }
   function fieldsEqual(a, b) {
     if (a === b) return true;
@@ -1120,6 +1403,7 @@ export function createLayoutEngine(options = {}) {
     const fontAssetSig = fontAssetSigOf(co);
     const hookFns = new Array(hookSources.length);
     for (let h = 0; h < hookSources.length; h++) hookFns[h] = effectiveHook(co, hookSources[h]);
+    beginStyleMemoPass();
 
     // Capture live values into immutable snapshots (numbers/strings/arrays)
     // so later in-place mutations never mutate the cached snapshot itself.
@@ -1336,16 +1620,26 @@ export function createLayoutEngine(options = {}) {
     const v2Getter = hitHookFns[V2_GETTER_IDX];
     hitTypedKeys.length = 0;
     hitTypedSeen.clear();
+    beginStyleMemoPass();
     for (let i = 0; i < n; i++) {
       const node = hitNodes[i];
       const rec = recordFor(node, getter);
       const cachedFields = cached.fields[i];
       if (!cachedFields) return false;
-      fieldCompareSink.arr = cachedFields;
-      fieldCompareSink.idx = 0;
-      fieldCompareSink.bad = false;
-      styleFieldsOfNode(node, rec, fieldCompareSink);
-      if (fieldCompareSink.bad || fieldCompareSink.idx !== cachedFields.length) return false;
+      const sliceLen = matchMemoNodeStyleSlice(node, rec, cachedFields);
+      if (sliceLen < 0) {
+        fieldCompareSink.arr = cachedFields;
+        fieldCompareSink.idx = 0;
+        fieldCompareSink.bad = false;
+        styleFieldsOfNode(node, rec, fieldCompareSink);
+        if (fieldCompareSink.bad || fieldCompareSink.idx !== cachedFields.length) return false;
+      } else {
+        fieldCompareSink.arr = cachedFields;
+        fieldCompareSink.idx = sliceLen;
+        fieldCompareSink.bad = false;
+        try { styleFieldsOfNodeExtras(node, fieldCompareSink); } catch (_e) { fieldCompareSink.push('#node-err'); }
+        if (fieldCompareSink.bad || fieldCompareSink.idx !== cachedFields.length) return false;
+      }
       v2RecordFor(node, v2Getter, rec, hitPair, V2_PROBE);
       for (let s = 0; s < 2; s++) {
         const slot = i * 2 + s;
