@@ -119,38 +119,23 @@ const PAGE_SURFACE = Symbol('airFontAtlasPageSurface');
 
 // Internal fast-lookup hook attached non-enumerably to atlases created here:
 // emitGlyphQuads can resolve a key straight to the internal record without
-// allocating a public contract object (and its hidden field descriptors) for
-// every glyph on every frame. Foreign atlas mocks keep the getGlyph path.
+// allocating a public contract object for every glyph on every frame. Foreign
+// atlas mocks keep the getGlyph path.
 const ATLAS_FAST = Symbol('airFontAtlasFastLookup');
 // Internal record → placement link (recordGlyph / removePlacement only).
 const RECORD_PLACEMENT = Symbol('airFontAtlasRecordPlacement');
 
-// Module-private Symbol keys for the hidden metadata slots. All instances
-// share these module-level keys (never a per-instance Symbol), so V8 keeps a
-// single stable hidden class for every GlyphInfo / Quad / Placement instance.
-// The slots are own non-enumerable symbol-keyed properties: Object.keys /
-// JSON.stringify / for-in / spread see only the positional fields, and values
-// stay writable through the prototype accessors.
-const SLOT_GLYPH_KEY = Symbol('airGlyphSlotKey');
-const SLOT_GLYPH_BEARING_X = Symbol('airGlyphSlotBearingX');
-const SLOT_GLYPH_ANCHOR_X = Symbol('airGlyphSlotAnchorX');
-const SLOT_GLYPH_ANCHOR_Y = Symbol('airGlyphSlotAnchorY');
-const SLOT_GLYPH_PEN_OFFSET_X = Symbol('airGlyphSlotPenOffsetX');
-const SLOT_GLYPH_BASELINE_Y = Symbol('airGlyphSlotBaselineY');
-const SLOT_GLYPH_ADVANCE_PX = Symbol('airGlyphSlotAdvancePx');
-const SLOT_GLYPH_ADVANCE_SOURCE = Symbol('airGlyphSlotAdvanceSource');
-const SLOT_GLYPH_CODE_POINT = Symbol('airGlyphSlotCodePoint');
-const SLOT_GLYPH_CHAR = Symbol('airGlyphSlotChar');
-const SLOT_GLYPH_PRESET = Symbol('airGlyphSlotPreset');
-const SLOT_QUAD_PAGE_INDEX = Symbol('airQuadSlotPageIndex');
-const SLOT_QUAD_KEY = Symbol('airQuadSlotKey');
-const SLOT_QUAD_CODE_POINT = Symbol('airQuadSlotCodePoint');
-const SLOT_PLACEMENT_INDEX = Symbol('airPlacementSlotIndex');
+// Module-private Symbol keys for the hidden metadata record of each contract
+// object. Each instance carries one own non-enumerable symbol-keyed slot
+// holding a single metadata object (written once in the constructor); the
+// prototype accessors read/write through that record. Object.keys /
+// JSON.stringify / for-in / spread see only the positional fields, values stay
+// writable, and instances stay fully independent. This replaces the previous
+// per-instance Object.defineProperties of 11 symbol slots per GlyphInfo.
+const GLYPH_INFO_META = Symbol('airGlyphInfoMeta');
+const QUAD_META = Symbol('airQuadMeta');
+const PLACEMENT_META = Symbol('airPlacementMeta');
 
-// Shared non-enumerable data descriptors for the symbol slots: one
-// Object.defineProperties call per instance installs the whole slot set in a
-// fixed key order (one stable shape) and the values are then written as plain
-// own-property stores without changing attributes.
 const HIDDEN_SLOT_DESCRIPTOR = Object.freeze({
   value: undefined,
   writable: true,
@@ -158,40 +143,18 @@ const HIDDEN_SLOT_DESCRIPTOR = Object.freeze({
   configurable: true,
 });
 
-function hiddenSlotDescriptors(slots) {
-  const descriptors = {};
-  for (let i = 0; i < slots.length; i += 1) descriptors[slots[i]] = HIDDEN_SLOT_DESCRIPTOR;
-  return Object.freeze(descriptors);
+function hiddenSlot(target, key, value) {
+  Object.defineProperty(target, key, HIDDEN_SLOT_DESCRIPTOR);
+  target[key] = value;
 }
 
-const GLYPH_INFO_SLOTS = hiddenSlotDescriptors([
-  SLOT_GLYPH_KEY,
-  SLOT_GLYPH_BEARING_X,
-  SLOT_GLYPH_ANCHOR_X,
-  SLOT_GLYPH_ANCHOR_Y,
-  SLOT_GLYPH_PEN_OFFSET_X,
-  SLOT_GLYPH_BASELINE_Y,
-  SLOT_GLYPH_ADVANCE_PX,
-  SLOT_GLYPH_ADVANCE_SOURCE,
-  SLOT_GLYPH_CODE_POINT,
-  SLOT_GLYPH_CHAR,
-  SLOT_GLYPH_PRESET,
-]);
-
-const QUAD_SLOTS = hiddenSlotDescriptors([
-  SLOT_QUAD_PAGE_INDEX,
-  SLOT_QUAD_KEY,
-  SLOT_QUAD_CODE_POINT,
-]);
-
-const PLACEMENT_SLOTS = hiddenSlotDescriptors([SLOT_PLACEMENT_INDEX]);
-
 // Public glyph info: the 9 enumerable location fields stay own data
-// properties, while the metadata fields are prototype accessors over
-// module-private symbol-keyed slots. Enumerability is unchanged (Object.keys /
+// properties, while the metadata fields are prototype accessors over one
+// module-private symbol-keyed record. Enumerability is unchanged (Object.keys /
 // JSON.stringify / for-in / spread see only the 9 location fields) and values
-// stay writable, while each instance is built with one stable hidden class
-// instead of 11 successive Object.defineProperty map transitions per glyph.
+// stay writable, while each instance is built with one stable hidden class and
+// a single hidden slot instead of 11 Object.defineProperty map transitions
+// per glyph.
 class GlyphInfo {
   constructor(rec) {
     this.pageIndex = rec.pageIndex;
@@ -203,47 +166,48 @@ class GlyphInfo {
     this.v1 = rec.v1;
     this.width = rec.width;
     this.height = rec.height;
-    Object.defineProperties(this, GLYPH_INFO_SLOTS);
-    this[SLOT_GLYPH_KEY] = rec.key;
-    this[SLOT_GLYPH_BEARING_X] = rec.bearingX;
-    this[SLOT_GLYPH_ANCHOR_X] = rec.anchorX;
-    this[SLOT_GLYPH_ANCHOR_Y] = rec.anchorY;
-    this[SLOT_GLYPH_PEN_OFFSET_X] = rec.penOffsetX;
-    this[SLOT_GLYPH_BASELINE_Y] = rec.baselineY;
-    this[SLOT_GLYPH_ADVANCE_PX] = rec.advancePx;
-    this[SLOT_GLYPH_ADVANCE_SOURCE] = rec.advanceSource;
-    this[SLOT_GLYPH_CODE_POINT] = rec.codePoint;
-    this[SLOT_GLYPH_CHAR] = rec.char;
-    this[SLOT_GLYPH_PRESET] = rec.preset;
+    hiddenSlot(this, GLYPH_INFO_META, {
+      key: rec.key,
+      bearingX: rec.bearingX,
+      anchorX: rec.anchorX,
+      anchorY: rec.anchorY,
+      penOffsetX: rec.penOffsetX,
+      baselineY: rec.baselineY,
+      advancePx: rec.advancePx,
+      advanceSource: rec.advanceSource,
+      codePoint: rec.codePoint,
+      char: rec.char,
+      preset: rec.preset,
+    });
   }
 
-  get key() { return this[SLOT_GLYPH_KEY]; }
-  set key(value) { this[SLOT_GLYPH_KEY] = value; }
-  get bearingX() { return this[SLOT_GLYPH_BEARING_X]; }
-  set bearingX(value) { this[SLOT_GLYPH_BEARING_X] = value; }
-  get anchorX() { return this[SLOT_GLYPH_ANCHOR_X]; }
-  set anchorX(value) { this[SLOT_GLYPH_ANCHOR_X] = value; }
-  get anchorY() { return this[SLOT_GLYPH_ANCHOR_Y]; }
-  set anchorY(value) { this[SLOT_GLYPH_ANCHOR_Y] = value; }
-  get penOffsetX() { return this[SLOT_GLYPH_PEN_OFFSET_X]; }
-  set penOffsetX(value) { this[SLOT_GLYPH_PEN_OFFSET_X] = value; }
-  get baselineY() { return this[SLOT_GLYPH_BASELINE_Y]; }
-  set baselineY(value) { this[SLOT_GLYPH_BASELINE_Y] = value; }
-  get advancePx() { return this[SLOT_GLYPH_ADVANCE_PX]; }
-  set advancePx(value) { this[SLOT_GLYPH_ADVANCE_PX] = value; }
-  get advanceSource() { return this[SLOT_GLYPH_ADVANCE_SOURCE]; }
-  set advanceSource(value) { this[SLOT_GLYPH_ADVANCE_SOURCE] = value; }
-  get codePoint() { return this[SLOT_GLYPH_CODE_POINT]; }
-  set codePoint(value) { this[SLOT_GLYPH_CODE_POINT] = value; }
-  get char() { return this[SLOT_GLYPH_CHAR]; }
-  set char(value) { this[SLOT_GLYPH_CHAR] = value; }
-  get preset() { return this[SLOT_GLYPH_PRESET]; }
-  set preset(value) { this[SLOT_GLYPH_PRESET] = value; }
+  get key() { return this[GLYPH_INFO_META].key; }
+  set key(value) { this[GLYPH_INFO_META].key = value; }
+  get bearingX() { return this[GLYPH_INFO_META].bearingX; }
+  set bearingX(value) { this[GLYPH_INFO_META].bearingX = value; }
+  get anchorX() { return this[GLYPH_INFO_META].anchorX; }
+  set anchorX(value) { this[GLYPH_INFO_META].anchorX = value; }
+  get anchorY() { return this[GLYPH_INFO_META].anchorY; }
+  set anchorY(value) { this[GLYPH_INFO_META].anchorY = value; }
+  get penOffsetX() { return this[GLYPH_INFO_META].penOffsetX; }
+  set penOffsetX(value) { this[GLYPH_INFO_META].penOffsetX = value; }
+  get baselineY() { return this[GLYPH_INFO_META].baselineY; }
+  set baselineY(value) { this[GLYPH_INFO_META].baselineY = value; }
+  get advancePx() { return this[GLYPH_INFO_META].advancePx; }
+  set advancePx(value) { this[GLYPH_INFO_META].advancePx = value; }
+  get advanceSource() { return this[GLYPH_INFO_META].advanceSource; }
+  set advanceSource(value) { this[GLYPH_INFO_META].advanceSource = value; }
+  get codePoint() { return this[GLYPH_INFO_META].codePoint; }
+  set codePoint(value) { this[GLYPH_INFO_META].codePoint = value; }
+  get char() { return this[GLYPH_INFO_META].char; }
+  set char(value) { this[GLYPH_INFO_META].char = value; }
+  get preset() { return this[GLYPH_INFO_META].preset; }
+  set preset(value) { this[GLYPH_INFO_META].preset = value; }
 }
 
 // Emitted quad: the 10 enumerable contract fields stay own data properties;
-// pageIndex/key/codePoint ride on prototype accessors backed by module-private
-// symbol-keyed slots. Stroked quads (rare)
+// pageIndex/key/codePoint ride on prototype accessors backed by one
+// module-private symbol-keyed record. Stroked quads (rare)
 // additionally get own non-enumerable textStroke/strokeVisible descriptors so
 // hasOwn(spec, 'textStroke') consumers keep seeing the stroke declaration.
 class Quad {
@@ -258,23 +222,20 @@ class Quad {
     this.v1 = v1;
     this.color = color;
     this.clipRect = clipRect;
-    Object.defineProperties(this, QUAD_SLOTS);
-    this[SLOT_QUAD_PAGE_INDEX] = pageIndex;
-    this[SLOT_QUAD_KEY] = key;
-    this[SLOT_QUAD_CODE_POINT] = codePoint;
+    hiddenSlot(this, QUAD_META, { pageIndex, key, codePoint });
   }
 
-  get pageIndex() { return this[SLOT_QUAD_PAGE_INDEX]; }
-  set pageIndex(value) { this[SLOT_QUAD_PAGE_INDEX] = value; }
-  get key() { return this[SLOT_QUAD_KEY]; }
-  set key(value) { this[SLOT_QUAD_KEY] = value; }
-  get codePoint() { return this[SLOT_QUAD_CODE_POINT]; }
-  set codePoint(value) { this[SLOT_QUAD_CODE_POINT] = value; }
+  get pageIndex() { return this[QUAD_META].pageIndex; }
+  set pageIndex(value) { this[QUAD_META].pageIndex = value; }
+  get key() { return this[QUAD_META].key; }
+  set key(value) { this[QUAD_META].key = value; }
+  get codePoint() { return this[QUAD_META].codePoint; }
+  set codePoint(value) { this[QUAD_META].codePoint = value; }
 }
 
 // Internal placement slot index kept off the enumerable shape (prototype
 // accessor over a module-private symbol-keyed slot instead of a per-glyph
-// Object.defineProperty).
+// Object.defineProperty per slot).
 class Placement {
   constructor(key, pageIndex, x, y, width, height) {
     this.key = key;
@@ -283,12 +244,11 @@ class Placement {
     this.y = y;
     this.width = width;
     this.height = height;
-    Object.defineProperties(this, PLACEMENT_SLOTS);
-    this[SLOT_PLACEMENT_INDEX] = -1;
+    hiddenSlot(this, PLACEMENT_META, { index: -1 });
   }
 
-  get _index() { return this[SLOT_PLACEMENT_INDEX]; }
-  set _index(value) { this[SLOT_PLACEMENT_INDEX] = value; }
+  get _index() { return this[PLACEMENT_META].index; }
+  set _index(value) { this[PLACEMENT_META].index = value; }
 }
 
 function safeNumber(value) {
