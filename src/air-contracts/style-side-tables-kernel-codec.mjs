@@ -1050,6 +1050,9 @@ function mapUst1SideTables(decoded) {
       mapped.flexBasisValue = flexBasisValue;
       mapped.flexBasisPxTerm = flexBasisPxTerm;
     }
+    if (Array.isArray(row.borderColors) && row.borderColors.length === 4) {
+      mapped.borderColors = row.borderColors.map((c) => c.slice());
+    }
     return mapped;
   });
   out.tableStyles = tables.tableStyles.map((row) => ({
