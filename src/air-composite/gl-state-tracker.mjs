@@ -900,6 +900,7 @@ function storeProxyViewportModeEntry(state, mapping, nativeW, nativeH, quad) {
 
 function refreshProxiedViewportFromModeCache(gl, state) {
   if (!readProxyViewportSignature(gl)) return false;
+  noteProxyBypassObservation(state);
   const mapping = proxyViewportSigScratch.mapping;
   const nativeW = proxyViewportSigScratch.nativeW;
   const nativeH = proxyViewportSigScratch.nativeH;
@@ -1020,9 +1021,8 @@ function readViewportProxyMarker(gl, fnHint) {
   return marker && typeof marker === 'object' ? marker : null;
 }
 
-function noteProxyBypassObservation(state) {
-  if (!proxyViewportSigScratch.hasBypassFlag) return;
-  const bypass = proxyViewportSigScratch.bypass;
+function recordBypassFlag(state, bypass) {
+  if (typeof bypass !== 'boolean') return;
   if (state.proxyBypassLastFlag === undefined) {
     state.proxyBypassLastFlag = bypass;
   } else if (state.proxyBypassLastFlag !== bypass) {
@@ -1031,23 +1031,18 @@ function noteProxyBypassObservation(state) {
   }
 }
 
+function noteProxyBypassObservation(state) {
+  if (!proxyViewportSigScratch.hasBypassFlag) return;
+  recordBypassFlag(state, proxyViewportSigScratch.bypass);
+}
+
 function observeProxyBypassFlag(gl, state, fnHint) {
-  internalProxyReads += 1;
   try {
     const marker = readViewportProxyMarker(gl, fnHint);
     if (!marker) return;
-    const bypass = marker.bypass;
-    if (typeof bypass !== 'boolean') return;
-    if (state.proxyBypassLastFlag === undefined) {
-      state.proxyBypassLastFlag = bypass;
-    } else if (state.proxyBypassLastFlag !== bypass) {
-      state.proxyBypassLastFlag = bypass;
-      state.proxyBypassSeen = true;
-    }
+    recordBypassFlag(state, marker.bypass);
   } catch {
     // Best-effort observation only.
-  } finally {
-    internalProxyReads -= 1;
   }
 }
 
@@ -1181,13 +1176,10 @@ function baseSnapshotFields(gl, state) {
   for (const field of PROXY_FIELDS) refreshProxiedTransform(gl, state, field);
   if (state.proxyViewport || state.proxyScissor) {
     if (state.proxyViewport) {
-      if (readProxyViewportSignature(gl)) {
-        noteProxyBypassObservation(state);
-        storeProxyViewportSignature(state);
-      } else {
-        noteProxyBypassObservation(state);
-        clearProxyViewportSignature(state);
-      }
+      const observable = readProxyViewportSignature(gl);
+      noteProxyBypassObservation(state);
+      if (observable) storeProxyViewportSignature(state);
+      else clearProxyViewportSignature(state);
     }
     markProxyViewportReadFresh(state);
   }

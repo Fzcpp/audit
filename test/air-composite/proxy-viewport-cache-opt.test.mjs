@@ -7,6 +7,7 @@ import {
   snapshotPipelineGLState,
   snapshotLayerCompositorGLState,
   isFullyTrackedContext,
+  readCachedTrackedParameter,
 } from '../../src/air-composite/gl-state-tracker.mjs';
 
 // M839 PROXYVIEWOPT regression coverage. With air-web-boot's letterbox viewport
@@ -246,7 +247,18 @@ test('M839: tracker getParameter identity guard and non-observable proxy contrac
   readTrackedViewport(env.gl);
   snapshotPipelineGLState(env.gl);
   assert.equal(env.gl.getParameter, trackedGetParameter, 'tracker retains the same getParameter function object');
-  assert.equal(isFullyTrackedContext(env.gl), isFullyTrackedContext(env.gl), 'isFullyTrackedContext remains stable');
+  assert.equal(isFullyTrackedContext(env.gl), false, 'partial mock is never reported fully tracked');
+  assert.deepEqual(readCachedTrackedParameter(env.gl, GL.VIEWPORT), { hit: true, value: [0, 0, 320, 240] }, 'tracked non-proxy viewport cache is intact');
+
+  // With the letterbox proxy installed, the cached VIEWPORT parameter lookup
+  // must not claim a hit (proxy mode reads through refreshProxiedTransform).
+  const proxyEnv = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  proxyEnv.gl.viewport(0, 60, 320, 240);
+  installBootProxy(proxyEnv, { mode: 'letterbox' });
+  readTrackedViewport(proxyEnv.gl);
+  snapshotPipelineGLState(proxyEnv.gl);
+  assert.deepEqual(readCachedTrackedParameter(proxyEnv.gl, GL.VIEWPORT), { hit: false }, 'proxy VIEWPORT is never a raw cached hit');
+  assert.equal(isFullyTrackedContext(proxyEnv.gl), false);
 
   // A proxy without a `mapping` field stays non-observable: every proxied
   // snapshot keeps re-reading VIEWPORT/SCISSOR_BOX (existing M468 contract).
