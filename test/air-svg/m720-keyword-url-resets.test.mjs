@@ -304,7 +304,7 @@ test('M720: unsafe resolved keyword/URL values fail closed over authored attrs',
   assert.match(out, /cursor="pointer"/);
 });
 
-test('M720: inherited-only cascade values do not clobber authored attrs; direct rules still win', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG keyword/URL 槽位与 cascade provenance（同 m566）' } , () => {
+test('M720: inherited-only cascade values do not clobber authored attrs; direct rules still win', () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
