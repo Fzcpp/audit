@@ -1,4 +1,4 @@
-# audit-core — unified persistent core ABI contract (ABI 5 dist-v5; versions 1–5 historical)
+# audit-core — unified persistent core ABI contract (ABI 5 crates/audit-core/dist; versions 1–5 historical)
 
 Status: **ABI 5 `dist` is the SOLE unified core profile and committed
 artifact in this repository.** Production `src/` and `tools/` load only
@@ -14,10 +14,11 @@ exports — `__data_end` / `__heap_base` are stripped by COREB2 — and
 | **ABI 5 (sole unified core profile)** | none — unified default build (`default = []`; kernel slice features pinned directly in `[dependencies]`) | **322** (321 + `memory`) | `5` | `0x7ffffffe` | **`crates/audit-core/dist/audit_core.wasm`** (+ `.wasm.br` + manifest) |
 
 **Retired ABI 1–4 (artifacts removed from tree; retained as historical note only).**
-The former committed unified core artifacts `dist/` (ABI 1), `dist-v2/`
-(ABI 2), `dist-v3/` (ABI 3) and `dist-v4/` (ABI 4) — including their
+The former ABI 1–4 unified core artifact directories — historically `dist/`
+(v1), `dist-v2/` (v2), `dist-v3/` (v3) and `dist-v4/` (v4), including their
 `.wasm`, `.wasm.br` and manifest files — have been physically deleted from
-git tracking (M555). The former numeric core meta-features `abi-v2`,
+git tracking (M555). The current `crates/audit-core/dist/` directory holds
+only the ABI 5 artifact and is the single canonical core artifact path. The former numeric core meta-features `abi-v2`,
 `abi-v3`, `abi-v4` and `abi-v5` have been flattened away (M111): the
 kernel feature closure that used to be reached through the `abi-v5` chain is
 now pinned directly in the `[dependencies]` feature lists of
@@ -479,18 +480,22 @@ node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist/audit_c
 
 **Retired ABI 1–4 (artifacts removed from tree; retained as historical note only).**
 Former `build-wasm.mjs --abi 1|2|3|4`, `verify-wasm.mjs --abi 1|2|3|4` and
-`check-core.mjs ... --abi 1|2|3|4` invocations against `dist/`, `dist-v2/`,
-`dist-v3/` or `dist-v4/` are retired and no longer work or produce committed
-artifacts. Historical v2/v3/v4 contract details are kept in §10–§12 below.
+`check-core.mjs ... --abi 1|2|3|4` invocations against the former ABI 1–4
+directories (`dist/` as v1, `dist-v2/`, `dist-v3/`, `dist-v4/`; all retired
+and deleted) no longer work or produce committed artifacts. Historical
+v2/v3/v4 contract details are kept in §10–§12 below.
 
 ## 9. Provenance and limitations — Retired ABI 1–4 (artifacts removed from tree; retained as historical note only)
 
 > Retired ABI 1–4 (artifacts removed from tree; retained as historical note only).
-> All `dist/`, `dist-v2/`, `dist-v3/` and `dist-v4/` hashes, sizes, twins and
-> pack commands below are historical build records of deleted artifacts.
-> The sole committed unified core artifact is `dist/` (§13.11).
+> All former ABI 1–4 directory hashes, sizes, twins and pack commands below
+> (historically `dist/` for v1, plus `dist-v2/`, `dist-v3/` and `dist-v4/`)
+> are historical build records of deleted artifacts; those directories no
+> longer exist. The sole committed unified core artifact is the ABI 5
+> `crates/audit-core/dist/` (§13.11).
 
-- Historical (retired, no longer committed) `dist/audit_core.wasm` (M295 rebuild; unchanged by M307, M331,
+- Historical v1 artifact record (retired and deleted; the `dist/` path now
+  holds only the ABI 5 artifact) `dist/audit_core.wasm` (M295 rebuild; unchanged by M307, M331,
   M374 and M382, which only rebuilt the v2/v3/v4 profiles): **1760881 B**, sha256
   `82c23aceefa63877f19ab55e6b5261a67466921867f755e12c628632a4c376fc`,
   0 imports, 1 memory, 112 exports = the 109 function exports above +
@@ -610,7 +615,7 @@ artifacts. Historical v2/v3/v4 contract details are kept in §10–§12 below.
   byte-level compressed copy of the wasm above.
 - Size and sha256 are provenance only; no size budget is asserted by tests
   or scripts.
-- **Core ABI v2 artifact (M211, refreshed by M227, refreshed by M224, refreshed by M234, refreshed by M239, refreshed by M244, refreshed by M251, refreshed by M257, refreshed by M261, refreshed by M267, refreshed by M295, refreshed by M307, refreshed by M331, refreshed by M374, refreshed by M382), `crates/audit-core/dist-v2/`**:
+- **Historical Core ABI v2 artifact (M211, refreshed by M227, refreshed by M224, refreshed by M234, refreshed by M239, refreshed by M244, refreshed by M251, refreshed by M257, refreshed by M261, refreshed by M267, refreshed by M295, refreshed by M307, refreshed by M331, refreshed by M374, refreshed by M382), former `crates/audit-core/dist-v2/` (retired directory, deleted)**:
   - `dist-v2/audit_core.wasm`: **2357956 B**, sha256
     `c03c56d8fa73a823606e80fc5a8cbda38008c9fb55296876ec5ed1255f2afe7e`,
     0 imports, 1 memory, 159 exports = the 156 function exports of §10 +
@@ -718,9 +723,10 @@ artifacts. Historical v2/v3/v4 contract details are kept in §10–§12 below.
     `dist-v2/audit_core.wasm`; `test/air-core-gate/core-v2-dist-pin.test.mjs`
     pins presence, round-trip in `auto` and `required` modes, the manifest,
     the live ABI probe and the CLI gates.
-  - The committed v1 artifact `dist/audit_core.wasm` (1760881 B, sha256
+  - The former v1 artifact `dist/audit_core.wasm` (retired and deleted; the
+    path now holds only the ABI 5 artifact; 1760881 B, sha256
     `82c23aceefa63877f19ab55e6b5261a67466921867f755e12c628632a4c376fc`)
-    and its twin `dist/audit_core.wasm.br` (478937 B, sha256
+    and its former twin `dist/audit_core.wasm.br` (478937 B, sha256
     `90effde6f71741fdad5f20c89433e71c3964866c1cc19acd322a988f0f468b8f`)
     were rebuilt together with the v2 and v3 artifacts by M295 and are
     unchanged by M307, M331, M374 and M382 (which only rebuilt the v2/v3/v4
@@ -1556,10 +1562,11 @@ Previous M374 twin: 614297 B / sha256
 `9eed77e21681974545d208b6f9f81f474e47e4249389e3bd3de4f8096a041709`.
 Previous M367 twin: 611149 B / sha256
 `e76bc8d4a22b77b14d17a10beff418b770d52f99f4e31af70dedfaa78155d4b2`.
-The committed v1 (`dist/`, 112 exports / ABI 1 / `0x7e`) artifact is
-unchanged by M367, M374 and M382; the v2 (`dist-v2/`, 159 exports / ABI 2 /
-`0xffe`) and v3 (`dist-v3/`, 178 exports / ABI 3 / `0x1ffe`) artifacts were
-rebuilt by M382 (see §10.11 / §11.11). Size and sha256 are provenance
+The former v1 (`dist/` as the retired v1 directory, 112 exports / ABI 1 /
+`0x7e`) artifact was unchanged by M367, M374 and M382; the former v2
+(`dist-v2/`, 159 exports / ABI 2 / `0xffe`) and v3 (`dist-v3/`, 178 exports /
+ABI 3 / `0x1ffe`) artifacts were rebuilt by M382 (see §10.11 / §11.11). All
+three former directories are retired and deleted. Size and sha256 are provenance
 only; tests gate the export surface, ABI probe, brotli round-trip and
 manifest.
 
@@ -2294,11 +2301,12 @@ previous M439 build: 2610600 B, sha256
 658414 B / `2f6a10d7675f91abd8f2628d4f98075ea70fb658ee64d85adafacf1691732ca5`;
 M396/M435 build 2597230 B / `19093ce6e69fc20adb23562949e674d71735141d56a2507a51aaf5869c30bf14`;
 M396 first build 2596901 B / `2f7f13d6…`)). At the time of those milestones
-the former v1 (`dist/`, 112 exports / ABI 1 / `0x7e`), v2 (`dist-v2/`, 159
-exports / ABI 2 / `0xffe`), v3 (`dist-v3/`, 178 exports / ABI 3 / `0x1ffe`)
-and v4 (`dist-v4/`, 196 exports / ABI 4 / `0x7ffe`) artifacts were left
-unchanged; they are now **Retired ABI 1–4 (artifacts removed from tree;
-retained as historical note only)** and no longer exist in the repository.
-`dist/` is the sole committed unified core artifact. Size and sha256 are
+the former v1 (`dist/` as the retired v1 directory, 112 exports / ABI 1 /
+`0x7e`), v2 (`dist-v2/`, 159 exports / ABI 2 / `0xffe`), v3 (`dist-v3/`, 178
+exports / ABI 3 / `0x1ffe`) and v4 (`dist-v4/`, 196 exports / ABI 4 /
+`0x7ffe`) artifacts were left unchanged; those former directories are now
+**Retired ABI 1–4 (artifacts removed from tree; retained as historical note
+only)** and no longer exist in the repository. `crates/audit-core/dist/` is
+the sole committed unified core artifact. Size and sha256 are
 provenance only; tests gate the export surface, ABI probe, brotli round-trip
 and manifest.

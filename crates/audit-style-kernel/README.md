@@ -168,9 +168,12 @@ Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
   `getStyleShadows().shadowRef` is the 1-based v2 side-table ref (`0xffffffff`
   when none) while the JS getter returns its 0-based v1 handle; the facade
   `align-items` word inherits the legacy `stretch` default ambiguity.
-- **StyleRecord v2 128-word emission** (identical word layout to
-  `src/air-contracts/style-record-v2.mjs` + the paint/font words 86..107 and
-  side refs 108..119 from `src/air-style/style-record-v2-emit.mjs`) and
+- **StyleRecord v2 128-word emission** (identical word layout to the former
+  JS emitter `src/air-contracts/style-record-v2.mjs` + the paint/font words
+  86..107 and side refs 108..119 that the legacy
+  `src/air-style/style-record-v2-emit.mjs` used to produce; that legacy JS
+  emitter is retired and deleted, and emission now happens in the Rust style
+  kernel via `air_style_resolve`) and
   **typed side tables** (raw row shapes, canonical dedup, 1-based ids):
   implemented: `gradients` (linear / repeating-linear / radial / repeating-
   radial / conic / repeating-conic), `shadows` (box/text/combined),
@@ -217,7 +220,8 @@ Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
   fail-closed self-check before returning a record (an invalid record fails
   the row with error 1 and rolls back interned side rows).
 - **Slice 2 value families** (parity against `src/air-style/values.mjs` +
-  `style-record-v2-emit.mjs`):
+  the former legacy `style-record-v2-emit.mjs`, now retired and deleted;
+  emission now happens in the Rust style kernel via `air_style_resolve`):
   - color functions: `hsl()/hsla()/hwb()/lab()/lch()/oklab()/oklch()/color()`
     (`srgb`, `srgb-linear`, `display-p3`) and `color-mix()` (interpolation
     spaces `srgb`, `srgb-linear`, `lab`, `lch`, `oklab`, `oklch`, `hsl`,
@@ -259,9 +263,10 @@ Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
     side table (effect/duration/delay/easing/cubic-bezier/steps/iteration/
     direction/fill/play-state).
 
-No runtime wiring: `StyleResolver` / `resolver.mjs` / `selector.mjs` /
-`style-record-v2-emit.mjs` are untouched. Nothing here is wired into
-`src/air-assembly` or the WX engine bundle.
+No runtime wiring: `StyleResolver` / `resolver.mjs` / `selector.mjs` are
+untouched; the legacy `style-record-v2-emit.mjs` JS emitter is retired and
+deleted, with emission now in the Rust style kernel via `air_style_resolve`.
+Nothing here is wired into `src/air-assembly` or the WX engine bundle.
 
 ## Out-of-slice (fail-closed typed row errors, never silent defaults)
 
@@ -414,14 +419,18 @@ follow-ups):
   error 1 (matching the JS emitter's `RangeError`). The JS layout-options
   vertical-align bypass also omits `sub` / `super` while kernel word 85
   carries all 8 layout keywords.
-- JS consumer follow-ups: `src/air-style/style-record-v2-emit.mjs` still
-  leaves words 65/66/70/73/74/85 unset, and the `audit-core` dists (v1/v2/v3)
-  still embed the pre-M272 style kernel and need their next rebuild (owned by
-  the core-rebuild mission, not M309). Out-of-scope parity tests that compare
-  standalone kernel records against the un-updated JS emitter or the
-  pre-M272 unified core (`test/air-kernel-bridge/style-kernel-bridge.test.mjs`,
-  `test/air-kernel-core/style-unified-core-sst1.test.mjs`) turn red on the
-  new gap words / fail-closed extras until that follow-up lands.
+- JS consumer follow-ups (historical): the legacy
+  `src/air-style/style-record-v2-emit.mjs` emitter (now retired and deleted;
+  emission now happens in the Rust style kernel via `air_style_resolve`) left
+  words 65/66/70/73/74/85 unset, and the former `audit-core` dists (v1/v2/v3,
+  retired and deleted; the sole current artifact is the ABI 5
+  `crates/audit-core/dist/audit_core.wasm`) embedded the pre-M272 style kernel
+  and needed a rebuild (owned by the core-rebuild mission, not M309).
+  Out-of-scope parity tests that compare standalone kernel records against
+  the un-updated JS emitter or the pre-M272 unified core
+  (`test/air-kernel-bridge/style-kernel-bridge.test.mjs`,
+  `test/air-kernel-core/style-unified-core-sst1.test.mjs`) turned red on the
+  new gap words / fail-closed extras until that follow-up landed.
   `test/air-assembly/m260-style-kernel-mode.test.mjs` still pins the old
   omitted facade-view getters (`getMarginAuto` / `getGridStyle` /
   `getBackgroundLayers` / ...) and is expected to flip to
@@ -494,7 +503,10 @@ Exports (`air_style_*` namespace):
 
 Cargo feature `content-info = []` (default features stay empty; not part of
 `abi-v3`) adds three `#[cfg(feature = "content-info")]` exports. Export
-counts per feature combination (all 0 imports, ABI version 1):
+counts per feature combination (all 0 imports, ABI version 1). The former
+per-feature standalone `dist*/` artifact directories named in this table are
+retired and deleted from the repo; the sole committed artifact is the ABI 5
+`crates/audit-core/dist/audit_core.wasm`:
 
 | features | `air_style_*` functions | wasm exports | artifact |
 | --- | --- | --- | --- |
@@ -589,7 +601,9 @@ their parsers until the core profile flip).
 
 Export counts per feature combination (all 0 imports, ABI version 1; the new
 selector exports use the existing `air_style_*` namespace, no new capability
-bit):
+bit; the former standalone `dist*/` artifact directories named in this table
+are retired and deleted, with the ABI 5 `crates/audit-core/dist/audit_core.wasm`
+the sole committed artifact):
 
 | features | `air_style_*` functions | wasm exports | artifact |
 | --- | --- | --- | --- |
@@ -1423,23 +1437,20 @@ CARGO_TARGET_DIR=target cargo test --offline --locked --features inline-parse   
 CARGO_TARGET_DIR=target cargo test --offline --locked --features clip-geometry-box   # + clip geometry-box parse (M514)
 CARGO_TARGET_DIR=target cargo test --offline --locked --features abi-v3,content-info,selector-parse   # all
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --target wasm32-unknown-unknown
-cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist/audit_style_kernel.wasm
+# Dev-only standalone check: the raw artifact stays at
+# target/wasm32-unknown-unknown/release/audit_style_kernel.wasm (or copy it to a
+# temporary dev-only output path of your choice). The former per-feature
+# standalone `dist/` and `dist-vN/` directories are retired and deleted; the
+# sole committed unified core artifact is `crates/audit-core/dist/audit_core.wasm`,
+# built by `node crates/audit-core/scripts/build-wasm.mjs`.
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --features abi-v3 --target wasm32-unknown-unknown
-cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-v3/audit_style_kernel.wasm
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --features content-info --target wasm32-unknown-unknown
-cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-content/audit_style_kernel.wasm
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --features abi-v3,content-info --target wasm32-unknown-unknown
-cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-content-v3/audit_style_kernel.wasm
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --features selector-parse --target wasm32-unknown-unknown
-cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-selector/audit_style_kernel.wasm
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --features values-parse --target wasm32-unknown-unknown
-cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-values-parse/audit_style_kernel.wasm
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --features inline-parse --target wasm32-unknown-unknown
-cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-inline-parse/audit_style_kernel.wasm
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --features clip-geometry-box --target wasm32-unknown-unknown
-cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-clip-geometry-box/audit_style_kernel.wasm
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --features values-parse-ext,inline-parse-ext --target wasm32-unknown-unknown
-cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-values-ext/audit_style_kernel.wasm
 cd ../..
 node --test test/air-style-kernel/*.test.mjs
 node --test test/air-style/selector-parse-rust-parity.test.mjs test/air-vnode/query-selector-parse-rust-parity.test.mjs
@@ -1585,7 +1596,9 @@ node --test test/air-style/selector-parse-rust-parity.test.mjs test/air-vnode/qu
     and `background-size` pxTerm rows from same-kind percentage
     `min()`/`max()`/`clamp()` calc, animations with animation + transition
     entries, textExtras, tableStyles, images) deep-equal to JS
-    `StyleResolver` + `style-record-v2-emit.mjs` on the supported corpus
+    `StyleResolver` + the former legacy `style-record-v2-emit.mjs` (retired
+    and deleted; emission now in the Rust style kernel via `air_style_resolve`)
+    on the supported corpus
     nodes; the corpus includes color functions (`hsl/hsla/hwb/lab/lch/oklab/
     oklch/color(srgb|srgb-linear|display-p3)/color-mix` incl. nested,
     `currentcolor`, `calc`/`clamp`, gradients/shadows/borders/fill), radial
@@ -1983,9 +1996,11 @@ node --test test/air-style/selector-parse-rust-parity.test.mjs test/air-vnode/qu
     `0acb519ad0372e68597cb20673aa6f1ac3fd5fbc99bf105a5954fba3bf7f881a`
     (`--features selector-query`, 28 / 31).
   - Follow-ups (out of M441 scope, reported): unified `audit-core` dists embed
-    the pre-M441 style kernel; JS emit rev3 (`style-record-v2-emit.mjs`),
-    `render-plan-core.mjs` rev3 staging gate, render kernel rev3 decode and
-    the runtime normalizer rev3 bit 20 are separate slices.
+    the pre-M441 style kernel; JS emit rev3 (legacy `style-record-v2-emit.mjs`,
+    now retired and deleted; emission now in the Rust style kernel via
+    `air_style_resolve`), `render-plan-core.mjs` rev3 staging gate, render
+    kernel rev3 decode and the runtime normalizer rev3 bit 20 are separate
+    slices.
 - `node --test test/air-kernel-bridge/style-kernel-bridge.test.mjs`: 29
   passed / 3 failed at M182 — the 3 out-of-scope failures still assert the
   pre-M182 SST1 v2 header/f64 side rows on the standalone wasm bytes and need
