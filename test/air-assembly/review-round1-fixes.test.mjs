@@ -59,7 +59,6 @@ function buildWithBackdropPass(html, setup) {
     composite: pass,
     precompiledRules: EMPTY_RULES_BYTES,
     unifiedCore: UNIFIED_CORE_V5,
-    renderPlanMode: 'kernel',
   });
   if (typeof setup === 'function') setup({ gl, platform, pass, handle });
   return { gl, platform, pass, handle, compositeCtxs };
@@ -137,7 +136,6 @@ test('fallback raster path without fontBytes rasterizes under the first family o
     html: '<div style="font-family: \'Arial\', \'Helvetica\', sans-serif; font-size: 20px; color: #fff; width: 200px; height: 40px">A</div>',
     precompiledRules: EMPTY_RULES_BYTES,
     unifiedCore: UNIFIED_CORE_V5,
-    renderPlanMode: 'kernel',
   });
   try {
     assert.equal((await handle.ready).ok, true);
@@ -167,7 +165,6 @@ test('rasterizeGlyph option receives the first family when the engine has no ope
     },
     precompiledRules: EMPTY_RULES_BYTES,
     unifiedCore: UNIFIED_CORE_V5,
-    renderPlanMode: 'kernel',
   });
   try {
     assert.equal((await handle.ready).ok, true);

@@ -58,7 +58,6 @@ function build(options = {}) {
     html: options.html === undefined ? '' : options.html,
     precompiledRules: bakeCssTextsToPrecompiledTable(cssTexts).bytes,
     unifiedCore: UNIFIED_CORE_V5,
-    renderPlanMode: 'kernel',
     layoutOptions: options.layoutOptions,
   });
   return { gl, handle };
