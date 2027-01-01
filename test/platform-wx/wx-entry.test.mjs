@@ -536,7 +536,7 @@ test('bootGame Phase F: missing/invalid keyframes sidecar fails closed when rule
 });
 
 // ---------------------------------------------------------------------------
-// M269: kernel-mode boot options (styleKernelMode / renderPlanMode; renderPlanFallback removed by M413 S4)
+// M269: removed legacy mode options (styleKernelMode / renderPlanMode; renderPlanFallback removed by M413 S4) fail closed
 // ---------------------------------------------------------------------------
 test('M269/M226 bootGame: removed mode options fail closed via the strict allowlist and valid options forward verbatim', async () => {
   const calls = [];

@@ -16,7 +16,7 @@
  *     creation; a core without the surface resolves no parser (null) and no
  *     parser is injected;
  *   - the legacy `styleKernelMode` option key is ignored (extra option
- *     property) and the real-assembly kernel-mode boot on the committed dist
+ *     property) and the real-assembly kernel-only boot on the committed dist
  *     core parses/queries through the kernel, renders the fixture, and resolves
  *     the StyleRecord v2 paint words for the fixture stylesheet.
  *
@@ -323,7 +323,7 @@ test('M477 partial core without selector-parse exports resolves no parser and in
   }
 });
 
-test('M477 real-assembly kernel-mode boot: kernel selector parse/query, rendering and StyleRecord v2 paint words', async () => {
+test('M477 real-assembly kernel-only boot: kernel selector parse/query, rendering and StyleRecord v2 paint words', async () => {
   const baked = bakeCssTextsToPrecompiledTable([STYLED_CSS]);
 
   // Terminal contract: the legacy styleKernelMode key (any value, including
@@ -361,7 +361,7 @@ test('M477 real-assembly kernel-mode boot: kernel selector parse/query, renderin
     assert.ok(counts.parses > 0, 'kernel selector parse ran even with legacy styleKernelMode js');
 
     const frame = runtimeHandle.renderFrame(16);
-    assert.equal(frame && frame.rendered, true, 'kernel-mode assembly renders the fixture');
+    assert.equal(frame && frame.rendered, true, 'kernel-only assembly renders the fixture');
     assert.equal(frame.instanceCount, 1);
     assert.equal(frame.error, undefined);
     assert.equal(boot.doc.querySelectorAll('.box').length, 1);
