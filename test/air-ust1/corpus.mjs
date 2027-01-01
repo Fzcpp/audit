@@ -6,7 +6,7 @@
  * Every case resolves through the Rust style kernel via the test kernel
  * harness (`test/air-style/helpers/kernel-test-harness.mjs`) and its typed
  * v2 side tables, then serializes the typed side tables with the ASV2 codec
- * (`src/air-contracts/style-side-tables.mjs`). The emitted artifacts are
+ * (`src/air-contracts/style-side-tables-codec.mjs`). The emitted artifacts are
  * the schema rev 1 parity targets a future UST1 (rev-1) translator must
  * reproduce:
  *   - `asv2`           — `encodeSideTablesV2(tables)` bytes (base64 in JSON)
@@ -56,12 +56,16 @@ import {
   SIDE_V2_PLAY_STATE,
   SIDE_V2_POSITION_KEYWORD,
   SIDE_V2_UNIT,
+  createSideTables,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import {
   addSideRow,
   collectSideTablesErrors,
-  createSideTables,
+} from '../../src/air-contracts/style-side-tables-validate.mjs';
+import {
   decodeSideTablesV2,
   encodeSideTablesV2,
-} from '../../src/air-contracts/style-side-tables.mjs';
+} from '../../src/air-contracts/style-side-tables-codec.mjs';
 import { STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
 import {
   asv2ToUst1,

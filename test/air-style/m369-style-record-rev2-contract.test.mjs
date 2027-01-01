@@ -43,7 +43,10 @@ import {
 } from '../../src/air-contracts/style-record-v2.mjs';
 import { STYLE_V2_REV2_RECORD_FIELDS } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
-import { decodeSideTablesV2, encodeSideTablesV2 } from '../../src/air-contracts/style-side-tables.mjs';
+import {
+  decodeSideTablesV2,
+  encodeSideTablesV2,
+} from '../../src/air-contracts/style-side-tables-codec.mjs';
 import { SIDE_TABLE_KIND } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { doc, el } from './helpers.mjs';
 

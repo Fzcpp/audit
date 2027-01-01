@@ -605,10 +605,9 @@ test('M1491/M232/M256/M355/M409 real engine bundle: AIR1 export surface, 123-mod
     'src/air-style/resolver.mjs',
     'src/air-style/index.mjs',
     'src/air-style/style-record-v2-emit.mjs',
-    // Phase B split: the style-side-tables facade + declarative schema stay out
-    // of the runtime graph (the facade/schema are tools/tests only; the runtime
-    // reaches style-side-tables-core, plus validate + codec via ust1-codec).
-    'src/air-contracts/style-side-tables.mjs',
+    // Phase B split: the declarative schema stays out of the runtime graph
+    // (schema is tools/tests only; the runtime reaches style-side-tables-core,
+    // plus validate + codec via ust1-codec).
     'src/air-contracts/style-side-tables-schema.mjs',
   ]) {
     assert.equal(byPath.has(rel), false, `M1491 engine closure must not include ${rel}`);

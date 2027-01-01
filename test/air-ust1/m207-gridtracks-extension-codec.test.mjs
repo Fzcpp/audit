@@ -40,8 +40,10 @@ import {
 import {
   SIDE_V2_GRID_TRACK_KIND,
   createSideTables,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import {
   decodeSideTablesV2,
-} from '../../src/air-contracts/style-side-tables.mjs';
+} from '../../src/air-contracts/style-side-tables-codec.mjs';
 
 const GRID_MASK_WORD = 16 + 7 * 6 + 2;
 

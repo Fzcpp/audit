@@ -11,18 +11,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  SIDE_TABLES_V2_SCHEMA,
   SIDE_V2_GRID_AUTO_FLOW,
   SIDE_V2_GRID_FLAG,
   SIDE_V2_GRID_LINE_KIND,
   SIDE_V2_GRID_TRACK_KIND,
-  canonicalizeSideTables,
+  createSideTables,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import {
   collectSideRowErrors,
   collectSideTablesErrors,
-  createSideTables,
+} from '../../src/air-contracts/style-side-tables-validate.mjs';
+import {
+  SIDE_TABLES_V2_SCHEMA,
+} from '../../src/air-contracts/style-side-tables-schema.mjs';
+import {
+  canonicalizeSideTables,
   decodeSideTablesV2,
   encodeSideTablesV2,
-} from '../../src/air-contracts/style-side-tables.mjs';
+} from '../../src/air-contracts/style-side-tables-codec.mjs';
 import {
   asv2ToUst1,
   decodeUst1,

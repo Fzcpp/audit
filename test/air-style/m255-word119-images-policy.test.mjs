@@ -25,7 +25,10 @@ import {
   SIDE_V2_UNIT,
   SIDE_TABLE_HOST_OWNED_WORDS,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
-import { decodeSideTablesV2, encodeSideTablesV2 } from '../../src/air-contracts/style-side-tables.mjs';
+import {
+  decodeSideTablesV2,
+  encodeSideTablesV2,
+} from '../../src/air-contracts/style-side-tables-codec.mjs';
 import { doc, el } from './helpers.mjs';
 
 const VP = { width: 400, height: 300 };

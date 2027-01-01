@@ -17,8 +17,10 @@ import {
   SIDE_TABLE_RENDER_PAINT_WORDS,
   SIDE_TABLE_REF_FIELD,
   SIDE_TABLE_REF_WORD,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import {
   SIDE_TABLES_V2_SCHEMA,
-} from '../../src/air-contracts/style-side-tables.mjs';
+} from '../../src/air-contracts/style-side-tables-schema.mjs';
 
 const HOST_OWNED_KINDS = ['gridTracks', 'animations', 'tableStyles'];
 const RENDER_PAINT_KINDS = [
