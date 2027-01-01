@@ -469,6 +469,7 @@ test('test files stay pure Node with no third-party imports', () => {
         || spec.startsWith('../../tools/browser-adapter/') || spec === '../../tools/air-sample-runner/browser-boot.mjs'
         || spec === '../air-style/helpers.mjs' || spec === '../air-style/helpers/kernel-test-harness.mjs'
         || spec === '../air-web-boot/helpers.mjs'
+        || spec === '../../src/viewport-env/safe-area.mjs'
         || spec === '../../src/platform/wx/wx-air-boot.mjs';
       assert.ok(ok, `${file} imports disallowed module ${spec}`);
     }
