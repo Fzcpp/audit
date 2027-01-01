@@ -20,16 +20,14 @@
 //      malformed table / throwing exports, kernel empty-sentinel
 //      reconstruction without JS oracle geometry, uncovered records declined
 //      before any kernel call, and hostile-input no-throw.
-//   2. Real abi-v8 kernel parity (skips unless the feature-on artifact is
-//      built at `out/abi-v8/audit_render_plan_kernel.wasm` or
-//      `AUDIT_RENDER_ABI_V8_WASM`): resolved shapes match
-//      `resolveClipPathForBox` within 1e-3 for polygon / inset / rect / xywh
-//      / circle / ellipse, px/%/em/rem/vw/vh/ch units, affine calc, and
-//      border-/padding-/content-box reference boxes.
+//   2. Real abi-v8 kernel parity against the committed unified core
+//      `crates/audit-core/dist/audit_core.wasm` (ABI 5, render abi 3):
+//      resolved shapes match `resolveClipPathForBox` within 1e-3 for
+//      polygon / inset / rect / xywh / circle / ellipse, px/%/em/rem/vw/vh/ch
+//      units, affine calc, and border-/padding-/content-box reference boxes.
 import test, { after, afterEach, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -55,11 +53,11 @@ import {
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
 
-const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(TEST_DIR, '..', '..');
-const DIST_V5_PATH = path.join(REPO_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+const CORE_WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
+);
 const VALUE_CORE_INSTANCE = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(DIST_V5_PATH))),
+  new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_PATH))),
   {},
 );
 const VALUE_CORE_ADAPTER = createValueCoreAdapter({
@@ -76,11 +74,6 @@ before(() => {
 after(() => {
   setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
 });
-const ABI_V8_WASM_PATH = process.env.AUDIT_RENDER_ABI_V8_WASM
-  || path.join(REPO_ROOT, 'out', 'abi-v8', 'audit_render_plan_kernel.wasm');
-const ABI_V8_SKIP = existsSync(ABI_V8_WASM_PATH)
-  ? false
-  : `abi-v8 wasm not built at ${ABI_V8_WASM_PATH} (cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v8 --manifest-path crates/audit-render-plan-kernel/Cargo.toml, then copy to out/abi-v8/audit_render_plan_kernel.wasm)`;
 
 afterEach(() => {
   clearClipPathKernel();
@@ -292,8 +285,10 @@ function createMockKernel(options = {}) {
   return { exports: exportsObj, state };
 }
 
-// A feature-off kernel (the committed 46-export dist shape): all session
-// exports present, the two abi-v8 clip exports absent.
+// A synthetic feature-off kernel (mock exports minus the abi-v8 clip pair):
+// all session exports present, the two abi-v8 clip exports absent. Negative
+// fixture for the feature-detection matrix only; the committed unified core
+// dist carries both abi-v8 exports.
 function featureOffExports() {
   const { exports } = createMockKernel();
   const out = { ...exports };
@@ -333,7 +328,7 @@ test('M400 detect: feature-off kernel (no abi-v8 exports) is not available', () 
   for (const name of CLIP_PATH_KERNEL_V8_EXPORTS) {
     assert.ok(report.missing.includes(name), `missing must list ${name}`);
   }
-  // The committed feature-off render kernel dist exposes neither export.
+  // A kernel without the abi-v8 exports exposes neither probe value.
   assert.equal(report.abiVersion, null);
   assert.equal(report.clipRefboxStrideU32, null);
 });
@@ -772,17 +767,13 @@ test('M400 adapter: hostile inputs never throw', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 5. Real abi-v8 kernel parity (skips unless the feature-on artifact exists)
+// 5. Real abi-v8 kernel parity on the committed unified core wasm
 // ---------------------------------------------------------------------------
-
-function realKernelTest(name, fn) {
-  test(name, { skip: ABI_V8_SKIP }, fn);
-}
 
 let realKernelPromise = null;
 function realAbiV8Kernel() {
   if (!realKernelPromise) {
-    const bytes = readFileSync(ABI_V8_WASM_PATH);
+    const bytes = readFileSync(CORE_WASM_PATH);
     const module = new WebAssembly.Module(bytes);
     realKernelPromise = {
       bytes,
@@ -794,8 +785,19 @@ function realAbiV8Kernel() {
   return realKernelPromise;
 }
 
-realKernelTest('M400 abi-v8 kernel: detection + adapter surface', () => {
+test('M400 abi-v8 kernel: unified core surface (322 exports / 321 functions / 101 air_render_*, 0 imports, render abi 3) + detection + adapter surface', () => {
   const kernel = realAbiV8Kernel();
+  assert.equal(WebAssembly.Module.imports(kernel.module).length, 0, '0 imports');
+  assert.equal(kernel.exports.length, 322, '322 total exports');
+  const funcNames = kernel.exports.filter((e) => e.kind === 'function').map((e) => e.name);
+  assert.equal(funcNames.length, 321, '321 function exports');
+  assert.equal(funcNames.filter((name) => name.startsWith('air_render_')).length, 101, '101 air_render_* functions');
+  assert.equal(kernel.exports.filter((e) => e.kind === 'memory').length, 1, 'one memory export');
+  assert.deepEqual(
+    kernel.exports.filter((e) => e.kind === 'global').map((e) => e.name),
+    [],
+    'no linker globals',
+  );
   const report = detectClipPathKernelAbiV8(kernel.wasm);
   assert.equal(report.available, true, JSON.stringify(report));
   assert.equal(report.abiV8, true);
@@ -809,7 +811,7 @@ realKernelTest('M400 abi-v8 kernel: detection + adapter surface', () => {
   assert.equal(adapter.abiV8, true);
 });
 
-realKernelTest('M400 abi-v8 kernel: resolved shapes match the JS oracle', () => {
+test('M400 abi-v8 kernel: resolved shapes match the JS oracle', () => {
   const kernel = realAbiV8Kernel();
   const adapter = createClipPathKernelAdapter(kernel.wasm);
   const cases = [
@@ -866,7 +868,7 @@ realKernelTest('M400 abi-v8 kernel: resolved shapes match the JS oracle', () => 
   }
 });
 
-realKernelTest('M400 abi-v8 kernel: resolveClipPathString + attachResolvedClipPath parity', () => {
+test('M400 abi-v8 kernel: resolveClipPathString + attachResolvedClipPath parity', () => {
   const kernel = realAbiV8Kernel();
   const decl = 'polygon(2em 1rem, 10vw 10vh, 2ch 5px)';
   clearClipPathKernel();
@@ -887,7 +889,7 @@ realKernelTest('M400 abi-v8 kernel: resolveClipPathString + attachResolvedClipPa
   assert.equal(kernelAttached.clipPath, extras.clipPath);
 });
 
-realKernelTest('M400 abi-v8 kernel: fail-closed parity (circle outside box, zero radius)', () => {
+test('M400 abi-v8 kernel: fail-closed parity (circle outside box, zero radius)', () => {
   const kernel = realAbiV8Kernel();
   for (const decl of ['circle(closest-side at 200px 20px)', 'circle(0px at 30px 20px)']) {
     const record = parseBasicClipPath(decl);

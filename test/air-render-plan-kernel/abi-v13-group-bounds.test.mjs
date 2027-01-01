@@ -12,13 +12,11 @@
 // filterOutset, validFlag]; output row (5 f32): [x, y, w, h, flags].
 // Status: 0 ok, 1 empty, 2 invalid argument, 11 out-of-bounds, 12 misaligned.
 //
-// The committed feature-off `dist/` structure checks never skip. The feature
-// wasm checks skip unless `out/abi-v13/audit_render_plan_kernel.wasm` is built
-// (or AUDIT_ABI_V13_WASM points at a rebuilt artifact).
-import test from 'node:test';
+// Every check runs unconditionally against the committed unified core
+// `crates/audit-core/dist/audit_core.wasm` (ABI 5, render abi 3).
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -28,15 +26,14 @@ import {
   parseShadowOutset,
   shadowOutsetFor,
 } from '../../src/air-composite/group-layer.mjs';
-const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(TEST_DIR, '..', '..');
-
-const ABI_V13_WASM_PATH = process.env.AUDIT_ABI_V13_WASM
-  || process.env.AUDIT_RENDER_ABI_V13_WASM
-  || path.join(REPO_ROOT, 'out', 'abi-v13', 'audit_render_plan_kernel.wasm');
-const ABI_V13_SKIP = existsSync(ABI_V13_WASM_PATH)
-  ? false
-  : `abi-v13 wasm not built at ${ABI_V13_WASM_PATH} (cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v13 --manifest-path crates/audit-render-plan-kernel/Cargo.toml, then copy to out/abi-v13/audit_render_plan_kernel.wasm)`;
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+const CORE_WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
+);
 
 
 const STATUS_OK = 0;
@@ -61,14 +58,10 @@ const GROUP_BOUNDS_EXPORTS = [
   'air_render_group_bounds_max_dimension',
 ];
 
-function abiV13Test(name, fn) {
-  test(name, { skip: ABI_V13_SKIP }, fn);
-}
-
 let kernelPromise = null;
 function abiV13Kernel() {
   if (!kernelPromise) {
-    const bytes = readFileSync(ABI_V13_WASM_PATH);
+    const bytes = readFileSync(CORE_WASM_PATH);
     const module = new WebAssembly.Module(bytes);
     kernelPromise = {
       bytes,
@@ -80,6 +73,20 @@ function abiV13Kernel() {
   }
   return kernelPromise;
 }
+
+let priorValueCoreProvider = null;
+before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  const coreExports = abiV13Kernel().wasm;
+  setValueCoreAdapterProvider(createValueCoreAdapter({
+    exports: coreExports,
+    memory: coreExports.memory,
+  }));
+});
+
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
+});
 
 /** Deterministic PRNG (mulberry32) so the differential suite is reproducible. */
 function mulberry32(seed) {
@@ -223,19 +230,18 @@ function expectedJsBounds(baseRect, children) {
 }
 
 // ---------------------------------------------------------------------------
-// Committed feature-off dist structure (never skips)
+// Unified core wasm: export surface / stride getters
 // ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// Feature wasm: export surface / stride getters
-// ---------------------------------------------------------------------------
-
-abiV13Test('abi-v13 surface: 101 functions / 104 exports, 0 imports, strides 8/5, abi version 1, max dim 16384', () => {
+test('abi-v13 surface: unified core 321 functions / 322 exports (101 air_render_*), 0 imports, strides 8/5, abi version 1, max dim 16384', () => {
   const kernel = abiV13Kernel();
   assert.equal(kernel.imports.length, 0, '0 imports');
   const funcExports = kernel.exports.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(funcExports.length, 101, '101 function exports');
-  assert.equal(kernel.exports.length, 104, '104 total exports');
+  assert.equal(funcExports.length, 321, '321 function exports');
+  assert.equal(funcExports.filter((name) => name.startsWith('air_render_')).length, 101, '101 air_render_* functions');
+  assert.equal(kernel.exports.length, 322, '322 total exports');
+  assert.equal(kernel.exports.filter((e) => e.kind === 'memory').length, 1, 'one memory export');
+  assert.deepEqual(kernel.exports.filter((e) => e.kind === 'global').map((e) => e.name), [], 'no linker globals');
   for (const name of GROUP_BOUNDS_EXPORTS) {
     assert.ok(funcExports.includes(name), `missing export ${name}`);
   }
@@ -260,6 +266,7 @@ abiV13Test('abi-v13 surface: 101 functions / 104 exports, 0 imports, strides 8/5
   }
   const e = kernel.wasm;
   assert.equal(e.air_render_abi_version(), 3);
+  assert.equal(e.air_core_abi_version(), 5);
   assert.equal(e.air_render_group_bounds_abi_version(), ABI_VERSION);
   assert.equal(e.air_render_group_bounds_in_stride_floats(), IN_STRIDE);
   assert.equal(e.air_render_group_bounds_out_stride_floats(), OUT_STRIDE);
@@ -278,7 +285,7 @@ abiV13Test('abi-v13 surface: 101 functions / 104 exports, 0 imports, strides 8/5
 // Outset differential: shadowOutsetFor / filterBlurOutset
 // ---------------------------------------------------------------------------
 
-abiV13Test('abi-v13 outset parity: air_render_group_shadow_outset / blur_outset match JS shadowOutsetFor / filterBlurOutset', () => {
+test('abi-v13 outset parity: air_render_group_shadow_outset / blur_outset match JS shadowOutsetFor / filterBlurOutset', () => {
   const e = abiV13Kernel().wasm;
   const rng = mulberry32(0x506a13);
   const integerPairs = [[0, 0], [0, 10], [3, 4], [6, 8], [5, 12], [8, 15], [9, 12], [-3, 4], [0, -10]];
@@ -363,7 +370,7 @@ abiV13Test('abi-v13 outset parity: air_render_group_shadow_outset / blur_outset 
 // Compute differential: computeDesiredGroupPaintBounds / computeGroupPaintBounds
 // ---------------------------------------------------------------------------
 
-abiV13Test('abi-v13 bounds parity: 120 differential cases against JS computeGroupPaintBounds (mixed children / shadows / filters / insets)', () => {
+test('abi-v13 bounds parity: 120 differential cases against JS computeGroupPaintBounds (mixed children / shadows / filters / insets)', () => {
   const kernel = abiV13Kernel();
   const rng = mulberry32(0x506b0d);
   const insetBoxShadows = [
@@ -423,7 +430,7 @@ abiV13Test('abi-v13 bounds parity: 120 differential cases against JS computeGrou
       children.push(child);
     }
     const expected = expectedJsBounds(baseRect, children);
-    // Guard: keep the generated case well inside the standalone 16384 cap so
+    // Guard: keep the generated case well inside the 16384 cap so
     // computeGroupPaintBounds === computeDesiredGroupPaintBounds.
     assert.ok(Math.abs(expected.x) < 8000 && Math.abs(expected.y) < 8000, 'case within cap');
     assert.ok(expected.width < 8000 && expected.height < 8000, 'case within cap');
@@ -444,7 +451,7 @@ abiV13Test('abi-v13 bounds parity: 120 differential cases against JS computeGrou
   assert.equal(cases, 120);
 });
 
-abiV13Test('abi-v13 bounds: floor/ceil union parity on fractional rects and children outside the parent', () => {
+test('abi-v13 bounds: floor/ceil union parity on fractional rects and children outside the parent', () => {
   const kernel = abiV13Kernel();
   const baseRect = { x: 10.25, y: 20.75, width: 30.5, height: 40.5 };
   const children = [
@@ -462,7 +469,7 @@ abiV13Test('abi-v13 bounds: floor/ceil union parity on fractional rects and chil
   assert.deepEqual(out, [-4, 5, 245, 147, 1]);
 });
 
-abiV13Test('abi-v13 bounds: inset box-shadow skipped, zero children -> base rect, item_count 0 -> EMPTY + cleared', () => {
+test('abi-v13 bounds: inset box-shadow skipped, zero children -> base rect, item_count 0 -> EMPTY + cleared', () => {
   const kernel = abiV13Kernel();
   const PARENT = { x: 100, y: 50, width: 80, height: 40 };
   const baseRow = [100, 50, 80, 40, 0, 0, 0, 1];
@@ -524,7 +531,7 @@ abiV13Test('abi-v13 bounds: inset box-shadow skipped, zero children -> base rect
   }
 });
 
-abiV13Test('abi-v13 bounds: huge / non-finite reach behavior (unclamped desired rect, 16384 sentinel outsets ignored by grow)', () => {
+test('abi-v13 bounds: huge / non-finite reach behavior (unclamped desired rect, 16384 sentinel outsets ignored by grow)', () => {
   const kernel = abiV13Kernel();
   const e = kernel.wasm;
   const PARENT = { x: 100, y: 50, width: 80, height: 40 };
@@ -585,7 +592,7 @@ abiV13Test('abi-v13 bounds: huge / non-finite reach behavior (unclamped desired 
 // Hostile / invalid inputs fail closed
 // ---------------------------------------------------------------------------
 
-abiV13Test('abi-v13 hostile inputs: typed statuses 1/2/11/12 and cleared output', () => {
+test('abi-v13 hostile inputs: typed statuses 1/2/11/12 and cleared output', () => {
   const kernel = abiV13Kernel();
   const e = kernel.wasm;
   const goodRows = [[0, 0, 10, 10, 0, 0, 0, 1], [0, 0, 10, 10, 5, 0, 0, 1]];
