@@ -6811,9 +6811,16 @@ export function preparePlanInput(input, env = {}) {
   // Verified against the committed dist wasm: a clipped parent plus a painted
   // child emits child items with flags 128 and the parent's clip slot.
   // The inherited shape is own-wins and never intersected with an ancestor
-  // shape, so a descendant that carries its own clip-path (word 111 != 0)
-  // under a clipped ancestor would silently drop the ancestor clip; fail
-  // closed for that nested clip-path case.
+  // shape, and a descendant's own word-111 clip row resolves against that
+  // descendant's own box (plan.rs resolve_clip_shape reads the current node's
+  // clip_context). A descendant carrying ANY clip ref (shared class,
+  // identical declaration, clip-path: inherit) therefore replaces the
+  // ancestor shape and paints outside it; fail closed for every painting
+  // descendant with a non-zero clip ref. Text descendants share the parent
+  // style row but get no clip-refbox row (clipRefboxKindForRecord returns NONE
+  // for text), so the kernel resolves their row against the stored viewport
+  // refbox instead of the parent polygon; fail closed for painting text
+  // descendants as well.
   function stylePaintsItems(style) {
     if (!style || typeof style !== 'object') return false;
     if (Array.isArray(style.bgColor) && style.bgColor[3] > 0) return true;
@@ -6869,11 +6876,13 @@ export function preparePlanInput(input, env = {}) {
       const idx = stack.pop();
       const descendant = nodes[idx];
       if (!descendant) continue;
-      // A shared-row text node (or shared style row) carries the same clip
-      // ref as the ancestor, so the kernel's own-wins stamping re-applies the
-      // identical shape. Only a distinct clip ref loses the ancestor clip.
+      // The kernel's own-wins stamping replaces the ancestor shape whenever
+      // the descendant resolves a clip shape of its own, and resolves a shared
+      // style row at the descendant's own box (text nodes stage no refbox row,
+      // so their shared row resolves at the viewport). Any painting descendant
+      // carrying a non-zero clip ref would drop the ancestor clip; fail closed.
       const descendantRef = rowClipRef(descendant.originalRow) || rowClipRef(descendant.stagedRow);
-      if (descendantRef !== 0 && descendantRef !== clippedRef && subtreePaints(descendant)) {
+      if (descendantRef !== 0 && subtreePaints(descendant)) {
         failStyle(clipped.nodeId, 'clip-path-descendants', {
           clippedNodeId: clipped.nodeId,
           descendantNodeId: descendant.nodeId,

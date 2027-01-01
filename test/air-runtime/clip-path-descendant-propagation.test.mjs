@@ -17,6 +17,14 @@
 //      still fails closed (`clip-path-descendants`): the kernel's inherited
 //      shape is own-wins and never intersected with the ancestor shape, so
 //      rendering it would silently drop the ancestor clip.
+//   5. A descendant sharing the ancestor's clip row (same class / identical
+//      declaration / clip-path: inherit) also fails closed: the kernel
+//      resolves that row against the descendant's own box and drops the
+//      ancestor shape.
+//   6. A painting text descendant under a clipped parent fails closed: text
+//      nodes share the parent style row but stage no clip-refbox row, so the
+//      kernel resolves the row against the viewport instead of the parent
+//      polygon.
 //
 // Pure Node, self-contained (no Chrome, no cargo): reads the committed dist
 // wasm through the production style-kernel resolver + render-plan-core adapter.
@@ -84,6 +92,7 @@ function buildPlan(fixture, baked, core = V5_CORE) {
         styleOf: () => null,
         styleRecordV2Of: (node) => res.stylesV2.get(node) || null,
         styleRecordV2SideTables: res.sideTablesV2,
+        textRunsProvider: fixture.textRunsProvider,
       });
       return { out, res };
     } finally {
@@ -274,5 +283,110 @@ test('M307 fail-closed: descendant with its own distinct clip-path under a clipp
       return true;
     },
     'nested distinct clip-path descendant must fail closed',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 4. Shared clip row on a descendant still fails closed (own-wins at the
+//    descendant's own box drops the ancestor shape — M307 review P1-1)
+// ---------------------------------------------------------------------------
+
+test('M307 fail-closed: descendant sharing the ancestor clip row (same class) is rejected', () => {
+  nextNodeId = 1;
+  const root = el('div', 'root');
+  const parent = el('div', 'clipped parent');
+  const child = el('div', 'clipped child');
+  root.childNodes.push(parent);
+  parent.parentNode = root;
+  parent.childNodes.push(child);
+  child.parentNode = parent;
+
+  const rules = [
+    '.root { width: 300px; height: 200px; }',
+    '.clipped { clip-path: polygon(0 0, 100% 0, 0 100%); }',
+    '.parent { width: 100px; height: 80px; background-color: rgb(17, 17, 17); }',
+    '.child { width: 60px; height: 60px; background-color: rgb(255, 0, 0); }',
+  ];
+  const boxes = new Map([
+    [root, { x: 0, y: 0, width: 300, height: 200 }],
+    [parent, { x: 0, y: 0, width: 100, height: 80 }],
+    [child, { x: 180, y: 120, width: 60, height: 60 }],
+  ]);
+  const fixture = { root, boxes };
+  const baked = bakeCssTextsToPrecompiledTable(rules);
+  assert.throws(
+    () => buildPlan(fixture, baked),
+    (err) => {
+      assert.ok(err instanceof RenderPlanCoreError, `expected RenderPlanCoreError, got ${err && err.name}`);
+      assert.equal(err.code, RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE);
+      assert.equal(err.feature, 'clip-path-descendants');
+      assert.equal(err.clippedNodeId, parent.nodeId);
+      assert.equal(err.descendantNodeId, child.nodeId);
+      return true;
+    },
+    'shared-clip-row descendant must fail closed (kernel would resolve the shared row at the child box)',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 5. Painting text descendant under a clipped parent fails closed (text nodes
+//    stage no clip-refbox row, so the kernel resolves at the viewport — P1-2)
+// ---------------------------------------------------------------------------
+
+const TEXT_PROVIDER = () => ({
+  runs: [{
+    text: 'HELLO WORLD',
+    rect: [20, 20, 200, 20],
+    color: [1, 1, 1, 1],
+    glyphs: [
+      { rect: [20, 20, 10, 12], uvs: [0, 0, 0.5, 0.5], color: [1, 1, 1, 1], textureRef: 2 },
+      { rect: [30, 20, 10, 12], uvs: [0.5, 0, 1, 0.5], color: [1, 1, 1, 1], textureRef: 2 },
+    ],
+  }],
+});
+
+test('M307 fail-closed: painting text descendant under a clipped parent is rejected', () => {
+  nextNodeId = 1;
+  const root = el('div', 'root');
+  const parent = el('div', 'parent');
+  const text = {
+    nodeType: 3,
+    nodeId: nextNodeId++,
+    tagName: '#TEXT',
+    parentNode: parent,
+    childNodes: [],
+    textContent: 'HELLO WORLD',
+    className: '',
+    attributes: {},
+    style: {},
+    flags: 0,
+  };
+  root.childNodes.push(parent);
+  parent.parentNode = root;
+  parent.childNodes.push(text);
+
+  const rules = [
+    '.root { width: 300px; height: 200px; }',
+    '.parent { width: 100px; height: 80px; margin: 10px 0 0 20px; background-color: rgb(17, 17, 17); clip-path: polygon(0 0, 100% 0, 0 100%); color: rgb(255, 255, 255); font-size: 20px; }',
+  ];
+  const boxes = new Map([
+    [root, { x: 0, y: 0, width: 300, height: 200 }],
+    [parent, { x: 20, y: 10, width: 100, height: 80 }],
+    [text, { x: 20, y: 20, width: 200, height: 20 }],
+  ]);
+  const fixture = { root, boxes, textRunsProvider: TEXT_PROVIDER };
+  const baked = bakeCssTextsToPrecompiledTable(rules);
+  assert.throws(
+    () => buildPlan(fixture, baked),
+    (err) => {
+      assert.ok(err instanceof RenderPlanCoreError, `expected RenderPlanCoreError, got ${err && err.name}`);
+      assert.equal(err.code, RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE);
+      assert.equal(err.feature, 'clip-path-descendants');
+      assert.equal(err.clippedNodeId, parent.nodeId);
+      assert.equal(err.descendantNodeId, text.nodeId);
+      assert.equal(err.descendantKind, 'text');
+      return true;
+    },
+    'painting text descendant must fail closed (kernel would clip glyphs to a viewport triangle)',
   );
 });

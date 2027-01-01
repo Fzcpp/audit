@@ -386,7 +386,7 @@ test('M745 plain elements gain no resolvedClipPath fields (byte-identical legacy
   }
 });
 
-test('M745 parent clip-path clips painted descendants through the kernel clip slot (nested clip-path still fails closed)', async () => {
+test('M745 parent clip-path clips plain painted descendants through the kernel clip slot (own-clip and text descendants still fail closed)', async () => {
   // M307 kernel contract (verified against the committed dist wasm): the
   // render kernel inherits the nearest own-or-ancestor resolved clip shape
   // onto every descendant item (plan.rs WalkCtx.inherited_clip_shape +
@@ -446,6 +446,51 @@ test('M745 parent clip-path clips painted descendants through the kernel clip sl
     assert.equal(result.code, 'STAGING_UNSUPPORTED_STYLE');
   } finally {
     closeHandle(nested.handle);
+  }
+
+  // P1-1 (M307 review): the kernel resolves a descendant's own word-111 clip
+  // row against the descendant's own box, and own-wins stamping drops the
+  // ancestor shape. A descendant sharing the ancestor's clip row (same class,
+  // identical declaration, clip-path: inherit) would paint outside the
+  // ancestor shape, so the pre-scan must fail closed for ANY painting
+  // descendant carrying a clip ref.
+  const sharedClass = build({
+    html: '<div class="root"><div class="clipped parent"><div class="clipped child"></div></div></div>',
+    cssTexts: [
+      '.root { width: 300px; height: 200px; }',
+      '.clipped { clip-path: polygon(0 0, 100% 0, 0 100%); }',
+      '.parent { width: 100px; height: 80px; background: #111; }',
+      '.child { width: 60px; height: 60px; margin-left: 180px; margin-top: 120px; background: #f00; }',
+    ],
+  });
+  try {
+    assert.equal((await sharedClass.handle.ready).ok, true);
+    const result = sharedClass.handle.renderFrame(10);
+    assert.equal(result.rendered, false, 'shared-class clip descendant fails closed instead of dropping the ancestor clip');
+    assert.equal(result.feature, 'clip-path-descendants');
+    assert.equal(result.code, 'STAGING_UNSUPPORTED_STYLE');
+  } finally {
+    closeHandle(sharedClass.handle);
+  }
+
+  // P1-2 (M307 review): text descendants share the parent style row, but the
+  // kernel resolves that row against the viewport refbox (text nodes stage no
+  // clip-refbox row), clipping glyphs to a viewport-sized shape instead of
+  // the parent polygon. Painting text descendants must fail closed.
+  const textDescendant = build({
+    html: '<div class="parent">HELLO WORLD</div>',
+    cssTexts: [
+      '.parent { width: 100px; height: 80px; margin: 10px 0 0 20px; background: #111; clip-path: polygon(0 0, 100% 0, 0 100%); color: #fff; font-size: 20px; }',
+    ],
+  });
+  try {
+    assert.equal((await textDescendant.handle.ready).ok, true);
+    const result = textDescendant.handle.renderFrame(10);
+    assert.equal(result.rendered, false, 'text descendant under a clipped parent fails closed instead of clipping at the viewport');
+    assert.equal(result.feature, 'clip-path-descendants');
+    assert.equal(result.code, 'STAGING_UNSUPPORTED_STYLE');
+  } finally {
+    closeHandle(textDescendant.handle);
   }
 
   const { handle } = build({
