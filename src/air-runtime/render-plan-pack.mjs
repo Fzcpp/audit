@@ -35,28 +35,50 @@ export const INSTANCE_FLAGS = Object.freeze({
 });
 
 
+// Bounded memo of parsed origin axis tokens (pure string parse, never exposed;
+// keyword codes: 1=center 2=left 3=right 4=top 5=bottom, null=invalid).
+const ORIGIN_AXIS_CACHE = new Map();
+const ORIGIN_AXIS_CACHE_LIMIT = 256;
+
+function parseOriginAxisToken(raw) {
+  let entry = ORIGIN_AXIS_CACHE.get(raw);
+  if (entry !== undefined) return entry;
+  const t = raw.trim().toLowerCase();
+  if (t === '') entry = null;
+  else if (t === 'center') entry = 1;
+  else if (t === 'left') entry = 2;
+  else if (t === 'right') entry = 3;
+  else if (t === 'top') entry = 4;
+  else if (t === 'bottom') entry = 5;
+  else {
+    const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(t);
+    if (!m) entry = null;
+    else {
+      const v = Number(m[1]);
+      entry = Number.isFinite(v) ? { v, pct: m[2] === '%' } : null;
+    }
+  }
+  if (ORIGIN_AXIS_CACHE.size >= ORIGIN_AXIS_CACHE_LIMIT) ORIGIN_AXIS_CACHE.clear();
+  ORIGIN_AXIS_CACHE.set(raw, entry);
+  return entry;
+}
+
+
 // M712: resolve one origin axis against the item rect size, mirroring
 // `air-render/batch.mjs` `originTokenPx` / `air-input` `parseOriginToken`
 // (keyword/percentage/`px` strings, numbers verbatim; invalid -> null).
 function resolveOriginAxisPx(tok, axis, width, height) {
   if (typeof tok === 'number') return Number.isFinite(tok) ? tok : null;
   if (typeof tok !== 'string') return null;
-  const t = tok.trim().toLowerCase();
-  if (t === '') return null;
+  const entry = parseOriginAxisToken(tok);
+  if (entry === null) return null;
   const base = axis === 'x' ? width : height;
-  if (t === 'center') return base * 0.5;
-  if (axis === 'x') {
-    if (t === 'left') return 0;
-    if (t === 'right') return base;
-  } else {
-    if (t === 'top') return 0;
-    if (t === 'bottom') return base;
-  }
-  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(t);
-  if (!m) return null;
-  const v = Number(m[1]);
-  if (!Number.isFinite(v)) return null;
-  return (!m[2] || m[2] === 'px') ? v : (v * base) / 100;
+  if (typeof entry === 'object') return entry.pct ? (entry.v * base) / 100 : entry.v;
+  if (entry === 1) return base * 0.5;
+  if (entry === 2) return axis === 'x' ? 0 : null;
+  if (entry === 3) return axis === 'x' ? base : null;
+  if (entry === 4) return axis === 'x' ? null : 0;
+  return axis === 'x' ? null : base;
 }
 
 
@@ -85,13 +107,26 @@ function cleanZeroOr0(v) {
 // `finiteOr(Number(value), fallback)` without the Number() call for numbers.
 function numOr(value, fallback) {
   if (typeof value === 'number') return Number.isFinite(value) ? value : fallback;
-  return finiteOr(Number(value), fallback);
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
 }
 
 
-function clampUnit(value) {
-  return value <= 0 ? 0 : (value >= 1 ? 1 : value);
-}
+// Frozen contract constants hoisted out of the per-item loops.
+const RENDER_KIND_BOX = RENDER_KIND.BOX;
+const RENDER_KIND_GLYPH = RENDER_KIND.GLYPH;
+const BORDER_STYLE_DASHED = BORDER_STYLE.DASHED;
+const BORDER_STYLE_DOTTED = BORDER_STYLE.DOTTED;
+const FLAG_OUTER_SHADOW = INSTANCE_FLAGS.OUTER_SHADOW;
+const FLAG_INSET_SHADOW = INSTANCE_FLAGS.INSET_SHADOW;
+const FLAG_GLYPH_STROKE = INSTANCE_FLAGS.GLYPH_STROKE;
+const FLAG_CLIP_PATH = INSTANCE_FLAGS.CLIP_PATH;
+const IDENTITY_M0 = IDENTITY_MATRIX[0];
+const IDENTITY_M1 = IDENTITY_MATRIX[1];
+const IDENTITY_M2 = IDENTITY_MATRIX[2];
+const IDENTITY_M3 = IDENTITY_MATRIX[3];
+const IDENTITY_M4 = IDENTITY_MATRIX[4];
+const IDENTITY_M5 = IDENTITY_MATRIX[5];
 
 
 const FROZEN_ZERO4 = Object.freeze([0, 0, 0, 0]);
@@ -101,12 +136,13 @@ const FROZEN_ZERO4 = Object.freeze([0, 0, 0, 0]);
 // every value is copied out before the next item is processed).
 const COLOR_SCRATCH = new Float64Array(4);
 const STROKE_SCRATCH = new Float64Array(4);
-const ORIGIN_SCRATCH = new Float64Array(2);
+let PACK_ORIGIN_X = 0;
+let PACK_ORIGIN_Y = 0;
 
 
 // Mirrors `normalizeColor4(raw, null)` (style-record-v2-normalize.mjs) without
-// allocating the RGBA array: clamped components are stored into out[offset..].
-function readColor4(raw, out, offset) {
+// allocating the RGBA array: clamped components are stored into out[0..3].
+function readColor4(raw, out) {
   if (raw === null || raw === undefined) return false;
   if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
     if (raw.length < 3) return false;
@@ -115,10 +151,10 @@ function readColor4(raw, out, offset) {
     const b = Number(raw[2]);
     const a = raw.length >= 4 ? Number(raw[3]) : 1;
     if (!(Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a))) return false;
-    out[offset] = clampUnit(r);
-    out[offset + 1] = clampUnit(g);
-    out[offset + 2] = clampUnit(b);
-    out[offset + 3] = clampUnit(a);
+    out[0] = r <= 0 ? 0 : (r >= 1 ? 1 : r);
+    out[1] = g <= 0 ? 0 : (g >= 1 ? 1 : g);
+    out[2] = b <= 0 ? 0 : (b >= 1 ? 1 : b);
+    out[3] = a <= 0 ? 0 : (a >= 1 ? 1 : a);
     return true;
   }
   if (typeof raw === 'object') {
@@ -131,10 +167,10 @@ function readColor4(raw, out, offset) {
       && typeof g === 'number' && Number.isFinite(g)
       && typeof b === 'number' && Number.isFinite(b)
       && typeof a === 'number' && Number.isFinite(a))) return false;
-    out[offset] = clampUnit(r);
-    out[offset + 1] = clampUnit(g);
-    out[offset + 2] = clampUnit(b);
-    out[offset + 3] = clampUnit(a);
+    out[0] = r <= 0 ? 0 : (r >= 1 ? 1 : r);
+    out[1] = g <= 0 ? 0 : (g >= 1 ? 1 : g);
+    out[2] = b <= 0 ? 0 : (b >= 1 ? 1 : b);
+    out[3] = a <= 0 ? 0 : (a >= 1 ? 1 : a);
     return true;
   }
   return false;
@@ -155,7 +191,7 @@ function readTextStrokeWidth(raw) {
   if (!Number.isFinite(width) || width <= 0) return 0;
   let ok = false;
   try {
-    ok = readColor4(raw.color !== undefined ? raw.color : raw.strokeColor, STROKE_SCRATCH, 0);
+    ok = readColor4(raw.color !== undefined ? raw.color : raw.strokeColor, STROKE_SCRATCH);
   } catch (_strokeColorError) {
     return 0;
   }
@@ -164,23 +200,154 @@ function readTextStrokeWidth(raw) {
 }
 
 
-// Mirrors resolveTransformOriginPx for the direct writer: stores [ox, oy] in
-// ORIGIN_SCRATCH instead of returning a fresh array.
-function resolveOriginPair(origin, width, height) {
-  const normalized = normalizeTransformOriginRecord(origin);
-  if (!normalized) {
-    ORIGIN_SCRATCH[0] = 0;
-    ORIGIN_SCRATCH[1] = 0;
-    return;
-  }
-  const w = Math.max(0, width);
-  const h = Math.max(0, height);
-  const ox = resolveOriginAxisPx(normalized.x, 'x', w, h);
-  const oy = resolveOriginAxisPx(normalized.y, 'y', w, h);
-  ORIGIN_SCRATCH[0] = cleanZeroOr0(ox === null ? 0 : ox);
-  ORIGIN_SCRATCH[1] = cleanZeroOr0(oy === null ? 0 : oy);
+// Bounded memo of parsed origin tokens (pure parse; values are copied into the
+// scalar result slots before returning so entries are never exposed).
+const ORIGIN_TOKEN_CACHE = new Map();
+const ORIGIN_TOKEN_CACHE_LIMIT = 256;
+
+
+// Exact JS `\s` (WhiteSpace + LineTerminator) plus `,`, matching baseline
+// `raw.trim().split(/[\s,]+/)` char for char (including U+00A0, U+1680,
+// U+2000..U+200A, U+2028/9, U+202F, U+205F, U+3000, U+FEFF, \v and \f).
+function isOriginSeparatorCode(c) {
+  if (c === 32 || c === 44) return true;
+  if (c >= 9 && c <= 13) return true;
+  if (c < 0xA0) return false;
+  return c === 0xA0 || c === 0x1680
+    || (c >= 0x2000 && c <= 0x200A)
+    || c === 0x2028 || c === 0x2029
+    || c === 0x202F || c === 0x205F
+    || c === 0x3000 || c === 0xFEFF;
 }
 
+
+function parseOriginStringTokens(origin) {
+  let cached = ORIGIN_TOKEN_CACHE.get(origin);
+  if (cached !== undefined) return cached;
+  let count = 0;
+  let t0 = '';
+  let t1 = '';
+  let len = origin.length;
+  let i = 0;
+  while (i < len) {
+    while (i < len && isOriginSeparatorCode(origin.charCodeAt(i))) i += 1;
+    if (i >= len) break;
+    const start = i;
+    while (i < len && !isOriginSeparatorCode(origin.charCodeAt(i))) i += 1;
+    count += 1;
+    if (count === 1) t0 = origin.slice(start, i);
+    else if (count === 2) t1 = origin.slice(start, i);
+    else if (count > 3) break;
+  }
+  if (count === 0 || count > 3) cached = null;
+  else if (count === 1) {
+    const l0 = t0.toLowerCase();
+    cached = (l0 === 'top' || l0 === 'bottom') ? ['50%', t0] : [t0, '50%'];
+  } else {
+    const l0 = t0.toLowerCase();
+    const l1 = t1.toLowerCase();
+    const y0 = l0 === 'top' || l0 === 'bottom';
+    const y1 = l1 === 'top' || l1 === 'bottom';
+    if (y0 && !y1) cached = [t1, t0];
+    else if ((l1 === 'left' || l1 === 'right') && !(l0 === 'left' || l0 === 'right')) cached = [t1, t0];
+    else cached = [t0, t1];
+  }
+  if (ORIGIN_TOKEN_CACHE.size >= ORIGIN_TOKEN_CACHE_LIMIT) ORIGIN_TOKEN_CACHE.clear();
+  ORIGIN_TOKEN_CACHE.set(origin, cached);
+  return cached;
+}
+
+
+// Mirrors resolveTransformOriginPx for the direct writer, re-implementing
+// normalizeTransformOriginRecord without allocating tokens/maps/objects and
+// storing [ox, oy] in PACK_ORIGIN_X / PACK_ORIGIN_Y.
+function resolveOriginPair(origin, width, height) {
+  let nx;
+  let ny;
+  if (typeof origin === 'string') {
+    const tokens = parseOriginStringTokens(origin);
+    if (tokens === null) {
+      PACK_ORIGIN_X = 0;
+      PACK_ORIGIN_Y = 0;
+      return;
+    }
+    nx = tokens[0];
+    ny = tokens[1];
+  } else {
+    if (!origin || typeof origin !== 'object') {
+      PACK_ORIGIN_X = 0;
+      PACK_ORIGIN_Y = 0;
+      return;
+    }
+    let x;
+    let y;
+    let z;
+    try {
+      if (Array.isArray(origin) || ArrayBuffer.isView(origin)) {
+        if (origin.length === 0) {
+          PACK_ORIGIN_X = 0;
+          PACK_ORIGIN_Y = 0;
+          return;
+        }
+        x = origin[0];
+        y = origin.length > 1 ? origin[1] : undefined;
+        if (x === undefined && y === undefined) {
+          PACK_ORIGIN_X = 0;
+          PACK_ORIGIN_Y = 0;
+          return;
+        }
+        if (typeof x !== 'number' && typeof x !== 'string') {
+          PACK_ORIGIN_X = 0;
+          PACK_ORIGIN_Y = 0;
+          return;
+        }
+        if (y !== undefined && typeof y !== 'number' && typeof y !== 'string') {
+          PACK_ORIGIN_X = 0;
+          PACK_ORIGIN_Y = 0;
+          return;
+        }
+        nx = x;
+        ny = y === undefined ? '50%' : y;
+      } else {
+        x = origin.x;
+        y = origin.y;
+        z = origin.z;
+        if (x === undefined && y === undefined && z === undefined) {
+          PACK_ORIGIN_X = 0;
+          PACK_ORIGIN_Y = 0;
+          return;
+        }
+        if (x !== undefined && typeof x !== 'number' && typeof x !== 'string') {
+          PACK_ORIGIN_X = 0;
+          PACK_ORIGIN_Y = 0;
+          return;
+        }
+        if (y !== undefined && typeof y !== 'number' && typeof y !== 'string') {
+          PACK_ORIGIN_X = 0;
+          PACK_ORIGIN_Y = 0;
+          return;
+        }
+        if (z !== undefined && z !== null && typeof z !== 'string') {
+          PACK_ORIGIN_X = 0;
+          PACK_ORIGIN_Y = 0;
+          return;
+        }
+        nx = x === undefined ? '50%' : x;
+        ny = y === undefined ? '50%' : y;
+      }
+    } catch (_originError) {
+      PACK_ORIGIN_X = 0;
+      PACK_ORIGIN_Y = 0;
+      return;
+    }
+  }
+  const w = width > 0 ? width : 0;
+  const h = height > 0 ? height : 0;
+  const ox = resolveOriginAxisPx(nx, 'x', w, h);
+  const oy = resolveOriginAxisPx(ny, 'y', w, h);
+  PACK_ORIGIN_X = ox === null || ox === 0 ? 0 : ox;
+  PACK_ORIGIN_Y = oy === null || oy === 0 ? 0 : oy;
+}
 
 /**
  * Default quads returned for absent item fields are shared frozen constants (`FROZEN_ZERO4`,
@@ -281,14 +448,15 @@ export function renderPlanItemToInstanceFields(item) {
   // extra[1] is spread, not a border pattern, so it must never be read as
   // BORDER_STYLE.DASHED/DOTTED by the BOX border-slot branches below.
   const shadowItem = item.role === 'shadow'
-    || (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
+    || (flags & (FLAG_OUTER_SHADOW | FLAG_INSET_SHADOW)) !== 0;
+  const isBox = kind === RENDER_KIND_BOX || kind === 0;
   let packedExtra = extra;
   let packedBorderColor = borderColor;
   // M1391: BOX border pattern lives in aExtra[EXTRA_SLOTS.borderPattern] = aExtra[1], read by
   // MAIN_FRAGMENT_SHADER as vExtra.y (int(vExtra.y + 0.5) = borderPattern). Emitted dashed/
   // dotted border items carry the explicit `aExtra` quad; manually built items with only
   // `borderStyle` derive the same slot so the two paths never drift.
-  if (kind === RENDER_KIND.BOX || kind === 0) {
+  if (isBox) {
     const rawAExtra = item.aExtra;
     if (Array.isArray(rawAExtra) && rawAExtra.length >= 4) {
       packedExtra = [
@@ -299,7 +467,7 @@ export function renderPlanItemToInstanceFields(item) {
       ];
     } else if (!shadowItem) {
       const pattern = enumFrom(item.borderStyle, BORDER_STYLE_BY_NAME, 0);
-      if (pattern === BORDER_STYLE.DASHED || pattern === BORDER_STYLE.DOTTED) {
+      if (pattern === BORDER_STYLE_DASHED || pattern === BORDER_STYLE_DOTTED) {
         packedExtra = [extra[0], pattern, extra[2], extra[3]];
       }
     }
@@ -310,20 +478,18 @@ export function renderPlanItemToInstanceFields(item) {
   // all-zero sentinel so the shader's all-equal check stays on the uniform
   // path. Solid BOX UVs are untouched (byte-identical).
   let packedUV = uv;
-  if (!shadowItem && (kind === RENDER_KIND.BOX || kind === 0)) {
+  if (!shadowItem && isBox) {
     const packedPattern = Math.round(finiteOr(packedExtra[1], 0));
-    if (packedPattern === BORDER_STYLE.DASHED || packedPattern === BORDER_STYLE.DOTTED) {
+    if (packedPattern === BORDER_STYLE_DASHED || packedPattern === BORDER_STYLE_DOTTED) {
       const rawBorderWidths = item.borderWidths;
       if (Array.isArray(rawBorderWidths) && rawBorderWidths.length >= 4) {
-        const widths4 = [
-          Math.max(0, numOr(rawBorderWidths[0], 0)),
-          Math.max(0, numOr(rawBorderWidths[1], 0)),
-          Math.max(0, numOr(rawBorderWidths[2], 0)),
-          Math.max(0, numOr(rawBorderWidths[3], 0)),
-        ];
-        packedUV = (widths4[0] === widths4[1] && widths4[1] === widths4[2] && widths4[2] === widths4[3])
+        const w0 = Math.max(0, numOr(rawBorderWidths[0], 0));
+        const w1 = Math.max(0, numOr(rawBorderWidths[1], 0));
+        const w2 = Math.max(0, numOr(rawBorderWidths[2], 0));
+        const w3 = Math.max(0, numOr(rawBorderWidths[3], 0));
+        packedUV = (w0 === w1 && w1 === w2 && w2 === w3)
           ? [0, 0, 0, 0]
-          : widths4;
+          : [w0, w1, w2, w3];
       } else if (!Array.isArray(item.uvRect)) {
         packedUV = [0, 0, 0, 0];
       }
@@ -332,10 +498,10 @@ export function renderPlanItemToInstanceFields(item) {
   // M625: GLYPH text-stroke encodes exactly like air-render batch.mjs (flag bit 6,
   // aExtra [width, sdfRadiusPx=1.5, 0, 0], stroke color in aBorderColor). Items without
   // a valid stroke keep their historical flags/extra/borderColor byte-identically.
-  if (kind === RENDER_KIND.GLYPH) {
+  if (kind === RENDER_KIND_GLYPH) {
     const stroke = normalizeTextStrokeRecord(item.textStroke);
     if (stroke) {
-      flags |= INSTANCE_FLAGS.GLYPH_STROKE;
+      flags |= FLAG_GLYPH_STROKE;
       packedExtra = [stroke.width, 1.5, 0, 0];
       packedBorderColor = stroke.color;
     }
@@ -384,26 +550,31 @@ export function renderPlanItemToInstanceFields(item) {
 // writes the 44 instance floats straight into the packed Float32Array without
 // per-item field objects/arrays. Scratch colors/origins are copied out before
 // the next item runs, and `|| 0` matches writeInstance's `(v || 0)` (-0/NaN).
+function nonneg(v) {
+  const n = numOr(v, 0);
+  return n > 0 ? n : 0;
+}
+
+
 function writeRenderPlanItemInstance(target, base, item, clipped, clipShape, clipSlot, ensureClipBuilder) {
   if (!item || typeof item !== 'object') throw new TypeError('renderPlanItemToInstanceFields: item is required');
   const rawRect = item.rect;
-  const hasRect = Array.isArray(rawRect) && rawRect.length >= 4;
   let r0 = 0;
   let r1 = 0;
   let r2 = 0;
   let r3 = 0;
-  if (hasRect) {
+  if (Array.isArray(rawRect) && rawRect.length >= 4) {
     r0 = numOr(rawRect[0], 0);
     r1 = numOr(rawRect[1], 0);
     r2 = numOr(rawRect[2], 0);
     r3 = numOr(rawRect[3], 0);
   }
-  let m0 = IDENTITY_MATRIX[0];
-  let m1 = IDENTITY_MATRIX[1];
-  let m2 = IDENTITY_MATRIX[2];
-  let m3 = IDENTITY_MATRIX[3];
-  let m4 = IDENTITY_MATRIX[4];
-  let m5 = IDENTITY_MATRIX[5];
+  let m0 = IDENTITY_M0;
+  let m1 = IDENTITY_M1;
+  let m2 = IDENTITY_M2;
+  let m3 = IDENTITY_M3;
+  let m4 = IDENTITY_M4;
+  let m5 = IDENTITY_M5;
   const rawMatrix = item.matrix;
   if (Array.isArray(rawMatrix) && rawMatrix.length === 6) {
     m0 = numOr(rawMatrix[0], 0);
@@ -420,10 +591,10 @@ function writeRenderPlanItemInstance(target, base, item, clipped, clipShape, cli
   let rx2 = 0;
   let rx3 = 0;
   if (hasRadius) {
-    rx0 = Math.max(0, numOr(rawRadius[0], 0));
-    rx1 = Math.max(0, numOr(rawRadius[1], 0));
-    rx2 = Math.max(0, numOr(rawRadius[2], 0));
-    rx3 = Math.max(0, numOr(rawRadius[3], 0));
+    rx0 = nonneg(rawRadius[0]);
+    rx1 = nonneg(rawRadius[1]);
+    rx2 = nonneg(rawRadius[2]);
+    rx3 = nonneg(rawRadius[3]);
   }
   let ry0 = 0;
   let ry1 = 0;
@@ -431,10 +602,10 @@ function writeRenderPlanItemInstance(target, base, item, clipped, clipShape, cli
   let ry3 = 0;
   const rawRadiusY = item.radiusY;
   if (Array.isArray(rawRadiusY) && rawRadiusY.length >= 4) {
-    ry0 = Math.max(0, numOr(rawRadiusY[0], 0));
-    ry1 = Math.max(0, numOr(rawRadiusY[1], 0));
-    ry2 = Math.max(0, numOr(rawRadiusY[2], 0));
-    ry3 = Math.max(0, numOr(rawRadiusY[3], 0));
+    ry0 = nonneg(rawRadiusY[0]);
+    ry1 = nonneg(rawRadiusY[1]);
+    ry2 = nonneg(rawRadiusY[2]);
+    ry3 = nonneg(rawRadiusY[3]);
   } else if (hasRadius) {
     ry0 = rx0;
     ry1 = rx1;
@@ -446,7 +617,7 @@ function writeRenderPlanItemInstance(target, base, item, clipped, clipShape, cli
   let fc2 = 0;
   let fc3 = 1;
   const rawColor = item.color;
-  if (rawColor !== null && rawColor !== undefined && readColor4(rawColor, COLOR_SCRATCH, 0)) {
+  if (rawColor !== null && rawColor !== undefined && readColor4(rawColor, COLOR_SCRATCH)) {
     fc0 = COLOR_SCRATCH[0];
     fc1 = COLOR_SCRATCH[1];
     fc2 = COLOR_SCRATCH[2];
@@ -457,7 +628,7 @@ function writeRenderPlanItemInstance(target, base, item, clipped, clipShape, cli
   let bc2 = 0;
   let bc3 = 0;
   const rawBorderColor = item.borderColor;
-  if (rawBorderColor !== null && rawBorderColor !== undefined && readColor4(rawBorderColor, COLOR_SCRATCH, 0)) {
+  if (rawBorderColor !== null && rawBorderColor !== undefined && readColor4(rawBorderColor, COLOR_SCRATCH)) {
     bc0 = COLOR_SCRATCH[0];
     bc1 = COLOR_SCRATCH[1];
     bc2 = COLOR_SCRATCH[2];
@@ -485,7 +656,9 @@ function writeRenderPlanItemInstance(target, base, item, clipped, clipShape, cli
     c2 = numOr(rawClip[2], 0);
     c3 = numOr(rawClip[3], 0);
   }
-  const uvSource = item.glyphUvs || item.uvRect || DEFAULT_UV;
+  const rawGlyphUvs = item.glyphUvs;
+  const rawUvRect = item.uvRect;
+  const uvSource = rawGlyphUvs || rawUvRect || DEFAULT_UV;
   let u0 = 0;
   let u1 = 0;
   let u2 = 1;
@@ -496,17 +669,20 @@ function writeRenderPlanItemInstance(target, base, item, clipped, clipShape, cli
     u2 = numOr(uvSource[2], 1);
     u3 = numOr(uvSource[3], 1);
   }
-  const kind = numOr(item.kind, RENDER_KIND.BOX);
-  const texPage = exactInt(item.texOrAtlasPage !== undefined ? item.texOrAtlasPage : (typeof item.textureRef === 'number' ? item.textureRef : 0), 0);
-  const aux = exactInt(item.auxHandle !== undefined ? item.auxHandle : -1, -1);
+  const kind = numOr(item.kind, RENDER_KIND_BOX);
+  const rawTexPage = item.texOrAtlasPage;
+  const rawTextureRef = item.textureRef;
+  const texPage = exactInt(rawTexPage !== undefined ? rawTexPage : (typeof rawTextureRef === 'number' ? rawTextureRef : 0), 0);
+  const rawAux = item.auxHandle;
+  const aux = exactInt(rawAux !== undefined ? rawAux : -1, -1);
   let flags = exactInt(item.flags, 0);
   const shadowItem = item.role === 'shadow'
-    || (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
+    || (flags & (FLAG_OUTER_SHADOW | FLAG_INSET_SHADOW)) !== 0;
   let pe0 = e0;
   let pe1 = e1;
   let pe2 = e2;
   let pe3 = e3;
-  const isBox = kind === RENDER_KIND.BOX || kind === 0;
+  const isBox = kind === RENDER_KIND_BOX || kind === 0;
   if (isBox) {
     const rawAExtra = item.aExtra;
     if (Array.isArray(rawAExtra) && rawAExtra.length >= 4) {
@@ -516,20 +692,20 @@ function writeRenderPlanItemInstance(target, base, item, clipped, clipShape, cli
       pe3 = numOr(rawAExtra[3], 0);
     } else if (!shadowItem) {
       const pattern = enumFrom(item.borderStyle, BORDER_STYLE_BY_NAME, 0);
-      if (pattern === BORDER_STYLE.DASHED || pattern === BORDER_STYLE.DOTTED) {
+      if (pattern === BORDER_STYLE_DASHED || pattern === BORDER_STYLE_DOTTED) {
         pe1 = pattern;
       }
     }
   }
   if (!shadowItem && isBox) {
-    const packedPattern = Math.round(finiteOr(pe1, 0));
-    if (packedPattern === BORDER_STYLE.DASHED || packedPattern === BORDER_STYLE.DOTTED) {
+    const packedPattern = Math.round(pe1);
+    if (packedPattern === BORDER_STYLE_DASHED || packedPattern === BORDER_STYLE_DOTTED) {
       const rawBorderWidths = item.borderWidths;
       if (Array.isArray(rawBorderWidths) && rawBorderWidths.length >= 4) {
-        const w0 = Math.max(0, numOr(rawBorderWidths[0], 0));
-        const w1 = Math.max(0, numOr(rawBorderWidths[1], 0));
-        const w2 = Math.max(0, numOr(rawBorderWidths[2], 0));
-        const w3 = Math.max(0, numOr(rawBorderWidths[3], 0));
+        const w0 = nonneg(rawBorderWidths[0]);
+        const w1 = nonneg(rawBorderWidths[1]);
+        const w2 = nonneg(rawBorderWidths[2]);
+        const w3 = nonneg(rawBorderWidths[3]);
         if (w0 === w1 && w1 === w2 && w2 === w3) {
           u0 = 0;
           u1 = 0;
@@ -541,7 +717,7 @@ function writeRenderPlanItemInstance(target, base, item, clipped, clipShape, cli
           u2 = w2;
           u3 = w3;
         }
-      } else if (!Array.isArray(item.uvRect)) {
+      } else if (!Array.isArray(rawUvRect)) {
         u0 = 0;
         u1 = 0;
         u2 = 0;
@@ -549,10 +725,10 @@ function writeRenderPlanItemInstance(target, base, item, clipped, clipShape, cli
       }
     }
   }
-  if (kind === RENDER_KIND.GLYPH) {
+  if (kind === RENDER_KIND_GLYPH) {
     const strokeWidth = readTextStrokeWidth(item.textStroke);
     if (strokeWidth !== 0) {
-      flags |= INSTANCE_FLAGS.GLYPH_STROKE;
+      flags |= FLAG_GLYPH_STROKE;
       pe0 = strokeWidth;
       pe1 = 1.5;
       pe2 = 0;
@@ -565,18 +741,23 @@ function writeRenderPlanItemInstance(target, base, item, clipped, clipShape, cli
   }
   let originX = 0;
   let originY = 0;
-  if (item.transformOrigin !== undefined && item.transformOrigin !== null) {
-    resolveOriginPair(item.transformOrigin, r2, r3);
-    originX = ORIGIN_SCRATCH[0];
-    originY = ORIGIN_SCRATCH[1];
-  } else if (item.origin !== undefined && item.origin !== null) {
-    resolveOriginPair(item.origin, r2, r3);
-    originX = ORIGIN_SCRATCH[0];
-    originY = ORIGIN_SCRATCH[1];
+  const rawOrigin = item.transformOrigin;
+  if (rawOrigin !== undefined && rawOrigin !== null) {
+    resolveOriginPair(rawOrigin, r2, r3);
+    originX = PACK_ORIGIN_X;
+    originY = PACK_ORIGIN_Y;
+  } else {
+    const rawOriginToken = item.origin;
+    if (rawOriginToken !== undefined && rawOriginToken !== null) {
+      resolveOriginPair(rawOriginToken, r2, r3);
+      originX = PACK_ORIGIN_X;
+      originY = PACK_ORIGIN_Y;
+    }
   }
-  if (Array.isArray(item.originPx) && item.originPx.length >= 2) {
-    originX = numOr(item.originPx[0], 0);
-    originY = numOr(item.originPx[1], 0);
+  const rawOriginPx = item.originPx;
+  if (Array.isArray(rawOriginPx) && rawOriginPx.length >= 2) {
+    originX = numOr(rawOriginPx[0], 0);
+    originY = numOr(rawOriginPx[1], 0);
   } else if (item.originX !== undefined || item.originY !== undefined) {
     originX = numOr(item.originX, 0);
     originY = numOr(item.originY, 0);
@@ -588,14 +769,14 @@ function writeRenderPlanItemInstance(target, base, item, clipped, clipShape, cli
       const slot = ensureClipBuilder().addShape(clipShape);
       if (slot >= 0) {
         p2 = slot;
-        p3 = Math.round(finiteOr(p3, 0)) | INSTANCE_FLAGS.CLIP_PATH;
+        p3 = Math.round(p3) | FLAG_CLIP_PATH;
       } else {
-        p3 = Math.round(finiteOr(p3, 0)) & ~INSTANCE_FLAGS.CLIP_PATH;
+        p3 = Math.round(p3) & ~FLAG_CLIP_PATH;
         p2 = -1;
       }
     } else if (clipSlot !== null) {
       p2 = clipSlot;
-      p3 = Math.round(finiteOr(p3, 0)) | INSTANCE_FLAGS.CLIP_PATH;
+      p3 = Math.round(p3) | FLAG_CLIP_PATH;
     }
   }
   target[base] = r0 || 0;
@@ -619,7 +800,7 @@ function writeRenderPlanItemInstance(target, base, item, clipped, clipShape, cli
   target[base + 18] = fc2 || 0;
   target[base + 19] = fc3 || 0;
   target[base + 20] = kind || 0;
-  target[base + 21] = Math.max(0, texPage) || 0;
+  target[base + 21] = (texPage > 0 ? texPage : 0) || 0;
   target[base + 22] = p2 || 0;
   target[base + 23] = p3 || 0;
   target[base + 24] = pe0 || 0;
@@ -975,16 +1156,18 @@ export function packRenderPlan(plan, options = {}) {
     return clipBuilder;
   };
   if (clipInputs !== null && !useSuppliedTableOnly) ensureClipBuilder();
+  const stride = INSTANCE_STRIDE_FLOATS;
   const clipShapes = clipInputs !== null ? clipInputs.shapes : null;
   const clipSlots = clipInputs !== null ? clipInputs.slots : null;
   const directWrite = customWriter === null;
+  const hasClipInputs = clipInputs !== null;
   for (let i = 0; i < count; i++) {
     if (directWrite) {
       writeRenderPlanItemInstance(
         buffer,
-        i * INSTANCE_STRIDE_FLOATS,
+        i * stride,
         items[i],
-        clipInputs !== null,
+        hasClipInputs,
         clipShapes !== null ? clipShapes[i] : null,
         clipSlots !== null ? clipSlots[i] : null,
         ensureClipBuilder,
@@ -992,7 +1175,7 @@ export function packRenderPlan(plan, options = {}) {
       continue;
     }
     const fields = renderPlanItemToInstanceFields(items[i]);
-    if (clipInputs !== null) {
+    if (hasClipInputs) {
       const shape = clipShapes[i];
       const slot = clipSlots[i];
       const params = Array.isArray(fields.aParams) ? fields.aParams : null;
@@ -1019,7 +1202,7 @@ export function packRenderPlan(plan, options = {}) {
   const result = {
     buffer,
     instanceCount: count,
-    strideFloats: INSTANCE_STRIDE_FLOATS,
+    strideFloats: stride,
     byteLength: floatLength * 4,
     floatLength,
     gradTable: plan && plan.gradTable ? plan.gradTable : null,
