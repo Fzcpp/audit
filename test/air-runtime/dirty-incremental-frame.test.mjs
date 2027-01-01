@@ -753,7 +753,7 @@ test('M1493 single leaf textContent edit resolves the dirty batch once, lays out
     textNode.textContent = 'Item 5 changed to a much longer label text';
     const res = rig.frame(48);
     assert.equal(res.rendered, true, res.error || 'text frame rendered');
-    assert.equal(rig.coreCounts.styleResolve, 2, 'one kernel style resolve pass for the text frame');
+    assert.equal(rig.coreCounts.styleResolve, 1, 'byte-identical AST1 text frame hits style resolve memo');
     assert.equal(changedRowNodes(rig, rowsBefore).length, 0, 'text-only edit changes no element style row');
     assert.equal(rig.resolver.stats.recomputedCount, recomputedBefore, 'kernel recomputed row count stays zero for a text-only edit');
     assert.equal(rig.counters.layout.length, layoutsBefore + 1, 'text edit re-runs layout exactly once');
@@ -1068,7 +1068,7 @@ test('M1493 five rapid mutations in one frame coalesce into one dirty batch matc
 
     const sequentialResult = applyFive(sequential, true);
     assert.equal(sequentialResult.rendered, true, sequentialResult.error || 'sequential final frame rendered');
-    assert.equal(sequential.coreCounts.styleResolve, 6, 'sequential path resolves once per mutation frame');
+    assert.equal(sequential.coreCounts.styleResolve, 5, 'sequential path resolves once per non-text mutation frame and memoizes text frame');
     assert.equal(sequential.counters.layout.length, 6, 'sequential path lays out once per mutation frame');
 
     const batchedBoxes = layoutBoxesByPath(batched);
@@ -1177,7 +1177,7 @@ test('M1493 ensureLayoutCurrent converges pending text dirty synchronously and n
     assert.equal(sync.styleResolved, true);
     assert.equal(sync.resolveVia, 'resolveDirty');
     assert.equal(sync.layoutSkipped, false);
-    assert.equal(rig.coreCounts.styleResolve, styleResolveBefore + 1, 'sync convergence resolved styles once');
+    assert.equal(rig.coreCounts.styleResolve, styleResolveBefore, 'sync convergence reused style resolve memo');
     assert.equal(rig.counters.layout.length, layoutBefore + 1, 'sync convergence ran layout once');
     assert.equal(rig.resolver.stats.recomputedCount, recomputedBefore, 'text-only sync changes no element style row');
     assert.equal(rig.doc.hasPendingDirty(), false, 'doc dirty queue drained');
