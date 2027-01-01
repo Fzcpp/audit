@@ -256,3 +256,203 @@ test('m462 tracker cache: reads are isolated copies, input changes are visible i
   assert.equal(readTrackedViewport(noQuery), null, 'no query channel returns null for the fallback path');
   assert.equal(readTrackedCapEnabled(noQuery, 'BLEND'), false, 'no isEnabled channel reports false');
 });
+
+
+// Mirrors air-web-boot's M990 letterbox proxy (boot.mjs installGlViewportProxy):
+// un-bypassed default-framebuffer viewport()/scissor() calls map into the
+// letterbox rect (the boot proxy reads FRAMEBUFFER_BINDING via getParameter on
+// each mapped call) and keep the same markers on the wrappers and context.
+function installLetterboxProxy(gl, mapping) {
+  const originalViewport = gl.viewport;
+  const originalScissor = gl.scissor;
+  const state = { original: originalViewport, originalScissor, bypass: false };
+  const shouldMap = () => {
+    if (state.bypass) return false;
+    let boundFbo;
+    try {
+      boundFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+    } catch {
+      boundFbo = null;
+    }
+    return boundFbo === null || boundFbo === undefined;
+  };
+  const wrappedViewport = function airViewportProxy(x, y, w, h) {
+    if (!shouldMap()) return originalViewport.call(this, x, y, w, h);
+    const [nx, ny, nw, nh] = mapping(Number(x), Number(y), Number(w), Number(h));
+    return originalViewport.call(this, nx, ny, nw, nh);
+  };
+  const wrappedScissor = function airScissorProxy(x, y, w, h) {
+    if (!shouldMap()) return originalScissor.call(this, x, y, w, h);
+    const [nx, ny, nw, nh] = mapping(Number(x), Number(y), Number(w), Number(h));
+    return originalScissor.call(this, nx, ny, nw, nh);
+  };
+  Object.defineProperty(wrappedViewport, '__airViewportProxyState', { value: state, configurable: true, enumerable: false });
+  Object.defineProperty(wrappedScissor, '__airScissorProxyState', { value: state, configurable: true, enumerable: false });
+  gl.viewport = wrappedViewport;
+  gl.scissor = wrappedScissor;
+  Object.defineProperty(gl, '__airViewportProxyState', { value: state, configurable: true, enumerable: false });
+  Object.defineProperty(gl, '__airScissorProxyState', { value: state, configurable: true, enumerable: false });
+  return state;
+}
+
+test('m462 letterbox proxy: steady backdrop and pipeline frames add zero getParameter over the pre-M462 baseline', () => {
+  // Pre-M462 baseline with the boot letterbox proxy installed: the tracker
+  // reads VIEWPORT + SCISSOR_BOX per snapshot (2 getParameter each), so a
+  // steady backdrop frame issued 8 getParameter and a steady pipeline frame
+  // issued 12 — plus 8/12 unconditional no-op cap writes. The diff-aware
+  // restore must not add any query and must drop the cap writes to zero.
+  {
+    const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+    const gl = env.gl;
+    gl.viewport(0, 0, 400, 300);
+    installLetterboxProxy(gl, (x, y, w, h) => [x, y + 60, w, h]);
+    const counts = instrument(gl);
+    const pool = createFboPool({ gl, maxWidth: 1024, maxHeight: 1024 });
+    const pass = createBackdropBlurPass({ gl, fboPool: pool, blur: makeSpyExecutor() });
+    const frame = () => pass.apply({
+      items: [makeBackdropItem()],
+      viewport: { width: 400, height: 300, dpr: 1 },
+    });
+    const warm = frame();
+    assert.equal(warm.ok, true, JSON.stringify(warm.error || warm.code || ''));
+    assert.equal(warm.appliedCount, 1);
+
+    counts.reset();
+    const res = frame();
+    assert.equal(res.ok, true, JSON.stringify(res.error || res.code || ''));
+    assert.equal(res.appliedCount, 1);
+    assert.ok(counts.getParameter <= 8, `proxy steady backdrop must not exceed the 8-query baseline, got ${counts.getParameter}`);
+    assert.equal(counts.isEnabled, 0, 'proxy mode never polls isEnabled');
+    assert.equal(counts.capWrites, 0, 'proxy steady frame skips no-op cap restores');
+    assert.equal(pool.getStats().inUse, 0);
+    assert.deepEqual(env.errors, []);
+  }
+  {
+    const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+    const gl = env.gl;
+    gl.viewport(0, 0, 400, 300);
+    installLetterboxProxy(gl, (x, y, w, h) => [x, y + 60, w, h]);
+    const counts = instrument(gl);
+    const pool = createFboPool({ gl, maxWidth: 1024, maxHeight: 1024 });
+    const pipeline = createCompositePipeline({ gl, fboPool: pool, blur: makeSpyExecutor() });
+    const ctx = () => ({
+      viewport: { width: 400, height: 300, dpr: 1 },
+      plan: { items: [makeBackdropItem()], viewport: { width: 400, height: 300, dpr: 1 } },
+    });
+    const warm = pipeline.composite(ctx());
+    assert.equal(warm.ok, true, JSON.stringify(warm.error || warm.code || ''));
+    assert.equal(warm.appliedCount, 1);
+
+    counts.reset();
+    const res = pipeline.composite(ctx());
+    assert.equal(res.ok, true, JSON.stringify(res.error || res.code || ''));
+    assert.equal(res.appliedCount, 1);
+    assert.ok(counts.getParameter <= 12, `proxy steady pipeline must not exceed the 12-query baseline, got ${counts.getParameter}`);
+    assert.equal(counts.isEnabled, 0, 'proxy mode never polls isEnabled');
+    assert.equal(counts.capWrites, 0, 'proxy steady pipeline frame skips no-op cap restores');
+    assert.equal(pool.getStats().inUse, 0);
+    assert.deepEqual(env.errors, []);
+  }
+});
+
+test('m462 untracked fallback: steady backdrop frame keeps the pre-M462 query counts and restores caps unconditionally', () => {
+  // Non-writable viewport makes the tracker fall back to per-snapshot reads:
+  // pre-M462 steady backdrop frame issued 44 getParameter + 10 isEnabled and
+  // restored all 4 caps unconditionally (8 cap writes across the two restores).
+  // The diff-aware restore must add zero queries here and must keep restoring
+  // every saved cap (no trusted live cap cache exists in this mode).
+  const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+  const gl = env.gl;
+  gl.viewport(0, 0, 400, 300);
+  const counts = instrument(gl);
+  Object.defineProperty(gl, 'viewport', { value: gl.viewport, writable: false, configurable: false });
+  const pool = createFboPool({ gl, maxWidth: 1024, maxHeight: 1024 });
+  const pass = createBackdropBlurPass({ gl, fboPool: pool, blur: makeSpyExecutor() });
+  const frame = () => pass.apply({
+    items: [makeBackdropItem()],
+    viewport: { width: 400, height: 300, dpr: 1 },
+  });
+  const warm = frame();
+  assert.equal(warm.ok, true, JSON.stringify(warm.error || warm.code || ''));
+  assert.equal(warm.appliedCount, 1);
+
+  counts.reset();
+  const res = frame();
+  assert.equal(res.ok, true, JSON.stringify(res.error || res.code || ''));
+  assert.equal(res.appliedCount, 1);
+  assert.ok(counts.getParameter <= 44, `fallback steady frame must not exceed the 44-query baseline, got ${counts.getParameter}`);
+  assert.ok(counts.isEnabled <= 10, `fallback steady frame must not exceed the 10-isEnabled baseline, got ${counts.isEnabled}`);
+  assert.equal(counts.capWrites, 8, 'fallback restore re-applies all four saved caps on both restores');
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m462 tracked caps: executor cap changes are restored and a post-seed enable/disable replacement falls back to unconditional restore', () => {
+  // Executor disables all four caps during the item; restore must re-enable
+  // them even though the tracker's cache saw them enabled at entry.
+  {
+    const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+    const gl = env.gl;
+    gl.viewport(0, 0, 400, 300);
+    gl.enable(gl.BLEND);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.enable(gl.STENCIL_TEST);
+    gl.enable(gl.DEPTH_TEST);
+    const counts = instrument(gl);
+    const pool = createFboPool({ gl, maxWidth: 1024, maxHeight: 1024 });
+    const blur = (opts) => {
+      gl.disable(gl.BLEND);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.disable(gl.STENCIL_TEST);
+      gl.disable(gl.DEPTH_TEST);
+      return { passCount: 1, drawCalls: 1, blurPx: opts.blurPx, region: opts.region.slice() };
+    };
+    const pass = createBackdropBlurPass({ gl, fboPool: pool, blur });
+    const frame = () => pass.apply({ items: [makeBackdropItem()], viewport: { width: 400, height: 300, dpr: 1 } });
+    assert.equal(frame().ok, true);
+    counts.reset();
+    assert.equal(frame().ok, true);
+    assert.equal(counts.capWrites, 8, 'all four caps re-enabled on both restores');
+    assert.equal(counts.getParameter, 0);
+    assert.equal(counts.isEnabled, 0);
+    for (const cap of [gl.BLEND, gl.SCISSOR_TEST, gl.STENCIL_TEST, gl.DEPTH_TEST]) {
+      assert.equal(env.state.enabled.has(cap), true, 'changed cap restored to entry value');
+    }
+    assert.equal(pool.getStats().inUse, 0);
+    assert.deepEqual(env.errors, []);
+  }
+  // Host replaces enable/disable after the tracker seeded: the cap cache is
+  // stale, so the restore must not trust it and must re-apply every saved cap.
+  {
+    const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+    const gl = env.gl;
+    gl.viewport(0, 0, 400, 300);
+    gl.enable(gl.BLEND);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.enable(gl.STENCIL_TEST);
+    gl.enable(gl.DEPTH_TEST);
+    const counts = instrument(gl);
+    const preEnable = gl.enable;
+    const preDisable = gl.disable;
+    const pool = createFboPool({ gl, maxWidth: 1024, maxHeight: 1024 });
+    const blur = (opts) => {
+      gl.disable(gl.BLEND);
+      gl.disable(gl.DEPTH_TEST);
+      return { passCount: 1, drawCalls: 1, blurPx: opts.blurPx, region: opts.region.slice() };
+    };
+    const pass = createBackdropBlurPass({ gl, fboPool: pool, blur });
+    const frame = () => pass.apply({ items: [makeBackdropItem()], viewport: { width: 400, height: 300, dpr: 1 } });
+    assert.equal(frame().ok, true);
+    gl.enable = preEnable;
+    gl.disable = preDisable;
+    counts.reset();
+    assert.equal(frame().ok, true);
+    assert.equal(counts.getParameter, 0, 'replacement fallback stays query-free');
+    assert.ok(counts.capWrites >= 8, 'untrusted cache: all four caps re-applied on both restores');
+    for (const cap of [gl.BLEND, gl.SCISSOR_TEST, gl.STENCIL_TEST, gl.DEPTH_TEST]) {
+      assert.equal(env.state.enabled.has(cap), true, 'cap restored despite post-seed wrapper replacement');
+    }
+    assert.equal(pool.getStats().inUse, 0);
+    assert.deepEqual(env.errors, []);
+  }
+});
