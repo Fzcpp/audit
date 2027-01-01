@@ -4230,77 +4230,115 @@ function finiteTextureRef(value) {
   return Number.isFinite(n) ? n : null;
 }
 
-function stageTextRuns({ runs, nodeId, runRows, glyphRows, runsInfo, runMeta, nodeMetaInfo }) {
+const EMPTY_RUN_META = Object.freeze({});
+const DEFAULT_GLYPH_UVS = Object.freeze([0, 0, 1, 1]);
+
+// Grow a module-internal staging buffer. Staging buffers are created per
+// `preparePlanInput` call (never module-level), so concurrent/reentrant builds
+// never share mutable state.
+function ensureU32Capacity(buffer, needed) {
+  if (needed <= buffer.length) return buffer;
+  let cap = buffer.length === 0 ? 256 : buffer.length;
+  while (cap < needed) cap *= 2;
+  const next = new Uint32Array(cap);
+  next.set(buffer);
+  return next;
+}
+
+function stageTextRuns({ runs, nodeId, runStage, glyphStage, runsInfo, runMeta, nodeMetaInfo }) {
   let firstRunRow = 0xffffffff;
-  const baseRunRow = runRows.length;
+  const baseRunRow = runStage.count;
+  let rw = runStage.words;
+  let rc = runStage.count;
+  let gw = glyphStage.words;
+  let gc = glyphStage.count;
   for (let i = 0; i < runs.length; i += 1) {
     const run = runs[i];
-    const meta = (runMeta && runMeta[i]) || {};
+    const meta = (runMeta && runMeta[i]) || EMPTY_RUN_META;
     const selectedFlags = Array.isArray(meta.selectedFlags) ? meta.selectedFlags : null;
-    const runRow = new Uint32Array(RUN_STRIDE_U32);
-    const glyphStart = glyphRows.length;
-    for (let gi = 0; gi < run.glyphs.length; gi += 1) {
-      const glyph = run.glyphs[gi];
-      const grow = new Uint32Array(GLYPH_STRIDE_U32);
+    const glyphStart = gc;
+    const glyphs = run.glyphs;
+    for (let gi = 0; gi < glyphs.length; gi += 1) {
+      const glyph = glyphs[gi];
+      const gb = gc * GLYPH_STRIDE_U32;
+      if (gb + GLYPH_STRIDE_U32 > gw.length) gw = ensureU32Capacity(gw, gb + GLYPH_STRIDE_U32);
       const r = glyph.rect;
-      grow[0] = f32Bits(r.x);
-      grow[1] = f32Bits(r.y);
-      grow[2] = f32Bits(r.w);
-      grow[3] = f32Bits(r.h);
-      const uvs = Array.isArray(glyph.uvs) && glyph.uvs.length >= 4 ? glyph.uvs : [0, 0, 1, 1];
-      grow[4] = f32Bits(uvs[0]);
-      grow[5] = f32Bits(uvs[1]);
-      grow[6] = f32Bits(uvs[2]);
-      grow[7] = f32Bits(uvs[3]);
+      gw[gb] = f32Bits(r.x);
+      gw[gb + 1] = f32Bits(r.y);
+      gw[gb + 2] = f32Bits(r.w);
+      gw[gb + 3] = f32Bits(r.h);
+      const uvs = Array.isArray(glyph.uvs) && glyph.uvs.length >= 4 ? glyph.uvs : DEFAULT_GLYPH_UVS;
+      gw[gb + 4] = f32Bits(uvs[0]);
+      gw[gb + 5] = f32Bits(uvs[1]);
+      gw[gb + 6] = f32Bits(uvs[2]);
+      gw[gb + 7] = f32Bits(uvs[3]);
       const glyphColor = glyph.color;
       const hasGlyphColor = Array.isArray(glyphColor) && glyphColor.length >= 4;
       if (hasGlyphColor) {
-        grow[8] = f32Bits(glyphColor[0]);
-        grow[9] = f32Bits(glyphColor[1]);
-        grow[10] = f32Bits(glyphColor[2]);
-        grow[11] = f32Bits(glyphColor[3]);
+        gw[gb + 8] = f32Bits(glyphColor[0]);
+        gw[gb + 9] = f32Bits(glyphColor[1]);
+        gw[gb + 10] = f32Bits(glyphColor[2]);
+        gw[gb + 11] = f32Bits(glyphColor[3]);
+      } else {
+        gw[gb + 8] = 0;
+        gw[gb + 9] = 0;
+        gw[gb + 10] = 0;
+        gw[gb + 11] = 0;
       }
       const glyphTex = finiteTextureRef(glyph.textureRef);
       const hasGlyphTex = glyphTex !== null;
       const selected = selectedFlags !== null && selectedFlags[gi] === true;
-      grow[12] = ((hasGlyphColor ? 1 : 0) | (hasGlyphTex ? 2 : 0) | (selected ? 4 : 0)) >>> 0;
-      grow[13] = f32Bits(hasGlyphTex ? glyphTex : 0);
+      gw[gb + 12] = ((hasGlyphColor ? 1 : 0) | (hasGlyphTex ? 2 : 0) | (selected ? 4 : 0)) >>> 0;
+      gw[gb + 13] = f32Bits(hasGlyphTex ? glyphTex : 0);
       const stroke = glyph.textStroke;
       if (stroke && Array.isArray(stroke.color) && stroke.color.length >= 4) {
-        grow[14] = f32Bits(finiteOr(stroke.width, 0));
-        grow[15] = f32Bits(stroke.color[0]);
-        grow[16] = f32Bits(stroke.color[1]);
-        grow[17] = f32Bits(stroke.color[2]);
-        grow[18] = f32Bits(stroke.color[3]);
+        gw[gb + 14] = f32Bits(finiteOr(stroke.width, 0));
+        gw[gb + 15] = f32Bits(stroke.color[0]);
+        gw[gb + 16] = f32Bits(stroke.color[1]);
+        gw[gb + 17] = f32Bits(stroke.color[2]);
+        gw[gb + 18] = f32Bits(stroke.color[3]);
+      } else {
+        gw[gb + 14] = 0;
+        gw[gb + 15] = 0;
+        gw[gb + 16] = 0;
+        gw[gb + 17] = 0;
+        gw[gb + 18] = 0;
       }
-      grow[19] = 0;
-      glyphRows.push(grow);
+      gw[gb + 19] = 0;
+      gc += 1;
     }
-    const glyphCount = glyphRows.length - glyphStart;
+    const glyphCount = gc - glyphStart;
+    const rb = rc * RUN_STRIDE_U32;
+    if (rb + RUN_STRIDE_U32 > rw.length) rw = ensureU32Capacity(rw, rb + RUN_STRIDE_U32);
     const rr = run.rect;
-    runRow[0] = f32Bits(rr.x);
-    runRow[1] = f32Bits(rr.y);
-    runRow[2] = f32Bits(rr.w);
-    runRow[3] = f32Bits(rr.h);
-    runRow[4] = glyphStart >>> 0;
-    runRow[5] = glyphCount >>> 0;
+    rw[rb] = f32Bits(rr.x);
+    rw[rb + 1] = f32Bits(rr.y);
+    rw[rb + 2] = f32Bits(rr.w);
+    rw[rb + 3] = f32Bits(rr.h);
+    rw[rb + 4] = glyphStart >>> 0;
+    rw[rb + 5] = glyphCount >>> 0;
     const runColor = run.color;
     const hasRunColor = Array.isArray(runColor) && runColor.length >= 4;
     const runTex = finiteTextureRef(run.textureRef);
     const hasRunTex = runTex !== null;
-    runRow[6] = ((hasRunColor ? 1 : 0) | (hasRunTex ? 2 : 0) | 4) >>> 0;
+    rw[rb + 6] = ((hasRunColor ? 1 : 0) | (hasRunTex ? 2 : 0) | 4) >>> 0;
     if (hasRunColor) {
-      runRow[7] = f32Bits(runColor[0]);
-      runRow[8] = f32Bits(runColor[1]);
-      runRow[9] = f32Bits(runColor[2]);
-      runRow[10] = f32Bits(runColor[3]);
+      rw[rb + 7] = f32Bits(runColor[0]);
+      rw[rb + 8] = f32Bits(runColor[1]);
+      rw[rb + 9] = f32Bits(runColor[2]);
+      rw[rb + 10] = f32Bits(runColor[3]);
+    } else {
+      rw[rb + 7] = 0;
+      rw[rb + 8] = 0;
+      rw[rb + 9] = 0;
+      rw[rb + 10] = 0;
     }
-    runRow[11] = f32Bits(hasRunTex ? runTex : 0);
-    runRow[12] = i < runs.length - 1 ? (baseRunRow + i + 1) >>> 0 : 0xffffffff;
-    runRow[13] = (meta.decorationRef ?? 0) >>> 0;
-    runRow[14] = (meta.ellipsisRef ?? 0) >>> 0;
-    runRow[15] = 0;
-    runRows.push(runRow);
+    rw[rb + 11] = f32Bits(hasRunTex ? runTex : 0);
+    rw[rb + 12] = i < runs.length - 1 ? (baseRunRow + i + 1) >>> 0 : 0xffffffff;
+    rw[rb + 13] = (meta.decorationRef ?? 0) >>> 0;
+    rw[rb + 14] = (meta.ellipsisRef ?? 0) >>> 0;
+    rw[rb + 15] = 0;
+    rc += 1;
     if (glyphCount > 0) {
       runsInfo.push({
         nodeId,
@@ -4315,6 +4353,10 @@ function stageTextRuns({ runs, nodeId, runRows, glyphRows, runsInfo, runMeta, no
     }
     if (i === 0) firstRunRow = baseRunRow;
   }
+  runStage.words = rw;
+  runStage.count = rc;
+  glyphStage.words = gw;
+  glyphStage.count = gc;
   return firstRunRow;
 }
 
@@ -5136,12 +5178,15 @@ function selectionRangeFromValueAdapter(value) {
       startRaw = value[0];
       endRaw = value[1];
     } else {
-      const pick = (...vals) => {
-        for (const v of vals) if (v !== undefined) return v;
-        return undefined;
-      };
-      startRaw = pick(value.startOffset, value.start, value.from, value.begin, value.offsetStart);
-      endRaw = pick(value.endOffset, value.end, value.to, value.offsetEnd);
+      startRaw = value.startOffset;
+      if (startRaw === undefined) startRaw = value.start;
+      if (startRaw === undefined) startRaw = value.from;
+      if (startRaw === undefined) startRaw = value.begin;
+      if (startRaw === undefined) startRaw = value.offsetStart;
+      endRaw = value.endOffset;
+      if (endRaw === undefined) endRaw = value.end;
+      if (endRaw === undefined) endRaw = value.to;
+      if (endRaw === undefined) endRaw = value.offsetEnd;
       if (startRaw === undefined || endRaw === undefined) return null;
     }
     let start = selectionRangeEndpointAdapter(startRaw);
@@ -5159,13 +5204,49 @@ function selectionRangeFromValueAdapter(value) {
   }
 }
 
+const SELECTION_FLAG_KEYS = Object.freeze(['selected', 'isSelected', 'inSelection', 'highlighted', 'selectionActive']);
+
+// Flag-only variant of `selectionInfoOfAdapter` for per-glyph scans: avoids the
+// `{ flag, range }` object allocation on every glyph.
+function selectionFlagOfAdapter(raw) {
+  let flag;
+  try {
+    if (!raw || typeof raw !== 'object') return flag;
+    for (let i = 0; i < SELECTION_FLAG_KEYS.length; i += 1) {
+      const value = raw[SELECTION_FLAG_KEYS[i]];
+      if (value === undefined || value === null) continue;
+      if (value === true) { flag = true; break; }
+      if (value === false) { flag = false; break; }
+      if (typeof value === 'string') {
+        const t = value.trim().toLowerCase();
+        if (t === 'true') { flag = true; break; }
+        if (t === 'false') { flag = false; break; }
+      }
+    }
+    if (flag === undefined) {
+      const sel = raw.selection;
+      if (sel === true) flag = true;
+      else if (sel === false) flag = false;
+      else if (typeof sel === 'string') {
+        const t = sel.trim().toLowerCase();
+        if (t === 'true') flag = true;
+        else if (t === 'false') flag = false;
+      }
+      if (flag === undefined && raw.state === 'selected') flag = true;
+    }
+    return flag;
+  } catch (_e) {
+    return flag;
+  }
+}
+
 function selectionInfoOfAdapter(raw) {
   let flag;
   let range = null;
   try {
     if (!raw || typeof raw !== 'object') return { flag, range };
-    for (const key of ['selected', 'isSelected', 'inSelection', 'highlighted', 'selectionActive']) {
-      const value = raw[key];
+    for (let i = 0; i < SELECTION_FLAG_KEYS.length; i += 1) {
+      const value = raw[SELECTION_FLAG_KEYS[i]];
       if (value === undefined || value === null) continue;
       if (value === true) { flag = true; break; }
       if (value === false) { flag = false; break; }
@@ -5196,12 +5277,14 @@ function selectionInfoOfAdapter(raw) {
 
 function selectionFlagsForRunAdapter(run, node) {
   const glyphs = run && Array.isArray(run.glyphs) ? run.glyphs : [];
+  const glyphCount = glyphs.length;
   let anyFlag = false;
-  const flags = glyphs.map((glyph) => {
-    const info = selectionInfoOfAdapter(glyph);
-    if (info.flag !== undefined) anyFlag = true;
-    return info.flag === true;
-  });
+  const flags = new Array(glyphCount);
+  for (let i = 0; i < glyphCount; i += 1) {
+    const flag = selectionFlagOfAdapter(glyphs[i]);
+    if (flag !== undefined) anyFlag = true;
+    flags[i] = flag === true;
+  }
   if (anyFlag) return flags;
   let range = null;
   let wholeRun = false;
@@ -5210,17 +5293,19 @@ function selectionFlagsForRunAdapter(run, node) {
     const runRanges = [];
     if (runInfo.range) runRanges.push(runInfo.range);
     if (run && Array.isArray(run.selectionRanges)) {
-      for (const entry of run.selectionRanges) {
-        const parsed = selectionRangeFromValueAdapter(entry);
+      for (let i = 0; i < run.selectionRanges.length; i += 1) {
+        const parsed = selectionRangeFromValueAdapter(run.selectionRanges[i]);
         if (parsed) runRanges.push(parsed);
       }
     }
     if (runRanges.length > 0) {
-      const out = glyphs.map(() => false);
-      for (const one of runRanges) {
-        for (let i = Math.max(0, one.start); i < Math.min(one.end, glyphs.length); i += 1) out[i] = true;
+      for (let i = 0; i < glyphCount; i += 1) flags[i] = false;
+      for (let r = 0; r < runRanges.length; r += 1) {
+        const one = runRanges[r];
+        const end = Math.min(one.end, glyphCount);
+        for (let i = Math.max(0, one.start); i < end; i += 1) flags[i] = true;
       }
-      return out;
+      return flags;
     }
     if (runInfo.flag === true) wholeRun = true;
     else {
@@ -5232,9 +5317,16 @@ function selectionFlagsForRunAdapter(run, node) {
     range = null;
     wholeRun = false;
   }
-  if (wholeRun) return glyphs.map(() => true);
-  if (!range) return glyphs.map(() => false);
-  return glyphs.map((_, i) => i >= range.start && i < range.end);
+  if (wholeRun) {
+    for (let i = 0; i < glyphCount; i += 1) flags[i] = true;
+    return flags;
+  }
+  if (!range) {
+    for (let i = 0; i < glyphCount; i += 1) flags[i] = false;
+    return flags;
+  }
+  for (let i = 0; i < glyphCount; i += 1) flags[i] = i >= range.start && i < range.end;
+  return flags;
 }
 
 function cloneGradientMirror(gradient) {
@@ -6079,8 +6171,8 @@ export function preparePlanInput(input, env = {}) {
 
   const nodes = [];
   const styleRows = [];
-  const runRows = [];
-  const glyphRows = [];
+  const runStage = { words: new Uint32Array(0), count: 0 };
+  const glyphStage = { words: new Uint32Array(0), count: 0 };
   const runsInfo = [];
   const nodeTextShadowMeta = new Map();
   const pseudoItemMeta = new Map();
@@ -6771,7 +6863,7 @@ export function preparePlanInput(input, env = {}) {
         info: { decoration: decorationInfo, ellipsis: ellipsisRef !== 0 },
       });
     }
-    const runRow = stageTextRuns({ runs, nodeId, runRows, glyphRows, runsInfo, runMeta, nodeMetaInfo });
+    const runRow = stageTextRuns({ runs, nodeId, runStage, glyphStage, runsInfo, runMeta, nodeMetaInfo });
     const paintsText = runs.some((run) => Array.isArray(run.glyphs) && run.glyphs.length > 0);
     const distinctOwn = rawStyle !== null
       ? rawStyle !== (parentRec ? parentRec.rawStyle : null)
@@ -7181,8 +7273,8 @@ export function preparePlanInput(input, env = {}) {
         runRow = stageTextRuns({
           runs,
           nodeId: originNodeId,
-          runRows,
-          glyphRows,
+          runStage,
+          glyphStage,
           runsInfo,
           runMeta,
           nodeMetaInfo: null,
@@ -7385,10 +7477,12 @@ export function preparePlanInput(input, env = {}) {
     }
   }
   const childrenWords = Uint32Array.from(childrenList);
-  const runWords = new Uint32Array(runRows.length * RUN_STRIDE_U32);
-  for (let i = 0; i < runRows.length; i += 1) runWords.set(runRows[i], i * RUN_STRIDE_U32);
-  const glyphWords = new Uint32Array(glyphRows.length * GLYPH_STRIDE_U32);
-  for (let i = 0; i < glyphRows.length; i += 1) glyphWords.set(glyphRows[i], i * GLYPH_STRIDE_U32);
+  const runWords = runStage.count === 0
+    ? new Uint32Array(0)
+    : runStage.words.slice(0, runStage.count * RUN_STRIDE_U32);
+  const glyphWords = glyphStage.count === 0
+    ? new Uint32Array(0)
+    : glyphStage.words.slice(0, glyphStage.count * GLYPH_STRIDE_U32);
 
   let ust1Words = null;
   let sampledSideTables = false;
@@ -7666,8 +7760,8 @@ export function preparePlanInput(input, env = {}) {
   stats.transitionMetaPresent = transitionMeta === null ? 0 : 1;
   stats.nodes = nodes.length;
   stats.styleRows = styleRows.length;
-  stats.runs = runRows.length;
-  stats.glyphs = glyphRows.length;
+  stats.runs = runStage.count;
+  stats.glyphs = glyphStage.count;
   stats.sideTableWords = ust1Words !== null ? ust1Words.length : EMPTY_UST1_WORDS.length;
   stats.pseudoNodes = stats.pseudoNodes || 0;
 
