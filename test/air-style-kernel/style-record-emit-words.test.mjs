@@ -9,7 +9,7 @@
  * row numbers, pool strings) — never a comparison of a function against
  * itself. The file exercises the Rust kernel and the public kernel adapters
  * only (`style-core-adapter.mjs`, `kernel-resolver.mjs`, the inline/value core
- * adapters and `style-kernel-bridge.mjs` decoder). It deliberately does NOT
+ * adapters and the canonical `style-side-tables-kernel-codec.mjs` decoder). It deliberately does NOT
  * import the retired legacy JS value/resolver modules or the JS style-record
  * emitter: every import is pinned to an explicit allowlist below.
  *
@@ -95,7 +95,9 @@ import {
   STYLE_CORE_FUNCTION_EXPORTS,
   STYLE_CORE_KNOWN_CAPABILITIES_V5,
   STYLE_CORE_NODE_ERROR,
+  STYLE_CORE_REQUIRED_EXPORTS,
   STYLE_CORE_STATUS,
+  STYLE_KERNEL_ABI_VERSION,
   StyleCoreAdapterError,
   createStyleCoreAdapter,
   getStyleCoreRowIndex,
@@ -108,11 +110,9 @@ import {
 } from '../../src/air-style/kernel-common.mjs';
 import {
   decodeSideTables,
-  STYLE_KERNEL_ABI_VERSION,
-  STYLE_KERNEL_REQUIRED_EXPORTS,
   STYLE_KERNEL_UST1_MAGIC,
   STYLE_KERNEL_UST1_VERSION,
-} from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+} from '../../src/air-contracts/style-side-tables-kernel-codec.mjs';
 import {
   getValueCoreAdapterProvider,
   resolveValueCoreAdapter,
@@ -312,7 +312,7 @@ test('KT05 committed dist core: 0 imports, 322 exports (321 fns), ABI 5 / caps 0
 
   const styleNames = names.filter((name) => name.startsWith('air_style_'));
   assert.equal(styleNames.length, 101, 'dist links 101 air_style_* exports');
-  for (const name of STYLE_KERNEL_REQUIRED_EXPORTS) {
+  for (const name of STYLE_CORE_REQUIRED_EXPORTS) {
     assert.ok(names.includes(name), `unified core must export ${name}`);
   }
   for (const name of STYLE_CORE_FUNCTION_EXPORTS) {
@@ -2078,7 +2078,7 @@ test('KT05 determinism and module hygiene: identical inputs produce byte-identic
     '../../src/air-style/style-core-adapter.mjs',
     '../../src/air-style/kernel-resolver.mjs',
     '../../src/air-style/kernel-common.mjs',
-    '../../src/air-kernel-bridge/style-kernel-bridge.mjs',
+    '../../src/air-contracts/style-side-tables-kernel-codec.mjs',
     '../../src/air-style/value-core-adapter.mjs',
     '../../src/air-vnode/inline-core-adapter.mjs',
     '../../src/air-style/selector.mjs',

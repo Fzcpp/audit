@@ -30,7 +30,7 @@ import { STYLE_KERNEL_RESOLVER_ERROR, StyleKernelResolverError } from '../../src
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { collectTreeEntries } from '../../src/air-style/kernel-tree-encode.mjs';
-import { STYLE_KERNEL_ERROR } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+import { STYLE_KERNEL_ERROR } from '../../src/air-contracts/style-side-tables-kernel-codec.mjs';
 import { doc, el, textNode } from './helpers.mjs';
 
 const CORE_WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));

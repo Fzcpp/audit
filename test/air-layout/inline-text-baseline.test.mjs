@@ -59,7 +59,7 @@ import {
   resolveValueCoreAdapter,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { encodeTree } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+import { encodeTreeV2 } from '../../src/air-style/kernel-tree-encode.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { SEGMENT_KIND, createCoreHandoffBinding } from '../../src/air-kernel-core/handoff-segments.mjs';
@@ -221,7 +221,7 @@ function publishStyleSegments(cssRules, astRoot, schemaRev = 1) {
       };
     }),
   });
-  const treeBytes = encodeTree(astRoot, { viewport: VIEWPORT, schemaRev });
+  const treeBytes = encodeTreeV2(astRoot, { viewport: VIEWPORT, schemaRev });
   const handle = api.air_style_session_new();
   const stage = (bytes) => {
     const ptr = api.air_style_input_ensure(bytes.length) >>> 0;
@@ -1264,7 +1264,7 @@ test('KT11 hygiene: LF-only test/module sources, no values/resolver oracle impor
     '../../src/air-vnode/inline-core-adapter.mjs',
     '../../src/air-vnode/style.mjs',
     '../../src/air-style/value-core-adapter.mjs',
-    '../../src/air-kernel-bridge/style-kernel-bridge.mjs',
+    '../../src/air-style/kernel-tree-encode.mjs',
     '../../src/air-style/selector.mjs',
     '../../tools/air-compiler/precompiled-rules.mjs',
     '../../src/air-kernel-core/handoff-segments.mjs',
