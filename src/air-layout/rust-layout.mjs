@@ -5603,6 +5603,25 @@ export function createRustLayout(options = {}) {
         }
         meta[row].words = textWords;
       }
+      if (isTextRows[row]) {
+        // Anonymous text runs are in-flow inline content of their parent box:
+        // the parent element's positioning / out-of-flow / clip / border
+        // metadata is never inherited by the run itself. A leaked
+        // `position: absolute` would flag the text row NODE_ABSOLUTE and make
+        // the kernel skip it as out-of-flow inline content, collapsing the
+        // parent's intrinsic width to its padding/border chrome.
+        meta[row].absolute = false;
+        meta[row].fixed = false;
+        meta[row].sticky = false;
+        meta[row].transformCb = false;
+        meta[row].hasOrder = false;
+        meta[row].clipsOverflow = false;
+        meta[row].overflowVisible = true;
+        meta[row].borderLeft = 0;
+        meta[row].borderTop = 0;
+        meta[row].borderRight = 0;
+        meta[row].borderBottom = 0;
+      }
       if ((meta[row].words[V2W.VERTICAL_ALIGN] >>> 0) === 0) {
         const vaWords = meta[row].words.slice(0, STYLE_WORDS);
         vaWords[V2W.VERTICAL_ALIGN] = enumCodeOf(STYLE_V2_ENUM.verticalAlign, 'top');
