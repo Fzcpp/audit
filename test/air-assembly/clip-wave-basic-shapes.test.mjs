@@ -870,7 +870,7 @@ test('M915 inline polygon, circle and ellipse resolve into the kernel clip table
   );
 });
 
-test('M915 pseudo-element polygon from a stylesheet resolves against the viewport reference box', async () => {
+test('M915 pseudo-element polygon from a stylesheet resolves against the pseudo border-box reference box', async () => {
   const plan = await renderFirstPlan({
     html: '<div class="card"></div>',
     cssTexts: [
@@ -881,12 +881,12 @@ test('M915 pseudo-element polygon from a stylesheet resolves against the viewpor
   const pseudo = plan.items.find((entry) => entry.pseudo === '::before');
   assert.ok(pseudo, 'pseudo item emitted');
   assert.equal(pseudo.auxHandle >= 0, true, 'pseudo item carries a kernel clip slot');
-  // The kernel resolves pseudo percentage clip geometry against the viewport
-  // reference box (300x200), keeping the pseudo item box (100x30) separate.
+  // CSS Shapes default reference box is the element border-box (100x30 pseudo box);
+  // M268 stages kind-2 pseudo refBox from rec.rect rather than viewport placeholder.
   assert.deepEqual(decodeClipRow(plan, pseudo), {
     type: 'polygon',
     fillRule: 'nonzero',
-    points: [{ x: 0, y: 0 }, { x: 300, y: 0 }, { x: 0, y: 200 }],
+    points: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 0, y: 30 }],
   });
   assert.deepEqual(pseudo.rect, [0, 0, 100, 30]);
 });
