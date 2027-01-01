@@ -203,7 +203,7 @@ test('M595 removed V4/V3 alias exports are absent from source and namespace whil
   }
 });
 
-test('M595 matchesMedia is imported from media-query.mjs and drives media rules consistently', { todo: 'kernel text-extras font-style row stores the keyword only (oblique 17deg -> oblique), and getTextStyle reports the computed initial fontWeight 400 where the base JS resolver omitted undeclared weight; filed as finding' }, () => {
+test('M595 matchesMedia is imported from media-query.mjs and drives media rules consistently', { todo: 'kernel style carrier gap (Rust): the StyleRecord v2 textExtras row stores font-style as a keyword code only (oblique 17deg -> oblique, angle lost) and needs an oblique-angle/raw font-style field; the fontWeight expectation (undefined when undeclared) reflects the retired JS resolver while the sibling M595 kernel test pins the computed 400, so it needs a declared-weight marker to distinguish undeclared weight from an explicit 400' }, () => {
   assert.match(
     layoutOptionsSource,
     /import\s*\{\s*matchesMedia\s*\}\s*from\s*'\.\.\/air-style\/media-query\.mjs';/,
