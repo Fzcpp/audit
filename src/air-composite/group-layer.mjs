@@ -2303,24 +2303,44 @@ function interiorBlendFactors(gl, premultiplied) {
   return cache.straight;
 }
 
+const COMPOSITE_BLEND_CACHE = new WeakMap();
+
 function compositeBlendFactors(gl, mode) {
+  // Static constant-table lift: the factor tuples depend only on (gl, mode),
+  // so cache them per context instead of allocating a fresh 4-element array
+  // on every composite draw of every frame.
+  let cache = COMPOSITE_BLEND_CACHE.get(gl);
+  if (!cache) {
+    cache = Object.create(null);
+    COMPOSITE_BLEND_CACHE.set(gl, cache);
+  }
+  const key = typeof mode === 'string' ? mode : 'default';
+  const hit = cache[key];
+  if (hit) return hit;
+  let factors;
   switch (mode) {
     case 'straight-alpha':
-      return [enumOf(gl, 'SRC_ALPHA'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA')];
+      factors = [enumOf(gl, 'SRC_ALPHA'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA')];
+      break;
     case 'plus-lighter':
-      return [enumOf(gl, 'ONE'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE')];
+      factors = [enumOf(gl, 'ONE'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE')];
+      break;
     case 'none':
-      return [enumOf(gl, 'ONE'), enumOf(gl, 'ZERO'), enumOf(gl, 'ONE'), enumOf(gl, 'ZERO')];
+      factors = [enumOf(gl, 'ONE'), enumOf(gl, 'ZERO'), enumOf(gl, 'ONE'), enumOf(gl, 'ZERO')];
+      break;
     default: {
       const id = LINEAR_BLEND_ID_BY_MODE[mode];
       if (id !== undefined && id > 0) {
         // Shader blend path: the fragment outputs the fully composited premultiplied
         // result, so fixed-function blending must replace (ONE, ZERO), not over-blend.
-        return [enumOf(gl, 'ONE'), enumOf(gl, 'ZERO'), enumOf(gl, 'ONE'), enumOf(gl, 'ZERO')];
+        factors = [enumOf(gl, 'ONE'), enumOf(gl, 'ZERO'), enumOf(gl, 'ONE'), enumOf(gl, 'ZERO')];
+      } else {
+        factors = [enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA')];
       }
-      return [enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA')];
     }
   }
+  cache[key] = factors;
+  return factors;
 }
 
 // Upload blend state, preferring the Separate entry points and falling back to the
@@ -2497,6 +2517,9 @@ export function createLayerCompositor(options = {}) {
   let skippedDraws = 0;
   let skippedGroupCount = 0;
   let acquireCount = 0;
+  // Reused across every composite draw (WebGL copies uniform data synchronously),
+  // so per-frame group compositing does not allocate a fresh Float32Array(9) per group.
+  const matrix3Scratch = new Float32Array(9);
   let releaseCount = 0;
   let disposed = false;
   const blendModesUsed = new Set();
@@ -3022,7 +3045,8 @@ export function createLayerCompositor(options = {}) {
           // = localMatrix_linear * contentOffsetPx, see upload below). For
           // programs without that uniform (custom/mocked) the legacy
           // quadMatrix-only behaviour applies (P2-1 r4).
-          gl.uniformMatrix3fv(matLoc, false, new Float32Array(quadMatrix));
+          for (let i = 0; i < 9; i += 1) matrix3Scratch[i] = quadMatrix[i];
+          gl.uniformMatrix3fv(matLoc, false, matrix3Scratch);
         }
         const shiftLoc = uniformLocation(program, 'u_backdropPageShift');
         if (shiftLoc !== null && shiftLoc !== undefined && typeof gl.uniform2f === 'function') {
@@ -3044,7 +3068,7 @@ export function createLayerCompositor(options = {}) {
         }
         const radiusLoc = uniformLocation(program, 'u_radius');
         if (radiusLoc !== null && radiusLoc !== undefined && typeof gl.uniform4f === 'function') {
-          const radii = entry.radii || [0, 0, 0, 0];
+          const radii = entry.radii || ZERO_RADII;
           gl.uniform4f(radiusLoc, radii[0] || 0, radii[1] || 0, radii[2] || 0, radii[3] || 0);
         }
         // Both snapshot paths (copyTexSubImage2D and blitFramebuffer) write the
@@ -3136,7 +3160,8 @@ export function createLayerCompositor(options = {}) {
     }
     const matLoc = uniformLocation(program, 'u_matrix');
     if (matLoc !== null && matLoc !== undefined && typeof gl.uniformMatrix3fv === 'function') {
-      gl.uniformMatrix3fv(matLoc, false, new Float32Array(quadMatrix));
+      for (let i = 0; i < 9; i += 1) matrix3Scratch[i] = quadMatrix[i];
+      gl.uniformMatrix3fv(matLoc, false, matrix3Scratch);
     }
     const sizeLoc = uniformLocation(program, 'u_layerSize');
     if (sizeLoc !== null && sizeLoc !== undefined && typeof gl.uniform2f === 'function') {
@@ -3148,7 +3173,7 @@ export function createLayerCompositor(options = {}) {
     }
     const radiusLoc = uniformLocation(program, 'u_radius');
     if (radiusLoc !== null && radiusLoc !== undefined && typeof gl.uniform4f === 'function') {
-      const radii = entry.radii || [0, 0, 0, 0];
+      const radii = entry.radii || ZERO_RADII;
       gl.uniform4f(radiusLoc, radii[0] || 0, radii[1] || 0, radii[2] || 0, radii[3] || 0);
     }
     const sizePxLoc = uniformLocation(program, 'u_layerSizePx');
