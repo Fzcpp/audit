@@ -1,3 +1,6 @@
+// check-core gates ABI 5 only. Every ABI 1-4 reference in this file is a
+// rejection-only fail-closed pin: --abi 1-4 exit 2, and abiVersion 3/4 headers
+// exit 1 as abi-probe:abi-mismatch. No positive legacy-profile test remains.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
