@@ -747,3 +747,53 @@ test('m897 carrier: inset source resolution covers explicit viewport, options, h
   assert.deepEqual(getSafeAreaInsets({ env: { safeAreaInsets: { bottom: 34 } } }),
     { top: 0, right: 0, bottom: 34, left: 0 }, 'nested viewport.env insets are readable');
 });
+
+test('m897 carrier: canonical source shapes — bare edges, marked wx rect, nested env bag', () => {
+  // P2-1a: bare flat edge distances (e.g. an options bag) are a source.
+  assert.equal(hasSafeAreaInsetSource({ top: 47, bottom: 34 }), true);
+  assert.deepEqual(readSafeAreaInsetsFromSource({ top: 47, bottom: 34 }, 390, 844),
+    { top: 47, right: 0, bottom: 34, left: 0 });
+  assert.deepEqual(readSafeAreaInsetsFromSource({ top: 47, right: 0, bottom: 34, left: 0 }, 390, 844),
+    { top: 47, right: 0, bottom: 34, left: 0 });
+
+  // P2-1b: a wx rect marked `__isWxSafeAreaRect: true` is recognized and
+  // derived against its own window size.
+  const markedRect = {
+    left: 0,
+    top: 47,
+    right: 390,
+    bottom: 810,
+    __isWxSafeAreaRect: true,
+    windowWidth: 390,
+    windowHeight: 844,
+  };
+  assert.equal(hasSafeAreaInsetSource(markedRect), true);
+  assert.deepEqual(readSafeAreaInsetsFromSource(markedRect, 390, 844),
+    { top: 47, right: 0, bottom: 34, left: 0 });
+  // Marked rect without window geometry still fails closed (null, not guessed).
+  assert.equal(readSafeAreaInsetsFromSource({
+    left: 0, top: 47, right: 390, bottom: 810, __isWxSafeAreaRect: true,
+  }), null);
+
+  // P2-2: nested env bag carrying insets resolves through the reader and does
+  // not short-circuit to all zeros ahead of a later source.
+  assert.deepEqual(readSafeAreaInsetsFromSource({ env: { safeAreaInsets: { bottom: 34 } } }, 390, 844),
+    { top: 0, right: 0, bottom: 34, left: 0 });
+  assert.deepEqual(resolveSafeAreaInsets([
+    { env: { safeAreaInsets: { bottom: 34 } } },
+    { safeAreaInsets: { bottom: 12 } },
+  ], 390, 844), { top: 0, right: 0, bottom: 34, left: 0 }, 'env-bag source wins with real insets, never zeros');
+  assert.deepEqual(resolveSafeAreaInsets([
+    { env: { safeAreaInsets: {} } },
+    { safeAreaInsets: { bottom: 12 } },
+  ], 390, 844), { top: 0, right: 0, bottom: 12, left: 0 }, 'empty env bag falls through to the next source');
+  assert.equal(hasSafeAreaInsetSource({ env: { safeAreaInsets: {} } }), false);
+  assert.equal(readSafeAreaInsetsFromSource({ env: { safeAreaInsets: {} } }, 390, 844), null);
+  assert.equal(readSafeAreaInsetsFromSource({ safeAreaInsets: {} }, 390, 844), null);
+
+  // Ordered resolution: a flat-edge source ahead of a wrapped one wins.
+  assert.deepEqual(resolveSafeAreaInsets([
+    { top: 47, bottom: 34 },
+    { safeAreaInsets: { top: 1, bottom: 2 } },
+  ], 390, 844), { top: 47, right: 0, bottom: 34, left: 0 });
+});

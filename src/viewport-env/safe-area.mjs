@@ -3,7 +3,7 @@
 // and the kernel-boot carrier. Both `env-state.mjs` (resolver + state) and
 // `dependency-tracker.mjs` (dependency scanner) import from here so the
 // resolver and the scanner can never drift apart. The carrier helpers
-// (`resolveSafeAreaInsetsFromSources`, `applySafeAreaInsetsToViewport`,
+// (`resolveSafeAreaInsets`, `applySafeAreaInsetsToViewport`,
 // `createSafeAreaResolverCarrier`) let a boot wire the live insets into the
 // frozen kernel resolver view without mutating it.
 
@@ -455,30 +455,53 @@ function safeAreaWindowHint(source, width, height) {
 }
 
 /**
- * True when `source` declares any safe-area inset field (flat camel/kebab
- * edges, `safeAreaInsets`, `safeArea`, `safe-area`, `insets`, or a nested
- * `env` bag carrying one). Bare viewports `{ width, height, dpr }` are false.
+ * True when `source` declares any safe-area inset field: bare flat distances
+ * `{ top, right, bottom, left }`, flat camel/kebab edges, `safeAreaInsets`,
+ * `safeArea` (distances or a wx rect), `safe-area`, `insets`, a marked
+ * `__isWxSafeAreaRect: true` rect, or a nested `env` bag carrying one. Bare
+ * viewports `{ width, height, dpr }` and empty bags are false.
  */
 export function hasSafeAreaInsetSource(source) {
-  return hasSafeAreaInsetSourceAt(source, 0);
+  return selectSafeAreaCandidate(source, 0) !== null;
 }
 
-function hasSafeAreaInsetSourceAt(source, depth) {
-  if (!source || typeof source !== 'object' || depth > 3) return false;
-  for (const key of ['safeAreaInsets', 'safeArea', 'safe-area', 'insets']) {
-    if (hasOwn(source, key)) {
-      const value = readProp(source, key);
-      if (value !== undefined && value !== null) return true;
-    }
-  }
+function hasSafeAreaEdgeField(obj) {
+  if (!obj || typeof obj !== 'object') return false;
   for (const edge of SAFE_AREA_EDGES) {
-    if (hasOwn(source, edge) || hasOwn(source, camelKeyForEdge(edge)) || hasOwn(source, kebabKeyForEdge(edge))) {
-      if (readEdgeRawSource(source, edge) !== undefined) return true;
-    }
+    if (hasOwn(obj, edge) && readProp(obj, edge) !== undefined) return true;
+    const camel = camelKeyForEdge(edge);
+    if (hasOwn(obj, camel) && readProp(obj, camel) !== undefined) return true;
+    const kebab = kebabKeyForEdge(edge);
+    if (hasOwn(obj, kebab) && readProp(obj, kebab) !== undefined) return true;
   }
-  const nestedEnv = readProp(source, 'env');
-  if (nestedEnv && typeof nestedEnv === 'object' && hasSafeAreaInsetSourceAt(nestedEnv, depth + 1)) return true;
   return false;
+}
+
+function selectSafeAreaCandidate(source, depth) {
+  if (!source || typeof source !== 'object' || depth > 3) return null;
+  const direct = readProp(source, 'safeAreaInsets');
+  if (direct && typeof direct === 'object' && !Array.isArray(direct) && hasSafeAreaEdgeField(direct)) {
+    return direct;
+  }
+  const insets = readProp(source, 'insets');
+  if (insets && typeof insets === 'object' && !Array.isArray(insets) && hasSafeAreaEdgeField(insets)) {
+    return source;
+  }
+  const safeArea = readProp(source, 'safeArea');
+  if (safeArea && typeof safeArea === 'object' && !Array.isArray(safeArea) && hasSafeAreaEdgeField(safeArea)) {
+    return source;
+  }
+  const kebabSafeArea = readProp(source, 'safe-area');
+  if (kebabSafeArea && typeof kebabSafeArea === 'object' && !Array.isArray(kebabSafeArea)
+    && hasSafeAreaEdgeField(kebabSafeArea)) {
+    return kebabSafeArea;
+  }
+  if (hasSafeAreaEdgeField(source)) return source;
+  const nestedEnv = readProp(source, 'env');
+  if (nestedEnv && typeof nestedEnv === 'object' && !Array.isArray(nestedEnv)) {
+    return selectSafeAreaCandidate(nestedEnv, depth + 1);
+  }
+  return null;
 }
 
 /**
@@ -486,30 +509,22 @@ function hasSafeAreaInsetSourceAt(source, depth) {
  * host viewport / media state, env, or a wx `getSystemInfoSync()` result).
  *
  * Accepted shapes:
- *   - inset distances: `{ top, right, bottom, left }` (or camel/kebab keys),
- *     bare or wrapped under `safeAreaInsets` / `insets` / `env`;
+ *   - inset distances: bare `{ top, right, bottom, left }` (or camel/kebab
+ *     keys), or wrapped under `safeAreaInsets` / `insets` / `safeArea` / `env`;
  *   - wx safe-area rect: `{ left, top, right, bottom }` nested under
  *     `safeArea` (or marked `__isWxSafeAreaRect: true`), derived against the
  *     window size from the source's own `windowWidth/windowHeight`, its
  *     `safeArea` rect window fields, or the caller's `width`/`height` hint.
  *
  * Returns a frozen `{ top, right, bottom, left }` or `null` when the source
- * carries no safe-area fields or cannot be normalized (fail closed: a wx rect
- * without a usable window size is rejected, never guessed).
+ * carries no usable safe-area fields or cannot be normalized (fail closed: a
+ * wx rect without a usable window size is rejected, never guessed, and an
+ * empty bag returns null so later sources are still tried).
  */
 export function readSafeAreaInsetsFromSource(source, width, height) {
   if (!source || typeof source !== 'object') return null;
-  if (!hasSafeAreaInsetSource(source)) return null;
-  const direct = readProp(source, 'safeAreaInsets');
-  const hasRectKey = readProp(source, 'safeArea') !== undefined || readProp(source, 'safe-area') !== undefined
-    || readProp(source, 'insets') !== undefined;
-  let candidate = source;
-  if (direct && typeof direct === 'object' && !Array.isArray(direct) && !hasRectKey) {
-    candidate = direct;
-  } else if (!hasRectKey) {
-    const nestedEnv = readProp(source, 'env');
-    if (nestedEnv && typeof nestedEnv === 'object' && hasSafeAreaInsetSource(nestedEnv)) candidate = nestedEnv;
-  }
+  const candidate = selectSafeAreaCandidate(source, 0);
+  if (!candidate) return null;
   let hint = safeAreaWindowHint(candidate, width, height);
   if (!hint) hint = safeAreaWindowHint(source, width, height);
   try {
