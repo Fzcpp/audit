@@ -830,6 +830,15 @@ test('P2-5 style kebab bracket access and scrollTop/scrollLeft storage', () => {
   assert.equal(el.scrollTop, 15);
   el.scrollTop = 'not-a-number';
   assert.equal(el.scrollTop, 0);
+  d.flushDirtyBatch({ notify: false });
+  assert.equal(d.hasPendingDirty(), false);
+  el.scrollTop = 20;
+  assert.equal(d.hasPendingDirty(), true, 'changing scrollTop marks layout dirty');
+  el.scrollTop = 20;
+  el.scrollTop = -0;
+  assert.equal(d.dirtyPendingCount, 1, 'same-value scroll writes coalesce to a single dirty entry');
+  const batch = d.flushDirtyBatch({ notify: false });
+  assert.ok(batch.some((r) => r.node === el && (r.mask & 64) !== 0), 'scroll change carries DIRTY.SUBTREE');
 });
 
 // ---------------- P2-6: perf ----------------
