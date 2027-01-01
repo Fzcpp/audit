@@ -3050,15 +3050,16 @@ function decodePool(words, poolStart, poolWordCount, stringCount, canonical) {
 }
 
 // ---------------------------------------------------------------------------
-// Decode memo (content-verified, bounded FIFO)
+// Decode memo (content-verified, bounded LRU)
 // ---------------------------------------------------------------------------
 // Repeated decodes of the same UST1 stream (e.g. a clash side-table block
 // re-decoded every frame) dominate CPU. Cache a frozen decoded template keyed
-// by byteOffset/byteLength plus a fast FNV-1a hash over aligned u32 words; on
-// every hit the hash and the source bytes are re-verified against the live
-// input, so in-place buffer mutation can never serve a stale value. Every
-// caller of decodeUst1 receives a fresh deep copy so mutations never leak
-// into the cache; decodeUst1FrozenShared returns the shared frozen value.
+// by byteLength plus a fast FNV-1a hash over content words (independent of
+// byteOffset); on every hit byteLength and the source bytes are re-verified
+// byte-by-byte against the cached copy, so offset changes or in-place buffer
+// mutation can never serve a stale value. Every caller of decodeUst1 receives
+// a fresh deep copy so mutations never leak into the cache;
+// decodeUst1FrozenShared returns the shared frozen value.
 
 const UST1_DECODE_MEMO_CAPACITY = 32;
 const UST1_DECODE_MEMO = new Map();
@@ -3111,7 +3112,8 @@ function deepFreezeUst1(value) {
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i += 1) deepFreezeUst1(value[i]);
   } else {
-    for (const key in value) deepFreezeUst1(value[key]);
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i += 1) deepFreezeUst1(value[keys[i]]);
   }
   return value;
 }
@@ -3126,9 +3128,13 @@ function ust1BytesEqual(a, b) {
 
 function decodeUst1BytesCachedShared(bytes) {
   const hash = hashUst1BytesForMemo(bytes);
-  const memoKey = `${bytes.byteOffset}:${bytes.byteLength}:${hash}`;
+  const memoKey = `${bytes.byteLength}:${hash}`;
   const cached = UST1_DECODE_MEMO.get(memoKey);
-  if (cached !== undefined && ust1BytesEqual(cached.bytes, bytes)) {
+  if (
+    cached !== undefined
+    && cached.bytes.length === bytes.byteLength
+    && ust1BytesEqual(cached.bytes, bytes)
+  ) {
     UST1_DECODE_MEMO.delete(memoKey);
     UST1_DECODE_MEMO.set(memoKey, cached);
     return cached.value;
