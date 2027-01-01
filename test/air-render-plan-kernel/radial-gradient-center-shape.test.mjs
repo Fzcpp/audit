@@ -363,6 +363,102 @@ test('radial center/shape: px/% centers and explicit size kind resolve exact rad
   freeHandle(kernel, result);
 });
 
+test('radial center/shape: explicit percent sizes 75% 70% resolve box-relative radii', async () => {
+  const kernel = await kernelPromise;
+  const b = new SceneBuilder({ width: 300, height: 200 });
+  const grad = {
+    kind: 'radial',
+    descriptor: 'ellipse 75% 70% at 50% 50%',
+    stops: [
+      { offset: 0, color: COLOR_AMBER },
+      { offset: 1, color: COLOR_TRANSPARENT },
+    ],
+  };
+  const gradHandle = b.addGradient(grad);
+  b.addElement({
+    nodeId: 76,
+    rect: [0, 0, 120, 80],
+    style: { gradRef: gradHandle },
+  });
+  const scene = b.buildJsScene();
+  const doc = baseDoc();
+  doc.tables.gradients = [radialRow(
+    [stopPct(0, COLOR_AMBER), stopPct(100, COLOR_TRANSPARENT)],
+    {
+      center: { x: len(2, 50), y: len(2, 50) },
+      shape: 2,
+      sizeKind: 5,
+      sizeX: len(2, 75),
+      sizeY: len(2, 70),
+    },
+  )];
+  const result = runKernelTables(kernel, scene.viewport, scene.tables, {
+    ust1Words: encodeDoc(doc),
+  });
+  assert.equal(
+    result.status,
+    STATUS_OK,
+    `status (feature=${result.unsupportedFeature}, node=${result.unsupportedNode}, error=${result.protocolError})`,
+  );
+  assertParity(scene, result, 'radial explicit 75% 70%');
+  const rows = decodeItemRows(result.items);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].kind, KIND_RADIAL_GRAD);
+  f32Close(rows[0].extra[0], 0.75 * 120, 1e-4, 'explicit rx 75% of width');
+  f32Close(rows[0].extra[1], 0.7 * 80, 1e-4, 'explicit ry 70% of height');
+  f32Close(rows[0].extra[2], 0, 1e-4, 'explicit cx');
+  f32Close(rows[0].extra[3], 0, 1e-4, 'explicit cy');
+  freeHandle(kernel, result);
+});
+
+test('radial center/shape: explicit 120% 90% sizes at 50% 38% resolve box-relative radii', async () => {
+  const kernel = await kernelPromise;
+  const b = new SceneBuilder({ width: 300, height: 200 });
+  const grad = {
+    kind: 'radial',
+    descriptor: 'ellipse 120% 90% at 50% 38%',
+    stops: [
+      { offset: 0, color: COLOR_AMBER },
+      { offset: 1, color: COLOR_TRANSPARENT },
+    ],
+  };
+  const gradHandle = b.addGradient(grad);
+  b.addElement({
+    nodeId: 77,
+    rect: [0, 0, 120, 80],
+    style: { gradRef: gradHandle },
+  });
+  const scene = b.buildJsScene();
+  const doc = baseDoc();
+  doc.tables.gradients = [radialRow(
+    [stopPct(0, COLOR_AMBER), stopPct(100, COLOR_TRANSPARENT)],
+    {
+      center: { x: len(2, 50), y: len(2, 38) },
+      shape: 2,
+      sizeKind: 5,
+      sizeX: len(2, 120),
+      sizeY: len(2, 90),
+    },
+  )];
+  const result = runKernelTables(kernel, scene.viewport, scene.tables, {
+    ust1Words: encodeDoc(doc),
+  });
+  assert.equal(
+    result.status,
+    STATUS_OK,
+    `status (feature=${result.unsupportedFeature}, node=${result.unsupportedNode}, error=${result.protocolError})`,
+  );
+  assertParity(scene, result, 'radial explicit 120% 90% at 50% 38%');
+  const rows = decodeItemRows(result.items);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].kind, KIND_RADIAL_GRAD);
+  f32Close(rows[0].extra[0], 1.2 * 120, 1e-4, 'explicit rx 120% of width');
+  f32Close(rows[0].extra[1], 0.9 * 80, 1e-4, 'explicit ry 90% of height');
+  f32Close(rows[0].extra[2], 0, 1e-4, 'explicit cx');
+  f32Close(rows[0].extra[3], (0.38 - 0.5) * 80, 1e-4, 'explicit cy');
+  freeHandle(kernel, result);
+});
+
 test('radial center/shape: unsupported center/size units stay fail-closed feature 7', async () => {
   const kernel = await kernelPromise;
   const cases = [

@@ -314,8 +314,9 @@ pub fn resolve_ust1_gradient(row: &GradientRow) -> Result<NormalizedGradient, Ro
 /// resolves percentages and lengths against the reference box at emission.
 /// Center accepts unset(0)/px(1)/percent(2); shape accepts unset(0)/circle(1)/
 /// ellipse(2); size kind accepts unset(0)/farthest-corner(4) and
-/// closest-side(1)/farthest-side(2)/closest-corner(3)/explicit(5) with px or
-/// percent sizes. Other units or size kinds fail closed as unsupported.
+/// closest-side(1)/farthest-side(2)/closest-corner(3)/explicit(5);
+/// explicit px/percent `size_x`/`size_y` win even when the size kind is unset
+/// or farthest-corner. Other units or size kinds fail closed as unsupported.
 pub(crate) fn radial_descriptor_from_row(row: &GradientRow) -> Result<String, RowResolveError> {
     let center_axis = |axis: &Length| -> Result<String, RowResolveError> {
         match axis.unit {
@@ -333,26 +334,29 @@ pub(crate) fn radial_descriptor_from_row(row: &GradientRow) -> Result<String, Ro
         2 => Some("ellipse"),
         _ => return Err(RowResolveError::Unsupported),
     };
+    let size_axis = |len: &Length| -> Result<Option<String>, RowResolveError> {
+        match len.unit {
+            0 => Ok(None),
+            1 => Ok(Some(format!("{}px", len.value as f64))),
+            2 => Ok(Some(format!("{}%", len.value as f64))),
+            _ => Err(RowResolveError::Unsupported),
+        }
+    };
+    let explicit_size = match (size_axis(&row.size_x)?, size_axis(&row.size_y)?) {
+        (Some(x), Some(y)) => Some(format!("{} {}", x, y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    };
     let size = match row.size_kind {
-        0 | 4 => None,
+        0 | 4 => explicit_size,
         1 => Some("closest-side".to_string()),
         2 => Some("farthest-side".to_string()),
         3 => Some("closest-corner".to_string()),
-        5 => {
-            let size_axis = |len: &Length| -> Result<Option<String>, RowResolveError> {
-                match len.unit {
-                    0 => Ok(None),
-                    1 => Ok(Some(format!("{}px", len.value as f64))),
-                    2 => Ok(Some(format!("{}%", len.value as f64))),
-                    _ => Err(RowResolveError::Unsupported),
-                }
-            };
-            match (size_axis(&row.size_x)?, size_axis(&row.size_y)?) {
-                (Some(x), Some(y)) => Some(format!("{} {}", x, y)),
-                (Some(x), None) => Some(x),
-                _ => return Err(RowResolveError::Unsupported),
-            }
-        }
+        5 => match explicit_size {
+            Some(s) => Some(s),
+            None => return Err(RowResolveError::Unsupported),
+        },
         _ => return Err(RowResolveError::Unsupported),
     };
     let mut head = String::new();

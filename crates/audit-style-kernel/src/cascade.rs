@@ -1288,7 +1288,8 @@ fn filter_side_table_decls(
     for d in sorted {
         let prop = d.prop.clone();
         if prop.starts_with("--") {
-            set_decl(&mut accepted, d);
+            accepted.retain(|x| x.prop != d.prop);
+            accepted.push(d);
             continue;
         }
         if prop == "color" {
@@ -1302,19 +1303,23 @@ fn filter_side_table_decls(
             }
             let lower = value.to_lowercase();
             if is_css_wide_keyword(&lower) {
-                set_decl(&mut accepted, d);
+                accepted.retain(|x| x.prop != d.prop);
+            accepted.push(d);
                 continue;
             }
             if parse_color(&value, Some(opts.current_color)).is_some() {
-                set_decl(&mut accepted, d);
+                accepted.retain(|x| x.prop != d.prop);
+            accepted.push(d);
             }
             continue;
         }
         if !is_side_table_cascade_prop(&prop) {
             if accept_all_normal {
-                set_decl(&mut accepted, d);
+                accepted.retain(|x| x.prop != d.prop);
+            accepted.push(d);
             } else {
-                set_decl(&mut accepted, d);
+                accepted.retain(|x| x.prop != d.prop);
+            accepted.push(d);
             }
             continue;
         }
@@ -1328,17 +1333,20 @@ fn filter_side_table_decls(
         }
         let lower = value.to_lowercase();
         if is_css_wide_keyword(&lower) {
-            set_decl(&mut accepted, d);
+            accepted.retain(|x| x.prop != d.prop);
+            accepted.push(d);
             continue;
         }
         if is_known_shorthand(&prop) {
             if is_valid_side_shorthand(&prop, &value, opts) {
-                set_decl(&mut accepted, d);
+                accepted.retain(|x| x.prop != d.prop);
+            accepted.push(d);
             }
             continue;
         }
         if is_valid_side_value(&prop, &value, opts) {
-            set_decl(&mut accepted, d);
+            accepted.retain(|x| x.prop != d.prop);
+            accepted.push(d);
         }
     }
     accepted
@@ -2072,7 +2080,8 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
     sorted_all.sort_by(compare_priority);
     let mut winners: Vec<Decl> = Vec::new();
     for d in &sorted_all {
-        set_decl(&mut winners, d.clone());
+        winners.retain(|x| x.prop != d.prop);
+        winners.push(d.clone());
     }
 
     let parent_custom = parent.map(|p| p.raw_custom.clone()).unwrap_or_default();
@@ -2425,6 +2434,14 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
                 rec.write_u32(*slot, code);
             }
         }
+    }
+    // CSS pseudo-elements have no UA default display rule; the initial value
+    // is inline when no author declaration sets display.
+    if matches!(source, PseudoSource::Pseudo { .. })
+        && !effective.contains_key("display")
+        && !initial_set.contains("display")
+    {
+        rec.write_u32(L_DISPLAY, 2);
     }
 
     // font-family

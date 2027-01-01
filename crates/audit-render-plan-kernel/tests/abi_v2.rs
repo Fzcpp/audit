@@ -1264,7 +1264,7 @@ fn gradient_ust1_unsupported_and_errors_fail_closed() {
     assert_eq!(node, 41);
     assert_eq!(err, "");
 
-    // Non-default radial geometry -> unsupported feature 1.
+    // Unsupported radial center unit (em) -> unsupported feature 1.
     let mut radial = radial_default_row(
         false,
         vec![
@@ -1272,7 +1272,7 @@ fn gradient_ust1_unsupported_and_errors_fail_closed() {
             stop(2, 100.0, [0.0, 0.0, 1.0, 1.0]),
         ],
     );
-    radial.center_x = len(2, 25.0);
+    radial.center_x = len(3, 1.0);
     let (status, feature, _, node) = run(radial);
     assert_eq!(status, STATUS_UNSUPPORTED_FEATURE);
     assert_eq!(feature, kernel::FEATURE_GRADIENT_TABLE);
@@ -2526,11 +2526,11 @@ fn background_layers_negative_matrix_fail_closed() {
             }),
             7,
         ),
-        // non-default radial geometry (circle shape) -> 7
+        // unsupported radial center unit (em) -> 7
         (
             Box::new(|t| {
                 let mut row = radial_default_row(false, linear_stops());
-                row.shape = 1;
+                row.center_x = len(3, 1.0);
                 t.gradients.push(row);
                 t.background_layers.push(BackgroundLayersRow {
                     layers: vec![bg_layer(2, 1, 0)],
