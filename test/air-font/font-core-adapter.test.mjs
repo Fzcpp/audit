@@ -6,11 +6,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
   FONT_CORE_ABI_VERSION,
-  FONT_CORE_ABI_VERSION_V4,
   FONT_CORE_ABI_VERSION_V5,
   FONT_CORE_CAPABILITY,
   FONT_CORE_KNOWN_CAPABILITIES,
-  FONT_CORE_KNOWN_CAPABILITIES_V4,
   FONT_CORE_KNOWN_CAPABILITIES_V5,
   FONT_CORE_SUPPORTED_ABI_VERSIONS,
   FONT_CORE_REQUIRED_FUNCTIONS,
@@ -197,7 +195,6 @@ function callsFor(mock, name) {
 test('M131 exports the font-shaper namespace contract constants', () => {
   assert.equal(defaultExport, createFontCoreAdapter);
   assert.equal(FONT_CORE_ABI_VERSION, 5);
-  assert.equal(FONT_CORE_ABI_VERSION_V4, 4);
   assert.equal(FONT_CORE_ABI_VERSION_V5, 5);
   assert.equal(FONT_CORE_CAPABILITY.FONT, 0x10);
   assert.equal(FONT_CORE_CAPABILITY.SHARED_MEMORY, 0x20);
@@ -207,7 +204,6 @@ test('M131 exports the font-shaper namespace contract constants', () => {
   assert.equal(FONT_CORE_CAPABILITY.RENDER_FILTER_MATRIX, 0x400000);
   assert.equal(FONT_CORE_CAPABILITY.RENDER_BG_GEOMETRY, 0x800000);
   assert.equal(FONT_CORE_KNOWN_CAPABILITIES, 0x7ffffffe);
-  assert.equal(FONT_CORE_KNOWN_CAPABILITIES_V4, 0x7ffe);
   assert.equal(FONT_CORE_KNOWN_CAPABILITIES_V5, 0x7ffffffe);
   assert.deepEqual([...FONT_CORE_SUPPORTED_ABI_VERSIONS], [5]);
   assert.equal(FONT_CORE_REQUIRED_FUNCTIONS.length, 15);
