@@ -6,10 +6,14 @@ import path from 'node:path';
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import {
   INSTANCE_STRIDE_FLOATS,
+  ITEM_MATRIX_STRIDE_FLOATS,
+  ITEM_STRIDE_FLOATS,
   REPO_ROOT,
   STYLE_STRIDE_U32,
   SceneBuilder,
-  assertParity,
+  decodeBatchRows,
+  decodeItemMatrixRows,
+  decodeItemRows,
   runKernelTables,
 } from './helpers.mjs';
 
@@ -173,6 +177,79 @@ function freeHandle(kernel, result) {
   kernel.wasm.air_render_session_free(result.handle);
 }
 
+function assertArrayClose(actual, expected, label, tolerance = 1e-4) {
+  assert.equal(actual.length, expected.length, `${label}: length`);
+  for (let i = 0; i < expected.length; i += 1) {
+    assert.ok(
+      Math.abs(actual[i] - expected[i]) <= tolerance,
+      `${label}[${i}]: expected ${expected[i]}, got ${actual[i]}`,
+    );
+  }
+}
+
+const gradStop = (result, index) => Array.from(
+  result.gradTable.data.subarray(index * 8, index * 8 + 8),
+);
+
+function assertKernelPlanIntegrity(result, expectedItemCount, label) {
+  assert.equal(
+    result.status,
+    STATUS_OK,
+    `${label}: kernel build status ${result.status} (feature=${result.unsupportedFeature}, node=${result.unsupportedNode}, error=${result.protocolError})`,
+  );
+  assert.equal(result.itemCount, expectedItemCount, `${label}: item count`);
+  assert.equal(result.instanceCount, result.itemCount, `${label}: instance count`);
+  assert.equal(result.items.length, result.itemCount * ITEM_STRIDE_FLOATS, `${label}: item table length`);
+  assert.equal(
+    result.itemMatrices.length,
+    result.itemCount * ITEM_MATRIX_STRIDE_FLOATS,
+    `${label}: item matrix table length`,
+  );
+  assert.equal(
+    result.instances.length,
+    result.itemCount * INSTANCE_STRIDE_FLOATS,
+    `${label}: instance buffer length`,
+  );
+  assert.equal(result.drawItemCount, result.itemCount, `${label}: draw map length`);
+  assert.deepEqual(
+    Array.from(result.drawItems),
+    Array.from({ length: result.itemCount }, (_, i) => i),
+    `${label}: identity draw map`,
+  );
+  for (const value of result.items) assert.ok(Number.isFinite(value), `${label}: item float finite`);
+  for (const value of result.itemMatrices) assert.ok(Number.isFinite(value), `${label}: matrix float finite`);
+  for (const value of result.instances) assert.ok(Number.isFinite(value), `${label}: instance float finite`);
+  const batches = decodeBatchRows(result.batches);
+  let nextInstance = 0;
+  for (const batch of batches) {
+    assert.equal(batch.firstInstance, nextInstance, `${label}: batch firstInstance`);
+    assert.equal(
+      batch.byteOffset,
+      batch.firstInstance * INSTANCE_STRIDE_FLOATS * 4,
+      `${label}: batch byteOffset`,
+    );
+    assert.equal(
+      batch.byteLength,
+      batch.instanceCount * INSTANCE_STRIDE_FLOATS * 4,
+      `${label}: batch byteLength`,
+    );
+    nextInstance += batch.instanceCount;
+  }
+  assert.equal(nextInstance, result.instanceCount, `${label}: batches cover every instance`);
+  const grad = result.gradTable;
+  assert.equal(grad.present, grad.stopCount > 0, `${label}: grad table presence`);
+  assert.equal(grad.len, grad.width * 4, `${label}: grad table width*4`);
+  assert.equal(grad.usedTexels, grad.stopCount * 2, `${label}: grad table used texels`);
+  if (grad.present) {
+    assert.equal(grad.version, 1, `${label}: grad table version`);
+    assert.ok(grad.width >= grad.usedTexels, `${label}: grad table capacity`);
+  } else {
+    assert.equal(grad.len, 0, `${label}: absent grad table len`);
+    assert.equal(grad.version, 0, `${label}: absent grad table version`);
+  }
+  for (const value of grad.data) assert.ok(Number.isFinite(value), `${label}: grad table float finite`);
+}
+
 // ---------------------------------------------------------------------------
 // Shadow parity (box-shadow layer lists: outer/inset, spread, blur, color)
 // ---------------------------------------------------------------------------
@@ -203,7 +280,7 @@ abiV2Test('abi-v2 parity: box-shadow layers emit outer/inset shadow items matchi
   doc.tables.shadows = [shadowRow(shadowLayers)];
   const scene = b.buildJsScene();
   const result = runScene(scene, doc, kernel);
-  assertParity(scene, result, 'box-shadow layers');
+  assertKernelPlanIntegrity(result, 4, 'box-shadow layers');
 
   // Item order: outer shadow(s), background+border box, inset shadows.
   const itemCount = kernel.wasm.air_render_item_count(result.handle);
@@ -223,6 +300,20 @@ abiV2Test('abi-v2 parity: box-shadow layers emit outer/inset shadow items matchi
   assert.equal(row(3)[1], ROLE_SHADOW);
   assert.equal(row(3)[38], FLAG_INSET_SHADOW);
   assert.deepEqual(Array.from(row(3).subarray(40, 44)), [4, 1, -2, 3]);
+
+  // Shadow paint colors carry the authored rgba with alpha scaled by the 0.5
+  // element opacity; the shadow rect matches the element box and radius.
+  const decoded = decodeItemRows(result.items);
+  assertArrayClose(decoded[0].color, [1, 0, 0, 0.25], 'outer shadow color');
+  assertArrayClose(decoded[0].rect, [20, 30, 120, 80], 'outer shadow rect');
+  assertArrayClose(decoded[0].radius, [6, 6, 6, 6], 'outer shadow radius');
+  assert.equal(decoded[0].opacity, 0.5, 'outer shadow item opacity');
+  assertArrayClose(decoded[1].color, [0.25, 0.5, 0.75, 0.4], 'background color');
+  assertArrayClose(decoded[1].borderColor, [1, 0, 0, 0.45], 'background border color');
+  assert.equal(decoded[1].borderWidth, 3, 'background border width');
+  assert.equal(decoded[1].auxHandle, -1, 'background box has no aux handle');
+  assertArrayClose(decoded[2].color, [0, 1, 0, 0.5], 'first inset shadow color');
+  assertArrayClose(decoded[3].color, [0, 0, 1, 0.375], 'second inset shadow color');
   freeHandle(kernel, result);
 });
 
@@ -261,7 +352,7 @@ abiV2Test('abi-v2 parity: legacy gradient keeps inset shadows before the gradien
   doc.tables.shadows = [shadowRow(shadowLayers)];
   const scene = b.buildJsScene();
   const result = runScene(scene, doc, kernel);
-  assertParity(scene, result, 'legacy gradient + shadows');
+  assertKernelPlanIntegrity(result, 4, 'legacy gradient + shadows');
 
   // Order: outer shadow, inset shadow (legacy pre-gradient slot), gradient, border.
   const itemCount = kernel.wasm.air_render_item_count(result.handle);
@@ -276,6 +367,20 @@ abiV2Test('abi-v2 parity: legacy gradient keeps inset shadows before the gradien
   assert.equal(flags(1), FLAG_INSET_SHADOW);
   assert.equal(role(2), 4); // gradient
   assert.equal(role(3), 2); // border
+
+  const decoded = decodeItemRows(result.items);
+  assert.deepEqual(decoded[0].extra, [4, 0, 2, 2], 'outer shadow extra [blur, spread, x, y]');
+  assert.deepEqual(decoded[1].extra, [3, 0, 0, 1], 'inset shadow extra [blur, spread, x, y]');
+  assertArrayClose(decoded[0].color, [0, 0, 0, 0.5], 'outer shadow color');
+  assertArrayClose(decoded[1].color, [1, 1, 1, 0.25], 'inset shadow color');
+  assert.equal(decoded[2].kind, 2, 'legacy gradient LINEAR_GRAD');
+  assert.equal(decoded[2].extra[0], 90, 'legacy gradient angle');
+  assert.equal(decoded[2].extra[2], 2, 'legacy gradient stop count');
+  assert.equal(result.gradTable.stopCount, 2, 'legacy gradient table stops');
+  assertArrayClose(gradStop(result, 0), [1, 0, 0, 1, 0, 0, 0, 0], 'legacy gradient stop 0');
+  assertArrayClose(gradStop(result, 1), [0, 0, 1, 1, 1, 0, 0, 0], 'legacy gradient stop 1');
+  assertArrayClose(decoded[3].borderColor, [0, 1, 0, 1], 'border color');
+  assert.equal(decoded[3].borderWidth, 2, 'border width');
   freeHandle(kernel, result);
 });
 
@@ -304,7 +409,23 @@ abiV2Test('abi-v2 parity: box shadow + text child sharing parent style row', asy
   doc.tables.shadows = [shadowRow(shadowLayers)];
   const scene = b.buildJsScene();
   const result = runScene(scene, doc, kernel);
-  assertParity(scene, result, 'shadow + shared-style text child');
+  assertKernelPlanIntegrity(result, 3, 'shadow + shared-style text child');
+
+  // Paint order: parent outer shadow, parent background box, child glyph. The
+  // shared style row must not duplicate the parent's shadow for the text node.
+  const decoded = decodeItemRows(result.items);
+  assert.deepEqual(decoded.map((item) => [item.kind, item.role, item.nodeId]), [
+    [1, ROLE_SHADOW, 20],
+    [1, 1, 20],
+    [5, 3, 21],
+  ], 'shadow + text child paint order');
+  assert.deepEqual(decoded[0].extra, [5, 1, 3, 4], 'shadow extra [blur, spread, x, y]');
+  assertArrayClose(decoded[0].color, [0, 0, 0, 0.5], 'shadow color');
+  assertArrayClose(decoded[0].rect, [0, 0, 100, 60], 'shadow rect');
+  assertArrayClose(decoded[1].color, [0.2, 0.2, 0.2, 1], 'parent background color');
+  assert.deepEqual(decoded[2].rect, [5, 5, 10, 20], 'glyph rect');
+  assert.deepEqual(decoded[2].glyphUvs, [0, 0, 0.5, 1], 'glyph uvs');
+  assert.equal(result.textShadowCount, 0, 'box-only shadow row emits no text shadow');
   freeHandle(kernel, result);
 });
 
@@ -366,7 +487,7 @@ abiV2Test('abi-v2 parity: multi-layer backgroundLayers expands bg color, layers 
   doc.tables.shadows = [shadowRow(shadowLayers)];
   const scene = b.buildJsScene();
   const result = runScene(scene, doc, kernel);
-  assertParity(scene, result, 'multi-layer backgroundLayers');
+  assertKernelPlanIntegrity(result, 5, 'multi-layer backgroundLayers');
 
   // Order: background color box, radial (last listed), linear (topmost), border, inset shadow.
   const itemCount = kernel.wasm.air_render_item_count(result.handle);
@@ -385,6 +506,28 @@ abiV2Test('abi-v2 parity: multi-layer backgroundLayers expands bg color, layers 
   assert.equal(row(3)[1], 2); // border-only box
   assert.equal(row(4)[1], ROLE_SHADOW);
   assert.equal(row(4)[38], FLAG_INSET_SHADOW);
+
+  // 140x90 default radial ellipse farthest-corner: rx = 70*sqrt(2),
+  // ry = 45*sqrt(2); the linear layer carries angle 90 with its 2-stop slice.
+  const decoded = decodeItemRows(result.items);
+  assert.deepEqual(decoded[0].rect, [10, 15, 140, 90], 'background box rect');
+  assert.deepEqual(decoded[0].radius, [8, 8, 8, 8], 'background box radius');
+  assertArrayClose(decoded[0].color, [0.1, 0.2, 0.3, 0.45], 'bg color scaled by 0.75 opacity');
+  assert.equal(decoded[0].opacity, 0.75, 'background box opacity');
+  assertArrayClose(decoded[1].extra, [70 * Math.SQRT2, 45 * Math.SQRT2, 0, 0], 'radial geometry');
+  assert.deepEqual(decoded[1].uvRect, [0, 2, 0, 0], 'radial stop slice');
+  assertArrayClose(decoded[1].color, [0, 1, 0, 0.75], 'radial first stop scaled by opacity');
+  assert.deepEqual(decoded[2].extra, [90, 2, 2, 0], 'linear angle + stop slice');
+  assertArrayClose(decoded[2].color, [1, 0, 0, 0.75], 'linear first stop scaled by opacity');
+  assertArrayClose(decoded[3].borderColor, [1, 1, 0, 0.75], 'border color scaled by opacity');
+  assert.equal(decoded[3].borderWidth, 2, 'border width');
+  assert.deepEqual(decoded[4].extra, [3, 0, 2, 2], 'inset shadow extra');
+  assertArrayClose(decoded[4].color, [0, 0, 0, 0.75], 'inset shadow color scaled by opacity');
+  assert.equal(result.gradTable.stopCount, 4, 'two layers x two stops');
+  assertArrayClose(gradStop(result, 0), [0, 1, 0, 0.75, 0, 0, 0, 0], 'radial stop 0');
+  assertArrayClose(gradStop(result, 1), [0, 0, 0, 0.75, 1, 0, 0, 0], 'radial stop 1');
+  assertArrayClose(gradStop(result, 2), [1, 0, 0, 0.75, 0, 0, 0, 0], 'linear stop 0');
+  assertArrayClose(gradStop(result, 3), [0, 0, 1, 0.75, 1, 0, 0, 0], 'linear stop 1');
   freeHandle(kernel, result);
 });
 
@@ -416,7 +559,7 @@ abiV2Test('abi-v2 parity: single-layer backgroundLayers keeps the gradient ref a
   doc.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
   const scene = b.buildJsScene();
   const result = runScene(scene, doc, kernel);
-  assertParity(scene, result, 'single-layer backgroundLayers');
+  assertKernelPlanIntegrity(result, 1, 'single-layer backgroundLayers');
 
   const itemCount = kernel.wasm.air_render_item_count(result.handle);
   assert.equal(itemCount, 1);
@@ -425,6 +568,14 @@ abiV2Test('abi-v2 parity: single-layer backgroundLayers keeps the gradient ref a
   assert.equal(items[0], 2); // LINEAR_GRAD
   assert.equal(items[37], gradHandle); // single-layer aux = numericHandle(style.gradRef)
   assert.equal(items[38], 0); // non-repeating layer flags
+
+  const decoded = decodeItemRows(result.items);
+  assert.deepEqual(decoded[0].rect, [20, 10, 100, 50], 'gradient item rect');
+  assert.deepEqual(decoded[0].extra, [45, 0, 2, 0], 'linear angle 45 + stop slice');
+  assertArrayClose(decoded[0].color, [0.5, 0.25, 0.1, 1], 'first stop color');
+  assert.equal(result.gradTable.stopCount, 2, 'single gradient stop count');
+  assertArrayClose(gradStop(result, 0), [0.5, 0.25, 0.1, 1, 0, 0, 0, 0], 'gradient stop 0');
+  assertArrayClose(gradStop(result, 1), [0, 0, 0, 1, 1, 0, 0, 0], 'gradient stop 1');
   freeHandle(kernel, result);
 });
 
@@ -475,7 +626,7 @@ abiV2Test('abi-v2 parity: backgroundLayers px-length stops scale like normalizeL
   ];
   const scene = b.buildJsScene();
   const result = runScene(scene, doc, kernel);
-  assertParity(scene, result, 'backgroundLayers px length stops');
+  assertKernelPlanIntegrity(result, 2, 'backgroundLayers px length stops');
 
   // 100x100 linear 180deg: line length 100 -> stops [0.1, 0.5].
   // 100x100 default radial: rx = 50*sqrt(2) -> stops [10/rx, 70/rx].
@@ -487,6 +638,19 @@ abiV2Test('abi-v2 parity: backgroundLayers px-length stops scale like normalizeL
   const rx = 50 * Math.sqrt(2);
   assert.ok(Math.abs(offset(2) - 10 / rx) < 1e-6);
   assert.ok(Math.abs(offset(3) - 70 / rx) < 1e-6);
+
+  const decoded = decodeItemRows(result.items);
+  assert.equal(decoded[0].kind, 2, 'first node LINEAR_GRAD');
+  assert.deepEqual(decoded[0].extra, [180, 0, 2, 0], 'linear 180deg stop slice');
+  assertArrayClose(decoded[0].color, [1, 0, 0, 1], 'linear first stop color');
+  assert.equal(decoded[1].kind, 3, 'second node RADIAL_GRAD');
+  assert.deepEqual(decoded[1].uvRect, [2, 2, 0, 0], 'radial stop slice');
+  assertArrayClose(decoded[1].extra, [rx, rx, 0, 0], 'radial geometry 50*sqrt(2)');
+  assertArrayClose(decoded[1].color, [0, 1, 0, 1], 'radial first stop color');
+  assertArrayClose(gradStop(result, 0), [1, 0, 0, 1, 0.1, 0, 0, 0], 'linear stop 0');
+  assertArrayClose(gradStop(result, 1), [0, 0, 1, 1, 0.5, 0, 0, 0], 'linear stop 1');
+  assertArrayClose(gradStop(result, 2), [0, 1, 0, 1, 10 / rx, 0, 0, 0], 'radial stop 0');
+  assertArrayClose(gradStop(result, 3), [0, 0, 0, 1, 70 / rx, 0, 0, 0], 'radial stop 1');
   freeHandle(kernel, result);
 });
 
@@ -520,7 +684,27 @@ abiV2Test('abi-v2 parity: backgroundLayers with no bg color paints layers then b
   doc.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
   const scene = b.buildJsScene();
   const result = runScene(scene, doc, kernel);
-  assertParity(scene, result, 'layers + dashed border');
+  assertKernelPlanIntegrity(result, 2, 'layers + dashed border');
+
+  // No background color: the gradient layer paints first, then the border-only
+  // box. Dashed border carries pattern code 2 and packs into aExtra/uvRect.
+  const decoded = decodeItemRows(result.items);
+  assert.deepEqual(decoded.map((item) => [item.kind, item.role]), [[2, 4], [1, 2]], 'gradient then border');
+  assert.deepEqual(decoded[0].rect, [5, 5, 60, 40], 'gradient rect');
+  assert.deepEqual(decoded[0].extra, [180, 0, 2, 0], 'linear 180deg stop slice');
+  assert.equal(decoded[0].auxHandle, -1, 'multi-layer style aux handle -1');
+  assert.equal(decoded[0].uvRect, null, 'linear gradient has no uvRect');
+  assertArrayClose(decoded[0].color, [1, 1, 1, 1], 'first stop color');
+  assert.equal(result.gradTable.stopCount, 2, 'gradient stop count');
+  assertArrayClose(gradStop(result, 0), [1, 1, 1, 1, 0, 0, 0, 0], 'gradient stop 0');
+  assertArrayClose(gradStop(result, 1), [0.2, 0.2, 0.2, 1, 1, 0, 0, 0], 'gradient stop 1');
+  assert.deepEqual(decoded[1].rect, [5, 5, 60, 40], 'border rect');
+  assertArrayClose(decoded[1].color, [0, 0, 0, 0], 'border-only box has transparent fill');
+  assertArrayClose(decoded[1].borderColor, [1, 0, 0, 1], 'dashed border color');
+  assert.equal(decoded[1].borderWidth, 4, 'dashed border width');
+  assert.equal(decoded[1].borderStyle, 2, 'dashed border style code');
+  assert.deepEqual(decoded[1].aExtra, [4, 2, 0, 0], 'dashed pattern packed into aExtra');
+  assert.deepEqual(decoded[1].uvRect, [0, 0, 0, 0], 'uniform border widths collapse uvRect');
   freeHandle(kernel, result);
 });
 
@@ -1193,7 +1377,7 @@ abiV2Test('abi-v2: shadow/backgroundLayers items stay in the identity draw map a
   doc.tables.shadows = [shadowRow(shadowLayers)];
   const scene = b.buildJsScene();
   const result = runScene(scene, doc, kernel);
-  assertParity(scene, result, 'shadow + backgroundLayers packing');
+  assertKernelPlanIntegrity(result, 4, 'shadow + backgroundLayers packing');
 
   const e = kernel.wasm;
   const itemCount = e.air_render_item_count(result.handle);
@@ -1214,6 +1398,31 @@ abiV2Test('abi-v2: shadow/backgroundLayers items stay in the identity draw map a
   assert.equal(shadowInst[22], shadowHandle); // auxHandle
   assert.equal(shadowInst[23], FLAG_OUTER_SHADOW);
   assert.deepEqual(Array.from(shadowInst.subarray(24, 28)), [5, 1, 3, 4]);
+
+  // Plan-level ordering and field checks for the same four items.
+  const decoded = decodeItemRows(result.items);
+  assert.deepEqual(decoded.map((item) => [item.kind, item.role]), [
+    [1, ROLE_SHADOW],
+    [1, 1],
+    [2, 4],
+    [1, 2],
+  ], 'shadow, background box, gradient, border order');
+  assert.deepEqual(decoded[0].extra, [5, 1, 3, 4], 'shadow extra [blur, spread, x, y]');
+  assertArrayClose(decoded[0].color, [0, 0, 0, 0.5], 'shadow color');
+  assertArrayClose(decoded[1].color, [0.1, 0.1, 0.1, 1], 'background box color');
+  assert.deepEqual(decoded[2].extra, [90, 0, 2, 0], 'gradient angle + stop slice');
+  assertArrayClose(decoded[2].color, [1, 0, 0, 1], 'gradient first stop color');
+  assert.equal(result.gradTable.stopCount, 2, 'gradient stop count');
+  assertArrayClose(gradStop(result, 0), [1, 0, 0, 1, 0, 0, 0, 0], 'gradient stop 0');
+  assertArrayClose(gradStop(result, 1), [0, 0, 1, 1, 1, 0, 0, 0], 'gradient stop 1');
+  assertArrayClose(decoded[3].borderColor, [1, 1, 1, 1], 'border color');
+  assert.equal(decoded[3].borderWidth, 2, 'border width');
+  // Shadow item occupies instance 0 with the element rect; all matrices identity.
+  assertArrayClose(Array.from(shadowInst.subarray(0, 4)), [30, 40, 100, 50], 'shadow instance rect');
+  for (const row of decodeItemMatrixRows(result.itemMatrices)) {
+    assert.deepEqual(row.matrix, [1, 0, 0, 1, 0, 0], 'identity item matrix');
+    assert.deepEqual(row.origin, [0, 0], 'zero transform origin');
+  }
   freeHandle(kernel, result);
 });
 
@@ -1259,6 +1468,43 @@ abiV2Test('abi-v2: box shadow row with explicit node count matches JS for multi-
   }];
   const scene = b.buildJsScene();
   const result = runScene(scene, doc, kernel);
-  assertParity(scene, result, 'multi-node shadow order');
+  assertKernelPlanIntegrity(result, 4, 'multi-node shadow order');
+
+  // Parent paints outer shadow, background+border box, inset shadow; the child
+  // then paints inside the parent's overflow-hidden clip with its translation.
+  const decoded = decodeItemRows(result.items);
+  assert.deepEqual(decoded.map((item) => [item.kind, item.role, item.nodeId]), [
+    [1, ROLE_SHADOW, 70],
+    [1, 1, 70],
+    [1, ROLE_SHADOW, 70],
+    [1, 1, 71],
+  ], 'multi-node paint order');
+  assert.equal(decoded[0].flags, FLAG_OUTER_SHADOW, 'parent outer shadow flag');
+  assert.deepEqual(decoded[0].extra, [4, 1, 2, 2], 'parent outer shadow extra');
+  assertArrayClose(decoded[0].color, [0.5, 0.5, 0.5, 0.75], 'parent outer shadow color');
+  assertArrayClose(decoded[1].color, [1, 1, 1, 1], 'parent background color');
+  assertArrayClose(decoded[1].borderColor, [0, 0, 0, 1], 'parent border color');
+  assert.equal(decoded[1].borderWidth, 1, 'parent border width');
+  assert.equal(decoded[2].flags, FLAG_INSET_SHADOW, 'parent inset shadow flag');
+  assert.deepEqual(decoded[2].extra, [2, 0, 0, 0], 'parent inset shadow extra');
+  assertArrayClose(decoded[2].color, [1, 0, 0, 0.5], 'parent inset shadow color');
+  assert.deepEqual(decoded[3].rect, [20, 20, 80, 60], 'child rect');
+  assertArrayClose(decoded[3].color, [0.2, 0.4, 0.6, 1], 'child background color');
+  // Parent overflow:hidden with 1px border clips the child to the padding box.
+  assert.deepEqual(decoded[3].clipRect, [1, 1, 198, 148], 'child clip rect');
+  assert.equal(decoded[0].clipRect, null, 'parent items unclipped');
+  assert.equal(decoded[1].clipRect, null, 'parent background unclipped');
+  // Only the transformed child carries the 5x5 translation matrix.
+  const matrices = decodeItemMatrixRows(result.itemMatrices);
+  assert.deepEqual(matrices.map((row) => row.matrix), [
+    [1, 0, 0, 1, 0, 0],
+    [1, 0, 0, 1, 0, 0],
+    [1, 0, 0, 1, 0, 0],
+    [1, 0, 0, 1, 5, 5],
+  ], 'item matrices: only the child is translated');
+  assert.deepEqual(matrices.map((row) => row.origin), [
+    [0, 0], [0, 0], [0, 0], [0, 0],
+  ], 'transform origins');
+  assert.equal(result.gradTable.present, false, 'no gradients in this scene');
   freeHandle(kernel, result);
 });

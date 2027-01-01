@@ -5,9 +5,14 @@ import { readFileSync } from 'node:fs';
 
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import {
+  ITEM_MATRIX_STRIDE_FLOATS,
+  ITEM_STRIDE_FLOATS,
+  INSTANCE_STRIDE_FLOATS,
   WASM_PATH,
   SceneBuilder,
-  assertParity,
+  decodeBatchRows,
+  decodeItemMatrixRows,
+  decodeItemRows,
   runKernelTables,
 } from './helpers.mjs';
 
@@ -66,6 +71,75 @@ function readProtocolError(kernel, handle) {
 
 function freeHandle(kernel, result) {
   kernel.wasm.air_render_session_free(result.handle);
+}
+
+function assertArrayClose(actual, expected, label, tolerance = 1e-4) {
+  assert.equal(actual.length, expected.length, `${label}: length`);
+  for (let i = 0; i < expected.length; i += 1) {
+    assert.ok(
+      Math.abs(actual[i] - expected[i]) <= tolerance,
+      `${label}[${i}]: expected ${expected[i]}, got ${actual[i]}`,
+    );
+  }
+}
+
+function assertKernelPlanIntegrity(result, expectedItemCount, label) {
+  assert.equal(
+    result.status,
+    STATUS_OK,
+    `${label}: kernel build status ${result.status} (feature=${result.unsupportedFeature}, node=${result.unsupportedNode}, error=${result.protocolError})`,
+  );
+  assert.equal(result.itemCount, expectedItemCount, `${label}: item count`);
+  assert.equal(result.instanceCount, result.itemCount, `${label}: instance count`);
+  assert.equal(result.items.length, result.itemCount * ITEM_STRIDE_FLOATS, `${label}: item table length`);
+  assert.equal(
+    result.itemMatrices.length,
+    result.itemCount * ITEM_MATRIX_STRIDE_FLOATS,
+    `${label}: item matrix table length`,
+  );
+  assert.equal(
+    result.instances.length,
+    result.itemCount * INSTANCE_STRIDE_FLOATS,
+    `${label}: instance buffer length`,
+  );
+  assert.equal(result.drawItemCount, result.itemCount, `${label}: draw map length`);
+  assert.deepEqual(
+    Array.from(result.drawItems),
+    Array.from({ length: result.itemCount }, (_, i) => i),
+    `${label}: identity draw map`,
+  );
+  for (const value of result.items) assert.ok(Number.isFinite(value), `${label}: item float finite`);
+  for (const value of result.itemMatrices) assert.ok(Number.isFinite(value), `${label}: matrix float finite`);
+  for (const value of result.instances) assert.ok(Number.isFinite(value), `${label}: instance float finite`);
+  const batches = decodeBatchRows(result.batches);
+  let nextInstance = 0;
+  for (const batch of batches) {
+    assert.equal(batch.firstInstance, nextInstance, `${label}: batch firstInstance`);
+    assert.equal(
+      batch.byteOffset,
+      batch.firstInstance * INSTANCE_STRIDE_FLOATS * 4,
+      `${label}: batch byteOffset`,
+    );
+    assert.equal(
+      batch.byteLength,
+      batch.instanceCount * INSTANCE_STRIDE_FLOATS * 4,
+      `${label}: batch byteLength`,
+    );
+    nextInstance += batch.instanceCount;
+  }
+  assert.equal(nextInstance, result.instanceCount, `${label}: batches cover every instance`);
+  const grad = result.gradTable;
+  assert.equal(grad.present, grad.stopCount > 0, `${label}: grad table presence`);
+  assert.equal(grad.len, grad.width * 4, `${label}: grad table width*4`);
+  assert.equal(grad.usedTexels, grad.stopCount * 2, `${label}: grad table used texels`);
+  if (grad.present) {
+    assert.equal(grad.version, 1, `${label}: grad table version`);
+    assert.ok(grad.width >= grad.usedTexels, `${label}: grad table capacity`);
+  } else {
+    assert.equal(grad.len, 0, `${label}: absent grad table len`);
+    assert.equal(grad.version, 0, `${label}: absent grad table version`);
+  }
+  for (const value of grad.data) assert.ok(Number.isFinite(value), `${label}: grad table float finite`);
 }
 
 function baseDoc() {
@@ -343,7 +417,7 @@ test('abi-v5 parity: legacy background image resolved + gradient precedence + bo
     doc.strings = [URL_A];
     doc.tables.images = [imageRow({ resourceId: 1 })];
     const result = runScene(scene, doc, kernel);
-    assertParity(scene, result, 'legacy background image resolved');
+    assertKernelPlanIntegrity(result, 1, 'legacy background image resolved');
     const meta = decodeImageItems(result);
     assert.equal(meta.length, 1);
     assert.equal(meta[0].role, 13);
@@ -351,6 +425,19 @@ test('abi-v5 parity: legacy background image resolved + gradient precedence + bo
     assert.equal(meta[0].resourceId, 1);
     assert.equal(meta[0].flags, 0);
     assert.equal(meta[0].layerCount, 0);
+
+    // Kernel plan: one TEXTURE_QUAD background-image item carrying the element
+    // rect, resolved texture ref/page and the resource's uvRect.
+    const decoded = decodeItemRows(result.items);
+    assert.deepEqual(decoded.map((item) => [item.kind, item.role, item.nodeId]), [[4, 13, 20]], 'legacy image item');
+    assert.deepEqual(decoded[0].rect, [10, 20, 100, 60], 'legacy image rect');
+    assert.equal(decoded[0].textureRef, 7, 'legacy image texture ref');
+    assert.equal(decoded[0].texOrAtlasPage, 65536, 'legacy image atlas page');
+    assertArrayClose(decoded[0].uvRect, [0.25, 0.1, 0.75, 0.9], 'legacy image uvRect');
+    assertArrayClose(decoded[0].color, [1, 1, 1, 1], 'legacy image tint');
+    assert.equal(decoded[0].auxHandle, -1, 'legacy image has no aux handle');
+    assert.equal(decoded[0].flags, 0, 'legacy image item flags');
+    assert.equal(result.gradTable.present, false, 'no gradient table');
     freeHandle(kernel, result);
   }
 
@@ -401,9 +488,28 @@ test('abi-v5 parity: legacy background image resolved + gradient precedence + bo
     doc.tables.gradients = [linearRow(90, [stopPct(0, [1, 0, 0, 1]), stopPct(100, [0, 0, 1, 1])])];
     doc.tables.images = [imageRow({ resourceId: 1 })];
     const result = runScene(scene, doc, kernel);
-    assertParity(scene, result, 'gradient wins over image');
+    assertKernelPlanIntegrity(result, 1, 'gradient wins over image');
     assert.equal(result.itemCount, 1);
     assert.equal(result.imageItemCount, 0);
+
+    // Gradient precedence: the legacy background gradient paints and the
+    // word-119 image never produces a quad.
+    const decoded = decodeItemRows(result.items);
+    assert.deepEqual(decoded.map((item) => [item.kind, item.role, item.nodeId]), [[2, 4, 22]], 'gradient item only');
+    assert.deepEqual(decoded[0].rect, [0, 0, 100, 60], 'gradient rect');
+    assert.deepEqual(decoded[0].extra, [90, 0, 2, 0], 'linear 90deg stop slice');
+    assertArrayClose(decoded[0].color, [1, 0, 0, 1], 'first stop color');
+    assert.equal(result.gradTable.stopCount, 2, 'gradient stop count');
+    assertArrayClose(
+      Array.from(result.gradTable.data.subarray(0, 8)),
+      [1, 0, 0, 1, 0, 0, 0, 0],
+      'gradient stop 0',
+    );
+    assertArrayClose(
+      Array.from(result.gradTable.data.subarray(8, 16)),
+      [0, 0, 1, 1, 1, 0, 0, 0],
+      'gradient stop 1',
+    );
     freeHandle(kernel, result);
   }
 
@@ -428,8 +534,21 @@ test('abi-v5 parity: legacy background image resolved + gradient precedence + bo
     doc.strings = [URL_A];
     doc.tables.images = [imageRow({ resourceId: 1 })];
     const result = runScene(scene, doc, kernel);
-    assertParity(scene, result, 'legacy image + border');
+    assertKernelPlanIntegrity(result, 2, 'legacy image + border');
     assert.equal(result.itemCount, 2);
+
+    // Image paints first, then the border-only box on top.
+    const decoded = decodeItemRows(result.items);
+    assert.deepEqual(decoded.map((item) => [item.kind, item.role, item.nodeId]), [
+      [4, 13, 23],
+      [1, 2, 23],
+    ], 'image then border order');
+    assert.deepEqual(decoded[0].rect, [0, 0, 100, 60], 'image rect');
+    assert.equal(decoded[0].textureRef, 7, 'image texture ref');
+    assertArrayClose(decoded[0].uvRect, [0, 0, 1, 1], 'image uvRect');
+    assertArrayClose(decoded[1].color, [0, 0, 0, 0], 'border-only box transparent fill');
+    assertArrayClose(decoded[1].borderColor, [1, 1, 0, 1], 'border color');
+    assert.equal(decoded[1].borderWidth, 2, 'border width');
     freeHandle(kernel, result);
   }
 });
@@ -556,7 +675,8 @@ test('abi-v5 parity: IMG object-fit geometry matrix + legacy quad', () => {
       })];
     }
     const result = runScene(scene, doc, kernel);
-    assertParity(scene, result, `IMG ${c.label}`);
+    const hasBorder = c.borderWidths[0] > 0;
+    assertKernelPlanIntegrity(result, hasBorder ? 2 : 1, `IMG ${c.label}`);
     const meta = decodeImageItems(result);
     assert.equal(meta.length, 1, `IMG ${c.label}: one image item`);
     assert.equal(meta[0].role, 14);
@@ -570,6 +690,95 @@ test('abi-v5 parity: IMG object-fit geometry matrix + legacy quad', () => {
       );
     } else {
       assert.equal(meta[0].flags, 0, `IMG ${c.label}: legacy quad flag`);
+    }
+
+    // Independent CSS object-fit geometry derivation: content box, fitted size,
+    // object-position offset, clipping to the content box, and the UV crop of
+    // the source image that remains visible.
+    const bw = c.borderWidths;
+    const content = [
+      c.rect[0] + bw[3],
+      c.rect[1] + bw[0],
+      c.rect[2] - bw[1] - bw[3],
+      c.rect[3] - bw[0] - bw[2],
+    ];
+    const decoded = decodeItemRows(result.items);
+    const imageItem = decoded[decoded.length - 1];
+    assert.equal(imageItem.kind, 4, `IMG ${c.label}: TEXTURE_QUAD`);
+    assert.equal(imageItem.role, 14, `IMG ${c.label}: image role`);
+    assert.equal(imageItem.textureRef, 3, `IMG ${c.label}: texture ref`);
+    assertArrayClose(imageItem.color, [1, 1, 1, 1], `IMG ${c.label}: tint`);
+    if (hasBorder) {
+      assert.equal(decoded.length, 2, `IMG ${c.label}: border box + image`);
+      assert.equal(decoded[0].role, 2, `IMG ${c.label}: border box first`);
+      assert.equal(decoded[0].borderWidth, bw[0], `IMG ${c.label}: border width`);
+      assert.equal(imageItem.clipRect !== null, true, `IMG ${c.label}: image clipped to content box`);
+    }
+    if (c.fitCode !== null && c.natural) {
+      const natW = c.natural[0];
+      const natH = c.natural[1];
+      let drawW = content[2];
+      let drawH = content[3];
+      if (c.fitCode === 2) {
+        const s = Math.min(content[2] / natW, content[3] / natH);
+        drawW = natW * s;
+        drawH = natH * s;
+      } else if (c.fitCode === 3) {
+        const s = Math.max(content[2] / natW, content[3] / natH);
+        drawW = natW * s;
+        drawH = natH * s;
+      } else if (c.fitCode === 4) {
+        drawW = natW;
+        drawH = natH;
+      } else if (c.fitCode === 5) {
+        const s = Math.min(1, content[2] / natW, content[3] / natH);
+        drawW = natW * s;
+        drawH = natH * s;
+      }
+      // object-position: explicit px/percent/edge axes, else centered (50%).
+      // Edge keywords: left/top = 1/3 anchor at start; right/bottom = 2/4 anchor
+      // at the end, so their px offset is subtracted from the free space.
+      const resolveAxis = (axis, box, drawn) => {
+        if (axis.kind === 2) return (box - drawn) * (axis.value / 100);
+        if (axis.kind === 3) {
+          if (axis.keyword === 1 || axis.keyword === 3) return axis.value;
+          if (axis.keyword === 2 || axis.keyword === 4) return (box - drawn) - axis.value;
+        }
+        return (box - drawn) / 2;
+      };
+      const posX = resolveAxis(c.posX, content[2], drawW);
+      const posY = resolveAxis(c.posY, content[3], drawH);
+      const left = content[0] + posX;
+      const top = content[1] + posY;
+      const visLeft = Math.max(left, content[0]);
+      const visTop = Math.max(top, content[1]);
+      const visRight = Math.min(left + drawW, content[0] + content[2]);
+      const visBottom = Math.min(top + drawH, content[1] + content[3]);
+      assertArrayClose(
+        imageItem.rect,
+        [visLeft, visTop, visRight - visLeft, visBottom - visTop],
+        `IMG ${c.label}: fitted rect`,
+      );
+      assertArrayClose(
+        imageItem.uvRect,
+        [
+          (visLeft - left) / drawW,
+          (visTop - top) / drawH,
+          (visRight - left) / drawW,
+          (visBottom - top) / drawH,
+        ],
+        `IMG ${c.label}: uv crop`,
+      );
+      assertArrayClose(
+        imageItem.clipRect,
+        [content[0], content[1], content[2], content[3]],
+        `IMG ${c.label}: content clip`,
+      );
+    } else {
+      // Legacy quad path: full element rect, no geometry crop or clip.
+      assertArrayClose(imageItem.rect, c.rect, `IMG ${c.label}: legacy rect`);
+      assertArrayClose(imageItem.uvRect, [0, 0, 1, 1], `IMG ${c.label}: legacy uvRect`);
+      assert.equal(imageItem.clipRect, null, `IMG ${c.label}: legacy unclipped`);
     }
     freeHandle(kernel, result);
   }
@@ -611,13 +820,23 @@ test('abi-v5 parity: inline SVG quad suppresses subtree; without binding legacy 
     const doc = baseDoc();
     doc.strings = [SVG_KEY];
     const result = runScene(scene, doc, kernel);
-    assertParity(scene, result, 'inline svg binding');
+    assertKernelPlanIntegrity(result, 1, 'inline svg binding');
     assert.equal(result.itemCount, 1);
     const meta = decodeImageItems(result);
     assert.equal(meta.length, 1);
     assert.equal(meta[0].role, 15);
     assert.equal(meta[0].flags, IMAGE_ITEM_FLAG.SVG);
     assert.equal(meta[0].resourceRow, 1);
+
+    // One SVG quad replaces the subtree: the child box (node 8) is suppressed
+    // and the SVG item covers the bound node's rect with its atlas page.
+    const decoded = decodeItemRows(result.items);
+    assert.deepEqual(decoded.map((item) => [item.kind, item.role, item.nodeId]), [[4, 15, 7]], 'svg quad only');
+    assert.deepEqual(decoded[0].rect, [0, 0, 120, 60], 'svg rect');
+    assert.equal(decoded[0].textureRef, 9, 'svg texture ref');
+    assert.equal(decoded[0].texOrAtlasPage, 131072, 'svg atlas page');
+    assertArrayClose(decoded[0].uvRect, [0, 0, 1, 1], 'svg uvRect');
+    assert.equal(decoded[0].clipRect, null, 'svg quad unclipped');
     freeHandle(kernel, result);
   }
 
@@ -641,9 +860,16 @@ test('abi-v5 parity: inline SVG quad suppresses subtree; without binding legacy 
     const doc = baseDoc();
     doc.strings = [SVG_KEY];
     const result = runScene(scene, doc, kernel);
-    assertParity(scene, result, 'inline svg without binding');
+    assertKernelPlanIntegrity(result, 1, 'inline svg without binding');
     assert.equal(result.itemCount, 1);
     assert.equal(result.imageItemCount, 0);
+
+    // Without an svg resource binding the legacy walk paints the child's box
+    // (node 8) and emits no image item.
+    const decoded = decodeItemRows(result.items);
+    assert.deepEqual(decoded.map((item) => [item.kind, item.role, item.nodeId]), [[1, 1, 8]], 'child background box');
+    assert.deepEqual(decoded[0].rect, [10, 10, 20, 20], 'child box rect');
+    assertArrayClose(decoded[0].color, [1, 0, 0, 1], 'child box color');
     freeHandle(kernel, result);
   }
 });
@@ -694,7 +920,7 @@ test('abi-v5 parity: backgroundLayers url layers reverse order, mixed gradient+u
       ],
     }];
     const result = runScene(scene, doc, kernel);
-    assertParity(scene, result, 'mixed bg url layers');
+    assertKernelPlanIntegrity(result, 3, 'mixed bg url layers');
     assert.equal(result.itemCount, 3);
     const meta = decodeImageItems(result);
     assert.equal(meta.length, 1);
@@ -702,6 +928,21 @@ test('abi-v5 parity: backgroundLayers url layers reverse order, mixed gradient+u
     assert.equal(meta[0].layerIndex, 0);
     assert.equal(meta[0].layerCount, 3);
     assert.equal(meta[0].flags, IMAGE_ITEM_FLAG.LAYER);
+
+    // Bottom-to-top: background color box, the gradient layer, then the
+    // resolved url layer as a TEXTURE_QUAD; the unresolved url layer is skipped.
+    const decoded = decodeItemRows(result.items);
+    assert.deepEqual(decoded.map((item) => [item.kind, item.role]), [[1, 1], [2, 4], [4, 13]], 'bg, gradient, url layer');
+    assert.deepEqual(decoded[0].rect, [0, 0, 200, 100], 'background box rect');
+    assertArrayClose(decoded[0].color, [0.1, 0.2, 0.3, 0.5], 'background box color');
+    assert.deepEqual(decoded[1].extra, [90, 0, 2, 0], 'gradient angle + stop slice');
+    assertArrayClose(decoded[1].color, [1, 0, 0, 1], 'gradient first stop');
+    assert.equal(result.gradTable.stopCount, 2, 'gradient stop count');
+    assert.deepEqual(decoded[2].rect, [0, 0, 200, 100], 'url layer rect');
+    assert.equal(decoded[2].textureRef, 4, 'url layer texture ref');
+    assert.equal(decoded[2].texOrAtlasPage, 65536, 'url layer atlas page');
+    assertArrayClose(decoded[2].uvRect, [0, 0, 0.5, 0.5], 'url layer uvRect');
+    assertArrayClose(decoded[2].color, [1, 1, 1, 1], 'url layer tint');
     freeHandle(kernel, result);
   }
 
@@ -740,13 +981,25 @@ test('abi-v5 parity: backgroundLayers url layers reverse order, mixed gradient+u
       ],
     }];
     const result = runScene(scene, doc, kernel);
-    assertParity(scene, result, 'multi-url one resolved');
+    assertKernelPlanIntegrity(result, 2, 'multi-url one resolved');
     assert.equal(result.itemCount, 2);
     const meta = decodeImageItems(result);
     assert.equal(meta.length, 1);
     assert.equal(meta[0].layerIndex, 0);
     assert.equal(meta[0].layerCount, 2);
     assert.equal(meta[0].flags, IMAGE_ITEM_FLAG.LAYER);
+
+    // Solid background box first, then the single resolved url layer; the
+    // unresolved second url layer contributes no quad.
+    const decoded = decodeItemRows(result.items);
+    assert.deepEqual(decoded.map((item) => [item.kind, item.role]), [[1, 1], [4, 13]], 'bg box then url layer');
+    assert.deepEqual(decoded[0].rect, [0, 0, 100, 60], 'background box rect');
+    assertArrayClose(decoded[0].color, [0.2, 0.2, 0.2, 1], 'background box color');
+    assert.deepEqual(decoded[1].rect, [0, 0, 100, 60], 'url layer rect');
+    assert.equal(decoded[1].textureRef, 4, 'url layer texture ref');
+    assert.equal(decoded[1].texOrAtlasPage, 65536, 'url layer atlas page');
+    assertArrayClose(decoded[1].uvRect, [0, 0, 1, 1], 'url layer uvRect');
+    assert.equal(decoded[1].nodeId, 31, 'url layer node id');
     freeHandle(kernel, result);
   }
 
@@ -781,11 +1034,20 @@ test('abi-v5 parity: backgroundLayers url layers reverse order, mixed gradient+u
       layers: [bgLayer({ kind: 3, gradientRef: 0, imageRef: 1 })],
     }];
     const result = runScene(scene, doc, kernel);
-    assertParity(scene, result, 'single url layer legacy path');
+    assertKernelPlanIntegrity(result, 1, 'single url layer legacy path');
     assert.equal(result.itemCount, 1);
     const meta = decodeImageItems(result);
     assert.equal(meta[0].layerCount, 0);
     assert.equal(meta[0].flags, 0);
+
+    // Legacy word-119 path wins for a single url layer: one background-image
+    // quad without the LAYER flag.
+    const decoded = decodeItemRows(result.items);
+    assert.deepEqual(decoded.map((item) => [item.kind, item.role, item.nodeId]), [[4, 13, 32]], 'legacy image quad');
+    assert.deepEqual(decoded[0].rect, [0, 0, 100, 60], 'legacy quad rect');
+    assert.equal(decoded[0].textureRef, 4, 'legacy quad texture ref');
+    assert.equal(decoded[0].texOrAtlasPage, 65536, 'legacy quad atlas page');
+    assertArrayClose(decoded[0].uvRect, [0, 0, 1, 1], 'legacy quad uvRect');
     freeHandle(kernel, result);
   }
 
@@ -817,9 +1079,17 @@ test('abi-v5 parity: backgroundLayers url layers reverse order, mixed gradient+u
       ],
     }];
     const result = runScene(scene, doc, kernel);
-    assertParity(scene, result, 'all-unresolved multi-url fallback');
+    assertKernelPlanIntegrity(result, 1, 'all-unresolved multi-url fallback');
     assert.equal(result.itemCount, 1);
     assert.equal(result.imageItemCount, 0);
+
+    // Every url layer is unresolved, so only the solid background box paints
+    // and no TEXTURE_QUAD is emitted.
+    const decoded = decodeItemRows(result.items);
+    assert.deepEqual(decoded.map((item) => [item.kind, item.role, item.nodeId]), [[1, 1, 33]], 'background box only');
+    assert.deepEqual(decoded[0].rect, [0, 0, 100, 60], 'background box rect');
+    assertArrayClose(decoded[0].color, [1, 0, 0, 1], 'background box color');
+    assert.equal(result.gradTable.present, false, 'no gradient table');
     freeHandle(kernel, result);
   }
 });
