@@ -29,10 +29,18 @@ function readWasmBytes() {
 }
 
 // Pure-JS minimal legal TrueType font (same construction family as
-// test/air-font/font-shaper.test.mjs): A(65)->glyph1 adv600, V(86)->glyph2
-// adv620, 中(0x4e00)->glyph3 adv1000; hhea ascent800/descent-200/lineGap0;
-// kern (1,2)=-50 units, (2,1)=-30 units. unitsPerEm is parameterizable.
-function buildTestTtf({ unitsPerEm = 1000 } = {}) {
+// test/air-font/font-shaper.test.mjs). Default mapping: A(65)->glyph1 adv600,
+// V(86)->glyph2 adv620, 中(0x4e00)->glyph3 adv1000; hhea
+// ascent800/descent-200/lineGap0; kern (1,2)=-50 units, (2,1)=-30 units.
+// `mappedGlyphs` ([{ codePoint, advance }], ascending code point, glyph id =
+// index + 1) and unitsPerEm are parameterizable; .notdef is glyph 0 adv500.
+function buildTestTtf({ unitsPerEm = 1000, mappedGlyphs = null } = {}) {
+  const glyphs = mappedGlyphs ?? [
+    { codePoint: 65, advance: 600 },
+    { codePoint: 86, advance: 620 },
+    { codePoint: 0x4e00, advance: 1000 },
+  ];
+  const numGlyphs = glyphs.length + 1;
   const pushU16 = (arr, v) => { arr.push((v >>> 8) & 0xff, v & 0xff); };
   const pushI16 = (arr, v) => pushU16(arr, v < 0 ? v + 0x10000 : v);
   const pushU32 = (arr, v) => {
@@ -40,18 +48,25 @@ function buildTestTtf({ unitsPerEm = 1000 } = {}) {
   };
   const bytesOf = (fn) => { const out = []; fn(out); return Uint8Array.from(out); };
   const cmap = bytesOf((b) => {
+    const segments = glyphs.map((g, i) => ({ start: g.codePoint, end: g.codePoint, delta: (i + 1) - g.codePoint }));
+    const segCount = segments.length + 1;
+    const segCountX2 = segCount * 2;
+    const entrySelector = Math.floor(Math.log2(segCount));
+    const searchRange = 2 * (1 << entrySelector);
+    const rangeShift = segCountX2 - searchRange;
     pushU16(b, 0); pushU16(b, 2);
     pushU16(b, 3); pushU16(b, 1); pushU32(b, 20);
     pushU16(b, 0); pushU16(b, 3); pushU32(b, 20);
-    pushU16(b, 4); pushU16(b, 48); pushU16(b, 0);
-    pushU16(b, 8); pushU16(b, 2); pushU16(b, 2); pushU16(b, 0);
-    const starts = [65, 86, 0x4e00];
-    const deltas = [1 - 65, 2 - 86, 3 - 0x4e00];
-    for (const e of [...starts, 0xffff]) pushU16(b, e);
+    pushU16(b, 4); pushU16(b, 16 + segCount * 8); pushU16(b, 0);
+    pushU16(b, segCountX2); pushU16(b, searchRange); pushU16(b, entrySelector); pushU16(b, rangeShift);
+    for (const s of segments) pushU16(b, s.end);
+    pushU16(b, 0xffff);
     pushU16(b, 0);
-    for (const s of [...starts, 0xffff]) pushU16(b, s);
-    for (const d of [...deltas, 1]) pushI16(b, d);
-    for (let i = 0; i < 4; i += 1) pushU16(b, 0);
+    for (const s of segments) pushU16(b, s.start);
+    pushU16(b, 0xffff);
+    for (const s of segments) pushI16(b, s.delta);
+    pushI16(b, 1);
+    for (let i = 0; i < segCount; i += 1) pushU16(b, 0);
   });
   const head = bytesOf((b) => {
     pushU32(b, 0x00010000); pushU32(b, 0x00010000); pushU32(b, 0); pushU32(b, 0x5f0f3cf5);
@@ -66,17 +81,17 @@ function buildTestTtf({ unitsPerEm = 1000 } = {}) {
     pushU16(b, 1000); pushI16(b, 0); pushI16(b, 0); pushI16(b, 1000);
     pushI16(b, 1); pushI16(b, 0); pushI16(b, 0);
     for (let i = 0; i < 4; i += 1) pushI16(b, 0);
-    pushI16(b, 0); pushU16(b, 4);
+    pushI16(b, 0); pushU16(b, numGlyphs);
   });
   const maxp = bytesOf((b) => {
-    pushU32(b, 0x00010000); pushU16(b, 4);
+    pushU32(b, 0x00010000); pushU16(b, numGlyphs);
     for (let i = 0; i < 13; i += 1) pushU16(b, 0);
   });
   const hmtx = bytesOf((b) => {
-    for (const adv of [500, 600, 620, 1000]) { pushU16(b, adv); pushI16(b, 0); }
+    for (const adv of [500, ...glyphs.map((g) => g.advance)]) { pushU16(b, adv); pushI16(b, 0); }
   });
   const loca = bytesOf((b) => {
-    for (let i = 0; i <= 4; i += 1) pushU16(b, 0);
+    for (let i = 0; i <= numGlyphs; i += 1) pushU16(b, 0);
   });
   const kern = bytesOf((b) => {
     pushU16(b, 0); pushU16(b, 1);
@@ -272,6 +287,59 @@ const SYSTEM_FONT_CANDIDATES = [
   '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
   '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
 ];
+
+test('M223 coverage: real mapped glyphs sharing the .notdef advance are covered (fs_glyph_bbox cmap status, no U+E000 sentinel)', () => {
+  // Regression: a PUA code point (U+E000) can be genuinely mapped by a font,
+  // and real glyphs can share its advance. The old advance-vector heuristic
+  // treated U+E000 as an unmapped .notdef probe, so any mapped glyph whose
+  // advance collided with it (e.g. U+23F8/U+23FB in seguisym.ttf) was
+  // misclassified as uncovered. All four glyphs below share advance 2048;
+  // only the cmap mapping distinguishes covered from unmapped.
+  const fontBytes = buildTestTtf({
+    unitsPerEm: 2048,
+    mappedGlyphs: [
+      { codePoint: 0x23f8, advance: 2048 },
+      { codePoint: 0x23fb, advance: 2048 },
+      { codePoint: 0xe000, advance: 2048 },
+    ],
+  });
+  const { bytes, meta } = bakeFontAssetSync({
+    fontBytes,
+    wasmBytes: readWasmBytes(),
+    fontSizePx: 16,
+    codePoints: [0x23f8, 0x23fb, 0xe000, 0x2f00],
+    kernScope: 'none',
+  });
+  const decoded = decodeFontAsset(bytes);
+  assert.equal(codePointInIntervals(decoded.coverageIntervals, 0x23f8), true, 'U+23F8 mapped and covered');
+  assert.equal(codePointInIntervals(decoded.coverageIntervals, 0x23fb), true, 'U+23FB mapped and covered');
+  assert.equal(codePointInIntervals(decoded.coverageIntervals, 0xe000), true, 'U+E000 is mapped by this font, so covered');
+  assert.equal(codePointInIntervals(decoded.coverageIntervals, 0x2f00), false, 'unmapped U+2F00 stays uncovered');
+  assert.equal(meta.coverageProbedCount, 4);
+});
+
+test('M223 coverage: real seguisym.ttf symbol glyphs U+23FB/U+23F8/U+265B are covered (skips without Windows font)', (t) => {
+  const fontPath = 'C:/Windows/Fonts/seguisym.ttf';
+  if (!fs.existsSync(fontPath)) {
+    t.skip(`seguisym.ttf not present at ${fontPath}`);
+    return;
+  }
+  const { bytes } = bakeFontAssetSync({
+    fontPath,
+    wasmBytes: readWasmBytes(),
+    fontSizePx: 16,
+    codePoints: [0x23fb, 0x23f8, 0x265b],
+    kernScope: 'none',
+  });
+  const decoded = decodeFontAsset(bytes);
+  for (const cp of [0x23fb, 0x23f8, 0x265b]) {
+    assert.equal(
+      codePointInIntervals(decoded.coverageIntervals, cp),
+      true,
+      `seguisym U+${cp.toString(16).toUpperCase()} must be covered (coverageIntervals=${JSON.stringify(decoded.coverageIntervals)})`,
+    );
+  }
+});
 
 function locateSystemFont() {
   if (process.env.AUDIT_TEST_FONT) {

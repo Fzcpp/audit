@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createFontShaper } from '../../src/air-font/font-shaper.mjs';
+import { FONT_CORE_GLYPH_BBOX_STATUS } from '../../src/air-font/font-core-adapter.mjs';
 import { buildLineBreakProhibitIntervals } from '../../src/air-font/text-layout.mjs';
 import { encodeFontAsset, decodeFontAsset, fnv1a32Bytes } from './font-asset-format.mjs';
 
@@ -218,31 +219,34 @@ export function selectKernPool(codePoints, kernScope = DEFAULT_FAF1_KERN_SCOPE, 
 }
 
 /**
- * Probe coverage by the only signal the pinned 14-export shaper exposes:
- * the advance the wasm returns. The baked .notdef advance is the reference:
- * a code point is covered iff its (f32-rounded) advance differs from the
- * advance of an unmapped probe. Multiple unmapped probes guard against a
- * font whose .notdef advance coincides with a real glyph's advance at one
- * probe only. Coverage is probed over the sampled code points here; pass
+ * Probe cmap coverage directly from the shaper's `fs_glyph_bbox` mapping
+ * status (unified core ABI v5): status 0 (ok, outlined glyph) and 3 (no
+ * outline) mean the code point is mapped by the face cmap; status 2 means no
+ * glyph is mapped (unmapped / .notdef). Any other status fails closed. This is
+ * an authoritative cmap signal and never infers coverage from advance widths,
+ * so mapped glyphs that happen to share the .notdef advance stay covered.
+ * Coverage is probed over the sampled code points here; pass
  * `options.probeCodePoints` to widen/narrow the probed set explicitly.
  * This is a build-time probe against the real shaper — never a guess.
  */
 function probeCoverageVector(shaper, face, codePoints, fontSizePx) {
-  const unmappedProbes = [0xe000, 0xf8ff, 0x10fffe, 0x1fffe];
-  const notdefValues = unmappedProbes.map((cp) => Math.fround(shaper.getAdvance(face, cp)));
-  const advs = shaper.getAdvances(face, codePoints);
-  if (advs.length !== codePoints.length) {
-    throw new RangeError(`getAdvances returned ${advs.length} advances for ${codePoints.length} code points`);
+  const exportsObj = shaper ? shaper.exports : null;
+  const glyphBBox = exportsObj ? exportsObj.fs_glyph_bbox : undefined;
+  if (typeof glyphBBox !== 'function') {
+    throw new RangeError('bakeFontAsset: font-shaper wasm does not export fs_glyph_bbox; cannot determine cmap coverage');
   }
   const covered = new Array(codePoints.length);
   for (let i = 0; i < codePoints.length; i += 1) {
-    const a = Math.fround(advs[i]);
-    covered[i] = !notdefValues.includes(a);
+    const cp = codePoints[i];
+    const status = glyphBBox.call(exportsObj, cp >>> 0) | 0;
+    if (status === FONT_CORE_GLYPH_BBOX_STATUS.OK || status === FONT_CORE_GLYPH_BBOX_STATUS.NO_OUTLINE) {
+      covered[i] = true;
+    } else if (status === FONT_CORE_GLYPH_BBOX_STATUS.NO_GLYPH) {
+      covered[i] = false;
+    } else {
+      throw new RangeError(`bakeFontAsset: fs_glyph_bbox(U+${cp.toString(16).toUpperCase()}) returned unexpected status ${status}`);
+    }
   }
-  // If every sampled advance equals a .notdef value (a font with a single
-  // advance for everything, or an all-.notdef probe set), coverage cannot
-  // be distinguished from .notdef by this signal; report an empty coverage
-  // rather than fabricate ranges. The advances table itself is still baked.
   return covered;
 }
 
