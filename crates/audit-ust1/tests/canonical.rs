@@ -400,9 +400,11 @@ fn canonical_flag_rejects_unsorted_rows_strings_and_noncanonical_masks() {
     // Canonical flag requires canonical full field masks.
     let empty = encode(&Ust1Document::default()).unwrap();
     let text_mask_word = dir_base(TableKind::TextExtras.index()) + 2;
+    // Empty textExtras tables carry the canonical base mask (bit0 only);
+    // bit1 borderColors is payload-derived and stays clear without rows.
     assert_eq!(
         get_word(&empty, text_mask_word),
-        TEXT_EXTRAS_KNOWN_FIELD_MASK
+        TEXT_EXTRAS_CANONICAL_FIELD_MASK
     );
     let mut canonical_bytes = empty.clone();
     set_word(&mut canonical_bytes, 4, FLAG_CANONICAL_SORTED_ROWS);

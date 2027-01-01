@@ -2521,3 +2521,75 @@ impl ClipTableBuilder {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audit_ust1::{
+        Axis, ImagesRow, Length, SideTables as UstSideTables, TableStylesRow, TextExtrasRow,
+        Ust1Document,
+    };
+
+    fn words_of(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    #[test]
+    fn m674_text_extras_border_colors_bit1_keeps_following_rows_aligned() {
+        let mut tables = UstSideTables::default();
+        tables.text_extras.push(TextExtrasRow {
+            border_colors: [
+                [0.0, 0.0, 0.0, 0.0],
+                [0.5, 0.25, 0.75, 1.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ],
+            ..TextExtrasRow::default()
+        });
+        tables.table_styles.push(TableStylesRow {
+            table_layout: 1,
+            border_collapse: 1,
+            border_spacing_x: Length::new(1, 2.0, 0.0),
+            border_spacing_y: Length::new(1, 3.0, 0.0),
+            border_spacing_count: 2,
+            caption_side: 1,
+            empty_cells: 1,
+        });
+        tables.images.push(ImagesRow {
+            resource_id: 0,
+            intrinsic_width: 4.0,
+            intrinsic_height: 5.0,
+            object_fit: 1,
+            object_position_x: Axis::unset(),
+            object_position_y: Axis::unset(),
+        });
+        let doc = Ust1Document {
+            style_count: 1,
+            strings: Vec::new(),
+            tables,
+        };
+        let bytes = audit_ust1::encode(&doc).expect("encode");
+        let words = words_of(&bytes);
+        let dir_base = 16 + 9 * 6;
+        assert_eq!(words[dir_base + 2], 3, "textExtras mask carries base bit0 + payload bit1");
+        let decoded = decode_side_tables(&words).expect("decode");
+        let extras = &decoded.document.tables.text_extras[0];
+        assert_eq!(extras.border_colors[1], [0.5f32, 0.25, 0.75, 1.0]);
+        assert_eq!(extras.border_colors[0], [0.0, 0.0, 0.0, 0.0]);
+        let ts = &decoded.document.tables.table_styles[0];
+        assert_eq!(ts.table_layout, 1);
+        assert_eq!(ts.border_collapse, 1);
+        assert_eq!(ts.border_spacing_x.value, 2.0);
+        assert_eq!(ts.border_spacing_y.value, 3.0);
+        assert_eq!(ts.border_spacing_count, 2);
+        assert_eq!(ts.caption_side, 1);
+        assert_eq!(ts.empty_cells, 1);
+        let img = &decoded.document.tables.images[0];
+        assert_eq!(img.intrinsic_width, 4.0);
+        assert_eq!(img.intrinsic_height, 5.0);
+        assert_eq!(img.object_fit, 1);
+    }
+}

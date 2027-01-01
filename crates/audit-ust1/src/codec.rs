@@ -109,6 +109,21 @@ pub fn grid_tracks_field_mask(rows: &[GridTracksRow]) -> u32 {
     mask
 }
 
+/// Canonical field mask for a `textExtras` table: base canonical mask `0x01`
+/// plus bit1 `borderColors` when at least one row carries a non-zero side
+/// color.
+pub fn text_extras_field_mask(rows: &[TextExtrasRow]) -> u32 {
+    let mut mask = TEXT_EXTRAS_CANONICAL_FIELD_MASK;
+    if rows.iter().any(|row| {
+        row.border_colors
+            .iter()
+            .any(|color| color.iter().any(|&channel| channel != 0.0))
+    }) {
+        mask |= TEXT_EXTRAS_EXT_BORDER_COLORS;
+    }
+    mask
+}
+
 /// Encode one table row in canonical field order using the given field mask
 /// for optional extension fields. The canonical encoder passes
 /// [`canonical_field_mask`] (all extension fields present), except for
@@ -311,6 +326,11 @@ pub fn encode_row_words(
             push_f32(&mut out, r.flex_basis_px_term, "textExtras.flexBasisPxTerm")?;
             if field_mask_lo & TEXT_EXTRAS_EXT_FONT_CHAIN_ID != 0 {
                 out.push(r.font_chain_id);
+            }
+            if field_mask_lo & TEXT_EXTRAS_EXT_BORDER_COLORS != 0 {
+                for side in &r.border_colors {
+                    push_color(&mut out, side, "textExtras.borderColors")?;
+                }
             }
         }
         (TableKind::TableStyles, SideRowRef::TableStyles(r)) => {
@@ -914,6 +934,15 @@ pub(crate) fn decode_text_extras_row(
     } else {
         0
     };
+    let border_colors = if field_mask_lo & TEXT_EXTRAS_EXT_BORDER_COLORS != 0 {
+        let mut sides = [[0.0f32; 4]; 4];
+        for side in &mut sides {
+            *side = r.color("textExtras.borderColors")?;
+        }
+        sides
+    } else {
+        [[0.0f32; 4]; 4]
+    };
     Ok(TextExtrasRow {
         has_text_stroke,
         text_stroke_width,
@@ -930,6 +959,7 @@ pub(crate) fn decode_text_extras_row(
         flex_basis_value,
         flex_basis_px_term,
         font_chain_id,
+        border_colors,
     })
 }
 

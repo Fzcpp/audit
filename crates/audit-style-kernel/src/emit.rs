@@ -1492,7 +1492,11 @@ fn overflow_wrap_code(keyword: &str) -> Option<u32> {
 
 fn text_extras_row(entry: &ComputedEntry, side_tables: &mut SideTables) -> Result<Option<TextExtrasRow>, NodeError> {
     let flex_kind = entry.flex_class.kind;
-    if entry.box_extras.is_none() && entry.font_family.is_none() && flex_kind == 0 {
+    if entry.box_extras.is_none()
+        && entry.font_family.is_none()
+        && flex_kind == 0
+        && entry.border_side_colors.is_none()
+    {
         return Ok(None);
     }
     let default_extras = values::parse_font_variant_numeric("normal").unwrap_or_default();
@@ -1555,6 +1559,7 @@ fn text_extras_row(entry: &ComputedEntry, side_tables: &mut SideTables) -> Resul
         flex_basis_kind: flex_kind,
         flex_basis_value: entry.flex_class.value,
         flex_basis_px_term: entry.flex_class.px_term,
+        border_colors: entry.border_side_colors,
     }))
 }
 

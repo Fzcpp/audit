@@ -27,7 +27,9 @@ pub mod wasm_abi;
 
 pub use canonical::canonicalize;
 pub use checksum::{compute_checksum, fnv1a32, update_checksum};
-pub use codec::{encode_row_words, grid_tracks_field_mask, SideRowRef};
+pub use codec::{
+    encode_row_words, grid_tracks_field_mask, text_extras_field_mask, SideRowRef,
+};
 pub use constants::*;
 pub use decode::{decode, decode_clearable, decode_with_header, validate_bytes};
 pub use encode::{encode, encode_canonical};

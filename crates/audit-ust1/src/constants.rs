@@ -54,8 +54,19 @@ pub const GRID_PAYLOAD_FIELD_MASK: u32 = GRID_EXT_AUTO_COLUMNS | GRID_EXT_AUTO_R
 
 /// textExtras field-mask bit for the appended `fontChainId` word.
 pub const TEXT_EXTRAS_EXT_FONT_CHAIN_ID: u32 = 1 << 0;
-pub const TEXT_EXTRAS_KNOWN_FIELD_MASK: u32 = TEXT_EXTRAS_EXT_FONT_CHAIN_ID;
-pub const TEXT_EXTRAS_CANONICAL_FIELD_MASK: u32 = TEXT_EXTRAS_KNOWN_FIELD_MASK;
+/// textExtras field-mask bit for the appended 4-side RGBA `borderColors`
+/// words (16 f32: top/right/bottom/left). Payload-derived like gridTracks
+/// autoColumns/autoRows: set in the table mask iff at least one row carries
+/// a non-zero side color.
+pub const TEXT_EXTRAS_EXT_BORDER_COLORS: u32 = 1 << 1;
+pub const TEXT_EXTRAS_KNOWN_FIELD_MASK: u32 =
+    TEXT_EXTRAS_EXT_FONT_CHAIN_ID | TEXT_EXTRAS_EXT_BORDER_COLORS;
+/// Base canonical mask every encoded textExtras table carries (bit0). The
+/// full canonical mask is [`crate::codec::text_extras_field_mask`]: it adds
+/// bit1 from the table payload.
+pub const TEXT_EXTRAS_CANONICAL_FIELD_MASK: u32 = TEXT_EXTRAS_EXT_FONT_CHAIN_ID;
+/// Payload-derived textExtras mask bits (bit1 borderColors).
+pub const TEXT_EXTRAS_PAYLOAD_FIELD_MASK: u32 = TEXT_EXTRAS_EXT_BORDER_COLORS;
 
 /// gridTracks `autoFlow` bits (row | column | dense).
 pub const GRID_AUTO_FLOW_ROW: u32 = 1 << 0;
@@ -213,6 +224,9 @@ pub(crate) const fn min_row_words(kind: TableKind, field_mask: u32) -> usize {
             let mut n = 20;
             if field_mask & TEXT_EXTRAS_EXT_FONT_CHAIN_ID != 0 {
                 n += 1;
+            }
+            if field_mask & TEXT_EXTRAS_EXT_BORDER_COLORS != 0 {
+                n += 16;
             }
             n
         }

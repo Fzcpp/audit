@@ -348,6 +348,10 @@ pub(crate) struct ComputedEntry {
     /// em/% value is the node's own computed value rather than an inherited
     /// declaration re-folded against this node's font-size.
     pub word_spacing_declared: bool,
+    /// M674: non-uniform four-side border RGBA (f64 0..1, top/right/bottom/
+    /// left) when the node paints per-side border colors; None keeps the
+    /// single border color path.
+    pub border_side_colors: Option<[[f64; 4]; 4]>,
 }
 
 /// Rev2 extras-only slot payload (mirrors JS `packStyleRecordV2Rev2Extras`).
@@ -400,6 +404,7 @@ impl Default for ComputedEntry {
             is_selection_pseudo: false,
             z_index_kind: Z_KIND_AUTO,
             word_spacing_declared: false,
+            border_side_colors: None,
         }
     }
 }
@@ -2055,6 +2060,49 @@ fn border_side_style(effective: &BTreeMap<String, String>, side: &str) -> String
     "none".to_string()
 }
 
+/// M674: four-side border RGBA in [top, right, bottom, left] order when the
+/// sides are not visually uniform (transparent sides compare equal as all
+/// zero; dashed/dotted/complex border styles stay on the single-color path).
+/// Returns None when uniform or unsupported.
+fn resolve_border_side_colors(
+    effective: &BTreeMap<String, String>,
+    current: Color,
+    rec: &LegacyRecord,
+) -> Option<[[f64; 4]; 4]> {
+    let width_slots = [L_BT, L_BR, L_BB, L_BL];
+    let sides = ["top", "right", "bottom", "left"];
+    let mut colors = [[0.0f64; 4]; 4];
+    for (i, side) in sides.iter().enumerate() {
+        let style = border_side_style(effective, side);
+        match style.as_str() {
+            "none" | "hidden" => continue,
+            "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset" => return None,
+            _ => {}
+        }
+        let width = rec.read_f32(width_slots[i]) as f64;
+        if !(width > 0.0) {
+            continue;
+        }
+        let prop = format!("border-{side}-color");
+        let raw = effective
+            .get(&prop)
+            .or_else(|| effective.get("border-color"));
+        let Some(raw) = raw else { continue };
+        let Some(c) = parse_color(raw, Some(current)) else {
+            return None;
+        };
+        let rgba = [c.r, c.g, c.b, c.a];
+        if rgba[3] > 0.0 {
+            colors[i] = rgba;
+        }
+    }
+    let first = colors[0];
+    if colors[1..].iter().all(|c| *c == first) {
+        return None;
+    }
+    Some(colors)
+}
+
 fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
     let ResolveNodeInput { table, tree, index, env, node_index, parent, source } = input;
     let viewport_w = tree.viewport_w;
@@ -2703,6 +2751,9 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             rec.write_f32(*slot, px);
         }
     }
+    // M674: four-side border colors carrier for UST1 textExtras fieldMask bit1.
+    entry.border_side_colors = resolve_border_side_colors(&effective, entry.color, &rec);
+
     for (prop, (_, px)) in &calc_lengths {
         let margin_slot = match prop.as_str() {
             "left" => L_ML,

@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use crate::codec::{encode_row_words, grid_tracks_field_mask, SideRowRef};
+use crate::codec::{
+    encode_row_words, grid_tracks_field_mask, text_extras_field_mask, SideRowRef,
+};
 use crate::constants::*;
 use crate::error::Ust1Error;
 use crate::types::*;
@@ -74,6 +76,8 @@ pub(crate) fn validate_tables(
         let mut seen: BTreeSet<Vec<u32>> = BTreeSet::new();
         let dup_mask = if kind == TableKind::GridTracks {
             grid_tracks_field_mask(&tables.grid_tracks)
+        } else if kind == TableKind::TextExtras {
+            text_extras_field_mask(&tables.text_extras)
         } else {
             canonical_field_mask(kind)
         };
@@ -1258,6 +1262,9 @@ fn validate_text_extras(row: &TextExtrasRow, ctx: &RefCtx) -> Result<(), Ust1Err
     }
     check_color(&row.text_stroke_color, "textExtras.textStrokeColor")?;
     check_color(&row.text_fill_color, "textExtras.textFillColor")?;
+    for side in &row.border_colors {
+        check_color(side, "textExtras.borderColors")?;
+    }
     let mask = row.font_variant_numeric_mask;
     if mask & !FONT_VARIANT_NUMERIC_KNOWN != 0 {
         return Err(Ust1Error::InvalidEnum {
