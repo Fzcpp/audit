@@ -1,9 +1,12 @@
-// M478 STENCILPERF: drawClipped must not poll the full ~27-param ambient GL
-// snapshot per clipped item. The hot path now reads only the fields mask-build,
-// stencil writes and scissor hooks can mutate (colorMask, the five capability
-// bits, STENCIL_WRITEMASK, front stencil func/op, back-face stencil state when
+// M478 STENCILPERF: drawClipped must not poll the full ambient GL snapshot per
+// clipped item. The hot path reads only the fields mask-build, stencil writes
+// and scissor hooks can mutate (colorMask, the five capability bits,
+// STENCIL_WRITEMASK, front stencil func/op, back-face stencil state when
 // readable; SCISSOR_BOX only when a hook is installed), and the exported
-// captureGlState/restoreGlState pair keeps its standalone contract.
+// captureGlState/restoreGlState pair keeps its standalone contract. It reduces
+// per-drawClipped getParameter reads from 16 to 15 on back-readable GL and
+// eliminates stencil*Separate replays when back matches front while restoring
+// back-face state losslessly.
 //
 // Invariants under test (R1: the fake GL models FRONT and BACK stencil faces
 // separately so a missing back-face restore is observable):
@@ -226,16 +229,17 @@ test('M478 drawClipped lean snapshot: back == front runs zero stencil*Separate c
     const perBox = gl.counts.getParameter - before;
     if (i === 0) firstBoxGetParameter = perBox;
     totalGetParameter += perBox;
-    assert.ok(perBox <= 16, `box ${i}: back-readable lean snapshot must query at most 16 getParameter, got ${perBox}`);
+    assert.ok(perBox <= 15, `box ${i}: back-readable lean snapshot must query at most 15 getParameter (legacy baseline is 16), got ${perBox}`);
     assert.equal(perBox, firstBoxGetParameter, `box ${i}: query count is constant (no per-box growth)`);
     assert.deepEqual(gl.snapshot(), baseline, `box ${i}: ambient state restored byte-identically`);
     assert.equal(stack.getState().depth, 0);
   }
   assert.equal(gl.counts.separate, 0, 'back == front must issue zero stencil*Separate calls');
-  assert.ok(totalGetParameter <= 10 * 16, `10 boxes stay bounded (got ${totalGetParameter})`);
-  // Legacy full captureGlState read 17 params per box on this context (10 front
-  // + 7 back), so the lean path must stay strictly below that.
-  assert.ok(firstBoxGetParameter < 17, `lean path (${firstBoxGetParameter}) must beat the legacy 17-param snapshot`);
+  assert.ok(totalGetParameter <= 10 * 15, `10 boxes stay bounded (got ${totalGetParameter})`);
+  // Legacy full captureGlState read 16 params per box on this context (9 front
+  // numeric + colorMask + 5 caps + 7 back, minus isEnabled caps), so the lean
+  // path must stay strictly below that.
+  assert.ok(firstBoxGetParameter < 16, `lean path (${firstBoxGetParameter}) must beat the legacy 16-param snapshot`);
 });
 
 test('M478 drawClipped lean snapshot: back-unreadable context stays at <= 10 getParameter per box', () => {
