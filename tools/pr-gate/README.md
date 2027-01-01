@@ -2,7 +2,7 @@
 
 本目录只放仓库侧门禁与桥接文件（模板、CODEOWNERS、workflow、纯 Node 门脚本与桥接脚本及其单测），不改产品运行时代码。
 
-**当前集成拓扑（ADR-027 / ADR-033）**：仓根即 audit 内容根（`src/`、`crates/`、`test/`、`tools/`、`docs/`、`AGENTS.md` 直接在仓库根下，无外层目录包裹）。日常开发由 Tower 在本地基分支 `audit-tower-base` 上经独立评审与 `tower.merge` 串行合入，随后由 Chief 直推 `audit-tower-base:main` 到 `Fzcpp/audit`；GitHub PR 流程（含 `pr-bridge.mjs`）是可选的评审/发布路径。`pr-gate.yml` 同时响应 `push` 到 `main`、`workflow_dispatch` 与 `pull_request`：Chief 直推 `main` 会触发真实 post-push CI（`kernel-gate` 必跑，直接校验 committed `dist-v5` 统一核心），不再依赖 PR 标签或 PR 正文。
+**当前集成拓扑（ADR-027 / ADR-033）**：仓根即 audit 内容根（`src/`、`crates/`、`test/`、`tools/`、`docs/`、`AGENTS.md` 直接在仓库根下，无外层目录包裹）。日常开发由 Tower 在本地基分支 `audit-tower-base` 上经独立评审与 `tower.merge` 串行合入，随后由 Chief 直推 `audit-tower-base:main` 到 `Fzcpp/audit`；GitHub PR 流程（含 `pr-bridge.mjs`）是可选的评审/发布路径。`pr-gate.yml` 同时响应 `push` 到 `main`、`workflow_dispatch` 与 `pull_request`：Chief 直推 `main` 会触发真实 post-push CI（`kernel-gate` 必跑，直接校验 committed `dist` 统一核心），不再依赖 PR 标签或 PR 正文。
 
 ## 文件清单
 
@@ -10,7 +10,7 @@
 | --- | --- |
 | `.github/pull_request_template.md` | PR 必填项：mission 编号、scope 路径、基线 commit、定向测试命令与真实退出码、硬门未改声明、证据分层标签【代码实证】【估算/推断】【未证实待验】 |
 | `.github/CODEOWNERS` | 按 `src/`、`tools/`、`test/`、`crates/`、`.github/` 分工占位，owner 用 `@Fzcpp`（已删除的顶层 `kernel/` 目录不再单列，见下方 M150 注） |
-| `.github/workflows/pr-gate.yml` | 触发：`pull_request` 到 `main` 与 `release/**`（含 `paths` 过滤：`src/**`、`tools/**`、`test/**`、`.github/**`、`crates/**`、`docs/**`、`reports/**`、`README.md`、`AGENTS.md`）、`push` 到 `main`（无 `paths` 过滤，保证 Chief 直推 `main` 必触发 post-push CI）与 `workflow_dispatch`。三个 job：`scope-guard`（读取 PR 文件清单与 PR 正文 Scope 的步骤带 `if: github.event_name == 'pull_request'`，非 PR 事件跳过）；`directed-tests`（PR 事件按 PR diff 取清单，`push` 事件按 `git diff ${{ github.event.before }} ${{ github.sha }}` 取清单，均执行定向测试，无映射走 `smoke` 兜底，`kernel-gate` `needs: directed-tests`）；`kernel-gate`（在 PR、push、workflow_dispatch 上均运行，直接校验 committed `dist-v5` ABI 5 统一核心） |
+| `.github/workflows/pr-gate.yml` | 触发：`pull_request` 到 `main` 与 `release/**`（含 `paths` 过滤：`src/**`、`tools/**`、`test/**`、`.github/**`、`crates/**`、`docs/**`、`reports/**`、`README.md`、`AGENTS.md`）、`push` 到 `main`（无 `paths` 过滤，保证 Chief 直推 `main` 必触发 post-push CI）与 `workflow_dispatch`。三个 job：`scope-guard`（读取 PR 文件清单与 PR 正文 Scope 的步骤带 `if: github.event_name == 'pull_request'`，非 PR 事件跳过）；`directed-tests`（PR 事件按 PR diff 取清单，`push` 事件按 `git diff ${{ github.event.before }} ${{ github.sha }}` 取清单，均执行定向测试，无映射走 `smoke` 兜底，`kernel-gate` `needs: directed-tests`）；`kernel-gate`（在 PR、push、workflow_dispatch 上均运行，直接校验 committed `dist` ABI 5 统一核心） |
 | `tools/pr-gate/scope-check.mjs` | 纯 Node scope-guard：比对 PR diff 文件清单与 PR 正文 Scope 段（或 `--scope` 入参），超出声明 scope 或混入污染类文件直接失败（退出码 1） |
 | `tools/pr-gate/directed-tests.mjs` | 纯 Node 定向测试：按改动路径映射到对应 `test/` 子目录单进程执行，透传子进程真实退出码；跨模块消费方/契约测试走 `PATH_TEST_MAP` 精确补充（M282，与默认同名目录映射取并集，死路径 fail-closed）；`crates/<crate>/**` 走显式 `CRATE_TEST_MAP`（test 目录 + 该 crate 的 `cargo test` 命令，未登记 crate 直接抛错/非零退出，不静默兜底）；无映射路径跑 `test/smoke.test.mjs` 兜底；`--cargo` 可先执行改动 crate 的 `cargo test` 再跑 Node 测试 |
 | `test/pr-gate/*.test.mjs` | 上述两个脚本的单测（超 scope、映射缺失、正常三类用例）；`node --test` 自动发现，不改 `package.json` |
@@ -48,7 +48,7 @@ CI 中 `scope-guard` job（仅 `pull_request` 事件执行）的取数优先级�
 
 内核 / crate 路径映射（M1418 补 Rust 改动曾只跑 smoke 的缺口；M150 按现行 crate/测试目录逐项复核；M217 枚举 `crates/` 全部 11 个 crate 改为显式 `CRATE_TEST_MAP` 登记，逐项附该 crate 的 `cargo test` 命令建模）：
 
-> 退役注记：顶层 `kernel/` 目录（含旧 JS 绑定 `kernel/session.mjs`）与 `src/font-shaper-rs/` 均已物理删除，不再出现在 workflow `paths` 触发过滤与下表映射中；改动若落在已删除的 `kernel/**` 路径上只会走 `unmapped→smoke` 兜底并上报（见 `test/pr-gate/directed-tests.test.mjs` 的退役用例），布局绑定测试集为 `test/kernel/**`，字体绑定测试为 `test/air-font/**`。统一核心只保留 ABI 5（`dist-v5`），`cargo test` 直接跑默认统一核心构建（kernel feature 闭包固定在 `[dependencies]` features，无 `--features abi-v5` meta-feature）。
+> 退役注记：顶层 `kernel/` 目录（含旧 JS 绑定 `kernel/session.mjs`）与 `src/font-shaper-rs/` 均已物理删除，不再出现在 workflow `paths` 触发过滤与下表映射中；改动若落在已删除的 `kernel/**` 路径上只会走 `unmapped→smoke` 兜底并上报（见 `test/pr-gate/directed-tests.test.mjs` 的退役用例），布局绑定测试集为 `test/kernel/**`，字体绑定测试为 `test/air-font/**`。统一核心只保留 ABI 5（`dist`），`cargo test` 直接跑默认统一核心构建（kernel feature 闭包固定在 `[dependencies]` features，无 `--features abi-v5` meta-feature）。
 
 | 改动路径 | 定向测试集 | 建模的 cargo test 命令（`--cargo` 执行） |
 | --- | --- | --- |
@@ -57,7 +57,7 @@ CI 中 `scope-guard` job（仅 `pull_request` 事件执行）的取数优先级�
 | `crates/audit-font-metrics/**` | `test/air-font/**` | `cargo test --offline --locked --manifest-path crates/audit-font-metrics/Cargo.toml` |
 | `crates/audit-style-kernel/**` | `test/air-style-kernel/**` | `cargo test --offline --locked --manifest-path crates/audit-style-kernel/Cargo.toml` |
 | `crates/audit-render-plan-kernel/**` | `test/air-render-plan-kernel/**` | `cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Cargo.toml` |
-| `crates/audit-core/**`（含 `dist-v5/**`、`scripts/**`） | `test/air-kernel-core/**` + `test/air-core-gate/**` + `test/air-style-kernel/**` + `test/air-render-plan-kernel/**`（统一核心聚合 layout/style/render/font 等命名空间，自身门之外连带 style/render 两域；`dist-v5/**` 与 `scripts/**` 覆盖 `core-v5-dist-pin.test.mjs`、`abi5-tooling.test.mjs`、`core-abi-v5-acceptance.test.mjs`、`core-abi5-no-legacy-aliases.test.mjs` 与 `handoff-segments.test.mjs`） | `cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml` |
+| `crates/audit-core/**`（含 `dist/**`、`scripts/**`） | `test/air-kernel-core/**` + `test/air-core-gate/**` + `test/air-style-kernel/**` + `test/air-render-plan-kernel/**`（统一核心聚合 layout/style/render/font 等命名空间，自身门之外连带 style/render 两域；`dist/**` 与 `scripts/**` 覆盖 `core-v5-dist-pin.test.mjs`、`abi5-tooling.test.mjs`、`core-abi-v5-acceptance.test.mjs`、`core-abi5-no-legacy-aliases.test.mjs` 与 `handoff-segments.test.mjs`） | `cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml` |
 | `crates/audit-svg-kernel/**` | `test/air-svg-kernel/**` | `cargo test --offline --locked --manifest-path crates/audit-svg-kernel/Cargo.toml` |
 | `crates/audit-hit-kernel/**` | `test/air-hit-kernel/**` | `cargo test --offline --locked --manifest-path crates/audit-hit-kernel/Cargo.toml` |
 | `crates/audit-anim-kernel/**` | `test/air-anim-kernel/**` | `cargo test --offline --locked --manifest-path crates/audit-anim-kernel/Cargo.toml` |
@@ -84,18 +84,18 @@ M282 审计 `CRATE_TEST_MAP`（11 个 crate 与 `crates/` 目录逐项一致、C
 | `tools/wx-build/**` | `platform-wx`（目录） | 无 `test/wx-build` 目录，此前落 smoke 兜底；补齐 34 个 platform-wx 测试 |
 | `tools/mountir/**` | `m1-gate/m373-formal-window-drivers.test.mjs`、`m1-gate/m470-boot-prewarm-bundle.test.mjs`、`m2/m361-remote-worker-pageerror.test.mjs` | 无 `test/mountir` 目录，此前落 smoke 兜底；补齐直接 import 的 formal-gate 消费测试 |
 
-现行统一核心测试归属（已由 `CRATE_TEST_MAP` 目录映射覆盖，单测显式断言）：`crates/audit-core` 的 `dist-v5/**` 与 `scripts/**` → `test/air-core-gate/core-v5-dist-pin.test.mjs` + `test/air-core-gate/abi5-tooling.test.mjs` + `test/air-kernel-core/core-abi-v5-acceptance.test.mjs` + `test/air-kernel-core/handoff-segments.test.mjs`；`crates/audit-layout-kernel/**` → `test/kernel/**` + `test/air-layout/**`；`crates/audit-render-plan-kernel/**` → `test/air-render-plan-kernel/pseudo.test.mjs` 等；`src/air-style/kernel-*.mjs` → `test/air-style/kernel-*.test.mjs`（`kernel-tree-encode.mjs` 另追加 `air-kernel-core/m545-core-ext-exports.test.mjs`）。未知 crate 仍 fail-closed（不新增兜底）。
+现行统一核心测试归属（已由 `CRATE_TEST_MAP` 目录映射覆盖，单测显式断言）：`crates/audit-core` 的 `dist/**` 与 `scripts/**` → `test/air-core-gate/core-v5-dist-pin.test.mjs` + `test/air-core-gate/abi5-tooling.test.mjs` + `test/air-kernel-core/core-abi-v5-acceptance.test.mjs` + `test/air-kernel-core/handoff-segments.test.mjs`；`crates/audit-layout-kernel/**` → `test/kernel/**` + `test/air-layout/**`；`crates/audit-render-plan-kernel/**` → `test/air-render-plan-kernel/pseudo.test.mjs` 等；`src/air-style/kernel-*.mjs` → `test/air-style/kernel-*.test.mjs`（`kernel-tree-encode.mjs` 另追加 `air-kernel-core/m545-core-ext-exports.test.mjs`）。未知 crate 仍 fail-closed（不新增兜底）。
 
-### `kernel-gate`：dist-v5 ABI 5 统一核心直接门
+### `kernel-gate`：dist ABI 5 统一核心直接门
 
 `kernel-gate`（`needs: directed-tests`，`timeout-minutes: 15`）在 `pull_request`、`push`（`main`）与 `workflow_dispatch` 三种事件上都运行，不读取任何 `github.event.pull_request.*` 字段。它用 `rustup run stable cargo` 显式指定 stable 工具链，依次执行：
 
 1. `cargo test --offline --locked --manifest-path crates/audit-layout-kernel/Cargo.toml`（布局内核 Rust 单测）；
 2. `cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml`（统一核心 ABI 5 profile Rust 单测；kernel feature 闭包由 `[dependencies]` features 直接启用，默认构建即统一核心，无 `--features abi-v5`）；
-3. 直接对**已提交** `crates/audit-core/dist-v5/audit_core.wasm` 跑 `node crates/audit-core/scripts/verify-wasm.mjs crates/audit-core/dist-v5/audit_core.wasm --abi 5`（291 导出 = 288 函数 + `memory`/`__data_end`/`__heap_base`、0 imports、`air_core_abi_version() === 5`、`air_core_capabilities() === 0x7ffffffe`）与 `node tools/air-core-gate/check-core.mjs crates/audit-core/dist-v5/audit_core.wasm --abi 5 --br-required`（fail-closed 全量门 + 强制 `.wasm.br` 双生存在且 Brotli 往返字节一致）；
-4. 用内联 Node 脚本直接实例化 committed `crates/audit-core/dist-v5/audit_core.wasm`，断言 `air_core_abi_version() === 5`、`air_core_capabilities() === 0x7ffffffe`、`air_layout_abi_version() === 2`、非零 `air_layout_*` 导出存在、关键 layout 导出齐全且无 `audit_*` 旧导出，并实测 `air_layout_session_new()` 返回非零句柄后释放。冒烟不再依赖独立 `audit-layout-kernel` 的 `dist/` 或 `target/` wasm（独立 layout 产物将在后续清理波次删除），也不比跨路径构建字节哈希。
+3. 直接对**已提交** `crates/audit-core/dist/audit_core.wasm` 跑 `node crates/audit-core/scripts/verify-wasm.mjs crates/audit-core/dist/audit_core.wasm --abi 5`（322 导出 = 321 函数 + `memory`、0 globals、0 imports、`air_core_abi_version() === 5`、`air_core_capabilities() === 0x7ffffffe`）与 `node tools/air-core-gate/check-core.mjs crates/audit-core/dist/audit_core.wasm --abi 5 --br-required`（fail-closed 全量门 + 强制 `.wasm.br` 双生存在且 Brotli 往返字节一致）；
+4. 用内联 Node 脚本直接实例化 committed `crates/audit-core/dist/audit_core.wasm`，断言 `air_core_abi_version() === 5`、`air_core_capabilities() === 0x7ffffffe`、`air_layout_abi_version() === 2`、非零 `air_layout_*` 导出存在、关键 layout 导出齐全且无 `audit_*` 旧导出，并实测 `air_layout_session_new()` 返回非零句柄后释放。冒烟直接以 committed `crates/audit-core/dist/audit_core.wasm` 为唯一内核来源（不依赖独立 `audit-layout-kernel` 的 wasm 产物），也不比跨路径构建字节哈希。
 
-**为什么 CI 不重跑 `build-wasm.mjs --deterministic`**：该构建脚本只写 `dist-v5/*.wasm` 而不重打包 `.wasm.br` 与 `wasm-core-pack.manifest.json`，在 CI 里覆盖 `.wasm` 会留下与旧 `.br` 不一致的双生；本门直接对仓库提交的 `dist-v5` 三件套做一致性与导出面校验，保证入库产物本身为真。
+**为什么 CI 不重跑 `build-wasm.mjs --deterministic`**：该构建脚本只写 `dist/*.wasm` 而不重打包 `.wasm.br` 与 `wasm-core-pack.manifest.json`，在 CI 里覆盖 `.wasm` 会留下与旧 `.br` 不一致的双生；本门直接对仓库提交的 `dist` 三件套做一致性与导出面校验，保证入库产物本身为真。
 
 ## 分支与集成约定（ADR-033 日常 Tower 集成 + 可选 PR / release 路径）
 
@@ -126,7 +126,7 @@ PR 标签是第一阶段的可见状态机，含义与 Tower 内部状态一一�
 
 1. `scope-guard` job PASS：全部改动文件落在 PR 正文 Scope 声明内，无污染类文件混入。
 2. `directed-tests` job 真实退出码 0（单进程 `--test-concurrency=1`，输出含真实 pass/fail 数）。
-2b. `kernel-gate` job PASS：layout 与 core（默认统一核心，无 `--features`）cargo test 通过，committed `dist-v5` 通过 `verify-wasm --abi 5`、`check-core --abi 5 --br-required` 与内嵌 layout 导出冒烟。
+2b. `kernel-gate` job PASS：layout 与 core（默认统一核心，无 `--features`）cargo test 通过，committed `dist` 通过 `verify-wasm --abi 5`、`check-core --abi 5 --br-required` 与内嵌 layout 导出冒烟。
 3. PR 正文必填项齐全（mission 编号、基线 commit、定向测试命令与真实退出码、硬门未改声明、证据分层标签），且基线 commit 可定位。
 4. 评审结论 `review-clean`：第一阶段以标签门为准——评审人确认无阻断意见后PR 须带有 `review-clean` 结论（Tower 评审通过回写到 PR 标签语义即 `ready-to-merge` 的评审分量）。原生 GitHub Approve 双人评审待引入独立 bot 账号后升级：届时把「评审 clean 标签」替换为「至少 1 名非作者 Approve + CODEOWNERS 覆盖路径评审」，分支保护开启 required reviews。本阶段不伪造 Approve、不自批（作者==owner 的单人仓现状下，双人评审无法真实成立，故以标签门替代并明示升级条件）【未证实待验：独立 bot 账号接入后的分支保护配置需在内层仓实测】。
 5. 串行：合入 `main`（或 `release/vX.Y` backport PR）的合并队列同一时刻只放行一个 PR；入队后若基线分支推进导致冲突或 CI 变红，自动摘除 `ready-to-merge` 回 `ci-failing`/`changes-requested`，重新全绿后再入队。

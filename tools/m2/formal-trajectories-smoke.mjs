@@ -232,7 +232,7 @@ export function normalizeSmokeGames(raw) {
   return out;
 }
 
-// Refuses anything under audit/reports/ (out/ only), with realpath +
+// Refuses anything under reports/ (out/ only), with realpath +
 // Windows case-fold, reusing the M343 guard.
 export function resolveFormalSmokeOutDir(outDir) {
   return resolveOutDir(outDir || DEFAULT_OUT_DIR);
@@ -532,7 +532,7 @@ async function runSmokeGame(options) {
   const stepDiagnostics = [];
   const travel = {};
   const travelDiagnostics = {
-    note: '单臂原版（native）Chrome smoke：不运行 audit/opt-in 臂；成对比值型 travel 断言（native/audit pair）无测量值时保持缺失并 fail-closed，绝不填自比值。',
+    note: '单臂原版（native）Chrome smoke：不运行 opt-in 臂；成对比值型 travel 断言（native/audit pair）无测量值时保持缺失并 fail-closed，绝不填自比值。',
     measured: {},
     assertions: {},
   };

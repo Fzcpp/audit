@@ -946,7 +946,7 @@ async function probeGame({ browser, gameId, env, opts, m0aResults, playwrightInf
           'el.style.<prop> = 命名属性赋值、el.hidden = 与直接改 className 属性反射不经 setProperty/setAttribute 包装器，只由 MutationObserver 的属性变更计数反映；MutationObserver 可能漏掉观察器挂载前的初始解析 DOM 构建。',
           'textContent/classList/style.setProperty/setAttribute 按目标或属性名聚合，超 120 个 key 归入 __other__，仍计入层级总数守恒。',
           'rAF 分桶（rafBuckets）由探针在 MutationObserver/写入待刷时调用 requestAnimationFrame 触发，可能把多个游戏 rAF 帧合并进同一桶；逐帧均值以总调用数除以按源码每帧 10 次 --p 反推的游戏帧数（inferredGameFramesFromTenPWrites）为准，不把桶数当帧数。',
-          'M0a 模板索引来自 audit/reports/m0a/m0a-results.json 的 topTemplates（clash-royale 11/11、boxhead 24/24 完整）；形态匹配只比较拓扑与静态 class，不证明计算样式/布局/像素等价。',
+          'M0a 模板索引来自 reports/m0a/m0a-results.json 的 topTemplates（clash-royale 11/11、boxhead 24/24 完整）；形态匹配只比较拓扑与静态 class，不证明计算样式/布局/像素等价。',
           'L1/L2/L3 归类为基于来源栈与 API 语义的【估算】，不是 IR 实现运行结果；M1 需用显式 mountIR 原型实测 kernel_step/measureText/单槽耗时与盒/像素门。',
           '原版站点构建：games/<id>/site 为只读输入，未改游戏源码、未注入 typora 兼容层。',
         ],
@@ -959,7 +959,7 @@ async function probeGame({ browser, gameId, env, opts, m0aResults, playwrightInf
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
-    console.log('Usage: node audit/tools/m0b/run-probe.mjs [--games clash-royale,boxhead] [--games-root DIR] [--typora-root DIR] [--out DIR] [--battle-ms 10000] [--in-game-ms 10000] [--generated-at YYYY-MM-DD]');
+    console.log('Usage: node tools/m0b/run-probe.mjs [--games clash-royale,boxhead] [--games-root DIR] [--typora-root DIR] [--out DIR] [--battle-ms 10000] [--in-game-ms 10000] [--generated-at YYYY-MM-DD]');
     return;
   }
   const generatedAt = opts.generatedAt || localDateStamp();
