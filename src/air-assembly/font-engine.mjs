@@ -904,19 +904,19 @@ const SHORTHAND_MEMO_NULL_RESULT = Object.freeze({ miss: true });
 
 function readStyleFieldsForMemo(s, keys) {
   let out = '';
-  for (let i = 0; i < keys.length; i += 1) {
-    let raw;
-    try {
-      raw = s[keys[i]];
-    } catch (_readError) {
-      return null;
+  let i = 0;
+  try {
+    for (; i < keys.length; i += 1) {
+      const raw = s[keys[i]];
+      // An explicit `undefined` is read as absent by every descriptor/shorthand reader, so
+      // omitting it keeps the fingerprint injective without emitting `key=u;` padding.
+      if (raw === undefined) continue;
+      const tag = memoTag(raw);
+      if (tag === null) return null;
+      out += `${keys[i]}=${tag.length}#${tag};`;
     }
-    // An explicit `undefined` is read as absent by every descriptor/shorthand reader, so
-    // omitting it keeps the fingerprint injective without emitting `key=u;` padding.
-    if (raw === undefined) continue;
-    const tag = memoTag(raw);
-    if (tag === null) return null;
-    out += `${keys[i]}=${tag.length}#${tag};`;
+  } catch (_readError) {
+    return null;
   }
   return out;
 }
@@ -1216,27 +1216,37 @@ function cloneDescriptor(descriptor) {
   };
 }
 
-export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSizePx = 16) {
+// Internal read-only template cache: hot per-glyph advance/kern lookups reuse the frozen
+// descriptor entry (and its already-computed fingerprint key) without cloneDescriptor/spread work.
+function descriptorMemoEntry(style, defaultFamily, defaultSizePx) {
   const fingerprint = descriptorFingerprint(style, defaultFamily, defaultSizePx);
   if (fingerprint !== null && fingerprint.length <= 2048) {
     const cached = descriptorMemo.get(fingerprint);
     if (cached !== undefined) {
       parseMemoStats.descriptor.hits += 1;
-      return cloneDescriptor(cached);
+      return cached;
     }
     parseMemoStats.descriptor.misses += 1;
     const computed = computeFontDescriptorFromStyle(style, defaultFamily, defaultSizePx);
-    // Cache a fresh frozen snapshot so the returned `computed` stays unfrozen (same
-    // mutability on a miss as on a cache hit).
     const stored = Object.freeze({
       ...computed,
       familyList: computed.familyList === null ? null : Object.freeze(computed.familyList.slice()),
     });
-    memoStoreBounded(descriptorMemo, fingerprint, stored, PARSE_MEMO_LIMIT);
+    const entry = { spec: stored, fingerprint };
+    memoStoreBounded(descriptorMemo, fingerprint, entry, PARSE_MEMO_LIMIT);
     parseMemoStats.descriptor.size = descriptorMemo.size;
-    return computed;
+    return entry;
   }
-  return computeFontDescriptorFromStyle(style, defaultFamily, defaultSizePx);
+  const computed = computeFontDescriptorFromStyle(style, defaultFamily, defaultSizePx);
+  return {
+    spec: Object.freeze({ ...computed, familyList: computed.familyList === null ? null : Object.freeze(computed.familyList) }),
+    fingerprint: null,
+  };
+}
+
+// Public callers get a fresh unfrozen descriptor (and mutable familyList) on both miss and hit.
+export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSizePx = 16) {
+  return cloneDescriptor(descriptorMemoEntry(style, defaultFamily, defaultSizePx).spec);
 }
 
 function computeFontDescriptorFromStyle(style, defaultFamily, defaultSizePx) {
@@ -1942,7 +1952,7 @@ export function createAssemblyFontEngine(options = {}) {
     if (!multiFace || !Array.isArray(multiFace.faces)) return null;
     if (!isSymbolRescueCodePoint(cp)) return null;
     const requestedSpec = requestedFace && typeof requestedFace === 'object'
-      ? fontDescriptorFromStyle(requestedFace, defaultFamily, defaultSizePx)
+      ? descriptorMemoEntry(requestedFace, defaultFamily, defaultSizePx).spec
       : null;
     const requestedWeight = requestedSpec ? requestedSpec.weight : 400;
     const requestedStyle = requestedSpec ? requestedStyleBase(requestedSpec.style) : 'normal';
@@ -1998,7 +2008,7 @@ export function createAssemblyFontEngine(options = {}) {
   // Resolves the chain of registered faces for a font descriptor (requested family list first,
   // configured fallback chain appended). Multi-face mode only.
   function multiChainFor(font) {
-    const spec = fontDescriptorFromStyle(font, defaultFamily, defaultSizePx);
+    const spec = descriptorMemoEntry(font, defaultFamily, defaultSizePx).spec;
     const rawFamily = familyListInputOf(font);
     const chain = multiResolver.chainFor(
       rawFamily !== undefined ? rawFamily : spec.family,
@@ -2011,7 +2021,9 @@ export function createAssemblyFontEngine(options = {}) {
   // Maps a requested descriptor to an open face family when possible; CSS families that were
   // never loaded fall back to the assembly's registered face so metrics stay deterministic.
   function resolveFaceSpec(face) {
-    const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+    // resolveFaceSpec returns fresh descriptor objects on every branch, so reading
+    // the frozen internal template here never leaks frozen objects to callers.
+    const spec = descriptorMemoEntry(face, defaultFamily, defaultSizePx).spec;
     const rawFamily = familyListInputOf(face);
     const requested = firstFontFamilyName(rawFamily !== undefined ? rawFamily : '');
     if (multiResolver) {
@@ -2048,7 +2060,7 @@ export function createAssemblyFontEngine(options = {}) {
   // non-existent family name.
   function resolveRasterFont(font, codePoint) {
     const input = font && typeof font === 'object' ? font : {};
-    const spec = fontDescriptorFromStyle(input, defaultFamily, defaultSizePx);
+    const spec = descriptorMemoEntry(input, defaultFamily, defaultSizePx).spec;
     const rawFamily = familyListInputOf(input);
     const requested = firstFontFamilyName(rawFamily !== undefined ? rawFamily : '');
     // Never let a hostile descriptor getter escape resolveRasterFont: fall back to the
@@ -2293,7 +2305,7 @@ export function createAssemblyFontEngine(options = {}) {
       if (parsed && parsed.names.length > 0) {
         for (const name of parsed.names) addName(name);
       } else {
-        const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+        const spec = descriptorMemoEntry(face, defaultFamily, defaultSizePx).spec;
         addName(spec.family);
       }
       if (multiResolver) {
@@ -2315,21 +2327,30 @@ export function createAssemblyFontEngine(options = {}) {
     const candidateMemo = new Map();
     const CANDIDATE_MEMO_LIMIT = 512;
 
-    function candidateMemoKey(face, spec) {
+    function candidateMemoKey(face, spec, fingerprint) {
+      // When the descriptor fingerprint is available (all DESCRIPTOR_STYLE_KEYS content-tagged
+      // plus default family/size), it already determines `familyListInputOf(face)` unless a
+      // resolveFontFamilyList callback reads the uncovered `fontFamilyStrId`; skip re-reading.
+      if (fingerprint !== null && !resolveFontFamilyList) {
+        return `${fingerprint}|${fontAssetHasNonDefaultFace ? 'w' : ''}${multiResolver ? 'm' : 's'}`;
+      }
       const familyTag = memoTag(familyListInputOf(face));
       if (familyTag === null) return null;
-      const specTag = `${spec.family}|${spec.familyCss}|${spec.weight}|${spec.style}|${spec.sizePx}`;
-      return `${familyTag.length}#${familyTag}|${specTag}|${fontAssetHasNonDefaultFace ? 'w' : ''}${multiResolver ? 'm' : 's'}`;
+      // Include the full descriptor fingerprint (all DESCRIPTOR_STYLE_KEYS incl. weight/fontWeight
+      // and style/fontStyle + defaults) plus familyListInputOf and fontAssetHasNonDefaultFace so
+      // weight/style changes always change the key.
+      return `${familyTag.length}#${familyTag}|${fingerprint === null ? `${spec.family}|${spec.familyCss}|${spec.weight}|${spec.style}|${spec.sizePx}` : fingerprint}|${fontAssetHasNonDefaultFace ? 'w' : ''}${multiResolver ? 'm' : 's'}`;
     }
 
-    function orderedCandidates(face) {
-      const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
-      const memoKey = candidateMemoKey(face, spec);
+    // Internal callers receive the frozen cached arrays directly (read-only iteration only).
+    function orderedCandidatesEntry(face, specEntry) {
+      const { spec, fingerprint } = specEntry || descriptorMemoEntry(face, defaultFamily, defaultSizePx);
+      const memoKey = candidateMemoKey(face, spec, fingerprint);
       if (memoKey !== null) {
         const cached = candidateMemo.get(memoKey);
         if (cached !== undefined) {
           parseMemoStats.orderedCandidates.hits += 1;
-          return { names: cached.names.slice(), entries: cached.entries.slice() };
+          return cached;
         }
       }
       const names = requestedFamilyNames(face);
@@ -2385,17 +2406,15 @@ export function createAssemblyFontEngine(options = {}) {
           for (let i = 0; i < sorted.length; i += 1) ordered.push(sorted[i]);
         }
       }
+      const frozenNames = Object.freeze(names.slice());
+      const frozenEntries = Object.freeze(ordered.slice());
+      const result = Object.freeze({ key: memoKey, names: frozenNames, entries: frozenEntries });
       if (memoKey !== null) {
         parseMemoStats.orderedCandidates.misses += 1;
-        memoStoreBounded(
-          candidateMemo,
-          memoKey,
-          { names: Object.freeze(names.slice()), entries: Object.freeze(ordered.slice()) },
-          CANDIDATE_MEMO_LIMIT,
-        );
+        memoStoreBounded(candidateMemo, memoKey, result, CANDIDATE_MEMO_LIMIT);
         parseMemoStats.orderedCandidates.size = candidateMemo.size;
       }
-      return { names, entries: ordered };
+      return result;
     }
 
     function entryDisplayName(entry, names) {
@@ -2418,8 +2437,7 @@ export function createAssemblyFontEngine(options = {}) {
       });
     }
 
-    function missingAdvanceError(face, codePoint, names, candidates) {
-      const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+    function missingAdvanceError(face, codePoint, names, candidates, spec) {
       return new FontAssetMissingAdvanceError({
         codePoint: normalizeFaceCodePoint(codePoint),
         rawCodePoint: codePoint,
@@ -2427,6 +2445,52 @@ export function createAssemblyFontEngine(options = {}) {
         requestedFamilies: names || [],
         checkedAssetFamilies: (candidates || []).map((entry) => entryDisplayName(entry, names)),
       });
+    }
+
+    // Per-(style key, codePoint) hit memo: hot per-glyph advance / resolve / fontId lookups skip
+    // findCoveringEntry + entryFontId string building. Misses and throws are never cached.
+    const GLYPH_MEMO_STYLE_LIMIT = 64;
+    const GLYPH_MEMO_CODE_POINT_LIMIT = 1024;
+    const glyphHitMemo = new Map();
+    // Per-(style key, left, right) kern memo: values are finite numbers only (throw paths uncached).
+    const KERN_MEMO_LIMIT = 8192;
+    const kernValueMemo = new Map();
+
+    function kernMemoFor(lookupKey, leftCp, rightCp, compute) {
+      let perStyle = lookupKey === null ? undefined : kernValueMemo.get(lookupKey);
+      if (perStyle !== undefined) {
+        const cached = perStyle.get(leftCp * 0x110000 + rightCp);
+        if (cached !== undefined) return cached;
+      }
+      const value = compute();
+      if (lookupKey !== null) {
+        if (perStyle === undefined) perStyle = new Map();
+        memoStoreBounded(perStyle, leftCp * 0x110000 + rightCp, value, KERN_MEMO_LIMIT);
+        memoStoreBounded(kernValueMemo, lookupKey, perStyle, GLYPH_MEMO_STYLE_LIMIT);
+      }
+      return value;
+    }
+
+    function glyphHitFor(lookupKey, candidates, spec, names, cp) {
+      let perStyle = lookupKey === null ? undefined : glyphHitMemo.get(lookupKey);
+      if (perStyle !== undefined) {
+        const cached = perStyle.get(cp);
+        if (cached !== undefined) return cached;
+      }
+      const found = findCoveringEntry(candidates, cp);
+      if (found === null) return null;
+      const hit = Object.freeze({
+        entry: found.entry,
+        advance: found.advance * (spec.sizePx / found.entry.asset.fontSizePx),
+        face: entryFamilyName(found.entry, names),
+        fontId: entryFontId(found.entry, spec, names),
+      });
+      if (lookupKey !== null) {
+        if (perStyle === undefined) perStyle = new Map();
+        memoStoreBounded(perStyle, cp, hit, GLYPH_MEMO_CODE_POINT_LIMIT);
+        memoStoreBounded(glyphHitMemo, lookupKey, perStyle, GLYPH_MEMO_STYLE_LIMIT);
+      }
+      return hit;
     }
 
     // A code point is covered by an asset only with a real sparse advance entry AND,
@@ -2453,9 +2517,19 @@ export function createAssemblyFontEngine(options = {}) {
     function resolveEntryForCodePoint(face, codePoint) {
       const cp = normalizeFaceCodePoint(codePoint);
       if (cp === null) return null;
-      const { entries: candidates } = orderedCandidates(face);
+      const { entries: candidates } = orderedCandidatesEntry(face);
       const found = findCoveringEntry(candidates, cp);
       return found ? found.entry : null;
+    }
+
+    // Per-glyph advance/kern resolve spec + candidates once from the same memoized entry
+    // (reused across the hot lookups without cloning or slicing arrays). The key returned by
+    // orderedCandidatesEntry is the candidate memo key: it covers every descriptor field +
+    // default + family + mode, so it also binds the glyph/kern memos to exact face selection.
+    function fontLookupForFace(face) {
+      const specEntry = descriptorMemoEntry(face, defaultFamily, defaultSizePx);
+      const candidates = orderedCandidatesEntry(face, specEntry);
+      return { key: candidates.key, spec: specEntry.spec, names: candidates.names, candidates: candidates.entries };
     }
 
     return {
@@ -2463,67 +2537,78 @@ export function createAssemblyFontEngine(options = {}) {
       fontAssetBacked: true,
       resolveEntryForCodePoint,
       getAdvance(face, codePoint) {
-        const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+        const { spec, names, candidates } = fontLookupForFace(face);
         const cp = normalizeFaceCodePoint(codePoint);
-        const { names, entries: candidates } = orderedCandidates(face);
         if (cp !== null) {
           const found = findCoveringEntry(candidates, cp);
           if (found) return found.advance * (spec.sizePx / found.entry.asset.fontSizePx);
         }
-        throw missingAdvanceError(face, codePoint, names, candidates);
+        throw missingAdvanceError(face, codePoint, names, candidates, spec);
       },
       getAdvanceForCodePoint(face, codePoint) {
-        const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+        const { key, spec, names, candidates } = fontLookupForFace(face);
         const cp = normalizeFaceCodePoint(codePoint);
-        const { names, entries: candidates } = orderedCandidates(face);
         if (cp !== null) {
-          const found = findCoveringEntry(candidates, cp);
-          if (found) {
+          const hit = glyphHitFor(key, candidates, spec, names, cp);
+          if (hit !== null) {
             return {
               codePoint: cp,
-              advance: found.advance * (spec.sizePx / found.entry.asset.fontSizePx),
-              face: entryFamilyName(found.entry, names),
-              fontId: entryFontId(found.entry, spec, names),
+              advance: hit.advance,
+              face: hit.face,
+              fontId: hit.fontId,
               covered: true,
               fontAsset: true,
             };
           }
         }
-        throw missingAdvanceError(face, codePoint, names, candidates);
+        throw missingAdvanceError(face, codePoint, names, candidates, spec);
       },
       resolveForCodePoint(face, codePoint) {
-        const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+        const { key, spec, names, candidates } = fontLookupForFace(face);
         const cp = normalizeFaceCodePoint(codePoint);
-        const { names, entries: candidates } = orderedCandidates(face);
         if (cp !== null) {
-          const found = findCoveringEntry(candidates, cp);
-          if (found) {
+          const hit = glyphHitFor(key, candidates, spec, names, cp);
+          if (hit !== null) {
             return {
               codePoint: cp,
-              face: entryFamilyName(found.entry, names),
-              fontId: entryFontId(found.entry, spec, names),
+              face: hit.face,
+              fontId: hit.fontId,
               covered: true,
               fontAsset: true,
             };
           }
         }
-        throw missingAdvanceError(face, codePoint, names, candidates);
+        throw missingAdvanceError(face, codePoint, names, candidates, spec);
       },
       getFontId(face, codePoint) {
-        const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+        const { key, spec, names, candidates } = fontLookupForFace(face);
         const cp = normalizeFaceCodePoint(codePoint);
-        const { names, entries: candidates } = orderedCandidates(face);
         if (cp !== null) {
-          const found = findCoveringEntry(candidates, cp);
-          if (found) return entryFontId(found.entry, spec, names);
+          const hit = glyphHitFor(key, candidates, spec, names, cp);
+          if (hit !== null) return hit.fontId;
         }
-        throw missingAdvanceError(face, codePoint, names, candidates);
+        throw missingAdvanceError(face, codePoint, names, candidates, spec);
       },
       getKern(face, leftCodePoint, rightCodePoint) {
-        const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+        const { key, spec, names, candidates } = fontLookupForFace(face);
         const leftCp = normalizeFaceCodePoint(leftCodePoint);
         const rightCp = normalizeFaceCodePoint(rightCodePoint);
-        const { names, entries: candidates } = orderedCandidates(face);
+        if (key !== null && leftCp !== null && rightCp !== null) {
+          return kernMemoFor(key, leftCp, rightCp, () => {
+            const left = glyphHitFor(key, candidates, spec, names, leftCp);
+            if (left !== null) {
+              if (coveredAdvance(left.entry.asset, rightCp) !== null) {
+                const pairValue = kernForPair(left.entry.asset, leftCp, rightCp);
+                return Number.isFinite(pairValue) ? pairValue * (spec.sizePx / left.entry.asset.fontSizePx) : 0;
+              }
+              // Left glyph belongs to this asset; a right glyph covered by another supplied asset
+              // is a cross-asset pair and kerning never crosses fonts (shaper multi-face parity).
+              if (findCoveringEntry(candidates, rightCp) !== null) return 0;
+              throw missingAdvanceError(face, rightCodePoint, names, candidates, spec);
+            }
+            throw missingAdvanceError(face, leftCodePoint, names, candidates, spec);
+          });
+        }
         const leftFound = leftCp === null ? null : findCoveringEntry(candidates, leftCp);
         if (leftFound && rightCp !== null) {
           if (coveredAdvance(leftFound.entry.asset, rightCp) !== null) {
@@ -2532,18 +2617,15 @@ export function createAssemblyFontEngine(options = {}) {
               ? pairValue * (spec.sizePx / leftFound.entry.asset.fontSizePx)
               : 0;
           }
-          // Left glyph belongs to this asset; a right glyph covered by another supplied asset
-          // is a cross-asset pair and kerning never crosses fonts (shaper multi-face parity).
           if (findCoveringEntry(candidates, rightCp)) return 0;
         }
         if (leftCp === null || !leftFound) {
-          throw missingAdvanceError(face, leftCodePoint, names, candidates);
+          throw missingAdvanceError(face, leftCodePoint, names, candidates, spec);
         }
-        throw missingAdvanceError(face, rightCodePoint, names, candidates);
+        throw missingAdvanceError(face, rightCodePoint, names, candidates, spec);
       },
       getMetrics(face) {
-        const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
-        const { names, entries: candidates } = orderedCandidates(face);
+        const { spec, names, candidates } = fontLookupForFace(face);
         const entry = candidates[0];
         const asset = entry.asset;
         const scale = spec.sizePx / asset.fontSizePx;
@@ -3193,7 +3275,7 @@ export function createAssemblyFontEngine(options = {}) {
   // list calls too. `family` carries the canonical list string (single names unchanged); `familyName`
   // keeps the first family for single-name helpers/fallbacks and `familyList` the ordered names.
   function layoutFontSpec(fontInput) {
-    const spec = fontDescriptorFromStyle(fontInput, defaultFamily, defaultSizePx);
+    const spec = descriptorMemoEntry(fontInput, defaultFamily, defaultSizePx).spec;
     const raw = familyListInputOf(fontInput);
     const parsed = parseFamilyListInput(raw);
     if (parsed && parsed.names.length > 0) {
@@ -3205,7 +3287,9 @@ export function createAssemblyFontEngine(options = {}) {
         familyCss: parsed.css,
       };
     }
-    return spec;
+    // Return a fresh unfrozen copy so the public layoutText/measureText paths never share the
+    // frozen internal template (familyList stays a mutable copy like fontDescriptorFromStyle).
+    return { ...spec, familyList: spec.familyList ? spec.familyList.slice() : null };
   }
 
   function publicFaceInfo(face) {
@@ -3390,7 +3474,10 @@ export function createAssemblyFontEngine(options = {}) {
       assertFontReady();
       const opts = options && typeof options === 'object' ? { ...options } : {};
       if (!opts.atlas) opts.atlas = atlas;
-      if (!opts.font) opts.font = fontDescriptorFromStyle(null, defaultFamily, defaultSizePx);
+      if (!opts.font) {
+        const spec = descriptorMemoEntry(null, defaultFamily, defaultSizePx).spec;
+        opts.font = { ...spec, familyList: spec.familyList ? spec.familyList.slice() : null };
+      }
       return emitGlyphQuadsImpl(opts);
     },
     getStats() {
