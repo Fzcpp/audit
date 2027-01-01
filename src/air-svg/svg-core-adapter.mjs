@@ -3,15 +3,14 @@
  * core ABI v5 only, `CAP_SVG 0x200`; older ABI cores fail closed).
  *
  * The host loads the unified persistent core through the existing
- * `src/air-kernel-core/core-loader.mjs` (`loadCoreWasm({ abi: 5 })`) or
- * `core-bootstrap.mjs` (`bootstrapCore(core, { abi: 5 })`) and injects the
- * resulting handle / namespace binding here; this module never loads or
- * instantiates wasm itself (no parallel standalone wasm loader). Accepted
- * binding shapes mirror the other namespace adapters (`style-core-adapter`,
- * `font-core-adapter`, `render-plan-core`):
+ * `src/air-kernel-core/core-loader.mjs` (`loadCoreWasm({ abi: 5 })`) or boot
+ * resources and injects the resulting handle / namespace binding here; this
+ * module never loads or instantiates wasm itself (no parallel standalone wasm
+ * loader). Accepted binding shapes mirror the other namespace adapters
+ * (`style-core-adapter`, `font-core-adapter`, `render-plan-core`):
  *   - a loaded core handle `{ exports, memory, capabilities }`
- *     (`loadCoreWasm` result, `bootstrapCore(...).namespaces.svg.binding`,
- *     or `bootstrapCore(...).namespaces.svg.exports`);
+ *     (`loadCoreWasm` result, or a boot-resource namespace binding
+ *     `namespaces.svg.binding` / `namespaces.svg.exports`);
  *   - a `{ exports, memory }` wrapper, a wasm `Instance`, or a raw exports
  *     table carrying the 9 `air_svg_*` functions + `air_core_*` probes;
  *   - alias keys `svgCore` / `core` / `unifiedCore` / `coreHandle`,

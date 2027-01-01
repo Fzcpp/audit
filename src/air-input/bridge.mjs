@@ -27,7 +27,7 @@
  * 生产命中测试由统一核心 `air_hit_*` 命名空间（core ABI v2，`CAP_HIT_TEST = 0x100`）承担：
  * 桥把活文档树经 `hit1-pack.mjs` 打包为 HIT1 场景并调用 `hit-core-adapter.mjs`（`options.core` /
  * `unifiedCore` / `hitCore` 显式注入，或 `getCore` / `hitCoreProvider` 惰性提供；缺核心时命中
- * 失败关闭为无命中并累加 `stats.hitTestErrors`，JS oracle `hit-test.mjs` 仅测试使用、不在生产导入）。
+ * 失败关闭为无命中并累加 `stats.hitTestErrors`；旧 JS 命中测试 oracle 模块已退役，生产仅走 Rust `air_hit_*`）。
  * 布局矩形经 `options.getLayoutOf(node)` 或节点 `_layoutRect()`/`getBoundingClientRect()`
  * 与 `doc._layoutProvider` 读取；非零 zIndex 开启层叠上下文，按 [负 z → 常规流 → 正 z] + 前序树序决胜。
  * 无命中时事件目标回退为根元素；文本节点命中上溯到父元素。
@@ -697,8 +697,8 @@ export function createAirInputBridge(options = {}) {
   // (fail-closed: invalid / missing CAP_HIT_TEST throws a typed
   // HitCoreAdapterError); a provider callback is resolved lazily per hit test
   // (the web boot creates the bridge before the core is loaded); without a
-  // core, hit tests fail closed (no hit, error counter increments) — the JS
-  // oracle in hit-test.mjs is test-only and never imported here.
+  // core, hit tests fail closed (no hit, error counter increments). The legacy
+  // JS hit-test oracle module was retired; production uses Rust `air_hit_*`.
   const coreOption = opts.core !== undefined ? opts.core
     : (opts.unifiedCore !== undefined ? opts.unifiedCore
       : (opts.hitCore !== undefined ? opts.hitCore : null));

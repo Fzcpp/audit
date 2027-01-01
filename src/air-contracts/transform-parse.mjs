@@ -3,8 +3,9 @@
  *
  * Pure JS leaf module in air-contracts: relative imports stay inside air-contracts,
  * zero node: imports, zero host globals; usable from air-input, air-vnode and Node tests.
- * Both air-input/transform.mjs and air-vnode/hit-test.mjs delegate to this single grammar
- * and matrix implementation so their hit-test matrices stay identical.
+ * Both air-input/transform.mjs and the production hit-test path (Rust `air_hit_*`
+ * via hit-core-adapter.mjs) delegate to this single grammar and matrix
+ * implementation so their hit-test matrices stay identical.
  *
  * Matrix convention (matches the repo's style contract):
  * 6-tuple `[a, b, c, d, tx, ty]` === CSS `matrix(a, b, c, d, e, f)`:
