@@ -284,13 +284,60 @@ function inputTypeRawForValidation(el) {
   return String((el && el._attrs && el._attrs.get('type')) || 'text').toLowerCase();
 }
 
+let textContentHolderProto = null;
+let textContentHolderResolved = false;
+function hasStandardTextContentGetter(el) {
+  if (!textContentHolderResolved) {
+    textContentHolderResolved = true;
+    let p = Object.getPrototypeOf(el);
+    while (p) {
+      const d = Object.getOwnPropertyDescriptor(p, 'textContent');
+      if (d) {
+        if (typeof d.get === 'function') textContentHolderProto = p;
+        break;
+      }
+      p = Object.getPrototypeOf(p);
+    }
+  }
+  if (!textContentHolderProto || Object.prototype.hasOwnProperty.call(el, 'textContent')) return false;
+  let p = Object.getPrototypeOf(el);
+  while (p && p !== textContentHolderProto) p = Object.getPrototypeOf(p);
+  return p === textContentHolderProto;
+}
+
+function firstStrongDirFromChildren(kids) {
+  const stack = [];
+  for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+  while (stack.length) {
+    const c = stack.pop();
+    if (!c) continue;
+    const t = c.nodeType;
+    if (t === 3 || t === 4) {
+      const d = c.data;
+      const s = d === null || d === undefined ? '' : (typeof d === 'string' ? d : String(d));
+      for (let i = 0; i < s.length; i++) {
+        const ch = s.charCodeAt(i);
+        if (ch >= 0x0590 && ch <= 0x08ff) return 2;
+        if ((ch >= 0x41 && ch <= 0x5a) || (ch >= 0x61 && ch <= 0x7a)) return 1;
+      }
+    } else if (t === 1 || t === 11) {
+      const ck = c.childNodes;
+      if (ck) for (let i = ck.length - 1; i >= 0; i--) stack.push(ck[i]);
+    }
+  }
+  return 0;
+}
+
 /** First strong direction of `el.textContent`: 0 none / 1 ltr / 2 rtl (query.mjs :dir(auto) rule). */
 export function firstStrongDirOf(el) {
+  if (el && el.nodeType === 1 && el.childNodes && hasStandardTextContentGetter(el)) {
+    return firstStrongDirFromChildren(el.childNodes);
+  }
   const txt = String(el.textContent ?? '');
-  for (const ch of txt) {
-    const cp = ch.codePointAt(0);
-    if (cp >= 0x0590 && cp <= 0x08ff) return 2;
-    if ((cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a)) return 1;
+  for (let i = 0; i < txt.length; i++) {
+    const ch = txt.charCodeAt(i);
+    if (ch >= 0x0590 && ch <= 0x08ff) return 2;
+    if ((ch >= 0x41 && ch <= 0x5a) || (ch >= 0x61 && ch <= 0x7a)) return 1;
   }
   return 0;
 }
@@ -309,9 +356,33 @@ export function isGenuineVElement(el) {
   );
 }
 
-export function elementIndexOf(el) {
-  if (!el.parentNode) return 0;
-  const kids = el.parentNode.childNodes;
+function siblingIndexInfoOf(parent, cache) {
+  let info = cache.get(parent);
+  if (info !== undefined) return info;
+  const kids = parent.childNodes || [];
+  const positions = new Map();
+  let count = 0;
+  for (let i = 0; i < kids.length; i++) {
+    const c = kids[i];
+    if (c && c.nodeType === 1) {
+      if (!positions.has(c)) positions.set(c, count);
+      count++;
+    }
+  }
+  info = { count, positions };
+  cache.set(parent, info);
+  return info;
+}
+
+export function elementIndexOf(el, cache = null) {
+  const parent = el && el.parentNode;
+  if (!parent) return 0;
+  if (cache) {
+    const info = siblingIndexInfoOf(parent, cache);
+    const p = info.positions.get(el);
+    return p === undefined ? -1 : p;
+  }
+  const kids = parent.childNodes;
   let idx = 0;
   for (let i = 0; i < kids.length; i++) {
     const c = kids[i];
@@ -321,9 +392,11 @@ export function elementIndexOf(el) {
   return -1;
 }
 
-export function elementCountOf(el) {
-  if (!el.parentNode) return 1;
-  const kids = el.parentNode.childNodes;
+export function elementCountOf(el, cache = null) {
+  const parent = el && el.parentNode;
+  if (!parent) return 1;
+  if (cache) return siblingIndexInfoOf(parent, cache).count;
+  const kids = parent.childNodes;
   let n = 0;
   for (let i = 0; i < kids.length; i++) if (kids[i].nodeType === 1) n++;
   return n;
@@ -335,6 +408,7 @@ const PSEUDO_BIT_ENTRIES = Object.entries(VQ1_PSEUDO_BITS);
 
 /** flagsA: injected `_pseudo` Set membership (query.mjs hasPseudo). */
 export function computeQueryFlagsA(el) {
+  if (el && el._pseudo && el._pseudo.size === 0) return 0;
   let flags = 0;
   for (let i = 0; i < PSEUDO_BIT_ENTRIES.length; i++) {
     const entry = PSEUDO_BIT_ENTRIES[i];
@@ -343,12 +417,127 @@ export function computeQueryFlagsA(el) {
   return flags >>> 0;
 }
 
+export function createQueryFlagsMemo() {
+  return { disabledFieldset: new Map(), ceState: new Map(), formSubmits: new Map() };
+}
+
+function memoFieldsetDisabled(el, memo) {
+  const parent = el.parentNode;
+  if (parent === null || parent === undefined) return false;
+  const hit = memo.disabledFieldset.get(parent);
+  if (hit !== undefined) return hit;
+  const val = isAncestorFieldsetDisabled(el);
+  memo.disabledFieldset.set(parent, val);
+  return val;
+}
+
+function memoDisabled(el, memo) {
+  if (hasPseudo(el, 'disabled')) return true;
+  if (el.disabled === true) return true;
+  if (hasAttr(el, 'disabled')) return true;
+  if (memoFieldsetDisabled(el, memo)) return true;
+  if (el._tagLower === 'option') {
+    let cur = el.parentNode;
+    while (cur && !(cur.nodeType === 1 && cur._tagLower === 'select')) {
+      if (cur.nodeType === 1 && cur._tagLower === 'optgroup' && cur._attrs && cur._attrs.has('disabled')) return true;
+      cur = cur.parentNode;
+    }
+  }
+  return false;
+}
+
+function memoCeState(el, memo) {
+  const hit = memo.ceState.get(el);
+  if (hit !== undefined) return hit;
+  const chain = [];
+  let cur = el;
+  let st = 'inherit';
+  while (cur && cur.nodeType === 1) {
+    const known = memo.ceState.get(cur);
+    if (known !== undefined) { st = known; break; }
+    st = contentEditableState(cur);
+    chain.push(cur);
+    if (st !== 'inherit') break;
+    cur = cur.parentNode;
+  }
+  for (let i = 0; i < chain.length; i++) memo.ceState.set(chain[i], st);
+  return st;
+}
+
+function memoContentEditableTrue(el, memo) {
+  const st = memoCeState(el, memo);
+  return st !== 'inherit' ? st === 'true' : false;
+}
+
+function isSubmitControl(node) {
+  const t = node._tagLower;
+  if (t === 'input') return inputTypeOf(node) === 'submit';
+  if (t === 'button') return String((node._attrs && node._attrs.get('type')) || 'submit').toLowerCase() === 'submit';
+  return false;
+}
+
+function memoFormSubmits(root, memo) {
+  let list = memo.formSubmits.get(root);
+  if (list !== undefined) return list;
+  list = [];
+  const stack = [root];
+  while (stack.length) {
+    const node = stack.pop();
+    if (node.nodeType === 1 && isSubmitControl(node)) {
+      let anc = node.parentNode;
+      let nearestForm = null;
+      while (anc) {
+        if (anc.nodeType === 1 && anc._tagLower === 'form') { nearestForm = anc; break; }
+        anc = anc.parentNode;
+      }
+      list.push(node, nearestForm);
+    }
+    if (node.nodeType === 1 || node.nodeType === 11) {
+      const kids = node.childNodes || [];
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
+  }
+  memo.formSubmits.set(root, list);
+  return list;
+}
+
+function memoIsDefaultButton(el, memo) {
+  let form = el.parentNode;
+  let root = el;
+  while (root.parentNode) root = root.parentNode;
+  while (form && !(form.nodeType === 1 && form._tagLower === 'form')) form = form.parentNode;
+  const entries = memoFormSubmits(root, memo);
+  for (let i = 0; i < entries.length; i += 2) {
+    const node = entries[i];
+    const nearestForm = entries[i + 1];
+    if (node !== el && (form ? nearestForm === form : nearestForm === null)) {
+      return compareTreeOrderSafe(el, node) < 0;
+    }
+  }
+  return isSubmitControl(el);
+}
+
+function memoIsDefaultElement(el, memo) {
+  if (!el || el.nodeType !== 1) return false;
+  const tag = el._tagLower;
+  if (tag === 'input') {
+    const it = inputTypeOf(el);
+    if ((it === 'checkbox' || it === 'radio') && hasAttr(el, 'checked')) return true;
+    if (it === 'submit') return memoIsDefaultButton(el, memo);
+    return false;
+  }
+  if (tag === 'option') return hasAttr(el, 'selected');
+  if (tag === 'button') return memoIsDefaultButton(el, memo);
+  return false;
+}
+
 /** flagsB: derived effective state mirroring query.mjs matchesPseudo exactly. */
-export function computeQueryFlagsB(el) {
+export function computeQueryFlagsB(el, memo = null) {
   let flags = 0;
   const tag = el && typeof el._tagLower === 'string' ? el._tagLower : String((el && el.tagName) || '').toLowerCase();
   if (DISABLEABLE_TAGS.has(tag)) flags |= VQ1_STATE_BITS.disableable;
-  if (isDisabled(el)) flags |= VQ1_STATE_BITS.effectiveDisabled;
+  const disabled = memo ? memoDisabled(el, memo) : isDisabled(el);
+  if (disabled) flags |= VQ1_STATE_BITS.effectiveDisabled;
   if (el.checked === true || hasAttr(el, 'checked')) flags |= VQ1_STATE_BITS.checkedNatural;
   if (hasAttr(el, 'required')) {
     const t = el._tagLower;
@@ -376,11 +565,11 @@ export function computeQueryFlagsB(el) {
     let writable = false;
     const t = el._tagLower;
     if (t === 'textarea') {
-      writable = !hasAttr(el, 'readonly') && !isDisabled(el);
+      writable = !hasAttr(el, 'readonly') && !disabled;
     } else if (t === 'input') {
       const it = inputTypeOf(el);
-      writable = !READ_WRITE_EXCLUDED_INPUT_TYPES.has(it) && !hasAttr(el, 'readonly') && !isDisabled(el);
-    } else if (isContentEditableTrue(el)) {
+      writable = !READ_WRITE_EXCLUDED_INPUT_TYPES.has(it) && !hasAttr(el, 'readonly') && !disabled;
+    } else if (memo ? memoContentEditableTrue(el, memo) : isContentEditableTrue(el)) {
       writable = true;
     }
     if (writable) flags |= VQ1_STATE_BITS.writableNatural;
@@ -417,7 +606,7 @@ export function computeQueryFlagsB(el) {
       flags |= VQ1_STATE_BITS.indeterminateNatural;
     }
   }
-  if (isDefaultElement(el)) flags |= VQ1_STATE_BITS.defaultNatural;
+  if (memo ? memoIsDefaultElement(el, memo) : isDefaultElement(el)) flags |= VQ1_STATE_BITS.defaultNatural;
   if (el._tagLower === 'input' || el._tagLower === 'textarea') {
     if (hasAttr(el, 'placeholder')) {
       const v = el.value;

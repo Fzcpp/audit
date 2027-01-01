@@ -24,10 +24,9 @@ import {
   readAttr,
   computeQueryFlagsA,
   computeQueryFlagsB,
+  createQueryFlagsMemo,
   firstStrongDirOf,
   isGenuineVElement,
-  elementIndexOf,
-  elementCountOf,
   VQ1_PSEUDO_BITS,
   VQ1_STATE_BITS,
 } from './query-state.mjs';
@@ -63,22 +62,12 @@ function elementChildrenOf(node) {
   return out;
 }
 
-/**
- * Encode a VQ1 snapshot for `root`.
- * @param {object} root VElement | VFragment | VirtualDocument
- * @param {{includeRoot?: boolean, maxNodes?: number, maxBytes?: number}} [options]
- * @returns {{supported:false}|{supported:true,bytes:Uint8Array,nodes:object[],indexByNode:Map<object,number>,rootIndex:number,documentElementIndex:number,activeElementIndex:number,walkRoots:number[]}}
- */
 export function encodeVq1Snapshot(root, options = {}) {
   const includeRoot = options.includeRoot !== false;
   const maxNodes = options.maxNodes ?? VQ1_MAX_NODES;
   const maxBytes = options.maxBytes ?? VQ1_MAX_BYTES;
   if (!root || typeof root !== 'object') return { supported: false };
 
-  // Determine the topmost element node set: element roots encode the whole
-  // element tree from the topmost element ancestor (combinators and :has
-  // look above the query root); document/fragment roots encode their element
-  // children.
   let topNodes;
   if (root.nodeType === 1) {
     if (!isGenuineVElement(root)) return { supported: false };
@@ -91,8 +80,6 @@ export function encodeVq1Snapshot(root, options = {}) {
     return { supported: false };
   }
 
-  // Pre-order flatten including template children (template.childNodes is the
-  // content view; :has reaches template children while the walk skips them).
   const nodes = [];
   const indexByNode = new Map();
   const visit = (el) => {
@@ -103,13 +90,17 @@ export function encodeVq1Snapshot(root, options = {}) {
     }
     nodes.push(el);
     indexByNode.set(el, idx);
-    for (const c of elementChildrenOf(el)) {
-      if (!visit(c)) return false;
+    const kids = el.childNodes;
+    if (kids) {
+      for (let i = 0; i < kids.length; i++) {
+        const c = kids[i];
+        if (c && c.nodeType === 1 && !visit(c)) return false;
+      }
     }
     return true;
   };
-  for (const t of topNodes) {
-    if (!visit(t)) return { supported: false };
+  for (let i = 0; i < topNodes.length; i++) {
+    if (!visit(topNodes[i])) return { supported: false };
   }
 
   const nodeCount = nodes.length;
@@ -123,105 +114,199 @@ export function encodeVq1Snapshot(root, options = {}) {
   if (includeRoot && root.nodeType === 1) {
     walkRoots = [rootIndex];
   } else {
-    walkRoots = elementChildrenOf(root)
-      .map((c) => indexByNode.get(c))
-      .filter((v) => v !== undefined);
+    walkRoots = [];
+    const rk = root.childNodes;
+    if (rk) {
+      for (let i = 0; i < rk.length; i++) {
+        const c = rk[i];
+        if (c && c.nodeType === 1) {
+          const vi = indexByNode.get(c);
+          if (vi !== undefined) walkRoots.push(vi);
+        }
+      }
+    }
   }
 
-  // String area / class + attr ref tables (string offsets are byte offsets
-  // relative to the strings area, always 2-byte aligned).
-  const stringUnits = [];
-  const pushString = (s) => {
-    const str = String(s);
-    const off = stringUnits.length * 2;
-    const len = str.length;
-    for (let i = 0; i < len; i++) stringUnits.push(str.charCodeAt(i));
-    return { off, len };
+  let stringBuf = new Uint16Array(65536);
+  let stringUnitsLen = 0;
+  let lastStringOff = 0;
+  const ensureStringCapacity = (extra) => {
+    if (stringUnitsLen + extra <= stringBuf.length) return;
+    let cap = stringBuf.length;
+    while (cap < stringUnitsLen + extra) cap *= 2;
+    const next = new Uint16Array(cap);
+    next.set(stringBuf.subarray(0, stringUnitsLen));
+    stringBuf = next;
   };
-  const classRefs = [];
-  const attrRefs = [];
-  const rows = [];
+  const pushString = (s) => {
+    const str = typeof s === 'string' ? s : String(s);
+    const len = str.length;
+    lastStringOff = stringUnitsLen * 2;
+    ensureStringCapacity(len);
+    for (let i = 0; i < len; i++) stringBuf[stringUnitsLen++] = str.charCodeAt(i);
+    return len;
+  };
+
+  let classBuf = new Uint32Array(1024);
+  let classLen = 0;
+  let attrBuf = new Uint32Array(1024);
+  let attrLen = 0;
+  const pushClassRef = (off, len) => {
+    if ((classLen + 2) > classBuf.length) {
+      const next = new Uint32Array(classBuf.length * 2);
+      next.set(classBuf);
+      classBuf = next;
+    }
+    classBuf[classLen++] = off;
+    classBuf[classLen++] = len;
+  };
+  const pushAttrRef = (nameOff, nameLen, valOff, valLen) => {
+    if ((attrLen + 4) > attrBuf.length) {
+      const next = new Uint32Array(attrBuf.length * 2);
+      next.set(attrBuf);
+      attrBuf = next;
+    }
+    attrBuf[attrLen++] = nameOff;
+    attrBuf[attrLen++] = nameLen;
+    attrBuf[attrLen++] = valOff;
+    attrBuf[attrLen++] = valLen;
+  };
+
+  const parentChildCache = new Map();
+  const childInfoOf = (parent) => {
+    let info = parentChildCache.get(parent);
+    if (info !== undefined) return info;
+    const pk = parent.childNodes || [];
+    const els = [];
+    const positions = new Map();
+    for (let i = 0; i < pk.length; i++) {
+      const c = pk[i];
+      if (c && c.nodeType === 1) {
+        if (!positions.has(c)) positions.set(c, els.length);
+        els.push(c);
+      }
+    }
+    info = { els, positions };
+    parentChildCache.set(parent, info);
+    return info;
+  };
+
+  const flagsMemo = createQueryFlagsMemo();
+  const ROW_U32 = 18;
+  const rowWords = new Uint32Array(nodeCount * ROW_U32);
+  const rowBytes = new Uint8Array(nodeCount * 2);
   for (let i = 0; i < nodeCount; i++) {
     const el = nodes[i];
     const tag = String(el.tagName || '').toUpperCase();
-    const tagRef = tag.length ? pushString(tag) : { off: VQ1_NO_INDEX, len: 0 };
+    const tagLen = tag.length ? pushString(tag) : 0;
+    const tagOff = tag.length ? lastStringOff : VQ1_NO_INDEX;
     const idVal = readAttr(el, 'id');
-    const idRef = typeof idVal === 'string' ? pushString(idVal) : { off: VQ1_NO_INDEX, len: 0 };
+    let idOff = VQ1_NO_INDEX;
+    let idLen = 0;
+    if (typeof idVal === 'string') {
+      idLen = pushString(idVal);
+      idOff = lastStringOff;
+    }
     let classRefIndex = VQ1_NO_INDEX;
-    const classTokens = Array.isArray(el._cls)
-      ? el._cls.map(String)
-      : parseClassList(readAttr(el, 'class') ?? '');
-    if (classTokens.length) {
-      classRefIndex = classRefs.length;
-      for (const c of classTokens) {
-        const r = pushString(c);
-        classRefs.push({ off: r.off, len: r.len });
+    let classCount = 0;
+    const clsArr = el._cls;
+    if (Array.isArray(clsArr)) {
+      classCount = clsArr.length;
+      if (classCount) {
+        classRefIndex = classLen >>> 1;
+        for (let ci = 0; ci < clsArr.length; ci++) {
+          const c = clsArr[ci];
+          const cl = pushString(c);
+          pushClassRef(lastStringOff, cl);
+        }
+      }
+    } else {
+      const tokens = parseClassList(readAttr(el, 'class') ?? '');
+      classCount = tokens.length;
+      if (classCount) {
+        classRefIndex = classLen >>> 1;
+        for (let ci = 0; ci < tokens.length; ci++) {
+          const cl = pushString(tokens[ci]);
+          pushClassRef(lastStringOff, cl);
+        }
       }
     }
     let attrRefIndex = VQ1_NO_INDEX;
-    const attrs = [];
+    let attrCount = 0;
     if (el._attrs && typeof el._attrs.entries === 'function') {
-      for (const [k] of el._attrs.entries()) {
-        const key = String(k);
+      for (const entry of el._attrs.entries()) {
+        const key = String(entry[0]);
         const effective = readAttr(el, key);
         if (effective === null || effective === undefined) continue;
-        attrs.push([key, String(effective)]);
+        if (attrRefIndex === VQ1_NO_INDEX) attrRefIndex = attrLen >>> 2;
+        const kl = pushString(key);
+        const kOff = lastStringOff;
+        const vl = pushString(String(effective));
+        pushAttrRef(kOff, kl, lastStringOff, vl);
+        attrCount++;
       }
     }
-    if (attrs.length) {
-      attrRefIndex = attrRefs.length;
-      for (const [k, v] of attrs) {
-        const kn = pushString(k);
-        const vv = pushString(v);
-        attrRefs.push({ nameOff: kn.off, nameLen: kn.len, valOff: vv.off, valLen: vv.len });
+    let firstChild = VQ1_NO_INDEX;
+    let lastChild = VQ1_NO_INDEX;
+    let childCount = 0;
+    if (el.childNodes) {
+      const childInfo = childInfoOf(el);
+      childCount = childInfo.els.length;
+      if (childCount) {
+        firstChild = indexByNode.get(childInfo.els[0]);
+        lastChild = indexByNode.get(childInfo.els[childCount - 1]);
       }
     }
-    const kids = elementChildrenOf(el);
-    const firstChild = kids.length ? indexByNode.get(kids[0]) : VQ1_NO_INDEX;
-    const lastChild = kids.length ? indexByNode.get(kids[kids.length - 1]) : VQ1_NO_INDEX;
     const parentNode = el.parentNode;
     const parentIndex = parentNode && parentNode.nodeType === 1 && indexByNode.has(parentNode)
       ? indexByNode.get(parentNode)
       : VQ1_NO_INDEX;
     let nextSibling = VQ1_NO_INDEX;
     let prevSibling = VQ1_NO_INDEX;
-    if (parentNode && parentNode.childNodes) {
-      const sibs = elementChildrenOf(parentNode);
-      const pos = sibs.indexOf(el);
-      if (pos >= 0) {
-        if (pos + 1 < sibs.length) nextSibling = indexByNode.get(sibs[pos + 1]);
-        if (pos - 1 >= 0) prevSibling = indexByNode.get(sibs[pos - 1]);
+    let liveIndex = 0;
+    let siblingCount = 1;
+    if (parentNode) {
+      const pinfo = childInfoOf(parentNode);
+      const pos = pinfo.positions.get(el);
+      if (pos !== undefined) {
+        liveIndex = pos;
+        if (pos + 1 < pinfo.els.length) nextSibling = indexByNode.get(pinfo.els[pos + 1]);
+        if (pos - 1 >= 0) prevSibling = indexByNode.get(pinfo.els[pos - 1]);
+      } else {
+        liveIndex = -1;
       }
+      siblingCount = pinfo.els.length;
     }
-    const liveIndex = elementIndexOf(el);
-    rows.push({
-      parentIndex,
-      firstChild,
-      lastChild,
-      nextSibling,
-      prevSibling,
-      childCount: kids.length,
-      elementIndex: liveIndex < 0 ? VQ1_NO_INDEX : liveIndex,
-      siblingCount: elementCountOf(el),
-      tagRef,
-      idRef,
-      classRefIndex,
-      classCount: classTokens.length,
-      attrRefIndex,
-      attrCount: attrs.length,
-      flagsA: computeQueryFlagsA(el),
-      flagsB: computeQueryFlagsB(el),
-      firstStrongDir: firstStrongDirOf(el),
-      isTemplate: el._tagLower === 'template' ? 1 : 0,
-    });
+
+    const ro = i * ROW_U32;
+    rowWords[ro] = parentIndex;
+    rowWords[ro + 1] = firstChild;
+    rowWords[ro + 2] = lastChild;
+    rowWords[ro + 3] = nextSibling;
+    rowWords[ro + 4] = prevSibling;
+    rowWords[ro + 5] = childCount;
+    rowWords[ro + 6] = liveIndex < 0 ? VQ1_NO_INDEX : liveIndex;
+    rowWords[ro + 7] = siblingCount;
+    rowWords[ro + 8] = tagOff;
+    rowWords[ro + 9] = tagLen;
+    rowWords[ro + 10] = idOff;
+    rowWords[ro + 11] = idLen;
+    rowWords[ro + 12] = classRefIndex;
+    rowWords[ro + 13] = classCount;
+    rowWords[ro + 14] = attrRefIndex;
+    rowWords[ro + 15] = attrCount;
+    rowWords[ro + 16] = computeQueryFlagsA(el);
+    rowWords[ro + 17] = computeQueryFlagsB(el, flagsMemo);
+    rowBytes[i * 2] = firstStrongDirOf(el);
+    rowBytes[i * 2 + 1] = el._tagLower === 'template' ? 1 : 0;
   }
 
   const nodesOff = VQ1_HEADER_BYTES;
   const walkRootsOff = nodesOff + nodeCount * VQ1_NODE_STRIDE;
   const classOff = walkRootsOff + walkRoots.length * 4;
-  const attrOff = classOff + classRefs.length * VQ1_CLASS_REF_STRIDE;
-  const stringsOff = attrOff + attrRefs.length * VQ1_ATTR_REF_STRIDE;
-  const stringsLen = stringUnits.length * 2;
+  const attrOff = classOff + (classLen >>> 1) * VQ1_CLASS_REF_STRIDE;
+  const stringsOff = attrOff + (attrLen >>> 2) * VQ1_ATTR_REF_STRIDE;
+  const stringsLen = stringUnitsLen * 2;
   const totalBytes = (stringsOff + stringsLen + 3) & ~3;
   if (totalBytes > maxBytes) {
     throw new Vq1EncodeError(`VQ1 byte limit exceeded (${maxBytes})`, 'ERR_VQ1_LIMIT');
@@ -247,53 +332,36 @@ export function encodeVq1Snapshot(root, options = {}) {
   put32(40, stringsOff);
   put32(44, stringsLen);
   put32(48, classOff);
-  put32(52, classRefs.length);
+  put32(52, classLen >>> 1);
   put32(56, attrOff);
-  put32(60, attrRefs.length);
+  put32(60, attrLen >>> 2);
   put32(64, totalBytes);
   put32(68, 0);
   for (let i = 0; i < nodeCount; i++) {
-    const r = rows[i];
+    const ro = i * ROW_U32;
     const base = nodesOff + i * VQ1_NODE_STRIDE;
-    put32(base, r.parentIndex);
-    put32(base + 4, r.firstChild);
-    put32(base + 8, r.lastChild);
-    put32(base + 12, r.nextSibling);
-    put32(base + 16, r.prevSibling);
-    put32(base + 20, r.childCount);
-    put32(base + 24, r.elementIndex);
-    put32(base + 28, r.siblingCount);
-    put32(base + 32, r.tagRef.off);
-    put32(base + 36, r.tagRef.len);
-    put32(base + 40, r.idRef.off);
-    put32(base + 44, r.idRef.len);
-    put32(base + 48, r.classRefIndex);
-    put32(base + 52, r.classCount);
-    put32(base + 56, r.attrRefIndex);
-    put32(base + 60, r.attrCount);
-    put32(base + 64, r.flagsA);
-    put32(base + 68, r.flagsB);
-    bytes[base + 72] = r.firstStrongDir;
-    bytes[base + 73] = r.isTemplate;
+    for (let f = 0; f < 18; f++) put32(base + f * 4, rowWords[ro + f]);
+    bytes[base + 72] = rowBytes[i * 2];
+    bytes[base + 73] = rowBytes[i * 2 + 1];
   }
   for (let i = 0; i < walkRoots.length; i++) {
     put32(walkRootsOff + i * 4, walkRoots[i]);
   }
-  for (let i = 0; i < classRefs.length; i++) {
-    const base = classOff + i * VQ1_CLASS_REF_STRIDE;
-    put32(base, classRefs[i].off);
-    put32(base + 4, classRefs[i].len);
+  for (let i = 0; i < classLen; i += 2) {
+    const base = classOff + (i >>> 1) * VQ1_CLASS_REF_STRIDE;
+    put32(base, classBuf[i]);
+    put32(base + 4, classBuf[i + 1]);
   }
-  for (let i = 0; i < attrRefs.length; i++) {
-    const base = attrOff + i * VQ1_ATTR_REF_STRIDE;
-    put32(base, attrRefs[i].nameOff);
-    put32(base + 4, attrRefs[i].nameLen);
-    put32(base + 8, attrRefs[i].valOff);
-    put32(base + 12, attrRefs[i].valLen);
+  for (let i = 0; i < attrLen; i += 4) {
+    const base = attrOff + (i >>> 2) * VQ1_ATTR_REF_STRIDE;
+    put32(base, attrBuf[i]);
+    put32(base + 4, attrBuf[i + 1]);
+    put32(base + 8, attrBuf[i + 2]);
+    put32(base + 12, attrBuf[i + 3]);
   }
-  for (let i = 0; i < stringUnits.length; i++) {
+  for (let i = 0; i < stringUnitsLen; i++) {
     const o = stringsOff + i * 2;
-    const v = stringUnits[i];
+    const v = stringBuf[i];
     bytes[o] = v;
     bytes[o + 1] = v >>> 8;
   }
