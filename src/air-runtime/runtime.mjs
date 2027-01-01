@@ -1098,20 +1098,82 @@ export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
     else effectiveDrawItems.push(entry);
   }
   const drawItems = effectiveDrawItems.map((d) => d.item);
-  const localOrdinal = new Map();
-  for (let i = 0; i < effectiveDrawItems.length; i++) {
-    localOrdinal.set(effectiveDrawItems[i].fullIndex, i);
+  // Segment-local ordinal lookup: dense Int32Array table for ordinary plan-index
+  // ranges (the common case), falling back to a Map for sparse/huge fullIndex
+  // values or non-integer ordinals. Both paths resolve identical ordinals.
+  let localOrdinal = null;
+  let ordinalLut = null;
+  let ordinalBase = 0;
+  let ordinalSpan = 0;
+  let minOrdinal = Infinity;
+  let maxOrdinal = -Infinity;
+  let allIntegral = true;
+  for (let i = 0; i < effectiveDrawItems.length; i += 1) {
+    const fi = effectiveDrawItems[i].fullIndex;
+    if (!Number.isInteger(fi)) { allIntegral = false; break; }
+    if (fi < minOrdinal) minOrdinal = fi;
+    if (fi > maxOrdinal) maxOrdinal = fi;
   }
-  const remapLocal = (index) => (Number.isInteger(index) && localOrdinal.has(index) ? localOrdinal.get(index) : -1);
+  // Use the dense table only when the span is proportionate to the item count
+  // (max 8x slack, capped at 1M entries) so adversarial sparse ordinal ranges
+  // never allocate a giant table; sparse ranges take the Map path.
+  const span = maxOrdinal - minOrdinal + 1;
+  if (allIntegral && effectiveDrawItems.length > 0 && maxOrdinal >= minOrdinal
+    && span <= 1048576 && span <= effectiveDrawItems.length * 8) {
+    ordinalBase = minOrdinal;
+    ordinalSpan = span;
+    ordinalLut = new Int32Array(ordinalSpan).fill(-1);
+    for (let i = 0; i < effectiveDrawItems.length; i += 1) ordinalLut[effectiveDrawItems[i].fullIndex - ordinalBase] = i;
+  } else {
+    localOrdinal = new Map();
+    for (let i = 0; i < effectiveDrawItems.length; i += 1) {
+      localOrdinal.set(effectiveDrawItems[i].fullIndex, i);
+    }
+  }
+  const remapLocal = (index) => {
+    if (!Number.isInteger(index)) return -1;
+    if (ordinalLut !== null) {
+      const off = index - ordinalBase;
+      return off >= 0 && off < ordinalSpan ? ordinalLut[off] : -1;
+    }
+    const mapped = localOrdinal.get(index);
+    return mapped === undefined ? -1 : mapped;
+  };
   const remapList = (list, key) => {
     if (!Array.isArray(list)) return list;
-    const out = [];
-    for (const entry of list) {
-      if (!entry || typeof entry !== 'object' || !Number.isInteger(entry[key])) continue;
-      const mapped = remapLocal(entry[key]);
-      if (mapped < 0) continue;
-      out.push({ ...entry, [key]: mapped });
+    const out = new Array(list.length);
+    let n = 0;
+    if (ordinalLut !== null) {
+      const lut = ordinalLut;
+      const base = ordinalBase;
+      const span = ordinalSpan;
+      for (let k = 0; k < list.length; k += 1) {
+        const entry = list[k];
+        if (!entry || typeof entry !== 'object') continue;
+        const idx = entry[key];
+        if (!Number.isInteger(idx)) continue;
+        const off = idx - base;
+        if (off < 0 || off >= span) continue;
+        const mapped = lut[off];
+        if (mapped < 0) continue;
+        const copy = { ...entry };
+        copy[key] = mapped;
+        out[n++] = copy;
+      }
+    } else {
+      for (let k = 0; k < list.length; k += 1) {
+        const entry = list[k];
+        if (!entry || typeof entry !== 'object') continue;
+        const idx = entry[key];
+        if (!Number.isInteger(idx)) continue;
+        const mapped = localOrdinal.get(idx);
+        if (mapped === undefined) continue;
+        const copy = { ...entry };
+        copy[key] = mapped;
+        out[n++] = copy;
+      }
     }
+    out.length = n;
     return out;
   };
   const boxes = remapList(plan.boxes, 'itemIndex');
@@ -5365,37 +5427,38 @@ export function createAirRuntime(deps) {
   // saw the same text-node identity twice. Real DOM/air-vnode trees keep a single
   // parentNode per node, so this is synthetic-only; it exists so the commit skip in
   // promoteChangedTextNodes can never mask a node-set change behind an equal count.
+  // Non-reentrant scans track visited refs with generation-stamped WeakMaps (no
+  // per-scan Set clear/hash churn) and write into one of two rotating pooled
+  // buffers whose valid entry count is reported via `scanTextContents.entryLength`.
+  // Pool slots stay borrowed by the caller until `releaseTextScanBuffer`, so nested
+  // calls or later user callbacks can never overwrite entries not yet committed.
   const textScanStack = [];
-  const textScanSeen = new Set();
-  const textScanTextSeen = new Set();
+  const textScanBuffers = [[], []];
+  const textScanSlotInUse = [false, false];
+  let textScanSeenMap = new WeakMap();
+  let textScanTextSeenMap = new WeakMap();
+  let textScanGeneration = 0;
   let textScanInFlight = false;
+  function releaseTextScanBuffer(entries, entryLength) {
+    if (!entries) return;
+    const slot = entries === textScanBuffers[0] ? 0 : (entries === textScanBuffers[1] ? 1 : -1);
+    if (slot === -1 || !textScanSlotInUse[slot]) return;
+    for (let i = 0; i < entryLength; i += 1) entries[i] = null;
+    textScanSlotInUse[slot] = false;
+  }
+
   function scanTextContents() {
-    const entries = [];
-    let hasDuplicateTextRefs = false;
-    if (!root || typeof root !== 'object') {
-      scanTextContents.hasDuplicateTextRefs = false;
-      return entries;
-    }
-    let stack;
-    let seen;
-    let textSeen;
-    let ownsScratch = false;
     if (textScanInFlight) {
-      stack = [root];
-      seen = new Set();
-      textSeen = new Set();
-    } else {
-      textScanInFlight = true;
-      ownsScratch = true;
-      stack = textScanStack;
-      seen = textScanSeen;
-      textSeen = textScanTextSeen;
-      stack.length = 0;
-      seen.clear();
-      textSeen.clear();
-      stack.push(root);
-    }
-    try {
+      const entries = [];
+      let hasDuplicateTextRefs = false;
+      if (!root || typeof root !== 'object') {
+        scanTextContents.entryLength = 0;
+        scanTextContents.hasDuplicateTextRefs = false;
+        return entries;
+      }
+      const stack = [root];
+      const seen = new Set();
+      const textSeen = new Set();
       let guard = 0;
       while (stack.length > 0 && guard <= 200000) {
         guard += 1;
@@ -5414,27 +5477,85 @@ export function createAirRuntime(deps) {
           for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
         }
       }
+      scanTextContents.entryLength = entries.length;
+      scanTextContents.hasDuplicateTextRefs = hasDuplicateTextRefs;
+      return entries;
+    }
+
+    if (!root || typeof root !== 'object') {
+      // Scans ran before commit only ever read entries[0..entryLength); a fresh
+      // array keeps this early return allocation-free of length semantics.
+      scanTextContents.entryLength = 0;
+      scanTextContents.hasDuplicateTextRefs = false;
+      return [];
+    }
+
+    let slot = -1;
+    if (!textScanSlotInUse[0]) slot = 0;
+    else if (!textScanSlotInUse[1]) slot = 1;
+    const entries = slot !== -1 ? textScanBuffers[slot] : [];
+    if (slot !== -1) textScanSlotInUse[slot] = true;
+    textScanInFlight = true;
+    let handedOff = false;
+    let out = 0;
+    try {
+      if (textScanGeneration >= Number.MAX_SAFE_INTEGER - 1) {
+        textScanSeenMap = new WeakMap();
+        textScanTextSeenMap = new WeakMap();
+        textScanGeneration = 0;
+      }
+      textScanGeneration += 1;
+      const generation = textScanGeneration;
+      const seenMap = textScanSeenMap;
+      const textSeenMap = textScanTextSeenMap;
+      const stack = textScanStack;
+      stack.push(root);
+      let top = 1;
+      let guard = 0;
+      let hasDuplicateTextRefs = false;
+      while (top > 0 && guard <= 200000) {
+        guard += 1;
+        const node = stack[--top];
+        if (!node || typeof node !== 'object') continue;
+        if (node.nodeType === 3 || node.tagName === '#TEXT' || node.tagName === '#TEXT_NODE') {
+          if (textSeenMap.get(node) === generation) hasDuplicateTextRefs = true;
+          else textSeenMap.set(node, generation);
+          entries[out] = node;
+          entries[out + 1] = nodeTextContent(node);
+          out += 2;
+          continue;
+        }
+        if (seenMap.get(node) === generation) continue;
+        seenMap.set(node, generation);
+        const children = childNodesOf(node);
+        if (children) {
+          for (let i = children.length - 1; i >= 0; i -= 1) stack[top++] = children[i];
+        }
+      }
+      scanTextContents.entryLength = out;
+      scanTextContents.hasDuplicateTextRefs = hasDuplicateTextRefs;
+      handedOff = true;
+      return entries;
     } finally {
-      if (ownsScratch) {
-        stack.length = 0;
-        seen.clear();
-        textSeen.clear();
-        textScanInFlight = false;
+      textScanStack.length = 0;
+      textScanInFlight = false;
+      if (!handedOff) {
+        if (slot !== -1) {
+          for (let i = 0; i < out; i += 1) entries[i] = null;
+          textScanSlotInUse[slot] = false;
+        }
+        scanTextContents.entryLength = 0;
       }
     }
-    // One flag slot shared by every caller: promoteChangedTextNodes runs right
-    // after its own scan, so the nested-scan fallback cannot leak a stale value
-    // into a later frame (each scan overwrites it before returning).
-    scanTextContents.hasDuplicateTextRefs = hasDuplicateTextRefs;
-    return entries;
   }
+  scanTextContents.entryLength = 0;
   scanTextContents.hasDuplicateTextRefs = false;
 
-  function commitTextContents(entries) {
+  function commitTextContents(entries, entryLength = entries.length) {
     const next = new WeakMap();
-    for (let i = 0; i + 1 < entries.length; i += 2) next.set(entries[i], entries[i + 1]);
+    for (let i = 0; i + 1 < entryLength; i += 2) next.set(entries[i], entries[i + 1]);
     textContentSnapshot = next;
-    textContentEntryCount = entries.length;
+    textContentEntryCount = entryLength;
   }
 
   // M1275: text content participates in the frame's dirty/memoization check. When a
@@ -5455,12 +5576,12 @@ export function createAirRuntime(deps) {
   // frame), leaving a stale key for the re-added node. Forcing `differs` commits
   // the duplicate scan's collapsed snapshot; duplicate entries stay idempotent in
   // the WeakMap and in the dirtyNodes Map, so promoting them is a no-op.
-  function promoteChangedTextNodes(frameTextEntries) {
+  function promoteChangedTextNodes(frameTextEntries, entryLength = frameTextEntries.length, hasDuplicateTextRefs = scanTextContents.hasDuplicateTextRefs) {
     const eligible = hasRenderedOnce && !fullResolve;
     let changed = false;
-    let differs = scanTextContents.hasDuplicateTextRefs
-      || frameTextEntries.length !== textContentEntryCount;
-    for (let i = 0; i + 1 < frameTextEntries.length; i += 2) {
+    let differs = hasDuplicateTextRefs
+      || entryLength !== textContentEntryCount;
+    for (let i = 0; i + 1 < entryLength; i += 2) {
       const node = frameTextEntries[i];
       const text = frameTextEntries[i + 1];
       if (textContentSnapshot.get(node) === text) continue;
@@ -5963,6 +6084,8 @@ export function createAirRuntime(deps) {
       };
     }
     layoutSyncDepth += 1;
+    let frameTextEntries = null;
+    let frameTextEntryLength = 0;
     try {
       if (layoutSyncDepth > MAX_LAYOUT_SYNC_DEPTH) {
         const error = new Error(`air-runtime: ensureLayoutCurrent reentry depth exceeded (${MAX_LAYOUT_SYNC_DEPTH})`);
@@ -5977,8 +6100,10 @@ export function createAirRuntime(deps) {
         };
       }
       flushDocumentDirty();
-      const frameTextEntries = scanTextContents();
-      const textSnapshotDiffers = promoteChangedTextNodes(frameTextEntries);
+      frameTextEntries = scanTextContents();
+      frameTextEntryLength = scanTextContents.entryLength;
+      const frameTextHasDuplicates = scanTextContents.hasDuplicateTextRefs;
+      const textSnapshotDiffers = promoteChangedTextNodes(frameTextEntries, frameTextEntryLength, frameTextHasDuplicates);
       const pending = fullResolve || styleDirty || layoutDirty || dirtyNodes.size > 0;
       if (!pending) {
         return {
@@ -6020,7 +6145,7 @@ export function createAirRuntime(deps) {
       styleDirty = false;
       layoutDirty = false;
       dirtyNodes.clear();
-      if (textSnapshotDiffers) commitTextContents(frameTextEntries);
+      if (textSnapshotDiffers) commitTextContents(frameTextEntries, frameTextEntryLength);
       clearCachedPlan();
       renderOnlyDirty = true;
       renderOnlyGeneration += 1;
@@ -6030,6 +6155,7 @@ export function createAirRuntime(deps) {
         resolveVia: styleOutcome.via, layoutSkipped: !layoutRan, boxes: layoutBoxes(),
       };
     } finally {
+      releaseTextScanBuffer(frameTextEntries, frameTextEntryLength);
       layoutSyncDepth -= 1;
     }
   }
@@ -6074,47 +6200,62 @@ export function createAirRuntime(deps) {
       clearCachedPlan();
       renderOnlyDirty = true;
     }
-    const frameTextEntries = scanTextContents();
-    const textSnapshotDiffers = promoteChangedTextNodes(frameTextEntries);
-    if (hasRenderedOnce && !fullResolve && !styleDirty && !layoutDirty && !renderOnlyDirty && dirtyNodes.size === 0) {
-      // M670: while time-dependent animations exist (or an explicit `setKeyframes` change was
-      // flagged), rebuild the render plan render-only (no style resolve / layout / text layout)
-      // so `@keyframes` edits and running animations advance without caller dirty marks.
-      // Non-time-dependent (all paused/ended or no animations) frames keep the legacy `clean`
-      // shortcut unless `invalidateKeyframes()` marked a rebuild pending.
-      if ((trackAnimations || trackTransitions) && (animState.forceNextRebuild || animState.active)) {
-        renderOnlyDirty = true;
-      } else {
-        return { rendered: false, reason: 'clean' };
-      }
-    }
-    if (typeof scheduler.takePending === 'function') scheduler.takePending();
-    const frameStart = readNow();
-    const frameRenderOnlyGeneration = renderOnlyGeneration;
-    const frameState = {
-      fullResolve,
-      styleDirty,
-      layoutDirty,
-      renderOnly: renderOnlyDirty,
-      // M25: a frame entering with no queued dirty records carries nothing to restore
-      // on failure; only a non-empty entry snapshot is materialised.
-      dirtyRecords: dirtyNodes.size > 0 ? new Map(dirtyNodes) : null,
-    };
-    diagnostics.beginFrame();
-    // M25: per-frame provider caches only exist when their provider is wired; a
-    // plain runtime (no extras/background/pseudo providers) skips four Map
-    // allocations per rendered frame. Provider results are still cached per node
-    // when the channel is active (read* providers treat a null cache as uncached).
-    frameBoxExtrasCache = boxExtrasProvider ? new Map() : null;
-    framePseudoBoxExtrasCache = typeof deps.pseudoBoxExtrasOf === 'function' ? new Map() : null;
-    frameBackgroundLayersCache = backgroundLayersProvider ? new Map() : null;
-    framePseudoBackgroundLayersCache = pseudoBackgroundLayersProvider ? new Map() : null;
-    invalidateFrameSideTables();
-    frameResourceSigCacheValid = false;
-    frameClipResolutionFault = null;
+    // Keep scan borrowing, clean-frame shortcut and frame-body setup inside the
+    // single outer try so every exit path (clean return, setup throw, body
+    // completion or throw) releases the borrowed text scan pool slot in finally.
+    let frameTextEntries = null;
+    let frameTextEntryLength = 0;
+    let frameTextHasDuplicates = false;
+    let textSnapshotDiffers = false;
+    let frameState = null;
+    let frameRenderOnlyGeneration = renderOnlyGeneration;
     let phase = 'viewport';
-    frameActive = true;
+    let enteredFrameBody = false;
     try {
+      frameTextEntries = scanTextContents();
+      frameTextEntryLength = scanTextContents.entryLength;
+      frameTextHasDuplicates = scanTextContents.hasDuplicateTextRefs;
+      textSnapshotDiffers = promoteChangedTextNodes(frameTextEntries, frameTextEntryLength, frameTextHasDuplicates);
+      if (hasRenderedOnce && !fullResolve && !styleDirty && !layoutDirty && !renderOnlyDirty && dirtyNodes.size === 0) {
+        // M670: while time-dependent animations exist (or an explicit `setKeyframes` change was
+        // flagged), rebuild the render plan render-only (no style resolve / layout / text layout)
+        // so `@keyframes` edits and running animations advance without caller dirty marks.
+        // Non-time-dependent (all paused/ended or no animations) frames keep the legacy `clean`
+        // shortcut unless `invalidateKeyframes()` marked a rebuild pending.
+        if ((trackAnimations || trackTransitions) && (animState.forceNextRebuild || animState.active)) {
+          renderOnlyDirty = true;
+        } else {
+          // Outer finally releases the borrowed text scan pool slot on clean return.
+          return { rendered: false, reason: 'clean' };
+        }
+      }
+      if (typeof scheduler.takePending === 'function') scheduler.takePending();
+      const frameStart = readNow();
+      frameRenderOnlyGeneration = renderOnlyGeneration;
+      frameState = {
+        fullResolve,
+        styleDirty,
+        layoutDirty,
+        renderOnly: renderOnlyDirty,
+        // M25: a frame entering with no queued dirty records carries nothing to restore
+        // on failure; only a non-empty entry snapshot is materialised.
+        dirtyRecords: dirtyNodes.size > 0 ? new Map(dirtyNodes) : null,
+      };
+      diagnostics.beginFrame();
+      // M25: per-frame provider caches only exist when their provider is wired; a
+      // plain runtime (no extras/background/pseudo providers) skips four Map
+      // allocations per rendered frame. Provider results are still cached per node
+      // when the channel is active (read* providers treat a null cache as uncached).
+      frameBoxExtrasCache = boxExtrasProvider ? new Map() : null;
+      framePseudoBoxExtrasCache = typeof deps.pseudoBoxExtrasOf === 'function' ? new Map() : null;
+      frameBackgroundLayersCache = backgroundLayersProvider ? new Map() : null;
+      framePseudoBackgroundLayersCache = pseudoBackgroundLayersProvider ? new Map() : null;
+      invalidateFrameSideTables();
+      frameResourceSigCacheValid = false;
+      frameClipResolutionFault = null;
+      phase = 'viewport';
+      enteredFrameBody = true;
+      frameActive = true;
       const viewport = readViewport();
       lastViewport = viewport;
       frameClipViewport = viewport;
@@ -6716,7 +6857,7 @@ export function createAirRuntime(deps) {
       layoutDirty = false;
       if (renderOnlyGeneration === frameRenderOnlyGeneration) renderOnlyDirty = false;
       dirtyNodes.clear();
-      if (textSnapshotDiffers) commitTextContents(frameTextEntries);
+      if (textSnapshotDiffers) commitTextContents(frameTextEntries, frameTextEntryLength);
       phase = 'publish';
       diagnostics.publish();
       return {
@@ -6735,15 +6876,17 @@ export function createAirRuntime(deps) {
       };
     } catch (error) {
       clearCachedPlan();
-      fullResolve = fullResolve || frameState.fullResolve;
-      styleDirty = true;
-      layoutDirty = true;
-      if (frameState.dirtyRecords) {
-        for (const [node, mask] of frameState.dirtyRecords) {
-          const restoreMask = mask === undefined ? null : mask;
-          dirtyNodes.set(node, mergeDirtyMask(dirtyNodes.get(node), restoreMask));
+      if (frameState !== null) {
+        fullResolve = fullResolve || frameState.fullResolve;
+        if (frameState.dirtyRecords) {
+          for (const [node, mask] of frameState.dirtyRecords) {
+            const restoreMask = mask === undefined ? null : mask;
+            dirtyNodes.set(node, mergeDirtyMask(dirtyNodes.get(node), restoreMask));
+          }
         }
       }
+      styleDirty = true;
+      layoutDirty = true;
       const message = error && typeof error.message === 'string' ? error.message : String(error);
       failedFrames += 1;
       lastError = message;
@@ -6761,7 +6904,8 @@ export function createAirRuntime(deps) {
       if (coreFields) Object.assign(failure, coreFields);
       return failure;
     } finally {
-      frameActive = false;
+      releaseTextScanBuffer(frameTextEntries, frameTextEntryLength);
+      if (enteredFrameBody) frameActive = false;
     }
   }
 
