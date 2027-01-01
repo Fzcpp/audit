@@ -1337,7 +1337,26 @@ function mapCanonicalFilterStep(result, step, raw, options) {
 // Lexical top-level split used only to recover raw token slices and per-function
 // error attribution when kernel `parseFilterList` rejects the whole chain.
 // Every function token is still parsed by kernel `parseFilterList`.
+const FILTER_TOKEN_CACHE_LIMIT = 64;
+const filterTokenCache = new Map();
+
+// Bounded memo for the pure lexical token split. Repeated identical filter
+// strings (common across sibling nodes) reuse one frozen token list; tokens
+// are internal to parseCssFilter and never exposed to callers.
 function splitCssFilterTokens(source) {
+  const cached = filterTokenCache.get(source);
+  if (cached !== undefined) return cached;
+  const tokens = splitCssFilterTokensUncached(source);
+  for (const token of tokens) Object.freeze(token);
+  Object.freeze(tokens);
+  if (filterTokenCache.size >= FILTER_TOKEN_CACHE_LIMIT) {
+    filterTokenCache.delete(filterTokenCache.keys().next().value);
+  }
+  filterTokenCache.set(source, tokens);
+  return tokens;
+}
+
+function splitCssFilterTokensUncached(source) {
   const tokens = [];
   let i = 0;
   const n = source.length;
