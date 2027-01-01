@@ -2761,7 +2761,9 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
   function readExtCtxLength(opts, operation, requirePercentBase) {
     const parent = readFiniteNumberOption(opts, 'parentFontSize', operation, 'options', 16);
     const root = readFiniteNumberOption(opts, 'rootFontSize', operation, 'options', 16);
-    const viewport = readViewportOption(opts, operation, 'options', false);
+    // Absent or unusable viewports reach the kernel as NaN so its
+    // usable-viewport gate fails env() closed to null, matching parseFilterList.
+    const viewport = readViewportOption(opts, operation, 'options', true);
     let hasPercentBase = 0;
     let percentBase = 0;
     if (requirePercentBase) {

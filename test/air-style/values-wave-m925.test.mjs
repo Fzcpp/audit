@@ -869,17 +869,14 @@ test('m925 env() and vw/vh filter lengths fail closed null on missing or negativ
   assert.deepEqual(parseFilterList('blur(env(safe-area-inset-top))', { lengthCtx: zeroVp }), [{ type: 'blur', value: 0 }]);
   assert.deepEqual(parseFilterList('blur(calc(env(safe-area-inset-top)))', { lengthCtx: zeroVp }), [{ type: 'blur', value: 0 }]);
   assert.deepEqual(evaluateCalc('env(safe-area-inset-top)', zeroVp), { value: 0, unit: 'px' });
-  // evaluateCalc treats an absent viewport as the 0x0 default, unlike
-  // parseFilterList which gates env()/vw/vh on a supplied usable viewport.
-  assert.deepEqual(evaluateCalc('env(safe-area-inset-top)', {}), { value: 0, unit: 'px' });
+  // evaluateCalc gates env() on a supplied usable viewport like parseFilterList.
+  assert.equal(evaluateCalc('env(safe-area-inset-top)', {}), null);
 });
 
 // Base JS contract for absent-viewport env(): resolveEnvLengthPxSafe returned
 // null, matching parseFilterList's fail-closed gate above. evaluateCalc now
-// returns 0px; kept as a failing todo until the two entry points agree.
-test('m925 evaluateCalc env() with absent viewport fails closed null (round-2 P2-3)', {
-  todo: 'evaluateCalc absent-viewport env() returns 0px while parseFilterList fails closed null — .tower/comms/findings/20270101-wk-m183-fin-improve-evaluatecalc-absent-viewport-env-returns-0px-instead-of-null.md',
-}, () => {
+// agrees: an absent viewport gates env() closed to null.
+test('m925 evaluateCalc env() with absent viewport fails closed null (round-2 P2-3)', () => {
   assert.equal(evaluateCalc('env(safe-area-inset-top)', {}), null);
   assert.equal(evaluateCalc('calc(env(safe-area-inset-top) + 1px)', {}), null);
 });
