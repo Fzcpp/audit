@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>s8-overlay-blur-stack</title>
+<link rel="icon" href="data:,">
+<style>
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background-color: #0d121c; font-family: SimHei, "Microsoft YaHei", Arial, sans-serif; }
+#bg { position: fixed; left: 0; top: 0; width: 1280px; height: 720px; overflow: hidden; background-color: #0d121c; }
+.band { position: absolute; left: -40px; width: 1360px; height: 84px; border-radius: 14px; font-size: 11px; line-height: 16px; color: rgba(255,255,255,0.5); padding: 6px 10px; box-sizing: border-box; }
+.band.p0 { background-image: linear-gradient(90deg, #0ea5e9, #6366f1, #d946ef); }
+.band.p1 { background-image: linear-gradient(90deg, #f43f5e, #f59e0b, #10b981); }
+.band.p2 { background-image: linear-gradient(90deg, #14b8a6, #3b82f6, #8b5cf6); }
+.band.p3 { background-image: linear-gradient(90deg, #eab308, #ef4444, #ec4899); }
+#stack { position: fixed; left: 0; top: 0; width: 1280px; height: 720px; overflow: hidden; }
+.panel { position: absolute; box-sizing: border-box; border-radius: 18px; border: 1px solid rgba(255,255,255,0.55); background: linear-gradient(135deg, rgba(255,255,255,0.16) 0%, rgba(148,163,184,0.10) 100%); backdrop-filter: blur(8px); box-shadow: inset 0 1px 0 rgba(255,255,255,0.45), 0 8px 24px rgba(0,0,0,0.28); color: #ffffff; font-size: 13px; line-height: 18px; padding: 10px 12px; overflow: hidden; white-space: nowrap; }
+.panel.b2 { backdrop-filter: blur(12px); border-radius: 24px; }
+.panel.b3 { backdrop-filter: blur(5px); filter: blur(1px); border-radius: 12px; }
+.panel.scrim { background: linear-gradient(135deg, rgba(59,130,246,0.36) 0%, rgba(236,72,153,0.30) 100%); }
+</style>
+</head>
+<body>
+<script>
+__STRESS_PRELUDE__
+(function() {
+  var rand = window.__stressMulberry32(window.__stressSeed ^ 0x58b2);
+  window.__stressApi._setPeriodMs(60);
+  var bg = document.createElement('div');
+  bg.id = 'bg';
+  document.body.appendChild(bg);
+  for (var b = 0; b < 14; b++) {
+    var band = document.createElement('div');
+    band.setAttribute('class', 'band p' + (b % 4));
+    band.style.top = (b * 52 - 20) + 'px';
+    band.textContent = '渐变层-' + b;
+    bg.appendChild(band);
+  }
+  var stack = document.createElement('div');
+  stack.id = 'stack';
+  document.body.appendChild(stack);
+  var PANELS = 90;
+  var UPDATE_PANELS = 20;
+  var panels = new Array(PANELS);
+  var px = new Float64Array(PANELS);
+  var py = new Float64Array(PANELS);
+  var pw = new Float64Array(PANELS);
+  var ph = new Float64Array(PANELS);
+  var phase = new Float64Array(PANELS);
+  for (var i = 0; i < PANELS; i++) {
+    var el = document.createElement('div');
+    var cls = 'panel';
+    if (i % 9 === 0) cls += ' scrim';
+    if (i % 3 === 1) cls += ' b2';
+    else if (i % 7 === 3) cls += ' b3';
+    el.setAttribute('class', cls);
+    px[i] = -30 + rand() * 1290;
+    py[i] = -20 + rand() * 650;
+    pw[i] = 170 + rand() * 260;
+    ph[i] = 64 + rand() * 110;
+    phase[i] = rand() * Math.PI * 2;
+    el.style.left = Math.round(px[i]) + 'px';
+    el.style.top = Math.round(py[i]) + 'px';
+    el.style.width = Math.round(pw[i]) + 'px';
+    el.style.height = Math.round(ph[i]) + 'px';
+    el.style.zIndex = String(i + 1);
+    el.style.opacity = (0.45 + 0.35 * rand()).toFixed(2);
+    el.textContent = '叠加层' + i + '·B' + (i % 4);
+    stack.appendChild(el);
+    panels[i] = el;
+  }
+  var seq = 0;
+  var cursor = 0;
+  function update() {
+    seq += 1;
+    var t = seq * 0.17;
+    var sample = '';
+    for (var u = 0; u < UPDATE_PANELS; u++) {
+      var idx = (cursor + u) % PANELS;
+      var dx = Math.round(Math.sin(t + phase[idx]) * 90);
+      var dy = Math.round(Math.cos(t * 0.8 + phase[idx]) * 60);
+      var op = (0.35 + 0.4 * (0.5 + 0.5 * Math.sin(t * 1.3 + idx))).toFixed(2);
+      var w = Math.round(pw[idx] + 60 * Math.sin(t * 0.9 + phase[idx]));
+      if (w < 120) w = 120;
+      var el = panels[idx];
+      el.style.transform = 'translate3d(' + dx + 'px,' + dy + 'px,0px)';
+      el.style.opacity = op;
+      el.style.width = w + 'px';
+      if (u === 0) sample = 'o' + op + ',w' + w + ',d' + dx;
+    }
+    cursor = (cursor + UPDATE_PANELS) % PANELS;
+    window.__stressApi._bumpBatch();
+    var probe = window.__stressSetProbe('P:s8#' + seq + '|' + sample);
+    window.__stressUpdateHud(seq, [probe]);
+  }
+  update();
+  setInterval(update, 60);
+})();
+</script>
+</body>
+</html>

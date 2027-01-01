@@ -63,7 +63,7 @@ export function formatHelp() {
     '  --out <dir>                  输出根目录（必须在 worktree 的 out/ 或系统临时目录下；拒绝 reports/）',
     '',
     '可选:',
-    `  --scenarios <id1,id2,...>    夹具列表（默认全部 6 个：${FIXTURE_IDS.join(',')}）`,
+    `  --scenarios <id1,id2,...>    夹具列表（默认全部 ${FIXTURE_IDS.length} 个：${FIXTURE_IDS.join(',')}）`,
     `  --duration-ms <ms>           测量窗口毫秒（默认 ${DEFAULT_DURATION_MS}，自测建议 3000）`,
     `  --warmup-ms <ms>             预热毫秒（默认 ${DEFAULT_WARMUP_MS}）`,
     '  --order <abba|ab>            双臂顺序：abba=A,B,B,A 四拍（默认）；ab=A,B（再配 --repeats）',

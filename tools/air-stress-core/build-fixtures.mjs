@@ -1,5 +1,5 @@
 /**
- * Deterministic generator for the 6 self-contained DOM stress fixtures.
+ * Deterministic generator for the 10 self-contained DOM stress fixtures.
  * Reads the hand-authored per-fixture body template from
  * fixtures/bodies/<fid>.body.html (with `__STRESS_PRELUDE__` placeholder),
  * inlines the shared prelude, and writes:
