@@ -1,8 +1,11 @@
 // Safe-area insets (CSS `env(safe-area-inset-*)`): single source of truth
-// for the four ENV bits, the edge/name tables, input normalization and
-// reads. Both `env-state.mjs` (resolver + state) and
+// for the four ENV bits, the edge/name tables, input normalization, reads
+// and the kernel-boot carrier. Both `env-state.mjs` (resolver + state) and
 // `dependency-tracker.mjs` (dependency scanner) import from here so the
-// resolver and the scanner can never drift apart.
+// resolver and the scanner can never drift apart. The carrier helpers
+// (`resolveSafeAreaInsetsFromSources`, `applySafeAreaInsetsToViewport`,
+// `createSafeAreaResolverCarrier`) let a boot wire the live insets into the
+// frozen kernel resolver view without mutating it.
 
 export const ENV_SAFE_AREA_INSET_TOP = 1 << 11;
 export const ENV_SAFE_AREA_INSET_RIGHT = 1 << 12;
@@ -115,6 +118,33 @@ function readEdgeRawSource(env, edge) {
     if (kebab && hasOwn(sa, kebab)) {
       const v = readProp(sa, kebab);
       if (v !== undefined) return v;
+    }
+  }
+  const nestedEnv = readProp(env, 'env');
+  if (nestedEnv && typeof nestedEnv === 'object') {
+    if (camel && hasOwn(nestedEnv, camel)) {
+      const v = readProp(nestedEnv, camel);
+      if (v !== undefined) return v;
+    }
+    if (kebab && hasOwn(nestedEnv, kebab)) {
+      const v = readProp(nestedEnv, kebab);
+      if (v !== undefined) return v;
+    }
+    const nestedSai = readProp(nestedEnv, 'safeAreaInsets');
+    if (nestedSai && typeof nestedSai === 'object' && hasOwn(nestedSai, edge)) {
+      const v = readProp(nestedSai, edge);
+      if (v !== undefined) return v;
+    }
+    const nestedSa = readProp(nestedEnv, 'safeArea');
+    if (nestedSa && typeof nestedSa === 'object') {
+      if (hasOwn(nestedSa, edge)) {
+        const v = readProp(nestedSa, edge);
+        if (v !== undefined) return v;
+      }
+      if (kebab && hasOwn(nestedSa, kebab)) {
+        const v = readProp(nestedSa, kebab);
+        if (v !== undefined) return v;
+      }
     }
   }
   return undefined;
@@ -376,4 +406,379 @@ export function getSafeAreaInsets(env) {
     });
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Kernel-boot safe-area carrier
+//
+// The kernel-only boot path hands style resolution a runtime-normalized
+// viewport (`{ width, height, scrollX, scrollY, dpr }`) and a frozen kernel
+// resolver view. The kernel resolves `env(safe-area-inset-*)` from the
+// viewport's `safeAreaInsets` (see `normalizeResolverViewport`), so the live
+// insets must ride the resolve options without mutating either object. These
+// helpers are that carrier: source resolution (explicit viewport / options /
+// host / env / wx rect), non-mutating viewport enrichment, and a resolver
+// wrapper that injects the enriched viewport on every resolve call.
+// ---------------------------------------------------------------------------
+
+function isNodeLike(value) {
+  if (!value || typeof value !== 'object') return false;
+  try {
+    if (Array.isArray(value)) return true;
+    if (typeof value.nodeType === 'number' || typeof value.tagName === 'string') return true;
+    if (Array.isArray(value.childNodes)) return true;
+    if (Object.prototype.hasOwnProperty.call(value, 'parentNode')) return true;
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+function safeAreaWindowHint(source, width, height) {
+  const rectWindow = (candidate) => {
+    if (!candidate || typeof candidate !== 'object') return null;
+    const w = readProp(candidate, 'windowWidth');
+    const h = readProp(candidate, 'windowHeight');
+    return typeof w === 'number' && Number.isFinite(w) && w > 0
+      && typeof h === 'number' && Number.isFinite(h) && h > 0
+      ? { width: w, height: h }
+      : null;
+  };
+  const own = rectWindow(source);
+  if (own) return own;
+  const nested = rectWindow(readProp(source, 'safeArea'));
+  if (nested) return nested;
+  return typeof width === 'number' && Number.isFinite(width) && width > 0
+    && typeof height === 'number' && Number.isFinite(height) && height > 0
+    ? { width, height }
+    : undefined;
+}
+
+/**
+ * True when `source` declares any safe-area inset field (flat camel/kebab
+ * edges, `safeAreaInsets`, `safeArea`, `safe-area`, `insets`, or a nested
+ * `env` bag carrying one). Bare viewports `{ width, height, dpr }` are false.
+ */
+export function hasSafeAreaInsetSource(source) {
+  return hasSafeAreaInsetSourceAt(source, 0);
+}
+
+function hasSafeAreaInsetSourceAt(source, depth) {
+  if (!source || typeof source !== 'object' || depth > 3) return false;
+  for (const key of ['safeAreaInsets', 'safeArea', 'safe-area', 'insets']) {
+    if (hasOwn(source, key)) {
+      const value = readProp(source, key);
+      if (value !== undefined && value !== null) return true;
+    }
+  }
+  for (const edge of SAFE_AREA_EDGES) {
+    if (hasOwn(source, edge) || hasOwn(source, camelKeyForEdge(edge)) || hasOwn(source, kebabKeyForEdge(edge))) {
+      if (readEdgeRawSource(source, edge) !== undefined) return true;
+    }
+  }
+  const nestedEnv = readProp(source, 'env');
+  if (nestedEnv && typeof nestedEnv === 'object' && hasSafeAreaInsetSourceAt(nestedEnv, depth + 1)) return true;
+  return false;
+}
+
+/**
+ * Read safe-area insets out of one source (explicit viewport, options bag,
+ * host viewport / media state, env, or a wx `getSystemInfoSync()` result).
+ *
+ * Accepted shapes:
+ *   - inset distances: `{ top, right, bottom, left }` (or camel/kebab keys),
+ *     bare or wrapped under `safeAreaInsets` / `insets` / `env`;
+ *   - wx safe-area rect: `{ left, top, right, bottom }` nested under
+ *     `safeArea` (or marked `__isWxSafeAreaRect: true`), derived against the
+ *     window size from the source's own `windowWidth/windowHeight`, its
+ *     `safeArea` rect window fields, or the caller's `width`/`height` hint.
+ *
+ * Returns a frozen `{ top, right, bottom, left }` or `null` when the source
+ * carries no safe-area fields or cannot be normalized (fail closed: a wx rect
+ * without a usable window size is rejected, never guessed).
+ */
+export function readSafeAreaInsetsFromSource(source, width, height) {
+  if (!source || typeof source !== 'object') return null;
+  if (!hasSafeAreaInsetSource(source)) return null;
+  const direct = readProp(source, 'safeAreaInsets');
+  const hasRectKey = readProp(source, 'safeArea') !== undefined || readProp(source, 'safe-area') !== undefined
+    || readProp(source, 'insets') !== undefined;
+  let candidate = source;
+  if (direct && typeof direct === 'object' && !Array.isArray(direct) && !hasRectKey) {
+    candidate = direct;
+  } else if (!hasRectKey) {
+    const nestedEnv = readProp(source, 'env');
+    if (nestedEnv && typeof nestedEnv === 'object' && hasSafeAreaInsetSource(nestedEnv)) candidate = nestedEnv;
+  }
+  let hint = safeAreaWindowHint(candidate, width, height);
+  if (!hint) hint = safeAreaWindowHint(source, width, height);
+  try {
+    const normalized = normalizeSafeAreaInsetsInput(candidate, hint);
+    return Object.freeze({
+      top: normalized.top,
+      right: normalized.right,
+      bottom: normalized.bottom,
+      left: normalized.left,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the live safe-area insets from an ordered list of candidate
+ * sources (each an object or a thunk returning one, e.g. a host or wx
+ * provider). The first source that declares safe-area fields and normalizes
+ * wins, including an explicit all-zero source; a source that fails to
+ * normalize (e.g. a wx rect without window geometry) is skipped so a later
+ * leg can still supply real insets. No usable source yields the frozen
+ * all-zero desktop default. Never throws.
+ */
+export function resolveSafeAreaInsets(sources, width, height) {
+  const list = Array.isArray(sources) ? sources : [sources];
+  for (const entry of list) {
+    let source = entry;
+    if (typeof entry === 'function') {
+      try {
+        source = entry();
+      } catch {
+        source = null;
+      }
+    }
+    if (!source || typeof source !== 'object') continue;
+    const insets = readSafeAreaInsetsFromSource(source, width, height);
+    if (insets) return insets;
+  }
+  return ZERO_INSETS;
+}
+
+function normalizeInsetEdges(insets) {
+  if (!insets || typeof insets !== 'object') return { top: 0, right: 0, bottom: 0, left: 0 };
+  try {
+    const normalized = normalizeSafeAreaInsetsInput(insets);
+    return {
+      top: normalized.top,
+      right: normalized.right,
+      bottom: normalized.bottom,
+      left: normalized.left,
+    };
+  } catch {
+    return { top: 0, right: 0, bottom: 0, left: 0 };
+  }
+}
+
+function copyViewportBase(viewport) {
+  if (!viewport || typeof viewport !== 'object') return {};
+  try {
+    return { ...viewport };
+  } catch {
+    const out = {};
+    for (const key of ['width', 'height', 'dpr', 'scrollX', 'scrollY']) {
+      const value = readProp(viewport, key);
+      if (value !== undefined) out[key] = value;
+    }
+    return out;
+  }
+}
+
+/**
+ * Return a NEW viewport object carrying the live safe-area insets in the
+ * shape the kernel resolver reads: `safeAreaInsets`, the flat camel/kebab
+ * edge keys and a nested `env` bag mirroring them. The input viewport is
+ * never mutated. Per edge, a finite non-negative inset already present on
+ * the viewport wins; the live insets fill the rest. Non-inset viewport
+ * fields (width/height/dpr/scrollX/scrollY) are preserved verbatim.
+ */
+export function applySafeAreaInsetsToViewport(viewport, insets) {
+  const base = copyViewportBase(viewport);
+  const live = normalizeInsetEdges(insets);
+  const merged = { top: live.top, right: live.right, bottom: live.bottom, left: live.left };
+  const own = readProp(base, 'safeAreaInsets');
+  if (own && typeof own === 'object' && !Array.isArray(own)) {
+    for (const edge of SAFE_AREA_EDGES) {
+      const value = readProp(own, edge);
+      if (typeof value === 'number' && Number.isFinite(value)) merged[edge] = value > 0 ? value : 0;
+    }
+  }
+  const frozenInsets = Object.freeze(merged);
+  const flat = {
+    safeAreaInsets: frozenInsets,
+    safeAreaInsetTop: merged.top,
+    safeAreaInsetRight: merged.right,
+    safeAreaInsetBottom: merged.bottom,
+    safeAreaInsetLeft: merged.left,
+    'safe-area-inset-top': merged.top,
+    'safe-area-inset-right': merged.right,
+    'safe-area-inset-bottom': merged.bottom,
+    'safe-area-inset-left': merged.left,
+  };
+  const baseEnv = readProp(base, 'env');
+  const env = {
+    ...(baseEnv && typeof baseEnv === 'object' && !Array.isArray(baseEnv) ? baseEnv : {}),
+    ...flat,
+  };
+  return { ...base, ...flat, env };
+}
+
+const SAFE_AREA_RESOLVE_ENTRY_POINTS = Object.freeze([
+  'resolveTree', 'resolveDirty', 'resolveNode', 'resolvePseudo',
+]);
+
+/**
+ * Wrap a (possibly frozen) style resolver in a non-mutating carrier that
+ * injects the live safe-area insets into every resolve call's viewport.
+ *
+ * `options.getInsets()` returns the live `{ top, right, bottom, left }`
+ * insets (e.g. the boot's `safeAreaInsets`); `options.getViewport()` returns
+ * the live boot viewport (e.g. `viewportWithSafeArea()`) used when a call's
+ * options carry no viewport. When a call's options DO carry a viewport (the
+ * runtime's normalized `{ width, height, scrollX, scrollY, dpr }`), a copy
+ * enriched with the live insets is passed; the caller's viewport object is
+ * never mutated, and a missing viewport is never fabricated as 0x0 (a call
+ * with neither an options viewport nor a `getViewport` provider is forwarded
+ * untouched, keeping the fail-closed zero-inset contract).
+ *
+ * The wrapped resolver object itself is never written to, so a frozen
+ * `createStyleKernelResolverView` is safe to wrap.
+ */
+export function createSafeAreaResolverCarrier(resolver, options = {}) {
+  if (!resolver || (typeof resolver !== 'object' && typeof resolver !== 'function')) {
+    throw new TypeError('createSafeAreaResolverCarrier: resolver must be an object');
+  }
+  const opts = options && typeof options === 'object' ? options : {};
+  const readInsets = typeof options === 'function'
+    ? options
+    : (typeof opts.getInsets === 'function'
+      ? opts.getInsets
+      : (typeof opts.readInsets === 'function' ? opts.readInsets : null));
+  const getViewport = typeof opts.getViewport === 'function' ? opts.getViewport : null;
+
+  const liveInsets = () => {
+    let raw = null;
+    if (readInsets) {
+      try {
+        raw = readInsets();
+      } catch {
+        raw = null;
+      }
+    }
+    return normalizeInsetEdges(raw);
+  };
+
+  const baseViewportWithInsets = () => {
+    if (!getViewport) return null;
+    let viewport = null;
+    try {
+      viewport = getViewport();
+    } catch {
+      viewport = null;
+    }
+    if (!viewport || typeof viewport !== 'object') return null;
+    return applySafeAreaInsetsToViewport(viewport, liveInsets());
+  };
+
+  const inject = (name, args) => {
+    const insets = liveInsets();
+    const out = args.slice();
+    for (let i = 1; i < out.length; i += 1) {
+      const arg = out[i];
+      if (!arg || typeof arg !== 'object' || Array.isArray(arg) || isNodeLike(arg)) continue;
+      const viewport = readProp(arg, 'viewport');
+      if (viewport && typeof viewport === 'object' && !Array.isArray(viewport)) {
+        out[i] = { ...arg, viewport: applySafeAreaInsetsToViewport(viewport, insets) };
+        return out;
+      }
+    }
+    const baseViewport = baseViewportWithInsets();
+    if (!baseViewport) return out;
+    const last = out.length > 1 ? out[out.length - 1] : undefined;
+    if (last && typeof last === 'object' && !Array.isArray(last) && !isNodeLike(last)) {
+      out[out.length - 1] = { ...last, viewport: baseViewport };
+      return out;
+    }
+    if (SAFE_AREA_RESOLVE_ENTRY_POINTS.includes(name)) out.push({ viewport: baseViewport });
+    return out;
+  };
+
+  const carrier = {};
+  const keys = [];
+  const seenKeys = new Set();
+  const collect = (target) => {
+    if (!target || (typeof target !== 'object' && typeof target !== 'function')) return;
+    let names = [];
+    try {
+      names = Object.keys(target);
+    } catch {
+      names = [];
+    }
+    for (const name of names) {
+      if (!seenKeys.has(name)) {
+        seenKeys.add(name);
+        keys.push(name);
+      }
+    }
+  };
+  collect(resolver);
+  try {
+    collect(Object.getPrototypeOf(resolver));
+  } catch {
+    // Prototype inspection is best-effort; own keys already collected.
+  }
+  for (const name of SAFE_AREA_RESOLVE_ENTRY_POINTS) {
+    if (!seenKeys.has(name)) {
+      seenKeys.add(name);
+      keys.push(name);
+    }
+  }
+  for (const key of keys) {
+    let descriptor = null;
+    try {
+      descriptor = Object.getOwnPropertyDescriptor(resolver, key);
+    } catch {
+      descriptor = null;
+    }
+    let isGetter = descriptor ? typeof descriptor.get === 'function' : false;
+    let value = null;
+    if (descriptor && typeof descriptor.value === 'function') value = descriptor.value;
+    else if (!descriptor || isGetter) {
+      try {
+        const member = resolver[key];
+        if (typeof member === 'function') value = member;
+      } catch {
+        value = null;
+      }
+    }
+    if (value === null && isGetter) {
+      Object.defineProperty(carrier, key, {
+        enumerable: true,
+        configurable: false,
+        get: () => resolver[key],
+      });
+      continue;
+    }
+    if (value !== null) {
+      const fn = value;
+      Object.defineProperty(carrier, key, {
+        enumerable: true,
+        configurable: false,
+        writable: false,
+        value: (...args) => fn.apply(resolver, inject(key, args)),
+      });
+      continue;
+    }
+    if (typeof descriptor === 'object' && descriptor !== null && 'value' in descriptor) {
+      Object.defineProperty(carrier, key, {
+        enumerable: true,
+        configurable: false,
+        get: () => resolver[key],
+      });
+    }
+  }
+  Object.defineProperty(carrier, 'kernelFacade', {
+    enumerable: false,
+    configurable: false,
+    writable: false,
+    value: resolver,
+  });
+  return carrier;
 }

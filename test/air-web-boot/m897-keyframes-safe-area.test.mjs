@@ -43,6 +43,18 @@ import {
   readFontShaperWasm,
 } from './helpers.mjs';
 import { createAirGameBoot } from './helpers.mjs';
+import {
+  applySafeAreaInsetsToViewport,
+  createSafeAreaResolverCarrier,
+  getSafeAreaInsets,
+  hasSafeAreaInsetSource,
+  readSafeAreaInsetsFromSource,
+  resolveSafeAreaInsets,
+} from '../../src/viewport-env/safe-area.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
+import { el } from '../air-style/helpers.mjs';
 
 const BASE = 'https://games.test/game/index.html';
 const DOM_HTML = '<html><body><div id="box">hi</div></body></html>';
@@ -595,4 +607,143 @@ test('m897 real: ::before env() resolves 0 with no inset source (desktop default
   } finally {
     boot.dispose();
   }
+});
+
+// ---------- kernel-boot safe-area carrier (src/viewport-env/safe-area.mjs) ----------
+//
+// The kernel-only boot hands style resolution a runtime-normalized viewport
+// (`{width,height,scrollX,scrollY,dpr}`) and a frozen kernel resolver view, so
+// the live insets must ride a carrier: the source resolution below, the
+// non-mutating viewport enrichment, and the resolver wrapper that injects the
+// enriched viewport on every resolve call. Deleting any assertion turns the
+// suite red (the kernel resolves env() only from viewport insets).
+
+const CARRIER_INSETS = Object.freeze({ top: 47, right: 0, bottom: 34, left: 0 });
+const CARRIER_VIEWPORT = Object.freeze({ width: 390, height: 844, dpr: 1 });
+const BARE_RUNTIME_VIEWPORT = Object.freeze({ width: 390, height: 844, scrollX: 0, scrollY: 0, dpr: 1 });
+
+const PAD_BOTTOM_RULES = [{
+  selector: '.pad',
+  declarations: { width: '100px', height: '40px', 'padding-bottom': 'env(safe-area-inset-bottom)' },
+}];
+
+function padBottomOf(row) {
+  return readV2F32(row, STYLE_V2_WORD.PADDING_BOTTOM_VALUE);
+}
+
+test('m897 carrier: frozen kernel resolver resolves env() padding from a runtime-normalized viewport', () => {
+  const harness = createKernelTestHarness(PAD_BOTTOM_RULES);
+  try {
+    assert.equal(Object.isFrozen(harness.kernel), true, 'kernel facade is frozen (boot cannot patch it in place)');
+    const carrier = createSafeAreaResolverCarrier(harness.kernel, {
+      getInsets: () => CARRIER_INSETS,
+      getViewport: () => CARRIER_VIEWPORT,
+    });
+    const node = el('div', { className: 'pad' });
+    const row = carrier.resolveNode(node, { viewport: BARE_RUNTIME_VIEWPORT });
+    assert.equal(padBottomOf(row), 34, 'env(safe-area-inset-bottom) resolves from the injected insets');
+    assert.equal(Object.prototype.hasOwnProperty.call(BARE_RUNTIME_VIEWPORT, 'safeAreaInsets'), false,
+      'the caller viewport object is never mutated');
+    // resolveTree path (the runtime full-resolve entry point) carries insets too.
+    const root = el('div', { className: 'root' });
+    const child = el('div', { className: 'pad' });
+    root.childNodes.push(child);
+    child.parentNode = root;
+    carrier.resolveTree(root, { viewport: BARE_RUNTIME_VIEWPORT });
+    const treeRow = carrier.getStyleRecordV2(child);
+    assert.equal(padBottomOf(treeRow), 34, 'resolveTree carries insets to the kernel snapshot');
+    // A viewport that already carries its own insets wins per edge over the live carrier.
+    const explicitVp = { ...BARE_RUNTIME_VIEWPORT, safeAreaInsets: { top: 0, right: 0, bottom: 10, left: 0 } };
+    const explicitRow = carrier.resolveNode(node, { viewport: explicitVp });
+    assert.equal(padBottomOf(explicitRow), 10, 'viewport-supplied inset wins over the live carrier value');
+    assert.deepEqual(explicitVp.safeAreaInsets, { top: 0, right: 0, bottom: 10, left: 0 },
+      'explicit viewport insets are left intact');
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('m897 carrier: ::before pseudo env() resolves through the carrier', () => {
+  const rules = [{
+    selector: '.card::before',
+    declarations: { content: '""', display: 'block', width: '10px', height: '10px', 'padding-bottom': 'env(safe-area-inset-bottom)' },
+  }];
+  const harness = createKernelTestHarness(rules);
+  try {
+    const carrier = createSafeAreaResolverCarrier(harness.kernel, {
+      getInsets: () => CARRIER_INSETS,
+      getViewport: () => CARRIER_VIEWPORT,
+    });
+    const node = el('div', { className: 'card' });
+    const row = carrier.resolvePseudo(node, '::before', { viewport: BARE_RUNTIME_VIEWPORT });
+    assert.ok(row, 'resolvePseudo returns a record (pseudo name not clobbered by the carrier)');
+    assert.equal(padBottomOf(row), 34, '::before padding-bottom resolves the safe-area inset');
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('m897 carrier: fail-closed — no viewport and no provider leaves env() at 0 and fabricates nothing', () => {
+  const harness = createKernelTestHarness(PAD_BOTTOM_RULES);
+  try {
+    const carrier = createSafeAreaResolverCarrier(harness.kernel, { getInsets: () => CARRIER_INSETS });
+    const node = el('div', { className: 'pad' });
+    const row = carrier.resolveNode(node, {});
+    assert.equal(padBottomOf(row), 0, 'no viewport source: env() fails closed to 0, never a fabricated inset');
+    // Provider that throws fails closed to zero insets instead of throwing.
+    const throwingCarrier = createSafeAreaResolverCarrier(harness.kernel, {
+      getInsets: () => { throw new Error('insets unavailable'); },
+      getViewport: () => CARRIER_VIEWPORT,
+    });
+    const fallbackRow = throwingCarrier.resolveNode(node, { viewport: BARE_RUNTIME_VIEWPORT });
+    assert.equal(padBottomOf(fallbackRow), 0, 'throwing insets provider resolves zero, not NaN');
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('m897 carrier: inset source resolution covers explicit viewport, options, host, env and wx rect', () => {
+  // Bare viewports declare no safe-area fields; inset-carrying ones do.
+  assert.equal(hasSafeAreaInsetSource({ width: 390, height: 844, dpr: 1 }), false);
+  assert.equal(hasSafeAreaInsetSource({ safeAreaInsets: { bottom: 34 } }), true);
+  assert.equal(hasSafeAreaInsetSource({ 'safe-area-inset-top': 47 }), true);
+  assert.equal(hasSafeAreaInsetSource({ env: { safeAreaInsetBottom: 34 } }), true);
+
+  // Explicit viewport insets (distances) normalize directly.
+  const explicit = resolveSafeAreaInsets([
+    () => ({ width: 390, height: 844, safeAreaInsets: { top: 47, right: 0, bottom: 34, left: 0 } }),
+  ], 390, 844);
+  assert.deepEqual(explicit, { top: 47, right: 0, bottom: 34, left: 0 });
+
+  // wx safeArea rect derives insets against the window size (844 - 810 = 34).
+  const wxInfo = {
+    windowWidth: 390,
+    windowHeight: 844,
+    safeArea: { left: 0, top: 47, right: 390, bottom: 810, width: 390, height: 763 },
+  };
+  assert.deepEqual(readSafeAreaInsetsFromSource(wxInfo, 390, 844), { top: 47, right: 0, bottom: 34, left: 0 });
+  assert.deepEqual(resolveSafeAreaInsets([null, { width: 390, height: 844 }, () => wxInfo], 390, 844),
+    { top: 47, right: 0, bottom: 34, left: 0 }, 'first inset-carrying source wins, bare viewport skipped');
+
+  // Fail-closed: a wx rect with no usable window size is rejected, never guessed.
+  assert.equal(readSafeAreaInsetsFromSource({ safeArea: { left: 0, top: 47, right: 390, bottom: 810 } }),
+    null, 'wx rect without window geometry fails closed');
+  assert.deepEqual(resolveSafeAreaInsets([{ width: 390, height: 844 }], 390, 844),
+    { top: 0, right: 0, bottom: 0, left: 0 }, 'no inset source yields the all-zero desktop default');
+
+  // Non-mutating viewport enrichment: flat keys + env bag mirror safeAreaInsets.
+  const enriched = applySafeAreaInsetsToViewport(BARE_RUNTIME_VIEWPORT, explicit);
+  assert.notEqual(enriched, BARE_RUNTIME_VIEWPORT);
+  assert.deepEqual(enriched.safeAreaInsets, { top: 47, right: 0, bottom: 34, left: 0 });
+  assert.equal(enriched.safeAreaInsetBottom, 34);
+  assert.equal(enriched['safe-area-inset-bottom'], 34);
+  assert.equal(enriched.env.safeAreaInsetBottom, 34);
+  assert.equal(enriched.width, 390);
+  assert.equal(enriched.scrollX, 0);
+  assert.equal(Object.prototype.hasOwnProperty.call(BARE_RUNTIME_VIEWPORT, 'safeAreaInsets'), false,
+    'source viewport stays untouched');
+  // getSafeAreaInsets reads the enriched viewport back identically (carrier round-trip).
+  assert.deepEqual(getSafeAreaInsets(enriched), { top: 47, right: 0, bottom: 34, left: 0 });
+  assert.deepEqual(getSafeAreaInsets({ env: { safeAreaInsets: { bottom: 34 } } }),
+    { top: 0, right: 0, bottom: 34, left: 0 }, 'nested viewport.env insets are readable');
 });
