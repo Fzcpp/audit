@@ -1022,6 +1022,23 @@ export function createImageResourceUploader(options = {}) {
     }
   }
 
+  // M620: manager context epoch. A manager that reports getContextEpoch()
+  // (texture-manager does) invalidates every cached upload fingerprint when
+  // onContextLost() bumps it: the GL objects behind the dedupe'd texture are
+  // gone, so the next sync must re-create and re-upload instead of returning
+  // the stale published snapshot. Managers without the method (minimal
+  // custom mocks) keep the epoch-less content-only dedupe (null).
+  function managerContextEpoch(manager) {
+    const fn = safeManagerRead(manager, 'getContextEpoch');
+    if (typeof fn !== 'function') return null;
+    try {
+      const value = fn.call(manager);
+      return typeof value === 'number' && Number.isFinite(value) ? value : null;
+    } catch (_epochError) {
+      return null;
+    }
+  }
+
   function fingerprintOf(rawEntry, normalized) {
     return {
       // M565: identity is content-based, never the wrapper object itself.
@@ -1218,12 +1235,17 @@ export function createImageResourceUploader(options = {}) {
     }
     const fingerprint = fingerprintOf(rawEntry, normalized);
     const existing = entries.get(src);
+    const contextEpoch = managerContextEpoch(manager);
+    // M620: a context-epoch change (manager.onContextLost()) means the GL
+    // objects behind the existing entry are gone; content identity alone must
+    // not dedupe-hit or in-place update a texture from the old context.
+    const epochCurrent = !existing || contextEpoch === null || existing.contextEpoch === contextEpoch;
 
     // Force re-upload (explicit updateImageTexture) bypasses the fingerprint
     // short-circuit: pixel bytes redrawn in place on the same entry object
     // share the fingerprint with the last upload, and only an explicit
     // refresh request can tell them apart from an unchanged upload.
-    if (existing && !(opts && opts.force) && fingerprintEqual(existing.fingerprint, fingerprint)) {
+    if (existing && !(opts && opts.force) && epochCurrent && fingerprintEqual(existing.fingerprint, fingerprint)) {
       dedupeHitCount += 1;
       existing.pinnedExplicit = sourceOrigin === 'explicit';
       existing.fromDoc = sourceOrigin === 'doc';
@@ -1244,6 +1266,7 @@ export function createImageResourceUploader(options = {}) {
       ? transformPixelData(normalized.data, normalized.width, normalized.height, appliedPremultiply, appliedFlipY)
       : null;
     const canUpdateInPlace = existing
+      && epochCurrent
       && isPixelData
       && existing.width === normalized.width
       && existing.height === normalized.height
@@ -1278,6 +1301,7 @@ export function createImageResourceUploader(options = {}) {
       existing.flipYHint = fingerprint.flipYHint;
       existing.appliedPremultiply = appliedPremultiply;
       existing.appliedFlipY = appliedFlipY;
+      existing.contextEpoch = contextEpoch;
       existing.pinnedExplicit = sourceOrigin === 'explicit';
       existing.fromDoc = sourceOrigin === 'doc';
       errors.delete(src);
@@ -1363,6 +1387,7 @@ export function createImageResourceUploader(options = {}) {
       existing.appliedPremultiply = appliedPremultiply;
       existing.appliedFlipY = appliedFlipY;
       existing.generation = generation;
+      existing.contextEpoch = contextEpoch;
       existing.pinnedExplicit = sourceOrigin === 'explicit';
       existing.fromDoc = sourceOrigin === 'doc';
       errors.delete(src);
@@ -1384,6 +1409,7 @@ export function createImageResourceUploader(options = {}) {
       appliedPremultiply,
       appliedFlipY,
       generation,
+      contextEpoch,
       fromDoc: sourceOrigin === 'doc',
       pinnedExplicit: sourceOrigin === 'explicit',
       resource: null,
