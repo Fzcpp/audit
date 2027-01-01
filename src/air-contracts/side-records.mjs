@@ -220,6 +220,17 @@ export const RETIRED_BOX_EXTRAS_FIELDS = Object.freeze(['resolvedClipPath', 'cli
 export const CLIP_GEOMETRY_FIELDS = Object.freeze(['resolvedClipPath', 'clipBox']);
 export const BACKGROUND_CLIP_KEYWORDS = Object.freeze(['border-box', 'padding-box', 'content-box', 'text']);
 export const TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD = 'transformOrigin';
+const BOX_EXTRAS_ALLOWED_FIELDS = new Set([...BOX_EXTRAS_FIELDS, TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD]);
+const BOX_EXTRAS_VERBATIM_FIELDS = Object.freeze([
+  Object.freeze(['animation', 'validateAnimationRecord']),
+  Object.freeze(['transition', 'validateTransitionRecord']),
+]);
+const BOX_EXTRAS_TYPOGRAPHY_FIELDS = Object.freeze([
+  Object.freeze(['whiteSpace', WHITE_SPACE_KEYWORDS]),
+  Object.freeze(['wordBreak', WORD_BREAK_KEYWORDS]),
+  Object.freeze(['overflowWrap', OVERFLOW_WRAP_KEYWORDS]),
+]);
+const BOX_EXTRAS_SHADOW_FIELDS = Object.freeze(['boxShadow', 'textShadow']);
 export const TRANSFORM_ORIGIN_FIELDS = Object.freeze(['x', 'y']);
 
 export const TEXT_STROKE_DEFAULT = Object.freeze({ width: 0, color: Object.freeze({ r: 0, g: 0, b: 0, a: 1 }) });
@@ -584,6 +595,12 @@ function checkUnknownFields(record, allowed, label, strict, errors) {
   const keys = safeOwnKeys(record);
   if (keys === null) {
     errors.push(`${label} fields could not be inspected`);
+    return;
+  }
+  if (allowed instanceof Set) {
+    for (const key of keys) {
+      if (!allowed.has(key)) errors.push(`${label}.${key} is not a declared field`);
+    }
     return;
   }
   for (const key of keys) {
@@ -2265,7 +2282,7 @@ function validateBoxExtrasInner(record, strict) {
     errors.push(`boxExtras must be a plain object, null, or undefined, got ${describeValue(record)}`);
     return { ok: false, errors };
   }
-  checkUnknownFields(record, [...BOX_EXTRAS_FIELDS, TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD], 'boxExtras', strict, errors);
+  checkUnknownFields(record, BOX_EXTRAS_ALLOWED_FIELDS, 'boxExtras', strict, errors);
   const textStroke = safeGet(record, 'textStroke');
   if (!textStroke.ok) {
     errors.push('boxExtras.textStroke could not be read');
@@ -2273,11 +2290,7 @@ function validateBoxExtrasInner(record, strict) {
     const result = validateTextStrokeInner(textStroke.value, strict);
     for (const e of result.errors) errors.push(e);
   }
-  const verbatimFields = [
-    ['animation', 'validateAnimationRecord'],
-    ['transition', 'validateTransitionRecord'],
-  ];
-  for (const [field, recordValidator] of verbatimFields) {
+  for (const [field, recordValidator] of BOX_EXTRAS_VERBATIM_FIELDS) {
     const r = safeGet(record, field);
     if (!r.ok) {
       errors.push(`boxExtras.${field} could not be read`);
@@ -2300,11 +2313,7 @@ function validateBoxExtrasInner(record, strict) {
   // non-null records; null/absent stays the undeclared form (normalizeBoxExtras
   // drops the three), and validateSideRecordContracts' canonical checks pin
   // the declaration so dropping a field from BOX_EXTRAS_FIELDS turns red.
-  for (const [field, keywords] of [
-    ['whiteSpace', WHITE_SPACE_KEYWORDS],
-    ['wordBreak', WORD_BREAK_KEYWORDS],
-    ['overflowWrap', OVERFLOW_WRAP_KEYWORDS],
-  ]) {
+  for (const [field, keywords] of BOX_EXTRAS_TYPOGRAPHY_FIELDS) {
     const keywordField = safeGet(record, field);
     if (!keywordField.ok) {
       errors.push(`boxExtras.${field} could not be read`);
@@ -2314,7 +2323,7 @@ function validateBoxExtrasInner(record, strict) {
       }
     }
   }
-  for (const field of ['boxShadow', 'textShadow']) {
+  for (const field of BOX_EXTRAS_SHADOW_FIELDS) {
     const shadowField = safeGet(record, field);
     if (!shadowField.ok) {
       errors.push(`boxExtras.${field} could not be read`);
