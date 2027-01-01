@@ -1180,6 +1180,7 @@ test('kernel-only hygiene: consumer imports match exact kernel allowlists and pa
       './kernel-tree-encode.mjs',
       './selector.mjs',
       './style-core-adapter.mjs',
+      './value-core-adapter.mjs',
     ])],
   ]);
   const testAllowedImports = new Set([

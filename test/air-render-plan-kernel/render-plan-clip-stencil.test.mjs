@@ -1845,6 +1845,7 @@ test('hygiene: LF-only test source, no direct JS resolver/value-parser imports, 
       './kernel-tree-encode.mjs',
       './selector.mjs',
       './style-core-adapter.mjs',
+      './value-core-adapter.mjs',
     ]),
   });
   for (const [rel, allowlist] of Object.entries(moduleAllowlists)) {
