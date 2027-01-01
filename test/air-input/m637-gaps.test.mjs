@@ -331,6 +331,8 @@ test('M637 stacking: explicit static ignores z-index; missing position keeps leg
   assert.equal(s.hit(10, 10).target, y, 'static z=5 is ignored: later positioned sibling wins');
   s.style(x, { zIndex: 5 });
   assert.equal(s.hit(10, 10).target, x, 'no position field: legacy z-index still applies (backward compat)');
+  // The retired oracle's synthetic `isFlexItem: true` style flag has no live producer in src/;
+  // the Rust hit kernel reads the parent display instead (covered by the flex/grid test below).
 });
 
 test('M637 stacking: static child of a real flex/grid container honors z-index via parent display', () => {

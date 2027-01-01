@@ -121,6 +121,10 @@ test('M618 G6: perf guard - 1200 nodes x 3 fragments stay near-linear', () => {
       { x: x + 20, y: 0, width: 10, height: 10 },
     ]);
   }
+  // Steady-state kernel guard: one scene pack, then 1200 point queries. Production
+  // bridge.mjs hitTestDocument repacks the live tree per call (~44ms at 1200 nodes), so
+  // per-event packing cost is tracked as a follow-up rather than measured under this
+  // 5000ms ceiling (ADR-032).
   const adapter = createHitCoreAdapter({ core: getHitCore() });
   try {
     adapter.setScene(s.d, { getLayoutOf: (n) => frags.get(n) || null });
