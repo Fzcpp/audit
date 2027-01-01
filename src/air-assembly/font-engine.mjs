@@ -2723,6 +2723,8 @@ export function createAssemblyFontEngine(options = {}) {
         if (stored === null || typeof stored !== 'object') return false;
         const tag = memoTag(value);
         if (tag === null || tag !== stored.tag) return false;
+      } else if (value === null) {
+        if (stored !== null) return false;
       } else {
         if (stored === null || typeof stored === 'object') return false;
         if (value !== stored) return false;
