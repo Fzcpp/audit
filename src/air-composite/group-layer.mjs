@@ -113,6 +113,7 @@ export const IDENTITY_MATRIX_2D = Object.freeze([1, 0, 0, 1, 0, 0]);
 const EMPTY_LIST = Object.freeze([]);
 const EMPTY_OUTSETS = Object.freeze([]);
 const ZERO_RADII = Object.freeze([0, 0, 0, 0]);
+const ZERO_PAIR = Object.freeze([0, 0]);
 const RESTORE_CAP_NAMES = Object.freeze(['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST', 'CULL_FACE']);
 
 function finiteMatrixElement(value) {
@@ -2037,9 +2038,27 @@ const EMPTY_FILTER_OFFSETS = new Float32Array(FILTER_UNIFORM_MAX_STEPS * 3);
  * while the group's own layer FBO is still opened normally so group opacity,
  * blend mode, or explicit `isolated` isolation semantics are untouched.
  */
+// M750: CSS filter strings are immutable, so normalized descriptors are a pure
+// function of the string. Memoize them (bounded) so per-frame beginGroup calls
+// with the same filter string reuse one frozen descriptor instead of
+// re-parsing and allocating fresh Float32Arrays every frame.
+const FILTER_STRING_CACHE_LIMIT = 64;
+const FILTER_STRING_CACHE = new Map();
+
 export function normalizeGroupFilter(filter) {
   if (filter === undefined || filter === null) return null;
-  if (typeof filter === 'string' && filter.trim() === '') return null;
+  if (typeof filter === 'string') {
+    if (filter.trim() === '') return null;
+    if (FILTER_STRING_CACHE.has(filter)) return FILTER_STRING_CACHE.get(filter);
+    const normalized = normalizeGroupFilterSource(filter);
+    if (FILTER_STRING_CACHE.size >= FILTER_STRING_CACHE_LIMIT) FILTER_STRING_CACHE.clear();
+    FILTER_STRING_CACHE.set(filter, normalized);
+    return normalized;
+  }
+  return normalizeGroupFilterSource(filter);
+}
+
+function normalizeGroupFilterSource(filter) {
   let source = filter;
   if (source && typeof source === 'object' && !Array.isArray(source)
     && source.state && typeof source.state === 'object' && Array.isArray(source.state.steps)) {
@@ -2153,31 +2172,31 @@ export function normalizeGroupFilter(filter) {
 // program); hosts that bypass the compositor's upload entirely (own draw
 // loop) own the `u_filterAlpha = 1` identity upload. See the contract note
 // above `GROUP_LAYER_FRAGMENT` in `blur.mjs`.
-function uploadGroupFilterUniforms(gl, getLocation, filter, contentOffsetPx, quadSizePx) {
-  const stepCountLoc = getLocation('u_filterStepCount');
+function uploadGroupFilterUniforms(gl, program, locateUniform, filter, contentOffsetPx, quadSizePx) {
+  const stepCountLoc = locateUniform(program, 'u_filterStepCount');
   if (stepCountLoc !== null && stepCountLoc !== undefined && typeof gl.uniform1i === 'function') {
     gl.uniform1i(stepCountLoc, filter ? filter.stepCount : 0);
   }
-  const alphaLoc = getLocation('u_filterAlpha');
+  const alphaLoc = locateUniform(program, 'u_filterAlpha');
   if (alphaLoc !== null && alphaLoc !== undefined && typeof gl.uniform1f === 'function') {
     gl.uniform1f(alphaLoc, filter ? filter.alpha : 1);
   }
-  const matrixLoc = getLocation('u_filterMatrixData');
+  const matrixLoc = locateUniform(program, 'u_filterMatrixData');
   if (matrixLoc !== null && matrixLoc !== undefined && typeof gl.uniform1fv === 'function') {
     gl.uniform1fv(matrixLoc, filter ? filter.matrices : EMPTY_FILTER_MATRICES);
   }
-  const offsetLoc = getLocation('u_filterOffsetData');
+  const offsetLoc = locateUniform(program, 'u_filterOffsetData');
   if (offsetLoc !== null && offsetLoc !== undefined && typeof gl.uniform1fv === 'function') {
     gl.uniform1fv(offsetLoc, filter ? filter.offsets : EMPTY_FILTER_OFFSETS);
   }
-  const contentLoc = getLocation('u_contentOffsetPx');
+  const contentLoc = locateUniform(program, 'u_contentOffsetPx');
   if (contentLoc !== null && contentLoc !== undefined && typeof gl.uniform2f === 'function') {
-    const off = contentOffsetPx || [0, 0];
+    const off = contentOffsetPx || ZERO_PAIR;
     gl.uniform2f(contentLoc, off[0] || 0, off[1] || 0);
   }
-  const quadLoc = getLocation('u_quadSizePx');
+  const quadLoc = locateUniform(program, 'u_quadSizePx');
   if (quadLoc !== null && quadLoc !== undefined && typeof gl.uniform2f === 'function') {
-    const size = quadSizePx || [0, 0];
+    const size = quadSizePx || ZERO_PAIR;
     gl.uniform2f(quadLoc, size[0] || 0, size[1] || 0);
   }
 }
@@ -3098,7 +3117,7 @@ export function createLayerCompositor(options = {}) {
         if (premultLoc !== null && premultLoc !== undefined && typeof gl.uniform1i === 'function') gl.uniform1i(premultLoc, entry.premultiplied ? 1 : 0);
         const backdropPremultLoc = uniformLocation(program, 'u_backdropPremult');
         if (backdropPremultLoc !== null && backdropPremultLoc !== undefined && typeof gl.uniform1i === 'function') gl.uniform1i(backdropPremultLoc, 1);
-        uploadGroupFilterUniforms(gl, (name) => uniformLocation(program, name), entry.filter, entry.contentOffsetPx, entry.quadSizePx);
+        uploadGroupFilterUniforms(gl, program, uniformLocation, entry.filter, entry.contentOffsetPx, entry.quadSizePx);
         callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
         params.backdropTexture = backdropTexture;
         params.backdropFrameWidth = backdropFrameWidth;
@@ -3183,7 +3202,7 @@ export function createLayerCompositor(options = {}) {
       // carries the expanded window size (filter-exec.mjs convention, P2-1).
       gl.uniform2f(sizePxLoc, params.contentWidth, params.contentHeight);
     }
-    uploadGroupFilterUniforms(gl, (name) => uniformLocation(program, name), entry.filter, entry.contentOffsetPx, entry.quadSizePx);
+    uploadGroupFilterUniforms(gl, program, uniformLocation, entry.filter, entry.contentOffsetPx, entry.quadSizePx);
 
     callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
     compositeDraws += 1;
