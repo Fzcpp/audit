@@ -471,7 +471,6 @@ import {
 
 export const RENDER_PLAN_CORE_SCHEMA = 'render-plan-core/1';
 export const RENDER_PLAN_CORE_RENDER_ABI_VERSION = 3;
-export const RENDER_PLAN_CORE_CORE_ABI_VERSION_V4 = 4;
 export const RENDER_PLAN_CORE_CORE_ABI_VERSION_V5 = 5;
 // S5-7b (M496): the adapter binds unified core ABI 5 only (committed dist:
 // 280 exports, capabilities 0x7ffffffe). ABI 2/3/4 bindings fail closed with
@@ -488,11 +487,6 @@ export const RENDER_PLAN_CORE_CAPABILITY = Object.freeze({
 // CAP_RENDER_FILTERS_GROUPS (S2e) and bit 14 CAP_RENDER_RESOURCES (S2d).
 // Historical values only: S5-7b (M496) validates ABI 5 masks against the
 // dist known mask 0x7ffffffe.
-export const RENDER_PLAN_CORE_CAPABILITY_V4 = Object.freeze({
-  RENDER_FILTERS_GROUPS: 0x2000,
-  RENDER_RESOURCES: 0x4000,
-  KNOWN_MASK: 0x7ffe,
-});
 // Core ABI v5 capability bits (M396 / crates/audit-core ABI.md §13.3, M439
 // 0xfffffe, M456 0x7ffffffe, M518 0x7ffffffe): the v4 bits 1..14 plus additive
 // feature bits 15..21 and bits 22 CAP_RENDER_FILTER_MATRIX 0x400000 (abi-v9
