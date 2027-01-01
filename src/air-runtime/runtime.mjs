@@ -1280,6 +1280,18 @@ function sliceKernelStreamForSegment(plan, seg, fullPacked, fullBuffer, fullRang
   if (!Number.isInteger(fullInstanceCount) || fullInstanceCount < 0) return null;
   if (!Number.isInteger(stride) || stride <= 0) return null;
   if (fullBuffer.length < fullInstanceCount * stride) return null;
+  // Full-table invariants (same contract decodeKernelOutputs enforces): one
+  // contiguous row per full-plan item, count >= 1, rows summing to the
+  // declared instance count. Any drift fails the slice closed to the
+  // packRenderPlan fallback instead of copying out-of-range instances.
+  let expectedStart = 0;
+  for (let i = 0; i < fullItemCount; i += 1) {
+    const rowStart = fullRanges[i * ITEM_INSTANCE_RANGE_STRIDE_U32];
+    const rowCount = fullRanges[i * ITEM_INSTANCE_RANGE_STRIDE_U32 + 1];
+    if (rowStart !== expectedStart || rowCount < 1) return null;
+    expectedStart += rowCount;
+  }
+  if (expectedStart !== fullInstanceCount) return null;
   const segItems = [];
   const segStarts = [];
   const segRanges = [];
