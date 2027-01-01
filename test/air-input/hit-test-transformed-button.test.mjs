@@ -1,32 +1,37 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
-import { hitTestDocument, readStyleInfo } from '../../src/air-input/hit-test.mjs';
+import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { POINTER_EVENTS } from '../../src/air-contracts/style-contract.mjs';
 import { encodeStyleRecordV2, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
-
-import { readFileSync } from 'node:fs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 
-const coreInstance = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)))),
-  {},
-);
-const coreAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const CORE = loadCoreWasm({
+  bytes: readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
+  abi: 5,
+});
+const hitCoreAdapter = createHitCoreAdapter({ core: CORE });
+const inlineCoreAdapter = createInlineCoreAdapter({
+  exports: CORE.exports,
+  memory: CORE.memory,
+});
 const previousInlineProvider = getInlineCoreAdapterProvider();
 
 before(() => {
-  setInlineCoreAdapterProvider(coreAdapter);
+  setInlineCoreAdapterProvider(inlineCoreAdapter);
 });
 
 after(() => {
   setInlineCoreAdapterProvider(previousInlineProvider);
+  hitCoreAdapter.dispose();
 });
 
 // Self-contained harness: real VirtualDocument + per-node layout/style maps.
@@ -49,7 +54,7 @@ function makeScene() {
       return node;
     },
     hit(x, y, extra = {}) {
-      return hitTestDocument({
+      return hitCoreAdapter.hitTestDocument({
         doc: d,
         x,
         y,
@@ -110,7 +115,7 @@ test('M1266 inline-style pointerEvents none set on the virtual element itself pa
   assert.equal(vignette.style.pointerEvents, 'none', 'virtual inline style round-trips');
   layout.set(cta, { x: 100, y: 100, width: 120, height: 44 });
   layout.set(vignette, { x: 0, y: 0, width: 800, height: 600 });
-  const hit = hitTestDocument({
+  const hit = hitCoreAdapter.hitTestDocument({
     doc: d, x: 160, y: 122,
     getLayoutOf: (n) => layout.get(n) || null,
   });
@@ -146,7 +151,7 @@ test('M1266 StyleRecord v2 pointer-events NONE overlay passes through', () => {
   vignette.styleRecordV2 = rec;
   // Scene harness styleOf returns null for vignette (no map entry), so the
   // default styleOf path must be used for the record to be seen.
-  const hit = hitTestDocument({
+  const hit = hitCoreAdapter.hitTestDocument({
     doc: s.d, x: 160, y: 122,
     getLayoutOf: (n) => s.layout.get(n) || null,
   });
@@ -154,28 +159,47 @@ test('M1266 StyleRecord v2 pointer-events NONE overlay passes through', () => {
 });
 
 // ---------------------------------------------------------------------------
-// pointer-events key-convention robustness (readStyleInfo direct)
+// pointer-events key-convention robustness (hit-core kernel style analysis)
 // ---------------------------------------------------------------------------
 
-test('M1266 readStyleInfo reads pointer-events in camelCase, kebab-case, and empty-string conventions', () => {
-  assert.equal(readStyleInfo({ pointerEvents: 'none' }).pointerEventsNone, true, 'camelCase none');
-  assert.equal(readStyleInfo({ 'pointer-events': 'none' }).pointerEventsNone, true, 'kebab-case none');
-  assert.equal(readStyleInfo({ pointerEvents: 'auto' }).pointerEventsNone, false, 'camelCase auto');
-  assert.equal(readStyleInfo({ 'pointer-events': 'auto' }).pointerEventsNone, false, 'kebab-case auto');
-  // CSSStyleDeclaration-like: undeclared properties read back as ''.
-  assert.equal(readStyleInfo({ pointerEvents: '', 'pointer-events': 'none' }).pointerEventsNone, true,
-    'empty camelCase falls through to kebab none');
-  assert.equal(readStyleInfo({ 'pointer-events': '' }).pointerEventsNone, false, 'empty string is undeclared');
-  // Enum values (air-contracts slots copied into plain records).
-  assert.equal(readStyleInfo({ pointerEvents: POINTER_EVENTS.NONE }).pointerEventsNone, true, 'enum NONE');
-  assert.equal(readStyleInfo({ 'pointer-events': POINTER_EVENTS.NONE }).pointerEventsNone, true, 'kebab enum NONE');
-  assert.equal(readStyleInfo({ pointerEvents: POINTER_EVENTS.AUTO }).pointerEventsNone, false, 'enum AUTO');
+test('M1266 pointer-events key conventions (camelCase/kebab-case/empty string) pass through to the button', () => {
+  const cases = [
+    ['camelCase none', { pointerEvents: 'none' }, 'cta'],
+    ['kebab-case none', { 'pointer-events': 'none' }, 'cta'],
+    ['camelCase auto', { pointerEvents: 'auto' }, 'overlay'],
+    ['kebab-case auto', { 'pointer-events': 'auto' }, 'overlay'],
+    ['empty camelCase falls through to kebab none', { pointerEvents: '', 'pointer-events': 'none' }, 'cta'],
+    ['empty string is undeclared', { 'pointer-events': '' }, 'overlay'],
+    ['enum NONE', { pointerEvents: POINTER_EVENTS.NONE }, 'cta'],
+    ['kebab enum NONE', { 'pointer-events': POINTER_EVENTS.NONE }, 'cta'],
+    ['enum AUTO', { pointerEvents: POINTER_EVENTS.AUTO }, 'overlay'],
+  ];
+  for (const [name, style, expected] of cases) {
+    const s = makeScene();
+    s.d.body.innerHTML = '<button id="cta"></button><div id="overlay"></div>';
+    const cta = s.d.getElementById('cta');
+    const overlay = s.d.getElementById('overlay');
+    s.set(cta, 100, 100, 120, 44);
+    s.set(overlay, 0, 0, 800, 600);
+    s.style(overlay, style);
+    assert.equal(s.idAt(160, 122), expected, name);
+  }
 });
 
 test('M1266 kebab-case visibility/display conventions are read symmetrically', () => {
-  assert.equal(readStyleInfo({ visibility: 'hidden' }).visibilityHidden, true, 'visibility hidden');
-  assert.equal(readStyleInfo({ display: 'none' }).displayNone, true, 'display none');
-  assert.equal(readStyleInfo({ display: 'NONE' }).displayNone, true, 'display NONE case-insensitive');
+  const cases = [
+    ['visibility hidden', { visibility: 'hidden' }, null],
+    ['display none', { display: 'none' }, null],
+    ['display NONE case-insensitive', { display: 'NONE' }, null],
+  ];
+  for (const [name, style, expected] of cases) {
+    const s = makeScene();
+    s.d.body.innerHTML = '<button id="cta"></button>';
+    const cta = s.d.getElementById('cta');
+    s.set(cta, 100, 100, 120, 44);
+    s.style(cta, style);
+    assert.equal(s.idAt(160, 122), expected, name);
+  }
 });
 
 // ---------------------------------------------------------------------------
