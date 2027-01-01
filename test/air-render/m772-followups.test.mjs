@@ -14,7 +14,7 @@ import {
 } from '../../src/air-render/batch.mjs';
 import { packRenderPlan } from '../../src/air-runtime/render-plan-pack.mjs';
 import { normalizeBoxShadows } from '../../src/air-runtime/render-plan-style.mjs';
-import { NAMED_COLORS } from '../../src/air-style/value-tables.mjs';
+import { NAMED_COLORS } from '../air-style/oracle/value-tables-oracle.mjs';
 import {
   createValueCoreAdapter,
   getValueCoreAdapterProvider,

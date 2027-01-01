@@ -41,7 +41,7 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { NAMED_COLORS } from '../../src/air-style/value-tables.mjs';
+import { NAMED_COLORS } from '../air-style/oracle/value-tables-oracle.mjs';
 import * as animRecords from '../../src/air-runtime/render-plan-anim-records.mjs';
 import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan-anim-records.mjs';
 
