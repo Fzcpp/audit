@@ -716,8 +716,6 @@ export class VirtualDocument extends VNode {
     walk(node);
     if (removed) this._dirtyRecords = this._dirtyRecords.filter((r) => this._dirtyIndex.has(r.node));
   }
-  /** 兼容旧内部字段名（只读视图；不要在外部改 length）。 */
-  get _dirtyQueue() { return this._dirtyRecords; }
   get dirtyPendingCount() { return this._dirtyRecords.length; }
   hasPendingDirty() { return this._dirtyRecords.length > 0; }
   _resolveFrameScheduler() {
