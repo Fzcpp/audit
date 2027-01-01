@@ -378,15 +378,48 @@ fn export_surface_and_stride_probes() {
     assert_eq!(wasm_abi::air_render_abi_version(), 3);
     assert_eq!(wasm_abi::air_render_item_instance_range_stride_u32(), 2);
     assert_eq!(s2i::ITEM_INSTANCE_RANGE_STRIDE_U32, 2);
+    assert_eq!(
+        kernel::core_embed::EXPORT_FUNCTION_COUNT,
+        kernel::core_embed::EXPORT_FUNCTION_NAMES.len()
+    );
+    assert_eq!(
+        kernel::core_embed::WASM_EXPORT_COUNT,
+        kernel::core_embed::EXPORT_FUNCTION_COUNT + 3
+    );
     #[cfg(not(feature = "abi-v8"))]
     {
         assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 80);
         assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 83);
     }
-    #[cfg(feature = "abi-v8")]
+    #[cfg(all(feature = "abi-v8", not(feature = "abi-v9")))]
     {
         assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 82);
         assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 85);
+    }
+    #[cfg(all(feature = "abi-v9", not(feature = "abi-v10")))]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 85);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 88);
+    }
+    #[cfg(all(feature = "abi-v10", not(feature = "abi-v11")))]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 88);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 91);
+    }
+    #[cfg(all(feature = "abi-v11", not(feature = "abi-v12")))]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 91);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 94);
+    }
+    #[cfg(all(feature = "abi-v12", not(feature = "abi-v13")))]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 94);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 97);
+    }
+    #[cfg(feature = "abi-v13")]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 101);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 104);
     }
     assert_eq!(kernel::core_embed::V1_EXPORT_FUNCTION_NAMES.len(), 43);
     for added in [

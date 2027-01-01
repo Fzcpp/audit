@@ -327,6 +327,14 @@ fn export_surface_and_stride_probes() {
         s2f::BG_LAYER_INFO_STRIDE_FLOATS
     );
     assert_eq!(s2f::BG_LAYER_INFO_STRIDE_FLOATS, 12);
+    assert_eq!(
+        kernel::core_embed::EXPORT_FUNCTION_COUNT,
+        kernel::core_embed::EXPORT_FUNCTION_NAMES.len()
+    );
+    assert_eq!(
+        kernel::core_embed::WASM_EXPORT_COUNT,
+        kernel::core_embed::EXPORT_FUNCTION_COUNT + 3
+    );
     #[cfg(not(feature = "abi-v7"))]
     {
         assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 77);
@@ -337,10 +345,35 @@ fn export_surface_and_stride_probes() {
         assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 80);
         assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 83);
     }
-    #[cfg(feature = "abi-v8")]
+    #[cfg(all(feature = "abi-v8", not(feature = "abi-v9")))]
     {
         assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 82);
         assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 85);
+    }
+    #[cfg(all(feature = "abi-v9", not(feature = "abi-v10")))]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 85);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 88);
+    }
+    #[cfg(all(feature = "abi-v10", not(feature = "abi-v11")))]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 88);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 91);
+    }
+    #[cfg(all(feature = "abi-v11", not(feature = "abi-v12")))]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 91);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 94);
+    }
+    #[cfg(all(feature = "abi-v12", not(feature = "abi-v13")))]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 94);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 97);
+    }
+    #[cfg(feature = "abi-v13")]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 101);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 104);
     }
     for name in [
         "air_render_set_context",
