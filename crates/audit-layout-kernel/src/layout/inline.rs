@@ -2102,7 +2102,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let offset = match kind {
                     VALIGN_TOP => 0.0,
                     VALIGN_TEXT_TOP => -margin_top,
-                    VALIGN_MIDDLE => shared_ascent + finite_or_zero(x_height) / 2.0 - outer / 2.0,
+                    VALIGN_MIDDLE => shared_ascent - finite_or_zero(x_height) / 2.0 - outer / 2.0,
                     VALIGN_SUB | VALIGN_SUPER | VALIGN_RAISE => {
                         shared_ascent - finite_or_zero(item.valign_raise) - finite_or_zero(item.ascent)
                     }

@@ -616,13 +616,7 @@ fn ascii_lower(s: &str) -> String {
 
 fn has_class_token(tree: &Tree, node_index: u32, token: &str) -> bool {
     let node = &tree.nodes[node_index as usize];
-    if !node.class_raw.is_empty() {
-        return node.classes.iter().any(|c| c == token);
-    }
-    if let Some(raw) = get_attribute(tree, node_index, "class") {
-        return crate::tree::split_class_tokens(&raw).iter().any(|c| c == token);
-    }
-    false
+    node.classes.iter().any(|c| c == token)
 }
 
 fn match_attribute(tree: &Tree, node_index: u32, name: &str, op: u8, value: Option<&str>, case_insensitive: bool) -> bool {

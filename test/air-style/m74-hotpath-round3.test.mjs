@@ -196,9 +196,7 @@ test('M74 class and id sources: className drives class selectors, attribute clas
   });
 });
 
-test('M74 class attribute overrides className for class selectors', {
-  todo: 'kernel AST1 class source is className-only; attributes.class does not feed class selectors',
-}, () => {
+test('M74 class attribute overrides className for class selectors', () => {
   const rules = [
     { selector: '.a', declarations: { color: 'rgb(10, 0, 0)' } },
     { selector: '.m', declarations: { color: 'rgb(30, 0, 0)' } },

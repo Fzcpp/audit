@@ -489,7 +489,12 @@ pub fn decode_tree(bytes: &[u8]) -> Result<Tree, u32> {
         } else {
             None
         };
-        let classes = split_class_tokens(&class_raw);
+        let class_attr_val: Option<&str> = attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("class")).map(|(_, v)| v.as_str());
+        let effective_class_src: &str = match class_attr_val {
+            Some(v) => v,
+            None => class_raw.as_str(),
+        };
+        let classes = split_class_tokens(effective_class_src);
         nodes.push(TreeNode {
             parent,
             kind,
