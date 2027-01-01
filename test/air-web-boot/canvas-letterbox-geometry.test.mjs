@@ -182,7 +182,8 @@ function airViewportStubFactory(gl, boxes) {
 }
 
 function letterboxBoot(extra = {}) {
-  const envBundle = createFakeEnv({ width: VP.width, height: VP.height, dpr: VP.dpr });
+  const vp = extra.viewport || VP;
+  const envBundle = createFakeEnv({ width: vp.width, height: vp.height, dpr: vp.dpr });
   const evaluator = glSetupEvaluator();
   const stub = typeof extra.stubFactory === 'function'
     ? extra.stubFactory(envBundle.gl)
@@ -193,7 +194,7 @@ function letterboxBoot(extra = {}) {
     env: envBundle.env,
     baseUrl: undefined,
     host: extra.host,
-    viewport: { ...VP },
+    viewport: { ...vp },
     options: {
       html: extra.html || letterboxHtml(),
       mode: 'webgl2',
@@ -331,6 +332,108 @@ test('m990: Three-style canvas.width/height writes sync the native backing size,
     gl.clearCallLog();
     gl.viewport(0, 0, 800, 600);
     assert.deepEqual(viewportCalls(gl).at(-1), [0, 75, 1000, 750]);
+  } finally {
+    boot.dispose();
+  }
+});
+
+// --- M375: full-viewport rect with a scaled game backing (Three auto-quality
+// pixelRatio < 1) is NOT identity: the game's viewport(0,0,bw,bh) is
+// denominated in its own backing px, so it must be rescaled into the native
+// buffer instead of being forwarded verbatim into the bottom-left sub-rect.
+
+test('m375: full-viewport rect with 0.6 game backing rescales viewport to the native buffer', async () => {
+  // boxhead auto-quality tier 3: pixelRatio 0.6 -> Three sets the virtual
+  // canvas backing to 600x540 and calls gl.viewport(0,0,600,540). Layout rect
+  // is the whole 1000x900 viewport, native buffer is 1000x900.
+  const { boot, envBundle } = letterboxBoot({
+    html: fullHtml(),
+    stub: stubWithBoxes({ stage: FULL }),
+  });
+  try {
+    await boot.init();
+    assert.equal(boot.mode, 'webgl2');
+    const gl = envBundle.gl;
+    const canvas = boot.doc.getElementById('stage');
+    canvas.width = 600;
+    canvas.height = 540;
+    assert.equal(canvas.width, 600);
+    assert.equal(canvas.height, 540);
+    // Native backing stays full-viewport.
+    assert.equal(envBundle.screenCanvas.width, 1000);
+    assert.equal(envBundle.screenCanvas.height, 900);
+    const info = boot.getDiagnostics().screenCanvas;
+    assert.ok(info.letterbox, 'scaled full-viewport backing exposes a letterbox mapping');
+    assert.deepEqual(info.letterbox.rect, { x: 0, y: 0, width: 1000, height: 900 });
+    assert.equal(info.letterbox.offsetXPx, 0);
+    assert.equal(info.letterbox.offsetYPx, 0);
+    assert.equal(info.letterbox.ratioX, 1000 / 600);
+    assert.equal(info.letterbox.ratioY, 900 / 540);
+
+    gl.clearCallLog();
+    gl.viewport(0, 0, 600, 540);
+    assert.deepEqual(viewportCalls(gl).at(-1), [0, 0, 1000, 900],
+      'game viewport in 0.6-scaled backing px maps to the full native buffer');
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('m375: renderScale 0.5 and 0.75 full-viewport backings map to the native buffer', async () => {
+  for (const [scale, bw, bh] of [[0.5, 500, 450], [0.75, 750, 675]]) {
+    const { boot, envBundle } = letterboxBoot({
+      html: fullHtml(),
+      stub: stubWithBoxes({ stage: FULL }),
+    });
+    try {
+      await boot.init();
+      const gl = envBundle.gl;
+      const canvas = boot.doc.getElementById('stage');
+      canvas.width = bw;
+      canvas.height = bh;
+      const info = boot.getDiagnostics().screenCanvas;
+      assert.ok(info.letterbox, `scale ${scale}: mapping exposed`);
+      assert.equal(info.letterbox.ratioX, 1000 / bw, `scale ${scale}: ratioX`);
+      assert.equal(info.letterbox.ratioY, 900 / bh, `scale ${scale}: ratioY`);
+      gl.clearCallLog();
+      gl.viewport(0, 0, bw, bh);
+      assert.deepEqual(viewportCalls(gl).at(-1), [0, 0, 1000, 900],
+        `scale ${scale}: game viewport ${bw}x${bh} maps to 1000x900 native`);
+    } finally {
+      boot.dispose();
+    }
+  }
+});
+
+test('m375: dpr=2 with scale 0.6 game backing maps into the 2000x1800 native buffer', async () => {
+  const vp2 = { width: 1000, height: 900, dpr: 2 };
+  const full2 = { x: 0, y: 0, w: 1000, h: 900 };
+  const { boot, envBundle } = letterboxBoot({
+    viewport: vp2,
+    html: fullHtml(),
+    stub: stubWithBoxes({ stage: full2 }),
+  });
+  try {
+    await boot.init();
+    const gl = envBundle.gl;
+    const screen = envBundle.screenCanvas;
+    assert.equal(screen.width, 2000);
+    assert.equal(screen.height, 1800);
+    const canvas = boot.doc.getElementById('stage');
+    // Three setPixelRatio(0.6) on a 1000x900 CSS canvas at dpr=2 -> backing
+    // 1200x1080 (CSS size * pixelRatio, where pixelRatio includes the dpr).
+    canvas.width = 1200;
+    canvas.height = 1080;
+    const info = boot.getDiagnostics().screenCanvas;
+    assert.equal(info.width, 2000);
+    assert.equal(info.height, 1800);
+    assert.ok(info.letterbox, 'dpr=2 scaled backing exposes a letterbox mapping');
+    assert.equal(info.letterbox.ratioX, 2000 / 1200);
+    assert.equal(info.letterbox.ratioY, 1800 / 1080);
+    gl.clearCallLog();
+    gl.viewport(0, 0, 1200, 1080);
+    assert.deepEqual(viewportCalls(gl).at(-1), [0, 0, 2000, 1800],
+      'game viewport in dpr2/0.6 backing px maps to the full 2000x1800 native buffer');
   } finally {
     boot.dispose();
   }
