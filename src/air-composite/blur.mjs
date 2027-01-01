@@ -2065,6 +2065,9 @@ function seedPremultiplyDefaults(gl, programs) {
     // restore the caller's program so creation leaves GL state untouched.
     const prev = readTrackedCurrentProgram(gl);
     callIf(gl, 'useProgram', programs[key]);
+    // Creation-time seed is unproven: drop any memo for this (program, uniform)
+    // so a later required upload re-uploads and proves the value.
+    forgetRequiredUniform(programs[key], name);
     gl.uniform1i(loc, v);
     callIf(gl, 'useProgram', prev === undefined ? null : prev);
   };
@@ -2130,10 +2133,44 @@ function setUniform1f(gl, programs, key, name, v) {
   if (loc !== null && loc !== undefined) gl.uniform1f(loc, v);
 }
 
+// M461: per-program memo of uniform1i values whose upload + readback proof
+// already succeeded. Keyed by the program object (WeakMap) so entries die with
+// the program. Only the uniforms guarded by setUniform1iRequired are recorded;
+// every other write to the same uniform (setUniform1i, the creation-time seed)
+// drops the memo, so a stale entry can never mask a real value change. Values
+// are integers, never mutable objects, so a cache hit cannot leak shared state
+// to callers.
+const REQUIRED_UNIFORM_CACHE = new WeakMap();
+
+function isCacheableProgram(program) {
+  return Boolean(program) && (typeof program === 'object' || typeof program === 'function');
+}
+
+function rememberRequiredUniform(program, name, v) {
+  if (!isCacheableProgram(program)) return;
+  let map = REQUIRED_UNIFORM_CACHE.get(program);
+  if (!map) {
+    map = new Map();
+    REQUIRED_UNIFORM_CACHE.set(program, map);
+  }
+  map.set(name, v);
+}
+
+function forgetRequiredUniform(program, name) {
+  if (!isCacheableProgram(program)) return;
+  const map = REQUIRED_UNIFORM_CACHE.get(program);
+  if (map) map.delete(name);
+}
+
 function setUniform1i(gl, programs, key, name, v) {
   if (!programs || typeof gl.uniform1i !== 'function') return;
   const loc = uniformLoc(gl, programs, key, name);
-  if (loc !== null && loc !== undefined) gl.uniform1i(loc, v);
+  if (loc === null || loc === undefined) return;
+  // Any non-required upload is unproven: drop the memo so the next required
+  // upload of this uniform re-uploads and re-verifies instead of trusting a
+  // stale proof (the upload may also have changed the value).
+  forgetRequiredUniform(programs[key], name);
+  gl.uniform1i(loc, v);
 }
 
 // Fail-closed variant for the M1263 premultiply switches (r3 redesign).
@@ -2168,17 +2205,30 @@ function setUniform1i(gl, programs, key, name, v) {
 function setUniform1iRequired(gl, programs, key, name, v) {
   if (!programs) throw new Error(`blur: program '${key}' is unavailable for required uniform ${name}`);
   if (!gl || typeof gl.uniform1i !== 'function') throw new Error(`blur: gl.uniform1i is required to upload uniform ${name}`);
+  const program = programs[key];
+  // M461: a previous call already uploaded this exact value on this program and
+  // proved it by readback; the uniform is module-private and every other write
+  // path to it drops the memo (setUniform1i / seed), so re-uploading and
+  // re-reading cannot change the outcome. Skip both calls (a getUniform is a
+  // synchronous pipeline readback).
+  if (isCacheableProgram(program)) {
+    const map = REQUIRED_UNIFORM_CACHE.get(program);
+    if (map && map.has(name) && map.get(name) === v) return;
+  }
   const loc = uniformLoc(gl, programs, key, name);
   if (loc === null || loc === undefined) throw new Error(`blur: uniform ${name} is missing on program '${key}'`);
+  // The upload below is unproven until the readback passes: clear any stale
+  // memo first so a failed proof can never leave a value marked verified.
+  forgetRequiredUniform(program, name);
   gl.uniform1i(loc, v);
   if (typeof gl.getUniform === 'function') {
-    const readback = gl.getUniform(programs[key], loc);
+    const readback = gl.getUniform(program, loc);
     if (readback === undefined || readback !== v) {
       throw new Error(`blur: uniform ${name} upload failed (expected ${v}, read back ${String(readback)})`);
     }
+    rememberRequiredUniform(program, name, v);
     return;
   }
-  const program = programs[key];
   // M87 r3: reuse the cached location (identity already proven above) instead
   // of a fresh getUniformLocation round-trip per required upload. The fresh
   // null check is preserved: a cached null already threw at the loc guard.
@@ -2191,6 +2241,7 @@ function setUniform1iRequired(gl, programs, key, name, v) {
     if (mapValue !== v) {
       throw new Error(`blur: uniform ${name} upload failed (expected ${v}, read back ${String(mapValue)})`);
     }
+    rememberRequiredUniform(program, name, v);
     return;
   }
   // Flat-record mismatch check (air-assembly mock shape): recognized only
@@ -2205,7 +2256,11 @@ function setUniform1iRequired(gl, programs, key, name, v) {
     if (flatValue !== v) {
       throw new Error(`blur: uniform ${name} upload failed (expected ${v}, read back ${String(flatValue)})`);
     }
+    rememberRequiredUniform(program, name, v);
+    return;
   }
+  // No proof channel exists on this GL; the upload is unverified, so leave the
+  // memo empty and re-run the upload (and any future proof) next time.
 }
 
 function setUniform1fv(gl, programs, key, name, v) {

@@ -170,6 +170,35 @@ test('m87 filter blur: steady frame issues zero getUniformLocation', () => {
   locations.restore();
 });
 
+test('m461 steady blur frame: same-value required uniform repeats issue zero getUniform readbacks', () => {
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  const gl = env.gl;
+  gl.viewport(0, 0, 320, 240);
+  const pool = createFboPool({ gl, maxWidth: 1024, maxHeight: 1024 });
+  const pass = createBackdropBlurPass({ gl, fboPool: pool, algorithm: 'gaussian' });
+
+  // Warm frame: the mock has no getUniform, so add a counting readback channel
+  // over the program's recorded uniform values to mirror real WebGL2.
+  let readbacks = 0;
+  gl.getUniform = (program, loc) => {
+    readbacks += 1;
+    return program && program.uniformValues instanceof Map
+      ? program.uniformValues.get(loc && loc.name)
+      : undefined;
+  };
+  const warm = pass.apply({ items: [makeBackdropItem()] });
+  assert.equal(warm.ok, true, JSON.stringify(warm.error || warm.code || ''));
+  assert.ok(readbacks >= 1, 'warm frame proves the required uniform through getUniform');
+
+  readbacks = 0;
+  const res = pass.apply({ items: [makeBackdropItem()] });
+  assert.equal(res.ok, true, JSON.stringify(res.error || res.code || ''));
+  assert.equal(res.appliedCount, 1);
+  assert.equal(readbacks, 0, 'steady gaussian frame issues zero getUniform readbacks for the same value');
+  assert.equal(pool.getStats().inUse, 0, 'pool leak-free');
+  assert.deepEqual(env.errors, []);
+});
+
 test('m87 group no-filter: endGroup uploads the shared zero filter uniforms and restores caller state', () => {
   const env = createMockGL();
   const gl = env.gl;
