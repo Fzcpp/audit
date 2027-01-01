@@ -4887,10 +4887,299 @@ export function createAirRuntime(deps) {
     return Boolean(value && typeof value === 'object' && (Array.isArray(value.runs) || Array.isArray(value.glyphs)));
   }
 
+  // M858: per-provider-closure memo for the options-first text layout path. Each
+  // createTextProvider closure owns its WeakMap, so binding a new provider method /
+  // thisArg (bindProviderInputs runs on deps.fontEngine / deps.textRunsProvider
+  // identity or version-token change) drops every cached entry automatically. The
+  // M1441 settled-plan branch and the legacy `(node, ctx)` form stay uncached; only
+  // results produced by the options-first call plus the quad emitter are stored.
+  const TEXT_RUN_MEMO_MEASURE_METRICS = Object.freeze({ kind: 'measure-fallback' });
+
+  function readTextRunMemoEmitSource() {
+    let emit = null;
+    if (fontEngine && typeof fontEngine.emitGlyphQuads === 'function') emit = fontEngine.emitGlyphQuads;
+    else if (typeof deps.emitGlyphQuads === 'function') emit = deps.emitGlyphQuads;
+    if (!emit) return null;
+    const atlas = (fontEngine && (fontEngine.atlas || fontEngine.glyphAtlas))
+      || deps.glyphAtlas
+      || deps.atlas
+      || null;
+    if (!atlas || typeof atlas.getGlyph !== 'function') return null;
+    const explicitResolver = (fontEngine && typeof fontEngine.keyResolver === 'function' ? fontEngine.keyResolver : null)
+      || (typeof deps.glyphKeyResolver === 'function' ? deps.glyphKeyResolver : null);
+    return { emit, atlas, explicitResolver };
+  }
+
+  function textRunMemoMetricsToken(provider) {
+    if (provider === null || provider === undefined) return provider;
+    if (deps.metricsProvider === provider || deps.fontMetricsProvider === provider
+      || deps.shaper === provider || deps.fontShaper === provider) return provider;
+    if (fontEngine !== null && (fontEngine === provider || fontEngine.metricsProvider === provider
+      || fontEngine.fontMetricsProvider === provider || fontEngine.metrics === provider
+      || fontEngine.shaper === provider || fontEngine.fontShaper === provider)) return provider;
+    // createMeasureMetricsProvider() returns a fresh wrapper per resolveMetricsProvider()
+    // call; its output is fully determined by the closure-fixed measureTextRaw.
+    return TEXT_RUN_MEMO_MEASURE_METRICS;
+  }
+
+  function readTextRunMemoFontState(atlas) {
+    try {
+      const state = [providerVersionToken(fontEngine)];
+      let faceOpened = null;
+      if (fontEngine && typeof fontEngine === 'object') {
+        const rawFaceOpened = fontEngine.faceOpened;
+        if (typeof rawFaceOpened === 'boolean') faceOpened = rawFaceOpened;
+      }
+      state.push(faceOpened);
+      if (fontEngine && typeof fontEngine.getStats === 'function') {
+        const stats = fontEngine.getStats();
+        if (!stats || typeof stats !== 'object') return null;
+        state.push(
+          stats.disposed === true,
+          stats.faceOpened === true,
+          stats.atlasGeneration,
+          stats.textLayoutKernel,
+          stats.atlas && typeof stats.atlas === 'object' ? stats.atlas.pageCount : undefined,
+        );
+      } else {
+        state.push(undefined, undefined, undefined, undefined, undefined);
+      }
+      state.push(
+        atlas && typeof atlas.size === 'number' ? atlas.size : undefined,
+        atlas && typeof atlas.pageCount === 'number' ? atlas.pageCount : undefined,
+      );
+      return state;
+    } catch (_fontStateError) {
+      return null;
+    }
+  }
+
+  function buildTextRunMemoState(ctx, baseOptions) {
+    const emitSource = readTextRunMemoEmitSource();
+    if (emitSource === null) return null;
+    const font = baseOptions && baseOptions.font && typeof baseOptions.font === 'object' ? baseOptions.font : null;
+    if (font === null) return null;
+    const values = [
+      baseOptions.text,
+      baseOptions.letterSpacing,
+      baseOptions.lineHeightPx,
+      baseOptions.whiteSpace,
+      baseOptions.textAlign,
+      baseOptions.textTransform,
+      textRunMemoMetricsToken(baseOptions.metricsProvider),
+      baseOptions.maxWidth,
+      baseOptions.width,
+      emitSource.emit,
+      emitSource.atlas,
+      emitSource.explicitResolver,
+      fontEngine,
+      typeof deps.emitGlyphQuads === 'function' ? deps.emitGlyphQuads : null,
+      platform && typeof platform.rasterizeGlyph === 'function' ? platform.rasterizeGlyph : null,
+      typeof deps.rasterizeGlyph === 'function' ? deps.rasterizeGlyph : null,
+      fontEngine && typeof fontEngine.rasterizeGlyph === 'function' ? fontEngine.rasterizeGlyph : null,
+      fontEngine && typeof fontEngine.resolveRasterFont === 'function' ? fontEngine.resolveRasterFont : null,
+      fontEngine && typeof fontEngine.measureText === 'function' ? fontEngine.measureText : null,
+      typeof deps.measureText === 'function' ? deps.measureText : null,
+    ];
+    const rect = ctx && ctx.rect && typeof ctx.rect === 'object' ? ctx.rect : null;
+    values.push(
+      rect !== null,
+      rect ? finiteOr(rect.x, 0) : 0,
+      rect ? finiteOr(rect.y, 0) : 0,
+      rect ? finiteOr(rect.w, finiteOr(rect.width, 0)) : 0,
+      rect ? finiteOr(rect.h, finiteOr(rect.height, 0)) : 0,
+    );
+    const fontKeys = Object.keys(font);
+    const fontValues = new Array(fontKeys.length);
+    let fontList = null;
+    for (let i = 0; i < fontKeys.length; i += 1) {
+      const key = fontKeys[i];
+      const value = font[key];
+      if (key === 'familyList') {
+        if (Array.isArray(value)) {
+          for (let j = 0; j < value.length; j += 1) {
+            if (typeof value[j] !== 'string') return null;
+          }
+          fontList = value.slice();
+        } else if (value !== null && value !== undefined) {
+          return null;
+        }
+        fontValues[i] = undefined;
+        continue;
+      }
+      if (value !== null && (typeof value === 'object' || typeof value === 'function')) return null;
+      fontValues[i] = value;
+    }
+    const style = ctx && ctx.style && typeof ctx.style === 'object' ? ctx.style : null;
+    let color = null;
+    if (style && Array.isArray(style.color)) {
+      const rawColor = style.color;
+      color = new Array(rawColor.length);
+      for (let i = 0; i < rawColor.length; i += 1) {
+        const channel = rawColor[i];
+        if (typeof channel !== 'number') return null;
+        color[i] = channel;
+      }
+    }
+    const stroke = style ? normalizeTextStrokeRecord(style.textStroke) : null;
+    const strokeState = stroke
+      ? { width: stroke.width, color: [stroke.color[0], stroke.color[1], stroke.color[2], stroke.color[3]] }
+      : null;
+    return { values, fontKeys, fontValues, fontList, color, stroke: strokeState, atlas: emitSource.atlas };
+  }
+
+  function textRunMemoArrayMatches(a, b) {
+    if (a === null || b === null) return a === b;
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!Object.is(a[i], b[i])) return false;
+    }
+    return true;
+  }
+
+  function textRunMemoStateMatches(a, b) {
+    if (a.values.length !== b.values.length) return false;
+    for (let i = 0; i < a.values.length; i += 1) {
+      if (!Object.is(a.values[i], b.values[i])) return false;
+    }
+    if (a.fontKeys.length !== b.fontKeys.length) return false;
+    for (let i = 0; i < a.fontKeys.length; i += 1) {
+      if (a.fontKeys[i] !== b.fontKeys[i]) return false;
+      if (!Object.is(a.fontValues[i], b.fontValues[i])) return false;
+    }
+    if (!textRunMemoArrayMatches(a.fontList, b.fontList)) return false;
+    if (!textRunMemoArrayMatches(a.color, b.color)) return false;
+    if (a.stroke === null || b.stroke === null) return a.stroke === b.stroke;
+    return Object.is(a.stroke.width, b.stroke.width)
+      && textRunMemoArrayMatches(a.stroke.color, b.stroke.color);
+  }
+
+  function textRunMemoEntryMatches(entry, node, ctx, baseOptions, currentState) {
+    if (!textRunMemoStateMatches(entry.state, currentState)) return false;
+    const wrapState = textWrapState(node, ctx);
+    if ((wrapState.constrained === true) !== entry.constrained) return false;
+    if (entry.wideSensitive) {
+      const wideWidth = Math.max(
+        containingContentWidth(node),
+        availableContentWidth(node, baseOptions.maxWidth, wrapState),
+      );
+      if (!Object.is(entry.wideWidth, wideWidth)) return false;
+    }
+    const fontState = readTextRunMemoFontState(currentState.atlas);
+    if (fontState === null) return false;
+    const cachedFontState = entry.fontState;
+    if (!Array.isArray(cachedFontState) || cachedFontState.length !== fontState.length) return false;
+    for (let i = 0; i < cachedFontState.length; i += 1) {
+      if (!Object.is(cachedFontState[i], fontState[i])) return false;
+    }
+    return true;
+  }
+
+  function cloneTextRunGlyphValue(glyph) {
+    if (!glyph || typeof glyph !== 'object' || Array.isArray(glyph)) return glyph;
+    if (ArrayBuffer.isView(glyph)) return glyph.slice();
+    const descriptors = Object.getOwnPropertyDescriptors(glyph);
+    const keys = Reflect.ownKeys(descriptors);
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      const descriptor = descriptors[key];
+      if (!descriptor || !('value' in descriptor)) continue;
+      const value = descriptor.value;
+      if (Array.isArray(value)) {
+        descriptor.value = value.slice();
+      } else if (typeof key === 'symbol' && value && typeof value === 'object') {
+        descriptor.value = Array.isArray(value) ? value.slice() : { ...value };
+      }
+    }
+    return Object.create(Object.getPrototypeOf(glyph), descriptors);
+  }
+
+  function cloneTextRunMemoResult(result) {
+    const runs = Array.isArray(result && result.runs) ? result.runs : [];
+    const clonedRuns = new Array(runs.length);
+    for (let i = 0; i < runs.length; i += 1) {
+      const run = runs[i] && typeof runs[i] === 'object' ? runs[i] : {};
+      const cloned = { ...run };
+      if (Array.isArray(run.rect)) cloned.rect = run.rect.slice();
+      if (Array.isArray(run.glyphs)) {
+        const glyphs = new Array(run.glyphs.length);
+        for (let j = 0; j < run.glyphs.length; j += 1) glyphs[j] = cloneTextRunGlyphValue(run.glyphs[j]);
+        cloned.glyphs = glyphs;
+      }
+      clonedRuns[i] = cloned;
+    }
+    return { runs: clonedRuns };
+  }
+
   // Bridges both shapes: options-object `layoutText(options)` (M514) and legacy `layoutText(node, ctx)`.
   // A wrong-shape call (TypeError or null/undefined) falls back to the other form; genuine failures from
   // both forms propagate so the frame guard fails closed.
   function createTextProvider(method, thisArg, optionsFirst) {
+    const memo = optionsFirst ? new WeakMap() : null;
+    const runOptionsForm = (node, ctx, presetOptions) => {
+      const options = presetOptions !== null && presetOptions !== undefined ? presetOptions : layoutOptionsFor(node, ctx);
+      const result = method.call(thisArg, options);
+      if (result && Array.isArray(result.lines) && result.lines.length > 1
+        && typeof options.maxWidth === 'number' && Number.isFinite(options.maxWidth) && options.maxWidth > 0) {
+        // M720: explicit CSS width/max-width boxes MUST keep their wrap; only
+        // auto-width boxes retry against the wider containing block.
+        const wrapState = textWrapState(node, ctx);
+        if (!wrapState.constrained) {
+          const wideWidth = Math.max(
+            containingContentWidth(node),
+            availableContentWidth(node, options.maxWidth, wrapState),
+          );
+          if (Number.isFinite(wideWidth) && wideWidth > options.maxWidth + 1) {
+            try {
+              const wideResult = method.call(thisArg, { ...options, maxWidth: wideWidth });
+              if (wideResult && Array.isArray(wideResult.lines) && wideResult.lines.length === 1) return wideResult;
+            } catch (_wideLayoutError) { /* keep original wrapped result */ }
+          }
+        }
+      }
+      return result;
+    };
+    const storeTextRunMemo = (node, memoState, wrapBefore, baseOptions, adapted) => {
+      if (memo === null || memoState === null || adapted === null || adapted === undefined) return;
+      if (typeof adapted !== 'object' || !Array.isArray(adapted.runs)) return;
+      const fontState = readTextRunMemoFontState(memoState.atlas);
+      if (fontState === null) return;
+      const constrained = wrapBefore !== null && wrapBefore.constrained === true;
+      const maxWidth = baseOptions !== null && baseOptions !== undefined ? baseOptions.maxWidth : undefined;
+      const wideSensitive = wrapBefore !== null && !constrained
+        && typeof maxWidth === 'number' && Number.isFinite(maxWidth) && maxWidth > 0;
+      let wideWidth;
+      if (wideSensitive) {
+        wideWidth = Math.max(
+          containingContentWidth(node),
+          availableContentWidth(node, maxWidth, wrapBefore),
+        );
+      }
+      memo.set(node, {
+        state: memoState,
+        fontState,
+        constrained,
+        wideSensitive,
+        wideWidth,
+        result: cloneTextRunMemoResult(adapted),
+      });
+    };
+    const finishOptionsAttempt = (node, ctx, memoState, wrapBefore, baseOptions, result) => {
+      if (result === undefined || result === null) return null;
+      let adapted = null;
+      if (isLayoutResult(result)) adapted = adaptLayoutResult(node, ctx, result);
+      else if (isRunResult(result)) adapted = result;
+      if (adapted === null) return null;
+      storeTextRunMemo(node, memoState, wrapBefore, baseOptions, adapted);
+      return adapted;
+    };
+    const runLegacyAttempt = (node, ctx) => {
+      const result = method.call(thisArg, node, ctx);
+      if (result === undefined || result === null) return null;
+      if (isLayoutResult(result)) return adaptLayoutResult(node, ctx, result);
+      if (isRunResult(result)) return result;
+      return null;
+    };
     return function provideTextRuns(node, ctx) {
       if (!node || typeof node !== 'object') return null;
       if (!looksLikeTextNode(node)) return null;
@@ -4903,46 +5192,70 @@ export function createAirRuntime(deps) {
           const settledResult = paintSettledMultiLine(method, thisArg, node, ctx, settledPlan);
           if (settledResult) return adaptLayoutResult(node, ctx, settledResult);
         }
-      }
-      const callOptionsForm = () => {
-        const baseOptions = layoutOptionsFor(node, ctx);
-        const result = method.call(thisArg, baseOptions);
-        if (result && Array.isArray(result.lines) && result.lines.length > 1
-          && typeof baseOptions.maxWidth === 'number' && Number.isFinite(baseOptions.maxWidth) && baseOptions.maxWidth > 0) {
-          // M720: explicit CSS width/max-width boxes MUST keep their wrap; only
-          // auto-width boxes retry against the wider containing block.
-          const wrapState = textWrapState(node, ctx);
-          if (!wrapState.constrained) {
-            const wideWidth = Math.max(
-              containingContentWidth(node),
-              availableContentWidth(node, baseOptions.maxWidth, wrapState),
-            );
-            if (Number.isFinite(wideWidth) && wideWidth > baseOptions.maxWidth + 1) {
-              try {
-                const wideResult = method.call(thisArg, { ...baseOptions, maxWidth: wideWidth });
-                if (wideResult && Array.isArray(wideResult.lines) && wideResult.lines.length === 1) return wideResult;
-              } catch (_wideLayoutError) { /* keep original wrapped result */ }
-            }
+        let baseOptions = null;
+        let memoState = null;
+        let wrapBefore = null;
+        try {
+          baseOptions = layoutOptionsFor(node, ctx);
+          memoState = buildTextRunMemoState(ctx, baseOptions);
+          if (memoState !== null) wrapBefore = textWrapState(node, ctx);
+        } catch (_memoSetupError) {
+          baseOptions = null;
+          memoState = null;
+          wrapBefore = null;
+        }
+        if (memoState !== null) {
+          const cached = memo.get(node);
+          if (cached !== undefined && textRunMemoEntryMatches(cached, node, ctx, baseOptions, memoState)) {
+            return cloneTextRunMemoResult(cached.result);
           }
         }
-        return result;
-      };
-      const callLegacyForm = () => method.call(thisArg, node, ctx);
-      const attempts = optionsFirst
-        ? [callOptionsForm, callLegacyForm]
-        : [callLegacyForm, callOptionsForm];
-      let firstError = null;
-      for (const attempt of attempts) {
-        let result;
+        let firstError = null;
+        let optionsResult;
+        let optionsReturned = false;
         try {
-          result = attempt();
+          optionsResult = runOptionsForm(node, ctx, baseOptions);
+          optionsReturned = true;
         } catch (error) {
-          if (firstError === null) firstError = error;
-          continue;
+          firstError = error;
         }
-        if (result === undefined || result === null) continue;
-        if (isLayoutResult(result)) return adaptLayoutResult(node, ctx, result);
-        if (isRunResult(result)) return result;
+        if (optionsReturned) {
+          const adapted = finishOptionsAttempt(node, ctx, memoState, wrapBefore, baseOptions, optionsResult);
+          if (adapted !== null) return adapted;
+        }
+        let legacyResult;
+        let legacyReturned = false;
+        try {
+          legacyResult = runLegacyAttempt(node, ctx);
+          legacyReturned = true;
+        } catch (legacyError) {
+          if (firstError === null) firstError = legacyError;
+        }
+        if (legacyReturned && legacyResult !== null) return legacyResult;
+        if (firstError !== null) throw firstError;
+        return null;
+      }
+      let firstError = null;
+      let legacyResult;
+      let legacyReturned = false;
+      try {
+        legacyResult = runLegacyAttempt(node, ctx);
+        legacyReturned = true;
+      } catch (error) {
+        firstError = error;
+      }
+      if (legacyReturned && legacyResult !== null) return legacyResult;
+      let optionsResult;
+      let optionsReturned = false;
+      try {
+        optionsResult = runOptionsForm(node, ctx, null);
+        optionsReturned = true;
+      } catch (optionsError) {
+        if (firstError === null) firstError = optionsError;
+      }
+      if (optionsReturned && optionsResult !== undefined && optionsResult !== null) {
+        if (isLayoutResult(optionsResult)) return adaptLayoutResult(node, ctx, optionsResult);
+        if (isRunResult(optionsResult)) return optionsResult;
       }
       if (firstError !== null) throw firstError;
       return null;
