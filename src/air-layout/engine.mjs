@@ -869,6 +869,7 @@ export function createLayoutEngine(options = {}) {
     const texts = new Array(n);
     const fields = new Array(n);
     const childShapes = new Array(n);
+    const scrolls = new Float64Array(n * 2);
     // StyleRecord v2 fingerprints: [carried/hooked, stamped] per node, 128
     // words each; plus the set of referenced typed side-table rows (kind, ref).
     const v2Words = new Uint32Array(n * 2 * V2_WORDS);
@@ -886,6 +887,8 @@ export function createLayoutEngine(options = {}) {
       fields[i] = parts;
       const kids = childListOf(node);
       childShapes[i] = kids ? kids.length : -1;
+      scrolls[i * 2] = elementScrollOffsetOf(node, 'scrollLeft', '_scrollLeft');
+      scrolls[i * 2 + 1] = elementScrollOffsetOf(node, 'scrollTop', '_scrollTop');
       v2RecordFor(node, v2Getter, rec, pair, probe);
       for (let s = 0; s < 2; s++) {
         const slot = i * 2 + s;
@@ -910,7 +913,7 @@ export function createLayoutEngine(options = {}) {
     const pseudoEnabled = typeof hookFns[PSEUDO_STYLE_IDX] === 'function'
       || typeof hookFns[PSEUDO_BOX_IDX] === 'function';
 
-    return { rootNode, vp, meas, rfs, tod, fontAssetSig, pseudoEnabled, nodes, texts, fields, childShapes, hookFnIds: hookFns, v2Words, v2Ok, typedRefs, typedVals, sideTablesV2Fn: effectiveHook(co, 'getStyleRecordV2SideTables'), sideTablesV2Ref: sideTablesV2 };
+    return { rootNode, vp, meas, rfs, tod, fontAssetSig, pseudoEnabled, nodes, texts, fields, childShapes, scrolls, hookFnIds: hookFns, v2Words, v2Ok, typedRefs, typedVals, sideTablesV2Fn: effectiveHook(co, 'getStyleRecordV2SideTables'), sideTablesV2Ref: sideTablesV2 };
   }
 
   function dirtyHinted(callOptions) {
@@ -937,6 +940,8 @@ export function createLayoutEngine(options = {}) {
     // text edits); StyleRecord v2 words are compared below.
     for (let i = 0; i < n; i++) {
       if (cached.nodes[i] !== fresh.nodes[i]) return false;
+      if (cached.scrolls[i * 2] !== fresh.scrolls[i * 2]) return false;
+      if (cached.scrolls[i * 2 + 1] !== fresh.scrolls[i * 2 + 1]) return false;
       if (cached.childShapes[i] !== fresh.childShapes[i]) return false;
       if (cached.texts[i] !== fresh.texts[i]) return false;
     }
@@ -997,6 +1002,18 @@ export function createLayoutEngine(options = {}) {
     return true;
   }
 
+  // Element scroll offsets are layout inputs (rust-layout's element-scroll
+  // post-pass shifts descendant boxes and re-solves sticky children against
+  // the scroller padding box), so a programmatic or wheel scrollTop/scrollLeft
+  // write must miss the result cache. Reads the public DOM getter first and
+  // falls back to the backing `_scrollTop`/`_scrollLeft` fields.
+  function elementScrollOffsetOf(node, prop, fallback) {
+    let v = safeGet(node, prop);
+    if (v === undefined || v === null) v = safeGet(node, fallback);
+    const num = Number(v);
+    return Number.isFinite(num) ? num : 0;
+  }
+
   // Allocation-free cache-hit preflight: mirrors captureSnapshot + canReuse
   // field for field, but compares the live tree straight against the cached
   // snapshot using reusable scratch instead of building fresh per-node
@@ -1041,11 +1058,15 @@ export function createLayoutEngine(options = {}) {
       if (kids) for (let i = kids.length - 1; i >= 0; i--) hitStack.push(kids[i]);
     }
     const cachedNodes = cached.nodes;
+    const cachedScrolls = cached.scrolls;
     const n = cachedNodes.length;
     if (hitNodes.length !== n) return false;
+    if (!cachedScrolls || cachedScrolls.length !== n * 2) return false;
     for (let i = 0; i < n; i++) {
       const node = hitNodes[i];
       if (cachedNodes[i] !== node) return false;
+      if (cachedScrolls[i * 2] !== elementScrollOffsetOf(node, 'scrollLeft', '_scrollLeft')) return false;
+      if (cachedScrolls[i * 2 + 1] !== elementScrollOffsetOf(node, 'scrollTop', '_scrollTop')) return false;
       const kids = childListOf(node);
       if (cached.childShapes[i] !== (kids ? kids.length : -1)) return false;
       const text = isTextLike(node) ? nodeTextOf(node) : '';
