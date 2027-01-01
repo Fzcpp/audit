@@ -825,18 +825,6 @@ export function createAirInputBridge(options = {}) {
   const movementDeltaScratch = { movementX: 0, movementY: 0 };
   const EMPTY_CHAIN = [];
   const mouseHoverChainScratch = [];
-  // 热路径：hitTestDocument 的入参对象每次命中都新建；适配器同步读取全部字段
-  // （packOptionsOf 在触发任何宿主回调前已复制），按桥实例复用同一 scratch，
-  // 不跨桥共享；resolveSideTables 的宿主回调可能重入本桥，故先落本地再写入。
-  const hitTestInputScratch = {
-    doc: null,
-    x: 0,
-    y: 0,
-    getLayoutOf: null,
-    styleOf: null,
-    boxExtrasOf: null,
-    sideTables: null,
-  };
   const pointerHoverRememberScratch = {
     outside: false,
     channel: 'pointer',
@@ -1213,16 +1201,12 @@ export function createAirInputBridge(options = {}) {
     }
     let res = null;
     try {
-      const sideTables = resolveSideTables();
-      const hitInput = hitTestInputScratch;
-      hitInput.doc = doc;
-      hitInput.x = x;
-      hitInput.y = y;
-      hitInput.getLayoutOf = layoutOf;
-      hitInput.styleOf = styleOf;
-      hitInput.boxExtrasOf = boxExtrasOf;
-      hitInput.sideTables = sideTables;
-      res = adapter.hitTestDocument(hitInput);
+      // Fresh literal per hit: hit-core-adapter packOptionsOf caches packed options in a
+      // WeakMap keyed by input object identity, so a reused scratch object would pin
+      // first-call sideTables and callbacks (stale hit boxes across frames).
+      res = adapter.hitTestDocument({
+        doc, x, y, getLayoutOf: layoutOf, styleOf, boxExtrasOf, sideTables: resolveSideTables(),
+      });
     } catch {
       stats.hitTestErrors += 1;
       stats.errors += 1;

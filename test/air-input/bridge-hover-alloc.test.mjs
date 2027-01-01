@@ -1,19 +1,19 @@
 /**
  * M705 (bridgehovshot): per-pointermove hover dispatch allocation reduction.
  *
- * `performHitTest` used to build a fresh 7-field input object for
- * `adapter.hitTestDocument(...)` on every hit test (every pointermove and every
- * reconcileHover). The bridge now reuses one bridge-scoped scratch object
- * (`hitTestInputScratch`), pre-computing `resolveSideTables()` into a local
- * before writing so a reentrant host callback cannot corrupt the outer call.
+ * `performHitTest` passes a fresh 7-field input literal to
+ * `adapter.hitTestDocument(...)` on every hit test: hit-core-adapter `packOptionsOf`
+ * memoizes packed options by input object identity (WeakMap), so reusing a mutable
+ * input object would freeze first-call `sideTables`/closures. Other per-event hover
+ * structures on the dispatch path are still scratch-reused.
  *
  * This file pins behavioural equivalence of the hit/hover path:
  *  - move-stream dispatch targets and boundary event ordering (pointer + mouse
  *    families, bubbling out/over, non-bubbling leave/enter) stay exact;
  *  - a host callback (`getSideTables` / `getLayoutOf`) that re-enters the bridge
  *    mid-hit-test does not corrupt the outer event fields, target or hover chain;
- *  - two bridges never share hit-test scratch state;
- *  - the source no longer allocates an input object literal per hit test.
+ *  - two bridges never share hit-test state;
+ *  - hit-test input is never passed as a shared mutable scratch object.
  *
  * Pure Node: real VirtualDocument + Map layout provider + unified hit core.
  */
@@ -357,20 +357,14 @@ test('two bridges do not share hit-test scratch state across interleaved moves',
   sceneB.bridge.dispose();
 });
 
-test('source: hit-test input object literal is replaced by a single bridge-scoped scratch', () => {
+test('source: hit-test input is a fresh literal per call, never a shared scratch object', () => {
   const src = BRIDGE_SOURCE;
-  assert.ok(src.includes('const hitTestInputScratch = {'), 'bridge-scoped hit-test scratch exists');
+  assert.equal(src.includes('hitTestInputScratch'), false, 'bridge must not reuse a mutable hitTestInputScratch object');
   assert.equal(
     /adapter\.hitTestDocument\(\s*\{/.test(src),
-    false,
-    'no per-call object literal is passed to adapter.hitTestDocument',
+    true,
+    'fresh 7-field object literal is passed to adapter.hitTestDocument each call',
   );
   const callSites = src.match(/adapter\.hitTestDocument\(/g) || [];
   assert.equal(callSites.length, 1, 'single hitTestDocument call site');
-  assert.ok(src.includes('res = adapter.hitTestDocument(hitInput);'));
-  // Scratch assignment must happen after resolveSideTables() so a reentrant host
-  // callback (which reads/writes the same scratch) cannot be overwritten by partial state.
-  const resolveIdx = src.indexOf('const sideTables = resolveSideTables();');
-  const writeIdx = src.indexOf('hitInput.sideTables = sideTables;');
-  assert.ok(resolveIdx > 0 && writeIdx > resolveIdx, 'side tables resolved before scratch write');
 });
