@@ -65,15 +65,25 @@ import {
 // polling. Accessor-backed or post-seed-replaced methods bypass those wrappers,
 // so such contexts fall back to the legacy live-query path.
 const TRACKED_READ_SIG = new WeakMap();
+// HOT3-M793: tracked-read kinds replace per-call reader closures.
+const TRACKED_READ_ACTIVE = 1;
+const TRACKED_READ_BINDING = 2;
+const TRACKED_READ_PIXELSTORE = 3;
 
-function trackedRead(gl, read) {
+function runTrackedRead(kind, gl, arg) {
+  if (kind === TRACKED_READ_ACTIVE) return readTrackedActiveTexture(gl);
+  if (kind === TRACKED_READ_BINDING) return readTrackedTextureBinding(gl, arg);
+  return readTrackedPixelStorei(gl, arg);
+}
+
+function trackedRead(gl, kind, arg) {
   if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return undefined;
   let sig = TRACKED_READ_SIG.get(gl);
   if (sig === null) return undefined;
   try {
     if (sig === undefined) {
-      for (const name of TRACKED_READ_METHODS) {
-        const desc = Object.getOwnPropertyDescriptor(gl, name);
+      for (let nameIndex = 0; nameIndex < TRACKED_READ_METHODS.length; nameIndex += 1) {
+        const desc = Object.getOwnPropertyDescriptor(gl, TRACKED_READ_METHODS[nameIndex]);
         if (desc && (desc.get || desc.set)) {
           TRACKED_READ_SIG.set(gl, null);
           return undefined;
@@ -83,7 +93,7 @@ function trackedRead(gl, read) {
         TRACKED_READ_SIG.set(gl, null);
         return undefined;
       }
-      const value = read();
+      const value = runTrackedRead(kind, gl, arg);
       TRACKED_READ_SIG.set(gl, {
         gp: gl.getParameter,
         at: gl.activeTexture,
@@ -95,7 +105,7 @@ function trackedRead(gl, read) {
       TRACKED_READ_SIG.set(gl, null);
       return undefined;
     }
-    return read();
+    return runTrackedRead(kind, gl, arg);
   } catch (_err) {
     TRACKED_READ_SIG.set(gl, null);
     return undefined;
@@ -103,18 +113,18 @@ function trackedRead(gl, read) {
 }
 
 function readTrackedActiveEnum(gl) {
-  const value = trackedRead(gl, () => readTrackedActiveTexture(gl));
+  const value = trackedRead(gl, TRACKED_READ_ACTIVE, 0);
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
 function readTrackedBinding(gl, unitEnum) {
-  return trackedRead(gl, () => readTrackedTextureBinding(gl, unitEnum));
+  return trackedRead(gl, TRACKED_READ_BINDING, unitEnum);
 }
 
 const TRACKED_PIXELSTORE_TRUST = new WeakMap();
 
 function readTrackedPixelStore(gl, pname) {
-  const value = trackedRead(gl, () => readTrackedPixelStorei(gl, pname));
+  const value = trackedRead(gl, TRACKED_READ_PIXELSTORE, pname);
   if (value === undefined) return undefined;
   // Only trust the tracked UNPACK cache when the live query channel actually
   // reports UNPACK values (real WebGL). Minimal mocks whose getParameter
@@ -135,12 +145,14 @@ function readTrackedPixelStore(gl, pname) {
   return trusted ? value : undefined;
 }
 
-function normalizeTrackedBinding(handle) {
-  if (handle === null || typeof handle === 'object' || typeof handle === 'function') {
-    return { known: true, handle };
-  }
-  return { known: false, handle: null };
+function isBindingHandle(handle) {
+  return handle === null || typeof handle === 'object' || typeof handle === 'function';
 }
+
+// HOT3-M793: unknown-binding sentinel. Known handles are stored bare in the
+// upload GL state (null or object/function), so a snapshot no longer allocates
+// per-binding `{ known, handle }` wrapper objects on every load.
+const UNKNOWN_BINDING = Symbol('unknown-binding');
 
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
@@ -305,7 +317,8 @@ function buildTextureOptions(entry, decoded) {
 // ('true'/'premultiply'/'flip'...) resolve, hostile getters degrade to null.
 function resolveBoolHintOf(obj, names) {
   if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return null;
-  for (const name of names) {
+  for (let nameIndex = 0; nameIndex < names.length; nameIndex += 1) {
+    const name = names[nameIndex];
     let raw;
     try {
       raw = obj[name];
@@ -322,6 +335,17 @@ function resolveBoolHintOf(obj, names) {
     return Boolean(raw);
   }
   return null;
+}
+
+// HOT3-M793: scalar bool-hint reader for registry defaults (no wrapper object).
+function resolveBoolHintScalar(raw) {
+  if (raw === undefined || raw === null) return false;
+  if (typeof raw === 'string') {
+    const s = raw.trim().toLowerCase();
+    if (s === 'true' || s === '1' || s === 'yes' || s === 'premultiply' || s === 'premultiplied' || s === 'flip' || s === 'flipped') return true;
+    return false;
+  }
+  return Boolean(raw);
 }
 
 // M1054: in-process premultiply/flipY for raw RGBA byte payloads (the only
@@ -399,16 +423,16 @@ function readBoundTexture2DSafe(gl, getParameter, bindingEnum) {
   // unknown pnames even while a texture is bound — never unbind unit 0 based
   // on that fake null.
   const constVal = readPropSafe(gl, 'TEXTURE_BINDING_2D');
-  if (constVal === undefined || constVal === null) return { known: false, handle: null };
-  if (typeof getParameter !== 'function') return { known: false, handle: null };
+  if (constVal === undefined || constVal === null) return UNKNOWN_BINDING;
+  if (typeof getParameter !== 'function') return UNKNOWN_BINDING;
   try {
     const handle = getParameter.call(gl, bindingEnum);
     if (handle === null || typeof handle === 'object' || typeof handle === 'function') {
-      return { known: true, handle };
+      return handle;
     }
-    return { known: false, handle: null };
+    return UNKNOWN_BINDING;
   } catch (_err) {
-    return { known: false, handle: null };
+    return UNKNOWN_BINDING;
   }
 }
 
@@ -476,23 +500,25 @@ function captureUploadGLState(manager, fallbackGl) {
   const bindTexture = readPropSafe(gl, 'bindTexture');
   const canSwitch = typeof activeTexture === 'function';
 
-  let activeBinding = { known: false, handle: null };
-  let unit0Binding = { known: false, handle: null };
+  let activeBinding = UNKNOWN_BINDING;
+  let unit0Binding = UNKNOWN_BINDING;
   const bindingConst = readPropSafe(gl, 'TEXTURE_BINDING_2D');
   if (bindingConst !== undefined && bindingConst !== null) {
     const trackedActiveBinding = savedActiveUnit !== null
       ? readTrackedBinding(gl, savedActiveUnit)
       : undefined;
-    activeBinding = trackedActiveBinding !== undefined
-      ? normalizeTrackedBinding(trackedActiveBinding)
-      : readBoundTexture2DSafe(gl, getParameter, binding2dEnum);
+    if (trackedActiveBinding !== undefined) {
+      activeBinding = isBindingHandle(trackedActiveBinding) ? trackedActiveBinding : UNKNOWN_BINDING;
+    } else {
+      activeBinding = readBoundTexture2DSafe(gl, getParameter, binding2dEnum);
+    }
     if (savedActiveUnit !== null && canSwitch) {
       if (savedActiveUnit === texture0) {
         unit0Binding = activeBinding;
       } else {
         const trackedUnit0 = readTrackedBinding(gl, texture0);
         if (trackedUnit0 !== undefined) {
-          unit0Binding = normalizeTrackedBinding(trackedUnit0);
+          unit0Binding = isBindingHandle(trackedUnit0) ? trackedUnit0 : UNKNOWN_BINDING;
         } else {
           let switched = false;
           try {
@@ -500,7 +526,7 @@ function captureUploadGLState(manager, fallbackGl) {
             switched = true;
             unit0Binding = readBoundTexture2DSafe(gl, getParameter, binding2dEnum);
           } catch (_err) {
-            unit0Binding = { known: false, handle: null };
+            unit0Binding = UNKNOWN_BINDING;
           } finally {
             if (switched) {
               try {
@@ -540,6 +566,18 @@ function captureUploadGLState(manager, fallbackGl) {
   };
 }
 
+function resolveActiveUnitForRestore(gl, getParameter, activeTexEnum) {
+  const tracked = readTrackedActiveEnum(gl);
+  if (tracked !== undefined) return tracked;
+  if (!getParameter) return null;
+  try {
+    const v = getParameter.call(gl, activeTexEnum);
+    return typeof v === 'number' && Number.isFinite(v) ? v : null;
+  } catch (_err) {
+    return null;
+  }
+}
+
 function restoreUploadGLState(state) {
   if (!state || state.mode === 'none') return;
   if (state.mode === 'manager') {
@@ -565,7 +603,7 @@ function restoreUploadGLState(state) {
     }
   }
 
-  if (!state.unit0Binding.known && state.managerFallback) {
+  if (state.unit0Binding === UNKNOWN_BINDING && state.managerFallback) {
     const restoreForDraw = readPropSafe(manager, 'restoreUploadContextForDraw');
     if (typeof restoreForDraw === 'function') {
       try {
@@ -588,11 +626,11 @@ function restoreUploadGLState(state) {
   }
 
   let unit0HandledByManager = false;
-  if (state.unit0Binding.known) {
+  if (state.unit0Binding !== UNKNOWN_BINDING) {
     const restorePrimary = readPropSafe(manager, 'restorePrimaryBinding');
     if (typeof restorePrimary === 'function') {
       try {
-        restorePrimary.call(manager, state.unit0Binding.handle);
+        restorePrimary.call(manager, state.unit0Binding);
         unit0HandledByManager = true;
       } catch (_err) {
         unit0HandledByManager = false;
@@ -600,42 +638,32 @@ function restoreUploadGLState(state) {
     }
   }
 
-  if (!unit0HandledByManager && state.unit0Binding.known && typeof bindTexture === 'function') {
+  if (!unit0HandledByManager && state.unit0Binding !== UNKNOWN_BINDING && typeof bindTexture === 'function') {
     if (activeTexture) {
       try {
         activeTexture.call(gl, texture0);
-        bindTexture.call(gl, texture2dEnum, state.unit0Binding.handle);
+        bindTexture.call(gl, texture2dEnum, state.unit0Binding);
       } catch (_err) {
         // Fall through to active-unit restoration below.
       }
     } else if (savedActiveUnit === null || savedActiveUnit === texture0) {
       try {
-        bindTexture.call(gl, texture2dEnum, state.unit0Binding.handle);
+        bindTexture.call(gl, texture2dEnum, state.unit0Binding);
       } catch (_err) { /* best-effort */ }
     }
   }
 
   const targetActiveUnit = savedActiveUnit !== null
     ? savedActiveUnit
-    : (() => {
-      const tracked = readTrackedActiveEnum(gl);
-      if (tracked !== undefined) return tracked;
-      if (!getParameter) return null;
-      try {
-        const v = getParameter.call(gl, state.activeTexEnum);
-        return typeof v === 'number' && Number.isFinite(v) ? v : null;
-      } catch (_err) {
-        return null;
-      }
-    })();
+    : resolveActiveUnitForRestore(gl, getParameter, state.activeTexEnum);
 
-  if (typeof bindTexture === 'function' && state.activeBinding.known) {
+  if (typeof bindTexture === 'function' && state.activeBinding !== UNKNOWN_BINDING) {
     try {
       if (activeTexture && targetActiveUnit !== null) {
         activeTexture.call(gl, targetActiveUnit);
       }
       if (!activeTexture || targetActiveUnit === null || targetActiveUnit !== texture0 || !unit0HandledByManager) {
-        bindTexture.call(gl, texture2dEnum, state.activeBinding.handle);
+        bindTexture.call(gl, texture2dEnum, state.activeBinding);
       }
     } catch (_err) {
       // best-effort
@@ -693,13 +721,13 @@ export function createImageRegistry(options = {}) {
       ? defaultWrapOption.trim().toLowerCase()
       : undefined);
   const premultiplyDefaultOption = isObjectLike(options) ? readOption(options, 'premultiplyAlpha') : undefined;
-  const defaultPremultiplyAlpha = premultiplyDefaultOption === UNREADABLE_OPTION || premultiplyDefaultOption === undefined || premultiplyDefaultOption === null
+  const defaultPremultiplyAlpha = premultiplyDefaultOption === UNREADABLE_OPTION
     ? false
-    : resolveBoolHintOf({ premultiplyAlpha: premultiplyDefaultOption }, ['premultiplyAlpha']) === true;
+    : resolveBoolHintScalar(premultiplyDefaultOption);
   const flipYDefaultOption = isObjectLike(options) ? readOption(options, 'flipY') : undefined;
-  const defaultFlipY = flipYDefaultOption === UNREADABLE_OPTION || flipYDefaultOption === undefined || flipYDefaultOption === null
+  const defaultFlipY = flipYDefaultOption === UNREADABLE_OPTION
     ? false
-    : resolveBoolHintOf({ flipY: flipYDefaultOption }, ['flipY']) === true;
+    : resolveBoolHintScalar(flipYDefaultOption);
 
   const resources = new Map();
   let generation = 0;
@@ -751,8 +779,8 @@ export function createImageRegistry(options = {}) {
     // M1054: snapshot the flipY/premultiply hints with the same
     // no-displace discipline (a throwing hint getter fails the
     // re-registration before the existing entry is touched).
-    const premultiplyHint = resolveBoolHintOf(descriptor, ['premultiply', 'premultiplyAlpha', 'premultipliedAlpha']);
-    const flipYHint = resolveBoolHintOf(descriptor, ['flipY', 'flipYWebGL']);
+    const premultiplyHint = resolveBoolHintOf(descriptor, PREMULTIPLY_HINT_NAMES);
+    const flipYHint = resolveBoolHintOf(descriptor, FLIP_Y_HINT_NAMES);
     const hasBytes = bytes !== undefined && bytes !== null;
     const hasSource = source !== undefined && source !== null;
     if (!hasBytes && !hasSource) {
