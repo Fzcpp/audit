@@ -155,7 +155,7 @@ test('M982: kernel fill:none rule beats authored fill attr; inline beats a norma
     );
     h.resolveTree(inlineSvg, { viewport: { width: 1000, height: 800 } });
     const inlineTag = pathTag(serializeSvgNode(inlineSvg, { resolveStyle: h.kernel }));
-    assert.match(inlineTag, /fill="green"/);
+    assert.match(inlineTag, /fill="#008000"/);
     assert.doesNotMatch(inlineTag, /fill="none"|fill="blue"/);
   } finally {
     h.dispose();

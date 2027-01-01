@@ -385,7 +385,7 @@ test('M910: inherited parent fill does not clobber a child authored fill attribu
   try {
     h.resolveTree(svg, { viewport: { width: 1000, height: 800 } });
     const out = serializeSvgNode(svg, { resolveStyle: h.kernel, width: 24, height: 24 });
-    assert.match(out, /<g class="p"[^>]*fill="blue"[^>]*stroke="blue"/);
+    assert.match(out, /<g class="p"[^>]*fill="#0000ff"[^>]*stroke="#0000ff"/);
     assert.match(out, /<path d="M0 0" fill="red" stroke="red"/);
   } finally {
     h.dispose();
@@ -406,7 +406,7 @@ test('M910: direct class rule beats the authored presentation attribute', () => 
     h.resolveTree(svg, { viewport: { width: 1000, height: 800 } });
     const out = serializeSvgNode(svg, { resolveStyle: h.kernel, width: 24, height: 24 });
     const tag = out.match(/<path[^>]*\/>/)[0];
-    assert.match(tag, /fill="blue"/);
+    assert.match(tag, /fill="#0000ff"/);
     assert.match(tag, /stroke-width="5px"/);
     assert.match(tag, /stroke-linecap="round"/);
   } finally {

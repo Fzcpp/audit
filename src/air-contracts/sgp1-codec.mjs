@@ -369,8 +369,7 @@ const SGP1_BASIC_NAMED = Object.freeze({
   '#800080': 'purple', '#008080': 'teal', '#000080': 'navy',
 });
 function sgp1PaintColorCss(color) {
-  const hex = sgp1ColorToCss(color);
-  return SGP1_BASIC_NAMED[hex] || hex;
+  return sgp1ColorToCss(color);
 }
 function sgp1UnitNumCss(unit, v) { if (unit === 1 || unit === 0 || unit === undefined) return sgp1FmtNum(v); const suf = SGP1_UNIT_SUFFIX[unit]; return suf ? sgp1FmtNum(v) + suf : (unit === 7 ? 'auto' : sgp1FmtNum(v)); }
 const SGP1_KW = {
