@@ -637,29 +637,224 @@ function cloneKernelMeasureResult(result) {
   return { ...result, advances: result.advances.slice() };
 }
 
+// Bounded memo of layoutText's pure wrapping core: the raw per-line ranges +
+// glyph geometry (advances, relative x, line text) and the fallback runs.
+// Cached entries are frozen pure data with no mutable drawing fields; every
+// layoutText call maps them onto fresh line/glyph/run objects, so caller
+// mutations can never poison later calls. The key covers the full text, every
+// wrapping parameter (font face, spacing, whiteSpace, maxWidth, lineHeight,
+// kerning, tab stops, tabular-nums, locale/direction) and the live metrics
+// provider identity/version/metrics fingerprint, so any input change
+// recomputes from scratch.
+const LAYOUT_WRAP_MEMO_LIMIT = 512;
+const LAYOUT_WRAP_MEMO_MAX_TEXT_LENGTH = 4096;
+const LAYOUT_WRAP_MEMO_CHAR_BUDGET = 262144;
+const layoutWrapMemo = new Map();
+let layoutWrapMemoChars = 0;
+const metricsProviderMemoIds = new WeakMap();
+let nextMetricsProviderMemoId = 1;
+
+function metricsProviderMemoId(provider) {
+  if (!provider || (typeof provider !== 'object' && typeof provider !== 'function')) return 0;
+  let id = metricsProviderMemoIds.get(provider);
+  if (id === undefined) {
+    id = nextMetricsProviderMemoId;
+    nextMetricsProviderMemoId += 1;
+    metricsProviderMemoIds.set(provider, id);
+  }
+  return id;
+}
+
+function metricsProviderVersionToken(provider) {
+  let out = '';
+  for (const key of ['version', 'revision', 'generation', 'epoch']) {
+    let raw;
+    try {
+      raw = provider[key];
+    } catch (_versionReadError) {
+      continue;
+    }
+    if (typeof raw === 'number' && Number.isFinite(raw)) out += `${key}:${raw};`;
+    else if (typeof raw === 'string' && raw.length <= 64) out += `${key}:${raw.length}:${raw};`;
+  }
+  return out;
+}
+
+// Stable, collision-free serializer for memo keys: length-prefixed strings,
+// exact number round-trips, sorted object keys. Returns null for values that
+// cannot be serialized exactly (functions, symbols, cycles, deep nesting) so
+// the caller skips memoization instead of risking a weak fingerprint.
+function memoSerializeValue(value, depth = 0, seen = new Set()) {
+  if (value === null) return 'n';
+  const type = typeof value;
+  if (type === 'undefined') return 'u';
+  if (type === 'boolean') return value ? 'b1' : 'b0';
+  if (type === 'number') return `d${Object.is(value, -0) ? '-0' : String(value)}`;
+  if (type === 'string') return `s${value.length}:${value}`;
+  if (type === 'bigint') return `i${value.toString()}`;
+  if (type !== 'object') return null;
+  if (depth > 4 || seen.has(value)) return null;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const parts = new Array(value.length);
+      for (let i = 0; i < value.length; i += 1) {
+        const part = memoSerializeValue(value[i], depth + 1, seen);
+        if (part === null) return null;
+        parts[i] = part;
+      }
+      return `[${parts.join(',')}]`;
+    }
+    const keys = Object.keys(value).sort();
+    const parts = new Array(keys.length);
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      const encodedKey = memoSerializeValue(key, depth + 1, seen);
+      const encodedValue = memoSerializeValue(value[key], depth + 1, seen);
+      if (encodedKey === null || encodedValue === null) return null;
+      parts[i] = `${encodedKey}=${encodedValue}`;
+    }
+    return `{${parts.join(',')}}`;
+  } catch (_serializeError) {
+    return null;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function buildLayoutWrapMemoKey(params) {
+  const providerId = metricsProviderMemoId(params.provider);
+  if (providerId === 0) return null;
+  const faceKey = memoSerializeValue(params.reader.face, 0, new Set());
+  if (faceKey === null) return null;
+  const metricsKey = [
+    memoSerializeValue(params.reader.ascentPx, 0, new Set()),
+    memoSerializeValue(params.reader.descentPx, 0, new Set()),
+    memoSerializeValue(params.reader.lineGapPx, 0, new Set()),
+    memoSerializeValue(params.reader.naturalLineHeightPx, 0, new Set()),
+  ].join('|');
+  return [
+    `pid:${providerId}`,
+    `pver:${metricsProviderVersionToken(params.provider)}`,
+    `met:${metricsKey}`,
+    `face:${faceKey}`,
+    `txt:${memoSerializeValue(params.rawInputText, 0, new Set())}`,
+    `vis:${memoSerializeValue(params.visualFullText, 0, new Set())}`,
+    `norm:${memoSerializeValue(params.normalized, 0, new Set())}`,
+    `fs:${memoSerializeValue(params.fontSizePx, 0, new Set())}`,
+    `ls:${memoSerializeValue(params.letterSpacing, 0, new Set())}`,
+    `ws:${memoSerializeValue(params.wordSpacing, 0, new Set())}`,
+    `lh:${memoSerializeValue(params.lineHeightPx, 0, new Set())}`,
+    `mw:${memoSerializeValue(params.maxWidth, 0, new Set())}`,
+    `cw:${params.canWrap ? 1 : 0}`,
+    `ps:${params.preserveSpaces ? 1 : 0}`,
+    `wsp:${memoSerializeValue(params.whiteSpace, 0, new Set())}`,
+    `ta:${memoSerializeValue(params.textAlign, 0, new Set())}`,
+    `tt:${memoSerializeValue(params.textTransform, 0, new Set())}`,
+    `k:${params.includeKerning ? 1 : 0}`,
+    `tab:${params.tabStops ? 1 : 0}:${memoSerializeValue(params.tabSizePx, 0, new Set())}`,
+    `tn:${params.tabularNumeric ? 1 : 0}`,
+    `gf:${params.hasFontIdResolver ? 1 : 0}`,
+    `loc:${memoSerializeValue(params.localeKey, 0, new Set())}`,
+    `dir:${memoSerializeValue(params.directionKey, 0, new Set())}`,
+  ].join('\u0001');
+}
+
+function getLayoutWrapMemo(key) {
+  const entry = layoutWrapMemo.get(key);
+  if (entry === undefined) return undefined;
+  layoutWrapMemo.delete(key);
+  layoutWrapMemo.set(key, entry);
+  return entry;
+}
+
+function freezeRawLines(rawLines) {
+  for (let li = 0; li < rawLines.length; li += 1) {
+    const line = rawLines[li];
+    const glyphs = line.glyphs;
+    for (let gi = 0; gi < glyphs.length; gi += 1) Object.freeze(glyphs[gi]);
+    Object.freeze(glyphs);
+    Object.freeze(line);
+  }
+  return Object.freeze(rawLines);
+}
+
+function cloneFallbackRuns(runs) {
+  const out = new Array(runs.length);
+  for (let i = 0; i < runs.length; i += 1) {
+    const run = runs[i];
+    out[i] = {
+      text: run.text,
+      start: run.start,
+      end: run.end,
+      codePoints: run.codePoints.slice(),
+      fontId: run.fontId,
+      runIndex: run.runIndex,
+    };
+  }
+  return out;
+}
+
+function freezeFallbackRuns(runs) {
+  for (let i = 0; i < runs.length; i += 1) {
+    const run = runs[i];
+    Object.freeze(run.codePoints);
+    Object.freeze(run);
+  }
+  return Object.freeze(runs);
+}
+
+function setLayoutWrapMemo(key, rawLines, fallbackRuns, textLength) {
+  const length = Number.isFinite(textLength) && textLength > 0 ? Math.floor(textLength) : 0;
+  if (length > LAYOUT_WRAP_MEMO_CHAR_BUDGET) return;
+  const existing = layoutWrapMemo.get(key);
+  if (existing !== undefined) {
+    layoutWrapMemoChars -= existing.chars;
+    layoutWrapMemo.delete(key);
+  }
+  while (layoutWrapMemo.size > 0
+    && (layoutWrapMemo.size >= LAYOUT_WRAP_MEMO_LIMIT || layoutWrapMemoChars + length > LAYOUT_WRAP_MEMO_CHAR_BUDGET)) {
+    const oldestKey = layoutWrapMemo.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = layoutWrapMemo.get(oldestKey);
+    layoutWrapMemo.delete(oldestKey);
+    layoutWrapMemoChars -= oldest.chars;
+  }
+  layoutWrapMemo.set(key, {
+    rawLines: freezeRawLines(rawLines),
+    fallbackRuns: fallbackRuns === undefined ? undefined : freezeFallbackRuns(cloneFallbackRuns(fallbackRuns)),
+    chars: length,
+  });
+  layoutWrapMemoChars += length;
+}
+
 /**
  * Drop every bounded memo cache in this module: the structural item-plan
- * caches and every live text-layout kernel facade's measure /
- * breakOpportunities output memo.
+ * caches, the layoutText wrapping core memo and every live text-layout kernel
+ * facade's measure / breakOpportunities output memo.
  */
 export function clearTextLayoutMemoCaches() {
   for (let slot = 0; slot < itemPlanCaches.length; slot += 1) {
     itemPlanCaches[slot].clear();
     itemPlanCacheChars[slot] = 0;
   }
+  layoutWrapMemo.clear();
+  layoutWrapMemoChars = 0;
   for (const reset of kernelMemoResets) reset();
 }
 
 /**
  * Diagnostics for the bounded text-layout memo caches: live facade reset hooks
  * and cache handles (must return to zero once every facade is disposed) plus
- * the item-plan char accounting.
+ * the item-plan and layoutText wrapping-core char accounting.
  */
 export function getTextLayoutMemoCacheStats() {
   return {
     kernelResets: kernelMemoResets.size,
     kernelCaches: kernelMemoCaches.size,
     itemPlanChars: itemPlanCacheChars[0] + itemPlanCacheChars[1],
+    wrapPlanEntries: layoutWrapMemo.size,
+    wrapPlanChars: layoutWrapMemoChars,
   };
 }
 const SAME_CLUSTER_DESC = { value: undefined, enumerable: false, writable: false, configurable: false };
@@ -1988,66 +2183,24 @@ export function breakOpportunities(text, options = {}) {
   return { text: normalized, preserveSpaces, opportunities };
 }
 
-export function layoutText(options = {}) {
-  const opts = options && typeof options === 'object' ? options : {};
-  const rawInputText = opts.text == null ? '' : String(opts.text);
-  const font = opts.font && typeof opts.font === 'object' ? opts.font : {};
-  const fontSizePx = parsePxNumber(font.sizePx !== undefined ? font.sizePx : font.fontSize, 16, 16, false);
-  const letterSpacing = parsePxNumber(opts.letterSpacing, fontSizePx, 0, false, true);
-  const wordSpacing = parsePxNumber(opts.wordSpacing, fontSizePx, 0, false, true);
-  const whiteSpace = normalizeEnum(opts.whiteSpace, WHITE_SPACE_LOOKUP);
-  const textAlign = normalizeEnum(opts.textAlign, TEXT_ALIGN_LOOKUP);
-  const textTransform = normalizeEnum(opts.textTransform, TEXT_TRANSFORM_LOOKUP);
-  const fontKerningOpt = opts.fontKerning !== undefined ? opts.fontKerning : font.fontKerning;
-  const fontKerningDisabled = fontKerningOpt === false
-    || (typeof fontKerningOpt === 'string' && fontKerningOpt.trim().toLowerCase() === 'none');
-  const includeKerning = !fontKerningDisabled && opts.includeKerning !== false && opts.kerning !== false;
-
-  const reader = makeMetricReader(resolveLayoutMetricsProvider(opts), { ...font, sizePx: fontSizePx });
-  const ascentPx = reader.ascentPx;
-  const descentPx = reader.descentPx;
-  // lineHeightPx 严格按像素（不把 (0,4) 小数当倍数）；无单位倍数只用于 opts.lineHeight。
-  const lineHeightPx = opts.lineHeightPx !== undefined
-    ? parsePxNumber(opts.lineHeightPx, fontSizePx, reader.naturalLineHeightPx, false)
-    : (opts.lineHeight !== undefined
-      ? parsePxNumber(opts.lineHeight, fontSizePx, reader.naturalLineHeightPx, true)
-      : reader.naturalLineHeightPx);
-
-  const visualFullText = applyTextTransform(rawInputText, textTransform);
-  const normalized = normalizeWhiteSpaceText(visualFullText, whiteSpace);
-
-  let maxWidth = Infinity;
-  if (opts.maxWidth !== undefined && opts.maxWidth !== null && opts.maxWidth !== Infinity) {
-    const mw = parsePxNumber(opts.maxWidth, fontSizePx, Infinity, false);
-    if (Number.isFinite(mw) && mw >= 0) maxWidth = mw;
-  }
-
-  // CSS white-space: normal / pre-wrap / pre-line 允许软换行；nowrap / pre 只允许 hard break
-  const canWrap = whiteSpace !== 'nowrap' && whiteSpace !== 'pre';
-  const preserveSpaces = whiteSpace === 'pre' || whiteSpace === 'pre-wrap';
-  const trimEdgeSpaces = !preserveSpaces;
-  const wrapLimit = canWrap ? maxWidth : Infinity;
-  // tab-size（CSS Text 3 §4.2）：显式 opts.tabSize（px 数值 / 'Npx' / 'Nem' / '%'，也接受
-  // opts.font.tabSize 兜底）>0 时启用制表位展开，缺省 8 个空格宽；显式 0 关闭并走 provider
-  // advance（旧契约：返回对象不回显 tabSize 字段）。非 pre / pre-wrap 模式下 tab 已折叠为空格，
-  // 制表位无对象，tabSize 仍按缺省/显式值在 pre 时生效（pre 也保留制表符）。
-  // 数值与 'N' 字符串直接按 px 解释（parsePxNumber 对裸数字不乘倍数）；'2em'/'50%' 见 parsePxNumber。
-  // 须在 buildItems 前定案：buildItems 据此决定保留 tab 的 baseAdvance 是否留空待行内重排。
-  // 缺省停宽只在需要时（保留模式且未显式传值）才查询一次空格度量——普通文本不额外打扰 provider
-  // （M586/M607 的「按唯一码点备忘」计数契约：无空格文本不应多一针 cp=0x20 查询）。
-  const rawTabSize = opts.tabSize !== undefined ? opts.tabSize : font.tabSize;
-  const defaultTabPx = () => 8 * Math.max(0, Number(reader.getAdvance(0x20)) || 0);
-  const tabSizePx = preserveSpaces
-    ? (rawTabSize !== undefined ? parsePxNumber(rawTabSize, fontSizePx, defaultTabPx(), false) : defaultTabPx())
-    : 0;
-  const tabStops = preserveSpaces && tabSizePx > 0;
-  // M1001: 有效 tabular-nums 请求（font-feature-settings tnum > fontVariantNumeric >
-  // font-variant 简写）时在 buildItems 内等宽化数字 baseAdvance；未请求/非法声明时
-  // 传入 false，排版与既有 provider 度量逐位不变。
+function computeLayoutWrapCore({
+  normalized,
+  reader,
+  letterSpacing,
+  wordSpacing,
+  includeKerning,
+  preserveSpaces,
+  tabStops,
+  tabSizePx,
+  tabularNumeric,
+  canWrap,
+  wrapLimit,
+  trimEdgeSpaces,
+}) {
   // 结构 plan（item 分类/字素簇/断行机会/禁则查表）按 (normalized, preserveSpaces)
   // 持久缓存；每次调用仍以当前 reader 重新量取 advance/kern/fontId。
   const plan = getItemPlan(normalized, preserveSpaces);
-  const items = buildItems(plan, reader, letterSpacing, wordSpacing, includeKerning, preserveSpaces, tabStops, effectiveTabularNumericRequested(font));
+  const items = buildItems(plan, reader, letterSpacing, wordSpacing, includeKerning, preserveSpaces, tabStops, tabularNumeric);
   const sameCluster = plan.sameCluster;
   const n = plan.n;
 
@@ -2086,7 +2239,7 @@ export function layoutText(options = {}) {
   // 随 plan 缓存复用（计算口径见 computeItemPlan）。
   const { safeEndBefore, prevNonSpaceBefore, openingClusterStart, nextNonSpaceFrom, breakable } = plan;
 
-  const rawLines = [];
+  let rawLines = [];
   // endKind 记录本行收尾方式供 justify 判定段落末行（CSS Text 3 §7.3）：
   // 'soft-wrap' 软折行（下一行同段续行，可拉伸）；'hard-break' 硬换行前（段落末行，不拉伸）；
   // 'paragraph-end' 文本/段尾收尾（不拉伸）。空行按其后续硬换行计 'hard-break'。
@@ -2274,6 +2427,134 @@ export function layoutText(options = {}) {
 
   if (rawLines.length === 0) rawLines.push(emptyLine());
 
+  // M913 exposed runs (only for fallback-capable providers): grapheme-safe
+  // grouping by per-code-point fontId over the normalized visual text.
+  // Provider-less glyphs keep the legacy shape (no `runs`, no per-glyph fontId).
+  let fallbackRuns;
+  if (reader.getFontId) {
+    fallbackRuns = segmentFallbackRuns(normalized, (cp) => {
+      const fontId = reader.getFontId(cp);
+      return fontId === undefined ? null : fontId;
+    });
+  }
+  return { rawLines, fallbackRuns };
+}
+
+export function layoutText(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const rawInputText = opts.text == null ? '' : String(opts.text);
+  const font = opts.font && typeof opts.font === 'object' ? opts.font : {};
+  const fontSizePx = parsePxNumber(font.sizePx !== undefined ? font.sizePx : font.fontSize, 16, 16, false);
+  const letterSpacing = parsePxNumber(opts.letterSpacing, fontSizePx, 0, false, true);
+  const wordSpacing = parsePxNumber(opts.wordSpacing, fontSizePx, 0, false, true);
+  const whiteSpace = normalizeEnum(opts.whiteSpace, WHITE_SPACE_LOOKUP);
+  const textAlign = normalizeEnum(opts.textAlign, TEXT_ALIGN_LOOKUP);
+  const textTransform = normalizeEnum(opts.textTransform, TEXT_TRANSFORM_LOOKUP);
+  const fontKerningOpt = opts.fontKerning !== undefined ? opts.fontKerning : font.fontKerning;
+  const fontKerningDisabled = fontKerningOpt === false
+    || (typeof fontKerningOpt === 'string' && fontKerningOpt.trim().toLowerCase() === 'none');
+  const includeKerning = !fontKerningDisabled && opts.includeKerning !== false && opts.kerning !== false;
+
+  const resolvedMetricsProvider = resolveLayoutMetricsProvider(opts);
+  const reader = makeMetricReader(resolvedMetricsProvider, { ...font, sizePx: fontSizePx });
+  const ascentPx = reader.ascentPx;
+  const descentPx = reader.descentPx;
+  // lineHeightPx 严格按像素（不把 (0,4) 小数当倍数）；无单位倍数只用于 opts.lineHeight。
+  const lineHeightPx = opts.lineHeightPx !== undefined
+    ? parsePxNumber(opts.lineHeightPx, fontSizePx, reader.naturalLineHeightPx, false)
+    : (opts.lineHeight !== undefined
+      ? parsePxNumber(opts.lineHeight, fontSizePx, reader.naturalLineHeightPx, true)
+      : reader.naturalLineHeightPx);
+
+  const visualFullText = applyTextTransform(rawInputText, textTransform);
+  const normalized = normalizeWhiteSpaceText(visualFullText, whiteSpace);
+
+  let maxWidth = Infinity;
+  if (opts.maxWidth !== undefined && opts.maxWidth !== null && opts.maxWidth !== Infinity) {
+    const mw = parsePxNumber(opts.maxWidth, fontSizePx, Infinity, false);
+    if (Number.isFinite(mw) && mw >= 0) maxWidth = mw;
+  }
+
+  // CSS white-space: normal / pre-wrap / pre-line 允许软换行；nowrap / pre 只允许 hard break
+  const canWrap = whiteSpace !== 'nowrap' && whiteSpace !== 'pre';
+  const preserveSpaces = whiteSpace === 'pre' || whiteSpace === 'pre-wrap';
+  const trimEdgeSpaces = !preserveSpaces;
+  const wrapLimit = canWrap ? maxWidth : Infinity;
+  // tab-size（CSS Text 3 §4.2）：显式 opts.tabSize（px 数值 / 'Npx' / 'Nem' / '%'，也接受
+  // opts.font.tabSize 兜底）>0 时启用制表位展开，缺省 8 个空格宽；显式 0 关闭并走 provider
+  // advance（旧契约：返回对象不回显 tabSize 字段）。非 pre / pre-wrap 模式下 tab 已折叠为空格，
+  // 制表位无对象，tabSize 仍按缺省/显式值在 pre 时生效（pre 也保留制表符）。
+  // 数值与 'N' 字符串直接按 px 解释（parsePxNumber 对裸数字不乘倍数）；'2em'/'50%' 见 parsePxNumber。
+  // 须在 buildItems 前定案：buildItems 据此决定保留 tab 的 baseAdvance 是否留空待行内重排。
+  // 缺省停宽只在需要时（保留模式且未显式传值）才查询一次空格度量——普通文本不额外打扰 provider
+  // （M586/M607 的「按唯一码点备忘」计数契约：无空格文本不应多一针 cp=0x20 查询）。
+  const rawTabSize = opts.tabSize !== undefined ? opts.tabSize : font.tabSize;
+  const defaultTabPx = () => 8 * Math.max(0, Number(reader.getAdvance(0x20)) || 0);
+  const tabSizePx = preserveSpaces
+    ? (rawTabSize !== undefined ? parsePxNumber(rawTabSize, fontSizePx, defaultTabPx(), false) : defaultTabPx())
+    : 0;
+  const tabStops = preserveSpaces && tabSizePx > 0;
+  // M1001: 有效 tabular-nums 请求（font-feature-settings tnum > fontVariantNumeric >
+  // font-variant 简写）时在 buildItems 内等宽化数字 baseAdvance；未请求/非法声明时
+  // 传入 false，排版与既有 provider 度量逐位不变。
+  const tabularNumeric = effectiveTabularNumericRequested(font);
+  // 有界折行核心缓存：命中时跳过 buildItems（provider 量取）、断行扫描与 fallback
+  // runs 分组，仅把冻结的纯数据 rawLines/runs 映射为全新 line/glyph/run 对象返回。
+  // key 覆盖完整文本、全部折行参数、字体 face、provider 身份/版本/度量指纹，任何
+  // 输入变化都会得到新 key 并重算。超长文本或不可稳定序列化的输入直接不走缓存。
+  const memoKey = rawInputText.length <= LAYOUT_WRAP_MEMO_MAX_TEXT_LENGTH
+    && normalized.length <= LAYOUT_WRAP_MEMO_MAX_TEXT_LENGTH
+    ? buildLayoutWrapMemoKey({
+      provider: resolvedMetricsProvider,
+      reader,
+      rawInputText,
+      visualFullText,
+      normalized,
+      fontSizePx,
+      letterSpacing,
+      wordSpacing,
+      lineHeightPx,
+      maxWidth,
+      canWrap,
+      preserveSpaces,
+      whiteSpace,
+      textAlign,
+      textTransform,
+      includeKerning,
+      tabStops,
+      tabSizePx,
+      tabularNumeric,
+      hasFontIdResolver: Boolean(reader.getFontId),
+      localeKey: opts.locale,
+      directionKey: opts.direction,
+    })
+    : null;
+  const memoEntry = memoKey === null ? undefined : getLayoutWrapMemo(memoKey);
+  let rawLines;
+  let fallbackRuns;
+  if (memoEntry !== undefined) {
+    rawLines = memoEntry.rawLines;
+    fallbackRuns = memoEntry.fallbackRuns === undefined ? undefined : cloneFallbackRuns(memoEntry.fallbackRuns);
+  } else {
+    const computed = computeLayoutWrapCore({
+      normalized,
+      reader,
+      letterSpacing,
+      wordSpacing,
+      includeKerning,
+      preserveSpaces,
+      tabStops,
+      tabSizePx,
+      tabularNumeric,
+      canWrap,
+      wrapLimit,
+      trimEdgeSpaces,
+    });
+    rawLines = computed.rawLines;
+    fallbackRuns = computed.fallbackRuns;
+    if (memoKey !== null) setLayoutWrapMemo(memoKey, rawLines, fallbackRuns, normalized.length);
+  }
+
   const contentWidth = rawLines.reduce((m, l) => Math.max(m, l.width), 0);
   const fixedWidth = opts.width !== undefined && opts.width !== null
     ? parsePxNumber(opts.width, fontSizePx, NaN, false)
@@ -2365,17 +2646,6 @@ export function layoutText(options = {}) {
 
   let glyphCount = 0;
   for (const l of lines) glyphCount += l.glyphs.length;
-
-  // M913 exposed runs (only for fallback-capable providers): grapheme-safe
-  // grouping by per-code-point fontId over the normalized visual text.
-  // Provider-less glyphs keep the legacy shape (no `runs`, no per-glyph fontId).
-  let fallbackRuns;
-  if (reader.getFontId) {
-    fallbackRuns = segmentFallbackRuns(normalized, (cp) => {
-      const fontId = reader.getFontId(cp);
-      return fontId === undefined ? null : fontId;
-    });
-  }
 
   const rectHeight = lines.length * lineHeightPx;
   return {
