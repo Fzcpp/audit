@@ -104,6 +104,16 @@ const ORIGIN_TOKENS = [
   '10px 20px', '25% 50%', '10% 20%', 'left 20%', 'top 30px', 'center center', 'center top',
   '  right   10px ', '50%,25%', '10px 20% 30px', '10px 20% 30px 40px', '', '   ',
   'bad-token', '12', '50%', '1px', 'left right', 'top bottom', 'left 10px 5px',
+  // Non-ASCII JS \s witnesses: baseline trim()/split(/[\s,]+/) split and trim on
+  // the full WhiteSpace+LineTerminator set, not only ASCII space/TAB/LF/CR.
+  '\u00A0', '\u3000', '\v', '\f', '\uFEFF', '\u2028', '\u2029', '\u1680', '\u2000',
+  '\u200A', '\u202F', '\u205F',
+  '\u00A0center\u3000', '\uFEFFleft top\u2028', '\u00A010%\u300020%\uFEFF',
+  '10%\u300020%', '50%\u00A0bottom', 'left\u00A0top', 'left\u000btop', 'left\ftop',
+  'left\uFEFFtop', 'top\u202820%', '10px\u205f20px', '10px\u202f20px', '10px\u200020px',
+  '10px\u168020px', '10px\u200A20px', 'right\u00A0bottom', 'center\u2029top',
+  '\u00A0\u3000\uFEFF', '\u2028top\u2029', '10px\u00A020%\u300030px',
+  '\u200Bleft top', 'left\u200Btop',
 ];
 
 function transformOriginValue(rng) {
@@ -390,6 +400,58 @@ test('M899 clip vectors: clip shape slots and fail-closed stamping stay identica
   assert.equal(packed.buffer[4 * INSTANCE_STRIDE_FLOATS + 22], -1);
   assert.equal(packed.buffer[4 * INSTANCE_STRIDE_FLOATS + 23], 0);
   assert.ok(packed.clipTable && packed.clipTable.shapeCount === 1);
+});
+
+test('M899 origin whitespace witnesses: full JS \\s (plus comma) splits/trims like the baseline', async () => {
+  const baseline = await loadBaseline();
+  try {
+    const rect = [0, 0, 100, 50];
+    const cases = [
+      ['10%\u300020%', [10, 10]],
+      ['50%\u00A0bottom', [50, 50]],
+      ['left\vtop', [0, 0]],
+      ['left\ftop', [0, 0]],
+      ['left\uFEFFtop', [0, 0]],
+      ['\u00A010%\u300020%\uFEFF', [10, 10]],
+      ['\uFEFFleft top\u2028', [0, 0]],
+      ['\u2028top\u2029', [50, 0]],
+      ['10px\u205f20px', [10, 20]],
+      ['10px\u202f20px', [10, 20]],
+      ['10px\u200020px', [10, 20]],
+      ['10px\u168020px', [10, 20]],
+      ['10px\u200A20px', [10, 20]],
+      ['right\u00A0bottom', [100, 50]],
+      ['center\u2029top', [50, 0]],
+      ['10px\u00A020%\u300030px', [10, 10]],
+      ['\u00A0\u3000\uFEFF', [0, 0]],
+      // U+200B ZERO WIDTH SPACE is not JS \s: stays glued inside the token, so
+      // 'left\u200Btop' is one invalid X token (Y defaults to 50%) -> [0, 25].
+      ['left\u200Btop', [0, 25]],
+      ['\u200Bleft top', [0, 0]],
+      // Comma and tab/form-feed still split as in the baseline regex.
+      ['left,top', [0, 0]],
+      ['left\ttop', [0, 0]],
+    ];
+    for (const [origin, expected] of cases) {
+      const got = resolveTransformOriginPx(origin, rect);
+      assert.deepEqual(got, expected, `helper ${JSON.stringify(origin)}`);
+      if (baseline !== null) {
+        assert.deepEqual(got, baseline.mod.resolveTransformOriginPx(origin, rect), `baseline helper ${JSON.stringify(origin)}`);
+      }
+      const packed = packRenderPlan({ items: [{ kind: 1, rect, transformOrigin: origin }] });
+      assert.equal(packed.buffer[10], expected[0], `packed originX ${JSON.stringify(origin)}`);
+      assert.equal(packed.buffer[11], expected[1], `packed originY ${JSON.stringify(origin)}`);
+      const viaItemOrigin = packRenderPlan({ items: [{ kind: 1, rect, origin }] });
+      assert.equal(viaItemOrigin.buffer[10], expected[0], `packed item.origin originX ${JSON.stringify(origin)}`);
+      assert.equal(viaItemOrigin.buffer[11], expected[1], `packed item.origin originY ${JSON.stringify(origin)}`);
+      if (baseline !== null) {
+        const ref = baseline.mod.packRenderPlan({ items: [{ kind: 1, rect, transformOrigin: origin }] });
+        assert.ok(bytesOf(packed.buffer).equals(bytesOf(ref.buffer)), `baseline packed ${JSON.stringify(origin)}`);
+      }
+    }
+  } finally {
+    if (baseline !== null) rmSync(baseline.dir, { recursive: true, force: true });
+  }
 });
 
 test('M899 alloc parity: repeated packs of the same items stay byte-identical and rebuild fresh clip tables', () => {

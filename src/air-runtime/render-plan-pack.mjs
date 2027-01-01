@@ -113,7 +113,6 @@ function numOr(value, fallback) {
 
 
 // Frozen contract constants hoisted out of the per-item loops.
-const HAS_OWN = Object.prototype.hasOwnProperty;
 const RENDER_KIND_BOX = RENDER_KIND.BOX;
 const RENDER_KIND_GLYPH = RENDER_KIND.GLYPH;
 const BORDER_STYLE_DASHED = BORDER_STYLE.DASHED;
@@ -206,6 +205,22 @@ function readTextStrokeWidth(raw) {
 const ORIGIN_TOKEN_CACHE = new Map();
 const ORIGIN_TOKEN_CACHE_LIMIT = 256;
 
+
+// Exact JS `\s` (WhiteSpace + LineTerminator) plus `,`, matching baseline
+// `raw.trim().split(/[\s,]+/)` char for char (including U+00A0, U+1680,
+// U+2000..U+200A, U+2028/9, U+202F, U+205F, U+3000, U+FEFF, \v and \f).
+function isOriginSeparatorCode(c) {
+  if (c === 32 || c === 44) return true;
+  if (c >= 9 && c <= 13) return true;
+  if (c < 0xA0) return false;
+  return c === 0xA0 || c === 0x1680
+    || (c >= 0x2000 && c <= 0x200A)
+    || c === 0x2028 || c === 0x2029
+    || c === 0x202F || c === 0x205F
+    || c === 0x3000 || c === 0xFEFF;
+}
+
+
 function parseOriginStringTokens(origin) {
   let cached = ORIGIN_TOKEN_CACHE.get(origin);
   if (cached !== undefined) return cached;
@@ -215,18 +230,10 @@ function parseOriginStringTokens(origin) {
   let len = origin.length;
   let i = 0;
   while (i < len) {
-    while (i < len) {
-      const c = origin.charCodeAt(i);
-      if (c === 32 || c === 9 || c === 10 || c === 13 || c === 44) i += 1;
-      else break;
-    }
+    while (i < len && isOriginSeparatorCode(origin.charCodeAt(i))) i += 1;
     if (i >= len) break;
     const start = i;
-    while (i < len) {
-      const c = origin.charCodeAt(i);
-      if (c === 32 || c === 9 || c === 10 || c === 13 || c === 44) break;
-      i += 1;
-    }
+    while (i < len && !isOriginSeparatorCode(origin.charCodeAt(i))) i += 1;
     count += 1;
     if (count === 1) t0 = origin.slice(start, i);
     else if (count === 2) t1 = origin.slice(start, i);
