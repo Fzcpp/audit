@@ -1683,7 +1683,7 @@ function conicGeometryInto(gradientSpec, boxW, boxH, out) {
 export function conicGradientGeometry(gradientSpec, boxW, boxH) {
   const out = { fromAngleDeg: 0, centerX: 0, centerY: 0, repeating: false };
   conicGeometryInto(gradientSpec, boxW, boxH, out);
-  out.repeating = gradientSpec && typeof gradientSpec === 'object' && gradientSpec.repeating === true;
+  out.repeating = !!(gradientSpec && typeof gradientSpec === 'object' && gradientSpec.repeating === true);
   return out;
 }
 
