@@ -1,10 +1,12 @@
 // M510/M226: terminal kernel-only option contract for Web boot and wx-air-boot.
 //
 // Pins the unified final-form semantics:
-//   - retired styleKernelMode/renderPlanMode values (including 'js') select no
-//     JS path: createAirGameBoot runs the pure kernel path on the real dist ABI 5
-//     core (kernel render-plan builds, zero JS fallbacks, kernel resolver view)
-//     and its diagnostics no longer expose mode knobs;
+//   - M346 retired styleKernelMode/renderPlanMode (and the styleKernelFallback/
+//     renderPlanFallback knobs): passing any non-null value fails closed typed
+//     with AIR_WEB_BOOT_INVALID_OPTIONS at factory time — there is no JS path;
+//   - a keyless createAirGameBoot runs the pure kernel path on the real dist
+//     ABI 5 core (kernel render-plan builds, zero JS fallbacks, kernel resolver
+//     view) and its diagnostics no longer expose mode knobs;
 //   - an invalid unifiedCore (non-ABI 5) still fails closed typed;
 //   - createWxAirBoot enforces the strict WX_AIR_BOOT_OPTION_KEYS schema
 //     allowlist: the removed mode keys are unknown options and fail closed with
@@ -78,15 +80,42 @@ function expectBootInvalidOptions(fn, label) {
   return caught;
 }
 
-test('M510/M226/M341 web boot retired style/render-plan mode keys (including js) select no JS path', async () => {
-  const retiredModeShapes = [
-    ['omitted', {}],
+test('M510/M226/M341/M346 web boot rejects retired style/render-plan mode keys and keyless boot uses the kernel-only path', async () => {
+  // M346 final form: the retired mode/fallback knobs are rejected at factory
+  // time with the typed INVALID_OPTIONS code — no value (including 'js') can
+  // select a JS path.
+  const rejectedModeShapes = [
     ['retired js', { styleKernelMode: 'js', renderPlanMode: 'js' }],
     ['retired kernel', { styleKernelMode: 'kernel', renderPlanMode: 'kernel' }],
-    ['retired null', { styleKernelMode: null, renderPlanMode: null }],
     ['retired arbitrary', { styleKernelMode: 'wasm', renderPlanMode: 42 }],
+    ['retired styleKernelMode only', { styleKernelMode: 'js' }],
+    ['retired renderPlanMode only', { renderPlanMode: 'kernel' }],
+    ['retired fallbacks', { styleKernelFallback: 'js', renderPlanFallback: 'js' }],
   ];
-  for (const [label, modes] of retiredModeShapes) {
+  const envBundle = createFakeEnv({ gl: createMockGL2({}) });
+  for (const [label, modes] of rejectedModeShapes) {
+    const caught = expectBootInvalidOptions(
+      () => createAirGameBoot({
+        env: envBundle.env,
+        baseUrl: BASE,
+        options: baseBootOptions(modes),
+      }),
+      label,
+    );
+    assert.equal(caught.code, 'AIR_WEB_BOOT_INVALID_OPTIONS', `${label}: exact INVALID_OPTIONS code string`);
+    for (const key of Object.keys(modes)) {
+      assert.ok(caught.message.includes(key), `${label}: message names the rejected legacy key ${key}`);
+    }
+  }
+
+  // Null legacy values count as omitted (the M346 guard only rejects non-null
+  // values), and the keyless boot runs the pure kernel path on the real dist
+  // ABI 5 core.
+  const acceptedModeShapes = [
+    ['keyless', {}],
+    ['retired null', { styleKernelMode: null, renderPlanMode: null }],
+  ];
+  for (const [label, modes] of acceptedModeShapes) {
     const envBundle = createFakeEnv({ gl: createMockGL2({}) });
     const calls = [];
     let boot;
