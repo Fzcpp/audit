@@ -587,7 +587,6 @@ test('M915 overflow and NaN geometry fails closed; huge boxes stay finite', () =
 
 test(
   'M915 magnitude ceilings fail closed on 1e308% coordinates and 1e200 boxes',
-  { todo: 'kernel value path decodes coordinates as f32: a 1e308% polygon coordinate saturates to 0 instead of failing closed, and a 1e200-wide box yields null corner radii (f32 overflow) instead of the per-axis sqrt(2) far-corner distance' },
   () => {
     const hugePercent = {
       type: 'polygon',
