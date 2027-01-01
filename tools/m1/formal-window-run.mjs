@@ -357,13 +357,13 @@ export const M1_BOOT_PREWARM_ITEMS = Object.freeze([
     id: 'wasm-layout',
     msKey: 'wasmLayoutMs',
     category: 'wasm',
-    label: 'audit_layout_kernel.wasm compile/instantiate (M430 wasmLayoutMs)',
+    label: 'unified core audit_core.wasm compile/instantiate (M430 wasmLayoutMs)',
   }),
   Object.freeze({
     id: 'wasm-font',
     msKey: 'wasmFontMs',
     category: 'font',
-    label: 'audit_font_shaper.wasm compile/instantiate + FontShaper/fonts open/parse (M430 wasmFontMs)',
+    label: 'audit_core.wasm fs_* font-shaper namespace compile/instantiate + FontShaper/fonts open/parse (M430 wasmFontMs)',
   }),
   Object.freeze({
     id: 'kernel-compile-warmup',
