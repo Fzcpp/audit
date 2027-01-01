@@ -2525,33 +2525,131 @@ export function createAirInputBridge(options = {}) {
     return rectOf(node);
   }
 
-  // position 分类（仅区分 fixed / sticky，其余按普通文档流处理）：
-  // StyleRecord v2 word 2 枚举码（3 absolute / 4 fixed / 5 sticky），或行内
-  // position 字符串 / 旧 POSITION 数值枚举（0..4 = static/relative/absolute/fixed/sticky）。
+  // position 分类：StyleRecord v2 word 2 枚举码（3 absolute / 4 fixed / 5 sticky），
+  // 或行内 position 字符串 / 旧 POSITION 数值枚举（0..4 = static/relative/absolute/fixed/sticky）。
   const PLAIN_POSITION_KEYWORDS = ['static', 'relative', 'absolute', 'fixed', 'sticky'];
-  function positionKindOf(node) {
-    try {
-      const raw = styleOf(node);
-      if (isV2StyleRecordLike(raw)) {
-        const words = v2WordsOf(raw);
-        const code = words ? (words[STYLE_V2_WORD.POSITION] >>> 0) : 0;
-        return code === 4 ? 'fixed' : code === 5 ? 'sticky' : null;
-      }
-      if (!raw || typeof raw !== 'object' || isTypedStyleRow(raw)) return null;
-      let p = raw.position;
-      if ((p === undefined || p === null || p === '') && typeof raw.getPropertyValue === 'function') {
-        p = raw.getPropertyValue('position');
-      }
-      if (typeof p === 'string') {
-        const t = p.trim().toLowerCase();
-        return t === 'fixed' || t === 'sticky' ? t : null;
-      }
-      if (typeof p === 'number' && Number.isInteger(p)) {
-        const kw = PLAIN_POSITION_KEYWORDS[p];
-        return kw === 'fixed' || kw === 'sticky' ? kw : null;
-      }
-    } catch { /* 读取异常按普通流处理 */ }
+  function positionKindFromRaw(raw) {
+    if (isV2StyleRecordLike(raw)) {
+      const words = v2WordsOf(raw);
+      const code = words ? (words[STYLE_V2_WORD.POSITION] >>> 0) : 0;
+      if (code === 4) return 'fixed';
+      if (code === 5) return 'sticky';
+      if (code === 3) return 'absolute';
+      return null;
+    }
+    if (!raw || typeof raw !== 'object' || isTypedStyleRow(raw)) return null;
+    let p = raw.position;
+    if (typeof p !== 'string' && (p === undefined || p === null || p === '') && typeof raw.getPropertyValue === 'function') {
+      try { p = raw.getPropertyValue('position'); } catch { p = undefined; }
+    }
+    if (typeof p === 'string') {
+      const t = p.trim().toLowerCase();
+      return t === 'fixed' || t === 'sticky' || t === 'absolute' ? t : null;
+    }
+    if (typeof p === 'number' && Number.isInteger(p)) {
+      const kw = PLAIN_POSITION_KEYWORDS[p];
+      return kw === 'fixed' || kw === 'sticky' || kw === 'absolute' ? kw : null;
+    }
     return null;
+  }
+  function styleRawOf(node) {
+    try { return styleOf(node); } catch { return null; }
+  }
+  function positionKindOf(node) {
+    return positionKindFromRaw(styleRawOf(node));
+  }
+
+  // StyleRecord v2 像素字读取（f32 位模式 -> JS number），M864 sticky 流位估计用。
+  const styleF32ScratchU32 = new Uint32Array(1);
+  const styleF32ScratchF32 = new Float32Array(styleF32ScratchU32.buffer);
+  function f32WordToNumber(word) {
+    styleF32ScratchU32[0] = word >>> 0;
+    return styleF32ScratchF32[0];
+  }
+  function v2PxOf(words, unitWord, valueWord) {
+    if (!words) return null;
+    const unit = words[unitWord] >>> 0;
+    if (unit !== 1) return null;
+    const v = f32WordToNumber(words[valueWord]);
+    return Number.isFinite(v) ? v : null;
+  }
+  // 父容器是否竖向块级流（sticky 流位估计用）：v2 display 0/block/table/list-item/flow-root
+  // 或 plain display 字符串同名；flex/grid/inline 等按非块流处理（保守退回视觉锚定）。
+  const PLAIN_DISPLAY_TO_V2 = [1, 2, 3, 4, 5, 6, 7, 8, 11, 9, 12, 9, 9, 9, 9, 13, 9, 9, 9];
+  function displayIsBlockFlow(raw, words) {
+    let code = 0;
+    if (words) {
+      code = words[STYLE_V2_WORD.DISPLAY] >>> 0;
+    } else if (raw && typeof raw === 'object' && !isTypedStyleRow(raw)) {
+      let d = raw.display;
+      if ((d === undefined || d === null || d === '') && typeof raw.getPropertyValue === 'function') {
+        try { d = raw.getPropertyValue('display'); } catch { d = undefined; }
+      }
+      if (typeof d === 'string') {
+        const t = d.trim().toLowerCase();
+        if (t === '' || t === 'block' || t === 'table' || t === 'list-item' || t === 'flow-root') code = 2;
+        else if (t !== 'initial' && t !== 'unset') code = -1;
+      } else if (typeof d === 'number' && Number.isInteger(d) && d >= 0 && d < PLAIN_DISPLAY_TO_V2.length) {
+        code = PLAIN_DISPLAY_TO_V2[d];
+      }
+    }
+    return code === 0 || code === 2 || code === 9 || code === 10 || code === 14;
+  }
+  function pxFromStyleValue(v) {
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    if (typeof v === 'string') {
+      const m = /^\s*([+-]?(?:\d+\.?\d*|\.\d+))px\s*$/i.exec(v);
+      if (m) { const n = Number(m[1]); return Number.isFinite(n) ? n : 0; }
+    }
+    return 0;
+  }
+  function plainPropOf(raw, camel, kebab) {
+    let v = raw[camel];
+    if ((v === undefined || v === null || v === '') && kebab) v = raw[kebab];
+    if ((v === undefined || v === null || v === '') && typeof raw.getPropertyValue === 'function') {
+      try { v = raw.getPropertyValue(kebab || camel); } catch { v = undefined; }
+    }
+    return v;
+  }
+  // 容器内容原点相对其 border box 左上角的偏移（border + padding px）与
+  // flow 兄弟游标推进用的 margin（bottom/left）px。
+  function boxMetricsOf(raw, words) {
+    const top = words
+      ? (v2PxOf(words, 35, 36) ?? 0) + (v2PxOf(words, 27, 28) ?? 0)
+      : (raw && typeof raw === 'object' && !isTypedStyleRow(raw) && !isV2StyleRecordLike(raw)
+        ? pxFromStyleValue(plainPropOf(raw, 'borderTopWidth', 'border-top-width')) + pxFromStyleValue(plainPropOf(raw, 'paddingTop', 'padding-top'))
+        : 0);
+    const left = words
+      ? (v2PxOf(words, 41, 42) ?? 0) + (v2PxOf(words, 33, 34) ?? 0)
+      : (raw && typeof raw === 'object' && !isTypedStyleRow(raw) && !isV2StyleRecordLike(raw)
+        ? pxFromStyleValue(plainPropOf(raw, 'borderLeftWidth', 'border-left-width')) + pxFromStyleValue(plainPropOf(raw, 'paddingLeft', 'padding-left'))
+        : 0);
+    const marginBottom = words
+      ? (v2PxOf(words, 23, 24) ?? 0)
+      : (raw && typeof raw === 'object' && !isTypedStyleRow(raw) && !isV2StyleRecordLike(raw)
+        ? pxFromStyleValue(plainPropOf(raw, 'marginBottom', 'margin-bottom'))
+        : 0);
+    const marginTop = words
+      ? (v2PxOf(words, 19, 20) ?? 0)
+      : (raw && typeof raw === 'object' && !isTypedStyleRow(raw) && !isV2StyleRecordLike(raw)
+        ? pxFromStyleValue(plainPropOf(raw, 'marginTop', 'margin-top'))
+        : 0);
+    const marginLeft = words
+      ? (v2PxOf(words, 25, 26) ?? 0)
+      : (raw && typeof raw === 'object' && !isTypedStyleRow(raw) && !isV2StyleRecordLike(raw)
+        ? pxFromStyleValue(plainPropOf(raw, 'marginLeft', 'margin-left'))
+        : 0);
+    return { top, left, marginTop, marginBottom, marginLeft };
+  }
+  // 元素样式元：position kind / 是否块流 / 盒内缩 / margin；读异常回退普通流默认值。
+  function elementFlowMetaOf(node) {
+    let raw = null;
+    try { raw = styleOf(node); } catch { raw = null; }
+    const words = isV2StyleRecordLike(raw) ? v2WordsOf(raw) : null;
+    const kind = positionKindFromRaw(raw);
+    const block = displayIsBlockFlow(raw, words);
+    const metrics = boxMetricsOf(raw, words);
+    return { kind, block, metrics };
   }
 
   // 滚动平移系数探测（M864）：同一套 bridge 既服务 M831 这种「写 scrollTop 后
@@ -2617,15 +2715,30 @@ export function createAirInputBridge(options = {}) {
 
   // 估算容器内容在未滚动内容坐标系中的最大右/下边界（M671：有界扫描带矩形后代，
   // 上限 4096 节点，防超深/超宽树爆炸）。
-  // 坐标推导（M831 rust-layout 15b 后处理）：容器自身 border box（cRect）不随自身
-  // scrollTop/scrollLeft 移动；普通流/绝对定位后代的布局矩形已被级联平移
-  // -sum(截断祖先的 scrollTop/scrollLeft)。设后代静态（未滚动）矩形相对容器原点为
-  // staticOffset，则当前 r.y - cRect.y = staticOffset - effScrollY，故未滚动内容底
-  // （相对 cRect.y，与 cRect.height 同基准相减得 maxScroll）=
-  // (r.y - cRect.y) + r.height + effScrollY = staticOffset + r.height；x 轴同理。
-  // 嵌套截断容器沿后代路径累加各自平移后的滚动量；position:fixed 子树不随滚动平移、
-  // 也不参与滚动范围膨胀（整棵跳过）；position:sticky 被 M831 重新求解/夹取后其视觉盒
-  // 不代表静态占位且桥内无 sticky 元数据，按保守口径不计其溢出膨胀（跳过该节点子树）。
+  // 坐标推导（M831 rust-layout 15b 后处理）：
+  //   visualY = staticY - contentY - ... 具体为 rust-layout.mjs:
+  //   shiftY[row] = contentY[row] + stickyY[row]（row 非 fixed），
+  //   contentY = -sum(截断祖先的 scrollTop)（嵌套截断容器累加），
+  //   stickyY = 祖先 sticky 的 stuck 位移之和（sticky 行再加自身位移），fixed 行 shift=0。
+  // 于是 staticY = visualY + cumScrollY - stickyY，staticY - cRect.y 即未滚动内容坐标
+  // （容器 border box 不随自身滚动移动，祖先滚动对 visualY 与 cRect.y 同减相消）。
+  // 普通流/绝对定位后代 stickyY=0，得 staticBottom = (r.y - cRect.y) + r.height + cumEffY，
+  // 即旧公式加回当前/嵌套截断滚动量；x 轴同理加 cumEffX。
+  //
+  // 两种特殊定位：
+  //  - fixed 子树：15b shift=0 且不参与滚动范围膨胀，整棵跳过（不遍历子节点）。
+  //  - sticky（M864 r2 修复）：绝不跳过其子树（其内部普通流子块必须计入真实滚动范围）。
+  //    15b 给 sticky 行叠加 stuck 位移 stickyY，其后代继承该位移，导致视觉盒不能直接
+  //    当静态盒用。桥内没有 rust-layout 的 stickyMap 元数据（result.sticky 未下发到
+  //    input bridge 的节点或 options），因此从流兄弟累计还原 sticky 的静态占位：
+  //    块级流父容器里，按 DOM 序对在流子元素推进静态流游标 cursor（跳过 absolute/fixed），
+  //    sticky 子节点静态顶 = cursor，静态底 = cursor + height（正常流占位），并由
+  //      stickyY = visualY + cumScrollY - staticY
+  //    反推出该 sticky 的总 stuck 位移，传递给其子树后代（后代 staticY = visualY +
+  //    cumScrollY - stickyY），从而子树内普通流子块也能还原未滚动静态位置且不重复计入
+  //    stuck 偏移。sticky 节点自身视觉吸附盒不计入 bottom/right（防 stuck 膨胀）。
+  //    非块级流父（flex/grid/inline）或无流游标时退回视觉锚定（stickyY 取 0），保守不
+  //    跳过遍历。sticky 横向 stuck 同样按流游标/回退口径处理。
   function contentExtentOf(container, cRect, elRect, scrollLeft, scrollTop) {
     const sx = Number.isFinite(scrollLeft) ? scrollLeft : readScrollOffsetPx(container, 'x');
     const sy = Number.isFinite(scrollTop) ? scrollTop : readScrollOffsetPx(container, 'y');
@@ -2633,35 +2746,96 @@ export function createAirInputBridge(options = {}) {
     const ownEffY = effectiveScrollOf(container, 'y', sy);
     let contentBottom = elRect ? elRect.y - cRect.y + elRect.height + ownEffY : 0;
     let contentRight = elRect ? elRect.x - cRect.x + elRect.width + ownEffX : 0;
+
+    const containerMeta = elementFlowMetaOf(container);
+    const rootFlow = {
+      enabled: containerMeta.block,
+      y: containerMeta.metrics.top,
+      x: containerMeta.metrics.left,
+    };
+    // 帧字段：node / cumX,cumY（本节点视觉盒已叠加的截断祖先有效滚动量之和）/
+    // stickyX,stickyY（祖先 sticky 累计 stuck 位移）/ flow（与当前父级在流兄弟共享的可变游标）。
     const stack = [];
     const kids = Array.isArray(container.childNodes) ? container.childNodes : [];
-    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push({ node: kids[i], cumX: ownEffX, cumY: ownEffY });
+    for (let i = kids.length - 1; i >= 0; i -= 1) {
+      stack.push({ node: kids[i], cumX: ownEffX, cumY: ownEffY, stickyX: 0, stickyY: 0, flow: rootFlow });
+    }
     let visited = 0;
     while (stack.length && visited < 4096) {
       const entry = stack.pop();
       visited += 1;
       const node = entry.node;
       if (!node || typeof node !== 'object') continue;
+      const isElem = node.nodeType === 1;
       let nodeEffX = 0;
       let nodeEffY = 0;
-      if (node.nodeType === 1) {
-        const pk = positionKindOf(node);
-        if (pk === 'fixed' || pk === 'sticky') continue;
+      let meta = null;
+      if (isElem) {
+        meta = elementFlowMetaOf(node);
+        if (meta.kind === 'fixed') continue;
         if (clipsOverflowAxis(node, 'x')) nodeEffX = effectiveScrollOf(node, 'x');
         if (clipsOverflowAxis(node, 'y')) nodeEffY = effectiveScrollOf(node, 'y');
       }
       const r = scrollRectOf(node);
+      const visualRelX = r ? r.x - cRect.x : 0;
+      const visualRelY = r ? r.y - cRect.y : 0;
+      // 视觉还原静态位（普通流/绝对定位/无流游标 sticky 的回退口径）。
+      let staticY = visualRelY + entry.cumY - entry.stickyY;
+      let staticX = visualRelX + entry.cumX - entry.stickyX;
+      let ownStickyX = 0;
+      let ownStickyY = 0;
+      const inFlow = !isElem || meta.kind !== 'absolute';
+      if (isElem && meta.kind === 'sticky') {
+        if (inFlow && entry.flow.enabled && Number.isFinite(entry.flow.y)) {
+          // sticky 正常流静态顶 = 兄弟流游标（不含视觉吸附位移）；静态底 = 静态顶 + 高度。
+          staticY = entry.flow.y;
+        }
+        // 视觉盒含祖先与自身 stuck 位移：own = visual + cum - 祖先sticky - static。
+        ownStickyY = visualRelY + entry.cumY - entry.stickyY - staticY;
+        ownStickyX = 0;
+      }
+      const totalStickyX = entry.stickyX + ownStickyX;
+      const totalStickyY = entry.stickyY + ownStickyY;
+
       if (r) {
-        const bottom = r.y - cRect.y + r.height + entry.cumY;
-        const right = r.x - cRect.x + r.width + entry.cumX;
+        // sticky 节点自身只用静态流占位（游标锚定）的底/右，避免吸附视觉盒吹大范围；
+        // 普通流/绝对定位沿用视觉还原的静态底/右。
+        const bottom = staticY + r.height;
+        const right = staticX + r.width;
         if (bottom > contentBottom) contentBottom = bottom;
         if (right > contentRight) contentRight = right;
       }
+      // 推进父级在流兄弟共享游标：下一个在流兄弟的静态顶 >= 本元素静态底 + margin。
+      if (isElem && inFlow && entry.flow.enabled && r) {
+        const bottomHere = staticY + r.height + (meta.metrics.marginBottom || 0);
+        if (bottomHere > entry.flow.y) entry.flow.y = bottomHere;
+      }
       const ck = Array.isArray(node.childNodes) ? node.childNodes : [];
-      if (nodeEffX !== 0 || nodeEffY !== 0) {
-        for (let i = ck.length - 1; i >= 0; i -= 1) stack.push({ node: ck[i], cumX: entry.cumX + nodeEffX, cumY: entry.cumY + nodeEffY });
-      } else {
-        for (let i = ck.length - 1; i >= 0; i -= 1) stack.push({ node: ck[i], cumX: entry.cumX, cumY: entry.cumY });
+      if (ck.length === 0) continue;
+      const childCumX = entry.cumX + nodeEffX;
+      const childCumY = entry.cumY + nodeEffY;
+      let childFlow = entry.flow;
+      if (isElem && meta && meta.block && r) {
+        // 块级流子元素用本节点静态位 + border/padding 起新游标（sticky 子树内子块也能
+        // 从 sticky 静态基准还原，不受 stuck 位移影响）。
+        childFlow = {
+          enabled: true,
+          y: staticY + meta.metrics.top,
+          x: staticX + meta.metrics.left,
+        };
+      } else if (isElem) {
+        // 非块级流父（flex/grid/inline 等）：子级不共用父的流游标，避免用错轴位次。
+        childFlow = { enabled: false, y: NaN, x: NaN };
+      }
+      for (let i = ck.length - 1; i >= 0; i -= 1) {
+        stack.push({
+          node: ck[i],
+          cumX: childCumX,
+          cumY: childCumY,
+          stickyX: totalStickyX,
+          stickyY: totalStickyY,
+          flow: childFlow,
+        });
       }
     }
     return { contentBottom, contentRight };

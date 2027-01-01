@@ -435,3 +435,225 @@ test('M864 real M831 engine end-to-end: wheel ticks hit the true rust-layout max
     engine.dispose();
   }
 });
+
+test('M864 r2 Case A: sticky bottom:0 footer after 400px block — static bottom 700, max 600, leftover does not leak to outer', () => {
+  const doc = createVirtualDocument();
+  const root = doc.documentElement || doc.body;
+  const outer = doc.createElement('div');
+  style(outer, { display: 'block', width: 400, height: 600, overflowX: 'auto', overflowY: 'auto' });
+  root.appendChild(outer);
+  const sc = doc.createElement('div');
+  style(sc, { display: 'block', width: 200, height: 100, overflowX: 'auto', overflowY: 'auto' });
+  outer.appendChild(sc);
+  const block = doc.createElement('div');
+  style(block, { display: 'block', width: 200, height: 400 });
+  sc.appendChild(block);
+  const footer = doc.createElement('div');
+  style(footer, { display: 'block', width: 200, height: 300, position: 'sticky', bottom: { value: 0, unit: 'px' } });
+  sc.appendChild(footer);
+  const outerKid = doc.createElement('div');
+  style(outerKid, { display: 'block', width: 300, height: 2000 });
+  outer.appendChild(outerKid);
+  const layout = {
+    layoutOf(n) {
+      if (n === root) return { x: 0, y: 0, width: 800, height: 600 };
+      if (n === outer) return { x: 0, y: 0, width: 400, height: 600 };
+      if (n === outerKid) return { x: 0, y: -outer.scrollTop, width: 300, height: 2000 };
+      if (n === sc) return { x: 10, y: 10, width: 200, height: 100 };
+      if (n === block) return { x: 10, y: 10 - sc.scrollTop, width: 200, height: 400 };
+      if (n === footer) {
+        const flowY = 10 + 400 - sc.scrollTop;
+        const stuckY = 10 + 100 - 300;
+        return { x: 10, y: Math.max(flowY, stuckY), width: 200, height: 300 };
+      }
+      return null;
+    },
+  };
+  const bridge = createAirInputBridge({
+    doc,
+    getLayoutOf: (n) => layout.layoutOf(n),
+    getStyleOf: (n) => (n && n.styleRecordV2) || null,
+    viewport: { width: 800, height: 600, dpr: 1 },
+  });
+  try {
+    const down = [];
+    const outerAt = [];
+    for (let i = 0; i < 8; i += 1) {
+      bridge.handleInput(wheel(sc, { deltaY: 100, timeStamp: 10 + i }));
+      down.push(sc.scrollTop);
+      outerAt.push(outer.scrollTop);
+    }
+    assert.deepEqual(down, [100, 200, 300, 400, 500, 600, 600, 600],
+      `sticky bottom footer reachable to 600 at every step (got ${down.join(',')})`);
+    assert.deepEqual(outerAt, [0, 0, 0, 0, 0, 0, 100, 200],
+      `leftover only chains after the scroller truly reaches max 600 (got ${outerAt.join(',')})`);
+    outer.scrollTop = 0;
+    for (let i = 0; i < 8; i += 1) bridge.handleInput(wheel(sc, { deltaY: -100, timeStamp: 100 + i }));
+    assert.equal(sc.scrollTop, 0, 'reverse returns exactly to 0');
+  } finally {
+    bridge.dispose();
+  }
+});
+
+test('M864 r2 Case B: sticky top:0 wrapper (600px) containing 10 flow blocks (60px each) — max 500, wheel reaches bottom', () => {
+  const doc = createVirtualDocument();
+  const root = doc.documentElement || doc.body;
+  const sc = doc.createElement('div');
+  style(sc, { display: 'block', width: 200, height: 100, overflowX: 'auto', overflowY: 'auto' });
+  root.appendChild(sc);
+  const wrapper = doc.createElement('div');
+  style(wrapper, { display: 'block', width: 200, height: 600, position: 'sticky', top: { value: 0, unit: 'px' } });
+  sc.appendChild(wrapper);
+  const blocks = [];
+  for (let i = 0; i < 10; i += 1) {
+    const b = doc.createElement('div');
+    style(b, { display: 'block', width: 200, height: 60 });
+    wrapper.appendChild(b);
+    blocks.push(b);
+  }
+  const layout = {
+    layoutOf(n) {
+      if (n === root) return { x: 0, y: 0, width: 800, height: 600 };
+      if (n === sc) return { x: 0, y: 0, width: 200, height: 100 };
+      const sy = sc.scrollTop;
+      if (n === wrapper) return { x: 0, y: Math.max(0, -sy), width: 200, height: 600 };
+      const idx = blocks.indexOf(n);
+      if (idx >= 0) {
+        const wy = Math.max(0, -sy);
+        return { x: 0, y: wy + idx * 60, width: 200, height: 60 };
+      }
+      return null;
+    },
+  };
+  const bridge = createAirInputBridge({
+    doc,
+    getLayoutOf: (n) => layout.layoutOf(n),
+    getStyleOf: (n) => (n && n.styleRecordV2) || null,
+    viewport: { width: 800, height: 600, dpr: 1 },
+  });
+  try {
+    const down = [];
+    for (let i = 0; i < 8; i += 1) {
+      bridge.handleInput(wheel(sc, { deltaY: 100, timeStamp: 10 + i }));
+      down.push(sc.scrollTop);
+    }
+    assert.deepEqual(down, [100, 200, 300, 400, 500, 500, 500, 500],
+      `sticky wrapper descendants scroll to max 500 (got ${down.join(',')})`);
+    for (let i = 0; i < 6; i += 1) bridge.handleInput(wheel(sc, { deltaY: -100, timeStamp: 100 + i }));
+    assert.equal(sc.scrollTop, 0, 'reverse returns to 0');
+  } finally {
+    bridge.dispose();
+  }
+});
+
+function realEngineScene(build) {
+  const doc = createVirtualDocument();
+  const root = doc.documentElement || doc.body;
+  root.styleRecordV2 = encodeStyleRecordV2({ display: 'block', width: 400, height: 600 });
+  const scroller = doc.createElement('div');
+  style(scroller, { display: 'block', width: 200, height: 100, overflowX: 'auto', overflowY: 'auto' });
+  root.appendChild(scroller);
+  build(doc, scroller);
+  const engine = createLayoutEngine({ measureTextRun: (inp) => ({ width: (inp.text || '').length * 10, height: 16 }) });
+  const VP = { width: 800, height: 600, scrollX: 0, scrollY: 0 };
+  let feedback = null;
+  const runPass = () => {
+    doc.flushDirtyBatch({ notify: false });
+    const res = engine.layoutTree(root, {
+      viewport: VP,
+      getStyleRecord: (n) => n.styleRecordV2 || null,
+      getStyleRecordV2: (n) => n.styleRecordV2 || null,
+    });
+    feedback.captureLayoutResult(res, VP);
+    return res;
+  };
+  feedback = createLayoutFeedback({ doc, getViewport: () => ({ ...VP }), flushGeometry: () => { runPass(); return true; } });
+  feedback.attach();
+  runPass();
+  const bridge = createAirInputBridge({
+    doc,
+    getLayoutOf: (n) => feedback.getRect(n),
+    getStyleOf: (n) => (n && n.styleRecordV2) || null,
+    viewport: { width: 800, height: 600, dpr: 1 },
+  });
+  return { doc, root, scroller, bridge, runPass, cleanup: () => { bridge.dispose(); feedback.detach(); engine.dispose(); } };
+}
+
+test('M864 r2 real rust-layout Case A: sticky bottom:0 footer reaches true max 600 without oscillation', () => {
+  const s = realEngineScene((doc, scroller) => {
+    const block = doc.createElement('div');
+    style(block, { display: 'block', width: 200, height: 400 });
+    scroller.appendChild(block);
+    const footer = doc.createElement('div');
+    style(footer, { display: 'block', width: 200, height: 300, position: 'sticky', bottom: { value: 0, unit: 'px' } });
+    scroller.appendChild(footer);
+  });
+  try {
+    const down = [];
+    for (let i = 0; i < 8; i += 1) {
+      s.bridge.handleInput(wheel(s.scroller, { deltaY: 100, timeStamp: 10 + i }));
+      down.push(s.scroller.scrollTop);
+    }
+    assert.deepEqual(down, [100, 200, 300, 400, 500, 600, 600, 600],
+      `real engine sticky bottom footer max 600 (got ${down.join(',')})`);
+    const up = [];
+    for (let i = 0; i < 7; i += 1) {
+      s.bridge.handleInput(wheel(s.scroller, { deltaY: -100, timeStamp: 100 + i }));
+      up.push(s.scroller.scrollTop);
+    }
+    assert.deepEqual(up, [500, 400, 300, 200, 100, 0, 0], `reverse back to 0 (got ${up.join(',')})`);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('M864 r2 real rust-layout Case B: sticky top:0 wrapper with 10 flow blocks reaches true max 500', () => {
+  const s = realEngineScene((doc, scroller) => {
+    const wrapper = doc.createElement('div');
+    style(wrapper, { display: 'block', width: 200, height: 600, position: 'sticky', top: { value: 0, unit: 'px' } });
+    scroller.appendChild(wrapper);
+    for (let i = 0; i < 10; i += 1) {
+      const b = doc.createElement('div');
+      style(b, { display: 'block', width: 200, height: 60 });
+      wrapper.appendChild(b);
+    }
+  });
+  try {
+    const down = [];
+    for (let i = 0; i < 8; i += 1) {
+      s.bridge.handleInput(wheel(s.scroller, { deltaY: 100, timeStamp: 10 + i }));
+      down.push(s.scroller.scrollTop);
+    }
+    assert.deepEqual(down, [100, 200, 300, 400, 500, 500, 500, 500],
+      `real engine sticky wrapper children max 500 (got ${down.join(',')})`);
+    for (let i = 0; i < 6; i += 1) s.bridge.handleInput(wheel(s.scroller, { deltaY: -100, timeStamp: 100 + i }));
+    assert.equal(s.scroller.scrollTop, 0);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('M864 r2 stuck displacement does not inflate max beyond static content bottom', () => {
+  const s = realEngineScene((doc, scroller) => {
+    for (let i = 0; i < 20; i += 1) {
+      const c = doc.createElement('div');
+      const f = { display: 'block', width: 200, height: 20 };
+      if (i === 0 || i === 10) { f.position = 'sticky'; f.top = { value: 0, unit: 'px' }; }
+      style(c, f);
+      scroller.appendChild(c);
+    }
+  });
+  try {
+    const down = [];
+    for (let i = 0; i < 10; i += 1) {
+      s.bridge.handleInput(wheel(s.scroller, { deltaY: 100, timeStamp: 10 + i }));
+      down.push(s.scroller.scrollTop);
+    }
+    assert.deepEqual(down, [100, 200, 300, 300, 300, 300, 300, 300, 300, 300],
+      `stuck top headers never inflate max past static 300 (got ${down.join(',')})`);
+    for (let i = 0; i < 5; i += 1) s.bridge.handleInput(wheel(s.scroller, { deltaY: -100, timeStamp: 100 + i }));
+    assert.equal(s.scroller.scrollTop, 0);
+  } finally {
+    s.cleanup();
+  }
+});
