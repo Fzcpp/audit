@@ -135,14 +135,14 @@ export function mergeDirtyMask(a, b) {
  *
  * 与上方 VNode 节点变更 `DIRTY`/`DIRTY_MASK`（`DIRTY_MASK === 255`）区分：
  * 本节的 `DIRTY_CLASS_MASK` 是补丁元数据 `dirtyClassMask` 位掩码
- * （bit0=LAYOUT、bit1=GEOM、bit2=FIELD），用于 `src/runtime/dirty.mjs`
- * DirtyTracker 通道；`DIRTY_LEVEL` 是旧调度器的序数等级枚举
+ * （bit0=LAYOUT、bit1=GEOM、bit2=FIELD），用作布局/样式脏标志掩码分类；
+ * `DIRTY_LEVEL` 是旧调度器的序数等级枚举
  * （旧 IR 编译/加载链随 Phase F 退役）。
  *
  * THREE DIFFERENT REPRESENTATIONS EXIST IN THIS CODEBASE — NEVER MIX THEM:
  * 1. DIRTY_CLASS_MASK (bitmask): { NONE:0, LAYOUT:1, GEOM:2, FIELD:4, ALL:7 }.
  *    Used by patch metadata `dirtyClassMask` (bit0=LAYOUT, bit1=GEOM, bit2=FIELD)
- *    and by `src/runtime/dirty.mjs` DirtyTracker flags / channels.
+ *    as the layout/style dirty-flag mask.
  *    (The old compiler / IR-loader consumers were retired in Phase F.)
  * 2. DIRTY_LEVEL (ordinal level enum): { CLEAN:0, FIELD:1, GEOM:2, LAYOUT:3 }.
  *    Used by legacy ordinal dirty levels (`dirtyLevel >= DIRTY_LAYOUT`).
@@ -194,7 +194,7 @@ const LEVEL_TO_CANONICAL_MASK = Object.freeze([
 // Explicit conversion to scheduler-internal `record.dirtyMask` bits
 // (MASK_FIELD=1, MASK_GEOM=2, MASK_LAYOUT=4). Exported ONLY for callers that must
 // read/compare scheduler-private record.dirtyMask; never pass its result as a
-// dirtyClassMask or DirtyTracker flag.
+// dirtyClassMask flag.
 const LEVEL_TO_SCHEDULER_INTERNAL_MASK = Object.freeze([0, 1, 2, 4]);
 
 export function isMask(value) {

@@ -28,8 +28,9 @@
  *     `fs_atlas_plan` / `fs_atlas_plan_output_ptr` / `fs_atlas_plan_output_len`
  *     exports, see `crates/audit-font-shaper/ATLAS_PLAN_ABI.md`):
  *     hasAtlasPlan / atlasPlanMissing / planAtlas (alias plan_atlas) ->
- *     fs_atlas_plan; absent on the default 18-export dist, where planAtlas
- *     fails closed with ATLAS_PLAN_UNAVAILABLE and callers keep the JS path
+ *     fs_atlas_plan; the unified core dist links the `atlas-plan` feature, but
+ *     a core without it fails closed with ATLAS_PLAN_UNAVAILABLE and callers
+ *     keep the JS path
  *
  * The mission-listed ABI names are also exposed as snake_case aliases
  * (`input_ensure_capacity`, `input_ptr`, `input_capacity`, `parse_face`,
@@ -152,10 +153,11 @@ export const FONT_CORE_SHAPING = Object.freeze({
 });
 
 // M404 RES-1: optional `atlas-plan` surface of the font-shaper namespace
-// (default-off Cargo feature of crates/audit-font-shaper; only the
-// `dist-atlas-plan` profile build carries these three additive exports). The
-// default 18-export `dist/audit_font_shaper.wasm` lacks them, so they are
-// feature-detected and never part of the required export list.
+// (default-off Cargo feature of crates/audit-font-shaper; only a profile build
+// with `atlas-plan` carries these three additive exports — the unified core
+// `crates/audit-core/dist/audit_core.wasm` links it, while an injected core
+// without the feature lacks them). They are feature-detected and never part of
+// the required export list.
 export const FONT_CORE_ATLAS_PLAN_FUNCTIONS = Object.freeze([
   'fs_atlas_plan',
   'fs_atlas_plan_output_ptr',
@@ -1025,9 +1027,9 @@ function resolveCoreBinding(options, required) {
   const exportsObj = primary.exports;
   const fns = readRequiredFunctionMap(exportsObj, source, FONT_CORE_REQUIRED_FUNCTIONS, coreFail, 'core');
   // M404 RES-1: optional `atlas-plan` surface (default-off Cargo feature). All
-  // three additive exports must be callable; the default dist leaves them
-  // absent, so feature detection keeps the adapter on its JS fallback path and
-  // never requires them.
+  // three additive exports must be callable; a core without the feature leaves
+  // them absent, so feature detection keeps the adapter on its JS fallback path
+  // and never requires them.
   const atlasPlanFns = {};
   const atlasPlanMissing = [];
   for (const name of FONT_CORE_ATLAS_PLAN_FUNCTIONS) {
