@@ -227,67 +227,75 @@ export function encodeVq1Snapshot(root, options = {}) {
     throw new Vq1EncodeError(`VQ1 byte limit exceeded (${maxBytes})`, 'ERR_VQ1_LIMIT');
   }
   const bytes = new Uint8Array(totalBytes);
-  const view = new DataView(bytes.buffer);
+  const put32 = (o, v) => {
+    bytes[o] = v;
+    bytes[o + 1] = v >>> 8;
+    bytes[o + 2] = v >>> 16;
+    bytes[o + 3] = v >>> 24;
+  };
   for (let i = 0; i < 4; i++) bytes[i] = VQ1_MAGIC.charCodeAt(i);
   const flags = (docElIndex !== VQ1_NO_INDEX ? 1 : 0) | (activeIndex !== VQ1_NO_INDEX ? 2 : 0);
-  view.setUint32(4, VQ1_VERSION, true);
-  view.setUint32(8, flags, true);
-  view.setUint32(12, nodeCount, true);
-  view.setUint32(16, rootIndex >>> 0, true);
-  view.setUint32(20, docElIndex >>> 0, true);
-  view.setUint32(24, activeIndex >>> 0, true);
-  view.setUint32(28, walkRootsOff, true);
-  view.setUint32(32, walkRoots.length, true);
-  view.setUint32(36, nodesOff, true);
-  view.setUint32(40, stringsOff, true);
-  view.setUint32(44, stringsLen, true);
-  view.setUint32(48, classOff, true);
-  view.setUint32(52, classRefs.length, true);
-  view.setUint32(56, attrOff, true);
-  view.setUint32(60, attrRefs.length, true);
-  view.setUint32(64, totalBytes, true);
-  view.setUint32(68, 0, true);
+  put32(4, VQ1_VERSION);
+  put32(8, flags);
+  put32(12, nodeCount);
+  put32(16, rootIndex);
+  put32(20, docElIndex);
+  put32(24, activeIndex);
+  put32(28, walkRootsOff);
+  put32(32, walkRoots.length);
+  put32(36, nodesOff);
+  put32(40, stringsOff);
+  put32(44, stringsLen);
+  put32(48, classOff);
+  put32(52, classRefs.length);
+  put32(56, attrOff);
+  put32(60, attrRefs.length);
+  put32(64, totalBytes);
+  put32(68, 0);
   for (let i = 0; i < nodeCount; i++) {
     const r = rows[i];
     const base = nodesOff + i * VQ1_NODE_STRIDE;
-    view.setUint32(base, r.parentIndex >>> 0, true);
-    view.setUint32(base + 4, r.firstChild >>> 0, true);
-    view.setUint32(base + 8, r.lastChild >>> 0, true);
-    view.setUint32(base + 12, r.nextSibling >>> 0, true);
-    view.setUint32(base + 16, r.prevSibling >>> 0, true);
-    view.setUint32(base + 20, r.childCount >>> 0, true);
-    view.setUint32(base + 24, r.elementIndex >>> 0, true);
-    view.setUint32(base + 28, r.siblingCount >>> 0, true);
-    view.setUint32(base + 32, r.tagRef.off >>> 0, true);
-    view.setUint32(base + 36, r.tagRef.len >>> 0, true);
-    view.setUint32(base + 40, r.idRef.off >>> 0, true);
-    view.setUint32(base + 44, r.idRef.len >>> 0, true);
-    view.setUint32(base + 48, r.classRefIndex >>> 0, true);
-    view.setUint32(base + 52, r.classCount >>> 0, true);
-    view.setUint32(base + 56, r.attrRefIndex >>> 0, true);
-    view.setUint32(base + 60, r.attrCount >>> 0, true);
-    view.setUint32(base + 64, r.flagsA >>> 0, true);
-    view.setUint32(base + 68, r.flagsB >>> 0, true);
+    put32(base, r.parentIndex);
+    put32(base + 4, r.firstChild);
+    put32(base + 8, r.lastChild);
+    put32(base + 12, r.nextSibling);
+    put32(base + 16, r.prevSibling);
+    put32(base + 20, r.childCount);
+    put32(base + 24, r.elementIndex);
+    put32(base + 28, r.siblingCount);
+    put32(base + 32, r.tagRef.off);
+    put32(base + 36, r.tagRef.len);
+    put32(base + 40, r.idRef.off);
+    put32(base + 44, r.idRef.len);
+    put32(base + 48, r.classRefIndex);
+    put32(base + 52, r.classCount);
+    put32(base + 56, r.attrRefIndex);
+    put32(base + 60, r.attrCount);
+    put32(base + 64, r.flagsA);
+    put32(base + 68, r.flagsB);
     bytes[base + 72] = r.firstStrongDir;
     bytes[base + 73] = r.isTemplate;
   }
   for (let i = 0; i < walkRoots.length; i++) {
-    view.setUint32(walkRootsOff + i * 4, walkRoots[i] >>> 0, true);
+    put32(walkRootsOff + i * 4, walkRoots[i]);
   }
   for (let i = 0; i < classRefs.length; i++) {
     const base = classOff + i * VQ1_CLASS_REF_STRIDE;
-    view.setUint32(base, classRefs[i].off >>> 0, true);
-    view.setUint32(base + 4, classRefs[i].len >>> 0, true);
+    put32(base, classRefs[i].off);
+    put32(base + 4, classRefs[i].len);
   }
   for (let i = 0; i < attrRefs.length; i++) {
     const base = attrOff + i * VQ1_ATTR_REF_STRIDE;
-    view.setUint32(base, attrRefs[i].nameOff >>> 0, true);
-    view.setUint32(base + 4, attrRefs[i].nameLen >>> 0, true);
-    view.setUint32(base + 8, attrRefs[i].valOff >>> 0, true);
-    view.setUint32(base + 12, attrRefs[i].valLen >>> 0, true);
+    put32(base, attrRefs[i].nameOff);
+    put32(base + 4, attrRefs[i].nameLen);
+    put32(base + 8, attrRefs[i].valOff);
+    put32(base + 12, attrRefs[i].valLen);
   }
   for (let i = 0; i < stringUnits.length; i++) {
-    view.setUint16(stringsOff + i * 2, stringUnits[i], true);
+    const o = stringsOff + i * 2;
+    const v = stringUnits[i];
+    bytes[o] = v;
+    bytes[o + 1] = v >>> 8;
   }
   return {
     supported: true,
