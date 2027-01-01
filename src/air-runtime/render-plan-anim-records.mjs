@@ -751,13 +751,7 @@ function splitAnimationCommaList(text) {
 
 function copyRecordOwnProperties(source) {
   if (source === null || source === undefined) return {};
-  const target = {};
-  const keys = Object.keys(source);
-  for (let i = 0; i < keys.length; i += 1) {
-    const key = keys[i];
-    target[key] = source[key];
-  }
-  return target;
+  return { ...source };
 }
 
 
