@@ -528,9 +528,7 @@ test('grid calc expressions mirror producer checkMathExpression acceptance', () 
   }
 });
 
-test('grid calc expression parity: kernel parseGridTrackList accepts unitless calc(5)', {
-  todo: 'kernel parseGridTrackList accepts calc(5) as a length track although CSS length-percentage requires a unit; the contract validator rejects it (unitless calc result)',
-}, () => {
+test('grid calc expression parity: kernel parseGridTrackList accepts unitless calc(5)', () => {
   const expression = 'calc(5)';
   const producer = parseGridTrackList(expression, { kind: 'template' });
   assert.equal(producer, null, 'producer must reject unitless calc length');

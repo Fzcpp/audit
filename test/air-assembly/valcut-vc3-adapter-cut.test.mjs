@@ -514,9 +514,7 @@ test('M162 bound: getTextStyle expands own typography longhands + var() through 
   assert.equal(style.letterSpacing, 2, 'var(--ls, 2px) resolves to the 2px fallback through the kernel');
 });
 
-test('M162 bound: getTextStyle expands own font shorthand through the adapter', {
-  todo: 'style kernel has no font shorthand expansion (expand_shorthand lacks "font"), so a `font` declaration does not produce fontStyle/fontWeight/fontSize/lineHeight in getTextStyle',
-}, () => {
+test('M162 bound: getTextStyle expands own font shorthand through the adapter', () => {
   const style = resolveTextStyle([{
     selector: '.t',
     declarations: [
