@@ -18,9 +18,11 @@ import { SIDE_TABLE_KIND, SIDE_TABLE_REF_WORD } from '../../src/air-contracts/st
 import {
   SIDE_V2_GRID_AXIS,
   SIDE_V2_GRID_TRACK_KIND,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import {
   decodeSideTablesV2,
   encodeSideTablesV2,
-} from '../../src/air-contracts/style-side-tables.mjs';
+} from '../../src/air-contracts/style-side-tables-codec.mjs';
 import {
   UST1_GRID_AUTO_FLOW_COLUMN,
   UST1_GRID_AUTO_FLOW_DENSE,

@@ -4,7 +4,6 @@ import { readFileSync } from 'node:fs';
 
 import {
   SIDE_TABLES_V2_MAGIC_WORD,
-  SIDE_TABLES_V2_SCHEMA,
   SIDE_TABLES_V2_VERSION,
   SIDE_TABLE_INDEX,
   SIDE_TABLE_KIND,
@@ -47,26 +46,35 @@ import {
   SIDE_V2_UNIT,
   SIDE_V2_WHITE_SPACE,
   SIDE_V2_WORD_BREAK,
-  addSideRow,
   buildStyleRecordV2WithSideRefs,
-  canonicalizeSideTables,
+  createSideTables,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import {
+  addSideRow,
   collectSideRowErrors,
   collectSideTablesErrors,
-  createSideTables,
+  validateSideRow,
+} from '../../src/air-contracts/style-side-tables-validate.mjs';
+import {
+  SIDE_TABLES_V2_SCHEMA,
+} from '../../src/air-contracts/style-side-tables-schema.mjs';
+import {
+  canonicalizeSideTables,
   decodeSideTablesV2,
   encodeSideTablesV2,
-  validateSideRow,
-} from '../../src/air-contracts/style-side-tables.mjs';
+} from '../../src/air-contracts/style-side-tables-codec.mjs';
 import {
   STYLE_V2_SIDE_REF,
   STYLE_V2_UNIT,
   encodeStyleRecordV2,
 } from '../../src/air-contracts/style-record-v2.mjs';
 
-const MODULE_SRC_TEXT = readFileSync(
-  new URL('../../src/air-contracts/style-side-tables.mjs', import.meta.url),
-  'utf8',
-);
+const MODULE_SRC_TEXT = ['core', 'validate', 'schema', 'codec']
+  .map((part) => readFileSync(
+    new URL(`../../src/air-contracts/style-side-tables-${part}.mjs`, import.meta.url),
+    'utf8',
+  ))
+  .join('\n');
 const STYLE_RS_TEXT = readFileSync(
   new URL('../../crates/audit-layout-kernel/src/style.rs', import.meta.url),
   'utf8',

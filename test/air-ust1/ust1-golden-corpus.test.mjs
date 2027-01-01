@@ -57,11 +57,15 @@ import {
   SIDE_TABLES_V2_MAGIC_WORD,
   SIDE_TABLES_V2_VERSION,
   SIDE_V2_GRID_TRACK_KIND,
-  canonicalizeSideTables,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import {
   collectSideTablesErrors,
+} from '../../src/air-contracts/style-side-tables-validate.mjs';
+import {
+  canonicalizeSideTables,
   decodeSideTablesV2,
   encodeSideTablesV2,
-} from '../../src/air-contracts/style-side-tables.mjs';
+} from '../../src/air-contracts/style-side-tables-codec.mjs';
 import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_RECORD_V2_STRIDE_WORDS,

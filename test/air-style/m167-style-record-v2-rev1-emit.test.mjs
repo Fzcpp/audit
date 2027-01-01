@@ -41,9 +41,11 @@ import {
 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
   SIDE_TABLE_REF_WORD,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import {
   decodeSideTablesV2,
   encodeSideTablesV2,
-} from '../../src/air-contracts/style-side-tables.mjs';
+} from '../../src/air-contracts/style-side-tables-codec.mjs';
 import {
   displayOverrideCodeFromLegacyCode,
   expectedTransformPctFlags,

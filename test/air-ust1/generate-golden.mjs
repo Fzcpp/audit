@@ -35,7 +35,9 @@ import {
   serializeCase,
   serializeSupplementary,
 } from './corpus.mjs';
-import { SIDE_TABLE_KIND } from '../../src/air-contracts/style-side-tables.mjs';
+import {
+  SIDE_TABLE_KIND,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const goldenDir = join(here, 'golden');

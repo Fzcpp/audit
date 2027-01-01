@@ -1,9 +1,9 @@
 /**
- * StyleRecord v2 side-table validation: hostile-input-safe collectors
- * and the strict row validator. Split out of style-side-tables.mjs so
+ * StyleRecord v2 side-table validation: hostile-input-safe collectors,
+ * the strict row validator and the validating `addSideRow` entry point.
+ * Split out of the original single-module side-tables implementation so
  * the runtime resolver/emitter never statically pulls the (large)
- * validator/schema code into the wx engine bundle; the historical
- * entry point (style-side-tables.mjs) re-exports everything here.
+ * validator/schema code into the wx engine bundle.
  * Collectors never throw, including on revoked proxies, throwing
  * getters and cyclic structures; validateSideRow throws TypeError for
  * shape problems and RangeError for out-of-range values.
@@ -60,6 +60,7 @@ import {
   SIDE_V2_WHITE_SPACE,
   SIDE_V2_WORD_BREAK,
   SIDE_V2_FLEX_BASIS_KIND,
+  addSideRowRuntime,
 } from './style-side-tables-core.mjs';
 // ---- Shared sub-shapes (canonical JS forms; all fields always present) ----
 // length:      { value: f32, unit: SIDE_V2_UNIT code }   (unit 0 = unset, value 0)
@@ -1707,4 +1708,27 @@ export function collectSideTablesErrors(tables) {
   } catch {
     return ['side tables: hostile input could not be validated'];
   }
+}
+
+/**
+ * Validate `row`, deduplicate it against the existing rows of `tables`
+ * (by canonical content), append a canonical deep copy when new, and
+ * return the stable 1-based u32 id (id 0 is reserved for none, matching
+ * the StyleRecord v2 ref-word convention). Equal rows always return the
+ * same id within one tables container. This is the strictly validating
+ * entry point; the runtime emitter uses `addSideRowRuntime` from
+ * `style-side-tables-core.mjs` (same dedup/id semantics, no schema
+ * validation pass).
+ *
+ * @param {object} tables container from createSideTables()
+ * @param {*} tableKind one of SIDE_TABLE_KIND
+ * @param {*} row typed row object (validated strictly)
+ * @returns {number} 1-based u32 id
+ */
+export function addSideRow(tables, tableKind, row) {
+  if (typeof tableKind !== 'string' || !OWN.call(SIDE_TABLE_INDEX, tableKind)) {
+    throw new TypeError(`addSideRow: unknown side table kind ${String(tableKind)}`);
+  }
+  validateSideRow(tableKind, row);
+  return addSideRowRuntime(tables, tableKind, row);
 }

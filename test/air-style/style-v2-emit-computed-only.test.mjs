@@ -26,7 +26,7 @@ import {
 import {
   decodeSideTablesV2,
   encodeSideTablesV2,
-} from '../../src/air-contracts/style-side-tables.mjs';
+} from '../../src/air-contracts/style-side-tables-codec.mjs';
 import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { doc, el } from './helpers.mjs';
 
