@@ -506,22 +506,24 @@ function validateMemoryValue(value, source) {
 }
 
 function currentMemoryBuffer(memory) {
-  const bufferRes = readProp(memory, 'buffer');
-  if (!bufferRes.ok) {
+  let buffer;
+  try {
+    buffer = memory.buffer;
+  } catch (error) {
     throw new StyleCoreAdapterError(
-      `style core adapter: memory.buffer getter threw: ${errorText(bufferRes.error)}`,
+      `style core adapter: memory.buffer getter threw: ${errorText(error)}`,
       STYLE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
-      { reason: 'buffer-getter', cause: bufferRes.error },
+      { reason: 'buffer-getter', cause: error },
     );
   }
-  if (!isArrayBufferLike(bufferRes.value, true)) {
+  if (!isArrayBufferLike(buffer, true)) {
     throw new StyleCoreAdapterError(
       'style core adapter: memory buffer must be a non-empty ArrayBuffer',
       STYLE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
       { reason: 'invalid-buffer' },
     );
   }
-  return bufferRes.value;
+  return buffer;
 }
 
 /**
@@ -1300,20 +1302,15 @@ function makeStyleCoreAdapter(binding) {
     }
   }
 
-  function invoke(name, args) {
-    try {
-      return fns[name].apply(exportsObj, args);
-    } catch (error) {
-      throw new StyleCoreAdapterError(
-        `style core adapter: ${name}() threw: ${errorText(error)}`,
-        STYLE_CORE_ADAPTER_ERROR.EXPORT_CALL_FAILED,
-        { operation: name, exportName: name, cause: error },
-      );
-    }
+  function exportCallError(name, error) {
+    return new StyleCoreAdapterError(
+      `style core adapter: ${name}() threw: ${errorText(error)}`,
+      STYLE_CORE_ADAPTER_ERROR.EXPORT_CALL_FAILED,
+      { operation: name, exportName: name, cause: error },
+    );
   }
 
-  function invokeU32(name, args) {
-    const raw = invoke(name, args);
+  function requireU32(name, raw) {
     if (typeof raw !== 'number' || !Number.isInteger(raw)) {
       throw abiViolation(
         `${name}() returned non-integer value ${typeof raw === 'number' ? String(raw) : typeof raw}`,
@@ -1323,20 +1320,60 @@ function makeStyleCoreAdapter(binding) {
     return raw >>> 0;
   }
 
+  function callU32_0(name) {
+    let raw;
+    try {
+      raw = fns[name].call(exportsObj);
+    } catch (error) {
+      throw exportCallError(name, error);
+    }
+    return requireU32(name, raw);
+  }
+
+  function callU32_1(name, a0) {
+    let raw;
+    try {
+      raw = fns[name].call(exportsObj, a0);
+    } catch (error) {
+      throw exportCallError(name, error);
+    }
+    return requireU32(name, raw);
+  }
+
+  function callU32_2(name, a0, a1) {
+    let raw;
+    try {
+      raw = fns[name].call(exportsObj, a0, a1);
+    } catch (error) {
+      throw exportCallError(name, error);
+    }
+    return requireU32(name, raw);
+  }
+
+  function callU32_3(name, a0, a1, a2) {
+    let raw;
+    try {
+      raw = fns[name].call(exportsObj, a0, a1, a2);
+    } catch (error) {
+      throw exportCallError(name, error);
+    }
+    return requireU32(name, raw);
+  }
+
   function bufferNow() {
     return currentMemoryBuffer(memory);
   }
 
   function writeInput(bytes) {
     const length = bytes.length;
-    const ptr = invokeU32('air_style_input_ensure', [length]);
+    const ptr = callU32_1('air_style_input_ensure', length);
     if (ptr === 0) {
       throw abiViolation(
         `air_style_input_ensure(${length}) returned pointer 0 (input staging failed closed: over the 64 MiB arena cap or allocation failure)`,
         { exportName: 'air_style_input_ensure', ptr, length, reason: 'input-ensure-failed' },
       );
     }
-    const currentPtr = invokeU32('air_style_input_ptr', []);
+    const currentPtr = callU32_0('air_style_input_ptr');
     if (ptr !== currentPtr) {
       throw abiViolation(
         `air_style_input_ptr() returned ${currentPtr} after air_style_input_ensure(${length}) returned ${ptr}`,
@@ -1361,20 +1398,20 @@ function makeStyleCoreAdapter(binding) {
       }
       view.set(bytes);
     }
-    return { ptr, length };
+    return ptr;
   }
 
   function readSessionOutputs(handle) {
-    const nodeCount = invokeU32('air_style_node_count', [handle]);
-    const recomputedCount = invokeU32('air_style_recomputed_count', [handle]);
-    const stylesPtr = invokeU32('air_style_styles_ptr', [handle]);
-    const errorsPtr = invokeU32('air_style_errors_ptr', [handle]);
-    const sidePtr = invokeU32('air_style_side_bytes_ptr', [handle]);
-    const sideLen = invokeU32('air_style_side_bytes_len', [handle]);
+    const nodeCount = callU32_1('air_style_node_count', handle);
+    const recomputedCount = callU32_1('air_style_recomputed_count', handle);
+    const stylesPtr = callU32_1('air_style_styles_ptr', handle);
+    const errorsPtr = callU32_1('air_style_errors_ptr', handle);
+    const sidePtr = callU32_1('air_style_side_bytes_ptr', handle);
+    const sideLen = callU32_1('air_style_side_bytes_len', handle);
 
     const buffer = bufferNow();
-    const records = [];
-    const errors = [];
+    const records = new Array(nodeCount);
+    const errors = new Array(nodeCount);
     if (nodeCount > 0) {
       const recordWords = nodeCount * STYLE_CORE_RECORD_WORDS;
       const recordBytes = recordWords * 4;
@@ -1423,8 +1460,8 @@ function makeStyleCoreAdapter(binding) {
         // M531: tag the row with its 0-based kernel node index (the exact
         // index the clip refbox map keys on) before it leaves the adapter.
         setStyleCoreRowIndex(row, i);
-        records.push(row);
-        errors.push(errorView[i] >>> 0);
+        records[i] = row;
+        errors[i] = errorView[i] >>> 0;
       }
     }
 
@@ -1447,9 +1484,9 @@ function makeStyleCoreAdapter(binding) {
       }
     }
 
-    const sideRowCounts = [];
+    const sideRowCounts = new Array(STYLE_CORE_SIDE_TABLE_COUNT);
     for (let kind = 0; kind < STYLE_CORE_SIDE_TABLE_COUNT; kind += 1) {
-      sideRowCounts.push(invokeU32('air_style_side_row_count', [handle, kind]));
+      sideRowCounts[kind] = callU32_2('air_style_side_row_count', handle, kind);
     }
 
     const nodeErrors = [];
@@ -1500,8 +1537,8 @@ function makeStyleCoreAdapter(binding) {
     function registerRules(bytes) {
       assertSession('registerRules');
       const input = normalizeBytes(bytes, 'rules');
-      const { ptr, length } = writeInput(input);
-      const status = invokeU32('air_style_register_rules', [handle, ptr, length]);
+      const ptr = writeInput(input);
+      const status = callU32_3('air_style_register_rules', handle, ptr, input.length);
       if (status !== 0) throw statusError('registerRules', status);
       resolved = false;
       return session;
@@ -1510,8 +1547,8 @@ function makeStyleCoreAdapter(binding) {
     function setTree(bytes) {
       assertSession('setTree');
       const input = normalizeBytes(bytes, 'tree');
-      const { ptr, length } = writeInput(input);
-      const status = invokeU32('air_style_set_tree', [handle, ptr, length]);
+      const ptr = writeInput(input);
+      const status = callU32_3('air_style_set_tree', handle, ptr, input.length);
       if (status !== 0) throw statusError('setTree', status);
       resolved = false;
       return session;
@@ -1520,7 +1557,7 @@ function makeStyleCoreAdapter(binding) {
     function resolve() {
       assertSession('resolve');
       resolved = false;
-      const status = invokeU32('air_style_resolve', [handle]);
+      const status = callU32_1('air_style_resolve', handle);
       if (status !== 0) throw statusError('resolve', status);
       resolved = true;
       return session;
@@ -1754,10 +1791,12 @@ function makeStyleCoreAdapter(binding) {
   function resolveOneShot(input, maybeTree, maybeOptions) {
     assertOpen('resolve');
     const parsed = parseResolveArgs(input, maybeTree, maybeOptions);
-    const missing = [];
-    if (!present(parsed.rules)) missing.push('rules');
-    if (!present(parsed.tree)) missing.push('tree');
-    if (missing.length > 0) {
+    const hasRules = present(parsed.rules);
+    const hasTree = present(parsed.tree);
+    if (!hasRules || !hasTree) {
+      const missing = [];
+      if (!hasRules) missing.push('rules');
+      if (!hasTree) missing.push('tree');
       throw new StyleCoreAdapterError(
         `style core adapter resolve requires ${missing.join(' and ')} bytes`,
         STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
