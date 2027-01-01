@@ -2,15 +2,24 @@
  * Pure CSS value token splitting leaves: splitValueTokens and splitTopLevel.
  * Pure string functions (no imports, no host globals, browser / wx safe);
  * shared by the air-style value parsers and re-exported by the air-style values module.
+ *
+ * Hotpath: results are memoized in module-level bounded Maps (<= CACHE_LIMIT entries
+ * each). Callers always receive a fresh shallow copy, so mutating a returned array
+ * cannot pollute the cache.
  */
 
-/**
- * Split whitespace-separated tokens while respecting parentheses and quotes.
- * @param {string} text
- * @returns {string[]}
- */
-export function splitValueTokens(text) {
-  if (typeof text !== 'string') return [];
+const CACHE_LIMIT = 512;
+const valueTokenCache = new Map();
+const topLevelCache = new Map();
+
+function cacheSet(cache, key, tokens) {
+  if (cache.size >= CACHE_LIMIT) {
+    cache.delete(cache.keys().next().value);
+  }
+  cache.set(key, tokens);
+}
+
+function splitValueTokensUncached(text) {
   const tokens = [];
   let cur = '';
   let depth = 0;
@@ -55,14 +64,7 @@ export function splitValueTokens(text) {
   return tokens;
 }
 
-/**
- * Split a string on a single-character separator at top level only.
- * @param {string} text
- * @param {string} sep
- * @returns {string[]}
- */
-export function splitTopLevel(text, sep) {
-  if (typeof text !== 'string') return [];
+function splitTopLevelUncached(text, sep) {
   const out = [];
   let cur = '';
   let depth = 0;
@@ -103,4 +105,35 @@ export function splitTopLevel(text, sep) {
   }
   out.push(cur);
   return out;
+}
+
+/**
+ * Split whitespace-separated tokens while respecting parentheses and quotes.
+ * @param {string} text
+ * @returns {string[]}
+ */
+export function splitValueTokens(text) {
+  if (typeof text !== 'string') return [];
+  const cached = valueTokenCache.get(text);
+  if (cached !== undefined) return cached.slice();
+  const tokens = splitValueTokensUncached(text);
+  cacheSet(valueTokenCache, text, tokens);
+  return tokens.slice();
+}
+
+/**
+ * Split a string on a single-character separator at top level only.
+ * @param {string} text
+ * @param {string} sep
+ * @returns {string[]}
+ */
+export function splitTopLevel(text, sep) {
+  if (typeof text !== 'string') return [];
+  if (typeof sep !== 'string') return splitTopLevelUncached(text, sep);
+  const key = `${sep.length}:${sep}${text}`;
+  const cached = topLevelCache.get(key);
+  if (cached !== undefined) return cached.slice();
+  const out = splitTopLevelUncached(text, sep);
+  cacheSet(topLevelCache, key, out);
+  return out.slice();
 }
