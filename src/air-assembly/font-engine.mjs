@@ -408,26 +408,54 @@ function memoStoreBounded(map, key, value, limit) {
 // anything else (objects/functions/symbols) returns null so the caller skips the memo
 // rather than risking a stale hit. Never throws on hostile values.
 function memoTag(value, depth = 0) {
-  if (value === undefined) return 'u';
   if (value === null) return 'l';
   const type = typeof value;
   if (type === 'string') return `s${value.length}:${value}`;
   if (type === 'number') return `n:${value}`;
   if (type === 'boolean') return value ? 'b1' : 'b0';
+  if (type === 'undefined') return 'u';
   if (type === 'bigint') return `g:${value}`;
   if (type !== 'object') return null;
   if (depth >= 2 || !isArrayValue(value)) return null;
-  const items = safeArrayValues(value);
-  let out = `a${items.length}:`;
-  for (let i = 0; i < items.length; i += 1) {
-    const tag = memoTag(items[i], depth + 1);
-    if (tag === null) return null;
-    out += `${tag.length}#${tag}`;
+  return arrayMemoTag(value, depth);
+}
+
+// Array tags are built straight off `value[i]` without the intermediate `safeArrayValues` copy
+// and per-item tag variables; the emitted `<length>#<itemTag>` form is identical to the
+// item-wise encoder. An unreadable element (throwing getter / proxy trap) skips the memo (null)
+// instead of serving a partial tag, and non-array objects / functions / symbols stay untaggable.
+function arrayMemoTag(value, depth) {
+  let length;
+  let out;
+  try {
+    length = value.length;
+    if (!Number.isSafeInteger(length) || length < 0) return null;
+    out = `a${length}:`;
+    for (let i = 0; i < length; i += 1) {
+      const item = value[i];
+      let tag;
+      if (item === null) tag = 'l';
+      else {
+        const type = typeof item;
+        if (type === 'string') tag = `s${item.length}:${item}`;
+        else if (type === 'number') tag = `n:${item}`;
+        else if (type === 'boolean') tag = item ? 'b1' : 'b0';
+        else if (type === 'undefined') tag = 'u';
+        else if (type === 'bigint') tag = `g:${item}`;
+        else if (type === 'object') {
+          tag = memoTag(item, depth + 1);
+          if (tag === null) return null;
+        } else return null;
+      }
+      out += `${tag.length}#${tag}`;
+    }
+  } catch (_tagError) {
+    return null;
   }
   return out;
 }
 
-// Fast primitive tag for the layout memo key: arrays fall through to the full memoTag encoder
+// Fast primitive tag for the layout memo key: arrays use the inlined `arrayMemoTag` encoder
 // and any other object/function/symbol returns null (the caller skips the cache).
 function layoutMemoValueTag(value) {
   if (value === null) return 'l';
@@ -1040,6 +1068,11 @@ function wordSpacingPx(value, fontSizePx) {
   return 0;
 }
 
+// Own enumerable data snapshot with `excludeKeys` filtered out. `Object.keys` covers both plain
+// and exotic objects in one call (own enumerable string keys only, so inherited/non-enumerable
+// fields of class instances and hostile proxies collapse to `{}` instead of throwing); the
+// exclusion lookup is skipped entirely when no set is supplied, and unreadable properties are
+// omitted rather than thrown.
 function safePlainCopy(source, excludeKeys) {
   const out = {};
   if (!source || typeof source !== 'object') return out;
@@ -1049,9 +1082,10 @@ function safePlainCopy(source, excludeKeys) {
   } catch (_keysError) {
     return out;
   }
+  const hasExclude = excludeKeys !== undefined && excludeKeys !== null;
   for (let i = 0; i < keys.length; i += 1) {
     const key = keys[i];
-    if (excludeKeys && excludeKeys.has(key)) continue;
+    if (hasExclude && excludeKeys.has(key)) continue;
     let value;
     try {
       value = source[key];
@@ -2874,10 +2908,19 @@ export function createAssemblyFontEngine(options = {}) {
     return true;
   }
 
+  // Reusable key-build scratch: slot arrays are cleared and refilled on every key build; the two
+  // value-buffer pairs are double-buffered (a build fills the pair the live snapshot does not
+  // reference, so the snapshot it replaces is never clobbered mid-compare), so building a key
+  // allocates no slot/value arrays at all.
+  const layoutMemoOptsSlots = new Array(LAYOUT_OPTS_KEYS.length);
+  const layoutMemoFontSlots = new Array(LAYOUT_FONT_KEYS.length);
+  const layoutMemoValsA = { opts: new Array(LAYOUT_OPTS_KEYS.length), font: new Array(LAYOUT_FONT_KEYS.length) };
+  const layoutMemoValsB = { opts: new Array(LAYOUT_OPTS_KEYS.length), font: new Array(LAYOUT_FONT_KEYS.length) };
+
   // Single-pass scalar fast path for the canonical layout memo key. Own plain-object fields are
   // encoded in the same positional `idx,<tagLength>:<tag>;` form as the generic encoder below,
   // but the key is built by direct concatenation while the previous-call snapshot values are
-  // filled in the same loop (the generic path walks both objects twice and joins a parts array).
+  // filled in the same pass through the reusable scratch buffers.
   // Returns the key string, `null` when the input must skip the cache, or `undefined` when the
   // generic encoder should handle the input instead (non-plain prototypes, exotic wordSpacing).
   function fastLayoutMemoKey(opts, font, wordSpacing) {
@@ -2896,8 +2939,17 @@ export function createAssemblyFontEngine(options = {}) {
     } catch (_fastKeyError) {
       return undefined;
     }
-    const optsVals = new Array(LAYOUT_OPTS_KEYS.length);
-    const optsSlots = new Array(LAYOUT_OPTS_KEYS.length);
+    const optsSlots = layoutMemoOptsSlots;
+    const fontSlots = layoutMemoFontSlots;
+    const pair = lastLayoutMemo !== null && lastLayoutMemo.optsVals === layoutMemoValsA.opts
+      ? layoutMemoValsB
+      : layoutMemoValsA;
+    const optsVals = pair.opts;
+    const fontVals = pair.font;
+    for (let i = 0; i < optsSlots.length; i += 1) optsSlots[i] = undefined;
+    for (let i = 0; i < fontSlots.length; i += 1) fontSlots[i] = undefined;
+    for (let i = 0; i < optsVals.length; i += 1) optsVals[i] = undefined;
+    for (let i = 0; i < fontVals.length; i += 1) fontVals[i] = undefined;
     let optsPresent = 0;
     for (let i = 0; i < optsKeys.length; i += 1) {
       const key = optsKeys[i];
@@ -2912,8 +2964,6 @@ export function createAssemblyFontEngine(options = {}) {
       optsVals[idx] = value !== null && typeof value === 'object' ? { tag } : value;
       optsPresent += 1;
     }
-    const fontVals = new Array(LAYOUT_FONT_KEYS.length);
-    const fontSlots = new Array(LAYOUT_FONT_KEYS.length);
     let fontPresent = 0;
     for (let i = 0; i < fontKeys.length; i += 1) {
       const key = fontKeys[i];
@@ -3156,10 +3206,14 @@ export function createAssemblyFontEngine(options = {}) {
       } catch (_textError) {
         raw = '';
       }
-      const s = style && typeof style === 'object' ? safePlainCopy(style) : {};
+      // `style` is read only through guarded per-key accessors below and `layoutFontSpec`
+      // (which reads through `safeGet` / fingerprint-guarded memo helpers), so no plain copy is
+      // taken: the previous `safePlainCopy(style)` duplicated the whole style record on every
+      // measure while no consumer ever mutated it.
+      const s = style && typeof style === 'object' ? style : {};
       const font = layoutFontSpec(s);
       const fontSizePx = font.sizePx;
-      const rawLineHeight = safeNumber(s.lineHeight, NaN);
+      const rawLineHeight = safeNumber(safeGet(s, 'lineHeight', undefined), NaN);
       const fontLineHeightPx = font.lineHeightPx !== null && font.lineHeightPx !== undefined
         && Number.isFinite(Number(font.lineHeightPx)) && Number(font.lineHeightPx) > 0
         ? Number(font.lineHeightPx)
@@ -3167,11 +3221,11 @@ export function createAssemblyFontEngine(options = {}) {
       const lineHeightPx = Number.isFinite(rawLineHeight) && rawLineHeight > 0
         ? rawLineHeight
         : (fontLineHeightPx !== null ? fontLineHeightPx : metricsLineHeightPx(font));
-      const letterSpacing = safeNumber(s.letterSpacing, 0);
-      const wordSpacing = wordSpacingPx(s.wordSpacing, fontSizePx);
-      const rawWhiteSpace = s.whiteSpace;
-      const rawTextAlign = s.textAlign;
-      const rawTextTransform = s.textTransform;
+      const letterSpacing = safeNumber(safeGet(s, 'letterSpacing', undefined), 0);
+      const wordSpacing = wordSpacingPx(safeGet(s, 'wordSpacing', undefined), fontSizePx);
+      const rawWhiteSpace = safeGet(s, 'whiteSpace', undefined);
+      const rawTextAlign = safeGet(s, 'textAlign', undefined);
+      const rawTextTransform = safeGet(s, 'textTransform', undefined);
       const opts = {
         text: raw,
         font,
@@ -3183,9 +3237,12 @@ export function createAssemblyFontEngine(options = {}) {
         textAlign: rawTextAlign === undefined || rawTextAlign === null ? 'left' : rawTextAlign,
         textTransform: rawTextTransform === undefined || rawTextTransform === null ? 'none' : rawTextTransform,
       };
-      const extraObj = extra && typeof extra === 'object' ? safePlainCopy(extra) : null;
+      // `extra` is read through guarded accessors as well (maxWidth, then width fallback), so no
+      // plain copy is taken; unreadable fields read as absent, matching the previous copy.
+      const extraObj = extra && typeof extra === 'object' ? extra : null;
       if (extraObj) {
-        const rawMaxWidth = extraObj.maxWidth !== undefined ? extraObj.maxWidth : extraObj.width;
+        const explicitMaxWidth = safeGet(extraObj, 'maxWidth', undefined);
+        const rawMaxWidth = explicitMaxWidth !== undefined ? explicitMaxWidth : safeGet(extraObj, 'width', undefined);
         const maxWidth = safeNumber(rawMaxWidth, NaN);
         if (Number.isFinite(maxWidth) && maxWidth > 0) opts.maxWidth = maxWidth;
       }
