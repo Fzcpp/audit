@@ -1035,15 +1035,8 @@ function computeItemPlan(normalizedText, preserveSpaces) {
   }
   if (lastVis >= 0) spacingAfter[lastVis] = 1;
 
-  // Structural view for boundary/tables (canBreakAtBoundary reads kind/cp/hidden).
-  const struct = new Array(n);
-  for (let i = 0; i < n; i += 1) {
-    struct[i] = {
-      kind: kind[i] === 2 ? 'hard-break' : (kind[i] === 1 ? 'space' : 'char'),
-      cp: cpArr[i],
-      hidden: hidden[i] === 1,
-    };
-  }
+  // Boundary/tables read the typed columns directly (kind/cp/hidden); no
+  // per-item structural object view is materialized.
   // 行尾禁则回退的 O(1) 查表（与 start 无关，按硬换行分段重置）：
   // - safeEndBefore[k]：trim 模式下 [段首, k) 内最后一个非空白非行尾禁则字符之后的索引；
   // - prevNonSpaceBefore[k] / openingClusterStart[j]：pre-wrap 跳过保留空白后的有效末字符，
@@ -1060,21 +1053,20 @@ function computeItemPlan(normalizedText, preserveSpaces) {
     for (let k = 0; k < n; k += 1) {
       safeEndBefore[k] = lastSafe + 1;
       prevNonSpaceBefore[k] = lastNonSpace;
-      const it = struct[k];
-      if (it.kind === 'hard-break') {
+      if (kind[k] === 2) {
         lastSafe = -1;
         lastNonSpace = -1;
         lastClusterStart = -1;
         continue;
       }
-      if (isSpaceLikeItem(it)) continue;
-      if (!isProhibitLineEnd(it.cp)) {
+      if (kind[k] === 1 || cpArr[k] === 0x09) continue;
+      if (!isProhibitLineEnd(cpArr[k])) {
         lastSafe = k;
         lastNonSpace = k;
         lastClusterStart = -1;
         continue;
       }
-      openingClusterStart[k] = (lastNonSpace >= 0 && isProhibitLineEnd(struct[lastNonSpace].cp) && lastClusterStart >= 0)
+      openingClusterStart[k] = (lastNonSpace >= 0 && isProhibitLineEnd(cpArr[lastNonSpace]) && lastClusterStart >= 0)
         ? lastClusterStart
         : k;
       lastClusterStart = openingClusterStart[k];
@@ -1089,14 +1081,14 @@ function computeItemPlan(normalizedText, preserveSpaces) {
   const nextNonSpaceFrom = new Int32Array(n + 1);
   nextNonSpaceFrom[n] = n;
   for (let k = n - 1; k >= 0; k -= 1) {
-    nextNonSpaceFrom[k] = isSpaceLikeItem(struct[k]) ? nextNonSpaceFrom[k + 1] : k;
+    nextNonSpaceFrom[k] = (kind[k] === 1 || cpArr[k] === 0x09) ? nextNonSpaceFrom[k + 1] : k;
   }
 
   // 每个边界 i 的软折行机会：与字体度量无关（只依赖码点/簇/空白模式），可随 plan 复用。
   const breakTables = { sameCluster, nextNonSpaceFrom, prevNonSpaceBefore };
   const breakable = new Uint8Array(n > 0 ? n - 1 : 0);
   for (let i = 0; i < n - 1; i += 1) {
-    breakable[i] = canBreakAtBoundary(struct, i, preserveSpaces, breakTables) ? 1 : 0;
+    breakable[i] = canBreakAtBoundary(kind, cpArr, hidden, i, preserveSpaces, breakTables) ? 1 : 0;
   }
 
   return {
@@ -1416,11 +1408,8 @@ function isCjkPunctuationCodePoint(cp) {
     || (cp >= 0xff61 && cp <= 0xff65);
 }
 
-// 空格与制表符同属可保留/可折叠空白（pre/pre-wrap 下制表符是 kind 'char' 但语义同空白）；
-// NBSP（U+00A0）与 WJ（U+2060/U+FEFF）是 GL/WJ 禁折字符，绝不算可折空白。
-function isSpaceLikeItem(item) {
-  return !!item && (item.kind === 'space' || item.cp === 0x09);
-}
+// 空格与制表符同属可保留/可折叠空白（pre/pre-wrap 下制表符是 kind 'char' 但语义同空白），
+// 断点判定直接由 typed 列（kind/cp）计算（kind===1 即 'space'、cp===0x09 制表符），不再构造逐项对象。
 
 // UAX #14 LB11/LB12：WJ（U+2060/U+FEFF）与 GL（U+00A0 NBSP）禁折字符
 function isNoBreakAroundCodePoint(cp) {
@@ -1430,74 +1419,80 @@ function isNoBreakAroundCodePoint(cp) {
 /**
  * 断点位于 item[i] 与 item[i+1] 之间是否允许软折行。sameCluster 与 nextNonSpaceFrom
  * 均在 layoutText 中 O(n) 预计算，单次判定 O(1)，绝无逐断点回溯扫描（长国旗串 O(n^2) 已消除）。
+ * 直接读 plan 的 typed 列 kind（0 char / 1 space / 2 hard-break）、cp 与 hidden，零对象分配。
  */
-function canBreakAtBoundary(items, i, preserveSpaces, tables) {
+function canBreakAtBoundary(kind, cpArr, hidden, i, preserveSpaces, tables) {
   const { sameCluster, nextNonSpaceFrom, prevNonSpaceBefore } = tables;
-  const left = items[i];
-  const right = items[i + 1];
-  if (!left || left.kind === 'hard-break') return false;
-  if (!right || right.kind === 'hard-break') return false;
+  const n = cpArr.length;
+  if (i >= n - 1) return false; // 左/右任一侧缺失或为硬换行边界：原语义 !left || !right
+  const leftKind = kind[i];
+  const rightKind = kind[i + 1];
+  if (leftKind === 2 || rightKind === 2) return false;
+  const leftCp = cpArr[i];
+  const rightCp = cpArr[i + 1];
+  const leftSpaceLike = leftKind === 1 || leftCp === 0x09;
+  const rightSpaceLike = rightKind === 1 || rightCp === 0x09;
   // 扩展字素簇内部禁折（UAX #14 LB9 + CSS Text 3 §1.3）：组合记号/SpacingMark/VS/emoji 修饰/标签字符、
   // ZWJ 序列、Hangul L+V/LV+T/LVT+T/L+L、Prepend、Indic 连字、RI 奇偶配对、Prepend×右字全部由同簇标记覆盖。
   if (sameCluster[i]) return false;
   // UAX #14 LB7 / LB8：不在 ZWSP 前断；ZWSP 后允许断（包括 ZWSP→CJK / emoji / 拉丁之间，但行首禁则标点除外）。
-  if (left.cp === 0x200b) {
-    if (isProhibitLineStart(right.cp) || isNonstarterCodePoint(right.cp)) return false;
-    return !isSpaceLikeItem(right);
+  if (leftCp === 0x200b) {
+    if (isProhibitLineStart(rightCp) || isNonstarterCodePoint(rightCp)) return false;
+    return !rightSpaceLike;
   }
-  if (right.cp === 0x200b) return false; // LB7 × ZWSP
+  if (rightCp === 0x200b) return false; // LB7 × ZWSP
   // UAX #14 LB11 / LB12 / LB12a：WJ 与 NBSP 两侧不断（含 NBSP→CJK、CJK→NBSP、WJ→CJK 等）
-  if (isNoBreakAroundCodePoint(left.cp) || isNoBreakAroundCodePoint(right.cp)) return false;
+  if (isNoBreakAroundCodePoint(leftCp) || isNoBreakAroundCodePoint(rightCp)) return false;
   // 走到此处说明 i 位于完整字素簇边界（!sameCluster[i]）：left 是左簇末字符、right 是右簇首字符，
-  // 因此直接检查 left.cp / right.cp 即可保证不把带组合记号的禁则标点从簇内切开。
+  // 因此直接检查 leftCp / rightCp 即可保证不把带组合记号的禁则标点从簇内切开。
   // 软连字符是唯一例外：其后允许断行（UAX #14 LB19a 类 × SA/BA），行尾由 buildRawLine
   // 把它替换为可见连字符字形；其余零宽格式符附着于前簇，不在其后制造折行。
-  if (left.hidden && left.cp !== 0x00ad) return false;
-  if (isSpaceLikeItem(left)) {
+  if (hidden[i] === 1 && leftCp !== 0x00ad) return false;
+  if (leftSpaceLike) {
     // LB17 B2 SP* × B2：间隔两侧首个非空白字符同为 B2 时，间隔内每个边界都禁折（不只最后一个空格）。
     const pj = prevNonSpaceBefore ? prevNonSpaceBefore[i] : -1;
-    if (pj >= 0 && isBreakBothCodePoint(items[pj].cp)) {
+    if (pj >= 0 && isBreakBothCodePoint(cpArr[pj])) {
       const nj = nextNonSpaceFrom ? nextNonSpaceFrom[i + 1] : i + 1;
-      if (nj < items.length && isBreakBothCodePoint(items[nj].cp)) return false;
+      if (nj < n && isBreakBothCodePoint(cpArr[nj])) return false;
     }
     if (!preserveSpaces) return true; // 空格后允许断行（含折行时裁掉空格）
     // pre / pre-wrap：保留空格也必须跳过后续连续空白看首个有效字符，禁止下一行以空白 + 行首禁则标点开头；
     const j = nextNonSpaceFrom[i + 1];
-    if (j >= items.length || items[j].kind === 'hard-break') return true;
-    return !isProhibitLineStart(items[j].cp) && !isNonstarterCodePoint(items[j].cp);
+    if (j >= n || kind[j] === 2) return true;
+    return !isProhibitLineStart(cpArr[j]) && !isNonstarterCodePoint(cpArr[j]);
   }
-  if (isSpaceLikeItem(right)) return false; // 空格前的断点不单独需要（空格后断等价且能含空格宽）
-  if (isProhibitLineStart(right.cp) || isNonstarterCodePoint(right.cp)) return false; // 行首禁则 / NS 不可起行
+  if (rightSpaceLike) return false; // 空格前的断点不单独需要（空格后断等价且能含空格宽）
+  if (isProhibitLineStart(rightCp) || isNonstarterCodePoint(rightCp)) return false; // 行首禁则 / NS 不可起行
   // 注：NS 之后允许断行（仅禁之前，如 ゃ|き 合法），故此处不查 left.cp 的 NS 属性。
-  if (isProhibitLineEnd(left.cp)) return false; // 行尾禁则
-  if (left.cp === 0x200d || isPrependCodePoint(left.cp)) return false; // LB8a ZWJ 后禁折（Prepend 后亦禁折）
+  if (isProhibitLineEnd(leftCp)) return false; // 行尾禁则
+  if (leftCp === 0x200d || isPrependCodePoint(leftCp)) return false; // LB8a ZWJ 后禁折（Prepend 后亦禁折）
   // 行首禁则闭合标点附着于前字：只有 CJK / 全角闭合标点之后才新建折行机会（如“你好，abc”），
   // 避免把 12:30、don’t、100%done、hello!world 或 URL 协议前缀等 ASCII 词内部切开。
-  if (isProhibitLineStart(left.cp)) {
-    if (isCjkPunctuationCodePoint(left.cp)) return true;
-    return isCjkBreakCodePoint(left.cp) || isCjkBreakCodePoint(right.cp)
-      || isEmojiCodePoint(left.cp) || isEmojiCodePoint(right.cp);
+  if (isProhibitLineStart(leftCp)) {
+    if (isCjkPunctuationCodePoint(leftCp)) return true;
+    return isCjkBreakCodePoint(leftCp) || isCjkBreakCodePoint(rightCp)
+      || isEmojiCodePoint(leftCp) || isEmojiCodePoint(rightCp);
   }
   // UAX #14 LB17 B2（EM DASH 等）：× B2 与 B2 × 两侧各允许断行（破折号前/后均可折），
   // 但 B2 SP* × B2：两个破折号之间（含仅空格间隔）不得断开。
-  if (isBreakBothCodePoint(left.cp) || isBreakBothCodePoint(right.cp)) {
-    if (isBreakBothCodePoint(left.cp) && isBreakBothCodePoint(right.cp)) return false;
+  if (isBreakBothCodePoint(leftCp) || isBreakBothCodePoint(rightCp)) {
+    if (isBreakBothCodePoint(leftCp) && isBreakBothCodePoint(rightCp)) return false;
     return true;
   }
   // UAX #14 BB：记号前可断、记号后不可断（× BB）——放在 BA 判定之前，
   // 保证 BB 记号永远开启新行且不留作行尾（M801）。
-  if (isBreakBeforeCodePoint(right.cp)) return true;
-  if (isBreakBeforeCodePoint(left.cp)) return false;
-  if (isCjkBreakCodePoint(left.cp) || isCjkBreakCodePoint(right.cp)) return true;
-  if (isEmojiCodePoint(left.cp) || isEmojiCodePoint(right.cp)) return true;
+  if (isBreakBeforeCodePoint(rightCp)) return true;
+  if (isBreakBeforeCodePoint(leftCp)) return false;
+  if (isCjkBreakCodePoint(leftCp) || isCjkBreakCodePoint(rightCp)) return true;
+  if (isEmojiCodePoint(leftCp) || isEmojiCodePoint(rightCp)) return true;
   // UAX #14 BA/HY/SY：连字符/斜杠/竖线后可断（LB15/LB18 类），但减号后接数字是负号而非断点
   // （-123 、2024-01-15 的日期连字符同样由 HY 类排除：HY × NU 禁折；Chrome 对长日期串
   // 亦不逐位折行，宁可整串溢出再由 emergency 断点兜底）；斜杠后若紧跟斜杠是 URL 协议
   // 前缀（冒号加双斜杠），整串不逐位折（仓库既有 M569 断言钉住该协议串整行保留）。
-  if (isBreakAfterCodePoint(left.cp)) {
-    if (left.cp === 0x002d && right.cp >= 0x30 && right.cp <= 0x39) return false;
-    if (left.cp === 0x002f && (right.cp === 0x002f || (i > 0 && items[i - 1].cp === 0x002f))) return false;
-    if (!isSpaceLikeItem(right)) return true;
+  if (isBreakAfterCodePoint(leftCp)) {
+    if (leftCp === 0x002d && rightCp >= 0x30 && rightCp <= 0x39) return false;
+    if (leftCp === 0x002f && (rightCp === 0x002f || (i > 0 && cpArr[i - 1] === 0x002f))) return false;
+    if (!rightSpaceLike) return true;
   }
   return false;
 }
