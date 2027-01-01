@@ -1585,6 +1585,246 @@ function v2ContentCacheStore(words, style) {
   });
 }
 
+const NORMALIZE_STYLE_V2_SIDEFORM_CACHE_MAX = 1024;
+// Bounded FIFO memo for rows whose normalization reads side tables. The key
+// combines the 128-word hash with an FNV-1a hash of every referenced row id,
+// row content, refBox and gradientRegistrySize; a hit is only accepted after
+// a full content compare against the stored snapshots (word snapshot, every
+// referenced side-row snapshot, resolved pool/interner values, refBox and
+// gradientRegistrySize). Entries hold copied snapshots only, never live row
+// or table references.
+const NORMALIZE_STYLE_V2_SIDEFORM_CACHE = new Map();
+const V2_SIDE_SNAPSHOT_UNSUPPORTED = Symbol('v2SideSnapshotUnsupported');
+
+function v2SideValueSnapshot(value, depth, seen) {
+  if (depth > 32) return V2_SIDE_SNAPSHOT_UNSUPPORTED;
+  if (value === null || value === undefined) return value;
+  const t = typeof value;
+  if (t === 'number' || t === 'string' || t === 'boolean') return value;
+  if (t !== 'object') return V2_SIDE_SNAPSHOT_UNSUPPORTED;
+  if (seen.has(value)) return V2_SIDE_SNAPSHOT_UNSUPPORTED;
+  if (Array.isArray(value)) {
+    seen.add(value);
+    const items = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      const item = v2SideValueSnapshot(value[i], depth + 1, seen);
+      if (item === V2_SIDE_SNAPSHOT_UNSUPPORTED) {
+        seen.delete(value);
+        return V2_SIDE_SNAPSHOT_UNSUPPORTED;
+      }
+      items[i] = item;
+    }
+    seen.delete(value);
+    return { tag: 'array', items };
+  }
+  if (ArrayBuffer.isView(value)) {
+    if (typeof value.length !== 'number') return V2_SIDE_SNAPSHOT_UNSUPPORTED;
+    const items = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) items[i] = value[i];
+    return {
+      tag: 'typed',
+      ctor: value.constructor && typeof value.constructor.name === 'string' ? value.constructor.name : '',
+      items,
+    };
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return V2_SIDE_SNAPSHOT_UNSUPPORTED;
+  seen.add(value);
+  const keys = Object.keys(value).sort();
+  const values = new Array(keys.length);
+  for (let i = 0; i < keys.length; i += 1) {
+    const item = v2SideValueSnapshot(value[keys[i]], depth + 1, seen);
+    if (item === V2_SIDE_SNAPSHOT_UNSUPPORTED) {
+      seen.delete(value);
+      return V2_SIDE_SNAPSHOT_UNSUPPORTED;
+    }
+    values[i] = item;
+  }
+  seen.delete(value);
+  return { tag: 'object', keys, values };
+}
+
+function v2SideValueSnapshotEqual(value, snapshot, depth) {
+  if (snapshot === V2_SIDE_SNAPSHOT_UNSUPPORTED) return false;
+  if (snapshot === null || snapshot === undefined || typeof snapshot !== 'object') {
+    return Object.is(value, snapshot);
+  }
+  if (snapshot.tag === 'array') {
+    if (!Array.isArray(value) || value.length !== snapshot.items.length) return false;
+    for (let i = 0; i < snapshot.items.length; i += 1) {
+      if (!v2SideValueSnapshotEqual(value[i], snapshot.items[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  if (snapshot.tag === 'typed') {
+    if (!ArrayBuffer.isView(value) || typeof value.length !== 'number') return false;
+    const ctor = value.constructor && typeof value.constructor.name === 'string' ? value.constructor.name : '';
+    if (ctor !== snapshot.ctor || value.length !== snapshot.items.length) return false;
+    for (let i = 0; i < snapshot.items.length; i += 1) {
+      if (!Object.is(value[i], snapshot.items[i])) return false;
+    }
+    return true;
+  }
+  if (snapshot.tag === 'object') {
+    if (value === null || typeof value !== 'object' || Array.isArray(value) || ArrayBuffer.isView(value)) return false;
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return false;
+    const keys = Object.keys(value);
+    if (keys.length !== snapshot.keys.length) return false;
+    for (let i = 0; i < snapshot.keys.length; i += 1) {
+      const key = snapshot.keys[i];
+      if (!Object.prototype.hasOwnProperty.call(value, key)) return false;
+      if (!v2SideValueSnapshotEqual(value[key], snapshot.values[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function v2SideHashValue(hash, value, depth, seen) {
+  let h = hash;
+  const mix = (v) => { h = Math.imul(h ^ (v >>> 0), 0x01000193) >>> 0; };
+  const mixString = (text) => {
+    mix(text.length);
+    for (let i = 0; i < text.length; i += 1) mix(text.charCodeAt(i));
+  };
+  if (depth > 32) { mix(0x51ed270b); return h; }
+  if (value === null) { mix(0x01); return h; }
+  if (value === undefined) { mix(0x02); return h; }
+  const t = typeof value;
+  if (t === 'number') { mix(0x10); mixString(String(value)); return h; }
+  if (t === 'string') { mix(0x11); mixString(value); return h; }
+  if (t === 'boolean') { mix(value ? 0x12 : 0x13); return h; }
+  if (t !== 'object') { mix(0x14); return h; }
+  if (seen.has(value)) { mix(0x15); return h; }
+  if (Array.isArray(value)) {
+    seen.add(value);
+    mix(0x20); mix(value.length);
+    for (let i = 0; i < value.length; i += 1) h = v2SideHashValue(h, value[i], depth + 1, seen);
+    seen.delete(value);
+    return h;
+  }
+  if (ArrayBuffer.isView(value)) {
+    mix(0x21);
+    mixString(value.constructor && typeof value.constructor.name === 'string' ? value.constructor.name : '');
+    if (typeof value.length !== 'number') { mix(0xffffffff); return h; }
+    mix(value.length);
+    for (let i = 0; i < value.length; i += 1) h = v2SideHashValue(h, value[i], depth + 1, seen);
+    return h;
+  }
+  seen.add(value);
+  mix(0x22);
+  const keys = Object.keys(value).sort();
+  mix(keys.length);
+  for (let i = 0; i < keys.length; i += 1) {
+    mixString(keys[i]);
+    h = v2SideHashValue(h, value[keys[i]], depth + 1, seen);
+  }
+  seen.delete(value);
+  return h;
+}
+
+function v2SideFormCacheKey(words, rows, refBox, gradLen) {
+  const wordsHash = v2WordsHash(words);
+  let hash = 0x811c9dc5;
+  const mix = (v) => { hash = Math.imul(hash ^ (v >>> 0), 0x01000193) >>> 0; };
+  mix(gradLen);
+  if (refBox === undefined) {
+    mix(0x1);
+  } else {
+    mix(0x2);
+    mix(refBox.length);
+    for (let i = 0; i < refBox.length; i += 1) mix(refBox.charCodeAt(i));
+  }
+  const seen = new Set();
+  for (const kind of SIDE_TABLE_KIND) {
+    const state = rows[kind];
+    mix(state.id);
+    if (state.row !== null) hash = v2SideHashValue(hash, state.row, 0, seen);
+  }
+  return `${wordsHash}:${hash >>> 0}`;
+}
+
+function v2SideFormCacheLookup(words, rows, tables, refBox, gradLen) {
+  const key = v2SideFormCacheKey(words, rows, refBox, gradLen);
+  const entry = NORMALIZE_STYLE_V2_SIDEFORM_CACHE.get(key);
+  if (entry === undefined) return undefined;
+  if (!v2WordsSnapshotEqual(words, entry.words)) return undefined;
+  if (entry.gradLen !== gradLen) return undefined;
+  if (entry.refBox !== refBox) return undefined;
+  for (let i = 0; i < SIDE_TABLE_KIND.length; i += 1) {
+    const state = rows[SIDE_TABLE_KIND[i]];
+    if (entry.ids[i] !== state.id) return undefined;
+    const snapshot = entry.rowSnapshots[i];
+    if (snapshot === null) {
+      if (state.row !== null) return undefined;
+      continue;
+    }
+    if (state.row === null) return undefined;
+    if (!v2SideValueSnapshotEqual(state.row, snapshot, 0)) return undefined;
+  }
+  for (let i = 0; i < entry.deps.length; i += 1) {
+    const dep = entry.deps[i];
+    if (dep.type === 'interner') {
+      if (v2InternerValue(tables, dep.bucket, dep.id) !== dep.value) return undefined;
+    } else if (dep.type === 'tableRow') {
+      const table = tables ? tables[dep.bucket] : null;
+      const current = Array.isArray(table) ? table[dep.index] : undefined;
+      if (!v2SideValueSnapshotEqual(current, dep.snapshot, 0)) return undefined;
+    }
+  }
+  return entry;
+}
+
+function v2SideFormCacheStore(words, rows, tables, refBox, gradLen, deps, style) {
+  const ids = new Array(SIDE_TABLE_KIND.length);
+  const rowSnapshots = new Array(SIDE_TABLE_KIND.length);
+  for (let i = 0; i < SIDE_TABLE_KIND.length; i += 1) {
+    const state = rows[SIDE_TABLE_KIND[i]];
+    ids[i] = state.id;
+    if (state.row === null) {
+      rowSnapshots[i] = null;
+      continue;
+    }
+    const snapshot = v2SideValueSnapshot(state.row, 0, new Set());
+    if (snapshot === V2_SIDE_SNAPSHOT_UNSUPPORTED) return false;
+    rowSnapshots[i] = snapshot;
+  }
+  const depEntries = [];
+  for (let i = 0; i < deps.length; i += 1) {
+    const dep = deps[i];
+    if (dep.type === 'interner') {
+      depEntries.push({
+        type: 'interner',
+        bucket: dep.bucket,
+        id: dep.id,
+        value: v2InternerValue(tables, dep.bucket, dep.id),
+      });
+      continue;
+    }
+    const table = tables ? tables[dep.bucket] : null;
+    const current = Array.isArray(table) ? table[dep.index] : undefined;
+    const snapshot = v2SideValueSnapshot(current, 0, new Set());
+    if (snapshot === V2_SIDE_SNAPSHOT_UNSUPPORTED) return false;
+    depEntries.push({ type: 'tableRow', bucket: dep.bucket, index: dep.index, snapshot });
+  }
+  const key = v2SideFormCacheKey(words, rows, refBox, gradLen);
+  if (!NORMALIZE_STYLE_V2_SIDEFORM_CACHE.has(key)
+    && NORMALIZE_STYLE_V2_SIDEFORM_CACHE.size >= NORMALIZE_STYLE_V2_SIDEFORM_CACHE_MAX) {
+    NORMALIZE_STYLE_V2_SIDEFORM_CACHE.delete(NORMALIZE_STYLE_V2_SIDEFORM_CACHE.keys().next().value);
+  }
+  NORMALIZE_STYLE_V2_SIDEFORM_CACHE.set(key, {
+    words: words.slice(),
+    ids,
+    rowSnapshots,
+    refBox,
+    gradLen,
+    deps: depEntries,
+    style: cloneNormalizedV2Style(style),
+  });
+  return true;
+}
+
 /**
  * Normalize one 128-word StyleRecord v2 row plus side tables with NO v1 record.
  * `v2ctxInput` accepts a 128-word Uint32Array or a `{ words, tables }` context
@@ -1592,12 +1832,16 @@ function v2ContentCacheStore(words, style) {
  * shapes accepted by `normalizeStyleV2Context`). Throws
  * `StyleRecordV2NormalizeError` (or the wrapped `StyleRecordV2DecodeError`
  * cause) on any invalid row, ref, table or unsupported value.
- * Only rows that read no side-table content (rev0/rev1, all side ref words
- * zero, no clip refBox tag) are memoized, in a bounded 1024-entry FIFO cache
- * keyed by the 128-word content; every call returns a fresh top-level shallow
- * copy (small numeric arrays copied; deeper containers shared read-only).
- * Rows with side-table refs are always recomputed from the live tables so an
- * in-place row/pool edit can never serve a stale style.
+ * Rows that read no side-table content (rev0/rev1, all side ref words zero,
+ * no clip refBox tag) are memoized in a bounded 1024-entry FIFO cache keyed by
+ * the 128-word content; rows with side-table refs are memoized in a separate
+ * bounded 1024-entry FIFO cache keyed by the word hash plus an FNV-1a hash of
+ * every referenced row/input. A side-ref cache hit is only accepted after a
+ * full content compare: word snapshot, every referenced side-row snapshot
+ * (deep), resolved interner/pool values, refBox and gradientRegistrySize, so
+ * an in-place row, pool or table edit can never serve a stale style.
+ * Every call returns a fresh top-level shallow copy (small numeric arrays
+ * copied; deeper containers shared read-only).
  */
 export function normalizeStyleRecordV2Only(v2ctxInput) {
   const ctx = normalizeStyleV2Context(v2ctxInput);
@@ -1629,6 +1873,21 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
 
   const rows = {};
   for (const kind of SIDE_TABLE_KIND) rows[kind] = v2SideRowOf(words, tables, kind);
+
+  const gradLen = tables && Array.isArray(tables.gradients) ? tables.gradients.length : -1;
+  const sideDeps = [];
+  const recordInterner = (bucket, id) => {
+    if (!Number.isInteger(id) || id <= 0) return;
+    sideDeps.push({ type: 'interner', bucket, id });
+  };
+  const recordTableRow = (bucket, index) => {
+    if (!Number.isInteger(index) || index < 0) return;
+    sideDeps.push({ type: 'tableRow', bucket, index });
+  };
+  if (!tableIndependent) {
+    const sideEntry = v2SideFormCacheLookup(words, rows, tables, refBox, gradLen);
+    if (sideEntry !== undefined) return cloneNormalizedV2Style(sideEntry.style);
+  }
 
   let expectedTransformPctFlags = 0;
   if (rows.transforms.id !== 0) {
@@ -1917,6 +2176,7 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
       );
     }
     if (familyId !== 0) {
+      recordInterner('fontFamilies', familyId);
       const familyCss = v2InternerValue(tables, 'fontFamilies', familyId);
       if (typeof familyCss !== 'string' || familyCss === '') {
         throw new StyleRecordV2NormalizeError(
@@ -2004,6 +2264,25 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   const backgroundLayersState = rows.backgroundLayers;
   let backgroundLayersMeta;
   if (backgroundLayersState.id !== 0) {
+    const bgLayers = Array.isArray(backgroundLayersState.row.layers) ? backgroundLayersState.row.layers : [];
+    for (let i = 0; i < bgLayers.length; i += 1) {
+      const layer = bgLayers[i];
+      if (!layer || typeof layer !== 'object') continue;
+      const layerKind = layer.kind >>> 0;
+      if (layerKind === SIDE_V2_BG_LAYER_KIND.gradient) {
+        const gradientId = layer.gradientRef >>> 0;
+        if (gradientId !== 0) recordTableRow('gradients', gradientId - 1);
+      } else if (layerKind === SIDE_V2_BG_LAYER_KIND.image) {
+        const imageId = layer.imageRef >>> 0;
+        if (imageId !== 0) {
+          recordTableRow('images', imageId - 1);
+          const imageTable = tables && Array.isArray(tables.images) ? tables.images : null;
+          const imageRow = imageTable ? imageTable[imageId - 1] : null;
+          const resourceId = imageRow && imageRow.resourceId !== undefined ? (imageRow.resourceId >>> 0) : 0;
+          if (resourceId !== 0) recordInterner('resources', resourceId);
+        }
+      }
+    }
     const layers = legacyBackgroundLayersFromV2Row(backgroundLayersState.row, tables);
     if (layers === undefined) {
       if (!v2BackgroundLayersRowStructurallyValid(backgroundLayersState.row, tables)) {
@@ -2043,6 +2322,13 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   const filtersState = rows.filters;
   let filter = [];
   if (filtersState.id !== 0) {
+    const filterSteps = Array.isArray(filtersState.row.steps) ? filtersState.row.steps : [];
+    for (let i = 0; i < filterSteps.length; i += 1) {
+      const step = filterSteps[i];
+      if (step && typeof step === 'object' && V2_FILTER_TYPE_NAME.get(step.kind >>> 0) === 'url') {
+        recordInterner('resources', step.resourceId >>> 0);
+      }
+    }
     const chain = v2FilterChainFromRow(filtersState.row, tables);
     if (chain === null) {
       throw new StyleRecordV2NormalizeError(
@@ -2057,6 +2343,13 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   let backdropFilter = [];
   let backdropBlur = 0;
   if (backdropState.id !== 0) {
+    const backdropSteps = Array.isArray(backdropState.row.steps) ? backdropState.row.steps : [];
+    for (let i = 0; i < backdropSteps.length; i += 1) {
+      const step = backdropSteps[i];
+      if (step && typeof step === 'object' && V2_FILTER_TYPE_NAME.get(step.kind >>> 0) === 'url') {
+        recordInterner('resources', step.resourceId >>> 0);
+      }
+    }
     const chain = v2FilterChainFromRow(backdropState.row, tables);
     if (chain === null) {
       throw new StyleRecordV2NormalizeError(
@@ -2097,6 +2390,7 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     if (resourceId === 0) {
       imageMeta = { available: true, url: null };
     } else {
+      recordInterner('resources', resourceId);
       const url = v2InternerValue(tables, 'resources', resourceId);
       if (typeof url !== 'string' || url === '') {
         throw new StyleRecordV2NormalizeError(
@@ -2118,6 +2412,18 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   if (animationsState.id !== 0) {
     const row = animationsState.row;
     const entriesEmpty = Array.isArray(row.entries) && row.entries.length === 0;
+    if (!entriesEmpty && Array.isArray(row.entries)) {
+      for (let i = 0; i < row.entries.length; i += 1) {
+        const entry = row.entries[i];
+        if (!entry || typeof entry !== 'object') continue;
+        const entryKind = entry.entryKind >>> 0;
+        if (entryKind === SIDE_V2_ANIMATION_ENTRY_KIND.animation) {
+          recordInterner('keyframes', entry.keyframesRef >>> 0);
+        } else if (entryKind === SIDE_V2_ANIMATION_ENTRY_KIND.transition) {
+          recordInterner('properties', entry.propertyId >>> 0);
+        }
+      }
+    }
     const decoded = entriesEmpty ? null : v2AnimationStyleFromRow(row, tables);
     if (!entriesEmpty && decoded === null) {
       throw new StyleRecordV2NormalizeError(
@@ -2133,6 +2439,9 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     }
   }
 
+  if (rev1 && rev1.textGradientRef !== 0 && rev1.textGradientRef !== undefined) {
+    recordTableRow('gradients', (rev1.textGradientRef >>> 0) - 1);
+  }
   const rev2Extras = v2Rev2ExtrasStyleFields(rev1, tables, { bgColor, color, radius });
 
   const style = {
@@ -2210,6 +2519,10 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     image: imageMeta,
     animationStyle: animationStyleMeta,
   });
-  if (tableIndependent) v2ContentCacheStore(words, style);
-  return style;
+  if (tableIndependent) {
+    v2ContentCacheStore(words, style);
+    return style;
+  }
+  v2SideFormCacheStore(words, rows, tables, refBox, gradLen, sideDeps, style);
+  return cloneNormalizedV2Style(style);
 }
