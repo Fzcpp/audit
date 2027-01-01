@@ -285,7 +285,7 @@ test('plain hook pseudo styles inherit origin typography and default to inline d
   }
 });
 
-test('plain hook pseudo styles inherit origin font-family', { todo: 'kernel pseudo carrier gap: originInheritedStyle (src/air-assembly/pseudo-elements.mjs) reads entry.effective/_lookupSideEntry which the kernel resolver view omits, so the kernel side-table fontFamilies ["monospace"] never reaches the plain-hook pseudo style; filed as finding' }, () => {
+test('plain hook pseudo styles inherit origin font-family', () => {
   const resolver = createKernelTestHarness([
     {
       selector: '.badge',
