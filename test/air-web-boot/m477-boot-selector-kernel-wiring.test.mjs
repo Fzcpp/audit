@@ -349,8 +349,15 @@ test('M477 real-assembly kernel-mode boot: kernel selector parse/query, renderin
     const runtimeHandle = boot.runtimeHandle;
     assert.ok(runtimeHandle, 'real assembly handle exposed');
     assert.equal(boot.getDiagnostics().state, 'ready', 'boot reaches ready despite legacy mode keys');
-    assert.equal(runtimeHandle.styleKernelMode, 'kernel', 'kernel style resolver active');
-    assert.equal(runtimeHandle.renderPlanMode, 'kernel', 'kernel render-plan mode active');
+    assert.equal('styleKernelMode' in runtimeHandle, false, 'handle exposes no styleKernelMode getter');
+    assert.equal('renderPlanMode' in runtimeHandle, false, 'handle exposes no renderPlanMode getter');
+    assert.equal('styleKernelMode' in runtimeHandle.runtime, false, 'runtime exposes no styleKernelMode getter');
+    assert.equal('renderPlanMode' in runtimeHandle.runtime, false, 'runtime exposes no renderPlanMode getter');
+    assert.equal(runtimeHandle.styleResolver.name, 'style-kernel-resolver', 'kernel style resolver view active');
+    assert.equal(runtimeHandle.styleResolver.mode, 'unified-core', 'kernel resolver bound to the unified core');
+    assert.ok(runtimeHandle.styleKernelFacade, 'kernel style facade exposed');
+    assert.ok(runtimeHandle.runtime.renderPlanCore, 'kernel render-plan core adapter bound');
+    assert.equal(runtimeHandle.runtime.renderPlanCore.mode, 'core', 'render-plan adapter is the kernel core adapter');
     assert.ok(counts.parses > 0, 'kernel selector parse ran even with legacy styleKernelMode js');
 
     const frame = runtimeHandle.renderFrame(16);
@@ -367,7 +374,8 @@ test('M477 real-assembly kernel-mode boot: kernel selector parse/query, renderin
     // `.box{width:120px;height:40px;background:#ff0000}`.
     const resolver = runtimeHandle.styleResolver;
     assert.ok(resolver, 'style resolver exposed');
-    assert.equal(resolver.styleKernelMode, 'kernel');
+    assert.equal('styleKernelMode' in resolver, false, 'kernel resolver view exposes no styleKernelMode getter');
+    assert.equal(resolver.name, 'style-kernel-resolver');
     assert.equal(resolver.mode, 'unified-core');
     assert.equal(resolver.recordWords, 128);
     assert.equal(typeof resolver.setSelectorParser, 'undefined', 'kernel resolver view has no JS parser injection');
