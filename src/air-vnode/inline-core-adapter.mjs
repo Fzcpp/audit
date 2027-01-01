@@ -18,6 +18,15 @@
  *     `TextEncoder`), staged in the shared Style slot window via
  *     `air_style_input_ensure`; `memory.buffer` is re-read after every ensure
  *     / kernel call (views are rebuilt, never cached across calls);
+ *   - inline style encoding is memoized (INLINEDECODEMEMO): the packed UTF-8
+ *     windows for 1..3 string tuples are kept in a bounded exact-string-keyed
+ *     FIFO cache whose bytes live only in JS heap memory (never on
+ *     `wasm.memory.buffer`). Cached bytes are read-only: staging copies them
+ *     into the freshly re-read wasm memory view after `air_style_input_ensure`
+ *     (memory.grow safe) and never hands the cached array to wasm or callers.
+ *     Lone-surrogate inputs always fail closed before any cache insert.
+ *     `getInlineCoreAdapterEncodeCacheStats` / `clearInlineCoreAdapterEncodeCache`
+ *     expose the bounded occupancy and reset it for diagnostics/tests;
  *   - output entry records use the stride-8 u32 layout
  *     `[nameOff, nameLen, valueOff, valueLen, prioOff, prioLen, flags, 0]`
  *     into the UTF-8 string pool; flags bit0 = important, bit1 = custom.
@@ -185,6 +194,13 @@ function malformedOutput(message, details) {
  * Shared scratch staging window: hot calls encode 1..3 UTF-8 strings straight
  * into this reusable buffer (no per-call number arrays or Uint8Array blobs),
  * then copy the packed window into the wasm Style slot in one memmove.
+ *
+ * INLINEDECODEMEMO: repeated inline-style tuples reuse their packed UTF-8
+ * window from a bounded module-level memo keyed by the exact strings (nested
+ * Maps, no concatenated keys; FIFO eviction with entry and byte budgets).
+ * Cached `Uint8Array` bytes are plain JS-heap allocations (never views on
+ * `wasm.memory.buffer`), are never mutated after creation, and are only ever
+ * copied into the latest wasm memory view inside `stageEncoded`.
  */
 const INLINE_SCRATCH_RETAIN_LIMIT = 65536;
 const MAX_ENCODED_SPANS = 4;
@@ -193,6 +209,150 @@ const encodedSpanOffsets = new Uint32Array(MAX_ENCODED_SPANS);
 const encodedSpanLengths = new Uint32Array(MAX_ENCODED_SPANS);
 let encodedWindow = null;
 let encodedWindowBytes = 0;
+
+const INLINE_ENCODE_CACHE_LIMIT = 256;
+const INLINE_ENCODE_CACHE_BYTE_LIMIT = 2 * 1024 * 1024;
+const INLINE_ENCODE_CACHE_MAX_ENTRY_BYTES = 256 * 1024;
+const singleEncodeCache = new Map();
+const pairEncodeCache = new Map();
+const tripleEncodeCache = new Map();
+const encodeCacheFifo = [];
+let encodeCacheEntries = 0;
+let encodeCacheBytes = 0;
+const encodeCacheCounters = { hits: 0, misses: 0, stores: 0, evictions: 0, skips: 0 };
+
+function encodeCacheLookup(s0, s1, s2, count) {
+  let entry;
+  if (count === 1) {
+    entry = singleEncodeCache.get(s0);
+  } else if (count === 2) {
+    const inner = pairEncodeCache.get(s0);
+    if (inner !== undefined) entry = inner.get(s1);
+  } else {
+    const mid = tripleEncodeCache.get(s0);
+    if (mid !== undefined) {
+      const inner = mid.get(s1);
+      if (inner !== undefined) entry = inner.get(s2);
+    }
+  }
+  if (entry === undefined) {
+    encodeCacheCounters.misses += 1;
+    return null;
+  }
+  encodeCacheCounters.hits += 1;
+  return entry;
+}
+
+function evictOldestEncodeEntry() {
+  const record = encodeCacheFifo.shift();
+  if (record === undefined) return;
+  if (record.count === 1) {
+    singleEncodeCache.delete(record.s0);
+  } else if (record.count === 2) {
+    const inner = pairEncodeCache.get(record.s0);
+    if (inner !== undefined) {
+      inner.delete(record.s1);
+      if (inner.size === 0) pairEncodeCache.delete(record.s0);
+    }
+  } else {
+    const mid = tripleEncodeCache.get(record.s0);
+    if (mid !== undefined) {
+      const inner = mid.get(record.s1);
+      if (inner !== undefined) {
+        inner.delete(record.s2);
+        if (inner.size === 0) mid.delete(record.s1);
+      }
+      if (mid.size === 0) tripleEncodeCache.delete(record.s0);
+    }
+  }
+  encodeCacheEntries -= 1;
+  encodeCacheBytes -= record.nbytes;
+  encodeCacheCounters.evictions += 1;
+}
+
+function encodeCacheStore(s0, s1, s2, count, bytes, l0, l1, l2) {
+  const nbytes = bytes.length;
+  if (nbytes === 0 || nbytes > INLINE_ENCODE_CACHE_MAX_ENTRY_BYTES) {
+    encodeCacheCounters.skips += 1;
+    return null;
+  }
+  while (encodeCacheFifo.length > 0
+    && (encodeCacheEntries >= INLINE_ENCODE_CACHE_LIMIT
+      || encodeCacheBytes + nbytes > INLINE_ENCODE_CACHE_BYTE_LIMIT)) {
+    evictOldestEncodeEntry();
+  }
+  if (encodeCacheEntries >= INLINE_ENCODE_CACHE_LIMIT
+    || encodeCacheBytes + nbytes > INLINE_ENCODE_CACHE_BYTE_LIMIT) {
+    encodeCacheCounters.skips += 1;
+    return null;
+  }
+  const entry = { bytes, l0, l1, l2 };
+  if (count === 1) {
+    singleEncodeCache.set(s0, entry);
+  } else if (count === 2) {
+    let inner = pairEncodeCache.get(s0);
+    if (inner === undefined) {
+      inner = new Map();
+      pairEncodeCache.set(s0, inner);
+    }
+    inner.set(s1, entry);
+  } else {
+    let mid = tripleEncodeCache.get(s0);
+    if (mid === undefined) {
+      mid = new Map();
+      tripleEncodeCache.set(s0, mid);
+    }
+    let inner = mid.get(s1);
+    if (inner === undefined) {
+      inner = new Map();
+      mid.set(s1, inner);
+    }
+    inner.set(s2, entry);
+  }
+  encodeCacheFifo.push({ count, s0, s1, s2, nbytes });
+  encodeCacheEntries += 1;
+  encodeCacheBytes += nbytes;
+  encodeCacheCounters.stores += 1;
+  return entry;
+}
+
+/**
+ * Diagnostics for the bounded inline encode memo (INLINEDECODEMEMO): live
+ * entry/byte occupancy, FIFO limits and cumulative hit/miss/store counters.
+ */
+export function getInlineCoreAdapterEncodeCacheStats() {
+  return {
+    entries: encodeCacheEntries,
+    bytes: encodeCacheBytes,
+    entryLimit: INLINE_ENCODE_CACHE_LIMIT,
+    byteLimit: INLINE_ENCODE_CACHE_BYTE_LIMIT,
+    maxEntryBytes: INLINE_ENCODE_CACHE_MAX_ENTRY_BYTES,
+    hits: encodeCacheCounters.hits,
+    misses: encodeCacheCounters.misses,
+    stores: encodeCacheCounters.stores,
+    evictions: encodeCacheCounters.evictions,
+    skips: encodeCacheCounters.skips,
+  };
+}
+
+/**
+ * Drop every cached encoded inline-style tuple and reset the memo counters
+ * (diagnostics/test helper; cached bytes are pure JS-heap values, never wasm
+ * views).
+ */
+export function clearInlineCoreAdapterEncodeCache() {
+  singleEncodeCache.clear();
+  pairEncodeCache.clear();
+  tripleEncodeCache.clear();
+  encodeCacheFifo.length = 0;
+  encodeCacheEntries = 0;
+  encodeCacheBytes = 0;
+  encodeCacheCounters.hits = 0;
+  encodeCacheCounters.misses = 0;
+  encodeCacheCounters.stores = 0;
+  encodeCacheCounters.evictions = 0;
+  encodeCacheCounters.skips = 0;
+}
 
 function scratchForBytes(minBytes) {
   if (minBytes <= inlineEncodeScratch.length) return inlineEncodeScratch;
@@ -259,31 +419,71 @@ function encodeIntoScratch(buf, pos, str, operation) {
 /**
  * Pack 1..3 strings into the shared scratch window with 4-byte aligned spans,
  * recording offsets/lengths in module arrays (no per-call containers).
+ * Repeated tuples reuse their packed UTF-8 window from the bounded encode memo
+ * (read-only JS-heap bytes; staging copies them into the freshly re-read wasm
+ * memory view, so wasm memory.grow never leaves stale views).
  */
 function encodeSpans(s0, s1, s2, count, operation) {
+  const cacheable = count >= 1 && count <= 3;
+  if (cacheable) {
+    const cached = encodeCacheLookup(s0, s1, s2, count);
+    if (cached !== null) {
+      encodedWindow = cached.bytes;
+      encodedWindowBytes = cached.bytes.length;
+      encodedSpanOffsets[0] = 0;
+      encodedSpanLengths[0] = cached.l0;
+      if (count > 1) {
+        const off1 = (cached.l0 + 3) & ~3;
+        encodedSpanOffsets[1] = off1;
+        encodedSpanLengths[1] = cached.l1;
+        if (count > 2) {
+          encodedSpanOffsets[2] = (off1 + cached.l1 + 3) & ~3;
+          encodedSpanLengths[2] = cached.l2;
+        }
+      }
+      return;
+    }
+  }
   let bound = s0.length * 3 + 4;
   if (count > 1) bound += s1.length * 3 + 4;
   if (count > 2) bound += s2.length * 3 + 4;
   const buf = scratchForBytes(bound);
   let pos = encodeIntoScratch(buf, 0, s0, operation);
+  const l0 = pos;
   encodedSpanOffsets[0] = 0;
-  encodedSpanLengths[0] = pos;
+  encodedSpanLengths[0] = l0;
   pos = (pos + 3) & ~3;
+  let l1 = 0;
+  let off1 = 0;
   if (count > 1) {
-    const off = pos;
-    pos = encodeIntoScratch(buf, pos, s1, operation);
-    encodedSpanOffsets[1] = off;
-    encodedSpanLengths[1] = pos - off;
-    pos = (pos + 3) & ~3;
+    off1 = pos;
+    const end1 = encodeIntoScratch(buf, off1, s1, operation);
+    l1 = end1 - off1;
+    encodedSpanOffsets[1] = off1;
+    encodedSpanLengths[1] = l1;
+    pos = (end1 + 3) & ~3;
   }
+  let l2 = 0;
+  let off2 = 0;
   if (count > 2) {
-    const off = pos;
-    pos = encodeIntoScratch(buf, pos, s2, operation);
-    encodedSpanOffsets[2] = off;
-    encodedSpanLengths[2] = pos - off;
-    pos = (pos + 3) & ~3;
+    off2 = pos;
+    const end2 = encodeIntoScratch(buf, off2, s2, operation);
+    l2 = end2 - off2;
+    encodedSpanOffsets[2] = off2;
+    encodedSpanLengths[2] = l2;
+    pos = (end2 + 3) & ~3;
   }
-  encodedWindow = buf;
+  let entry = null;
+  if (cacheable && pos > 0 && pos <= INLINE_ENCODE_CACHE_MAX_ENTRY_BYTES) {
+    const bytes = new Uint8Array(pos);
+    if (l0 > 0) bytes.set(buf.subarray(0, l0), 0);
+    if (l1 > 0) bytes.set(buf.subarray(off1, off1 + l1), off1);
+    if (l2 > 0) bytes.set(buf.subarray(off2, off2 + l2), off2);
+    entry = encodeCacheStore(s0, s1, s2, count, bytes, l0, l1, l2);
+  } else if (cacheable) {
+    encodeCacheCounters.skips += 1;
+  }
+  encodedWindow = entry !== null ? entry.bytes : buf;
   encodedWindowBytes = pos;
 }
 
@@ -426,7 +626,8 @@ function createAdapterInstance(exports, memory) {
         { operation, base, bytes: total },
       );
     }
-    new Uint8Array(buf, base, total).set(encodedWindow.subarray(0, total));
+    const src = encodedWindow.length === total ? encodedWindow : encodedWindow.subarray(0, total);
+    new Uint8Array(buf, base, total).set(src);
     for (let i = 0; i < count; i++) {
       const len = encodedSpanLengths[i];
       if (len === 0) {
