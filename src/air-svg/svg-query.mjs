@@ -3435,6 +3435,55 @@ export function safeGet(obj, key) {
   }
 }
 
+const SVG_PARSE_KERNEL_CACHE_LIMIT = 128;
+const parseViewBoxKernelCache = new Map();
+const parseSvgLengthAttrKernelCache = new Map();
+const parseCssLengthPxKernelCache = new Map();
+let svgParseKernelCacheOwner = null;
+
+function syncSvgParseKernelCaches() {
+  if (svgParseKernelCacheOwner === activeSvgQueryKernel) return;
+  parseViewBoxKernelCache.clear();
+  parseSvgLengthAttrKernelCache.clear();
+  parseCssLengthPxKernelCache.clear();
+  svgParseKernelCacheOwner = activeSvgQueryKernel;
+}
+
+function readSvgParseKernelCache(cache, key) {
+  if (!cache.has(key)) return undefined;
+  const value = cache.get(key);
+  cache.delete(key);
+  cache.set(key, value);
+  return value;
+}
+
+function writeSvgParseKernelCache(cache, key, value) {
+  if (cache.size >= SVG_PARSE_KERNEL_CACHE_LIMIT) {
+    cache.delete(cache.keys().next().value);
+  }
+  cache.set(key, value);
+}
+
+function parseViewBoxJsOracle(raw) {
+  if (typeof raw !== 'string') return null;
+  const parts = raw.trim().split(/[\s,]+/).filter(Boolean).map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return null;
+  if (!(parts[2] > 0) || !(parts[3] > 0)) return null;
+  return { minX: parts[0], minY: parts[1], width: parts[2], height: parts[3] };
+}
+
+// The Rust query kernel's js_number_strict accumulates 0x/0o/0b literals one
+// digit at a time in f64, which double-rounds values above 2^53. Long radix
+// tokens (length > 11 incl. prefix) take the exact JS Number() oracle path;
+// shorter radix tokens and ordinary decimals stay on the kernel path.
+function hasLongRadixToken(raw) {
+  if (!/0[xXoObB]/.test(raw)) return false;
+  for (const token of raw.trim().split(/[\s,]+/)) {
+    if (token.length > 11 && /^0[xXoObB]/.test(token)) return true;
+  }
+  return false;
+}
+
 /**
  * Parse a `viewBox` attribute string into `{minX, minY, width, height}`
  * or null. All four numbers must be finite and width/height positive;
@@ -3442,11 +3491,28 @@ export function safeGet(obj, key) {
  * callers fall back gracefully instead of emitting `NaN` dimensions.
  */
 export function parseViewBox(raw) {
-  if (typeof raw !== 'string') return null;
-  const parts = raw.trim().split(/[\s,]+/).filter(Boolean).map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return null;
-  if (!(parts[2] > 0) || !(parts[3] > 0)) return null;
-  return { minX: parts[0], minY: parts[1], width: parts[2], height: parts[3] };
+  if (activeSvgQueryKernel !== null) {
+    if (typeof raw !== 'string') return null;
+    if (hasLongRadixToken(raw)) return parseViewBoxJsOracle(raw);
+    syncSvgParseKernelCaches();
+    const cached = readSvgParseKernelCache(parseViewBoxKernelCache, raw);
+    if (cached !== undefined) {
+      return cached === null
+        ? null
+        : { minX: cached.minX, minY: cached.minY, width: cached.width, height: cached.height };
+    }
+    const out = activeSvgQueryKernel.parseViewBox(raw);
+    const result = out === null || out === undefined
+      ? null
+      : { minX: out.minX, minY: out.minY, width: out.width, height: out.height };
+    writeSvgParseKernelCache(
+      parseViewBoxKernelCache,
+      raw,
+      result === null ? null : { ...result },
+    );
+    return result;
+  }
+  return parseViewBoxJsOracle(raw);
 }
 
 export const PAR_ALIGN_RE = /^(xMin|xMid|xMax)(YMin|YMid|YMax)$/;
@@ -3698,6 +3764,16 @@ export function attrValueFor(node, lowerName) {
 }
 
 export function parseSvgLengthAttr(value) {
+  if (activeSvgQueryKernel !== null) {
+    if (typeof value !== 'string') return null;
+    syncSvgParseKernelCaches();
+    const cached = readSvgParseKernelCache(parseSvgLengthAttrKernelCache, value);
+    if (cached !== undefined) return cached;
+    const out = activeSvgQueryKernel.parseSvgLengthAttr(value);
+    const result = typeof out === 'number' ? out : null;
+    writeSvgParseKernelCache(parseSvgLengthAttrKernelCache, value, result);
+    return result;
+  }
   if (typeof value !== 'string') return null;
   const m = /^(\d+\.?\d*|\.\d+)(?:px)?$/.exec(value.trim());
   if (!m) return null;
@@ -3779,6 +3855,23 @@ export function svgAspectRatioOf(node) {
 // "no width declared" from "declared but not convertible here";
 // `value` is the pixel length when `kind === 'px'`.
 export function parseCssLengthPx(text, rootFontSize) {
+  if (activeSvgQueryKernel !== null) {
+    if (typeof text !== 'string') {
+      // Baseline RegExp.exec coerces via ToString: a Symbol throws TypeError
+      // and other primitives stringify. Template interpolation has the same
+      // semantics (and the same TypeError message) before cache/kernel use.
+      text = `${text}`;
+    }
+    syncSvgParseKernelCaches();
+    const rfsKey = typeof rootFontSize === 'number' ? String(rootFontSize) : 'nonnum';
+    const key = `${text}\u0000${rfsKey}`;
+    const cached = readSvgParseKernelCache(parseCssLengthPxKernelCache, key);
+    if (cached !== undefined) return cached;
+    const out = activeSvgQueryKernel.parseCssLengthPx(text, rootFontSize);
+    const result = typeof out === 'number' ? out : null;
+    writeSvgParseKernelCache(parseCssLengthPxKernelCache, key, result);
+    return result;
+  }
   const m = /^(\d+\.?\d*|\.\d+)(px|rem|em)?$/i.exec(text);
   if (!m) return null;
   const n = Number(m[1]);
