@@ -120,10 +120,13 @@ test('M1044 r2 P1: getPropertyValue consulted even when cssText is a string', ()
   assert.equal(r.nodes.get(ib).y, 10, 'baseline');
   ib.style.getPropertyValue = (p) => (p === 'vertical-align' ? 'middle' : '');
   r = e.layoutTree(root, opts);
-  // The Rust kernel implements CSS middle (box midpoint at baseline + x-height/2,
-  // x-height = 0.5 * 16px; half-leading strut ascent 14.8px), so the box sits at
-  // 13.8px instead of the JS engine's line-box centering (5px).
-  assert.ok(Math.abs(r.nodes.get(ib).y - 13.8) < 0.01, 'middle after getPropertyValue change');
+  // M535 (1339e240) flipped the kernel middle offset to
+  // `shared_ascent - x_height / 2 - outer / 2`: shared_ascent is the text run's
+  // half-leading ascent (20 - 16) / 2 + 0.8 * 16 = 14.8, x_height = 0.5 * 16 = 8,
+  // outer = 10, so y = 14.8 - 4 - 5 = 5.8 and the box midpoint lands at 10.8 =
+  // line baseline 14.8 minus x_height / 2. The pre-M535 `+ x_height / 2` sign
+  // put it at 13.8.
+  assert.ok(Math.abs(r.nodes.get(ib).y - 5.8) < 0.01, `middle after getPropertyValue change, got ${r.nodes.get(ib).y}`);
   assertMatchesFresh(root, opts, r, [ib]);
   // aspect-ratio via getPropertyValue with empty cssText
   const box = el({ width: 40, height: 'auto' }, [], {

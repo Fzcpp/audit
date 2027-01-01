@@ -151,7 +151,10 @@ test('M579 F4: inline vertical margins do not push only the inline box within a 
   const t2 = text('B');
   const root = el({ width: 800 }, [t1, span, t2]);
   const res = layout(root, { measureTextRun: m });
-  assert.equal(res.nodes.get(root).h, 20);
+  // Explicit line-height 19.2px owns the line box (M739 f1a8cf47 / M852 a6eabe79):
+  // (19.2 - 16) / 2 + 0.8 * 16 = 14.4 ascent, 4.8 descent; the 30px margin-top on
+  // a non-replaced inline is ignored (CSS 2.1 §9.4.2/§10.8.1), so the line stays 19.2.
+  assert.ok(Math.abs(res.nodes.get(root).h - 19.2) <= 1e-4, `root line box 19.2, got ${res.nodes.get(root).h}`);
   assert.equal(res.nodes.get(span).y, 0);
 });
 
@@ -249,11 +252,15 @@ test('M579 R2: wrapped line after inline borderTop does not overlap preceding li
   const root = el({ width: 25 }, [tB, span, tC]);
   const res = layout(root, { measureTextRun: m });
   const sb = res.nodes.get(span);
-  assert.equal(sb.y, 20);
-  assert.equal(sb.h, 20);
-  assert.equal(sb.contentY, 20);
-  assert.equal(sb.contentH, 20);
-  assert.equal(res.nodes.get(tAA).y, 20);
-  assert.equal(res.nodes.get(tC).y, 40);
-  assert.equal(res.nodes.get(root).h, 60);
+  // Explicit line-height 19.2px owns each line box (M739 f1a8cf47 / M852 a6eabe79):
+  // line 1 = text B (19.2), line 2 = wrapped span (19.2), line 3 = text C (19.2).
+  // The non-replaced inline's borderTop 20 is visual overflow only (CSS 2.1 §9.4.2),
+  // so the span box starts at line 2 top 19.2 and is 19.2 tall; C starts at 38.4.
+  assert.ok(Math.abs(sb.y - 19.2) <= 1e-4, `span y 19.2, got ${sb.y}`);
+  assert.ok(Math.abs(sb.h - 19.2) <= 1e-4, `span h 19.2, got ${sb.h}`);
+  assert.ok(Math.abs(sb.contentY - 19.2) <= 1e-4, `span contentY 19.2, got ${sb.contentY}`);
+  assert.ok(Math.abs(sb.contentH - 19.2) <= 1e-4, `span contentH 19.2, got ${sb.contentH}`);
+  assert.ok(Math.abs(res.nodes.get(tAA).y - 19.2) <= 1e-4, `tAA y 19.2, got ${res.nodes.get(tAA).y}`);
+  assert.ok(Math.abs(res.nodes.get(tC).y - 38.4) <= 1e-4, `tC y 38.4, got ${res.nodes.get(tC).y}`);
+  assert.ok(Math.abs(res.nodes.get(root).h - 57.6) <= 1e-4, `root h 57.6, got ${res.nodes.get(root).h}`);
 });
