@@ -33,7 +33,7 @@
  *     entry (`_lookupSideEntry(node).effective`) when present, falling back to
  *     an explicit `resolver.getTextOverflow(node)` accessor when the resolver
  *     exposes one (checked first, so a purpose-built accessor always wins).
- *     `var()` / CSS-wide keywords, unknown values and unreadable records yield
+ *     `var()` / CSS-wide keywords, unknown values and absent records yield
  *     `undefined` (no declaration — air-layout keeps its `clip` default);
  *     the engine-level `options.layoutOptions.textOverflow` default and
  *     explicit `getTextOverflow` hooks still win over this adapter, and a
@@ -81,7 +81,8 @@
  *     answer) is passed through verbatim for air-layout's ratio parser to
  *     validate, and host-object answers are normalized to the raw ratio
  *     string / `{ width, height }` pair the engine accepts. CSS-wide
- *     keywords and unreadable records yield `undefined` (no declaration).
+ *     keywords, absent records and invalid values yield `undefined`
+ *     (no declaration); thrown host/getter faults fail closed (ADR-037).
  *   - `getVerticalAlign(node)` (M926): forwards the computed
  *     `vertical-align` keyword (`baseline|top|middle|bottom|text-top|
  *     text-bottom`, plus lengths/percentages which the engine maps to
@@ -226,7 +227,7 @@
  *     (`refreshedSideEntryOf` / `sideEffectiveFor` / `ownDeclarationsFor` /
  *     inherited spacing walkers) read as unavailable and the hooks fall
  *     through to those accessors; v1-slot reads on a v2 row are guarded
- *     (`isStyleRecordV2Row`) and fail soft. `getMathLengthDecomps` is served
+ *     (`isStyleRecordV2Row`) and report no slot value. `getMathLengthDecomps` is served
  *     by the kernel facade getter over the SCX1 math strings (value-core
  *     `evaluateCalc` decomposition), and `getTableSpan` (host DOM data; the
  *     kernel view hides `getTableSpan`) is not installed in kernel mode.
@@ -280,13 +281,12 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-// CSB P0-2: typed style-kernel failures (disposed session, kernel row errors,
-// side-table decode / protocol / resolve failures, typed adapter faults) must
-// propagate out of the layout hooks instead of collapsing into "no
-// declaration" defaults. Plain host-object errors keep the legacy fail-soft
-// hook contract. Detection is class-identity for `StyleKernelResolverError` /
-// `ValueCoreAdapterError` plus the kernel/adapter typed code namespaces so
-// wrapped or proxied kernel facades stay fail closed too.
+// ADR-037: layout hooks fail closed on every thrown fault. Typed style-kernel
+// and value-core adapter errors propagate unchanged (preserving their class and
+// stable code); other thrown host/getter/accessor faults are wrapped in an
+// `AirAssemblyError` carrying a stable UPPER_SNAKE `code` and `cause`. CSS
+// cascade defaults for absent or syntactically invalid declarations are handled
+// non-exceptionally and never rely on catching exceptions.
 const KERNEL_FAILURE_CODE_PREFIXES = Object.freeze([
   'STYLE_KERNEL_',
   'STYLE_CORE_ADAPTER_',
@@ -297,12 +297,7 @@ function isKernelFailureError(error) {
   if (error instanceof StyleKernelResolverError) return true;
   if (error instanceof ValueCoreAdapterError) return true;
   if (!error || typeof error !== 'object') return false;
-  let code;
-  try {
-    code = error.code;
-  } catch (_codeReadError) {
-    return false;
-  }
+  const code = error.code;
   if (typeof code !== 'string') return false;
   for (let i = 0; i < KERNEL_FAILURE_CODE_PREFIXES.length; i += 1) {
     if (code.startsWith(KERNEL_FAILURE_CODE_PREFIXES[i])) return true;
@@ -310,8 +305,21 @@ function isKernelFailureError(error) {
   return false;
 }
 
-function rethrowKernelFailure(error) {
-  if (isKernelFailureError(error)) throw error;
+function layoutHookFailure(error, operation, channel) {
+  if (isKernelFailureError(error)) return error;
+  if (
+    error
+    && typeof error === 'object'
+    && typeof error.code === 'string'
+    && error.code.startsWith('AIR_ASSEMBLY_')
+  ) {
+    return error;
+  }
+  return airAssemblyError(
+    AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED,
+    `layout-options: ${operation} failed: ${errorMessage(error)}`,
+    { cause: error, operation, channel },
+  );
 }
 
 // M62: keyword membership tables that used to be allocated (and rebuilt)
@@ -444,12 +452,7 @@ function hasAnyOwnKey(obj) {
 }
 
 function readTextProp(target, key) {
-  try {
-    return target == null ? undefined : target[key];
-  } catch (_textPropError) {
-    rethrowKernelFailure(_textPropError);
-    return undefined;
-  }
+  return target == null ? undefined : target[key];
 }
 
 function putTextField(out, key, value, onlyUndefined) {
@@ -574,27 +577,18 @@ function expandShorthandViaValueCore(prop, value) {
 function customPropertyEntries(rawCustom) {
   const entries = new Map();
   if (!rawCustom || typeof rawCustom !== 'object') return entries;
-  try {
-    if (rawCustom instanceof Map) {
-      for (const [name, value] of rawCustom) {
-        if (typeof name !== 'string') continue;
-        if (typeof value === 'string') entries.set(name, value);
-        else if (typeof value === 'number' && Number.isFinite(value)) entries.set(name, String(value));
-      }
-      return entries;
-    }
-    for (const name of Object.keys(rawCustom)) {
-      let value;
-      try {
-        value = rawCustom[name];
-      } catch (_customGetterError) {
-        continue;
-      }
+  if (rawCustom instanceof Map) {
+    for (const [name, value] of rawCustom) {
+      if (typeof name !== 'string') continue;
       if (typeof value === 'string') entries.set(name, value);
       else if (typeof value === 'number' && Number.isFinite(value)) entries.set(name, String(value));
     }
-  } catch (_customCarrierError) {
-    // Hostile carrier: unresolved custom properties fall back to inline var() fallbacks.
+    return entries;
+  }
+  for (const name of Object.keys(rawCustom)) {
+    const value = rawCustom[name];
+    if (typeof value === 'string') entries.set(name, value);
+    else if (typeof value === 'number' && Number.isFinite(value)) entries.set(name, String(value));
   }
   return entries;
 }
@@ -618,15 +612,10 @@ function calcContextFor(context) {
   if (context.calcContextResolved === true) return null;
   context.calcContextResolved = true;
   if (typeof context.getCalcContext !== 'function') return null;
-  try {
-    const value = context.getCalcContext();
-    if (isPlainObject(value)) {
-      context.calcContext = value;
-      return value;
-    }
-  } catch (_calcContextError) {
-    rethrowKernelFailure(_calcContextError);
-    // Best-effort evaluation context; failing to resolve degrades calc tracks to auto.
+  const value = context.getCalcContext();
+  if (isPlainObject(value)) {
+    context.calcContext = value;
+    return value;
   }
   return null;
 }
@@ -857,12 +846,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // expose entries, null when absent). Never triggers a resolve.
   function sideEntryOf(node, pseudoElement) {
     if (!hasResolver || typeof resolver._lookupSideEntry !== 'function') return undefined;
-    try {
-      return resolver._lookupSideEntry(node, pseudoElement);
-    } catch (_lookupError) {
-      rethrowKernelFailure(_lookupError);
-      return null;
-    }
+    return resolver._lookupSideEntry(node, pseudoElement);
   }
 
   // A resolver-owned cache record carries freshness metadata the resolver
@@ -870,30 +854,21 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // that metadata are served as-is (legacy fake-resolver contract).
   function sideEntryIsResolverCacheRecord(entry) {
     if (!entry || typeof entry !== 'object') return false;
-    try {
-      if (entry.dirty === true) return true;
-      return typeof entry.contextKey === 'string';
-    } catch (_entryProbeError) {
-      rethrowKernelFailure(_entryProbeError);
-      return false;
-    }
+    if (entry.dirty === true) return true;
+    return typeof entry.contextKey === 'string';
   }
 
   // Revalidate a resolver-owned cache record through the public `resolveNode`
   // path before a side-record read serves it. The resolver's own side-record
   // accessors (`getGridStyle`, `_lookupSideEntry`) return the raw cached record
   // without revalidating it, so dirty or pre-mutation records must be
-  // refreshed through the resolver's public revalidation path.
+  // refreshed through the resolver's public revalidation path. Revalidation
+  // faults propagate (fail closed); stale entries are never served on error.
   function revalidateSideEntry(node, viewport) {
     if (!hasResolver || !isElementNode(node) || typeof resolver.resolveNode !== 'function') return;
     const vp = resolveViewport(viewport);
     if (!vp) return;
-    try {
-      resolver.resolveNode(node, { viewport: vp });
-    } catch (_resolveError) {
-      rethrowKernelFailure(_resolveError);
-      // Unresolvable node: fall back to the raw lookup result.
-    }
+    resolver.resolveNode(node, { viewport: vp });
   }
 
   // Validation tokens are created per `layoutTree` call by
@@ -934,10 +909,10 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return entry;
   }
 
-  // Fresh cached entry when available; missing element entries are refreshed
-  // through the resolver's own revalidation path (`resolveNode`) before
-  // falling back to the raw lookup (legacy behavior for fakes). The cache
-  // probe is shared with `freshSideEntryOf` so the entry is looked up once.
+  // Fresh cached entry when available; missing element entries are resolved
+  // through the resolver's own resolution path (`resolveNode`) and looked up
+  // again. The cache probe is shared with `freshSideEntryOf` so the entry is
+  // looked up once.
   function refreshedSideEntryOf(node, viewport, validation) {
     const cached = validationCacheGet(validation, node, viewport);
     if (cached !== VALIDATION_CACHE_MISS) return cached;
@@ -947,12 +922,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       entry = sideEntryOf(node);
     }
     if (!entry && isElementNode(node) && viewport && typeof resolver.resolveNode === 'function') {
-      try {
-        resolver.resolveNode(node, { viewport });
-      } catch (_resolveError) {
-        rethrowKernelFailure(_resolveError);
-        // Unresolvable node: no side record.
-      }
+      resolver.resolveNode(node, { viewport });
       entry = sideEntryOf(node);
     }
     validationCacheSet(validation, node, viewport, entry);
@@ -968,30 +938,14 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     const cachedEntry = sideEntryOf(node);
     const revalidated = sideEntryIsResolverCacheRecord(cachedEntry);
     if (revalidated) revalidateSideEntry(node, vp);
-    let structured = null;
-    try {
-      structured = resolver.getGridStyle(node);
-    } catch (_gridError) {
-      rethrowKernelFailure(_gridError);
-      structured = null;
-    }
+    let structured = resolver.getGridStyle(node);
     if ((structured === null || structured === undefined) && !revalidated) {
-      // Missing grid record: refresh unresolved element entries through the
-      // resolver's public revalidation path when one is available, then
+      // Missing grid record: resolve unresolved element entries through the
+      // resolver's public resolution path when one is available, then
       // re-read the grid record.
       if (isElementNode(node) && typeof resolver.resolveNode === 'function') {
-        try {
-          resolver.resolveNode(node, { viewport: vp });
-        } catch (_resolveError) {
-          rethrowKernelFailure(_resolveError);
-          // Unresolvable node: no grid side record.
-        }
-        try {
-          structured = resolver.getGridStyle(node);
-        } catch (_gridErrorAfterResolve) {
-          rethrowKernelFailure(_gridErrorAfterResolve);
-          structured = null;
-        }
+        resolver.resolveNode(node, { viewport: vp });
+        structured = resolver.getGridStyle(node);
       }
     }
     return isPlainObject(structured) ? structured : null;
@@ -1001,8 +955,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // side row, so `resolver.getGridStyle` returns null and the grid alignment
   // words carried by the StyleRecord v2 row would be dropped. Rebuild a
   // minimal structured record from those words for grid containers only;
-  // non-grid rows, missing/invalid v2 rows and resolver errors keep the
-  // null answer (fail-closed).
+  // non-grid rows and missing/invalid v2 rows keep the null answer.
   function gridAlignmentFallback(node) {
     if (!hasResolver || typeof resolver.getStyleRecordV2 !== 'function') return null;
     const record = v2RecordOf(node, undefined, null);
@@ -1027,15 +980,10 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     if (entry && Number.isFinite(entry.fontSize) && entry.fontSize >= 0) {
       fontSize = entry.fontSize;
     } else if (hasResolver && (entry === null || entry === undefined) && isElementNode(node) && typeof resolver.resolveNode === 'function') {
-      try {
-        const record = resolver.resolveNode(node, { viewport: resolveViewport(viewport) });
-        if (record) {
-          const resolved = fontSizeOfRecord(v2RecordOf(node, undefined, record));
-          if (resolved !== undefined) fontSize = resolved;
-        }
-      } catch (_fontSizeError) {
-        rethrowKernelFailure(_fontSizeError);
-        // Default font size.
+      const record = resolver.resolveNode(node, { viewport: resolveViewport(viewport) });
+      if (record) {
+        const resolved = fontSizeOfRecord(v2RecordOf(node, undefined, record));
+        if (resolved !== undefined) fontSize = resolved;
       }
     }
     let rootFontSize = 16;
@@ -1044,13 +992,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     } else if (hasResolver && typeof resolver.getRootFontSize === 'function') {
       // Non-elements (e.g. a document root) reach the resolver too, so its
       // configured defaultFontSize stays the rem fallback (pre-shortcut path).
-      try {
-        const resolvedRoot = Number(resolver.getRootFontSize(node, { viewport: resolveViewport(viewport) }));
-        if (Number.isFinite(resolvedRoot) && resolvedRoot > 0) rootFontSize = resolvedRoot;
-      } catch (_rootFontError) {
-        rethrowKernelFailure(_rootFontError);
-        // Default root font size.
-      }
+      const resolvedRoot = Number(resolver.getRootFontSize(node, { viewport: resolveViewport(viewport) }));
+      if (Number.isFinite(resolvedRoot) && resolvedRoot > 0) rootFontSize = resolvedRoot;
     }
     return isPlainObject(viewport)
       ? { parentFontSize: fontSize, rootFontSize, viewport }
@@ -1067,20 +1010,14 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         const pseudoName = normalizePseudoName(node.pseudo) || node.pseudo;
         let value = resolver.getMarginAuto(origin, pseudoName);
         if ((value === null || value === undefined) && vp && typeof resolver.resolvePseudo === 'function') {
-          try {
-            resolver.resolvePseudo(origin, pseudoName, { viewport: vp });
-          } catch (_pseudoResolveError) {
-            rethrowKernelFailure(_pseudoResolveError);
-            // Unresolvable pseudo rule: no auto margins.
-          }
+          resolver.resolvePseudo(origin, pseudoName, { viewport: vp });
           value = resolver.getMarginAuto(origin, pseudoName);
         }
         return value === null || value === undefined ? undefined : value;
       }
       return vp ? resolver.getMarginAuto(node, { viewport: vp }) : resolver.getMarginAuto(node);
-    } catch (_marginAutoError) {
-      rethrowKernelFailure(_marginAutoError);
-      return undefined;
+    } catch (error) {
+      throw layoutHookFailure(error, 'getMarginAuto', 'accessor');
     }
   }
 
@@ -1091,9 +1028,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       const record = resolver.resolvePseudo(node, normalizePseudoName(pseudo), vp ? { viewport: vp } : undefined);
       return record && typeof record === 'object' ? record : null;
-    } catch (_pseudoStyleError) {
-      rethrowKernelFailure(_pseudoStyleError);
-      return null;
+    } catch (error) {
+      throw layoutHookFailure(error, 'getPseudoStyle', 'resolvePseudo');
     }
   }
 
@@ -1109,14 +1045,12 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     const pseudoName = synthetic && typeof node.pseudo === 'string' && isPseudoNameSupported(node.pseudo)
       ? normalizePseudoName(node.pseudo)
       : normalizePseudoName(pseudo);
-    let info;
     try {
-      info = resolver.getPseudoContent(target, pseudoName, vp ? { viewport: vp } : undefined);
-    } catch (_pseudoContentError) {
-      rethrowKernelFailure(_pseudoContentError);
-      info = null;
+      const info = resolver.getPseudoContent(target, pseudoName, vp ? { viewport: vp } : undefined);
+      return adaptPseudoContentForLayout(info);
+    } catch (error) {
+      throw layoutHookFailure(error, 'getPseudoContent', 'getPseudoContent');
     }
-    return adaptPseudoContentForLayout(info);
   }
 
   // M790: normalize a raw `text-overflow` value to the engine keyword. The
@@ -1132,14 +1066,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       return parsed === null ? undefined : parsed;
     }
     if (typeof raw === 'object') {
-      let inner;
-      try {
-        inner = raw.textOverflow !== undefined ? raw.textOverflow
-          : (raw['text-overflow'] !== undefined ? raw['text-overflow'] : (raw.value !== undefined ? raw.value : raw.text));
-      } catch (_rawReadError) {
-        rethrowKernelFailure(_rawReadError);
-        return undefined;
-      }
+      const inner = raw.textOverflow !== undefined ? raw.textOverflow
+        : (raw['text-overflow'] !== undefined ? raw['text-overflow'] : (raw.value !== undefined ? raw.value : raw.text));
       return normalizeTextOverflow(inner);
     }
     return undefined;
@@ -1178,10 +1106,10 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // `decomposeMathLength`'s optional
   // fourth parameter (`null` = resolve here, for the direct path). Within
   // one synchronous hook call the node's font-size/root cannot change,
-  // so resolved decomps are value-identical; a
-  // mutating/throwing resolver still degrades per property exactly as
-  // before because the shared context is only *read* (spread) by
-  // `evalExpr`, never mutated.
+  // so resolved decomps are value-identical. Syntactically invalid CSS math
+  // evaluates to `null` from value-core (`auto`/no decomposition); thrown
+  // adapter/kernel faults propagate (fail closed). The shared context is only
+  // read by `evalExpr`, never mutated.
   function decomposeMathLength(raw, node, viewport, sharedCtx) {
     if (typeof raw !== 'string') return null;
     const text = raw.trim();
@@ -1193,18 +1121,13 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       ? sharedCtx
       : calcContextForNode(node, viewport);
     const evalExpr = (expr, percentBase) => {
-      try {
-        const res = evaluateCalcViaValueCore(expr, {
-          parentFontSize: ctx.parentFontSize,
-          rootFontSize: ctx.rootFontSize,
-          viewport: ctx.viewport,
-          percentBase: percentBase == null ? 0 : percentBase,
-        });
-        return res && res.unit === 'px' && Number.isFinite(res.value) ? res.value : null;
-      } catch (_mathEvalError) {
-        rethrowKernelFailure(_mathEvalError);
-        return null;
-      }
+      const res = evaluateCalcViaValueCore(expr, {
+        parentFontSize: ctx.parentFontSize,
+        rootFontSize: ctx.rootFontSize,
+        viewport: ctx.viewport,
+        percentBase: percentBase == null ? 0 : percentBase,
+      });
+      return res && res.unit === 'px' && Number.isFinite(res.value) ? res.value : null;
     };
     let branches = null;
     if (type !== 'calc') {
@@ -1259,13 +1182,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       // through the bound value-core `evaluateCalc` kernel itself, so the
       // hook does not need the legacy side-entry channel.
       if (typeof resolver.getMathLengthDecomps === 'function') {
-        let direct;
-        try {
-          direct = resolver.getMathLengthDecomps(node, vp ? { viewport: vp } : undefined);
-        } catch (_mathDirectError) {
-          rethrowKernelFailure(_mathDirectError);
-          direct = undefined;
-        }
+        const direct = resolver.getMathLengthDecomps(node, vp ? { viewport: vp } : undefined);
         if (direct && typeof direct === 'object') return direct;
       }
       const effective = sideEffectiveFor(node, vp, validation);
@@ -1286,9 +1203,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (d) { out[prop] = d; found = true; }
       }
       return found ? out : undefined;
-    } catch (_mathLengthError) {
-      rethrowKernelFailure(_mathLengthError);
-      return undefined;
+    } catch (error) {
+      throw layoutHookFailure(error, 'getMathLengthDecomps', 'math');
     }
   }
 
@@ -1298,41 +1214,21 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       // An explicit resolver accessor always wins over the side record.
       if (typeof resolver.getTextOverflow === 'function') {
-        let value;
-        try {
-          value = vp ? resolver.getTextOverflow(node, { viewport: vp }) : resolver.getTextOverflow(node);
-        } catch (_accessorError) {
-          rethrowKernelFailure(_accessorError);
-          value = undefined;
-        }
+        const value = vp ? resolver.getTextOverflow(node, { viewport: vp }) : resolver.getTextOverflow(node);
         const normalized = normalizeTextOverflow(value);
         if (normalized !== undefined) return normalized;
-        // A throwing/empty accessor falls through to the side record below.
+        // A non-empty invalid accessor answer yields no declaration.
         if (value !== null && value !== undefined) return undefined;
       }
       if (typeof resolver._lookupSideEntry === 'function') {
         const entry = refreshedSideEntryOf(node, vp, validation);
         if (!entry || typeof entry !== 'object') return undefined;
-        let effective;
-        try {
-          effective = entry.effective;
-        } catch (_effectiveReadError) {
-          rethrowKernelFailure(_effectiveReadError);
-          return undefined;
-        }
+        const effective = entry.effective;
         if (!effective || typeof effective.get !== 'function') return undefined;
-        let raw;
-        try {
-          raw = effective.get('text-overflow');
-        } catch (_effectiveGetError) {
-          rethrowKernelFailure(_effectiveGetError);
-          return undefined;
-        }
-        return normalizeTextOverflow(raw);
+        return normalizeTextOverflow(effective.get('text-overflow'));
       }
-    } catch (_textOverflowError) {
-      rethrowKernelFailure(_textOverflowError);
-      return undefined;
+    } catch (error) {
+      throw layoutHookFailure(error, 'getTextOverflow', 'text-overflow');
     }
     return undefined;
   }
@@ -1368,13 +1264,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   }
 
   function readTableField(record, camel, kebab) {
-    try {
-      const value = record[camel] !== undefined ? record[camel] : record[kebab];
-      return value === undefined ? undefined : value;
-    } catch (_tableFieldError) {
-      rethrowKernelFailure(_tableFieldError);
-      return undefined;
-    }
+    const value = record[camel] !== undefined ? record[camel] : record[kebab];
+    return value === undefined ? undefined : value;
   }
 
   function normalizeTableStyleRecord(raw) {
@@ -1399,33 +1290,19 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       // A purpose-built resolver accessor always wins over the side record.
       if (typeof resolver.getTableStyle === 'function') {
-        let value;
-        try {
-          value = vp ? resolver.getTableStyle(node, { viewport: vp }) : resolver.getTableStyle(node);
-        } catch (_accessorError) {
-          rethrowKernelFailure(_accessorError);
-          value = undefined;
-        }
+        const value = vp ? resolver.getTableStyle(node, { viewport: vp }) : resolver.getTableStyle(node);
         const normalized = normalizeTableStyleRecord(value);
         if (normalized !== undefined) return normalized;
-        // A throwing/empty accessor falls through to the side record below.
+        // A non-empty invalid accessor answer yields no declaration.
         if (value !== null && value !== undefined) return undefined;
       }
       if (typeof resolver._lookupSideEntry === 'function') {
         const entry = refreshedSideEntryOf(node, vp, validation);
         if (!entry || typeof entry !== 'object') return undefined;
-        let record;
-        try {
-          record = entry.tableStyle;
-        } catch (_recordReadError) {
-          rethrowKernelFailure(_recordReadError);
-          return undefined;
-        }
-        return normalizeTableStyleRecord(record);
+        return normalizeTableStyleRecord(entry.tableStyle);
       }
-    } catch (_tableStyleError) {
-      rethrowKernelFailure(_tableStyleError);
-      return undefined;
+    } catch (error) {
+      throw layoutHookFailure(error, 'getTableStyle', 'table-style');
     }
     return undefined;
   }
@@ -1455,12 +1332,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
 
   function readSpanAttribute(node, attr, cap) {
     if (typeof node.getAttribute !== 'function') return undefined;
-    let raw;
-    try {
-      raw = node.getAttribute(attr);
-    } catch (_attrError) {
-      return undefined;
-    }
+    const raw = node.getAttribute(attr);
     if (raw === null || raw === undefined) return undefined;
     return parseSpanAttribute(raw, cap);
   }
@@ -1471,13 +1343,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       // A purpose-built resolver accessor always wins over the node surface.
       if (hasResolver && typeof resolver.getTableSpan === 'function') {
-        let value;
-        try {
-          value = vp ? resolver.getTableSpan(node, { viewport: vp }) : resolver.getTableSpan(node);
-        } catch (_accessorError) {
-          rethrowKernelFailure(_accessorError);
-          value = undefined;
-        }
+        const value = vp ? resolver.getTableSpan(node, { viewport: vp }) : resolver.getTableSpan(node);
         if (value !== null && value !== undefined && typeof value === 'object') {
           const colSpan = spanFromNumber(value.colSpan, 1000);
           const rowSpan = spanFromNumber(value.rowSpan, 65535);
@@ -1493,20 +1359,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       }
       // IDL reflections first (td/th installed surface reflects the same
       // content attributes, already normalized/clamped by the vnode layer).
-      let idlCol;
-      let idlRow;
-      try {
-        idlCol = node.colSpan;
-      } catch (_idlReadError) {
-        rethrowKernelFailure(_idlReadError);
-        idlCol = undefined;
-      }
-      try {
-        idlRow = node.rowSpan;
-      } catch (_idlReadError) {
-        rethrowKernelFailure(_idlReadError);
-        idlRow = undefined;
-      }
+      const idlCol = node.colSpan;
+      const idlRow = node.rowSpan;
       const idlColSpan = idlCol === undefined || idlCol === null ? undefined : spanFromNumber(idlCol, 1000);
       const idlRowSpan = idlRow === undefined || idlRow === null ? undefined : spanFromNumber(idlRow, 65535);
       if (idlColSpan !== undefined || idlRowSpan !== undefined) {
@@ -1525,9 +1379,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
           rowSpan: attrRowSpan === undefined ? 1 : attrRowSpan,
         };
       }
-    } catch (_tableSpanError) {
-      rethrowKernelFailure(_tableSpanError);
-      return undefined;
+    } catch (error) {
+      throw layoutHookFailure(error, 'getTableSpan', 'table-span');
     }
     return undefined;
   }
@@ -1537,9 +1390,9 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // Same channel pattern as M790 text-overflow / M870 table style: a
   // purpose-built resolver accessor wins, otherwise the computed value is
   // read from the cached side entry's `effective` map (resolving lazily
-  // through resolveNode when needed). Every read is guarded: throwing
-  // getters, hostile wrappers and absent resolvers degrade to
-  // `undefined` (no declaration) instead of breaking the layout pass.
+  // through resolveNode when needed). Absent resolvers and absent entries
+  // yield `undefined` (no declaration); thrown getter/host/kernel faults
+  // fail closed (ADR-037).
   // Synthetic pseudo nodes carry their bypass values on the node itself
   // (pseudoVerticalAlign / pseudoAspectRatio set by air-layout), which the
   // engine reads before consulting these hooks, so they need no routing.
@@ -1547,34 +1400,18 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   function sideEffectiveFor(node, viewport, validation) {
     if (!hasResolver || !node || typeof node !== 'object') return undefined;
     const vp = resolveViewport(viewport);
-    try {
-      if (typeof resolver._lookupSideEntry === 'function') {
-        const entry = refreshedSideEntryOf(node, vp, validation);
-        if (!entry || typeof entry !== 'object') return undefined;
-        let effective;
-        try {
-          effective = entry.effective;
-        } catch (_effectiveReadError) {
-          rethrowKernelFailure(_effectiveReadError);
-          return undefined;
-        }
-        return effective && typeof effective.get === 'function' ? effective : undefined;
-      }
-    } catch (_sideError) {
-      rethrowKernelFailure(_sideError);
-      return undefined;
+    if (typeof resolver._lookupSideEntry === 'function') {
+      const entry = refreshedSideEntryOf(node, vp, validation);
+      if (!entry || typeof entry !== 'object') return undefined;
+      const effective = entry.effective;
+      return effective && typeof effective.get === 'function' ? effective : undefined;
     }
     return undefined;
   }
 
   function sideEffectiveGet(effective, prop) {
     if (!effective) return undefined;
-    try {
-      return effective.get(prop);
-    } catch (_effectiveGetError) {
-      rethrowKernelFailure(_effectiveGetError);
-      return undefined;
-    }
+    return effective.get(prop);
   }
 
   // Synthetic pseudo layout nodes (`{ pseudoOf, pseudo }`, created by
@@ -1588,24 +1425,15 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     const fn = resolver[name];
     if (typeof fn !== 'function') return { present: false, value: undefined };
     const vp = resolveViewport(viewport);
-    try {
-      if (isPseudoLayoutNode(node)) {
-        const origin = node.pseudoOf;
-        const pseudoName = normalizePseudoName(node.pseudo) || node.pseudo;
-        if (typeof resolver.resolvePseudo === 'function' && vp) {
-          try {
-            resolver.resolvePseudo(origin, pseudoName, { viewport: vp });
-          } catch (_pseudoResolveError) {
-            rethrowKernelFailure(_pseudoResolveError);
-          }
-        }
-        return { present: true, value: fn.call(resolver, origin, pseudoName) };
+    if (isPseudoLayoutNode(node)) {
+      const origin = node.pseudoOf;
+      const pseudoName = normalizePseudoName(node.pseudo) || node.pseudo;
+      if (typeof resolver.resolvePseudo === 'function' && vp) {
+        resolver.resolvePseudo(origin, pseudoName, { viewport: vp });
       }
-      return { present: true, value: vp ? fn.call(resolver, node, { viewport: vp }) : fn.call(resolver, node) };
-    } catch (_accessorError) {
-      rethrowKernelFailure(_accessorError);
-      return { present: true, value: undefined };
+      return { present: true, value: fn.call(resolver, origin, pseudoName) };
     }
+    return { present: true, value: vp ? fn.call(resolver, node, { viewport: vp }) : fn.call(resolver, node) };
   }
 
   function cleanBypassKeyword(raw) {
@@ -1625,16 +1453,9 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return undefined;
   }
 
-  // Wrap an accessor/extraction result so a hostile object (throwing
-  // getters, cyclic wrappers, Symbol/valueOf traps) degrades to
-  // `undefined` instead of escaping into the engine's parser.
+  // Apply an accessor extraction to a structured wrapper value.
   function safeUnwrap(value, extract) {
-    try {
-      return extract(value);
-    } catch (_unwrapError) {
-      rethrowKernelFailure(_unwrapError);
-      return undefined;
-    }
+    return extract(value);
   }
 
   function normalizeAspectRatioBypass(raw) {
@@ -1674,14 +1495,13 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       if (accessor.present) {
         const normalized = normalizeAspectRatioBypass(accessor.value);
         if (normalized !== undefined) return normalized;
-        // A throwing/empty accessor falls through to the side record below.
+        // A non-empty invalid accessor answer yields no declaration.
         if (accessor.value !== null && accessor.value !== undefined) return undefined;
       }
       const effective = sideEffectiveFor(node, viewport, validation);
       return normalizeAspectRatioBypass(sideEffectiveGet(effective, 'aspect-ratio'));
-    } catch (_aspectRatioError) {
-      rethrowKernelFailure(_aspectRatioError);
-      return undefined;
+    } catch (error) {
+      throw layoutHookFailure(error, 'getAspectRatio', 'aspect-ratio');
     }
   }
 
@@ -1721,9 +1541,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       }
       const effective = sideEffectiveFor(node, viewport, validation);
       return normalizeVerticalAlignBypass(sideEffectiveGet(effective, 'vertical-align'));
-    } catch (_verticalAlignError) {
-      rethrowKernelFailure(_verticalAlignError);
-      return undefined;
+    } catch (error) {
+      throw layoutHookFailure(error, 'getVerticalAlign', 'vertical-align');
     }
   }
 
@@ -1784,13 +1603,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
 
   function readBypassField(source, camel, kebab) {
     if (!source || typeof source !== 'object') return undefined;
-    try {
-      const value = source[camel] !== undefined ? source[camel] : source[kebab];
-      return value === undefined ? undefined : value;
-    } catch (_fieldReadError) {
-      rethrowKernelFailure(_fieldReadError);
-      return undefined;
-    }
+    const value = source[camel] !== undefined ? source[camel] : source[kebab];
+    return value === undefined ? undefined : value;
   }
 
   function flexBypassFields(node, viewport, validation) {
@@ -1825,9 +1639,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       const order = accessorOrder !== undefined ? accessorOrder : side.order;
       if (order !== undefined) out.order = order;
       return hasAnyOwnKey(out) ? out : undefined;
-    } catch (_flexStyleError) {
-      rethrowKernelFailure(_flexStyleError);
-      return undefined;
+    } catch (error) {
+      throw layoutHookFailure(error, 'getFlexStyle', 'flex-style');
     }
   }
 
@@ -1841,9 +1654,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (accessor.value !== null && accessor.value !== undefined) return undefined;
       }
       return flexBypassFields(node, viewport, validation).alignSelf;
-    } catch (_alignSelfError) {
-      rethrowKernelFailure(_alignSelfError);
-      return undefined;
+    } catch (error) {
+      throw layoutHookFailure(error, 'getAlignSelf', 'align-self');
     }
   }
 
@@ -1857,9 +1669,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (accessor.value !== null && accessor.value !== undefined) return undefined;
       }
       return flexBypassFields(node, viewport, validation).alignContent;
-    } catch (_alignContentError) {
-      rethrowKernelFailure(_alignContentError);
-      return undefined;
+    } catch (error) {
+      throw layoutHookFailure(error, 'getAlignContent', 'align-content');
     }
   }
 
@@ -1873,9 +1684,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (accessor.value !== null && accessor.value !== undefined) return undefined;
       }
       return flexBypassFields(node, viewport, validation).order;
-    } catch (_flexOrderError) {
-      rethrowKernelFailure(_flexOrderError);
-      return undefined;
+    } catch (error) {
+      throw layoutHookFailure(error, 'getFlexOrder', 'flex-order');
     }
   }
 
@@ -1898,12 +1708,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
 
   function v2RowWords(record) {
     if (!isStyleRecordV2Row(record)) return null;
-    try {
-      return record instanceof Uint32Array ? record : record.u32;
-    } catch (_v2WordsError) {
-      rethrowKernelFailure(_v2WordsError);
-      return null;
-    }
+    return record instanceof Uint32Array ? record : record.u32;
   }
 
   const V2_F32_SCRATCH = new Float32Array(1);
@@ -1914,33 +1719,23 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   }
 
   function v2FontSizeOfRow(record) {
-    try {
-      const words = v2RowWords(record);
-      if (!words || (words[STYLE_V2_WORD.FONT_SIZE_KIND] >>> 0) !== STYLE_V2_KIND.scalar.value) return undefined;
-      const value = readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE);
-      return Number.isFinite(value) && value >= 0 ? value : undefined;
-    } catch (_v2FontSizeError) {
-      rethrowKernelFailure(_v2FontSizeError);
-      return undefined;
-    }
+    const words = v2RowWords(record);
+    if (!words || (words[STYLE_V2_WORD.FONT_SIZE_KIND] >>> 0) !== STYLE_V2_KIND.scalar.value) return undefined;
+    const value = readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE);
+    return Number.isFinite(value) && value >= 0 ? value : undefined;
   }
 
   function v2LineHeightPxOfRow(record, fontSize) {
-    try {
-      const words = v2RowWords(record);
-      if (!words) return undefined;
-      const kind = words[STYLE_V2_WORD.LINE_HEIGHT_KIND] >>> 0;
-      if (kind === STYLE_V2_KIND.lineHeight.unset || kind === STYLE_V2_KIND.lineHeight.normal) return undefined;
-      const raw = readV2F32Word(words, STYLE_V2_WORD.LINE_HEIGHT_VALUE);
-      if (!Number.isFinite(raw) || raw < 0) return undefined;
-      if (kind === STYLE_V2_KIND.lineHeight.unitless) {
-        return fontSize !== undefined && Number.isFinite(fontSize) ? raw * fontSize : undefined;
-      }
-      return kind === STYLE_V2_KIND.lineHeight.px ? raw : undefined;
-    } catch (_v2LineHeightError) {
-      rethrowKernelFailure(_v2LineHeightError);
-      return undefined;
+    const words = v2RowWords(record);
+    if (!words) return undefined;
+    const kind = words[STYLE_V2_WORD.LINE_HEIGHT_KIND] >>> 0;
+    if (kind === STYLE_V2_KIND.lineHeight.unset || kind === STYLE_V2_KIND.lineHeight.normal) return undefined;
+    const raw = readV2F32Word(words, STYLE_V2_WORD.LINE_HEIGHT_VALUE);
+    if (!Number.isFinite(raw) || raw < 0) return undefined;
+    if (kind === STYLE_V2_KIND.lineHeight.unitless) {
+      return fontSize !== undefined && Number.isFinite(fontSize) ? raw * fontSize : undefined;
     }
+    return kind === STYLE_V2_KIND.lineHeight.px ? raw : undefined;
   }
 
   function fontSizeOfRecord(record) {
@@ -1953,9 +1748,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       const value = Number(resolver.getRootFontSize(node, { viewport: resolveViewport(viewport) }));
       return Number.isFinite(value) && value > 0 ? value : undefined;
-    } catch (_rootFontSizeError) {
-      rethrowKernelFailure(_rootFontSizeError);
-      return undefined;
+    } catch (error) {
+      throw layoutHookFailure(error, 'getRootFontSize', 'root-font-size');
     }
   }
 
@@ -2151,17 +1945,10 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return undefined;
   }
 
-  // Wrap a raw side-channel read (accessor/extras/effective entry) so a
-  // hostile object with throwing getters degrades to "no declaration"
-  // field-by-field instead of failing the whole text-style answer.
+  // Invoke a side-channel read thunk; thrown getter faults propagate to the
+  // enclosing hook's typed fail-closed wrapper (ADR-037).
   function safeTextField(read) {
-    try {
-      const value = read();
-      return value === undefined ? undefined : value;
-    } catch (_textFieldError) {
-      rethrowKernelFailure(_textFieldError);
-      return undefined;
-    }
+    return read();
   }
 
   function normalizeFontWeightValue(raw) {
@@ -2195,13 +1982,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // null (fail-closed: no v1 slot is ever read).
   function v2RecordOf(node, pseudoElement, record) {
     if (hasResolver && typeof resolver.getStyleRecordV2 === 'function') {
-      try {
-        const words = resolver.getStyleRecordV2(node, pseudoElement === undefined ? null : pseudoElement);
-        if (words && typeof words.length === 'number' && words.length >= STYLE_RECORD_V2_STRIDE_WORDS) return words;
-      } catch (_v2RecordError) {
-        rethrowKernelFailure(_v2RecordError);
-        // fall through to the record argument
-      }
+      const words = resolver.getStyleRecordV2(node, pseudoElement === undefined ? null : pseudoElement);
+      if (words && typeof words.length === 'number' && words.length >= STYLE_RECORD_V2_STRIDE_WORDS) return words;
     }
     return isStyleRecordV2Row(record) ? record : null;
   }
@@ -2211,21 +1993,9 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // walks read that row; a v1 80-word record yields null (fail-closed).
   function entryV2Row(entry) {
     if (!entry || typeof entry !== 'object') return null;
-    let row;
-    try {
-      row = entry.styleRecordV2;
-    } catch (_entryRowError) {
-      rethrowKernelFailure(_entryRowError);
-      row = null;
-    }
+    const row = entry.styleRecordV2;
     if (isStyleRecordV2Row(row)) return row;
-    let rec;
-    try {
-      rec = entry.record;
-    } catch (_entryRecError) {
-      rethrowKernelFailure(_entryRecError);
-      rec = null;
-    }
+    const rec = entry.record;
     return isStyleRecordV2Row(rec) ? rec : null;
   }
 
@@ -2247,16 +2017,11 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   }
 
   function rawField(raw, camel, kebab) {
-    try {
-      if (camel in Object(raw)) {
-        const camelValue = raw[camel];
-        if (camelValue !== undefined) return camelValue;
-      }
-      return raw[kebab];
-    } catch (_rawFieldError) {
-      rethrowKernelFailure(_rawFieldError);
-      return undefined;
+    if (camel in Object(raw)) {
+      const camelValue = raw[camel];
+      if (camelValue !== undefined) return camelValue;
     }
+    return raw[kebab];
   }
 
   function textStyleFieldsFromRaw(raw, fontSize, rootFontSize, out = {}, onlyUndefined = false) {
@@ -2312,18 +2077,14 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   }
 
   function splitOwnImportant(rawValue, important) {
-    try {
-      let value = rawValue === null || rawValue === undefined ? '' : String(rawValue).trim();
-      let imp = important === true || important === 'important';
-      const m = /^(.*?)\s*!\s*important\s*$/i.exec(value);
-      if (m) {
-        value = m[1].trim();
-        imp = true;
-      }
-      return { value, important: imp };
-    } catch (_importantError) {
-      return { value: '', important: false };
+    let value = rawValue === null || rawValue === undefined ? '' : String(rawValue).trim();
+    let imp = important === true || important === 'important';
+    const m = /^(.*?)\s*!\s*important\s*$/i.exec(value);
+    if (m) {
+      value = m[1].trim();
+      imp = true;
     }
+    return { value, important: imp };
   }
 
   function ruleDeclaresTypography(rule) {
@@ -2378,26 +2139,22 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         index: out.length,
       });
     };
-    try {
-      if (typeof style === 'string') {
-        for (const d of parseCssDeclarations(style)) push(d.prop, d.value, d.important);
-      } else if (typeof style === 'object') {
-        if (typeof style.cssText === 'string' && style.cssText) {
-          for (const d of parseCssDeclarations(style.cssText)) push(d.prop, d.value, d.important);
-        }
-        for (const key of Object.keys(style)) {
-          if (key === 'cssText' || key === 'length') continue;
-          const val = style[key];
-          if (val === null || val === undefined || typeof val === 'function') continue;
-          if (typeof val === 'object') {
-            if (val.value !== undefined && val.value !== null) push(key, val.value, val.important === true);
-          } else {
-            push(key, val, false);
-          }
+    if (typeof style === 'string') {
+      for (const d of parseCssDeclarations(style)) push(d.prop, d.value, d.important);
+    } else if (typeof style === 'object') {
+      if (typeof style.cssText === 'string' && style.cssText) {
+        for (const d of parseCssDeclarations(style.cssText)) push(d.prop, d.value, d.important);
+      }
+      for (const key of Object.keys(style)) {
+        if (key === 'cssText' || key === 'length') continue;
+        const val = style[key];
+        if (val === null || val === undefined || typeof val === 'function') continue;
+        if (typeof val === 'object') {
+          if (val.value !== undefined && val.value !== null) push(key, val.value, val.important === true);
+        } else {
+          push(key, val, false);
         }
       }
-    } catch (_inlineError) {
-      // Ignore unreadable inline style fragments; rule declarations still apply.
     }
   }
 
@@ -2483,20 +2240,11 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (media !== null && media !== undefined && media !== '') {
           if (media !== lastMedia) {
             lastMedia = media;
-            try {
-              lastMediaOk = matchesMedia(media, vp || { width: 0, height: 0 });
-            } catch (_mediaError) {
-              lastMediaOk = false;
-            }
+            lastMediaOk = matchesMedia(media, vp || { width: 0, height: 0 });
           }
           if (!lastMediaOk) continue;
         }
-        let m;
-        try {
-          m = matchSelector(rule.ast, node);
-        } catch (_matchError) {
-          continue;
-        }
+        const m = rule.ast === '' ? { matched: false, specificity: [0, 0, 0] } : matchSelector(rule.ast, node);
         if (!m || !m.matched) continue;
         for (let j = 0; j < rule.declarations.length; j += 1) {
           const d = rule.declarations[j];
@@ -2534,22 +2282,17 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     const cached = v2TextExtrasRowCache.get(row);
     if (cached !== undefined) return cached === V2_TEXT_EXTRAS_INVALID ? null : cached;
     let out = V2_TEXT_EXTRAS_INVALID;
-    try {
-      const fontStyle = decodeV2TextExtrasCode(row.fontStyle, V2_FONT_STYLE_BY_CODE);
-      const whiteSpace = decodeV2TextExtrasCode(row.whiteSpace, V2_WHITE_SPACE_BY_CODE);
-      const wordBreak = decodeV2TextExtrasCode(row.wordBreak, V2_WORD_BREAK_BY_CODE);
-      const overflowWrap = decodeV2TextExtrasCode(row.overflowWrap, V2_OVERFLOW_WRAP_BY_CODE);
-      if (fontStyle.ok && whiteSpace.ok && wordBreak.ok && overflowWrap.ok) {
-        out = Object.freeze({
-          fontStyle: fontStyle.value,
-          whiteSpace: whiteSpace.value,
-          wordBreak: wordBreak.value,
-          overflowWrap: overflowWrap.value,
-        });
-      }
-    } catch (_v2RowError) {
-      rethrowKernelFailure(_v2RowError);
-      out = V2_TEXT_EXTRAS_INVALID;
+    const fontStyle = decodeV2TextExtrasCode(row.fontStyle, V2_FONT_STYLE_BY_CODE);
+    const whiteSpace = decodeV2TextExtrasCode(row.whiteSpace, V2_WHITE_SPACE_BY_CODE);
+    const wordBreak = decodeV2TextExtrasCode(row.wordBreak, V2_WORD_BREAK_BY_CODE);
+    const overflowWrap = decodeV2TextExtrasCode(row.overflowWrap, V2_OVERFLOW_WRAP_BY_CODE);
+    if (fontStyle.ok && whiteSpace.ok && wordBreak.ok && overflowWrap.ok) {
+      out = Object.freeze({
+        fontStyle: fontStyle.value,
+        whiteSpace: whiteSpace.value,
+        wordBreak: wordBreak.value,
+        overflowWrap: overflowWrap.value,
+      });
     }
     v2TextExtrasRowCache.set(row, out);
     return out === V2_TEXT_EXTRAS_INVALID ? null : out;
@@ -2558,26 +2301,14 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // M184: decode the resolver's StyleRecord v2 textExtras row (word 117) for
   // an element or pseudo-element. Returns the four typography keywords carried
   // by the row only when the row is present and decodes; word 0 (row absent)
-  // or an undecodable row returns null so callers keep the BoxExtras fallback.
+  // or an undecodable row returns null so callers use the absent-row channel.
   function v2TextExtrasFieldsFor(node, pseudoElement) {
     if (!hasResolver || typeof resolver.getStyleRecordV2 !== 'function') return null;
     if (!node || typeof node !== 'object') return null;
-    let words = null;
-    try {
-      words = resolver.getStyleRecordV2(node, pseudoElement === undefined ? null : pseudoElement);
-    } catch (_v2WordsError) {
-      rethrowKernelFailure(_v2WordsError);
-      words = null;
-    }
+    const words = resolver.getStyleRecordV2(node, pseudoElement === undefined ? null : pseudoElement);
     if (!words || typeof words.length !== 'number' || words.length < STYLE_RECORD_V2_STRIDE_WORDS) return null;
     if (typeof resolver.getStyleRecordV2SideTables !== 'function') return null;
-    let tables = null;
-    try {
-      tables = resolver.getStyleRecordV2SideTables();
-    } catch (_v2TablesError) {
-      rethrowKernelFailure(_v2TablesError);
-      tables = null;
-    }
+    const tables = resolver.getStyleRecordV2SideTables();
     if (!tables || typeof tables !== 'object') return null;
     const id = words[SIDE_TABLE_REF_WORD.textExtras] >>> 0;
     return decodeV2TextExtrasRow(tables.textExtras, id);
@@ -2589,28 +2320,22 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     let guard = 0;
     while (current && typeof current === 'object' && guard < 256) {
       guard += 1;
-      try {
-        resolver.resolveNode(current, vp ? { viewport: vp } : undefined);
-        // M184: an ancestor's v2 textExtras row owns fontStyle when present and
-        // decodable; M240: the resolver computed box side channel is the
-        // absent/undecodable-row fallback (legacy getBoxExtras is no longer read).
-        const v2Text = v2TextExtrasFieldsFor(current);
-        const entry = resolver._lookupSideEntry(current);
-        let raw;
-        if (v2Text !== null) {
-          if (v2Text.fontStyle !== null) raw = v2Text.fontStyle;
-        } else {
-          const cb = entry && entry.computedBox && entry.computedBox.relevant !== false ? entry.computedBox : null;
-          raw = cb && cb.fontStyle !== undefined ? cb.fontStyle : undefined;
-        }
-        if (raw === undefined && entry && entry.effective) raw = sideEffectiveGet(entry.effective, 'font-style');
-        const kw = normalizeFontStyleKeyword(raw);
-        if (kw !== undefined) return kw;
-      } catch (ancestorError) {
-        if (ancestorError instanceof ValueCoreAdapterError) throw ancestorError;
-        rethrowKernelFailure(ancestorError);
-        return undefined;
+      resolver.resolveNode(current, vp ? { viewport: vp } : undefined);
+      // M184: an ancestor's v2 textExtras row owns fontStyle when present and
+      // decodable; M240: the resolver computed box side channel is the
+      // absent/undecodable-row fallback (legacy getBoxExtras is no longer read).
+      const v2Text = v2TextExtrasFieldsFor(current);
+      const entry = resolver._lookupSideEntry(current);
+      let raw;
+      if (v2Text !== null) {
+        if (v2Text.fontStyle !== null) raw = v2Text.fontStyle;
+      } else {
+        const cb = entry && entry.computedBox && entry.computedBox.relevant !== false ? entry.computedBox : null;
+        raw = cb && cb.fontStyle !== undefined ? cb.fontStyle : undefined;
       }
+      if (raw === undefined && entry && entry.effective) raw = sideEffectiveGet(entry.effective, 'font-style');
+      const kw = normalizeFontStyleKeyword(raw);
+      if (kw !== undefined) return kw;
       current = safeTextField(() => current.parentNode);
     }
     return undefined;
@@ -2634,17 +2359,9 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     if (!accessor.present) return null;
     const row = accessor.value;
     if (!row || typeof row !== 'object') return null;
-    let kind;
-    let value;
-    let declared;
-    try {
-      kind = row.wordSpacingKind;
-      value = row.wordSpacingValue;
-      declared = row.wordSpacingDeclared === true;
-    } catch (_scxReadError) {
-      rethrowKernelFailure(_scxReadError);
-      return null;
-    }
+    const kind = row.wordSpacingKind;
+    const value = row.wordSpacingValue;
+    const declared = row.wordSpacingDeclared === true;
     if (kind !== 1 && kind !== 2) return null;
     const numeric = Number(value);
     if (!Number.isFinite(numeric)) return null;
@@ -2654,13 +2371,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   function v2FontSizeForNode(node) {
     if (!hasResolver || typeof resolver.getStyleRecordV2 !== 'function') return undefined;
     if (!node || typeof node !== 'object') return undefined;
-    let row = null;
-    try {
-      row = resolver.getStyleRecordV2(node, null);
-    } catch (_scxFontSizeError) {
-      rethrowKernelFailure(_scxFontSizeError);
-      row = null;
-    }
+    const row = resolver.getStyleRecordV2(node, null);
     return row ? v2FontSizeOfRow(row) : undefined;
   }
 
@@ -2673,12 +2384,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   function inlineOwnWordSpacing(node) {
     const style = safeTextField(() => node && node.style);
     if (!style || typeof style !== 'object') return undefined;
-    let raw;
-    try {
-      raw = typeof style.getPropertyValue === 'function' ? style.getPropertyValue('word-spacing') : undefined;
-    } catch (_inlineWordSpacingError) {
-      raw = undefined;
-    }
+    let raw = typeof style.getPropertyValue === 'function' ? style.getPropertyValue('word-spacing') : undefined;
     if (raw === undefined || raw === null || raw === '') {
       raw = safeTextField(() => style.wordSpacing);
     }
@@ -2762,13 +2468,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     if (typeof resolver._lookupSideEntry !== 'function') return null;
     let ancestorEntry = safeTextField(() => resolver._lookupSideEntry(ancestorNode)) || null;
     if (!ancestorEntry && typeof resolver.resolveNode === 'function') {
-      try {
-        resolver.resolveNode(ancestorNode, walkVp ? { viewport: walkVp } : undefined);
-        ancestorEntry = safeTextField(() => resolver._lookupSideEntry(ancestorNode)) || null;
-      } catch (_ancestorResolveError) {
-        rethrowKernelFailure(_ancestorResolveError);
-        ancestorEntry = null;
-      }
+      resolver.resolveNode(ancestorNode, walkVp ? { viewport: walkVp } : undefined);
+      ancestorEntry = safeTextField(() => resolver._lookupSideEntry(ancestorNode)) || null;
     }
     return ancestorEntry;
   }
@@ -3011,20 +2712,10 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       let record = null;
       if (pseudoElement !== null) {
         if (typeof resolver.resolvePseudo === 'function') {
-          try {
-            record = resolver.resolvePseudo(targetNode, pseudoElement, vp ? { viewport: vp } : undefined);
-          } catch (_pseudoResolveError) {
-            rethrowKernelFailure(_pseudoResolveError);
-            record = null;
-          }
+          record = resolver.resolvePseudo(targetNode, pseudoElement, vp ? { viewport: vp } : undefined);
         }
       } else if (typeof resolver.resolveNode === 'function') {
-        try {
-          record = resolver.resolveNode(targetNode, vp ? { viewport: vp } : undefined);
-        } catch (_resolveError) {
-          rethrowKernelFailure(_resolveError);
-          record = null;
-        }
+        record = resolver.resolveNode(targetNode, vp ? { viewport: vp } : undefined);
       }
       let entry = null;
       if (typeof resolver._lookupSideEntry === 'function') {
@@ -3037,14 +2728,9 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       const textStyleAccessorFn = pseudoLayout ? null : resolver.getTextStyle;
       if (typeof textStyleAccessorFn === 'function') {
         accessorPresent = true;
-        try {
-          accessorValue = vp
-            ? textStyleAccessorFn.call(resolver, targetNode, { viewport: vp })
-            : textStyleAccessorFn.call(resolver, targetNode);
-        } catch (_accessorError) {
-          rethrowKernelFailure(_accessorError);
-          accessorValue = undefined;
-        }
+        accessorValue = vp
+          ? textStyleAccessorFn.call(resolver, targetNode, { viewport: vp })
+          : textStyleAccessorFn.call(resolver, targetNode);
       }
       const accessorRaw = accessorPresent && accessorValue && typeof accessorValue === 'object'
         ? accessorValue
@@ -3066,13 +2752,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
           if (!parent || typeof parent !== 'object') return null;
           let pe = safeTextField(() => resolver._lookupSideEntry(parent)) || null;
           if (!pe && typeof resolver.resolveNode === 'function') {
-            try {
-              resolver.resolveNode(parent, vp ? { viewport: vp } : undefined);
-              pe = safeTextField(() => resolver._lookupSideEntry(parent)) || null;
-            } catch (_parentResolveError) {
-              rethrowKernelFailure(_parentResolveError);
-              pe = null;
-            }
+            resolver.resolveNode(parent, vp ? { viewport: vp } : undefined);
+            pe = safeTextField(() => resolver._lookupSideEntry(parent)) || null;
           }
           return pe;
         })();
@@ -3301,10 +2982,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (scxWordSpacing !== undefined) out.wordSpacing = scxWordSpacing;
       }
       return hasAnyOwnKey(out) ? out : undefined;
-    } catch (textStyleError) {
-      if (textStyleError instanceof ValueCoreAdapterError) throw textStyleError;
-      rethrowKernelFailure(textStyleError);
-      return undefined;
+    } catch (error) {
+      throw layoutHookFailure(error, 'getTextStyle', 'text-style');
     }
   }
 
@@ -3312,38 +2991,38 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     getGridStyle(node, viewport, validation) {
       if (!node || typeof node !== 'object') return null;
       const vp = resolveViewport(viewport);
-      let structured = loadStructured(node, vp, validation);
-      if (!structured) structured = gridAlignmentFallback(node);
-      if (!structured) return null;
-      const cached = gridCache.get(structured);
-      if (cached !== undefined) return cached;
-      // Only calc() tracks read the lazy calc context; skip the closure and
-      // adapter lookup for the common plain length/fr track record.
-      const adapted = structuredHasCalcTrack(structured)
-        ? adaptGridStyleRecord(structured, { getCalcContext: () => calcContextForNode(node, vp, validation) })
-        : adaptGridStyleRecord(structured);
-      gridCache.set(structured, adapted);
-      return adapted;
+      try {
+        let structured = loadStructured(node, vp, validation);
+        if (!structured) structured = gridAlignmentFallback(node);
+        if (!structured) return null;
+        const cached = gridCache.get(structured);
+        if (cached !== undefined) return cached;
+        // Only calc() tracks read the lazy calc context; skip the closure and
+        // adapter lookup for the common plain length/fr track record.
+        const adapted = structuredHasCalcTrack(structured)
+          ? adaptGridStyleRecord(structured, { getCalcContext: () => calcContextForNode(node, vp, validation) })
+          : adaptGridStyleRecord(structured);
+        gridCache.set(structured, adapted);
+        return adapted;
+      } catch (error) {
+        throw layoutHookFailure(error, 'getGridStyle', 'grid');
+      }
     },
     getRootFontSize(node, viewport, validation) {
-      if (!hasResolver) return undefined;
+      if (!hasResolver || typeof resolver.getRootFontSize !== 'function') return undefined;
       try {
-        if (typeof resolver.getRootFontSize !== 'function') return undefined;
         const value = Number(resolver.getRootFontSize(node, { viewport: resolveViewport(viewport) }));
         return Number.isFinite(value) && value > 0 ? value : undefined;
-      } catch (_rootFontError) {
-        rethrowKernelFailure(_rootFontError);
-        return undefined;
+      } catch (error) {
+        throw layoutHookFailure(error, 'getRootFontSize', 'root-font-size');
       }
     },
     getFlexBasis(node, viewport, validation) {
-      if (!hasResolver) return undefined;
+      if (!hasResolver || typeof resolver.getFlexBasis !== 'function') return undefined;
       try {
-        if (typeof resolver.getFlexBasis !== 'function') return undefined;
         return resolver.getFlexBasis(node, { viewport: resolveViewport(viewport) });
-      } catch (_flexBasisError) {
-        rethrowKernelFailure(_flexBasisError);
-        return undefined;
+      } catch (error) {
+        throw layoutHookFailure(error, 'getFlexBasis', 'flex-basis');
       }
     },
   };
@@ -3357,9 +3036,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     hooks.getStyleRecordV2 = (node, pseudoElement) => {
       try {
         return resolver.getStyleRecordV2(node, pseudoElement === undefined ? null : pseudoElement);
-      } catch (_styleRecordV2Error) {
-        rethrowKernelFailure(_styleRecordV2Error);
-        return null;
+      } catch (error) {
+        throw layoutHookFailure(error, 'getStyleRecordV2', 'style-record-v2');
       }
     };
   }
@@ -3367,9 +3045,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     hooks.getStyleRecordV2SideTables = () => {
       try {
         return resolver.getStyleRecordV2SideTables();
-      } catch (_styleRecordV2TablesError) {
-        rethrowKernelFailure(_styleRecordV2TablesError);
-        return null;
+      } catch (error) {
+        throw layoutHookFailure(error, 'getStyleRecordV2SideTables', 'style-record-v2-side-tables');
       }
     };
   }
@@ -3478,16 +3155,14 @@ function withoutV2AspectRatio(row) {
 // null && hooked !== ''` gate (rust-layout.mjs applySideChannelOverrides).
 function aspectRatioHookYieldsValue(hook, node, pseudoElement) {
   if (typeof hook !== 'function') return false;
-  let value;
   try {
-    value = pseudoElement === null || pseudoElement === undefined
+    const value = pseudoElement === null || pseudoElement === undefined
       ? hook(node)
       : hook(node, pseudoElement);
-  } catch (hookError) {
-    rethrowKernelFailure(hookError);
-    return false;
+    return value !== undefined && value !== null && value !== '';
+  } catch (error) {
+    throw layoutHookFailure(error, 'getAspectRatio', 'caller-hook');
   }
-  return value !== undefined && value !== null && value !== '';
 }
 
 /**
@@ -3772,20 +3447,12 @@ function present(value) {
 }
 
 function safeGet(target, key) {
-  try {
-    return target ? target[key] : undefined;
-  } catch (_error) {
-    return undefined;
-  }
+  return target ? target[key] : undefined;
 }
 
 function isMemoryLike(memory) {
   if (!memory || typeof memory !== 'object') return false;
-  try {
-    return Boolean(memory.buffer) && typeof memory.buffer.byteLength === 'number';
-  } catch (_bufferError) {
-    return false;
-  }
+  return Boolean(memory.buffer) && typeof memory.buffer.byteLength === 'number';
 }
 
 function bindingInvalid(message, details) {
@@ -3810,42 +3477,55 @@ function readOption(source, key, label) {
 
 // Mirrors air-layout's M113 normalization: an exports table, an Instance, an
 // `{ exports, memory, capabilities? }` wrapper, or a `{ instance }` wrapper.
+// Host getters throwing during extraction fail closed with a typed
+// `LAYOUT_CORE_BINDING_INVALID` error carrying `cause`.
 function extractInjectedBinding(value) {
   if (!isObjectLike(value)) return null;
-  const directExports = safeGet(value, 'exports');
-  const instance = safeGet(value, 'instance');
-  let nested = null;
-  if (present(directExports)) {
-    nested = directExports;
-  } else if (instance && present(safeGet(instance, 'exports'))) {
-    nested = safeGet(instance, 'exports');
+  try {
+    const directExports = safeGet(value, 'exports');
+    const instance = safeGet(value, 'instance');
+    let nested = null;
+    if (present(directExports)) {
+      nested = directExports;
+    } else if (instance && present(safeGet(instance, 'exports'))) {
+      nested = safeGet(instance, 'exports');
+    }
+    if (nested !== null) {
+      if (!isObjectLike(nested)) return null;
+      let capabilities = safeGet(value, 'capabilities');
+      if (!present(capabilities)) capabilities = safeGet(value, 'airCoreCapabilities');
+      return {
+        exports: nested,
+        wrapperMemory: safeGet(value, 'memory'),
+        capabilities,
+        wrapper: true,
+      };
+    }
+    return { exports: value, wrapperMemory: undefined, capabilities: undefined, wrapper: false };
+  } catch (error) {
+    throw bindingInvalid(
+      `createAir1RuntimeAssembly: layout binding getter threw: ${errorMessage(error)}`,
+      { cause: error },
+    );
   }
-  if (nested !== null) {
-    if (!isObjectLike(nested)) return null;
-    let capabilities = safeGet(value, 'capabilities');
-    if (!present(capabilities)) capabilities = safeGet(value, 'airCoreCapabilities');
-    return {
-      exports: nested,
-      wrapperMemory: safeGet(value, 'memory'),
-      capabilities,
-      wrapper: true,
-    };
-  }
-  return { exports: value, wrapperMemory: undefined, capabilities: undefined, wrapper: false };
 }
 
 // M483 S5-7a: only an ABI 5 core (air_core_abi_version() === 5) is accepted;
 // the ABI 1-4 profiles and their narrower known masks (0x7e / 0xffe / 0x1ffe /
-// 0x7ffe) are retired. A missing, throwing or non-5 probe fails closed with
-// known mask 0 so every capability mask (including 0) is rejected.
+// 0x7ffe) are retired. A missing or non-5 probe fails closed with known mask 0
+// so every capability mask (including 0) is rejected; a throwing probe fails
+// closed with a typed `LAYOUT_CORE_BINDING_INVALID` error (no mask-0 fallback).
 function coreAbiKnownCapMask(exportsObj) {
   const abiProbe = safeGet(exportsObj, 'air_core_abi_version');
   if (typeof abiProbe !== 'function') return 0;
   let abi;
   try {
     abi = abiProbe.call(exportsObj);
-  } catch (_abiError) {
-    return 0;
+  } catch (err) {
+    throw bindingInvalid(
+      `createAir1RuntimeAssembly: air_core_abi_version() probe threw: ${errorMessage(err)}`,
+      { operation: 'air_core_abi_version', cause: err },
+    );
   }
   return abi === LAYOUT_CORE_ABI_VERSION_V5 ? LAYOUT_CORE_KNOWN_CAP_MASK_V5 : 0;
 }
@@ -3892,7 +3572,10 @@ function probeExportsCapabilityMask(exportsObj, knownMask) {
   try {
     raw = fn();
   } catch (err) {
-    return { present: true, valid: false, mask: null, raw: undefined, reason: 'threw', cause: err };
+    throw bindingInvalid(
+      `createAir1RuntimeAssembly: air_core_capabilities() probe threw: ${errorMessage(err)}`,
+      { operation: 'air_core_capabilities', cause: err },
+    );
   }
   const parsed = readCapabilityMask(raw, knownMask);
   return {
@@ -3923,11 +3606,7 @@ function chooseRuntimeCoreSource(bindingEntries) {
 export function bindLayoutExportsMemory(exportsObj, memory) {
   if (!memory || safeGet(exportsObj, 'memory') === memory) return exportsObj;
   const bound = {};
-  try {
-    for (const key of Object.keys(exportsObj)) bound[key] = safeGet(exportsObj, key);
-  } catch (_keysError) {
-    return exportsObj;
-  }
+  for (const key of Object.keys(exportsObj)) bound[key] = safeGet(exportsObj, key);
   bound.memory = memory;
   return bound;
 }
@@ -4286,9 +3965,7 @@ function extrasMarginBits(value) {
   }
   if (value && typeof value === 'object') {
     for (const side of ['TOP', 'RIGHT', 'BOTTOM', 'LEFT']) {
-      let raw;
-      try { raw = value[side.toLowerCase()]; } catch (_e) { raw = undefined; }
-      add(side, raw);
+      add(side, value[side.toLowerCase()]);
     }
   }
   return bits;
@@ -4306,10 +3983,8 @@ function extrasTableSpan(value) {
     col = clampInt(value[0], 1000);
     row = clampInt(value[1], 65535);
   } else if (value && typeof value === 'object') {
-    let c;
-    let r;
-    try { c = value.colSpan !== undefined ? value.colSpan : value.colspan; } catch (_e) { c = undefined; }
-    try { r = value.rowSpan !== undefined ? value.rowSpan : value.rowspan; } catch (_e) { r = undefined; }
+    const c = value.colSpan !== undefined ? value.colSpan : value.colspan;
+    const r = value.rowSpan !== undefined ? value.rowSpan : value.rowspan;
     col = clampInt(c, 1000);
     row = clampInt(r, 65535);
   }
@@ -4320,16 +3995,10 @@ function extrasTextStyle(value) {
   let codes = 0;
   let lineHeightBits = 0;
   if (!value || typeof value !== 'object') return { codes, lineHeightBits };
-  let fontStyle;
-  let wordBreak;
-  let overflowWrap;
-  let lineHeightPx;
-  try { fontStyle = extrasKeyword(value.fontStyle); } catch (_e) { fontStyle = undefined; }
-  try { wordBreak = extrasKeyword(value.wordBreak); } catch (_e) { wordBreak = undefined; }
-  try { overflowWrap = extrasKeyword(value.overflowWrap); } catch (_e) { overflowWrap = undefined; }
-  try {
-    lineHeightPx = value.lineHeightPx !== undefined ? value.lineHeightPx : value.lineHeight;
-  } catch (_e) { lineHeightPx = undefined; }
+  const fontStyle = extrasKeyword(value.fontStyle);
+  const wordBreak = extrasKeyword(value.wordBreak);
+  const overflowWrap = extrasKeyword(value.overflowWrap);
+  const lineHeightPx = value.lineHeightPx !== undefined ? value.lineHeightPx : value.lineHeight;
   const fontCode = fontStyle !== undefined ? LAYOUT_EXTRAS_FONT_STYLE_CODES[fontStyle] : undefined;
   const wordCode = wordBreak !== undefined ? LAYOUT_EXTRAS_WORD_BREAK_CODES[wordBreak] : undefined;
   const wrapCode = overflowWrap !== undefined ? LAYOUT_EXTRAS_OVERFLOW_WRAP_CODES[overflowWrap] : undefined;
@@ -4358,39 +4027,31 @@ function extrasMathRows(table) {
   ];
   const seen = new Set();
   for (const [camel, dashed] of propEntries) {
-    let entry;
-    try {
-      entry = table[camel] !== undefined ? table[camel] : table[dashed];
-    } catch (_e) { entry = undefined; }
+    const entry = table[camel] !== undefined ? table[camel] : table[dashed];
     if (!entry || typeof entry !== 'object') continue;
     if (seen.has(camel)) continue;
     seen.add(camel);
     const propCode = LAYOUT_EXTRAS_MATH_PROPS[camel];
     if (!propCode) continue;
-    let typeRaw;
-    try { typeRaw = extrasKeyword(entry.type); } catch (_e) { typeRaw = undefined; }
+    const typeRaw = extrasKeyword(entry.type);
     const typeCode = typeRaw !== undefined ? LAYOUT_EXTRAS_MATH_TYPES[typeRaw] : undefined;
     if (!typeCode) continue;
     let pxWord = LAYOUT_EXTRAS_F32_UNSET;
     let pctWord = LAYOUT_EXTRAS_F32_UNSET;
-    try {
-      if (entry.px !== undefined && entry.px !== null && Number.isFinite(Number(entry.px))) pxWord = extrasF32Bits(Number(entry.px));
-      if (entry.pct !== undefined && entry.pct !== null && Number.isFinite(Number(entry.pct))) pctWord = extrasF32Bits(Number(entry.pct));
-    } catch (_e) { /* keep unset */ }
+    if (entry.px !== undefined && entry.px !== null && Number.isFinite(Number(entry.px))) pxWord = extrasF32Bits(Number(entry.px));
+    if (entry.pct !== undefined && entry.pct !== null && Number.isFinite(Number(entry.pct))) pctWord = extrasF32Bits(Number(entry.pct));
     const branches = [];
-    try {
-      if (Array.isArray(entry.branches)) {
-        for (const branch of entry.branches.slice(0, 3)) {
-          if (!branch || typeof branch !== 'object') continue;
-          const bpx = Number(branch.px);
-          const bpct = Number(branch.pct);
-          branches.push([
-            Number.isFinite(bpx) ? extrasF32Bits(bpx) : extrasF32Bits(0),
-            Number.isFinite(bpct) ? extrasF32Bits(bpct) : extrasF32Bits(0),
-          ]);
-        }
+    if (Array.isArray(entry.branches)) {
+      for (const branch of entry.branches.slice(0, 3)) {
+        if (!branch || typeof branch !== 'object') continue;
+        const bpx = Number(branch.px);
+        const bpct = Number(branch.pct);
+        branches.push([
+          Number.isFinite(bpx) ? extrasF32Bits(bpx) : extrasF32Bits(0),
+          Number.isFinite(bpct) ? extrasF32Bits(bpct) : extrasF32Bits(0),
+        ]);
       }
-    } catch (_e) { branches.length = 0; }
+    }
     if (typeCode === 1 || typeCode === 2) {
       if (branches.length !== 2) continue;
     } else if (typeCode === 3) {
@@ -4414,19 +4075,17 @@ function extrasPseudoText(info) {
   if (typeof info === 'string') return clean(info);
   if (!info || typeof info !== 'object') return null;
   let text;
-  try {
-    if (typeof info.content === 'string') text = info.content;
-    else if (typeof info.text === 'string') text = info.text;
-  } catch (_e) { text = undefined; }
+  if (typeof info.content === 'string') text = info.content;
+  else if (typeof info.text === 'string') text = info.text;
   return clean(text);
 }
 
 /**
  * M462 `hooks-v1`: collect one node's typed layout-extras row from the resolver
  * hooks (`getMarginAuto` / `getTableSpan` / `getTextStyle` /
- * `getMathLengthDecomps` / `getPseudoContent`). Every hook call is guarded: a
- * throwing or missing hook contributes the zero/unset value for its field, so
- * the returned row is always a plain object the stream encoder accepts.
+ * `getMathLengthDecomps` / `getPseudoContent`). Absent hooks leave the field
+ * at its zero/unset value; a throwing hook fails closed with a typed error
+ * carrying `code` and `cause` (ADR-037, no zero/unset fallback on error).
  *
  * @param {object} node
  * @param {object} hooks layout hook context (engine `env` or `createResolverLayoutHooks` result)
@@ -4448,40 +4107,34 @@ export function collectLayoutExtrasRow(node, hooks, viewport, validation, option
     pseudoAfter: null,
   };
   if (!node || typeof node !== 'object' || !hooks || typeof hooks !== 'object') return row;
-  if (typeof hooks.getMarginAuto === 'function') {
-    try { row.marginAuto = extrasMarginBits(hooks.getMarginAuto(node, viewport, validation)) >>> 0; } catch (_e) { rethrowKernelFailure(_e); /* unset */ }
-  }
-  if (typeof hooks.getTableSpan === 'function') {
-    try {
+  try {
+    if (typeof hooks.getMarginAuto === 'function') {
+      row.marginAuto = extrasMarginBits(hooks.getMarginAuto(node, viewport, validation)) >>> 0;
+    }
+    if (typeof hooks.getTableSpan === 'function') {
       const span = extrasTableSpan(hooks.getTableSpan(node, viewport));
       row.tableSpanCol = span.col;
       row.tableSpanRow = span.row;
-    } catch (_e) { rethrowKernelFailure(_e); /* unset */ }
-  }
-  if (typeof hooks.getTextStyle === 'function') {
-    try {
+    }
+    if (typeof hooks.getTextStyle === 'function') {
       const style = extrasTextStyle(hooks.getTextStyle(node, viewport, validation));
       row.textStyle = style.codes;
       row.lineHeightBits = style.lineHeightBits;
-    } catch (error) {
-      if (error instanceof ValueCoreAdapterError) throw error;
-      rethrowKernelFailure(error);
     }
-  }
-  if (typeof hooks.getMathLengthDecomps === 'function') {
-    try {
+    if (typeof hooks.getMathLengthDecomps === 'function') {
       row.math = extrasMathRows(hooks.getMathLengthDecomps(node, viewport, validation));
-    } catch (_e) { rethrowKernelFailure(_e); row.math = []; }
-  }
-  const collectPseudoContent = !options || options.pseudoContent !== false;
-  if (collectPseudoContent && typeof hooks.getPseudoContent === 'function') {
-    for (const pseudo of ['::before', '::after']) {
-      let info;
-      try { info = hooks.getPseudoContent(node, pseudo, viewport, validation); } catch (_e) { rethrowKernelFailure(_e); info = undefined; }
-      const text = extrasPseudoText(info);
-      if (pseudo === '::before') row.pseudoBefore = text;
-      else row.pseudoAfter = text;
     }
+    const collectPseudoContent = !options || options.pseudoContent !== false;
+    if (collectPseudoContent && typeof hooks.getPseudoContent === 'function') {
+      for (const pseudo of ['::before', '::after']) {
+        const info = hooks.getPseudoContent(node, pseudo, viewport, validation);
+        const text = extrasPseudoText(info);
+        if (pseudo === '::before') row.pseudoBefore = text;
+        else row.pseudoAfter = text;
+      }
+    }
+  } catch (error) {
+    throw layoutHookFailure(error, 'collectLayoutExtrasRow', 'layout-extras');
   }
   return row;
 }

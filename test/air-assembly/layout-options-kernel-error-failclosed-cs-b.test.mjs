@@ -1,10 +1,8 @@
-// CSB P0-2: layout-options hooks must fail closed on typed style-kernel
+// CSB P0-2 / ADR-037: layout-options hooks must fail closed on typed style-kernel
 // resolver failures (DISPOSED / kernel row errors / decode / protocol errors)
-// instead of swallowing them into null/undefined/'none' defaults.
-//
-// The real dist unified core backs a real `createStyleKernelResolver`
-// facade; fault cases wrap that facade to inject typed kernel errors. Plain
-// non-kernel errors keep the legacy fail-soft hook contract.
+// and on plain host/non-kernel thrown errors alike — never swallowing them into
+// null/undefined/'none' defaults. Typed kernel/adapter errors propagate unchanged;
+// other thrown faults throw an AirAssemblyError with code and cause.
 
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,6 +10,7 @@ import fs from 'node:fs';
 
 import { createStyleKernelResolver, createStyleKernelResolverView } from '../../src/air-style/kernel-resolver.mjs';
 import { STYLE_KERNEL_RESOLVER_ERROR, StyleKernelResolverError } from '../../src/air-style/kernel-common.mjs';
+import { AirAssemblyError } from '../../src/air-assembly/errors.mjs';
 import { createResolverLayoutHooks } from '../../src/air-assembly/layout-options.mjs';
 import {
   createValueCoreAdapter,
@@ -273,7 +272,7 @@ test('typed kernel decode/protocol errors from wrapped facade propagate through 
   facade.dispose();
 });
 
-test('healthy kernel facade: legal style values resolve and plain errors still fail soft', () => {
+test('healthy kernel facade: legal style values resolve and plain thrown faults fail closed (ADR-037)', () => {
   const facade = makeFacade(HEALTHY_CSS);
   const tree = healthyTree();
   const hooks = createResolverLayoutHooks(facade, { viewport: VIEWPORT });
@@ -342,26 +341,56 @@ test('healthy kernel facade: legal style values resolve and plain errors still f
     facade.dispose();
   }
 
-  // Non-kernel plain errors keep the legacy fail-soft hook contract.
+  // ADR-037: plain non-kernel thrown errors are never swallowed into defaults.
+  const boom = new Error('boom');
+  let sideLookups = 0;
   const throwing = createResolverLayoutHooks({
-    getGridStyle() { throw new Error('boom'); },
-    getMarginAuto() { throw new Error('boom'); },
-    getRootFontSize() { throw new Error('boom'); },
-    getFlexBasis() { throw new Error('boom'); },
-    getTextOverflow() { throw new Error('boom'); },
-    getTableStyle() { throw new Error('boom'); },
-    getAspectRatio() { throw new Error('boom'); },
-    resolvePseudo() { throw new Error('boom'); },
-    getPseudoContent() { throw new Error('boom'); },
+    _lookupSideEntry() { sideLookups += 1; return { effective: new Map([['aspect-ratio', '4 / 3']]) }; },
+    getGridStyle() { throw boom; },
+    getMarginAuto() { throw boom; },
+    getRootFontSize() { throw boom; },
+    getFlexBasis() { throw boom; },
+    getTextOverflow() { throw boom; },
+    getTableStyle() { throw boom; },
+    getAspectRatio() { throw boom; },
+    getVerticalAlign() { throw boom; },
+    getFlexStyle() { throw boom; },
+    getAlignSelf() { throw boom; },
+    getAlignContent() { throw boom; },
+    getFlexOrder() { throw boom; },
+    resolvePseudo() { throw boom; },
+    getPseudoContent() { throw boom; },
   }, { viewport: VIEWPORT });
   const node = el('div');
-  assert.equal(throwing.getGridStyle(node, VIEWPORT), null);
-  assert.equal(throwing.getMarginAuto(node, VIEWPORT), undefined);
-  assert.equal(throwing.getRootFontSize(node, VIEWPORT), undefined);
-  assert.equal(throwing.getFlexBasis(node, VIEWPORT), undefined);
-  assert.equal(throwing.getTextOverflow(node, VIEWPORT), undefined);
-  assert.equal(throwing.getTableStyle(node, VIEWPORT), undefined);
-  assert.equal(throwing.getAspectRatio(node, VIEWPORT), undefined);
-  assert.equal(throwing.getPseudoStyle(node, '::before', VIEWPORT), null);
-  assert.equal(throwing.getPseudoContent(node, '::before', VIEWPORT), 'none');
+  const runs = [
+    ['getGridStyle', () => throwing.getGridStyle(node, VIEWPORT)],
+    ['getMarginAuto', () => throwing.getMarginAuto(node, VIEWPORT)],
+    ['getRootFontSize', () => throwing.getRootFontSize(node, VIEWPORT)],
+    ['getFlexBasis', () => throwing.getFlexBasis(node, VIEWPORT)],
+    ['getTextOverflow', () => throwing.getTextOverflow(node, VIEWPORT)],
+    ['getTableStyle', () => throwing.getTableStyle(node, VIEWPORT)],
+    ['getPseudoStyle', () => throwing.getPseudoStyle(node, '::before', VIEWPORT)],
+    ['getPseudoContent', () => throwing.getPseudoContent(node, '::before', VIEWPORT)],
+  ];
+  for (const [name, run] of runs) {
+    assert.throws(
+      run,
+      (err) => {
+        assert.ok(err instanceof AirAssemblyError, `${name}: expected AirAssemblyError, got ${err && err.name}`);
+        assert.equal(err.code, 'AIR_ASSEMBLY_LAYOUT_WASM_FAILED', `${name}: code`);
+        assert.equal(err.cause, boom, `${name}: cause identity`);
+        return true;
+      },
+      `${name} must fail closed with typed error and cause`,
+    );
+  }
+  const sideBefore = sideLookups;
+  for (const fn of ['getAspectRatio', 'getVerticalAlign', 'getFlexStyle', 'getAlignSelf', 'getAlignContent', 'getFlexOrder']) {
+    assert.throws(
+      () => throwing[fn](node, VIEWPORT),
+      (err) => err instanceof AirAssemblyError && err.code === 'AIR_ASSEMBLY_LAYOUT_WASM_FAILED' && err.cause === boom,
+      `${fn} fails closed`,
+    );
+  }
+  assert.equal(sideLookups, sideBefore, 'throwing accessor never triggers side-record fallback lookup');
 });
