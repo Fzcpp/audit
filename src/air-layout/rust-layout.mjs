@@ -65,8 +65,8 @@
  *     (no JS per-char scaling / 0.5em / 1.2em / 0.8-0.2 strut heuristics).
  *     Runs whose asset cannot be resolved (no asset, family/glyph not covered,
  *     text-transform != none) use the `measureTextRun({ text, style, record })`
- *     fallback below, and a kernel font error retries the whole pass once on
- *     that fallback.
+ *     path below for runs not covered by a FontAsset; a kernel font error
+ *     fails closed with a typed RustLayoutError.
  *   - Text (measureTextRun fallback when no FontAsset is registered): each text
  *     node gets a staged text run built from the host
  *     `measureTextRun({ text, style, record })` hook: total width/height from
@@ -260,8 +260,8 @@ const FONT_ASSET_NONE = 0xffffffff;
 const NONE_EXTERNAL = 0xffffffff;
 const F32_NAN_BITS = 0x7fc00000;
 
-// M192: FontAsset kernel errors that fall back to the measureTextRun JS path
-// (missing glyph / missing or undecodable asset / unsupported font-run spec).
+// FontAsset families for font matching; kernel font failures propagate as
+// typed errors (no measureTextRun retry path).
 
 const FONT_FAMILY_KEY_MEMO = new Map();
 function normalizeFontFamilyKey(value) {
@@ -5493,10 +5493,9 @@ export function createRustLayout(options = {}) {
 
   // Incremental submission through the persistent Rust session
   // (`air_layout_apply_delta`). Returns true when the delta described the
-  // pass and was relayouted; false when the caller must fall back to the full
-  // `air_layout_set_tree` baseline path. Throws on ABI failures or an
-  // unrepaired output parity mismatch so the caller can discard the session
-  // and rebuild it from scratch.
+  // pass and was relayouted; false only when the tree/topology is not
+  // delta-eligible. Throws on ABI failures or an unrepaired output parity
+  // mismatch so the caller releases the session and fails closed.
   const deltaPatchRowsScratch = [];
   const deltaPatchMasksScratch = [];
   const deltaStyleIdsScratch = [];
@@ -5776,7 +5775,7 @@ export function createRustLayout(options = {}) {
     // ancestor closure. The kernel's cross-frame relative cache restore can
     // drift by 1 ulp when a clean subtree is restored at a moved offset; on
     // any such divergence expand the dirty set to the moved subtrees and
-    // retry once, then throw so the caller rebuilds via full `set_tree`.
+    // retry once, then throw so the caller releases the session and fails closed.
     let attempt = 0;
     let acceptedSnapshot = null;
     for (;;) {
@@ -6103,15 +6102,13 @@ export function createRustLayout(options = {}) {
       const fs = style && Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
       return Math.max(0, Array.from(text).length * fs * 0.5);
     }
-    try {
-      const out = measureFn({ text, style, record: record == null ? null : record });
-      if (!out || typeof out !== 'object') return NaN;
-      const raw = out.width !== undefined ? out.width : out.w;
-      const n = Number(raw);
-      return Number.isFinite(n) && n >= 0 ? n : NaN;
-    } catch (_measureError) {
-      return NaN;
+    const out = measureFn({ text, style, record: record == null ? null : record });
+    const raw = out && typeof out === 'object' ? (out.width !== undefined ? out.width : out.w) : NaN;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) {
+      throw new RustLayoutError('rust-layout: measureTextRun hook returned an invalid width', 'AIR_LAYOUT_TEXT_MEASURE_INVALID', { stage: 'measure-text' });
     }
+    return n;
   }
 
   function measureRunSizes(text, style, record, measureFn) {
@@ -6121,19 +6118,14 @@ export function createRustLayout(options = {}) {
       const w = Math.max(0, Array.from(text).length * fs * 0.5);
       return { width: w, height: lh };
     }
-    let measured = null;
-    try {
-      measured = measureFn({ text, style, record: record == null ? null : record });
-    } catch (_measureError) {
-      measured = null;
-    }
+    const measured = measureFn({ text, style, record: record == null ? null : record });
     const src = measured && typeof measured === 'object' ? measured : {};
     const width = Number(src.width !== undefined ? src.width : src.w);
     const height = Number(src.height !== undefined ? src.height : src.h);
-    return {
-      width: Number.isFinite(width) && width >= 0 ? width : NaN,
-      height: Number.isFinite(height) && height > 0 ? height : NaN,
-    };
+    if (!Number.isFinite(width) || width < 0 || !Number.isFinite(height) || height <= 0) {
+      throw new RustLayoutError('rust-layout: measureTextRun hook returned invalid width/height metrics', 'AIR_LAYOUT_TEXT_MEASURE_INVALID', { stage: 'measure-text' });
+    }
+    return { width, height };
   }
 
   function styleKeyOf(snapshot) {
@@ -6149,13 +6141,14 @@ export function createRustLayout(options = {}) {
     if (measureFn) {
       const base = measureWidthOf('HH', style, record, measureFn);
       const probe = measureWidthOf(`H${ch}H`, style, record, measureFn);
-      if (Number.isFinite(base) && Number.isFinite(probe)) {
-        const diff = probe - base;
-        if (Number.isFinite(diff) && diff >= 0) adv = diff;
-      }
+      const diff = probe - base;
+      if (Number.isFinite(diff) && diff >= 0) adv = diff;
       if (!Number.isFinite(adv)) {
         const single = measureWidthOf(ch, style, record, measureFn);
         if (Number.isFinite(single) && single >= 0) adv = single;
+      }
+      if (!Number.isFinite(adv) || adv < 0) {
+        throw new RustLayoutError('rust-layout: measureTextRun hook produced invalid character advance', 'AIR_LAYOUT_TEXT_MEASURE_INVALID', { stage: 'measure-text' });
       }
     }
     if (!Number.isFinite(adv) || adv < 0) adv = fontSize * 0.5;
@@ -6167,10 +6160,9 @@ export function createRustLayout(options = {}) {
     const chars = Array.from(text);
     const sizes = measureRunSizes(text, style, record, measureFn);
     const fontSize = style && Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
-    const fallbackLineHeight = style && Number.isFinite(style.lineHeight) && style.lineHeight > 0 ? style.lineHeight : fontSize * 1.2;
     const quantize = (v) => (Number.isFinite(v) ? Math.round(v * 1000) / 1000 : v);
-    const totalWidth = quantize(Number.isFinite(sizes.width) ? sizes.width : Math.max(0, chars.length * fontSize * 0.5));
-    const height = quantize(Number.isFinite(sizes.height) && sizes.height > 0 ? sizes.height : fallbackLineHeight);
+    const totalWidth = quantize(sizes.width);
+    const height = quantize(sizes.height);
     const advances = new Float32Array(chars.length);
     if (chars.length > 0) {
       if (chars.length === 1) {
@@ -7216,7 +7208,7 @@ export function createRustLayout(options = {}) {
             const selectedAsset = selectFontAssetForRun(fontAssetPlan, env, pseudoStyle, originNode, spec.text);
             let run;
             if (selectedAsset) {
-                    run = buildFontAssetRun(spec.text, pseudoStyle.snapshot, selectedAsset.id);
+              run = buildFontAssetRun(spec.text, pseudoStyle.snapshot, selectedAsset.id);
             } else {
               run = buildTextRunInput(
                 spec.text,
@@ -8477,7 +8469,7 @@ export function createRustLayout(options = {}) {
   }
 
   function layoutTree(rootNode, callOptions = DEFAULT_EMPTY_CALL_OPTIONS) {
-    return layoutTreeInternal(rootNode, callOptions, null);
+    return layoutTreeInternal(rootNode, callOptions);
   }
 
   function getStats() {

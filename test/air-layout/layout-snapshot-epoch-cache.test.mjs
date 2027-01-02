@@ -491,11 +491,17 @@ test('M878 raw symbol expando, _onChange swap, _entries accessor, and adapter di
     const r9 = layoutWithForcedCapture(engine, root, opts);
     assertLayoutMatchesFresh(root, opts, r9, [root, child], 'fresh adapter swap');
     freshAdapter.dispose();
-    const r10 = layoutWithForcedCapture(engine, root, opts);
-    assertLayoutMatchesFresh(root, opts, r10, [root, child], 'disposed adapter');
+    assert.throws(() => layoutWithForcedCapture(engine, root, opts), (err) => {
+      assert.equal(err && err.code, 'INLINE_CORE_ADAPTER_DISPOSED', `expected INLINE_CORE_ADAPTER_DISPOSED, got ${err && err.code}`);
+      return true;
+    }, 'disposed adapter style reads fail closed with typed error');
     setInlineCoreAdapterProvider(adapter);
     const r11 = layoutWithForcedCapture(engine, root, opts);
     assertLayoutMatchesFresh(root, opts, r11, [root, child], 'rebound adapter');
+    child.style.setProperty('margin-left', '6px');
+    const r12 = engine.layoutTree(root, opts);
+    assert.notEqual(boxOf(r12, child).x, boxOf(r11, child).x, 'clean pass after rebind reflects fresh margin without stale cache');
+    assertLayoutMatchesFresh(root, opts, r12, [root, child], 'clean pass after rebind');
   });
 });
 
@@ -644,8 +650,9 @@ test('M878 r2 non-extensible / frozen raw target, _entries accessor, and symbol 
       const root = el({ width: 200, height: 100 }, [child]);
       return { child, root, opts: baseOpts() };
     }
-    // P1-2: Object.preventExtensions(raw) / Object.freeze(raw) must not keep a
-    // stale snapshot; the memo replays styleFieldsParts and matches fresh.
+    // Object.preventExtensions(raw) makes VStyle ownKeys omit non-configurable
+    // target keys (Proxy invariant TypeError). Under ADR-037 that error fails
+    // closed instead of being swallowed; restoring a valid style recovers cleanly.
     {
       const style = createStyleDeclaration();
       style.cssText = 'width: 60px; height: 20px; margin-left: auto';
@@ -657,12 +664,21 @@ test('M878 r2 non-extensible / frozen raw target, _entries accessor, and symbol 
       assert.equal(cleanBefore, r1, 'clean repeat hits before preventExtensions');
       const raw = style.valueOf();
       Object.preventExtensions(raw);
-      const cleanAfter = engine.layoutTree(root, opts);
-      assertLayoutMatchesFresh(root, opts, cleanAfter, [root, child], 'preventExtensions raw');
-      const forced = layoutWithForcedCapture(engine, root, opts);
-      assert.equal(boxOf(forced, child).x, 140);
-      assertLayoutMatchesFresh(root, opts, forced, [root, child], 'preventExtensions forced');
-      assert.deepEqual(styleFieldsPartsSnapshot(style), styleFieldsPartsSnapshot(style));
+      assert.throws(() => layoutWithForcedCapture(engine, root, opts), (err) => {
+        assert.ok(err instanceof TypeError, `expected Proxy invariant TypeError, got ${err && err.name}`);
+        return true;
+      }, 'non-extensible raw Proxy ownKeys invariant violation throws TypeError');
+      assert.throws(() => engine.layoutTree(root, opts), (err) => err instanceof TypeError,
+        'clean pass also fails closed while Proxy invariant is violated');
+      const replacement = createStyleDeclaration();
+      replacement.cssText = 'width: 60px; height: 20px; margin-left: 4px';
+      child.style = replacement;
+      const recovered = engine.layoutTree(root, opts);
+      assert.notEqual(boxOf(recovered, child).x, boxOf(r1, child).x, 'recovered pass reads fresh style without stale cache');
+      assertLayoutMatchesFresh(root, opts, recovered, [root, child], 'recovered after style replacement');
+      const repeat = engine.layoutTree(root, opts);
+      assert.equal(repeat, recovered, 'clean repeat after recovery hits fresh cache entry');
+      engine.dispose();
     }
     // Accessor on raw._entries must not be trusted as a cached data property.
     {

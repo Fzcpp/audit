@@ -225,7 +225,7 @@ test('M1152 mutation negatives: reintroduced fallback or swallow patterns break 
   assert.equal(hookSwallowMutant.includes('try { return obj ? obj[key] : undefined; } catch (_e) { return undefined; }'), true,
     'getter-swallow mutant contains catch-return-undefined');
   assert.equal(layoutFnSrc.includes('isFontAssetFallbackError'), false, 'layoutTree has no FontAsset second-pass fallback');
-  const fontMutant = layoutFnSrc.replace('return layoutTreeInternal(rootNode, callOptions, null);',
+  const fontMutant = layoutFnSrc.replace('return layoutTreeInternal(rootNode, callOptions);',
     'try { return layoutTreeInternal(rootNode, callOptions, null); } catch (err) { return null; }');
   assert.notEqual(createHash('sha256').update(fontMutant).digest('hex'), createHash('sha256').update(layoutFnSrc).digest('hex'));
 });

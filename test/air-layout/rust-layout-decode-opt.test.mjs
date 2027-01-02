@@ -358,7 +358,7 @@ test('M1101 module surface, pinned bodies, LF hygiene and BASE_SHA pin match bas
     assert.equal(extractFunctionSource(curSource, name), extractFunctionSource(baseSource, name), `${name} body unchanged`);
   }
   const PINNED_BODY_SHA256 = {
-    layoutTree: '744a8fa053bf9aba89a2f6f5a900801bce6bcc37cda0c03429a51487f8744758',
+    layoutTree: '741b37b290e6915c4a44284b57b65111b869cf38ce7200d7a1b39853a2762fe1',
     layoutTreeInternal: 'a2461685ecf31bd6f25eddb596c23d326f2f4a6c8302fe5f1371dce985144cc2',
   };
   for (const [name, sha] of Object.entries(PINNED_BODY_SHA256)) {
