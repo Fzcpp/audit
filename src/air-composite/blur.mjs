@@ -2338,16 +2338,17 @@ function prewarmNow() {
 }
 
 function prewarmTimers() {
-  const scope = typeof globalThis !== 'undefined' ? globalThis : null;
-  if (!scope || typeof scope.setTimeout !== 'function' || typeof scope.clearTimeout !== 'function') {
+  const setFn = typeof setTimeout === 'function' ? setTimeout : null;
+  const clearFn = typeof clearTimeout === 'function' ? clearTimeout : null;
+  if (!setFn || !clearFn) {
     throw compositePrewarmError(
       'COMPOSITE_PREWARM_TIMERS_UNAVAILABLE',
-      'composite prewarm requires globalThis.setTimeout and globalThis.clearTimeout (or explicit timer options)',
+      'composite prewarm requires host setTimeout and clearTimeout (or explicit timer options)',
     );
   }
   return {
-    setTimeoutFn: scope.setTimeout.bind(scope),
-    clearTimeoutFn: scope.clearTimeout.bind(scope),
+    setTimeoutFn: setFn,
+    clearTimeoutFn: clearFn,
   };
 }
 
