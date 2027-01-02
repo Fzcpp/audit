@@ -121,14 +121,15 @@ function enumOf(gl, key) {
 function callIf(gl, method, a, b, c, d, e) {
   const fn = gl[method];
   if (typeof fn !== 'function') return undefined;
-  const argc = arguments.length;
-  if (argc === 2) return fn.call(gl);
-  if (argc === 3) return fn.call(gl, a);
-  if (argc === 4) return fn.call(gl, a, b);
-  if (argc === 5) return fn.call(gl, a, b, c);
-  if (argc === 6) return fn.call(gl, a, b, c, d);
-  if (argc === 7) return fn.call(gl, a, b, c, d, e);
-  return fn.apply(gl, Array.prototype.slice.call(arguments, 2));
+  switch (arguments.length) {
+    case 2: return fn.call(gl);
+    case 3: return fn.call(gl, a);
+    case 4: return fn.call(gl, a, b);
+    case 5: return fn.call(gl, a, b, c);
+    case 6: return fn.call(gl, a, b, c, d);
+    case 7: return fn.call(gl, a, b, c, d, e);
+    default: return fn.apply(gl, Array.prototype.slice.call(arguments, 2));
+  }
 }
 
 function drainGlError(gl) {
@@ -157,6 +158,8 @@ const EMPTY_LIST = Object.freeze([]);
 const EMPTY_OUTSETS = Object.freeze([]);
 const ZERO_RADII = Object.freeze([0, 0, 0, 0]);
 const ZERO_PAIR = Object.freeze([0, 0]);
+const EMPTY_OPTS = Object.freeze({});
+const BOX_SHADOW_OPTS = Object.freeze({ boxShadow: true });
 const RESTORE_CAP_NAMES = Object.freeze(['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST', 'CULL_FACE']);
 
 function finiteMatrixElement(value) {
@@ -169,7 +172,11 @@ export function normalizeMatrix2D(matrix) {
   if (matrix === undefined || matrix === null) return Array.from(IDENTITY_MATRIX_2D);
   if (Array.isArray(matrix) || ArrayBuffer.isView(matrix)) {
     if (matrix.length === 6) {
-      return Array.from(matrix, finiteMatrixElement);
+      return [
+        finiteMatrixElement(matrix[0]), finiteMatrixElement(matrix[1]),
+        finiteMatrixElement(matrix[2]), finiteMatrixElement(matrix[3]),
+        finiteMatrixElement(matrix[4]), finiteMatrixElement(matrix[5]),
+      ];
     }
     if (matrix.length === 16) {
       return [
@@ -179,7 +186,11 @@ export function normalizeMatrix2D(matrix) {
       ];
     }
     if (matrix.length === 9) {
-      return [0, 1, 3, 4, 6, 7].map((i) => finiteMatrixElement(matrix[i]));
+      return [
+        finiteMatrixElement(matrix[0]), finiteMatrixElement(matrix[1]),
+        finiteMatrixElement(matrix[3]), finiteMatrixElement(matrix[4]),
+        finiteMatrixElement(matrix[6]), finiteMatrixElement(matrix[7]),
+      ];
     }
   }
   if (matrix && typeof matrix === 'object') {
@@ -208,7 +219,7 @@ export function multiplyAffine2D(m, n) {
 }
 
 function invertAffine2D(m) {
-  const [a, b, c, d, tx, ty] = m;
+  const a = m[0]; const b = m[1]; const c = m[2]; const d = m[3]; const tx = m[4]; const ty = m[5];
   const det = a * d - b * c;
   if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return null;
   const invDet = 1 / det;
@@ -1426,19 +1437,27 @@ function parseShadowOutsetWithBinding(binding, value, boxShadow) {
   if (typeof value !== 'string') {
     const parsed = parseShadowOutsetInput(value);
     if (!parsed) return 0;
-    return binding !== null
-      ? kernelShadowOutset(binding, parsed, 0)
-      : shadowOutsetFor(parsed, { groupBoundsKernel: null });
+    if (binding !== null) return kernelShadowOutset(binding, parsed, 0);
+    const jsReach = (3 * parsed.blur) / 2 + Math.abs(parsed.spread) + Math.hypot(parsed.offsetX, parsed.offsetY);
+    return Number.isFinite(jsReach) ? jsReach : GROUP_LAYER_MAX_DIMENSION;
   }
   const layers = parseShadowStringLayers(value);
   if (!layers) return 0;
   let best = 0;
-  for (const layer of layers) {
-    const geom = shadowGeometryFromCanonicalLayer(layer);
+  for (let i = 0; i < layers.length; i += 1) {
+    const layer = layers[i];
     const inset = boxShadow && layer.inset === true;
-    const reach = binding !== null
-      ? kernelShadowOutset(binding, geom, inset ? 1 : 0)
-      : (inset ? 0 : shadowOutsetFor(geom, { groupBoundsKernel: null }));
+    let reach = 0;
+    if (binding !== null) {
+      reach = kernelShadowOutset(binding, shadowGeometryFromCanonicalLayer(layer), inset ? 1 : 0);
+    } else if (!inset) {
+      const dx = finiteOrZero(layer.offsetX);
+      const dy = finiteOrZero(layer.offsetY);
+      const b = Math.max(0, finiteOrZero(layer.blur));
+      const s = finiteOrZero(layer.spread);
+      const jsReach = (3 * b) / 2 + Math.abs(s) + Math.hypot(dx, dy);
+      reach = Number.isFinite(jsReach) ? jsReach : GROUP_LAYER_MAX_DIMENSION;
+    }
     if (reach > best) best = reach;
   }
   return best;
@@ -1518,29 +1537,45 @@ function computeDesiredGroupPaintBoundsWithBinding(binding, contentRect, childre
   let y0 = base.y;
   let x1 = base.x + base.width;
   let y1 = base.y + base.height;
-  const list = Array.isArray(children) ? children : (children === null || children === undefined ? [] : [children]);
-  for (const child of list) {
+  const list = Array.isArray(children) ? children : (children === null || children === undefined ? EMPTY_LIST : [children]);
+  for (let ci = 0; ci < list.length; ci += 1) {
+    const child = list[ci];
     const rect = normalizePaintRect(child);
     if (!rect) continue;
-    const grow = (g) => {
-      if (!Number.isFinite(g) || g <= 0) return;
-      x0 = Math.min(x0, rect.x - g);
-      y0 = Math.min(y0, rect.y - g);
-      x1 = Math.max(x1, rect.x + rect.width + g);
-      y1 = Math.max(y1, rect.y + rect.height + g);
-    };
+    const cx1 = rect.x + rect.width;
+    const cy1 = rect.y + rect.height;
     try {
-      grow(shadowListOutsetWithBinding(null, safeField(child, 'boxShadow'), { boxShadow: true }));
-      grow(shadowListOutsetWithBinding(null, safeField(child, 'textShadow'), {}));
-      for (const outset of filterOutsetsForWithBinding(null, child)) grow(outset);
+      const boxOutset = shadowListOutsetWithBinding(null, safeField(child, 'boxShadow'), BOX_SHADOW_OPTS);
+      if (Number.isFinite(boxOutset) && boxOutset > 0) {
+        x0 = Math.min(x0, rect.x - boxOutset);
+        y0 = Math.min(y0, rect.y - boxOutset);
+        x1 = Math.max(x1, cx1 + boxOutset);
+        y1 = Math.max(y1, cy1 + boxOutset);
+      }
+      const textOutset = shadowListOutsetWithBinding(null, safeField(child, 'textShadow'), EMPTY_OPTS);
+      if (Number.isFinite(textOutset) && textOutset > 0) {
+        x0 = Math.min(x0, rect.x - textOutset);
+        y0 = Math.min(y0, rect.y - textOutset);
+        x1 = Math.max(x1, cx1 + textOutset);
+        y1 = Math.max(y1, cy1 + textOutset);
+      }
+      const filterOutsets = filterOutsetsForWithBinding(null, child);
+      for (let oi = 0; oi < filterOutsets.length; oi += 1) {
+        const g = filterOutsets[oi];
+        if (!Number.isFinite(g) || g <= 0) continue;
+        x0 = Math.min(x0, rect.x - g);
+        y0 = Math.min(y0, rect.y - g);
+        x1 = Math.max(x1, cx1 + g);
+        y1 = Math.max(y1, cy1 + g);
+      }
     } catch (err) {
       if (err instanceof ValueCoreAdapterError) throw err;
       // Hostile child descriptors contribute only the base rects.
     }
     x0 = Math.min(x0, rect.x);
     y0 = Math.min(y0, rect.y);
-    x1 = Math.max(x1, rect.x + rect.width);
-    y1 = Math.max(y1, rect.y + rect.height);
+    x1 = Math.max(x1, cx1);
+    y1 = Math.max(y1, cy1);
   }
   if (![x0, y0, x1, y1].every(Number.isFinite)) return null;
   const ix0 = Math.floor(x0);
@@ -1562,7 +1597,8 @@ function computeDesiredGroupPaintBoundsWithBinding(binding, contentRect, childre
 function computeDesiredGroupPaintBoundsViaKernel(binding, base, children) {
   const list = Array.isArray(children) ? children : (children === null || children === undefined ? [] : [children]);
   const childRows = [];
-  for (const child of list) {
+  for (let ci = 0; ci < list.length; ci += 1) {
+    const child = list[ci];
     const rect = normalizePaintRect(child);
     if (!rect) continue;
     const staged = stageBoundsRectOutward(rect);
@@ -1572,13 +1608,15 @@ function computeDesiredGroupPaintBoundsViaKernel(binding, base, children) {
     try {
       const boxRaw = safeField(child, 'boxShadow');
       if (boxRaw !== undefined && boxRaw !== null) {
-        boxOutset = shadowListOutsetWithBinding(binding, boxRaw, { boxShadow: true });
+        boxOutset = shadowListOutsetWithBinding(binding, boxRaw, BOX_SHADOW_OPTS);
       }
       const textRaw = safeField(child, 'textShadow');
       if (textRaw !== undefined && textRaw !== null) {
-        textOutset = shadowListOutsetWithBinding(binding, textRaw, { boxShadow: false });
+        textOutset = shadowListOutsetWithBinding(binding, textRaw, EMPTY_OPTS);
       }
-      for (const outset of filterOutsetsForWithBinding(binding, child)) {
+      const childFilterOutsets = filterOutsetsForWithBinding(binding, child);
+      for (let oi = 0; oi < childFilterOutsets.length; oi += 1) {
+        const outset = childFilterOutsets[oi];
         if (Number.isFinite(outset) && outset > filterOutset) filterOutset = outset;
       }
     } catch (err) {
@@ -1727,8 +1765,11 @@ function normalizePaintRect(value) {
     if (raw === undefined || raw === null) raw = value;
     if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
       if (raw.length < 4) return null;
-      const [x, y, w, h] = [Number(raw[0]), Number(raw[1]), Number(raw[2]), Number(raw[3])];
-      if (![x, y, w, h].every(Number.isFinite) || w < 0 || h < 0) return null;
+      const x = Number(raw[0]);
+      const y = Number(raw[1]);
+      const w = Number(raw[2]);
+      const h = Number(raw[3]);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) || w < 0 || h < 0) return null;
       return { x, y, width: w, height: h };
     }
     if (raw && typeof raw === 'object') {
@@ -1736,7 +1777,7 @@ function normalizePaintRect(value) {
       const y = Number(raw.y !== undefined ? raw.y : (raw.top !== undefined ? raw.top : 0));
       const w = Number(raw.width !== undefined ? raw.width : raw.w);
       const h = Number(raw.height !== undefined ? raw.height : raw.h);
-      if (![x, y, w, h].every(Number.isFinite) || w < 0 || h < 0) return null;
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) || w < 0 || h < 0) return null;
       return { x, y, width: w, height: h };
     }
   } catch {
@@ -1745,102 +1786,112 @@ function normalizePaintRect(value) {
   return null;
 }
 
-function filterOutsetsFor(child) {
-  return filterOutsetsForWithBinding(resolveGroupBoundsKernel(undefined), child);
+function blurOutsetReachWithBinding(binding, b) {
+  if (binding !== null) return kernelBlurOutset(binding, b);
+  const reach = (3 * b) / 2;
+  return Number.isFinite(reach) ? reach : GROUP_LAYER_MAX_DIMENSION;
 }
 
-function filterOutsetsForWithBinding(binding, child) {
-  const filter = safeField(child, 'filter');
-  if (filter === null || filter === undefined) return EMPTY_OUTSETS;
-  const outsets = [];
-  const blurReach = (b) => (binding !== null
-    ? kernelBlurOutset(binding, b)
-    : filterBlurOutset(b, { groupBoundsKernel: null }));
-  const shadowReach = (value, boxShadow) => parseShadowOutsetWithBinding(binding, value, boxShadow);
-  const walk = (fn) => {
-    if (!fn || typeof fn !== 'object') return;
-    let name;
-    try {
-      name = fn.name;
-    } catch {
-      return;
+function pushFilterFnOutset(binding, fn, outsets) {
+  if (!fn || typeof fn !== 'object') return false;
+  let name;
+  try {
+    name = fn.name;
+  } catch {
+    return false;
+  }
+  if (typeof name !== 'string') return false;
+  const key = name.trim().toLowerCase();
+  if (key === 'blur') {
+    const b = parseCssPxLength(safeField(fn, 'value'));
+    if (b !== null) {
+      outsets.push(blurOutsetReachWithBinding(binding, b));
+      return true;
     }
-    if (typeof name !== 'string') return;
-    const key = name.trim().toLowerCase();
-    if (key === 'blur') {
-      const b = parseCssPxLength(safeField(fn, 'value'));
-      if (b !== null) outsets.push(blurReach(b));
-    } else if (key === 'drop-shadow' || key === 'drop_shadow' || key === 'dropshadow') {
-      const reach = shadowReach(safeField(fn, 'value'), false);
-      if (reach > 0) outsets.push(reach);
+  } else if (key === 'drop-shadow' || key === 'drop_shadow' || key === 'dropshadow') {
+    const reach = parseShadowOutsetWithBinding(binding, safeField(fn, 'value'), false);
+    if (reach > 0) {
+      outsets.push(reach);
+      return true;
     }
-  };
+  }
+  return false;
+}
+
+function collectFilterOutsets(binding, filter, outsets) {
+  if (filter === null || filter === undefined) return outsets;
   if (typeof filter === 'string') {
-    for (const fn of tokenizeFilterFunctions(filter)) {
-      walk(fn);
+    const tokens = tokenizeFilterFunctions(filter);
+    for (let i = 0; i < tokens.length; i += 1) {
+      pushFilterFnOutset(binding, tokens[i], outsets);
     }
     return outsets;
   }
   if (typeof filter === 'object') {
     const fns = safeField(filter, 'functions');
     if (Array.isArray(fns)) {
-      for (const fn of fns) walk(fn);
+      for (let i = 0; i < fns.length; i += 1) pushFilterFnOutset(binding, fns[i], outsets);
     }
     const shadows = safeField(filter, 'shadows');
     if (Array.isArray(shadows)) {
-      for (const shadow of shadows) {
-        const reach = shadowReach(shadow, false);
+      for (let i = 0; i < shadows.length; i += 1) {
+        const reach = parseShadowOutsetWithBinding(binding, shadows[i], false);
         if (reach > 0) outsets.push(reach);
       }
     }
     const blurPx = safeField(filter, 'blurPx');
     if (blurPx !== undefined && blurPx !== null) {
       const b = parseCssPxLength(blurPx);
-      if (b !== null && b > 0 && !(Array.isArray(fns) && fns.some((fn) => fn && typeof fn === 'object' && String(safeField(fn, 'name') || '').trim().toLowerCase() === 'blur'))) {
-        outsets.push(blurReach(b));
+      if (b !== null && b > 0) {
+        let hasBlurFn = false;
+        if (Array.isArray(fns)) {
+          for (let i = 0; i < fns.length; i += 1) {
+            const fn = fns[i];
+            if (fn && typeof fn === 'object' && String(safeField(fn, 'name') || '').trim().toLowerCase() === 'blur') {
+              hasBlurFn = true;
+              break;
+            }
+          }
+        }
+        if (!hasBlurFn) outsets.push(blurOutsetReachWithBinding(binding, b));
       }
     }
   }
   return outsets;
 }
 
-// M1262 r1 (P2-2): outset for one shadow declaration in any accepted shape —
-// CSS string, single structured object, render-plan tuple
-// `[x, y, blur, spread]`, or a LIST of shadow layers (array of layer
-// objects / tuples, cf. `normalizeShadowLayers` in render-plan-style.mjs). Lists
-// reduce by max reach, mirroring the comma-split CSS list in
-// `parseShadowOutset`. `boxShadow: true` treats `inset` as zero outset
-// (object flag or tuple's 6th slot, matching `normalizeShadowLayer`).
-function shadowListOutset(value, { boxShadow = false } = {}) {
-  return shadowListOutsetWithBinding(resolveGroupBoundsKernel(undefined), value, { boxShadow });
+function filterHasOutsetsWithBinding(binding, filter) {
+  if (filter === null || filter === undefined) return false;
+  return collectFilterOutsets(binding, filter, []).length > 0;
+}
+
+function filterOutsetsForWithBinding(binding, child) {
+  const filter = safeField(child, 'filter');
+  if (filter === null || filter === undefined) return EMPTY_OUTSETS;
+  return collectFilterOutsets(binding, filter, []);
 }
 
 function shadowListOutsetWithBinding(binding, value, { boxShadow = false } = {}) {
   if (value === undefined || value === null) return 0;
-  const shadowReach = (layer) => parseShadowOutsetWithBinding(binding, layer, boxShadow);
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
-    // A flat numeric tuple (render-plan `[x, y, blur, spread, ...]` whose
-    // first two slots are CSS lengths) is ONE layer, not a list: the list
-    // form's elements are objects/arrays, so a leading number/array-length
-    // slot pair means the tuple itself. Without this branch the tuple's
-    // numeric slots would iterate as length-less junk layers and read 0.
     const first = value.length > 0 ? value[0] : undefined;
     const second = value.length > 1 ? value[1] : undefined;
-    const isCssLengthSlot = (v) => typeof v === 'number' || typeof v === 'string';
-    if (isCssLengthSlot(first) && isCssLengthSlot(second)) {
+    if ((typeof first === 'number' || typeof first === 'string')
+      && (typeof second === 'number' || typeof second === 'string')) {
       if (boxShadow && value.length > 5 && value[5] === true) return 0;
-      return shadowReach(value);
+      return parseShadowOutsetWithBinding(binding, value, boxShadow);
     }
     let best = 0;
-    for (const layer of value) {
+    for (let i = 0; i < value.length; i += 1) {
+      const layer = value[i];
       if (boxShadow && layer && typeof layer === 'object' && !Array.isArray(layer) && !ArrayBuffer.isView(layer) && safeField(layer, 'inset')) continue;
       if (boxShadow && (Array.isArray(layer) || ArrayBuffer.isView(layer)) && layer.length > 5 && layer[5] === true) continue;
-      const reach = shadowReach(layer);
+      const reach = parseShadowOutsetWithBinding(binding, layer, boxShadow);
       if (reach > best) best = reach;
     }
     return best;
   }
-  return shadowReach(value);
+  return parseShadowOutsetWithBinding(binding, value, boxShadow);
 }
 
 // POLYGON CLIP CONTRACT (M1262 r1, P2-1): `normalizeClipPath` preserves the
@@ -1943,8 +1994,6 @@ function normalizeClipPath(clipPath, width, height) {
 export function shouldAllocateGroupLayer(groupOptions, options = {}) {
   const opts = groupOptions && typeof groupOptions === 'object' ? groupOptions : {};
   const binding = resolveGroupBoundsKernel(options && options.groupBoundsKernel);
-  const filterOutsets = (child) => filterOutsetsForWithBinding(binding, child);
-  const shadowOutset = (value, shadowOptions) => shadowListOutsetWithBinding(binding, value, shadowOptions);
   const rethrowKernel = (err) => {
     if (err instanceof GroupBoundsKernelError || err instanceof ValueCoreAdapterError) throw err;
   };
@@ -1994,24 +2043,22 @@ export function shouldAllocateGroupLayer(groupOptions, options = {}) {
   if (opts.needDepth === true) return true;
   if (opts.backdropFilter !== undefined && opts.backdropFilter !== null && opts.backdropFilter !== '') return true;
   try {
-    if (filterOutsets({ filter: opts.filter }).length > 0) return true;
+    if (filterHasOutsetsWithBinding(binding, opts.filter)) return true;
     if (normalizeGroupFilter(opts.filter) !== null) return true;
   } catch (err) {
     rethrowKernel(err);
     return true;
   }
-  const topLevelChildren = [
-    { boxShadow: safeField(opts, 'boxShadow'), textShadow: safeField(opts, 'textShadow'), filter: safeField(opts, 'backdropFilter') },
-  ];
-  for (const probe of topLevelChildren) {
-    try {
-      if (shadowOutset(probe.boxShadow, { boxShadow: true }) > 0) return true;
-      if (shadowOutset(probe.textShadow) > 0) return true;
-      if (filterOutsets(probe).length > 0) return true;
-    } catch (err) {
-      rethrowKernel(err);
-      return true;
-    }
+  const allocBoxShadow = safeField(opts, 'boxShadow');
+  const allocTextShadow = safeField(opts, 'textShadow');
+  const allocBackdropFilter = safeField(opts, 'backdropFilter');
+  try {
+    if (shadowListOutsetWithBinding(binding, allocBoxShadow, BOX_SHADOW_OPTS) > 0) return true;
+    if (shadowListOutsetWithBinding(binding, allocTextShadow, EMPTY_OPTS) > 0) return true;
+    if (filterHasOutsetsWithBinding(binding, allocBackdropFilter)) return true;
+  } catch (err) {
+    rethrowKernel(err);
+    return true;
   }
   let childrenRaw;
   try {
@@ -2023,9 +2070,9 @@ export function shouldAllocateGroupLayer(groupOptions, options = {}) {
     const list = Array.isArray(childrenRaw) ? childrenRaw : [childrenRaw];
     for (const child of list) {
       try {
-        if (shadowOutset(safeField(child, 'boxShadow'), { boxShadow: true }) > 0) return true;
-        if (shadowOutset(safeField(child, 'textShadow')) > 0) return true;
-        if (filterOutsets(child).length > 0) return true;
+        if (shadowListOutsetWithBinding(binding, safeField(child, 'boxShadow'), BOX_SHADOW_OPTS) > 0) return true;
+        if (shadowListOutsetWithBinding(binding, safeField(child, 'textShadow'), EMPTY_OPTS) > 0) return true;
+        if (filterOutsetsForWithBinding(binding, child).length > 0) return true;
         if (child && typeof child === 'object' && child.filter !== undefined && child.filter !== null && child.filter !== '') {
           if (normalizeGroupFilter(child.filter) !== null) return true;
         }
@@ -2092,7 +2139,8 @@ export function normalizeGroupFilter(filter) {
   if (filter === undefined || filter === null) return null;
   if (typeof filter === 'string') {
     if (filter.trim() === '') return null;
-    if (FILTER_STRING_CACHE.has(filter)) return FILTER_STRING_CACHE.get(filter);
+    const cached = FILTER_STRING_CACHE.get(filter);
+    if (cached !== undefined) return cached;
     const normalized = normalizeGroupFilterSource(filter);
     if (FILTER_STRING_CACHE.size >= FILTER_STRING_CACHE_LIMIT) FILTER_STRING_CACHE.clear();
     FILTER_STRING_CACHE.set(filter, normalized);
@@ -2118,17 +2166,23 @@ function normalizeGroupFilterSource(filter) {
   // classification as the element-filter pass). The drop-shadow-only case is
   // allowed through: no colour step executes for drop-shadow in this shader
   // (shadow geometry is a filter-exec concern), so nothing runs silently.
-  const descriptorUnsupported = Array.isArray(descriptor.unsupported) ? descriptor.unsupported : [];
-  const blockingUnsupported = descriptorUnsupported.filter((entry) => entry !== 'drop-shadow');
-  const chainTooLong = Boolean(descriptor.truncated)
-    || descriptorUnsupported.some((entry) => typeof entry === 'string' && entry.startsWith('chain>'));
-  if (chainTooLong) {
+  const rawUnsupported = Array.isArray(descriptor.unsupported) ? descriptor.unsupported : EMPTY_LIST;
+  const blockingUnsupported = [];
+  let hasChainPrefix = false;
+  let onlyDropShadowUnsupported = rawUnsupported.length > 0;
+  for (let ui = 0; ui < rawUnsupported.length; ui += 1) {
+    const entry = rawUnsupported[ui];
+    if (entry !== 'drop-shadow') {
+      blockingUnsupported.push(entry);
+      onlyDropShadowUnsupported = false;
+    }
+    if (typeof entry === 'string' && entry.startsWith('chain>')) hasChainPrefix = true;
+  }
+  if (descriptor.truncated || hasChainPrefix) {
     throw new RangeError(
       'beginGroup: filter chain exceeds the 8-step group shader bound (truncated steps never run)',
     );
   }
-  const onlyDropShadowUnsupported = descriptorUnsupported.length > 0
-    && descriptorUnsupported.every((entry) => entry === 'drop-shadow');
   if (blockingUnsupported.length > 0
     || (descriptor.supported === false && !onlyDropShadowUnsupported)) {
     throw new RangeError(
@@ -2137,26 +2191,43 @@ function normalizeGroupFilterSource(filter) {
   }
   const matrices = new Float32Array(FILTER_UNIFORM_MAX_STEPS * 9);
   const offsets = new Float32Array(FILTER_UNIFORM_MAX_STEPS * 3);
-  const steps = rawSteps.map((step, index) => {
-    const matrix = Array.from(step.matrix, (entry, entryIndex) => {
-      const n = Number(entry);
+  const steps = [];
+  let allIdentity = true;
+  for (let index = 0; index < rawSteps.length; index += 1) {
+    const step = rawSteps[index];
+    const rawMatrix = step.matrix;
+    const matrix = [];
+    for (let entryIndex = 0; entryIndex < rawMatrix.length; entryIndex += 1) {
+      const rawEntry = rawMatrix[entryIndex];
+      const n = Number(rawEntry);
       if (!Number.isFinite(n)) {
-        throw new RangeError(`beginGroup: filter.steps[${index}].matrix[${entryIndex}] must be finite, got ${String(entry)}`);
+        throw new RangeError(`beginGroup: filter.steps[${index}].matrix[${entryIndex}] must be finite, got ${String(rawEntry)}`);
       }
-      return n;
-    });
+      matrix.push(n);
+    }
     const offsetRaw = Array.isArray(step.offset) ? step.offset : [0, 0, 0];
-    const offset = [0, 1, 2].map((entryIndex) => {
-      const n = Number(offsetRaw[entryIndex] === undefined ? 0 : offsetRaw[entryIndex]);
+    const offset = [];
+    for (let entryIndex = 0; entryIndex < 3; entryIndex += 1) {
+      const rawEntry = offsetRaw[entryIndex];
+      const n = Number(rawEntry === undefined ? 0 : rawEntry);
       if (!Number.isFinite(n)) {
-        throw new RangeError(`beginGroup: filter.steps[${index}].offset[${entryIndex}] must be finite, got ${String(offsetRaw[entryIndex])}`);
+        throw new RangeError(`beginGroup: filter.steps[${index}].offset[${entryIndex}] must be finite, got ${String(rawEntry)}`);
       }
-      return n;
-    });
-    for (let i = 0; i < 9; i += 1) matrices[index * 9 + i] = matrix[i];
-    for (let i = 0; i < 3; i += 1) offsets[index * 3 + i] = offset[i];
-    return { name: step.name || 'step', value: step.value, matrix, offset, alpha: 1 };
-  });
+      offset.push(n);
+    }
+    const base = index * 9;
+    for (let i = 0; i < 9; i += 1) matrices[base + i] = matrix[i];
+    const offBase = index * 3;
+    for (let i = 0; i < 3; i += 1) offsets[offBase + i] = offset[i];
+    steps.push(Object.freeze({
+      name: step.name || 'step',
+      value: step.value,
+      matrix: Object.freeze(matrix),
+      offset: Object.freeze(offset),
+      alpha: 1,
+    }));
+    if (allIdentity && !isIdentityColorMatrix(matrix, offset)) allIdentity = false;
+  }
   const alphaRaw = descriptor.alpha !== undefined && descriptor.alpha !== null ? Number(descriptor.alpha) : 1;
   if (!Number.isFinite(alphaRaw)) {
     throw new RangeError(`beginGroup: filter alpha must be finite, got ${String(descriptor.alpha)}`);
@@ -2171,26 +2242,29 @@ function normalizeGroupFilterSource(filter) {
   // or alpha != 1 still return a descriptor; `blurPx > 0` still returns a
   // descriptor for filter-exec (group-layer only uploads colour uniforms, and
   // callers decide blur passes separately).
-  if (alpha === 1 && blurPx <= 0 && steps.every((step) => isIdentityColorMatrix(step.matrix, step.offset))) return null;
+  if (alpha === 1 && blurPx <= 0 && allIdentity) return null;
+  let needsBlurOrDrop = blurPx > 0;
+  if (!needsBlurOrDrop && Array.isArray(descriptor.functions)) {
+    const fns = descriptor.functions;
+    for (let fi = 0; fi < fns.length; fi += 1) {
+      const fn = fns[fi];
+      if (fn && (fn.name === 'blur' || fn.name === 'drop-shadow')) {
+        needsBlurOrDrop = true;
+        break;
+      }
+    }
+  }
   return Object.freeze({
     kind: 'filter-steps',
-    steps: Object.freeze(steps.map((step) => Object.freeze({
-      name: step.name,
-      value: step.value,
-      matrix: Object.freeze(step.matrix.slice()),
-      offset: Object.freeze(step.offset.slice()),
-      alpha: 1,
-    }))),
+    steps: Object.freeze(steps),
     clampEachStep: true,
     stepCount: steps.length,
     alpha,
     filterAlpha: alpha,
     blurPx,
-    needsOffscreenPass: Boolean(descriptor.needsOffscreenPass) || blurPx > 0
-      || (Array.isArray(descriptor.functions)
-        && descriptor.functions.some((fn) => fn && (fn.name === 'blur' || fn.name === 'drop-shadow'))),
+    needsOffscreenPass: Boolean(descriptor.needsOffscreenPass) || needsBlurOrDrop,
     supported: descriptor.supported !== false,
-    unsupported: Array.isArray(descriptor.unsupported) ? Object.freeze(descriptor.unsupported.slice()) : Object.freeze([]),
+    unsupported: Object.freeze(rawUnsupported.slice()),
     truncated: Boolean(descriptor.truncated),
     functions: Array.isArray(descriptor.functions) ? descriptor.functions : [],
     matrices,
@@ -2304,7 +2378,7 @@ function clearSnapshotTarget(gl, framebuffer) {
 // so the content region keeps caller intent while padding can never leak
 // stale pool pixels. Restores the caller's clear color, scissor box and
 // scissor enable bit.
-function clearLayerPadding(gl, { width, height, contentW, contentH, depthStencil, savedState }) {
+function clearLayerPadding(gl, width, height, contentW, contentH, depthStencil, savedState) {
   const bucketW = Math.max(0, Math.floor(Number(width)));
   const bucketH = Math.max(0, Math.floor(Number(height)));
   const cw = Math.min(bucketW, Math.max(0, Math.floor(Number(contentW))));
@@ -2488,9 +2562,12 @@ function restoreState(gl, saved) {
       gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
     }
   }
-  for (const key of RESTORE_CAP_NAMES) {
-    if (saved.caps[key] === undefined) continue;
-    if (saved.caps[key]) callIf(gl, 'enable', enumOf(gl, key));
+  const savedCaps = saved.caps;
+  for (let i = 0; i < RESTORE_CAP_NAMES.length; i += 1) {
+    const key = RESTORE_CAP_NAMES[i];
+    const enabled = savedCaps[key];
+    if (enabled === undefined) continue;
+    if (enabled) callIf(gl, 'enable', enumOf(gl, key));
     else callIf(gl, 'disable', enumOf(gl, key));
   }
   const b = saved.blend;
@@ -2618,7 +2695,8 @@ export function createLayerCompositor(options = {}) {
       map = new Map();
       UNIFORM_LOCATIONS.set(program, map);
     }
-    if (map.has(name)) return map.get(name);
+    const hit = map.get(name);
+    if (hit !== undefined) return hit;
     const loc = typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, name) : null;
     map.set(name, loc);
     return loc;
@@ -2674,39 +2752,6 @@ export function createLayerCompositor(options = {}) {
     return { x: Math.floor(x), y: Math.floor(y), width: Math.ceil(w), height: Math.ceil(h), clipped: false };
   }
 
-  // Axis-aligned bounding box of `rect` after applying the 2D affine `matrix`
-  // ([a, b, c, d, tx, ty]: x' = a*x + c*y + tx, y' = b*x + d*y + ty). Identity returns rect verbatim.
-  // Informational only (`placementRect` metadata); the draw itself uses layerQuadMatrix in the
-  // vertex stage, which preserves rotation, mirroring and skew.
-  function transformRectBounds(rect, matrix) {
-    const a = matrix[0];
-    const b = matrix[1];
-    const c = matrix[2];
-    const d = matrix[3];
-    const tx = matrix[4];
-    const ty = matrix[5];
-    if (a === 1 && b === 0 && c === 0 && d === 1 && tx === 0 && ty === 0) {
-      return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
-    }
-    const x0 = rect.x;
-    const y0 = rect.y;
-    const x1 = rect.x + rect.width;
-    const y1 = rect.y + rect.height;
-    const qx0 = a * x0 + c * y0 + tx;
-    const qy0 = b * x0 + d * y0 + ty;
-    const qx1 = a * x1 + c * y0 + tx;
-    const qy1 = b * x1 + d * y0 + ty;
-    const qx2 = a * x0 + c * y1 + tx;
-    const qy2 = b * x0 + d * y1 + ty;
-    const qx3 = a * x1 + c * y1 + tx;
-    const qy3 = b * x1 + d * y1 + ty;
-    const minX = Math.min(qx0, qx1, qx2, qx3);
-    const maxX = Math.max(qx0, qx1, qx2, qx3);
-    const minY = Math.min(qy0, qy1, qy2, qy3);
-    const maxY = Math.max(qy0, qy1, qy2, qy3);
-    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
-  }
-
   function transformRectBoundsArray(rect, matrix, out) {
     const a = matrix[0];
     const b = matrix[1];
@@ -2750,7 +2795,7 @@ export function createLayerCompositor(options = {}) {
   //   parentPage = localMatrix * (rect.x + localX, rect.y + localY)
   // => [a, b, 0, c, d, 0, a*rect.x + c*rect.y + tx, b*rect.x + d*rect.y + ty, 1].
   function layerQuadMatrix(rect, matrix) {
-    const [a, b, c, d, tx, ty] = matrix;
+    const a = matrix[0]; const b = matrix[1]; const c = matrix[2]; const d = matrix[3]; const tx = matrix[4]; const ty = matrix[5];
     return [
       a, b, 0,
       c, d, 0,
@@ -2814,7 +2859,7 @@ export function createLayerCompositor(options = {}) {
       contentHeight: rect.height,
       contentW,
       contentH,
-      contentRect: uvRect.slice(),
+      contentRect: [0, 0, uvRect[2], uvRect[3]],
       dpr: entryDpr,
       uvRect,
       opacity: entry.opacity,
@@ -2874,9 +2919,10 @@ export function createLayerCompositor(options = {}) {
     // M1477: when compositing into a dpr-scaled parent layer FBO the GL
     // viewport is the device-scaled parent viewport; the uploaded u_viewport
     // stays the logical parent viewport (NDC is resolution-independent).
-    const deviceDrawViewport = parentDpr === 1
-      ? drawViewport
-      : [drawViewport[0] * parentDpr, drawViewport[1] * parentDpr, drawViewport[2] * parentDpr, drawViewport[3] * parentDpr];
+    const deviceVpX = drawViewport[0] * parentDpr;
+    const deviceVpY = drawViewport[1] * parentDpr;
+    const deviceVpW = drawViewport[2] * parentDpr;
+    const deviceVpH = drawViewport[3] * parentDpr;
     const blendId = entry.blendId || 0;
     const wantsShaderBlend = blendId > 0 && !entry.blendHook
       && !(renderer && (typeof renderer.compositeLayer === 'function' || typeof renderer.compositeGroup === 'function'))
@@ -2914,21 +2960,55 @@ export function createLayerCompositor(options = {}) {
       if (typeof gl.copyTexSubImage2D !== 'function' && typeof gl.blitFramebuffer !== 'function') {
         throw new Error(`drawCompositeQuad: CSS blend mode '${entry.cssBlendMode}' (group ${entry.groupId}) requires copyTexSubImage2D or blitFramebuffer for the backdrop snapshot`);
       }
-      const placement = transformRectBounds(entry.rect, entry.localMatrix);
+      const contentRectBox = entry.rect;
       // Snapshot the drawn quad's placed footprint (layerRect under
       // localMatrix), not only the content box, so halo pixels outside the
       // border-box blend against the backdrop actually beneath them
       // instead of clamped edge texels (P2-2). For non-expanded groups
       // layerRect == rect and this is byte-identical to placement.
-      const quadPlacement = transformRectBounds(entry.layerRect || entry.rect, entry.localMatrix);
-      const footX0 = Math.min(placement.x, quadPlacement.x);
-      const footY0 = Math.min(placement.y, quadPlacement.y);
-      const footX1 = Math.max(placement.x + placement.width, quadPlacement.x + quadPlacement.width);
-      const footY1 = Math.max(placement.y + placement.height, quadPlacement.y + quadPlacement.height);
-      const boundsRect = [
-        Math.floor(footX0), Math.floor(footY0),
-        Math.max(1, Math.ceil(footX1) - Math.floor(footX0)), Math.max(1, Math.ceil(footY1) - Math.floor(footY0)),
-      ];
+      const quadSourceRect = entry.layerRect || contentRectBox;
+      const lmQuad = entry.localMatrix;
+      const ma = lmQuad[0]; const mb = lmQuad[1]; const mc = lmQuad[2]; const md = lmQuad[3]; const mtx = lmQuad[4]; const mty = lmQuad[5];
+      let footX0; let footY0; let footX1; let footY1;
+      if (ma === 1 && mb === 0 && mc === 0 && md === 1 && mtx === 0 && mty === 0) {
+        footX0 = Math.min(contentRectBox.x, quadSourceRect.x);
+        footY0 = Math.min(contentRectBox.y, quadSourceRect.y);
+        footX1 = Math.max(contentRectBox.x + contentRectBox.width, quadSourceRect.x + quadSourceRect.width);
+        footY1 = Math.max(contentRectBox.y + contentRectBox.height, quadSourceRect.y + quadSourceRect.height);
+      } else {
+        const cx0 = contentRectBox.x;
+        const cy0 = contentRectBox.y;
+        const cx1 = cx0 + contentRectBox.width;
+        const cy1 = cy0 + contentRectBox.height;
+        const cqx0 = ma * cx0 + mc * cy0 + mtx;
+        const cqy0 = mb * cx0 + md * cy0 + mty;
+        const cqx1 = ma * cx1 + mc * cy0 + mtx;
+        const cqy1 = mb * cx1 + md * cy0 + mty;
+        const cqx2 = ma * cx0 + mc * cy1 + mtx;
+        const cqy2 = mb * cx0 + md * cy1 + mty;
+        const cqx3 = ma * cx1 + mc * cy1 + mtx;
+        const cqy3 = mb * cx1 + md * cy1 + mty;
+        const qx0 = quadSourceRect.x;
+        const qy0 = quadSourceRect.y;
+        const qx1 = qx0 + quadSourceRect.width;
+        const qy1 = qy0 + quadSourceRect.height;
+        const qqx0 = ma * qx0 + mc * qy0 + mtx;
+        const qqy0 = mb * qx0 + md * qy0 + mty;
+        const qqx1 = ma * qx1 + mc * qy0 + mtx;
+        const qqy1 = mb * qx1 + md * qy0 + mty;
+        const qqx2 = ma * qx0 + mc * qy1 + mtx;
+        const qqy2 = mb * qx0 + md * qy1 + mty;
+        const qqx3 = ma * qx1 + mc * qy1 + mtx;
+        const qqy3 = mb * qx1 + md * qy1 + mty;
+        footX0 = Math.min(Math.min(cqx0, cqx1, cqx2, cqx3), Math.min(qqx0, qqx1, qqx2, qqx3));
+        footY0 = Math.min(Math.min(cqy0, cqy1, cqy2, cqy3), Math.min(qqy0, qqy1, qqy2, qqy3));
+        footX1 = Math.max(Math.max(cqx0, cqx1, cqx2, cqx3), Math.max(qqx0, qqx1, qqx2, qqx3));
+        footY1 = Math.max(Math.max(cqy0, cqy1, cqy2, cqy3), Math.max(qqy0, qqy1, qqy2, qqy3));
+      }
+      const bx0 = Math.floor(footX0);
+      const by0 = Math.floor(footY0);
+      const bw = Math.max(1, Math.ceil(footX1) - bx0);
+      const bh = Math.max(1, Math.ceil(footY1) - by0);
       // Intersect the placement with the parent attachment before snapshotting:
       // rotated/scaled/partially offscreen placements would otherwise hand
       // copyTexSubImage2D/blitFramebuffer source rects outside the parent FBO
@@ -2959,12 +3039,12 @@ export function createLayerCompositor(options = {}) {
         clipY1 = pv[1] + pv[3];
         clipY0 = pv[1] + pv[3] - parentAttachmentSize[1];
       }
-      const ix0 = Math.max(clipX0, boundsRect[0]);
-      const iy0 = Math.max(clipY0, boundsRect[1]);
-      const ix1 = Math.min(clipX1, boundsRect[0] + boundsRect[2]);
-      const iy1 = Math.min(clipY1, boundsRect[1] + boundsRect[3]);
+      const ix0 = Math.max(clipX0, bx0);
+      const iy0 = Math.max(clipY0, by0);
+      const ix1 = Math.min(clipX1, bx0 + bw);
+      const iy1 = Math.min(clipY1, by0 + bh);
       if (!(ix1 > ix0 && iy1 > iy0)) {
-        throw new Error(`drawCompositeQuad: CSS blend mode '${entry.cssBlendMode}' (group ${entry.groupId}) has no visible backdrop region; placement [${boundsRect.join(', ')}] does not intersect the parent attachment page region [${[clipX0, clipY0, clipX1, clipY1].join(', ')}]`);
+        throw new Error(`drawCompositeQuad: CSS blend mode '${entry.cssBlendMode}' (group ${entry.groupId}) has no visible backdrop region; placement [${bx0}, ${by0}, ${bw}, ${bh}] does not intersect the parent attachment page region [${clipX0}, ${clipY0}, ${clipX1}, ${clipY1}]`);
       }
       const backdropRect = [ix0, iy0, ix1 - ix0, iy1 - iy0];
       const blitMask = enumOf(gl, 'COLOR_BUFFER_BIT');
@@ -2973,7 +3053,7 @@ export function createLayerCompositor(options = {}) {
       let backdropTexture = null;
       let backdropFrameWidth = backdropRect[2];
       let backdropFrameHeight = backdropRect[3];
-      params.backdropRect = backdropRect.slice();
+      params.backdropRect = backdropRect;
       params.blendId = blendId;
       let checkSnapshotGlError = false;
       if (glErrorCheckMode === 'strict') {
@@ -3067,7 +3147,7 @@ export function createLayerCompositor(options = {}) {
         }
         const program = resolveProgram();
         bindDrawFramebuffer(gl, entry.parentFramebuffer === undefined ? null : entry.parentFramebuffer);
-        callIf(gl, 'viewport', deviceDrawViewport[0], deviceDrawViewport[1], deviceDrawViewport[2], deviceDrawViewport[3]);
+        callIf(gl, 'viewport', deviceVpX, deviceVpY, deviceVpW, deviceVpH);
         applyCompositeScissor(gl, entry);
         callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
         callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
@@ -3181,7 +3261,7 @@ export function createLayerCompositor(options = {}) {
     }
 
     bindDrawFramebuffer(gl, entry.parentFramebuffer === undefined ? null : entry.parentFramebuffer);
-    callIf(gl, 'viewport', deviceDrawViewport[0], deviceDrawViewport[1], deviceDrawViewport[2], deviceDrawViewport[3]);
+    callIf(gl, 'viewport', deviceVpX, deviceVpY, deviceVpW, deviceVpH);
     applyCompositeScissor(gl, entry);
     callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
     callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
@@ -3345,7 +3425,8 @@ export function createLayerCompositor(options = {}) {
         ? derivedChildren
         : (derivedChildren === undefined || derivedChildren === null ? EMPTY_LIST : [derivedChildren]);
       let derived = null;
-      for (const derivedChild of derivedList) {
+      for (let di = 0; di < derivedList.length; di += 1) {
+        const derivedChild = derivedList[di];
         const childRect = normalizePaintRect(derivedChild);
         if (!childRect) continue;
         if (!derived) {
@@ -3362,7 +3443,7 @@ export function createLayerCompositor(options = {}) {
       if (!derived) {
         throw new RangeError('beginGroup: bounds must be a finite [x, y, width, height] rect (no readable child rect to derive bounds from)');
       }
-      boundsSource = [derived.x, derived.y, derived.width, derived.height];
+      boundsSource = derived;
     }
     const rect = computeTargetRect(boundsSource, frameW, frameH);
     // M872: filter normalization is fail-closed BEFORE any FBO acquire (same
@@ -3434,7 +3515,7 @@ export function createLayerCompositor(options = {}) {
       const lockedOffset = hasContentOffset
         ? [Number(opts.contentOffsetPx[0]), Number(opts.contentOffsetPx[1])]
         : [rect.x - extentRect.x, rect.y - extentRect.y];
-      if (!lockedOffset.every(Number.isFinite)) {
+      if (!Number.isFinite(lockedOffset[0]) || !Number.isFinite(lockedOffset[1])) {
         throw new RangeError(`beginGroup: contentOffsetPx must be finite numbers, got [${lockedOffset.join(', ')}]`);
       }
       if (lockedOffset[0] < 0 || lockedOffset[1] < 0
@@ -3483,27 +3564,34 @@ export function createLayerCompositor(options = {}) {
       }
       const optFilter = rawGroupFilter;
       const binding = resolveGroupBoundsKernel(groupBoundsKernelOption);
-      const filterOutsets = (child) => filterOutsetsForWithBinding(binding, child);
       let sawSources = false;
       if (childList !== undefined && childList !== null) sawSources = true;
       // The group's own filter counts even when normalizeGroupFilter
       // collapses a drop-shadow-only chain to `null` (no colour step):
       // the shadow geometry still paints past the border-box.
-      if (optFilter !== undefined && optFilter !== null) {
-        if (filterOutsets({ filter: optFilter }).length > 0) sawSources = true;
-      }
+      if (optFilter !== undefined && optFilter !== null
+        && filterHasOutsetsWithBinding(binding, optFilter)) sawSources = true;
       if (groupFilter !== null && groupFilter.blurPx > 0) sawSources = true;
-      if (Array.isArray(groupFilter && groupFilter.functions)
-        && groupFilter.functions.some((fn) => fn && (fn.name === 'blur' || fn.name === 'drop-shadow'))) sawSources = true;
+      if (groupFilter !== null && Array.isArray(groupFilter.functions)) {
+        const fns = groupFilter.functions;
+        for (let fi = 0; fi < fns.length; fi += 1) {
+          const fn = fns[fi];
+          if (fn && (fn.name === 'blur' || fn.name === 'drop-shadow')) {
+            sawSources = true;
+            break;
+          }
+        }
+      }
       // M1262: top-level shadow declarations on the group options paint the
       // same halo children declare — an element opened with its own
       // `boxShadow`/`textShadow` must not hard-clip at the border-box.
       const topBoxShadow = safeField(opts, 'boxShadow');
       const topTextShadow = safeField(opts, 'textShadow');
       const topBackdropFilter = safeField(opts, 'backdropFilter');
-      if (shadowListOutsetWithBinding(binding, topBoxShadow, { boxShadow: true }) > 0) sawSources = true;
-      if (shadowListOutsetWithBinding(binding, topTextShadow, {}) > 0) sawSources = true;
-      if (filterOutsets({ backdropFilter: topBackdropFilter, filter: topBackdropFilter }).length > 0) sawSources = true;
+      if (shadowListOutsetWithBinding(binding, topBoxShadow, BOX_SHADOW_OPTS) > 0) sawSources = true;
+      if (shadowListOutsetWithBinding(binding, topTextShadow, EMPTY_OPTS) > 0) sawSources = true;
+      if (topBackdropFilter !== undefined && topBackdropFilter !== null
+        && filterHasOutsetsWithBinding(binding, topBackdropFilter)) sawSources = true;
 
       let rawClip;
       try {
@@ -3553,16 +3641,21 @@ export function createLayerCompositor(options = {}) {
       }
       if (sawSources && !hasExtent && !hasContentOffset) {
         const children = [];
-        if (Array.isArray(childList)) children.push(...childList);
+        if (Array.isArray(childList)) {
+          for (let ci = 0; ci < childList.length; ci += 1) children.push(childList[ci]);
+        }
         else if (childList !== undefined && childList !== null) children.push(childList);
         if (groupFilter !== null || (optFilter !== undefined && optFilter !== null)) {
-          children.push({ bounds: [rect.x, rect.y, rect.width, rect.height], filter: optFilter });
+          children.push({ x: rect.x, y: rect.y, width: rect.width, height: rect.height, filter: optFilter });
         }
         if (topBoxShadow !== undefined && topBoxShadow !== null
           || topTextShadow !== undefined && topTextShadow !== null
           || topBackdropFilter !== undefined && topBackdropFilter !== null) {
           children.push({
-            bounds: [rect.x, rect.y, rect.width, rect.height],
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
             boxShadow: topBoxShadow,
             textShadow: topTextShadow,
             filter: topBackdropFilter,
@@ -3607,12 +3700,10 @@ export function createLayerCompositor(options = {}) {
     // M1477: gl.viewport is scaled by the group's dpr so page-space CSS
     // coordinates rasterize into the exact device-pixel content region
     // contentW x contentH (identity at dpr=1, preserving legacy behavior).
-    const layerDeviceViewport = [
-      layerViewport[0] * dpr,
-      layerViewport[1] * dpr,
-      layerViewport[2] * dpr,
-      layerViewport[3] * dpr,
-    ];
+    const layerVpX = layerViewport[0] * dpr;
+    const layerVpY = layerViewport[1] * dpr;
+    const layerVpW = layerViewport[2] * dpr;
+    const layerVpH = layerViewport[3] * dpr;
 
     let clipScissor = null;
     if (clipRectBounds) {
@@ -3734,7 +3825,7 @@ export function createLayerCompositor(options = {}) {
 
       if (!isZeroOpacity) {
         bindDrawFramebuffer(gl, fboHandle.framebuffer);
-        callIf(gl, 'viewport', layerDeviceViewport[0], layerDeviceViewport[1], layerDeviceViewport[2], layerDeviceViewport[3]);
+        callIf(gl, 'viewport', layerVpX, layerVpY, layerVpW, layerVpH);
 
         if (opts.clear !== false) {
           // M588: skip redundant cap disables when the shared tracker already
@@ -3764,14 +3855,15 @@ export function createLayerCompositor(options = {}) {
           // of clearing the content region (clear: false), the padding is
           // cleared to transparent black under scissor so linear edge sampling
           // can never bleed stale pool pixels into the composite.
-          clearLayerPadding(gl, {
-            width: fboHandle.width,
-            height: fboHandle.height,
+          clearLayerPadding(
+            gl,
+            fboHandle.width,
+            fboHandle.height,
             contentW,
             contentH,
-            depthStencil: Boolean(fboHandle.depthStencil),
+            Boolean(fboHandle.depthStencil),
             savedState,
-          });
+          );
           entry.paddingCleared = true;
         }
 
