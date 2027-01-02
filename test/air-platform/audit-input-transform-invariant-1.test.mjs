@@ -17,44 +17,48 @@ function throwingGetterEvent() {
   };
 }
 
-function proxyEvent(trapImpl, extra = {}) {
-  return new Proxy(extra, {
-    get(_target, prop) {
-      if (trapImpl && typeof trapImpl.get === 'function') return trapImpl.get(prop);
-      return undefined;
-    },
+function assertFieldReadThrows(fn, causeMessage) {
+  assert.throws(fn, (err) => {
+    assert.ok(err instanceof TypeError, 'expected TypeError');
+    assert.equal(err.code, 'INPUT_TRANSFORM_FIELD_READ_FAILED');
+    assert.ok(err.cause instanceof Error, 'typed error must carry cause');
+    assert.equal(err.cause.message, causeMessage);
+    return true;
   });
 }
 
-test('throwing type getter fails closed to null instead of throwing', () => {
-  assert.doesNotThrow(() => normalizePointerLike(throwingGetterEvent()));
-  assert.equal(normalizePointerLike(throwingGetterEvent()), null);
-  assert.deepEqual(expandTouchChangedTouches(throwingGetterEvent()), []);
+test('throwing type getter throws typed error with cause instead of null/[] fallback', () => {
+  assertFieldReadThrows(() => normalizePointerLike(throwingGetterEvent()), 'boom-type');
+  assertFieldReadThrows(() => expandTouchChangedTouches(throwingGetterEvent()), 'boom-type');
 });
 
-test('throwing coordinate/button/timeStamp getters default like missing fields', () => {
-  const ev = new Proxy({ type: 'pointerdown', pointerId: 5 }, {
-    get(target, prop) {
-      if (prop === 'clientX' || prop === 'clientY' || prop === 'button' || prop === 'timeStamp') {
-        throw new Error(`boom-${String(prop)}`);
-      }
-      return target[prop];
-    },
-  });
-  let out;
-  assert.doesNotThrow(() => { out = normalizePointerLike(ev, { canvasRect: RECT }); });
-  assert.equal(out.x, -10);
-  assert.equal(out.y, -20);
-  assert.equal(out.button, 0);
-  assert.equal(out.buttons, 1);
-  assert.equal(out.pointerId, 5);
-  assert.equal(out.timeStamp, 0);
+test('throwing coordinate/button/timeStamp getters propagate typed error with cause', () => {
+  for (const field of ['clientX', 'clientY', 'button', 'timeStamp']) {
+    const boom = new Error(`boom-${field}`);
+    const ev = new Proxy({ type: 'pointerdown', pointerId: 5 }, {
+      get(target, prop) {
+        if (prop === field) throw boom;
+        return target[prop];
+      },
+    });
+    assert.throws(() => normalizePointerLike(ev, { canvasRect: RECT }), (err) => {
+      assert.ok(err instanceof TypeError);
+      assert.equal(err.code, 'INPUT_TRANSFORM_FIELD_READ_FAILED');
+      assert.equal(err.cause, boom);
+      return true;
+    });
+  }
 });
 
-test('throwing now() and non-finite now fall back to 0 instead of throwing', () => {
+test('throwing now() throws typed error with cause; non-finite now uses spec default 0', () => {
   const base = { type: 'pointerdown', clientX: 10, clientY: 20 };
-  assert.doesNotThrow(() => normalizePointerLike(base, { now: () => { throw new Error('boom-now'); } }));
-  assert.equal(normalizePointerLike(base, { now: () => { throw new Error('boom-now'); } }).timeStamp, 0);
+  const boom = new Error('boom-now');
+  assert.throws(() => normalizePointerLike(base, { now: () => { throw boom; } }), (err) => {
+    assert.ok(err instanceof TypeError);
+    assert.equal(err.code, 'INPUT_TRANSFORM_NOW_FAILED');
+    assert.equal(err.cause, boom);
+    return true;
+  });
   assert.equal(normalizePointerLike(base, { now: () => NaN }).timeStamp, 0);
   assert.equal(normalizePointerLike(base, { now: () => Infinity }).timeStamp, 0);
   assert.equal(normalizePointerLike(base, { now: '555' }).timeStamp, 0);
@@ -63,18 +67,14 @@ test('throwing now() and non-finite now fall back to 0 instead of throwing', () 
   assert.ok(Object.is(normalizePointerLike(base, { now: -0 }).timeStamp, 0));
 });
 
-test('throwing proxy traps never propagate out of the public API', () => {
+test('throwing proxy traps propagate typed errors with cause out of the public API', () => {
   const hostile = new Proxy({}, {
     get() { throw new TypeError('hostile get'); },
     has() { throw new TypeError('hostile has'); },
   });
-  assert.doesNotThrow(() => normalizePointerLike(hostile));
-  assert.equal(normalizePointerLike(hostile), null);
-  assert.doesNotThrow(() => expandTouchChangedTouches(hostile));
-  assert.deepEqual(expandTouchChangedTouches(hostile), []);
+  assertFieldReadThrows(() => normalizePointerLike(hostile), 'hostile get');
+  assertFieldReadThrows(() => expandTouchChangedTouches(hostile), 'hostile get');
 
-  // Proxy that serves a valid type but throws on every other read: field
-  // reads fail closed, the supported type still normalizes with defaults.
   const halfHostile = new Proxy({ type: 'pointerdown' }, {
     get(target, prop) {
       if (prop === 'type') return 'pointerdown';
@@ -82,22 +82,21 @@ test('throwing proxy traps never propagate out of the public API', () => {
       throw new Error('hostile field');
     },
   });
-  let out;
-  assert.doesNotThrow(() => { out = normalizePointerLike(halfHostile, {}); });
-  assert.equal(out.type, 'pointerdown');
-  assert.equal(out.x, 0);
-  assert.equal(out.timeStamp, 0);
+  assertFieldReadThrows(() => normalizePointerLike(halfHostile, {}), 'hostile field');
 });
 
-test('throwing canvasRect getter falls back to zero origin', () => {
+test('throwing canvasRect getter throws typed error with cause instead of zero origin', () => {
+  const boom = new Error('boom-rect');
   const opts = {
-    get canvasRect() { throw new Error('boom-rect'); },
+    get canvasRect() { throw boom; },
     now: 42,
   };
-  const out = normalizePointerLike({ type: 'pointerdown', clientX: 5, clientY: 6, timeStamp: 9 }, opts);
-  assert.equal(out.x, 5);
-  assert.equal(out.y, 6);
-  assert.equal(out.timeStamp, 9);
+  assert.throws(() => normalizePointerLike({ type: 'pointerdown', clientX: 5, clientY: 6, timeStamp: 9 }, opts), (err) => {
+    assert.ok(err instanceof TypeError);
+    assert.equal(err.code, 'INPUT_TRANSFORM_FIELD_READ_FAILED');
+    assert.equal(err.cause, boom);
+    return true;
+  });
 });
 
 test('-0 is canonicalized to +0 across coords, timeStamp, and wheel deltas', () => {
@@ -242,34 +241,23 @@ test('non-object touch entries are skipped, not crashed on', () => {
   assert.deepEqual(out.changedTouches, [{ clientX: 20, clientY: 30, x: 10, y: 10, identifier: 8 }]);
 });
 
-test('throwing touch entry getters degrade that entry to defaults', () => {
+test('throwing touch entry getters throw typed error with cause instead of defaults', () => {
   const bad = {};
   Object.defineProperty(bad, 'clientX', { get() { throw new Error('boom-cx'); } });
   Object.defineProperty(bad, 'clientY', { get() { throw new Error('boom-cy'); } });
-  let out;
-  assert.doesNotThrow(() => {
-    out = normalizePointerLike(
-      { type: 'touchstart', changedTouches: [bad], timeStamp: 1 },
-      { canvasRect: RECT },
-    );
-  });
-  assert.deepEqual(out.changedTouches, [{ clientX: 0, clientY: 0, x: -10, y: -20 }]);
-  assert.equal('pointerId' in out, false);
+  assertFieldReadThrows(() => normalizePointerLike(
+    { type: 'touchstart', changedTouches: [bad], timeStamp: 1 },
+    { canvasRect: RECT },
+  ), 'boom-cx');
 });
 
-test('expandTouchChangedTouches survives hostile changedTouches', () => {
-  // Throwing length getter -> falls back to single normalize (source = rawEv).
+test('expandTouchChangedTouches propagates throwing changedTouches length and clamps oversized length', () => {
   const throwingLen = {};
   Object.defineProperty(throwingLen, 'length', { get() { throw new Error('boom-len'); } });
-  let out;
-  assert.doesNotThrow(() => {
-    out = expandTouchChangedTouches(
-      { type: 'touchend', changedTouches: throwingLen, clientX: 15, clientY: 25, timeStamp: 5 },
-      { canvasRect: RECT },
-    );
-  });
-  assert.equal(out.length, 1);
-  assert.equal(out[0].x, 5);
+  assertFieldReadThrows(() => expandTouchChangedTouches(
+    { type: 'touchend', changedTouches: throwingLen, clientX: 15, clientY: 25, timeStamp: 5 },
+    { canvasRect: RECT },
+  ), 'boom-len');
 
   // Oversized length clamps instead of hanging.
   const huge = { length: 2 ** 31 - 1 };
