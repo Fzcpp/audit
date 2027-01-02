@@ -166,23 +166,29 @@ test('instrumentGL: resetFrameCounters zeroes per-frame stats without breaking w
   assert.equal(s2.externalInstancesDrawn, 5);
 });
 
-test('instrumentGL: falls back to proxy interception when gl object methods cannot be redefined', () => {
+test('instrumentGL: fails closed with typed cause error when gl methods cannot be redefined', () => {
   const raw = createMockGL();
-  Object.preventExtensions(raw);
-  // Freeze individual method properties by wrapping in a Proxy that blocks defineProperty.
-  const sealedGl = new Proxy(raw, {
+  Object.defineProperty(raw, 'drawArrays', {
+    configurable: false,
+    writable: false,
+    value: raw.drawArrays,
+  });
+  assert.throws(() => instrumentGL(raw), (err) => {
+    assert.equal(err.code, 'RSTATS_GL_WRAP_FAILED');
+    assert.ok(err.cause instanceof TypeError);
+    return true;
+  });
+
+  const raw2 = createMockGL();
+  const sealedGl = new Proxy(raw2, {
     defineProperty() {
       return false;
     },
   });
-  const gl = instrumentGL(sealedGl);
-  assert.equal(typeof gl.drawArraysInstanced, 'function');
-  gl.drawArraysInstanced(0, 0, 4, 4);
-  gl.markExternalThreeFrame(() => {
-    gl.drawElements(0, 6, 0, 0);
+  assert.throws(() => instrumentGL(sealedGl), (err) => {
+    assert.equal(err.code, 'RSTATS_GL_WRAP_FAILED');
+    assert.ok(err.cause instanceof TypeError);
+    return true;
   });
-  const s = gl.getFrameStats();
-  assert.equal(s.uiDrawCalls, 1);
-  assert.equal(s.externalDrawCalls, 1);
-  assert.equal(raw.callsTo('drawArraysInstanced').length, 1);
+  assert.equal(raw2.callsTo('drawArraysInstanced').length, 0);
 });

@@ -138,14 +138,18 @@ test('adversarial: bindFramebuffer switching the READ slot back via FRAMEBUFFER 
   assert.equal(stats.fboSwitches, 3);
 });
 
-test('adversarial: a throwing onDraw observer never suppresses the underlying draw', () => {
+test('adversarial: a throwing onDraw observer fails closed with typed cause and never reaches raw draw', () => {
   const raw = createMockGL();
   const gl = instrumentGL(raw, {
     onDraw: () => { throw new Error('observer boom'); },
   });
-  assert.doesNotThrow(() => gl.drawArrays(0, 0, 3));
-  assert.equal(raw.callsTo('drawArrays').length, 1, 'underlying draw executed despite observer throw');
-  assert.equal(gl.getFrameStats().drawArrays, 1);
+  assert.throws(() => gl.drawArrays(0, 0, 3), (err) => {
+    assert.equal(err.code, 'RSTATS_ON_DRAW_FAILED');
+    assert.equal(err.cause?.message, 'observer boom');
+    return true;
+  });
+  assert.equal(raw.callsTo('drawArrays').length, 0, 'observer failure aborts before underlying draw');
+  assert.equal(gl.getFrameStats().drawArrays, 0, 'observer failure leaves frame counters untouched');
 });
 
 test('adversarial: flushUploads re-queues ranges not yet uploaded when bufferSubData throws mid-flush', () => {

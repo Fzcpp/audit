@@ -1,7 +1,17 @@
 // WebGL2 GL-call instrumentation with UI vs external Three.js draw separation.
-// Pure JS, browser-safe. instrumentGL(gl) wraps gl methods (in place when extensible,
-// via returned proxy otherwise) and returns an instrumented facade/proxy exposing both
-// gl methods and stats controls (enterScope/exitScope/markExternalThreeFrame/...).
+// Pure JS, browser-safe. instrumentGL(gl) wraps gl methods in place (fail-closed when
+// a method cannot be redefined) and returns a facade proxy exposing both gl methods
+// and stats controls (enterScope/exitScope/markExternalThreeFrame/...).
+// ADR-037: no swallow catches or fallback paths; failures throw RendererStatsError
+// with a UPPER_SNAKE code and cause, and never fabricate counter values.
+
+class RendererStatsError extends Error {
+  constructor(code, message, options) {
+    super(message, options);
+    this.name = 'RendererStatsError';
+    this.code = code;
+  }
+}
 
 export const UI_SCOPE = 'ui-ir';
 export const AUDIT_UI_SCOPE = 'audit-ui';
@@ -55,21 +65,24 @@ function isObjectLike(value) {
 }
 
 function toFiniteCount(value) {
+  let n;
   try {
-    const n = Number(value);
-    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
-  } catch {
-    return 0;
+    n = Number(value);
+  } catch (err) {
+    throw new RendererStatsError('RSTATS_INVALID_COUNT', `renderer-stats: count conversion failed: ${err?.message || err}`, { cause: err });
   }
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 }
 
 function sourceByteLength(data) {
   if (typeof data === 'number') return toFiniteCount(data);
+  let byteLength;
   try {
-    return data && typeof data.byteLength === 'number' ? toFiniteCount(data.byteLength) : 0;
-  } catch {
-    return 0;
+    byteLength = data && data.byteLength;
+  } catch (err) {
+    throw new RendererStatsError('RSTATS_SOURCE_BYTES_UNMEASURED', `renderer-stats: byteLength read failed: ${err?.message || err}`, { cause: err });
   }
+  return typeof byteLength === 'number' ? toFiniteCount(byteLength) : 0;
 }
 
 function createFrameCounters() {
@@ -174,21 +187,23 @@ function isExternalScope(name, externalScopeSet) {
 const RESERVED_SCOPE_NAMES = new Set([UI_SCOPE, AUDIT_UI_SCOPE, 'ui', 'ui-ir-frame']);
 
 function resolveDefaultScope(options) {
+  let value;
   try {
-    const value = options?.defaultScope;
-    return typeof value === 'string' && value.length > 0 ? value : UI_SCOPE;
-  } catch {
-    return UI_SCOPE;
+    value = options?.defaultScope;
+  } catch (err) {
+    throw new RendererStatsError('RSTATS_INVALID_OPTIONS', `renderer-stats: defaultScope read failed: ${err?.message || err}`, { cause: err });
   }
+  return typeof value === 'string' && value.length > 0 ? value : UI_SCOPE;
 }
 
 function resolveOnDraw(options) {
+  let value;
   try {
-    const value = options?.onDraw;
-    return typeof value === 'function' ? value : null;
-  } catch {
-    return null;
+    value = options?.onDraw;
+  } catch (err) {
+    throw new RendererStatsError('RSTATS_INVALID_OPTIONS', `renderer-stats: onDraw read failed: ${err?.message || err}`, { cause: err });
   }
+  return typeof value === 'function' ? value : null;
 }
 
 export function instrumentGL(gl, options = {}) {
@@ -237,6 +252,15 @@ export function instrumentGL(gl, options = {}) {
 
     const draw = DRAW_INFO.get(name);
     if (draw !== undefined) {
+      const instances = draw.instancesIndex >= 0 ? toFiniteCount(args[draw.instancesIndex]) : 0;
+      if (onDraw) {
+        try {
+          onDraw(name, args.slice(), scopeLabel);
+        } catch (err) {
+          throw new RendererStatsError('RSTATS_ON_DRAW_FAILED', `renderer-stats: onDraw observer failed: ${err?.message || err}`, { cause: err });
+        }
+      }
+
       currentFrame[name] += 1;
       cumulative[name] += 1;
       const scopeField = external ? draw.externalField : draw.uiField;
@@ -252,22 +276,12 @@ export function instrumentGL(gl, options = {}) {
         cumulative.uiMethodCounts[name] += 1;
       }
 
-      if (draw.instancesIndex >= 0) {
-        const instances = toFiniteCount(args[draw.instancesIndex]);
-        if (instances > 0) {
-          currentFrame.instancesDrawn += instances;
-          cumulative.instancesDrawn += instances;
-          const instancesField = external ? draw.externalInstancesField : draw.uiInstancesField;
-          currentFrame[instancesField] += instances;
-          cumulative[instancesField] += instances;
-        }
-      }
-      if (onDraw) {
-        try {
-          onDraw(name, args.slice(), scopeLabel);
-        } catch {
-          // Observer errors must never suppress the underlying draw call.
-        }
+      if (instances > 0) {
+        currentFrame.instancesDrawn += instances;
+        cumulative.instancesDrawn += instances;
+        const instancesField = external ? draw.externalInstancesField : draw.uiInstancesField;
+        currentFrame[instancesField] += instances;
+        cumulative[instancesField] += instances;
       }
       return;
     }
@@ -279,6 +293,24 @@ export function instrumentGL(gl, options = {}) {
     }
 
     if (!COUNTED_SET.has(name)) return;
+
+    let uploadBytes = 0;
+    if (name === 'bufferData') {
+      uploadBytes = sourceByteLength(args[1]);
+    } else if (name === 'bufferSubData') {
+      if (args.length >= 5) {
+        let elemSize = 1;
+        try {
+          const raw = args[2] && args[2].BYTES_PER_ELEMENT;
+          if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) elemSize = Math.floor(raw);
+        } catch (err) {
+          throw new RendererStatsError('RSTATS_SOURCE_BYTES_UNMEASURED', `renderer-stats: BYTES_PER_ELEMENT read failed: ${err?.message || err}`, { cause: err });
+        }
+        uploadBytes = toFiniteCount(args[4]) * elemSize;
+      } else {
+        uploadBytes = sourceByteLength(args[2]);
+      }
+    }
 
     currentFrame.methodCounts[name] += 1;
     cumulative.methodCounts[name] += 1;
@@ -334,29 +366,15 @@ export function instrumentGL(gl, options = {}) {
       case 'bufferSubData': {
         currentFrame.bufferSubData += 1;
         cumulative.bufferSubData += 1;
-        let bytes = 0;
-        if (args.length >= 5) {
-          let elemSize = 1;
-          try {
-            const raw = args[2] && args[2].BYTES_PER_ELEMENT;
-            if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) elemSize = Math.floor(raw);
-          } catch {
-            elemSize = 1;
-          }
-          bytes = toFiniteCount(args[4]) * elemSize;
-        } else {
-          bytes = sourceByteLength(args[2]);
-        }
-        currentFrame.bufferSubDataBytes += bytes;
-        cumulative.bufferSubDataBytes += bytes;
+        currentFrame.bufferSubDataBytes += uploadBytes;
+        cumulative.bufferSubDataBytes += uploadBytes;
         break;
       }
       case 'bufferData': {
         currentFrame.bufferData += 1;
         cumulative.bufferData += 1;
-        const bytes = sourceByteLength(args[1]);
-        currentFrame.bufferDataBytes += bytes;
-        cumulative.bufferDataBytes += bytes;
+        currentFrame.bufferDataBytes += uploadBytes;
+        cumulative.bufferDataBytes += uploadBytes;
         break;
       }
       case 'texSubImage2D':
@@ -468,10 +486,15 @@ export function instrumentGL(gl, options = {}) {
 
   const boundOriginals = new Map();
   for (const name of allWrappable) {
-    if (typeof gl[name] === 'function') boundOriginals.set(name, gl[name].bind(gl));
+    let member;
+    try {
+      member = gl[name];
+    } catch (err) {
+      throw new RendererStatsError('RSTATS_GL_WRAP_FAILED', `renderer-stats: failed to read gl.${name}: ${err?.message || err}`, { cause: err });
+    }
+    if (typeof member === 'function') boundOriginals.set(name, member.bind(gl));
   }
 
-  const wrappedInPlace = new Set();
   for (const [name, original] of boundOriginals) {
     const wrapped = function (...args) {
       recordCall(name, args);
@@ -479,25 +502,38 @@ export function instrumentGL(gl, options = {}) {
     };
     try {
       Object.defineProperty(gl, name, { configurable: true, writable: true, enumerable: true, value: wrapped });
-      if (gl[name] === wrapped) wrappedInPlace.add(name);
-    } catch {
-      // Non-extensible context: proxy below intercepts calls instead.
+      if (gl[name] !== wrapped) {
+        throw new RendererStatsError('RSTATS_GL_WRAP_FAILED', `renderer-stats: failed to install wrapper for gl.${name}`);
+      }
+    } catch (err) {
+      if (err instanceof RendererStatsError) throw err;
+      throw new RendererStatsError('RSTATS_GL_WRAP_FAILED', `renderer-stats: failed to instrument gl.${name}: ${err?.message || err}`, { cause: err });
     }
   }
 
+  const proxyMethodCache = new Map();
   const proxy = new Proxy(controls, {
     get(target, prop, receiver) {
       if (Reflect.has(target, prop)) {
         const value = Reflect.get(target, prop, receiver);
         return typeof value === 'function' ? value.bind(target) : value;
       }
-      const value = Reflect.get(gl, prop, gl);
+      if (proxyMethodCache.has(prop)) return proxyMethodCache.get(prop);
+      let value;
+      try {
+        value = Reflect.get(gl, prop, gl);
+      } catch (err) {
+        throw new RendererStatsError('RSTATS_GL_PROXY_FAILED', `renderer-stats: gl.${String(prop)} read failed: ${err?.message || err}`, { cause: err });
+      }
       if (typeof value !== 'function') return value;
-      if (wrappedInPlace.has(String(prop))) return value;
-      return (...args) => {
-        recordCall(String(prop), args);
+      if (boundOriginals.has(String(prop))) return value;
+      const key = String(prop);
+      const method = (...args) => {
+        recordCall(key, args);
         return value.apply(gl, args);
       };
+      proxyMethodCache.set(prop, method);
+      return method;
     },
     has(target, prop) {
       return Reflect.has(target, prop) || Reflect.has(gl, prop);
