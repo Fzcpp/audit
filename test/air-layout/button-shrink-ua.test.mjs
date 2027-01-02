@@ -9,8 +9,19 @@
 // Self-contained pure Node: synthetic FAF1 v2 FontAsset + committed ABI 5 core.
 // Never reads system fonts and never skips.
 import './wasm-default.mjs';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   STYLE_V2_PAINT_WORD,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
@@ -27,6 +38,24 @@ import {
 import { STYLE_V2_WORD, STYLE_V2_ENUM } from '../../src/air-contracts/style-record-v2.mjs';
 
 const VP = { width: 800, height: 600 };
+
+const priorInlineProvider = getInlineCoreAdapterProvider();
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)))),
+  {},
+);
+const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const valueCoreAdapter = createValueCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineAdapter);
+  setValueCoreAdapterProvider(valueCoreAdapter);
+});
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
+});
 
 // DengXian-like vertical profile at 12px with a 12px advance per covered glyph:
 // 2 chars => 24px content; explicit line-height:16px stays exact 16 (M852).

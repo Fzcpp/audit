@@ -265,7 +265,7 @@ test('M605 G3 regression: following text stays on the line after text + anchored
   const root = el({ width: 400 }, [parent]);
   const res = layout(root, { measureTextRun: m });
   assert.deepEqual([res.nodes.get(abs).x, res.nodes.get(abs).y], [5, 5]);
-  assert.deepEqual(res.nodes.get(t2).lines, [{ x: runLen('aaa'), y: 0, w: runLen('bbb'), h: 20 }]);
+  assert.deepEqual(res.nodes.get(t2).lines, [{ x: runLen('aaa'), y: (LH - 20) / 2, w: runLen('bbb'), h: 20 }]);
 });
 
 // ---- Guards: blockification already correct; no vertical-align contract ----
@@ -298,5 +298,5 @@ test('M605 guard: inline-block line placement stays top-aligned (no vertical-ali
   const root = el({ width: 800 }, [t, ib]);
   const res = layout(root, { measureTextRun: m });
   assert.equal(res.nodes.get(ib).y, 0);
-  assert.equal(res.nodes.get(root).h, 20);
+  assert.equal(res.nodes.get(root).h, LH);
 });

@@ -3,10 +3,20 @@
 // stale caching). Equivalence proof: every UST1 remap behavior stays 1:1 with
 // the previous implementation, including live side-table mutation visibility.
 import './wasm-default.mjs';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createRustLayout } from '../../src/air-layout/rust-layout.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
@@ -26,6 +36,21 @@ const WASM_BYTES = new Uint8Array(readFileSync(
   fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 ));
 const charWidth = (input) => ({ width: Array.from(String(input.text)).length * 8, height: 14 });
+
+const priorInlineProvider = getInlineCoreAdapterProvider();
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(new WebAssembly.Module(WASM_BYTES), {});
+const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const valueCoreAdapter = createValueCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineAdapter);
+  setValueCoreAdapterProvider(valueCoreAdapter);
+});
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
+});
 
 // Capture the raw UST1 words submitted through `air_layout_set_side_tables`.
 function captureEngine(captured) {
