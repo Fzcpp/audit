@@ -872,7 +872,8 @@ function matchVStyleEntry(entry, style, entries, adapterNow, currentKeys) {
 }
 
 function collectInlineSegment(node) {
-  const style = node ? node.style : null;
+  if (!node) return EMPTY_INLINE_SEGMENT;
+  const style = node.style;
   if (!style) return EMPTY_INLINE_SEGMENT;
   if (typeof style === 'string') return inlineTextSegment(style);
   if (typeof style !== 'object' || Array.isArray(style)) return EMPTY_INLINE_SEGMENT;
@@ -881,19 +882,25 @@ function collectInlineSegment(node) {
     try {
       const entries = style._entries;
       if (Array.isArray(entries) && vStylePrototypeIntact()) {
+        const cached = inlineObjectSegmentCache.get(style);
+        if (cached !== undefined) {
+          // Warm-hit fast path: `Reflect.ownKeys` runs only the Proxy `ownKeys`
+          // trap, skipping the per-key `getOwnPropertyDescriptor` traps that
+          // `Object.keys` fires (canonical name + entry scan per key). For
+          // admitted canonical entries the trap returns exactly the cached
+          // key list in the same order; any mismatch (entry or key-shape
+          // change) falls through to the full `Object.keys` admission below.
+          let hit = false;
+          try {
+            hit = matchVStyleEntry(cached, style, entries, resolveInlineCoreAdapter(), Reflect.ownKeys(style));
+          } catch {
+            hit = false;
+          }
+          if (hit) return cached.segment;
+        }
         let keysNow;
         try { keysNow = Object.keys(style); } catch { keysNow = null; }
         if (keysNow !== null) {
-          const cached = inlineObjectSegmentCache.get(style);
-          if (cached !== undefined) {
-            let hit = false;
-            try {
-              hit = matchVStyleEntry(cached, style, entries, resolveInlineCoreAdapter(), keysNow);
-            } catch {
-              hit = false;
-            }
-            if (hit) return cached.segment;
-          }
           const triples = admitVStyleTriples(entries, keysNow);
           if (triples !== null) {
             let adapterNow = null;
