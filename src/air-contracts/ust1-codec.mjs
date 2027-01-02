@@ -4002,15 +4002,31 @@ export function encodeUst1(input, options) {
 /**
  * Strictly decode and validate a UST1 stream.
  *
+ * Pass `{ uncached: true }` to decode directly without deep-freezing, reading or
+ * writing the shared frozen decode memo. Default calls are unchanged.
+ *
  * @param {Uint8Array|ArrayBuffer} input
+ * @param {{uncached?: boolean}} [options]
  * @returns {{header: object, directory: object[], tables: object, strings: string[], styleCount: number}}
  */
-export function decodeUst1(input) {
+export function decodeUst1(input, options = undefined) {
   try {
     if (input === undefined || input === null) {
       throw new TypeError('expected a Uint8Array or ArrayBuffer');
     }
     const bytes = toByteView(input);
+    if (options !== undefined) {
+      if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+        throw new TypeError('decodeUst1 options must be an object');
+      }
+      const u = options.uncached;
+      if (u !== undefined && typeof u !== 'boolean') {
+        throw new TypeError('decodeUst1 options.uncached must be a boolean');
+      }
+      if (u === true) {
+        return decodeUst1Bytes(bytes);
+      }
+    }
     return decodeUst1BytesCached(bytes);
   } catch (err) {
     throw prefixError('decodeUst1', err);

@@ -91,6 +91,7 @@ import {
   ANIM_KERNEL_SAMPLE_FLAGS,
   AnimKernelAdapterError,
 } from './anim-kernel-adapter.mjs';
+import { decodeUst1 } from '../air-contracts/ust1-codec.mjs';
 import {
   animationRecordIsRunning,
   resolveAnimationRecordsForStyle,
@@ -143,6 +144,7 @@ export function isHostAnimationSamplerError(error) {
 
 const STYLE_STRIDE_WORDS = 128;
 const WORD_ANIMATIONS_REF = 116;
+const HOST_IS_LE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
 function invalidInput(message, details = {}) {
   return new HostAnimationSamplerError(message, HOST_SAMPLER_ERROR.INVALID_INPUT, details);
@@ -1361,7 +1363,25 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
           if (tOk && sOk) {
             overrides = decodeRowOverrides(rows[i], outRow, effectiveTables, overrideMask);
           } else if (result.sideTablesWords && result.sideTablesWords.length > 0) {
-            if (lazyDecodedTables === null) lazyDecodedTables = decodeOutputSideTables(result.sideTablesWords);
+            if (lazyDecodedTables === null) {
+              const sideWords = result.sideTablesWords;
+              if (HOST_IS_LE) {
+                lazyDecodedTables = decodeUst1(
+                  new Uint8Array(sideWords.buffer, sideWords.byteOffset, sideWords.byteLength),
+                  { uncached: true },
+                );
+              } else {
+                const sideBytes = new Uint8Array(sideWords.length * 4);
+                for (let w = 0; w < sideWords.length; w += 1) {
+                  const word = sideWords[w] >>> 0;
+                  sideBytes[w * 4] = word & 0xff;
+                  sideBytes[w * 4 + 1] = (word >>> 8) & 0xff;
+                  sideBytes[w * 4 + 2] = (word >>> 16) & 0xff;
+                  sideBytes[w * 4 + 3] = word >>> 24;
+                }
+                lazyDecodedTables = decodeUst1(sideBytes, { uncached: true });
+              }
+            }
             overrides = decodeRowOverrides(rows[i], outRow, lazyDecodedTables, overrideMask);
           } else {
             overrides = decodeRowOverrides(rows[i], outRow, effectiveTables, overrideMask);
