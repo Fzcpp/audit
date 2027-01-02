@@ -395,6 +395,7 @@ function runListeners(target, event, phase, onError) {
         detachAbortSignal(rec);
       }
       event._inPassive = rec.passive;
+      // catch-audit-allow: L2-explicit-callback caller-supplied onError receives listener exceptions per documented option contract
       try {
         callListener(rec, event, target);
       } catch (err) {

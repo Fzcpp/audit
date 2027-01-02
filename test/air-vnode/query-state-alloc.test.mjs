@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   inputTypeOf,
+  readAttr,
   computeQueryFlagsA,
   VQ1_PSEUDO_BITS,
 } from '../../src/air-vnode/query-state.mjs';
@@ -134,4 +135,15 @@ test('VQ1_PSEUDO_BITS stays frozen and complete after repeated flag derivations'
   assert.equal(VQ1_PSEUDO_BITS.hover, 1);
   assert.equal(VQ1_PSEUDO_BITS.dir, 1 << 27);
   assert.deepEqual(Object.keys(VQ1_PSEUDO_BITS), expectedKeys);
+});
+
+test('readAttr propagates prototype getter faults fail-closed instead of swallowing into fallback', () => {
+  const protoBoom = new Error('proto getAttribute boom');
+  const exoticProto = Object.create(null);
+  Object.defineProperty(exoticProto, 'getAttribute', {
+    get() { throw protoBoom; },
+  });
+  const el = Object.create(exoticProto);
+  el._attrs = new Map();
+  assert.throws(() => readAttr(el, 'x'), (err) => err === protoBoom);
 });

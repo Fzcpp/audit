@@ -1541,7 +1541,6 @@ export function packHit1(doc, options = {}) {
 }
 
 const PACKED_SCENE_MEMO_KEY = Symbol.for('audit.hit1-pack.memo');
-const MEMO_MISS = { memoMiss: true };
 const SCENE_MEMO_MAX_ENTRIES_PER_DOC = 8;
 const nodeContribCache = new WeakMap();
 const scenePackMemo = new WeakMap();
@@ -1571,15 +1570,15 @@ function pushNum(buf, idx, tag, value) {
 function pushValBuf(buf, v) {
   let idx = buf.pos;
   if (v === undefined || v === null) {
-    if (idx + 1 >= 8192) throw MEMO_MISS;
+    if (idx + 1 >= 8192) return false;
     idx = pushNum(buf, idx, 0, 0);
   } else {
     const t = typeof v;
     if (t === 'number') {
-      if (idx + 1 >= 8192) throw MEMO_MISS;
+      if (idx + 1 >= 8192) return false;
       idx = pushNum(buf, idx, 1, v);
     } else if (t === 'string') {
-      if (idx + 3 >= 8192 || buf.strN >= 2048) throw MEMO_MISS;
+      if (idx + 3 >= 8192 || buf.strN >= 2048) return false;
       buf.tags[idx] = 2;
       buf.nums[idx] = 0;
       buf.str[buf.strN] = v;
@@ -1588,232 +1587,239 @@ function pushValBuf(buf, v) {
       buf.strN += 1;
       idx += 2;
     } else if (t === 'boolean') {
-      if (idx + 1 >= 8192) throw MEMO_MISS;
+      if (idx + 1 >= 8192) return false;
       idx = pushNum(buf, idx, v ? 3 : 4, 0);
     } else {
-      throw MEMO_MISS;
+      return false;
     }
   }
   buf.pos = idx;
+  return true;
 }
 
 function pushOriginBuf(buf, v) {
-  if (v === undefined || v === null) return;
+  if (v === undefined || v === null) return true;
   if (typeof v === 'string' || typeof v === 'number') {
-    pushValBuf(buf, v);
-    return;
+    return pushValBuf(buf, v);
   }
   if (Array.isArray(v) || ArrayBuffer.isView(v)) {
-    if (v.length > 4) throw MEMO_MISS;
-    if (buf.pos + 1 >= 8192) throw MEMO_MISS;
+    if (v.length > 4) return false;
+    if (buf.pos + 1 >= 8192) return false;
     buf.pos = pushNum(buf, buf.pos, 101, v.length >>> 0);
-    for (let i = 0; i < v.length; i += 1) pushValBuf(buf, v[i]);
-    return;
+    for (let i = 0; i < v.length; i += 1) {
+      if (!pushValBuf(buf, v[i])) return false;
+    }
+    return true;
   }
   if (typeof v === 'object') {
     const x = v.x;
     const y = v.y;
     if (x !== undefined || y !== undefined) {
-      if (buf.pos + 1 >= 8192) throw MEMO_MISS;
+      if (buf.pos + 1 >= 8192) return false;
       buf.pos = pushNum(buf, buf.pos, 102, 0);
-      pushValBuf(buf, x);
-      pushValBuf(buf, y);
-      return;
+      return pushValBuf(buf, x) && pushValBuf(buf, y);
     }
   }
-  throw MEMO_MISS;
+  return false;
 }
 
 function pushBoxValsBuf(buf, item) {
-  if (!item || typeof item !== 'object') throw MEMO_MISS;
-  pushValBuf(buf, item.x);
-  pushValBuf(buf, item.y);
-  pushValBuf(buf, item.width);
-  pushValBuf(buf, item.w);
-  pushValBuf(buf, item.height);
-  pushValBuf(buf, item.h);
-  pushValBuf(buf, item.left);
-  pushValBuf(buf, item.top);
-  pushValBuf(buf, item.right);
-  pushValBuf(buf, item.bottom);
+  if (!item || typeof item !== 'object') return false;
+  if (!pushValBuf(buf, item.x) || !pushValBuf(buf, item.y)
+    || !pushValBuf(buf, item.width) || !pushValBuf(buf, item.w)
+    || !pushValBuf(buf, item.height) || !pushValBuf(buf, item.h)
+    || !pushValBuf(buf, item.left) || !pushValBuf(buf, item.top)
+    || !pushValBuf(buf, item.right) || !pushValBuf(buf, item.bottom)) {
+    return false;
+  }
   const c0 = item.clipRect;
   const c1 = c0 !== undefined && c0 !== null ? c0 : item.clip;
   const clip = c1 !== undefined && c1 !== null ? c1 : item.overflowClip;
   if (clip !== undefined && clip !== null) {
-    if (buf.pos + 1 >= 8192) throw MEMO_MISS;
+    if (buf.pos + 1 >= 8192) return false;
     buf.pos = pushNum(buf, buf.pos, 110, 0);
-    pushValBuf(buf, clip.x);
-    pushValBuf(buf, clip.y);
-    pushValBuf(buf, clip.width);
-    pushValBuf(buf, clip.w);
-    pushValBuf(buf, clip.height);
-    pushValBuf(buf, clip.h);
-    pushValBuf(buf, clip.left);
-    pushValBuf(buf, clip.top);
-    pushValBuf(buf, clip.right);
-    pushValBuf(buf, clip.bottom);
+    if (!pushValBuf(buf, clip.x) || !pushValBuf(buf, clip.y)
+      || !pushValBuf(buf, clip.width) || !pushValBuf(buf, clip.w)
+      || !pushValBuf(buf, clip.height) || !pushValBuf(buf, clip.h)
+      || !pushValBuf(buf, clip.left) || !pushValBuf(buf, clip.top)
+      || !pushValBuf(buf, clip.right) || !pushValBuf(buf, clip.bottom)) {
+      return false;
+    }
   }
-  pushValBuf(buf, item.localMatrix);
-  pushValBuf(buf, item.transform);
-  pushValBuf(buf, item.matrix);
-  pushOriginBuf(buf, item.transformOrigin);
-  pushOriginBuf(buf, item['transform-origin']);
-  pushOriginBuf(buf, item.origin);
-  for (let i = 14; i < PLAIN_STYLE_FIELDS.length; i += 1) pushValBuf(buf, item[PLAIN_STYLE_FIELDS[i]]);
-  pushSideTableRowVals(buf, item, undefined);
+  if (!pushValBuf(buf, item.localMatrix) || !pushValBuf(buf, item.transform)
+    || !pushValBuf(buf, item.matrix)
+    || !pushOriginBuf(buf, item.transformOrigin)
+    || !pushOriginBuf(buf, item['transform-origin'])
+    || !pushOriginBuf(buf, item.origin)) {
+    return false;
+  }
+  for (let i = 14; i < PLAIN_STYLE_FIELDS.length; i += 1) {
+    if (!pushValBuf(buf, item[PLAIN_STYLE_FIELDS[i]])) return false;
+  }
+  return pushSideTableRowVals(buf, item, undefined);
 }
 
 function pushLayoutValsBuf(buf, raw) {
   if (!raw || typeof raw !== 'object') {
-    if (buf.pos + 2 >= 8192) throw MEMO_MISS;
+    if (buf.pos + 2 >= 8192) return false;
     buf.pos = pushNum(buf, buf.pos, 200, 0);
-    return;
+    return true;
   }
   const lenProp = raw.length;
   const isList = Array.isArray(raw)
     || (typeof lenProp === 'number' && typeof raw.width !== 'number' && typeof raw.w !== 'number');
   if (!isList) {
-    if (buf.pos + 1 >= 8192) throw MEMO_MISS;
+    if (buf.pos + 1 >= 8192) return false;
     buf.pos = pushNum(buf, buf.pos, 201, 0);
-    pushBoxValsBuf(buf, raw);
-    return;
+    return pushBoxValsBuf(buf, raw);
   }
-  if (typeof raw.item === 'function') throw MEMO_MISS;
+  if (typeof raw.item === 'function') return false;
   const rawLen = Number(lenProp);
   const limit = Number.isFinite(rawLen) ? Math.min(Math.floor(rawLen), HIT1_MAX_BOXES) : 0;
-  if (buf.pos + 2 >= 8192) throw MEMO_MISS;
+  if (buf.pos + 2 >= 8192) return false;
   buf.pos = pushNum(buf, buf.pos, 202, limit);
   for (let i = 0; i < limit; i += 1) {
     const item = raw[i];
     if (item && typeof item === 'object') {
-      if (buf.pos + 1 >= 8192) throw MEMO_MISS;
+      if (buf.pos + 1 >= 8192) return false;
       buf.pos = pushNum(buf, buf.pos, 1, 1);
-      pushBoxValsBuf(buf, item);
+      if (!pushBoxValsBuf(buf, item)) return false;
     } else {
-      if (buf.pos + 1 >= 8192) throw MEMO_MISS;
+      if (buf.pos + 1 >= 8192) return false;
       buf.pos = pushNum(buf, buf.pos, 0, 0);
     }
   }
+  return true;
 }
 
 function pushOneSideTableRow(buf, sideTables, ref, preferV2Table) {
-  if (!Number.isFinite(ref) || ref < 0 || ref === 0xffffffff) return;
+  if (!Number.isFinite(ref) || ref < 0 || ref === 0xffffffff) return true;
   if (!sideTables || typeof sideTables !== 'object') {
     buf.pos = pushNum(buf, buf.pos, 4, 0);
-    return;
+    return true;
   }
   const lookup = (table, idx) => {
     if (!table) return undefined;
     if (Array.isArray(table) || ArrayBuffer.isView(table)) return table[idx];
-    if (typeof table === 'function' || typeof table.get === 'function') throw MEMO_MISS;
+    if (typeof table === 'function' || typeof table.get === 'function') return false;
     if (typeof table === 'object' && Object.prototype.hasOwnProperty.call(table, idx)) return table[idx];
     return undefined;
   };
   let row;
   if (preferV2Table) {
     row = lookup(sideTables.transforms, ref - 1);
+    if (row === false) return false;
     if (row === undefined || row === null) row = lookup(sideTables.transform, ref - 1);
   } else {
     row = lookup(sideTables.transform, ref);
+    if (row === false) return false;
     if (row === undefined || row === null) row = lookup(sideTables.transforms, ref);
   }
+  if (row === false) return false;
   if (row === undefined || row === null) {
     buf.pos = pushNum(buf, buf.pos, 4, 0);
-    return;
+    return true;
   }
   buf.pos = pushNum(buf, buf.pos, 4, 1);
   if (typeof row === 'string' || typeof row === 'number') {
-    pushValBuf(buf, row);
-    return;
+    return pushValBuf(buf, row);
   }
-  if (typeof row !== 'object') throw MEMO_MISS;
+  if (typeof row !== 'object') return false;
   if (Array.isArray(row) || ArrayBuffer.isView(row)) {
-    if (row.length < 6) throw MEMO_MISS;
-    for (let i = 0; i < 6; i += 1) pushValBuf(buf, row[i]);
-    return;
+    if (row.length < 6) return false;
+    for (let i = 0; i < 6; i += 1) {
+      if (!pushValBuf(buf, row[i])) return false;
+    }
+    return true;
   }
   const m = row.matrix !== undefined && row.matrix !== null ? row.matrix : row;
   if (Array.isArray(m) || ArrayBuffer.isView(m)) {
-    for (let i = 0; i < 6; i += 1) pushValBuf(buf, m[i]);
-    pushValBuf(buf, row.translatePercentX);
-    pushValBuf(buf, row.translatePercentY);
-    pushValBuf(buf, row.translatePercentCrossX);
-    pushValBuf(buf, row.translatePercentCrossY);
-    return;
+    for (let i = 0; i < 6; i += 1) {
+      if (!pushValBuf(buf, m[i])) return false;
+    }
+  } else {
+    if (!pushValBuf(buf, m.a) || !pushValBuf(buf, m.b)
+      || !pushValBuf(buf, m.c) || !pushValBuf(buf, m.d)
+      || !pushValBuf(buf, m.tx !== undefined ? m.tx : m.e)
+      || !pushValBuf(buf, m.ty !== undefined ? m.ty : m.f)) {
+      return false;
+    }
   }
-  pushValBuf(buf, m.a);
-  pushValBuf(buf, m.b);
-  pushValBuf(buf, m.c);
-  pushValBuf(buf, m.d);
-  pushValBuf(buf, m.tx !== undefined ? m.tx : m.e);
-  pushValBuf(buf, m.ty !== undefined ? m.ty : m.f);
-  pushValBuf(buf, row.translatePercentX);
-  pushValBuf(buf, row.translatePercentY);
-  pushValBuf(buf, row.translatePercentCrossX);
-  pushValBuf(buf, row.translatePercentCrossY);
+  return pushValBuf(buf, row.translatePercentX)
+    && pushValBuf(buf, row.translatePercentY)
+    && pushValBuf(buf, row.translatePercentCrossX)
+    && pushValBuf(buf, row.translatePercentCrossY);
 }
 
 function pushSideTableRowVals(buf, styleRaw, sideTables) {
-  if (typeof styleRaw.transform === 'number') pushOneSideTableRow(buf, sideTables, styleRaw.transform, false);
-  if (typeof styleRaw.transformRef === 'number') pushOneSideTableRow(buf, sideTables, styleRaw.transformRef, false);
+  if (typeof styleRaw.transform === 'number'
+    && !pushOneSideTableRow(buf, sideTables, styleRaw.transform, false)) {
+    return false;
+  }
+  if (typeof styleRaw.transformRef === 'number'
+    && !pushOneSideTableRow(buf, sideTables, styleRaw.transformRef, false)) {
+    return false;
+  }
+  return true;
 }
 
 function pushStyleOriginAndSideBuf(buf, styleRaw, sideTables) {
-  pushValBuf(buf, styleRaw.transform);
-  pushValBuf(buf, styleRaw.transformRef);
+  if (!pushValBuf(buf, styleRaw.transform) || !pushValBuf(buf, styleRaw.transformRef)) return false;
   if (typeof styleRaw.transform === 'number' || typeof styleRaw.transformRef === 'number') {
-    pushSideTableRowVals(buf, styleRaw, sideTables);
+    if (!pushSideTableRowVals(buf, styleRaw, sideTables)) return false;
   }
-  pushOriginBuf(buf, styleRaw.transformOrigin);
-  pushOriginBuf(buf, styleRaw['transform-origin']);
-  pushOriginBuf(buf, styleRaw.origin);
+  if (!pushOriginBuf(buf, styleRaw.transformOrigin)
+    || !pushOriginBuf(buf, styleRaw['transform-origin'])
+    || !pushOriginBuf(buf, styleRaw.origin)) {
+    return false;
+  }
   const be = styleRaw.boxExtras;
   if (be && typeof be === 'object') {
     buf.pos = pushNum(buf, buf.pos, 1, 0);
-    pushOriginBuf(buf, be.transformOrigin);
-  } else {
-    buf.pos = pushNum(buf, buf.pos, 0, 0);
+    return pushOriginBuf(buf, be.transformOrigin);
   }
+  buf.pos = pushNum(buf, buf.pos, 0, 0);
+  return true;
 }
 
 function pushStyleValsBuf(buf, styleRaw, sideTables) {
   if (!styleRaw || typeof styleRaw !== 'object') {
     buf.pos = pushNum(buf, buf.pos, 0, 0);
-    return;
+    return true;
   }
   if (isV2StyleSource(styleRaw)) {
     const words = v2WordsOf(styleRaw);
-    if (!words) throw MEMO_MISS;
+    if (!words) return false;
     const ref = words[110] >>> 0;
     if (ref !== 0 && ref !== HIT1_AUX_NONE) {
       if (!sideTables || typeof sideTables !== 'object') {
         buf.pos = pushNum(buf, buf.pos, 4, 0);
       } else {
         const table = sideTables.transforms;
-        if (table && (typeof table.get === 'function' || typeof table === 'function')) throw MEMO_MISS;
-        pushOneSideTableRow(buf, { transforms: table }, ref, true);
+        if (table && (typeof table.get === 'function' || typeof table === 'function')) return false;
+        if (!pushOneSideTableRow(buf, { transforms: table }, ref, true)) return false;
       }
     }
-    if (buf.pos + 130 >= 8192) throw MEMO_MISS;
+    if (buf.pos + 130 >= 8192) return false;
     buf.pos = pushNum(buf, buf.pos, 1, 0);
     for (let i = 0; i < STYLE_RECORD_V2_STRIDE_WORDS; i += 1) {
       buf.nums[buf.pos] = words[i] >>> 0;
       buf.tags[buf.pos] = 30;
       buf.pos += 1;
     }
-    pushValBuf(buf, styleRaw.fontSize);
-    pushStyleOriginAndSideBuf(buf, styleRaw, sideTables);
-    return;
+    return pushValBuf(buf, styleRaw.fontSize)
+      && pushStyleOriginAndSideBuf(buf, styleRaw, sideTables);
   }
   if (isTypedStyleRow(styleRaw)) {
     buf.pos = pushNum(buf, buf.pos, 2, 0);
-    pushValBuf(buf, styleRaw.fontSize);
-    pushStyleOriginAndSideBuf(buf, styleRaw, sideTables);
-    return;
+    return pushValBuf(buf, styleRaw.fontSize)
+      && pushStyleOriginAndSideBuf(buf, styleRaw, sideTables);
   }
   buf.pos = pushNum(buf, buf.pos, 3, 0);
-  for (let i = 0; i < PLAIN_STYLE_FIELDS.length; i += 1) pushValBuf(buf, styleRaw[PLAIN_STYLE_FIELDS[i]]);
-  pushStyleOriginAndSideBuf(buf, styleRaw, sideTables);
+  for (let i = 0; i < PLAIN_STYLE_FIELDS.length; i += 1) {
+    if (!pushValBuf(buf, styleRaw[PLAIN_STYLE_FIELDS[i]])) return false;
+  }
+  return pushStyleOriginAndSideBuf(buf, styleRaw, sideTables);
 }
 
 function sameValList(buf, entry) {
@@ -1884,12 +1890,7 @@ function packHit1Memo(doc, options = {}) {
     || opts.getStyleRecordV2SideTables !== undefined) {
     return packHit1(doc, opts);
   }
-  try {
-    return packHit1MemoInner(doc, opts);
-  } catch (err) {
-    if (err === MEMO_MISS) return packHit1(doc, opts);
-    throw err;
-  }
+  return packHit1MemoInner(doc, opts);
 }
 
 function packHit1MemoInner(doc, opts) {
@@ -2135,23 +2136,24 @@ function packHit1MemoInner(doc, opts) {
       pushValBuf(memoScratch, tag);
       memoScratch.pos = pushNum(memoScratch, memoScratch.pos, 401, isHiddenNode(node, tag) ? 1 : 0);
     }
-    pushStyleValsBuf(memoScratch, styleRaw, sideTables);
-    pushValBuf(memoScratch, node.localMatrix);
-    pushValBuf(memoScratch, node.transform);
-    pushValBuf(memoScratch, node.matrix);
-    pushOriginBuf(memoScratch, node.transformOrigin);
-    pushOriginBuf(memoScratch, node['transform-origin']);
-    pushOriginBuf(memoScratch, node.origin);
-    pushLayoutValsBuf(memoScratch, rawLayout);
+    let memoPushOk = pushStyleValsBuf(memoScratch, styleRaw, sideTables)
+      && pushValBuf(memoScratch, node.localMatrix)
+      && pushValBuf(memoScratch, node.transform)
+      && pushValBuf(memoScratch, node.matrix)
+      && pushOriginBuf(memoScratch, node.transformOrigin)
+      && pushOriginBuf(memoScratch, node['transform-origin'])
+      && pushOriginBuf(memoScratch, node.origin)
+      && pushLayoutValsBuf(memoScratch, rawLayout);
     if (kind === 'element') {
       const extras = !displayNone && boxExtrasFn ? boxExtrasFn(node) : null;
       if (extras && typeof extras === 'object') {
         memoScratch.pos = pushNum(memoScratch, memoScratch.pos, 1, 1);
-        pushBoxValsBuf(memoScratch, extras);
+        memoPushOk = memoPushOk && pushBoxValsBuf(memoScratch, extras);
       } else {
         memoScratch.pos = pushNum(memoScratch, memoScratch.pos, 0, 0);
       }
     }
+    if (!memoPushOk) { ok = false; return; }
     const ctxKey = (ctx.effVisHidden ? 1 : 0) | (ctx.effPtrNone ? 2 : 0) | (kind === 'text' ? (ctx.parentRawStyle === styleRaw ? 4 : 8) : 0);
 
     let variants = nodeContribCache.get(node);

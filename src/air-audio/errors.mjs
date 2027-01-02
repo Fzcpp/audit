@@ -18,12 +18,7 @@ export const AIR_AUDIO_ERROR_CODES = Object.freeze({
 
 export function createAirAudioError(Ctor, code, message, details, cause) {
   const ErrorCtor = typeof Ctor === 'function' ? Ctor : Error;
-  let err;
-  try {
-    err = new ErrorCtor(message);
-  } catch {
-    err = new Error(message);
-  }
+  const err = new ErrorCtor(message);
   err.name = 'AirAudioError';
   err.code = code;
   if (details && typeof details === 'object') {

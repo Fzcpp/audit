@@ -643,6 +643,7 @@ export function bindWindowEventTarget(target, options = {}) {
           replay.set(event.type, { threw: false, error: undefined, event, reported: false });
         }
         event._inPassive = rec.passive;
+        // catch-audit-allow: L2-explicit-callback caller-supplied options.onListenerError receives listener exceptions per documented contract
         try {
           callListener(rec, event, target);
         } catch (err) {
