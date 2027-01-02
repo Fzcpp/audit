@@ -16,7 +16,9 @@
  *     (0x1000) set, all seven `air_arena_*` exports callable,
  *     `air_arena_handoff_abi_version() === 1`, and one shared memory. ABI
  *     v1-v4 cores and any missing export/capability are rejected with a typed
- *     `CoreHandoffError`; there is no silent downgrade.
+ *     `CoreHandoffError`; there is no silent downgrade. Host or kernel export
+ *     exceptions (probe calls, throwing property getters, scratch resolvers,
+ *     arena exports) propagate unchanged — never caught into a fallback.
  *   - `loadCoreHandoff(options)` / `loadCoreHandoffAsync(options)` load the
  *     committed ABI 5 core artifact (or an injected core binding)
  *     through the ABI 5 core-loader profile and wrap it in the same
@@ -238,10 +240,6 @@ function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
-function errorMessage(err) {
-  return err && typeof err.message === 'string' ? err.message : String(err);
-}
-
 function segmentErrorName(code) {
   return OWN.call(SEGMENT_ERROR_NAME, code) ? SEGMENT_ERROR_NAME[code] : `UNKNOWN_${code}`;
 }
@@ -279,7 +277,7 @@ function decodeSegmentDescWords(words) {
       { reason: 'length' },
     );
   }
-  const at = (i) => (words[i] === undefined ? 0 : Number(words[i])) >>> 0;
+  const at = (i) => Number(words[i]) >>> 0;
   const id = at(0);
   const kind = at(1);
   const slot = at(2);
@@ -428,19 +426,11 @@ function resolveScratchPointer(binding, scratch, words) {
     );
   }
   let pointer;
-  try {
-    if (typeof spec === 'number') pointer = spec;
-    else if (typeof spec === 'function') pointer = spec(words);
-    else if (isObjectLike(spec) && typeof spec.ensure === 'function') pointer = spec.ensure(words);
-    else if (isObjectLike(spec) && typeof spec.ensureCapacity === 'function') pointer = spec.ensureCapacity(words);
-    else pointer = undefined;
-  } catch (err) {
-    throw new CoreHandoffError(
-      `handoff: segment desc scratch resolver threw: ${errorMessage(err)}`,
-      CORE_HANDOFF_ERROR.SCRATCH_INVALID,
-      { cause: err },
-    );
-  }
+  if (typeof spec === 'number') pointer = spec;
+  else if (typeof spec === 'function') pointer = spec(words);
+  else if (isObjectLike(spec) && typeof spec.ensure === 'function') pointer = spec.ensure(words);
+  else if (isObjectLike(spec) && typeof spec.ensureCapacity === 'function') pointer = spec.ensureCapacity(words);
+  else pointer = undefined;
   if (typeof pointer !== 'number' || !Number.isInteger(pointer) || pointer <= 0 || pointer > 0xffffffff) {
     throw new CoreHandoffError(
       `handoff: segment desc scratch pointer is invalid: ${String(pointer)}`,
@@ -491,7 +481,13 @@ function checkScratchBounds(memory, pointer, bytes) {
  *     resolver is called fresh on every desc call.
  */
 export function createCoreHandoffBinding(core, options = {}) {
-  const opts = isObjectLike(options) ? options : {};
+  if (options !== undefined && !isObjectLike(options)) {
+    throw new CoreHandoffError(
+      'handoff: options must be an object',
+      CORE_HANDOFF_ERROR.INVALID_OPTIONS,
+    );
+  }
+  const opts = options === undefined ? {} : options;
   if (opts.abi !== undefined && opts.abi !== null && opts.abi !== CORE_ABI_VERSION_V5) {
     throw new CoreHandoffError(
       `handoff: core ABI ${String(opts.abi)} cannot serve the handoff registry (expected ${CORE_HANDOFF_SUPPORTED_ABI_VERSIONS.join(', ')}; core ABI 1-4 are retired)`,
@@ -502,17 +498,7 @@ export function createCoreHandoffBinding(core, options = {}) {
   const { exportsObj, wrapperMemory } = extractCoreBinding(core, 'core');
   const missing = [];
   for (const name of ['air_core_abi_version', 'air_core_capabilities']) {
-    let value;
-    try {
-      value = exportsObj[name];
-    } catch (err) {
-      throw new CoreHandoffError(
-        `handoff: reading core export ${name} threw: ${errorMessage(err)}`,
-        CORE_HANDOFF_ERROR.INVALID_CORE,
-        { exportName: name, cause: err },
-      );
-    }
-    if (typeof value !== 'function') missing.push(name);
+    if (typeof exportsObj[name] !== 'function') missing.push(name);
   }
   if (missing.length > 0) {
     throw new CoreHandoffError(
@@ -521,16 +507,7 @@ export function createCoreHandoffBinding(core, options = {}) {
       { missing },
     );
   }
-  let abiVersion;
-  try {
-    abiVersion = exportsObj.air_core_abi_version();
-  } catch (err) {
-    throw new CoreHandoffError(
-      `handoff: air_core_abi_version() threw: ${errorMessage(err)}`,
-      CORE_HANDOFF_ERROR.ABI_PROBE_FAILED,
-      { cause: err },
-    );
-  }
+  const abiVersion = exportsObj.air_core_abi_version();
   if (abiVersion !== CORE_ABI_VERSION_V5) {
     throw new CoreHandoffError(
       `handoff: core ABI version ${String(abiVersion)} is unsupported (expected ${CORE_HANDOFF_SUPPORTED_ABI_VERSIONS.join(', ')}; core ABI 1-4 are retired)`,
@@ -538,31 +515,11 @@ export function createCoreHandoffBinding(core, options = {}) {
       { expected: CORE_ABI_VERSION_V5, supported: [...CORE_HANDOFF_SUPPORTED_ABI_VERSIONS], actual: abiVersion },
     );
   }
-  let rawMask;
-  try {
-    rawMask = exportsObj.air_core_capabilities();
-  } catch (err) {
-    throw new CoreHandoffError(
-      `handoff: air_core_capabilities() threw: ${errorMessage(err)}`,
-      CORE_HANDOFF_ERROR.ABI_PROBE_FAILED,
-      { cause: err },
-    );
-  }
-  const capabilities = checkHandoffCapabilities(rawMask);
+  const capabilities = checkHandoffCapabilities(exportsObj.air_core_capabilities());
 
   const missingArena = [];
   for (const name of CORE_HANDOFF_REQUIRED_EXPORTS) {
-    let value;
-    try {
-      value = exportsObj[name];
-    } catch (err) {
-      throw new CoreHandoffError(
-        `handoff: reading arena export ${name} threw: ${errorMessage(err)}`,
-        CORE_HANDOFF_ERROR.MISSING_EXPORT,
-        { exportName: name, cause: err },
-      );
-    }
-    if (typeof value !== 'function') missingArena.push(name);
+    if (typeof exportsObj[name] !== 'function') missingArena.push(name);
   }
   if (missingArena.length > 0) {
     throw new CoreHandoffError(
@@ -572,16 +529,7 @@ export function createCoreHandoffBinding(core, options = {}) {
     );
   }
 
-  let handoffAbiVersion;
-  try {
-    handoffAbiVersion = exportsObj.air_arena_handoff_abi_version() >>> 0;
-  } catch (err) {
-    throw new CoreHandoffError(
-      `handoff: air_arena_handoff_abi_version() threw: ${errorMessage(err)}`,
-      CORE_HANDOFF_ERROR.HANDOFF_ABI_PROBE_FAILED,
-      { cause: err },
-    );
-  }
+  const handoffAbiVersion = exportsObj.air_arena_handoff_abi_version() >>> 0;
   if (handoffAbiVersion !== CORE_HANDOFF_ABI_VERSION) {
     throw new CoreHandoffError(
       `handoff: registry ABI version ${handoffAbiVersion} is unsupported (expected ${CORE_HANDOFF_ABI_VERSION})`,
@@ -590,8 +538,9 @@ export function createCoreHandoffBinding(core, options = {}) {
     );
   }
 
-  let memory = exportsObj.memory !== undefined ? exportsObj.memory : wrapperMemory;
-  if (exportsObj.memory !== undefined && wrapperMemory !== undefined && exportsObj.memory !== wrapperMemory) {
+  const exportMemory = exportsObj.memory;
+  const memory = exportMemory !== undefined ? exportMemory : wrapperMemory;
+  if (exportMemory !== undefined && wrapperMemory !== undefined && exportMemory !== wrapperMemory) {
     throw new CoreHandoffError(
       'handoff: injected wrapper memory disagrees with exports.memory',
       CORE_HANDOFF_ERROR.MEMORY_INVALID,
@@ -761,8 +710,10 @@ export function loadCoreHandoff(options = {}) {
     );
   }
   let coreInput;
-  if (options.core !== undefined) coreInput = options.core;
-  else if (options.exports !== undefined) coreInput = { exports: options.exports, memory: options.memory };
+  const optCore = options.core;
+  const optExports = options.exports;
+  if (optCore !== undefined) coreInput = optCore;
+  else if (optExports !== undefined) coreInput = { exports: optExports, memory: options.memory };
   else if (options.wasmBytes !== undefined || options.wasmModule !== undefined) {
     assertHandoffAbiOption(options);
     coreInput = loadCoreWasm({ ...options, abi: handoffLoadAbiOption(options) });

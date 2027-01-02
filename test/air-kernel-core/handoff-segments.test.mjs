@@ -451,14 +451,18 @@ test('M254/M606 loadCoreHandoff fails closed on retired ABI profiles, bad abi op
     CORE_HANDOFF_ERROR.CAPABILITIES_INVALID,
     (err) => err.details.reason === 'not-u32',
   );
-  expectHandoffError(
-    () => createCoreHandoffBinding(withExports({ air_core_abi_version: () => { throw new Error('boom'); } })),
-    CORE_HANDOFF_ERROR.ABI_PROBE_FAILED,
-  );
-  expectHandoffError(
-    () => createCoreHandoffBinding(withExports({ air_core_capabilities: () => { throw new Error('boom'); } })),
-    CORE_HANDOFF_ERROR.ABI_PROBE_FAILED,
-  );
+  for (const [key, fnKey] of [
+    ['air_core_abi_version', 'air_core_abi_version'],
+    ['air_core_capabilities', 'air_core_capabilities'],
+    ['air_arena_handoff_abi_version', 'air_arena_handoff_abi_version'],
+  ]) {
+    const trap = new Error(`boom ${key}`);
+    assert.throws(
+      () => createCoreHandoffBinding(withExports({ [fnKey]: () => { throw trap; } })),
+      (err) => err === trap,
+      `${key} kernel trap propagates unchanged without swallow/wrap`,
+    );
+  }
   expectHandoffError(
     () => createCoreHandoffBinding(withExports({ air_arena_segment_desc: undefined })),
     CORE_HANDOFF_ERROR.MISSING_EXPORT,
@@ -468,10 +472,6 @@ test('M254/M606 loadCoreHandoff fails closed on retired ABI profiles, bad abi op
     () => createCoreHandoffBinding(withExports({ air_arena_handoff_abi_version: () => 2 })),
     CORE_HANDOFF_ERROR.HANDOFF_ABI_MISMATCH,
     (err) => err.details.actual === 2,
-  );
-  expectHandoffError(
-    () => createCoreHandoffBinding(withExports({ air_arena_handoff_abi_version: () => { throw new Error('boom'); } })),
-    CORE_HANDOFF_ERROR.HANDOFF_ABI_PROBE_FAILED,
   );
   expectHandoffError(
     () => createCoreHandoffBinding({ exports: { ...core.exports, memory: undefined } }),
