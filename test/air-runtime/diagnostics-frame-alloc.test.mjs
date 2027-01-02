@@ -49,64 +49,66 @@ test('setCounts only honors own properties, including null-prototype inputs', ()
   assert.equal(validateDiagnosticsSnapshot(snap).ok, true);
 });
 
-test('throwing getters and revoked proxies fall back to safe defaults without throwing', () => {
+test('throwing getters and revoked proxies fail closed with typed errors and never fabricate defaults', () => {
+  const boom = new Error('boom');
+  const fallbackCalls = 0;
   const hostileCounts = {
     drawnBoxes: 9,
-    get drawnTextRuns() { throw new Error('boom'); },
-    get drawnGlyphs() { throw new Error('boom'); },
-    get drawCalls() { throw new Error('boom'); },
-    get renderedRuns() { throw new Error('boom'); },
-    get nonBlankAlphaRatio() { throw new Error('boom'); },
+    get drawnTextRuns() { throw boom; },
+    get drawnGlyphs() { throw boom; },
+    get drawCalls() { throw boom; },
+    get renderedRuns() { throw boom; },
+    get nonBlankAlphaRatio() { throw boom; },
     hasOwnProperty() { throw new Error('shadowed'); },
   };
   const c = createDiagnosticsCollector();
   c.setCounts({ drawnBoxes: 4, drawnTextRuns: 2, drawnGlyphs: 6, drawCalls: 1, renderedRuns: SAMPLE_RUNS, nonBlankAlphaRatio: 0.25 });
-  c.setCounts(hostileCounts);
+  assert.throws(
+    () => c.setCounts(hostileCounts),
+    (err) => err.name === 'DiagnosticsError' && err.code === 'DIAGNOSTICS_COUNTS_READ_FAILED' && err.cause === boom,
+  );
   let snap = c.snapshot();
-  assert.equal(snap.drawnBoxes, 9);
-  assert.equal(snap.drawnTextRuns, 0, 'throwing getter resets count to 0 like an invalid value');
-  assert.equal(snap.drawnGlyphs, 0);
-  assert.equal(snap.drawCalls, 0);
-  assert.deepEqual(snap.renderedRuns, []);
-  assert.equal(snap.nonBlankSample.alphaPixelRatio, 0);
+  assert.equal(snap.drawnBoxes, 4, 'failed setCounts must not partially overwrite committed counts');
+  assert.equal(snap.drawnTextRuns, 2);
+  assert.deepEqual(snap.renderedRuns, SAMPLE_RUNS);
+  assert.equal(snap.nonBlankSample.alphaPixelRatio, 0.25);
 
-  const endReturn = c.endFrame({
-    frameMs: 2.5,
-    get layoutMs() { throw new Error('boom'); },
-    get buildMs() { return Number.NaN; },
-    get uploadMs() { return -1; },
-    drawMs: 1,
-    get instanceCount() { throw new Error('boom'); },
-    get drawCalls() { throw new Error('boom'); },
-    drawCallsOverride: 0,
-    get textureUploads() { throw new Error('boom'); },
-  });
-  assert.equal(endReturn.frameMs, 2.5);
-  assert.equal(endReturn.layoutMs, null);
-  assert.equal(endReturn.buildMs, null);
-  assert.equal(endReturn.uploadMs, null);
-  assert.equal(endReturn.drawMs, 1);
-  assert.equal(endReturn.instanceCount, 0);
-  assert.equal(endReturn.drawCalls, 0);
-  assert.equal(endReturn.textureUploads, 0);
+  assert.throws(
+    () => c.endFrame({
+      frameMs: 2.5,
+      get layoutMs() { throw boom; },
+      buildMs: Number.NaN,
+      uploadMs: -1,
+      drawMs: 1,
+      get instanceCount() { throw boom; },
+      get drawCalls() { throw boom; },
+      get textureUploads() { throw boom; },
+    }),
+    (err) => err.name === 'DiagnosticsError' && err.code === 'DIAGNOSTICS_STATS_READ_FAILED' && err.cause === boom,
+  );
+  assert.equal(c.snapshot().frameCount, 0, 'failed endFrame must not increment frameCount');
+  assert.equal(c.snapshot().lastFrame.frameMs, null);
 
-  const timings = {
-    get bootPrewarmMs() { throw new Error('boom'); },
-    mountMs: 4,
-    firstFrameMs: undefined,
-  };
-  const timingReturn = c.recordMountTimings(timings);
-  assert.equal(timingReturn.bootPrewarmMs, null);
-  assert.equal(timingReturn.mountMs, 4);
-  assert.equal(timingReturn.firstFrameMs, null);
+  assert.throws(
+    () => c.recordMountTimings({
+      get bootPrewarmMs() { throw boom; },
+      mountMs: 4,
+      firstFrameMs: undefined,
+    }),
+    (err) => err.name === 'DiagnosticsError' && err.code === 'DIAGNOSTICS_TIMINGS_READ_FAILED' && err.cause === boom,
+  );
+  assert.equal(c.snapshot().timing.mountMs, null);
 
   const { proxy, revoke } = Proxy.revocable({}, {});
   revoke();
-  assert.doesNotThrow(() => c.setCounts(proxy));
-  assert.doesNotThrow(() => c.recordMountTimings(proxy));
-  const afterProxy = c.endFrame(proxy);
-  assert.equal(afterProxy.frameMs, null);
-  assert.equal(afterProxy.instanceCount, 0);
+  for (const run of [
+    () => c.setCounts(proxy),
+    () => c.recordMountTimings(proxy),
+    () => c.endFrame(proxy),
+  ]) {
+    assert.throws(run, (err) => err instanceof Error && typeof err.code === 'string' && err.code.startsWith('DIAGNOSTICS_') && err.cause !== undefined);
+  }
+  assert.equal(fallbackCalls, 0);
   assert.equal(validateDiagnosticsSnapshot(c.snapshot()).ok, true);
 });
 

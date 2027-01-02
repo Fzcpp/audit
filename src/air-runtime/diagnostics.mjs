@@ -16,7 +16,15 @@
  *     Negative / NaN / Infinity inputs are treated as unmeasured (`null`), never propagated.
  *   - Optional `options.now` clock: `beginFrame()` samples it once at the outermost frame;
  *     `endFrame()` derives `frameMs` from the delta only when no valid `frameMs` was supplied.
- *     A non-monotonic delta clamps to `0`; a throwing / non-finite clock yields `null` (unmeasured).
+ *     A non-monotonic delta clamps to `0`; a non-finite clock reading yields `null` (unmeasured),
+ *     while a throwing clock fails closed with `DIAGNOSTICS_CLOCK_FAILED` (never swallowed).
+ *   - ADR-037 fail-closed: throwing host getters / proxies on `endFrame` stats, `setCounts` counts,
+ *     or `recordMountTimings` timings, and throwing `publish` callbacks, throw a `DiagnosticsError`
+ *     with a stable UPPER_SNAKE `code` and `cause` (`DIAGNOSTICS_STATS_READ_FAILED`,
+ *     `DIAGNOSTICS_COUNTS_READ_FAILED`, `DIAGNOSTICS_TIMINGS_READ_FAILED`,
+ *     `DIAGNOSTICS_CLOCK_FAILED`, `DIAGNOSTICS_PUBLISH_FAILED`). Errors are never swallowed into
+ *     fabricated `0` counts or skipped publishes. Non-exceptional invalid values (NaN/negative ms,
+ *     non-integer counts) still sanitize per contract to `null` / `0`.
  *   - Per-frame counters (`lastFrame.instanceCount/drawCalls/textureUploads`) reset every `endFrame()`
  *     (missing values become `0`, the count contract); cumulative counters (`frameCount`, `layoutCount`)
  *     only grow. `layoutCount` increments only when layout actually ran (`layoutRan` or a measured
@@ -48,40 +56,43 @@ function nullableMs(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+class DiagnosticsError extends Error {
+  constructor(code, message, cause) {
+    super(message, { cause });
+    this.name = 'DiagnosticsError';
+    this.code = code;
+  }
+}
+
 function safeRead(obj, key) {
   try {
     return obj[key];
-  } catch {
-    return undefined;
+  } catch (err) {
+    throw new DiagnosticsError('DIAGNOSTICS_STATS_READ_FAILED', `Failed to read frame stats field "${key}"`, err);
   }
 }
 
 const hasOwnProperty = Object.prototype.hasOwnProperty;
 const MISSING_OWN_VALUE = Symbol('diagnostics.missingOwnValue');
 
-function readOwnValue(obj, key) {
-  let present;
+function readOwnValue(obj, key, code) {
   try {
-    present = hasOwnProperty.call(obj, key);
-  } catch {
-    return MISSING_OWN_VALUE;
-  }
-  if (!present) return MISSING_OWN_VALUE;
-  try {
+    if (!hasOwnProperty.call(obj, key)) return MISSING_OWN_VALUE;
     return obj[key];
-  } catch {
-    return undefined;
+  } catch (err) {
+    throw new DiagnosticsError(code, `Failed to read own property "${key}"`, err);
   }
 }
 
-function readNowSafe(nowFn) {
+function readNow(nowFn) {
   if (typeof nowFn !== 'function') return null;
+  let value;
   try {
-    const value = nowFn();
-    return typeof value === 'number' && Number.isFinite(value) ? value : null;
-  } catch {
-    return null;
+    value = nowFn();
+  } catch (err) {
+    throw new DiagnosticsError('DIAGNOSTICS_CLOCK_FAILED', 'Diagnostics clock callback threw', err);
   }
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 function deltaMs(start, end) {
@@ -337,19 +348,21 @@ export function createDiagnosticsCollector(options = {}) {
    */
   function recordMountTimings(timings) {
     if (timings && typeof timings === 'object') {
-      for (const key of TIMING_REQUIRED_FIELDS) {
-        const value = readOwnValue(timings, key);
-        if (value !== MISSING_OWN_VALUE) {
-          timing[key] = nullableMs(value);
-        }
+      const next = [timing.bootPrewarmMs, timing.mountMs, timing.firstFrameMs];
+      for (let i = 0; i < TIMING_REQUIRED_FIELDS.length; i += 1) {
+        const value = readOwnValue(timings, TIMING_REQUIRED_FIELDS[i], 'DIAGNOSTICS_TIMINGS_READ_FAILED');
+        if (value !== MISSING_OWN_VALUE) next[i] = nullableMs(value);
       }
+      timing.bootPrewarmMs = next[0];
+      timing.mountMs = next[1];
+      timing.firstFrameMs = next[2];
     }
     return copyTiming();
   }
 
   function beginFrame() {
     if (frameDepth === 0) {
-      frameStartNow = readNowSafe(nowFn);
+      frameStartNow = readNow(nowFn);
     }
     frameDepth += 1;
     inFlight = true;
@@ -359,24 +372,31 @@ export function createDiagnosticsCollector(options = {}) {
   function endFrame(stats = EMPTY_FRAME_STATS) {
     const s = stats && typeof stats === 'object' ? stats : EMPTY_FRAME_STATS;
     const isOutermost = frameDepth <= 1;
+    const layoutMs = nullableMs(safeRead(s, 'layoutMs'));
+    const layoutRan = safeRead(s, 'layoutRan') === true || layoutMs !== null;
+    let frameMs = nullableMs(safeRead(s, 'frameMs'));
+    const buildMs = nullableMs(safeRead(s, 'buildMs'));
+    const uploadMs = nullableMs(safeRead(s, 'uploadMs'));
+    const drawMs = nullableMs(safeRead(s, 'drawMs'));
+    const instanceCount = countOrZero(safeRead(s, 'instanceCount'));
+    const frameDrawCalls = countOrZero(safeRead(s, 'drawCalls'));
+    const textureUploads = countOrZero(safeRead(s, 'textureUploads'));
+    if (frameMs === null && isOutermost && frameStartNow !== null) {
+      frameMs = deltaMs(frameStartNow, readNow(nowFn));
+    }
     if (frameDepth > 0) frameDepth -= 1;
     inFlight = frameDepth > 0;
     frameCount += 1;
-    lastFrameLayoutMs = nullableMs(safeRead(s, 'layoutMs'));
-    const layoutRan = safeRead(s, 'layoutRan') === true || lastFrameLayoutMs !== null;
+    lastFrameLayoutMs = layoutMs;
     if (layoutRan) layoutCount += 1;
-    let frameMs = nullableMs(safeRead(s, 'frameMs'));
-    if (frameMs === null && isOutermost && frameStartNow !== null) {
-      frameMs = deltaMs(frameStartNow, readNowSafe(nowFn));
-    }
     lastFrameFrameMs = frameMs;
-    lastFrameBuildMs = nullableMs(safeRead(s, 'buildMs'));
-    lastFrameUploadMs = nullableMs(safeRead(s, 'uploadMs'));
-    lastFrameDrawMs = nullableMs(safeRead(s, 'drawMs'));
-    lastFrameInstanceCount = countOrZero(safeRead(s, 'instanceCount'));
-    lastFrameDrawCalls = countOrZero(safeRead(s, 'drawCalls'));
-    lastFrameTextureUploads = countOrZero(safeRead(s, 'textureUploads'));
-    drawCalls = lastFrameDrawCalls;
+    lastFrameBuildMs = buildMs;
+    lastFrameUploadMs = uploadMs;
+    lastFrameDrawMs = drawMs;
+    lastFrameInstanceCount = instanceCount;
+    lastFrameDrawCalls = frameDrawCalls;
+    lastFrameTextureUploads = textureUploads;
+    drawCalls = frameDrawCalls;
     if (isOutermost) frameStartNow = null;
     return copyLastFrame();
   }
@@ -390,18 +410,19 @@ export function createDiagnosticsCollector(options = {}) {
 
   function setCounts(counts = EMPTY_COUNT_INPUT) {
     const c = counts && typeof counts === 'object' ? counts : EMPTY_COUNT_INPUT;
-    let value = readOwnValue(c, 'drawnBoxes');
-    if (value !== MISSING_OWN_VALUE) drawnBoxes = countOrZero(value);
-    value = readOwnValue(c, 'drawnTextRuns');
-    if (value !== MISSING_OWN_VALUE) drawnTextRuns = countOrZero(value);
-    value = readOwnValue(c, 'drawnGlyphs');
-    if (value !== MISSING_OWN_VALUE) drawnGlyphs = countOrZero(value);
-    value = readOwnValue(c, 'drawCalls');
-    if (value !== MISSING_OWN_VALUE) drawCalls = countOrZero(value);
-    value = readOwnValue(c, 'renderedRuns');
-    if (value !== MISSING_OWN_VALUE) renderedRuns = mergeRenderedRuns(renderedRuns, value);
-    value = readOwnValue(c, 'nonBlankAlphaRatio');
-    if (value !== MISSING_OWN_VALUE) alphaPixelRatio = ratioOrZero(value);
+    const code = 'DIAGNOSTICS_COUNTS_READ_FAILED';
+    const vBoxes = readOwnValue(c, 'drawnBoxes', code);
+    const vTextRuns = readOwnValue(c, 'drawnTextRuns', code);
+    const vGlyphs = readOwnValue(c, 'drawnGlyphs', code);
+    const vCalls = readOwnValue(c, 'drawCalls', code);
+    const vRuns = readOwnValue(c, 'renderedRuns', code);
+    const vAlpha = readOwnValue(c, 'nonBlankAlphaRatio', code);
+    if (vBoxes !== MISSING_OWN_VALUE) drawnBoxes = countOrZero(vBoxes);
+    if (vTextRuns !== MISSING_OWN_VALUE) drawnTextRuns = countOrZero(vTextRuns);
+    if (vGlyphs !== MISSING_OWN_VALUE) drawnGlyphs = countOrZero(vGlyphs);
+    if (vCalls !== MISSING_OWN_VALUE) drawCalls = countOrZero(vCalls);
+    if (vRuns !== MISSING_OWN_VALUE) renderedRuns = mergeRenderedRuns(renderedRuns, vRuns);
+    if (vAlpha !== MISSING_OWN_VALUE) alphaPixelRatio = ratioOrZero(vAlpha);
     return getCounts();
   }
 
@@ -466,8 +487,8 @@ export function createDiagnosticsCollector(options = {}) {
     if (publishFn) {
       try {
         publishFn(snap);
-      } catch {
-        // A throwing publisher must not corrupt collector state or escape publish().
+      } catch (err) {
+        throw new DiagnosticsError('DIAGNOSTICS_PUBLISH_FAILED', 'Diagnostics publish callback threw', err);
       }
     }
     return snap;

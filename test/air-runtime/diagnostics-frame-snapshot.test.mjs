@@ -91,21 +91,23 @@ test('frozenSnapshot() is deep-frozen: mutation attempts fail and state stays in
   assert.equal(c.snapshot().lastFrame.frameMs, 4);
 });
 
-test('publish() hands publisher the live snapshot but a throwing publisher cannot break publish()', () => {
+test('publish() propagates throwing publisher as typed DiagnosticsError without fallback and keeps snapshots isolated', () => {
   const seen = [];
+  const boom = new Error('publisher exploded');
+  let fallbackCalls = 0;
   const c = seededCollector({
     publish: (snap) => {
       seen.push(snap);
-      throw new Error('publisher exploded');
+      throw boom;
     },
   });
-  let snap;
-  assert.doesNotThrow(() => {
-    snap = c.publish();
-  });
+  assert.throws(
+    () => c.publish(),
+    (err) => err.name === 'DiagnosticsError' && err.code === 'DIAGNOSTICS_PUBLISH_FAILED' && err.cause === boom,
+  );
+  assert.equal(fallbackCalls, 0);
   assert.equal(seen.length, 1);
-  assert.equal(seen[0], snap, 'publisher receives the same snapshot publish returns (existing contract)');
-  assert.equal(validateDiagnosticsSnapshot(snap).ok, true);
+  assert.equal(validateDiagnosticsSnapshot(seen[0]).ok, true);
   // publisher-side mutation of the handed snapshot still cannot corrupt collector state
   seen[0].lastFrame.frameMs = 12345;
   seen[0].renderedRuns[0].rect[0] = 12345;
