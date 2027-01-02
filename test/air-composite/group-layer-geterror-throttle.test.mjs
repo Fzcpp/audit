@@ -157,7 +157,11 @@ test('M476: strict mode still fails closed as RenderContractError when gl.getErr
   const handle = comp.beginGroup({ opacity: 1, bounds: [0, 0, 40, 40], blendMode: 'multiply' });
   assert.throws(
     () => comp.endGroup(handle),
-    (err) => err instanceof RenderContractError && /gl\.getError threw: context lost/.test(err.message),
+    (err) => err instanceof RenderContractError
+      && err.code === 'GROUP_LAYER_GL_GETERROR_FAILED'
+      && err.cause instanceof Error
+      && err.cause.message === 'context lost'
+      && /gl\.getError threw: context lost/.test(err.message),
     'throwing getError stays a RenderContractError',
   );
   assert.equal(comp.getStackDepth(), 0);
