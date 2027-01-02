@@ -264,30 +264,47 @@ function keyframeNamesSignature(names) {
   return names.map((name) => name.toLowerCase()).sort().join('\u0000');
 }
 
-const DEEP_FROZEN_OK = new WeakSet();
+// Positive-only memo of proven deeply frozen roots. Only a traversal that
+// completed every reachable own enumerable child (never short-circuited on
+// `!Object.isFrozen` and never hit an excluded mutable-capable type such as an
+// ArrayBuffer view, ArrayBuffer, Map or Set) enters this WeakSet. Freezing is
+// irreversible and frozen own data properties cannot change value, so a cached
+// root stays deeply frozen for life. `false` is NEVER cached: a shallow-frozen
+// graph with an unfrozen descendant can become deeply frozen later, and the next
+// call must re-traverse and observe that. Excluded types are rejected before
+// WeakSet.add, so an object rejected for containing a Map/Set/view never enters
+// the memo.
+const provenFrozenValueRoots = new WeakSet();
 
 function isDeeplyFrozenValue(value, seen) {
   if (value === null || typeof value !== 'object') return true;
-  if (DEEP_FROZEN_OK.has(value)) return true;
+  if (provenFrozenValueRoots.has(value)) return true;
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || value instanceof Map || value instanceof Set) {
     return false;
   }
-  if (seen.has(value)) return true;
+  if (seen !== undefined && seen.has(value)) return true;
   if (!Object.isFrozen(value)) return false;
-  seen.add(value);
   try {
-    for (const key of Object.keys(value)) {
-      if (!isDeeplyFrozenValue(value[key], seen)) return false;
+    const keys = Object.keys(value);
+    // Lazy cycle-guard Set: roots rejected by isFrozen, already-proven roots and
+    // childless frozen objects never allocate one.
+    let nextSeen = seen;
+    if (keys.length > 0 && nextSeen === undefined) nextSeen = new Set();
+    if (nextSeen !== undefined) nextSeen.add(value);
+    for (let i = 0; i < keys.length; i += 1) {
+      if (!isDeeplyFrozenValue(value[keys[i]], nextSeen)) return false;
     }
   } catch (_err) {
     return false;
   }
-  DEEP_FROZEN_OK.add(value);
+  provenFrozenValueRoots.add(value);
   return true;
 }
 
 function isDeepFrozenImmutable(value) {
-  return isDeeplyFrozenValue(value, new Set());
+  if (value === null || typeof value !== 'object') return true;
+  if (provenFrozenValueRoots.has(value)) return true;
+  return isDeeplyFrozenValue(value, undefined);
 }
 
 
