@@ -138,12 +138,23 @@ import {
 const FILTER_CAP_NAMES = Object.freeze(['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST', 'CULL_FACE']);
 const GAUSSIAN_PASS_KEYS = Object.freeze(['gaussianH', 'gaussianV']);
 const IDENTITY_UV_RECT = Object.freeze([0, 0, 1, 1]);
-const QUAD_UV_CORNERS = Object.freeze([[0, 0], [1, 0], [0, 1], [1, 1]]);
 const RADIUS_KEYS = Object.freeze(['topLeft', 'topRight', 'bottomRight', 'bottomLeft']);
 const RADIUS_ALIASES = Object.freeze(['tl', 'tr', 'br', 'bl']);
 const COMPOSITE_DIRECT_COPY_KEYS = Object.freeze(['sourceBounds', 'sourceWidth', 'sourceHeight', 'targetOriginX', 'targetOriginY']);
 const COMPOSITE_PASSTHROUGH_KEYS = Object.freeze(['earlyRelease', 'levels', 'algorithm']);
 const PRESENT_CALL_COPY_KEYS = Object.freeze(['levels', 'algorithm', 'targetViewport', 'targetOriginX', 'targetOriginY', 'sourceBounds', 'sourceWidth', 'sourceHeight']);
+const IDENTITY_PROBE_KEYS = Object.freeze([
+  'role', 'kind', 'itemIndex', 'filterState', 'filter', 'steps', 'functions', 'color',
+  'alpha', 'filterAlpha', 'blur', 'blurPx', 'extra', 'unsupported', 'supported',
+  'truncated', 'shadow', 'shadows', 'backdropBlur', 'backdropFilter', 'backdrop',
+  'needsBackdrop', 'needsOffscreenPass', 'textureRef', 'texture', 'uvRect', 'uv',
+  'matrix', 'clipRect', 'clip', 'radius',
+]);
+const SHADOW_DX_KEYS = Object.freeze(['offsetX', 'dx', 'x']);
+const SHADOW_DY_KEYS = Object.freeze(['offsetY', 'dy', 'y']);
+const SHADOW_BLUR_KEYS = Object.freeze(['blur', 'blurRadius']);
+const SHADOW_COLOR_KEYS = Object.freeze(['color', 'shadowColor']);
+const EMPTY_READONLY_LIST = Object.freeze([]);
 
 export { isIdentityFilterDescriptor, isIdentityFilterPlan };
 
@@ -302,46 +313,65 @@ function clamp01(value) {
   return value < 0 ? 0 : value > 1 ? 1 : value;
 }
 
-function safeGetValue(obj, key) {
+const READ_THREW_VALUE = Symbol('filter-exec.safeGet');
+let lastSafeGetError = null;
+
+function safeGet(obj, key) {
   try {
-    return { ok: true, value: obj != null ? obj[key] : undefined };
+    return obj != null ? obj[key] : undefined;
   } catch (err) {
-    return { ok: false, error: err };
+    lastSafeGetError = err;
+    return READ_THREW_VALUE;
   }
 }
 
-function invalidItemFromGet(label, what, res, item) {
+function invalidItemFromCaught(label, what, err, item) {
   return fail(
     ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
-    `${label}: ${what} could not be read: ${res.error && res.error.message ? res.error.message : String(res.error)}`,
+    `${label}: ${what} could not be read: ${err && err.message ? err.message : String(err)}`,
     { item },
-    res.error,
+    err,
     RangeError,
   );
 }
 
 function requireItemField(item, key, label) {
-  const res = safeGetValue(item, key);
-  if (!res.ok) throw invalidItemFromGet(label, `item field '${key}'`, res, item);
-  return res.value;
+  const value = safeGet(item, key);
+  if (value === READ_THREW_VALUE) throw invalidItemFromCaught(label, `item field '${key}'`, lastSafeGetError, item);
+  return value;
+}
+
+function mergedClipRectForItem(item, globalClip, itemIndex) {
+  const label = `item[${itemIndex}]`;
+  const ownClip = safeGet(item, 'clipRect');
+  if (ownClip === READ_THREW_VALUE) throw invalidItemFromCaught(label, "item field 'clipRect'", lastSafeGetError, item);
+  let clipRaw = ownClip;
+  if (clipRaw === undefined) {
+    clipRaw = safeGet(item, 'clip');
+    if (clipRaw === READ_THREW_VALUE) throw invalidItemFromCaught(label, "item field 'clip'", lastSafeGetError, item);
+  }
+  const own = parseClipRect(clipRaw, `${label}.clipRect`);
+  const mergedCss = own ? intersectRects(own, globalClip) : globalClip;
+  return mergedCss.slice();
 }
 
 function collectionLengthOrThrow(collection, label) {
-  const lenRes = safeGetValue(collection, 'length');
-  if (!lenRes.ok) {
+  const rawLen = safeGet(collection, 'length');
+  if (rawLen === READ_THREW_VALUE) {
+    const err = lastSafeGetError;
     throw fail(
       ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
-      `${label}: drop-shadow collection could not be read: ${lenRes.error && lenRes.error.message ? lenRes.error.message : String(lenRes.error)}`,
+      `${label}: drop-shadow collection could not be read: ${err && err.message ? err.message : String(err)}`,
       { shadow: collection },
-      lenRes.error,
+      err,
       RangeError,
     );
   }
-  const lenNum = Number(lenRes.value);
+  const lenNum = Number(rawLen);
   if (!Number.isFinite(lenNum) || lenNum < 0) {
     throw fail(
       ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
-      `${label}: drop-shadow collection length must be finite, got ${String(lenRes.value)}`,
+      `${label}: drop-shadow collection length must be finite, got ${String(rawLen)}`,
       { shadow: collection },
       undefined,
       RangeError,
@@ -728,8 +758,8 @@ function resolveTargetViewport(gl, viewportInput, scale, label) {
   return { viewport: null, width: 0, height: 0, explicit: false };
 }
 
-// Allocation-free safe field read: READ_THREW marks a throwing getter, matching
-// safeGetValue's `ok: false` without allocating a result wrapper per read.
+// Allocation-free safe field read: READ_THREW marks a throwing getter without
+// allocating a result wrapper per read.
 const READ_THREW = Object.freeze({});
 // geo.mask is always an inset shape whose fields are finite numbers (built by
 // computeFilterRegion), so structural cloning is identical to JSON round-trip.
@@ -814,26 +844,33 @@ export function isElementFilterItem(item) {
   }
 }
 
+function readFieldThrow(label, what, item) {
+  throw invalidItemFromCaught(label, what, lastSafeGetError, item);
+}
+
 function itemRawBounds(item) {
-  const boundsRes = safeGetValue(item, 'bounds');
-  if (!boundsRes.ok) throw invalidItemFromGet('item', "item field 'bounds'", boundsRes, item);
-  if (boundsRes.value !== undefined && boundsRes.value !== null) return boundsRes.value;
-  const rectRes = safeGetValue(item, 'rect');
-  if (!rectRes.ok) throw invalidItemFromGet('item', "item field 'rect'", rectRes, item);
-  if (rectRes.value !== undefined && rectRes.value !== null) return rectRes.value;
-  const read = (key) => {
-    const res = safeGetValue(item, key);
-    if (!res.ok) throw invalidItemFromGet('item', `item field '${key}'`, res, item);
-    return res.value;
-  };
-  const x = read('x');
-  const left = read('left');
-  const y = read('y');
-  const top = read('top');
-  const width = read('width');
-  const w = read('w');
-  const height = read('height');
-  const h = read('h');
+  const bounds = safeGet(item, 'bounds');
+  if (bounds === READ_THREW_VALUE) readFieldThrow('item', "item field 'bounds'", item);
+  if (bounds !== undefined && bounds !== null) return bounds;
+  const rect = safeGet(item, 'rect');
+  if (rect === READ_THREW_VALUE) readFieldThrow('item', "item field 'rect'", item);
+  if (rect !== undefined && rect !== null) return rect;
+  const x = safeGet(item, 'x');
+  if (x === READ_THREW_VALUE) readFieldThrow('item', "item field 'x'", item);
+  const left = safeGet(item, 'left');
+  if (left === READ_THREW_VALUE) readFieldThrow('item', "item field 'left'", item);
+  const y = safeGet(item, 'y');
+  if (y === READ_THREW_VALUE) readFieldThrow('item', "item field 'y'", item);
+  const top = safeGet(item, 'top');
+  if (top === READ_THREW_VALUE) readFieldThrow('item', "item field 'top'", item);
+  const width = safeGet(item, 'width');
+  if (width === READ_THREW_VALUE) readFieldThrow('item', "item field 'width'", item);
+  const w = safeGet(item, 'w');
+  if (w === READ_THREW_VALUE) readFieldThrow('item', "item field 'w'", item);
+  const height = safeGet(item, 'height');
+  if (height === READ_THREW_VALUE) readFieldThrow('item', "item field 'height'", item);
+  const h = safeGet(item, 'h');
+  if (h === READ_THREW_VALUE) readFieldThrow('item', "item field 'h'", item);
   return {
     x: x !== undefined ? x : left,
     y: y !== undefined ? y : top,
@@ -939,13 +976,13 @@ function extractItemList(input) {
       return { list: input.filters, viewport: input.viewport };
     }
     if (isElementFilterItem(input)) {
-      const b = safeGetValue(input, 'bounds');
-      const r = safeGetValue(input, 'rect');
-      if ((b.ok && b.value !== undefined) || (r.ok && r.value !== undefined)) {
-        const vp = safeGetValue(input, 'viewport');
-        return { list: [input], viewport: vp.ok ? vp.value : undefined };
+      const b = safeGet(input, 'bounds');
+      const r = safeGet(input, 'rect');
+      if ((b !== READ_THREW_VALUE && b !== undefined) || (r !== READ_THREW_VALUE && r !== undefined)) {
+        const vp = safeGet(input, 'viewport');
+        return { list: [input], viewport: vp !== READ_THREW_VALUE ? vp : undefined };
       }
-      if (!b.ok || !r.ok) return { list: [input], viewport: undefined };
+      if (b === READ_THREW_VALUE || r === READ_THREW_VALUE) return { list: [input], viewport: undefined };
     }
   }
   throw fail(
@@ -979,9 +1016,21 @@ function strictNum(value) {
   return NaN;
 }
 
+function clampRadiusValue(v, maxR) {
+  if (v === undefined || v === null) return 0;
+  const n = Number(v);
+  if (!Number.isFinite(n)) {
+    throw new RangeError(`normalizeRadii: radius must be finite, got ${String(v)}`);
+  }
+  return Math.max(0, Math.min(maxR, n));
+}
+
 function parseRadiiTarget(rawRadius, width, height, scale) {
   if (rawRadius === undefined || rawRadius === null) return [0, 0, 0, 0];
   const value = rawRadius;
+  const w = Number(width);
+  const h = Number(height);
+  const maxR = Math.max(0, Math.min(w, h) / 2);
   if (typeof value === 'string' || typeof value === 'number') {
     const n = Number(value);
     if (!Number.isFinite(n)) {
@@ -993,46 +1042,138 @@ function parseRadiiTarget(rawRadius, width, height, scale) {
         RangeError,
       );
     }
-    return normalizeRadii(Math.max(0, n) * scale, width, height);
+    const r = clampRadiusValue(Math.max(0, n) * scale, maxR);
+    return [r, r, r, r];
   }
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
     if (value.length >= 1 && value.length <= 4) {
-      const list = new Array(value.length);
-      for (let i = 0; i < value.length; i += 1) {
-        const entry = value[i];
-        const n = Number(entry);
-        if (!Number.isFinite(n)) {
-          throw fail(
-            ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
-            `radius[${i}] must be finite, got ${String(entry)}`,
-            { radius: Array.from(value) },
-            undefined,
-            RangeError,
-          );
-        }
-        list[i] = Math.max(0, n) * scale;
-      }
-      return normalizeRadii(list, width, height);
-    }
-  }
-  if (typeof value === 'object') {
-    const scaled = new Array(4);
-    for (let i = 0; i < 4; i += 1) {
-      const key = RADIUS_KEYS[i];
-      const rawVal = value[key] !== undefined ? value[key] : value[RADIUS_ALIASES[i]];
-      const n = Number(rawVal);
-      if (!Number.isFinite(n)) {
+      const len = value.length;
+      const v0 = value[0];
+      let s0 = Number(v0);
+      if (!Number.isFinite(s0)) {
         throw fail(
           ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
-          `radius.${key} must be finite, got ${String(rawVal)}`,
-          { radius: rawRadius },
+          `radius[0] must be finite, got ${String(v0)}`,
+          { radius: Array.from(value) },
           undefined,
           RangeError,
         );
       }
-      scaled[i] = Math.max(0, n) * scale;
+      s0 = Math.max(0, s0) * scale;
+      if (len === 1) {
+        const r = clampRadiusValue(s0, maxR);
+        return [r, r, r, r];
+      }
+      const v1 = value[1];
+      let s1 = Number(v1);
+      if (!Number.isFinite(s1)) {
+        throw fail(
+          ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+          `radius[1] must be finite, got ${String(v1)}`,
+          { radius: Array.from(value) },
+          undefined,
+          RangeError,
+        );
+      }
+      s1 = Math.max(0, s1) * scale;
+      if (len === 2) {
+        const a = clampRadiusValue(s0, maxR);
+        const b = clampRadiusValue(s1, maxR);
+        return [a, b, a, b];
+      }
+      const v2 = value[2];
+      let s2 = Number(v2);
+      if (!Number.isFinite(s2)) {
+        throw fail(
+          ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+          `radius[2] must be finite, got ${String(v2)}`,
+          { radius: Array.from(value) },
+          undefined,
+          RangeError,
+        );
+      }
+      s2 = Math.max(0, s2) * scale;
+      if (len === 3) {
+        const a = clampRadiusValue(s0, maxR);
+        const b = clampRadiusValue(s1, maxR);
+        const c = clampRadiusValue(s2, maxR);
+        return [a, b, c, b];
+      }
+      const v3 = value[3];
+      let s3 = Number(v3);
+      if (!Number.isFinite(s3)) {
+        throw fail(
+          ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+          `radius[3] must be finite, got ${String(v3)}`,
+          { radius: Array.from(value) },
+          undefined,
+          RangeError,
+        );
+      }
+      s3 = Math.max(0, s3) * scale;
+      return [
+        clampRadiusValue(s0, maxR),
+        clampRadiusValue(s1, maxR),
+        clampRadiusValue(s2, maxR),
+        clampRadiusValue(s3, maxR),
+      ];
     }
-    return normalizeRadii(scaled, width, height);
+  }
+  if (typeof value === 'object') {
+    const key0 = RADIUS_KEYS[0];
+    const raw0 = value[key0] !== undefined ? value[key0] : value[RADIUS_ALIASES[0]];
+    const n0 = Number(raw0);
+    if (!Number.isFinite(n0)) {
+      throw fail(
+        ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+        `radius.${key0} must be finite, got ${String(raw0)}`,
+        { radius: rawRadius },
+        undefined,
+        RangeError,
+      );
+    }
+    const key1 = RADIUS_KEYS[1];
+    const raw1 = value[key1] !== undefined ? value[key1] : value[RADIUS_ALIASES[1]];
+    const n1 = Number(raw1);
+    if (!Number.isFinite(n1)) {
+      throw fail(
+        ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+        `radius.${key1} must be finite, got ${String(raw1)}`,
+        { radius: rawRadius },
+        undefined,
+        RangeError,
+      );
+    }
+    const key2 = RADIUS_KEYS[2];
+    const raw2 = value[key2] !== undefined ? value[key2] : value[RADIUS_ALIASES[2]];
+    const n2 = Number(raw2);
+    if (!Number.isFinite(n2)) {
+      throw fail(
+        ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+        `radius.${key2} must be finite, got ${String(raw2)}`,
+        { radius: rawRadius },
+        undefined,
+        RangeError,
+      );
+    }
+    const key3 = RADIUS_KEYS[3];
+    const raw3 = value[key3] !== undefined ? value[key3] : value[RADIUS_ALIASES[3]];
+    const n3 = Number(raw3);
+    if (!Number.isFinite(n3)) {
+      throw fail(
+        ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+        `radius.${key3} must be finite, got ${String(raw3)}`,
+        { radius: rawRadius },
+        undefined,
+        RangeError,
+      );
+    }
+    return [
+      clampRadiusValue(Math.max(0, n0) * scale, maxR),
+      clampRadiusValue(Math.max(0, n1) * scale, maxR),
+      clampRadiusValue(Math.max(0, n2) * scale, maxR),
+      clampRadiusValue(Math.max(0, n3) * scale, maxR),
+    ];
   }
   throw fail(
     ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
@@ -1044,19 +1185,20 @@ function parseRadiiTarget(rawRadius, width, height, scale) {
 }
 
 function itemOpacityFilter(item, label) {
-  const opacityRes = safeGetValue(item, 'opacity');
-  if (!opacityRes.ok) throw invalidItemFromGet(label, "item field 'opacity'", opacityRes, item);
-  let raw = opacityRes.value;
+  let raw = safeGet(item, 'opacity');
+  if (raw === READ_THREW_VALUE) readFieldThrow(label, "item field 'opacity'", item);
   if (raw === undefined || raw === null) {
-    const colorRes = safeGetValue(item, 'color');
-    if (!colorRes.ok) throw invalidItemFromGet(label, "item field 'color'", colorRes, item);
-    const color = colorRes.value;
+    const color = safeGet(item, 'color');
+    if (color === READ_THREW_VALUE) readFieldThrow(label, "item field 'color'", item);
     if (color && (Array.isArray(color) || ArrayBuffer.isView(color))) {
-      const lenRes = safeGetValue(color, 'length');
-      const alphaRes = lenRes.ok && Number(lenRes.value) >= 4 ? safeGetValue(color, 3) : { ok: true, value: undefined };
-      if (!lenRes.ok) throw invalidItemFromGet(label, "item color field 'length'", lenRes, item);
-      if (!alphaRes.ok) throw invalidItemFromGet(label, "item color field '[3]'", alphaRes, item);
-      raw = alphaRes.value !== undefined ? alphaRes.value : 1;
+      const len = safeGet(color, 'length');
+      if (len === READ_THREW_VALUE) readFieldThrow(label, "item color field 'length'", item);
+      let alpha;
+      if (Number(len) >= 4) {
+        alpha = safeGet(color, 3);
+        if (alpha === READ_THREW_VALUE) readFieldThrow(label, "item color field '[3]'", item);
+      }
+      raw = alpha !== undefined ? alpha : 1;
     } else {
       raw = 1;
     }
@@ -1179,29 +1321,13 @@ function parseShadowValue(value, label) {
     blur = lengths.length === 3 ? lengths[2] : 0;
     colorRaw = color;
   } else if (value && typeof value === 'object') {
-    const readShadowField = (keys, fallback) => {
-      for (const key of keys) {
-        const res = safeGetValue(value, key);
-        if (!res.ok) {
-          throw fail(
-            ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
-            `${label}: drop-shadow field '${key}' could not be read: ${res.error && res.error.message ? res.error.message : String(res.error)}`,
-            { shadow: value },
-            res.error,
-            RangeError,
-          );
-        }
-        if (res.value !== undefined) return res.value;
-      }
-      return fallback;
-    };
-    dx = strictNum(readShadowField(['offsetX', 'dx', 'x'], undefined));
-    dy = strictNum(readShadowField(['offsetY', 'dy', 'y'], undefined));
-    blur = strictNum(readShadowField(['blur', 'blurRadius'], 0));
+    dx = strictNum(readShadowAliasField(value, SHADOW_DX_KEYS, undefined, label));
+    dy = strictNum(readShadowAliasField(value, SHADOW_DY_KEYS, undefined, label));
+    blur = strictNum(readShadowAliasField(value, SHADOW_BLUR_KEYS, 0, label));
     if (Number.isNaN(dx)) dx = 0;
     if (Number.isNaN(dy)) dy = 0;
     if (Number.isNaN(blur)) blur = 0;
-    colorRaw = readShadowField(['color', 'shadowColor'], undefined);
+    colorRaw = readShadowAliasField(value, SHADOW_COLOR_KEYS, undefined, label);
   } else {
     throw fail(
       ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
@@ -1239,17 +1365,44 @@ function parseShadowValueForItem(value, label, item) {
   }
 }
 
+function readShadowAliasField(value, keys, fallback, label) {
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    const fieldValue = safeGet(value, key);
+    if (fieldValue === READ_THREW_VALUE) {
+      const err = lastSafeGetError;
+      throw fail(
+        ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+        `${label}: drop-shadow field '${key}' could not be read: ${err && err.message ? err.message : String(err)}`,
+        { shadow: value },
+        err,
+        RangeError,
+      );
+    }
+    if (fieldValue !== undefined) return fieldValue;
+  }
+  return fallback;
+}
+
 function transformRectAabb(rect, matrix) {
-  const [a, b, c, d, tx, ty] = matrix;
-  if (a === 1 && b === 0 && c === 0 && d === 1 && tx === 0 && ty === 0) return rect.slice();
+  const a = matrix[0];
+  const b = matrix[1];
+  const c = matrix[2];
+  const d = matrix[3];
+  const tx = matrix[4];
+  const ty = matrix[5];
+  const rx = rect[0];
+  const ry = rect[1];
+  const rw = rect[2];
+  const rh = rect[3];
+  if (a === 1 && b === 0 && c === 0 && d === 1 && tx === 0 && ty === 0) return [rx, ry, rw, rh];
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
-  for (let i = 0; i < QUAD_UV_CORNERS.length; i += 1) {
-    const corner = QUAD_UV_CORNERS[i];
-    const px = rect[0] + corner[0] * rect[2];
-    const py = rect[1] + corner[1] * rect[3];
+  for (let i = 0; i < 4; i += 1) {
+    const px = rx + (i & 1) * rw;
+    const py = ry + (i >> 1) * rh;
     const qx = a * px + c * py + tx;
     const qy = b * px + d * py + ty;
     if (qx < minX) minX = qx;
@@ -1283,12 +1436,102 @@ function hasDeclaredFilterSeats(item, label, seatCache = null) {
 }
 
 function guardedIdentityFilterPlan(item, label) {
-  const probes = ['role', 'kind', 'itemIndex', 'filterState', 'filter', 'steps', 'functions', 'color', 'alpha', 'filterAlpha', 'blur', 'blurPx', 'extra', 'unsupported', 'supported', 'truncated', 'shadow', 'shadows', 'backdropBlur', 'backdropFilter', 'backdrop', 'needsBackdrop', 'needsOffscreenPass', 'textureRef', 'texture', 'uvRect', 'uv', 'matrix', 'clipRect', 'clip', 'radius'];
-  for (const key of probes) {
-    const res = safeGetValue(item, key);
-    if (!res.ok) throw invalidItemFromGet(label, `item field '${key}'`, res, item);
+  for (let i = 0; i < IDENTITY_PROBE_KEYS.length; i += 1) {
+    const key = IDENTITY_PROBE_KEYS[i];
+    const value = safeGet(item, key);
+    if (value === READ_THREW_VALUE) readFieldThrow(label, `item field '${key}'`, item);
   }
   return isIdentityFilterPlan(item);
+}
+
+function numericFieldOf(owner, key, label, item) {
+  const value = safeGet(owner, key);
+  if (value === READ_THREW_VALUE) {
+    throw invalidItemFromCaught(label, `field '${key}'`, lastSafeGetError, item);
+  }
+  return value;
+}
+
+function extraBlurOf(owner, label, item) {
+  const extra = safeGet(owner, 'extra');
+  if (extra === READ_THREW_VALUE) throw invalidItemFromCaught(label, "field 'extra'", lastSafeGetError, item);
+  if (!extra) return undefined;
+  const first = safeGet(extra, 0);
+  if (first === READ_THREW_VALUE) throw invalidItemFromCaught(label, "extra field '[0]'", lastSafeGetError, item);
+  if (first === undefined || first === null) return undefined;
+  const n = Number(first);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function itemBlurPxOf(item, label) {
+  const blur = numericFieldOf(item, 'blur', label, item);
+  if (typeof blur === 'number' && Number.isFinite(blur)) return blur;
+  const blurPx = numericFieldOf(item, 'blurPx', label, item);
+  if (typeof blurPx === 'number' && Number.isFinite(blurPx)) return blurPx;
+  return extraBlurOf(item, label, item);
+}
+
+function itemFilterAlphaOf(item, label) {
+  const filterAlpha = numericFieldOf(item, 'filterAlpha', label, item);
+  if (typeof filterAlpha === 'number' && Number.isFinite(filterAlpha)) return filterAlpha;
+  const alpha = numericFieldOf(item, 'alpha', label, item);
+  if (typeof alpha === 'number' && Number.isFinite(alpha)) return alpha;
+  return undefined;
+}
+
+function sameValueZero(a, b) {
+  return a === b || (a !== a && b !== b);
+}
+
+function listHasEntry(list, value) {
+  for (let i = 0; i < list.length; i += 1) {
+    if (sameValueZero(list[i], value)) return true;
+  }
+  return false;
+}
+
+function listHasOtherThan(list, allowed) {
+  for (let i = 0; i < list.length; i += 1) {
+    if (!sameValueZero(list[i], allowed)) return true;
+  }
+  return false;
+}
+
+function listAllEqual(list, expected) {
+  if (list.length === 0) return false;
+  for (let i = 0; i < list.length; i += 1) {
+    if (!sameValueZero(list[i], expected)) return false;
+  }
+  return true;
+}
+
+function pushUniqueEntries(target, source) {
+  for (let i = 0; i < source.length; i += 1) {
+    const entry = source[i];
+    if (!listHasEntry(target, entry)) target.push(entry);
+  }
+}
+
+function hasNonIdentityColorStep(groupFilter) {
+  if (!groupFilter || !(groupFilter.stepCount > 0)) return false;
+  const steps = groupFilter.steps;
+  for (let i = 0; i < steps.length; i += 1) {
+    const s = steps[i];
+    if (!isIdentityColorMatrix(s.matrix, s.offset)) return true;
+  }
+  return false;
+}
+
+function allColorStepsIdentity(groupFilter) {
+  if (!groupFilter || groupFilter.alpha !== 1 || !(groupFilter.blurPx <= 0) || !Array.isArray(groupFilter.steps)) {
+    return groupFilter === null;
+  }
+  const steps = groupFilter.steps;
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i];
+    if (!isIdentityColorMatrix(step.matrix, step.offset)) return false;
+  }
+  return true;
 }
 
 function resolveItemFilter(item, label) {
@@ -1299,9 +1542,9 @@ function resolveItemFilter(item, label) {
   if (filterStateSeat && typeof filterStateSeat === 'object') {
     source = filterStateSeat;
   } else if (filterSeat && typeof filterSeat === 'object' && !Array.isArray(filterSeat)) {
-    const nestedStateRes = safeGetValue(filterSeat, 'state');
-    if (!nestedStateRes.ok) throw invalidItemFromGet(label, "filter field 'state'", nestedStateRes, item);
-    source = nestedStateRes.value && typeof nestedStateRes.value === 'object' ? nestedStateRes.value : filterSeat;
+    const nestedState = safeGet(filterSeat, 'state');
+    if (nestedState === READ_THREW_VALUE) throw invalidItemFromCaught(label, "filter field 'state'", lastSafeGetError, item);
+    source = nestedState && typeof nestedState === 'object' ? nestedState : filterSeat;
   } else if (Array.isArray(filterSeat)) {
     source = filterSeat;
   } else if (Array.isArray(stepsSeat)) {
@@ -1309,44 +1552,15 @@ function resolveItemFilter(item, label) {
   } else if (typeof filterSeat === 'string') {
     source = filterSeat;
   }
-  let functions = [];
+  let functions = null;
   let blurPxRaw = 0;
   let alphaRaw = 1;
   let unsupported = [];
   let supported = true;
-  const numericField = (owner, key) => {
-    const res = safeGetValue(owner, key);
-    if (!res.ok) throw invalidItemFromGet(label, `field '${key}'`, res, item);
-    return res.value;
-  };
-  const extraBlur = (owner) => {
-    const extra = safeGetValue(owner, 'extra');
-    if (!extra.ok) throw invalidItemFromGet(label, "field 'extra'", extra, item);
-    if (!extra.value) return undefined;
-    const first = safeGetValue(extra.value, 0);
-    if (!first.ok) throw invalidItemFromGet(label, "extra field '[0]'", first, item);
-    if (first.value === undefined || first.value === null) return undefined;
-    const n = Number(first.value);
-    return Number.isFinite(n) ? n : undefined;
-  };
-  const itemBlurPx = () => {
-    const blur = numericField(item, 'blur');
-    if (typeof blur === 'number' && Number.isFinite(blur)) return blur;
-    const blurPx = numericField(item, 'blurPx');
-    if (typeof blurPx === 'number' && Number.isFinite(blurPx)) return blurPx;
-    return extraBlur(item);
-  };
-  const itemFilterAlpha = () => {
-    const filterAlpha = numericField(item, 'filterAlpha');
-    if (typeof filterAlpha === 'number' && Number.isFinite(filterAlpha)) return filterAlpha;
-    const alpha = numericField(item, 'alpha');
-    if (typeof alpha === 'number' && Number.isFinite(alpha)) return alpha;
-    return undefined;
-  };
   let parsedStringState = null;
   if (source !== null) {
-    const sourceFunctions = typeof source === 'object' && source !== null && !Array.isArray(source) ? safeGetValue(source, 'functions') : { ok: true, value: undefined };
-    const sourceSteps = typeof source === 'object' && source !== null && !Array.isArray(source) ? safeGetValue(source, 'steps') : { ok: true, value: undefined };
+    const sourceFunctions = typeof source === 'object' && source !== null && !Array.isArray(source) ? safeGet(source, 'functions') : undefined;
+    const sourceSteps = typeof source === 'object' && source !== null && !Array.isArray(source) ? safeGet(source, 'steps') : undefined;
     // M1454: a string `filter` seat is parsed through canonical buildFilterState
     // so its functions (blur/drop-shadow records), alpha, blurPx and
     // unsupported classification are all available to the pass, not just the
@@ -1356,123 +1570,130 @@ function resolveItemFilter(item, label) {
       parsedStringState = buildFilterState(source);
       state = parsedStringState;
     } else if (source && typeof source === 'object' && !Array.isArray(source)
-      && !Array.isArray(sourceFunctions.value) && !Array.isArray(sourceSteps.value)) {
+      && !Array.isArray(sourceFunctions) && !Array.isArray(sourceSteps)) {
       state = buildFilterState(source);
     } else {
       state = source;
     }
-    const stateFunctions = safeGetValue(state, 'functions');
-    if (!stateFunctions.ok) throw invalidItemFromGet(label, "state field 'functions'", stateFunctions, item);
-    if (Array.isArray(stateFunctions.value)) functions = stateFunctions.value;
-    const stateBlurPx = numericField(state, 'blurPx');
+    const stateFunctions = safeGet(state, 'functions');
+    if (stateFunctions === READ_THREW_VALUE) throw invalidItemFromCaught(label, "state field 'functions'", lastSafeGetError, item);
+    if (Array.isArray(stateFunctions)) functions = stateFunctions;
+    const stateBlurPx = numericFieldOf(state, 'blurPx', label, item);
     if (typeof stateBlurPx === 'number' && Number.isFinite(stateBlurPx)) blurPxRaw = stateBlurPx;
-    else if (typeof numericField(state, 'blur') === 'number' && Number.isFinite(numericField(state, 'blur'))) blurPxRaw = numericField(state, 'blur');
+    else if (typeof numericFieldOf(state, 'blur', label, item) === 'number' && Number.isFinite(numericFieldOf(state, 'blur', label, item))) blurPxRaw = numericFieldOf(state, 'blur', label, item);
     else {
-      const fallback = itemBlurPx();
+      const fallback = itemBlurPxOf(item, label);
       if (fallback !== undefined) blurPxRaw = fallback;
     }
-    const stateAlpha = numericField(state, 'alpha');
+    const stateAlpha = numericFieldOf(state, 'alpha', label, item);
     if (typeof stateAlpha === 'number' && Number.isFinite(stateAlpha)) alphaRaw = stateAlpha;
-    else if (typeof numericField(state, 'filterAlpha') === 'number' && Number.isFinite(numericField(state, 'filterAlpha'))) alphaRaw = numericField(state, 'filterAlpha');
+    else if (typeof numericFieldOf(state, 'filterAlpha', label, item) === 'number' && Number.isFinite(numericFieldOf(state, 'filterAlpha', label, item))) alphaRaw = numericFieldOf(state, 'filterAlpha', label, item);
     else {
-      const fallback = itemFilterAlpha();
+      const fallback = itemFilterAlphaOf(item, label);
       if (fallback !== undefined) alphaRaw = fallback;
     }
-    const stateUnsupported = safeGetValue(state, 'unsupported');
-    if (!stateUnsupported.ok) throw invalidItemFromGet(label, "state field 'unsupported'", stateUnsupported, item);
-    if (Array.isArray(stateUnsupported.value)) unsupported = stateUnsupported.value.slice();
-    const stateSupported = numericField(state, 'supported');
+    const stateUnsupported = safeGet(state, 'unsupported');
+    if (stateUnsupported === READ_THREW_VALUE) throw invalidItemFromCaught(label, "state field 'unsupported'", lastSafeGetError, item);
+    if (Array.isArray(stateUnsupported)) unsupported = stateUnsupported.slice();
+    const stateSupported = numericFieldOf(state, 'supported', label, item);
     if (stateSupported !== undefined) supported = stateSupported !== false;
   } else {
-    const fa = itemFilterAlpha();
+    const fa = itemFilterAlphaOf(item, label);
     if (fa !== undefined) alphaRaw = fa;
-    const bl = itemBlurPx();
+    const bl = itemBlurPxOf(item, label);
     if (bl !== undefined) blurPxRaw = bl;
     // M872 P2-B: bare `plan.filters` mirrors self-declare support. Seed the
     // classification from the mirror fields so a mirror that declares itself
     // unsupported (e.g. mixed url()+brightness chains, or chain>8) is skipped
     // fail-closed by the shared blocked check below instead of blur-
     // compositing as identity.
-    const itemUnsupported = safeGetValue(item, 'unsupported');
-    if (!itemUnsupported.ok) throw invalidItemFromGet(label, "item field 'unsupported'", itemUnsupported, item);
-    if (Array.isArray(itemUnsupported.value)) unsupported = itemUnsupported.value.slice();
-    const itemSupported = numericField(item, 'supported');
+    const itemUnsupported = safeGet(item, 'unsupported');
+    if (itemUnsupported === READ_THREW_VALUE) throw invalidItemFromCaught(label, "item field 'unsupported'", lastSafeGetError, item);
+    if (Array.isArray(itemUnsupported)) unsupported = itemUnsupported.slice();
+    const itemSupported = numericFieldOf(item, 'supported', label, item);
     if (typeof itemSupported === 'boolean') supported = itemSupported;
     else if (itemSupported !== undefined) supported = itemSupported !== false;
   }
+  const fnList = functions !== null ? functions : EMPTY_READONLY_LIST;
   let blurPx = blurPxRaw > 0 ? blurPxRaw : 0;
-  for (const fn of functions) {
+  for (let fi = 0; fi < fnList.length; fi += 1) {
+    const fn = fnList[fi];
     if (!fn || typeof fn !== 'object') continue;
-    const nameRes = safeGetValue(fn, 'name');
-    if (!nameRes.ok) {
+    const nameValue = safeGet(fn, 'name');
+    if (nameValue === READ_THREW_VALUE) {
+      const err = lastSafeGetError;
       throw fail(
         ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
-        `${label}: filter function field 'name' could not be read: ${nameRes.error && nameRes.error.message ? nameRes.error.message : String(nameRes.error)}`,
+        `${label}: filter function field 'name' could not be read: ${err && err.message ? err.message : String(err)}`,
         { item },
-        nameRes.error,
+        err,
         RangeError,
       );
     }
-    if (nameRes.value === 'blur' && blurPx <= 0) {
-      const valueRes = safeGetValue(fn, 'value');
-      if (valueRes.ok && typeof valueRes.value === 'number' && valueRes.value > 0) {
-        blurPx = valueRes.value;
+    if (nameValue === 'blur' && blurPx <= 0) {
+      const value = safeGet(fn, 'value');
+      if (value !== READ_THREW_VALUE && typeof value === 'number' && value > 0) {
+        blurPx = value;
       }
     }
   }
   const shadows = [];
-  for (const fn of functions) {
+  for (let fi = 0; fi < fnList.length; fi += 1) {
+    const fn = fnList[fi];
     if (!fn || typeof fn !== 'object') continue;
-    const nameRes = safeGetValue(fn, 'name');
-    if (!nameRes.ok) {
+    const nameValue = safeGet(fn, 'name');
+    if (nameValue === READ_THREW_VALUE) {
+      const err = lastSafeGetError;
       throw fail(
         ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
-        `${label}: filter function field 'name' could not be read: ${nameRes.error && nameRes.error.message ? nameRes.error.message : String(nameRes.error)}`,
+        `${label}: filter function field 'name' could not be read: ${err && err.message ? err.message : String(err)}`,
         { item },
-        nameRes.error,
+        err,
         RangeError,
       );
     }
-    if (nameRes.value !== 'drop-shadow') continue;
-    const valueRes = safeGetValue(fn, 'value');
-    if (!valueRes.ok) {
+    if (nameValue !== 'drop-shadow') continue;
+    const value = safeGet(fn, 'value');
+    if (value === READ_THREW_VALUE) {
+      const err = lastSafeGetError;
       throw fail(
         ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
-        `${label}: drop-shadow field 'value' could not be read: ${valueRes.error && valueRes.error.message ? valueRes.error.message : String(valueRes.error)}`,
+        `${label}: drop-shadow field 'value' could not be read: ${err && err.message ? err.message : String(err)}`,
         { item },
-        valueRes.error,
+        err,
         RangeError,
       );
     }
-    shadows.push(parseShadowValueForItem(valueRes.value, label, item));
+    shadows.push(parseShadowValueForItem(value, label, item));
   }
   if (Array.isArray(filterSeat)) {
     const chain = filterSeat;
     const chainLen = collectionLengthOrThrow(chain, label);
     for (let i = 0; i < chainLen; i += 1) {
-      const entryRes = safeGetValue(chain, i);
-      if (!entryRes.ok) {
+      const entry = safeGet(chain, i);
+      if (entry === READ_THREW_VALUE) {
+        const err = lastSafeGetError;
         throw fail(
           ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
-          `${label}: filter chain entry ${i} could not be read: ${entryRes.error && entryRes.error.message ? entryRes.error.message : String(entryRes.error)}`,
+          `${label}: filter chain entry ${i} could not be read: ${err && err.message ? err.message : String(err)}`,
           { item },
-          entryRes.error,
+          err,
           RangeError,
         );
       }
-      const entry = entryRes.value;
       if (!entry || typeof entry !== 'object') continue;
-      const typeRes2 = safeGetValue(entry, 'type');
-      if (!typeRes2.ok) {
+      const typeValue = safeGet(entry, 'type');
+      if (typeValue === READ_THREW_VALUE) {
+        const err = lastSafeGetError;
         throw fail(
           ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
-          `${label}: filter chain entry ${i} field 'type' could not be read: ${typeRes2.error && typeRes2.error.message ? typeRes2.error.message : String(typeRes2.error)}`,
+          `${label}: filter chain entry ${i} field 'type' could not be read: ${err && err.message ? err.message : String(err)}`,
           { item },
-          typeRes2.error,
+          err,
           RangeError,
         );
       }
-      const type = typeof typeRes2.value === 'string' ? typeRes2.value.trim().toLowerCase() : '';
+      const type = typeof typeValue === 'string' ? typeValue.trim().toLowerCase() : '';
       if (type === 'drop-shadow' || type === 'drop_shadow' || type === 'dropshadow') {
         shadows.push(parseShadowValueForItem(entry, label, item));
       }
@@ -1489,19 +1710,25 @@ function resolveItemFilter(item, label) {
   // offscreen path pre-M958, and became an identity pass-through post-M958.
   // `blocked` is then guaranteed to fire for any classification refusal, and
   // `identity` (checked after `blocked`) can never approve it.
-  const declaredSeats = [];
-  if (filterStateSeat && typeof filterStateSeat === 'object') declaredSeats.push(filterStateSeat);
+  let declaredSeats = null;
+  if (filterStateSeat && typeof filterStateSeat === 'object') {
+    declaredSeats = [filterStateSeat];
+  }
   if (filterSeat && typeof filterSeat === 'object' && !Array.isArray(filterSeat)) {
-    const nested = safeGetValue(filterSeat, 'state');
-    if (!nested.ok) throw invalidItemFromGet(label, "filter field 'state'", nested, item);
-    declaredSeats.push(nested.value && typeof nested.value === 'object' ? nested.value : filterSeat);
+    const nested = safeGet(filterSeat, 'state');
+    if (nested === READ_THREW_VALUE) throw invalidItemFromCaught(label, "filter field 'state'", lastSafeGetError, item);
+    if (declaredSeats === null) declaredSeats = [];
+    declaredSeats.push(nested && typeof nested === 'object' ? nested : filterSeat);
   }
   if (typeof filterSeat === 'string') {
     if (parsedStringState) {
+      if (declaredSeats === null) declaredSeats = [];
       declaredSeats.push(parsedStringState);
     } else {
       try {
-        declaredSeats.push(buildFilterState(filterSeat));
+        const built = buildFilterState(filterSeat);
+        if (declaredSeats === null) declaredSeats = [];
+        declaredSeats.push(built);
       } catch {
         // A throwing parse of a declared string filter will surface through the
         // normalizer below as a hard INVALID_ITEM; keep the structured seats.
@@ -1509,35 +1736,34 @@ function resolveItemFilter(item, label) {
     }
   }
   let refusalBlocked = false;
-  for (const seat of declaredSeats) {
-    if (!seat || typeof seat !== 'object') continue;
-    const seatUnsupported = safeGetValue(seat, 'unsupported');
-    if (!seatUnsupported.ok) throw invalidItemFromGet(label, "seat field 'unsupported'", seatUnsupported, item);
-    if (Array.isArray(seatUnsupported.value)) {
-      for (const entry of seatUnsupported.value) {
-        if (!unsupported.includes(entry)) unsupported.push(entry);
+  if (declaredSeats !== null) {
+    for (let di = 0; di < declaredSeats.length; di += 1) {
+      const seat = declaredSeats[di];
+      if (!seat || typeof seat !== 'object') continue;
+      const seatUnsupported = safeGet(seat, 'unsupported');
+      if (seatUnsupported === READ_THREW_VALUE) throw invalidItemFromCaught(label, "seat field 'unsupported'", lastSafeGetError, item);
+      if (Array.isArray(seatUnsupported)) {
+        pushUniqueEntries(unsupported, seatUnsupported);
       }
-    }
-    const seatSupported = safeGetValue(seat, 'supported');
-    if (!seatSupported.ok) throw invalidItemFromGet(label, "seat field 'supported'", seatSupported, item);
-    if (seatSupported.value !== undefined && seatSupported.value === false) supported = false;
-    const seatTruncated = safeGetValue(seat, 'truncated');
-    if (!seatTruncated.ok) throw invalidItemFromGet(label, "seat field 'truncated'", seatTruncated, item);
-    if (seatTruncated.value === true && !unsupported.includes(`chain>${FILTER_MAX_OPS}`)) {
-      unsupported.push(`chain>${FILTER_MAX_OPS}`);
+      const seatSupported = safeGet(seat, 'supported');
+      if (seatSupported === READ_THREW_VALUE) throw invalidItemFromCaught(label, "seat field 'supported'", lastSafeGetError, item);
+      if (seatSupported !== undefined && seatSupported === false) supported = false;
+      const seatTruncated = safeGet(seat, 'truncated');
+      if (seatTruncated === READ_THREW_VALUE) throw invalidItemFromCaught(label, "seat field 'truncated'", lastSafeGetError, item);
+      if (seatTruncated === true && !listHasEntry(unsupported, `chain>${FILTER_MAX_OPS}`)) {
+        unsupported.push(`chain>${FILTER_MAX_OPS}`);
+      }
     }
   }
   {
-    const itemUnsupported = safeGetValue(item, 'unsupported');
-    if (!itemUnsupported.ok) throw invalidItemFromGet(label, "item field 'unsupported'", itemUnsupported, item);
-    if (Array.isArray(itemUnsupported.value)) {
-      for (const entry of itemUnsupported.value) {
-        if (!unsupported.includes(entry)) unsupported.push(entry);
-      }
+    const itemUnsupported = safeGet(item, 'unsupported');
+    if (itemUnsupported === READ_THREW_VALUE) throw invalidItemFromCaught(label, "item field 'unsupported'", lastSafeGetError, item);
+    if (Array.isArray(itemUnsupported)) {
+      pushUniqueEntries(unsupported, itemUnsupported);
     }
-    const itemSupported = safeGetValue(item, 'supported');
-    if (!itemSupported.ok) throw invalidItemFromGet(label, "item field 'supported'", itemSupported, item);
-    if (itemSupported.value !== undefined && itemSupported.value === false) supported = false;
+    const itemSupported = safeGet(item, 'supported');
+    if (itemSupported === READ_THREW_VALUE) throw invalidItemFromCaught(label, "item field 'supported'", lastSafeGetError, item);
+    if (itemSupported !== undefined && itemSupported === false) supported = false;
   }
 
   let groupFilter = null;
@@ -1545,7 +1771,7 @@ function resolveItemFilter(item, label) {
   try {
     groupFilter = normalizeGroupFilter(parsedStringState !== null
       ? parsedStringState
-      : (source !== null ? source : ({ alpha: alphaRaw, blurPx })));
+      : (source !== null ? source : { alpha: alphaRaw, blurPx }));
   } catch (err) {
     normalizeError = err;
   }
@@ -1572,10 +1798,9 @@ function resolveItemFilter(item, label) {
         normalizeError && normalizeError.name === 'TypeError' ? TypeError : RangeError,
       );
     }
-    const onlyDropShadowUnsupportedSeeded = unsupported.length > 0
-      && unsupported.every((entry) => entry === 'drop-shadow');
-    const hasBlockingSeeded = unsupported.some((entry) => entry !== 'drop-shadow')
-      || unsupported.includes(`chain>${FILTER_MAX_OPS}`)
+    const onlyDropShadowUnsupportedSeeded = listAllEqual(unsupported, 'drop-shadow');
+    const hasBlockingSeeded = listHasOtherThan(unsupported, 'drop-shadow')
+      || listHasEntry(unsupported, `chain>${FILTER_MAX_OPS}`)
       || (supported === false && !onlyDropShadowUnsupportedSeeded);
     if (isUnsupportedRefusal && !hasBlockingSeeded) {
       // The normalizer refused a chain no declared seat classifies as
@@ -1586,17 +1811,17 @@ function resolveItemFilter(item, label) {
       // `geo.skipped` with 'unsupported-filter' before any identity check.
       refusalBlocked = true;
       if (supported !== false) supported = false;
-      if (!unsupported.includes('url')) unsupported.push('url');
+      if (!listHasEntry(unsupported, 'url')) unsupported.push('url');
     }
     if (isChainRefusal) {
       refusalBlocked = true;
-      if (!unsupported.includes(`chain>${FILTER_MAX_OPS}`)) unsupported.push(`chain>${FILTER_MAX_OPS}`);
+      if (!listHasEntry(unsupported, `chain>${FILTER_MAX_OPS}`)) unsupported.push(`chain>${FILTER_MAX_OPS}`);
     }
   }
   const alpha = groupFilter ? groupFilter.alpha : clamp01(alphaRaw);
   const effectiveBlurPx = groupFilter && groupFilter.blurPx > 0 ? groupFilter.blurPx : blurPx;
-  const hasColorSteps = Boolean(groupFilter && groupFilter.stepCount > 0 && groupFilter.steps.some((s) => !isIdentityColorMatrix(s.matrix, s.offset)));
-  const unsupportedFilter = unsupported.includes('url');
+  const hasColorSteps = hasNonIdentityColorStep(groupFilter);
+  const unsupportedFilter = listHasEntry(unsupported, 'url');
   // M872 P2-2: fail-closed classification. `supported` from filters.mjs is
   // false for `url()`, unknown functions AND for `drop-shadow` (which this
   // pass DOES execute from geometry — see module header). The executor must
@@ -1604,12 +1829,11 @@ function resolveItemFilter(item, label) {
   // anything other than drop-shadow, or when `url()` is present; allow the
   // drop-shadow-only case through. Chains past the 8-step shader bound are
   // classified separately so the truncated steps never run silently.
-  const onlyDropShadowUnsupported = unsupported.length > 0
-    && unsupported.every((entry) => entry === 'drop-shadow');
-  const hasBlockingUnsupported = unsupported.some((entry) => entry !== 'drop-shadow');
+  const onlyDropShadowUnsupported = listAllEqual(unsupported, 'drop-shadow');
+  const hasBlockingUnsupported = listHasOtherThan(unsupported, 'drop-shadow');
   const chainTooLong = Boolean(
     (groupFilter && groupFilter.truncated)
-    || unsupported.includes(`chain>${FILTER_MAX_OPS}`),
+    || listHasEntry(unsupported, `chain>${FILTER_MAX_OPS}`),
   );
   const blocked = hasBlockingUnsupported
     || unsupportedFilter
@@ -1620,12 +1844,7 @@ function resolveItemFilter(item, label) {
   // FIRST so url()/unknown/chain>8 items never become identity pass-throughs.
   // Item-level offscreen flags (backdropBlur/backdropFilter/needsOffscreenPass
   // outside blur(0)) also disqualify identity.
-  const colorStepsIdentity = groupFilter === null || (
-    groupFilter.alpha === 1
-    && groupFilter.blurPx <= 0
-    && Array.isArray(groupFilter.steps)
-    && groupFilter.steps.every((step) => isIdentityColorMatrix(step.matrix, step.offset))
-  );
+  const colorStepsIdentity = allColorStepsIdentity(groupFilter);
   const identity = !blocked
     && !chainTooLong
     && shadows.length === 0
@@ -1641,10 +1860,9 @@ function resolveItemFilter(item, label) {
     // the seeded `blocked` classification gate them. Any declared seat
     // (filterState / filter object / filter string / steps array) is always
     // gated by the helper.
-    && (source === null ? (() => { guardedIdentityFilterPlan(item, label); return true; })() : guardedIdentityFilterPlan(item, label));
+    && (source === null ? (guardedIdentityFilterPlan(item, label), true) : guardedIdentityFilterPlan(item, label));
   return {
     groupFilter,
-    functions,
     shadows,
     blurPx: effectiveBlurPx,
     alpha,
@@ -1697,9 +1915,9 @@ function computeFilterRegion(item, context) {
       TypeError,
     );
   }
-  const nodeIdRes = safeGetValue(item, 'nodeId');
-  if (!nodeIdRes.ok) throw invalidItemFromGet('item', "item field 'nodeId'", nodeIdRes, item);
-  const label = `item${nodeIdRes.value !== undefined ? `(nodeId=${String(nodeIdRes.value)})` : ''}`;
+  const nodeId = safeGet(item, 'nodeId');
+  if (nodeId === READ_THREW_VALUE) readFieldThrow('item', "item field 'nodeId'", item);
+  const label = `item${nodeId !== undefined ? `(nodeId=${String(nodeId)})` : ''}`;
   const rawBounds = itemRawBounds(item);
   if (rawBounds === undefined) {
     throw fail(
@@ -1715,11 +1933,11 @@ function computeFilterRegion(item, context) {
   const filter = resolveItemFilter(item, label);
 
   let matrix = null;
-  const matrixRes = safeGetValue(item, 'matrix');
-  if (!matrixRes.ok) throw invalidItemFromGet(label, "item field 'matrix'", matrixRes, item);
-  if (matrixRes.value !== undefined && matrixRes.value !== null) {
+  const matrixRaw = safeGet(item, 'matrix');
+  if (matrixRaw === READ_THREW_VALUE) readFieldThrow(label, "item field 'matrix'", item);
+  if (matrixRaw !== undefined && matrixRaw !== null) {
     try {
-      matrix = normalizeMatrix2D(matrixRes.value);
+      matrix = normalizeMatrix2D(matrixRaw);
     } catch (err) {
       throw fail(
         ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
@@ -1781,11 +1999,11 @@ function computeFilterRegion(item, context) {
     Math.ceil(contentY + contentCss[3] * scale) - contentFloorY,
   ];
   let region = scaledExtent.slice();
-  const clipRectRes = safeGetValue(item, 'clipRect');
-  if (!clipRectRes.ok) throw invalidItemFromGet(label, "item field 'clipRect'", clipRectRes, item);
-  const clipRes = clipRectRes.value !== undefined ? { ok: true, value: clipRectRes.value } : safeGetValue(item, 'clip');
-  if (!clipRes.ok) throw invalidItemFromGet(label, "item field 'clip'", clipRes, item);
-  let clipRectTarget = parseClipRect(clipRes.value, `${label}.clipRect`);
+  const clipRectRaw = safeGet(item, 'clipRect');
+  if (clipRectRaw === READ_THREW_VALUE) readFieldThrow(label, "item field 'clipRect'", item);
+  const clipRaw = clipRectRaw !== undefined ? clipRectRaw : safeGet(item, 'clip');
+  if (clipRaw === READ_THREW_VALUE) readFieldThrow(label, "item field 'clip'", item);
+  const clipRectTarget = parseClipRect(clipRaw, `${label}.clipRect`);
   const clipIntersected = Boolean(clipRectTarget);
   if (clipRectTarget) {
     clipRectTarget[0] *= scale;
@@ -1808,13 +2026,15 @@ function computeFilterRegion(item, context) {
       : ELEMENT_FILTER_SKIP_REASONS.UNSUPPORTED_FILTER;
   }
 
-  const viewportBox = viewport || (viewportWidth > 0 && viewportHeight > 0 ? [0, 0, viewportWidth, viewportHeight] : null);
-  if (viewportBox) {
+  const hasViewportBox = Boolean(viewport) || (viewportWidth > 0 && viewportHeight > 0);
+  if (hasViewportBox) {
+    const vpRight = viewport ? viewport[2] : viewportWidth;
+    const vpBottom = viewport ? viewport[3] : viewportHeight;
     const before = region;
     const vx0 = Math.max(before[0], 0);
     const vy0 = Math.max(before[1], 0);
-    const vx1 = Math.min(before[0] + before[2], viewportBox[2]);
-    const vy1 = Math.min(before[1] + before[3], viewportBox[3]);
+    const vx1 = Math.min(before[0] + before[2], vpRight);
+    const vy1 = Math.min(before[1] + before[3], vpBottom);
     const floorX = Math.floor(vx0);
     const floorY = Math.floor(vy0);
     region = [
@@ -1831,20 +2051,20 @@ function computeFilterRegion(item, context) {
   const skipped = Boolean(reason);
   const radiiRefW = Math.max(0, scaledContent[2]);
   const radiiRefH = Math.max(0, scaledContent[3]);
-  const radiusRes = safeGetValue(item, 'radius');
-  if (!radiusRes.ok) throw invalidItemFromGet(label, "item field 'radius'", radiusRes, item);
-  const rawRadius = radiusRes.value !== undefined && radiusRes.value !== null ? radiusRes.value : 0;
+  const radiusRaw = safeGet(item, 'radius');
+  if (radiusRaw === READ_THREW_VALUE) readFieldThrow(label, "item field 'radius'", item);
+  const rawRadius = radiusRaw !== undefined && radiusRaw !== null ? radiusRaw : 0;
   const radii = parseRadiiTarget(rawRadius, radiiRefW, radiiRefH, scale);
   // M1492: vertical elliptical radii paired with horizontal `radii` (TRBL
   // order). Absent / uniform vertical radii preserve the legacy circle shape
   // and object fields byte-identically.
-  const radiusYRes = safeGetValue(item, 'radiusY');
-  if (!radiusYRes.ok) throw invalidItemFromGet(label, "item field 'radiusY'", radiusYRes, item);
-  let rawRadiusY = radiusYRes.value !== undefined && radiusYRes.value !== null ? radiusYRes.value : null;
+  const radiusYRaw = safeGet(item, 'radiusY');
+  if (radiusYRaw === READ_THREW_VALUE) readFieldThrow(label, "item field 'radiusY'", item);
+  let rawRadiusY = radiusYRaw !== undefined && radiusYRaw !== null ? radiusYRaw : null;
   if (rawRadiusY === null) {
-    const verticalRes = safeGetValue(item, 'verticalRadii');
-    if (!verticalRes.ok) throw invalidItemFromGet(label, "item field 'verticalRadii'", verticalRes, item);
-    if (verticalRes.value !== undefined && verticalRes.value !== null) rawRadiusY = verticalRes.value;
+    const verticalRaw = safeGet(item, 'verticalRadii');
+    if (verticalRaw === READ_THREW_VALUE) readFieldThrow(label, "item field 'verticalRadii'", item);
+    if (verticalRaw !== undefined && verticalRaw !== null) rawRadiusY = verticalRaw;
   }
   const parsedVerticalRadii = rawRadiusY !== null
     ? parseRadiiTarget(rawRadiusY, radiiRefW, radiiRefH, scale)
@@ -1870,13 +2090,19 @@ function computeFilterRegion(item, context) {
   const blurPx = blurCss * blurScale;
 
   const identityFilter = !skipped && filter.identity === true;
-  const algorithmRes = safeGetValue(item, 'algorithm');
-  if (!algorithmRes.ok) throw invalidItemFromGet(label, "item field 'algorithm'", algorithmRes, item);
-  const itemAlgorithm = normalizeAlgorithm(algorithmRes.value !== undefined ? algorithmRes.value : algorithm);
-  const levelsRes = safeGetValue(item, 'levels');
-  if (!levelsRes.ok) throw invalidItemFromGet(label, "item field 'levels'", levelsRes, item);
-  const itemLevelsExplicit = levelsRes.value !== undefined && levelsRes.value !== null;
-  const itemLevels = normalizeLevels(itemLevelsExplicit ? levelsRes.value : levels);
+  const algorithmRaw = safeGet(item, 'algorithm');
+  if (algorithmRaw === READ_THREW_VALUE) readFieldThrow(label, "item field 'algorithm'", item);
+  const itemAlgorithm = normalizeAlgorithm(algorithmRaw !== undefined ? algorithmRaw : algorithm);
+  const levelsRaw = safeGet(item, 'levels');
+  if (levelsRaw === READ_THREW_VALUE) readFieldThrow(label, "item field 'levels'", item);
+  const itemLevelsExplicit = levelsRaw !== undefined && levelsRaw !== null;
+  const itemLevels = normalizeLevels(itemLevelsExplicit ? levelsRaw : levels);
+  if (skipped) {
+    region[0] = 0;
+    region[1] = 0;
+    region[2] = 0;
+    region[3] = 0;
+  }
 
   const geo = {
     bounds: boundsCss,
@@ -1885,8 +2111,7 @@ function computeFilterRegion(item, context) {
     extent: extentCss,
     boundsTarget: scaledExtent,
     clipRect: clipRectTarget,
-    region: skipped ? [0, 0, 0, 0] : region,
-    rect: skipped ? [0, 0, 0, 0] : region.slice(),
+    region,
     radius: radii,
     blurCss,
     blurPx,
@@ -1897,7 +2122,6 @@ function computeFilterRegion(item, context) {
     identity: identityFilter,
     matrix,
     groupFilter: filter.groupFilter,
-    functions: filter.functions,
     shadows: filter.shadows,
     unsupportedFilter: filter.unsupportedFilter,
     supported: filter.supported,
@@ -1915,25 +2139,26 @@ function computeFilterRegion(item, context) {
   return geo;
 }
 
+function parseViewportDimension(raw, label) {
+  if (raw === undefined || raw === null) return 0;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    throw fail(
+      ELEMENT_FILTER_ERROR_CODES.INVALID_VIEWPORT,
+      `computeElementFilterRegion: ${label} must be a non-negative finite number, got ${String(raw)}`,
+      { value: raw },
+      undefined,
+      RangeError,
+    );
+  }
+  return n;
+}
+
 export function computeElementFilterRegion(item, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const scale = normalizeBlurScale(opts.scale !== undefined ? opts.scale : (opts.dpr !== undefined ? opts.dpr : 1), 'scale', 1);
   const blurScale = normalizeBlurScale(opts.blurScale, 'blurScale', scale);
   const vpInput = opts.viewport;
-  const parseViewportDimension = (raw, label) => {
-    if (raw === undefined || raw === null) return 0;
-    const n = Number(raw);
-    if (!Number.isFinite(n) || n < 0) {
-      throw fail(
-        ELEMENT_FILTER_ERROR_CODES.INVALID_VIEWPORT,
-        `computeElementFilterRegion: ${label} must be a non-negative finite number, got ${String(raw)}`,
-        { value: raw },
-        undefined,
-        RangeError,
-      );
-    }
-    return n;
-  };
   const vw = parseViewportDimension(opts.viewportWidth, 'viewportWidth');
   const vh = parseViewportDimension(opts.viewportHeight, 'viewportHeight');
   let viewport = null;
@@ -2288,11 +2513,57 @@ function cachedDualKawasePasses(blurPx, levels, halfW, halfH, equivalentSigma = 
   return plan;
 }
 
+const BLUR_CHAIN_OUT = { working: null, passCount: 0, draws: 0 };
+
+function drawBlurPass(gl, programs, setU, acquireTracked, state, drawTarget, textureTarget, texture0, scissorTestEnum, stencilTestEnum, depthTestEnum, blendEnum, triStripEnum, key, dstW, dstH, srcTex, uvRect, uvClamp, texelSize, offset, weights, radius, step) {
+  const dst = acquireTracked(dstW, dstH);
+  const program = programs[key];
+  callIf(gl, 'bindFramebuffer', drawTarget, dst.framebuffer);
+  callIf(gl, 'viewport', 0, 0, dstW, dstH);
+  callIf(gl, 'disable', scissorTestEnum);
+  callIf(gl, 'disable', stencilTestEnum);
+  callIf(gl, 'disable', depthTestEnum);
+  callIf(gl, 'disable', blendEnum);
+  callIf(gl, 'useProgram', program);
+  callIf(gl, 'activeTexture', texture0);
+  callIf(gl, 'bindTexture', textureTarget, srcTex);
+  setU.i1(program, 'u_texture', 0);
+  setU.f4(program, 'u_uvRect', uvRect);
+  if (uvClamp) setU.f4(program, 'u_uvClamp', uvClamp);
+  if (texelSize) setU.f2(program, 'u_texelSize', texelSize[0], texelSize[1]);
+  if (offset !== undefined) setU.f1(program, 'u_offset', offset);
+  if (weights) {
+    setU.fv1(program, 'u_weights', weights);
+    setU.i1(program, 'u_radius', radius);
+    setU.f2(program, 'u_step', step[0], step[1]);
+  }
+  callIf(gl, 'drawArrays', triStripEnum, 0, 4);
+  state.drawCalls += 1;
+  return dst;
+}
+
+function advanceBlurWorking(working, dst, dstW, dstH, earlyRelease, releaseTracked) {
+  const consumed = working.handle || null;
+  working.handle = dst;
+  working.texture = dst.texture;
+  const uv = working.uvRect;
+  uv[0] = 0;
+  uv[1] = 0;
+  uv[2] = dstW / dst.width;
+  uv[3] = dstH / dst.height;
+  working.logicalW = dstW;
+  working.logicalH = dstH;
+  if (earlyRelease && consumed) releaseTracked(consumed);
+}
+
 function runBlurChain(gl, programs, setU, acquireTracked, releaseTracked, state, startWorking, blurPx, algorithm, levels, windowUvClamp, earlyRelease, customBlur, baseOpts, allowEquivalentSigma = false) {
   let working = startWorking;
   let passCount = 0;
   let draws = 0;
-  if (!(blurPx > 0)) return { working, passCount, draws };
+  BLUR_CHAIN_OUT.working = working;
+  BLUR_CHAIN_OUT.passCount = 0;
+  BLUR_CHAIN_OUT.draws = 0;
+  if (!(blurPx > 0)) return;
   if (customBlur) {
     const res = customBlur({
       ...baseOpts,
@@ -2324,15 +2595,21 @@ function runBlurChain(gl, programs, setU, acquireTracked, releaseTracked, state,
     draws += res && Number.isFinite(res.drawCalls) ? res.drawCalls : passCount;
     state.drawCalls += draws;
     if (res && res.texture) {
-      working = {
-        handle: res.handle || null,
-        texture: res.texture,
-        uvRect: res.uvRect ? Array.from(res.uvRect) : working.uvRect.slice(),
-        logicalW: res.logicalWidth || working.logicalW,
-        logicalH: res.logicalHeight || working.logicalH,
-      };
+      const nextHandle = res.handle || null;
+      const nextTexture = res.texture;
+      const nextUv = res.uvRect ? Array.from(res.uvRect) : working.uvRect.slice();
+      const nextLogicalW = res.logicalWidth || working.logicalW;
+      const nextLogicalH = res.logicalHeight || working.logicalH;
+      working.handle = nextHandle;
+      working.texture = nextTexture;
+      working.uvRect = nextUv;
+      working.logicalW = nextLogicalW;
+      working.logicalH = nextLogicalH;
     }
-    return { working, passCount, draws };
+    BLUR_CHAIN_OUT.working = working;
+    BLUR_CHAIN_OUT.passCount = passCount;
+    BLUR_CHAIN_OUT.draws = draws;
+    return;
   }
   const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
   const textureTarget = enumOf(gl, 'TEXTURE_2D');
@@ -2342,47 +2619,6 @@ function runBlurChain(gl, programs, setU, acquireTracked, releaseTracked, state,
   const depthTestEnum = enumOf(gl, 'DEPTH_TEST');
   const blendEnum = enumOf(gl, 'BLEND');
   const triStripEnum = enumOf(gl, 'TRIANGLE_STRIP');
-  const drawTo = (key, dstW, dstH, srcTex, uvRect, uvClamp, texelSize, offset, weights, radius, step) => {
-    const dst = acquireTracked(dstW, dstH);
-    const program = programs[key];
-    callIf(gl, 'bindFramebuffer', drawTarget, dst.framebuffer);
-    callIf(gl, 'viewport', 0, 0, dstW, dstH);
-    callIf(gl, 'disable', scissorTestEnum);
-    callIf(gl, 'disable', stencilTestEnum);
-    callIf(gl, 'disable', depthTestEnum);
-    callIf(gl, 'disable', blendEnum);
-    callIf(gl, 'useProgram', program);
-    callIf(gl, 'activeTexture', texture0);
-    callIf(gl, 'bindTexture', textureTarget, srcTex);
-    setU.i1(program, 'u_texture', 0);
-    setU.f4(program, 'u_uvRect', uvRect);
-    if (uvClamp) setU.f4(program, 'u_uvClamp', uvClamp);
-    if (texelSize) setU.f2(program, 'u_texelSize', texelSize[0], texelSize[1]);
-    if (offset !== undefined) setU.f1(program, 'u_offset', offset);
-    if (weights) {
-      setU.fv1(program, 'u_weights', weights);
-      setU.i1(program, 'u_radius', radius);
-      setU.f2(program, 'u_step', step[0], step[1]);
-    }
-    callIf(gl, 'drawArrays', triStripEnum, 0, 4);
-    state.drawCalls += 1;
-    draws += 1;
-    passCount += 1;
-    return dst;
-  };
-  const advance = (dst, dstW, dstH) => {
-    const consumed = working.handle || null;
-    working.handle = dst;
-    working.texture = dst.texture;
-    const uv = working.uvRect;
-    uv[0] = 0;
-    uv[1] = 0;
-    uv[2] = dstW / dst.width;
-    uv[3] = dstH / dst.height;
-    working.logicalW = dstW;
-    working.logicalH = dstH;
-    if (earlyRelease && consumed) releaseTracked(consumed);
-  };
   const texelScratch = BLUR_TEXEL_SCRATCH;
   if (algorithm === 'gaussian') {
     const sigma = blurPx / 2;
@@ -2395,17 +2631,27 @@ function runBlurChain(gl, programs, setU, acquireTracked, releaseTracked, state,
       const dstH = working.logicalH;
       texelScratch[0] = 1 / Math.max(1, dstW);
       texelScratch[1] = 1 / Math.max(1, dstH);
-      const dst = drawTo(
+      const dst = drawBlurPass(
+        gl, programs, setU, acquireTracked, state,
+        drawTarget, textureTarget, texture0, scissorTestEnum, stencilTestEnum, depthTestEnum, blendEnum, triStripEnum,
         key, dstW, dstH, working.texture, working.uvRect, windowUvClamp, texelScratch, undefined,
         weightsUpload, kernelRadius, gi === 0 ? GAUSSIAN_STEP_H : GAUSSIAN_STEP_V,
       );
-      advance(dst, dstW, dstH);
+      advanceBlurWorking(working, dst, dstW, dstH, earlyRelease, releaseTracked);
+      passCount += 1;
+      draws += 1;
     }
   } else {
     const halfW = Math.max(1, Math.ceil(working.logicalW / 2));
     const halfH = Math.max(1, Math.ceil(working.logicalH / 2));
-    const halfDst = drawTo('copy', halfW, halfH, working.texture, working.uvRect, null, null, undefined, null, 0, null);
-    advance(halfDst, halfW, halfH);
+    const halfDst = drawBlurPass(
+      gl, programs, setU, acquireTracked, state,
+      drawTarget, textureTarget, texture0, scissorTestEnum, stencilTestEnum, depthTestEnum, blendEnum, triStripEnum,
+      'copy', halfW, halfH, working.texture, working.uvRect, null, null, undefined, null, 0, null,
+    );
+    advanceBlurWorking(working, halfDst, halfW, halfH, earlyRelease, releaseTracked);
+    passCount += 1;
+    draws += 1;
     const eq = allowEquivalentSigma === true && levels === 2 && blurPx >= 1.5 && blurPx <= 4;
     const chain = cachedDualKawasePasses(blurPx, eq ? 1 : levels, halfW, halfH, eq);
     for (let ci = 0; ci < chain.length; ci += 1) {
@@ -2415,13 +2661,19 @@ function runBlurChain(gl, programs, setU, acquireTracked, releaseTracked, state,
       const key = step.kind === 'down' ? 'down' : 'up';
       texelScratch[0] = 1 / Math.max(1, working.logicalW);
       texelScratch[1] = 1 / Math.max(1, working.logicalH);
-      const dst = drawTo(
+      const dst = drawBlurPass(
+        gl, programs, setU, acquireTracked, state,
+        drawTarget, textureTarget, texture0, scissorTestEnum, stencilTestEnum, depthTestEnum, blendEnum, triStripEnum,
         key, dstW, dstH, working.texture, working.uvRect, windowUvClamp, texelScratch, step.offset, null, 0, null,
       );
-      advance(dst, dstW, dstH);
+      advanceBlurWorking(working, dst, dstW, dstH, earlyRelease, releaseTracked);
+      passCount += 1;
+      draws += 1;
     }
   }
-  return { working, passCount, draws };
+  BLUR_CHAIN_OUT.working = working;
+  BLUR_CHAIN_OUT.passCount = passCount;
+  BLUR_CHAIN_OUT.draws = draws;
 }
 
 function resolveBlurExecutor(value, label) {
@@ -2676,7 +2928,7 @@ export function createElementFilterPass(options = {}) {
           ? candidate.itemIndex
           : i;
         const bare = candidate && typeof candidate === 'object' && 'item' in candidate ? candidate.item : candidate;
-        if (bare && isElementFilterItem(bare)) matched.push({ item: bare, itemIndex: wrappedIndex });
+        if (bare && isElementFilterItem(bare)) matched.push({ item: bare, itemIndex: wrappedIndex, itemForRegion: bare });
       }
 
       result.itemCount = matched.length;
@@ -2717,23 +2969,14 @@ export function createElementFilterPass(options = {}) {
       );
 
       const prepared = matched;
-      for (let idx = 0; idx < prepared.length; idx += 1) {
-        const entry = prepared[idx];
-        const item = entry.item;
-        const itemIndex = entry.itemIndex;
-        entry.itemForRegion = globalClip
-          ? {
-            ...item,
-            clipRect: (() => {
-              const ownRes = safeGetValue(item, 'clipRect');
-              if (!ownRes.ok) throw invalidItemFromGet(`item[${itemIndex}]`, "item field 'clipRect'", ownRes, item);
-              const clipRaw = ownRes.value !== undefined ? ownRes.value : (() => { const r = safeGetValue(item, 'clip'); if (!r.ok) throw invalidItemFromGet(`item[${itemIndex}]`, "item field 'clip'", r, item); return r.value; })();
-              const own = parseClipRect(clipRaw, `item[${itemIndex}].clipRect`);
-              const mergedCss = own ? intersectRects(own, globalClip) : globalClip;
-              return mergedCss.slice();
-            })(),
-          }
-          : item;
+      if (globalClip) {
+        for (let idx = 0; idx < prepared.length; idx += 1) {
+          const entry = prepared[idx];
+          entry.itemForRegion = {
+            ...entry.item,
+            clipRect: mergedClipRectForItem(entry.item, globalClip, entry.itemIndex),
+          };
+        }
       }
 
       let hasNonSkippedCandidate = false;
@@ -2987,9 +3230,9 @@ export function createElementFilterPass(options = {}) {
               }
               callIf(gl, 'activeTexture', texture0);
               callIf(gl, 'bindTexture', textureTarget, null);
-              const colorRes = safeGetValue(item, 'color');
-              if (!colorRes.ok) throw invalidItemFromGet(`item[${itemIndex}]`, "item field 'color'", colorRes, item);
-              const colorRaw = colorRes.value && (Array.isArray(colorRes.value) || ArrayBuffer.isView(colorRes.value)) ? colorRes.value : null;
+              const colorVal = safeGet(item, 'color');
+              if (colorVal === READ_THREW_VALUE) throw invalidItemFromCaught(`item[${itemIndex}]`, "item field 'color'", lastSafeGetError, item);
+              const colorRaw = colorVal && (Array.isArray(colorVal) || ArrayBuffer.isView(colorVal)) ? colorVal : null;
               if (colorRaw && colorRaw.length >= 4) {
                 identityColorScratch[0] = Number(colorRaw[0]);
                 identityColorScratch[1] = Number(colorRaw[1]);
@@ -3161,7 +3404,7 @@ export function createElementFilterPass(options = {}) {
               bX1 = Number.isFinite(sw) ? sw : savedVp[2];
               bY1 = Number.isFinite(sh) ? sh : savedVp[3];
             }
-            if (![boundsX0, bX0, bY0, bX1, bY1].every(Number.isFinite)) {
+            if (!Number.isFinite(boundsX0) || !Number.isFinite(bX0) || !Number.isFinite(bY0) || !Number.isFinite(bX1) || !Number.isFinite(bY1)) {
               throw new RangeError('createElementFilterPass: sourceBounds/sourceWidth/sourceHeight must be finite numbers');
             }
             const srcX0 = savedVp[0] + region[0];
@@ -3287,7 +3530,7 @@ export function createElementFilterPass(options = {}) {
             shadowWorking.logicalW = working.logicalW;
             shadowWorking.logicalH = working.logicalH;
             if (blurPxShadow > 0) {
-              const chained = runBlurChain(
+              runBlurChain(
                 gl, programs, setU, acquireTracked, releaseTracked, state, shadowWorking,
                 blurPxShadow, geo.algorithm, geo.levels, windowUvClamp,
                 // Shadow blur must never early-release the snapshot handle:
@@ -3295,7 +3538,7 @@ export function createElementFilterPass(options = {}) {
                 false, null, null,
                 !geo.levelsExplicit,
               );
-              itemPassCount += chained.passCount;
+              itemPassCount += BLUR_CHAIN_OUT.passCount;
             }
             const dxPx = Math.round(shadow.dx * scales.scale);
             const dyPx = Math.round(shadow.dy * scales.scale);
@@ -3361,13 +3604,12 @@ export function createElementFilterPass(options = {}) {
               blurBaseOpts.earlyRelease = earlyRelease;
               blurBaseOpts.targetFramebuffer = blurTargetFb;
             }
-            const chained = runBlurChain(
+            runBlurChain(
               gl, programs, setU, acquireTracked, releaseTracked, state, working,
               geo.blurPx, geo.algorithm, geo.levels, windowUvClamp,
               earlyRelease, customBlur, blurBaseOpts,
             );
-            working = chained.working;
-            itemPassCount += chained.passCount;
+            itemPassCount += BLUR_CHAIN_OUT.passCount;
           }
 
           const ellipticalMask = Array.isArray(geo.verticalRadii)
