@@ -1863,7 +1863,11 @@ function writeStyleRowsInto(rows, out) {
       );
     }
     const base = i * stride;
-    for (let w = 0; w < stride; w += 1) out[base + w] = row[w] >>> 0;
+    if (row instanceof Uint32Array && base + stride <= out.length) {
+      out.set(row, base);
+    } else {
+      for (let w = 0; w < stride; w += 1) out[base + w] = row[w] >>> 0;
+    }
   }
   return rows.length * stride;
 }
@@ -3215,8 +3219,12 @@ function createSessionObject(binding, animV2Supported = false) {
         if (count > 0) {
           checkRange(buffer, stylesPtrOut, rowWordCount * 4, 'air_anim_styles_ptr');
           const rowStride = STYLE_RECORD_V2_STRIDE_WORDS;
+          const outputWords = new Uint32Array(buffer, stylesPtrOut, rowWordCount);
           for (let i = 0; i < count; i += 1) {
-            rows[i] = new Uint32Array(buffer, stylesPtrOut + i * rowStride * 4, rowStride).slice();
+            const row = new Uint32Array(rowStride);
+            const srcBase = i * rowStride;
+            for (let w = 0; w < rowStride; w += 1) row[w] = outputWords[srcBase + w];
+            rows[i] = row;
           }
         }
         if (wantsMetadata) {
