@@ -78,6 +78,7 @@ test('sampling nearest hints resolve through the hoisted predicate', async () =>
 
 test('upload GL state restore replays unpack pairs in order from the flat pair list', async () => {
   const gl = createMockGL();
+  gl.isEnabled = () => false;
   const TEXTURE_BINDING_2D = 0x8069;
   gl.TEXTURE_BINDING_2D = TEXTURE_BINDING_2D;
   gl.getParameter = function getParameter(pname) {
