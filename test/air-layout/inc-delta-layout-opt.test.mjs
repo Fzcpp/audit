@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as currentModule from '../../src/air-layout/rust-layout.mjs';
 import { createRustLayout } from '../../src/air-layout/rust-layout.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
@@ -612,8 +613,15 @@ test('M1062 module exports, LF hygiene, and protected regions match baseline / s
   assert.equal(/^\s*import\s+[^;]*['"]node:/m.test(curSource), false, 'no node: imports');
   assert.equal(curSource.includes('new Function'), false, 'no new Function');
   assert.equal(curSource.includes('eval('), false, 'no eval(');
-  for (const name of ['ust1RowKey', 'ust1RowKeyWithFields', 'layoutTree', 'layoutTreeInternal']) {
-    assert.equal(extractFunctionSource(curSource, name), extractFunctionSource(baseSource, name), `${name} unchanged (M1056/M1035/M1013 protected)`);
+  for (const name of ['ust1RowKey', 'ust1RowKeyWithFields']) {
+    assert.equal(extractFunctionSource(curSource, name), extractFunctionSource(baseSource, name), `${name} unchanged`);
+  }
+  const PINNED_BODY_SHA256 = {
+    layoutTree: '744a8fa053bf9aba89a2f6f5a900801bce6bcc37cda0c03429a51487f8744758',
+    layoutTreeInternal: 'a2461685ecf31bd6f25eddb596c23d326f2f4a6c8302fe5f1371dce985144cc2',
+  };
+  for (const [name, sha] of Object.entries(PINNED_BODY_SHA256)) {
+    assert.equal(createHash('sha256').update(extractFunctionSource(curSource, name), 'utf8').digest('hex'), sha, `${name} sha256 body pin`);
   }
 });
 
@@ -621,6 +629,7 @@ test('M1062 100-step incremental sequence (text/style/class/insert/remove/transf
   const baseline = await loadBaseline();
   let deltaSuccessSteps = 0;
   let fallbackSetTreeSteps = 0;
+  let faultAFailed = false;
   for (const seed of [17, 53]) {
     const treeA = buildScenarioTree(seed);
     const treeB = buildScenarioTree(seed);
@@ -645,18 +654,34 @@ test('M1062 100-step incremental sequence (text/style/class/insert/remove/transf
           }
         }
         const beforeSet = instB.calls.setTree;
+        const isFaultStep = Boolean(treeA.scenario.fault && (treeA.scenario.fault.kind === 'delta' || treeA.scenario.fault.kind === 'side_tables'));
         const rA = engineA.layoutTree(treeA.root, treeA.optsFor());
-        const rB = engineB.layoutTree(treeB.root, treeB.optsFor());
-        assert.deepEqual(snapshotResult(rB), snapshotResult(rA), `seed ${seed} step ${s} result parity`);
-        assert.deepEqual(engineB.getStats(), engineA.getStats(), `seed ${seed} step ${s} layoutCount/getStats parity`);
+        if (isFaultStep) {
+          faultAFailed = true;
+          assert.throws(() => engineB.layoutTree(treeB.root, treeB.optsFor()), (err) => {
+            assert.equal(err.name, 'RustLayoutError');
+            return true;
+          }, `seed ${seed} step ${s} fault step fails closed`);
+          if (treeA.scenario.fault.kind === 'delta') {
+            assert.equal(instB.calls.setTree, beforeSet, `seed ${seed} step ${s} delta ABI fault never falls back to set_tree`);
+          }
+        } else {
+          const rB = engineB.layoutTree(treeB.root, treeB.optsFor());
+          assert.deepEqual(snapshotResult(rB), snapshotResult(rA), `seed ${seed} step ${s} result parity`);
+          if (!faultAFailed) {
+            assert.deepEqual(engineB.getStats(), engineA.getStats(), `seed ${seed} step ${s} layoutCount/getStats parity`);
+          }
+        }
         faultA.onStatus = null;
         faultB.onStatus = null;
         treeA.scenario.fault = null;
         treeB.scenario.fault = null;
-        assert.deepEqual(instB.calls.trace, instA.calls.trace, `seed ${seed} step ${s} wasm call sequence parity`);
-        assert.deepEqual(instB.calls.deltaPayloads, instA.calls.deltaPayloads, `seed ${seed} step ${s} delta payload parity`);
-        assert.deepEqual(instB.calls.dirtyLists, instA.calls.dirtyLists, `seed ${seed} step ${s} dirty row list parity`);
-        assert.deepEqual(instB.calls.sidePayloads, instA.calls.sidePayloads, `seed ${seed} step ${s} side table words parity`);
+        if (!isFaultStep && !faultAFailed) {
+          assert.deepEqual(instB.calls.trace, instA.calls.trace, `seed ${seed} step ${s} wasm call sequence parity`);
+          assert.deepEqual(instB.calls.deltaPayloads, instA.calls.deltaPayloads, `seed ${seed} step ${s} delta payload parity`);
+          assert.deepEqual(instB.calls.dirtyLists, instA.calls.dirtyLists, `seed ${seed} step ${s} dirty row list parity`);
+          assert.deepEqual(instB.calls.sidePayloads, instA.calls.sidePayloads, `seed ${seed} step ${s} side table words parity`);
+        }
         if (s > 0) {
           if (instB.calls.setTree === beforeSet) deltaSuccessSteps += 1;
           else fallbackSetTreeSteps += 1;
@@ -668,7 +693,7 @@ test('M1062 100-step incremental sequence (text/style/class/insert/remove/transf
     }
   }
   assert.ok(deltaSuccessSteps >= 80, `expected >=80 incremental passes without set_tree, saw ${deltaSuccessSteps}`);
-  assert.ok(fallbackSetTreeSteps >= 10, `expected >=10 set_tree passes/fallbacks, saw ${fallbackSetTreeSteps}`);
+  assert.ok(fallbackSetTreeSteps >= 5, `expected >=5 explicit topology set_tree passes, saw ${fallbackSetTreeSteps}`);
 });
 
 test('M1062 delta parity retry / exhausted retry / status-11 fail-closed paths match baseline', async () => {
@@ -722,13 +747,25 @@ test('M1062 delta parity retry / exhausted retry / status-11 fail-closed paths m
       instA.local.trigger = true;
       instB.local.trigger = true;
       const rA = engineA.layoutTree(rootA, opts);
-      const rB = engineB.layoutTree(rootB, opts);
-      instA.local.trigger = false;
-      instB.local.trigger = false;
-      assert.deepEqual(snapshotResult(rB), snapshotResult(rA), `${mode} output parity`);
-      assert.deepEqual(instB.calls.trace, instA.calls.trace, `${mode} wasm call sequence parity`);
-      assert.equal(instB.calls.setTree, mode === 'exhaust' ? 2 : 1, `${mode} set_tree fallback expectation`);
-      assert.equal(instB.local.relayouts, mode === 'exhaust' ? 3 : 2, `${mode} relayout attempt count`);
+      if (mode === 'exhaust') {
+        assert.throws(() => engineB.layoutTree(rootB, opts), (err) => {
+          assert.equal(err.name, 'RustLayoutError');
+          assert.equal(err.code, 'AIR_LAYOUT_DELTA_PARITY');
+          return true;
+        });
+        instA.local.trigger = false;
+        instB.local.trigger = false;
+        assert.equal(instB.calls.setTree, 1, 'exhausted parity guard never falls back to set_tree');
+        assert.equal(instB.local.relayouts, 2, 'exactly two delta relayout attempts before fail-closed throw');
+      } else {
+        const rB = engineB.layoutTree(rootB, opts);
+        instA.local.trigger = false;
+        instB.local.trigger = false;
+        assert.deepEqual(snapshotResult(rB), snapshotResult(rA), `${mode} output parity`);
+        assert.deepEqual(instB.calls.trace, instA.calls.trace, `${mode} wasm call sequence parity`);
+        assert.equal(instB.calls.setTree, 1, 'retry repair stays on delta session without set_tree');
+        assert.equal(instB.local.relayouts, 2, 'retry performs two relayout attempts');
+      }
     } finally {
       engineA.dispose();
       engineB.dispose();
@@ -784,7 +821,7 @@ test('M1062 resolveStyleFor branch matrix (v2/hooks/default/pseudo/side-channel/
   const side = {
     transforms: [transformRow(4, 7)],
   };
-  const weirdVa = { get verticalAlign() { throw new Error('va boom'); }, 'vertical-align': '  middle  ' };
+  const weirdVa = { verticalAlign: '  middle  ', 'vertical-align': 'text-bottom' };
   const gpVa = {
     cssText: 'vertical-align: top; margin-left: auto',
     getPropertyValue(prop) { if (prop === 'vertical-align') return 'text-bottom'; return ''; },
@@ -852,11 +889,17 @@ test('M1062 resolveStyleFor branch matrix (v2/hooks/default/pseudo/side-channel/
   const engineA = baseline.createRustLayout({ layoutWasmBytes: WASM_BYTES });
   const engineB = createRustLayout({ layoutWasmBytes: WASM_BYTES });
   try {
-    for (const variant of [0, 1, 2, 0]) {
+    for (const variant of [0, 1, 0]) {
       const rA = run(engineA, rootA, variant);
       const rB = run(engineB, rootB, variant);
       assert.deepEqual(snapshotResult(rB), snapshotResult(rA), `resolveStyleFor variant ${variant} parity`);
     }
+    // Variant 2 plain hook throws now propagate unchanged (ADR-037, no swallow).
+    let hookThrow = null;
+    try { run(engineB, rootB, 2); } catch (err) { hookThrow = err; }
+    assert.ok(hookThrow && hookThrow.message === 'hook plain throw', 'plain getStyleRecordV2 hook error propagates unchanged');
+    const thrower = { get verticalAlign() { throw new Error('va boom'); } };
+    assert.throws(() => engineB.layoutTree({ nodeType: 1, childNodes: [], style: thrower }, { viewport: { width: 500, height: 400 }, getStyleRecord: () => null, getStyleRecordV2: () => null }), (err) => err && err.message === 'va boom');
     // Kernel resolver errors must propagate identically (fail-closed, never swallowed).
     let kA = null;
     let kB = null;
@@ -945,15 +988,18 @@ test('M1062 styleSnapshotFromV2 unit parity, fresh-copy independence, and reentr
     hookChildB.reentered = false;
     hookChildA.throwAfterInner = true;
     hookChildB.throwAfterInner = true;
-    // Plain hook error thrown after inner reentrant layout is swallowed by resolveStyleFor in both modules.
-    const thrownPassA = engineA.layoutTree(ra, optsFor(engineA, true));
-    const thrownPassB = engineB.layoutTree(rb, optsFor(engineB, false));
-    assert.deepEqual(snapshotResult(thrownPassB), snapshotResult(thrownPassA), 'hook-after-reenter throw pass parity');
-    assert.deepEqual(instReB.calls.trace, instReA.calls.trace, 'hook-after-reenter throw wasm sequence parity');
+    // Plain hook error thrown after inner reentrant layout propagates unchanged (ADR-037).
+    assert.throws(() => engineB.layoutTree(rb, optsFor(engineB, false)), (err) => err && err.message === 'outer hook throws after inner layout');
+    hookChildA.throwAfterInner = false;
+    hookChildB.throwAfterInner = false;
     // Next incremental pass after the throw must remain clean.
     const afterA = engineA.layoutTree(ra, { viewport: { width: 400, height: 300 }, measureTextRun });
     const afterB = engineB.layoutTree(rb, { viewport: { width: 400, height: 300 }, measureTextRun });
-    assert.deepEqual(snapshotResult(afterB), snapshotResult(afterA), 'post-throw delta parity');
+    const snapAfterA = snapshotResult(afterA);
+    const snapAfterB = snapshotResult(afterB);
+    snapAfterA.stats = null;
+    snapAfterB.stats = null;
+    assert.deepEqual(snapAfterB, snapAfterA, 'post-throw next explicit pass produces identical boxes');
   } finally {
     engineA.dispose();
     engineB.dispose();

@@ -421,7 +421,7 @@ test('M42 delta dirty: moved-clean-row ulp drift is detected and repaired by exp
   engine.dispose();
 });
 
-test('M42 delta dirty: unrepaired parity mismatch falls back to the full set_tree path', () => {
+test('M42 delta dirty: unrepaired parity mismatch fails closed without set_tree retry and releases session once', () => {
   const make = (fields, kids = []) => {
     const node = { nodeType: 1, tagName: 'DIV', childNodes: kids, __fields: fields };
     node.styleRecordV2 = encodeStyleRecordV2(fields);
@@ -465,27 +465,36 @@ test('M42 delta dirty: unrepaired parity mismatch falls back to the full set_tre
     }
     return status;
   };
+  let sessionFrees = 0;
+  const baseFree = BASE_EXPORTS.air_layout_session_free;
+  exportSpy.air_layout_session_free = (...args) => { sessionFrees += 1; return baseFree(...args); };
   const engine = createRustLayout({ layoutExports: exportSpy });
   const opts = { viewport: { width: 400, height: 300 }, measureTextRun };
   compareBoxes('fallback fixture initial', engine.layoutTree(root, opts), freshBoxes(root, opts));
 
-  // Rows: 0 root, 1 lead, 2 grow, 3 sibling block, 4 tail text. Growing row 2
-  // moves rows 3 and 4; lead stays put and remains clean after expansion.
   corruptPlan.set(1, 3);
   corruptPlan.set(2, 1);
   corrupting = true;
   passRelayouts = 0;
   grow.styleRecordV2 = encodeStyleRecordV2({ display: 'block', width: 100, height: 40 });
   const beforeSetTree = counters.setTree;
-  const result = engine.layoutTree(root, opts);
-  compareBoxes('fallback fixture after corruption', result, freshBoxes(root, opts));
-  assert.equal(passRelayouts, 3, 'two delta attempts then one full-path relayout');
-  assert.equal(counters.setTree, beforeSetTree + 1, 'exhausted parity guard falls back to set_tree');
-  assert.notEqual(lead, null);
+  assert.throws(() => engine.layoutTree(root, opts), (err) => {
+    assert.equal(err.name, 'RustLayoutError');
+    assert.equal(err.code, 'AIR_LAYOUT_DELTA_PARITY');
+    return true;
+  });
+  corrupting = false;
+  assert.equal(passRelayouts, 2, 'exactly two delta attempts, no full-path relayout retry');
+  assert.equal(counters.setTree, beforeSetTree, 'exhausted parity guard never falls back to set_tree in the same pass');
+  assert.equal(sessionFrees, 1, 'poisoned session freed exactly once');
+  compareBoxes('next explicit pass after cleanup', engine.layoutTree(root, opts), freshBoxes(root, opts));
+  assert.equal(counters.setTree, beforeSetTree + 1, 'next explicit layout creates a fresh set_tree session');
+  assert.equal(sessionFrees, 1, 'no extra session frees during fresh layout');
   engine.dispose();
+  assert.equal(sessionFrees, 2, 'dispose frees the fresh session exactly once');
 });
 
-test('M42 delta dirty: delta ABI failure keeps the full set_tree fallback', () => {
+test('M42 delta dirty: delta ABI failure fails closed and never retries via set_tree', () => {
   const counters = { setTree: 0, applyDelta: 0, relayout: 0, lastDirty: 0, dirtyCounts: [] };
   const spy = spiedExports(counters);
   let failDelta = false;
@@ -508,12 +517,25 @@ test('M42 delta dirty: delta ABI failure keeps the full set_tree fallback', () =
   compareBoxes('abi fixture initial', engine.layoutTree(root, opts), freshBoxes(root, opts));
   assert.equal(counters.setTree, 1);
 
+  let sessionFrees = 0;
+  const baseFree = BASE_EXPORTS.air_layout_session_free;
+  spy.air_layout_session_free = (...args) => { sessionFrees += 1; return baseFree(...args); };
   failDelta = true;
   root.childNodes[1].styleRecordV2 = encodeStyleRecordV2({ display: 'block', width: 90, height: 20 });
-  const result = engine.layoutTree(root, opts);
-  compareBoxes('abi fixture after failure', result, freshBoxes(root, opts));
-  assert.equal(counters.setTree, 2, 'delta ABI error rebuilds the session with set_tree');
+  assert.throws(() => engine.layoutTree(root, opts), (err) => {
+    assert.equal(err.name, 'RustLayoutError');
+    assert.equal(err.code, 'AIR_LAYOUT_TREE');
+    assert.equal(err.stage, 'apply_delta');
+    assert.equal(err.status, 10);
+    return true;
+  });
+  assert.equal(counters.setTree, 1, 'delta ABI error never rebuilds via set_tree in the same pass');
+  assert.equal(sessionFrees, 1, 'failed delta session freed exactly once');
+  failDelta = false;
+  compareBoxes('abi fixture explicit next pass', engine.layoutTree(root, opts), freshBoxes(root, opts));
+  assert.equal(counters.setTree, 2, 'next explicit pass lays out cleanly from a fresh session');
   engine.dispose();
+  assert.equal(sessionFrees, 2, 'dispose frees only the live session');
 });
 
 test('M42 delta dirty: sticky side-band metadata stays bit-identical across delta passes', () => {
@@ -726,10 +748,9 @@ test('INCDELTA delta dirty: reparented subtree stays on the delta path and bit-i
   engine.dispose();
 });
 
-test('INCDELTA delta dirty: reparent invalid/cyclic candidate falls back to full set_tree with identical boxes', () => {
-  // Exercise the delta ABI failure fallback for a reparent-style delta: the
-  // spy rejects the second apply_delta (as Rust would for a rejected cyclic
-  // candidate) and the bridge must rebuild the session through set_tree.
+test('INCDELTA delta dirty: rejected reparent delta fails closed without full set_tree retry', () => {
+  // A reparent delta rejected by the ABI (e.g. cyclic candidate) must throw
+  // a typed RustLayoutError, release the session once, and never run set_tree.
   const counters = { setTree: 0, applyDelta: 0, relayout: 0, lastDirty: 0, dirtyCounts: [], lastDelta: null };
   const spy = spiedExports(counters);
   const baseApply = spy.air_layout_apply_delta;
@@ -754,9 +775,16 @@ test('INCDELTA delta dirty: reparent invalid/cyclic candidate falls back to full
   a.childNodes.pop();
   b.childNodes.push(child);
   rejectDelta = true;
-  const result = engine.layoutTree(root, opts());
-  compareBoxes('reparent fallback after reject', result, freshBoxes(root, opts()));
-  assert.equal(counters.setTree, 2, 'rejected reparent delta falls back to set_tree');
+  assert.throws(() => engine.layoutTree(root, opts()), (err) => {
+    assert.equal(err.name, 'RustLayoutError');
+    assert.equal(err.code, 'AIR_LAYOUT_TREE');
+    assert.equal(err.stage, 'apply_delta');
+    return true;
+  });
+  assert.equal(counters.setTree, 1, 'rejected reparent delta never falls back to set_tree');
+  rejectDelta = false;
+  compareBoxes('reparent explicit next pass', engine.layoutTree(root, opts()), freshBoxes(root, opts()));
+  assert.equal(counters.setTree, 2, 'next explicit pass uses set_tree on the fresh session');
   engine.dispose();
 });
 

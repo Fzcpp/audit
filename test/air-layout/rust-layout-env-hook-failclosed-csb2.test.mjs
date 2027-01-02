@@ -248,8 +248,7 @@ test('CSB2: engine.getStyleRecordV2SideTables StyleKernelResolverError propagate
 });
 
 // ---------------------------------------------------------------------------
-// Normal path stays intact; plain (non-kernel) host errors keep the legacy
-// fail-soft fallback contract.
+// Normal path stays intact; plain (non-kernel) host errors also fail closed.
 // ---------------------------------------------------------------------------
 
 test('CSB2: normal env hook values still drive layout (margin auto centering)', () => {
@@ -261,13 +260,13 @@ test('CSB2: normal env hook values still drive layout (margin auto centering)', 
   assert.equal(res.nodes.get(box).x, 110, 'auto margins center the 80px child in a 300px container');
 });
 
-test('CSB2: plain non-kernel host Error keeps the documented fail-soft fallback', () => {
+test('CSB2: plain non-kernel host Error propagates unchanged without fallback', () => {
   const box = el({ width: 80, height: 20 });
   const root = el({ width: 300 }, [box]);
-  const res = layoutTree(root, opts({
-    getMarginAuto: () => { throw new Error('boom'); },
-  }));
-  assert.equal(res.nodes.get(box).x, 0, 'non-kernel host error falls back to no auto margin');
+  const boom = new Error('boom');
+  assert.throws(() => layoutTree(root, opts({
+    getMarginAuto: () => { throw boom; },
+  })), (err) => err === boom);
 });
 
 test('CSB2: error identified only by STYLE_KERNEL_ code prefix also rethrows', () => {

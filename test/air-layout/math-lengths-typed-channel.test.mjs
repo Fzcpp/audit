@@ -213,9 +213,10 @@ test('explicit math hooks win, malformed channels fail closed, legacy hidden key
   assert.equal(widthOf({ mathLengthDecomps: (node) => (node === child ? decomp : undefined) }), 360,
     'mathLengthDecomps function table wins over the typed record channel');
 
-  // Throwing or malformed hooks fall through to the typed channel.
-  assert.equal(widthOf({ getMathLengthDecomps: () => { throw new Error('boom'); } }), 390,
-    'throwing hook falls through to the typed record channel');
+  // Throwing hooks propagate unchanged (ADR-037); malformed values fall through.
+  const mathBoom = new Error('boom');
+  assert.throws(() => widthOf({ getMathLengthDecomps: () => { throw mathBoom; } }),
+    (err) => err === mathBoom, 'throwing getMathLengthDecomps propagates unchanged');
   assert.equal(widthOf({ getMathLengthDecomps: () => 'garbage' }), 390,
     'non-object hook result falls through to the typed record channel');
   assert.equal(widthOf({ getMathLengthDecomps: () => [decomp] }), 390,

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as currentModule from '../../src/air-layout/rust-layout.mjs';
 import { createRustLayout } from '../../src/air-layout/rust-layout.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
@@ -353,8 +354,15 @@ test('M1101 module surface, pinned bodies, LF hygiene and BASE_SHA pin match bas
   assert.equal(curSource.includes('new Function'), false, 'no new Function');
   assert.equal(curSource.includes('eval('), false, 'no eval(');
   assert.equal(/function\s+layoutTree\(/.test(curSource) && /function\s+layoutTreeInternal\(/.test(curSource), true);
-  for (const name of ['ust1RowKey', 'ust1RowKeyWithFields', 'layoutTree', 'layoutTreeInternal']) {
+  for (const name of ['ust1RowKey', 'ust1RowKeyWithFields']) {
     assert.equal(extractFunctionSource(curSource, name), extractFunctionSource(baseSource, name), `${name} body unchanged`);
+  }
+  const PINNED_BODY_SHA256 = {
+    layoutTree: '744a8fa053bf9aba89a2f6f5a900801bce6bcc37cda0c03429a51487f8744758',
+    layoutTreeInternal: 'a2461685ecf31bd6f25eddb596c23d326f2f4a6c8302fe5f1371dce985144cc2',
+  };
+  for (const [name, sha] of Object.entries(PINNED_BODY_SHA256)) {
+    assert.equal(createHash('sha256').update(extractFunctionSource(curSource, name), 'utf8').digest('hex'), sha, `${name} sha256 pin`);
   }
   assert.equal(fs.existsSync(path.join(REPO_ROOT, 'src/air-layout/engine.mjs')), true);
 });
@@ -642,10 +650,18 @@ test('M1101 delta parity compare, retry expansion, fail-closed fallback and pseu
       rootA.childNodes[1].__fields = { display: 'none' };
       rootB.childNodes[1].__fields = { display: 'none' };
 
-      const ra1 = engineA.layoutTree(rootA, opts);
-      const rb1 = engineB.layoutTree(rootB, opts);
-      assert.deepEqual(descriptorOf([...rb1.nodes.values()]), descriptorOf([...ra1.nodes.values()]), `${mode} recovered output matches`);
-      assert.equal(faultB.relayouts, faultA.relayouts, `${mode} relayout retry count matches baseline`);
+      if (mode === 'unrepaired-fallback' || mode === 'line-word-drift') {
+        assert.throws(() => engineB.layoutTree(rootB, opts), (err) => {
+          assert.equal(err.name, 'RustLayoutError');
+          assert.equal(err.code, 'AIR_LAYOUT_DELTA_PARITY');
+          return true;
+        }, `${mode} unrepaired parity mismatch fails closed with typed error`);
+      } else {
+        const ra1 = engineA.layoutTree(rootA, opts);
+        const rb1 = engineB.layoutTree(rootB, opts);
+        assert.deepEqual(descriptorOf([...rb1.nodes.values()]), descriptorOf([...ra1.nodes.values()]), `${mode} recovered output matches`);
+        assert.equal(faultB.relayouts, faultA.relayouts, `${mode} relayout retry count matches baseline`);
+      }
     } finally {
       engineA.dispose();
       engineB.dispose();

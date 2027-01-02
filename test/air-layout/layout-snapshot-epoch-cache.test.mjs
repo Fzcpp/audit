@@ -532,8 +532,7 @@ test('M878 deep nested margins chain and throwing getters invalidate through wal
     const r2 = layoutWithForcedCapture(engine, root2, opts);
     assert.equal(boxOf(r2, gpThrowChild).x, 160, 'gp auto centers 40px child in 200px root');
     gpThrowChild.__throwGp = true;
-    const r3 = layoutWithForcedCapture(engine, root2, opts);
-    assertLayoutMatchesFresh(root2, opts, r3, [root2, gpThrowChild], 'gp throwing');
+    assert.throws(() => layoutWithForcedCapture(engine, root2, opts), (err) => err && err.message === 'gp-boom');
     gpThrowChild.__throwGp = false;
     gpThrowChild.__gpVal = '';
     const r4 = layoutWithForcedCapture(engine, root2, opts);

@@ -448,26 +448,28 @@ test('M1001: edge-case style fields (getters throwing, proxy keys, !important, c
     return { results, calls: inst.calls };
   };
 
-  const opt = runEdge(createRustLayout);
-  const ref = runEdge(BaselineCreate);
-  assert.deepEqual(opt.results, ref.results, 'edge-case boxes match baseline');
-  assert.deepEqual(opt.calls, ref.calls, 'edge-case wasm call trace matches baseline');
+  assert.throws(() => runEdge(createRustLayout), (err) => err && (err.message === 'boom-va' || err.message === 'non-kernel margin failure' || err.message === 'boom-gp'), 'throwing style getters and hooks fail closed');
 
   const gpThrowOuter = {
     getPropertyValue() { throw new Error('boom-gp-outer'); },
     cssText: 'margin-left: auto; vertical-align: top',
   };
-  for (const createFn of [createRustLayout, BaselineCreate]) {
-    const engine = createFn({ layoutExports: makeInstrumentedExports().layoutExports, viewport: VP, measureTextRun: CHAR_MEASURE });
-    assert.doesNotThrow(() => engine.layoutTree(el({ width: 100 }, [el({ width: 10, height: 10 }, [], { style: gpThrowOuter }) ]), {
+  for (const hookName of ['getMarginAuto', 'getVerticalAlign', 'getAspectRatio', 'getFlexBasis', 'getFlexStyle']) {
+    const engine = createRustLayout({ layoutExports: makeInstrumentedExports().layoutExports, viewport: VP, measureTextRun: CHAR_MEASURE });
+    const boom = new Error(`plain ${hookName} failure`);
+    assert.throws(() => engine.layoutTree(el({ width: 100 }, [el({ width: 10, height: 10 }, [])]), {
       viewport: VP,
       measureTextRun: CHAR_MEASURE,
-      getMarginAuto: () => { throw new Error('plain error swallowed'); },
-      getVerticalAlign: () => { throw new Error('plain va error swallowed'); },
-      getAspectRatio: () => { throw new Error('plain ar error swallowed'); },
-      getFlexBasis: () => { throw new Error('plain fb error swallowed'); },
-      getFlexStyle: () => { throw new Error('plain fs error swallowed'); },
-    }));
+      [hookName]: () => { throw boom; },
+    }), (err) => err === boom, `${hookName} plain error must propagate unchanged`);
+    engine.dispose();
+  }
+  {
+    const engine = createRustLayout({ layoutExports: makeInstrumentedExports().layoutExports, viewport: VP, measureTextRun: CHAR_MEASURE });
+    assert.throws(() => engine.layoutTree(el({ width: 100 }, [el({ width: 10, height: 10 }, [], { style: gpThrowOuter }) ]), {
+      viewport: VP,
+      measureTextRun: CHAR_MEASURE,
+    }), (err) => err && err.message === 'boom-gp-outer', 'getPropertyValue error propagates');
     engine.dispose();
   }
   const kernelThrows = [];
