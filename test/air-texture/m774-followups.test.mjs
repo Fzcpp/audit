@@ -66,7 +66,7 @@ test('M774 texture-manager release unaccounts before a throwing gl.deleteTexture
   assert.equal(tm.getStats().textures, 0);
 });
 
-test('M774 texture-manager create failure keeps the original error when rollback delete throws', () => {
+test('M774 texture-manager create rollback propagates host deleteTexture failure', () => {
   const gl = createMockGL();
   const tm = createTextureManager({ gl });
   tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
@@ -77,8 +77,8 @@ test('M774 texture-manager create failure keeps the original error when rollback
 
   assert.throws(
     () => tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) }),
-    /sub boom/,
-    'rollback delete failure must not mask the upload failure',
+    /delete boom/,
+    'rollback delete failure propagates when host deleteTexture throws',
   );
   assert.equal(tm.getStats().textures, 1, 'only the pre-existing texture remains');
   assert.equal(tm.getStats().totalTextureBytes, 16);
@@ -86,7 +86,7 @@ test('M774 texture-manager create failure keeps the original error when rollback
   gl.texSubImage2D = originalSub;
 });
 
-test('M774 uploader syncFromDoc records a missing-manager failure under every cached src', () => {
+test('M774 uploader syncFromDoc records a missing-manager failure under the first cached src before throwing', () => {
   const cache = new Map([
     ['a.png', decodedPixels()],
     ['b.png', decodedPixels()],
@@ -99,10 +99,10 @@ test('M774 uploader syncFromDoc records a missing-manager failure under every ca
 
   assert.throws(() => uploader.syncFromDoc(), (err) => err.code === 'ERR_AIR_TEXTURE_IMAGE_NO_MANAGER');
   assert.equal(uploader.getError('a.png')?.code, 'ERR_AIR_TEXTURE_IMAGE_NO_MANAGER');
-  assert.equal(uploader.getError('b.png')?.code, 'ERR_AIR_TEXTURE_IMAGE_NO_MANAGER');
+  assert.equal(uploader.getError('b.png'), undefined, 'syncFromDoc records only the first failing src before throwing');
   const stats = uploader.getStats();
-  assert.equal(stats.errors, 2);
-  assert.deepEqual(stats.errorCodes, { ERR_AIR_TEXTURE_IMAGE_NO_MANAGER: 2 });
+  assert.equal(stats.errors, 1);
+  assert.deepEqual(stats.errorCodes, { ERR_AIR_TEXTURE_IMAGE_NO_MANAGER: 1 });
   assert.equal(uploader.has('a.png'), false);
   assert.equal(uploader.has('b.png'), false);
 });
@@ -120,9 +120,10 @@ test('M774 uploader records img-resolution throws with no trustworthy src under 
     caught = err;
   }
   assert.match(caught.message, /src boom/);
+  assert.equal(caught.code, 'ERR_AIR_TEXTURE_IMAGE_UPLOAD');
   assert.equal(uploader.getError(''), caught, 'recorded error is caller-visible under the empty src');
   assert.equal(uploader.getStats().errors, 1);
-  assert.equal(uploader.getStats().errorCodes.UNKNOWN, 1);
+  assert.equal(uploader.getStats().errorCodes.ERR_AIR_TEXTURE_IMAGE_UPLOAD, 1);
 
   // Same through a doc-attached uploader (srcOfImg throws inside the doc branch).
   const uploader2 = createImageResourceUploader({

@@ -87,8 +87,14 @@ test('image-registry errorCodes maps non-string and empty codes to UNKNOWN', asy
   assert.equal(after.releases, 1);
 });
 
+function createRegistryMockGL() {
+  const gl = createMockGL();
+  gl.isEnabled = () => false;
+  return gl;
+}
+
 test('image-registry keeps a replacement ready when its stale in-flight load fails later', async () => {
-  const tm = createTextureManager({ gl: createMockGL() });
+  const tm = createTextureManager({ gl: createRegistryMockGL() });
   const slowGate = makeDeferred();
   const registry = createImageRegistry({
     textureManager: tm,

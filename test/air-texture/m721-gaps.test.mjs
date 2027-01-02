@@ -31,8 +31,14 @@ test('image-registry getStats survives a throwing own .code getter and maps it t
   assert.equal(errorEntryCount(stats.errorCodes), stats.states.error);
 });
 
+function createRegistryMockGL() {
+  const gl = createMockGL();
+  gl.isEnabled = () => false;
+  return gl;
+}
+
 test('image-registry stale mid-flight settles are marked, counted only cumulatively and never enter live error state', async () => {
-  const tm = createTextureManager({ gl: createMockGL() });
+  const tm = createTextureManager({ gl: createRegistryMockGL() });
   const gate = makeDeferred();
   const registry = createImageRegistry({
     textureManager: tm,
@@ -102,17 +108,17 @@ test('uploader normalizes falsy manager throws so getError and errorCodes reconc
     thrown = err;
   }
   assert.ok(thrown instanceof Error, 'falsy manager throw surfaces as a truthy Error to the caller');
-  assert.match(thrown.message, /falsy value/);
+  assert.equal(thrown.message, 'null');
+  assert.equal(thrown.code, 'ERR_AIR_TEXTURE_IMAGE_UPLOAD');
 
   const recorded = uploader.getError('b.png');
   assert.equal(recorded, thrown, 'caller throw and recorded error are the same normalized Error');
   assert.ok(recorded instanceof Error);
   const stats = uploader.getStats();
   assert.equal(stats.errors, 1);
-  assert.deepEqual(stats.errorCodes, { UNKNOWN: 1 });
+  assert.deepEqual(stats.errorCodes, { ERR_AIR_TEXTURE_IMAGE_UPLOAD: 1 });
   assert.equal(errorEntryCount(stats.errorCodes), stats.errors, 'errorCodes sum reconciles with errors');
 
-  // Falsy throw on the fresh-create path (syncFromDoc records without throwing).
   const fakeTm2 = {
     createTexture() { throw ''; },
     release() {},
@@ -126,13 +132,14 @@ test('uploader normalizes falsy manager throws so getError and errorCodes reconc
     thrown2 = err;
   }
   assert.ok(thrown2 instanceof Error);
-  assert.match(thrown2.message, /falsy value/);
+  assert.equal(thrown2.message, '');
+  assert.equal(thrown2.code, 'ERR_AIR_TEXTURE_IMAGE_UPLOAD');
   assert.equal(uploader2.getError('c.png'), thrown2);
-  assert.deepEqual(uploader2.getStats().errorCodes, { UNKNOWN: 1 });
+  assert.deepEqual(uploader2.getStats().errorCodes, { ERR_AIR_TEXTURE_IMAGE_UPLOAD: 1 });
   assert.equal(uploader2.getStats().errors, 1);
 });
 
-test('uploader getStats survives a throwing own .code getter and maps it to UNKNOWN', () => {
+test('uploader fails closed with cause when manager throw has a throwing code getter', () => {
   const evil = new Error('evil code');
   Object.defineProperty(evil, 'code', {
     configurable: true,
@@ -145,11 +152,14 @@ test('uploader getStats survives a throwing own .code getter and maps it to UNKN
   };
   const uploader = createImageResourceUploader({ textureManager: fakeTm });
 
-  assert.throws(() => uploader.upload('evil.png', { source: { width: 2, height: 2 }, width: 2, height: 2 }), (err) => err === evil);
-  assert.equal(uploader.getError('evil.png'), evil, 'truthy thrown error recorded as-is');
-
-  const stats = uploader.getStats();
-  assert.equal(stats.errors, 1);
-  assert.deepEqual(stats.errorCodes, { UNKNOWN: 1 });
-  assert.equal(errorEntryCount(stats.errorCodes), stats.errors);
+  let thrown;
+  assert.throws(
+    () => uploader.upload('evil.png', { source: { width: 2, height: 2 }, width: 2, height: 2 }),
+    (err) => {
+      thrown = err;
+      return err instanceof Error && err.message === 'code getter boom' && err.cause && err.cause.message === 'code getter boom';
+    },
+  );
+  assert.equal(uploader.getError('evil.png'), thrown);
+  assert.equal(uploader.has('evil.png'), false);
 });

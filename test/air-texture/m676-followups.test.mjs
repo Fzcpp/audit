@@ -197,7 +197,7 @@ test('uploader forwards maxTextureBytes to internally built manager and reports 
   assert.equal(stats.uploadBytes, 2 * 3 * 4, 'rejected budget upload adds no upload bytes');
   assert.equal(stats.uploads, 1);
   assert.equal(stats.errors, 1);
-  assert.deepEqual(stats.errorCodes, { UNKNOWN: 1 }, 'uncoded budget RangeError grouped under UNKNOWN');
+  assert.deepEqual(stats.errorCodes, { ERR_AIR_TEXTURE_IMAGE_UPLOAD: 1 }, 'budget RangeError normalized under ERR_AIR_TEXTURE_IMAGE_UPLOAD');
 });
 
 test('uploader byte/error metrics track updates, in-place pixel updates, releases, and error kinds', () => {
