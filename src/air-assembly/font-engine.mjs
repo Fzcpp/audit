@@ -1464,6 +1464,7 @@ function tryPromoteSlotToFrozen(style, slot) {
   for (let i = 0; i < DESCRIPTOR_KEY_COUNT; i += 1) {
     if (arrayCopies[i] !== undefined && !builtinIsFrozen(vals[i])) return false;
   }
+  if (ownDataPropertyMask(style) !== slot.ownMask) return false;
   slot.frozenVerified = true;
   return true;
 }

@@ -468,3 +468,51 @@ test('M903 parseFamilyListInput LRU memo stays value-exact across string and arr
   assert.ok(stats.hits > 0, 'memo hits recorded');
   assert.ok(stats.size > 0 && stats.size <= 1024, `familyList memo bounded, got ${stats.size}`);
 });
+
+test('M903 r1 P1-1: accessor converted after live snapshot then frozen must not promote to frozenVerified (no stale getter closure value)', () => {
+  const engine = createEngine();
+  const oracle = createEngine();
+  try {
+    const fast = engine.metricsProvider;
+    const reference = oracle.metricsProvider;
+    let liveSize = 20;
+    const style = { family: 'TestSans', weight: 400, style: 'normal', fontSize: 20 };
+    // Warm a live (unfrozen) identity-cache slot: fontSize is recorded as an own data slot.
+    assert.equal(fast.getAdvanceForCodePoint(style, 0x41).advance, 20 * (620 / 1000));
+    // Turn fontSize into an accessor backed by a mutable closure variable, then freeze `style`.
+    Object.defineProperty(style, 'fontSize', {
+      enumerable: true,
+      configurable: true,
+      get() { return liveSize; },
+    });
+    Object.freeze(style);
+    // First frozen read: getter returns 20 (matches old snapshot) — must NOT promote frozenVerified.
+    assert.equal(fontDescriptorFromStyle(style, 'TestSans', 20).sizePx, 20);
+    assert.equal(fast.getAdvanceForCodePoint(style, 0x41).advance, reference.getAdvanceForCodePoint({ family: 'TestSans', weight: 400, style: 'normal', fontSize: 20 }, 0x41).advance);
+
+    liveSize = 24;
+    const expectedDesc = fontDescriptorFromStyle({ family: 'TestSans', weight: 400, style: 'normal', fontSize: 24 }, 'TestSans', 20);
+    const gotDesc = fontDescriptorFromStyle(style, 'TestSans', 20);
+    assert.equal(gotDesc.sizePx, 24, `frozen accessor slot must re-read getter: got sizePx ${gotDesc.sizePx}, want 24`);
+    assert.deepEqual(gotDesc, expectedDesc);
+    assert.deepEqual(
+      { ...fast.getAdvanceForCodePoint(style, 0x41) },
+      { ...reference.getAdvanceForCodePoint({ family: 'TestSans', weight: 400, style: 'normal', fontSize: 24 }, 0x41) },
+      'advance after getter closure mutation must match uncached oracle (14.88 not 12.4)',
+    );
+    assert.equal(
+      fast.getAdvanceForCodePoint(style, 0x41).advance,
+      reference.getAdvanceForCodePoint({ family: 'TestSans', weight: 400, style: 'normal', fontSize: 24 }, 0x41).advance,
+    );
+
+    liveSize = 16;
+    assert.equal(fontDescriptorFromStyle(style, 'TestSans', 20).sizePx, 16);
+    assert.equal(
+      fast.getAdvanceForCodePoint(style, 0x41).advance,
+      reference.getAdvanceForCodePoint({ family: 'TestSans', weight: 400, style: 'normal', fontSize: 16 }, 0x41).advance,
+    );
+  } finally {
+    engine.dispose();
+    oracle.dispose();
+  }
+});
