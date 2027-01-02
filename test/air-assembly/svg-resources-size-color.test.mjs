@@ -5,9 +5,9 @@
 // width/height, viewBox fallback, single-axis rescale, CSS-width
 // upscale), fill/stroke/viewBox preservation in the shipped markup,
 // per-node/per-color key separation (no color collision), degenerate
-// decode reports failing closed, and texture-upload failures failing
-// closed (never merging a pageless resource for the plan to draw at
-// page 0).
+// decode reports failing closed, and texture-upload failures throwing
+// AirAssemblyError(SVG_DECODE_FAILED) with cause (never merging a pageless
+// resource for the plan to draw at page 0).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -357,13 +357,14 @@ test('M1374 decode: a 0x0 bitmap report fails closed instead of uploading a blan
   }
 });
 
-test('M1374 upload: pipeline throw fails closed — pageless resource never merges', async () => {
+test('M1374 upload: pipeline throw fails closed with typed cause — pageless resource never merges', async () => {
+  const boom = new Error('gl upload boom');
   const pipeline = {
     created: [],
     fail: true,
     createImageTexture(spec) {
       this.created.push(spec);
-      if (this.fail) throw new Error('gl upload boom');
+      if (this.fail) throw boom;
       return spec;
     },
   };
@@ -372,22 +373,24 @@ test('M1374 upload: pipeline throw fails closed — pageless resource never merg
     { pipeline },
   );
   try {
-    const summary = await loader.load();
-    assert.equal(summary.ok, false, 'load reports the upload failure');
-    assert.equal(summary.uploadFailed, 1);
+    await assert.rejects(
+      loader.load(),
+      (err) => {
+        assert.equal(err.code, AIR_ASSEMBLY_ERROR.SVG_DECODE_FAILED);
+        assert.equal(err.cause, boom);
+        assert.match(err.message, /gl upload boom/);
+        return true;
+      },
+    );
     const stats = loader.getStats();
     assert.equal(stats.uploadFailed, 1);
     assert.equal(stats.pages.length, 0);
-    const failure = loader.failure();
-    assert.ok(failure, 'failure() fails frames closed');
-    assert.equal(failure.code, AIR_ASSEMBLY_ERROR.SVG_DECODE_FAILED);
-    assert.match(failure.message, /gl upload boom/);
     const [entry] = entriesOf(loader);
     assert.equal(entry.status, 'ready', 'decode itself succeeded');
     assert.equal(loader.resourceMap[entry.key], undefined,
       'pageless resource stays out of the render-plan map (no page-0 quad)');
     // The failed page id was not burned: once the pipeline recovers,
-    // the next sync uploads at the same first page and the failure clears.
+    // the next sync uploads at the same first page.
     pipeline.fail = false;
     const synced = loader.sync();
     assert.equal(synced.ok, true);
