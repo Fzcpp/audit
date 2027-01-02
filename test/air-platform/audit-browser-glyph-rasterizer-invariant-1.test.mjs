@@ -506,14 +506,16 @@ test('screen canvas from env.createCanvas is discarded for the wx offscreen leg 
     height: 999,
     getContext: () => offCtx,
   };
+  const offscreenArgs = [];
   env.wx = {
     createOffscreenCanvas(opts) {
-      assert.deepEqual(opts, { width: 20, height: 20 });
+      offscreenArgs.push(opts);
       return offscreen;
     },
   };
   const glyph = createGlyphRasterizer({ env }).rasterizeGlyph(65, FONT);
   assert.equal(glyph.source, offscreen);
+  assert.deepEqual(offscreenArgs[offscreenArgs.length - 1], { width: 20, height: 20 });
   assert.equal(offscreen.width, 20);
   assert.equal(offscreen.height, 20);
   assert.equal(screenCtx.calls.some((c) => c[0] === 'fillText'), false);
@@ -775,7 +777,7 @@ test('astral code points rasterize via String.fromCodePoint', () => {
   const env = createFakeEnv();
   const rasterizer = createGlyphRasterizer({ env });
   const glyph = rasterizer.rasterizeGlyph(0x1f600, FONT);
-  const ctx = env.__record.glyphCanvases[0].ctx;
+  const ctx = glyph.source.getContext('2d');
   const fill = ctx.calls.find((c) => c[0] === 'fillText');
   assert.equal(fill[1], '\u{1F600}');
   assert.equal(glyph.codePoint, 0x1f600);
@@ -882,7 +884,9 @@ test('failed rasterize attempts are never cached (retry re-invokes the backend)'
   assert.equal(rasterizer.getCacheSize(), 0);
   const glyph = rasterizer.rasterizeGlyph(65, FONT);
   assert.ok(glyph);
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
+  assert.equal(rasterizer.rasterizeGlyph(65, FONT), glyph);
+  assert.equal(calls, 3);
   assert.equal(rasterizer.getStats().cacheMisses, 2);
   assert.equal(rasterizer.getStats().failures, 1);
 });

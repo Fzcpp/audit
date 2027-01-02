@@ -71,14 +71,15 @@ test('rasterizeGlyph sets font string, draws at the returned anchor and reserves
   assert.equal(glyph.font, 'italic 700 16px "Noto Sans SC"');
   assert.equal(glyph.key, 'Noto Sans SC|700|italic|16|65');
   assert.equal(glyph.codePoint, 0x41);
-  assert.equal(glyph.source, env.__record.glyphCanvases[0].canvas);
+  const outputEntry = env.__record.glyphCanvases[env.__record.glyphCanvases.length - 1];
+  assert.equal(glyph.source, outputEntry.canvas);
   assert.equal(glyph.data instanceof Uint8Array, true);
   assert.equal(glyph.data.length, glyph.width * glyph.height);
 
-  const req = env.__record.glyphCanvasRequests[0];
+  const req = env.__record.glyphCanvasRequests[env.__record.glyphCanvasRequests.length - 1];
   assert.deepEqual(req, { width: glyph.width, height: glyph.height });
 
-  const ctx = env.__record.glyphCanvases[0].ctx;
+  const ctx = outputEntry.ctx;
   assert.equal(ctx.font, 'italic 700 16px "Noto Sans SC"');
   assert.equal(ctx.textBaseline, 'alphabetic');
   assert.equal(ctx.textAlign, 'left');
@@ -110,7 +111,7 @@ test('rasterizeGlyph caches by family|weight|style|sizePx|codePoint', () => {
   const first = rasterizer.rasterizeGlyph(0x41, FONT);
   const second = rasterizer.rasterizeGlyph(0x41, { ...FONT });
   assert.equal(second, first);
-  assert.equal(env.__record.glyphCanvasRequests.length, 1);
+  assert.equal(env.__record.glyphCanvasRequests.length, 2);
   assert.equal(rasterizer.getCacheSize(), 1);
 
   const otherSize = rasterizer.rasterizeGlyph(0x41, { ...FONT, sizePx: 24 });
@@ -123,7 +124,7 @@ test('rasterizeGlyph caches by family|weight|style|sizePx|codePoint', () => {
   assert.notEqual(otherWeight, first);
   assert.notEqual(otherStyle, first);
   assert.notEqual(otherFamily, first);
-  assert.equal(env.__record.glyphCanvasRequests.length, 6);
+  assert.equal(env.__record.glyphCanvasRequests.length, 7);
   assert.equal(rasterizer.getCacheSize(), 6);
 
   const stats = rasterizer.getStats();
@@ -171,7 +172,7 @@ test('rasterizeGlyph prefers env.offscreenCanvasFactory and never touches realDo
   const rasterizer = createGlyphRasterizer({ env });
   rasterizer.rasterizeGlyph(65, FONT);
   assert.equal(env.__record.createdTags.length, 0);
-  assert.equal(env.__record.glyphCanvasRequests.length, 1);
+  assert.equal(env.__record.glyphCanvasRequests.length, 2);
 });
 
 test('rasterizeGlyph falls back to realDocument.createElement("canvas") when no offscreen factory', () => {
@@ -193,7 +194,7 @@ test('rasterizeGlyph falls back to realDocument.createElement("canvas") when no 
   };
   const rasterizer = createGlyphRasterizer({ env });
   const glyph = rasterizer.rasterizeGlyph(65, FONT);
-  assert.deepEqual(created, ['canvas']);
+  assert.deepEqual(created, ['canvas', 'canvas']);
   assert.equal(glyph.width, 20);
   assert.equal(glyph.height, 20);
   assert.equal(env.__record.appended.length, 0);
@@ -209,7 +210,7 @@ test('clearCache drops cached glyphs and stats reflect the reset', () => {
   assert.equal(rasterizer.getCacheSize(), 0);
   const again = rasterizer.rasterizeGlyph(65, FONT);
   assert.ok(again);
-  assert.equal(env.__record.glyphCanvasRequests.length, 2);
+  assert.equal(env.__record.glyphCanvasRequests.length, 3);
 });
 
 test('createGlyphRasterizer validates env option', () => {

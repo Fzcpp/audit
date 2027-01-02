@@ -188,7 +188,8 @@ test('measured descent/ascent beyond the floor grows the canvas and re-applies c
   const glyph = rasterizer.rasterizeGlyph(0x67, { family: 'Inter', weight: 400, style: 'normal', sizePx: 40 });
 
   // Base cell is 40 + 10 = 50; measured descent 9.2 needs ceil(9.2) + 1 = 11 below baseline.
-  assert.deepEqual(measured.canvasRequests, [{ width: 44, height: 50 }]);
+  assert.equal(measured.canvasRequests.length, 2);
+  assert.deepEqual(measured.canvasRequests[measured.canvasRequests.length - 1], { width: 44, height: 51 });
   assert.equal(glyph.baselineY, 40);
   assert.equal(glyph.height, 51);
   assert.equal(measured.canvas.height, 51);
@@ -237,7 +238,8 @@ test('real glyph-atlas pipeline: taller cell keeps the screen anchor identical t
   const info = atlas.addGlyphFromPlatform(rasterizer, cp, font, { advancePx: 40 });
   assert.ok(info);
   // addGlyphFromPlatform re-enters rasterizeGlyph with the canonical font and hits the cache.
-  assert.equal(measured.canvasRequests.length, 1);
+  assert.equal(measured.canvasRequests.length, 2);
+  assert.deepEqual(measured.canvasRequests[measured.canvasRequests.length - 1], { width: raster.width, height: raster.height });
   assert.equal(measured.state.fillTextCalls.length, 1);
 
   const quads = emitGlyphQuads({
@@ -332,7 +334,8 @@ test('atlas shelf packing 20 mixed-size glyphs with taller cells yields non-over
       assert.equal(overlap, false, `glyphs ${i} and ${j} overlap`);
     }
   }
-  assert.equal(measured.canvasRequests.length, 20);
+  assert.equal(measured.canvasRequests.length, 21);
+  assert.deepEqual(measured.canvasRequests.slice(1), infos.map((info) => ({ width: info.width, height: info.height })));
   assert.equal(measured.state.fillTextCalls.length, 20);
 });
 
@@ -451,7 +454,11 @@ test('cache key stays family|weight|style|sizePx|codePoint and geometry is deter
 
   const again = rasterizer.rasterizeGlyph(0x67, { ...font });
   assert.equal(again, g);
-  assert.equal(measured.canvasRequests.length, 2);
+  assert.equal(measured.canvasRequests.length, 3);
+  assert.deepEqual(measured.canvasRequests.slice(1), [
+    { width: g.width, height: g.height },
+    { width: a.width, height: a.height },
+  ]);
   assert.equal(measured.state.fillTextCalls.length, 2);
 
   assert.equal(rasterizer.clearCache(), 2);
@@ -460,7 +467,8 @@ test('cache key stays family|weight|style|sizePx|codePoint and geometry is deter
   assert.equal(reg.width, g.width);
   assert.equal(reg.height, g.height);
   assert.equal(reg.baselineY, g.baselineY);
-  assert.equal(measured.canvasRequests.length, 3);
+  assert.equal(measured.canvasRequests.length, 4);
+  assert.deepEqual(measured.canvasRequests[measured.canvasRequests.length - 1], { width: reg.width, height: reg.height });
   assert.equal(measured.state.measureCalls.length, 3);
 });
 

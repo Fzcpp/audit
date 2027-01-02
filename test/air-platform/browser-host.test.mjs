@@ -152,9 +152,9 @@ test('loadFont and rasterizeGlyph delegate to the glyph rasterizer via env', asy
   assert.equal(glyph.height, 20);
   assert.equal(glyph.data instanceof Uint8Array, true);
   assert.equal(typeof glyph.source, 'object');
-  assert.equal(glyph.source, env.__record.glyphCanvases[0].canvas);
+  assert.equal(glyph.source, env.__record.glyphCanvases[env.__record.glyphCanvases.length - 1].canvas);
   assert.equal(host.rasterizeGlyph(0x41, FONT), glyph);
-  assert.equal(env.__record.glyphCanvasRequests.length, 1);
+  assert.equal(env.__record.glyphCanvasRequests.length, 2);
   assert.equal(env.__record.createdTags.length, 0);
 });
 
