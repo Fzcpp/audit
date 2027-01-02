@@ -1773,20 +1773,37 @@ function ust1BytesEqualExact(a, b) {
 function ust1TreeEqual(a, b) {
   if (Object.is(a, b)) return true;
   if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
-  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
   if (Array.isArray(a)) {
+    if (!Array.isArray(b) || Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
     const length = a.length;
     if (length !== b.length) return false;
-    for (let i = 0; i < length; i += 1) if (!ust1TreeEqual(a[i], b[i])) return false;
+    for (let i = 0; i < length; i += 1) {
+      const va = a[i];
+      const vb = b[i];
+      if (Object.is(va, vb)) continue;
+      if (va === null || vb === null || typeof va !== 'object' || typeof vb !== 'object') return false;
+      if (!ust1TreeEqual(va, vb)) return false;
+    }
     return true;
   }
-  const keys = Object.keys(a);
-  if (keys.length !== Object.keys(b).length) return false;
-  for (let i = 0; i < keys.length; i += 1) {
-    const key = keys[i];
-    if (!OWN.call(b, key) || !ust1TreeEqual(a[key], b[key])) return false;
+  if (Array.isArray(b) || Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+  let countA = 0;
+  for (const key in a) {
+    if (!OWN.call(a, key)) continue;
+    countA += 1;
+    const va = a[key];
+    const vb = b[key];
+    if (Object.is(va, vb)) {
+      if (!OWN.call(b, key)) return false;
+    } else {
+      if (!OWN.call(b, key) || !ust1TreeEqual(a[key], b[key])) return false;
+    }
   }
-  return true;
+  let countB = 0;
+  for (const key in b) {
+    if (OWN.call(b, key)) countB += 1;
+  }
+  return countA === countB;
 }
 
 function freezeUnsharedUst1(root) {
@@ -1803,6 +1820,8 @@ function freezeUnsharedUst1(root) {
     }
   }
 }
+
+const OUTPUT_SIDE_TABLES_COMPARE_TEMPLATE_LIMIT = 2;
 
 function shareFrozenHeader(header, templates) {
   for (let t = 0; t < templates.length; t += 1) {
@@ -1843,9 +1862,12 @@ function shareFrozenDirectory(directory, templates) {
 }
 
 function shareFrozenTableRows(rows, kind, templates) {
+  const limit = templates.length < OUTPUT_SIDE_TABLES_COMPARE_TEMPLATE_LIMIT
+    ? templates.length
+    : OUTPUT_SIDE_TABLES_COMPARE_TEMPLATE_LIMIT;
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
-    for (let t = 0; t < templates.length; t += 1) {
+    for (let t = 0; t < limit; t += 1) {
       const tplRows = templates[t].tables[kind];
       const candidate = i < tplRows.length ? tplRows[i] : undefined;
       if (candidate !== undefined && candidate !== row && ust1TreeEqual(row, candidate)) {
@@ -1854,7 +1876,7 @@ function shareFrozenTableRows(rows, kind, templates) {
       }
     }
   }
-  if (templates.length > 0) {
+  if (limit > 0) {
     const primaryRows = templates[0].tables[kind];
     if (primaryRows.length === rows.length) {
       let allShared = true;
@@ -1864,7 +1886,9 @@ function shareFrozenTableRows(rows, kind, templates) {
       if (allShared) return primaryRows;
     }
   }
-  for (let i = 0; i < rows.length; i += 1) freezeUnsharedUst1(rows[i]);
+  for (let i = 0; i < rows.length; i += 1) {
+    if (!Object.isFrozen(rows[i])) freezeUnsharedUst1(rows[i]);
+  }
   Object.freeze(rows);
   return rows;
 }
