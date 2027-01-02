@@ -149,7 +149,8 @@ const IDENTITY_PROBE_KEYS = Object.freeze([
   'alpha', 'filterAlpha', 'blur', 'blurPx', 'extra', 'unsupported', 'supported',
   'truncated', 'shadow', 'shadows', 'backdropBlur', 'backdropFilter', 'backdrop',
   'needsBackdrop', 'needsOffscreenPass', 'textureRef', 'texture', 'uvRect', 'uv',
-  'matrix', 'clipRect', 'clip', 'radius',
+  'matrix', 'clipRect', 'clip', 'radius', 'unsupportedFilter', 'chainTooLong',
+  'skipped', 'blocked', 'identityFilter', 'reason',
 ]);
 const SHADOW_DX_KEYS = Object.freeze(['offsetX', 'dx', 'x']);
 const SHADOW_DY_KEYS = Object.freeze(['offsetY', 'dy', 'y']);
@@ -1339,8 +1340,24 @@ function hasDeclaredFilterSeats(item, label, seatCache = null) {
   return false;
 }
 
-function guardedIdentityFilterPlan(item) {
-  return isIdentityFilterPlan(item);
+function guardedIdentityFilterPlan(item, label) {
+  try {
+    for (let i = 0; i < IDENTITY_PROBE_KEYS.length; i += 1) {
+      const key = IDENTITY_PROBE_KEYS[i];
+      const value = item[key];
+      void value;
+    }
+    return isIdentityFilterPlan(item);
+  } catch (err) {
+    if (err instanceof ValueCoreAdapterError || isFilterPassError(err)) throw err;
+    throw fail(
+      ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+      `${label}: identity filter probe failed: ${err && err.message ? err.message : String(err)}`,
+      { item },
+      err,
+      RangeError,
+    );
+  }
 }
 
 function numericFieldOf(owner, key) {
@@ -1671,15 +1688,11 @@ function resolveItemFilter(item, label) {
     && Number.isFinite(effectiveBlurPx)
     && alpha === 1
     && colorStepsIdentity
-    // M958-r2: `isIdentityFilterPlan` is the pure helper gate (string
-    // parsing, vacuity, item-form). For a bare mirror (no declared filter
-    // seats — `source === null`) the helper's item-form guard must not veto
-    // the pass's own degraded mirror path: mirrors carry no
-    // texture/uv/matrix/colour by contract, and the conjunction above plus
-    // the seeded `blocked` classification gate them. Any declared seat
-    // (filterState / filter object / filter string / steps array) is always
-    // gated by the helper.
-    && (source === null ? (guardedIdentityFilterPlan(item, label), true) : guardedIdentityFilterPlan(item, label));
+    // ADR-037: `guardedIdentityFilterPlan` pre-reads every identity probe key
+    // directly (no swallow catch) so throwing getters fail closed before
+    // `isIdentityFilterPlan`'s internal catch can convert them into `false`,
+    // and its boolean result gates identity on every branch (never discarded).
+    && guardedIdentityFilterPlan(item, label);
   return {
     groupFilter,
     shadows,
@@ -3586,7 +3599,7 @@ export function createElementFilterPass(options = {}) {
     // never acquires an FBO or copies pixels.
     let needsSnapshot = false;
     for (let i = 0; i < segmentItems.length; i += 1) {
-      if (!isIdentityFilterPlan(segmentItems[i])) {
+      if (!guardedIdentityFilterPlan(segmentItems[i], `snapshot item[${i}]`)) {
         needsSnapshot = true;
         break;
       }

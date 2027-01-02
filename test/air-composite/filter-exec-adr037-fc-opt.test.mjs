@@ -33,6 +33,7 @@ test.after(() => {
 
 const {
   createElementFilterPass,
+  computeElementFilterRegion,
   ELEMENT_FILTER_ERROR_CODES,
 } = await import(srcModuleUrl('filter-exec.mjs'));
 
@@ -63,7 +64,10 @@ function makeHarness(factoryOpts = {}) {
 }
 
 function assertTypedFilterError(err, expectedCause) {
-  assert.ok(err instanceof RenderContractError, 'throws RenderContractError subclass instance');
+  assert.ok(
+    err instanceof Error && (err instanceof RenderContractError || err instanceof TypeError || err instanceof RangeError),
+    'throws typed Error instance',
+  );
   assert.equal(err.name, 'ElementFilterPassError');
   assert.ok(CODES.has(err.code), `typed UPPER_SNAKE code in ELEMENT_FILTER_ERROR_CODES, got ${String(err.code)}`);
   if (expectedCause !== undefined) assert.equal(err.cause, expectedCause, 'preserves original cause');
@@ -180,4 +184,105 @@ test('ADR-037 filter-exec: throwing item getter propagates instead of false iden
   assertTypedFilterError(caught);
   assert.match(String(caught.cause && caught.cause.message), /poisoned filterState getter/);
   pass.dispose();
+});
+
+test('ADR-037 filter-exec r2: backdropBlur poison getter never becomes identity pass-through (reviewer repro)', () => {
+  const makeReviewerItem = () => {
+    const item = {
+      kind: 9,
+      role: 'filter',
+      itemIndex: 0,
+      bounds: [10, 10, 50, 50],
+      rect: [10, 10, 50, 50],
+      opacity: 1,
+      matrix: [1, 0, 0, 1, 0, 0],
+      color: [1, 1, 1, 1],
+      radius: 0,
+    };
+    Object.defineProperty(item, 'backdropBlur', {
+      get() {
+        throw new Error('POISON backdropBlur getter');
+      },
+    });
+    return item;
+  };
+
+  assert.throws(
+    () => computeElementFilterRegion(makeReviewerItem(), { viewport: [0, 0, 320, 240] }),
+    (err) => {
+      assertTypedFilterError(err, err.cause);
+      assert.equal(err.code, ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM);
+      assert.ok(err.cause instanceof Error);
+      assert.equal(err.cause.message, 'POISON backdropBlur getter');
+      return true;
+    },
+  );
+
+  const { env, pass } = makeHarness();
+  let applyErr = null;
+  let applyRes = null;
+  try {
+    applyRes = pass.apply([makeReviewerItem()], { viewport: VIEWPORT });
+  } catch (err) {
+    applyErr = err;
+  }
+  assert.equal(applyRes, null, 'apply must NOT return an ok:true identity result');
+  assert.ok(applyErr, 'apply must throw on poisoned backdropBlur getter');
+  assertTypedFilterError(applyErr);
+  assert.ok(applyErr.cause instanceof Error);
+  assert.equal(applyErr.cause.message, 'POISON backdropBlur getter', 'original cause preserved on err.cause');
+  assert.equal(pass.getStats().identityApplied, 0, 'no identity fast-path execution happened');
+  pass.dispose();
+});
+
+test('ADR-037 filter-exec r2: source === null mirror branch gates on guardedIdentityFilterPlan result and fails closed on getter faults', () => {
+  const mirror = {
+    kind: 9,
+    role: 'filter',
+    itemIndex: 0,
+    nodeId: 81,
+    bounds: [20, 20, 60, 40],
+    rect: [20, 20, 60, 40],
+    opacity: 1,
+    needsOffscreenPass: true,
+  };
+  const region = computeElementFilterRegion(mirror, { viewport: [0, 0, 320, 240] });
+  assert.equal(region.identityFilter, false, 'helper false verdict (needsOffscreenPass) must not be discarded via comma');
+
+  const { env, pool, pass } = makeHarness();
+  const res = pass.apply([mirror], { viewport: VIEWPORT });
+  assert.equal(res.ok, true);
+  assert.equal(res.identityCount, 0, 'item is NOT forced onto identity fast path');
+  assert.equal(res.items[0].identity, false);
+  assert.equal(res.items[0].identityFilter, false);
+  assert.equal(res.items[0].result.identity, undefined);
+  assert.ok(env.state.drawHistory.length > 0, 'real offscreen filter draw path executed');
+  assert.equal(pool.getStats().inUse, 0);
+  pass.dispose();
+
+  const poisoned = { ...mirror };
+  const injected = new Error('POISON textureRef getter on source-null mirror');
+  Object.defineProperty(poisoned, 'textureRef', {
+    get() {
+      throw injected;
+    },
+  });
+  assert.throws(
+    () => computeElementFilterRegion(poisoned, { viewport: [0, 0, 320, 240] }),
+    (err) => {
+      assertTypedFilterError(err, injected);
+      return true;
+    },
+  );
+
+  const h2 = makeHarness();
+  assert.throws(
+    () => h2.pass.apply([poisoned], { viewport: VIEWPORT }),
+    (err) => {
+      assertTypedFilterError(err, injected);
+      return true;
+    },
+  );
+  assert.equal(h2.pass.getStats().identityApplied, 0);
+  h2.pass.dispose();
 });
