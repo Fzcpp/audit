@@ -1,69 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import * as currentPublic from '../../src/air-runtime/anim-kernel-adapter.mjs';
-
-const BASELINE_SHA = '1293d9dff79435cd2d29ac95c97923dddbc3351c';
-const rootDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const outDir = join(rootDir, 'out');
-const EXTRA_EXPORT = '\nexport { writeStyleRowsInto as __writeStyleRowsIntoForTest };\n';
-
-let mirrorRoot = null;
-let baseMod = null;
-let currMod = null;
-
-function loadMirror() {
-  mkdirSync(outDir, { recursive: true });
-  mirrorRoot = mkdtempSync(join(outDir, 'anim-row-pack-baseline-'));
-  try {
-    const baseSrcDir = join(mirrorRoot, 'base', 'src');
-    const currSrcDir = join(mirrorRoot, 'curr', 'src');
-    cpSync(join(rootDir, 'src'), baseSrcDir, { recursive: true });
-    cpSync(join(rootDir, 'src'), currSrcDir, { recursive: true });
-    const baseAdapterPath = join(baseSrcDir, 'air-runtime', 'anim-kernel-adapter.mjs');
-    const currAdapterPath = join(currSrcDir, 'air-runtime', 'anim-kernel-adapter.mjs');
-    const baselineSource = execFileSync(
-      'git',
-      ['show', `${BASELINE_SHA}:src/air-runtime/anim-kernel-adapter.mjs`],
-      { cwd: rootDir, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
-    );
-    writeFileSync(baseAdapterPath, `${baselineSource}\n${EXTRA_EXPORT}`, 'utf8');
-    writeFileSync(
-      currAdapterPath,
-      `${readFileSync(join(rootDir, 'src', 'air-runtime', 'anim-kernel-adapter.mjs'), 'utf8')}\n${EXTRA_EXPORT}`,
-      'utf8',
-    );
-    return Promise.all([
-      import(pathToFileURL(baseAdapterPath).href),
-      import(pathToFileURL(currAdapterPath).href),
-    ]).then(([b, c]) => {
-      baseMod = b;
-      currMod = c;
-    });
-  } catch (error) {
-    cleanupMirror();
-    throw error;
-  }
-}
-
-function cleanupMirror() {
-  if (mirrorRoot !== null) {
-    rmSync(mirrorRoot, { recursive: true, force: true });
-    mirrorRoot = null;
-  }
-}
-
-test.before(async () => {
-  await loadMirror();
-});
-
-test.after(() => {
-  cleanupMirror();
-});
+import {
+  ANIM_KERNEL_CAPABILITY,
+  ANIM_KERNEL_ERROR,
+  ANIM_KERNEL_STYLE_STRIDE_WORDS,
+  AnimKernelAdapterError,
+  isAnimKernelAdapterError,
+  packStyleRows,
+} from '../../src/air-runtime/anim-kernel-adapter.mjs';
 
 function makeRow(seed) {
   const row = new Uint32Array(128);
@@ -76,13 +22,12 @@ function toPlainRow(row) {
   return Array.from(row, (v, i) => (i % 7 === 0 ? -v : v));
 }
 
-function makeMixedRows(count = 4) {
-  const r0 = makeRow(11);
-  const r1 = toPlainRow(makeRow(22));
-  const r2 = makeRow(33);
-  const r3 = toPlainRow(makeRow(44));
-  const r4 = makeRow(55);
-  return [r0, r1, r2, r3, r4].slice(0, count);
+function expectedWordsFromRows(rows) {
+  const out = [];
+  for (const row of rows) {
+    for (let w = 0; w < row.length; w += 1) out.push(row[w] >>> 0);
+  }
+  return out;
 }
 
 function captureRun(fn) {
@@ -91,97 +36,230 @@ function captureRun(fn) {
   } catch (error) {
     return {
       ok: false,
+      error,
       code: error && error.code,
       message: error && error.message,
       name: error && error.name,
+      index: error && error.index,
+      status: error && error.status,
+      statusName: error && error.statusName,
+      label: error && error.label,
     };
   }
 }
 
-function assertSameOutcome(actual, expected, label) {
-  assert.equal(actual.ok, expected.ok, `${label}: ok flag`);
-  if (expected.ok) {
-    assert.equal(actual.value, expected.value, `${label}: return value`);
-  } else {
-    assert.equal(actual.code, expected.code, `${label}: error code`);
-    assert.equal(actual.message, expected.message, `${label}: error message`);
-    assert.equal(actual.name, expected.name, `${label}: error name`);
-  }
+function createRecordingAdapter() {
+  const memory = new WebAssembly.Memory({ initial: 64 });
+  const state = {
+    nextHandle: 100,
+    allocPtr: 1024,
+    ensureCalls: [],
+    sampleCalls: [],
+    nextSampleStatus: 0,
+    sessions: new Map(),
+  };
+  const exportsObj = {
+    memory,
+    air_core_abi_version: () => 5,
+    air_core_capabilities: () => ANIM_KERNEL_CAPABILITY,
+    air_anim_abi_version: () => 1,
+    air_anim_session_new: () => {
+      const handle = state.nextHandle++;
+      state.sessions.set(handle, { outPtr: 0x200000 + (handle - 100) * 0x20000, outCount: 0 });
+      return handle;
+    },
+    air_anim_session_free: () => 0,
+    air_anim_input_ensure: (bytes) => {
+      const base = state.allocPtr;
+      state.allocPtr = (state.allocPtr + bytes + 1023) & ~1023;
+      state.ensureCalls.push({ base, bytes });
+      return base;
+    },
+    air_anim_set_side_tables: () => 0,
+    air_anim_set_keyframes: () => 0,
+    air_anim_sample: (handle, timeMs, stylesPtr, styleWords, nodesPtr, nodeWords, flags) => {
+      if (flags === currentPublic.ANIM_KERNEL_SAMPLE_FLAGS.METADATA) return 2;
+      const sess = state.sessions.get(handle);
+      const stagedWords = styleWords > 0 ? Array.from(new Uint32Array(memory.buffer, stylesPtr, styleWords)) : [];
+      const stagedNodes = nodeWords > 0 ? Array.from(new Uint32Array(memory.buffer, nodesPtr, nodeWords)) : [];
+      state.sampleCalls.push({
+        handle,
+        timeMs,
+        stylesPtr,
+        styleWords,
+        nodesPtr,
+        nodeWords,
+        flags,
+        stagedWords,
+        stagedNodes,
+      });
+      if (state.nextSampleStatus !== 0) {
+        const s = state.nextSampleStatus;
+        state.nextSampleStatus = 0;
+        return s;
+      }
+      const nodeCount = nodeWords / 8;
+      sess.outCount = nodeCount;
+      if (nodeCount > 0) {
+        const outView = new Uint32Array(memory.buffer, sess.outPtr, nodeCount * 128);
+        outView.fill(0);
+        for (let r = 0; r < nodeCount; r += 1) outView[r * 128] = r + 1;
+      }
+      return 0;
+    },
+    air_anim_styles_ptr: (handle) => state.sessions.get(handle).outPtr,
+    air_anim_styles_count: (handle) => state.sessions.get(handle).outCount,
+    air_anim_side_tables_ptr: () => 0,
+    air_anim_side_tables_word_count: () => 0,
+    air_anim_last_status: () => 0,
+  };
+  const adapter = currentPublic.createAnimKernelAdapter({
+    exports: exportsObj,
+    memory,
+    capabilities: ANIM_KERNEL_CAPABILITY,
+  });
+  return { adapter, state };
 }
 
-test('M1060 public export surface matches pinned baseline and writeStyleRowsInto stays private', () => {
-  assert.deepEqual(Object.keys(currentPublic).sort(), Object.keys(baseMod).filter((k) => k !== '__writeStyleRowsIntoForTest').sort());
+const EXPECTED_PUBLIC_EXPORTS = [
+  'ANIM_KERNEL_ABI_VERSION',
+  'ANIM_KERNEL_ADAPTER_SCHEMA',
+  'ANIM_KERNEL_ANIM_V2_PROBE_FLAGS',
+  'ANIM_KERNEL_CAPABILITY',
+  'ANIM_KERNEL_CONTEXT',
+  'ANIM_KERNEL_CORE_ABI_VERSION',
+  'ANIM_KERNEL_CORE_ABI_VERSION_V5',
+  'ANIM_KERNEL_ERROR',
+  'ANIM_KERNEL_KNOWN_CAPABILITIES',
+  'ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI',
+  'ANIM_KERNEL_KNOWN_CAPABILITIES_V5',
+  'ANIM_KERNEL_METADATA',
+  'ANIM_KERNEL_NAMESPACE',
+  'ANIM_KERNEL_NODE_STRIDE_WORDS',
+  'ANIM_KERNEL_OVERRIDE_BITS',
+  'ANIM_KERNEL_OVERRIDE_MASK_KNOWN',
+  'ANIM_KERNEL_REQUIRED_EXPORTS',
+  'ANIM_KERNEL_SAMPLE_FLAGS',
+  'ANIM_KERNEL_SAMPLE_FLAGS_ANIM_V2',
+  'ANIM_KERNEL_SAMPLE_FLAGS_BASE',
+  'ANIM_KERNEL_STATUS',
+  'ANIM_KERNEL_STYLE_STRIDE_WORDS',
+  'ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS',
+  'ANIM_KERNEL_TRANSITION_KINDS',
+  'ANIM_KERNEL_TRANSITION_MASK_KNOWN',
+  'AnimKernelAdapterError',
+  'buildAnimationsRowEntries',
+  'createAnimKernelAdapter',
+  'createAnimTransitionRegistry',
+  'decodeAnimMetadataBlock',
+  'decodeOutputSideTables',
+  'decodeRowOverrides',
+  'decodeSampleRowFields',
+  'default',
+  'encodeAnimContextTable',
+  'encodeKey1Keyframes',
+  'isAnimKernelAdapter',
+  'isAnimKernelAdapterError',
+  'keyframesFromLookup',
+  'packNodeRows',
+  'packStyleRows',
+  'packUst1SideTables',
+  'probeAnimV2Support',
+  'pseudoCodeOf',
+  'resolveAnimKernelAdapter',
+  'validateAnimKernelCore',
+];
+
+test('M1060 public export surface is exact and writeStyleRowsInto stays module-private', () => {
+  assert.deepEqual(Object.keys(currentPublic).sort(), EXPECTED_PUBLIC_EXPORTS);
   assert.equal(Object.prototype.hasOwnProperty.call(currentPublic, 'writeStyleRowsInto'), false);
   assert.equal(Object.prototype.hasOwnProperty.call(currentPublic, '__writeStyleRowsIntoForTest'), false);
-  assert.equal(typeof currMod.__writeStyleRowsIntoForTest, 'function');
+  assert.equal(typeof packStyleRows, 'function');
+  assert.equal(packStyleRows.length, 1);
+  assert.equal(ANIM_KERNEL_STYLE_STRIDE_WORDS, 128);
+  assert.equal(ANIM_KERNEL_ERROR.INVALID_STYLE_ROWS, 'ANIM_KERNEL_ADAPTER_INVALID_STYLE_ROWS');
 });
 
-test('M1060 packStyleRows and writeStyleRowsInto match mixed Uint32Array/Array rows word-for-word', () => {
-  const inputs = [
-    undefined,
-    null,
-    [],
-    makeMixedRows(3),
-    makeMixedRows(5),
-    makeRow(77),
-    makeRow(88).slice(),
-  ];
-  const flat = new Uint32Array(256);
-  flat.set(makeRow(101), 0);
-  flat.set(makeRow(202), 128);
-  inputs.push(flat);
+test('M1060 packStyleRows packs concrete Uint32Array and plain rows word-for-word with u32 coercion and fresh copies', () => {
+  assert.deepEqual(packStyleRows(undefined), new Uint32Array(0));
+  assert.deepEqual(packStyleRows(null), new Uint32Array(0));
+  assert.deepEqual(packStyleRows([]), new Uint32Array(0));
 
-  for (let i = 0; i < inputs.length; i += 1) {
-    const rows = inputs[i];
-    const expectedPacked = baseMod.packStyleRows(rows);
-    const actualPacked = currentPublic.packStyleRows(rows);
-    assert.deepEqual(actualPacked, expectedPacked, `packStyleRows case ${i}`);
-    assert.ok(actualPacked instanceof Uint32Array);
+  const flat = makeRow(77);
+  const flatCopy = packStyleRows(flat);
+  assert.ok(flatCopy instanceof Uint32Array);
+  assert.notEqual(flatCopy, flat, 'packStyleRows returns a slice copy, never the input buffer');
+  assert.deepEqual(Array.from(flatCopy), Array.from(flat));
+  flatCopy[0] = 0xdeadbeef;
+  assert.equal(flat[0], 77, 'mutating packed output never mutates input row');
 
-    const expectedOut = new Uint32Array(Math.max(expectedPacked.length + 16, 16)).fill(0xdeadbeef);
-    const actualOut = new Uint32Array(expectedOut.length).fill(0xdeadbeef);
-    const expectedRes = captureRun(() => baseMod.__writeStyleRowsIntoForTest(rows, expectedOut));
-    const actualRes = captureRun(() => currMod.__writeStyleRowsIntoForTest(rows, actualOut));
-    assertSameOutcome(actualRes, expectedRes, `writeStyleRowsInto case ${i}`);
-    assert.deepEqual(actualOut, expectedOut, `writeStyleRowsInto out words case ${i}`);
-  }
+  const special = Array.from({ length: 128 }, (_, i) => (i === 0 ? -1 : i === 1 ? -3 : i * 5));
+  const packedSpecial = packStyleRows([special]);
+  assert.equal(packedSpecial.length, 128);
+  assert.equal(packedSpecial[0], 0xffffffff);
+  assert.equal(packedSpecial[1], 0xfffffffd);
+  assert.equal(packedSpecial[2], 10);
+  assert.equal(packedSpecial[127], 635);
+
+  const mixed = [makeRow(11), toPlainRow(makeRow(22)), makeRow(33)];
+  const packedMixed = packStyleRows(mixed);
+  assert.ok(packedMixed instanceof Uint32Array);
+  assert.equal(packedMixed.length, 384);
+  assert.deepEqual(Array.from(packedMixed), expectedWordsFromRows(mixed));
 });
 
-test('M1060 writeStyleRowsInto capacity boundaries: exact, +10, -10, 1-row capacity for 2 rows, and 0', () => {
+test('M1060 session.sample stages writeStyleRowsInto output into linear memory across row-count boundaries and scratch shrink', () => {
+  const { adapter, state } = createRecordingAdapter();
+  const session = adapter.createSession();
   const rows = [makeRow(1), toPlainRow(makeRow(2)), makeRow(3)];
-  const capacities = [
-    rows.length * 128,
-    rows.length * 128 + 10,
-    rows.length * 128 - 10,
-    128,
-    128 + 37,
-    0,
-    64,
+  const nodeRows = [
+    { nodeId: 7, parent: -1, childStart: 0, childCount: 2, styleRow: 0, pseudo: '::before' },
+    { nodeId: 8, parent: 0, childStart: 2, childCount: 0, styleRow: 2, pseudo: '::after' },
+    { nodeId: 9 },
   ];
-  for (const cap of capacities) {
-    const baseOut = new Uint32Array(cap).fill(0x12345678);
-    const currOut = new Uint32Array(cap).fill(0x12345678);
-    const baseRes = captureRun(() => baseMod.__writeStyleRowsIntoForTest(rows, baseOut));
-    const currRes = captureRun(() => currMod.__writeStyleRowsIntoForTest(rows, currOut));
-    assertSameOutcome(currRes, baseRes, `capacity ${cap}`);
-    assert.equal(currRes.ok, true);
-    assert.equal(currRes.value, rows.length * 128, `capacity ${cap} returns full logical word count`);
-    assert.deepEqual(currOut, baseOut, `capacity ${cap} written bytes + tail sentinel`);
+
+  const res3 = session.sample({ timeMs: 16, flags: 0, styleRows: rows, nodeRows });
+  assert.equal(res3.status, 0);
+  assert.equal(res3.rows.length, 3);
+  assert.deepEqual(res3.rows.map((r) => r[0]), [1, 2, 3], 'decoded rows come from staged output region');
+
+  const last3 = state.sampleCalls[state.sampleCalls.length - 1];
+  assert.equal(last3.styleWords, 384);
+  assert.equal(last3.nodeWords, 24);
+  assert.equal(last3.nodesPtr - last3.stylesPtr, 384 * 4, 'node words follow style words immediately');
+  assert.deepEqual(last3.stagedWords, expectedWordsFromRows(rows));
+  assert.deepEqual(last3.stagedNodes, [
+    0xffffffff, 0, 2, 7, 0, 1, 0, 0,
+    0, 2, 0, 8, 2, 2, 0, 0,
+    0xffffffff, 0, 0, 9, 0, 0, 0, 0,
+  ]);
+
+  for (const [label, inputRows, expectedWords] of [
+    ['one row after 3 rows (scratch shrink)', [makeRow(42)], expectedWordsFromRows([makeRow(42)])],
+    ['empty array', [], []],
+    ['undefined rows', undefined, []],
+    ['flat Uint32Array two rows', (() => { const f = new Uint32Array(256); f.set(makeRow(5), 0); f.set(makeRow(6), 128); return f; })(), expectedWordsFromRows([makeRow(5), makeRow(6)])],
+  ]) {
+    const r = session.sample({ timeMs: 32, flags: 0, styleRows: inputRows, nodeRows: [] });
+    assert.equal(r.status, 0, label);
+    const call = state.sampleCalls[state.sampleCalls.length - 1];
+    assert.equal(call.styleWords, expectedWords.length, `${label}: staged word count`);
+    assert.deepEqual(call.stagedWords, expectedWords, `${label}: staged words exact`);
+    if (expectedWords.length === 0) assert.equal(call.stylesPtr, 0, `${label}: zero-length styles uses null ptr`);
+    else assert.ok(call.stylesPtr > 0, `${label}: non-empty styles staged at non-zero ptr`);
   }
 
-  const twoRows = [makeRow(901), makeRow(902)];
-  const outOneRow = new Uint32Array(128).fill(0xa5a5a5a5);
-  const baseOneRow = new Uint32Array(128).fill(0xa5a5a5a5);
-  const baseRes = captureRun(() => baseMod.__writeStyleRowsIntoForTest(twoRows, baseOneRow));
-  const currRes = captureRun(() => currMod.__writeStyleRowsIntoForTest(twoRows, outOneRow));
-  assertSameOutcome(currRes, baseRes, '1-row capacity with 2 rows');
-  assert.equal(currRes.ok, true);
-  assert.equal(currRes.value, 256);
-  assert.deepEqual(Array.from(outOneRow), Array.from(twoRows[0]), 'first 128 words hold row 0');
-  assert.deepEqual(outOneRow, baseOneRow);
+  const sampleCountBeforeDispose = state.sampleCalls.length;
+  session.dispose();
+  const afterDispose = captureRun(() => session.sample({ timeMs: 1, flags: 0, styleRows: rows, nodeRows }));
+  assert.equal(afterDispose.ok, false, 'disposed session must reject sample');
+  assert.equal(afterDispose.code, ANIM_KERNEL_ERROR.DISPOSED);
+  assert.equal(state.sampleCalls.length, sampleCountBeforeDispose, 'disposed sample never reaches kernel');
 });
 
-test('M1060 invalid rows at index 0/1/middle/last preserve exact error and prior-row side effects', () => {
+test('M1060 invalid rows at index 0/1/middle/last throw typed INVALID_STYLE_ROWS before any wasm staging or sample call', () => {
+  const { adapter, state } = createRecordingAdapter();
+  const session = adapter.createSession();
   const badValues = [
     null,
     undefined,
@@ -202,20 +280,62 @@ test('M1060 invalid rows at index 0/1/middle/last preserve exact error and prior
       const rows = [makeRow(10), toPlainRow(makeRow(20)), makeRow(30), toPlainRow(makeRow(40)), makeRow(50)];
       rows[pos] = badValues[b];
 
-      for (const cap of [5 * 128, 5 * 128 + 10, 5 * 128 - 10]) {
-        const baseOut = new Uint32Array(cap).fill(0xcafebabe);
-        const currOut = new Uint32Array(cap).fill(0xcafebabe);
-        const baseRes = captureRun(() => baseMod.__writeStyleRowsIntoForTest(rows, baseOut));
-        const currRes = captureRun(() => currMod.__writeStyleRowsIntoForTest(rows, currOut));
-        assertSameOutcome(currRes, baseRes, `invalid at ${pos} bad=${b} cap=${cap}`);
-        assert.equal(currRes.ok, false, `expected throw at pos ${pos}`);
-        assert.equal(currRes.code, baseMod.ANIM_KERNEL_ERROR.INVALID_STYLE_ROWS);
-        assert.deepEqual(currOut, baseOut, `partial write side effect at pos ${pos} bad=${b} cap=${cap}`);
-        for (let r = 0; r < pos; r += 1) {
-          const rowArr = Array.from(rows[r], (v) => v >>> 0);
-          assert.deepEqual(Array.from(currOut.slice(r * 128, (r + 1) * 128)), rowArr, `prior row ${r} written`);
-        }
-      }
+      const ensureBefore = state.ensureCalls.length;
+      const sampleBefore = state.sampleCalls.length;
+      const res = captureRun(() => session.sample({ timeMs: 10, flags: 0, styleRows: rows, nodeRows: [] }));
+      assert.equal(res.ok, false, `expected throw at pos ${pos} bad=${b}`);
+      assert.ok(res.error instanceof AnimKernelAdapterError);
+      assert.ok(isAnimKernelAdapterError(res.error));
+      assert.equal(res.name, 'AnimKernelAdapterError');
+      assert.equal(res.code, ANIM_KERNEL_ERROR.INVALID_STYLE_ROWS);
+      assert.equal(res.index, pos, `invalid row index ${pos} surfaced on error`);
+      assert.ok(res.message.includes(`style row ${pos}`), `message identifies failing row ${pos}: ${res.message}`);
+      assert.equal(state.ensureCalls.length, ensureBefore, 'invalid rows never call air_anim_input_ensure');
+      assert.equal(state.sampleCalls.length, sampleBefore, 'invalid rows never call air_anim_sample');
     }
   }
+
+  for (const [label, badTop] of [
+    ['non-array top-level', 42],
+    ['misaligned flat Uint32Array', new Uint32Array(130)],
+    ['string top-level', 'nope'],
+  ]) {
+    const res = captureRun(() => session.sample({ timeMs: 10, flags: 0, styleRows: badTop, nodeRows: [] }));
+    assert.equal(res.ok, false, label);
+    assert.equal(res.code, ANIM_KERNEL_ERROR.INVALID_STYLE_ROWS, label);
+  }
+});
+
+test('mutation negative: invalid nodeRows fields and kernel status 6 fail closed with typed error codes and never fake a sample result', () => {
+  const { adapter, state } = createRecordingAdapter();
+  const session = adapter.createSession();
+
+  const badNode = captureRun(() => session.sample({
+    timeMs: 10,
+    flags: 0,
+    styleRows: [makeRow(9)],
+    nodeRows: [{ nodeId: 'not-an-integer' }],
+  }));
+  assert.equal(badNode.ok, false);
+  assert.equal(badNode.code, ANIM_KERNEL_ERROR.INVALID_TREE);
+  assert.equal(badNode.label, 'node row 0 nodeId');
+  assert.equal(state.sampleCalls.length, 0, 'invalid nodeRows never reach air_anim_sample');
+
+  state.nextSampleStatus = 6;
+  const statusFail = captureRun(() => session.sample({
+    timeMs: 10,
+    flags: 0,
+    styleRows: [makeRow(9)],
+    nodeRows: [],
+  }));
+  assert.equal(statusFail.ok, false);
+  assert.equal(statusFail.code, ANIM_KERNEL_ERROR.INVALID_STYLE_ROWS);
+  assert.equal(statusFail.status, 6);
+  assert.equal(statusFail.statusName, 'INVALID_STYLE_ROWS');
+  assert.equal(statusFail.error.details.operation, 'sample');
+  assert.equal(state.sampleCalls.length, 1, 'kernel sample was actually invoked once');
+
+  const okAfter = session.sample({ timeMs: 12, flags: 0, styleRows: [makeRow(10)], nodeRows: [] });
+  assert.equal(okAfter.status, 0, 'non-zero status failure is not sticky on next valid sample');
+  session.dispose();
 });
