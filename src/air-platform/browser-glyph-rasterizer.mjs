@@ -41,6 +41,7 @@ export const MAX_GLYPH_METRIC_RATIO = 1.4;
 // cell below). Real fonts never approach this; the bound only stops absurd
 // sizePx values from turning into multi-gigabyte allocations.
 const MAX_GLYPH_CELL = 4096;
+const VERTICAL_METRIC_CACHE_LIMIT = 128;
 
 function normalizeFontDescriptor(font) {
   if (!font || typeof font !== 'object') {
@@ -130,12 +131,60 @@ function readBoundedMetric(metrics, keys, limit) {
   return 0;
 }
 
+function hasUncacheableMetric(metrics) {
+  const keys = [
+    'actualBoundingBoxAscent',
+    'fontBoundingBoxAscent',
+    'actualBoundingBoxDescent',
+    'fontBoundingBoxDescent',
+  ];
+  for (const key of keys) {
+    let raw;
+    try {
+      raw = metrics[key];
+    } catch {
+      return true;
+    }
+    if (raw !== undefined && raw !== null
+      && (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Metrics-driven vertical cell: reserve at least sizePx above the baseline
 // (plus 1px safety beyond measured ink ascent) and at least
 // ceil(sizePx * MIN_GLYPH_DESCENT_RATIO) below it (plus 1px safety beyond
 // measured ink descent). Missing/throwing/hostile measureText degrades to the
 // deterministic floor instead of failing the rasterization.
-function measureVerticalCell(ctx, text, sizePx) {
+function measureVerticalCell(ctx, text, sizePx, verticalCache = null) {
+  let useCache = verticalCache !== null
+    && typeof verticalCache === 'object'
+    && typeof verticalCache.get === 'function'
+    && typeof verticalCache.has === 'function'
+    && typeof verticalCache.set === 'function'
+    && typeof verticalCache.keys === 'function'
+    && typeof verticalCache.delete === 'function'
+    && typeof sizePx === 'number'
+    && Number.isFinite(sizePx);
+  let cacheKey = '';
+  if (useCache) {
+    try {
+      const rawFont = ctx ? ctx.font : '';
+      const currentFont = typeof rawFont === 'string' ? rawFont : String(rawFont ?? '');
+      cacheKey = `${currentFont}\u0000${sizePx}\u0000${String(text)}`;
+    } catch {
+      useCache = false;
+      cacheKey = '';
+    }
+  }
+  if (useCache) {
+    const hit = verticalCache.get(cacheKey);
+    if (hit !== undefined) {
+      return { ascentRoom: hit.ascentRoom, descentRoom: hit.descentRoom };
+    }
+  }
   const limit = sizePx * MAX_GLYPH_METRIC_RATIO;
   let metrics = null;
   if (ctx && typeof ctx.measureText === 'function') {
@@ -157,11 +206,27 @@ function measureVerticalCell(ctx, text, sizePx) {
     Math.ceil(sizePx * MIN_GLYPH_DESCENT_RATIO),
     Math.ceil(measuredDescent) + 1,
   );
+  if (useCache && metrics !== null && !hasUncacheableMetric(metrics)
+    && Number.isFinite(ascentRoom) && Number.isFinite(descentRoom)) {
+    if (!verticalCache.has(cacheKey) && verticalCache.size >= VERTICAL_METRIC_CACHE_LIMIT) {
+      const oldestKey = verticalCache.keys().next().value;
+      verticalCache.delete(oldestKey);
+    }
+    verticalCache.set(cacheKey, { ascentRoom, descentRoom });
+  }
   return { ascentRoom, descentRoom };
 }
 
 function applyContextState(ctx, fontString) {
-  ctx.font = fontString;
+  let needsFontAssign = true;
+  try {
+    needsFontAssign = ctx.font !== fontString;
+  } catch {
+    needsFontAssign = true;
+  }
+  if (needsFontAssign) {
+    ctx.font = fontString;
+  }
   ctx.textBaseline = 'alphabetic';
   ctx.textAlign = 'left';
   ctx.fillStyle = '#000000';
@@ -223,6 +288,7 @@ export function createGlyphRasterizer(options = {}) {
   }
 
   const cache = new Map();
+  const verticalMetricCache = new Map();
   const families = new Set();
   const stats = {
     fontsLoaded: 0,
@@ -325,6 +391,7 @@ export function createGlyphRasterizer(options = {}) {
       throw err;
     }
     families.add(familyName);
+    verticalMetricCache.clear();
     stats.fontsLoaded += 1;
     return Object.freeze({ family: familyName });
   }
@@ -351,7 +418,7 @@ export function createGlyphRasterizer(options = {}) {
 
     applyContextState(ctx, fontString);
     const text = String.fromCodePoint(codePoint);
-    const { ascentRoom, descentRoom } = measureVerticalCell(ctx, text, descriptor.sizePx);
+    const { ascentRoom, descentRoom } = measureVerticalCell(ctx, text, descriptor.sizePx, verticalMetricCache);
     const height = ascentRoom + descentRoom;
     if (!Number.isSafeInteger(height) || height > MAX_GLYPH_CELL) {
       throw new RangeError('GlyphRasterizer.rasterizeGlyph: font.sizePx exceeds the maximum glyph canvas size');
@@ -459,6 +526,7 @@ export function createGlyphRasterizer(options = {}) {
   function clearCache() {
     const size = cache.size;
     cache.clear();
+    verticalMetricCache.clear();
     return size;
   }
 
