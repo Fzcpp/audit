@@ -60,32 +60,43 @@ function makeTarget(env, width, height) {
   return { fb, tex };
 }
 
-// G1: M693 added non-Separate apply fallbacks, but the four snapshot/restore helpers still
-// only restored blend state via blendFuncSeparate/blendEquationSeparate. On a partial context
-// the fallback mutations (interior hook factors, layer/custom-blur blend writes) leaked into
-// the caller's post-composite GL state.
-test('m706 blend restore: group layer restores caller blend factors/equations without Separate entry points', () => {
+// G1: ADR-037 group-layer requires blendFuncSeparate/blendEquationSeparate and fails closed
+// without invoking non-separate fallbacks when either entry point is missing.
+test('m706 blend restore: group layer fails closed without Separate entry points and never calls non-Separate fallbacks', () => {
   const env = createMockGL();
   const pool = createFboPool({ gl: env.gl, maxWidth: 2048, maxHeight: 2048, bucketSize: 32 });
   const comp = createLayerCompositor({ gl: env.gl, fboPool: pool });
+  let blendFuncCalls = 0;
+  const baseBlendFunc = env.gl.blendFunc.bind(env.gl);
+  env.gl.blendFunc = (...args) => { blendFuncCalls += 1; return baseBlendFunc(...args); };
   delete env.gl.blendFuncSeparate;
   env.state.blendFunc = [9, 9, 9, 9];
-  const h = comp.beginGroup({ opacity: 0.5, bounds: [0, 0, 40, 40], premultiplied: false });
-  comp.endGroup(h);
-  assert.deepEqual(env.state.blendFunc, [9, 9, 9, 9], 'blendFunc restored via core fallback');
+  assert.throws(
+    () => comp.beginGroup({ opacity: 0.5, bounds: [0, 0, 40, 40], premultiplied: false }),
+    (err) => err.code === 'GROUP_LAYER_GL_CAPABILITY_MISSING' && /blendFuncSeparate/.test(err.message),
+  );
+  assert.equal(blendFuncCalls, 0, 'blendFunc fallback never invoked');
+  assert.deepEqual(env.state.blendFunc, [9, 9, 9, 9], 'caller blendFunc untouched');
   assert.equal(pool.getStats().inUse, 0);
+  assert.equal(comp.getStackDepth(), 0);
   assert.deepEqual(env.errors, []);
 
   const env2 = createMockGL();
   const pool2 = createFboPool({ gl: env2.gl, maxWidth: 2048, maxHeight: 2048, bucketSize: 32 });
   const comp2 = createLayerCompositor({ gl: env2.gl, fboPool: pool2 });
+  let blendEquationCalls = 0;
+  const baseBlendEquation = env2.gl.blendEquation.bind(env2.gl);
+  env2.gl.blendEquation = (...args) => { blendEquationCalls += 1; return baseBlendEquation(...args); };
   env2.gl.blendEquationSeparate = undefined;
   env2.state.blendEquation = [GL.FUNC_SUBTRACT, GL.FUNC_SUBTRACT];
-  const h2 = comp2.beginGroup({ opacity: 1, bounds: [0, 0, 40, 40] });
-  assert.equal(env2.state.blendEquation[0], GL.FUNC_ADD, 'interior equation applied via fallback');
-  comp2.endGroup(h2);
-  assert.deepEqual(env2.state.blendEquation, [GL.FUNC_SUBTRACT, GL.FUNC_SUBTRACT], 'equation restored via core fallback');
+  assert.throws(
+    () => comp2.beginGroup({ opacity: 1, bounds: [0, 0, 40, 40] }),
+    (err) => err.code === 'GROUP_LAYER_GL_CAPABILITY_MISSING' && /blendEquationSeparate/.test(err.message),
+  );
+  assert.equal(blendEquationCalls, 0, 'blendEquation fallback never invoked');
+  assert.deepEqual(env2.state.blendEquation, [GL.FUNC_SUBTRACT, GL.FUNC_SUBTRACT], 'caller equation untouched');
   assert.equal(pool2.getStats().inUse, 0);
+  assert.equal(comp2.getStackDepth(), 0);
   assert.deepEqual(env2.errors, []);
 });
 
@@ -184,17 +195,19 @@ test('m706 backdrop pass: thenable blur executor fails closed with PASS_FAILED a
     fboPool: pool,
     blur: async () => ({ passCount: 1 }),
   });
-  const res = pass.apply([ITEM], { throwOnError: false });
-  assert.equal(res.ok, false);
-  assert.equal(res.code, BACKDROP_BLUR_ERROR_CODES.PASS_FAILED);
-  assert.match(res.message, /thenable|synchronous/i);
-  assert.equal(res.appliedCount, 0);
+  assert.throws(
+    () => pass.apply([ITEM], { throwOnError: false }),
+    (err) => err.name === 'BackdropBlurPassError' && /thenable|synchronous/i.test(err.message),
+    'backdrop pass always throws fail-closed and ignores error-return options',
+  );
   assert.equal(pool.getStats().inUse, 0);
   assert.deepEqual(env.errors, []);
   assert.throws(
     () => pass.apply([ITEM]),
-    (err) => err.name === 'BackdropBlurPassError' && err.code === BACKDROP_BLUR_ERROR_CODES.PASS_FAILED,
+    (err) => err.name === 'BackdropBlurPassError' && err.code === BACKDROP_BLUR_ERROR_CODES.PASS_FAILED
+      && /thenable|synchronous/i.test(err.message) && err.itemIndex === 0,
   );
+  assert.equal(pool.getStats().inUse, 0);
 
   const unhandled = [];
   const onUnhandled = (reason) => { unhandled.push(reason); };
@@ -209,10 +222,11 @@ test('m706 backdrop pass: thenable blur executor fails closed with PASS_FAILED a
         },
       }),
     });
-    const res2 = pass2.apply([ITEM], { throwOnError: false });
-    assert.equal(res2.ok, false);
-    assert.equal(res2.code, BACKDROP_BLUR_ERROR_CODES.PASS_FAILED);
-    assert.equal(res2.appliedCount, 0);
+    assert.throws(
+      () => pass2.apply([ITEM], { throwOnError: false }),
+      (err) => err.name === 'BackdropBlurPassError' && err.code === BACKDROP_BLUR_ERROR_CODES.PASS_FAILED
+        && /thenable|synchronous/i.test(err.message) && err.itemIndex === 0,
+    );
     await new Promise((resolve) => { setTimeout(resolve, 10); });
     assert.deepEqual(unhandled, [], 'no rejected thenable may escape as an unhandled rejection');
   } finally {

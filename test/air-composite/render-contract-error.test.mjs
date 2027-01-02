@@ -54,14 +54,23 @@ test('Phase D backdrop pass hostile GL.getParameter fails closed with a RenderCo
       return () => { throw new Error('hostile GL'); };
     },
   });
-  const pass = createBackdropBlurPass({ gl: hostileGl, throwOnError: false });
-  const result = pass.apply(
-    [{ kind: RENDER_KIND.BACKDROP_BLUR, rect: [0, 0, 40, 40], radius: 2, blur: 4 }],
-    { viewport: [0, 0, 100, 100] },
+  const pass = createBackdropBlurPass({ gl: hostileGl });
+  assert.throws(
+    () => pass.apply(
+      [{ kind: RENDER_KIND.BACKDROP_BLUR, rect: [0, 0, 40, 40], radius: 2, blur: 4 }],
+      { viewport: [0, 0, 100, 100] },
+    ),
+    (err) => {
+      assert.ok(err instanceof RenderContractError, 'thrown pass error is a RenderContractError');
+      assert.equal(err.name, 'BackdropBlurPassError');
+      assert.equal(err.code, 'ERR_AIR_BACKDROP_BLUR_PASS_FAILED');
+      assert.ok(err.cause instanceof RenderContractError, 'cause is the gl-state-tracker RenderContractError');
+      assert.equal(err.cause.code, 'GLTRACKER_GET_PARAMETER_FAILED');
+      assert.match(String(err.cause.message), /hostile GL|getParameter/);
+      assert.equal(err.cause.cause && err.cause.cause.message, 'hostile GL', 'root hostile GL error preserved in cause chain');
+      return true;
+    },
   );
-  assert.equal(result.ok, false, 'hostile GL fails the pass result closed');
-  assert.ok(result.error instanceof RenderContractError, 'the structured pass error is a RenderContractError');
-  assert.match(String(result.error.cause && result.error.cause.message ? result.error.cause.message : result.error.message), /hostile GL|getParameter/);
 });
 
 test('Phase D composite pipeline snapshot hostile GL throws a RenderContractError', () => {
@@ -72,7 +81,27 @@ test('Phase D composite pipeline snapshot hostile GL throws a RenderContractErro
       return () => { throw new Error('hostile GL'); };
     },
   });
-  const pipeline = createCompositePipeline({ gl: hostileGl, viewport: { width: 640, height: 480, dpr: 1 } });
+  assert.throws(
+    () => createCompositePipeline({ gl: hostileGl, viewport: { width: 640, height: 480, dpr: 1 } }),
+    (err) => {
+      assert.ok(err instanceof RenderContractError, 'constructor fails closed as RenderContractError on prewarm getExtension throw');
+      assert.equal(err.name, 'CompositePipelineError');
+      assert.equal(err.code, 'ERR_AIR_COMPOSITE_PIPELINE_INVALID_OPTIONS');
+      assert.ok(err.cause, 'cause chain preserved');
+      assert.equal(err.cause.cause && err.cause.cause.message, 'hostile GL', 'root hostile GL error preserved in cause chain');
+      return true;
+    },
+  );
+
+  const gl = new Proxy({}, {
+    get(_target, prop) {
+      if (prop === 'canvas' || prop === 'drawingBufferWidth' || prop === 'drawingBufferHeight') return 0;
+      if (prop === 'getExtension') return () => null;
+      if (prop === 'getParameter') return () => { throw new Error('hostile GL'); };
+      return () => { throw new Error('hostile GL'); };
+    },
+  });
+  const pipeline = createCompositePipeline({ gl, viewport: { width: 640, height: 480, dpr: 1 } });
   try {
     const backdropItem = { kind: RENDER_KIND.BACKDROP_BLUR, nodeId: 1, blur: 3 };
     assert.throws(
@@ -83,8 +112,14 @@ test('Phase D composite pipeline snapshot hostile GL throws a RenderContractErro
         plan: { items: [backdropItem] },
         viewport: { width: 640, height: 480, dpr: 1 },
       }),
-      (err) => err instanceof RenderContractError,
-      'pipeline snapshot fails closed as RenderContractError',
+      (err) => {
+        assert.ok(err instanceof RenderContractError, 'pipeline snapshot fails closed as RenderContractError');
+        assert.equal(err.name, 'CompositePipelineError');
+        assert.ok(err.code === 'ERR_AIR_COMPOSITE_PIPELINE_FAILED'
+          || err.code === 'ERR_AIR_COMPOSITE_PIPELINE_BACKDROP_BLUR_FAILED'
+          || err.code === 'ERR_AIR_COMPOSITE_PIPELINE_FBO_POOL_REQUIRED');
+        return true;
+      },
     );
   } finally {
     pipeline.dispose();
