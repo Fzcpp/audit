@@ -199,11 +199,7 @@ export function createModuleError(code, message, fields) {
       if (fields[key] !== undefined) err[key] = fields[key];
     }
   }
-  try {
-    Object.defineProperty(err, '__airModuleError', { value: true, enumerable: false, configurable: true });
-  } catch {
-    err.__airModuleError = true;
-  }
+  Object.defineProperty(err, '__airModuleError', { value: true, enumerable: false, configurable: true });
   return err;
 }
 
@@ -2027,16 +2023,16 @@ export function transformModuleSource(source, options) {
   }
 
   function parseBindingPattern(start, names) {
-    let k = start;
+    const k = start;
     const tok = tokens[k];
-    if (!tok) throw syntaxError('unexpected end of module in binding pattern', tokens[tokens.length - 1]);
+    if (!tok) return -1;
     if (tok.type === 'ident') {
       names.push(tok.value);
       return k + 1;
     }
     if (isPunctToken(tok, '{')) return parseObjectPattern(k, names);
     if (isPunctToken(tok, '[')) return parseArrayPattern(k, names);
-    throw syntaxError('unsupported binding pattern', tok);
+    return -1;
   }
 
   function parseObjectPattern(start, names) {
@@ -2047,29 +2043,32 @@ export function transformModuleSource(source, options) {
       if (isPunctToken(tok, ',')) { k += 1; continue; }
       if (isPunctToken(tok, '...')) {
         k = parseBindingPattern(k + 1, names);
+        if (k < 0) return -1;
       } else if (isPunctToken(tok, '[')) {
         k = skipBalanced(k, '[', ']');
-        if (!isPunctToken(tokens[k], ':')) throw syntaxError('computed binding property requires ":"', tokens[k]);
+        if (!isPunctToken(tokens[k], ':')) return -1;
         k = parseBindingPattern(k + 1, names);
+        if (k < 0) return -1;
         if (isPunctToken(tokens[k], '=')) k = skipPatternExpression(k + 1, [',', '}']);
       } else if (isIdentToken(tok) || isStringToken(tok) || (tok && tok.type === 'number')) {
         k += 1;
         if (isPunctToken(tokens[k], ':')) {
           k = parseBindingPattern(k + 1, names);
+          if (k < 0) return -1;
           if (isPunctToken(tokens[k], '=')) k = skipPatternExpression(k + 1, [',', '}']);
         } else {
-          if (!isIdentToken(tok)) throw syntaxError('expected ":" after binding property key', tokens[k]);
+          if (!isIdentToken(tok)) return -1;
           names.push(tok.value);
           if (isPunctToken(tokens[k], '=')) k = skipPatternExpression(k + 1, [',', '}']);
         }
       } else {
-        throw syntaxError('unsupported object binding pattern', tok);
+        return -1;
       }
       if (isPunctToken(tokens[k], ',')) { k += 1; continue; }
       if (isPunctToken(tokens[k], '}')) return k + 1;
-      throw syntaxError('expected "," or "}" in object binding pattern', tokens[k]);
+      return -1;
     }
-    throw syntaxError('unterminated object binding pattern', tokens[k - 1]);
+    return -1;
   }
 
   function parseArrayPattern(start, names) {
@@ -2080,15 +2079,17 @@ export function transformModuleSource(source, options) {
       if (isPunctToken(tok, ',')) { k += 1; continue; }
       if (isPunctToken(tok, '...')) {
         k = parseBindingPattern(k + 1, names);
+        if (k < 0) return -1;
       } else {
         k = parseBindingPattern(k, names);
+        if (k < 0) return -1;
         if (isPunctToken(tokens[k], '=')) k = skipPatternExpression(k + 1, [',', ']']);
       }
       if (isPunctToken(tokens[k], ',')) { k += 1; continue; }
       if (isPunctToken(tokens[k], ']')) return k + 1;
-      throw syntaxError('expected "," or "]" in array binding pattern', tokens[k]);
+      return -1;
     }
-    throw syntaxError('unterminated array binding pattern', tokens[k - 1]);
+    return -1;
   }
 
   function canContinueAfter(prevTok) {
@@ -2248,6 +2249,7 @@ export function transformModuleSource(source, options) {
         if (!startTok) throw syntaxError('unexpected end of module in exported declaration', t);
         const names = [];
         m = parseBindingPattern(m, names);
+        if (m < 0) throw syntaxError('unsupported binding pattern in exported declaration', startTok);
         if (names.length === 0) throw syntaxError('exported declaration has no bindings', startTok);
         for (const name of names) {
           addExportName(name, startTok);
@@ -2472,28 +2474,19 @@ export function transformModuleSource(source, options) {
     const baseDepth = tok.depth;
     const declared = [];
     let m = startIdx + 1;
-    try {
-      while (m < tokens.length) {
-        const startTok = tokens[m];
-        if (!startTok) break;
-        const names = [];
-        m = parseBindingPattern(m, names);
-        for (const name of names) declared.push({ name, tok: startTok });
-        if (isPunctToken(tokens[m], '=')) {
-          m += 1;
-          m = skipInitializer(m, baseDepth);
-        }
-        if (isPunctToken(tokens[m], ',')) { m += 1; continue; }
-        break;
+    while (m < tokens.length) {
+      const startTok = tokens[m];
+      if (!startTok) break;
+      const names = [];
+      m = parseBindingPattern(m, names);
+      if (m < 0) return [];
+      for (const name of names) declared.push({ name, tok: startTok });
+      if (isPunctToken(tokens[m], '=')) {
+        m += 1;
+        m = skipInitializer(m, baseDepth);
       }
-    } catch (err) {
-      if (isAirModuleError(err) && err.code === MODULE_ERROR_CODES.SYNTAX) {
-        // Binding collection is best-effort for shapes the lightweight pattern
-        // parser does not understand; the evaluator still checks real syntax.
-        declared.length = 0;
-      } else {
-        throw err;
-      }
+      if (isPunctToken(tokens[m], ',')) { m += 1; continue; }
+      break;
     }
     return declared;
   }

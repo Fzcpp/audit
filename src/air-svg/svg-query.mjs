@@ -2515,41 +2515,38 @@ export function parseOpacityValue(v) {
 // tag plus the intrinsic `byteLength` brand getter are used instead. Typed
 // array views and toStringTag-spoofed objects are rejected.
 function isArrayBufferLike(value, requireNonEmpty = false) {
-  if (!value || typeof value !== 'object') return false;
+  if (!value || typeof value !== 'object' || ArrayBuffer.isView(value)) return false;
+  if (Object.prototype.hasOwnProperty.call(value, Symbol.toStringTag)) return false;
+  const tag = Object.prototype.toString.call(value);
+  let proto = null;
+  if (tag === '[object ArrayBuffer]') proto = ArrayBuffer.prototype;
+  else if (tag === '[object SharedArrayBuffer]') {
+    if (typeof SharedArrayBuffer === 'undefined') return false;
+    proto = SharedArrayBuffer.prototype;
+  } else return false;
+  const desc = Object.getOwnPropertyDescriptor(proto, 'byteLength');
+  if (!desc || typeof desc.get !== 'function') return false;
+  let length;
   try {
-    const tag = Object.prototype.toString.call(value);
-    let proto = null;
-    if (tag === '[object ArrayBuffer]') proto = ArrayBuffer.prototype;
-    else if (tag === '[object SharedArrayBuffer]') {
-      if (typeof SharedArrayBuffer === 'undefined') return false;
-      proto = SharedArrayBuffer.prototype;
-    } else return false;
-    const desc = Object.getOwnPropertyDescriptor(proto, 'byteLength');
-    if (!desc || typeof desc.get !== 'function') return false;
-    const length = desc.get.call(value);
-    if (typeof length !== 'number' || !Number.isFinite(length)) return false;
-    return requireNonEmpty ? length > 0 : length >= 0;
-  } catch (_bufferError) {
-    return false;
+    length = desc.get.call(value);
+  } catch (err) {
+    throw svgQueryFailClosed('SVG_QUERY_BUFFER_BRAND_INVALID', 'isArrayBufferLike: buffer brand check failed', err);
   }
+  if (typeof length !== 'number' || !Number.isFinite(length)) return false;
+  return requireNonEmpty ? length > 0 : length >= 0;
 }
 
+const TYPED_ARRAY_TAG_GETTER = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint32Array.prototype),
+  Symbol.toStringTag,
+).get;
+
 function isUint32ArrayLike(value) {
-  try {
-    return ArrayBuffer.isView(value)
-      && Object.prototype.toString.call(value) === '[object Uint32Array]';
-  } catch (_viewError) {
-    return false;
-  }
+  return ArrayBuffer.isView(value) && TYPED_ARRAY_TAG_GETTER.call(value) === 'Uint32Array';
 }
 
 function isFloat32ArrayLike(value) {
-  try {
-    return ArrayBuffer.isView(value)
-      && Object.prototype.toString.call(value) === '[object Float32Array]';
-  } catch (_viewError) {
-    return false;
-  }
+  return ArrayBuffer.isView(value) && TYPED_ARRAY_TAG_GETTER.call(value) === 'Float32Array';
 }
 
 function styleRecordV2WordsOf(value) {
@@ -4682,12 +4679,7 @@ export function createSvgQueryKernelAdapter(wasmExports, memoryOverride = undefi
   if (!memory || typeof memory !== 'object' || isArrayBufferLike(memory) || ArrayBuffer.isView(memory)) {
     throw new TypeError('createSvgQueryKernelAdapter: missing wasm memory');
   }
-  let memoryBuffer;
-  try {
-    memoryBuffer = memory.buffer;
-  } catch (_memoryBufferError) {
-    memoryBuffer = undefined;
-  }
+  const memoryBuffer = memory.buffer;
   if (!isArrayBufferLike(memoryBuffer, true)) {
     throw new TypeError('createSvgQueryKernelAdapter: missing wasm memory');
   }
