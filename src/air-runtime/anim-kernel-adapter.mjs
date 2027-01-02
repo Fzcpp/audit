@@ -123,6 +123,7 @@ import {
 } from '../air-kernel-core/core-loader.mjs';
 import {
   encodeUst1,
+  decodeUst1,
   decodeUst1FrozenShared,
   asv2ToUst1,
 } from '../air-contracts/ust1-codec.mjs';
@@ -1713,6 +1714,282 @@ const OUTPUT_SIDE_TABLES_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const outputSideTablesWordCache = new Map();
 let outputSideTablesWordCacheBytes = 0;
 
+const OUTPUT_SIDE_TABLES_LARGE_MIN_BYTES = 16 * 1024;
+const OUTPUT_SIDE_TABLES_LARGE_CACHE_LIMIT = 64;
+const OUTPUT_SIDE_TABLES_LARGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const OUTPUT_SIDE_TABLES_TEMPLATE_LIMIT = 8;
+const outputSideTablesLargeCache = new Map();
+let outputSideTablesLargeEntryCount = 0;
+let outputSideTablesLargeBytes = 0;
+let outputSideTablesLargeTick = 0;
+const outputSideTablesTemplates = [];
+
+function hashUst1BytesForOutputCache(bytes) {
+  let hash = 0x811c9dc5;
+  const prime = 0x01000193;
+  const length = bytes.length;
+  let i = 0;
+  const bulkEnd = length - 3;
+  for (; i < bulkEnd; i += 4) {
+    hash = Math.imul(hash ^ bytes[i], prime);
+    hash = Math.imul(hash ^ bytes[i + 1], prime);
+    hash = Math.imul(hash ^ bytes[i + 2], prime);
+    hash = Math.imul(hash ^ bytes[i + 3], prime);
+  }
+  hash >>>= 0;
+  for (; i < length; i += 1) hash = Math.imul(hash ^ bytes[i], prime) >>> 0;
+  return hash >>> 0;
+}
+
+function ust1BytesEqualExact(a, b) {
+  const length = a.byteLength;
+  if (length !== b.byteLength) return false;
+  if (a === b) return true;
+  if (((a.byteOffset | b.byteOffset) & 3) === 0) {
+    const wordsA = new Uint32Array(a.buffer, a.byteOffset, length >>> 2);
+    const wordsB = new Uint32Array(b.buffer, b.byteOffset, length >>> 2);
+    const count = wordsA.length;
+    let i = 0;
+    const bulkEnd = count - 7;
+    for (; i < bulkEnd; i += 8) {
+      if (
+        wordsA[i] !== wordsB[i]
+        || wordsA[i + 1] !== wordsB[i + 1]
+        || wordsA[i + 2] !== wordsB[i + 2]
+        || wordsA[i + 3] !== wordsB[i + 3]
+        || wordsA[i + 4] !== wordsB[i + 4]
+        || wordsA[i + 5] !== wordsB[i + 5]
+        || wordsA[i + 6] !== wordsB[i + 6]
+        || wordsA[i + 7] !== wordsB[i + 7]
+      ) return false;
+    }
+    for (; i < count; i += 1) if (wordsA[i] !== wordsB[i]) return false;
+    return true;
+  }
+  for (let i = 0; i < length; i += 1) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function ust1TreeEqual(a, b) {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+  if (Array.isArray(a)) {
+    const length = a.length;
+    if (length !== b.length) return false;
+    for (let i = 0; i < length; i += 1) if (!ust1TreeEqual(a[i], b[i])) return false;
+    return true;
+  }
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (!OWN.call(b, key) || !ust1TreeEqual(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+function freezeUnsharedUst1(root) {
+  if (root === null || typeof root !== 'object' || Object.isFrozen(root)) return;
+  const pending = [root];
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (node === null || typeof node !== 'object' || Object.isFrozen(node)) continue;
+    Object.freeze(node);
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) pending.push(node[i]);
+    } else {
+      for (const key of Object.keys(node)) pending.push(node[key]);
+    }
+  }
+}
+
+function shareFrozenHeader(header, templates) {
+  for (let t = 0; t < templates.length; t += 1) {
+    const tpl = templates[t].header;
+    if (ust1TreeEqual(header, tpl)) return tpl;
+  }
+  Object.freeze(header);
+  return header;
+}
+
+function shareFrozenDirectory(directory, templates) {
+  for (let i = 0; i < directory.length; i += 1) {
+    const entry = directory[i];
+    for (let t = 0; t < templates.length; t += 1) {
+      const tplDir = templates[t].directory;
+      const candidate = i < tplDir.length ? tplDir[i] : undefined;
+      if (candidate !== undefined && candidate !== entry && ust1TreeEqual(entry, candidate)) {
+        directory[i] = candidate;
+        break;
+      }
+    }
+  }
+  if (templates.length > 0) {
+    const primaryDir = templates[0].directory;
+    if (primaryDir.length === directory.length) {
+      let allShared = true;
+      for (let i = 0; i < directory.length; i += 1) {
+        if (directory[i] !== primaryDir[i]) { allShared = false; break; }
+      }
+      if (allShared) return primaryDir;
+    }
+  }
+  for (let i = 0; i < directory.length; i += 1) {
+    if (!Object.isFrozen(directory[i])) Object.freeze(directory[i]);
+  }
+  Object.freeze(directory);
+  return directory;
+}
+
+function shareFrozenTableRows(rows, kind, templates) {
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    for (let t = 0; t < templates.length; t += 1) {
+      const tplRows = templates[t].tables[kind];
+      const candidate = i < tplRows.length ? tplRows[i] : undefined;
+      if (candidate !== undefined && candidate !== row && ust1TreeEqual(row, candidate)) {
+        rows[i] = candidate;
+        break;
+      }
+    }
+  }
+  if (templates.length > 0) {
+    const primaryRows = templates[0].tables[kind];
+    if (primaryRows.length === rows.length) {
+      let allShared = true;
+      for (let i = 0; i < rows.length; i += 1) {
+        if (rows[i] !== primaryRows[i]) { allShared = false; break; }
+      }
+      if (allShared) return primaryRows;
+    }
+  }
+  for (let i = 0; i < rows.length; i += 1) freezeUnsharedUst1(rows[i]);
+  Object.freeze(rows);
+  return rows;
+}
+
+function shareFrozenStrings(strings, templates) {
+  for (let t = 0; t < templates.length; t += 1) {
+    const tplStrings = templates[t].strings;
+    if (tplStrings.length !== strings.length) continue;
+    let equal = true;
+    for (let i = 0; i < strings.length; i += 1) {
+      if (strings[i] !== tplStrings[i]) { equal = false; break; }
+    }
+    if (equal) return tplStrings;
+  }
+  Object.freeze(strings);
+  return strings;
+}
+
+function freezeOutputSideTablesWithSharing(doc, templates) {
+  doc.header = shareFrozenHeader(doc.header, templates);
+  doc.directory = shareFrozenDirectory(doc.directory, templates);
+  const tables = doc.tables;
+  for (const kind of SIDE_TABLE_KIND) {
+    tables[kind] = shareFrozenTableRows(tables[kind], kind, templates);
+  }
+  if (templates.length > 0) {
+    const primaryTables = templates[0].tables;
+    let allShared = true;
+    for (const kind of SIDE_TABLE_KIND) {
+      if (tables[kind] !== primaryTables[kind]) { allShared = false; break; }
+    }
+    if (allShared) doc.tables = primaryTables;
+    else Object.freeze(tables);
+  } else {
+    Object.freeze(tables);
+  }
+  doc.strings = shareFrozenStrings(doc.strings, templates);
+  Object.freeze(doc);
+  return doc;
+}
+
+function rememberOutputSideTablesTemplate(doc) {
+  const idx = outputSideTablesTemplates.indexOf(doc);
+  if (idx === 0) return;
+  if (idx > 0) outputSideTablesTemplates.splice(idx, 1);
+  outputSideTablesTemplates.unshift(doc);
+  if (outputSideTablesTemplates.length > OUTPUT_SIDE_TABLES_TEMPLATE_LIMIT) {
+    outputSideTablesTemplates.length = OUTPUT_SIDE_TABLES_TEMPLATE_LIMIT;
+  }
+}
+
+function evictOutputSideTablesLarge() {
+  while (
+    outputSideTablesLargeEntryCount > OUTPUT_SIDE_TABLES_LARGE_CACHE_LIMIT
+    || outputSideTablesLargeBytes > OUTPUT_SIDE_TABLES_LARGE_CACHE_MAX_BYTES
+  ) {
+    let oldestKey;
+    let oldestBucket;
+    let oldestIndex = -1;
+    let oldestTick = Infinity;
+    for (const [key, bucket] of outputSideTablesLargeCache) {
+      for (let i = 0; i < bucket.length; i += 1) {
+        if (bucket[i].lastUsed < oldestTick) {
+          oldestTick = bucket[i].lastUsed;
+          oldestKey = key;
+          oldestBucket = bucket;
+          oldestIndex = i;
+        }
+      }
+    }
+    if (oldestIndex < 0) break;
+    const removed = oldestBucket.splice(oldestIndex, 1)[0];
+    if (oldestBucket.length === 0) outputSideTablesLargeCache.delete(oldestKey);
+    outputSideTablesLargeEntryCount -= 1;
+    outputSideTablesLargeBytes -= removed.bytes.byteLength;
+  }
+}
+
+function decodeLargeOutputSideTablesShared(bytes) {
+  const byteLength = bytes.byteLength;
+  const hash = hashUst1BytesForOutputCache(bytes);
+  const mapKey = (hash ^ Math.imul(byteLength >>> 0, 0x9e3779b1)) >>> 0;
+  const bucket = outputSideTablesLargeCache.get(mapKey);
+  if (bucket !== undefined) {
+    for (let i = 0; i < bucket.length; i += 1) {
+      const entry = bucket[i];
+      if (entry.hash === hash && entry.byteLength === byteLength && ust1BytesEqualExact(entry.bytes, bytes)) {
+        entry.lastUsed = ++outputSideTablesLargeTick;
+        rememberOutputSideTablesTemplate(entry.value);
+        return entry.value;
+      }
+    }
+  }
+  const value = decodeUst1(bytes, { uncached: true });
+  freezeOutputSideTablesWithSharing(value, outputSideTablesTemplates);
+  rememberOutputSideTablesTemplate(value);
+  if (byteLength > OUTPUT_SIDE_TABLES_LARGE_CACHE_MAX_BYTES) return value;
+  const storedBytes = bytes.slice();
+  const entry = { hash, byteLength, bytes: storedBytes, value, lastUsed: ++outputSideTablesLargeTick };
+  if (bucket !== undefined) bucket.push(entry);
+  else outputSideTablesLargeCache.set(mapKey, [entry]);
+  outputSideTablesLargeEntryCount += 1;
+  outputSideTablesLargeBytes += storedBytes.byteLength;
+  evictOutputSideTablesLarge();
+  return value;
+}
+
+function decodeUst1OutputBytes(bytes) {
+  if (bytes.byteLength < OUTPUT_SIDE_TABLES_LARGE_MIN_BYTES) return decodeUst1FrozenShared(bytes);
+  return decodeLargeOutputSideTablesShared(bytes);
+}
+
+function outputSideTablesDecodeError(error) {
+  const rawText = errorText(error);
+  const uncachedPrefix = 'decodeUst1: ';
+  const text = rawText.startsWith(uncachedPrefix)
+    ? `decodeUst1FrozenShared: ${rawText.slice(uncachedPrefix.length)}`
+    : rawText;
+  return adapterError(
+    `anim-kernel: malformed output UST1 side tables: ${text}`,
+    ANIM_KERNEL_ERROR.MALFORMED_OUTPUT,
+    { namespace: ANIM_KERNEL_NAMESPACE, cause: error },
+  );
+}
+
 function hashUst1WordsForOutputCache(words) {
   let hash = 0x811c9dc5;
   const length = words.length;
@@ -1755,13 +2032,9 @@ function decodeOutputSideTablesFromWords(words) {
     const bytes = HOST_LITTLE_ENDIAN
       ? new Uint8Array(snapshot.buffer, 0, snapshot.byteLength)
       : wordsToBytes(snapshot);
-    value = decodeUst1FrozenShared(bytes);
+    value = decodeUst1OutputBytes(bytes);
   } catch (error) {
-    throw adapterError(
-      `anim-kernel: malformed output UST1 side tables: ${errorText(error)}`,
-      ANIM_KERNEL_ERROR.MALFORMED_OUTPUT,
-      { namespace: ANIM_KERNEL_NAMESPACE, cause: error },
-    );
+    throw outputSideTablesDecodeError(error);
   }
   if (candidate !== undefined) {
     outputSideTablesWordCache.delete(mapKey);
@@ -1782,7 +2055,7 @@ function decodeOutputSideTablesFromWords(words) {
   return value;
 }
 
-/** Decode a UST1 word/byte stream into `{ tables, strings, ... }` or null (deeply frozen, shared across equal streams). */
+/** Decode a UST1 word/byte stream into `{ tables, strings, ... }` or null (deeply frozen; equal byte streams share references via bounded content memoization). */
 export function decodeOutputSideTables(input) {
   if (input === undefined || input === null) return null;
   if (input instanceof Uint32Array) {
@@ -1799,13 +2072,9 @@ export function decodeOutputSideTables(input) {
     throw invalidInputError(`UST1 input must be words or bytes, got ${describeValue(input)}`);
   }
   try {
-    return decodeUst1FrozenShared(bytes);
+    return decodeUst1OutputBytes(bytes);
   } catch (error) {
-    throw adapterError(
-      `anim-kernel: malformed output UST1 side tables: ${errorText(error)}`,
-      ANIM_KERNEL_ERROR.MALFORMED_OUTPUT,
-      { namespace: ANIM_KERNEL_NAMESPACE, cause: error },
-    );
+    throw outputSideTablesDecodeError(error);
   }
 }
 
