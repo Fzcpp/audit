@@ -12,25 +12,31 @@
  * - Uint8Array / ArrayBuffer / ArrayBuffer view: magic-byte sniffing
  *   (PNG / JPEG / GIF / WebP / UTF-8 SVG text):
  *   - PNG/JPEG/GIF: written to `${USER_DATA_PATH}/__audit_img/<fnv1a>.<ext>`
- *     when a FileSystemManager + USER_DATA_PATH are available and
- *     `options.writeTempFile !== false`; any write failure (or missing FS)
- *     falls back to a base64 `data:<mime>;base64,...` URI.
- *   - SVG: `data:image/svg+xml;base64,<base64>` (or `options.svgToPng`).
+ *     when `options.writeTempFile !== false` (requires FileSystemManager with
+ *     write support and USER_DATA_PATH); missing FS/path or mkdir/write
+ *     failure rejects with a typed WxImageDecodeError (code + cause) and never
+ *     falls back to a data URI. `options.writeTempFile === false` explicitly
+ *     selects the base64 `data:<mime>;base64,...` URI leg.
+ *   - SVG: `data:image/svg+xml;base64,<base64>` (or upfront `options.svgToPng`).
+ *     A base64 SVG load failure rejects with WX_IMAGE_SVG_DECODE_FAILED (cause)
+ *     and never retries through `options.svgToPng`.
  *   - WebP: no silent 0x0 image — throws WX_IMAGE_WEBP_UNSUPPORTED unless
  *     `options.webpDecoder(bytes, ctx)` returns image bytes, a src string, or
  *     `{ image, width, height }`.
  *   - unknown bytes: throws WX_IMAGE_UNSUPPORTED_FORMAT.
  *
  * Load semantics: `wx.createImage()`; `onload` resolves only when positive
- * width/height are available (naturalWidth/width; `options.width`/`options.height`
- * or `options.expectedWidth`/`options.expectedHeight` fill 0 dimensions reported
- * by the host — never fabricates a default size). `onerror` rejects with
- * WX_IMAGE_LOAD_FAILED; a timeout (`options.timeoutMs`, default 15000ms; 0 /
- * Infinity / false disables) rejects with WX_IMAGE_DECODE_TIMEOUT. When the
- * host reports `complete === true` or positive dimensions synchronously after
- * `src` assignment, decode resolves on the next microtask (double-resolve
- * guarded). `options.cleanupTempFile === true` best-effort unlinks ONLY the
- * file this call wrote under `__audit_img/` (never package files).
+ * width/height are reported by the host (naturalWidth/width and
+ * naturalHeight/height). 0x0 or non-finite host dimensions always reject with
+ * WX_IMAGE_NO_DIMENSIONS (no option-based dimension fallback). `onerror`
+ * rejects with WX_IMAGE_LOAD_FAILED (carrying the host event as cause); a
+ * timeout (`options.timeoutMs`, default 15000ms; 0 / Infinity / false
+ * disables) rejects with WX_IMAGE_DECODE_TIMEOUT. When the host reports
+ * `complete === true` or positive dimensions synchronously after `src`
+ * assignment, decode resolves on the next microtask (double-resolve guarded).
+ * `options.cleanupTempFile === true` unlinks ONLY the file this call wrote
+ * under `__audit_img/` in a deterministic finally cleanup (never package
+ * files); unlink failures propagate rather than being swallowed.
  *
  * Pure JS: zero node:* imports, no dynamic code evaluation, no TextEncoder/TextDecoder
  * dependency (pure-JS UTF-8 decode / base64 encode), no ambient DOM globals.
@@ -151,7 +157,7 @@ export function bytesToBase64(bytes) {
 }
 
 /**
- * Pure-JS base64 decoder (used for SVG base64 data URIs / svgToPng retry).
+ * Pure-JS base64 decoder (used for SVG base64 data URIs).
  * @param {string} text
  * @returns {Uint8Array}
  */
@@ -291,98 +297,134 @@ function resolveUserDataPath(wx, options) {
 }
 
 function getFsManager(wx) {
-  if (!wx || typeof wx.getFileSystemManager !== 'function') return null;
-  try {
-    const fs = wx.getFileSystemManager();
-    return isObjectLike(fs) ? fs : null;
-  } catch {
-    return null;
+  if (!wx || typeof wx.getFileSystemManager !== 'function') {
+    throw new WxImageDecodeError(
+      'decodeWxImage: wx.getFileSystemManager is unavailable for temp file write (pass writeTempFile:false to explicitly use a data URI)',
+      WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
+      new Error('wx.getFileSystemManager unavailable'),
+    );
   }
-}
-
-function isAlreadyExistsError(err) {
-  if (!err || typeof err !== 'object') return false;
-  const code = err.errCode !== undefined ? err.errCode : err.code;
-  if (code === 'WX_SHIM_DIR_EXISTS' || code === 'EEXIST') return true;
-  const msg = `${typeof err.message === 'string' ? err.message : ''} ${typeof err.errMsg === 'string' ? err.errMsg : ''}`.toLowerCase();
-  return msg.includes('already exists') || msg.includes('file exists');
+  let fs;
+  try {
+    fs = wx.getFileSystemManager();
+  } catch (err) {
+    throw new WxImageDecodeError(
+      `decodeWxImage: wx.getFileSystemManager() threw: ${describeError(err)}`,
+      WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
+      err,
+    );
+  }
+  if (!isObjectLike(fs)) {
+    throw new WxImageDecodeError(
+      'decodeWxImage: wx.getFileSystemManager() returned an invalid FileSystemManager',
+      WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
+      new Error('invalid FileSystemManager'),
+    );
+  }
+  return fs;
 }
 
 function ensureDirectory(fs, dir) {
-  try {
-    if (typeof fs.mkdirSync === 'function') {
-      fs.mkdirSync(dir, true);
-      return;
-    }
-    if (typeof fs.mkdir === 'function') {
-      fs.mkdir({ dirPath: dir, recursive: true, success() {}, fail() {} });
-    }
-  } catch (err) {
-    if (!isAlreadyExistsError(err)) {
-      // Directory creation failing is not fatal here: the write below reports
-      // the real error and the caller falls back to a base64 data URI.
-    }
+  if (typeof fs.mkdirSync === 'function') {
+    fs.mkdirSync(dir, true);
+    return Promise.resolve();
   }
+  if (typeof fs.mkdir === 'function') {
+    return new Promise((resolve, reject) => {
+      fs.mkdir({
+        dirPath: dir,
+        recursive: true,
+        success() { resolve(); },
+        fail(err) { reject(err || new Error('mkdir failed')); },
+      });
+    });
+  }
+  return Promise.reject(new Error('FileSystemManager has neither mkdirSync nor mkdir'));
 }
 
 function writeFileAsync(fs, filePath, data) {
   return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (err) => {
-      if (settled) return;
-      settled = true;
-      if (err) reject(err);
-      else resolve();
-    };
-    try {
-      fs.writeFile({
-        filePath,
-        data,
-        success() { finish(null); },
-        fail(err) { finish(err || new Error('writeFile failed')); },
-      });
-    } catch (err) {
-      finish(err);
-    }
+    fs.writeFile({
+      filePath,
+      data,
+      success() { resolve(); },
+      fail(err) { reject(err || new Error('writeFile failed')); },
+    });
   });
 }
 
-async function tryWriteTempFile(wx, bytes, ext, options) {
+async function writeTempFile(wx, bytes, ext, options) {
   const userDataPath = resolveUserDataPath(wx, options);
+  if (!userDataPath) {
+    throw new WxImageDecodeError(
+      'decodeWxImage: USER_DATA_PATH is unavailable for temp file write (pass userDataPath or writeTempFile:false explicitly)',
+      WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
+      new Error('USER_DATA_PATH unavailable'),
+    );
+  }
   const fs = getFsManager(wx);
-  if (!userDataPath || !fs) return null;
-  if (typeof fs.writeFileSync !== 'function' && typeof fs.writeFile !== 'function') return null;
+  if (typeof fs.writeFileSync !== 'function' && typeof fs.writeFile !== 'function') {
+    throw new WxImageDecodeError(
+      'decodeWxImage: FileSystemManager supports neither writeFileSync nor writeFile',
+      WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
+      new Error('FileSystemManager write unavailable'),
+    );
+  }
   const root = userDataPath.replace(/\/+$/, '');
   const dir = `${root}/${WX_IMAGE_DECODE_TEMP_DIR_NAME}`;
   const filePath = `${dir}/${fnv1aHex(bytes)}.${ext}`;
   try {
-    ensureDirectory(fs, dir);
+    await ensureDirectory(fs, dir);
     const data = toArrayBufferCopy(bytes);
     if (typeof fs.writeFileSync === 'function') {
       fs.writeFileSync(filePath, data);
-      return { filePath, fs };
+    } else {
+      await writeFileAsync(fs, filePath, data);
     }
-    await writeFileAsync(fs, filePath, data);
-    return { filePath, fs };
-  } catch {
-    // Write failure falls back to a data URI (never a silent 0x0 image).
-    return null;
+  } catch (err) {
+    throw new WxImageDecodeError(
+      `decodeWxImage: writing temp image file ${filePath} failed: ${describeError(err)}`,
+      WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
+      err,
+    );
   }
+  return { filePath, fs };
 }
 
-function cleanupTempFile(fs, filePath) {
+async function cleanupTempFile(fs, filePath) {
   if (!fs || !filePath) return;
-  try {
-    if (typeof fs.unlinkSync === 'function') {
+  if (typeof fs.unlinkSync === 'function') {
+    try {
       fs.unlinkSync(filePath);
-      return;
+    } catch (err) {
+      throw new WxImageDecodeError(
+        `decodeWxImage: unlinking temp image file ${filePath} failed: ${describeError(err)}`,
+        WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
+        err,
+      );
     }
-    if (typeof fs.unlink === 'function') {
-      fs.unlink({ filePath, success() {}, fail() {} });
-    }
-  } catch {
-    // Best-effort cleanup only; a leftover cache file under __audit_img/ is harmless.
+    return;
   }
+  if (typeof fs.unlink === 'function') {
+    return new Promise((resolve, reject) => {
+      fs.unlink({
+        filePath,
+        success() { resolve(); },
+        fail(err) {
+          reject(new WxImageDecodeError(
+            `decodeWxImage: unlinking temp image file ${filePath} failed: ${describeError(err)}`,
+            WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
+            err || new Error('unlink failed'),
+          ));
+        },
+      });
+    });
+  }
+  throw new WxImageDecodeError(
+    `decodeWxImage: FileSystemManager cannot unlink temp image file ${filePath}`,
+    WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
+    new Error('unlink unavailable'),
+  );
 }
 
 function resolveTimeoutMs(raw) {
@@ -405,29 +447,17 @@ function pickClearTimeout(options) {
 }
 
 function readImageDimension(image, key) {
-  try {
-    const value = image[key];
-    return positiveFinite(value);
-  } catch {
-    return null;
-  }
+  return positiveFinite(image[key]);
 }
 
-function normalizeImageResult(image, src, options) {
-  const rawWidth = readImageDimension(image, 'naturalWidth') || readImageDimension(image, 'width');
-  const rawHeight = readImageDimension(image, 'naturalHeight') || readImageDimension(image, 'height');
-  const fallbackWidth = positiveFinite(options.expectedWidth)
-    || positiveFinite(options.width)
-    || positiveFinite(options.fallbackWidth);
-  const fallbackHeight = positiveFinite(options.expectedHeight)
-    || positiveFinite(options.height)
-    || positiveFinite(options.fallbackHeight);
-  const width = rawWidth || fallbackWidth;
-  const height = rawHeight || fallbackHeight;
+function normalizeImageResult(image, src) {
+  const width = readImageDimension(image, 'naturalWidth') || readImageDimension(image, 'width');
+  const height = readImageDimension(image, 'naturalHeight') || readImageDimension(image, 'height');
   if (!width || !height) {
     throw new WxImageDecodeError(
-      `decodeWxImage: image for ${describeSrc(src)} reported invalid dimensions (expected positive naturalWidth/width and height; 0x0 is treated as a decode failure — pass options.width/options.height when the host reports 0)`,
+      `decodeWxImage: image for ${describeSrc(src)} reported invalid dimensions (expected positive naturalWidth/width and naturalHeight/height; 0x0 is a decode failure)`,
       WX_IMAGE_DECODE_ERROR_CODES.NO_DIMENSIONS,
+      new Error(`invalid image dimensions for ${describeSrc(src)}`),
     );
   }
   return { image, width, height };
@@ -445,50 +475,48 @@ function describeEventError(ev) {
   return typeof msg === 'string' && msg.length > 0 ? `: ${msg}` : '';
 }
 
-function loadWxImage(wx, src, options) {
+async function loadWxImage(wx, src, options) {
+  if (!wx || typeof wx.createImage !== 'function') {
+    throw new WxImageDecodeError(
+      'decodeWxImage: wx.createImage is unavailable on this wx host',
+      WX_IMAGE_DECODE_ERROR_CODES.CREATE_IMAGE_UNAVAILABLE,
+      new Error('wx.createImage unavailable'),
+    );
+  }
+  let image;
+  try {
+    image = wx.createImage();
+  } catch (err) {
+    throw new WxImageDecodeError(
+      `decodeWxImage: wx.createImage() threw for ${describeSrc(src)}: ${describeError(err)}`,
+      WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
+      err,
+    );
+  }
+  if (!image || typeof image !== 'object') {
+    throw new WxImageDecodeError(
+      'decodeWxImage: wx.createImage() returned an invalid image object',
+      WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
+      new Error('wx.createImage returned non-object'),
+    );
+  }
   return new Promise((resolve, reject) => {
-    if (!wx || typeof wx.createImage !== 'function') {
-      reject(new WxImageDecodeError(
-        'decodeWxImage: wx.createImage is unavailable on this wx host',
-        WX_IMAGE_DECODE_ERROR_CODES.CREATE_IMAGE_UNAVAILABLE,
-      ));
-      return;
-    }
-    let image;
-    try {
-      image = wx.createImage();
-    } catch (err) {
-      reject(new WxImageDecodeError(
-        `decodeWxImage: wx.createImage() threw for ${describeSrc(src)}: ${describeError(err)}`,
-        WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
-        err,
-      ));
-      return;
-    }
-    if (!image || typeof image !== 'object') {
-      reject(new WxImageDecodeError(
-        'decodeWxImage: wx.createImage() returned an invalid image object',
-        WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
-      ));
-      return;
-    }
 
     let settled = false;
     let timerId = null;
     const clearTimer = () => {
       if (timerId === null) return;
-      const clearFn = pickClearTimeout(options);
-      if (clearFn) {
-        try { clearFn(timerId); } catch { /* ignore */ }
-      }
+      const id = timerId;
       timerId = null;
+      const clearFn = pickClearTimeout(options);
+      if (clearFn) clearFn(id);
     };
     const finishResolve = () => {
       if (settled) return;
       settled = true;
-      clearTimer();
       try {
-        resolve(normalizeImageResult(image, src, options));
+        clearTimer();
+        resolve(normalizeImageResult(image, src));
       } catch (err) {
         reject(err);
       }
@@ -496,8 +524,11 @@ function loadWxImage(wx, src, options) {
     const finishReject = (err) => {
       if (settled) return;
       settled = true;
-      clearTimer();
-      reject(err);
+      try {
+        clearTimer();
+      } finally {
+        reject(err);
+      }
     };
 
     image.onload = () => finishResolve();
@@ -505,6 +536,7 @@ function loadWxImage(wx, src, options) {
       finishReject(new WxImageDecodeError(
         `decodeWxImage: wx.createImage failed to load ${describeSrc(src)}${describeEventError(ev)}`,
         WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
+        ev !== undefined ? ev : new Error('wx image onerror without event'),
       ));
     };
 
@@ -518,13 +550,20 @@ function loadWxImage(wx, src, options) {
             finishReject(new WxImageDecodeError(
               `decodeWxImage: timed out after ${timeoutMs}ms waiting for image load (${describeSrc(src)})`,
               WX_IMAGE_DECODE_ERROR_CODES.TIMEOUT,
+              new Error(`wx image decode timeout after ${timeoutMs}ms`),
             ));
           }, timeoutMs);
           if (timerId && typeof timerId === 'object' && typeof timerId.unref === 'function') {
-            try { timerId.unref(); } catch { /* ignore */ }
+            timerId.unref();
           }
-        } catch {
+        } catch (err) {
           timerId = null;
+          finishReject(new WxImageDecodeError(
+            `decodeWxImage: scheduling decode timeout failed: ${describeError(err)}`,
+            WX_IMAGE_DECODE_ERROR_CODES.TIMEOUT,
+            err,
+          ));
+          return;
         }
       }
     }
@@ -545,9 +584,11 @@ function loadWxImage(wx, src, options) {
     // Resolve on the next microtask once; finishResolve is double-resolve guarded.
     Promise.resolve().then(() => {
       if (settled) return;
-      let complete = false;
-      try { complete = image.complete === true; } catch { complete = false; }
-      if (complete || hasSynchronousDimensions(image)) finishResolve();
+      try {
+        if (image.complete === true || hasSynchronousDimensions(image)) finishResolve();
+      } catch (err) {
+        finishReject(err);
+      }
     });
   });
 }
@@ -564,8 +605,12 @@ function extractSvgTextFromDataUri(text) {
   if (header.includes(';base64')) return utf8DecodeBytes(base64ToBytes(payload));
   try {
     return decodeURIComponent(payload);
-  } catch {
-    return payload;
+  } catch (err) {
+    throw new WxImageDecodeError(
+      `decodeWxImage: malformed percent-encoded SVG data URI: ${describeError(err)}`,
+      WX_IMAGE_DECODE_ERROR_CODES.SVG_DECODE_FAILED,
+      err,
+    );
   }
 }
 
@@ -627,12 +672,9 @@ async function decodeStringSource(wx, text, options) {
     try {
       return await loadWxImage(wx, text, options);
     } catch (err) {
-      if (typeof options.svgToPng === 'function' && err && err.code === WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED) {
-        return decodeSvgWithConverter(wx, extractSvgTextFromDataUri(text), options, 'data-uri');
-      }
       if (err instanceof WxImageDecodeError && err.code === WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED) {
         throw new WxImageDecodeError(
-          `decodeWxImage: wx.createImage rejected SVG data URI (${describeError(err)}); pass options.svgToPng to rasterize SVG markup to PNG`,
+          `decodeWxImage: wx.createImage rejected SVG data URI (${describeError(err)})`,
           WX_IMAGE_DECODE_ERROR_CODES.SVG_DECODE_FAILED,
           err.cause !== undefined ? err.cause : err,
         );
@@ -648,19 +690,17 @@ async function decodeRasterBytes(wx, bytes, kind, options) {
   const ext = EXT_BY_KIND[kind];
   let temp = null;
   let src;
-  if (options.writeTempFile !== false) {
-    temp = await tryWriteTempFile(wx, bytes, ext, options);
-  }
-  if (temp) {
-    src = temp.filePath;
-  } else {
+  if (options.writeTempFile === false) {
     src = `data:${mime};base64,${bytesToBase64(bytes)}`;
+  } else {
+    temp = await writeTempFile(wx, bytes, ext, options);
+    src = temp.filePath;
   }
   try {
     return await loadWxImage(wx, src, options);
   } finally {
     if (temp && options.cleanupTempFile === true) {
-      cleanupTempFile(temp.fs, temp.filePath);
+      await cleanupTempFile(temp.fs, temp.filePath);
     }
   }
 }
@@ -681,12 +721,9 @@ async function decodeFromBytes(wx, bytes, options, state) {
     try {
       return await loadWxImage(wx, dataUri, options);
     } catch (err) {
-      if (typeof options.svgToPng === 'function' && err && err.code === WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED) {
-        return decodeSvgWithConverter(wx, utf8DecodeBytes(bytes), options, 'bytes');
-      }
       if (err instanceof WxImageDecodeError && err.code === WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED) {
         throw new WxImageDecodeError(
-          `decodeWxImage: wx.createImage rejected SVG data URI (${describeError(err)}); pass options.svgToPng to rasterize SVG markup to PNG`,
+          `decodeWxImage: wx.createImage rejected SVG data URI (${describeError(err)})`,
           WX_IMAGE_DECODE_ERROR_CODES.SVG_DECODE_FAILED,
           err.cause !== undefined ? err.cause : err,
         );
