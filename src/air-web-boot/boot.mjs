@@ -888,9 +888,14 @@ function resolveBootAssetUrl(baseUrl, ref) {
   if (/^[a-z][a-z0-9+.-]*:/i.test(raw) || raw.startsWith('//')) return raw;
   const base = typeof baseUrl === 'string' && baseUrl.length > 0 ? baseUrl : null;
   if (typeof URL === 'function' && base !== null) {
-    try {
-      return new URL(raw, base).href;
-    } catch { /* fall back to string resolution */ }
+    if (typeof URL.canParse !== 'function') {
+      try {
+        return new URL(raw, base).href;
+      } catch (err) {
+        throw airWebBootError(CODES.INVALID_OPTIONS, `air-web-boot: cannot resolve asset URL ${raw} against ${base}: ${errorMessage(err)}`, { cause: err });
+      }
+    }
+    if (URL.canParse(raw, base)) return new URL(raw, base).href;
   }
   const clean = base === null ? '' : base.split('#')[0].split('?')[0];
   const slash = clean.lastIndexOf('/');
@@ -947,7 +952,11 @@ function validateFactoryInput(input) {
       try {
         return validatePlatform(input.host);
       } catch (err) {
-        return { ok: false, missing: [], error: err };
+        throw airWebBootError(
+          CODES.HOST_INVALID,
+          `createAirGameBoot: injected host platform is invalid: ${errorMessage(err)}`,
+          { missing: [], cause: err },
+        );
       }
     })();
     if (!check.ok) {
@@ -1380,7 +1389,11 @@ function validateFactoryInput(input) {
     if (!source || typeof source !== 'object') return false;
     for (const key of keys) {
       let value;
-      try { value = source[key]; } catch { value = undefined; }
+      try {
+        value = source[key];
+      } catch (err) {
+        throw airWebBootError(CODES.INVALID_OPTIONS, `createAirGameBoot: failed to read option ${key}: ${errorMessage(err)}`, { cause: err });
+      }
       if (value !== undefined && value !== null) return true;
     }
     return false;
@@ -1571,16 +1584,14 @@ function attachHostFocusTracking(doc, env) {
     const win = env && env.window ? env.window : null;
     const hostDoc = (win && win.document) ? win.document : (env && env.realDocument ? env.realDocument : null);
     if (typeof doc._setFocused === 'function' && hostDoc && typeof hostDoc.hasFocus === 'function') {
-      try { doc._setFocused(hostDoc.hasFocus() === true); } catch { /* host read failed */ }
+      doc._setFocused(hostDoc.hasFocus() === true);
     }
-    const onWindowFocus = () => { try { doc._setFocused(true); } catch { /* noop */ } };
-    const onWindowBlur = () => { try { doc._setFocused(false); } catch { /* noop */ } };
+    const onWindowFocus = () => { doc._setFocused(true); };
+    const onWindowBlur = () => { doc._setFocused(false); };
     const onVisibility = () => {
-      try {
-        if (hostDoc && hostDoc.visibilityState === 'hidden') { doc._setFocused(false); return; }
-        if (hostDoc && typeof hostDoc.hasFocus === 'function') { doc._setFocused(hostDoc.hasFocus() === true); return; }
-        doc._setFocused(true);
-      } catch { /* noop */ }
+      if (hostDoc && hostDoc.visibilityState === 'hidden') { doc._setFocused(false); return; }
+      if (hostDoc && typeof hostDoc.hasFocus === 'function') { doc._setFocused(hostDoc.hasFocus() === true); return; }
+      doc._setFocused(true);
     };
     if (win && typeof win.addEventListener === 'function' && typeof win.removeEventListener === 'function') {
       win.addEventListener('focus', onWindowFocus);
@@ -1592,11 +1603,17 @@ function attachHostFocusTracking(doc, env) {
       hostDoc.addEventListener('visibilitychange', onVisibility);
       cleanups.push(() => hostDoc.removeEventListener('visibilitychange', onVisibility));
     }
-  } catch { /* host globals unavailable: keep default hasFocus=true */ }
+  } catch (err) {
+    throw airWebBootError(CODES.HOST_FAILED, `air-web-boot: host focus tracking failed: ${errorMessage(err)}`, { cause: err });
+  }
   if (!cleanups.length) return null;
   return () => {
     for (const off of cleanups) {
-      try { off(); } catch { /* best effort */ }
+      try {
+        off();
+      } catch (err) {
+        throw airWebBootError(CODES.HOST_FAILED, `air-web-boot: focus listener cleanup failed: ${errorMessage(err)}`, { cause: err });
+      }
     }
   };
 }
@@ -1650,7 +1667,11 @@ function racePrelinkFastBudget(donePromise, budgetMs = FAST_PRELINK_RACE_BUDGET_
     budgetPromise,
   ]).then((result) => {
     if (timerId !== null && ct) {
-      try { ct(timerId); } catch { /* best-effort timer cleanup */ }
+      try {
+        ct(timerId);
+      } catch (err) {
+        throw airWebBootError(CODES.HOST_FAILED, `air-web-boot: prelink budget timer cleanup failed: ${errorMessage(err)}`, { cause: err });
+      }
       timerId = null;
     }
     return result;
@@ -2067,9 +2088,10 @@ export function createAirGameBoot(input = {}) {
   }
 
   // M640: one boot-level virtual clock. The source chain below is evaluated
-  // only through the clock: in live mode (default) `now()` is a pass-through
-  // (identical values to the previous direct chain, including the 0 fallback
-  // and tolerance of throwing/NaN sources); `tick()` additionally records
+  // only through the clock: in live mode (default) `now()` is a pass-through;
+  // throwing sources propagate (createBootClock wraps them typed with cause)
+  // and non-finite readings yield null so createBootClock fails closed with
+  // AIR_WEB_BOOT_CLOCK_SOURCE_INVALID. `tick()` additionally records
   // the instant and clamps rewinding candidates. With
   // `options.virtualTime` the clock is pinned so `now()` returns the tick
   // instant and screenshot/present harnesses can scrub deterministically
@@ -2077,51 +2099,28 @@ export function createAirGameBoot(input = {}) {
   function readClockSource() {
     const clockOption = cfg.clockOption;
     if (typeof clockOption === 'function') {
-      try {
-        const v = clockOption();
-        if (typeof v === 'number' && Number.isFinite(v)) return v;
-      } catch {
-        // fall through
-      }
-    } else if (clockOption && typeof clockOption.now === 'function') {
-      try {
-        const v = clockOption.now();
-        if (typeof v === 'number' && Number.isFinite(v)) return v;
-      } catch {
-        // fall through
-      }
+      const v = clockOption();
+      return typeof v === 'number' && Number.isFinite(v) ? v : null;
+    }
+    if (clockOption && typeof clockOption.now === 'function') {
+      const v = clockOption.now();
+      return typeof v === 'number' && Number.isFinite(v) ? v : null;
     }
     if (typeof options.now === 'function') {
-      try {
-        const v = options.now();
-        if (typeof v === 'number' && Number.isFinite(v)) return v;
-      } catch {
-        // fall through
-      }
+      const v = options.now();
+      return typeof v === 'number' && Number.isFinite(v) ? v : null;
     }
     if (typeof deps.now === 'function') {
-      try {
-        const v = deps.now();
-        if (typeof v === 'number' && Number.isFinite(v)) return v;
-      } catch {
-        // fall through
-      }
+      const v = deps.now();
+      return typeof v === 'number' && Number.isFinite(v) ? v : null;
     }
     if (host && typeof host.now === 'function') {
-      try {
-        const v = host.now();
-        if (typeof v === 'number' && Number.isFinite(v)) return v;
-      } catch {
-        // fall through
-      }
+      const v = host.now();
+      return typeof v === 'number' && Number.isFinite(v) ? v : null;
     }
     if (env && env.performance && typeof env.performance.now === 'function') {
-      try {
-        const v = env.performance.now();
-        if (typeof v === 'number' && Number.isFinite(v)) return v;
-      } catch {
-        // fall through
-      }
+      const v = env.performance.now();
+      return typeof v === 'number' && Number.isFinite(v) ? v : null;
     }
     return null;
   }
