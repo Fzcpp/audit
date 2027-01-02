@@ -1257,16 +1257,12 @@ export function resolveInlineCoreAdapter() {
   }
   if (isAdapterInstance(source)) return source;
   const cached = adapterCache.get(source);
-  if (cached) {
-    if (cached.error) throw cached.error;
-    return cached.adapter;
-  }
-  let adapter = null;
-  let error = null;
+  if (cached) return cached;
+  let adapter;
   try {
     adapter = createInlineCoreAdapter(source);
   } catch (err) {
-    error = err instanceof InlineCoreAdapterError
+    throw err instanceof InlineCoreAdapterError
       ? err
       : new InlineCoreAdapterError(
         INLINE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
@@ -1274,7 +1270,6 @@ export function resolveInlineCoreAdapter() {
         { cause: err, reason: 'binding-rejected' },
       );
   }
-  adapterCache.set(source, { adapter, error });
-  if (error) throw error;
+  adapterCache.set(source, adapter);
   return adapter;
 }

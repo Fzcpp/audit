@@ -118,12 +118,7 @@ export function createFrameScheduler(options = EMPTY_OPTIONS) {
     const handle = frameHandle;
     frameHandle = null;
     if (handle !== null && handle !== undefined && cancelFrame) {
-      try {
-        cancelFrame(handle);
-      } catch (_cancelError) {
-        // Cancellation is best-effort: pending state is already cleared, so a
-        // throwing host cancel must not wedge stop()/takePending() callers.
-      }
+      cancelFrame(handle);
     }
     return handle;
   }

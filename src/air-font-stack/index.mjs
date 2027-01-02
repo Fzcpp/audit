@@ -1642,28 +1642,15 @@ export function createFontStack(options = {}) {
    * selectors, ZWJ sequences, skin-tone modifiers and RI pairs are never
    * torn from their base. Iterative over clusters (no recursion depth on
    * long text); async only when byte loading / the detector is async.
-   * Unknown coverage (unsupported cmap / unavailable bytes) is treated as
-   * covered by the chain head, so segmentation never throws on hostile
-   * bytes.
+   * Coverage probe failures (unsupported cmap, corrupt/unavailable bytes,
+   * font load failures) propagate fail-closed.
    */
   function segmentRuns(cssFamilyList, matchOptions, text) {
     const points = decodeTextCodePoints(text);
     if (points.length === 0) return [];
     const chain = coverageChain(cssFamilyList, matchOptions);
     const head = chain.length > 0 ? chain[0] : null;
-    const verdict = (face, cp) => {
-      try {
-        return cachedCoverage(face, cp);
-      } catch (err) {
-        const code = err && err.code;
-        if (code === FONT_STACK_ERROR.UNSUPPORTED_CMAP || code === FONT_STACK_ERROR.INVALID_FONT_BYTES
-          || code === FONT_STACK_ERROR.CMAP_UNAVAILABLE || code === FONT_STACK_ERROR.INVALID_FACE
-          || code === FONT_STACK_ERROR.FONT_LOAD_FAILED) {
-          return true;
-        }
-        throw err;
-      }
-    };
+    const verdict = (face, cp) => cachedCoverage(face, cp);
     const tracker = createStackGraphemeTracker();
     const clusters = [];
     for (const point of points) {
