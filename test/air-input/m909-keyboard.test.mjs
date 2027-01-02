@@ -456,7 +456,7 @@ test('M909 K12: stopImmediatePropagation halts same-target listeners; throwing l
 });
 
 // --- K13: hostile inputs never crash internal state ---
-test('M909 K13: hostile inputs (missing fields, NaN, throwing getters, cycles) never crash', () => {
+test('M909 K13: missing/NaN/cyclic inputs safe; ADR-037 throwing key getter fails closed typed', () => {
   const d = scene('<button id="b1">1</button>');
   const b1 = d.getElementById('b1');
   const bridge = createAirInputBridge({ doc: d, getLayoutOf: () => null });
@@ -466,11 +466,16 @@ test('M909 K13: hostile inputs (missing fields, NaN, throwing getters, cycles) n
   assert.doesNotThrow(() => bridge.handleInput({ type: 'keydown', timeStamp: 1000 }));
   assert.doesNotThrow(() => bridge.handleInput({ type: 'keydown', key: 123, code: null, keyCode: 'x', timeStamp: NaN }));
   assert.doesNotThrow(() => bridge.handleInput({ type: 'keyup', key: 'a', code: 'KeyA', repeat: 'yes' }));
-  assert.doesNotThrow(() => bridge.handleInput({
+  log.length = 0;
+  assert.throws(() => bridge.handleInput({
     type: 'keydown',
     get key() { throw new Error('hostile getter'); },
     timeStamp: 1000,
-  }));
+  }), (err) => {
+    assert.equal(err.code, 'AIR_INPUT_EVENT_FIELD_READ_FAILED');
+    assert.equal(err.cause.message, 'hostile getter');
+    return true;
+  });
   const cyclic = { type: 'keydown', key: 'c', code: 'KeyC', timeStamp: 1000 };
   cyclic.self = cyclic;
   assert.doesNotThrow(() => bridge.handleInput(cyclic));
@@ -562,8 +567,8 @@ test('M909 K17: held key auto-repeat synthesizes keypress per repeat; first pres
   bridge.dispose();
 });
 
-// --- K18 (r2 P1): throwing legacy-field getters cannot crash handleInput ---
-test('M909 K18: throwing keyCode/which/charCode/location getters are read via safeField', () => {
+// --- K18 (ADR-037): throwing legacy-field getters fail closed (no fallback keyCode) ---
+test('M909 K18: throwing keyCode/which/charCode/location getters propagate typed AIR_INPUT_EVENT_FIELD_READ_FAILED', () => {
   const d = scene('<button id="b1">1</button>');
   const b1 = d.getElementById('b1');
   const bridge = createAirInputBridge({ doc: d, getLayoutOf: () => null });
@@ -571,15 +576,22 @@ test('M909 K18: throwing keyCode/which/charCode/location getters are read via sa
   const log = [];
   capture(b1, ['keydown'], log);
   for (const field of ['keyCode', 'which', 'charCode', 'location']) {
-    assert.doesNotThrow(() => bridge.handleInput({
+    assert.throws(() => bridge.handleInput({
       type: 'keydown',
       key: 'w',
       code: 'KeyW',
       timeStamp: 1000,
       get [field]() { throw new Error(`boom-${field}`); },
-    }), `throwing ${field} getter must not escape handleInput`);
-    assert.equal(log.at(-1).keyCode, 87, `${field} throws -> derived keyCode`);
-    up(bridge, { key: 'w', code: 'KeyW' }, 1005);
+    }), (err) => {
+      assert.equal(err.name, 'AirInputBridgeError');
+      assert.equal(err.code, 'AIR_INPUT_EVENT_FIELD_READ_FAILED');
+      assert.equal(err.cause.message, `boom-${field}`);
+      return true;
+    });
+    assert.equal(log.length, 0, `throwing ${field} getter must abort before dispatch`);
+    const st = bridge.getState();
+    assert.equal(st.stats.errors, field === 'keyCode' ? 1 : st.stats.errors);
+    assert.ok(st.stats.lastError && st.stats.lastError.code === 'AIR_INPUT_EVENT_FIELD_READ_FAILED');
     log.length = 0;
   }
   bridge.dispose();

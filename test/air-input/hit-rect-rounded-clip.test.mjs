@@ -1124,11 +1124,22 @@ test('KT16-12 adapter fault injection on non-writable wasm exports: typed errors
     const faultedCore = { exports: wrappedExports({ air_hit_test: () => HIT_CORE_STATUS.NON_FINITE_POINT }), memory: CORE.exports.memory };
     const bridge = createAirInputBridge({ doc: d, core: faultedCore, getLayoutOf: layout });
     try {
-      bridge.handleInput({ type: 'pointerdown', x: 50, y: 50, button: 0, buttons: 1, pointerId: 1, pointerType: 'mouse', timeStamp: 1000 });
+      // ADR-037: typed kernel fault is recorded into hitTestErrors + lastHitTestError
+      // AND thrown fail-closed (never silently swallowed into a miss).
+      assert.throws(() => {
+        bridge.handleInput({ type: 'pointerdown', x: 50, y: 50, button: 0, buttons: 1, pointerId: 1, pointerType: 'mouse', timeStamp: 1000 });
+      }, (err) => {
+        assert.equal(err.name, 'AirInputBridgeError');
+        assert.equal(err.code, 'AIR_INPUT_HIT_TEST_FAILED');
+        assert.ok(err.cause, 'typed cause preserved');
+        return true;
+      });
       const stats = bridge.getState().stats;
       assert.equal(stats.hitTests, 1);
       assert.equal(stats.hits, 0, 'faulted kernel must not report a hit');
       assert.equal(stats.hitTestErrors, 1, 'fault increments hitTestErrors');
+      assert.ok(stats.lastHitTestError && stats.lastHitTestError.code === 'AIR_INPUT_HIT_TEST_FAILED');
+      assert.ok(stats.lastError === stats.lastHitTestError, 'typed error recorded in lastError channel');
     } finally {
       bridge.dispose();
     }

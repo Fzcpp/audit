@@ -403,7 +403,7 @@ test('M960 touch-action gesture scroll takeover clears baseline on cancel and re
   h.bridge.dispose();
 });
 
-test('M960 hostile getters, hostile listeners mutating events, and re-entrant reads never throw', () => {
+test('M960 ADR-037 hostile getters route typed errors to host error channel / fail-closed throws', () => {
   const h = scene();
   const seen = [];
   h.d.addEventListener('pointermove', (e) => {
@@ -426,12 +426,28 @@ test('M960 hostile getters, hostile listeners mutating events, and re-entrant re
     get clientX() { throw new Error('evil clientX'); },
     get movementX() { throw new Error('evil movementX'); },
   };
-  assert.doesNotThrow(() => h.bridge.handleInput(hostileRaw));
+  // ADR-037: hostile clientX getter throws when viewportToDocument mapping (which
+  // receives raw event) or snapshot reads it; default mapping without viewportToDocument
+  // does not touch raw clientX once x is present, so e.getCoalescedEvents() snapshot
+  // fails closed on the throwing own getter instead of skipping it.
+  // ADR-037: hostile clientX getter throws typed fail-closed error (never ignored to undefined).
+  assert.throws(() => h.bridge.handleInput({ type: 'pointermove', timeStamp: 10, get clientX() { throw new Error('evil clientX'); } }), (err) => {
+    assert.equal(err.code, 'AIR_INPUT_EVENT_FIELD_READ_FAILED');
+    assert.equal(err.cause.message, 'evil clientX');
+    return true;
+  });
+  // Also fails closed with typed cause when viewportToDocument reads raw clientX.
+  const h2 = makeHarness({ bridge: { viewportToDocument: (x, y, { event }) => event.clientX + y } });
+  assert.throws(() => h2.bridge.handleInput(hostileRaw), (err) => {
+    assert.equal(err.name, 'AirInputBridgeError');
+    assert.equal(err.code, 'AIR_INPUT_VIEWPORT_MAP_FAILED');
+    assert.equal(err.cause.message, 'evil clientX');
+    return true;
+  });
+  h2.bridge.dispose();
   assert.doesNotThrow(() => h.bridge.handleInput(p('pointermove', 30, 35, { pointerId: 3, timeStamp: 20 })));
-  assert.equal(seen.length, 2);
-  assert.equal(seen[0].clientX, 10, 'hostile clientX getter ignored, x used');
-  assert.deepEqual([seen[0].clientX, seen[0].clientY], [10, 20]);
-  assert.deepEqual([seen[1].clientX, seen[1].clientY], [30, 35]);
+  assert.equal(seen.length, 1);
+  assert.deepEqual([seen[0].clientX, seen[0].clientY], [30, 35]);
 
   // Frozen event-like object handled without throwing even if snapshot internals freeze.
   const frozenRaw = Object.freeze({ type: 'pointerdown', x: 5, y: 6, pointerId: 4, pointerType: 'pen', timeStamp: 30 });
