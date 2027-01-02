@@ -142,7 +142,7 @@ function copyDraws(env, from = 0) {
 function runArmWithResult(createPass, items, callExtra = {}) {
   const { env, pool } = makeEnv();
   const pass = createPass({ gl: env.gl, fboPool: pool });
-  const result = pass.composite({ viewport: VIEWPORT, plan: { items }, ...callExtra });
+  const result = pass.composite({ viewport: VIEWPORT, plan: { items }, levels: 2, ...callExtra });
   return {
     result,
     calls: makeCallCanonicalizer()(env.calls),
@@ -218,9 +218,9 @@ test('M941: same pass reuse across repeated composite calls stays parity-stable'
   const mk = (createPass) => {
     const { env, pool } = makeEnv();
     const pass = createPass({ gl: env.gl, fboPool: pool });
-    const first = pass.composite({ viewport: VIEWPORT, plan: { items } });
+    const first = pass.composite({ viewport: VIEWPORT, plan: { items }, levels: 2 });
     const from = env.state.drawHistory.length;
-    const second = pass.composite({ viewport: VIEWPORT, plan: { items } });
+    const second = pass.composite({ viewport: VIEWPORT, plan: { items }, levels: 2 });
     const secondDraws = copyDraws(env, from);
     return { pass, env, first, second, secondDraws, calls: makeCallCanonicalizer()(env.calls), errors: env.errors.slice(), inUse: pool.getStats().inUse };
   };

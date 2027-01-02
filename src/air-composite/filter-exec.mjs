@@ -1875,7 +1875,8 @@ function computeFilterRegion(item, context) {
   const itemAlgorithm = normalizeAlgorithm(algorithmRes.value !== undefined ? algorithmRes.value : algorithm);
   const levelsRes = safeGetValue(item, 'levels');
   if (!levelsRes.ok) throw invalidItemFromGet(label, "item field 'levels'", levelsRes, item);
-  const itemLevels = normalizeLevels(levelsRes.value !== undefined ? levelsRes.value : levels);
+  const itemLevelsExplicit = levelsRes.value !== undefined && levelsRes.value !== null;
+  const itemLevels = normalizeLevels(itemLevelsExplicit ? levelsRes.value : levels);
 
   const geo = {
     bounds: boundsCss,
@@ -1905,6 +1906,7 @@ function computeFilterRegion(item, context) {
     blocked: filter.blocked,
     algorithm: itemAlgorithm,
     levels: itemLevels,
+    levelsExplicit: itemLevelsExplicit || context?.levelsExplicit === true,
     skipped,
     reason,
   };
@@ -2272,20 +2274,21 @@ const BLUR_TEXEL_SCRATCH = new Float64Array(2);
 const GAUSSIAN_STEP_H = [1, 0];
 const GAUSSIAN_STEP_V = [0, 1];
 
-function cachedDualKawasePasses(blurPx, levels, halfW, halfH) {
+function cachedDualKawasePasses(blurPx, levels, halfW, halfH, equivalentSigma = false) {
+  const eq = equivalentSigma === true && levels === 1;
   const cacheable = typeof blurPx === 'number' && Number.isFinite(blurPx)
     && Number.isInteger(levels) && levels >= 0;
-  if (!cacheable) return buildDualKawasePasses(blurPx, levels, { width: halfW, height: halfH });
-  const cacheKey = `${blurPx}|${levels}|${halfW}|${halfH}`;
+  if (!cacheable) return buildDualKawasePasses(blurPx, levels, { width: halfW, height: halfH }, { equivalentSigma: eq });
+  const cacheKey = `${blurPx}|${levels}|${halfW}|${halfH}|${eq ? 1 : 0}`;
   const cached = DUAL_KAWASE_PLAN_CACHE.get(cacheKey);
   if (cached !== undefined) return cached;
-  const plan = buildDualKawasePasses(blurPx, levels, { width: halfW, height: halfH });
+  const plan = buildDualKawasePasses(blurPx, levels, { width: halfW, height: halfH }, { equivalentSigma: eq });
   if (DUAL_KAWASE_PLAN_CACHE.size >= DUAL_KAWASE_PLAN_CACHE_MAX) DUAL_KAWASE_PLAN_CACHE.clear();
   DUAL_KAWASE_PLAN_CACHE.set(cacheKey, plan);
   return plan;
 }
 
-function runBlurChain(gl, programs, setU, acquireTracked, releaseTracked, state, startWorking, blurPx, algorithm, levels, windowUvClamp, earlyRelease, customBlur, baseOpts) {
+function runBlurChain(gl, programs, setU, acquireTracked, releaseTracked, state, startWorking, blurPx, algorithm, levels, windowUvClamp, earlyRelease, customBlur, baseOpts, allowEquivalentSigma = false) {
   let working = startWorking;
   let passCount = 0;
   let draws = 0;
@@ -2403,7 +2406,8 @@ function runBlurChain(gl, programs, setU, acquireTracked, releaseTracked, state,
     const halfH = Math.max(1, Math.ceil(working.logicalH / 2));
     const halfDst = drawTo('copy', halfW, halfH, working.texture, working.uvRect, null, null, undefined, null, 0, null);
     advance(halfDst, halfW, halfH);
-    const chain = cachedDualKawasePasses(blurPx, levels, halfW, halfH);
+    const eq = allowEquivalentSigma === true && levels === 2 && blurPx >= 1.5 && blurPx <= 4;
+    const chain = cachedDualKawasePasses(blurPx, eq ? 1 : levels, halfW, halfH, eq);
     for (let ci = 0; ci < chain.length; ci += 1) {
       const step = chain[ci];
       const dstW = Math.max(1, step.width !== undefined ? step.width : Math.ceil(halfW * step.scale));
@@ -2528,6 +2532,8 @@ export function createElementFilterPass(options = {}) {
       ? options.algorithm
       : (typeof options.blur === 'string' ? options.blur : (blurConfig ? blurConfig.algorithm : undefined)),
   );
+  const factoryLevelsExplicit = options.levels !== undefined
+    || Boolean(blurConfig && blurConfig.levels !== undefined);
   const factoryLevels = normalizeLevels(
     options.levels !== undefined ? options.levels : (blurConfig ? blurConfig.levels : undefined),
   );
@@ -2757,6 +2763,7 @@ export function createElementFilterPass(options = {}) {
         viewportHeight: vpInfo.height,
         algorithm: callAlgorithm,
         levels,
+        levelsExplicit: callOpts.levels !== undefined || factoryLevelsExplicit,
       };
       for (let idx = 0; idx < prepared.length; idx += 1) {
         geos[idx] = computeFilterRegion(prepared[idx].itemForRegion, geoContext);
@@ -3286,6 +3293,7 @@ export function createElementFilterPass(options = {}) {
                 // Shadow blur must never early-release the snapshot handle:
                 // the main content composite below still samples it.
                 false, null, null,
+                !geo.levelsExplicit,
               );
               itemPassCount += chained.passCount;
             }

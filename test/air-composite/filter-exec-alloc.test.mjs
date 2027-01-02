@@ -203,9 +203,9 @@ test('M798: shadow, blur and composite pass order and GL uniforms stay pinned', 
   const shadowIndex = shadowDraws[0];
   const halfW = Math.max(1, Math.ceil(rw / 2));
   const halfH = Math.max(1, Math.ceil(rh / 2));
-  const shadowChain = buildDualKawasePasses(2, 2, { width: halfW, height: halfH }).length;
+  const shadowChain = buildDualKawasePasses(2, 1, { width: halfW, height: halfH }, { equivalentSigma: true }).length;
   const contentChain = buildDualKawasePasses(itemResult.result.blurPx, 2, { width: halfW, height: halfH }).length;
-  assert.ok(shadowChain >= 4 && contentChain >= 4, 'two multi-pass kawase chains');
+  assert.ok(shadowChain === 2 && contentChain >= 4, '1-level eq shadow chain + multi-pass content kawase chain');
   assert.equal(offsets.length, shadowChain + contentChain, 'shadow + content kawase offset draws');
   assert.equal(offsets.filter((i) => i < shadowIndex).length, shadowChain, 'shadow blur chain runs before the shadow draw');
   assert.equal(offsets.filter((i) => i > shadowIndex).length, contentChain, 'content blur chain runs after the shadow draw');
