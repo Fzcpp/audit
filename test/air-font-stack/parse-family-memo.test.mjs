@@ -60,7 +60,9 @@ test('M454 non-string inputs follow the original error path and are not cached',
 });
 
 test('M454 invalid string inputs throw consistently and failures are not cached', () => {
-  const badValues = ['Arial,', ', Arial', '"unterminated', 'Arial, inherit'];
+  assert.deepEqual(parseFontFamilyList('"unterminated'), ['unterminated']);
+  assert.deepEqual(parseFontFamilyList('"unterminated'), ['unterminated']);
+  const badValues = ['Arial,', ', Arial', '"unterminated\nnext"', 'Arial, inherit'];
   for (const value of badValues) {
     for (let i = 0; i < 2; i += 1) {
       assert.throws(

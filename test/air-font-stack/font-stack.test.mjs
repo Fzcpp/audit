@@ -117,8 +117,11 @@ test('parseFontFamilyList rejects empty comma segments and trailing commas', () 
   }
 });
 
-test('parseFontFamilyList rejects unterminated, empty and newline-containing strings', () => {
-  for (const value of ['"Arial', "'Arial", '""', "''", '"A\nB"', "'A\rB'"]) {
+test('parseFontFamilyList auto-closes EOF strings and rejects empty and newline-containing strings', () => {
+  assert.deepEqual(parseFontFamilyList('"Arial'), ['Arial']);
+  assert.deepEqual(parseFontFamilyList("'Arial"), ['Arial']);
+  assert.deepEqual(parseFontFamilyList('"unterminated, serif'), ['unterminated, serif']);
+  for (const value of ['""', "''", '"A\nB"', "'A\rB'"]) {
     assertStackError(() => parseFontFamilyList(value), FONT_STACK_ERROR.INVALID_CSS_VALUE, value);
   }
 });

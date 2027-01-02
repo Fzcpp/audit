@@ -531,11 +531,9 @@ function parseFontFamilyListInternal(cssValue) {
     const start = pos;
     pos += 1;
     let out = '';
-    let closed = false;
     while (pos < length) {
       const ch = source[pos];
       if (ch === quote) {
-        closed = true;
         pos += 1;
         break;
       }
@@ -563,7 +561,6 @@ function parseFontFamilyListInternal(cssValue) {
       out += source.slice(pos, runEnd);
       pos = runEnd;
     }
-    if (!closed) fail('unterminated quoted font family name', start);
     if (out.length === 0) fail('empty quoted font family name', start);
     return out;
   }

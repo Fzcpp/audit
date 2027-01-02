@@ -621,6 +621,7 @@ function deepFreezeInner(value, visited) {
       if (!deepFreezeInner(value[keys[i]], visited)) allFrozen = false;
     }
   }
+  if (ArrayBuffer.isView(value) && value.byteLength > 0) return false;
   Object.freeze(value);
   if (!Object.isFrozen(value)) return false;
   if (allFrozen) deepFrozenValues.add(value);
