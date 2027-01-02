@@ -166,13 +166,12 @@ test('M707 F2 two elements sharing one backing canvas share a single entry and b
   assert.equal(glTexturesAlive(gl).length, 0);
 });
 
-test('M707 F3 disposed backend: previously resolved element uploads via last-known backing; never-resolved fails structured', () => {
+test('M707 F3 disposed backend: element uploads with disposed backend fail with DISPOSED, never fall back to last-known backing', () => {
   const gl = createMockGL();
   const factory = createFakeHostCanvasFactory();
   const backend = createCanvasBackend({ createHostCanvas: factory });
   const el = createVirtualCanvasElement({ width: 40, height: 40 });
   backend.getContext(el, '2d');
-  const host = backend.getHostCanvas(el);
   const presenter = createCanvasTexturePresenter({ gl });
   const untouched = createVirtualCanvasElement({ width: 40, height: 40 });
 
@@ -180,83 +179,87 @@ test('M707 F3 disposed backend: previously resolved element uploads via last-kno
   assert.equal(r1.reason, 'created');
   backend.dispose();
 
-  const r2 = presenter.upload(el, { backend, frameId: 2 });
-  assert.equal(r2.uploaded, true, 'last-known backing is re-uploaded after dispose');
-  assert.equal(r2.reason, 'uploaded');
-  assert.equal(r2.entryId, r1.entryId);
-  assert.equal(r2.handle, r1.handle);
-  assert.equal(gl.callsTo('texStorage2D').length, 1, 'no reallocation for the cached backing');
-  assert.equal(gl.callsTo('texSubImage2D').length, 2);
-  assert.equal(gl.callsTo('texSubImage2D')[1].args[6], host, 'upload reads the cached host canvas');
-
+  const assertDisposed = (err) => {
+    assert.equal(err.name, 'AirCanvasHostError');
+    assert.equal(err.code, 'ERR_AIR_CANVAS_DISPOSED');
+    assert.match(err.message, /backend has been disposed/);
+    return true;
+  };
+  assert.throws(() => presenter.upload(el, { backend, frameId: 2 }), assertDisposed);
+  assert.throws(() => presenter.upload(untouched, { backend, frameId: 2 }), assertDisposed);
   assert.throws(
-    () => presenter.upload(untouched, { backend, frameId: 2 }),
+    () => presenter.upload(el, { frameId: 2 }),
     (err) => err.code === 'ERR_AIR_CANVAS_BACKING_UNAVAILABLE',
-    'an element never resolved before dispose has no cached backing',
+    'without backend there is no last-known backing cache fallback for a virtual element',
   );
+  assert.equal(gl.callsTo('texStorage2D').length, 1, 'no reallocation on disposed backend');
+  assert.equal(gl.callsTo('texSubImage2D').length, 1, 'failed upload never touches GL again');
 });
 
-test('M707 F3 disposed backend: upload(backend) falls back to the last element seen for that backend', () => {
+test('M707 F3 disposed backend: upload(backend) shorthand fails with DISPOSED instead of using cached element', () => {
   const gl = createMockGL();
   const factory = createFakeHostCanvasFactory();
   const backend = createCanvasBackend({ createHostCanvas: factory });
   const el = createVirtualCanvasElement({ width: 30, height: 20 });
   backend.getContext(el, '2d');
-  const host = backend.getHostCanvas(el);
   const presenter = createCanvasTexturePresenter({ gl });
 
   const r1 = presenter.upload(backend, { frameId: 1 });
   assert.equal(r1.reason, 'created');
   backend.dispose();
 
-  const r2 = presenter.upload(backend, { frameId: 2 });
-  assert.equal(r2.uploaded, true, 'backend shorthand survives dispose via the remembered element + backing');
-  assert.equal(r2.entryId, r1.entryId);
-  assert.equal(r2.handle, r1.handle);
-  assert.equal(gl.callsTo('texSubImage2D')[1].args[6], host);
+  const assertDisposed = (err) => {
+    assert.equal(err.name, 'AirCanvasHostError');
+    assert.equal(err.code, 'ERR_AIR_CANVAS_DISPOSED');
+    assert.match(err.message, /backend has been disposed/);
+    return true;
+  };
+  assert.throws(() => presenter.upload(backend, { frameId: 2 }), assertDisposed);
+  assert.equal(gl.callsTo('texSubImage2D').length, 1, 'failed shorthand uploads nothing');
 
-  // A presenter that never saw the backend has no remembered element.
   const freshBackend = createCanvasBackend({ createHostCanvas: createFakeHostCanvasFactory() });
   freshBackend.dispose();
   const freshPresenter = createCanvasTexturePresenter({ gl: createMockGL() });
   assert.throws(
     () => freshPresenter.upload(freshBackend, { frameId: 1 }),
-    (err) => err.code === 'ERR_AIR_CANVAS_BACKING_UNAVAILABLE',
-    'no leaked DISPOSED and no phantom element for a backend never used before',
+    assertDisposed,
+    'never-used disposed backend also fails closed with DISPOSED',
   );
 });
 
-test('M707 F3 disposed backend: uploadAll and descriptor backend shapes degrade without leaking DISPOSED', () => {
+test('M707 F3 disposed backend: uploadAll and descriptor backend shapes fail closed with DISPOSED', () => {
   const gl = createMockGL();
   const factory = createFakeHostCanvasFactory();
   const backend = createCanvasBackend({ createHostCanvas: factory });
   const el = createVirtualCanvasElement({ width: 22, height: 14 });
   backend.getContext(el, '2d');
-  const host = backend.getHostCanvas(el);
   const presenter = createCanvasTexturePresenter({ gl });
 
   const r1 = presenter.upload({ backend }, { frameId: 1 });
   assert.equal(r1.reason, 'created');
   backend.dispose();
 
-  const viaDescriptor = presenter.upload({ backend }, { frameId: 2 });
-  assert.equal(viaDescriptor.uploaded, true, '{ backend } descriptor survives dispose via the remembered element');
-  assert.equal(viaDescriptor.entryId, r1.entryId);
-  assert.equal(gl.callsTo('texSubImage2D')[1].args[6], host);
-
-  const many = presenter.uploadAll(backend, { frameId: 3 });
-  assert.equal(many.length, 1, 'uploadAll(disposed backend) reuses the last element seen for it');
-  assert.equal(many[0].uploaded, true);
-  assert.equal(many[0].entryId, r1.entryId);
+  const assertDisposed = (err) => {
+    assert.equal(err.name, 'AirCanvasHostError');
+    assert.equal(err.code, 'ERR_AIR_CANVAS_DISPOSED');
+    assert.match(err.message, /backend has been disposed/);
+    return true;
+  };
+  assert.throws(() => presenter.upload({ backend }, { frameId: 2 }), assertDisposed);
+  assert.throws(
+    () => presenter.upload({ backend, canvasEl: el }, { frameId: 2 }),
+    assertDisposed,
+  );
+  assert.throws(() => presenter.uploadAll(backend, { frameId: 3 }), assertDisposed);
+  assert.equal(gl.callsTo('texSubImage2D').length, 1, 'no upload succeeded against the disposed backend');
 
   const freshBackend = createCanvasBackend({ createHostCanvas: createFakeHostCanvasFactory() });
   freshBackend.dispose();
   const freshPresenter = createCanvasTexturePresenter({ gl: createMockGL() });
-  assert.deepEqual(freshPresenter.uploadAll(freshBackend, { frameId: 1 }), [], 'never-used disposed backend uploads nothing, no DISPOSED leak');
+  assert.throws(() => freshPresenter.uploadAll(freshBackend, { frameId: 1 }), assertDisposed);
   assert.throws(
     () => freshPresenter.upload({ backend: freshBackend }, { frameId: 1 }),
-    (err) => err.code === 'ERR_AIR_CANVAS_BACKING_UNAVAILABLE',
-    'never-used disposed backend descriptor fails structured, no DISPOSED leak',
+    assertDisposed,
   );
 });
 

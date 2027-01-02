@@ -984,16 +984,41 @@ test('M943 enhanceContext:true tracks dirty rects with exact version parity', ()
   assert.deepEqual(Uint8ClampedArray.from(tex.pixels), referencePixels(backend.getHostCanvas(el)));
 });
 
-test('M943 unreadable dirty pixels (getImageData throws or wrong size) fall back to full upload', () => {
-  for (const mode of ['throw', 'wrong-size']) {
+test('M943 unreadable dirty pixels fail closed: getImageData throw rejects upload, wrong size falls back to full upload', () => {
+  {
     const gl = createPixelMockGL();
     const backend = createCanvasBackend({
-      createHostCanvas: (w, h) => {
-        const c = createPixelHostCanvas(w, h);
-        const rawGetImageData = () => {};
-        void rawGetImageData;
-        return c;
+      createHostCanvas: (w, h) => createPixelHostCanvas(w, h),
+    });
+    const el = createVirtualCanvasElement({ width: 50, height: 40 });
+    const ctx = backend.getContext(el, '2d');
+    const presenter = createCanvasTexturePresenter({ gl, backend });
+    presenter.upload(el, { backend });
+
+    const rawCtx = backend.getRawContext2D(el);
+    rawCtx.getImageData = () => { throw new Error('security/tainted'); };
+
+    ctx.fillStyle = '#ff0000';
+    ctx.fillRect(5, 6, 8, 9);
+    gl.resetCalls();
+    assert.throws(
+      () => presenter.upload(el, { backend }),
+      (err) => {
+        assert.equal(err.name, 'AirCanvasHostError');
+        assert.equal(err.code, 'ERR_AIR_CANVAS_UPLOAD_FAILED');
+        assert.ok(err.cause instanceof Error);
+        assert.match(err.cause.message, /security\/tainted/);
+        return true;
       },
+    );
+    assert.equal(gl.callsTo('texSubImage2D').length, 0, 'no fallback or sub-rect GL upload after getImageData throws');
+    assert.deepEqual(backend.peekDirtyRect(el), { x: 5, y: 6, width: 8, height: 9 }, 'dirty box stays dirty after failed upload');
+  }
+
+  {
+    const gl = createPixelMockGL();
+    const backend = createCanvasBackend({
+      createHostCanvas: (w, h) => createPixelHostCanvas(w, h),
     });
     const el = createVirtualCanvasElement({ width: 50, height: 40 });
     const ctx = backend.getContext(el, '2d');
@@ -1002,15 +1027,15 @@ test('M943 unreadable dirty pixels (getImageData throws or wrong size) fall back
     presenter.upload(el, { backend });
 
     const rawCtx = backend.getRawContext2D(el);
-    rawCtx.getImageData = mode === 'throw'
-      ? () => { throw new Error('security/tainted'); }
-      : (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w + 1, height: h });
+    rawCtx.getImageData = (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w + 1, height: h });
 
     ctx.fillStyle = '#ff0000';
     ctx.fillRect(5, 6, 8, 9);
+    gl.resetCalls();
     const res = presenter.upload(el, { backend });
     assert.equal(res.uploaded, true);
-    assert.equal(res.dirtyRect, undefined, 'fallback uses full upload');
+    assert.equal(res.dirtyRect, undefined, 'mismatched patch falls back to full upload');
+    assert.equal(gl.callsTo('texSubImage2D').length, 1, 'exactly one full upload issued');
     assert.equal(backend.peekDirtyRect(el), null, 'successful full upload resets dirty');
     const tex = gl.textures.filter((t) => !t.deleted).at(-1);
     assert.deepEqual(Uint8ClampedArray.from(tex.pixels), referencePixels(host));
