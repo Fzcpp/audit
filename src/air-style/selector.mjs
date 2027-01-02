@@ -2180,11 +2180,15 @@ function isSelectorObject(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
-function readSelectorProp(target, key) {
+function readSelectorProp(target, key, label, code, details = {}) {
   try {
-    return { ok: true, value: target[key] };
-  } catch (error) {
-    return { ok: false, error };
+    return target[key];
+  } catch (err) {
+    throw new SelectorKernelError(
+      `${label} threw: ${selectorErrorText(err)}`,
+      code,
+      { ...details, cause: err },
+    );
   }
 }
 
@@ -2214,22 +2218,21 @@ function selectorMemoryBuffer(memory) {
       { reason: 'not-memory' },
     );
   }
-  const res = readSelectorProp(memory, 'buffer');
-  if (!res.ok) {
-    throw new SelectorKernelError(
-      `selector kernel: memory.buffer getter threw: ${selectorErrorText(res.error)}`,
-      SELECTOR_KERNEL_ERROR.INVALID_MEMORY,
-      { reason: 'buffer-getter', cause: res.error },
-    );
-  }
-  if (!isSelectorArrayBuffer(res.value)) {
+  const buffer = readSelectorProp(
+    memory,
+    'buffer',
+    'selector kernel: memory.buffer getter',
+    SELECTOR_KERNEL_ERROR.INVALID_MEMORY,
+    { reason: 'buffer-getter' },
+  );
+  if (!isSelectorArrayBuffer(buffer)) {
     throw new SelectorKernelError(
       'selector kernel: memory.buffer must be a non-empty ArrayBuffer',
       SELECTOR_KERNEL_ERROR.INVALID_MEMORY,
       { reason: 'invalid-buffer' },
     );
   }
-  return res.value;
+  return buffer;
 }
 
 function encodeSelectorUtf8(text) {
@@ -2606,16 +2609,15 @@ function inspectSelectorKernelExports(exportsObj) {
   const functions = {};
   const missing = [];
   for (const name of SELECTOR_KERNEL_FUNCTION_EXPORTS) {
-    const res = readSelectorProp(exportsObj, name);
-    if (!res.ok) {
-      throw new SelectorKernelError(
-        `selector kernel: reading exports.${name} threw: ${selectorErrorText(res.error)}`,
-        SELECTOR_KERNEL_ERROR.INVALID_EXPORTS,
-        { exportName: name, cause: res.error },
-      );
-    }
-    if (typeof res.value !== 'function') missing.push(name);
-    else functions[name] = res.value;
+    const value = readSelectorProp(
+      exportsObj,
+      name,
+      `selector kernel: reading exports.${name}`,
+      SELECTOR_KERNEL_ERROR.INVALID_EXPORTS,
+      { exportName: name },
+    );
+    if (typeof value !== 'function') missing.push(name);
+    else functions[name] = value;
   }
   return { present: missing.length === 0, missing, functions };
 }
@@ -2647,81 +2649,74 @@ function readSelectorKernelBinding(options) {
   }
   let container = options;
   let source = 'rawExports';
-  let exportsRes = readSelectorProp(container, 'exports');
-  if (!exportsRes.ok) {
-    throw new SelectorKernelError(
-      `selector parser: options.exports getter threw: ${selectorErrorText(exportsRes.error)}`,
-      SELECTOR_KERNEL_ERROR.INVALID_OPTIONS,
-      { key: 'exports', cause: exportsRes.error },
-    );
-  }
-  if (exportsRes.value !== undefined) {
+  let exportsValue = readSelectorProp(
+    container,
+    'exports',
+    'selector parser: options.exports getter',
+    SELECTOR_KERNEL_ERROR.INVALID_OPTIONS,
+    { key: 'exports' },
+  );
+  if (exportsValue !== undefined) {
     source = 'exports';
   }
-  if (exportsRes.value === undefined) {
+  if (exportsValue === undefined) {
     for (const key of SELECTOR_KERNEL_BINDING_WRAPPER_KEYS) {
-      const res = readSelectorProp(container, key);
-      if (!res.ok) {
-        throw new SelectorKernelError(
-          `selector parser: options.${key} getter threw: ${selectorErrorText(res.error)}`,
-          SELECTOR_KERNEL_ERROR.INVALID_OPTIONS,
-          { key, cause: res.error },
-        );
-      }
-      if (res.value !== undefined) {
-        if (!isSelectorObject(res.value)) {
+      const value = readSelectorProp(
+        container,
+        key,
+        `selector parser: options.${key} getter`,
+        SELECTOR_KERNEL_ERROR.INVALID_OPTIONS,
+        { key },
+      );
+      if (value !== undefined) {
+        if (!isSelectorObject(value)) {
           throw new SelectorKernelError(
-            `selector parser: options.${key} must be an object (received ${typeof res.value})`,
+            `selector parser: options.${key} must be an object (received ${typeof value})`,
             SELECTOR_KERNEL_ERROR.INVALID_OPTIONS,
             { key },
           );
         }
-        container = res.value;
+        container = value;
         source = key;
-        exportsRes = readSelectorProp(container, 'exports');
-        if (!exportsRes.ok) {
-          throw new SelectorKernelError(
-            `selector parser: options.${key}.exports getter threw: ${selectorErrorText(exportsRes.error)}`,
-            SELECTOR_KERNEL_ERROR.INVALID_OPTIONS,
-            { key: `${key}.exports`, cause: exportsRes.error },
-          );
-        }
+        exportsValue = readSelectorProp(
+          container,
+          'exports',
+          `selector parser: options.${key}.exports getter`,
+          SELECTOR_KERNEL_ERROR.INVALID_OPTIONS,
+          { key: `${key}.exports` },
+        );
         break;
       }
     }
   }
   let exportsObj;
-  if (exportsRes.value !== undefined) {
-    if (!isSelectorObject(exportsRes.value)) {
+  if (exportsValue !== undefined) {
+    if (!isSelectorObject(exportsValue)) {
       throw new SelectorKernelError(
-        `selector parser: exports must be an object (received ${typeof exportsRes.value})`,
+        `selector parser: exports must be an object (received ${typeof exportsValue})`,
         SELECTOR_KERNEL_ERROR.INVALID_EXPORTS,
         { reason: 'not-object' },
       );
     }
-    exportsObj = exportsRes.value;
+    exportsObj = exportsValue;
   } else {
     exportsObj = container;
   }
-  const memRes = readSelectorProp(container, 'memory');
-  if (!memRes.ok) {
-    throw new SelectorKernelError(
-      `selector parser: memory getter threw: ${selectorErrorText(memRes.error)}`,
-      SELECTOR_KERNEL_ERROR.INVALID_MEMORY,
-      { reason: 'memory-getter', cause: memRes.error },
-    );
-  }
-  let memory = memRes.value;
+  let memory = readSelectorProp(
+    container,
+    'memory',
+    'selector parser: memory getter',
+    SELECTOR_KERNEL_ERROR.INVALID_MEMORY,
+    { reason: 'memory-getter' },
+  );
   if (memory === undefined && exportsObj !== container) {
-    const exportsMemRes = readSelectorProp(exportsObj, 'memory');
-    if (!exportsMemRes.ok) {
-      throw new SelectorKernelError(
-        `selector parser: exports.memory getter threw: ${selectorErrorText(exportsMemRes.error)}`,
-        SELECTOR_KERNEL_ERROR.INVALID_MEMORY,
-        { reason: 'exports-memory-getter', cause: exportsMemRes.error },
-      );
-    }
-    memory = exportsMemRes.value;
+    memory = readSelectorProp(
+      exportsObj,
+      'memory',
+      'selector parser: exports.memory getter',
+      SELECTOR_KERNEL_ERROR.INVALID_MEMORY,
+      { reason: 'exports-memory-getter' },
+    );
   }
   return { exports: exportsObj, memory, source };
 }
@@ -2742,16 +2737,15 @@ function makeSelectorKernelParser(exportsObj, memory, source) {
   // Style slot through the same staging pair as register_rules/set_tree.
   const missingStaging = [];
   for (const name of ['air_style_input_ensure', 'air_style_input_ptr']) {
-    const res = readSelectorProp(exportsObj, name);
-    if (!res.ok) {
-      throw new SelectorKernelError(
-        `selector kernel: reading exports.${name} threw: ${selectorErrorText(res.error)}`,
-        SELECTOR_KERNEL_ERROR.INVALID_EXPORTS,
-        { exportName: name, cause: res.error },
-      );
-    }
-    if (typeof res.value !== 'function') missingStaging.push(name);
-    else fns[name] = res.value;
+    const value = readSelectorProp(
+      exportsObj,
+      name,
+      `selector kernel: reading exports.${name}`,
+      SELECTOR_KERNEL_ERROR.INVALID_EXPORTS,
+      { exportName: name },
+    );
+    if (typeof value !== 'function') missingStaging.push(name);
+    else fns[name] = value;
   }
   if (missingStaging.length > 0) {
     throw new SelectorKernelError(
