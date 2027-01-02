@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { URL } from 'node:url';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { URL, fileURLToPath, pathToFileURL } from 'node:url';
 
 import * as currentMod from '../../src/air-render/stencil-clip.mjs';
 
@@ -690,4 +690,372 @@ test('M993 pixel coverage intersection, disjoint and rounded clip hit tests matc
     stack.pop();
     stack.pop();
   }
+});
+
+// ---------------------------------------------------------------------------
+// M1073: arity-specific call helpers, withClip/drawClipped allocation cuts
+// ---------------------------------------------------------------------------
+
+const M1073_HEAD_SHA = 'ea3f87a66bc56bc07e75fc797aeda3e863820555';
+
+async function loadM1073Baseline() {
+  const source = execFileSync('git', ['show', `${M1073_HEAD_SHA}:src/air-render/stencil-clip.mjs`], {
+    encoding: 'utf8',
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  const mirrorDir = fileURLToPath(new URL('../../out/m1073-baseline-mirror/', import.meta.url));
+  mkdirSync(mirrorDir, { recursive: true });
+  const mirrorPath = `${mirrorDir}stencil-clip-${M1073_HEAD_SHA}.mjs`;
+  writeFileSync(mirrorPath, source, 'utf8');
+  try {
+    return await import(pathToFileURL(mirrorPath).href);
+  } finally {
+    rmSync(mirrorPath, { force: true });
+  }
+}
+
+function createM1073TraceGl(options = {}) {
+  const {
+    frozenConstants = false,
+    backReadable = true,
+    noIsEnabled = false,
+    omitSeparate = false,
+  } = options;
+  const enabled = new Set([GL_CONSTANTS.DEPTH_TEST, GL_CONSTANTS.BLEND]);
+  const numeric = new Map([
+    [GL_CONSTANTS.STENCIL_FUNC, GL_CONSTANTS.LEQUAL],
+    [GL_CONSTANTS.STENCIL_REF, 3],
+    [GL_CONSTANTS.STENCIL_VALUE_MASK, 0xf3],
+    [GL_CONSTANTS.STENCIL_FAIL, GL_CONSTANTS.KEEP],
+    [GL_CONSTANTS.STENCIL_PASS_DEPTH_FAIL, GL_CONSTANTS.INCR],
+    [GL_CONSTANTS.STENCIL_PASS_DEPTH_PASS, GL_CONSTANTS.REPLACE],
+    [GL_CONSTANTS.STENCIL_WRITEMASK, 0x5a],
+  ]);
+  const backNumeric = new Map([
+    [GL_CONSTANTS.STENCIL_BACK_FUNC, GL_CONSTANTS.GREATER],
+    [GL_CONSTANTS.STENCIL_BACK_REF, 5],
+    [GL_CONSTANTS.STENCIL_BACK_VALUE_MASK, 0x3c],
+    [GL_CONSTANTS.STENCIL_BACK_FAIL, GL_CONSTANTS.INVERT],
+    [GL_CONSTANTS.STENCIL_BACK_PASS_DEPTH_FAIL, GL_CONSTANTS.ZERO],
+    [GL_CONSTANTS.STENCIL_BACK_PASS_DEPTH_PASS, GL_CONSTANTS.DECR],
+    [GL_CONSTANTS.STENCIL_BACK_WRITEMASK, 0xa5],
+  ]);
+  const colorMask = [true, false, true, true];
+  const scissorBox = [2, 4, 64, 96];
+  const calls = [];
+
+  const record = (method, args) => {
+    calls.push({ method, argc: args.length, args: Array.from(args, snapshotArg) });
+  };
+
+  const gl = {};
+  if (frozenConstants) {
+    const desc = {};
+    for (const [k, v] of Object.entries(GL_CONSTANTS)) {
+      desc[k] = { value: v, writable: false, configurable: false, enumerable: true };
+    }
+    Object.defineProperties(gl, desc);
+  } else {
+    Object.assign(gl, GL_CONSTANTS);
+  }
+
+  const methods = {
+    enable(cap) { record('enable', arguments); enabled.add(cap); },
+    disable(cap) { record('disable', arguments); enabled.delete(cap); },
+    colorMask() { record('colorMask', arguments); for (let i = 0; i < 4; i += 1) colorMask[i] = !!arguments[i]; },
+    scissor() { record('scissor', arguments); for (let i = 0; i < 4; i += 1) scissorBox[i] = arguments[i]; },
+    stencilMask(m) {
+      record('stencilMask', arguments);
+      numeric.set(GL_CONSTANTS.STENCIL_WRITEMASK, m);
+      backNumeric.set(GL_CONSTANTS.STENCIL_BACK_WRITEMASK, m);
+    },
+    stencilFunc(f, r, m) {
+      record('stencilFunc', arguments);
+      numeric.set(GL_CONSTANTS.STENCIL_FUNC, f);
+      numeric.set(GL_CONSTANTS.STENCIL_REF, r);
+      numeric.set(GL_CONSTANTS.STENCIL_VALUE_MASK, m);
+    },
+    stencilOp(a, b, c) {
+      record('stencilOp', arguments);
+      numeric.set(GL_CONSTANTS.STENCIL_FAIL, a);
+      numeric.set(GL_CONSTANTS.STENCIL_PASS_DEPTH_FAIL, b);
+      numeric.set(GL_CONSTANTS.STENCIL_PASS_DEPTH_PASS, c);
+    },
+    getParameter(pname) {
+      record('getParameter', arguments);
+      if (pname === GL_CONSTANTS.COLOR_WRITEMASK) return colorMask.slice();
+      if (pname === GL_CONSTANTS.SCISSOR_BOX) return Int32Array.from(scissorBox);
+      if (numeric.has(pname)) return numeric.get(pname);
+      if (backReadable && backNumeric.has(pname)) return backNumeric.get(pname);
+      return undefined;
+    },
+    drawArrays() { record('drawArrays', arguments); },
+  };
+  if (!noIsEnabled) {
+    methods.isEnabled = function isEnabled(cap) { record('isEnabled', arguments); return enabled.has(cap); };
+  }
+  if (!omitSeparate) {
+    methods.stencilMaskSeparate = function stencilMaskSeparate(face, m) {
+      record('stencilMaskSeparate', arguments);
+      if (face === GL_CONSTANTS.BACK) backNumeric.set(GL_CONSTANTS.STENCIL_BACK_WRITEMASK, m);
+      else {
+        numeric.set(GL_CONSTANTS.STENCIL_WRITEMASK, m);
+        if (face !== GL_CONSTANTS.FRONT) backNumeric.set(GL_CONSTANTS.STENCIL_BACK_WRITEMASK, m);
+      }
+    };
+    methods.stencilFuncSeparate = function stencilFuncSeparate(face, f, r, m) {
+      record('stencilFuncSeparate', arguments);
+      const target = face === GL_CONSTANTS.BACK ? backNumeric : numeric;
+      target.set(face === GL_CONSTANTS.BACK ? GL_CONSTANTS.STENCIL_BACK_FUNC : GL_CONSTANTS.STENCIL_FUNC, f);
+      target.set(face === GL_CONSTANTS.BACK ? GL_CONSTANTS.STENCIL_BACK_REF : GL_CONSTANTS.STENCIL_REF, r);
+      target.set(face === GL_CONSTANTS.BACK ? GL_CONSTANTS.STENCIL_BACK_VALUE_MASK : GL_CONSTANTS.STENCIL_VALUE_MASK, m);
+    };
+    methods.stencilOpSeparate = function stencilOpSeparate(face, a, b, c) {
+      record('stencilOpSeparate', arguments);
+      const target = face === GL_CONSTANTS.BACK ? backNumeric : numeric;
+      target.set(face === GL_CONSTANTS.BACK ? GL_CONSTANTS.STENCIL_BACK_FAIL : GL_CONSTANTS.STENCIL_FAIL, a);
+      target.set(face === GL_CONSTANTS.BACK ? GL_CONSTANTS.STENCIL_BACK_PASS_DEPTH_FAIL : GL_CONSTANTS.STENCIL_PASS_DEPTH_FAIL, b);
+      target.set(face === GL_CONSTANTS.BACK ? GL_CONSTANTS.STENCIL_BACK_PASS_DEPTH_PASS : GL_CONSTANTS.STENCIL_PASS_DEPTH_PASS, c);
+    };
+  }
+  Object.assign(gl, methods);
+
+  return {
+    gl,
+    calls,
+    snapshot() {
+      const numObj = {};
+      for (const [k, v] of numeric) numObj[k] = v;
+      const backObj = {};
+      for (const [k, v] of backNumeric) backObj[k] = v;
+      return {
+        enabled: Array.from(enabled).sort((a, b) => a - b),
+        numeric: numObj,
+        back: backObj,
+        colorMask: colorMask.slice(),
+        scissor: scissorBox.slice(),
+      };
+    },
+  };
+}
+
+function runM1073Flow(mod, config) {
+  const { glOpts = {}, stackOpts = {}, mode = 'standard', mutableEnums = false, swapMethods = false } = config;
+  const traceGl = createM1073TraceGl(glOpts);
+  const target = traceGl.gl;
+  let gl = target;
+  const enumReads = [];
+  if (mode === 'proxy-enum-reads') {
+    gl = new Proxy(target, {
+      get(t, prop, receiver) {
+        if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(GL_CONSTANTS, prop)) {
+          enumReads.push(prop);
+        }
+        return Reflect.get(t, prop, receiver);
+      },
+    });
+  }
+
+  const hooks = [];
+  const draws = [];
+  const options = { ...stackOpts };
+  options.drawGeometry = (vertices, m) => {
+    const copy = Array.from(vertices);
+    draws.push({ len: copy.length, m, data: copy });
+    if (config.throwInDraw) throw new Error('m1073-geom-throw');
+  };
+  if (mode === 'hooks') {
+    options.clearStencilBit = (info) => {
+      hooks.push({ phase: info.phase, level: info.level, bit: info.bit, bounds: Array.from(info.bounds) });
+      info.bounds[0] = -555;
+      gl.stencilMask(info.bit);
+    };
+    options.setClipScissor = (b) => {
+      hooks.push({ scissor: Array.from(b) });
+      gl.scissor(b[0], b[1], b[2], b[3]);
+      b[2] = -999;
+    };
+  }
+
+  const stack = mod.createStencilClipStack(gl, options);
+  const steps = [];
+  const invoke = (label, fn) => {
+    const before = traceGl.calls.length;
+    const hookBefore = hooks.length;
+    const drawBefore = draws.length;
+    let step;
+    try {
+      step = { label, ok: true, result: summarize(fn()) };
+    } catch (err) {
+      step = { label, ok: false, name: err && err.name, code: err && err.code, message: err && err.message };
+    }
+    step.calls = traceGl.calls.slice(before);
+    step.hooks = hooks.slice(hookBefore);
+    step.draws = draws.slice(drawBefore);
+    step.state = summarize(stack.getState());
+    step.activeMask = stack.getActiveMask();
+    step.glState = traceGl.snapshot();
+    steps.push(step);
+  };
+
+  const rA = { kind: 'rect', rect: [8, 10, 30, 24] };
+  const rRounded = { kind: 'rect', rect: [4, 6, 48, 36], radii: [[6, 6], [4, 4], [8, 8], [3, 3]] };
+  const cShape = { kind: 'circle', cx: 24, cy: 24, rx: 11 };
+  const pPoly = { kind: 'polygon', fillRule: 'nonzero', points: [[4, 4], [36, 4], [36, 16], [18, 16], [18, 36], [4, 36]] };
+
+  invoke('initial getState', () => stack.getState());
+  invoke('prepare on empty', () => {
+    const d = stack.prepareForContentDraw();
+    const s = summarize(d);
+    d.restore();
+    return s;
+  });
+  invoke('push rA', () => stack.push(rA));
+  invoke('push rounded', () => stack.push(rRounded));
+  invoke('prepare nested 2', () => {
+    const d = stack.prepareForContentDraw();
+    const s = summarize(d);
+    d.restore();
+    return s;
+  });
+  invoke('pushEmpty nested', () => stack.pushEmpty([2, 2, 0, 5]));
+  invoke('prepare under empty', () => {
+    const d = stack.prepareForContentDraw();
+    const s = summarize(d);
+    d.restore();
+    return s;
+  });
+  invoke('pop empty', () => stack.pop());
+  invoke('pop rounded', () => stack.pop());
+
+  invoke('withClip single fresh', () => stack.withClip(cShape, (d) => ({ mode: d.mode, ref: d.ref, bits: d.bits.slice() })));
+  invoke('withClip array 3 shapes', () => stack.withClip([rA, pPoly, cShape], (d) => ({ mode: d.mode, bits: d.bits.slice() })));
+  invoke('withClip overflow descriptor maxDepth', () => stack.withClip([rA, cShape, rRounded, pPoly], (d) => ({ mode: d.mode, overflow: d.overflow, depth: d.depth })));
+  invoke('withClip callback throw unwinds', () => stack.withClip([rA, cShape], () => { throw new Error('m1073-withClip-throw'); }));
+  invoke('pop outer rA', () => stack.pop());
+
+  invoke('drawClipped fresh 1', () => stack.drawClipped(rA, (d) => ({ ref: d.ref, bits: d.bits.slice() })));
+  invoke('drawClipped fresh 2 reuses frame slot', () => stack.drawClipped(cShape, (d) => {
+    const st = stack.getState();
+    return { ref: d.ref, depth: st.depth, bits: st.bits.slice(), frame0: st.frames[0].bounds.slice() };
+  }));
+  invoke('drawClipped nested under push', () => {
+    stack.push(rA);
+    try {
+      return stack.drawClipped(cShape, (d) => ({ ref: d.ref }));
+    } finally {
+      stack.pop();
+    }
+  });
+  invoke('drawClipped content throws cleans stack', () => stack.drawClipped(rRounded, () => { throw new Error('m1073-draw-throw'); }));
+  invoke('pop underflow after cleanups', () => stack.pop());
+
+  if (config.throwInDraw) {
+    invoke('drawClipped geometry throws restores', () => stack.drawClipped(rA, () => 'never'));
+    invoke('withClip geometry throws unwinds', () => stack.withClip([rA, cShape], () => 'never'));
+  }
+
+  if (swapMethods) {
+    invoke('non-callable scissor and replaced enable', () => {
+      target.scissor = 12345;
+      target.enable = function customEnable(cap) {
+        traceGl.calls.push({ method: 'customEnable', argc: arguments.length, args: [cap] });
+      };
+      const p = stack.push(rA);
+      stack.pop();
+      return { mode: p.mode };
+    });
+  }
+
+  if (mutableEnums) {
+    for (let round = 0; round < 3; round += 1) {
+      invoke(`mutable enum round ${round}`, () => {
+        const off = 0x8000 + round * 0x100;
+        target.ALWAYS = GL_CONSTANTS.ALWAYS + off;
+        target.EQUAL = GL_CONSTANTS.EQUAL + off;
+        target.KEEP = GL_CONSTANTS.KEEP + off;
+        target.ZERO = GL_CONSTANTS.ZERO + off;
+        target.INVERT = GL_CONSTANTS.INVERT + off;
+        target.TRIANGLES = GL_CONSTANTS.TRIANGLES + off;
+        const p = stack.push(rA);
+        const d = stack.prepareForContentDraw();
+        const out = { pFunc: p.mode, dFunc: d.stencilFunc, op: d.stencilOp.slice() };
+        d.restore();
+        stack.pop();
+        return out;
+      });
+    }
+  }
+
+  return {
+    steps,
+    hooks,
+    draws,
+    calls: traceGl.calls,
+    enumReads,
+    apiShape: {
+      moduleExports: Object.keys(mod).sort(),
+      stackKeys: Object.keys(stack).sort(),
+      lengths: Object.fromEntries(Object.entries(stack).map(([k, v]) => [k, v.length])),
+      exportLengths: Object.fromEntries(Object.entries(mod).filter(([, v]) => typeof v === 'function').map(([k, v]) => [k, v.length])),
+    },
+  };
+}
+
+test('M1073 public export names, fn.length and stack API arities match fixed HEAD baseline', async () => {
+  const baseline = await loadM1073Baseline();
+  const a = runM1073Flow(baseline, {});
+  const b = runM1073Flow(currentMod, {});
+  assert.deepEqual(b.apiShape, a.apiShape);
+});
+
+test('M1073 differential GL trace, hooks, draws and returns match HEAD baseline across hot-path modes', async () => {
+  const baseline = await loadM1073Baseline();
+  const configs = [
+    ['frozen default bbox quad path', { glOpts: { frozenConstants: true, backReadable: true }, stackOpts: { maxDepth: 3 } }],
+    ['hooks with bounds-mutating clearStencilBit and setClipScissor', { mode: 'hooks', glOpts: { frozenConstants: false, backReadable: true }, stackOpts: { maxDepth: 2 } }],
+    ['minimal mock no isEnabled, no separate, back unreadable, mutable enums', {
+      glOpts: { frozenConstants: false, backReadable: false, noIsEnabled: true, omitSeparate: true },
+      mutableEnums: true,
+    }],
+    ['Proxy counting enum get traps + swapMethods dynamic lookup', {
+      mode: 'proxy-enum-reads',
+      glOpts: { frozenConstants: false, backReadable: true },
+      swapMethods: true,
+    }],
+    ['overflow throw mode', { stackOpts: { maxDepth: 2, overflowMode: 'throw' }, glOpts: { frozenConstants: true } }],
+    ['throwing drawGeometry unwinds push, withClip and drawClipped', {
+      mode: 'hooks',
+      throwInDraw: true,
+      glOpts: { frozenConstants: true, backReadable: true },
+    }],
+  ];
+  for (const [label, cfg] of configs) {
+    const base = runM1073Flow(baseline, cfg);
+    const curr = runM1073Flow(currentMod, cfg);
+    assert.deepEqual(curr.steps, base.steps, `${label}: step results and GL calls must match`);
+    assert.deepEqual(curr.calls, base.calls, `${label}: full GL call log must match`);
+    assert.deepEqual(curr.hooks, base.hooks, `${label}: hook invocations must match`);
+    assert.deepEqual(curr.draws, base.draws, `${label}: drawGeometry payloads must match`);
+  }
+});
+
+test('M1073 non-function optional GL methods and Proxy method lookups stay per-call dynamic', async () => {
+  const baseline = await loadM1073Baseline();
+  for (const mod of [baseline, currentMod]) {
+    const { gl, calls } = createM1073TraceGl({ frozenConstants: false, backReadable: true });
+    gl.scissor = null;
+    gl.stencilFuncSeparate = 42;
+    gl.stencilOpSeparate = undefined;
+    const stack = mod.createStencilClipStack(gl, { drawGeometry: () => {} });
+    stack.push({ kind: 'rect', rect: [5, 5, 20, 20] });
+    const d = stack.prepareForContentDraw();
+    d.restore();
+    stack.pop();
+    assert.equal(stack.getState().depth, 0);
+    assert.ok(calls.some((c) => c.method === 'stencilMask'), 'core stencil calls still emitted');
+  }
+  const base = runM1073Flow(baseline, { glOpts: { backReadable: true, omitSeparate: true }, swapMethods: true });
+  const curr = runM1073Flow(currentMod, { glOpts: { backReadable: true, omitSeparate: true }, swapMethods: true });
+  assert.deepEqual(curr.steps, base.steps);
 });
