@@ -912,25 +912,52 @@ function storeProxyViewportModeEntry(state, mapping, nativeW, nativeH, quad) {
   if (!quad) return;
   const entry = findProxyViewportModeSlot(state, mapping, nativeW, nativeH, true);
   if (!entry) return;
+  const seq = state.proxyViewportWriteSeq;
+  const cache = state.proxyViewportModeCache;
+  for (let i = 0; i < state.proxyViewportModeCount; i += 1) {
+    const other = cache[i];
+    if (other !== entry && other.writeSeq === seq) other.writeSeq = -1;
+  }
   entry.mapping = mapping;
   entry.nativeW = nativeW;
   entry.nativeH = nativeH;
-  entry.writeSeq = state.proxyViewportWriteSeq;
+  entry.writeSeq = seq;
   entry.viewport[0] = quad[0];
   entry.viewport[1] = quad[1];
   entry.viewport[2] = quad[2];
   entry.viewport[3] = quad[3];
 }
 
-function refreshProxiedViewportFromModeCache(gl, state) {
-  if (!readProxyViewportSignature(gl)) return false;
+// A confirmed quad is retired by writeSeq, not by the proxy's mapping object
+// identity: the mapping signature is rebuilt by every mapped viewport/scissor
+// call (a fresh object each time), so keying hits on it re-queried on unrelated
+// writes. writeSeq advances on every trap invalidation, framebuffer mutator and
+// microtask tick, so an unchanged writeSeq plus the same-tick memo still proves
+// no observed write happened since the query.
+function findFreshProxyViewportEntry(state, mapping, nativeW, nativeH, writeSeq) {
+  const cache = state.proxyViewportModeCache;
+  let fallback = null;
+  for (let i = 0; i < state.proxyViewportModeCount; i += 1) {
+    const entry = cache[i];
+    if (entry.writeSeq !== writeSeq) continue;
+    if (entry.mapping === mapping && entry.nativeW === nativeW && entry.nativeH === nativeH) return entry;
+    if (!fallback) fallback = entry;
+  }
+  return fallback;
+}
+
+function refreshProxiedViewportFromModeCache(gl, state, observableHint) {
+  const observable = observableHint === undefined ? readProxyViewportSignature(gl) : observableHint;
+  if (!observable) return false;
   noteProxyBypassObservation(state);
   const mapping = proxyViewportSigScratch.mapping;
   const nativeW = proxyViewportSigScratch.nativeW;
   const nativeH = proxyViewportSigScratch.nativeH;
   const writeSeq = state.proxyViewportWriteSeq;
-  const cached = state.proxyViewportFresh ? findProxyViewportModeSlot(state, mapping, nativeW, nativeH, false) : null;
-  if (cached && cached.writeSeq === writeSeq) {
+  const cached = state.proxyViewportFresh
+    ? findFreshProxyViewportEntry(state, mapping, nativeW, nativeH, writeSeq)
+    : null;
+  if (cached) {
     applyCachedViewportQuad(state, cached.viewport);
     return true;
   }
@@ -981,25 +1008,49 @@ function storeProxyScissorModeEntry(state, mapping, nativeW, nativeH, quad) {
   if (!quad) return;
   const entry = findProxyScissorModeSlot(state, mapping, nativeW, nativeH, true);
   if (!entry) return;
+  const seq = state.proxyScissorWriteSeq;
+  const cache = state.proxyScissorModeCache;
+  for (let i = 0; i < state.proxyScissorModeCount; i += 1) {
+    const other = cache[i];
+    if (other !== entry && other.writeSeq === seq) other.writeSeq = -1;
+  }
   entry.mapping = mapping;
   entry.nativeW = nativeW;
   entry.nativeH = nativeH;
-  entry.writeSeq = state.proxyScissorWriteSeq;
+  entry.writeSeq = seq;
   entry.scissorBox[0] = quad[0];
   entry.scissorBox[1] = quad[1];
   entry.scissorBox[2] = quad[2];
   entry.scissorBox[3] = quad[3];
 }
 
-function refreshProxiedScissorFromModeCache(gl, state) {
-  if (!readProxyScissorSignature(gl)) return false;
+// Twin of findFreshProxyViewportEntry: a confirmed scissor box stays valid
+// while its writeSeq is unchanged, independent of the proxy's mapping object
+// identity (which every mapped viewport/scissor call replaces).
+function findFreshProxyScissorEntry(state, mapping, nativeW, nativeH, writeSeq) {
+  const cache = state.proxyScissorModeCache;
+  let fallback = null;
+  for (let i = 0; i < state.proxyScissorModeCount; i += 1) {
+    const entry = cache[i];
+    if (entry.writeSeq !== writeSeq) continue;
+    if (entry.mapping === mapping && entry.nativeW === nativeW && entry.nativeH === nativeH) return entry;
+    if (!fallback) fallback = entry;
+  }
+  return fallback;
+}
+
+function refreshProxiedScissorFromModeCache(gl, state, observableHint) {
+  const observable = observableHint === undefined ? readProxyScissorSignature(gl) : observableHint;
+  if (!observable) return false;
   noteProxyScissorBypassObservation(state);
   const mapping = proxyScissorSigScratch.mapping;
   const nativeW = proxyScissorSigScratch.nativeW;
   const nativeH = proxyScissorSigScratch.nativeH;
   const writeSeq = state.proxyScissorWriteSeq;
-  const cached = state.proxyScissorFresh ? findProxyScissorModeSlot(state, mapping, nativeW, nativeH, false) : null;
-  if (cached && cached.writeSeq === writeSeq) {
+  const cached = state.proxyScissorFresh
+    ? findFreshProxyScissorEntry(state, mapping, nativeW, nativeH, writeSeq)
+    : null;
+  if (cached) {
     applyCachedScissorQuad(state, cached.scissorBox);
     return true;
   }
@@ -1218,7 +1269,7 @@ function refreshProxiedViewportForRead(gl, state) {
   const observable = readProxyViewportSignature(gl);
   noteProxyBypassObservation(state);
   if (state.proxyBypassSeen && observable) {
-    if (refreshProxiedViewportFromModeCache(gl, state)) {
+    if (refreshProxiedViewportFromModeCache(gl, state, observable)) {
       storeProxyViewportSignature(state);
       return;
     }
@@ -1252,7 +1303,7 @@ function refreshProxiedScissorForRead(gl, state) {
   const observable = readProxyScissorSignature(gl);
   noteProxyScissorBypassObservation(state);
   if (state.proxyBypassSeen && observable) {
-    if (refreshProxiedScissorFromModeCache(gl, state)) {
+    if (refreshProxiedScissorFromModeCache(gl, state, observable)) {
       storeProxyScissorSignature(state);
       return;
     }
