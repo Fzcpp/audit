@@ -727,6 +727,13 @@ function resolveTargetViewport(gl, viewportInput, scale, label) {
 const READ_THREW = Object.freeze({});
 // geo.mask is always an inset shape whose fields are finite numbers (built by
 // computeFilterRegion), so structural cloning is identical to JSON round-trip.
+function verticalRadiiEqual(verticalRadii, radii) {
+  for (let i = 0; i < verticalRadii.length; i += 1) {
+    if (verticalRadii[i] !== radii[i]) return false;
+  }
+  return true;
+}
+
 function cloneFilterGeoMask(mask) {
   if (!mask) return null;
   const round = mask.round;
@@ -2735,16 +2742,17 @@ export function createElementFilterPass(options = {}) {
       result.viewport = vpInfo.viewport ? vpInfo.viewport.slice() : null;
 
       const geos = new Array(prepared.length);
+      const geoContext = {
+        scale: scales.scale,
+        blurScale: scales.blurScale,
+        viewport: vpInfo.viewport,
+        viewportWidth: vpInfo.width,
+        viewportHeight: vpInfo.height,
+        algorithm: callAlgorithm,
+        levels,
+      };
       for (let idx = 0; idx < prepared.length; idx += 1) {
-        geos[idx] = computeFilterRegion(prepared[idx].itemForRegion, {
-          scale: scales.scale,
-          blurScale: scales.blurScale,
-          viewport: vpInfo.viewport,
-          viewportWidth: vpInfo.width,
-          viewportHeight: vpInfo.height,
-          algorithm: callAlgorithm,
-          levels,
-        });
+        geos[idx] = computeFilterRegion(prepared[idx].itemForRegion, geoContext);
       }
 
       let allSkipped = true;
@@ -2805,6 +2813,41 @@ export function createElementFilterPass(options = {}) {
       const identityColorScratch = [0, 0, 0, 0];
       const identityMatrixScratch = [1, 0, 0, 0, 1, 0, 0, 0, 1];
       const groupQuadMatrixScratch = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+      const itemState = { drawCalls: 0 };
+      const acquiredHandles = new Set();
+      let acquired = 0;
+      let releasedCount = 0;
+      let peakInUse = 0;
+      let itemTargetFb = null;
+      const itemParentViewport = [0, 0, 0, 0];
+      const itemSubViewport = [0, 0, 0, 0];
+      const bindTarget = () => {
+        callIf(gl, 'bindFramebuffer', drawTarget, itemTargetFb || null);
+        callIf(gl, 'viewport', itemParentViewport[0], itemParentViewport[1], itemParentViewport[2], itemParentViewport[3]);
+      };
+      const acquireTracked = (w, h) => {
+        const handle = pool.acquire({ width: w, height: h, needDepth: false });
+        acquiredHandles.add(handle);
+        acquired += 1;
+        if (acquired - releasedCount > peakInUse) peakInUse = acquired - releasedCount;
+        return handle;
+      };
+      const releaseTracked = (handle) => {
+        try {
+          pool.release(handle);
+          releasedCount += 1;
+        } catch {
+          // pool may have been resized/disposed externally
+        }
+        acquiredHandles.delete(handle);
+      };
+      const shadowWorking = {
+        handle: null,
+        texture: null,
+        uvRect: [0, 0, 0, 0],
+        logicalW: 0,
+        logicalH: 0,
+      };
 
       for (let order = 0; order < prepared.length; order += 1) {
         const { item, itemIndex } = prepared[order];
@@ -3000,27 +3043,12 @@ export function createElementFilterPass(options = {}) {
         const region = geo.region;
         const rw = region[2];
         const rh = region[3];
-        const state = { drawCalls: 0 };
-        const acquiredHandles = new Set();
-        let acquired = 0;
-        let releasedCount = 0;
-        let peakInUse = 0;
-        const acquireTracked = (w, h) => {
-          const handle = pool.acquire({ width: w, height: h, needDepth: false });
-          acquiredHandles.add(handle);
-          acquired += 1;
-          if (acquired - releasedCount > peakInUse) peakInUse = acquired - releasedCount;
-          return handle;
-        };
-        const releaseTracked = (handle) => {
-          try {
-            pool.release(handle);
-            releasedCount += 1;
-          } catch {
-            // pool may have been resized/disposed externally
-          }
-          acquiredHandles.delete(handle);
-        };
+        const state = itemState;
+        state.drawCalls = 0;
+        acquiredHandles.clear();
+        acquired = 0;
+        releasedCount = 0;
+        peakInUse = 0;
         const itemSaved = snapshotGLState(gl);
         let itemPassCount = 0;
         let shadowsApplied = 0;
@@ -3164,41 +3192,36 @@ export function createElementFilterPass(options = {}) {
           const contentTarget = geo.contentTarget;
           const windowUvClamp = windowUvClampFor(contentTarget, region);
           const targetFb = targetFramebuffer !== undefined ? targetFramebuffer : (itemSaved.drawFb || null);
-          let parentViewport;
-          let subViewport;
-          {
-            let tv;
-            if (targetFb) {
-              if (callOpts.targetViewport !== undefined && callOpts.targetViewport !== null) {
-                tv = resolveTargetViewport(gl, callOpts.targetViewport, scales.scale, 'apply.targetViewport').viewport;
-              } else if (itemSaved.drawFb === targetFb && itemSaved.viewport) {
-                tv = itemSaved.viewport.slice();
-              } else if (vpInfo.viewport) {
-                tv = vpInfo.viewport.slice();
-              } else {
-                tv = [0, 0, vpInfo.width || rw, vpInfo.height || rh];
-              }
+          itemTargetFb = targetFb;
+          let tv;
+          if (targetFb) {
+            if (callOpts.targetViewport !== undefined && callOpts.targetViewport !== null) {
+              tv = resolveTargetViewport(gl, callOpts.targetViewport, scales.scale, 'apply.targetViewport').viewport;
+            } else if (itemSaved.drawFb === targetFb && itemSaved.viewport) {
+              tv = itemSaved.viewport;
+            } else if (vpInfo.viewport) {
+              tv = vpInfo.viewport;
             } else {
-              tv = itemSaved.viewport || [0, 0, vpInfo.width || rw, vpInfo.height || rh];
+              tv = [0, 0, vpInfo.width || rw, vpInfo.height || rh];
             }
-            const originX = callOpts.targetOriginX !== undefined ? Number(callOpts.targetOriginX) : 0;
-            const originY = callOpts.targetOriginY !== undefined ? Number(callOpts.targetOriginY) : 0;
-            if (!Number.isFinite(originX) || !Number.isFinite(originY)) {
-              throw new RangeError(`createElementFilterPass: targetOriginX/targetOriginY must be finite, got ${String(originX)}/${String(originY)}`);
-            }
-            parentViewport = tv.slice();
-            subViewport = [
-              tv[0] + region[0] - originX,
-              tv[1] + tv[3] - (region[1] - originY) - rh,
-              rw,
-              rh,
-            ];
+          } else {
+            tv = itemSaved.viewport || [0, 0, vpInfo.width || rw, vpInfo.height || rh];
           }
-          const compViewport = parentViewport;
-          const bindTarget = () => {
-            callIf(gl, 'bindFramebuffer', drawTarget, targetFb || null);
-            callIf(gl, 'viewport', parentViewport[0], parentViewport[1], parentViewport[2], parentViewport[3]);
-          };
+          const originX = callOpts.targetOriginX !== undefined ? Number(callOpts.targetOriginX) : 0;
+          const originY = callOpts.targetOriginY !== undefined ? Number(callOpts.targetOriginY) : 0;
+          if (!Number.isFinite(originX) || !Number.isFinite(originY)) {
+            throw new RangeError(`createElementFilterPass: targetOriginX/targetOriginY must be finite, got ${String(originX)}/${String(originY)}`);
+          }
+          const parentViewport = itemParentViewport;
+          parentViewport[0] = tv[0];
+          parentViewport[1] = tv[1];
+          parentViewport[2] = tv[2];
+          parentViewport[3] = tv[3];
+          const subViewport = itemSubViewport;
+          subViewport[0] = tv[0] + region[0] - originX;
+          subViewport[1] = tv[1] + tv[3] - (region[1] - originY) - rh;
+          subViewport[2] = rw;
+          subViewport[3] = rh;
           bindTarget();
           callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
           callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
@@ -3224,13 +3247,6 @@ export function createElementFilterPass(options = {}) {
           // samples it; blur-chain intermediates stay tracked and are
           // released by the per-item `finally`.
           let priorShadowHandle = null;
-          const shadowWorking = {
-            handle: null,
-            texture: null,
-            uvRect: [0, 0, 0, 0],
-            logicalW: 0,
-            logicalH: 0,
-          };
           const shadows = geo.shadows;
           for (let si = 0; si < shadows.length; si += 1) {
             const shadow = shadows[si];
@@ -3293,6 +3309,9 @@ export function createElementFilterPass(options = {}) {
           }
           bindTarget();
 
+          const blurViewportWidth = vpInfo.width;
+          const blurViewportHeight = vpInfo.height;
+          const blurTargetFb = targetFb;
           if (geo.blurPx > 0) {
             stats.blurCalls += 1;
             let blurBaseOpts = null;
@@ -3309,14 +3328,14 @@ export function createElementFilterPass(options = {}) {
               blurBaseOpts.filterAlpha = geo.filterAlpha;
               blurBaseOpts.algorithm = geo.algorithm;
               blurBaseOpts.levels = geo.levels;
-              blurBaseOpts.viewportWidth = vpInfo.width;
-              blurBaseOpts.viewportHeight = vpInfo.height;
+              blurBaseOpts.viewportWidth = blurViewportWidth;
+              blurBaseOpts.viewportHeight = blurViewportHeight;
               blurBaseOpts.item = item;
               blurBaseOpts.itemIndex = itemIndex;
               blurBaseOpts.order = order;
               blurBaseOpts.nodeId = itemResult.nodeId;
               blurBaseOpts.earlyRelease = earlyRelease;
-              blurBaseOpts.targetFramebuffer = targetFb;
+              blurBaseOpts.targetFramebuffer = blurTargetFb;
             }
             const chained = runBlurChain(
               gl, programs, setU, acquireTracked, releaseTracked, state, working,
@@ -3328,7 +3347,7 @@ export function createElementFilterPass(options = {}) {
           }
 
           const ellipticalMask = Array.isArray(geo.verticalRadii)
-            && !geo.verticalRadii.every((v, i) => v === geo.radius[i]);
+            && !verticalRadiiEqual(geo.verticalRadii, geo.radius);
           const groupProgram = ellipticalMask
             ? (getEllipticalGroupLayerProgram(gl) || programs.groupLayer)
             : programs.groupLayer;
