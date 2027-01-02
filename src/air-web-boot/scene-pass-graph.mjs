@@ -20,6 +20,7 @@
 
 import { INSTANCE_STRIDE_FLOATS } from '../air-contracts/instance-layout.mjs';
 import { VNode } from '../air-vnode/nodes.mjs';
+import { packRenderPlan } from '../air-runtime/render-plan-pack.mjs';
 
 export { INSTANCE_STRIDE_FLOATS };
 
@@ -306,10 +307,30 @@ export function buildScenePassGraph(input = {}) {
   return { passKind: gameKind, insertionIndex, total, rootIds: collectRootNodeIds(doc), passes };
 }
 
+function readValidInstanceRanges(rangesSource, itemTotal, declaredInstances, bufferInstanceCapacity) {
+  if (!rangesSource) return null;
+  const ranges = (ArrayBuffer.isView(rangesSource.table) || Array.isArray(rangesSource.table))
+    ? rangesSource.table : null;
+  if (!ranges || itemTotal < 0 || ranges.length < itemTotal * 2) return null;
+  const rows = rangesSource.count !== undefined ? rangesSource.count : Math.floor(ranges.length / 2);
+  if (!Number.isInteger(rows) || rows < itemTotal) return null;
+  if (!Number.isInteger(declaredInstances) || declaredInstances < 0) return null;
+  if (declaredInstances * INSTANCE_STRIDE_FLOATS > bufferInstanceCapacity * INSTANCE_STRIDE_FLOATS) return null;
+  let expected = 0;
+  for (let i = 0; i < itemTotal; i += 1) {
+    const st = Number(ranges[i * 2]);
+    const ct = Number(ranges[i * 2 + 1]);
+    if (!Number.isInteger(st) || st !== expected || !Number.isInteger(ct) || ct < 1) return null;
+    expected += ct;
+  }
+  if (expected !== declaredInstances) return null;
+  return ranges;
+}
+
 /**
- * Count the instances actually packed into a draw input's buffer, bounded by `items.length`
- * and the buffer length. Cumulative backdrop segments carry the full `items` array while
- * `count`/`instanceCount` and `instances` hold only the cumulative packed prefix.
+ * Count the instances actually packed into a draw input's buffer (or, for cumulative
+ * item-prefix buffers without an instance-range table, the buffered item prefix that
+ * boot.mjs passes back as the item `viewEnd` of `sliceDrawPlanView(start, viewEnd)`).
  */
 export function bufferedInstanceCount(planArg) {
   if (!planArg || typeof planArg !== 'object') return 0;
@@ -318,12 +339,18 @@ export function bufferedInstanceCount(planArg) {
   if (!items || !instances) return 0;
   const total = items.length;
   if (total === 0) return 0;
+  const capacity = Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
   const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
-  const raw = Number.isInteger(declared) && declared >= 0
-    ? declared
-    : Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
-  if (!Number.isInteger(raw) || raw <= 0) return 0;
-  return Math.min(total, raw, Math.floor(instances.length / INSTANCE_STRIDE_FLOATS));
+  const raw = Number.isInteger(declared) && declared >= 0 ? declared : capacity;
+  if (!Number.isInteger(raw) || raw <= 0 || capacity <= 0) return 0;
+  const packedSource = planArg.packed && typeof planArg.packed === 'object' ? planArg.packed : null;
+  const rangesSource = planArg.itemInstanceRanges
+    ? { table: planArg.itemInstanceRanges, count: planArg.itemInstanceRangeCount }
+    : (packedSource && packedSource.itemInstanceRanges
+      ? { table: packedSource.itemInstanceRanges, count: packedSource.itemInstanceRangeCount }
+      : null);
+  if (rangesSource && readValidInstanceRanges(rangesSource, total, raw, capacity)) return raw;
+  return Math.min(total, raw, capacity);
 }
 
 function withoutPrecomputedBatches(source) {
@@ -408,50 +435,159 @@ function sliceBackgroundLayersMirror(entries, start, end) {
  */
 export function sliceDrawPlanView(planArg, packedArg, start, end) {
   const items = planArg.items.slice(start, end);
-  const count = items.length;
+  const itemCount = items.length;
   const stride = INSTANCE_STRIDE_FLOATS;
-  const instances = planArg.instances.subarray(start * stride, end * stride);
   const packedSource = packedArg && typeof packedArg === 'object' ? packedArg : null;
-  const packedBuffer = packedSource && ArrayBuffer.isView(packedSource.buffer)
-    && packedSource.buffer.length >= end * stride
-    ? (start === 0 && end * stride === packedSource.buffer.length
-      ? packedSource.buffer
-      : packedSource.buffer.subarray(start * stride, end * stride))
-    : instances;
+  const planPackedSource = planArg.packed && typeof planArg.packed === 'object' ? planArg.packed : null;
+  const sourcePlanInstances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+  const sourcePackedBuffer = packedSource && ArrayBuffer.isView(packedSource.buffer)
+    ? packedSource.buffer : null;
+  const rangesSource = planArg.itemInstanceRanges
+    ? { table: planArg.itemInstanceRanges, count: planArg.itemInstanceRangeCount }
+    : (packedSource && packedSource.itemInstanceRanges
+      ? { table: packedSource.itemInstanceRanges, count: packedSource.itemInstanceRangeCount }
+      : (planPackedSource && planPackedSource.itemInstanceRanges
+        ? { table: planPackedSource.itemInstanceRanges, count: planPackedSource.itemInstanceRangeCount }
+        : null));
+  const declaredPackedInstances = packedSource && Number.isInteger(packedSource.instanceCount)
+    ? packedSource.instanceCount
+    : (Number.isInteger(planArg.count) ? planArg.count
+      : (Number.isInteger(planArg.instanceCount) ? planArg.instanceCount
+        : (sourcePlanInstances ? Math.floor(sourcePlanInstances.length / stride) : -1)));
+  const sourceBuffer = sourcePlanInstances || sourcePackedBuffer;
+  const sourceCapacity = sourceBuffer ? Math.floor(sourceBuffer.length / stride) : 0;
+  const ranges = sourceBuffer
+    ? readValidInstanceRanges(rangesSource, planArg.items.length, declaredPackedInstances, sourceCapacity)
+    : null;
+
+  let instances;
+  let packedBuffer;
+  let instanceCount = itemCount;
+  let slicedRanges = null;
+  let repacked = null;
+  if (ranges) {
+    const instStart = start < planArg.items.length ? Number(ranges[start * 2]) : declaredPackedInstances;
+    const lastRow = Math.min(end, planArg.items.length);
+    const instEnd = lastRow > start ? Number(ranges[(lastRow - 1) * 2]) + Number(ranges[(lastRow - 1) * 2 + 1]) : instStart;
+    instances = sourceBuffer.subarray(instStart * stride, instEnd * stride);
+    instanceCount = instEnd - instStart;
+    packedBuffer = sourcePackedBuffer
+      ? (instStart === 0 && instEnd * stride === sourcePackedBuffer.length
+        ? sourcePackedBuffer : sourcePackedBuffer.subarray(instStart * stride, instEnd * stride))
+      : instances;
+    slicedRanges = new Uint32Array(itemCount * 2);
+    let cursor = 0;
+    for (let i = 0; i < itemCount; i += 1) {
+      const ct = Number(ranges[(start + i) * 2 + 1]);
+      slicedRanges[i * 2] = cursor;
+      slicedRanges[i * 2 + 1] = ct;
+      cursor += ct;
+    }
+  } else {
+    const packedCount = sourcePackedBuffer ? Math.floor(sourcePackedBuffer.length / stride) : -1;
+    const planCount = sourcePlanInstances ? Math.floor(sourcePlanInstances.length / stride) : -1;
+    const oneToOne = planArg.items.length === 0
+      || ((declaredPackedInstances < 0 || declaredPackedInstances === planArg.items.length)
+        && (packedCount < 0 || packedCount === planArg.items.length || packedCount >= planArg.items.length)
+        && (planCount < 0 || planCount === planArg.items.length)
+        && !(declaredPackedInstances > planArg.items.length));
+    if (oneToOne && sourcePlanInstances && end * stride <= sourcePlanInstances.length) {
+      instances = sourcePlanInstances.subarray(start * stride, end * stride);
+      instanceCount = itemCount;
+      packedBuffer = packedSource && sourcePackedBuffer && sourcePackedBuffer.length >= end * stride
+        ? (start === 0 && end * stride === sourcePackedBuffer.length
+          ? sourcePackedBuffer : sourcePackedBuffer.subarray(start * stride, end * stride))
+        : instances;
+    } else {
+      repacked = packRenderPlan(withoutPrecomputedBatches({ ...planArg, items }), { clipTable: planArg.clipTable });
+      instances = repacked.buffer;
+      instanceCount = repacked.instanceCount;
+      packedBuffer = repacked.buffer;
+    }
+  }
+
   const packed = packedSource
     ? {
       ...withoutPrecomputedBatches(packedSource),
       buffer: packedBuffer,
-      instanceCount: count,
+      instanceCount,
       strideFloats: stride,
-      floatLength: count * stride,
-      byteLength: count * stride * 4,
+      floatLength: instanceCount * stride,
+      byteLength: instanceCount * stride * 4,
     }
-    : packedSource;
+    : (repacked || packedSource);
   const plan = {
     ...withoutPrecomputedBatches(planArg),
     items,
-    itemCount: count,
+    itemCount,
     instances,
-    count,
-    instanceCount: count,
-    packed: packedSource ? packed : planArg.packed,
+    count: instanceCount,
+    instanceCount,
+    packed: packedSource ? packed : (repacked || planArg.packed),
   };
-  const sourcePackedInstances = packedSource && ArrayBuffer.isView(packedSource.buffer)
-    ? Math.floor(packedSource.buffer.length / stride)
-    : -1;
-  const metaAligned = Array.isArray(planArg.meta) && (
-    planArg.meta.length === planArg.items.length
-    || (sourcePackedInstances >= 0 && planArg.meta.length === sourcePackedInstances)
-  );
-  if (metaAligned) {
-    plan.meta = planArg.meta.slice(start, end);
+  if (ranges || slicedRanges) {
+    plan.itemInstanceRanges = slicedRanges;
+    plan.itemInstanceRangeCount = itemCount;
+    if (packed && typeof packed === 'object') {
+      packed.itemInstanceRanges = slicedRanges;
+      packed.itemInstanceRangeCount = itemCount;
+    }
+    const streamTag = (packedSource && packedSource.instanceStream) || planArg.instanceStream;
+    if (streamTag !== undefined) {
+      plan.instanceStream = streamTag;
+      if (packed && typeof packed === 'object') packed.instanceStream = streamTag;
+    }
   } else {
-    delete plan.meta;
+    delete plan.itemInstanceRanges;
+    delete plan.itemInstanceRangeCount;
+    delete plan.instanceStream;
+    if (packed && typeof packed === 'object') {
+      delete packed.itemInstanceRanges;
+      delete packed.itemInstanceRangeCount;
+      delete packed.instanceStream;
+    }
   }
-  if (packed && Array.isArray(packed.meta)) {
-    if (metaAligned) packed.meta = plan.meta;
-    else delete packed.meta;
+  if (repacked) {
+    if (repacked.clipTable !== undefined) {
+      plan.clipTable = repacked.clipTable;
+      if (packed && typeof packed === 'object') packed.clipTable = repacked.clipTable;
+    }
+    if (repacked.gradTable !== undefined && plan.gradTable === undefined) plan.gradTable = repacked.gradTable;
+  }
+  const sourcePackedInstances = sourcePackedBuffer
+    ? Math.floor(sourcePackedBuffer.length / stride)
+    : -1;
+  if (slicedRanges && instanceCount !== itemCount) {
+    const meta = [];
+    if (Array.isArray(planArg.meta) && planArg.meta.length >= declaredPackedInstances) {
+      for (let k = 0; k < instanceCount; k += 1) {
+        const it = planArg.meta[Number(ranges[start * 2]) + k];
+        meta.push(it === undefined ? items[0] : it);
+      }
+    } else {
+      for (let i = 0; i < itemCount; i += 1) {
+        const ct = slicedRanges[i * 2 + 1];
+        for (let j = 0; j < ct; j += 1) meta.push(items[i]);
+      }
+    }
+    plan.meta = meta;
+    if (packed && typeof packed === 'object') packed.meta = meta;
+  } else {
+    const metaAligned = Array.isArray(planArg.meta) && (
+      planArg.meta.length === planArg.items.length
+      || (sourcePackedInstances >= 0 && planArg.meta.length === sourcePackedInstances)
+    );
+    if (metaAligned) {
+      plan.meta = slicedRanges
+        ? planArg.meta.slice(Number(ranges[start * 2]), Number(ranges[start * 2]) + itemCount)
+        : planArg.meta.slice(start, end);
+    } else {
+      delete plan.meta;
+    }
+    if (packed && Array.isArray(packed.meta)) {
+      if (metaAligned) packed.meta = plan.meta;
+      else delete packed.meta;
+    }
   }
   if ('boxes' in planArg) plan.boxes = sliceMirrorEntries(planArg.boxes, start, end);
   if ('images' in planArg) plan.images = sliceMirrorEntries(planArg.images, start, end);
