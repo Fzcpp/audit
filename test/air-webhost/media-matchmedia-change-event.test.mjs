@@ -164,7 +164,7 @@ test('m1343: host.resize drives the 1000 -> 700 -> 650 -> 1000 sequence on windo
   host.dispose();
 });
 
-// ---------- invalid / empty / hostile queries never throw ----------
+// ---------- invalid / empty queries use L0 grammar recovery; hostile coercion fails closed ----------
 
 test('m1343: invalid and empty queries do not throw and fail closed', () => {
   let viewport = { width: 1000, height: 800, dpr: 1 };
@@ -205,18 +205,18 @@ test('m1343: invalid and empty queries do not throw and fail closed', () => {
   tracker.clear();
 });
 
-test('m1343: hostile queries whose String() throws do not throw and fail closed', () => {
+test('m1343: hostile queries whose String() throws fail closed with a typed error and cause', () => {
   const tracker = createMediaTracker({ getViewport: () => ({ width: 1000, height: 800, dpr: 1 }) });
   const hostile = { toString() { throw new Error('boom'); } };
-  let mql;
-  assert.doesNotThrow(() => { mql = tracker.matchMedia(hostile); });
-  assert.equal(mql.media, '');
-  assert.equal(mql.matches, true, 'unstringifiable query normalizes to the empty query');
-
-  let nullProto;
-  assert.doesNotThrow(() => { nullProto = tracker.matchMedia(Object.create(null)); });
-  assert.equal(nullProto.media, '');
-  assert.equal(nullProto.matches, true);
+  assert.throws(
+    () => tracker.matchMedia(hostile),
+    (err) => err.name === 'MediaTrackerError' && err.code === 'MEDIA_QUERY_COERCE_FAILED' && err.cause?.message === 'boom',
+  );
+  assert.throws(
+    () => tracker.matchMedia(Object.create(null)),
+    (err) => err.name === 'MediaTrackerError' && err.code === 'MEDIA_QUERY_COERCE_FAILED' && err.cause instanceof TypeError,
+  );
+  assert.equal(tracker.trackedCount, 0, 'failed coercion never registers a dummy MQL');
 
   // A query object that stringifies to a number keeps that text and fails closed.
   assert.equal(tracker.matchMedia({ toString: () => 42 }).media, '42');
@@ -224,24 +224,49 @@ test('m1343: hostile queries whose String() throws do not throw and fail closed'
   tracker.clear();
 });
 
-test('m1343: a throwing getViewport fails closed instead of escaping creation or update', () => {
+test('m1343: a throwing getViewport fails closed with MEDIA_VIEWPORT_FAILED instead of faking matches:false', () => {
   let calls = 0;
   const tracker = createMediaTracker({
     getViewport: () => {
       calls += 1;
-      if (calls === 1) throw new Error('viewport boom');
+      if (calls <= 2) throw new Error('viewport boom');
       return { width: 700, height: 800, dpr: 1 };
     },
   });
-  let mql;
-  assert.doesNotThrow(() => { mql = tracker.matchMedia('(max-width: 800px)'); });
-  assert.equal(mql.matches, false, 'first evaluation has no viewport and fails closed');
+  assert.throws(
+    () => tracker.matchMedia('(max-width: 800px)'),
+    (err) => err.name === 'MediaTrackerError' && err.code === 'MEDIA_VIEWPORT_FAILED' && err.cause?.message === 'viewport boom',
+  );
+  assert.equal(tracker.trackedCount, 0);
 
+  let viewportError = null;
+  try {
+    tracker.matchMedia('(max-width: 800px)');
+  } catch (err) {
+    viewportError = err;
+  }
+  assert.ok(viewportError, 'second throwing getViewport also fails closed');
+
+  const mql = tracker.matchMedia('(max-width: 800px)');
+  assert.equal(mql.matches, true);
   const seen = [];
   mql.addEventListener('change', (event) => seen.push(event.matches));
-  assert.doesNotThrow(() => tracker.update());
-  assert.equal(mql.matches, true, 'next update recovers against the live viewport');
-  assert.deepEqual(seen, [true]);
+
+  let failUpdate = false;
+  const updateTracker = createMediaTracker({
+    getViewport: () => {
+      if (failUpdate) throw new Error('update viewport boom');
+      return { width: 1000, height: 800, dpr: 1 };
+    },
+  });
+  const tracked = updateTracker.matchMedia('(max-width: 800px)');
+  failUpdate = true;
+  assert.throws(
+    () => updateTracker.update(),
+    (err) => err.name === 'MediaTrackerError' && err.code === 'MEDIA_VIEWPORT_FAILED' && err.cause?.message === 'update viewport boom',
+  );
+  assert.equal(tracked.matches, false, 'failed update never mutates matches from a fabricated viewport');
+  updateTracker.clear();
   tracker.clear();
 });
 

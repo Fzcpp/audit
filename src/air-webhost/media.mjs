@@ -40,50 +40,90 @@
  *     and throws on a missing/empty event type;
  *   - `addListener` / `removeListener` are the legacy aliases of
  *     `add/removeEventListener('change', …)`;
- *   - listener errors are not isolated by the tracker: `dispatchTo`
- *     routes them to the document error handler (a null handler swallows),
- *     and a throwing `onchange` is routed to `onHandlerError` when
- *     supplied, otherwise swallowed — a game bug never kills the host
- *     resize caller either way.
+ *   - failures fail closed (ADR-037/038): a throwing `getViewport`, a
+ *     throwing query `String()` coercion, a throwing change listener (or
+ *     `dispatchTo`) and a throwing `onchange` surface as a typed
+ *     `MediaTrackerError` (`code` + `cause`) to the caller instead of
+ *     synthesizing `matches: false`, dropping events or swallowing errors;
+ *     non-matching or syntactically invalid query grammar still evaluates
+ *     to `matches: false` per CSS Media Queries (L0 contract).
  */
 import { evaluateMediaQuery } from '../viewport-env/env-state.mjs';
 import { VEvent, addListener, removeListener, dispatchTo } from '../air-vnode/events.mjs';
 
+class MediaTrackerError extends Error {
+  constructor(message, code, cause) {
+    super(message, { cause });
+    this.name = 'MediaTrackerError';
+    this.code = code;
+  }
+}
+
+function mediaFailure(code, message, cause) {
+  return new MediaTrackerError(message, code, cause);
+}
+
 export function createMediaTracker(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const getViewport = typeof opts.getViewport === 'function' ? opts.getViewport : () => ({ width: 0, height: 0 });
-  const onHandlerError = typeof opts.onHandlerError === 'function' ? opts.onHandlerError : null;
   const lists = new Set();
 
-  function evaluate(media) {
-    let viewport;
+  function readViewport() {
     try {
-      viewport = getViewport();
-    } catch {
-      return false;
+      return getViewport();
+    } catch (err) {
+      throw mediaFailure('MEDIA_VIEWPORT_FAILED', 'matchMedia getViewport failed', err);
     }
+  }
+
+  function evaluateAgainst(media, viewport) {
     try {
       return Boolean(evaluateMediaQuery(media, viewport));
-    } catch {
-      return false;
+    } catch (err) {
+      throw mediaFailure('MEDIA_QUERY_EVAL_FAILED', 'matchMedia media query evaluation failed', err);
     }
+  }
+
+  function evaluate(media) {
+    return evaluateAgainst(media, readViewport());
   }
 
   function normalizeMediaQuery(query) {
     if (query == null) return '';
     try {
       return String(query);
-    } catch {
-      return '';
+    } catch (err) {
+      throw mediaFailure('MEDIA_QUERY_COERCE_FAILED', 'matchMedia query String() coercion failed', err);
     }
   }
 
   function createChangeEvent(mql) {
-    if (typeof opts.createChangeEvent === 'function') return opts.createChangeEvent(mql);
+    if (typeof opts.createChangeEvent === 'function') {
+      try {
+        return opts.createChangeEvent(mql);
+      } catch (err) {
+        throw mediaFailure('MEDIA_CHANGE_EVENT_FAILED', 'matchMedia createChangeEvent failed', err);
+      }
+    }
     const event = new VEvent('change');
     event.matches = mql.matches;
     event.media = mql.media;
     return event;
+  }
+
+  function deliverChange(mql, event) {
+    try {
+      dispatchTo(mql, event);
+    } catch (err) {
+      throw mediaFailure('MEDIA_DISPATCH_FAILED', 'MediaQueryList change listener dispatch failed', err);
+    }
+    if (typeof mql.onchange === 'function') {
+      try {
+        mql.onchange.call(mql, event);
+      } catch (err) {
+        throw mediaFailure('MEDIA_ONCHANGE_FAILED', 'MediaQueryList onchange failed', err);
+      }
+    }
   }
 
   function createQueryList(query) {
@@ -101,45 +141,27 @@ export function createMediaTracker(options = {}) {
       if (!event || typeof event !== 'object' || typeof event.type !== 'string' || event.type === '') {
         throw new TypeError('dispatchEvent requires an event with a non-empty type');
       }
-      const result = dispatchTo(mql, event);
-      if (event.type === 'change' && typeof mql.onchange === 'function') {
+      if (event.type !== 'change') {
         try {
-          mql.onchange.call(mql, event);
+          return dispatchTo(mql, event);
         } catch (err) {
-          if (onHandlerError) {
-            try { onHandlerError(err, mql); } catch { /* ignore */ }
-          }
+          throw mediaFailure('MEDIA_DISPATCH_FAILED', 'MediaQueryList event dispatch failed', err);
         }
       }
-      return result;
+      deliverChange(mql, event);
+      return !event.defaultPrevented;
     };
     lists.add(mql);
     return mql;
   }
 
   function update() {
-    // One viewport fetch per update: evaluate() reads getViewport() itself,
-    // so the common no-flip resize (host.resize with unchanged media state)
-    // evaluated every tracked list against a fresh copy. Fetch once here
-    // and evaluate every list against that snapshot; a throwing getter
-    // fails closed to `false` exactly as evaluate() did per list.
-    let viewport = null;
-    let viewportFailed = false;
-    try {
-      viewport = getViewport();
-    } catch {
-      viewportFailed = true;
-    }
+    // One viewport fetch per update, shared by every tracked list. A throwing
+    // viewport getter fails closed before any list state or event changes.
+    const viewport = readViewport();
     const changed = [];
     for (const mql of lists) {
-      let next = false;
-      if (!viewportFailed) {
-        try {
-          next = Boolean(evaluateMediaQuery(mql.media, viewport));
-        } catch {
-          next = false;
-        }
-      }
+      const next = evaluateAgainst(mql.media, viewport);
       if (next !== mql.matches) {
         mql.matches = next;
         changed.push(mql);
@@ -147,16 +169,7 @@ export function createMediaTracker(options = {}) {
     }
     for (const mql of changed) {
       const event = createChangeEvent(mql);
-      dispatchTo(mql, event);
-      if (typeof mql.onchange === 'function') {
-        try {
-          mql.onchange.call(mql, event);
-        } catch (err) {
-          if (onHandlerError) {
-            try { onHandlerError(err, mql); } catch { /* ignore */ }
-          }
-        }
-      }
+      deliverChange(mql, event);
     }
     return changed;
   }
