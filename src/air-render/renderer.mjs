@@ -452,17 +452,29 @@ function safeGetParameter(gl, pname) {
 // getParameter); a throwing getParameter degrades to undefined so restore
 // can skip the field. Reads are client-cached in real WebGL2: no sync stall.
 function optionalContextParam(gl, name) {
-  if (gl[name] === undefined) return undefined;
-  return safeGetParameter(gl, gl[name]);
+  const pname = gl[name];
+  if (pname === undefined) return undefined;
+  return safeGetParameter(gl, pname);
 }
 
 function cachedOptionalContextParam(gl, fullyTracked, name) {
-  if (gl[name] === undefined) return undefined;
+  const pname = gl[name];
+  if (pname === undefined) return undefined;
   if (fullyTracked) {
-    const cached = readCachedTrackedParameter(gl, gl[name]);
+    const cached = readCachedTrackedParameter(gl, pname);
     if (cached && cached.hit) return cached.value;
   }
-  return optionalContextParam(gl, name);
+  return safeGetParameter(gl, pname);
+}
+
+function cachedQuadContextParam(gl, fullyTracked, name) {
+  const pname = gl[name];
+  if (pname === undefined) return null;
+  if (fullyTracked) {
+    const cached = readCachedTrackedParameter(gl, pname);
+    if (cached && cached.hit) return cached.value;
+  }
+  return copyQuadParam(safeGetParameter(gl, pname));
 }
 
 const QUAD_VERTICES = new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]);
@@ -1996,9 +2008,9 @@ export class WebGL2InstancedRenderer {
       // still happens once at the same point in the read order.
       const onlyBinding = hasActiveTexture ? undefined : gl.getParameter(GL.TEXTURE_BINDING_2D);
       const textures = {
-        [TEXTURE_UNIT_MAIN]: hasActiveTexture ? (readTrackedTextureBinding(gl, texture0Enum + TEXTURE_UNIT_MAIN) ?? null) : onlyBinding,
-        [TEXTURE_UNIT_GRAD]: hasActiveTexture ? (readTrackedTextureBinding(gl, texture0Enum + TEXTURE_UNIT_GRAD) ?? null) : onlyBinding,
-        [TEXTURE_UNIT_CLIP]: hasActiveTexture ? (readTrackedTextureBinding(gl, texture0Enum + TEXTURE_UNIT_CLIP) ?? null) : onlyBinding,
+        0: hasActiveTexture ? (readTrackedTextureBinding(gl, texture0Enum) ?? null) : onlyBinding,
+        1: hasActiveTexture ? (readTrackedTextureBinding(gl, texture0Enum + 1) ?? null) : onlyBinding,
+        2: hasActiveTexture ? (readTrackedTextureBinding(gl, texture0Enum + 2) ?? null) : onlyBinding,
       };
       // M738: one caps literal when isEnabled exists; otherwise share the
       // frozen empty record instead of allocating a throwaway {} per snapshot.
@@ -2013,13 +2025,13 @@ export class WebGL2InstancedRenderer {
       const viewport = readTrackedViewport(gl);
       const cachedColorMask = fullyTracked ? readCachedTrackedParameter(gl, GL.COLOR_WRITEMASK) : null;
       const colorMask = cachedColorMask && cachedColorMask.hit
-        ? copyQuadParam(cachedColorMask.value)
+        ? cachedColorMask.value
         : copyQuadParam(gl.getParameter(GL.COLOR_WRITEMASK));
       // M1339: the external clear color is mutable shared state too. When the
       // context is fully tracked, clearColor writes (renderer, Three, host)
       // pass through the tracker's clearColor wrapper, so the mirror is live;
       // otherwise keep the raw query.
-      const clearColor = copyQuadParam(cachedOptionalContextParam(gl, fullyTracked, 'COLOR_CLEAR_VALUE'));
+      const clearColor = cachedQuadContextParam(gl, fullyTracked, 'COLOR_CLEAR_VALUE');
       const scissorBox = readTrackedScissorBox(gl);
       const trackedBlend = readTrackedBlend(gl);
       return {
@@ -2044,7 +2056,7 @@ export class WebGL2InstancedRenderer {
         blendDstAlpha: trackedBlend[3] !== undefined ? trackedBlend[3] : safeGetParameter(gl, GL.BLEND_DST_ALPHA),
         blendEquation: trackedBlend[4] !== undefined ? trackedBlend[4] : safeGetParameter(gl, GL.BLEND_EQUATION_RGB),
         blendEquationAlpha: trackedBlend[5] !== undefined ? trackedBlend[5] : safeGetParameter(gl, GL.BLEND_EQUATION_ALPHA),
-        blendColor: copyQuadParam(cachedOptionalContextParam(gl, fullyTracked, 'BLEND_COLOR')),
+        blendColor: cachedQuadContextParam(gl, fullyTracked, 'BLEND_COLOR'),
         depthMask: cachedOptionalContextParam(gl, fullyTracked, 'DEPTH_WRITEMASK'),
         depthFunc: cachedOptionalContextParam(gl, fullyTracked, 'DEPTH_FUNC'),
         cullFaceMode: cachedOptionalContextParam(gl, fullyTracked, 'CULL_FACE_MODE'),
