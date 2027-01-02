@@ -216,25 +216,23 @@ function throwDeclaredTrap(err, entryLabel, typeNoun) {
 // `hasOwnProperty` (which routes through the `getOwnPropertyDescriptor` trap
 // on a Proxy) before reading it. Enumerating with `Reflect.ownKeys` instead
 // would skip that probe for proxies whose ownKeys listing is non-empty, so
-// descriptor/has traps must stay on the per-key probe path.
-function snapshotProps(source, keys, { throwOnTrap = false } = {}) {
-  const out = Object.create(null);
-  if (!source) return out;
-  for (const key of keys) {
+// descriptor/has traps must stay on the per-key probe path. Copies directly
+// into a single caller-owned target so callers merge nested + top-level
+// options with one allocation instead of intermediate objects and spreads.
+function copyPropsInto(target, source, keys) {
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
     let has;
-    if (throwOnTrap) {
-      try { has = hasOwnInternal(source, key); } catch (err) { throw trapTaggedError(key, err); }
-    } else {
-      try { has = hasOwnInternal(source, key); } catch { has = false; }
-    }
+    try { has = hasOwnInternal(source, key); } catch (err) { throw trapTaggedError(key, err); }
     if (!has) continue;
-    if (throwOnTrap) {
-      try { out[key] = source[key]; } catch (err) { throw trapTaggedError(key, err); }
-    } else {
-      try { out[key] = source[key]; } catch { out[key] = undefined; }
-    }
+    let value;
+    try { value = source[key]; } catch (err) { throw trapTaggedError(key, err); }
+    target[key] = value;
   }
-  return out;
+}
+
+function setBackingField(target, key, value) {
+  Object.defineProperty(target, key, { value, writable: true, enumerable: false, configurable: true });
 }
 
 const SAFE_AREA_INPUT_KEYS = [
@@ -247,8 +245,9 @@ const SAFE_AREA_INPUT_KEYS = [
 
 function snapshotSafeAreaInputValue(value) {
   if (!value || typeof value !== 'object') return value;
-  const out = Object.create(null);
-  for (const key of SAFE_AREA_INPUT_KEYS) {
+  const out = {};
+  for (let i = 0; i < SAFE_AREA_INPUT_KEYS.length; i += 1) {
+    const key = SAFE_AREA_INPUT_KEYS[i];
     let has;
     try { has = hasOwnInternal(value, key); } catch (err) { throw trapTaggedError(key, err); }
     if (!has) continue;
@@ -280,30 +279,46 @@ const ENV_STATE_OPTION_KEYS = [
   'viewport',
 ];
 
-const SET_VIEWPORT_OPTION_KEYS = [
-  ...ENV_STATE_OPTION_KEYS,
-];
+const SET_VIEWPORT_OPTION_KEYS = ENV_STATE_OPTION_KEYS;
+const SAFE_AREA_WRAPPER_KEYS = Object.freeze(['safeArea', 'safe-area']);
+const HOVER_CHOICES = Object.freeze(['hover', 'none']);
+const POINTER_CHOICES = Object.freeze(['coarse', 'fine', 'none']);
+const REDUCED_MOTION_CHOICES = Object.freeze(['reduce', 'no-preference']);
+const COLOR_GAMUT_CHOICES = Object.freeze(['srgb', 'p3', 'rec2020']);
+const COLOR_SCHEME_CHOICES = Object.freeze(['light', 'dark']);
+const ORIENTATION_CHOICES = Object.freeze(['portrait', 'landscape']);
+
+function throwInvalidFiniteNumber(value, label) {
+  throw new TypeError(`${label}: expected finite number, got ${describeRejectedValue(value)}`);
+}
 
 function toFiniteNumber(value, label) {
-  let n;
-  try {
-    n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
-  } catch {
-    throw new TypeError(`${label}: expected finite number, got ${describeRejectedValue(value)}`);
+  if (typeof value === 'number') {
+    if (Number.isFinite(value)) return value === 0 ? 0 : value;
+    throwInvalidFiniteNumber(value, label);
   }
-  if (typeof n !== 'number' || !Number.isFinite(n)) {
-    throw new TypeError(`${label}: expected finite number, got ${describeRejectedValue(value)}`);
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number(value);
+    if (Number.isFinite(n)) return n === 0 ? 0 : n;
   }
-  return n === 0 ? 0 : n;
+  throwInvalidFiniteNumber(value, label);
 }
 
 function nonNegative(value, label) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (value < 0) throw new RangeError(`${label}: expected >= 0, got ${value}`);
+    return value === 0 ? 0 : value;
+  }
   const n = toFiniteNumber(value, label);
   if (n < 0) throw new RangeError(`${label}: expected >= 0, got ${n}`);
   return n;
 }
 
 function positive(value, label) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (value <= 0) throw new RangeError(`${label}: expected > 0, got ${value}`);
+    return value === 0 ? 0 : value;
+  }
   const n = toFiniteNumber(value, label);
   if (n <= 0) throw new RangeError(`${label}: expected > 0, got ${n}`);
   return n;
@@ -328,12 +343,12 @@ function normalizeChoice(value, allowed, label) {
 
 function normalizeHover(value) {
   if (typeof value === 'boolean') return value ? 'hover' : 'none';
-  return normalizeChoice(value, ['hover', 'none'], 'hover');
+  return normalizeChoice(value, HOVER_CHOICES, 'hover');
 }
 
 function normalizePointer(value, label = 'pointer') {
   if (typeof value === 'boolean') return value ? 'coarse' : 'fine';
-  return normalizeChoice(value, ['coarse', 'fine', 'none'], label);
+  return normalizeChoice(value, POINTER_CHOICES, label);
 }
 
 // Parse/CSS-ratio values (`16/9`, `1.5`) into a positive finite ratio plus a
@@ -372,7 +387,7 @@ function requireAspectRatio(value, label) {
 
 function normalizeReducedMotion(value) {
   if (typeof value === 'boolean') return value ? 'reduce' : 'no-preference';
-  return normalizeChoice(value, ['reduce', 'no-preference'], 'prefers-reduced-motion');
+  return normalizeChoice(value, REDUCED_MOTION_CHOICES, 'prefers-reduced-motion');
 }
 
 function normalizeOrientation(value) {
@@ -381,7 +396,7 @@ function normalizeOrientation(value) {
   if (coerced === null) throw new RangeError(`orientation: expected one of portrait|landscape, got ${describeRejectedValue(value)}`);
   const v = coerced.trim().toLowerCase();
   if (v === 'auto' || v === '') return null;
-  return normalizeChoice(v, ['portrait', 'landscape'], 'orientation');
+  return normalizeChoice(v, ORIENTATION_CHOICES, 'orientation');
 }
 
 function derivedOrientation(width, height) {
@@ -417,7 +432,14 @@ const SAFE_AREA_CAMEL_KEY_LIST = Object.freeze(SAFE_AREA_EDGES.map((edge) => Obj
   edge,
   camel: `safeAreaInset${edge[0].toUpperCase()}${edge.slice(1)}`,
   kebab: `safe-area-inset-${edge}`,
+  label: `safeAreaInsets.${edge}`,
 })));
+const SAFE_AREA_LABELS = Object.freeze({
+  top: 'safeAreaInsets.top',
+  right: 'safeAreaInsets.right',
+  bottom: 'safeAreaInsets.bottom',
+  left: 'safeAreaInsets.left',
+});
 
 function camelToKebab(name) {
   const coerced = safeString(name);
@@ -588,17 +610,17 @@ class EnvState {
     if (!options || typeof options !== 'object') {
       options = {};
     } else {
-      let mergedOptions;
       try {
+        const mergedOptions = {};
         const viewportRaw = hasOwn(options, 'viewport') ? options.viewport : undefined;
-        const nested = viewportRaw && typeof viewportRaw === 'object'
-          ? snapshotProps(viewportRaw, ENV_STATE_OPTION_KEYS, { throwOnTrap: true })
-          : {};
-        mergedOptions = { ...nested, ...snapshotProps(options, ENV_STATE_OPTION_KEYS, { throwOnTrap: true }) };
+        if (viewportRaw && typeof viewportRaw === 'object') {
+          copyPropsInto(mergedOptions, viewportRaw, ENV_STATE_OPTION_KEYS);
+        }
+        copyPropsInto(mergedOptions, options, ENV_STATE_OPTION_KEYS);
+        options = mergedOptions;
       } catch (err) {
         throwDeclaredTrap(err, 'createEnvState', 'options');
       }
-      options = mergedOptions;
     }
     let width = nonNegative(options.width ?? 1024, 'width');
     let height = nonNegative(options.height ?? 768, 'height');
@@ -634,65 +656,64 @@ class EnvState {
       height = nextHeight;
     }
 
-    const setBacking = (key, value) => {
-      Object.defineProperty(this, key, { value, writable: true, enumerable: false, configurable: true });
-    };
-    setBacking('_width', width);
-    setBacking('_height', height);
-    setBacking('_dpr', dpr);
-    setBacking('_rootPx', rootPx);
-    setBacking('_hover', normalizeHover(options.hover ?? 'hover'));
-    setBacking('_pointer', options.pointer !== undefined
+    setBackingField(this, '_width', width);
+    setBackingField(this, '_height', height);
+    setBackingField(this, '_dpr', dpr);
+    setBackingField(this, '_rootPx', rootPx);
+    setBackingField(this, '_hover', normalizeHover(options.hover ?? 'hover'));
+    setBackingField(this, '_pointer', options.pointer !== undefined
       ? normalizePointer(options.pointer, 'pointer')
       : ((options.pointerCoarse ?? options['pointer-coarse']) === true ? 'coarse' : 'fine'));
-    setBacking('_prefersReducedMotion', normalizeReducedMotion(
+    setBackingField(this, '_prefersReducedMotion', normalizeReducedMotion(
       options.prefersReducedMotion ?? options['prefers-reduced-motion'] ?? options.reducedMotion ?? 'no-preference',
     ));
-    setBacking('_colorGamut', normalizeChoice(options.colorGamut ?? options['color-gamut'] ?? 'srgb', ['srgb', 'p3', 'rec2020'], 'color-gamut'));
-    setBacking('_colorScheme', normalizeChoice(options.colorScheme ?? options.prefersColorScheme ?? options['prefers-color-scheme'] ?? 'light', ['light', 'dark'], 'prefers-color-scheme'));
+    setBackingField(this, '_colorGamut', normalizeChoice(options.colorGamut ?? options['color-gamut'] ?? 'srgb', COLOR_GAMUT_CHOICES, 'color-gamut'));
+    setBackingField(this, '_colorScheme', normalizeChoice(options.colorScheme ?? options.prefersColorScheme ?? options['prefers-color-scheme'] ?? 'light', COLOR_SCHEME_CHOICES, 'prefers-color-scheme'));
     // `env(safe-area-inset-*)` source. Accepted shapes are documented on
     // `setSafeAreaInsets`; the default is all-zero (desktop, no notch), which
     // is the historically observed "padding resolves to 0" behaviour. Probes
     // for notched devices must pass a simulated inset explicitly.
     let ctorInsetsInput;
     try {
-      const snapValue = (value) => {
-        if (!value || typeof value !== 'object') return value;
-        if (Array.isArray(value)) return value;
-        return snapshotSafeAreaInputValue(value);
-      };
-      ctorInsetsInput = options.safeAreaInsets !== undefined
-        ? snapValue(options.safeAreaInsets)
-        : pickFirst(options, ['safeArea', 'safe-area']) !== undefined
-          ? { safeArea: snapValue(pickFirst(options, ['safeArea', 'safe-area'])) }
-          : (() => {
-            const flat = {};
-            let found = false;
-            for (const edge of SAFE_AREA_EDGES) {
-              if (options[`safe-area-inset-${edge}`] !== undefined) { flat[edge] = options[`safe-area-inset-${edge}`]; found = true; }
-              const camel = `safeAreaInset${edge[0].toUpperCase()}${edge.slice(1)}`;
-              if (options[camel] !== undefined) { flat[edge] = options[camel]; found = true; }
-            }
-            return found ? flat : undefined;
-          })();
-      if (ctorInsetsInput && (ctorInsetsInput.safeArea || ctorInsetsInput['safe-area'])) {
-        ctorInsetsInput = { ...ctorInsetsInput, safeArea: snapshotSafeAreaInputValue(ctorInsetsInput.safeArea ?? ctorInsetsInput['safe-area']) };
+      if (options.safeAreaInsets !== undefined) {
+        ctorInsetsInput = snapshotSafeAreaInput(options.safeAreaInsets);
+      } else {
+        const saRaw = pickFirst(options, SAFE_AREA_WRAPPER_KEYS);
+        if (saRaw !== undefined) {
+          ctorInsetsInput = { safeArea: snapshotSafeAreaInput(saRaw) };
+        } else {
+          const flat = {};
+          let found = false;
+          for (let i = 0; i < SAFE_AREA_CAMEL_KEY_LIST.length; i += 1) {
+            const { edge, camel, kebab } = SAFE_AREA_CAMEL_KEY_LIST[i];
+            if (options[kebab] !== undefined) { flat[edge] = options[kebab]; found = true; }
+            if (options[camel] !== undefined) { flat[edge] = options[camel]; found = true; }
+          }
+          ctorInsetsInput = found ? flat : undefined;
+        }
+      }
+      if (ctorInsetsInput && typeof ctorInsetsInput === 'object' && (ctorInsetsInput.safeArea || ctorInsetsInput['safe-area'])) {
+        ctorInsetsInput = {
+          ...ctorInsetsInput,
+          safeArea: snapshotSafeAreaInputValue(ctorInsetsInput.safeArea ?? ctorInsetsInput['safe-area']),
+        };
       }
     } catch (err) {
       throwDeclaredTrap(err, 'createEnvState', 'options');
     }
-    setBacking('_safeAreaInsets', normalizeSafeAreaInsetsInput(ctorInsetsInput, { width, height }));
-    setBacking('_orientationOverride', normalizeOrientation(options.orientation));
-    setBacking('_orientation', this._orientationOverride || derivedOrientation(width, height));
-    setBacking('_anyHoverOverride', options.anyHover !== undefined || options['any-hover'] !== undefined
+    setBackingField(this, '_safeAreaInsets', normalizeSafeAreaInsetsInput(ctorInsetsInput, { width, height }));
+    const orientationOverride = normalizeOrientation(options.orientation);
+    setBackingField(this, '_orientationOverride', orientationOverride);
+    setBackingField(this, '_orientation', orientationOverride || derivedOrientation(width, height));
+    setBackingField(this, '_anyHoverOverride', options.anyHover !== undefined || options['any-hover'] !== undefined
       ? normalizeHover(options.anyHover ?? options['any-hover'])
       : null);
-    setBacking('_anyPointerOverride', options.anyPointer !== undefined || options['any-pointer'] !== undefined
+    setBackingField(this, '_anyPointerOverride', options.anyPointer !== undefined || options['any-pointer'] !== undefined
       ? normalizePointer(options.anyPointer ?? options['any-pointer'], 'any-pointer')
       : null);
-    setBacking('_listeners', new Set());
-    setBacking('_notifying', false);
-    setBacking('_snapshotCache', null);
+    setBackingField(this, '_listeners', new Set());
+    setBackingField(this, '_notifying', false);
+    setBackingField(this, '_snapshotCache', null);
 
     const isEnvState = this;
     Object.defineProperties(this, {
@@ -915,12 +936,12 @@ class EnvState {
       this._prefersReducedMotion = next;
       mask |= ENV_REDUCED_MOTION;
     } else if (field === 'colorGamut') {
-      const next = normalizeChoice(value, ['srgb', 'p3', 'rec2020'], 'color-gamut');
+      const next = normalizeChoice(value, COLOR_GAMUT_CHOICES, 'color-gamut');
       if (next === this._colorGamut) return;
       this._colorGamut = next;
       mask |= ENV_COLOR_GAMUT;
     } else if (field === 'colorScheme') {
-      const next = normalizeChoice(value, ['light', 'dark'], 'prefers-color-scheme');
+      const next = normalizeChoice(value, COLOR_SCHEME_CHOICES, 'prefers-color-scheme');
       if (next === this._colorScheme) return;
       this._colorScheme = next;
       mask |= ENV_COLOR_SCHEME;
@@ -946,19 +967,27 @@ class EnvState {
     } else if (field === 'safeAreaInsets') {
       const next = normalizeSafeAreaInsetsInput(value, { width: this._width, height: this._height });
       let m = 0;
-      for (const edge of SAFE_AREA_EDGES) {
+      for (let i = 0; i < SAFE_AREA_EDGES.length; i += 1) {
+        const edge = SAFE_AREA_EDGES[i];
         if (next[edge] !== this._safeAreaInsets[edge]) m |= SAFE_AREA_EDGE_BITS[edge];
       }
       if (m === 0) return;
       this._safeAreaInsets = next;
       mask = m;
     } else if (field.startsWith('safeAreaInset')) {
-      const edgeName = field.slice('safeAreaInset'.length);
-      const edge = edgeName.toLowerCase();
-      const nextValue = nonNegative(value, `safeAreaInsets.${edge}`);
-      if (nextValue === this._safeAreaInsets[edge]) return;
-      this._safeAreaInsets = { ...this._safeAreaInsets, [edge]: nextValue };
-      mask = SAFE_AREA_EDGE_BITS[edge];
+      const edge = field.slice('safeAreaInset'.length).toLowerCase();
+      const bit = SAFE_AREA_EDGE_BITS[edge];
+      const nextValue = nonNegative(value, SAFE_AREA_LABELS[edge] ?? `safeAreaInsets.${edge}`);
+      const prevInsets = this._safeAreaInsets;
+      if (nextValue === prevInsets[edge]) return;
+      this._safeAreaInsets = {
+        top: prevInsets.top,
+        right: prevInsets.right,
+        bottom: prevInsets.bottom,
+        left: prevInsets.left,
+        [edge]: nextValue,
+      };
+      mask = bit;
     } else {
       return;
     }
@@ -1001,10 +1030,11 @@ class EnvState {
     } catch (err) {
       throwDeclaredTrap(err, 'setSafeAreaInsets', 'safeAreaInsets');
     }
-    const next = normalizeSafeAreaInsetsInput(snapshotted, { width: this.width, height: this.height });
+    const next = normalizeSafeAreaInsetsInput(snapshotted, { width: this._width, height: this._height });
     let mask = 0;
-    for (const edge of SAFE_AREA_EDGES) {
-      if (next[edge] !== this.safeAreaInsets[edge]) mask |= SAFE_AREA_EDGE_BITS[edge];
+    for (let i = 0; i < SAFE_AREA_EDGES.length; i += 1) {
+      const edge = SAFE_AREA_EDGES[i];
+      if (next[edge] !== this._safeAreaInsets[edge]) mask |= SAFE_AREA_EDGE_BITS[edge];
     }
     if (mask === 0) return 0;
     this._safeAreaInsets = next;
@@ -1015,12 +1045,20 @@ class EnvState {
 
   setSafeAreaInset(edgeOrName, value) {
     const edge = normalizeSafeAreaEdge(edgeOrName, 'setSafeAreaInset');
-    const next = nonNegative(value, `safeAreaInsets.${edge}`);
-    if (next === this.safeAreaInsets[edge]) return 0;
-    this._safeAreaInsets = { ...this.safeAreaInsets, [edge]: next };
+    const next = nonNegative(value, SAFE_AREA_LABELS[edge]);
+    const prev = this._safeAreaInsets;
+    if (next === prev[edge]) return 0;
+    this._safeAreaInsets = {
+      top: prev.top,
+      right: prev.right,
+      bottom: prev.bottom,
+      left: prev.left,
+      [edge]: next,
+    };
+    const bit = SAFE_AREA_EDGE_BITS[edge];
     this._invalidateSnapshot();
-    this._notify(SAFE_AREA_EDGE_BITS[edge]);
-    return SAFE_AREA_EDGE_BITS[edge];
+    this._notify(bit);
+    return bit;
   }
 
   getSafeAreaInset(edgeOrName) {
@@ -1029,15 +1067,16 @@ class EnvState {
   }
 
   getSafeAreaInsets() {
+    const current = this._safeAreaInsets;
     const cached = this._snapshotCache;
     if (cached
-      && cached.safeAreaInsets.top === this._safeAreaInsets.top
-      && cached.safeAreaInsets.right === this._safeAreaInsets.right
-      && cached.safeAreaInsets.bottom === this._safeAreaInsets.bottom
-      && cached.safeAreaInsets.left === this._safeAreaInsets.left) {
+      && cached.safeAreaInsets.top === current.top
+      && cached.safeAreaInsets.right === current.right
+      && cached.safeAreaInsets.bottom === current.bottom
+      && cached.safeAreaInsets.left === current.left) {
       return cached.safeAreaInsets;
     }
-    return Object.freeze({ ...this.safeAreaInsets });
+    return Object.freeze({ top: current.top, right: current.right, bottom: current.bottom, left: current.left });
   }
 
   setViewport(patch = {}) {
@@ -1052,11 +1091,12 @@ class EnvState {
 
     let effective;
     try {
+      effective = {};
       const viewportRaw = hasOwn(patch, 'viewport') ? patch.viewport : undefined;
-      const nested = viewportRaw && typeof viewportRaw === 'object'
-        ? snapshotProps(viewportRaw, SET_VIEWPORT_OPTION_KEYS, { throwOnTrap: true })
-        : {};
-      effective = { ...nested, ...snapshotProps(patch, SET_VIEWPORT_OPTION_KEYS, { throwOnTrap: true }) };
+      if (viewportRaw && typeof viewportRaw === 'object') {
+        copyPropsInto(effective, viewportRaw, SET_VIEWPORT_OPTION_KEYS);
+      }
+      copyPropsInto(effective, patch, SET_VIEWPORT_OPTION_KEYS);
     } catch (err) {
       throwDeclaredTrap(err, 'setViewport', 'patch');
     }
@@ -1142,14 +1182,22 @@ class EnvState {
     // are accepted alongside the object forms. They merge over the current
     // insets (per-edge patch), while `safeAreaInsets`/`safeArea` replace.
     // A flat key with an invalid value rejects the whole patch.
-    const flatInsetPatch = {};
+    let flatTop;
+    let flatRight;
+    let flatBottom;
+    let flatLeft;
     let hasFlatInset = false;
-    for (const edge of SAFE_AREA_CAMEL_KEY_LIST) {
+    for (let i = 0; i < SAFE_AREA_CAMEL_KEY_LIST.length; i += 1) {
+      const entry = SAFE_AREA_CAMEL_KEY_LIST[i];
       let raw;
-      if (effective[edge.camel] !== undefined) raw = effective[edge.camel];
-      else if (effective[edge.kebab] !== undefined) raw = effective[edge.kebab];
+      if (effective[entry.camel] !== undefined) raw = effective[entry.camel];
+      else if (effective[entry.kebab] !== undefined) raw = effective[entry.kebab];
       else continue;
-      flatInsetPatch[edge.edge] = nonNegative(raw, `safeAreaInsets.${edge.edge}`);
+      const value = nonNegative(raw, entry.label);
+      if (i === 0) flatTop = value;
+      else if (i === 1) flatRight = value;
+      else if (i === 2) flatBottom = value;
+      else flatLeft = value;
       hasFlatInset = true;
     }
 
@@ -1165,14 +1213,9 @@ class EnvState {
     if (effective.safeAreaInsets !== undefined || effective.safeArea !== undefined || effective['safe-area'] !== undefined) {
       let svInsetsInput;
       try {
-        const snapValue = (value) => {
-          if (!value || typeof value !== 'object') return value;
-          if (Array.isArray(value)) return value;
-          return snapshotSafeAreaInputValue(value);
-        };
         svInsetsInput = effective.safeAreaInsets !== undefined
-          ? snapValue(effective.safeAreaInsets)
-          : { safeArea: snapValue(effective.safeArea ?? effective['safe-area']) };
+          ? snapshotSafeAreaInput(effective.safeAreaInsets)
+          : { safeArea: snapshotSafeAreaInput(effective.safeArea ?? effective['safe-area']) };
       } catch (err) {
         throwDeclaredTrap(err, 'setViewport', 'patch');
       }
@@ -1180,11 +1223,13 @@ class EnvState {
     }
     if (hasFlatInset) {
       // Flat keys merge per-edge over the replacement (or current) insets.
-      const base = nextInsets ? { ...nextInsets } : { ...this.safeAreaInsets };
-      for (const edge of SAFE_AREA_EDGES) {
-        if (hasOwn(flatInsetPatch, edge)) base[edge] = flatInsetPatch[edge];
-      }
-      nextInsets = base;
+      const prevInsets = this._safeAreaInsets;
+      nextInsets = {
+        top: flatTop !== undefined ? flatTop : nextInsets ? nextInsets.top : prevInsets.top,
+        right: flatRight !== undefined ? flatRight : nextInsets ? nextInsets.right : prevInsets.right,
+        bottom: flatBottom !== undefined ? flatBottom : nextInsets ? nextInsets.bottom : prevInsets.bottom,
+        left: flatLeft !== undefined ? flatLeft : nextInsets ? nextInsets.left : prevInsets.left,
+      };
     }
     patch = effective;
 
@@ -1199,10 +1244,11 @@ class EnvState {
     this._anyPointerOverride = nextAnyPointerOverrideRaw;
     let insetMask = 0;
     if (nextInsets !== null) {
-      const prevInsets = this.safeAreaInsets;
-      for (const edge of SAFE_AREA_EDGES) {
-        if (nextInsets[edge] !== prevInsets[edge]) insetMask |= SAFE_AREA_EDGE_BITS[edge];
-      }
+      const prevInsets = this._safeAreaInsets;
+      if (nextInsets.top !== prevInsets.top) insetMask |= ENV_SAFE_AREA_INSET_TOP;
+      if (nextInsets.right !== prevInsets.right) insetMask |= ENV_SAFE_AREA_INSET_RIGHT;
+      if (nextInsets.bottom !== prevInsets.bottom) insetMask |= ENV_SAFE_AREA_INSET_BOTTOM;
+      if (nextInsets.left !== prevInsets.left) insetMask |= ENV_SAFE_AREA_INSET_LEFT;
       this._safeAreaInsets = nextInsets;
     }
     this._syncDerived();
@@ -1286,7 +1332,7 @@ class EnvState {
       return ENV_REDUCED_MOTION;
     }
     if (canonical === 'color-gamut') {
-      const next = normalizeChoice(value, ['srgb', 'p3', 'rec2020'], 'color-gamut');
+      const next = normalizeChoice(value, COLOR_GAMUT_CHOICES, 'color-gamut');
       if (next === this._colorGamut) return 0;
       this._colorGamut = next;
       this._invalidateSnapshot();
@@ -1294,7 +1340,7 @@ class EnvState {
       return ENV_COLOR_GAMUT;
     }
     if (canonical === 'prefers-color-scheme') {
-      const next = normalizeChoice(value, ['light', 'dark'], 'prefers-color-scheme');
+      const next = normalizeChoice(value, COLOR_SCHEME_CHOICES, 'prefers-color-scheme');
       if (next === this._colorScheme) return 0;
       this._colorScheme = next;
       this._invalidateSnapshot();
@@ -1328,23 +1374,24 @@ class EnvState {
   }
 
   _captureState() {
+    const insets = this._safeAreaInsets;
     return {
-      width: this.width,
-      height: this.height,
-      dpr: this.dpr,
-      rootPx: this.rootPx,
-      hover: this.hover,
-      pointer: this.pointer,
-      prefersReducedMotion: this.prefersReducedMotion,
-      colorGamut: this.colorGamut,
-      colorScheme: this.colorScheme,
-      orientation: this.orientation,
-      anyHover: this.anyHover,
-      anyPointer: this.anyPointer,
+      width: this._width,
+      height: this._height,
+      dpr: this._dpr,
+      rootPx: this._rootPx,
+      hover: this._hover,
+      pointer: this._pointer,
+      prefersReducedMotion: this._prefersReducedMotion,
+      colorGamut: this._colorGamut,
+      colorScheme: this._colorScheme,
+      orientation: this._orientation,
+      anyHover: this._anyHoverOverride || this._hover,
+      anyPointer: this._anyPointerOverride || this._pointer,
       _orientationOverride: this._orientationOverride,
       _anyHoverOverride: this._anyHoverOverride,
       _anyPointerOverride: this._anyPointerOverride,
-      safeAreaInsets: { ...this.safeAreaInsets },
+      safeAreaInsets: { top: insets.top, right: insets.right, bottom: insets.bottom, left: insets.left },
     };
   }
 
@@ -1359,8 +1406,8 @@ class EnvState {
     const hover = normalizeHover(state.hover ?? 'hover');
     const pointer = normalizePointer(state.pointer ?? 'fine', 'pointer');
     const prefersReducedMotion = normalizeReducedMotion(state.prefersReducedMotion ?? 'no-preference');
-    const colorGamut = normalizeChoice(state.colorGamut ?? 'srgb', ['srgb', 'p3', 'rec2020'], 'color-gamut');
-    const colorScheme = normalizeChoice(state.colorScheme ?? 'light', ['light', 'dark'], 'prefers-color-scheme');
+    const colorGamut = normalizeChoice(state.colorGamut ?? 'srgb', COLOR_GAMUT_CHOICES, 'color-gamut');
+    const colorScheme = normalizeChoice(state.colorScheme ?? 'light', COLOR_SCHEME_CHOICES, 'prefers-color-scheme');
     const orientationOverride = state._orientationOverride !== undefined
       ? normalizeOrientation(state._orientationOverride)
       : null;
@@ -1372,10 +1419,10 @@ class EnvState {
       : normalizePointer(state._anyPointerOverride, 'any-pointer');
     const insets = state.safeAreaInsets && typeof state.safeAreaInsets === 'object'
       ? {
-        top: nonNegative(state.safeAreaInsets.top ?? 0, 'safeAreaInsets.top'),
-        right: nonNegative(state.safeAreaInsets.right ?? 0, 'safeAreaInsets.right'),
-        bottom: nonNegative(state.safeAreaInsets.bottom ?? 0, 'safeAreaInsets.bottom'),
-        left: nonNegative(state.safeAreaInsets.left ?? 0, 'safeAreaInsets.left'),
+        top: nonNegative(state.safeAreaInsets.top ?? 0, SAFE_AREA_LABELS.top),
+        right: nonNegative(state.safeAreaInsets.right ?? 0, SAFE_AREA_LABELS.right),
+        bottom: nonNegative(state.safeAreaInsets.bottom ?? 0, SAFE_AREA_LABELS.bottom),
+        left: nonNegative(state.safeAreaInsets.left ?? 0, SAFE_AREA_LABELS.left),
       }
       : { top: 0, right: 0, bottom: 0, left: 0 };
     this._width = width;
@@ -1443,7 +1490,7 @@ class EnvState {
       'any-hover': this.anyHover,
       anyPointer: this.anyPointer,
       'any-pointer': this.anyPointer,
-      safeAreaInsets: Object.freeze({ ...this.safeAreaInsets }),
+      safeAreaInsets: Object.freeze({ top: this._safeAreaInsets.top, right: this._safeAreaInsets.right, bottom: this._safeAreaInsets.bottom, left: this._safeAreaInsets.left }),
       safeAreaInsetTop: this.safeAreaInsets.top,
       safeAreaInsetRight: this.safeAreaInsets.right,
       safeAreaInsetBottom: this.safeAreaInsets.bottom,
