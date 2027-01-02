@@ -1,10 +1,10 @@
-// CSF (CATCHSWALLOW P1-2): the computed-style service must fail closed on
-// style-kernel resolver failures. A StyleKernelResolverError raised by any of
-// the resolver read points (safeResolveEntry, resolveOne, readV2Row,
-// readSideTables, readPseudoContent, invalidate, getComputedBox) propagates out
-// of getComputedStyle instead of degrading into a default initial-value
-// snapshot. Ordinary (non-kernel) host resolver errors keep the existing
-// CSSOM fail-soft default snapshot contract.
+// CSF (CATCHSWALLOW P1-2, ADR-037): the computed-style service fails closed on
+// every resolver failure. A StyleKernelResolverError raised by any of the
+// resolver read points (safeResolveEntry, resolveOne, readV2Row,
+// readSideTables, readPseudoContent, readExtraStyle, invalidate, getComputedBox)
+// propagates out of getComputedStyle unchanged instead of degrading into a
+// default initial-value snapshot. Ordinary (non-kernel) exceptions propagate
+// wrapped in ComputedStyleError with the original error on `cause`.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -245,7 +245,7 @@ test('CSF: getPseudoContent kernel failure propagates out of readPseudoContent',
   }
 });
 
-test('CSF: getPseudoContent CONTENT_UNSUPPORTED is treated as absent content, not kernel fault', () => {
+test('CSF: getPseudoContent CONTENT_UNSUPPORTED propagates fail-closed, never absent-content fallback', () => {
   const { doc, facade, view } = makeKernelEnv();
   const error = kernelError(STYLE_KERNEL_RESOLVER_ERROR.CONTENT_UNSUPPORTED, 'content profile unsupported');
   const service = createComputedStyleService({
@@ -254,8 +254,10 @@ test('CSF: getPseudoContent CONTENT_UNSUPPORTED is treated as absent content, no
     resolver: viewThrowingAt(view, 'getPseudoContent', error),
   });
   try {
-    const snap = service.getComputedStyle(doc.getElementById('card'), '::before');
-    assert.ok(snap && typeof snap.getPropertyValue === 'function', 'pseudo computed snapshot returned');
+    assert.throws(
+      () => service.getComputedStyle(doc.getElementById('card'), '::before'),
+      (err) => err === error && err.code === STYLE_KERNEL_RESOLVER_ERROR.CONTENT_UNSUPPORTED,
+    );
   } finally {
     service.dispose();
     facade.dispose();
@@ -296,7 +298,7 @@ test('CSF: invalidate kernel failure propagates instead of being swallowed as be
   }
 });
 
-test('CSF: ordinary non-kernel resolver errors keep the CSSOM default snapshot contract', () => {
+test('CSF: ordinary non-kernel resolver errors throw typed ComputedStyleError with cause, never default snapshot', () => {
   const plainError = new Error('ordinary host resolver failure');
   const doc = buildDocumentFromHtml('<html><body><div id="x"></div></body></html>');
   doc.markDirty(doc.getElementById('x'), 1);
@@ -315,20 +317,23 @@ test('CSF: ordinary non-kernel resolver errors keep the CSSOM default snapshot c
     flushStylesIfDirty: () => {},
   });
   try {
-    const element = service.getComputedStyle(doc.getElementById('x'));
-    assert.equal(element.getPropertyValue('display'), 'block');
-    assert.equal(element.getPropertyValue('color'), 'rgb(0, 0, 0)');
-    assert.equal(element.getPropertyValue('width'), 'auto');
-
-    const pseudo = service.getComputedStyle(doc.getElementById('x'), '::before');
-    assert.equal(pseudo.getPropertyValue('content'), 'none');
-    assert.equal(pseudo.getPropertyValue('display'), 'block');
+    assert.throws(
+      () => service.getComputedStyle(doc.getElementById('x')),
+      (err) => err.name === 'ComputedStyleError'
+        && typeof err.code === 'string'
+        && err.code.startsWith('COMPUTED_STYLE_')
+        && err.cause === plainError,
+    );
+    assert.throws(
+      () => service.getComputedStyle(doc.getElementById('x'), '::before'),
+      (err) => err.name === 'ComputedStyleError' && err.cause === plainError,
+    );
   } finally {
     service.dispose();
   }
 });
 
-test('CSF: ordinary non-kernel error on a valid v2 row still swallows getComputedBox to defaults', () => {
+test('CSF: ordinary non-kernel error on a valid v2 row propagates out of getComputedBox (never decodeComputedBox fallback)', () => {
   const plainError = new Error('ordinary host box failure');
   const doc = buildDocumentFromHtml('<html><body><div id="x"></div></body></html>');
   const row = new Uint32Array(128);
@@ -345,11 +350,12 @@ test('CSF: ordinary non-kernel error on a valid v2 row still swallows getCompute
     resolver,
   });
   try {
-    const snap = service.getComputedStyle(doc.getElementById('x'));
-    assert.equal(snap.getPropertyValue('display'), 'block');
-    assert.equal(snap.getPropertyValue('color'), 'rgba(0, 0, 0, 0)');
-    assert.equal(snap.getPropertyValue('width'), 'auto');
-    assert.equal(snap.getPropertyValue('font-size'), '16px');
+    assert.throws(
+      () => service.getComputedStyle(doc.getElementById('x')),
+      (err) => err.name === 'ComputedStyleError'
+        && err.code === 'COMPUTED_STYLE_BOX_READ_FAILED'
+        && err.cause === plainError,
+    );
   } finally {
     service.dispose();
   }
