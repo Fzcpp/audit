@@ -95,8 +95,27 @@ function extractTopLevelFunctionSource(sourceText, name) {
   return sourceText.slice(start, end + 2);
 }
 
-function compileEntryFn(methodFnSource, preludeFnSources = []) {
-  const prelude = preludeFnSources.length > 0 ? `${preludeFnSources.join('\n')}\n` : '';
+function extractTopLevelConstSource(sourceText, name) {
+  const startMarker = `const ${name} = `;
+  const start = sourceText.indexOf(startMarker);
+  assert.notEqual(start, -1, `${name} top-level const found`);
+  const end = sourceText.indexOf('\n};', start);
+  assert.notEqual(end, -1, `${name} end found`);
+  return sourceText.slice(start, end + 3);
+}
+
+function moduleConstSources(sourceText) {
+  return ['INITIAL', 'NON_INHERITED', 'KW_CANON'].map((name) => extractTopLevelConstSource(sourceText, name));
+}
+
+function evalModuleConsts(sourceText) {
+  const code = `${moduleConstSources(sourceText).join('\n')}\nreturn { INITIAL, NON_INHERITED, KW_CANON };`;
+  return vm.runInThisContext(`(function() { ${code} })()`);
+}
+
+function compileEntryFn(methodFnSource, preludeFnSources = [], constSources = []) {
+  const preludeParts = [...constSources, ...preludeFnSources];
+  const prelude = preludeParts.length > 0 ? `${preludeParts.join('\n')}\n` : '';
   const factory = vm.runInThisContext(
     `(function(env) { with (env) { return (function() { ${prelude}${methodFnSource}\nreturn getSvgPaintEntry; })(); } })`,
   );
@@ -108,9 +127,11 @@ const baselineSource = readBaselineSource();
 const currentMethodSource = extractMethodFunctionSource(currentSource);
 const baselineMethodSource = extractMethodFunctionSource(baselineSource);
 const currentHelperSources = [extractTopLevelFunctionSource(currentSource, 'svgPaintColorNear')];
+const baselineConsts = evalModuleConsts(baselineSource);
+const currentConsts = evalModuleConsts(currentSource);
 
-const makeBaselineLookup = compileEntryFn(baselineMethodSource);
-const makeCurrentLookup = compileEntryFn(currentMethodSource, currentHelperSources);
+const makeBaselineLookup = compileEntryFn(baselineMethodSource, [], moduleConstSources(baselineSource));
+const makeCurrentLookup = compileEntryFn(currentMethodSource, currentHelperSources, moduleConstSources(currentSource));
 
 function makeEnv(sgp1ByNode, snapshotOverride) {
   const map = sgp1ByNode instanceof Map ? sgp1ByNode : new Map(sgp1ByNode || []);
@@ -129,20 +150,25 @@ function buildPairEnv(sgp1ByNode, snapshotOverride) {
   };
 }
 
-function assertParity(pair, node, label) {
+function assertParity(pair, node, label, expectNonThrow = true) {
   let outB;
   let outC;
   let threwB = null;
   let threwC = null;
   try { outB = pair.runB(node); } catch (e) { threwB = e; }
   try { outC = pair.runC(node); } catch (e) { threwC = e; }
-  assert.equal(threwC === null, threwB === null, `${label}: throw parity (${threwB && threwB.message} vs ${threwC && threwC.message})`);
-  if (threwB !== null) {
-    assert.equal(threwC.name, threwB.name, `${label}: error name parity`);
-    return { outB: undefined, outC: undefined, threwB };
+  if (expectNonThrow) {
+    assert.equal(threwB, null, `${label}: baseline must not throw (${threwB && threwB.stack})`);
+    assert.equal(threwC, null, `${label}: current must not throw (${threwC && threwC.stack})`);
+  } else {
+    assert.equal(threwC === null, threwB === null, `${label}: throw parity (${threwB && threwB.message} vs ${threwC && threwC.message})`);
+    if (threwB !== null) {
+      assert.equal(threwC.name, threwB.name, `${label}: error name parity`);
+      return { outB: undefined, outC: undefined, threwB };
+    }
   }
   assert.deepStrictEqual(outC, outB, `${label}: return value parity`);
-  return { outB, outC, threwB: null };
+  return { outB, outC, threwB: null, threwC: null };
 }
 
 function entry(propName, overrides = {}) {
@@ -176,6 +202,10 @@ test('M1067 baseline module loads from out mirror, export surface matches, and c
   assert.equal(Object.keys(currentMod).length, Object.keys(base).length);
   assert.equal(typeof currentMod.default, 'function', 'default export is a function');
   assert.equal(currentMod.createStyleKernelResolver.length, base.createStyleKernelResolver.length);
+  assert.deepStrictEqual(currentConsts, baselineConsts, 'extracted INITIAL/NON_INHERITED/KW_CANON constants match baseline');
+  assert.ok(Object.keys(currentConsts.INITIAL).length > 30, 'INITIAL table non-empty');
+  assert.ok(currentConsts.NON_INHERITED.opacity === 1 && currentConsts.NON_INHERITED.display === 1);
+  assert.equal(currentConsts.KW_CANON.geometricprecision, 'geometricPrecision');
 
   assert.ok(baselineMethodSource.includes('const sameColor = (a, b) =>'));
   assert.ok(baselineMethodSource.includes('sameColor(col, rowColor)'));
@@ -268,7 +298,7 @@ test('M1067 synthetic parent chains, cycles, throwing getters and early exits ma
     [lonely, [paintEntry(1, { color: RED }, 'fill'), entry('stroke-width', { valueKind: SGP1_VK.LENGTH, value: { unit: 1, value: 5 } })]],
     [noColorChainRoot, [paintEntry(2, { url: 'https://example.com/g.svg#grad', color: [0, 0, 0, 1] }, 'fill'), paintEntry(2, { url: '#local', color: [0, 0, 0, 1] }, 'stroke'), paintEntry(2, { url: 'https://example.com/g.svg#grad', color: [0.5, 0, 0, 1] }, 'fill')]],
     [noColorMid, [entry('visibility', { valueKind: SGP1_VK.KEYWORD, propId: SVG_PAINT_PROP_IDS.visibility, value: 2 })]],
-    [noColorLeaf, [entry('shape-rendering', { valueKind: SGP1_VK.KEYWORD, value: 3 }), entry('color-interpolation', { valueKind: SGP1_VK.KEYWORD, value: 2 }), entry('stroke-width', { valueKind: SGP1_VK.LENGTH, value: { unit: 1, value: 0 } })]],
+    [noColorLeaf, [entry('shape-rendering', { valueKind: SGP1_VK.KEYWORD, value: 4 }), entry('color-interpolation', { valueKind: SGP1_VK.KEYWORD, value: 2 }), entry('stroke-width', { valueKind: SGP1_VK.LENGTH, value: { unit: 1, value: 0 } }), entry('opacity', { origin: SGP1_ORIGIN.UNSET_INHERITED, valueKind: SGP1_VK.OPACITY, value: 0.6 }), entry('fill-opacity', { origin: SGP1_ORIGIN.UNSET_INHERITED, valueKind: SGP1_VK.OPACITY, value: 0.6 })]],
     [cycA, [paintEntry(1, { color: RED }, 'fill')]],
     [cycB, [entry('stroke-opacity', { valueKind: SGP1_VK.OPACITY, value: 0.25 })]],
     [cycLeafA, [paintEntry(1, { color: [1, 0.000999, 0] }, 'fill')]],
@@ -312,9 +342,10 @@ test('M1067 synthetic parent chains, cycles, throwing getters and early exits ma
   let checked = 0;
   for (const sc of scenarios) {
     const pair = buildPairEnv(sc.mapEntries, sc.snapshotOverride);
+    const expectNonThrow = sc.snapshotOverride !== null;
     for (const n of sc.nodes) {
-      const { outB, outC, threwB } = assertParity(pair, n, `${sc.label} / ${n && n.tagName}`);
-      if (threwB === null && outB !== null) {
+      const { outB, outC } = assertParity(pair, n, `${sc.label} / ${n && n.tagName}`, expectNonThrow);
+      if (expectNonThrow && outB !== null) {
         assert.notEqual(outC.effective, outB.effective, 'fresh effective Map per call');
         assert.equal(Object.getPrototypeOf(outC.resets), Object.prototype);
       }
@@ -329,6 +360,19 @@ test('M1067 synthetic parent chains, cycles, throwing getters and early exits ma
     assert.deepStrictEqual(logC, logB, `${sc.label}: parentNode getter read sequence matches baseline`);
   }
   assert.ok(checked >= 60, `exercised ${checked} node lookups`);
+
+  const richPair = buildPairEnv(baseMap);
+  const selfOut = assertParity(richPair, selfCyc, 'selfCyc RESET_INHERIT display').outB;
+  assert.deepEqual(selfOut.inheritResets, ['display'], 'RESET_INHERIT on display populates inheritResets');
+  assert.equal(selfOut.resets.display, 'inline', 'INITIAL.display = inline applied');
+  const leafOut = assertParity(richPair, noColorLeaf, 'noColorLeaf KW_CANON keywords').outB;
+  assert.equal(leafOut.effective.get('shape-rendering'), 'geometricPrecision', 'KW_CANON canonicalizes geometricprecision');
+  assert.equal(leafOut.effective.get('color-interpolation'), 'sRGB', 'KW_CANON canonicalizes srgb');
+  assert.equal(leafOut.effective.get('stroke-width'), '0', 'zero length stays 0 without px');
+  assert.equal(leafOut.resets.opacity, '1', 'UNSET_INHERITED on NON_INHERITED opacity resets to INITIAL.opacity 1');
+  assert.ok(leafOut.inheritResets.includes('fill-opacity'), 'UNSET_INHERITED on non-NON_INHERITED fill-opacity treated inherit-like');
+  const ownOut = assertParity(richPair, ownColor, 'ownColor inline currentColor').outB;
+  assert.equal(ownOut.effective.get('fill'), 'currentColor');
 });
 
 test('M1067 current-color tolerance 1e-3 boundary and channel/coercion edges match baseline', () => {
@@ -353,41 +397,62 @@ test('M1067 current-color tolerance 1e-3 boundary and channel/coercion edges mat
   const nodes = [];
   const map = new Map([[parent, [colorEntry(baseColor)]]]);
   for (let i = 0; i < candidates.length; i += 1) {
-    const n = { tagName: 'path', parentNode: parent, idx: i };
+    const n = { tagName: 'path', parentNode: parent, idx: i, kind: 'inherited' };
     nodes.push(n);
     map.set(n, [
       paintEntry(1, { color: candidates[i] }, 'fill'),
-      paintEntry(1, { color: candidates[(i + 7) % candidates.length] }, 'stroke'),
-      colorEntry(candidates[i], { valueKind: i % 3 === 0 ? SGP1_VK.COLOR : SGP1_VK.PAINT }),
-      entry('shape-rendering', { valueKind: SGP1_VK.KEYWORD, value: 2 }),
+      paintEntry(1, { color: candidates[i] }, 'stroke'),
+      colorEntry('non-array-color-skip', { valueKind: SGP1_VK.COLOR }),
+      colorEntry([0.9, 0.8, 0.7, 1], { valueKind: SGP1_VK.PAINT }),
+      entry('shape-rendering', { valueKind: SGP1_VK.KEYWORD, value: 4 }),
       entry('pointer-events', { valueKind: SGP1_VK.KEYWORD, propId: SVG_PAINT_PROP_IDS['pointer-events'], value: 3 }),
-      entry('fill', { origin: SGP1_ORIGIN.INHERITED_ONLY }),
-      entry('fill', { origin: SGP1_ORIGIN.INHERITED_ONLY }),
+      entry('clip-rule', { origin: SGP1_ORIGIN.INHERITED_ONLY }),
       entry('opacity', { origin: SGP1_ORIGIN.UNSET_INHERITED, valueKind: SGP1_VK.OPACITY, value: 0.4 }),
       entry('stroke-width', { origin: SGP1_ORIGIN.RESET_INITIAL, valueKind: SGP1_VK.LENGTH, value: { unit: 1, value: 3 } }),
       entry('stroke-linecap', { origin: SGP1_ORIGIN.RESET_INHERIT_NO_ANCESTOR, valueKind: SGP1_VK.KEYWORD, propId: SVG_PAINT_PROP_IDS['stroke-linecap'], value: 1 }),
-      entry('custom-reset', { origin: SGP1_ORIGIN.RESET_INITIAL, valueKind: SGP1_VK.OPACITY, value: 0.25 }),
-      entry('custom-unresolved', { origin: SGP1_ORIGIN.UNRESOLVED_VAR, valueKind: SGP1_VK.KEYWORD, value: 999 }),
+      entry('overflow', { origin: SGP1_ORIGIN.UNSET_NON_INHERITED, valueKind: SGP1_VK.KEYWORD, propId: SVG_PAINT_PROP_IDS.overflow, value: 2 }),
     ]);
   }
-  // Also inline rowColor present on the node itself (skips ancestor walk).
   const inlineNodes = [];
   for (let i = 0; i < candidates.length; i += 1) {
-    const n = { tagName: 'g', parentNode: parent, idx: i };
+    const n = { tagName: 'g', parentNode: parent, idx: i, kind: 'inline' };
     inlineNodes.push(n);
     map.set(n, [
-      colorEntry(candidates[i], { origin: SGP1_ORIGIN.DIRECT }),
-      colorEntry(RED),
-      paintEntry(1, { color: candidates[(i + 3) % candidates.length] }, 'stroke'),
-      paintEntry(3, null, 'fill'),
-      paintEntry(4, undefined, 'stroke'),
-      paintEntry(2, { url: '#g' }, 'fill'),
+      colorEntry(baseColor, { origin: SGP1_ORIGIN.DIRECT }),
+      paintEntry(1, { color: candidates[i] }, 'fill'),
+      paintEntry(1, { color: candidates[i] }, 'stroke'),
+      paintEntry(3, null, 'flood-color'),
+      paintEntry(4, undefined, 'lighting-color'),
+      paintEntry(2, { url: '#g' }, 'marker-start'),
     ]);
   }
 
   const pair = buildPairEnv(map);
+  const nearCandidateIdx = 4;
+  const farCandidateIdx = 12 * 4;
+  assert.ok(Math.abs(candidates[nearCandidateIdx][0] - baseColor[0]) < 1e-3 && Math.abs(candidates[nearCandidateIdx][0] - baseColor[0]) > 0);
+  assert.ok(Math.abs(candidates[farCandidateIdx][0] - baseColor[0]) > 1e-3);
   for (const n of [...nodes, ...inlineNodes]) {
-    assertParity(pair, n, `tolerance case ${n.tagName}:${n.idx}`);
+    const { outB, outC } = assertParity(pair, n, `tolerance case ${n.kind}:${n.idx}`, true);
+    assert.ok(outB !== null && outC !== null, `tolerance case ${n.kind}:${n.idx} produces non-null entry`);
+    const fillB = outB.effective.get('fill');
+    const strokeB = outB.effective.get('stroke');
+    assert.equal(typeof fillB, 'string');
+    assert.equal(strokeB, fillB, 'fill and stroke compare the same candidate against fixed baseColor');
+    if (n.idx === nearCandidateIdx) {
+      assert.equal(fillB, 'currentColor', `near 1e-3 boundary candidate (${n.kind}) maps fill to currentColor`);
+    } else if (n.idx === farCandidateIdx) {
+      assert.notEqual(fillB, 'currentColor', `far candidate (${n.kind}) must not map fill to currentColor`);
+      assert.match(fillB, /^#|^rgba\(/);
+    }
+  }
+  for (let idx = 0; idx < 28; idx += 1) {
+    const out = pair.runB(nodes[idx]);
+    assert.equal(out.effective.get('fill'), 'currentColor', `within-1e-3 candidate index ${idx} is currentColor`);
+  }
+  for (let idx = 28; idx < 56; idx += 1) {
+    const out = pair.runB(nodes[idx]);
+    assert.notEqual(out.effective.get('fill'), 'currentColor', `outside-1e-3 candidate index ${idx} stays hex`);
   }
 });
 
@@ -459,7 +524,7 @@ test('M1067 parentNode getter throw positions and Set lazy allocation match base
   const throwFirst = {};
   Object.defineProperty(throwFirst, 'parentNode', { get() { throw new RangeError('boom-first'); } });
   const m1 = new Map([[throwFirst, [paintEntry(1, { color: RED }, 'fill')]]]);
-  assertParity(buildPairEnv(m1), throwFirst, 'initial parentNode getter throws');
+  assertParity(buildPairEnv(m1), throwFirst, 'initial parentNode getter throws', true);
 
   const ancestorThrow = {};
   Object.defineProperty(ancestorThrow, 'parentNode', { get() { throw new RangeError('boom-ancestor'); } });
@@ -468,7 +533,7 @@ test('M1067 parentNode getter throw positions and Set lazy allocation match base
     [childOfThrow, [paintEntry(1, { color: RED }, 'fill')]],
     [ancestorThrow, [paintEntry(1, { color: RED }, 'stroke')]],
   ]);
-  assertParity(buildPairEnv(m2), childOfThrow, 'ancestor parentNode getter throws after row scan');
+  assertParity(buildPairEnv(m2), childOfThrow, 'ancestor parentNode getter throws after row scan', true);
 });
 
 test('M1067 entry short-circuit getter read counts and parentNode read counts match baseline', () => {
@@ -508,6 +573,9 @@ test('M1067 entry short-circuit getter read counts and parentNode read counts ma
 
   const parentRow = [
     spyEntry(entry('opacity', { valueKind: SGP1_VK.OPACITY, value: 0.5 }), 'p0'),
+    spyEntry(entry('display', { origin: SGP1_ORIGIN.RESET_INHERIT, valueKind: SGP1_VK.KEYWORD, propId: 30, value: 2 }), 'p1'),
+    spyEntry(entry('text-rendering', { valueKind: SGP1_VK.KEYWORD, value: 2 }), 'p2'),
+    spyEntry(entry('overflow', { origin: SGP1_ORIGIN.UNSET_NON_INHERITED, valueKind: SGP1_VK.KEYWORD, propId: 31, value: 2 }), 'p3'),
   ];
 
   const map = new Map([[child, row], [parent, parentRow]]);
@@ -535,6 +603,11 @@ test('M1067 entry short-circuit getter read counts and parentNode read counts ma
 
   assert.deepStrictEqual(c, b);
   assert.deepStrictEqual(cParentOnly, bParentOnly);
+  assert.equal(cParentOnly.resets.display, 'inline', 'RESET_INHERIT display uses INITIAL.display via NON_INHERITED false');
+  assert.ok(cParentOnly.inheritResets.includes('display'));
+  assert.equal(cParentOnly.resets.overflow, 'visible', 'UNSET_NON_INHERITED on NON_INHERITED overflow resets to INITIAL.overflow visible');
+  assert.equal(cParentOnly.effective.get('overflow'), 'visible');
+  assert.equal(cParentOnly.effective.get('text-rendering'), 'optimizeSpeed', 'KW_CANON maps optimizespeed -> optimizeSpeed');
   assert.deepStrictEqual(cParentLog, bParentLog, 'parent row read order matches baseline');
   const expectedCLog = bLog.slice();
   const dupIdx = expectedCLog.findIndex((x, i) => x === 'e3.value' && expectedCLog[i - 1] === 'e3.value');
@@ -556,6 +629,14 @@ const REAL_RULES = [
   { selector: '.grp', declarations: { color: '#abcdef', fill: 'none', opacity: '0.8' } },
   { selector: '.deep', declarations: { stroke: 'currentColor', 'fill-opacity': '0.5' } },
   { selector: '.plain', declarations: { 'stroke-width': '2px', visibility: 'hidden' } },
+  { selector: '.solid-near', declarations: { color: 'rgb(32, 64, 96)', fill: 'rgb(32.1, 64, 96)', stroke: 'rgb(32.15, 64.05, 96)' } },
+  { selector: '.solid-out', declarations: { color: 'rgb(32, 64, 96)', fill: 'rgb(32.5, 64, 96)', stroke: '#204061' } },
+  { selector: '.exact-hex', declarations: { color: '#336699', fill: '#336699', stroke: '#33669a' } },
+  { selector: '.named-upper', declarations: { color: 'RED', fill: 'red', stroke: 'BLUE' } },
+  { selector: '.rgb-upper', declarations: { color: 'RGB(10, 20, 30)', fill: 'rgb(10, 20, 30)', stroke: '#0A141E' } },
+  { selector: '.hex-upper', declarations: { color: '#ABCDEF', fill: '#ABCDEF', stroke: '#abcdeg' } },
+  { selector: '.url-none', declarations: { color: '#112233', fill: 'url(#grad)', stroke: 'none' } },
+  { selector: '.inherit-solid', declarations: { fill: '#204060', stroke: '#204060' } },
 ];
 
 test('M1067 real WASM resolver facade getSvgPaintEntry parity including live parentNode edits', async () => {
@@ -574,9 +655,30 @@ test('M1067 real WASM resolver facade getSvgPaintEntry parity including live par
     const grp = el('g', { className: 'grp', children: [mid, leaf] });
     const own = el('path', { className: 'own' });
     const inh = el('rect', { className: 'inherits', children: [el('rect', { className: 'deep' })] });
-    const rootSvg = el('svg', { children: [own, inh, grp] });
+    const solidNear = el('path', { className: 'solid-near' });
+    const solidOut = el('path', { className: 'solid-out' });
+    const exactHex = el('path', { className: 'exact-hex' });
+    const namedUpper = el('path', { className: 'named-upper' });
+    const rgbUpper = el('path', { className: 'rgb-upper' });
+    const hexUpper = el('path', { className: 'hex-upper' });
+    const urlNone = el('path', { className: 'url-none' });
+    const inheritSolid = el('rect', { className: 'inherit-solid', parentNode: null });
+    const rootSvg = el('svg', { children: [own, inh, grp, solidNear, solidOut, exactHex, namedUpper, rgbUpper, hexUpper, urlNone] });
     const root = doc([rootSvg]);
-    return { root, nodes: [rootSvg, own, inh, grp, mid, leaf, ...inh.childNodes] };
+    rootSvg.childNodes.push(inheritSolid);
+    inheritSolid.parentNode = rootSvg;
+    return {
+      root,
+      nodes: [rootSvg, own, inh, grp, mid, leaf, ...inh.childNodes, solidNear, solidOut, exactHex, namedUpper, rgbUpper, hexUpper, urlNone, inheritSolid],
+      solidNear,
+      solidOut,
+      exactHex,
+      namedUpper,
+      rgbUpper,
+      hexUpper,
+      urlNone,
+      inheritSolid,
+    };
   }
 
   const domB = buildDom();
@@ -589,6 +691,28 @@ test('M1067 real WASM resolver facade getSvgPaintEntry parity including live par
       assert.deepStrictEqual(rC.getSvgPaintEntry(domC.nodes[i]), rB.getSvgPaintEntry(domB.nodes[i]), `initial node ${i}`);
     }
 
+    const nearEntry = rB.getSvgPaintEntry(domB.solidNear);
+    assert.ok(nearEntry !== null);
+    assert.equal(nearEntry.effective.get('fill'), 'currentColor', 'rgb(32.1,64,96) within 1e-3 of color rgb(32,64,96) maps fill to currentColor');
+    assert.equal(nearEntry.effective.get('stroke'), 'currentColor', 'near stroke also maps to currentColor');
+
+    const outEntry = rB.getSvgPaintEntry(domB.solidOut);
+    assert.ok(outEntry !== null);
+    assert.notEqual(outEntry.effective.get('fill'), 'currentColor', 'rgb(32.5,64,96) outside 1e-3 of color stays hex');
+    assert.notEqual(outEntry.effective.get('stroke'), 'currentColor', '#204061 (b=97 vs 96) outside 1e-3 of #204060 stays hex');
+    assert.notEqual(outEntry.effective.get('fill'), outEntry.effective.get('stroke'));
+
+    assert.equal(rB.getSvgPaintEntry(domB.exactHex).effective.get('fill'), 'currentColor');
+    assert.notEqual(rB.getSvgPaintEntry(domB.exactHex).effective.get('stroke'), 'currentColor');
+    assert.equal(rB.getSvgPaintEntry(domB.namedUpper).effective.get('fill'), 'currentColor', 'named color RED/red matches currentColor');
+    assert.notEqual(rB.getSvgPaintEntry(domB.namedUpper).effective.get('stroke'), 'currentColor');
+    assert.equal(rB.getSvgPaintEntry(domB.rgbUpper).effective.get('fill'), 'currentColor', 'uppercase RGB() color input matches');
+    assert.equal(rB.getSvgPaintEntry(domB.hexUpper).effective.get('fill'), 'currentColor', 'uppercase hex #ABCDEF matches lowercase fill');
+    assert.equal(rB.getSvgPaintEntry(domB.urlNone).effective.get('fill'), 'url(#grad)', 'url(#grad) stays url ref');
+    assert.equal(rB.getSvgPaintEntry(domB.urlNone).effective.get('stroke'), 'none', 'none paint stays none');
+    const inheritSolidEntry = rB.getSvgPaintEntry(domB.inheritSolid);
+    assert.ok(inheritSolidEntry !== null && inheritSolidEntry.effective.get('fill') === 'currentColor', 'inherited color from svg matches solid fill');
+
     // Re-parent nodes WITHOUT re-resolving: state.snapshot stays the same object,
     // proving lookup never relies on stale parent-chain caching.
     const cChild = domC.nodes[1];
@@ -598,6 +722,14 @@ test('M1067 real WASM resolver facade getSvgPaintEntry parity including live par
       bChild.parentNode = domB.nodes[targetIdx];
       assert.deepStrictEqual(rC.getSvgPaintEntry(cChild), rB.getSvgPaintEntry(bChild), `reparent to ${targetIdx}`);
     }
+
+    const savedCSolid = domC.solidNear.parentNode;
+    const savedBSolid = domB.solidNear.parentNode;
+    domC.solidNear.parentNode = domC.inheritSolid;
+    domB.solidNear.parentNode = domB.inheritSolid;
+    assert.deepStrictEqual(rC.getSvgPaintEntry(domC.solidNear), rB.getSvgPaintEntry(domB.solidNear), 'reparented solid-near still compares against its own inline color');
+    domC.solidNear.parentNode = savedCSolid;
+    domB.solidNear.parentNode = savedBSolid;
 
     const cycA = domC.nodes[3];
     const cycB = domC.nodes[4];
