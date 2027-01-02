@@ -454,8 +454,16 @@ export function normalizeResolverViewport(options = {}) {
   if (!viewport || typeof viewport !== 'object') return DEFAULT_RESOLVER_VIEWPORT;
   let width = 0;
   let height = 0;
-  try { const n = Number(viewport.width); width = Number.isFinite(n) ? n : 0; } catch { width = 0; }
-  try { const n = Number(viewport.height); height = Number.isFinite(n) ? n : 0; } catch { height = 0; }
+  try {
+    const rw = viewport.width;
+    if (typeof rw === 'number') width = Number.isFinite(rw) ? rw : 0;
+    else { const n = Number(rw); width = Number.isFinite(n) ? n : 0; }
+  } catch { width = 0; }
+  try {
+    const rh = viewport.height;
+    if (typeof rh === 'number') height = Number.isFinite(rh) ? rh : 0;
+    else { const n = Number(rh); height = Number.isFinite(n) ? n : 0; }
+  } catch { height = 0; }
   const insets = getSafeAreaInsets(viewport);
   const saTop = insets && Number.isFinite(insets.top) ? insets.top : 0;
   const saRight = insets && Number.isFinite(insets.right) ? insets.right : 0;
