@@ -141,6 +141,12 @@ const ANIM_SHORTHANDS = [
   'fade 800ms cubic-bezier(0.4, 0, 0.2, 1) infinite paused',
   'fade 600ms steps(4, end) running, slide 1200ms ease-out paused',
   'invalid-not-a-shorthand',
+  'a ',
+  ' a',
+  '\ta',
+  'a\n',
+  '  a  ',
+  '  fade 1000ms linear  ',
 ];
 
 const PLAY_STATES = [
@@ -369,6 +375,47 @@ test('M1030 multi-visit mixed shorthand and structured visits do not contaminate
       for (let f = 0; f < 6; f += 1) {
         assert.deepEqual(run(branchSampler, f * 50), run(baselineSampler, f * 50));
       }
+    }
+  } finally {
+    baselineSampler.dispose();
+    branchSampler.dispose();
+  }
+});
+
+test('M1030 2-char and whitespace-padded animation/transition shorthands match baseline end-to-end', () => {
+  const baselineSampler = baselineModule.createHostAnimationSampler({ core: instantiate() });
+  const branchSampler = branchNamespace.createHostAnimationSampler({ core: instantiate() });
+  try {
+    const edgeStrings = [
+      'a ', ' a', '\ta', 'a\n', '  a  ', '   ', '\u00a0', '', '\u3000', '\u2028', '\ufeff', 'a\u200b',
+      'fade 1s linear', ' fade 1s linear ', 'fade 1s linear', '\u200ba\u200b',
+      'b ', ' b', 'opacity 1s ease', ' opacity 1s ease ', '\u00a0opacity 1s linear\u00a0',
+    ];
+    for (let round = 0; round < 4; round += 1) {
+      const runOne = (sampler, salt) => {
+        const visits = edgeStrings.map((text, i) => {
+          const node = { nodeId: 4000 + i, nodeType: 1 };
+          const style = i % 2 === 0
+            ? { animation: text, animationPlayState: i % 4 === 0 ? 'running' : undefined }
+            : { transition: text, animation: text, animationPlayState: 'paused' };
+          return { node, styleRecordV2: baseRow(), style };
+        });
+        const contract = sampler.sample({
+          visits,
+          tables: emptyTables(),
+          timeMs: 250 + round * 40 + salt,
+          keyframesOf: (name) => (name === 'a' || name === 'b' || name === 'fade' ? KEYFRAMES.fade : null),
+          animationStyleOf: (node) => (node.nodeId % 5 === 0 ? { animations: null } : null),
+        });
+        return {
+          rows: visits.map((v) => Array.from(contract.rowOf(v.node).row)),
+          sideTables: contract.sideTables ? Array.from(contract.sideTables) : null,
+          animationMeta: contract.animationMeta,
+          transitionMeta: contract.transitionMeta,
+          stats: contract.stats,
+        };
+      };
+      assert.deepEqual(runOne(branchSampler, 0), runOne(baselineSampler, 0), `edge shorthand round ${round}`);
     }
   } finally {
     baselineSampler.dispose();

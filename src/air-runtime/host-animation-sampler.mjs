@@ -568,10 +568,7 @@ function isTrimWhitespaceCode(code) {
 
 function hasNonTrimWhitespace(value) {
   const len = value.length;
-  if (len === 0) return false;
-  if (!isTrimWhitespaceCode(value.charCodeAt(0))
-    && !isTrimWhitespaceCode(value.charCodeAt(len - 1))) return true;
-  for (let i = 1; i < len - 1; i += 1) {
+  for (let i = 0; i < len; i += 1) {
     if (!isTrimWhitespaceCode(value.charCodeAt(i))) return true;
   }
   return false;
@@ -836,9 +833,14 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
         // properties; release references immediately afterwards.
         const scratch = overlayResolveScratch;
         scratch.animations = records;
-        scratch.animation = style !== null ? style.animation : undefined;
-        scratch.animationPlayState = style !== null ? style.animationPlayState : undefined;
-        scratch['animation-play-state'] = style !== null ? style['animation-play-state'] : undefined;
+        scratch.animation = !validStructuredAnimationRecords(records) && style !== null
+          ? style.animation
+          : undefined;
+        const animationPlayState = style !== null ? style.animationPlayState : undefined;
+        scratch.animationPlayState = animationPlayState;
+        scratch['animation-play-state'] = animationPlayState === undefined && style !== null
+          ? style['animation-play-state']
+          : undefined;
         let resolved;
         try {
           resolved = resolveAnimationRecordsForStyle(scratch);
