@@ -1356,18 +1356,18 @@ function sliceKernelStreamForSegment(plan, seg, fullPacked, fullBuffer, fullRang
   if (!(fullBuffer instanceof Float32Array)) return null;
   const fullItems = plan.items;
   const fullItemCount = fullItems.length;
+  const rangeWords = fullItemCount * ITEM_INSTANCE_RANGE_STRIDE_U32;
   if (!Number.isInteger(fullRangeCount) || fullRangeCount !== fullItemCount) return null;
-  if (fullRanges.length < fullItemCount * ITEM_INSTANCE_RANGE_STRIDE_U32) return null;
+  if (fullRanges.length < rangeWords) return null;
   if (!Number.isInteger(fullInstanceCount) || fullInstanceCount < 0) return null;
   if (!Number.isInteger(stride) || stride <= 0) return null;
   if (fullBuffer.length < fullInstanceCount * stride) return null;
   // Re-check per segment so mid-loop mutations (e.g. snapshot hooks touching
   // packed.itemInstanceRanges / instanceStream) still fall back per segment.
   let expectedStart = 0;
-  for (let i = 0; i < fullItemCount; i += 1) {
-    const rowStart = fullRanges[i * ITEM_INSTANCE_RANGE_STRIDE_U32];
-    const rowCount = fullRanges[i * ITEM_INSTANCE_RANGE_STRIDE_U32 + 1];
-    if (rowStart !== expectedStart || rowCount < 1) return null;
+  for (let p = 0; p < rangeWords; p += ITEM_INSTANCE_RANGE_STRIDE_U32) {
+    const rowCount = fullRanges[p + 1];
+    if (fullRanges[p] !== expectedStart || rowCount < 1) return null;
     expectedStart += rowCount;
   }
   if (expectedStart !== fullInstanceCount) return null;
@@ -1378,7 +1378,7 @@ function sliceKernelStreamForSegment(plan, seg, fullPacked, fullBuffer, fullRang
     fullIndexByItem = new Map();
     for (let i = 0; i < fullItemCount; i += 1) {
       const item = fullItems[i];
-      if (item !== null && typeof item === 'object' && !fullIndexByItem.has(item)) {
+      if (item !== null && typeof item === 'object' && fullIndexByItem.get(item) === undefined) {
         fullIndexByItem.set(item, i);
       }
     }
@@ -1388,51 +1388,79 @@ function sliceKernelStreamForSegment(plan, seg, fullPacked, fullBuffer, fullRang
       sharedCtx.fullItemsSnapshot = fullItems.slice();
     }
   }
+  const drawItems = seg.drawItems;
+  const drawLen = drawItems.length;
   const segItems = [];
   const segStarts = [];
-  const segRanges = [];
+  let segStartLen = 0;
   let segInstanceTotal = 0;
-  for (let d = 0; d < seg.drawItems.length; d += 1) {
-    const entry = seg.drawItems[d];
-    if (!entry || typeof entry !== 'object' || !entry.item || typeof entry.item !== 'object') return null;
+  for (let d = 0; d < drawLen; d += 1) {
+    const entry = drawItems[d];
+    if (!entry || typeof entry !== 'object') return null;
+    const item = entry.item;
+    if (!item || typeof item !== 'object') return null;
     // A segment view degrades filter items and drops group markers (see
     // createSegmentDrawPlan); the slice mirrors that skip exactly.
-    if (isFilterRenderItem(entry.item) || isGroupRenderItem(entry.item)) continue;
-    const ord = fullIndexByItem.get(entry.item);
+    if (isFilterRenderItem(item) || isGroupRenderItem(item)) continue;
+    const ord = fullIndexByItem.get(item);
     if (ord === undefined) return null;
-    const start = fullRanges[ord * ITEM_INSTANCE_RANGE_STRIDE_U32];
-    const count = fullRanges[ord * ITEM_INSTANCE_RANGE_STRIDE_U32 + 1];
-    if (!Number.isInteger(start) || start < 0 || !Number.isInteger(count) || count < 1) return null;
-    if (start + count > fullInstanceCount) return null;
-    segRanges.push(segInstanceTotal, count);
+    const rOff = ord * ITEM_INSTANCE_RANGE_STRIDE_U32;
+    const start = fullRanges[rOff];
+    const count = fullRanges[rOff + 1];
+    if (!(count >= 1) || !(start + count <= fullInstanceCount)) return null;
+    segStarts[segStartLen] = start;
+    segStarts[segStartLen + 1] = count;
+    segStartLen += ITEM_INSTANCE_RANGE_STRIDE_U32;
     segInstanceTotal += count;
-    segItems.push(entry.item);
-    segStarts.push(start, count);
+    segItems.push(item);
   }
   const floatLength = segInstanceTotal * stride;
   if (floatLength > fullBuffer.length) return null;
   const instances = new Float32Array(floatLength);
-  let cursor = 0;
-  for (let p = 0; p < segStarts.length; p += 2) {
-    const start = segStarts[p];
-    const count = segStarts[p + 1];
-    instances.set(fullBuffer.subarray(start * stride, (start + count) * stride), cursor);
-    cursor += count * stride;
+  const segItemCount = segItems.length;
+  const rangeTable = new Uint32Array(segItemCount * ITEM_INSTANCE_RANGE_STRIDE_U32);
+  let cursorFloat = 0;
+  let localStart = 0;
+  for (let j = 0, p = 0; j < segItemCount;) {
+    const startFloat = segStarts[p] * stride;
+    const firstCount = segStarts[p + 1];
+    let endFloat = startFloat + firstCount * stride;
+    let rOff = j * ITEM_INSTANCE_RANGE_STRIDE_U32;
+    rangeTable[rOff] = localStart;
+    rangeTable[rOff + 1] = firstCount;
+    localStart += firstCount;
+    j += 1;
+    p += ITEM_INSTANCE_RANGE_STRIDE_U32;
+    while (j < segItemCount) {
+      if (segStarts[p] * stride !== endFloat) break;
+      const nextCount = segStarts[p + 1];
+      rOff += ITEM_INSTANCE_RANGE_STRIDE_U32;
+      rangeTable[rOff] = localStart;
+      rangeTable[rOff + 1] = nextCount;
+      localStart += nextCount;
+      endFloat += nextCount * stride;
+      j += 1;
+      p += ITEM_INSTANCE_RANGE_STRIDE_U32;
+    }
+    instances.set(fullBuffer.subarray(startFloat, endFloat), cursorFloat);
+    cursorFloat += endFloat - startFloat;
   }
-  const rangeTable = new Uint32Array(segRanges);
+  const planGrad = plan.gradTable;
+  const fullGrad = fullPacked.gradTable;
+  const fullClip = fullPacked.clipTable;
   const sliced = {
     buffer: instances,
     instanceCount: segInstanceTotal,
     strideFloats: stride,
     byteLength: floatLength * 4,
     floatLength,
-    gradTable: plan.gradTable !== undefined ? plan.gradTable : (fullPacked.gradTable !== undefined ? fullPacked.gradTable : null),
+    gradTable: planGrad !== undefined ? planGrad : (fullGrad !== undefined ? fullGrad : null),
   };
-  if (fullPacked.clipTable !== undefined && fullPacked.clipTable !== null) sliced.clipTable = fullPacked.clipTable;
+  if (fullClip !== undefined && fullClip !== null) sliced.clipTable = fullClip;
   sliced.meta = segItems;
   sliced.instanceStream = KERNEL_EXPANDED_INSTANCE_STREAM;
   sliced.itemInstanceRanges = rangeTable;
-  sliced.itemInstanceRangeCount = segItems.length;
+  sliced.itemInstanceRangeCount = segItemCount;
   return sliced;
 }
 
@@ -1796,16 +1824,20 @@ function looksLikeTextNode(node) {
 function nodeTextContent(node) {
   if (!node || typeof node !== 'object') return '';
   try {
-    if (typeof node.textContent === 'string') return node.textContent;
+    const value = node.textContent;
+    if (typeof value === 'string') return value;
   } catch (_textContentError) { /* fall through to the next text field */ }
   try {
-    if (typeof node.data === 'string') return node.data;
+    const value = node.data;
+    if (typeof value === 'string') return value;
   } catch (_dataError) { /* fall through to the next text field */ }
   try {
-    if (typeof node.nodeValue === 'string') return node.nodeValue;
+    const value = node.nodeValue;
+    if (typeof value === 'string') return value;
   } catch (_nodeValueError) { /* fall through to the next text field */ }
   try {
-    if (typeof node.text === 'string') return node.text;
+    const value = node.text;
+    if (typeof value === 'string') return value;
   } catch (_textError) { /* unreadable text field: treat as empty */ }
   return '';
 }
@@ -6371,44 +6403,44 @@ export function createAirRuntime(deps) {
     textScanSlotInUse[slot] = false;
   }
 
-  function scanTextContents() {
-    if (textScanInFlight) {
-      const entries = [];
-      let hasDuplicateTextRefs = false;
-      if (!root || typeof root !== 'object') {
-        scanTextContents.entryLength = 0;
-        scanTextContents.hasDuplicateTextRefs = false;
-        return entries;
-      }
-      const stack = [root];
-      const seen = new Set();
-      const textSeen = new Set();
-      let guard = 0;
-      while (stack.length > 0 && guard <= 200000) {
-        guard += 1;
-        const node = stack.pop();
-        if (!node || typeof node !== 'object') continue;
-        if (node.nodeType === 3 || node.tagName === '#TEXT' || node.tagName === '#TEXT_NODE') {
-          if (textSeen.has(node)) hasDuplicateTextRefs = true;
-          else textSeen.add(node);
-          entries.push(node, nodeTextContent(node));
-          continue;
-        }
-        if (seen.has(node)) continue;
-        seen.add(node);
-        const children = childNodesOf(node);
-        if (children) {
-          for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
-        }
-      }
-      scanTextContents.entryLength = entries.length;
-      scanTextContents.hasDuplicateTextRefs = hasDuplicateTextRefs;
+  function scanTextContentsReentrant() {
+    const entries = [];
+    let hasDuplicateTextRefs = false;
+    if (!root || typeof root !== 'object') {
+      scanTextContents.entryLength = 0;
+      scanTextContents.hasDuplicateTextRefs = false;
       return entries;
     }
+    const stack = [root];
+    const seen = new Set();
+    const textSeen = new Set();
+    let guard = 0;
+    while (stack.length > 0 && guard <= 200000) {
+      guard += 1;
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (node.nodeType === 3 || node.tagName === '#TEXT' || node.tagName === '#TEXT_NODE') {
+        if (textSeen.has(node)) hasDuplicateTextRefs = true;
+        else textSeen.add(node);
+        entries.push(node, nodeTextContent(node));
+        continue;
+      }
+      if (seen.has(node)) continue;
+      seen.add(node);
+      const children = childNodesOf(node);
+      if (children) {
+        for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+      }
+    }
+    scanTextContents.entryLength = entries.length;
+    scanTextContents.hasDuplicateTextRefs = hasDuplicateTextRefs;
+    return entries;
+  }
 
-    if (!root || typeof root !== 'object') {
-      // Scans ran before commit only ever read entries[0..entryLength); a fresh
-      // array keeps this early return allocation-free of length semantics.
+  function scanTextContents() {
+    if (textScanInFlight) return scanTextContentsReentrant();
+    const rootNode = root;
+    if (!rootNode || typeof rootNode !== 'object') {
       scanTextContents.entryLength = 0;
       scanTextContents.hasDuplicateTextRefs = false;
       return [];
@@ -6421,7 +6453,6 @@ export function createAirRuntime(deps) {
     if (slot !== -1) textScanSlotInUse[slot] = true;
     textScanInFlight = true;
     let handedOff = false;
-    let out = 0;
     try {
       if (textScanGeneration >= Number.MAX_SAFE_INTEGER - 1) {
         textScanSeenMap = new WeakMap();
@@ -6433,8 +6464,9 @@ export function createAirRuntime(deps) {
       const seenMap = textScanSeenMap;
       const textSeenMap = textScanTextSeenMap;
       const stack = textScanStack;
-      stack[0] = root;
+      stack[0] = rootNode;
       let top = 1;
+      let out = 0;
       let guard = 0;
       let hasDuplicateTextRefs = false;
       while (top > 0 && guard <= 200000) {
@@ -6463,13 +6495,11 @@ export function createAirRuntime(deps) {
       handedOff = true;
       return entries;
     } finally {
-      for (let i = 0, n = textScanStack.length; i < n; i += 1) textScanStack[i] = null;
+      const stack = textScanStack;
+      for (let i = 0, n = stack.length; i < n; i += 1) stack[i] = null;
       textScanInFlight = false;
       if (!handedOff) {
-        if (slot !== -1) {
-          for (let i = 0; i < out; i += 1) entries[i] = null;
-          textScanSlotInUse[slot] = false;
-        }
+        if (slot !== -1) textScanSlotInUse[slot] = false;
         scanTextContents.entryLength = 0;
       }
     }
