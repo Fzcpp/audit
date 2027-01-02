@@ -11,8 +11,10 @@
  *
  * The module is pure and side-effect free on import (zero `node:` imports),
  * so it is safe to load in the browser and in the wx mini-game runtime. It
- * never mutates the target and never reads through a throwing getter without
- * recording a structured error instead.
+ * never mutates the target. Contract violations are reported as structured
+ * errors; unexpected host exceptions (throwing getters, proxy traps, hostile
+ * iterators) abort validation and rethrow as SceneValidationInternalError
+ * with code `SCENE_VALIDATION_INTERNAL_ERROR` and the original `cause`.
  *
  * Accepted target shapes:
  *   - an array of draw items, or
@@ -74,10 +76,10 @@
  * option there is no capacity check (only the >= 3 point rule), matching the
  * 4096-point domain contract.
  *
- * Options (all optional, validated defensively — hostile option values such
- * as revoked proxies or throwing iterators become structured
- * `options.*` errors and never leak a native exception; `validateSceneStrict`
- * only ever throws `RenderContractError`):
+ * Options (all optional; non-exceptional value violations become structured
+ * option errors, while throwing getters/proxies/iterators fail closed by
+ * throwing `SceneValidationInternalError` with `cause`; ordinary contract
+ * failures throw `RenderContractError`):
  *   - `throwOnError` (default true): `validateSceneStrict` throws
  *     `RenderContractError`; `false` returns `{ ok: false, ... }` instead.
  *   - `allowedKinds`: array/Set of accepted numeric kinds, replacing the
@@ -130,75 +132,49 @@ function isFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
-function safeGet(obj, key) {
-  try {
-    return { ok: true, value: obj[key] };
-  } catch {
-    return { ok: false, value: undefined };
-  }
-}
-
-function safeIsArray(value) {
-  try {
-    return Array.isArray(value);
-  } catch {
-    return false;
-  }
-}
-
-function safeIsTypedView(value) {
-  try {
-    return ArrayBuffer.isView(value) && !(typeof DataView !== 'undefined' && value instanceof DataView);
-  } catch {
-    return false;
-  }
+function isTypedView(value) {
+  return ArrayBuffer.isView(value) && !(typeof DataView !== 'undefined' && value instanceof DataView);
 }
 
 function isSequence(value) {
-  return safeIsArray(value) || safeIsTypedView(value);
+  return Array.isArray(value) || isTypedView(value);
 }
 
 function sequenceLength(value) {
-  const got = safeGet(value, 'length');
-  if (!got.ok || !Number.isInteger(got.value) || got.value < 0) return -1;
-  return got.value;
+  const len = value.length;
+  if (!Number.isInteger(len) || len < 0) return -1;
+  return len;
 }
 
 /**
  * Bounded, circular-safe description of an offending value. Never reads
  * object graphs beyond the immediate value kind, so it is safe on cyclic
- * items, proxies with throwing traps, and `Symbol.toPrimitive` bombs.
+ * items and never invokes `toString` / `Symbol.toPrimitive` on objects.
  */
 function summarizeValue(value) {
-  try {
-    if (value === null) return 'null';
-    const type = typeof value;
-    if (type === 'undefined' || type === 'boolean' || type === 'number' || type === 'bigint') {
-      return String(value);
-    }
-    if (type === 'string') {
-      const clipped = value.length > MAX_SUMMARY_LENGTH
-        ? `${value.slice(0, MAX_SUMMARY_LENGTH)}...`
-        : value;
-      return JSON.stringify(clipped);
-    }
-    if (type === 'symbol') return 'symbol';
-    if (type === 'function') return 'function';
-    if (isSequence(value)) {
-      const len = sequenceLength(value);
-      return len >= 0 ? `array(len=${len})` : 'array';
-    }
-    return 'object';
-  } catch {
-    return 'unreadable';
+  if (value === null) return 'null';
+  const type = typeof value;
+  if (type === 'undefined' || type === 'boolean' || type === 'number' || type === 'bigint') {
+    return String(value);
   }
+  if (type === 'string') {
+    const clipped = value.length > MAX_SUMMARY_LENGTH
+      ? `${value.slice(0, MAX_SUMMARY_LENGTH)}...`
+      : value;
+    return JSON.stringify(clipped);
+  }
+  if (type === 'symbol') return 'symbol';
+  if (type === 'function') return 'function';
+  if (isSequence(value)) {
+    const len = sequenceLength(value);
+    return len >= 0 ? `array(len=${len})` : 'array';
+  }
+  return 'object';
 }
 
 function nodeIdForReport(item) {
   if (item === null || (typeof item !== 'object' && typeof item !== 'function')) return null;
-  const got = safeGet(item, 'nodeId');
-  if (!got.ok) return null;
-  const value = got.value;
+  const value = item.nodeId;
   if (typeof value === 'number' || typeof value === 'string') return value;
   return null;
 }
@@ -214,92 +190,41 @@ function readOptions(options) {
   return opts;
 }
 
-function optionBool(options, key, fallback, report) {
-  const got = safeGet(options, key);
-  if (!got.ok) {
-    report('unreadable', `options.${key} could not be read`, summarizeValue(undefined));
-    return fallback;
-  }
-  if (got.value === undefined) return fallback;
-  return got.value === true;
-}
-
-function isIntegerKindEntry(entry) {
-  try {
-    return Number.isInteger(entry);
-  } catch {
-    return false;
-  }
+function optionBool(options, key, fallback) {
+  const value = options[key];
+  if (value === undefined) return fallback;
+  return value === true;
 }
 
 /**
- * Totally guarded `instanceof Set` probe: `raw instanceof Set` itself throws
- * on revoked proxies ("Cannot perform 'getPrototypeOf'"), so the check must
- * never run unguarded. Returns false on any failure.
- */
-function safeIsSet(value) {
-  try {
-    return value instanceof Set;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Resolves the caller-declared kind whitelist. Hostile `allowedKinds` values
- * (revoked proxies, throwing `Symbol.iterator` getters/iterators, revoked
- * entries) must never leak a native exception: every probe, iteration step
- * and entry normalisation runs inside try/catch, failures become one
- * structured `options.allowedKinds` error, and validation falls back to the
- * default `RENDER_KIND` whitelist so the remaining items still validate.
+ * Resolves the caller-declared kind whitelist. Only `undefined` selects the
+ * default `RENDER_KIND` whitelist; non-exceptional malformed values produce a
+ * structured `options.allowedKinds` error. Host exceptions (revoked proxies,
+ * throwing `Symbol.iterator` getters/iterators) propagate to the caller.
  */
 function resolveAllowedKinds(options, report) {
-  const got = safeGet(options, 'allowedKinds');
-  if (!got.ok) {
-    report('allowedKinds', 'options.allowedKinds could not be read', 'unreadable');
-    return new Set(DEFAULT_ALLOWED_KINDS);
-  }
-  if (got.value === undefined) return new Set(DEFAULT_ALLOWED_KINDS);
-  const raw = got.value;
+  const raw = options.allowedKinds;
+  if (raw === undefined) return new Set(DEFAULT_ALLOWED_KINDS);
   const set = new Set();
   let bad = false;
-  let unreadable = false;
-  try {
-    if (safeIsSet(raw)) {
-      for (const entry of raw) {
-        let accepted = false;
-        try {
-          accepted = isIntegerKindEntry(entry);
-        } catch {
-          accepted = false;
-        }
-        if (accepted) set.add(entry);
+  if (raw instanceof Set) {
+    for (const entry of raw) {
+      if (Number.isInteger(entry)) set.add(entry);
+      else bad = true;
+    }
+  } else if (isSequence(raw)) {
+    const len = sequenceLength(raw);
+    if (len < 0) {
+      bad = true;
+    } else {
+      for (let i = 0; i < len; i += 1) {
+        const entry = raw[i];
+        if (Number.isInteger(entry)) set.add(entry);
         else bad = true;
       }
-    } else if (isSequence(raw)) {
-      const len = sequenceLength(raw);
-      if (len < 0) {
-        bad = true;
-      } else {
-        for (let i = 0; i < len; i += 1) {
-          const entry = safeGet(raw, i);
-          if (entry.ok && isIntegerKindEntry(entry.value)) set.add(entry.value);
-          else bad = true;
-        }
-      }
-    } else {
-      bad = true;
     }
-  } catch {
-    unreadable = true;
-  }
-  if (unreadable) {
-    report(
-      'allowedKinds',
-      'options.allowedKinds could not be iterated (hostile iterator/proxy); falling back to the default RENDER_KIND whitelist',
-      summarizeValue(raw),
-    );
-    return new Set(DEFAULT_ALLOWED_KINDS);
+  } else {
+    bad = true;
   }
   if (bad || set.size === 0) {
     report(
@@ -313,17 +238,15 @@ function resolveAllowedKinds(options, report) {
 }
 
 function resolvePolygonCapacity(options, report) {
-  const fromMax = safeGet(options, 'maxPolygonPoints');
-  const fromCapacity = safeGet(options, 'clipCapacityPoints');
-  if (!fromMax.ok) report('maxPolygonPoints', 'options.maxPolygonPoints could not be read', 'unreadable');
-  if (!fromCapacity.ok) report('clipCapacityPoints', 'options.clipCapacityPoints could not be read', 'unreadable');
+  const fromMax = options.maxPolygonPoints;
+  const fromCapacity = options.clipCapacityPoints;
   let raw;
   let key = null;
-  if (fromMax.ok && fromMax.value !== undefined) {
-    raw = fromMax.value;
+  if (fromMax !== undefined) {
+    raw = fromMax;
     key = 'maxPolygonPoints';
-  } else if (fromCapacity.ok && fromCapacity.value !== undefined) {
-    raw = fromCapacity.value;
+  } else if (fromCapacity !== undefined) {
+    raw = fromCapacity;
     key = 'clipCapacityPoints';
   } else {
     return Infinity;
@@ -335,12 +258,7 @@ function resolvePolygonCapacity(options, report) {
 }
 
 function resolveMaxErrors(options, report) {
-  const got = safeGet(options, 'maxErrors');
-  if (!got.ok) {
-    report('maxErrors', 'options.maxErrors could not be read', 'unreadable');
-    return Infinity;
-  }
-  const raw = got.value;
+  const raw = options.maxErrors;
   if (raw === undefined || raw === Infinity) return Infinity;
   if (Number.isInteger(raw) && raw >= 1) return raw;
   report('maxErrors', 'options.maxErrors must be a positive integer or Infinity', summarizeValue(raw));
@@ -348,30 +266,29 @@ function resolveMaxErrors(options, report) {
 }
 
 function resolveMinDeterminant(options, report) {
-  const got = safeGet(options, 'minDeterminant');
-  if (!got.ok) {
-    report('minDeterminant', 'options.minDeterminant could not be read', 'unreadable');
-    return { value: DEFAULT_MIN_DETERMINANT, explicit: false };
-  }
-  const raw = got.value;
+  const raw = options.minDeterminant;
   if (raw === undefined) return { value: DEFAULT_MIN_DETERMINANT, explicit: false };
   if (isFiniteNumber(raw) && raw >= 0) return { value: raw, explicit: true };
   report('minDeterminant', 'options.minDeterminant must be a finite number >= 0', summarizeValue(raw));
   return { value: DEFAULT_MIN_DETERMINANT, explicit: false };
 }
 
-/**
- * Reads `throwOnError` defensively: a hostile options object (revoked proxy,
- * throwing getter) must yield the default (throw) rather than leak. The
- * `false` result drives the non-throwing return path in validateSceneStrict.
- */
 function resolveThrowOnError(options) {
-  try {
-    const value = options === null || options === undefined ? undefined : options.throwOnError;
-    return value !== false;
-  } catch {
-    return true;
+  const value = options === null || options === undefined ? undefined : options.throwOnError;
+  return value !== false;
+}
+
+class SceneValidationInternalError extends Error {
+  constructor(message, cause) {
+    super(message, { cause });
+    this.name = 'SceneValidationInternalError';
+    this.code = 'SCENE_VALIDATION_INTERNAL_ERROR';
   }
+}
+
+function wrapInternalError(err) {
+  if (err instanceof SceneValidationInternalError) return err;
+  return new SceneValidationInternalError('Scene validation failed due to an internal error', err);
 }
 
 export class RenderContractError extends Error {
@@ -394,17 +311,12 @@ export class RenderContractError extends Error {
 }
 
 // ---------------------------------------------------------------------------
-// Per-field validators. Each pushes structured records via `fail` and never
-// throws on hostile input (throwing getters become "could not be read").
+// Per-field validators. Each pushes structured records via `fail` for
+// non-exceptional contract violations and lets host exceptions propagate.
 // ---------------------------------------------------------------------------
 
 function validateKind(item, index, nodeId, cfg, fail) {
-  const got = safeGet(item, 'kind');
-  if (!got.ok) {
-    fail(index, nodeId, 'kind', 'kind could not be read', 'unreadable');
-    return;
-  }
-  const kind = got.value;
+  const kind = item.kind;
   if (kind === undefined || kind === null) {
     if (cfg.requireKind) {
       fail(index, nodeId, 'kind', 'kind is required and must be a RENDER_KIND integer code', summarizeValue(kind));
@@ -432,25 +344,16 @@ function validateKind(item, index, nodeId, cfg, fail) {
 }
 
 function validateRole(item, index, nodeId, fail) {
-  const got = safeGet(item, 'role');
-  if (!got.ok) {
-    fail(index, nodeId, 'role', 'role could not be read', 'unreadable');
-    return;
-  }
-  if (got.value === undefined) return;
-  if (typeof got.value !== 'string') {
-    fail(index, nodeId, 'role', 'role must be a string when present', summarizeValue(got.value));
+  const value = item.role;
+  if (value === undefined) return;
+  if (typeof value !== 'string') {
+    fail(index, nodeId, 'role', 'role must be a string when present', summarizeValue(value));
   }
 }
 
 function validateNodeId(item, index, nodeId, fail) {
-  const got = safeGet(item, 'nodeId');
-  if (!got.ok) {
-    fail(index, nodeId, 'nodeId', 'nodeId could not be read', 'unreadable');
-    return;
-  }
-  if (got.value === undefined) return;
-  const value = got.value;
+  const value = item.nodeId;
+  if (value === undefined) return;
   if (typeof value !== 'number' && typeof value !== 'string') {
     fail(index, nodeId, 'nodeId', 'nodeId must be a number or string when present', summarizeValue(value));
     return;
@@ -474,37 +377,24 @@ function readRectParts(value, index, nodeId, field, fail) {
     }
     const parts = [];
     for (let i = 0; i < 4; i += 1) {
-      const entry = safeGet(value, i);
-      if (!entry.ok) {
-        fail(index, nodeId, `${field}[${i}]`, `${field}[${i}] could not be read`, 'unreadable');
-        parts.push(undefined);
-      } else {
-        parts.push(entry.value);
-      }
+      parts.push(value[i]);
     }
     return parts;
   }
   if (value !== null && typeof value === 'object') {
     const read = (keys, fallback) => {
       for (const key of keys) {
-        const got = safeGet(value, key);
-        if (!got.ok) return { ok: false, value: undefined };
-        if (got.value !== undefined) return { ok: true, value: got.value };
+        const v = value[key];
+        if (v !== undefined) return v;
       }
-      return { ok: true, value: fallback };
+      return fallback;
     };
-    const parts = [];
-    const specs = [
-      { keys: ['x', 'left'], fallback: 0 },
-      { keys: ['y', 'top'], fallback: 0 },
-      { keys: ['w', 'width'], fallback: undefined },
-      { keys: ['h', 'height'], fallback: undefined },
+    return [
+      read(['x', 'left'], 0),
+      read(['y', 'top'], 0),
+      read(['w', 'width'], undefined),
+      read(['h', 'height'], undefined),
     ];
-    for (const spec of specs) {
-      const got = read(spec.keys, spec.fallback);
-      parts.push(got.ok ? got.value : undefined);
-    }
-    return parts;
   }
   fail(index, nodeId, field, `${field} must be a [x, y, w, h] sequence or {x, y, w, h} object`, summarizeValue(value));
   return null;
@@ -529,12 +419,7 @@ function checkRectParts(parts, index, nodeId, field, cfg, fail, isClipRect) {
 }
 
 function validateRectField(item, key, index, nodeId, cfg, fail) {
-  const got = safeGet(item, key);
-  if (!got.ok) {
-    fail(index, nodeId, key, `${key} could not be read`, 'unreadable');
-    return;
-  }
-  const value = got.value;
+  const value = item[key];
   if (value === undefined || value === null) return;
   const parts = readRectParts(value, index, nodeId, key, fail);
   if (parts !== null) checkRectParts(parts, index, nodeId, key, cfg, fail, key === 'clipRect');
@@ -554,26 +439,19 @@ function readAffineParts(value, index, nodeId, field, fail) {
       return null;
     }
     const indices = len >= 16 ? [0, 1, 4, 5, 12, 13] : [0, 1, 2, 3, 4, 5];
-    const parts = indices.map((i) => {
-      const entry = safeGet(value, i);
-      return entry.ok ? entry.value : undefined;
-    });
+    const parts = indices.map((i) => value[i]);
     // Extra components beyond the affine six must still be finite.
     if (len > 6 && len < 16) {
       for (let i = 6; i < len; i += 1) {
-        const entry = safeGet(value, i);
-        if (!entry.ok || !isFiniteNumber(entry.value)) {
-          fail(index, nodeId, `${field}[${i}]`, `${field}[${i}] must be a finite number`, entry.ok ? summarizeValue(entry.value) : 'unreadable');
+        if (!isFiniteNumber(value[i])) {
+          fail(index, nodeId, `${field}[${i}]`, `${field}[${i}] must be a finite number`, summarizeValue(value[i]));
         }
       }
     }
     return parts;
   }
   if (value !== null && typeof value === 'object') {
-    return MATRIX_OBJECT_FIELDS.map((key) => {
-      const entry = safeGet(value, key);
-      return entry.ok ? entry.value : undefined;
-    });
+    return MATRIX_OBJECT_FIELDS.map((key) => value[key]);
   }
   fail(index, nodeId, field, `${field} must be a 6-element affine sequence or {a, b, c, d, e, f} object`, summarizeValue(value));
   return null;
@@ -609,43 +487,25 @@ function validateMatrixValue(value, index, nodeId, field, cfg, fail) {
 }
 
 function validateMatrixField(item, key, index, nodeId, cfg, fail) {
-  const got = safeGet(item, key);
-  if (!got.ok) {
-    fail(index, nodeId, key, `${key} could not be read`, 'unreadable');
-    return;
-  }
-  if (got.value === undefined || got.value === null) return;
-  validateMatrixValue(got.value, index, nodeId, key, cfg, fail);
+  const value = item[key];
+  if (value === undefined || value === null) return;
+  validateMatrixValue(value, index, nodeId, key, cfg, fail);
 }
 
 function validateTransformField(item, index, nodeId, cfg, fail) {
-  const got = safeGet(item, 'transform');
-  if (!got.ok) {
-    fail(index, nodeId, 'transform', 'transform could not be read', 'unreadable');
-    return;
-  }
-  const value = got.value;
+  const value = item.transform;
   if (value === undefined || value === null) return;
   if (typeof value !== 'object' || isSequence(value)) {
     fail(index, nodeId, 'transform', 'transform must be a { matrix, origin? } object when present', summarizeValue(value));
     return;
   }
-  const matrix = safeGet(value, 'matrix');
-  if (!matrix.ok) {
-    fail(index, nodeId, 'transform.matrix', 'transform.matrix could not be read', 'unreadable');
-    return;
-  }
-  if (matrix.value === undefined || matrix.value === null) return;
-  validateMatrixValue(matrix.value, index, nodeId, 'transform.matrix', cfg, fail);
+  const matrix = value.matrix;
+  if (matrix === undefined || matrix === null) return;
+  validateMatrixValue(matrix, index, nodeId, 'transform.matrix', cfg, fail);
 }
 
 function validateColorField(item, key, index, nodeId, fail) {
-  const got = safeGet(item, key);
-  if (!got.ok) {
-    fail(index, nodeId, key, `${key} could not be read`, 'unreadable');
-    return;
-  }
-  const value = got.value;
+  const value = item[key];
   if (value === undefined || value === null) return;
   const channels = ['r', 'g', 'b', 'a'];
   if (isSequence(value)) {
@@ -656,18 +516,16 @@ function validateColorField(item, key, index, nodeId, fail) {
     }
     const count = Math.min(len, 4);
     for (let i = 0; i < count; i += 1) {
-      const entry = safeGet(value, i);
+      const entry = value[i];
       const sub = `${key}.${channels[i]}`;
-      if (!entry.ok) {
-        fail(index, nodeId, sub, `${sub} could not be read`, 'unreadable');
-      } else if (!isFiniteNumber(entry.value)) {
-        fail(index, nodeId, sub, `${sub} must be a finite number in [0, 1]`, summarizeValue(entry.value));
+      if (!isFiniteNumber(entry)) {
+        fail(index, nodeId, sub, `${sub} must be a finite number in [0, 1]`, summarizeValue(entry));
       } else if (i === 3) {
-        if (entry.value < -ALPHA_TOLERANCE || entry.value > 1 + ALPHA_TOLERANCE) {
-          fail(index, nodeId, sub, `${sub} (alpha) must be within [0, 1]`, String(entry.value));
+        if (entry < -ALPHA_TOLERANCE || entry > 1 + ALPHA_TOLERANCE) {
+          fail(index, nodeId, sub, `${sub} (alpha) must be within [0, 1]`, String(entry));
         }
-      } else if (entry.value < 0 || entry.value > 1) {
-        fail(index, nodeId, sub, `${sub} must be within [0, 1]`, String(entry.value));
+      } else if (entry < 0 || entry > 1) {
+        fail(index, nodeId, sub, `${sub} must be within [0, 1]`, String(entry));
       }
     }
     return;
@@ -675,24 +533,20 @@ function validateColorField(item, key, index, nodeId, fail) {
   if (typeof value === 'object') {
     for (let i = 0; i < 4; i += 1) {
       const channel = channels[i];
-      const entry = safeGet(value, channel);
+      const entry = value[channel];
       const sub = `${key}.${channel}`;
-      if (!entry.ok) {
-        fail(index, nodeId, sub, `${sub} could not be read`, 'unreadable');
-        continue;
-      }
-      if (entry.value === undefined) {
+      if (entry === undefined) {
         if (i < 3) fail(index, nodeId, sub, `${sub} is required and must be a finite number in [0, 1]`, 'undefined');
         continue;
       }
-      if (!isFiniteNumber(entry.value)) {
-        fail(index, nodeId, sub, `${sub} must be a finite number in [0, 1]`, summarizeValue(entry.value));
+      if (!isFiniteNumber(entry)) {
+        fail(index, nodeId, sub, `${sub} must be a finite number in [0, 1]`, summarizeValue(entry));
       } else if (i === 3) {
-        if (entry.value < -ALPHA_TOLERANCE || entry.value > 1 + ALPHA_TOLERANCE) {
-          fail(index, nodeId, sub, `${sub} (alpha) must be within [0, 1]`, String(entry.value));
+        if (entry < -ALPHA_TOLERANCE || entry > 1 + ALPHA_TOLERANCE) {
+          fail(index, nodeId, sub, `${sub} (alpha) must be within [0, 1]`, String(entry));
         }
-      } else if (entry.value < 0 || entry.value > 1) {
-        fail(index, nodeId, sub, `${sub} must be within [0, 1]`, String(entry.value));
+      } else if (entry < 0 || entry > 1) {
+        fail(index, nodeId, sub, `${sub} must be within [0, 1]`, String(entry));
       }
     }
     return;
@@ -701,12 +555,7 @@ function validateColorField(item, key, index, nodeId, fail) {
 }
 
 function validateOpacityField(item, index, nodeId, fail) {
-  const got = safeGet(item, 'opacity');
-  if (!got.ok) {
-    fail(index, nodeId, 'opacity', 'opacity could not be read', 'unreadable');
-    return;
-  }
-  const value = got.value;
+  const value = item.opacity;
   if (value === undefined) return;
   if (!isFiniteNumber(value)) {
     fail(index, nodeId, 'opacity', 'opacity must be a finite number in [0, 1]', summarizeValue(value));
@@ -718,12 +567,7 @@ function validateOpacityField(item, index, nodeId, fail) {
 }
 
 function validateUvField(item, key, index, nodeId, fail) {
-  const got = safeGet(item, key);
-  if (!got.ok) {
-    fail(index, nodeId, key, `${key} could not be read`, 'unreadable');
-    return;
-  }
-  const value = got.value;
+  const value = item[key];
   if (value === undefined || value === null) return;
   if (isSequence(value)) {
     const len = sequenceLength(value);
@@ -732,19 +576,17 @@ function validateUvField(item, key, index, nodeId, fail) {
       return;
     }
     for (let i = 0; i < 4; i += 1) {
-      const entry = safeGet(value, i);
+      const entry = value[i];
       const sub = `${key}[${i}]`;
-      if (!entry.ok) fail(index, nodeId, sub, `${sub} could not be read`, 'unreadable');
-      else if (!isFiniteNumber(entry.value)) fail(index, nodeId, sub, `${sub} must be a finite number`, summarizeValue(entry.value));
+      if (!isFiniteNumber(entry)) fail(index, nodeId, sub, `${sub} must be a finite number`, summarizeValue(entry));
     }
     return;
   }
   if (typeof value === 'object') {
     for (const keyName of UV_OBJECT_FIELDS) {
-      const entry = safeGet(value, keyName);
+      const entry = value[keyName];
       const sub = `${key}.${keyName}`;
-      if (!entry.ok) fail(index, nodeId, sub, `${sub} could not be read`, 'unreadable');
-      else if (!isFiniteNumber(entry.value)) fail(index, nodeId, sub, `${sub} must be a finite number`, summarizeValue(entry.value));
+      if (!isFiniteNumber(entry)) fail(index, nodeId, sub, `${sub} must be a finite number`, summarizeValue(entry));
     }
     return;
   }
@@ -759,16 +601,10 @@ function readPointParts(value) {
   if (isSequence(value)) {
     const len = sequenceLength(value);
     if (len < 2) return null;
-    const x = safeGet(value, 0);
-    const y = safeGet(value, 1);
-    if (!x.ok || !y.ok) return { unreadable: true };
-    return [x.value, y.value];
+    return [value[0], value[1]];
   }
   if (value !== null && typeof value === 'object') {
-    const x = safeGet(value, 'x');
-    const y = safeGet(value, 'y');
-    if (!x.ok || !y.ok) return { unreadable: true };
-    return [x.value, y.value];
+    return [value.x, value.y];
   }
   return null;
 }
@@ -777,10 +613,6 @@ function checkPoint(value, index, nodeId, field, fail) {
   const parts = readPointParts(value);
   if (parts === null) {
     fail(index, nodeId, field, `${field} must be a finite {x, y} point or [x, y] pair`, summarizeValue(value));
-    return;
-  }
-  if (parts.unreadable) {
-    fail(index, nodeId, field, `${field} could not be read`, 'unreadable');
     return;
   }
   if (!isFiniteNumber(parts[0])) {
@@ -792,24 +624,16 @@ function checkPoint(value, index, nodeId, field, fail) {
 }
 
 function checkFiniteField(record, key, index, nodeId, field, fail) {
-  const entry = safeGet(record, key);
-  if (!entry.ok) {
-    fail(index, nodeId, field, `${field} could not be read`, 'unreadable');
-    return;
-  }
-  if (!isFiniteNumber(entry.value)) {
-    fail(index, nodeId, field, `${field} must be a finite number`, summarizeValue(entry.value));
+  const entry = record[key];
+  if (!isFiniteNumber(entry)) {
+    fail(index, nodeId, field, `${field} must be a finite number`, summarizeValue(entry));
   }
 }
 
 function checkNonNegativeField(record, key, index, nodeId, field, fail) {
-  const entry = safeGet(record, key);
-  if (!entry.ok) {
-    fail(index, nodeId, field, `${field} could not be read`, 'unreadable');
-    return;
-  }
-  if (!isFiniteNumber(entry.value) || entry.value < 0) {
-    fail(index, nodeId, field, `${field} must be a finite non-negative number`, summarizeValue(entry.value));
+  const entry = record[key];
+  if (!isFiniteNumber(entry) || entry < 0) {
+    fail(index, nodeId, field, `${field} must be a finite non-negative number`, summarizeValue(entry));
   }
 }
 
@@ -825,33 +649,26 @@ function checkRadiusQuad(value, index, nodeId, field, fail) {
     return;
   }
   for (let i = 0; i < 4; i += 1) {
-    const entry = safeGet(value, i);
+    const entry = value[i];
     const sub = `${field}[${i}]`;
-    if (!entry.ok) fail(index, nodeId, sub, `${sub} could not be read`, 'unreadable');
-    else if (!isFiniteNumber(entry.value) || entry.value < 0) {
-      fail(index, nodeId, sub, `${sub} must be a finite non-negative number`, summarizeValue(entry.value));
+    if (!isFiniteNumber(entry) || entry < 0) {
+      fail(index, nodeId, sub, `${sub} must be a finite non-negative number`, summarizeValue(entry));
     }
   }
 }
 
 function validateResolvedPolygon(shape, index, nodeId, field, cfg, fail) {
-  const fill = safeGet(shape, 'fillRule');
-  if (!fill.ok) {
-    fail(index, nodeId, `${field}.fillRule`, `${field}.fillRule could not be read`, 'unreadable');
-  } else if (fill.value !== undefined && fill.value !== null
-    && (typeof fill.value !== 'string' || !CLIP_FILL_RULES.includes(fill.value))) {
-    fail(index, nodeId, `${field}.fillRule`, `${field}.fillRule must be one of ${CLIP_FILL_RULES.join('|')}`, summarizeValue(fill.value));
+  const fill = shape.fillRule;
+  if (fill !== undefined && fill !== null
+    && (typeof fill !== 'string' || !CLIP_FILL_RULES.includes(fill))) {
+    fail(index, nodeId, `${field}.fillRule`, `${field}.fillRule must be one of ${CLIP_FILL_RULES.join('|')}`, summarizeValue(fill));
   }
-  const points = safeGet(shape, 'points');
-  if (!points.ok) {
-    fail(index, nodeId, `${field}.points`, `${field}.points could not be read`, 'unreadable');
+  const points = shape.points;
+  if (!isSequence(points)) {
+    fail(index, nodeId, `${field}.points`, `${field}.points must be an array`, summarizeValue(points));
     return;
   }
-  if (!isSequence(points.value)) {
-    fail(index, nodeId, `${field}.points`, `${field}.points must be an array`, summarizeValue(points.value));
-    return;
-  }
-  const len = sequenceLength(points.value);
+  const len = sequenceLength(points);
   if (len < 0) {
     fail(index, nodeId, `${field}.points`, `${field}.points length could not be read`, 'unreadable');
     return;
@@ -868,41 +685,31 @@ function validateResolvedPolygon(shape, index, nodeId, field, cfg, fail) {
     return;
   }
   for (let i = 0; i < len; i += 1) {
-    const entry = safeGet(points.value, i);
     const sub = `${field}.points[${i}]`;
-    if (!entry.ok) fail(index, nodeId, sub, `${sub} could not be read`, 'unreadable');
-    else checkPoint(entry.value, index, nodeId, sub, fail);
+    checkPoint(points[i], index, nodeId, sub, fail);
   }
 }
 
 function validateResolvedInset(shape, index, nodeId, field, fail) {
-  const rect = safeGet(shape, 'rect');
-  if (!rect.ok) {
-    fail(index, nodeId, `${field}.rect`, `${field}.rect could not be read`, 'unreadable');
-  } else if (rect.value === null || typeof rect.value !== 'object' || isSequence(rect.value)) {
-    fail(index, nodeId, `${field}.rect`, `${field}.rect must be a plain {x, y, w, h} object`, summarizeValue(rect.value));
+  const rect = shape.rect;
+  if (rect === null || typeof rect !== 'object' || isSequence(rect)) {
+    fail(index, nodeId, `${field}.rect`, `${field}.rect must be a plain {x, y, w, h} object`, summarizeValue(rect));
   } else {
     // Resolved inset rects may be negative-sized (empty shape); only
     // finiteness is enforced, mirroring side-records.mjs.
     for (const key of RECT_OBJECT_FIELDS) {
-      checkFiniteField(rect.value, key, index, nodeId, `${field}.rect.${key}`, fail);
+      checkFiniteField(rect, key, index, nodeId, `${field}.rect.${key}`, fail);
     }
   }
-  const round = safeGet(shape, 'round');
-  if (!round.ok) {
-    fail(index, nodeId, `${field}.round`, `${field}.round could not be read`, 'unreadable');
-    return;
-  }
-  if (round.value === undefined || round.value === null) return;
-  if (typeof round.value !== 'object' || isSequence(round.value)) {
-    fail(index, nodeId, `${field}.round`, `${field}.round must be a plain {horizontal, vertical} object or null`, summarizeValue(round.value));
+  const round = shape.round;
+  if (round === undefined || round === null) return;
+  if (typeof round !== 'object' || isSequence(round)) {
+    fail(index, nodeId, `${field}.round`, `${field}.round must be a plain {horizontal, vertical} object or null`, summarizeValue(round));
     return;
   }
   for (const key of ['horizontal', 'vertical']) {
-    const entry = safeGet(round.value, key);
     const sub = `${field}.round.${key}`;
-    if (!entry.ok) fail(index, nodeId, sub, `${sub} could not be read`, 'unreadable');
-    else checkRadiusQuad(entry.value, index, nodeId, sub, fail);
+    checkRadiusQuad(round[key], index, nodeId, sub, fail);
   }
 }
 
@@ -911,41 +718,33 @@ function validateResolvedClipPath(shape, index, nodeId, field, cfg, fail) {
     fail(index, nodeId, field, `${field} must be a plain resolved-geometry object or null`, summarizeValue(shape));
     return;
   }
-  const type = safeGet(shape, 'type');
-  if (!type.ok) {
-    fail(index, nodeId, `${field}.type`, `${field}.type could not be read`, 'unreadable');
-    return;
-  }
-  if (type.value === 'polygon') {
+  const type = shape.type;
+  if (type === 'polygon') {
     validateResolvedPolygon(shape, index, nodeId, field, cfg, fail);
     return;
   }
-  if (type.value === 'inset') {
+  if (type === 'inset') {
     validateResolvedInset(shape, index, nodeId, field, fail);
     return;
   }
-  if (type.value === 'circle') {
-    const center = safeGet(shape, 'center');
-    if (!center.ok) fail(index, nodeId, `${field}.center`, `${field}.center could not be read`, 'unreadable');
-    else checkPoint(center.value, index, nodeId, `${field}.center`, fail);
+  if (type === 'circle') {
+    checkPoint(shape.center, index, nodeId, `${field}.center`, fail);
     checkNonNegativeField(shape, 'radius', index, nodeId, `${field}.radius`, fail);
     return;
   }
-  if (type.value === 'ellipse') {
-    const center = safeGet(shape, 'center');
-    if (!center.ok) fail(index, nodeId, `${field}.center`, `${field}.center could not be read`, 'unreadable');
-    else checkPoint(center.value, index, nodeId, `${field}.center`, fail);
+  if (type === 'ellipse') {
+    checkPoint(shape.center, index, nodeId, `${field}.center`, fail);
     checkNonNegativeField(shape, 'radiusX', index, nodeId, `${field}.radiusX`, fail);
     checkNonNegativeField(shape, 'radiusY', index, nodeId, `${field}.radiusY`, fail);
     return;
   }
-  fail(index, nodeId, `${field}.type`, `${field}.type must be one of polygon|inset|circle|ellipse`, summarizeValue(type.value));
+  fail(index, nodeId, `${field}.type`, `${field}.type must be one of polygon|inset|circle|ellipse`, summarizeValue(type));
 }
 
 /**
  * A symbolic length carrier is finite when it is a finite number, a keyword
  * string, or a `{ value, unit }` token whose value is finite. Anything else
- * (NaN payloads, missing values, unreadable getters) fails.
+ * (NaN payloads, missing values) fails.
  */
 function checkSymbolicLength(value, index, nodeId, field, fail, nonNegative) {
   if (typeof value === 'string') return;
@@ -956,18 +755,14 @@ function checkSymbolicLength(value, index, nodeId, field, fail, nonNegative) {
     return;
   }
   if (value !== null && typeof value === 'object' && !isSequence(value)) {
-    const payload = safeGet(value, 'value');
-    if (!payload.ok) {
-      fail(index, nodeId, `${field}.value`, `${field}.value could not be read`, 'unreadable');
+    const payload = value.value;
+    if (typeof payload === 'string') return;
+    if (!isFiniteNumber(payload)) {
+      fail(index, nodeId, `${field}.value`, `${field}.value must be a finite number`, summarizeValue(payload));
       return;
     }
-    if (typeof payload.value === 'string') return;
-    if (!isFiniteNumber(payload.value)) {
-      fail(index, nodeId, `${field}.value`, `${field}.value must be a finite number`, summarizeValue(payload.value));
-      return;
-    }
-    if (nonNegative && payload.value < 0) {
-      fail(index, nodeId, `${field}.value`, `${field}.value must be a finite non-negative length`, String(payload.value));
+    if (nonNegative && payload < 0) {
+      fail(index, nodeId, `${field}.value`, `${field}.value must be a finite non-negative length`, String(payload));
     }
     return;
   }
@@ -975,12 +770,7 @@ function checkSymbolicLength(value, index, nodeId, field, fail, nonNegative) {
 }
 
 function checkSymbolicField(record, key, index, nodeId, field, fail, nonNegative) {
-  const entry = safeGet(record, key);
-  if (!entry.ok) {
-    fail(index, nodeId, field, `${field} could not be read`, 'unreadable');
-    return;
-  }
-  checkSymbolicLength(entry.value, index, nodeId, field, fail, nonNegative);
+  checkSymbolicLength(record[key], index, nodeId, field, fail, nonNegative);
 }
 
 function checkSymbolicPosition(value, index, nodeId, field, fail) {
@@ -989,13 +779,8 @@ function checkSymbolicPosition(value, index, nodeId, field, fail) {
     return;
   }
   for (const axis of ['x', 'y']) {
-    const entry = safeGet(value, axis);
     const sub = `${field}.${axis}`;
-    if (!entry.ok) {
-      fail(index, nodeId, sub, `${sub} could not be read`, 'unreadable');
-    } else {
-      checkSymbolicLength(entry.value, index, nodeId, sub, fail, false);
-    }
+    checkSymbolicLength(value[axis], index, nodeId, sub, fail, false);
   }
 }
 
@@ -1009,23 +794,17 @@ function checkSymbolicRadiusToken(value, index, nodeId, field, fail) {
 }
 
 function validateSymbolicPolygonPoints(shape, index, nodeId, field, cfg, fail) {
-  const fill = safeGet(shape, 'fillRule');
-  if (!fill.ok) {
-    fail(index, nodeId, `${field}.fillRule`, `${field}.fillRule could not be read`, 'unreadable');
-  } else if (fill.value !== undefined && fill.value !== null
-    && (typeof fill.value !== 'string' || !CLIP_FILL_RULES.includes(fill.value))) {
-    fail(index, nodeId, `${field}.fillRule`, `${field}.fillRule must be one of ${CLIP_FILL_RULES.join('|')}`, summarizeValue(fill.value));
+  const fill = shape.fillRule;
+  if (fill !== undefined && fill !== null
+    && (typeof fill !== 'string' || !CLIP_FILL_RULES.includes(fill))) {
+    fail(index, nodeId, `${field}.fillRule`, `${field}.fillRule must be one of ${CLIP_FILL_RULES.join('|')}`, summarizeValue(fill));
   }
-  const points = safeGet(shape, 'points');
-  if (!points.ok) {
-    fail(index, nodeId, `${field}.points`, `${field}.points could not be read`, 'unreadable');
+  const points = shape.points;
+  if (!isSequence(points)) {
+    fail(index, nodeId, `${field}.points`, `${field}.points must be an array`, summarizeValue(points));
     return;
   }
-  if (!isSequence(points.value)) {
-    fail(index, nodeId, `${field}.points`, `${field}.points must be an array`, summarizeValue(points.value));
-    return;
-  }
-  const len = sequenceLength(points.value);
+  const len = sequenceLength(points);
   if (len < 0) {
     fail(index, nodeId, `${field}.points`, `${field}.points length could not be read`, 'unreadable');
     return;
@@ -1042,13 +821,8 @@ function validateSymbolicPolygonPoints(shape, index, nodeId, field, cfg, fail) {
     return;
   }
   for (let i = 0; i < len; i += 1) {
-    const entry = safeGet(points.value, i);
     const sub = `${field}.points[${i}]`;
-    if (!entry.ok) {
-      fail(index, nodeId, sub, `${sub} could not be read`, 'unreadable');
-      continue;
-    }
-    const point = entry.value;
+    const point = points[i];
     if (isSequence(point)) {
       checkPoint(point, index, nodeId, sub, fail);
       continue;
@@ -1058,10 +832,8 @@ function validateSymbolicPolygonPoints(shape, index, nodeId, field, cfg, fail) {
       continue;
     }
     for (const axis of ['x', 'y']) {
-      const axisEntry = safeGet(point, axis);
       const axisField = `${sub}.${axis}`;
-      if (!axisEntry.ok) fail(index, nodeId, axisField, `${axisField} could not be read`, 'unreadable');
-      else checkSymbolicLength(axisEntry.value, index, nodeId, axisField, fail, false);
+      checkSymbolicLength(point[axis], index, nodeId, axisField, fail, false);
     }
   }
 }
@@ -1071,89 +843,64 @@ function validateSymbolicClipPath(shape, index, nodeId, field, cfg, fail) {
     fail(index, nodeId, field, `${field} must be a plain clip-path record or null`, summarizeValue(shape));
     return;
   }
-  const type = safeGet(shape, 'type');
-  if (!type.ok) {
-    fail(index, nodeId, `${field}.type`, `${field}.type could not be read`, 'unreadable');
-    return;
-  }
-  if (type.value === 'polygon') {
+  const type = shape.type;
+  if (type === 'polygon') {
     validateSymbolicPolygonPoints(shape, index, nodeId, field, cfg, fail);
     return;
   }
-  if (type.value === 'inset') {
+  if (type === 'inset') {
     for (const side of ['top', 'right', 'bottom', 'left']) {
       checkSymbolicField(shape, side, index, nodeId, `${field}.${side}`, fail, false);
     }
-    const round = safeGet(shape, 'round');
-    if (!round.ok) {
-      fail(index, nodeId, `${field}.round`, `${field}.round could not be read`, 'unreadable');
-    } else if (round.value !== undefined && round.value !== null) {
-      if (typeof round.value !== 'object' || isSequence(round.value)) {
-        fail(index, nodeId, `${field}.round`, `${field}.round must be a plain {horizontal, vertical} object or null`, summarizeValue(round.value));
+    const round = shape.round;
+    if (round !== undefined && round !== null) {
+      if (typeof round !== 'object' || isSequence(round)) {
+        fail(index, nodeId, `${field}.round`, `${field}.round must be a plain {horizontal, vertical} object or null`, summarizeValue(round));
       } else {
         for (const key of ['horizontal', 'vertical']) {
-          const entry = safeGet(round.value, key);
+          const entry = round[key];
           const sub = `${field}.round.${key}`;
-          if (!entry.ok) {
-            fail(index, nodeId, sub, `${sub} could not be read`, 'unreadable');
+          if (entry === undefined || entry === null) {
+            if (key === 'horizontal') fail(index, nodeId, sub, `${sub} must be an array of 4 radii`, summarizeValue(entry));
             continue;
           }
-          if (entry.value === undefined || entry.value === null) {
-            if (key === 'horizontal') fail(index, nodeId, sub, `${sub} must be an array of 4 radii`, summarizeValue(entry.value));
+          if (!isSequence(entry)) {
+            fail(index, nodeId, sub, `${sub} must be an array of 4 radii`, summarizeValue(entry));
             continue;
           }
-          if (!isSequence(entry.value)) {
-            fail(index, nodeId, sub, `${sub} must be an array of 4 radii`, summarizeValue(entry.value));
-            continue;
-          }
-          const len = sequenceLength(entry.value);
+          const len = sequenceLength(entry);
           if (len !== 4) {
-            fail(index, nodeId, sub, `${sub} must contain exactly 4 radii`, summarizeValue(entry.value));
+            fail(index, nodeId, sub, `${sub} must contain exactly 4 radii`, summarizeValue(entry));
             continue;
           }
           for (let i = 0; i < 4; i += 1) {
-            const itemEntry = safeGet(entry.value, i);
-            if (!itemEntry.ok) fail(index, nodeId, `${sub}[${i}]`, `${sub}[${i}] could not be read`, 'unreadable');
-            else checkSymbolicLength(itemEntry.value, index, nodeId, `${sub}[${i}]`, fail, true);
+            checkSymbolicLength(entry[i], index, nodeId, `${sub}[${i}]`, fail, true);
           }
         }
       }
     }
     return;
   }
-  if (type.value === 'circle') {
-    const radius = safeGet(shape, 'radius');
-    if (!radius.ok) fail(index, nodeId, `${field}.radius`, `${field}.radius could not be read`, 'unreadable');
-    else checkSymbolicRadiusToken(radius.value, index, nodeId, `${field}.radius`, fail);
-    const position = safeGet(shape, 'position');
-    if (!position.ok) fail(index, nodeId, `${field}.position`, `${field}.position could not be read`, 'unreadable');
-    else checkSymbolicPosition(position.value, index, nodeId, `${field}.position`, fail);
+  if (type === 'circle') {
+    checkSymbolicRadiusToken(shape.radius, index, nodeId, `${field}.radius`, fail);
+    checkSymbolicPosition(shape.position, index, nodeId, `${field}.position`, fail);
     return;
   }
-  if (type.value === 'ellipse') {
+  if (type === 'ellipse') {
     for (const key of ['radiusX', 'radiusY']) {
-      const entry = safeGet(shape, key);
-      const sub = `${field}.${key}`;
-      if (!entry.ok) fail(index, nodeId, sub, `${sub} could not be read`, 'unreadable');
-      else checkSymbolicRadiusToken(entry.value, index, nodeId, sub, fail);
+      checkSymbolicRadiusToken(shape[key], index, nodeId, `${field}.${key}`, fail);
     }
-    const position = safeGet(shape, 'position');
-    if (!position.ok) fail(index, nodeId, `${field}.position`, `${field}.position could not be read`, 'unreadable');
-    else checkSymbolicPosition(position.value, index, nodeId, `${field}.position`, fail);
+    checkSymbolicPosition(shape.position, index, nodeId, `${field}.position`, fail);
     return;
   }
-  fail(index, nodeId, `${field}.type`, `${field}.type must be one of polygon|inset|circle|ellipse`, summarizeValue(type.value));
+  fail(index, nodeId, `${field}.type`, `${field}.type must be one of polygon|inset|circle|ellipse`, summarizeValue(type));
 }
 
 function validateClipField(item, key, index, nodeId, cfg, fail) {
-  const got = safeGet(item, key);
-  if (!got.ok) {
-    fail(index, nodeId, key, `${key} could not be read`, 'unreadable');
-    return;
-  }
-  if (got.value === undefined || got.value === null) return;
-  if (key === 'resolvedClipPath') validateResolvedClipPath(got.value, index, nodeId, key, cfg, fail);
-  else validateSymbolicClipPath(got.value, index, nodeId, key, cfg, fail);
+  const value = item[key];
+  if (value === undefined || value === null) return;
+  if (key === 'resolvedClipPath') validateResolvedClipPath(value, index, nodeId, key, cfg, fail);
+  else validateSymbolicClipPath(value, index, nodeId, key, cfg, fail);
 }
 
 // ---------------------------------------------------------------------------
@@ -1170,20 +917,18 @@ function resolveConfig(options) {
     targetErrors('options', 'options must be an object when provided', summarizeValue(options));
   }
   const opts = read.value;
-  const boolReport = (field, reason, summary) => targetErrors(`options.${field}`, reason, summary);
-  const kindsReport = (field, reason, summary) => targetErrors(`options.${field}`, reason, summary);
   const minDet = resolveMinDeterminant(opts, targetErrors);
   // Singularity is opt-in (CSS scale(0) is legal geometry): the determinant
   // check runs only when the caller explicitly asks for invertibility, or
   // passes an explicit numeric minDeterminant threshold.
-  const requireInvertible = optionBool(opts, 'requireInvertible', false, boolReport) || minDet.explicit;
+  const requireInvertible = optionBool(opts, 'requireInvertible', false) || minDet.explicit;
   const cfg = {
-    allowedKinds: resolveAllowedKinds(opts, kindsReport),
-    requireKind: optionBool(opts, 'requireKind', true, boolReport),
-    allowNegativeSizes: optionBool(opts, 'allowNegativeSizes', false, boolReport),
+    allowedKinds: resolveAllowedKinds(opts, (field, reason, summary) => targetErrors(`options.${field}`, reason, summary)),
+    requireKind: optionBool(opts, 'requireKind', true),
+    allowNegativeSizes: optionBool(opts, 'allowNegativeSizes', false),
     requireInvertible,
-    checkDuplicates: optionBool(opts, 'checkDuplicates', false, boolReport),
-    throwOnError: optionBool(opts, 'throwOnError', true, boolReport),
+    checkDuplicates: optionBool(opts, 'checkDuplicates', false),
+    throwOnError: optionBool(opts, 'throwOnError', true),
     minDeterminant: minDet.value,
     polygonCapacity: resolvePolygonCapacity(opts, targetErrors),
     maxErrors: resolveMaxErrors(opts, targetErrors),
@@ -1201,25 +946,21 @@ function extractItems(target, fail) {
     return { list: target, length: len };
   }
   if (target !== null && typeof target === 'object') {
-    const got = safeGet(target, 'items');
-    if (!got.ok) {
-      fail(null, null, 'target.items', 'target.items could not be read', 'unreadable');
-      return null;
-    }
-    if (got.value === undefined) {
+    const items = target.items;
+    if (items === undefined) {
       fail(null, null, 'target', 'target must be an array of items or a render plan object { items: [...] }', summarizeValue(target));
       return null;
     }
-    if (!isSequence(got.value)) {
-      fail(null, null, 'target.items', 'target.items must be an array', summarizeValue(got.value));
+    if (!isSequence(items)) {
+      fail(null, null, 'target.items', 'target.items must be an array', summarizeValue(items));
       return null;
     }
-    const len = sequenceLength(got.value);
+    const len = sequenceLength(items);
     if (len < 0) {
       fail(null, null, 'target.items', 'target.items length could not be read', 'unreadable');
       return null;
     }
-    return { list: got.value, length: len };
+    return { list: items, length: len };
   }
   fail(null, null, 'target', 'target must be an array of items or a render plan object { items: [...] }', summarizeValue(target));
   return null;
@@ -1259,7 +1000,9 @@ function validateItem(item, index, cfg, fail, seenNodeIds) {
 }
 
 /**
- * Collects every contract violation in `target` without throwing.
+ * Collects every contract violation in `target` without throwing for
+ * non-exceptional contract failures. Internal host exceptions fail closed:
+ * they rethrow as `SceneValidationInternalError` with `cause` set.
  *
  * @param {*} target items array or `{ items: [...] }` render plan
  * @param {object} [options] see module header
@@ -1268,12 +1011,8 @@ function validateItem(item, index, cfg, fail, seenNodeIds) {
 export function collectSceneContractErrors(target, options = {}) {
   try {
     return collectSceneContractErrorsInner(target, options);
-  } catch {
-    return {
-      ok: false,
-      errors: [{ index: null, nodeId: null, field: 'target', reason: 'target could not be validated (hostile input)', valueSummary: 'unreadable' }],
-      itemCount: 0,
-    };
+  } catch (err) {
+    throw wrapInternalError(err);
   }
 }
 
@@ -1297,16 +1036,12 @@ function collectSceneContractErrorsInner(target, options = {}) {
     itemCount = extracted.length;
     const seenNodeIds = new Set();
     for (let i = 0; i < extracted.length && !capped; i += 1) {
-      const entry = safeGet(extracted.list, i);
-      if (!entry.ok) {
-        push({ index: i, nodeId: null, field: 'item', reason: `items[${i}] could not be read`, valueSummary: 'unreadable' });
-        continue;
-      }
+      const item = extracted.list[i];
       const itemFail = (index, nodeId, field, reason, valueSummary) => {
         if (capped) return;
         push({ index, nodeId, field, reason, valueSummary });
       };
-      validateItem(entry.value, i, cfg, itemFail, seenNodeIds);
+      validateItem(item, i, cfg, itemFail, seenNodeIds);
     }
   }
   return { ok: errors.length === 0, errors, itemCount };
@@ -1315,7 +1050,9 @@ function collectSceneContractErrorsInner(target, options = {}) {
 /**
  * Validates a render scene fail-fast: returns `{ ok: true, itemCount,
  * checkedKinds }` for a clean scene, otherwise throws
- * `RenderContractError` carrying every violation found.
+ * `RenderContractError` carrying every violation found. Unexpected host
+ * exceptions rethrow as `SceneValidationInternalError` (`cause` preserved),
+ * including when `throwOnError: false`.
  *
  * @param {*} target items array or `{ items: [...] }` render plan
  * @param {object} [options] see module header; `throwOnError: false`
@@ -1325,37 +1062,30 @@ function collectSceneContractErrorsInner(target, options = {}) {
  */
 export function validateSceneStrict(target, options = {}) {
   let collected;
+  let checkedKinds = [];
   try {
     collected = collectSceneContractErrors(target, options);
-  } catch {
-    collected = {
-      ok: false,
-      errors: [{ index: null, nodeId: null, field: 'target', reason: 'target could not be validated (hostile input)', valueSummary: 'unreadable' }],
-      itemCount: 0,
-    };
-  }
-  const checkedKinds = [];
-  if (collected.ok) {
-    try {
+    if (collected.ok) {
       const extracted = extractItems(target, () => {});
       if (extracted !== null) {
         const seen = new Set();
         for (let i = 0; i < extracted.length; i += 1) {
-          const entry = safeGet(extracted.list, i);
-          if (!entry.ok) continue;
-          const kind = safeGet(entry.value, 'kind');
-          if (kind.ok && Number.isInteger(kind.value)) seen.add(kind.value);
+          const item = extracted.list[i];
+          if (item !== null && (typeof item === 'object' || typeof item === 'function')) {
+            const kind = item.kind;
+            if (Number.isInteger(kind)) seen.add(kind);
+          }
         }
         for (const kind of seen) checkedKinds.push(kind);
         checkedKinds.sort((a, b) => a - b);
       }
-    } catch {
-      // checkedKinds is informational only; never let it leak a native error.
+      return { ok: true, itemCount: collected.itemCount, checkedKinds };
     }
-  }
-  if (collected.ok) return { ok: true, itemCount: collected.itemCount, checkedKinds };
-  if (resolveThrowOnError(options) === false) {
-    return { ok: false, itemCount: collected.itemCount, checkedKinds, errors: collected.errors };
+    if (resolveThrowOnError(options) === false) {
+      return { ok: false, itemCount: collected.itemCount, checkedKinds, errors: collected.errors };
+    }
+  } catch (err) {
+    throw wrapInternalError(err);
   }
   throw new RenderContractError(collected.errors, collected.itemCount);
 }

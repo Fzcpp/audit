@@ -486,16 +486,22 @@ test('checkDuplicates reports repeated nodeIds only when enabled', () => {
   assert.equal(err.errors[0].field, 'nodeId');
 });
 
-test('throwing getters and hostile values become structured errors, never raw leaks', () => {
+test('throwing getters fail closed with typed cause error (never swallowed into fake field errors)', () => {
   const hostile = { kind: RENDER_KIND.BOX, nodeId: 5 };
   Object.defineProperty(hostile, 'rect', {
     enumerable: true,
     get() { throw new Error('boom'); },
   });
-  const err = catchError(() => validateSceneStrict([hostile]));
-  assert.ok(err instanceof RenderContractError);
-  assert.equal(err.errors[0].field, 'rect');
-  assert.match(err.errors[0].reason, /could not be read/);
+  for (const opts of [undefined, { throwOnError: false }]) {
+    const err = catchError(() => validateSceneStrict([hostile], opts));
+    assert.equal(err.name, 'SceneValidationInternalError');
+    assert.equal(err.code, 'SCENE_VALIDATION_INTERNAL_ERROR');
+    assert.equal(err.cause?.message, 'boom');
+    assert.ok(!(err instanceof RenderContractError));
+  }
+  const collectedErr = catchError(() => collectSceneContractErrors([hostile]));
+  assert.equal(collectedErr.code, 'SCENE_VALIDATION_INTERNAL_ERROR');
+  assert.equal(collectedErr.cause?.message, 'boom');
 
   const bomb = validItem({ nodeId: 6, color: { toString() { throw new Error('nope'); }, r: 0, g: 0, b: 0 } });
   assert.equal(validateSceneStrict([bomb]).ok, true);
@@ -532,95 +538,77 @@ test('options validation: bad allowedKinds / capacity / maxErrors are reported, 
   assert.equal(capped.errors.length, 2);
 });
 
-test('hostile allowedKinds (revoked proxy) become structured options errors, never native leaks', () => {
+function assertFailClosedInternal(fn, causeCheck) {
+  const err = catchError(fn);
+  assert.equal(err.name, 'SceneValidationInternalError');
+  assert.equal(err.code, 'SCENE_VALIDATION_INTERNAL_ERROR');
+  assert.ok(!(err instanceof RenderContractError));
+  assert.ok(err.cause !== undefined && err.cause !== null, 'typed error must carry original cause');
+  if (causeCheck) causeCheck(err.cause);
+}
+
+test('hostile allowedKinds (revoked proxy) fail closed with typed cause error', () => {
   const { proxy, revoke } = Proxy.revocable({}, {});
   revoke();
-  const collected = collectSceneContractErrors([validItem()], { allowedKinds: proxy });
-  assert.equal(collected.ok, false);
-  assert.ok(collected.errors.some((e) => e.field === 'options.allowedKinds' && e.index === null));
-
-  // validateSceneStrict must only ever throw RenderContractError.
-  let thrown = null;
-  try {
-    validateSceneStrict([validItem()], { allowedKinds: proxy });
-  } catch (err) {
-    thrown = err;
-  }
-  assert.ok(thrown instanceof RenderContractError);
-  assert.ok(thrown.errors.some((e) => e.field === 'options.allowedKinds'));
+  assertFailClosedInternal(() => collectSceneContractErrors([validItem()], { allowedKinds: proxy }));
+  assertFailClosedInternal(() => validateSceneStrict([validItem()], { allowedKinds: proxy }));
+  assertFailClosedInternal(
+    () => validateSceneStrict([validItem()], { allowedKinds: proxy, throwOnError: false }),
+  );
 });
 
-test('hostile allowedKinds (throwing Set iterator) fall back to the default whitelist', () => {
+test('hostile allowedKinds (throwing Set iterator) fail closed without default-whitelist fallback', () => {
+  let fallbackCalls = 0;
+  const fallbackSpy = () => { fallbackCalls += 1; };
   class ThrowingIteratorSet extends Set {
-    [Symbol.iterator]() { throw new Error('iterator boom'); }
+    [Symbol.iterator]() { fallbackSpy(); throw new Error('iterator boom'); }
   }
-  const collected = collectSceneContractErrors([validItem()], { allowedKinds: new ThrowingIteratorSet([77]) });
-  assert.equal(collected.ok, false);
-  assert.ok(collected.errors.some((e) => e.field === 'options.allowedKinds'));
-  // Fallback to defaults: a normal BOX item has no kind error of its own.
-  assert.ok(!collected.errors.some((e) => e.field === 'kind'));
-
-  let thrown = null;
-  try {
-    validateSceneStrict([validItem()], { allowedKinds: new ThrowingIteratorSet([77]) });
-  } catch (err) {
-    thrown = err;
+  for (const run of [
+    (opts) => collectSceneContractErrors([validItem({ kind: 77 })], opts),
+    (opts) => validateSceneStrict([validItem({ kind: 77 })], opts),
+    (opts) => validateSceneStrict([validItem({ kind: 77 })], { ...opts, throwOnError: false }),
+  ]) {
+    fallbackCalls = 0;
+    assertFailClosedInternal(
+      () => run({ allowedKinds: new ThrowingIteratorSet([77]) }),
+      (cause) => assert.equal(cause.message, 'iterator boom'),
+    );
+    assert.equal(fallbackCalls, 1, 'iterator attempted once, never retried on a fallback whitelist');
   }
-  assert.ok(thrown instanceof RenderContractError);
 });
 
-test('hostile allowedKinds (throwing Symbol.iterator getter) become structured errors', () => {
+test('hostile allowedKinds (throwing Symbol.iterator getter) fail closed with cause', () => {
   class ThrowingGetterSet extends Set {
     get [Symbol.iterator]() { throw new Error('getter boom'); }
   }
-  const collected = collectSceneContractErrors([validItem()], { allowedKinds: new ThrowingGetterSet([1]) });
-  assert.equal(collected.ok, false);
-  assert.ok(collected.errors.some((e) => e.field === 'options.allowedKinds' && e.index === null));
-
-  let thrown = null;
-  try {
-    validateSceneStrict([validItem()], { allowedKinds: new ThrowingGetterSet([1]) });
-  } catch (err) {
-    thrown = err;
-  }
-  assert.ok(thrown instanceof RenderContractError);
+  assertFailClosedInternal(
+    () => collectSceneContractErrors([validItem()], { allowedKinds: new ThrowingGetterSet([1]) }),
+    (cause) => assert.equal(cause.message, 'getter boom'),
+  );
+  assertFailClosedInternal(
+    () => validateSceneStrict([validItem()], { allowedKinds: new ThrowingGetterSet([1]) }),
+    (cause) => assert.equal(cause.message, 'getter boom'),
+  );
 });
 
-test('hostile allowedKinds (revoked proxy entry) become structured errors', () => {
+test('non-integer allowedKinds entries (including revoked proxy entries) report structured options error', () => {
   const { proxy, revoke } = Proxy.revocable({}, {});
   revoke();
-  // Array form: the revoked entry is simply not an integer kind.
   const collected = collectSceneContractErrors([validItem()], { allowedKinds: [RENDER_KIND.BOX, proxy] });
   assert.equal(collected.ok, false);
-  assert.ok(collected.errors.some((e) => e.field === 'options.allowedKinds'));
-  // Set form: iteration yields the revoked entry; normalisation must not throw.
+  assert.ok(collected.errors.some((e) => e.field === 'options.allowedKinds' && e.index === null));
   const collectedSet = collectSceneContractErrors([validItem()], { allowedKinds: new Set([RENDER_KIND.BOX, proxy]) });
   assert.equal(collectedSet.ok, false);
   assert.ok(collectedSet.errors.some((e) => e.field === 'options.allowedKinds'));
-
-  let thrown = null;
-  try {
-    validateSceneStrict([validItem()], { allowedKinds: [RENDER_KIND.BOX, proxy] });
-  } catch (err) {
-    thrown = err;
-  }
-  assert.ok(thrown instanceof RenderContractError);
+  const err = catchError(() => validateSceneStrict([validItem()], { allowedKinds: [RENDER_KIND.BOX, proxy] }));
+  assert.ok(err instanceof RenderContractError);
 });
 
-test('hostile options object (revoked proxy) never leaks a native exception', () => {
+test('hostile options object (revoked proxy) fails closed with typed cause error', () => {
   const { proxy, revoke } = Proxy.revocable({}, {});
   revoke();
-  const collected = collectSceneContractErrors([validItem()], proxy);
-  assert.equal(collected.ok, false);
-  assert.ok(Array.isArray(collected.errors) && collected.errors.length > 0);
-
-  let thrown = null;
-  try {
-    validateSceneStrict([validItem()], proxy);
-  } catch (err) {
-    thrown = err;
-  }
-  assert.ok(thrown instanceof RenderContractError);
+  assertFailClosedInternal(() => collectSceneContractErrors([validItem()], proxy), (cause) => assert.ok(cause instanceof TypeError));
+  assertFailClosedInternal(() => validateSceneStrict([validItem()], proxy), (cause) => assert.ok(cause instanceof TypeError));
 });
 
 test('legitimate custom allowedKinds (Set, Array, Set subclass) still whitelist correctly', () => {
