@@ -315,7 +315,6 @@ import {
   resolveFontFamilyCss,
 } from './render-plan-style.mjs';
 import { normalizePseudoElementName } from './render-plan-pseudo.mjs';
-import { packRenderPlan } from './render-plan-pack.mjs';
 import { createHostAnimationSampler } from './host-animation-sampler.mjs';
 import { createFrameScheduler } from './scheduler.mjs';
 import {
@@ -605,12 +604,7 @@ function mapEntriesToObject(map) {
 const SAFE_AREA_VIEWPORT_EDGES = Object.freeze(['top', 'right', 'bottom', 'left']);
 
 function safeAreaViewportFiniteOrZero(raw) {
-  let n;
-  try {
-    n = Number(raw);
-  } catch {
-    return 0;
-  }
+  const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
@@ -912,12 +906,8 @@ function sideTablesReuseMatch(current, cachedRef, cachedSignature) {
 // Any such bridge disables clean-plan reuse, so a render-only frame always rebuilds.
 function hasSvgResourceResolver(resourceMap) {
   if (!resourceMap || typeof resourceMap !== 'object') return false;
-  try {
-    if (typeof resourceMap.svgResourceOf === 'function') return true;
-    if (typeof resourceMap.getSvgResource === 'function') return true;
-  } catch (_svgResolverError) {
-    return true;
-  }
+  if (typeof resourceMap.svgResourceOf === 'function') return true;
+  if (typeof resourceMap.getSvgResource === 'function') return true;
   return false;
 }
 
@@ -929,25 +919,21 @@ function hasSvgResourceResolver(resourceMap) {
 // are identical. Unversioned resolvers return null and keep the rebuild gate.
 function svgResolverVersionOf(resourceMap) {
   if (!hasSvgResourceResolver(resourceMap)) return 'none';
-  try {
-    let raw;
-    if (typeof resourceMap.svgResourceVersion === 'function') raw = resourceMap.svgResourceVersion();
-    else if (resourceMap.svgResourceVersion !== undefined) raw = resourceMap.svgResourceVersion;
-    else {
-      const bridge = typeof resourceMap.svgResourceOf === 'function'
-        ? resourceMap.svgResourceOf
-        : resourceMap.getSvgResource;
-      if (bridge) {
-        if (typeof bridge.svgResourceVersion === 'function') raw = bridge.svgResourceVersion();
-        else if (typeof bridge.svgResourceVersion === 'string') raw = bridge.svgResourceVersion;
-        else if (typeof bridge.svgResourceVersion === 'number') raw = bridge.svgResourceVersion;
-      }
+  let raw;
+  if (typeof resourceMap.svgResourceVersion === 'function') raw = resourceMap.svgResourceVersion();
+  else if (resourceMap.svgResourceVersion !== undefined) raw = resourceMap.svgResourceVersion;
+  else {
+    const bridge = typeof resourceMap.svgResourceOf === 'function'
+      ? resourceMap.svgResourceOf
+      : resourceMap.getSvgResource;
+    if (bridge) {
+      if (typeof bridge.svgResourceVersion === 'function') raw = bridge.svgResourceVersion();
+      else if (typeof bridge.svgResourceVersion === 'string') raw = bridge.svgResourceVersion;
+      else if (typeof bridge.svgResourceVersion === 'number') raw = bridge.svgResourceVersion;
     }
-    if (typeof raw === 'number' && Number.isFinite(raw)) return `n:${raw}`;
-    if (typeof raw === 'string' && raw.length > 0) return `s:${raw}`;
-  } catch (_svgVersionError) {
-    return null;
   }
+  if (typeof raw === 'number' && Number.isFinite(raw)) return `n:${raw}`;
+  if (typeof raw === 'string' && raw.length > 0) return `s:${raw}`;
   return null;
 }
 
@@ -1616,8 +1602,8 @@ export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
 // index arithmetic is involved. The kernel stream is authoritative for every
 // per-item instance detail (including clip slots / per-side border strips),
 // which is why the sliced stream is never re-canonicalized. Returns null on
-// ANY validation mismatch or non-kernel stream: the caller then keeps the
-// original createSegmentDrawPlan + packRenderPlan path without throwing.
+// ANY validation mismatch or non-kernel stream; the caller fails closed with a
+// typed SEGMENT_STREAM_SLICE_FAILED error rather than re-packing the segment.
 function prepareKernelStreamSliceContext(plan, fullPacked, fullRanges, fullRangeCount, fullInstanceCount, stride) {
   if (!plan || !Array.isArray(plan.items)) return { ok: false };
   if (!fullPacked || typeof fullPacked !== 'object') return { ok: false };
@@ -1634,8 +1620,9 @@ function prepareKernelStreamSliceContext(plan, fullPacked, fullRanges, fullRange
   if (fullBuffer.length < fullInstanceCount * stride) return { ok: false };
   // Full-table invariants (same contract decodeKernelOutputs enforces): one
   // contiguous row per full-plan item, count >= 1, rows summing to the
-  // declared instance count. Any drift fails the slice closed to the
-  // packRenderPlan fallback instead of copying out-of-range instances.
+  // declared instance count. Any drift fails the slice closed (returns
+  // { ok: false }, surfaced by the caller as a typed error) instead of
+  // copying out-of-range instances.
   let expectedStart = 0;
   for (let i = 0; i < fullItemCount; i += 1) {
     const rowStart = fullRanges[i * ITEM_INSTANCE_RANGE_STRIDE_U32];
@@ -2195,6 +2182,7 @@ export const RUNTIME_KERNEL_ERROR_CODES = Object.freeze({
   DISPOSED: 'DISPOSED',
   KERNEL_UNAVAILABLE: 'KERNEL_UNAVAILABLE',
   STICKY_KERNEL_ERROR: 'STICKY_KERNEL_ERROR',
+  SEGMENT_STREAM_SLICE_FAILED: 'SEGMENT_STREAM_SLICE_FAILED',
 });
 
 export class RuntimeRenderPlanKernelError extends Error {
@@ -6191,8 +6179,8 @@ export function createAirRuntime(deps) {
         if (typeof raw === 'number' && Number.isFinite(raw)) out += `${out ? ',' : ''}${key}:${raw}`;
         else if (typeof raw === 'string' && raw.length <= 64) out += `${out ? ',' : ''}${key}:${raw}`;
       }
-    } catch (_providerVersionError) {
-      return 'opaque';
+    } catch (error) {
+      throw runtimeKernelError('air-runtime: provider version token read failed', RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE, { cause: error, stage: 'provider-version' });
     }
     return out;
   }
@@ -6208,8 +6196,8 @@ export function createAirRuntime(deps) {
     let value;
     try {
       value = deps.getRenderPlanProviderVersion();
-    } catch (_renderPlanProviderVersionError) {
-      return null;
+    } catch (error) {
+      throw runtimeKernelError('air-runtime: getRenderPlanProviderVersion() failed', RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE, { cause: error, stage: 'provider-version' });
     }
     if (typeof value === 'number' && Number.isFinite(value)) return `n:${value}`;
     if (typeof value === 'string' && value.length > 0) return `s:${value}`;
@@ -7467,16 +7455,6 @@ export function createAirRuntime(deps) {
   function renderFrame(timestamp) {
     framesAttempted += 1;
     if (!mounted || !root) return { rendered: false, reason: 'not-mounted' };
-    if (refreshProviderInputSnapshot()) {
-      // M1400 review fix (P1-1): a replaced text/layout/measure provider (or a bumped
-      // provider version token) invalidates any cached plan and forces a rebuild that
-      // consumes the new bindings. An unchanged frame reuses the committed snapshot
-      // object instead of allocating a fresh comparison snapshot every frame.
-      bindProviderInputs({ preserveLayoutTree: true });
-      clearLayoutFingerprints();
-      clearCachedPlan();
-      renderOnlyDirty = true;
-    }
     // Keep scan borrowing, clean-frame shortcut and frame-body setup inside the
     // single outer try so every exit path (clean return, setup throw, body
     // completion or throw) releases the borrowed text scan pool slot in finally.
@@ -7489,6 +7467,16 @@ export function createAirRuntime(deps) {
     let phase = 'viewport';
     let enteredFrameBody = false;
     try {
+      if (refreshProviderInputSnapshot()) {
+        // M1400 review fix (P1-1): a replaced text/layout/measure provider (or a bumped
+        // provider version token) invalidates any cached plan and forces a rebuild that
+        // consumes the new bindings. An unchanged frame reuses the committed snapshot
+        // object instead of allocating a fresh comparison snapshot every frame.
+        bindProviderInputs({ preserveLayoutTree: true });
+        clearLayoutFingerprints();
+        clearCachedPlan();
+        renderOnlyDirty = true;
+      }
       frameTextEntries = scanTextContents();
       frameTextEntryLength = scanTextContents.entryLength;
       frameTextHasDuplicates = scanTextContents.hasDuplicateTextRefs;
@@ -7633,7 +7621,6 @@ export function createAirRuntime(deps) {
           frameSideTablesV2,
           true,
         );
-      const basePackOptions = deps.packOptions || {};
       // M1474: group-FBO ownership. A composite hook that exposes
       // applyGroups/compositeGroups AND declares ownsGroupContent === true
       // paints group content into its group FBOs itself; the renderer draw
@@ -7875,16 +7862,10 @@ export function createAirRuntime(deps) {
         // so per-segment begin/end would erase earlier segments and the
         // blurred result between them. Segments accumulate in one
         // framebuffer; the single endFrame also aggregates segment stats.
-        const segmentPackOptions = basePackOptions.target instanceof Float32Array
-          ? { ...basePackOptions, target: undefined }
-          : basePackOptions;
-        // M853: when the full-plan kernel stream is sliceable and the caller
-        // did not inject a custom instance writer, segments slice the
-        // kernel-expanded stream instead of re-packing their slice. Any
-        // validation mismatch in sliceKernelStreamForSegment falls back to the
-        // original createSegmentDrawPlan + packRenderPlan path per segment.
-        const segStreamSliceable = !(segmentPackOptions && typeof segmentPackOptions.writeInstance === 'function')
-          && packed !== null && typeof packed === 'object'
+        // ADR-037: non-whole segmented draws slice the kernel-expanded full
+        // stream only. Any slice/stream mismatch or custom per-segment instance
+        // writer fails closed instead of re-packing via packRenderPlan.
+        const segStreamSliceable = packed !== null && typeof packed === 'object'
           && packed.instanceStream === KERNEL_EXPANDED_INSTANCE_STREAM
           && packed.itemInstanceRanges instanceof Uint32Array
           && packed.buffer instanceof Float32Array
@@ -7931,6 +7912,14 @@ export function createAirRuntime(deps) {
               segDrawPacked = drawPacked;
               segInstanceCount = segDrawPacked.instanceCount;
             } else {
+              if (deps.packOptions && typeof deps.packOptions.writeInstance === 'function') {
+                const cause = new Error('custom packOptions.writeInstance is unsupported on kernel-stream segment slices');
+                throw runtimeKernelError(
+                  `air-runtime: segment ${segIndex} rejects custom packOptions.writeInstance (no packRenderPlan fallback)`,
+                  RUNTIME_KERNEL_ERROR_CODES.SEGMENT_STREAM_SLICE_FAILED,
+                  { cause, segmentIndex: segIndex, reason: 'custom-write-instance', stage: 'segment-stream-slice' },
+                );
+              }
               const segSliced = segStreamSliceable
                 ? sliceKernelStreamForSegment(
                   plan, seg, packed, packed.buffer, packed.itemInstanceRanges,
@@ -7938,12 +7927,15 @@ export function createAirRuntime(deps) {
                   segSliceCtx && segSliceCtx.ok ? segSliceCtx : null,
                 )
                 : null;
-              if (segSliced !== null) {
-                segDrawPacked = segSliced;
-              } else {
-                const segPackedOwn = packRenderPlan(segPlan, segmentPackOptions);
-                segDrawPacked = { ...segPackedOwn, meta: segPlan.items };
+              if (segSliced === null) {
+                const cause = new Error(`segment ${segIndex} kernel stream slice failed validation (sliceable=${segStreamSliceable})`);
+                throw runtimeKernelError(
+                  `air-runtime: segment ${segIndex} kernel stream slice failed validation (no packRenderPlan fallback)`,
+                  RUNTIME_KERNEL_ERROR_CODES.SEGMENT_STREAM_SLICE_FAILED,
+                  { cause, segmentIndex: segIndex, reason: 'slice-validation-failed', stage: 'segment-stream-slice' },
+                );
               }
+              segDrawPacked = segSliced;
               segInstanceCount = segDrawPacked.instanceCount;
             }
             if (!frameOpened) {

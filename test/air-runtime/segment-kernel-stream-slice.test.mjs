@@ -8,7 +8,7 @@
 // composite snapshot ctx (same objects the runtime holds). Negative cases
 // corrupt those shared objects after the first segment has drawn: the runtime
 // reads the same `packed` on every segment, so the remaining segments must
-// fall back to packRenderPlan without throwing.
+// fail closed with SEGMENT_STREAM_SLICE_FAILED rather than packRenderPlan fallback (ADR-037).
 //
 // Pure Node, real committed dist wasm, no Chrome.
 
@@ -18,7 +18,7 @@ import { readFileSync } from 'node:fs';
 
 import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
 import { KERNEL_EXPANDED_INSTANCE_STREAM } from '../../src/air-runtime/render-plan-core.mjs';
-import { createAirRuntime, planBackdropDrawSegments, createSegmentDrawPlan } from '../../src/air-runtime/runtime.mjs';
+import { createAirRuntime, planBackdropDrawSegments, createSegmentDrawPlan, RUNTIME_KERNEL_ERROR_CODES } from '../../src/air-runtime/runtime.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
   createSideTables,
@@ -289,7 +289,7 @@ test('M853 A1: sliced segment instances equal the full-plan kernel stream ranges
   }
 });
 
-test('M853 A1: non-kernel instanceStream falls back to packRenderPlan(segPlan) without throwing', () => {
+test('ADR-037: non-kernel instanceStream after seg 0 fails closed without packRenderPlan fallback', () => {
   let corrupted = false;
   const { runtime, drawCalls } = makeRuntime((ctx) => {
     if (!corrupted) {
@@ -297,21 +297,17 @@ test('M853 A1: non-kernel instanceStream falls back to packRenderPlan(segPlan) w
       delete ctx.packed.instanceStream;
     }
   });
-  let res;
-  assert.doesNotThrow(() => { res = runtime.renderFrame(0); });
-  assert.equal(res.rendered, true, JSON.stringify(res));
-  assert.ok(drawCalls.length >= 4, 'segments still drew');
-  // First segment drew before/with the first snapshot; later segments hit the
-  // non-kernel fallback: packRenderPlan(segPlan) 1:1 per segment item.
-  const fallback = drawCalls.slice(1);
-  for (const call of fallback) {
-    assert.notEqual(call.packed.instanceStream, KERNEL_EXPANDED_INSTANCE_STREAM, 'fallback has no kernel stream marker');
-    assert.equal(call.packed.instanceCount, call.input.items.length, 'fallback packs one instance per segment item');
-    assert.equal(call.packed.meta, call.input.items, 'fallback meta mirrors the segment items');
-  }
+  const res = runtime.renderFrame(0);
+  assert.equal(res.rendered, false, JSON.stringify(res));
+  assert.equal(res.code, RUNTIME_KERNEL_ERROR_CODES.SEGMENT_STREAM_SLICE_FAILED, JSON.stringify(res));
+  assert.equal(res.phase, 'draw', JSON.stringify(res));
+  assert.match(res.error, /segment 1 kernel stream slice failed validation/);
+  assert.equal(drawCalls.length, 1, 'only seg 0 drew before fail-closed throw');
+  assert.equal(drawCalls[0].packed.instanceStream, KERNEL_EXPANDED_INSTANCE_STREAM);
+  assert.equal(runtime.getStats().failedFrames, 1);
 });
 
-test('M853 A1: corrupted itemInstanceRanges fall back to packRenderPlan without throwing', () => {
+test('ADR-037: corrupted itemInstanceRanges after seg 0 fails closed without packRenderPlan fallback', () => {
   const corruptions = [
     ['short-ranges', (p) => { p.itemInstanceRanges = p.itemInstanceRanges.subarray(0, p.itemInstanceRangeCount * 2 - 1); }],
     ['non-contiguous', (p) => { p.itemInstanceRanges[2] += 1; }],
@@ -327,14 +323,12 @@ test('M853 A1: corrupted itemInstanceRanges fall back to packRenderPlan without 
         corrupt(ctx.packed);
       }
     });
-    let res;
-    assert.doesNotThrow(() => { res = runtime.renderFrame(0); }, `${label}: renderFrame must not throw`);
-    assert.equal(res.rendered, true, `${label}: frame still renders (${JSON.stringify(res)})`);
-    assert.ok(drawCalls.length >= 4, `${label}: fallback segments still drew`);
-    for (const call of drawCalls.slice(1)) {
-      assert.notEqual(call.packed.instanceStream, KERNEL_EXPANDED_INSTANCE_STREAM, `${label}: fell back to non-sliced pack`);
-      assert.equal(call.packed.instanceCount, call.input.items.length, `${label}: fallback packs 1:1 segment items`);
-    }
+    const res = runtime.renderFrame(0);
+    assert.equal(res.rendered, false, `${label}: ${JSON.stringify(res)}`);
+    assert.equal(res.code, RUNTIME_KERNEL_ERROR_CODES.SEGMENT_STREAM_SLICE_FAILED, `${label}: ${JSON.stringify(res)}`);
+    assert.equal(res.phase, 'draw', `${label}: ${JSON.stringify(res)}`);
+    assert.equal(drawCalls.length, 1, `${label}: no re-packed fallback segments drew`);
+    assert.equal(drawCalls[0].packed.instanceStream, KERNEL_EXPANDED_INSTANCE_STREAM, `${label}: seg 0 was kernel-sliced`);
   }
 });
 
