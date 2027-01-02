@@ -10,12 +10,10 @@
  *   - the first snapshot seeds the fields once from getParameter/isEnabled;
  *   - state-mutating GL methods on the context are wrapped once per context so
  *     external writers (renderer, Three, host callbacks) keep the cache in sync;
- *   - pixelStorei is wrapped like the other mutators, but a host that replaces
- *     `gl.pixelStorei` after the seed (a common pattern: instrumented contexts,
- *     test doubles, host-side pin wrappers) silently bypasses the mutator, so
- *     the installed wrapper's identity is re-checked before tracked reads —
- *     on mismatch the pixel-store cache is reseeded from GL and the replacement
- *     is wrapped (per-read live queries when it cannot be wrapped);
+ *   - pixelStorei is wrapped like the other mutators, and the installed
+ *     wrapper's identity is re-checked before tracked pixel-store reads: a
+ *     host replacement bypasses the mutator and fails closed with a typed
+ *     error instead of reseeding or running unwrapped;
  *   - pre-installed transform wrappers on viewport/scissor (air-web-boot's
  *     letterbox proxy, marked `__airViewportProxyState`/`__airScissorProxyState`)
  *     map caller args before they reach GL: those methods are left unwrapped
@@ -23,19 +21,18 @@
  *     `bypass` flag is observed toggling (withViewportProxyBypassed), proxied
  *     viewport snapshots reuse the last confirmed viewport for the active
  *     mapping signature via a bounded per-mode cache instead of polling
- *     getParameter(VIEWPORT) on every snapshot; `readTrackedViewport` memoises
- *     the proxied viewport for the current microtask tick, and property-access
- *     traps on gl.viewport/gl.scissor drop that memo synchronously on any
- *     write (a proxied call, boot's bypassed call, or an external method
- *     assignment) so the next read re-queries exactly once; snapshots share
- *     that same-tick memo (and observable signature) for proxies whose
- *     `bypass` never toggles too, and once the proxy is restored the raw
- *     methods are wrapped and tracking resumes. Proxied scissor boxes mirror
- *     the same bypassSeen-gated mode cache, observable signature, same-tick
- *     memo and write-trap invalidation as proxied viewports;
+ *     getParameter(VIEWPORT) on every snapshot; `readTrackedViewport` and
+ *     `readTrackedScissorBox` memoise proxied reads for the current microtask
+ *     tick, and property-access traps on gl.viewport/gl.scissor drop that memo
+ *     synchronously on any write (a proxied call, boot's bypassed call, or an
+ *     external method assignment) so the next read re-queries exactly once.
+ *     Once the proxy is restored the raw methods are wrapped and tracking
+ *     resumes. Until `bypass` toggles, snapshots re-query both mapped fields on
+ *     every snapshot so external GL writes that bypass JS wrappers are never
+ *     masked by a same-tick memo;
  *   - snapshots copy cached values only, never call getParameter per frame;
- *   - contexts whose methods cannot be wrapped (frozen/exotic host objects, no
- *     getParameter) transparently fall back to the previous per-snapshot read.
+ *   - contexts without a working getParameter/isEnabled query channel, or
+ *     whose GL methods cannot be wrapped, fail closed with a typed error.
  *
  * The tracker is shared per GL context (WeakMap) so the pipeline, the internal
  * backdrop/filter passes and group-layer see one consistent state.
@@ -97,8 +94,8 @@ function readEnumDirectly(gl, key) {
   let value;
   try {
     value = gl[key];
-  } catch {
-    value = undefined;
+  } catch (err) {
+    throw trackerError('GLTRACKER_ENUM_READ_FAILED', `reading gl.${key} threw: ${err && err.message ? err.message : String(err)}`, err);
   }
   return value === undefined || value === null ? GL_FALLBACK[key] : value;
 }
@@ -107,8 +104,8 @@ function immutableEnumValue(gl, key) {
   let desc;
   try {
     desc = Object.getOwnPropertyDescriptor(gl, key);
-  } catch {
-    return undefined;
+  } catch (err) {
+    throw trackerError('GLTRACKER_ENUM_DESCRIPTOR_FAILED', `getOwnPropertyDescriptor(gl, ${key}) threw: ${err && err.message ? err.message : String(err)}`, err);
   }
   if (desc !== undefined && desc.get === undefined && desc.set === undefined
     && desc.writable === false && desc.configurable === false
@@ -146,28 +143,30 @@ function enumOf(gl, key) {
   return enumFromTable(gl, enumTableOf(gl), key);
 }
 
-function callIf(gl, method, arg) {
-  if (!gl) return undefined;
-  let fn;
-  try {
-    fn = gl[method];
-  } catch {
-    return undefined;
+function callRequired(gl, method, arg) {
+  const fn = gl[method];
+  if (typeof fn !== 'function') {
+    throw trackerError('GLTRACKER_GL_METHOD_MISSING', `gl.${method} is required`, undefined);
   }
-  if (typeof fn === 'function') return fn.call(gl, arg);
-  return undefined;
+  return fn.call(gl, arg);
 }
 
-function stateError(err, pname) {
+function trackerError(code, reason, cause) {
   const error = new RenderContractError([{
     index: null,
     nodeId: null,
     field: 'gl-state',
-    reason: `gl.getParameter threw: ${err && err.message ? err.message : String(err)}`,
-    valueSummary: String(pname),
+    reason: String(reason),
+    valueSummary: code,
   }], 1);
-  error.cause = err;
+  error.code = code;
+  error.message = `gl-state-tracker: ${reason}`;
+  if (cause !== undefined) error.cause = cause;
   return error;
+}
+
+function stateError(err, pname) {
+  return trackerError('GLTRACKER_GET_PARAMETER_FAILED', `gl.getParameter(${String(pname)}) threw: ${err && err.message ? err.message : String(err)}`, err);
 }
 
 // Context-constant hardware limit pnames (GL MAX_* values): they describe the
@@ -206,7 +205,7 @@ function isCacheableConstantParam(gl, pname) {
 }
 
 function safeGetParameter(gl, pname) {
-  if (!gl || typeof gl.getParameter !== 'function' || pname === undefined || pname === null) return undefined;
+  if (!gl || pname === undefined || pname === null) return undefined;
   const cacheable = isCacheableConstantParam(gl, pname);
   if (cacheable) {
     const perContext = CONSTANT_PARAM_CACHE.get(gl);
@@ -214,8 +213,13 @@ function safeGetParameter(gl, pname) {
   }
   let value;
   try {
-    value = gl.getParameter(pname);
+    const fn = gl.getParameter;
+    if (typeof fn !== 'function') {
+      throw trackerError('GLTRACKER_GET_PARAMETER_MISSING', 'gl.getParameter is required', undefined);
+    }
+    value = fn.call(gl, pname);
   } catch (err) {
+    if (err && err.code === 'GLTRACKER_GET_PARAMETER_MISSING') throw err;
     throw stateError(err, pname);
   }
   if (!cacheable || value === undefined) return value;
@@ -272,8 +276,6 @@ function createTrackerState() {
     proxyViewportTickScheduled: false,
     proxyScissorFresh: false,
     proxyScissorTickScheduled: false,
-    proxyScissorSigValid: false,
-    proxyScissorSigMapping: null,
     proxyScissorSigNativeW: undefined,
     proxyScissorSigNativeH: undefined,
     proxyScissorWriteSeq: 0,
@@ -287,8 +289,6 @@ function createTrackerState() {
     proxyScissorModeCursor: 0,
     // Last applied mapping observed on the viewport proxy, stored as plain
     // fields so steady snapshots compare without allocating a signature object.
-    proxyViewportSigValid: false,
-    proxyViewportSigMapping: null,
     proxyViewportSigNativeW: undefined,
     proxyViewportSigNativeH: undefined,
     proxyBypassSeen: false,
@@ -318,10 +318,9 @@ function createTrackerState() {
     caps: new Map(),
     blend: [undefined, undefined, undefined, undefined, undefined, undefined],
     pixelStore: new Map(),
-    // Identity of the pixelStorei wrapper this tracker installed (null when
-    // the method was not wrapped). Re-checked before tracked pixel-store
-    // reads: a host replacement bypasses the mutator and would leave the
-    // cache stale. `false` = unwrappable: reseed per read instead.
+    // Identity of the pixelStorei wrapper this tracker installed. Re-checked
+    // before tracked pixel-store reads: a host replacement bypasses the
+    // mutator and fails closed with a typed error.
     pixelStoreiWrapped: undefined,
     depthMask: undefined,
     depthFunc: undefined,
@@ -344,17 +343,21 @@ const TRACKED_PIXEL_STORE_NAMES = Object.freeze([
   'UNPACK_ALIGNMENT',
 ]);
 
+function readIsEnabledFromGL(gl, pname) {
+  try {
+    return Boolean(callRequired(gl, 'isEnabled', pname));
+  } catch (err) {
+    if (err && err.code === 'GLTRACKER_GL_METHOD_MISSING') throw err;
+    throw trackerError('GLTRACKER_IS_ENABLED_FAILED', `gl.isEnabled(${String(pname)}) threw: ${err && err.message ? err.message : String(err)}`, err);
+  }
+}
+
 function readPixelStoreFromGL(state, gl) {
   const values = new Map();
   if (!state.hasGetParameter) return values;
   for (const name of TRACKED_PIXEL_STORE_NAMES) {
     const pname = enumOf(gl, name);
-    let value;
-    try {
-      value = safeGetParameter(gl, pname);
-    } catch {
-      continue;
-    }
+    const value = safeGetParameter(gl, pname);
     if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
       values.set(pname, value);
     }
@@ -362,37 +365,19 @@ function readPixelStoreFromGL(state, gl) {
   return values;
 }
 
-// Read every tracked field from the live context (one-time seed, or the
-// per-snapshot fallback when the context cannot be wrapped).
+// Read every tracked field from the live context during the one-time seed.
 function readStateFromGL(state, gl) {
   state.hasGetParameter = Boolean(gl && typeof gl.getParameter === 'function');
   state.hasIsEnabled = Boolean(gl && typeof gl.isEnabled === 'function');
+  if (!state.hasGetParameter) {
+    throw trackerError('GLTRACKER_GET_PARAMETER_MISSING', 'gl.getParameter is required for state tracking', undefined);
+  }
+  if (!state.hasIsEnabled) {
+    throw trackerError('GLTRACKER_IS_ENABLED_MISSING', 'gl.isEnabled is required for state tracking', undefined);
+  }
   state.proxyViewport = false;
   state.proxyScissor = false;
   const texture0 = enumOf(gl, 'TEXTURE0');
-  if (!state.hasGetParameter) {
-    state.drawFb = null;
-    state.readFb = null;
-    state.viewport = null;
-    state.scissorBox = null;
-    state.activeTex = texture0;
-    state.textures = new Map([[texture0, null]]);
-    state.renderbuffer = null;
-    state.prog = undefined;
-    state.vao = undefined;
-    state.clearColor = null;
-    state.pixelStore = new Map();
-    const caps = new Map();
-    if (state.hasIsEnabled) {
-      for (const name of TRACKED_CAP_NAMES) {
-        caps.set(enumOf(gl, name), Boolean(callIf(gl, 'isEnabled', enumOf(gl, name))));
-      }
-    }
-    state.caps = caps;
-    state.blend = [undefined, undefined, undefined, undefined, undefined, undefined];
-    state.pixelStore = readPixelStoreFromGL(state, gl);
-    return;
-  }
 
   const drawRaw = safeGetParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING'));
   state.drawFb = drawRaw !== undefined
@@ -407,20 +392,19 @@ function readStateFromGL(state, gl) {
   state.activeTex = activeTex;
   // GL has no query for an arbitrary unit's binding without selecting the
   // unit first; seed unit 0 and the caller's active unit once and restore the
-  // caller's active unit exactly as the previous snapshot did. The restore is
-  // in a finally so a throwing binding query never strands ACTIVE_TEXTURE on
-  // a loop unit.
+  // caller's active unit in a finally so a throwing binding query never
+  // strands ACTIVE_TEXTURE on a loop unit.
   let unit0Raw;
   let activeRawBinding;
   try {
-    callIf(gl, 'activeTexture', texture0);
+    callRequired(gl, 'activeTexture', texture0);
     unit0Raw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
     if (activeTex !== texture0) {
-      callIf(gl, 'activeTexture', activeTex);
+      callRequired(gl, 'activeTexture', activeTex);
       activeRawBinding = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
     }
   } finally {
-    callIf(gl, 'activeTexture', activeTex);
+    callRequired(gl, 'activeTexture', activeTex);
   }
   const textures = new Map();
   textures.set(texture0, normalizeBinding(unit0Raw));
@@ -429,10 +413,9 @@ function readStateFromGL(state, gl) {
 
   state.clearColor = toQuad(safeGetParameter(gl, enumOf(gl, 'COLOR_CLEAR_VALUE')));
   const caps = new Map();
-  if (state.hasIsEnabled) {
-    for (const name of TRACKED_CAP_NAMES) {
-      caps.set(enumOf(gl, name), Boolean(callIf(gl, 'isEnabled', enumOf(gl, name))));
-    }
+  for (const name of TRACKED_CAP_NAMES) {
+    const capEnum = enumOf(gl, name);
+    caps.set(capEnum, readIsEnabledFromGL(gl, capEnum));
   }
   state.caps = caps;
   state.blend = [
@@ -473,16 +456,12 @@ const EXTRA_TRACKED_PARAM_READS = Object.freeze([
 ]);
 
 function seedExtraParam(state, gl, entry) {
-  try {
-    state[entry.key] = entry.normalize(safeGetParameter(gl, enumOf(gl, entry.name)));
-  } catch {
-    state[entry.key] = entry.quad ? null : undefined;
-  }
+  state[entry.key] = entry.normalize(safeGetParameter(gl, enumOf(gl, entry.name)));
 }
 
 function readExtraTrackedParamsFromGL(state, gl) {
-  state.extraSeeded = true;
   for (const entry of EXTRA_TRACKED_PARAM_READS) seedExtraParam(state, gl, entry);
+  state.extraSeeded = true;
 }
 
 const FULL_TRACK_SETTLERS = Object.freeze([
@@ -694,28 +673,23 @@ let internalProxyReads = 0;
 // method reference and drops it too. Descriptors stay configurable so boot's
 // dispose/restore assignment keeps working.
 function installProxyWriteTrap(gl, state, field) {
-  if (!gl || state.proxyTraps.has(field.method)) return false;
-  let descriptor;
-  try {
-    descriptor = Object.getOwnPropertyDescriptor(gl, field.method);
-  } catch {
-    return false;
+  if (!gl || state.proxyTraps.has(field.method)) return true;
+  const descriptor = Object.getOwnPropertyDescriptor(gl, field.method);
+  if (descriptor && descriptor.configurable === false) {
+    throw trackerError('GLTRACKER_PROXY_UNWRAPPABLE', `gl.${field.method} proxy property is non-configurable`, undefined);
   }
-  if (descriptor && descriptor.configurable === false) return false;
   const priorGet = descriptor && typeof descriptor.get === 'function' ? descriptor.get : null;
   const priorSet = descriptor && typeof descriptor.set === 'function' ? descriptor.set : null;
   let current;
   internalProxyReads += 1;
   try {
-    try {
-      current = priorGet ? priorGet.call(gl) : gl[field.method];
-    } catch {
-      return false;
-    }
+    current = priorGet ? priorGet.call(gl) : gl[field.method];
   } finally {
     internalProxyReads -= 1;
   }
-  if (typeof current !== 'function') return false;
+  if (typeof current !== 'function') {
+    throw trackerError('GLTRACKER_GL_METHOD_MISSING', `gl.${field.method} must be a function`, undefined);
+  }
   const invalidate = () => {
     if (internalProxyReads > 0) return;
     if (field === PROXY_VIEWPORT_FIELD) {
@@ -731,8 +705,8 @@ function installProxyWriteTrap(gl, state, field) {
     if (priorGet) {
       try {
         current = priorGet.call(gl);
-      } catch {
-        // Keep the last readable value.
+      } catch (err) {
+        throw trackerError('GLTRACKER_PROXY_ACCESSOR_FAILED', `gl.${field.method} getter threw: ${err && err.message ? err.message : String(err)}`, err);
       }
     }
     return current;
@@ -743,21 +717,17 @@ function installProxyWriteTrap(gl, state, field) {
     if (priorSet) {
       try {
         priorSet.call(gl, value);
-      } catch {
-        // Best-effort delegation to the prior accessor.
+      } catch (err) {
+        throw trackerError('GLTRACKER_PROXY_ACCESSOR_FAILED', `gl.${field.method} setter threw: ${err && err.message ? err.message : String(err)}`, err);
       }
     }
   };
-  try {
-    Object.defineProperty(gl, field.method, {
-      get,
-      set,
-      enumerable: descriptor ? descriptor.enumerable !== false : true,
-      configurable: true,
-    });
-  } catch {
-    return false;
-  }
+  Object.defineProperty(gl, field.method, {
+    get,
+    set,
+    enumerable: descriptor ? descriptor.enumerable !== false : true,
+    configurable: true,
+  });
   state.proxyTraps.add(field.method);
   return true;
 }
@@ -765,35 +735,26 @@ function installProxyWriteTrap(gl, state, field) {
 // A pre-installed transform wrapper (air-web-boot's M990 letterbox proxy) maps
 // caller args before forwarding to GL, so the raw args are not the applied
 // state. Boot marks its viewport/scissor wrappers and the context with the
-// proxy state object; detect either marker (the scissor wrapper marker is
-// best-effort, hence the state.wrappedScissor fallback).
+// proxy state object; detect either marker.
 function transformProxyInstalled(gl, field) {
   if (!gl) return false;
   internalProxyReads += 1;
   try {
     let fn;
-    try {
-      fn = gl[field.method];
-    } catch {
-      return false;
-    }
-    if (typeof fn !== 'function') return false;
-    try {
-      if (fn[field.marker]) return true;
-    } catch {
-      // Unreadable marker: fall through to the context marker check.
-    }
     let marker;
     try {
+      fn = gl[field.method];
+      if (typeof fn !== 'function') return false;
+      if (fn[field.marker]) return true;
       marker = gl[field.marker];
-    } catch {
-      marker = null;
+    } catch (err) {
+      throw trackerError('GLTRACKER_PROXY_READ_FAILED', `reading proxy marker on ${field.method} threw: ${err && err.message ? err.message : String(err)}`, err);
     }
     if (!marker || typeof marker !== 'object') return false;
     try {
-      return marker.wrappedScissor === fn || marker.wrapped === fn;
-    } catch {
-      return false;
+      return marker.wrappedScissor === fn || marker.wrapped === fn || marker.wrappedViewport === fn;
+    } catch (err) {
+      throw trackerError('GLTRACKER_PROXY_READ_FAILED', `reading proxy state marker fields threw: ${err && err.message ? err.message : String(err)}`, err);
     }
   } finally {
     internalProxyReads -= 1;
@@ -822,13 +783,9 @@ function makeTrackedMutator(gl, state, original, update, invalidatesProxy) {
           break;
         }
       }
-      try {
-        update(state, gl, a, b, c, d, n);
-        dropProxyViewportMemo(state);
-        dropProxyScissorMemo(state);
-      } catch {
-        // Cache bookkeeping must never turn a successful GL call into a throw.
-      }
+      update(state, gl, a, b, c, d, n);
+      dropProxyViewportMemo(state);
+      dropProxyScissorMemo(state);
       return result;
     };
   }
@@ -852,11 +809,7 @@ function makeTrackedMutator(gl, state, original, update, invalidatesProxy) {
         break;
       }
     }
-    try {
-      update(state, gl, a, b, c, d, n);
-    } catch {
-      // Cache bookkeeping must never turn a successful GL call into a throw.
-    }
+    update(state, gl, a, b, c, d, n);
     return result;
   };
 }
@@ -866,11 +819,10 @@ function installStateWrappers(gl, state) {
   const installedWrappers = new Map();
   state.pixelStoreiWrapped = false;
   state.installedWrappers = null;
-  const prevProxyViewport = state.proxyViewport;
-  const prevProxyScissor = state.proxyScissor;
   state.proxyViewport = false;
   state.proxyScissor = false;
   dropProxyViewportMemo(state);
+  dropProxyScissorMemo(state);
   try {
     for (const [name, update] of STATE_MUTATORS) {
       const proxyField = PROXY_FIELD_BY_METHOD.get(name);
@@ -886,33 +838,45 @@ function installStateWrappers(gl, state) {
       let original;
       try {
         original = gl[name];
-      } catch {
-        continue;
+      } catch (err) {
+        throw trackerError('GLTRACKER_METHOD_ACCESS_FAILED', `reading gl.${name} threw: ${err && err.message ? err.message : String(err)}`, err);
       }
-      if (typeof original !== 'function') continue;
+      if (original === undefined || original === null) continue;
+      if (typeof original !== 'function') {
+        throw trackerError('GLTRACKER_GL_METHOD_INVALID', `gl.${name} is present but not a function`, undefined);
+      }
       const wrapped = makeTrackedMutator(gl, state, original, update, PROXY_BINDING_MUTATORS.has(name));
-      gl[name] = wrapped;
-      if (gl[name] !== wrapped) throw new Error('GL state tracker wrapper was not installed');
+      try {
+        gl[name] = wrapped;
+      } catch (err) {
+        throw trackerError('GLTRACKER_WRAP_FAILED', `failed to install wrapper on gl.${name}: ${err && err.message ? err.message : String(err)}`, err);
+      }
+      if (gl[name] !== wrapped) {
+        throw trackerError('GLTRACKER_WRAP_FAILED', `GL state tracker wrapper was not installed on gl.${name}`, undefined);
+      }
       installed.push([name, original]);
       installedWrappers.set(name, wrapped);
       if (name === 'pixelStorei') state.pixelStoreiWrapped = wrapped;
     }
-    state.installedWrappers = installedWrappers;
-    return true;
-  } catch {
+  } catch (err) {
     for (let i = installed.length - 1; i >= 0; i -= 1) {
+      const [name, original] = installed[i];
       try {
-        gl[installed[i][0]] = installed[i][1];
-      } catch {
-        // Best-effort rollback; snapshots still fall back to raw getParameter reads.
+        gl[name] = original;
+      } catch (rollbackErr) {
+        if (err.rollbackError === undefined) err.rollbackError = rollbackErr;
       }
     }
-    state.proxyViewport = prevProxyViewport;
-    state.proxyScissor = prevProxyScissor;
     state.pixelStoreiWrapped = false;
     state.installedWrappers = null;
-    return false;
+    state.proxyViewport = false;
+    state.proxyScissor = false;
+    dropProxyViewportMemo(state);
+    dropProxyScissorMemo(state);
+    throw err;
   }
+  state.installedWrappers = installedWrappers;
+  return true;
 }
 
 function queryQuad(gl, key) {
@@ -921,39 +885,30 @@ function queryQuad(gl, key) {
 
 // The proxy was restored (boot dispose) and the raw method is back: read the
 // applied value once, then wrap the raw method so later snapshots are query-free
-// again. Returns false (keep querying per snapshot) when wrapping is impossible.
-function tryAdoptTransform(gl, state, field) {
-  if (!state.hasGetParameter || !gl) return false;
+// again. Throws a typed error when adoption or wrapping fails.
+function adoptTransform(gl, state, field) {
+  if (!state.hasGetParameter || !gl) {
+    throw trackerError('GLTRACKER_GET_PARAMETER_MISSING', 'gl.getParameter is required for transform adoption', undefined);
+  }
   internalProxyReads += 1;
   try {
-    let original;
-    try {
-      original = gl[field.method];
-    } catch {
-      return false;
+    const original = gl[field.method];
+    if (typeof original !== 'function') {
+      throw trackerError('GLTRACKER_GL_METHOD_MISSING', `gl.${field.method} must be a function`, undefined);
     }
-    if (typeof original !== 'function') return false;
     const update = STATE_MUTATOR_BY_NAME.get(field.method);
-    if (!update) return false;
     const value = queryQuad(gl, field.pname);
     const wrapped = makeTrackedMutator(gl, state, original, update);
     try {
       gl[field.method] = wrapped;
-      if (gl[field.method] !== wrapped) {
-        gl[field.method] = original;
-        return false;
-      }
-    } catch {
-      try {
-        if (gl[field.method] === wrapped) gl[field.method] = original;
-      } catch {
-        // Best-effort rollback; snapshots keep querying this field.
-      }
-      return false;
+    } catch (err) {
+      throw trackerError('GLTRACKER_WRAP_FAILED', `failed to adopt gl.${field.method}: ${err && err.message ? err.message : String(err)}`, err);
+    }
+    if (gl[field.method] !== wrapped) {
+      throw trackerError('GLTRACKER_WRAP_FAILED', `wrapper assignment on gl.${field.method} was ignored`, undefined);
     }
     state[field.stateKey] = value;
     state[field.flag] = false;
-    return true;
   } finally {
     internalProxyReads -= 1;
   }
@@ -971,8 +926,8 @@ function tryAdoptTransform(gl, state, field) {
 // dropProxyViewportMemo synchronously, which is what advances writeSeq; the
 // existing microtask tick (proxyViewportFresh) remains the conservative bound
 // for raw method references captured before the tracker seeded, so cached hits
-// are only served while the tick memo is fresh. When `bypass` never toggles,
-// snapshots keep their per-snapshot query behavior.
+// are only served while the tick memo is fresh. Until `bypass` toggles,
+// snapshots keep per-snapshot query behavior so external writes stay visible.
 function applyCachedViewportQuad(state, quad) {
   const target = state.viewport;
   if (Array.isArray(target) && target.length === 4) {
@@ -1040,9 +995,8 @@ function refreshProxiedViewportFromModeCache(gl, state, observableHint) {
 
 // Scissor twin of the bounded viewport mode cache: keyed by the proxy's
 // observable mapping signature (mapping, nativeW, nativeH) and validated by
-// proxyScissorWriteSeq, served only while the same-tick memo is fresh and only
-// once `bypass` has been observed toggling. Untoggled or non-observable proxies
-// keep per-snapshot query behavior, matching VIEWPORT.
+// proxyScissorWriteSeq, served only once `bypass` has been observed toggling.
+// Untoggled proxies re-query VIEWPORT/SCISSOR_BOX on every snapshot.
 function applyCachedScissorQuad(state, quad) {
   const target = state.scissorBox;
   if (Array.isArray(target) && target.length === 4) {
@@ -1110,16 +1064,21 @@ function refreshProxiedScissorFromModeCache(gl, state, observableHint) {
 
 function refreshProxiedTransform(gl, state, field) {
   if (!state[field.flag]) return;
-  if (!transformProxyInstalled(gl, field) && tryAdoptTransform(gl, state, field)) return;
+  if (!transformProxyInstalled(gl, field)) {
+    adoptTransform(gl, state, field);
+    return;
+  }
   const isViewport = field === PROXY_VIEWPORT_FIELD;
   const observable = isViewport ? readProxyViewportSignature(gl) : readProxyScissorSignature(gl);
   if (state.proxyBypassSeen && observable) {
-    if (isViewport && refreshProxiedViewportFromModeCache(gl, state, observable)) return;
-    if (!isViewport && refreshProxiedScissorFromModeCache(gl, state, observable)) return;
-  }
-  const fresh = isViewport ? state.proxyViewportFresh : state.proxyScissorFresh;
-  if (fresh && (!observable || (isViewport ? sameProxyViewportSignature(state) : sameProxyScissorSignature(state)))) {
-    return;
+    if (isViewport && refreshProxiedViewportFromModeCache(gl, state, observable)) {
+      storeProxyViewportSignature(state);
+      return;
+    }
+    if (!isViewport && refreshProxiedScissorFromModeCache(gl, state, observable)) {
+      storeProxyScissorSignature(state);
+      return;
+    }
   }
   state[field.stateKey] = queryQuad(gl, field.pname);
 }
@@ -1128,15 +1087,10 @@ function markProxyScissorReadFresh(state) {
   state.proxyScissorFresh = true;
   if (state.proxyScissorTickScheduled) return;
   state.proxyScissorTickScheduled = true;
-  try {
-    Promise.resolve().then(() => {
-      state.proxyScissorTickScheduled = false;
-      state.proxyScissorFresh = false;
-    });
-  } catch {
+  Promise.resolve().then(() => {
     state.proxyScissorTickScheduled = false;
     state.proxyScissorFresh = false;
-  }
+  });
 }
 
 // Same-tick memo for proxied viewport reads. The memo is dropped
@@ -1149,15 +1103,10 @@ function markProxyViewportReadFresh(state) {
   state.proxyViewportFresh = true;
   if (state.proxyViewportTickScheduled) return;
   state.proxyViewportTickScheduled = true;
-  try {
-    Promise.resolve().then(() => {
-      state.proxyViewportTickScheduled = false;
-      state.proxyViewportFresh = false;
-    });
-  } catch {
+  Promise.resolve().then(() => {
     state.proxyViewportTickScheduled = false;
     state.proxyViewportFresh = false;
-  }
+  });
 }
 
 // Cheap (no getParameter) observable of the proxy's applied mapping: boot's
@@ -1176,15 +1125,10 @@ function readProxySignatureInto(gl, field, scratch) {
   scratch.bypass = undefined;
   scratch.hasBypassFlag = false;
   try {
-    let fn;
     try {
-      fn = gl[field.method];
-    } catch {
-      fn = null;
-    }
-    const marker = readProxyMarkerForField(gl, field, fn);
-    if (!marker) return false;
-    try {
+      const fn = gl[field.method];
+      const marker = readProxyMarkerForField(gl, field, fn);
+      if (!marker) return false;
       scratch.bypass = marker.bypass;
       scratch.hasBypassFlag = typeof marker.bypass === 'boolean';
       if (!('mapping' in marker)) return false;
@@ -1192,8 +1136,9 @@ function readProxySignatureInto(gl, field, scratch) {
       scratch.nativeW = marker.nativeW;
       scratch.nativeH = marker.nativeH;
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      if (err instanceof Error && typeof err.code === 'string' && err.code.startsWith('GLTRACKER_')) throw err;
+      throw trackerError('GLTRACKER_PROXY_READ_FAILED', `reading proxy signature for ${field.method} threw: ${err && err.message ? err.message : String(err)}`, err);
     }
   } finally {
     internalProxyReads -= 1;
@@ -1209,58 +1154,41 @@ function readProxyScissorSignature(gl) {
 }
 
 function storeProxyViewportSignature(state) {
-  state.proxyViewportSigValid = true;
   state.proxyViewportSigMapping = proxyViewportSigScratch.mapping;
   state.proxyViewportSigNativeW = proxyViewportSigScratch.nativeW;
   state.proxyViewportSigNativeH = proxyViewportSigScratch.nativeH;
 }
 
 function clearProxyViewportSignature(state) {
-  state.proxyViewportSigValid = false;
   state.proxyViewportSigMapping = null;
 }
 
 function storeProxyScissorSignature(state) {
-  state.proxyScissorSigValid = true;
   state.proxyScissorSigMapping = proxyScissorSigScratch.mapping;
   state.proxyScissorSigNativeW = proxyScissorSigScratch.nativeW;
   state.proxyScissorSigNativeH = proxyScissorSigScratch.nativeH;
 }
 
 function clearProxyScissorSignature(state) {
-  state.proxyScissorSigValid = false;
   state.proxyScissorSigMapping = null;
 }
 
 function dropProxyViewportMemo(state) {
   state.proxyViewportFresh = false;
-  state.proxyViewportSigValid = false;
   state.proxyViewportSigMapping = null;
   state.proxyViewportWriteSeq += 1;
 }
 
 function dropProxyScissorMemo(state) {
   state.proxyScissorFresh = false;
-  state.proxyScissorSigValid = false;
   state.proxyScissorSigMapping = null;
   state.proxyScissorWriteSeq += 1;
 }
 
 function readProxyMarkerForField(gl, field, fnHint) {
   if (!gl) return null;
-  let marker = null;
-  try {
-    if (typeof fnHint === 'function') marker = fnHint[field.marker];
-  } catch {
-    marker = null;
-  }
-  if (!marker || typeof marker !== 'object') {
-    try {
-      marker = gl[field.marker];
-    } catch {
-      marker = null;
-    }
-  }
+  let marker = typeof fnHint === 'function' ? fnHint[field.marker] : null;
+  if (!marker || typeof marker !== 'object') marker = gl[field.marker];
   return marker && typeof marker === 'object' ? marker : null;
 }
 
@@ -1284,13 +1212,16 @@ function noteProxyBypassObservation(state) {
 }
 
 function observeProxyBypassFlag(gl, state, field, fnHint) {
+  let marker;
+  let bypass;
   try {
-    const marker = readProxyMarkerForField(gl, field, fnHint);
+    marker = readProxyMarkerForField(gl, field, fnHint);
     if (!marker) return;
-    recordBypassFlag(state, marker.bypass);
-  } catch {
-    // Best-effort observation only.
+    bypass = marker.bypass;
+  } catch (err) {
+    throw trackerError('GLTRACKER_PROXY_READ_FAILED', `observing proxy bypass flag for ${field.method} threw: ${err && err.message ? err.message : String(err)}`, err);
   }
+  recordBypassFlag(state, bypass);
 }
 
 function noteProxyScissorBypassObservation(state) {
@@ -1298,25 +1229,9 @@ function noteProxyScissorBypassObservation(state) {
   recordBypassFlag(state, proxyScissorSigScratch.bypass);
 }
 
-function sameProxyViewportSignature(state) {
-  return state.proxyViewportSigValid
-    && state.proxyViewportSigMapping === proxyViewportSigScratch.mapping
-    && state.proxyViewportSigNativeW === proxyViewportSigScratch.nativeW
-    && state.proxyViewportSigNativeH === proxyViewportSigScratch.nativeH;
-}
-
-function sameProxyScissorSignature(state) {
-  return state.proxyScissorSigValid
-    && state.proxyScissorSigMapping === proxyScissorSigScratch.mapping
-    && state.proxyScissorSigNativeW === proxyScissorSigScratch.nativeW
-    && state.proxyScissorSigNativeH === proxyScissorSigScratch.nativeH;
-}
-
 function refreshProxiedViewportForRead(gl, state) {
   if (!transformProxyInstalled(gl, PROXY_VIEWPORT_FIELD)) {
-    if (tryAdoptTransform(gl, state, PROXY_VIEWPORT_FIELD)) return;
-    state.viewport = queryQuad(gl, PROXY_VIEWPORT_FIELD.pname);
-    clearProxyViewportSignature(state);
+    adoptTransform(gl, state, PROXY_VIEWPORT_FIELD);
     return;
   }
   const observable = readProxyViewportSignature(gl);
@@ -1327,8 +1242,10 @@ function refreshProxiedViewportForRead(gl, state) {
       return;
     }
   }
-  if (state.proxyViewportFresh) {
-    if (!observable || sameProxyViewportSignature(state)) return;
+  if (state.proxyViewportFresh && (!observable || (state.proxyViewportSigMapping === proxyViewportSigScratch.mapping
+    && state.proxyViewportSigNativeW === proxyViewportSigScratch.nativeW
+    && state.proxyViewportSigNativeH === proxyViewportSigScratch.nativeH))) {
+    return;
   }
   state.viewport = queryQuad(gl, PROXY_VIEWPORT_FIELD.pname);
   if (observable) {
@@ -1348,9 +1265,7 @@ function refreshProxiedViewportForRead(gl, state) {
 
 function refreshProxiedScissorForRead(gl, state) {
   if (!transformProxyInstalled(gl, PROXY_SCISSOR_FIELD)) {
-    if (tryAdoptTransform(gl, state, PROXY_SCISSOR_FIELD)) return;
-    state.scissorBox = queryQuad(gl, PROXY_SCISSOR_FIELD.pname);
-    clearProxyScissorSignature(state);
+    adoptTransform(gl, state, PROXY_SCISSOR_FIELD);
     return;
   }
   const observable = readProxyScissorSignature(gl);
@@ -1361,8 +1276,10 @@ function refreshProxiedScissorForRead(gl, state) {
       return;
     }
   }
-  if (state.proxyScissorFresh) {
-    if (!observable || sameProxyScissorSignature(state)) return;
+  if (state.proxyScissorFresh && (!observable || (state.proxyScissorSigMapping === proxyScissorSigScratch.mapping
+    && state.proxyScissorSigNativeW === proxyScissorSigScratch.nativeW
+    && state.proxyScissorSigNativeH === proxyScissorSigScratch.nativeH))) {
+    return;
   }
   state.scissorBox = queryQuad(gl, PROXY_SCISSOR_FIELD.pname);
   if (observable) {
@@ -1386,9 +1303,11 @@ const TRACKER_BRIDGE_SYMBOL = Symbol.for('air.gl-state-tracker.bridge');
 // Non-enumerable symbol bridge so modules whose import allowlist is frozen
 // (air-render/batch.mjs) can consult the tracker without importing this module.
 function installTrackerBridge(gl) {
-  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return;
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) {
+    throw trackerError('GLTRACKER_CONTEXT_INVALID', 'GL context must be an object or function', undefined);
+  }
+  if (gl[TRACKER_BRIDGE_SYMBOL]) return;
   try {
-    if (gl[TRACKER_BRIDGE_SYMBOL]) return;
     Object.defineProperty(gl, TRACKER_BRIDGE_SYMBOL, {
       value: Object.freeze({
         isFullyTracked: () => isFullyTrackedContext(gl),
@@ -1398,8 +1317,8 @@ function installTrackerBridge(gl) {
       configurable: true,
       writable: false,
     });
-  } catch {
-    // Non-extensible context: batch keeps the raw-query fallback.
+  } catch (err) {
+    throw trackerError('GLTRACKER_BRIDGE_INSTALL_FAILED', `failed to install tracker bridge: ${err && err.message ? err.message : String(err)}`, err);
   }
 }
 
@@ -1413,25 +1332,29 @@ function getTracker(gl) {
 }
 
 // Ensure the cache holds the live state for this snapshot. First call seeds and
-// installs the mutator wrappers; unwrappable contexts refresh via getParameter.
+// installs the mutator wrappers; contexts that cannot be tracked fail closed.
 function ensureState(gl) {
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) {
+    throw trackerError('GLTRACKER_CONTEXT_INVALID', 'GL context must be an object or function', undefined);
+  }
   const tracker = getTracker(gl);
   const state = tracker.state;
   if (!state.seeded) {
-    try {
-      state.originalGetParameter = gl && typeof gl.getParameter === 'function' ? gl.getParameter : undefined;
-    } catch {
-      state.originalGetParameter = undefined;
-    }
     readStateFromGL(state, gl);
-    state.seeded = true;
-    state.tracked = state.hasGetParameter ? installStateWrappers(gl, state) : false;
-    if (state.tracked && !state.extraSeeded && hasFullTrackCoverage(state)) {
+    try {
+      state.originalGetParameter = gl.getParameter;
+    } catch (err) {
+      throw stateError(err, 'getParameter');
+    }
+    state.tracked = installStateWrappers(gl, state);
+    if (!state.tracked) {
+      throw trackerError('GLTRACKER_TRACKING_UNAVAILABLE', 'GL state tracking wrappers could not be installed', undefined);
+    }
+    if (!state.extraSeeded && hasFullTrackCoverage(state)) {
       readExtraTrackedParamsFromGL(state, gl);
     }
     installTrackerBridge(gl);
-  } else if (!state.tracked) {
-    readStateFromGL(state, gl);
+    state.seeded = true;
   }
   return state;
 }
@@ -1443,15 +1366,14 @@ function bindingForUnit(gl, state, unit) {
   const known = state.textures.get(unit);
   if (known !== undefined) return known;
   if (state.textures.has(unit)) return known;
-  if (!state.hasGetParameter) return null;
   const texture0 = enumOf(gl, 'TEXTURE0');
   const restoreActive = state.activeTex === undefined ? texture0 : state.activeTex;
   let value = null;
   try {
-    callIf(gl, 'activeTexture', unit);
+    callRequired(gl, 'activeTexture', unit);
     value = normalizeBinding(safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D')));
   } finally {
-    callIf(gl, 'activeTexture', restoreActive);
+    callRequired(gl, 'activeTexture', restoreActive);
     state.activeTex = restoreActive;
   }
   state.textures.set(unit, value);
@@ -1472,21 +1394,19 @@ function baseSnapshotFields(gl, state) {
   if (state.proxyViewport || state.proxyScissor) {
     for (let i = 0; i < PROXY_FIELDS.length; i += 1) refreshProxiedTransform(gl, state, PROXY_FIELDS[i]);
   }
-  if (state.proxyViewport || state.proxyScissor) {
-    if (state.proxyViewport) {
-      const observable = readProxyViewportSignature(gl);
-      noteProxyBypassObservation(state);
-      if (observable) storeProxyViewportSignature(state);
-      else clearProxyViewportSignature(state);
-      markProxyViewportReadFresh(state);
-    }
-    if (state.proxyScissor) {
-      const observable = readProxyScissorSignature(gl);
-      noteProxyScissorBypassObservation(state);
-      if (observable) storeProxyScissorSignature(state);
-      else clearProxyScissorSignature(state);
-      markProxyScissorReadFresh(state);
-    }
+  if (state.proxyViewport) {
+    const observable = readProxyViewportSignature(gl);
+    noteProxyBypassObservation(state);
+    if (observable) storeProxyViewportSignature(state);
+    else clearProxyViewportSignature(state);
+    markProxyViewportReadFresh(state);
+  }
+  if (state.proxyScissor) {
+    const observable = readProxyScissorSignature(gl);
+    noteProxyScissorBypassObservation(state);
+    if (observable) storeProxyScissorSignature(state);
+    else clearProxyScissorSignature(state);
+    markProxyScissorReadFresh(state);
   }
   const texture0 = enumOf(gl, 'TEXTURE0');
   const activeTex = state.activeTex === undefined ? texture0 : state.activeTex;
@@ -1511,26 +1431,7 @@ function baseSnapshotFields(gl, state) {
 export function snapshotPipelineGLState(gl) {
   const state = ensureState(gl);
   const base = baseSnapshotFields(gl, state);
-  const hasStateQuery = Boolean(gl && typeof gl.getParameter === 'function');
-  if (!hasStateQuery) {
-    return {
-      hasStateQuery,
-      drawFb: null,
-      readFb: null,
-      viewport: null,
-      scissorBox: null,
-      activeTex: base.activeTex,
-      unit0Binding: null,
-      activeBinding: null,
-      prog: null,
-      vao: undefined,
-      clearColor: null,
-      caps: state.hasIsEnabled && typeof gl.isEnabled === 'function'
-        ? capsFor(state, gl, COMPOSITE_CAP_NAMES, true)
-        : {},
-      blend: [undefined, undefined, undefined, undefined, undefined, undefined],
-    };
-  }
+  const hasStateQuery = true;
   const drawFb = state.drawFb !== undefined ? state.drawFb : null;
   const readFb = state.readFb !== undefined ? state.readFb : drawFb;
   return {
@@ -1644,15 +1545,14 @@ export function readTrackedRenderbuffer(gl) {
 }
 
 function hasUnwrappedSetterSurface(gl) {
-  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return false;
   try {
     if (typeof gl.getParameter !== 'function') return false;
     for (const name of FULL_TRACK_SETTLERS) {
       if (typeof gl[name] !== 'function') return false;
     }
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    throw trackerError('GLTRACKER_METHOD_ACCESS_FAILED', `reading GL method surface threw: ${err && err.message ? err.message : String(err)}`, err);
   }
 }
 
@@ -1661,33 +1561,28 @@ function hasUnwrappedSetterSurface(gl) {
  * still the exact wrapper this tracker installed and getParameter was not
  * replaced after seeding. Prechecks the method surface before seeding so bare
  * or partial mock contexts never get seeded/wrapped just to answer false.
+ * Host getter failures propagate; unwrapped or replaced setters return false.
  */
 export function isFullyTrackedContext(gl) {
   if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return false;
   const existing = TRACKERS.get(gl);
-  if (existing && existing.state.seeded) {
-    if (!existing.state.tracked) return false;
-  } else if (!hasUnwrappedSetterSurface(gl)) {
-    return false;
+  if (!existing || !existing.state.seeded) {
+    if (!hasUnwrappedSetterSurface(gl)) return false;
   }
   const state = ensureState(gl);
   if (!state.tracked || !state.hasGetParameter || !state.extraSeeded) return false;
   if (!state.installedWrappers || !(state.installedWrappers instanceof Map)) return false;
-  try {
-    if (typeof state.originalGetParameter !== 'function' || gl.getParameter !== state.originalGetParameter) {
-      return false;
-    }
-    if (!state.pixelStoreiWrapped || gl.pixelStorei !== state.pixelStoreiWrapped) {
-      return false;
-    }
-    const wrappers = state.installedWrappers;
-    for (let i = 0; i < FULL_TRACK_SETTLERS.length; i += 1) {
-      const name = FULL_TRACK_SETTLERS[i];
-      const installed = wrappers.get(name);
-      if (typeof installed !== 'function' || gl[name] !== installed) return false;
-    }
-  } catch {
+  if (typeof state.originalGetParameter !== 'function' || gl.getParameter !== state.originalGetParameter) {
     return false;
+  }
+  if (!state.pixelStoreiWrapped || gl.pixelStorei !== state.pixelStoreiWrapped) {
+    return false;
+  }
+  const wrappers = state.installedWrappers;
+  for (let i = 0; i < FULL_TRACK_SETTLERS.length; i += 1) {
+    const name = FULL_TRACK_SETTLERS[i];
+    const installed = wrappers.get(name);
+    if (typeof installed !== 'function' || gl[name] !== installed) return false;
   }
   return true;
 }
@@ -1782,41 +1677,18 @@ export function readCachedTrackedParameter(gl, pname) {
 // The wrapped pixelStorei mutator is the only thing keeping the pixel-store
 // cache current, so a post-seed replacement of `gl.pixelStorei` (host-side
 // instrumentation, test doubles, another module's pin wrapper) silently
-// writes around the tracker. Detect that by identity — mirroring the
-// viewport-proxy handling — and re-establish tracking: reseed from GL, then
-// wrap the replacement so later writes stay tracked. When the replacement
-// cannot be wrapped (or there is no getParameter to read from), the cache is
-// refreshed from GL per read via the `false` sentinel; `undefined` means the
-// method was never wrapped and the untracked per-snapshot path owns the seed.
-function refreshPixelStoreTracking(gl, state) {
-  let current;
-  try {
-    current = gl ? gl.pixelStorei : undefined;
-  } catch {
-    current = undefined;
-  }
-  if (current === state.pixelStoreiWrapped) return;
-  state.pixelStore = readPixelStoreFromGL(state, gl);
-  state.pixelStoreiWrapped = false;
-  if (state.installedWrappers) state.installedWrappers.delete('pixelStorei');
-  if (typeof current !== 'function') return;
-  const update = STATE_MUTATOR_BY_NAME.get('pixelStorei');
-  if (!update) return;
-  const wrapped = makeTrackedMutator(gl, state, current, update);
-  try {
-    gl.pixelStorei = wrapped;
-    if (gl.pixelStorei === wrapped) {
-      state.pixelStoreiWrapped = wrapped;
-      if (state.installedWrappers) state.installedWrappers.set('pixelStorei', wrapped);
-    }
-  } catch {
-    // Unwrappable replacement: the `false` sentinel keeps later reads live.
+// writes around the tracker. Fail closed on identity mismatch instead of
+// reseeding or running against a stale/untracked cache.
+function assertPixelStoreTracking(gl, state) {
+  if (state.pixelStoreiWrapped === false && gl.pixelStorei === undefined) return;
+  if (gl.pixelStorei !== state.pixelStoreiWrapped) {
+    throw trackerError('GLTRACKER_PIXEL_STORE_UNTRACKED', 'gl.pixelStorei wrapper identity mismatch after seed', undefined);
   }
 }
 
 export function readTrackedPixelStorei(gl, pname) {
   const state = ensureState(gl);
-  if (state.pixelStoreiWrapped !== undefined) refreshPixelStoreTracking(gl, state);
+  assertPixelStoreTracking(gl, state);
   if (!(state.pixelStore instanceof Map) || !state.pixelStore.has(pname)) return undefined;
   return state.pixelStore.get(pname);
 }
@@ -1844,27 +1716,7 @@ export function readTrackedPixelStorei(gl, pname) {
 export function snapshotTrackedGLState(gl, options = {}) {
   const state = ensureState(gl);
   const base = baseSnapshotFields(gl, state);
-  const hasStateQuery = Boolean(gl && typeof gl.getParameter === 'function');
-  if (!hasStateQuery) {
-    return {
-      hasStateQuery,
-      drawFb: null,
-      readFb: null,
-      viewport: null,
-      scissorBox: null,
-      activeTex: base.activeTex,
-      unit0Binding: null,
-      activeBinding: null,
-      prog: null,
-      vao: undefined,
-      renderbuffer: null,
-      clearColor: null,
-      caps: state.hasIsEnabled && typeof gl.isEnabled === 'function'
-        ? capsFor(state, gl, options.capNames || COMPOSITE_CAP_NAMES, true)
-        : {},
-      blend: [undefined, undefined, undefined, undefined, undefined, undefined],
-    };
-  }
+  const hasStateQuery = true;
   const drawFb = state.drawFb !== undefined ? state.drawFb : null;
   const readFb = state.readFb !== undefined ? state.readFb : drawFb;
   let { viewport, scissorBox, clearColor } = base;
@@ -1877,8 +1729,8 @@ export function snapshotTrackedGLState(gl, options = {}) {
   }
   return {
     hasStateQuery,
-    drawFb: drawFb || null,
-    readFb: readFb === undefined ? (drawFb || null) : readFb,
+    drawFb: drawFb === undefined ? null : drawFb,
+    readFb: readFb === undefined ? drawFb : readFb,
     viewport,
     scissorBox,
     activeTex: base.activeTex,
