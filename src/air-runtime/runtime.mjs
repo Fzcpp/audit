@@ -5167,6 +5167,37 @@ export function createAirRuntime(deps) {
     return true;
   }
 
+  const TEXT_RUN_MEMO_DEEP_KEYS = new Set([
+    'rect', 'glyphs', 'lines', 'runs', 'color', 'uvs', 'rects',
+    'u0', 'v0', 'u1', 'v1', 'textStroke', 'clipRect',
+    'x', 'y', 'w', 'h', 'width', 'height', 'codePoint', 'advancePx',
+    'lineIndex', 'baselineY', 'text', 'char', 'key',
+    'page', 'pageIndex', 'textureRef', 'fontId',
+    'penOffsetX', 'originX', 'originY',
+  ]);
+
+  function cloneTextRunMemoGeneric(value, depth) {
+    const descriptors = Object.getOwnPropertyDescriptors(value);
+    const keys = Reflect.ownKeys(descriptors);
+    const proto = Object.getPrototypeOf(value);
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      const descriptor = descriptors[key];
+      if (!descriptor || !('value' in descriptor)) continue;
+      const val = descriptor.value;
+      if (val === null || typeof val !== 'object') continue;
+      if (typeof key === 'string' && TEXT_RUN_MEMO_DEEP_KEYS.has(key)) {
+        descriptor.value = cloneTextRunMemoValue(val, depth + 1);
+      } else if (Array.isArray(val)) {
+        descriptor.value = val.slice();
+      } else if (typeof key === 'symbol') {
+        const symProto = Object.getPrototypeOf(val);
+        if (symProto === Object.prototype || symProto === null) descriptor.value = { ...val };
+      }
+    }
+    return Object.create(proto, descriptors);
+  }
+
   function cloneTextRunMemoValue(value, depth = 0) {
     if (value === null || typeof value !== 'object') return value;
     if (depth > 8) return value;
@@ -5179,31 +5210,46 @@ export function createAirRuntime(deps) {
       if (value instanceof DataView) return new DataView(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
       return value.slice();
     }
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    const keys = Reflect.ownKeys(descriptors);
-    for (let i = 0; i < keys.length; i += 1) {
+    const keys = Reflect.ownKeys(value);
+    const n = keys.length;
+    if (n > 30) return cloneTextRunMemoGeneric(value, depth);
+    const vals = new Array(n);
+    let enumMask = 0;
+    for (let i = 0; i < n; i += 1) {
       const key = keys[i];
-      const descriptor = descriptors[key];
-      if (!descriptor || !('value' in descriptor)) continue;
-      if (key === 'rect' || key === 'glyphs' || key === 'lines' || key === 'runs'
-        || key === 'color' || key === 'uvs' || key === 'rects'
-        || key === 'u0' || key === 'v0' || key === 'u1' || key === 'v1'
-        || key === 'textStroke' || key === 'clipRect'
-        || key === 'x' || key === 'y' || key === 'w' || key === 'h'
-        || key === 'width' || key === 'height' || key === 'codePoint' || key === 'advancePx'
-        || key === 'lineIndex' || key === 'baselineY' || key === 'text' || key === 'char' || key === 'key'
-        || key === 'page' || key === 'pageIndex' || key === 'textureRef' || key === 'fontId'
-        || key === 'penOffsetX' || key === 'originX' || key === 'originY') {
-        descriptor.value = cloneTextRunMemoValue(descriptor.value, depth + 1);
-      } else if (Array.isArray(descriptor.value)) {
-        descriptor.value = descriptor.value.slice();
-      } else if (typeof key === 'symbol' && descriptor.value && typeof descriptor.value === 'object') {
-        const symVal = descriptor.value;
-        const proto = Object.getPrototypeOf(symVal);
-        if (proto === Object.prototype || proto === null) descriptor.value = { ...symVal };
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (!descriptor || descriptor.writable !== true || descriptor.configurable !== true || !('value' in descriptor)) {
+        return cloneTextRunMemoGeneric(value, depth);
+      }
+      if (descriptor.enumerable === true) enumMask |= (1 << i);
+      const val = descriptor.value;
+      if (val === null || typeof val !== 'object') {
+        vals[i] = val;
+      } else if (typeof key === 'string' && TEXT_RUN_MEMO_DEEP_KEYS.has(key)) {
+        vals[i] = cloneTextRunMemoValue(val, depth + 1);
+      } else if (Array.isArray(val)) {
+        vals[i] = val.slice();
+      } else if (typeof key === 'symbol') {
+        const symProto = Object.getPrototypeOf(val);
+        vals[i] = (symProto === Object.prototype || symProto === null) ? { ...val } : val;
+      } else {
+        vals[i] = val;
       }
     }
-    return Object.create(Object.getPrototypeOf(value), descriptors);
+    const proto = Object.getPrototypeOf(value);
+    const out = proto === Object.prototype ? {} : Object.create(proto);
+    const plainProto = proto === Object.prototype || proto === null;
+    for (let i = 0; i < n; i += 1) {
+      const key = keys[i];
+      if (plainProto && (enumMask & (1 << i)) !== 0 && key !== '__proto__') {
+        out[key] = vals[i];
+      } else {
+        Object.defineProperty(out, key, {
+          value: vals[i], writable: true, enumerable: (enumMask & (1 << i)) !== 0, configurable: true,
+        });
+      }
+    }
+    return out;
   }
 
   function cloneTextRunMemoResult(result) {
