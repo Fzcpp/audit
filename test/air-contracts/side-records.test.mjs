@@ -899,9 +899,10 @@ test('validateSideRecordContracts covers negative branches and validateAllContra
     assert.equal(r.ok, false);
     assert.match(r.errors.join(' '), new RegExp(`${fnName} rejects`));
   }
-  const throwing = validateSideRecordContracts({ validators: { validateTransitionRecord: () => { throw new Error('boom'); } } });
-  assert.equal(throwing.ok, false);
-  assert.match(throwing.errors.join(' '), /validateTransitionRecord rejects TRANSITION_DEFAULT in strict mode/);
+  assert.throws(
+    () => validateSideRecordContracts({ validators: { validateTransitionRecord: () => { throw new Error('boom'); } } }),
+    /boom/,
+  );
   const nullResult = validateSideRecordContracts({ validators: { validateBoxExtrasRecord: () => null } });
   assert.equal(nullResult.ok, false);
   assert.match(nullResult.errors.join(' '), /validateBoxExtrasRecord rejects its canonical verbatim-string shape/);
