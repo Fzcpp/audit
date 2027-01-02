@@ -140,16 +140,13 @@ const GLYPH_INFO_META = Symbol('airGlyphInfoMeta');
 const QUAD_META = Symbol('airQuadMeta');
 const PLACEMENT_META = Symbol('airPlacementMeta');
 
-const HIDDEN_SLOT_DESCRIPTOR = Object.freeze({
-  value: undefined,
-  writable: true,
-  enumerable: false,
-  configurable: true,
-});
-
 function hiddenSlot(target, key, value) {
-  Object.defineProperty(target, key, HIDDEN_SLOT_DESCRIPTOR);
-  target[key] = value;
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
 }
 
 // Public glyph info: the 9 enumerable location fields stay own data
@@ -1253,7 +1250,8 @@ export function createGlyphAtlas(options = {}) {
   let keyOrderSeq = 0;
   // M503 GLYPHLOOKUP: fallback lookup 入参 key → canonical key（或 LOOKUP_MEMO_MISS 负缓存哨兵）。
   // 只缓存 canonical key（绝不缓存 record 对象或 lastUsed），取用仍走 glyphs.get(canonicalKey)；
-  // 任何 glyphs/aliases/cpIndex/keyOrder 变更都经 invalidateLookupMemo() 清空，杜绝陈旧结果。
+  // 任何 glyphs/aliases/cpIndex/keyOrder 变更都经 invalidateLookupMemo() 清空，杜绝陈旧结果；
+  // 达到 FALLBACK_MEMO_LIMIT 时按 FIFO 逐出最老一项，避免全清驱逐悬崖导致热工作集命中率归零。
   const fallbackKeyMemo = new Map();
   const FALLBACK_MEMO_LIMIT = 4096;
   function invalidateLookupMemo() {
@@ -1757,15 +1755,19 @@ export function createGlyphAtlas(options = {}) {
       }
     }
     let canonicalKey = null;
-    if (keyType === 'string' && aliases.has(key)) {
+    let rec = null;
+    if (keyType === 'string') {
       const target = aliases.get(key);
-      if (target !== undefined && glyphs.has(target)) canonicalKey = target;
+      if (target !== undefined) {
+        rec = glyphs.get(target) || null;
+        if (rec !== null) canonicalKey = target;
+      }
     }
     if (canonicalKey === null && (keyType === 'number' || keyType === 'string')) {
       const cp = lookupCodePoint(key);
       if (cp !== null) {
         const indexedKeys = cpIndex.get(cp);
-        if (indexedKeys && indexedKeys.size > 0) {
+        if (indexedKeys !== undefined && indexedKeys.size > 0) {
           let firstKey = null;
           let firstOrder = Infinity;
           for (const candidateKey of indexedKeys) {
@@ -1775,13 +1777,17 @@ export function createGlyphAtlas(options = {}) {
               firstKey = candidateKey;
             }
           }
-          if (firstKey !== null && glyphs.has(firstKey)) canonicalKey = firstKey;
+          if (firstKey !== null) {
+            rec = glyphs.get(firstKey) || null;
+            if (rec !== null) canonicalKey = firstKey;
+          }
         }
       }
     }
-    const rec = canonicalKey === null ? null : (glyphs.get(canonicalKey) || null);
     if (memoizable) {
-      if (fallbackKeyMemo.size >= FALLBACK_MEMO_LIMIT) fallbackKeyMemo.clear();
+      if (fallbackKeyMemo.size >= FALLBACK_MEMO_LIMIT) {
+        fallbackKeyMemo.delete(fallbackKeyMemo.keys().next().value);
+      }
       fallbackKeyMemo.set(key, canonicalKey === null ? LOOKUP_MEMO_MISS : canonicalKey);
     }
     return rec;
