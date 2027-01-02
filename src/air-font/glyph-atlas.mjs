@@ -124,10 +124,6 @@ const PAGE_SURFACE = Symbol('airFontAtlasPageSurface');
 const ATLAS_FAST = Symbol('airFontAtlasFastLookup');
 // Internal record → placement link (recordGlyph / removePlacement only).
 const RECORD_PLACEMENT = Symbol('airFontAtlasRecordPlacement');
-// Negative-cache sentinel for the atlas fallback lookup memo: Map values are
-// the canonical key string or this sentinel, so a lookup never allocates a
-// wrapper object just to remember a miss.
-const LOOKUP_MEMO_MISS = Symbol('airFontAtlasLookupMiss');
 
 // Module-private Symbol keys for the hidden metadata record of each contract
 // object. Each instance carries one own non-enumerable symbol-keyed slot
@@ -1255,13 +1251,15 @@ export function createGlyphAtlas(options = {}) {
   const cpFirstOrder = new Map();
   const keyOrder = new Map();
   let keyOrderSeq = 0;
-  // M503 GLYPHLOOKUP: fallback lookup 入参 key → canonical key（或 LOOKUP_MEMO_MISS 负缓存哨兵）。
-  // 只缓存 canonical key（绝不缓存 record 对象或 lastUsed），取用仍走 glyphs.get(canonicalKey)；
-  // 任何 glyphs/aliases/cpIndex/keyOrder 变更都经 invalidateLookupMemo() 清空，杜绝陈旧结果；
-  // 达到 FALLBACK_MEMO_LIMIT 时按 FIFO 逐出最老一项，避免全清驱逐悬崖导致热工作集命中率归零。
+  // M503 GLYPHLOOKUP / M1007 ATLASLOOKUPEPOCH: fallback lookup 入参 key → { rec, epoch }。
+  // rec 为 glyphs 内部 record 引用（负缓存为 null），与基线 lookupRecord 返回引用身份一致；
+  // 任何 glyphs/aliases/cpIndex/keyOrder 变更都经 invalidateLookupMemo() bump lookupCacheEpoch
+  // 并清空 memo（只改 rec.lastUsed 不 bump），epoch 相等即保证映射未变，命中直返 entry.rec。
   const fallbackKeyMemo = new Map();
   const FALLBACK_MEMO_LIMIT = 4096;
+  let lookupCacheEpoch = 0;
   function invalidateLookupMemo() {
+    lookupCacheEpoch += 1;
     fallbackKeyMemo.clear();
     fontKeyRecordBuckets.clear();
     fontKeyBucketList.length = 0;
@@ -1785,11 +1783,8 @@ export function createGlyphAtlas(options = {}) {
     const direct = glyphs.get(key);
     if (direct !== undefined) return direct;
     const cached = fallbackKeyMemo.get(key);
-    if (cached !== undefined) {
-      if (cached === LOOKUP_MEMO_MISS) return null;
-      const live = glyphs.get(cached);
-      if (live !== undefined) return live;
-      fallbackKeyMemo.delete(key);
+    if (cached !== undefined && cached.epoch === lookupCacheEpoch) {
+      return cached.rec;
     }
     let canonicalKey = null;
     let rec = null;
@@ -1813,7 +1808,7 @@ export function createGlyphAtlas(options = {}) {
     if (fallbackKeyMemo.size >= FALLBACK_MEMO_LIMIT) {
       fallbackKeyMemo.delete(fallbackKeyMemo.keys().next().value);
     }
-    fallbackKeyMemo.set(key, canonicalKey === null ? LOOKUP_MEMO_MISS : canonicalKey);
+    fallbackKeyMemo.set(key, { rec, epoch: lookupCacheEpoch });
     return rec;
   }
 
