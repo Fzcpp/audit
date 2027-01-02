@@ -1215,7 +1215,7 @@ export function createCompositePipeline(options = {}) {
     return blurs.map((item) => ({ itemIndex: item && Number.isInteger(item.itemIndex) ? item.itemIndex : undefined, item }));
   }
 
-  function runBackdrop(exec, rawCtx, planLike, packed, callOpts, precomputedSeg = undefined) {
+  function runBackdrop(exec, rawCtx, planLike, packed, callOpts, precomputedSeg = undefined, outerSavedState = null) {
     exec.stage = 'backdrop-blur';
     exec.phase = 'backdrop-blur';
     const backdropCtx = { plan: planLike, packed, timestamp: exec.timestamp };
@@ -1272,6 +1272,11 @@ export function createCompositePipeline(options = {}) {
       && (options.fboPool === undefined || options.fboPool === null)
       && (callOpts.fboPool === undefined || callOpts.fboPool === null)) {
       forward.__airSkipOuterSavedRestore = true;
+      if (outerSavedState
+        && (options.blur === undefined || options.blur === null)
+        && (callOpts.blur === undefined || callOpts.blur === null)) {
+        forward.__airOuterRestoresState = true;
+      }
     }
     if (!(rawCtx && rawCtx.__m765SegmentObserve === true)) stats.backdropRuns += 1;
     const backdropResult = backdropPass.composite(backdropCtx, forward);
@@ -1459,7 +1464,10 @@ export function createCompositePipeline(options = {}) {
       try {
         runPhase('before-blur', exec, rawCtx, planLike, packed);
         if (matchedCount > 0 && !observeOnly) {
-          const backdropResult = runBackdrop(exec, rawCtx, planLike, packed, callOpts, segEntriesPre);
+          const backdropResult = runBackdrop(
+            exec, rawCtx, planLike, packed, callOpts, segEntriesPre,
+            layers.length === 0 && filterMatchedCount === 0 ? saved : null,
+          );
           if (!backdropResult || !backdropResult.ok) throw wrapBackdropFailure(backdropResult);
         } else if (matchedCount > 0 && observeOnly) {
           exec.backdropResult = { ok: true, appliedCount: 1, itemCount: matchedCount, skippedCount: 0, liveCanvas: true, liveCanvasItems: 1, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
@@ -1722,7 +1730,10 @@ export function createCompositePipeline(options = {}) {
                 && mergedCallOpts.sourceTexture === undefined) mergedCallOpts.sourceTexture = passSnap.sourceTexture;
               if (passSnap && passSnap.sourceWidth !== undefined && mergedCallOpts.sourceWidth === undefined) mergedCallOpts.sourceWidth = passSnap.sourceWidth;
               if (passSnap && passSnap.sourceHeight !== undefined && mergedCallOpts.sourceHeight === undefined) mergedCallOpts.sourceHeight = passSnap.sourceHeight;
-              const backdropResult = runBackdrop(pExec, pRaw, pPlan, pPacked, mergedCallOpts);
+              const backdropResult = runBackdrop(
+                pExec, pRaw, pPlan, pPacked, mergedCallOpts, undefined,
+                layers.length === 0 && pFilterMatched.length === 0 ? saved : null,
+              );
               if (!backdropResult || !backdropResult.ok) throw wrapBackdropFailure(backdropResult);
             }
             if (pRaw && pRaw.__m765ObserveOnly === true) {

@@ -125,6 +125,7 @@ import {
   readTrackedCapEnabled,
   readTrackedTextureBinding,
   readTrackedViewport,
+  readTrackedDrawFramebuffer,
   snapshotTrackedGLState,
 } from './gl-state-tracker.mjs';
 
@@ -2557,6 +2558,7 @@ export function createBackdropBlurPass(options = {}) {
     }
     const callOpts = callOptions && typeof callOptions === 'object' ? callOptions : {};
     const skipOuterSavedRestore = callOpts.__airSkipOuterSavedRestore === true;
+    const outerRestoresState = callOpts.__airOuterRestoresState === true;
     const throwOnError = callOpts.throwOnError !== undefined
       ? Boolean(callOpts.throwOnError)
       : (callOpts.errorMode === 'return' ? false : options.throwOnError !== false && options.errorMode !== 'return');
@@ -3168,7 +3170,9 @@ export function createBackdropBlurPass(options = {}) {
           try { releaseRetainedShared(entry.handle); } catch { /* best-effort shared-chain release */ }
         }
       }
-      if (skipOuterSavedRestore && outerSaved && outerSaved.hasStateQuery && isFullyTrackedContext(gl)) {
+      if (outerRestoresState) {
+        // Outer scope restores the identical entry state in its immediately following finally.
+      } else if (skipOuterSavedRestore && outerSaved && outerSaved.hasStateQuery && isFullyTrackedContext(gl)) {
         applyGLStateTransition(gl, snapshotGLState(gl), outerSaved);
       } else {
         restoreGLState(gl, outerSaved);
@@ -3249,7 +3253,8 @@ export function createBackdropBlurPass(options = {}) {
         RangeError,
       );
     }
-    const saved = snapshotGLState(gl);
+    const outerRestoresState = callOpts.__airOuterRestoresState === true && !hasExplicitPool;
+    const saved = outerRestoresState ? null : snapshotGLState(gl);
     try {
       callIf(gl, 'flush');
       const contentWidth = Math.ceil(vpInfo.width);
@@ -3285,7 +3290,8 @@ export function createBackdropBlurPass(options = {}) {
         callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
         if (typeof gl.clearColor === 'function') gl.clearColor(0, 0, 0, 0);
         callIf(gl, 'clear', enumOf(gl, 'COLOR_BUFFER_BIT'));
-        callIf(gl, 'bindFramebuffer', enumOf(gl, 'READ_FRAMEBUFFER'), saved.drawFb || null);
+        const sourceDrawFb = saved ? saved.drawFb : (readTrackedDrawFramebuffer(gl) || null);
+        callIf(gl, 'bindFramebuffer', enumOf(gl, 'READ_FRAMEBUFFER'), sourceDrawFb);
         // M1434: the blit fallback copies the capture 1:1 into the bottom-left
         // content rect (same placement as copyTexSubImage2D at (0, 0)) instead
         // of stretching it over the pooled bucket (1000x900 -> 1024x928), and
@@ -3347,7 +3353,9 @@ export function createBackdropBlurPass(options = {}) {
         // framebuffer binding / disabled scissor / clear color never leaks
         // into the host hook (the outer finally restores again idempotently).
         let cleanupErr = null;
-        try { restoreGLState(gl, saved); } catch (e) { cleanupErr = e; }
+        if (saved) {
+          try { restoreGLState(gl, saved); } catch (e) { cleanupErr = e; }
+        }
         try { pool.release(handle); } catch (e) { if (!cleanupErr) cleanupErr = e; }
         if (cleanupErr) {
           const error = new RenderContractError([{ index: null, nodeId: null, field: 'fbo-release', reason: `snapshot failure cleanup threw: ${cleanupErr && cleanupErr.message ? cleanupErr.message : String(cleanupErr)}`, valueSummary: null }], 1);
@@ -3443,7 +3451,7 @@ export function createBackdropBlurPass(options = {}) {
         release: releaseSnapshot,
       };
     } finally {
-      restoreGLState(gl, saved);
+      if (saved) restoreGLState(gl, saved);
     }
   }
 
