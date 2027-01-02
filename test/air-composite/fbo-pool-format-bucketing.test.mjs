@@ -326,7 +326,10 @@ test('m1031 fbo clear: a throwing gl.clear rolls the slot back to idle (no stran
       throw boom;
     }
   };
-  assert.throws(() => pool.acquire({ width: 64, height: 64 }), (err) => err === boom);
+  assert.throws(
+    () => pool.acquire({ width: 64, height: 64 }),
+    (err) => err.name === 'RenderContractError' && err.code === 'FBO_POOL_CLEAR_FAILED' && err.cause === boom,
+  );
   const afterFail = pool.getStats();
   assert.equal(afterFail.inUse, 0, 'failed clear-on-acquire must not strand the slot in-use');
   assert.equal(afterFail.allocated, 1, 'the slot itself is retained for reuse');

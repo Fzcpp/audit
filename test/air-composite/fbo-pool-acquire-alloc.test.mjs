@@ -4,8 +4,8 @@ import { createMockGL, GL_CONSTANTS as GL, srcModuleUrl } from './helpers.mjs';
 
 const { createFboPool } = await import(srcModuleUrl('fbo-pool.mjs'));
 
-// M789 regression: the hot-path fast paths (memoized bucket keys, fixed-arity
-// call dispatch, numeric/standard format short-circuits and 4-component viewport
+// M789 regression: the hot-path fast paths (memoized bucket keys, direct GL
+// method dispatch, numeric/standard format short-circuits and 4-component viewport
 // tracking) must be behaviorally identical to the reference semantics.
 
 function referenceBucketPool(options) {
@@ -92,7 +92,7 @@ test('m789: bucket cache keeps format-key separation (rgba8/rgba16f/rgba32f, dep
   assert.deepEqual(env.errors, []);
 });
 
-test('m789: callIf fast paths preserve exact GL call sequences/args for viewport, bindFramebuffer, clear, drawBuffers', () => {
+test('m789: GL call dispatch preserves exact GL call sequences/args for viewport, bindFramebuffer, clear, drawBuffers', () => {
   const env = createMockGL();
   const pool = createFboPool({ gl: env.gl, maxWidth: 256, maxHeight: 256, bucketSize: 1, clearOnAcquire: true });
   const sentinelDraw = env.createFramebuffer();
