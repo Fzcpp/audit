@@ -450,11 +450,15 @@ test('M922/M947 {matrix, pctW, pctH} records and descriptors keep percent coeffi
   );
   resolver.dispose();
 
-  // Hostile getters on matrix/pct fields never throw out of the mapping helpers.
+  // ADR-037 fail-closed: throwing matrix getters propagate instead of degrading to null.
+  const matrixCause = new Error('boom');
   const hostile = {};
-  Object.defineProperty(hostile, 'matrix', { get() { throw new Error('boom'); } });
-  assert.doesNotThrow(() => localToDocumentPoint(BOX, hostile, 1, 2));
-  assert.equal(localToDocumentPoint(BOX, hostile, 1, 2), null);
+  Object.defineProperty(hostile, 'matrix', { get() { throw matrixCause; } });
+  assert.throws(() => localToDocumentPoint(BOX, hostile, 1, 2), (err) => err === matrixCause);
+  assert.throws(() => documentToLocalPoint(BOX, hostile, 1, 2), (err) => err === matrixCause);
+  const pctHostile = { matrix: [1, 0, 0, 1, 0, 0] };
+  Object.defineProperty(pctHostile, 'pctW', { get() { throw matrixCause; } });
+  assert.throws(() => localToDocumentPoint(BOX, pctHostile, 1, 2), (err) => err === matrixCause);
 });
 
 test('percentage-translated boxes agree with hitTestDocument across a point grid (P1-1)', () => {
