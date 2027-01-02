@@ -2435,8 +2435,8 @@ export function createAirRuntime(deps) {
     }
     if (typeof raw !== 'object') return;
     let isDescriptor = false;
-    for (const key of HOST_PSEUDO_DESCRIPTOR_KEYS) {
-      if (Object.prototype.hasOwnProperty.call(raw, key)) {
+    for (let keyIndex = 0; keyIndex < HOST_PSEUDO_DESCRIPTOR_KEYS.length; keyIndex += 1) {
+      if (Object.prototype.hasOwnProperty.call(raw, HOST_PSEUDO_DESCRIPTOR_KEYS[keyIndex])) {
         isDescriptor = true;
         break;
       }
@@ -2538,39 +2538,6 @@ export function createAirRuntime(deps) {
     return byOrigin;
   }
 
-  function hostSampledPseudoEntriesFor(node, pseudoResolver, pseudoByOrigin) {
-    if (pseudoResolver !== null) {
-      let produced = null;
-      try {
-        produced = pseudoResolver(node);
-      } catch (_hostPseudoResolveError) {
-        produced = null;
-      }
-      if (produced === null || produced === undefined) return null;
-      const collected = [];
-      normalizeHostPseudoDescriptors(produced, node, null, collected);
-      // M926: normalizeHostPseudoDescriptors always appends into the freshly
-      // allocated `collected` array, so compact matching entries in place
-      // instead of allocating a second `own` array per node.
-      let write = 0;
-      for (let i = 0; i < collected.length; i += 1) {
-        const entry = collected[i];
-        if (entry.originNode === node) {
-          collected[write] = entry;
-          write += 1;
-        }
-      }
-      if (write === 0) return null;
-      collected.length = write;
-      return collected;
-    }
-    if (pseudoByOrigin !== null) {
-      const list = pseudoByOrigin.get(node);
-      return list && list.length > 0 ? list : null;
-    }
-    return null;
-  }
-
   function hostSampledPseudoRowFor(node, entry) {
     // Mirror render-plan-core readPseudoRow precedence so layout and paint
     // agree: the caller descriptor hook row (getPseudoStyle/getPseudoBox
@@ -2582,6 +2549,17 @@ export function createAirRuntime(deps) {
     return null;
   }
 
+  function pushHostSampledPseudoVisits(node, entries, start, end, pseudo, tablesV2, visits) {
+    for (let i = start; i < end; i += 1) {
+      const entry = entries[i];
+      if (entry.originNode !== node || entry.pseudo !== pseudo) continue;
+      const pseudoRow = hostSampledPseudoRowFor(node, entry);
+      if (pseudoRow !== null) {
+        visits.push({ node, pseudo: entry.pseudo, styleRecordV2: pseudoRow, tables: tablesV2, style: entry.style });
+      }
+    }
+  }
+
   function collectHostSampledVisits(tablesV2, sideTables) {
     const visits = [];
     if (!root || typeof root !== 'object') return visits;
@@ -2590,41 +2568,53 @@ export function createAirRuntime(deps) {
     const pseudoByOrigin = pseudoResolver === null && pseudoInput !== undefined && pseudoInput !== null
       ? pseudoByOriginOf(pseudoInput)
       : null;
+    // Stack arena for resolver descriptors: child nodes append above their
+    // parent's [entriesStart, entriesEnd) slice and restore length on exit, so
+    // one array per frame replaces a fresh `collected` array per pseudo node.
+    const resolverEntries = pseudoResolver === null ? null : [];
     const visitNode = (node) => {
       if (!node || typeof node !== 'object') return;
       if (looksLikeTextNode(node)) return;
       const row = styleRecordV2Of(node, null);
-      const hasRow = isHostSampledRowLike(row);
-      if (hasRow) {
+      if (isHostSampledRowLike(row)) {
         const style = styleOf(node);
         visits.push({ node, pseudo: null, styleRecordV2: row, tables: tablesV2, style });
         if (hostSampledStyleIsDisplayNone(style, row, tablesV2, sideTables)) return;
       }
-      const entries = hostSampledPseudoEntriesFor(node, pseudoResolver, pseudoByOrigin);
-      if (entries !== null) {
-        for (let i = 0; i < entries.length; i += 1) {
-          const entry = entries[i];
-          if (entry.pseudo !== '::before') continue;
-          const pseudoRow = hostSampledPseudoRowFor(node, entry);
-          if (pseudoRow !== null) {
-            visits.push({ node, pseudo: entry.pseudo, styleRecordV2: pseudoRow, tables: tablesV2, style: entry.style });
-          }
+      let entries = null;
+      let entriesStart = resolverEntries !== null ? resolverEntries.length : 0;
+      let entriesEnd = 0;
+      if (pseudoResolver !== null) {
+        let produced = null;
+        try {
+          produced = pseudoResolver(node);
+        } catch (_hostPseudoResolveError) {
+          produced = null;
         }
+        if (produced !== null && produced !== undefined) {
+          entriesStart = resolverEntries.length;
+          normalizeHostPseudoDescriptors(produced, node, null, resolverEntries);
+          entriesEnd = resolverEntries.length;
+          entries = resolverEntries;
+        }
+      } else if (pseudoByOrigin !== null) {
+        const list = pseudoByOrigin.get(node);
+        if (list && list.length > 0) {
+          entries = list;
+          entriesEnd = list.length;
+        }
+      }
+      if (entries !== null) {
+        pushHostSampledPseudoVisits(node, entries, entriesStart, entriesEnd, '::before', tablesV2, visits);
       }
       const children = childNodesOf(node);
       if (children) {
         for (let i = 0; i < children.length; i += 1) visitNode(children[i]);
       }
       if (entries !== null) {
-        for (let i = 0; i < entries.length; i += 1) {
-          const entry = entries[i];
-          if (entry.pseudo !== '::after') continue;
-          const pseudoRow = hostSampledPseudoRowFor(node, entry);
-          if (pseudoRow !== null) {
-            visits.push({ node, pseudo: entry.pseudo, styleRecordV2: pseudoRow, tables: tablesV2, style: entry.style });
-          }
-        }
+        pushHostSampledPseudoVisits(node, entries, entriesStart, entriesEnd, '::after', tablesV2, visits);
       }
+      if (resolverEntries !== null) resolverEntries.length = entriesStart;
     };
     visitNode(root);
     return visits;
