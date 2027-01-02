@@ -984,23 +984,30 @@ function packClipTreeShape(nodeId, ancestry) {
 }
 
 
+function readPackClipRectValue(value) {
+  if (!value || typeof value !== 'object') return null;
+  if (typeof value.length === 'number' && value.length >= 4) {
+    const x0 = Number(value[0]);
+    const y0 = Number(value[1]);
+    const w0 = Number(value[2]);
+    const h0 = Number(value[3]);
+    return Number.isFinite(x0) && Number.isFinite(y0) && Number.isFinite(w0) && Number.isFinite(h0)
+      ? [x0, y0, w0, h0]
+      : null;
+  }
+  const x = Number(value.x !== undefined ? value.x : value.left);
+  const y = Number(value.y !== undefined ? value.y : value.top);
+  const w = Number(value.w !== undefined ? value.w : (value.width !== undefined ? value.width : 0));
+  const h = Number(value.h !== undefined ? value.h : (value.height !== undefined ? value.height : 0));
+  return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w) && Number.isFinite(h)
+    ? [x, y, w, h]
+    : null;
+}
+
 function packClipItemRect(item) {
-  const readRect = (value) => {
-    if (!value || typeof value !== 'object') return null;
-    if (typeof value.length === 'number' && value.length >= 4) {
-      const r = [Number(value[0]), Number(value[1]), Number(value[2]), Number(value[3])];
-      return r.every(Number.isFinite) ? r : null;
-    }
-    const r = [
-      Number(value.x !== undefined ? value.x : value.left),
-      Number(value.y !== undefined ? value.y : value.top),
-      Number(value.w !== undefined ? value.w : (value.width !== undefined ? value.width : 0)),
-      Number(value.h !== undefined ? value.h : (value.height !== undefined ? value.height : 0)),
-    ];
-    return r.every(Number.isFinite) ? r : null;
-  };
   try {
-    return readRect(packClipItemPick(item, 'clipBox')) || readRect(packClipItemPick(item, 'rect'));
+    return readPackClipRectValue(packClipItemPick(item, 'clipBox'))
+      || readPackClipRectValue(packClipItemPick(item, 'rect'));
   } catch (_packClipRectError) {
     return null;
   }
@@ -1015,20 +1022,24 @@ function packClipRectsOverlap(a, b) {
 
 function packClipLegacyInherited(items) {
   const inherited = new Map();
-  const stack = [];
+  const stackShapes = [];
+  const stackRects = [];
+  let stackLen = 0;
   const info = { shape: null, hasSignal: false, hasSlot: false, slot: null };
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
     packClipItemInfo(item, info);
     const rect = packClipItemRect(item);
     if (!info.hasSignal && !info.hasSlot) {
-      while (stack.length > 0 && rect && !packClipRectsOverlap(rect, stack[stack.length - 1].rect)) stack.pop();
-      if (rect && stack.length > 0) inherited.set(i, stack[stack.length - 1].shape);
+      while (stackLen > 0 && rect && !packClipRectsOverlap(rect, stackRects[stackLen - 1])) stackLen -= 1;
+      if (rect && stackLen > 0) inherited.set(i, stackShapes[stackLen - 1]);
     }
     if (info.shape !== null) {
-      stack.push({ shape: info.shape, rect: rect || [0, 0, 0, 0] });
+      stackShapes[stackLen] = info.shape;
+      stackRects[stackLen] = rect || FROZEN_ZERO4;
+      stackLen += 1;
     } else if (info.hasSignal || info.hasSlot) {
-      stack.length = 0;
+      stackLen = 0;
     }
   }
   return inherited;
@@ -1051,10 +1062,6 @@ function resolvePackClipInputs(items, ancestry) {
   if (!anyShapeOrSlot && !ancestryShapes) return null;
   const hasAncestry = ancestry !== null;
   let legacy = null;
-  const legacyShapes = () => {
-    if (legacy === null) legacy = packClipLegacyInherited(items);
-    return legacy;
-  };
   const shapes = new Array(items.length);
   const slots = new Array(items.length);
   for (let i = 0; i < items.length; i += 1) {
@@ -1064,7 +1071,10 @@ function resolvePackClipInputs(items, ancestry) {
     if (shape === null && !info.hasSignal && !info.hasSlot) {
       const nodeId = packClipItemNodeId(item);
       if (hasAncestry && nodeId >= 0) shape = packClipTreeShape(nodeId, ancestry);
-      else shape = legacyShapes().get(i) || null;
+      else {
+        if (legacy === null) legacy = packClipLegacyInherited(items);
+        shape = legacy.get(i) || null;
+      }
     }
     shapes[i] = shape;
     slots[i] = info.slot;
@@ -1161,43 +1171,47 @@ export function packRenderPlan(plan, options = {}) {
   const clipSlots = clipInputs !== null ? clipInputs.slots : null;
   const directWrite = customWriter === null;
   const hasClipInputs = clipInputs !== null;
-  for (let i = 0; i < count; i++) {
-    if (directWrite) {
+  if (directWrite) {
+    for (let i = 0, base = 0; i < count; i++, base += stride) {
       writeRenderPlanItemInstance(
         buffer,
-        i * stride,
+        base,
         items[i],
         hasClipInputs,
         clipShapes !== null ? clipShapes[i] : null,
         clipSlots !== null ? clipSlots[i] : null,
         ensureClipBuilder,
       );
-      continue;
     }
-    const fields = renderPlanItemToInstanceFields(items[i]);
-    if (hasClipInputs) {
-      const shape = clipShapes[i];
-      const slot = clipSlots[i];
-      const params = Array.isArray(fields.aParams) ? fields.aParams : null;
-      if (params) {
-        if (shape !== null && shape !== undefined) {
-          const shapeSlot = ensureClipBuilder().addShape(shape);
-          if (shapeSlot >= 0) {
-            params[2] = shapeSlot;
-            params[3] = Math.round(finiteOr(params[3], 0)) | INSTANCE_FLAGS.CLIP_PATH;
-          } else {
-            // Present-but-invalid shape: fail closed to rect-only (mirrors
-            // batch.mjs applyClipSlotToInstance).
-            params[3] = Math.round(finiteOr(params[3], 0)) & ~INSTANCE_FLAGS.CLIP_PATH;
-            params[2] = -1;
+  } else {
+    const clipPathFlag = FLAG_CLIP_PATH;
+    const noClipPathFlag = ~clipPathFlag;
+    for (let i = 0; i < count; i++) {
+      const fields = renderPlanItemToInstanceFields(items[i]);
+      if (hasClipInputs) {
+        const shape = clipShapes[i];
+        const slot = clipSlots[i];
+        const params = Array.isArray(fields.aParams) ? fields.aParams : null;
+        if (params) {
+          if (shape !== null && shape !== undefined) {
+            const shapeSlot = ensureClipBuilder().addShape(shape);
+            if (shapeSlot >= 0) {
+              params[2] = shapeSlot;
+              params[3] = Math.round(finiteOr(params[3], 0)) | clipPathFlag;
+            } else {
+              // Present-but-invalid shape: fail closed to rect-only (mirrors
+              // batch.mjs applyClipSlotToInstance).
+              params[3] = Math.round(finiteOr(params[3], 0)) & noClipPathFlag;
+              params[2] = -1;
+            }
+          } else if (slot !== null) {
+            params[2] = slot;
+            params[3] = Math.round(finiteOr(params[3], 0)) | clipPathFlag;
           }
-        } else if (slot !== null) {
-          params[2] = slot;
-          params[3] = Math.round(finiteOr(params[3], 0)) | INSTANCE_FLAGS.CLIP_PATH;
         }
       }
+      writer(buffer, i, fields);
     }
-    writer(buffer, i, fields);
   }
   const result = {
     buffer,
