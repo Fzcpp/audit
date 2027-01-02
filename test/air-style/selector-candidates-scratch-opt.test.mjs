@@ -394,7 +394,7 @@ function buildCollisionTree() {
   const caseTags = ['div', 'DIV', 'DiV', 'dIv', 'span', 'SPAN', 'sPaN', 'svg', 'SVG', 'sVg', 'section', 'SECTION', 'SecTion'];
   const branches = caseTags.map((tag, i) => el(tag, {
     id: i % 3 === 0 ? 'main' : (i % 3 === 1 ? '' : `row-${i % 5}`),
-    className: `${CLASS_POOL[i % CLASS_POOL.length]} ${CLASS_POOL[(i * 3) % CLASS_POOL.length]} card`,
+    className: `branch ${CLASS_POOL[i % CLASS_POOL.length]} ${CLASS_POOL[(i * 3) % CLASS_POOL.length]} card`,
     attributes: {
       ...(i % 2 === 0 ? {} : { id: `attr-id-${i}` }),
       'data-kind': i % 2 === 0 ? 'row' : 'col',
@@ -409,6 +409,12 @@ function buildCollisionTree() {
         pseudoElements: ['::before'],
         children: [],
       }),
+      el(i % 2 === 0 ? 'span' : 'SPAN', {
+        className: 'peer',
+        attributes: { 'data-kind': i % 2 === 0 ? 'row' : 'col' },
+        pseudoElements: ['::after'],
+        children: [],
+      }),
     ],
   }));
   return linkParents({
@@ -417,6 +423,12 @@ function buildCollisionTree() {
     childNodes: [el('HTML', { className: 'wrap', children: [el('body', { className: 'wrap', children: branches })] })],
   });
 }
+
+const COMBINATOR_RULES = [
+  { selector: '.a + .b', declarations: { color: '#123123', 'margin-top': '17px' } },
+  { selector: '.card ~ div', declarations: { 'background-color': '#321321', 'padding-top': '19px' } },
+  { selector: '.wrap > .branch .item + span', declarations: { 'border-left-width': '23px', color: '#fedcba' } },
+];
 
 const COLLISION_RULES = [
   { selector: 'div', declarations: { color: '#110000', 'border-top-width': '2px' } },
@@ -432,6 +444,7 @@ const COLLISION_RULES = [
   { selector: '.a.card', declarations: { 'margin-right': '9px' } },
   { selector: '*', declarations: { 'border-bottom-style': 'solid' } },
   { selector: '.wrap > SECTION', declarations: { color: '#660000' } },
+  ...COMBINATOR_RULES,
 ];
 
 function runPairedStep(baseSession, currSession, root, dirtyHint, label) {
@@ -540,6 +553,36 @@ test('M1057 candidate scratch Vec + zero-alloc id/tag lookup match baseline wasm
 
     {
       const root = buildCollisionTree();
+      {
+        const elements = collectTreeEntries(root).entries.filter((e) => e.isElement);
+        const nullRule = [{ selector: '.m1057-no-such-class-xyz', declarations: { color: '#000000' } }];
+        for (const combinatorRule of COMBINATOR_RULES) {
+          const refSession = makeSession(baselineCore);
+          const ruleSession = makeSession(baselineCore);
+          try {
+            refSession.registerRules(encodeKernelRules(nullRule));
+            ruleSession.registerRules(encodeKernelRules([combinatorRule]));
+            const treeBytes = encodeTreeV2(root, treeOptions());
+            assert.equal(refSession.setTree(treeBytes), 0);
+            assert.equal(ruleSession.setTree(treeBytes), 0);
+            const refSnap = refSession.resolve();
+            const ruleSnap = ruleSession.resolve();
+            assert.equal(ruleSnap.status, 0);
+            assert.equal(ruleSnap.nodeCount, refSnap.nodeCount);
+            const hitCount = elements.filter((e) => {
+              const start = e.index * 128;
+              for (let w = 0; w < 128; w += 1) {
+                if (ruleSnap.styles[start + w] !== refSnap.styles[start + w]) return true;
+              }
+              return false;
+            }).length;
+            assert.ok(hitCount > 0, `combinator selector ${combinatorRule.selector} must match real nodes (got ${hitCount})`);
+          } finally {
+            refSession.dispose();
+            ruleSession.dispose();
+          }
+        }
+      }
       const apr1 = encodeKernelRules(COLLISION_RULES);
       const b = makeSession(baselineCore);
       const c = makeSession(currentCore);
