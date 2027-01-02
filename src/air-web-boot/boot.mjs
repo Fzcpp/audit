@@ -5392,7 +5392,11 @@ export function createAirGameBoot(input = {}) {
     }
 
     const wrappedDrawPlan = function drawPlanWithBootScene(planArg, packedArg, ctxArg) {
-      return withViewportProxyBypassedApply(drawPlanWithBootSceneInner, this, arguments);
+      const out = withViewportProxyBypassedApply(drawPlanWithBootSceneInner, this, arguments);
+      if (out && out.deferredProgramPending === true && activeSceneFrame) {
+        activeSceneFrame.overlayLinkSkipped = true;
+      }
+      return out;
     };
     const drawPlanWithBootSceneInner = function drawPlanWithBootSceneInner(planArg, packedArg, ctxArg) {
       if (ctxArg && typeof ctxArg === 'object' && ctxArg.target && typeof ctxArg.target === 'object') {
@@ -6536,6 +6540,25 @@ export function createAirGameBoot(input = {}) {
         const err = presentError;
         presentError = null;
         throw err;
+      }
+      if (activeSceneFrame && activeSceneFrame.overlayLinkSkipped === true) {
+        // Main builtin program is still linking on the GPU (KHR_parallel_shader_compile).
+        // runGamePass / game rAF drain already ran this tick; defer the AIR overlay draw
+        // and report rendered:false so adapter readiness waits for a real overlay frame.
+        markOverlayDirty('program-link-pending');
+        const pendingOverlayFrame = {
+          rendered: false,
+          pending: true,
+          reason: 'program-link-pending',
+          frameIndex,
+          timestamp: ts,
+          mode: PIPELINE_MODE,
+          drainedCallbacks: drain.invoked,
+          uploaded: !!(uploadResult && uploadResult.uploaded === true),
+          upload: summarizeUpload(uploadResult),
+          assembly: assemblyResult,
+        };
+        return publishLastFrame(pendingOverlayFrame, assemblyResult, tickStartMs);
       }
       if (activeSceneFrame && activeSceneFrame.uploadResult) {
         uploadResult = activeSceneFrame.uploadResult;

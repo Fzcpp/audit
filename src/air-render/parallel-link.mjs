@@ -58,6 +58,7 @@ function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opti
   const nowFn = typeof opts.now === 'function' ? opts.now : () => Date.now();
 
   let settled = false;
+  let settledOk = false;
   let resolveDone = null;
   const done = new Promise((resolve) => { resolveDone = resolve; });
 
@@ -84,6 +85,7 @@ function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opti
   function finish(value) {
     if (settled) return;
     settled = true;
+    settledOk = Boolean(value);
     if (timerId !== null) {
       const id = timerId;
       timerId = null;
@@ -131,11 +133,17 @@ function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opti
     if (programTransferred) return null;
     const p = retainedProgram;
     retainedProgram = null;
+    if (p) programTransferred = true;
     return p;
   }
 
   function isDoneSettled() {
     return settled;
+  }
+
+  function linkState() {
+    if (!settled) return 'pending';
+    return settledOk ? 'ready' : 'failed';
   }
 
   function isProgramTransferred() {
@@ -209,7 +217,7 @@ function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opti
     : { done, cancel };
   if (typeof Symbol === 'function' && typeof Symbol.for === 'function') {
     Object.defineProperty(handle, Symbol.for('air.parallelLink.internal'), {
-      value: Object.freeze({ isDoneSettled, takePendingProgram, isProgramTransferred }),
+      value: Object.freeze({ isDoneSettled, linkState, takePendingProgram, isProgramTransferred }),
       enumerable: false,
       configurable: false,
       writable: false,

@@ -105,8 +105,25 @@ function instrumentSlowGateGl({ completionDefault = false, failFirstLink = false
   };
   const origGetUniformLocation = gl.getUniformLocation.bind(gl);
   gl.getUniformLocation = (p, name) => {
+    if (completionGate === false && p === programs[0]) {
+      throw new Error('SYNC_BLOCK_ON_LINKING_PROGRAM');
+    }
     uniformQueries.push({ program: p, name });
     return origGetUniformLocation(p, name);
+  };
+  const origUseProgram = gl.useProgram.bind(gl);
+  gl.useProgram = (p) => {
+    if (completionGate === false && p && p === programs[0]) {
+      throw new Error('SYNC_BLOCK_ON_LINKING_PROGRAM');
+    }
+    return origUseProgram(p);
+  };
+  const origDrawArraysInstanced = gl.drawArraysInstanced.bind(gl);
+  gl.drawArraysInstanced = (mode, first, count, instanceCount) => {
+    if (completionGate === false && gl.state.currentProgram && gl.state.currentProgram === programs[0]) {
+      throw new Error('SYNC_BLOCK_ON_LINKING_PROGRAM');
+    }
+    return origDrawArraysInstanced(mode, first, count, instanceCount);
   };
 
   return {
@@ -118,6 +135,9 @@ function instrumentSlowGateGl({ completionDefault = false, failFirstLink = false
     get linkStatusQueries() { return linkStatusQueries; },
     get linkSettled() { return linkSettled; },
     openCompletion() { completionGate = true; },
+    programsUsedBeforeReady() {
+      return gl.state.programsUsed.find((p) => p === programs[0]);
+    },
   };
 }
 
@@ -168,7 +188,7 @@ async function waitUntil(predicate, maxMs = 3000) {
   }
 }
 
-test('(a) slow GPU link: runInit, boot.start, and game frame drain complete before link done; single link and deferred materialization reuse exact program', async () => {
+test('(a) slow GPU link (strict non-blocking mock): overlay skips draw while pending with zero program touches, game rAF drains run, then materializes same program once ready', async () => {
   const rec = instrumentSlowGateGl({ completionDefault: false });
   const { boot } = bootReal(createAirGameBoot, rec.gl);
   const order = [];
@@ -199,37 +219,62 @@ test('(a) slow GPU link: runInit, boot.start, and game frame drain complete befo
     assert.equal(rec.uniformQueries.length, 0, 'zero getUniformLocation calls during non-blocking init');
     assert.equal(renderer._builtinShaderClipActive, true, 'deferred builtin program keeps builtin shader clip active');
     assert.equal(renderer._ownsProgram, true);
-    assert.equal(rec.uniformQueries.length, 0);
+    assert.equal(rec.linkStatusQueries, 0, 'zero LINK_STATUS queries while pending');
 
     await boot.start();
     order.push('start-done');
     assert.equal(rec.linkSettled, false, 'boot.start() resolved while link still pending');
     assert.equal(boot.started, true, 'boot.start() started frame loop before link finished');
 
+    // Pending phase: real-GPU-strict mock throws on ANY getUniformLocation/useProgram/draw
+    // touching the linking program. Multiple renders must neither throw nor touch it.
     let gameCbCount = 0;
-    boot.frameQueue.add(() => {
-      gameCbCount += 1;
-      order.push('game-cb');
-    });
-    boot.render(16);
-    order.push('after-first-render');
-    assert.equal(gameCbCount, 1, 'queued game rAF callback drained by render while link still pending');
-    assert.equal(rec.linkSettled, false, 'first render + game drain still ahead of simulated slow link completion');
+    for (let f = 1; f <= 4; f += 1) {
+      boot.frameQueue.add(() => {
+        gameCbCount += 1;
+        order.push(`game-cb-${f}`);
+      });
+      const res = boot.render(f * 16);
+      order.push(`after-render-${f}`);
+      assert.equal(res.rendered, false, `pending render #${f} reports rendered:false (overlay not drawn yet)`);
+      assert.equal(boot.lastFrame.rendered, false, `boot.lastFrame.rendered stays false during pending render #${f}`);
+      assert.equal(boot.lastFrame.reason, 'program-link-pending');
+      assert.ok(!boot.lastFrame.error, 'pending overlay skip is not an error frame');
+      assert.equal(renderer.program, null, 'renderer.program remains null while link pending');
+      assert.equal(rec.uniformQueries.length, 0, `zero getUniformLocation on linking program during pending render #${f}`);
+    }
+
+    assert.ok(gameCbCount >= 1, `game rAF callbacks drained >=1 times before link done (got ${gameCbCount})`);
+    assert.equal(gameCbCount, 4, 'game rAF queue drained every pending tick');
+    assert.equal(rec.linkSettled, false, 'all pending renders + game drains completed before link done');
     assert.equal(rec.programs.length, 1, 'exactly one WebGLProgram created; renderer never compiled a second program');
-    assert.equal(rec.linkCount, 1, 'linkProgram called exactly once across init/start/render');
-    assert.equal(renderer.program, rec.programs[0], 'materialized renderer.program is the exact early-linked WebGLProgram');
-    assert.deepEqual(Object.keys(renderer._uniforms).sort(), EXPECTED_UNIFORM_KEYS, 'materialized _uniforms keys match prelinked path');
-    assert.ok(rec.uniformQueries.length >= EXPECTED_UNIFORM_KEYS.length, 'uniform locations queried once at materialization');
-    assert.ok(rec.uniformQueries.every((q) => q.program === rec.programs[0]), 'uniform queries all target the early program');
+    assert.equal(rec.linkCount, 1, 'linkProgram called exactly once across init/start/pending renders');
+    assert.equal(rec.linkStatusQueries, 0, 'still zero LINK_STATUS queries during pending');
+    assert.equal(rec.programsUsedBeforeReady(), undefined, 'never used the pending early program before completion');
 
     rec.openCompletion();
     await waitUntil(() => order.includes('link-done'));
     await sleep(10);
+    assert.equal(rec.linkStatusQueries, 1, 'LINK_STATUS queried once by handle tick after COMPLETION_STATUS_KHR true');
 
-    assert.deepEqual(order, ['link-posted', 'init-done', 'start-done', 'game-cb', 'after-first-render', 'link-done']);
-    assert.equal(renderer.program, rec.programs[0], 'renderer.program stays same object after background finish settles');
-    assert.equal(rec.linkCount, 1, 'still exactly one link after background finish');
-    assert.equal(rec.programs[0].__deleteCalls, 0, 'late finish() never deletes a program already transferred via takePendingProgram');
+    const drawsBeforeReadyRender = rec.gl.state.draws.length;
+    const readyRes = boot.render(100);
+    order.push('after-ready-render');
+    assert.equal(readyRes.rendered, true, 'render after link ready reports rendered:true');
+    assert.equal(boot.lastFrame.rendered, true, 'boot.lastFrame.rendered true once overlay really rendered');
+    assert.equal(renderer.program, rec.programs[0], 'materialized renderer.program is the exact early-linked WebGLProgram');
+    assert.deepEqual(Object.keys(renderer._uniforms).sort(), EXPECTED_UNIFORM_KEYS, 'materialized _uniforms keys match prelinked path');
+    assert.ok(rec.uniformQueries.length >= EXPECTED_UNIFORM_KEYS.length, 'uniform locations queried once at materialization');
+    assert.ok(rec.uniformQueries.every((q) => q.program === rec.programs[0]), 'uniform queries all target the early program');
+    assert.ok(rec.gl.state.draws.length > drawsBeforeReadyRender, 'overlay really issued draw calls once program ready');
+    assert.equal(rec.linkCount, 1, 'still exactly one linkProgram for the whole boot');
+    assert.equal(rec.programs.length, 1, 'still only one WebGLProgram created');
+    assert.equal(rec.programs[0].__deleteCalls, 0, 'transferred program never deleted before dispose');
+
+    assert.deepEqual(order.slice(0, 3), ['link-posted', 'init-done', 'start-done']);
+    const linkDoneIdx = order.indexOf('link-done');
+    assert.ok(linkDoneIdx > order.indexOf('after-render-4'), 'all 4 pending renders happened strictly before link-done');
+    assert.ok(linkDoneIdx < order.indexOf('after-ready-render'), 'materialization render happened after link-done');
   } finally {
     rec.openCompletion();
     boot.dispose();
@@ -330,26 +375,52 @@ test('(d) ownership & teardown: dispose before materialization cancels pending h
     assert.equal(gl.callsOf('deleteProgram').length, 1, 'subsequent handle.cancel after dispose never double-deletes');
   }
 
-  // d3: direct renderer materialized while link still pending -> later finish + cancel never delete transferred program.
+  // d3: direct renderer skips while pending, then materializes once ready -> later cancel never deletes transferred program.
   {
     const gl = createMockGL2({});
     gl.getExtension = (name) => (name === 'KHR_parallel_shader_compile' ? { COMPLETION_STATUS_KHR } : null);
     let completion = false;
     gl.getProgramParameter = (p, pname) => (pname === gl.LINK_STATUS ? true : (pname === COMPLETION_STATUS_KHR ? completion : true));
     const handle = startParallelProgramCompileLink(gl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER, { pollIntervalMs: 5 });
+    const internal = handle[PARALLEL_LINK_INTERNAL];
     const renderer = createWebGL2Renderer({ gl, width: 64, height: 64, [DEFERRED_HANDLE_KEY]: handle });
     renderer.beginFrame();
     renderer.endFrame();
-    assert.ok(renderer.program, 'renderer materialized pending program handle');
+    assert.equal(renderer.program, null, 'renderer skips materialization while link pending');
+    assert.equal(internal.linkState(), 'pending');
+
     completion = true;
-    assert.equal(await handle.done, true, 'background link completes after materialization');
+    assert.equal(await handle.done, true, 'background link completes before materialization');
+    assert.equal(internal.linkState(), 'ready');
+    renderer.beginFrame();
+    renderer.endFrame();
+    assert.ok(renderer.program, 'renderer materialized program once link state is ready');
+    assert.equal(internal.isProgramTransferred(), true);
+
     handle.cancel();
     handle.cancel();
-    assert.equal(gl.callsOf('deleteProgram').length, 0, 'handle.finish and handle.cancel never delete program transferred to renderer');
+    assert.equal(gl.callsOf('deleteProgram').length, 0, 'handle.cancel never deletes program transferred to renderer');
     renderer.dispose();
     assert.equal(gl.callsOf('deleteProgram').length, 1, 'renderer.dispose deletes transferred program exactly once');
     handle.cancel();
     assert.equal(gl.callsOf('deleteProgram').length, 1, 'post-dispose cancel still never deletes transferred program');
+  }
+
+  // d4: extreme stuck-driver guard: pending longer than 5000ms wall budget falls back fail-open.
+  {
+    const gl = createMockGL2({});
+    gl.getExtension = (name) => (name === 'KHR_parallel_shader_compile' ? { COMPLETION_STATUS_KHR } : null);
+    gl.getProgramParameter = (p, pname) => (pname === COMPLETION_STATUS_KHR ? false : true);
+    const handle = startParallelProgramCompileLink(gl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER, { pollIntervalMs: 5 });
+    const renderer = createWebGL2Renderer({ gl, width: 64, height: 64, [DEFERRED_HANDLE_KEY]: handle });
+    assert.equal(renderer._deferredProgramStartedAtMs !== null, true);
+    renderer._deferredProgramStartedAtMs = Date.now() - 6000;
+    renderer.beginFrame();
+    renderer.endFrame();
+    assert.ok(renderer.program, 'timeout guard materializes a fallback program instead of skipping forever');
+    assert.equal(renderer._deferredProgramHandle, null);
+    renderer.dispose();
+    handle.cancel();
   }
 });
 
@@ -541,4 +612,62 @@ test('(f) BASE_SHA oracle contrast + negative source mutations: blocking baselin
   }, assert.AssertionError);
 
   void t;
+});
+
+test('(g) scene-pass wrapper: runGamePass and gameDone still run inside drawPlanWithBootSceneInner while AIR pre/post drawPlan calls skip', async () => {
+  const rec = instrumentSlowGateGl({ completionDefault: false });
+  const envBundle = createFakeEnv({ gl: rec.gl });
+  const canvas = envBundle.screenCanvas;
+  const mainContext = rec.gl;
+  canvas.getContext = (kind) => (kind === 'webgl2' ? mainContext : null);
+  const fetchTable = createFetchTable({ [BASE]: '<html><body><canvas id="screen"></canvas><div style="width:40px;height:20px;background:#112233">overlay</div></body></html>' });
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: BASE,
+    fetchText: fetchTable.fetchText,
+    fetchBytes: fetchTable.fetchBytes,
+    options: {
+      precompiledRules: BAKED.bytes,
+      keyframes: BAKED.keyframes,
+      coreWasm: TEST_CORE_WASM,
+      fontAsset: TEST_FONT_ASSET,
+      deps: { getSharedWebGL2: () => rec.gl },
+    },
+  });
+
+  try {
+    await boot.init();
+    const renderer = boot.runtimeHandle.renderer;
+    assert.equal(renderer.program, null, 'renderer deferred while link pending');
+
+    let gameTicks = 0;
+    for (let i = 0; i < 3; i += 1) {
+      boot.frameQueue.add(() => {
+        gameTicks += 1;
+        if (mainContext.clearColor) mainContext.clearColor(0.1, 0.2, 0.3, 1);
+      });
+      const res = boot.render(20 * (i + 1));
+      assert.equal(res.rendered, false, `scene-pass pending render #${i} reports rendered:false`);
+      assert.equal(boot.lastFrame.rendered, false);
+      assert.equal(renderer.program, null, `scene-pass render #${i} did not materialize pending program`);
+    }
+    assert.equal(gameTicks, 3, 'runGamePass drained game callbacks on every pending scene-pass tick');
+    assert.equal(rec.uniformQueries.length, 0, 'zero getUniformLocation on pending program across scene-pass renders');
+    assert.equal(rec.linkCount, 1, 'still single linkProgram');
+
+    rec.openCompletion();
+    await waitUntil(() => rec.linkSettled);
+    await sleep(10);
+    const drawsBefore = rec.gl.state.draws.length;
+    boot.frameQueue.add(() => { gameTicks += 1; });
+    const ready = boot.render(100);
+    assert.equal(ready.rendered, true, 'scene-pass render after link completion reports rendered:true');
+    assert.equal(gameTicks, 4, 'game pass continues after overlay resumes');
+    assert.equal(renderer.program, rec.programs[0], 'materialized exact prelinked program');
+    assert.ok(rec.gl.state.draws.length > drawsBefore, 'AIR overlay draws issued after link ready');
+    assert.equal(rec.linkCount, 1);
+  } finally {
+    rec.openCompletion();
+    boot.dispose();
+  }
 });
