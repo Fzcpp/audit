@@ -1888,7 +1888,9 @@ function v2SideValueSnapshot(value, depth, stack) {
   return { kind: 2, tag: 'object', keys, values };
 }
 
-function v2SideValueSnapshotEqual(value, snapshot, depth) {
+const V2_SIDE_HAS_OWN = Object.prototype.hasOwnProperty;
+
+function v2SideValueSnapshotEqual(value, snapshot) {
   if (snapshot === V2_SIDE_SNAPSHOT_UNSUPPORTED) return false;
   if (snapshot === null || snapshot === undefined || typeof snapshot !== 'object') {
     return Object.is(value, snapshot);
@@ -1897,17 +1899,18 @@ function v2SideValueSnapshotEqual(value, snapshot, depth) {
   if (kind === 0) {
     if (!Array.isArray(value)) return false;
     const items = snapshot.items;
-    if (value.length !== items.length) return false;
-    for (let i = 0; i < items.length; i += 1) {
+    const length = items.length;
+    if (value.length !== length) return false;
+    for (let i = 0; i < length; i += 1) {
       const item = items[i];
       const current = value[i];
       if (item === null || typeof item !== 'object') {
-        if (current === item) {
-          if (current === 0 && 1 / current !== 1 / item) return false;
-        } else if (!(current !== current && item !== item)) {
+        if (current !== item) {
+          if (current === current || item === item) return false;
+        } else if (current === 0 && 1 / current !== 1 / item) {
           return false;
         }
-      } else if (!v2SideValueSnapshotEqual(current, item, depth + 1)) {
+      } else if (!v2SideValueSnapshotEqual(current, item)) {
         return false;
       }
     }
@@ -1922,18 +1925,18 @@ function v2SideValueSnapshotEqual(value, snapshot, depth) {
     const length = keys.length;
     let i = 0;
     for (const key in value) {
-      if (i >= length || key !== keys[i] || !Object.prototype.hasOwnProperty.call(value, key)) {
-        return v2SideValueSnapshotObjectEqualSlow(value, snapshot, depth);
+      if (i >= length || key !== keys[i] || !V2_SIDE_HAS_OWN.call(value, key)) {
+        return v2SideValueSnapshotObjectEqualSlow(value, snapshot);
       }
       const item = values[i];
       const current = value[key];
       if (item === null || typeof item !== 'object') {
-        if (current === item) {
-          if (current === 0 && 1 / current !== 1 / item) return false;
-        } else if (!(current !== current && item !== item)) {
+        if (current !== item) {
+          if (current === current || item === item) return false;
+        } else if (current === 0 && 1 / current !== 1 / item) {
           return false;
         }
-      } else if (!v2SideValueSnapshotEqual(current, item, depth + 1)) {
+      } else if (!v2SideValueSnapshotEqual(current, item)) {
         return false;
       }
       i += 1;
@@ -1944,13 +1947,14 @@ function v2SideValueSnapshotEqual(value, snapshot, depth) {
     if (!ArrayBuffer.isView(value) || typeof value.length !== 'number') return false;
     const ctor = value.constructor && typeof value.constructor.name === 'string' ? value.constructor.name : '';
     const items = snapshot.items;
-    if (ctor !== snapshot.ctor || value.length !== items.length) return false;
-    for (let i = 0; i < items.length; i += 1) {
+    const length = items.length;
+    if (ctor !== snapshot.ctor || value.length !== length) return false;
+    for (let i = 0; i < length; i += 1) {
       const current = value[i];
       const item = items[i];
-      if (current === item) {
-        if (current === 0 && 1 / current !== 1 / item) return false;
-      } else if (!(current !== current && item !== item)) {
+      if (current !== item) {
+        if (current === current || item === item) return false;
+      } else if (current === 0 && 1 / current !== 1 / item) {
         return false;
       }
     }
@@ -1959,18 +1963,19 @@ function v2SideValueSnapshotEqual(value, snapshot, depth) {
   return false;
 }
 
-function v2SideValueSnapshotObjectEqualSlow(value, snapshot, depth) {
+function v2SideValueSnapshotObjectEqualSlow(value, snapshot) {
   const keys = snapshot.keys;
   const values = snapshot.values;
+  const length = keys.length;
   let count = 0;
   for (const key in value) {
-    if (Object.prototype.hasOwnProperty.call(value, key)) count += 1;
+    if (V2_SIDE_HAS_OWN.call(value, key)) count += 1;
   }
-  if (count !== keys.length) return false;
-  for (let i = 0; i < keys.length; i += 1) {
+  if (count !== length) return false;
+  for (let i = 0; i < length; i += 1) {
     const key = keys[i];
-    if (!Object.prototype.hasOwnProperty.call(value, key)) return false;
-    if (!v2SideValueSnapshotEqual(value[key], values[i], depth + 1)) return false;
+    if (!V2_SIDE_HAS_OWN.call(value, key)) return false;
+    if (!v2SideValueSnapshotEqual(value[key], values[i])) return false;
   }
   return true;
 }
@@ -2009,30 +2014,34 @@ function v2SideFormCacheLookup(key, words, tables, refBox, gradLen) {
   if (!v2WordsSnapshotEqual(words, entry.words)) return undefined;
   if (entry.gradLen !== gradLen) return undefined;
   if (entry.refBox !== refBox) return undefined;
-  for (let i = 0; i < SIDE_TABLE_KIND.length; i += 1) {
-    const kind = SIDE_TABLE_KIND[i];
-    const id = words[SIDE_TABLE_REF_WORD[kind]] >>> 0;
-    if (entry.ids[i] !== id) return undefined;
-    const snapshot = entry.rowSnapshots[i];
-    if (id === 0) {
-      if (snapshot !== null) return undefined;
-      continue;
-    }
+  const ids = entry.ids;
+  const rowSnapshots = entry.rowSnapshots;
+  const rowRefs = entry.rowRefs;
+  const sideTableCount = ids.length;
+  for (let i = 0; i < sideTableCount; i += 1) {
+    const id = words[V2_SIDE_TABLE_REF_WORDS[i]] >>> 0;
+    if (ids[i] !== id) return undefined;
+    if (id === 0) continue;
+    const snapshot = rowSnapshots[i];
     if (snapshot === null) return undefined;
-    const currentRow = tables[kind][id - 1];
-    const rowRef = entry.rowRefs[i];
-    if (!(rowRef !== null && rowRef === currentRow && DEEP_FROZEN_DATA_GRAPH.has(currentRow))
-      && !v2SideValueSnapshotEqual(currentRow, snapshot, 0)) return undefined;
+    const currentRow = tables[SIDE_TABLE_KIND[i]][id - 1];
+    const rowRef = rowRefs[i];
+    // rowRefs[i] is non-null only when state.row passed isDeeplyFrozenDataGraph
+    // at store time, and DEEP_FROZEN_DATA_GRAPH is positive-only (never
+    // deletes), so reference identity alone proves immutable content.
+    if (!(rowRef !== null && rowRef === currentRow)
+      && !v2SideValueSnapshotEqual(currentRow, snapshot)) return undefined;
   }
-  for (let i = 0; i < entry.deps.length; i += 1) {
-    const dep = entry.deps[i];
+  const deps = entry.deps;
+  for (let i = 0, count = deps.length; i < count; i += 1) {
+    const dep = deps[i];
     if (dep.type === 'interner') {
       if (v2InternerValue(tables, dep.bucket, dep.id) !== dep.value) return undefined;
-    } else if (dep.type === 'tableRow') {
+    } else {
       const table = tables ? tables[dep.bucket] : null;
       const current = Array.isArray(table) ? table[dep.index] : undefined;
-      if (!(dep.ref !== undefined && dep.ref === current && DEEP_FROZEN_DATA_GRAPH.has(current))
-        && !v2SideValueSnapshotEqual(current, dep.snapshot, 0)) return undefined;
+      if (!(dep.ref !== undefined && dep.ref === current)
+        && !v2SideValueSnapshotEqual(current, dep.snapshot)) return undefined;
     }
   }
   return entry;
