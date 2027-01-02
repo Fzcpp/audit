@@ -2288,6 +2288,7 @@ pub(crate) fn resolve_all_full_with_index(
         (0..table.rules.len()).map(|_| None).collect();
     let mut decls_scratch: Vec<Decl> = Vec::new();
     let mut cand_scratch: Vec<u32> = Vec::with_capacity(64);
+    let mut complex_memo: HashMap<(u32, i32, u32), bool> = HashMap::new();
     for node_index in 0..node_count {
         let node = &tree.nodes[node_index as usize];
         let source = if node.is_pseudo() {
@@ -2306,12 +2307,23 @@ pub(crate) fn resolve_all_full_with_index(
             .parent
             .and_then(|p| entries[p as usize].as_ref());
         let matched = match source {
-            PseudoSource::Element => {
-                index.matching_rules_with_scratch(table, tree, node_index as u32, &env, &mut cand_scratch)
-            }
-            PseudoSource::Pseudo { origin, name } => {
-                index.matching_pseudo_rules_with_scratch(table, tree, origin, name, &env, &mut cand_scratch)
-            }
+            PseudoSource::Element => index.matching_rules_with_memo(
+                table,
+                tree,
+                node_index as u32,
+                &env,
+                &mut cand_scratch,
+                &mut complex_memo,
+            ),
+            PseudoSource::Pseudo { origin, name } => index.matching_pseudo_rules_with_memo(
+                table,
+                tree,
+                origin,
+                name,
+                &env,
+                &mut cand_scratch,
+                &mut complex_memo,
+            ),
         };
         let resolved = resolve_node(ResolveNodeInput {
             table,
@@ -2510,6 +2522,7 @@ pub(crate) fn resolve_dirty_with_cache_with_index(
         (0..table.rules.len()).map(|_| None).collect();
         let mut decls_scratch: Vec<Decl> = Vec::new();
         let mut cand_scratch: Vec<u32> = Vec::with_capacity(64);
+        let mut complex_memo: HashMap<(u32, i32, u32), bool> = HashMap::new();
         for node_index in 0..node_count {
             if !invalid[node_index] {
                 continue;
@@ -2532,12 +2545,23 @@ pub(crate) fn resolve_dirty_with_cache_with_index(
                 continue;
             };
             let matched_now = match source {
-                PseudoSource::Element => {
-                    index.matching_rules_with_scratch(table, tree, node_index as u32, &env, &mut cand_scratch)
-                }
-                PseudoSource::Pseudo { origin, name } => {
-                    index.matching_pseudo_rules_with_scratch(table, tree, origin, name, &env, &mut cand_scratch)
-                }
+                PseudoSource::Element => index.matching_rules_with_memo(
+                    table,
+                    tree,
+                    node_index as u32,
+                    &env,
+                    &mut cand_scratch,
+                    &mut complex_memo,
+                ),
+                PseudoSource::Pseudo { origin, name } => index.matching_pseudo_rules_with_memo(
+                    table,
+                    tree,
+                    origin,
+                    name,
+                    &env,
+                    &mut cand_scratch,
+                    &mut complex_memo,
+                ),
             };
             let parent_idx = node.parent.map(|p| p as usize);
             let resolved = {

@@ -16,24 +16,24 @@
     "mode": 0
   },
   "totals": {
-    "originalBytes": 3090565,
-    "compressedBytes": 759086,
-    "savedBytes": 2331479,
-    "ratio": 0.2456,
-    "savedPercent": 75.44
+    "originalBytes": 3094487,
+    "compressedBytes": 759784,
+    "savedBytes": 2334703,
+    "ratio": 0.2455,
+    "savedPercent": 75.45
   },
   "fileCount": 1,
   "files": [
     {
       "input": "audit_core.wasm",
       "output": "audit_core.wasm.br",
-      "originalBytes": 3090565,
-      "compressedBytes": 759086,
-      "savedBytes": 2331479,
-      "ratio": 0.2456,
-      "savedPercent": 75.44,
-      "sha256": "e61a92d4406c327e0c4da13c0ff0065b6bbe292f10b683305a43c1c704d3ff18",
-      "compressedSha256": "697a3edf27eeb09a1b08cb6ba5a552c6020076450e3d8fb86690c1e0a11534fd",
+      "originalBytes": 3094487,
+      "compressedBytes": 759784,
+      "savedBytes": 2334703,
+      "ratio": 0.2455,
+      "savedPercent": 75.45,
+      "sha256": "2980f5297ac0e84fee1acbff3bf5a54d0bb376c2bba9f5a6e8024334aa76dae1",
+      "compressedSha256": "07e3524241f9f2eb91384f8d5a400970d64276f409f900c979e80d66d1c551d2",
       "brotli": {
         "quality": 11,
         "lgwin": 22,
