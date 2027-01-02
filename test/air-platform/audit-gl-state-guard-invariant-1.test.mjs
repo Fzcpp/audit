@@ -153,7 +153,7 @@ test('symbol snapshot entries are skipped without coercion', () => {
   guard.afterUiPass();
 });
 
-test('throwing gl constant getter falls back to the built-in table for UI state', () => {
+test('throwing gl constant getter propagates fail-closed instead of built-in table fallback', () => {
   const gl = createMockGl();
   Object.defineProperty(gl, 'DEPTH_TEST', {
     configurable: true,
@@ -162,13 +162,13 @@ test('throwing gl constant getter falls back to the built-in table for UI state'
     },
   });
   const guard = createGlStateGuard({ gl, snapshotKeys: [] });
-  assert.doesNotThrow(() => guard.beforeUiPass());
-  assert.ok(gl.calls.some((c) => c[0] === 'disable' && c[1] === C.DEPTH_TEST));
-  guard.afterUiPass();
+  assert.throws(() => guard.beforeUiPass(), /DEPTH_TEST getter boom/);
+  assert.equal(guard.isActive(), false);
 });
 
-test('throwing canvas getter falls back to drawingBuffer dimensions', () => {
+test('throwing canvas getter propagates fail-closed when drawingBuffer dimension is unavailable', () => {
   const gl = createMockGl({ drawingBufferWidth: 800, drawingBufferHeight: 450 });
+  gl.drawingBufferWidth = undefined;
   Object.defineProperty(gl, 'canvas', {
     configurable: true,
     get() {
@@ -176,9 +176,8 @@ test('throwing canvas getter falls back to drawingBuffer dimensions', () => {
     },
   });
   const guard = createGlStateGuard({ gl, snapshotKeys: [] });
-  guard.beforeUiPass();
-  assert.deepEqual(gl.calls[0], ['viewport', 0, 0, 800, 450]);
-  guard.afterUiPass();
+  assert.throws(() => guard.beforeUiPass(), /canvas boom/);
+  assert.equal(guard.isActive(), false);
 });
 
 test('explicit width/height are floored and clamped at zero; negatives become 0', () => {
@@ -204,7 +203,7 @@ test('drawingBuffer dimensions are floored and clamped without falling through t
   guard.afterUiPass();
 });
 
-test('throwing options.width getter is treated as absent during applyUiState', () => {
+test('throwing options.width getter propagates fail-closed instead of drawingBuffer fallback', () => {
   const gl = createMockGl({ drawingBufferWidth: 512, drawingBufferHeight: 256 });
   const options = { gl, snapshotKeys: [] };
   Object.defineProperty(options, 'width', {
@@ -214,9 +213,8 @@ test('throwing options.width getter is treated as absent during applyUiState', (
     },
   });
   const guard = createGlStateGuard(options);
-  guard.beforeUiPass();
-  assert.deepEqual(gl.calls[0], ['viewport', 0, 0, 512, 256]);
-  guard.afterUiPass();
+  assert.throws(() => guard.beforeUiPass(), /width boom/);
+  assert.equal(guard.isActive(), false);
 });
 
 test('beforeUiPass returns a frozen snapshot whose entries and array values cannot be mutated', () => {
@@ -310,23 +308,26 @@ test('beforeUiPass apply failure drops the snapshot from the stack', () => {
   guard.afterUiPass();
 });
 
-test('getParameter throwing for one param is counted and skipped, others restore', () => {
+test('getParameter throwing for one param fails closed with typed error and never applies UI state', () => {
   const gl = createMockGl();
-  const originalGet = gl.getParameter.bind(gl);
+  const boom = new Error('getParameter BLEND boom');
   gl.getParameter = (p) => {
-    if (p === C.BLEND) throw new Error('getParameter BLEND boom');
-    return originalGet(p);
+    if (p === C.BLEND) throw boom;
+    return C.DEPTH_TEST === p ? true : undefined;
   };
   const guard = createGlStateGuard({ gl, snapshotKeys: ['BLEND', 'DEPTH_TEST'] });
-  const saved = guard.beforeUiPass();
-  assert.deepEqual(saved.map((e) => e.name), ['DEPTH_TEST']);
+  assert.throws(() => guard.beforeUiPass(), (err) => {
+    assert.equal(err.code, 'GL_STATE_SNAPSHOT_CAPTURE_FAILED');
+    assert.equal(err.cause, boom);
+    return true;
+  });
   assert.equal(guard.getStats().snapshotErrors, 1);
-  gl.getParameter = originalGet;
-  guard.afterUiPass();
-  assert.equal(gl.getParameter(C.DEPTH_TEST), true);
+  assert.equal(guard.getStats().snapshotCaptures, 0);
+  assert.equal(guard.isActive(), false);
+  assert.equal(gl.calls.some((c) => c[0] === 'viewport'), false);
 });
 
-test('throwing gl.getParameter getter is treated as unavailable (snapshotErrors per param)', () => {
+test('throwing gl.getParameter getter propagates fail-closed instead of skipping snapshot', () => {
   const gl = createMockGl();
   Object.defineProperty(gl, 'getParameter', {
     configurable: true,
@@ -335,13 +336,12 @@ test('throwing gl.getParameter getter is treated as unavailable (snapshotErrors 
     },
   });
   const guard = createGlStateGuard({ gl, snapshotKeys: ['BLEND', 'DEPTH_TEST'] });
-  const saved = guard.beforeUiPass();
-  assert.equal(saved.length, 0);
-  assert.equal(guard.getStats().snapshotErrors, 2);
-  guard.afterUiPass();
+  assert.throws(() => guard.beforeUiPass(), /getParameter getter boom/);
+  assert.equal(guard.getStats().snapshotErrors, 0);
+  assert.equal(guard.isActive(), false);
 });
 
-test('runUiPass with a throwing clock still restores and returns the result', () => {
+test('runUiPass with a throwing clock fails closed before running the callback', () => {
   const gl = createMockGl();
   let clockCalls = 0;
   const guard = createGlStateGuard({
@@ -352,17 +352,12 @@ test('runUiPass with a throwing clock still restores and returns the result', ()
       throw new Error('clock boom');
     },
   });
-  const result = guard.runUiPass((g) => {
-    assert.equal(g, gl);
-    return 'ok';
-  });
-  assert.equal(result, 'ok');
-  assert.equal(clockCalls, 2);
+  assert.throws(() => guard.runUiPass(() => 'ok'), /clock boom/);
+  assert.equal(clockCalls, 1);
   assert.equal(gl.getParameter(C.BLEND), false);
   const stats = guard.getStats();
-  assert.equal(stats.uiPassCount, 1);
+  assert.equal(stats.uiPassCount, 0);
   assert.equal(stats.activeDepth, 0);
-  assert.equal(stats.lastRunMs, 0);
 });
 
 test('runUiPass with a clock returning NaN still restores and records finite timing', () => {

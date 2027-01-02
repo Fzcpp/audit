@@ -55,32 +55,30 @@ test('P2-1: partial applyUiState failure restores pre-pass GL state before rethr
   assert.equal(gl.getParameter(C.BLEND), false);
 });
 
-test('P2-1: apply failure is rethrown even when the best-effort restore also fails', () => {
+test('P2-1: apply failure plus restore failure throws typed GL_STATE_APPLY_AND_RESTORE_FAILED with both causes', () => {
   const gl = createMockGl();
   const guard = createGlStateGuard({ gl, snapshotKeys: ['BLEND', 'DEPTH_TEST'] });
 
-  const originalBlend = gl.blendFuncSeparate.bind(gl);
+  const blendBoom = new Error('blend boom');
   let blendCalls = 0;
+  const originalBlend = gl.blendFuncSeparate.bind(gl);
   gl.blendFuncSeparate = (...args) => {
     blendCalls += 1;
-    if (blendCalls === 1) throw new Error('blend boom');
+    if (blendCalls === 1) throw blendBoom;
     return originalBlend(...args);
   };
-  // 恢复 DEPTH_TEST（事前 true）走 enable 路径，让它在恢复时抛错。
   const originalEnable = gl.enable.bind(gl);
   gl.enable = (...args) => {
     if (args[0] === C.DEPTH_TEST) throw new Error('enable DEPTH_TEST boom');
     return originalEnable(...args);
   };
 
-  let caught = null;
-  try {
-    guard.beforeUiPass();
-  } catch (err) {
-    caught = err;
-  }
-  // 原始 apply 错误优先，不被恢复聚合错误掩盖。
-  assert.match(caught.message, /blend boom/);
+  assert.throws(() => guard.beforeUiPass(), (err) => {
+    assert.equal(err.code, 'GL_STATE_APPLY_AND_RESTORE_FAILED');
+    assert.equal(err.cause, blendBoom);
+    assert.equal(err.restoreError.code, 'GL_STATE_RESTORE_ERRORS');
+    return true;
+  });
   assert.equal(guard.isActive(), false);
   assert.equal(guard.getStats().snapshotRestores, 1);
   assert.equal(guard.getStats().restoreErrors, 1);

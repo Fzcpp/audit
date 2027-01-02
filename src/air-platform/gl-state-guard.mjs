@@ -18,9 +18,14 @@
  *   只快照其中任意一个因子时会自动补采同组 4 个因子，保证可完整恢复
  * - FRAMEBUFFER_BINDING→bindFramebuffer、VIEWPORT→viewport、COLOR_WRITEMASK→colorMask、
  *   DEPTH_WRITEMASK→depthMask
- * 恢复逐项 try/catch：单项失败不阻断其余参数恢复，全部尝试后若仍有失败再抛出聚合错误
- * （name='GlStateRestoreError'、code='GL_STATE_RESTORE_ERRORS'、errors=[{name,param,error}]），
- * `stats.restoreErrors` 按失败项累计。WebGL2RenderingContext 没有 setParameter，本模块不依赖任何非标准接口。
+ * ADR-037 零容错零回退：快照 getParameter 失败抛出 code='GL_STATE_SNAPSHOT_CAPTURE_FAILED'（带 cause）的
+ * typed error（缺失 getParameter 抛 code='GL_STATE_GET_PARAMETER_UNAVAILABLE' 的 TypeError），绝不跳过参数继续；
+ * gl 常量 / options / drawingBuffer / canvas / clock getter 抛错直接向上传播，绝不回退内置表或默认值。
+ * 恢复阶段仍逐项尝试以恢复其余参数，任何失败收集后统一抛出聚合错误
+ * （name='GlStateRestoreError'、code='GL_STATE_RESTORE_ERRORS'、cause=首个失败、errors=[{name,param,error}]），
+ * `stats.restoreErrors` 按失败项累计；beforeUiPass apply 失败若恢复也失败，抛
+ * code='GL_STATE_APPLY_AND_RESTORE_FAILED'（cause=apply 错误、restoreError=恢复聚合错误）。
+ * WebGL2RenderingContext 没有 setParameter，本模块不依赖任何非标准接口。
  * 传 `snapshotKeys: []` / `false` 可关闭快照。
  * 构造期校验 `options` 与 `snapshotKeys`（类型错误直接抛 TypeError，不静默降级）；
  * `beforeUiPass` 返回的快照数组与条目被冻结，`afterUiPass` 只接受数组快照或无参（弹栈）。
@@ -93,28 +98,17 @@ const BLEND_FACTOR_NAMES = Object.freeze([
 const BLEND_FACTOR_SET = new Set(BLEND_FACTOR_NAMES);
 
 function hasOwn(obj, key) {
-  try {
-    return Object.prototype.hasOwnProperty.call(obj, key);
-  } catch {
-    return false;
-  }
-}
-
-function safeGet(obj, key) {
-  try {
-    return obj ? obj[key] : undefined;
-  } catch {
-    return undefined;
-  }
+  return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
 function readRequiredOption(options, key) {
   try {
     return options[key];
   } catch (err) {
-    const wrapped = new TypeError(`createGlStateGuard requires options.${key} to be readable`);
-    wrapped.cause = err;
-    throw wrapped;
+    throw Object.assign(
+      new TypeError(`createGlStateGuard requires options.${key} to be readable`, { cause: err }),
+      { code: 'GL_STATE_OPTIONS_UNREADABLE' },
+    );
   }
 }
 
@@ -123,24 +117,13 @@ function glConst(gl, name) {
     return hasOwn(GL_CONSTANT_VALUES, name) ? GL_CONSTANT_VALUES[name] : undefined;
   }
   const known = hasOwn(GL_CONSTANT_VALUES, name);
-  let onGl;
-  let readOk = false;
-  try {
-    onGl = gl ? gl[name] : undefined;
-    readOk = true;
-  } catch {
-    onGl = undefined;
-  }
-  if (readOk && onGl !== undefined) {
+  const onGl = gl ? gl[name] : undefined;
+  if (onGl !== undefined) {
     if (known) return onGl;
-    try {
-      let obj = gl;
-      while (obj && obj !== Object.prototype) {
-        if (hasOwn(obj, name)) return onGl;
-        obj = Object.getPrototypeOf(obj);
-      }
-    } catch {
-      // fall through to the built-in table
+    let obj = gl;
+    while (obj && obj !== Object.prototype) {
+      if (hasOwn(obj, name)) return onGl;
+      obj = Object.getPrototypeOf(obj);
     }
     return undefined;
   }
@@ -149,13 +132,9 @@ function glConst(gl, name) {
 
 function copySnapshotValue(value) {
   if (Array.isArray(value)) {
-    try {
-      const copy = new Array(value.length);
-      for (let i = 0; i < value.length; i += 1) copy[i] = value[i];
-      return copy;
-    } catch {
-      return value.slice();
-    }
+    const copy = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) copy[i] = value[i];
+    return copy;
   }
   if (ArrayBuffer.isView(value)) return Array.prototype.slice.call(value);
   return value;
@@ -165,18 +144,8 @@ function freezeSnapshotList(saved) {
   for (const entry of saved) {
     if (entry && typeof entry === 'object') {
       const value = entry.value;
-      if (Array.isArray(value) || ArrayBuffer.isView(value)) {
-        try {
-          Object.freeze(value);
-        } catch {
-          // detached / non-extensible views are left as-is
-        }
-      } else if (value && typeof value === 'object') {
-        try {
-          Object.freeze(value);
-        } catch {
-          // frozen or exotic objects are left as-is
-        }
+      if (value !== null && typeof value === 'object') {
+        Object.freeze(value);
       }
       Object.freeze(entry);
     }
@@ -193,9 +162,10 @@ function finiteDim(value) {
 function resolveDim(gl, explicit, glField, canvasField) {
   const fromExplicit = finiteDim(explicit);
   if (fromExplicit !== null) return fromExplicit;
-  const fromGl = finiteDim(safeGet(gl, glField));
+  const fromGl = finiteDim(gl[glField]);
   if (fromGl !== null) return fromGl;
-  const fromCanvas = finiteDim(safeGet(safeGet(gl, 'canvas'), canvasField));
+  const canvas = gl.canvas;
+  const fromCanvas = finiteDim(canvas ? canvas[canvasField] : undefined);
   if (fromCanvas !== null) return fromCanvas;
   return 0;
 }
@@ -283,19 +253,26 @@ export function createGlStateGuard(options = {}) {
         resolvedList.push(resolved);
       }
     }
-    const getParameter = safeGet(gl, 'getParameter');
+    if (resolvedList.length > 0 && typeof gl.getParameter !== 'function') {
+      stats.snapshotErrors += resolvedList.length;
+      throw Object.assign(
+        new TypeError('GL state guard cannot capture snapshot: gl.getParameter is unavailable'),
+        { code: 'GL_STATE_GET_PARAMETER_UNAVAILABLE' },
+      );
+    }
     const saved = [];
     for (const resolved of resolvedList) {
-      if (typeof getParameter !== 'function') {
-        stats.snapshotErrors += 1;
-        continue;
-      }
+      let value;
       try {
-        const value = getParameter.call(gl, resolved.param);
-        saved.push({ name: resolved.name, param: resolved.param, value: copySnapshotValue(value) });
+        value = gl.getParameter(resolved.param);
       } catch (err) {
         stats.snapshotErrors += 1;
+        throw Object.assign(
+          new Error(`GL state guard failed to read GL parameter ${resolved.name} (${resolved.param}): ${err && err.message ? err.message : String(err)}`, { cause: err }),
+          { code: 'GL_STATE_SNAPSHOT_CAPTURE_FAILED', param: resolved.param, paramName: resolved.name },
+        );
       }
+      saved.push({ name: resolved.name, param: resolved.param, value: copySnapshotValue(value) });
     }
     stats.snapshotCaptures += 1;
     return freezeSnapshotList(saved);
@@ -423,8 +400,9 @@ export function createGlStateGuard(options = {}) {
         let param = null;
         try {
           param = entry ? entry.param : null;
-        } catch {
-          param = null;
+        } catch (paramErr) {
+          errors.push({ name: 'SNAPSHOT_ENTRY', param: null, error: paramErr });
+          continue;
         }
         errors.push({ name: typeof name === 'string' ? name : 'SNAPSHOT_ENTRY', param, error });
       }
@@ -434,6 +412,7 @@ export function createGlStateGuard(options = {}) {
       const names = errors.map((entry) => entry.name).join(', ');
       const aggregate = new Error(
         `GL state guard failed to restore ${errors.length} parameter(s): ${names}`,
+        { cause: errors[0].error },
       );
       aggregate.name = 'GlStateRestoreError';
       aggregate.code = 'GL_STATE_RESTORE_ERRORS';
@@ -443,8 +422,8 @@ export function createGlStateGuard(options = {}) {
   }
 
   function applyUiState() {
-    const width = resolveDim(gl, safeGet(options, 'width'), 'drawingBufferWidth', 'width');
-    const height = resolveDim(gl, safeGet(options, 'height'), 'drawingBufferHeight', 'height');
+    const width = resolveDim(gl, options.width, 'drawingBufferWidth', 'width');
+    const height = resolveDim(gl, options.height, 'drawingBufferHeight', 'height');
     gl.viewport(0, 0, width, height);
     gl.disable(glConst(gl, 'DEPTH_TEST'));
     gl.disable(glConst(gl, 'CULL_FACE'));
@@ -470,16 +449,15 @@ export function createGlStateGuard(options = {}) {
     try {
       applyUiState();
     } catch (err) {
-      // Apply failed partway: drop this snapshot from the stack so isActive()
-      // does not report a pass that never fully entered, then best-effort
-      // restore the pre-pass state so the operations that already ran do not
-      // leak UI state into the session, and propagate the apply error.
       const idx = stack.lastIndexOf(saved);
       if (idx >= 0) stack.splice(idx, 1);
       try {
         restoreSnapshot(saved);
-      } catch {
-        // 恢复失败不掩盖原始 apply 异常；失败项已计入 stats.restoreErrors
+      } catch (restoreErr) {
+        throw Object.assign(
+          new Error(`GL state guard apply failed and state restore failed: ${err && err.message ? err.message : String(err)}`, { cause: err }),
+          { code: 'GL_STATE_APPLY_AND_RESTORE_FAILED', restoreError: restoreErr },
+        );
       }
       throw err;
     }
@@ -512,48 +490,30 @@ export function createGlStateGuard(options = {}) {
     if (typeof callback !== 'function') {
       throw new TypeError('GlStateGuard.runUiPass requires a callback function');
     }
-    let start = 0;
-    try {
-      start = clock();
-    } catch {
-      start = 0;
-    }
+    const start = clock();
     const saved = beforeUiPass();
     stats.uiPassCount += 1;
     let result;
-    let callbackError = null;
-    let hasCallbackError = false;
     try {
       result = callback(gl);
     } catch (err) {
-      callbackError = err;
-      hasCallbackError = true;
-    }
-    let elapsed = 0;
-    try {
-      elapsed = clock() - start;
-    } catch {
-      elapsed = 0;
-    }
-    if (typeof elapsed === 'number' && Number.isFinite(elapsed)) {
-      recordTiming(Math.max(0, elapsed));
-    } else {
-      try {
-        recordTiming(0);
-      } catch {
-        // timing bookkeeping never blocks restore or the callback result
-      }
-    }
-    if (hasCallbackError) {
       stats.failures += 1;
       try {
         afterUiPass(saved);
       } catch (restoreErr) {
-        // 业务异常优先抛出；失败项已由 restoreSnapshot 逐项记入 stats.restoreErrors，其余参数已恢复
+        throw Object.assign(
+          new Error(`GL state guard callback failed and state restore failed: ${err && err.message ? err.message : String(err)}`, { cause: err }),
+          { code: 'GL_STATE_CALLBACK_AND_RESTORE_FAILED', restoreError: restoreErr },
+        );
       }
-      throw callbackError;
+      throw err;
     }
-    afterUiPass(saved);
+    try {
+      const elapsed = clock() - start;
+      recordTiming(typeof elapsed === 'number' && Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0);
+    } finally {
+      afterUiPass(saved);
+    }
     return result;
   }
 
