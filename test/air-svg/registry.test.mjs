@@ -262,6 +262,55 @@ test('decode failure marks the entry error, stays out of resourceMap, and retrie
   assert.equal(registry.resourceMap.size, 1);
 });
 
+test('ensureAll failure drains all entries, rejects with first failure error (never Promise), and emits no unhandledRejection', async () => {
+  const firstBoom = new Error('boom-first');
+  const secondBoom = new Error('boom-third');
+  const order = [];
+  let secondFinished = false;
+  let thirdFinished = false;
+  const { registry } = setup(
+    `${SIMPLE}<svg viewBox="0 0 20 20"><rect width="4" height="4"/></svg><svg viewBox="0 0 30 30"><circle r="5"/></svg>`,
+    {
+      behavior: async (src, callNumber) => {
+        order.push(callNumber);
+        if (callNumber === 1) {
+          throw firstBoom;
+        }
+        if (callNumber === 2) {
+          await new Promise((r) => setTimeout(r, 20));
+          secondFinished = true;
+          return { image: 'img:delayed', width: 20, height: 20 };
+        }
+        await new Promise((r) => setTimeout(r, 5));
+        thirdFinished = true;
+        throw secondBoom;
+      },
+    },
+  );
+  assert.equal(registry.size(), 3);
+
+  let unhandledCount = 0;
+  const onUnhandled = () => { unhandledCount += 1; };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    await assert.rejects(registry.ensureAll(), (e) => {
+      assert.ok(e instanceof Error);
+      assert.equal(e instanceof Promise, false);
+      assert.notEqual(e, secondBoom);
+      assert.equal(e.code, 'DECODE_FAILED');
+      assert.equal(e.cause, firstBoom);
+      assert.equal(secondFinished, true, 'item 1 delayed decode must finish before ensureAll rejects');
+      assert.equal(thirdFinished, true, 'item 2 decode must be attempted and finish before ensureAll rejects');
+      assert.deepEqual(order, [1, 2, 3], 'all entries attempted in snapshot order');
+      return true;
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(unhandledCount, 0, 'detached recursive rejection must never surface as unhandledRejection');
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled);
+  }
+});
+
 test('an svg without determinable size registers an error entry and rejects BAD_DIMENSIONS', async () => {
   const { host, registry, fake } = setup('<svg><path d="M0 0"/></svg>');
   const svg = host.firstChild;

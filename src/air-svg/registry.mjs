@@ -374,24 +374,27 @@ function customScopeFingerprint(node, customProps) {
 // plain colors keep their historic ids.
 function encodeKeySegment(value) {
   const s = value === null || value === undefined ? '' : String(value);
-  try {
-    return encodeURIComponent(s);
-  } catch (err) {
-    if (!(err instanceof URIError)) throw err;
+  let out = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += encodeURIComponent(s[i] + s[i + 1]);
+        i += 1;
+        continue;
+      }
+    }
     // Lone surrogate(s): percent-encode the raw UTF-16 code units so the
     // segment stays a stable, reversible distinct string. Distinct lone
     // code units map to distinct %uXXXX tokens.
-    let out = '';
-    for (let i = 0; i < s.length; i += 1) {
-      const code = s.charCodeAt(i);
-      if (code >= 0xd800 && code <= 0xdfff) {
-        out += `%u${code.toString(16).padStart(4, '0')}`;
-      } else {
-        out += encodeURIComponent(s[i]);
-      }
+    if (code >= 0xd800 && code <= 0xdfff) {
+      out += `%u${code.toString(16).padStart(4, '0')}`;
+    } else {
+      out += encodeURIComponent(s[i]);
     }
-    return out;
   }
+  return out;
 }
 
 function needsDiscriminator(encodedColor, encodedScope, encodedFill, widthStr, heightStr, dprStr) {
@@ -1356,34 +1359,45 @@ export function createSvgResourceRegistry(options = {}) {
   async function ensureAll(variantOptions = {}) {
     assertAlive('ensureAll');
     const snapshot = [...entries.values()];
-    let firstError = null;
-    for (const entry of snapshot) {
-      if (entries.get(entry.key) !== entry) continue;
-      if (!isContained(entry.node)) {
-        if (!firstError) {
-          firstError = new SvgRegistryError(
-            'NOT_IN_DOCUMENT',
-            'createSvgResourceRegistry.ensureAll: <svg> node is not inside the registered root',
-            { node: entry.node },
-          );
-        }
-        continue;
-      }
-      const spec = {
-        width: entry.width,
-        height: entry.height,
-        dpr: entry.dpr,
-        color: entry.color,
-        explicitColor: entry.colorExplicit ?? null,
-        customProps: entry.customProps ?? null,
-        scopeKey: entry.scopeKey ?? '',
-      };
+    const box = { firstError: null };
+    const settleDrainTail = (promise, firstError) => Promise.resolve(promise).then(
+      () => firstError,
+      () => firstError,
+    );
+    const runFrom = async (startIndex) => {
+      let i = startIndex;
       try {
-        await decodeEntry(entry.node, entry, spec, variantOptions);
+        for (; i < snapshot.length; i += 1) {
+          const entry = snapshot[i];
+          if (entries.get(entry.key) !== entry) continue;
+          if (!isContained(entry.node)) {
+            if (!box.firstError) {
+              box.firstError = new SvgRegistryError(
+                'NOT_IN_DOCUMENT',
+                'createSvgResourceRegistry.ensureAll: <svg> node is not inside the registered root',
+                { node: entry.node },
+              );
+            }
+            continue;
+          }
+          const spec = {
+            width: entry.width,
+            height: entry.height,
+            dpr: entry.dpr,
+            color: entry.color,
+            explicitColor: entry.colorExplicit ?? null,
+            customProps: entry.customProps ?? null,
+            scopeKey: entry.scopeKey ?? '',
+          };
+          await decodeEntry(entry.node, entry, spec, variantOptions);
+        }
+        return box.firstError;
       } catch (err) {
-        if (!firstError) firstError = err;
+        if (box.firstError === null) box.firstError = err;
+        throw await settleDrainTail(runFrom(i + 1), box.firstError);
       }
-    }
+    };
+    const firstError = await runFrom(0);
     if (firstError) throw firstError;
     return resourceMapView;
   }

@@ -17,17 +17,22 @@ function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
-// Snapshot dictionaries are keyed by String(target/unit). A hostile key
-// (throwing toString/valueOf, null-prototype object) must degrade to a fixed
-// placeholder instead of replacing the snapshot with the caller's error, and
-// a '__proto__' key must become an own data property rather than invoking
-// the Object.prototype setter on the fresh result object.
+// Snapshot dictionaries are keyed by String(target/unit) for primitives and
+// plain objects with default prototype coercion. Keys requiring user coercion
+// hooks or null-prototype stringification fail closed with TypeError; a
+// '__proto__' key becomes an own data property rather than invoking the
+// Object.prototype setter on the fresh result object.
 function safeSnapshotKey(value) {
-  try {
+  const t = typeof value;
+  if (t === 'string' || t === 'number' || t === 'boolean' || t === 'bigint') return String(value);
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  if (Object.getPrototypeOf(value) === Object.prototype
+    && Object.getOwnPropertyDescriptor(value, 'toString') === undefined
+    && Object.getOwnPropertyDescriptor(value, 'valueOf') === undefined) {
     return String(value);
-  } catch {
-    return '[unprintable]';
   }
+  throw new TypeError('createGLStateCache: snapshot key must be primitive or a plain object without own coercion hooks');
 }
 
 function setSnapshotEntry(dict, key, value) {
@@ -92,8 +97,8 @@ export function createGLStateCache(gl) {
     let fn;
     try {
       fn = currentGl[method];
-    } catch {
-      fn = undefined;
+    } catch (err) {
+      throw new TypeError(`createGLStateCache: underlying gl.${method} is not a function`, { cause: err });
     }
     if (typeof fn !== 'function') {
       throw new TypeError(`createGLStateCache: underlying gl.${method} is not a function`);
@@ -106,15 +111,15 @@ export function createGLStateCache(gl) {
     skippedRedundantCalls += 1;
   }
 
-  // Throwing gl constant getters degrade to "constant absent" instead of
-  // leaking the getter's own error through a boolean target classifier.
+  // Throwing gl constant getters fail closed with a typed TypeError carrying
+  // the getter's error on cause (never leaking raw host errors or degrading).
   // Reads return the raw constant (or ABSENT_CONSTANT) so the hot query path
   // allocates no wrapper object per read.
   function readGlConstant(name) {
     try {
       return currentGl[name];
-    } catch {
-      return ABSENT_CONSTANT;
+    } catch (err) {
+      throw new TypeError(`createGLStateCache: gl.${name} constant getter threw`, { cause: err });
     }
   }
 

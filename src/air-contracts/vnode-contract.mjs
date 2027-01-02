@@ -96,11 +96,10 @@ export const HOST_INPUT_EVENT_OPTIONAL_FIELDS = Object.freeze([
 ]);
 
 function describeDirtyMaskValue(value) {
-  try {
-    return String(value);
-  } catch {
-    return `<${typeof value}>`;
-  }
+  if (value === null) return 'null';
+  const t = typeof value;
+  if (t === 'string' || t === 'number' || t === 'boolean' || t === 'bigint') return String(value);
+  return `<${t}>`;
 }
 
 function normalizeDirtyMaskOperand(value, label) {
@@ -205,14 +204,14 @@ export function isLevel(value) {
   return Number.isInteger(value) && value >= DIRTY_LEVEL.CLEAN && value <= DIRTY_LEVEL.LAYOUT;
 }
 
-// Describe a rejected value without ever throwing: String() itself throws on
-// null-prototype objects, and a hostile toString can throw anything.
+// Describe a rejected value without ever throwing: only primitives are
+// stringified; objects/functions are reported by typeof so hostile coercion hooks
+// never run on an error path.
 function describeValue(value) {
-  try {
-    return String(value);
-  } catch {
-    return `<${typeof value}>`;
-  }
+  if (value === null) return 'null';
+  const t = typeof value;
+  if (t === 'string' || t === 'number' || t === 'boolean' || t === 'bigint') return String(value);
+  return `<${t}>`;
 }
 
 // Read `options.inputKind` exactly once, through its OWN descriptor instead of a
@@ -239,8 +238,8 @@ function readInputKind(options, fnName) {
         inputKind = 'get' in descriptor ? descriptor.get.call(options) : descriptor.value;
       }
     }
-  } catch {
-    throw new TypeError(`${fnName}: options.inputKind must be explicitly "mask" or "level" (never inferred from value)`);
+  } catch (err) {
+    throw new TypeError(`${fnName}: options.inputKind must be explicitly "mask" or "level" (never inferred from value)`, { cause: err });
   }
   if (inputKind !== 'mask' && inputKind !== 'level') {
     throw new TypeError(`${fnName}: options.inputKind must be explicitly "mask" or "level" (never inferred from value)`);

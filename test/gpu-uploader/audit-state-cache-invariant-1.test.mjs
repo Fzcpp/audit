@@ -81,11 +81,8 @@ test('invariant: UNKNOWN activeTexture never dedupes bindTexture or pollutes rea
   assert.deepEqual(Object.keys(c.snapshot().bindTexture), ['default']);
 });
 
-test('invariant: snapshot degrades hostile targets/units safely and keeps __proto__ own', () => {
+test('invariant: snapshot fails closed on non-coercible targets/units and keeps __proto__ own', () => {
   const gl = createMockGL();
-  // The recording mock keys its CPU-side buffer slots by String(target), so
-  // a hostile target would throw inside the mock itself. Use a minimal
-  // recording double whose setters only log calls.
   const calls = [];
   for (const name of ['useProgram', 'bindBuffer', 'activeTexture', 'bindTexture', 'bindFramebuffer', 'enable', 'disable', 'blendFunc', 'blendEquation', 'stencilFunc', 'stencilOp', 'stencilMask', 'colorMask', 'viewport', 'scissor', 'bindVertexArray', 'vertexAttribPointer', 'enableVertexAttribArray', 'disableVertexAttribArray']) {
     gl[name] = (...args) => { calls.push({ method: name, args }); };
@@ -104,10 +101,13 @@ test('invariant: snapshot degrades hostile targets/units safely and keeps __prot
   c.activeTexture(hostile);
   c.bindTexture(hostile, tex);
 
-  let snap;
-  assert.doesNotThrow(() => { snap = c.snapshot(); });
-  assert.equal(snap.bindBuffer['[unprintable]'], buf);
-  assert.equal(snap.bindTexture['[unprintable]']['[unprintable]'], tex);
+  assert.throws(() => c.snapshot(), TypeError);
+
+  // Plain object keys without own coercion hooks still stringify to [object Object].
+  const plainKey = {};
+  const cPlain = createGLStateCache(gl);
+  cPlain.bindBuffer(plainKey, buf);
+  assert.equal(cPlain.snapshot().bindBuffer['[object Object]'], buf);
 
   // '__proto__' as a target/unit string must stay an own enumerable data
   // property on the fresh snapshot dictionaries, never retarget their
@@ -151,17 +151,19 @@ test('invariant: snapshot canonicalizes -0 to +0 in numeric state', () => {
   assert.equal(Object.is(snap.activeTexture, -0), false);
 });
 
-test('invariant: throwing gl method/constant getters surface TypeError or degrade, never leak', () => {
-  // Throwing method getter -> the cache's own TypeError, not the getter error.
+test('invariant: throwing gl method/constant getters fail closed with TypeError and cause, never leak raw error', () => {
+  // Throwing method getter -> the cache's own TypeError with original error on cause.
   const gl1 = createMockGL();
+  const methodBoom = new Error('useProgram getter boom');
   Object.defineProperty(gl1, 'useProgram', {
     configurable: true,
-    get() { throw new Error('useProgram getter boom'); },
+    get() { throw methodBoom; },
   });
   const c1 = createGLStateCache(gl1);
   assert.throws(() => c1.useProgram('p'), (error) => {
     assert.equal(error.constructor, TypeError);
     assert.match(error.message, /underlying gl\.useProgram is not a function/);
+    assert.equal(error.cause, methodBoom);
     return true;
   });
 
@@ -171,62 +173,61 @@ test('invariant: throwing gl method/constant getters surface TypeError or degrad
   const c2 = createGLStateCache(gl2);
   assert.throws(() => c2.blendEquation(1), TypeError);
 
-  // Throwing ELEMENT_ARRAY_BUFFER constant: bindBuffer falls through to the
-  // generic (non-VAO) tracking path and still forwards to raw gl.
+  const isConstantTypeError = (expectedCause) => (error) => (
+    error instanceof TypeError && error.cause === expectedCause
+  );
+
+  // Throwing ELEMENT_ARRAY_BUFFER constant fails closed on classifier read.
   const gl3 = createMockGL();
+  const elemBoom = new Error('element constant boom');
   Object.defineProperty(gl3, 'ELEMENT_ARRAY_BUFFER', {
     configurable: true,
-    get() { throw new Error('element constant boom'); },
+    get() { throw elemBoom; },
   });
   const c3 = createGLStateCache(gl3);
   c3.bindVertexArray(null);
-  const elemBuf = { elem: 1 };
-  assert.doesNotThrow(() => c3.bindBuffer(0x8893, elemBuf));
-  assert.equal(gl3.callsTo('bindBuffer').length, 1);
-  assert.doesNotThrow(() => c3.snapshot());
+  assert.throws(() => c3.bindBuffer(0x8893, { elem: 1 }), isConstantTypeError(elemBoom));
+  assert.throws(() => c3.snapshot(), isConstantTypeError(elemBoom));
 
-  // Throwing ARRAY_BUFFER constant: vertexAttribPointer with an unknown VAO
-  // still forwards; with a known VAO the binding reads as UNKNOWN.
+  // Throwing ARRAY_BUFFER constant fails closed on vertexAttribPointer and snapshot paths.
   const gl4 = createMockGL();
   const c4 = createGLStateCache(gl4);
   c4.bindVertexArray(null);
+  const arrayBoom = new Error('array constant boom');
   Object.defineProperty(gl4, 'ARRAY_BUFFER', {
     configurable: true,
-    get() { throw new Error('array constant boom'); },
+    get() { throw arrayBoom; },
   });
-  const buf = { buf: 9 };
-  assert.doesNotThrow(() => c4.vertexAttribPointer(0, 4, gl4.FLOAT, false, 64, 0));
-  assert.equal(gl4.callsTo('vertexAttribPointer').length, 1);
-  assert.doesNotThrow(() => c4.bindBuffer(0x8892, buf));
+  assert.throws(() => c4.vertexAttribPointer(0, 4, gl4.FLOAT, false, 64, 0), isConstantTypeError(arrayBoom));
+  assert.doesNotThrow(() => c4.bindBuffer(0x8892, { buf: 9 }));
   assert.doesNotThrow(() => c4.snapshot());
 
-  // Throwing FRAMEBUFFER constant: the 'framebuffer' classifier branch must
-  // degrade to absent (like DRAW/READ) without leaking the getter error,
-  // and the bind must still forward to raw gl.
+  // Throwing FRAMEBUFFER constant fails closed on framebuffer classifier read.
   const gl5 = createMockGL();
   const c5 = createGLStateCache(gl5);
+  const fbBoom = new Error('fb boom');
   Object.defineProperty(gl5, 'FRAMEBUFFER', {
     configurable: true,
-    get() { throw new Error('fb boom'); },
+    get() { throw fbBoom; },
   });
-  const fb = { fb: 1 };
-  assert.doesNotThrow(() => c5.bindFramebuffer(0x8D40, fb));
-  assert.equal(gl5.callsTo('bindFramebuffer').length, 1);
-  assert.doesNotThrow(() => c5.snapshot());
+  assert.throws(() => c5.bindFramebuffer(0x8D40, { fb: 1 }), isConstantTypeError(fbBoom));
 
-  // Throwing DRAW/READ_FRAMEBUFFER constants degrade the same way.
+  // Throwing DRAW/READ_FRAMEBUFFER constants fail closed the same way.
   const gl6 = createMockGL();
   const c6 = createGLStateCache(gl6);
+  const drawBoom = new Error('draw fb boom');
+  const readBoom = new Error('read fb boom');
   Object.defineProperty(gl6, 'DRAW_FRAMEBUFFER', {
     configurable: true,
-    get() { throw new Error('draw fb boom'); },
+    get() { throw drawBoom; },
   });
-  Object.defineProperty(gl6, 'READ_FRAMEBUFFER', {
+  assert.throws(() => c6.bindFramebuffer(0x8CA9, { fb: 1 }), isConstantTypeError(drawBoom));
+
+  const gl7 = createMockGL();
+  const c7 = createGLStateCache(gl7);
+  Object.defineProperty(gl7, 'READ_FRAMEBUFFER', {
     configurable: true,
-    get() { throw new Error('read fb boom'); },
+    get() { throw readBoom; },
   });
-  assert.doesNotThrow(() => c6.bindFramebuffer(0x8CA9, fb));
-  assert.equal(gl6.callsTo('bindFramebuffer').length, 1);
-  assert.doesNotThrow(() => c6.bindFramebuffer(0x8CA8, fb));
-  assert.equal(gl6.callsTo('bindFramebuffer').length, 2);
+  assert.throws(() => c7.bindFramebuffer(0x8CA8, { fb: 1 }), isConstantTypeError(readBoom));
 });
