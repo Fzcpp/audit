@@ -778,6 +778,24 @@ function boundedCachePut(map, key, value, limit) {
 
 const CP_KEY_CACHE_LIMIT = 4096;
 
+function sizeKeyPrefixFor(owner, sizePx) {
+  let memo = owner._sizeKeyMemo;
+  if (memo === undefined || memo.sizePx !== sizePx) {
+    memo = { sizePx, prefix: `${sizePx}|` };
+    owner._sizeKeyMemo = memo;
+  }
+  return memo.prefix;
+}
+
+function variationKeySuffixFor(owner, vKey) {
+  if (!vKey) return '';
+  if (owner._vKeySuffixSource !== vKey) {
+    owner._vKeySuffixSource = vKey;
+    owner._vKeySuffix = `|${vKey}`;
+  }
+  return owner._vKeySuffix;
+}
+
 function advanceKeyFor(faceRec, keyPrefix, keySuffix, cp) {
   let memo = faceRec.advanceKeyMemo;
   if (memo === undefined || memo.prefix !== keyPrefix || memo.suffix !== keySuffix) {
@@ -839,6 +857,10 @@ export class AirFontShaper {
     this._dvView = null;
     this._f32View = null;
     this._cpScratch = [];
+    this._resolveResult = { faceRec: null, sizePx: 0, variations: undefined };
+    this._sizeKeyMemo = undefined;
+    this._vKeySuffixSource = undefined;
+    this._vKeySuffix = '';
     // Face-list epoch + value-keyed resolution memo: invalidated on openFace/dispose.
     this._facesEpoch = 0;
     this._resolveCache = new Map();
@@ -974,7 +996,6 @@ export class AirFontShaper {
       : (faceRec.variationKey || variationKeyOf(variations));
     const mKey = metricsCacheKey(sizePx, vKey);
     const state = this._shared;
-    const owner = `font:${faceRec.id}`;
     if (state.loaded && state.faceId === faceRec.id && state.sizePx === sizePx
       && (state.variationKey || '') === vKey) {
       const cached = faceRec.metricsBySize.get(mKey);
@@ -990,6 +1011,11 @@ export class AirFontShaper {
         state.inputOwner = null;
         state.inputByteLength = 0;
       }
+    }
+    let owner = faceRec._inputOwnerKey;
+    if (owner === undefined) {
+      owner = `font:${faceRec.id}`;
+      faceRec._inputOwnerKey = owner;
     }
     const byteLength = faceRec.bytes.byteLength;
     // 仅当 input 仍完整保留本 face 的字节（owner 匹配、长度未截断、Font slot 高水位容量 >= 请求长度）才跳过 19.7MB 拷贝；
@@ -1297,11 +1323,11 @@ export class AirFontShaper {
     // (openFace-established) list applies. `undefined` means "use the
     // record's"; an explicit empty/null canonicalizes back to the record's
     // only when it was not provided at all (canonicalVariations -> null).
-    return {
-      faceRec: rec,
-      sizePx: effectiveSize,
-      variations: callVariations !== undefined && callVariations !== null ? callVariations : undefined,
-    };
+    const resolved = this._resolveResult;
+    resolved.faceRec = rec;
+    resolved.sizePx = effectiveSize;
+    resolved.variations = callVariations !== undefined && callVariations !== null ? callVariations : undefined;
+    return resolved;
   }
 
   /**
@@ -1421,7 +1447,7 @@ export class AirFontShaper {
     // fs_advance_of 对给定 (bytes, faceIndex, sizePx, variations, cp) 是纯函数，
     // 缓存其精确 f32 返回值逐位一致（M1022：key 含 variationKey 防 wght 碰撞）。
     const cache = faceRec.advanceCache || (faceRec.advanceCache = new Map());
-    const key = advanceKeyFor(faceRec, `${sizePx}|`, vKey ? `|${vKey}` : '', cp);
+    const key = advanceKeyFor(faceRec, sizeKeyPrefixFor(this, sizePx), variationKeySuffixFor(this, vKey), cp);
     const hit = cache.get(key);
     if (hit !== undefined) {
       // A cached value stays correct, but with variations in play the wasm
@@ -1460,16 +1486,25 @@ export class AirFontShaper {
     const { faceRec, sizePx, variations } = this._resolveFace(faceTarget);
     const vKey = variations !== undefined ? variationKeyOf(variations) : (faceRec.variationKey || '');
     const cache = faceRec.advanceCache || (faceRec.advanceCache = new Map());
-    const keyPrefix = `${sizePx}|`;
-    const keySuffix = vKey ? `|${vKey}` : '';
+    const keyPrefix = sizeKeyPrefixFor(this, sizePx);
+    const keySuffix = variationKeySuffixFor(this, vKey);
 
     const cps = this._cpScratch;
     let count = 0;
     if (typeof cpsIterable === 'string') {
-      for (let i = 0; i < cpsIterable.length;) {
+      const len = cpsIterable.length;
+      for (let i = 0; i < len;) {
         const cp = cpsIterable.codePointAt(i);
         cps[count++] = cp;
         i += cp > 0xffff ? 2 : 1;
+      }
+    } else if (Array.isArray(cpsIterable) || cpsIterable instanceof Int32Array || cpsIterable instanceof Uint32Array) {
+      const len = cpsIterable.length;
+      for (let i = 0; i < len; i += 1) {
+        const item = cpsIterable[i];
+        const cp = normalizeCodePoint(item);
+        if (cp < 0) throw new FontShaperError(`invalid codePoint ${String(item)}`, FONT_SHAPER_ERROR.INVALID_CODE_POINT);
+        cps[count++] = cp;
       }
     } else if (cpsIterable != null && typeof cpsIterable[Symbol.iterator] === 'function') {
       for (const item of cpsIterable) {
@@ -1574,7 +1609,7 @@ export class AirFontShaper {
     const { faceRec, sizePx, variations } = this._resolveFace(faceTarget);
     const vKey = variations !== undefined ? variationKeyOf(variations) : (faceRec.variationKey || '');
     const cache = faceRec.kernCache || (faceRec.kernCache = new Map());
-    const key = kernKeyFor(faceRec, `${sizePx}|`, vKey ? `|${vKey}` : '', left, right);
+    const key = kernKeyFor(faceRec, sizeKeyPrefixFor(this, sizePx), variationKeySuffixFor(this, vKey), left, right);
     const hit = cache.get(key);
     if (hit !== undefined) {
       if (vKey || (this._shared.variationKey || '')) this._ensureFaceSize(faceRec, sizePx, variations);
@@ -1607,10 +1642,19 @@ export class AirFontShaper {
     const cps = this._cpScratch;
     let count = 0;
     if (typeof input === 'string') {
-      for (let i = 0; i < input.length;) {
+      const len = input.length;
+      for (let i = 0; i < len;) {
         const cp = input.codePointAt(i);
         cps[count++] = cp;
         i += cp > 0xffff ? 2 : 1;
+      }
+    } else if (Array.isArray(input) || input instanceof Int32Array || input instanceof Uint32Array) {
+      const len = input.length;
+      for (let i = 0; i < len; i += 1) {
+        const item = input[i];
+        const cp = normalizeCodePoint(item);
+        if (cp < 0) throw new FontShaperError(`invalid codePoint ${String(item)}`, FONT_SHAPER_ERROR.INVALID_CODE_POINT);
+        cps[count++] = cp;
       }
     } else {
       for (const item of input) {
