@@ -1149,3 +1149,67 @@
   - **借「零容错」之名删改显式 fail-closed 参数校验或放宽 `windowValid=false` / M1–L4 未通过口径**：混淆「拒绝非法输入的契约校验」与「出错后回退」，且触碰 H5 诚实红线，明确否决。
 - **可推翻条件**：零容错零防御性回退原则、测试 pin 同提交原子更新规则、Rust 迁移不留 JS fallback 副本、非运行时资产先核验依赖后清理与 16 篇 `docs/*.md` 白名单的变更**仅用户本人拍板可改**。任何数值硬门放宽、伪造测试/像素/性能通过、把 `windowValid=false` 写成正式窗达标、把未通过/未测量的 M1/M2/M3/L3/L4 写成通过、提交 token/私钥或向 `Fzcpp/audit` 强推均不可由本条授权推翻，永远属于红线。
 - **关联**：ADR-012、ADR-020、ADR-021、ADR-023、ADR-025、ADR-026、ADR-027、ADR-028、ADR-030、ADR-031、ADR-032、ADR-033、ADR-034、ADR-035、ADR-036；[`../AGENTS.md`](../AGENTS.md) §1 第 5 条、§1B、§1C、§2B、§5B、§7；[`12-WORKFLOW-PR-FLOW.md`](12-WORKFLOW-PR-FLOW.md) §10（§10.1/§10.2/§10.4/§10.5/§10.6）；[`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0 顶部政策横幅；[`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) §3/§4 与 H5；`src/air-render/renderer.mjs`、`src/air-render/parallel-link.mjs`、`src/air-composite/blur.mjs`、`src/air-web-boot/boot.mjs`、`src/air-web-boot/errors.mjs`、`src/air-kernel-core/core-loader.mjs`、`src/air-vnode/document.mjs`、`tools/browser-adapter/runtime/air-adapter.mjs`【代码实证】。
+
+## ADR-038：终态定义 2.0——F1～F6 可证伪工程终态契约（2027-01-02 用户拍板）
+
+- **状态**：已批准（用户 2027-01-02 审阅主管提出的「终态 2.0（F1～F6）」方案后拍板「我刚看完你对于最终形态的想法，不错，都按你说的来」【用户裁决】，自 2027-01-02 起生效）。本条细化而不推翻 ADR-021、ADR-028、ADR-030、ADR-033、ADR-036、ADR-037 的核心红线：16 篇 `docs/*.md` 文件名白名单不变、模型统一显式 `Unsee/kimi-k3.2-flash`（ADR-036）不变、本机并发持续 10–14 / 硬上限 16 与全局 4 槽测试闸（`AGENTS.md` §5B）不变、`windowValid=false` 绝不升格与未测字段保持 `null` 不填 `0` 的诚实红线不变、**M1 / M2 / M3 / L3 / L4 当前仍全部未通过/未验、L4 未测量**不变。
+- **背景与动机**：ADR-033 / ADR-037 分别确立了「100% 零历史包袱」与「零容错零防御性回退」，但在执行中暴露三个定义层软肋：① 旧定义偏「静态代码长相」（删了 ABI 1–4、删了 catch 不等于每帧计算模型正确）；② 「零容错」与「Web 规范语义」边界若靠人工心证容易误伤（如 CSS Syntax 非法声明丢弃、EOF 自动闭引号、`getElementById` 未命中返回 `null` 是规范契约而非回退——2027-01-02 清理中已实证 `font-stack` 拒绝 EOF 未闭引号与 `url.mjs` 相对 base 解析被误改的真实案例）；③ 「架构是否 100%」与「性能/像素是否达标」混在一个百分比里，导致进度口径争议。终态 2.0 将最终形态升级为 **六条正交、各自有机器可检查判据、不可互相平均的可证伪契约（F1～F6）**。
+
+### 决策条文：F1～F6 硬契约与双账本口径
+
+**双账本口径（不可混算、不可平均）**：
+- **「架构终态 100%」账本**：由 **F1 + F2 + F3 + F5 + F6** 的静态扫描、AST 审计、ABI/边界计数与仓库不变量判据决定——这五项全过才能明确宣布「架构终态 100%」。
+- **「引擎终态全面达标」账本**：在架构终态 100% 之上还要求 **F4** 干净窗与微信平台验收硬门全过——只有两本账同时 100% 才能宣布「引擎已达完整最终形态」。任何汇报必须写明说的是哪一本账，禁止用其中一本的 100% 暗示另一本也已达成。
+
+#### F1. 单一计算事实源（状态驻留 Rust 持久核心，稳态帧趋近零跨边界与零 JS 分配）
+- **条文**：节点树、样式表与级联缓存、布局盒树、文本 run/度量缓存、render-plan 实例缓冲、几何/裁剪/SVG 状态、动画采样状态与实例合批计划的**唯一事实源驻留在 `audit_core.wasm` 持久线性内存（Arena）中跨帧存活**。JS 不持有影子布局树，不另算一份 render-plan、样式或合批结果；JS 只持有 ID/句柄与宿主资源句柄（WebGL2 对象、canvas 2D 上下文、`wx.*` 句柄）。
+- **判据（机器可测）**：
+  1. **稳态脏帧**（无子树增删、少量属性/样式脏位变更）的 JS→wasm 调用次数为 **1～3 次**（提交脏 patch → `tick` → 取实例/批次/脏区句柄），且**与场景总节点数无关**；稳态帧 wasm→JS 回调次数为 **0**（字体度量经 FontAsset/FAF1 在 Rust 侧完成，只有冷挂载未加载字体才出界）。不得以把整条管线拆成几十次细粒度 wasm 导出微调用的方式「伪 Rust 化」。
+  2. 稳态帧 **JS 堆分配趋近 0**（正常路径不新建临时数组、Map/Set、闭包、逐节点结果对象；用 allocation 采样或计数器门验证）。
+  3. 任何已迁入 Rust 持久核心的计算能力，JS 侧**实现副本 = 0**（禁止 `*_MODE_JS`、`renderPlanMode: 'js'`、JS fallback parser/packer/shaper/batcher 双实现；迁移切换即删 JS 副本，细化 ADR-037 第 3 条）。
+
+#### F2. 三层错误契约 + AST 静态审计硬门（L1 违规 `catch` 数机器可证为 0）
+把错误与控制流严格分为三层，彻底消除「哪些 catch 合法」的争议：
+- **L0 规范语法层（必须保留、受判定集/规范对拍保护）**：CSS Syntax 非法声明/规则丢弃并继续解析（stylesheet error recovery）、CSS 字符串在 EOF 自动闭引号（换行产生 `<bad-string>` 按语法拒绝）、`:is()`/`:where()` forgiving selector list、WebIDL `ToNumber`/`ToInt32` 强转（`NaN`→0 等）、DOM 规范查询未命中返回 `null`（如 `getElementById`）、CSS `font-family` 列表按规范匹配缺字字体、DOM `content: none`/`normal` 计算值语义。**L0 不是容错回退，严禁以「零容错」为名改成抛错或删掉**。L0 行为正确性由 CSS/DOM 规范与判定集对拍背书。
+- **L1 引擎与资源契约层（绝对 fail-closed，零容忍）**：wasm ABI / caps / 必需导出不符、kernel/wasm 调用异常或返回畸形数据、shader 编译/链接失败、必需字体/图片/sidecar 拉取失败或损坏、FBO 不完整、非预期 GL 调用异常、FBO/句柄双重释放或生命周期越界。**仅允许两种 `try` 形态**（沿用并机器化 ADR-037 第 1 条）：(a) `try { ... } finally { ... }` 确定性资源清理（`finally` 不吞错、不把失败变成功）；(b) `catch (err) { <最小确定性清理>; throw ... }`——最后一条顶层语句必须为 `throw`（重抛 `err` 或抛带 `{ cause: err }` 与稳定 `code` 的 typed error），**严禁裸 `catch {`（无绑定）、严禁空 `catch`、严禁 catch 顶层语句含 `return` / `break` / `continue` 静默收口、严禁最后落到 `return` fallback 值**。
+- **L2 显式预算/上报层（调用方显式声明才存在）**：仅当调用方显式传入预算或错误回调（如显式 `mediaGateTimeoutMs` 触发结构化 `mediaGateTimedOut: true` 报告，或模块明确文档化的 `errors`/`onError` typed 记录通道且不伪造成功结果）时允许在边界报告状态；**默认选项里禁止藏隐性 fail-open**。非异常校验契约（如 `validate.mjs` 的 `{ ok: false, errors }`、gate evaluator 的 `pass: false` verdict、`windowValid: false` 结果）属于返回值契约而非异常吞错，予以保留；但内部崩溃不得以 `catch` 吞掉后返回 `pass: true` / `windowValid: true` / `ok: true` 伪造通过。
+- **机器硬门（AST/词法审计器 + 动态故障注入）**：
+  1. 建设自包含、零外部依赖的纯 Node 源码审计工具（跳过注释、字符串、模板文本与正则字面量内容后做精确括号配对定位 `try/catch/finally` 块），对 `src/`（以及生产随包适配器运行时代码，如 `tools/browser-adapter/runtime/`）扫描所有 `try/catch`：凡不符合上述两种允许形态的 `catch` 一律计为 **L1 AST 违规**，输出精确文件、行列号、违规原因码与代码片段的 JSON 清单。同步附带统计核心源码中裸 `globalThis` 标识符引用位置（F3 输入）。审计工具支持 `--inventory`（输出完整清单、退出码 0 供盘点）与门禁模式（L1 违规 >0 时退出码非零）。
+  2. **「L1 零容错零回退 100%（机器审计通过）」的唯一判据**是门禁模式 L1 AST 违规数 = **0**，并辅以人工/评审对 `catch` 包装后 cause 链与外部 helper 内藏吞错边界的核查（吸取 `filter-exec` 外部 helper 内藏 `catch→false` 的教训：跨模块包装若吞错同样违规）。清零前只报「盘点中/清理中」，严禁提前宣称 100%。
+  3. 动态故障注入抽查：对关键模块注入抛错 getter、损坏 wasm 导出与异常 GL mock，验证 L1 错误均带 typed `code`/`cause` 抛出、**静默产出 fallback 像素/空纹理/伪造成功次数 = 0**，且 L0 规范恢复不被误改。
+
+#### F3. 双端同核心，宿主薄壳显式收敛
+- **条文**：浏览器与微信小游戏运行**同一份引擎核心与同一 ABI 5 核心 wasm**，宿主差异只存在于白名单化的薄 `platform` 接口：GL 上下文与 `gl.*`、canvas 2D 文字栅格与度量源、输入事件源、资源字节读取与图像解码桥、时钟/rAF。
+- **判据**：`src/` 核心计算目录 `node:` 导入 = 0；`src/` 代码中裸 `globalThis` 标识符引用（不含注释/字符串文本）= **0**（统一用 ES2018 `typeof` 守卫宿主全局解析——吸取 `blur.mjs` `prewarmTimers` 在 WeChat 无 `globalThis` 的真实教训）；核心计算目录对原生 DOM 排版查询依赖 = 0（浏览器 DOM 只作宿主画布/输入容器与 `windowValid=false` 对照基线）；wx 非标准 API 的返回形状适配（如非标准 Response 的 `arrayBuffer` 读取、wx FS 回调形状）只允许出现在 `platform/wx` 桥接层，属桥接契约非容错回退。
+
+#### F4. 干净窗性能/像素/包体硬门（只在 `windowValid=true` 下下结论）
+- 全部现行数值硬门**原值不放宽**（[`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) §3/§4、H1–H8）：冷挂载 ≤20ms（`bootPrewarmMs` 单列）、对 Chrome 盒 ≤0.5px、`inkMassMax`/`inkMax`/`paintMax`/`blobMax` 原值、M1 GL 四档、M2 15 门；golden 只来自原版 Chrome。
+- 对标关系：在干净窗（`windowValid=true`、满足 `outerMeta` 双复核）同机对 Chrome 原生 DOM 双跑，以「点击到完整上屏总墙钟 + 峰值 `frameMs`」双口径报告（严禁拿单帧均值冒称点击完整上屏），并附 `tierCounts`/脏槽统计证明目标场景跑在 L1/L2 快路径。浏览器以 Chrome 原生 DOM 为 A/B 对照；微信平台最终以 **L4 真机性能**为准（L3 模拟器仅作功能行为佐证）。迁移期（ADR-032/033）这些硬门继续后置到架构账本 100% 后集中执行，**当前仍全部未通过/未验**。
+- 包体以自压自解压（Brotli 等）后的**微信官方包限制**核算为准，不恢复自设 4 MiB 预算；MoonBit 等替代语言路线按用户此前指示仅记录在案，待专项拍板，不在本 ADR 擅自切换。
+
+#### F5. 仓库与构建链单轨零遗产
+- 唯一核心产物 `crates/audit-core/dist/audit_core.wasm`（ABI 5）及其 `.br`/manifest；零 ABI 1–4 profile、零历史 `dist-*` 目录、零死 oracle、零专测已删回退的遗留测试。
+- 稳定化阶段干净 clone（无外部 `games/` / `typora`）下全量 `node --test`（`package.json` `scripts.test` 保持 `'node --test'`）**0 fail、0 非预期 skip**：测试基线加载禁止依赖移动 ref 或运行时 `child_process` `git show` 造成的环境/并发脆性（改固定 sha 或自包含基线），当前已知的 `test/air-texture/hygiene.test.mjs` 子测试预存在红在稳定化时一并清零。
+- 外层 `lowpoly-game` 自动同步链继续运行（`Fzcpp/audit:main` push → `Notify hub` → 外层 `Sync audit gitlink` PR → `Build check` → auto-merge → `Deploy game hub`），Chief 不手动改外层 `main` 或越权改游戏源码；`audit-lab` 看板输入退役必须先跨仓原子更新其 `refresh.mjs`/`extra-reports.mjs` 引用再删。
+
+#### F6. Fail-closed 必须自带「现场指纹」
+- 每个 L1 typed error 除稳定的 `code` 与完整 `cause` 链外，必须尽可能携带结构化现场信息（`details`：节点 ID/标签或选择器、相关 CSS 属性/规则标识、资源 URL 或路径、wasm 导出/能力位或 GL 操作名等模块已有字段），并汇入文档化错误通道（如 `webhost.errors`、boot 错误面板、音频 `getAudioErrors()`、`wx.onError`/页面 `error` 事件）。
+- 原则：**宁可明确报错且现场清晰可查，绝不画错像素或静默跳过**——报错的目的可诊断性，消除静默 bug，而不是制造不可定位的崩溃。
+
+### 落地执行顺序（排期优先级）
+1. **先完成当前 ADR-037 批次收口与推送**：合入在跑清理/集成任务、定点复验通过后直推 `Fzcpp/audit:main` 并确认外层自动链闭环。
+2. **F2 AST 审计器优先落地并驱动 L1 清零**：先交付审计工具 + 全量 `--inventory` JSON 清单，再按清单波次清零 `src/` 的 L1 违规 `catch` 并处理外部吞错 helper 边界，直到门禁模式 0 违规后把审计门接入核心 CI 硬门（不破坏 `check-core` 既有检查，增量添加检查项并同提交更新引用测试）。
+3. **F1 重 Rust 轻 JS 集中攻坚**：按稳态帧热路径价值排序迁移（实例合批 `computeBatchesInto` → render-plan pack/style 编码解码 → 运行时文本扫描/分段 → 样式归一化），每块迁移以「单路径无 JS 副本 + 稳态帧边界跨越 1～3 次 + JS 稳态分配趋近 0」验收。
+4. **F1/F2/F3/F5/F6 架构账本 100% 达成后，集中开 F4 打磨期**：全量 `npm test` 0 fail、干净窗 M1/M2、9 款游戏浏览器像素/盒/交互全量回归，随后进入微信 L3 功能佐证与 L4 真机性能验收。
+
+- **与既有 ADR 的关系**：
+  - **细化 ADR-030**：把「重 Rust 轻 JS」从定性方向升级为「状态驻留持久 Arena + 稳态帧边界次数 + JS 分配 + JS 副本清零」的可测判据（F1）。
+  - **细化并补全 ADR-037**：把 ADR-037 允许的两种 `try` 模式转成可静态机器审计的判据，并**显式划出 L0 Web 规范语法恢复层为受保护契约**（防止去容错误伤 CSS/DOM 规范行为——本条优先级高于任何「把所有 catch/容错一律删除」的过度解读）；ADR-037 的测试 pin 同提交改写、CI/看板在用输入保护、单文件解保清理纪律继续有效。
+  - **协调 ADR-032 / ADR-033**：架构账本（F1/F2/F3/F5/F6）100% 与全面账本（含 F4）分开记账；硬门数值、M1–L4 未通过现状、`windowValid` 纪律与后置时点均按 ADR-032/033/037 原样保留。
+  - **模型、并发与协作拓扑不变**：全员 worker/reviewer 显式 `Unsee/kimi-k3.2-flash`（ADR-036）不变；本机持续 10–14、硬上限 16 与全局 4 槽测试闸不变；日常 `audit-tower-base` 合入 + Chief 直推 `audit-tower-base:main`（worker 不 push）不变；16 篇 `docs/*.md` 白名单不变。
+- **被否替代方案**：
+  - **只用「删旧 ABI/版本文件数、catch 删除数」或主观百分比衡量最终形态**：无法区分真单路径与漏网回退，也无法区分规范恢复与错误吞错，否决；改用双账本 + 六条可证伪硬契约。
+  - **见 catch 就删、见 null 就抛（不区分 L0 与 L1）**：会把 CSS 容错语法恢复、DOM 规范查询返回、字体列表匹配破坏成不可用引擎，违背「渲染与规范等价」愿景，明确否决。
+  - **把微函数逐个导出 wasm 从 JS 高频调用当作「Rust 化」**：跨边界封送与内存视图重建开销抵消 Rust 收益，违背 F1 稳态边界次数目标，否决。
+  - **为过 AST 审计把抛错藏进嵌套 helper（`catch { fail(); }` 且 `fail` 内部吞错，或外层包装 helper 内藏 `catch→default`）**：属隐蔽双轨，审计规则与评审共同打击，否决。
+- **可推翻条件**：F1～F6 六条契约定义、双账本口径、L0 规范层受保护原则与 L1 AST 审计硬门阈值的变更**仅用户本人拍板可改**。诚实红线（`windowValid`、未测字段不填 `0`、M1–L4 未通过不冒报）、模型红线（`Unsee/kimi-k3.2-flash`）、本机内存/测试闸纪律、不伪造硬门结果永不因本条放宽。
