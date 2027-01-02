@@ -303,7 +303,7 @@ test('missing/empty url() and none are ignored cleanly without broken handles', 
   assert.equal(element.complete, true);
 });
 
-test('keyed fallback entries actually load: an unusable value over a usable key decodes the key', async () => {
+test('keyed source entries load: an unusable value over a usable key decodes the key', async () => {
   // Review P2-2: normalize kept the keyed entry (src='hero.png', gradient as
   // alias) but the loader skipped it on its gradient sourceInput — the
   // resource vanished silently. It must decode the key instead.
@@ -328,7 +328,7 @@ test('keyed fallback entries actually load: an unusable value over a usable key 
   assert.deepEqual(loader.getEntries().map((e) => e.src), ['hero.png', 'card.png', 'tile.png']);
 });
 
-test('keyed string values that are unusable fall back to a usable key; objects stay strict', () => {
+test('keyed string values that are unusable use a usable key; objects stay strict', () => {
   const fromMap = normalizeImageDescriptors(new Map([
     ['hero.png', 'linear-gradient(red, blue)'],
     ['card.png', 'url()'],
@@ -361,10 +361,6 @@ test('dedup respects decode-hook identity and dimension hints (review P2-3)', as
   const callsB = [];
   const hookA = (input, descriptor) => {
     callsA.push(input);
-    // Dimension-less result: normalizeDecoded falls back to the
-    // per-descriptor width/height hints (hero.png hints are null here, so
-    // inherit a fixed size), which is exactly the path that must not
-    // share across differing hints (card.png 10x4 vs ./card.png 20x8).
     return Promise.resolve({
       image: { from: 'A', w: descriptor?.width, h: descriptor?.height },
       width: descriptor?.width ?? 8,

@@ -2,9 +2,7 @@
  * Image resource integration for the AIR1 runtime assembly.
  *
  * `options.images` descriptors are decoded through `platform.decodeImage` (or an injected
- * `options.decodeImage` / descriptor `decodeImage` hook; `options.env.decodeImage` is the fallback
- * decoder when the platform decoder is unavailable, rejects, or returns an invalid decoded image —
- * explicit descriptor / `options.decodeImage` overrides are not masked by that fallback),
+ * `options.decodeImage` / descriptor `decodeImage` hook — there is no secondary decoder fallback),
  * uploaded as RGBA8 textures through the assembly texture pipeline (`createImageTexture`), and
  * registered in a merged resource map that air-runtime's render plan uses for `<img src>` and
  * side-table image lookups.
@@ -40,8 +38,8 @@
  * to a usable key at decode time — the key decodes and publishes; it is never silently
  * skipped. Duplicate resolved URLs share the first decoded texture handle/entry only when
  * the decode contract also matches (same decode hook identity — distinct per-descriptor
- * `decodeImage` hooks are separate caller contracts — and same width/height hints, which
- * feed decoder-dimension fallbacks); every `src`/alias key of a later duplicate still
+ * `decodeImage` hooks are separate caller contracts — and same width/height hints,
+ * which are part of the texture parameters); every `src`/alias key of a later duplicate still
  * publishes to that shared entry. `load()` entries/`getStats().loaded` count every
  * descriptor including duplicates, while `getEntries()`/`getStats().pages` list only the
  * unique pages actually uploaded.
@@ -55,9 +53,10 @@
  * entries are added only for `src` keys (and aliases) the user map does not already resolve.
  * Plain object maps keep their prototype/own keys; Map maps are copied into a new Map.
  *
- * Failure semantics: decoding/upload errors resolve the load result as `{ ok: false, error }`;
- * the assembly keeps frames fail-closed (IMAGE_DECODE_FAILED) instead of drawing with missing
- * image textures. Pending loads hold scheduled frames (images-pending).
+ * Failure semantics: decoding/upload errors reject `load()` with a typed `AirAssemblyError`
+ * carrying the original failure on `cause` (ADR-037 fail-closed, no fallback decoder or
+ * `{ ok: false }` catch return); the assembly keeps frames fail-closed instead of drawing with
+ * missing image textures. Pending loads hold scheduled frames (images-pending).
  *
  * Intrinsic dimension exposure (layout `aspect-ratio: auto` and render-plan `object-fit` read
  * `naturalWidth`/`naturalHeight`, and `{ width, height }` for `getIntrinsicSize` hooks):
@@ -379,12 +378,8 @@ export function resolveImageSource(src, baseUrl) {
   if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(target)) return target;
   const base = typeof baseUrl === 'string' ? baseUrl.trim() : '';
   if (base === '' || parseUrl(base) === null) return target;
-  try {
-    const resolved = resolveUrl(target, base);
-    return resolved === null || resolved === undefined ? target : resolved;
-  } catch (_resolveError) {
-    return target;
-  }
+  const resolved = resolveUrl(target, base);
+  return resolved === null || resolved === undefined ? target : resolved;
 }
 
 function isPlainObject(value) {
@@ -392,18 +387,12 @@ function isPlainObject(value) {
 }
 
 // --- M912: pure image presentation helpers consumed by assembly / render-plan ---
-// Never-throws: every read below is safeGet-guarded and every number is funnelled
-// through finite checks, so hostile inputs (throwing getters, NaN, Infinity,
-// negative box sizes, missing natural dims) degrade to the documented fallbacks
-// (centered offsets, clipped-to-empty rects, 300x150 SVG default) instead of NaN
-// leaking into plan rects.
+// Host getters are read directly: throwing getters/coercions propagate (ADR-037),
+// while non-object or absent properties yield undefined and non-finite numbers
+// funnel through the numeric checks below.
 
 function safeGetValue(obj, key) {
-  try {
-    return obj && (typeof obj === 'object' || typeof obj === 'function') ? obj[key] : undefined;
-  } catch (_safelyIgnored) {
-    return undefined;
-  }
+  return obj && (typeof obj === 'object' || typeof obj === 'function') ? obj[key] : undefined;
 }
 
 function finiteNumberOf(value) {
@@ -478,10 +467,10 @@ export function normalizeImageRendering(value) {
 // shape `specToOffset` consumes. Percentages resolve against
 // `(content - concrete)` so 50% centers, exactly like the canonical
 // background-position formula — the adapter therefore resolves every length
-// against the per-axis free space. Invalid CSS (adapter returns null) degrades
-// to null specs and the caller falls back to centered (the CSS initial 50% 50%);
-// hostile non-parser inputs also keep finite fallbacks, while unbound-adapter
-// and `ValueCoreAdapterError` kernel faults always propagate to the caller.
+// against the per-axis free space. CSS grammar non-match (adapter returns null)
+// yields null specs and the CSS initial centered value (grammar contract);
+// unbound-adapter, `ValueCoreAdapterError` kernel faults and host getter/coercion
+// exceptions always propagate to the caller.
 
 function rethrowValueCoreAdapterError(error) {
   if (error instanceof ValueCoreAdapterError) throw error;
@@ -513,8 +502,8 @@ function parseLengthViaValueCore(text) {
 
 function resolveLengthViaValueCore(length, percentBase) {
   // The kernel length context carries an f32 percent base; a non-representable
-  // free space cannot be resolved (the caller degrades to its centered
-  // fallback). Only calc expressions consume the percent base at all.
+  // free space cannot be resolved (unresolvable calc yields null per grammar
+  // contract). Only calc expressions consume the percent base at all.
   if (length.unit === 'calc'
     && (!Number.isFinite(percentBase) || !Number.isFinite(Math.fround(percentBase)))) {
     return null;
@@ -633,13 +622,7 @@ function specsFromTokenList(tokens, contentW, contentH, concreteW, concreteH) {
 
 function specForSingleComponent(raw, axis, freeSpace) {
   if (raw === undefined || raw === null) return null;
-  let text;
-  try {
-    text = String(raw).trim();
-  } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return 'invalid';
-  }
+  const text = String(raw).trim();
   if (text === '') return null;
   const lower = text.replace(/\s+/g, ' ').toLowerCase();
   if (POSITION_KEYWORDS.has(lower)) {
@@ -687,12 +670,12 @@ function offsetsFromSpecs(xSpec, ySpec, contentW, contentH, concreteW, concreteH
  * origin) for a concrete object size inside a content box. Accepts the
  * 1/2/4-value string grammar (`left`, `top`, `40% 20%`, `10px 20px`,
  * `right 10px bottom 5%`), a token array, or `{ x, y }` / `[x, y]` specs.
- * Percentages resolve against `(content - concrete)` so 50% centers; any
- * invalid token or shape falls back to centered (the CSS initial 50% 50%).
- * Hostile content/concrete sizes degrade to 0 offsets — never NaN.
- * Parsing runs through the bound value core adapter only: an unbound adapter
- * or typed `ValueCoreAdapterError` kernel faults propagate instead of falling
- * back to centered.
+ * Percentages resolve against `(content - concrete)` so 50% centers; CSS
+ * grammar non-match resolves to centered (the CSS initial 50% 50%), a grammar
+ * contract rather than an exception fallback. Non-finite content/concrete
+ * sizes resolve to 0 free space. Parsing runs through the bound value core
+ * adapter only: an unbound adapter, `ValueCoreAdapterError` kernel faults, and
+ * throwing getters/coercions propagate instead of returning centered offsets.
  */
 // Bounded memo for the string branch of object-position resolution: per-frame
 // object-fit layout re-resolves the same object-position text against the same
@@ -719,39 +702,33 @@ function valueCoreAdapterIdentity(adapter) {
 }
 
 function computeObjectPositionOffsets(position, contentW, contentH, concreteW, concreteH) {
-  const fallback = { x: (contentW - concreteW) / 2, y: (contentH - concreteH) / 2 };
-  const centered = { offsets: fallback, resolved: false };
-  try {
-    if (position === undefined || position === null) return centered;
-    if (Array.isArray(position) || ArrayBuffer.isView(position)) {
-      const tokens = [];
-      for (let i = 0; i < position.length; i += 1) {
-        let entry;
-        try { entry = position[i]; } catch (error) { rethrowValueCoreAdapterError(error); entry = undefined; }
-        tokens.push(entry === undefined || entry === null ? '' : String(entry));
-      }
-      const specs = specsFromTokenList(tokens.filter((token) => token.trim() !== ''), contentW, contentH, concreteW, concreteH);
-      return specs
-        ? { offsets: offsetsFromSpecs(specs.xSpec, specs.ySpec, contentW, contentH, concreteW, concreteH), resolved: true }
-        : centered;
+  const initial = { x: (contentW - concreteW) / 2, y: (contentH - concreteH) / 2 };
+  const centered = { offsets: initial, resolved: false };
+  if (position === undefined || position === null) return centered;
+  if (Array.isArray(position) || ArrayBuffer.isView(position)) {
+    const tokens = [];
+    for (let i = 0; i < position.length; i += 1) {
+      const entry = position[i];
+      tokens.push(entry === undefined || entry === null ? '' : String(entry));
     }
-    if (typeof position === 'object') {
-      const xRaw = safeGetValue(position, 'x') !== undefined ? safeGetValue(position, 'x') : safeGetValue(position, '0');
-      const yRaw = safeGetValue(position, 'y') !== undefined ? safeGetValue(position, 'y') : safeGetValue(position, '1');
-      const xSpec = specForSingleComponent(xRaw, 'x', contentW - concreteW);
-      const ySpec = specForSingleComponent(yRaw, 'y', contentH - concreteH);
-      if (xSpec === 'invalid' || ySpec === 'invalid') return centered;
-      return { offsets: offsetsFromSpecs(xSpec, ySpec, contentW, contentH, concreteW, concreteH), resolved: true };
-    }
-    if (typeof position !== 'string') return centered;
-    const specs = specsFromCanonicalString(position, contentW, contentH, concreteW, concreteH);
+    const specs = specsFromTokenList(tokens.filter((token) => token.trim() !== ''), contentW, contentH, concreteW, concreteH);
     return specs
       ? { offsets: offsetsFromSpecs(specs.xSpec, specs.ySpec, contentW, contentH, concreteW, concreteH), resolved: true }
       : centered;
-  } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return centered;
   }
+  if (typeof position === 'object') {
+    const xRaw = safeGetValue(position, 'x') !== undefined ? safeGetValue(position, 'x') : safeGetValue(position, '0');
+    const yRaw = safeGetValue(position, 'y') !== undefined ? safeGetValue(position, 'y') : safeGetValue(position, '1');
+    const xSpec = specForSingleComponent(xRaw, 'x', contentW - concreteW);
+    const ySpec = specForSingleComponent(yRaw, 'y', contentH - concreteH);
+    if (xSpec === 'invalid' || ySpec === 'invalid') return centered;
+    return { offsets: offsetsFromSpecs(xSpec, ySpec, contentW, contentH, concreteW, concreteH), resolved: true };
+  }
+  if (typeof position !== 'string') return centered;
+  const specs = specsFromCanonicalString(position, contentW, contentH, concreteW, concreteH);
+  return specs
+    ? { offsets: offsetsFromSpecs(specs.xSpec, specs.ySpec, contentW, contentH, concreteW, concreteH), resolved: true }
+    : centered;
 }
 
 export function resolveObjectPositionOffsets(position, contentWidth, contentHeight, concreteWidth, concreteHeight) {
@@ -806,7 +783,7 @@ function normalizeNaturalSizeOf(natural) {
 
 /**
  * Intersect two `{ x, y, w, h }` rects. Returns a zero-size rect anchored at
- * the clamped corner when disjoint or hostile — never NaN.
+ * the clamped corner when disjoint or non-finite — never NaN.
  */
 export function intersectImageRects(a, b) {
   const ra = normalizeContentRectOf(a);
@@ -836,11 +813,12 @@ function clamp01Unit(value) {
  * (unclipped, may overflow the content box), the visible rect clipped to the
  * content box, the clip rect (content box unless a padding-box / explicit
  * clip rect is supplied), UV fractions of the visible portion, and crop
- * amounts per edge. Broken/zero natural sizes and hostile box sizes degrade
- * to a finite zero-size fallback at the content origin — no NaN, no throw.
+ * amounts per edge. Broken/zero natural sizes resolve to a zero-size rect
+ * at the content origin (broken-image contract) — no NaN.
  * `options.clipRect` wins over the content-box clip; `options.paddingBox`
  * and `options.borderRadius` are echoed as hook data for plan clipping
  * (callers may intersect the returned clip with the parent clip themselves).
+ * Throwing property getters propagate (ADR-037); non-finite numbers clamp to 0.
  */
 export function resolveObjectFitConcrete(input = {}) {
   const source = input && typeof input === 'object' ? input : {};
@@ -946,8 +924,8 @@ export function resolveObjectFitConcrete(input = {}) {
  * When nothing is determinable the CSS default replaced size for SVG is
  * 300x150 (SVG2 / CSS Sizing: width 100%=300 behaviour for auto) — returned
  * with `source: 'default'` so callers can distinguish it from authored size.
- * Never throws; hostile attribute strings (%, NaN, Infinity, negatives) are
- * treated as missing.
+ * Attribute strings outside the absolute-length grammar (%, NaN, Infinity,
+ * negatives) are treated as missing per CSS grammar; throwing getters propagate.
  */
 export function resolveSvgIntrinsicSize(input = {}) {
   const source = input && typeof input === 'object' ? input : {};
@@ -1145,7 +1123,7 @@ function normalizeImageEntry(raw, index, keySrc = null) {
 // are dropped the same way — there is no URL to fetch. Object descriptors
 // stay strict (empty src still throws INVALID_OPTIONS) because a caller
 // handing in a descriptor object meant it to be loaded. A keyed entry whose
-// string value is unusable falls back to the key when the key itself is a
+// string value is unusable uses the key as source when the key itself is a
 // usable source; the key always stays the published `src`.
 function skippableImageString(raw, keySrc) {
   if (typeof raw !== 'string') return false;
@@ -1216,9 +1194,10 @@ export function normalizeImageDescriptors(images) {
 // load images outside a virtual document (game loaders awaiting `img.decode()`
 // or attaching `onload`/`onerror`). The element-like never fires load/error
 // synchronously from the `src` setter, `decode()` always returns a Promise
-// that settles asynchronously, stale loads are generation-guarded, and every
-// public entry is never-throws on hostile input (throwing getters, Proxies,
-// Symbols, NaN dimensions degrade to an async `EncodingError` settle).
+// that settles asynchronously, stale loads are generation-guarded, loader
+// failures reject `decode()` with `EncodingError` (original failure on `cause`)
+// and fire `error`, and host option/coercion/handler exceptions propagate
+// instead of being swallowed (ADR-037).
 
 /**
  * DOMException-like decode failure (`name === 'EncodingError'`, the failure
@@ -1226,53 +1205,32 @@ export function normalizeImageDescriptors(images) {
  * `IMAGE_DECODE_FAILED` code and preserves the underlying cause.
  */
 export function createImageEncodingError(message, cause) {
-  let err;
-  try {
-    err = new Error(typeof message === 'string' && message !== '' ? message : 'image decode failed');
-  } catch (_ctorError) {
-    err = new Error('image decode failed');
-  }
-  try { err.name = 'EncodingError'; } catch (_nameError) { /* keep the default name */ }
-  try { err.code = AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED; } catch (_codeError) { /* advisory only */ }
-  if (cause !== undefined) {
-    try { err.cause = cause; } catch (_causeError) { /* advisory only */ }
-  }
+  const err = new Error(
+    typeof message === 'string' && message !== '' ? message : 'image decode failed',
+    cause !== undefined ? { cause } : undefined,
+  );
+  err.name = 'EncodingError';
+  err.code = AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED;
   return err;
 }
 
 function toEncodingError(err, fallbackMessage) {
-  try {
-    if (err && typeof err === 'object' && err.name === 'EncodingError') return err;
-  } catch (_readError) { /* fall through to wrapping */ }
-  let message = fallbackMessage;
-  try {
-    const text = errorMessage(err);
-    if (typeof text === 'string' && text !== '') message = text;
-  } catch (_messageError) { /* keep the fallback message */ }
-  return createImageEncodingError(message, err);
+  if (err instanceof Error && err.name === 'EncodingError') return err;
+  const text = errorMessage(err);
+  return createImageEncodingError(typeof text === 'string' && text !== '' ? text : fallbackMessage, err);
 }
 
 function readOptionValue(obj, key) {
-  try {
-    return obj && (typeof obj === 'object' || typeof obj === 'function') ? obj[key] : undefined;
-  } catch (_readError) {
-    return undefined;
-  }
+  return obj && (typeof obj === 'object' || typeof obj === 'function') ? obj[key] : undefined;
 }
 
 /** Accept a loader function or `{ load }` / `{ decodeImage }` / `{ loadImage }` shapes. */
 function resolveElementLoader(candidate) {
   if (typeof candidate === 'function') return candidate;
   if (!candidate || (typeof candidate !== 'object' && typeof candidate !== 'function')) return null;
-  try {
-    if (typeof candidate.load === 'function') return (src, el) => candidate.load(src, el);
-  } catch (_loadReadError) { /* try the next shape */ }
-  try {
-    if (typeof candidate.loadImage === 'function') return (src, el) => candidate.loadImage(src, el);
-  } catch (_loadImageReadError) { /* try the next shape */ }
-  try {
-    if (typeof candidate.decodeImage === 'function') return (src, el) => candidate.decodeImage(src, el);
-  } catch (_decodeReadError) { /* no usable loader */ }
+  if (typeof candidate.load === 'function') return (src, el) => candidate.load(src, el);
+  if (typeof candidate.loadImage === 'function') return (src, el) => candidate.loadImage(src, el);
+  if (typeof candidate.decodeImage === 'function') return (src, el) => candidate.decodeImage(src, el);
   return null;
 }
 
@@ -1284,12 +1242,8 @@ function elementLoaderFromOptions(options) {
 }
 
 function elementDimensionOf(value) {
-  try {
-    const n = Number(value);
-    return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : null;
-  } catch (_numberError) {
-    return null;
-  }
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : null;
 }
 
 /**
@@ -1312,10 +1266,10 @@ function elementDimensionOf(value) {
  * - The `src` setter NEVER fires `load`/`error` synchronously (not even for
  *   a synchronous loader or a same-tick resolution): completion is deferred
  *   through microtasks, so `img.src = u; img.onload = fn;` always catches it.
- * - `decode()` ALWAYS returns a Promise and never throws synchronously: it
- *   resolves `undefined` after a microtask when loaded, rejects with an
- *   `EncodingError` when broken/empty/superseded. A pending `decode()` tracks
- *   the in-flight load; reassigning `src` rejects superseded waiters.
+ * - `decode()` returns a Promise: it resolves `undefined` after a microtask
+ *   when loaded and rejects with an `EncodingError` (`cause` preserved) when
+ *   broken/empty/superseded. A pending `decode()` tracks the in-flight load;
+ *   reassigning `src` rejects superseded waiters.
  * - Exactly one of `load`/`error` fires per load generation; late completions
  *   from a superseded `src` are ignored (generation token).
  * - `complete` is false only while pending (true when loaded, broken-settled
@@ -1343,110 +1297,95 @@ export function createImageElementLike(options) {
       resolveFn = resolve;
       rejectFn = reject;
     });
-    // A failed load nobody awaited through decode() must not surface as an
-    // unhandled rejection; callers awaiting this promise still see the
-    // rejection (the catch below only marks this branch handled).
-    try { promise.catch(() => {}); } catch (_catchError) { /* advisory */ }
+    // An unawaited load failure notifies via `onerror`/`error` listeners like
+    // the DOM `HTMLImageElement`; handling rejection on a derived branch avoids
+    // an unhandled-rejection report while `promise` itself still rejects.
+    promise.then(undefined, () => {});
     return { promise, resolve: resolveFn, reject: rejectFn, settled: false };
   }
 
   function settlePendingReject(err) {
     if (pending && !pending.settled) {
       pending.settled = true;
-      try { pending.reject(err); } catch (_rejectError) { /* advisory */ }
+      pending.reject(err);
     }
   }
 
   function fire(kind, error) {
     const event = { type: kind, target: element };
-    if (kind === 'error') {
-      try { event.error = error; } catch (_eventError) { /* advisory */ }
-    }
-    let fns = [];
-    try { fns = listeners[kind].slice(); } catch (_listenersError) { fns = []; }
-    for (const fn of fns) {
-      try { fn.call(element, event); } catch (_listenerError) { /* consumer errors are isolated */ }
-    }
-    let handler;
-    try {
-      handler = kind === 'load' ? element.onload : element.onerror;
-    } catch (_handlerReadError) {
-      handler = undefined;
-    }
-    if (typeof handler === 'function') {
-      try { handler.call(element, event); } catch (_handlerError) { /* consumer errors are isolated */ }
-    }
+    if (kind === 'error') event.error = error;
+    const fns = listeners[kind].slice();
+    for (const fn of fns) fn.call(element, event);
+    const handler = kind === 'load' ? element.onload : element.onerror;
+    if (typeof handler === 'function') handler.call(element, event);
   }
 
   function finishError(gen, pend, err) {
+    if (gen !== generation) return;
+    const enc = toEncodingError(err, `image load failed: ${currentSrc}`);
+    status = 'broken';
+    naturalW = 0;
+    naturalH = 0;
+    decodedImage = null;
+    loadError = enc;
+    const toSettle = pend && !pend.settled ? pend : null;
+    if (toSettle) toSettle.settled = true;
     try {
-      if (gen !== generation) return;
-      const enc = toEncodingError(err, `image load failed: ${currentSrc}`);
-      status = 'broken';
-      naturalW = 0;
-      naturalH = 0;
-      decodedImage = null;
-      loadError = enc;
-      const toSettle = pend && !pend.settled ? pend : null;
-      if (toSettle) toSettle.settled = true;
-      // Defense-in-depth (M1050): settle this generation's decode() waiter
-      // BEFORE dispatching, so a handler that reassigns `src` (list
-      // recycling) can never retroactively reject this load's settled
-      // outcome as superseded. The invariant already held on the base code
-      // via startLoad's `status === 'pending'` guard (status is set to
-      // 'broken' above before dispatch), so the reorder is behavioral
-      // defense-in-depth rather than a fix for an observable rejection.
-      if (toSettle) {
-        try { toSettle.reject(enc); } catch (_rejectError) { /* advisory */ }
-      }
       fire('error', enc);
-    } catch (_ignored) {
-      // Never-throws discipline: load settlement must not leak into callers.
+    } catch (handlerErr) {
+      pend.reject(handlerErr);
+      return;
     }
+    if (toSettle) toSettle.reject(enc);
   }
 
   function finishLoad(gen, pend, rawDecoded) {
+    if (gen !== generation) return;
+    let decodedFields;
     try {
-      if (gen !== generation) return;
       if (!rawDecoded || typeof rawDecoded !== 'object') {
-        finishError(gen, pend, createImageEncodingError(`image decode returned no decoded image for ${currentSrc}`));
-        return;
+        throw new Error(`image decode returned no decoded image for ${currentSrc}`);
       }
-      const widthRaw = safeGetValue(rawDecoded, 'width') !== undefined && safeGetValue(rawDecoded, 'width') !== null
-        ? safeGetValue(rawDecoded, 'width')
-        : safeGetValue(rawDecoded, 'naturalWidth');
-      const heightRaw = safeGetValue(rawDecoded, 'height') !== undefined && safeGetValue(rawDecoded, 'height') !== null
-        ? safeGetValue(rawDecoded, 'height')
-        : safeGetValue(rawDecoded, 'naturalHeight');
+      const widthRaw = rawDecoded.width !== undefined && rawDecoded.width !== null
+        ? rawDecoded.width
+        : rawDecoded.naturalWidth;
+      const heightRaw = rawDecoded.height !== undefined && rawDecoded.height !== null
+        ? rawDecoded.height
+        : rawDecoded.naturalHeight;
       const width = elementDimensionOf(widthRaw);
       const height = elementDimensionOf(heightRaw);
       if (width === null || height === null || width <= 0 || height <= 0) {
-        finishError(gen, pend, createImageEncodingError(
-          `image decode returned invalid dimensions for ${currentSrc}`,
-        ));
-        return;
+        throw new Error(`image decode returned invalid dimensions for ${currentSrc}`);
       }
-      let image = safeGetValue(rawDecoded, 'image');
-      if (image === undefined || image === null) image = safeGetValue(rawDecoded, 'source');
+      let image = rawDecoded.image;
+      if (image === undefined || image === null) image = rawDecoded.source;
       if (image === undefined || image === null) image = rawDecoded;
-      status = 'loaded';
-      naturalW = width;
-      naturalH = height;
-      loadError = null;
-      decodedImage = { image, width, height, naturalWidth: width, naturalHeight: height, src: currentSrc };
-      const toSettle = pend && !pend.settled ? pend : null;
-      if (toSettle) toSettle.settled = true;
-      // Defense-in-depth (see finishError): settle before dispatch so a
-      // load handler swapping `src` can never retroactively reject this
-      // successful load's decode() waiter (already guaranteed on base by
-      // the status==='pending' supersede guard; kept as belt-and-braces).
-      if (toSettle) {
-        try { toSettle.resolve(undefined); } catch (_resolveError) { /* advisory */ }
-      }
-      fire('load');
+      decodedFields = { image, width, height };
     } catch (err) {
-      try { finishError(gen, pend, err); } catch (_ignored) { /* never-throws */ }
+      finishError(gen, pend, err);
+      return;
     }
+    status = 'loaded';
+    naturalW = decodedFields.width;
+    naturalH = decodedFields.height;
+    loadError = null;
+    decodedImage = {
+      image: decodedFields.image,
+      width: decodedFields.width,
+      height: decodedFields.height,
+      naturalWidth: decodedFields.width,
+      naturalHeight: decodedFields.height,
+      src: currentSrc,
+    };
+    const toSettle = pend && !pend.settled ? pend : null;
+    if (toSettle) toSettle.settled = true;
+    try {
+      fire('load');
+    } catch (handlerErr) {
+      pend.reject(handlerErr);
+      return;
+    }
+    if (toSettle) toSettle.resolve(undefined);
   }
 
   function startLoad(srcValue, previousSrc) {
@@ -1477,44 +1416,21 @@ export function createImageElementLike(options) {
         finishError(gen, pend, createImageEncodingError(`no image decoder available for ${srcValue}`));
         return;
       }
-      let result;
-      try {
-        result = loader(srcValue, element);
-      } catch (err) {
-        finishError(gen, pend, err);
-        return;
-      }
-      let wrapped;
-      try {
-        wrapped = Promise.resolve(result);
-      } catch (err) {
-        finishError(gen, pend, err);
-        return;
-      }
-      wrapped.then(
-        (decoded) => { if (gen === generation) finishLoad(gen, pend, decoded); },
-        (err) => { if (gen === generation) finishError(gen, pend, err); },
-      );
+      Promise.resolve()
+        .then(() => loader(srcValue, element))
+        .then(
+          (decoded) => { if (gen === generation) finishLoad(gen, pend, decoded); },
+          (err) => { if (gen === generation) finishError(gen, pend, err); },
+        );
     };
     // Microtask deferral: neither the setter nor a synchronous loader may
     // fire load/error inside the `src = ...` assignment itself, so a handler
     // attached on the next line always catches the completion.
-    Promise.resolve().then(() => {
-      try {
-        runLoader();
-      } catch (err) {
-        if (gen === generation) finishError(gen, pend, err);
-      }
-    });
+    Promise.resolve().then(runLoader);
   }
 
   function setSrcValue(value) {
-    let next = '';
-    try {
-      next = value === null || value === undefined ? '' : String(value);
-    } catch (_stringError) {
-      next = '';
-    }
+    const next = value === null || value === undefined ? '' : String(value);
     if (next === currentSrc && (status === 'loaded' || status === 'pending')) return;
     const previousSrc = currentSrc;
     currentSrc = next;
@@ -1535,45 +1451,36 @@ export function createImageElementLike(options) {
   }
 
   function decode() {
-    try {
-      if (status === 'loaded') {
-        return Promise.resolve().then(() => undefined);
-      }
-      if (status === 'empty') {
-        return Promise.resolve().then(() => {
-          throw createImageEncodingError('image decode failed: no src');
-        });
-      }
-      if (status === 'broken') {
-        const enc = loadError || createImageEncodingError(`image decode failed: ${currentSrc}`);
-        return Promise.resolve().then(() => { throw enc; });
-      }
-      if (pending && !pending.settled) return pending.promise;
+    if (status === 'loaded') {
+      return Promise.resolve().then(() => undefined);
+    }
+    if (status === 'empty') {
       return Promise.resolve().then(() => {
-        throw createImageEncodingError('image decode failed: load not settled');
+        throw createImageEncodingError('image decode failed: no src');
       });
-    } catch (err) {
-      const enc = toEncodingError(err, 'image decode failed');
+    }
+    if (status === 'broken') {
+      const enc = loadError || createImageEncodingError(`image decode failed: ${currentSrc}`);
       return Promise.resolve().then(() => { throw enc; });
     }
+    if (pending && !pending.settled) return pending.promise;
+    return Promise.resolve().then(() => {
+      throw createImageEncodingError('image decode failed: load not settled');
+    });
   }
 
   function addElementListener(kind, fn) {
-    try {
-      const key = typeof kind === 'string' ? kind : String(kind);
-      if (key !== 'load' && key !== 'error') return;
-      if (typeof fn !== 'function') return;
-      if (!listeners[key].includes(fn)) listeners[key].push(fn);
-    } catch (_listenerError) { /* never-throws */ }
+    const key = typeof kind === 'string' ? kind : String(kind);
+    if (key !== 'load' && key !== 'error') return;
+    if (typeof fn !== 'function') return;
+    if (!listeners[key].includes(fn)) listeners[key].push(fn);
   }
 
   function removeElementListener(kind, fn) {
-    try {
-      const key = typeof kind === 'string' ? kind : String(kind);
-      if (key !== 'load' && key !== 'error') return;
-      const index = listeners[key].indexOf(fn);
-      if (index >= 0) listeners[key].splice(index, 1);
-    } catch (_listenerError) { /* never-throws */ }
+    const key = typeof kind === 'string' ? kind : String(kind);
+    if (key !== 'load' && key !== 'error') return;
+    const index = listeners[key].indexOf(fn);
+    if (index >= 0) listeners[key].splice(index, 1);
   }
 
   const element = {
@@ -1668,8 +1575,6 @@ function containerHasKey(container, isMap, key) {
  * @param {*} [options.resourceMap] user resourceMap to merge with
  * @param {function} [options.decodeImage] assembly-level decode override (input, descriptor?) => Promise<{image,width,height}>
  * @param {string} [options.baseUrl] base URL for resolving relative string image sources
- * @param {object} [options.env] injected host env; `env.decodeImage(input)` is the fallback decoder
- * @param {function} [options.envDecodeImage] direct fallback decoder alias for `env.decodeImage`
  * @returns {object} loader facade
  */
 export function createImageResourceLoader(options = {}) {
@@ -1679,10 +1584,6 @@ export function createImageResourceLoader(options = {}) {
   const texturePipeline = opts.texturePipeline || null;
   const decodeOverride = typeof opts.decodeImage === 'function' ? opts.decodeImage : null;
   const baseUrl = typeof opts.baseUrl === 'string' && opts.baseUrl.trim() !== '' ? opts.baseUrl.trim() : null;
-  const envOption = opts.env && typeof opts.env === 'object' ? opts.env : null;
-  const envDecode = envOption && typeof envOption.decodeImage === 'function'
-    ? (input) => envOption.decodeImage(input)
-    : (typeof opts.envDecodeImage === 'function' ? (input) => opts.envDecodeImage(input) : null);
 
   const elementLoader = (src, el) => decodeDescriptorForElement(src, el);
 
@@ -1690,12 +1591,7 @@ export function createImageResourceLoader(options = {}) {
   // `decodeImage` or `loader`, function or {load}/{decodeImage} object)
   // wins over the assembly decoder; otherwise elements route through it.
   const createElement = (imageOptions) => {
-    let base = {};
-    try {
-      base = imageOptions && typeof imageOptions === 'object' ? { ...imageOptions } : {};
-    } catch (_spreadError) {
-      base = {};
-    }
+    const base = imageOptions && typeof imageOptions === 'object' ? { ...imageOptions } : {};
     const explicitLoader = elementLoaderFromOptions(imageOptions);
     return createImageElementLike({
       ...base,
@@ -1720,16 +1616,12 @@ export function createImageResourceLoader(options = {}) {
   const merged = createMergedContainer(opts.resourceMap);
   // M821: mark the live merged container so the assembly svg loader can
   // reuse it by identity (its descriptor entries publish asynchronously).
-  try {
-    Object.defineProperty(merged.container, '__airAssemblyImageMap', {
-      value: true,
-      enumerable: false,
-      configurable: true,
-      writable: true,
-    });
-  } catch (_markError) {
-    // A frozen container simply keeps the pre-M821 copy behaviour.
-  }
+  Object.defineProperty(merged.container, '__airAssemblyImageMap', {
+    value: true,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
   let disposed = false;
   let loadStarted = false;
   let loadedCount = 0;
@@ -1762,10 +1654,10 @@ export function createImageResourceLoader(options = {}) {
     if (typeof descriptor.sourceInput === 'string' && descriptor.sourceInput.trim() !== '') {
       const resolved = resolveImageSource(descriptor.sourceInput, baseUrl);
       if (!isEmptyImageSource(resolved)) return resolved;
-      // Keyed fallback: normalize keeps a usable key as `src` when the string
-      // value is unusable (gradient/`none`/empty `url()`), with the stored
-      // value retained as an alias. Such a descriptor must still decode its
-      // key — never be silently skipped by `descriptorHasFetchableSource`.
+      // Keyed source selection: normalize keeps a usable key as `src` when
+      // the string value is unusable (gradient/`none`/empty `url()`), with
+      // the stored value retained as an alias. Such a descriptor decodes its
+      // key — never skipped by `descriptorHasFetchableSource`.
       if (typeof descriptor.src === 'string' && !isEmptyImageSource(descriptor.src)) {
         return resolveImageSource(descriptor.src, baseUrl);
       }
@@ -1785,8 +1677,8 @@ export function createImageResourceLoader(options = {}) {
     if (descriptor.bytes !== null && descriptor.bytes !== undefined) return true;
     if (typeof descriptor.sourceInput === 'string' && descriptor.sourceInput.trim() !== '') {
       if (!isEmptyImageSource(descriptor.sourceInput)) return true;
-      // Keyed fallback (see decodeInputOf): an unusable string value over a
-      // usable key decodes the key instead of vanishing silently.
+      // Keyed source selection (see decodeInputOf): an unusable string value
+      // over a usable key decodes the key.
       return typeof descriptor.src === 'string' && !isEmptyImageSource(descriptor.src);
     }
     return typeof descriptor.src === 'string' && !isEmptyImageSource(descriptor.src);
@@ -1795,12 +1687,11 @@ export function createImageResourceLoader(options = {}) {
   // Dedup key for sharing one decoded texture across descriptors: the decode
   // input (bytes by identity, pre-decoded image by identity, otherwise the
   // resolved URL string) plus the decode contract (hook identity) and the
-  // texture parameters that change sampling / dimension fallbacks. A
+  // texture parameters that change sampling / declared dimensions. A
   // distinct per-descriptor `decodeImage` hook — or one descriptor carrying
   // the hook where another relies on platform decoding — is an explicit
-  // caller contract and never shares; differing width/height hints (used
-  // when a decoder returns no dimensions) likewise load separately. Only
-  // the outcome (one texture, one entry object) is shared.
+  // caller contract and never shares; differing width/height hints likewise
+  // load separately. Only the outcome (one texture, one entry object) is shared.
   function dedupKeyOf(descriptor) {
     const parts = [];
     const keyParts = {};
@@ -1847,10 +1738,10 @@ export function createImageResourceLoader(options = {}) {
     const image = explicitImage !== null ? explicitImage : (hasRawData ? null : decoded);
     const widthRaw = decoded.width !== undefined && decoded.width !== null
       ? decoded.width
-      : (decoded.naturalWidth !== undefined && decoded.naturalWidth !== null ? decoded.naturalWidth : descriptor.width);
+      : (decoded.naturalWidth !== undefined && decoded.naturalWidth !== null ? decoded.naturalWidth : undefined);
     const heightRaw = decoded.height !== undefined && decoded.height !== null
       ? decoded.height
-      : (decoded.naturalHeight !== undefined && decoded.naturalHeight !== null ? decoded.naturalHeight : descriptor.height);
+      : (decoded.naturalHeight !== undefined && decoded.naturalHeight !== null ? decoded.naturalHeight : undefined);
     const width = Math.trunc(Number(widthRaw));
     const height = Math.trunc(Number(heightRaw));
     if (!image && !data) throw new Error('decoded image has neither image handle nor pixel data');
@@ -1861,8 +1752,7 @@ export function createImageResourceLoader(options = {}) {
   }
 
   async function decodeDescriptorForElement(src, el) {
-    let srcText = '';
-    try { srcText = src === null || src === undefined ? '' : String(src); } catch (_srcError) { srcText = ''; }
+    const srcText = src === null || src === undefined ? '' : String(src);
     if (isEmptyImageSource(srcText)) {
       throw createImageEncodingError(`image decode failed: no fetchable image source for ${srcText}`);
     }
@@ -1887,36 +1777,42 @@ export function createImageResourceLoader(options = {}) {
 
   async function decodeDescriptor(descriptor) {
     if (descriptor.image !== null) {
+      if (!Number.isInteger(descriptor.width) || descriptor.width <= 0
+        || !Number.isInteger(descriptor.height) || descriptor.height <= 0) {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED,
+          `pre-decoded descriptor ${descriptor.src} has invalid dimensions`,
+        );
+      }
       return { image: descriptor.image, data: null, width: descriptor.width, height: descriptor.height };
     }
-    const primary = primaryDecoderFor(descriptor);
-    const envFallbackAllowed = !primary || primary.source === 'platform';
-    const fallback = envDecode && envFallbackAllowed ? envDecode : null;
-    if (!primary && !fallback) throw new Error('platform.decodeImage is not available');
+    let primary;
+    try {
+      primary = primaryDecoderFor(descriptor);
+    } catch (err) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED,
+        `image decoder lookup failed for ${descriptor.src}: ${errorMessage(err)}`,
+        { cause: err, src: descriptor.src },
+      );
+    }
+    if (!primary) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED,
+        `platform.decodeImage is not available for ${descriptor.src}`,
+        { src: descriptor.src },
+      );
+    }
     const input = decodeInputOf(descriptor);
-    let decoded = null;
-    let primaryError = null;
-    if (primary) {
-      try {
-        decoded = normalizeDecoded(await primary.decode(input), descriptor);
-      } catch (err) {
-        primaryError = err;
-      }
+    try {
+      return normalizeDecoded(await primary.decode(input), descriptor);
+    } catch (err) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED,
+        `image decode failed for ${descriptor.src}: ${errorMessage(err)}`,
+        { cause: err, src: descriptor.src },
+      );
     }
-    if (decoded === null && fallback) {
-      try {
-        decoded = normalizeDecoded(await fallback(input), descriptor);
-      } catch (fallbackError) {
-        if (primaryError) {
-          const combined = new Error(`${errorMessage(primaryError)}; env.decodeImage fallback failed: ${errorMessage(fallbackError)}`);
-          combined.cause = fallbackError;
-          throw combined;
-        }
-        throw fallbackError;
-      }
-    }
-    if (decoded === null) throw primaryError || new Error('platform.decodeImage is not available');
-    return decoded;
   }
 
   async function run() {
@@ -1939,18 +1835,7 @@ export function createImageResourceLoader(options = {}) {
       }
       const page = IMAGE_PAGE_BASE + nextPage;
       nextPage += 1;
-      let decoded;
-      try {
-        decoded = await decodeDescriptor(descriptor);
-      } catch (err) {
-        return {
-          ok: false,
-          failedSrc: descriptor.src,
-          entries: created,
-          message: `image descriptor #${i} (${descriptor.src}) decode failed: ${errorMessage(err)}`,
-          cause: err,
-        };
-      }
+      const decoded = await decodeDescriptor(descriptor);
       if (disposed) return { ok: false, disposed: true, entries: created };
       try {
         if (!texturePipeline || typeof texturePipeline.createImageTexture !== 'function') {
@@ -1969,13 +1854,11 @@ export function createImageResourceLoader(options = {}) {
           wrap: descriptor.wrap,
         });
       } catch (err) {
-        return {
-          ok: false,
-          failedSrc: descriptor.src,
-          entries: created,
-          message: `image descriptor #${i} (${descriptor.src}) texture upload failed: ${errorMessage(err)}`,
-          cause: err,
-        };
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED,
+          `image descriptor #${i} (${descriptor.src}) texture upload failed: ${errorMessage(err)}`,
+          { cause: err, src: descriptor.src, stage: 'texture-upload' },
+        );
       }
       if (disposed) return { ok: false, disposed: true, entries: created };
       const entry = Object.freeze({
