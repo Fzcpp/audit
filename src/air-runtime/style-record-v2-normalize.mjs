@@ -1807,8 +1807,8 @@ function isDeeplyFrozenDataGraphOnce(value, trail, state) {
   if (value === null || typeof value !== 'object') return typeof value !== 'function';
   if (DEEP_FROZEN_DATA_GRAPH.has(value)) return true;
   if (!Object.isFrozen(value)) return false;
-  if (ArrayBuffer.isView(value)) return false;
   if (!Array.isArray(value)) {
+    if (ArrayBuffer.isView(value)) return false;
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) return false;
   }
@@ -1822,7 +1822,6 @@ function isDeeplyFrozenDataGraphOnce(value, trail, state) {
     for (let i = 0; i < keys.length; i += 1) {
       const desc = Object.getOwnPropertyDescriptor(value, keys[i]);
       if (desc === undefined || !('value' in desc)) return false;
-      if (desc.get !== undefined || desc.set !== undefined) return false;
       if (!isDeeplyFrozenDataGraphOnce(desc.value, trail, state)) return false;
     }
     if (!state.cyclic) DEEP_FROZEN_DATA_GRAPH.add(value);
@@ -1835,6 +1834,7 @@ function isDeeplyFrozenDataGraphOnce(value, trail, state) {
 function isDeeplyFrozenDataGraph(value) {
   if (value === null || typeof value !== 'object') return false;
   if (DEEP_FROZEN_DATA_GRAPH.has(value)) return true;
+  if (!Object.isFrozen(value)) return false;
   if (!isDeeplyFrozenDataGraphOnce(value, new Set(), { cyclic: false })) return false;
   DEEP_FROZEN_DATA_GRAPH.add(value);
   return true;
