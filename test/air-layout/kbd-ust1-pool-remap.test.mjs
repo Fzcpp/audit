@@ -21,6 +21,26 @@ import {
   getStyleRecordV2Interner,
   styleRecordV2TablesState,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+
+const INLINE_ADAPTER = createInlineCoreAdapter((() => {
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(readFileSync(
+    fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
+  ))), {});
+  return { exports: instance.exports, memory: instance.exports.memory };
+})());
+let priorInlineProvider = null;
+test.before(() => {
+  priorInlineProvider = getInlineCoreAdapterProvider();
+  setInlineCoreAdapterProvider(INLINE_ADAPTER);
+});
+test.after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+});
 
 const VP = { width: 800, height: 600 };
 const WASM_BYTES = new Uint8Array(readFileSync(
@@ -192,7 +212,9 @@ test('M719: non-string kernel pool entries keep the existing missing-id failure'
       assert.throws(
         () => engine.layoutTree(doc.documentElement, ctx),
         (err) => err instanceof RangeError
-          && /UST1 stringPools\.fontFamilies\[1\] is missing/.test(err.message),
+          && /UST1 stringPools\.fontFamilies\[1\] is missing/.test(err.message)
+          || (err instanceof Error && err.name === 'LayoutEngineError' && err.cause instanceof RangeError
+            && /UST1 stringPools\.fontFamilies\[1\] is missing/.test(err.cause.message)),
         'non-string pool entries are not used as strings',
       );
     } finally {

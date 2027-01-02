@@ -109,7 +109,11 @@ test('M618 G6: multi-rect edge cases - empty, invalid entries, DOMRectList-like,
   ];
   assert.equal(s.hit(105, 5, { getLayoutOf: () => clipped }), null, 'first-rect clipRect still gates the node');
   assert.equal(s.hit(5, 5, { getLayoutOf: () => clipped }).target, m, 'point inside clip hits via second fragment');
-  assert.equal(s.hit(5, 5, { getLayoutOf: () => { throw new Error('layout'); } }), null, 'throwing layout provider isolated to a miss');
+  assert.throws(
+    () => s.hit(5, 5, { getLayoutOf: () => { throw new Error('layout'); } }),
+    (err) => err instanceof Error && err.message === 'layout',
+    'throwing layout provider propagates instead of being isolated to a miss',
+  );
 });
 
 test('M618 G6: perf guard - 1200 nodes x 3 fragments stay near-linear', () => {
@@ -158,7 +162,7 @@ test('M618 G3: nested boxExtras.transformOrigin is honored by hit testing', () =
   assert.deepEqual(info.origin, { x: 0, y: 0 }, 'readStyleTransform surfaces nested origin');
 });
 
-test('M618 G3: boxExtrasOf callback supplies origin; inline origin wins; throwing provider isolated', () => {
+test('M618 G3: boxExtrasOf callback supplies origin; inline origin wins; throwing provider propagates', () => {
   const s = hitScene();
   s.d.body.innerHTML = '<div id="b"></div>';
   const b = s.d.getElementById('b');
@@ -171,8 +175,16 @@ test('M618 G3: boxExtrasOf callback supplies origin; inline origin wins; throwin
   assert.equal(s.hit(20, 20, extras).target, b, 'inline origin beats callback origin');
   assert.equal(s.hit(-20, 20, extras), null, 'callback origin must not leak past inline origin');
   s.style(b, { transform: 'rotate(90deg)' });
-  assert.equal(s.hit(20, 20, { boxExtrasOf: () => { throw new Error('extras'); } }).target, b, 'throwing extras provider falls back to center origin');
-  assert.equal(s.hit(-20, 20, { boxExtrasOf: () => { throw new Error('extras'); } }), null);
+  assert.throws(
+    () => s.hit(20, 20, { boxExtrasOf: () => { throw new Error('extras'); } }),
+    (err) => err instanceof Error && err.message === 'extras',
+    'throwing extras provider propagates instead of falling back to center origin',
+  );
+  assert.throws(
+    () => s.hit(-20, 20, { boxExtrasOf: () => { throw new Error('extras'); } }),
+    (err) => err instanceof Error && err.message === 'extras',
+    'throwing extras provider propagates on reverse side too',
+  );
   const styles = new Map();
   const h = makeHarness({
     bridge: {

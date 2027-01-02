@@ -1164,8 +1164,12 @@ test('KT12 fault injection: wrapped exports fail closed with typed errors and ne
     try {
       assert.throws(
         () => engine.layoutTree(root(), { viewport: { width: 600, height: 400 } }),
-        (err) => err instanceof Error && err.message === 'injected set_tree boom',
-        'throwing export wrapper propagates instead of silent success',
+        (err) => err instanceof Error
+          && err.name === 'LayoutEngineError'
+          && err.code === 'LAYOUT_ENGINE_FAILURE'
+          && err.cause instanceof Error
+          && err.cause.message === 'injected set_tree boom',
+        'throwing export wrapper fails closed with typed LayoutEngineError carrying original cause',
       );
     } finally {
       engine.dispose();

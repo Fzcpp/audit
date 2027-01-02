@@ -25,6 +25,11 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 
 const CORE_V5_INSTANCE = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
@@ -37,13 +42,20 @@ const VALUE_CORE_ADAPTER = createValueCoreAdapter({
   memory: CORE_V5_INSTANCE.exports.memory,
 });
 const PRIOR_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+const INLINE_CORE_ADAPTER = createInlineCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const PRIOR_INLINE_CORE_PROVIDER = getInlineCoreAdapterProvider();
 
 before(() => {
   setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
+  setInlineCoreAdapterProvider(INLINE_CORE_ADAPTER);
 });
 
 after(() => {
   setValueCoreAdapterProvider(PRIOR_VALUE_CORE_PROVIDER ?? null);
+  setInlineCoreAdapterProvider(PRIOR_INLINE_CORE_PROVIDER ?? null);
 });
 
 const VP1000 = { width: 1000, height: 900, dpr: 1 };
