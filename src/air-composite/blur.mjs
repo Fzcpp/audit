@@ -2241,7 +2241,8 @@ export function createCompositePrograms(gl) {
   if (typeof gl.attachShader !== 'function' || typeof gl.shaderSource !== 'function') {
     return null;
   }
-  const entries = compileAndLinkCompositePrograms(gl);
+  const prewarmed = takePrewarmedCompositeEntries(gl);
+  const entries = prewarmed || compileAndLinkCompositePrograms(gl);
   const programs = {
     copy: null,
     gaussianH: null,
@@ -2259,6 +2260,264 @@ export function createCompositePrograms(gl) {
   seedPremultiplyDefaults(gl, programs);
   PROGRAM_CACHE.set(gl, programs);
   return programs;
+}
+
+const COMPOSITE_PREWARM_STATES = new WeakMap();
+const COMPOSITE_PREWARM_POLL_MS = 16;
+const COMPOSITE_PREWARM_TIMEOUT_MS = 1500;
+const COMPOSITE_PREWARM_SYMBOL = Symbol.for('air.composite.startPrewarm');
+
+function prewarmNow() {
+  return typeof Date !== 'undefined' && typeof Date.now === 'function' ? Date.now() : 0;
+}
+
+function prewarmTimers() {
+  const scope = typeof globalThis !== 'undefined' ? globalThis : null;
+  if (!scope || typeof scope.setTimeout !== 'function' || typeof scope.clearTimeout !== 'function') return null;
+  return {
+    setTimeoutFn: scope.setTimeout.bind(scope),
+    clearTimeoutFn: scope.clearTimeout.bind(scope),
+  };
+}
+
+const COMPOSITE_PREWARM_ATTEMPTED = new WeakSet();
+
+function clearCompositePrewarmTimer(state) {
+  if (state.timerId !== null) {
+    const id = state.timerId;
+    state.timerId = null;
+    try { state.clearTimeoutFn(id); } catch { /* best-effort timer cancellation */ }
+  }
+}
+
+function releaseCompositePrewarmShaders(gl, state) {
+  const shaders = state.shaders;
+  for (let i = 0; i < shaders.length; i += 1) {
+    try { callIf(gl, 'deleteShader', shaders[i]); } catch { /* best-effort cleanup */ }
+  }
+  state.shaders.length = 0;
+}
+
+function cleanupCompositePrewarm(state) {
+  const gl = state.gl;
+  clearCompositePrewarmTimer(state);
+  releaseCompositePrewarmShaders(gl, state);
+  const entries = state.entries;
+  for (let i = 0; i < entries.length; i += 1) {
+    const program = entries[i].program;
+    entries[i].program = null;
+    if (program) {
+      try { callIf(gl, 'deleteProgram', program); } catch { /* best-effort cleanup */ }
+    }
+  }
+  state.programsByKey = Object.create(null);
+}
+
+function cancelCompositePrewarm(gl, state, status) {
+  if (state.consumed) return;
+  COMPOSITE_PREWARM_STATES.delete(gl);
+  state.status = status || 'failed';
+  cleanupCompositePrewarm(state);
+}
+
+function finishCompositePrewarmIfReady(gl, state) {
+  const entries = state.entries;
+  if (entries.length !== COMPOSITE_PROGRAM_SPECS.length) return false;
+  const programsByKey = Object.create(null);
+  for (let i = 0; i < entries.length; i += 1) {
+    if (!entries[i].complete || !entries[i].program || entries[i].key !== COMPOSITE_PROGRAM_SPECS[i][0]) return false;
+    programsByKey[entries[i].key] = entries[i].program;
+  }
+  clearCompositePrewarmTimer(state);
+  releaseCompositePrewarmShaders(gl, state);
+  state.programsByKey = programsByKey;
+  state.remaining = 0;
+  state.status = 'ready';
+  return true;
+}
+
+function advanceCompositePrewarm(gl, state) {
+  for (let i = 0; i < state.entries.length; i += 1) {
+    const entry = state.entries[i];
+    if (entry.complete) continue;
+    if (gl.getProgramParameter(entry.program, state.completionPname) === true) {
+      if (gl.getProgramParameter(entry.program, enumOf(gl, 'LINK_STATUS')) === false) {
+        cancelCompositePrewarm(gl, state, 'failed');
+        return false;
+      }
+      entry.complete = true;
+      state.remaining -= 1;
+    }
+  }
+  return state.remaining === 0 ? finishCompositePrewarmIfReady(gl, state) : state.status === 'pending';
+}
+
+function scheduleCompositePrewarmTick(gl, state) {
+  const id = state.setTimeoutFn(() => pollCompositePrewarm(gl, state), state.pollIntervalMs);
+  state.timerId = id;
+  if (id && typeof id.unref === 'function') {
+    try { id.unref(); } catch { /* best-effort unref */ }
+  }
+}
+
+function pollCompositePrewarm(gl, state) {
+  state.timerId = null;
+  if (state.consumed || state.status !== 'pending') return;
+  if (state.nowFn() - state.startedAt >= state.timeoutMs) {
+    cancelCompositePrewarm(gl, state, 'failed');
+    return;
+  }
+  try {
+    if (advanceCompositePrewarm(gl, state) && state.status === 'pending') {
+      scheduleCompositePrewarmTick(gl, state);
+    }
+  } catch {
+    cancelCompositePrewarm(gl, state, 'failed');
+  }
+}
+
+function takePrewarmedCompositeEntries(gl) {
+  const state = COMPOSITE_PREWARM_STATES.get(gl);
+  if (!state || state.consumed) return null;
+  if (state.status === 'pending') {
+    try {
+      advanceCompositePrewarm(gl, state);
+    } catch {
+      cancelCompositePrewarm(gl, state, 'failed');
+    }
+  }
+  if (state.status !== 'ready') {
+    if (state.status === 'pending') cancelCompositePrewarm(gl, state, 'failed');
+    return null;
+  }
+  const programsByKey = state.programsByKey;
+  const entries = COMPOSITE_PROGRAM_SPECS.map(([key]) => ({ key, program: programsByKey[key] }));
+  for (let i = 0; i < entries.length; i += 1) {
+    if (!entries[i].program) {
+      cancelCompositePrewarm(gl, state, 'failed');
+      return null;
+    }
+  }
+  state.consumed = true;
+  state.status = 'consumed';
+  COMPOSITE_PREWARM_STATES.delete(gl);
+  state.entries.length = 0;
+  state.programsByKey = Object.create(null);
+  return entries;
+}
+
+function releaseCompositePrewarmRef(gl) {
+  try {
+    const state = COMPOSITE_PREWARM_STATES.get(gl);
+    if (!state || state.consumed) return;
+    state.refs -= 1;
+    if (state.refs <= 0) cancelCompositePrewarm(gl, state, 'cancelled');
+  } catch {
+    // best-effort cleanup on pipeline dispose
+  }
+}
+
+function startCompositePrewarm(gl, options = {}) {
+  try {
+    if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return false;
+    if (PROGRAM_CACHE.has(gl)) return false;
+    const existing = COMPOSITE_PREWARM_STATES.get(gl);
+    if (existing && !existing.consumed && (existing.status === 'pending' || existing.status === 'ready')) {
+      existing.refs += 1;
+      return true;
+    }
+    if (COMPOSITE_PREWARM_ATTEMPTED.has(gl)) return false;
+    if (typeof gl.getExtension !== 'function') return false;
+    for (const method of ['createProgram', 'createShader', 'shaderSource', 'compileShader', 'attachShader', 'linkProgram', 'getProgramParameter']) {
+      if (typeof gl[method] !== 'function') return false;
+    }
+    for (let i = 0; i < COMPOSITE_PROGRAM_SPECS.length; i += 1) {
+      const spec = COMPOSITE_PROGRAM_SPECS[i];
+      if (typeof spec[1] !== 'string' || spec[1] === '' || typeof spec[2] !== 'string' || spec[2] === '') return false;
+    }
+    const opts = options && typeof options === 'object' ? options : {};
+    const timers = prewarmTimers();
+    const setTimeoutFn = typeof opts.setTimeoutFn === 'function' ? opts.setTimeoutFn : (timers && timers.setTimeoutFn);
+    const clearTimeoutFn = typeof opts.clearTimeoutFn === 'function' ? opts.clearTimeoutFn : (timers && timers.clearTimeoutFn);
+    if (typeof setTimeoutFn !== 'function' || typeof clearTimeoutFn !== 'function') return false;
+
+    let ext = null;
+    try { ext = gl.getExtension('KHR_parallel_shader_compile'); } catch { ext = null; }
+    if (!ext || ext.COMPLETION_STATUS_KHR === undefined || ext.COMPLETION_STATUS_KHR === null) return false;
+
+    const state = {
+      gl,
+      status: 'pending',
+      consumed: false,
+      refs: 1,
+      programsByKey: Object.create(null),
+      entries: [],
+      shaders: [],
+      timerId: null,
+      remaining: COMPOSITE_PROGRAM_SPECS.length,
+      startedAt: 0,
+      timeoutMs: typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+        ? opts.timeoutMs
+        : COMPOSITE_PREWARM_TIMEOUT_MS,
+      pollIntervalMs: typeof opts.pollIntervalMs === 'number' && Number.isFinite(opts.pollIntervalMs) && opts.pollIntervalMs > 0
+        ? opts.pollIntervalMs
+        : COMPOSITE_PREWARM_POLL_MS,
+      completionPname: ext.COMPLETION_STATUS_KHR,
+      nowFn: typeof opts.now === 'function' ? opts.now : prewarmNow,
+      setTimeoutFn,
+      clearTimeoutFn,
+    };
+    state.startedAt = state.nowFn();
+    COMPOSITE_PREWARM_ATTEMPTED.add(gl);
+    COMPOSITE_PREWARM_STATES.set(gl, state);
+
+    try {
+      for (let i = 0; i < COMPOSITE_PROGRAM_SPECS.length; i += 1) {
+        const [key, fragmentSource, vertexSource] = COMPOSITE_PROGRAM_SPECS[i];
+        const program = gl.createProgram();
+        const entry = { key, program, complete: false };
+        state.entries.push(entry);
+        if (!program) throw new Error('prewarm createProgram returned null');
+        const vs = gl.createShader(enumOf(gl, 'VERTEX_SHADER'));
+        if (!vs) throw new Error('prewarm createShader vs returned null');
+        state.shaders.push(vs);
+        gl.shaderSource(vs, vertexSource);
+        gl.compileShader(vs);
+        const fs = gl.createShader(enumOf(gl, 'FRAGMENT_SHADER'));
+        if (!fs) throw new Error('prewarm createShader fs returned null');
+        state.shaders.push(fs);
+        gl.shaderSource(fs, fragmentSource);
+        gl.compileShader(fs);
+        gl.attachShader(program, vs);
+        gl.attachShader(program, fs);
+        gl.linkProgram(program);
+      }
+      scheduleCompositePrewarmTick(gl, state);
+      return true;
+    } catch {
+      cancelCompositePrewarm(gl, state, 'failed');
+      return false;
+    }
+  } catch {
+    return false;
+  }
+}
+
+try {
+  Object.defineProperty(startCompositePrewarm, 'release', {
+    value: releaseCompositePrewarmRef,
+    enumerable: false,
+    configurable: true,
+    writable: false,
+  });
+  Object.defineProperty(createCompositePrograms, COMPOSITE_PREWARM_SYMBOL, {
+    value: startCompositePrewarm,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+} catch {
+  // Fail-open: pipeline prewarm simply stays inactive.
 }
 
 function uniformLoc(gl, programs, key, name) {

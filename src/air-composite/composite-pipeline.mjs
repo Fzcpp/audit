@@ -142,6 +142,7 @@ import {
   readTrackedClearColor,
   readTrackedBlend,
 } from './gl-state-tracker.mjs';
+import { createCompositePrograms } from './blur.mjs';
 
 // M414: kernel-expanded instance streams (render-plan S2i Stage B, abi-v7)
 // carry one instance-range row `[instanceStart, instanceCount]` per plan item
@@ -2635,9 +2636,19 @@ export function createCompositePipeline(options = {}) {
     };
   }
 
+  let prewarmStarted = false;
   function dispose() {
     if (disposed) return;
     disposed = true;
+    if (prewarmStarted) {
+      prewarmStarted = false;
+      try {
+        const startPrewarm = createCompositePrograms[Symbol.for('air.composite.startPrewarm')];
+        if (startPrewarm && typeof startPrewarm.release === 'function') startPrewarm.release(gl);
+      } catch {
+        // best-effort prewarm release
+      }
+    }
     let firstError = null;
     try {
       backdropPass.dispose();
@@ -2711,5 +2722,13 @@ export function createCompositePipeline(options = {}) {
     phases: COMPOSITE_PIPELINE_PHASES.slice(),
     passOrder: COMPOSITE_PIPELINE_PHASES.slice(),
   };
+  try {
+    if (typeof Symbol === 'function' && typeof Symbol.for === 'function' && typeof createCompositePrograms === 'function') {
+      const startPrewarm = createCompositePrograms[Symbol.for('air.composite.startPrewarm')];
+      if (typeof startPrewarm === 'function') prewarmStarted = startPrewarm(gl) === true;
+    }
+  } catch {
+    prewarmStarted = false;
+  }
   return handle;
 }
