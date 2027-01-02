@@ -186,8 +186,12 @@ export function createPlatformTimerQueue(options = {}) {
         rec.cb(...rec.args);
       }
     } catch (err) {
-      if (!onError) throw err;
-      onError(err, rec.kind);
+      if (onError) {
+        onError(err, rec.kind);
+      }
+      if (!onError) {
+        throw err;
+      }
     } finally {
       callbackNestingLevel = previousNestingLevel;
     }
@@ -397,8 +401,12 @@ export function createPlatformTimerQueue(options = {}) {
           try {
             cb(typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : now());
           } catch (err) {
-            if (!onError) throw err;
-            onError(err, 'frame');
+            if (onError) {
+              onError(err, 'frame');
+            }
+            if (!onError) {
+              throw err;
+            }
           } finally {
             callbackNestingLevel = previousNestingLevel;
           }
@@ -548,11 +556,6 @@ export function createTimerService(options = {}) {
     if (disposed) throw new Error('AirWebHost is disposed');
   }
 
-  function reportCallbackError(err, kind) {
-    if (!onCallbackError) throw err;
-    onCallbackError(err, kind);
-  }
-
   function unregister(id) {
     const task = tasks.get(id);
     if (!task) return null;
@@ -585,7 +588,16 @@ export function createTimerService(options = {}) {
       tasks.delete(id);
       const previousNestingLevel = callbackNestingLevel;
       callbackNestingLevel = nestingLevel;
-      try { cb(...args); } catch (err) { reportCallbackError(err, 'timeout'); } finally {
+      try {
+        cb(...args);
+      } catch (err) {
+        if (onCallbackError) {
+          onCallbackError(err, 'timeout');
+        }
+        if (!onCallbackError) {
+          throw err;
+        }
+      } finally {
         callbackNestingLevel = previousNestingLevel;
       }
     };
@@ -627,8 +639,13 @@ export function createTimerService(options = {}) {
           cb(...args);
           completed = true;
         } catch (err) {
-          reportCallbackError(err, 'interval');
-          completed = true;
+          if (onCallbackError) {
+            onCallbackError(err, 'interval');
+            completed = true;
+          }
+          if (!onCallbackError) {
+            throw err;
+          }
         } finally {
           callbackNestingLevel = previousNestingLevel;
           if (!completed) tasks.delete(id);
@@ -663,7 +680,16 @@ export function createTimerService(options = {}) {
       const time = typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : now();
       const previousNestingLevel = callbackNestingLevel;
       callbackNestingLevel = task.nestingLevel;
-      try { cb(time); } catch (err) { reportCallbackError(err, 'animation-frame'); } finally {
+      try {
+        cb(time);
+      } catch (err) {
+        if (onCallbackError) {
+          onCallbackError(err, 'animation-frame');
+        }
+        if (!onCallbackError) {
+          throw err;
+        }
+      } finally {
         callbackNestingLevel = previousNestingLevel;
       }
     };
