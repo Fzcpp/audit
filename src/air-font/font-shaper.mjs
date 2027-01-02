@@ -316,13 +316,11 @@ export function createFontShaper(options = {}) {
       const bytes = toUint8Array(wasmBytes, 'wasmBytes');
       let produced;
       try {
-        produced = new WAM(bytes);
-      } catch (ctorErr) {
-        try {
-          produced = WAM(bytes);
-        } catch (callErr) {
-          throw new FontShaperError(`failed to compile wasm via injected WebAssemblyModule: ${callErr && callErr.message ? callErr.message : String(callErr)}`, FONT_SHAPER_ERROR.WASM_COMPILE_FAILED, { cause: callErr });
-        }
+        produced = WAM.prototype !== undefined && WAM.prototype !== null
+          ? new WAM(bytes)
+          : WAM(bytes);
+      } catch (err) {
+        throw new FontShaperError(`failed to compile wasm via injected WebAssemblyModule: ${err && err.message ? err.message : String(err)}`, FONT_SHAPER_ERROR.WASM_COMPILE_FAILED, { cause: err });
       }
       if (isThenable(produced)) {
         throw new FontShaperError('injected WebAssemblyModule returned a Promise; use await createFontShaperAsync(...)', FONT_SHAPER_ERROR.ASYNC_INSTANTIATE_REQUIRED);
@@ -536,10 +534,8 @@ function fallbackFamilyList(target, label) {
 // resolved name list (fallbackFamilyList with a fixed label), so a descriptor
 // whose properties changed in place yields a different fingerprint even at
 // the same reference. A descriptor that fallbackFamilyList rejects (bad
-// shapes/entries) fingerprints to null and falls back to reference identity:
-// the memo then misses only on reference change, and the subsequent
-// recompute re-runs fallbackFamilyList and re-throws the same validation
-// error the pre-memo code raised — validation itself is never memoized.
+// shapes/entries) fails closed immediately with its validation error —
+// validation itself is never memoized.
 function chainValueFingerprint(value, label) {
   if (value === undefined || value === null) return '';
   if (typeof value === 'string') return `s:${value.length}:${value}`;
@@ -553,12 +549,7 @@ function chainValueFingerprint(value, label) {
     return fingerprint;
   }
   if (typeof value === 'object') {
-    let names;
-    try {
-      names = fallbackFamilyList(value, label || 'chain');
-    } catch (_invalidChain) {
-      return null;
-    }
+    const names = fallbackFamilyList(value, label || 'chain');
     let fingerprint = `o:${names.length}:`;
     for (let i = 0; i < names.length; i += 1) {
       const name = names[i];
@@ -1912,8 +1903,8 @@ export class AirFontShaper {
   /**
    * Per-code-point fallback metrics provider (M913). `options.coverage` must
    * expose `hasCodePoint(faceDescriptor, codePoint)` returning true/false
-   * (sync), false, or null/throw for unknown (treated as covered by that
-   * face, mirroring air-font-stack). `options.chainFamilies` (aliases
+   * (sync); other non-throwing return values are treated as unknown (covered
+   * by that face), and exceptions propagate fail-closed. `options.chainFamilies` (aliases
    * `families` / `familyList` / `chain`) appends configured families after
    * the requested face list; `options.fallbackFace` is used when no chain
    * face covers a code point (default: chain head, i.e. .notdef advance).
@@ -2077,12 +2068,7 @@ export class AirFontShaper {
     };
 
     const verdictOf = (rec, descriptor, cp) => {
-      let hit;
-      try {
-        hit = coverage.hasCodePoint(descriptor, cp);
-      } catch (_coverageError) {
-        return null;
-      }
+      const hit = coverage.hasCodePoint(descriptor, cp);
       if (hit === true) return true;
       if (hit === false) return false;
       return null;

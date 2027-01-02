@@ -253,14 +253,15 @@ test('a wrapped method that throws after mutating still records the dirty page a
   assert.equal(epochOf(tracker.pageToken(p1)), 2, 'depth restored after throw: next dirty page takes the next mark');
 });
 
-test('getPages failure around a wrapped call conservatively invalidates every page token', () => {
+test('getPages failure propagates fail-closed and unwinds snapshot depth; non-array still invalidates', () => {
   const p0 = makePage(0);
   const p1 = makePage(1);
   const pages = [p0, p1];
   let mode = 'ok';
+  const boom = new Error('transient getPages failure');
   const atlas = {
     getPages() {
-      if (mode === 'throw') throw new Error('transient getPages failure');
+      if (mode === 'throw') throw boom;
       if (mode === 'non-array') return { not: 'an array' };
       return pages.slice();
     },
@@ -277,26 +278,27 @@ test('getPages failure around a wrapped call conservatively invalidates every pa
   const token1 = tracker.pageToken(p1);
 
   mode = 'throw';
-  atlas.addGlyph(p0, false);
-  assert.equal(tracker.invalidation, inv0 + 1, 'failed before-snapshot invalidates all pages');
-  assert.equal(tracker.generation, gen0 + 1);
-  assert.notEqual(tracker.pageToken(p0), token0);
-  assert.notEqual(tracker.pageToken(p1), token1);
-  assert.equal(invalidationOf(tracker.pageToken(p0)), inv0 + 1);
+  assert.throws(() => atlas.addGlyph(p0, false), (err) => err === boom);
+  assert.equal(tracker.invalidation, inv0, 'failed before-snapshot propagates without invalidating');
+  assert.equal(tracker.generation, gen0);
+  assert.equal(tracker.pageToken(p0), token0);
+  assert.equal(tracker.pageToken(p1), token1);
 
   mode = 'ok';
+  assert.equal(atlas.addGlyph(p0, false), true, 'snapshot depth restored after throwing getPages');
+  assert.equal(tracker.invalidation, inv0);
+
   atlas.addGlyph(p0, 'non-array');
-  assert.equal(tracker.invalidation, inv0 + 2, 'failed after-snapshot also invalidates all pages');
+  assert.equal(tracker.invalidation, inv0 + 1, 'non-array after-snapshot invalidates all pages');
   assert.equal(tracker.generation, gen0 + 2);
   const token0Now = tracker.pageToken(p0);
 
   mode = 'ok';
   atlas.addGlyph(p1, false);
-  assert.equal(tracker.invalidation, inv0 + 2, 'recovered tracking does not invalidate all pages');
+  assert.equal(tracker.invalidation, inv0 + 1, 'recovered tracking does not invalidate all pages');
   assert.equal(tracker.generation, gen0 + 3);
   assert.equal(tracker.pageToken(p0), token0Now, 'clean page keeps its token after recovery');
   assert.notEqual(tracker.pageToken(p1), token1);
-  assert.equal(epochOf(tracker.pageToken(p1)), 1);
 });
 
 test('page tokens preserve string shape and identity across reads, page invalidation and coarse invalidation', () => {

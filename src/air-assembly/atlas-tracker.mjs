@@ -41,8 +41,9 @@
  * building set (never unpinning frame N-1 pages mid-frame); outside a frame it releases a pinned
  * reference. Releasing a page that was never recorded is a safe no-op. Pages no longer returned by
  * `getPages()` are pruned from the pinned set at frame boundaries — but only when `getPages()`
- * succeeds; a transient `getPages()` failure or non-array return is treated as unknown (never as
- * "zero pages"), and `evictablePages()` returns `[]` while the page list is unknown. Consult
+ * succeeds; a non-array `getPages()` return is treated as unknown (never as "zero pages") and
+ * `evictablePages()` returns `[]` while the page list is unknown, while `getPages()` exceptions
+ * propagate fail-closed to the caller. Consult
  * `isResident(page)` / `residentPages()` / `evictablePages()` before evicting atlas pages; note the
  * atlas itself still owns placement and eviction, this tracker only reports residency.
  *
@@ -73,12 +74,7 @@ const SNAPSHOT_STRIDE = 11;
 
 function rawPages(atlas) {
   if (!atlas || typeof atlas.getPages !== 'function') return null;
-  let pages;
-  try {
-    pages = atlas.getPages();
-  } catch (_pagesError) {
-    return null;
-  }
+  const pages = atlas.getPages();
   return Array.isArray(pages) ? pages : null;
 }
 
@@ -541,29 +537,22 @@ export function trackAtlasMutations(atlas) {
     if (typeof original !== 'function') return;
     atlas[name] = function trackedAtlasMutation() {
       const before = tracksPages ? captureSnapshot() : null;
-      let result;
-      let failed = false;
-      let failure;
       try {
         const argc = arguments.length;
-        if (argc === 0) result = original.call(this);
-        else if (argc === 1) result = original.call(this, arguments[0]);
-        else if (argc === 2) result = original.call(this, arguments[0], arguments[1]);
-        else result = original.apply(this, arguments);
-      } catch (error) {
-        failed = true;
-        failure = error;
-      }
-      try {
-        applySnapshotDiff(before);
+        if (argc === 0) return original.call(this);
+        if (argc === 1) return original.call(this, arguments[0]);
+        if (argc === 2) return original.call(this, arguments[0], arguments[1]);
+        return original.apply(this, arguments);
       } finally {
-        if (before !== null) {
-          before.length = 0;
-          snapshotDepth -= 1;
+        try {
+          applySnapshotDiff(before);
+        } finally {
+          if (before !== null) {
+            before.length = 0;
+            snapshotDepth -= 1;
+          }
         }
       }
-      if (failed) throw failure;
-      return result;
     };
   }
 
