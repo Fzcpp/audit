@@ -220,36 +220,56 @@ export const ELEMENT_FILTER_SKIP_REASONS = Object.freeze({
   FILTER_CHAIN_TOO_LONG: 'filter-chain-too-long',
 });
 
-const GL_ENUM_TABLES = new WeakMap();
+// WebGL constants are fixed for a context, but mock objects in tests are often
+// mutable plain objects whose constants change between calls. Cache a key only
+// when the descriptor on the context (or its prototype chain) proves it is an
+// immutable non-configurable data property; mutable mocks keep reading gl[key]
+// on every call (split constant vs direct-read sentinel per key).
+const GL_ENUM_CACHE = new WeakMap();
+const GL_ENUM_DIRECT = Object.freeze({});
 
-function buildGLEnumTable(gl) {
-  const table = Object.create(null);
-  const keys = Object.keys(GL_FALLBACK);
-  for (let i = 0; i < keys.length; i += 1) {
-    const key = keys[i];
-    const value = gl[key];
-    table[key] = value !== undefined && value !== null ? value : GL_FALLBACK[key];
-  }
-  return table;
-}
-
-// WebGL constants are fixed for the lifetime of a context: resolve the fallback
-// table once per gl and serve hot enumOf lookups from that cached table.
-function enumOf(gl, key) {
-  if (gl === null || gl === undefined) return GL_FALLBACK[key];
-  if (typeof gl !== 'object' && typeof gl !== 'function') {
-    const raw = gl[key];
-    return raw === undefined || raw === null ? GL_FALLBACK[key] : raw;
-  }
-  let table = GL_ENUM_TABLES.get(gl);
-  if (table === undefined) {
-    table = buildGLEnumTable(gl);
-    GL_ENUM_TABLES.set(gl, table);
-  }
-  const cached = table[key];
-  if (cached !== undefined) return cached;
+function readEnumDirectly(gl, key) {
   const value = gl[key];
   return value === undefined || value === null ? GL_FALLBACK[key] : value;
+}
+
+function immutableEnumValue(gl, key) {
+  let desc;
+  try {
+    desc = Object.getOwnPropertyDescriptor(gl, key);
+  } catch {
+    return undefined;
+  }
+  if (desc !== undefined && desc.get === undefined && desc.set === undefined
+    && desc.writable === false && desc.configurable === false
+    && desc.value !== undefined && desc.value !== null) {
+    return desc.value;
+  }
+  return undefined;
+}
+
+function enumOf(gl, key) {
+  if (gl === null || gl === undefined) return GL_FALLBACK[key];
+  const kind = typeof gl;
+  if (kind !== 'object' && kind !== 'function') return readEnumDirectly(gl, key);
+  let table = GL_ENUM_CACHE.get(gl);
+  if (table === undefined) {
+    table = Object.create(null);
+    GL_ENUM_CACHE.set(gl, table);
+  } else {
+    const cached = table[key];
+    if (cached !== undefined) {
+      if (cached !== GL_ENUM_DIRECT) return cached;
+      return readEnumDirectly(gl, key);
+    }
+  }
+  const immutable = immutableEnumValue(gl, key);
+  if (immutable !== undefined) {
+    table[key] = immutable;
+    return immutable;
+  }
+  table[key] = GL_ENUM_DIRECT;
+  return readEnumDirectly(gl, key);
 }
 
 function callIf(gl, method) {
@@ -702,49 +722,78 @@ function resolveTargetViewport(gl, viewportInput, scale, label) {
   return { viewport: null, width: 0, height: 0, explicit: false };
 }
 
+// Allocation-free safe field read: READ_THREW marks a throwing getter, matching
+// safeGetValue's `ok: false` without allocating a result wrapper per read.
+const READ_THREW = Object.freeze({});
+// geo.mask is always an inset shape whose fields are finite numbers (built by
+// computeFilterRegion), so structural cloning is identical to JSON round-trip.
+function cloneFilterGeoMask(mask) {
+  if (!mask) return null;
+  const round = mask.round;
+  return {
+    type: 'inset',
+    rect: [mask.rect[0], mask.rect[1], mask.rect[2], mask.rect[3]],
+    round: round ? {
+      radii: [round.radii[0], round.radii[1], round.radii[2], round.radii[3]],
+      verticalRadii: round.verticalRadii
+        ? [round.verticalRadii[0], round.verticalRadii[1], round.verticalRadii[2], round.verticalRadii[3]]
+        : null,
+    } : null,
+  };
+}
+
+function readFieldOrThrew(obj, key) {
+  try {
+    return obj[key];
+  } catch {
+    return READ_THREW;
+  }
+}
+
 export function isElementFilterItem(item) {
   try {
     if (!item || typeof item !== 'object' || Array.isArray(item) || ArrayBuffer.isView(item)) return false;
-    const role = safeGetValue(item, 'role');
-    if (!role.ok) return true;
-    const kind = safeGetValue(item, 'kind');
-    if (!kind.ok) return true;
+    const role = readFieldOrThrew(item, 'role');
+    if (role === READ_THREW) return true;
+    const kind = readFieldOrThrew(item, 'kind');
+    if (kind === READ_THREW) return true;
     // Bare `plan.filters` mirrors carry no role/kind — only the mirror marker
     // fields M851 emits ({ nodeId, itemIndex, bounds/rect, filterAlpha, ... }).
-    if (role.value === undefined && kind.value === undefined) {
-      const itemIndex = safeGetValue(item, 'itemIndex');
-      const filterAlpha = safeGetValue(item, 'filterAlpha');
-      const needsOffscreen = safeGetValue(item, 'needsOffscreenPass');
-      const bounds = safeGetValue(item, 'bounds');
-      const rect = safeGetValue(item, 'rect');
-      if (!itemIndex.ok || !filterAlpha.ok || !needsOffscreen.ok || !bounds.ok || !rect.ok) return false;
-      if (Number.isInteger(itemIndex.value)
-        && (filterAlpha.value !== undefined || needsOffscreen.value !== undefined)
-        && (bounds.value !== undefined || rect.value !== undefined)) return true;
+    if (role === undefined && kind === undefined) {
+      const itemIndex = readFieldOrThrew(item, 'itemIndex');
+      const filterAlpha = readFieldOrThrew(item, 'filterAlpha');
+      const needsOffscreen = readFieldOrThrew(item, 'needsOffscreenPass');
+      const bounds = readFieldOrThrew(item, 'bounds');
+      const rect = readFieldOrThrew(item, 'rect');
+      if (itemIndex === READ_THREW || filterAlpha === READ_THREW || needsOffscreen === READ_THREW
+        || bounds === READ_THREW || rect === READ_THREW) return false;
+      if (Number.isInteger(itemIndex)
+        && (filterAlpha !== undefined || needsOffscreen !== undefined)
+        && (bounds !== undefined || rect !== undefined)) return true;
     }
-    if (role.value === 'filter' || role.value === 'FILTER_FILTER') {
-      const filterState = safeGetValue(item, 'filterState');
-      if (filterState.ok && filterState.value && typeof filterState.value === 'object') return true;
-      if (!filterState.ok) return true;
-      const state = safeGetValue(item, 'filter');
-      if (!state.ok) return true;
-      if (state.value && typeof state.value === 'object' && !Array.isArray(state.value)) {
-        const stateSteps = safeGetValue(state.value, 'steps');
-        const stateState = safeGetValue(state.value, 'state');
-        if (stateSteps.ok && Array.isArray(stateSteps.value)) return true;
-        if (stateState.ok && stateState.value !== undefined) return true;
+    if (role === 'filter' || role === 'FILTER_FILTER') {
+      const filterState = readFieldOrThrew(item, 'filterState');
+      if (filterState === READ_THREW) return true;
+      if (filterState && typeof filterState === 'object') return true;
+      const state = readFieldOrThrew(item, 'filter');
+      if (state === READ_THREW) return true;
+      if (state && typeof state === 'object' && !Array.isArray(state)) {
+        const stateSteps = readFieldOrThrew(state, 'steps');
+        const stateState = readFieldOrThrew(state, 'state');
+        if (stateSteps !== READ_THREW && Array.isArray(stateSteps)) return true;
+        if (stateState !== READ_THREW && stateState !== undefined) return true;
       }
-      const steps = safeGetValue(item, 'steps');
-      if (steps.ok && Array.isArray(steps.value)) return true;
-      const itemIndex = safeGetValue(item, 'itemIndex');
-      const filterAlpha = safeGetValue(item, 'filterAlpha');
-      const needsOffscreen = safeGetValue(item, 'needsOffscreenPass');
-      if (itemIndex.ok && filterAlpha.ok && needsOffscreen.ok
-        && itemIndex.value !== undefined && (filterAlpha.value !== undefined || needsOffscreen.value !== undefined)) return true;
-      return kind.value === LAYER_QUAD_KIND || kind.value === undefined || kind.value === null;
+      const steps = readFieldOrThrew(item, 'steps');
+      if (steps !== READ_THREW && Array.isArray(steps)) return true;
+      const itemIndex = readFieldOrThrew(item, 'itemIndex');
+      const filterAlpha = readFieldOrThrew(item, 'filterAlpha');
+      const needsOffscreen = readFieldOrThrew(item, 'needsOffscreenPass');
+      if (itemIndex !== READ_THREW && filterAlpha !== READ_THREW && needsOffscreen !== READ_THREW
+        && itemIndex !== undefined && (filterAlpha !== undefined || needsOffscreen !== undefined)) return true;
+      return kind === LAYER_QUAD_KIND || kind === undefined || kind === null;
     }
-    if (kind.value !== undefined && kind.value !== null) {
-      return kind.value === 'filter' || kind.value === 'FILTER' || kind.value === 'element-filter';
+    if (kind !== undefined && kind !== null) {
+      return kind === 'filter' || kind === 'FILTER' || kind === 'element-filter';
     }
     return false;
   } catch {
@@ -1912,7 +1961,7 @@ export function computeElementFilterRegion(item, options = {}) {
     radius: geo.radius.slice(),
     radii: geo.radius.slice(),
     ...(geo.verticalRadii ? { verticalRadii: geo.verticalRadii.slice() } : {}),
-    ...(geo.mask ? { mask: JSON.parse(JSON.stringify(geo.mask)) } : {}),
+    ...(geo.mask ? { mask: cloneFilterGeoMask(geo.mask) } : {}),
     blurPx: geo.blurPx,
     blur: geo.blurPx,
     blurCss: geo.blurCss,
@@ -2377,11 +2426,11 @@ function resolveBlurExecutor(value, label) {
 }
 
 function itemIdentityFields(item, itemIndex) {
-  const planRes = safeGetValue(item, 'itemIndex');
-  const nodeRes = safeGetValue(item, 'nodeId');
+  const planRaw = readFieldOrThrew(item, 'itemIndex');
+  const nodeRaw = readFieldOrThrew(item, 'nodeId');
   return {
-    planItemIndex: planRes.ok && planRes.value !== undefined ? planRes.value : itemIndex,
-    nodeId: nodeRes.ok && nodeRes.value !== undefined ? nodeRes.value : null,
+    planItemIndex: planRaw !== READ_THREW && planRaw !== undefined ? planRaw : itemIndex,
+    nodeId: nodeRaw !== READ_THREW && nodeRaw !== undefined ? nodeRaw : null,
   };
 }
 
@@ -2415,7 +2464,7 @@ function makeSkippedItemResult(item, itemIndex, order, geo) {
     unsupported: geo.unsupported ? geo.unsupported.slice() : [],
   };
   if (geo.verticalRadii) itemResult.verticalRadii = geo.verticalRadii.slice();
-  if (geo.mask) itemResult.mask = JSON.parse(JSON.stringify(geo.mask));
+  if (geo.mask) itemResult.mask = cloneFilterGeoMask(geo.mask);
   return itemResult;
 }
 
@@ -2763,12 +2812,15 @@ export function createElementFilterPass(options = {}) {
         currentItemIndex = itemIndex;
         stats.itemsSeen += 1;
 
-        const ids = itemIdentityFields(item, itemIndex);
+        const planRaw = readFieldOrThrew(item, 'itemIndex');
+        const nodeRaw = readFieldOrThrew(item, 'nodeId');
+        const idsPlanItemIndex = planRaw !== READ_THREW && planRaw !== undefined ? planRaw : itemIndex;
+        const idsNodeId = nodeRaw !== READ_THREW && nodeRaw !== undefined ? nodeRaw : null;
         const itemResult = {
           order,
           itemIndex,
-          planItemIndex: ids.planItemIndex,
-          nodeId: ids.nodeId,
+          planItemIndex: idsPlanItemIndex,
+          nodeId: idsNodeId,
           bounds: geo.bounds.slice(),
           region: geo.region.slice(),
           rect: geo.region.slice(),
@@ -2795,7 +2847,7 @@ export function createElementFilterPass(options = {}) {
           identityFilter: false,
         };
         if (geo.verticalRadii) itemResult.verticalRadii = geo.verticalRadii.slice();
-        if (geo.mask) itemResult.mask = JSON.parse(JSON.stringify(geo.mask));
+        if (geo.mask) itemResult.mask = cloneFilterGeoMask(geo.mask);
 
         if (geo.skipped) {
           result.skippedCount += 1;
@@ -3250,7 +3302,7 @@ export function createElementFilterPass(options = {}) {
                 radius: geo.radius.slice(),
               };
               if (geo.verticalRadii) blurBaseOpts.verticalRadii = geo.verticalRadii.slice();
-              if (geo.mask) blurBaseOpts.mask = JSON.parse(JSON.stringify(geo.mask));
+              if (geo.mask) blurBaseOpts.mask = cloneFilterGeoMask(geo.mask);
               blurBaseOpts.blurPx = geo.blurPx;
               blurBaseOpts.blurCss = geo.blurCss;
               blurBaseOpts.opacity = geo.opacity;
@@ -3351,7 +3403,9 @@ export function createElementFilterPass(options = {}) {
           stats.passCount += itemPassCount;
           stats.drawCalls += state.drawCalls;
         } finally {
-          for (const handle of Array.from(acquiredHandles)) releaseTracked(handle);
+          if (acquiredHandles.size > 0) {
+            for (const handle of acquiredHandles) releaseTracked(handle);
+          }
           restoreGLState(gl, itemSaved);
         }
         result.results.push(itemResult);

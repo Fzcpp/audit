@@ -45,9 +45,52 @@ const GL_FALLBACK = Object.freeze({
   STENCIL_BUFFER_BIT: 0x0400,
 });
 
-function enumOf(gl, key) {
+// Cache a key only when gl has an OWN non-accessor, non-writable,
+// non-configurable data property (an immutable constant). Mutable mock
+// contexts keep reading gl[key] on every call, so a changed mock constant is
+// never stale.
+const GL_ENUM_CACHE = new WeakMap();
+const GL_ENUM_DIRECT = Object.freeze({});
+
+function readEnumDirectly(gl, key) {
   const value = gl[key];
   return value === undefined || value === null ? GL_FALLBACK[key] : value;
+}
+
+function immutableEnumValue(gl, key) {
+  let desc;
+  try {
+    desc = Object.getOwnPropertyDescriptor(gl, key);
+  } catch {
+    return undefined;
+  }
+  if (desc !== undefined && desc.get === undefined && desc.set === undefined
+    && desc.writable === false && desc.configurable === false
+    && desc.value !== undefined && desc.value !== null) {
+    return desc.value;
+  }
+  return undefined;
+}
+
+function enumOf(gl, key) {
+  if (gl === null || gl === undefined) return GL_FALLBACK[key];
+  const kind = typeof gl;
+  if (kind !== 'object' && kind !== 'function') return readEnumDirectly(gl, key);
+  let table = GL_ENUM_CACHE.get(gl);
+  if (table !== undefined) {
+    const hit = table[key];
+    if (hit !== undefined) return hit === GL_ENUM_DIRECT ? readEnumDirectly(gl, key) : hit;
+  } else {
+    table = Object.create(null);
+    GL_ENUM_CACHE.set(gl, table);
+  }
+  const immutable = immutableEnumValue(gl, key);
+  if (immutable !== undefined) {
+    table[key] = immutable;
+    return immutable;
+  }
+  table[key] = GL_ENUM_DIRECT;
+  return readEnumDirectly(gl, key);
 }
 
 function callIf(gl, method, a, b, c, d, e) {

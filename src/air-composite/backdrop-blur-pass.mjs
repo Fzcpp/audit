@@ -231,14 +231,73 @@ export const BACKDROP_LIVE_CANVAS_CONTRACT = Object.freeze({
   afterLiveCanvasDraw: true,
 });
 
-function enumOf(gl, key) {
-  const value = gl ? gl[key] : undefined;
+const GL_ENUM_CACHE = new WeakMap();
+const GL_ENUM_DIRECT = Object.freeze({});
+
+function readGLEnum(gl, key) {
+  const value = gl[key];
   return value === undefined || value === null ? GL_FALLBACK[key] : value;
 }
 
-function callIf(gl, method, ...args) {
-  if (gl && typeof gl[method] === 'function') return gl[method](...args);
+// Cache a key only when its OWN descriptor on gl proves a non-accessor,
+// non-writable, non-configurable data property. By the JS Proxy invariants
+// (`get` must return that exact value for a non-configurable non-writable own
+// data property of the target, and `getOwnPropertyDescriptor` cannot forge
+// non-configurability/writability), gl[key] always equals desc.value. Mutable
+// plain-object mocks never satisfy this and keep reading gl[key] every call.
+function immutableEnumValue(gl, key) {
+  let desc;
+  try {
+    desc = Object.getOwnPropertyDescriptor(gl, key);
+  } catch {
+    return undefined;
+  }
+  if (desc !== undefined && desc.get === undefined && desc.set === undefined
+    && desc.writable === false && desc.configurable === false
+    && desc.value !== undefined && desc.value !== null) {
+    return desc.value;
+  }
   return undefined;
+}
+
+function enumOf(gl, key) {
+  if (gl === null || gl === undefined) return GL_FALLBACK[key];
+  const kind = typeof gl;
+  if (kind !== 'object' && kind !== 'function') return readGLEnum(gl, key);
+  let cache = GL_ENUM_CACHE.get(gl);
+  if (cache !== undefined) {
+    const hit = cache[key];
+    if (hit !== undefined) {
+      if (hit !== GL_ENUM_DIRECT) return hit;
+      return readGLEnum(gl, key);
+    }
+  } else {
+    cache = Object.create(null);
+    GL_ENUM_CACHE.set(gl, cache);
+  }
+  const immutable = immutableEnumValue(gl, key);
+  if (immutable !== undefined) {
+    cache[key] = immutable;
+    return immutable;
+  }
+  cache[key] = GL_ENUM_DIRECT;
+  return readGLEnum(gl, key);
+}
+
+function callIf(gl, method, a, b, c, d, e, f) {
+  if (!gl) return undefined;
+  const fn = gl[method];
+  if (typeof fn !== 'function') return undefined;
+  switch (arguments.length) {
+    case 2: return fn.call(gl);
+    case 3: return fn.call(gl, a);
+    case 4: return fn.call(gl, a, b);
+    case 5: return fn.call(gl, a, b, c);
+    case 6: return fn.call(gl, a, b, c, d);
+    case 7: return fn.call(gl, a, b, c, d, e);
+    case 8: return fn.call(gl, a, b, c, d, e, f);
+    default: return fn.apply(gl, Array.prototype.slice.call(arguments, 2));
+  }
 }
 
 function isObjectLike(value) {
@@ -896,19 +955,26 @@ function parseRadii(rawRadius, width, height, scale) {
 // an explicit `item.mask` may already be in screen coords — it shifts only
 // when `item.maskLayoutCoords === true`.
 function parseItemMask(item, scale, label, itemMaskOffset) {
-  const candidates = [];
-  if (item.mask !== undefined && item.mask !== null) {
-    candidates.push({ value: item.mask, layout: item.maskLayoutCoords === true });
+  let candidate;
+  let layout = false;
+  const mask = item.mask;
+  if (mask !== undefined && mask !== null) {
+    candidate = mask;
+    layout = item.maskLayoutCoords === true;
+  } else {
+    const resolved = item.resolvedClipPath;
+    if (resolved !== undefined && resolved !== null) {
+      candidate = resolved;
+      layout = true;
+    } else {
+      const clipPath = item.clipPath;
+      if (clipPath !== undefined && clipPath !== null && typeof clipPath === 'object' && clipPath.type === 'polygon') {
+        candidate = clipPath;
+        layout = true;
+      }
+    }
   }
-  if (item.resolvedClipPath !== undefined && item.resolvedClipPath !== null) {
-    candidates.push({ value: item.resolvedClipPath, layout: true });
-  }
-  if (item.clipPath !== undefined && item.clipPath !== null
-    && typeof item.clipPath === 'object' && item.clipPath.type === 'polygon') {
-    candidates.push({ value: item.clipPath, layout: true });
-  }
-  if (candidates.length === 0) return null;
-  const { value: candidate, layout } = candidates[0];
+  if (candidate === undefined) return null;
   const offset = layout && itemMaskOffset
     ? { offsetX: itemMaskOffset.x || 0, offsetY: itemMaskOffset.y || 0 }
     : undefined;
@@ -997,15 +1063,15 @@ function normalizeBlurScale(value, label, fallback) {
 }
 
 export function isBackdropBlurItem(item) {
-  if (!item || typeof item !== 'object' || Array.isArray(item) || ArrayBuffer.isView(item)) return false;
+  if (item === null || typeof item !== 'object' || Array.isArray(item) || ArrayBuffer.isView(item)) return false;
   if (item.role === 'backdrop-blur') return true;
-  if (item.kind !== undefined && item.kind !== null) {
-    return item.kind === BACKDROP_BLUR_KIND
-      || item.kind === 'BACKDROP_BLUR'
-      || item.kind === 'backdrop-blur';
+  const kind = item.kind;
+  if (kind !== undefined && kind !== null) {
+    return kind === BACKDROP_BLUR_KIND || kind === 'BACKDROP_BLUR' || kind === 'backdrop-blur';
   }
-  if (item.type !== undefined && item.type !== null) {
-    return item.type === 'backdrop-blur' || item.type === 'BACKDROP_BLUR';
+  const type = item.type;
+  if (type !== undefined && type !== null) {
+    return type === 'backdrop-blur' || type === 'BACKDROP_BLUR';
   }
   return item.blur !== undefined
     || item.backdropBlur !== undefined
@@ -1046,25 +1112,43 @@ export function resolveSnapshotSegmentItems(ctx, callOpts = {}, planLike = undef
   // (items/backdropBlurs present, or a bare BACKDROP_BLUR item) derive;
   // collectBackdropBlurItems still fails closed on present-but-malformed
   // sources (e.g. plan.items not an array).
-  const hasPlanSource = (candidate) => {
-    if (candidate === null || candidate === undefined) return false;
-    if (Array.isArray(candidate)) return true;
-    if (typeof candidate !== 'object') return false;
-    return candidate.items !== undefined && candidate.items !== null
-      || candidate.backdropBlurs !== undefined && candidate.backdropBlurs !== null
-      || (isBackdropBlurItem(candidate) && (candidate.bounds !== undefined || candidate.rect !== undefined || candidate.blur !== undefined));
-  };
   let derived = null;
   if (planLike !== undefined && planLike !== null) {
     if (hasPlanSource(planLike)) derived = collectBackdropBlurItems(planLike);
   } else if (ctx && typeof ctx === 'object') {
-    if (ctx.plan !== undefined && ctx.plan !== null) {
-      if (hasPlanSource(ctx.plan)) derived = collectBackdropBlurItems(ctx.plan);
+    const ctxPlan = ctx.plan;
+    if (ctxPlan !== undefined && ctxPlan !== null) {
+      if (hasPlanSource(ctxPlan)) derived = collectBackdropBlurItems(ctxPlan);
     } else if (hasPlanSource(ctx)) {
       derived = collectBackdropBlurItems(ctx);
     }
   }
-  return derived === null ? null : derived.map((entry) => entry.item);
+  if (derived === null) return null;
+  const items = new Array(derived.length);
+  for (let i = 0; i < derived.length; i += 1) items[i] = derived[i].item;
+  return items;
+}
+
+function hasPlanSource(candidate) {
+  if (candidate === null || candidate === undefined) return false;
+  if (Array.isArray(candidate)) return true;
+  if (typeof candidate !== 'object') return false;
+  const items = candidate.items;
+  if (items !== undefined && items !== null) return true;
+  const blurs = candidate.backdropBlurs;
+  if (blurs !== undefined && blurs !== null) return true;
+  return isBackdropBlurItem(candidate)
+    && (candidate.bounds !== undefined || candidate.rect !== undefined || candidate.blur !== undefined);
+}
+
+function unwrapTruthyEntries(list, unwrapWrappers) {
+  const out = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const entry = list[i];
+    const value = unwrapWrappers && entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry;
+    if (value) out.push(value);
+  }
+  return out;
 }
 
 export function extractBackdropSegmentItems(ctx, callOpts = {}) {
@@ -1079,7 +1163,7 @@ export function extractBackdropSegmentItems(ctx, callOpts = {}) {
         TypeError,
       );
     }
-    return callItems.map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry)).filter(Boolean);
+    return unwrapTruthyEntries(callItems, true);
   }
   const ctxItems = ctx && typeof ctx === 'object' ? ctx.backdropItems : undefined;
   if (ctxItems !== undefined && ctxItems !== null) {
@@ -1092,7 +1176,7 @@ export function extractBackdropSegmentItems(ctx, callOpts = {}) {
         TypeError,
       );
     }
-    return ctxItems.map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry)).filter(Boolean);
+    return unwrapTruthyEntries(ctxItems, true);
   }
   const ctxBlurs = ctx && typeof ctx === 'object' ? ctx.backdropBlurs : undefined;
   if (ctxBlurs !== undefined && ctxBlurs !== null) {
@@ -1105,7 +1189,7 @@ export function extractBackdropSegmentItems(ctx, callOpts = {}) {
         TypeError,
       );
     }
-    return ctxBlurs.filter(Boolean);
+    return unwrapTruthyEntries(ctxBlurs, false);
   }
   return null;
 }
@@ -1151,10 +1235,64 @@ function extractItemList(input) {
   );
 }
 
+function extractItemListOnly(input) {
+  if (input === undefined || input === null) return null;
+  if (Array.isArray(input)) return input;
+  if (typeof input === 'object') {
+    const items = input.items;
+    if (items !== undefined && items !== null) {
+      if (!Array.isArray(items)) {
+        throw createBackdropBlurPassError(
+          BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN,
+          'apply: plan.items must be an array when provided',
+          { itemsType: typeof items },
+          undefined,
+          TypeError,
+        );
+      }
+      return items;
+    }
+    const blurs = input.backdropBlurs;
+    if (blurs !== undefined && blurs !== null) {
+      if (!Array.isArray(blurs)) {
+        throw createBackdropBlurPassError(
+          BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN,
+          'apply: plan.backdropBlurs must be an array when provided',
+          { type: typeof blurs },
+          undefined,
+          TypeError,
+        );
+      }
+      return blurs;
+    }
+    if (isBackdropBlurItem(input) && (input.bounds !== undefined || input.rect !== undefined || input.blur !== undefined)) {
+      return null;
+    }
+  }
+  if (input === undefined || input === null) return null;
+  throw createBackdropBlurPassError(
+    BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN,
+    'apply: expected a RenderPlan ({ items }), an items array, or a BACKDROP_BLUR item',
+    { input },
+    undefined,
+    TypeError,
+  );
+}
+
 export function collectBackdropBlurItems(planOrItems) {
-  const { list } = extractItemList(planOrItems);
+  if (planOrItems !== null && typeof planOrItems === 'object') {
+    if (isBackdropBlurItem(planOrItems) && (planOrItems.bounds !== undefined || planOrItems.rect !== undefined || planOrItems.blur !== undefined)
+      && (planOrItems.items === undefined || planOrItems.items === null)
+      && (planOrItems.backdropBlurs === undefined || planOrItems.backdropBlurs === null)
+      && !Array.isArray(planOrItems)) {
+      return [{ item: planOrItems, itemIndex: 0 }];
+    }
+  }
+  const list = extractItemListOnly(planOrItems);
+  if (list === null) return [];
   const out = [];
-  for (let i = 0; i < list.length; i += 1) {
+  const len = list.length;
+  for (let i = 0; i < len; i += 1) {
     const item = list[i];
     if (item === null || item === undefined) continue;
     if (isBackdropBlurItem(item)) out.push({ item, itemIndex: i });
@@ -1163,14 +1301,24 @@ export function collectBackdropBlurItems(planOrItems) {
 }
 
 function itemRawBounds(item) {
-  if (item.bounds !== undefined && item.bounds !== null) return item.bounds;
-  if (item.rect !== undefined && item.rect !== null) return item.rect;
-  if (item.x !== undefined || item.left !== undefined) {
+  const bounds = item.bounds;
+  if (bounds !== undefined && bounds !== null) return bounds;
+  const rect = item.rect;
+  if (rect !== undefined && rect !== null) return rect;
+  const x = item.x;
+  const left = item.left;
+  if (x !== undefined || left !== undefined) {
+    const y = item.y;
+    const top = item.top;
+    const width = item.width;
+    const w = item.w;
+    const height = item.height;
+    const h = item.h;
     return {
-      x: item.x !== undefined ? item.x : item.left,
-      y: item.y !== undefined ? item.y : item.top,
-      width: item.width !== undefined ? item.width : item.w,
-      height: item.height !== undefined ? item.height : item.h,
+      x: x !== undefined ? x : left,
+      y: y !== undefined ? y : top,
+      width: width !== undefined ? width : w,
+      height: height !== undefined ? height : h,
     };
   }
   return undefined;
@@ -1399,11 +1547,14 @@ function itemWindowContentRect(geo, frame) {
 // (P2 tightening). Empty arrays mean "no filters in this segment"; non-null
 // non-array values are treated conservatively as present.
 function hasFilterConsumers(ctx, callOpts) {
-  const present = (v) => (Array.isArray(v) ? v.length > 0 : (v !== undefined && v !== null));
-  return Boolean(
-    present(ctx && ctx.filterItems) || present(ctx && ctx.filters)
-    || present(callOpts && callOpts.filterItems) || present(callOpts && callOpts.filters),
-  );
+  const cFilterItems = ctx ? ctx.filterItems : undefined;
+  const cFilters = ctx ? ctx.filters : undefined;
+  const oFilterItems = callOpts ? callOpts.filterItems : undefined;
+  const oFilters = callOpts ? callOpts.filters : undefined;
+  return (Array.isArray(cFilterItems) ? cFilterItems.length > 0 : (cFilterItems !== undefined && cFilterItems !== null))
+    || (Array.isArray(cFilters) ? cFilters.length > 0 : (cFilters !== undefined && cFilters !== null))
+    || (Array.isArray(oFilterItems) ? oFilterItems.length > 0 : (oFilterItems !== undefined && oFilterItems !== null))
+    || (Array.isArray(oFilters) ? oFilters.length > 0 : (oFilters !== undefined && oFilters !== null));
 }
 
 // apply()-side filter-consumer check (M866): `input` is often the full RenderPlan
@@ -1561,17 +1712,87 @@ export function sanitizeSourceBounds(rawBounds, rawW, rawH) {
   let bounds = null;
   if (Array.isArray(rawBounds) || ArrayBuffer.isView(rawBounds)) {
     if (rawBounds.length >= 4) {
-      const b = [rawBounds[0], rawBounds[1], rawBounds[2], rawBounds[3]].map(parseFiniteNumberValue);
-      if (b.every((v) => v !== null) && b[2] > b[0] && b[3] > b[1]) bounds = b;
+      const b0 = parseFiniteNumberValue(rawBounds[0]);
+      const b1 = parseFiniteNumberValue(rawBounds[1]);
+      const b2 = parseFiniteNumberValue(rawBounds[2]);
+      const b3 = parseFiniteNumberValue(rawBounds[3]);
+      if (b0 !== null && b1 !== null && b2 !== null && b3 !== null && b2 > b0 && b3 > b1) {
+        bounds = [b0, b1, b2, b3];
+      }
     }
   } else if (rawBounds && typeof rawBounds === 'object') {
-    const bx = parseFiniteNumberValue(rawBounds.x !== undefined ? rawBounds.x : rawBounds.left);
-    const by = parseFiniteNumberValue(rawBounds.y !== undefined ? rawBounds.y : rawBounds.top);
-    const bw = parseFiniteNumberValue(rawBounds.x1 !== undefined ? rawBounds.x1 : (rawBounds.width !== undefined ? ((bx ?? 0) + (rawBounds.width ?? NaN)) : rawBounds.x1));
-    const bh = parseFiniteNumberValue(rawBounds.y1 !== undefined ? rawBounds.y1 : (rawBounds.height !== undefined ? ((by ?? 0) + (rawBounds.height ?? NaN)) : rawBounds.y1));
+    const rawX = rawBounds.x;
+    const rawLeft = rawBounds.left;
+    const rawY = rawBounds.y;
+    const rawTop = rawBounds.top;
+    const rawWField = rawBounds.width;
+    const rawHField = rawBounds.height;
+    const rawX1 = rawBounds.x1;
+    const rawY1 = rawBounds.y1;
+    const bx = parseFiniteNumberValue(rawX !== undefined ? rawX : rawLeft);
+    const by = parseFiniteNumberValue(rawY !== undefined ? rawY : rawTop);
+    const bw = parseFiniteNumberValue(rawX1 !== undefined ? rawX1 : (rawWField !== undefined ? ((bx ?? 0) + (rawWField ?? NaN)) : rawX1));
+    const bh = parseFiniteNumberValue(rawY1 !== undefined ? rawY1 : (rawHField !== undefined ? ((by ?? 0) + (rawHField ?? NaN)) : rawY1));
     if (bx !== null && by !== null && bw !== null && bh !== null && bw > bx && bh > by) bounds = [bx, by, bw, bh];
   }
   return { bounds, width, height };
+}
+
+function validUvRectFromSanitized(bounds, width, height) {
+  if (bounds && width !== null && height !== null) {
+    const x0 = Math.min(1, Math.max(0, bounds[0] / width));
+    const y0 = Math.min(1, Math.max(0, bounds[1] / height));
+    const x1 = Math.min(1, Math.max(x0, bounds[2] / width));
+    const y1 = Math.min(1, Math.max(y0, bounds[3] / height));
+    return [x0, y0, x1, y1];
+  }
+  return [0, 0, 1, 1];
+}
+
+function resolveTargetOrigin(rawOrigin, fieldName) {
+  if (rawOrigin === undefined || rawOrigin === null) return undefined;
+  const n = Number(rawOrigin);
+  if (!Number.isFinite(n)) {
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS,
+      `createBackdropBlurPass: ${fieldName} must be a finite number, got ${String(rawOrigin)}`,
+      { [fieldName]: rawOrigin },
+      undefined,
+      RangeError,
+    );
+  }
+  return n;
+}
+
+// geo.mask is always produced by normalizeBackdropMask (finite numbers only),
+// so a structural clone is byte-identical to JSON.parse(JSON.stringify(mask)).
+function cloneNormalizedMask(mask) {
+  if (!mask) return null;
+  const type = mask.type;
+  if (type === 'polygon') {
+    const pts = mask.points;
+    const points = new Array(pts.length);
+    for (let i = 0; i < pts.length; i += 1) points[i] = [pts[i][0], pts[i][1]];
+    return { type: 'polygon', fillRule: mask.fillRule, points };
+  }
+  if (type === 'inset') {
+    const r = mask.round;
+    return {
+      type: 'inset',
+      rect: [mask.rect[0], mask.rect[1], mask.rect[2], mask.rect[3]],
+      round: r ? {
+        radii: [r.radii[0], r.radii[1], r.radii[2], r.radii[3]],
+        verticalRadii: r.verticalRadii ? [r.verticalRadii[0], r.verticalRadii[1], r.verticalRadii[2], r.verticalRadii[3]] : null,
+      } : null,
+    };
+  }
+  if (type === 'circle') {
+    return { type: 'circle', center: [mask.center[0], mask.center[1]], radius: mask.radius };
+  }
+  if (type === 'ellipse') {
+    return { type: 'ellipse', center: [mask.center[0], mask.center[1]], radiusX: mask.radiusX, radiusY: mask.radiusY };
+  }
+  return JSON.parse(JSON.stringify(mask));
 }
 
 // M985: valid UV rect of the backdrop snapshot within `sourceTexture`.
@@ -1838,31 +2059,39 @@ function resolveTargetViewport(gl, viewportInput, scale, label) {
 // (`viewport.scrollX/scrollY`, as render-plan emits). Returns null when
 // neither is present (zero scroll). Non-finite values fail closed.
 function maskOffsetFromSources(callOpts, viewportInput) {
-  const pick = (obj, keys) => {
-    if (!obj || typeof obj !== 'object') return null;
-    for (const key of keys) {
-      const value = obj[key];
-      if (value !== undefined && value !== null) {
-        const n = Number(value);
-        if (!Number.isFinite(n)) {
-          throw createBackdropBlurPassError(
-            BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS,
-            `${key} must be a finite number, got ${String(value)}`,
-            { [key]: value },
-            undefined,
-            RangeError,
-          );
-        }
-        return n;
+  let x = null;
+  let y = null;
+  if (callOpts && typeof callOpts === 'object') {
+    const cx = callOpts.scrollX !== undefined && callOpts.scrollX !== null ? callOpts.scrollX : callOpts.maskOffsetX;
+    if (cx !== undefined && cx !== null) {
+      x = Number(cx);
+      if (!Number.isFinite(x)) {
+        const key = callOpts.scrollX !== undefined && callOpts.scrollX !== null ? 'scrollX' : 'maskOffsetX';
+        throw createBackdropBlurPassError(BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS, `${key} must be a finite number, got ${String(callOpts[key])}`, { [key]: callOpts[key] }, undefined, RangeError);
       }
     }
-    return null;
-  };
-  let x = pick(callOpts, ['scrollX', 'maskOffsetX']);
-  let y = pick(callOpts, ['scrollY', 'maskOffsetY']);
+    const cy = callOpts.scrollY !== undefined && callOpts.scrollY !== null ? callOpts.scrollY : callOpts.maskOffsetY;
+    if (cy !== undefined && cy !== null) {
+      y = Number(cy);
+      if (!Number.isFinite(y)) {
+        const key = callOpts.scrollY !== undefined && callOpts.scrollY !== null ? 'scrollY' : 'maskOffsetY';
+        throw createBackdropBlurPassError(BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS, `${key} must be a finite number, got ${String(callOpts[key])}`, { [key]: callOpts[key] }, undefined, RangeError);
+      }
+    }
+  }
   if ((x === null || y === null) && viewportInput && typeof viewportInput === 'object' && !Array.isArray(viewportInput) && !ArrayBuffer.isView(viewportInput)) {
-    if (x === null) x = pick(viewportInput, ['scrollX']);
-    if (y === null) y = pick(viewportInput, ['scrollY']);
+    if (x === null && viewportInput.scrollX !== undefined && viewportInput.scrollX !== null) {
+      x = Number(viewportInput.scrollX);
+      if (!Number.isFinite(x)) {
+        throw createBackdropBlurPassError(BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS, `scrollX must be a finite number, got ${String(viewportInput.scrollX)}`, { scrollX: viewportInput.scrollX }, undefined, RangeError);
+      }
+    }
+    if (y === null && viewportInput.scrollY !== undefined && viewportInput.scrollY !== null) {
+      y = Number(viewportInput.scrollY);
+      if (!Number.isFinite(y)) {
+        throw createBackdropBlurPassError(BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS, `scrollY must be a finite number, got ${String(viewportInput.scrollY)}`, { scrollY: viewportInput.scrollY }, undefined, RangeError);
+      }
+    }
   }
   if (x === null && y === null) return null;
   return { x: x === null ? 0 : x, y: y === null ? 0 : y };
@@ -2097,7 +2326,7 @@ export function computeBackdropBlurRegion(item, options = {}) {
     radius: geo.radius.slice(),
     radii: geo.radius.slice(),
     verticalRadii: geo.verticalRadii.slice(),
-    mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
+    mask: cloneNormalizedMask(geo.mask),
     maskType: geo.maskType,
     maskOversize: Boolean(geo.maskOversize),
     maskPointCount: geo.maskPointCount !== undefined && geo.maskPointCount !== null ? geo.maskPointCount : null,
@@ -2130,7 +2359,7 @@ function makeSkippedItemResult(item, itemIndex, order, geo) {
     shapeRect: geo.shapeRect.slice(),
     radius: geo.radius.slice(),
     verticalRadii: geo.verticalRadii.slice(),
-    mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
+    mask: cloneNormalizedMask(geo.mask),
     maskType: geo.maskType,
     maskOversize: Boolean(geo.maskOversize),
     maskPointCount: geo.maskPointCount !== undefined && geo.maskPointCount !== null ? geo.maskPointCount : null,
@@ -2368,13 +2597,17 @@ export function createBackdropBlurPass(options = {}) {
         ? extractItemList(input)
         : { list: segmentItems, viewport: input && typeof input === 'object' ? input.viewport : undefined };
       const matched = [];
-      for (let i = 0; i < extracted.list.length; i += 1) {
-        const candidate = extracted.list[i];
+      const extractedList = extracted.list;
+      for (let i = 0; i < extractedList.length; i += 1) {
+        const candidate = extractedList[i];
         if (candidate === null || candidate === undefined) continue;
-        const wrappedIndex = candidate && typeof candidate === 'object' && 'item' in candidate && candidate.item && Number.isInteger(candidate.itemIndex)
-          ? candidate.itemIndex
-          : i;
-        const bare = candidate && typeof candidate === 'object' && 'item' in candidate ? candidate.item : candidate;
+        let bare = candidate;
+        let wrappedIndex = i;
+        if (typeof candidate === 'object' && 'item' in candidate) {
+          const inner = candidate.item;
+          if (inner && Number.isInteger(candidate.itemIndex)) wrappedIndex = candidate.itemIndex;
+          bare = inner;
+        }
         if (bare && isBackdropBlurItem(bare)) matched.push({ item: bare, itemIndex: wrappedIndex });
       }
 
@@ -2593,7 +2826,7 @@ export function createBackdropBlurPass(options = {}) {
           shapeRect: geo.shapeRect.slice(),
           radius: geo.radius.slice(),
           verticalRadii: geo.verticalRadii.slice(),
-          mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
+          mask: cloneNormalizedMask(geo.mask),
           maskType: geo.maskType,
           maskOversize: Boolean(geo.maskOversize),
           maskPointCount: geo.maskPointCount !== undefined && geo.maskPointCount !== null ? geo.maskPointCount : null,
@@ -2644,7 +2877,7 @@ export function createBackdropBlurPass(options = {}) {
           radius: geo.radius.slice(),
           radii: geo.radius.slice(),
           verticalRadii: geo.verticalRadii.slice(),
-          mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
+          mask: cloneNormalizedMask(geo.mask),
           maskType: geo.maskType,
           maskOversize: Boolean(geo.maskOversize),
           maskPointCount: geo.maskPointCount !== undefined && geo.maskPointCount !== null ? geo.maskPointCount : null,
@@ -2706,19 +2939,15 @@ export function createBackdropBlurPass(options = {}) {
           try { rawW = passOpts.sourceWidth; } catch (err) { throw new RenderContractError([{ index: null, nodeId: null, field: 'source-bounds', reason: `unreadable sourceWidth: ${err && err.message ? err.message : String(err)}`, valueSummary: null }], 1); }
           try { rawH = passOpts.sourceHeight; } catch (err) { throw new RenderContractError([{ index: null, nodeId: null, field: 'source-bounds', reason: `unreadable sourceHeight: ${err && err.message ? err.message : String(err)}`, valueSummary: null }], 1); }
           const sanitized = sanitizeSourceBounds(rawB, rawW, rawH);
-          if (sanitized.bounds) passOpts.sourceBounds = sanitized.bounds.slice();
+          const sBounds = sanitized.bounds;
+          const sWidth = sanitized.width;
+          const sHeight = sanitized.height;
+          if (sBounds) passOpts.sourceBounds = sBounds.slice();
           else delete passOpts.sourceBounds;
-          if (sanitized.width !== null) passOpts.sourceWidth = sanitized.width;
+          if (sWidth !== null) passOpts.sourceWidth = sWidth;
           else delete passOpts.sourceWidth;
-          if (sanitized.height !== null) passOpts.sourceHeight = sanitized.height;
+          if (sHeight !== null) passOpts.sourceHeight = sHeight;
           else delete passOpts.sourceHeight;
-          const validRectSrc = {
-            sourceBounds: passOpts.sourceBounds,
-            sourceWidth: passOpts.sourceWidth,
-            sourceHeight: passOpts.sourceHeight,
-            sourceTextureWidth: passOpts.sourceWidth,
-            sourceTextureHeight: passOpts.sourceHeight,
-          };
           // Custom-executor pass-through evidence ONLY: the default
           // blur.mjs executor ignores these four fields and computes its
           // own `plan.sourceUvRect` (window mapped into page-texture UV
@@ -2730,12 +2959,16 @@ export function createBackdropBlurPass(options = {}) {
           // applied twice. Real default-path edge protection is the
           // shader window-UV clamp + pooled CLAMP_TO_EDGE (pre-existing)
           // and the texParameteri clamp below for caller textures.
-          passOpts.sourceValidRect = resolveSourceValidRect(validRectSrc).slice();
-          passOpts.sourceUvRect = passOpts.sourceValidRect.slice();
+          // The sanitized bounds/width/height are already finite: the valid
+          // UV sub-rect is derived directly (identical to re-running
+          // resolveSourceValidRect on the sanitized passOpts fields).
+          const validUv = validUvRectFromSanitized(sBounds, sWidth, sHeight);
+          passOpts.sourceValidRect = validUv;
+          passOpts.sourceUvRect = validUv.slice();
           passOpts.edgeClamp = 'CLAMP_TO_EDGE';
           passOpts.wrapMode = 'CLAMP_TO_EDGE';
-          itemResult.sourceValidRect = passOpts.sourceValidRect.slice();
-          itemResult.sourceUvRect = passOpts.sourceUvRect.slice();
+          itemResult.sourceValidRect = validUv.slice();
+          itemResult.sourceUvRect = validUv.slice();
           itemResult.edgeClamp = 'CLAMP_TO_EDGE';
           itemResult.wrapMode = 'CLAMP_TO_EDGE';
           if (sourceTexture !== undefined && sourceTexture !== null) {
@@ -2765,34 +2998,14 @@ export function createBackdropBlurPass(options = {}) {
           if (vpInfo.viewport) passOpts.targetViewport = vpInfo.viewport.slice();
         }
         {
-          const rawOriginX = callOpts.targetOriginX !== undefined ? callOpts.targetOriginX : (input && typeof input === 'object' ? input.targetOriginX : undefined);
-          if (rawOriginX !== undefined && rawOriginX !== null) {
-            const n = Number(rawOriginX);
-            if (!Number.isFinite(n)) {
-              throw createBackdropBlurPassError(
-                BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS,
-                `createBackdropBlurPass: targetOriginX must be a finite number, got ${String(rawOriginX)}`,
-                { targetOriginX: rawOriginX },
-                undefined,
-                RangeError,
-              );
-            }
-            passOpts.targetOriginX = n;
-          }
-          const rawOriginY = callOpts.targetOriginY !== undefined ? callOpts.targetOriginY : (input && typeof input === 'object' ? input.targetOriginY : undefined);
-          if (rawOriginY !== undefined && rawOriginY !== null) {
-            const n = Number(rawOriginY);
-            if (!Number.isFinite(n)) {
-              throw createBackdropBlurPassError(
-                BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS,
-                `createBackdropBlurPass: targetOriginY must be a finite number, got ${String(rawOriginY)}`,
-                { targetOriginY: rawOriginY },
-                undefined,
-                RangeError,
-              );
-            }
-            passOpts.targetOriginY = n;
-          }
+          const rawOriginX = callOpts.targetOriginX !== undefined ? callOpts.targetOriginX
+            : (input && typeof input === 'object' ? input.targetOriginX : undefined);
+          const originX = resolveTargetOrigin(rawOriginX, 'targetOriginX');
+          if (originX !== undefined) passOpts.targetOriginX = originX;
+          const rawOriginY = callOpts.targetOriginY !== undefined ? callOpts.targetOriginY
+            : (input && typeof input === 'object' ? input.targetOriginY : undefined);
+          const originY = resolveTargetOrigin(rawOriginY, 'targetOriginY');
+          if (originY !== undefined) passOpts.targetOriginY = originY;
         }
 
         // M985: blur(0) flows to the executor with blurPx 0 / blurIsZero —

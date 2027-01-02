@@ -65,18 +65,75 @@ const GL_FALLBACK = Object.freeze({
   CLAMP_TO_EDGE: 0x812f,
 });
 
-function enumOf(gl, key) {
+// Cache a key only when gl has an OWN non-accessor, non-writable,
+// non-configurable data property (an immutable constant). Mutable mock
+// contexts keep reading gl[key] on every call, so a changed mock constant is
+// never stale.
+const GL_ENUM_CACHE = new WeakMap();
+const GL_ENUM_DIRECT = Object.freeze({});
+
+function readEnumDirectly(gl, key) {
   const value = gl[key];
   return value === undefined || value === null ? GL_FALLBACK[key] : value;
 }
 
-function callIf(gl, method, ...args) {
-  if (typeof gl[method] === 'function') return gl[method](...args);
+function immutableEnumValue(gl, key) {
+  let desc;
+  try {
+    desc = Object.getOwnPropertyDescriptor(gl, key);
+  } catch {
+    return undefined;
+  }
+  if (desc !== undefined && desc.get === undefined && desc.set === undefined
+    && desc.writable === false && desc.configurable === false
+    && desc.value !== undefined && desc.value !== null) {
+    return desc.value;
+  }
   return undefined;
+}
+
+function enumOf(gl, key) {
+  if (gl === null || gl === undefined) return GL_FALLBACK[key];
+  const kind = typeof gl;
+  if (kind !== 'object' && kind !== 'function') return readEnumDirectly(gl, key);
+  let table = GL_ENUM_CACHE.get(gl);
+  if (table !== undefined) {
+    const hit = table[key];
+    if (hit !== undefined) return hit === GL_ENUM_DIRECT ? readEnumDirectly(gl, key) : hit;
+  } else {
+    table = Object.create(null);
+    GL_ENUM_CACHE.set(gl, table);
+  }
+  const immutable = immutableEnumValue(gl, key);
+  if (immutable !== undefined) {
+    table[key] = immutable;
+    return immutable;
+  }
+  table[key] = GL_ENUM_DIRECT;
+  return readEnumDirectly(gl, key);
+}
+
+function callIf(gl, method, a, b, c, d, e, f, g, h) {
+  const fn = gl[method];
+  if (typeof fn !== 'function') return undefined;
+  switch (arguments.length) {
+    case 2: return fn.call(gl);
+    case 3: return fn.call(gl, a);
+    case 4: return fn.call(gl, a, b);
+    case 5: return fn.call(gl, a, b, c);
+    case 6: return fn.call(gl, a, b, c, d);
+    case 7: return fn.call(gl, a, b, c, d, e);
+    case 8: return fn.call(gl, a, b, c, d, e, f);
+    case 9: return fn.call(gl, a, b, c, d, e, f, g);
+    case 10: return fn.call(gl, a, b, c, d, e, f, g, h);
+    default: return fn.apply(gl, Array.prototype.slice.call(arguments, 2));
+  }
 }
 
 export const MAX_GAUSSIAN_KERNEL_RADIUS = 64;
 export const MAX_GAUSSIAN_KERNEL_TAPS = MAX_GAUSSIAN_KERNEL_RADIUS * 2 + 1;
+const GAUSSIAN_STEP_H_CONST = Object.freeze([1, 0]);
+const GAUSSIAN_STEP_V_CONST = Object.freeze([0, 1]);
 // Polygon clip masks (M769/M1476): BACKDROP_COMPOSITE_FRAGMENT reads polygon
 // vertices with texelFetch from an RGBA32F data texture (one texel per point:
 // [x, y, 0, 0]) instead of a language-level uniform vec2 array, so the domain
@@ -1081,14 +1138,13 @@ export function backdropFilterPassPlan({
     (clampedRect[0] + clampedRect[2]) / vw,
     (clampedRect[1] + clampedRect[3]) / vh,
   ];
-  const glUv = (px, py) => [px / vw, 1 - py / vh];
   const sourceUvRect = empty
     ? [0, 0, 0, 0]
     : [
-      glUv(winX0, winY1)[0],
-      glUv(winX0, winY1)[1],
-      glUv(winX1, winY0)[0],
-      glUv(winX1, winY0)[1],
+      winX0 / vw,
+      1 - winY1 / vh,
+      winX1 / vw,
+      1 - winY0 / vh,
     ];
   const windowUvClamp = empty
     ? [0, 0, 0, 0]
@@ -1164,8 +1220,13 @@ export function backdropFilterPassPlan({
       });
     }
   }
-  const downPasses = passes.filter((p) => p.kind === 'down');
-  const upPasses = passes.filter((p) => p.kind === 'up');
+  const downPasses = [];
+  const upPasses = [];
+  for (let i = 0; i < passes.length; i += 1) {
+    const p = passes[i];
+    if (p.kind === 'down') downPasses.push(p);
+    else if (p.kind === 'up') upPasses.push(p);
+  }
 
   return {
     rect: [rx, ry, rw, rh],
@@ -2370,6 +2431,8 @@ function snapshotGLState(gl) {
   return snapshotTrackedGLState(gl);
 }
 
+const RESTORE_CAP_KEYS = Object.freeze(['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']);
+
 function restoreGLState(gl, saved) {
   const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
   const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
@@ -2392,7 +2455,8 @@ function restoreGLState(gl, saved) {
   if (saved.clearColor && typeof gl.clearColor === 'function') {
     gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
   }
-  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
+  for (let i = 0; i < RESTORE_CAP_KEYS.length; i += 1) {
+    const key = RESTORE_CAP_KEYS[i];
     if (saved.caps[key] === undefined) continue;
     if (saved.caps[key]) callIf(gl, 'enable', enumOf(gl, key));
     else callIf(gl, 'disable', enumOf(gl, key));
@@ -2631,12 +2695,22 @@ export function runBackdropPass(options = {}) {
     const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
     const textureTarget = enumOf(gl, 'TEXTURE_2D');
     const texture0 = enumOf(gl, 'TEXTURE0');
+    const triStripEnum = enumOf(gl, 'TRIANGLE_STRIP');
+    const scissorTestEnum = enumOf(gl, 'SCISSOR_TEST');
+    const stencilTestEnum = enumOf(gl, 'STENCIL_TEST');
+    const depthTestEnum = enumOf(gl, 'DEPTH_TEST');
+    const blendEnum = enumOf(gl, 'BLEND');
+    const colorBufferBitEnum = enumOf(gl, 'COLOR_BUFFER_BIT');
+    const nearestEnum = enumOf(gl, 'NEAREST');
+    const funcAddEnum = enumOf(gl, 'FUNC_ADD');
+    const oneEnum = enumOf(gl, 'ONE');
+    const oneMinusSrcAlphaEnum = enumOf(gl, 'ONE_MINUS_SRC_ALPHA');
 
     const disablePassCaps = () => {
-      callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
-      callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
-      callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
-      callIf(gl, 'disable', enumOf(gl, 'BLEND'));
+      callIf(gl, 'disable', scissorTestEnum);
+      callIf(gl, 'disable', stencilTestEnum);
+      callIf(gl, 'disable', depthTestEnum);
+      callIf(gl, 'disable', blendEnum);
     };
 
     const bindInput = (unit, tex) => {
@@ -2672,7 +2746,8 @@ export function runBackdropPass(options = {}) {
         setUniform1i(gl, programs, programKey, 'u_radius', uniforms.radius);
         setUniform2f(gl, programs, programKey, 'u_step', uniforms.step[0], uniforms.step[1]);
       }
-      drawQuad(gl, state);
+      callIf(gl, 'drawArrays', triStripEnum, 0, 4);
+      state.drawCalls += 1;
     };
 
     const shareCache = options.shareCache && typeof options.shareCache === 'object' ? options.shareCache : null;
@@ -2771,9 +2846,9 @@ export function runBackdropPass(options = {}) {
       // (never stale pool content). SCISSOR_TEST must be off for the clear and is restored by
       // restoreGLState in the outer finally; clearColor is captured/restored the same way.
       callIf(gl, 'bindFramebuffer', drawTarget, snapHandle.framebuffer);
-      callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+      callIf(gl, 'disable', scissorTestEnum);
       if (typeof gl.clearColor === 'function') gl.clearColor(0, 0, 0, 0);
-      callIf(gl, 'clear', enumOf(gl, 'COLOR_BUFFER_BIT'));
+      callIf(gl, 'clear', colorBufferBitEnum);
       const canCopy = typeof gl.copyTexSubImage2D === 'function';
       const canBlit = typeof gl.blitFramebuffer === 'function';
       if (!canCopy && !canBlit) {
@@ -2802,7 +2877,7 @@ export function runBackdropPass(options = {}) {
           // SCISSOR_TEST applies to blit destination window coordinates; a caller scissor box
           // (e.g. leftover element clip) would discard the snapshot. Disabled for the blit and
           // restored by restoreGLState in the outer finally.
-          callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+          callIf(gl, 'disable', scissorTestEnum);
           gl.blitFramebuffer(
             copyX0,
             copyY0,
@@ -2812,8 +2887,8 @@ export function runBackdropPass(options = {}) {
             dstY,
             dstX + copyW,
             dstY + copyH,
-            enumOf(gl, 'COLOR_BUFFER_BIT'),
-            enumOf(gl, 'NEAREST'),
+            colorBufferBitEnum,
+            nearestEnum,
           );
         }
       }
@@ -2843,52 +2918,98 @@ export function runBackdropPass(options = {}) {
       result.premultipliedAlpha = true;
       result.sharedBackdropReused = true;
     } else {
-    for (const step of chainPlan.passes) {
+    const chainPasses = chainPlan.passes;
+    let weightsCache = null;
+    let weightsRadiusCache = 0;
+    const uvWindow = chainPlan.windowUvClamp;
+    const uvScratch = [0, 0, 0, 0];
+    const texelScratch = [0, 0];
+    const drawUniforms = {};
+    for (let pi = 0; pi < chainPasses.length; pi += 1) {
+      const step = chainPasses[pi];
       const dst = acquireTracked(step.width, step.height);
+      const kind = step.kind;
       let programKey;
-      const uniforms = { uvRect: working.uvRect.slice() };
-      if (step.kind === 'copy') {
+      let uvClamp = null;
+      let texelSize = null;
+      let offset;
+      let premultiply;
+      let weights = null;
+      let kernelRadius = 0;
+      let stepPair = null;
+      const curUv = working.uvRect;
+      uvScratch[0] = curUv[0];
+      uvScratch[1] = curUv[1];
+      uvScratch[2] = curUv[2];
+      uvScratch[3] = curUv[3];
+      if (kind === 'copy') {
         programKey = 'copy';
-        // M1263: convert the straight snapshot / sourceTexture to premultiplied RGBA once.
-        uniforms.premultiply = 0;
-      } else if (step.kind === 'gaussianH' || step.kind === 'gaussianV') {
-        const sigma = chainPlan.blurPx / 2;
-        const radiusCap = Math.min(MAX_GAUSSIAN_KERNEL_RADIUS, Math.ceil(sigma * 3));
-        const weightsUpload = buildSeparableKernelUpload(sigma, radiusCap);
-        const kernelRadius = Math.min(MAX_GAUSSIAN_KERNEL_RADIUS, Math.max(1, (weightsUpload.length - 1) >> 1));
-        programKey = step.kind;
-        uniforms.uvClamp = chainPlan.windowUvClamp;
-        uniforms.texelSize = [1 / Math.max(1, working.logicalW), 1 / Math.max(1, working.logicalH)];
-        uniforms.weights = weightsUpload;
-        uniforms.radius = kernelRadius;
-        uniforms.step = step.kind === 'gaussianH' ? [1, 0] : [0, 1];
+        premultiply = 0;
+      } else if (kind === 'gaussianH' || kind === 'gaussianV') {
+        let weightsUpload;
+        if (kind === 'gaussianV' && weightsCache !== null) {
+          weightsUpload = weightsCache;
+          kernelRadius = weightsRadiusCache;
+        } else {
+          const sigma = chainPlan.blurPx / 2;
+          const radiusCap = Math.min(MAX_GAUSSIAN_KERNEL_RADIUS, Math.ceil(sigma * 3));
+          weightsUpload = buildSeparableKernelUpload(sigma, radiusCap);
+          kernelRadius = Math.min(MAX_GAUSSIAN_KERNEL_RADIUS, Math.max(1, (weightsUpload.length - 1) >> 1));
+          if (kind === 'gaussianH') {
+            weightsCache = weightsUpload;
+            weightsRadiusCache = kernelRadius;
+          }
+        }
+        programKey = kind;
+        uvClamp = uvWindow;
+        texelScratch[0] = 1 / Math.max(1, working.logicalW);
+        texelScratch[1] = 1 / Math.max(1, working.logicalH);
+        texelSize = texelScratch;
+        weights = weightsUpload;
+        stepPair = kind === 'gaussianH' ? GAUSSIAN_STEP_H_CONST : GAUSSIAN_STEP_V_CONST;
       } else {
-        programKey = step.kind === 'down' ? 'down' : 'up';
-        uniforms.uvClamp = chainPlan.windowUvClamp;
-        uniforms.texelSize = [1 / Math.max(1, working.logicalW), 1 / Math.max(1, working.logicalH)];
-        uniforms.offset = step.offset;
+        programKey = kind === 'down' ? 'down' : 'up';
+        uvClamp = uvWindow;
+        texelScratch[0] = 1 / Math.max(1, working.logicalW);
+        texelScratch[1] = 1 / Math.max(1, working.logicalH);
+        texelSize = texelScratch;
+        offset = step.offset;
       }
-      drawPassTo(programKey, dst, step.width, step.height, working.texture, uniforms);
-      if (step.kind === 'copy') {
+      drawUniforms.uvRect = uvScratch;
+      drawUniforms.uvClamp = uvClamp;
+      drawUniforms.texelSize = texelSize;
+      drawUniforms.offset = offset;
+      drawUniforms.premultiply = premultiply;
+      drawUniforms.weights = weights;
+      drawUniforms.radius = kernelRadius;
+      drawUniforms.step = stepPair;
+      drawPassTo(programKey, dst, step.width, step.height, working.texture, drawUniforms);
+      if (kind === 'copy') {
         chainPremultiplied = true;
         result.premultipliedAlpha = true;
       }
       result.passCount += 1;
       result.passes.push({
-        kind: step.kind,
-        passType: step.kind === 'copy' ? (sourceTexture ? 'snapshot-downsample' : 'window-snapshot') : step.passType,
+        kind,
+        passType: kind === 'copy' ? (sourceTexture ? 'snapshot-downsample' : 'window-snapshot') : step.passType,
         width: step.width,
         height: step.height,
         target: dst,
       });
       const consumedHandle = working.handle || null;
-      working = {
-        handle: dst,
-        texture: dst.texture,
-        uvRect: [0, 0, step.width / dst.width, step.height / dst.height],
-        logicalW: step.width,
-        logicalH: step.height,
-      };
+      const srcW = dst.width;
+      const srcH = dst.height;
+      const nextW = step.width;
+      const nextH = step.height;
+      working.handle = dst;
+      working.texture = dst.texture;
+      if (!working.uvRect) working.uvRect = [0, 0, 0, 0];
+      working.uvRect[0] = 0;
+      working.uvRect[1] = 0;
+      working.uvRect[2] = nextW / srcW;
+      working.uvRect[3] = nextH / srcH;
+      working.logicalW = nextW;
+      working.logicalH = nextH;
       if (earlyRelease && consumedHandle) releaseTracked(consumedHandle);
     }
     if (shareKey && working.handle && sharedFramePlan && sharedFramePlan.passes.length > 0) {
@@ -2957,21 +3078,16 @@ export function runBackdropPass(options = {}) {
     }
     callIf(gl, 'viewport', compViewport[0], compViewport[1], compViewport[2], compViewport[3]);
     disablePassCaps();
-    callIf(gl, 'enable', enumOf(gl, 'BLEND'));
+    callIf(gl, 'enable', blendEnum);
     if (typeof gl.blendEquationSeparate === 'function') {
-      gl.blendEquationSeparate(enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
+      gl.blendEquationSeparate(funcAddEnum, funcAddEnum);
     } else if (typeof gl.blendEquation === 'function') {
-      gl.blendEquation(enumOf(gl, 'FUNC_ADD'));
+      gl.blendEquation(funcAddEnum);
     }
     if (typeof gl.blendFuncSeparate === 'function') {
-      gl.blendFuncSeparate(
-        enumOf(gl, 'ONE'),
-        enumOf(gl, 'ONE_MINUS_SRC_ALPHA'),
-        enumOf(gl, 'ONE'),
-        enumOf(gl, 'ONE_MINUS_SRC_ALPHA'),
-      );
+      gl.blendFuncSeparate(oneEnum, oneMinusSrcAlphaEnum, oneEnum, oneMinusSrcAlphaEnum);
     } else if (typeof gl.blendFunc === 'function') {
-      gl.blendFunc(enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'));
+      gl.blendFunc(oneEnum, oneMinusSrcAlphaEnum);
     }
     callIf(gl, 'useProgram', programs.composite);
     bindInput(0, working.texture);
@@ -3059,7 +3175,8 @@ export function runBackdropPass(options = {}) {
       const prevMaskBinding = readTrackedTextureBinding(gl, maskUnit);
       callIf(gl, 'bindTexture', textureTarget, maskUpload ? maskUpload.texture : null);
       try {
-        drawQuad(gl, state);
+        callIf(gl, 'drawArrays', triStripEnum, 0, 4);
+        state.drawCalls += 1;
       } finally {
         callIf(gl, 'activeTexture', maskUnit);
         callIf(gl, 'bindTexture', textureTarget, prevMaskBinding);
