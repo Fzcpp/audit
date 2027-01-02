@@ -3061,9 +3061,11 @@ function decodePool(words, poolStart, poolWordCount, stringCount, canonical) {
 // a fresh deep copy so mutations never leak into the cache;
 // decodeUst1FrozenShared returns the shared frozen value.
 
-const UST1_DECODE_MEMO_CAPACITY = 32;
+const UST1_DECODE_MEMO_CAPACITY = 256;
+const UST1_DECODE_MEMO_MAX_BYTES = 16 * 1024 * 1024;
 const UST1_DECODE_MEMO = new Map();
 let ust1DecodeMemoEntryCount = 0;
+let ust1DecodeMemoTotalBytes = 0;
 let ust1DecodeMemoTick = 0;
 
 function hashUst1BytesForMemo(bytes) {
@@ -3222,6 +3224,11 @@ function ust1MemoMapKey(hash, byteLength) {
 
 function decodeUst1BytesCachedShared(bytes) {
   const byteLength = bytes.byteLength;
+  if (byteLength > UST1_DECODE_MEMO_MAX_BYTES) {
+    const value = decodeUst1Bytes(bytes);
+    deepFreezeUst1(value);
+    return value;
+  }
   const hash = hashUst1BytesForMemo(bytes);
   const memoKey = ust1MemoMapKey(hash, byteLength);
   const bucket = UST1_DECODE_MEMO.get(memoKey);
@@ -3251,7 +3258,8 @@ function decodeUst1BytesCachedShared(bytes) {
     UST1_DECODE_MEMO.set(memoKey, [newEntry]);
   }
   ust1DecodeMemoEntryCount += 1;
-  while (ust1DecodeMemoEntryCount > UST1_DECODE_MEMO_CAPACITY) {
+  ust1DecodeMemoTotalBytes += storedBytes.byteLength;
+  while (ust1DecodeMemoEntryCount > UST1_DECODE_MEMO_CAPACITY || ust1DecodeMemoTotalBytes > UST1_DECODE_MEMO_MAX_BYTES) {
     let oldestBucketKey;
     let oldestEntryIndex = -1;
     let oldestTick = Infinity;
@@ -3264,10 +3272,14 @@ function decodeUst1BytesCachedShared(bytes) {
         }
       }
     }
+    if (oldestBucketKey === undefined) break;
     const oldestList = UST1_DECODE_MEMO.get(oldestBucketKey);
+    const removed = oldestList[oldestEntryIndex];
+    const removedBytes = removed.bytes ? removed.bytes.byteLength : 0;
     oldestList.splice(oldestEntryIndex, 1);
     if (oldestList.length === 0) UST1_DECODE_MEMO.delete(oldestBucketKey);
     ust1DecodeMemoEntryCount -= 1;
+    ust1DecodeMemoTotalBytes -= removedBytes;
   }
   return value;
 }
