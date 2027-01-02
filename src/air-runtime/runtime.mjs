@@ -1297,7 +1297,49 @@ export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
 // which is why the sliced stream is never re-canonicalized. Returns null on
 // ANY validation mismatch or non-kernel stream: the caller then keeps the
 // original createSegmentDrawPlan + packRenderPlan path without throwing.
-function sliceKernelStreamForSegment(plan, seg, fullPacked, fullBuffer, fullRanges, fullRangeCount, fullInstanceCount, stride) {
+function prepareKernelStreamSliceContext(plan, fullPacked, fullRanges, fullRangeCount, fullInstanceCount, stride) {
+  if (!plan || !Array.isArray(plan.items)) return { ok: false };
+  if (!fullPacked || typeof fullPacked !== 'object') return { ok: false };
+  if (fullPacked.instanceStream !== KERNEL_EXPANDED_INSTANCE_STREAM) return { ok: false };
+  if (!(fullRanges instanceof Uint32Array)) return { ok: false };
+  const fullItems = plan.items;
+  const fullItemCount = fullItems.length;
+  if (!Number.isInteger(fullRangeCount) || fullRangeCount !== fullItemCount) return { ok: false };
+  if (fullRanges.length < fullItemCount * ITEM_INSTANCE_RANGE_STRIDE_U32) return { ok: false };
+  if (!Number.isInteger(fullInstanceCount) || fullInstanceCount < 0) return { ok: false };
+  if (!Number.isInteger(stride) || stride <= 0) return { ok: false };
+  const fullBuffer = fullPacked.buffer;
+  if (!(fullBuffer instanceof Float32Array)) return { ok: false };
+  if (fullBuffer.length < fullInstanceCount * stride) return { ok: false };
+  // Full-table invariants (same contract decodeKernelOutputs enforces): one
+  // contiguous row per full-plan item, count >= 1, rows summing to the
+  // declared instance count. Any drift fails the slice closed to the
+  // packRenderPlan fallback instead of copying out-of-range instances.
+  let expectedStart = 0;
+  for (let i = 0; i < fullItemCount; i += 1) {
+    const rowStart = fullRanges[i * ITEM_INSTANCE_RANGE_STRIDE_U32];
+    const rowCount = fullRanges[i * ITEM_INSTANCE_RANGE_STRIDE_U32 + 1];
+    if (rowStart !== expectedStart || rowCount < 1) return { ok: false };
+    expectedStart += rowCount;
+  }
+  if (expectedStart !== fullInstanceCount) return { ok: false };
+  // One O(N) identity index shared across all segments of this draw call:
+  // `fullItems.indexOf` inside the per-draw-item loop made the slice O(N*M).
+  const fullIndexByItem = new Map();
+  for (let i = 0; i < fullItemCount; i += 1) {
+    const item = fullItems[i];
+    if (item !== null && typeof item === 'object' && !fullIndexByItem.has(item)) {
+      fullIndexByItem.set(item, i);
+    }
+  }
+  return {
+    ok: true,
+    fullIndexByItem,
+    fullItems,
+  };
+}
+
+function sliceKernelStreamForSegment(plan, seg, fullPacked, fullBuffer, fullRanges, fullRangeCount, fullInstanceCount, stride, sharedCtx = null) {
   if (!plan || !Array.isArray(plan.items) || !seg || !Array.isArray(seg.drawItems)) return null;
   if (!fullPacked || typeof fullPacked !== 'object') return null;
   if (fullPacked.instanceStream !== KERNEL_EXPANDED_INSTANCE_STREAM) return null;
@@ -1310,10 +1352,8 @@ function sliceKernelStreamForSegment(plan, seg, fullPacked, fullBuffer, fullRang
   if (!Number.isInteger(fullInstanceCount) || fullInstanceCount < 0) return null;
   if (!Number.isInteger(stride) || stride <= 0) return null;
   if (fullBuffer.length < fullInstanceCount * stride) return null;
-  // Full-table invariants (same contract decodeKernelOutputs enforces): one
-  // contiguous row per full-plan item, count >= 1, rows summing to the
-  // declared instance count. Any drift fails the slice closed to the
-  // packRenderPlan fallback instead of copying out-of-range instances.
+  // Re-check per segment so mid-loop mutations (e.g. snapshot hooks touching
+  // packed.itemInstanceRanges / instanceStream) still fall back per segment.
   let expectedStart = 0;
   for (let i = 0; i < fullItemCount; i += 1) {
     const rowStart = fullRanges[i * ITEM_INSTANCE_RANGE_STRIDE_U32];
@@ -1322,13 +1362,16 @@ function sliceKernelStreamForSegment(plan, seg, fullPacked, fullBuffer, fullRang
     expectedStart += rowCount;
   }
   if (expectedStart !== fullInstanceCount) return null;
-  // One O(N) identity index for the whole call: `fullItems.indexOf` inside the
-  // per-draw-item loop made the slice O(N*M) on every segmented frame.
-  const fullIndexByItem = new Map();
-  for (let i = 0; i < fullItemCount; i += 1) {
-    const item = fullItems[i];
-    if (item !== null && typeof item === 'object' && !fullIndexByItem.has(item)) {
-      fullIndexByItem.set(item, i);
+  let fullIndexByItem;
+  if (sharedCtx && sharedCtx.ok && sharedCtx.fullItems === fullItems) {
+    fullIndexByItem = sharedCtx.fullIndexByItem;
+  } else {
+    fullIndexByItem = new Map();
+    for (let i = 0; i < fullItemCount; i += 1) {
+      const item = fullItems[i];
+      if (item !== null && typeof item === 'object' && !fullIndexByItem.has(item)) {
+        fullIndexByItem.set(item, i);
+      }
     }
   }
   const segItems = [];
@@ -7500,6 +7543,12 @@ export function createAirRuntime(deps) {
         };
         let segIndex = 0;
         const wholeDraw = !groupContentExcluded && drawSegments.length === 1 && drawSegments[0].backdropItems.length === 0;
+        const segSliceCtx = segStreamSliceable && !wholeDraw
+          ? prepareKernelStreamSliceContext(
+            plan, packed, packed.itemInstanceRanges,
+            packed.itemInstanceRangeCount, packed.instanceCount, INSTANCE_STRIDE_FLOATS,
+          )
+          : null;
         let frameOpened = false;
         try {
           for (const seg of drawSegments) {
@@ -7516,6 +7565,7 @@ export function createAirRuntime(deps) {
                 ? sliceKernelStreamForSegment(
                   plan, seg, packed, packed.buffer, packed.itemInstanceRanges,
                   packed.itemInstanceRangeCount, packed.instanceCount, INSTANCE_STRIDE_FLOATS,
+                  segSliceCtx && segSliceCtx.ok ? segSliceCtx : null,
                 )
                 : null;
               if (segSliced !== null) {
