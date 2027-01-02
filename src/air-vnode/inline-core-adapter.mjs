@@ -197,7 +197,7 @@ function malformedOutput(message, details) {
  *
  * INLINEDECODEMEMO: repeated inline-style tuples reuse their packed UTF-8
  * window from a bounded module-level memo keyed by the exact strings (nested
- * Maps, no concatenated keys; FIFO eviction with entry and byte budgets).
+ * Maps, no concatenated keys; O(1) FIFO eviction via a ring queue + head cursor).
  * Cached `Uint8Array` bytes are plain JS-heap allocations (never views on
  * `wasm.memory.buffer`), are never mutated after creation, and are only ever
  * copied into the latest wasm memory view inside `stageEncoded`.
@@ -216,7 +216,8 @@ const INLINE_ENCODE_CACHE_MAX_ENTRY_BYTES = 256 * 1024;
 const singleEncodeCache = new Map();
 const pairEncodeCache = new Map();
 const tripleEncodeCache = new Map();
-const encodeCacheFifo = [];
+const encodeCacheFifo = new Array(INLINE_ENCODE_CACHE_LIMIT);
+let encodeCacheFifoHead = 0;
 let encodeCacheEntries = 0;
 let encodeCacheBytes = 0;
 const encodeCacheCounters = { hits: 0, misses: 0, stores: 0, evictions: 0, skips: 0 };
@@ -244,8 +245,12 @@ function encodeCacheLookup(s0, s1, s2, count) {
 }
 
 function evictOldestEncodeEntry() {
-  const record = encodeCacheFifo.shift();
+  if (encodeCacheEntries === 0) return;
+  const record = encodeCacheFifo[encodeCacheFifoHead];
   if (record === undefined) return;
+  encodeCacheFifo[encodeCacheFifoHead] = undefined;
+  encodeCacheFifoHead += 1;
+  if (encodeCacheFifoHead === INLINE_ENCODE_CACHE_LIMIT) encodeCacheFifoHead = 0;
   if (record.count === 1) {
     singleEncodeCache.delete(record.s0);
   } else if (record.count === 2) {
@@ -276,7 +281,7 @@ function encodeCacheStore(s0, s1, s2, count, bytes, l0, l1, l2) {
     encodeCacheCounters.skips += 1;
     return null;
   }
-  while (encodeCacheFifo.length > 0
+  while (encodeCacheEntries > 0
     && (encodeCacheEntries >= INLINE_ENCODE_CACHE_LIMIT
       || encodeCacheBytes + nbytes > INLINE_ENCODE_CACHE_BYTE_LIMIT)) {
     evictOldestEncodeEntry();
@@ -286,7 +291,9 @@ function encodeCacheStore(s0, s1, s2, count, bytes, l0, l1, l2) {
     encodeCacheCounters.skips += 1;
     return null;
   }
-  const entry = { bytes, l0, l1, l2 };
+  const offset1 = (l0 + 3) & ~3;
+  const offset2 = (offset1 + l1 + 3) & ~3;
+  const entry = { bytes, l0, l1, l2, offset1, offset2 };
   if (count === 1) {
     singleEncodeCache.set(s0, entry);
   } else if (count === 2) {
@@ -309,7 +316,13 @@ function encodeCacheStore(s0, s1, s2, count, bytes, l0, l1, l2) {
     }
     inner.set(s2, entry);
   }
-  encodeCacheFifo.push({ count, s0, s1, s2, nbytes });
+  encodeCacheFifo[(encodeCacheFifoHead + encodeCacheEntries) % INLINE_ENCODE_CACHE_LIMIT] = {
+    count,
+    s0,
+    s1,
+    s2,
+    nbytes,
+  };
   encodeCacheEntries += 1;
   encodeCacheBytes += nbytes;
   encodeCacheCounters.stores += 1;
@@ -344,7 +357,8 @@ export function clearInlineCoreAdapterEncodeCache() {
   singleEncodeCache.clear();
   pairEncodeCache.clear();
   tripleEncodeCache.clear();
-  encodeCacheFifo.length = 0;
+  encodeCacheFifo.fill(undefined);
+  encodeCacheFifoHead = 0;
   encodeCacheEntries = 0;
   encodeCacheBytes = 0;
   encodeCacheCounters.hits = 0;
@@ -368,6 +382,16 @@ function scratchForBytes(minBytes) {
 function encodeIntoScratch(buf, pos, str, operation) {
   const len = str.length;
   for (let i = 0; i < len; i++) {
+    const cp = str.charCodeAt(i);
+    if (cp >= 0x80) return encodeUtf8Tail(buf, pos, str, i, operation);
+    buf[pos++] = cp;
+  }
+  return pos;
+}
+
+function encodeUtf8Tail(buf, pos, str, start, operation) {
+  const len = str.length;
+  for (let i = start; i < len; i++) {
     let cp = str.charCodeAt(i);
     if (cp < 0x80) {
       buf[pos++] = cp;
@@ -433,11 +457,10 @@ function encodeSpans(s0, s1, s2, count, operation) {
       encodedSpanOffsets[0] = 0;
       encodedSpanLengths[0] = cached.l0;
       if (count > 1) {
-        const off1 = (cached.l0 + 3) & ~3;
-        encodedSpanOffsets[1] = off1;
+        encodedSpanOffsets[1] = cached.offset1;
         encodedSpanLengths[1] = cached.l1;
         if (count > 2) {
-          encodedSpanOffsets[2] = (off1 + cached.l1 + 3) & ~3;
+          encodedSpanOffsets[2] = cached.offset2;
           encodedSpanLengths[2] = cached.l2;
         }
       }
@@ -487,8 +510,6 @@ function encodeSpans(s0, s1, s2, count, operation) {
   encodedWindowBytes = pos;
 }
 
-const asciiDecodeChunk = new Uint16Array(256);
-
 function decodeAsciiRun(bytes, start, end) {
   const len = end - start;
   if (len === 1) return String.fromCharCode(bytes[start]);
@@ -496,12 +517,19 @@ function decodeAsciiRun(bytes, start, end) {
   if (len === 3) return String.fromCharCode(bytes[start], bytes[start + 1], bytes[start + 2]);
   let out = '';
   let i = start;
+  const limit16 = end - 15;
+  while (i < limit16) {
+    out += String.fromCharCode(
+      bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+      bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+      bytes[i + 8], bytes[i + 9], bytes[i + 10], bytes[i + 11],
+      bytes[i + 12], bytes[i + 13], bytes[i + 14], bytes[i + 15],
+    );
+    i += 16;
+  }
   while (i < end) {
-    let n = end - i;
-    if (n > asciiDecodeChunk.length) n = asciiDecodeChunk.length;
-    for (let k = 0; k < n; k++) asciiDecodeChunk[k] = bytes[i + k];
-    i += n;
-    out += String.fromCharCode.apply(null, asciiDecodeChunk.subarray(0, n));
+    out += String.fromCharCode(bytes[i]);
+    i++;
   }
   return out;
 }
