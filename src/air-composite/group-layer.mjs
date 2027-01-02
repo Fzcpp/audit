@@ -2606,6 +2606,42 @@ function restoreState(gl, saved) {
 // map stays bounded. Locations are opaque GL objects and are never mutated.
 const UNIFORM_LOCATIONS = new WeakMap();
 
+function fillTransformBoundsAABB(rect, matrix, out, offset) {
+  const a = matrix[0];
+  const b = matrix[1];
+  const c = matrix[2];
+  const d = matrix[3];
+  const tx = matrix[4];
+  const ty = matrix[5];
+  if (a === 1 && b === 0 && c === 0 && d === 1 && tx === 0 && ty === 0) {
+    out[offset] = rect.x;
+    out[offset + 1] = rect.y;
+    out[offset + 2] = rect.width;
+    out[offset + 3] = rect.height;
+    return;
+  }
+  const x0 = rect.x;
+  const y0 = rect.y;
+  const x1 = rect.x + rect.width;
+  const y1 = rect.y + rect.height;
+  const qx0 = a * x0 + c * y0 + tx;
+  const qy0 = b * x0 + d * y0 + ty;
+  const qx1 = a * x1 + c * y0 + tx;
+  const qy1 = b * x1 + d * y0 + ty;
+  const qx2 = a * x0 + c * y1 + tx;
+  const qy2 = b * x0 + d * y1 + ty;
+  const qx3 = a * x1 + c * y1 + tx;
+  const qy3 = b * x1 + d * y1 + ty;
+  const minX = Math.min(qx0, qx1, qx2, qx3);
+  const maxX = Math.max(qx0, qx1, qx2, qx3);
+  const minY = Math.min(qy0, qy1, qy2, qy3);
+  const maxY = Math.max(qy0, qy1, qy2, qy3);
+  out[offset] = minX;
+  out[offset + 1] = minY;
+  out[offset + 2] = maxX - minX;
+  out[offset + 3] = maxY - minY;
+}
+
 export function createLayerCompositor(options = {}) {
   if (!options || typeof options !== 'object') {
     throw new TypeError('createLayerCompositor: options object is required');
@@ -2659,6 +2695,7 @@ export function createLayerCompositor(options = {}) {
   // Reused across every composite draw (WebGL copies uniform data synchronously),
   // so per-frame group compositing does not allocate a fresh Float32Array(9) per group.
   const matrix3Scratch = new Float32Array(9);
+  const footprintScratch = new Float64Array(8);
   let releaseCount = 0;
   let disposed = false;
   const blendModesUsed = new Set();
@@ -2966,49 +3003,24 @@ export function createLayerCompositor(options = {}) {
       // border-box blend against the backdrop actually beneath them
       // instead of clamped edge texels (P2-2). For non-expanded groups
       // layerRect == rect and this is byte-identical to placement.
-      const quadSourceRect = entry.layerRect || contentRectBox;
-      const lmQuad = entry.localMatrix;
-      const ma = lmQuad[0]; const mb = lmQuad[1]; const mc = lmQuad[2]; const md = lmQuad[3]; const mtx = lmQuad[4]; const mty = lmQuad[5];
-      let footX0; let footY0; let footX1; let footY1;
-      if (ma === 1 && mb === 0 && mc === 0 && md === 1 && mtx === 0 && mty === 0) {
-        footX0 = Math.min(contentRectBox.x, quadSourceRect.x);
-        footY0 = Math.min(contentRectBox.y, quadSourceRect.y);
-        footX1 = Math.max(contentRectBox.x + contentRectBox.width, quadSourceRect.x + quadSourceRect.width);
-        footY1 = Math.max(contentRectBox.y + contentRectBox.height, quadSourceRect.y + quadSourceRect.height);
-      } else {
-        const cx0 = contentRectBox.x;
-        const cy0 = contentRectBox.y;
-        const cx1 = cx0 + contentRectBox.width;
-        const cy1 = cy0 + contentRectBox.height;
-        const cqx0 = ma * cx0 + mc * cy0 + mtx;
-        const cqy0 = mb * cx0 + md * cy0 + mty;
-        const cqx1 = ma * cx1 + mc * cy0 + mtx;
-        const cqy1 = mb * cx1 + md * cy0 + mty;
-        const cqx2 = ma * cx0 + mc * cy1 + mtx;
-        const cqy2 = mb * cx0 + md * cy1 + mty;
-        const cqx3 = ma * cx1 + mc * cy1 + mtx;
-        const cqy3 = mb * cx1 + md * cy1 + mty;
-        const qx0 = quadSourceRect.x;
-        const qy0 = quadSourceRect.y;
-        const qx1 = qx0 + quadSourceRect.width;
-        const qy1 = qy0 + quadSourceRect.height;
-        const qqx0 = ma * qx0 + mc * qy0 + mtx;
-        const qqy0 = mb * qx0 + md * qy0 + mty;
-        const qqx1 = ma * qx1 + mc * qy0 + mtx;
-        const qqy1 = mb * qx1 + md * qy0 + mty;
-        const qqx2 = ma * qx0 + mc * qy1 + mtx;
-        const qqy2 = mb * qx0 + md * qy1 + mty;
-        const qqx3 = ma * qx1 + mc * qy1 + mtx;
-        const qqy3 = mb * qx1 + md * qy1 + mty;
-        footX0 = Math.min(Math.min(cqx0, cqx1, cqx2, cqx3), Math.min(qqx0, qqx1, qqx2, qqx3));
-        footY0 = Math.min(Math.min(cqy0, cqy1, cqy2, cqy3), Math.min(qqy0, qqy1, qqy2, qqy3));
-        footX1 = Math.max(Math.max(cqx0, cqx1, cqx2, cqx3), Math.max(qqx0, qqx1, qqx2, qqx3));
-        footY1 = Math.max(Math.max(cqy0, cqy1, cqy2, cqy3), Math.max(qqy0, qqy1, qqy2, qqy3));
-      }
-      const bx0 = Math.floor(footX0);
-      const by0 = Math.floor(footY0);
-      const bw = Math.max(1, Math.ceil(footX1) - bx0);
-      const bh = Math.max(1, Math.ceil(footY1) - by0);
+      fillTransformBoundsAABB(contentRectBox, entry.localMatrix, footprintScratch, 0);
+      fillTransformBoundsAABB(entry.layerRect || contentRectBox, entry.localMatrix, footprintScratch, 4);
+      const placementX = footprintScratch[0];
+      const placementY = footprintScratch[1];
+      const placementW = footprintScratch[2];
+      const placementH = footprintScratch[3];
+      const quadX = footprintScratch[4];
+      const quadY = footprintScratch[5];
+      const quadW = footprintScratch[6];
+      const quadH = footprintScratch[7];
+      const footX0 = Math.min(placementX, quadX);
+      const footY0 = Math.min(placementY, quadY);
+      const footX1 = Math.max(placementX + placementW, quadX + quadW);
+      const footY1 = Math.max(placementY + placementH, quadY + quadH);
+      const boundsRectX = Math.floor(footX0);
+      const boundsRectY = Math.floor(footY0);
+      const boundsRectW = Math.max(1, Math.ceil(footX1) - Math.floor(footX0));
+      const boundsRectH = Math.max(1, Math.ceil(footY1) - Math.floor(footY0));
       // Intersect the placement with the parent attachment before snapshotting:
       // rotated/scaled/partially offscreen placements would otherwise hand
       // copyTexSubImage2D/blitFramebuffer source rects outside the parent FBO
@@ -3039,12 +3051,12 @@ export function createLayerCompositor(options = {}) {
         clipY1 = pv[1] + pv[3];
         clipY0 = pv[1] + pv[3] - parentAttachmentSize[1];
       }
-      const ix0 = Math.max(clipX0, bx0);
-      const iy0 = Math.max(clipY0, by0);
-      const ix1 = Math.min(clipX1, bx0 + bw);
-      const iy1 = Math.min(clipY1, by0 + bh);
+      const ix0 = Math.max(clipX0, boundsRectX);
+      const iy0 = Math.max(clipY0, boundsRectY);
+      const ix1 = Math.min(clipX1, boundsRectX + boundsRectW);
+      const iy1 = Math.min(clipY1, boundsRectY + boundsRectH);
       if (!(ix1 > ix0 && iy1 > iy0)) {
-        throw new Error(`drawCompositeQuad: CSS blend mode '${entry.cssBlendMode}' (group ${entry.groupId}) has no visible backdrop region; placement [${bx0}, ${by0}, ${bw}, ${bh}] does not intersect the parent attachment page region [${clipX0}, ${clipY0}, ${clipX1}, ${clipY1}]`);
+        throw new Error(`drawCompositeQuad: CSS blend mode '${entry.cssBlendMode}' (group ${entry.groupId}) has no visible backdrop region; placement [${boundsRectX}, ${boundsRectY}, ${boundsRectW}, ${boundsRectH}] does not intersect the parent attachment page region [${clipX0}, ${clipY0}, ${clipX1}, ${clipY1}]`);
       }
       const backdropRect = [ix0, iy0, ix1 - ix0, iy1 - iy0];
       const blitMask = enumOf(gl, 'COLOR_BUFFER_BIT');

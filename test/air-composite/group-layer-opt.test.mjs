@@ -168,24 +168,49 @@ function snapshotArg(arg, depth = 0) {
 function createInstrumentedEnv(options = {}) {
   const env = createMockGL(options);
   const gl = env.gl;
-  const ordered = [];
-  let seq = 0;
-  const origGetError = typeof gl.getError === 'function' ? gl.getError : null;
+  const chronological = [];
+  const injectedErrors = options.getErrorSequence ? options.getErrorSequence.slice() : null;
+  let injectedIndex = 0;
+  // Wrap EVERY function on gl (including mock's own methods) so all calls —
+  // getParameter, getUniformLocation, drawArrays, bind*, uniform* AND getError —
+  // land in ONE single chronological stream in exact invocation order.
+  for (const key of Object.keys(gl)) {
+    const fn = gl[key];
+    if (typeof fn !== 'function') continue;
+    gl[key] = function wrappedGlMethod(...args) {
+      const result = fn.apply(this, args);
+      chronological.push({
+        gl: key,
+        args: args.map((v) => snapshotArg(v)),
+      });
+      return result;
+    };
+  }
+  // Always install an explicit getError recorder so every getError call (and its
+  // return value or thrown error) is logged in exact chronological position.
+  const realGetError = typeof gl.getError === 'function' ? gl.getError : null;
   gl.getError = function getError(...args) {
-    const value = origGetError ? origGetError.apply(this, args) : 0;
-    ordered.push({ seq: seq++, method: 'getError', args: args.map((v) => snapshotArg(v)) });
-    return value;
+    try {
+      let code;
+      if (injectedErrors && injectedIndex < injectedErrors.length) {
+        const next = injectedErrors[injectedIndex++];
+        if (next && typeof next === 'object' && next.throwMessage) throw new Error(next.throwMessage);
+        code = next || 0;
+      } else {
+        code = realGetError ? realGetError.apply(this, args) : 0;
+      }
+      chronological.push({ gl: 'getError', args: args.map((v) => snapshotArg(v)), returns: code || 0 });
+      return code || 0;
+    } catch (err) {
+      chronological.push({ gl: 'getError', args: args.map((v) => snapshotArg(v)), throws: String(err && err.message || err) });
+      throw err;
+    }
   };
   return {
     env,
     gl,
     drainCalls() {
-      const recorded = env.calls.splice(0, env.calls.length).map((c) => ({
-        method: c.method,
-        args: c.args.map((v) => snapshotArg(v)),
-      }));
-      const merged = recorded.concat(ordered.splice(0, ordered.length));
-      return merged;
+      return chronological.splice(0, chronological.length);
     },
   };
 }
@@ -281,18 +306,15 @@ function runScenario(mod, plan) {
   }
   const comp = mod.createLayerCompositor(compositorOptions);
 
+  inst.drainCalls();
   const runStep = (label, fn) => {
-    const beforeCalls = env.calls.length;
     try {
       const out = fn();
       log.push({ label, ok: true, value: normalize(out) });
     } catch (err) {
       log.push({ label, ok: false, error: errorSummary(err) });
     }
-    const fresh = env.calls.splice(beforeCalls, env.calls.length - beforeCalls);
-    for (const call of fresh) {
-      log.push({ gl: call.method, args: call.args.map((v) => snapshotArg(v)) });
-    }
+    for (const entry of inst.drainCalls()) log.push(entry);
   };
 
   for (let i = 0; i < plan.steps.length; i += 1) {
@@ -328,7 +350,7 @@ function runScenario(mod, plan) {
     scissorTest: d.scissorTest,
     framebuffer: normalize(d.framebuffer),
   }));
-  inst.drainCalls();
+  for (const entry of inst.drainCalls()) log.push(entry);
   return { log, hookLog, draws, errors: normalize(env.errors), stats: normalize(comp.getStats()) };
 }
 
@@ -672,4 +694,152 @@ test('M1072 wasm group-bounds kernel binding path (kernelShadowOutset / kernelBl
     ], opts));
   compare('kernel shouldAllocateGroupLayer', () => baselineModule.shouldAllocateGroupLayer({ bounds: [0, 0, 20, 20], backdropFilter: { blurPx: 3 } }, opts),
     () => currentModule.shouldAllocateGroupLayer({ bounds: [0, 0, 20, 20], backdropFilter: { blurPx: 3 } }, opts));
+});
+
+test('M1072 rotated non-identity CSS-blend footprint preserves baseline IEEE-754 min+(max-min) round-trip (reviewer repro + angle sweep)', () => {
+  const reproPlan = {
+    name: 'reviewer minimal repro matrix [0.8,0.6,-0.6,0.8,15,-10] bounds [1,1,21,90]',
+    hostTarget: true,
+    compositorOptions: { glErrorCheck: 'strict' },
+    steps: [
+      { op: 'begin', opts: { opacity: 1, bounds: [1, 1, 21, 90], blendMode: 'multiply', matrix: [0.8, 0.6, -0.6, 0.8, 15, -10] } },
+      { op: 'end' },
+    ],
+  };
+  assertScenarioParity(reproPlan.name, reproPlan);
+  const baseRun = runScenario(baselineModule, reproPlan);
+  const copyEntries = baseRun.log.filter((entry) => entry.gl === 'copyTexSubImage2D');
+  assert.equal(copyEntries.length, 1, 'repro issues one copyTexSubImage2D');
+  assert.equal(copyEntries[0].args[6], 33, 'baseline copyTexSubImage2D width is 33 (round-trip ceil), not 32');
+  const endEntry = baseRun.log.find((entry) => entry.label === 'step:1:end');
+  assert.deepStrictEqual(endEntry.value.backdropRect, [0, 0, 33, 76]);
+  assert.deepStrictEqual(endEntry.value.backdropSampleRect, [0, -20, 33, 76]);
+
+  const kernelBinding = { exports: coreExports, memory: coreExports.memory };
+  const angles = [0.1, 0.4, 0.8, 1.1, -0.6, Math.PI / 6, Math.PI / 3];
+  const blends = ['multiply', 'screen', 'overlay'];
+  for (let round = 0; round < 3; round += 1) {
+    const steps = [];
+    for (let i = 0; i < angles.length; i += 1) {
+      const a = angles[i];
+      const matrix = [Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), 13.5 * (i + 1) - 40, -7.25 * (i + 1)];
+      steps.push({
+        op: 'begin',
+        opts: {
+          opacity: 0.85 - i * 0.05,
+          bounds: [1 + i * 3.2, 2.5 + i * 2.1, 21.3 + i * 4.7, 90.2 - i * 3.4],
+          blendMode: blends[(i + round) % blends.length],
+          matrix,
+          ...(round === 1 ? { extent: [-4 + i * 3.2, -2.5 + i * 2.1, 34.6 + i * 4.7, 98.4 - i * 3.4], contentOffsetPx: [5, 5] } : {}),
+          ...(round === 2 ? {
+            boxShadow: '2.5px -3.25px 6.75px 1.5px rgba(0,0,0,0.4)',
+            children: [{ bounds: [2 + i * 3.2, 3.5 + i * 2.1, 18.4, 50.25], filter: 'blur(3.5px)' }],
+          } : {}),
+        },
+      });
+      steps.push({ op: 'end' });
+    }
+    const plan = {
+      name: `rotated CSS-blend fractional bounds sweep round=${round}`,
+      hostTarget: true,
+      compositorOptions: {
+        glErrorCheck: round === 1 ? 'throttled' : 'strict',
+        ...(round === 1 ? { glErrorCheckInterval: 3 } : {}),
+        ...(round === 2 ? { groupBoundsKernel: kernelBinding } : {}),
+      },
+      steps,
+    };
+    assertScenarioParity(plan.name, plan);
+  }
+});
+
+test('M1072 getError chronological order/count/return values are pinned per step and injected getError faults match baseline', () => {
+  const plan = {
+    name: 'CSS blend with getError throttled interval 1 (every snapshot polls getError)',
+    hostTarget: true,
+    compositorOptions: { glErrorCheck: 'throttled', glErrorCheckInterval: 1 },
+    steps: [
+      { op: 'begin', opts: { opacity: 0.8, bounds: [20, 20, 80, 60], blendMode: 'multiply' } },
+      { op: 'end' },
+      { op: 'begin', opts: { opacity: 0.7, bounds: [30, 40, 50, 40], blendMode: 'screen', matrix: [0.8, 0.6, -0.6, 0.8, 15, -10] } },
+      { op: 'end' },
+    ],
+  };
+  assertScenarioParity(plan.name, plan);
+  const baseRun = runScenario(baselineModule, plan);
+  const geInLog = baseRun.log.filter((entry) => entry.gl === 'getError');
+  assert.equal(geInLog.length, 2, 'throttled interval=1 polls getError once per CSS-blend snapshot (pre-snapshot drain only)');
+  assert.ok(geInLog.every((entry) => entry.returns === 0), 'every getError entry records its return value inline');
+
+  // Injected non-zero GL error on post-snapshot poll: strict mode raises exact baseline Error
+  for (const seq of [[0, 0x0502], [{ throwMessage: 'context lost' }]]) {
+    const errPlan = {
+      name: `strict injected getError sequence ${JSON.stringify(seq)}`,
+      hostTarget: true,
+      compositorOptions: { glErrorCheck: 'strict' },
+      getErrorSequence: seq,
+      steps: [
+        { op: 'begin', opts: { opacity: 0.8, bounds: [20, 20, 80, 60], blendMode: 'multiply' } },
+        { op: 'end' },
+        { op: 'begin', opts: { opacity: 0.7, bounds: [30, 40, 50, 40], blendMode: 'screen' } },
+        { op: 'end' },
+        { op: 'stats' },
+      ],
+    };
+    assertScenarioParity(errPlan.name, errPlan);
+  }
+});
+
+test('M1072 mutation negative controls: parity oracle turns red when footprint math or getError sequence mutates', async () => {
+  const currentFile = path.join(COMPOSITE_DIR, 'group-layer.mjs');
+  const rawSource = readFileSync(currentFile, 'utf8');
+  const source = rawSource.replace(/from '(\.[^']+)'/g, (_m, rel) => {
+    const abs = path.resolve(COMPOSITE_DIR, rel);
+    return `from '${pathToFileURL(abs).href}'`;
+  });
+  const dir = path.join(OUT_ROOT, `group-layer-mutation-${process.pid}-${Date.now()}`);
+  mkdirSync(dir, { recursive: true });
+  try {
+    const targetA = 'const footX1 = Math.max(placementX + placementW, quadX + quadW);';
+    assert.ok(source.includes(targetA), 'mutant A anchor present');
+    const mutA = source.replace(targetA, 'const footX1 = Math.max(placementX + placementW, quadX + quadW) - 1;');
+    const fileA = path.join(dir, 'mutant-footprint.mjs');
+    writeFileSync(fileA, mutA, 'utf8');
+    const modA = await import(pathToFileURL(fileA).href);
+    assert.notEqual(modA, currentModule);
+    const reproPlan = {
+      name: 'mutant footprint A',
+      hostTarget: true,
+      compositorOptions: { glErrorCheck: 'strict' },
+      steps: [
+        { op: 'begin', opts: { opacity: 1, bounds: [1, 1, 21, 90], blendMode: 'multiply', matrix: [0.8, 0.6, -0.6, 0.8, 15, -10] } },
+        { op: 'end' },
+      ],
+    };
+    assert.notDeepStrictEqual(runScenario(modA, reproPlan), runScenario(baselineModule, reproPlan), 'footprint 1px mutation turns parity red');
+
+    const targetB = "      if (glErrorCheckMode === 'strict') {\n        drainGlError(gl);";
+    assert.ok(source.includes(targetB), 'mutant B anchor present');
+    const mutB = source.replace(targetB, "      if (glErrorCheckMode === 'strict') {\n        glErrorSnapshotCount += 0;");
+    const fileB = path.join(dir, 'mutant-geterror.mjs');
+    writeFileSync(fileB, mutB, 'utf8');
+    const modB = await import(pathToFileURL(fileB).href);
+    const gePlan = {
+      name: 'mutant getError B',
+      hostTarget: true,
+      compositorOptions: { glErrorCheck: 'strict' },
+      steps: [
+        { op: 'begin', opts: { opacity: 0.8, bounds: [20, 20, 80, 60], blendMode: 'multiply' } },
+        { op: 'end' },
+      ],
+    };
+    const baseGE = runScenario(baselineModule, gePlan);
+    const mutGE = runScenario(modB, gePlan);
+    assert.notDeepStrictEqual(mutGE, baseGE, 'dropping getError calls turns parity red');
+    const countGE = (run) => run.log.filter((e) => e.gl === 'getError').length;
+    assert.ok(countGE(mutGE) < countGE(baseGE), `mutant issued fewer getError calls (${countGE(mutGE)} < ${countGE(baseGE)})`);
+    assert.doesNotThrow(() => assertScenarioParity('real module still matches baseline after in-memory mutants', gePlan));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
