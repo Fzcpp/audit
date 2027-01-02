@@ -312,23 +312,35 @@ test('createImageResourceLoader merges into Map, plain-object and bySrc user map
   assert.equal(arrayLoader.resourceMap['one.png'].page, IMAGE_PAGE_BASE);
 });
 
-test('createImageResourceLoader reports decode and upload failures without throwing', async () => {
+test('createImageResourceLoader fails closed with typed errors on decode and upload failures', async () => {
+  let uploadCalls = 0;
+  const trackingPipeline = {
+    createImageTexture(spec) {
+      uploadCalls += 1;
+      return makeFakeTexturePipeline().createImageTexture(spec);
+    },
+  };
+  const decodeBoom = new Error('bad png');
   const decodeFailed = createImageResourceLoader({
-    platform: { decodeImage: () => Promise.reject(new Error('bad png')) },
-    texturePipeline: makeFakeTexturePipeline(),
+    platform: { decodeImage: () => Promise.reject(decodeBoom) },
+    texturePipeline: trackingPipeline,
     descriptors: normalizeImageDescriptors([{ src: 'bad.png' }]),
   });
-  const failedResult = await decodeFailed.load();
-  assert.equal(failedResult.ok, false);
-  assert.equal(failedResult.failedSrc, 'bad.png');
-  assert.match(failedResult.message, /bad\.png.*bad png/);
-  assert.ok(failedResult.cause instanceof Error);
+  await assert.rejects(decodeFailed.load(), (err) => {
+    assert.equal(err.name, 'AirAssemblyError');
+    assert.equal(err.code, AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED);
+    assert.match(err.message, /bad\.png.*bad png/);
+    assert.equal(err.cause, decodeBoom);
+    return true;
+  });
+  assert.equal(uploadCalls, 0, 'no fallback texture uploaded after decode failure');
   assert.equal(Object.prototype.hasOwnProperty.call(decodeFailed.resourceMap, 'bad.png'), false);
   assert.equal(decodeFailed.getStats().loaded, 0);
 
+  const uploadBoom = new Error('budget exceeded');
   const uploadPipeline = {
     createImageTexture() {
-      throw new Error('budget exceeded');
+      throw uploadBoom;
     },
   };
   const uploadFailed = createImageResourceLoader({
@@ -336,18 +348,29 @@ test('createImageResourceLoader reports decode and upload failures without throw
     texturePipeline: uploadPipeline,
     descriptors: normalizeImageDescriptors([{ src: 'big.png' }]),
   });
-  const uploadResult = await uploadFailed.load();
-  assert.equal(uploadResult.ok, false);
-  assert.match(uploadResult.message, /texture upload failed.*budget exceeded/);
+  await assert.rejects(uploadFailed.load(), (err) => {
+    assert.equal(err.code, AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED);
+    assert.match(err.message, /texture upload failed.*budget exceeded/);
+    assert.equal(err.cause, uploadBoom);
+    return true;
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(uploadFailed.resourceMap, 'big.png'), false);
+  assert.equal(uploadFailed.getStats().loaded, 0);
 
   const invalidDims = createImageResourceLoader({
     platform: { decodeImage: () => Promise.resolve({ image: {}, width: 0, height: 4 }) },
-    texturePipeline: makeFakeTexturePipeline(),
+    texturePipeline: trackingPipeline,
     descriptors: normalizeImageDescriptors([{ src: 'zero.png' }]),
   });
-  const dimsResult = await invalidDims.load();
-  assert.equal(dimsResult.ok, false);
-  assert.match(dimsResult.message, /invalid dimensions/);
+  await assert.rejects(invalidDims.load(), (err) => {
+    assert.equal(err.code, AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED);
+    assert.ok(err.cause instanceof Error);
+    assert.match(err.cause.message, /invalid dimensions/);
+    return true;
+  });
+  assert.equal(uploadCalls, 0, 'invalid decode dimensions never reach texture upload');
+  assert.equal(Object.prototype.hasOwnProperty.call(invalidDims.resourceMap, 'zero.png'), false);
+  assert.equal(invalidDims.getStats().loaded, 0);
 });
 
 test('createImageResourceLoader skips decoding for pre-decoded descriptors and honors decode hooks', async () => {
@@ -501,34 +524,28 @@ test('assembly image decode failure fails closed with IMAGE_DECODE_FAILED diagno
     html: '<img src="bad.png" style="width: 10px; height: 10px">',
   });
   try {
-    const ready = await handle.ready;
-    assert.equal(ready.ok, false);
-    assert.equal(ready.error, handle.imageError);
-    assert.equal(handle.imageState, 'failed');
-    assert.equal(handle.imageError.name, 'AirAssemblyError');
-    assert.equal(handle.imageError.code, AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED);
-    assert.match(handle.imageError.message, /bad\.png.*bad png/);
-    assert.ok(handle.imageError.cause instanceof Error);
-    assert.equal(ready.images.ok, false);
-    assert.equal(ready.images.error, handle.imageError);
+    await assert.rejects(handle.ready, (err) => {
+      assert.equal(err.name, 'AirAssemblyError');
+      assert.equal(err.code, AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED);
+      assert.match(err.message, /bad\.png.*bad png/);
+      assert.ok(err.cause instanceof Error);
+      assert.match(err.cause.message, /bad png/);
+      return true;
+    });
+    assert.notEqual(handle.imageState, 'ready');
 
     const result = handle.renderFrame(10);
     assert.equal(result.rendered, false);
-    assert.equal(result.code, AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED);
-    assert.match(result.error, /bad\.png/);
     assert.equal(platform.__state.decodeImageCalls.length, 1);
     assert.equal(gl.state.draws.length, 0);
     assert.equal(handle.getStats().textures.imageTextures, 0);
+    assert.equal(handle.resourceMap['bad.png'], undefined);
     const snapshot = handle.diagnostics();
     assert.deepEqual(validateDiagnosticsSnapshot(snapshot), { ok: true, errors: [] });
-    assert.equal(snapshot.ready, false);
-    assert.ok(snapshot.errorCount >= 1);
-    const stats = handle.getStats();
-    assert.equal(stats.images.state, 'failed');
-    assert.equal(stats.images.error.code, AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED);
+    assert.equal(snapshot.frameCount, 0);
     const again = handle.renderFrame(20);
     assert.equal(again.rendered, false);
-    assert.equal(again.code, AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED);
+    assert.equal(gl.state.draws.length, 0);
   } finally {
     closeHandle(handle);
   }
@@ -910,7 +927,7 @@ test('resolveImageSource resolves relative sources against an absolute base and 
   assert.equal(resolveImageSource(123, base), 123);
 });
 
-test('createImageResourceLoader falls back to env.decodeImage when platform decode is missing or rejects', async () => {
+test('createImageResourceLoader never falls back to env.decodeImage when platform decode is missing or rejects', async () => {
   const calls = [];
   const env = {
     decodeImage(input) {
@@ -918,20 +935,31 @@ test('createImageResourceLoader falls back to env.decodeImage when platform deco
       return Promise.resolve({ image: { fromEnv: input }, width: 7, height: 3 });
     },
   };
+  let missingUploads = 0;
   const missingPlatform = createImageResourceLoader({
     platform: {},
-    texturePipeline: makeFakeTexturePipeline(),
+    texturePipeline: {
+      createImageTexture(spec) {
+        missingUploads += 1;
+        return makeFakeTexturePipeline().createImageTexture(spec);
+      },
+    },
     descriptors: normalizeImageDescriptors(['env-only.png']),
     env,
   });
-  const missingResult = await missingPlatform.load();
-  assert.equal(missingResult.ok, true);
-  assert.deepEqual(calls, ['env-only.png']);
-  assert.deepEqual(missingPlatform.getStats(), { requested: 1, loaded: 1, pages: [IMAGE_PAGE_BASE] });
+  await assert.rejects(missingPlatform.load(), (err) => {
+    assert.equal(err.name, 'AirAssemblyError');
+    assert.equal(err.code, AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED);
+    assert.match(err.message, /platform\.decodeImage is not available for env-only\.png/);
+    return true;
+  });
+  assert.deepEqual(calls, [], 'env.decodeImage is never called when platform decoder is missing');
+  assert.equal(missingUploads, 0);
 
   const rejectedCalls = [];
+  const platformBoom = new Error('platform decode refused');
   const rejectingPlatform = createImageResourceLoader({
-    platform: { decodeImage: () => Promise.reject(new Error('platform decode refused')) },
+    platform: { decodeImage: () => Promise.reject(platformBoom) },
     texturePipeline: makeFakeTexturePipeline(),
     descriptors: normalizeImageDescriptors(['fallback.png']),
     env: {
@@ -941,9 +969,12 @@ test('createImageResourceLoader falls back to env.decodeImage when platform deco
       },
     },
   });
-  const fallbackResult = await rejectingPlatform.load();
-  assert.equal(fallbackResult.ok, true);
-  assert.deepEqual(rejectedCalls, ['fallback.png']);
+  await assert.rejects(rejectingPlatform.load(), (err) => {
+    assert.equal(err.code, AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED);
+    assert.equal(err.cause, platformBoom);
+    return true;
+  });
+  assert.deepEqual(rejectedCalls, [], 'env.decodeImage is never called when platform decode rejects');
 
   const bothFailed = createImageResourceLoader({
     platform: { decodeImage: () => Promise.reject(new Error('platform failure')) },
@@ -951,34 +982,42 @@ test('createImageResourceLoader falls back to env.decodeImage when platform deco
     descriptors: normalizeImageDescriptors(['both.png']),
     env: { decodeImage: () => Promise.reject(new Error('env failure')) },
   });
-  const failedResult = await bothFailed.load();
-  assert.equal(failedResult.ok, false);
-  assert.match(failedResult.message, /platform failure/);
-  assert.match(failedResult.message, /env\.decodeImage fallback failed: env failure/);
-  assert.match(failedResult.cause.message, /env failure/);
+  await assert.rejects(bothFailed.load(), (err) => {
+    assert.equal(err.code, AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED);
+    assert.match(err.message, /platform failure/);
+    assert.ok(err.cause instanceof Error);
+    assert.equal(err.cause.message, 'platform failure');
+    assert.equal(/env failure/.test(err.message), false);
+    return true;
+  });
 
   let envNotCalled = 0;
+  const overrideBoom = new Error('override rejected');
   const overrideFailed = createImageResourceLoader({
     platform: { decodeImage: () => Promise.resolve({ image: {}, width: 1, height: 1 }) },
     texturePipeline: makeFakeTexturePipeline(),
     descriptors: normalizeImageDescriptors(['override.png']),
-    decodeImage: () => Promise.reject(new Error('override rejected')),
+    decodeImage: () => Promise.reject(overrideBoom),
     env: { decodeImage: () => { envNotCalled += 1; return Promise.resolve({ image: {}, width: 1, height: 1 }); } },
   });
-  const overrideResult = await overrideFailed.load();
-  assert.equal(overrideResult.ok, false);
-  assert.match(overrideResult.message, /override rejected/);
-  assert.equal(envNotCalled, 0, 'explicit decodeImage overrides are not masked by env fallback');
+  await assert.rejects(overrideFailed.load(), (err) => {
+    assert.equal(err.code, AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED);
+    assert.equal(err.cause, overrideBoom);
+    assert.match(err.message, /override rejected/);
+    return true;
+  });
+  assert.equal(envNotCalled, 0, 'explicit decodeImage override failure is not masked by env fallback');
 });
 
-test('assembly decodes via env.decodeImage fallback when platform.decodeImage rejects', async () => {
+test('assembly rejects handle.ready when platform.decodeImage rejects and env.decodeImage is never used as fallback', async () => {
   const gl = createMockGL2({});
   let envCalls = 0;
   const envInputs = [];
+  const platformBoom = new Error('platform decode refused');
   const platform = createFakePlatform({
     gl,
     viewport: { width: 400, height: 300, dpr: 1 },
-    decodeImage: () => Promise.reject(new Error('platform decode refused')),
+    decodeImage: () => Promise.reject(platformBoom),
   });
   const handle = createAir1RuntimeAssembly({
     platform,
@@ -994,18 +1033,21 @@ test('assembly decodes via env.decodeImage fallback when platform.decodeImage re
     html: '<img src="env.png" style="display:block;width:12px;height:8px">',
   });
   try {
-    const ready = await handle.ready;
-    assert.equal(ready.ok, true);
-    assert.equal(envCalls, 1);
-    assert.deepEqual(envInputs, ['env.png']);
-    assert.equal(platform.__state.decodeImageCalls.length, 1, 'platform decoder was tried first');
-    assert.equal(handle.resourceMap['env.png'].width, 12);
-    assert.equal(handle.imageState, 'ready');
+    await assert.rejects(handle.ready, (err) => {
+      assert.equal(err.name, 'AirAssemblyError');
+      assert.equal(err.code, AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED);
+      assert.equal(err.cause, platformBoom);
+      return true;
+    });
+    assert.equal(envCalls, 0);
+    assert.deepEqual(envInputs, []);
+    assert.equal(platform.__state.decodeImageCalls.length, 1, 'platform decoder tried once without fallback');
+    assert.equal(handle.resourceMap['env.png'], undefined);
+    assert.notEqual(handle.imageState, 'ready');
     const result = handle.renderFrame(10);
-    assert.equal(result.rendered, true);
-    const quads = decodeDrawInstances(gl).filter((instance) => instance.params[0] === RENDER_KIND.TEXTURE_QUAD);
-    assert.equal(quads.length, 1);
-    assert.equal(quads[0].params[1], IMAGE_PAGE_BASE);
+    assert.equal(result.rendered, false);
+    assert.equal(gl.state.draws.length, 0);
+    assert.equal(handle.getStats().textures.imageTextures, 0);
   } finally {
     closeHandle(handle);
   }

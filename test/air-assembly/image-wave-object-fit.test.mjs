@@ -79,7 +79,7 @@ test('resolveObjectPositionOffsets: 4-value keyword-offset syntax', () => {
   assert.deepEqual(resolveObjectPositionOffsets({ x: '25%', y: '10px' }, 200, 100, 100, 50), { x: 25, y: 10 });
 });
 
-test('resolveObjectPositionOffsets: hostile sizes never produce NaN', () => {
+test('resolveObjectPositionOffsets: non-finite sizes clamp to finite values and throwing getters propagate', () => {
   const hostile = [
     resolveObjectPositionOffsets('50% 50%', NaN, Infinity, NaN, -5),
     resolveObjectPositionOffsets('10px 10px', 'x', null, undefined, {}),
@@ -90,10 +90,10 @@ test('resolveObjectPositionOffsets: hostile sizes never produce NaN', () => {
     assert.ok(Number.isFinite(out.x), `x finite: ${out.x}`);
     assert.ok(Number.isFinite(out.y), `y finite: ${out.y}`);
   }
+  const boom = new Error('hostile');
   const throwing = {};
-  Object.defineProperty(throwing, 'x', { get() { throw new Error('hostile'); } });
-  const out = resolveObjectPositionOffsets(throwing, 200, 100, 100, 50);
-  assert.ok(Number.isFinite(out.x) && Number.isFinite(out.y));
+  Object.defineProperty(throwing, 'x', { get() { throw boom; } });
+  assert.throws(() => resolveObjectPositionOffsets(throwing, 200, 100, 100, 50), (err) => err === boom);
 });
 
 test('intersectImageRects clips and degrades to zero rect on hostile input', () => {
@@ -160,7 +160,7 @@ test('resolveObjectFitConcrete: clip to padding-box hook and image-rendering hin
   }
 });
 
-test('resolveObjectFitConcrete: broken / hostile inputs never throw and never emit NaN', () => {
+test('resolveObjectFitConcrete: broken inputs return finite zero rects and hostile getters propagate', () => {
   const cases = [
     resolveObjectFitConcrete({ fit: 'cover', contentRect: { x: 0, y: 0, w: 100, h: 100 }, natural: { width: 0, height: 0 } }),
     resolveObjectFitConcrete({ fit: 'cover', contentRect: { x: 0, y: 0, w: 100, h: 100 }, natural: null }),
@@ -176,11 +176,13 @@ test('resolveObjectFitConcrete: broken / hostile inputs never throw and never em
     }
     for (const uv of out.uvFractions) assert.ok(Number.isFinite(uv));
   }
+  const boom = new Error('hostile');
   const throwingRect = {};
-  Object.defineProperty(throwingRect, 'x', { get() { throw new Error('hostile'); } });
-  const out = resolveObjectFitConcrete({ fit: 'fill', contentRect: throwingRect, natural: { width: 10, height: 10 } });
-  assert.equal(out.broken, true);
-  assert.ok(Number.isFinite(out.concreteRect.x));
+  Object.defineProperty(throwingRect, 'x', { get() { throw boom; } });
+  assert.throws(
+    () => resolveObjectFitConcrete({ fit: 'fill', contentRect: throwingRect, natural: { width: 10, height: 10 } }),
+    (err) => err === boom,
+  );
 });
 
 test('resolveSvgIntrinsicSize: attributes, viewBox ratio and 300x150 default', () => {
@@ -192,9 +194,10 @@ test('resolveSvgIntrinsicSize: attributes, viewBox ratio and 300x150 default', (
   assert.deepEqual(resolveSvgIntrinsicSize({ width: '100%', height: 'auto' }), { width: 300, height: 150, source: 'default' });
   assert.deepEqual(resolveSvgIntrinsicSize({ width: 'NaN', height: 0, viewBox: 'bogus' }), { width: 300, height: 150, source: 'default' });
   assert.deepEqual(resolveSvgIntrinsicSize({ width: 64 }), { width: 64, height: 150, source: 'partial-default' });
+  const boom = new Error('hostile');
   const throwing = {};
-  Object.defineProperty(throwing, 'width', { get() { throw new Error('hostile'); } });
-  assert.deepEqual(resolveSvgIntrinsicSize(throwing), { width: 300, height: 150, source: 'default' });
+  Object.defineProperty(throwing, 'width', { get() { throw boom; } });
+  assert.throws(() => resolveSvgIntrinsicSize(throwing), (err) => err === boom);
 });
 
 test('normalizeImageDescriptors carries imageRendering sampling hints', () => {

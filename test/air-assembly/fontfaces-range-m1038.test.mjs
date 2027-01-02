@@ -224,63 +224,94 @@ test('M1038 omitted/descriptor unicode-range: default covers all, explicit pairs
   );
 });
 
-test('M1038 hostile family getter: resolver skips the face instead of throwing (never-throw contract)', () => {
+test('M1038 hostile family getter: resolver fails closed with typed error and cause', () => {
   const config = configWith([
     { family: 'SubsetSans', bytes: DIGITS, unicodeRange: 'U+0030-0039', weight: 400 },
   ]);
   const subFace = config.faces[0];
+  const familyBoom = new Error('hostile family getter');
+  let subFaceReads = 0;
+  const trackedSubFace = {
+    ...subFace,
+    get family() {
+      subFaceReads += 1;
+      return subFace.family;
+    },
+  };
   const hostile = { weight: 400, style: 'normal' };
   Object.defineProperty(hostile, 'family', {
-    get() { throw new Error('hostile family getter'); },
+    get() { throw familyBoom; },
   });
-  // Tamper after normalization, mirroring a hand-built/tampered resolver config:
-  // createMultiFaceResolver only requires config.stack and reads config.faces itself.
-  config.faces = [hostile, subFace];
-  const resolver = createMultiFaceResolver(config);
+  config.faces = [hostile, trackedSubFace];
+  const origResolveChain = config.stack.resolveChain;
+  config.stack.resolveChain = () => [];
+  try {
+    const resolver = createMultiFaceResolver(config);
+    const isTypedChainError = (err) => err
+      && err.name === 'AirAssemblyError'
+      && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS'
+      && err.message.includes('chainFor: hostile family getter')
+      && err.cause === familyBoom;
+    assert.throws(() => resolver.chainFor('SubsetSans', 400, 'normal'), isTypedChainError);
+    assert.equal(subFaceReads, 0, 'sibling face is never used as a fallback once a hostile getter throws');
+  } finally {
+    config.stack.resolveChain = origResolveChain;
+  }
 
-  assert.doesNotThrow(() => resolver.chainFor('SubsetSans', 400, 'normal'));
-  assert.deepEqual(
-    resolver.chainFor('SubsetSans', 400, 'normal'),
-    [subFace],
-    'hostile-family face is skipped from the chain (base behaviour), the good face remains',
+  const resolver = createMultiFaceResolver(config);
+  assert.throws(
+    () => resolver.faceForCodePoint('SubsetSans', { weight: 400, style: 'normal' }, 0x31),
+    (err) => Boolean(err && err.cause === familyBoom),
   );
-  assert.doesNotThrow(() => resolver.faceForCodePoint('SubsetSans', { weight: 400, style: 'normal' }, 0x31));
-  assert.equal(
-    resolver.faceForCodePoint('SubsetSans', { weight: 400, style: 'normal' }, 0x31),
-    subFace,
-  );
-  assert.doesNotThrow(() => resolver.pickBestFace('SubsetSans', { weight: 400, style: 'normal', codePoint: 0x31 }));
-  assert.equal(
-    resolver.pickBestFace('SubsetSans', { weight: 400, style: 'normal', codePoint: 0x31 }),
-    subFace,
+  assert.throws(
+    () => resolver.pickBestFace('SubsetSans', { weight: 400, style: 'normal', codePoint: 0x31 }),
+    (err) => Boolean(err && err.cause === familyBoom),
   );
 });
 
-test('M1038 late-throwing family getter: sort comparator path never throws out of the resolver', () => {
+test('M1038 late-throwing family getter: sort comparator path fails closed with cause', () => {
   const config = configWith([
     { family: 'SubsetSans', bytes: DIGITS, unicodeRange: 'U+0030-0039', weight: 400 },
   ]);
   const subFace = config.faces[0];
   let reads = 0;
+  const lateBoom = new Error('late hostile family getter');
   const hostile = { weight: 400, style: 'normal' };
   Object.defineProperty(hostile, 'family', {
     get() {
       reads += 1;
-      if (reads > 3) throw new Error('late hostile family getter');
+      if (reads > 3) throw lateBoom;
       return 'SubsetSans';
     },
   });
   config.faces = [hostile, subFace];
-  const resolver = createMultiFaceResolver(config);
+  const origResolveChain = config.stack.resolveChain;
+  config.stack.resolveChain = () => [];
+  try {
+    const resolver = createMultiFaceResolver(config);
+    assert.throws(
+      () => resolver.faceForCodePoint('SubsetSans', { weight: 400, style: 'normal' }, 0x31),
+      (err) => {
+        assert.equal(err, lateBoom, 'late family getter fault propagates to caller instead of skipping face');
+        return true;
+      },
+    );
+  } finally {
+    config.stack.resolveChain = origResolveChain;
+  }
 
-  let faceResult;
-  assert.doesNotThrow(() => {
-    faceResult = resolver.faceForCodePoint('SubsetSans', { weight: 400, style: 'normal' }, 0x31);
-  });
-  assert.equal(faceResult, subFace, 'cmap-proven good face wins; late-throwing face never propagates');
-  assert.doesNotThrow(() => resolver.pickBestFace('SubsetSans', { weight: 400, style: 'normal', codePoint: 0x31 }));
-  assert.equal(
-    resolver.pickBestFace('SubsetSans', { weight: 400, style: 'normal', codePoint: 0x31 }),
-    subFace,
+  reads = 0;
+  const pickConfig = configWith([
+    { family: 'SubsetSans', bytes: DIGITS, unicodeRange: 'U+0030-0039', weight: 400 },
+  ]);
+  pickConfig.faces = [hostile, pickConfig.faces[0]];
+  const pickResolver = createMultiFaceResolver(pickConfig);
+  assert.throws(
+    () => pickResolver.pickBestFace('SubsetSans', { weight: 400, style: 'normal', codePoint: 0x31 }),
+    (err) => {
+      assert.ok(err instanceof Error);
+      assert.ok(/hostile family getter/.test(err.message) || err.cause === lateBoom);
+      return true;
+    },
   );
 });
