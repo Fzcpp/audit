@@ -3335,18 +3335,24 @@ function buildFacade(options, binding) {
 
     expandDirty(records) {
       assertActive('expandDirty');
-      const inputList = Array.isArray(records) ? records : (records ? [records] : []);
-      const mergedMasks = new Map();
-      for (const item of inputList) {
-        if (!item || typeof item !== 'object') continue;
+      if (!records || typeof records !== 'object') return [];
+      const isList = Array.isArray(records);
+      const count = isList ? records.length : 1;
+      const hasOwn = Object.prototype.hasOwnProperty;
+      const out = [];
+      let byNode = null;
+      for (let i = 0; i < count; i += 1) {
+        const item = isList ? records[i] : records;
+        if (item === null || typeof item !== 'object') continue;
         let node;
         let rawMask;
-        if (item.node && typeof item.node === 'object') {
-          node = item.node;
+        const itemNode = item.node;
+        if (itemNode && typeof itemNode === 'object') {
+          node = itemNode;
           rawMask = item.mask;
         } else if (typeof item.tagName === 'string' || typeof item.nodeType === 'number'
           || Array.isArray(item.childNodes) || (item.attributes && typeof item.attributes === 'object')
-          || Object.prototype.hasOwnProperty.call(item, 'parentNode')) {
+          || hasOwn.call(item, 'parentNode')) {
           node = item;
           rawMask = undefined;
         } else {
@@ -3355,17 +3361,18 @@ function buildFacade(options, binding) {
         let mask;
         if (typeof rawMask !== 'number' || !Number.isFinite(rawMask)) mask = DIRTY_MASK;
         else {
-          const clamped = Math.trunc(rawMask) & DIRTY_MASK;
+          const clamped = rawMask & DIRTY_MASK;
           mask = clamped === 0 ? DIRTY_MASK : clamped;
         }
-        const prev = mergedMasks.get(node);
-        mergedMasks.set(node, prev === undefined ? mask : mergeDirtyMask(prev, mask));
-      }
-      const out = new Array(mergedMasks.size);
-      let index = 0;
-      for (const [node, mask] of mergedMasks) {
-        out[index] = { node, mask };
-        index += 1;
+        if (byNode === null) byNode = new Map();
+        const existing = byNode.get(node);
+        if (existing === undefined) {
+          const record = { node, mask };
+          byNode.set(node, record);
+          out.push(record);
+        } else {
+          existing.mask = mergeDirtyMask(existing.mask, mask);
+        }
       }
       return out;
     },
