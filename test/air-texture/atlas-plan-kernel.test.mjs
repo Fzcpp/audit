@@ -234,11 +234,14 @@ test('adapter rejects malformed sources, exports and memory fail-closed', () => 
   emptyMemory.exports.memory = { buffer: new ArrayBuffer(0) };
   emptyMemory.memory = emptyMemory.exports.memory;
   expectKernelError(() => createAtlasPlanKernel(emptyMemory), ATLAS_PLAN_ERROR.MEMORY_INVALID);
+  const cause = new Error('hostile getter');
   const throwingGetter = makeMockBinding();
   Object.defineProperty(throwingGetter.exports, 'fs_atlas_plan', {
-    get() { throw new Error('hostile getter'); },
+    get() { throw cause; },
   });
-  expectKernelError(() => createAtlasPlanKernel(throwingGetter), ATLAS_PLAN_ERROR.MISSING_EXPORTS);
+  expectKernelError(() => createAtlasPlanKernel(throwingGetter), ATLAS_PLAN_ERROR.MISSING_EXPORTS, (error) => {
+    assert.equal(error.cause, cause);
+  });
 });
 
 test('adapter validates plan request arguments before touching the kernel', () => {

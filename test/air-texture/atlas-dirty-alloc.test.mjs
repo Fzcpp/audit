@@ -83,7 +83,10 @@ test('M792 coalesceDirtyRects clamps atlas bounds to integers like normalizeDirt
   assert.deepEqual(coalesceDirtyRects(rects, { atlasWidth: 32, atlasHeight: 32 }), [
     { x: 0, y: 0, w: 32, h: 10, width: 32, height: 10 },
   ]);
-  assert.deepEqual(coalesceDirtyRects(rects, { width: NaN, height: 64 }), []);
+  assert.throws(
+    () => coalesceDirtyRects(rects, { width: NaN, height: 64 }),
+    (err) => err.code === 'ATLAS_DIRTY_INVALID_DIMENSION',
+  );
   assert.deepEqual(coalesceDirtyRects(rects, { width: 0, height: 64 }), []);
 });
 
@@ -101,11 +104,13 @@ test('M792 coalesceDirtyRects edge-adjacent merges, corner contact stays separat
   );
 });
 
-test('M792 coalesceDirtyRects skips unreadable rects and keeps valid neighbours', () => {
-  const throwing = { get x() { throw new Error('boom'); }, y: 0, w: 4, h: 4 };
-  assert.equal(normalizeDirtyRect(throwing, 64, 64), null);
+test('M792 coalesceDirtyRects fails closed on unreadable rects and keeps normal coalescing on valid neighbours', () => {
+  const cause = new Error('boom');
+  const throwing = { get x() { throw cause; }, y: 0, w: 4, h: 4 };
+  assert.throws(() => normalizeDirtyRect(throwing, 64, 64), (err) => err.code === 'ATLAS_DIRTY_RECT_INVALID' && err.cause === cause);
+  assert.throws(() => coalesceDirtyRects([{ x: 0, y: 0, w: 2, h: 2 }, throwing]), (err) => err.code === 'ATLAS_DIRTY_RECT_INVALID');
   assert.deepEqual(
-    coalesceDirtyRects([throwing, null, 42, { x: 1, y: 1, w: 2, h: 2 }, { x: 1, y: 1, w: 0, h: 5 }]),
+    coalesceDirtyRects([null, 42, { x: 1, y: 1, w: 2, h: 2 }, { x: 1, y: 1, w: 0, h: 5 }]),
     [{ x: 1, y: 1, w: 2, h: 2, width: 2, height: 2 }],
   );
   assert.deepEqual(coalesceDirtyRects(null), []);

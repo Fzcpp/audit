@@ -144,7 +144,7 @@ test('HOTB05 coalesce: returned rects are fresh objects with the documented shap
   assert.equal(src.x, 3);
 });
 
-test('HOTB05 coalesce: degenerate inputs match reference (null, non-array, empty, fractional, hostile proxy)', () => {
+test('HOTB05 coalesce: degenerate inputs match reference and hostile proxy fails closed', () => {
   assert.deepEqual(coalesceDirtyRects(null), []);
   assert.deepEqual(coalesceDirtyRects(undefined), []);
   assert.deepEqual(coalesceDirtyRects([]), []);
@@ -155,13 +155,15 @@ test('HOTB05 coalesce: degenerate inputs match reference (null, non-array, empty
   ];
   assert.deepEqual(coalesceDirtyRects(fractional), referenceCoalesce(fractional));
 
+  const cause = new Error('hostile');
   const hostile = new Proxy([{ x: 0, y: 0, w: 4, h: 4 }, { x: 2, y: 2, w: 4, h: 4 }], {
     get(target, prop, receiver) {
-      if (prop === 'length') throw new Error('hostile');
+      if (prop === 'length') throw cause;
       return Reflect.get(target, prop, receiver);
     },
   });
-  assert.deepEqual(coalesceDirtyRects(hostile), []);
+  assert.throws(() => coalesceDirtyRects(hostile), (err) => err.code === 'ATLAS_DIRTY_LIST_INVALID' && err.cause === cause);
+  assert.deepEqual(coalesceDirtyRects([{ x: 0, y: 0, w: 4, h: 4 }]), [{ x: 0, y: 0, w: 4, h: 4, width: 4, height: 4 }]);
 });
 
 test('HOTB05 coalesce: randomized equivalence with reference over 200 cases', () => {

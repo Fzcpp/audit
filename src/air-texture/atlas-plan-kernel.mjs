@@ -94,11 +94,12 @@ export const ATLAS_PLAN_ABI = Object.freeze({
 const RESERVED_ERROR_KEYS = new Set(['name', 'message', 'code', 'errorCode', 'details', 'stack']);
 
 export class AtlasPlanKernelError extends Error {
-  constructor(message, code = ATLAS_PLAN_ERROR.INVALID_SOURCE, details = undefined) {
-    super(message);
+  constructor(message, code = ATLAS_PLAN_ERROR.INVALID_SOURCE, details = undefined, cause = undefined) {
+    super(message, cause === undefined ? undefined : { cause });
     this.name = 'AtlasPlanKernelError';
     this.code = code;
     this.errorCode = code;
+    if (cause !== undefined) this.cause = cause;
     const info = details && typeof details === 'object' ? details : {};
     this.details = Object.freeze({ ...info });
     for (const key of Object.keys(info)) {
@@ -108,36 +109,36 @@ export class AtlasPlanKernelError extends Error {
   }
 }
 
-function atlasPlanError(message, code, details) {
-  return new AtlasPlanKernelError(`atlas-plan-kernel: ${message}`, code, details);
+function atlasPlanError(message, code, details, cause) {
+  return new AtlasPlanKernelError(`atlas-plan-kernel: ${message}`, code, details, cause);
 }
 
 function isObjectLike(value) {
   return Boolean(value) && (typeof value === 'object' || typeof value === 'function');
 }
 
-function safeRead(target, key) {
-  try {
-    return { ok: true, value: target[key] };
-  } catch (_error) {
-    return { ok: false, value: undefined };
-  }
-}
-
 function readMemory(memory) {
   if (!isObjectLike(memory)) return null;
-  const probe = safeRead(memory, 'buffer');
-  if (!probe.ok || !isObjectLike(probe.value)) return null;
-  const lengthProbe = safeRead(probe.value, 'byteLength');
-  if (!lengthProbe.ok || typeof lengthProbe.value !== 'number' || !Number.isFinite(lengthProbe.value) || lengthProbe.value <= 0) {
-    return null;
+  let buffer;
+  try {
+    buffer = memory.buffer;
+  } catch (cause) {
+    throw atlasPlanError('memory.buffer could not be read', ATLAS_PLAN_ERROR.MEMORY_INVALID, undefined, cause);
   }
+  if (!isObjectLike(buffer)) return null;
+  let byteLength;
+  try {
+    byteLength = buffer.byteLength;
+  } catch (cause) {
+    throw atlasPlanError('memory.buffer.byteLength could not be read', ATLAS_PLAN_ERROR.MEMORY_INVALID, undefined, cause);
+  }
+  if (typeof byteLength !== 'number' || !Number.isFinite(byteLength) || byteLength <= 0) return null;
   return memory;
 }
 
 function readFunction(exportsTable, name) {
-  const probe = safeRead(exportsTable, name);
-  return probe.ok && typeof probe.value === 'function' ? probe.value : null;
+  const value = exportsTable[name];
+  return typeof value === 'function' ? value : null;
 }
 
 /**
@@ -148,8 +149,12 @@ function readFunction(exportsTable, name) {
  */
 export function hasAtlasPlanExports(exports) {
   if (!isObjectLike(exports)) return false;
-  for (const name of ATLAS_PLAN_ABI.FUNCTIONS) {
-    if (readFunction(exports, name) === null) return false;
+  try {
+    for (const name of ATLAS_PLAN_ABI.FUNCTIONS) {
+      if (readFunction(exports, name) === null) return false;
+    }
+  } catch (cause) {
+    throw atlasPlanError('atlas-plan export property could not be read', ATLAS_PLAN_ERROR.INVALID_EXPORTS, undefined, cause);
   }
   return true;
 }
@@ -160,25 +165,29 @@ function resolveBinding(source) {
   }
   let exportsTable = null;
   let memoryCandidate;
-  const nested = safeRead(source, 'exports');
-  if (nested.ok && isObjectLike(nested.value)) {
-    exportsTable = nested.value;
-    const wrapperMemory = safeRead(source, 'memory');
-    if (wrapperMemory.ok && wrapperMemory.value !== undefined) {
-      memoryCandidate = wrapperMemory.value;
+  try {
+    const nested = source.exports;
+    if (isObjectLike(nested)) {
+      exportsTable = nested;
+      const wrapperMemory = source.memory;
+      memoryCandidate = wrapperMemory !== undefined ? wrapperMemory : exportsTable.memory;
     } else {
-      memoryCandidate = safeRead(exportsTable, 'memory').value;
+      exportsTable = source;
+      memoryCandidate = source.memory;
     }
-  } else {
-    exportsTable = source;
-    memoryCandidate = safeRead(source, 'memory').value;
+  } catch (cause) {
+    throw atlasPlanError('source exports/memory could not be read', ATLAS_PLAN_ERROR.INVALID_SOURCE, undefined, cause);
   }
   if (!isObjectLike(exportsTable)) {
     throw atlasPlanError('source does not expose an exports table', ATLAS_PLAN_ERROR.INVALID_SOURCE);
   }
   const missing = [];
-  for (const name of ATLAS_PLAN_ABI.FUNCTIONS) {
-    if (readFunction(exportsTable, name) === null) missing.push(name);
+  try {
+    for (const name of ATLAS_PLAN_ABI.FUNCTIONS) {
+      if (readFunction(exportsTable, name) === null) missing.push(name);
+    }
+  } catch (cause) {
+    throw atlasPlanError('atlas-plan export property could not be read', ATLAS_PLAN_ERROR.MISSING_EXPORTS, { missing }, cause);
   }
   if (missing.length > 0) {
     throw atlasPlanError(
@@ -201,13 +210,15 @@ function requireInteger(value, label, min, max) {
   return value;
 }
 
-function readIntegerOption(request, key, fallback, min, max) {
-  const probe = safeRead(request, key);
-  if (!probe.ok) {
-    throw atlasPlanError(`${key} must be a readable integer`, ATLAS_PLAN_ERROR.INVALID_ARGUMENT, { label: key });
+function readIntegerOption(request, key, defaultValue, min, max) {
+  let value;
+  try {
+    value = request[key];
+  } catch (cause) {
+    throw atlasPlanError(`${key} must be a readable integer`, ATLAS_PLAN_ERROR.INVALID_ARGUMENT, { label: key }, cause);
   }
-  if (probe.value === undefined) return fallback;
-  return requireInteger(probe.value, key, min, max);
+  if (value === undefined) return defaultValue;
+  return requireInteger(value, key, min, max);
 }
 
 function normalizeGlyphSize(glyph, index) {
@@ -217,13 +228,12 @@ function normalizeGlyphSize(glyph, index) {
     width = glyph[0];
     height = glyph[1];
   } else if (isObjectLike(glyph)) {
-    const widthProbe = safeRead(glyph, 'width');
-    const heightProbe = safeRead(glyph, 'height');
-    if (!widthProbe.ok || !heightProbe.ok) {
-      throw atlasPlanError(`glyphs[${index}] width/height must be readable`, ATLAS_PLAN_ERROR.INVALID_ARGUMENT, { index });
+    try {
+      width = glyph.width;
+      height = glyph.height;
+    } catch (cause) {
+      throw atlasPlanError(`glyphs[${index}] width/height must be readable`, ATLAS_PLAN_ERROR.INVALID_ARGUMENT, { index }, cause);
     }
-    width = widthProbe.value;
-    height = heightProbe.value;
   } else {
     throw atlasPlanError(`glyphs[${index}] must be { width, height } or [width, height]`, ATLAS_PLAN_ERROR.INVALID_ARGUMENT, { index });
   }
@@ -257,14 +267,10 @@ export function createAtlasPlanKernel(source) {
   function callExport(name, fn, args) {
     try {
       return fn(...args);
-    } catch (error) {
-      let message = 'export call failed';
-      try {
-        if (error && error.message !== undefined) message = String(error.message);
-      } catch (_messageError) {
-        // keep the generic message
-      }
-      throw atlasPlanError(`${name} failed: ${message}`, ATLAS_PLAN_ERROR.EXPORT_CALL_FAILED, { exportName: name });
+    } catch (cause) {
+      if (cause instanceof AtlasPlanKernelError) throw cause;
+      const message = cause && typeof cause.message === 'string' ? cause.message : 'export call failed';
+      throw atlasPlanError(`${name} failed: ${message}`, ATLAS_PLAN_ERROR.EXPORT_CALL_FAILED, { exportName: name }, cause);
     }
   }
 
@@ -280,11 +286,15 @@ export function createAtlasPlanKernel(source) {
     const padding = readIntegerOption(request, 'padding', 0, 0, ATLAS_PLAN_ABI.MAX_DIM);
     const gap = readIntegerOption(request, 'gap', padding, 0, ATLAS_PLAN_ABI.MAX_DIM);
     const maxPages = readIntegerOption(request, 'maxPages', 1, 1, 0xffffffff);
-    const glyphsProbe = safeRead(request, 'glyphs');
-    if (!glyphsProbe.ok || !Array.isArray(glyphsProbe.value)) {
+    let glyphsRaw;
+    try {
+      glyphsRaw = request.glyphs;
+    } catch (cause) {
+      throw atlasPlanError('plan request glyphs must be readable', ATLAS_PLAN_ERROR.INVALID_ARGUMENT, undefined, cause);
+    }
+    if (!Array.isArray(glyphsRaw)) {
       throw atlasPlanError('plan request requires a glyphs array', ATLAS_PLAN_ERROR.INVALID_ARGUMENT);
     }
-    const glyphsRaw = glyphsProbe.value;
     const count = glyphsRaw.length;
     if (!Number.isInteger(count) || count < 0) {
       throw atlasPlanError('glyphs length must be a non-negative integer', ATLAS_PLAN_ERROR.INVALID_ARGUMENT);
