@@ -37,6 +37,12 @@ export class WxShimError extends Error {
   }
 }
 
+function typedCauseError(message, code, cause) {
+  const err = new WxShimError(message, code);
+  err.cause = cause;
+  return err;
+}
+
 // 已实现（有真实行为）的 API 面——枚举非零 stub 的机器可查清单。
 export const WX_ENV_IMPLEMENTED_APIS = Object.freeze([
   'getSystemInfoSync',
@@ -200,6 +206,8 @@ function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
+
+
 // M1212: keys that must never be copied by assignment/spread during a clone —
 // `o['__proto__'] = obj` replaces o's prototype instead of creating an own
 // property, so a crafted systemInfo override could hijack the prototype of
@@ -356,13 +364,19 @@ function fsError(api, msg, code) {
   return e;
 }
 
-function assertFsPath(p, api) {
+function fsPathIssue(p, api) {
   if (typeof p !== 'string' || p.length === 0) {
-    throw new WxShimError(`wx.getFileSystemManager().${api}: filePath must be a non-empty string`, 'WX_SHIM_INVALID_PATH');
+    return { msg: `wx.getFileSystemManager().${api}: filePath must be a non-empty string`, code: 'WX_SHIM_INVALID_PATH' };
   }
   if (p.includes('\0')) {
-    throw new WxShimError(`wx.getFileSystemManager().${api}: filePath contains NUL`, 'WX_SHIM_INVALID_PATH');
+    return { msg: `wx.getFileSystemManager().${api}: filePath contains NUL`, code: 'WX_SHIM_INVALID_PATH' };
   }
+  return null;
+}
+
+function assertFsPath(p, api) {
+  const issue = fsPathIssue(p, api);
+  if (issue) throw new WxShimError(issue.msg, issue.code);
   return p;
 }
 
@@ -519,8 +533,7 @@ class ShimImage {
     // 异步解码形态：队列后回调，等同真实 wx.createImage 的异步 onload。
     const env = this._env;
     if (typeof env._schedule !== 'function') {
-      this._fail(new Error('shim scheduler unavailable'));
-      return;
+      throw new WxShimError('shim scheduler unavailable', 'WX_SHIM_SCHEDULER_UNAVAILABLE');
     }
     env._schedule(() => {
       if (this._loadToken !== token) return; // superseded by a newer src assignment
@@ -536,7 +549,7 @@ class ShimImage {
       this.naturalHeight = this.height;
       this.complete = true;
       if (typeof this.onload === 'function') {
-        try { this.onload({ type: 'load', target: this }); } catch { /* consumer error must not break shim */ }
+        this.onload({ type: 'load', target: this });
       }
     });
   }
@@ -545,7 +558,7 @@ class ShimImage {
     this._loadState = 'failed';
     this._loadError = err instanceof Error ? err : new Error(String(err));
     if (typeof this.onerror === 'function') {
-      try { this.onerror({ type: 'error', target: this, error: err }); } catch { /* ignore */ }
+      this.onerror({ type: 'error', target: this, error: err });
     }
   }
   // M832: Image.decode()——与既有 complete 口径一致：已 complete 则 resolved，
@@ -563,13 +576,13 @@ class ShimImage {
       this.onload = (ev) => {
         this.onload = prevLoad;
         this.onerror = prevErr;
-        if (typeof prevLoad === 'function') { try { prevLoad(ev); } catch { /* consumer error isolated */ } }
+        if (typeof prevLoad === 'function') prevLoad(ev);
         resolve(undefined);
       };
       this.onerror = (ev) => {
         this.onload = prevLoad;
         this.onerror = prevErr;
-        if (typeof prevErr === 'function') { try { prevErr(ev); } catch { /* ignore */ } }
+        if (typeof prevErr === 'function') prevErr(ev);
         reject(ev && ev.error ? ev.error : new Error('shim image decode failed'));
       };
     });
@@ -617,10 +630,10 @@ class ListenerBag {
     const set = this._map.get(name);
     let count = 0;
     if (set) {
-      // M1212: 与 canvas onload / FS 回调同口径隔离单个 handler 的异常——
-      // 一个抛错的 handler 不得阻断其余 handler、也不得穿透 __audit_dispatch*。
+      // ADR-037: handler 异常不隔离吞没——直接上抛并终止本次 dispatch，
+      // 后续 handler 不再执行（调用方拿到真实异常而非静默继续）。
       for (const fn of [...set]) {
-        try { fn(payload); } catch { /* consumer errors isolated */ }
+        fn(payload);
         count += 1;
       }
     }
@@ -716,7 +729,7 @@ class ShimFileSystem {
     };
     const invoke = (cb, kind, payload) => {
       const fn = cb[kind];
-      if (typeof fn === 'function') { try { fn(payload); } catch { /* consumer errors isolated */ } }
+      if (typeof fn === 'function') fn(payload);
     };
     const done = (cb, err, okPayload) => {
       if (err) {
@@ -728,14 +741,34 @@ class ShimFileSystem {
       invoke(cb, 'complete', okPayload);
       return okPayload;
     };
+    // ADR-037: 预期领域失败（路径/只读/不存在等 wx 契约拒绝）以普通返回值
+    // 走 fail/complete 回调通道，不经 catch；非预期异常直接原样上抛。
+    const issueFs = (issue) => ({ fail: fsError('', issue.msg, issue.code) });
+    const failFs = (api, msg, code) => issueFs({ msg, code });
+    const okFs = (okPayload) => ({ fail: null, okPayload });
+    const deliverFs = (cb, outcome) => {
+      if (outcome.fail) {
+        outcome.fail.errMsg = `${cb.api}:fail ${outcome.fail.errMsg.slice(6)}`;
+        return done(cb, outcome.fail);
+      }
+      return done(cb, null, { ...outcome.okPayload, errMsg: `${cb.api}:ok` });
+    };
     // M832: FS 写侧补齐共享核心——appendFileSync/mkdirSync/rmdirSync/
     // copyFile(Sync)/rename(Sync)/truncate(Sync)/saveFileSync/getFileInfoSync
-    // 及 async copyFile/rename/truncate。核心抛带 errCode/code 的 Error（消息
-    // 不带 api 前缀）：async 包装走既有 fsError、sync 包装补 `<api>:fail `
-    // 前缀，与既有 readFile/writeFile 双面口径一致；package 只读守卫与既有面
-    // 同口径（packageOnly 无种子字节亦按只读拒绝，不伪造字节）。
-    const coreErr = (msg, code) => Object.assign(new Error(msg), { errCode: code, code });
-    const syncFail = (api, e) => Object.assign(new Error(`${api}:fail ${e.message}`), { errCode: e.errCode || e.code || 'WX_SHIM_ERROR' });
+    // 及 async copyFile/rename/truncate。核心返回领域错误记录 { msg, code }
+    // 或 null（不抛异常）；package 只读守卫双面同口径。
+    const coreErr = (msg, code) => ({ msg, code });
+    // sync 包装：把核心返回的 { msg, code } 转成 `<api>:fail <msg>` 错误对象，
+    // 保留 UPPER_SNAKE code/errCode，并以 cause 链到核心错误记录构造的 Error。
+    const syncFail = (api, issue) => {
+      const cause = new Error(issue.msg);
+      cause.errCode = issue.code;
+      const err = new Error(`${api}:fail ${issue.msg}`);
+      err.code = issue.code;
+      err.errCode = issue.code;
+      err.cause = cause;
+      return err;
+    };
     // 官方 sync 签名第二参为 boolean recursive（mkdirSync/rmdirSync），
     // 对象形 {recursive:true} 一并接受（垫片放宽，双面同口径）。
     const isRecursiveOpt = (v) => v === true || (isPlainObject(v) && v.recursive === true);
@@ -753,66 +786,69 @@ class ShimFileSystem {
       return false;
     };
     const appendBytesCore = (p, add) => {
-      if (self._packageFiles.has(p)) throw coreErr(`cannot append to package file ${p}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._packageFiles.has(p)) return coreErr(`cannot append to package file ${p}`, 'WX_SHIM_PACKAGE_READONLY');
       // M863: M832-r2/r3 guarded copy/rename destinations inside the package
       // tree; plain write/append of a NEW path there must refuse too, or the
       // read-only namespace gains writable/readable files. Existing-dir
       // refusal mirrors copy/rename cross-kind guards (WX_SHIM_IS_DIRECTORY).
-      if (isPackageSubtree(p)) throw coreErr(`cannot append into package directory ${p}`, 'WX_SHIM_PACKAGE_READONLY');
-      if (self._dirs.has(p)) throw coreErr(`cannot append to directory ${p}`, 'WX_SHIM_IS_DIRECTORY');
+      if (isPackageSubtree(p)) return coreErr(`cannot append into package directory ${p}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._dirs.has(p)) return coreErr(`cannot append to directory ${p}`, 'WX_SHIM_IS_DIRECTORY');
       const prev = self._files.has(p) ? toUint8Array(self._files.get(p)) : new Uint8Array(0);
       const merged = new Uint8Array(prev.length + add.length);
       merged.set(prev, 0); merged.set(add, prev.length);
       self._files.set(p, merged);
       self._addParentDirs(p);
+      return null;
     };
     const lookupWritableFile = (p) => {
       const hit = self._lookup(p);
-      if (!hit.found) throw coreErr(`no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND');
-      if (hit.packageOnly) throw coreErr(`package file ${p} has no seeded bytes`, 'WX_SHIM_PACKAGE_READONLY');
-      return hit;
+      if (!hit.found) return { err: coreErr(`no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND') };
+      if (hit.packageOnly) return { err: coreErr(`package file ${p} has no seeded bytes`, 'WX_SHIM_PACKAGE_READONLY') };
+      return { hit };
     };
     const copyEntryCore = (srcP, dstP) => {
-      if (self._packageFiles.has(dstP) || isPackageSubtree(dstP)) throw coreErr(`cannot overwrite package file ${dstP}`, 'WX_SHIM_PACKAGE_READONLY');
-      if (self._dirs.has(srcP)) throw coreErr(`cannot copy directory ${srcP}`, 'WX_SHIM_IS_DIRECTORY');
-      const hit = lookupWritableFile(srcP);
-      if (self._dirs.has(dstP)) throw coreErr(`cannot copy file onto directory ${dstP}`, 'WX_SHIM_IS_DIRECTORY');
-      self._files.set(dstP, copyBytes(hit.value));
+      if (self._packageFiles.has(dstP) || isPackageSubtree(dstP)) return coreErr(`cannot overwrite package file ${dstP}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._dirs.has(srcP)) return coreErr(`cannot copy directory ${srcP}`, 'WX_SHIM_IS_DIRECTORY');
+      const looked = lookupWritableFile(srcP);
+      if (looked.err) return looked.err;
+      if (self._dirs.has(dstP)) return coreErr(`cannot copy file onto directory ${dstP}`, 'WX_SHIM_IS_DIRECTORY');
+      self._files.set(dstP, copyBytes(looked.hit.value));
       self._addParentDirs(dstP);
+      return null;
     };
     const renameEntryCore = (oldP, newP) => {
       // M863 round-3: the canonical root '.' exists by definition and can
       // never be renamed away (nor materialized as a file) — renaming it
       // would strand every root spelling on a missing key.
-      if (oldP === '.') throw coreErr(`cannot rename directory ${oldP}`, 'WX_SHIM_IS_DIRECTORY');
+      if (oldP === '.') return coreErr(`cannot rename directory ${oldP}`, 'WX_SHIM_IS_DIRECTORY');
       if (oldP === newP) {
-        if (self._files.has(oldP) || self._dirs.has(oldP)) return;
-        throw coreErr(`no such file ${oldP}`, 'WX_SHIM_FILE_NOT_FOUND');
+        if (self._files.has(oldP) || self._dirs.has(oldP)) return null;
+        return coreErr(`no such file ${oldP}`, 'WX_SHIM_FILE_NOT_FOUND');
       }
       // rev-m863-1r9l P2-1: a directory moved ONTO the root is a merge onto
       // '.' — the dir-move key construction ('.' + suffix) strands every
       // child on unreachable './...' keys that readdir lists but no path
       // spelling can read. Refuse it like the file-onto-directory arm;
       // the source tree stays put.
-      if (newP === '.') throw coreErr(`cannot rename ${oldP} onto directory ${newP}`, 'WX_SHIM_IS_DIRECTORY');
-      if (self._packageFiles.has(oldP)) throw coreErr(`cannot rename package file ${oldP}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (newP === '.') return coreErr(`cannot rename ${oldP} onto directory ${newP}`, 'WX_SHIM_IS_DIRECTORY');
+      if (self._packageFiles.has(oldP)) return coreErr(`cannot rename package file ${oldP}`, 'WX_SHIM_PACKAGE_READONLY');
       // M832-r3: 包含包文件的源目录改名同样拒绝——否则种子字节
       // 随目录迁出只读命名空间后可在新路径被覆盖（与目标侧
       // isPackageSubtree、removeDirCore 的包子项拒绝镜像）。
-      if ([...self._packageFiles].some((pk) => pk.startsWith(oldP + '/'))) throw coreErr(`cannot rename directory containing package file ${oldP}`, 'WX_SHIM_PACKAGE_READONLY');
-      if (self._packageFiles.has(newP)) throw coreErr(`cannot overwrite package file ${newP}`, 'WX_SHIM_PACKAGE_READONLY');
-      if (isPackageSubtree(newP)) throw coreErr(`cannot rename into package directory ${newP}`, 'WX_SHIM_PACKAGE_READONLY');
-      if (newP.startsWith(oldP + '/')) throw coreErr(`cannot rename ${oldP} into its own subtree ${newP}`, 'WX_SHIM_INVALID_ARGUMENT');
+      if ([...self._packageFiles].some((pk) => pk.startsWith(oldP + '/'))) return coreErr(`cannot rename directory containing package file ${oldP}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._packageFiles.has(newP)) return coreErr(`cannot overwrite package file ${newP}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (isPackageSubtree(newP)) return coreErr(`cannot rename into package directory ${newP}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (newP.startsWith(oldP + '/')) return coreErr(`cannot rename ${oldP} into its own subtree ${newP}`, 'WX_SHIM_INVALID_ARGUMENT');
       const srcIsFile = self._files.has(oldP);
       const srcIsDir = self._dirs.has(oldP);
-      if (!srcIsFile && !srcIsDir) throw coreErr(`no such file ${oldP}`, 'WX_SHIM_FILE_NOT_FOUND');
-      if (srcIsFile && self._dirs.has(newP)) throw coreErr(`cannot rename file ${oldP} onto directory ${newP}`, 'WX_SHIM_IS_DIRECTORY');
-      if (srcIsDir && self._files.has(newP)) throw coreErr(`cannot rename directory ${oldP} onto file ${newP}`, 'WX_SHIM_NOT_DIRECTORY');
+      if (!srcIsFile && !srcIsDir) return coreErr(`no such file ${oldP}`, 'WX_SHIM_FILE_NOT_FOUND');
+      if (srcIsFile && self._dirs.has(newP)) return coreErr(`cannot rename file ${oldP} onto directory ${newP}`, 'WX_SHIM_IS_DIRECTORY');
+      if (srcIsDir && self._files.has(newP)) return coreErr(`cannot rename directory ${oldP} onto file ${newP}`, 'WX_SHIM_NOT_DIRECTORY');
       if (srcIsFile) {
         self._files.set(newP, self._files.get(oldP));
         self._files.delete(oldP);
         self._addParentDirs(newP);
-        return;
+        return null;
       }
       if (self._dirs.has(oldP)) {
         const prefix = oldP + '/';
@@ -823,35 +859,37 @@ class ShimFileSystem {
           if (d === oldP || d.startsWith(prefix)) { self._dirs.delete(d); self._dirs.add(newP + d.slice(oldP.length)); }
         }
         self._addParentDirs(newP + '/_');
-        return;
+        return null;
       }
-      throw coreErr(`no such file ${oldP}`, 'WX_SHIM_FILE_NOT_FOUND');
+      return coreErr(`no such file ${oldP}`, 'WX_SHIM_FILE_NOT_FOUND');
     };
     const truncateEntryCore = (p, offset) => {
       const off = offset === undefined ? 0 : offset;
       if (typeof off !== 'number' || !Number.isInteger(off) || off < 0) {
-        throw coreErr(`offset must be a non-negative integer, got ${String(offset)}`, 'WX_SHIM_INVALID_ARGUMENT');
+        return coreErr(`offset must be a non-negative integer, got ${String(offset)}`, 'WX_SHIM_INVALID_ARGUMENT');
       }
-      if (self._packageFiles.has(p) || isPackageSubtree(p)) throw coreErr(`cannot truncate package file ${p}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._packageFiles.has(p) || isPackageSubtree(p)) return coreErr(`cannot truncate package file ${p}`, 'WX_SHIM_PACKAGE_READONLY');
       // M863: truncating a directory must not silently materialize it as a file.
-      if (self._dirs.has(p)) throw coreErr(`cannot truncate directory ${p}`, 'WX_SHIM_IS_DIRECTORY');
-      const hit = lookupWritableFile(p);
-      const cur = toUint8Array(hit.value);
+      if (self._dirs.has(p)) return coreErr(`cannot truncate directory ${p}`, 'WX_SHIM_IS_DIRECTORY');
+      const looked = lookupWritableFile(p);
+      if (looked.err) return looked.err;
+      const cur = toUint8Array(looked.hit.value);
       const next = new Uint8Array(off);
       next.set(cur.subarray(0, Math.min(off, cur.length)));
       self._files.set(p, next);
+      return null;
     };
     const removeDirCore = (p, recursive) => {
       // M863 round-3: the canonical root '.' is permanent (like the seeded
       // user-data root) — removing it would strand every root spelling.
-      if (p === '.') throw coreErr(`cannot remove directory ${p}`, 'WX_SHIM_IS_DIRECTORY');
-      if (!self._dirs.has(p)) throw coreErr(`no such directory ${p}`, 'WX_SHIM_DIR_NOT_FOUND');
+      if (p === '.') return coreErr(`cannot remove directory ${p}`, 'WX_SHIM_IS_DIRECTORY');
+      if (!self._dirs.has(p)) return coreErr(`no such directory ${p}`, 'WX_SHIM_DIR_NOT_FOUND');
       const prefix = p + '/';
       const hasPackageChild = [...self._packageFiles].some((pk) => pk.startsWith(prefix));
-      if (hasPackageChild) throw coreErr(`directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY');
+      if (hasPackageChild) return coreErr(`directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY');
       const childFiles = [...self._files.keys()].filter((f) => f.startsWith(prefix));
       const childDirs = [...self._dirs].filter((d) => d !== p && d.startsWith(prefix));
-      if (!recursive && (childFiles.length > 0 || childDirs.length > 0)) throw coreErr(`directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY');
+      if (!recursive && (childFiles.length > 0 || childDirs.length > 0)) return coreErr(`directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY');
       if (recursive) {
         for (const f of childFiles) self._files.delete(f);
         for (const d of childDirs) self._dirs.delete(d);
@@ -866,33 +904,34 @@ class ShimFileSystem {
         self._dirs.add(udpKey);
         self._addParentDirs(udpKey + '/_');
       }
+      return null;
     };
     const saveEntryCore = (tempP) => {
-      if (self._packageFiles.has(tempP) || isPackageSubtree(tempP)) throw coreErr(`cannot save package file ${tempP}`, 'WX_SHIM_PACKAGE_READONLY');
-      if (self._dirs.has(tempP)) throw coreErr(`cannot save directory ${tempP}`, 'WX_SHIM_IS_DIRECTORY');
-      const hit = lookupWritableFile(tempP);
+      if (self._packageFiles.has(tempP) || isPackageSubtree(tempP)) return { err: coreErr(`cannot save package file ${tempP}`, 'WX_SHIM_PACKAGE_READONLY') };
+      if (self._dirs.has(tempP)) return { err: coreErr(`cannot save directory ${tempP}`, 'WX_SHIM_IS_DIRECTORY') };
+      const looked = lookupWritableFile(tempP);
+      if (looked.err) return { err: looked.err };
       const saved = `${self._userDataPath}/${basenamePosix(tempP)}`;
-      self._files.set(normalizePath(saved), copyBytes(hit.value));
+      self._files.set(normalizePath(saved), copyBytes(looked.hit.value));
       self._addParentDirs(normalizePath(saved));
-      return saved;
+      return { saved };
     };
     const managerOf = {
       readFile(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'readFile');
-        try {
-          assertFsPath(o.filePath, 'readFile');
-          const p = normalizePath(o.filePath);
-          if (self._dirs.has(p)) return done(cb, fsError('readFile', `cannot read directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
-          const hit = self._lookup(p);
-          if (!hit.found) return done(cb, fsError('readFile', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
-          if (hit.packageOnly) return done(cb, fsError('readFile', `package file ${p} is read-only via packageFiles; seed files map to read bytes`, 'WX_SHIM_PACKAGE_READONLY'));
-          const bytes = toUint8Array(hit.value);
-          if (o.encoding) return done(cb, null, { data: bytesToString(bytes, o.encoding), errMsg: 'readFile:ok' });
-          // copyBytes: a fresh plain-Uint8Array buffer (never a pooled Buffer
-          // slice, whose .buffer is the whole 8 KiB pool).
-          return done(cb, null, { data: copyBytes(bytes).buffer, errMsg: 'readFile:ok' });
-        } catch (e) { return done(cb, fsError('readFile', e.message, e.code || 1)); }
+        const badPath = fsPathIssue(o.filePath, 'readFile');
+        if (badPath) return deliverFs(cb, issueFs(badPath));
+        const p = normalizePath(o.filePath);
+        if (self._dirs.has(p)) return deliverFs(cb, failFs('readFile', `cannot read directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
+        const hit = self._lookup(p);
+        if (!hit.found) return deliverFs(cb, failFs('readFile', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
+        if (hit.packageOnly) return deliverFs(cb, failFs('readFile', `package file ${p} is read-only via packageFiles; seed files map to read bytes`, 'WX_SHIM_PACKAGE_READONLY'));
+        const bytes = toUint8Array(hit.value);
+        if (o.encoding) return deliverFs(cb, okFs({ data: bytesToString(bytes, o.encoding) }));
+        // copyBytes: a fresh plain-Uint8Array buffer (never a pooled Buffer
+        // slice, whose .buffer is the whole 8 KiB pool).
+        return deliverFs(cb, okFs({ data: copyBytes(bytes).buffer }));
       },
       readFileSync(filePath, encoding) {
         assertFsPath(filePath, 'readFileSync');
@@ -908,21 +947,18 @@ class ShimFileSystem {
       writeFile(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'writeFile');
-        try {
-          assertFsPath(o.filePath, 'writeFile');
-          const p = normalizePath(o.filePath);
-          if (self._packageFiles.has(p)) return done(cb, fsError('writeFile', `cannot overwrite package file ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
-          // M863: package-subtree creation + directory overwrite guards
-          // (mirror appendBytesCore / copyFile cross-kind guards).
-          if (isPackageSubtree(p)) return done(cb, fsError('writeFile', `cannot write into package directory ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
-          if (self._dirs.has(p)) return done(cb, fsError('writeFile', `cannot write to directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
-          let bytes;
-          if (typeof o.data === 'string') bytes = stringToBytes(o.data, o.encoding);
-          else bytes = copyBytes(o.data);
-          self._files.set(p, bytes);
-          self._addParentDirs(p);
-          return done(cb, null, { errMsg: 'writeFile:ok' });
-        } catch (e) { return done(cb, fsError('writeFile', e.message, e.code || 1)); }
+        const badPath = fsPathIssue(o.filePath, 'writeFile');
+        if (badPath) return deliverFs(cb, issueFs(badPath));
+        const p = normalizePath(o.filePath);
+        if (self._packageFiles.has(p)) return deliverFs(cb, failFs('writeFile', `cannot overwrite package file ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
+        // M863: package-subtree creation + directory overwrite guards
+        // (mirror appendBytesCore / copyFile cross-kind guards).
+        if (isPackageSubtree(p)) return deliverFs(cb, failFs('writeFile', `cannot write into package directory ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
+        if (self._dirs.has(p)) return deliverFs(cb, failFs('writeFile', `cannot write to directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
+        const bytes = typeof o.data === 'string' ? stringToBytes(o.data, o.encoding) : copyBytes(o.data);
+        self._files.set(p, bytes);
+        self._addParentDirs(p);
+        return deliverFs(cb, okFs({}));
       },
       writeFileSync(filePath, data, encoding) {
         assertFsPath(filePath, 'writeFileSync');
@@ -939,10 +975,11 @@ class ShimFileSystem {
         const cb = callbacks(o, 'access');
         // M1212: 与 sync 面同口径——缺失/空/非字符串/含 NUL 路径走 fail
         // 回调（WX_SHIM_INVALID_PATH），不再 String() 拼起来查到根目录假成功。
-        try { assertFsPath(o.filePath, 'access'); } catch (e) { return done(cb, fsError('access', e.message, e.code || 1)); }
+        const badPath = fsPathIssue(o.filePath, 'access');
+        if (badPath) return deliverFs(cb, issueFs(badPath));
         const p = normalizePath(o.filePath);
-        if (self._lookup(p).found || self._dirs.has(p)) return done(cb, null, { errMsg: 'access:ok' });
-        return done(cb, fsError('access', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
+        if (self._lookup(p).found || self._dirs.has(p)) return deliverFs(cb, okFs({}));
+        return deliverFs(cb, failFs('access', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
       },
       accessSync(filePath) {
         const p = normalizePath(assertFsPath(filePath, 'accessSync'));
@@ -951,40 +988,39 @@ class ShimFileSystem {
       mkdir(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'mkdir');
-        try {
-          assertFsPath(o.dirPath, 'mkdir');
-          const p = normalizePath(o.dirPath);
-          if (isPackageSubtree(p)) return done(cb, fsError('mkdir', `cannot create directory in package directory ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
-          if (self._dirs.has(p) || self._files.has(p)) {
-            if (o.recursive !== true) return done(cb, fsError('mkdir', `directory already exists ${p}`, 'WX_SHIM_DIR_EXISTS'));
+        const badPath = fsPathIssue(o.dirPath, 'mkdir');
+        if (badPath) return deliverFs(cb, issueFs(badPath));
+        const p = normalizePath(o.dirPath);
+        if (isPackageSubtree(p)) return deliverFs(cb, failFs('mkdir', `cannot create directory in package directory ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
+        if ((self._dirs.has(p) || self._files.has(p)) && o.recursive !== true) {
+          return deliverFs(cb, failFs('mkdir', `directory already exists ${p}`, 'WX_SHIM_DIR_EXISTS'));
+        }
+        // M863: non-recursive mkdir requires an existing parent (real wx
+        // fails instead of synthesizing intermediates); recursive:true is
+        // the only form that may create the whole chain.
+        if (o.recursive !== true) {
+          const parent = dirnamePosix(p);
+          if (parent !== '.' && !self._dirs.has(parent)) {
+            return deliverFs(cb, failFs('mkdir', `parent directory does not exist ${parent}`, 'WX_SHIM_DIR_NOT_FOUND'));
           }
-          // M863: non-recursive mkdir requires an existing parent (real wx
-          // fails instead of synthesizing intermediates); recursive:true is
-          // the only form that may create the whole chain.
-          if (o.recursive !== true) {
-            const parent = dirnamePosix(p);
-            if (parent !== '.' && !self._dirs.has(parent)) {
-              return done(cb, fsError('mkdir', `parent directory does not exist ${parent}`, 'WX_SHIM_DIR_NOT_FOUND'));
-            }
-          }
-          self._dirs.add(p);
-          self._addParentDirs(p + '/_');
-          return done(cb, null, { errMsg: 'mkdir:ok' });
-        } catch (e) { return done(cb, fsError('mkdir', e.message, e.code || 1)); }
+        }
+        self._dirs.add(p);
+        self._addParentDirs(p + '/_');
+        return deliverFs(cb, okFs({}));
       },
       rmdir(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'rmdir');
-        try {
-          assertFsPath(o.dirPath, 'rmdir');
-          removeDirCore(normalizePath(o.dirPath), o.recursive === true);
-          return done(cb, null, { errMsg: 'rmdir:ok' });
-        } catch (e) { return done(cb, fsError('rmdir', e.message, e.errCode || e.code || 1)); }
+        const badPath = fsPathIssue(o.dirPath, 'rmdir');
+        if (badPath) return deliverFs(cb, issueFs(badPath));
+        const issue = removeDirCore(normalizePath(o.dirPath), o.recursive === true);
+        return deliverFs(cb, issue ? issueFs(issue) : okFs({}));
       },
       rmdirSync(dirPath, opts) {
         assertFsPath(dirPath, 'rmdirSync');
         const recursive = isRecursiveOpt(opts);
-        try { removeDirCore(normalizePath(dirPath), recursive); } catch (e) { throw syncFail('rmdirSync', e); }
+        const issue = removeDirCore(normalizePath(dirPath), recursive);
+        if (issue) throw syncFail('rmdirSync', issue);
       },
       // M832: mkdir 的 sync 双面（同 async 递归口径）。
       mkdirSync(dirPath, opts) {
@@ -1007,14 +1043,13 @@ class ShimFileSystem {
       unlink(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'unlink');
-        try {
-          assertFsPath(o.filePath, 'unlink');
-          const p = normalizePath(o.filePath);
-          if (self._packageFiles.has(p)) return done(cb, fsError('unlink', `cannot unlink package file ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
-          if (self._dirs.has(p)) return done(cb, fsError('unlink', `cannot unlink directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
-          if (!self._files.delete(p)) return done(cb, fsError('unlink', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
-          return done(cb, null, { errMsg: 'unlink:ok' });
-        } catch (e) { return done(cb, fsError('unlink', e.message, e.code || 1)); }
+        const badPath = fsPathIssue(o.filePath, 'unlink');
+        if (badPath) return deliverFs(cb, issueFs(badPath));
+        const p = normalizePath(o.filePath);
+        if (self._packageFiles.has(p)) return deliverFs(cb, failFs('unlink', `cannot unlink package file ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
+        if (self._dirs.has(p)) return deliverFs(cb, failFs('unlink', `cannot unlink directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
+        if (!self._files.delete(p)) return deliverFs(cb, failFs('unlink', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
+        return deliverFs(cb, okFs({}));
       },
       unlinkSync(filePath) {
         assertFsPath(filePath, 'unlinkSync');
@@ -1028,11 +1063,10 @@ class ShimFileSystem {
         const cb = callbacks(o, 'readdir');
         // M1212: 缺失 dirPath 仍默认根目录 '.'（保留既有放宽），但显式传
         // 非字符串/含 NUL 时走 fail 回调而非 String() 沉默拼错路径。
-        if (o.dirPath !== undefined) {
-          try { assertFsPath(o.dirPath, 'readdir'); } catch (e) { return done(cb, fsError('readdir', e.message, e.code || 1)); }
-        }
+        const badPath = o.dirPath === undefined ? null : fsPathIssue(o.dirPath, 'readdir');
+        if (badPath) return deliverFs(cb, issueFs(badPath));
         const p = o.dirPath === undefined ? '.' : normalizePath(o.dirPath);
-        if (!self._dirs.has(p) && p !== '.') return done(cb, fsError('readdir', `no such directory ${p}`, 'WX_SHIM_DIR_NOT_FOUND'));
+        if (!self._dirs.has(p) && p !== '.') return deliverFs(cb, failFs('readdir', `no such directory ${p}`, 'WX_SHIM_DIR_NOT_FOUND'));
         const names = new Set();
         for (const f of self._files.keys()) {
           if (dirnamePosix(f) === p) names.add(basenamePosix(f));
@@ -1043,7 +1077,7 @@ class ShimFileSystem {
         for (const pk of self._packageFiles) {
           if (dirnamePosix(pk) === p) names.add(basenamePosix(pk));
         }
-        return done(cb, null, { files: [...names].sort(), errMsg: 'readdir:ok' });
+        return deliverFs(cb, okFs({ files: [...names].sort() }));
       },
       readdirSync(dirPath) {
         const p = normalizePath(assertFsPath(dirPath, 'readdirSync')) || '.';
@@ -1060,15 +1094,16 @@ class ShimFileSystem {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'stat');
         // M1212: 同步面 statSync 的 assertFsPath 口径下沉到 async 面。
-        try { assertFsPath(o.path, 'stat'); } catch (e) { return done(cb, fsError('stat', e.message, e.code || 1)); }
+        const badPath = fsPathIssue(o.path, 'stat');
+        if (badPath) return deliverFs(cb, issueFs(badPath));
         const p = normalizePath(o.path);
         const hit = self._lookup(p);
         if (hit.found) {
           const size = hit.packageOnly ? 0 : toUint8Array(hit.value).byteLength;
-          return done(cb, null, { stats: { size, mode: 0o100644, isDirectory: false, isFile: true, lastAccessedTime: 0, lastModifiedTime: 0, creationTime: 0 }, errMsg: 'stat:ok' });
+          return deliverFs(cb, okFs({ stats: { size, mode: 0o100644, isDirectory: false, isFile: true, lastAccessedTime: 0, lastModifiedTime: 0, creationTime: 0 } }));
         }
-        if (self._dirs.has(p)) return done(cb, null, { stats: { size: 0, mode: 0o40755, isDirectory: true, isFile: false, lastAccessedTime: 0, lastModifiedTime: 0, creationTime: 0 }, errMsg: 'stat:ok' });
-        return done(cb, fsError('stat', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
+        if (self._dirs.has(p)) return deliverFs(cb, okFs({ stats: { size: 0, mode: 0o40755, isDirectory: true, isFile: false, lastAccessedTime: 0, lastModifiedTime: 0, creationTime: 0 } }));
+        return deliverFs(cb, failFs('stat', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
       },
       statSync(pathArg) {
         const p = normalizePath(assertFsPath(pathArg, 'statSync'));
@@ -1081,88 +1116,89 @@ class ShimFileSystem {
       saveFile(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'saveFile');
-        try {
-          assertFsPath(o.tempFilePath, 'saveFile');
-          const saved = saveEntryCore(normalizePath(o.tempFilePath));
-          return done(cb, null, { savedFilePath: saved, errMsg: 'saveFile:ok' });
-        } catch (e) { return done(cb, fsError('saveFile', e.message, e.errCode || e.code || 1)); }
+        const badPath = fsPathIssue(o.tempFilePath, 'saveFile');
+        if (badPath) return deliverFs(cb, issueFs(badPath));
+        const outcome = saveEntryCore(normalizePath(o.tempFilePath));
+        return deliverFs(cb, outcome.err ? issueFs(outcome.err) : okFs({ savedFilePath: outcome.saved }));
       },
       saveFileSync(tempFilePath) {
         assertFsPath(tempFilePath, 'saveFileSync');
-        try { return saveEntryCore(normalizePath(tempFilePath)); } catch (e) { throw syncFail('saveFileSync', e); }
+        const outcome = saveEntryCore(normalizePath(tempFilePath));
+        if (outcome.err) throw syncFail('saveFileSync', outcome.err);
+        return outcome.saved;
       },
       appendFile(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'appendFile');
-        try {
-          assertFsPath(o.filePath, 'appendFile');
-          const add = typeof o.data === 'string' ? stringToBytes(o.data, o.encoding) : toUint8Array(o.data);
-          appendBytesCore(normalizePath(o.filePath), add);
-          return done(cb, null, { errMsg: 'appendFile:ok' });
-        } catch (e) { return done(cb, fsError('appendFile', e.message, e.errCode || e.code || 1)); }
+        const badPath = fsPathIssue(o.filePath, 'appendFile');
+        if (badPath) return deliverFs(cb, issueFs(badPath));
+        const add = typeof o.data === 'string' ? stringToBytes(o.data, o.encoding) : toUint8Array(o.data);
+        const issue = appendBytesCore(normalizePath(o.filePath), add);
+        return deliverFs(cb, issue ? issueFs(issue) : okFs({}));
       },
       appendFileSync(filePath, data, encoding) {
         assertFsPath(filePath, 'appendFileSync');
-        try {
-          const add = typeof data === 'string' ? stringToBytes(data, encoding) : toUint8Array(data);
-          appendBytesCore(normalizePath(filePath), add);
-        } catch (e) { throw syncFail('appendFileSync', e); }
+        const add = typeof data === 'string' ? stringToBytes(data, encoding) : toUint8Array(data);
+        const issue = appendBytesCore(normalizePath(filePath), add);
+        if (issue) throw syncFail('appendFileSync', issue);
       },
       // M832: copyFile/rename 的 async 双面（官方形态 opts.srcPath/destPath）。
       copyFile(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'copyFile');
-        try {
-          assertFsPath(o.srcPath, 'copyFile');
-          assertFsPath(o.destPath, 'copyFile');
-          copyEntryCore(normalizePath(o.srcPath), normalizePath(o.destPath));
-          return done(cb, null, { errMsg: 'copyFile:ok' });
-        } catch (e) { return done(cb, fsError('copyFile', e.message, e.errCode || e.code || 1)); }
+        const badSrc = fsPathIssue(o.srcPath, 'copyFile');
+        if (badSrc) return deliverFs(cb, issueFs(badSrc));
+        const badDst = fsPathIssue(o.destPath, 'copyFile');
+        if (badDst) return deliverFs(cb, issueFs(badDst));
+        const issue = copyEntryCore(normalizePath(o.srcPath), normalizePath(o.destPath));
+        return deliverFs(cb, issue ? issueFs(issue) : okFs({}));
       },
       copyFileSync(srcPath, destPath) {
         assertFsPath(srcPath, 'copyFileSync');
         assertFsPath(destPath, 'copyFileSync');
-        try { copyEntryCore(normalizePath(srcPath), normalizePath(destPath)); } catch (e) { throw syncFail('copyFileSync', e); }
+        const issue = copyEntryCore(normalizePath(srcPath), normalizePath(destPath));
+        if (issue) throw syncFail('copyFileSync', issue);
       },
       rename(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'rename');
-        try {
-          assertFsPath(o.oldPath, 'rename');
-          assertFsPath(o.newPath, 'rename');
-          renameEntryCore(normalizePath(o.oldPath), normalizePath(o.newPath));
-          return done(cb, null, { errMsg: 'rename:ok' });
-        } catch (e) { return done(cb, fsError('rename', e.message, e.errCode || e.code || 1)); }
+        const badOld = fsPathIssue(o.oldPath, 'rename');
+        if (badOld) return deliverFs(cb, issueFs(badOld));
+        const badNew = fsPathIssue(o.newPath, 'rename');
+        if (badNew) return deliverFs(cb, issueFs(badNew));
+        const issue = renameEntryCore(normalizePath(o.oldPath), normalizePath(o.newPath));
+        return deliverFs(cb, issue ? issueFs(issue) : okFs({}));
       },
       renameSync(oldPath, newPath) {
         assertFsPath(oldPath, 'renameSync');
         assertFsPath(newPath, 'renameSync');
-        try { renameEntryCore(normalizePath(oldPath), normalizePath(newPath)); } catch (e) { throw syncFail('renameSync', e); }
+        const issue = renameEntryCore(normalizePath(oldPath), normalizePath(newPath));
+        if (issue) throw syncFail('renameSync', issue);
       },
       truncate(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'truncate');
-        try {
-          assertFsPath(o.filePath, 'truncate');
-          truncateEntryCore(normalizePath(o.filePath), o.length);
-          return done(cb, null, { errMsg: 'truncate:ok' });
-        } catch (e) { return done(cb, fsError('truncate', e.message, e.errCode || e.code || 1)); }
+        const badPath = fsPathIssue(o.filePath, 'truncate');
+        if (badPath) return deliverFs(cb, issueFs(badPath));
+        const issue = truncateEntryCore(normalizePath(o.filePath), o.length);
+        return deliverFs(cb, issue ? issueFs(issue) : okFs({}));
       },
       truncateSync(filePath, length) {
         assertFsPath(filePath, 'truncateSync');
-        try { truncateEntryCore(normalizePath(filePath), length); } catch (e) { throw syncFail('truncateSync', e); }
+        const issue = truncateEntryCore(normalizePath(filePath), length);
+        if (issue) throw syncFail('truncateSync', issue);
       },
       getFileInfo(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'getFileInfo');
         // M1212: 同步面 getFileInfoSync 的 assertFsPath 口径下沉到 async 面。
-        try { assertFsPath(o.filePath, 'getFileInfo'); } catch (e) { return done(cb, fsError('getFileInfo', e.message, e.code || 1)); }
+        const badPath = fsPathIssue(o.filePath, 'getFileInfo');
+        if (badPath) return deliverFs(cb, issueFs(badPath));
         const p = normalizePath(o.filePath);
-        if (self._dirs.has(p)) return done(cb, fsError('getFileInfo', `cannot get file info for directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
+        if (self._dirs.has(p)) return deliverFs(cb, failFs('getFileInfo', `cannot get file info for directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
         const hit = self._lookup(p);
-        if (!hit.found) return done(cb, fsError('getFileInfo', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
-        const size = hit.packageOnly ? 0 : toUint8Array(hit.value).byteLength;
-        return done(cb, null, { size, digest: '', errMsg: 'getFileInfo:ok' });
+        if (!hit.found) return deliverFs(cb, failFs('getFileInfo', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
+        return deliverFs(cb, okFs({ size: hit.packageOnly ? 0 : toUint8Array(hit.value).byteLength, digest: '' }));
       },
       getFileInfoSync(filePath) {
         assertFsPath(filePath, 'getFileInfoSync');
@@ -1689,9 +1725,35 @@ export function createWxEnv(options = {}) {
   // the missing-key '' nor a JSON value. Undefined is now rejected like
   // functions/symbols/BigInt/bigint-cycles, before any Map mutation, which
   // keeps the sync/async surfaces and storageInfo accounting consistent.
+  const isJsonLeaf = (v) => v === null || typeof v === 'string' || typeof v === 'boolean' || typeof v === 'number';
+  const isValidStorageValue = (v, ancestors = new Set(), inObject = false) => {
+    if (isJsonLeaf(v)) return true;
+    if (v === undefined || typeof v === 'function' || typeof v === 'symbol') return inObject;
+    if (typeof v !== 'object' || ancestors.has(v)) return false;
+    const next = new Set(ancestors);
+    next.add(v);
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i += 1) {
+        if (!isValidStorageValue(v[i], next, false)) return false;
+      }
+      return true;
+    }
+    if (!isPlainObject(v)) return false;
+    for (const k of Object.keys(v)) {
+      if (!isValidStorageValue(v[k], next, true)) return false;
+    }
+    return true;
+  };
   const cloneStorageValue = (v) => {
+    if (!isValidStorageValue(v)) {
+      throw new WxShimError('wx storage: value must be JSON-serializable', 'WX_SHIM_INVALID_STORAGE');
+    }
     let text;
-    try { text = JSON.stringify(v); } catch { text = undefined; }
+    try {
+      text = JSON.stringify(v);
+    } catch (err) {
+      throw typedCauseError('wx storage: value must be JSON-serializable', 'WX_SHIM_INVALID_STORAGE', err);
+    }
     if (text === undefined) {
       throw new WxShimError('wx storage: value must be JSON-serializable', 'WX_SHIM_INVALID_STORAGE');
     }
@@ -1844,20 +1906,10 @@ export function createWxEnv(options = {}) {
       const success = typeof o.success === 'function' ? o.success : null;
       const fail = typeof o.fail === 'function' ? o.fail : null;
       const complete = typeof o.complete === 'function' ? o.complete : null;
-      let result;
-      let error = null;
-      try {
-        result = handler(o);
-      } catch (e) {
-        error = e;
-      }
-      if (error) {
-        const errCode = error && error.errCode !== undefined ? error.errCode : (error && error.code) || 1;
-        const payload = error && typeof error === 'object' && 'errMsg' in error
-          ? { ...error, errCode }
-          : { errMsg: `${name}:fail ${error && error.message ? error.message : String(error)}`, errCode };
-        if (fail) fail(payload);
-        if (complete) complete(payload);
+      const result = handler(o);
+      if (result && result.fail) {
+        if (fail) fail(result.fail);
+        if (complete) complete(result.fail);
         return undefined;
       }
       const payload = result && typeof result === 'object' ? { ...result, errMsg: `${name}:ok` } : { errMsg: `${name}:ok` };
@@ -1865,6 +1917,10 @@ export function createWxEnv(options = {}) {
       if (complete) complete(payload);
       return payload;
     };
+  }
+
+  function failPayload(api, msg, errCode) {
+    return { fail: { errMsg: `${api}:fail ${msg}`, errCode } };
   }
 
   const wx = {
@@ -1921,7 +1977,7 @@ export function createWxEnv(options = {}) {
 
     loadSubpackage: callbackApi('loadSubpackage', (o) => {
       const name = o.name;
-      if (typeof name !== 'string' || !name) throw Object.assign(new Error('name required'), { errCode: 'WX_SHIM_INVALID_SUBPACKAGE' });
+      if (typeof name !== 'string' || !name) return failPayload('loadSubpackage', 'name required', 'WX_SHIM_INVALID_SUBPACKAGE');
       if (name === '__GAME__') {
         // 官方允许独立分包下载主包；shim 形态只记账不下载。
         loadedSubpackages.add('__GAME__');
@@ -1929,17 +1985,17 @@ export function createWxEnv(options = {}) {
       }
       const decl = declaredSubpackages.get(name);
       if (!decl) {
-        throw Object.assign(new Error(`unknown subpackage "${name}" (not declared in env options.subpackages)`), { errCode: 'WX_SHIM_SUBPACKAGE_NOT_FOUND' });
+        return failPayload('loadSubpackage', `unknown subpackage "${name}" (not declared in env options.subpackages)`, 'WX_SHIM_SUBPACKAGE_NOT_FOUND');
       }
       loadedSubpackages.add(name);
       return {};
     }),
     preDownloadSubpackage: callbackApi('preDownloadSubpackage', (o) => {
       const name = o.name;
-      if (typeof name !== 'string' || !name) throw Object.assign(new Error('name required'), { errCode: 'WX_SHIM_INVALID_SUBPACKAGE' });
+      if (typeof name !== 'string' || !name) return failPayload('preDownloadSubpackage', 'name required', 'WX_SHIM_INVALID_SUBPACKAGE');
       // 只记账为已预下载，不算已加载执行（与官方「只下载不执行」形态对齐）。
       if (name !== '__GAME__' && !declaredSubpackages.has(name)) {
-        throw Object.assign(new Error(`unknown subpackage "${name}"`), { errCode: 'WX_SHIM_SUBPACKAGE_NOT_FOUND' });
+        return failPayload('preDownloadSubpackage', `unknown subpackage "${name}"`, 'WX_SHIM_SUBPACKAGE_NOT_FOUND');
       }
       env._predownloaded = env._predownloaded || new Set();
       env._predownloaded.add(name);
@@ -2040,12 +2096,21 @@ export function createWxEnv(options = {}) {
     // M803: getStorageInfo 异步面（callbackApi）与同步面同存同形。
     getStorageInfo: storageCallback('getStorageInfo', () => storageInfoPayload()),
     getStorage: storageCallback('getStorage', (o) => {
-      const key = assertStorageKey(o.key, 'getStorage');
-      if (!storageMap.has(key)) throw Object.assign(new Error('data not found'), { errCode: 'WX_SHIM_STORAGE_NOT_FOUND' });
+      if (typeof o.key !== 'string' || o.key.length === 0) {
+        return failPayload('getStorage', 'key must be a non-empty string', 'WX_SHIM_INVALID_STORAGE_KEY');
+      }
+      const key = o.key;
+      if (!storageMap.has(key)) return failPayload('getStorage', 'data not found', 'WX_SHIM_STORAGE_NOT_FOUND');
       return { data: cloneJsonValue(storageMap.get(key)) };
     }),
     setStorage: storageCallback('setStorage', (o) => {
-      const key = assertStorageKey(o.key, 'setStorage');
+      if (typeof o.key !== 'string' || o.key.length === 0) {
+        return failPayload('setStorage', 'key must be a non-empty string', 'WX_SHIM_INVALID_STORAGE_KEY');
+      }
+      if (!isValidStorageValue(o.data)) {
+        return failPayload('setStorage', 'value must be JSON-serializable', 'WX_SHIM_INVALID_STORAGE');
+      }
+      const key = o.key;
       const stored = cloneStorageValue(o.data); // validation + detached copy (unchanged)
       const prev = storageEntryBytes.get(key);
       if (prev !== undefined) storageBytesTotal -= prev;
@@ -2057,7 +2122,10 @@ export function createWxEnv(options = {}) {
       return {};
     }),
     removeStorage: storageCallback('removeStorage', (o) => {
-      const key = assertStorageKey(o.key, 'removeStorage');
+      if (typeof o.key !== 'string' || o.key.length === 0) {
+        return failPayload('removeStorage', 'key must be a non-empty string', 'WX_SHIM_INVALID_STORAGE_KEY');
+      }
+      const key = o.key;
       const prev = storageEntryBytes.get(key);
       if (prev !== undefined) storageBytesTotal -= prev;
       storageEntryBytes.delete(key);

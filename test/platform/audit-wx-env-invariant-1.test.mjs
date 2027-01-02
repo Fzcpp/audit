@@ -195,21 +195,21 @@ test('M1212 systemInfo: safeArea/host must be plain objects when overridden', ()
   assert.equal(wx.getSystemInfoSync().safeArea.left, 0);
 });
 
-test('M1212 listener dispatch isolates a throwing handler from the rest', () => {
+test('ADR-037 listener dispatch fails closed on a throwing handler without running later handlers', () => {
   const { wx } = makeEnv();
+  const boom = new Error('boom');
   let second = 0;
-  wx.onTouchStart(() => { throw new Error('boom'); });
+  wx.onTouchStart(() => { throw boom; });
   wx.onTouchStart(() => { second += 1; });
-  // Pre-fix: threw out of __audit_dispatchTouch and second never ran.
-  assert.equal(wx.__audit_dispatchTouch('start'), 2);
-  assert.equal(second, 1);
+  assert.throws(() => wx.__audit_dispatchTouch('start'), (err) => err === boom);
+  assert.equal(second, 0, 'later handler fallback leg must not run after a throwing handler');
 
-  // Lifecycle dispatch is isolated too.
   let hideRuns = 0;
-  wx.onHide(() => { throw new Error('boom2'); });
+  const boom2 = new Error('boom2');
+  wx.onHide(() => { throw boom2; });
   wx.onHide(() => { hideRuns += 1; });
-  assert.equal(wx.__audit_dispatchLifecycle('hide'), 2);
-  assert.equal(hideRuns, 1);
+  assert.throws(() => wx.__audit_dispatchLifecycle('hide'), (err) => err === boom2);
+  assert.equal(hideRuns, 0);
 });
 
 test('M1212 off* with a non-function argument fails closed instead of wiping the class', () => {
