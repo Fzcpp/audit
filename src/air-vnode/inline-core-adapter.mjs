@@ -1133,8 +1133,18 @@ export function createInlineCoreAdapter(binding) {
     );
   }
 
-  const coreMemory = binding.exports !== undefined ? binding.memory : undefined;
-  const exportMemory = exports.memory;
+  let coreMemory;
+  let exportMemory;
+  try {
+    coreMemory = binding.exports !== undefined ? binding.memory : undefined;
+    exportMemory = exports.memory;
+  } catch (err) {
+    throw new InlineCoreAdapterError(
+      INLINE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+      `inline core memory property access threw: ${err && err.message ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
   if (coreMemory && exportMemory && coreMemory !== exportMemory) {
     throw new InlineCoreAdapterError(
       INLINE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
@@ -1142,7 +1152,17 @@ export function createInlineCoreAdapter(binding) {
     );
   }
   const memory = coreMemory || exportMemory;
-  if (!memory || typeof memory !== 'object' || !memory.buffer || typeof memory.buffer.byteLength !== 'number') {
+  let memoryBuffer;
+  try {
+    memoryBuffer = memory && typeof memory === 'object' ? memory.buffer : undefined;
+  } catch (err) {
+    throw new InlineCoreAdapterError(
+      INLINE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+      `inline core memory.buffer access threw: ${err && err.message ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+  if (!memory || typeof memory !== 'object' || !memoryBuffer || typeof memoryBuffer.byteLength !== 'number') {
     throw new InlineCoreAdapterError(
       INLINE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
       'inline core memory is missing or invalid',
@@ -1222,9 +1242,9 @@ export function resolveInlineCoreAdapter() {
     } catch (err) {
       if (err instanceof InlineCoreAdapterError) throw err;
       throw new InlineCoreAdapterError(
-        INLINE_CORE_ADAPTER_ERROR.KERNEL_ERROR,
+        INLINE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
         `inline core adapter provider threw: ${err && err.message ? err.message : String(err)}`,
-        { cause: err },
+        { reason: 'provider-throw', cause: err },
       );
     }
     if (source === null || source === undefined) return null;
@@ -1251,7 +1271,7 @@ export function resolveInlineCoreAdapter() {
       : new InlineCoreAdapterError(
         INLINE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
         `inline core adapter binding rejected: ${err && err.message ? err.message : String(err)}`,
-        { cause: err },
+        { cause: err, reason: 'binding-rejected' },
       );
   }
   adapterCache.set(source, { adapter, error });

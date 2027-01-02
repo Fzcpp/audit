@@ -53,7 +53,6 @@
 import {
   SELECTOR_KERNEL_DIALECT,
   SelectorError,
-  SelectorKernelError,
   createSelectorKernelParser,
   hasSelectorKernelExports,
 } from '../air-style/selector.mjs';
@@ -169,6 +168,7 @@ function selectorSyntaxDetails(error, selectorText) {
   if (error && typeof error.position === 'number') details.position = error.position;
   if (error && error.kernelStatus !== undefined) details.kernelStatus = error.kernelStatus;
   if (error && error.kernelPosition !== undefined) details.kernelPosition = error.kernelPosition;
+  details.cause = error;
   return details;
 }
 
@@ -342,7 +342,16 @@ function createAdapterInstance(exports, memory) {
   let selectorParserError = null;
 
   const bufferOf = () => {
-    const buf = memory.buffer;
+    let buf;
+    try {
+      buf = memory.buffer;
+    } catch (err) {
+      throw new QueryCoreAdapterError(
+        QUERY_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+        'query core memory buffer access threw',
+        { cause: err },
+      );
+    }
     if (!buf || typeof buf.byteLength !== 'number') {
       throw new QueryCoreAdapterError(
         QUERY_CORE_ADAPTER_ERROR.MEMORY_INVALID,
@@ -362,10 +371,10 @@ function createAdapterInstance(exports, memory) {
     /**
      * Return the kernel-backed selector parser (query dialect, dialect 1)
      * resolved lazily from the injected core exports/memory and cached for
-     * this adapter instance. Returns `null` when the core does not carry the
-     * full 8-export selector-parse surface (partial/absent => JS oracle
-     * stays in effect); a complete surface with a wrong selector ABI fails
-     * closed with QueryCoreAdapterError.
+     * this adapter instance. Fails closed with QueryCoreAdapterError
+     * (`SELECTOR_PARSER_UNAVAILABLE`) when the full 8-export selector-parse
+     * surface is missing or unreadable, or `SELECTOR_PARSE_FAILED` when a
+     * complete surface reports a wrong selector ABI or fails to bind.
      */
     selectorKernelParser() {
       if (disposed) {
@@ -373,15 +382,24 @@ function createAdapterInstance(exports, memory) {
       }
       if (selectorParser !== null) return selectorParser;
       if (selectorParserError !== null) throw selectorParserError;
-      if (!hasSelectorKernelExports(exports)) return null;
+      if (!hasSelectorKernelExports(exports)) {
+        selectorParserError = new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSER_UNAVAILABLE,
+          'selector kernel parse surface is missing or unreadable on bound query core',
+          { operation: 'selector_kernel_parser' },
+        );
+        throw selectorParserError;
+      }
       try {
         selectorParser = createSelectorKernelParser({ exports, memory });
       } catch (err) {
-        selectorParserError = new QueryCoreAdapterError(
-          QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED,
-          `selector kernel parser resolution failed: ${err && err.message ? err.message : String(err)}`,
-          { cause: err },
-        );
+        selectorParserError = err instanceof QueryCoreAdapterError
+          ? err
+          : new QueryCoreAdapterError(
+            QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED,
+            `selector kernel parser resolution failed: ${err && err.message ? err.message : String(err)}`,
+            { cause: err },
+          );
         throw selectorParserError;
       }
       return selectorParser;
@@ -391,9 +409,10 @@ function createAdapterInstance(exports, memory) {
      * Parse `selectorText` through the Rust selector parser (query dialect,
      * dialect 1) and return both the query.mjs-shaped AST (`groups`) and the
      * CSP1 program bytes. Results (including typed syntax errors) are cached
-     * per selector string for this adapter instance. Returns `null` when the
-     * core has no selector-parse surface (caller keeps the JS oracle).
-     * Syntax failures throw QueryCoreAdapterError with
+     * per selector string for this adapter instance. Throws
+     * `SELECTOR_PARSER_UNAVAILABLE` when the core has no selector-parse
+     * surface (never a JS parser fallback). Unpaired surrogates and
+     * syntax failures throw QueryCoreAdapterError with
      * `code = SELECTOR_SYNTAX`, `selector`, `position` (when reported); other
      * kernel/ABI failures throw `SELECTOR_PARSE_FAILED` (fail closed). Never
      * falls back to the JS parser on kernel errors.
@@ -408,7 +427,13 @@ function createAdapterInstance(exports, memory) {
         if (cached.error) throw cached.error;
         return cached;
       }
-      if (hasUnpairedSurrogate(key)) return null;
+      if (hasUnpairedSurrogate(key)) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED,
+          'selector contains an unpaired UTF-16 surrogate',
+          { selector: key, reason: 'unpaired-surrogate', operation: 'selector_parse' },
+        );
+      }
       const shared = getSharedCompiledSelector(exports, SELECTOR_KERNEL_DIALECT.QUERY, key);
       if (shared !== null && shared.ast !== null && shared.program !== null) {
         const result = Object.freeze({ groups: shared.ast, program: shared.program.slice() });
@@ -417,7 +442,13 @@ function createAdapterInstance(exports, memory) {
         return result;
       }
       const parser = this.selectorKernelParser();
-      if (!parser) return null;
+      if (!parser) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSER_UNAVAILABLE,
+          'selector kernel parse surface is unavailable on a bound query adapter',
+          { operation: 'compile_selector', selector: key },
+        );
+      }
       let parsed;
       try {
         parsed = parser.parse(key, SELECTOR_KERNEL_DIALECT.QUERY);
@@ -450,16 +481,29 @@ function createAdapterInstance(exports, memory) {
     /**
      * Parse `selectorText` through the Rust selector parser in the style
      * dialect (dialect 0) and return the style AST (`{ kind: 'list', ... }`).
-     * Returns `null` when the core has no selector-parse surface. Kernel
-     * syntax failures map to QueryCoreAdapterError SELECTOR_SYNTAX.
+     * Throws `SELECTOR_PARSER_UNAVAILABLE` when the core has no selector-parse
+     * surface. Kernel syntax failures map to QueryCoreAdapterError SELECTOR_SYNTAX.
      */
     parseSelectorList(selectorText) {
       if (disposed) {
         throw new QueryCoreAdapterError(QUERY_CORE_ADAPTER_ERROR.DISPOSED, 'query core adapter disposed');
       }
-      const parser = this.selectorKernelParser();
-      if (!parser) return null;
       const key = String(selectorText);
+      if (hasUnpairedSurrogate(key)) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED,
+          'selector contains an unpaired UTF-16 surrogate',
+          { selector: key, reason: 'unpaired-surrogate', operation: 'selector_parse' },
+        );
+      }
+      const parser = this.selectorKernelParser();
+      if (!parser) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSER_UNAVAILABLE,
+          'selector kernel parse surface is unavailable on a bound query adapter',
+          { operation: 'parse_selector_list', selector: key },
+        );
+      }
       const shared = getSharedCompiledSelector(exports, SELECTOR_KERNEL_DIALECT.STYLE, key);
       if (shared !== null && shared.ast !== null) return shared.ast;
       try {
@@ -468,7 +512,7 @@ function createAdapterInstance(exports, memory) {
         setSharedCompiledSelector(exports, SELECTOR_KERNEL_DIALECT.STYLE, key, ast, parsed.program);
         return ast;
       } catch (err) {
-        if (err instanceof SelectorError) {
+        if (isKernelSyntaxError(err) || err instanceof SelectorError) {
           throw new QueryCoreAdapterError(
             QUERY_CORE_ADAPTER_ERROR.SELECTOR_SYNTAX,
             err.message,
@@ -490,14 +534,14 @@ function createAdapterInstance(exports, memory) {
      */
     parseSelectorGroup(selectorText) {
       const compiled = this.compileSelector(selectorText);
-      return compiled ? compiled.groups : null;
+      return compiled.groups;
     },
 
     /**
-     * Return cached CSP1 query program bytes for `selectorText`, or `null`
-     * when the selector is outside the kernel's representation (unpaired
-     * surrogate) or the kernel parser rejects a selector the JS parser
-     * accepted (caller keeps the JS oracle).
+     * Return cached CSP1 query program bytes for `selectorText`. Throws typed
+     * `QueryCoreAdapterError` when the selector contains an unpaired surrogate,
+     * is empty, fails UTF-8 staging, or is rejected by the kernel parser —
+     * never returns `null` to fall back to a JS matcher.
      */
     programFor(selectorText) {
       if (disposed) {
@@ -513,12 +557,20 @@ function createAdapterInstance(exports, memory) {
         return copy;
       }
       if (hasUnpairedSurrogate(key)) {
-        if (programCache.size >= PROGRAM_CACHE_MAX) programCache.clear();
-        programCache.set(key, null);
-        return null;
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED,
+          'selector contains an unpaired UTF-16 surrogate',
+          { selector: key, reason: 'unpaired-surrogate', operation: 'selector_parse' },
+        );
       }
       const utf8 = encodeUtf8(key);
-      if (utf8.length === 0) return null;
+      if (utf8.length === 0) {
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.SELECTOR_SYNTAX,
+          'selector must not be empty',
+          { selector: key, position: 0 },
+        );
+      }
       const ptr = exports.air_style_input_ensure(utf8.length) >>> 0;
       if (ptr === 0) {
         throw new QueryCoreAdapterError(
@@ -538,9 +590,11 @@ function createAdapterInstance(exports, memory) {
       new Uint8Array(buf, ptr, utf8.length).set(utf8);
       const status = exports.air_style_selector_parse(ptr, utf8.length, 1) >>> 0;
       if (status !== 0) {
-        if (programCache.size >= PROGRAM_CACHE_MAX) programCache.clear();
-        programCache.set(key, null);
-        return null;
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.SELECTOR_SYNTAX,
+          `air_style_selector_parse rejected selector with status ${status}`,
+          { selector: key, kernelStatus: status, operation: 'selector_parse' },
+        );
       }
       const progPtr = exports.air_style_selector_program_ptr() >>> 0;
       const progLen = exports.air_style_selector_program_len() >>> 0;
@@ -751,14 +805,31 @@ export function createQueryCoreAdapter({ core } = {}) {
   let hasQueryEntry = false;
   for (const name of QUERY_CORE_SELECTOR_QUERY_ENTRY_EXPORTS) {
     let value;
-    try { value = exports[name]; } catch { value = undefined; }
+    try {
+      value = exports[name];
+    } catch (err) {
+      throw new QueryCoreAdapterError(
+        QUERY_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
+        `selector-query export ${name} getter threw: ${err && err.message ? err.message : String(err)}`,
+        { exportName: name, cause: err },
+      );
+    }
     if (typeof value === 'function') { hasQueryEntry = true; break; }
   }
   if (!hasQueryEntry) return null;
   const missing = [];
   const invalid = [];
   for (const name of QUERY_CORE_REQUIRED_EXPORTS) {
-    const value = exports[name];
+    let value;
+    try {
+      value = exports[name];
+    } catch (err) {
+      throw new QueryCoreAdapterError(
+        QUERY_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
+        `selector-query export ${name} getter threw: ${err && err.message ? err.message : String(err)}`,
+        { exportName: name, cause: err },
+      );
+    }
     if (value === undefined) missing.push(name);
     else if (typeof value !== 'function') invalid.push(name);
   }
@@ -777,8 +848,18 @@ export function createQueryCoreAdapter({ core } = {}) {
     );
   }
 
-  const coreMemory = core && core.memory;
-  const exportMemory = exports.memory;
+  let coreMemory;
+  let exportMemory;
+  try {
+    coreMemory = core && core.memory;
+    exportMemory = exports.memory;
+  } catch (err) {
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+      `query core memory property access threw: ${err && err.message ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
   if (coreMemory && exportMemory && coreMemory !== exportMemory) {
     throw new QueryCoreAdapterError(
       QUERY_CORE_ADAPTER_ERROR.MEMORY_MISMATCH,
@@ -786,7 +867,17 @@ export function createQueryCoreAdapter({ core } = {}) {
     );
   }
   const memory = coreMemory || exportMemory;
-  if (!memory || !memory.buffer || typeof memory.buffer.byteLength !== 'number') {
+  let memoryBuffer;
+  try {
+    memoryBuffer = memory ? memory.buffer : undefined;
+  } catch (err) {
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+      `query core memory.buffer access threw: ${err && err.message ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+  if (!memory || !memoryBuffer || typeof memoryBuffer.byteLength !== 'number') {
     throw new QueryCoreAdapterError(
       QUERY_CORE_ADAPTER_ERROR.MEMORY_INVALID,
       'query core memory is missing or invalid',
@@ -800,7 +891,7 @@ export function createQueryCoreAdapter({ core } = {}) {
     throw new QueryCoreAdapterError(
       QUERY_CORE_ADAPTER_ERROR.ABI_PROBE_FAILED,
       `air_style_selector_query_abi_version threw: ${err && err.message ? err.message : String(err)}`,
-      { exportName: 'air_style_selector_query_abi_version' },
+      { exportName: 'air_style_selector_query_abi_version', cause: err },
     );
   }
   if (queryAbi !== QUERY_KERNEL_ABI_VERSION) {
@@ -817,7 +908,7 @@ export function createQueryCoreAdapter({ core } = {}) {
     throw new QueryCoreAdapterError(
       QUERY_CORE_ADAPTER_ERROR.ABI_PROBE_FAILED,
       `air_style_selector_abi_version threw: ${err && err.message ? err.message : String(err)}`,
-      { exportName: 'air_style_selector_abi_version' },
+      { exportName: 'air_style_selector_abi_version', cause: err },
     );
   }
   if (selectorAbi !== SELECTOR_KERNEL_ABI_VERSION) {
@@ -877,6 +968,7 @@ function resolveModuleProviderAdapter() {
       moduleAdapterSource = null;
       moduleAdapter = null;
       moduleAdapterError = null;
+      if (err instanceof QueryCoreAdapterError) throw err;
       throw new QueryCoreAdapterError(
         QUERY_CORE_ADAPTER_ERROR.INVALID_CORE,
         `query core provider threw: ${err && err.message ? err.message : String(err)}`,
@@ -932,6 +1024,7 @@ function resolveModuleSelectorParser() {
       moduleSelectorParserSource = null;
       moduleSelectorParser = null;
       moduleSelectorParserError = null;
+      if (err instanceof QueryCoreAdapterError) throw err;
       throw new QueryCoreAdapterError(
         QUERY_CORE_ADAPTER_ERROR.INVALID_CORE,
         `query core provider threw: ${err && err.message ? err.message : String(err)}`,
@@ -1004,12 +1097,23 @@ function resolveSelectorParserFromSource(source) {
   const exports = (source.exports && typeof source.exports === 'object') ? source.exports : source;
   if (!exports || typeof exports !== 'object') return null;
   if (!hasSelectorKernelExports(exports)) return null;
-  let memory = source.memory;
-  if (memory === undefined) {
-    const exportsMem = exports.memory;
-    if (exportsMem !== undefined) memory = exportsMem;
+  let memory;
+  let memoryBuffer;
+  try {
+    memory = source.memory;
+    if (memory === undefined) {
+      const exportsMem = exports.memory;
+      if (exportsMem !== undefined) memory = exportsMem;
+    }
+    memoryBuffer = memory === undefined || memory === null ? undefined : memory.buffer;
+  } catch (err) {
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+      `query selector parser memory access threw: ${err && err.message ? err.message : String(err)}`,
+      { cause: err },
+    );
   }
-  if (memory === undefined || memory === null || !memory.buffer) {
+  if (!memoryBuffer || typeof memoryBuffer.byteLength !== 'number') {
     throw new QueryCoreAdapterError(
       QUERY_CORE_ADAPTER_ERROR.MEMORY_INVALID,
       'query selector parser memory is missing or invalid',
@@ -1021,7 +1125,7 @@ function resolveSelectorParserFromSource(source) {
     throw new QueryCoreAdapterError(
       QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED,
       `selector kernel parser resolution failed: ${err && err.message ? err.message : String(err)}`,
-      { cause: err },
+      { cause: err, operation: 'selector_kernel_parser' },
     );
   }
 }
