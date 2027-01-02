@@ -18,6 +18,7 @@
 // unset.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
 
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
@@ -175,14 +176,14 @@ test('M790 hook reads ellipsis/clip from the kernel record (inline + rule)', () 
   }
 });
 
-test('M790 explicit resolver.getTextOverflow accessor wins; throwing/empty accessor fails safe to the side record', () => {
+test('M790 explicit resolver.getTextOverflow accessor wins; throwing accessor fails closed without side fallback', () => {
   const doc = buildDocumentFromHtml('<div class="c">ABCDEFGHIJ</div>');
   const div = findByTag(doc.documentElement, 'DIV');
 
   // The kernel style facade carries `text-overflow` in the record's rev1 word
   // and exposes the `getTextOverflow` accessor (no `_lookupSideEntry` side map),
-  // so the side-record fall-through contract is exercised with a resolver-shaped
-  // fixture carrying the documented `effective` side record.
+  // so the side-record path is exercised with a resolver-shaped fixture
+  // carrying the documented `effective` side record.
   const sideEntry = { effective: new Map([['text-overflow', 'ellipsis']]) };
   const accessorWins = createResolverLayoutHooks({
     _lookupSideEntry: () => sideEntry,
@@ -190,11 +191,28 @@ test('M790 explicit resolver.getTextOverflow accessor wins; throwing/empty acces
   }, { viewport: VP });
   assert.equal(accessorWins.getTextOverflow(div, VP), 'clip');
 
+  let sideReads = 0;
+  let accessorCalls = 0;
   const throwing = createResolverLayoutHooks({
-    _lookupSideEntry: () => sideEntry,
-    getTextOverflow() { throw new Error('boom'); },
+    _lookupSideEntry: () => {
+      sideReads += 1;
+      return sideEntry;
+    },
+    getTextOverflow() {
+      accessorCalls += 1;
+      throw new Error('boom');
+    },
   }, { viewport: VP });
-  assert.equal(throwing.getTextOverflow(div, VP), 'ellipsis', 'throwing accessor falls back to the side record');
+  assert.throws(
+    () => throwing.getTextOverflow(div, VP),
+    (err) => err.name === 'AirAssemblyError'
+      && err.code === AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED
+      && err.details?.operation === 'getTextOverflow'
+      && err.cause instanceof Error
+      && err.cause.message === 'boom',
+  );
+  assert.equal(accessorCalls, 1, 'throwing accessor is called once and never swallowed');
+  assert.equal(sideReads, 0, 'throwing accessor does not fall back to the side record');
 
   const empty = createResolverLayoutHooks({ getTextOverflow: () => 'bogus' }, { viewport: VP });
   assert.equal(empty.getTextOverflow(div, VP), undefined);
