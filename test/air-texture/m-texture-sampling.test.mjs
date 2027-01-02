@@ -8,7 +8,48 @@ import { createTextureManager } from '../../src/air-texture/texture-manager.mjs'
 import { createGlyphPageAllocator } from '../../src/air-texture/glyph-page.mjs';
 import { createImageRegistry } from '../../src/air-texture/image-registry.mjs';
 import { createImageResourceUploader } from '../../src/air-texture/image-resource-uploader.mjs';
-import { GL, createMockGL } from './helpers.mjs';
+import { GL, createMockGL as createBaseMockGL } from './helpers.mjs';
+
+function createMockGL() {
+  const gl = createBaseMockGL();
+  gl.TEXTURE_BINDING_2D = 0x8069;
+  gl.UNPACK_ROW_LENGTH = 0x0cf2;
+  gl.UNPACK_IMAGE_HEIGHT = 0x806e;
+  gl.UNPACK_COLORSPACE_CONVERSION_WEBGL = 0x9243;
+  gl.BROWSER_DEFAULT_WEBGL = 0x9244;
+  gl.PIXEL_UNPACK_BUFFER = 0x88ec;
+  gl.PIXEL_UNPACK_BUFFER_BINDING = 0x88ef;
+  gl.pixelStore.set(gl.UNPACK_ROW_LENGTH, 0);
+  gl.pixelStore.set(gl.UNPACK_IMAGE_HEIGHT, 0);
+  gl.pixelStore.set(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL);
+  const enabledCaps = new Set();
+  let pboBinding = null;
+  const baseGetParameter = gl.getParameter;
+  gl.getParameter = function getParameter(pname) {
+    const base = baseGetParameter.call(this, pname);
+    if (pname === gl.TEXTURE_BINDING_2D) return gl.boundByUnit.get(gl.activeUnit) || null;
+    if (pname === gl.PIXEL_UNPACK_BUFFER_BINDING) return pboBinding;
+    if (gl.pixelStore.has(pname)) return gl.pixelStore.get(pname);
+    return base;
+  };
+  gl.isEnabled = function isEnabled(cap) {
+    gl.calls.push({ method: 'isEnabled', args: [cap], activeUnit: gl.activeUnit });
+    return enabledCaps.has(cap);
+  };
+  gl.enable = function enable(cap) {
+    gl.calls.push({ method: 'enable', args: [cap], activeUnit: gl.activeUnit });
+    enabledCaps.add(cap);
+  };
+  gl.disable = function disable(cap) {
+    gl.calls.push({ method: 'disable', args: [cap], activeUnit: gl.activeUnit });
+    enabledCaps.delete(cap);
+  };
+  gl.bindBuffer = function bindBuffer(target, buffer) {
+    gl.calls.push({ method: 'bindBuffer', args: [target, buffer], activeUnit: gl.activeUnit });
+    if (target === gl.PIXEL_UNPACK_BUFFER) pboBinding = buffer;
+  };
+  return gl;
+}
 
 function texParamsForHandle(gl, handle) {
   // texParameteri writes to whichever texture is bound on the active unit
