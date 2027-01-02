@@ -338,7 +338,7 @@ function nonNegative(value, label) {
     if (value < 0) throw new RangeError(`${label}: expected >= 0, got ${value}`);
     return value;
   }
-  if (typeof value === 'string' && value.trim() !== '') {
+  if (typeof value === 'string') {
     const entry = stringNumberEntry(value);
     if (entry.type === 0) return entry.value;
     if (entry.type === 2) throw new RangeError(`${label}: expected >= 0, got ${entry.value}`);
@@ -348,8 +348,6 @@ function nonNegative(value, label) {
   if (n < 0) throw new RangeError(`${label}: expected >= 0, got ${n}`);
   return n;
 }
-
-
 
 export function normalizeSafeAreaEdge(value, label) {
   const edge = safeAreaEdgeForEnvName(typeof value === 'string' ? value : '');

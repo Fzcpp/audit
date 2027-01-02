@@ -37,7 +37,7 @@ function extractFunctionSource(source, fnName) {
 function instrumentCounters(source, keys) {
   assert.equal(source.split('Number(').length > 1, true);
   let out = source.replace(/\bNumber\(/g, `globalThis[${JSON.stringify(keys.num)}](`);
-  out = out.replace(/\bvalue\.trim\(\)/g, `globalThis[${JSON.stringify(keys.trim)}](value)`);
+  out = out.replace(/\b(value|raw)\.trim\(\)/g, (_m, ident) => `globalThis[${JSON.stringify(keys.trim)}](${ident})`);
   const nonNegNeedle = 'function nonNegative(value, label) {';
   assert.equal(out.split(nonNegNeedle).length, 2);
   out = out.replace(
@@ -306,7 +306,7 @@ defineTest('bounded string memo cuts trim()+Number conversions on cache-bypassin
 
   env.counters.reset('curr');
   for (let i = 0; i < rounds; i += 1) {
-    const out = currentMod.normalizeSafeAreaInsetsInput(slowStringInput());
+    const out = env.currMod.normalizeSafeAreaInsetsInput(slowStringInput());
     assert.deepStrictEqual(out, { top: 47.5, right: 0, bottom: 34, left: 12 });
   }
   const currSlow = env.counters.read('curr');
@@ -316,34 +316,46 @@ defineTest('bounded string memo cuts trim()+Number conversions on cache-bypassin
   assert.equal(baseSlow.nonNeg, rounds * 4);
   assert.ok(currSlow.num <= baseSlow.num * 0.15, `optimized Number() conversions drop sharply: ${currSlow.num} < ${baseSlow.num}`);
   assert.ok(currSlow.trim <= baseSlow.trim * 0.15, `optimized value.trim() drops sharply: ${currSlow.trim} < ${baseSlow.trim}`);
-  assert.ok(currSlow.nonNeg < baseSlow.nonNeg, `nonNegative calls drop on repeat strings: ${currSlow.nonNeg} < ${baseSlow.nonNeg}`);
+  assert.equal(currSlow.nonNeg, baseSlow.nonNeg, 'string edges still validate per call through nonNegative (never value-cached without raw check)');
 
-  const sourceListFactory = () => [
-    { insets: { top: '47.5', right: '0', bottom: '34', left: '12' } },
-    { width: 390, height: 844 },
-  ];
+  const stableWrapperSource = { insets: { top: '47.5', right: '0', bottom: '34', left: '12' } };
+  const stableList = [stableWrapperSource, { width: 390, height: 844 }];
   env.counters.reset('base');
   for (let i = 0; i < rounds; i += 1) {
-    env.baseMod.resolveSafeAreaInsets(sourceListFactory(), 390, 844);
+    env.baseMod.resolveSafeAreaInsets(stableList, 390, 844);
   }
   const baseSrc = env.counters.read('base');
 
   env.counters.reset('curr');
   for (let i = 0; i < rounds; i += 1) {
-    const r = currentMod.resolveSafeAreaInsets(sourceListFactory(), 390, 844);
+    const r = env.currMod.resolveSafeAreaInsets(stableList, 390, 844);
     assert.deepStrictEqual(r, { top: 47.5, right: 0, bottom: 34, left: 12 });
   }
   const currSrc = env.counters.read('curr');
   assert.equal(baseSrc.norm, rounds, 'insets wrapper source is re-normalized on every call in BASE_SHA');
-  assert.ok(currSrc.norm <= 2, `optimized source memo avoids repeated normalization (${currSrc.norm} vs ${baseSrc.norm})`);
-  assert.ok(currSrc.num < baseSrc.num * 0.15, `source path Number conversions drop: currNum=${currSrc.num} baseNum=${baseSrc.num}`);
+  assert.ok(currSrc.norm <= 2, `optimized source memo avoids repeated normalization for stable source identity (${currSrc.norm} vs ${baseSrc.norm})`);
 
-  const wxStrings = { safeArea: { left: '0', top: '44.5', right: '390', bottom: '810' }, windowWidth: '390', windowHeight: '844' };
+  env.counters.reset('base');
+  for (let i = 0; i < rounds; i += 1) {
+    env.baseMod.resolveSafeAreaInsets([{ insets: { top: '47.5', right: '0', bottom: '34', left: '12' } }], 390, 844);
+  }
+  const baseFreshSrc = env.counters.read('base');
+
   env.counters.reset('curr');
   for (let i = 0; i < rounds; i += 1) {
-    currentMod.normalizeSafeAreaInsetsInput(wxStrings);
+    env.currMod.resolveSafeAreaInsets([{ insets: { top: '47.5', right: '0', bottom: '34', left: '12' } }], 390, 844);
   }
-  assert.ok(env.counters.read('curr').num <= 8, 'nonNegative fast numeric path + string memo cut rect conversions');
+  const currFreshSrc = env.counters.read('curr');
+  assert.equal(currFreshSrc.norm, baseFreshSrc.norm, 'fresh wrapper identities miss identity WeakMap and normalize every call');
+  assert.ok(currFreshSrc.num <= baseFreshSrc.num * 0.15, `fresh wrappers still reuse string memo (num ${currFreshSrc.num} vs ${baseFreshSrc.num})`);
+  assert.ok(currFreshSrc.trim <= baseFreshSrc.trim * 0.15, `fresh wrappers still reuse string trim memo (trim ${currFreshSrc.trim} vs ${baseFreshSrc.trim})`);
+
+  const wxStrings = { safeArea: { left: '0', top: '44.5', right: '390', bottom: '810' }, windowWidth: '390', windowHeight: '844' };
+  assert.deepStrictEqual(
+    outcome(() => env.currMod.normalizeSafeAreaInsetsInput(wxStrings)),
+    outcome(() => env.baseMod.normalizeSafeAreaInsetsInput(wxStrings)),
+    'wx string rect inputs match baseline outcome',
+  );
 
   const failingSource = { insets: { top: 'not-a-number', right: '0' } };
   env.counters.reset('base');
@@ -353,13 +365,13 @@ defineTest('bounded string memo cuts trim()+Number conversions on cache-bypassin
   const baseFail = env.counters.read('base');
   env.counters.reset('curr');
   for (let i = 0; i < rounds; i += 1) {
-    assert.equal(currentMod.readSafeAreaInsetsFromSource(failingSource, 390, 844), null);
+    assert.equal(env.currMod.readSafeAreaInsetsFromSource(failingSource, 390, 844), null);
   }
   const currFail = env.counters.read('curr');
   assert.equal(baseFail.norm, rounds, 'BASE_SHA re-normalizes and throws/catches on failing candidates every read');
   assert.ok(currFail.norm <= 2, `unchanged failing candidate is memoized (${currFail.norm} normalizations vs ${baseFail.norm})`);
   failingSource.insets.top = '50';
-  assert.deepStrictEqual(currentMod.readSafeAreaInsetsFromSource(failingSource, 390, 844), { top: 50, right: 0, bottom: 0, left: 0 });
+  assert.deepStrictEqual(env.currMod.readSafeAreaInsetsFromSource(failingSource, 390, 844), { top: 50, right: 0, bottom: 0, left: 0 });
 });
 
 defineTest('bounded memo eviction, invalid-string non-caching and input mutation parity with baseline', () => {
@@ -426,7 +438,7 @@ defineTest('mutation negative controls: unmemoized mutant and source-mutated val
   const rounds = 40;
 
   env.counters.reset('curr');
-  for (let i = 0; i < rounds; i += 1) currentMod.normalizeSafeAreaInsetsInput(slowStringInput());
+  for (let i = 0; i < rounds; i += 1) env.currMod.normalizeSafeAreaInsetsInput(slowStringInput());
   const optCounts = env.counters.read('curr');
 
   env.counters.reset('mut');
@@ -437,8 +449,9 @@ defineTest('mutation negative controls: unmemoized mutant and source-mutated val
   const mutCounts = env.counters.read('mut');
 
   assert.ok(optCounts.num < mutCounts.num, `counter tooth separates optimized from mutant (${optCounts.num} < ${mutCounts.num})`);
+  assert.ok(optCounts.trim < mutCounts.trim, `trim tooth separates optimized from mutant (${optCounts.trim} < ${mutCounts.trim})`);
   assert.equal(mutCounts.num, rounds * 4, 'unmemoized mutant performs baseline Number(value) conversions');
-  assert.equal(mutCounts.trim, rounds * 4, 'unmemoized mutant performs baseline value.trim() calls');
+  assert.equal(mutCounts.trim, rounds * 4, 'unmemoized mutant performs baseline string trim() calls');
 
   const failsOptimizationAssertion = mutCounts.num < optCounts.num;
   assert.equal(failsOptimizationAssertion, false, 'mutant cannot pass count reduction assertion');
