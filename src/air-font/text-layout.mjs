@@ -136,7 +136,6 @@
 import { WHITE_SPACE, TEXT_ALIGN, TEXT_TRANSFORM } from '../air-contracts/style-contract.mjs';
 import {
   createGraphemeTracker,
-  graphemeClusterBoundaries,
   isGraphemeExtend,
   isPrependCodePoint,
   isZeroWidthFormatGlyph,
@@ -1124,8 +1123,6 @@ export function getTextLayoutMemoCacheStats() {
     wrapPlanChars: layoutWrapMemoChars,
   };
 }
-const SAME_CLUSTER_DESC = { value: undefined, enumerable: false, writable: false, configurable: false };
-
 function computeItemPlan(normalizedText, preserveSpaces) {
   const str = normalizedText;
   const maxLen = str.length;
@@ -1300,69 +1297,42 @@ function getItemPlan(normalizedText, preserveSpaces) {
   return plan;
 }
 
-/**
- * 由结构 plan 构建每轮排版的可变 item（advance/kern/fontId 依赖本次 reader）：
- * - hard-break：硬换行（\n \r \u2028 \u2029），不占字形；VT/FF/NEL（U+000B/000C/0085）仅在 pre/pre-wrap 下为硬换行，
- *   normal/nowrap/pre-line 下按 CSS Text 3 §4.1.1 化简为空格参与折叠（见 normalizeWhiteSpaceText）；
- * - space：U+0020 空格 item（normal/nowrap/pre-line 下是可折叠空格；pre/pre-wrap 下保留空格，但制表符按字符原样保留）；
- * - char：普通字符（pre/pre-wrap 下制表符也是 char；U+00A0 等额外词分隔符也走 char，不裁行尾但叠加 wordSpacing）。
- * 步进统一为 baseAdvance + kern + (spacingAfter ? letterSpacing : 0) + (isWordSeparator ? wordSpacing : 0)；
- * 保留制表符（pre/pre-wrap 的 \t char item）在 tabStops 启用时不取 provider advance：baseAdvance 置
- * undefined 待行内重排，重排按行内 pen 位置展开到下一个制表位（见 resolveTabAdvances）。
- */
 function buildItems(plan, reader, letterSpacing, wordSpacing, kerning, preserveSpaces, tabStops, tabularNumeric) {
   const n = plan.n;
   const kind = plan.kind;
   const cps = plan.cp;
-  const chars = plan.char;
   const hidden = plan.hidden;
-  const wordSeps = plan.wordSep;
-  const spacingAfter = plan.spacingAfter;
   const ignored = plan.ignored;
   const hasGetFontId = typeof reader.getFontId === 'function';
   const getAdvance = reader.getAdvance;
   const getFontId = hasGetFontId ? reader.getFontId : null;
   const getKern = reader.getKern;
-  const items = new Array(n);
+  const baseAdvanceCol = new Float64Array(n);
+  const kernCol = new Float64Array(n);
+  const fontIds = hasGetFontId ? new Array(n).fill(undefined) : null;
   for (let i = 0; i < n; i += 1) {
     const k = kind[i];
     const cp = cps[i];
-    const spacing = spacingAfter[i] === 1;
-    if (k === 2) {
-      items[i] = { kind: 'hard-break', cp, char: chars[i], baseAdvance: 0, kern: 0, advancePx: 0, wordSep: false, hidden: false, spacingAfter: false };
-      continue;
-    }
+    if (k === 2) continue;
     if (k === 1) {
-      const baseAdvance = getAdvance(0x20);
-      const spaceFontId = hasGetFontId ? getFontId(0x20) : undefined;
-      items[i] = { kind: 'space', cp: 0x20, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance + wordSpacing, wordSep: true, hidden: false, spacingAfter: spacing, fontId: spaceFontId };
+      baseAdvanceCol[i] = getAdvance(0x20);
+      if (hasGetFontId) fontIds[i] = getFontId(0x20);
       continue;
     }
-    if (hidden[i] === 1) {
-      items[i] = { kind: 'char', cp, char: chars[i], baseAdvance: 0, kern: 0, advancePx: 0, wordSep: false, hidden: true, spacingAfter: spacing };
-      continue;
-    }
+    if (hidden[i] === 1) continue;
     if (tabStops && cp === 0x09 && preserveSpaces) {
-      // 制表位模式下不取 provider advance：行内 pen 依赖（展开到下一制表位），待 resolveTabAdvances 赋值。
-      items[i] = { kind: 'char', cp, char: chars[i], baseAdvance: undefined, kern: 0, advancePx: 0, wordSep: false, hidden: false, spacingAfter: spacing };
+      baseAdvanceCol[i] = Number.NaN;
       continue;
     }
     const baseAdvance = getAdvance(cp);
-    const wordSep = wordSeps[i] === 1;
+    baseAdvanceCol[i] = baseAdvance;
     const advanceFontId = hasGetFontId ? getFontId(cp) : undefined;
     if (hasGetFontId && advanceFontId === undefined) {
       throw new TypeError('layoutText: metricsProvider getFontId must return a string or null');
     }
-    const ch = chars[i];
-    const advancePx = baseAdvance + (wordSep ? wordSpacing : 0);
-    if (advanceFontId !== undefined) {
-      items[i] = { kind: 'char', cp, char: ch, baseAdvance, kern: 0, advancePx, wordSep, hidden: false, spacingAfter: spacing, fontId: advanceFontId };
-    } else {
-      items[i] = { kind: 'char', cp, char: ch, baseAdvance, kern: 0, advancePx, wordSep, hidden: false, spacingAfter: spacing };
-    }
+    if (hasGetFontId) fontIds[i] = advanceFontId;
   }
 
-  // 跨簇间若有被忽略的零宽格式符（如 A\u200B 组合记号前的 ZWSP），kern 只在相邻可见基字间计算（跳过中间 hidden 项）。
   if (kerning) {
     let lastVisibleCp = -1;
     let prevVisibleFontId;
@@ -1373,14 +1343,13 @@ function buildItems(plan, reader, letterSpacing, wordSpacing, kerning, preserveS
         continue;
       }
       if (ignored[i] === 1) continue;
-      const it = items[i];
-      const cp = it.cp;
-      const fontId = it.fontId;
+      const cp = cps[i];
+      const fontId = fontIds === null ? undefined : fontIds[i];
       // M913: kern only within one selected face (a fontId change zeroes it).
       if (lastVisibleCp >= 0
         && (fontId === undefined || prevVisibleFontId === undefined || prevVisibleFontId === fontId)) {
         const k = Number(getKern(lastVisibleCp, cp));
-        it.kern = Number.isFinite(k) ? k : 0;
+        kernCol[i] = Number.isFinite(k) ? k : 0;
       }
       lastVisibleCp = cp;
       prevVisibleFontId = fontId;
@@ -1400,12 +1369,12 @@ function buildItems(plan, reader, letterSpacing, wordSpacing, kerning, preserveS
     const seenFaces = new Set();
     const maxima = new Map();
     for (let i = 0; i < n; i += 1) {
-      const it = items[i];
-      const cp = it.cp;
-      if (it.kind !== 'char' || cp < 0x30 || cp > 0x39 || it.hidden) continue;
-      const baseAdvance = it.baseAdvance;
-      if (baseAdvance === undefined || !Number.isFinite(baseAdvance)) continue;
-      const key = it.fontId === undefined ? '' : it.fontId;
+      const cp = cps[i];
+      if (kind[i] !== 0 || cp < 0x30 || cp > 0x39 || hidden[i] === 1) continue;
+      const baseAdvance = baseAdvanceCol[i];
+      if (!Number.isFinite(baseAdvance)) continue;
+      const fontId = fontIds === null ? undefined : fontIds[i];
+      const key = fontId === undefined ? '' : fontId;
       seenFaces.add(key);
       const cur = maxima.get(key);
       if (cur === undefined || baseAdvance > cur) maxima.set(key, baseAdvance);
@@ -1445,30 +1414,17 @@ function buildItems(plan, reader, letterSpacing, wordSpacing, kerning, preserveS
         }
       }
       for (let i = 0; i < n; i += 1) {
-        const it = items[i];
-        const cp = it.cp;
-        if (it.kind !== 'char' || cp < 0x30 || cp > 0x39 || it.hidden) continue;
-        const baseAdvance = it.baseAdvance;
-        if (baseAdvance === undefined || !Number.isFinite(baseAdvance)) continue;
-        const common = maxima.get(it.fontId === undefined ? '' : it.fontId);
-        if (common !== undefined && Number.isFinite(common)) it.baseAdvance = common;
+        const cp = cps[i];
+        if (kind[i] !== 0 || cp < 0x30 || cp > 0x39 || hidden[i] === 1) continue;
+        const baseAdvance = baseAdvanceCol[i];
+        if (!Number.isFinite(baseAdvance)) continue;
+        const fontId = fontIds === null ? undefined : fontIds[i];
+        const common = maxima.get(fontId === undefined ? '' : fontId);
+        if (common !== undefined && Number.isFinite(common)) baseAdvanceCol[i] = common;
       }
     }
   }
-  for (let i = 0; i < n; i += 1) {
-    const it = items[i];
-    if (it.kind === 'hard-break') continue;
-    // 制表位 item 的 baseAdvance 待行内重排赋值，此处 advancePx 仅为占位 0（不参与非制表位路径，
-    // 且 layoutText 的 tabStops 分支在建行前必经 resolveTabAdvances 覆写）。
-    const baseAdvance = it.baseAdvance;
-    if (baseAdvance === undefined) { it.advancePx = 0; continue; }
-    it.advancePx = baseAdvance + it.kern
-      + (it.spacingAfter ? letterSpacing : 0)
-      + (it.wordSep ? wordSpacing : 0);
-  }
-  SAME_CLUSTER_DESC.value = plan.sameCluster;
-  Object.defineProperty(items, 'sameCluster', SAME_CLUSTER_DESC);
-  return items;
+  return { baseAdvance: baseAdvanceCol, kern: kernCol, fontIds };
 }
 
 /**
@@ -1479,11 +1435,31 @@ function buildItems(plan, reader, letterSpacing, wordSpacing, kerning, preserveS
  * variation selectors, ZWJ sequences and surrogate pairs never split.
  * Throws TypeError for non-string text or a non-function resolver.
  */
-function pushClusterCodePoints(clusterText, codePoints) {
-  for (let j = 0, len = clusterText.length; j < len; j += 1) {
-    const unit = clusterText.charCodeAt(j);
-    if (unit >= 0xd800 && unit <= 0xdbff && j + 1 < len) {
-      const next = clusterText.charCodeAt(j + 1);
+function flushFallbackCluster(text, clusterStart, end, clusterCp, resolveFontId, runs) {
+  const fontId = resolveFontId(clusterCp);
+  const last = runs.length > 0 ? runs[runs.length - 1] : null;
+  if (last && last.fontId === fontId) {
+    last.end = end;
+    pushRangeCodePoints(text, clusterStart, end, last.codePoints);
+    return;
+  }
+  const codePoints = [];
+  pushRangeCodePoints(text, clusterStart, end, codePoints);
+  runs.push({
+    text: '',
+    start: clusterStart,
+    end,
+    codePoints,
+    fontId: fontId === undefined ? null : fontId,
+    runIndex: runs.length,
+  });
+}
+
+function pushRangeCodePoints(text, from, to, codePoints) {
+  for (let j = from; j < to; j += 1) {
+    const unit = text.charCodeAt(j);
+    if (unit >= 0xd800 && unit <= 0xdbff && j + 1 < to) {
+      const next = text.charCodeAt(j + 1);
       if (next >= 0xdc00 && next <= 0xdfff) {
         codePoints.push((unit - 0xd800) * 0x400 + (next - 0xdc00) + 0x10000);
         j += 1;
@@ -1492,28 +1468,6 @@ function pushClusterCodePoints(clusterText, codePoints) {
     }
     codePoints.push(unit);
   }
-}
-
-function flushFallbackCluster(text, clusterStart, end, clusterCp, resolveFontId, runs) {
-  const clusterText = text.slice(clusterStart, end);
-  const fontId = resolveFontId(clusterCp);
-  const last = runs.length > 0 ? runs[runs.length - 1] : null;
-  if (last && last.fontId === fontId) {
-    last.text += clusterText;
-    last.end = end;
-    pushClusterCodePoints(clusterText, last.codePoints);
-    return;
-  }
-  const codePoints = [];
-  pushClusterCodePoints(clusterText, codePoints);
-  runs.push({
-    text: clusterText,
-    start: clusterStart,
-    end,
-    codePoints,
-    fontId: fontId === undefined ? null : fontId,
-    runIndex: runs.length,
-  });
 }
 
 export function segmentFallbackRuns(text, resolveFontId) {
@@ -1548,6 +1502,9 @@ export function segmentFallbackRuns(text, resolveFontId) {
   if (clusterCp !== -1) {
     flushFallbackCluster(text, clusterStart, index, clusterCp, resolveFontId, runs);
   }
+  for (let r = 0, rl = runs.length; r < rl; r += 1) {
+    runs[r].text = text.slice(runs[r].start, runs[r].end);
+  }
   return runs;
 }
 
@@ -1556,21 +1513,23 @@ export function segmentFallbackRuns(text, resolveFontId) {
 // 制表位只依赖行内位置（与 options 行首 x 无关），故在建行时以 rawLine 项序逐项重排：每项步进
 // = resolvedBase + kern（首项 0）+ spacingAfter*letterSpacing + wordSep*wordSpacing，与非 tab 路径同口径。
 // 单遍扫描内就地回写已决 tab 的 baseAdvance 并同步推进 pen（无需临时 pairs 数组，浮点累加顺序不变）。
-function resolveTabAdvances(items, start, contentEnd, tabSizePx, letterSpacing, wordSpacing) {
+function resolveTabAdvances(plan, columns, start, contentEnd, tabSizePx, letterSpacing, wordSpacing) {
   let pen = 0;
+  const { kind: kindCol, cp: cpCol, spacingAfter, wordSep } = plan;
+  const { baseAdvance: baseCol, kern: kernCol } = columns;
   for (let i = start; i < contentEnd; i += 1) {
-    const it = items[i];
-    if (it.kind === 'hard-break') break;
-    const kern = i > start ? it.kern : 0;
-    const spacing = (it.spacingAfter ? letterSpacing : 0) + (it.wordSep ? wordSpacing : 0);
-    if (it.cp === 0x09 && it.baseAdvance === undefined) {
+    if (kindCol[i] === 2) break;
+    const kern = i > start ? kernCol[i] : 0;
+    const spacing = (spacingAfter[i] === 1 ? letterSpacing : 0) + (kindCol[i] === 1 || wordSep[i] === 1 ? wordSpacing : 0);
+    const base = baseCol[i];
+    if (cpCol[i] === 0x09 && Number.isNaN(base)) {
       const next = (Math.floor(pen / tabSizePx) + 1) * tabSizePx;
       const resolved = next - pen;
-      it.baseAdvance = resolved;
+      baseCol[i] = resolved;
       pen += resolved + kern + spacing;
       continue;
     }
-    pen += (it.baseAdvance === undefined ? 0 : it.baseAdvance) + kern + spacing;
+    pen += (Number.isNaN(base) ? 0 : base) + kern + spacing;
   }
 }
 
@@ -2505,24 +2464,25 @@ function segmentFallbackRunsForReader(text, reader) {
   if (clusterCp !== -1) {
     pushReaderCluster(text, clusterStart, index, clusterCp, reader, runs);
   }
+  for (let r = 0, rl = runs.length; r < rl; r += 1) {
+    runs[r].text = text.slice(runs[r].start, runs[r].end);
+  }
   return runs;
 }
 
 function pushReaderCluster(text, clusterStart, end, clusterCp, reader, runs) {
-  const clusterText = text.slice(clusterStart, end);
   const resolvedId = reader.getFontId(clusterCp);
   const fontId = resolvedId === undefined ? null : resolvedId;
   const last = runs.length > 0 ? runs[runs.length - 1] : null;
   if (last && last.fontId === fontId) {
-    last.text += clusterText;
     last.end = end;
-    pushClusterCodePoints(clusterText, last.codePoints);
+    pushRangeCodePoints(text, clusterStart, end, last.codePoints);
     return;
   }
   const codePoints = [];
-  pushClusterCodePoints(clusterText, codePoints);
+  pushRangeCodePoints(text, clusterStart, end, codePoints);
   runs.push({
-    text: clusterText,
+    text: '',
     start: clusterStart,
     end,
     codePoints,
@@ -2548,7 +2508,11 @@ function computeLayoutWrapCore({
   // 结构 plan（item 分类/字素簇/断行机会/禁则查表）按 (normalized, preserveSpaces)
   // 持久缓存；每次调用仍以当前 reader 重新量取 advance/kern/fontId。
   const plan = getItemPlan(normalized, preserveSpaces);
-  const items = buildItems(plan, reader, letterSpacing, wordSpacing, includeKerning, preserveSpaces, tabStops, tabularNumeric);
+  const columns = buildItems(plan, reader, letterSpacing, wordSpacing, includeKerning, preserveSpaces, tabStops, tabularNumeric);
+  const baseAdvanceCol = columns.baseAdvance;
+  const kernCol = columns.kern;
+  const spacingAfterCol = plan.spacingAfter;
+  const wordSepCol = plan.wordSep;
   const sameCluster = plan.sameCluster;
   const n = plan.n;
   const kindCol = plan.kind;
@@ -2561,10 +2525,9 @@ function computeLayoutWrapCore({
   let allStepsNonNegative = true;
   for (let i = 0; i < n; i += 1) {
     if (kindCol[i] === 2) continue;
-    const it = items[i];
-    const extraSpacing = (it.spacingAfter ? letterSpacing : 0) + (it.wordSep ? wordSpacing : 0);
-    const baseAdvance = it.baseAdvance;
-    if (baseAdvance + extraSpacing < 0 || baseAdvance + it.kern + extraSpacing < 0) {
+    const extraSpacing = (spacingAfterCol[i] === 1 ? letterSpacing : 0) + (kindCol[i] === 1 || wordSepCol[i] === 1 ? wordSpacing : 0);
+    const baseAdvance = baseAdvanceCol[i];
+    if (baseAdvance + extraSpacing < 0 || baseAdvance + kernCol[i] + extraSpacing < 0) {
       allStepsNonNegative = false;
       break;
     }
@@ -2615,7 +2578,7 @@ function computeLayoutWrapCore({
         if (trimEdgeSpaces) {
           while (contentEnd > start && kindCol[contentEnd - 1] === 1) contentEnd -= 1;
         }
-        rawLines.push(buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, reader, false, hard ? 'hard-break' : 'paragraph-end', tabStops, tabSizePx));
+        rawLines.push(buildRawLine(plan, columns, start, contentEnd, letterSpacing, wordSpacing, reader, false, hard ? 'hard-break' : 'paragraph-end', tabStops, tabSizePx));
         pos = hard ? end + 1 : n;
         needTrailingLine = hard;
         continue;
@@ -2644,19 +2607,18 @@ function computeLayoutWrapCore({
           }
           break;
         }
-        // 制表位模式下 \t 的 baseAdvance 尚未决（undefined）：扫描期按当前行 pen 虚拟展开
-        // （不回写 items，避免上一行试探扫描把本行 tab 钉死在错误 pen 上，如 '字（\t字'）；
+        // 制表位模式下 \t 的 baseAdvance 尚未决（NaN）：扫描期按当前行 pen 虚拟展开
+        // （不回写列缓冲，避免上一行试探扫描把本行 tab 钉死在错误 pen 上）；
         // 决行后由 buildRawLine 的 resolveTabAdvances 按行内 pen 一次定案并回写。
-        const it = items[i];
         const cp = cpCol[i];
         const pw = prefixWidth[i];
-        let stepBase = it.baseAdvance;
-        if (tabStops && cp === 0x09 && stepBase === undefined) {
+        let stepBase = baseAdvanceCol[i];
+        if (tabStops && cp === 0x09 && Number.isNaN(stepBase)) {
           const nextStop = (Math.floor(pw / tabSizePx) + 1) * tabSizePx;
           stepBase = nextStop - pw;
         }
-        prefixWidth[i + 1] = pw + (stepBase === undefined ? 0 : stepBase) + (i > start ? it.kern : 0)
-          + (it.spacingAfter ? letterSpacing : 0) + (it.wordSep ? wordSpacing : 0);
+        prefixWidth[i + 1] = pw + (Number.isNaN(stepBase) ? 0 : stepBase) + (i > start ? kernCol[i] : 0)
+          + (spacingAfterCol[i] === 1 ? letterSpacing : 0) + (kindCol[i] === 1 || wordSepCol[i] === 1 ? wordSpacing : 0);
         // 软连字符行尾显形时宽度按 U+002D 真实 advance 计：断行宽度探针须与最终排出宽度一致，
         // 否则带 30px 连字符的窄容器会误选该断点并排出超宽行（M748）。
         if (cp === 0x00ad) {
@@ -2772,7 +2734,7 @@ function computeLayoutWrapCore({
       // 之后还有同段内容 => 'soft-wrap'；已到文本末尾 => 'paragraph-end'。
       const endedAtHardBreak = nextPos > 0 && kindCol[nextPos - 1] === 2;
       const lineEndKind = endedAtHardBreak ? 'hard-break' : (nextPos < n ? 'soft-wrap' : 'paragraph-end');
-      rawLines.push(buildRawLine(items, start, chosenEnd, letterSpacing, wordSpacing, reader, endsSoftWrap, lineEndKind, tabStops, tabSizePx));
+      rawLines.push(buildRawLine(plan, columns, start, chosenEnd, letterSpacing, wordSpacing, reader, endsSoftWrap, lineEndKind, tabStops, tabSizePx));
       needTrailingLine = endedAtHardBreak;
       pos = nextPos;
     }
@@ -3048,27 +3010,36 @@ export function layoutText(options = {}) {
   return result;
 }
 
-function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, reader = null, softWrapEnd = false, endKind = 'paragraph-end', tabStops = false, tabSizePx = 0) {
-  // 制表位模式：先按 [start, contentEnd) 行内区间展开 \t 的 baseAdvance（就地回写 items，
-  // 供本次建行与后续扫描的 prefixWidth 复用同一 pen 口径），再逐项建行。回写对后续行无影响：
-  // 已决行区间不重访，未决区间仍为 undefined 将在决行时展开。
-  if (tabStops && tabSizePx > 0) resolveTabAdvances(items, start, contentEnd, tabSizePx, letterSpacing, wordSpacing);
+function buildRawLine(plan, columns, start, contentEnd, letterSpacing, wordSpacing, reader = null, softWrapEnd = false, endKind = 'paragraph-end', tabStops = false, tabSizePx = 0) {
+  // 制表位模式：先按 [start, contentEnd) 行内区间展开 \t 的 baseAdvance（就地回写列缓冲，
+  // 供本次建行与后续扫描的 prefixWidth 复用同一 pen 口径），再逐项建行。
+  if (tabStops && tabSizePx > 0) resolveTabAdvances(plan, columns, start, contentEnd, tabSizePx, letterSpacing, wordSpacing);
+  const kindCol = plan.kind;
+  const cpCol = plan.cp;
+  const charCol = plan.char;
+  const hiddenCol = plan.hidden;
+  const spacingAfterCol = plan.spacingAfter;
+  const wordSepCol = plan.wordSep;
+  const baseCol = columns.baseAdvance;
+  const kernCol = columns.kern;
+  const fontIds = columns.fontIds;
   let pen = 0;
   let textOut = '';
   const glyphCapacity = contentEnd > start ? contentEnd - start : 0;
   const glyphs = new Array(glyphCapacity);
   let glyphCount = 0;
   for (let i = start; i < contentEnd; i += 1) {
-    const it = items[i];
-    if (it.kind === 'hard-break') break;
-    const atSoftWrapEnd = softWrapEnd && i === contentEnd - 1;
-    if (atSoftWrapEnd && it.cp === 0x00ad) {
+    const k = kindCol[i];
+    if (k === 2) break;
+    const cp = cpCol[i];
+    const spacingAfter = spacingAfterCol[i] === 1;
+    if (softWrapEnd && i === contentEnd - 1 && cp === 0x00ad) {
       // 软连字符恰在软折行行尾：替换为可见连字符字形（codePoint 0x2d，advance 取 provider
       // 对 U+002D 的真实度量；无 reader 时退化为 0）。行内/段末的软连字符保持不可见零宽。
       let hyphAdvance = Math.max(0, reader ? Number(reader.getAdvance(0x2d)) : 0);
       if (!Number.isFinite(hyphAdvance)) hyphAdvance = 0;
-      const advancePx = hyphAdvance + (it.spacingAfter ? letterSpacing : 0);
-      const glyph = { codePoint: 0x2d, char: '-', advancePx, relX: pen, hidden: false, softHyphen: true, justifySpace: false, spacingAfter: !!it.spacingAfter };
+      const advancePx = hyphAdvance + (spacingAfter ? letterSpacing : 0);
+      const glyph = { codePoint: 0x2d, char: '-', advancePx, relX: pen, hidden: false, softHyphen: true, justifySpace: false, spacingAfter };
       if (reader && reader.getFontId) {
         const hyphFontId = reader.getFontId(0x2d);
         if (hyphFontId !== undefined) glyph.fontId = hyphFontId;
@@ -3079,21 +3050,24 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, read
       pen += advancePx;
       continue;
     }
-    const kern = i > start ? it.kern : 0;
-    const advancePx = it.baseAdvance + kern + (it.spacingAfter ? letterSpacing : 0) + (it.wordSep ? wordSpacing : 0);
+    const kern = i > start ? kernCol[i] : 0;
+    const baseAdvance = baseCol[i];
+    const advancePx = baseAdvance + kern + (spacingAfter ? letterSpacing : 0) + ((k === 1 || wordSepCol[i] === 1) ? wordSpacing : 0);
+    const ch = charCol[i];
     const glyph = {
-      codePoint: it.cp,
-      char: it.char,
+      codePoint: cp,
+      char: ch,
       advancePx,
       relX: pen,
-      hidden: !!it.hidden,
-      justifySpace: it.kind === 'space',
-      spacingAfter: !!it.spacingAfter,
+      hidden: hiddenCol[i] === 1,
+      justifySpace: k === 1,
+      spacingAfter,
     };
-    if (it.fontId !== undefined) glyph.fontId = it.fontId;
+    const fontId = fontIds === null ? undefined : fontIds[i];
+    if (fontId !== undefined) glyph.fontId = fontId;
     glyphs[glyphCount] = glyph;
     glyphCount += 1;
-    textOut += it.char;
+    textOut += ch;
     pen += advancePx;
   }
   if (glyphCount !== glyphCapacity) glyphs.length = glyphCount;
@@ -4341,23 +4315,29 @@ function resolveTextLayoutKernelOption(candidate) {
 }
 
 function jsClusterBoundaries(text) {
-  if (text === '') return [];
-  const offsets = graphemeClusterBoundaries(text);
-  const map = new Map([[0, 0]]);
+  const out = [];
+  if (text === '') return out;
+  const tracker = createGraphemeTracker();
+  const len = text.length;
   let scalar = 0;
-  let offset = 0;
-  for (const ch of text) {
-    offset += ch.length;
-    scalar += 1;
-    map.set(offset, scalar);
-  }
-  return offsets.map((value) => {
-    const mapped = map.get(value);
-    if (mapped === undefined) {
-      throw new RangeError(`unmapped UTF-16 grapheme boundary ${value}`);
+  let index = 0;
+  while (index < len) {
+    const unit = text.charCodeAt(index);
+    let cp = unit;
+    let width = 1;
+    if (unit >= 0xd800 && unit <= 0xdbff && index + 1 < len) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = (unit - 0xd800) * 0x400 + (next - 0xdc00) + 0x10000;
+        width = 2;
+      }
     }
-    return mapped;
-  });
+    if (!tracker(cp)) out.push(scalar);
+    scalar += 1;
+    index += width;
+  }
+  out.push(scalar);
+  return out;
 }
 
 /**
@@ -4365,7 +4345,7 @@ function jsClusterBoundaries(text) {
  * (includes 0 and the scalar count; empty string -> []). With
  * `{ textLayoutKernel }` (or a default kernel) this calls the kernel's
  * `air_layout_text_cluster_boundaries`; otherwise the JS grapheme tracker
- * (`graphemeClusterBoundaries`, UTF-16 offsets mapped to scalar indices) is
+ * (`createGraphemeTracker` scalar pass) is
  * the fallback.
  */
 export function clusterBoundaries(text, options = {}) {
