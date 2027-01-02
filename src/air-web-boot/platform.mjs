@@ -17,6 +17,8 @@
  *   own requestFrame is used for the loop so draining the boot queue never recurses into it.
  */
 
+import { AIR_WEB_BOOT_ERROR, airWebBootError, errorMessage } from './errors.mjs';
+
 export const DEFAULT_BOOT_VIEWPORT = Object.freeze({ width: 800, height: 600, dpr: 1 });
 
 export const PLATFORM_METHOD_NAMES = Object.freeze([
@@ -63,23 +65,31 @@ export function normalizeViewportInput(raw) {
   return { width, height, dpr };
 }
 
-/** Read the host platform viewport, falling back to `fallback` (default 800x600 dpr 1). */
+/**
+ * Read the host platform viewport. `fallback` (default 800x600 dpr 1) applies only when the
+ * host exposes no `getViewport()`; a throwing or invalid host viewport fails closed typed.
+ */
 export function readPlatformViewport(host, fallback = DEFAULT_BOOT_VIEWPORT) {
-  const base = normalizeViewportInput(fallback) || { ...DEFAULT_BOOT_VIEWPORT };
   if (host && typeof host.getViewport === 'function') {
+    let raw;
     try {
-      const parsed = normalizeViewportInput(host.getViewport());
-      if (parsed) return parsed;
-    } catch {
-      // Fall through to the cached fallback viewport.
+      raw = host.getViewport();
+    } catch (err) {
+      throw airWebBootError(AIR_WEB_BOOT_ERROR.VIEWPORT_INVALID, `air-web-boot: host getViewport() failed: ${errorMessage(err)}`, { cause: err });
     }
+    const parsed = normalizeViewportInput(raw);
+    if (parsed) return parsed;
+    throw airWebBootError(AIR_WEB_BOOT_ERROR.VIEWPORT_INVALID, 'air-web-boot: host getViewport() returned an invalid viewport', {
+      cause: new TypeError('host getViewport() must return positive finite width/height/dpr'),
+    });
   }
-  return base;
+  return normalizeViewportInput(fallback) || { ...DEFAULT_BOOT_VIEWPORT };
 }
 
 /**
  * Resolve the boot viewport from an explicit option (object, function or `{width,height,dpr}`),
- * the host platform viewport, or the default.
+ * the host platform viewport, or the default. Invalid option shapes report `{ ok: false }`;
+ * a throwing option/host function fails closed with a typed error carrying `cause`.
  */
 export function resolveInitialViewport(viewportOption, host) {
   if (typeof viewportOption === 'function') {
@@ -87,7 +97,7 @@ export function resolveInitialViewport(viewportOption, host) {
     try {
       value = viewportOption();
     } catch (err) {
-      return { ok: false, reason: `viewport function threw: ${err && err.message ? err.message : String(err)}` };
+      throw airWebBootError(AIR_WEB_BOOT_ERROR.VIEWPORT_INVALID, `air-web-boot: viewport option function threw: ${errorMessage(err)}`, { cause: err });
     }
     const parsed = normalizeViewportInput(value);
     if (!parsed) return { ok: false, reason: 'viewport function returned an invalid viewport' };
@@ -129,8 +139,10 @@ export function resolveInitialViewport(viewportOption, host) {
  *    until `render()` is first called (M680 C1).
  * `tick(ts?)` with any finite `ts` (including negative values, matching the
  * pre-M640 `render(ts)` pass-through) uses it verbatim as the candidate;
- * otherwise the pinned instant (virtual) or source value (live) is used when
- * readable, else the last instant.
+ * otherwise the pinned instant (virtual) or source value (live) is used.
+ * A configured source that throws or returns a non-finite value fails closed
+ * with a typed `AirWebBootError` carrying `cause` — never a 0 or last-instant
+ * substitute.
  * Backwards movement from an established tick instant is clamped to that
  * instant (counted in `clampedTicks`); `setTime` is the only API that may
  * move backwards. `dispose()` is idempotent: afterwards `tick`/`setTime`
@@ -179,40 +191,48 @@ export function createBootClock(options = {}) {
   let lastCandidateRaw = null;
 
   function readSource() {
-    if (!source) return null;
-    try {
-      const v = source();
-      return typeof v === 'number' && Number.isFinite(v) ? v : null;
-    } catch {
-      return null;
+    if (!source) {
+      throw airWebBootError('AIR_WEB_BOOT_CLOCK_SOURCE_FAILED', 'air-web-boot: boot clock has no time source', {
+        cause: new TypeError('boot clock source is not a function'),
+      });
     }
+    let v;
+    try {
+      v = source();
+    } catch (err) {
+      throw airWebBootError('AIR_WEB_BOOT_CLOCK_SOURCE_FAILED', `air-web-boot: boot clock source threw: ${errorMessage(err)}`, { cause: err });
+    }
+    if (typeof v !== 'number' || !Number.isFinite(v)) {
+      throw airWebBootError('AIR_WEB_BOOT_CLOCK_SOURCE_INVALID', 'air-web-boot: boot clock source returned a non-finite timestamp', {
+        cause: new TypeError(`expected finite number timestamp, got ${typeof v}`),
+      });
+    }
+    return v;
   }
 
   function rawNow() {
-    if (disposed) return frozenAtDispose === null ? 0 : frozenAtDispose;
+    if (disposed) return frozenAtDispose;
     if (virtual) {
       // While held, the raw standpoint is the last absorbed candidate:
       // the pinned `current` is the frozen game-visible instant, and
       // source readings never advance a virtual clock.
-      if (held) return lastCandidateRaw === null ? (heldAtMs ?? 0) : lastCandidateRaw;
-      if (current === null) current = readSource() ?? 0;
+      if (held) return lastCandidateRaw === null ? heldAtMs : lastCandidateRaw;
+      if (current === null) current = readSource();
       return current;
     }
-    const v = readSource();
-    if (v !== null) return v;
-    return current === null ? 0 : current;
+    return readSource();
   }
 
   function now() {
     // Post-dispose reads are frozen at the dispose instant in both modes
     // (M640 r1): live mode must stop consulting the source here or
     // diagnostics silently drift after teardown.
-    if (disposed) return frozenAtDispose === null ? 0 : frozenAtDispose;
+    if (disposed) return frozenAtDispose;
     // M763: while held, game-visible reads stay at the frozen instant in
     // both modes (gate budget code reads rawNow() instead).
-    if (held) return heldAtMs === null ? 0 : heldAtMs;
+    if (held) return heldAtMs;
     if (virtual) {
-      if (current === null) current = readSource() ?? 0;
+      if (current === null) current = readSource();
       return current;
     }
     // Live mode stays a pure pass-through (pre-M640 semantics): every read
@@ -227,8 +247,7 @@ export function createBootClock(options = {}) {
     // monotonic against the frozen resume point (offset folded at release
     // time only grows), and tick() starts from the same rebased axis.
     const v = readSource();
-    if (v !== null) return holdEnabled && holdOffsetMs > 0 ? v - holdOffsetMs : v;
-    return current === null ? 0 : current;
+    return holdEnabled && holdOffsetMs > 0 ? v - holdOffsetMs : v;
   }
 
   function assertAlive(op) {
@@ -270,8 +289,7 @@ export function createBootClock(options = {}) {
     }
     lastCandidateRaw = candidate;
     const previous = current;
-    if (candidate === null) candidate = previous === null ? 0 : previous;
-    else if (!held) candidate = rebaseCandidate(candidate, explicit);
+    if (!held) candidate = rebaseCandidate(candidate, explicit);
     // M763: held ticks absorb the candidate — the game-visible instant
     // stays frozen (no clamp counted: the candidate is intentionally
     // discarded, and releaseHold() will fold the gap into holdOffsetMs).
@@ -357,8 +375,8 @@ export function createBootClock(options = {}) {
       rawFreeze = current + holdOffsetMs;
     } else {
       const v = readSource();
-      rawFreeze = v === null ? holdOffsetMs : v;
-      freeze = v === null ? holdOffsetMs : rebaseCandidate(v, false);
+      rawFreeze = v;
+      freeze = rebaseCandidate(v, false);
     }
     held = true;
     heldAtMs = freeze;
@@ -415,11 +433,11 @@ export function createBootClock(options = {}) {
   function dispose() {
     if (disposed) return { disposed: true, alreadyDisposed: true };
     // Capture the last instant before freezing: the ticked value when one
-    // exists, else a single final read (source-backed in live mode, pinned
-    // value when virtual), else the seed/0 fallback.
+    // exists, else a single final source read (throwing/non-finite sources
+    // fail closed), else the seed when no source was configured.
     frozenAtDispose = current !== null
       ? current
-      : (readSource() ?? (seed === null ? 0 : seed));
+      : (source ? readSource() : (seed === null ? 0 : seed));
     disposed = true;
     return { disposed: true, alreadyDisposed: false };
   }
@@ -504,9 +522,9 @@ export function createFrameQueue() {
       invoked += 1;
       try {
         cb(timestamp);
-      } catch {
-        errors += 1;
+      } catch (err) {
         callbackErrors += 1;
+        throw airWebBootError('AIR_WEB_BOOT_FRAME_CALLBACK_FAILED', `air-web-boot: frame callback failed: ${errorMessage(err)}`, { cause: err });
       }
     }
     return { drained: count, invoked: count, errors };
@@ -544,7 +562,14 @@ export function createFrameQueue() {
  * their ordering.
  */
 export function createBootPlatform(hostOrAccessor, queue, clock = null) {
-  const getHost = typeof hostOrAccessor === 'function' ? hostOrAccessor : () => hostOrAccessor;
+  const rawGetHost = typeof hostOrAccessor === 'function' ? hostOrAccessor : () => hostOrAccessor;
+  const getHost = () => {
+    try {
+      return rawGetHost();
+    } catch (err) {
+      throw airWebBootError(AIR_WEB_BOOT_ERROR.HOST_FAILED, `air-web-boot: host accessor failed: ${errorMessage(err)}`, { cause: err });
+    }
+  };
   const platform = {};
   for (const name of PLATFORM_METHOD_NAMES) {
     if (name === 'requestFrame' || name === 'cancelFrame' || name === 'now') continue;
@@ -553,7 +578,7 @@ export function createBootPlatform(hostOrAccessor, queue, clock = null) {
       platform[name] = (...args) => {
         const activeHost = getHost();
         if (!activeHost || typeof activeHost[name] !== 'function') {
-          throw new Error(`air-web-boot: host platform missing ${name}()`);
+          throw airWebBootError(AIR_WEB_BOOT_ERROR.HOST_FAILED, `air-web-boot: host platform missing ${name}()`);
         }
         return activeHost[name](...args);
       };
@@ -561,9 +586,8 @@ export function createBootPlatform(hostOrAccessor, queue, clock = null) {
   }
   // M640: `now()` delegates to the boot clock when one is supplied so webhost
   // timers, assembly phase timing and the frame tick share one instant.
-  // The clock itself falls back to the host value before its first tick, so
-  // live-mode values are unchanged; without a clock the host is consulted
-  // directly (previous behaviour, including the missing-method error).
+  // Live clock reads delegate to the clock source; without a clock the host
+  // is consulted directly and a throwing/missing host now() fails closed.
   if (clock && typeof clock.now === 'function') {
     platform.now = () => clock.now();
   } else {
@@ -572,9 +596,13 @@ export function createBootPlatform(hostOrAccessor, queue, clock = null) {
       platform.now = () => {
         const activeHost = getHost();
         if (!activeHost || typeof activeHost.now !== 'function') {
-          throw new Error('air-web-boot: host platform missing now()');
+          throw airWebBootError(AIR_WEB_BOOT_ERROR.HOST_FAILED, 'air-web-boot: host platform missing now()');
         }
-        return activeHost.now();
+        try {
+          return activeHost.now();
+        } catch (err) {
+          throw airWebBootError(AIR_WEB_BOOT_ERROR.HOST_FAILED, `air-web-boot: host now() failed: ${errorMessage(err)}`, { cause: err });
+        }
       };
     }
   }
@@ -584,15 +612,27 @@ export function createBootPlatform(hostOrAccessor, queue, clock = null) {
   if (hostProbe && typeof hostProbe.publishDiagnostics === 'function') {
     platform.publishDiagnostics = (snapshot) => {
       const activeHost = getHost();
-      return activeHost && typeof activeHost.publishDiagnostics === 'function'
-        ? activeHost.publishDiagnostics(snapshot) : snapshot;
+      if (!activeHost || typeof activeHost.publishDiagnostics !== 'function') {
+        throw airWebBootError(AIR_WEB_BOOT_ERROR.HOST_FAILED, 'air-web-boot: host platform missing publishDiagnostics()');
+      }
+      try {
+        return activeHost.publishDiagnostics(snapshot);
+      } catch (err) {
+        throw airWebBootError(AIR_WEB_BOOT_ERROR.HOST_FAILED, `air-web-boot: host publishDiagnostics() failed: ${errorMessage(err)}`, { cause: err });
+      }
     };
   }
   if (hostProbe && typeof hostProbe.readDiagnostics === 'function') {
     platform.readDiagnostics = () => {
       const activeHost = getHost();
-      return activeHost && typeof activeHost.readDiagnostics === 'function'
-        ? activeHost.readDiagnostics() : null;
+      if (!activeHost || typeof activeHost.readDiagnostics !== 'function') {
+        throw airWebBootError(AIR_WEB_BOOT_ERROR.HOST_FAILED, 'air-web-boot: host platform missing readDiagnostics()');
+      }
+      try {
+        return activeHost.readDiagnostics();
+      } catch (err) {
+        throw airWebBootError(AIR_WEB_BOOT_ERROR.HOST_FAILED, `air-web-boot: host readDiagnostics() failed: ${errorMessage(err)}`, { cause: err });
+      }
     };
   }
   return platform;
@@ -600,15 +640,16 @@ export function createBootPlatform(hostOrAccessor, queue, clock = null) {
 
 /**
  * Frame loop driver over the raw host rAF (or injected deps.requestFrame/cancelFrame).
- * `start(tick)` requests frames until `stop()`. A throwing tick does not break the loop
- * (the error is forwarded to `onError`).
+ * `start()` requests frames until `stop()`. Tick, scheduling and cancellation
+ * failures fail closed: loop state is stopped deterministically and a typed
+ * error carrying `cause` is thrown (never swallowed or rescheduled).
  */
 export function createFrameLoop(host, deps, onTick, onError) {
   const request = deps && typeof deps.requestFrame === 'function'
     ? (cb) => deps.requestFrame(cb)
     : ((cb) => {
       if (!host || typeof host.requestFrame !== 'function') {
-        throw new Error('host.requestFrame is unavailable');
+        throw airWebBootError(AIR_WEB_BOOT_ERROR.HOST_FAILED, 'host.requestFrame is unavailable');
       }
       return host.requestFrame(cb);
     });
@@ -637,9 +678,13 @@ export function createFrameLoop(host, deps, onTick, onError) {
         onTick(timestamp);
       } catch (err) {
         errors += 1;
+        active = false;
+        generation += 1;
+        handle = null;
         if (typeof onError === 'function') {
-          try { onError(err); } catch { /* ignore error reporter failures */ }
+          onError(err);
         }
+        throw airWebBootError(AIR_WEB_BOOT_ERROR.FRAME_FAILED, `air-web-boot: frame loop tick failed: ${errorMessage(err)}`, { cause: err });
       }
       if (active && gen === generation) schedule();
     };
@@ -647,8 +692,7 @@ export function createFrameLoop(host, deps, onTick, onError) {
     try {
       requested = request(callback);
     } catch (err) {
-      if (fired) return;
-      throw err;
+      throw airWebBootError(AIR_WEB_BOOT_ERROR.HOST_FAILED, `air-web-boot: host requestFrame failed: ${errorMessage(err)}`, { cause: err });
     }
     if (!fired) handle = requested === undefined ? null : requested;
   }
@@ -674,7 +718,11 @@ export function createFrameLoop(host, deps, onTick, onError) {
     const pending = handle;
     handle = null;
     if (pending !== null) {
-      try { cancel(pending); } catch { /* ignore cancel failures */ }
+      try {
+        cancel(pending);
+      } catch (err) {
+        throw airWebBootError(AIR_WEB_BOOT_ERROR.HOST_FAILED, `air-web-boot: host cancelFrame failed: ${errorMessage(err)}`, { cause: err });
+      }
     }
     return true;
   }
