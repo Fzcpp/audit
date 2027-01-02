@@ -1796,13 +1796,18 @@ test('M70 adapter invalid input, scene lifecycle, stale/disposed and typed rejec
     });
     assert.equal(Object.isFrozen(before), true);
 
-    // Invalid input never throws and never silently returns a bogus hit.
-    assert.equal(adapter.hitTestDocument(null), null);
-    assert.equal(adapter.hitTestDocument({ doc: null, x: 0, y: 0 }), null);
-    assert.equal(adapter.hitTestDocument({ doc: createVirtualDocument(), x: NaN, y: 0 }), null);
-    assert.equal(adapter.hitTestDocument({ doc: createVirtualDocument(), x: 0, y: Infinity }), null);
-    assert.deepEqual(adapter.collectHitElementsAtPoint(null, 0, 0), []);
-    assert.deepEqual(adapter.collectHitElementsAtPoint({ doc: createVirtualDocument(), x: NaN, y: 0 }), []);
+    // Invalid input throws typed INVALID_OPTIONS and never silently returns a bogus hit.
+    for (const call of [
+      () => adapter.hitTestDocument(null),
+      () => adapter.hitTestDocument({ doc: null, x: 0, y: 0 }),
+      () => adapter.hitTestDocument({ doc: createVirtualDocument(), x: NaN, y: 0 }),
+      () => adapter.hitTestDocument({ doc: createVirtualDocument(), x: 0, y: Infinity }),
+      () => adapter.collectHitElementsAtPoint(null, 0, 0),
+      () => adapter.collectHitElementsAtPoint({ doc: createVirtualDocument(), x: NaN, y: 0 }),
+    ]) {
+      assert.throws(call, (err) => err instanceof HitCoreAdapterError
+        && err.code === HIT_CORE_ADAPTER_ERROR.INVALID_OPTIONS);
+    }
 
     // testAt before setScene -> NO_SCENE.
     assert.throws(() => adapter.testAt(1, 1), (err) => err instanceof HitCoreAdapterError

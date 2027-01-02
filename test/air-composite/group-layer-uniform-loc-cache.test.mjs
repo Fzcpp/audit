@@ -389,7 +389,7 @@ test('M463 bind dedupe: CSS blend composite path stays bind-redundancy-free and 
   counter.restore();
 });
 
-test('M463 bind dedupe: context without getParameter keeps unconditional binds (tracker cannot observe writes)', () => {
+test('M463 bind dedupe: context without getParameter fails closed with typed GLTRACKER_GET_PARAMETER_MISSING', () => {
   const env = createMockGL();
   const gl = env.gl;
   const pool = createFboPool({ gl, maxWidth: 2048, maxHeight: 2048, bucketSize: 32 });
@@ -398,11 +398,12 @@ test('M463 bind dedupe: context without getParameter keeps unconditional binds (
   gl.useProgram(program);
   const comp = createLayerCompositor({ gl, fboPool: pool, program });
   env.clearCalls();
-  const h = comp.beginGroup({ opacity: 0.5, bounds: [0, 0, 40, 40] });
-  comp.endGroup(h);
-  const useProgramCalls = env.callsTo('useProgram');
-  assert.ok(useProgramCalls.length >= 2, 'non-trackable context still binds program for draw and restore');
-  assert.equal(useProgramCalls[0].args[0], program, 'group program bound');
+  assert.throws(
+    () => comp.beginGroup({ opacity: 0.5, bounds: [0, 0, 40, 40] }),
+    (err) => err && err.code === 'GLTRACKER_GET_PARAMETER_MISSING',
+  );
+  assert.equal(env.callsTo('useProgram').length, 0, 'no group draw or restore binds run without getParameter');
+  assert.equal(env.state.drawHistory.length, 0, 'no draw issued on untrackable context');
   assert.equal(comp.getStackDepth(), 0);
   assert.equal(comp.getStats().leaked, 0);
   assert.deepEqual(env.errors, []);

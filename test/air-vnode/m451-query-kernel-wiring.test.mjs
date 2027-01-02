@@ -420,9 +420,20 @@ test('M451 adapter program cache and raw runQuery status vocabulary', async () =
   assert.ok(program instanceof Uint8Array);
   assert.equal(String.fromCharCode(program[0], program[1], program[2], program[3]), 'CSP1');
   assert.strictEqual(adapter.programFor('li.card'), program, 'program bytes are cached');
-  // Kernel parser rejection / unpaired surrogate fall back to null (JS oracle).
-  assert.equal(adapter.programFor('div:is()'), null);
-  assert.equal(adapter.programFor('div\uD800'), null);
+  // Kernel parser rejection / unpaired surrogate throw typed errors (no JS oracle fallback).
+  assert.throws(
+    () => adapter.programFor('div:is()'),
+    (err) => err instanceof QueryCoreAdapterError
+      && err.code === QUERY_CORE_ADAPTER_ERROR.SELECTOR_SYNTAX
+      && err.kernelStatus === 8
+      && err.selector === 'div:is()',
+  );
+  assert.throws(
+    () => adapter.programFor('div\uD800'),
+    (err) => err instanceof QueryCoreAdapterError
+      && err.code === QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED
+      && err.reason === 'unpaired-surrogate',
+  );
 
   const doc = buildDoc();
   const enc = encodeVq1Snapshot(doc.documentElement, { includeRoot: true });
