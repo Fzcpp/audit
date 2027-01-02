@@ -1330,19 +1330,21 @@ export function createImageElementLike(options) {
     loadError = enc;
     const toSettle = pend && !pend.settled ? pend : null;
     if (toSettle) toSettle.settled = true;
-    try {
-      fire('error', enc);
-    } catch (handlerErr) {
+    settleAfterEvent(toSettle, 'error', enc).then(undefined, (handlerErr) => {
       pend.reject(handlerErr);
-      return;
-    }
-    if (toSettle) toSettle.reject(enc);
+    });
+  }
+
+  async function settleAfterEvent(toSettle, kind, error) {
+    fire(kind, error);
+    if (!toSettle) return;
+    if (kind === 'load') toSettle.resolve(undefined);
+    else toSettle.reject(error);
   }
 
   function finishLoad(gen, pend, rawDecoded) {
     if (gen !== generation) return;
-    let decodedFields;
-    try {
+    new Promise((resolve) => {
       if (!rawDecoded || typeof rawDecoded !== 'object') {
         throw new Error(`image decode returned no decoded image for ${currentSrc}`);
       }
@@ -1360,32 +1362,31 @@ export function createImageElementLike(options) {
       let image = rawDecoded.image;
       if (image === undefined || image === null) image = rawDecoded.source;
       if (image === undefined || image === null) image = rawDecoded;
-      decodedFields = { image, width, height };
-    } catch (err) {
-      finishError(gen, pend, err);
-      return;
-    }
-    status = 'loaded';
-    naturalW = decodedFields.width;
-    naturalH = decodedFields.height;
-    loadError = null;
-    decodedImage = {
-      image: decodedFields.image,
-      width: decodedFields.width,
-      height: decodedFields.height,
-      naturalWidth: decodedFields.width,
-      naturalHeight: decodedFields.height,
-      src: currentSrc,
-    };
-    const toSettle = pend && !pend.settled ? pend : null;
-    if (toSettle) toSettle.settled = true;
-    try {
-      fire('load');
-    } catch (handlerErr) {
-      pend.reject(handlerErr);
-      return;
-    }
-    if (toSettle) toSettle.resolve(undefined);
+      resolve({ image, width, height });
+    }).then(
+      (decodedFields) => {
+        status = 'loaded';
+        naturalW = decodedFields.width;
+        naturalH = decodedFields.height;
+        loadError = null;
+        decodedImage = {
+          image: decodedFields.image,
+          width: decodedFields.width,
+          height: decodedFields.height,
+          naturalWidth: decodedFields.width,
+          naturalHeight: decodedFields.height,
+          src: currentSrc,
+        };
+        const toSettle = pend && !pend.settled ? pend : null;
+        if (toSettle) toSettle.settled = true;
+        settleAfterEvent(toSettle, 'load', undefined).then(undefined, (handlerErr) => {
+          pend.reject(handlerErr);
+        });
+      },
+      (err) => {
+        finishError(gen, pend, err);
+      },
+    );
   }
 
   function startLoad(srcValue, previousSrc) {
