@@ -395,31 +395,44 @@ function tokenizeModuleSource(source) {
   let templateSeq = 0;
   let unterminatedTemplateLine = null;
 
-  function readString(start, quote, templateId, lineBreakBefore) {
+  function readString(start, quoteCode, templateId, lineBreakBefore) {
     let i = start + 1;
+    let segStart = i;
     let value = '';
     const startLine = line;
     while (i < n) {
-      const ch = s[i];
-      if (ch === '\\') {
-        const next = s[i + 1];
-        if (next === '\n') { line += 1; i += 2; continue; }
-        if (next === '\r') {
-          if (s[i + 2] === '\n') i += 1;
+      const ch = s.charCodeAt(i);
+      if (ch === 92) {
+        value += s.slice(segStart, i);
+        const next = s.charCodeAt(i + 1);
+        if (next === 10) {
           line += 1;
           i += 2;
+          segStart = i;
+          continue;
+        }
+        if (next === 13) {
+          if (s.charCodeAt(i + 2) === 10) i += 1;
+          line += 1;
+          i += 2;
+          segStart = i;
           continue;
         }
         const decoded = decodeStringEscape(s, i);
         value += decoded.text;
         i = decoded.end;
+        segStart = i;
         continue;
       }
-      if (ch === quote) { i += 1; break; }
-      if (ch === '\n' || ch === '\r') break;
-      value += ch;
+      if (ch === quoteCode) {
+        value += s.slice(segStart, i);
+        i += 1;
+        return { type: 'string', value, start, end: i, line: startLine, lineBreakBefore, depth: nest, templateId };
+      }
+      if (ch === 10 || ch === 13) break;
       i += 1;
     }
+    value += s.slice(segStart, i);
     return { type: 'string', value, start, end: i, line: startLine, lineBreakBefore, depth: nest, templateId };
   }
 
@@ -428,12 +441,12 @@ function tokenizeModuleSource(source) {
     let inClass = false;
     let closed = false;
     while (i < n) {
-      const ch = s[i];
-      if (ch === '\\') { i += 2; continue; }
-      if (ch === '\n' || ch === '\r') return null;
-      if (ch === '[') inClass = true;
-      else if (ch === ']') inClass = false;
-      else if (ch === '/' && !inClass) { i += 1; closed = true; break; }
+      const ch = s.charCodeAt(i);
+      if (ch === 92) { i += 2; continue; }
+      if (ch === 10 || ch === 13) return null;
+      if (ch === 91) inClass = true;
+      else if (ch === 93) inClass = false;
+      else if (ch === 47 && !inClass) { i += 1; closed = true; break; }
       i += 1;
     }
     if (!closed) return null;
@@ -444,12 +457,12 @@ function tokenizeModuleSource(source) {
   function scanTemplate(start) {
     let i = start;
     while (i < n) {
-      const ch = s[i];
-      if (ch === '\\') {
-        const next = s[i + 1];
-        if (next === '\n') { line += 1; i += 2; continue; }
-        if (next === '\r') {
-          if (s[i + 2] === '\n') i += 1;
+      const ch = s.charCodeAt(i);
+      if (ch === 92) {
+        const next = s.charCodeAt(i + 1);
+        if (next === 10) { line += 1; i += 2; continue; }
+        if (next === 13) {
+          if (s.charCodeAt(i + 2) === 10) i += 1;
           line += 1;
           i += 2;
           continue;
@@ -457,15 +470,15 @@ function tokenizeModuleSource(source) {
         i += 2;
         continue;
       }
-      if (ch === '`') return { end: i + 1, closed: true };
-      if (ch === '\n') { line += 1; i += 1; continue; }
-      if (ch === '\r') {
-        if (s[i + 1] === '\n') i += 1;
+      if (ch === 96) return { end: i + 1, closed: true };
+      if (ch === 10) { line += 1; i += 1; continue; }
+      if (ch === 13) {
+        if (s.charCodeAt(i + 1) === 10) i += 1;
         line += 1;
         i += 1;
         continue;
       }
-      if (ch === '$' && s[i + 1] === '{') {
+      if (ch === 36 && s.charCodeAt(i + 1) === 123) {
         templateSeq += 1;
         i = scanCode(i + 2, templateSeq, true, innerTokens);
         continue;
@@ -894,32 +907,37 @@ function tokenizeModuleSource(source) {
     }
 
     while (i < n) {
-      const ch = s[i];
       const code = s.charCodeAt(i);
-      if (ch === '\n') { line += 1; sawBreak = true; i += 1; continue; }
-      if (ch === '\r') {
-        if (s[i + 1] === '\n') i += 1;
+      if (code === 10) { line += 1; sawBreak = true; i += 1; continue; }
+      if (code === 13) {
+        if (s.charCodeAt(i + 1) === 10) i += 1;
         line += 1;
         sawBreak = true;
         i += 1;
         continue;
       }
-      if (ch === ' ' || ch === '\t' || ch === '\v' || ch === '\f' || ch === '\u00a0' || ch === '\ufeff'
+      if (code === 32 || code === 9 || code === 11 || code === 12 || code === 0x00a0 || code === 0xfeff
         || code === 0x2028 || code === 0x2029) {
         i += 1;
         continue;
       }
-      if (ch === '/' && s[i + 1] === '/') {
+      if (code === 47 && s.charCodeAt(i + 1) === 47) {
         i += 2;
-        while (i < n && s[i] !== '\n' && s[i] !== '\r') i += 1;
+        while (i < n) {
+          const c = s.charCodeAt(i);
+          if (c === 10 || c === 13) break;
+          i += 1;
+        }
         continue;
       }
-      if (ch === '/' && s[i + 1] === '*') {
+      if (code === 47 && s.charCodeAt(i + 1) === 42) {
         i += 2;
-        while (i < n && !(s[i] === '*' && s[i + 1] === '/')) {
-          if (s[i] === '\n') { line += 1; sawBreak = true; }
-          else if (s[i] === '\r') {
-            if (s[i + 1] === '\n') i += 1;
+        while (i < n) {
+          const c = s.charCodeAt(i);
+          if (c === 42 && s.charCodeAt(i + 1) === 47) break;
+          if (c === 10) { line += 1; sawBreak = true; }
+          else if (c === 13) {
+            if (s.charCodeAt(i + 1) === 10) i += 1;
             line += 1;
             sawBreak = true;
           }
@@ -928,8 +946,8 @@ function tokenizeModuleSource(source) {
         if (i < n) i += 2;
         continue;
       }
-      if (closeExprBrace && ch === '}' && exprBrace === 0) return i + 1;
-      if (ch === '`') {
+      if (closeExprBrace && code === 125 && exprBrace === 0) return i + 1;
+      if (code === 96) {
         const templateStart = i;
         const templateLine = line;
         const templateLineBreakBefore = sawBreak;
@@ -945,14 +963,14 @@ function tokenizeModuleSource(source) {
         sawBreak = false;
         continue;
       }
-      if (ch === "'" || ch === '"') {
-        const token = readString(i, ch, templateId, sawBreak);
+      if (code === 39 || code === 34) {
+        const token = readString(i, code, templateId, sawBreak);
         finishToken(token);
         i = token.end;
         sawBreak = false;
         continue;
       }
-      if (ch === '/' && (regexAllowed(prev) || (sawBreak && prev && prev.regexAfterAsi === true))) {
+      if (code === 47 && (regexAllowed(prev) || (sawBreak && prev && prev.regexAfterAsi === true))) {
         const token = readRegex(i, templateId, sawBreak);
         if (token) {
           finishToken(token);
@@ -1001,18 +1019,19 @@ function tokenizeModuleSource(source) {
         sawBreak = false;
         continue;
       }
-      if (isDigitCode(code) || (ch === '.' && i + 1 < n && isDigitCode(s.charCodeAt(i + 1)))) {
+      if (isDigitCode(code) || (code === 46 && i + 1 < n && isDigitCode(s.charCodeAt(i + 1)))) {
         let j = i + 1;
         while (j < n) {
-          const c = s[j];
           const cCode = s.charCodeAt(j);
-          if ((c === 'e' || c === 'E')
-            && j + 1 < n
-            && (isDigitCode(s.charCodeAt(j + 1)) || s[j + 1] === '+' || s[j + 1] === '-')) {
-            j += 2;
-            continue;
+          if ((cCode === 101 || cCode === 69)
+            && j + 1 < n) {
+            const nextCode = s.charCodeAt(j + 1);
+            if (isDigitCode(nextCode) || nextCode === 43 || nextCode === 45) {
+              j += 2;
+              continue;
+            }
           }
-          if (c === '.' || c === '_' || isIdentifierPartCode(cCode)) { j += 1; continue; }
+          if (cCode === 46 || cCode === 95 || isIdentifierPartCode(cCode)) { j += 1; continue; }
           break;
         }
         const token = {
@@ -1024,9 +1043,86 @@ function tokenizeModuleSource(source) {
         sawBreak = false;
         continue;
       }
-      let punct = ch;
-      for (const candidate of MULTI_PUNCT) {
-        if (s.startsWith(candidate, i)) { punct = candidate; break; }
+      let punct;
+      switch (code) {
+        case 62: {
+          const c1 = s.charCodeAt(i + 1);
+          if (c1 === 62) {
+            const c2 = s.charCodeAt(i + 2);
+            if (c2 === 62) punct = s.charCodeAt(i + 3) === 61 ? '>>>=' : '>>>';
+            else if (c2 === 61) punct = '>>=';
+            else punct = '>>';
+          } else if (c1 === 61) punct = '>=';
+          else punct = '>';
+          break;
+        }
+        case 61: {
+          const c1 = s.charCodeAt(i + 1);
+          if (c1 === 61) punct = s.charCodeAt(i + 2) === 61 ? '===' : '==';
+          else if (c1 === 62) punct = '=>';
+          else punct = '=';
+          break;
+        }
+        case 33: {
+          const c1 = s.charCodeAt(i + 1);
+          if (c1 === 61) punct = s.charCodeAt(i + 2) === 61 ? '!==' : '!=';
+          else punct = '!';
+          break;
+        }
+        case 42: {
+          const c1 = s.charCodeAt(i + 1);
+          if (c1 === 42) punct = s.charCodeAt(i + 2) === 61 ? '**=' : '**';
+          else if (c1 === 61) punct = '*=';
+          else punct = '*';
+          break;
+        }
+        case 60: {
+          const c1 = s.charCodeAt(i + 1);
+          if (c1 === 60) punct = s.charCodeAt(i + 2) === 61 ? '<<=' : '<<';
+          else if (c1 === 61) punct = '<=';
+          else punct = '<';
+          break;
+        }
+        case 38: {
+          const c1 = s.charCodeAt(i + 1);
+          if (c1 === 38) punct = s.charCodeAt(i + 2) === 61 ? '&&=' : '&&';
+          else if (c1 === 61) punct = '&=';
+          else punct = '&';
+          break;
+        }
+        case 124: {
+          const c1 = s.charCodeAt(i + 1);
+          if (c1 === 124) punct = s.charCodeAt(i + 2) === 61 ? '||=' : '||';
+          else if (c1 === 61) punct = '|=';
+          else punct = '|';
+          break;
+        }
+        case 63: {
+          const c1 = s.charCodeAt(i + 1);
+          if (c1 === 63) punct = s.charCodeAt(i + 2) === 61 ? '??=' : '??';
+          else if (c1 === 46) punct = '?.';
+          else punct = '?';
+          break;
+        }
+        case 46:
+          punct = s.charCodeAt(i + 1) === 46 && s.charCodeAt(i + 2) === 46 ? '...' : '.';
+          break;
+        case 43: {
+          const c1 = s.charCodeAt(i + 1);
+          punct = c1 === 43 ? '++' : c1 === 61 ? '+=' : '+';
+          break;
+        }
+        case 45: {
+          const c1 = s.charCodeAt(i + 1);
+          punct = c1 === 45 ? '--' : c1 === 61 ? '-=' : '-';
+          break;
+        }
+        case 47: punct = s.charCodeAt(i + 1) === 61 ? '/=' : '/'; break;
+        case 37: punct = s.charCodeAt(i + 1) === 61 ? '%=' : '%'; break;
+        case 94: punct = s.charCodeAt(i + 1) === 61 ? '^=' : '^'; break;
+        default:
+          punct = s[i];
+          break;
       }
       const token = {
         type: 'punct', value: punct, start: i, end: i + punct.length, line,
@@ -1184,7 +1280,11 @@ function tokenizeModuleSource(source) {
 
   let startIndex = 0;
   if (s.startsWith('#!')) {
-    while (startIndex < n && s[startIndex] !== '\n' && s[startIndex] !== '\r') startIndex += 1;
+    while (startIndex < n) {
+      const c = s.charCodeAt(startIndex);
+      if (c === 10 || c === 13) break;
+      startIndex += 1;
+    }
   }
   scanCode(startIndex, 0, false, tokens);
   for (let k = 0; k < innerTokens.length; k += 1) tokens.push(innerTokens[k]);
@@ -1548,7 +1648,9 @@ export function transformModuleSource(source, options) {
   const edits = [];
   if (rawSource.startsWith('#!')) {
     let hashbangEnd = 0;
-    while (hashbangEnd < rawSource.length && rawSource[hashbangEnd] !== '\n' && rawSource[hashbangEnd] !== '\r') {
+    while (hashbangEnd < rawSource.length) {
+      const c = rawSource.charCodeAt(hashbangEnd);
+      if (c === 10 || c === 13) break;
       hashbangEnd += 1;
     }
     edits.push({ start: 0, end: hashbangEnd, text: '' });
