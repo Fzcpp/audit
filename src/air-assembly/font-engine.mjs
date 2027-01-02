@@ -534,6 +534,68 @@ function arrayMemoTag(value, depth) {
   return out;
 }
 
+// M945: bounded pure-string memo for candidateMemoKey key composition. Entries are keyed only
+// by primitive strings (fingerprint / serialized family tag / descriptor string / mode suffix);
+// object inputs never enter these maps and cached values are immutable strings, so returning a
+// cached reference cannot alias mutable state. Lookups never skip familyListInputOf or any
+// candidate-resolution call; they only reuse the already-derived memoKey string.
+const CANDIDATE_KEY_MEMO_LIMIT = 1024;
+const CANDIDATE_FAMILY_TAG_MAX_LENGTH = 1024;
+const candidateKeyFastMemoByMode = new Map();
+const candidateKeyFullMemoByMode = new Map();
+const candidateFamilyTagStringMemo = new Map();
+
+function candidateKeyFastString(fingerprint, modeSuffix) {
+  let bucket = candidateKeyFastMemoByMode.get(modeSuffix);
+  if (bucket === undefined) {
+    bucket = new Map();
+    candidateKeyFastMemoByMode.set(modeSuffix, bucket);
+  }
+  const cached = bucket.get(fingerprint);
+  if (cached !== undefined) return cached;
+  const key = fingerprint + '|' + modeSuffix;
+  memoStoreBounded(bucket, fingerprint, key, CANDIDATE_KEY_MEMO_LIMIT);
+  return key;
+}
+
+function candidateKeyFullString(familyTag, descriptorPart, modeSuffix) {
+  let bucket = candidateKeyFullMemoByMode.get(modeSuffix);
+  if (bucket === undefined) {
+    bucket = { byFamily: new Map(), total: 0 };
+    candidateKeyFullMemoByMode.set(modeSuffix, bucket);
+  }
+  const byFamily = bucket.byFamily;
+  const existingByDescriptor = byFamily.get(familyTag);
+  if (existingByDescriptor !== undefined) {
+    const cached = existingByDescriptor.get(descriptorPart);
+    if (cached !== undefined) return cached;
+  }
+  const key = `${familyTag.length}#${familyTag}|${descriptorPart}|${modeSuffix}`;
+  if (bucket.total >= CANDIDATE_KEY_MEMO_LIMIT) {
+    byFamily.clear();
+    bucket.total = 0;
+  }
+  let byDescriptor = byFamily.get(familyTag);
+  if (byDescriptor === undefined) {
+    byDescriptor = new Map();
+    byFamily.set(familyTag, byDescriptor);
+  }
+  byDescriptor.set(descriptorPart, key);
+  bucket.total += 1;
+  return key;
+}
+
+function candidateFamilyTagOf(value) {
+  if (typeof value === 'string' && value.length <= CANDIDATE_FAMILY_TAG_MAX_LENGTH) {
+    const cached = candidateFamilyTagStringMemo.get(value);
+    if (cached !== undefined) return cached;
+    const tag = `s${value.length}:${value}`;
+    memoStoreBounded(candidateFamilyTagStringMemo, value, tag, CANDIDATE_KEY_MEMO_LIMIT);
+    return tag;
+  }
+  return memoTag(value);
+}
+
 // Fast primitive tag for the layout memo key: arrays use the inlined `arrayMemoTag` encoder
 // and any other object/function/symbol returns null (the caller skips the cache).
 function layoutMemoValueTag(value) {
@@ -2675,9 +2737,9 @@ export function createAssemblyFontEngine(options = {}) {
       // `memoKeyOwner` have already proven `fontFamilyStrId` cannot reach `resolveFontFamilyList`.
       let memoKey;
       if (fingerprint !== null && (!resolveFontFamilyList || memoKeyOwner !== undefined)) {
-        memoKey = fingerprint + '|' + candidateModeSuffix;
+        memoKey = candidateKeyFastString(fingerprint, candidateModeSuffix);
       } else {
-        const familyTag = memoTag(familyListInputOf(face));
+        const familyTag = candidateFamilyTagOf(familyListInputOf(face));
         if (familyTag === null) return null;
         // Include the full descriptor fingerprint (all DESCRIPTOR_STYLE_KEYS incl. weight/fontWeight
         // and style/fontStyle + defaults) plus familyListInputOf and fontAssetHasNonDefaultFace so
@@ -2685,7 +2747,7 @@ export function createAssemblyFontEngine(options = {}) {
         const descriptorPart = fingerprint === null
           ? `${spec.family}|${spec.familyCss}|${spec.weight}|${spec.style}|${spec.sizePx}`
           : fingerprint;
-        memoKey = `${familyTag.length}#${familyTag}|${descriptorPart}|${candidateModeSuffix}`;
+        memoKey = candidateKeyFullString(familyTag, descriptorPart, candidateModeSuffix);
       }
       if (memoKeyOwner !== undefined) candidateKeyBySpecEntry.set(memoKeyOwner, memoKey);
       return memoKey;
