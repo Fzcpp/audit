@@ -1734,7 +1734,7 @@ test('M130 status mapping: APR1, AST1 and resolve statuses', () => {
   expectAdapterError(() => session.setTree(TREE_BYTES), STYLE_CORE_ADAPTER_ERROR.ABI_VIOLATION);
   delete mock.state.overrides.setTreeStatus;
 
-  // Failed mutations keep the previous resolved state (ABI register/set_tree are atomic).
+  // ADR-037 fail-closed: failed upload invalidates resolved state so stale outputs never serve.
   session.registerRules(APR1_BYTES);
   session.setTree(TREE_BYTES);
   session.resolve();
@@ -1742,11 +1742,16 @@ test('M130 status mapping: APR1, AST1 and resolve statuses', () => {
   mock.state.overrides.registerRulesStatus = 2;
   expectAdapterError(() => session.registerRules(APR1_BYTES), STYLE_CORE_ADAPTER_ERROR.APR1_REJECTED);
   delete mock.state.overrides.registerRulesStatus;
+  assert.equal(session.resolved, false);
+  expectAdapterError(() => session.readOutputs(), STYLE_CORE_ADAPTER_ERROR.NOT_RESOLVED);
+  session.resolve();
   assert.equal(session.resolved, true);
   mock.state.overrides.setTreeStatus = 101;
   expectAdapterError(() => session.setTree(TREE_BYTES), STYLE_CORE_ADAPTER_ERROR.TREE_REJECTED);
   delete mock.state.overrides.setTreeStatus;
-  assert.equal(session.resolved, true);
+  assert.equal(session.resolved, false);
+  expectAdapterError(() => session.readOutputs(), STYLE_CORE_ADAPTER_ERROR.NOT_RESOLVED);
+  session.resolve();
 
   // Resolve statuses.
   mock.state.overrides.resolveStatus = 10;

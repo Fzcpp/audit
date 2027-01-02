@@ -797,14 +797,19 @@ function probeMeasuredCh(root, operation) {
       if (fn === undefined || fn === null) continue;
       present = true;
       if (typeof fn !== 'function') continue;
+      let n;
       try {
-        const n = Reflect.apply(fn, ctx, []);
-        if (typeof n === 'number' && Number.isFinite(n) && n > 0
-          && Number.isFinite(Math.fround(n)) && found === null) {
-          found = n;
-        }
-      } catch (_callbackError) {
-        // Unusable callback value: remains `present` so callers fail closed.
+        n = Reflect.apply(fn, ctx, []);
+      } catch (callbackError) {
+        throw new ValueCoreAdapterError(
+          `value core adapter: ${operation} ${label}.${key} callback threw: ${errorText(callbackError)}`,
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation, reason: 'measured-ch-unsupported', cause: callbackError },
+        );
+      }
+      if (typeof n === 'number' && Number.isFinite(n) && n > 0
+        && Number.isFinite(Math.fround(n)) && found === null) {
+        found = n;
       }
     }
     for (const key of ['font', 'metrics']) {
@@ -1634,7 +1639,14 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       readSafeInset(safe, target, entry[0], entry[1], operation, label, '');
     }
     const vpRaw = readProp(target, 'viewport');
-    if (vpRaw.ok && vpRaw.value !== null && typeof vpRaw.value === 'object' && !Array.isArray(vpRaw.value)) {
+    if (!vpRaw.ok) {
+      throw new ValueCoreAdapterError(
+        `value core adapter: ${operation} ${label}.viewport getter threw: ${errorText(vpRaw.error)}`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation, reason: 'safearea-getter', cause: vpRaw.error },
+      );
+    }
+    if (vpRaw.value !== null && typeof vpRaw.value === 'object' && !Array.isArray(vpRaw.value)) {
       for (let i = 0; i < SAFE_AREA_ENTRIES.length; i += 1) {
         const entry = SAFE_AREA_ENTRIES[i];
         readSafeInset(safe, vpRaw.value, entry[0], entry[1], operation, label, '.viewport');
@@ -1642,7 +1654,14 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       for (let n = 0; n < SAFE_AREA_NESTED_KEYS.length; n += 1) {
         const nested = SAFE_AREA_NESTED_KEYS[n];
         const got = readProp(vpRaw.value, nested);
-        if (!got.ok || got.value === undefined || got.value === null) continue;
+        if (!got.ok) {
+          throw new ValueCoreAdapterError(
+            `value core adapter: ${operation} ${label}.viewport.${nested} getter threw: ${errorText(got.error)}`,
+            VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+            { operation, reason: 'safearea-getter', cause: got.error },
+          );
+        }
+        if (got.value === undefined || got.value === null) continue;
         if (typeof got.value !== 'object' || Array.isArray(got.value)) {
           throw new ValueCoreAdapterError(
             `value core adapter: ${operation} ${label}.viewport.${nested} must be an object`,
@@ -1891,7 +1910,14 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     // them (the oracle would resolve them differently).
     for (const key of VALUE_CORE_EXT_MEASURED_CH_NUMBER_KEYS) {
       const got = readProp(raw, key);
-      if (got.ok && got.value !== undefined && got.value !== null) {
+      if (!got.ok) {
+        throw new ValueCoreAdapterError(
+          `value core adapter: ${operation} options.lengthCtx.${key} getter threw: ${errorText(got.error)}`,
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation, reason: 'lengthCtx-measured-ch-unsupported', cause: got.error },
+        );
+      }
+      if (got.value !== undefined && got.value !== null) {
         throw new ValueCoreAdapterError(
           `value core adapter: ${operation} options.lengthCtx.${key} is not supported by the kernel length context`,
           VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
@@ -1901,7 +1927,14 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     }
     for (const key of VALUE_CORE_EXT_MEASURED_CH_FN_KEYS) {
       const got = readProp(raw, key);
-      if (got.ok && got.value !== undefined && got.value !== null) {
+      if (!got.ok) {
+        throw new ValueCoreAdapterError(
+          `value core adapter: ${operation} options.lengthCtx.${key} getter threw: ${errorText(got.error)}`,
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation, reason: 'lengthCtx-measured-ch-unsupported', cause: got.error },
+        );
+      }
+      if (got.value !== undefined && got.value !== null) {
         throw new ValueCoreAdapterError(
           `value core adapter: ${operation} options.lengthCtx.${key} is not supported by the kernel length context`,
           VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
@@ -1911,7 +1944,14 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     }
     for (const key of ['font', 'metrics']) {
       const got = readProp(raw, key);
-      if (got.ok && got.value !== undefined && got.value !== null) {
+      if (!got.ok) {
+        throw new ValueCoreAdapterError(
+          `value core adapter: ${operation} options.lengthCtx.${key} getter threw: ${errorText(got.error)}`,
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation, reason: 'lengthCtx-measured-ch-unsupported', cause: got.error },
+        );
+      }
+      if (got.value !== undefined && got.value !== null) {
         throw new ValueCoreAdapterError(
           `value core adapter: ${operation} options.lengthCtx.${key} is not supported by the kernel length context`,
           VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
@@ -3134,13 +3174,27 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     };
     for (const [key, index] of Object.entries(safeIndex)) readSafeInset(opts, key, index, 'options');
     const vpRaw = readProp(opts, 'viewport');
-    if (vpRaw.ok && vpRaw.value !== null && typeof vpRaw.value === 'object' && !Array.isArray(vpRaw.value)) {
+    if (!vpRaw.ok) {
+      throw new ValueCoreAdapterError(
+        `value core adapter: ${operation} options.viewport getter threw: ${errorText(vpRaw.error)}`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation, reason: 'safearea-getter', cause: vpRaw.error },
+      );
+    }
+    if (vpRaw.value !== null && typeof vpRaw.value === 'object' && !Array.isArray(vpRaw.value)) {
       for (const [key, index] of Object.entries(safeIndex)) {
         readSafeInset(vpRaw.value, key, index, 'options.viewport');
       }
       for (const nested of ['safeAreaInsets', 'safeArea']) {
         const got = readProp(vpRaw.value, nested);
-        if (!got.ok || got.value === undefined || got.value === null) continue;
+        if (!got.ok) {
+          throw new ValueCoreAdapterError(
+            `value core adapter: ${operation} options.viewport.${nested} getter threw: ${errorText(got.error)}`,
+            VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+            { operation, reason: 'safearea-getter', cause: got.error },
+          );
+        }
+        if (got.value === undefined || got.value === null) continue;
         if (typeof got.value !== 'object' || Array.isArray(got.value)) {
           throw new ValueCoreAdapterError(
             `value core adapter: ${operation} options.viewport.${nested} must be an object`,

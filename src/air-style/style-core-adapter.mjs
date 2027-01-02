@@ -1708,9 +1708,9 @@ function makeStyleCoreAdapter(binding) {
       assertSession('registerRules');
       const input = normalizeBytes(bytes, 'rules');
       const ptr = writeInput(input);
+      resolved = false;
       const status = callU32_3('air_style_register_rules', handle, ptr, input.length);
       if (status !== 0) throw statusError('registerRules', status);
-      resolved = false;
       return session;
     }
 
@@ -1718,18 +1718,24 @@ function makeStyleCoreAdapter(binding) {
       assertSession('setTree');
       const input = normalizeBytes(bytes, 'tree');
       const ptr = writeInput(input);
+      resolved = false;
       const status = callU32_3('air_style_set_tree', handle, ptr, input.length);
       if (status !== 0) throw statusError('setTree', status);
-      resolved = false;
       return session;
     }
 
     function setTreeWithDirtyHint(treeBytes, dirtyIndices) {
       assertSession('setTree');
       const input = normalizeBytes(treeBytes, 'tree');
-      const count = dirtyIndices && typeof dirtyIndices.length === 'number'
-        ? dirtyIndices.length
-        : 0;
+      const hasHint = dirtyIndices !== undefined && dirtyIndices !== null;
+      if (hasHint && !Array.isArray(dirtyIndices) && !ArrayBuffer.isView(dirtyIndices)) {
+        throw new StyleCoreAdapterError(
+          'style core adapter: dirtyIndices must be an array or typed array when provided',
+          STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation: 'setTreeWithDirtyHint', label: 'dirtyIndices' },
+        );
+      }
+      const count = hasHint ? dirtyIndices.length : 0;
       const totalLength = 4 + input.length + 4 + count * 4;
       if (!Number.isSafeInteger(totalLength) || totalLength > 0x7fffffff) {
         throw statusError('setTree', STYLE_CORE_STATUS.OUT_OF_BOUNDS);
@@ -1740,13 +1746,20 @@ function makeStyleCoreAdapter(binding) {
       packed.set(input, 4);
       view.setUint32(4 + input.length, count >>> 0, true);
       for (let i = 0; i < count; i += 1) {
-        const idx = Number(dirtyIndices[i]);
-        view.setUint32(8 + input.length + i * 4, (Number.isInteger(idx) ? idx : -1) >>> 0, true);
+        const rawIdx = dirtyIndices[i];
+        if (typeof rawIdx !== 'number' || !Number.isInteger(rawIdx) || rawIdx < 0 || rawIdx > 0xffffffff) {
+          throw new StyleCoreAdapterError(
+            `style core adapter: dirtyIndices[${i}] must be a u32 node index`,
+            STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+            { operation: 'setTreeWithDirtyHint', label: 'dirtyIndices', index: i, actual: rawIdx },
+          );
+        }
+        view.setUint32(8 + input.length + i * 4, rawIdx >>> 0, true);
       }
       const ptr = writeInput(packed);
+      resolved = false;
       const status = callU32_3('air_style_set_tree', handle, ptr, (totalLength | 0x80000000) >>> 0);
       if (status !== 0) throw statusError('setTree', status);
-      resolved = false;
       return session;
     }
 
@@ -1770,6 +1783,14 @@ function makeStyleCoreAdapter(binding) {
           'style core session has no resolved output; call resolve() first',
           STYLE_CORE_ADAPTER_ERROR.NOT_RESOLVED,
           { operation: 'readOutputs' },
+        );
+      }
+      if (reuseCache !== undefined && reuseCache !== null
+        && (typeof reuseCache !== 'object' || Array.isArray(reuseCache))) {
+        throw new StyleCoreAdapterError(
+          'style core adapter: readOutputsWithReuse cache must be an object when provided',
+          STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation: 'readOutputsWithReuse', label: 'reuseCache' },
         );
       }
       return readSessionOutputsReusingRows(handle, reuseCache || outputReuseCache);
@@ -2067,11 +2088,7 @@ function makeStyleCoreAdapter(binding) {
 
   function report() {
     const active = !disposed;
-    let memoryBytes = 0;
-    const bufferRes = readProp(memory, 'buffer');
-    if (bufferRes.ok && bufferRes.value && typeof bufferRes.value.byteLength === 'number') {
-      memoryBytes = bufferRes.value.byteLength;
-    }
+    const memoryBytes = bufferNow().byteLength;
     const capabilities = binding.capabilities;
     const reportObject = {
       namespace: STYLE_CORE_NAMESPACE,
