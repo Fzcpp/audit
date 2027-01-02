@@ -455,7 +455,7 @@ test('M463 r4: pseudo without a rule inherits text-shadow, font-style and font-v
   }
 });
 
-test('M463 r4: a row rejected by strict v2 decode fails closed (no word-derived color/font-size)', () => {
+test('M463 r4: a row rejected by strict v2 decode throws typed decode failure (no initial-value fallback)', () => {
   const { doc } = makeServices('html, body { margin: 0; }', '<div id="x"></div>');
   const node = doc.getElementById('x');
   const badRow = new Uint32Array(128);
@@ -474,8 +474,14 @@ test('M463 r4: a row rejected by strict v2 decode fails closed (no word-derived 
     getViewport: () => VIEWPORT,
     resolver: fakeResolver,
   });
-  const snap = service.getComputedStyle(node);
-  assert.equal(snap.getPropertyValue('color'), 'rgb(0, 0, 0)');
-  assert.equal(snap.getPropertyValue('font-size'), '16px');
-  service.dispose();
+  try {
+    assert.throws(
+      () => service.getComputedStyle(node),
+      (err) => err.name === 'ComputedStyleError'
+        && err.code === 'COMPUTED_STYLE_V2_DECODE_FAILED'
+        && err.cause && err.cause.name === 'StyleRecordV2DecodeError',
+    );
+  } finally {
+    service.dispose();
+  }
 });

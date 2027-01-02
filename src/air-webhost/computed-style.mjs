@@ -6,10 +6,13 @@
  * - Every standard property read is decoded from the 128-word StyleRecord v2
  *   row (`getStyleRecordV2`) plus the resolver's v2 side tables
  *   (`getStyleRecordV2SideTables` / `getComputedBox`). Only the v2 row is
- *   read: there is no v1 80-word slot fallback and no v1 projection. An
- *   element (or pseudo) without a valid v2 row returns CSS initial/default
- *   values; a row rejected by the strict v2 decode contract fails closed the
- *   same way (never a word-derived value).
+ *   read: there is no v1 80-word slot projection. An element (or pseudo)
+ *   without a v2 row returns CSS initial/default values (inherited properties
+ *   of a pseudo come from its originating element's row). A row rejected by
+ *   the strict v2 decode contract throws its typed decode error, and any
+ *   thrown host/kernel/helper failure propagates (kernel errors unchanged,
+ *   other errors wrapped as `ComputedStyleError` with `cause`) — never a
+ *   fallback snapshot (ADR-037).
  * - Each call returns a fresh read-only snapshot declaration captured at call
  *   time. Mutating the document afterwards does not change an already
  *   returned snapshot; call again to poll for new values (the usual game
@@ -158,14 +161,28 @@ import {
 } from '../air-contracts/style-side-tables-core.mjs';
 import { toCamelStyleProp } from '../air-vnode/helpers.mjs';
 
-// Kernel style-resolver failures are never "no row": they must fail closed and
-// propagate out of the computed-style service instead of degrading into a
-// default initial-value snapshot. Ordinary host resolver errors keep the
-// existing fail-soft CSSOM default snapshot contract.
+// Kernel style-resolver failures are never "no row": they fail closed and
+// propagate unchanged. Non-kernel exceptions from host getters, resolvers and
+// helpers are wrapped in a typed ComputedStyleError with the original on cause
+// (ADR-037: zero swallow, zero error-path fallback). CSS initial values apply
+// only for CSS cascade semantics or when no v2 row exists.
+class ComputedStyleError extends Error {
+  constructor(message, code, options) {
+    super(message, options);
+    this.name = 'ComputedStyleError';
+    this.code = code;
+  }
+}
+
 function isStyleKernelResolverError(error) {
   if (!error || typeof error !== 'object') return false;
   if (error.name === 'StyleKernelResolverError') return true;
   return typeof error.code === 'string' && error.code.startsWith('STYLE_KERNEL_');
+}
+
+function wrapComputedStyleFailure(error, message, code) {
+  if (isStyleKernelResolverError(error) || error instanceof ComputedStyleError) return error;
+  return new ComputedStyleError(message, code, { cause: error });
 }
 
 // Value-core operations (var() substitution, clip length resolution, animation
@@ -998,41 +1015,39 @@ function boxDimsFromRaw(raw) {
       width: Number.isFinite(w) && w >= 0 ? w : undefined,
       height: Number.isFinite(h) && h >= 0 ? h : undefined,
     };
-  } catch {
-    return null;
+  } catch (error) {
+    throw wrapComputedStyleFailure(error, 'computed-style box dimension read failed', 'COMPUTED_STYLE_BOX_DIMS_FAILED');
   }
 }
 
 function elementBoxDims(targetElement, layoutOfFn) {
   const candidates = [];
-  if (typeof layoutOfFn === 'function') {
-    try {
+  try {
+    if (typeof layoutOfFn === 'function') {
       const raw = layoutOfFn(targetElement);
       if (raw && typeof raw === 'object') candidates.push(raw);
-    } catch { /* try next geometry source */ }
-  }
-  if (targetElement && typeof targetElement === 'object') {
-    if (typeof targetElement._layoutRect === 'function') {
-      try {
+    }
+    if (targetElement && typeof targetElement === 'object') {
+      if (typeof targetElement._layoutRect === 'function') {
         const raw = targetElement._layoutRect();
         if (raw && typeof raw === 'object') candidates.push(raw);
-      } catch { /* ignore */ }
-    }
-    if (typeof targetElement.getBoundingClientRect === 'function') {
-      try {
+      }
+      if (typeof targetElement.getBoundingClientRect === 'function') {
         const raw = targetElement.getBoundingClientRect();
         if (raw && typeof raw === 'object') candidates.push(raw);
-      } catch { /* ignore */ }
+      }
     }
+  } catch (error) {
+    throw wrapComputedStyleFailure(error, 'computed-style layout box source failed', 'COMPUTED_STYLE_LAYOUT_BOX_FAILED');
   }
-  let fallback = null;
+  let firstDims = null;
   for (const raw of candidates) {
     const dims = boxDimsFromRaw(raw);
     if (!dims) continue;
     if (dims.width !== undefined && dims.width > 0) return dims;
-    if (!fallback) fallback = dims;
+    if (!firstDims) firstDims = dims;
   }
-  return fallback || { width: undefined, height: undefined };
+  return firstDims || { width: undefined, height: undefined };
 }
 
 function normalizePropName(input) {
@@ -1080,8 +1095,8 @@ function normalizePseudoArgument(pseudoElement) {
   let raw;
   try {
     raw = String(pseudoElement).trim();
-  } catch {
-    throw new TypeError('getComputedStyle pseudo-element must be a string');
+  } catch (error) {
+    throw new TypeError('getComputedStyle pseudo-element must be a string', { cause: error });
   }
   if (raw === '') return null;
   const normalized = normalizePseudoElement(raw);
@@ -1100,21 +1115,16 @@ function normalizePseudoArgument(pseudoElement) {
   return normalized;
 }
 
-// Node `style` read that cannot throw on hostile getters/Proxies.
 function safeNodeStyle(node) {
-  try {
-    return node && typeof node === 'object' ? node.style : null;
-  } catch {
-    return null;
-  }
+  return node && typeof node === 'object' ? node.style : null;
 }
 
 function safeNameText(input) {
   if (input === null || input === undefined) return '';
   try {
     return String(input).trim();
-  } catch {
-    return '';
+  } catch (error) {
+    throw wrapComputedStyleFailure(error, 'getPropertyValue name conversion failed', 'COMPUTED_STYLE_PROPERTY_NAME_FAILED');
   }
 }
 
@@ -1194,29 +1204,25 @@ function computeCustomValues(rawCustom, parentCustom, lookupMap, parentCustomCha
 }
 
 // The resolver's raw custom-property cascade map for a resolved node (or its
-// resolved pseudo entry). This is the resolver's only custom-property
-// channel (custom properties have no StyleRecord v2 slot); kernel-mode
-// resolver views expose none, so callers fall back to inline style.
+// resolved pseudo entry). Custom properties have no StyleRecord v2 slot;
+// when the resolver exposes no rawCustom map, inline custom declarations are
+// read directly (kernel-mode views expose no rawCustom map).
 function peekRawCustom(resolver, node, pseudoName) {
-  try {
-    if (!resolver || typeof resolver !== 'object' || !node || typeof node !== 'object') return null;
-    if (pseudoName) {
-      const byPseudo = resolver._pseudoCache instanceof Map ? resolver._pseudoCache.get(node) : null;
-      const entry = byPseudo instanceof Map ? byPseudo.get(pseudoName) : null;
-      return entry && entry.rawCustom instanceof Map ? entry.rawCustom : null;
-    }
-    const entry = resolver._cache instanceof Map ? resolver._cache.get(node) : null;
+  if (!resolver || typeof resolver !== 'object' || !node || typeof node !== 'object') return null;
+  if (pseudoName) {
+    const byPseudo = resolver._pseudoCache instanceof Map ? resolver._pseudoCache.get(node) : null;
+    const entry = byPseudo instanceof Map ? byPseudo.get(pseudoName) : null;
     return entry && entry.rawCustom instanceof Map ? entry.rawCustom : null;
-  } catch {
-    return null;
   }
+  const entry = resolver._cache instanceof Map ? resolver._cache.get(node) : null;
+  return entry && entry.rawCustom instanceof Map ? entry.rawCustom : null;
 }
 
 function readInlineCustomMap(node) {
   const out = new Map();
-  const styleObj = safeNodeStyle(node);
-  if (!styleObj) return out;
   try {
+    const styleObj = safeNodeStyle(node);
+    if (!styleObj) return out;
     const entries = typeof styleObj._entriesArray === 'function' ? styleObj._entriesArray() : null;
     if (Array.isArray(entries)) {
       for (const item of entries) {
@@ -1225,8 +1231,8 @@ function readInlineCustomMap(node) {
         }
       }
     }
-  } catch {
-    // inline custom read is best effort
+  } catch (error) {
+    throw wrapComputedStyleFailure(error, 'inline custom property read failed', 'COMPUTED_STYLE_INLINE_CUSTOM_FAILED');
   }
   return out;
 }
@@ -1357,8 +1363,8 @@ function internerReverseMap(tables, kind, rebuild) {
     if (map instanceof Map) {
       for (const [text, id] of map) rev.set(id, text);
     }
-  } catch {
-    // interner unavailable: pool arrays below remain the only string source
+  } catch (error) {
+    throw wrapComputedStyleFailure(error, 'style side-table interner read failed', 'COMPUTED_STYLE_INTERNER_FAILED');
   }
   byTables.set(kind, rev);
   return rev;
@@ -2657,8 +2663,9 @@ export { ComputedStyleSnapshot };
  * - `getResolver()`: optional lazy borrowed-resolver supplier, consulted
  *   when no resolver was injected at construction (boot passes the assembly
  *   handle's `styleResolver` once the assembly exists).
- * - `flushStylesIfDirty()`: optional pending-dirty flush callback; falls back
- *   to `resolver.__airFlushDirty` or `doc.flushDirtyBatch({ notify: true })`.
+ * - `flushStylesIfDirty()`: optional pending-dirty flush callback; when
+ *   omitted the service uses `resolver.__airFlushDirty` or
+ *   `doc.flushDirtyBatch({ notify: true })`.
  * - `layoutOf()` / `getLayoutBox()`: optional layout box supplier for
  *   transform percentage resolution.
  *
@@ -2707,8 +2714,8 @@ export function createComputedStyleService(options = {}) {
       if (supplied && typeof supplied === 'object' && supplied !== borrowedResolver) {
         borrowedResolver = supplied;
       }
-    } catch {
-      // supplier failure keeps the current resolver
+    } catch (error) {
+      throw wrapComputedStyleFailure(error, 'getComputedStyle resolver supplier failed', 'COMPUTED_STYLE_RESOLVER_SUPPLIER_FAILED');
     }
     return borrowedResolver;
   }
@@ -2741,19 +2748,20 @@ export function createComputedStyleService(options = {}) {
     try {
       if (flush) flush();
       else if (typeof doc.flushDirtyBatch === 'function') doc.flushDirtyBatch({ notify: true });
-    } catch {
-      // best effort: the resolver input validation still sees live node state
+    } catch (error) {
+      throw wrapComputedStyleFailure(error, 'computed-style dirty flush failed', 'COMPUTED_STYLE_DIRTY_FLUSH_FAILED');
     }
   }
 
   function pseudoStatesFor(node) {
     if (!getPseudoStatesFn) return undefined;
+    let value;
     try {
-      const value = getPseudoStatesFn(node);
-      if (value !== undefined && value !== null) return value;
-    } catch {
-      // fall through to resolver default (node._pseudo)
+      value = getPseudoStatesFn(node);
+    } catch (error) {
+      throw wrapComputedStyleFailure(error, 'computed-style pseudo-state read failed', 'COMPUTED_STYLE_PSEUDO_STATES_FAILED');
     }
+    if (value !== undefined && value !== null) return value;
     return undefined;
   }
 
@@ -2827,18 +2835,17 @@ export function createComputedStyleService(options = {}) {
       acquired = acquireResolverCtx(resolver, resolveOptions);
       return resolver._resolveNodeEntry(node, acquired.ctx);
     } catch (error) {
-      if (isStyleKernelResolverError(error)) throw error;
-      return null;
+      throw wrapComputedStyleFailure(error, 'computed-style _resolveNodeEntry failed', 'COMPUTED_STYLE_RESOLVE_ENTRY_FAILED');
     } finally {
       if (acquired) releaseResolverCtx(resolver, acquired);
     }
   }
 
   // Resolve the node/pseudo on the borrowed resolver so its v2 row exists in
-  // the resolver's cache/snapshot. Fail-soft: the v2 row read decides. The JS
-  // StyleResolver is driven through its internal entry path with a pooled
-  // ctx (the same single-tree path the resolver itself uses); kernel-mode
-  // views expose `resolveNode` / `resolvePseudo` instead.
+  // the resolver's cache/snapshot. Exceptions propagate (ADR-037); the v2 row
+  // read decides. The JS StyleResolver is driven through its internal entry
+  // path with a pooled ctx (the same single-tree path the resolver itself
+  // uses); kernel-mode views expose `resolveNode` / `resolvePseudo` instead.
   function resolveOne(resolver, node, pseudoName, resolveOptions) {
     if (!resolver || typeof resolver !== 'object') return;
     try {
@@ -2852,22 +2859,21 @@ export function createComputedStyleService(options = {}) {
         resolver.resolveNode(node, resolveOptions);
       }
     } catch (error) {
-      if (isStyleKernelResolverError(error)) throw error;
-      // a resolver error leaves the row absent: the snapshot fails closed
+      throw wrapComputedStyleFailure(error, 'computed-style resolveNode failed', 'COMPUTED_STYLE_RESOLVE_NODE_FAILED');
     }
   }
 
   // Read and strictly validate the 128-word StyleRecord v2 row. Returns the
-  // canonical 128-word view, or null when the resolver has no v2 row, the row
-  // is malformed, or the strict decode contract rejects it (fail closed).
+  // canonical 128-word view, or null when the resolver has no v2 row or returns
+  // no row. A row rejected by the strict decode contract or a throwing
+  // `getStyleRecordV2` propagates its error (fail closed, ADR-037).
   function readV2Row(resolver, node, pseudoName) {
     if (!resolver || typeof resolver.getStyleRecordV2 !== 'function') return null;
     let row = null;
     try {
       row = pseudoName ? resolver.getStyleRecordV2(node, pseudoName) : resolver.getStyleRecordV2(node);
     } catch (error) {
-      if (isStyleKernelResolverError(error)) throw error;
-      row = null;
+      throw wrapComputedStyleFailure(error, 'computed-style getStyleRecordV2 failed', 'COMPUTED_STYLE_V2_ROW_READ_FAILED');
     }
     if (!(row instanceof Uint32Array) || row.length < STYLE_RECORD_V2_STRIDE_WORDS) return null;
     const words = row.length === STYLE_RECORD_V2_STRIDE_WORDS
@@ -2875,8 +2881,8 @@ export function createComputedStyleService(options = {}) {
       : row.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS);
     try {
       decodeStyleRecordV2Strict(words);
-    } catch {
-      return null;
+    } catch (error) {
+      throw wrapComputedStyleFailure(error, 'StyleRecord v2 strict decode failed', 'COMPUTED_STYLE_V2_DECODE_FAILED');
     }
     return words;
   }
@@ -2887,8 +2893,7 @@ export function createComputedStyleService(options = {}) {
       const tables = resolver.getStyleRecordV2SideTables();
       return tables && typeof tables === 'object' ? tables : null;
     } catch (error) {
-      if (isStyleKernelResolverError(error)) throw error;
-      return null;
+      throw wrapComputedStyleFailure(error, 'computed-style side tables read failed', 'COMPUTED_STYLE_SIDE_TABLES_FAILED');
     }
   }
 
@@ -2911,8 +2916,7 @@ export function createComputedStyleService(options = {}) {
         : target.getComputedExtraStyle(node);
       return extra && typeof extra === 'object' ? extra : null;
     } catch (error) {
-      if (isStyleKernelResolverError(error)) throw error;
-      return null;
+      throw wrapComputedStyleFailure(error, 'computed-style extras read failed', 'COMPUTED_STYLE_EXTRA_STYLE_FAILED');
     }
   }
 
@@ -2922,8 +2926,7 @@ export function createComputedStyleService(options = {}) {
       const info = resolver.getPseudoContent(node, pseudoName, resolveOptions);
       return info && typeof info === 'object' ? info : null;
     } catch (error) {
-      if (isStyleKernelResolverError(error) && (!error || error.code !== 'STYLE_KERNEL_RESOLVER_CONTENT_UNSUPPORTED')) throw error;
-      return null;
+      throw wrapComputedStyleFailure(error, 'computed-style pseudo content read failed', 'COMPUTED_STYLE_PSEUDO_CONTENT_FAILED');
     }
   }
 
@@ -2968,7 +2971,13 @@ export function createComputedStyleService(options = {}) {
     const pendingDirty = hasPendingDirty();
     flushPendingDirty(pendingDirty);
     const resolver = activeResolver();
-    const viewport = viewportDims(getViewportFn());
+    let rawViewport;
+    try {
+      rawViewport = getViewportFn();
+    } catch (error) {
+      throw wrapComputedStyleFailure(error, 'computed-style viewport read failed', 'COMPUTED_STYLE_VIEWPORT_FAILED');
+    }
+    const viewport = viewportDims(rawViewport);
     const pseudoStates = pseudoStatesFor(element);
     const resolveOptions = { viewport };
     if (pseudoStates !== undefined) resolveOptions.pseudoStates = pseudoStates;
@@ -2983,8 +2992,7 @@ export function createComputedStyleService(options = {}) {
         resolver.invalidate(element);
       }
     } catch (error) {
-      if (isStyleKernelResolverError(error)) throw error;
-      // best effort: a read-only or foreign resolver keeps its own caching
+      throw wrapComputedStyleFailure(error, 'computed-style invalidate failed', 'COMPUTED_STYLE_INVALIDATE_FAILED');
     }
 
     let row = null;
@@ -3012,8 +3020,7 @@ export function createComputedStyleService(options = {}) {
         try {
           box = resolver.getComputedBox(element, pseudoName || undefined);
         } catch (error) {
-          if (isStyleKernelResolverError(error)) throw error;
-          box = null;
+          throw wrapComputedStyleFailure(error, 'computed-style getComputedBox failed', 'COMPUTED_STYLE_BOX_READ_FAILED');
         }
         if (!box || typeof box !== 'object') box = null;
       }
@@ -3022,8 +3029,8 @@ export function createComputedStyleService(options = {}) {
       values = buildValuesFromV2(row, sideTables, viewport, box, extraStyle);
       if (pseudoName) contentInfo = readPseudoContent(resolver, element, pseudoName, resolveOptions);
     } else {
-      // No usable v2 row (unresolved node, resolver-less host, row rejected
-      // by the strict decode contract): fail closed to the v2/default table.
+      // No v2 row (resolver-less host or node without a resolved v2 row):
+      // CSS initial/default values.
       values = initialValuesObject();
       if (pseudoName) {
         contentInfo = readPseudoContent(resolver, element, pseudoName, resolveOptions);

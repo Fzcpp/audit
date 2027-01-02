@@ -313,7 +313,14 @@ test('M1341: getPropertyValue returns string "" for missing/unknown properties a
   assert.equal(s.getPropertyValue(undefined), '');
   assert.equal(s.getPropertyValue(42), '');
   assert.equal(s.getPropertyValue(Symbol('x')), '');
-  assert.equal(s.getPropertyValue({ toString() { throw new Error('boom'); } }), '');
+  const toStringCause = new Error('boom');
+  assert.throws(
+    () => s.getPropertyValue({ toString() { throw toStringCause; } }),
+    (err) => err.name === 'ComputedStyleError'
+      && err.code === 'COMPUTED_STYLE_PROPERTY_NAME_FAILED'
+      && err.cause === toStringCause,
+    'throwing toString fails closed with typed error and cause, never "" fallback',
+  );
   assert.equal(s.unknownProp, undefined, 'unknown camelCase direct read stays undefined');
 
   const service = createComputedStyleService({ doc, getViewport: () => VIEWPORT, resolver });

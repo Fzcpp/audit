@@ -4,8 +4,9 @@
 // from StyleRecord v2 rows (128-word Uint32Array) plus the resolver's typed v2
 // side tables. The legacy 80-word v1 StyleRecord fallback is deleted: no
 // `readStyleF32(` / `readStyleU32(` / `readStyleI32(` call sites remain, no v1
-// record slots are read, and an element without a valid v2 row fails closed to
-// the v2/default initial-value table.
+// record slots are read. An element without a v2 row resolves to CSS initial
+// values, while a row rejected by strict v2 decode throws (ADR-037, never a
+// fallback initial-value snapshot).
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -268,12 +269,12 @@ test('M493 S6-5d: a node with only a retired 80-word record and no v2 row fails 
   service.dispose();
 });
 
-test('M493 S6-5d: a v2 row rejected by the strict decode contract fails closed', () => {
+test('M493 S6-5d: a v2 row rejected by the strict decode contract fails closed with a thrown typed error', () => {
   const doc = buildDocumentFromHtml('<html><body><div id="x"></div></body></html>');
   const el = doc.getElementById('x');
   const badRow = new Uint32Array(STYLE_RECORD_V2_STRIDE_WORDS);
   badRow[0] = 99; // unsupported schema rev
-  badRow[93] = 0x3f800000; // COLOR_R = 1.0 (must be ignored)
+  badRow[93] = 0x3f800000; // COLOR_R = 1.0 (must never be returned)
   badRow[96] = 0x3f800000; // COLOR_A = 1.0
   badRow[75] = 1; // FONT_SIZE_KIND scalar
   badRow[76] = 0x42200000; // FONT_SIZE = 40
@@ -287,9 +288,14 @@ test('M493 S6-5d: a v2 row rejected by the strict decode contract fails closed',
     getViewport: () => VIEWPORT,
     resolver: fakeResolver,
   });
-  const snap = service.getComputedStyle(el);
-  assert.equal(snap.color, 'rgb(0, 0, 0)', 'no word-derived color from a rejected row');
-  assert.equal(snap.fontSize, '16px', 'no word-derived font-size from a rejected row');
-  assert.equal(snap.display, 'block');
-  service.dispose();
+  try {
+    assert.throws(
+      () => service.getComputedStyle(el),
+      (err) => err.name === 'ComputedStyleError'
+        && err.code === 'COMPUTED_STYLE_V2_DECODE_FAILED'
+        && err.cause && err.cause.name === 'StyleRecordV2DecodeError',
+    );
+  } finally {
+    service.dispose();
+  }
 });
