@@ -117,18 +117,18 @@ function immutableEnumValue(gl, key) {
   return undefined;
 }
 
-function enumOf(gl, key) {
-  if (!gl) return GL_FALLBACK[key];
-  const kind = typeof gl;
-  if (kind !== 'object' && kind !== 'function') return readEnumDirectly(gl, key);
+function enumTableOf(gl) {
   let table = GL_ENUM_CACHE.get(gl);
-  if (table !== undefined) {
-    const hit = table[key];
-    if (hit !== undefined) return hit === GL_ENUM_DIRECT ? readEnumDirectly(gl, key) : hit;
-  } else {
+  if (table === undefined) {
     table = Object.create(null);
     GL_ENUM_CACHE.set(gl, table);
   }
+  return table;
+}
+
+function enumFromTable(gl, table, key) {
+  const hit = table[key];
+  if (hit !== undefined) return hit === GL_ENUM_DIRECT ? readEnumDirectly(gl, key) : hit;
   const immutable = immutableEnumValue(gl, key);
   if (immutable !== undefined) {
     table[key] = immutable;
@@ -136,6 +136,13 @@ function enumOf(gl, key) {
   }
   table[key] = GL_ENUM_DIRECT;
   return readEnumDirectly(gl, key);
+}
+
+function enumOf(gl, key) {
+  if (!gl) return GL_FALLBACK[key];
+  const kind = typeof gl;
+  if (kind !== 'object' && kind !== 'function') return readEnumDirectly(gl, key);
+  return enumFromTable(gl, enumTableOf(gl), key);
 }
 
 function callIf(gl, method, arg) {
@@ -510,6 +517,18 @@ function hasFullTrackCoverage(state) {
   return true;
 }
 
+function storeQuadInPlace(target, key, a, b, c, d) {
+  const arr = target[key];
+  if (Array.isArray(arr) && arr.length === 4) {
+    arr[0] = a;
+    arr[1] = b;
+    arr[2] = c;
+    arr[3] = d;
+  } else {
+    target[key] = [a, b, c, d];
+  }
+}
+
 const STATE_MUTATORS = Object.freeze([
   ['bindFramebuffer', (state, gl, target, fbArg) => {
     const fb = fbArg === undefined ? null : fbArg;
@@ -529,7 +548,7 @@ const STATE_MUTATORS = Object.freeze([
     const w = Number(c);
     const h = Number(d);
     if (!Number.isFinite(w) || !Number.isFinite(h) || w < 0 || h < 0) return;
-    state.viewport = [x, y, w, h];
+    storeQuadInPlace(state, 'viewport', x, y, w, h);
   }],
   ['scissor', (state, gl, a, b, c, d, argc) => {
     if (argc < 4) return;
@@ -538,7 +557,7 @@ const STATE_MUTATORS = Object.freeze([
     const w = Number(c);
     const h = Number(d);
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return;
-    state.scissorBox = [x, y, w, h];
+    storeQuadInPlace(state, 'scissorBox', x, y, w, h);
   }],
   ['useProgram', (state, gl, a) => {
     state.prog = a === undefined ? null : a;
@@ -562,7 +581,7 @@ const STATE_MUTATORS = Object.freeze([
   }],
   ['clearColor', (state, gl, a, b, c, d, argc) => {
     if (argc < 4) return;
-    state.clearColor = [Number(a), Number(b), Number(c), Number(d)];
+    storeQuadInPlace(state, 'clearColor', Number(a), Number(b), Number(c), Number(d));
   }],
   ['enable', (state, gl, a) => {
     if (!state.hasIsEnabled) return;
@@ -622,11 +641,11 @@ const STATE_MUTATORS = Object.freeze([
   }],
   ['colorMask', (state, gl, a, b, c, d, argc) => {
     if (argc < 4) return;
-    state.colorMask = [Boolean(a), Boolean(b), Boolean(c), Boolean(d)];
+    storeQuadInPlace(state, 'colorMask', Boolean(a), Boolean(b), Boolean(c), Boolean(d));
   }],
   ['blendColor', (state, gl, a, b, c, d, argc) => {
     if (argc < 4) return;
-    state.blendColor = [a, b, c, d];
+    storeQuadInPlace(state, 'blendColor', a, b, c, d);
   }],
 ]);
 
@@ -1393,7 +1412,9 @@ function ensureState(gl) {
 // to the unit is restored immediately (finally) so the physical ACTIVE_TEXTURE
 // is unchanged when the snapshot returns.
 function bindingForUnit(gl, state, unit) {
-  if (state.textures.has(unit)) return state.textures.get(unit);
+  const known = state.textures.get(unit);
+  if (known !== undefined) return known;
+  if (state.textures.has(unit)) return known;
   if (!state.hasGetParameter) return null;
   const texture0 = enumOf(gl, 'TEXTURE0');
   const restoreActive = state.activeTex === undefined ? texture0 : state.activeTex;
@@ -1420,7 +1441,9 @@ function capsFor(state, gl, names, present) {
 }
 
 function baseSnapshotFields(gl, state) {
-  for (let i = 0; i < PROXY_FIELDS.length; i += 1) refreshProxiedTransform(gl, state, PROXY_FIELDS[i]);
+  if (state.proxyViewport || state.proxyScissor) {
+    for (let i = 0; i < PROXY_FIELDS.length; i += 1) refreshProxiedTransform(gl, state, PROXY_FIELDS[i]);
+  }
   if (state.proxyViewport || state.proxyScissor) {
     if (state.proxyViewport) {
       const observable = readProxyViewportSignature(gl);
@@ -1614,12 +1637,14 @@ function hasUnwrappedSetterSurface(gl) {
 export function isFullyTrackedContext(gl) {
   if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return false;
   const existing = TRACKERS.get(gl);
-  if (existing && existing.state.seeded && !existing.state.tracked) return false;
-  if (!hasUnwrappedSetterSurface(gl)) return false;
+  if (existing && existing.state.seeded) {
+    if (!existing.state.tracked) return false;
+  } else if (!hasUnwrappedSetterSurface(gl)) {
+    return false;
+  }
   const state = ensureState(gl);
   if (!state.tracked || !state.hasGetParameter || !state.extraSeeded) return false;
   if (!state.installedWrappers || !(state.installedWrappers instanceof Map)) return false;
-  if (!hasFullTrackCoverage(state)) return false;
   try {
     if (typeof state.originalGetParameter !== 'function' || gl.getParameter !== state.originalGetParameter) {
       return false;
@@ -1627,8 +1652,11 @@ export function isFullyTrackedContext(gl) {
     if (!state.pixelStoreiWrapped || gl.pixelStorei !== state.pixelStoreiWrapped) {
       return false;
     }
-    for (const name of FULL_TRACK_SETTLERS) {
-      if (gl[name] !== state.installedWrappers.get(name)) return false;
+    const wrappers = state.installedWrappers;
+    for (let i = 0; i < FULL_TRACK_SETTLERS.length; i += 1) {
+      const name = FULL_TRACK_SETTLERS[i];
+      const installed = wrappers.get(name);
+      if (typeof installed !== 'function' || gl[name] !== installed) return false;
     }
   } catch {
     return false;
