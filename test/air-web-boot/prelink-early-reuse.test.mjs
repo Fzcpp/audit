@@ -13,6 +13,7 @@ import {
   createMockGL2,
   createAirGameBoot,
   createFetchTable,
+  readCoreWasm,
 } from './helpers.mjs';
 
 const BASE = 'https://games.test/prelink-reuse/index.html';
@@ -93,6 +94,7 @@ function bootReal(gl, extraOptions = {}, depsExtra = {}) {
     fetchText: fetchTable.fetchText,
     fetchBytes: fetchTable.fetchBytes,
     options: {
+      coreWasm: readCoreWasm(),
       deps: { getSharedWebGL2: () => gl, ...depsExtra },
       ...extraOptions,
     },
@@ -129,6 +131,7 @@ test('prelink early reuse: single program linked at t≈0 before core wasm fetch
     fetchBytes,
     fetchBytes,
     options: {
+      coreWasm: readCoreWasm(),
       rendererOptions: { initialCapacity: 384 },
       deps: { getSharedWebGL2: () => gl },
     },
