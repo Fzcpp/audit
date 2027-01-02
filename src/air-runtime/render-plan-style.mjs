@@ -438,11 +438,14 @@ function shadowLayerCacheKey(layer) {
         return 'a:' + x + ',' + y + ',' + blur + ',' + (colorRaw === undefined || colorRaw === null ? 'd' : ('n' + colorRaw));
       }
       if (colorRaw !== undefined && colorRaw !== null && typeof colorRaw === 'object'
-        && !Array.isArray(colorRaw) && !ArrayBuffer.isView(colorRaw)
-        && typeof colorRaw.r === 'number' && typeof colorRaw.g === 'number' && typeof colorRaw.b === 'number') {
-        const a = colorRaw.a === undefined ? 1 : colorRaw.a;
-        if (typeof a === 'number') {
-          return 'ao:' + x + ',' + y + ',' + blur + ',' + colorRaw.r + ',' + colorRaw.g + ',' + colorRaw.b + ',' + a;
+        && !Array.isArray(colorRaw) && !ArrayBuffer.isView(colorRaw)) {
+        const r = colorRaw.r !== undefined ? colorRaw.r : colorRaw.R;
+        const g = colorRaw.g !== undefined ? colorRaw.g : colorRaw.G;
+        const b = colorRaw.b !== undefined ? colorRaw.b : colorRaw.B;
+        const a = colorRaw.a !== undefined ? colorRaw.a : (colorRaw.A !== undefined ? colorRaw.A : (colorRaw.alpha !== undefined ? colorRaw.alpha : 1));
+        if (typeof r === 'number' && typeof g === 'number' && typeof b === 'number' && typeof a === 'number'
+          && Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
+          return 'ao:' + x + ',' + y + ',' + blur + ',' + r + ',' + g + ',' + b + ',' + a;
         }
       }
       return null;

@@ -443,3 +443,25 @@ test('module source stays pure LF with no node: imports and exports unchanged', 
   const mod = await import('../../src/air-runtime/render-plan-style.mjs');
   assert.ok(Object.keys(mod).length === 51, 'expected 51 exports, got ' + Object.keys(mod).length);
 });
+
+test('tuple shadow layer color cache never conflates alpha, A or alpha fallbacks with default alpha', () => {
+  setValueCoreAdapterProvider(createValueCoreAdapter({ exports: realExports, memory: realExports.memory }));
+  try {
+    const seqA1 = normalizeTextShadowLayers([[1, 2, 3, 0, { r: 0.5, g: 0.2, b: 0.1, alpha: 0.25 }]]);
+    const seqA2 = normalizeTextShadowLayers([[1, 2, 3, 0, { r: 0.5, g: 0.2, b: 0.1 }]]);
+    assert.deepEqual(seqA1, [{ x: 1, y: 2, blur: 3, color: [0.5, 0.2, 0.1, 0.25] }]);
+    assert.deepEqual(seqA2, [{ x: 1, y: 2, blur: 3, color: [0.5, 0.2, 0.1, 1] }]);
+
+    const seqB1 = normalizeTextShadowLayers([[4, 5, 6, 0, { r: 1, g: 0, b: 0, A: 0 }]]);
+    const seqB2 = normalizeTextShadowLayers([[4, 5, 6, 0, { r: 1, g: 0, b: 0 }]]);
+    assert.deepEqual(seqB1, []);
+    assert.deepEqual(seqB2, [{ x: 4, y: 5, blur: 6, color: [1, 0, 0, 1] }]);
+
+    const seqC1 = normalizeTextShadowLayers([[7, 8, 9, 0, { r: 0.25, g: 0.5, b: 0.75, a: 0 }]]);
+    const seqC2 = normalizeTextShadowLayers([[7, 8, 9, 0, { r: 0.25, g: 0.5, b: 0.75, alpha: 0.5 }]]);
+    assert.deepEqual(seqC1, []);
+    assert.deepEqual(seqC2, [{ x: 7, y: 8, blur: 9, color: [0.25, 0.5, 0.75, 0.5] }]);
+  } finally {
+    setValueCoreAdapterProvider(INITIAL_PROVIDER);
+  }
+});
