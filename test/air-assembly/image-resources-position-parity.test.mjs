@@ -10,8 +10,10 @@
 //   canonical kernel `parseBackgroundPosition` / `parseLength` / `resolveLength`
 //   adapter shapes (same keywords, edge offsets, calc/min/max/clamp math, em/rem/ch
 //   units at the 16px defaults, negative and >100% values) within 1e-4.
-// - Hostile and invalid inputs keep the documented non-throwing fallback
-//   (centered); object-fit cover/contain letterbox invariants are unchanged.
+// - Invalid CSS grammar non-match resolves to the CSS initial centered value
+//   (grammar contract); throwing getters/coercions propagate instead of
+//   degrading to centered (ADR-037); object-fit cover/contain letterbox
+//   invariants are unchanged.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -246,7 +248,7 @@ test('parity corpus (>=120 cases) vs canonical kernel adapter parsers', () => {
   assert.ok(checked >= 120, `parity corpus checked ${checked} cases (< 120)`);
 });
 
-test('invalid inputs degrade to centered (non-throwing fallback contract)', () => {
+test('invalid CSS grammar non-match resolves to centered (CSS initial contract)', () => {
   const invalid = [
     'bogus', 'left bogus', 'bogus top', 'left right', 'top bottom',
     'left top right', 'a b c d e', 'left 10px top 20px extra',
@@ -257,7 +259,7 @@ test('invalid inputs degrade to centered (non-throwing fallback contract)', () =
     'top 10px bottom 10px', 'center 10px top 5px', 'x y',
   ];
   for (const text of invalid) {
-    assertOffsets(text, CENTER, `invalid fallback ${JSON.stringify(text)}`);
+    assertOffsets(text, CENTER, `invalid grammar ${JSON.stringify(text)}`);
   }
   assertOffsets(undefined, CENTER, 'undefined position');
   assertOffsets(null, CENTER, 'null position');
@@ -291,21 +293,54 @@ test('array and object spec forms resolve through the same canonical grammar', (
   assertOffsets(['top', 'left'], { x: 0, y: 0 }, 'array vertical-first reorders like canonical text');
 });
 
-test('hostile sizes and values never throw and never emit NaN', () => {
-  const hostile = [
+test('non-finite sizes stay finite while throwing getters propagate (ADR-037 fail-closed)', () => {
+  const finiteSizes = [
     resolveObjectPositionOffsets('50% 50%', NaN, Infinity, NaN, -5),
     resolveObjectPositionOffsets('10px 10px', 'x', null, undefined, {}),
     resolveObjectPositionOffsets('calc(100% - 20px)', {}, [], null, undefined),
   ];
-  const throwing = {};
-  Object.defineProperty(throwing, 'x', { get() { throw new Error('hostile'); } });
-  hostile.push(resolveObjectPositionOffsets(throwing, CW, CH, IW, IH));
-  const throwingArray = ['left'];
-  Object.defineProperty(throwingArray, '1', { get() { throw new Error('hostile'); } });
-  hostile.push(resolveObjectPositionOffsets(throwingArray, CW, CH, IW, IH));
-  for (const out of hostile) {
+  for (const out of finiteSizes) {
     assert.ok(Number.isFinite(out.x) && Number.isFinite(out.y), `finite offsets, got ${JSON.stringify(out)}`);
   }
+
+  const getterBoom = new Error('hostile x getter');
+  const throwing = {};
+  Object.defineProperty(throwing, 'x', { get() { throw getterBoom; } });
+  assert.throws(
+    () => resolveObjectPositionOffsets(throwing, CW, CH, IW, IH),
+    (err) => err === getterBoom,
+    'throwing position.x getter must propagate the exact error, never centered fallback',
+  );
+  assert.throws(
+    () => resolveObjectFitConcrete({
+      fit: 'contain',
+      position: throwing,
+      contentRect: { x: 0, y: 0, w: CW, h: CH },
+      natural: { width: IW, height: IH },
+    }),
+    (err) => err === getterBoom,
+    'resolveObjectFitConcrete must propagate throwing position getter',
+  );
+
+  const indexBoom = new Error('hostile array index getter');
+  const throwingArray = ['left', 'top'];
+  Object.defineProperty(throwingArray, '1', { get() { throw indexBoom; } });
+  assert.throws(
+    () => resolveObjectPositionOffsets(throwingArray, CW, CH, IW, IH),
+    (err) => err === indexBoom,
+    'throwing position[index] getter must propagate the exact error',
+  );
+
+  const coerceBoom = new Error('hostile toString');
+  const throwingComponent = {
+    toString() { throw coerceBoom; },
+    valueOf() { throw coerceBoom; },
+  };
+  assert.throws(
+    () => resolveObjectPositionOffsets({ x: throwingComponent, y: 'top' }, CW, CH, IW, IH),
+    (err) => err === coerceBoom,
+    'throwing component toString must propagate, never centered fallback',
+  );
 });
 
 test('object-fit cover/contain letterbox invariants are unchanged', () => {
