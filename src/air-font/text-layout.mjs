@@ -139,7 +139,6 @@ import {
   graphemeClusterBoundaries,
   isGraphemeExtend,
   isPrependCodePoint,
-  isLetterSpacingIgnoredFormat,
   isZeroWidthFormatGlyph,
 } from './grapheme-break.mjs';
 
@@ -278,7 +277,7 @@ export const LINE_BREAK_PROHIBIT_END_INTERVALS = freezeIntervals(
 
 // CSS Text 3 §7.1 词分隔符字符（U+0020 另由 kind==='space' 覆盖）：
 // 注意 U+3000 / U+2000–U+200A 定宽空格与标点明确不属于词分隔符；NBSP U+00A0 属于词分隔符。
-const WORD_SEPARATOR_EXTRA = new Set([0x00a0, 0x1361, 0x10100, 0x10101, 0x1039f, 0x1091f]);
+
 
 // UAX #14 BA/HY/SY 折行机会（Unicode 18 LineBreak.txt）：
 // - BA (break after) 核心集：制表符 U+0009 与西文范围内的 ASCII 标点（竖线 U+007C、
@@ -316,17 +315,8 @@ function isBreakBothCodePoint(cp) {
 }
 
 function isBreakAfterCodePoint(cp) {
-  for (let i = 0, len = BREAK_AFTER_RANGES.length; i < len; i += 1) {
-    const range = BREAK_AFTER_RANGES[i];
-    const lo = range[0], hi = range[1];
-    if (cp >= lo && cp <= hi) return true;
-    if (cp < lo) return false;
-  }
+  if (cp >= 0 && cp < 0x10000) return BREAK_AFTER_BMP[cp] === 1;
   return false;
-}
-
-function isWordSeparatorExtra(cp) {
-  return WORD_SEPARATOR_EXTRA.has(cp);
 }
 
 // UAX #14 BB（break before）核心集：只能开启新行、不能在行尾收尾。
@@ -338,13 +328,13 @@ const BREAK_BEFORE_RANGES = Object.freeze([
 ]);
 
 function isBreakBeforeCodePoint(cp) {
-  for (let i = 0, len = BREAK_BEFORE_RANGES.length; i < len; i += 1) {
-    const range = BREAK_BEFORE_RANGES[i];
-    const lo = range[0], hi = range[1];
-    if (cp >= lo && cp <= hi) return true;
-    if (cp < lo) return false;
-  }
-  return false;
+  return cp === 0x1806;
+}
+
+const BREAK_AFTER_BMP = new Uint8Array(0x10000);
+for (let i = 0; i < BREAK_AFTER_RANGES.length; i += 1) {
+  const range = BREAK_AFTER_RANGES[i];
+  for (let cp = range[0]; cp <= range[1] && cp < 0x10000; cp += 1) BREAK_AFTER_BMP[cp] = 1;
 }
 
 // UAX #14 ID 类折行邻接：在 isCjkCodePoint 基础上把半角片假名（FF66–FF9F）纳入 CJK 折行面，
@@ -397,7 +387,14 @@ const NONSTARTER_RANGES = Object.freeze([
   [0x1f679, 0x1f67b], // 🙹..🙻 HEAVY INTERROBANG ORNAMENT (NS)
 ]);
 
+const NONSTARTER_BMP = new Uint8Array(0x10000);
+for (let i = 0; i < NONSTARTER_RANGES.length; i += 1) {
+  const range = NONSTARTER_RANGES[i];
+  for (let cp = range[0]; cp <= range[1] && cp < 0x10000; cp += 1) NONSTARTER_BMP[cp] = 1;
+}
+
 function isNonstarterCodePoint(cp) {
+  if (cp >= 0 && cp < 0x10000) return NONSTARTER_BMP[cp] === 1;
   for (let i = 0, len = NONSTARTER_RANGES.length; i < len; i += 1) {
     const range = NONSTARTER_RANGES[i];
     const lo = range[0], hi = range[1];
@@ -1145,13 +1142,14 @@ function computeItemPlan(normalizedText, preserveSpaces) {
     const ch = str.slice(i, i + chLen);
     i += chLen;
     if (isHardBreak(cp) && (preserveSpaces || !isCollapsibleHardBreak(cp))) {
-      kindTmp[n] = 2; cpTmp[n] = cp; charTmp[n] = ch; hiddenTmp[n] = 0; wordSepTmp[n] = 0; n += 1;
+      kindTmp[n] = 2; cpTmp[n] = cp; charTmp[n] = ch; n += 1;
     } else if (cp === 0x20 || (cp === 0x09 && !preserveSpaces)) {
-      kindTmp[n] = 1; cpTmp[n] = 0x20; charTmp[n] = ' '; hiddenTmp[n] = 0; wordSepTmp[n] = 0; n += 1;
+      kindTmp[n] = 1; cpTmp[n] = 0x20; charTmp[n] = ' '; n += 1;
     } else if (isZeroWidthFormatGlyph(cp)) {
-      kindTmp[n] = 0; cpTmp[n] = cp; charTmp[n] = ch; hiddenTmp[n] = 1; wordSepTmp[n] = 0; n += 1;
+      kindTmp[n] = 0; cpTmp[n] = cp; charTmp[n] = ch; hiddenTmp[n] = 1; n += 1;
     } else {
-      kindTmp[n] = 0; cpTmp[n] = cp; charTmp[n] = ch; hiddenTmp[n] = 0; wordSepTmp[n] = isWordSeparatorExtra(cp) ? 1 : 0; n += 1;
+      kindTmp[n] = 0; cpTmp[n] = cp; charTmp[n] = ch; n += 1;
+      if (cp === 0x00a0 || cp === 0x1361 || cp === 0x10100 || cp === 0x10101 || cp === 0x1039f || cp === 0x1091f) wordSepTmp[n - 1] = 1;
     }
   }
   const kind = n === maxLen ? kindTmp : kindTmp.subarray(0, n);
@@ -1170,28 +1168,24 @@ function computeItemPlan(normalizedText, preserveSpaces) {
   const spacingAfter = new Uint8Array(n);
   const ignored = new Uint8Array(n);
   let adjPrevCp = -1;
-  let visPrevCp = -1;
   let lastVis = -1;
   for (let i = 0; i < n; i += 1) {
     if (kind[i] === 2) {
       adjPrevCp = -1;
-      visPrevCp = -1;
       if (lastVis >= 0) spacingAfter[lastVis] = 1;
       lastVis = -1;
       continue;
     }
     const cpi = cpArr[i];
     const adjSame = adjTracker(cpi);
-    if (i > 0) sameCluster[i - 1] = (adjPrevCp >= 0 && adjSame && kind[i - 1] !== 2) ? 1 : 0;
+    if (adjPrevCp >= 0 && adjSame) sameCluster[i - 1] = 1;
     adjPrevCp = cpi;
-    if (hidden[i] === 1 || isLetterSpacingIgnoredFormat(cpi)) {
+    if (hidden[i] === 1) {
       ignored[i] = 1;
       continue;
     }
     const visJoined = visTracker(cpi);
-    const isJoin = visPrevCp >= 0 && visJoined;
-    visPrevCp = cpi;
-    if (lastVis >= 0 && !isJoin) spacingAfter[lastVis] = 1;
+    if (lastVis >= 0 && !visJoined) spacingAfter[lastVis] = 1;
     lastVis = i;
   }
   if (lastVis >= 0) spacingAfter[lastVis] = 1;
@@ -1214,13 +1208,14 @@ function computeItemPlan(normalizedText, preserveSpaces) {
     for (let k = 0; k < n; k += 1) {
       safeEndBefore[k] = lastSafe + 1;
       prevNonSpaceBefore[k] = lastNonSpace;
-      if (kind[k] === 2) {
+      const kk = kind[k];
+      if (kk === 2) {
         lastSafe = -1;
         lastNonSpace = -1;
         lastClusterStart = -1;
         continue;
       }
-      if (kind[k] === 1 || cpArr[k] === 0x09) continue;
+      if (kk === 1 || cpArr[k] === 0x09) continue;
       if (!isProhibitLineEnd(cpArr[k])) {
         lastSafe = k;
         lastNonSpace = k;
@@ -1246,10 +1241,9 @@ function computeItemPlan(normalizedText, preserveSpaces) {
   }
 
   // 每个边界 i 的软折行机会：与字体度量无关（只依赖码点/簇/空白模式），可随 plan 复用。
-  const breakTables = { sameCluster, nextNonSpaceFrom, prevNonSpaceBefore };
   const breakable = new Uint8Array(n > 0 ? n - 1 : 0);
-  for (let i = 0; i < n - 1; i += 1) {
-    breakable[i] = canBreakAtBoundary(kind, cpArr, hidden, i, preserveSpaces, breakTables) ? 1 : 0;
+  for (let i = 0, end = n - 1; i < end; i += 1) {
+    breakable[i] = canBreakAtBoundary(kind, cpArr, hidden, i, preserveSpaces, sameCluster, nextNonSpaceFrom, prevNonSpaceBefore) ? 1 : 0;
   }
 
   return {
@@ -1609,8 +1603,7 @@ function isNoBreakAroundCodePoint(cp) {
  * 均在 layoutText 中 O(n) 预计算，单次判定 O(1)，绝无逐断点回溯扫描（长国旗串 O(n^2) 已消除）。
  * 直接读 plan 的 typed 列 kind（0 char / 1 space / 2 hard-break）、cp 与 hidden，零对象分配。
  */
-function canBreakAtBoundary(kind, cpArr, hidden, i, preserveSpaces, tables) {
-  const { sameCluster, nextNonSpaceFrom, prevNonSpaceBefore } = tables;
+function canBreakAtBoundary(kind, cpArr, hidden, i, preserveSpaces, sameCluster, nextNonSpaceFrom, prevNonSpaceBefore) {
   const n = cpArr.length;
   if (i >= n - 1) return false; // 左/右任一侧缺失或为硬换行边界：原语义 !left || !right
   const leftKind = kind[i];
@@ -1638,9 +1631,9 @@ function canBreakAtBoundary(kind, cpArr, hidden, i, preserveSpaces, tables) {
   if (hidden[i] === 1 && leftCp !== 0x00ad) return false;
   if (leftSpaceLike) {
     // LB17 B2 SP* × B2：间隔两侧首个非空白字符同为 B2 时，间隔内每个边界都禁折（不只最后一个空格）。
-    const pj = prevNonSpaceBefore ? prevNonSpaceBefore[i] : -1;
+    const pj = prevNonSpaceBefore[i];
     if (pj >= 0 && isBreakBothCodePoint(cpArr[pj])) {
-      const nj = nextNonSpaceFrom ? nextNonSpaceFrom[i + 1] : i + 1;
+      const nj = nextNonSpaceFrom[i + 1];
       if (nj < n && isBreakBothCodePoint(cpArr[nj])) return false;
     }
     if (!preserveSpaces) return true; // 空格后允许断行（含折行时裁掉空格）
