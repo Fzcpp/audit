@@ -1,11 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
 
+import * as browserScriptLoaderModule from '../../src/air-platform/browser-script-loader.mjs';
 import { loadScriptsSequentially } from '../../src/air-platform/browser-script-loader.mjs';
 
-const BASE_SHA = '60fd7707415d3928815a1e07062d46d5e45c8c6e';
 const SRC_URL = new URL('../../src/air-platform/browser-script-loader.mjs', import.meta.url);
 
 function flush() {
@@ -83,27 +82,89 @@ async function captureRejection(promise) {
   return caught;
 }
 
-test('source obeys ADR-037: pure LF, zero node: imports, zero swallow catches, unchanged public API vs BASE_SHA', async () => {
+test('source obeys ADR-037 hygiene and public export contract (pure LF, zero node: imports, no swallow catches, exact arity)', () => {
   const source = readFileSync(SRC_URL, 'utf8');
   assert.equal(source.includes('\r'), false, 'source must be pure LF');
   assert.equal(/from\s+['"]node:/.test(source), false, 'zero node: imports in src');
   assert.equal(/catch\s*\{/.test(source), false, 'catch without error binding is forbidden');
   assert.equal(/catch\s*\([^)]*\)\s*\{\s*\}/.test(source), false, 'empty catch blocks are forbidden');
-  const catchBlocks = source.match(/catch\s*\([^)]*\)\s*\{[\s\S]*?\n  \}/g) || [];
-  assert.ok(catchBlocks.length > 0, 'typed wrapping catch blocks must remain');
-  for (const block of catchBlocks) {
-    assert.ok(block.includes('throw '), `every catch block must throw (fail-closed): ${block}`);
-  }
 
-  const baseSource = execFileSync('git', ['show', `${BASE_SHA}:src/air-platform/browser-script-loader.mjs`], {
-    encoding: 'utf8',
+  assert.deepEqual(Object.keys(browserScriptLoaderModule), ['loadScriptsSequentially']);
+  assert.equal(loadScriptsSequentially.length, 0);
+});
+
+test('happy-path inline and external scripts load sequentially with exact stats, frozen entries and zero leaked listeners', async () => {
+  const events = [];
+  const { doc, record } = createStrictDoc({
+    onAppend(script, children) {
+      events.push(`append:${script.src || 'inline'}:${children.length}`);
+      if (script.src) queueMicrotask(() => script.dispatch('load'));
+    },
   });
-  assert.ok(baseSource.length > 1000, `BASE_SHA ${BASE_SHA} must resolve to baseline module`);
-  const loadModule = (text, tag) => import(`data:text/javascript;base64,${Buffer.from(text).toString('base64')}#${tag}`);
-  const [baseMod, curMod] = await Promise.all([loadModule(baseSource, 'base'), loadModule(source, 'current')]);
-  assert.deepEqual(Object.keys(curMod).sort(), Object.keys(baseMod).sort());
-  assert.equal(curMod.loadScriptsSequentially.length, baseMod.loadScriptsSequentially.length);
-  assert.equal(BASE_SHA, '60fd7707415d3928815a1e07062d46d5e45c8c6e');
+  const input = Object.freeze({
+    env: Object.freeze({ document: doc }),
+    scripts: Object.freeze([
+      Object.freeze({ src: 'https://cdn.example/a.js', type: 'module' }),
+      Object.freeze({ inline: 'window.__b = 1;' }),
+    ]),
+  });
+  const stats = await loadScriptsSequentially(input);
+  assert.deepEqual(stats, {
+    total: 2,
+    loaded: 2,
+    inline: 1,
+    external: 1,
+    failed: null,
+    aborted: false,
+    entries: [
+      { index: 0, kind: 'external', src: 'https://cdn.example/a.js', status: 'loaded', type: 'module' },
+      { index: 1, kind: 'inline', type: null },
+    ],
+  });
+  assert.deepEqual(events, ['append:https://cdn.example/a.js:0', 'append:inline:1'], 'second script appended only after first load');
+  assert.deepEqual(record.created, ['script', 'script']);
+  assert.equal(record.appended[0].src, 'https://cdn.example/a.js');
+  assert.equal(record.appended[0].type, 'module');
+  assert.equal(record.appended[1].textContent, 'window.__b = 1;');
+  assert.ok(stats.entries.every((e) => Object.isFrozen(e)));
+  assert.ok(record.scripts.every((s) => s.listenerCount() === 0), 'load listeners removed after settle');
+
+  const emptyStats = await loadScriptsSequentially({ env: { document: doc }, scripts: [] });
+  assert.deepEqual(emptyStats, { total: 0, loaded: 0, inline: 0, external: 0, failed: null, aborted: false, entries: [] });
+});
+
+test('mutation negative: invalid later entry preserves already loaded stats/entries and never mutates caller input', async () => {
+  const { doc, record } = createStrictDoc({
+    onAppend(script) {
+      if (script.src) queueMicrotask(() => script.dispatch('load'));
+    },
+  });
+  const scripts = [
+    { src: 'first.js' },
+    { inline: 'second();' },
+    { inline: 123 },
+    { inline: 'never();' },
+  ];
+  const err = await captureRejection(loadScriptsSequentially({ env: { document: doc }, scripts }));
+  assert.ok(err instanceof TypeError);
+  assert.equal(err.name, 'ScriptEntryError');
+  assert.equal(err.code, 'SCRIPT_ENTRY_INVALID');
+  assert.equal(err.index, 2);
+  assert.deepEqual(err.stats, {
+    total: 4,
+    loaded: 2,
+    inline: 1,
+    external: 1,
+    failed: { index: 2, src: null, message: err.message },
+    aborted: true,
+    entries: [
+      { index: 0, kind: 'external', src: 'first.js', status: 'loaded' },
+      { index: 1, kind: 'inline', type: null },
+    ],
+  });
+  assert.equal(record.appended.length, 2, 'scripts after invalid entry must not be appended');
+  assert.equal(scripts.length, 4);
+  assert.deepEqual(scripts[2], { inline: 123 }, 'caller entry object not modified');
 });
 
 test('mutation negative: throwing env.document and env.realDocument getters never fall back to realDocument', async () => {

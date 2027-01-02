@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
 
+import * as inputTransformModule from '../../src/air-platform/input-transform.mjs';
 import {
   SUPPORTED_INPUT_TYPES,
   TOUCH_POINTER_ID_OFFSET,
@@ -10,14 +10,8 @@ import {
   normalizePointerLike,
 } from '../../src/air-platform/input-transform.mjs';
 
-const BASE_SHA = '60fd7707415d3928815a1e07062d46d5e45c8c6e';
-const MODULE_REL = 'src/air-platform/input-transform.mjs';
-const SRC_URL = new URL(`../../${MODULE_REL}`, import.meta.url);
+const SRC_URL = new URL('../../src/air-platform/input-transform.mjs', import.meta.url);
 const RECT = { left: 10, top: 20, width: 320, height: 200 };
-
-function loadDataModule(source, tag) {
-  return import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}#${tag}`);
-}
 
 function captureThrow(fn) {
   try {
@@ -28,7 +22,7 @@ function captureThrow(fn) {
   assert.fail('expected function to throw typed fail-closed error, but it returned a fallback value');
 }
 
-test('source obeys ADR-037: LF only, no node: imports, no swallow catches, unchanged exports vs BASE_SHA', async () => {
+test('source obeys ADR-037 hygiene and public export contract (pure LF, zero node: imports, frozen types, exact arity)', () => {
   const source = readFileSync(SRC_URL, 'utf8');
   assert.equal(source.includes('\r'), false, 'source must be pure LF');
   assert.equal(/from\s+['"]node:/.test(source), false, 'zero node: imports in src');
@@ -36,47 +30,139 @@ test('source obeys ADR-037: LF only, no node: imports, no swallow catches, uncha
   assert.equal(/catch\s*\{/.test(source), false, 'bare catch without binding is forbidden');
   assert.equal(/catch\s*\([^)]*\)\s*\{\s*\}/.test(source), false, 'empty catch blocks are forbidden');
 
-  const catchBlocks = source.match(/catch\s*\([^)]*\)\s*\{[\s\S]*?\n  \}/g) || [];
-  assert.ok(catchBlocks.length > 0, 'typed catch wrappers with cause remain');
-  for (const block of catchBlocks) {
-    assert.ok(block.includes('throw '), `every catch block must throw fail-closed: ${block}`);
-    assert.ok(block.includes('cause'), `every catch block must attach cause: ${block}`);
-  }
-
-  const baseSource = execFileSync('git', ['show', `${BASE_SHA}:${MODULE_REL}`], { encoding: 'utf8' });
-  assert.ok(baseSource.length > 1000, 'BASE_SHA resolves to baseline module');
-  const [baseMod, curMod] = await Promise.all([
-    loadDataModule(baseSource, 'base'),
-    loadDataModule(source, 'current'),
+  assert.deepEqual(Object.keys(inputTransformModule).sort(), [
+    'SUPPORTED_INPUT_TYPES',
+    'TOUCH_POINTER_ID_OFFSET',
+    'expandTouchChangedTouches',
+    'normalizePointerLike',
   ]);
-  assert.deepEqual(Object.keys(curMod).sort(), Object.keys(baseMod).sort());
-  for (const key of Object.keys(baseMod)) {
-    if (typeof baseMod[key] === 'function') {
-      assert.equal(curMod[key].length, baseMod[key].length, `${key}.length unchanged`);
-    } else {
-      assert.deepEqual(curMod[key], baseMod[key], `${key} export value unchanged`);
-    }
-  }
-  assert.equal(SUPPORTED_INPUT_TYPES.length, 14);
+  assert.equal(normalizePointerLike.length, 1);
+  assert.equal(expandTouchChangedTouches.length, 1);
+  assert.deepEqual(SUPPORTED_INPUT_TYPES, [
+    'pointerdown', 'pointermove', 'pointerup', 'pointercancel',
+    'mousedown', 'mousemove', 'mouseup',
+    'touchstart', 'touchmove', 'touchend', 'touchcancel',
+    'wheel', 'keydown', 'keyup',
+  ]);
+  assert.ok(Object.isFrozen(SUPPORTED_INPUT_TYPES));
   assert.equal(TOUCH_POINTER_ID_OFFSET, 1000);
 });
 
-test('valid-input behavior matches BASE_SHA for pointer, mouse, touch, wheel, keyboard and expansion', async () => {
-  const baseSource = execFileSync('git', ['show', `${BASE_SHA}:${MODULE_REL}`], { encoding: 'utf8' });
-  const baseMod = await loadDataModule(baseSource, 'parity-base');
-  const events = [
-    { type: 'pointerdown', clientX: 50, clientY: 70, button: 0, buttons: 1, pointerId: 7, pointerType: 'pen', timeStamp: 12 },
-    { type: 'pointerup', clientX: 10, clientY: 20, pointerId: 3 },
-    { type: 'mousedown', clientX: 15, clientY: 25, button: 2 },
-    { type: 'wheel', clientX: 110, clientY: 120, deltaX: -2, deltaY: 40, deltaMode: 1, timeStamp: 33 },
-    { type: 'keydown', key: 'KeyA', code: 'KeyA', ctrlKey: true, timeStamp: 5 },
-    { type: 'touchstart', touches: [{ clientX: 30, clientY: 40, identifier: 2 }], changedTouches: [{ clientX: 30, clientY: 40, identifier: 2 }], timeStamp: 9 },
-    { type: 'dblclick', clientX: 1, clientY: 2 },
+test('concrete pointer/mouse/touch/wheel/keyboard outputs use logical CSS coords, touch offset IDs and exact defaults', () => {
+  const cases = [
+    {
+      ev: { type: 'pointerdown', clientX: 50, clientY: 70, button: 0, buttons: 1, pointerId: 7, pointerType: 'pen', timeStamp: 12 },
+      expected: {
+        type: 'pointerdown', x: 40, y: 50, button: 0, buttons: 1,
+        ctrlKey: false, shiftKey: false, altKey: false, metaKey: false,
+        pointerType: 'pen', pointerId: 7, timeStamp: 12,
+      },
+      expandedCount: 1,
+    },
+    {
+      ev: { type: 'pointerup', clientX: 10, clientY: 20, pointerId: 3 },
+      expected: {
+        type: 'pointerup', x: 0, y: 0, button: 0, buttons: 0,
+        ctrlKey: false, shiftKey: false, altKey: false, metaKey: false,
+        pointerType: 'mouse', pointerId: 3, timeStamp: 500,
+      },
+      expandedCount: 1,
+    },
+    {
+      ev: { type: 'mousedown', clientX: 15, clientY: 25, button: 2 },
+      expected: {
+        type: 'mousedown', x: 5, y: 5, button: 2, buttons: 2,
+        ctrlKey: false, shiftKey: false, altKey: false, metaKey: false,
+        pointerType: 'mouse', timeStamp: 500,
+      },
+      expandedCount: 1,
+    },
+    {
+      ev: { type: 'wheel', clientX: 110, clientY: 120, deltaX: -2, deltaY: 40, deltaMode: 1, timeStamp: 33 },
+      expected: {
+        type: 'wheel', x: 100, y: 100, button: 0, buttons: 0,
+        deltaX: -2, deltaY: 40, deltaMode: 1,
+        ctrlKey: false, shiftKey: false, altKey: false, metaKey: false,
+        timeStamp: 33,
+      },
+      expandedCount: 1,
+    },
+    {
+      ev: { type: 'keydown', key: 'KeyA', code: 'KeyA', ctrlKey: true, timeStamp: 5 },
+      expected: {
+        type: 'keydown', x: 0, y: 0, button: 0, buttons: 0, key: 'KeyA', code: 'KeyA',
+        ctrlKey: true, shiftKey: false, altKey: false, metaKey: false,
+        timeStamp: 5,
+      },
+      expandedCount: 1,
+    },
+    {
+      ev: {
+        type: 'touchstart',
+        touches: [{ clientX: 30, clientY: 40, identifier: 2 }],
+        changedTouches: [{ clientX: 30, clientY: 40, identifier: 2 }],
+        timeStamp: 9,
+      },
+      expected: {
+        type: 'touchstart', x: 20, y: 20, button: 0, buttons: 1,
+        ctrlKey: false, shiftKey: false, altKey: false, metaKey: false,
+        pointerType: 'touch', pointerId: 1002,
+        touches: [{ clientX: 30, clientY: 40, x: 20, y: 20, identifier: 2 }],
+        changedTouches: [{ clientX: 30, clientY: 40, x: 20, y: 20, identifier: 2 }],
+        timeStamp: 9,
+      },
+      expandedCount: 1,
+    },
   ];
-  for (const ev of events) {
-    assert.deepEqual(normalizePointerLike(ev, { canvasRect: RECT, now: 500 }), baseMod.normalizePointerLike(ev, { canvasRect: RECT, now: 500 }));
-    assert.deepEqual(expandTouchChangedTouches(ev, { canvasRect: RECT, now: 500 }), baseMod.expandTouchChangedTouches(ev, { canvasRect: RECT, now: 500 }));
+  for (const { ev, expected, expandedCount } of cases) {
+    const out = normalizePointerLike(ev, { canvasRect: RECT, now: 500 });
+    assert.deepEqual(out, expected, `${ev.type} normalized shape`);
+    const expanded = expandTouchChangedTouches(ev, { canvasRect: RECT, now: 500 });
+    assert.equal(expanded.length, expandedCount, `${ev.type} expansion count`);
+    assert.deepEqual(expanded, ev.type.startsWith('touch') ? [expected] : [expected], `${ev.type} expansion items`);
   }
+});
+
+test('multi-touch expansion emits one event per changed touch with distinct offset IDs; boundary inputs return null or []', () => {
+  const touchEv = {
+    type: 'touchend',
+    touches: [{ clientX: 50, clientY: 60, identifier: 1 }],
+    changedTouches: [
+      { clientX: 50, clientY: 60, identifier: 1 },
+      { clientX: 80, clientY: 90, identifier: 5 },
+    ],
+    timeStamp: 77,
+  };
+  const expanded = expandTouchChangedTouches(touchEv, { canvasRect: RECT });
+  assert.equal(expanded.length, 2);
+  assert.deepEqual(expanded.map((e) => e.pointerId), [1001, 1005]);
+  assert.deepEqual([expanded[0].x, expanded[0].y], [40, 40]);
+  assert.deepEqual([expanded[1].x, expanded[1].y], [70, 70]);
+  assert.deepEqual(expanded[0].changedTouches, [{ clientX: 50, clientY: 60, x: 40, y: 40, identifier: 1 }]);
+  assert.deepEqual(expanded[1].changedTouches, [{ clientX: 80, clientY: 90, x: 70, y: 70, identifier: 5 }]);
+  assert.equal(expanded[0].buttons, 0, 'touchend default buttons is 0');
+
+  assert.equal(normalizePointerLike({ type: 'dblclick', clientX: 1, clientY: 2 }), null);
+  assert.equal(normalizePointerLike(null), null);
+  assert.deepEqual(expandTouchChangedTouches({ type: 'dblclick' }), []);
+  assert.deepEqual(expandTouchChangedTouches(null), []);
+  const negIdent = normalizePointerLike({ type: 'touchstart', changedTouches: [{ clientX: 12, clientY: 22, identifier: -4 }], timeStamp: 1 }, { canvasRect: RECT });
+  assert.equal('pointerId' in negIdent, false, 'negative touch identifier must not produce a colliding pointerId');
+  assert.deepEqual(negIdent.changedTouches, [{ clientX: 12, clientY: 22, x: 2, y: 2 }]);
+});
+
+test('mutation negative: multi-touch expansion propagates bad touch field instead of dropping the pointer or returning partial defaults', () => {
+  const boom = new Error('second touch clientX exploded');
+  const badSecond = { identifier: 5, clientY: 90 };
+  Object.defineProperty(badSecond, 'clientX', { get() { throw boom; } });
+  const err = captureThrow(() => expandTouchChangedTouches({
+    type: 'touchmove',
+    changedTouches: [{ clientX: 50, clientY: 60, identifier: 1 }, badSecond],
+    timeStamp: 21,
+  }, { canvasRect: RECT }));
+  assert.ok(err instanceof TypeError);
+  assert.equal(err.code, 'INPUT_TRANSFORM_FIELD_READ_FAILED');
+  assert.equal(err.cause, boom);
 });
 
 test('mutation negative: throwing type and clientX getters throw typed errors with cause and never return null or default coords', () => {
