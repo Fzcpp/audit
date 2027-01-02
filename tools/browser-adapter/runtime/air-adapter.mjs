@@ -984,9 +984,14 @@ export async function bootAirAdapter(config = {}, options = {}) {
     try {
       const warmGl = host.getWebGL2Context();
       if (warmGl && typeof Symbol === 'function' && typeof Symbol.for === 'function') {
-        const bridge = globalThis[Symbol.for('air.adapter.parallel-warmup')];
-        if (bridge && typeof bridge.startAdapterParallelProgramWarmup === 'function') {
-          bridge.startAdapterParallelProgramWarmup(warmGl);
+        const retainedBridge = globalThis[Symbol.for('air.adapter.retained-composite-prewarm')];
+        if (retainedBridge && typeof retainedBridge.startRetainedCompositePrewarm === 'function') {
+          retainedBridge.startRetainedCompositePrewarm(warmGl);
+        } else {
+          const bridge = globalThis[Symbol.for('air.adapter.parallel-warmup')];
+          if (bridge && typeof bridge.startAdapterParallelProgramWarmup === 'function') {
+            bridge.startAdapterParallelProgramWarmup(warmGl);
+          }
         }
       }
     } catch {
