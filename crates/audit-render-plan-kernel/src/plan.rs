@@ -969,11 +969,8 @@ fn rect_intersects_clip(screen_rect: &[f64; 4], clip: &Option<[f64; 4]>) -> bool
     if screen_rect[2] <= 0.0 || screen_rect[3] <= 0.0 {
         return false;
     }
-    if clip[2] <= 0.0 && clip[3] <= 0.0 {
-        return false;
-    }
     if clip[2] <= 0.0 || clip[3] <= 0.0 {
-        return true;
+        return false;
     }
     screen_rect[0] < clip[0] + clip[2]
         && screen_rect[0] + screen_rect[2] > clip[0]
@@ -6664,5 +6661,24 @@ pub fn write_item_matrix_row(item: &Item, out: &mut Vec<f32>) {
     let origin = item.transform_origin.unwrap_or([0.0, 0.0]);
     for i in 0..2 {
         row[ITEM_MATRIX_OFF_ORIGIN + i] = out_f32(origin[i]);
+    }
+}
+
+#[cfg(test)]
+mod clip_tests {
+    use super::{intersect_rect, rect_intersects_clip};
+
+    #[test]
+    fn zero_area_intersected_clip_culls() {
+        let rect = [13.0, 900.0, 200.0, 20.0];
+        assert!(rect_intersects_clip(&rect, &None));
+        assert!(!rect_intersects_clip(&rect, &Some([13.0, 151.0, 1210.0, 0.0])));
+        assert!(!rect_intersects_clip(&rect, &Some([13.0, 151.0, 0.0, 558.0])));
+        assert!(!rect_intersects_clip(&rect, &Some([13.0, 151.0, 0.0, 0.0])));
+        let disjoint = intersect_rect([13.0, 1200.0, 1210.0, 28.0], [13.0, 151.0, 1238.0, 558.0]);
+        assert_eq!(disjoint[3], 0.0);
+        assert!(!rect_intersects_clip(&rect, &Some(disjoint)));
+        assert!(rect_intersects_clip(&[20.0, 200.0, 100.0, 20.0], &Some([13.0, 151.0, 1210.0, 558.0])));
+        assert!(rect_intersects_clip(&[20.0, 140.0, 100.0, 20.0], &Some([13.0, 151.0, 1210.0, 558.0])));
     }
 }
