@@ -2262,62 +2262,232 @@ export function createCompositePrograms(gl) {
   return programs;
 }
 
+// ADR-037 single-path contract for composite prewarm:
+// - `startCompositePrewarm` (explicit Symbol bridge entry) either starts prewarm
+//   and returns true, joins an existing pending/ready prewarm and returns true,
+//   or returns false ONLY when programs are already cached/linked on `gl`.
+//   Every unsupported environment or failure path THROWS a typed
+//   CompositePrewarmError (`name === 'CompositePrewarmError'`, specific `.code`,
+//   and `.cause` for underlying errors).
+// - Preflight validation runs BEFORE state / ATTEMPTED registration and creates
+//   zero GL objects and zero timers: bad options, missing WebGL methods (or
+//   missing deleteProgram/deleteShader cleanup methods), missing timers,
+//   missing KHR_parallel_shader_compile or throwing getExtension reject the
+//   start before prewarm ever started on `gl`.
+// - Once posting starts on `gl`, createCompositePrograms ALWAYS hands over THE
+//   SAME 8 prewarmed WebGLProgram handles or THROWS; it NEVER falls back to
+//   compileAndLinkCompositePrograms (that direct path is used ONLY when no
+//   prewarm state exists in COMPOSITE_PREWARM_STATES and gl is not in
+//   COMPOSITE_PREWARM_ATTEMPTED). Pending handles at handoff are completed by
+//   checking LINK_STATUS on those exact already-linked-posted handles.
+// - Failures after posting starts clean every timer/shader/program immediately
+//   and keep a sticky `{ status: 'failed', error }` record in
+//   COMPOSITE_PREWARM_STATES (and ATTEMPTED) so every later handoff and every
+//   later startCompositePrewarm throws that same typed error. Async timer poll
+//   failures never throw into the host event loop; they store state.error and
+//   surface synchronously at createCompositePrograms.
+// - Clean lifecycle rule: release dropping refs to 0 while pending/ready and
+//   unconsumed performs a clean cancel (deletes unadopted programs/shaders,
+//   clears timer, deletes state from COMPOSITE_PREWARM_STATES and gl from
+//   COMPOSITE_PREWARM_ATTEMPTED). Only after such a clean cancel may the same
+//   context start a fresh prewarm or run the direct non-prewarm path. A failed
+//   prewarm is never cleared by release or by starting again.
 const COMPOSITE_PREWARM_STATES = new WeakMap();
+const COMPOSITE_PREWARM_ATTEMPTED = new WeakSet();
 const COMPOSITE_PREWARM_POLL_MS = 16;
 const COMPOSITE_PREWARM_TIMEOUT_MS = 1500;
 const COMPOSITE_PREWARM_SYMBOL = Symbol.for('air.composite.startPrewarm');
+const COMPOSITE_PREWARM_METHODS = Object.freeze([
+  'getExtension',
+  'createProgram',
+  'createShader',
+  'shaderSource',
+  'compileShader',
+  'attachShader',
+  'linkProgram',
+  'getProgramParameter',
+  'getShaderParameter',
+  'deleteProgram',
+  'deleteShader',
+]);
+
+class CompositePrewarmError extends Error {
+  constructor(code, message, cause) {
+    if (cause === undefined) {
+      super(message);
+    } else {
+      super(message, { cause });
+      if (this.cause === undefined) this.cause = cause;
+    }
+    this.name = 'CompositePrewarmError';
+    this.code = code;
+  }
+}
+
+function compositePrewarmError(code, message, cause) {
+  return new CompositePrewarmError(code, message, cause);
+}
+
+function asCompositePrewarmError(err, code, message) {
+  if (err instanceof CompositePrewarmError) return err;
+  return compositePrewarmError(code, message, err);
+}
 
 function prewarmNow() {
-  return typeof Date !== 'undefined' && typeof Date.now === 'function' ? Date.now() : 0;
+  return Date.now();
 }
 
 function prewarmTimers() {
   const scope = typeof globalThis !== 'undefined' ? globalThis : null;
-  if (!scope || typeof scope.setTimeout !== 'function' || typeof scope.clearTimeout !== 'function') return null;
+  if (!scope || typeof scope.setTimeout !== 'function' || typeof scope.clearTimeout !== 'function') {
+    throw compositePrewarmError(
+      'COMPOSITE_PREWARM_TIMERS_UNAVAILABLE',
+      'composite prewarm requires globalThis.setTimeout and globalThis.clearTimeout (or explicit timer options)',
+    );
+  }
   return {
     setTimeoutFn: scope.setTimeout.bind(scope),
     clearTimeoutFn: scope.clearTimeout.bind(scope),
   };
 }
 
-const COMPOSITE_PREWARM_ATTEMPTED = new WeakSet();
-
 function clearCompositePrewarmTimer(state) {
   if (state.timerId !== null) {
     const id = state.timerId;
     state.timerId = null;
-    try { state.clearTimeoutFn(id); } catch { /* best-effort timer cancellation */ }
+    state.clearTimeoutFn(id);
   }
+}
+
+function releaseCompositePrewarmEntryShaders(gl, entry) {
+  const vs = entry.vs;
+  const fs = entry.fs;
+  entry.vs = null;
+  entry.fs = null;
+  let firstError = null;
+  if (vs) {
+    try {
+      gl.deleteShader(vs);
+    } catch (err) {
+      firstError = err;
+    }
+  }
+  if (fs) {
+    try {
+      gl.deleteShader(fs);
+    } catch (err) {
+      if (firstError === null) firstError = err;
+    }
+  }
+  if (firstError !== null) throw firstError;
 }
 
 function releaseCompositePrewarmShaders(gl, state) {
-  const shaders = state.shaders;
-  for (let i = 0; i < shaders.length; i += 1) {
-    try { callIf(gl, 'deleteShader', shaders[i]); } catch { /* best-effort cleanup */ }
+  let firstError = null;
+  for (let i = 0; i < state.entries.length; i += 1) {
+    try {
+      releaseCompositePrewarmEntryShaders(gl, state.entries[i]);
+    } catch (err) {
+      if (firstError === null) firstError = err;
+    }
   }
-  state.shaders.length = 0;
+  if (firstError !== null) throw firstError;
 }
 
-function cleanupCompositePrewarm(state) {
+// Deterministic, idempotent cleanup: handles are detached from state BEFORE
+// each delete call so repeated cleanup never double-deletes. Returns the first
+// cleanup error (if any) to the caller instead of swallowing it.
+function cleanupCompositePrewarmHandles(state) {
   const gl = state.gl;
-  clearCompositePrewarmTimer(state);
-  releaseCompositePrewarmShaders(gl, state);
-  const entries = state.entries;
-  for (let i = 0; i < entries.length; i += 1) {
-    const program = entries[i].program;
-    entries[i].program = null;
+  let firstError = null;
+  if (state.timerId !== null) {
+    const id = state.timerId;
+    state.timerId = null;
+    try {
+      state.clearTimeoutFn(id);
+    } catch (err) {
+      firstError = err;
+    }
+  }
+  for (let i = 0; i < state.entries.length; i += 1) {
+    const entry = state.entries[i];
+    const vs = entry.vs;
+    const fs = entry.fs;
+    const program = entry.program;
+    entry.vs = null;
+    entry.fs = null;
+    entry.program = null;
+    entry.complete = false;
+    if (vs) {
+      try {
+        gl.deleteShader(vs);
+      } catch (err) {
+        if (firstError === null) firstError = err;
+      }
+    }
+    if (fs) {
+      try {
+        gl.deleteShader(fs);
+      } catch (err) {
+        if (firstError === null) firstError = err;
+      }
+    }
     if (program) {
-      try { callIf(gl, 'deleteProgram', program); } catch { /* best-effort cleanup */ }
+      try {
+        gl.deleteProgram(program);
+      } catch (err) {
+        if (firstError === null) firstError = err;
+      }
     }
   }
   state.programsByKey = Object.create(null);
+  state.remaining = 0;
+  return firstError;
 }
 
-function cancelCompositePrewarm(gl, state, status) {
-  if (state.consumed) return;
-  COMPOSITE_PREWARM_STATES.delete(gl);
-  state.status = status || 'failed';
-  cleanupCompositePrewarm(state);
+function failCompositePrewarm(gl, state, typedError) {
+  const typed = asCompositePrewarmError(
+    typedError,
+    'COMPOSITE_PREWARM_FAILED',
+    'composite prewarm failed',
+  );
+  state.status = 'failed';
+  state.error = typed;
+  state.consumed = false;
+  const cleanupError = cleanupCompositePrewarmHandles(state);
+  if (cleanupError !== null && typed.cleanupError === undefined) {
+    typed.cleanupError = cleanupError;
+  }
+  if (COMPOSITE_PREWARM_STATES.get(gl) !== state) {
+    COMPOSITE_PREWARM_STATES.set(gl, state);
+  }
+  COMPOSITE_PREWARM_ATTEMPTED.add(gl);
+  return typed;
+}
+
+function checkCompositePrewarmEntryLink(gl, state, entry) {
+  if (gl.getProgramParameter(entry.program, enumOf(gl, 'LINK_STATUS')) !== true) {
+    const compileStatus = enumOf(gl, 'COMPILE_STATUS');
+    const vsBad = entry.vs !== null && gl.getShaderParameter(entry.vs, compileStatus) !== true;
+    const fsBad = entry.fs !== null && gl.getShaderParameter(entry.fs, compileStatus) !== true;
+    if (vsBad || fsBad) {
+      const log = (vsBad && typeof gl.getShaderInfoLog === 'function' ? gl.getShaderInfoLog(entry.vs) : '')
+        || (fsBad && typeof gl.getShaderInfoLog === 'function' ? gl.getShaderInfoLog(entry.fs) : '')
+        || '';
+      failCompositePrewarm(gl, state, compositePrewarmError(
+        'COMPOSITE_PREWARM_COMPILE_FAILED',
+        `blur: shader compile failed: ${String(log || '')}`,
+      ));
+    } else {
+      const log = typeof gl.getProgramInfoLog === 'function' ? gl.getProgramInfoLog(entry.program) : '';
+      failCompositePrewarm(gl, state, compositePrewarmError(
+        'COMPOSITE_PREWARM_LINK_FAILED',
+        `blur: program link failed: ${String(log || '')}`,
+      ));
+    }
+    return false;
+  }
+  return true;
 }
 
 function finishCompositePrewarmIfReady(gl, state) {
@@ -2333,6 +2503,7 @@ function finishCompositePrewarmIfReady(gl, state) {
   state.programsByKey = programsByKey;
   state.remaining = 0;
   state.status = 'ready';
+  state.error = null;
   return true;
 }
 
@@ -2340,11 +2511,15 @@ function advanceCompositePrewarm(gl, state) {
   for (let i = 0; i < state.entries.length; i += 1) {
     const entry = state.entries[i];
     if (entry.complete) continue;
+    if (!entry.program) {
+      failCompositePrewarm(gl, state, compositePrewarmError(
+        'COMPOSITE_PREWARM_INVALID_HANDLE',
+        'composite prewarm lost a program handle before handoff',
+      ));
+      return false;
+    }
     if (gl.getProgramParameter(entry.program, state.completionPname) === true) {
-      if (gl.getProgramParameter(entry.program, enumOf(gl, 'LINK_STATUS')) === false) {
-        cancelCompositePrewarm(gl, state, 'failed');
-        return false;
-      }
+      if (!checkCompositePrewarmEntryLink(gl, state, entry)) return false;
       entry.complete = true;
       state.remaining -= 1;
     }
@@ -2352,50 +2527,118 @@ function advanceCompositePrewarm(gl, state) {
   return state.remaining === 0 ? finishCompositePrewarmIfReady(gl, state) : state.status === 'pending';
 }
 
-function scheduleCompositePrewarmTick(gl, state) {
-  const id = state.setTimeoutFn(() => pollCompositePrewarm(gl, state), state.pollIntervalMs);
-  state.timerId = id;
-  if (id && typeof id.unref === 'function') {
-    try { id.unref(); } catch { /* best-effort unref */ }
+// Pending at handoff: all 8 linkProgram calls were already posted during
+// prewarm posting. Complete the SAME handles via LINK_STATUS (never a second
+// compile/link batch, never delete-and-relink) and release remaining shaders.
+function completePendingCompositePrewarmHandles(gl, state) {
+  clearCompositePrewarmTimer(state);
+  const linkStatus = enumOf(gl, 'LINK_STATUS');
+  const compileStatus = enumOf(gl, 'COMPILE_STATUS');
+  for (let i = 0; i < state.entries.length; i += 1) {
+    const entry = state.entries[i];
+    if (!entry.complete) {
+      if (entry.vs && gl.getShaderParameter(entry.vs, compileStatus) !== true) {
+        const log = typeof gl.getShaderInfoLog === 'function' ? gl.getShaderInfoLog(entry.vs) : '';
+        throw compositePrewarmError('COMPOSITE_PREWARM_COMPILE_FAILED', `blur: shader compile failed: ${String(log || '')}`);
+      }
+      if (entry.fs && gl.getShaderParameter(entry.fs, compileStatus) !== true) {
+        const log = typeof gl.getShaderInfoLog === 'function' ? gl.getShaderInfoLog(entry.fs) : '';
+        throw compositePrewarmError('COMPOSITE_PREWARM_COMPILE_FAILED', `blur: shader compile failed: ${String(log || '')}`);
+      }
+      if (gl.getProgramParameter(entry.program, linkStatus) !== true) {
+        const log = typeof gl.getProgramInfoLog === 'function' ? gl.getProgramInfoLog(entry.program) : '';
+        throw compositePrewarmError('COMPOSITE_PREWARM_LINK_FAILED', `blur: program link failed: ${String(log || '')}`);
+      }
+      entry.complete = true;
+      state.remaining -= 1;
+    }
   }
+  if (!finishCompositePrewarmIfReady(gl, state)) {
+    throw compositePrewarmError(
+      'COMPOSITE_PREWARM_INVALID_HANDLE',
+      'composite prewarm failed to produce 8 linked program handles',
+    );
+  }
+}
+
+function scheduleCompositePrewarmTick(state) {
+  const id = state.setTimeoutFn(() => pollCompositePrewarm(state.gl, state), state.pollIntervalMs);
+  state.timerId = id;
+  if (id && typeof id.unref === 'function') id.unref();
 }
 
 function pollCompositePrewarm(gl, state) {
   state.timerId = null;
   if (state.consumed || state.status !== 'pending') return;
-  if (state.nowFn() - state.startedAt >= state.timeoutMs) {
-    cancelCompositePrewarm(gl, state, 'failed');
-    return;
-  }
   try {
-    if (advanceCompositePrewarm(gl, state) && state.status === 'pending') {
-      scheduleCompositePrewarmTick(gl, state);
+    if (state.nowFn() - state.startedAt >= state.timeoutMs) {
+      throw compositePrewarmError(
+        'COMPOSITE_PREWARM_TIMEOUT',
+        `composite prewarm timed out after ${state.timeoutMs} ms`,
+      );
     }
-  } catch {
-    cancelCompositePrewarm(gl, state, 'failed');
+    advanceCompositePrewarm(gl, state);
+    if (state.status === 'pending') scheduleCompositePrewarmTick(state);
+  } catch (err) {
+    const typed = asCompositePrewarmError(
+      err,
+      'COMPOSITE_PREWARM_POLL_FAILED',
+      'composite prewarm poll failed',
+    );
+    failCompositePrewarm(gl, state, typed);
   }
 }
 
 function takePrewarmedCompositeEntries(gl) {
   const state = COMPOSITE_PREWARM_STATES.get(gl);
-  if (!state || state.consumed) return null;
-  if (state.status === 'pending') {
-    try {
-      advanceCompositePrewarm(gl, state);
-    } catch {
-      cancelCompositePrewarm(gl, state, 'failed');
+  if (!state) {
+    if (COMPOSITE_PREWARM_ATTEMPTED.has(gl)) {
+      throw compositePrewarmError(
+        'COMPOSITE_PREWARM_STATE_LOST',
+        'composite prewarm state missing after prewarm was started on this context',
+      );
     }
-  }
-  if (state.status !== 'ready') {
-    if (state.status === 'pending') cancelCompositePrewarm(gl, state, 'failed');
     return null;
+  }
+  if (state.consumed) return null;
+  if (state.status === 'failed') {
+    throw state.error || compositePrewarmError('COMPOSITE_PREWARM_FAILED', 'composite prewarm failed');
+  }
+  try {
+    if (state.status === 'pending') {
+      advanceCompositePrewarm(gl, state);
+      if (state.status === 'pending' && state.nowFn() - state.startedAt >= state.timeoutMs) {
+        throw compositePrewarmError(
+          'COMPOSITE_PREWARM_TIMEOUT',
+          `composite prewarm timed out after ${state.timeoutMs} ms`,
+        );
+      }
+    }
+    if (state.status === 'failed') throw state.error;
+    if (state.status === 'pending') {
+      completePendingCompositePrewarmHandles(gl, state);
+    }
+    if (state.status !== 'ready') {
+      throw compositePrewarmError('COMPOSITE_PREWARM_NOT_READY', 'composite prewarm state is not ready for handoff');
+    }
+  } catch (err) {
+    const typed = asCompositePrewarmError(
+      err,
+      'COMPOSITE_PREWARM_HANDOFF_FAILED',
+      'composite prewarm handoff failed',
+    );
+    if (state.status !== 'failed') failCompositePrewarm(gl, state, typed);
+    throw state.error || typed;
   }
   const programsByKey = state.programsByKey;
   const entries = COMPOSITE_PROGRAM_SPECS.map(([key]) => ({ key, program: programsByKey[key] }));
   for (let i = 0; i < entries.length; i += 1) {
     if (!entries[i].program) {
-      cancelCompositePrewarm(gl, state, 'failed');
-      return null;
+      const typed = failCompositePrewarm(gl, state, compositePrewarmError(
+        'COMPOSITE_PREWARM_INVALID_HANDLE',
+        'composite prewarm ready state is missing a program handle',
+      ));
+      throw typed;
     }
   }
   state.consumed = true;
@@ -2407,118 +2650,183 @@ function takePrewarmedCompositeEntries(gl) {
 }
 
 function releaseCompositePrewarmRef(gl) {
-  try {
-    const state = COMPOSITE_PREWARM_STATES.get(gl);
-    if (!state || state.consumed) return;
-    state.refs -= 1;
-    if (state.refs <= 0) cancelCompositePrewarm(gl, state, 'cancelled');
-  } catch {
-    // best-effort cleanup on pipeline dispose
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return;
+  const state = COMPOSITE_PREWARM_STATES.get(gl);
+  if (!state || state.consumed) return;
+  if (state.status === 'failed') {
+    const cleanupError = cleanupCompositePrewarmHandles(state);
+    if (cleanupError !== null && state.error && state.error.cleanupError === undefined) {
+      state.error.cleanupError = cleanupError;
+    }
+    return;
   }
+  state.refs -= 1;
+  if (state.refs <= 0) {
+    state.status = 'cancelled';
+    const cleanupError = cleanupCompositePrewarmHandles(state);
+    COMPOSITE_PREWARM_STATES.delete(gl);
+    COMPOSITE_PREWARM_ATTEMPTED.delete(gl);
+    if (cleanupError !== null) throw cleanupError;
+  }
+}
+
+function validateCompositePrewarmOptions(options) {
+  if (options === undefined) return {};
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw compositePrewarmError('COMPOSITE_PREWARM_INVALID_OPTIONS', 'composite prewarm options must be an object');
+  }
+  if (options.timeoutMs !== undefined && !(typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0)) {
+    throw compositePrewarmError('COMPOSITE_PREWARM_INVALID_OPTIONS', 'composite prewarm timeoutMs must be a finite number > 0');
+  }
+  if (options.pollIntervalMs !== undefined && !(typeof options.pollIntervalMs === 'number' && Number.isFinite(options.pollIntervalMs) && options.pollIntervalMs > 0)) {
+    throw compositePrewarmError('COMPOSITE_PREWARM_INVALID_OPTIONS', 'composite prewarm pollIntervalMs must be a finite number > 0');
+  }
+  for (const key of ['now', 'setTimeoutFn', 'clearTimeoutFn']) {
+    if (options[key] !== undefined && typeof options[key] !== 'function') {
+      throw compositePrewarmError('COMPOSITE_PREWARM_INVALID_OPTIONS', `composite prewarm ${key} must be a function when provided`);
+    }
+  }
+  return options;
 }
 
 function startCompositePrewarm(gl, options = {}) {
-  try {
-    if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return false;
-    if (PROGRAM_CACHE.has(gl)) return false;
-    const existing = COMPOSITE_PREWARM_STATES.get(gl);
-    if (existing && !existing.consumed && (existing.status === 'pending' || existing.status === 'ready')) {
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) {
+    throw compositePrewarmError('COMPOSITE_PREWARM_INVALID_GL', 'composite prewarm requires a WebGL2 context object');
+  }
+  if (PROGRAM_CACHE.has(gl)) return false;
+  const existing = COMPOSITE_PREWARM_STATES.get(gl);
+  if (existing && !existing.consumed) {
+    if (existing.status === 'failed') {
+      throw existing.error || compositePrewarmError('COMPOSITE_PREWARM_FAILED', 'composite prewarm previously failed on this context');
+    }
+    if (existing.status === 'pending' || existing.status === 'ready') {
       existing.refs += 1;
       return true;
     }
-    if (COMPOSITE_PREWARM_ATTEMPTED.has(gl)) return false;
-    if (typeof gl.getExtension !== 'function') return false;
-    for (const method of ['createProgram', 'createShader', 'shaderSource', 'compileShader', 'attachShader', 'linkProgram', 'getProgramParameter']) {
-      if (typeof gl[method] !== 'function') return false;
-    }
-    for (let i = 0; i < COMPOSITE_PROGRAM_SPECS.length; i += 1) {
-      const spec = COMPOSITE_PROGRAM_SPECS[i];
-      if (typeof spec[1] !== 'string' || spec[1] === '' || typeof spec[2] !== 'string' || spec[2] === '') return false;
-    }
-    const opts = options && typeof options === 'object' ? options : {};
-    const timers = prewarmTimers();
-    const setTimeoutFn = typeof opts.setTimeoutFn === 'function' ? opts.setTimeoutFn : (timers && timers.setTimeoutFn);
-    const clearTimeoutFn = typeof opts.clearTimeoutFn === 'function' ? opts.clearTimeoutFn : (timers && timers.clearTimeoutFn);
-    if (typeof setTimeoutFn !== 'function' || typeof clearTimeoutFn !== 'function') return false;
+  }
+  if (COMPOSITE_PREWARM_ATTEMPTED.has(gl)) {
+    throw compositePrewarmError(
+      'COMPOSITE_PREWARM_FAILED',
+      'composite prewarm already failed or was invalidated on this context and cannot silently restart',
+    );
+  }
 
-    let ext = null;
-    try { ext = gl.getExtension('KHR_parallel_shader_compile'); } catch { ext = null; }
-    if (!ext || ext.COMPLETION_STATUS_KHR === undefined || ext.COMPLETION_STATUS_KHR === null) return false;
+  // Preflight validation: throws BEFORE registering state/ATTEMPTED and before
+  // creating any GL object or timer, so rejection leaves gl untouched.
+  const opts = validateCompositePrewarmOptions(options);
+  for (let m = 0; m < COMPOSITE_PREWARM_METHODS.length; m += 1) {
+    const method = COMPOSITE_PREWARM_METHODS[m];
+    if (typeof gl[method] !== 'function') {
+      throw compositePrewarmError(
+        'COMPOSITE_PREWARM_GL_METHOD_MISSING',
+        `composite prewarm requires WebGL method ${method}`,
+      );
+    }
+  }
+  for (let i = 0; i < COMPOSITE_PROGRAM_SPECS.length; i += 1) {
+    const spec = COMPOSITE_PROGRAM_SPECS[i];
+    if (typeof spec[1] !== 'string' || spec[1] === '' || typeof spec[2] !== 'string' || spec[2] === '') {
+      throw compositePrewarmError('COMPOSITE_PREWARM_INVALID_SHADER_SOURCE', 'composite prewarm shader source invariant violated');
+    }
+  }
+  const needsGlobalTimers = typeof opts.setTimeoutFn !== 'function' || typeof opts.clearTimeoutFn !== 'function';
+  const timers = needsGlobalTimers ? prewarmTimers() : null;
+  const setTimeoutFn = typeof opts.setTimeoutFn === 'function' ? opts.setTimeoutFn : timers.setTimeoutFn;
+  const clearTimeoutFn = typeof opts.clearTimeoutFn === 'function' ? opts.clearTimeoutFn : timers.clearTimeoutFn;
 
-    const state = {
-      gl,
-      status: 'pending',
-      consumed: false,
-      refs: 1,
-      programsByKey: Object.create(null),
-      entries: [],
-      shaders: [],
-      timerId: null,
-      remaining: COMPOSITE_PROGRAM_SPECS.length,
-      startedAt: 0,
-      timeoutMs: typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
-        ? opts.timeoutMs
-        : COMPOSITE_PREWARM_TIMEOUT_MS,
-      pollIntervalMs: typeof opts.pollIntervalMs === 'number' && Number.isFinite(opts.pollIntervalMs) && opts.pollIntervalMs > 0
-        ? opts.pollIntervalMs
-        : COMPOSITE_PREWARM_POLL_MS,
-      completionPname: ext.COMPLETION_STATUS_KHR,
-      nowFn: typeof opts.now === 'function' ? opts.now : prewarmNow,
-      setTimeoutFn,
-      clearTimeoutFn,
-    };
+  let ext = null;
+  try {
+    ext = gl.getExtension('KHR_parallel_shader_compile');
+  } catch (err) {
+    throw compositePrewarmError(
+      'COMPOSITE_PREWARM_KHR_UNAVAILABLE',
+      'composite prewarm: getExtension(KHR_parallel_shader_compile) failed',
+      err,
+    );
+  }
+  if (!ext || ext.COMPLETION_STATUS_KHR === undefined || ext.COMPLETION_STATUS_KHR === null) {
+    throw compositePrewarmError(
+      'COMPOSITE_PREWARM_KHR_UNAVAILABLE',
+      'composite prewarm requires KHR_parallel_shader_compile with COMPLETION_STATUS_KHR',
+    );
+  }
+
+  const state = {
+    gl,
+    status: 'pending',
+    consumed: false,
+    refs: 1,
+    error: null,
+    programsByKey: Object.create(null),
+    entries: [],
+    timerId: null,
+    remaining: COMPOSITE_PROGRAM_SPECS.length,
+    startedAt: 0,
+    timeoutMs: opts.timeoutMs !== undefined ? opts.timeoutMs : COMPOSITE_PREWARM_TIMEOUT_MS,
+    pollIntervalMs: opts.pollIntervalMs !== undefined ? opts.pollIntervalMs : COMPOSITE_PREWARM_POLL_MS,
+    completionPname: ext.COMPLETION_STATUS_KHR,
+    nowFn: typeof opts.now === 'function' ? opts.now : prewarmNow,
+    setTimeoutFn,
+    clearTimeoutFn,
+  };
+
+  // From here prewarm has started on gl: every failure is sticky fail-closed.
+  COMPOSITE_PREWARM_ATTEMPTED.add(gl);
+  COMPOSITE_PREWARM_STATES.set(gl, state);
+
+  try {
     state.startedAt = state.nowFn();
-    COMPOSITE_PREWARM_ATTEMPTED.add(gl);
-    COMPOSITE_PREWARM_STATES.set(gl, state);
-
-    try {
-      for (let i = 0; i < COMPOSITE_PROGRAM_SPECS.length; i += 1) {
-        const [key, fragmentSource, vertexSource] = COMPOSITE_PROGRAM_SPECS[i];
-        const program = gl.createProgram();
-        const entry = { key, program, complete: false };
-        state.entries.push(entry);
-        if (!program) throw new Error('prewarm createProgram returned null');
-        const vs = gl.createShader(enumOf(gl, 'VERTEX_SHADER'));
-        if (!vs) throw new Error('prewarm createShader vs returned null');
-        state.shaders.push(vs);
-        gl.shaderSource(vs, vertexSource);
-        gl.compileShader(vs);
-        const fs = gl.createShader(enumOf(gl, 'FRAGMENT_SHADER'));
-        if (!fs) throw new Error('prewarm createShader fs returned null');
-        state.shaders.push(fs);
-        gl.shaderSource(fs, fragmentSource);
-        gl.compileShader(fs);
-        gl.attachShader(program, vs);
-        gl.attachShader(program, fs);
-        gl.linkProgram(program);
+    for (let i = 0; i < COMPOSITE_PROGRAM_SPECS.length; i += 1) {
+      const [key, fragmentSource, vertexSource] = COMPOSITE_PROGRAM_SPECS[i];
+      const program = gl.createProgram();
+      const entry = { key, program, vs: null, fs: null, complete: false };
+      state.entries.push(entry);
+      if (!program) {
+        throw compositePrewarmError('COMPOSITE_PREWARM_CREATE_PROGRAM_FAILED', 'blur: program link failed: createProgram returned null');
       }
-      scheduleCompositePrewarmTick(gl, state);
-      return true;
-    } catch {
-      cancelCompositePrewarm(gl, state, 'failed');
-      return false;
+      const vs = gl.createShader(enumOf(gl, 'VERTEX_SHADER'));
+      if (!vs) {
+        throw compositePrewarmError('COMPOSITE_PREWARM_CREATE_SHADER_FAILED', 'blur: shader compile failed: createShader vs returned null');
+      }
+      entry.vs = vs;
+      gl.shaderSource(vs, vertexSource);
+      gl.compileShader(vs);
+      const fs = gl.createShader(enumOf(gl, 'FRAGMENT_SHADER'));
+      if (!fs) {
+        throw compositePrewarmError('COMPOSITE_PREWARM_CREATE_SHADER_FAILED', 'blur: shader compile failed: createShader fs returned null');
+      }
+      entry.fs = fs;
+      gl.shaderSource(fs, fragmentSource);
+      gl.compileShader(fs);
+      gl.attachShader(program, vs);
+      gl.attachShader(program, fs);
+      gl.linkProgram(program);
     }
-  } catch {
-    return false;
+    scheduleCompositePrewarmTick(state);
+    return true;
+  } catch (err) {
+    const typed = asCompositePrewarmError(
+      err,
+      'COMPOSITE_PREWARM_START_FAILED',
+      `composite prewarm posting failed: ${err && err.message ? err.message : String(err)}`,
+    );
+    failCompositePrewarm(gl, state, typed);
+    throw state.error;
   }
 }
 
-try {
-  Object.defineProperty(startCompositePrewarm, 'release', {
-    value: releaseCompositePrewarmRef,
-    enumerable: false,
-    configurable: true,
-    writable: false,
-  });
-  Object.defineProperty(createCompositePrograms, COMPOSITE_PREWARM_SYMBOL, {
-    value: startCompositePrewarm,
-    enumerable: false,
-    configurable: true,
-    writable: true,
-  });
-} catch {
-  // Fail-open: pipeline prewarm simply stays inactive.
-}
+Object.defineProperty(startCompositePrewarm, 'release', {
+  value: releaseCompositePrewarmRef,
+  enumerable: false,
+  configurable: true,
+  writable: false,
+});
+Object.defineProperty(createCompositePrograms, COMPOSITE_PREWARM_SYMBOL, {
+  value: startCompositePrewarm,
+  enumerable: false,
+  configurable: true,
+  writable: true,
+});
 
 function uniformLoc(gl, programs, key, name) {
   let map = programs.locations.get(key);
