@@ -317,3 +317,104 @@ test('gl-state-tracker alloc: proxied snapshots re-read VIEWPORT/SCISSOR_BOX eve
   assert.equal(env.gl.scissor.__airScissorProxyState, proxy, 'scissor proxy dispose marker stays intact');
   assert.deepEqual(env.errors, []);
 });
+
+test('gl-state-tracker alloc: 1000 tracked mutator calls forward exactly once with zero getParameter/isEnabled and zero immutable enum reads', () => {
+  const env = createMockGL({ defaultViewportWidth: 640, defaultViewportHeight: 480 });
+  const rawGl = env.gl;
+  for (const key of ['FRAMEBUFFER', 'DRAW_FRAMEBUFFER', 'READ_FRAMEBUFFER', 'TEXTURE_2D', 'TEXTURE0']) {
+    Object.defineProperty(rawGl, key, {
+      value: GL[key], writable: false, configurable: false, enumerable: true,
+    });
+  }
+
+  const N = 1000;
+  rawGl.pixelStorei = function mockPixelStorei() {};
+  const mutatorCalls = Object.create(null);
+  const rawImpls = Object.create(null);
+  const mutatorNames = [
+    'bindFramebuffer', 'viewport', 'scissor', 'useProgram', 'bindVertexArray',
+    'bindRenderbuffer', 'activeTexture', 'bindTexture', 'clearColor', 'enable',
+    'disable', 'blendFunc', 'blendFuncSeparate', 'blendEquation', 'blendEquationSeparate',
+    'deleteFramebuffer', 'pixelStorei', 'depthMask', 'depthFunc', 'cullFace', 'frontFace',
+    'colorMask', 'blendColor',
+  ];
+  for (const name of mutatorNames) {
+    if (typeof rawGl[name] !== 'function') rawGl[name] = function mockRawMutator() {};
+    const raw = rawGl[name];
+    assert.equal(typeof raw, 'function', `${name} exists on mock GL`);
+    rawImpls[name] = raw;
+    mutatorCalls[name] = 0;
+    rawGl[name] = function countedRawMutator() {
+      mutatorCalls[name] += 1;
+      return Reflect.apply(raw, this, arguments);
+    };
+  }
+
+  const queries = instrumentQueries(env);
+  const enumReads = Object.create(null);
+  const enumKeys = new Set(['FRAMEBUFFER', 'DRAW_FRAMEBUFFER', 'READ_FRAMEBUFFER', 'TEXTURE_2D', 'TEXTURE0']);
+  const gl = new Proxy(rawGl, {
+    get(target, key, receiver) {
+      if (enumKeys.has(key)) enumReads[key] = (enumReads[key] || 0) + 1;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+
+  snapshotTrackedGLState(gl);
+  for (const key of Object.keys(enumReads)) delete enumReads[key];
+  const beforeGetParameter = queries.total();
+  const beforeIsEnabled = queries.isEnabledCalls();
+  const beforeMutators = Object.assign(Object.create(null), mutatorCalls);
+
+  const prog = null;
+  const vao = env.gl.createVertexArray();
+  const rb = env.gl.createRenderbuffer();
+  const fbObj = env.gl.createFramebuffer();
+  const tex = env.createTexture();
+  for (let i = 0; i < N; i += 1) {
+    gl.bindFramebuffer(GL.FRAMEBUFFER, i % 2 === 0 ? null : fbObj);
+    gl.viewport(0, 0, 320 + (i % 16), 240);
+    gl.scissor(1, 2, 100, 50);
+    gl.useProgram(i % 2 === 0 ? null : prog);
+    gl.bindVertexArray(vao);
+    gl.bindRenderbuffer(GL.RENDERBUFFER, rb);
+    gl.activeTexture(GL.TEXTURE0);
+    gl.bindTexture(GL.TEXTURE_2D, tex);
+    gl.clearColor(0.1, 0.2, 0.3, 1);
+    gl.enable(GL.BLEND);
+    gl.disable(GL.DEPTH_TEST);
+    gl.blendFunc(GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA);
+    gl.blendFuncSeparate(GL.SRC_ALPHA, GL.ONE, GL.ONE_MINUS_SRC_ALPHA, GL.ZERO);
+    gl.blendEquation(GL.FUNC_ADD);
+    gl.blendEquationSeparate(GL.FUNC_ADD, GL.FUNC_SUBTRACT);
+    gl.deleteFramebuffer(null);
+    gl.pixelStorei(GL.UNPACK_ALIGNMENT, 4);
+    gl.depthMask(true);
+    gl.depthFunc(0x0203);
+    gl.cullFace(0x0405);
+    gl.frontFace(0x0901);
+    gl.colorMask(true, true, true, true);
+    gl.blendColor(0, 0, 0, 1);
+  }
+
+  assert.equal(queries.total() - beforeGetParameter, 0, '1000x23 tracked mutators issue ZERO getParameter calls');
+  assert.equal(queries.isEnabledCalls() - beforeIsEnabled, 0, '1000x23 tracked mutators issue ZERO isEnabled calls');
+  for (const name of mutatorNames) {
+    assert.equal(
+      mutatorCalls[name] - beforeMutators[name],
+      N,
+      `${name} reached underlying GL exactly N=${N} times`,
+    );
+  }
+  assert.equal(Object.keys(enumReads).length, 0, 'immutable enum constants are pre-resolved: zero Proxy get-trap enum reads');
+
+  for (let i = 0; i < 100; i += 1) {
+    snapshotTrackedGLState(gl);
+    snapshotPipelineGLState(gl);
+    snapshotLayerCompositorGLState(gl);
+  }
+  assert.equal(queries.total() - beforeGetParameter, 0, '300 post-mutation snapshots stay query-free');
+  assert.equal(queries.isEnabledCalls() - beforeIsEnabled, 0, '300 post-mutation snapshots skip isEnabled');
+  assert.equal(Object.keys(enumReads).length, 0, 'snapshots on immutable enum constants do zero Proxy get-trap enum reads');
+  assert.deepEqual(env.errors, []);
+});

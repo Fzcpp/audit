@@ -234,3 +234,39 @@ test('M886: untoggled/non-observable proxy keeps per-snapshot SCISSOR_BOX querie
   assert.equal(queries.viewport() - beforeSteadyVp, 0, 'same-tick steady viewport snapshots after re-seed are query-free');
   assert.deepEqual(env.errors, []);
 });
+
+test('M886: 1000 tracked mutator writes followed by snapshots issue zero extra getParameter and exact raw method counts', () => {
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  const gl = env.gl;
+  const queries = instrumentQueries(env);
+
+  let rawViewportCalls = 0;
+  let rawClearColorCalls = 0;
+  const rawViewport = gl.viewport;
+  const rawClearColor = gl.clearColor;
+  gl.viewport = function countedViewport() {
+    rawViewportCalls += 1;
+    return rawViewport.apply(this, arguments);
+  };
+  gl.clearColor = function countedClearColor() {
+    rawClearColorCalls += 1;
+    return rawClearColor.apply(this, arguments);
+  };
+
+  snapshotTrackedGLState(gl);
+  const beforeGetParam = queries.total();
+  const beforeVp = rawViewportCalls;
+  const beforeCc = rawClearColorCalls;
+
+  const N = 1000;
+  for (let i = 0; i < N; i += 1) {
+    gl.viewport(0, i % 5, 320, 240);
+    gl.clearColor(0.25, 0.5, 0.75, 1);
+    snapshotTrackedGLState(gl);
+  }
+  assert.equal(rawViewportCalls - beforeVp, N, 'wrapped viewport forwards exactly 1 raw GL call per invocation');
+  assert.equal(rawClearColorCalls - beforeCc, N, 'wrapped clearColor forwards exactly 1 raw GL call per invocation');
+  assert.equal(queries.total() - beforeGetParam, 0, '1000 interleaved mutator+snapshot cycles issue ZERO getParameter calls');
+  assert.deepEqual(gl.viewport ? snapshotTrackedGLState(gl).viewport : null, [0, (N - 1) % 5, 320, 240]);
+  assert.deepEqual(env.errors, []);
+});

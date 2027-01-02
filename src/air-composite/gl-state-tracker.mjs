@@ -140,6 +140,11 @@ function enumOf(gl, key) {
   if (!gl) return GL_FALLBACK[key];
   const kind = typeof gl;
   if (kind !== 'object' && kind !== 'function') return readEnumDirectly(gl, key);
+  const table = GL_ENUM_CACHE.get(gl);
+  if (table !== undefined) {
+    const hit = table[key];
+    if (hit !== undefined) return hit === GL_ENUM_DIRECT ? readEnumDirectly(gl, key) : hit;
+  }
   return enumFromTable(gl, enumTableOf(gl), key);
 }
 
@@ -845,7 +850,8 @@ function installStateWrappers(gl, state) {
       if (typeof original !== 'function') {
         throw trackerError('GLTRACKER_GL_METHOD_INVALID', `gl.${name} is present but not a function`, undefined);
       }
-      const wrapped = makeTrackedMutator(gl, state, original, update, PROXY_BINDING_MUTATORS.has(name));
+      const wrapped = makeFastMutatorByName(name, gl, state, original)
+        || makeTrackedMutator(gl, state, original, update, PROXY_BINDING_MUTATORS.has(name));
       try {
         gl[name] = wrapped;
       } catch (err) {
@@ -879,6 +885,235 @@ function installStateWrappers(gl, state) {
   return true;
 }
 
+function forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l) {
+  switch (n) {
+    case 0: return original.call(gl);
+    case 1: return original.call(gl, a);
+    case 2: return original.call(gl, a, b);
+    case 3: return original.call(gl, a, b, c);
+    case 4: return original.call(gl, a, b, c, d);
+    case 5: return original.call(gl, a, b, c, d, e);
+    case 6: return original.call(gl, a, b, c, d, e, f);
+    case 7: return original.call(gl, a, b, c, d, e, f, g);
+    case 8: return original.call(gl, a, b, c, d, e, f, g, h);
+    case 9: return original.call(gl, a, b, c, d, e, f, g, h, i);
+    case 10: return original.call(gl, a, b, c, d, e, f, g, h, i, j);
+    case 11: return original.call(gl, a, b, c, d, e, f, g, h, i, j, k);
+    default: {
+      const rest = [a, b, c, d, e, f, g, h, i, j, k, l];
+      rest.length = n < 12 ? n : 12;
+      for (let idx = 12; idx < n; idx += 1) rest.push(arguments[idx + 3]);
+      return original.apply(gl, rest);
+    }
+  }
+}
+
+function makeFastMutatorByName(name, gl, state, original) {
+  switch (name) {
+    case 'bindFramebuffer':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 2 ? original.call(gl, a, b) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        const fb = b === undefined ? null : b;
+        if (a === enumOf(gl, 'FRAMEBUFFER')) {
+          state.drawFb = fb;
+          state.readFb = fb;
+        } else if (a === enumOf(gl, 'DRAW_FRAMEBUFFER')) {
+          state.drawFb = fb;
+        } else if (a === enumOf(gl, 'READ_FRAMEBUFFER')) {
+          state.readFb = fb;
+        }
+        dropProxyViewportMemo(state);
+        dropProxyScissorMemo(state);
+        return result;
+      };
+    case 'viewport':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 4 ? original.call(gl, a, b, c, d) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        if (n >= 4) {
+          const x = Number(a);
+          const y = Number(b);
+          const w = Number(c);
+          const hgt = Number(d);
+          if (Number.isFinite(w) && Number.isFinite(hgt) && w >= 0 && hgt >= 0) {
+            storeQuadInPlace(state, 'viewport', x, y, w, hgt);
+          }
+        }
+        return result;
+      };
+    case 'scissor':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 4 ? original.call(gl, a, b, c, d) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        if (n >= 4) {
+          const x = Number(a);
+          const y = Number(b);
+          const w = Number(c);
+          const hgt = Number(d);
+          if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w) && Number.isFinite(hgt)) {
+            storeQuadInPlace(state, 'scissorBox', x, y, w, hgt);
+          }
+        }
+        return result;
+      };
+    case 'useProgram':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 1 ? original.call(gl, a) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        state.prog = a === undefined ? null : a;
+        return result;
+      };
+    case 'bindVertexArray':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 1 ? original.call(gl, a) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        state.vao = a === undefined ? null : a;
+        return result;
+      };
+    case 'bindRenderbuffer':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 2 ? original.call(gl, a, b) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        state.renderbuffer = b === undefined ? null : b;
+        return result;
+      };
+    case 'activeTexture':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 1 ? original.call(gl, a) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        if (typeof a === 'number' && Number.isFinite(a)) state.activeTex = a;
+        return result;
+      };
+    case 'bindTexture':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 2 ? original.call(gl, a, b) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        if (a === enumOf(gl, 'TEXTURE_2D')) {
+          const unit = state.activeTex === undefined ? enumOf(gl, 'TEXTURE0') : state.activeTex;
+          state.textures.set(unit, b === undefined ? null : b);
+        }
+        return result;
+      };
+    case 'clearColor':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 4 ? original.call(gl, a, b, c, d) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        if (n >= 4) storeQuadInPlace(state, 'clearColor', Number(a), Number(b), Number(c), Number(d));
+        return result;
+      };
+    case 'enable':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 1 ? original.call(gl, a) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        if (state.hasIsEnabled) state.caps.set(a, true);
+        return result;
+      };
+    case 'disable':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 1 ? original.call(gl, a) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        if (state.hasIsEnabled) state.caps.set(a, false);
+        return result;
+      };
+    case 'blendFunc':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 2 ? original.call(gl, a, b) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        setBlendFactors(state, a, b, a, b);
+        return result;
+      };
+    case 'blendFuncSeparate':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 4 ? original.call(gl, a, b, c, d) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        setBlendFactors(state, a, b, c, d);
+        return result;
+      };
+    case 'blendEquation':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 1 ? original.call(gl, a) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        setBlendEquation(state, a, a);
+        return result;
+      };
+    case 'blendEquationSeparate':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 2 ? original.call(gl, a, b) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        setBlendEquation(state, a, b);
+        return result;
+      };
+    case 'deleteFramebuffer':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 1 ? original.call(gl, a) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        if (a) {
+          if (state.drawFb === a) state.drawFb = null;
+          if (state.readFb === a) state.readFb = null;
+        }
+        dropProxyViewportMemo(state);
+        dropProxyScissorMemo(state);
+        return result;
+      };
+    case 'pixelStorei':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 2 ? original.call(gl, a, b) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        if (typeof a === 'number' && Number.isFinite(a)
+          && (typeof b === 'boolean' || (typeof b === 'number' && Number.isFinite(b)))) {
+          if (!(state.pixelStore instanceof Map)) state.pixelStore = new Map();
+          state.pixelStore.set(a, b);
+        }
+        return result;
+      };
+    case 'depthMask':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 1 ? original.call(gl, a) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        state.depthMask = Boolean(a);
+        return result;
+      };
+    case 'depthFunc':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 1 ? original.call(gl, a) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        state.depthFunc = a;
+        return result;
+      };
+    case 'cullFace':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 1 ? original.call(gl, a) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        state.cullFaceMode = a;
+        return result;
+      };
+    case 'frontFace':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 1 ? original.call(gl, a) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        state.frontFace = a;
+        return result;
+      };
+    case 'colorMask':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 4 ? original.call(gl, a, b, c, d) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        if (n >= 4) storeQuadInPlace(state, 'colorMask', Boolean(a), Boolean(b), Boolean(c), Boolean(d));
+        return result;
+      };
+    case 'blendColor':
+      return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+        const n = arguments.length;
+        const result = n === 4 ? original.call(gl, a, b, c, d) : forwardRest(n, original, gl, a, b, c, d, e, f, g, h, i, j, k, l);
+        if (n >= 4) storeQuadInPlace(state, 'blendColor', a, b, c, d);
+        return result;
+      };
+    default:
+      return null;
+  }
+}
+
 function queryQuad(gl, key) {
   return toQuad(safeGetParameter(gl, enumOf(gl, key)));
 }
@@ -898,7 +1133,8 @@ function adoptTransform(gl, state, field) {
     }
     const update = STATE_MUTATOR_BY_NAME.get(field.method);
     const value = queryQuad(gl, field.pname);
-    const wrapped = makeTrackedMutator(gl, state, original, update);
+    const wrapped = makeFastMutatorByName(field.method, gl, state, original)
+      || makeTrackedMutator(gl, state, original, update);
     try {
       gl[field.method] = wrapped;
     } catch (err) {
