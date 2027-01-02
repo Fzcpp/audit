@@ -53,16 +53,17 @@ test('documentImageResource returns null for broken entries (never a NaN resourc
   assert.equal(documentImageResource('a.png', { image: {}, width: -5, height: 10 }), null);
 });
 
-test('brokenImageFallbackSize degrades hostile dims to finite zero fallback', () => {
+test('brokenImageFallbackSize handles non-positive dims and propagates hostile getter errors without fallback', () => {
   assert.deepEqual(brokenImageFallbackSize({ width: 40, height: 20 }), { width: 40, height: 20, broken: false });
   assert.deepEqual(brokenImageFallbackSize({ naturalWidth: 12.9, naturalHeight: 8.1 }), { width: 12, height: 8, broken: false });
   assert.deepEqual(brokenImageFallbackSize({ width: 0, height: 0 }), { width: 0, height: 0, broken: true });
   assert.deepEqual(brokenImageFallbackSize({ width: NaN, height: Infinity }), { width: 0, height: 0, broken: true });
   assert.deepEqual(brokenImageFallbackSize(null), { width: 0, height: 0, broken: true });
   assert.deepEqual(brokenImageFallbackSize({}), { width: 0, height: 0, broken: true });
+  const hostileError = new Error('hostile');
   const throwing = {};
-  Object.defineProperty(throwing, 'width', { get() { throw new Error('hostile'); } });
-  assert.deepEqual(brokenImageFallbackSize(throwing), { width: 0, height: 0, broken: true });
+  Object.defineProperty(throwing, 'width', { get() { throw hostileError; } });
+  assert.throws(() => brokenImageFallbackSize(throwing), (err) => err === hostileError);
 });
 
 test('finiteImageSize clamps hostile components to finite fallbacks', () => {

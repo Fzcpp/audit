@@ -180,9 +180,9 @@ test('findMainCanvas preserves options precedence for findMainCanvas, canvasId a
   for (let i = 0; i < 10; i += 1) assert.equal(findMainCanvas(doc, {}), first);
   assert.equal(counter.qsaCount, beforeDefault, 'default cache is not polluted by custom options');
 
-  // Options that fail to match still fall back to the first canvas in document order.
+  // Missing canvasId falls back to the first canvas; unmatched canvasSelector returns null without fallback.
   assert.equal(findMainCanvas(doc, { canvasId: 'does-not-exist' }), first);
-  assert.equal(findMainCanvas(doc, { canvasSelector: '.does-not-exist' }), first);
+  assert.equal(findMainCanvas(doc, { canvasSelector: '.does-not-exist' }), null);
 });
 
 test('untrackable mock documents without dirty tracking fall back to uncached lookup safely', () => {

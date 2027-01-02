@@ -555,11 +555,23 @@ test('host resize events update the virtual window, fire resize listeners and sy
     options: {
       html,
       evaluator: evaluator.evaluate,
-      deps: { createAssembly: createStubAssemblyFactory({ skipLayout: true }) },
+      deps: {
+        createAssembly: createStubAssemblyFactory({
+          buildLayoutNodes() {
+            const vp = boot.viewport;
+            return new Map([
+              [boot.doc.documentElement, { x: 0, y: 0, w: vp.width, h: vp.height }],
+              [boot.doc.body, { x: 0, y: 0, w: vp.width, h: vp.height }],
+            ]);
+          },
+        }),
+      },
     },
   });
   try {
     await boot.init();
+    assert.equal(boot.doc.body.clientWidth, 0, 'no viewport root fallback before real layout capture');
+    boot.render(16);
     assert.equal(boot.doc.body.clientWidth, 800);
     hostBundle.emitResize({ width: 320, height: 200, dpr: 2 });
     assert.deepEqual(boot.viewport, { width: 320, height: 200, dpr: 2 });
