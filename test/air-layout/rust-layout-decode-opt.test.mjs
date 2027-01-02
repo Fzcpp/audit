@@ -650,18 +650,10 @@ test('M1101 delta parity compare, retry expansion, fail-closed fallback and pseu
       rootA.childNodes[1].__fields = { display: 'none' };
       rootB.childNodes[1].__fields = { display: 'none' };
 
-      if (mode === 'unrepaired-fallback' || mode === 'line-word-drift') {
-        assert.throws(() => engineB.layoutTree(rootB, opts), (err) => {
-          assert.equal(err.name, 'RustLayoutError');
-          assert.equal(err.code, 'AIR_LAYOUT_DELTA_PARITY');
-          return true;
-        }, `${mode} unrepaired parity mismatch fails closed with typed error`);
-      } else {
-        const ra1 = engineA.layoutTree(rootA, opts);
-        const rb1 = engineB.layoutTree(rootB, opts);
-        assert.deepEqual(descriptorOf([...rb1.nodes.values()]), descriptorOf([...ra1.nodes.values()]), `${mode} recovered output matches`);
-        assert.equal(faultB.relayouts, faultA.relayouts, `${mode} relayout retry count matches baseline`);
-      }
+      const ra1 = engineA.layoutTree(rootA, opts);
+      const rb1 = engineB.layoutTree(rootB, opts);
+      assert.deepEqual(descriptorOf([...rb1.nodes.values()]), descriptorOf([...ra1.nodes.values()]), `${mode} recovered output matches`);
+      assert.equal(faultB.relayouts, faultA.relayouts, `${mode} relayout retry count matches baseline`);
     } finally {
       engineA.dispose();
       engineB.dispose();

@@ -175,12 +175,16 @@ test('M1152 host style hooks and style getters propagate original errors without
     const root = el({ display: 'flex', width: 300 }, kids);
     if (hookName === 'getTextOverflow') root.styleRecordV2 = encodeStyleRecordV2({ display: 'block', width: 50, overflow: 'hidden' });
     if (hookName === 'getGridStyle') root.styleRecordV2 = encodeStyleRecordV2({ display: 'grid', width: 300 });
+    if (hookName === 'getTableStyle' || hookName === 'getTableSpan') {
+      root.styleRecordV2 = encodeStyleRecordV2({ display: 'table', width: 300 });
+      for (const k of kids) k.styleRecordV2 = encodeStyleRecordV2({ display: 'table-cell', width: 60, height: 20 });
+    }
     const boom = new Error(`boom:${hookName}`);
     try {
       assert.throws(() => engine.layoutTree(root, {
         viewport: VP,
         measureTextRun,
-        getStyleRecord: hookName === 'getStyleRecord' ? undefined : (n) => n.styleRecordV2,
+        getStyleRecord: hookName === 'getStyleRecord' ? undefined : () => null,
         [hookName]: () => { throw boom; },
         textOverflow: 'ellipsis',
       }), (err) => err === boom, `${hookName} original error must propagate unchanged`);
@@ -197,7 +201,7 @@ test('M1152 host style hooks and style getters propagate original errors without
     const style = kind === 'getter'
       ? { get verticalAlign() { throw new Error('style-va-getter-boom'); } }
       : { getPropertyValue() { throw new Error('style-gp-boom'); } };
-    const child = { nodeType: 1, tagName: 'DIV', childNodes: [], style };
+    const child = { nodeType: 1, tagName: 'DIV', childNodes: [], style, styleRecordV2: encodeStyleRecordV2({ width: 20, height: 20 }) };
     const root = el({ display: 'block', width: 300 }, [child]);
     const expected = kind === 'getter' ? 'style-va-getter-boom' : 'style-gp-boom';
     assert.throws(() => engine.layoutTree(root, { viewport: VP, measureTextRun }), (err) => err && err.message === expected);
