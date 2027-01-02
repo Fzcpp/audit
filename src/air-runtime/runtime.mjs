@@ -350,13 +350,7 @@ function stickySolverOf(result) {
   if (!result || typeof result !== 'object') return null;
   const sideBand = result.sticky;
   if (!sideBand || typeof sideBand !== 'object') return null;
-  let solver = null;
-  try {
-    solver = sideBand[STICKY_SOLVER_SYMBOL];
-  } catch (stickySolverReadError) {
-    if (isTypedKernelFault(stickySolverReadError)) throw stickySolverReadError;
-    solver = null;
-  }
+  const solver = sideBand[STICKY_SOLVER_SYMBOL];
   if (solver && solver.available === true && typeof solver.solve === 'function') return solver;
   return null;
 }
@@ -737,8 +731,6 @@ function fingerprintPlanValue(value, depth = 0, trail = null) {
       }
       out = `o{${parts.join(',')}}`;
     }
-  } catch (_fingerprintError) {
-    out = null;
   } finally {
     seen.delete(value);
   }
@@ -798,33 +790,29 @@ function resourceSignatureOf(resourceMap) {
     parts.push(`${text.length}:${text}=${signature}`);
     return true;
   };
-  try {
-    if (resourceMap instanceof Map) {
-      for (const [key, raw] of resourceMap) {
-        if (!addEntry(key, raw)) return null;
-      }
-    } else if (Array.isArray(resourceMap) || (ArrayBuffer.isView(resourceMap) && typeof resourceMap.length === 'number')) {
-      for (let i = 0; i < resourceMap.length; i += 1) {
-        if (!addEntry(i, resourceMap[i])) return null;
-      }
-    } else {
-      const bySrc = resourceMap.bySrc && typeof resourceMap.bySrc === 'object' ? resourceMap.bySrc : null;
-      if (bySrc) {
-        const byKeys = Object.keys(bySrc).sort();
-        for (const key of byKeys) {
-          if (!addEntry(`bySrc:${key}`, bySrc[key])) return null;
-        }
-      }
-      const keys = Object.keys(resourceMap).sort();
-      for (const key of keys) {
-        if (key === 'svgResourceOf' || key === 'getSvgResource') continue;
-        const raw = resourceMap[key];
-        if (typeof raw === 'function') continue;
-        if (!addEntry(key, raw)) return null;
+  if (resourceMap instanceof Map) {
+    for (const [key, raw] of resourceMap) {
+      if (!addEntry(key, raw)) return null;
+    }
+  } else if (Array.isArray(resourceMap) || (ArrayBuffer.isView(resourceMap) && typeof resourceMap.length === 'number')) {
+    for (let i = 0; i < resourceMap.length; i += 1) {
+      if (!addEntry(i, resourceMap[i])) return null;
+    }
+  } else {
+    const bySrc = resourceMap.bySrc && typeof resourceMap.bySrc === 'object' ? resourceMap.bySrc : null;
+    if (bySrc) {
+      const byKeys = Object.keys(bySrc).sort();
+      for (const key of byKeys) {
+        if (!addEntry(`bySrc:${key}`, bySrc[key])) return null;
       }
     }
-  } catch (_resourceSignatureError) {
-    return null;
+    const keys = Object.keys(resourceMap).sort();
+    for (const key of keys) {
+      if (key === 'svgResourceOf' || key === 'getSvgResource') continue;
+      const raw = resourceMap[key];
+      if (typeof raw === 'function') continue;
+      if (!addEntry(key, raw)) return null;
+    }
   }
   parts.sort();
   return `res{${parts.join(';')}}`;
@@ -883,8 +871,6 @@ function isDeeplyFrozenSideTablesOnce(value, trail) {
         }
       }
     }
-  } catch (_deepFrozenScanError) {
-    ok = false;
   } finally {
     seen.delete(value);
   }
@@ -1368,11 +1354,7 @@ export function planBackdropDrawSegments(plan, options = undefined) {
     current.drawItems.push({ item, fullIndex: i });
   }
   segments.push(current);
-  try {
-    return mergeSafeBackdropSegments(plan, segments);
-  } catch {
-    return segments;
-  }
+  return mergeSafeBackdropSegments(plan, segments);
 }
 
 // M765: derive the renderer draw view for one pre-draw segment. Mirrors
@@ -1804,11 +1786,7 @@ function canonicalSideValue(value) {
   if (kind === 'number') return 'd' + (Number.isNaN(value) ? 'NaN' : String(value));
   if (kind === 'boolean') return value ? 'b1' : 'b0';
   if (kind !== 'object') return null;
-  try {
-    return 'j' + JSON.stringify(value);
-  } catch (_sideJsonError) {
-    return null;
-  }
+  return 'j' + JSON.stringify(value);
 }
 
 // CSS computed longhands that only paint (or hit-test) and never feed box geometry.
@@ -1839,113 +1817,85 @@ function isPaintOnlySideProperty(prop) {
 
 function styleRecordLayoutSignature(record) {
   if (!record || typeof record !== 'object') return null;
-  try {
-    let out = '';
-    if (isV1StyleRecordShaped(record)) return null;
-    const plainSig = canonicalSideValue(record);
-    if (plainSig === null) return null;
-    out = plainSig;
-    // M1441 min/max-width/height math decompositions travel on the declared
-    // typed side channel (resolver side entry + record.mathLengthDecomps) and
-    // drive layout clamping; M790 text-overflow and M926 side bypass fields may
-    // live as direct style fields on host records.
-    try {
-      const attached = record.mathLengthDecomps;
-      if (attached !== undefined && attached !== null) {
-        const attachedText = canonicalSideValue(attached);
-        if (attachedText === null) return null;
-        out += '|m:' + attachedText;
-      }
-    } catch (_attachedError) {
-      return null;
-    }
-    // Fail closed on any record still carrying the banned hidden channel: an
-    // untrusted record keeps the conservative full-layout path.
-    try {
-      if ('__airMathLengths' in record) return null;
-    } catch (_bannedChannelError) {
-      return null;
-    }
-    for (const key of RECORD_LAYOUT_FIELD_KEYS) {
-      let value;
-      try { value = record[key]; } catch (_fieldError) { return null; }
-      if (value === undefined || value === null) continue;
-      const text = canonicalSideValue(value);
-      if (text === null) return null;
-      out += '|' + key + ':' + text;
-    }
-    return out;
-  } catch (_recordError) {
-    return null;
+  let out = '';
+  if (isV1StyleRecordShaped(record)) return null;
+  const plainSig = canonicalSideValue(record);
+  if (plainSig === null) return null;
+  out = plainSig;
+  // M1441 min/max-width/height math decompositions travel on the declared
+  // typed side channel (resolver side entry + record.mathLengthDecomps) and
+  // drive layout clamping; M790 text-overflow and M926 side bypass fields may
+  // live as direct style fields on host records.
+  const attached = record.mathLengthDecomps;
+  if (attached !== undefined && attached !== null) {
+    const attachedText = canonicalSideValue(attached);
+    if (attachedText === null) return null;
+    out += '|m:' + attachedText;
   }
+  // Fail closed on any record still carrying the banned hidden channel: an
+  // untrusted record keeps the conservative full-layout path.
+  if ('__airMathLengths' in record) return null;
+  for (const key of RECORD_LAYOUT_FIELD_KEYS) {
+    const value = record[key];
+    if (value === undefined || value === null) continue;
+    const text = canonicalSideValue(value);
+    if (text === null) return null;
+    out += '|' + key + ':' + text;
+  }
+  return out;
 }
 
 function sideLayoutSignature(node, resolver) {
-  let entry;
-  try {
-    entry = resolver._lookupSideEntry(node);
-  } catch (_lookupError) {
-    return null;
-  }
+  const entry = resolver._lookupSideEntry(node);
   if (!entry || typeof entry !== 'object') return null;
-  try {
-    const parts = [];
-    const effective = entry.effective;
-    if (effective && typeof effective.forEach === 'function' && typeof effective.get === 'function') {
-      const keys = [];
-      effective.forEach((_value, key) => { keys.push(String(key)); });
-      keys.sort();
-      for (const key of keys) {
-        if (isPaintOnlySideProperty(key)) continue;
-        const value = effective.get(key);
-        if (value === undefined) continue;
-        const text = canonicalSideValue(value);
-        if (text === null) return null;
-        parts.push(key + '=' + text);
-      }
-    } else if (effective !== undefined && effective !== null) {
-      return null;
-    }
-    const sideFields = [
-      ['fb', entry.flexBasis], ['gs', entry.gridStyle], ['ts', entry.tableStyle],
-      ['ma', entry.marginAuto], ['ci', entry.contentInfo], ['cl', entry.calcLengths],
-      ['ml', entry.mathLengthDecomps],
-      ['cr', entry.counterReset], ['cs', entry.counterSet], ['cni', entry.counterIncrement],
-      ['ws', entry.whiteSpace], ['wb', entry.wordBreak], ['ow', entry.overflowWrap],
-    ];
-    for (const [tag, value] of sideFields) {
-      const text = canonicalSideValue(value);
-      if (text === null) return null;
-      parts.push(tag + '=' + text);
-    }
-    return parts.join(';');
-  } catch (_sideError) {
-    return null;
-  }
-}
-
-function nodeLayoutAttributeSignature(node) {
-  try {
-    const parts = [];
-    if (typeof node.getAttribute === 'function') {
-      for (const name of LAYOUT_ATTR_NAMES) {
-        let value;
-        try { value = node.getAttribute(name); } catch (_attrError) { value = null; }
-        if (value !== null && value !== undefined) parts.push(name + '=' + String(value));
-      }
-    }
-    for (const key of LAYOUT_NODE_EXTRA_KEYS) {
-      let value;
-      try { value = node[key]; } catch (_extraError) { value = undefined; }
-      if (value === undefined || value === null) continue;
+  const parts = [];
+  const effective = entry.effective;
+  if (effective && typeof effective.forEach === 'function' && typeof effective.get === 'function') {
+    const keys = [];
+    effective.forEach((_value, key) => { keys.push(String(key)); });
+    keys.sort();
+    for (const key of keys) {
+      if (isPaintOnlySideProperty(key)) continue;
+      const value = effective.get(key);
+      if (value === undefined) continue;
       const text = canonicalSideValue(value);
       if (text === null) return null;
       parts.push(key + '=' + text);
     }
-    return parts.join(',');
-  } catch (_attrSignatureError) {
+  } else if (effective !== undefined && effective !== null) {
     return null;
   }
+  const sideFields = [
+    ['fb', entry.flexBasis], ['gs', entry.gridStyle], ['ts', entry.tableStyle],
+    ['ma', entry.marginAuto], ['ci', entry.contentInfo], ['cl', entry.calcLengths],
+    ['ml', entry.mathLengthDecomps],
+    ['cr', entry.counterReset], ['cs', entry.counterSet], ['cni', entry.counterIncrement],
+    ['ws', entry.whiteSpace], ['wb', entry.wordBreak], ['ow', entry.overflowWrap],
+  ];
+  for (const [tag, value] of sideFields) {
+    const text = canonicalSideValue(value);
+    if (text === null) return null;
+    parts.push(tag + '=' + text);
+  }
+  return parts.join(';');
+}
+
+function nodeLayoutAttributeSignature(node) {
+  const parts = [];
+  if (typeof node.getAttribute === 'function') {
+    for (const name of LAYOUT_ATTR_NAMES) {
+      const value = node.getAttribute(name);
+      if (value !== null && value !== undefined) parts.push(name + '=' + String(value));
+    }
+  }
+  for (const key of LAYOUT_NODE_EXTRA_KEYS) {
+    const value = node[key];
+    if (value === undefined || value === null) continue;
+    const text = canonicalSideValue(value);
+    if (text === null) return null;
+    parts.push(key + '=' + text);
+  }
+  return parts.join(',');
 }
 
 // Combined layout-input signature for one element. Returns null when the node
@@ -1954,15 +1904,11 @@ function nodeLayoutAttributeSignature(node) {
 function nodeLayoutFingerprint(node, record, resolver) {
   if (!node || typeof node !== 'object' || node.nodeType !== 1) return null;
   if (!resolver || typeof resolver !== 'object' || typeof resolver._lookupSideEntry !== 'function') return null;
-  try {
-    if (Array.isArray(resolver._pseudoRules) && resolver._pseudoRules.length > 0) return null;
-    const pseudoMap = resolver._pseudoCache && typeof resolver._pseudoCache.get === 'function'
-      ? resolver._pseudoCache.get(node)
-      : null;
-    if (pseudoMap && typeof pseudoMap.size === 'number' && pseudoMap.size > 0) return null;
-  } catch (_pseudoRuleError) {
-    return null;
-  }
+  if (Array.isArray(resolver._pseudoRules) && resolver._pseudoRules.length > 0) return null;
+  const pseudoMap = resolver._pseudoCache && typeof resolver._pseudoCache.get === 'function'
+    ? resolver._pseudoCache.get(node)
+    : null;
+  if (pseudoMap && typeof pseudoMap.size === 'number' && pseudoMap.size > 0) return null;
   const recordSig = styleRecordLayoutSignature(record);
   if (recordSig === null) return null;
   const sideSig = sideLayoutSignature(node, resolver);
