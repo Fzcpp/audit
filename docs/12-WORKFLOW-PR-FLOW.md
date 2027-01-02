@@ -396,3 +396,21 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 - **未测量与窗口有效性**：未测量字段保持 `null`、严禁填 `0`；`windowValid=false` 的 smoke/参考窗绝不升格为正式门结论；模板/组件级预热禁令（ADR-012/ADR-025）与 golden 只来自原版 Chrome 等硬边界不变。
 - **里程碑未通过状态不变**：在正式门真实跑通前，**M1 / M2 / M3 / L3 / L4 一律维持「未通过 / 未验（NOT-passed）」现状表述**，不得因「硬门后置」写成已通过或豁免验收。
 - **不虚报 CI/PR 检查与凭据安全**：Tower 日常直推不运行 `scope-guard`/`directed-tests`/`kernel-gate`，严禁写成已运行或通过；严禁把 token/私钥写入仓库文件、持久 remote URL 或输出；严禁向 `Fzcpp/audit` 强推（`--force`）。
+
+### 10.6 零容错零回退与 100% 终态收口评审/合并门（ADR-037，2027-01-02 用户指令）
+
+用户原话（2027-01-02）【用户裁决】：「咱们不要任何容错性，不要任何防御性回退。你提到的这些问题，都要解决，咱们要百分百最终形态！」完整条款以 [`DECISIONS.md`](DECISIONS.md) **ADR-037** 为单一事实源，执行摘要见 [`../AGENTS.md`](../AGENTS.md) **§1C**。本节规定 ADR-037 清理任务在 Tower 独立评审（`tower.review`）与合并门上的硬约束（GitHub PR 可选路径同样适用）：
+
+1. **评审阻塞面补充（ADR-037 任务必须 block 的情形）**：在 §10.1 第 5 条四类阻塞面（① 架构偏离 ② 数据完整性 ③ 内存安全 ④ ABI 契约）之内并针对 ADR-037 清理任务强化执行，reviewer 发现以下任一情形**必须阻塞合并（block）**：
+   - **新增或残留应删的 fallback / 吞错容错**：新引入或在该任务应清理范围内继续保留 `catch {}`、`catch { return fallback; }`、`catch { /* best-effort */ }` 等吞错后继续/返回兜底值的写法，或保留/新增双路径回退（shader prelink 失败/超时回退同步 `compileShaderProgram`、composite prewarm 未 ready 取消后回退 `compileAndLinkCompositePrograms`、air-adapter legacy delete-on-finish parallel-link warmup bridge 回退、旧格式/旧 ABI/旧 decoder 兼容回退、契约规定具体类型处的 custom-object `.get` 兼容回退），或为已迁入 Rust 持久核心的路径保留/新增 **JS fallback 副本实现**。
+   - **违反允许的 `try` 模式或错误通道契约**：把异常吞成 `null`/`false`/空数组/降级像素继续跑，而不是 `try { ... } finally { ... }` 确定性清理或 `catch (err) { ...最小确定性清理...; throw err; }`（或包装成带 `cause` 的 typed error 重抛）；shader 编译/链接失败、wasm ABI/export 不符、必需 font/texture/sidecar 缺失或损坏、非预期 GL 异常未以 typed error（带 `code`/`cause`）走到文档化错误通道、出现静默降级像素或伪造成功/ready。
+   - **误删显式 fail-closed 校验**：误删 `boot.mjs` `LEGACY_BOOT_OPTION_KEYS` 等退役 mode knob 的入口拒绝、ABI 5 / `0x7ffffffe` caps 或未知 capability 位拒绝、显式类型/契约校验（显式 fail-closed 校验必须保留，删的是回退路径）。
+   - **scope / 波次纪律违规**：改动超出 mission `Scope`（含未获授权改 `src/`/`crates/`/`tools/`/`test/` 或跨 scope 代改文档台账）、违反单条 Rust cargo 线、裸跑 `node --test`/`npm test` 绕过 `safe-node-test.mjs` 全局 4 槽闸、worker 自行 `git push`、未核实依赖就物理删除非运行时历史资产。
+   - **误删 CI / 自动化 / 看板在用输入**：删除外层 `lowpoly-game` deploy/`build-site` 自动化、audit auto-sync、`kernel-gate`/`check-core` 等 CI 必需脚本/工作流输入，或 `audit-lab` 看板消费的输入，而未在同一协调步骤原子更新全部引用并验证。
+2. **过时回退 pin 测试必须同一 commit 更新/删除**：
+   - ADR-037 **显式取代**「测试 pin 锁住回退/fail-open 代码就保留该代码」的任何早期惯例。对明确在 ADR-037 下立项的清理 mission，凡函数体 sha256、source slice 匹配、call count 计数或 fail-open/fallback 行为断言锁定了本次移除的回退/容错行为，**必须在同一个 commit 中删除该过时测试或改写为断言 typed fail-closed 错误**（断言错误类型/`code` 及失败时不产出降级结果）。
+   - **不允许的折中**：保留回退代码迁就旧测试；把代码与测试 pin 拆到两个独立提交造成中间态必红；把 obsolete fallback-pin 测试改 `skip`/`todo` 或按 ADR-032 留红挂账到稳定化（ADR-032 迁移期允许回归**只**适用于未锁定被删回退的其余终态契约测试）。
+   - **pin 文件不在 `Scope` 内时的处理**：若锁定回退的测试文件不在当前 mission `Scope` 内，worker 不得越界改文件、也不得为躲 pin 保留回退——必须在开工/发现时通过 `tower.send` 请求 Chief 扩充 `Scope` 或由 Chief 协调同批原子提交；reviewer 对「代码已删回退但对应 pin 测试未在同一提交同步」的残缺交付同样 block。
+   - **scope 外 pin 不变**：ADR-037 清理 scope 之外的 ABI / contract / memory pins 继续按原规则严格执行。
+3. **非运行时资产清理与文档白名单门禁**：物理删除 `prototypes/`、历史 `reports/`、早期 `tools/`（`m0`/`m0b`/`m1`/`m2`/`m3`/`mountir`/`lk2` 等）、死 oracle 或过时迁移 pin 测试前，交付报告必须附依赖核验证据（全仓 `git grep`、workflow/`tools/pr-gate` 映射、外层 `build-site`/deploy/auto-sync 只读核对、`audit-lab` 看板收集输入核对）；文档 `09`/`11` 等更新由获 scope 授权的后续文档波次如实完成，普通 worker 不越界代写。任何任务均不得新增未登记的 `docs/*.md` 文件，严格保持 16 篇 `docs/*.md` 白名单（见 `AGENTS.md` §1「单一事实源」）。文档/白名单改动仍跑 gated `test/smoke.test.mjs`（`SAFE_TEST_MAX_SEC=90 node D:/Projects2027/lowpoly-game/out/safe-node-test.mjs test/smoke.test.mjs`）与 `git diff --check`。
+4. **不变红线与日常合并链路**：模型继续全员显式 `Unsee/kimi-k3.2-flash`（ADR-036，§10.4）；本机 21.4 GB 主机并发按 `AGENTS.md` §5B 第 5 条持续 **10–14**、硬上限 **16**（ADR-035 的 32 在本机仅作理论参考）+ 全局 4 槽测试闸 + 单 cargo 线 + `safe-node-test.mjs` 唯一测试入口；诚实红线（§10.5）不变——`windowValid=false` 绝不升格正式窗、未测保持 `null` 不填 `0`、**M1/M2/M3/L3/L4 仍全部未通过/未验、L4 未测量**。诚实预期同样写入评审口径：移除容错后非契约/损坏环境显式抛 typed error 是**预期终态行为**，不得以此为由要求或重新塞回回退代码；但若在符合契约的正常环境触发报错，应按真实 bug 修根因。日常合并链路不变：worker 按 scope `git add <显式路径>` + commit 不 push → `tower.review` → `tower.merge` 入本地 `audit-tower-base` → Chief 直推 `audit-tower-base:main` 到 `https://github.com/Fzcpp/audit.git`（§10.2，不虚报 GitHub PR 必需检查）。
