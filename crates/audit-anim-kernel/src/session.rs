@@ -12,13 +12,14 @@
 //! `sample` leaves the previous side tables/outputs untouched and only
 //! updates `last_status`.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use audit_ust1::Ust1Document;
 
 use crate::anim::{decode_all_animation_rows, AnimationStyle};
 use crate::key1::{decode_key1_words, KeyframesBlob};
-use crate::output::{apply_overrides, bytes_to_words, words_to_bytes};
+use crate::output::{apply_overrides, words_to_bytes};
 use crate::sample::{AnimOverrides, SampleContext};
 use crate::style_row::{decode_style_row, STYLE_STRIDE_WORDS};
 use crate::transition::{
@@ -46,6 +47,20 @@ pub const SAMPLE_FLAGS_KNOWN: u32 =
     SAMPLE_FLAG_ANIMATIONS | SAMPLE_FLAG_TRANSITIONS | SAMPLE_FLAG_CONTEXT | SAMPLE_FLAG_METADATA;
 #[cfg(not(feature = "anim-v2"))]
 pub const SAMPLE_FLAGS_KNOWN: u32 = SAMPLE_FLAG_ANIMATIONS | SAMPLE_FLAG_TRANSITIONS;
+
+#[derive(Default)]
+struct SampleScratch {
+    doc: Option<Ust1Document>,
+    styles: Vec<u32>,
+    words: Vec<u32>,
+    #[cfg(feature = "anim-v2")]
+    elapsed: Vec<Option<f64>>,
+}
+
+thread_local! {
+    static SAMPLE_SCRATCH: RefCell<SampleScratch> =
+        RefCell::new(SampleScratch::default());
+}
 
 #[derive(Debug, Default)]
 pub struct KernelSession {
@@ -193,7 +208,6 @@ impl KernelSession {
         for entry in &context.pause_elapsed {
             pause_by_node[entry.node_row as usize].push((entry.record_index, entry.elapsed_ms));
         }
-        let now_ms = time_ms - context.start_ms;
         let transitions_enabled = flags & SAMPLE_FLAG_TRANSITIONS != 0;
         // Snapshot the persistent transition registry: any later failure
         // (style row decode, override application, side-table re-encode)
@@ -226,8 +240,131 @@ impl KernelSession {
             return STATUS_OK;
         }
 
-        let mut out_doc = doc.clone();
-        let mut out_styles: Vec<u32> = Vec::with_capacity(node_list.len() * STYLE_STRIDE_WORDS);
+        let mut registry_slot = Some(registry);
+        let scratch_result = SAMPLE_SCRATCH.with(|cell| {
+            let Ok(mut guard) = cell.try_borrow_mut() else {
+                return None;
+            };
+            let SampleScratch {
+                doc: doc_slot,
+                styles: scratch_styles,
+                words: scratch_words,
+                #[cfg(feature = "anim-v2")]
+                elapsed: scratch_elapsed,
+            } = &mut *guard;
+            match doc_slot.as_mut() {
+                Some(existing) => existing.clone_from(doc),
+                None => *doc_slot = Some(doc.clone()),
+            }
+            let out_doc = doc_slot.as_mut().expect("scratch doc initialized");
+            let reg = registry_slot.as_mut().expect("registry slot available");
+            let dirty = match Self::run_sample_nodes(
+                &self.animation_rows,
+                self.keyframes.as_ref(),
+                time_ms,
+                styles,
+                flags,
+                doc,
+                &context,
+                &node_list,
+                #[cfg(feature = "anim-v2")]
+                &pause_by_node,
+                reg,
+                out_doc,
+                scratch_styles,
+                #[cfg(feature = "anim-v2")]
+                scratch_elapsed,
+            ) {
+                Ok(dirty) => dirty,
+                Err(code) => {
+                    self.last_status = code;
+                    return Some(code);
+                }
+            };
+            Some(Self::commit_sample_output(
+                out_doc,
+                dirty,
+                scratch_styles,
+                scratch_words,
+                reg,
+                &mut self.registry,
+                &mut self.styles_out,
+                &mut self.styles_count,
+                &mut self.side_tables_out,
+                &mut self.last_status,
+                transitions_enabled,
+                node_list.len(),
+            ))
+        });
+        if let Some(code) = scratch_result {
+            return code;
+        }
+
+        let mut scratch_registry = registry_slot.take().expect("registry slot available");
+        let mut fallback_doc = doc.clone();
+        let mut fallback_styles: Vec<u32> =
+            Vec::with_capacity(node_list.len() * STYLE_STRIDE_WORDS);
+        let mut fallback_words: Vec<u32> = Vec::new();
+        #[cfg(feature = "anim-v2")]
+        let mut fallback_elapsed: Vec<Option<f64>> = Vec::new();
+        let dirty = match Self::run_sample_nodes(
+            &self.animation_rows,
+            self.keyframes.as_ref(),
+            time_ms,
+            styles,
+            flags,
+            doc,
+            &context,
+            &node_list,
+            #[cfg(feature = "anim-v2")]
+            &pause_by_node,
+            &mut scratch_registry,
+            &mut fallback_doc,
+            &mut fallback_styles,
+            #[cfg(feature = "anim-v2")]
+            &mut fallback_elapsed,
+        ) {
+            Ok(dirty) => dirty,
+            Err(code) => return fail(self, code),
+        };
+        Self::commit_sample_output(
+            &fallback_doc,
+            dirty,
+            &mut fallback_styles,
+            &mut fallback_words,
+            &mut scratch_registry,
+            &mut self.registry,
+            &mut self.styles_out,
+            &mut self.styles_count,
+            &mut self.side_tables_out,
+            &mut self.last_status,
+            transitions_enabled,
+            node_list.len(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_sample_nodes(
+        animation_rows: &[AnimationStyle],
+        keyframes: Option<&KeyframesBlob>,
+        time_ms: f64,
+        styles: &[u32],
+        flags: u32,
+        doc: &Ust1Document,
+        context: &SampleContext,
+        node_list: &[crate::tree::AnimNode],
+        #[cfg(feature = "anim-v2")] pause_by_node: &[Vec<(u32, f64)>],
+        registry: &mut TransitionRegistry,
+        out_doc: &mut Ust1Document,
+        out_styles: &mut Vec<u32>,
+        #[cfg(feature = "anim-v2")] record_elapsed: &mut Vec<Option<f64>>,
+    ) -> Result<bool, u32> {
+        let now_ms = time_ms - context.start_ms;
+        let transitions_enabled = flags & SAMPLE_FLAG_TRANSITIONS != 0;
+        #[cfg(feature = "anim-v2")]
+        let metadata_flag = flags & SAMPLE_FLAG_METADATA != 0;
+        out_styles.clear();
+        out_styles.reserve(node_list.len() * STYLE_STRIDE_WORDS);
         let mut dirty = false;
         let mut visited: BTreeSet<i32> = BTreeSet::new();
         #[cfg(feature = "anim-v2")]
@@ -244,46 +381,47 @@ impl KernelSession {
             row.copy_from_slice(&styles[row_start..row_start + STYLE_STRIDE_WORDS]);
             let static_style = match decode_style_row(&row, doc) {
                 Ok(s) => s,
-                Err(_) => return fail(self, STATUS_INVALID_STYLE_ROWS),
+                Err(_) => return Err(STATUS_INVALID_STYLE_ROWS),
             };
             #[cfg(feature = "anim-v2")]
-            let record_elapsed: Vec<Option<f64>> = {
+            let record_elapsed_slice: &[Option<f64>] = {
                 let entries = &pause_by_node[node_index];
+                record_elapsed.clear();
                 if entries.is_empty() {
-                    Vec::new()
+                    &[]
                 } else {
                     let anim_ref = match static_style.animation_ref {
                         Some(r) => r,
-                        None => return fail(self, STATUS_INVALID_ARGUMENT),
+                        None => return Err(STATUS_INVALID_ARGUMENT),
                     };
-                    let anim_count = self.animation_rows[(anim_ref - 1) as usize].animations.len();
-                    let mut elapsed: Vec<Option<f64>> = vec![None; anim_count];
+                    let anim_count = animation_rows[(anim_ref - 1) as usize].animations.len();
+                    record_elapsed.resize(anim_count, None);
                     for &(record_index, ms) in entries {
                         if record_index as usize >= anim_count {
-                            return fail(self, STATUS_INVALID_ARGUMENT);
+                            return Err(STATUS_INVALID_ARGUMENT);
                         }
-                        elapsed[record_index as usize] = Some(ms);
+                        record_elapsed[record_index as usize] = Some(ms);
                     }
-                    elapsed
+                    record_elapsed.as_slice()
                 }
             };
             let mut overrides = AnimOverrides::default();
             if flags & SAMPLE_FLAG_ANIMATIONS != 0 {
                 if let Some(anim_ref) = static_style.animation_ref {
-                    let anim_style = &self.animation_rows[(anim_ref - 1) as usize];
+                    let anim_style = &animation_rows[(anim_ref - 1) as usize];
                     #[cfg(feature = "anim-v2")]
                     let sampled = crate::sample::sample_animations_with_context(
                         anim_style,
-                        self.keyframes.as_ref(),
+                        keyframes,
                         time_ms,
                         &static_style,
-                        &context,
-                        &record_elapsed,
+                        context,
+                        record_elapsed_slice,
                     );
                     #[cfg(not(feature = "anim-v2"))]
                     let sampled = crate::sample::sample_animations(
                         anim_style,
-                        self.keyframes.as_ref(),
+                        keyframes,
                         time_ms,
                         &static_style,
                     );
@@ -298,7 +436,7 @@ impl KernelSession {
                 let computed = capture_computed(&static_style);
                 let records = static_style
                     .animation_ref
-                    .map(|r| self.animation_rows[(r - 1) as usize].transitions.as_slice());
+                    .map(|r| animation_rows[(r - 1) as usize].transitions.as_slice());
                 #[cfg(feature = "anim-v2")]
                 {
                     advance = registry.advance((node.node_id, node.pseudo), &computed, records, now_ms);
@@ -314,9 +452,9 @@ impl KernelSession {
                     }
                 }
             }
-            let out_row = match apply_overrides(&row, &static_style, &overrides, &mut out_doc, &mut dirty) {
+            let out_row = match apply_overrides(&row, &static_style, &overrides, out_doc, &mut dirty) {
                 Ok(r) => r,
-                Err(_) => return fail(self, STATUS_INTERNAL_ERROR),
+                Err(_) => return Err(STATUS_INTERNAL_ERROR),
             };
             #[cfg(feature = "anim-v2")]
             if metadata_flag {
@@ -348,22 +486,45 @@ impl KernelSession {
         if metadata_flag {
             out_styles.extend_from_slice(&crate::extension::encode_metadata_block(&node_metas));
         }
-        let side_words: Vec<u32> = if dirty {
-            let bytes = match audit_ust1::encode(&out_doc) {
+        Ok(dirty)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_sample_output(
+        out_doc: &Ust1Document,
+        dirty: bool,
+        styles: &mut Vec<u32>,
+        side_words: &mut Vec<u32>,
+        scratch_registry: &mut TransitionRegistry,
+        session_registry: &mut TransitionRegistry,
+        styles_out: &mut Vec<u32>,
+        styles_count: &mut u32,
+        side_tables_out: &mut Vec<u32>,
+        last_status: &mut u32,
+        transitions_enabled: bool,
+        node_count: usize,
+    ) -> u32 {
+        side_words.clear();
+        if dirty {
+            let bytes = match audit_ust1::encode(out_doc) {
                 Ok(b) => b,
-                Err(_) => return fail(self, STATUS_INTERNAL_ERROR),
+                Err(_) => {
+                    *last_status = STATUS_INTERNAL_ERROR;
+                    return STATUS_INTERNAL_ERROR;
+                }
             };
-            bytes_to_words(&bytes)
-        } else {
-            Vec::new()
-        };
-        if transitions_enabled {
-            self.registry = registry;
+            side_words.reserve(bytes.len() / 4);
+            for chunk in bytes.chunks_exact(4) {
+                side_words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
         }
-        self.styles_out = out_styles;
-        self.styles_count = node_list.len() as u32;
-        self.side_tables_out = side_words;
-        self.last_status = STATUS_OK;
+        if transitions_enabled {
+            std::mem::swap(session_registry, scratch_registry);
+        }
+        std::mem::swap(styles_out, styles);
+        *styles_count = node_count as u32;
+        std::mem::swap(side_tables_out, side_words);
+        *last_status = STATUS_OK;
         STATUS_OK
     }
 
