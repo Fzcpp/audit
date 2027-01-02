@@ -89,14 +89,53 @@ const COMPOSITE_CAP_NAMES = Object.freeze(['BLEND', 'SCISSOR_TEST', 'STENCIL_TES
 const GROUP_CAP_NAMES = Object.freeze(['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST', 'CULL_FACE']);
 const TRACKED_CAP_NAMES = Object.freeze(['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST', 'CULL_FACE']);
 
-function enumOf(gl, key) {
+const GL_ENUM_CACHE = new WeakMap();
+const GL_ENUM_DIRECT = Object.freeze({});
+
+function readEnumDirectly(gl, key) {
   let value;
   try {
-    value = gl ? gl[key] : undefined;
+    value = gl[key];
   } catch {
     value = undefined;
   }
   return value === undefined || value === null ? GL_FALLBACK[key] : value;
+}
+
+function immutableEnumValue(gl, key) {
+  let desc;
+  try {
+    desc = Object.getOwnPropertyDescriptor(gl, key);
+  } catch {
+    return undefined;
+  }
+  if (desc !== undefined && desc.get === undefined && desc.set === undefined
+    && desc.writable === false && desc.configurable === false
+    && desc.value !== undefined && desc.value !== null) {
+    return desc.value;
+  }
+  return undefined;
+}
+
+function enumOf(gl, key) {
+  if (!gl) return GL_FALLBACK[key];
+  const kind = typeof gl;
+  if (kind !== 'object' && kind !== 'function') return readEnumDirectly(gl, key);
+  let table = GL_ENUM_CACHE.get(gl);
+  if (table !== undefined) {
+    const hit = table[key];
+    if (hit !== undefined) return hit === GL_ENUM_DIRECT ? readEnumDirectly(gl, key) : hit;
+  } else {
+    table = Object.create(null);
+    GL_ENUM_CACHE.set(gl, table);
+  }
+  const immutable = immutableEnumValue(gl, key);
+  if (immutable !== undefined) {
+    table[key] = immutable;
+    return immutable;
+  }
+  table[key] = GL_ENUM_DIRECT;
+  return readEnumDirectly(gl, key);
 }
 
 function callIf(gl, method, arg) {
@@ -472,9 +511,8 @@ function hasFullTrackCoverage(state) {
 }
 
 const STATE_MUTATORS = Object.freeze([
-  ['bindFramebuffer', (state, gl, args) => {
-    const target = args[0];
-    const fb = args[1] === undefined ? null : args[1];
+  ['bindFramebuffer', (state, gl, target, fbArg) => {
+    const fb = fbArg === undefined ? null : fbArg;
     if (target === enumOf(gl, 'FRAMEBUFFER')) {
       state.drawFb = fb;
       state.readFb = fb;
@@ -484,119 +522,111 @@ const STATE_MUTATORS = Object.freeze([
       state.readFb = fb;
     }
   }],
-  ['viewport', (state, gl, args) => {
-    if (args.length < 4) return;
-    const x = Number(args[0]);
-    const y = Number(args[1]);
-    const w = Number(args[2]);
-    const h = Number(args[3]);
+  ['viewport', (state, gl, a, b, c, d, argc) => {
+    if (argc < 4) return;
+    const x = Number(a);
+    const y = Number(b);
+    const w = Number(c);
+    const h = Number(d);
     if (!Number.isFinite(w) || !Number.isFinite(h) || w < 0 || h < 0) return;
     state.viewport = [x, y, w, h];
   }],
-  ['scissor', (state, gl, args) => {
-    if (args.length < 4) return;
-    const x = Number(args[0]);
-    const y = Number(args[1]);
-    const w = Number(args[2]);
-    const h = Number(args[3]);
+  ['scissor', (state, gl, a, b, c, d, argc) => {
+    if (argc < 4) return;
+    const x = Number(a);
+    const y = Number(b);
+    const w = Number(c);
+    const h = Number(d);
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return;
     state.scissorBox = [x, y, w, h];
   }],
-  ['useProgram', (state, gl, args) => {
-    state.prog = args[0] === undefined ? null : args[0];
+  ['useProgram', (state, gl, a) => {
+    state.prog = a === undefined ? null : a;
   }],
-  ['bindVertexArray', (state, gl, args) => {
-    state.vao = args[0] === undefined ? null : args[0];
+  ['bindVertexArray', (state, gl, a) => {
+    state.vao = a === undefined ? null : a;
   }],
-  ['bindRenderbuffer', (state, gl, args) => {
-    state.renderbuffer = args[1] === undefined ? null : args[1];
+  ['bindRenderbuffer', (state, gl, a, b) => {
+    state.renderbuffer = b === undefined ? null : b;
   }],
-  ['deleteRenderbuffer', (state, gl, args) => {
-    const rb = args[0];
-    if (rb && state.renderbuffer === rb) state.renderbuffer = null;
+  ['deleteRenderbuffer', (state, gl, a) => {
+    if (a && state.renderbuffer === a) state.renderbuffer = null;
   }],
-  ['activeTexture', (state, gl, args) => {
-    const unit = args[0];
-    if (typeof unit === 'number' && Number.isFinite(unit)) state.activeTex = unit;
+  ['activeTexture', (state, gl, a) => {
+    if (typeof a === 'number' && Number.isFinite(a)) state.activeTex = a;
   }],
-  ['bindTexture', (state, gl, args) => {
-    if (args[0] !== enumOf(gl, 'TEXTURE_2D')) return;
+  ['bindTexture', (state, gl, a, b) => {
+    if (a !== enumOf(gl, 'TEXTURE_2D')) return;
     const unit = state.activeTex === undefined ? enumOf(gl, 'TEXTURE0') : state.activeTex;
-    state.textures.set(unit, args[1] === undefined ? null : args[1]);
+    state.textures.set(unit, b === undefined ? null : b);
   }],
-  ['clearColor', (state, gl, args) => {
-    if (args.length < 4) return;
-    state.clearColor = [Number(args[0]), Number(args[1]), Number(args[2]), Number(args[3])];
+  ['clearColor', (state, gl, a, b, c, d, argc) => {
+    if (argc < 4) return;
+    state.clearColor = [Number(a), Number(b), Number(c), Number(d)];
   }],
-  ['enable', (state, gl, args) => {
+  ['enable', (state, gl, a) => {
     if (!state.hasIsEnabled) return;
-    state.caps.set(args[0], true);
+    state.caps.set(a, true);
   }],
-  ['disable', (state, gl, args) => {
+  ['disable', (state, gl, a) => {
     if (!state.hasIsEnabled) return;
-    state.caps.set(args[0], false);
+    state.caps.set(a, false);
   }],
-  ['blendFunc', (state, gl, args) => {
-    setBlendFactors(state, args[0], args[1], args[0], args[1]);
+  ['blendFunc', (state, gl, a, b) => {
+    setBlendFactors(state, a, b, a, b);
   }],
-  ['blendFuncSeparate', (state, gl, args) => {
-    setBlendFactors(state, args[0], args[1], args[2], args[3]);
+  ['blendFuncSeparate', (state, gl, a, b, c, d) => {
+    setBlendFactors(state, a, b, c, d);
   }],
-  ['blendEquation', (state, gl, args) => {
-    setBlendEquation(state, args[0], args[0]);
+  ['blendEquation', (state, gl, a) => {
+    setBlendEquation(state, a, a);
   }],
-  ['blendEquationSeparate', (state, gl, args) => {
-    setBlendEquation(state, args[0], args[1]);
+  ['blendEquationSeparate', (state, gl, a, b) => {
+    setBlendEquation(state, a, b);
   }],
-  ['deleteFramebuffer', (state, gl, args) => {
-    const fb = args[0];
-    if (!fb) return;
-    if (state.drawFb === fb) state.drawFb = null;
-    if (state.readFb === fb) state.readFb = null;
+  ['deleteFramebuffer', (state, gl, a) => {
+    if (!a) return;
+    if (state.drawFb === a) state.drawFb = null;
+    if (state.readFb === a) state.readFb = null;
   }],
-  ['deleteProgram', (state, gl, args) => {
-    const program = args[0];
-    if (program && state.prog === program) state.prog = null;
+  ['deleteProgram', (state, gl, a) => {
+    if (a && state.prog === a) state.prog = null;
   }],
-  ['deleteTexture', (state, gl, args) => {
-    const texture = args[0];
-    if (!texture) return;
+  ['deleteTexture', (state, gl, a) => {
+    if (!a) return;
     for (const entry of state.textures) {
-      if (entry[1] === texture) state.textures.set(entry[0], null);
+      if (entry[1] === a) state.textures.set(entry[0], null);
     }
   }],
-  ['deleteVertexArray', (state, gl, args) => {
-    const vao = args[0];
-    if (vao && state.vao === vao) state.vao = null;
+  ['deleteVertexArray', (state, gl, a) => {
+    if (a && state.vao === a) state.vao = null;
   }],
-  ['pixelStorei', (state, gl, args) => {
-    const pname = args[0];
-    const value = args[1];
-    if (typeof pname !== 'number' || !Number.isFinite(pname)) return;
-    if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+  ['pixelStorei', (state, gl, a, b) => {
+    if (typeof a !== 'number' || !Number.isFinite(a)) return;
+    if (typeof b === 'boolean' || (typeof b === 'number' && Number.isFinite(b))) {
       if (!(state.pixelStore instanceof Map)) state.pixelStore = new Map();
-      state.pixelStore.set(pname, value);
+      state.pixelStore.set(a, b);
     }
   }],
-  ['depthMask', (state, gl, args) => {
-    state.depthMask = Boolean(args[0]);
+  ['depthMask', (state, gl, a) => {
+    state.depthMask = Boolean(a);
   }],
-  ['depthFunc', (state, gl, args) => {
-    state.depthFunc = args[0];
+  ['depthFunc', (state, gl, a) => {
+    state.depthFunc = a;
   }],
-  ['cullFace', (state, gl, args) => {
-    state.cullFaceMode = args[0];
+  ['cullFace', (state, gl, a) => {
+    state.cullFaceMode = a;
   }],
-  ['frontFace', (state, gl, args) => {
-    state.frontFace = args[0];
+  ['frontFace', (state, gl, a) => {
+    state.frontFace = a;
   }],
-  ['colorMask', (state, gl, args) => {
-    if (args.length < 4) return;
-    state.colorMask = [Boolean(args[0]), Boolean(args[1]), Boolean(args[2]), Boolean(args[3])];
+  ['colorMask', (state, gl, a, b, c, d, argc) => {
+    if (argc < 4) return;
+    state.colorMask = [Boolean(a), Boolean(b), Boolean(c), Boolean(d)];
   }],
-  ['blendColor', (state, gl, args) => {
-    if (args.length < 4) return;
-    state.blendColor = [args[0], args[1], args[2], args[3]];
+  ['blendColor', (state, gl, a, b, c, d, argc) => {
+    if (argc < 4) return;
+    state.blendColor = [a, b, c, d];
   }],
 ]);
 
@@ -751,14 +781,39 @@ function transformProxyInstalled(gl, field) {
 }
 
 function makeTrackedMutator(gl, state, original, update, invalidatesProxy) {
-  return function trackedGLStateMutator() {
-    const result = original.apply(gl, arguments);
-    try {
-      update(state, gl, arguments);
-      if (invalidatesProxy) {
+  if (invalidatesProxy) {
+    return function trackedGLStateMutator(a, b, c, d) {
+      let result;
+      switch (arguments.length) {
+        case 0: result = original.call(gl); break;
+        case 1: result = original.call(gl, a); break;
+        case 2: result = original.call(gl, a, b); break;
+        case 3: result = original.call(gl, a, b, c); break;
+        case 4: result = original.call(gl, a, b, c, d); break;
+        default: result = original.apply(gl, arguments); break;
+      }
+      try {
+        update(state, gl, a, b, c, d, arguments.length);
         dropProxyViewportMemo(state);
         dropProxyScissorMemo(state);
+      } catch {
+        // Cache bookkeeping must never turn a successful GL call into a throw.
       }
+      return result;
+    };
+  }
+  return function trackedGLStateMutator(a, b, c, d) {
+    let result;
+    switch (arguments.length) {
+      case 0: result = original.call(gl); break;
+      case 1: result = original.call(gl, a); break;
+      case 2: result = original.call(gl, a, b); break;
+      case 3: result = original.call(gl, a, b, c); break;
+      case 4: result = original.call(gl, a, b, c, d); break;
+      default: result = original.apply(gl, arguments); break;
+    }
+    try {
+      update(state, gl, a, b, c, d, arguments.length);
     } catch {
       // Cache bookkeeping must never turn a successful GL call into a throw.
     }
@@ -1357,14 +1412,15 @@ function bindingForUnit(gl, state, unit) {
 function capsFor(state, gl, names, present) {
   const caps = {};
   if (!present) return caps;
-  for (const name of names) {
+  for (let i = 0, n = names.length; i < n; i += 1) {
+    const name = names[i];
     caps[name] = state.caps.get(enumOf(gl, name)) === true;
   }
   return caps;
 }
 
 function baseSnapshotFields(gl, state) {
-  for (const field of PROXY_FIELDS) refreshProxiedTransform(gl, state, field);
+  for (let i = 0; i < PROXY_FIELDS.length; i += 1) refreshProxiedTransform(gl, state, PROXY_FIELDS[i]);
   if (state.proxyViewport || state.proxyScissor) {
     if (state.proxyViewport) {
       const observable = readProxyViewportSignature(gl);
@@ -1453,7 +1509,8 @@ export function snapshotLayerCompositorGLState(gl) {
   const drawFb = state.drawFb === undefined ? null : state.drawFb;
   const readFb = state.readFb === undefined ? drawFb : state.readFb;
   const caps = {};
-  for (const name of GROUP_CAP_NAMES) {
+  for (let i = 0; i < GROUP_CAP_NAMES.length; i += 1) {
+    const name = GROUP_CAP_NAMES[i];
     caps[name] = state.hasIsEnabled ? state.caps.get(enumOf(gl, name)) === true : undefined;
   }
   return {
