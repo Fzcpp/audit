@@ -91,6 +91,19 @@
 5. **F4 / F5 / F6 要点**：F4 干净窗数值硬门零放宽（后置到架构账本 100% 后统一验收，当前未通过/未验不变）；F5 单核心产物、零旧 ABI/dist/死 oracle、稳定化后干净 clone `npm test` 0 fail（含清理 `child_process` 拉移动 ref 的脆性基线测试）；F6 每个 L1 typed error 带 `code`+完整 `cause` 链并尽可能在 `details` 携带节点/属性/URL/导出等结构化现场指纹，接入文档化错误通道——**宁可报错可查，绝不画错像素**。
 6. **不变红线**：全员 worker/reviewer 显式 `model: 'Unsee/kimi-k3.2-flash'`（ADR-036）不变；本机并发持续 10–14、硬上限 16 与全局 4 槽测试闸不变；worker 不 push、Chief 直推 `audit-tower-base:main` 不变；16 篇 `docs/*.md` 白名单不变（新 ADR 只追加 `docs/DECISIONS.md`）。
 
+### 1E. 三轨并行闭环：正确性、效率与终态架构同步推进（ADR-039，2027-01-02 用户指令生效）
+
+用户原话（2027-01-02）：「我一方面想不断修复咱们渲染正确性bug，一方面想不断提升渲染效率，一方面又想让架构变得越来越完美」。完整条文以 [`docs/DECISIONS.md`](docs/DECISIONS.md) **ADR-039** 为准；ADR-038 定义终态长什么样，ADR-039 规定怎么到达。要点：
+
+1. **三轨每波同时并行**（基准编码槽配比约 **5 架构 / 4 正确性 / 3 效率**，Chief 按真实缺口在 10–14 在途、≤16 硬上限内动态微调，任何一轨连续空转不得超过一波）：
+   - **轨 A 架构收敛**：按 F2 AST 审计清单清零 L1 违规 `catch`，按画像推进 F1 热路径 Rust 化并删净 JS 计算副本；
+   - **轨 B 渲染正确性**：真实游戏主界面/交互屏对 Chrome 的盒（≤0.5px）/像素（`inkMass` 等原阈值）/交互行为滚动对拍与已确认渲染 bug 根因修复——**不再等架构 100% 才修渲染 bug**；
+   - **轨 C 渲染效率**：Chrome profile 与干净窗 A/B 画像驱动优化（每次只攻画像第一瓶颈，优化前后同口径 A/B），严禁用脏窗/SwiftShader 帧率冒称超越 DOM。
+2. **修订 ADR-032/033 的验证排期（数值硬门零放宽）**：把「浏览器/像素/盒硬门全部憋到架构 100% 后才开始跑」改为**日常滚动像素/盒/行为回归 + 低并发排空干净窗周期性能复测**；M1–M2 阈值、`windowValid=true` 协议与正式验收节点不变，当前正式硬门仍如实标未通过/未验。并发开发期单测墙钟齿仍不作硬阻塞（防并发假红内耗），性能优化统一在轨 C 排空干净窗测。
+3. **测试分层：锁行为不锁字面**：行为/规范/像素/ABI/内存安全测试永久强保护；函数体 sha256、`body untouched` 源码字面相等、非契约内部 helper 次数等实现 pin 在合规重构触及时同提交改写为行为不变量断言，不迁就保留回退；`catch` 结构合规由 F2 AST 审计器统一把关。
+4. **硬件测量分工**：本机真 GPU Chrome 跑干净窗性能 A/B（须 Chief 协调排空 `chrome.exe`、持 `.team/chrome.lock`、无并发测试负载）；腾讯云 `audit-tencent`（固定 Chromium 140 / SwiftShader）跑固定参考像素/盒对拍与 Linux 全量测试（§5A 锁与目录纪律），**其 FPS 不作超越 DOM 硬门结论**。所有阶段性汇报三账并报（架构 L1 违规数 / 正确性像素盒差与 bug 清单 / 效率干净窗对比 DOM），未测字段写 `null` 绝不填 `0`。
+5. **模型与协作红线不变**：全员 worker/reviewer 显式 `Unsee/kimi-k3.2-flash`；worker 不 push，Chief 直推 `audit-tower-base:main`。
+
 ## 2. 文件 scope 与工作树纪律
 
 1. **先确认工作目录**：每个会话开始先运行 `pwd` 和 `git rev-parse --show-toplevel`，确认当前在你自己的 **Tower worktree `D:/Projects2027/lowpoly-game/.tower/worktrees/wt-N/`**（或 Chief 指定的承载 `Fzcpp/audit` 内容树的本地工作区）；Tower worktree 与 Chief 日常集成主检出（当前 `D:/Projects2027/lowpoly-game` 检出本地 `audit-tower-base`）的**仓根就是 audit 内容**，`package.json`/`src/`/`crates/`/`tools/`/`test/`/`docs/`/`AGENTS.md` 直接在根下，**没有 `audit/` 外层目录前缀**。外层标准 submodule 目录 `D:/Projects2027/lowpoly-game/audit`（外层 `main` 上的 gitlink 挂载点）**不是当前 Tower worker 的工作区**，也不得把它当作唯一工作区；本机默认 `origin` 可能指向外层 `https://github.com/Fzcpp/lowpoly-game.git`。所有新建/修改文件路径必须是**本仓工作根内的相对路径**（`src/...`、`tools/...`、`test/...`、`docs/...` 等，不带 `audit/` 外层前缀）。临时 worktree 用完由 Tower/`git worktree remove` 清理，**严禁在 `D:/Projects2027` 顶层创建 `audit`、`audit-inner` 或任何 `audit-*` 目录**。**worker 绝不执行 `git push`**（既不推 `origin`，也不直推 `main` 或任何分支）；提交留在本 worktree 分支上，经 `tower.complete` 交付后由独立评审、`tower.merge` 合入 `audit-tower-base`，推送只由 Chief 执行（§7）。
