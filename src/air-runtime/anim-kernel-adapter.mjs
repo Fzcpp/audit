@@ -442,6 +442,17 @@ function readProp(target, key) {
   }
 }
 
+// Allocation-free equivalent of `readPropValue(target, key)`: returns the
+// property value, or `undefined` when the read throws (matching the `.value`
+// of the `{ ok: false, error }` record).
+function readPropValue(target, key) {
+  try {
+    return target[key];
+  } catch {
+    return undefined;
+  }
+}
+
 function errorText(error) {
   try {
     return error && error.message ? error.message : String(error);
@@ -884,7 +895,7 @@ function extractCore(options) {
     throw invalidSourceError(`core source must be an object, got ${describeValue(options)}`);
   }
   if (OWN.call(options, 'adapter')) {
-    const adapterVal = readProp(options, 'adapter').value;
+    const adapterVal = readPropValue(options, 'adapter');
     if (adapterVal !== undefined && adapterVal !== null) {
       if (isAnimKernelAdapter(adapterVal)) return adapterVal;
       const nested = extractCore(adapterVal);
@@ -896,7 +907,7 @@ function extractCore(options) {
   }
   for (const key of ['core', 'unifiedCore', 'animCore', 'animKernel', 'animKernelAdapter', 'binding']) {
     if (!OWN.call(options, key)) continue;
-    const value = readProp(options, key).value;
+    const value = readPropValue(options, key);
     if (value === undefined || value === null) continue;
     if (isAnimKernelAdapter(value)) return value;
     if (isObjectLike(value) && (OWN.call(value, 'bootstrap') || OWN.call(value, 'core') || OWN.call(value, 'unifiedCore'))) {
@@ -907,15 +918,15 @@ function extractCore(options) {
   }
   for (const key of ['exports', 'wasmExports', 'coreExports']) {
     if (!OWN.call(options, key)) continue;
-    const value = readProp(options, key).value;
+    const value = readPropValue(options, key);
     if (value === undefined || value === null) continue;
-    const memory = OWN.call(options, 'memory') ? readProp(options, 'memory').value : undefined;
-    const capabilities = OWN.call(options, 'capabilities') ? readProp(options, 'capabilities').value : undefined;
+    const memory = OWN.call(options, 'memory') ? readPropValue(options, 'memory') : undefined;
+    const capabilities = OWN.call(options, 'capabilities') ? readPropValue(options, 'capabilities') : undefined;
     return { exports: value, memory, capabilities };
   }
   for (const key of ['wasmBytes', 'coreWasmBytes', 'wasmModule']) {
     if (!OWN.call(options, key)) continue;
-    const value = readProp(options, key).value;
+    const value = readPropValue(options, key);
     if (value === undefined || value === null) continue;
     const loaderOptions = {};
     loaderOptions[key === 'coreWasmBytes' ? 'wasmBytes' : key] = value;
@@ -1003,7 +1014,7 @@ function normalizeKeyframeBlocks(input) {
     if (!isObjectLike(block) || Array.isArray(block)) {
       throw adapterError(`anim-kernel: keyframe block ${i} must be an object`, ANIM_KERNEL_ERROR.INVALID_KEYFRAMES, { index: i });
     }
-    const nameRaw = readProp(block, 'name').value;
+    const nameRaw = readPropValue(block, 'name');
     if (typeof nameRaw !== 'string') {
       throw adapterError(`anim-kernel: keyframe block ${i} name must be a string`, ANIM_KERNEL_ERROR.INVALID_KEYFRAMES, { index: i });
     }
@@ -1020,7 +1031,7 @@ function normalizeKeyframeBlocks(input) {
       );
     }
     seen.add(key);
-    const framesRaw = readProp(block, 'frames').value;
+    const framesRaw = readPropValue(block, 'frames');
     if (!Array.isArray(framesRaw) || framesRaw.length === 0) {
       throw adapterError(
         `anim-kernel: keyframe ${JSON.stringify(name)} must carry at least one frame`,
@@ -1038,7 +1049,7 @@ function normalizeKeyframeBlocks(input) {
           { index: i, label: name },
         );
       }
-      const offset = Number(readProp(frame, 'offset').value);
+      const offset = Number(readPropValue(frame, 'offset'));
       if (!Number.isFinite(offset) || offset < 0 || offset > 1) {
         throw adapterError(
           `anim-kernel: keyframe ${JSON.stringify(name)} frame ${j} offset must be finite in [0, 1]`,
@@ -1046,8 +1057,8 @@ function normalizeKeyframeBlocks(input) {
           { index: i, label: name },
         );
       }
-      const declarations = declarationsText(readProp(frame, 'declarations').value, `keyframe ${name} frame ${j}`);
-      const timingRaw = readProp(frame, 'timingFunction').value;
+      const declarations = declarationsText(readPropValue(frame, 'declarations'), `keyframe ${name} frame ${j}`);
+      const timingRaw = readPropValue(frame, 'timingFunction');
       let timingFunction = null;
       if (timingRaw !== undefined && timingRaw !== null) {
         if (typeof timingRaw !== 'string') {
@@ -1521,12 +1532,12 @@ function pushPoolObjectTokens(spRaw) {
 // or pooled tables where pools come from the input itself).
 function ust1InputUsesExplicitStrings(input) {
   if (!isObjectLike(input) || Array.isArray(input)) return false;
-  const tablesRes = readProp(input, 'tables');
-  if (tablesRes.ok && tablesRes.value !== undefined && tablesRes.value !== null) {
-    const stringsRes = readProp(input, 'strings');
-    if (stringsRes.ok && Array.isArray(stringsRes.value)) return true;
-    const stringPoolsRes = readProp(input, 'stringPools');
-    return Boolean(stringPoolsRes.ok && stringPoolsRes.value !== undefined && stringPoolsRes.value !== null);
+  const tablesVal = readPropValue(input, 'tables');
+  if (tablesVal !== undefined && tablesVal !== null) {
+    const stringsVal = readPropValue(input, 'strings');
+    if (Array.isArray(stringsVal)) return true;
+    const stringPoolsVal = readPropValue(input, 'stringPools');
+    return stringPoolsVal !== undefined && stringPoolsVal !== null;
   }
   return false;
 }
@@ -1541,25 +1552,24 @@ function writeUst1Tokens(input) {
       return sideTokenCursor;
     }
     if (!isObjectLike(input) || Array.isArray(input)) return -1;
-    const tablesRes = readProp(input, 'tables');
-    if (tablesRes.ok && tablesRes.value !== undefined && tablesRes.value !== null) {
-      const stringsRes = readProp(input, 'strings');
-      const styleCount = Math.max(0, Math.trunc(finiteOr(readProp(input, 'styleCount').value, 0)));
-      if (stringsRes.ok && Array.isArray(stringsRes.value)) {
+    const tablesVal = readPropValue(input, 'tables');
+    if (tablesVal !== undefined && tablesVal !== null) {
+      const stringsVal = readPropValue(input, 'strings');
+      const styleCount = Math.max(0, Math.trunc(finiteOr(readPropValue(input, 'styleCount'), 0)));
+      if (Array.isArray(stringsVal)) {
         SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'd';
-        pushSideTokens(tablesRes.value, 0);
-        pushSideTokens(stringsRes.value, 0);
+        pushSideTokens(tablesVal, 0);
+        pushSideTokens(stringsVal, 0);
         SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'c';
         SIDE_TOKEN_SCRATCH[sideTokenCursor++] = styleCount;
         return sideTokenCursor;
       }
-      const stringPoolsRes = readProp(input, 'stringPools');
-      const spRaw = stringPoolsRes.ok ? stringPoolsRes.value : undefined;
+      const spRaw = readPropValue(input, 'stringPools');
       SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'a';
-      pushSideTokens(tablesRes.value, 0);
+      pushSideTokens(tablesVal, 0);
       if (spRaw === undefined || spRaw === null) {
-        if (!looksLikeAsv2Container(tablesRes.value)) return -1;
-        pushInternerTokens(tablesRes.value);
+        if (!looksLikeAsv2Container(tablesVal)) return -1;
+        pushInternerTokens(tablesVal);
       } else {
         pushPoolObjectTokens(spRaw);
       }
@@ -1643,14 +1653,14 @@ function packUst1SideTablesUncached(input) {
   if (tablesRes.ok && tablesRes.value !== undefined && tablesRes.value !== null) {
     const stringsRes = readProp(input, 'strings');
     if (stringsRes.ok && Array.isArray(stringsRes.value)) {
-      const styleCount = finiteOr(readProp(input, 'styleCount').value, 0);
+      const styleCount = finiteOr(readPropValue(input, 'styleCount'), 0);
       return encodeUst1DecodedToWords(
         { tables: tablesRes.value, strings: stringsRes.value, styleCount: Math.max(0, Math.trunc(styleCount)) },
         'decoded side tables',
       );
     }
     const stringPoolsRes = readProp(input, 'stringPools');
-    const styleCount = finiteOr(readProp(input, 'styleCount').value, 0);
+    const styleCount = finiteOr(readPropValue(input, 'styleCount'), 0);
     return encodeAsv2ContainerToWords(
       tablesRes.value,
       stringPoolsRes.ok ? stringPoolsRes.value : undefined,
@@ -1729,8 +1739,8 @@ export function decodeOutputSideTables(input) {
 // ---------------------------------------------------------------------------
 
 /** Pack 128-word StyleRecord v2 rows into one flat u32 table. */
-export function packStyleRows(rows) {
-  if (rows === undefined || rows === null) return new Uint32Array(0);
+function styleRowsWordLength(rows) {
+  if (rows === undefined || rows === null) return 0;
   if (rows instanceof Uint32Array) {
     if (rows.length % STYLE_RECORD_V2_STRIDE_WORDS !== 0) {
       throw adapterError(
@@ -1739,7 +1749,7 @@ export function packStyleRows(rows) {
         { namespace: ANIM_KERNEL_NAMESPACE },
       );
     }
-    return rows.slice();
+    return rows.length;
   }
   if (!Array.isArray(rows)) {
     throw adapterError(
@@ -1748,7 +1758,19 @@ export function packStyleRows(rows) {
       { namespace: ANIM_KERNEL_NAMESPACE },
     );
   }
-  const out = new Uint32Array(rows.length * STYLE_RECORD_V2_STRIDE_WORDS);
+  return rows.length * STYLE_RECORD_V2_STRIDE_WORDS;
+}
+
+// Writes `rows` into `out` (capacity >= styleRowsWordLength(rows)) and returns
+// the word count written. Callers that pass an oversized scratch buffer must
+// only read the returned prefix.
+function writeStyleRowsInto(rows, out) {
+  if (rows === undefined || rows === null) return 0;
+  if (rows instanceof Uint32Array) {
+    out.set(rows, 0);
+    return rows.length;
+  }
+  const stride = STYLE_RECORD_V2_STRIDE_WORDS;
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
     if (!(row instanceof Uint32Array) && !Array.isArray(row)) {
@@ -1758,15 +1780,28 @@ export function packStyleRows(rows) {
         { namespace: ANIM_KERNEL_NAMESPACE, index: i },
       );
     }
-    if (row.length !== STYLE_RECORD_V2_STRIDE_WORDS) {
+    if (row.length !== stride) {
       throw adapterError(
-        `anim-kernel: style row ${i} must carry ${STYLE_RECORD_V2_STRIDE_WORDS} words, got ${row.length}`,
+        `anim-kernel: style row ${i} must carry ${stride} words, got ${row.length}`,
         ANIM_KERNEL_ERROR.INVALID_STYLE_ROWS,
         { namespace: ANIM_KERNEL_NAMESPACE, index: i },
       );
     }
-    for (let w = 0; w < STYLE_RECORD_V2_STRIDE_WORDS; w += 1) out[i * STYLE_RECORD_V2_STRIDE_WORDS + w] = row[w] >>> 0;
+    const base = i * stride;
+    for (let w = 0; w < stride; w += 1) out[base + w] = row[w] >>> 0;
   }
+  return rows.length * stride;
+}
+
+export function packStyleRows(rows) {
+  if (rows === undefined || rows === null) return new Uint32Array(0);
+  if (rows instanceof Uint32Array) {
+    styleRowsWordLength(rows);
+    return rows.slice();
+  }
+  const words = styleRowsWordLength(rows);
+  const out = new Uint32Array(words);
+  writeStyleRowsInto(rows, out);
   return out;
 }
 
@@ -1832,8 +1867,8 @@ function nodeRowWord(value, index, field) {
   return n >>> 0;
 }
 
-export function packNodeRows(nodes) {
-  if (nodes === undefined || nodes === null) return new Uint32Array(0);
+function nodeRowsWordLength(nodes) {
+  if (nodes === undefined || nodes === null) return 0;
   if (nodes instanceof Uint32Array) {
     if (nodes.length % ANIM_KERNEL_NODE_STRIDE_WORDS !== 0) {
       throw adapterError(
@@ -1842,7 +1877,7 @@ export function packNodeRows(nodes) {
         { namespace: ANIM_KERNEL_NAMESPACE },
       );
     }
-    return nodes.slice();
+    return nodes.length;
   }
   if (!Array.isArray(nodes)) {
     throw adapterError(
@@ -1851,7 +1886,16 @@ export function packNodeRows(nodes) {
       { namespace: ANIM_KERNEL_NAMESPACE },
     );
   }
-  const out = new Uint32Array(nodes.length * ANIM_KERNEL_NODE_STRIDE_WORDS);
+  return nodes.length * ANIM_KERNEL_NODE_STRIDE_WORDS;
+}
+
+function writeNodeRowsInto(nodes, out, outOffset = 0) {
+  if (nodes === undefined || nodes === null) return 0;
+  if (nodes instanceof Uint32Array) {
+    out.set(nodes, outOffset);
+    return nodes.length;
+  }
+  const stride = ANIM_KERNEL_NODE_STRIDE_WORDS;
   for (let i = 0; i < nodes.length; i += 1) {
     const node = nodes[i];
     if (!isObjectLike(node) || Array.isArray(node)) {
@@ -1861,16 +1905,27 @@ export function packNodeRows(nodes) {
         { namespace: ANIM_KERNEL_NAMESPACE, index: i },
       );
     }
-    const base = i * ANIM_KERNEL_NODE_STRIDE_WORDS;
+    const base = outOffset + i * stride;
     for (let f = 0; f < NODE_ROW_FIELDS.length; f += 1) {
       const field = NODE_ROW_FIELDS[f];
-      const raw = readProp(node, field.key).value;
+      const raw = readPropValue(node, field.key);
       out[base + f] = nodeRowWord(raw === undefined ? field.fallback : raw, i, field);
     }
-    out[base + 5] = pseudoCodeOf(readProp(node, 'pseudo').value) >>> 0;
+    out[base + 5] = pseudoCodeOf(readPropValue(node, 'pseudo')) >>> 0;
     out[base + 6] = 0;
     out[base + 7] = 0;
   }
+  return nodes.length * stride;
+}
+
+export function packNodeRows(nodes) {
+  if (nodes === undefined || nodes === null) return new Uint32Array(0);
+  if (nodes instanceof Uint32Array) {
+    nodeRowsWordLength(nodes);
+    return nodes.slice();
+  }
+  const out = new Uint32Array(nodeRowsWordLength(nodes));
+  writeNodeRowsInto(nodes, out);
   return out;
 }
 
@@ -1879,7 +1934,7 @@ export function packNodeRows(nodes) {
 // ---------------------------------------------------------------------------
 
 function contextNumber(obj, key, fallback, label) {
-  const raw = readProp(obj, key).value;
+  const raw = readPropValue(obj, key);
   if (raw === undefined || raw === null) return fallback;
   const n = Number(raw);
   if (!Number.isFinite(n)) {
@@ -1906,16 +1961,15 @@ function contextNumber(obj, key, fallback, label) {
  * `nodeRows` accepts the same shapes as `packNodeRows` (descriptor array or
  * flat u32 words).
  */
-export function encodeAnimContextTable(contextInput, nodeRows) {
-  const nodeWords = packNodeRows(nodeRows);
-  const nodeCount = nodeWords.length / ANIM_KERNEL_NODE_STRIDE_WORDS;
+function writeAnimContextTableInto(contextInput, nodeWords, nodeWordCount, out) {
+  const nodeCount = nodeWordCount / ANIM_KERNEL_NODE_STRIDE_WORDS;
   const context = contextInput === undefined || contextInput === null ? {} : contextInput;
   if (!isObjectLike(context) || Array.isArray(context)) {
     throw invalidContextError(`context must be an object, got ${describeValue(contextInput)}`);
   }
   let viewportWidth = 0;
   let viewportHeight = 0;
-  const viewportRaw = readProp(context, 'viewport').value;
+  const viewportRaw = readPropValue(context, 'viewport');
   if (viewportRaw !== undefined && viewportRaw !== null) {
     if (!isObjectLike(viewportRaw) || Array.isArray(viewportRaw)) {
       throw invalidContextError(`context.viewport must be an object, got ${describeValue(viewportRaw)}`);
@@ -1936,55 +1990,57 @@ export function encodeAnimContextTable(contextInput, nodeRows) {
   }
   rootFontSize = cleanZero(rootFontSize);
   const startMs = cleanZero(contextNumber(context, 'startMs', 0, 'startMs'));
-  const pauseRaw = readProp(context, 'pauseElapsed').value;
-  const pauseEntries = [];
-  if (pauseRaw !== undefined && pauseRaw !== null) {
-    if (!Array.isArray(pauseRaw)) {
-      throw invalidContextError(`pauseElapsed must be an array, got ${describeValue(pauseRaw)}`);
+  const pauseRaw = readPropValue(context, 'pauseElapsed');
+  const pauseList = pauseRaw !== undefined && pauseRaw !== null ? pauseRaw : null;
+  const pauseCount = pauseList !== null ? pauseList.length : 0;
+  if (pauseList !== null && !Array.isArray(pauseList)) {
+    throw invalidContextError(`pauseElapsed must be an array, got ${describeValue(pauseRaw)}`);
+  }
+  let prevNodeRow = 0;
+  let prevRecordIndex = 0;
+  let hasPrevious = false;
+  for (let i = 0; i < pauseCount; i += 1) {
+    const entry = pauseList[i];
+    if (!isObjectLike(entry) || Array.isArray(entry)) {
+      throw invalidContextError(`pause entry ${i} must be an object`, { index: i });
     }
-    let previous = null;
-    for (let i = 0; i < pauseRaw.length; i += 1) {
-      const entry = pauseRaw[i];
-      if (!isObjectLike(entry) || Array.isArray(entry)) {
-        throw invalidContextError(`pause entry ${i} must be an object`, { index: i });
-      }
-      const nodeRowRaw = readProp(entry, 'nodeRow').value;
-      const nodeRowValue = nodeRowRaw === undefined || nodeRowRaw === null
-        ? readProp(entry, 'nodeRowIndex').value
-        : nodeRowRaw;
-      const nodeRow = Number(nodeRowValue);
-      if (!Number.isInteger(nodeRow) || nodeRow < 0 || nodeRow > MAX_U32) {
-        throw invalidContextError(`pause entry ${i} nodeRow must be a u32 integer, got ${describeValue(nodeRowValue)}`, { index: i });
-      }
-      if (nodeRow >= nodeCount) {
-        throw invalidContextError(
-          `pause entry ${i} nodeRow ${nodeRow} is out of range (nodeCount ${nodeCount})`,
-          { index: i, nodeRow, expected: nodeCount },
-        );
-      }
-      const recordIndexRaw = readProp(entry, 'recordIndex').value;
-      const recordIndex = Number(recordIndexRaw);
-      if (!Number.isInteger(recordIndex) || recordIndex < 0 || recordIndex > MAX_U32) {
-        throw invalidContextError(`pause entry ${i} recordIndex must be a u32 integer, got ${describeValue(recordIndexRaw)}`, { index: i });
-      }
-      const elapsedRaw = readProp(entry, 'elapsedMs').value;
-      const elapsedMs = Number(elapsedRaw);
-      if (elapsedRaw === undefined || elapsedRaw === null || !Number.isFinite(elapsedMs)) {
-        throw invalidContextError(`pause entry ${i} elapsedMs must be a finite number, got ${describeValue(elapsedRaw)}`, { index: i });
-      }
-      if (previous !== null && (nodeRow < previous[0] || (nodeRow === previous[0] && recordIndex <= previous[1]))) {
-        throw invalidContextError(
-          'pause entries must be strictly ascending by (nodeRow, recordIndex) with no duplicates',
-          { index: i, nodeRow, recordIndex },
-        );
-      }
-      previous = [nodeRow, recordIndex];
-      pauseEntries.push({ nodeRow, recordIndex, elapsedMs: cleanZero(elapsedMs) });
+    const nodeRowRaw = readPropValue(entry, 'nodeRow');
+    const nodeRowValue = nodeRowRaw === undefined || nodeRowRaw === null
+      ? readPropValue(entry, 'nodeRowIndex')
+      : nodeRowRaw;
+    const nodeRow = Number(nodeRowValue);
+    if (!Number.isInteger(nodeRow) || nodeRow < 0 || nodeRow > MAX_U32) {
+      throw invalidContextError(`pause entry ${i} nodeRow must be a u32 integer, got ${describeValue(nodeRowValue)}`, { index: i });
     }
+    if (nodeRow >= nodeCount) {
+      throw invalidContextError(
+        `pause entry ${i} nodeRow ${nodeRow} is out of range (nodeCount ${nodeCount})`,
+        { index: i, nodeRow, expected: nodeCount },
+      );
+    }
+    const recordIndexRaw = readPropValue(entry, 'recordIndex');
+    const recordIndex = Number(recordIndexRaw);
+    if (!Number.isInteger(recordIndex) || recordIndex < 0 || recordIndex > MAX_U32) {
+      throw invalidContextError(`pause entry ${i} recordIndex must be a u32 integer, got ${describeValue(recordIndexRaw)}`, { index: i });
+    }
+    const elapsedRaw = readPropValue(entry, 'elapsedMs');
+    const elapsedMs = Number(elapsedRaw);
+    if (elapsedRaw === undefined || elapsedRaw === null || !Number.isFinite(elapsedMs)) {
+      throw invalidContextError(`pause entry ${i} elapsedMs must be a finite number, got ${describeValue(elapsedRaw)}`, { index: i });
+    }
+    if (hasPrevious && (nodeRow < prevNodeRow || (nodeRow === prevNodeRow && recordIndex <= prevRecordIndex))) {
+      throw invalidContextError(
+        'pause entries must be strictly ascending by (nodeRow, recordIndex) with no duplicates',
+        { index: i, nodeRow, recordIndex },
+      );
+    }
+    prevNodeRow = nodeRow;
+    prevRecordIndex = recordIndex;
+    hasPrevious = true;
   }
   const explicitRaw = OWN.call(context, 'contextFlags')
-    ? readProp(context, 'contextFlags').value
-    : readProp(context, 'flags').value;
+    ? readPropValue(context, 'contextFlags')
+    : readPropValue(context, 'flags');
   let flags = 0;
   if (explicitRaw !== undefined && explicitRaw !== null) {
     const n = Number(explicitRaw);
@@ -1998,9 +2054,9 @@ export function encodeAnimContextTable(contextInput, nodeRows) {
     if (viewportWidth !== 0 || viewportHeight !== 0) flags |= ANIM_KERNEL_CONTEXT.FLAG_VIEWPORT;
     if (rootFontSize !== ANIM_KERNEL_CONTEXT.DEFAULT_ROOT_FONT_SIZE) flags |= ANIM_KERNEL_CONTEXT.FLAG_ROOT_FONT_SIZE;
     if (startMs !== 0) flags |= ANIM_KERNEL_CONTEXT.FLAG_START_MS;
-    if (pauseEntries.length > 0) flags |= ANIM_KERNEL_CONTEXT.FLAG_PAUSE_ELAPSED;
+    if (pauseCount > 0) flags |= ANIM_KERNEL_CONTEXT.FLAG_PAUSE_ELAPSED;
   }
-  if ((flags & ANIM_KERNEL_CONTEXT.FLAG_PAUSE_ELAPSED) === 0 && pauseEntries.length > 0) {
+  if ((flags & ANIM_KERNEL_CONTEXT.FLAG_PAUSE_ELAPSED) === 0 && pauseCount > 0) {
     throw invalidContextError('pause entries require the pauseElapsed context flag (bit 3)');
   }
   if ((flags & ANIM_KERNEL_CONTEXT.FLAG_VIEWPORT) === 0 && (viewportWidth !== 0 || viewportHeight !== 0)) {
@@ -2012,35 +2068,44 @@ export function encodeAnimContextTable(contextInput, nodeRows) {
   if ((flags & ANIM_KERNEL_CONTEXT.FLAG_START_MS) === 0 && startMs !== 0) {
     throw invalidContextError('non-zero startMs requires the startMs context flag (bit 2)', { startMs });
   }
-  const total = ANIM_KERNEL_CONTEXT.HEADER_WORDS + nodeWords.length + pauseEntries.length * ANIM_KERNEL_CONTEXT.PAUSE_ENTRY_WORDS;
-  if (nodeCount > MAX_U32 || pauseEntries.length > MAX_U32 || total > MAX_U32) {
+  const total = ANIM_KERNEL_CONTEXT.HEADER_WORDS + nodeWordCount + pauseCount * ANIM_KERNEL_CONTEXT.PAUSE_ENTRY_WORDS;
+  if (nodeCount > MAX_U32 || pauseCount > MAX_U32 || total > MAX_U32) {
     throw invalidContextError('context table exceeds u32 limits');
   }
-  const out = new Uint32Array(total);
   out[0] = ANIM_KERNEL_CONTEXT.MAGIC;
   out[1] = ANIM_KERNEL_CONTEXT.VERSION;
   out[2] = ANIM_KERNEL_CONTEXT.HEADER_WORDS;
   out[3] = nodeCount;
   out[4] = flags;
-  out[5] = pauseEntries.length;
+  out[5] = pauseCount;
   out[6] = 0;
   out[7] = 0;
   pushF64Words(out, 8, viewportWidth);
   pushF64Words(out, 10, viewportHeight);
   pushF64Words(out, 12, rootFontSize);
   pushF64Words(out, 14, startMs);
-  out.set(nodeWords, ANIM_KERNEL_CONTEXT.HEADER_WORDS);
-  let pos = ANIM_KERNEL_CONTEXT.HEADER_WORDS + nodeWords.length;
-  for (const entry of pauseEntries) {
-    out[pos] = entry.nodeRow;
-    out[pos + 1] = entry.recordIndex;
-    pushF64Words(out, pos + 2, entry.elapsedMs);
+  for (let i = 0; i < nodeWordCount; i += 1) out[ANIM_KERNEL_CONTEXT.HEADER_WORDS + i] = nodeWords[i];
+  let pos = ANIM_KERNEL_CONTEXT.HEADER_WORDS + nodeWordCount;
+  for (let i = 0; i < pauseCount; i += 1) {
+    const entry = pauseList[i];
+    out[pos] = Number(readPropValue(entry, 'nodeRow') === undefined || readPropValue(entry, 'nodeRow') === null ? readPropValue(entry, 'nodeRowIndex') : readPropValue(entry, 'nodeRow'));
+    out[pos + 1] = Number(readPropValue(entry, 'recordIndex'));
+    pushF64Words(out, pos + 2, cleanZero(Number(readPropValue(entry, 'elapsedMs'))));
     out[pos + 4] = 0;
     out[pos + 5] = 0;
     out[pos + 6] = 0;
     out[pos + 7] = 0;
     pos += ANIM_KERNEL_CONTEXT.PAUSE_ENTRY_WORDS;
   }
+  return total;
+}
+
+export function encodeAnimContextTable(contextInput, nodeRows) {
+  const packed = packNodeRows(nodeRows);
+  const pauseRaw = isObjectLike(contextInput) && !Array.isArray(contextInput) ? readPropValue(contextInput, 'pauseElapsed') : undefined;
+  const pauseCount = Array.isArray(pauseRaw) ? pauseRaw.length : 0;
+  const out = new Uint32Array(ANIM_KERNEL_CONTEXT.HEADER_WORDS + packed.length + pauseCount * ANIM_KERNEL_CONTEXT.PAUSE_ENTRY_WORDS);
+  writeAnimContextTableInto(contextInput, packed, packed.length, out);
   return out;
 }
 
@@ -2069,11 +2134,14 @@ function metadataWords(input) {
 function decodeTrackEasing(words, pos) {
   const kind = words[pos] >>> 0;
   const keyword = words[pos + 1] >>> 0;
-  const bezierBits = [words[pos + 2] >>> 0, words[pos + 3] >>> 0, words[pos + 4] >>> 0, words[pos + 5] >>> 0];
+  const b0 = words[pos + 2] >>> 0;
+  const b1 = words[pos + 3] >>> 0;
+  const b2 = words[pos + 4] >>> 0;
+  const b3 = words[pos + 5] >>> 0;
   const stepsCount = words[pos + 6] >>> 0;
   const stepsPosition = words[pos + 7] >>> 0;
   if (kind === 1) {
-    if (keyword < 1 || keyword > 7 || bezierBits.some((b) => b !== 0) || stepsCount !== 0 || stepsPosition !== 0) {
+    if (keyword < 1 || keyword > 7 || b0 !== 0 || b1 !== 0 || b2 !== 0 || b3 !== 0 || stepsCount !== 0 || stepsPosition !== 0) {
       throw metadataFail('invalid keyword easing record', { pos });
     }
     return {
@@ -2089,11 +2157,11 @@ function decodeTrackEasing(words, pos) {
     };
   }
   if (kind === 2) {
-    const x1 = f32Value(bezierBits[0]);
-    const y1 = f32Value(bezierBits[1]);
-    const x2 = f32Value(bezierBits[2]);
-    const y2 = f32Value(bezierBits[3]);
-    if (![x1, y1, x2, y2].every(Number.isFinite)) throw metadataFail('non-finite cubic-bezier easing', { pos });
+    const x1 = f32Value(b0);
+    const y1 = f32Value(b1);
+    const x2 = f32Value(b2);
+    const y2 = f32Value(b3);
+    if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) throw metadataFail('non-finite cubic-bezier easing', { pos });
     if (x1 < 0 || x1 > 1 || x2 < 0 || x2 > 1) throw metadataFail('cubic-bezier x control points must be in [0, 1]', { pos });
     if (keyword !== 0 || stepsCount !== 0 || stepsPosition !== 0) throw metadataFail('invalid cubic-bezier easing record', { pos });
     return {
@@ -2109,7 +2177,7 @@ function decodeTrackEasing(words, pos) {
     };
   }
   if (kind === 3) {
-    if (keyword !== 0 || bezierBits.some((b) => b !== 0)) throw metadataFail('invalid steps easing record', { pos });
+    if (keyword !== 0 || b0 !== 0 || b1 !== 0 || b2 !== 0 || b3 !== 0) throw metadataFail('invalid steps easing record', { pos });
     if (stepsCount < 1) throw metadataFail('steps easing count must be >= 1', { pos });
     if (stepsPosition < 1 || stepsPosition > 6) throw metadataFail('steps easing position is invalid', { pos });
     if (stepsPosition === 3 && stepsCount < 2) throw metadataFail('jump-none steps easing requires count >= 2', { pos });
@@ -2137,37 +2205,30 @@ function decodeTrackValue(kind, words, pos, end) {
   }
   if (kind === 1) {
     if (pos + 12 > end) throw metadataFail('truncated transform track value', { pos });
-    const value = [];
+    const value = new Array(6);
     for (let i = 0; i < 6; i += 1) {
       const v = f64FromWords(words, pos + i * 2);
       if (!Number.isFinite(v)) throw metadataFail('non-finite transform track value', { pos });
-      value.push(v);
+      value[i] = v;
     }
     return { value, next: pos + 12 };
   }
-  if (kind === 2 || kind === 3 || kind === 4) {
-    if (pos + 8 > end) throw metadataFail('truncated color track value', { pos });
-    const value = [];
+  if (kind === 2 || kind === 3 || kind === 4 || kind === 7) {
+    if (pos + 8 > end) {
+      throw metadataFail(kind === 7 ? 'truncated radius track value' : 'truncated color track value', { pos });
+    }
+    const label = kind === 7 ? 'non-finite radius track value' : 'non-finite color track value';
+    const value = new Array(4);
     for (let i = 0; i < 4; i += 1) {
       const v = f64FromWords(words, pos + i * 2);
-      if (!Number.isFinite(v)) throw metadataFail('non-finite color track value', { pos });
-      value.push(v);
+      if (!Number.isFinite(v)) throw metadataFail(label, { pos });
+      value[i] = v;
     }
     return { value, next: pos + 8 };
   }
   if (kind === 6 || kind === 8) {
     if (pos + 1 > end) throw metadataFail('truncated discrete track value', { pos });
     return { value: words[pos] >>> 0, next: pos + 1 };
-  }
-  if (kind === 7) {
-    if (pos + 8 > end) throw metadataFail('truncated radius track value', { pos });
-    const value = [];
-    for (let i = 0; i < 4; i += 1) {
-      const v = f64FromWords(words, pos + i * 2);
-      if (!Number.isFinite(v)) throw metadataFail('non-finite radius track value', { pos });
-      value.push(v);
-    }
-    return { value, next: pos + 8 };
   }
   if (kind === 9) {
     if (pos + 1 > end) throw metadataFail('truncated shadow track value', { pos });
@@ -2176,21 +2237,23 @@ function decodeTrackValue(kind, words, pos, end) {
     if (layerCount > Math.floor((end - cursor) / 17)) {
       throw metadataFail('shadow track layer count exceeds record bounds', { pos, layerCount });
     }
-    const layers = [];
+    const layers = new Array(layerCount);
     for (let i = 0; i < layerCount; i += 1) {
-      const readNumber = (offset) => {
-        const v = f64FromWords(words, cursor + offset);
-        if (!Number.isFinite(v)) throw metadataFail('non-finite shadow track layer value', { pos });
-        return v;
-      };
-      const x = readNumber(0);
-      const y = readNumber(2);
-      const blur = readNumber(4);
-      const spread = readNumber(6);
-      const color = [readNumber(8), readNumber(10), readNumber(12), readNumber(14)];
+      const x = f64FromWords(words, cursor);
+      const y = f64FromWords(words, cursor + 2);
+      const blur = f64FromWords(words, cursor + 4);
+      const spread = f64FromWords(words, cursor + 6);
+      const c0 = f64FromWords(words, cursor + 8);
+      const c1 = f64FromWords(words, cursor + 10);
+      const c2 = f64FromWords(words, cursor + 12);
+      const c3 = f64FromWords(words, cursor + 14);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur) || !Number.isFinite(spread)
+        || !Number.isFinite(c0) || !Number.isFinite(c1) || !Number.isFinite(c2) || !Number.isFinite(c3)) {
+        throw metadataFail('non-finite shadow track layer value', { pos });
+      }
       const insetWord = words[cursor + 16] >>> 0;
       if (insetWord !== 0 && insetWord !== 1) throw metadataFail('shadow track layer inset must be 0 or 1', { pos });
-      layers.push({ x, y, blur, spread, color, inset: insetWord === 1 });
+      layers[i] = { x, y, blur, spread, color: [c0, c1, c2, c3], inset: insetWord === 1 };
       cursor += 17;
     }
     return { value: layers, next: cursor };
@@ -2214,7 +2277,7 @@ function decodeTrackRecord(words, pos, end, nodeIndex) {
   const startTimeMs = f64FromWords(words, pos + 2);
   const durationMs = f64FromWords(words, pos + 4);
   const delayMs = f64FromWords(words, pos + 6);
-  if (![startTimeMs, durationMs, delayMs].every(Number.isFinite)) {
+  if (!Number.isFinite(startTimeMs) || !Number.isFinite(durationMs) || !Number.isFinite(delayMs)) {
     throw metadataFail('non-finite track timing', { pos, nodeIndex });
   }
   const easing = decodeTrackEasing(words, pos + 8);
@@ -2251,7 +2314,6 @@ function decodeTrackRecord(words, pos, end, nodeIndex) {
     next: recordEnd,
   };
 }
-
 /**
  * Decode + validate an `ANM1` metadata block (`SAMPLE_FLAG_METADATA`, bit 3;
  * 16-word header + per-node 12-word records + active track records, mirroring
@@ -2511,7 +2573,7 @@ function decodeTransformRow(tables, ref, label) {
     );
   }
   const row = tables.transforms[ref - 1];
-  const matrix = readProp(row, 'matrix').value;
+  const matrix = readPropValue(row, 'matrix');
   if (!Array.isArray(matrix) || matrix.length !== 6) {
     throw adapterError(
       'anim-kernel: malformed output: transform row matrix must have 6 values',
@@ -2546,13 +2608,13 @@ function decodeShadowRowLayers(tables, ref, label) {
   if (!isObjectLike(row)) {
     throw adapterError('anim-kernel: malformed output: shadow row is not an object', ANIM_KERNEL_ERROR.MALFORMED_OUTPUT, { namespace: ANIM_KERNEL_NAMESPACE, label });
   }
-  const target = Number(readProp(row, 'target').value) >>> 0;
-  const layers = readProp(row, 'layers').value;
+  const target = Number(readPropValue(row, 'target')) >>> 0;
+  const layers = readPropValue(row, 'layers');
   if (!Array.isArray(layers)) {
     throw adapterError('anim-kernel: malformed output: shadow row layers must be an array', ANIM_KERNEL_ERROR.MALFORMED_OUTPUT, { namespace: ANIM_KERNEL_NAMESPACE, label });
   }
   const layerNumber = (layer, key, fallback) => {
-    const raw = readProp(layer, key).value;
+    const raw = readPropValue(layer, key);
     if (raw === undefined || raw === null) return fallback;
     const n = Number(raw);
     if (!Number.isFinite(n)) {
@@ -2565,7 +2627,7 @@ function decodeShadowRowLayers(tables, ref, label) {
     return n;
   };
   const layerColor = (layer) => {
-    const raw = readProp(layer, 'color').value;
+    const raw = readPropValue(layer, 'color');
     if (!Array.isArray(raw) || raw.length < 4) {
       throw adapterError(
         `anim-kernel: malformed output: ${label}.color must have 4 values`,
@@ -2591,7 +2653,7 @@ function decodeShadowRowLayers(tables, ref, label) {
     blur: Math.max(0, layerNumber(layer, 'blur', 0)),
     spread: layerNumber(layer, 'spread', 0),
     color: layerColor(layer),
-    inset: readProp(layer, 'inset').value === true,
+    inset: readPropValue(layer, 'inset') === true,
   });
   const textLayer = (layer) => {
     const color = layerColor(layer);
@@ -2610,8 +2672,8 @@ function decodeShadowRowLayers(tables, ref, label) {
     return { box: [], text: layers.map(textLayer).filter(Boolean) };
   }
   if (target === 3) {
-    const boxCount = Number(readProp(row, 'boxLayers').value) >>> 0;
-    const textCount = Number(readProp(row, 'textLayers').value) >>> 0;
+    const boxCount = Number(readPropValue(row, 'boxLayers')) >>> 0;
+    const textCount = Number(readPropValue(row, 'textLayers')) >>> 0;
     if (boxCount + textCount !== layers.length) {
       throw adapterError('anim-kernel: malformed output: shadow row boxLayers/textLayers mismatch', ANIM_KERNEL_ERROR.MALFORMED_OUTPUT, { namespace: ANIM_KERNEL_NAMESPACE, label });
     }
@@ -2702,7 +2764,7 @@ export function decodeRowOverrides(inputRowInput, outputRowInput, tablesOrDoc, o
   const overrides = {};
   let maskRaw = overrideMaskInput;
   if (isObjectLike(maskRaw) && !Array.isArray(maskRaw) && !ArrayBuffer.isView(maskRaw)) {
-    maskRaw = readProp(maskRaw, 'overrideMask').value;
+    maskRaw = readPropValue(maskRaw, 'overrideMask');
   }
   let mask = null;
   if (maskRaw !== undefined && maskRaw !== null) {
@@ -2838,6 +2900,9 @@ function createSessionObject(binding, animV2Supported = false) {
   let lastStatus = 0;
   let stagedSideTablesWords = null;
   let stagedKeyframesWords = null;
+  let sampleStyleScratch = new Uint32Array(0);
+  let sampleNodeScratch = new Uint32Array(0);
+  let sampleContextScratch = new Uint32Array(0);
   let handle = callExportFn(fns.sessionNew, exportsObj, [], 'air_anim_session_new', 'create session');
   if (handle === 0) {
     throw adapterError(
@@ -2938,15 +3003,15 @@ function createSessionObject(binding, animV2Supported = false) {
       if (!isObjectLike(input) || Array.isArray(input)) {
         throw invalidInputError('sample input must be an object');
       }
-      const timeMs = Number(readProp(input, 'timeMs').value);
+      const timeMs = Number(readPropValue(input, 'timeMs'));
       if (!Number.isFinite(timeMs)) {
         throw adapterError(
-          `anim-kernel: sample timeMs must be a finite number, got ${describeValue(readProp(input, 'timeMs').value)}`,
+          `anim-kernel: sample timeMs must be a finite number, got ${describeValue(readPropValue(input, 'timeMs'))}`,
           ANIM_KERNEL_ERROR.INVALID_TIME,
           { namespace: ANIM_KERNEL_NAMESPACE },
         );
       }
-      const rawFlags = readProp(input, 'flags').value;
+      const rawFlags = readPropValue(input, 'flags');
       const parsedFlags = rawFlags === undefined ? ANIM_KERNEL_SAMPLE_FLAGS_BASE : Number(rawFlags);
       if (!Number.isInteger(parsedFlags) || parsedFlags < 0 || parsedFlags > MAX_U32
         || (parsedFlags & ~supportedFlags) !== 0) {
@@ -2965,17 +3030,17 @@ function createSessionObject(binding, animV2Supported = false) {
           },
         );
       }
-      const metadataRaw = readProp(input, 'metadata').value;
+      const metadataRaw = readPropValue(input, 'metadata');
       if (metadataRaw !== undefined && metadataRaw !== null && typeof metadataRaw !== 'boolean') {
         throw invalidInputError('sample metadata option must be a boolean');
       }
       const metadataRequested = metadataRaw === true;
-      const skipSideTablesDecodeRaw = readProp(input, 'skipSideTablesDecode').value;
+      const skipSideTablesDecodeRaw = readPropValue(input, 'skipSideTablesDecode');
       if (skipSideTablesDecodeRaw !== undefined && skipSideTablesDecodeRaw !== null && typeof skipSideTablesDecodeRaw !== 'boolean') {
         throw invalidInputError('sample skipSideTablesDecode option must be a boolean');
       }
       const skipSideTablesDecode = skipSideTablesDecodeRaw === true;
-      const contextRaw = readProp(input, 'context').value;
+      const contextRaw = readPropValue(input, 'context');
       const contextProvided = contextRaw !== undefined && contextRaw !== null;
       if (contextProvided && (!isObjectLike(contextRaw) || Array.isArray(contextRaw))) {
         throw invalidContextError(`sample context must be an object, got ${describeValue(contextRaw)}`);
@@ -2996,16 +3061,27 @@ function createSessionObject(binding, animV2Supported = false) {
       let flags = parsedFlags;
       if (contextProvided) flags |= ANIM_KERNEL_SAMPLE_FLAGS.CONTEXT;
       if (metadataRequested) flags |= ANIM_KERNEL_SAMPLE_FLAGS.METADATA;
-      const styleWords = packStyleRows(readProp(input, 'styleRows').value);
-      const packedNodeRows = packNodeRows(readProp(input, 'nodeRows').value);
-      const expectedRows = packedNodeRows.length / ANIM_KERNEL_NODE_STRIDE_WORDS;
+      const styleRowsRaw = readPropValue(input, 'styleRows');
+      const styleWordCount = styleRowsWordLength(styleRowsRaw);
+      if (sampleStyleScratch.length !== styleWordCount) sampleStyleScratch = new Uint32Array(styleWordCount);
+      writeStyleRowsInto(styleRowsRaw, sampleStyleScratch);
+      const nodeRowsRaw = readPropValue(input, 'nodeRows');
+      const packedNodeWordCount = nodeRowsWordLength(nodeRowsRaw);
+      const expectedRows = packedNodeWordCount / ANIM_KERNEL_NODE_STRIDE_WORDS;
       const wantsContext = (flags & ANIM_KERNEL_SAMPLE_FLAGS.CONTEXT) !== 0;
       const wantsMetadata = (flags & ANIM_KERNEL_SAMPLE_FLAGS.METADATA) !== 0;
-      const nodeWords = wantsContext
-        ? encodeAnimContextTable(contextProvided ? contextRaw : {}, packedNodeRows)
-        : packedNodeRows;
-      const styleBytes = styleWords.length * 4;
-      const nodeBytes = nodeWords.length * 4;
+      if (sampleNodeScratch.length !== packedNodeWordCount) sampleNodeScratch = new Uint32Array(packedNodeWordCount);
+      writeNodeRowsInto(nodeRowsRaw, sampleNodeScratch);
+      let nodeWordCount = packedNodeWordCount;
+      if (wantsContext) {
+        const pauseRaw = contextProvided ? readPropValue(contextRaw, 'pauseElapsed') : undefined;
+        const pauseCount = Array.isArray(pauseRaw) ? pauseRaw.length : 0;
+        const contextCapacity = ANIM_KERNEL_CONTEXT.HEADER_WORDS + packedNodeWordCount + pauseCount * ANIM_KERNEL_CONTEXT.PAUSE_ENTRY_WORDS;
+        if (sampleContextScratch.length < contextCapacity) sampleContextScratch = new Uint32Array(Math.max(contextCapacity, sampleContextScratch.length * 2, 1024));
+        nodeWordCount = writeAnimContextTableInto(contextProvided ? contextRaw : {}, sampleNodeScratch, packedNodeWordCount, sampleContextScratch);
+      }
+      const styleBytes = styleWordCount * 4;
+      const nodeBytes = nodeWordCount * 4;
       const totalBytes = styleBytes + nodeBytes;
       const base = callExportFn(fns.inputEnsure, exportsObj, [totalBytes], 'air_anim_input_ensure', 'stage sample inputs');
       if (totalBytes > 0) {
@@ -3018,11 +3094,14 @@ function createSessionObject(binding, animV2Supported = false) {
         }
         const buffer = requireMemory();
         checkRange(buffer, base, totalBytes, 'air_anim_input_ensure');
-        if (styleBytes > 0) {
-          new Uint8Array(buffer, base, styleBytes).set(new Uint8Array(styleWords.buffer, styleWords.byteOffset, styleBytes));
+        if (styleWordCount > 0) {
+          new Uint32Array(buffer, base, styleWordCount).set(sampleStyleScratch);
         }
-        if (nodeBytes > 0) {
-          new Uint8Array(buffer, base + styleBytes, nodeBytes).set(new Uint8Array(nodeWords.buffer, nodeWords.byteOffset, nodeBytes));
+        if (nodeWordCount > 0) {
+          const nodeSrc = wantsContext ? sampleContextScratch : sampleNodeScratch;
+          const dstNodes = new Uint32Array(buffer, base + styleBytes, nodeWordCount);
+          if (nodeSrc.length === nodeWordCount) dstNodes.set(nodeSrc);
+          else for (let i = 0; i < nodeWordCount; i += 1) dstNodes[i] = nodeSrc[i];
         }
       }
       const stylesPtr = styleBytes > 0 ? base : 0;
@@ -3030,7 +3109,7 @@ function createSessionObject(binding, animV2Supported = false) {
       const status = callExportFn(
         fns.sample,
         exportsObj,
-        [handle, timeMs, stylesPtr, styleWords.length, nodesPtr, nodeWords.length, flags],
+        [handle, timeMs, stylesPtr, styleWordCount, nodesPtr, nodeWordCount, flags],
         'air_anim_sample',
         'sample',
       );
@@ -3045,7 +3124,7 @@ function createSessionObject(binding, animV2Supported = false) {
           { namespace: ANIM_KERNEL_NAMESPACE, expected: expectedRows, actual: count },
         );
       }
-      let rows = [];
+      const rows = new Array(count);
       let metadata = null;
       if (count > 0 || wantsMetadata) {
         const stylesPtrOut = callExportFn(fns.stylesPtr, exportsObj, [handle], 'air_anim_styles_ptr', 'read output');
@@ -3062,7 +3141,7 @@ function createSessionObject(binding, animV2Supported = false) {
           checkRange(buffer, stylesPtrOut, rowWordCount * 4, 'air_anim_styles_ptr');
           const rowStride = STYLE_RECORD_V2_STRIDE_WORDS;
           for (let i = 0; i < count; i += 1) {
-            rows.push(new Uint32Array(buffer, stylesPtrOut + i * rowStride * 4, rowStride).slice());
+            rows[i] = new Uint32Array(buffer, stylesPtrOut + i * rowStride * 4, rowStride).slice();
           }
         }
         if (wantsMetadata) {
@@ -3228,17 +3307,17 @@ function buildAdapter(binding) {
       }
       const session = createSessionObject(binding, animV2Supported);
       try {
-        const ust1 = readProp(input, 'ust1').value;
+        const ust1 = readPropValue(input, 'ust1');
         if (ust1 !== undefined && ust1 !== null) session.setSideTables(ust1);
-        const keyframes = readProp(input, 'keyframes').value;
+        const keyframes = readPropValue(input, 'keyframes');
         if (keyframes !== undefined && keyframes !== null) session.setKeyframes(keyframes);
         return session.sample({
-          timeMs: readProp(input, 'timeMs').value,
-          styleRows: readProp(input, 'styleRows').value,
-          nodeRows: readProp(input, 'nodeRows').value,
-          flags: readProp(input, 'flags').value,
-          context: readProp(input, 'context').value,
-          metadata: readProp(input, 'metadata').value,
+          timeMs: readPropValue(input, 'timeMs'),
+          styleRows: readPropValue(input, 'styleRows'),
+          nodeRows: readPropValue(input, 'nodeRows'),
+          flags: readPropValue(input, 'flags'),
+          context: readPropValue(input, 'context'),
+          metadata: readPropValue(input, 'metadata'),
         });
       } finally {
         session.dispose();
@@ -3345,72 +3424,88 @@ const STEPS_POSITION_CODES = Object.freeze({
   end: 6,
 });
 
-function linearEasingFields() {
-  return {
-    easingKind: 1,
-    easingKeyword: 1,
-    bezierX1: 0,
-    bezierY1: 0,
-    bezierX2: 0,
-    bezierY2: 0,
-    stepsCount: 0,
-    stepsPosition: 0,
-  };
+const EASING_PARSE_SCRATCH = {
+  easingKind: 1,
+  easingKeyword: 1,
+  bezierX1: 0,
+  bezierY1: 0,
+  bezierX2: 0,
+  bezierY2: 0,
+  stepsCount: 0,
+  stepsPosition: 0,
+};
+
+function setLinearEasingFields(out) {
+  out.easingKind = 1;
+  out.easingKeyword = 1;
+  out.bezierX1 = 0;
+  out.bezierY1 = 0;
+  out.bezierX2 = 0;
+  out.bezierY2 = 0;
+  out.stepsCount = 0;
+  out.stepsPosition = 0;
+  return out;
 }
 
-function parseTransitionEasing(timing) {
+function parseTransitionEasingInto(timing, out) {
   const text = typeof timing === 'string' ? timing.trim() : '';
-  if (text === '') return linearEasingFields();
+  if (text === '') return setLinearEasingFields(out);
   const low = text.toLowerCase();
   if (OWN.call(EASING_KEYWORD_CODES, low)) {
-    return {
-      easingKind: 1,
-      easingKeyword: EASING_KEYWORD_CODES[low],
-      bezierX1: 0,
-      bezierY1: 0,
-      bezierX2: 0,
-      bezierY2: 0,
-      stepsCount: 0,
-      stepsPosition: 0,
-    };
+    out.easingKind = 1;
+    out.easingKeyword = EASING_KEYWORD_CODES[low];
+    out.bezierX1 = 0;
+    out.bezierY1 = 0;
+    out.bezierX2 = 0;
+    out.bezierY2 = 0;
+    out.stepsCount = 0;
+    out.stepsPosition = 0;
+    return out;
   }
   const bezierMatch = /^cubic-bezier\(([^)]*)\)$/i.exec(text);
   if (bezierMatch) {
-    const nums = bezierMatch[1].split(',').map((p) => Number(p.trim()));
-    if (nums.length !== 4 || !nums.every(Number.isFinite)) return linearEasingFields();
-    if (nums[0] < 0 || nums[0] > 1 || nums[2] < 0 || nums[2] > 1) return linearEasingFields();
-    return {
-      easingKind: 2,
-      easingKeyword: 0,
-      bezierX1: Math.fround(nums[0]),
-      bezierY1: Math.fround(nums[1]),
-      bezierX2: Math.fround(nums[2]),
-      bezierY2: Math.fround(nums[3]),
-      stepsCount: 0,
-      stepsPosition: 0,
-    };
+    const inner = bezierMatch[1];
+    const p1 = inner.indexOf(',');
+    const p2 = p1 < 0 ? -1 : inner.indexOf(',', p1 + 1);
+    const p3 = p2 < 0 ? -1 : inner.indexOf(',', p2 + 1);
+    if (p1 < 0 || p2 < 0 || p3 < 0 || inner.indexOf(',', p3 + 1) >= 0) return setLinearEasingFields(out);
+    const n0 = Number(inner.slice(0, p1).trim());
+    const n1 = Number(inner.slice(p1 + 1, p2).trim());
+    const n2 = Number(inner.slice(p2 + 1, p3).trim());
+    const n3 = Number(inner.slice(p3 + 1).trim());
+    if (!Number.isFinite(n0) || !Number.isFinite(n1) || !Number.isFinite(n2) || !Number.isFinite(n3)) return setLinearEasingFields(out);
+    if (n0 < 0 || n0 > 1 || n2 < 0 || n2 > 1) return setLinearEasingFields(out);
+    out.easingKind = 2;
+    out.easingKeyword = 0;
+    out.bezierX1 = Math.fround(n0);
+    out.bezierY1 = Math.fround(n1);
+    out.bezierX2 = Math.fround(n2);
+    out.bezierY2 = Math.fround(n3);
+    out.stepsCount = 0;
+    out.stepsPosition = 0;
+    return out;
   }
   const stepsMatch = /^steps\(([^)]*)\)$/i.exec(text);
   if (stepsMatch) {
-    const parts = stepsMatch[1].split(',').map((p) => p.trim());
-    const count = Number(parts[0]);
-    if (!Number.isInteger(count) || count < 1) return linearEasingFields();
-    const posToken = (parts.length > 1 ? parts[1] : 'end').toLowerCase();
+    const inner = stepsMatch[1];
+    const comma = inner.indexOf(',');
+    const count = Number(comma < 0 ? inner.trim() : inner.slice(0, comma).trim());
+    if (!Number.isInteger(count) || count < 1) return setLinearEasingFields(out);
+    const posToken = (comma < 0 ? 'end' : inner.slice(comma + 1).trim()).toLowerCase();
     const stepsPosition = STEPS_POSITION_CODES[posToken];
-    if (stepsPosition === undefined) return linearEasingFields();
-    if (stepsPosition === 3 && count < 2) return linearEasingFields();
-    return {
-      easingKind: 3,
-      easingKeyword: 0,
-      bezierX1: 0,
-      bezierY1: 0,
-      bezierX2: 0,
-      bezierY2: 0,
-      stepsCount: count,
-      stepsPosition,
-    };
+    if (stepsPosition === undefined) return setLinearEasingFields(out);
+    if (stepsPosition === 3 && count < 2) return setLinearEasingFields(out);
+    out.easingKind = 3;
+    out.easingKeyword = 0;
+    out.bezierX1 = 0;
+    out.bezierY1 = 0;
+    out.bezierX2 = 0;
+    out.bezierY2 = 0;
+    out.stepsCount = count;
+    out.stepsPosition = stepsPosition;
+    return out;
   }
-  return linearEasingFields();
+  return setLinearEasingFields(out);
 }
 
 const ANIMATION_DIRECTION_CODES = Object.freeze({
@@ -3440,7 +3535,7 @@ function keywordCode(raw, table) {
 
 function animationRecordEntry(record, internString) {
   if (!isObjectLike(record) || Array.isArray(record)) return null;
-  const nameRaw = readProp(record, 'name').value;
+  const nameRaw = readPropValue(record, 'name');
   let keyframesRef = 0;
   if (typeof nameRaw === 'string') {
     const trimmed = nameRaw.trim();
@@ -3448,10 +3543,12 @@ function animationRecordEntry(record, internString) {
   } else if (nameRaw !== undefined && nameRaw !== null) {
     return null;
   }
-  const durationRaw = Number(readProp(record, 'duration').value === undefined ? 0 : readProp(record, 'duration').value);
-  const delayRaw = Number(readProp(record, 'delay').value === undefined ? 0 : readProp(record, 'delay').value);
+  const durationProp = readPropValue(record, 'duration');
+  const delayProp = readPropValue(record, 'delay');
+  const durationRaw = Number(durationProp === undefined ? 0 : durationProp);
+  const delayRaw = Number(delayProp === undefined ? 0 : delayProp);
   if (!Number.isFinite(durationRaw) || durationRaw < 0 || !Number.isFinite(delayRaw)) return null;
-  const iterationRaw = readProp(record, 'iterationCount').value;
+  const iterationRaw = readPropValue(record, 'iterationCount');
   let iterationKind = SIDE_V2_ITERATION_KIND.finite;
   let iterationCount = 1;
   if (typeof iterationRaw === 'string' && iterationRaw.trim().toLowerCase() === 'infinite') {
@@ -3464,21 +3561,30 @@ function animationRecordEntry(record, internString) {
     if (!Number.isFinite(n) || !(n > 0)) return null;
     iterationCount = Math.fround(n);
   }
-  const direction = keywordCode(readProp(record, 'direction').value, ANIMATION_DIRECTION_CODES)
+  const direction = keywordCode(readPropValue(record, 'direction'), ANIMATION_DIRECTION_CODES)
     ?? SIDE_V2_ANIMATION_DIRECTION.normal;
-  const fillMode = keywordCode(readProp(record, 'fillMode').value, ANIMATION_FILL_MODE_CODES)
+  const fillMode = keywordCode(readPropValue(record, 'fillMode'), ANIMATION_FILL_MODE_CODES)
     ?? SIDE_V2_FILL_MODE.none;
-  const playState = keywordCode(readProp(record, 'playState').value, ANIMATION_PLAY_STATE_CODES)
+  const playState = keywordCode(readPropValue(record, 'playState'), ANIMATION_PLAY_STATE_CODES)
     ?? SIDE_V2_PLAY_STATE.running;
-  const timingRaw = readProp(record, 'timingFunction').value;
-  const timing = typeof timingRaw === 'string' && timingRaw.trim() ? timingRaw.trim() : 'ease';
+  const timingRaw = readPropValue(record, 'timingFunction');
+  const trimmedTiming = typeof timingRaw === 'string' ? timingRaw.trim() : '';
+  const timing = trimmedTiming !== '' ? trimmedTiming : 'ease';
+  const easing = parseTransitionEasingInto(timing, EASING_PARSE_SCRATCH);
   return {
     entryKind: SIDE_V2_ANIMATION_ENTRY_KIND.animation,
     keyframesRef,
     propertyId: 0,
     duration: Math.fround(durationRaw),
     delay: Math.fround(delayRaw),
-    ...parseTransitionEasing(timing),
+    easingKind: easing.easingKind,
+    easingKeyword: easing.easingKeyword,
+    bezierX1: easing.bezierX1,
+    bezierY1: easing.bezierY1,
+    bezierX2: easing.bezierX2,
+    bezierY2: easing.bezierY2,
+    stepsCount: easing.stepsCount,
+    stepsPosition: easing.stepsPosition,
     iterationKind,
     iterationCount,
     direction,
@@ -3490,25 +3596,33 @@ function animationRecordEntry(record, internString) {
 
 function transitionRecordEntry(record, internString) {
   if (!isObjectLike(record) || Array.isArray(record)) return null;
-  const rawProperty = readProp(record, 'property').value;
+  const rawProperty = readPropValue(record, 'property');
   const propertyRaw = rawProperty === undefined || rawProperty === null ? 'all' : rawProperty;
   if (typeof propertyRaw !== 'string') return null;
   const property = propertyRaw.trim();
   if (property === '') return null;
   const propertyKey = property.toLowerCase();
   if (propertyKey === 'none') return null;
-  const durationRaw = Number(readProp(record, 'duration').value === undefined ? 0 : readProp(record, 'duration').value);
-  const delayRaw = Number(readProp(record, 'delay').value === undefined ? 0 : readProp(record, 'delay').value);
+  const durationRaw = Number(readPropValue(record, 'duration') === undefined ? 0 : readPropValue(record, 'duration'));
+  const delayRaw = Number(readPropValue(record, 'delay') === undefined ? 0 : readPropValue(record, 'delay'));
   if (!Number.isFinite(durationRaw) || durationRaw < 0 || !Number.isFinite(delayRaw)) return null;
-  const timingRaw = readProp(record, 'timingFunction').value;
+  const timingRaw = readPropValue(record, 'timingFunction');
   const timing = typeof timingRaw === 'string' && timingRaw.trim() ? timingRaw.trim() : 'ease';
+  const easing = parseTransitionEasingInto(timing, EASING_PARSE_SCRATCH);
   return {
     entryKind: SIDE_V2_ANIMATION_ENTRY_KIND.transition,
     keyframesRef: 0,
     propertyId: internString(propertyKey),
     duration: Math.fround(durationRaw > 0 ? durationRaw : 0),
     delay: Math.fround(delayRaw),
-    ...parseTransitionEasing(timing),
+    easingKind: easing.easingKind,
+    easingKeyword: easing.easingKeyword,
+    bezierX1: easing.bezierX1,
+    bezierY1: easing.bezierY1,
+    bezierX2: easing.bezierX2,
+    bezierY2: easing.bezierY2,
+    stepsCount: easing.stepsCount,
+    stepsPosition: easing.stepsPosition,
     iterationKind: SIDE_V2_ITERATION_KIND.unset,
     iterationCount: 0,
     direction: SIDE_V2_ANIMATION_DIRECTION.unset,
@@ -3535,19 +3649,27 @@ export function buildAnimationsRowEntries(animationStyle, internString) {
     throw invalidInputError('buildAnimationsRowEntries requires an internString(text) function');
   }
   const entries = [];
-  const animationsRaw = readProp(animationStyle, 'animations').value;
+  const animationsRaw = readPropValue(animationStyle, 'animations');
   if (animationsRaw !== null && animationsRaw !== undefined) {
-    const list = Array.isArray(animationsRaw) ? animationsRaw : [animationsRaw];
-    for (const record of list) {
-      const entry = animationRecordEntry(record, internString);
+    if (Array.isArray(animationsRaw)) {
+      for (let i = 0; i < animationsRaw.length; i += 1) {
+        const entry = animationRecordEntry(animationsRaw[i], internString);
+        if (entry !== null) entries.push(entry);
+      }
+    } else {
+      const entry = animationRecordEntry(animationsRaw, internString);
       if (entry !== null) entries.push(entry);
     }
   }
-  const transitionsRaw = readProp(animationStyle, 'transitions').value;
+  const transitionsRaw = readPropValue(animationStyle, 'transitions');
   if (transitionsRaw !== null && transitionsRaw !== undefined) {
-    const list = Array.isArray(transitionsRaw) ? transitionsRaw : [transitionsRaw];
-    for (const record of list) {
-      const entry = transitionRecordEntry(record, internString);
+    if (Array.isArray(transitionsRaw)) {
+      for (let i = 0; i < transitionsRaw.length; i += 1) {
+        const entry = transitionRecordEntry(transitionsRaw[i], internString);
+        if (entry !== null) entries.push(entry);
+      }
+    } else {
+      const entry = transitionRecordEntry(transitionsRaw, internString);
       if (entry !== null) entries.push(entry);
     }
   }
