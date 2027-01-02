@@ -50,8 +50,9 @@
  *（`src/air-input/hit-core-adapter.mjs`，core ABI v2，CAP_HIT_TEST），核心经
  * `setHitCoreProvider(core | () => core)` 注入（web boot 按需解析 `boot.core`）；
  * 几何经各节点 `_layoutRect()` / `_layoutProvider` 与样式（StyleRecord v2/v1
- * 或行内 style）由 `hit1-pack.mjs` 打包。未注入核心时 fail-closed：越界/
- * 非有限返回 null/[]，无核心亦返回 null/[] 且不抛错。旧 JS 命中 oracle 模块
+ * 或行内 style）由 `hit1-pack.mjs` 打包。越界/非有限坐标或未注入核心时返回 null/[]；
+ * 坐标 valueOf、视口/几何读取、核心 provider、适配器构造或命中执行抛错一律原样
+ * fail-closed 抛出（ADR-037，无 JS 命中回退、不吞错）。旧 JS 命中 oracle 模块
  * 已退役（air-vnode 的再导出模块亦于 M274 退役）；生产命中测试仅走 Rust
  * `air_hit_*` 经 hit-core-adapter.mjs。视口尺寸读取使用 `./helpers.mjs` 的
  * `readViewportSize`。
@@ -75,9 +76,9 @@ import { SVG_NS, compareTreeOrder, classTokensMatch, tagUpperMatches, readViewpo
 import { createHitCoreAdapter } from '../air-input/hit-core-adapter.mjs';
 import { createQueryCoreAdapter } from './query-core-adapter.mjs';
 
-/** WebIDL double 转换：Number(v)；抛错的 valueOf/Symbol.toPrimitive 一律降级为 NaN。 */
+/** WebIDL double 转换：Number(v)；valueOf/Symbol.toPrimitive 抛错原样传播（ADR-037）。 */
 function coerceDouble(value) {
-  try { return Number(value); } catch { return NaN; }
+  return Number(value);
 }
 
 /** InvalidCharacterError 抛出：宿主有 DOMException 时用之，否则退化为同名 Error（wx 等无 DOMException 全局的环境）。 */
@@ -400,7 +401,7 @@ export class VirtualDocument extends VNode {
     this._hitCoreAdapter = null;
     this._hitCoreAdapterSource = null;
     if (adapter && typeof adapter.dispose === 'function') {
-      try { adapter.dispose(); } catch { /* best-effort release */ }
+      adapter.dispose();
     }
   }
   _hitCoreAdapterFor() {
@@ -413,9 +414,10 @@ export class VirtualDocument extends VNode {
     if (typeof provider === 'function') {
       try {
         source = provider();
-      } catch {
-        this._disposeHitCoreAdapter();
-        return null;
+      } catch (err) {
+        this._hitCoreAdapter = null;
+        this._hitCoreAdapterSource = null;
+        throw err;
       }
     }
     if (!source || typeof source !== 'object') {
@@ -424,12 +426,14 @@ export class VirtualDocument extends VNode {
     }
     if (source !== this._hitCoreAdapterSource) {
       this._disposeHitCoreAdapter();
-      this._hitCoreAdapterSource = source;
       try {
         this._hitCoreAdapter = createHitCoreAdapter({ core: source });
-      } catch {
+      } catch (err) {
         this._hitCoreAdapter = null;
+        this._hitCoreAdapterSource = null;
+        throw err;
       }
+      this._hitCoreAdapterSource = source;
     }
     return this._hitCoreAdapter;
   }
@@ -461,7 +465,7 @@ export class VirtualDocument extends VNode {
     this._queryCoreAdapter = null;
     this._queryCoreAdapterSource = null;
     if (adapter && typeof adapter.dispose === 'function') {
-      try { adapter.dispose(); } catch { /* best-effort release */ }
+      adapter.dispose();
     }
   }
   _queryCoreAdapterFor() {
@@ -517,29 +521,21 @@ export class VirtualDocument extends VNode {
     const px = coerceDouble(x);
     const py = coerceDouble(y);
     if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
-    let viewport = null;
-    try { viewport = readViewportSize(this); } catch { viewport = null; }
+    const viewport = readViewportSize(this);
     if (viewport && (px < 0 || py < 0 || px >= viewport.width || py >= viewport.height)) return null;
-    let hitEl = null;
-    try { hitEl = this.documentElement; } catch { hitEl = null; }
-    if (!hitEl) {
-      try { hitEl = this.body; } catch { hitEl = null; }
-    }
+    let hitEl = this.documentElement;
+    if (!hitEl) hitEl = this.body;
     if (!hitEl) return null;
     const adapter = this._hitCoreAdapterFor();
     if (!adapter) return null;
-    try {
-      return adapter.collectHitElementsAtPoint({ doc: this, x: px, y: py });
-    } catch {
-      return null;
-    }
+    return adapter.collectHitElementsAtPoint({ doc: this, x: px, y: py });
   }
-  /** CSSOM View：点处最上层元素；坐标为视口 CSS px，越界/非有限/无法转换返回 null。 */
+  /** CSSOM View：点处最上层元素；坐标为视口 CSS px，越界/非有限/无核心返回 null，宿主/内核异常原样抛出。 */
   elementFromPoint(x, y) {
     const hits = this._hitPoints(x, y);
     return hits && hits.length ? hits[0] : null;
   }
-  /** CSSOM View：点处元素列表（最上层在前）；越界/非有限/无法转换返回 []。 */
+  /** CSSOM View：点处元素列表（最上层在前）；越界/非有限/无核心返回 []，宿主/内核异常原样抛出。 */
   elementsFromPoint(x, y) {
     const hits = this._hitPoints(x, y);
     return hits || [];
@@ -812,7 +808,7 @@ export class VirtualDocument extends VNode {
           this._deliveryScheduled = false;
           if (this._delivering) return;
           ranSync = true;
-          try { this.deliverDirtyBatch(); } catch { /* 订阅者异常不打断宿主帧循环 */ }
+          this.deliverDirtyBatch();
         });
       } catch (err) {
         this._deliveryScheduled = false;
@@ -849,19 +845,17 @@ export class VirtualDocument extends VNode {
     this._dirtyRecordsView = null;
     if (notify && batch.length && this._dirtySubscribers.size) {
       this._delivering = true;
-      let firstError = null;
       try {
         for (const cb of [...this._dirtySubscribers]) {
           if (!this._dirtySubscribers.has(cb)) continue;
-          try { cb(batch); } catch (err) { if (!firstError) firstError = err; }
+          cb(batch);
         }
       } finally {
         this._delivering = false;
       }
       if (this._dirtyOrder.length && this._dirtySubscribers.size && !this._inScheduleCall) {
-        try { this._scheduleDelivery(); } catch { /* 调度失败不阻塞本次投递结果 */ }
+        this._scheduleDelivery();
       }
-      if (firstError) throw firstError;
     }
     return batch;
   }
