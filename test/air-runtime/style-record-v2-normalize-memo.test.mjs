@@ -14,6 +14,7 @@ import {
 import {
   SIDE_V2_BG_LAYER_KIND,
   SIDE_V2_FILTER_KIND,
+  SIDE_V2_FONT_STYLE,
   SIDE_V2_GRADIENT_KIND,
   SIDE_V2_UNIT as SIDE_UNIT,
   SIDE_TABLE_REF_WORD,
@@ -63,12 +64,28 @@ test('parseFontFamilyList memoizes parsed names but returns a fresh mutable arra
   assert.equal(parseFontFamilyList(42), null);
 });
 
-test('parseFontFamilyList cache stays correct beyond its 2048-entry bound', () => {
+test('parseFontFamilyList cache stays correct beyond its 2048-entry bound and fails closed on invalid CSS', () => {
   for (let i = 0; i < 2100; i += 1) {
-    assert.deepEqual(parseFontFamilyList(`Family ${i}, serif`), [`Family ${i}`, 'serif']);
+    assert.deepEqual(parseFontFamilyList(`Family${i}, serif`), [`Family${i}`, 'serif']);
   }
-  assert.deepEqual(parseFontFamilyList('Family 0, serif'), ['Family 0', 'serif']);
-  assert.deepEqual(parseFontFamilyList('Family 2099, serif'), ['Family 2099', 'serif']);
+  assert.deepEqual(parseFontFamilyList('Family0, serif'), ['Family0', 'serif']);
+  assert.deepEqual(parseFontFamilyList('Family2099, serif'), ['Family2099', 'serif']);
+  let fallbackCalls = 0;
+  assert.throws(
+    () => {
+      try {
+        return parseFontFamilyList('Family 0, serif');
+      } catch (error) {
+        if (error && error.code === 'AIR_FONT_STACK_INVALID_CSS_VALUE') throw error;
+        fallbackCalls += 1;
+        return ['Family 0', 'serif'];
+      }
+    },
+    (error) => Boolean(error)
+      && error.name === 'FontStackError'
+      && error.code === 'AIR_FONT_STACK_INVALID_CSS_VALUE',
+  );
+  assert.equal(fallbackCalls, 0, 'lenient font-family fallback path must never be invoked');
 });
 
 test('normalizeStyleRecordV2Only memoizes side-ref-free rows and returns a fresh top-level style', () => {
@@ -332,4 +349,30 @@ test('normalizeStyleRecordV2Only does not cache failures and stays correct past 
   }
   const firstSized = encodeStyleRecordV2({ fontSize: 1 });
   assert.equal(normalizeStyleRecordV2Only({ words: firstSized, tables: null }).fontSize, 1);
+});
+
+test('normalizeStyleRecordV2Only fails closed with cause on hostile side-row getters and never caches errors', () => {
+  const row = baseRow();
+  row[SIDE_TABLE_REF_WORD.textExtras] = 1;
+  const sentinel = new Error('hostile textExtras fontStyle getter');
+  const hostileRow = { fontFamilyId: 1 };
+  Object.defineProperty(hostileRow, 'fontStyle', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw sentinel;
+    },
+  });
+  const tables = { textExtras: [hostileRow], fontFamilies: ['Arial, sans-serif'] };
+  assert.throws(
+    () => normalizeStyleRecordV2Only({ words: row, tables }),
+    (error) => Boolean(error)
+      && error.name === 'StyleRecordV2NormalizeError'
+      && error.code === 'INVALID_TEXT_EXTRAS_ROW'
+      && error.cause === sentinel,
+  );
+  Object.defineProperty(hostileRow, 'fontStyle', { value: SIDE_V2_FONT_STYLE.italic, enumerable: true, configurable: true });
+  const recovered = normalizeStyleRecordV2Only({ words: row, tables });
+  assert.equal(recovered.fontStyle, 'italic');
+  assert.equal(recovered.fontFamily, 'Arial');
 });

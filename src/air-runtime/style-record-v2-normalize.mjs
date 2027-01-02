@@ -421,12 +421,7 @@ export function v2InternerValue(tables, bucket, id) {
     const value = pool[id - 1];
     return typeof value === 'string' ? value : null;
   }
-  let interner;
-  try {
-    interner = getStyleRecordV2Interner(tables);
-  } catch (_internerError) {
-    return null;
-  }
+  const interner = getStyleRecordV2Interner(tables);
   const map = interner && interner[bucket];
   if (!(map instanceof Map)) return null;
   for (const [value, internedId] of map) {
@@ -517,8 +512,12 @@ export function v2ImagesRowDecoded(row) {
     const positionText = v2ObjectPositionText(row.objectPositionX, row.objectPositionY);
     if (positionText === undefined) return null;
     return { fit, position: positionText };
-  } catch (_imagesDecodeError) {
-    return null;
+  } catch (err) {
+    throw new StyleRecordV2NormalizeError(
+      'INVALID_IMAGES_ROW',
+      `images row threw during decode: ${err && err.message ? err.message : String(err)}`,
+      { kind: 'images', field: 'images', cause: err, causeCode: err && typeof err.code === 'string' ? err.code : null },
+    );
   }
 }
 
@@ -580,8 +579,12 @@ export function v2TextExtrasRowDecoded(row) {
       textFillColor,
       fontVariantNumeric: v2FontVariantNumericValue(mask),
     };
-  } catch (_textExtrasDecodeError) {
-    return null;
+  } catch (err) {
+    throw new StyleRecordV2NormalizeError(
+      'INVALID_TEXT_EXTRAS_ROW',
+      `textExtras row threw during decode: ${err && err.message ? err.message : String(err)}`,
+      { kind: 'textExtras', field: 'textExtras', cause: err, causeCode: err && typeof err.code === 'string' ? err.code : null },
+    );
   }
 }
 
@@ -664,14 +667,12 @@ export function v2ClipPositionToken(axis) {
 
 function v2AttachClipRefBox(shape, refBox) {
   if (typeof refBox === 'string' && refBox.length > 0) {
-    try {
-      Object.defineProperty(shape, 'refBox', {
-        value: refBox,
-        enumerable: false,
-        configurable: true,
-        writable: true,
-      });
-    } catch (_clipRefBoxError) { /* frozen record */ }
+    Object.defineProperty(shape, 'refBox', {
+      value: refBox,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
   }
   return shape;
 }
@@ -746,8 +747,12 @@ export function clipPathFromV2Row(row, refBox) {
       return v2AttachClipRefBox({ type: 'ellipse', radiusX, radiusY, position: { x: positionX, y: positionY } }, refBox);
     }
     return undefined;
-  } catch (_clipDecodeError) {
-    return undefined;
+  } catch (err) {
+    throw new StyleRecordV2NormalizeError(
+      'INVALID_CLIP_ROW',
+      `clipShapes row threw during decode: ${err && err.message ? err.message : String(err)}`,
+      { kind: 'clipShapes', field: 'clipPath', cause: err, causeCode: err && typeof err.code === 'string' ? err.code : null },
+    );
   }
 }
 
@@ -796,17 +801,16 @@ export function v2ClipPathsAgree(v2Shape, otherShape) {
   if (otherShape === null || otherShape === undefined) return false;
   try {
     if (JSON.stringify(v2Shape) === JSON.stringify(otherShape)) return true;
-  } catch (_clipJsonError) {
-    // Fall through to geometric comparison.
-  }
-  try {
     const a = resolveClipPathViaValueCore(v2Shape, V2_CLIP_COMPARE_BOX);
     const b = resolveClipPathViaValueCore(otherShape, V2_CLIP_COMPARE_BOX);
     if (!a || !b) return false;
     return v2ClipResolvedEqual(a, b);
-  } catch (clipCompareError) {
-    if (clipCompareError instanceof ValueCoreAdapterError) throw clipCompareError;
-    return false;
+  } catch (err) {
+    throw new StyleRecordV2NormalizeError(
+      'INVALID_CLIP_ROW',
+      `clip path comparison failed: ${err && err.message ? err.message : String(err)}`,
+      { kind: 'clipShapes', field: 'clipPath', cause: err, causeCode: err && typeof err.code === 'string' ? err.code : null },
+    );
   }
 }
 
@@ -1189,47 +1193,6 @@ export function parseFontFamilyName(value) {
   return names && names.length > 0 ? names[0] : null;
 }
 
-function parseFontFamilyListLenient(text) {
-  const names = [];
-  let out = '';
-  let quote = null;
-  let tokenQuoted = false;
-  const push = () => {
-    const name = tokenQuoted ? out.trim() : out.replace(/\s+/g, ' ').trim();
-    if (name.length > 0) names.push(name);
-    out = '';
-    tokenQuoted = false;
-  };
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (quote !== null) {
-      if (ch === '\\' && i + 1 < text.length) {
-        out += text[i + 1];
-        i += 1;
-        continue;
-      }
-      if (ch === quote) {
-        quote = null;
-        continue;
-      }
-      out += ch;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      tokenQuoted = true;
-      continue;
-    }
-    if (ch === ',') {
-      push();
-      continue;
-    }
-    out += ch;
-  }
-  push();
-  return names.length > 0 ? names : null;
-}
-
 const FONT_FAMILY_LIST_CACHE_MAX = 2048;
 // Bounded FIFO memo: CSS string -> { names, css } | null. `names` is internal
 // only and never handed out: every caller receives a fresh `names.slice()`.
@@ -1242,13 +1205,8 @@ function fontFamilyListEntry(value) {
   let names = null;
   const text = value.trim();
   if (text) {
-    try {
-      const parsed = parseCssFontFamilyList(text);
-      if (Array.isArray(parsed) && parsed.length > 0) names = parsed.slice();
-    } catch (_parseError) {
-      // Fall through to the lenient scanner for malformed CSS values.
-    }
-    if (names === null) names = parseFontFamilyListLenient(text);
+    const parsed = parseCssFontFamilyList(text);
+    if (Array.isArray(parsed) && parsed.length > 0) names = parsed.slice();
   }
   entry = names === null ? null : { names, css: formatFontFamilyList(names) };
   if (FONT_FAMILY_LIST_CACHE.size >= FONT_FAMILY_LIST_CACHE_MAX) {
@@ -1259,11 +1217,11 @@ function fontFamilyListEntry(value) {
 }
 
 /**
- * Pure: parse a CSS `font-family` list into ordered family names, handling quoted names (commas and
- * escapes inside quotes are preserved) and collapsing unquoted whitespace. Delegates to the air-font-stack
- * CSS parser (CSS escapes such as `\26` decode) and falls back to the lenient scanner for malformed
- * values so previously accepted inputs keep parsing. Returns null for non-strings or empty lists.
- * Parsed lists are memoized in a bounded (2048) FIFO cache; every call returns a fresh array.
+ * Pure: parse a CSS `font-family` list into ordered family names via the air-font-stack
+ * CSS parser (quoted commas and CSS escapes are decoded by the parser). Returns null for
+ * non-strings, empty lists or empty parser output; parser errors propagate without any
+ * lenient fallback. Parsed lists are memoized in a bounded (2048) FIFO cache; every call
+ * returns a fresh array.
  */
 export function parseFontFamilyList(value) {
   const entry = fontFamilyListEntry(value);
@@ -1517,7 +1475,14 @@ function v2TextShadowLayersStrict(layers) {
   const out = [];
   for (let i = 0; i < layers.length; i += 1) {
     const layer = v2ValidateShadowLayer(layers[i], i, 'textShadow');
-    const color = normalizeColor4(layer.color, null) || [0, 0, 0, 1];
+    const color = normalizeColor4(layer.color, null);
+    if (color === null) {
+      throw new StyleRecordV2NormalizeError(
+        'INVALID_SHADOW_ROW',
+        `textShadow layer ${i} has an undecodable color`,
+        { kind: 'shadows', field: 'textShadowRef', value: i },
+      );
+    }
     if (!(color[3] > 0)) continue;
     out.push({
       x: Number(layer.offsetX),
