@@ -240,11 +240,13 @@ function v2Color4Valid(raw) {
 }
 
 // The v2 meta lives in a module-private WeakMap keyed by the style object.
-// A per-style hidden symbol property had to be attached with
-// Object.defineProperty on every fresh normalized style (enumerable:false),
-// which dominated the hot path; WeakMap get/set keeps the meta invisible to
-// Object.keys, spread, JSON and deepStrictEqual without that cost.
+// Cloned/cached styles also carry a non-enumerable string property (a shared
+// prebuilt descriptor via Object.defineProperty is faster than a WeakMap.set
+// per fresh clone in V8), which styleV2MetaOf and copyStyleV2Meta read back;
+// WeakMap remains the source of truth for attachStyleV2Meta replacements.
 const STYLE_V2_META_MAP = new WeakMap();
+const STYLE_V2_META_CLONE_PROP = '__airRuntimeStyleV2CloneMeta';
+const STYLE_V2_META_CLONE_DESC = { value: null, enumerable: false, writable: true, configurable: true };
 
 const V2_F32_SCRATCH = new Float32Array(1);
 const V2_U32_SCRATCH = new Uint32Array(V2_F32_SCRATCH.buffer);
@@ -367,12 +369,17 @@ export const V2_CLIP_RADIUS_KEYWORD_NAME = new Map([
   [SIDE_V2_CLIP_RADIUS_KEYWORD.farthestCorner, 'farthest-corner'],
 ]);
 export function styleV2MetaOf(style) {
-  return style && typeof style === 'object' ? (STYLE_V2_META_MAP.get(style) || null) : null;
+  if (!style || typeof style !== 'object') return null;
+  return STYLE_V2_META_MAP.get(style) || style[STYLE_V2_META_CLONE_PROP] || null;
 }
 
 export function attachStyleV2Meta(style, meta) {
   if (!style || typeof style !== 'object' || !meta) return style;
   STYLE_V2_META_MAP.set(style, meta);
+  if (Object.prototype.hasOwnProperty.call(style, STYLE_V2_META_CLONE_PROP)) {
+    STYLE_V2_META_CLONE_DESC.value = meta;
+    Object.defineProperty(style, STYLE_V2_META_CLONE_PROP, STYLE_V2_META_CLONE_DESC);
+  }
   return style;
 }
 
@@ -1653,9 +1660,6 @@ const V2_CONTENT_REF_CACHE = new WeakMap();
 function cloneNormalizedV2Style(t) {
   const fontFamilyList = t.fontFamilyList;
   const fontVariantNumeric = t.fontVariantNumeric;
-  const textShadowRef = t.textShadowRef;
-  const filter = t.filter;
-  const backdropFilter = t.backdropFilter;
   const copy = {
     bgColor: [t.bgColor[0], t.bgColor[1], t.bgColor[2], t.bgColor[3]],
     color: [t.color[0], t.color[1], t.color[2], t.color[3]],
@@ -1677,7 +1681,7 @@ function cloneNormalizedV2Style(t) {
     transform: t.transform,
     transformRef: t.transformRef,
     shadowRef: t.shadowRef,
-    textShadowRef: textShadowRef.length === 0 ? [] : textShadowRef.slice(),
+    textShadowRef: t.textShadowRef.slice(),
     gradRef: t.gradRef,
     backgroundLayers: t.backgroundLayers,
     textGradient: t.textGradient,
@@ -1698,8 +1702,8 @@ function cloneNormalizedV2Style(t) {
     clipPath: t.clipPath,
     resolvedClipPath: t.resolvedClipPath,
     clipBox: t.clipBox,
-    filter: filter.length === 0 ? [] : filter.slice(),
-    backdropFilter: backdropFilter.length === 0 ? [] : backdropFilter.slice(),
+    filter: t.filter.slice(),
+    backdropFilter: t.backdropFilter.slice(),
     fontVariantNumeric: Array.isArray(fontVariantNumeric) ? fontVariantNumeric.slice() : fontVariantNumeric,
     animation: t.animation,
     transition: t.transition,
@@ -1720,8 +1724,11 @@ function cloneNormalizedV2Style(t) {
   if (t.radiusPercent !== undefined) copy.radiusPercent = t.radiusPercent;
   if (t.outlineStyle !== undefined) copy.outlineStyle = t.outlineStyle;
   if (t.outlineWidthPresent !== undefined) copy.outlineWidthPresent = t.outlineWidthPresent;
-  const meta = STYLE_V2_META_MAP.get(t);
-  if (meta) STYLE_V2_META_MAP.set(copy, meta);
+  const meta = styleV2MetaOf(t);
+  if (meta) {
+    STYLE_V2_META_CLONE_DESC.value = meta;
+    Object.defineProperty(copy, STYLE_V2_META_CLONE_PROP, STYLE_V2_META_CLONE_DESC);
+  }
   return copy;
 }
 
@@ -2194,6 +2201,12 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   let tables = null;
   if (v2ctxInput instanceof Uint32Array && v2ctxInput.length >= 128) {
     words = v2ctxInput;
+  } else if (v2ctxInput && typeof v2ctxInput === 'object'
+    && v2ctxInput.words instanceof Uint32Array && v2ctxInput.words.length >= 128) {
+    words = v2ctxInput.words;
+    const t = v2ctxInput.tables !== undefined ? v2ctxInput.tables
+      : (v2ctxInput.sideTablesV2 !== undefined ? v2ctxInput.sideTablesV2 : v2ctxInput.styleRecordV2SideTables);
+    tables = t && typeof t === 'object' ? t : null;
   } else {
     const ctx = normalizeStyleV2Context(v2ctxInput);
     if (!ctx) {
@@ -2392,19 +2405,6 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     display = wordCode;
   }
 
-  const overflowFromWord = (word, field) => {
-    const code = words[word] >>> 0;
-    if (code === 0) return OVERFLOW.VISIBLE;
-    const name = V2_OVERFLOW_NAME.get(code);
-    if (name === undefined || OVERFLOW_CODE_BY_NAME[name] === undefined) {
-      throw new StyleRecordV2NormalizeError(
-        'INVALID_ENUM',
-        `${field} enum code ${code} is not a valid STYLE_V2_ENUM.overflow code`,
-        { field, word, value: code },
-      );
-    }
-    return OVERFLOW_CODE_BY_NAME[name];
-  };
   const overflowX = v2OverflowFromWord(words, STYLE_V2_WORD.OVERFLOW_X, 'overflowX');
   const overflowY = v2OverflowFromWord(words, STYLE_V2_WORD.OVERFLOW_Y, 'overflowY');
 
@@ -2755,7 +2755,9 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   if (rev1 && rev1.textGradientRef !== 0 && rev1.textGradientRef !== undefined) {
     v2RecordTableRow(sideDeps, 'gradients', (rev1.textGradientRef >>> 0) - 1);
   }
-  const rev2Extras = v2Rev2ExtrasStyleFields(rev1, tables, { bgColor, color, radius });
+  const rev2Extras = schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2 || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V3
+    ? v2Rev2ExtrasStyleFields(rev1, tables, { bgColor, color, radius })
+    : null;
 
   const style = {
     bgColor,
@@ -2765,10 +2767,10 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     borderWidth: Math.max(borderWidths[0], borderWidths[1], borderWidths[2], borderWidths[3]),
     borderStyle,
     radius,
-    radiusRaw: rev2Extras.radiusRaw,
+    radiusRaw: rev2Extras ? rev2Extras.radiusRaw : null,
     opacity,
-    mixBlendMode: rev2Extras.mixBlendMode,
-    isolation: rev2Extras.isolation,
+    mixBlendMode: rev2Extras ? rev2Extras.mixBlendMode : 'normal',
+    isolation: rev2Extras ? rev2Extras.isolation : 'auto',
     zIndex,
     display,
     visibility,
@@ -2781,7 +2783,7 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     textShadowRef,
     gradRef,
     backgroundLayers: null,
-    textGradient: rev2Extras.textGradient,
+    textGradient: rev2Extras ? rev2Extras.textGradient : null,
     bgImageResId,
     objectFit,
     objectPosition,
@@ -2804,12 +2806,12 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     fontVariantNumeric,
     animation,
     transition,
-    backgroundClip: rev2Extras.backgroundClipText ? 'text' : null,
+    backgroundClip: rev2Extras && rev2Extras.backgroundClipText ? 'text' : null,
     textFillColor,
     textStroke,
     textOverflow: rev1.textOverflowKeyword,
-    textDecoration: rev2Extras.textDecoration,
-    selectionStyle: rev2Extras.selectionStyle,
+    textDecoration: rev2Extras ? rev2Extras.textDecoration : null,
+    selectionStyle: rev2Extras ? rev2Extras.selectionStyle : null,
     transformOrigin,
     paddingWidths,
     whiteSpace,
@@ -2821,9 +2823,11 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   // Rev2/rev3-only extras fields with no rev1 counterpart are attached only
   // when the payload carries a non-default value, so zero-extras rev2/rev3
   // rows and all rev1 rows stay shape-identical to the rev1 baseline.
-  if (rev2Extras.radiusPercent !== 0) style.radiusPercent = rev2Extras.radiusPercent;
-  if (rev2Extras.outlineStyle !== null) style.outlineStyle = rev2Extras.outlineStyle;
-  if (rev2Extras.outlineWidthPresent) style.outlineWidthPresent = true;
+  if (rev2Extras !== null) {
+    if (rev2Extras.radiusPercent !== 0) style.radiusPercent = rev2Extras.radiusPercent;
+    if (rev2Extras.outlineStyle !== null) style.outlineStyle = rev2Extras.outlineStyle;
+    if (rev2Extras.outlineWidthPresent) style.outlineWidthPresent = true;
+  }
   attachStyleV2Meta(style, {
     shadow: shadowMeta,
     transform: transformMeta,
