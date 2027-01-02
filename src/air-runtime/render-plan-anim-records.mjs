@@ -887,17 +887,34 @@ function parseTransShorthandViaKernel(text, opts) {
 }
 
 
-function resolveAnimationRecordsWith(style, parseShorthand) {
-  if (!style || typeof style !== 'object') return null;
+function isValidStructuredAnimationRaw(raw) {
+  if (raw === undefined || raw === null) return false;
+  if (!Array.isArray(raw)) return typeof raw === 'object';
+  const len = raw.length;
+  if (len === 0) return false;
+  for (let i = 0; i < len; i += 1) {
+    const record = raw[i];
+    if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
+  }
+  return true;
+}
+
+
+function playStateStatesOfStyle(style) {
   const psRaw = style.animationPlayState !== undefined ? style.animationPlayState
     : (style['animation-play-state'] !== undefined ? style['animation-play-state'] : undefined);
-  const hasPlayState = psRaw !== undefined && psRaw !== null;
-  const states = hasPlayState ? playStateStatesFor(psRaw) : null;
-  if (hasPlayState && states === null) return null;
+  if (psRaw === undefined || psRaw === null) return undefined;
+  return playStateStatesFor(psRaw);
+}
+
+
+function resolveAnimationRecordsWith(style, parseShorthand) {
+  if (!style || typeof style !== 'object') return null;
   const rawStructured = structuredAnimationRaw(style);
-  if (rawStructured !== undefined) {
-    const copied = copyStructuredAnimationRecords(rawStructured, states);
-    if (copied !== null) return copied;
+  if (isValidStructuredAnimationRaw(rawStructured)) {
+    const states = playStateStatesOfStyle(style);
+    if (states === null) return null;
+    return copyStructuredAnimationRecords(rawStructured, states ?? null);
   }
   if (typeof style.animation !== 'string' || !style.animation.trim()) return null;
   let parsed = null;
@@ -908,10 +925,12 @@ function resolveAnimationRecordsWith(style, parseShorthand) {
     return null;
   }
   if (parsed === null) return null;
+  const states = playStateStatesOfStyle(style);
+  if (states === null) return null;
   const records = Array.isArray(parsed) ? parsed : [parsed];
   const recordCount = records.length;
   const out = new Array(recordCount);
-  if (states !== null) {
+  if (states !== undefined) {
     const stateCount = states.length;
     for (let i = 0; i < recordCount; i += 1) {
       const next = copyRecordOwnProperties(records[i]);

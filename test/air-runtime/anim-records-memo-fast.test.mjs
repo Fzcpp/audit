@@ -543,3 +543,88 @@ test('top-level shorthand path keeps value-core provider semantics: fail-closed 
   });
   assert.equal(providerCalls, 0, 'structured and blank paths never resolve the provider');
 });
+
+
+test('r1 P1-1 regression: invalid playState on shorthand path still parses first (unbound throws typed error, bound calls kernel once)', () => {
+  const badStyles = [
+    { animation: 'fade 1s', animationPlayState: 'bogus' },
+    { animation: 'fade 1s', animationPlayState: [] },
+    { animation: 'fade 1s', 'animation-play-state': 'paused, nope' },
+    { animations: [null], animation: 'fade 1s', animationPlayState: 'bogus' },
+    { animations: 'fade', animation: 'fade 1s', animationPlayState: 'bogus' },
+    { animations: [], animation: 'fade 1s', animationPlayState: 'bogus' },
+  ];
+
+  // a) Unbound provider: baseline resolves shorthand first -> throws typed ValueCoreAdapterError.
+  const previous = getValueCoreAdapterProvider();
+  try {
+    for (const provider of [null, () => null]) {
+      setValueCoreAdapterProvider(provider);
+      for (const style of badStyles) {
+        let caught = null;
+        try {
+          resolveAnimationRecordsForStyle(style);
+        } catch (e) {
+          caught = e;
+        } finally {
+          // keep loop deterministic
+        }
+        assert.ok(caught instanceof ValueCoreAdapterError, `expected ValueCoreAdapterError, got ${caught}`);
+        assert.equal(caught.code, VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS);
+        assert.equal(caught.details.operation, 'parseAnimationShorthand');
+        assert.equal(caught.details.reason, 'value-core-adapter-unbound');
+      }
+    }
+
+    // Pure valid structured records with invalid playState never touch the provider and return null.
+    setValueCoreAdapterProvider(null);
+    assert.equal(
+      resolveAnimationRecordsForStyle({ animations: [{ name: 'a', duration: 1 }], animationPlayState: 'bogus' }),
+      null,
+    );
+
+    // Blank shorthand with invalid playState short-circuits before provider (returns null).
+    assert.equal(resolveAnimationRecordsForStyle({ animation: '   ', animationPlayState: 'bogus' }), null);
+  } finally {
+    setValueCoreAdapterProvider(previous);
+  }
+
+  // b) Bound spy adapter: baseline calls air_style_value_parse_animation_shorthand exactly once, then returns null.
+  let parseCalls = 0;
+  let lastErrorCode = 0;
+  const wrapped = { memory: REAL_EXPORTS.memory };
+  const accessors = new Set([
+    'air_style_value_abi_version', 'air_style_value_error_code', 'air_style_value_result_count',
+    'air_style_value_result_ptr', 'air_style_value_result_stride', 'air_style_value_text_len', 'air_style_value_text_ptr',
+  ]);
+  for (const key of Object.keys(REAL_EXPORTS)) {
+    if (key === 'memory' || key === 'air_style_value_error_code') continue;
+    wrapped[key] = (...args) => {
+      if (key === 'air_style_value_parse_animation_shorthand') parseCalls += 1;
+      const status = REAL_EXPORTS[key](...args);
+      if (key.startsWith('air_style_value_') && !accessors.has(key)) lastErrorCode = status >>> 0;
+      return status;
+    };
+  }
+  wrapped.air_style_value_error_code = () => lastErrorCode;
+  const spyAdapter = createValueCoreAdapter({ exports: wrapped, memory: REAL_EXPORTS.memory });
+  try {
+    setValueCoreAdapterProvider(spyAdapter);
+    for (const style of badStyles) {
+      parseCalls = 0;
+      const out = resolveAnimationRecordsForStyle(style);
+      assert.equal(out, null, 'invalid playState returns null after shorthand parse');
+      assert.equal(parseCalls, 1, `expected exactly 1 shorthand kernel call, got ${parseCalls} for ${JSON.stringify(style)}`);
+    }
+
+    // Pure valid structured + invalid playState: zero kernel calls, null result.
+    parseCalls = 0;
+    assert.equal(
+      resolveAnimationRecordsForStyle({ animations: [{ name: 'a', duration: 1 }], animationPlayState: 'bogus' }),
+      null,
+    );
+    assert.equal(parseCalls, 0, 'valid structured path never calls kernel');
+  } finally {
+    setValueCoreAdapterProvider(previous);
+  }
+});
