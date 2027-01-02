@@ -175,10 +175,11 @@
  *   validateTransitionRecords，信封形走 validateAnimationStyleRecord——
  *   三者与 resolver 实际产出逐形对齐。
  *
- * 健壮性保证：所有校验函数为纯函数，对任意输入都不抛错；只把
- * Object.prototype 或 null 原型对象视为记录（Map / Date / Set / class 实例
- * 一律拒绝，Object.create(null) 接受）；属性读取与键枚举均捕获宿主 getter /
- * Proxy 异常并转为结构化错误；轨道递归带循环引用检测与深度上限，避免栈溢出。
+ * 契约边界：校验函数只把 Object.prototype 或 null 原型对象视为记录
+ * （Map / Date / Set / class 实例一律拒绝，Object.create(null) 接受）；
+ * 非契约形状返回 { ok: false, errors }，而宿主 getter / Proxy 抛出的异常
+ * 一律向上抛出（ADR-037 零容错），绝不吞错转为 ok:false；轨道递归带循环
+ * 引用检测与深度上限，避免栈溢出。
  */
 
 import {
@@ -434,7 +435,7 @@ const TEXT_OVERFLOW_MAX_TEXT_LENGTH = 4096;
  * Normalize a raw `text-overflow` token to `'clip' | 'ellipsis' | null`
  * (trim + lowercase + strip trailing `!important`; non-strings, >4096 chars and
  * non-keyword tokens yield null). Mirrored verbatim from the air-style
- * `parseTextOverflow`. Never throws.
+ * `parseTextOverflow`. Getter/Proxy exceptions propagate (ADR-037).
  *
  * @param {*} text
  * @returns {'clip'|'ellipsis'|null}
@@ -443,11 +444,7 @@ export function parseTextOverflow(text) {
   if (typeof text !== 'string') return null;
   if (text.length > TEXT_OVERFLOW_MAX_TEXT_LENGTH) return null;
   let token;
-  try {
-    token = text.trim().toLowerCase();
-  } catch {
-    return null;
-  }
+  token = text.trim().toLowerCase();
   if (token.endsWith('!important')) {
     token = token.slice(0, -10).replace(/[\s\uFEFF]+$/, '');
   }
@@ -528,47 +525,30 @@ const FILTER_DROP_SHADOW_FIELDS = Object.freeze(['type', 'offsetX', 'offsetY', '
 const MAX_FILTER_FUNCTIONS = 4096;
 const MAX_FONT_VARIANT_NUMERIC_TOKENS = 4096;
 const MAX_BOX_EXTRAS_SHADOW_LAYERS = 4096;
-const READ_FAILED = Symbol('read-failed');
 const OBJECT_PROTO = Object.prototype;
 
 function isPlainRecord(value) {
   if (value === null || typeof value !== 'object') return false;
-  try {
-    const proto = Object.getPrototypeOf(value);
-    return proto === OBJECT_PROTO || proto === null;
-  } catch {
-    return false;
-  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === OBJECT_PROTO || proto === null;
 }
 
 function safeIsArray(value) {
-  try {
-    return Array.isArray(value);
-  } catch {
-    return false;
-  }
+  return Array.isArray(value);
 }
 
 function safeGet(obj, key) {
-  try {
-    return { ok: true, value: obj[key] };
-  } catch {
-    return { ok: false, value: undefined };
-  }
+  return { ok: true, value: obj[key] };
 }
 
 function safeOwnKeys(obj) {
-  try {
-    return Object.keys(obj);
-  } catch {
-    return null;
-  }
+  return Object.keys(obj);
 }
 
 function readStrict(options) {
   if (options === null || typeof options !== 'object') return false;
   const r = safeGet(options, 'strict');
-  return r.ok && r.value === true;
+  return r.value === true;
 }
 
 function isFiniteNumber(value) {
@@ -639,15 +619,11 @@ function validateTextStrokeInner(record, strict) {
   }
   checkUnknownFields(record, TEXT_STROKE_FIELDS, 'textStroke', strict, errors);
   const width = safeGet(record, 'width');
-  if (!width.ok) {
-    errors.push('textStroke.width could not be read');
-  } else if (!isNonNegativeFinite(width.value)) {
+  if (!isNonNegativeFinite(width.value)) {
     errors.push(`textStroke.width must be a finite non-negative number (px), got ${describeValue(width.value)}`);
   }
   const color = safeGet(record, 'color');
-  if (!color.ok) {
-    errors.push('textStroke.color could not be read');
-  } else if (safeIsArray(color.value)) {
+  if (safeIsArray(color.value)) {
     // Normalized form (air-runtime normalizeTextStrokeRecord): [r, g, b] or
     // [r, g, b, a] with alpha defaulting to 1; channels are clamped 0..1
     // numbers by the producer, so anything outside that range is invalid.
@@ -658,9 +634,7 @@ function validateTextStrokeInner(record, strict) {
     } else {
       for (let i = 0; i < len; i += 1) {
         const ch = safeGet(color.value, i);
-        if (!ch.ok) {
-          errors.push(`textStroke.color[${i}] could not be read`);
-        } else if (!isFiniteNumber(ch.value) || ch.value < 0 || ch.value > 1) {
+        if (!isFiniteNumber(ch.value) || ch.value < 0 || ch.value > 1) {
           errors.push(`textStroke.color[${i}] must be a finite number in [0, 1], got ${describeValue(ch.value)}`);
         }
       }
@@ -670,18 +644,13 @@ function validateTextStrokeInner(record, strict) {
   } else {
     checkUnknownFields(color.value, TEXT_STROKE_COLOR_FIELDS, 'textStroke.color', strict, errors);
     const keys = safeOwnKeys(color.value);
-    if (keys === null) errors.push('textStroke.color fields could not be inspected');
     for (const channel of TEXT_STROKE_COLOR_FIELDS) {
-      const present = keys === null ? true : keys.includes(channel);
+      const present = keys.includes(channel);
       if (!present) {
         if (strict) errors.push(`textStroke.color.${channel} is required in strict mode`);
         continue;
       }
       const r = safeGet(color.value, channel);
-      if (!r.ok) {
-        errors.push(`textStroke.color.${channel} could not be read`);
-        continue;
-      }
       if (!isFiniteNumber(r.value) || r.value < 0 || r.value > 1) {
         errors.push(`textStroke.color.${channel} must be a finite number in [0, 1], got ${describeValue(r.value)}`);
       }
@@ -698,18 +667,14 @@ function validateTextStrokeInner(record, strict) {
  * normalizeTextStrokeRecord 的归一化数组形 `[r, g, b]` / `[r, g, b, a]`
  * （长度恰为 3 或 4，通道均为 0..1 有限数）。对象形非严格模式缺失通道按
  * 元素颜色回退，合同上视为合法（与 resolver 的 currentColor 回退同型）。
- * 记录本身只接受普通对象或 null 原型对象；任意恶意输入都不抛错。
+ * 记录本身只接受普通对象或 null 原型对象；getter/Proxy 抛出的异常原样抛出。
  *
  * @param {*} record
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateTextStrokeRecord(record, options) {
-  try {
-    return validateTextStrokeInner(record, readStrict(options));
-  } catch {
-    return { ok: false, errors: ['textStroke: hostile input could not be validated'] };
-  }
+  return validateTextStrokeInner(record, readStrict(options));
 }
 
 function isValidTimingFunction(value) {
@@ -832,11 +797,7 @@ function validateAnimationLikeInner(record, strict, kind) {
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateAnimationRecord(record, options) {
-  try {
-    return validateAnimationLikeInner(record, readStrict(options), 'animation');
-  } catch {
-    return { ok: false, errors: ['animation: hostile input could not be validated'] };
-  }
+  return validateAnimationLikeInner(record, readStrict(options), 'animation');
 }
 
 /**
@@ -852,11 +813,7 @@ export function validateAnimationRecord(record, options) {
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateTransitionRecord(record, options) {
-  try {
-    return validateAnimationLikeInner(record, readStrict(options), 'transition');
-  } catch {
-    return { ok: false, errors: ['transition: hostile input could not be validated'] };
-  }
+  return validateAnimationLikeInner(record, readStrict(options), 'transition');
 }
 
 const MAX_ANIMATION_RECORDS = 4096;
@@ -873,7 +830,7 @@ function validateAnimationLikeListInner(record, strict, kind) {
     // one record; this entry point validates each item with its index labelled.
     if (safeIsArray(record)) {
       const lengthRes = safeGet(record, 'length');
-      const length = lengthRes.ok && Number.isInteger(lengthRes.value) && lengthRes.value >= 0 ? lengthRes.value : -1;
+      const length = Number.isInteger(lengthRes.value) && lengthRes.value >= 0 ? lengthRes.value : -1;
       if (length < 0) {
         errors.push(`${label} list length could not be read`);
         return { ok: false, errors };
@@ -889,10 +846,6 @@ function validateAnimationLikeListInner(record, strict, kind) {
       for (let i = 0; i < length; i += 1) {
         const itemLabel = `${label}[${i}]`;
         const entry = safeGet(record, i);
-        if (!entry.ok) {
-          errors.push(`${itemLabel} could not be read`);
-          continue;
-        }
         const item = entry.value;
         if (item === null || item === undefined) {
           errors.push(`${itemLabel} must be a plain ${label} record, null, or undefined placeholder is not a list entry, got ${describeValue(item)}`);
@@ -918,18 +871,14 @@ function validateAnimationLikeListInner(record, strict, kind) {
  * 校验结构化 animation 记录列表（逗号列表形）：null / undefined / 单条普通
  * 对象均与单条校验同义（生产方单条不包数组），数组逐条按
  * validateAnimationRecord 校验且错误带 `[i]` 索引前缀。空数组拒绝（生产方
- * 从不发空列表，未声明用 null）。任意敌意输入都不抛错。
+ * 从不发空列表，未声明用 null）。getter/Proxy 抛出的异常原样抛出。
  *
  * @param {*} record
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateAnimationRecords(record, options) {
-  try {
-    return validateAnimationLikeListInner(record, readStrict(options), 'animation');
-  } catch {
-    return { ok: false, errors: ['animation: hostile input could not be validated'] };
-  }
+  return validateAnimationLikeListInner(record, readStrict(options), 'animation');
 }
 
 /**
@@ -941,11 +890,7 @@ export function validateAnimationRecords(record, options) {
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateTransitionRecords(record, options) {
-  try {
-    return validateAnimationLikeListInner(record, readStrict(options), 'transition');
-  } catch {
-    return { ok: false, errors: ['transition: hostile input could not be validated'] };
-  }
+  return validateAnimationLikeListInner(record, readStrict(options), 'transition');
 }
 
 function validateAnimationStyleInner(record, strict) {
@@ -959,10 +904,6 @@ function validateAnimationStyleInner(record, strict) {
   for (const [side, listValidator] of [['animations', validateAnimationLikeListInner], ['transitions', validateAnimationLikeListInner]]) {
     const kind = side === 'animations' ? 'animation' : 'transition';
     const r = safeGet(record, side);
-    if (!r.ok) {
-      errors.push(`animationStyle.${side} could not be read`);
-      continue;
-    }
     if (r.value === undefined || r.value === null) continue;
     const result = listValidator(r.value, strict, kind);
     for (const e of result.errors) errors.push(`animationStyle.${e}`);
@@ -981,11 +922,7 @@ function validateAnimationStyleInner(record, strict) {
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateAnimationStyleRecord(record, options) {
-  try {
-    return validateAnimationStyleInner(record, readStrict(options));
-  } catch {
-    return { ok: false, errors: ['animationStyle: hostile input could not be validated'] };
-  }
+  return validateAnimationStyleInner(record, readStrict(options));
 }
 
 function validateTransformOriginInner(record, strict) {
@@ -998,10 +935,6 @@ function validateTransformOriginInner(record, strict) {
   checkUnknownFields(record, TRANSFORM_ORIGIN_FIELDS, 'transformOrigin', strict, errors);
   for (const axis of TRANSFORM_ORIGIN_FIELDS) {
     const r = safeGet(record, axis);
-    if (!r.ok) {
-      errors.push(`transformOrigin.${axis} could not be read`);
-      continue;
-    }
     if (!isFiniteNumber(r.value)) {
       errors.push(`transformOrigin.${axis} must be a finite pixel number (resolveTransformOrigin output), got ${describeValue(r.value)}`);
     }
@@ -1022,11 +955,7 @@ function validateTransformOriginInner(record, strict) {
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateTransformOriginRecord(record, options) {
-  try {
-    return validateTransformOriginInner(record, readStrict(options));
-  } catch {
-    return { ok: false, errors: ['transformOrigin: hostile input could not be validated'] };
-  }
+  return validateTransformOriginInner(record, readStrict(options));
 }
 
 const BOX_EXTRAS_ORIGIN_FIELDS = Object.freeze(['x', 'y', 'z']);
@@ -1111,9 +1040,7 @@ function validateShadowLayerColorInner(color, label, errors, strict) {
   checkUnknownFields(color, SHADOW_LAYER_COLOR_FIELDS, label, strict, errors);
   for (const channel of SHADOW_LAYER_COLOR_FIELDS) {
     const r = safeGet(color, channel);
-    if (!r.ok) {
-      errors.push(`${label}.${channel} could not be read`);
-    } else if (r.value !== undefined && (!isFiniteNumber(r.value) || r.value < 0 || r.value > 1)) {
+    if (r.value !== undefined && (!isFiniteNumber(r.value) || r.value < 0 || r.value > 1)) {
       errors.push(`${label}.${channel} must be a finite number in [0, 1], got ${describeValue(r.value)}`);
     }
   }
@@ -1127,28 +1054,20 @@ function validateShadowLayerInner(layer, label, errors, strict) {
   checkUnknownFields(layer, SHADOW_LAYER_FIELDS, label, strict, errors);
   for (const field of ['offsetX', 'offsetY', 'spread']) {
     const r = safeGet(layer, field);
-    if (!r.ok) {
-      errors.push(`${label}.${field} could not be read`);
-    } else if (r.value !== undefined && !isFiniteNumber(r.value)) {
+    if (r.value !== undefined && !isFiniteNumber(r.value)) {
       errors.push(`${label}.${field} must be a finite number (px), got ${describeValue(r.value)}`);
     }
   }
   const blur = safeGet(layer, 'blur');
-  if (!blur.ok) {
-    errors.push(`${label}.blur could not be read`);
-  } else if (blur.value !== undefined && !isNonNegativeFinite(blur.value)) {
+  if (blur.value !== undefined && !isNonNegativeFinite(blur.value)) {
     errors.push(`${label}.blur must be a finite non-negative number (px), got ${describeValue(blur.value)}`);
   }
   const color = safeGet(layer, 'color');
-  if (!color.ok) {
-    errors.push(`${label}.color could not be read`);
-  } else if (color.value !== undefined && color.value !== null) {
+  if (color.value !== undefined && color.value !== null) {
     validateShadowLayerColorInner(color.value, `${label}.color`, errors, strict);
   }
   const inset = safeGet(layer, 'inset');
-  if (!inset.ok) {
-    errors.push(`${label}.inset could not be read`);
-  } else if (inset.value !== undefined && typeof inset.value !== 'boolean') {
+  if (inset.value !== undefined && typeof inset.value !== 'boolean') {
     errors.push(`${label}.inset must be a boolean, got ${describeValue(inset.value)}`);
   }
 }
@@ -1160,7 +1079,7 @@ function validateShadowLayersFieldInner(value, label, errors, strict) {
     return;
   }
   const lengthRes = safeGet(value, 'length');
-  const length = lengthRes.ok && Number.isInteger(lengthRes.value) && lengthRes.value >= 0 ? lengthRes.value : -1;
+  const length = Number.isInteger(lengthRes.value) && lengthRes.value >= 0 ? lengthRes.value : -1;
   if (length < 0) {
     errors.push(`${label} length could not be read`);
     return;
@@ -1171,10 +1090,6 @@ function validateShadowLayersFieldInner(value, label, errors, strict) {
   }
   for (let i = 0; i < length; i += 1) {
     const entry = safeGet(value, i);
-    if (!entry.ok) {
-      errors.push(`${label}[${i}] could not be read`);
-      continue;
-    }
     validateShadowLayerInner(entry.value, `${label}[${i}]`, errors, strict);
   }
 }
@@ -1503,7 +1418,7 @@ function checkMathExpressionLocal(expression) {
 function safeField(record, key) {
   if (!isPlainRecord(record)) return undefined;
   const r = safeGet(record, key);
-  return r.ok ? r.value : undefined;
+  return r.value;
 }
 
 function trackTypeOf(track) {
@@ -1513,7 +1428,7 @@ function trackTypeOf(track) {
 
 function safeArrayLength(value) {
   const r = safeGet(value, 'length');
-  return r.ok && Number.isInteger(r.value) && r.value >= 0 ? r.value : -1;
+  return Number.isInteger(r.value) && r.value >= 0 ? r.value : -1;
 }
 
 function readArrayItems(list, label, errors) {
@@ -1529,11 +1444,6 @@ function readArrayItems(list, label, errors) {
   const items = [];
   for (let i = 0; i < length; i += 1) {
     const r = safeGet(list, i);
-    if (!r.ok) {
-      errors.push(`${label}[${i}] could not be read`);
-      items.push(READ_FAILED);
-      continue;
-    }
     items.push(r.value);
   }
   return items;
@@ -1586,8 +1496,7 @@ function isFixedRepeatTrack(track) {
   let fixedTracks = 0;
   for (let i = 0; i < length; i += 1) {
     const r = safeGet(tracks, i);
-    if (!r.ok) return false;
-    if (trackTypeOf(r.value) === 'line-names') continue;
+        if (trackTypeOf(r.value) === 'line-names') continue;
     fixedTracks += 1;
     if (!isFixedSizeTrack(r.value)) return false;
   }
@@ -1632,26 +1541,23 @@ function validateTrack(track, label, errors, opts) {
     }
     if (type === 'length') {
       const unitRes = safeGet(track, 'unit');
-      const unit = unitRes.ok ? unitRes.value : undefined;
-      if (!unitRes.ok) errors.push(`${label}.unit could not be read`);
-      else if (typeof unit !== 'string' || !TRACK_LENGTH_UNITS.includes(unit)) {
+      const unit = unitRes.value;
+      if (typeof unit !== 'string' || !TRACK_LENGTH_UNITS.includes(unit)) {
         errors.push(`${label}.unit must be one of ${TRACK_LENGTH_UNITS.join('|')}, got ${describeValue(unit)}`);
       }
       const valueRes = safeGet(track, 'value');
-      if (!valueRes.ok) errors.push(`${label}.value could not be read`);
-      else if (!isNonNegativeFinite(valueRes.value)) {
+      if (!isNonNegativeFinite(valueRes.value)) {
         errors.push(`${label}.value must be a finite non-negative number, got ${describeValue(valueRes.value)}`);
       } else if (unit === 'calc' && valueRes.value !== 0) {
         errors.push(`${label}.value must be 0 for calc tracks (producer always emits 0), got ${describeValue(valueRes.value)}`);
       }
       if (opts.strict && unit !== 'calc') {
         const keys = safeOwnKeys(track);
-        if (keys !== null && keys.includes('expression')) errors.push(`${label}.expression is only allowed for calc tracks`);
+        if (keys.includes('expression')) errors.push(`${label}.expression is only allowed for calc tracks`);
       }
       if (unit === 'calc') {
         const exprRes = safeGet(track, 'expression');
-        if (!exprRes.ok) errors.push(`${label}.expression could not be read`);
-        else if (typeof exprRes.value !== 'string') {
+        if (typeof exprRes.value !== 'string') {
           errors.push(`${label}.expression must be a string for calc tracks, got ${describeValue(exprRes.value)}`);
         } else {
           const check = checkMathExpressionLocal(exprRes.value);
@@ -1663,8 +1569,7 @@ function validateTrack(track, label, errors, opts) {
     }
     if (type === 'fr') {
       const valueRes = safeGet(track, 'value');
-      if (!valueRes.ok) errors.push(`${label}.value could not be read`);
-      else if (!isNonNegativeFinite(valueRes.value)) {
+      if (!isNonNegativeFinite(valueRes.value)) {
         errors.push(`${label}.value must be a finite non-negative number for fr tracks, got ${describeValue(valueRes.value)}`);
       }
       return;
@@ -1672,8 +1577,7 @@ function validateTrack(track, label, errors, opts) {
     if (type === 'minmax') {
       const minRes = safeGet(track, 'min');
       const maxRes = safeGet(track, 'max');
-      if (!minRes.ok) errors.push(`${label}.min could not be read`);
-      else if (!isPlainRecord(minRes.value)) errors.push(`${label}.min must be a plain track object, got ${describeValue(minRes.value)}`);
+      if (!isPlainRecord(minRes.value)) errors.push(`${label}.min must be a plain track object, got ${describeValue(minRes.value)}`);
       else {
         const minType = trackTypeOf(minRes.value);
         if (minType === 'minmax' || minType === 'fit-content' || minType === 'repeat' || minType === 'line-names') {
@@ -1684,8 +1588,7 @@ function validateTrack(track, label, errors, opts) {
           kind: opts.kind, allowRepeat: false, allowLineNames: false, depth: opts.depth + 1, ancestors: opts.ancestors, strict: opts.strict,
         });
       }
-      if (!maxRes.ok) errors.push(`${label}.max could not be read`);
-      else if (!isPlainRecord(maxRes.value)) errors.push(`${label}.max must be a plain track object, got ${describeValue(maxRes.value)}`);
+      if (!isPlainRecord(maxRes.value)) errors.push(`${label}.max must be a plain track object, got ${describeValue(maxRes.value)}`);
       else {
         const maxType = trackTypeOf(maxRes.value);
         if (maxType === 'minmax' || maxType === 'fit-content' || maxType === 'repeat' || maxType === 'line-names') {
@@ -1699,8 +1602,7 @@ function validateTrack(track, label, errors, opts) {
     }
     if (type === 'fit-content') {
       const valueRes = safeGet(track, 'value');
-      if (!valueRes.ok) errors.push(`${label}.value could not be read`);
-      else if (!isPlainRecord(valueRes.value) || trackTypeOf(valueRes.value) !== 'length') {
+      if (!isPlainRecord(valueRes.value) || trackTypeOf(valueRes.value) !== 'length') {
         errors.push(`${label}.value must be a length track for fit-content, got ${describeValue(valueRes.value)}`);
       } else {
         validateTrack(valueRes.value, `${label}.value`, errors, {
@@ -1711,15 +1613,13 @@ function validateTrack(track, label, errors, opts) {
     }
     if (type === 'repeat') {
       const countRes = safeGet(track, 'count');
-      const count = countRes.ok ? countRes.value : undefined;
+      const count = countRes.value;
       const autoRepeat = count === 'auto-fill' || count === 'auto-fit';
-      if (!countRes.ok) errors.push(`${label}.count could not be read`);
-      else if (!(autoRepeat || isCanonicalRepeatCount(count))) {
+      if (!(autoRepeat || isCanonicalRepeatCount(count))) {
         errors.push(`${label}.count must be a canonical integer >= 1 (numeric, not '2' or '2.0'), 'auto-fill', or 'auto-fit', got ${describeValue(count)}`);
       }
       const tracksRes = safeGet(track, 'tracks');
-      if (!tracksRes.ok) errors.push(`${label}.tracks could not be read`);
-      else if (!safeIsArray(tracksRes.value)) errors.push(`${label}.tracks must be a track array, got ${describeValue(tracksRes.value)}`);
+      if (!safeIsArray(tracksRes.value)) errors.push(`${label}.tracks must be a track array, got ${describeValue(tracksRes.value)}`);
       else {
         const childItems = readArrayItems(tracksRes.value, `${label}.tracks`, errors);
         if (childItems) {
@@ -1729,7 +1629,6 @@ function validateTrack(track, label, errors, opts) {
             if (autoRepeat) {
               for (let i = 0; i < childItems.length; i += 1) {
                 const child = childItems[i];
-                if (child === READ_FAILED) continue;
                 const childType = trackTypeOf(child);
                 if (childType === 'line-names') continue;
                 if (childType === 'fr') errors.push(`${label}.tracks[${i}] fr tracks are not allowed inside an auto-fill/auto-fit repeat`);
@@ -1747,14 +1646,12 @@ function validateTrack(track, label, errors, opts) {
     }
     if (type === 'line-names') {
       const namesRes = safeGet(track, 'names');
-      if (!namesRes.ok) errors.push(`${label}.names could not be read`);
-      else if (!safeIsArray(namesRes.value)) errors.push(`${label}.names must be an array of valid grid line names, got ${describeValue(namesRes.value)}`);
+      if (!safeIsArray(namesRes.value)) errors.push(`${label}.names must be an array of valid grid line names, got ${describeValue(namesRes.value)}`);
       else {
         const items = readArrayItems(namesRes.value, `${label}.names`, errors);
         if (items) {
           if (items.length === 0) errors.push(`${label}.names must be a non-empty array of grid line names`);
           for (let i = 0; i < items.length; i += 1) {
-            if (items[i] === READ_FAILED) continue;
             if (!isGridLineName(items[i])) errors.push(`${label}.names[${i}] is not a valid grid line name: ${describeValue(items[i])}`);
           }
         }
@@ -1775,10 +1672,6 @@ function validateTrackItems(items, label, errors, opts) {
   const autoRepeatIndexes = [];
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
-    if (item === READ_FAILED) {
-      prevLineNames = false;
-      continue;
-    }
     const type = trackTypeOf(item);
     if (type === 'line-names') {
       if (opts.allowLineNames) {
@@ -1801,7 +1694,7 @@ function validateTrackItems(items, label, errors, opts) {
   if (autoRepeatIndexes.length > 0) {
     const autoIndex = autoRepeatIndexes[0];
     for (let i = 0; i < items.length; i += 1) {
-      if (i === autoIndex || items[i] === READ_FAILED) continue;
+      if (i === autoIndex) continue;
       const item = items[i];
       const type = trackTypeOf(item);
       if (type === 'line-names') continue;
@@ -1814,7 +1707,6 @@ function validateTrackItems(items, label, errors, opts) {
   }
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
-    if (item === READ_FAILED) continue;
     validateTrack(item, `${label}[${i}]`, errors, {
       kind: opts.kind, allowRepeat: opts.allowRepeat, allowLineNames: opts.allowLineNames,
       depth: opts.depth, ancestors: opts.ancestors, strict: opts.strict,
@@ -1838,10 +1730,6 @@ function validateGridStyleInner(record, strict) {
   ];
   for (const [field, kind, allowRepeat, allowLineNames, allowEmpty] of trackFields) {
     const r = safeGet(record, field);
-    if (!r.ok) {
-      errors.push(`gridStyle.${field} could not be read`);
-      continue;
-    }
     if (r.value === undefined || r.value === null) continue;
     const label = `gridStyle.${field}`;
     if (!safeIsArray(r.value)) {
@@ -1855,28 +1743,19 @@ function validateGridStyleInner(record, strict) {
     });
   }
   const flow = safeGet(record, 'autoFlow');
-  if (!flow.ok) errors.push('gridStyle.autoFlow could not be read');
-  else if (flow.value !== undefined && flow.value !== null) {
+  if (flow.value !== undefined && flow.value !== null) {
     if (typeof flow.value !== 'string' || !GRID_AUTO_FLOW_KEYWORDS.includes(flow.value)) {
       errors.push(`gridStyle.autoFlow must be one of ${GRID_AUTO_FLOW_KEYWORDS.join('|')} (resolver-normalized), got ${describeValue(flow.value)}`);
     }
   }
   for (const field of ['columnGap', 'rowGap']) {
     const r = safeGet(record, field);
-    if (!r.ok) {
-      errors.push(`gridStyle.${field} could not be read`);
-      continue;
-    }
     if (r.value !== undefined && r.value !== null && !isNonNegativeFinite(r.value)) {
       errors.push(`gridStyle.${field} must be a finite non-negative number (px), got ${describeValue(r.value)}`);
     }
   }
   for (const [field, allowed] of Object.entries(GRID_ALIGNMENT_KEYWORDS)) {
     const r = safeGet(record, field);
-    if (!r.ok) {
-      errors.push(`gridStyle.${field} could not be read`);
-      continue;
-    }
     if (r.value === undefined || r.value === null) continue;
     if (typeof r.value !== 'string' || !allowed.includes(r.value)) {
       errors.push(`gridStyle.${field} must be one of ${allowed.join('|')}, got ${describeValue(r.value)}`);
@@ -1884,10 +1763,6 @@ function validateGridStyleInner(record, strict) {
   }
   for (const field of GRID_LINE_FIELDS) {
     const r = safeGet(record, field);
-    if (!r.ok) {
-      errors.push(`gridStyle.${field} could not be read`);
-      continue;
-    }
     if (r.value === undefined || r.value === null) continue;
     if (!isValidNormalizedGridLine(r.value)) {
       errors.push(`gridStyle.${field} must be a normalizeGridLine-normalized grid line, got ${describeValue(r.value)}`);
@@ -1909,18 +1784,14 @@ function validateGridStyleInner(record, strict) {
  * alignItems / alignSelf / justifySelf 必须为对应属性 allowlist 的规范关键字；
  * columnStart / columnEnd / rowStart / rowEnd 必须为 normalizeGridLine 可输出
  * 的规范串（'auto' / 非零整数 / 'span [N] [name]' / 'name [N]'）。
- * 轨道递归带循环引用检测与深度/长度上限；任意恶意输入都不抛错。
+ * 轨道递归带循环引用检测与深度/长度上限；getter/Proxy 抛出的异常原样抛出。
  *
  * @param {*} record
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateGridStyleRecord(record, options) {
-  try {
-    return validateGridStyleInner(record, readStrict(options));
-  } catch {
-    return { ok: false, errors: ['gridStyle: hostile input could not be validated'] };
-  }
+  return validateGridStyleInner(record, readStrict(options));
 }
 
 const CLIP_LENGTH_FIELDS = Object.freeze(['type', 'value', 'unit', 'expression']);
@@ -1965,8 +1836,7 @@ function validateClipLengthInner(len, label, errors, opts) {
       errors.push(`${label}.value must be 0 for calc lengths (producer always emits 0), got ${describeValue(valueRes.value)}`);
     }
     const exprRes = safeGet(len, 'expression');
-    if (!exprRes.ok) errors.push(`${label}.expression could not be read`);
-    else if (typeof exprRes.value !== 'string' || exprRes.value.trim() === '') {
+    if (typeof exprRes.value !== 'string' || exprRes.value.trim() === '') {
       errors.push(`${label}.expression must be a non-empty string for calc lengths, got ${describeValue(exprRes.value)}`);
     } else {
       const check = checkMathExpressionLocal(exprRes.value);
@@ -1977,7 +1847,7 @@ function validateClipLengthInner(len, label, errors, opts) {
   }
   if (strict) {
     const keys = safeOwnKeys(len);
-    if (keys !== null && keys.includes('expression')) errors.push(`${label}.expression is only allowed for calc lengths`);
+    if (keys.includes('expression')) errors.push(`${label}.expression is only allowed for calc lengths`);
   }
   if (nonNegative && valueRes.value < 0) {
     errors.push(`${label}.value must be non-negative for radii, got ${describeValue(valueRes.value)}`);
@@ -1994,8 +1864,7 @@ function validateClipRadiusInner(radius, label, errors, strict) {
   if (typeRes.value === 'keyword') {
     checkUnknownFields(radius, CLIP_KEYWORD_FIELDS, label, strict, errors);
     const vRes = safeGet(radius, 'value');
-    if (!vRes.ok) errors.push(`${label}.value could not be read`);
-    else if (typeof vRes.value !== 'string' || !CLIP_RADIUS_KEYWORDS.includes(vRes.value)) {
+    if (typeof vRes.value !== 'string' || !CLIP_RADIUS_KEYWORDS.includes(vRes.value)) {
       errors.push(`${label}.value must be one of ${CLIP_RADIUS_KEYWORDS.join('|')}, got ${describeValue(vRes.value)}`);
     }
     return;
@@ -2023,8 +1892,7 @@ function validateClipPositionInner(position, label, errors, strict) {
     if (typeRes.value === 'keyword') {
       checkUnknownFields(item, CLIP_KEYWORD_FIELDS, itemLabel, strict, errors);
       const vRes = safeGet(item, 'value');
-      if (!vRes.ok) errors.push(`${itemLabel}.value could not be read`);
-      else if (typeof vRes.value !== 'string' || !CLIP_POSITION_KEYWORDS.includes(vRes.value)) {
+      if (typeof vRes.value !== 'string' || !CLIP_POSITION_KEYWORDS.includes(vRes.value)) {
         errors.push(`${itemLabel}.value must be one of ${CLIP_POSITION_KEYWORDS.join('|')}, got ${describeValue(vRes.value)}`);
       }
     } else if (typeRes.value === 'offset') {
@@ -2032,8 +1900,7 @@ function validateClipPositionInner(position, label, errors, strict) {
       // ({ type:'length', value, unit }); computed-style clipLengthToCss mirrors it.
       checkUnknownFields(item, CLIP_OFFSET_FIELDS, itemLabel, strict, errors);
       const kwRes = safeGet(item, 'keyword');
-      if (!kwRes.ok) errors.push(`${itemLabel}.keyword could not be read`);
-      else if (typeof kwRes.value !== 'string' || !CLIP_POSITION_KEYWORDS.includes(kwRes.value)) {
+      if (typeof kwRes.value !== 'string' || !CLIP_POSITION_KEYWORDS.includes(kwRes.value)) {
         errors.push(`${itemLabel}.keyword must be one of ${CLIP_POSITION_KEYWORDS.join('|')}, got ${describeValue(kwRes.value)}`);
       }
       const offRes = safeGet(item, 'offset');
@@ -2058,8 +1925,7 @@ function validateClipPathInner(clipPath, strict) {
   if (type === 'polygon') {
     checkUnknownFields(clipPath, CLIP_POLYGON_FIELDS, 'clipPath', strict, errors);
     const fillRes = safeGet(clipPath, 'fillRule');
-    if (!fillRes.ok) errors.push('clipPath.fillRule could not be read');
-    else if (fillRes.value !== undefined && fillRes.value !== null
+    if (fillRes.value !== undefined && fillRes.value !== null
       && (typeof fillRes.value !== 'string' || !CLIP_FILL_RULES.includes(fillRes.value))) {
       errors.push(`clipPath.fillRule must be one of ${CLIP_FILL_RULES.join('|')}, got ${describeValue(fillRes.value)}`);
     }
@@ -2102,8 +1968,7 @@ function validateClipPathInner(clipPath, strict) {
       else validateClipLengthInner(res.value, `clipPath.${side}`, errors, { nonNegative: false, strict });
     }
     const roundRes = safeGet(clipPath, 'round');
-    if (!roundRes.ok) errors.push('clipPath.round could not be read');
-    else if (roundRes.value !== undefined && roundRes.value !== null) {
+    if (roundRes.value !== undefined && roundRes.value !== null) {
       const round = roundRes.value;
       if (!isPlainRecord(round)) {
         errors.push(`clipPath.round must be a plain { horizontal, vertical } object or null, got ${describeValue(round)}`);
@@ -2167,8 +2032,7 @@ function validateResolvedClipPoint(point, label, errors, strict = false) {
   checkUnknownFields(point, CLIP_POSITION_FIELDS, label, strict, errors);
   for (const axis of ['x', 'y']) {
     const res = safeGet(point, axis);
-    if (!res.ok) errors.push(`${label}.${axis} could not be read`);
-    else if (!isFiniteNumber(res.value)) errors.push(`${label}.${axis} must be a finite number, got ${describeValue(res.value)}`);
+    if (!isFiniteNumber(res.value)) errors.push(`${label}.${axis} must be a finite number, got ${describeValue(res.value)}`);
   }
 }
 
@@ -2179,8 +2043,7 @@ function validateResolvedRadiusArray(list, label, errors) {
   if (len !== 4) { errors.push(`${label} must contain exactly 4 numbers, got ${len}`); return; }
   for (let i = 0; i < 4; i += 1) {
     const entry = safeGet(list, i);
-    if (!entry.ok) errors.push(`${label}[${i}] could not be read`);
-    else if (!isFiniteNumber(entry.value) || entry.value < 0) errors.push(`${label}[${i}] must be a finite non-negative number, got ${describeValue(entry.value)}`);
+    if (!isFiniteNumber(entry.value) || entry.value < 0) errors.push(`${label}[${i}] must be a finite non-negative number, got ${describeValue(entry.value)}`);
   }
 }
 
@@ -2197,8 +2060,7 @@ function validateResolvedClipPathInner(record, strict) {
   if (type === 'polygon') {
     checkUnknownFields(record, Object.freeze(['type', 'fillRule', 'points']), 'resolvedClipPath', strict, errors);
     const fillRes = safeGet(record, 'fillRule');
-    if (!fillRes.ok) errors.push('resolvedClipPath.fillRule could not be read');
-    else if (fillRes.value !== undefined && fillRes.value !== null
+    if (fillRes.value !== undefined && fillRes.value !== null
       && (typeof fillRes.value !== 'string' || !CLIP_FILL_RULES.includes(fillRes.value))) {
       errors.push(`resolvedClipPath.fillRule must be one of ${CLIP_FILL_RULES.join('|')}, got ${describeValue(fillRes.value)}`);
     }
@@ -2222,19 +2084,16 @@ function validateResolvedClipPathInner(record, strict) {
   if (type === 'inset') {
     checkUnknownFields(record, Object.freeze(['type', 'rect', 'round']), 'resolvedClipPath', strict, errors);
     const rectRes = safeGet(record, 'rect');
-    if (!rectRes.ok) errors.push('resolvedClipPath.rect could not be read');
-    else if (!isPlainRecord(rectRes.value)) errors.push(`resolvedClipPath.rect must be a plain { x, y, w, h } object, got ${describeValue(rectRes.value)}`);
+    if (!isPlainRecord(rectRes.value)) errors.push(`resolvedClipPath.rect must be a plain { x, y, w, h } object, got ${describeValue(rectRes.value)}`);
     else {
       checkUnknownFields(rectRes.value, Object.freeze(['x', 'y', 'w', 'h']), 'resolvedClipPath.rect', strict, errors);
       for (const key of ['x', 'y', 'w', 'h']) {
         const res = safeGet(rectRes.value, key);
-        if (!res.ok) errors.push(`resolvedClipPath.rect.${key} could not be read`);
-        else if (!isFiniteNumber(res.value)) errors.push(`resolvedClipPath.rect.${key} must be a finite number, got ${describeValue(res.value)}`);
+        if (!isFiniteNumber(res.value)) errors.push(`resolvedClipPath.rect.${key} must be a finite number, got ${describeValue(res.value)}`);
       }
     }
     const roundRes = safeGet(record, 'round');
-    if (!roundRes.ok) errors.push('resolvedClipPath.round could not be read');
-    else if (roundRes.value !== undefined && roundRes.value !== null) {
+    if (roundRes.value !== undefined && roundRes.value !== null) {
       if (!isPlainRecord(roundRes.value)) errors.push(`resolvedClipPath.round must be a plain { horizontal, vertical } object or null, got ${describeValue(roundRes.value)}`);
       else {
         checkUnknownFields(roundRes.value, CLIP_ROUND_FIELDS, 'resolvedClipPath.round', strict, errors);
@@ -2254,8 +2113,7 @@ function validateResolvedClipPathInner(record, strict) {
     if (!centerRes.ok) errors.push('resolvedClipPath.center could not be read');
     else validateResolvedClipPoint(centerRes.value, 'resolvedClipPath.center', errors, strict);
     const radiusRes = safeGet(record, 'radius');
-    if (!radiusRes.ok) errors.push('resolvedClipPath.radius could not be read');
-    else if (!isFiniteNumber(radiusRes.value) || radiusRes.value < 0) errors.push(`resolvedClipPath.radius must be a finite non-negative number, got ${describeValue(radiusRes.value)}`);
+    if (!isFiniteNumber(radiusRes.value) || radiusRes.value < 0) errors.push(`resolvedClipPath.radius must be a finite non-negative number, got ${describeValue(radiusRes.value)}`);
     return errors;
   }
   if (type === 'ellipse') {
@@ -2265,8 +2123,7 @@ function validateResolvedClipPathInner(record, strict) {
     else validateResolvedClipPoint(centerRes.value, 'resolvedClipPath.center', errors, strict);
     for (const field of ['radiusX', 'radiusY']) {
       const res = safeGet(record, field);
-      if (!res.ok) errors.push(`resolvedClipPath.${field} could not be read`);
-      else if (!isFiniteNumber(res.value) || res.value < 0) errors.push(`resolvedClipPath.${field} must be a finite non-negative number, got ${describeValue(res.value)}`);
+      if (!isFiniteNumber(res.value) || res.value < 0) errors.push(`resolvedClipPath.${field} must be a finite non-negative number, got ${describeValue(res.value)}`);
     }
     return errors;
   }
@@ -2300,27 +2157,19 @@ function validateBoxExtrasInner(record, strict) {
   }
   checkUnknownFields(record, BOX_EXTRAS_ALLOWED_FIELDS, 'boxExtras', strict, errors);
   const textStroke = safeGet(record, 'textStroke');
-  if (!textStroke.ok) {
-    errors.push('boxExtras.textStroke could not be read');
-  } else if (textStroke.value !== undefined) {
+  if (textStroke.value !== undefined) {
     const result = validateTextStrokeInner(textStroke.value, strict);
     for (const e of result.errors) errors.push(e);
   }
   for (const [field, recordValidator] of BOX_EXTRAS_VERBATIM_FIELDS) {
     const r = safeGet(record, field);
-    if (!r.ok) {
-      errors.push(`boxExtras.${field} could not be read`);
-      continue;
-    }
     if (r.value === undefined || r.value === null) continue;
     if (typeof r.value !== 'string') {
       errors.push(`boxExtras.${field} must be a verbatim CSS string or null (current BoxExtras/normalizeBoxExtras shape; structured records use ${recordValidator}), got ${describeValue(r.value)}`);
     }
   }
   const fontStyle = safeGet(record, 'fontStyle');
-  if (!fontStyle.ok) {
-    errors.push('boxExtras.fontStyle could not be read');
-  } else if (fontStyle.value !== undefined && fontStyle.value !== null) {
+  if (fontStyle.value !== undefined && fontStyle.value !== null) {
     if (typeof fontStyle.value !== 'string' || !FONT_STYLE_KEYWORDS.includes(fontStyle.value)) {
       errors.push(`boxExtras.fontStyle must be one of ${FONT_STYLE_KEYWORDS.join('|')} (resolver-normalized), got ${describeValue(fontStyle.value)}`);
     }
@@ -2331,9 +2180,7 @@ function validateBoxExtrasInner(record, strict) {
   // the declaration so dropping a field from BOX_EXTRAS_FIELDS turns red.
   for (const [field, keywords] of BOX_EXTRAS_TYPOGRAPHY_FIELDS) {
     const keywordField = safeGet(record, field);
-    if (!keywordField.ok) {
-      errors.push(`boxExtras.${field} could not be read`);
-    } else if (keywordField.value !== undefined && keywordField.value !== null) {
+    if (keywordField.value !== undefined && keywordField.value !== null) {
       if (typeof keywordField.value !== 'string' || !keywords.includes(keywordField.value)) {
         errors.push(`boxExtras.${field} must be one of ${keywords.join('|')} (resolver-normalized), got ${describeValue(keywordField.value)}`);
       }
@@ -2348,17 +2195,13 @@ function validateBoxExtrasInner(record, strict) {
     }
   }
   const backgroundClip = safeGet(record, 'backgroundClip');
-  if (!backgroundClip.ok) {
-    errors.push('boxExtras.backgroundClip could not be read');
-  } else if (backgroundClip.value !== undefined && backgroundClip.value !== null) {
+  if (backgroundClip.value !== undefined && backgroundClip.value !== null) {
     if (typeof backgroundClip.value !== 'string' || !BACKGROUND_CLIP_KEYWORDS.includes(backgroundClip.value)) {
       errors.push(`boxExtras.backgroundClip must be one of ${BACKGROUND_CLIP_KEYWORDS.join('|')} (resolver-normalized), got ${describeValue(backgroundClip.value)}`);
     }
   }
   const textFillColor = safeGet(record, 'textFillColor');
-  if (!textFillColor.ok) {
-    errors.push('boxExtras.textFillColor could not be read');
-  } else if (textFillColor.value !== undefined && textFillColor.value !== null) {
+  if (textFillColor.value !== undefined && textFillColor.value !== null) {
     const tfc = textFillColor.value;
     let tfcOk = false;
     if (safeIsArray(tfc)) {
@@ -2380,7 +2223,7 @@ function validateBoxExtrasInner(record, strict) {
       tfcOk = true;
       const tfcKeys = safeOwnKeys(tfc);
       for (const channel of TEXT_STROKE_COLOR_FIELDS) {
-        if (tfcKeys !== null && !tfcKeys.includes(channel)) {
+        if (!tfcKeys.includes(channel)) {
           if (strict) { tfcOk = false; break; }
           continue;
         }
@@ -2393,7 +2236,7 @@ function validateBoxExtrasInner(record, strict) {
       // an undeclared channel key must not slip through strict validation.
       if (tfcOk && strict) {
         const keys = safeOwnKeys(tfc);
-        if (keys === null || keys.some((key) => !TEXT_STROKE_COLOR_FIELDS.includes(key))) tfcOk = false;
+        if (keys.some((key) => !TEXT_STROKE_COLOR_FIELDS.includes(key))) tfcOk = false;
       }
     }
     if (!tfcOk) {
@@ -2401,22 +2244,16 @@ function validateBoxExtrasInner(record, strict) {
     }
   }
   const clipPathField = safeGet(record, 'clipPath');
-  if (!clipPathField.ok) {
-    errors.push('boxExtras.clipPath could not be read');
-  } else if (clipPathField.value !== undefined) {
+  if (clipPathField.value !== undefined) {
     for (const e of validateClipPathInner(clipPathField.value, strict)) errors.push(e);
   }
   const transformOrigin = safeGet(record, 'transformOrigin');
-  if (!transformOrigin.ok) {
-    errors.push('boxExtras.transformOrigin could not be read');
-  } else if (transformOrigin.value !== undefined) {
+  if (transformOrigin.value !== undefined) {
     const result = validateBoxExtrasTransformOriginInner(transformOrigin.value, strict);
     for (const e of result.errors) errors.push(e);
   }
   const backgroundLayers = safeGet(record, 'backgroundLayers');
-  if (!backgroundLayers.ok) {
-    errors.push('boxExtras.backgroundLayers could not be read');
-  } else if (backgroundLayers.value !== undefined && backgroundLayers.value !== null) {
+  if (backgroundLayers.value !== undefined && backgroundLayers.value !== null) {
     for (const e of validateBackgroundLayersInner(backgroundLayers.value)) errors.push(e);
   }
   for (const e of validateShallowBoxExtrasFieldsInner(record, strict)) errors.push(e);
@@ -2433,7 +2270,7 @@ const MAX_BACKGROUND_LAYERS = 4096;
  * 非空字符串至多一种取值——载体冲突（含 type 与 kind 一 conic 一 linear）
  * 判红；url 层须带非空字符串 `url`；其它 type（含 air-assembly 的
  * `conic-gradient` 不支持标记）仅校验 type 为字符串。conic 元数据本身
- * 合法。 hostile 读取转为结构化错误，永不抛错。
+ * 合法。非契约值转为结构化错误，getter/Proxy 抛出的异常原样抛出。
  */
 function validateBackgroundLayersInner(layers) {
   const errors = [];
@@ -2442,7 +2279,7 @@ function validateBackgroundLayersInner(layers) {
     return errors;
   }
   const lengthRes = safeGet(layers, 'length');
-  const length = lengthRes.ok && Number.isInteger(lengthRes.value) && lengthRes.value >= 0 ? lengthRes.value : -1;
+  const length = Number.isInteger(lengthRes.value) && lengthRes.value >= 0 ? lengthRes.value : -1;
   if (length < 0) {
     errors.push('boxExtras.backgroundLayers length could not be read');
     return errors;
@@ -2454,30 +2291,18 @@ function validateBackgroundLayersInner(layers) {
   for (let i = 0; i < length; i += 1) {
     const label = `boxExtras.backgroundLayers[${i}]`;
     const entry = safeGet(layers, i);
-    if (!entry.ok) {
-      errors.push(`${label} could not be read`);
-      continue;
-    }
     const layer = entry.value;
     if (!isPlainRecord(layer)) {
       errors.push(`${label} must be a plain layer object, got ${describeValue(layer)}`);
       continue;
     }
     const typeRes = safeGet(layer, 'type');
-    if (!typeRes.ok) {
-      errors.push(`${label}.type could not be read`);
-      continue;
-    }
     if (typeof typeRes.value !== 'string' || typeRes.value === '') {
       errors.push(`${label}.type must be a non-empty string, got ${describeValue(typeRes.value)}`);
       continue;
     }
     if (typeRes.value === 'gradient') {
       const gradientRes = safeGet(layer, 'gradient');
-      if (!gradientRes.ok) {
-        errors.push(`${label}.gradient could not be read`);
-        continue;
-      }
       if (!isPlainRecord(gradientRes.value)) {
         errors.push(`${label}.gradient must be a plain object, got ${describeValue(gradientRes.value)}`);
         continue;
@@ -2502,9 +2327,7 @@ function validateBackgroundLayersInner(layers) {
     }
     if (typeRes.value === 'url') {
       const urlRes = safeGet(layer, 'url');
-      if (!urlRes.ok) {
-        errors.push(`${label}.url could not be read`);
-      } else if (typeof urlRes.value !== 'string' || urlRes.value === '') {
+      if (typeof urlRes.value !== 'string' || urlRes.value === '') {
         errors.push(`${label}.url must be a non-empty string, got ${describeValue(urlRes.value)}`);
       }
     }
@@ -2543,62 +2366,46 @@ function validateBackgroundLayersInner(layers) {
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateBoxExtrasRecord(record, options) {
-  try {
-    return validateBoxExtrasInner(record, readStrict(options));
-  } catch {
-    return { ok: false, errors: ['boxExtras: hostile input could not be validated'] };
-  }
+  return validateBoxExtrasInner(record, readStrict(options));
 }
 
 /**
  * Validate a symbolic clip-path record (parseClipPath output, M775).
- * null/undefined means no clip-path and passes. Never throws.
+ * null/undefined means no clip-path and passes. Getter/Proxy exceptions propagate (ADR-037).
  *
  * @param {*} record
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateClipPathRecord(record, options) {
-  try {
-    const errors = validateClipPathInner(record, readStrict(options));
-    return { ok: errors.length === 0, errors };
-  } catch {
-    return { ok: false, errors: ['clipPath: hostile input could not be validated'] };
-  }
+  const errors = validateClipPathInner(record, readStrict(options));
+  return { ok: errors.length === 0, errors };
 }
 
 /**
  * Validate resolved clip geometry (resolveClipPathForBox output, M775).
- * null/undefined means unresolved and passes. Never throws.
+ * null/undefined means unresolved and passes. Getter/Proxy exceptions propagate (ADR-037).
  *
  * @param {*} record
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateResolvedClipPathRecord(record, options) {
-  try {
-    const errors = validateResolvedClipPathInner(record, readStrict(options));
-    return { ok: errors.length === 0, errors };
-  } catch {
-    return { ok: false, errors: ['resolvedClipPath: hostile input could not be validated'] };
-  }
+  const errors = validateResolvedClipPathInner(record, readStrict(options));
+  return { ok: errors.length === 0, errors };
 }
 
 /**
  * Validate a clipBox reference box { x, y, w, h } (M775): finite numbers, w/h > 0.
- * null/undefined means no box and passes. Never throws.
+ * null/undefined means no box and passes. Getter/Proxy exceptions propagate (ADR-037).
  *
  * @param {*} record
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateClipBoxRecord(record, options) {
-  try {
-    const errors = validateClipBoxInner(record, readStrict(options));
-    return { ok: errors.length === 0, errors };
-  } catch {
-    return { ok: false, errors: ['clipBox: hostile input could not be validated'] };
-  }
+  const errors = validateClipBoxInner(record, readStrict(options));
+  return { ok: errors.length === 0, errors };
 }
 
 /**
@@ -2614,29 +2421,23 @@ export function validateClipBoxRecord(record, options) {
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateClipGeometryRecord(record, options) {
-  try {
-    const strict = readStrict(options);
-    const errors = [];
-    if (record === null || record === undefined) return { ok: true, errors };
-    if (!isPlainRecord(record)) {
-      errors.push(`clipGeometry must be a plain object, null, or undefined, got ${describeValue(record)}`);
-      return { ok: false, errors };
-    }
-    checkUnknownFields(record, CLIP_GEOMETRY_FIELDS, 'clipGeometry', strict, errors);
-    const resolved = safeGet(record, 'resolvedClipPath');
-    if (!resolved.ok) errors.push('clipGeometry.resolvedClipPath could not be read');
-    else if (resolved.value !== undefined) {
-      for (const e of validateResolvedClipPathInner(resolved.value, strict)) errors.push(e);
-    }
-    const box = safeGet(record, 'clipBox');
-    if (!box.ok) errors.push('clipGeometry.clipBox could not be read');
-    else if (box.value !== undefined) {
-      for (const e of validateClipBoxInner(box.value, strict)) errors.push(e);
-    }
-    return { ok: errors.length === 0, errors };
-  } catch {
-    return { ok: false, errors: ['clipGeometry: hostile input could not be validated'] };
+  const strict = readStrict(options);
+  const errors = [];
+  if (record === null || record === undefined) return { ok: true, errors };
+  if (!isPlainRecord(record)) {
+    errors.push(`clipGeometry must be a plain object, null, or undefined, got ${describeValue(record)}`);
+    return { ok: false, errors };
   }
+  checkUnknownFields(record, CLIP_GEOMETRY_FIELDS, 'clipGeometry', strict, errors);
+  const resolved = safeGet(record, 'resolvedClipPath');
+  if (resolved.value !== undefined) {
+    for (const e of validateResolvedClipPathInner(resolved.value, strict)) errors.push(e);
+  }
+  const box = safeGet(record, 'clipBox');
+  if (box.value !== undefined) {
+    for (const e of validateClipBoxInner(box.value, strict)) errors.push(e);
+  }
+  return { ok: errors.length === 0, errors };
 }
 
 // M804 shallow BoxExtras value validators (objectFit / objectPosition /
@@ -2807,8 +2608,7 @@ function validateFilterColorInner(color, label, errors, strict) {
       continue;
     }
     const r = safeGet(color, channel);
-    if (!r.ok) errors.push(`${label}.${channel} could not be read`);
-    else if (!isFiniteNumber(r.value) || r.value < 0 || r.value > 1) {
+    if (!isFiniteNumber(r.value) || r.value < 0 || r.value > 1) {
       errors.push(`${label}.${channel} must be a finite number in [0, 1], got ${describeValue(r.value)}`);
     }
   }
@@ -2850,8 +2650,7 @@ function validateFilterFunctionInner(fn, label, errors, strict) {
   if (type === 'url') {
     checkUnknownFields(fn, FILTER_URL_FIELDS, label, strict, errors);
     const urlRes = safeGet(fn, 'url');
-    if (!urlRes.ok) errors.push(`${label}.url could not be read`);
-    else if (typeof urlRes.value !== 'string' || urlRes.value === '') {
+    if (typeof urlRes.value !== 'string' || urlRes.value === '') {
       errors.push(`${label}.url must be a non-empty string, got ${describeValue(urlRes.value)}`);
     }
     return;
@@ -2860,14 +2659,12 @@ function validateFilterFunctionInner(fn, label, errors, strict) {
     checkUnknownFields(fn, FILTER_DROP_SHADOW_FIELDS, label, strict, errors);
     for (const field of ['offsetX', 'offsetY']) {
       const r = safeGet(fn, field);
-      if (!r.ok) errors.push(`${label}.${field} could not be read`);
-      else if (!isFiniteNumber(r.value)) {
+      if (!isFiniteNumber(r.value)) {
         errors.push(`${label}.${field} must be a finite number (px), got ${describeValue(r.value)}`);
       }
     }
     const blurRes = safeGet(fn, 'blur');
-    if (!blurRes.ok) errors.push(`${label}.blur could not be read`);
-    else if (!isNonNegativeFinite(blurRes.value)) {
+    if (!isNonNegativeFinite(blurRes.value)) {
       errors.push(`${label}.blur must be a finite non-negative number (px), got ${describeValue(blurRes.value)}`);
     }
     const colorRes = safeGet(fn, 'color');
@@ -2885,7 +2682,7 @@ function validateFilterChainInner(chain, label, errors, strict) {
     return;
   }
   const lengthRes = safeGet(chain, 'length');
-  const length = lengthRes.ok && Number.isInteger(lengthRes.value) && lengthRes.value >= 0 ? lengthRes.value : -1;
+  const length = Number.isInteger(lengthRes.value) && lengthRes.value >= 0 ? lengthRes.value : -1;
   if (length < 0) {
     errors.push(`${label} length could not be read`);
     return;
@@ -2897,10 +2694,6 @@ function validateFilterChainInner(chain, label, errors, strict) {
   for (let i = 0; i < length; i += 1) {
     const itemLabel = `${label}[${i}]`;
     const entry = safeGet(chain, i);
-    if (!entry.ok) {
-      errors.push(`${itemLabel} could not be read`);
-      continue;
-    }
     validateFilterFunctionInner(entry.value, itemLabel, errors, strict);
   }
 }
@@ -2912,7 +2705,7 @@ function validateFontVariantNumericInner(value, label, errors) {
     return;
   }
   const lengthRes = safeGet(value, 'length');
-  const length = lengthRes.ok && Number.isInteger(lengthRes.value) && lengthRes.value >= 0 ? lengthRes.value : -1;
+  const length = Number.isInteger(lengthRes.value) && lengthRes.value >= 0 ? lengthRes.value : -1;
   if (length < 0) {
     errors.push(`${label} length could not be read`);
     return;
@@ -2929,10 +2722,6 @@ function validateFontVariantNumericInner(value, label, errors) {
   for (let i = 0; i < length; i += 1) {
     const itemLabel = `${label}[${i}]`;
     const entry = safeGet(value, i);
-    if (!entry.ok) {
-      errors.push(`${itemLabel} could not be read`);
-      continue;
-    }
     const keyword = entry.value;
     if (
       typeof keyword !== 'string'
@@ -3142,10 +2931,6 @@ function validateBackgroundPositionInner(value, label, errors) {
 function validateTableStyleFieldsInner(record, label, errors) {
   for (const field of TABLE_STYLE_FIELDS) {
     const r = safeGet(record, field);
-    if (!r.ok) {
-      errors.push(`${label}.${field} could not be read`);
-      continue;
-    }
     if (field === 'borderSpacing') {
       validateBorderSpacingInner(r.value, `${label}.${field}`, errors);
     } else {
@@ -3177,40 +2962,32 @@ function validateShallowBoxExtrasFieldsInner(record, strict) {
 /**
  * Validate the resolver-normalized object-fit keyword (M804):
  * 'fill' | 'contain' | 'cover' | 'none' | 'scale-down' or null/undefined.
- * Never throws.
+ * Getter/Proxy exceptions propagate (ADR-037).
  *
  * @param {*} value
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateObjectFitRecord(value, options) {
-  try {
-    const errors = [];
-    validateObjectFitInner(value, 'objectFit', errors);
-    return { ok: errors.length === 0, errors };
-  } catch {
-    return { ok: false, errors: ['objectFit: hostile input could not be validated'] };
-  }
+  const errors = [];
+  validateObjectFitInner(value, 'objectFit', errors);
+  return { ok: errors.length === 0, errors };
 }
 
 /**
  * Validate a canonical parseObjectPosition output 'x y' (M804): exactly two
  * resolver-normalized components (keywords lowercase; lengths keep the
  * producer token verbatim). null/undefined means no position and passes.
- * Never throws.
+ * Getter/Proxy exceptions propagate (ADR-037).
  *
  * @param {*} value
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateObjectPositionRecord(value, options) {
-  try {
-    const errors = [];
-    validateObjectPositionInner(value, 'objectPosition', errors);
-    return { ok: errors.length === 0, errors };
-  } catch {
-    return { ok: false, errors: ['objectPosition: hostile input could not be validated'] };
-  }
+  const errors = [];
+  validateObjectPositionInner(value, 'objectPosition', errors);
+  return { ok: errors.length === 0, errors };
 }
 
 /**
@@ -3218,60 +2995,48 @@ export function validateObjectPositionRecord(value, options) {
  * `{ type:'blur'|'hue-rotate', value }`, `{ type:'brightness'|...|'sepia',
  * value }` (clamped types within [0, 1]), `{ type:'url', url }`, or
  * `{ type:'drop-shadow', offsetX, offsetY, blur, color:{r,g,b,a} }`.
- * null/undefined passes. Never throws.
+ * null/undefined passes. Getter/Proxy exceptions propagate (ADR-037).
  *
  * @param {*} record
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateFilterFunctionRecord(record, options) {
-  try {
-    const errors = [];
-    if (record !== null && record !== undefined) {
-      validateFilterFunctionInner(record, 'filterFunction', errors, readStrict(options));
-    }
-    return { ok: errors.length === 0, errors };
-  } catch {
-    return { ok: false, errors: ['filterFunction: hostile input could not be validated'] };
+  const errors = [];
+  if (record !== null && record !== undefined) {
+    validateFilterFunctionInner(record, 'filterFunction', errors, readStrict(options));
   }
+  return { ok: errors.length === 0, errors };
 }
 
 /**
  * Validate a filter/background-filter function chain (M804): an array of
  * parseFilterList function objects, empty for none/invalid/unset, or
- * null/undefined. Never throws.
+ * null/undefined. Getter/Proxy exceptions propagate (ADR-037).
  *
  * @param {*} chain
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateFilterChainRecord(chain, options) {
-  try {
-    const errors = [];
-    validateFilterChainInner(chain, 'filterChain', errors, readStrict(options));
-    return { ok: errors.length === 0, errors };
-  } catch {
-    return { ok: false, errors: ['filterChain: hostile input could not be validated'] };
-  }
+  const errors = [];
+  validateFilterChainInner(chain, 'filterChain', errors, readStrict(options));
+  return { ok: errors.length === 0, errors };
 }
 
 /**
  * Validate a font-variant-numeric keyword array (M804, parseFontVariantNumeric
  * output): unique lowercase keywords, 'normal' alone, and no conflicting
- * pairs. null/undefined means undeclared and passes. Never throws.
+ * pairs. null/undefined means undeclared and passes. Getter/Proxy exceptions propagate (ADR-037).
  *
  * @param {*} value
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateFontVariantNumericRecord(value, options) {
-  try {
-    const errors = [];
-    validateFontVariantNumericInner(value, 'fontVariantNumeric', errors);
-    return { ok: errors.length === 0, errors };
-  } catch {
-    return { ok: false, errors: ['fontVariantNumeric: hostile input could not be validated'] };
-  }
+  const errors = [];
+  validateFontVariantNumericInner(value, 'fontVariantNumeric', errors);
+  return { ok: errors.length === 0, errors };
 }
 
 /**
@@ -3279,41 +3044,33 @@ export function validateFontVariantNumericRecord(value, options) {
  * spread, color: {r,g,b,a}, inset }` with finite geometry, non-negative
  * blur, 0..1 color channels and a boolean inset flag. Missing fields fall
  * back the way the producer's currentColor/geometry defaults do; strict
- * mode closes the layer and color shapes. null/undefined passes. Never throws.
+ * mode closes the layer and color shapes. null/undefined passes. Getter/Proxy exceptions propagate (ADR-037).
  *
  * @param {*} record
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateShadowLayerRecord(record, options) {
-  try {
-    const errors = [];
-    if (record !== null && record !== undefined) {
-      validateShadowLayerInner(record, 'shadowLayer', errors, readStrict(options));
-    }
-    return { ok: errors.length === 0, errors };
-  } catch {
-    return { ok: false, errors: ['shadowLayer: hostile input could not be validated'] };
+  const errors = [];
+  if (record !== null && record !== undefined) {
+    validateShadowLayerInner(record, 'shadowLayer', errors, readStrict(options));
   }
+  return { ok: errors.length === 0, errors };
 }
 
 /**
  * Validate a parseShadowList layer array (M819): `boxShadow` / `textShadow`
  * BoxExtras values, emitted only when non-empty effective.
- * null/undefined means no shadows and passes. Never throws.
+ * null/undefined means no shadows and passes. Getter/Proxy exceptions propagate (ADR-037).
  *
  * @param {*} layers
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateShadowLayersRecord(layers, options) {
-  try {
-    const errors = [];
-    validateShadowLayersFieldInner(layers, 'shadowLayers', errors, readStrict(options));
-    return { ok: errors.length === 0, errors };
-  } catch {
-    return { ok: false, errors: ['shadowLayers: hostile input could not be validated'] };
-  }
+  const errors = [];
+  validateShadowLayersFieldInner(layers, 'shadowLayers', errors, readStrict(options));
+  return { ok: errors.length === 0, errors };
 }
 
 /**
@@ -3323,64 +3080,52 @@ export function validateShadowLayersRecord(layers, options) {
  * auto, mirroring the air-vnode inline longhand grammar via
  * inline-core-adapter.mjs). Every field is optional;
  * null/undefined means undeclared and passes. Strict mode closes the shape
- * against TABLE_STYLE_FIELDS. Never throws.
+ * against TABLE_STYLE_FIELDS. Getter/Proxy exceptions propagate (ADR-037).
  *
  * @param {*} record
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateTableStyleRecord(record, options) {
-  try {
-    const strict = readStrict(options);
-    const errors = [];
-    if (record === null || record === undefined) return { ok: true, errors };
-    if (!isPlainRecord(record)) {
-      errors.push(`tableStyle must be a plain object, null, or undefined, got ${describeValue(record)}`);
-      return { ok: false, errors };
-    }
-    checkUnknownFields(record, TABLE_STYLE_FIELDS, 'tableStyle', strict, errors);
-    validateTableStyleFieldsInner(record, 'tableStyle', errors);
-    return { ok: errors.length === 0, errors };
-  } catch {
-    return { ok: false, errors: ['tableStyle: hostile input could not be validated'] };
+  const strict = readStrict(options);
+  const errors = [];
+  if (record === null || record === undefined) return { ok: true, errors };
+  if (!isPlainRecord(record)) {
+    errors.push(`tableStyle must be a plain object, null, or undefined, got ${describeValue(record)}`);
+    return { ok: false, errors };
   }
+  checkUnknownFields(record, TABLE_STYLE_FIELDS, 'tableStyle', strict, errors);
+  validateTableStyleFieldsInner(record, 'tableStyle', errors);
+  return { ok: errors.length === 0, errors };
 }
 
 /**
  * Validate a background-size token list (M858): comma-separated layers, each
  * one token (`auto` | `cover` | `contain` canonical lowercase, or a
  * length/percentage token) or two `auto`/length/percentage tokens
- * (cover/contain never combine). null/undefined means undeclared. Never throws.
+ * (cover/contain never combine). null/undefined means undeclared. Getter/Proxy exceptions propagate (ADR-037).
  *
  * @param {*} value
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateBackgroundSizeRecord(value, options) {
-  try {
-    const errors = [];
-    validateBackgroundSizeInner(value, 'backgroundSize', errors);
-    return { ok: errors.length === 0, errors };
-  } catch {
-    return { ok: false, errors: ['backgroundSize: hostile input could not be validated'] };
-  }
+  const errors = [];
+  validateBackgroundSizeInner(value, 'backgroundSize', errors);
+  return { ok: errors.length === 0, errors };
 }
 
 /**
  * Validate a background-position token list (M858): comma-separated layers,
  * each one to four keyword/length/percentage tokens (including the CSS
- * 4-value edge+offset form). null/undefined means undeclared. Never throws.
+ * 4-value edge+offset form). null/undefined means undeclared. Getter/Proxy exceptions propagate (ADR-037).
  *
  * @param {*} value
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateBackgroundPositionRecord(value, options) {
-  try {
-    const errors = [];
-    validateBackgroundPositionInner(value, 'backgroundPosition', errors);
-    return { ok: errors.length === 0, errors };
-  } catch {
-    return { ok: false, errors: ['backgroundPosition: hostile input could not be validated'] };
-  }
+  const errors = [];
+  validateBackgroundPositionInner(value, 'backgroundPosition', errors);
+  return { ok: errors.length === 0, errors };
 }

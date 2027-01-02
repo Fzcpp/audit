@@ -281,10 +281,10 @@ test('M833 token-form rejection matrix mirrors the producer grammars', () => {
   assert.equal(validateTransformOriginRecord({ x: '0%', y: '0%', z: null }).ok, false);
   assert.equal(validateTransformOriginRecord({ x: 10, y: 20, z: '5px' }, { strict: true }).ok, false, 'pixel-only validator stays {x,y}-only');
   assert.equal(validateTransformOriginRecord({ x: 'left', y: 'top' }).ok, false);
-  // hostile token reads fail closed, never throw
+  // hostile token reads throw fail-closed (ADR-037)
   const bomb = { x: 'left', y: 'top' };
   Object.defineProperty(bomb, 'y', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.equal(validateBoxExtrasRecord({ transformOrigin: bomb }).ok, false);
+  assert.throws(() => validateBoxExtrasRecord({ transformOrigin: bomb }), /boom/);
 });
 
 test('M833 resolved polygon points and circle/ellipse centers close in strict mode', () => {

@@ -92,7 +92,7 @@ test('M804 objectFit accepts only resolver-normalized keywords (or null/absent)'
   }
   const bomb = {};
   Object.defineProperty(bomb, 'objectFit', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.equal(validateBoxExtrasRecord(bomb, { strict: true }).ok, false, 'throwing getter fails closed');
+  assert.throws(() => validateBoxExtrasRecord(bomb, { strict: true }), /boom/, 'throwing getter throws fail-closed');
   assert.equal(validateObjectFitRecord(new Map()).ok, false);
 });
 
@@ -132,7 +132,7 @@ test('M804 objectPosition accepts canonical parseObjectPosition output and rejec
   }
   const bomb = {};
   Object.defineProperty(bomb, 'objectPosition', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.equal(validateBoxExtrasRecord(bomb).ok, false);
+  assert.throws(() => validateBoxExtrasRecord(bomb), /boom/);
 });
 
 test('M804 filter chains accept real parseFilterList output and reject malformed entries', () => {
@@ -190,13 +190,13 @@ test('M804 filter chains accept real parseFilterList output and reject malformed
   const withExtra = { filter: [{ type: 'blur', value: 2, bogus: 1 }] };
   assert.equal(validateBoxExtrasRecord(withExtra).ok, true, 'non-strict tolerates unknown entry fields');
   assert.equal(validateBoxExtrasRecord(withExtra, { strict: true }).ok, false, 'strict rejects undeclared entry fields');
-  // hostile entries fail closed, never throw
+  // hostile entries throw fail-closed (ADR-037)
   const bomb = { type: 'blur' };
   Object.defineProperty(bomb, 'value', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.equal(validateFilterChainRecord([bomb]).ok, false);
+  assert.throws(() => validateFilterChainRecord([bomb]), /boom/);
   const bombList = [{ type: 'blur', value: 1 }];
   Object.defineProperty(bombList, '0', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.equal(validateFilterChainRecord(bombList).ok, false);
+  assert.throws(() => validateFilterChainRecord(bombList), /boom/);
   assert.equal(validateFilterChainRecord(new Map()).ok, false);
   assert.equal(validateFilterFunctionRecord({ type: 'blur', value: 2 }, { strict: true }).ok, true);
   assert.equal(validateFilterFunctionRecord(null).ok, true);
@@ -226,10 +226,10 @@ test('M804 fontVariantNumeric accepts validated keyword arrays and rejects raw/c
   }
   const bomb = {};
   Object.defineProperty(bomb, 'fontVariantNumeric', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.equal(validateBoxExtrasRecord(bomb).ok, false);
+  assert.throws(() => validateBoxExtrasRecord(bomb), /boom/);
   const bombItem = ['ordinal'];
   Object.defineProperty(bombItem, '0', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.equal(validateFontVariantNumericRecord(bombItem).ok, false);
+  assert.throws(() => validateFontVariantNumericRecord(bombItem), /boom/);
   assert.equal(validateFontVariantNumericRecord(new Map()).ok, false);
 });
 

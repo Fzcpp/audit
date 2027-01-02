@@ -73,11 +73,7 @@ function isArrayLike(value) {
 }
 
 function safeGet(obj, key) {
-  try {
-    return obj ? obj[key] : undefined;
-  } catch {
-    return undefined;
-  }
+  return obj ? obj[key] : undefined;
 }
 
 function matrixFromSix(a, b, c, d, tx, ty) {
@@ -86,37 +82,33 @@ function matrixFromSix(a, b, c, d, tx, ty) {
 }
 
 function readPlainMatrixSix(raw) {
-  try {
-    if (isArrayLike(raw)) {
-      if (raw.length !== 6) return null;
-      const vals = [];
-      for (let i = 0; i < 6; i += 1) {
-        const n = finiteNumberValue(safeGet(raw, i));
-        if (n === null) return null;
-        vals.push(n);
+  if (isArrayLike(raw)) {
+    if (raw.length !== 6) return null;
+    const vals = [];
+    for (let i = 0; i < 6; i += 1) {
+      const n = finiteNumberValue(safeGet(raw, i));
+      if (n === null) return null;
+      vals.push(n);
+    }
+    return matrixFromSix(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]);
+  }
+  if (raw && typeof raw === 'object') {
+    const pick = (keyA, keyB, index) => {
+      const va = safeGet(raw, keyA);
+      if (va !== undefined) return va;
+      if (keyB !== undefined) {
+        const vb = safeGet(raw, keyB);
+        if (vb !== undefined) return vb;
       }
-      return matrixFromSix(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]);
-    }
-    if (raw && typeof raw === 'object') {
-      const pick = (keyA, keyB, index) => {
-        const va = safeGet(raw, keyA);
-        if (va !== undefined) return va;
-        if (keyB !== undefined) {
-          const vb = safeGet(raw, keyB);
-          if (vb !== undefined) return vb;
-        }
-        return safeGet(raw, index);
-      };
-      const a = finiteNumberValue(pick('a', undefined, 0));
-      const b = finiteNumberValue(pick('b', undefined, 1));
-      const c = finiteNumberValue(pick('c', undefined, 2));
-      const d = finiteNumberValue(pick('d', undefined, 3));
-      const tx = finiteNumberValue(pick('tx', 'e', 4));
-      const ty = finiteNumberValue(pick('ty', 'f', 5));
-      return matrixFromSix(a, b, c, d, tx, ty);
-    }
-  } catch {
-    return null;
+      return safeGet(raw, index);
+    };
+    const a = finiteNumberValue(pick('a', undefined, 0));
+    const b = finiteNumberValue(pick('b', undefined, 1));
+    const c = finiteNumberValue(pick('c', undefined, 2));
+    const d = finiteNumberValue(pick('d', undefined, 3));
+    const tx = finiteNumberValue(pick('tx', 'e', 4));
+    const ty = finiteNumberValue(pick('ty', 'f', 5));
+    return matrixFromSix(a, b, c, d, tx, ty);
   }
   return null;
 }
@@ -852,20 +844,16 @@ function computeMatrixForResolvedOptions(text, resolvedOptions) {
  * @returns {{ functions: Array<{name:string,args:string[],matrix:number[]}>, matrix: number[], pctW: number[], pctH: number[], hasPercent: boolean }|null}
  */
 export function parseCssTransformList(text, options = {}) {
-  try {
-    const resolved = resolveParseOptions(options);
-    const rec = parseTransformRecordMemo(text, resolved, true);
-    if (!rec) return null;
-    return {
-      functions: rec.functions.map((fn) => ({ name: fn.name, args: fn.args.slice(), matrix: fn.matrix.slice() })),
-      matrix: rec.matrix.slice(),
-      pctW: rec.pctW.slice(),
-      pctH: rec.pctH.slice(),
-      hasPercent: rec.hasPercent,
-    };
-  } catch {
-    return null;
-  }
+  const resolved = resolveParseOptions(options);
+  const rec = parseTransformRecordMemo(text, resolved, true);
+  if (!rec) return null;
+  return {
+    functions: rec.functions.map((fn) => ({ name: fn.name, args: fn.args.slice(), matrix: fn.matrix.slice() })),
+    matrix: rec.matrix.slice(),
+    pctW: rec.pctW.slice(),
+    pctH: rec.pctH.slice(),
+    hasPercent: rec.hasPercent,
+  };
 }
 
 /**
@@ -879,30 +867,22 @@ export function parseCssTransformList(text, options = {}) {
  * @returns {number[]|null}
  */
 export function computeCssTransformMatrix(text, options = {}) {
-  try {
-    const resolved = resolveParseOptions(options);
-    return computeMatrixForResolvedOptions(text, resolved);
-  } catch {
-    return null;
-  }
+  const resolved = resolveParseOptions(options);
+  return computeMatrixForResolvedOptions(text, resolved);
 }
 
 // ---- percentage record resolution ----
 
 function readPercentPair(value) {
-  try {
-    if (!value || typeof value !== 'object') return null;
-    const a = Number(value[0]);
-    const b = Number(value[1]);
-    return Number.isFinite(a) && Number.isFinite(b) ? [a, b] : null;
-  } catch {
-    return null;
-  }
+  if (!value || typeof value !== 'object') return null;
+  const a = Number(value[0]);
+  const b = Number(value[1]);
+  return Number.isFinite(a) && Number.isFinite(b) ? [a, b] : null;
 }
 
 /**
  * Read the `pctW`/`pctH` (or legacy `pctX`/`pctY`) translation percentage coefficients
- * from a matrix record into `[wx, wy, hx, hy]`. Returns null when a hostile getter throws.
+ * from a matrix record into `[wx, wy, hx, hy]`. Throwing getters propagate (ADR-037).
  *
  * @param {any} source
  * @returns {number[]|null}
@@ -912,30 +892,26 @@ export function readCssTransformPercentCoeffs(source) {
   let wy = 0;
   let hx = 0;
   let hy = 0;
-  try {
-    if (!source || typeof source !== 'object') return [0, 0, 0, 0];
-    const pw = readPercentPair(source.pctW);
-    const ph = readPercentPair(source.pctH);
-    if (pw) {
-      wx = pw[0];
-      wy = pw[1];
-    }
-    if (ph) {
-      hx = ph[0];
-      hy = ph[1];
-    }
-    if (!pw && typeof source.pctX === 'number' && Number.isFinite(source.pctX)) wx = source.pctX;
-    if (!ph && typeof source.pctY === 'number' && Number.isFinite(source.pctY)) hy = source.pctY;
-    return [wx, wy, hx, hy];
-  } catch {
-    return null;
+  if (!source || typeof source !== 'object') return [0, 0, 0, 0];
+  const pw = readPercentPair(source.pctW);
+  const ph = readPercentPair(source.pctH);
+  if (pw) {
+    wx = pw[0];
+    wy = pw[1];
   }
+  if (ph) {
+    hx = ph[0];
+    hy = ph[1];
+  }
+  if (!pw && typeof source.pctX === 'number' && Number.isFinite(source.pctX)) wx = source.pctX;
+  if (!ph && typeof source.pctY === 'number' && Number.isFinite(source.pctY)) hy = source.pctY;
+  return [wx, wy, hx, hy];
 }
 
 /**
  * Add a record's percentage translation coefficients to a base 6-tuple matrix:
  * `tx += (pctW[0]*W + pctH[0]*H)/100`, `ty += (pctW[1]*W + pctH[1]*H)/100`.
- * Non-finite dimensions count as 0; a throwing coefficient getter leaves the base matrix.
+ * Non-finite dimensions count as 0; a throwing coefficient getter propagates (ADR-037).
  *
  * @param {any} baseMatrix
  * @param {any} coeffSource record carrying pctW/pctH or pctX/pctY
@@ -944,21 +920,17 @@ export function readCssTransformPercentCoeffs(source) {
  * @returns {number[]|null}
  */
 export function applyCssTransformPercent(baseMatrix, coeffSource, boxWidth, boxHeight) {
-  try {
-    const base = readPlainMatrixSix(baseMatrix);
-    if (!base) return null;
-    const coeffs = readCssTransformPercentCoeffs(coeffSource);
-    if (!coeffs) return base;
-    const w = Number.isFinite(Number(boxWidth)) ? Number(boxWidth) : 0;
-    const h = Number.isFinite(Number(boxHeight)) ? Number(boxHeight) : 0;
-    return matrixFromSix(
-      base[0], base[1], base[2], base[3],
-      base[4] + (coeffs[0] * w + coeffs[2] * h) / 100,
-      base[5] + (coeffs[1] * w + coeffs[3] * h) / 100,
-    );
-  } catch {
-    return null;
-  }
+  const base = readPlainMatrixSix(baseMatrix);
+  if (!base) return null;
+  const coeffs = readCssTransformPercentCoeffs(coeffSource);
+  if (!coeffs) return base;
+  const w = Number.isFinite(Number(boxWidth)) ? Number(boxWidth) : 0;
+  const h = Number.isFinite(Number(boxHeight)) ? Number(boxHeight) : 0;
+  return matrixFromSix(
+    base[0], base[1], base[2], base[3],
+    base[4] + (coeffs[0] * w + coeffs[2] * h) / 100,
+    base[5] + (coeffs[1] * w + coeffs[3] * h) / 100,
+  );
 }
 
 /**
@@ -971,30 +943,26 @@ export function applyCssTransformPercent(baseMatrix, coeffSource, boxWidth, boxH
  * @returns {number[]|null}
  */
 export function resolveCssTransformPercentMatrix(record, boxWidth, boxHeight) {
-  try {
-    if (!record || typeof record !== 'object') return null;
-    let base;
-    if (isArrayLike(record)) {
-      if (record.length !== 6) return null;
-      base = readPlainMatrixSix(record);
+  if (!record || typeof record !== 'object') return null;
+  let base;
+  if (isArrayLike(record)) {
+    if (record.length !== 6) return null;
+    base = readPlainMatrixSix(record);
+  } else {
+    const matrixRaw = record.matrix;
+    if (matrixRaw === undefined || matrixRaw === null) return null;
+    if (typeof matrixRaw === 'string') {
+      base = computeCssTransformMatrix(matrixRaw, {
+        percentBaseWidth: boxWidth,
+        percentBaseHeight: boxHeight,
+      });
     } else {
-      const matrixRaw = record.matrix;
-      if (matrixRaw === undefined || matrixRaw === null) return null;
-      if (typeof matrixRaw === 'string') {
-        base = computeCssTransformMatrix(matrixRaw, {
-          percentBaseWidth: boxWidth,
-          percentBaseHeight: boxHeight,
-        });
-      } else {
-        base = readPlainMatrixSix(matrixRaw);
-      }
+      base = readPlainMatrixSix(matrixRaw);
     }
-    if (!base) return null;
-    const applied = applyCssTransformPercent(base, record, boxWidth, boxHeight);
-    return applied ? applied.map(cleanEpsilon) : null;
-  } catch {
-    return null;
   }
+  if (!base) return null;
+  const applied = applyCssTransformPercent(base, record, boxWidth, boxHeight);
+  return applied ? applied.map(cleanEpsilon) : null;
 }
 
 // ---- matrix normalization ----
@@ -1004,18 +972,14 @@ export function resolveCssTransformPercentMatrix(record, boxWidth, boxHeight) {
 // ref: v1 slot reads are retired (S6-5d) and must never run against these
 // rows. Only direct `.transform` / `.transformRef` fields remain readable.
 function isRetiredStyleRecordShape(style) {
-  try {
-    if (typeof ArrayBuffer !== 'undefined') {
-      if (style instanceof ArrayBuffer) return true;
-      if (ArrayBuffer.isView(style)) {
-        return typeof style.length === 'number' && style.length < STYLE_RECORD_V2_STRIDE_WORDS;
-      }
+  if (typeof ArrayBuffer !== 'undefined') {
+    if (style instanceof ArrayBuffer) return true;
+    if (ArrayBuffer.isView(style)) {
+      return typeof style.length === 'number' && style.length < STYLE_RECORD_V2_STRIDE_WORDS;
     }
-    return !!(style.f32 && style.u32 && typeof style.u32.length === 'number'
-      && style.u32.length < STYLE_RECORD_V2_STRIDE_WORDS);
-  } catch {
-    return false;
   }
+  return !!(style.f32 && style.u32 && typeof style.u32.length === 'number'
+    && style.u32.length < STYLE_RECORD_V2_STRIDE_WORDS);
 }
 
 // StyleRecord v2 (128-word) rows: the transform side-table id is word 110
@@ -1023,16 +987,12 @@ function isRetiredStyleRecordShape(style) {
 // `TRANSFORM_REF` slot (word 76) off a v2 row hits FONT_SIZE_VALUE and
 // resolves a bogus side-table handle.
 function styleWordLengthOf(style) {
-  try {
-    if (style instanceof ArrayBuffer) return Math.floor(style.byteLength / 4);
-    if (ArrayBuffer.isView(style)) {
-      return typeof style.length === 'number' ? style.length : Math.floor(style.byteLength / 4);
-    }
-    if (style && typeof style === 'object' && style.u32 && typeof style.u32.length === 'number') {
-      return style.u32.length;
-    }
-  } catch {
-    return 0;
+  if (style instanceof ArrayBuffer) return Math.floor(style.byteLength / 4);
+  if (ArrayBuffer.isView(style)) {
+    return typeof style.length === 'number' ? style.length : Math.floor(style.byteLength / 4);
+  }
+  if (style && typeof style === 'object' && style.u32 && typeof style.u32.length === 'number') {
+    return style.u32.length;
   }
   return 0;
 }
@@ -1043,27 +1003,23 @@ function isV2StyleRecordLike(style) {
 }
 
 function v2WordsOf(style) {
-  try {
-    if (style instanceof ArrayBuffer) {
-      if (style.byteLength < STYLE_RECORD_V2_STRIDE_WORDS * 4) return null;
-      return new Uint32Array(style, 0, STYLE_RECORD_V2_STRIDE_WORDS);
+  if (style instanceof ArrayBuffer) {
+    if (style.byteLength < STYLE_RECORD_V2_STRIDE_WORDS * 4) return null;
+    return new Uint32Array(style, 0, STYLE_RECORD_V2_STRIDE_WORDS);
+  }
+  if (ArrayBuffer.isView(style)) {
+    if (style instanceof Uint32Array) {
+      return style.length >= STYLE_RECORD_V2_STRIDE_WORDS
+        ? style.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS) : null;
     }
-    if (ArrayBuffer.isView(style)) {
-      if (style instanceof Uint32Array) {
-        return style.length >= STYLE_RECORD_V2_STRIDE_WORDS
-          ? style.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS) : null;
-      }
-      if (style.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4) {
-        return new Uint32Array(style.buffer, style.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
-      }
-      return null;
+    if (style.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4) {
+      return new Uint32Array(style.buffer, style.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
     }
-    if (style && typeof style === 'object' && style.u32 && typeof style.u32.length === 'number'
-      && style.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
-      return style.u32;
-    }
-  } catch {
     return null;
+  }
+  if (style && typeof style === 'object' && style.u32 && typeof style.u32.length === 'number'
+    && style.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
+    return style.u32;
   }
   return null;
 }
@@ -1089,12 +1045,8 @@ function resolveV2TransformRef(sideTables, ref, options) {
   if (!sideTables || typeof sideTables !== 'object') return null;
   if (typeof ref !== 'number' || !Number.isFinite(ref) || ref <= 0 || ref === AUX_NONE) return null;
   let table;
-  try {
-    table = safeGet(sideTables, 'transforms');
-    if (table === undefined || table === null) table = safeGet(sideTables, 'transform');
-  } catch {
-    table = undefined;
-  }
+  table = safeGet(sideTables, 'transforms');
+  if (table === undefined || table === null) table = safeGet(sideTables, 'transform');
   const row = lookupSideTable(table, ref - 1);
   if (row === undefined || row === null) return null;
   const input = v2TransformRowInput(row);
@@ -1109,22 +1061,18 @@ function normalizeMatrixInner(raw, resolvedOptions, depth, seen) {
     return computeMatrixForResolvedOptions(raw, resolvedOptions);
   }
   if (isArrayLike(raw)) {
-    try {
-      if (raw.length !== 6) return null;
-      const vals = [];
-      for (let i = 0; i < 6; i += 1) {
-        const n = finiteNumberValue(safeGet(raw, i));
-        if (n === null) return null;
-        vals.push(n);
-      }
-      const out = matrixFromSix(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]);
-      if (!out) return null;
-      const coeffs = readCssTransformPercentCoeffs(raw);
-      if (!coeffs || (coeffs[0] === 0 && coeffs[1] === 0 && coeffs[2] === 0 && coeffs[3] === 0)) return out;
-      return applyCssTransformPercent(out, raw, resolvedOptions.percentBaseWidth, resolvedOptions.percentBaseHeight);
-    } catch {
-      return null;
+    if (raw.length !== 6) return null;
+    const vals = [];
+    for (let i = 0; i < 6; i += 1) {
+      const n = finiteNumberValue(safeGet(raw, i));
+      if (n === null) return null;
+      vals.push(n);
     }
+    const out = matrixFromSix(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]);
+    if (!out) return null;
+    const coeffs = readCssTransformPercentCoeffs(raw);
+    if (!coeffs || (coeffs[0] === 0 && coeffs[1] === 0 && coeffs[2] === 0 && coeffs[3] === 0)) return out;
+    return applyCssTransformPercent(out, raw, resolvedOptions.percentBaseWidth, resolvedOptions.percentBaseHeight);
   }
   if (typeof raw === 'object') {
     seen.add(raw);
@@ -1154,8 +1102,6 @@ function normalizeMatrixInner(raw, resolvedOptions, depth, seen) {
         finiteNumberValue(tx),
         finiteNumberValue(ty),
       );
-    } catch {
-      return null;
     } finally {
       seen.delete(raw);
     }
@@ -1170,19 +1116,15 @@ function normalizeMatrixInner(raw, resolvedOptions, depth, seen) {
  * `{ matrix }` objects, numeric strings and CSS transform strings (see
  * `computeCssTransformMatrix`). Percentage translate terms resolve against
  * `percentBaseWidth`/`percentBaseHeight` (or boxWidth/boxHeight/width/height).
- * Invalid, cyclic, `none` or hostile inputs return null without throwing.
+ * Invalid, cyclic or `none` grammar values return null; hostile getter/Proxy exceptions propagate.
  *
  * @param {any} raw
  * @param {{ viewport?: {width:number,height:number}, fontSize?: number, rootFontSize?: number, percentBaseWidth?: number, percentBaseHeight?: number, boxWidth?: number, boxHeight?: number, width?: number, height?: number }} [options]
  * @returns {number[]|null}
  */
 export function normalizeCssTransformMatrix(raw, options = {}) {
-  try {
-    const resolved = resolveParseOptions(options);
-    return normalizeMatrixInner(raw, resolved, 0, new Set());
-  } catch {
-    return null;
-  }
+  const resolved = resolveParseOptions(options);
+  return normalizeMatrixInner(raw, resolved, 0, new Set());
 }
 
 // ---- matrix math helpers ----
@@ -1196,14 +1138,10 @@ export function normalizeCssTransformMatrix(raw, options = {}) {
  * @returns {number[]|null}
  */
 export function multiplyCssTransformMatrices(m1, m2) {
-  try {
-    const a = readPlainMatrixSix(m1);
-    const b = readPlainMatrixSix(m2);
-    if (!a || !b) return null;
-    return multiplyRaw(a, b);
-  } catch {
-    return null;
-  }
+  const a = readPlainMatrixSix(m1);
+  const b = readPlainMatrixSix(m2);
+  if (!a || !b) return null;
+  return multiplyRaw(a, b);
 }
 
 /**
@@ -1242,27 +1180,23 @@ export function isIdentityCssTransformMatrix(matrix) {
  * @returns {number[]|null}
  */
 export function invertCssTransformMatrix(matrix) {
-  try {
-    const m = readPlainMatrixSix(matrix);
-    if (!m) return null;
-    const [a, b, c, d, tx, ty] = m;
-    const det = a * d - b * c;
-    if (!Number.isFinite(det) || Math.abs(det) <= CSS_TRANSFORM_DETERMINANT_EPSILON) return null;
-    const out = [
-      d / det,
-      -b / det,
-      -c / det,
-      a / det,
-      (c * ty - d * tx) / det,
-      (b * tx - a * ty) / det,
-    ];
-    for (let i = 0; i < out.length; i += 1) {
-      if (!Number.isFinite(out[i])) return null;
-    }
-    return out.map(cleanZero);
-  } catch {
-    return null;
+  const m = readPlainMatrixSix(matrix);
+  if (!m) return null;
+  const [a, b, c, d, tx, ty] = m;
+  const det = a * d - b * c;
+  if (!Number.isFinite(det) || Math.abs(det) <= CSS_TRANSFORM_DETERMINANT_EPSILON) return null;
+  const out = [
+    d / det,
+    -b / det,
+    -c / det,
+    a / det,
+    (c * ty - d * tx) / det,
+    (b * tx - a * ty) / det,
+  ];
+  for (let i = 0; i < out.length; i += 1) {
+    if (!Number.isFinite(out[i])) return null;
   }
+  return out.map(cleanZero);
 }
 
 /**
@@ -1274,17 +1208,13 @@ export function invertCssTransformMatrix(matrix) {
  * @returns {{x:number,y:number}|null}
  */
 export function applyCssTransformMatrix(matrix, x, y) {
-  try {
-    if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y)) return null;
-    const m = readPlainMatrixSix(matrix);
-    if (!m) return null;
-    const outX = m[0] * x + m[2] * y + m[4];
-    const outY = m[1] * x + m[3] * y + m[5];
-    if (!Number.isFinite(outX) || !Number.isFinite(outY)) return null;
-    return { x: cleanZero(outX), y: cleanZero(outY) };
-  } catch {
-    return null;
-  }
+  if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y)) return null;
+  const m = readPlainMatrixSix(matrix);
+  if (!m) return null;
+  const outX = m[0] * x + m[2] * y + m[4];
+  const outY = m[1] * x + m[3] * y + m[5];
+  if (!Number.isFinite(outX) || !Number.isFinite(outY)) return null;
+  return { x: cleanZero(outX), y: cleanZero(outY) };
 }
 
 // ---- transform-origin / composition / rect AABB ----
@@ -1411,12 +1341,8 @@ function resolveOriginInnerMemo(raw, width, height) {
  * @returns {{x:number,y:number}}
  */
 export function parseCssTransformOrigin(raw, box) {
-  try {
-    const dims = originBoxDims(box);
-    return resolveOriginInnerMemo(raw, dims.width, dims.height);
-  } catch {
-    return { x: 0, y: 0 };
-  }
+  const dims = originBoxDims(box);
+  return resolveOriginInnerMemo(raw, dims.width, dims.height);
 }
 
 /**
@@ -1430,54 +1356,46 @@ export function parseCssTransformOrigin(raw, box) {
  * @returns {number[]|null}
  */
 export function composeCssTransformMatrix(matrix, origin, box) {
-  try {
-    const m = readPlainMatrixSix(matrix);
-    if (!m) return null;
-    const boxX = finiteNumberValue(safeGet(box, 'x'));
-    const boxY = finiteNumberValue(safeGet(box, 'y'));
-    const ox = boxX !== null ? boxX : 0;
-    const oy = boxY !== null ? boxY : 0;
-    const dims = originBoxDims(box);
-    const o = resolveOriginInnerMemo(origin === undefined ? null : origin, dims.width, dims.height);
-    const [a, b, c, d, tx, ty] = m;
-    const cx = ox + o.x;
-    const cy = oy + o.y;
-    return [
-      a, b, c, d,
-      cleanZero(tx + cx - a * cx - c * cy),
-      cleanZero(ty + cy - b * cx - d * cy),
-    ];
-  } catch {
-    return null;
-  }
+  const m = readPlainMatrixSix(matrix);
+  if (!m) return null;
+  const boxX = finiteNumberValue(safeGet(box, 'x'));
+  const boxY = finiteNumberValue(safeGet(box, 'y'));
+  const ox = boxX !== null ? boxX : 0;
+  const oy = boxY !== null ? boxY : 0;
+  const dims = originBoxDims(box);
+  const o = resolveOriginInnerMemo(origin === undefined ? null : origin, dims.width, dims.height);
+  const [a, b, c, d, tx, ty] = m;
+  const cx = ox + o.x;
+  const cy = oy + o.y;
+  return [
+    a, b, c, d,
+    cleanZero(tx + cx - a * cx - c * cy),
+    cleanZero(ty + cy - b * cx - d * cy),
+  ];
 }
 
 function normalizeRectFields(rect) {
   if (!rect || typeof rect !== 'object') return null;
-  try {
-    if (Array.isArray(rect)) {
-      if (rect.length < 4) return null;
-      const x = finiteNumberValue(safeGet(rect, 0));
-      const y = finiteNumberValue(safeGet(rect, 1));
-      const w = finiteNumberValue(safeGet(rect, 2));
-      const h = finiteNumberValue(safeGet(rect, 3));
-      if (x === null || y === null || w === null || h === null || w < 0 || h < 0) return null;
-      return { x, y, width: w, height: h };
-    }
-    const width = finiteNumberValue(safeGet(rect, 'width')) ?? finiteNumberValue(safeGet(rect, 'w'));
-    const height = finiteNumberValue(safeGet(rect, 'height')) ?? finiteNumberValue(safeGet(rect, 'h'));
-    if (width === null || height === null || width < 0 || height < 0) return null;
-    const left = finiteNumberValue(safeGet(rect, 'left'));
-    const top = finiteNumberValue(safeGet(rect, 'top'));
-    const rawX = finiteNumberValue(safeGet(rect, 'x'));
-    const rawY = finiteNumberValue(safeGet(rect, 'y'));
-    const x = left !== null ? left : (rawX !== null ? rawX : null);
-    const y = top !== null ? top : (rawY !== null ? rawY : null);
-    if (x === null || y === null) return null;
-    return { x, y, width, height };
-  } catch {
-    return null;
+  if (Array.isArray(rect)) {
+    if (rect.length < 4) return null;
+    const x = finiteNumberValue(safeGet(rect, 0));
+    const y = finiteNumberValue(safeGet(rect, 1));
+    const w = finiteNumberValue(safeGet(rect, 2));
+    const h = finiteNumberValue(safeGet(rect, 3));
+    if (x === null || y === null || w === null || h === null || w < 0 || h < 0) return null;
+    return { x, y, width: w, height: h };
   }
+  const width = finiteNumberValue(safeGet(rect, 'width')) ?? finiteNumberValue(safeGet(rect, 'w'));
+  const height = finiteNumberValue(safeGet(rect, 'height')) ?? finiteNumberValue(safeGet(rect, 'h'));
+  if (width === null || height === null || width < 0 || height < 0) return null;
+  const left = finiteNumberValue(safeGet(rect, 'left'));
+  const top = finiteNumberValue(safeGet(rect, 'top'));
+  const rawX = finiteNumberValue(safeGet(rect, 'x'));
+  const rawY = finiteNumberValue(safeGet(rect, 'y'));
+  const x = left !== null ? left : (rawX !== null ? rawX : null);
+  const y = top !== null ? top : (rawY !== null ? rawY : null);
+  if (x === null || y === null) return null;
+  return { x, y, width, height };
 }
 
 /**
@@ -1489,58 +1407,50 @@ function normalizeRectFields(rect) {
  * @returns {{x:number,y:number,width:number,height:number}|null}
  */
 export function transformCssRectAabb(rect, matrix) {
-  try {
-    const r = normalizeRectFields(rect);
-    if (!r) return null;
-    if (matrix === null || matrix === undefined) {
-      return { x: r.x, y: r.y, width: r.width, height: r.height };
-    }
-    const m = readPlainMatrixSix(matrix);
-    if (!m) return null;
-    const [a, b, c, d, tx, ty] = m;
-    const x0 = r.x;
-    const y0 = r.y;
-    const x1 = r.x + r.width;
-    const y1 = r.y + r.height;
-    const xs = [
-      a * x0 + c * y0 + tx,
-      a * x1 + c * y0 + tx,
-      a * x0 + c * y1 + tx,
-      a * x1 + c * y1 + tx,
-    ];
-    const ys = [
-      b * x0 + d * y0 + ty,
-      b * x1 + d * y0 + ty,
-      b * x0 + d * y1 + ty,
-      b * x1 + d * y1 + ty,
-    ];
-    const minX = Math.min(xs[0], xs[1], xs[2], xs[3]);
-    const maxX = Math.max(xs[0], xs[1], xs[2], xs[3]);
-    const minY = Math.min(ys[0], ys[1], ys[2], ys[3]);
-    const maxY = Math.max(ys[0], ys[1], ys[2], ys[3]);
-    return {
-      x: cleanZero(minX),
-      y: cleanZero(minY),
-      width: cleanZero(maxX - minX),
-      height: cleanZero(maxY - minY),
-    };
-  } catch {
-    return null;
+  const r = normalizeRectFields(rect);
+  if (!r) return null;
+  if (matrix === null || matrix === undefined) {
+    return { x: r.x, y: r.y, width: r.width, height: r.height };
   }
+  const m = readPlainMatrixSix(matrix);
+  if (!m) return null;
+  const [a, b, c, d, tx, ty] = m;
+  const x0 = r.x;
+  const y0 = r.y;
+  const x1 = r.x + r.width;
+  const y1 = r.y + r.height;
+  const xs = [
+    a * x0 + c * y0 + tx,
+    a * x1 + c * y0 + tx,
+    a * x0 + c * y1 + tx,
+    a * x1 + c * y1 + tx,
+  ];
+  const ys = [
+    b * x0 + d * y0 + ty,
+    b * x1 + d * y0 + ty,
+    b * x0 + d * y1 + ty,
+    b * x1 + d * y1 + ty,
+  ];
+  const minX = Math.min(xs[0], xs[1], xs[2], xs[3]);
+  const maxX = Math.max(xs[0], xs[1], xs[2], xs[3]);
+  const minY = Math.min(ys[0], ys[1], ys[2], ys[3]);
+  const maxY = Math.max(ys[0], ys[1], ys[2], ys[3]);
+  return {
+    x: cleanZero(minX),
+    y: cleanZero(minY),
+    width: cleanZero(maxX - minX),
+    height: cleanZero(maxY - minY),
+  };
 }
 
 // ---- side-table refs and style transform reading ----
 
 function lookupSideTable(table, ref) {
   if (table === undefined || table === null) return undefined;
-  try {
-    if (typeof table === 'function') return table(ref);
-    if (isArrayLike(table)) return table[ref];
-    if (typeof table.get === 'function') return table.get(ref);
-    if (typeof table === 'object' && Object.prototype.hasOwnProperty.call(table, ref)) return table[ref];
-  } catch {
-    return undefined;
-  }
+  if (typeof table === 'function') return table(ref);
+  if (isArrayLike(table)) return table[ref];
+  if (typeof table.get === 'function') return table.get(ref);
+  if (typeof table === 'object' && Object.prototype.hasOwnProperty.call(table, ref)) return table[ref];
   return undefined;
 }
 
@@ -1555,26 +1465,22 @@ function lookupSideTable(table, ref) {
  * @returns {number[]|null}
  */
 export function resolveCssTransformRef(sideTables, ref, options = {}) {
-  try {
-    if (ref === null || ref === undefined) return null;
-    let value;
-    if (typeof ref === 'object') {
-      value = ref;
-    } else if (typeof ref === 'number') {
-      if (!Number.isFinite(ref) || ref < 0 || ref === AUX_NONE) return null;
-      if (!sideTables || typeof sideTables !== 'object') return null;
-      value = lookupSideTable(safeGet(sideTables, 'transform'), ref);
-      if (value === undefined || value === null) {
-        value = lookupSideTable(safeGet(sideTables, 'transforms'), ref);
-      }
-    } else {
-      return null;
+  if (ref === null || ref === undefined) return null;
+  let value;
+  if (typeof ref === 'object') {
+    value = ref;
+  } else if (typeof ref === 'number') {
+    if (!Number.isFinite(ref) || ref < 0 || ref === AUX_NONE) return null;
+    if (!sideTables || typeof sideTables !== 'object') return null;
+    value = lookupSideTable(safeGet(sideTables, 'transform'), ref);
+    if (value === undefined || value === null) {
+      value = lookupSideTable(safeGet(sideTables, 'transforms'), ref);
     }
-    if (value === undefined || value === null) return null;
-    return normalizeCssTransformMatrix(value, options);
-  } catch {
+  } else {
     return null;
   }
+  if (value === undefined || value === null) return null;
+  return normalizeCssTransformMatrix(value, options);
 }
 
 /**
@@ -1587,21 +1493,15 @@ export function resolveCssTransformRef(sideTables, ref, options = {}) {
 export function readCssTransformOriginField(style) {
   if (!style || typeof style !== 'object') return undefined;
   const usable = (v) => v !== undefined && v !== null && !(typeof v === 'string' && v.trim() === '');
-  try {
-    const direct = safeGet(style, 'transformOrigin');
-    if (usable(direct)) return direct;
-  } catch { /* ignore */ }
-  try {
-    const kebab = safeGet(style, 'transform-origin');
-    if (usable(kebab)) return kebab;
-  } catch { /* ignore */ }
-  try {
-    const extras = safeGet(style, 'boxExtras');
-    if (extras && typeof extras === 'object') {
-      const extraOrigin = safeGet(extras, 'transformOrigin');
-      if (usable(extraOrigin)) return extraOrigin;
-    }
-  } catch { /* ignore */ }
+  const direct = safeGet(style, 'transformOrigin');
+  if (usable(direct)) return direct;
+  const kebab = safeGet(style, 'transform-origin');
+  if (usable(kebab)) return kebab;
+  const extras = safeGet(style, 'boxExtras');
+  if (extras && typeof extras === 'object') {
+    const extraOrigin = safeGet(extras, 'transformOrigin');
+    if (usable(extraOrigin)) return extraOrigin;
+  }
   return undefined;
 }
 
@@ -1613,12 +1513,12 @@ function readStyleTransformValue(value, sideTables, options) {
 
 /**
  * Read a node style's transform: StyleRecord v2 row side-ref word
- * `STYLE_V2_SIDE_REF.transformTableId` (via v2 side tables) with direct
- * `.transform` / `.transformRef` fallback, or plain style object
+ * `STYLE_V2_SIDE_REF.transformTableId` (via v2 side tables), falling through to direct
+ * `.transform` / `.transformRef` fields when absent, or plain style object
  * `.transform` (matrix array/object/record/CSS string/numeric handle) and
  * `.transformRef`. Retired 80-word v1 records never have their v1
  * `TRANSFORM_REF` slot read (S6-5d). Returns `{ matrix, origin }` (origin raw
- * style value, may be undefined) or null. Never throws.
+ * style value, may be undefined) or null. Getter/Proxy exceptions propagate (ADR-037).
  *
  * @param {any} style
  * @param {any} [sideTables]
@@ -1628,39 +1528,28 @@ function readStyleTransformValue(value, sideTables, options) {
 export function readCssStyleTransform(style, sideTables, options = {}) {
   if (!style || typeof style !== 'object') return null;
   const opts = options && typeof options === 'object' ? options : {};
-  try {
-    if (isV2StyleRecordLike(style)) {
-      const words = v2WordsOf(style);
-      let matrix = null;
-      if (words) {
-        const ref = words[STYLE_V2_SIDE_REF.transformTableId] >>> 0;
-        if (ref !== 0 && ref !== AUX_NONE) {
-          matrix = resolveV2TransformRef(sideTables, ref, opts);
-        }
+  if (isV2StyleRecordLike(style)) {
+    const words = v2WordsOf(style);
+    let matrix = null;
+    if (words) {
+      const ref = words[STYLE_V2_SIDE_REF.transformTableId] >>> 0;
+      if (ref !== 0 && ref !== AUX_NONE) {
+        matrix = resolveV2TransformRef(sideTables, ref, opts);
       }
-      if (!matrix && style.transform !== undefined && style.transform !== null) {
-        matrix = readStyleTransformValue(style.transform, sideTables, opts);
-      }
-      if (!matrix && style.transformRef !== undefined && style.transformRef !== null) {
-        matrix = resolveCssTransformRef(sideTables, style.transformRef, opts);
-      }
-      if (!matrix) return null;
-      return { matrix, origin: readCssTransformOriginField(style) };
     }
-    if (isRetiredStyleRecordShape(style)) {
-      // Retired 80-word v1 records (S6-5d) carry no v2 transform side-table ref
-      // and their v1 TRANSFORM_REF slot is never read. Only explicit fields on
-      // the object itself remain readable; otherwise there is no transform.
-      let matrix = null;
-      if (style.transform !== undefined && style.transform !== null) {
-        matrix = readStyleTransformValue(style.transform, sideTables, opts);
-      }
-      if (!matrix && style.transformRef !== undefined && style.transformRef !== null) {
-        matrix = resolveCssTransformRef(sideTables, style.transformRef, opts);
-      }
-      if (!matrix) return null;
-      return { matrix, origin: readCssTransformOriginField(style) };
+    if (!matrix && style.transform !== undefined && style.transform !== null) {
+      matrix = readStyleTransformValue(style.transform, sideTables, opts);
     }
+    if (!matrix && style.transformRef !== undefined && style.transformRef !== null) {
+      matrix = resolveCssTransformRef(sideTables, style.transformRef, opts);
+    }
+    if (!matrix) return null;
+    return { matrix, origin: readCssTransformOriginField(style) };
+  }
+  if (isRetiredStyleRecordShape(style)) {
+    // Retired 80-word v1 records (S6-5d) carry no v2 transform side-table ref
+    // and their v1 TRANSFORM_REF slot is never read. Only explicit fields on
+    // the object itself remain readable; otherwise there is no transform.
     let matrix = null;
     if (style.transform !== undefined && style.transform !== null) {
       matrix = readStyleTransformValue(style.transform, sideTables, opts);
@@ -1670,7 +1559,14 @@ export function readCssStyleTransform(style, sideTables, options = {}) {
     }
     if (!matrix) return null;
     return { matrix, origin: readCssTransformOriginField(style) };
-  } catch {
-    return null;
   }
+  let matrix = null;
+  if (style.transform !== undefined && style.transform !== null) {
+    matrix = readStyleTransformValue(style.transform, sideTables, opts);
+  }
+  if (!matrix && style.transformRef !== undefined && style.transformRef !== null) {
+    matrix = resolveCssTransformRef(sideTables, style.transformRef, opts);
+  }
+  if (!matrix) return null;
+  return { matrix, origin: readCssTransformOriginField(style) };
 }

@@ -72,10 +72,10 @@ test('M752 animation/transition list validators accept producer comma-list shape
   const badTransition = validateTransitionRecords([{ property: 'opacity', duration: 0.2 }, { property: 'not a property' }]);
   assert.equal(badTransition.ok, false);
   assert.match(badTransition.errors.join(' '), /transition\[1\]\.property/);
-  // hostile list inputs never throw
+  // hostile list inputs throw fail-closed (ADR-037)
   const bomb = [{ name: 'fade', duration: 1 }];
   Object.defineProperty(bomb, '0', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.equal(validateAnimationRecords(bomb).ok, false);
+  assert.throws(() => validateAnimationRecords(bomb), /boom/);
   assert.equal(validateAnimationRecords(new Map()).ok, false);
 });
 
@@ -145,10 +145,10 @@ test('M752 textFillColor object form is a closed shape in strict mode', () => {
   assert.equal(validateBoxExtrasRecord({ textFillColor: { r: 1, g: 0, b: 0, a: 1 } }, { strict: true }).ok, true);
   // array form unaffected in either mode
   assert.equal(validateBoxExtrasRecord({ textFillColor: [1, 0, 0, 1] }, { strict: true }).ok, true);
-  // hostile ownKeys on the object form fails closed in strict mode, never throws
+  // hostile channel getter on the object form throws fail-closed in strict mode (ADR-037)
   const bombColor = { r: 1, g: 0, b: 0, a: 1 };
-  Object.defineProperty(bombColor, 'extra', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.equal(validateBoxExtrasRecord({ textFillColor: bombColor }, { strict: true }).ok, false);
+  Object.defineProperty(bombColor, 'r', { enumerable: true, get() { throw new Error('boom'); } });
+  assert.throws(() => validateBoxExtrasRecord({ textFillColor: bombColor }, { strict: true }), /boom/);
 });
 
 test('M752 new validators are reachable from the concrete contract modules', () => {
