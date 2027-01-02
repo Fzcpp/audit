@@ -46,112 +46,209 @@ pub fn trim_ws(s: &str) -> &str {
     s.trim_matches(is_css_ws)
 }
 
-pub fn split_value_tokens(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut depth: i32 = 0;
-    let mut quote: Option<char> = None;
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        if let Some(q) = quote {
-            cur.push(ch);
-            if ch == '\\' && i + 1 < chars.len() {
-                cur.push(chars[i + 1]);
-                i += 2;
+fn starts_with_ci(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn ascii_lower_cow<'b>(s: &str, buf: &'b mut [u8]) -> std::borrow::Cow<'b, str> {
+    if s.len() <= buf.len() && s.is_ascii() {
+        let bytes = s.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            buf[i] = b.to_ascii_lowercase();
+        }
+        if let Ok(v) = std::str::from_utf8(&buf[..bytes.len()]) {
+            return std::borrow::Cow::Borrowed(v);
+        }
+    }
+    std::borrow::Cow::Owned(s.to_lowercase())
+}
+
+fn parse_ascii_number_chars(chars: &[char]) -> Option<f64> {
+    let len = chars.len();
+    let mut stack_buf = [0u8; 64];
+    if len <= stack_buf.len() {
+        for (i, &c) in chars.iter().enumerate() {
+            if !c.is_ascii() {
+                return None;
+            }
+            stack_buf[i] = c as u8;
+        }
+        let s = std::str::from_utf8(&stack_buf[..len]).ok()?;
+        return s.parse().ok();
+    }
+    let text: String = chars.iter().collect();
+    text.parse().ok()
+}
+
+struct ValueTokenIter<'a> {
+    text: &'a str,
+    pos: usize,
+    depth: i32,
+    quote: Option<char>,
+}
+
+impl<'a> ValueTokenIter<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text, pos: 0, depth: 0, quote: None }
+    }
+}
+
+impl<'a> Iterator for ValueTokenIter<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let mut start = self.pos;
+        let mut started = false;
+        while self.pos < self.text.len() {
+            let ch = self.text[self.pos..].chars().next()?;
+            let clen = ch.len_utf8();
+            if let Some(q) = self.quote {
+                if !started {
+                    start = self.pos;
+                    started = true;
+                }
+                if ch == '\\' {
+                    let next = self.pos + clen;
+                    if next < self.text.len() {
+                        let nch = self.text[next..].chars().next()?;
+                        self.pos = next + nch.len_utf8();
+                    } else {
+                        self.pos = next;
+                    }
+                    continue;
+                }
+                if ch == q {
+                    self.quote = None;
+                }
+                self.pos += clen;
                 continue;
             }
-            if ch == q {
-                quote = None;
+            if ch == '"' || ch == '\'' {
+                if !started {
+                    start = self.pos;
+                    started = true;
+                }
+                self.quote = Some(ch);
+                self.pos += clen;
+                continue;
             }
-            i += 1;
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            cur.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '(' {
-            depth += 1;
-            cur.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == ')' {
-            depth = (depth - 1).max(0);
-            cur.push(ch);
-            i += 1;
-            continue;
-        }
-        if depth == 0 && is_css_ws(ch) {
-            if !cur.is_empty() {
-                tokens.push(std::mem::take(&mut cur));
+            if ch == '(' {
+                if !started {
+                    start = self.pos;
+                    started = true;
+                }
+                self.depth += 1;
+                self.pos += clen;
+                continue;
             }
-            i += 1;
-            continue;
+            if ch == ')' {
+                if !started {
+                    start = self.pos;
+                    started = true;
+                }
+                self.depth = (self.depth - 1).max(0);
+                self.pos += clen;
+                continue;
+            }
+            if self.depth == 0 && is_css_ws(ch) {
+                let end = self.pos;
+                self.pos += clen;
+                if started {
+                    return Some(&self.text[start..end]);
+                }
+                continue;
+            }
+            if !started {
+                start = self.pos;
+                started = true;
+            }
+            self.pos += clen;
         }
-        cur.push(ch);
-        i += 1;
+        if started {
+            Some(&self.text[start..self.pos])
+        } else {
+            None
+        }
     }
-    if !cur.is_empty() {
-        tokens.push(cur);
+}
+
+struct TopLevelSplit<'a> {
+    text: &'a str,
+    sep: char,
+    pos: usize,
+    depth: i32,
+    quote: Option<char>,
+    done: bool,
+}
+
+impl<'a> TopLevelSplit<'a> {
+    fn new(text: &'a str, sep: char) -> Self {
+        Self { text, sep, pos: 0, depth: 0, quote: None, done: false }
     }
-    tokens
+}
+
+impl<'a> Iterator for TopLevelSplit<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.done {
+            return None;
+        }
+        let start = self.pos;
+        while self.pos < self.text.len() {
+            let ch = self.text[self.pos..].chars().next()?;
+            let clen = ch.len_utf8();
+            if let Some(q) = self.quote {
+                if ch == '\\' {
+                    let next = self.pos + clen;
+                    if next < self.text.len() {
+                        let nch = self.text[next..].chars().next()?;
+                        self.pos = next + nch.len_utf8();
+                    } else {
+                        self.pos = next;
+                    }
+                    continue;
+                }
+                if ch == q {
+                    self.quote = None;
+                }
+                self.pos += clen;
+                continue;
+            }
+            if ch == '"' || ch == '\'' {
+                self.quote = Some(ch);
+                self.pos += clen;
+                continue;
+            }
+            if ch == '(' {
+                self.depth += 1;
+                self.pos += clen;
+                continue;
+            }
+            if ch == ')' {
+                self.depth = (self.depth - 1).max(0);
+                self.pos += clen;
+                continue;
+            }
+            if ch == self.sep && self.depth == 0 {
+                let end = self.pos;
+                self.pos += clen;
+                return Some(&self.text[start..end]);
+            }
+            self.pos += clen;
+        }
+        self.done = true;
+        Some(&self.text[start..self.pos])
+    }
+}
+
+pub fn split_value_tokens(text: &str) -> Vec<String> {
+    ValueTokenIter::new(text).map(str::to_string).collect()
 }
 
 pub fn split_top_level(text: &str, sep: char) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut depth: i32 = 0;
-    let mut quote: Option<char> = None;
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        if let Some(q) = quote {
-            cur.push(ch);
-            if ch == '\\' && i + 1 < chars.len() {
-                cur.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            if ch == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            cur.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '(' {
-            depth += 1;
-            cur.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == ')' {
-            depth = (depth - 1).max(0);
-            cur.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == sep && depth == 0 {
-            out.push(std::mem::take(&mut cur));
-            i += 1;
-            continue;
-        }
-        cur.push(ch);
-        i += 1;
-    }
-    out.push(cur);
-    out
+    TopLevelSplit::new(text, sep).map(str::to_string).collect()
 }
 
 /// JS `parseFloat` prefix semantics (leading whitespace, optional sign, digits,
@@ -350,32 +447,31 @@ fn percent_base_to_px(value: f64, base: f64) -> Option<f64> {
 }
 
 fn is_math_expression(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    lower.starts_with("calc(")
-        || lower.starts_with("clamp(")
-        || lower.starts_with("min(")
-        || lower.starts_with("max(")
+    starts_with_ci(text, "calc(")
+        || starts_with_ci(text, "clamp(")
+        || starts_with_ci(text, "min(")
+        || starts_with_ci(text, "max(")
 }
 
 /// Scan the `LENGTH_RE` shape `NUMBER[unit]` from a trimmed token and return
-/// `(value, lowercase_unit, numeric_text)`.
-fn scan_length_dimension(trimmed: &str) -> Option<(f64, String, String)> {
-    let chars: Vec<char> = trimmed.chars().collect();
-    let n = chars.len();
+/// `(value, unit_slice, numeric_text)` borrowed from the input.
+fn scan_length_dimension(trimmed: &str) -> Option<(f64, &str, &str)> {
+    let bytes = trimmed.as_bytes();
+    let n = bytes.len();
     let mut i = 0usize;
-    if i < n && (chars[i] == '+' || chars[i] == '-') {
+    if i < n && (bytes[i] == b'+' || bytes[i] == b'-') {
         i += 1;
     }
     let int_start = i;
-    while i < n && chars[i].is_ascii_digit() {
+    while i < n && bytes[i].is_ascii_digit() {
         i += 1;
     }
     let mut had_digit = i > int_start;
-    if i < n && chars[i] == '.' {
+    if i < n && bytes[i] == b'.' {
         let dot = i;
         i += 1;
         let frac_start = i;
-        while i < n && chars[i].is_ascii_digit() {
+        while i < n && bytes[i].is_ascii_digit() {
             i += 1;
         }
         if i > frac_start {
@@ -387,14 +483,14 @@ fn scan_length_dimension(trimmed: &str) -> Option<(f64, String, String)> {
     if !had_digit {
         return None;
     }
-    if i < n && (chars[i] == 'e' || chars[i] == 'E') {
+    if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
         let save = i;
         i += 1;
-        if i < n && (chars[i] == '+' || chars[i] == '-') {
+        if i < n && (bytes[i] == b'+' || bytes[i] == b'-') {
             i += 1;
         }
         let exp_start = i;
-        while i < n && chars[i].is_ascii_digit() {
+        while i < n && bytes[i].is_ascii_digit() {
             i += 1;
         }
         if i == exp_start {
@@ -403,26 +499,26 @@ fn scan_length_dimension(trimmed: &str) -> Option<(f64, String, String)> {
     }
     let num_end = i;
     let mut unit_end = i;
-    while unit_end < n && (chars[unit_end].is_ascii_alphabetic() || chars[unit_end] == '%') {
+    while unit_end < n && (bytes[unit_end].is_ascii_alphabetic() || bytes[unit_end] == b'%') {
         unit_end += 1;
     }
     if unit_end != n {
         return None;
     }
-    let num_str: String = chars[..num_end].iter().collect();
+    let num_str = &trimmed[..num_end];
     let value: f64 = num_str.parse().ok()?;
     if !value.is_finite() {
         return None;
     }
-    let unit: String = chars[num_end..unit_end].iter().collect::<String>().to_lowercase();
+    let unit = &trimmed[num_end..unit_end];
     Some((value, unit, num_str))
 }
 
-fn parse_length_core(trimmed: &str, lower: &str) -> Option<Length> {
-    if lower == "auto" {
+fn parse_length_core(trimmed: &str) -> Option<Length> {
+    if trimmed.eq_ignore_ascii_case("auto") {
         return Some(Length::simple(0.0, LenUnit::Auto));
     }
-    if lower == "none" {
+    if trimmed.eq_ignore_ascii_case("none") {
         return Some(Length::simple(0.0, LenUnit::None));
     }
     if is_math_expression(trimmed) {
@@ -439,15 +535,22 @@ fn parse_length_core(trimmed: &str, lower: &str) -> Option<Length> {
         }
         return Some(Length::simple(0.0, LenUnit::Px));
     }
-    let unit_enum = match unit.as_str() {
-        "px" => LenUnit::Px,
-        "em" => LenUnit::Em,
-        "rem" => LenUnit::Rem,
-        "ch" => LenUnit::Ch,
-        "%" => LenUnit::Percent,
-        "vw" => LenUnit::Vw,
-        "vh" => LenUnit::Vh,
-        _ => return None,
+    let unit_enum = if unit.eq_ignore_ascii_case("px") {
+        LenUnit::Px
+    } else if unit.eq_ignore_ascii_case("em") {
+        LenUnit::Em
+    } else if unit.eq_ignore_ascii_case("rem") {
+        LenUnit::Rem
+    } else if unit.eq_ignore_ascii_case("ch") {
+        LenUnit::Ch
+    } else if unit == "%" {
+        LenUnit::Percent
+    } else if unit.eq_ignore_ascii_case("vw") {
+        LenUnit::Vw
+    } else if unit.eq_ignore_ascii_case("vh") {
+        LenUnit::Vh
+    } else {
+        return None;
     };
     Some(Length::simple(value, unit_enum))
 }
@@ -457,8 +560,7 @@ pub fn parse_length(text: &str) -> Option<Length> {
     if trimmed.is_empty() {
         return None;
     }
-    let lower = trimmed.to_lowercase();
-    parse_length_core(trimmed, &lower)
+    parse_length_core(trimmed)
 }
 
 /// Replacement text for an extended-unit dimension inside a margin math
@@ -488,50 +590,52 @@ fn extended_math_unit_replacement(value: f64, num_text: &str, unit: &str) -> Opt
 /// base units and unknown tokens stay verbatim (unknown units fail closed in
 /// the evaluator).
 fn rewrite_margin_math_units(expr: &str) -> String {
-    let chars: Vec<char> = expr.chars().collect();
-    let n = chars.len();
+    let bytes = expr.as_bytes();
+    let n = bytes.len();
     let mut out = String::with_capacity(expr.len() + 16);
     let mut i = 0usize;
     while i < n {
-        let c = chars[i];
-        let prev = if i > 0 { Some(chars[i - 1]) } else { None };
-        let prev_allows_sign = match prev {
-            None => true,
-            Some(p) => !(p.is_ascii_alphanumeric() || p == '%' || p == ')'),
+        let c = bytes[i];
+        let prev_allows_sign = if i == 0 {
+            true
+        } else {
+            let prev_byte = bytes[i - 1];
+            !(prev_byte.is_ascii_alphanumeric() || prev_byte == b'%' || prev_byte == b')')
         };
-        let signed_start = (c == '+' || c == '-')
+        let signed_start = (c == b'+' || c == b'-')
             && prev_allows_sign
             && i + 1 < n
-            && (chars[i + 1].is_ascii_digit()
-                || (chars[i + 1] == '.' && i + 2 < n && chars[i + 2].is_ascii_digit()));
+            && (bytes[i + 1].is_ascii_digit()
+                || (bytes[i + 1] == b'.' && i + 2 < n && bytes[i + 2].is_ascii_digit()));
         let starts_number = c.is_ascii_digit()
-            || (c == '.' && i + 1 < n && chars[i + 1].is_ascii_digit());
+            || (c == b'.' && i + 1 < n && bytes[i + 1].is_ascii_digit());
         if !signed_start && !starts_number {
-            out.push(c);
-            i += 1;
+            let ch = expr[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
             continue;
         }
         let start = i;
         if signed_start {
             i += 1;
         }
-        while i < n && chars[i].is_ascii_digit() {
+        while i < n && bytes[i].is_ascii_digit() {
             i += 1;
         }
-        if i < n && chars[i] == '.' {
+        if i < n && bytes[i] == b'.' {
             i += 1;
-            while i < n && chars[i].is_ascii_digit() {
+            while i < n && bytes[i].is_ascii_digit() {
                 i += 1;
             }
         }
-        if i < n && (chars[i] == 'e' || chars[i] == 'E') {
+        if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
             let save = i;
             i += 1;
-            if i < n && (chars[i] == '+' || chars[i] == '-') {
+            if i < n && (bytes[i] == b'+' || bytes[i] == b'-') {
                 i += 1;
             }
             let exp_start = i;
-            while i < n && chars[i].is_ascii_digit() {
+            while i < n && bytes[i].is_ascii_digit() {
                 i += 1;
             }
             if i == exp_start {
@@ -539,21 +643,30 @@ fn rewrite_margin_math_units(expr: &str) -> String {
             }
         }
         let num_end = i;
-        while i < n && chars[i].is_ascii_alphabetic() {
+        while i < n && bytes[i].is_ascii_alphabetic() {
             i += 1;
         }
-        let original: String = chars[start..i].iter().collect();
-        let num_text: String = chars[start..num_end].iter().collect();
-        let unit: String = chars[num_end..i].iter().collect::<String>().to_lowercase();
+        let original = &expr[start..i];
+        let num_text = &expr[start..num_end];
+        let mut ubuf = [0u8; 16];
+        let unit_raw = &bytes[num_end..i];
+        let unit_cow: std::borrow::Cow<'_, str> = if unit_raw.len() <= ubuf.len() {
+            for (idx, &b) in unit_raw.iter().enumerate() {
+                ubuf[idx] = b.to_ascii_lowercase();
+            }
+            std::borrow::Cow::Borrowed(std::str::from_utf8(&ubuf[..unit_raw.len()]).unwrap())
+        } else {
+            std::borrow::Cow::Owned(expr[num_end..i].to_lowercase())
+        };
         let value: f64 = num_text.parse().unwrap_or(f64::NAN);
         let replacement = if value.is_finite() {
-            extended_math_unit_replacement(value, &num_text, &unit)
+            extended_math_unit_replacement(value, num_text, &unit_cow)
         } else {
             None
         };
         match replacement {
             Some(rep) => out.push_str(&rep),
-            None => out.push_str(&original),
+            None => out.push_str(original),
         }
     }
     out
@@ -573,8 +686,7 @@ pub fn parse_margin_length(text: &str) -> Option<Length> {
     if trimmed.is_empty() {
         return None;
     }
-    let lower = trimmed.to_lowercase();
-    if lower == "auto" || lower == "none" {
+    if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("none") {
         return parse_length(trimmed);
     }
     if is_math_expression(trimmed) {
@@ -591,30 +703,38 @@ pub fn parse_margin_length(text: &str) -> Option<Length> {
         return Some(len);
     }
     let (value, unit, num_text) = scan_length_dimension(trimmed)?;
-    let len = match unit.as_str() {
-        "in" => Length::simple(value * 96.0, LenUnit::Px),
-        "cm" => Length::simple(value * 96.0 / 2.54, LenUnit::Px),
-        "mm" => Length::simple(value * 96.0 / 25.4, LenUnit::Px),
-        "q" => Length::simple(value * 96.0 / 101.6, LenUnit::Px),
-        "pt" => Length::simple(value * 96.0 / 72.0, LenUnit::Px),
-        "pc" => Length::simple(value * 16.0, LenUnit::Px),
-        "vmin" | "svmin" | "lvmin" | "dvmin" => Length {
+    let mut ubuf = [0u8; 8];
+    let ub = unit.as_bytes();
+    if ub.len() > ubuf.len() || !unit.is_ascii() {
+        return None;
+    }
+    for (idx, &b) in ub.iter().enumerate() {
+        ubuf[idx] = b.to_ascii_lowercase();
+    }
+    let len = match &ubuf[..ub.len()] {
+        b"in" => Length::simple(value * 96.0, LenUnit::Px),
+        b"cm" => Length::simple(value * 96.0 / 2.54, LenUnit::Px),
+        b"mm" => Length::simple(value * 96.0 / 25.4, LenUnit::Px),
+        b"q" => Length::simple(value * 96.0 / 101.6, LenUnit::Px),
+        b"pt" => Length::simple(value * 96.0 / 72.0, LenUnit::Px),
+        b"pc" => Length::simple(value * 16.0, LenUnit::Px),
+        b"vmin" | b"svmin" | b"lvmin" | b"dvmin" => Length {
             value: 0.0,
             unit: LenUnit::Calc,
             expression: format!("min({}vw, {}vh)", num_text, num_text),
         },
-        "vmax" | "svmax" | "lvmax" | "dvmax" => Length {
+        b"vmax" | b"svmax" | b"lvmax" | b"dvmax" => Length {
             value: 0.0,
             unit: LenUnit::Calc,
             expression: format!("max({}vw, {}vh)", num_text, num_text),
         },
-        "svw" | "lvw" | "dvw" | "vi" | "svi" | "lvi" | "dvi" => Length::simple(value, LenUnit::Vw),
-        "svh" | "lvh" | "dvh" | "vb" | "svb" | "lvb" | "dvb" => Length::simple(value, LenUnit::Vh),
-        "ex" => Length::simple(value * 0.5, LenUnit::Em),
-        "cap" => Length::simple(value * 0.7, LenUnit::Em),
-        "ic" => Length::simple(value, LenUnit::Em),
-        "lh" => Length::simple(value * 1.2, LenUnit::Em),
-        "rlh" => Length::simple(value * 1.2, LenUnit::Rem),
+        b"svw" | b"lvw" | b"dvw" | b"vi" | b"svi" | b"lvi" | b"dvi" => Length::simple(value, LenUnit::Vw),
+        b"svh" | b"lvh" | b"dvh" | b"vb" | b"svb" | b"lvb" | b"dvb" => Length::simple(value, LenUnit::Vh),
+        b"ex" => Length::simple(value * 0.5, LenUnit::Em),
+        b"cap" => Length::simple(value * 0.7, LenUnit::Em),
+        b"ic" => Length::simple(value, LenUnit::Em),
+        b"lh" => Length::simple(value * 1.2, LenUnit::Em),
+        b"rlh" => Length::simple(value * 1.2, LenUnit::Rem),
         _ => return None,
     };
     if !len.value.is_finite() {
@@ -686,8 +806,7 @@ impl<'a> CalcParser<'a> {
                 self.pos = exp_start;
             }
         }
-        let text: String = self.chars[start..self.pos].iter().collect();
-        let value: f64 = text.parse().ok()?;
+        let value: f64 = parse_ascii_number_chars(&self.chars[start..self.pos])?;
         if value.is_finite() {
             Some(value)
         } else {
@@ -709,26 +828,34 @@ impl<'a> CalcParser<'a> {
         }
         let num = self.parse_number()?;
         let signed = sign * num;
-        let mut unit = String::new();
+        let mut ubuf = [0u8; 4];
+        let ulen;
         if self.pos < self.chars.len() && self.chars[self.pos] == '%' {
-            unit.push('%');
+            ubuf[0] = b'%';
+            ulen = 1;
             self.pos += 1;
         } else {
             let u_start = self.pos;
             while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_alphabetic() {
                 self.pos += 1;
             }
-            unit = self.chars[u_start..self.pos].iter().collect::<String>().to_lowercase();
+            ulen = self.pos - u_start;
+            if ulen > ubuf.len() {
+                return None;
+            }
+            for (idx, &c) in self.chars[u_start..self.pos].iter().enumerate() {
+                ubuf[idx] = (c as u8).to_ascii_lowercase();
+            }
         }
-        match unit.as_str() {
-            "" => Self::make_term(TermKind::Num, signed),
-            "px" => Self::make_term(TermKind::Len, signed),
-            "em" => Self::make_term(TermKind::Len, signed * self.parent_font_size),
-            "rem" => Self::make_term(TermKind::Len, signed * self.root_font_size),
-            "ch" => Self::make_term(TermKind::Len, signed * self.ch_base),
-            "vw" => Self::make_term(TermKind::Len, percent_base_to_px(signed, self.vw_base)?),
-            "vh" => Self::make_term(TermKind::Len, percent_base_to_px(signed, self.vh_base)?),
-            "%" => Self::make_term(TermKind::Len, percent_base_to_px(signed, self.percent_base)?),
+        match &ubuf[..ulen] {
+            b"" => Self::make_term(TermKind::Num, signed),
+            b"px" => Self::make_term(TermKind::Len, signed),
+            b"em" => Self::make_term(TermKind::Len, signed * self.parent_font_size),
+            b"rem" => Self::make_term(TermKind::Len, signed * self.root_font_size),
+            b"ch" => Self::make_term(TermKind::Len, signed * self.ch_base),
+            b"vw" => Self::make_term(TermKind::Len, percent_base_to_px(signed, self.vw_base)?),
+            b"vh" => Self::make_term(TermKind::Len, percent_base_to_px(signed, self.vh_base)?),
+            b"%" => Self::make_term(TermKind::Len, percent_base_to_px(signed, self.percent_base)?),
             _ => None,
         }
     }
@@ -773,10 +900,18 @@ impl<'a> CalcParser<'a> {
                 break;
             }
         }
-        let name: String = self.chars[name_start..self.pos].iter().collect::<String>().to_lowercase();
-        if name.is_empty() || self.pos >= self.chars.len() || self.chars[self.pos] != '(' {
+        let nlen = self.pos - name_start;
+        if nlen == 0 || nlen > 5 || self.pos >= self.chars.len() || self.chars[self.pos] != '(' {
             return None;
         }
+        let mut nbuf = [0u8; 5];
+        for (idx, &c) in self.chars[name_start..self.pos].iter().enumerate() {
+            nbuf[idx] = (c as u8).to_ascii_lowercase();
+        }
+        let name = match std::str::from_utf8(&nbuf[..nlen]) {
+            Ok(s) => s,
+            Err(_) => return None,
+        };
         if name != "calc" && name != "clamp" && name != "min" && name != "max" {
             return None;
         }
@@ -898,26 +1033,27 @@ impl<'a> CalcParser<'a> {
 /// `SAFE_AREA_ENV_CALL_RE = /(?:^|[^A-Za-z0-9_-])env\s*\(/i`, identifier
 /// boundary aware, optional whitespace between `env` and `(`).
 pub fn has_env_call(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    let bytes = lower.as_bytes();
+    let bytes = text.as_bytes();
+    let n = bytes.len();
     let mut idx = 0usize;
-    while let Some(found) = lower[idx..].find("env") {
-        let abs = idx + found;
-        let before_ok = abs == 0 || {
-            let b = bytes[abs - 1];
-            !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        };
-        let mut j = abs + 3;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
+    while idx + 3 <= n {
+        if bytes[idx].eq_ignore_ascii_case(&b'e')
+            && bytes[idx + 1].eq_ignore_ascii_case(&b'n')
+            && bytes[idx + 2].eq_ignore_ascii_case(&b'v')
+        {
+            let before_ok = idx == 0 || {
+                let b = bytes[idx - 1];
+                !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            };
+            let mut j = idx + 3;
+            while j < n && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if before_ok && j < n && bytes[j] == b'(' {
+                return true;
+            }
         }
-        if before_ok && j < bytes.len() && bytes[j] == b'(' {
-            return true;
-        }
-        idx = abs + 1;
-        if idx >= lower.len() {
-            break;
-        }
+        idx += 1;
     }
     false
 }
@@ -941,7 +1077,8 @@ pub fn starts_with_env_call(text: &str) -> bool {
 }
 
 fn has_env_paren(text: &str) -> bool {
-    text.to_ascii_lowercase().contains("env(")
+    let b = text.as_bytes();
+    b.windows(4).any(|w| w.eq_ignore_ascii_case(b"env("))
 }
 
 fn positive_finite_or_zero(value: f64) -> f64 {
@@ -1521,8 +1658,7 @@ impl AffineCalcParser {
                 self.pos = exp_start;
             }
         }
-        let text: String = self.chars[start..self.pos].iter().collect();
-        let value: f64 = text.parse().ok()?;
+        let value: f64 = parse_ascii_number_chars(&self.chars[start..self.pos])?;
         if value.is_finite() {
             Some(value)
         } else {
@@ -1540,26 +1676,34 @@ impl AffineCalcParser {
         }
         let num = self.parse_number()?;
         let signed = sign * num;
-        let mut unit = String::new();
+        let mut ubuf = [0u8; 4];
+        let ulen;
         if self.pos < self.chars.len() && self.chars[self.pos] == '%' {
-            unit.push('%');
+            ubuf[0] = b'%';
+            ulen = 1;
             self.pos += 1;
         } else {
             let u_start = self.pos;
             while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_alphabetic() {
                 self.pos += 1;
             }
-            unit = self.chars[u_start..self.pos].iter().collect::<String>().to_lowercase();
+            ulen = self.pos - u_start;
+            if ulen > ubuf.len() {
+                return None;
+            }
+            for (idx, &c) in self.chars[u_start..self.pos].iter().enumerate() {
+                ubuf[idx] = (c as u8).to_ascii_lowercase();
+            }
         }
-        match unit.as_str() {
-            "" => Self::make_num(signed),
-            "px" => affine_const_len(signed).map(AffineTerm::Len),
-            "em" => affine_const_len(signed * self.parent_font_size).map(AffineTerm::Len),
-            "rem" => affine_const_len(signed * self.root_font_size).map(AffineTerm::Len),
-            "ch" => affine_const_len(signed * self.ch_base).map(AffineTerm::Len),
-            "vw" => affine_const_len(percent_base_to_px(signed, self.vw_base)?).map(AffineTerm::Len),
-            "vh" => affine_const_len(percent_base_to_px(signed, self.vh_base)?).map(AffineTerm::Len),
-            "%" => affine_percent_len(signed).map(AffineTerm::Len),
+        match &ubuf[..ulen] {
+            b"" => Self::make_num(signed),
+            b"px" => affine_const_len(signed).map(AffineTerm::Len),
+            b"em" => affine_const_len(signed * self.parent_font_size).map(AffineTerm::Len),
+            b"rem" => affine_const_len(signed * self.root_font_size).map(AffineTerm::Len),
+            b"ch" => affine_const_len(signed * self.ch_base).map(AffineTerm::Len),
+            b"vw" => affine_const_len(percent_base_to_px(signed, self.vw_base)?).map(AffineTerm::Len),
+            b"vh" => affine_const_len(percent_base_to_px(signed, self.vh_base)?).map(AffineTerm::Len),
+            b"%" => affine_percent_len(signed).map(AffineTerm::Len),
             _ => None,
         }
     }
@@ -1604,10 +1748,18 @@ impl AffineCalcParser {
                 break;
             }
         }
-        let name: String = self.chars[name_start..self.pos].iter().collect::<String>().to_lowercase();
-        if name.is_empty() || self.pos >= self.chars.len() || self.chars[self.pos] != '(' {
+        let nlen = self.pos - name_start;
+        if nlen == 0 || nlen > 5 || self.pos >= self.chars.len() || self.chars[self.pos] != '(' {
             return None;
         }
+        let mut nbuf = [0u8; 5];
+        for (idx, &c) in self.chars[name_start..self.pos].iter().enumerate() {
+            nbuf[idx] = (c as u8).to_ascii_lowercase();
+        }
+        let name = match std::str::from_utf8(&nbuf[..nlen]) {
+            Ok(s) => s,
+            Err(_) => return None,
+        };
         if name != "calc" && name != "clamp" && name != "min" && name != "max" {
             return None;
         }
@@ -1902,12 +2054,7 @@ pub fn parse_number_or_percent(raw: &str, ctx: &LengthCtx) -> Option<f64> {
     if s.is_empty() {
         return None;
     }
-    let lower = s.to_lowercase();
-    if lower.starts_with("calc(")
-        || lower.starts_with("clamp(")
-        || lower.starts_with("min(")
-        || lower.starts_with("max(")
-    {
+    if is_math_expression(s) {
         let res = evaluate_calc(s, ctx)?;
         return if !res.is_length && res.value.is_finite() {
             Some(res.value)
@@ -1915,14 +2062,14 @@ pub fn parse_number_or_percent(raw: &str, ctx: &LengthCtx) -> Option<f64> {
             None
         };
     }
-    if let Some(prefix) = lower.strip_suffix('%') {
+    if let Some(prefix) = s.strip_suffix('%') {
         let n = js_parse_float(prefix);
         return if n.is_finite() { Some(n / 100.0) } else { None };
     }
-    if !is_number_token(&lower) {
+    if !is_number_token(s) {
         return None;
     }
-    let n: f64 = lower.parse().ok()?;
+    let n: f64 = s.parse().ok()?;
     if n.is_finite() {
         Some(n)
     } else {
@@ -2146,10 +2293,9 @@ fn parse_alpha(token: &str) -> Option<f64> {
 }
 
 fn parse_functional_rgb(text: &str) -> Option<Color> {
-    let lower = text.to_lowercase();
-    let prefix = if lower.starts_with("rgba(") {
+    let prefix = if starts_with_ci(text, "rgba(") {
         5
-    } else if lower.starts_with("rgb(") {
+    } else if starts_with_ci(text, "rgb(") {
         4
     } else {
         return None;
@@ -2165,24 +2311,41 @@ fn parse_functional_rgb(text: &str) -> Option<Color> {
         Some(idx) => (trim_ws(&inner[..idx]), Some(trim_ws(&inner[idx + 1..]))),
         None => (inner, None),
     };
-    let mut parts: Vec<String>;
-    let mut alpha = alpha_part.map(|s| s.to_string());
+    let mut buf: [&str; 4] = [""; 4];
+    let mut count = 0usize;
+    let mut overflow = false;
     if rgb_part.contains(',') {
-        parts = rgb_part.split(',').map(|p| trim_ws(p).to_string()).collect();
-        if parts.len() == 4 && alpha.is_none() {
-            alpha = parts.pop();
+        for p in rgb_part.split(',') {
+            if count < 4 {
+                buf[count] = trim_ws(p);
+            } else {
+                overflow = true;
+            }
+            count += 1;
         }
     } else {
-        parts = split_value_tokens(rgb_part);
+        for t in ValueTokenIter::new(rgb_part) {
+            if count < 4 {
+                buf[count] = t;
+            } else {
+                overflow = true;
+            }
+            count += 1;
+        }
     }
-    if parts.len() != 3 {
+    let mut alpha: Option<&str> = alpha_part;
+    if rgb_part.contains(',') && count == 4 && !overflow && alpha.is_none() {
+        alpha = Some(buf[3]);
+        count = 3;
+    }
+    if overflow || count != 3 {
         return None;
     }
-    let r = parse_channel(&parts[0])?;
-    let g = parse_channel(&parts[1])?;
-    let b = parse_channel(&parts[2])?;
+    let r = parse_channel(buf[0])?;
+    let g = parse_channel(buf[1])?;
+    let b = parse_channel(buf[2])?;
     let a = match alpha {
-        Some(token) => parse_alpha(&token)?,
+        Some(token) => parse_alpha(token)?,
         None => 1.0,
     };
     Some(rgba(r, g, b, a))
@@ -2239,52 +2402,50 @@ fn strict_numeric_prefix_len(s: &str) -> Option<usize> {
     Some(i)
 }
 
-fn split_functional_args(inner: &str) -> Option<(Vec<String>, Option<String>)> {
+fn split_functional_args(inner: &str) -> Option<(Vec<&str>, Option<&str>)> {
     let text = trim_ws(inner);
     if text.is_empty() {
         return None;
     }
     let mut rgb_part: &str = text;
-    let mut alpha_part: Option<String> = None;
+    let mut alpha_part: Option<&str> = None;
     if let Some(slash) = text.find('/') {
         rgb_part = trim_ws(&text[..slash]);
         let alpha = trim_ws(&text[slash + 1..]);
         if alpha.is_empty() || alpha.contains('/') {
             return None;
         }
-        alpha_part = Some(alpha.to_string());
+        alpha_part = Some(alpha);
     }
-    let mut channels: Vec<String>;
+    let mut channels: Vec<&str> = Vec::with_capacity(4);
     if rgb_part.contains(',') {
-        let mut parts: Vec<String> = rgb_part
-            .split(',')
-            .map(|p| trim_ws(p).to_string())
-            .collect();
-        if parts.len() == 4 && alpha_part.is_none() {
-            alpha_part = parts.pop();
+        for p in rgb_part.split(',') {
+            channels.push(trim_ws(p));
         }
-        channels = parts;
+        if channels.len() == 4 && alpha_part.is_none() {
+            alpha_part = channels.pop();
+        }
     } else {
-        channels = rgb_part
-            .split(|c: char| c.is_whitespace())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .collect();
+        for s in rgb_part.split(|c: char| c.is_whitespace()) {
+            if !s.is_empty() {
+                channels.push(s);
+            }
+        }
     }
-    Some((std::mem::take(&mut channels), alpha_part))
+    Some((channels, alpha_part))
 }
 
 fn parse_alpha_token(token: &str) -> Option<f64> {
-    let t = token.trim().to_lowercase();
-    if t == "none" {
+    let t = token.trim();
+    if t.eq_ignore_ascii_case("none") {
         return Some(1.0);
     }
-    parse_alpha(&t)
+    parse_alpha(t)
 }
 
 fn parse_scaled_token(token: &str, percent_scale: f64, none_value: f64) -> Option<f64> {
-    let t = token.trim().to_lowercase();
-    if t == "none" {
+    let t = token.trim();
+    if t.eq_ignore_ascii_case("none") {
         return Some(none_value);
     }
     if let Some(num_part) = t.strip_suffix('%') {
@@ -2298,7 +2459,7 @@ fn parse_scaled_token(token: &str, percent_scale: f64, none_value: f64) -> Optio
             None
         };
     }
-    if !is_number_token(&t) {
+    if !is_number_token(t) {
         return None;
     }
     let n: f64 = t.parse().ok()?;
@@ -2310,8 +2471,8 @@ fn parse_scaled_token(token: &str, percent_scale: f64, none_value: f64) -> Optio
 }
 
 fn parse_percent_token(token: &str) -> Option<f64> {
-    let t = token.trim().to_lowercase();
-    if t == "none" {
+    let t = token.trim();
+    if t.eq_ignore_ascii_case("none") {
         return Some(0.0);
     }
     let num_part = t.strip_suffix('%')?;
@@ -2327,11 +2488,11 @@ fn parse_percent_token(token: &str) -> Option<f64> {
 }
 
 fn parse_hue_token(token: &str) -> Option<f64> {
-    let t = token.trim().to_lowercase();
-    if t == "none" {
+    let t = token.trim();
+    if t.eq_ignore_ascii_case("none") {
         return Some(0.0);
     }
-    let end = strict_numeric_prefix_len(&t)?;
+    let end = strict_numeric_prefix_len(t)?;
     let num_part = &t[..end];
     let unit = &t[end..];
     if !is_number_token(num_part) {
@@ -2341,12 +2502,16 @@ fn parse_hue_token(token: &str) -> Option<f64> {
     if !v.is_finite() {
         return None;
     }
-    match unit {
-        "" | "deg" => Some(v),
-        "turn" => Some(v * 360.0),
-        "grad" => Some(v * 0.9),
-        "rad" => Some((v * 180.0) / std::f64::consts::PI),
-        _ => None,
+    if unit.is_empty() || unit.eq_ignore_ascii_case("deg") {
+        Some(v)
+    } else if unit.eq_ignore_ascii_case("turn") {
+        Some(v * 360.0)
+    } else if unit.eq_ignore_ascii_case("grad") {
+        Some(v * 0.9)
+    } else if unit.eq_ignore_ascii_case("rad") {
+        Some((v * 180.0) / std::f64::consts::PI)
+    } else {
+        None
     }
 }
 
@@ -2385,20 +2550,20 @@ fn hsl_to_rgb(h_deg: f64, s: f64, l: f64, a: f64) -> Color {
     )
 }
 
-fn color_alpha(alpha_part: &Option<String>) -> Option<f64> {
+fn color_alpha(alpha_part: Option<&str>) -> Option<f64> {
     match alpha_part {
         None => Some(1.0),
         Some(token) => parse_alpha_token(token),
     }
 }
 
-fn functional_inner<'a>(text: &'a str, lower: &str, prefixes: &[&str]) -> Option<&'a str> {
+fn functional_inner<'a>(text: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     if !text.ends_with(')') {
         return None;
     }
     let mut matched = 0usize;
     for p in prefixes {
-        if lower.starts_with(p) {
+        if starts_with_ci(text, p) {
             matched = p.len();
             break;
         }
@@ -2410,8 +2575,7 @@ fn functional_inner<'a>(text: &'a str, lower: &str, prefixes: &[&str]) -> Option
 }
 
 fn parse_hsl_color(text: &str) -> Option<Color> {
-    let lower = text.to_lowercase();
-    let inner = functional_inner(text, &lower, &["hsla(", "hsl("])?;
+    let inner = functional_inner(text, &["hsla(", "hsl("])?;
     let (channels, alpha_part) = split_functional_args(inner)?;
     if channels.len() != 3 {
         return None;
@@ -2419,7 +2583,7 @@ fn parse_hsl_color(text: &str) -> Option<Color> {
     let h = parse_hue_token(&channels[0])?;
     let s = parse_percent_token(&channels[1])?;
     let l = parse_percent_token(&channels[2])?;
-    let a = color_alpha(&alpha_part)?;
+    let a = color_alpha(alpha_part)?;
     Some(hsl_to_rgb(h, clamp01(s), clamp01(l), a))
 }
 
@@ -2434,8 +2598,7 @@ fn rgb_from_hwb(h: f64, w: f64, b: f64, a: f64) -> Color {
 }
 
 fn parse_hwb_color(text: &str) -> Option<Color> {
-    let lower = text.to_lowercase();
-    let inner = functional_inner(text, &lower, &["hwb("])?;
+    let inner = functional_inner(text, &["hwb("])?;
     if inner.contains(',') {
         return None;
     }
@@ -2446,7 +2609,7 @@ fn parse_hwb_color(text: &str) -> Option<Color> {
     let h = parse_hue_token(&channels[0])?;
     let w_raw = parse_percent_token(&channels[1])?;
     let b_raw = parse_percent_token(&channels[2])?;
-    let a = color_alpha(&alpha_part)?;
+    let a = color_alpha(alpha_part)?;
     Some(rgb_from_hwb(h, clamp01(w_raw), clamp01(b_raw), a))
 }
 
@@ -2612,8 +2775,7 @@ fn hwb_from_srgb(r: f64, g: f64, b: f64) -> [f64; 3] {
 }
 
 fn parse_oklab_color(text: &str) -> Option<Color> {
-    let lower = text.to_lowercase();
-    let inner = functional_inner(text, &lower, &["oklab("])?;
+    let inner = functional_inner(text, &["oklab("])?;
     if inner.contains(',') {
         return None;
     }
@@ -2624,13 +2786,12 @@ fn parse_oklab_color(text: &str) -> Option<Color> {
     let l = parse_scaled_token(&channels[0], 1.0, 0.0)?;
     let ca = parse_scaled_token(&channels[1], 0.4, 0.0)?;
     let cb = parse_scaled_token(&channels[2], 0.4, 0.0)?;
-    let a = color_alpha(&alpha_part)?;
+    let a = color_alpha(alpha_part)?;
     Some(srgb_from_oklab(l, ca, cb, a))
 }
 
 fn parse_oklch_color(text: &str) -> Option<Color> {
-    let lower = text.to_lowercase();
-    let inner = functional_inner(text, &lower, &["oklch("])?;
+    let inner = functional_inner(text, &["oklch("])?;
     if inner.contains(',') {
         return None;
     }
@@ -2641,15 +2802,14 @@ fn parse_oklch_color(text: &str) -> Option<Color> {
     let l = parse_scaled_token(&channels[0], 1.0, 0.0)?;
     let c_raw = parse_scaled_token(&channels[1], 0.4, 0.0)?;
     let h = parse_hue_token(&channels[2])?;
-    let a = color_alpha(&alpha_part)?;
+    let a = color_alpha(alpha_part)?;
     let c = c_raw.max(0.0);
     let rad = (h * std::f64::consts::PI) / 180.0;
     Some(srgb_from_oklab(l, c * rad.cos(), c * rad.sin(), a))
 }
 
 fn parse_lab_color(text: &str) -> Option<Color> {
-    let lower = text.to_lowercase();
-    let inner = functional_inner(text, &lower, &["lab("])?;
+    let inner = functional_inner(text, &["lab("])?;
     if inner.contains(',') {
         return None;
     }
@@ -2660,13 +2820,12 @@ fn parse_lab_color(text: &str) -> Option<Color> {
     let l = parse_scaled_token(&channels[0], 100.0, 0.0)?;
     let ca = parse_scaled_token(&channels[1], 125.0, 0.0)?;
     let cb = parse_scaled_token(&channels[2], 125.0, 0.0)?;
-    let a = color_alpha(&alpha_part)?;
+    let a = color_alpha(alpha_part)?;
     Some(srgb_from_lab(l, ca, cb, a))
 }
 
 fn parse_lch_color(text: &str) -> Option<Color> {
-    let lower = text.to_lowercase();
-    let inner = functional_inner(text, &lower, &["lch("])?;
+    let inner = functional_inner(text, &["lch("])?;
     if inner.contains(',') {
         return None;
     }
@@ -2677,7 +2836,7 @@ fn parse_lch_color(text: &str) -> Option<Color> {
     let l = parse_scaled_token(&channels[0], 100.0, 0.0)?;
     let c_raw = parse_scaled_token(&channels[1], 150.0, 0.0)?;
     let h = parse_hue_token(&channels[2])?;
-    let a = color_alpha(&alpha_part)?;
+    let a = color_alpha(alpha_part)?;
     let c = c_raw.max(0.0);
     let rad = (h * std::f64::consts::PI) / 180.0;
     Some(srgb_from_lab(l, c * rad.cos(), c * rad.sin(), a))
@@ -2739,12 +2898,7 @@ fn parse_color_mix_percent_token(token: &str) -> Option<f64> {
             return if n.is_finite() { Some(n) } else { None };
         }
     }
-    let lower = tok.to_lowercase();
-    let is_math = lower.starts_with("calc(")
-        || lower.starts_with("clamp(")
-        || lower.starts_with("min(")
-        || lower.starts_with("max(");
-    if is_math && has_only_percentage_math_terms(tok) {
+    if is_math_expression(tok) && has_only_percentage_math_terms(tok) {
         let ctx = LengthCtx {
             parent_font_size: 16.0,
             root_font_size: 16.0,
@@ -3106,8 +3260,7 @@ fn apply_matrix3(m: &[[f64; 3]; 3], x: f64, y: f64, z: f64) -> [f64; 3] {
 }
 
 fn parse_color_function(text: &str) -> Option<Color> {
-    let lower = text.to_lowercase();
-    let inner = functional_inner(text, &lower, &["color("])?;
+    let inner = functional_inner(text, &["color("])?;
     if inner.contains(',') {
         return None;
     }
@@ -3115,15 +3268,15 @@ fn parse_color_function(text: &str) -> Option<Color> {
     if channels.len() != 4 {
         return None;
     }
-    let space = channels[0].trim().to_lowercase();
-    let r = parse_scaled_token(&channels[1], 1.0, 0.0)?;
-    let g = parse_scaled_token(&channels[2], 1.0, 0.0)?;
-    let b = parse_scaled_token(&channels[3], 1.0, 0.0)?;
-    let a = color_alpha(&alpha_part)?;
-    if space == "srgb" {
+    let space = channels[0].trim();
+    let r = parse_scaled_token(channels[1], 1.0, 0.0)?;
+    let g = parse_scaled_token(channels[2], 1.0, 0.0)?;
+    let b = parse_scaled_token(channels[3], 1.0, 0.0)?;
+    let a = color_alpha(alpha_part)?;
+    if space.eq_ignore_ascii_case("srgb") {
         return Some(rgba(r, g, b, a));
     }
-    if space == "srgb-linear" {
+    if space.eq_ignore_ascii_case("srgb-linear") {
         return Some(rgba(
             srgb_linear_channel_to_gamma(r),
             srgb_linear_channel_to_gamma(g),
@@ -3131,7 +3284,7 @@ fn parse_color_function(text: &str) -> Option<Color> {
             a,
         ));
     }
-    if space == "display-p3" {
+    if space.eq_ignore_ascii_case("display-p3") {
         let xyz = apply_matrix3(
             &LINEAR_P3_TO_XYZ_D65,
             srgb_channel_to_linear(r),
@@ -3154,42 +3307,42 @@ fn parse_color_depth(text: &str, current: Option<Color>, depth: usize) -> Option
     if trimmed.is_empty() {
         return None;
     }
-    let lower = trimmed.to_lowercase();
-    if lower == "currentcolor" {
+    if trimmed.eq_ignore_ascii_case("currentcolor") {
         let cur = current?;
         return Some(rgba(cur.r, cur.g, cur.b, cur.a));
     }
     if trimmed.starts_with('#') {
         return parse_hex_color(trimmed);
     }
-    if lower.starts_with("rgb(") || lower.starts_with("rgba(") {
+    if starts_with_ci(trimmed, "rgb(") || starts_with_ci(trimmed, "rgba(") {
         return parse_functional_rgb(trimmed);
     }
-    if lower.starts_with("hsl(") || lower.starts_with("hsla(") {
+    if starts_with_ci(trimmed, "hsl(") || starts_with_ci(trimmed, "hsla(") {
         return parse_hsl_color(trimmed);
     }
-    if lower.starts_with("hwb(") {
+    if starts_with_ci(trimmed, "hwb(") {
         return parse_hwb_color(trimmed);
     }
-    if lower.starts_with("oklab(") {
+    if starts_with_ci(trimmed, "oklab(") {
         return parse_oklab_color(trimmed);
     }
-    if lower.starts_with("oklch(") {
+    if starts_with_ci(trimmed, "oklch(") {
         return parse_oklch_color(trimmed);
     }
-    if lower.starts_with("lab(") {
+    if starts_with_ci(trimmed, "lab(") {
         return parse_lab_color(trimmed);
     }
-    if lower.starts_with("lch(") {
+    if starts_with_ci(trimmed, "lch(") {
         return parse_lch_color(trimmed);
     }
-    if lower.starts_with("color-mix(") {
+    if starts_with_ci(trimmed, "color-mix(") {
         return parse_color_mix(trimmed, current, depth);
     }
-    if lower.starts_with("color(") {
+    if starts_with_ci(trimmed, "color(") {
         return parse_color_function(trimmed);
     }
-    if let Some(rgba_bytes) = named_color(&lower) {
+    let mut nbuf = [0u8; 64];
+    if let Some(rgba_bytes) = named_color(&ascii_lower_cow(trimmed, &mut nbuf)) {
         return Some(rgba(
             rgba_bytes[0] as f64 / 255.0,
             rgba_bytes[1] as f64 / 255.0,
@@ -3457,24 +3610,32 @@ pub fn shorthand_longhands(prop: &str) -> Vec<&'static str> {
 }
 
 fn expand_trbl(keys: &[&'static str], value: &str) -> Option<Vec<(String, String)>> {
-    let tokens = split_value_tokens(value);
-    if tokens.is_empty() || tokens.len() > 4 {
+    let mut buf: [&str; 5] = [""; 5];
+    let mut count = 0usize;
+    for tok in ValueTokenIter::new(value) {
+        if count < 5 {
+            buf[count] = tok;
+        }
+        count += 1;
+    }
+    if count == 0 || count > 4 {
         return None;
     }
+    let tokens = &buf[..count];
     if tokens.iter().any(|t| t.contains('/')) {
         return None;
     }
     let (t, r, b, l) = match tokens.len() {
-        1 => (&tokens[0], &tokens[0], &tokens[0], &tokens[0]),
-        2 => (&tokens[0], &tokens[1], &tokens[0], &tokens[1]),
-        3 => (&tokens[0], &tokens[1], &tokens[2], &tokens[1]),
-        _ => (&tokens[0], &tokens[1], &tokens[2], &tokens[3]),
+        1 => (tokens[0], tokens[0], tokens[0], tokens[0]),
+        2 => (tokens[0], tokens[1], tokens[0], tokens[1]),
+        3 => (tokens[0], tokens[1], tokens[2], tokens[1]),
+        _ => (tokens[0], tokens[1], tokens[2], tokens[3]),
     };
     Some(vec![
-        (keys[0].to_string(), t.clone()),
-        (keys[1].to_string(), r.clone()),
-        (keys[2].to_string(), b.clone()),
-        (keys[3].to_string(), l.clone()),
+        (keys[0].to_string(), t.to_string()),
+        (keys[1].to_string(), r.to_string()),
+        (keys[2].to_string(), b.to_string()),
+        (keys[3].to_string(), l.to_string()),
     ])
 }
 
@@ -3496,11 +3657,10 @@ pub fn parse_flex_basis(text: &str) -> Option<FlexBasis> {
     if trimmed.is_empty() {
         return None;
     }
-    let low = trimmed.to_lowercase();
-    if low == "auto" {
+    if trimmed.eq_ignore_ascii_case("auto") {
         return Some(FlexBasis::Auto);
     }
-    if low == "content" {
+    if trimmed.eq_ignore_ascii_case("content") {
         return Some(FlexBasis::Content);
     }
     let len = parse_length(trimmed)?;
@@ -3531,22 +3691,22 @@ pub enum FlexBasis {
 }
 
 fn expand_flex(value: &str) -> Option<Vec<(String, String)>> {
-    let lower = trim_ws(value).to_lowercase();
-    if lower == "none" {
+    let trimmed = trim_ws(value);
+    if trimmed.eq_ignore_ascii_case("none") {
         return Some(vec![
             ("flex-grow".into(), "0".into()),
             ("flex-shrink".into(), "0".into()),
             ("flex-basis".into(), "auto".into()),
         ]);
     }
-    if lower == "auto" {
+    if trimmed.eq_ignore_ascii_case("auto") {
         return Some(vec![
             ("flex-grow".into(), "1".into()),
             ("flex-shrink".into(), "1".into()),
             ("flex-basis".into(), "auto".into()),
         ]);
     }
-    if lower == "initial" {
+    if trimmed.eq_ignore_ascii_case("initial") {
         return Some(vec![
             ("flex-grow".into(), "0".into()),
             ("flex-shrink".into(), "1".into()),
@@ -3607,45 +3767,60 @@ fn expand_flex(value: &str) -> Option<Vec<(String, String)>> {
 }
 
 fn expand_gap(value: &str) -> Option<Vec<(String, String)>> {
-    let tokens = split_value_tokens(value);
-    if tokens.is_empty() || tokens.len() > 2 {
+    let mut buf: [&str; 3] = [""; 3];
+    let mut count = 0usize;
+    for tok in ValueTokenIter::new(value) {
+        if count < 3 {
+            buf[count] = tok;
+        }
+        count += 1;
+    }
+    if count == 0 || count > 2 {
         return None;
     }
     Some(vec![
-        ("row-gap".to_string(), tokens[0].clone()),
+        ("row-gap".to_string(), buf[0].to_string()),
         (
             "column-gap".to_string(),
-            if tokens.len() == 2 { tokens[1].clone() } else { tokens[0].clone() },
+            if count == 2 { buf[1].to_string() } else { buf[0].to_string() },
         ),
     ])
 }
 
 fn expand_border(prop: &str, value: &str, current: Option<Color>) -> Option<Vec<(String, String)>> {
-    let tokens = split_value_tokens(value);
-    if tokens.is_empty() || tokens.len() > 3 {
+    let mut buf: [&str; 4] = [""; 4];
+    let mut count = 0usize;
+    for tok in ValueTokenIter::new(value) {
+        if count < 4 {
+            buf[count] = tok;
+        }
+        count += 1;
+    }
+    if count == 0 || count > 3 {
         return None;
     }
-    let mut width = "medium".to_string();
-    let mut style = "none".to_string();
-    let mut color = "currentcolor".to_string();
+    let mut width = "medium";
+    let mut style = "none";
+    let mut color = "currentcolor";
     let mut has_width = false;
     let mut has_style = false;
     let mut has_color = false;
-    for tok in &tokens {
-        let low = tok.to_lowercase();
-        if matches!(low.as_str(), "none" | "hidden" | "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset") {
+    for &tok in &buf[..count] {
+        let mut lbuf = [0u8; 64];
+        let low = ascii_lower_cow(tok, &mut lbuf);
+        if matches!(low.as_ref(), "none" | "hidden" | "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset") {
             if has_style {
                 return None;
             }
-            style = tok.clone();
+            style = tok;
             has_style = true;
             continue;
         }
-        if matches!(low.as_str(), "thin" | "medium" | "thick") {
+        if matches!(low.as_ref(), "thin" | "medium" | "thick") {
             if has_width {
                 return None;
             }
-            width = tok.clone();
+            width = tok;
             has_width = true;
             continue;
         }
@@ -3655,16 +3830,16 @@ fn expand_border(prop: &str, value: &str, current: Option<Color>) -> Option<Vec<
                 if has_width {
                     return None;
                 }
-                width = tok.clone();
+                width = tok;
                 has_width = true;
                 continue;
             }
         }
-        if low == "currentcolor" || parse_color(tok, current).is_some() {
+        if low.as_ref() == "currentcolor" || parse_color(tok, current).is_some() {
             if has_color {
                 return None;
             }
-            color = tok.clone();
+            color = tok;
             has_color = true;
             continue;
         }
@@ -3679,34 +3854,40 @@ fn expand_border(prop: &str, value: &str, current: Option<Color>) -> Option<Vec<
     };
     let mut out = Vec::new();
     for side in sides {
-        out.push((format!("border-{side}-width"), width.clone()));
-        out.push((format!("border-{side}-style"), style.clone()));
-        out.push((format!("border-{side}-color"), color.clone()));
+        out.push((format!("border-{side}-width"), width.to_string()));
+        out.push((format!("border-{side}-style"), style.to_string()));
+        out.push((format!("border-{side}-color"), color.to_string()));
     }
     Some(out)
 }
 
 fn expand_text_stroke(value: &str) -> Option<Vec<(String, String)>> {
-    let tokens = split_value_tokens(value);
-    if tokens.is_empty() || tokens.len() > 2 {
+    let mut buf: [&str; 3] = [""; 3];
+    let mut count = 0usize;
+    for tok in ValueTokenIter::new(value) {
+        if count < 3 {
+            buf[count] = tok;
+        }
+        count += 1;
+    }
+    if count == 0 || count > 2 {
         return None;
     }
-    let mut width: Option<String> = None;
-    let mut color: Option<String> = None;
-    for tok in &tokens {
-        let low = tok.to_lowercase();
-        if low == "currentcolor" {
+    let mut width: Option<&str> = None;
+    let mut color: Option<&str> = None;
+    for &tok in &buf[..count] {
+        if tok.eq_ignore_ascii_case("currentcolor") {
             if color.is_some() {
                 return None;
             }
-            color = Some(tok.clone());
+            color = Some(tok);
             continue;
         }
         if parse_color(tok, None).is_some() {
             if color.is_some() {
                 return None;
             }
-            color = Some(tok.clone());
+            color = Some(tok);
             continue;
         }
         if width.is_some() {
@@ -3723,7 +3904,7 @@ fn expand_text_stroke(value: &str) -> Option<Vec<(String, String)>> {
         } else if !(len.value >= 0.0) {
             return None;
         }
-        width = Some(tok.clone());
+        width = Some(tok);
     }
     if width.is_none() && color.is_none() {
         return None;
@@ -3731,11 +3912,11 @@ fn expand_text_stroke(value: &str) -> Option<Vec<(String, String)>> {
     Some(vec![
         (
             "text-stroke-width".to_string(),
-            width.unwrap_or_else(|| "0".to_string()),
+            width.unwrap_or("0").to_string(),
         ),
         (
             "text-stroke-color".to_string(),
-            color.unwrap_or_else(|| "currentcolor".to_string()),
+            color.unwrap_or("currentcolor").to_string(),
         ),
     ])
 }
@@ -4633,12 +4814,7 @@ fn parse_transform_angle(raw: &str, ctx: &LengthCtx) -> Option<f64> {
         return Some(deg);
     }
     let s = trim_ws(raw);
-    let lower = s.to_lowercase();
-    if lower.starts_with("calc(")
-        || lower.starts_with("clamp(")
-        || lower.starts_with("min(")
-        || lower.starts_with("max(")
-    {
+    if is_math_expression(s) {
         let res = evaluate_calc(s, ctx)?;
         if res.is_length || !res.value.is_finite() {
             return None;
@@ -4658,8 +4834,7 @@ fn parse_scale_factor(raw: &str, ctx: &LengthCtx) -> Option<f64> {
         let n: f64 = s.parse().ok()?;
         return if n.is_finite() { Some(n) } else { None };
     }
-    let lower = s.to_lowercase();
-    if lower.starts_with("calc(") || lower.starts_with("clamp(") || lower.starts_with("min(") || lower.starts_with("max(") {
+    if is_math_expression(s) {
         let res = evaluate_calc(s, ctx)?;
         if res.is_length || !res.value.is_finite() {
             return None;
@@ -4685,9 +4860,14 @@ fn math_has_percent_under_branch_decision(expr: &str) -> bool {
                 start -= 1;
             }
             let name_start = (start + 1) as usize;
-            let name: String = chars[name_start..i].iter().collect::<String>().to_lowercase();
+            let slice = &chars[name_start..i];
+            let is_branch_fn = (slice.len() == 3
+                && (slice.iter().map(|c| c.to_ascii_lowercase()).eq(['m', 'i', 'n'].into_iter())
+                    || slice.iter().map(|c| c.to_ascii_lowercase()).eq(['m', 'a', 'x'].into_iter())))
+                || (slice.len() == 5
+                    && slice.iter().map(|c| c.to_ascii_lowercase()).eq(['c', 'l', 'a', 'm', 'p'].into_iter()));
             let inside = stack.last().copied().unwrap_or(false);
-            stack.push(inside || name == "min" || name == "max" || name == "clamp");
+            stack.push(inside || is_branch_fn);
         } else if ch == ')' {
             stack.pop();
         } else if ch == '%' {
@@ -4741,14 +4921,6 @@ fn parse_transform_translate_parts(raw: &str, ctx: &LengthCtx) -> Option<(f64, f
     Some((v0, pct))
 }
 
-fn split_transform_args(args_raw: &str) -> Vec<String> {
-    split_top_level(args_raw, ',')
-        .into_iter()
-        .map(|a| trim_ws(&a).to_string())
-        .filter(|a| !a.is_empty())
-        .collect()
-}
-
 /// Transform parser (mirror `parseTransform` in resolver.mjs): translate/
 /// translateX/Y/Z/3d, scale/scaleX/Y/Z/3d, rotate/rotateZ/X/Y/3d, skew/
 /// skewX/Y, matrix, matrix3d with their exact 2D projections.
@@ -4757,7 +4929,7 @@ pub fn parse_transform(text: &str, ctx: &LengthCtx) -> TransformOutcome {
     if s.is_empty() {
         return TransformOutcome::Invalid;
     }
-    if s.to_lowercase() == "none" {
+    if s.eq_ignore_ascii_case("none") {
         return TransformOutcome::Invalid;
     }
     let math_ctx = LengthCtx {
@@ -4772,36 +4944,50 @@ pub fn parse_transform(text: &str, ctx: &LengthCtx) -> TransformOutcome {
     let mut pct_w = [0.0f64, 0.0];
     let mut pct_h = [0.0f64, 0.0];
     let mut has_percent = false;
-    let chars: Vec<char> = s.chars().collect();
+    let bytes = s.as_bytes();
+    let blen = bytes.len();
     let mut pos = 0usize;
     let mut consumed = 0usize;
-    while pos < chars.len() {
-        while pos < chars.len() && (chars[pos].is_whitespace() || chars[pos] == ',') {
-            pos += 1;
+    while pos < blen {
+        while pos < blen {
+            let ch = s[pos..].chars().next().unwrap();
+            if ch.is_whitespace() || ch == ',' {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
         }
-        if pos >= chars.len() {
+        if pos >= blen {
             break;
         }
         // function name: [a-zA-Z][a-zA-Z0-9]* followed by '('
-        if !chars[pos].is_ascii_alphabetic() {
+        if !bytes[pos].is_ascii_alphabetic() {
             return TransformOutcome::Invalid;
         }
         let name_start = pos;
         pos += 1;
-        while pos < chars.len() && chars[pos].is_ascii_alphanumeric() {
+        while pos < blen && bytes[pos].is_ascii_alphanumeric() {
             pos += 1;
         }
-        let fn_name: String = chars[name_start..pos].iter().collect::<String>().to_lowercase();
-        if pos >= chars.len() || chars[pos] != '(' {
+        let fn_name_raw = &s[name_start..pos];
+        let mut fbuf = [0u8; 16];
+        if fn_name_raw.len() > fbuf.len() {
+            return TransformOutcome::Invalid;
+        }
+        for (idx, &b) in fn_name_raw.as_bytes().iter().enumerate() {
+            fbuf[idx] = b.to_ascii_lowercase();
+        }
+        let fn_name: &str = std::str::from_utf8(&fbuf[..fn_name_raw.len()]).unwrap();
+        if pos >= blen || bytes[pos] != b'(' {
             return TransformOutcome::Invalid;
         }
         let open = pos + 1;
         let mut depth = 1i32;
         let mut i = open;
-        while i < chars.len() && depth > 0 {
-            if chars[i] == '(' {
+        while i < blen && depth > 0 {
+            if bytes[i] == b'(' {
                 depth += 1;
-            } else if chars[i] == ')' {
+            } else if bytes[i] == b')' {
                 depth -= 1;
             }
             i += 1;
@@ -4809,12 +4995,30 @@ pub fn parse_transform(text: &str, ctx: &LengthCtx) -> TransformOutcome {
         if depth != 0 {
             return TransformOutcome::Invalid;
         }
-        let args_raw: String = chars[open..i - 1].iter().collect();
+        let args_raw = &s[open..i - 1];
         pos = i;
         consumed += 1;
-        let args = split_transform_args(&args_raw);
+        let mut args_buf: [&str; 16] = [""; 16];
+        let mut args_len = 0usize;
+        let mut args_overflow = false;
+        for part in TopLevelSplit::new(args_raw, ',') {
+            let a = trim_ws(part);
+            if a.is_empty() {
+                continue;
+            }
+            if args_len < 16 {
+                args_buf[args_len] = a;
+                args_len += 1;
+            } else {
+                args_overflow = true;
+            }
+        }
+        if args_overflow {
+            return TransformOutcome::Invalid;
+        }
+        let args: &[&str] = &args_buf[..args_len];
         let m: [f64; 6];
-        match fn_name.as_str() {
+        match fn_name {
             "translate" | "translatex" | "translatey" | "translatez" | "translate3d" => {
                 if fn_name == "translate" {
                     if args.is_empty() || args.len() > 2 {
@@ -4853,15 +5057,15 @@ pub fn parse_transform(text: &str, ctx: &LengthCtx) -> TransformOutcome {
                         pct_h[1] += combined[3] * ty.1;
                     }
                 } else {
-                    let tx_raw = if fn_name == "translatey" { "0".to_string() } else { args[0].clone() };
-                    let ty_raw = if fn_name == "translatey" {
-                        args[0].clone()
+                    let tx_raw: &str = if fn_name == "translatey" { "0" } else { args[0] };
+                    let ty_raw: &str = if fn_name == "translatey" {
+                        args[0]
                     } else if fn_name == "translatex" {
-                        "0".to_string()
+                        "0"
                     } else if args.len() > 1 {
-                        args[1].clone()
+                        args[1]
                     } else {
-                        "0".to_string()
+                        "0"
                     };
                     let tx = match parse_transform_translate_parts(&tx_raw, &math_ctx) {
                         Some(v) => v,
@@ -4912,13 +5116,13 @@ pub fn parse_transform(text: &str, ctx: &LengthCtx) -> TransformOutcome {
                     }
                     m = [sx, 0.0, 0.0, sy, 0.0, 0.0];
                 } else {
-                    let sx_raw = if fn_name == "scaley" { "1".to_string() } else { args[0].clone() };
-                    let sy_raw = if fn_name == "scalex" {
-                        "1".to_string()
+                    let sx_raw: &str = if fn_name == "scaley" { "1" } else { args[0] };
+                    let sy_raw: &str = if fn_name == "scalex" {
+                        "1"
                     } else if args.len() > 1 {
-                        args[1].clone()
+                        args[1]
                     } else {
-                        args[0].clone()
+                        args[0]
                     };
                     let sx = match parse_transform_number(&sx_raw, &math_ctx) {
                         Some(v) => v,
@@ -4994,9 +5198,9 @@ pub fn parse_transform(text: &str, ctx: &LengthCtx) -> TransformOutcome {
                     parse_transform_angle(&args[0], &math_ctx)
                 };
                 let ay_arg = if fn_name == "skew" {
-                    if args.len() > 1 { args[1].as_str() } else { "0deg" }
+                    if args.len() > 1 { args[1] } else { "0deg" }
                 } else {
-                    args[0].as_str()
+                    args[0]
                 };
                 let ay = if fn_name == "skewx" {
                     Some(0.0)
@@ -10402,5 +10606,265 @@ mod valabi_tests {
         );
         assert!(parse_flex_basis("calc(-5px)").is_none());
         assert!(parse_flex_basis("calc(1px +)").is_none());
+    }
+}
+
+#[cfg(test)]
+mod alloc_equiv_tests {
+    use super::*;
+
+    fn ref_split_top_level(text: &str, sep: char) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut depth: i32 = 0;
+        let mut quote: Option<char> = None;
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if let Some(q) = quote {
+                cur.push(ch);
+                if ch == '\\' && i + 1 < chars.len() {
+                    cur.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if ch == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if ch == '"' || ch == '\'' {
+                quote = Some(ch);
+                cur.push(ch);
+                i += 1;
+                continue;
+            }
+            if ch == '(' {
+                depth += 1;
+                cur.push(ch);
+                i += 1;
+                continue;
+            }
+            if ch == ')' {
+                depth = (depth - 1).max(0);
+                cur.push(ch);
+                i += 1;
+                continue;
+            }
+            if ch == sep && depth == 0 {
+                out.push(std::mem::take(&mut cur));
+                i += 1;
+                continue;
+            }
+            cur.push(ch);
+            i += 1;
+        }
+        out.push(cur);
+        out
+    }
+
+    fn ref_split_value_tokens(text: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut cur = String::new();
+        let mut depth: i32 = 0;
+        let mut quote: Option<char> = None;
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if let Some(q) = quote {
+                cur.push(ch);
+                if ch == '\\' && i + 1 < chars.len() {
+                    cur.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if ch == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if ch == '"' || ch == '\'' {
+                quote = Some(ch);
+                cur.push(ch);
+                i += 1;
+                continue;
+            }
+            if ch == '(' {
+                depth += 1;
+                cur.push(ch);
+                i += 1;
+                continue;
+            }
+            if ch == ')' {
+                depth = (depth - 1).max(0);
+                cur.push(ch);
+                i += 1;
+                continue;
+            }
+            if depth == 0 && is_css_ws(ch) {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                i += 1;
+                continue;
+            }
+            cur.push(ch);
+            i += 1;
+        }
+        if !cur.is_empty() {
+            tokens.push(cur);
+        }
+        tokens
+    }
+
+    #[test]
+    fn values_parse_alloc_equiv_test() {
+        let splitter_inputs = [
+            "",
+            "   \t\n",
+            "1px 2em 3% calc(10px + min(2vw, 5px))",
+            "url('a,b c') \"q\\\"x\" rgb(1, 2, 3) tail",
+            "a\\,b,c\\)d,'unterminated\\",
+            ")))) , , , ((((",
+            "é😀\u{212a} 10PX  calc(1PX + 2EM)  ",
+            "\"\\\\\"",
+        ];
+        for &s in &splitter_inputs {
+            let expected_v: Vec<String> = ref_split_value_tokens(s);
+            assert_eq!(split_value_tokens(s), expected_v, "split_value_tokens {s:?}");
+            assert_eq!(ValueTokenIter::new(s).collect::<Vec<_>>(), expected_v.iter().map(|x| x.as_str()).collect::<Vec<_>>());
+            for sep in [',', '/', ';'] {
+                let expected_t = ref_split_top_level(s, sep);
+                assert_eq!(split_top_level(s, sep), expected_t, "split_top_level {s:?} {sep}");
+                assert_eq!(TopLevelSplit::new(s, sep).collect::<Vec<_>>(), expected_t.iter().map(|x| x.as_str()).collect::<Vec<_>>());
+            }
+        }
+
+        let ctx = LengthCtx::new(16.0, 16.0, 1280.0, 800.0).with_percent_base(200.0);
+        let long_px = format!("{}px", "1".repeat(150));
+        let lengths = [
+            "", "  ", "0", "0PX", "12Px", ".5EM", "-2.5e1ReM", "25%", "1vw", "2VH",
+            "AUTO", "None", "calc(50% - 10px)", "CALC(1PX + 2PX)", "Clamp(1px, 2vw, 5px)",
+            "5in", "2CM", "3mm", "1q", "12PT", "1pc", "2vmin", "3SVMAX", "4DVI", "5dvb",
+            "1ex", "2cap", "3ic", "4lh", "5RLH", "1ch", "1xyz", "1pxjunk", "foo",
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000001px",
+            long_px.as_str(),
+        ];
+        for &l in &lengths {
+            let pl = parse_length(l);
+            let pm = parse_margin_length(l);
+            match l.trim().to_lowercase().as_str() {
+                "" => { assert!(pl.is_none()); assert!(pm.is_none()); }
+                "auto" => { assert_eq!(pl.unwrap().unit, LenUnit::Auto); assert_eq!(pm.unwrap().unit, LenUnit::Auto); }
+                "none" => { assert_eq!(pl.unwrap().unit, LenUnit::None); assert_eq!(pm.unwrap().unit, LenUnit::None); }
+                _ => {}
+            }
+            let _ = resolve_px_value(l, &ctx);
+            let _ = resolve_margin_px_value(l, &ctx);
+            let _ = evaluate_calc(l, &ctx);
+        }
+        assert_eq!(parse_margin_length("1IN").unwrap().value, 96.0);
+        assert_eq!(parse_margin_length("2sVmIn").unwrap().expression, "min(2vw, 2vh)");
+        assert_eq!(parse_margin_length("CALC(1IN + 2EX)").unwrap().expression, "CALC(96px + 1em)");
+
+        let cur = Some(Color { r: 0.1, g: 0.2, b: 0.3, a: 0.4 });
+        let color_inputs = [
+            ("ReBeccAPurPle", None),
+            ("DARKKHAKI", None),
+            ("darkKhaki", None),
+            ("CURRENTCOLOR", cur),
+            ("CurrentColor", None),
+            ("#AbCdEf80", None),
+            ("#f0a", None),
+            ("RGB(255, 0, 128)", None),
+            ("rgba(10%, 20%, 30%, 0.5)", None),
+            ("RGB(1 2 3 / 50%)", None),
+            ("rgba(1, 2, 3, 0.25)", None),
+            ("rgb(1, 2, 3 / 0.5)", None),
+            ("rgb(1 2 3 4)", None),
+            ("rgb(1,2,3,0.5,9)", None),
+            ("HSL(120DEG, 50%, 25%, NONE)", None),
+            ("hsla(0.5turn 100% 50% / 25%)", None),
+            ("HSLA(1RAD, 50%, 50%, 50%)", None),
+            ("hwb(90deg 10% 20% / None)", None),
+            ("OKLAB(0.5 0.1 -0.1 / NONE)", None),
+            ("oklch(60% 0.15 120DEG)", None),
+            ("LAB(50% 10 -10)", None),
+            ("LCH(50% 30 90GRAD)", None),
+            ("color(SRGB 0.1 0.2 0.3 / 0.5)", None),
+            ("COLOR(SRGB-LINEAR 0.1 0.2 0.3)", None),
+            ("Color(Display-P3 1 0 0 / none)", None),
+            ("color-mix(in srgb, red 40%, blue 60%)", None),
+            ("color-mix(in OKLCH longer hue, red, blue)", None),
+            ("hsl(1, 2%,)", None),
+            ("hsl(1 2% 3% /)", None),
+            ("", None),
+        ];
+        for (input, cur_col) in color_inputs {
+            let got = parse_color(input, cur_col);
+            if input.eq_ignore_ascii_case("ReBeccAPurPle") {
+                assert_eq!(got, parse_color("rebeccapurple", cur_col));
+                assert!(got.is_some());
+            }
+            if input == "darkKhaki" {
+                assert_eq!(got, parse_color("darkkhaki", None));
+            }
+            if input == "HSL(120DEG, 50%, 25%, NONE)" || input == "hwb(90deg 10% 20% / None)" || input.starts_with("Color(") || input.starts_with("COLOR(") {
+                assert!(got.is_some(), "expected color for {input}");
+            }
+        }
+
+        let valid_transforms = [
+            "translate(10px, 20%) scale(1.5, 2) rotate(45deg)",
+            "TRANSLATEX(10px) translateY(-5%) scaleX(2) scaleY(0.5)",
+            "translate3d(1px, 2%, 3px) scale3d(1, 2, 3)",
+            "rotate3d(0, 0, 1, 90deg) skew(10deg, 5deg) skewX(2deg) skewY(3deg)",
+            "matrix(1, 0, 0, 1, 10, 20)",
+            "matrix3d(1,0,0,0, 0,1,0,0, 0,0,1,0, 10,20,0,1)",
+            "translate(calc(10px + 5%), min(2px, 4px))",
+        ];
+        for t in valid_transforms {
+            assert!(matches!(parse_transform(t, &ctx), TransformOutcome::Ok(_)), "expected Ok transform for {t}");
+        }
+        let invalid_transforms = [
+            "none", "", "   ", "translate()", "translate(1px, 2px, 3px)",
+            "translate(1px, 2px, 3px, 4px, 5px, 6px, 7px, 8px, 9px, 10px, 11px, 12px, 13px, 14px, 15px, 16px, 17px)",
+            "rotate(abc) translate(10px)", "scale(1, 2, 3)", "matrix(1,2,3)",
+        ];
+        for t in invalid_transforms {
+            assert_eq!(parse_transform(t, &ctx), TransformOutcome::Invalid, "expected Invalid for {t}");
+        }
+
+        let shorthands = [
+            "1px solid RED", "THIN Dashed currentColor", "medium groove #123456", "",
+            "1px solid red blue", "1px 2px solid", "SOLID", "bogus",
+        ];
+        for s in shorthands {
+            let b = expand_border("border", s, None);
+            if s == "1px solid RED" || s == "THIN Dashed currentColor" || s == "medium groove #123456" || s == "SOLID" {
+                assert!(b.is_some(), "expand_border {s} should succeed");
+            } else {
+                assert!(b.is_none(), "expand_border {s} should fail");
+            }
+            let _ = expand_text_stroke(s);
+        }
+        assert_eq!(expand_gap("1px 2em").unwrap().len(), 2);
+        assert!(expand_gap("1px 2px 3px").is_none());
+        assert_eq!(expand_trbl(&["t", "r", "b", "l"], "1px 2px 3px").unwrap()[3].1, "2px");
+
+        let num_pcts = ["50%", "0.5", "1E2%", "calc(50% + 10px)", "MIN(1, 2)", "", "abc"];
+        for s in num_pcts {
+            let _ = parse_number_or_percent(s, &ctx);
+        }
+        assert_eq!(parse_number_or_percent("1E2%", &ctx), Some(1.0));
+        assert_eq!(parse_number_or_percent("calc(1E2 + 0)", &ctx), Some(100.0));
+        assert!(has_env_call("ENV( safe-area-inset-top )"));
+        assert!(!has_env_call("myenv(1px)"));
+        assert!(!has_env_call("envx(1px)"));
+        assert!(has_env_paren("CALC(1PX + ENV(safe-area-inset-top))"));
     }
 }
