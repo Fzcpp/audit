@@ -813,9 +813,13 @@ test('layout feedback provider: reentrant node read during flush returns last pu
     throw new Error('flush boom');
   };
   live.markDirty(box, DIRTY.STYLE);
-  const afterThrow = box.getBoundingClientRect();
+  assert.throws(
+    () => box.getBoundingClientRect(),
+    (err) => err.code === 'AIR_WEB_BOOT_LAYOUT_FLUSH_FAILED'
+      && err.cause instanceof Error
+      && err.cause.message === 'flush boom',
+  );
   assert.equal(rig.flushCalls, 2, 'throwing flush was attempted');
-  assert.equal(afterThrow.width, 30, 'rejected flush fell back to the last published box');
   assert.equal(live.hasPendingDirty(), true, 'unflushed dirty records remain pending');
 
   rig.onFlush = () => {

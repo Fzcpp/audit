@@ -6,12 +6,36 @@
 import '../air-layout/wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 import { createAirInputBridge } from '../../src/air-input/bridge.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 import { getHitCore } from '../air-input/helpers.mjs';
+
+const CORE_V5_INSTANCE = new WebAssembly.Instance(
+  new WebAssembly.Module(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url))),
+  {},
+);
+const INLINE_CORE_ADAPTER = createInlineCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const ORIGINAL_INLINE_PROVIDER = getInlineCoreAdapterProvider();
+
+test.before(() => {
+  setInlineCoreAdapterProvider(() => INLINE_CORE_ADAPTER);
+});
+
+test.after(() => {
+  setInlineCoreAdapterProvider(ORIGINAL_INLINE_PROVIDER);
+});
 
 const VP = { width: 800, height: 600, scrollX: 0, scrollY: 0 };
 const measureTextRun = (input) => ({ width: Array.from(input.text || '').length * 10, height: 16 });
