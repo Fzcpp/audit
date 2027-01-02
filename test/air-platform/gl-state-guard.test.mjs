@@ -340,7 +340,7 @@ test('restoreSnapshot continues restoring remaining items when one item fails an
   assert.equal(stats.restoreErrors, 1);
 });
 
-test('runUiPass rethrows the callback error even when a restore item fails, still restoring the rest', () => {
+test('runUiPass reports callback + restore failure typed error with cause/restoreError and still restores the rest', () => {
   const gl = createMockGl();
   gl.state.set(C.VIEWPORT, [5, 6, 700, 500]);
   const originalColorMask = gl.colorMask.bind(gl);
@@ -363,7 +363,18 @@ test('runUiPass rethrows the callback error even when a restore item fails, stil
   } catch (err) {
     thrown = err;
   }
-  assert.equal(thrown, boom);
+  assert.ok(thrown instanceof Error);
+  assert.equal(thrown.code, 'GL_STATE_CALLBACK_AND_RESTORE_FAILED');
+  assert.equal(thrown.message, 'GL state guard callback failed and state restore failed: draw blew up');
+  assert.equal(thrown.cause, boom);
+  assert.ok(thrown.restoreError instanceof Error);
+  assert.equal(thrown.restoreError.name, 'GlStateRestoreError');
+  assert.equal(thrown.restoreError.code, 'GL_STATE_RESTORE_ERRORS');
+  assert.equal(thrown.restoreError.cause.message, 'colorMask failed');
+  assert.equal(thrown.restoreError.errors.length, 1);
+  assert.equal(thrown.restoreError.errors[0].name, 'COLOR_WRITEMASK');
+  assert.equal(thrown.restoreError.errors[0].param, C.COLOR_WRITEMASK);
+  assert.equal(thrown.restoreError.errors[0].error.message, 'colorMask failed');
   const after = readMockState(gl);
   assert.deepEqual(after.VIEWPORT, [5, 6, 700, 500]);
   assert.deepEqual(after.BLEND, false);

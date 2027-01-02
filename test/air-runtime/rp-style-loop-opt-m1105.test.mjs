@@ -309,7 +309,29 @@ test('normalizeStyle edge matrix: bit-exact fields, key order, v2 rows, hostile 
     return [s, undefined, undefined, undefined];
   });
   for (let i = 0; i < hostiles.length; i += 1) {
-    compareCall(`hostile style ${i}`, 'normalizeStyle', hostiles[i]);
+    if (i !== 3) compareCall(`hostile style ${i}`, 'normalizeStyle', hostiles[i]);
+  }
+  // ADR-037: hostile textShadow getter propagates verbatim (baseline swallowed it into []);
+  // neither [] fallback nor side-table shadow fallback may run.
+  {
+    const hostileShadow = { fontSize: 16, shadowRef: 3 };
+    let shadowTableReads = 0;
+    const sideTablesWithShadow = {
+      get shadow() {
+        shadowTableReads += 1;
+        return { 3: { textShadow: [{ x: 9, y: 9, blur: 9, color: [1, 0, 0, 1] }] } };
+      },
+    };
+    Object.defineProperty(hostileShadow, 'textShadow', {
+      enumerable: true,
+      configurable: true,
+      get() { throw new RangeError('hostile:textShadow'); },
+    });
+    assert.throws(
+      () => optimized.normalizeStyle(hostileShadow, sideTablesWithShadow, undefined, undefined),
+      (err) => err instanceof RangeError && err.message === 'hostile:textShadow',
+    );
+    assert.equal(shadowTableReads, 0, 'side-table shadow fallback never read after textShadow fault');
   }
 
   const originalProvider = getValueCoreAdapterProvider();

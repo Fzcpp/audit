@@ -35,6 +35,7 @@ import {
   sampleAnimatedStyle,
 } from '../../src/air-runtime/render-plan-anim-records.mjs';
 import {
+  StyleRecordV2NormalizeError,
   normalizeStyleRecordV2Only,
   v2ClipPathsAgree,
 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
@@ -208,6 +209,19 @@ function assertTypedAdapterError(fn, code, label) {
   }, `${label}: must throw ValueCoreAdapterError`);
   assert.equal(caught.code, code, `${label}: code`);
   return caught;
+}
+
+function assertClipCompareAdapterCauseError(fn, code, label) {
+  let caught = null;
+  assert.throws(fn, (error) => {
+    caught = error;
+    return error instanceof StyleRecordV2NormalizeError;
+  }, `${label}: must throw StyleRecordV2NormalizeError`);
+  assert.equal(caught.code, 'INVALID_CLIP_ROW', `${label}: outer code`);
+  assert.equal(caught.causeCode, code, `${label}: causeCode`);
+  assert.ok(caught.cause instanceof ValueCoreAdapterError, `${label}: cause is ValueCoreAdapterError`);
+  assert.equal(caught.cause.code, code, `${label}: cause.code`);
+  return caught.cause;
 }
 
 const VC5_IMPORT_ALLOWLISTS = Object.freeze({
@@ -489,7 +503,10 @@ test('VC5 fail-closed: unbound provider throws typed MISSING_EXPORTS with adapte
   for (const provider of [null, () => null]) {
     withProvider(provider, () => {
       for (const [label, operation, fn] of cases) {
-        const caught = assertTypedAdapterError(fn, VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS, label);
+        const isClipCompare = operation === 'resolveClipPath';
+        const caught = isClipCompare
+          ? assertClipCompareAdapterCauseError(fn, VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS, label)
+          : assertTypedAdapterError(fn, VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS, label);
         assert.equal(caught.details.operation, operation, `${label}: operation`);
         assert.equal(caught.details.reason, 'value-core-adapter-unbound', `${label}: reason`);
       }
@@ -589,7 +606,9 @@ test('VC5 fail-closed: missing kernel export and status 11 kernel faults propaga
       memory: realMemory,
     });
     withProvider(faultAdapter, () => {
-      const caught = assertTypedAdapterError(fn, VALUE_CORE_ADAPTER_ERROR.OOB, `status 11 on ${name}`);
+      const caught = operation === 'resolveClipPath'
+        ? assertClipCompareAdapterCauseError(fn, VALUE_CORE_ADAPTER_ERROR.OOB, `status 11 on ${name}`)
+        : assertTypedAdapterError(fn, VALUE_CORE_ADAPTER_ERROR.OOB, `status 11 on ${name}`);
       assert.equal(caught.status, 11, `${name}: status`);
       assert.equal(caught.details.operation, operation, `${name}: operation`);
     });

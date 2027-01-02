@@ -410,12 +410,15 @@ test('M877 exotic descriptors (throwing getter, class instance, untaggable value
     });
     for (const fn of ['getAdvanceForCodePoint', 'getKern']) {
       const args = fn === 'getKern' ? [0x41, 0x56] : [0x41];
-      let gotError = null;
-      let wantError = null;
-      try { engine.metricsProvider[fn](hostile, ...args); } catch (e) { gotError = e; }
-      try { fresh.metricsProvider[fn](baseFace(), ...args); } catch (e) { wantError = e; }
-      assert.equal(gotError === null, wantError === null, `${fn} throw parity`);
+      assert.throws(
+        () => engine.metricsProvider[fn](hostile, ...args),
+        (err) => err && err.name === 'AirAssemblyError' && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS'
+          && err.cause instanceof Error && err.cause.message === 'boom',
+        `${fn} fails closed on throwing descriptor getter`,
+      );
     }
+    delete hostile.weight;
+    assertParity(engine, fresh, hostile);
 
     class StyleRecord {
       constructor() {
