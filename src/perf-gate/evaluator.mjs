@@ -13,64 +13,46 @@
  *   绝不放宽计时硬门的独占窗要求。
  * - ink / inkMass 只有在 report.capabilities.textRendering === false 且明确声明
  *   textMode:'disabled' / notApplicable / 纯矢量无文本时才允许 notApplicable。
+ * - ADR-037 零容错：getter / Proxy / 内部异常不做吞错回退，统一抛出带 cause 与
+ *   code='PERF_GATE_EVALUATION_ERROR' 的 PerfGateEvaluationError；缺失指标仍按 missing 判 fail。
  */
 
 import { evaluateCleanWindow } from './window-validator.mjs';
 
-const READ_FAILED = Symbol('perf-gate-read-failed');
-
-function safeGet(obj, key) {
-  try {
-    return obj[key];
-  } catch {
-    return READ_FAILED;
+class PerfGateEvaluationError extends Error {
+  constructor(message, options) {
+    super(message, options);
+    this.name = 'PerfGateEvaluationError';
+    this.code = 'PERF_GATE_EVALUATION_ERROR';
   }
 }
 
-const hasOwn = (obj, key) => {
-  try {
-    return Object.prototype.hasOwnProperty.call(obj, key);
-  } catch {
-    return false;
-  }
-};
+function readProp(obj, key) {
+  return obj[key];
+}
+
+const hasOwn = (obj, key) => obj !== null && obj !== undefined && Object.prototype.hasOwnProperty.call(obj, key);
 
 function isPlainObject(value) {
-  try {
-    return value !== null && typeof value === 'object' && !Array.isArray(value);
-  } catch {
-    return false;
-  }
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function ownProp(obj, key) {
   if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) return undefined;
   if (!hasOwn(obj, key)) return undefined;
-  return safeGet(obj, key);
-}
-
-function safeIsArray(value) {
-  try {
-    return Array.isArray(value);
-  } catch {
-    return false;
-  }
+  return obj[key];
 }
 
 function safeArrayLength(value) {
-  try {
-    const len = value.length;
-    return typeof len === 'number' && Number.isInteger(len) && len >= 0 ? len : -1;
-  } catch {
-    return -1;
-  }
+  const len = value.length;
+  return typeof len === 'number' && Number.isInteger(len) && len >= 0 ? len : -1;
 }
 
 function safeArrayIncludes(arr, target) {
   const len = safeArrayLength(arr);
   if (len < 0) return false;
   for (let i = 0; i < len; i += 1) {
-    if (safeGet(arr, i) === target) return true;
+    if (arr[i] === target) return true;
   }
   return false;
 }
@@ -179,21 +161,17 @@ function readPath(root, path) {
   const parts = path.split('.');
   let cur = root;
   for (const part of parts) {
-    if (!isPlainObject(cur) && !safeIsArray(cur)) return undefined;
+    if (!isPlainObject(cur) && !Array.isArray(cur)) return undefined;
     if (!hasOwn(cur, part)) return undefined;
-    const next = safeGet(cur, part);
-    if (next === READ_FAILED) return READ_FAILED;
-    cur = next;
+    cur = readProp(cur, part);
   }
   return cur;
 }
 
 function presenceOf(obj, key) {
-  if (!isPlainObject(obj)) return { present: false, failed: false, value: undefined };
-  if (!hasOwn(obj, key)) return { present: false, failed: false, value: undefined };
-  const value = safeGet(obj, key);
-  if (value === READ_FAILED) return { present: true, failed: true, value: undefined };
-  return { present: true, failed: false, value };
+  if (!isPlainObject(obj)) return { present: false, value: undefined };
+  if (!hasOwn(obj, key)) return { present: false, value: undefined };
+  return { present: true, value: readProp(obj, key) };
 }
 
 // 同一 stats 对象全部字段只读取一次并冻结成快照：防有状态 getter 首读与 samples 对齐、裁决读漂移的 TOCTOU 洗绿。
@@ -208,12 +186,12 @@ function snapshotStatsCtx(stats) {
   for (const k of STATS_SNAPSHOT_KEYS) snap[k] = presenceOf(stats, k);
   // samples 元素同样只读一次并复制为普通数组，避免逐下标复核时二次读取有状态元素 getter
   const samplesInfo = snap.samples;
-  if (samplesInfo && samplesInfo.present && !samplesInfo.failed && safeIsArray(samplesInfo.value)) {
+  if (samplesInfo && samplesInfo.present && Array.isArray(samplesInfo.value)) {
     const len = safeArrayLength(samplesInfo.value);
     if (len >= 0) {
       const copy = [];
-      for (let i = 0; i < len; i += 1) copy.push(safeGet(samplesInfo.value, i));
-      snap.samples = { present: true, failed: false, value: copy };
+      for (let i = 0; i < len; i += 1) copy.push(readProp(samplesInfo.value, i));
+      snap.samples = { present: true, value: copy };
     }
   }
   return { snap };
@@ -228,7 +206,6 @@ function snapFirst(ctx, keys) {
   for (const key of keys) {
     const info = snapField(ctx, key);
     if (!info || !info.present) continue;
-    if (info.failed) return { present: true, value: undefined, key, failed: true };
     if (info.value !== undefined) return { present: true, value: info.value, key };
   }
   return { present: false, value: undefined, key: null };
@@ -239,8 +216,7 @@ function snapAll(ctx, keys) {
   for (const key of keys) {
     const info = snapField(ctx, key);
     if (!info || !info.present) continue;
-    if (info.failed) out.push({ key, value: READ_FAILED, failed: true });
-    else if (info.value !== undefined) out.push({ key, value: info.value, failed: false });
+    if (info.value !== undefined) out.push({ key, value: info.value });
   }
   return out;
 }
@@ -251,24 +227,22 @@ function statsSamplesProblem(stats, ctx) {
   const snapSamples = snapField(ctx, 'samples');
   if (snapSamples) {
     if (!snapSamples.present || snapSamples.value === undefined) return null;
-    if (snapSamples.failed) return 'stats.samples 无法读取（getter 抛错，拒绝采信标量统计）';
     samples = snapSamples.value;
-    if (!safeIsArray(samples)) return 'stats.samples 不是数组';
+    if (!Array.isArray(samples)) return 'stats.samples 不是数组';
     len = safeArrayLength(samples);
   } else {
     const samplesInfo = presenceOf(stats, 'samples');
     if (!samplesInfo.present || samplesInfo.value === undefined) return null;
-    if (samplesInfo.failed) return 'stats.samples 无法读取（getter 抛错，拒绝采信标量统计）';
     samples = samplesInfo.value;
-    if (!safeIsArray(samples)) return 'stats.samples 不是数组';
+    if (!Array.isArray(samples)) return 'stats.samples 不是数组';
     len = safeArrayLength(samples);
   }
-  if (len < 0) return 'stats.samples 长度无法读取';
+  if (len < 0) return 'stats.samples 长度非法';
   if (len === 0) return 'stats.samples 为空数组（拒绝空样本冒充统计）';
   for (let i = 0; i < len; i += 1) {
-    const sv = safeGet(samples, i);
+    const sv = readProp(samples, i);
     if (typeof sv !== 'number' || !Number.isFinite(sv)) {
-      return `stats.samples[${i}] 不是有限数值（${formatValue(sv === READ_FAILED ? '[unreadable]' : sv)}）`;
+      return `stats.samples[${i}] 不是有限数值（${formatValue(sv)}）`;
     }
     if (sv < 0) return `stats.samples[${i}] 不能为负数（实测 ${sv}）`;
   }
@@ -285,8 +259,8 @@ function statsSamplesProblem(stats, ctx) {
 
 function allFiniteNonNegative(samplesArr, len) {
   for (let i = 0; i < len; i += 1) {
-    const sv = safeGet(samplesArr, i);
-    if (sv === READ_FAILED || typeof sv !== 'number' || !Number.isFinite(sv) || sv < 0) return false;
+    const sv = readProp(samplesArr, i);
+    if (typeof sv !== 'number' || !Number.isFinite(sv) || sv < 0) return false;
   }
   return true;
 }
@@ -297,19 +271,19 @@ function statsConsistencyProblem(stats, ctx) {
   let len;
   const snapSamples = snapField(ctx, 'samples');
   if (snapSamples) {
-    if (!snapSamples.present || snapSamples.value === undefined || !safeIsArray(snapSamples.value)) return null;
+    if (!snapSamples.present || snapSamples.value === undefined || !Array.isArray(snapSamples.value)) return null;
     samplesArr = snapSamples.value;
     len = safeArrayLength(samplesArr);
   } else {
     const samplesInfo = presenceOf(stats, 'samples');
-    if (!samplesInfo.present || samplesInfo.value === undefined || !safeIsArray(samplesInfo.value)) return null;
+    if (!samplesInfo.present || samplesInfo.value === undefined || !Array.isArray(samplesInfo.value)) return null;
     samplesArr = samplesInfo.value;
     len = safeArrayLength(samplesArr);
   }
-  if (len < 0) return 'stats.samples 长度无法读取';
+  if (len < 0) return 'stats.samples 长度非法';
   if (!allFiniteNonNegative(samplesArr, len)) return null;
   const sorted = [];
-  for (let i = 0; i < len; i += 1) sorted.push(safeGet(samplesArr, i));
+  for (let i = 0; i < len; i += 1) sorted.push(readProp(samplesArr, i));
   const sortedCopy = sorted.slice().sort((a, b) => a - b);
   let sum = 0;
   for (const v of sortedCopy) sum += v;
@@ -330,7 +304,6 @@ function statsConsistencyProblem(stats, ctx) {
   for (const [key, expected] of computed) {
     const info = snapField(ctx, key) || presenceOf(stats, key);
     if (!info.present || info.value === undefined) continue;
-    if (info.failed) return `stats ${key} 无法读取（getter 抛错，拒绝采信）`;
     if (typeof info.value !== 'number' || !Number.isFinite(info.value)) {
       return `stats ${key} 不是有限数值（${formatValue(info.value)}），与 samples 实算矛盾`;
     }
@@ -342,7 +315,6 @@ function statsConsistencyProblem(stats, ctx) {
   for (const aliasKey of ['maxBoxDelta', 'maxDelta', 'delta', 'value']) {
     const info = snapField(ctx, aliasKey) || presenceOf(stats, aliasKey);
     if (!info.present || info.value === undefined) continue;
-    if (info.failed) return `stats ${aliasKey} 无法读取（getter 抛错，拒绝采信）`;
     if (!computed.has('max')) continue;
     const expected = computed.get('max');
     if (typeof info.value !== 'number' || !Number.isFinite(info.value)) {
@@ -376,7 +348,6 @@ function statsMetaProblem(stats, ctx) {
   for (const key of ['nonFiniteCount', 'invalidCount']) {
     const info = snapField(ctx, key) || presenceOf(stats, key);
     if (!info.present || info.value === undefined) continue;
-    if (info.failed) return `stats ${key} 无法读取（getter 抛错，拒绝采信）`;
     const v = info.value;
     if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || !Number.isInteger(v)) {
       return `stats ${key} 不是非负整数（${formatValue(v)}）`;
@@ -388,7 +359,6 @@ function statsMetaProblem(stats, ctx) {
   for (const key of ['count', 'validCount']) {
     const info = snapField(ctx, key) || presenceOf(stats, key);
     if (!info.present || info.value === undefined) continue;
-    if (info.failed) return `stats ${key} 无法读取（getter 抛错，拒绝采信）`;
     const v = info.value;
     if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || !Number.isInteger(v)) {
       return `stats ${key} 不是非负整数（${formatValue(v)}）`;
@@ -410,11 +380,11 @@ function statsMetaProblem(stats, ctx) {
 }
 
 function findInScenarioCollection(collection, names) {
-  if (safeIsArray(collection)) {
+  if (Array.isArray(collection)) {
     const len = safeArrayLength(collection);
     if (len < 0) return undefined;
     for (let i = 0; i < len; i += 1) {
-      const entry = safeGet(collection, i);
+      const entry = readProp(collection, i);
       if (!isPlainObject(entry)) continue;
       const id = ownProp(entry, 'id') ?? ownProp(entry, 'scenario') ?? ownProp(entry, 'name') ?? ownProp(entry, 'key') ?? ownProp(entry, 'label');
       if (typeof id === 'string' && names.includes(id)) return entry;
@@ -423,10 +393,7 @@ function findInScenarioCollection(collection, names) {
   }
   if (isPlainObject(collection)) {
     for (const name of names) {
-      if (hasOwn(collection, name)) {
-        const hit = safeGet(collection, name);
-        return hit === READ_FAILED ? { __perfGateUnreadable: true } : hit;
-      }
+      if (hasOwn(collection, name)) return readProp(collection, name);
     }
   }
   return undefined;
@@ -437,8 +404,7 @@ function pickFromContainers(report, containers, keys) {
     if (!isPlainObject(c)) continue;
     for (const k of keys) {
       if (hasOwn(c, k)) {
-        const v = safeGet(c, k);
-        if (v === READ_FAILED) return READ_FAILED;
+        const v = readProp(c, k);
         if (v !== undefined) return v;
       }
     }
@@ -447,40 +413,24 @@ function pickFromContainers(report, containers, keys) {
 }
 
 function resolveCandidates(report, candidates) {
-  let sawUnreadable = false;
   for (const getter of candidates) {
-    let out;
-    try {
-      out = getter(report);
-    } catch {
-      sawUnreadable = true;
-      continue;
-    }
-    if (out === READ_FAILED) {
-      sawUnreadable = true;
-      continue;
-    }
+    const out = getter(report);
     if (isPlainObject(out) && hasOwn(out, '__metricCandidate')) {
-      const wrappedValue = safeGet(out, 'value');
-      if (wrappedValue === READ_FAILED) {
-        sawUnreadable = true;
-        continue;
-      }
+      const wrappedValue = readProp(out, 'value');
       if (wrappedValue !== undefined) {
-        const sourcePath = safeGet(out, 'sourcePath');
-        const safeSourcePath = sourcePath === READ_FAILED || typeof sourcePath !== 'string' ? null : sourcePath;
-        return { found: true, value: wrappedValue, sourcePath: safeSourcePath, unreadable: sawUnreadable };
+        const sourcePath = readProp(out, 'sourcePath');
+        const safeSourcePath = typeof sourcePath === 'string' ? sourcePath : null;
+        return { found: true, value: wrappedValue, sourcePath: safeSourcePath };
       }
       continue;
     }
-    if (out !== undefined) return { found: true, value: out, sourcePath: null, unreadable: sawUnreadable };
+    if (out !== undefined) return { found: true, value: out, sourcePath: null };
   }
-  return { found: false, value: undefined, sourcePath: null, unreadable: sawUnreadable };
+  return { found: false, value: undefined, sourcePath: null };
 }
 
 function wrapCandidate(value, sourcePath) {
   if (value === undefined) return undefined;
-  if (value === READ_FAILED) return READ_FAILED;
   return { __metricCandidate: true, value, sourcePath };
 }
 
@@ -490,8 +440,7 @@ function firstOwnPresent(raw, keys, ctx) {
   if (fromSnap && (fromSnap.present || ctx)) return fromSnap;
   for (const key of keys) {
     if (!hasOwn(raw, key)) continue;
-    const value = safeGet(raw, key);
-    if (value === READ_FAILED) return { present: true, value: undefined, key, failed: true };
+    const value = readProp(raw, key);
     if (value !== undefined) return { present: true, value, key };
   }
   return { present: false, value: undefined, key: null };
@@ -503,12 +452,8 @@ function allOwnPresent(raw, keys, ctx) {
   const out = [];
   for (const key of keys) {
     if (!hasOwn(raw, key)) continue;
-    const value = safeGet(raw, key);
-    if (value === READ_FAILED) {
-      out.push({ key, value: READ_FAILED, failed: true });
-    } else if (value !== undefined) {
-      out.push({ key, value, failed: false });
-    }
+    const value = readProp(raw, key);
+    if (value !== undefined) out.push({ key, value });
   }
   return out;
 }
@@ -518,12 +463,6 @@ function extractForDefinition(raw, def) {
   if (typeof raw === 'number' && Number.isNaN(raw)) {
     return { values: [], measured: raw, missingReason: null, problem: '指标值是 NaN（拒绝采信）' };
   }
-  if (raw === READ_FAILED) {
-    return { values: [], measured: null, missingReason: null, problem: '指标无法读取（getter 抛错，拒绝采信）' };
-  }
-  if (isPlainObject(raw) && hasOwn(raw, '__perfGateUnreadable')) {
-    return { values: [], measured: null, missingReason: null, problem: '指标无法读取（getter 抛错，拒绝采信）' };
-  }
   const statMode = def.statMode;
   // 每份 stats 只快照一次：校验与裁决共用同一批读数（有状态 getter 第二读不得漂移）
   const statsCtx = isPlainObject(raw) ? snapshotStatsCtx(raw) : null;
@@ -532,7 +471,6 @@ function extractForDefinition(raw, def) {
       const problem = statsMetaProblem(raw, statsCtx);
       if (problem) return { values: [], measured: null, missingReason: null, problem };
       const maxInfo = snapField(statsCtx, 'max') || presenceOf(raw, 'max');
-      if (maxInfo.failed) return { values: [], measured: null, missingReason: null, problem: '统计 max 无法读取（getter 抛错，拒绝采信）' };
       if (!maxInfo.present || maxInfo.value === undefined || maxInfo.value === null) {
         return { values: [], measured: null, missingReason: '统计对象缺少 max（峰值）字段，禁止回退 p99/p95/mean', problem: null };
       }
@@ -546,12 +484,10 @@ function extractForDefinition(raw, def) {
       const problem = statsMetaProblem(raw, statsCtx);
       if (problem) return { values: [], measured: null, missingReason: null, problem };
       const med = firstOwnPresent(raw, ['median', 'p50'], statsCtx);
-      if (med.failed) return { values: [], measured: null, missingReason: null, problem: '统计 median/p50 无法读取（getter 抛错，拒绝采信）' };
       if (!med.present || med.value === null) {
         return { values: [], measured: null, missingReason: '统计对象缺少 median/p50 字段', problem: null };
       }
       const maxInfo = snapField(statsCtx, 'max') || presenceOf(raw, 'max');
-      if (maxInfo.failed) return { values: [], measured: null, missingReason: null, problem: '统计 max 无法读取（getter 抛错，拒绝采信）' };
       if (!maxInfo.present || maxInfo.value === undefined || maxInfo.value === null) {
         return { values: [], measured: med.value, missingReason: '统计对象缺少 max 字段（docs/06 §7.2 要求 median 与 max 同时 ≤0.05ms）', problem: null };
       }
@@ -564,14 +500,10 @@ function extractForDefinition(raw, def) {
     if (isPlainObject(raw)) {
       const extraProblems = [];
       const checkZeroCount = (val, label) => {
-        if (val === READ_FAILED) {
-          extraProblems.push(`${label} 无法读取（getter 抛错）`);
-          return;
-        }
         if (val === undefined) return;
-        if (safeIsArray(val)) {
+        if (Array.isArray(val)) {
           const len = safeArrayLength(val);
-          if (len < 0) extraProblems.push(`${label} 长度无法读取`);
+          if (len < 0) extraProblems.push(`${label} 长度非法`);
           else if (len > 0) extraProblems.push(`${label} 非空（${len} 项）`);
           return;
         }
@@ -590,7 +522,6 @@ function extractForDefinition(raw, def) {
       const statsProblem = statsMetaProblem(raw, statsCtx);
       if (statsProblem) return { values: [], measured: null, missingReason: null, problem: statsProblem };
       const found = firstOwnPresent(raw, ['maxBoxDelta', 'maxDelta', 'max', 'delta', 'value'], statsCtx);
-      if (found.failed) return { values: [], measured: null, missingReason: null, problem: '盒统计字段无法读取（getter 抛错，拒绝采信）' };
       if (!found.present || found.value === null) {
         return { values: [], measured: null, missingReason: '盒对象缺少 maxBoxDelta/max 数值字段', problem: null };
       }
@@ -609,9 +540,6 @@ function extractForDefinition(raw, def) {
   const statNames = def.statNames || ['mean'];
   if (statMode === 'sum-and-max' || statNames[0] === 'sum') {
     const foundAll = allOwnPresent(raw, ['sum', 'max'], statsCtx);
-    if (foundAll.some((f) => f.failed)) {
-      return { values: [], measured: null, missingReason: null, problem: '统计 sum/max 无法读取（getter 抛错，拒绝采信）' };
-    }
     const values = foundAll.map((f) => f.value);
     if (values.length === 0) {
       return { values: [], measured: null, missingReason: '统计对象缺少 sum/max 计数', problem: null };
@@ -620,9 +548,6 @@ function extractForDefinition(raw, def) {
   }
 
   const foundAll = allOwnPresent(raw, statNames, statsCtx);
-  if (foundAll.some((f) => f.failed)) {
-    return { values: [], measured: null, missingReason: null, problem: '统计字段无法读取（getter 抛错，拒绝采信）' };
-  }
   if (foundAll.length === 0) {
     return { values: [], measured: null, missingReason: `统计对象缺少必需字段 ${statNames.join('/')}`, problem: null };
   }
@@ -630,37 +555,22 @@ function extractForDefinition(raw, def) {
 }
 
 function toSafeString(value) {
-  try {
-    return String(value);
-  } catch {
-    try {
-      return Object.prototype.toString.call(value);
-    } catch {
-      return '[unprintable]';
-    }
-  }
+  return String(value);
 }
 
 function formatValue(value) {
-  if (value === READ_FAILED) return '[unreadable]';
-  if (typeof value === 'number') return Number.isNaN(value) ? 'NaN' : String(value);
-  if (value === undefined) return 'undefined';
-  try {
-    const s = JSON.stringify(value);
-    return typeof s === 'string' ? s : toSafeString(value);
-  } catch {
-    return toSafeString(value);
-  }
+  if (value === undefined || typeof value !== 'object') return String(value);
+  const s = JSON.stringify(value);
+  return typeof s === 'string' ? s : String(value);
 }
 
 function unwrapGlDrawValue(value) {
-  if (value === undefined || value === null || value === READ_FAILED) return value;
+  if (value === undefined || value === null) return value;
   if (typeof value === 'number' || isStatsLike(value)) return value;
   if (isPlainObject(value)) {
     for (const key of ['glDrawCallsUi', 'drawCallsUi', 'glDrawCalls', 'drawCalls', 'uiDrawCalls', 'glDraw', 'value']) {
       if (!hasOwn(value, key)) continue;
-      const inner = safeGet(value, key);
-      if (inner === READ_FAILED) return READ_FAILED;
+      const inner = readProp(value, key);
       if (inner !== undefined) return inner;
     }
   }
@@ -677,8 +587,7 @@ function glCandidates(report, scenarioNames, flatKeys, groupKeys) {
   return [
     ...flatKeys.map((key) => (r) => {
       if (!isPlainObject(r) || !hasOwn(r, key)) return undefined;
-      const raw = safeGet(r, key);
-      return raw === READ_FAILED ? READ_FAILED : unwrapGlDrawValue(raw);
+      return unwrapGlDrawValue(readProp(r, key));
     }),
     ...groupKeys.map((group) => (r) => (isPlainObject(ownProp(r, group)) ? pickScenario(ownProp(r, group), scenarioNames) : undefined)),
     (r) => {
@@ -717,11 +626,11 @@ function isScrollSegmentContainer(container) {
 }
 
 function findScenarioEntryByNames(collection, names) {
-  if (safeIsArray(collection)) {
+  if (Array.isArray(collection)) {
     const len = safeArrayLength(collection);
     if (len < 0) return undefined;
     for (let i = 0; i < len; i += 1) {
-      const entry = safeGet(collection, i);
+      const entry = readProp(collection, i);
       if (!isPlainObject(entry)) continue;
       const id = ownProp(entry, 'id') ?? ownProp(entry, 'scenario') ?? ownProp(entry, 'name') ?? ownProp(entry, 'key') ?? ownProp(entry, 'label');
       if (typeof id === 'string' && names.includes(id)) return entry;
@@ -731,8 +640,7 @@ function findScenarioEntryByNames(collection, names) {
   if (isPlainObject(collection)) {
     for (const name of names) {
       if (!hasOwn(collection, name)) continue;
-      const hit = safeGet(collection, name);
-      if (hit === READ_FAILED) return { __perfGateUnreadable: true };
+      const hit = readProp(collection, name);
       if (isPlainObject(hit)) return hit;
     }
   }
@@ -746,13 +654,11 @@ function scrollDrawMsCandidates(r, modeKey, modeLabel) {
   const objDraw = (obj, basePath) => {
     if (!isPlainObject(obj)) return undefined;
     if (hasOwn(obj, 'drawMsMean')) {
-      const meanVal = safeGet(obj, 'drawMsMean');
-      if (meanVal === READ_FAILED) return READ_FAILED;
+      const meanVal = readProp(obj, 'drawMsMean');
       if (meanVal !== undefined) return wrapCandidate(meanVal, `${basePath}.drawMsMean`);
     }
     if (hasOwn(obj, 'drawMs')) {
-      const drawVal = safeGet(obj, 'drawMs');
-      if (drawVal === READ_FAILED) return READ_FAILED;
+      const drawVal = readProp(obj, 'drawMs');
       if (drawVal !== undefined) return wrapCandidate(drawVal, `${basePath}.drawMs`);
     }
     return undefined;
@@ -776,15 +682,9 @@ function scrollDrawMsCandidates(r, modeKey, modeLabel) {
       ];
       for (const { obj, path, parent } of candidates) {
         if (!isPlainObject(obj) || !hasOwn(obj, 'drawMs')) continue;
-        const drawVal = safeGet(obj, 'drawMs');
-        if (drawVal === READ_FAILED) return READ_FAILED;
+        const drawVal = readProp(obj, 'drawMs');
         if (drawVal === undefined) continue;
-        let merged;
-        try {
-          merged = { ...parent, ...obj };
-        } catch {
-          continue;
-        }
+        const merged = { ...parent, ...obj };
         if (ownProp(merged, 'backdropMode') === modeKey && isScrollSegmentContainer(merged)) {
           return wrapCandidate(drawVal, path ? `${path}.drawMs` : 'drawMs');
         }
@@ -793,38 +693,23 @@ function scrollDrawMsCandidates(r, modeKey, modeLabel) {
     },
     (x) => {
       const segments = ownProp(x, 'segments');
-      const segList = safeIsArray(segments)
+      const segList = Array.isArray(segments)
         ? (() => {
           const len = safeArrayLength(segments);
           if (len < 0) return [];
           const out = [];
-          for (let i = 0; i < len; i += 1) out.push({ seg: safeGet(segments, i), path: `segments[${i}]` });
+          for (let i = 0; i < len; i += 1) out.push({ seg: readProp(segments, i), path: `segments[${i}]` });
           return out;
         })()
-        : (isPlainObject(segments) ? (() => {
-          let entries;
-          try {
-            entries = Object.entries(segments);
-          } catch {
-            return [];
-          }
-          return entries.map(([k, seg]) => ({ seg, path: `segments.${k}` }));
-        })() : []);
+        : (isPlainObject(segments)
+          ? Object.entries(segments).map(([k, seg]) => ({ seg, path: `segments.${k}` }))
+          : []);
       for (const { seg, path } of segList) {
-        if (seg === READ_FAILED) return READ_FAILED;
-        let segScroll;
-        try {
-          segScroll = isScrollSegmentContainer(seg);
-        } catch {
-          return READ_FAILED;
-        }
-        if (!segScroll) continue;
+        if (!isScrollSegmentContainer(seg)) continue;
         const metricsObj = ownProp(seg, 'metrics');
-        if (metricsObj === READ_FAILED) return READ_FAILED;
         const sub = findScenarioEntryByNames(ownProp(seg, 'scenarios') ?? ownProp(seg, 'scenes') ?? ownProp(seg, 'byBackdrop'), sceneKeys);
         if (sub) {
           const subMetrics = ownProp(sub, 'metrics');
-          if (subMetrics === READ_FAILED) return READ_FAILED;
           const safeId = ownProp(sub, 'id') ?? ownProp(sub, 'segment') ?? shortKey;
           const safeSubBase = typeof safeId === 'string' ? safeId : shortKey;
           const v = objDraw(subMetrics ?? sub, `${path}.${safeSubBase}`);
@@ -845,7 +730,6 @@ function scrollDrawMsCandidates(r, modeKey, modeLabel) {
       const entry = findInScenarioCollection(ownProp(x, 'scenarios'), sceneKeys) ?? findInScenarioCollection(ownProp(x, 'scenes'), sceneKeys);
       if (entry) {
         const entryMetrics = ownProp(entry, 'metrics');
-        if (entryMetrics === READ_FAILED) return READ_FAILED;
         const rawId = ownProp(entry, 'id') ?? ownProp(entry, 'segment') ?? ownProp(entry, 'name') ?? shortKey;
         const safeId = typeof rawId === 'string' ? rawId : shortKey;
         return objDraw(entryMetrics ?? entry, `scenarios.${safeId}`);
@@ -1096,7 +980,6 @@ function buildGateDefinitions(t) {
 function explicitNaRequested(report, def, options) {
   if (def.kind !== 'ink-metric') return { allowed: false };
   const capabilitiesRaw = ownProp(report, 'capabilities');
-  if (capabilitiesRaw === READ_FAILED) return { allowed: false };
   const capabilities = isPlainObject(capabilitiesRaw) ? capabilitiesRaw : {};
   const textRenderingFalse = ownProp(capabilities, 'textRendering') === false;
   if (!textRenderingFalse) return { allowed: false };
@@ -1123,7 +1006,7 @@ function explicitNaRequested(report, def, options) {
     || ownProp(report, inkKey + 'Applicable') === false
     || ownProp(reportVsChrome, inkKey + 'Applicable') === false
     || ownProp(reportNotApplicable, inkKey) === true
-    || (safeIsArray(reportNotApplicable) && safeArrayIncludes(reportNotApplicable, inkKey))
+    || (Array.isArray(reportNotApplicable) && safeArrayIncludes(reportNotApplicable, inkKey))
     || ownProp(optNotApplicable, inkKey) === true;
 
   const basisOk = explicitTextMode || sceneIsVectorOnly || fieldExplicitNa;
@@ -1175,9 +1058,6 @@ function resolveWindowContext(report, options) {
   const reportExcl = ownProp(report, 'exclusiveWindow');
   const hasReportMeta = reportMeta !== undefined;
   const hasOptMeta = optMeta !== undefined;
-  const reportWinUnreadable = reportWin === READ_FAILED;
-  const reportExclUnreadable = reportExcl === READ_FAILED;
-  const metaUnreadable = reportMeta === READ_FAILED || optMeta === READ_FAILED;
 
   if (!hasReportMeta && !hasOptMeta) {
     const windowValid = reportWin === true;
@@ -1213,27 +1093,6 @@ function resolveWindowContext(report, options) {
   const reportBaseline = ownProp(report, 'baselineProbes');
   const baselinePart = reportBaseline !== undefined ? { baselineProbes: reportBaseline } : {};
   const winPolicy = ownProp(options, 'windowPolicy');
-  if (metaUnreadable || reportWinUnreadable || reportExclUnreadable) {
-    const which = [
-      metaUnreadable ? 'outerMeta' : null,
-      reportWinUnreadable ? 'report.windowValid' : null,
-      reportExclUnreadable ? 'report.exclusiveWindow' : null,
-    ].filter(Boolean).join(', ');
-    const winInfo = {
-      windowValid: false,
-      exclusiveWindow: false,
-      source: 'outerMeta-verified',
-      verifiedWindowValid: false,
-      verifiedExclusiveWindow: false,
-      selfDeclaredWindowValid: reportWinUnreadable ? null : toTriBool(reportWin),
-      selfDeclaredExclusiveWindow: reportExclUnreadable ? null : toTriBool(reportExcl),
-      failedChecks: [],
-      conflict: false,
-      detailMessage: `${which} 无法读取（getter 抛错，outerMeta 复核失败关闭）`,
-    };
-    winInfo.evidence = buildWindowEvidence(winInfo);
-    return winInfo;
-  }
 
   const verifiedList = metaInputs.map(({ origin, meta }) => {
     const plain = isPlainObject(meta);
@@ -1359,27 +1218,8 @@ function evaluateSingleGate(def, report, t, options, windowInfo) {
   const candidateGetters = typeof def.candidates === 'function'
     ? def.candidates(report)
     : def.candidates;
-  const found = resolveCandidates(report, safeIsArray(candidateGetters) ? candidateGetters : []);
+  const found = resolveCandidates(report, Array.isArray(candidateGetters) ? candidateGetters : []);
   base.sourcePath = found.sourcePath || null;
-
-  if (found.unreadable) {
-    return {
-      ...base,
-      status: 'fail',
-      measured: null,
-      reason: 'invalid-samples',
-      message: `${label} 不满足：指标无法读取（getter 抛错，拒绝采信其他候选的标量值）`,
-    };
-  }
-  if (found.value === READ_FAILED) {
-    return {
-      ...base,
-      status: 'fail',
-      measured: null,
-      reason: 'invalid-samples',
-      message: `${label} 不满足：指标无法读取（getter 抛错，拒绝采信）`,
-    };
-  }
 
   if (!found.found || found.value === undefined || found.value === null || found.value === 'notApplicable' || found.value === 'N/A') {
     return {
@@ -1489,18 +1329,13 @@ function firstFiniteIn(obj, keys) {
   if (!isPlainObject(obj)) return undefined;
   for (const k of keys) {
     if (!hasOwn(obj, k)) continue;
-    const v = safeGet(obj, k);
-    if (v === READ_FAILED) return READ_FAILED;
+    const v = readProp(obj, k);
     if (v !== undefined) return v;
   }
   return undefined;
 }
 
 function thresholdRaw(label, raw, official, warnings) {
-  if (raw === READ_FAILED) {
-    warnings.push(`阈值覆盖 ${label} 无法读取（getter 抛错），已忽略并使用官方值 ${official}`);
-    return undefined;
-  }
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
     warnings.push(`阈值覆盖 ${label}=${toSafeString(raw)} 非非负有限数值，已忽略并使用官方值 ${official}`);
     return undefined;
@@ -1540,16 +1375,9 @@ function resolveStrictThresholds(userThresholds) {
 
   const copyOwnSafe = (target, src) => {
     if (!isPlainObject(src)) return target;
-    let keys;
-    try {
-      keys = Object.keys(src);
-    } catch {
-      return target;
-    }
-    for (const k of keys) {
+    for (const k of Object.keys(src)) {
       if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      const v = safeGet(src, k);
-      target[k] = v === READ_FAILED ? READ_FAILED : v;
+      target[k] = readProp(src, k);
     }
     return target;
   };
@@ -1577,10 +1405,10 @@ function resolveStrictThresholds(userThresholds) {
   const blobRaw = firstFiniteIn(vsSrc, ['blob', 'blobMax']);
   const inkMassRaw = firstFiniteIn(vsSrc, ['inkMass', 'inkMassMax']);
   const inkRaw = firstFiniteIn(vsSrc, ['ink', 'inkMax']);
-  const paintVal = tryStrict('vsChrome.paint/paintMax', paintRaw === READ_FAILED ? READ_FAILED : (paintRaw ?? ownProp(ut, 'paintMax')), 0.005, 'upper');
-  const blobVal = tryStrict('vsChrome.blob/blobMax', blobRaw === READ_FAILED ? READ_FAILED : (blobRaw ?? ownProp(ut, 'blobMax')), 16, 'upper');
-  const inkMassVal = tryStrict('vsChrome.inkMass/inkMassMax', inkMassRaw === READ_FAILED ? READ_FAILED : (inkMassRaw ?? ownProp(ut, 'inkMassMax')), 0.15, 'upper');
-  const inkVal = tryStrict('vsChrome.ink/inkMax', inkRaw === READ_FAILED ? READ_FAILED : (inkRaw ?? ownProp(ut, 'inkMax')), 0.5, 'upper');
+  const paintVal = tryStrict('vsChrome.paint/paintMax', paintRaw ?? ownProp(ut, 'paintMax'), 0.005, 'upper');
+  const blobVal = tryStrict('vsChrome.blob/blobMax', blobRaw ?? ownProp(ut, 'blobMax'), 16, 'upper');
+  const inkMassVal = tryStrict('vsChrome.inkMass/inkMassMax', inkMassRaw ?? ownProp(ut, 'inkMassMax'), 0.15, 'upper');
+  const inkVal = tryStrict('vsChrome.ink/inkMax', inkRaw ?? ownProp(ut, 'inkMax'), 0.5, 'upper');
 
   const deltaGt4Val = tryStrict('irVsOld.deltaGt4', firstFiniteIn(irSrc, ['deltaGt4', 'delta>4']), 0, 'upper');
   const maxDeltaVal = tryStrict('irVsOld.maxDelta', firstFiniteIn(irSrc, ['maxDelta']), 2, 'upper');
@@ -1648,12 +1476,11 @@ function resolveStrictThresholds(userThresholds) {
 
 function firstDefinedNumber(list) {
   for (const v of list) {
-    if (v === READ_FAILED) continue;
     if (typeof v === 'number' && Number.isFinite(v)) return v;
     if (isStatsLike(v)) {
       for (const k of ['median', 'p50', 'mean', 'max']) {
         if (!hasOwn(v, k)) continue;
-        const sv = safeGet(v, k);
+        const sv = readProp(v, k);
         if (typeof sv === 'number' && Number.isFinite(sv)) return sv;
       }
     }
@@ -1661,59 +1488,59 @@ function firstDefinedNumber(list) {
   return null;
 }
 
-function renderSafeGet(obj, key) {
-  const v = safeGet(obj, key);
-  return v === READ_FAILED ? undefined : v;
-}
-
 function snapshotGateArray(arr) {
-  if (!safeIsArray(arr)) return [];
+  if (!Array.isArray(arr)) return [];
   const len = safeArrayLength(arr);
   if (len < 0) return [];
   const out = [];
-  for (let i = 0; i < len; i += 1) out.push(safeGet(arr, i));
+  for (let i = 0; i < len; i += 1) out.push(readProp(arr, i));
   return out;
 }
 
 export function renderSummaryMarkdown(report, gates, summary) {
-  const r = isPlainObject(report) ? report : {};
-  const gatesRaw = safeIsArray(gates) ? gates : ownProp(r, 'gates');
-  const resolvedGates = snapshotGateArray(gatesRaw);
-  const reportedSummaryRaw = ownProp(r, 'summary');
-  const reportedSummary = isPlainObject(reportedSummaryRaw) ? reportedSummaryRaw : null;
-  const resolvedSummary = isPlainObject(summary) ? summary : (reportedSummary ?? r);
-  const lines = [];
-  const milestoneRaw = ownProp(r, 'milestone');
-  const milestone = milestoneRaw === READ_FAILED || milestoneRaw === undefined || milestoneRaw === null || milestoneRaw === '' ? 'M1' : milestoneRaw;
-  lines.push(`## ${toSafeString(milestone)} 运行指标与硬门裁决汇总`);
-  lines.push('');
-  lines.push(`- 总体结论：**${renderSafeGet(resolvedSummary, 'overallPass') ? 'PASS（通过）' : 'FAIL / 未达标'}**`);
-  if (renderSafeGet(resolvedSummary, 'partial')) {
-    lines.push(`- 评估范围：**子集评估（partial=true，scope='subset'）**，overallPass 恒为 false；所选子集门结论 gateSubsetPass=${toSafeString(renderSafeGet(resolvedSummary, 'gateSubsetPass'))}`);
-  }
-  lines.push(`- 门统计：共 ${resolvedGates.length} 项，pass=${toSafeString(renderSafeGet(resolvedSummary, 'passedCount'))}，fail=${toSafeString(renderSafeGet(resolvedSummary, 'failedCount'))}，not-measured=${toSafeString(renderSafeGet(resolvedSummary, 'notMeasuredCount'))}，notApplicable=${toSafeString(renderSafeGet(resolvedSummary, 'notApplicableCount'))}（其中 missing=${toSafeString(renderSafeGet(resolvedSummary, 'missingCount'))}）`);
-  lines.push(`- 窗口状态：windowValid=${toSafeString(renderSafeGet(resolvedSummary, 'windowValid'))}，exclusiveWindow=${toSafeString(renderSafeGet(resolvedSummary, 'exclusiveWindow'))}，windowEvidenceSource=${toSafeString(renderSafeGet(resolvedSummary, 'windowEvidenceSource'))}`);
-  lines.push('');
-  lines.push('| 序号 | 门 ID | 检查项 | 阈值 | 实测值 | 状态 | 原因说明 |');
-  lines.push('| --- | --- | --- | --- | --- | --- | --- |');
-  resolvedGates.forEach((g, idx) => {
-    if (g === READ_FAILED || !isPlainObject(g)) {
-      lines.push(`| ${idx + 1} | \`[unreadable]\` |  |  | — |  |  |`);
-      return;
+  try {
+    const r = isPlainObject(report) ? report : {};
+    const gatesRaw = Array.isArray(gates) ? gates : ownProp(r, 'gates');
+    const resolvedGates = snapshotGateArray(gatesRaw);
+    const reportedSummaryRaw = ownProp(r, 'summary');
+    const reportedSummary = isPlainObject(reportedSummaryRaw) ? reportedSummaryRaw : null;
+    const resolvedSummary = isPlainObject(summary) ? summary : (reportedSummary ?? r);
+    const lines = [];
+    const milestoneRaw = ownProp(r, 'milestone');
+    const milestone = milestoneRaw === undefined || milestoneRaw === null || milestoneRaw === '' ? 'M1' : milestoneRaw;
+    lines.push(`## ${toSafeString(milestone)} 运行指标与硬门裁决汇总`);
+    lines.push('');
+    lines.push(`- 总体结论：**${resolvedSummary.overallPass ? 'PASS（通过）' : 'FAIL / 未达标'}**`);
+    if (resolvedSummary.partial) {
+      lines.push(`- 评估范围：**子集评估（partial=true，scope='subset'）**，overallPass 恒为 false；所选子集门结论 gateSubsetPass=${toSafeString(resolvedSummary.gateSubsetPass)}`);
     }
-    const gateId = renderSafeGet(g, 'gateId');
-    const labelText = renderSafeGet(g, 'label') || gateId;
-    const measuredRaw = renderSafeGet(g, 'measured');
-    const measuredText = (measuredRaw === null || measuredRaw === undefined
-      ? '—'
-      : formatValue(measuredRaw)).replace(/\|/g, '\\|');
-    const reasonText = renderSafeGet(g, 'reason');
-    const messageText = renderSafeGet(g, 'message');
-    const msg = toSafeString(messageText || reasonText || '').replace(/\|/g, '\\|');
-    lines.push(`| ${idx + 1} | \`${toSafeString(gateId)}\` | ${toSafeString(labelText)} | ${toSafeString(renderSafeGet(g, 'threshold'))} | ${measuredText} | ${toSafeString(renderSafeGet(g, 'status'))} | ${msg} |`);
-  });
-  lines.push('');
-  return lines.join('\n');
+    lines.push(`- 门统计：共 ${resolvedGates.length} 项，pass=${toSafeString(resolvedSummary.passedCount)}，fail=${toSafeString(resolvedSummary.failedCount)}，not-measured=${toSafeString(resolvedSummary.notMeasuredCount)}，notApplicable=${toSafeString(resolvedSummary.notApplicableCount)}（其中 missing=${toSafeString(resolvedSummary.missingCount)}）`);
+    lines.push(`- 窗口状态：windowValid=${toSafeString(resolvedSummary.windowValid)}，exclusiveWindow=${toSafeString(resolvedSummary.exclusiveWindow)}，windowEvidenceSource=${toSafeString(resolvedSummary.windowEvidenceSource)}`);
+    lines.push('');
+    lines.push('| 序号 | 门 ID | 检查项 | 阈值 | 实测值 | 状态 | 原因说明 |');
+    lines.push('| --- | --- | --- | --- | --- | --- | --- |');
+    resolvedGates.forEach((g, idx) => {
+      if (!isPlainObject(g)) {
+        lines.push(`| ${idx + 1} | \`[invalid]\` |  |  | — |  |  |`);
+        return;
+      }
+      const gateId = g.gateId;
+      const labelText = g.label || gateId;
+      const measuredRaw = g.measured;
+      const measuredText = (measuredRaw === null || measuredRaw === undefined
+        ? '—'
+        : formatValue(measuredRaw)).replace(/\|/g, '\\|');
+      const reasonText = g.reason;
+      const messageText = g.message;
+      const msg = toSafeString(messageText || reasonText || '').replace(/\|/g, '\\|');
+      lines.push(`| ${idx + 1} | \`${toSafeString(gateId)}\` | ${toSafeString(labelText)} | ${toSafeString(g.threshold)} | ${measuredText} | ${toSafeString(g.status)} | ${msg} |`);
+    });
+    lines.push('');
+    return lines.join('\n');
+  } catch (err) {
+    if (err instanceof PerfGateEvaluationError) throw err;
+    throw new PerfGateEvaluationError('perf-gate summary render failed', { cause: err });
+  }
 }
 
 /**
@@ -1723,10 +1550,19 @@ export function renderSummaryMarkdown(report, gates, summary) {
  * @param {{ thresholds?: object, only?: string[], include?: string[], exclude?: string[], notApplicable?: object, textMode?: string, requireExclusiveWindow?: boolean, outerMeta?: object, windowPolicy?: object }} [options]
  */
 export function evaluateM1Gates(report, options = {}) {
+  try {
+    return evaluateM1GatesInner(report, options);
+  } catch (err) {
+    if (err instanceof PerfGateEvaluationError) throw err;
+    throw new PerfGateEvaluationError('perf-gate M1 evaluation failed', { cause: err });
+  }
+}
+
+function evaluateM1GatesInner(report, options) {
   const r = isPlainObject(report) ? report : {};
   const opts = isPlainObject(options) ? options : {};
   const thresholdsRaw = ownProp(opts, 'thresholds');
-  const { thresholds: t, warnings } = resolveStrictThresholds(thresholdsRaw === READ_FAILED ? null : thresholdsRaw);
+  const { thresholds: t, warnings } = resolveStrictThresholds(thresholdsRaw);
   if (ownProp(opts, 'requireExclusiveWindow') === false) {
     warnings.push('options.requireExclusiveWindow=false 已忽略：性能计时硬门始终要求 windowValid=true 且 exclusiveWindow=true，存在 outerMeta 时亦不绕过实测独占锁证据');
   }
@@ -1737,13 +1573,12 @@ export function evaluateM1Gates(report, options = {}) {
   const excludeRaw = ownProp(opts, 'exclude');
   const hasFilterOption = onlyRaw !== undefined || includeRaw !== undefined || excludeRaw !== undefined;
   const toFilterSet = (raw) => {
-    if (!safeIsArray(raw)) return null;
+    if (!Array.isArray(raw)) return null;
     const len = safeArrayLength(raw);
     if (len <= 0) return null;
     const set = new Set();
     for (let i = 0; i < len; i += 1) {
-      const token = safeGet(raw, i);
-      set.add(token === READ_FAILED ? '[unreadable-filter-token]' : token);
+      set.add(readProp(raw, i));
     }
     return set.size > 0 ? set : null;
   };
