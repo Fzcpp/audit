@@ -987,52 +987,52 @@ test('M1448 buildStyleRecordV2WithSideRefs validates ids and the unallocated fon
 
 // ---- Hostile JS inputs into collectors ----
 
-test('M1448 collectors never throw on hostile inputs (proxies, getters, cycles)', () => {
-  const revoked = Proxy.revocable({}, {});
-  revoked.revoke();
-  const throwingGetter = {};
-  Object.defineProperty(throwingGetter, 'kind', {
-    enumerable: true,
-    get() { throw new Error('boom'); },
-  });
-  const throwingRow = gradientRow();
-  Object.defineProperty(throwingRow, 'stops', {
-    enumerable: true,
-    get() { throw new Error('boom'); },
-  });
+test('M1448 collectors report plain invalid data as errors and throw typed errors on exceptional reads (ADR-037)', () => {
   const cyclicArray = [];
   cyclicArray.push(cyclicArray);
   const cyclicRow = gradientRow({ stops: cyclicArray });
-  const inputs = [
-    null, undefined, 0, 42, 'x', true, [], {}, revoked.proxy, throwingGetter,
-    throwingRow, cyclicRow, Symbol('s'),
+  const plainInvalid = [
+    null, undefined, 0, 42, 'x', true, [], {}, () => {}, new Map(), new Date(),
+    cyclicRow, Symbol('s'),
   ];
-  for (let index = 0; index < inputs.length; index += 1) {
-    const value = inputs[index];
-    assert.doesNotThrow(() => collectSideRowErrors('gradients', value), `row[${index}]`);
-    assert.ok(Array.isArray(collectSideRowErrors('gradients', value)));
-    assert.doesNotThrow(() => collectSideTablesErrors(value), `tables[${index}]`);
-    assert.ok(Array.isArray(collectSideTablesErrors(value)));
+  for (let index = 0; index < plainInvalid.length; index += 1) {
+    const value = plainInvalid[index];
+    const rowErrors = collectSideRowErrors('gradients', value);
+    assert.ok(Array.isArray(rowErrors), `row[${index}]`);
+    assert.ok(rowErrors.length > 0, `row[${index}] must be rejected`);
+    const tableErrors = collectSideTablesErrors(value);
+    assert.ok(Array.isArray(tableErrors), `tables[${index}]`);
+    assert.ok(tableErrors.length > 0, `tables[${index}] must be rejected`);
   }
-  for (const value of [() => {}, new Map(), new Date()]) {
-    assert.doesNotThrow(() => collectSideRowErrors('gradients', value));
-    assert.doesNotThrow(() => collectSideTablesErrors(value));
-  }
-  // Kind itself hostile.
-  assert.doesNotThrow(() => collectSideRowErrors(revoked.proxy, gradientRow()));
-  assert.ok(collectSideRowErrors(revoked.proxy, gradientRow()).length > 0);
   assert.ok(collectSideRowErrors(null, gradientRow()).length > 0);
-  // Whole-container hostility: throwing table getter, cyclic table array.
+  assert.ok(collectSideRowErrors('nope', gradientRow()).length > 0);
+
+  const isTypedCauseError = (err) => err instanceof TypeError && err.cause instanceof Error;
+
+  const revokedRow = Proxy.revocable({}, {});
+  revokedRow.revoke();
+  assert.throws(() => collectSideRowErrors('gradients', revokedRow.proxy), isTypedCauseError);
+  assert.throws(() => validateSideRow('gradients', revokedRow.proxy), isTypedCauseError);
+
+  const throwingRow = gradientRow();
+  const boom = new Error('boom');
+  Object.defineProperty(throwingRow, 'stops', {
+    enumerable: true,
+    get() { throw boom; },
+  });
+  assert.throws(() => collectSideRowErrors('gradients', throwingRow), (err) => isTypedCauseError(err) && err.cause === boom);
+  assert.throws(() => collectSideRowErrors(revokedRow.proxy, gradientRow()), isTypedCauseError);
+
   const hostileTables = createSideTables();
   Object.defineProperty(hostileTables, 'gradients', {
     enumerable: true,
-    get() { throw new Error('boom'); },
+    get() { throw boom; },
   });
-  assert.doesNotThrow(() => collectSideTablesErrors(hostileTables));
-  assert.ok(collectSideTablesErrors(hostileTables).length > 0);
+  assert.throws(() => collectSideTablesErrors(hostileTables), (err) => isTypedCauseError(err) && err.cause === boom);
+  assert.throws(() => collectSideTablesErrors(revokedRow.proxy), isTypedCauseError);
+
   const cyclicTables = createSideTables();
   cyclicTables.gradients = cyclicArray;
-  assert.doesNotThrow(() => collectSideTablesErrors(cyclicTables));
   assert.ok(collectSideTablesErrors(cyclicTables).length > 0);
 });
 
