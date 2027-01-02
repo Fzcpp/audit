@@ -201,12 +201,18 @@ export function isCjkCodePoint(cp) {
 
 const PROHIBIT_START_SET = new Set(Array.from(LINE_BREAK_PROHIBIT_START).map((c) => c.codePointAt(0)));
 const PROHIBIT_END_SET = new Set(Array.from(LINE_BREAK_PROHIBIT_END).map((c) => c.codePointAt(0)));
+const PROHIBIT_START_BMP = new Uint8Array(0x10000);
+const PROHIBIT_END_BMP = new Uint8Array(0x10000);
+for (const cp of PROHIBIT_START_SET) if (cp < 0x10000) PROHIBIT_START_BMP[cp] = 1;
+for (const cp of PROHIBIT_END_SET) if (cp < 0x10000) PROHIBIT_END_BMP[cp] = 1;
 
 export function isProhibitLineStart(cp) {
+  if (typeof cp === 'number' && cp >= 0 && cp < 0x10000) return PROHIBIT_START_BMP[cp] === 1;
   return PROHIBIT_START_SET.has(cp);
 }
 
 export function isProhibitLineEnd(cp) {
+  if (typeof cp === 'number' && cp >= 0 && cp < 0x10000) return PROHIBIT_END_BMP[cp] === 1;
   return PROHIBIT_END_SET.has(cp);
 }
 
@@ -310,8 +316,9 @@ function isBreakBothCodePoint(cp) {
 }
 
 function isBreakAfterCodePoint(cp) {
-  for (let i = 0; i < BREAK_AFTER_RANGES.length; i += 1) {
-    const [lo, hi] = BREAK_AFTER_RANGES[i];
+  for (let i = 0, len = BREAK_AFTER_RANGES.length; i < len; i += 1) {
+    const range = BREAK_AFTER_RANGES[i];
+    const lo = range[0], hi = range[1];
     if (cp >= lo && cp <= hi) return true;
     if (cp < lo) return false;
   }
@@ -331,8 +338,9 @@ const BREAK_BEFORE_RANGES = Object.freeze([
 ]);
 
 function isBreakBeforeCodePoint(cp) {
-  for (let i = 0; i < BREAK_BEFORE_RANGES.length; i += 1) {
-    const [lo, hi] = BREAK_BEFORE_RANGES[i];
+  for (let i = 0, len = BREAK_BEFORE_RANGES.length; i < len; i += 1) {
+    const range = BREAK_BEFORE_RANGES[i];
+    const lo = range[0], hi = range[1];
     if (cp >= lo && cp <= hi) return true;
     if (cp < lo) return false;
   }
@@ -390,8 +398,9 @@ const NONSTARTER_RANGES = Object.freeze([
 ]);
 
 function isNonstarterCodePoint(cp) {
-  for (let i = 0; i < NONSTARTER_RANGES.length; i += 1) {
-    const [lo, hi] = NONSTARTER_RANGES[i];
+  for (let i = 0, len = NONSTARTER_RANGES.length; i < len; i += 1) {
+    const range = NONSTARTER_RANGES[i];
+    const lo = range[0], hi = range[1];
     if (cp >= lo && cp <= hi) return true;
     if (cp < lo) return false;
   }
@@ -469,11 +478,14 @@ function normalizeEnum(value, lookup) {
   return lookup.fallback;
 }
 
+function isValidPxNumber(n, allowNegative) {
+  return Number.isFinite(n) && (allowNegative || n >= 0);
+}
+
 function parsePxNumber(value, fontSizePx, fallback, allowMultiplier = false, allowNegative = false) {
-  const ok = (n) => Number.isFinite(n) && (allowNegative || n >= 0);
   if (value === undefined || value === null || value === '' || value === 'normal') return fallback;
   if (typeof value === 'number') {
-    if (!ok(value)) return fallback;
+    if (!isValidPxNumber(value, allowNegative)) return fallback;
     if (allowMultiplier && value > 0 && value < 4) return value * fontSizePx;
     return value;
   }
@@ -482,22 +494,22 @@ function parsePxNumber(value, fontSizePx, fallback, allowMultiplier = false, all
     if (!s || s === 'normal') return fallback;
     if (s.endsWith('px')) {
       const n = Number.parseFloat(s.slice(0, -2));
-      return ok(n) ? n : fallback;
+      return isValidPxNumber(n, allowNegative) ? n : fallback;
     }
     if (s.endsWith('rem')) {
       const n = Number.parseFloat(s.slice(0, -3));
-      return ok(n) ? n * 16 : fallback;
+      return isValidPxNumber(n, allowNegative) ? n * 16 : fallback;
     }
     if (s.endsWith('em')) {
       const n = Number.parseFloat(s.slice(0, -2));
-      return ok(n) ? n * fontSizePx : fallback;
+      return isValidPxNumber(n, allowNegative) ? n * fontSizePx : fallback;
     }
     if (s.endsWith('%')) {
       const n = Number.parseFloat(s.slice(0, -1));
-      return ok(n) ? (n / 100) * fontSizePx : fallback;
+      return isValidPxNumber(n, allowNegative) ? (n / 100) * fontSizePx : fallback;
     }
     const n = Number(s);
-    if (ok(n)) {
+    if (isValidPxNumber(n, allowNegative)) {
       if (allowMultiplier && n > 0 && n < 4) return n * fontSizePx;
       return n;
     }
@@ -553,16 +565,21 @@ export function applyTextTransform(text, textTransform) {
 }
 
 function whiteSpaceRewriteNeeded(str, mode) {
-  if (mode === 'pre' || mode === 'pre-wrap') return str.indexOf('\r') >= 0;
+  if (mode === 'pre' || mode === 'pre-wrap') return str.indexOf('\r') !== -1;
+  const keepNewline = mode === 'pre-line';
   let prevSpace = false;
-  for (let i = 0; i < str.length; i += 1) {
+  for (let i = 0, len = str.length; i < len; i += 1) {
     const code = str.charCodeAt(i);
-    if (code === 0x0d || code === 0x09 || code === 0x0b || code === 0x0c || code === 0x85) return true;
-    if (code === 0x0a && mode !== 'pre-line') return true;
-    if (code === 0x20) {
-      if (prevSpace) return true;
-      prevSpace = true;
+    if (code <= 0x20) {
+      if (code === 0x20) {
+        if (prevSpace) return true;
+        prevSpace = true;
+      } else {
+        if (code === 0x0d || code === 0x09 || code === 0x0b || code === 0x0c || (code === 0x0a && !keepNewline)) return true;
+        prevSpace = false;
+      }
     } else {
+      if (code === 0x85) return true;
       prevSpace = false;
     }
   }
@@ -587,19 +604,27 @@ function computeNormalizedWhiteSpace(str, mode) {
 }
 
 function normalizeWhiteSpaceText(rawText, mode) {
-  const str = rawText == null ? '' : String(rawText);
-  if (typeof rawText !== 'string' || rawText.length > SHORT_TEXT_CACHE_MAX_LENGTH) {
+  if (typeof rawText !== 'string') {
+    const str = rawText == null ? '' : String(rawText);
     return computeNormalizedWhiteSpace(str, mode);
   }
+  if (rawText.length > SHORT_TEXT_CACHE_MAX_LENGTH) {
+    return computeNormalizedWhiteSpace(rawText, mode);
+  }
+  if (!whiteSpaceRewriteNeeded(rawText, mode)) return rawText;
   const key = `${mode}\u0000${rawText}`;
   const cached = whiteSpaceShortCache.get(key);
   if (cached !== undefined) {
-    whiteSpaceShortCache.delete(key);
-    whiteSpaceShortCache.set(key, cached);
+    if (key !== whiteSpaceShortCacheLastKey) {
+      whiteSpaceShortCache.delete(key);
+      whiteSpaceShortCache.set(key, cached);
+      whiteSpaceShortCacheLastKey = key;
+    }
     return cached;
   }
-  const computed = computeNormalizedWhiteSpace(str, mode);
+  const computed = computeNormalizedWhiteSpace(rawText, mode);
   setShortTextCacheEntry(whiteSpaceShortCache, 1, key, computed, rawText.length);
+  whiteSpaceShortCacheLastKey = key;
   return computed;
 }
 
@@ -630,6 +655,7 @@ const SHORT_TEXT_CACHE_MAX_LENGTH = 512;
 const SHORT_TEXT_CACHE_CHAR_BUDGET = 262144;
 const textTransformShortCache = new Map();
 const whiteSpaceShortCache = new Map();
+let whiteSpaceShortCacheLastKey = null;
 const shortTextCacheChars = [0, 0];
 
 function setShortTextCacheEntry(cache, slot, key, value, textLength) {
@@ -1052,6 +1078,7 @@ export function clearTextLayoutMemoCaches() {
   layoutWrapMemoLastKey = null;
   textTransformShortCache.clear();
   whiteSpaceShortCache.clear();
+  whiteSpaceShortCacheLastKey = null;
   shortTextCacheChars[0] = 0;
   shortTextCacheChars[1] = 0;
   for (const reset of kernelMemoResets) reset();
@@ -1441,45 +1468,75 @@ function buildItems(plan, reader, letterSpacing, wordSpacing, kerning, preserveS
  * variation selectors, ZWJ sequences and surrogate pairs never split.
  * Throws TypeError for non-string text or a non-function resolver.
  */
+function pushClusterCodePoints(clusterText, codePoints) {
+  for (let j = 0, len = clusterText.length; j < len; j += 1) {
+    const unit = clusterText.charCodeAt(j);
+    if (unit >= 0xd800 && unit <= 0xdbff && j + 1 < len) {
+      const next = clusterText.charCodeAt(j + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        codePoints.push((unit - 0xd800) * 0x400 + (next - 0xdc00) + 0x10000);
+        j += 1;
+        continue;
+      }
+    }
+    codePoints.push(unit);
+  }
+}
+
+function flushFallbackCluster(text, clusterStart, end, clusterCp, resolveFontId, runs) {
+  const clusterText = text.slice(clusterStart, end);
+  const fontId = resolveFontId(clusterCp);
+  const last = runs.length > 0 ? runs[runs.length - 1] : null;
+  if (last && last.fontId === fontId) {
+    last.text += clusterText;
+    last.end = end;
+    pushClusterCodePoints(clusterText, last.codePoints);
+    return;
+  }
+  const codePoints = [];
+  pushClusterCodePoints(clusterText, codePoints);
+  runs.push({
+    text: clusterText,
+    start: clusterStart,
+    end,
+    codePoints,
+    fontId: fontId === undefined ? null : fontId,
+    runIndex: runs.length,
+  });
+}
+
 export function segmentFallbackRuns(text, resolveFontId) {
   if (typeof text !== 'string') throw new TypeError('segmentFallbackRuns: text must be a string');
   if (typeof resolveFontId !== 'function') throw new TypeError('segmentFallbackRuns: resolveFontId must be a function');
   const runs = [];
   const tracker = createGraphemeTracker();
+  const len = text.length;
   let index = 0;
   let clusterStart = 0;
-  let clusterCp = null;
-  const flushCluster = (end) => {
-    if (clusterCp === null) return;
-    const clusterText = text.slice(clusterStart, end);
-    const fontId = resolveFontId(clusterCp);
-    const last = runs.length > 0 ? runs[runs.length - 1] : null;
-    if (last && last.fontId === fontId) {
-      last.text += clusterText;
-      last.end = end;
-      for (const ch of clusterText) last.codePoints.push(ch.codePointAt(0));
-      return;
+  let clusterCp = -1;
+  while (index < len) {
+    const unit = text.charCodeAt(index);
+    let cp = unit;
+    let width = 1;
+    if (unit >= 0xd800 && unit <= 0xdbff && index + 1 < len) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = (unit - 0xd800) * 0x400 + (next - 0xdc00) + 0x10000;
+        width = 2;
+      }
     }
-    runs.push({
-      text: clusterText,
-      start: clusterStart,
-      end,
-      codePoints: Array.from(clusterText).map((ch) => ch.codePointAt(0)),
-      fontId: fontId === undefined ? null : fontId,
-      runIndex: runs.length,
-    });
-  };
-  for (const ch of text) {
-    const cp = ch.codePointAt(0);
-    const joined = tracker(cp);
-    if (!joined) {
-      flushCluster(index);
+    if (!tracker(cp)) {
+      if (clusterCp !== -1) {
+        flushFallbackCluster(text, clusterStart, index, clusterCp, resolveFontId, runs);
+      }
       clusterStart = index;
       clusterCp = cp;
     }
-    index += ch.length;
+    index += width;
   }
-  flushCluster(index);
+  if (clusterCp !== -1) {
+    flushFallbackCluster(text, clusterStart, index, clusterCp, resolveFontId, runs);
+  }
   return runs;
 }
 
@@ -1487,38 +1544,23 @@ export function segmentFallbackRuns(text, resolveFontId) {
 // 展开到下一个 tab-stop 倍数处（恰在制表位上时再前进一步；pen 恰为 0 时步进一个完整 stop 宽）。
 // 制表位只依赖行内位置（与 options 行首 x 无关），故在建行时以 rawLine 项序逐项重排：每项步进
 // = resolvedBase + kern（首项 0）+ spacingAfter*letterSpacing + wordSep*wordSpacing，与非 tab 路径同口径。
-// 实现为数组回写：pairs 为 [itemIndex, resolvedBase]，调用方按返回的 pen 推进自身游标。
+// 单遍扫描内就地回写已决 tab 的 baseAdvance 并同步推进 pen（无需临时 pairs 数组，浮点累加顺序不变）。
 function resolveTabAdvances(items, start, contentEnd, tabSizePx, letterSpacing, wordSpacing) {
   let pen = 0;
-  const pairs = [];
   for (let i = start; i < contentEnd; i += 1) {
     const it = items[i];
     if (it.kind === 'hard-break') break;
-    if (it.cp === 0x09 && preserveTabItem(it)) {
+    const kern = i > start ? it.kern : 0;
+    const spacing = (it.spacingAfter ? letterSpacing : 0) + (it.wordSep ? wordSpacing : 0);
+    if (it.cp === 0x09 && it.baseAdvance === undefined) {
       const next = (Math.floor(pen / tabSizePx) + 1) * tabSizePx;
       const resolved = next - pen;
-      pairs.push([i, resolved]);
-      pen += resolved
-        + (i > start ? it.kern : 0)
-        + (it.spacingAfter ? letterSpacing : 0)
-        + (it.wordSep ? wordSpacing : 0);
+      it.baseAdvance = resolved;
+      pen += resolved + kern + spacing;
       continue;
     }
-    pen += (it.baseAdvance === undefined ? 0 : it.baseAdvance)
-      + (i > start ? it.kern : 0)
-      + (it.spacingAfter ? letterSpacing : 0)
-      + (it.wordSep ? wordSpacing : 0);
+    pen += (it.baseAdvance === undefined ? 0 : it.baseAdvance) + kern + spacing;
   }
-  for (const [idx, val] of pairs) items[idx].baseAdvance = val;
-  return pairs;
-}
-
-function preserveTabItem(it) {
-  return it.cp === 0x09 && it.baseAdvance === undefined;
-}
-
-function isTabPending(it) {
-  return !!it && it.cp === 0x09 && it.baseAdvance === undefined;
 }
 
 function isEmojiCodePoint(cp) {
@@ -2414,6 +2456,66 @@ export function breakOpportunities(text, options = {}) {
   return { text: normalized, preserveSpaces, opportunities };
 }
 
+function emptyWrapLine(endKind = 'paragraph-end') {
+  return { text: '', width: 0, glyphs: [], endKind };
+}
+
+function segmentFallbackRunsForReader(text, reader) {
+  const runs = [];
+  const tracker = createGraphemeTracker();
+  const len = text.length;
+  let index = 0;
+  let clusterStart = 0;
+  let clusterCp = -1;
+  while (index < len) {
+    const unit = text.charCodeAt(index);
+    let cp = unit;
+    let width = 1;
+    if (unit >= 0xd800 && unit <= 0xdbff && index + 1 < len) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = (unit - 0xd800) * 0x400 + (next - 0xdc00) + 0x10000;
+        width = 2;
+      }
+    }
+    if (!tracker(cp)) {
+      if (clusterCp !== -1) {
+        pushReaderCluster(text, clusterStart, index, clusterCp, reader, runs);
+      }
+      clusterStart = index;
+      clusterCp = cp;
+    }
+    index += width;
+  }
+  if (clusterCp !== -1) {
+    pushReaderCluster(text, clusterStart, index, clusterCp, reader, runs);
+  }
+  return runs;
+}
+
+function pushReaderCluster(text, clusterStart, end, clusterCp, reader, runs) {
+  const clusterText = text.slice(clusterStart, end);
+  const resolvedId = reader.getFontId(clusterCp);
+  const fontId = resolvedId === undefined ? null : resolvedId;
+  const last = runs.length > 0 ? runs[runs.length - 1] : null;
+  if (last && last.fontId === fontId) {
+    last.text += clusterText;
+    last.end = end;
+    pushClusterCodePoints(clusterText, last.codePoints);
+    return;
+  }
+  const codePoints = [];
+  pushClusterCodePoints(clusterText, codePoints);
+  runs.push({
+    text: clusterText,
+    start: clusterStart,
+    end,
+    codePoints,
+    fontId,
+    runIndex: runs.length,
+  });
+}
+
 function computeLayoutWrapCore({
   normalized,
   reader,
@@ -2434,22 +2536,8 @@ function computeLayoutWrapCore({
   const items = buildItems(plan, reader, letterSpacing, wordSpacing, includeKerning, preserveSpaces, tabStops, tabularNumeric);
   const sameCluster = plan.sameCluster;
   const n = plan.n;
-
-  const lineStartPos = (start) => {
-    let s = start;
-    if (trimEdgeSpaces) {
-      while (s < n && items[s].kind === 'space') s += 1;
-    }
-    return s;
-  };
-
-  const lineEndInfo = (start, rawEnd, isHard) => {
-    let end = isHard ? rawEnd - 1 : rawEnd;
-    if (trimEdgeSpaces) {
-      while (end > start && items[end - 1].kind === 'space') end -= 1;
-    }
-    return end;
-  };
+  const kindCol = plan.kind;
+  const cpCol = plan.cp;
 
   // 行内从 start 起逐 item 累加（首字 kern 为 0，不含跨行 kern）；空格 / 制表符 / 词分隔符按 spacingAfter + wordSep 叠加。
   // prefixWidth[k] = items[start..k) 的行内宽度和，累加顺序与逐 item 求和一致（浮点结果逐位相同），
@@ -2468,16 +2556,17 @@ function computeLayoutWrapCore({
 
   // 行尾禁则回退 / 空白断点的 O(1) 查表与每个边界的软折行机会均只依赖文本结构，
   // 随 plan 缓存复用（计算口径见 computeItemPlan）。
-  const { safeEndBefore, prevNonSpaceBefore, openingClusterStart, nextNonSpaceFrom, breakable } = plan;
+  const { safeEndBefore, prevNonSpaceBefore, openingClusterStart, breakable } = plan;
 
   let rawLines = [];
   // endKind 记录本行收尾方式供 justify 判定段落末行（CSS Text 3 §7.3）：
   // 'soft-wrap' 软折行（下一行同段续行，可拉伸）；'hard-break' 硬换行前（段落末行，不拉伸）；
   // 'paragraph-end' 文本/段尾收尾（不拉伸）。空行按其后续硬换行计 'hard-break'。
-  const emptyLine = (endKind = 'paragraph-end') => ({ text: '', width: 0, glyphs: [], endKind });
+  const lineWrapEps = wrapLimit + WRAP_WIDTH_EPSILON_PX;
+  const advanceReader = reader.getAdvance;
 
   if (n === 0) {
-    rawLines.push(emptyLine());
+    rawLines.push(emptyWrapLine());
   } else {
     let pos = 0;
     let needTrailingLine = false;
@@ -2485,15 +2574,18 @@ function computeLayoutWrapCore({
     while (pos < n && guard <= n + 2) {
       guard += 1;
       needTrailingLine = false;
-      const start = lineStartPos(pos);
+      let start = pos;
+      if (trimEdgeSpaces) {
+        while (start < n && kindCol[start] === 1) start += 1;
+      }
       if (start >= n) {
         // 剩余 item 全是被裁掉的可折叠空格：若它们紧跟在已消费的 hard-break 之后，这一行是空行（仍占一行高度）。
-        if (pos > 0 && items[pos - 1].kind === 'hard-break') needTrailingLine = true;
+        if (pos > 0 && kindCol[pos - 1] === 2) needTrailingLine = true;
         break;
       }
 
-      if (items[start].kind === 'hard-break') {
-        rawLines.push(emptyLine('hard-break'));
+      if (kindCol[start] === 2) {
+        rawLines.push(emptyWrapLine('hard-break'));
         pos = start + 1;
         needTrailingLine = true;
         continue;
@@ -2501,9 +2593,12 @@ function computeLayoutWrapCore({
 
       if (!canWrap || wrapLimit === Infinity) {
         let end = start;
-        while (end < n && items[end].kind !== 'hard-break') end += 1;
-        const hard = end < n && items[end].kind === 'hard-break';
-        const contentEnd = lineEndInfo(start, hard ? end + 1 : end, hard);
+        while (end < n && kindCol[end] !== 2) end += 1;
+        const hard = end < n;
+        let contentEnd = end;
+        if (trimEdgeSpaces) {
+          while (contentEnd > start && kindCol[contentEnd - 1] === 1) contentEnd -= 1;
+        }
         rawLines.push(buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, reader, false, hard ? 'hard-break' : 'paragraph-end', tabStops, tabSizePx));
         pos = hard ? end + 1 : n;
         needTrailingLine = hard;
@@ -2519,11 +2614,15 @@ function computeLayoutWrapCore({
       let firstOpportunity = -1;
       // 仅紧急回退使用：合法禁则断点都放不下时，放宽行尾禁则的断点（开括号可留行尾），仅当该断点宽度放得下才记录
       let relaxedBestOpportunity = -1;
+      let shyAdvance = -1;
       prefixWidth[start] = 0;
       for (let i = start; i < n; i += 1) {
-        if (items[i].kind === 'hard-break') {
-          const contentEnd = lineEndInfo(start, i + 1, true);
-          if (prefixWidth[contentEnd] <= wrapLimit + WRAP_WIDTH_EPSILON_PX) {
+        if (kindCol[i] === 2) {
+          let contentEnd = i;
+          if (trimEdgeSpaces) {
+            while (contentEnd > start && kindCol[contentEnd - 1] === 1) contentEnd -= 1;
+          }
+          if (prefixWidth[contentEnd] <= lineWrapEps) {
             chosenEnd = contentEnd;
             nextPos = i + 1;
           }
@@ -2533,7 +2632,7 @@ function computeLayoutWrapCore({
         // （不回写 items，避免上一行试探扫描把本行 tab 钉死在错误 pen 上，如 '字（\t字'）；
         // 决行后由 buildRawLine 的 resolveTabAdvances 按行内 pen 一次定案并回写。
         let stepBase = items[i].baseAdvance;
-        if (tabStops && isTabPending(items[i])) {
+        if (tabStops && cpCol[i] === 0x09 && stepBase === undefined) {
           const nextStop = (Math.floor(prefixWidth[i] / tabSizePx) + 1) * tabSizePx;
           stepBase = nextStop - prefixWidth[i];
         }
@@ -2541,14 +2640,17 @@ function computeLayoutWrapCore({
           + (items[i].spacingAfter ? letterSpacing : 0) + (items[i].wordSep ? wordSpacing : 0);
         // 软连字符行尾显形时宽度按 U+002D 真实 advance 计：断行宽度探针须与最终排出宽度一致，
         // 否则带 30px 连字符的窄容器会误选该断点并排出超宽行（M748）。
-        if (items[i].cp === 0x00ad) {
-          const hyphAdv = Math.max(0, Number(reader.getAdvance(0x2d)) || 0);
-          prefixWidth[i + 1] += hyphAdv;
+        if (cpCol[i] === 0x00ad) {
+          if (shyAdvance < 0) shyAdvance = Math.max(0, Number(advanceReader(0x2d)) || 0);
+          prefixWidth[i + 1] += shyAdvance;
         }
         const isLastItem = i === n - 1;
         if (!isLastItem && breakable[i] !== 1) continue;
         const rawEnd = isLastItem ? n : i + 1;
-        const trimmedEnd = lineEndInfo(start, rawEnd, false);
+        let trimmedEnd = rawEnd;
+        if (trimEdgeSpaces) {
+          while (trimmedEnd > start && kindCol[trimmedEnd - 1] === 1) trimmedEnd -= 1;
+        }
         // 行尾禁则：开括号不能留在上一行行尾——把断点回退到尾部开括号（及其前空白）之前，
         // 即把开括号连同后续内容拉到下一行；段落末尾（isLastItem）允许以开括号收尾。
         // 查表 O(1)：trim 模式取最后一个非空白非开括号字符之后；pre-wrap 跳过尾随空白看有效末字符，
@@ -2560,7 +2662,7 @@ function computeLayoutWrapCore({
             strictEnd = safe > start ? safe : start;
           } else {
             const j = prevNonSpaceBefore[trimmedEnd];
-            if (j >= start && isProhibitLineEnd(items[j].cp)) {
+            if (j >= start && isProhibitLineEnd(cpCol[j])) {
               const cs = openingClusterStart[j];
               strictEnd = cs > start ? cs : start;
             }
@@ -2570,7 +2672,7 @@ function computeLayoutWrapCore({
         if (strictEnd > start) {
           const w = prefixWidth[strictEnd];
           if (firstOpportunity < 0) firstOpportunity = strictEnd;
-          if (w <= wrapLimit + WRAP_WIDTH_EPSILON_PX) {
+          if (w <= lineWrapEps) {
             bestOpportunity = strictEnd;
           }
         } else if (pulled && trimmedEnd > start && firstOpportunity < 0) {
@@ -2580,10 +2682,10 @@ function computeLayoutWrapCore({
         if (pulled && trimmedEnd > start) {
           // 合法断点被回退到开括号之前（或开括号就在行首）：保留未回退断点作为紧急回退候选
           const w = prefixWidth[trimmedEnd];
-          if (w <= wrapLimit + WRAP_WIDTH_EPSILON_PX) relaxedBestOpportunity = trimmedEnd;
+          if (w <= lineWrapEps) relaxedBestOpportunity = trimmedEnd;
         }
         if (isLastItem) break;
-        if (allStepsNonNegative && prefixWidth[trimmedEnd] > wrapLimit + WRAP_WIDTH_EPSILON_PX) {
+        if (allStepsNonNegative && prefixWidth[trimmedEnd] > lineWrapEps) {
           // 步进全部非负时后续 trimmedEnd 只会更宽；strictEnd 单调不减，后续不可能再出现
           // 更晚且放得下的合法/紧急断点（同一 strictEnd 也不算更优），立即结束扫描避免 O(n^2)/O(n^3)。
           break;
@@ -2597,8 +2699,8 @@ function computeLayoutWrapCore({
         else if (firstOpportunity > start) {
           // 软连字符收尾的首机会若排出宽度（含显形连字符）超限则整段保留一行，
           // 不把过宽连字符行当唯一出口（M748）；其余首机会沿用既有溢出兜底语义不变。
-          const shyEnd = items[firstOpportunity - 1] && items[firstOpportunity - 1].cp === 0x00ad;
-          if (!shyEnd || prefixWidth[firstOpportunity] <= wrapLimit + WRAP_WIDTH_EPSILON_PX) target = firstOpportunity;
+          const shyEnd = cpCol[firstOpportunity - 1] === 0x00ad;
+          if (!shyEnd || prefixWidth[firstOpportunity] <= lineWrapEps) target = firstOpportunity;
         }
 
         if (target > start) {
@@ -2610,12 +2712,12 @@ function computeLayoutWrapCore({
             // 若标点之后又隔着可折叠空格还有禁则标点（如 "世 ！ )"），同样继续拉回，避免裁剪空格后下一行以禁则开头。
             // nextPos 始终只前进到 chosenEnd（跳过空格 + 已并入本行的标点），绝不跳过未输出字符。
             for (;;) {
-              while (nextPos < n && items[nextPos].kind === 'space') nextPos += 1;
-              if (nextPos < n && items[nextPos].kind !== 'hard-break' && (isProhibitLineStart(items[nextPos].cp) || isNonstarterCodePoint(items[nextPos].cp))) {
+              while (nextPos < n && kindCol[nextPos] === 1) nextPos += 1;
+              if (nextPos < n && kindCol[nextPos] !== 2 && (isProhibitLineStart(cpCol[nextPos]) || isNonstarterCodePoint(cpCol[nextPos]))) {
                 // 拉回整个字素簇（标点 + 尾随组合记号如 ，\u0301），绝不把组合记号留在下一行行首。
                 do {
                   nextPos += 1;
-                } while (nextPos < n && items[nextPos].kind !== 'hard-break' && sameCluster[nextPos - 1]);
+                } while (nextPos < n && kindCol[nextPos] !== 2 && sameCluster[nextPos - 1]);
                 chosenEnd = nextPos;
                 continue;
               }
@@ -2623,13 +2725,16 @@ function computeLayoutWrapCore({
             }
             // 拉回后 nextPos 可能停在本段末尾的硬换行上（中间隔着被裁掉的可折叠空格）：
             // 直接消费这个硬换行让本行在此结束，避免下一轮把同一个硬换行再当成新行起点生成幻影空行。
-            if (nextPos < n && items[nextPos].kind === 'hard-break') nextPos += 1;
+            if (nextPos < n && kindCol[nextPos] === 2) nextPos += 1;
           }
         } else {
           let end = start;
-          while (end < n && items[end].kind !== 'hard-break') end += 1;
-          const hard = end < n && items[end].kind === 'hard-break';
-          chosenEnd = lineEndInfo(start, hard ? end + 1 : end, hard);
+          while (end < n && kindCol[end] !== 2) end += 1;
+          const hard = end < n;
+          chosenEnd = end;
+          if (trimEdgeSpaces) {
+            while (chosenEnd > start && kindCol[chosenEnd - 1] === 1) chosenEnd -= 1;
+          }
           nextPos = hard ? end + 1 : n;
         }
       }
@@ -2642,32 +2747,24 @@ function computeLayoutWrapCore({
       if (nextPos < chosenEnd) nextPos = chosenEnd;
       if (nextPos <= pos) nextPos = pos + 1;
       // 软折行行尾且末字素簇以软连字符收尾才显形（段末/硬换行前不显形）。
-      const endsSoftWrap = chosenEnd < n
-        && items[chosenEnd] && items[chosenEnd].kind !== 'hard-break'
-        && items[chosenEnd - 1] && items[chosenEnd - 1].cp === 0x00ad;
+      const endsSoftWrap = chosenEnd < n && kindCol[chosenEnd] !== 2 && cpCol[chosenEnd - 1] === 0x00ad;
       // 本行收尾种类（justify 段落末行判定）：刚消费的 item 是硬换行 => 'hard-break'；
       // 之后还有同段内容 => 'soft-wrap'；已到文本末尾 => 'paragraph-end'。
-      const endedAtHardBreak = nextPos > 0 && nextPos <= n && items[nextPos - 1] && items[nextPos - 1].kind === 'hard-break';
+      const endedAtHardBreak = nextPos > 0 && kindCol[nextPos - 1] === 2;
       const lineEndKind = endedAtHardBreak ? 'hard-break' : (nextPos < n ? 'soft-wrap' : 'paragraph-end');
       rawLines.push(buildRawLine(items, start, chosenEnd, letterSpacing, wordSpacing, reader, endsSoftWrap, lineEndKind, tabStops, tabSizePx));
       needTrailingLine = endedAtHardBreak;
       pos = nextPos;
     }
-    if (needTrailingLine) rawLines.push(emptyLine());
+    if (needTrailingLine) rawLines.push(emptyWrapLine());
   }
 
-  if (rawLines.length === 0) rawLines.push(emptyLine());
+  if (rawLines.length === 0) rawLines.push(emptyWrapLine());
 
   // M913 exposed runs (only for fallback-capable providers): grapheme-safe
   // grouping by per-code-point fontId over the normalized visual text.
   // Provider-less glyphs keep the legacy shape (no `runs`, no per-glyph fontId).
-  let fallbackRuns;
-  if (reader.getFontId) {
-    fallbackRuns = segmentFallbackRuns(normalized, (cp) => {
-      const fontId = reader.getFontId(cp);
-      return fontId === undefined ? null : fontId;
-    });
-  }
+  const fallbackRuns = reader.getFontId ? segmentFallbackRunsForReader(normalized, reader) : undefined;
   return { rawLines, fallbackRuns };
 }
 
@@ -2681,6 +2778,8 @@ function copyObjectWith(source, key, value) {
   out[key] = value;
   return out;
 }
+
+const HIDDEN_GLYPH_DESCRIPTOR = Object.freeze({ value: true, enumerable: false, writable: true, configurable: true });
 
 export function layoutText(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -2814,6 +2913,7 @@ export function layoutText(options = {}) {
     : (Number.isFinite(fixedWidth) && fixedWidth >= 0 ? Math.max(contentWidth, fixedWidth) : contentWidth);
 
   const lines = new Array(rawLines.length);
+  let glyphCount = 0;
   for (let lineIndex = 0; lineIndex < rawLines.length; lineIndex += 1) {
     const rl = rawLines[lineIndex];
     const lineTop = lineIndex * lineHeightPx;
@@ -2847,18 +2947,18 @@ export function layoutText(options = {}) {
     let justifyExtra = 0;
     let justifyCount = 0;
     let justifyLastEligible = -1;
+    const rawGlyphs = rl.glyphs;
     if (canJustify) {
-      for (let gi = rl.glyphs.length - 1; gi >= 0; gi -= 1) {
-        if (!rl.glyphs[gi].justifySpace) { justifyLastEligible = gi; break; }
+      for (let gi = rawGlyphs.length - 1; gi >= 0; gi -= 1) {
+        if (!rawGlyphs[gi].justifySpace) { justifyLastEligible = gi; break; }
       }
       for (let gi = 0; gi <= justifyLastEligible; gi += 1) {
-        if (rl.glyphs[gi].justifySpace) justifyCount += 1;
+        if (rawGlyphs[gi].justifySpace) justifyCount += 1;
       }
       if (justifyCount > 0 && alignWidth > rl.width) justifyExtra = (alignWidth - rl.width) / justifyCount;
     }
-
-    const rawGlyphs = rl.glyphs;
     const glyphs = new Array(rawGlyphs.length);
+    glyphCount += rawGlyphs.length;
     let penX = xOffset;
     const hasJustify = justifyExtra > 0;
     for (let gi = 0; gi < rawGlyphs.length; gi += 1) {
@@ -2876,7 +2976,7 @@ export function layoutText(options = {}) {
       penX += g.advancePx + extra;
       if (extra > 0) glyph.justifyExtra = extra;
       if (g.hidden) {
-        Object.defineProperty(glyph, 'hidden', { value: true, enumerable: false, writable: true, configurable: true });
+        Object.defineProperty(glyph, 'hidden', HIDDEN_GLYPH_DESCRIPTOR);
       }
       glyphs[gi] = glyph;
     }
@@ -2897,8 +2997,7 @@ export function layoutText(options = {}) {
     lines[lineIndex] = lineObj;
   }
 
-  let glyphCount = 0;
-  for (let li = 0; li < lines.length; li += 1) glyphCount += lines[li].glyphs.length;
+
 
   const rectHeight = lines.length * lineHeightPx;
   const result = {
