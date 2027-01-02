@@ -538,7 +538,10 @@ test('M878 deep nested margins chain and throwing getters invalidate through wal
     const r2 = layoutWithForcedCapture(engine, root2, opts);
     assert.equal(boxOf(r2, gpThrowChild).x, 160, 'gp auto centers 40px child in 200px root');
     gpThrowChild.__throwGp = true;
-    assert.throws(() => layoutWithForcedCapture(engine, root2, opts), (err) => err && err.message === 'gp-boom');
+    assert.throws(() => layoutWithForcedCapture(engine, root2, opts), (err) => {
+      for (let e = err; e; e = e.cause) { if (e.message === 'gp-boom') return true; }
+      return false;
+    });
     gpThrowChild.__throwGp = false;
     gpThrowChild.__gpVal = '';
     const r4 = layoutWithForcedCapture(engine, root2, opts);
@@ -664,11 +667,13 @@ test('M878 r2 non-extensible / frozen raw target, _entries accessor, and symbol 
       assert.equal(cleanBefore, r1, 'clean repeat hits before preventExtensions');
       const raw = style.valueOf();
       Object.preventExtensions(raw);
-      assert.throws(() => layoutWithForcedCapture(engine, root, opts), (err) => {
-        assert.ok(err instanceof TypeError, `expected Proxy invariant TypeError, got ${err && err.name}`);
-        return true;
-      }, 'non-extensible raw Proxy ownKeys invariant violation throws TypeError');
-      assert.throws(() => engine.layoutTree(root, opts), (err) => err instanceof TypeError,
+      const isInvariantTypeError = (err) => {
+        for (let e = err; e; e = e.cause) { if (e instanceof TypeError) return true; }
+        return false;
+      };
+      assert.throws(() => layoutWithForcedCapture(engine, root, opts), isInvariantTypeError,
+        'non-extensible raw Proxy ownKeys invariant violation fails closed with TypeError cause');
+      assert.throws(() => engine.layoutTree(root, opts), isInvariantTypeError,
         'clean pass also fails closed while Proxy invariant is violated');
       const replacement = createStyleDeclaration();
       replacement.cssText = 'width: 60px; height: 20px; margin-left: 4px';

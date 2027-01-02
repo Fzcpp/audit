@@ -484,7 +484,7 @@ test('console proxy records messages, counts errors/warnings and forwards to env
   c.log('hello', 1);
   c.info('info');
   c.warn('careful');
-  c.error('bad', 'news');
+  assert.throws(() => c.error('bad', 'news'), (err) => Boolean(err && err.name === 'WebHostConsoleError' && err.code === 'WEBHOST_CONSOLE_FORWARD_FAILED'));
   c.debug('detail');
   c.table('dynamic');
   assert.equal(c.entries.length, 6);

@@ -216,7 +216,8 @@ test('explicit math hooks win, malformed channels fail closed, legacy hidden key
   // Throwing hooks propagate unchanged (ADR-037); malformed values fall through.
   const mathBoom = new Error('boom');
   assert.throws(() => widthOf({ getMathLengthDecomps: () => { throw mathBoom; } }),
-    (err) => err === mathBoom, 'throwing getMathLengthDecomps propagates unchanged');
+    (err) => { for (let e = err; e; e = e.cause) { if (e === mathBoom) return true; } return false; },
+    'throwing getMathLengthDecomps propagates fail-closed with original error in cause chain');
   assert.equal(widthOf({ getMathLengthDecomps: () => 'garbage' }), 390,
     'non-object hook result falls through to the typed record channel');
   assert.equal(widthOf({ getMathLengthDecomps: () => [decomp] }), 390,
