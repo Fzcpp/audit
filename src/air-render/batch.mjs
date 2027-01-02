@@ -5188,6 +5188,9 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
   const hasGradTableFor = typeof optGradTableFor === 'function';
   const hasGradTables = optGradTables != null;
   const hasOptScissor = optScissor !== undefined;
+  const texturesKind = !hasTextures ? 0 : (Array.isArray(optTextures) || ArrayBuffer.isView(optTextures)) ? 1 : (typeof optTextures === 'function' ? 2 : (optTextures instanceof Map ? 3 : 4));
+  const programsKind = !hasPrograms ? 0 : (Array.isArray(optPrograms) || ArrayBuffer.isView(optPrograms)) ? 1 : (typeof optPrograms === 'function' ? 2 : (optPrograms instanceof Map ? 3 : 4));
+  const gradTablesKind = !hasGradTables ? 0 : (Array.isArray(optGradTables) || ArrayBuffer.isView(optGradTables)) ? 1 : (typeof optGradTables === 'function' ? 2 : (optGradTables instanceof Map ? 3 : 4));
 
   let open = null;
   for (let i = 0; i < count; i += 1) {
@@ -5195,6 +5198,7 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     const kind = Math.round(data[base + OFF_PARAMS]);
     const texPage = data[base + OFF_PARAMS + 1];
     const auxHandle = data[base + OFF_PARAMS + 2];
+    const flagsRounded = Math.round(data[base + OFF_FLAGS_FIELD]);
     const rawMeta = hasMetaArray ? optMeta[i] : undefined;
     const m = rawMeta && typeof rawMeta === 'object' ? rawMeta : undefined;
 
@@ -5204,7 +5208,11 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     } else if (hasResolveProgram) {
       programRef = optResolveProgram(kind, i, data, base);
     } else if (hasPrograms) {
-      const p = lookupTable(optPrograms, kind);
+      let p;
+      if (programsKind === 1) p = Number.isInteger(kind) && kind >= 0 ? optPrograms[kind] : undefined;
+      else if (programsKind === 2) p = optPrograms(kind);
+      else if (programsKind === 3) p = optPrograms.get(kind);
+      else p = lookupTable(optPrograms, kind);
       programRef = p !== undefined ? p : optProgram;
     } else {
       programRef = optProgram;
@@ -5229,7 +5237,11 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
       texHandle = directTexture;
       textureKey = explicitKey !== undefined ? explicitKey : directTexture;
     } else if (hasTextures) {
-      const raw = lookupTable(optTextures, texPage);
+      let raw;
+      if (texturesKind === 1) raw = Number.isInteger(texPage) && texPage >= 0 ? optTextures[texPage] : undefined;
+      else if (texturesKind === 2) raw = optTextures(texPage);
+      else if (texturesKind === 3) raw = optTextures.get(texPage);
+      else raw = lookupTable(optTextures, texPage);
       const unwrapped = unwrapTextureHandle(raw);
       if (unwrapped !== undefined && unwrapped !== null) {
         texHandle = unwrapped;
@@ -5249,7 +5261,11 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     } else if (hasGradTableFor) {
       gradTableRef = optGradTableFor({ index: i, kind, texturePage: texPage, auxHandle, base });
     } else if (hasGradTables && (kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD || kind === CONIC_GRAD_KIND) && auxHandle >= 0) {
-      const g = lookupTable(optGradTables, auxHandle);
+      let g;
+      if (gradTablesKind === 1) g = Number.isInteger(auxHandle) && auxHandle >= 0 ? optGradTables[auxHandle] : undefined;
+      else if (gradTablesKind === 2) g = optGradTables(auxHandle);
+      else if (gradTablesKind === 3) g = optGradTables.get(auxHandle);
+      else g = lookupTable(optGradTables, auxHandle);
       gradTableRef = g !== undefined ? g : optGradTable;
     } else {
       gradTableRef = optGradTable;
@@ -5259,11 +5275,11 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     const scissor = m && m.scissor !== undefined ? m.scissor : (hasOptScissor ? optScissor : null);
       // M820: glyph gradient fills sample the same grad table.
       const isGradient = kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD || kind === CONIC_GRAD_KIND
-        || ((Math.round(data[base + OFF_FLAGS_FIELD]) & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL) !== 0);
+        || ((flagsRounded & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL) !== 0);
     // M788: clip slots are per-instance shader state (flat varying), so
     // instances with different slots merge freely; the batch flag only
     // tells the renderer to bind the clip data texture for this batch.
-    const hasClip = (Math.round(data[base + OFF_FLAGS_FIELD]) & INSTANCE_FLAGS.CLIP_PATH) !== 0;
+    const hasClip = (flagsRounded & INSTANCE_FLAGS.CLIP_PATH) !== 0;
 
     // M1086: kinds that never sample uTexture (BOX, gradients, border strips,
     // shadow/outline copies) merge across texture pages and across an open
@@ -5273,7 +5289,7 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     // as do instances with an explicit texture/textureKey constraint. Textured
     // instances with no resolvable handle keep the exact baseline binding
     // predicate so missing-texture throw/skip stays fail-closed.
-    const needsTextureBinding = isTexturedRenderKind(kind)
+    const needsTextureBinding = (kind >= 4 && kind <= 9)
       || directTexture !== undefined
       || explicitKey !== undefined;
     const currentTexHandle = texHandle == null ? null : texHandle;
