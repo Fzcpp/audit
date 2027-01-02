@@ -644,6 +644,7 @@ const ITEM_PLAN_CACHE_CHAR_BUDGET = 262144;
 const itemPlanCaches = [new Map(), new Map()]; // [0] trim-edge modes, [1] pre/pre-wrap
 const itemPlanCacheChars = [0, 0];
 const itemPlanLastKeys = [null, null];
+const itemPlanLastValues = [undefined, undefined];
 
 // Bounded caches for pure short-text preprocessing (applyTextTransform and
 // normalizeWhiteSpaceText). Both are deterministic functions of (text, mode)
@@ -753,8 +754,23 @@ function createKernelMemoCache() {
 }
 
 function cloneKernelMeasureResult(result) {
-  return { ...result, advances: result.advances.slice() };
+  return {
+    advances: result.advances.slice(),
+    ascent: result.ascent,
+    descent: result.descent,
+    normalLineHeight: result.normalLineHeight,
+    lineAscent: result.lineAscent,
+    lineBoxHeight: result.lineBoxHeight,
+    xHeight: result.xHeight,
+  };
 }
+
+const MEASURE_KEY_BUFFER = new ArrayBuffer(40);
+const measureKeyI32 = new Int32Array(MEASURE_KEY_BUFFER);
+const measureKeyF32 = new Float32Array(MEASURE_KEY_BUFFER);
+const measureKeyU16 = new Uint16Array(MEASURE_KEY_BUFFER);
+const measureKeyTabF64 = new Float64Array(1);
+const measureKeyTabU16 = new Uint16Array(measureKeyTabF64.buffer);
 
 // Bounded memo of layoutText's pure wrapping core: the raw per-line ranges +
 // glyph geometry (advances, relative x, line text) and the fallback runs.
@@ -989,8 +1005,12 @@ function buildLayoutWrapMemoKey(
 }
 
 let layoutWrapMemoLastKey = null;
+let layoutWrapMemoLastEntry;
 
 function getLayoutWrapMemo(key) {
+  if (key === layoutWrapMemoLastKey && layoutWrapMemoLastEntry !== undefined) {
+    return layoutWrapMemoLastEntry;
+  }
   const entry = layoutWrapMemo.get(key);
   if (entry === undefined) return undefined;
   if (key !== layoutWrapMemoLastKey) {
@@ -998,6 +1018,7 @@ function getLayoutWrapMemo(key) {
     layoutWrapMemo.set(key, entry);
     layoutWrapMemoLastKey = key;
   }
+  layoutWrapMemoLastEntry = entry;
   return entry;
 }
 
@@ -1051,15 +1072,20 @@ function setLayoutWrapMemo(key, rawLines, fallbackRuns, textLength) {
     if (oldestKey === undefined) break;
     const oldest = layoutWrapMemo.get(oldestKey);
     layoutWrapMemo.delete(oldestKey);
-    if (oldestKey === layoutWrapMemoLastKey) layoutWrapMemoLastKey = null;
+    if (oldestKey === layoutWrapMemoLastKey) {
+      layoutWrapMemoLastKey = null;
+      layoutWrapMemoLastEntry = undefined;
+    }
     layoutWrapMemoChars -= oldest.chars;
   }
-  layoutWrapMemo.set(key, {
+  const entry = {
     rawLines: freezeRawLines(rawLines),
     fallbackRuns: fallbackRuns === undefined ? undefined : freezeFallbackRuns(cloneFallbackRuns(fallbackRuns)),
     chars: length,
-  });
+  };
+  layoutWrapMemo.set(key, entry);
   layoutWrapMemoLastKey = key;
+  layoutWrapMemoLastEntry = entry;
   layoutWrapMemoChars += length;
 }
 
@@ -1072,10 +1098,13 @@ export function clearTextLayoutMemoCaches() {
   for (let slot = 0; slot < itemPlanCaches.length; slot += 1) {
     itemPlanCaches[slot].clear();
     itemPlanCacheChars[slot] = 0;
+    itemPlanLastKeys[slot] = null;
+    itemPlanLastValues[slot] = undefined;
   }
   layoutWrapMemo.clear();
   layoutWrapMemoChars = 0;
   layoutWrapMemoLastKey = null;
+  layoutWrapMemoLastEntry = undefined;
   textTransformShortCache.clear();
   whiteSpaceShortCache.clear();
   whiteSpaceShortCacheLastKey = null;
@@ -1137,48 +1166,32 @@ function computeItemPlan(normalizedText, preserveSpaces) {
   // A\u200BB 与 AB 同为两簇；letterSpacing 加在该簇最后一个可见字符上（即原顺序中簇内最后一个非忽略 item）。
   const sameCluster = new Uint8Array(n > 0 ? n - 1 : 0);
   const adjTracker = createGraphemeTracker();
-  let adjPrevCp = -1;
-  let adjSame = false;
-  for (let i = 0; i < n; i += 1) {
-    if (kind[i] === 2) {
-      adjPrevCp = -1;
-      adjSame = false;
-      continue;
-    }
-    const cpi = cpArr[i];
-    adjSame = adjTracker(cpi);
-    if (i > 0) sameCluster[i - 1] = (adjPrevCp >= 0 && adjSame && kind[i - 1] !== 2) ? 1 : 0;
-    adjPrevCp = cpi;
-  }
-
   const visTracker = createGraphemeTracker();
-  const visJoin = new Uint8Array(n);
-  let visPrevCp = -1;
-  for (let i = 0; i < n; i += 1) {
-    if (kind[i] === 2) {
-      visPrevCp = -1;
-      continue;
-    }
-    const cpi = cpArr[i];
-    if (hidden[i] === 1 || isLetterSpacingIgnoredFormat(cpi)) continue;
-    const joined = visTracker(cpi);
-    visJoin[i] = (visPrevCp >= 0 && joined) ? 1 : 0;
-    visPrevCp = cpi;
-  }
   const spacingAfter = new Uint8Array(n);
   const ignored = new Uint8Array(n);
+  let adjPrevCp = -1;
+  let visPrevCp = -1;
   let lastVis = -1;
   for (let i = 0; i < n; i += 1) {
     if (kind[i] === 2) {
+      adjPrevCp = -1;
+      visPrevCp = -1;
       if (lastVis >= 0) spacingAfter[lastVis] = 1;
       lastVis = -1;
       continue;
     }
-    if (hidden[i] === 1 || isLetterSpacingIgnoredFormat(cpArr[i])) {
+    const cpi = cpArr[i];
+    const adjSame = adjTracker(cpi);
+    if (i > 0) sameCluster[i - 1] = (adjPrevCp >= 0 && adjSame && kind[i - 1] !== 2) ? 1 : 0;
+    adjPrevCp = cpi;
+    if (hidden[i] === 1 || isLetterSpacingIgnoredFormat(cpi)) {
       ignored[i] = 1;
       continue;
     }
-    if (lastVis >= 0 && !visJoin[i]) spacingAfter[lastVis] = 1;
+    const visJoined = visTracker(cpi);
+    const isJoin = visPrevCp >= 0 && visJoined;
+    visPrevCp = cpi;
+    if (lastVis >= 0 && !isJoin) spacingAfter[lastVis] = 1;
     lastVis = i;
   }
   if (lastVis >= 0) spacingAfter[lastVis] = 1;
@@ -1259,14 +1272,16 @@ function computeItemPlan(normalizedText, preserveSpaces) {
 
 function getItemPlan(normalizedText, preserveSpaces) {
   const slot = preserveSpaces ? 1 : 0;
+  if (itemPlanLastKeys[slot] === normalizedText && itemPlanLastValues[slot] !== undefined) {
+    return itemPlanLastValues[slot];
+  }
   const cache = itemPlanCaches[slot];
   const cached = cache.get(normalizedText);
   if (cached !== undefined) {
-    if (itemPlanLastKeys[slot] !== normalizedText) {
-      cache.delete(normalizedText);
-      cache.set(normalizedText, cached);
-      itemPlanLastKeys[slot] = normalizedText;
-    }
+    cache.delete(normalizedText);
+    cache.set(normalizedText, cached);
+    itemPlanLastKeys[slot] = normalizedText;
+    itemPlanLastValues[slot] = cached;
     return cached;
   }
   const plan = computeItemPlan(normalizedText, preserveSpaces);
@@ -1277,11 +1292,15 @@ function getItemPlan(normalizedText, preserveSpaces) {
       const oldest = cache.keys().next().value;
       if (oldest === undefined) break;
       cache.delete(oldest);
-      if (itemPlanLastKeys[slot] === oldest) itemPlanLastKeys[slot] = null;
+      if (itemPlanLastKeys[slot] === oldest) {
+        itemPlanLastKeys[slot] = null;
+        itemPlanLastValues[slot] = undefined;
+      }
       chars -= oldest.length;
     }
     cache.set(normalizedText, plan);
     itemPlanLastKeys[slot] = normalizedText;
+    itemPlanLastValues[slot] = plan;
     itemPlanCacheChars[slot] = chars + len;
   }
   return plan;
@@ -2155,6 +2174,7 @@ function resolveLayoutMetricsProvider(opts) {
 }
 
 const ZERO_KERN_FN = () => 0;
+const STYLE_WHITESPACE_RE = /\s/;
 
 function makeMetricReader(metricsProviderInput, fontSpec, sizePxOverride) {
   // A FontShaperAuthority is normalized through its own provider adapter so
@@ -2182,9 +2202,12 @@ function makeMetricReader(metricsProviderInput, fontSpec, sizePxOverride) {
       ? 400
       : (rawWeight !== undefined && rawWeight !== null && Number.isFinite(Number(rawWeight)) ? Number(rawWeight) : 400));
   const rawStyle = fontSpec.style || fontSpec.fontStyle;
-  const style = typeof rawStyle === 'string' && rawStyle.trim()
-    ? rawStyle.trim().toLowerCase().split(/\s+/)[0]
-    : 'normal';
+  let style = 'normal';
+  if (typeof rawStyle === 'string' && rawStyle.trim()) {
+    const lowerStyle = rawStyle.trim().toLowerCase();
+    const wsMatch = STYLE_WHITESPACE_RE.exec(lowerStyle);
+    style = wsMatch === null ? lowerStyle : lowerStyle.slice(0, wsMatch.index);
+  }
   // font-variant / font-feature-settings / font-variation-settings / font-synthesis 本身
   // 需 Rust shaper（GSUB/fvar）与宿主栅格化协同（M678 G8/G9），不在此伪造度量或字形；
   // 但请求字段必须原样透传给 metricsProvider，使其可按 face 自行选择真实 face/特性，
@@ -2922,10 +2945,11 @@ export function layoutText(options = {}) {
 
   const lines = new Array(rawLines.length);
   let glyphCount = 0;
+  const halfLeading = (lineHeightPx - (ascentPx + descentPx)) / 2;
   for (let lineIndex = 0; lineIndex < rawLines.length; lineIndex += 1) {
     const rl = rawLines[lineIndex];
     const lineTop = lineIndex * lineHeightPx;
-    const baselineY = lineTop + (lineHeightPx - (ascentPx + descentPx)) / 2 + ascentPx;
+    const baselineY = lineTop + halfLeading + ascentPx;
     // M940/M1222: center/right alignment measures the folded (untrimmed) width —
     // letterSpacing on the last cluster stays in the extent, exactly like
     // line.width. Chrome puts centred/right letter-spaced pens on the
@@ -4132,8 +4156,27 @@ export function createTextLayoutKernel(source, options = {}) {
     if (tabularNumeric) flags |= TEXT_LAYOUT_KERNEL_ABI.FLAG_TABULAR_NUMERIC;
 
     const str = text == null ? '' : String(text);
-    const memoKey = `${handle}|${assetId}|${f32MemoBits(fontSizePx)}|${f32MemoBits(letterSpacing)}|${f32MemoBits(wordSpacing)}|${f32MemoBits(lineHeightPx)}|${whiteSpaceCode}|${tabSizeRaw}|${flags}|${str.length}:${str}`;
-    const cached = str.length <= KERNEL_MEMO_MAX_TEXT_LENGTH ? measureMemo.get(memoKey) : undefined;
+    const memoizable = str.length <= KERNEL_MEMO_MAX_TEXT_LENGTH;
+    let memoKey = '';
+    if (memoizable) {
+      measureKeyI32[0] = handle;
+      measureKeyI32[1] = assetId;
+      measureKeyF32[2] = fontSizePx;
+      measureKeyF32[3] = letterSpacing;
+      measureKeyF32[4] = wordSpacing;
+      measureKeyF32[5] = lineHeightPx;
+      measureKeyI32[6] = whiteSpaceCode;
+      measureKeyI32[7] = flags;
+      measureKeyTabF64[0] = tabSizeRaw;
+      memoKey = stringFromCharCode(
+        measureKeyU16[0], measureKeyU16[1], measureKeyU16[2], measureKeyU16[3],
+        measureKeyU16[4], measureKeyU16[5], measureKeyU16[6], measureKeyU16[7],
+        measureKeyU16[8], measureKeyU16[9], measureKeyU16[10], measureKeyU16[11],
+        measureKeyU16[12], measureKeyU16[13], measureKeyU16[14], measureKeyU16[15],
+        measureKeyTabU16[0], measureKeyTabU16[1], measureKeyTabU16[2], measureKeyTabU16[3],
+      ) + str;
+    }
+    const cached = memoizable ? measureMemo.get(memoKey) : undefined;
     if (cached !== undefined) return cloneKernelMeasureResult(cached);
     const bytes = encodeKernelUtf8(str);
     let advancesCap = Math.max(1, kernelScalarCount(str) + 8);
@@ -4200,7 +4243,7 @@ export function createTextLayoutKernel(source, options = {}) {
         lineBoxHeight: Number.isNaN(rawLineBoxHeight) ? null : rawLineBoxHeight,
         xHeight: Number.isNaN(rawXHeight) ? null : rawXHeight,
       };
-      if (str.length <= KERNEL_MEMO_MAX_TEXT_LENGTH) measureMemo.set(memoKey, cloneKernelMeasureResult(result), str.length);
+      if (memoizable) measureMemo.set(memoKey, cloneKernelMeasureResult(result), str.length);
       return result;
     }
     throw textLayoutKernelError(
