@@ -6460,6 +6460,7 @@ function recordStageCacheCandidate(input, prepared, segments) {
   if (!hs || hs.active !== true || typeof hs.rowOf !== 'function') return null;
   const snap = snapshotStageTreeInputs(input.root, input, hs.rowOf);
   if (snap === null) return null;
+  const token = stagingReuseTokenOf(input);
   return {
     input,
     prepared,
@@ -6470,7 +6471,31 @@ function recordStageCacheCandidate(input, prepared, segments) {
     rowMap: snap.rowMap,
     elemRows: snap.elemRows,
     elemRects: snap.elemRects,
+    tokenProviderVersion: token !== null ? token.providerVersion : null,
+    tokenNoOverrides: token !== null && token.noSampledOverrides === true
+      && hs.stats !== null && typeof hs.stats === 'object' && hs.stats.overridesApplied === 0,
   };
+}
+
+// M900: the runtime-verified render-only staging credential. The runtime only
+// issues `renderOnly: true` on a frame where `renderOnlyFrame` holds and
+// `canReuseCachedPlan(..., allowActiveAnimation=true)` proved every non-rowOf
+// plan input equals the last cached plan; `providerVersion` is the resolver /
+// provider epoch token at that frame. A token is trusted only when it matches
+// the credential recorded with the staging cache AND both frames reported
+// zero sampled-row overrides, in which case every `rowOf` row equals its
+// resolver row (unchanged under the versioned token) and the tree walk in
+// `matchStageTreeInputs` is provably redundant. Calls without such a token
+// keep the conservative `matchStageTreeInputs` validation.
+const STAGING_REUSE_TOKEN_SCHEMA = 'air-runtime.render-plan-staging-token/1';
+
+function stagingReuseTokenOf(input) {
+  if (!input || typeof input !== 'object') return null;
+  const token = input.stagingReuseToken;
+  if (!isPlainRecord(token)) return null;
+  if (token.schema !== STAGING_REUSE_TOKEN_SCHEMA) return null;
+  if (typeof token.providerVersion !== 'string' || token.providerVersion.length === 0) return null;
+  return token;
 }
 
 function tryReuseStageCacheForSideTables(input, planEnv, c) {
@@ -6501,7 +6526,35 @@ function tryReuseStageCacheForSideTables(input, planEnv, c) {
     return null;
   }
   if (!stageViewportSame(input.viewport, ci.viewport)) return null;
-  if (!matchStageTreeInputs(input.root, input, hs.rowOf, c)) return null;
+  const token = stagingReuseTokenOf(input);
+  const hsStats = hs.stats !== null && typeof hs.stats === 'object' ? hs.stats : null;
+  // M900: a runtime-supplied credential (schema + versioned resolver/provider
+  // epoch + `renderOnlyFrame` proof) is trusted only when it matches the
+  // credential recorded with the staged cache. Because the runtime minted
+  // `renderOnly: true` only on a frame where every non-rowOf plan input equals
+  // the last cached build, the whole-tree `matchStageTreeInputs` walk is
+  // redundant: with the credential present we never re-walk. Wholesale reuse
+  // of the cached staging is only legal when both the recorded build and this
+  // frame had zero host-sampled row overrides (then every `rowOf` row equals
+  // its resolver row, which the version token proved unchanged); otherwise
+  // the caller falls through to a full `preparePlanInput` (and re-records the
+  // candidate) with the walk skipped. Calls without a matching credential keep
+  // the conservative `matchStageTreeInputs` validation unchanged.
+  const tokenMatches = token !== null
+    && token.renderOnly === true
+    && typeof c.tokenProviderVersion === 'string'
+    && token.providerVersion === c.tokenProviderVersion;
+  let reusable = false;
+  if (tokenMatches) {
+    reusable = token.noSampledOverrides === true
+      && hsStats !== null
+      && hsStats.overridesApplied === 0
+      && c.tokenNoOverrides === true;
+  } else {
+    if (!matchStageTreeInputs(input.root, input, hs.rowOf, c)) return null;
+    reusable = true;
+  }
+  if (!reusable) return null;
 
   const tablesV2 = isObjectLike(input.styleRecordV2SideTables) ? input.styleRecordV2SideTables : null;
   const hsNorm = normalizeHostSampledAnimation(hs, { nodeId: -1 });
@@ -6517,6 +6570,8 @@ function tryReuseStageCacheForSideTables(input, planEnv, c) {
       ...c.prepared.stats,
       sideTableWords: ust.ust1Words !== null ? ust.ust1Words.length : EMPTY_UST1_WORDS.length,
       hostSampledSideTables: ust.sampledSideTables ? 1 : 0,
+      animationMetaPresent: hsNorm && hsNorm.animationMeta !== null ? 1 : 0,
+      transitionMetaPresent: hsNorm && hsNorm.transitionMeta !== null ? 1 : 0,
     },
   };
 }

@@ -1292,6 +1292,15 @@ function sliceKernelStreamForSegment(plan, seg, fullPacked, fullBuffer, fullRang
     expectedStart += rowCount;
   }
   if (expectedStart !== fullInstanceCount) return null;
+  // One O(N) identity index for the whole call: `fullItems.indexOf` inside the
+  // per-draw-item loop made the slice O(N*M) on every segmented frame.
+  const fullIndexByItem = new Map();
+  for (let i = 0; i < fullItemCount; i += 1) {
+    const item = fullItems[i];
+    if (item !== null && typeof item === 'object' && !fullIndexByItem.has(item)) {
+      fullIndexByItem.set(item, i);
+    }
+  }
   const segItems = [];
   const segStarts = [];
   const segRanges = [];
@@ -1302,8 +1311,8 @@ function sliceKernelStreamForSegment(plan, seg, fullPacked, fullBuffer, fullRang
     // A segment view degrades filter items and drops group markers (see
     // createSegmentDrawPlan); the slice mirrors that skip exactly.
     if (isFilterRenderItem(entry.item) || isGroupRenderItem(entry.item)) continue;
-    const ord = fullItems.indexOf(entry.item);
-    if (ord < 0) return null;
+    const ord = fullIndexByItem.get(entry.item);
+    if (ord === undefined) return null;
     const start = fullRanges[ord * ITEM_INSTANCE_RANGE_STRIDE_U32];
     const count = fullRanges[ord * ITEM_INSTANCE_RANGE_STRIDE_U32 + 1];
     if (!Number.isInteger(start) || start < 0 || !Number.isInteger(count) || count < 1) return null;
@@ -6907,6 +6916,24 @@ export function createAirRuntime(deps) {
         );
         if (hostSampledAnimation !== null) {
           planInput.hostSampledAnimation = hostSampledAnimation;
+          // M900: credential for the render-only staging fast path. It is only
+          // trusted by render-plan-core when the recorded build and the reuse
+          // frame share the same resolver/provider version token and both saw
+          // zero sampled-row overrides (so every `rowOf` row equals its
+          // resolver row); the actual `renderOnly` half is only set on frames
+          // where `reuseActiveAnimStaging` proved all other inputs unchanged.
+          const stagingProviderVersion = renderPlanProviderVersionOf();
+          if (stagingProviderVersion !== null
+            && hostSampledAnimation.active === true
+            && hostSampledAnimation.stats !== null
+            && hostSampledAnimation.stats !== undefined) {
+            planInput.stagingReuseToken = {
+              schema: 'air-runtime.render-plan-staging-token/1',
+              providerVersion: stagingProviderVersion,
+              noSampledOverrides: hostSampledAnimation.stats.overridesApplied === 0,
+              renderOnly: reuseActiveAnimStaging === true,
+            };
+          }
         }
         let kernelResult = null;
         try {
