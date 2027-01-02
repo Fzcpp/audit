@@ -786,20 +786,127 @@ function selectSafeAreaCandidate(source, depth) {
  * wx rect without a usable window size is rejected, never guessed, and an
  * empty bag returns null so later sources are still tried).
  */
+const sourceInsetsMemo = new WeakMap();
+const SOURCE_CACHE_DIRECT = 1;
+const SOURCE_CACHE_SAFE_AREA_INSETS = 2;
+
+function plainDistanceSnapshot(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const proto = Object.getPrototypeOf(obj);
+  if (proto !== Object.prototype && proto !== null) return null;
+  if (hasOwn(obj, 'insets') || hasOwn(obj, 'safeArea') || obj[SAFE_AREA_RECT_MARK] === true) {
+    return null;
+  }
+  const snap = new Array(24);
+  let any = false;
+  for (let i = 0; i < 4; i += 1) {
+    const edge = SAFE_AREA_EDGES[i];
+    const camel = EDGE_CAMEL[edge];
+    const kebab = EDGE_KEBAB[edge];
+    const keys = [edge, camel, kebab];
+    for (let k = 0; k < 3; k += 1) {
+      const key = keys[k];
+      const v = obj[key];
+      const own = hasOwn(obj, key);
+      if (!isPrimitiveRaw(v) || (v !== undefined && !own)) return null;
+      if (v !== undefined && own) any = true;
+      snap[(i * 3 + k) * 2] = v;
+      snap[(i * 3 + k) * 2 + 1] = own ? 1 : 0;
+    }
+  }
+  return any ? snap : null;
+}
+
+function snapshotEdgesMatch(obj, snap) {
+  for (let i = 0; i < 4; i += 1) {
+    const edge = SAFE_AREA_EDGES[i];
+    for (let k = 0; k < 3; k += 1) {
+      const key = k === 0 ? edge : (k === 1 ? EDGE_CAMEL[edge] : EDGE_KEBAB[edge]);
+      const idx = (i * 3 + k) * 2;
+      const v = obj[key];
+      if (!isPrimitiveRaw(v) || !Object.is(v, snap[idx])) return false;
+      if (hasOwn(obj, key) !== (snap[idx + 1] === 1)) return false;
+    }
+  }
+  return true;
+}
+
+function probeSourceInsetsMemo(source, width, height) {
+  const entry = sourceInsetsMemo.get(source);
+  if (!entry || !Object.is(entry.w, width) || !Object.is(entry.h, height)) return undefined;
+  try {
+    if (entry.kind === SOURCE_CACHE_DIRECT) {
+      const proto = Object.getPrototypeOf(source);
+      if (proto !== Object.prototype && proto !== null) return undefined;
+      if (source.safeAreaInsets !== undefined || source.insets !== undefined
+        || source.safeArea !== undefined || source['safe-area'] !== undefined
+        || source[SAFE_AREA_RECT_MARK] === true
+        || hasOwn(source, 'insets') || hasOwn(source, 'safeArea')) {
+        return undefined;
+      }
+      if (!snapshotEdgesMatch(source, entry.snap)) return undefined;
+      return entry.out;
+    }
+    if (entry.kind === SOURCE_CACHE_SAFE_AREA_INSETS) {
+      const proto = Object.getPrototypeOf(source);
+      if (proto !== Object.prototype && proto !== null) return undefined;
+      const cand = source.safeAreaInsets;
+      if (!cand || typeof cand !== 'object' || Array.isArray(cand)) return undefined;
+      const cProto = Object.getPrototypeOf(cand);
+      if (cProto !== Object.prototype && cProto !== null) return undefined;
+      if (hasOwn(cand, 'insets') || hasOwn(cand, 'safeArea')
+        || cand.safeArea !== undefined || cand[SAFE_AREA_RECT_MARK] === true) {
+        return undefined;
+      }
+      if (!snapshotEdgesMatch(cand, entry.snap)) return undefined;
+      return entry.out;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function storeSourceInsetsMemo(source, candidate, width, height, out) {
+  try {
+    if (candidate === source) {
+      if (source.safeAreaInsets !== undefined || source.insets !== undefined
+        || source.safeArea !== undefined || source['safe-area'] !== undefined) {
+        return;
+      }
+      const snap = plainDistanceSnapshot(source);
+      if (snap) sourceInsetsMemo.set(source, { kind: SOURCE_CACHE_DIRECT, w: width, h: height, snap, out });
+      return;
+    }
+    if (source.safeAreaInsets === candidate) {
+      const snap = plainDistanceSnapshot(candidate);
+      if (snap) {
+        sourceInsetsMemo.set(source, { kind: SOURCE_CACHE_SAFE_AREA_INSETS, w: width, h: height, snap, out });
+      }
+    }
+  } catch {
+    return;
+  }
+}
+
 export function readSafeAreaInsetsFromSource(source, width, height) {
   if (!source || typeof source !== 'object') return null;
+  const hit = probeSourceInsetsMemo(source, width, height);
+  if (hit !== undefined) return hit;
   const candidate = selectSafeAreaCandidate(source, 0);
   if (!candidate) return null;
   let hint = safeAreaWindowHint(candidate, width, height);
   if (!hint) hint = safeAreaWindowHint(source, width, height);
   try {
     const normalized = normalizeSafeAreaInsetsInput(candidate, hint);
-    return Object.freeze({
+    const out = Object.freeze({
       top: normalized.top,
       right: normalized.right,
       bottom: normalized.bottom,
       left: normalized.left,
     });
+    storeSourceInsetsMemo(source, candidate, width, height, out);
+    return out;
   } catch {
     return null;
   }
@@ -815,8 +922,22 @@ export function readSafeAreaInsetsFromSource(source, width, height) {
  * all-zero desktop default. Never throws.
  */
 export function resolveSafeAreaInsets(sources, width, height) {
-  const list = Array.isArray(sources) ? sources : [sources];
-  for (const entry of list) {
+  if (!Array.isArray(sources)) {
+    let source = sources;
+    if (typeof sources === 'function') {
+      try {
+        source = sources();
+      } catch {
+        source = null;
+      }
+    }
+    if (source && typeof source === 'object') {
+      const insets = readSafeAreaInsetsFromSource(source, width, height);
+      if (insets) return insets;
+    }
+    return ZERO_INSETS;
+  }
+  for (const entry of sources) {
     let source = entry;
     if (typeof entry === 'function') {
       try {
