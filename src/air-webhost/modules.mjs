@@ -1319,12 +1319,34 @@ function scanModuleSyntax(tokens) {
   let hasDynamicImport = false;
   let hasStaticImport = false;
   let hasExport = false;
+  let hasAwaitIdent = false;
+  let hasDeclParseWork = false;
+  let declKeywordCount = 0;
   const dynamicImports = [];
   const sourceImportRefs = [];
   const importMetaRanges = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
-    if (tok.type !== 'ident' || tok.value !== 'import' || tok.memberName === true || isAfterDot(tokens, i)) continue;
+    if (tok.type !== 'ident') continue;
+    if (tok.value === 'await') {
+      hasAwaitIdent = true;
+      continue;
+    }
+    if (tok.value === 'var' || tok.value === 'let' || tok.value === 'const'
+      || tok.value === 'class' || tok.value === 'function') {
+      declKeywordCount += 1;
+      continue;
+    }
+    if (tok.value !== 'import' && tok.value !== 'export') continue;
+    if (tok.templateId === 0 && tok.depth === 0 && !isAfterDot(tokens, i)) {
+      if (tok.value === 'export') {
+        hasDeclParseWork = true;
+      } else {
+        const peek = tokens[i + 1];
+        if (peek && !isPunctToken(peek, '.') && !isPunctToken(peek, '(')) hasDeclParseWork = true;
+      }
+    }
+    if (tok.value !== 'import' || tok.memberName === true || isAfterDot(tokens, i)) continue;
     if (isPunctToken(tokens[i - 1], '#')) continue;
     const next = tokens[i + 1];
     if (!next) continue;
@@ -1364,6 +1386,9 @@ function scanModuleSyntax(tokens) {
     hasSourceImport: sourceImportRefs.length > 0,
     hasStaticImport,
     hasExport,
+    hasAwaitIdent,
+    hasDeclParseWork,
+    declKeywordCount,
     dynamicImports,
     sourceImportRefs,
     importMetaRanges,
@@ -1371,6 +1396,7 @@ function scanModuleSyntax(tokens) {
 }
 
 function scanSourceImportCalls(orderedTokens, refs, moduleUrl) {
+  if (!refs || refs.length === 0) return;
   function fail(message, tok) {
     const line = tok && typeof tok.line === 'number' ? tok.line : 1;
     throw createModuleError(
@@ -1454,8 +1480,8 @@ function scanSourceImportCalls(orderedTokens, refs, moduleUrl) {
   }
 }
 
-function hasTopLevelAwait(tokens) {
-  const ordered = tokens.slice().sort((a, b) => a.start - b.start);
+function hasTopLevelAwait(tokens, alreadySorted = false) {
+  const ordered = alreadySorted === true ? tokens : tokens.slice().sort((a, b) => a.start - b.start);
   const stack = [];
   function topBlocked() {
     return stack.length > 0 ? stack[stack.length - 1].blocked : false;
@@ -1583,7 +1609,6 @@ export function transformModuleSource(source, options) {
   const allowDynamicImport = opts.allowDynamicImport !== false;
 
   const { tokens, unterminatedTemplateLine } = tokenizeModuleSource(rawSource);
-  const orderedTokens = tokens.slice().sort((a, b) => a.start - b.start);
   if (unterminatedTemplateLine !== null) {
     throw createModuleError(
       MODULE_ERROR_CODES.SYNTAX,
@@ -1592,9 +1617,12 @@ export function transformModuleSource(source, options) {
     );
   }
   const scan = scanModuleSyntax(tokens);
-  scan.sourceImportRefs.sort((a, b) => a.token.start - b.token.start);
+  if (scan.sourceImportRefs.length > 0) scan.sourceImportRefs.sort((a, b) => a.token.start - b.token.start);
+  const orderedTokens = (scan.sourceImportRefs.length > 0 || scan.hasAwaitIdent)
+    ? tokens.slice().sort((a, b) => a.start - b.start)
+    : null;
   scanSourceImportCalls(orderedTokens, scan.sourceImportRefs, moduleUrl);
-  const topLevelAwait = hasTopLevelAwait(tokens);
+  const topLevelAwait = scan.hasAwaitIdent ? hasTopLevelAwait(orderedTokens, true) : false;
   if (!topLevelAwait && !scan.hasImportMeta && !scan.hasDynamicImport
     && !scan.hasSourceImport && !scan.hasStaticImport && !scan.hasExport) {
     return passthroughResult(rawSource, moduleUrl);
@@ -1612,8 +1640,10 @@ export function transformModuleSource(source, options) {
   }
 
   const usedNames = new Set();
-  for (const tok of tokens) {
-    if (tok.type === 'ident') usedNames.add(tok.value);
+  if (rawSource.includes('__air')) {
+    for (const tok of tokens) {
+      if (tok.type === 'ident') usedNames.add(tok.value);
+    }
   }
   function uniqueName(base) {
     let candidate = base;
@@ -1671,7 +1701,7 @@ export function transformModuleSource(source, options) {
   const declaredVar = new Set();
   const declaredFunctions = new Set();
   const localExportRefs = [];
-  const consumedTokens = new Array(tokens.length).fill(false);
+  const consumedTokens = scan.hasDeclParseWork ? new Array(tokens.length).fill(false) : [];
   let importCounter = 0;
 
   function markConsumed(start, end) {
@@ -2377,30 +2407,32 @@ export function transformModuleSource(source, options) {
     }
   }
 
-  let parseIndex = 0;
-  while (parseIndex < tokens.length) {
-    const tok = tokens[parseIndex];
-    if (tok.type !== 'ident' || !isDeclarationToken(tok)) { parseIndex += 1; continue; }
-    if (isAfterDot(tokens, parseIndex)) { parseIndex += 1; continue; }
-    if (tok.value === 'import') {
-      const next = tokens[parseIndex + 1];
-      if (!next) { parseIndex += 1; continue; }
-      if (isPunctToken(next, '.')) {
-        parseIndex += isIdentToken(tokens[parseIndex + 2], 'meta') ? 3 : 1;
+  if (scan.hasDeclParseWork) {
+    let parseIndex = 0;
+    while (parseIndex < tokens.length) {
+      const tok = tokens[parseIndex];
+      if (tok.type !== 'ident' || !isDeclarationToken(tok)) { parseIndex += 1; continue; }
+      if (isAfterDot(tokens, parseIndex)) { parseIndex += 1; continue; }
+      if (tok.value === 'import') {
+        const next = tokens[parseIndex + 1];
+        if (!next) { parseIndex += 1; continue; }
+        if (isPunctToken(next, '.')) {
+          parseIndex += isIdentToken(tokens[parseIndex + 2], 'meta') ? 3 : 1;
+          continue;
+        }
+        if (isPunctToken(next, '(')) { parseIndex += 1; continue; }
+        if (isStringToken(next) || isPunctToken(next, '*') || isPunctToken(next, '{') || isIdentToken(next)) {
+          parseIndex = parseImportDeclaration(parseIndex);
+          continue;
+        }
+        throw syntaxError('unsupported import declaration form', next);
+      }
+      if (tok.value === 'export') {
+        parseIndex = parseExportDeclaration(parseIndex);
         continue;
       }
-      if (isPunctToken(next, '(')) { parseIndex += 1; continue; }
-      if (isStringToken(next) || isPunctToken(next, '*') || isPunctToken(next, '{') || isIdentToken(next)) {
-        parseIndex = parseImportDeclaration(parseIndex);
-        continue;
-      }
-      throw syntaxError('unsupported import declaration form', next);
+      parseIndex += 1;
     }
-    if (tok.value === 'export') {
-      parseIndex = parseExportDeclaration(parseIndex);
-      continue;
-    }
-    parseIndex += 1;
   }
 
   function isTopLevelDeclarationPosition(index) {
@@ -2466,50 +2498,67 @@ export function transformModuleSource(source, options) {
     return declared;
   }
 
-  for (let i = 0; i < tokens.length; i += 1) {
-    const tok = tokens[i];
-    if (tok.type === 'punct' && tok.templateId === 0) {
-      if (tok.value === '{') {
-        scopeStack.push(tok.varScope === true || inVarScope());
+  if (scan.hasDeclParseWork || scan.declKeywordCount > 0) {
+    let closeBrace = null;
+    if (scan.declKeywordCount > 0) {
+      closeBrace = new Int32Array(tokens.length).fill(-1);
+      const braceStack = [];
+      for (let q = 0; q < tokens.length; q += 1) {
+        const qt = tokens[q];
+        if (qt.type !== 'punct' || qt.templateId !== 0) continue;
+        if (qt.value === '{') braceStack.push(q);
+        else if (qt.value === '}' && braceStack.length > 0) closeBrace[braceStack.pop()] = q;
+      }
+    }
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok.type === 'punct' && tok.templateId === 0) {
+        if (tok.value === '{') {
+          if (tok.varScope === true && closeBrace !== null && closeBrace[i] >= 0) {
+            i = closeBrace[i];
+            continue;
+          }
+          scopeStack.push(tok.varScope === true || inVarScope());
+          continue;
+        }
+        if (tok.value === '}') {
+          if (scopeStack.length > 0) scopeStack.pop();
+          continue;
+        }
+      }
+      if (consumedTokens[i]) continue;
+      if (tok.type !== 'ident' || tok.templateId !== 0) continue;
+      if (isAfterDot(tokens, i)) continue;
+      const value = tok.value;
+      if (value === 'var') {
+        if (inVarScope()) continue;
+        const declared = collectDeclaredNames(i);
+        for (const item of declared) registerDeclaration(item.name, 'var', item.tok);
         continue;
       }
-      if (tok.value === '}') {
-        if (scopeStack.length > 0) scopeStack.pop();
+      if (tok.depth !== 0 || inVarScope()) continue;
+      if (!isTopLevelDeclarationPosition(i)) continue;
+      if (value === 'let' || value === 'const') {
+        const declared = collectDeclaredNames(i);
+        for (const item of declared) registerDeclaration(item.name, 'lexical', item.tok);
         continue;
       }
-    }
-    if (consumedTokens[i]) continue;
-    if (tok.type !== 'ident' || tok.templateId !== 0) continue;
-    if (isAfterDot(tokens, i)) continue;
-    const value = tok.value;
-    if (value === 'var') {
-      if (inVarScope()) continue;
-      const declared = collectDeclaredNames(i);
-      for (const item of declared) registerDeclaration(item.name, 'var', item.tok);
-      continue;
-    }
-    if (tok.depth !== 0 || inVarScope()) continue;
-    if (!isTopLevelDeclarationPosition(i)) continue;
-    if (value === 'let' || value === 'const') {
-      const declared = collectDeclaredNames(i);
-      for (const item of declared) registerDeclaration(item.name, 'lexical', item.tok);
-      continue;
-    }
-    if (value === 'class' || value === 'function'
-      || (value === 'async' && isIdentToken(tokens[i + 1], 'function') && !tokens[i + 1].lineBreakBefore)) {
-      const kwIdx = value === 'async' ? i + 1 : i;
-      let nameIdx = kwIdx + 1;
-      if (isPunctToken(tokens[nameIdx], '*')) nameIdx += 1;
-      const nameTok = tokens[nameIdx];
-      if (isIdentToken(nameTok)) {
-        registerDeclaration(nameTok.value, value === 'class' ? 'lexical' : 'function', nameTok);
+      if (value === 'class' || value === 'function'
+        || (value === 'async' && isIdentToken(tokens[i + 1], 'function') && !tokens[i + 1].lineBreakBefore)) {
+        const kwIdx = value === 'async' ? i + 1 : i;
+        let nameIdx = kwIdx + 1;
+        if (isPunctToken(tokens[nameIdx], '*')) nameIdx += 1;
+        const nameTok = tokens[nameIdx];
+        if (isIdentToken(nameTok)) {
+          registerDeclaration(nameTok.value, value === 'class' ? 'lexical' : 'function', nameTok);
+        }
       }
     }
-  }
 
-  for (const ref of localExportRefs) {
-    if (isModuleBindingDeclared(ref.localName)) continue;
-    throw syntaxError(`Export '${ref.localName}' is not defined in module`, ref.tok);
+    for (const ref of localExportRefs) {
+      if (isModuleBindingDeclared(ref.localName)) continue;
+      throw syntaxError(`Export '${ref.localName}' is not defined in module`, ref.tok);
+    }
   }
 
   edits.sort((a, b) => (a.start - b.start) || (a.end - b.end));
