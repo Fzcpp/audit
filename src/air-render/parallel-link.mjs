@@ -10,7 +10,7 @@
 // compile/link failure, timeout, cancel, hostile GL) resolves `done` to false
 // and never rejects.
 
-import { shaderSources as compositeShaderSources } from '../air-composite/blur.mjs';
+import { shaderSources as compositeShaderSources, createCompositePrograms } from '../air-composite/blur.mjs';
 
 export const PARALLEL_LINK_DEFAULT_POLL_INTERVAL_MS = 25;
 export const PARALLEL_LINK_DEFAULT_TIMEOUT_MS = 12000;
@@ -325,5 +325,32 @@ if (ADAPTER_WARMUP_BRIDGE_KEY && typeof globalThis !== 'undefined') {
     });
   } catch {
     // non-extensible globalThis: adapter fail-opens without warmup bridge
+  }
+}
+
+function startAdapterRetainedCompositePrewarm(gl) {
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return false;
+  try {
+    const fn = createCompositePrograms && createCompositePrograms[Symbol.for('air.composite.startPrewarm')];
+    if (typeof fn !== 'function') return false;
+    return fn(gl) === true;
+  } catch {
+    return false;
+  }
+}
+
+const RETAINED_COMPOSITE_PREWARM_BRIDGE_KEY = typeof Symbol === 'function' && typeof Symbol.for === 'function'
+  ? Symbol.for('air.adapter.retained-composite-prewarm')
+  : null;
+if (RETAINED_COMPOSITE_PREWARM_BRIDGE_KEY && typeof globalThis !== 'undefined') {
+  try {
+    Object.defineProperty(globalThis, RETAINED_COMPOSITE_PREWARM_BRIDGE_KEY, {
+      value: Object.freeze({ startRetainedCompositePrewarm: startAdapterRetainedCompositePrewarm }),
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  } catch {
+    // non-extensible globalThis: adapter fail-opens without retained prewarm bridge
   }
 }

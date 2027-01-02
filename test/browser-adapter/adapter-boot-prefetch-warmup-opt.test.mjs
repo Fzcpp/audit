@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { bootAirAdapter } from '../../tools/browser-adapter/runtime/air-adapter.mjs';
 import { startParallelProgramLinkWarmup } from '../../src/air-render/parallel-link.mjs';
 import { MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER } from '../../src/air-render/shaders.mjs';
-import { shaderSources } from '../../src/air-composite/blur.mjs';
+import { createCompositePrograms, shaderSources } from '../../src/air-composite/blur.mjs';
 
 const BASE_SHA = 'd502aa1cfbf4f3cce89b33993b61824aa411d7f9';
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -126,6 +126,10 @@ function makeRecordingGl() {
     linkProgram(p) { events.push(['linkProgram', p.id]); },
     getExtension(name) { events.push(['getExtension', name]); return name === 'KHR_parallel_shader_compile' ? { COMPLETION_STATUS_KHR } : null; },
     getProgramParameter(p, pname) { events.push(['getProgramParameter', pname]); return true; },
+    getUniformLocation(p, name) { events.push(['getUniformLocation', p && p.id, name]); return { program: p, name }; },
+    useProgram(p) { events.push(['useProgram', p && p.id]); },
+    uniform1i(loc, v) { events.push(['uniform1i', loc && loc.name, v]); },
+    getParameter() { return null; },
     deleteShader(s) { if (s && !s.deleted) { s.deleted = true; events.push(['deleteShader', s.id]); } },
     deleteProgram(p) { if (p && !p.deleted) { p.deleted = true; events.push(['deleteProgram', p.id]); } },
   };
@@ -374,9 +378,9 @@ test('M1088: sidecar URL derivation skips prescripts prefetch when pathname has 
   assert.equal(prescriptCalls.length, 0, 'no prescripts prefetch when /game/ is at root (deriveGameIdForSidecar returns null)');
 });
 
-test('M1088: early GL context is created once, wrapped once, and only the 8 composite shader pairs (no duplicate MAIN) warmed via parallel-link', async (t) => {
+test('M1088: early GL context is created once, wrapped once, and only the 8 composite shader pairs (no duplicate MAIN) warmed via retained prewarm', async (t) => {
   const net = makeNetwork({ html: gameHtml() });
-  const { gl, events, timers } = makeRecordingGl();
+  const { gl, events } = makeRecordingGl();
   const env = makeHostEnv({ net, gl });
   const copy = makeAdapterCopy(t, readFileSync(SOURCE_PATH, 'utf8'));
   const adapterMod = await import(copy.copyPath);
@@ -400,16 +404,34 @@ test('M1088: early GL context is created once, wrapped once, and only the 8 comp
   assert.equal(sourcesSeen.includes(MAIN_VERTEX_SHADER), false, 'adapter warmup must not post MAIN_VERTEX_SHADER (boot M888 owns MAIN)');
   assert.equal(sourcesSeen.includes(MAIN_FRAGMENT_SHADER), false, 'adapter warmup must not post MAIN_FRAGMENT_SHADER (boot M888 owns MAIN)');
   const extEvents = events.filter((e) => e[0] === 'getExtension' && e[1] === 'KHR_parallel_shader_compile');
-  assert.equal(extEvents.length, linkEvents.length, 'each warmup handle queries KHR_parallel_shader_compile exactly once');
-  while (timers.length > 0) {
-    const fn = timers.shift();
-    fn();
+  assert.ok(extEvents.length >= 1, 'retained prewarm queries KHR_parallel_shader_compile');
+  const firstExtIdx = events.findIndex((e) => e[0] === 'getExtension' && e[1] === 'KHR_parallel_shader_compile');
+  const firstCreateIdx = events.findIndex((e) => e[0] === 'createShader');
+  const firstCompileIdx = events.findIndex((e) => e[0] === 'compileShader');
+  assert.ok(firstExtIdx >= 0 && firstExtIdx < firstCreateIdx && firstExtIdx < firstCompileIdx, 'extension query precedes createShader/compileShader');
+
+  for (let i = 0; i < 40 && events.filter((e) => e[0] === 'deleteShader').length < 16; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  await new Promise((resolve) => setTimeout(resolve, 90));
+  await new Promise((resolve) => setTimeout(resolve, 20));
   const deletedPrograms = events.filter((e) => e[0] === 'deleteProgram').length;
   const deletedShaders = events.filter((e) => e[0] === 'deleteShader').length;
-  assert.equal(deletedPrograms, linkEvents.length, 'every warmup temporary program is deleted by finish');
-  assert.equal(deletedShaders, linkEvents.length * 2, 'every warmup temporary shader is deleted by finish');
+  assert.equal(deletedShaders, 16, 'releaseCompositePrewarmShaders deletes all 16 temporary shaders once ready');
+  assert.equal(deletedPrograms, 0, 'linked composite programs are RETAINED (0 deleteProgram)');
+
+  const prewarmPrograms = events.filter((e) => e[0] === 'createProgram').map((e) => e[1]);
+  const handoffStart = events.length;
+  const programs = createCompositePrograms(gl);
+  assert.ok(programs, 'createCompositePrograms adopts retained prewarm programs');
+  const handoffEvents = events.slice(handoffStart);
+  assert.equal(handoffEvents.filter((e) => e[0] === 'compileShader').length, 0, 'handoff posts 0 compileShader');
+  assert.equal(handoffEvents.filter((e) => e[0] === 'linkProgram').length, 0, 'handoff posts 0 linkProgram');
+  assert.deepEqual(Object.keys(programs), ['copy', 'gaussianH', 'gaussianV', 'down', 'up', 'composite', 'groupLayer', 'shadow', 'locations']);
+  ['copy', 'gaussianH', 'gaussianV', 'down', 'up', 'composite', 'groupLayer', 'shadow'].forEach((key, i) => {
+    assert.equal(programs[key].id, prewarmPrograms[i], `${key} reuses exact prewarmed program handle`);
+  });
+  assert.ok(programs.locations instanceof Map, 'locations map populated');
+  assert.equal(events.filter((e) => e[0] === 'deleteProgram').length, 0, 'adopted programs are never deleted');
 });
 
 test('M1088: composite shaderSources mapping covers all 8 distinct composite specs (MAIN owned by boot M888, not adapter warmup)', () => {
