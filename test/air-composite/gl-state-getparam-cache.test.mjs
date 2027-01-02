@@ -172,9 +172,13 @@ test('a throwing constant query is not cached and surfaces as RenderContractErro
   assert.equal(readTrackedConstantParameter(gl, PNAME.MAX_TEXTURE_SIZE), 4096);
 });
 
-test('missing getParameter or pname yields undefined without throwing', () => {
+test('null gl or null pname yields undefined while missing getParameter fails closed', () => {
   assert.equal(readTrackedConstantParameter(null, PNAME.MAX_TEXTURE_SIZE), undefined);
-  assert.equal(readTrackedConstantParameter({}, PNAME.MAX_TEXTURE_SIZE), undefined);
+  assert.throws(() => readTrackedConstantParameter({}, PNAME.MAX_TEXTURE_SIZE), (err) => {
+    assert.equal(err.name, 'RenderContractError');
+    assert.equal(err.code, 'GLTRACKER_GET_PARAMETER_MISSING');
+    return true;
+  });
   const { gl, calls } = createMockGl();
   assert.equal(readTrackedConstantParameter(gl, null), undefined);
   assert.equal(readTrackedConstantParameter(gl, undefined), undefined);

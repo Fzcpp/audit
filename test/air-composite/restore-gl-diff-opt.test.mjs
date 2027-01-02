@@ -435,7 +435,22 @@ function runScenario(createPipelineFn, options = {}) {
     viewport: { width: 640, height: 480, dpr: 1 },
     plan: { items: [], viewport: { width: 640, height: 480, dpr: 1 } },
   };
-  const warm = pipeline.composite(runCtx);
+  let warm;
+  try {
+    warm = pipeline.composite(runCtx);
+  } catch (err) {
+    return {
+      warmOk: false,
+      error: {
+        name: err.name,
+        code: err.code,
+        message: err.message,
+        causeCode: err.cause && err.cause.code ? err.cause.code : null,
+        causeIsTypeError: Boolean(err.cause && err.cause.cause instanceof TypeError),
+      },
+      dispose() { pipeline.dispose(); },
+    };
+  }
   if (options.untrustedAfterWarm === 'replace-useProgram') {
     const orig = gl.useProgram;
     gl.useProgram = function hostUseProgram(p) { return orig.call(this, p); };
@@ -456,7 +471,13 @@ function runScenario(createPipelineFn, options = {}) {
   try {
     result = pipeline.composite(runCtx);
   } catch (err) {
-    error = { name: err.name, code: err.code, message: err.message };
+    error = {
+      name: err.name,
+      code: err.code,
+      message: err.message,
+      causeCode: err.cause && err.cause.code ? err.cause.code : null,
+      causeIsTypeError: Boolean(err.cause && err.cause.cause instanceof TypeError),
+    };
   }
   const measuredCalls = rawCalls.slice();
   const restoreCalls = restoreStart >= 0 ? measuredCalls.slice(restoreStart) : measuredCalls;
@@ -634,7 +655,7 @@ test('M1037 partial diffs: only changed fields are restored with exact target en
   }
 });
 
-test('M1037 fallbacks: untrusted tracker, post-seed method replacement, and undefined blend sentinels fall back to unconditional restore with baseline-identical realState', async () => {
+test('M1037 restore paths: post-seed replacement/sentinel restore matches baseline and non-writable viewport fails closed', async () => {
   const baselineCreate = await getBaseline();
   const mutateAll = (gl, o) => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, o.fbOther);
@@ -670,7 +691,6 @@ test('M1037 fallbacks: untrusted tracker, post-seed method replacement, and unde
       expectedFallbackBlendCalls: true,
     },
     { label: 'fallback blendFunc/blendEquation path', options: { noBlendSeparate: true, mutate: mutateAll } },
-    { label: 'untracked context (unwrappable viewport rolls back wrappers)', options: { nonWritableViewport: true, mutate: mutateAll } },
   ];
 
   for (const c of cases) {
@@ -685,7 +705,7 @@ test('M1037 fallbacks: untrusted tracker, post-seed method replacement, and unde
       }
       if (c.options.mutate === mutateAll) {
         for (const m of ['bindFramebuffer', 'useProgram', 'clearColor', 'viewport', 'scissor']) {
-          assert.ok(cur.restoreCounts[m] >= 1, `${c.label}: unconditional ${m} still emitted on fallback`);
+          assert.ok(cur.restoreCounts[m] >= 1, `${c.label}: unconditional ${m} still emitted when tracker is untrusted`);
         }
         for (const m of ['bindFramebuffer', 'useProgram', 'bindVertexArray', 'clearColor', 'blendFuncSeparate', 'blendFunc', 'blendEquationSeparate', 'blendEquation']) {
           assert.equal(cur.restoreCounts[m] || 0, base.restoreCounts[m] || 0, `${c.label}: ${m} matches baseline count`);
@@ -695,6 +715,19 @@ test('M1037 fallbacks: untrusted tracker, post-seed method replacement, and unde
       base.dispose();
       cur.dispose();
     }
+  }
+
+  const unwrappable = runScenario(createCompositePipeline, { nonWritableViewport: true, mutate: mutateAll });
+  try {
+    assert.equal(unwrappable.warmOk, false, 'unwrappable viewport fails closed at warm snapshot without untracked fallback');
+    assert.ok(unwrappable.error, 'typed pipeline error thrown');
+    assert.equal(unwrappable.error.name, 'CompositePipelineError');
+    assert.equal(unwrappable.error.code, 'ERR_AIR_COMPOSITE_PIPELINE_FAILED');
+    assert.equal(unwrappable.error.causeCode, 'GLTRACKER_WRAP_FAILED');
+    assert.equal(unwrappable.error.causeIsTypeError, true, 'GLTRACKER_WRAP_FAILED preserves assignment TypeError');
+    assert.match(unwrappable.error.message, /failed to install wrapper on gl\.viewport/);
+  } finally {
+    unwrappable.dispose();
   }
 });
 

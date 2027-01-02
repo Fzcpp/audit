@@ -112,9 +112,14 @@ test('scissor-restore: composite-pipeline layer scissor mutation is rolled back 
   assert.deepEqual(env.state.scissorBox, [13, 14, 210, 120], 'caller scissor box restored after successful composite');
   assert.equal(env.state.enabled.has(env.gl.SCISSOR_TEST), true);
 
+  assert.throws(
+    () => createCompositePipeline({ gl: env.gl, errorMode: 'return', layers: [] }),
+    (err) => err.name === 'CompositePipelineError'
+      && err.code === 'ERR_AIR_COMPOSITE_PIPELINE_INVALID_OPTIONS',
+  );
+
   const failPipeline = createCompositePipeline({
     gl: env.gl,
-    errorMode: 'return',
     layers: [{
       phase: 'present',
       run() {
@@ -124,8 +129,13 @@ test('scissor-restore: composite-pipeline layer scissor mutation is rolled back 
       },
     }],
   });
-  const bad = failPipeline.composite({ viewport: [0, 0, 640, 480], plan: { items: [] } });
-  assert.equal(bad.ok, false);
+  assert.throws(
+    () => failPipeline.composite({ viewport: [0, 0, 640, 480], plan: { items: [] } }),
+    (err) => err.name === 'CompositePipelineError'
+      && err.code === 'ERR_AIR_COMPOSITE_PIPELINE_LAYER_FAILED'
+      && err.cause
+      && err.cause.message === 'layer boom',
+  );
   assert.deepEqual(env.state.scissorBox, [13, 14, 210, 120], 'caller scissor box restored after failed composite');
   assert.equal(env.state.enabled.has(env.gl.SCISSOR_TEST), true);
   okPipeline.dispose();

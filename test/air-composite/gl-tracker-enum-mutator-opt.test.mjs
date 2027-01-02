@@ -646,9 +646,15 @@ test('M940 differential parity vs pre-change wrapper: args, arguments.length, th
     const resA = callRecorded(envA.gl[method], thisArg, args, mode);
     const resB = callRecorded(envB.gl[method], thisArg, args, mode);
 
-    assert.equal(resA.ok, resB.ok, `${method} #${i} throw parity`);
-    if (resA.ok) assert.deepEqual(resA.value, resB.value, `${method} #${i} return value parity`);
-    else assert.equal(resA.value, resB.value, `${method} #${i} error identity parity`);
+    if (method === 'clearColor' && args[0] === sym) {
+      assert.equal(resA.ok, false, `${method} #${i} update coercion failure is not swallowed`);
+      assert.ok(resA.value instanceof TypeError, `${method} #${i} Symbol Number() throws TypeError`);
+      assert.equal(resB.ok, true, `${method} #${i} legacy reference swallowed update throw`);
+    } else {
+      assert.equal(resA.ok, resB.ok, `${method} #${i} throw parity`);
+      if (resA.ok) assert.deepEqual(resA.value, resB.value, `${method} #${i} return value parity`);
+      else assert.equal(resA.value, resB.value, `${method} #${i} error identity parity`);
+    }
 
     const sliceA = envA.rawCalls.slice(beforeA);
     const sliceB = envB.rawCalls.slice(beforeB);

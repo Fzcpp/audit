@@ -192,7 +192,7 @@ test('m55 mask pin: steady polygon uploads issue zero UNPACK getParameter polls 
   queries.restore();
 });
 
-test('m55 mask pin: post-seed pixelStorei replacement is detected, reseeded and re-tracked (no silent caller-state revert)', () => {
+test('m55 mask pin: post-seed pixelStorei replacement fails closed without reseed or stale caller-state revert', () => {
   const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
   const { store } = installUnpackStore(env, {
     [UNPACK.FLIP_Y]: true,
@@ -241,33 +241,31 @@ test('m55 mask pin: post-seed pixelStorei replacement is detected, reseeded and 
     [UNPACK.ALIGNMENT, 8],
   ]), 'probe setup: live store is [false,…,8] while the stale cache is [true,…,1]');
 
-  // The next polygon frame uploads (shifted points), so the pin runs. The
-  // stale cache [true,…,1] must NOT be what gets restored: detection on the
-  // pin's first tracked read reseeds from GL and re-applies [false,…,8].
-  const reconciled = pass.apply({ items: [makePolygonItem(1)] });
-  assert.equal(reconciled.ok, true, JSON.stringify(reconciled.error || reconciled.code || ''));
-  assert.equal(reconciled.appliedCount, 1);
-  assert.deepEqual(callerTuple(), bypassTuple, 'post-replacement frame restores the live caller tuple, not the stale seed');
+  queries.reset();
+  assert.throws(
+    () => pass.apply({ items: [makePolygonItem(1)] }),
+    (err) => {
+      assert.equal(err.code, 'ERR_AIR_BACKDROP_BLUR_PASS_FAILED');
+      let cur = err;
+      let found = false;
+      while (cur) {
+        if (cur.code === 'GLTRACKER_PIXEL_STORE_UNTRACKED') found = true;
+        cur = cur.cause;
+      }
+      assert.equal(found, true, 'cause chain carries GLTRACKER_PIXEL_STORE_UNTRACKED');
+      return true;
+    },
+  );
+  assert.equal(queries.unpackTotal(), 0, 'never reseeds UNPACK cache from getParameter on replacement');
+  assert.equal(gl.pixelStorei, hostReplacement, 'replacement is not silently re-wrapped');
+  assert.deepEqual(callerTuple(), bypassTuple, 'caller tuple is not reverted to the stale seed');
   assert.equal(store.get(UNPACK.FLIP_Y), false, 'FLIP_Y not reverted to the stale true');
   assert.equal(store.get(UNPACK.ALIGNMENT), 8, 'ALIGNMENT not reverted to the stale 1');
-
-  // The replacement was re-wrapped: writes through gl.pixelStorei are
-  // tracked again and the steady path is query-free once more.
-  assert.notEqual(gl.pixelStorei, hostReplacement, 'replacement re-wrapped for tracking');
-  gl.pixelStorei(UNPACK.ROW_LENGTH, 9);
-  queries.reset();
-  const steady = pass.apply({ items: [makePolygonItem(2)] });
-  assert.equal(steady.ok, true, JSON.stringify(steady.error || steady.code || ''));
-  assert.equal(steady.appliedCount, 1);
-  assert.equal(queries.total(), 0, 're-tracked steady frame issues no getParameter at all');
-  assert.equal(store.get(UNPACK.ROW_LENGTH), 9, 'write through the re-wrapped replacement is tracked and restored');
-  assert.equal(store.get(UNPACK.FLIP_Y), false);
-  assert.equal(store.get(UNPACK.ALIGNMENT), 8);
   assert.deepEqual(env.errors, []);
   queries.restore();
 });
 
-test('m55 tracker: unwrappable pixelStorei replacement falls back to a live per-read reseed', () => {
+test('m55 tracker: unwrappable pixelStorei replacement fails closed without live per-read reseed', () => {
   const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
   const { store } = installUnpackStore(env, { [UNPACK.FLIP_Y]: true, [UNPACK.ALIGNMENT]: 1 });
   const gl = env.gl;
@@ -277,9 +275,6 @@ test('m55 tracker: unwrappable pixelStorei replacement falls back to a live per-
   assert.equal(seeded.hasStateQuery, true);
   assert.equal(readTrackedPixelStorei(gl, UNPACK.FLIP_Y), true);
 
-  // Install a replacement whose identity can never stick (accessor-backed
-  // setter swallows writes): the tracker must keep reading live values
-  // instead of trusting the cache.
   const hostile = function hostileReplacementPixelStorei(pname, value) {
     store.set(pname, value);
   };
@@ -292,12 +287,13 @@ test('m55 tracker: unwrappable pixelStorei replacement falls back to a live per-
   gl.pixelStorei(UNPACK.ALIGNMENT, 8);
 
   queries.reset();
-  assert.equal(readTrackedPixelStorei(gl, UNPACK.FLIP_Y), false, 'live value wins over the stale cache');
-  assert.equal(readTrackedPixelStorei(gl, UNPACK.ALIGNMENT), 8, 'live alignment wins over the stale cache');
-  assert.equal(queries.unpackTotal(), 12, 'each live read reseeds all six UNPACK flags');
-  // A second bypassed write through the replacement is still seen live.
-  gl.pixelStorei(UNPACK.FLIP_Y, true);
-  assert.equal(readTrackedPixelStorei(gl, UNPACK.FLIP_Y), true);
+  const isUntracked = (err) => err && err.name === 'RenderContractError'
+    && err.code === 'GLTRACKER_PIXEL_STORE_UNTRACKED';
+  assert.throws(() => readTrackedPixelStorei(gl, UNPACK.FLIP_Y), isUntracked);
+  assert.throws(() => readTrackedPixelStorei(gl, UNPACK.ALIGNMENT), isUntracked);
+  assert.equal(queries.unpackTotal(), 0, 'no live getParameter reseed is issued on untracked wrapper');
+  assert.equal(store.get(UNPACK.FLIP_Y), false);
+  assert.equal(store.get(UNPACK.ALIGNMENT), 8);
   queries.restore();
 });
 

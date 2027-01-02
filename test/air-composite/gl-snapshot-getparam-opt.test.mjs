@@ -118,12 +118,12 @@ async function loadBaselineTracker() {
   }
 }
 
-test('M1023: 10x repeated snapshots per entry point issue zero VIEWPORT/SCISSOR_BOX getParameter after the first snapshot', () => {
+test('M1023: proxied snapshots re-query VIEWPORT/SCISSOR_BOX until bypass toggles, then cache observable mode', () => {
   for (const opts of [
-    { name: 'observable letterbox (bypass untoggled)', mode: 'letterbox', observable: true, toggleBypass: false },
-    { name: 'identity mapping (bypass untoggled)', mode: 'identity', observable: true, toggleBypass: false },
-    { name: 'non-observable plain proxy', mode: 'letterbox', observable: false, toggleBypass: false },
-    { name: 'bypass toggled proxy', mode: 'letterbox', observable: true, toggleBypass: true },
+    { name: 'observable letterbox (bypass untoggled)', mode: 'letterbox', observable: true, toggleBypass: false, expectedQueries: 30 },
+    { name: 'identity mapping (bypass untoggled)', mode: 'identity', observable: true, toggleBypass: false, expectedQueries: 30 },
+    { name: 'non-observable plain proxy', mode: 'letterbox', observable: false, toggleBypass: false, expectedQueries: 30 },
+    { name: 'bypass toggled observable proxy', mode: 'letterbox', observable: true, toggleBypass: true, expectedQueries: 0 },
   ]) {
     const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
     env.gl.viewport(0, 60, 320, 240);
@@ -157,8 +157,8 @@ test('M1023: 10x repeated snapshots per entry point issue zero VIEWPORT/SCISSOR_
       if (opts.toggleBypass) proxy.withBypass(run);
       else run();
     }
-    assert.equal(queries.viewport() - beforeVp, 0, `${opts.name}: 30 snapshots issue 0 VIEWPORT queries`);
-    assert.equal(queries.scissor() - beforeSc, 0, `${opts.name}: 30 snapshots issue 0 SCISSOR_BOX queries`);
+    assert.equal(queries.viewport() - beforeVp, opts.expectedQueries, `${opts.name}: 30 snapshots VIEWPORT query count`);
+    assert.equal(queries.scissor() - beforeSc, opts.expectedQueries, `${opts.name}: 30 snapshots SCISSOR_BOX query count`);
     assert.deepEqual(env.errors, []);
   }
 });
