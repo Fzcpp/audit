@@ -36,6 +36,8 @@ const GLC = Object.freeze({
   RGBA32F: 0x8814,
   UNSIGNED_BYTE: 0x1401,
   FLOAT: 0x1406,
+  PIXEL_UNPACK_BUFFER: 0x88ec,
+  PIXEL_UNPACK_BUFFER_BINDING: 0x88ef,
 });
 
 function internalBpp(internalFormat) {
@@ -148,6 +150,20 @@ function createRecordingGL() {
     },
     drawArrays() {},
     failNextSubImage: false,
+  };
+  let pboBinding = null;
+  const enabledCaps = new Set();
+  gl.isEnabled = function isEnabled(cap) { return enabledCaps.has(cap); };
+  gl.enable = function enable(cap) { enabledCaps.add(cap); };
+  gl.disable = function disable(cap) { enabledCaps.delete(cap); };
+  gl.bindBuffer = function bindBuffer(target, buffer) {
+    calls.push({ method: 'bindBuffer', args: [target, buffer], activeUnit });
+    if (target === GLC.PIXEL_UNPACK_BUFFER) pboBinding = buffer;
+  };
+  const baseGetParameter = gl.getParameter;
+  gl.getParameter = function getParameter(pname) {
+    if (pname === GLC.PIXEL_UNPACK_BUFFER_BINDING) return pboBinding;
+    return baseGetParameter.call(gl, pname);
   };
   return gl;
 }

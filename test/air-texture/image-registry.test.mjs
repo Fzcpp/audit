@@ -2,7 +2,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createImageRegistry } from '../../src/air-texture/image-registry.mjs';
 import { createTextureManager } from '../../src/air-texture/texture-manager.mjs';
-import { createMockGL, makeDeferred } from './helpers.mjs';
+import { createMockGL as createBaseMockGL, makeDeferred } from './helpers.mjs';
+
+function createMockGL() {
+  const gl = createBaseMockGL();
+  gl.TEXTURE_BINDING_2D = 0x8069;
+  const enabledCaps = new Set();
+  const baseGetParameter = gl.getParameter;
+  gl.getParameter = function getParameter(pname) {
+    if (pname === gl.TEXTURE_BINDING_2D) return gl.boundByUnit.get(gl.activeUnit) || null;
+    if (gl.pixelStore.has(pname)) return gl.pixelStore.get(pname);
+    return baseGetParameter.call(gl, pname);
+  };
+  gl.isEnabled = function isEnabled(cap) { return enabledCaps.has(cap); };
+  gl.enable = function enable(cap) { enabledCaps.add(cap); };
+  gl.disable = function disable(cap) { enabledCaps.delete(cap); };
+  return gl;
+}
 
 test('byte resource decodes once, creates texture with decoded dimensions/source, and caches texId', async () => {
   const gl = createMockGL();

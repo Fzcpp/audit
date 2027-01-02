@@ -217,7 +217,7 @@ test('applyTextureParams on an unknown texture throws the documented lookup erro
   assert.throws(() => tm.applyTextureParams(null), /unknown texture/);
 });
 
-test('pathological sampling hints never throw inside creation (hostile + garbage degrade to linear)', () => {
+test('pathological sampling hints: garbage degrades to linear; hostile getter fails closed with typed cause', () => {
   const gl = createMockGL();
   const tm = createTextureManager({ gl });
   // garbage hint values degrade to the default filter instead of throwing
@@ -225,15 +225,22 @@ test('pathological sampling hints never throw inside creation (hostile + garbage
   assert.equal(tm.getTextureInfo(g).sampling, 'linear');
   const h = tm.createTexture({ width: 2, height: 2, imageRendering: 42 });
   assert.equal(tm.getTextureInfo(h).sampling, 'linear');
-  // hostile hint getter: safeLowerString degrades to null -> linear default,
-  // creation never throws raw out of the frame path
+  // ADR-037: hostile option getter fails closed with typed code and cause,
+  // never degrading to a silent linear fallback texture.
   const hostileOpts = { width: 2, height: 2 };
   Object.defineProperty(hostileOpts, 'sampling', {
     get() { throw new Error('hostile getter'); },
   });
-  let hh;
-  assert.doesNotThrow(() => { hh = tm.createTexture(hostileOpts); });
-  assert.equal(tm.getTextureInfo(hh).sampling, 'linear');
+  const beforeCount = tm.getStats().textures;
+  assert.throws(
+    () => tm.createTexture(hostileOpts),
+    (err) => err
+      && err.code === 'ERR_AIR_TEXTURE_OPTION_READ'
+      && err.message.includes('sampling read failed')
+      && err.cause instanceof Error
+      && err.cause.message === 'hostile getter',
+  );
+  assert.equal(tm.getStats().textures, beforeCount, 'no texture allocated on hostile option read failure');
 });
 
 test('uploader: pixelated decoded entry gets NEAREST both filters; default entry stays LINEAR', () => {

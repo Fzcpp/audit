@@ -7,13 +7,60 @@ import assert from 'node:assert/strict';
 
 import { createGlyphAtlasUploader } from '../../src/air-texture/atlas-texture-uploader.mjs';
 import { createTextureManager } from '../../src/air-texture/texture-manager.mjs';
-import { createMockGL, GL } from './helpers.mjs';
+import { createMockGL as createBaseMockGL, GL } from './helpers.mjs';
 
 const TEXTURE_BINDING_2D = 0x8069;
 
+function createMockGL() {
+  const gl = createBaseMockGL();
+  gl.TEXTURE_BINDING_2D = TEXTURE_BINDING_2D;
+  const enabledCaps = new Set();
+  let pboBinding = null;
+  const baseGetParameter = gl.getParameter;
+  gl.getParameter = function getParameter(pname) {
+    if (pname === TEXTURE_BINDING_2D) return gl.boundByUnit.get(gl.activeUnit) || null;
+    if (pname === 0x88ef) return pboBinding;
+    if (gl.pixelStore.has(pname)) return gl.pixelStore.get(pname);
+    return baseGetParameter.call(gl, pname);
+  };
+  gl.isEnabled = function isEnabled(cap) { return enabledCaps.has(cap); };
+  gl.enable = function enable(cap) { enabledCaps.add(cap); };
+  gl.disable = function disable(cap) { enabledCaps.delete(cap); };
+  gl.bindBuffer = function bindBuffer(target, buffer) {
+    gl.calls.push({ method: 'bindBuffer', args: [target, buffer], activeUnit: gl.activeUnit });
+    if (target === 0x88ec) pboBinding = buffer;
+  };
+  return gl;
+}
+
+function hasMessageInChain(err, message) {
+  let cur = err;
+  while (cur) {
+    if (cur.message === message) return true;
+    cur = cur.cause;
+  }
+  return false;
+}
+
 function createStateTrackingGL() {
   const gl = createMockGL();
-  gl.TEXTURE_BINDING_2D = TEXTURE_BINDING_2D;
+  gl.pinFailure = null;
+  const rawPixelStorei = gl.pixelStorei;
+  gl.pixelStorei = function faultInjectablePixelStorei(pname, value) {
+    const f = gl.pinFailure;
+    if (f) {
+      const isPin = (pname === GL.UNPACK_SKIP_PIXELS && value === 0)
+        || (pname === GL.UNPACK_SKIP_ROWS && value === 0)
+        || (pname === GL.UNPACK_FLIP_Y_WEBGL && value === false)
+        || (pname === GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL && value === false)
+        || (pname === GL.UNPACK_ALIGNMENT && value === 1);
+      if (isPin) {
+        f.count += 1;
+        if (f.count === f.onCall) throw new Error(f.message);
+      }
+    }
+    return rawPixelStorei.call(this, pname, value);
+  };
   gl.getParameter = function getParameter(pname) {
     gl.calls.push({ method: 'getParameter', args: [pname], activeUnit: gl.activeUnit });
     if (pname === GL.ACTIVE_TEXTURE) return GL.TEXTURE0 + gl.activeUnit;
@@ -106,7 +153,7 @@ test('M1080 flush/ensurePage restore caller UNPACK flags, ACTIVE_TEXTURE and uni
     const gl = createStateTrackingGL();
     const tm = createTextureManager({ gl });
     const pages = [mkPage(0, 11), mkPage(1, 22)];
-    const up = createGlyphAtlasUploader({ atlas: { getPages: () => pages }, textureManager: tm });
+    const up = createGlyphAtlasUploader({ atlas: { getPages: () => pages }, textureManager: tm, gl });
 
     const priorCreate = setHostState(gl, activeUnitIndex);
     up.flush();
@@ -365,24 +412,11 @@ test('M1080 pixelStorei throwing during upload pin propagates, restores other fl
 
     tm.queueAtlasUpdate(texId, { x: 5, y: 5, w: 2, h: 2, data: new Uint8Array(4).fill(170) });
 
-    const origStore = gl.pixelStorei;
-    let pinCalls = 0;
-    gl.pixelStorei = function (pname, value) {
-      const isPin = (pname === GL.UNPACK_SKIP_PIXELS && value === 0)
-        || (pname === GL.UNPACK_SKIP_ROWS && value === 0)
-        || (pname === GL.UNPACK_FLIP_Y_WEBGL && value === false)
-        || (pname === GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL && value === false)
-        || (pname === GL.UNPACK_ALIGNMENT && value === 1);
-      if (isPin) {
-        pinCalls += 1;
-        if (pinCalls === throwOnPinCall) throw new Error('simulated pixelStorei pin failure');
-      }
-      return origStore.call(this, pname, value);
-    };
-
-    assert.throws(() => up.flush(), /simulated pixelStorei pin failure/);
-    assert.ok(pinCalls >= throwOnPinCall, `pin failure fired at call ${throwOnPinCall}`);
-    gl.pixelStorei = origStore;
+    const fault = { onCall: throwOnPinCall, count: 0, message: 'simulated pixelStorei pin failure' };
+    gl.pinFailure = fault;
+    assert.throws(() => up.flush(), (err) => hasMessageInChain(err, fault.message));
+    assert.ok(fault.count >= throwOnPinCall, `pin failure fired at call ${throwOnPinCall}`);
+    gl.pinFailure = null;
 
     // Manager's own outer pin bracket restores snapshot on pin failure; uploader
     // state bracket restores everything else (active unit, unit 0 binding).
@@ -601,23 +635,10 @@ test('M1080 pixelStorei throwing during initial createTexture restores host flag
     const up = createGlyphAtlasUploader({ page, textureManager: tm });
     const prior = setHostState(gl, 2);
 
-    const origStore = gl.pixelStorei;
-    let pinCalls = 0;
-    gl.pixelStorei = function (pname, value) {
-      const isPin = (pname === GL.UNPACK_SKIP_PIXELS && value === 0)
-        || (pname === GL.UNPACK_SKIP_ROWS && value === 0)
-        || (pname === GL.UNPACK_FLIP_Y_WEBGL && value === false)
-        || (pname === GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL && value === false)
-        || (pname === GL.UNPACK_ALIGNMENT && value === 1);
-      if (isPin) {
-        pinCalls += 1;
-        if (pinCalls === throwOnCall) throw new Error('pixelStorei boom during create');
-      }
-      return origStore.call(this, pname, value);
-    };
-
-    assert.throws(() => up.flush(), /pixelStorei boom during create/);
-    gl.pixelStorei = origStore;
+    const fault = { onCall: throwOnCall, count: 0, message: 'pixelStorei boom during create' };
+    gl.pinFailure = fault;
+    assert.throws(() => up.flush(), (err) => hasMessageInChain(err, fault.message));
+    gl.pinFailure = null;
     assertHostState(gl, prior, `initial create pixelStorei throw #${throwOnCall}`);
     assert.equal(up.getTexture(0), null);
     assert.equal(up.getStats().glyphPages, 0);
