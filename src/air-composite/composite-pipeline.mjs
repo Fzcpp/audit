@@ -131,7 +131,17 @@ import {
   getGroupBoundsKernel,
   resolveDefaultGroupBoundsKernel,
 } from './group-layer.mjs';
-import { snapshotPipelineGLState as snapshotGLState, readTrackedCapEnabled } from './gl-state-tracker.mjs';
+import {
+  snapshotPipelineGLState as snapshotGLState,
+  readTrackedCapEnabled,
+  isFullyTrackedContext,
+  readTrackedDrawFramebuffer,
+  readTrackedReadFramebuffer,
+  readTrackedCurrentProgram,
+  readTrackedVao,
+  readTrackedClearColor,
+  readTrackedBlend,
+} from './gl-state-tracker.mjs';
 
 // M414: kernel-expanded instance streams (render-plan S2i Stage B, abi-v7)
 // carry one instance-range row `[instanceStart, instanceCount]` per plan item
@@ -538,20 +548,60 @@ function restoreGLState(gl, saved) {
   const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
   const textureTarget = enumOf(gl, 'TEXTURE_2D');
   const texture0 = enumOf(gl, 'TEXTURE0');
-  callIf(gl, 'bindFramebuffer', drawTarget, saved.drawFb);
-  callIf(gl, 'bindFramebuffer', readTarget, saved.readFb);
+  // M1037: query-free diff-skip for non-proxied GL state. Cached values are
+  // trusted only when isFullyTrackedContext confirms every setter wrapper
+  // feeding them (and getParameter) is still the tracker's own wrapper; an
+  // untracked context, post-seed method replacement, or read failure returns
+  // null and falls back to unconditional restore with zero extra queries.
+  // viewport and scissorBox stay unconditional so boot's viewport/scissor
+  // proxy mapping is exercised on every restore (M462 rule).
+  let live = null;
+  try {
+    if (isFullyTrackedContext(gl)) {
+      live = {
+        drawFb: readTrackedDrawFramebuffer(gl),
+        readFb: readTrackedReadFramebuffer(gl),
+        prog: readTrackedCurrentProgram(gl),
+        vao: readTrackedVao(gl),
+        clearColor: readTrackedClearColor(gl),
+        blend: readTrackedBlend(gl),
+      };
+    }
+  } catch {
+    live = null;
+  }
+  if (!live || live.drawFb === undefined || live.drawFb !== saved.drawFb) {
+    callIf(gl, 'bindFramebuffer', drawTarget, saved.drawFb);
+  }
+  if (!live || live.readFb === undefined || live.readFb !== saved.readFb) {
+    callIf(gl, 'bindFramebuffer', readTarget, saved.readFb);
+  }
   if (saved.viewport) {
     callIf(gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
   }
   if (saved.scissorBox) {
     callIf(gl, 'scissor', saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
   }
-  callIf(gl, 'useProgram', saved.prog || null);
+  const savedProg = saved.prog || null;
+  if (!live || live.prog === undefined || live.prog !== savedProg) {
+    callIf(gl, 'useProgram', savedProg);
+  }
   if (saved.vao !== undefined && typeof gl.bindVertexArray === 'function') {
-    callIf(gl, 'bindVertexArray', saved.vao || null);
+    if (!live || live.vao !== (saved.vao || null)) {
+      callIf(gl, 'bindVertexArray', saved.vao || null);
+    }
   }
   if (saved.clearColor && typeof gl.clearColor === 'function') {
-    gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
+    const cc = saved.clearColor;
+    const lc = live ? live.clearColor : null;
+    const skipClearColor = lc && lc.length >= 4
+      && cc[0] !== undefined && cc[0] !== null && lc[0] === cc[0]
+      && cc[1] !== undefined && cc[1] !== null && lc[1] === cc[1]
+      && cc[2] !== undefined && cc[2] !== null && lc[2] === cc[2]
+      && cc[3] !== undefined && cc[3] !== null && lc[3] === cc[3];
+    if (!skipClearColor) {
+      gl.clearColor(cc[0], cc[1], cc[2], cc[3]);
+    }
   }
   // M462: skip cap restores whose live tracked value already equals the
   // saved entry value; the tracked read is query-free and never touches the
@@ -565,23 +615,36 @@ function restoreGLState(gl, saved) {
     if (saved.caps[key]) callIf(gl, 'enable', enumOf(gl, key));
     else callIf(gl, 'disable', enumOf(gl, key));
   }
-  const b = saved.blend;
+  const b = saved.blend || [];
+  const liveBlend = live ? live.blend : null;
   const rgbSrc = b[0];
   const rgbDst = b[1];
   if (rgbSrc !== undefined && rgbSrc !== null && rgbDst !== undefined && rgbDst !== null) {
     const srcAlpha = b[2] === undefined || b[2] === null ? rgbSrc : b[2];
     const dstAlpha = b[3] === undefined || b[3] === null ? rgbDst : b[3];
-    if (typeof gl.blendFuncSeparate === 'function') {
-      callIf(gl, 'blendFuncSeparate', rgbSrc, rgbDst, srcAlpha, dstAlpha);
-    } else if (typeof gl.blendFunc === 'function') {
-      gl.blendFunc(rgbSrc, rgbDst);
+    const skipFactors = liveBlend && liveBlend.length >= 4
+      && liveBlend[0] === rgbSrc && liveBlend[1] === rgbDst
+      && liveBlend[2] !== undefined && liveBlend[2] !== null && liveBlend[2] === srcAlpha
+      && liveBlend[3] !== undefined && liveBlend[3] !== null && liveBlend[3] === dstAlpha;
+    if (!skipFactors) {
+      if (typeof gl.blendFuncSeparate === 'function') {
+        callIf(gl, 'blendFuncSeparate', rgbSrc, rgbDst, srcAlpha, dstAlpha);
+      } else if (typeof gl.blendFunc === 'function') {
+        gl.blendFunc(rgbSrc, rgbDst);
+      }
     }
   }
   if (b[4] !== undefined && b[4] !== null) {
-    if (typeof gl.blendEquationSeparate === 'function') {
-      callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
-    } else if (typeof gl.blendEquation === 'function') {
-      gl.blendEquation(b[4]);
+    const eqAlpha = b[5] === undefined || b[5] === null ? b[4] : b[5];
+    const skipEquation = liveBlend && liveBlend.length >= 6
+      && liveBlend[4] === b[4]
+      && liveBlend[5] !== undefined && liveBlend[5] !== null && liveBlend[5] === eqAlpha;
+    if (!skipEquation) {
+      if (typeof gl.blendEquationSeparate === 'function') {
+        callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
+      } else if (typeof gl.blendEquation === 'function') {
+        gl.blendEquation(b[4]);
+      }
     }
   }
   callIf(gl, 'activeTexture', texture0);
