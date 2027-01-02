@@ -1475,7 +1475,7 @@ function installSelectSurface(el) {
             const opt = this.ownerDocument && typeof this.ownerDocument.createElement === 'function'
               ? this.ownerDocument.createElement('option')
               : new VElement('option');
-            try { this.appendChild(opt); } catch { break; }
+            this.appendChild(opt);
           }
         } else if (want < opts.length) {
           opts = selectOptionList(this);
@@ -1922,7 +1922,12 @@ function computeValidity(el) {
       if (maxl !== null && maxl >= 0 && v.length > maxl) out.tooLong = true;
       const pat = el._attrs.get('pattern');
       if (pat) {
-        try { if (!(new RegExp(`^(?:${pat})$`)).test(v)) out.patternMismatch = true; } catch { /* 非法 pattern 按规范忽略 */ }
+        // WHATWG HTML constraint validation contract: a pattern attribute whose
+        // value is not a valid regular expression compiles to null and its
+        // patternMismatch constraint does not apply (grammar return, not an error swallow).
+        try { if (!(new RegExp(`^(?:${pat})$`)).test(v)) out.patternMismatch = true; } catch (err) {
+          if (!(err instanceof SyntaxError)) throw err;
+        }
       }
       if (type === 'number' || type === 'range') {
         const num = Number(v);
@@ -2642,19 +2647,15 @@ function installScriptSurface(el) {
  * shared (webgl2-3d) virtual canvas to the native host canvas backing store — in
  * Chrome, `canvas.width = w` resizes the element's own drawing buffer, so Three.js
  * `renderer.setSize(w, h)` + `setPixelRatio(p)` writing the virtual attributes must
- * reach the native shared canvas. Canvas elements only; every failure fails soft
- * (hook absence/throw never breaks the attribute write itself).
+ * reach the native shared canvas. Canvas elements only; an absent hook is a no-op,
+ * while hook exceptions propagate fail-closed (ADR-037, no fail-soft swallow).
  */
 function notifyCanvasBackingSize(el, key) {
   if (!el || el._tagLower !== 'canvas') return;
   const doc = el.ownerDocument;
   const hook = doc ? doc._canvasSizeHook : null;
   if (typeof hook !== 'function') return;
-  try {
-    hook(el, key, readUnsignedAttr(el, key, key === 'width' ? 300 : 150));
-  } catch {
-    // A broken backing hook must never break the attribute write (fail soft).
-  }
+  hook(el, key, readUnsignedAttr(el, key, key === 'width' ? 300 : 150));
 }
 
 function installCanvasSurface(el) {
@@ -3898,21 +3899,21 @@ export class VElement extends VNode {
       // reflection surface (parsed / createElementNS SVG scripts never get one).
       if (this._tagLower === 'script') {
         for (const prop of ['src', 'type', 'async', 'defer', 'noModule']) {
-          try { delete this[prop]; } catch { /* non-configurable: leave readable */ }
+          delete this[prop];
         }
       }
       // M856：HTML 表格元素被 adopt 进 SVG 时同步摘除表格面（同 script 口径）。
       if (TABLE_CELL_TAGS.has(this._tagLower)) {
         for (const prop of ['colSpan', 'rowSpan', 'cellIndex', 'headers', 'scope', 'abbr']) {
-          try { delete this[prop]; } catch { /* leave readable */ }
+          delete this[prop];
         }
       } else if (this._tagLower === 'table') {
         for (const prop of ['caption', 'tHead', 'tFoot', 'rows', 'tBodies', 'deleteRow', 'insertRow', 'deleteCaption', 'createCaption', 'createTHead', 'createTFoot', 'createTBody']) {
-          try { delete this[prop]; } catch { /* leave readable */ }
+          delete this[prop];
         }
       } else if (this._tagLower === 'tr') {
         for (const prop of ['rowIndex', 'sectionRowIndex', 'cells', 'insertCell', 'deleteCell']) {
-          try { delete this[prop]; } catch { /* leave readable */ }
+          delete this[prop];
         }
       }
     }
