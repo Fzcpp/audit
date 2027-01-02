@@ -468,15 +468,16 @@ test('M1048 rowOf matches pinned baseline across 5,000 mixed queries per scenari
             }
             const snapshot = Array.from(branchHit.row);
             retainedWrappers.push({ node, pseudo, wrapper: branchHit, rowRef: branchHit.row, snapshot });
-            assert.equal(
-              branchContract.rowOf(node, pseudo),
+            const repeatHit = branchContract.rowOf(node, pseudo);
+            assert.notEqual(
+              repeatHit,
               branchHit,
-              'branch (a): same-frame repeated rowOf for same row returns cached wrapper ===',
+              'branch (b): same-frame repeated rowOf returns a fresh wrapper (!==)',
             );
             assert.equal(
-              branchContract.rowOf(node, pseudo).row,
+              repeatHit.row,
               branchHit.row,
-              'cached wrapper keeps the exact same row Uint32Array reference across calls',
+              'repeated rowOf wrappers point to the exact same row Uint32Array reference',
             );
           }
         }
@@ -493,7 +494,7 @@ test('M1048 rowOf matches pinned baseline across 5,000 mixed queries per scenari
           assert.notEqual(
             later,
             kept.wrapper,
-            'branch (a): wrappers from two separate sample() builds are strictly !== (cross-frame isolation)',
+            'branch (b): wrappers from two separate sample() builds are strictly !== (cross-frame isolation)',
           );
           assert.equal(kept.wrapper.row, kept.rowRef, 'earlier wrapper still points to its own Uint32Array');
           assert.deepEqual(Array.from(kept.wrapper.row), kept.snapshot, 'earlier wrapper row content unpolluted');
@@ -518,7 +519,7 @@ test('M1048 rowOf matches pinned baseline across 5,000 mixed queries per scenari
   }
 });
 
-test('M1048 branch (a) wrapper sharing, node-vs-nodeId precedence, and raw pseudoKey semantics', () => {
+test('M1048 branch (b) fresh wrappers, alias-write isolation, node-vs-nodeId precedence, and raw pseudoKey semantics', () => {
   const [full, mixed] = buildScenarios();
   const branchSampler = branchNamespace.createHostAnimationSampler({ core: instantiate() });
   const baselineSampler = baselineModule.createHostAnimationSampler({ core: instantiate() });
@@ -529,21 +530,45 @@ test('M1048 branch (a) wrapper sharing, node-vs-nodeId precedence, and raw pseud
     const n0 = full.visits[0].node;
 
     assert.notEqual(b1.rowOf(n0, null), b1.rowOf(n0, null), 'baseline allocates fresh wrapper per call');
-    assert.equal(c1.rowOf(n0, null), c1.rowOf(n0, null), 'branch caches wrapper per row within frame');
-    assert.equal(c1.rowOf(n0, undefined), c1.rowOf(n0, null), 'undefined pseudo shares element wrapper');
-    assert.equal(c1.rowOf(n0, ''), c1.rowOf(n0, null), "'' pseudo shares element wrapper");
+    const r1 = c1.rowOf(n0, null);
+    const r2 = c1.rowOf(n0, null);
+    assert.notEqual(r1, r2, 'branch (b): same-frame two rowOf calls return strictly !== wrappers');
+    assert.equal(r1.row, r2.row, 'same-frame two rowOf wrappers point to the same row Uint32Array');
+    assert.equal(c1.rowOf(n0, undefined).row, c1.rowOf(n0, null).row, 'undefined pseudo resolves same element row');
+    assert.equal(c1.rowOf(n0, '').row, c1.rowOf(n0, null).row, "'' pseudo resolves same element row");
     assert.equal(
-      c1.rowOf(n0, null),
-      c1.rowOf({ nodeId: n0.nodeId }, null),
-      'node-key hit and nodeId-key hit resolving to same row share one cached wrapper',
+      c1.rowOf(n0, null).row,
+      c1.rowOf({ nodeId: n0.nodeId }, null).row,
+      'node-key hit and nodeId-key hit resolve to same row Uint32Array',
     );
-    assert.notEqual(c1.rowOf(n0, null), c2.rowOf(n0, null), 'same-frame wrappers never shared across builds');
+    assert.notEqual(c1.rowOf(n0, null), c2.rowOf(n0, null), 'wrappers from two builds are strictly !== (cross-frame isolation)');
     assert.notEqual(
       c1.rowOf(n0, null),
       c1.rowOf(n0, '::before'),
       'distinct element and ::before rows keep distinct wrappers and rows',
     );
     assert.notEqual(c1.rowOf(n0).row, c1.rowOf(n0, '::before').row);
+
+    const bFresh = sampleScenario(baselineSampler, full, 0);
+    const cFresh = sampleScenario(branchSampler, full, 0);
+    for (const pseudo of [null, '::before', '::after']) {
+      const node = full.visits.find((v) => v.pseudo === pseudo).node;
+      const w1Base = bFresh.rowOf(node, pseudo);
+      const origRowBase = w1Base.row;
+      w1Base.row = new Uint32Array(128).fill(0xdeadbeef);
+      const w2Base = bFresh.rowOf(node, pseudo);
+      assert.equal(w2Base.row, origRowBase, `baseline pseudo=${pseudo}: w1.row overwrite does not affect w2.row`);
+      assert.notEqual(w1Base, w2Base);
+
+      const w1 = cFresh.rowOf(node, pseudo);
+      const origRow = w1.row;
+      w1.row = new Uint32Array(128).fill(1);
+      const w2 = cFresh.rowOf(node, pseudo);
+      assert.equal(w2.row, origRow, `branch pseudo=${pseudo}: w2.row === origRow after mutating w1.row`);
+      assert.equal(w2.row === origRow, w2Base.row === origRowBase, 'w2.row === origRow matches baseline');
+      assert.notEqual(w1, w2, 'mutated wrapper w1 is never handed out again');
+      assert.deepEqual(Array.from(w2.row), Array.from(w2Base.row), 'w2.row contents match baseline after w1.row mutation');
+    }
 
     const cm = sampleScenario(branchSampler, mixed, 0);
     const bm = sampleScenario(baselineSampler, mixed, 0);
@@ -553,22 +578,28 @@ test('M1048 branch (a) wrapper sharing, node-vs-nodeId precedence, and raw pseud
     const cmB = cm.rowOf(targetB, null);
     const byId = cm.rowOf({ nodeId: 8200 }, null);
     assert.ok(cmA && cmB && byId);
-    assert.equal(cmB, byId, 'node Map hit precedes nodeId Map fallback on wrapper identity');
-    assert.notEqual(cmA, byId, 'colliding nodeId Map entry does not override node Map hit');
+    assert.equal(cmB.row, byId.row, 'node Map hit precedes nodeId Map fallback to same row');
+    assert.notEqual(cmB, byId, 'separate rowOf calls return distinct wrappers even for same row');
+    assert.notEqual(cmA.row, byId.row, 'colliding nodeId Map entry does not override node Map hit');
     assert.deepEqual(Array.from(cmA.row), Array.from(bm.rowOf(targetA, null).row));
     assert.deepEqual(Array.from(cmB.row), Array.from(bm.rowOf(targetB, null).row));
 
-    assert.notEqual(cmA.row, byId.row, 'targetA node-key element row differs from nodeId fallback row');
     assert.equal(
+      cm.rowOf(targetA, '::before').row,
+      cm.rowOf(targetB, '::before').row,
+      'targetA has no ::before of its own so both queries fall back to shared nodeId ::before row',
+    );
+    assert.notEqual(
       cm.rowOf(targetA, '::before'),
       cm.rowOf(targetB, '::before'),
-      'targetA has no ::before of its own so both queries fall back to shared nodeId ::before row and share wrapper',
+      'fallback wrappers remain fresh per call',
     );
     assert.equal(cm.rowOf({ nodeId: 8200 }, '::after'), null, 'missing ::after stays null even when element rows exist');
 
     const sharedOnlyNodeIdRow = cm.rowOf({ nodeId: 8401 }, null);
     assert.ok(sharedOnlyNodeIdRow, 'pure nodeId entry (null visit.node) found via nodeId Map');
-    assert.equal(sharedOnlyNodeIdRow, cm.rowOf({ nodeId: 8401 }, ''));
+    assert.equal(sharedOnlyNodeIdRow.row, cm.rowOf({ nodeId: 8401 }, '').row);
+    assert.notEqual(sharedOnlyNodeIdRow, cm.rowOf({ nodeId: 8401 }, ''));
     assert.equal(cm.rowOf({ nodeId: '8401' }, null), null, 'string nodeId never coerced to number');
     assert.equal(cm.rowOf({ nodeId: 8401.5 }, null), null, 'non-integer nodeId ignored');
     assert.ok(cm.rowOf(targetB, '::before'), 'targetB ::before row present');

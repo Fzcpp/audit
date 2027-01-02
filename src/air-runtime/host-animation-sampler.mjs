@@ -1505,8 +1505,6 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     pauseElapsed.length = 0;
     keyframeNames.clear();
 
-    const wrapperByRow = new Map();
-
     function rowOf(node, pseudo) {
       const pseudoKey = pseudo === undefined || pseudo === null || pseudo === '' ? '' : pseudo;
       if (node === undefined || node === null) return null;
@@ -1531,12 +1529,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
         }
       }
       if (row === null) return null;
-      let wrapper = wrapperByRow.get(row);
-      if (wrapper === undefined) {
-        wrapper = { row };
-        wrapperByRow.set(row, wrapper);
-      }
-      return wrapper;
+      return { row };
     }
 
     return {
