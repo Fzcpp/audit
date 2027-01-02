@@ -34,13 +34,13 @@ import {
 // observable behavior of the three optimized paths:
 // - preflightDrawColors walks the constant fillStyle/strokeStyle/shadowColor
 //   list with an indexed loop: string values reach kernel parseColor in order
-//   before any host paint, non-strings are skipped, a throwing plain getter on
-//   one prop is swallowed while the remaining props are still parsed, and an
+//   before any host paint, non-strings are skipped, a throwing getter on one
+//   prop fails closed with a typed error and zero host draw calls, and an
 //   unbound adapter fails closed with zero host draw calls;
 // - parseFontSizePx memoizes the last font string -> px result: the dirty
-//   text bound stays exact across repeated, alternating, fractional, invalid
-//   and hostile-getter font states (single-entry memo never returns a stale
-//   size for a distinct string);
+//   text bound stays exact across repeated, alternating, fractional and
+//   invalid font states (single-entry memo never returns a stale size for
+//   a distinct string), while a throwing font getter propagates typed error;
 // - lookupRecord / isWrapperShaped / canonicalizeContextObject walk the
 //   constant WRAPPER_FIELDS vocabulary with indexed loops: first-field
 //   precedence, last-field ('backing') resolution, and the structured
@@ -175,26 +175,26 @@ test('HOTB10 preflightDrawColors skips non-string colors and keeps parsing the r
   }
 });
 
-test('HOTB10 preflightDrawColors swallows a throwing plain getter on one prop and still parses the rest', () => {
+test('HOTB10 preflightDrawColors fails closed on a throwing plain getter with typed cause and zero host draw', () => {
   const { spy, adapter } = createSpyBinding();
   setValueCoreAdapterProvider(adapter);
   try {
+    const rootCause = new Error('hostile fillStyle getter');
     const host = createRecordingHostCanvas();
     Object.defineProperty(host.context, 'fillStyle', {
       configurable: true,
-      get() { throw new Error('hostile fillStyle getter'); },
+      get() { throw rootCause; },
     });
     const backend = createCanvasBackend({ createHostCanvas: () => host.canvas });
     const ctx = backend.getContext(makeColorElement(64), '2d');
     ctx.strokeStyle = '#445566';
     ctx.shadowColor = '#778899';
-    ctx.fillRect(1, 2, 3, 4);
-    assert.deepEqual(
-      spy.texts.slice(0, 2),
-      ['#445566', '#778899'],
-      'throwing fillStyle getter is skipped; strokeStyle and shadowColor still reach parseColor',
+    assert.throws(
+      () => ctx.fillRect(1, 2, 3, 4),
+      (err) => err && err.code === CODES.DRAW_FAILED && err.cause === rootCause,
     );
-    assert.equal(host.calls.filter((c) => c[0] === 'fillRect').length, 1);
+    assert.deepEqual(spy.texts, [], 'throwing fillStyle getter aborts preflight before any parseColor');
+    assert.equal(host.calls.filter((c) => c[0] === 'fillRect').length, 0, 'zero host draw calls on preflight failure');
   } finally {
     setValueCoreAdapterProvider(baseAdapter);
   }
@@ -242,15 +242,21 @@ test('HOTB10 parseFontSizePx memo keeps exact text dirty bounds across repeated,
   // A distinct string sharing a prefix must never reuse the previous memo slot:
   // 21px: wEst 42, padX 42 + 42 = 84 -> x [16, 226], y 8, h 84.
   assert.deepEqual(bound('21px sans-serif'), { x: 16, y: 8, width: 210, height: 84 });
-  // Hostile font getter: readFontPx catches and falls back to 10px (memo untouched).
+  // Hostile font getter: fails closed with typed error and cause, no host draw.
   const raw = backend.getRawContext2D(el);
+  const fontCause = new Error('hostile font getter');
   Object.defineProperty(raw, 'font', {
     configurable: true,
-    get() { throw new Error('hostile font getter'); },
+    get() { throw fontCause; },
   });
   backend.resetDirtyRects(el);
-  ctx.fillText('xx', 100, 50);
-  assert.deepEqual(backend.peekDirtyRect(el), { x: 60, y: 30, width: 100, height: 40 });
+  const versionBefore = backend.getDirtyVersion(el);
+  assert.throws(
+    () => ctx.fillText('xx', 100, 50),
+    (err) => err && err.code === CODES.DRAW_FAILED && err.cause === fontCause,
+  );
+  assert.equal(backend.peekDirtyRect(el), null, 'failed fillText does not fault dirty rect');
+  assert.equal(backend.getDirtyVersion(el), versionBefore, 'failed fillText does not advance dirty version');
 });
 
 test('HOTB10 wrapper-field indexed loops keep first-field precedence and last-field resolution', () => {
