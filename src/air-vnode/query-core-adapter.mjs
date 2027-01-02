@@ -178,6 +178,73 @@ function isKernelSyntaxError(error) {
 
 const PROGRAM_CACHE_MAX = 2048;
 
+// Module-level bounded LRU of compiled selector artifacts (CSP1 program bytes
+// and the frozen query AST) keyed by the injected core `exports` identity
+// (provider/adapter binding), the numeric selector dialect and the selector
+// string. Pure syntax products only: no wasm pointers or temporary memory
+// views are stored, and query results are never cached. A new provider/core
+// binding gets a fresh WeakMap bucket, so re-binding never reuses compiled
+// artifacts from an old kernel instance. Stored bytes are private copies; a
+// cache hit hands out a fresh `.slice()` copy so a caller mutating returned
+// bytes cannot corrupt the cache.
+const COMPILED_SELECTOR_CACHE_MAX = 256;
+const COMPILED_SELECTOR_MAX_CHARS = 4096;
+const COMPILED_SELECTOR_MAX_BYTES = 65536;
+const compiledSelectorCache = new WeakMap();
+
+function deepFreezeSelectorAst(value, seen = new Set()) {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) deepFreezeSelectorAst(value[i], seen);
+  } else {
+    for (const k of Object.keys(value)) deepFreezeSelectorAst(value[k], seen);
+  }
+  return Object.freeze(value);
+}
+
+function compiledSelectorKey(dialect, selector) {
+  return `${dialect >>> 0}\u0000${selector}`;
+}
+
+function getSharedCompiledSelector(identity, dialect, selector) {
+  if (!identity || typeof identity !== 'object') return null;
+  if (typeof selector !== 'string' || selector.length > COMPILED_SELECTOR_MAX_CHARS) return null;
+  const bucket = compiledSelectorCache.get(identity);
+  if (!bucket) return null;
+  const key = compiledSelectorKey(dialect, selector);
+  const entry = bucket.get(key);
+  if (entry === undefined) return null;
+  // LRU touch: re-insert so the oldest entry is always the first key.
+  bucket.delete(key);
+  bucket.set(key, entry);
+  return entry;
+}
+
+function setSharedCompiledSelector(identity, dialect, selector, ast, program) {
+  if (!identity || typeof identity !== 'object') return;
+  if (typeof selector !== 'string' || selector.length > COMPILED_SELECTOR_MAX_CHARS) return;
+  if (!(program instanceof Uint8Array) || program.length === 0 || program.length > COMPILED_SELECTOR_MAX_BYTES) return;
+  let bucket = compiledSelectorCache.get(identity);
+  if (!bucket) {
+    bucket = new Map();
+    compiledSelectorCache.set(identity, bucket);
+  }
+  const key = compiledSelectorKey(dialect, selector);
+  const existing = bucket.get(key);
+  const entry = Object.freeze({
+    ast: ast !== null && ast !== undefined ? ast : (existing ? existing.ast : null),
+    program: program.slice(),
+  });
+  if (existing !== undefined) bucket.delete(key);
+  while (bucket.size >= COMPILED_SELECTOR_CACHE_MAX) {
+    const oldestKey = bucket.keys().next().value;
+    bucket.delete(oldestKey);
+  }
+  bucket.set(key, entry);
+}
+
 // Kernel result words are little-endian u32; on a little-endian host (all
 // supported wasm hosts) the result span is read as a direct Uint32Array view
 // instead of per-element DataView calls.
@@ -342,6 +409,13 @@ function createAdapterInstance(exports, memory) {
         return cached;
       }
       if (hasUnpairedSurrogate(key)) return null;
+      const shared = getSharedCompiledSelector(exports, SELECTOR_KERNEL_DIALECT.QUERY, key);
+      if (shared !== null && shared.ast !== null && shared.program !== null) {
+        const result = Object.freeze({ groups: shared.ast, program: shared.program.slice() });
+        if (compiledCache.size >= PROGRAM_CACHE_MAX) compiledCache.clear();
+        compiledCache.set(key, result);
+        return result;
+      }
       const parser = this.selectorKernelParser();
       if (!parser) return null;
       let parsed;
@@ -365,7 +439,9 @@ function createAdapterInstance(exports, memory) {
         );
         throw mapped;
       }
-      const result = Object.freeze({ groups: parsed.ast, program: parsed.program });
+      const groups = deepFreezeSelectorAst(parsed.ast);
+      const result = Object.freeze({ groups, program: parsed.program });
+      setSharedCompiledSelector(exports, SELECTOR_KERNEL_DIALECT.QUERY, key, groups, parsed.program);
       if (compiledCache.size >= PROGRAM_CACHE_MAX) compiledCache.clear();
       compiledCache.set(key, result);
       return result;
@@ -384,8 +460,13 @@ function createAdapterInstance(exports, memory) {
       const parser = this.selectorKernelParser();
       if (!parser) return null;
       const key = String(selectorText);
+      const shared = getSharedCompiledSelector(exports, SELECTOR_KERNEL_DIALECT.STYLE, key);
+      if (shared !== null && shared.ast !== null) return shared.ast;
       try {
-        return parser.parseSelectorList(key);
+        const parsed = parser.parse(key, SELECTOR_KERNEL_DIALECT.STYLE);
+        const ast = deepFreezeSelectorAst(parsed.ast);
+        setSharedCompiledSelector(exports, SELECTOR_KERNEL_DIALECT.STYLE, key, ast, parsed.program);
+        return ast;
       } catch (err) {
         if (err instanceof SelectorError) {
           throw new QueryCoreAdapterError(
@@ -424,6 +505,13 @@ function createAdapterInstance(exports, memory) {
       }
       const key = String(selectorText);
       if (programCache.has(key)) return programCache.get(key);
+      const shared = getSharedCompiledSelector(exports, SELECTOR_KERNEL_DIALECT.QUERY, key);
+      if (shared !== null && shared.program !== null) {
+        const copy = shared.program.slice();
+        if (programCache.size >= PROGRAM_CACHE_MAX) programCache.clear();
+        programCache.set(key, copy);
+        return copy;
+      }
       if (hasUnpairedSurrogate(key)) {
         if (programCache.size >= PROGRAM_CACHE_MAX) programCache.clear();
         programCache.set(key, null);
@@ -472,6 +560,7 @@ function createAdapterInstance(exports, memory) {
         );
       }
       const copy = new Uint8Array(buf, progPtr, progLen).slice();
+      setSharedCompiledSelector(exports, SELECTOR_KERNEL_DIALECT.QUERY, key, null, copy);
       if (programCache.size >= PROGRAM_CACHE_MAX) programCache.clear();
       programCache.set(key, copy);
       return copy;
