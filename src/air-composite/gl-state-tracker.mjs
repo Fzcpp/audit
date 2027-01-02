@@ -889,53 +889,11 @@ function applyCachedViewportQuad(state, quad) {
   }
 }
 
-// The proxy rebuilds its `mapping` object on every mapped viewport/scissor call
-// (boot's refreshLetterboxMapping returns a fresh object), so slot identity must
-// compare the mapping's field values, and stored slots keep a snapshot copy so a
-// later in-place mutation of the live mapping object cannot alias the cache.
-function snapshotMappingValue(value, depth) {
-  if (value === null || typeof value !== 'object') return value;
-  if (depth <= 0) return value;
-  if (Array.isArray(value)) {
-    const out = new Array(value.length);
-    for (let i = 0; i < value.length; i += 1) out[i] = snapshotMappingValue(value[i], depth - 1);
-    return out;
-  }
-  const out = {};
-  const keys = Object.keys(value);
-  for (let i = 0; i < keys.length; i += 1) out[keys[i]] = snapshotMappingValue(value[keys[i]], depth - 1);
-  return out;
-}
-
-function sameMappingValues(a, b) {
-  if (a === b) return true;
-  if (a === null || b === null || a === undefined || b === undefined) return false;
-  if (typeof a !== 'object' || typeof b !== 'object') return false;
-  const aArray = Array.isArray(a);
-  if (aArray !== Array.isArray(b)) return false;
-  if (aArray) {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
-      if (!sameMappingValues(a[i], b[i])) return false;
-    }
-    return true;
-  }
-  const aKeys = Object.keys(a);
-  const bKeys = Object.keys(b);
-  if (aKeys.length !== bKeys.length) return false;
-  for (let i = 0; i < aKeys.length; i += 1) {
-    const key = aKeys[i];
-    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
-    if (!sameMappingValues(a[key], b[key])) return false;
-  }
-  return true;
-}
-
 function findProxyViewportModeSlot(state, mapping, nativeW, nativeH, create) {
   const cache = state.proxyViewportModeCache;
   for (let i = 0; i < state.proxyViewportModeCount; i += 1) {
     const entry = cache[i];
-    if (sameMappingValues(entry.mapping, mapping) && entry.nativeW === nativeW && entry.nativeH === nativeH) {
+    if (entry.mapping === mapping && entry.nativeW === nativeW && entry.nativeH === nativeH) {
       return entry;
     }
   }
@@ -954,34 +912,14 @@ function storeProxyViewportModeEntry(state, mapping, nativeW, nativeH, quad) {
   if (!quad) return;
   const entry = findProxyViewportModeSlot(state, mapping, nativeW, nativeH, true);
   if (!entry) return;
-  const seq = state.proxyViewportWriteSeq;
-  const cache = state.proxyViewportModeCache;
-  for (let i = 0; i < state.proxyViewportModeCount; i += 1) {
-    const other = cache[i];
-    if (other !== entry && other.writeSeq === seq) other.writeSeq = -1;
-  }
-  entry.mapping = snapshotMappingValue(mapping, 2);
+  entry.mapping = mapping;
   entry.nativeW = nativeW;
   entry.nativeH = nativeH;
-  entry.writeSeq = seq;
+  entry.writeSeq = state.proxyViewportWriteSeq;
   entry.viewport[0] = quad[0];
   entry.viewport[1] = quad[1];
   entry.viewport[2] = quad[2];
   entry.viewport[3] = quad[3];
-}
-
-// A confirmed quad is served only when its writeSeq is unchanged AND its
-// snapshotted mapping values, nativeW and nativeH all match the observable
-// signature: any mismatch falls back to a native query (fail-safe), so a raw
-// write followed by a mapping refresh can never return a stale cached quad.
-function findFreshProxyViewportEntry(state, mapping, nativeW, nativeH, writeSeq) {
-  const cache = state.proxyViewportModeCache;
-  for (let i = 0; i < state.proxyViewportModeCount; i += 1) {
-    const entry = cache[i];
-    if (entry.writeSeq !== writeSeq) continue;
-    if (sameMappingValues(entry.mapping, mapping) && entry.nativeW === nativeW && entry.nativeH === nativeH) return entry;
-  }
-  return null;
 }
 
 function refreshProxiedViewportFromModeCache(gl, state, observableHint) {
@@ -992,10 +930,8 @@ function refreshProxiedViewportFromModeCache(gl, state, observableHint) {
   const nativeW = proxyViewportSigScratch.nativeW;
   const nativeH = proxyViewportSigScratch.nativeH;
   const writeSeq = state.proxyViewportWriteSeq;
-  const cached = state.proxyViewportFresh
-    ? findFreshProxyViewportEntry(state, mapping, nativeW, nativeH, writeSeq)
-    : null;
-  if (cached) {
+  const cached = state.proxyViewportFresh ? findProxyViewportModeSlot(state, mapping, nativeW, nativeH, false) : null;
+  if (cached && cached.writeSeq === writeSeq) {
     applyCachedViewportQuad(state, cached.viewport);
     return true;
   }
@@ -1027,7 +963,7 @@ function findProxyScissorModeSlot(state, mapping, nativeW, nativeH, create) {
   const cache = state.proxyScissorModeCache;
   for (let i = 0; i < state.proxyScissorModeCount; i += 1) {
     const entry = cache[i];
-    if (sameMappingValues(entry.mapping, mapping) && entry.nativeW === nativeW && entry.nativeH === nativeH) {
+    if (entry.mapping === mapping && entry.nativeW === nativeW && entry.nativeH === nativeH) {
       return entry;
     }
   }
@@ -1046,33 +982,14 @@ function storeProxyScissorModeEntry(state, mapping, nativeW, nativeH, quad) {
   if (!quad) return;
   const entry = findProxyScissorModeSlot(state, mapping, nativeW, nativeH, true);
   if (!entry) return;
-  const seq = state.proxyScissorWriteSeq;
-  const cache = state.proxyScissorModeCache;
-  for (let i = 0; i < state.proxyScissorModeCount; i += 1) {
-    const other = cache[i];
-    if (other !== entry && other.writeSeq === seq) other.writeSeq = -1;
-  }
-  entry.mapping = snapshotMappingValue(mapping, 2);
+  entry.mapping = mapping;
   entry.nativeW = nativeW;
   entry.nativeH = nativeH;
-  entry.writeSeq = seq;
+  entry.writeSeq = state.proxyScissorWriteSeq;
   entry.scissorBox[0] = quad[0];
   entry.scissorBox[1] = quad[1];
   entry.scissorBox[2] = quad[2];
   entry.scissorBox[3] = quad[3];
-}
-
-// Twin of findFreshProxyViewportEntry: a confirmed scissor box is served only
-// when writeSeq and the snapshotted mapping values / native size all match;
-// any mismatch falls back to a native query (fail-safe).
-function findFreshProxyScissorEntry(state, mapping, nativeW, nativeH, writeSeq) {
-  const cache = state.proxyScissorModeCache;
-  for (let i = 0; i < state.proxyScissorModeCount; i += 1) {
-    const entry = cache[i];
-    if (entry.writeSeq !== writeSeq) continue;
-    if (sameMappingValues(entry.mapping, mapping) && entry.nativeW === nativeW && entry.nativeH === nativeH) return entry;
-  }
-  return null;
 }
 
 function refreshProxiedScissorFromModeCache(gl, state, observableHint) {
@@ -1083,10 +1000,8 @@ function refreshProxiedScissorFromModeCache(gl, state, observableHint) {
   const nativeW = proxyScissorSigScratch.nativeW;
   const nativeH = proxyScissorSigScratch.nativeH;
   const writeSeq = state.proxyScissorWriteSeq;
-  const cached = state.proxyScissorFresh
-    ? findFreshProxyScissorEntry(state, mapping, nativeW, nativeH, writeSeq)
-    : null;
-  if (cached) {
+  const cached = state.proxyScissorFresh ? findProxyScissorModeSlot(state, mapping, nativeW, nativeH, false) : null;
+  if (cached && cached.writeSeq === writeSeq) {
     applyCachedScissorQuad(state, cached.scissorBox);
     return true;
   }
