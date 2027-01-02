@@ -1892,30 +1892,10 @@ const V2_SIDE_HAS_OWN = Object.prototype.hasOwnProperty;
 
 function v2SideValueSnapshotEqual(value, snapshot) {
   if (snapshot === V2_SIDE_SNAPSHOT_UNSUPPORTED) return false;
-  if (snapshot === null || snapshot === undefined || typeof snapshot !== 'object') {
+  if (snapshot === null || typeof snapshot !== 'object') {
     return Object.is(value, snapshot);
   }
   const kind = snapshot.kind;
-  if (kind === 0) {
-    if (!Array.isArray(value)) return false;
-    const items = snapshot.items;
-    const length = items.length;
-    if (value.length !== length) return false;
-    for (let i = 0; i < length; i += 1) {
-      const item = items[i];
-      const current = value[i];
-      if (item === null || typeof item !== 'object') {
-        if (current !== item) {
-          if (current === current || item === item) return false;
-        } else if (current === 0 && 1 / current !== 1 / item) {
-          return false;
-        }
-      } else if (!v2SideValueSnapshotEqual(current, item)) {
-        return false;
-      }
-    }
-    return true;
-  }
   if (kind === 2) {
     if (value === null || typeof value !== 'object' || Array.isArray(value) || ArrayBuffer.isView(value)) return false;
     const proto = Object.getPrototypeOf(value);
@@ -1925,38 +1905,45 @@ function v2SideValueSnapshotEqual(value, snapshot) {
     const length = keys.length;
     let i = 0;
     for (const key in value) {
-      if (i >= length || key !== keys[i] || !V2_SIDE_HAS_OWN.call(value, key)) {
+      if (key !== keys[i] || i >= length || !V2_SIDE_HAS_OWN.call(value, key)) {
         return v2SideValueSnapshotObjectEqualSlow(value, snapshot);
       }
       const item = values[i];
       const current = value[key];
-      if (item === null || typeof item !== 'object') {
-        if (current !== item) {
-          if (current === current || item === item) return false;
-        } else if (current === 0 && 1 / current !== 1 / item) {
-          return false;
-        }
-      } else if (!v2SideValueSnapshotEqual(current, item)) {
+      if (item !== null && typeof item === 'object') {
+        if (!v2SideValueSnapshotEqual(current, item)) return false;
+      } else if (!Object.is(current, item)) {
         return false;
       }
       i += 1;
     }
     return i === length;
   }
-  if (kind === 1) {
-    if (!ArrayBuffer.isView(value) || typeof value.length !== 'number') return false;
-    const ctor = value.constructor && typeof value.constructor.name === 'string' ? value.constructor.name : '';
+  if (kind === 0) {
+    if (!Array.isArray(value)) return false;
     const items = snapshot.items;
     const length = items.length;
-    if (ctor !== snapshot.ctor || value.length !== length) return false;
+    if (value.length !== length) return false;
     for (let i = 0; i < length; i += 1) {
-      const current = value[i];
       const item = items[i];
-      if (current !== item) {
-        if (current === current || item === item) return false;
-      } else if (current === 0 && 1 / current !== 1 / item) {
+      const current = value[i];
+      if (item !== null && typeof item === 'object') {
+        if (!v2SideValueSnapshotEqual(current, item)) return false;
+      } else if (!Object.is(current, item)) {
         return false;
       }
+    }
+    return true;
+  }
+  if (kind === 1) {
+    if (!ArrayBuffer.isView(value) || typeof value.length !== 'number') return false;
+    const items = snapshot.items;
+    const length = items.length;
+    if (value.length !== length) return false;
+    const ctor = value.constructor && typeof value.constructor.name === 'string' ? value.constructor.name : '';
+    if (ctor !== snapshot.ctor) return false;
+    for (let i = 0; i < length; i += 1) {
+      if (!Object.is(value[i], items[i])) return false;
     }
     return true;
   }
