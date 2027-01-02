@@ -432,6 +432,8 @@ test('M1088: early GL context is created once, wrapped once, and only the 8 comp
   });
   assert.ok(programs.locations instanceof Map, 'locations map populated');
   assert.equal(events.filter((e) => e[0] === 'deleteProgram').length, 0, 'adopted programs are never deleted');
+  assert.equal(globalThis[Symbol.for('air.adapter.parallel-warmup')], undefined, 'legacy adapter parallel-warmup global bridge is absent');
+  assert.ok(globalThis[Symbol.for('air.adapter.retained-composite-prewarm')], 'retained prewarm bridge is installed');
 });
 
 test('M1088: composite shaderSources mapping covers all 8 distinct composite specs (MAIN owned by boot M888, not adapter warmup)', () => {

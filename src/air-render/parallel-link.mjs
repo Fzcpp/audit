@@ -10,7 +10,7 @@
 // compile/link failure, timeout, cancel, hostile GL) resolves `done` to false
 // and never rejects.
 
-import { shaderSources as compositeShaderSources, createCompositePrograms } from '../air-composite/blur.mjs';
+import { createCompositePrograms } from '../air-composite/blur.mjs';
 
 export const PARALLEL_LINK_DEFAULT_POLL_INTERVAL_MS = 25;
 export const PARALLEL_LINK_DEFAULT_TIMEOUT_MS = 12000;
@@ -282,75 +282,55 @@ function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opti
   return handle;
 }
 
-function collectAdapterWarmupProgramPairs() {
-  const s = compositeShaderSources || {};
-  const fsVertex = s.fullscreenVertex || s.vertex;
-  const pairs = [
-    [fsVertex, s.copyFragment],
-    [fsVertex, s.gaussianHorizontalFragment],
-    [fsVertex, s.gaussianVerticalFragment],
-    [fsVertex, s.dualKawaseDownFragment],
-    [fsVertex, s.dualKawaseUpFragment],
-    [fsVertex, s.backdropCompositeFragment],
-    [s.groupLayerVertex, s.groupLayerFragment],
-    [fsVertex, s.shadowFragment],
-  ];
-  return pairs.filter((pair) => typeof pair[0] === 'string' && pair[0] !== '' && typeof pair[1] === 'string' && pair[1] !== '');
+const RETAINED_PREWARM_GL_METHODS = Object.freeze([
+  'getExtension',
+  'createProgram',
+  'createShader',
+  'shaderSource',
+  'compileShader',
+  'attachShader',
+  'linkProgram',
+  'getProgramParameter',
+  'deleteProgram',
+  'deleteShader',
+]);
+
+function retainedPrewarmError(code, message) {
+  const err = new Error(message);
+  err.name = 'RetainedPrewarmError';
+  err.code = code;
+  return err;
 }
 
-function startAdapterParallelProgramWarmup(gl, options) {
-  const handles = [];
-  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return handles;
-  const pairs = collectAdapterWarmupProgramPairs();
-  for (let i = 0; i < pairs.length; i += 1) {
-    try {
-      handles.push(startParallelProgramLinkWarmup(gl, pairs[i][0], pairs[i][1], options));
-    } catch {
-      // fail-open per pair
+// ADR-037 single-path adapter prewarm contract: only retained composite prewarm
+// exists. Bad GL/contract fails closed with RETAINED_PREWARM_UNAVAILABLE before
+// any program is posted; startPrewarm errors propagate uncaught and any false
+// result (e.g. unsupported KHR_parallel_shader_compile) throws
+// RETAINED_PREWARM_FAILED. There is never a cancel-and-sync-compile or
+// delete-on-finish fallback bridge.
+function startAdapterRetainedCompositePrewarm(gl) {
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) {
+    throw retainedPrewarmError('RETAINED_PREWARM_UNAVAILABLE', 'Retained composite prewarm requires a WebGL2 context object');
+  }
+  for (let i = 0; i < RETAINED_PREWARM_GL_METHODS.length; i += 1) {
+    if (typeof gl[RETAINED_PREWARM_GL_METHODS[i]] !== 'function') {
+      throw retainedPrewarmError('RETAINED_PREWARM_UNAVAILABLE', `Retained composite prewarm requires gl.${RETAINED_PREWARM_GL_METHODS[i]}`);
     }
   }
-  return handles;
+  const fn = createCompositePrograms && createCompositePrograms[Symbol.for('air.composite.startPrewarm')];
+  if (typeof fn !== 'function') {
+    throw retainedPrewarmError('RETAINED_PREWARM_UNAVAILABLE', 'createCompositePrograms.startPrewarm is unavailable');
+  }
+  const started = fn(gl);
+  if (started !== true) {
+    throw retainedPrewarmError('RETAINED_PREWARM_FAILED', 'Retained composite prewarm failed to start (requires KHR_parallel_shader_compile and uncached GL)');
+  }
+  return true;
 }
 
-const ADAPTER_WARMUP_BRIDGE_KEY = typeof Symbol === 'function' && typeof Symbol.for === 'function'
-  ? Symbol.for('air.adapter.parallel-warmup')
-  : null;
-if (ADAPTER_WARMUP_BRIDGE_KEY && typeof globalThis !== 'undefined') {
-  try {
-    Object.defineProperty(globalThis, ADAPTER_WARMUP_BRIDGE_KEY, {
-      value: Object.freeze({ startAdapterParallelProgramWarmup }),
-      enumerable: false,
-      configurable: true,
-      writable: true,
-    });
-  } catch {
-    // non-extensible globalThis: adapter fail-opens without warmup bridge
-  }
-}
-
-function startAdapterRetainedCompositePrewarm(gl) {
-  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return false;
-  try {
-    const fn = createCompositePrograms && createCompositePrograms[Symbol.for('air.composite.startPrewarm')];
-    if (typeof fn !== 'function') return false;
-    return fn(gl) === true;
-  } catch {
-    return false;
-  }
-}
-
-const RETAINED_COMPOSITE_PREWARM_BRIDGE_KEY = typeof Symbol === 'function' && typeof Symbol.for === 'function'
-  ? Symbol.for('air.adapter.retained-composite-prewarm')
-  : null;
-if (RETAINED_COMPOSITE_PREWARM_BRIDGE_KEY && typeof globalThis !== 'undefined') {
-  try {
-    Object.defineProperty(globalThis, RETAINED_COMPOSITE_PREWARM_BRIDGE_KEY, {
-      value: Object.freeze({ startRetainedCompositePrewarm: startAdapterRetainedCompositePrewarm }),
-      enumerable: false,
-      configurable: true,
-      writable: true,
-    });
-  } catch {
-    // non-extensible globalThis: adapter fail-opens without retained prewarm bridge
-  }
-}
+Object.defineProperty(globalThis, Symbol.for('air.adapter.retained-composite-prewarm'), {
+  value: Object.freeze({ startRetainedCompositePrewarm: startAdapterRetainedCompositePrewarm }),
+  enumerable: false,
+  configurable: true,
+  writable: true,
+});

@@ -38,6 +38,26 @@ const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const SOURCE_PATH = path.resolve(TEST_DIR, '../../tools/browser-adapter/runtime/air-adapter.mjs');
 
+function attachKhrExtension(gl) {
+  gl.getExtension = (name) => (name === 'KHR_parallel_shader_compile' ? { COMPLETION_STATUS_KHR: 0x91b1 } : null);
+  return gl;
+}
+
+function createKhrStubGl() {
+  let id = 1;
+  return {
+    VERTEX_SHADER: 0x8b31, FRAGMENT_SHADER: 0x8b30, LINK_STATUS: 0x8b82,
+    createShader: (type) => ({ id: id++, type }),
+    shaderSource() {}, compileShader() {},
+    createProgram: () => ({ id: id++, shaders: [] }),
+    attachShader(p, s) { p.shaders.push(s); }, linkProgram() {},
+    getExtension: (name) => (name === 'KHR_parallel_shader_compile' ? { COMPLETION_STATUS_KHR: 0x91b1 } : null),
+    getProgramParameter: () => true,
+    getUniformLocation: () => ({}), useProgram() {}, uniform1i() {},
+    deleteShader() {}, deleteProgram() {},
+  };
+}
+
 test('createAdapterState 发布契约形状', () => {
   const state = createAdapterState();
   assert.deepEqual(state, {
@@ -379,16 +399,8 @@ test('bootAirAdapter 启动失败：ready=false、error 形状、dataset=error �
   assert.equal(adapter.ready, false);
   assert.deepEqual(adapter.renderedText, []);
   assert.equal(adapter.error && typeof adapter.error === 'object', true);
-  assert.equal(adapter.error.name, 'AirAdapterError');
-  assert.equal(typeof adapter.error.code, 'string');
-  assert.ok(
-    [
-      'ADAPTER_CORE_WASM_FETCH_FAILED',
-      'GAME_ENTRY_FETCH_FAILED',
-      'ADAPTER_FONT_ASSET_FETCH_FAILED',
-    ].includes(adapter.error.code),
-    `got ${adapter.error.code}`,
-  );
+  assert.equal(adapter.error.name, 'Error');
+  assert.equal(adapter.error.message, 'WebGL2 required: no fallback', 'missing WebGL2 fails closed before fetch instead of best-effort fallback');
   assert.equal(typeof adapter.error.message, 'string');
   assert.ok(adapter.error.message.length > 0);
   assert.equal(doc.documentElement.dataset.auditAdapterState, 'error');
@@ -473,6 +485,7 @@ test('bootAirAdapter 默认抓取统一核心路径，不再抓取独立 shaper/
     },
     createElement(tag) {
       if (tag === 'div') return el;
+      if (tag === 'canvas') return { width: 0, height: 0, getContext: (kind) => (kind === 'webgl2' ? createKhrStubGl() : null), addEventListener() {}, removeEventListener() {}, getBoundingClientRect() { return { left: 0, top: 0, width: 0, height: 0 }; } };
       throw new Error(`unexpected tag ${tag}`);
     },
     getElementById(id) { return id === 'air-adapter-error' && appended.includes(el) ? el : null; },
@@ -929,6 +942,7 @@ function makeAdapterStubBootCopy(t) {
 
 function makeStubAdapterDoc() {
   const appended = [];
+  const stubGl = createKhrStubGl();
   const el = { id: '', textContent: '', style: {}, setAttribute(name, value) { this[name] = value; } };
   const doc = {
     documentElement: { dataset: {} },
@@ -941,7 +955,7 @@ function makeStubAdapterDoc() {
         return {
           width: 0,
           height: 0,
-          getContext: () => null,
+          getContext: (kind) => (kind === 'webgl2' ? stubGl : null),
           addEventListener() {},
           removeEventListener() {},
           getBoundingClientRect() { return { left: 0, top: 0, width: 0, height: 0 }; },
@@ -1134,7 +1148,7 @@ test('air-adapter 端到端：真实 boot + 统一核心 + 回退 FontAsset 让�
   const coreSlice = () => coreBuf.buffer.slice(coreBuf.byteOffset, coreBuf.byteOffset + coreBuf.byteLength);
 
   async function runBoot(withFallback) {
-    const gl = createMockGL2({});
+    const gl = attachKhrExtension(createMockGL2({}));
     const rafQueue = [];
     const doc = {
       documentElement: { dataset: {} },

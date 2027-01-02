@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createCompositePrograms, shaderSources } from '../../src/air-composite/blur.mjs';
+import { startParallelProgramLinkWarmup } from '../../src/air-render/parallel-link.mjs';
 import { MAIN_FRAGMENT_SHADER, MAIN_VERTEX_SHADER } from '../../src/air-render/shaders.mjs';
 import { createMockGL } from '../air-composite/helpers.mjs';
 
@@ -347,9 +348,11 @@ async function runBootScenario(t, adapterSourceText, opts = {}) {
   const env = makeAdapterHostEnv({ net, gl: m.gl });
   const copy = makeAdapterCopy(t, adapterSourceText, opts.stubInitSource);
 
-  const legacyBridge = globalThis[LEGACY_BRIDGE_KEY];
+  const prevLegacyDesc = Object.getOwnPropertyDescriptor(globalThis, LEGACY_BRIDGE_KEY);
+  if (!prevLegacyDesc) {
+    assert.equal(globalThis[LEGACY_BRIDGE_KEY], undefined, 'legacy parallel-warmup global bridge is absent by default');
+  }
   const retainedBridge = globalThis[RETAINED_BRIDGE_KEY];
-  assert.ok(legacyBridge && typeof legacyBridge.startAdapterParallelProgramWarmup === 'function', 'legacy bridge installed');
   assert.ok(retainedBridge && typeof retainedBridge.startRetainedCompositePrewarm === 'function', 'retained bridge installed');
 
   let legacyCalls = 0;
@@ -357,20 +360,34 @@ async function runBootScenario(t, adapterSourceText, opts = {}) {
   const legacyArgs = [];
   const retainedArgs = [];
 
-  const prevLegacyDesc = Object.getOwnPropertyDescriptor(globalThis, LEGACY_BRIDGE_KEY);
   const prevRetainedDesc = Object.getOwnPropertyDescriptor(globalThis, RETAINED_BRIDGE_KEY);
   const restoreTimers = installFakeGlobalTimers(m.timers);
+
+  const postSimulatedLegacyPairs = (gl) => {
+    const fsV = shaderSources.fullscreenVertex;
+    const pairs = [
+      [fsV, shaderSources.copyFragment],
+      [fsV, shaderSources.gaussianHorizontalFragment],
+      [fsV, shaderSources.gaussianVerticalFragment],
+      [fsV, shaderSources.dualKawaseDownFragment],
+      [fsV, shaderSources.dualKawaseUpFragment],
+      [fsV, shaderSources.backdropCompositeFragment],
+      [shaderSources.groupLayerVertex, shaderSources.groupLayerFragment],
+      [fsV, shaderSources.shadowFragment],
+    ];
+    return pairs.map(([vs, fs]) => startParallelProgramLinkWarmup(gl, vs, fs));
+  };
 
   try {
     Object.defineProperty(globalThis, LEGACY_BRIDGE_KEY, {
       value: Object.freeze({
-        startAdapterParallelProgramWarmup: (gl, options) => {
+        startAdapterParallelProgramWarmup: (gl) => {
           legacyCalls += 1;
           legacyArgs.push(gl);
-          return legacyBridge.startAdapterParallelProgramWarmup(gl, options || m.timerOpts());
+          return postSimulatedLegacyPairs(gl);
         },
       }),
-      enumerable: prevLegacyDesc ? prevLegacyDesc.enumerable : false,
+      enumerable: false,
       configurable: true,
       writable: true,
     });
@@ -463,8 +480,8 @@ function runBridgeAdoptionScenario(timers) {
   assert.equal(desc.configurable, true);
   assert.equal(desc.writable, true);
 
-  assert.equal(bridge.startRetainedCompositePrewarm(null), false);
-  assert.equal(bridge.startRetainedCompositePrewarm(123), false);
+  assert.throws(() => bridge.startRetainedCompositePrewarm(null), (err) => err && err.name === 'RetainedPrewarmError' && err.code === 'RETAINED_PREWARM_UNAVAILABLE');
+  assert.throws(() => bridge.startRetainedCompositePrewarm(123), (err) => err && err.name === 'RetainedPrewarmError' && err.code === 'RETAINED_PREWARM_UNAVAILABLE');
 
   const m = makeCompositeMockGL();
   m.timers = timers;
@@ -513,7 +530,7 @@ function runBridgeAdoptionScenario(timers) {
   m.env.clearCalls();
   releaseBlurPrewarm(m.gl);
   releaseBlurPrewarm(m.gl);
-  assert.equal(bridge.startRetainedCompositePrewarm(m.gl), false, 'already-cached gl refuses further prewarm');
+  assert.throws(() => bridge.startRetainedCompositePrewarm(m.gl), (err) => err && err.code === 'RETAINED_PREWARM_FAILED', 'already-cached gl refuses further prewarm and bridge fails closed');
   assert.equal(m.env.callsTo('deleteProgram').length, 0, 'release and repeated prewarm never delete adopted programs');
   assert.equal(m.env.state.programs.size, 8, 'all 8 adopted programs remain alive');
 }
@@ -525,148 +542,162 @@ test('b) bootAirAdapter early warmup calls retained prewarm once, never legacy w
   assert.equal(obs.m.env.errors.length, 0);
 });
 
-test('c) fallback when retained bridge absent still runs legacy 8-pair warmup, and missing KHR extension fails open without throwing', async (t) => {
+test('c) ADR-037 fail-closed: retained bridge absent or failing (missing KHR) never falls back to legacy warmup and never leaks GL/timers', async (t) => {
   const src = readFileSync(SOURCE_PATH, 'utf8');
-  const prevRetainedDesc = Object.getOwnPropertyDescriptor(globalThis, RETAINED_BRIDGE_KEY);
-  const m = makeCompositeMockGL();
-  const net = makeNetwork({ rulesStatus: 404 });
-  const env = makeAdapterHostEnv({ net, gl: m.gl });
-  const copy = makeAdapterCopy(t, src);
+  assert.equal(src.includes('air.adapter.parallel-warmup'), false, 'adapter source never references legacy parallel-warmup key');
+  assert.equal(globalThis[LEGACY_BRIDGE_KEY], undefined, 'legacy global bridge is physically absent after parallel-link load');
 
-  const prevLegacyDesc = Object.getOwnPropertyDescriptor(globalThis, LEGACY_BRIDGE_KEY);
-  const legacyBridge = globalThis[LEGACY_BRIDGE_KEY];
-  let legacyCalls = 0;
-  const restoreTimers = installFakeGlobalTimers(m.timers);
-  try {
-    delete globalThis[RETAINED_BRIDGE_KEY];
-    assert.equal(globalThis[RETAINED_BRIDGE_KEY], undefined);
-    Object.defineProperty(globalThis, LEGACY_BRIDGE_KEY, {
-      value: Object.freeze({
-        startAdapterParallelProgramWarmup: (gl, options) => {
-          legacyCalls += 1;
-          return legacyBridge.startAdapterParallelProgramWarmup(gl, options || m.timerOpts());
-        },
-      }),
-      configurable: true,
-      enumerable: false,
-      writable: true,
-    });
-    const adapterMod = await import(copy.copyPath);
-    const adapter = await adapterMod.bootAirAdapter(env.config, { window: env.win, document: env.doc });
-    assert.equal(adapter.error, null, JSON.stringify(adapter.error));
-  } finally {
-    restoreTimers();
-    if (prevLegacyDesc) Object.defineProperty(globalThis, LEGACY_BRIDGE_KEY, prevLegacyDesc);
-    if (prevRetainedDesc) Object.defineProperty(globalThis, RETAINED_BRIDGE_KEY, prevRetainedDesc);
+  {
+    const prevRetainedDesc = Object.getOwnPropertyDescriptor(globalThis, RETAINED_BRIDGE_KEY);
+    const m = makeCompositeMockGL();
+    const net = makeNetwork();
+    const env = makeAdapterHostEnv({ net, gl: m.gl });
+    const copy = makeAdapterCopy(t, src);
+    const restoreTimers = installFakeGlobalTimers(m.timers);
+    let adapter;
+    try {
+      delete globalThis[RETAINED_BRIDGE_KEY];
+      assert.equal(globalThis[RETAINED_BRIDGE_KEY], undefined);
+      const adapterMod = await import(copy.copyPath);
+      adapter = await adapterMod.bootAirAdapter(env.config, { window: env.win, document: env.doc });
+    } finally {
+      restoreTimers();
+      if (prevRetainedDesc) Object.defineProperty(globalThis, RETAINED_BRIDGE_KEY, prevRetainedDesc);
+    }
+    assert.equal(adapter.ready, false);
+    assert.equal(adapter.error && adapter.error.name, 'AirAdapterError');
+    assert.equal(adapter.error.code, 'RETAINED_PREWARM_UNAVAILABLE');
+    assert.equal(m.env.callsTo('linkProgram').length, 0, 'no legacy fallback linkProgram posted when retained bridge absent');
+    assert.equal(m.env.callsTo('compileShader').length, 0, 'no legacy fallback compileShader posted');
+    assert.equal(m.createdPrograms.length, 0, 'zero programs leaked');
+    assert.equal(m.timers.pendingCount(), 0, 'zero timers leaked');
   }
 
-  assert.equal(legacyCalls, 1, 'legacy startAdapterParallelProgramWarmup called once when retained bridge absent');
-  assert.equal(m.env.callsTo('linkProgram').length, 8, 'legacy fallback posts 8 linkProgram');
-  m.markAllComplete(true);
-  m.timers.pump();
-  assert.equal(m.timers.pendingCount(), 0);
-  assert.equal(m.env.callsTo('deleteProgram').length, 8, 'legacy fallback deletes its 8 temporary programs on finish');
-  assert.equal(m.env.callsTo('deleteShader').length, 16, 'legacy fallback deletes its 16 temporary shaders on finish');
+  {
+    const bridge = globalThis[RETAINED_BRIDGE_KEY];
+    const noExt = makeCompositeMockGL({ hasExtension: false });
+    assert.throws(
+      () => bridge.startRetainedCompositePrewarm(noExt.gl),
+      (err) => err && err.name === 'RetainedPrewarmError' && err.code === 'RETAINED_PREWARM_FAILED',
+    );
+    assert.equal(noExt.createdPrograms.length, 0, 'no GL programs created without KHR extension');
+    assert.equal(noExt.env.state.programs.size, 0, 'zero leaked programs');
+    assert.equal(noExt.env.state.shaders.size, 0, 'zero leaked shaders');
+    assert.equal(noExt.timers.pendingCount(), 0, 'no timer scheduled when extension missing');
 
-  const bridge = globalThis[RETAINED_BRIDGE_KEY];
-  const noExt = makeCompositeMockGL({ hasExtension: false });
-  let ret = 'unset';
-  assert.doesNotThrow(() => { ret = bridge.startRetainedCompositePrewarm(noExt.gl); });
-  assert.equal(ret, false, 'missing KHR_parallel_shader_compile returns false without throwing');
-  assert.equal(noExt.createdPrograms.length, 0, 'no GL programs created without KHR extension');
-  assert.equal(noExt.timers.pendingCount(), 0, 'no timer scheduled when extension missing');
-
-  const noExtBootM = makeCompositeMockGL({ hasExtension: false });
-  const net2 = makeNetwork();
-  const env2 = makeAdapterHostEnv({ net: net2, gl: noExtBootM.gl });
-  const copy2 = makeAdapterCopy(t, src);
-  const restore2 = installFakeGlobalTimers(noExtBootM.timers);
-  try {
-    const mod2 = await import(copy2.copyPath);
-    const adapter2 = await mod2.bootAirAdapter(env2.config, { window: env2.win, document: env2.doc });
-    assert.equal(adapter2.error, null, 'boot succeeds when KHR extension missing (retained returns false, legacy NOT double-posted)');
-  } finally {
-    restore2();
+    const noExtBootM = makeCompositeMockGL({ hasExtension: false });
+    const net2 = makeNetwork();
+    const env2 = makeAdapterHostEnv({ net: net2, gl: noExtBootM.gl });
+    const copy2 = makeAdapterCopy(t, src);
+    const restore2 = installFakeGlobalTimers(noExtBootM.timers);
+    let adapter2;
+    try {
+      const mod2 = await import(copy2.copyPath);
+      adapter2 = await mod2.bootAirAdapter(env2.config, { window: env2.win, document: env2.doc });
+    } finally {
+      restore2();
+    }
+    assert.equal(adapter2.ready, false, 'boot fails closed when KHR extension missing');
+    assert.equal(adapter2.error && adapter2.error.code, 'RETAINED_PREWARM_FAILED');
+    assert.equal(noExtBootM.env.callsTo('linkProgram').length, 0, 'missing KHR never falls back into legacy duplicate posts');
+    assert.equal(noExtBootM.createdPrograms.length, 0);
+    assert.equal(noExtBootM.timers.pendingCount(), 0);
   }
-  assert.equal(noExtBootM.createdPrograms.length, 0, 'retained returning false on missing KHR does NOT fall back into legacy duplicate posts');
-  assert.equal(noExtBootM.timers.pendingCount(), 0);
 });
 
-test('d) negative mutation controls: BASE_SHA adapter posts delete-on-finish links, and forced double-bridge mutant posts 16 links failing ===8', async (t) => {
+test('d) negative mutation controls: BASE_SHA legacy source links, forced double-bridge and legacy-only mutants fail the single-bridge invariant', async (t) => {
   const baselineAdapter = await loadGitModule(ADAPTER_REL, 'base-adapter');
-  const mBase = makeCompositeMockGL();
-  const net = makeNetwork({ rulesStatus: 404 });
-  const env = makeAdapterHostEnv({ net, gl: mBase.gl });
-  const copyBase = makeAdapterCopy(t, baselineAdapter.raw);
-  const restoreBase = installFakeGlobalTimers(mBase.timers);
-  try {
-    const baseMod = await import(copyBase.copyPath);
-    await baseMod.bootAirAdapter(env.config, { window: env.win, document: env.doc });
-  } finally {
-    restoreBase();
-  }
-  mBase.markAllComplete(true);
-  mBase.timers.pump();
-  assert.equal(mBase.env.callsTo('linkProgram').length, 8, 'BASE_SHA adapter posts 8 early delete-on-finish links');
-  assert.equal(mBase.env.callsTo('deleteProgram').length, 8, 'BASE_SHA adapter deletes those 8 programs (not retained)');
-  assert.equal(startBlurPrewarm(mBase.gl, mBase.timerOpts()), true, 'BASE_SHA leaves gl uncached so M1117 prewarm posts AGAIN later');
-  mBase.markAllComplete(true);
-  mBase.timers.pump();
-  assert.equal(mBase.env.callsTo('linkProgram').length, 16, 'BASE_SHA + later startCompositePrewarm produces 16 composite links (the bug M1128 fixes)');
+  assert.ok(baselineAdapter.raw.includes("Symbol.for('air.adapter.parallel-warmup')"), 'BASE_SHA adapter source contained legacy bridge reference');
   assert.throws(() => {
-    assert.equal(mBase.env.callsTo('linkProgram').length, 8, 'negative oracle: BASE_SHA two-batch total must fail ===8 invariant');
+    assert.equal(baselineAdapter.raw.includes('air.adapter.parallel-warmup'), false, 'negative oracle: BASE_SHA must fail zero-legacy-reference invariant');
   }, assert.AssertionError);
 
+  {
+    const prevLegacyDesc = Object.getOwnPropertyDescriptor(globalThis, LEGACY_BRIDGE_KEY);
+    const mBase = makeCompositeMockGL();
+    const net = makeNetwork({ rulesStatus: 404 });
+    const env = makeAdapterHostEnv({ net, gl: mBase.gl });
+    const copyBase = makeAdapterCopy(t, baselineAdapter.raw);
+    const restoreBase = installFakeGlobalTimers(mBase.timers);
+    try {
+      Object.defineProperty(globalThis, LEGACY_BRIDGE_KEY, {
+        value: Object.freeze({
+          startAdapterParallelProgramWarmup: (gl) => {
+            const fsV = shaderSources.fullscreenVertex;
+            return [
+              [fsV, shaderSources.copyFragment],
+              [fsV, shaderSources.gaussianHorizontalFragment],
+              [fsV, shaderSources.gaussianVerticalFragment],
+              [fsV, shaderSources.dualKawaseDownFragment],
+              [fsV, shaderSources.dualKawaseUpFragment],
+              [fsV, shaderSources.backdropCompositeFragment],
+              [shaderSources.groupLayerVertex, shaderSources.groupLayerFragment],
+              [fsV, shaderSources.shadowFragment],
+            ].map(([vs, fs]) => startParallelProgramLinkWarmup(gl, vs, fs));
+          },
+        }),
+        configurable: true,
+        enumerable: false,
+        writable: true,
+      });
+      const baseMod = await import(copyBase.copyPath);
+      await baseMod.bootAirAdapter(env.config, { window: env.win, document: env.doc });
+    } finally {
+      restoreBase();
+      if (prevLegacyDesc) Object.defineProperty(globalThis, LEGACY_BRIDGE_KEY, prevLegacyDesc);
+      else delete globalThis[LEGACY_BRIDGE_KEY];
+    }
+    mBase.markAllComplete(true);
+    mBase.timers.pump();
+    assert.equal(mBase.env.callsTo('linkProgram').length, 8, 'BASE_SHA adapter with simulated legacy bridge posts 8 delete-on-finish links');
+    assert.equal(mBase.env.callsTo('deleteProgram').length, 8, 'BASE_SHA adapter deletes those 8 programs (not retained)');
+    assert.equal(startBlurPrewarm(mBase.gl, mBase.timerOpts()), true, 'BASE_SHA leaves gl uncached so M1117 prewarm posts AGAIN later');
+    mBase.markAllComplete(true);
+    mBase.timers.pump();
+    assert.equal(mBase.env.callsTo('linkProgram').length, 16, 'BASE_SHA + later startCompositePrewarm produces 16 composite links (the bug M1128 fixes)');
+    assert.throws(() => {
+      assert.equal(mBase.env.callsTo('linkProgram').length, 8, 'negative oracle: BASE_SHA two-batch total must fail ===8 invariant');
+    }, assert.AssertionError);
+  }
+
   const currentAdapterSrc = readFileSync(SOURCE_PATH, 'utf8');
-  const needle = [
-    "        if (retainedBridge && typeof retainedBridge.startRetainedCompositePrewarm === 'function') {",
-    '          retainedBridge.startRetainedCompositePrewarm(warmGl);',
-    '        } else {',
-    "          const bridge = globalThis[Symbol.for('air.adapter.parallel-warmup')];",
-    "          if (bridge && typeof bridge.startAdapterParallelProgramWarmup === 'function') {",
-    '            bridge.startAdapterParallelProgramWarmup(warmGl);',
-    '          }',
-    '        }',
-  ].join('\n');
-  assert.ok(currentAdapterSrc.includes(needle), 'adapter retained-first branch shape matched for mutation');
+  const needle = '    retainedBridge.startRetainedCompositePrewarm(warmGl);';
+  assert.ok(currentAdapterSrc.includes(needle), 'adapter retained prewarm call matched for mutation');
   const mutantBothSrc = currentAdapterSrc.replace(needle, [
-    "        if (retainedBridge && typeof retainedBridge.startRetainedCompositePrewarm === 'function') {",
-    '          retainedBridge.startRetainedCompositePrewarm(warmGl);',
-    '        }',
-    "        const bridge = globalThis[Symbol.for('air.adapter.parallel-warmup')];",
-    "        if (bridge && typeof bridge.startAdapterParallelProgramWarmup === 'function') {",
-    '          bridge.startAdapterParallelProgramWarmup(warmGl);',
-    '        }',
+    needle,
+    "    globalThis[Symbol.for('air.adapter.parallel-warmup')].startAdapterParallelProgramWarmup(warmGl);",
   ].join('\n'));
 
   const mutantObs = await runBootScenario(t, mutantBothSrc);
   assert.equal(mutantObs.legacyCalls, 1, 'double-bridge mutant invokes legacy bridge alongside retained bridge');
-  assert.equal(mutantObs.m.createdPrograms.length, 16, 'double-bridge mutant posts 16 total programs (8 retained + 8 legacy)');
-  assert.equal(mutantObs.m.env.callsTo('linkProgram').length, 16, 'double-bridge mutant posts 16 linkProgram');
+  assert.equal(mutantObs.m.env.callsTo('linkProgram').length, 16, 'double-bridge mutant posts 16 linkProgram (8 retained + 8 legacy)');
   assert.throws(() => {
     assertSingleEightLinkScenario(mutantObs);
   }, /bootAirAdapter NEVER calls legacy|16|linkProgram/, 'assertSingleEightLinkScenario catches the both-bridges mutant');
 
-  const disablePrioritySrc = currentAdapterSrc.replace(needle, [
-    "        const bridge = globalThis[Symbol.for('air.adapter.parallel-warmup')];",
-    "        if (bridge && typeof bridge.startAdapterParallelProgramWarmup === 'function') {",
-    '          bridge.startAdapterParallelProgramWarmup(warmGl);',
-    '        } else if (retainedBridge && typeof retainedBridge.startRetainedCompositePrewarm === \'function\') {',
-    '          retainedBridge.startRetainedCompositePrewarm(warmGl);',
-    '        }',
-  ].join('\n'));
+  const disablePrioritySrc = currentAdapterSrc.replace(
+    needle,
+    "    globalThis[Symbol.for('air.adapter.parallel-warmup')].startAdapterParallelProgramWarmup(warmGl);",
+  );
   const legacyOnlyObs = await runBootScenario(t, disablePrioritySrc);
   assert.equal(legacyOnlyObs.retainedCalls, 0, 'priority-disabled mutant skips retained prewarm');
   assert.throws(() => {
     assertSingleEightLinkScenario(legacyOnlyObs);
   }, /retained prewarm exactly once|createdPrograms|8/, 'priority-disabled mutant fails retained-prewarm scenario');
 
-  const basePlink = await loadGitModule(PLINK_REL, 'base-plink');
-  const bridgeBefore = globalThis[RETAINED_BRIDGE_KEY];
-  const basePlinkDir = nextDir('base-plink-run');
-  const basePlinkMod = await loadModuleFromSource(basePlink.raw, PLINK_REL, basePlinkDir, 'parallel-link-base.mjs');
-  assert.ok(basePlinkMod.startParallelProgramLinkWarmup, 'BASE_SHA parallel-link loaded');
-  assert.equal(globalThis[RETAINED_BRIDGE_KEY], bridgeBefore, 'BASE_SHA parallel-link does not install retained bridge');
+  const prevLegacyDesc = Object.getOwnPropertyDescriptor(globalThis, LEGACY_BRIDGE_KEY);
+  try {
+    const basePlink = await loadGitModule(PLINK_REL, 'base-plink');
+    const bridgeBefore = globalThis[RETAINED_BRIDGE_KEY];
+    const basePlinkDir = nextDir('base-plink-run');
+    const basePlinkMod = await loadModuleFromSource(basePlink.raw, PLINK_REL, basePlinkDir, 'parallel-link-base.mjs');
+    assert.ok(basePlinkMod.startParallelProgramLinkWarmup, 'BASE_SHA parallel-link loaded');
+    assert.equal(globalThis[RETAINED_BRIDGE_KEY], bridgeBefore, 'BASE_SHA parallel-link does not install retained bridge');
+    assert.equal(typeof globalThis[LEGACY_BRIDGE_KEY]?.startAdapterParallelProgramWarmup, 'function', 'BASE_SHA parallel-link did install legacy bridge (proving removal is a real delta)');
+  } finally {
+    if (prevLegacyDesc) Object.defineProperty(globalThis, LEGACY_BRIDGE_KEY, prevLegacyDesc);
+    else delete globalThis[LEGACY_BRIDGE_KEY];
+  }
 });
 
 test('e) parallel-link export surface and function lengths preserved vs BASE_SHA, pure LF ESM hygiene on src/ and adapter runtime', async () => {

@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import * as parallelLinkModule from '../../src/air-render/parallel-link.mjs';
 import { startParallelProgramLinkWarmup } from '../../src/air-render/parallel-link.mjs';
+
+test('parallel-link module surface: legacy adapter warmup API removed and retained bridge present', () => {
+  assert.equal('startAdapterParallelProgramWarmup' in parallelLinkModule, false);
+  assert.equal(globalThis[Symbol.for('air.adapter.parallel-warmup')], undefined);
+  assert.equal(typeof globalThis[Symbol.for('air.adapter.retained-composite-prewarm')]?.startRetainedCompositePrewarm, 'function');
+});
 
 function createMockGl({ hasExt = true, linkOk = true } = {}) {
   const COMPLETION_STATUS_KHR = 0x91b1;

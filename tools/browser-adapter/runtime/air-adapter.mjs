@@ -981,22 +981,17 @@ export async function bootAirAdapter(config = {}, options = {}) {
 
     baseHost = createBrowserHost(env, { contextAttributes: { preserveDrawingBuffer: true } });
     const host = wrapAdapterHost(baseHost, hostHooks);
-    try {
-      const warmGl = host.getWebGL2Context();
-      if (warmGl && typeof Symbol === 'function' && typeof Symbol.for === 'function') {
-        const retainedBridge = globalThis[Symbol.for('air.adapter.retained-composite-prewarm')];
-        if (retainedBridge && typeof retainedBridge.startRetainedCompositePrewarm === 'function') {
-          retainedBridge.startRetainedCompositePrewarm(warmGl);
-        } else {
-          const bridge = globalThis[Symbol.for('air.adapter.parallel-warmup')];
-          if (bridge && typeof bridge.startAdapterParallelProgramWarmup === 'function') {
-            bridge.startAdapterParallelProgramWarmup(warmGl);
-          }
-        }
-      }
-    } catch {
-      // Early GL/shader warmup is best-effort; boot.init keeps the original error path.
+    // ADR-037 single-path early prewarm: retained composite prewarm only, with
+    // no swallowing catch and no legacy parallel-warmup fallback. Any error is
+    // caught solely by bootAirAdapter's fail-closed failAdapter boundary below,
+    // which records adapter.error (with the typed code) and ready=false without
+    // starting boot or posting any fallback shader links.
+    const warmGl = host.getWebGL2Context();
+    const retainedBridge = globalThis[Symbol.for('air.adapter.retained-composite-prewarm')];
+    if (!retainedBridge || typeof retainedBridge.startRetainedCompositePrewarm !== 'function') {
+      throw adapterError('RETAINED_PREWARM_UNAVAILABLE', 'Retained composite prewarm bridge is unavailable');
     }
+    retainedBridge.startRetainedCompositePrewarm(warmGl);
 
     const decompressOptions = {
       decompressBrotli: options.decompressBrotli,
