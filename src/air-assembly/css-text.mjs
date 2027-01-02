@@ -906,12 +906,7 @@ function parseBlock(text, parentMedia, state, isTopLevel) {
 export function collectStyleTexts(doc, cssTexts = []) {
   const out = [];
   if (doc && typeof doc.querySelectorAll === 'function') {
-    let styles = [];
-    try {
-      styles = doc.querySelectorAll('style') || [];
-    } catch (_queryError) {
-      styles = [];
-    }
+    const styles = doc.querySelectorAll('style') || [];
     for (const el of styles) {
       const text = el && typeof el.textContent === 'string' ? el.textContent : '';
       if (text.trim()) out.push(text);

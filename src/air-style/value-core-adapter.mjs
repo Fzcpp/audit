@@ -365,25 +365,21 @@ function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
-function readProp(target, key) {
+function readProp(target, key, wrapError) {
   try {
     return { ok: true, value: target[key] };
   } catch (error) {
-    return { ok: false, error };
+    throw wrapError(error);
   }
 }
 
 function isArrayBufferLike(buffer, requireNonEmpty = false) {
   if (!buffer || typeof buffer !== 'object') return false;
-  try {
-    const tag = Object.prototype.toString.call(buffer);
-    if (tag !== '[object ArrayBuffer]' && tag !== '[object SharedArrayBuffer]') return false;
-    const length = buffer.byteLength;
-    if (typeof length !== 'number' || !Number.isFinite(length)) return false;
-    return requireNonEmpty ? length > 0 : length >= 0;
-  } catch (_bufferError) {
-    return false;
-  }
+  const tag = Object.prototype.toString.call(buffer);
+  if (tag !== '[object ArrayBuffer]' && tag !== '[object SharedArrayBuffer]') return false;
+  const length = buffer.byteLength;
+  if (typeof length !== 'number' || !Number.isFinite(length)) return false;
+  return requireNonEmpty ? length > 0 : length >= 0;
 }
 
 function validateMemoryValue(value, source) {
@@ -401,14 +397,11 @@ function validateMemoryValue(value, source) {
       { source, reason: 'not-memory' },
     );
   }
-  const bufferRes = readProp(value, 'buffer');
-  if (!bufferRes.ok) {
-    throw new ValueCoreAdapterError(
-      `value core adapter: memory.buffer getter from ${source} threw: ${errorText(bufferRes.error)}`,
-      VALUE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
-      { source, reason: 'buffer-getter', cause: bufferRes.error },
-    );
-  }
+  const bufferRes = readProp(value, 'buffer', (error) => new ValueCoreAdapterError(
+    `value core adapter: memory.buffer getter from ${source} threw: ${errorText(error)}`,
+    VALUE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+    { source, reason: 'buffer-getter', cause: error },
+  ));
   if (!isArrayBufferLike(bufferRes.value, true)) {
     throw new ValueCoreAdapterError(
       `value core adapter: memory buffer from ${source} must be a non-empty ArrayBuffer`,
@@ -420,14 +413,11 @@ function validateMemoryValue(value, source) {
 }
 
 function currentMemoryBuffer(memory) {
-  const bufferRes = readProp(memory, 'buffer');
-  if (!bufferRes.ok) {
-    throw new ValueCoreAdapterError(
-      `value core adapter: memory.buffer getter threw: ${errorText(bufferRes.error)}`,
-      VALUE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
-      { reason: 'buffer-getter', cause: bufferRes.error },
-    );
-  }
+  const bufferRes = readProp(memory, 'buffer', (error) => new ValueCoreAdapterError(
+    `value core adapter: memory.buffer getter threw: ${errorText(error)}`,
+    VALUE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+    { reason: 'buffer-getter', cause: error },
+  ));
   if (!isArrayBufferLike(bufferRes.value, true)) {
     throw new ValueCoreAdapterError(
       'value core adapter: memory buffer must be a non-empty ArrayBuffer',
@@ -768,14 +758,11 @@ function encodeClipBoxTail(width, height) {
 function probeMeasuredCh(root, operation) {
   const seen = new Set();
   const readOrThrow = (target, key, label) => {
-    const got = readProp(target, key);
-    if (!got.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: ${operation} ${label}.${key} getter threw: ${errorText(got.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { operation, reason: 'measured-ch-unsupported', cause: got.error },
-      );
-    }
+    const got = readProp(target, key, (error) => new ValueCoreAdapterError(
+      `value core adapter: ${operation} ${label}.${key} getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'measured-ch-unsupported', cause: error },
+    ));
     return got.value;
   };
   let present = false;
@@ -836,14 +823,11 @@ function normalizeOptions(options, operation) {
 }
 
 function readStrictOption(options, operation) {
-  const res = readProp(options, 'strict');
-  if (!res.ok) {
-    throw new ValueCoreAdapterError(
-      `value core adapter: ${operation} options.strict getter threw: ${errorText(res.error)}`,
-      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-      { operation, reason: 'strict-getter', cause: res.error },
-    );
-  }
+  const res = readProp(options, 'strict', (error) => new ValueCoreAdapterError(
+    `value core adapter: ${operation} options.strict getter threw: ${errorText(error)}`,
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    { operation, reason: 'strict-getter', cause: error },
+  ));
   if (res.value === undefined) return false;
   if (typeof res.value !== 'boolean') {
     throw new ValueCoreAdapterError(
@@ -856,14 +840,11 @@ function readStrictOption(options, operation) {
 }
 
 function readFiniteNumberOption(target, key, operation, label, fallback) {
-  const res = readProp(target, key);
-  if (!res.ok) {
-    throw new ValueCoreAdapterError(
-      `value core adapter: ${operation} ${label}.${key} getter threw: ${errorText(res.error)}`,
-      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-      { operation, reason: `${label}-${key}-getter`, cause: res.error },
-    );
-  }
+  const res = readProp(target, key, (error) => new ValueCoreAdapterError(
+    `value core adapter: ${operation} ${label}.${key} getter threw: ${errorText(error)}`,
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    { operation, reason: `${label}-${key}-getter`, cause: error },
+  ));
   if (res.value === undefined || res.value === null) return fallback;
   if (typeof res.value !== 'number' || !Number.isFinite(res.value)) {
     throw new ValueCoreAdapterError(
@@ -883,14 +864,11 @@ function readFiniteNumberOption(target, key, operation, label, fallback) {
 }
 
 function readViewportOption(target, operation, label, requireUsable) {
-  const res = readProp(target, 'viewport');
-  if (!res.ok) {
-    throw new ValueCoreAdapterError(
-      `value core adapter: ${operation} ${label}.viewport getter threw: ${errorText(res.error)}`,
-      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-      { operation, reason: 'viewport-getter', cause: res.error },
-    );
-  }
+  const res = readProp(target, 'viewport', (error) => new ValueCoreAdapterError(
+    `value core adapter: ${operation} ${label}.viewport getter threw: ${errorText(error)}`,
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    { operation, reason: 'viewport-getter', cause: error },
+  ));
   const raw = res.value;
   if (raw === undefined || raw === null) {
     return requireUsable ? { usable: false, width: NaN, height: NaN } : { usable: true, width: 0, height: 0 };
@@ -902,22 +880,16 @@ function readViewportOption(target, operation, label, requireUsable) {
       { operation, reason: 'viewport-type' },
     );
   }
-  const widthRes = readProp(raw, 'width');
-  if (!widthRes.ok) {
-    throw new ValueCoreAdapterError(
-      `value core adapter: ${operation} ${label}.viewport.width getter threw: ${errorText(widthRes.error)}`,
-      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-      { operation, reason: 'viewport-width-getter', cause: widthRes.error },
-    );
-  }
-  const heightRes = readProp(raw, 'height');
-  if (!heightRes.ok) {
-    throw new ValueCoreAdapterError(
-      `value core adapter: ${operation} ${label}.viewport.height getter threw: ${errorText(heightRes.error)}`,
-      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-      { operation, reason: 'viewport-height-getter', cause: heightRes.error },
-    );
-  }
+  const widthRes = readProp(raw, 'width', (error) => new ValueCoreAdapterError(
+    `value core adapter: ${operation} ${label}.viewport.width getter threw: ${errorText(error)}`,
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    { operation, reason: 'viewport-width-getter', cause: error },
+  ));
+  const heightRes = readProp(raw, 'height', (error) => new ValueCoreAdapterError(
+    `value core adapter: ${operation} ${label}.viewport.height getter threw: ${errorText(error)}`,
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    { operation, reason: 'viewport-height-getter', cause: error },
+  ));
   const width = widthRes.value;
   const height = heightRes.value;
   if (width !== undefined && width !== null && (typeof width !== 'number' || !Number.isFinite(width))) {
@@ -944,14 +916,11 @@ function readViewportOption(target, operation, label, requireUsable) {
 }
 
 function readColorChannel(target, key, operation, label, fallback) {
-  const res = readProp(target, key);
-  if (!res.ok) {
-    throw new ValueCoreAdapterError(
-      `value core adapter: ${operation} ${label}.${key} getter threw: ${errorText(res.error)}`,
-      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-      { operation, reason: `color-${key}-getter`, cause: res.error },
-    );
-  }
+  const res = readProp(target, key, (error) => new ValueCoreAdapterError(
+    `value core adapter: ${operation} ${label}.${key} getter threw: ${errorText(error)}`,
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    { operation, reason: `color-${key}-getter`, cause: error },
+  ));
   if (res.value === undefined && fallback !== undefined) return fallback;
   if (typeof res.value !== 'number' || !Number.isFinite(res.value)) {
     throw new ValueCoreAdapterError(
@@ -1523,14 +1492,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const opts = normalizeOptions(options, 'parseColor');
     const strict = readStrictOption(opts, 'parseColor');
     assertText(text, 'parseColor');
-    const currentRes = readProp(opts, 'currentColor');
-    if (!currentRes.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: parseColor options.currentColor getter threw: ${errorText(currentRes.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { operation: 'parseColor', reason: 'currentColor-getter', cause: currentRes.error },
-      );
-    }
+    const currentRes = readProp(opts, 'currentColor', (error) => new ValueCoreAdapterError(
+      `value core adapter: parseColor options.currentColor getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation: 'parseColor', reason: 'currentColor-getter', cause: error },
+    ));
     let current = null;
     const rawCurrent = currentRes.value;
     if (rawCurrent !== undefined && rawCurrent !== null) {
@@ -1549,28 +1515,22 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
   }
 
   function readFilterCurrentColor(opts) {
-    const currentRes = readProp(opts, 'currentColor');
-    if (!currentRes.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: parseFilterList options.currentColor getter threw: ${errorText(currentRes.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { operation: 'parseFilterList', reason: 'currentColor-getter', cause: currentRes.error },
-      );
-    }
+    const currentRes = readProp(opts, 'currentColor', (error) => new ValueCoreAdapterError(
+      `value core adapter: parseFilterList options.currentColor getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation: 'parseFilterList', reason: 'currentColor-getter', cause: error },
+    ));
     const raw = currentRes.value;
     if (raw === undefined || raw === null) return { r: 0, g: 0, b: 0, a: 1 };
     return readColorObjectOption(raw, 'parseFilterList', 'currentColor');
   }
 
   function readFilterLengthCtx(opts) {
-    const res = readProp(opts, 'lengthCtx');
-    if (!res.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: parseFilterList options.lengthCtx getter threw: ${errorText(res.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { operation: 'parseFilterList', reason: 'lengthCtx-getter', cause: res.error },
-      );
-    }
+    const res = readProp(opts, 'lengthCtx', (error) => new ValueCoreAdapterError(
+      `value core adapter: parseFilterList options.lengthCtx getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation: 'parseFilterList', reason: 'lengthCtx-getter', cause: error },
+    ));
     const raw = res.value;
     if (raw === undefined || raw === null) {
       return {
@@ -1612,14 +1572,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
   }
 
   function readSafeInset(safe, obj, key, index, operation, label, suffix) {
-    const got = readProp(obj, key);
-    if (!got.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: ${operation} ${label}${suffix}.${key} getter threw: ${errorText(got.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { operation, reason: 'safearea-getter', cause: got.error },
-      );
-    }
+    const got = readProp(obj, key, (error) => new ValueCoreAdapterError(
+      `value core adapter: ${operation} ${label}${suffix}.${key} getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'safearea-getter', cause: error },
+    ));
     if (got.value === undefined || got.value === null) return;
     if (typeof got.value !== 'number' || !Number.isFinite(got.value)
       || !Number.isFinite(Math.fround(got.value))) {
@@ -1638,14 +1595,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       const entry = SAFE_AREA_ENTRIES[i];
       readSafeInset(safe, target, entry[0], entry[1], operation, label, '');
     }
-    const vpRaw = readProp(target, 'viewport');
-    if (!vpRaw.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: ${operation} ${label}.viewport getter threw: ${errorText(vpRaw.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { operation, reason: 'safearea-getter', cause: vpRaw.error },
-      );
-    }
+    const vpRaw = readProp(target, 'viewport', (error) => new ValueCoreAdapterError(
+      `value core adapter: ${operation} ${label}.viewport getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'safearea-getter', cause: error },
+    ));
     if (vpRaw.value !== null && typeof vpRaw.value === 'object' && !Array.isArray(vpRaw.value)) {
       for (let i = 0; i < SAFE_AREA_ENTRIES.length; i += 1) {
         const entry = SAFE_AREA_ENTRIES[i];
@@ -1653,14 +1607,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       }
       for (let n = 0; n < SAFE_AREA_NESTED_KEYS.length; n += 1) {
         const nested = SAFE_AREA_NESTED_KEYS[n];
-        const got = readProp(vpRaw.value, nested);
-        if (!got.ok) {
-          throw new ValueCoreAdapterError(
-            `value core adapter: ${operation} ${label}.viewport.${nested} getter threw: ${errorText(got.error)}`,
-            VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-            { operation, reason: 'safearea-getter', cause: got.error },
-          );
-        }
+        const got = readProp(vpRaw.value, nested, (error) => new ValueCoreAdapterError(
+          `value core adapter: ${operation} ${label}.viewport.${nested} getter threw: ${errorText(error)}`,
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation, reason: 'safearea-getter', cause: error },
+        ));
         if (got.value === undefined || got.value === null) continue;
         if (typeof got.value !== 'object' || Array.isArray(got.value)) {
           throw new ValueCoreAdapterError(
@@ -1723,14 +1674,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
    * binding throws typed MISSING_EXPORTS (never a JS fallback).
    */
   function extFunction(name, operation) {
-    const res = readProp(exportsObj, name);
-    if (!res.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: reading ext export ${name} threw: ${errorText(res.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
-        { operation, exportName: name, reason: 'export-getter', cause: res.error },
-      );
-    }
+    const res = readProp(exportsObj, name, (error) => new ValueCoreAdapterError(
+      `value core adapter: reading ext export ${name} threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      { operation, exportName: name, reason: 'export-getter', cause: error },
+    ));
     if (typeof res.value !== 'function') {
       throw new ValueCoreAdapterError(
         `value core adapter: ${operation} requires the values-parse-ext export ${name} which this binding does not provide`,
@@ -1859,28 +1807,22 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
   }
 
   function readObjectColorOption(opts, key, operation) {
-    const res = readProp(opts, key);
-    if (!res.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: ${operation} options.${key} getter threw: ${errorText(res.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { operation, reason: `${key}-getter`, cause: res.error },
-      );
-    }
+    const res = readProp(opts, key, (error) => new ValueCoreAdapterError(
+      `value core adapter: ${operation} options.${key} getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: `${key}-getter`, cause: error },
+    ));
     const raw = res.value;
     if (raw === undefined || raw === null) return null;
     return readColorObjectOption(raw, operation, key);
   }
 
   function readShadowLengthCtx(opts, operation) {
-    const res = readProp(opts, 'lengthCtx');
-    if (!res.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: ${operation} options.lengthCtx getter threw: ${errorText(res.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { operation, reason: 'lengthCtx-getter', cause: res.error },
-      );
-    }
+    const res = readProp(opts, 'lengthCtx', (error) => new ValueCoreAdapterError(
+      `value core adapter: ${operation} options.lengthCtx getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'lengthCtx-getter', cause: error },
+    ));
     const raw = res.value;
     // The oracle rejects every non-px shadow length when `opts.lengthCtx` is
     // absent; the adapter mirrors that with a kernel parseLength pre-scan (see
@@ -1909,14 +1851,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     // shadowCtx). Refuse those context extensions instead of silently ignoring
     // them (the oracle would resolve them differently).
     for (const key of VALUE_CORE_EXT_MEASURED_CH_NUMBER_KEYS) {
-      const got = readProp(raw, key);
-      if (!got.ok) {
-        throw new ValueCoreAdapterError(
-          `value core adapter: ${operation} options.lengthCtx.${key} getter threw: ${errorText(got.error)}`,
-          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-          { operation, reason: 'lengthCtx-measured-ch-unsupported', cause: got.error },
-        );
-      }
+      const got = readProp(raw, key, (error) => new ValueCoreAdapterError(
+        `value core adapter: ${operation} options.lengthCtx.${key} getter threw: ${errorText(error)}`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation, reason: 'lengthCtx-measured-ch-unsupported', cause: error },
+      ));
       if (got.value !== undefined && got.value !== null) {
         throw new ValueCoreAdapterError(
           `value core adapter: ${operation} options.lengthCtx.${key} is not supported by the kernel length context`,
@@ -1926,14 +1865,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       }
     }
     for (const key of VALUE_CORE_EXT_MEASURED_CH_FN_KEYS) {
-      const got = readProp(raw, key);
-      if (!got.ok) {
-        throw new ValueCoreAdapterError(
-          `value core adapter: ${operation} options.lengthCtx.${key} getter threw: ${errorText(got.error)}`,
-          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-          { operation, reason: 'lengthCtx-measured-ch-unsupported', cause: got.error },
-        );
-      }
+      const got = readProp(raw, key, (error) => new ValueCoreAdapterError(
+        `value core adapter: ${operation} options.lengthCtx.${key} getter threw: ${errorText(error)}`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation, reason: 'lengthCtx-measured-ch-unsupported', cause: error },
+      ));
       if (got.value !== undefined && got.value !== null) {
         throw new ValueCoreAdapterError(
           `value core adapter: ${operation} options.lengthCtx.${key} is not supported by the kernel length context`,
@@ -1943,14 +1879,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       }
     }
     for (const key of ['font', 'metrics']) {
-      const got = readProp(raw, key);
-      if (!got.ok) {
-        throw new ValueCoreAdapterError(
-          `value core adapter: ${operation} options.lengthCtx.${key} getter threw: ${errorText(got.error)}`,
-          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-          { operation, reason: 'lengthCtx-measured-ch-unsupported', cause: got.error },
-        );
-      }
+      const got = readProp(raw, key, (error) => new ValueCoreAdapterError(
+        `value core adapter: ${operation} options.lengthCtx.${key} getter threw: ${errorText(error)}`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation, reason: 'lengthCtx-measured-ch-unsupported', cause: error },
+      ));
       if (got.value !== undefined && got.value !== null) {
         throw new ValueCoreAdapterError(
           `value core adapter: ${operation} options.lengthCtx.${key} is not supported by the kernel length context`,
@@ -1960,14 +1893,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       }
     }
     const viewport = readShadowViewport(raw, operation);
-    const percentRes = readProp(raw, 'percentBase');
-    if (!percentRes.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: ${operation} options.lengthCtx.percentBase getter threw: ${errorText(percentRes.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { operation, reason: 'lengthCtx-percentBase-getter', cause: percentRes.error },
-      );
-    }
+    const percentRes = readProp(raw, 'percentBase', (error) => new ValueCoreAdapterError(
+      `value core adapter: ${operation} options.lengthCtx.percentBase getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'lengthCtx-percentBase-getter', cause: error },
+    ));
     if (percentRes.value !== undefined && percentRes.value !== null) {
       if (typeof percentRes.value !== 'number' || !Number.isFinite(percentRes.value)
         || !Number.isFinite(Math.fround(percentRes.value))) {
@@ -2001,14 +1931,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
    * to 0 — fail closed with INVALID_OPTIONS instead of diverging silently.
    */
   function readShadowViewport(lengthCtx, operation) {
-    const res = readProp(lengthCtx, 'viewport');
-    if (!res.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: ${operation} options.lengthCtx.viewport getter threw: ${errorText(res.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { operation, reason: 'lengthCtx-viewport-getter', cause: res.error },
-      );
-    }
+    const res = readProp(lengthCtx, 'viewport', (error) => new ValueCoreAdapterError(
+      `value core adapter: ${operation} options.lengthCtx.viewport getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'lengthCtx-viewport-getter', cause: error },
+    ));
     const raw = res.value;
     if (raw === undefined || raw === null) return { present: false, width: NaN, height: NaN };
     if (typeof raw !== 'object' || Array.isArray(raw)) {
@@ -2019,14 +1946,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       );
     }
     const readDim = (key) => {
-      const got = readProp(raw, key);
-      if (!got.ok) {
-        throw new ValueCoreAdapterError(
-          `value core adapter: ${operation} options.lengthCtx.viewport.${key} getter threw: ${errorText(got.error)}`,
-          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-          { operation, reason: `lengthCtx-viewport-${key}-getter`, cause: got.error },
-        );
-      }
+      const got = readProp(raw, key, (error) => new ValueCoreAdapterError(
+        `value core adapter: ${operation} options.lengthCtx.viewport.${key} getter threw: ${errorText(error)}`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation, reason: `lengthCtx-viewport-${key}-getter`, cause: error },
+      ));
       if (got.value === undefined || got.value === null) return 0;
       if (typeof got.value !== 'number' || !Number.isFinite(got.value) || got.value < 0) {
         throw new ValueCoreAdapterError(
@@ -2042,14 +1966,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     // The kernel LengthCtx carries zero safe-area insets; a viewport that
     // supplies non-zero safe-area fields would resolve env() differently.
     for (const key of VALUE_CORE_EXT_SAFE_AREA_KEYS) {
-      const got = readProp(raw, key);
-      if (!got.ok) {
-        throw new ValueCoreAdapterError(
-          `value core adapter: ${operation} options.lengthCtx.viewport.${key} getter threw: ${errorText(got.error)}`,
-          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-          { operation, reason: 'lengthCtx-viewport-safearea-getter', cause: got.error },
-        );
-      }
+      const got = readProp(raw, key, (error) => new ValueCoreAdapterError(
+        `value core adapter: ${operation} options.lengthCtx.viewport.${key} getter threw: ${errorText(error)}`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation, reason: 'lengthCtx-viewport-safearea-getter', cause: error },
+      ));
       const value = got.value;
       if (value === undefined || value === null) continue;
       const numeric = typeof value === 'number' ? value : NaN;
@@ -2062,14 +1983,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       }
     }
     for (const key of ['safeAreaInsets', 'safeArea']) {
-      const got = readProp(raw, key);
-      if (!got.ok) {
-        throw new ValueCoreAdapterError(
-          `value core adapter: ${operation} options.lengthCtx.viewport.${key} getter threw: ${errorText(got.error)}`,
-          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-          { operation, reason: 'lengthCtx-viewport-safearea-getter', cause: got.error },
-        );
-      }
+      const got = readProp(raw, key, (error) => new ValueCoreAdapterError(
+        `value core adapter: ${operation} options.lengthCtx.viewport.${key} getter threw: ${errorText(error)}`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation, reason: 'lengthCtx-viewport-safearea-getter', cause: error },
+      ));
       const value = got.value;
       if (value === undefined || value === null) continue;
       if (typeof value !== 'object') {
@@ -2080,14 +1998,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
         );
       }
       for (const side of ['top', 'right', 'bottom', 'left']) {
-        const sideGot = readProp(value, side);
-        if (!sideGot.ok) {
-          throw new ValueCoreAdapterError(
-            `value core adapter: ${operation} options.lengthCtx.viewport.${key}.${side} getter threw: ${errorText(sideGot.error)}`,
-            VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-            { operation, reason: 'lengthCtx-viewport-safearea-getter', cause: sideGot.error },
-          );
-        }
+        const sideGot = readProp(value, side, (error) => new ValueCoreAdapterError(
+          `value core adapter: ${operation} options.lengthCtx.viewport.${key}.${side} getter threw: ${errorText(error)}`,
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation, reason: 'lengthCtx-viewport-safearea-getter', cause: error },
+        ));
         if (sideGot.value === undefined || sideGot.value === null) continue;
         if (!(sideGot.value === 0)) {
           throw new ValueCoreAdapterError(
@@ -3121,14 +3036,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     let hasPercentBase = 0;
     let percentBase = 0;
     if (requirePercentBase) {
-      const res = readProp(opts, 'percentBase');
-      if (!res.ok) {
-        throw new ValueCoreAdapterError(
-          `value core adapter: ${operation} options.percentBase getter threw: ${errorText(res.error)}`,
-          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-          { operation, reason: 'percentBase-getter', cause: res.error },
-        );
-      }
+      const res = readProp(opts, 'percentBase', (error) => new ValueCoreAdapterError(
+        `value core adapter: ${operation} options.percentBase getter threw: ${errorText(error)}`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation, reason: 'percentBase-getter', cause: error },
+      ));
       if (res.value !== undefined && res.value !== null) {
         if (typeof res.value !== 'number' || !Number.isFinite(res.value)
           || !Number.isFinite(Math.fround(res.value))) {
@@ -3153,14 +3065,11 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       safeAreaInsetLeft: 3, 'safe-area-inset-left': 3,
     };
     const readSafeInset = (target, key, index, label) => {
-      const got = readProp(target, key);
-      if (!got.ok) {
-        throw new ValueCoreAdapterError(
-          `value core adapter: ${operation} ${label}.${key} getter threw: ${errorText(got.error)}`,
-          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-          { operation, reason: 'safearea-getter', cause: got.error },
-        );
-      }
+      const got = readProp(target, key, (error) => new ValueCoreAdapterError(
+        `value core adapter: ${operation} ${label}.${key} getter threw: ${errorText(error)}`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation, reason: 'safearea-getter', cause: error },
+      ));
       if (got.value === undefined || got.value === null) return;
       if (typeof got.value !== 'number' || !Number.isFinite(got.value)
         || !Number.isFinite(Math.fround(got.value))) {
@@ -3173,27 +3082,21 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       safe[index] = got.value;
     };
     for (const [key, index] of Object.entries(safeIndex)) readSafeInset(opts, key, index, 'options');
-    const vpRaw = readProp(opts, 'viewport');
-    if (!vpRaw.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: ${operation} options.viewport getter threw: ${errorText(vpRaw.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { operation, reason: 'safearea-getter', cause: vpRaw.error },
-      );
-    }
+    const vpRaw = readProp(opts, 'viewport', (error) => new ValueCoreAdapterError(
+      `value core adapter: ${operation} options.viewport getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'safearea-getter', cause: error },
+    ));
     if (vpRaw.value !== null && typeof vpRaw.value === 'object' && !Array.isArray(vpRaw.value)) {
       for (const [key, index] of Object.entries(safeIndex)) {
         readSafeInset(vpRaw.value, key, index, 'options.viewport');
       }
       for (const nested of ['safeAreaInsets', 'safeArea']) {
-        const got = readProp(vpRaw.value, nested);
-        if (!got.ok) {
-          throw new ValueCoreAdapterError(
-            `value core adapter: ${operation} options.viewport.${nested} getter threw: ${errorText(got.error)}`,
-            VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-            { operation, reason: 'safearea-getter', cause: got.error },
-          );
-        }
+        const got = readProp(vpRaw.value, nested, (error) => new ValueCoreAdapterError(
+          `value core adapter: ${operation} options.viewport.${nested} getter threw: ${errorText(error)}`,
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation, reason: 'safearea-getter', cause: error },
+        ));
         if (got.value === undefined || got.value === null) continue;
         if (typeof got.value !== 'object' || Array.isArray(got.value)) {
           throw new ValueCoreAdapterError(
@@ -3269,8 +3172,12 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
         { operation: 'resolveLength', reason: 'length-type' },
       );
     }
-    const unitRaw = readProp(length, 'unit');
-    if (!unitRaw.ok || typeof unitRaw.value !== 'string') {
+    const unitRaw = readProp(length, 'unit', (error) => new ValueCoreAdapterError(
+      `value core adapter: resolveLength length.unit getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation: 'resolveLength', reason: 'length-unit-getter', cause: error },
+    ));
+    if (typeof unitRaw.value !== 'string') {
       throw new ValueCoreAdapterError(
         'value core adapter: resolveLength length.unit must be a string',
         VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
@@ -3285,18 +3192,19 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
         { operation: 'resolveLength', reason: 'length-unit-unknown' },
       );
     }
-    const valueRaw = readProp(length, 'value');
-    if (!valueRaw.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: resolveLength length.value getter threw: ${errorText(valueRaw.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { operation: 'resolveLength', reason: 'length-value-getter', cause: valueRaw.error },
-      );
-    }
+    const valueRaw = readProp(length, 'value', (error) => new ValueCoreAdapterError(
+      `value core adapter: resolveLength length.value getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation: 'resolveLength', reason: 'length-value-getter', cause: error },
+    ));
     let value = 0;
     if (unitRaw.value.toLowerCase() === 'calc') {
-      const expr = readProp(length, 'expression');
-      if (!expr.ok || typeof expr.value !== 'string') {
+      const expr = readProp(length, 'expression', (error) => new ValueCoreAdapterError(
+          `value core adapter: resolveLength length.expression getter threw: ${errorText(error)}`,
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation: 'resolveLength', reason: 'length-expression-getter', cause: error },
+        ));
+      if (typeof expr.value !== 'string') {
         throw new ValueCoreAdapterError(
           'value core adapter: resolveLength calc length requires a string expression',
           VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
@@ -3385,15 +3293,12 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
         { operation: 'resolveVars', reason: 'vars-callback-unsupported' },
       );
     }
-    const maxDepthRaw = readProp(opts, 'maxDepth');
+    const maxDepthRaw = readProp(opts, 'maxDepth', (error) => new ValueCoreAdapterError(
+      `value core adapter: resolveVars options.maxDepth getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation: 'resolveVars', reason: 'maxDepth-getter', cause: error },
+    ));
     let maxDepth = 10;
-    if (!maxDepthRaw.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: resolveVars options.maxDepth getter threw: ${errorText(maxDepthRaw.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { operation: 'resolveVars', reason: 'maxDepth-getter', cause: maxDepthRaw.error },
-      );
-    }
     if (maxDepthRaw.value !== undefined && maxDepthRaw.value !== null) {
       if (typeof maxDepthRaw.value !== 'number' || !Number.isInteger(maxDepthRaw.value) || maxDepthRaw.value < 0) {
         throw new ValueCoreAdapterError(
@@ -3461,22 +3366,16 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
 
   // 4. expandShorthand(prop, value, options?) -> { [longhand]: value } | null
   function readWritingModeContext(opts, operation) {
-    const wmRes = readProp(opts, 'writingMode');
-    if (!wmRes.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: ${operation} options.writingMode getter threw: ${errorText(wmRes.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { operation, reason: 'writingMode-getter', cause: wmRes.error },
-      );
-    }
-    const dirRes = readProp(opts, 'direction');
-    if (!dirRes.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: ${operation} options.direction getter threw: ${errorText(dirRes.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { operation, reason: 'direction-getter', cause: dirRes.error },
-      );
-    }
+    const wmRes = readProp(opts, 'writingMode', (error) => new ValueCoreAdapterError(
+      `value core adapter: ${operation} options.writingMode getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'writingMode-getter', cause: error },
+    ));
+    const dirRes = readProp(opts, 'direction', (error) => new ValueCoreAdapterError(
+      `value core adapter: ${operation} options.direction getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'direction-getter', cause: error },
+    ));
     let writingMode = 'horizontal-tb';
     if (wmRes.value !== undefined && wmRes.value !== null) {
       if (typeof wmRes.value !== 'string') return null;
@@ -3769,22 +3668,27 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
         { operation: 'resolveClipPath', reason: 'box-type' },
       );
     }
-    const widthRaw = readProp(box, 'width');
-    const heightRaw = readProp(box, 'height');
+    const boxGetterError = (key, error) => new ValueCoreAdapterError(
+      `value core adapter: resolveClipPath box.${key} getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation: 'resolveClipPath', reason: 'box-getter', cause: error },
+    );
+    const widthRaw = readProp(box, 'width', (error) => boxGetterError('width', error));
+    const heightRaw = readProp(box, 'height', (error) => boxGetterError('height', error));
     const width = typeof widthRaw.value === 'number' ? widthRaw.value : NaN;
     const height = typeof heightRaw.value === 'number' ? heightRaw.value : NaN;
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
     let viewportWidth = width;
     let viewportHeight = height;
-    const vpRaw = readProp(box, 'viewport');
-    if (vpRaw.ok && vpRaw.value !== null && typeof vpRaw.value === 'object') {
-      const w = readProp(vpRaw.value, 'width');
-      const h = readProp(vpRaw.value, 'height');
+    const vpRaw = readProp(box, 'viewport', (error) => boxGetterError('viewport', error));
+    if (vpRaw.value !== null && typeof vpRaw.value === 'object') {
+      const w = readProp(vpRaw.value, 'width', (error) => boxGetterError('viewport.width', error));
+      const h = readProp(vpRaw.value, 'height', (error) => boxGetterError('viewport.height', error));
       if (typeof w.value === 'number' && Number.isFinite(w.value)) viewportWidth = w.value;
       if (typeof h.value === 'number' && Number.isFinite(h.value)) viewportHeight = h.value;
     }
-    const pfsRaw = readProp(box, 'parentFontSize');
-    const rfsRaw = readProp(box, 'rootFontSize');
+    const pfsRaw = readProp(box, 'parentFontSize', (error) => boxGetterError('parentFontSize', error));
+    const rfsRaw = readProp(box, 'rootFontSize', (error) => boxGetterError('rootFontSize', error));
     const parentFontSize = pfsRaw.value === undefined ? 16 : Number(pfsRaw.value);
     const rootFontSize = rfsRaw.value === undefined ? 16 : Number(rfsRaw.value);
     if (!Number.isFinite(parentFontSize) || !Number.isFinite(rootFontSize)) return null;
@@ -4551,8 +4455,12 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const opts = normalizeOptions(options, 'parseGridTrackList');
     const strict = readStrictOption(opts, 'parseGridTrackList');
     assertText(text, 'parseGridTrackList');
-    const kindRaw = readProp(opts, 'kind');
-    const kindAuto = kindRaw.ok && kindRaw.value === 'auto';
+    const kindRaw = readProp(opts, 'kind', (error) => new ValueCoreAdapterError(
+      `value core adapter: parseGridTrackList options.kind getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation: 'parseGridTrackList', reason: 'kind-getter', cause: error },
+    ));
+    const kindAuto = kindRaw.value === 'auto';
     const outcome = runExtText(
       'air_style_value_parse_grid_track_list',
       text,
@@ -4703,14 +4611,11 @@ export function createValueCoreAdapter(binding) {
       { reason: 'binding-type' },
     );
   }
-  const nestedExports = readProp(binding, 'exports');
-  if (!nestedExports.ok) {
-    throw new ValueCoreAdapterError(
-      `value core adapter: binding.exports getter threw: ${errorText(nestedExports.error)}`,
-      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-      { reason: 'exports-getter', cause: nestedExports.error },
-    );
-  }
+  const nestedExports = readProp(binding, 'exports', (error) => new ValueCoreAdapterError(
+    `value core adapter: binding.exports getter threw: ${errorText(error)}`,
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    { reason: 'exports-getter', cause: error },
+  ));
   let exportsObj;
   let wrapperMemory;
   const isWrapper = nestedExports.value !== undefined;
@@ -4723,26 +4628,20 @@ export function createValueCoreAdapter(binding) {
       );
     }
     exportsObj = nestedExports.value;
-    const memoryRes = readProp(binding, 'memory');
-    if (!memoryRes.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: binding.memory getter threw: ${errorText(memoryRes.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
-        { reason: 'memory-getter', cause: memoryRes.error },
-      );
-    }
+    const memoryRes = readProp(binding, 'memory', (error) => new ValueCoreAdapterError(
+      `value core adapter: binding.memory getter threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+      { reason: 'memory-getter', cause: error },
+    ));
     wrapperMemory = memoryRes.value;
   } else {
     exportsObj = binding;
   }
-  const exportMemoryRes = readProp(exportsObj, 'memory');
-  if (!exportMemoryRes.ok) {
-    throw new ValueCoreAdapterError(
-      `value core adapter: exports.memory getter threw: ${errorText(exportMemoryRes.error)}`,
-      VALUE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
-      { reason: 'exports-memory-getter', cause: exportMemoryRes.error },
-    );
-  }
+  const exportMemoryRes = readProp(exportsObj, 'memory', (error) => new ValueCoreAdapterError(
+    `value core adapter: exports.memory getter threw: ${errorText(error)}`,
+    VALUE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+    { reason: 'exports-memory-getter', cause: error },
+  ));
   const exportMemory = exportMemoryRes.value;
   if (wrapperMemory !== undefined && wrapperMemory !== null
     && exportMemory !== undefined && exportMemory !== null
@@ -4766,14 +4665,11 @@ export function createValueCoreAdapter(binding) {
   const fns = {};
   const missing = [];
   for (const name of VALUE_CORE_REQUIRED_EXPORTS) {
-    const res = readProp(exportsObj, name);
-    if (!res.ok) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: reading exports.${name} threw: ${errorText(res.error)}`,
-        VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
-        { exportName: name, reason: 'export-getter', cause: res.error },
-      );
-    }
+    const res = readProp(exportsObj, name, (error) => new ValueCoreAdapterError(
+      `value core adapter: reading exports.${name} threw: ${errorText(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      { exportName: name, reason: 'export-getter', cause: error },
+    ));
     if (typeof res.value !== 'function') missing.push(name);
     else fns[name] = res.value;
   }
@@ -4880,19 +4776,19 @@ export function resolveValueCoreAdapter() {
     return cached.adapter;
   }
   let adapter = null;
-  let error = null;
   try {
     adapter = createValueCoreAdapter(source);
   } catch (caught) {
-    error = caught instanceof ValueCoreAdapterError
+    const error = caught instanceof ValueCoreAdapterError
       ? caught
       : new ValueCoreAdapterError(
         `value core adapter binding rejected: ${errorText(caught)}`,
         VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
         { reason: 'binding-rejected', cause: caught },
       );
+    adapterCache.set(source, { adapter: null, error });
+    throw error;
   }
-  adapterCache.set(source, { adapter, error });
-  if (error !== null) throw error;
+  adapterCache.set(source, { adapter, error: null });
   return adapter;
 }
