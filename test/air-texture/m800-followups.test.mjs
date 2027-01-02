@@ -22,7 +22,16 @@ function fakeManager(overrides = {}) {
 // suites left open (verified by mutation: disabling the fix turns the named
 // assertion red).
 
-test('M800 texture-manager a throwing active-unit restore never masks the operation failure', () => {
+function assertRestoreError(fn) {
+  assert.throws(fn, (err) => {
+    assert.equal(err.code, 'ERR_AIR_TEXTURE_ACTIVE_RESTORE');
+    assert.match(err.message, /active texture unit restore failed/);
+    assert.ok(err.cause && /restore boom/.test(err.cause.message));
+    return true;
+  });
+}
+
+test('M800 texture-manager active-unit restore failure surfaces typed restore error', () => {
   const gl = createMockGL();
   const tm = createTextureManager({ gl });
   const a = tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
@@ -41,23 +50,19 @@ test('M800 texture-manager a throwing active-unit restore never masks the operat
   };
   gl.bindTexture = () => { throw new Error('bind boom'); };
 
-  // bindTexture: the bind failure stays caller-visible (not the restore).
-  assert.throws(() => tm.bindTexture(a, 0), /bind boom/);
+  // bindTexture: failed active-unit restore surfaces typed restore error.
+  assertRestoreError(() => tm.bindTexture(a, 0));
   assert.equal(tm.getStats().boundTexId, b, 'failed bind leaves the previous binding cached');
 
-  // createTexture: the upload failure stays caller-visible and the handle
-  // is still rolled back.
-  assert.throws(
+  assertRestoreError(
     () => tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) }),
-    /bind boom/,
   );
   assert.equal(tm.getStats().textures, 2);
   assert.equal(tm.getCumulativeStats().created, 2);
-  assert.equal(gl.textures.length, 3);
-  assert.equal(gl.textures[2].deleted, true, 'failed create handle is deleted despite the restore throw');
+  assert.ok(gl.textures.slice(2).every((t) => t.deleted), 'failed create handles are deleted');
 });
 
-test('M800 texture-manager a throwing restore after a successful bind keeps the recorded bind and returns normally', () => {
+test('M800 texture-manager a throwing restore after a successful bind surfaces typed restore error', () => {
   const gl = createMockGL();
   const tm = createTextureManager({ gl });
   const a = tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
@@ -74,10 +79,7 @@ test('M800 texture-manager a throwing restore after a successful bind keeps the 
     return originalActive(unit);
   };
 
-  // The bind itself succeeded and is recorded; the failed restore must not
-  // turn a completed bind into a caller-visible failure.
-  assert.equal(tm.bindTexture(a, 0), true);
-  assert.equal(tm.getStats().boundTexId, a);
+  assertRestoreError(() => tm.bindTexture(a, 0));
   assert.equal(tm.getCumulativeStats().bindChanges, bindsBefore + 1);
   assert.equal(gl.activeUnit, 0, 'GL stayed on the target unit when the restore switch failed');
 
@@ -148,8 +150,7 @@ test('M800 registry/uploader a throwing textureManager.release getter cannot wed
   assert.equal(stale.code, 'ERR_AIR_TEXTURE_RELEASE_FAILED', 'release failure surfaces typed error instead of being swallowed');
   assert.equal(reg2.has('s'), false);
 
-  // Uploader: release/releaseAll/dispose stay best-effort (entry drops)
-  // even when the release function cannot be read.
+  // Uploader: ADR-037 propagates release getter failures while dropEntry's finally unpublishes.
   const hostileManager = fakeManager();
   Object.defineProperty(hostileManager, 'release', {
     get() { throw new Error('release getter boom'); },
@@ -157,10 +158,10 @@ test('M800 registry/uploader a throwing textureManager.release getter cannot wed
   const uploader = createImageResourceUploader({ textureManager: hostileManager });
   uploader.upload('a.png', { width: 2, height: 2, source: {} });
   uploader.upload('b.png', { width: 2, height: 2, source: {} });
-  assert.equal(uploader.release('a.png'), true);
-  assert.equal(uploader.has('a.png'), false);
-  assert.deepEqual(uploader.releaseAll(), { released: true });
-  assert.equal(uploader.has('b.png'), false);
+  assert.throws(() => uploader.release('a.png'), /release getter boom/);
+  assert.equal(uploader.has('a.png'), false, 'dropEntry finally unpublishes the released entry');
+  assert.throws(() => uploader.releaseAll(), /release getter boom/);
+  assert.equal(uploader.has('b.png'), false, 'releaseAll drops the entry even when release getter throws');
   assert.equal(uploader.getStats().entries, 0);
   assert.equal(uploader.getStats().releases, 2);
 });

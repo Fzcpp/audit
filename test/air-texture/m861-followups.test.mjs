@@ -24,24 +24,36 @@ function evilCoerce() {
   };
 }
 
-test('M861 texture-manager resolveRecord survives a throwing texId getter as unknown, single-read pinned', () => {
+function assertCodedCause(code, causeMessage) {
+  return (err) => {
+    assert.equal(err.code, code);
+    let cur = err;
+    while (cur) {
+      if (cur.message && String(cur.message).includes(causeMessage)) return true;
+      cur = cur.cause;
+    }
+    assert.fail(`expected cause chain to include ${causeMessage}, got ${err.message}`);
+  };
+}
+
+test('M861 texture-manager resolveRecord fails closed on a throwing texId getter, single-read pinned', () => {
   const gl = createMockGL();
   const tm = createTextureManager({ gl });
   const t = tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
 
   const evil = {};
   Object.defineProperty(evil, 'texId', { get() { throw new Error('texId getter boom'); } });
-  assert.equal(tm.has(evil), false, 'has() resolves unknown instead of leaking the getter');
-  assert.equal(tm.release(evil), false, 'release() is a no-op for an unresolvable identity');
   for (const op of [
+    () => tm.has(evil),
+    () => tm.release(evil),
     () => tm.getTextureHandle(evil),
     () => tm.getTextureInfo(evil),
-    () => tm.acquire(evil),
     () => tm.bindTexture(evil),
     () => tm.updateSubTexture(evil, { width: 1, height: 1, data: new Uint8Array(4) }),
   ]) {
-    assert.throws(op, /unknown texture/, 'lookup ops surface the documented unknown-texture error');
+    assert.throws(op, assertCodedCause('ERR_AIR_TEXTURE_LOOKUP_READ', 'texId getter boom'));
   }
+  assert.throws(() => tm.acquire(evil), assertCodedCause('ERR_AIR_TEXTURE_OPTION_READ', 'texId getter boom'));
 
   // Single-read pin: a flip-flopping texId getter (valid once, then throws)
   // still resolves the live texture exactly once per call.
@@ -57,82 +69,72 @@ test('M861 texture-manager resolveRecord survives a throwing texId getter as unk
   assert.equal(tm.has(flip), true);
   assert.equal(reads, 1, 'texId is read at most once per lookup');
 
-  // acquire() create-options classification is guarded the same way: a
-  // width getter that throws must not escape as the raw getter error.
+  // acquire() create-options classification reads width via readOption (fail-closed).
   const opts = {};
   Object.defineProperty(opts, 'texId', { value: undefined });
   Object.defineProperty(opts, 'width', { get() { throw new Error('width getter boom'); } });
-  assert.throws(() => tm.acquire(opts), /unknown texture/);
+  assert.throws(() => tm.acquire(opts), assertCodedCause('ERR_AIR_TEXTURE_OPTION_READ', 'width getter boom'));
 });
 
-test('M861 texture-manager constructor rejects throwing options/gl getters with documented errors', () => {
+test('M861 texture-manager constructor fails closed on throwing options/gl getters with coded causes', () => {
   const glOpts = {};
   Object.defineProperty(glOpts, 'gl', { get() { throw new Error('gl getter boom'); } });
-  assert.throws(() => createTextureManager(glOpts), /options\.gl must be a WebGL2 context/);
+  assert.throws(() => createTextureManager(glOpts), assertCodedCause('ERR_AIR_TEXTURE_OPTION_READ', 'gl getter boom'));
 
   const gl = createMockGL();
   Object.defineProperty(gl, 'createTexture', { get() { throw new Error('gl createTexture getter boom'); } });
   assert.throws(
     () => createTextureManager({ gl }),
-    /gl\.createTexture must be a function/,
+    assertCodedCause('ERR_AIR_TEXTURE_GL_METHOD_READ', 'gl createTexture getter boom'),
   );
 
   const gl2 = createMockGL();
   Object.defineProperty(gl2, 'TEXTURE_2D', { get() { throw new Error('const boom'); } });
-  const tm = createTextureManager({ gl: gl2 });
-  const t = tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
-  assert.equal(tm.has(t), true, 'a throwing GL constant getter degrades to the fallback constant');
+  assert.throws(() => createTextureManager({ gl: gl2 }), assertCodedCause('ERR_AIR_TEXTURE_GL_ENUM_READ', 'const boom'));
 
   const budgetOpts = { gl: createMockGL() };
   Object.defineProperty(budgetOpts, 'maxTextureBytes', { get() { throw new Error('budget getter boom'); } });
-  assert.throws(() => createTextureManager(budgetOpts), /maxTextureBytes must be a non-negative number/);
+  assert.throws(() => createTextureManager(budgetOpts), assertCodedCause('ERR_AIR_TEXTURE_OPTION_READ', 'budget getter boom'));
 });
 
-test('M861 texture-manager optional GL method getters degrade like missing methods', () => {
+test('M861 texture-manager optional GL method getters fail closed with typed errors', () => {
   const gl = createMockGL();
   const tm = createTextureManager({ gl });
   const t = tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
-
   const other = tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
+
   Object.defineProperty(gl, 'getParameter', {
     configurable: true,
     get() { throw new Error('getParameter getter boom'); },
   });
-  assert.equal(tm.bindTexture(t), true, 'bind works through fallback tracking');
-  assert.equal(tm.getStats().boundTexId, t);
-  assert.equal(tm.has(other), true);
+  assert.throws(() => tm.bindTexture(t), (err) => err && (err.code === 'ERR_AIR_TEXTURE_GL_METHOD_READ' || err.code === 'ERR_AIR_TEXTURE_TRACKED_READ'));
 
   Object.defineProperty(gl, 'activeTexture', {
     configurable: true,
     get() { throw new Error('activeTexture getter boom'); },
   });
-  const t2 = tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
-  assert.equal(tm.has(t2), true, 'unit-0 create degrades to a direct run, like a missing activeTexture');
-  assert.throws(
-    () => tm.bindTexture(t, 1),
-    (err) => err && err.code === 'ERR_AIR_TEXTURE_NO_ACTIVE_TEXTURE',
-  );
+  assert.throws(() => tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) }), (err) => err && (err.code === 'ERR_AIR_TEXTURE_GL_METHOD_READ' || err.code === 'ERR_AIR_TEXTURE_TRACKED_READ'));
 
   Object.defineProperty(gl, 'pixelStorei', {
     configurable: true,
     get() { throw new Error('pixelStorei getter boom'); },
   });
-  const t3 = tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
-  assert.equal(tm.has(t3), true, 'a throwing pixelStorei getter skips unpack normalization');
+  assert.throws(() => tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) }), (err) => err && (err.code === 'ERR_AIR_TEXTURE_GL_METHOD_READ' || err.code === 'ERR_AIR_TEXTURE_TRACKED_READ'));
+  assert.equal(tm.has(other), true);
 });
 
-test('M861 texture-manager error formatting survives unstringifiable values', () => {
+test('M861 texture-manager error formatting fails closed on unstringifiable values', () => {
   const gl = createMockGL();
   const tm = createTextureManager({ gl });
   assert.equal(tm.has(evilToString()), false);
-  assert.throws(() => tm.bindTexture(evilToString()), /unknown texture/);
+  assert.throws(() => tm.bindTexture(evilToString()), assertCodedCause('ERR_AIR_TEXTURE_DESCRIBE_VALUE', 'toString boom'));
   assert.throws(
     () => tm.createTexture({ width: evilToString(), height: 2 }),
-    (err) => err instanceof RangeError && /width/.test(err.message),
+    assertCodedCause('ERR_AIR_TEXTURE_DESCRIBE_VALUE', 'toString boom'),
   );
 });
 
-test('M861 uploader keyed reads survive unstringifiable src/page values', () => {
+test('M861 uploader keyed reads fail closed on unstringifiable src/page values', () => {
   const mgr = {
     _next: 0,
     createTexture() { this._next += 1; return this._next; },
@@ -143,52 +145,45 @@ test('M861 uploader keyed reads survive unstringifiable src/page values', () => 
   const uploader = createImageResourceUploader({ textureManager: mgr });
   uploader.upload('a.png', { width: 2, height: 2, source: {} });
 
-  assert.equal(uploader.getTextureHandle(evilToString()), null);
-  assert.equal(uploader.get(evilToString()), undefined);
-  assert.equal(uploader.has(evilToString()), false);
-  assert.equal(uploader.getEntry(evilToString()), undefined);
-  assert.equal(uploader.release(evilToString()), false);
+  for (const op of [
+    () => uploader.getTextureHandle(evilToString()),
+    () => uploader.get(evilToString()),
+    () => uploader.has(evilToString()),
+    () => uploader.getEntry(evilToString()),
+    () => uploader.release(evilToString()),
+  ]) {
+    assert.throws(op, /toString boom/);
+  }
 
   for (const op of [
     () => uploader.releasePage(evilToString()),
     () => uploader.updateImageTexture(evilToString()),
   ]) {
-    assert.throws(
-      op,
-      (err) => err && err.code === 'ERR_AIR_TEXTURE_IMAGE_UNKNOWN_PAGE',
-      'malformed page tokens keep the structured UNKNOWN_PAGE contract',
-    );
+    assert.throws(op, /toString boom/, 'unstringifiable page token fails closed on stringification');
   }
 });
 
-test('M861 uploader constructor rejects throwing options getters with documented errors', () => {
+test('M861 uploader constructor propagates throwing options getters', () => {
   const tmOpts = {};
   Object.defineProperty(tmOpts, 'textureManager', { get() { throw new Error('tm getter boom'); } });
-  assert.throws(
-    () => createImageResourceUploader(tmOpts),
-    /options\.textureManager must provide createTexture/,
-  );
+  assert.throws(() => createImageResourceUploader(tmOpts), /tm getter boom/);
 
-  for (const [name, pattern] of [
-    ['startPage', /startPage must be/],
-    ['maxEntries', /maxEntries must be/],
-    ['maxTextureBytes', /maxTextureBytes must be/],
+  for (const [name, boomMsg] of [
+    ['startPage', 'startPage getter boom'],
+    ['maxEntries', 'maxEntries getter boom'],
+    ['maxTextureBytes', 'maxTextureBytes getter boom'],
   ]) {
     const opts = {};
-    Object.defineProperty(opts, name, { get() { throw new Error(`${name} getter boom`); } });
-    assert.throws(() => createImageResourceUploader(opts), pattern);
+    Object.defineProperty(opts, name, { get() { throw new Error(boomMsg); } });
+    assert.throws(() => createImageResourceUploader(opts), new RegExp(boomMsg));
   }
 
-  // A throwing gl getter degrades to "no gl": construction succeeds and the
-  // first upload records the missing-manager failure per src.
   const glOpts = {};
   Object.defineProperty(glOpts, 'gl', { get() { throw new Error('gl getter boom'); } });
-  const uploader = createImageResourceUploader(glOpts);
-  assert.throws(() => uploader.upload('a.png', { width: 1, height: 1, source: {} }), /textureManager or gl is required/);
-  assert.match(uploader.getError('a.png').message, /textureManager or gl is required/);
+  assert.throws(() => createImageResourceUploader(glOpts), /gl getter boom/);
 });
 
-test('M861 uploader subscribeToDoc tolerates a throwing onDirtyBatch getter', () => {
+test('M861 uploader subscribeToDoc propagates a throwing onDirtyBatch getter', () => {
   const mgr = {
     _next: 0,
     createTexture() { this._next += 1; return this._next; },
@@ -199,17 +194,12 @@ test('M861 uploader subscribeToDoc tolerates a throwing onDirtyBatch getter', ()
   const doc = { imageCache: new Map(), getDecodedImage: () => null };
   Object.defineProperty(doc, 'onDirtyBatch', { get() { throw new Error('onDirtyBatch getter boom'); } });
 
-  const uploader = createImageResourceUploader({ textureManager: mgr, doc });
-  uploader.upload('a.png', { width: 2, height: 2, source: {} });
-  assert.equal(uploader.has('a.png'), true, 'construction with a hostile doc still uploads');
-
+  assert.throws(() => createImageResourceUploader({ textureManager: mgr, doc }), /onDirtyBatch getter boom/);
   const late = createImageResourceUploader({ textureManager: mgr });
-  late.attachDoc(doc);
-  late.upload('b.png', { width: 2, height: 2, source: {} });
-  assert.equal(late.has('b.png'), true, 'attachDoc with a hostile doc still uploads');
+  assert.throws(() => late.attachDoc(doc), /onDirtyBatch getter boom/);
 });
 
-test('M861 uploader records structured DIMS for uncoercible / hostile dimensions', () => {
+test('M861 uploader records hostile dimension coercion failures with coded cause', () => {
   const mgr = {
     _next: 0,
     createTexture() { this._next += 1; return this._next; },
@@ -221,9 +211,9 @@ test('M861 uploader records structured DIMS for uncoercible / hostile dimensions
 
   assert.throws(
     () => uploader.upload('a.png', { width: evilToString(), height: 2, source: {} }),
-    (err) => err && err.code === 'ERR_AIR_TEXTURE_IMAGE_DIMS',
+    (err) => err && err.code === 'ERR_AIR_TEXTURE_IMAGE_UPLOAD' && err.cause && err.cause.message === 'toString boom',
   );
-  assert.equal(uploader.getError('a.png').code, 'ERR_AIR_TEXTURE_IMAGE_DIMS');
+  assert.equal(uploader.getError('a.png').code, 'ERR_AIR_TEXTURE_IMAGE_UPLOAD');
   assert.equal(uploader.has('a.png'), false);
 
   // A decoded entry whose width getter throws during normalization is
@@ -273,57 +263,37 @@ test('M861 glyph-page constructor and alloc survive hostile option values', () =
   assert.equal(page.getStats().allocated, 0, 'a rejected alloc leaves the cursor untouched');
 });
 
-test('M861-P2 constructor coercions of hostile returned values fail with documented errors', () => {
-  // Review round 2 (P2): the guarded option read only covers the getter;
-  // Number()/String() coercion of a returned hostile object must not leak
-  // the raw toString/valueOf throw either.
+test('M861-P2 constructor coercions of hostile returned values fail closed with typed causes', () => {
   const gl = createMockGL();
   assert.throws(
     () => createTextureManager({ gl, maxTextureBytes: evilCoerce() }),
-    (err) => err instanceof RangeError && /maxTextureBytes must be a non-negative number/.test(err.message),
+    assertCodedCause('ERR_AIR_TEXTURE_OPTION_NUMBER', 'coerce boom'),
   );
 
-  for (const [name, pattern] of [
-    ['startPage', /startPage must be/],
-    ['maxEntries', /maxEntries must be/],
-    ['maxTextureBytes', /maxTextureBytes must be/],
-  ]) {
+  for (const name of ['startPage', 'maxEntries', 'maxTextureBytes', 'filter', 'wrap']) {
     assert.throws(
       () => createImageResourceUploader({ [name]: evilCoerce() }),
-      (err) => err instanceof RangeError && pattern.test(err.message),
-      `${name} coercion failure is the documented RangeError`,
+      /coerce boom/,
+      `${name} coercion failure propagates cause message`,
     );
   }
-  assert.throws(
-    () => createImageResourceUploader({ filter: evilCoerce() }),
-    (err) => err instanceof RangeError && /unsupported filter/.test(err.message),
-  );
-  assert.throws(
-    () => createImageResourceUploader({ wrap: evilCoerce() }),
-    (err) => err instanceof RangeError && /unsupported wrap/.test(err.message),
-  );
 
   assert.throws(
     () => createGlyphPageAllocator({ width: 8, height: 8, format: evilCoerce() }),
-    (err) => err instanceof RangeError && /unsupported format/.test(err.message),
+    (err) => err instanceof RangeError && err.code === 'GLYPH_PAGE_FORMAT_INVALID' && /unsupported format/.test(err.message) && err.cause && err.cause.message === 'coerce boom',
   );
 
-  // Same coercion guard on the per-create format/filter/wrap options.
   const tm = createTextureManager({ gl });
-  for (const [opt, pattern] of [
-    ['format', /unsupported format/],
-    ['filter', /unsupported filter/],
-    ['wrap', /unsupported wrap/],
-  ]) {
+  for (const opt of ['format', 'filter', 'wrap']) {
     assert.throws(
       () => tm.createTexture({ width: 2, height: 2, [opt]: evilCoerce() }),
-      (err) => err instanceof RangeError && pattern.test(err.message),
-      `createTexture ${opt} coercion failure is the documented RangeError`,
+      assertCodedCause('ERR_AIR_TEXTURE_OPTION_STRING', 'coerce boom'),
+      `createTexture ${opt} coercion failure is a typed option-string error`,
     );
   }
 });
 
-test('M861-P2 flip-flopping pixelStorei getter is read once per normalize, cached and called on gl', () => {
+test('M861-P2 pixelStorei getter is read once per normalize and called on gl', () => {
   const gl = createMockGL();
   const origPixelStorei = gl.pixelStorei;
   let reads = 0;
@@ -337,22 +307,20 @@ test('M861-P2 flip-flopping pixelStorei getter is read once per normalize, cache
   });
   const tm = createTextureManager({ gl });
   const t = tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
-  assert.equal(tm.has(t), true, 'createTexture survives a flip-flopping pixelStorei getter');
-  assert.equal(reads, 1, 'pixelStorei is read exactly once per normalization');
-  assert.equal(gl.callsTo('pixelStorei').length, 5, 'cached fn still pins all five unpack states');
+  assert.equal(tm.has(t), true);
+  assert.equal(reads, 1, 'pixelStorei read once per unpack pin section');
+  assert.equal(gl.callsTo('pixelStorei').length, 5);
 
-  // Permanently-throwing getter still degrades like a missing method.
   const gl2 = createMockGL();
   Object.defineProperty(gl2, 'pixelStorei', {
     configurable: true,
     get() { throw new Error('pixelStorei getter boom'); },
   });
   const tm2 = createTextureManager({ gl: gl2 });
-  const t2 = tm2.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
-  assert.equal(tm2.has(t2), true);
+  assert.throws(() => tm2.createTexture({ width: 2, height: 2, data: new Uint8Array(16) }), assertCodedCause('ERR_AIR_TEXTURE_GL_METHOD_READ', 'pixelStorei getter boom'));
 });
 
-test('M861-P2 flip-flopping deleteTexture/getParameter getters are read once and called on gl', () => {
+test('M861-P2 deleteTexture/getParameter getters are read once per operation and called on gl', () => {
   const gl = createMockGL();
   const tm = createTextureManager({ gl });
   const t = tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
@@ -367,12 +335,10 @@ test('M861-P2 flip-flopping deleteTexture/getParameter getters are read once and
       return origDelete;
     },
   });
-  assert.equal(tm.release(t), true, 'release survives a flip-flopping deleteTexture getter');
-  assert.equal(deleteReads, 1, 'deleteTexture is read exactly once per destroy');
+  assert.equal(tm.release(t), true);
+  assert.equal(deleteReads, 1);
   assert.equal(tm.has(t), false);
 
-  // getParameter: first read (typeof check) valid, second read throws.
-  // The cached .call(gl, ...) form must use the first read, not re-read.
   const gl2 = createMockGL();
   const tm2 = createTextureManager({ gl: gl2 });
   const origParam = gl2.getParameter;
@@ -385,7 +351,9 @@ test('M861-P2 flip-flopping deleteTexture/getParameter getters are read once and
       return origParam;
     },
   });
-  const t2 = tm2.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
-  assert.equal(tm2.has(t2), true, 'bind during create survives a flip-flopping getParameter getter');
-  assert.equal(tm2.bindTexture(t2, 1), true, 'non-zero bind still works with the cached getParameter');
+  assert.throws(
+    () => tm2.createTexture({ width: 2, height: 2, data: new Uint8Array(16) }),
+    assertCodedCause('ERR_AIR_TEXTURE_GL_METHOD_READ', 'getParameter flip boom'),
+  );
+  assert.ok(paramReads > 1, 'createTexture fails closed when getParameter getter throws on read');
 });

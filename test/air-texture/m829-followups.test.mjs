@@ -26,6 +26,14 @@ function getterManager(modeRef, overrides = {}) {
 // M800/M774 suites left open (verified by mutation: disabling the fix
 // turns the named assertion red).
 
+function assertUploadCause(fn, messagePart) {
+  assert.throws(fn, (err) => {
+    assert.equal(err.code, 'ERR_AIR_TEXTURE_IMAGE_UPLOAD');
+    assert.ok(err.message.includes(messagePart) || (err.cause && err.cause.message.includes(messagePart)));
+    return true;
+  });
+}
+
 test('M829 uploader throwing createTexture getter records per-src and fails closed like a throwing create', () => {
   const modeRef = { mode: 'ok' };
   const mgr = getterManager(modeRef);
@@ -34,30 +42,18 @@ test('M829 uploader throwing createTexture getter records per-src and fails clos
   uploader.upload('b.png', { width: 2, height: 2, source: {} });
   assert.equal(uploader.getStats().entries, 2);
 
-  // Fresh src: getter throw is recorded under the src, nothing published.
   modeRef.mode = 'throw';
-  assert.throws(
-    () => uploader.upload('c.png', { width: 2, height: 2, source: {} }),
-    /createTexture getter boom/,
-  );
+  assertUploadCause(() => uploader.upload('c.png', { width: 2, height: 2, source: {} }), 'createTexture getter boom');
   assert.match(uploader.getError('c.png').message, /createTexture getter boom/);
   assert.equal(uploader.has('c.png'), false);
 
-  // Re-upload over a published entry: fails closed (stale texture gone).
-  assert.throws(
-    () => uploader.upload('a.png', { width: 4, height: 4, source: {} }),
-    /createTexture getter boom/,
-  );
+  assertUploadCause(() => uploader.upload('a.png', { width: 4, height: 4, source: {} }), 'createTexture getter boom');
   assert.match(uploader.getError('a.png').message, /createTexture getter boom/);
   assert.equal(uploader.has('a.png'), false, 'getter throw must unpublish the stale entry');
   assert.equal(uploader.getStats().errors, 2);
-  assert.equal(uploader.getStats().errorCodes.UNKNOWN, 2);
+  assert.equal(uploader.getStats().errorCodes.ERR_AIR_TEXTURE_IMAGE_UPLOAD, 2);
 
-  // updateImageTexture force path records the same way.
-  assert.throws(
-    () => uploader.updateImageTexture(65537, { width: 2, height: 2, source: {} }),
-    /createTexture getter boom/,
-  );
+  assertUploadCause(() => uploader.updateImageTexture(65537, { width: 2, height: 2, source: {} }), 'createTexture getter boom');
   assert.match(uploader.getError('b.png').message, /createTexture getter boom/);
   assert.equal(uploader.has('b.png'), false);
 
@@ -68,7 +64,7 @@ test('M829 uploader throwing createTexture getter records per-src and fails clos
   assert.equal(uploader.getError('a.png'), undefined);
 });
 
-test('M829 uploader syncFromDoc records a flipped createTexture getter under srcs missing entries', () => {
+test('M829 uploader syncFromDoc records a flipped createTexture getter under the missing src and throws', () => {
   const modeRef = { mode: 'ok' };
   const mgr = getterManager(modeRef);
   const cache = new Map([
@@ -80,20 +76,17 @@ test('M829 uploader syncFromDoc records a flipped createTexture getter under src
   uploader.upload('a.png', { width: 2, height: 2, source: {} });
 
   modeRef.mode = 'throw';
-  const uploaded = uploader.syncFromDoc();
-  assert.deepEqual(uploaded, []);
-  // The already-published entry keeps serving (dedupe path never reaches
-  // create); the missing src records the getter failure it now hits.
-  assert.equal(uploader.has('a.png'), true);
+  assertUploadCause(() => uploader.syncFromDoc(), 'createTexture getter boom');
+  assert.equal(uploader.has('a.png'), true, 'already-published explicit entry is skipped by syncFromDoc');
   assert.equal(uploader.getError('a.png'), undefined);
   assert.match(uploader.getError('b.png').message, /createTexture getter boom/);
   assert.equal(uploader.has('b.png'), false);
   const stats = uploader.getStats();
   assert.equal(stats.errors, 1);
-  assert.equal(stats.errorCodes.UNKNOWN, 1);
+  assert.equal(stats.errorCodes.ERR_AIR_TEXTURE_IMAGE_UPLOAD, 1);
 });
 
-test('M829 uploader getTextureHandle degrades to null on a throwing getter', () => {
+test('M829 uploader getTextureHandle propagates a throwing manager getter', () => {
   const mgr = {
     _next: 0,
     createTexture() { this._next += 1; return this._next; },
@@ -104,22 +97,22 @@ test('M829 uploader getTextureHandle degrades to null on a throwing getter', () 
   });
   const uploader = createImageResourceUploader({ textureManager: mgr });
   uploader.upload('a.png', { width: 2, height: 2, source: {} });
-  assert.equal(uploader.getTextureHandle('a.png'), null);
-  assert.equal(uploader.getTextureHandle(65536), null);
+  assert.throws(() => uploader.getTextureHandle('a.png'), /getTextureHandle getter boom/);
+  assert.throws(() => uploader.getTextureHandle(65536), /getTextureHandle getter boom/);
 });
 
-test('M829 constructors reject a throwing createTexture getter with the documented TypeError', () => {
+test('M829 constructors fail closed on a throwing createTexture getter', () => {
   const mgr = {};
   Object.defineProperty(mgr, 'createTexture', {
     get() { throw new Error('createTexture getter boom'); },
   });
   assert.throws(
     () => createImageRegistry({ textureManager: mgr, decodeImageBytes: async () => ({}) }),
-    /options\.textureManager with createTexture is required/,
+    (err) => err instanceof TypeError && /options\.textureManager with createTexture is required/.test(err.message) && err.cause && err.cause.message === 'createTexture getter boom',
   );
   assert.throws(
     () => createImageResourceUploader({ textureManager: mgr }),
-    /options\.textureManager must provide createTexture/,
+    /createTexture getter boom/,
   );
 });
 

@@ -26,6 +26,18 @@ function decodedPixels(width = 2, height = 2) {
   return { width, height, data: new Uint8Array(width * height * 4) };
 }
 
+function assertCodedCause(fn, expectedCauseMessage, code = 'ERR_AIR_TEXTURE_IMAGE_UPLOAD') {
+  assert.throws(fn, (err) => {
+    assert.equal(err.code, code);
+    let cur = err;
+    while (cur) {
+      if (cur.message && String(cur.message).includes(expectedCauseMessage)) return true;
+      cur = cur.cause;
+    }
+    assert.fail(`expected cause chain to include ${expectedCauseMessage}, got ${err.message}`);
+  });
+}
+
 test('M750 uploader records doc-resolution failures and fails closed on re-upload', () => {
   const cache = new Map([['a.png', decodedPixels()]]);
   let boom = false;
@@ -52,12 +64,12 @@ test('M750 uploader records doc-resolution failures and fails closed on re-uploa
   uploader.upload('a.png');
   assert.equal(uploader.has('a.png'), true);
   boom = true;
-  assert.deepEqual(uploader.syncFromDoc(), []);
+  assertCodedCause(() => uploader.syncFromDoc(), 'doc boom a.png');
   assert.equal(uploader.has('a.png'), false);
   assert.match(uploader.getError('a.png').message, /doc boom/);
 });
 
-test('M750 uploader syncFromDoc records hostile decoded entries per-src and keeps syncing', () => {
+test('M750 uploader syncFromDoc fails closed on hostile decoded entries', () => {
   const evil = {};
   Object.defineProperty(evil, 'width', { get() { throw new Error('evil width'); } });
   evil.height = 2;
@@ -72,16 +84,15 @@ test('M750 uploader syncFromDoc records hostile decoded entries per-src and keep
   };
   const uploader = createImageResourceUploader({ textureManager: fakeManager(), doc });
 
-  assert.deepEqual(uploader.syncFromDoc(), ['good.png']);
-  assert.equal(uploader.has('good.png'), true);
+  assertCodedCause(() => uploader.syncFromDoc(), 'evil width');
   assert.equal(uploader.has('evil.png'), false);
   assert.match(uploader.getError('evil.png').message, /evil width/);
+  assert.equal(uploader.getError('evil.png').cause.message, 'evil width');
   const stats = uploader.getStats();
   assert.equal(stats.errors, 1);
   assert.equal(errorEntryCount(stats.errorCodes), stats.errors);
 
-  // Direct upload of the same hostile entry records identically.
-  assert.throws(() => uploader.upload('evil.png', evil), /evil width/);
+  assertCodedCause(() => uploader.upload('evil.png', evil), 'evil width');
   assert.equal(uploader.getError('evil.png').message, 'evil width');
 });
 
@@ -119,24 +130,20 @@ test('M750 uploader release() clears error-only srcs and still reports unknown s
   assert.equal(uploader.release('never.png'), false);
 });
 
-test('M750 uploader tolerates throwing doc getters and unreadable decoded versions', () => {
-  // Throwing imageCache getter: enumeration reads as empty, resolution
-  // reports MISSING (recorded) instead of propagating the getter throw.
+test('M750 uploader fails closed on throwing doc getters and unreadable decoded versions', () => {
   const doc = {};
   Object.defineProperty(doc, 'imageCache', { get() { throw new Error('cache getter boom'); } });
   const uploader = createImageResourceUploader({ textureManager: fakeManager(), doc });
-  assert.deepEqual(uploader.syncFromDoc(), []);
-  assert.throws(() => uploader.upload('a.png'), (err) => err.code === 'ERR_AIR_TEXTURE_IMAGE_MISSING');
-  assert.equal(uploader.getError('a.png').code, 'ERR_AIR_TEXTURE_IMAGE_MISSING');
+  assert.throws(() => uploader.syncFromDoc(), /cache getter boom/);
+  assertCodedCause(() => uploader.upload('a.png'), 'cache getter boom');
+  assert.match(uploader.getError('a.png').message, /cache getter boom/);
 
-  // Throwing version getter fingerprints as undefined; the upload succeeds.
   const decoded = decodedPixels();
   Object.defineProperty(decoded, 'version', { get() { throw new Error('version boom'); } });
   const uploader2 = createImageResourceUploader({ textureManager: fakeManager() });
-  const resource = uploader2.upload('v.png', decoded);
-  assert.equal(resource.src, 'v.png');
-  assert.equal(uploader2.has('v.png'), true);
-  assert.equal(uploader2.getError('v.png'), undefined);
+  assertCodedCause(() => uploader2.upload('v.png', decoded), 'version boom');
+  assert.equal(uploader2.has('v.png'), false);
+  assert.equal(uploader2.getError('v.png').cause.message, 'version boom');
 });
 
 test('M750 uploader updateImageTexture records doc-resolution throws and fails closed', () => {
@@ -249,7 +256,7 @@ test('M750 uploader hostile normalization on re-upload fails closed over a publi
   uploader.upload('a.png');
   assert.equal(uploader.has('a.png'), true);
   cache.set('a.png', evil);
-  assert.deepEqual(uploader.syncFromDoc(), []);
+  assertCodedCause(() => uploader.syncFromDoc(), 'evil width');
   assert.equal(uploader.has('a.png'), false, 'sync hostile-normalize failure must fail closed');
   assert.equal(uploader.resourceMap.has('a.png'), false);
   assert.match(uploader.getError('a.png').message, /evil width/);
