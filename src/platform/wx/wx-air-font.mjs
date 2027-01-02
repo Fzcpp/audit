@@ -381,7 +381,7 @@ export async function createWxFontShaper(options = {}) {
     try {
       handle = shaper.openFace(desc.bytes, openOpts);
     } catch (e) {
-      try { shaper.dispose(); } catch { /* 清理失败不得掩盖原始 face 错误 */ }
+      shaper.dispose();
       throw new WxAirFontError(
         `createWxFontShaper: openFace failed for family ${JSON.stringify(desc.family)}: ${errorMessage(e)}`,
         WX_AIR_FONT_ERROR_CODES.FACE_OPEN_FAILED,

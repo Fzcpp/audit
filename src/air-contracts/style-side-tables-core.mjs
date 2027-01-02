@@ -32,12 +32,8 @@ const U32_MAX = 4294967295;
 
 function isPlainRecord(value) {
   if (value === null || typeof value !== 'object') return false;
-  try {
-    const proto = Object.getPrototypeOf(value);
-    return proto === OBJECT_PROTO || proto === null;
-  } catch {
-    return false;
-  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === OBJECT_PROTO || proto === null;
 }
 
 function isKnownTableKind(tableKind) {

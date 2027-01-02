@@ -423,12 +423,8 @@ function finiteViewportNumber(value) {
   return null;
 }
 
-function safeViewportProp(obj, key) {
-  try {
-    return obj && typeof obj === 'object' ? obj[key] : undefined;
-  } catch {
-    return undefined;
-  }
+function viewportProp(obj, key) {
+  return obj && typeof obj === 'object' ? obj[key] : undefined;
 }
 
 const VIEWPORT_CANDIDATE_KEYS = ['_viewport', 'viewport', 'defaultView'];
@@ -442,19 +438,19 @@ const VIEWPORT_CANDIDATE_KEYS = ['_viewport', 'viewport', 'defaultView'];
  * 读取文档视口尺寸（CSS px）：候选依次为 `_viewport` / `viewport` /
  * `defaultView`（含 `{width,height}` 与 `{innerWidth,innerHeight}` 形态）。
  * 任一候选同时给出有限的宽与高时采用；都没有时返回 null（不做视口界限裁剪）。
- * 敌对 getter 逐候选降级，绝不抛错穿透。
+ * 敌对 getter 抛错时 fail-closed 直接传播，不吞错降级。
  * @param {any} doc
  * @returns {{ width: number, height: number }|null}
  */
 export function readViewportSize(doc) {
   if (!doc || typeof doc !== 'object') return null;
   for (let i = 0; i < VIEWPORT_CANDIDATE_KEYS.length; i++) {
-    const cand = safeViewportProp(doc, VIEWPORT_CANDIDATE_KEYS[i]);
+    const cand = viewportProp(doc, VIEWPORT_CANDIDATE_KEYS[i]);
     if (!cand || typeof cand !== 'object') continue;
-    let w = finiteViewportNumber(safeViewportProp(cand, 'width'));
-    if (w === null) w = finiteViewportNumber(safeViewportProp(cand, 'innerWidth'));
-    let h = finiteViewportNumber(safeViewportProp(cand, 'height'));
-    if (h === null) h = finiteViewportNumber(safeViewportProp(cand, 'innerHeight'));
+    let w = finiteViewportNumber(viewportProp(cand, 'width'));
+    if (w === null) w = finiteViewportNumber(viewportProp(cand, 'innerWidth'));
+    let h = finiteViewportNumber(viewportProp(cand, 'height'));
+    if (h === null) h = finiteViewportNumber(viewportProp(cand, 'innerHeight'));
     if (w !== null && h !== null && w >= 0 && h >= 0) return { width: w, height: h };
   }
   return null;

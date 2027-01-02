@@ -344,7 +344,8 @@ function mapNumericRef(cp) {
   // HTML tokenization: NUL, surrogates and out-of-range -> U+FFFD; C1 -> table.
   if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return '\uFFFD';
   const mapped = cp >= 0x80 && cp <= 0x9f ? (C1_REMAP[cp] ?? cp) : cp;
-  try { return String.fromCodePoint(mapped); } catch { return '\uFFFD'; }
+  const n = Number(mapped);
+  return Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : '\uFFFD';
 }
 function isDigitCh(c) { return c >= '0' && c <= '9'; }
 function isHexCh(c) { return isDigitCh(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
