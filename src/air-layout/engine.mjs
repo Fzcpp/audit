@@ -655,6 +655,20 @@ function styleFieldsPartsFreshArray(source, sink, depth) {
   } catch (_e) { sink.push('#err'); }
 }
 
+function cmpDirectVal(val, key, arr, idx) {
+  if (val == null || val === '') return idx;
+  const t = typeof val;
+  if (t !== 'string' && t !== 'number' && t !== 'boolean') {
+    val = scalarValue(val, 3);
+    if (val === null || val === undefined || val === '') return idx;
+  }
+  if (idx + 2 <= arr.length && arr[idx] === key) {
+    const x1 = arr[idx + 1];
+    if (x1 === val || (x1 !== x1 && val !== val)) return idx + 2;
+  }
+  return false;
+}
+
 function styleFieldsPartsFreshCompare(source, sink, depth) {
   if (source == null || depth > 3) return;
   if (typeof source === 'string') {
@@ -666,24 +680,50 @@ function styleFieldsPartsFreshCompare(source, sink, depth) {
   let idx = sink.idx;
   let bad = sink.bad;
   try {
-    for (let i = 0; i < SF_DIRECT_COUNT; i++) {
-      const key = STYLE_DIRECT_KEYS[i];
-      const v = source[key];
-      if (v == null || v === '') continue;
-      const t = typeof v;
-      let val = v;
-      if (t !== 'string' && t !== 'number' && t !== 'boolean') {
-        val = scalarValue(v, 3);
-        if (val === null || val === undefined || val === '') continue;
-      }
-      if (!bad) {
-        if (idx + 2 <= arr.length && arr[idx] === key) {
-          const x1 = arr[idx + 1];
-          if (x1 === val || (x1 !== x1 && val !== val)) { idx += 2; continue; }
-        }
-        bad = true;
-      }
-    }
+    { const r = cmpDirectVal(source.aspectRatio, 'aspectRatio', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['aspect-ratio'], 'aspect-ratio', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.verticalAlign, 'verticalAlign', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['vertical-align'], 'vertical-align', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.textOverflow, 'textOverflow', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['text-overflow'], 'text-overflow', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.alignSelf, 'alignSelf', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['align-self'], 'align-self', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.alignContent, 'alignContent', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['align-content'], 'align-content', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.order, 'order', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.tableLayout, 'tableLayout', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['table-layout'], 'table-layout', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.borderCollapse, 'borderCollapse', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['border-collapse'], 'border-collapse', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.borderSpacing, 'borderSpacing', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['border-spacing'], 'border-spacing', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.captionSide, 'captionSide', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['caption-side'], 'caption-side', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.emptyCells, 'emptyCells', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['empty-cells'], 'empty-cells', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.margin, 'margin', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.top, 'top', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.mt, 'mt', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.marginTop, 'marginTop', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['margin-top'], 'margin-top', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.right, 'right', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.mr, 'mr', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.marginRight, 'marginRight', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['margin-right'], 'margin-right', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.bottom, 'bottom', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.mb, 'mb', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.marginBottom, 'marginBottom', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['margin-bottom'], 'margin-bottom', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.left, 'left', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.ml, 'ml', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.marginLeft, 'marginLeft', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['margin-left'], 'margin-left', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['block-start'], 'block-start', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['block-end'], 'block-end', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['inline-start'], 'inline-start', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source['inline-end'], 'inline-end', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.marginAll, 'marginAll', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
+    { const r = cmpDirectVal(source.margins, 'margins', arr, idx); if (r === false) bad = true; else if (!bad) idx = r; }
     const css = source.cssText;
     if (typeof css === 'string' && css && !bad) {
       if (idx + 2 <= arr.length && arr[idx] === '#css' && arr[idx + 1] === css) idx += 2;
@@ -703,9 +743,10 @@ function styleFieldsPartsFreshCompare(source, sink, depth) {
     }
     try {
       const keys = Object.keys(source);
-      for (let i = 0; i < keys.length; i++) {
+      const kl = keys.length;
+      for (let i = 0; i < kl; i++) {
         const key = keys[i];
-        if (!isMarginAliasKey(key)) continue;
+        if (!isMarginAliasCandidate(key.charCodeAt(0)) || !isMarginAliasKey(key)) continue;
         const v = source[key];
         if (v == null || v === '') continue;
         const t = typeof v;
