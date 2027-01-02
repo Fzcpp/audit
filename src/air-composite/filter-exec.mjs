@@ -1444,6 +1444,42 @@ function allColorStepsIdentity(groupFilter) {
   return true;
 }
 
+function classifyFilterStateRefusal(state, stepCount = 0) {
+  const rawUnsupported = Array.isArray(state.unsupported) ? state.unsupported : [];
+  let hasChainPrefix = false;
+  let onlyDropShadowUnsupported = rawUnsupported.length > 0;
+  let blockingCount = 0;
+  for (let ui = 0; ui < rawUnsupported.length; ui += 1) {
+    const entry = rawUnsupported[ui];
+    if (entry !== 'drop-shadow') {
+      blockingCount += 1;
+      onlyDropShadowUnsupported = false;
+    }
+    if (typeof entry === 'string' && entry.startsWith('chain>')) hasChainPrefix = true;
+  }
+  if (stepCount > FILTER_MAX_OPS || state.truncated || hasChainPrefix) return 'chain';
+  if (blockingCount > 0 || (state.supported === false && !onlyDropShadowUnsupported)) return 'unsupported';
+  return null;
+}
+
+function classifyGroupFilterRefusal(input) {
+  if (input === undefined || input === null) return null;
+  if (typeof input === 'string') {
+    if (input.trim() === '') return null;
+    return classifyFilterStateRefusal(buildFilterState(input));
+  }
+  if (typeof input !== 'object' || Array.isArray(input)) return null;
+  if (input.state && typeof input.state === 'object' && Array.isArray(input.state.steps)) {
+    return classifyGroupFilterRefusal(input.state);
+  }
+  if (Array.isArray(input.steps)) {
+    return classifyFilterStateRefusal(input, input.steps.length);
+  }
+  if (input.matrix !== undefined) return null;
+  const spec = input.filter !== undefined ? input.filter : input.value;
+  return classifyFilterStateRefusal(buildFilterState(spec, input));
+}
+
 function resolveItemFilter(item, label) {
   const filterStateSeat = requireItemField(item, 'filterState', label);
   const filterSeat = requireItemField(item, 'filter', label);
@@ -1602,17 +1638,25 @@ function resolveItemFilter(item, label) {
     if (itemSupported !== undefined && itemSupported === false) supported = false;
   }
 
+  const normalizeInput = parsedStringState !== null
+    ? parsedStringState
+    : (source !== null ? source : { alpha: alphaRaw, blurPx });
+  const refusalKind = classifyGroupFilterRefusal(normalizeInput);
   let groupFilter = null;
-  let normalizeError = null;
-  try {
-    groupFilter = normalizeGroupFilter(parsedStringState !== null
-      ? parsedStringState
-      : (source !== null ? source : { alpha: alphaRaw, blurPx }));
-  } catch (err) {
-    normalizeError = err;
-  }
-  if (normalizeError) {
-    if (normalizeError instanceof ValueCoreAdapterError) throw normalizeError;
+  if (refusalKind === null) {
+    try {
+      groupFilter = normalizeGroupFilter(normalizeInput);
+    } catch (err) {
+      if (err instanceof ValueCoreAdapterError) throw err;
+      throw fail(
+        ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+        `${label}: invalid filter descriptor: ${err && err.message ? err.message : String(err)}`,
+        { item },
+        err,
+        err && err.name === 'TypeError' ? TypeError : RangeError,
+      );
+    }
+  } else {
     // P2-A: when the group-layer normalizer refused an unsupported/truncated
     // chain, convert the refusal into the pass's structured per-item skip
     // instead of a hard INVALID_ITEM failure. The blocked classification
@@ -1620,20 +1664,8 @@ function resolveItemFilter(item, label) {
     // url/unknown vs chain-too-long and the drop-shadow-only exception, so
     // only genuinely malformed/hostile descriptors throw — and a refusal
     // with NO blocking classification is malformed, never a pass-through.
-    const message = normalizeError && normalizeError.message ? normalizeError.message : String(normalizeError);
-    const isUnsupportedRefusal = /unsupported filter function/.test(message);
-    const isChainRefusal = /chain exceeds the 8-step/.test(message)
-      || /exceed the group shader bound/.test(message);
-    const isClassificationRefusal = isUnsupportedRefusal || isChainRefusal;
-    if (!isClassificationRefusal) {
-      throw fail(
-        ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
-        `${label}: invalid filter descriptor: ${message}`,
-        { item },
-        normalizeError,
-        normalizeError && normalizeError.name === 'TypeError' ? TypeError : RangeError,
-      );
-    }
+    const isUnsupportedRefusal = refusalKind === 'unsupported';
+    const isChainRefusal = refusalKind === 'chain';
     const onlyDropShadowUnsupportedSeeded = listAllEqual(unsupported, 'drop-shadow');
     const hasBlockingSeeded = listHasOtherThan(unsupported, 'drop-shadow')
       || listHasEntry(unsupported, `chain>${FILTER_MAX_OPS}`)

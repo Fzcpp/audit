@@ -201,14 +201,16 @@ function applyContextState(ctx, fontString) {
   ctx.fillStyle = '#000000';
 }
 
+const ARRAY_BUFFER_DETACHED_GETTER = typeof ArrayBuffer === 'function'
+  && Object.prototype.hasOwnProperty.call(ArrayBuffer.prototype, 'detached')
+  ? Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get
+  : null;
+
 function isDetachedBuffer(buffer) {
-  try {
-    new DataView(buffer, 0, 0);
-    return false;
-  } catch (err) {
-    if (err instanceof TypeError) return true;
-    throw err;
+  if (ARRAY_BUFFER_DETACHED_GETTER !== null && buffer instanceof ArrayBuffer) {
+    return Boolean(ARRAY_BUFFER_DETACHED_GETTER.call(buffer));
   }
+  return false;
 }
 
 function validateFontBytes(bytes) {

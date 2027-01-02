@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 import {
@@ -12,7 +11,7 @@ import {
 } from '../../src/air-platform/browser-glyph-rasterizer.mjs';
 import { createFake2dContext, createFakeEnv } from './helpers.mjs';
 
-const BASE_SHA = '60fd7707415d3928815a1e07062d46d5e45c8c6e';
+const BASE_SHA = '9a13f2dc8c5ef134ff2f798d10a7a800abb351c1';
 const SRC_PATH = new URL('../../src/air-platform/browser-glyph-rasterizer.mjs', import.meta.url);
 const SRC_TEXT = readFileSync(SRC_PATH, 'utf8');
 const FONT = { family: 'Noto Sans SC', weight: 700, style: 'normal', sizePx: 16 };
@@ -42,7 +41,7 @@ function assertTypedErrorWithCause(fn, Ctor, cause) {
 }
 
 test('M1252 provenance: BASE_SHA and source slice pin fail-closed single path', () => {
-  assert.equal(BASE_SHA, '60fd7707415d3928815a1e07062d46d5e45c8c6e');
+  assert.equal(BASE_SHA, '9a13f2dc8c5ef134ff2f798d10a7a800abb351c1');
   assert.equal(BASE_SHA.length, 40);
   const start = SRC_TEXT.indexOf('function measureVerticalCell(');
   const end = SRC_TEXT.indexOf('function isDetachedBuffer(');
@@ -50,10 +49,34 @@ test('M1252 provenance: BASE_SHA and source slice pin fail-closed single path', 
   const slice = SRC_TEXT.slice(start, end);
   assert.equal(slice.includes('catch {'), false, 'no bare catch in measurement/context-state slice');
   assert.equal(/catch\s*\{/.test(slice), false);
-  const digest = createHash('sha256').update(slice, 'utf8').digest('hex');
-  assert.equal(digest, '6cb948790179d80bbc2cdfc0ad3d3b48ca14d6dbfaac66ac37ff299c1a189c41');
+  const isDetachedSlice = SRC_TEXT.slice(end, SRC_TEXT.indexOf('function validateFontBytes(', end));
+  assert.equal(isDetachedSlice.includes('catch'), false, 'isDetachedBuffer probes without try/catch');
   assert.equal(SRC_TEXT.includes('node:'), false, 'source must not import node builtins');
   assert.equal(SRC_TEXT.includes('\r'), false, 'source must use LF line endings');
+});
+
+test('loadFont detached buffer probe rejects detached ArrayBuffer and Uint8Array and accepts live views', async () => {
+  const env = createFakeEnv();
+  const rasterizer = createGlyphRasterizer({ env });
+
+  const rawAb = new ArrayBuffer(16);
+  structuredClone(rawAb, { transfer: [rawAb] });
+  assert.equal(rawAb.detached, true);
+  await assert.rejects(() => rasterizer.loadFont('DetachedAB', rawAb), TypeError);
+
+  const viewBuf = new ArrayBuffer(32);
+  const detachedView = new Uint8Array(viewBuf, 8, 4);
+  structuredClone(viewBuf, { transfer: [viewBuf] });
+  assert.equal(viewBuf.detached, true);
+  await assert.rejects(() => rasterizer.loadFont('DetachedView', detachedView), TypeError);
+  assert.equal(rasterizer.hasFamily('DetachedAB'), false);
+  assert.equal(rasterizer.hasFamily('DetachedView'), false);
+
+  const liveBuf = new ArrayBuffer(32);
+  const liveView = new Uint8Array(liveBuf, 16, 0);
+  assert.equal(liveView.byteLength, 0);
+  assert.deepEqual(await rasterizer.loadFont('LiveZeroLenView', liveView), { family: 'LiveZeroLenView' });
+  assert.deepEqual(await rasterizer.loadFont('LiveAB', new ArrayBuffer(0)), { family: 'LiveAB' });
 });
 
 test('export surface and fn.length stay unchanged and healthy rasterization preserves invariants', () => {

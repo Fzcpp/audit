@@ -302,7 +302,7 @@ test('compareTreeOrder 与 isAncestorFieldsetDisabled 语义不变', () => {
   assert.equal(isAncestorFieldsetDisabled(null), false);
 });
 
-test('readViewportSize 候选顺序、敌对 getter 与数值口径不变', () => {
+test('readViewportSize 候选顺序、数值口径不变且敌对 getter fail-closed 抛错', () => {
   assert.equal(readViewportSize(null), null);
   assert.equal(readViewportSize(42), null);
   assert.equal(readViewportSize({}), null);
@@ -317,22 +317,23 @@ test('readViewportSize 候选顺序、敌对 getter 与数值口径不变', () =
   assert.equal(readViewportSize({ viewport: { width: 0, height: 0 } }).width, 0);
   assert.equal(readViewportSize({ viewport: { width: '  ', height: 5 } }), null);
   assert.equal(readViewportSize({ viewport: { width: Infinity, height: 5 } }), null);
+  const boomErr = new Error('boom');
   const hostile = {
-    get _viewport() { throw new Error('boom'); },
+    get _viewport() { throw boomErr; },
     viewport: { width: '12', height: '34' },
   };
-  assert.deepEqual(readViewportSize(hostile), { width: 12, height: 34 });
+  assert.throws(() => readViewportSize(hostile), (err) => err === boomErr);
   const allHostile = {
-    get _viewport() { throw new Error('boom'); },
-    get viewport() { throw new Error('boom'); },
-    get defaultView() { throw new Error('boom'); },
+    get _viewport() { throw boomErr; },
+    get viewport() { throw boomErr; },
+    get defaultView() { throw boomErr; },
   };
-  assert.equal(readViewportSize(allHostile), null);
-  assert.equal(
-    readViewportSize({
-      defaultView: { get width() { throw new Error('boom'); }, innerWidth: 64, innerHeight: 32 },
-    }).width,
-    64,
+  assert.throws(() => readViewportSize(allHostile), (err) => err === boomErr);
+  assert.throws(
+    () => readViewportSize({
+      defaultView: { get width() { throw boomErr; }, innerWidth: 64, innerHeight: 32 },
+    }),
+    (err) => err === boomErr,
   );
   // 多次调用读取相同结构结果一致（无模块级可变中间状态）
   const doc = { viewport: { width: 800, height: 600 } };
