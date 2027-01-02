@@ -509,7 +509,28 @@ const PRESCRIPTS_DEFAULT_TIMEOUT_MS = 1200;
 
 function prescriptsFnv1a32(text) {
   let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i += 1) {
+  const len = text.length;
+  const limit = len - 7;
+  let i = 0;
+  for (; i < limit; i += 8) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+    hash ^= text.charCodeAt(i + 1);
+    hash = Math.imul(hash, 0x01000193);
+    hash ^= text.charCodeAt(i + 2);
+    hash = Math.imul(hash, 0x01000193);
+    hash ^= text.charCodeAt(i + 3);
+    hash = Math.imul(hash, 0x01000193);
+    hash ^= text.charCodeAt(i + 4);
+    hash = Math.imul(hash, 0x01000193);
+    hash ^= text.charCodeAt(i + 5);
+    hash = Math.imul(hash, 0x01000193);
+    hash ^= text.charCodeAt(i + 6);
+    hash = Math.imul(hash, 0x01000193);
+    hash ^= text.charCodeAt(i + 7);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  for (; i < len; i += 1) {
     hash ^= text.charCodeAt(i);
     hash = Math.imul(hash, 0x01000193);
   }
@@ -520,7 +541,20 @@ const PRESCRIPTS_JSON_HEX = '0123456789abcdef';
 const PRESCRIPTS_JSON_OMIT = {};
 
 function prescriptsFnvRange(text, start, end, hash) {
-  for (let i = start; i < end; i += 1) {
+  hash = hash | 0;
+  let i = start;
+  const limit = end - 7;
+  for (; i < limit; i += 8) {
+    hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193);
+    hash = Math.imul(hash ^ text.charCodeAt(i + 1), 0x01000193);
+    hash = Math.imul(hash ^ text.charCodeAt(i + 2), 0x01000193);
+    hash = Math.imul(hash ^ text.charCodeAt(i + 3), 0x01000193);
+    hash = Math.imul(hash ^ text.charCodeAt(i + 4), 0x01000193);
+    hash = Math.imul(hash ^ text.charCodeAt(i + 5), 0x01000193);
+    hash = Math.imul(hash ^ text.charCodeAt(i + 6), 0x01000193);
+    hash = Math.imul(hash ^ text.charCodeAt(i + 7), 0x01000193);
+  }
+  for (; i < end; i += 1) {
     hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193);
   }
   return hash;
@@ -531,49 +565,56 @@ function prescriptsFnvLiteral(text, hash) {
 }
 
 function prescriptsHashJsonString(text, hash) {
-  hash = Math.imul(hash ^ 34, 0x01000193);
+  let h = hash;
+  h = Math.imul(h ^ 34, 0x01000193);
   const len = text.length;
-  for (let i = 0; i < len; i += 1) {
+  for (let i = 0; i < len;) {
     const c = text.charCodeAt(i);
-    if (c >= 0x20 && c !== 34 && c !== 92) {
-      if (c < 0xd800 || c > 0xdfff) {
-        hash = Math.imul(hash ^ c, 0x01000193);
-        continue;
+    if (c >= 0x20 && c !== 34 && c !== 92 && (c < 0xd800 || c > 0xdfff)) {
+      const start = i;
+      i += 1;
+      while (i < len) {
+        const next = text.charCodeAt(i);
+        if (next < 0x20 || next === 34 || next === 92 || (next >= 0xd800 && next <= 0xdfff)) break;
+        i += 1;
       }
-      if (c <= 0xdbff && i + 1 < len) {
-        const low = text.charCodeAt(i + 1);
-        if (low >= 0xdc00 && low <= 0xdfff) {
-          hash = Math.imul(hash ^ c, 0x01000193);
-          hash = Math.imul(hash ^ low, 0x01000193);
-          i += 1;
-          continue;
-        }
+      h = prescriptsFnvRange(text, start, i, h);
+      continue;
+    }
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        h = Math.imul(h ^ c, 0x01000193);
+        h = Math.imul(h ^ low, 0x01000193);
+        i += 2;
+        continue;
       }
     }
     if (c === 34) {
-      hash = prescriptsFnvLiteral('\\"', hash);
+      h = prescriptsFnvLiteral('\\"', h);
     } else if (c === 92) {
-      hash = prescriptsFnvLiteral('\\\\', hash);
+      h = prescriptsFnvLiteral('\\\\', h);
     } else if (c === 8) {
-      hash = prescriptsFnvLiteral('\\b', hash);
+      h = prescriptsFnvLiteral('\\b', h);
     } else if (c === 9) {
-      hash = prescriptsFnvLiteral('\\t', hash);
+      h = prescriptsFnvLiteral('\\t', h);
     } else if (c === 10) {
-      hash = prescriptsFnvLiteral('\\n', hash);
+      h = prescriptsFnvLiteral('\\n', h);
     } else if (c === 12) {
-      hash = prescriptsFnvLiteral('\\f', hash);
+      h = prescriptsFnvLiteral('\\f', h);
     } else if (c === 13) {
-      hash = prescriptsFnvLiteral('\\r', hash);
+      h = prescriptsFnvLiteral('\\r', h);
     } else {
-      hash = Math.imul(hash ^ 92, 0x01000193);
-      hash = Math.imul(hash ^ 117, 0x01000193);
-      hash = Math.imul(hash ^ PRESCRIPTS_JSON_HEX.charCodeAt((c >>> 12) & 15), 0x01000193);
-      hash = Math.imul(hash ^ PRESCRIPTS_JSON_HEX.charCodeAt((c >>> 8) & 15), 0x01000193);
-      hash = Math.imul(hash ^ PRESCRIPTS_JSON_HEX.charCodeAt((c >>> 4) & 15), 0x01000193);
-      hash = Math.imul(hash ^ PRESCRIPTS_JSON_HEX.charCodeAt(c & 15), 0x01000193);
+      h = Math.imul(h ^ 92, 0x01000193);
+      h = Math.imul(h ^ 117, 0x01000193);
+      h = Math.imul(h ^ PRESCRIPTS_JSON_HEX.charCodeAt((c >>> 12) & 15), 0x01000193);
+      h = Math.imul(h ^ PRESCRIPTS_JSON_HEX.charCodeAt((c >>> 8) & 15), 0x01000193);
+      h = Math.imul(h ^ PRESCRIPTS_JSON_HEX.charCodeAt((c >>> 4) & 15), 0x01000193);
+      h = Math.imul(h ^ PRESCRIPTS_JSON_HEX.charCodeAt(c & 15), 0x01000193);
     }
+    i += 1;
   }
-  return Math.imul(hash ^ 34, 0x01000193);
+  return Math.imul(h ^ 34, 0x01000193);
 }
 
 function prescriptsStreamJsonInto(value, hash, stack, key) {
