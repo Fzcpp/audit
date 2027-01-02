@@ -185,6 +185,7 @@ const GL_FALLBACK = Object.freeze({
   TRIANGLES: 0x0004,
 });
 
+const DEFAULT_EMPTY_OPTIONS = Object.freeze({});
 const DEFAULT_STENCIL_FUNC = Object.freeze({ func: GL_FALLBACK.ALWAYS, ref: 0, mask: 0xff });
 const DEFAULT_STENCIL_OP = Object.freeze({
   sfail: GL_FALLBACK.KEEP,
@@ -194,21 +195,61 @@ const DEFAULT_STENCIL_OP = Object.freeze({
 
 const REQUIRED_GL_METHODS = Object.freeze(['enable', 'disable', 'colorMask', 'stencilMask', 'stencilFunc', 'stencilOp']);
 
-function enumOf(gl, key) {
-  const value = gl ? gl[key] : undefined;
+const GL_ENUM_CACHE = new WeakMap();
+const GL_ENUM_DIRECT = Symbol('stencil-clip.enum-direct');
+
+function readEnumDirectly(gl, key) {
+  const value = gl[key];
   return value === undefined || value === null ? GL_FALLBACK[key] : value;
 }
 
-function callIf(gl, method, arg0, arg1, arg2, arg3) {
+function immutableEnumValue(gl, key) {
+  let desc;
+  try {
+    desc = Object.getOwnPropertyDescriptor(gl, key);
+  } catch {
+    return undefined;
+  }
+  if (desc !== undefined && 'value' in desc
+    && desc.writable === false && desc.configurable === false
+    && desc.value !== undefined && desc.value !== null) {
+    return desc.value;
+  }
+  return undefined;
+}
+
+function enumOf(gl, key) {
+  if (!gl) return GL_FALLBACK[key];
+  if (!isObjectLike(gl)) return readEnumDirectly(gl, key);
+  let table = GL_ENUM_CACHE.get(gl);
+  if (table !== undefined) {
+    const entry = table.get(key);
+    if (entry !== undefined) {
+      return entry === GL_ENUM_DIRECT ? readEnumDirectly(gl, key) : entry;
+    }
+  } else {
+    table = new Map();
+    GL_ENUM_CACHE.set(gl, table);
+  }
+  const immutable = immutableEnumValue(gl, key);
+  if (immutable !== undefined) {
+    table.set(key, immutable);
+    return immutable;
+  }
+  table.set(key, GL_ENUM_DIRECT);
+  return readEnumDirectly(gl, key);
+}
+
+function callIf(gl, method, a, b, c, d) {
   if (!gl) return undefined;
   const fn = gl[method];
   if (typeof fn !== 'function') return undefined;
   switch (arguments.length) {
     case 2: return fn.call(gl);
-    case 3: return fn.call(gl, arg0);
-    case 4: return fn.call(gl, arg0, arg1);
-    case 5: return fn.call(gl, arg0, arg1, arg2);
-    case 6: return fn.call(gl, arg0, arg1, arg2, arg3);
+    case 3: return fn.call(gl, a);
+    case 4: return fn.call(gl, a, b);
+    case 5: return fn.call(gl, a, b, c);
+    case 6: return fn.call(gl, a, b, c, d);
     default: return fn.apply(gl, Array.prototype.slice.call(arguments, 2));
   }
 }
@@ -505,7 +546,8 @@ function applyContentOverlay(gl, activeMask) {
   callIf(gl, 'enable', enumOf(gl, 'STENCIL_TEST'));
   callIf(gl, 'stencilMask', 0);
   callIf(gl, 'stencilFunc', enumOf(gl, 'EQUAL'), activeMask, activeMask);
-  callIf(gl, 'stencilOp', enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'));
+  const keep = enumOf(gl, 'KEEP');
+  callIf(gl, 'stencilOp', keep, keep, keep);
 }
 
 // Empty clip region state: every content fragment fails the stencil test, nothing paints.
@@ -513,7 +555,8 @@ function applyEmptyContentOverlay(gl) {
   callIf(gl, 'enable', enumOf(gl, 'STENCIL_TEST'));
   callIf(gl, 'stencilMask', 0);
   callIf(gl, 'stencilFunc', enumOf(gl, 'NEVER'), 0, 0xff);
-  callIf(gl, 'stencilOp', enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'));
+  const keep = enumOf(gl, 'KEEP');
+  callIf(gl, 'stencilOp', keep, keep, keep);
 }
 
 // ---------------------------------------------------------------------------
@@ -1344,13 +1387,15 @@ export function createStencilClipStack(gl, options = {}) {
   let emptyDepth = 0;
   let entryState = null;
 
+  const normalizeOptions = triangulateOverride === null ? DEFAULT_EMPTY_OPTIONS : Object.freeze({ triangulate: triangulateOverride });
+
   function normalizeShapeOrThrow(shape) {
     if (triangulateOverride === null && shape !== null && typeof shape === 'object') {
       let pre;
       try { pre = shape[STENCIL_CLIP_PRE_NORMALIZED]; } catch (_e) { pre = undefined; }
       if (pre !== undefined && pre !== null && typeof pre === 'object') return pre;
     }
-    return normalizeClipShape(shape, { triangulate: triangulateOverride });
+    return normalizeClipShape(shape, normalizeOptions);
   }
 
   function recomputeCounts() {
@@ -1375,7 +1420,8 @@ export function createStencilClipStack(gl, options = {}) {
   function clearBitRegion(level, bit, bounds, phase) {
     callIf(gl, 'stencilMask', bit);
     callIf(gl, 'stencilFunc', enumOf(gl, 'ALWAYS'), 0, 0xff);
-    callIf(gl, 'stencilOp', enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'), enumOf(gl, 'ZERO'));
+    const keep = enumOf(gl, 'KEEP');
+    callIf(gl, 'stencilOp', keep, keep, enumOf(gl, 'ZERO'));
     if (clearStencilBit) {
       clearStencilBit({ gl, level, bit, bounds: bounds.slice(), phase });
     } else {
@@ -1431,7 +1477,8 @@ export function createStencilClipStack(gl, options = {}) {
       clearBitRegion(level, bit, normalized.bounds, 'push');
       callIf(gl, 'stencilMask', bit);
       callIf(gl, 'stencilFunc', enumOf(gl, 'ALWAYS'), 0, 0);
-      callIf(gl, 'stencilOp', enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'), enumOf(gl, 'INVERT'));
+      const keep = enumOf(gl, 'KEEP');
+      callIf(gl, 'stencilOp', keep, keep, enumOf(gl, 'INVERT'));
       if (setClipScissor) setClipScissor(normalized.bounds.slice());
       drawGeometry(flattenTriangles(normalized.triangles), enumOf(gl, 'TRIANGLES'));
     } finally {
@@ -1575,13 +1622,14 @@ export function createStencilClipStack(gl, options = {}) {
     if (emptyCount > 0) {
       const before = captureGlState(gl);
       applyEmptyContentOverlay(gl);
+      const keep = enumOf(gl, 'KEEP');
       return {
         stencilTest: true,
         stencilFunc: enumOf(gl, 'NEVER'),
         ref: 0,
         mask: 0xff,
         stencilMask: 0,
-        stencilOp: [enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP')],
+        stencilOp: [keep, keep, keep],
         depth,
         activeStencilDepth: bits.length,
         overflowDepth: overflowCount,
@@ -1597,13 +1645,14 @@ export function createStencilClipStack(gl, options = {}) {
       };
     }
     if (mask === 0) {
+      const keep = enumOf(gl, 'KEEP');
       return {
         stencilTest: false,
         stencilFunc: enumOf(gl, 'ALWAYS'),
         ref: 0,
         mask: 0xff,
         stencilMask: 0xff,
-        stencilOp: [enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP')],
+        stencilOp: [keep, keep, keep],
         depth,
         activeStencilDepth: 0,
         overflowDepth: overflowCount,
@@ -1618,13 +1667,14 @@ export function createStencilClipStack(gl, options = {}) {
     }
     const before = captureGlState(gl);
     applyContentOverlay(gl, mask);
+    const keep = enumOf(gl, 'KEEP');
     return {
       stencilTest: true,
       stencilFunc: enumOf(gl, 'EQUAL'),
       ref: mask,
       mask,
       stencilMask: 0,
-      stencilOp: [enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP')],
+      stencilOp: [keep, keep, keep],
       depth,
       activeStencilDepth: bits.length,
       overflowDepth: overflowCount,
@@ -1663,14 +1713,19 @@ export function createStencilClipStack(gl, options = {}) {
     if (typeof drawSubtreeFn !== 'function') {
       throw clipTypeError('INVALID_OPTIONS', 'withClip requires a draw callback function');
     }
-    const list = Array.isArray(shapeOrShapes) ? shapeOrShapes : [shapeOrShapes];
-    if (list.length === 0) {
+    const isList = Array.isArray(shapeOrShapes);
+    const listLength = isList ? shapeOrShapes.length : 1;
+    if (listLength === 0) {
       throw clipRangeError('INVALID_SHAPE', 'withClip requires at least one clip shape');
     }
     // Validate and normalize every shape before touching GL so invalid input never
     // leaves partial stack or GL state behind.
-    const normalizedList = new Array(list.length);
-    for (let i = 0; i < list.length; i += 1) normalizedList[i] = normalizeShapeOrThrow(list[i]);
+    const normalizedList = new Array(listLength);
+    if (isList) {
+      for (let i = 0; i < listLength; i += 1) normalizedList[i] = normalizeShapeOrThrow(shapeOrShapes[i]);
+    } else {
+      normalizedList[0] = normalizeShapeOrThrow(shapeOrShapes);
+    }
     const beforeState = captureGlState(gl);
     const pushed = new Array(normalizedList.length);
     let pushedCount = 0;
@@ -1779,7 +1834,8 @@ export function createStencilClipStack(gl, options = {}) {
       clearBitRegion(level, bit, bounds, 'push');
       callIf(gl, 'stencilMask', bit);
       callIf(gl, 'stencilFunc', enumOf(gl, 'ALWAYS'), 0, 0);
-      callIf(gl, 'stencilOp', enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'), enumOf(gl, 'INVERT'));
+      const keep = enumOf(gl, 'KEEP');
+      callIf(gl, 'stencilOp', keep, keep, enumOf(gl, 'INVERT'));
       if (setClipScissor) setClipScissor(bounds.slice());
       drawGeometry(flattenTriangles(normalized.triangles), enumOf(gl, 'TRIANGLES'));
     } catch (err) {
@@ -1789,13 +1845,14 @@ export function createStencilClipStack(gl, options = {}) {
     activeMask |= bit;
     const stored = { mode: 'stencil', level, bit, depth: 1, bounds, activeMask };
     frames.push(stored);
+    const keep = enumOf(gl, 'KEEP');
     const descriptor = {
       stencilTest: true,
       stencilFunc: enumOf(gl, 'EQUAL'),
       ref: activeMask,
       mask: activeMask,
       stencilMask: 0,
-      stencilOp: [enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP')],
+      stencilOp: [keep, keep, keep],
       depth,
       activeStencilDepth: 1,
       overflowDepth: 0,
