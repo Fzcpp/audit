@@ -477,6 +477,19 @@ function cachedQuadContextParam(gl, fullyTracked, name) {
   return copyQuadParam(safeGetParameter(gl, pname));
 }
 
+function cloneContextSnapshotForFrame(snap) {
+  return {
+    ...snap,
+    textures: { ...snap.textures },
+    caps: { ...snap.caps },
+    viewport: Array.isArray(snap.viewport) ? snap.viewport.slice() : snap.viewport,
+    colorMask: Array.isArray(snap.colorMask) ? snap.colorMask.slice() : snap.colorMask,
+    clearColor: Array.isArray(snap.clearColor) ? snap.clearColor.slice() : snap.clearColor,
+    scissorBox: Array.isArray(snap.scissorBox) ? snap.scissorBox.slice() : snap.scissorBox,
+    blendColor: Array.isArray(snap.blendColor) ? snap.blendColor.slice() : snap.blendColor,
+  };
+}
+
 const TRACKED_CAP_MUTATOR_NAME = 'trackedGLStateMutator';
 
 function readCachedQuadHit(gl, name) {
@@ -1972,6 +1985,7 @@ export class WebGL2InstancedRenderer {
     this._disposed = false;
     this._stateReadyThisFrame = false;
     this._savedState = null;
+    this._startFrameSnapshotReuse = null;
     this._externalGlState = null;
     // M1077 P1-1: monotonic stamp recording snapshot recency. _startFrame
     // stamps _savedState; captureExternalGlState/_snapshotExternalGlState
@@ -2341,6 +2355,8 @@ export class WebGL2InstancedRenderer {
   }
 
   _startFrame() {
+    const reuse = this._startFrameSnapshotReuse;
+    this._startFrameSnapshotReuse = null;
     if (!this._hasBegunOnce) {
       this._frameIndex = 0;
       this._hasBegunOnce = true;
@@ -2352,7 +2368,7 @@ export class WebGL2InstancedRenderer {
     this._lastFrameView = this._lastFrameViews[this._frameViewToggle];
     this.lastFrame = this._lastFrameView;
     this._resetFrameState(this._frameIndex);
-    this._savedState = this._snapshotContextState();
+    this._savedState = reuse && reuse.valid ? cloneContextSnapshotForFrame(reuse) : this._snapshotContextState();
     if (this._savedState) this._savedState._seq = ++this._glSnapshotSeq;
   }
 
@@ -4347,9 +4363,17 @@ export class WebGL2InstancedRenderer {
     }
     const enteredInFrame = this._inFrame;
     const entryState = this._snapshotContextState();
+    // _drawPlanImpl opens an implicit frame via _startFrame with no GL writes
+    // (and no clock callback) in between: reuse entryState instead of sweeping
+    // the identical pre-AIR context state a second time. Guard on no pending
+    // deferred program materialization (which can compile/link GL programs).
+    if (!enteredInFrame && entryState && entryState.valid && !this._deferredProgramHandle && !this._now) {
+      this._startFrameSnapshotReuse = entryState;
+    }
     try {
       return this._drawPlanImpl(planArg, packedArg, ctxArg);
     } finally {
+      this._startFrameSnapshotReuse = null;
       this._restoreAfterDrawPlan(entryState);
       this._stateReadyThisFrame = false;
       // The impl opened the implicit frame via _startFrame; remember that
