@@ -410,26 +410,38 @@ test('layer failure is fail-closed: wraps LAYER_FAILED, aborts later phases, res
   assert.equal(handle.getStats().failures, 1);
 });
 
-test('layer failure with errorMode return: structured result instead of a throw', () => {
-  const env = createMockGL();
+test('ADR-037: factory throwOnError:false / errorMode return are rejected fail-closed and layer failures always throw', () => {
+  for (const badOpts of [{ throwOnError: false }, { errorMode: 'return' }]) {
+    let layerCalls = 0;
+    assert.throws(
+      () => createCompositePipeline({
+        gl: createMockGL().gl,
+        blur: makeBlurSpy(),
+        ...badOpts,
+        layers: [{ name: 'never', run: () => { layerCalls += 1; } }],
+      }),
+      (err) => err instanceof TypeError
+        && err.code === COMPOSITE_PIPELINE_ERROR_CODES.INVALID_OPTIONS
+        && err.name === 'CompositePipelineError',
+    );
+    assert.equal(layerCalls, 0, 'rejected factory config never runs layers');
+  }
+
   const handle = createCompositePipeline({
-    gl: env.gl,
+    gl: createMockGL().gl,
     blur: makeBlurSpy(),
-    throwOnError: false,
     layers: [
       { name: 'ok-first', phase: 'before-blur', run: () => 'fine' },
       { name: 'thrower', run: () => { throw new Error('bad layer'); } },
     ],
   });
-  const res = handle.composite(makeCtx({ items: [makeItem()] }));
-  assert.equal(res.ok, false);
-  assert.equal(res.code, COMPOSITE_PIPELINE_ERROR_CODES.LAYER_FAILED);
-  assert.equal(res.reasonCode, res.code);
-  assert.equal(res.failedLayerName, 'thrower');
-  assert.equal(res.error.name, 'CompositePipelineError');
-  assert.equal(res.errors.length, 1);
-  assert.deepEqual(res.layers.map((l) => l.name), ['ok-first']);
-  assert.equal(res.layers[0].result, 'fine');
+  assert.throws(
+    () => handle.composite(makeCtx({ items: [makeItem()] })),
+    (err) => err.name === 'CompositePipelineError'
+      && err.code === COMPOSITE_PIPELINE_ERROR_CODES.LAYER_FAILED
+      && err.details.layerName === 'thrower'
+      && err.cause && err.cause.message === 'bad layer',
+  );
 });
 
 test('async layer callbacks are rejected with LAYER_ASYNC_UNSUPPORTED', () => {
@@ -476,59 +488,58 @@ test('rejecting async layer fails closed as LAYER_ASYNC_UNSUPPORTED with no unha
   }
 });
 
-test('rejecting thenables in return mode: structured result with no unhandled rejection (native, object, function)', async () => {
+test('ADR-037: rejecting thenables throw LAYER_ASYNC_UNSUPPORTED synchronously and record async cause on stats (no swallow, no unhandled rejection)', async () => {
   const unhandled = [];
   const onUnhandled = (reason) => { unhandled.push(reason); };
   process.on('unhandledRejection', onUnhandled);
   try {
-    const env = createMockGL();
-
-    const nativePipe = createCompositePipeline({
-      gl: env.gl,
-      blur: makeBlurSpy(),
-      throwOnError: false,
-      layers: [{ name: 'async-return', run: async () => { throw new Error('async return boom'); } }],
-    });
-    const resNative = nativePipe.composite(makeCtx({ items: [] }));
-    assert.equal(resNative.ok, false);
-    assert.equal(resNative.code, COMPOSITE_PIPELINE_ERROR_CODES.LAYER_ASYNC_UNSUPPORTED);
-    assert.equal(resNative.failedLayerName, 'async-return');
-
-    const objectPipe = createCompositePipeline({
-      gl: env.gl,
-      blur: makeBlurSpy(),
-      throwOnError: false,
-      layers: [{
+    const cases = [
+      {
+        name: 'async-return',
+        run: async () => { throw new Error('async return boom'); },
+        expectedMessage: 'async return boom',
+      },
+      {
         name: 'obj-thenable',
         run: () => ({
           then(_onFulfilled, onRejected) {
             onRejected(new Error('obj thenable boom'));
           },
         }),
-      }],
-    });
-    const resObj = objectPipe.composite(makeCtx({ items: [] }));
-    assert.equal(resObj.ok, false);
-    assert.equal(resObj.code, COMPOSITE_PIPELINE_ERROR_CODES.LAYER_ASYNC_UNSUPPORTED);
-    assert.equal(resObj.failedLayerName, 'obj-thenable');
+        expectedMessage: 'obj thenable boom',
+      },
+      {
+        name: 'fn-thenable',
+        run: () => {
+          const fnThenable = function fnThenable() {};
+          fnThenable.then = (_onFulfilled, onRejected) => {
+            onRejected(new Error('fn thenable boom'));
+          };
+          return fnThenable;
+        },
+        expectedMessage: 'fn thenable boom',
+      },
+    ];
 
-    const fnThenable = function fnThenable() {};
-    fnThenable.then = (_onFulfilled, onRejected) => {
-      onRejected(new Error('fn thenable boom'));
-    };
-    const fnPipe = createCompositePipeline({
-      gl: env.gl,
-      blur: makeBlurSpy(),
-      throwOnError: false,
-      layers: [{ name: 'fn-thenable', run: () => fnThenable }],
-    });
-    const resFn = fnPipe.composite(makeCtx({ items: [] }));
-    assert.equal(resFn.ok, false);
-    assert.equal(resFn.code, COMPOSITE_PIPELINE_ERROR_CODES.LAYER_ASYNC_UNSUPPORTED);
-    assert.equal(resFn.failedLayerName, 'fn-thenable');
+    for (const entry of cases) {
+      const pipe = createCompositePipeline({
+        gl: createMockGL().gl,
+        blur: makeBlurSpy(),
+        layers: [{ name: entry.name, run: entry.run }],
+      });
+      assert.throws(
+        () => pipe.composite(makeCtx({ items: [] })),
+        (err) => err.code === COMPOSITE_PIPELINE_ERROR_CODES.LAYER_ASYNC_UNSUPPORTED
+          && err.details.layerName === entry.name,
+      );
+      await new Promise((resolve) => { setTimeout(resolve, 10); });
+      const stats = pipe.getStats();
+      assert.ok(stats.lastError, `${entry.name}: async rejection recorded on stats.lastError`);
+      assert.equal(stats.lastError.code, COMPOSITE_PIPELINE_ERROR_CODES.LAYER_FAILED);
+      assert.equal(stats.lastError.cause && stats.lastError.cause.message, entry.expectedMessage);
+    }
 
-    await new Promise((resolve) => { setTimeout(resolve, 10); });
-    assert.deepEqual(unhandled, [], 'no rejected thenable may escape as an unhandled rejection');
+    assert.deepEqual(unhandled, [], 'rejections are explicitly observed on the stats error channel');
   } finally {
     process.off('unhandledRejection', onUnhandled);
   }
@@ -559,18 +570,30 @@ test('backdrop failure: blur executor throw wraps as BACKDROP_BLUR_FAILED with t
   assert.deepEqual(seq, ['pre'], 'before-blur ran, after-blur did not');
 });
 
-test('backdrop failure with per-call throwOnError:false returns a structured result', () => {
+test('ADR-037: per-call throwOnError:false / errorMode return fail closed with INVALID_OPTIONS and backdrop failures throw', () => {
   const env = createMockGL();
+  let blurCalls = 0;
   const handle = createCompositePipeline({
     gl: env.gl,
-    blur: () => { throw new Error('synthetic blur failure'); },
+    blur: () => { blurCalls += 1; throw new Error('synthetic blur failure'); },
   });
-  const res = handle.composite(makeCtx({ items: [makeItem()] }), { throwOnError: false });
-  assert.equal(res.ok, false);
-  assert.equal(res.code, COMPOSITE_PIPELINE_ERROR_CODES.BACKDROP_BLUR_FAILED);
-  assert.equal(res.backdrop.ok, false);
-  assert.equal(res.backdrop.code, BACKDROP_BLUR_ERROR_CODES.PASS_FAILED);
-  assert.equal(res.appliedCount, 0);
+  assert.throws(
+    () => handle.composite(makeCtx({ items: [makeItem()] }), { throwOnError: false }),
+    (err) => err.code === COMPOSITE_PIPELINE_ERROR_CODES.INVALID_OPTIONS && err instanceof TypeError,
+  );
+  assert.throws(
+    () => handle.composite(makeCtx({ items: [makeItem()] }), { errorMode: 'return' }),
+    (err) => err.code === COMPOSITE_PIPELINE_ERROR_CODES.INVALID_OPTIONS && err instanceof TypeError,
+  );
+  assert.equal(blurCalls, 0, 'rejected error-return options never invoke the blur pass');
+
+  assert.throws(
+    () => handle.composite(makeCtx({ items: [makeItem()] })),
+    (err) => err.code === COMPOSITE_PIPELINE_ERROR_CODES.BACKDROP_BLUR_FAILED
+      && err.details.backdropCode === BACKDROP_BLUR_ERROR_CODES.PASS_FAILED
+      && Boolean(err.cause),
+  );
+  assert.equal(blurCalls, 1);
 });
 
 test('invalid backdrop item fails before any blur GL work (fail-closed pre-validation)', () => {
@@ -603,9 +626,10 @@ test('invalid plan and invalid ctx fail closed with structured codes', () => {
     () => handle.composite(42),
     (err) => err.code === COMPOSITE_PIPELINE_ERROR_CODES.INVALID_CONTEXT,
   );
-  const res = handle.composite(42, { throwOnError: false });
-  assert.equal(res.ok, false);
-  assert.equal(res.code, COMPOSITE_PIPELINE_ERROR_CODES.INVALID_CONTEXT);
+  assert.throws(
+    () => handle.composite(42, { throwOnError: false }),
+    (err) => err.code === COMPOSITE_PIPELINE_ERROR_CODES.INVALID_OPTIONS,
+  );
 });
 
 test('dispose: idempotent, blocks further composites, never disposes a caller-owned pool', () => {
@@ -625,9 +649,10 @@ test('dispose: idempotent, blocks further composites, never disposes a caller-ow
     () => handle.composite(makeCtx({ items: [makeItem()] })),
     (err) => err.code === COMPOSITE_PIPELINE_ERROR_CODES.DISPOSED,
   );
-  const res = handle.composite(makeCtx({ items: [makeItem()] }), { errorMode: 'return' });
-  assert.equal(res.ok, false);
-  assert.equal(res.code, COMPOSITE_PIPELINE_ERROR_CODES.DISPOSED);
+  assert.throws(
+    () => handle.composite(makeCtx({ items: [makeItem()] }), { errorMode: 'return' }),
+    (err) => err.code === COMPOSITE_PIPELINE_ERROR_CODES.INVALID_OPTIONS,
+  );
 });
 
 test('dispose: a pipeline-owned FBO pool is torn down with the pipeline', () => {

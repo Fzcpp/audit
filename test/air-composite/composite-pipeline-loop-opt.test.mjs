@@ -322,16 +322,29 @@ test('M942 composite: no-layer path and failure path match baseline', async () =
   }), 'no layers', { layers: [] });
   assert.equal(noLayerRun.ok, true);
 
-  const failRun = await assertCompositeParity(() => ({
+  const failureCtx = {
     viewport: { ...VIEWPORT },
     backdropItems: [{ item: { kind: RENDER_KIND.BACKDROP_BLUR, role: 'backdrop-blur', nodeId: 40, blur: 5 }, itemIndex: 0 }],
     plan: { items: [] },
     packed: {},
     timestamp: 410,
-  }), 'backdrop failure', { pipelineOptions: { throwOnError: false } });
-  assert.equal(failRun.ok, false);
-  assert.equal(failRun.code, 'ERR_AIR_COMPOSITE_PIPELINE_BACKDROP_BLUR_FAILED');
-  assert.equal(failRun.poolInUse, 0);
+  };
+  const cur = makeEnv({ createCompositePipeline }, { pipelineOptions: { throwOnError: true } });
+  let thrown = null;
+  try {
+    cur.pipeline.composite(failureCtx);
+  } catch (err) {
+    thrown = err;
+  }
+  assert.ok(thrown, 'backdrop failure throws fail-closed instead of returning ok:false');
+  assert.equal(thrown.code, 'ERR_AIR_COMPOSITE_PIPELINE_BACKDROP_BLUR_FAILED');
+  assert.ok(thrown.cause, 'backdrop failure preserves cause');
+  assert.equal(cur.pool.getStats().inUse, 0, 'failed composite releases pooled FBOs');
+  assert.throws(
+    () => cur.pipeline.composite(failureCtx, { throwOnError: false }),
+    (err) => err.code === 'ERR_AIR_COMPOSITE_PIPELINE_INVALID_OPTIONS',
+  );
+  assert.equal(cur.pool.getStats().inUse, 0, 'rejected throwOnError:false leaks zero pool handles');
 });
 
 test('M942 snapshot + present segment flow matches baseline (GL logs, scalar results, blur calls)', async () => {
