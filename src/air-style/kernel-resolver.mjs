@@ -3156,7 +3156,7 @@ function buildFacade(options, binding) {
   }
 
   function rowForNodeOrPseudo(node, pseudoOrOptions) {
-    if (!isObjectLike(node) || !isElementNodeLike(node)) return null;
+    if (!isElementNodeLike(node)) return null;
     let pseudo = null;
     let options;
     if (typeof pseudoOrOptions === 'string') {
@@ -3171,52 +3171,24 @@ function buildFacade(options, binding) {
       if (!rulePseudoElements.includes(pseudo)) return null;
       if (!snap) return null;
       const byPseudo = snap.pseudoByNode.get(node);
-      const info = byPseudo ? (byPseudo.get(pseudo) || null) : null;
+      if (!byPseudo) return null;
+      const info = byPseudo.get(pseudo);
       if (!info || info.error !== 0 || !info.resolved) return null;
       return info.row;
     }
-    const info = snap ? (snap.elementInfo.get(node) || null) : null;
+    if (!snap) return null;
+    const info = snap.elementInfo.get(node);
     if (!info || info.error !== 0) return null;
     return info.row;
   }
 
   function sideRowFor(row, kind) {
     if (!row) return null;
-    let ref;
-    switch (kind) {
-      case 'textExtras': ref = row[SIDE_TABLE_REF_WORD.textExtras] >>> 0; break;
-      case 'tableStyles': ref = row[SIDE_TABLE_REF_WORD.tableStyles] >>> 0; break;
-      case 'gridTracks': ref = row[SIDE_TABLE_REF_WORD.gridTracks] >>> 0; break;
-      case 'transforms': ref = row[SIDE_TABLE_REF_WORD.transforms] >>> 0; break;
-      case 'animations': ref = row[SIDE_TABLE_REF_WORD.animations] >>> 0; break;
-      case 'images': ref = row[SIDE_TABLE_REF_WORD.images] >>> 0; break;
-      case 'shadows': ref = row[SIDE_TABLE_REF_WORD.shadows] >>> 0; break;
-      case 'filters': ref = row[SIDE_TABLE_REF_WORD.filters] >>> 0; break;
-      case 'backdropFilters': ref = row[SIDE_TABLE_REF_WORD.backdropFilters] >>> 0; break;
-      case 'clipShapes': ref = row[SIDE_TABLE_REF_WORD.clipShapes] >>> 0; break;
-      case 'gradients': ref = row[SIDE_TABLE_REF_WORD.gradients] >>> 0; break;
-      case 'backgroundLayers': ref = row[SIDE_TABLE_REF_WORD.backgroundLayers] >>> 0; break;
-      default: ref = row[SIDE_TABLE_REF_WORD[kind]] >>> 0; break;
-    }
+    const ref = row[SIDE_TABLE_REF_WORD[kind]] >>> 0;
     if (ref === 0) return null;
     const tables = state.snapshot ? state.snapshot.sideTables : state.sideTables;
     if (!tables) return null;
-    let table;
-    switch (kind) {
-      case 'textExtras': table = tables.textExtras; break;
-      case 'tableStyles': table = tables.tableStyles; break;
-      case 'gridTracks': table = tables.gridTracks; break;
-      case 'transforms': table = tables.transforms; break;
-      case 'animations': table = tables.animations; break;
-      case 'images': table = tables.images; break;
-      case 'shadows': table = tables.shadows; break;
-      case 'filters': table = tables.filters; break;
-      case 'backdropFilters': table = tables.backdropFilters; break;
-      case 'clipShapes': table = tables.clipShapes; break;
-      case 'gradients': table = tables.gradients; break;
-      case 'backgroundLayers': table = tables.backgroundLayers; break;
-      default: table = tables[kind]; break;
-    }
+    const table = tables[kind];
     if (!Array.isArray(table) || ref > table.length) return null;
     return table[ref - 1] || null;
   }
