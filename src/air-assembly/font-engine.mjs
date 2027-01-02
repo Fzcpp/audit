@@ -632,7 +632,7 @@ function deepFreezeInner(value, visited) {
         if (!deepFreezeInner(value[keys[i]], visited)) allFrozen = false;
       }
     }
-    if (!Object.isFrozen(value)) Object.freeze(value);
+    Object.freeze(value);
   } catch (_freezeError) {
     // Hostile/exotic object: leave unfrozen and never record it as proven frozen.
     return false;
