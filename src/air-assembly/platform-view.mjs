@@ -19,66 +19,56 @@ export const DEFAULT_VIEWPORT = Object.freeze({ width: 800, height: 600, dpr: 1 
 
 const PLATFORM_EXTRA_METHODS = Object.freeze(['publishDiagnostics', 'readDiagnostics']);
 
-const UNREADABLE_FIELD = Symbol('platform-view.unreadable-field');
-
-function safeField(obj, key) {
-  try {
-    return obj[key];
-  } catch {
-    return UNREADABLE_FIELD;
-  }
-}
-
-function safeNumber(value) {
-  if (value === UNREADABLE_FIELD) return NaN;
-  try {
-    return Number(value);
-  } catch {
-    return NaN;
-  }
-}
-
-function safeFieldNumber(obj, key) {
-  return safeNumber(safeField(obj, key));
-}
-
-function safeString(value) {
-  if (value === UNREADABLE_FIELD) return '<unreadable>';
-  try {
-    return String(value);
-  } catch {
-    return '<unprintable>';
-  }
-}
-
 /**
- * Normalize a loose viewport-ish value (live platform readings) with fallbacks.
- * Each field that is missing, non-finite, or <= 0 falls back to the corresponding
- * fallback field (itself sanitized against DEFAULT_VIEWPORT), so the result is
- * always a finite positive { width, height, dpr }.
+ * Normalize a loose viewport-ish value (live platform readings) with per-field fallbacks
+ * for missing, non-finite, or <= 0 numbers. Throwing getters/coercions propagate fail-closed.
  */
 export function normalizeViewportLoose(raw, fallback = DEFAULT_VIEWPORT) {
   const fallbackObj = fallback && typeof fallback === 'object' ? fallback : DEFAULT_VIEWPORT;
-  const fallbackWidth = safeFieldNumber(fallbackObj, 'width');
-  const fallbackHeight = safeFieldNumber(fallbackObj, 'height');
-  const fallbackDpr = safeFieldNumber(fallbackObj, 'dpr');
+  const fallbackWidth = Number(fallbackObj.width);
+  const fallbackHeight = Number(fallbackObj.height);
+  const fallbackDpr = Number(fallbackObj.dpr);
   const base = {
     width: Number.isFinite(fallbackWidth) && fallbackWidth > 0 ? fallbackWidth : DEFAULT_VIEWPORT.width,
     height: Number.isFinite(fallbackHeight) && fallbackHeight > 0 ? fallbackHeight : DEFAULT_VIEWPORT.height,
     dpr: Number.isFinite(fallbackDpr) && fallbackDpr > 0 ? fallbackDpr : DEFAULT_VIEWPORT.dpr,
   };
   const src = raw && typeof raw === 'object' ? raw : {};
-  const w = safeFieldNumber(src, 'width');
-  const h = safeFieldNumber(src, 'height');
-  const dprValue = safeField(src, 'dpr');
-  const dprMissing = dprValue === undefined || dprValue === null || dprValue === UNREADABLE_FIELD;
-  const dprRaw = dprMissing ? 1 : safeNumber(dprValue);
+  const w = Number(src.width);
+  const h = Number(src.height);
+  const dprValue = src.dpr;
+  const dprMissing = dprValue === undefined || dprValue === null;
+  const dprRaw = dprMissing ? 1 : Number(dprValue);
   const width = Number.isFinite(w) && w > 0 ? w : base.width;
   const height = Number.isFinite(h) && h > 0 ? h : base.height;
   const dpr = !dprMissing && Number.isFinite(dprRaw) && dprRaw > 0 ? dprRaw : base.dpr;
   const viewport = { width, height, dpr };
   if (!hasSafeAreaInsetSource(src)) return viewport;
   return applySafeAreaInsetsToViewport(viewport, readSafeAreaInsetsFromSource(src, width, height));
+}
+
+function readStrictViewportNumber(obj, key) {
+  const label = key === 'dpr' ? 'dpr' : 'width/height';
+  let value;
+  try {
+    value = obj[key];
+  } catch (err) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      `createAir1RuntimeAssembly: viewport ${label} field could not be read`,
+      { cause: err },
+    );
+  }
+  if (key === 'dpr' && (value === undefined || value === null)) return 1;
+  try {
+    return Number(value);
+  } catch (err) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      `createAir1RuntimeAssembly: viewport ${label} must be a positive finite number`,
+      { cause: err },
+    );
+  }
 }
 
 const VIEWPORT_CACHE_LIMIT = 64;
@@ -98,7 +88,7 @@ function cachedViewport(width, height, dpr) {
 
 /**
  * Resolve the assembly viewport option.
- * - undefined/null: read platform.getViewport() once (loose fallback on failure).
+ * - undefined/null: read platform.getViewport() once (throws INVALID_OPTIONS if it throws).
  * - function: invoke it (a returned invalid viewport throws INVALID_OPTIONS).
  * - object: validated strict shape { width > 0, height > 0, dpr > 0 }.
  * Plain strict viewports reuse a frozen cached object keyed by the resolved
@@ -111,8 +101,12 @@ export function resolveViewportOption(platform, option) {
     if (platform && typeof platform.getViewport === 'function') {
       try {
         raw = platform.getViewport();
-      } catch (_viewportError) {
-        raw = null;
+      } catch (err) {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+          `createAir1RuntimeAssembly: viewport platform.getViewport() threw: ${errorMessage(err)}`,
+          { cause: err },
+        );
       }
     }
     return normalizeViewportLoose(raw, DEFAULT_VIEWPORT);
@@ -135,22 +129,19 @@ export function resolveViewportOption(platform, option) {
       'createAir1RuntimeAssembly: viewport must be an object { width, height, dpr } or a function returning one',
     );
   }
-  const widthValue = safeField(raw, 'width');
-  const heightValue = safeField(raw, 'height');
-  const dprValue = safeField(raw, 'dpr');
-  const width = safeNumber(widthValue);
-  const height = safeNumber(heightValue);
-  const dprRaw = dprValue === undefined || dprValue === null ? 1 : safeNumber(dprValue);
+  const width = readStrictViewportNumber(raw, 'width');
+  const height = readStrictViewportNumber(raw, 'height');
+  const dprRaw = readStrictViewportNumber(raw, 'dpr');
   if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
     throw airAssemblyError(
       AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-      `createAir1RuntimeAssembly: viewport width/height must be positive finite numbers, got ${safeString(widthValue)}x${safeString(heightValue)}`,
+      'createAir1RuntimeAssembly: viewport width/height must be positive finite numbers',
     );
   }
   if (!Number.isFinite(dprRaw) || dprRaw <= 0) {
     throw airAssemblyError(
       AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-      `createAir1RuntimeAssembly: viewport dpr must be a positive finite number, got ${safeString(dprValue)}`,
+      'createAir1RuntimeAssembly: viewport dpr must be a positive finite number',
     );
   }
   if (!hasSafeAreaInsetSource(raw)) return cachedViewport(width, height, dprRaw);
