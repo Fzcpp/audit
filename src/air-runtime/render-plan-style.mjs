@@ -3669,19 +3669,34 @@ function selectionFlagOf(raw) {
 
 function normalizeGlyph(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  let rect = normalizeRect(raw.rect);
+  const rawRect = raw.rect;
+  let rect = rawRect ? normalizeRect(rawRect) : null;
   if (!rect) {
     const x = raw.x !== undefined ? raw.x : raw.left;
     const y = raw.y !== undefined ? raw.y : raw.top;
     const w = raw.width !== undefined ? raw.width : raw.w;
     const h = raw.height !== undefined ? raw.height : raw.h;
-    rect = normalizeRect([x, y, w, h]);
+    const nx = Number(x);
+    const ny = Number(y);
+    const nw = Number(w);
+    const nh = Number(h);
+    if (Number.isFinite(nx) && Number.isFinite(ny) && Number.isFinite(nw) && Number.isFinite(nh)) {
+      rect = { x: nx, y: ny, w: nw, h: nh };
+    }
   }
   if (!rect || rect.w <= 0 || rect.h <= 0) return null;
   // M514 emitGlyphQuads quads expose { u0, v0, u1, v1, pageIndex } (pageIndex non-enumerable) with no `uvs`/`rect`.
   const uvRaw = firstDefined4(raw.uvs, raw.glyphUvs, raw.uvRect, raw.uv);
   let uvs = uvRaw !== null ? normalizeUv(uvRaw) : null;
-  if (!uvs && raw.u0 !== undefined) uvs = normalizeUv([raw.u0, raw.v0, raw.u1, raw.v1]);
+  if (!uvs && raw.u0 !== undefined) {
+    const u0 = Number(raw.u0);
+    const v0 = Number(raw.v0);
+    const u1 = Number(raw.u1);
+    const v1 = Number(raw.v1);
+    if (Number.isFinite(u0) && Number.isFinite(v0) && Number.isFinite(u1) && Number.isFinite(v1)) {
+      uvs = [u0, v0, u1, v1];
+    }
+  }
   const textureRef = firstDefined5(raw.textureRef, raw.page, raw.atlasPage, raw.texPage, raw.pageIndex);
   // M1439: preserve the glyph's code point (M514 quads carry non-enumerable `codePoint`, legacy
   // records may use `cp` / `char` / `charCode`) so paint can recognize a real U+2026 glyph.
@@ -3765,49 +3780,65 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
   // range indices count paintable glyphs of that line, preceding lines in
   // flattened order) and later lines' ranges are shifted forward likewise.
   let siblingLineHeight = 0;
-  for (const candidate of lines) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const candidate = lines[i];
     if (!candidate || typeof candidate !== 'object') continue;
     const candidateHeight = finiteOr(candidate.height, 0);
     if (candidateHeight > siblingLineHeight) siblingLineHeight = candidateHeight;
   }
   const fallbackLineHeight = boxHeight > 0 ? boxHeight : siblingLineHeight;
   const lineRanges = [];
-  for (const line of lines) {
+  for (let li = 0; li < lines.length; li += 1) {
+    const line = lines[li];
     if (!line || typeof line !== 'object' || !Array.isArray(line.glyphs)) continue;
-    const lineY = finiteOr(line.y, finiteOr(line.lineTop, 0));
+    const lineYRaw = line.y;
+    const lineY = typeof lineYRaw === 'number' && Number.isFinite(lineYRaw) ? lineYRaw : finiteOr(line.lineTop, 0);
     const lineHeight = Math.max(0, finiteOr(line.height, boxHeight));
     const linePageRef = firstDefined6(line.textureRef, line.page, line.atlasPage, line.texPage, line.pageIndex, rawPageRef);
-    const lineSelection = selectionRangeFromValue(line.selectionRange ?? line.selectedRange ?? line.selection);
+    const lineSelRaw = line.selectionRange ?? line.selectedRange ?? line.selection;
+    const lineSelection = selectionRangeFromValue(lineSelRaw);
     const lineBase = glyphs.length;
+    const lineGlyphs = line.glyphs;
     let lineSurvivors = 0;
-    for (const g of line.glyphs) {
+    for (let gi = 0; gi < lineGlyphs.length; gi += 1) {
+      const g = lineGlyphs[gi];
       if (!g || typeof g !== 'object') continue;
       if (g.hidden === true || g.collapsed === true) continue;
       const cp = glyphCodePointOf(g);
       if (cp === 10 || cp === 13) continue;
-      const gx = finiteOr(g.x !== undefined ? g.x : g.penX, 0);
+      const gxRaw = g.x !== undefined ? g.x : g.penX;
+      const gx = typeof gxRaw === 'number' && Number.isFinite(gxRaw) ? gxRaw : 0;
       const advance = g.advancePx !== undefined
         ? g.advancePx
         : (g.advance !== undefined ? g.advance : (g.w !== undefined ? g.w : g.width));
-      const w = finiteOr(advance, 0);
-      const glyphHeight = finiteOr(g.h !== undefined ? g.h : g.height, 0);
+      const w = typeof advance === 'number' && Number.isFinite(advance) ? advance : 0;
+      const ghRaw = g.h !== undefined ? g.h : g.height;
+      const glyphHeight = typeof ghRaw === 'number' && Number.isFinite(ghRaw) ? ghRaw : 0;
       const resolvedLineHeight = lineHeight > 0
         ? lineHeight
         : (glyphHeight > 0 ? glyphHeight : fallbackLineHeight);
       if (!(w > 0) || !(resolvedLineHeight > 0)) continue;
       const uvsRaw = firstDefined4(g.uvs, g.glyphUvs, g.uvRect, g.uv);
-      const explicitUvs = uvsRaw !== null ? uvsRaw : (g.u0 !== undefined ? [g.u0, g.v0, g.u1, g.v1] : undefined);
       const pageRef = firstDefined6(g.textureRef, g.page, g.atlasPage, g.texPage, g.pageIndex, linePageRef);
       // M871: carry the glyph's declared selection flag through normalization
       // (scalar flag only — a range-shaped `selection` resolves as the
       // line/run range, never as a whole-glyph/per-glyph truth).
       const glyphFlag = selectionFlagOf(g);
       const source = {
-        rect: [originX + gx, originY + lineY, w, resolvedLineHeight],
-        uvs: explicitUvs,
+        x: originX + gx,
+        y: originY + lineY,
+        width: w,
+        height: resolvedLineHeight,
         textureRef: pageRef,
         color: g.color,
       };
+      if (uvsRaw !== null) source.uvs = uvsRaw;
+      else if (g.u0 !== undefined) {
+        source.u0 = g.u0;
+        source.v0 = g.v0;
+        source.u1 = g.u1;
+        source.v1 = g.v1;
+      }
       if (cp !== undefined) source.codePoint = cp;
       if (typeof g.char === 'string' && g.char.length > 0) source.char = g.char;
       if (glyphFlag !== undefined) source.selected = glyphFlag;
@@ -3887,32 +3918,37 @@ export function normalizeTextRuns(node, raw, fallbackRect) {
   if (typeof raw === 'object' && !Array.isArray(raw) && Array.isArray(raw.lines)) {
     return textRunsFromLayoutLines(node, raw, fallbackRect);
   }
-  let container;
+  let runList;
   if (Array.isArray(raw)) {
-    if (raw.length > 0 && raw.every((entry) => looksLikeGlyphEntry(entry))) {
-      container = { runs: [{ glyphs: raw }] };
+    let allGlyphs = raw.length > 0;
+    for (let i = 0; allGlyphs && i < raw.length; i += 1) {
+      if (i in raw && !looksLikeGlyphEntry(raw[i])) allGlyphs = false;
+    }
+    if (allGlyphs) {
+      runList = [{ glyphs: raw }];
     } else {
-      container = { runs: raw };
+      runList = raw;
     }
   } else if (typeof raw === 'string') {
-    container = { runs: [{ text: raw }] };
+    runList = [{ text: raw }];
   } else if (typeof raw === 'object') {
-    if (Array.isArray(raw.runs)) container = raw;
-    else if (Array.isArray(raw.glyphs)) container = { runs: [raw] };
-    else container = { runs: [raw] };
+    if (Array.isArray(raw.runs)) runList = raw.runs;
+    else runList = [raw];
   } else {
     return [];
   }
   const runs = [];
-  for (const rawRun of container.runs) {
+  for (let ri = 0; ri < runList.length; ri += 1) {
+    const rawRun = runList[ri];
     let run = rawRun;
     if (typeof rawRun === 'string') run = { text: rawRun };
     if (!run || typeof run !== 'object') continue;
     const glyphs = [];
     let lineSelectionRanges = null;
     if (Array.isArray(run.glyphs)) {
-      for (const rawGlyph of run.glyphs) {
-        const g = normalizeGlyph(rawGlyph);
+      const rawGlyphs = run.glyphs;
+      for (let gi = 0; gi < rawGlyphs.length; gi += 1) {
+        const g = normalizeGlyph(rawGlyphs[gi]);
         if (g) glyphs.push(g);
       }
     }
