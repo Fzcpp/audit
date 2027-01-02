@@ -134,10 +134,10 @@ test('M775 clipPath rejection matrix mirrors the producer grammar', () => {
   const pxWithExpr = LEN(10, 'px'); pxWithExpr.expression = 'calc(10px)';
   assert.equal(validateClipPathRecord({ type: 'circle', radius: pxWithExpr, position: CENTER }).ok, true, 'non-strict tolerates stray expression');
   assert.equal(validateClipPathRecord({ type: 'circle', radius: pxWithExpr, position: CENTER }, { strict: true }).ok, false, 'strict rejects expression on non-calc length');
-  // hostile inputs never throw and fail closed
+  // hostile inputs throw fail-closed (ADR-037)
   const bomb = { type: 'polygon' };
   Object.defineProperty(bomb, 'points', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.equal(validateClipPathRecord(bomb).ok, false);
+  assert.throws(() => validateClipPathRecord(bomb), /boom/);
   assert.equal(validateClipPathRecord(new Map()).ok, false);
 });
 
@@ -168,10 +168,10 @@ test('M775 resolvedClipPath/clipBox validators accept assembly output and reject
   assert.equal(validateClipBoxRecord({ x: 0, y: 0, w: 0, h: 10 }).ok, false, 'zero-width clipBox cannot be a resolve target box');
   assert.equal(validateClipBoxRecord({ x: 0, y: 0, w: 10 }).ok, false);
   assert.equal(validateClipBoxRecord(null).ok, true);
-  // hostile resolved input fails closed, never throws
+  // hostile resolved input throws fail-closed (ADR-037)
   const bomb = { type: 'circle', radius: 1 };
   Object.defineProperty(bomb, 'center', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.equal(validateResolvedClipPathRecord(bomb).ok, false);
+  assert.throws(() => validateResolvedClipPathRecord(bomb), /boom/);
   assert.equal(validateClipGeometryRecord({ resolvedClipPath: { type: 'circle', center: { x: 0, y: 0 }, radius: -2 } }).ok, false);
   assert.equal(validateClipGeometryRecord({ clipBox: { x: 0, y: 0, w: -1, h: 5 } }).ok, false);
   assert.equal(validateClipGeometryRecord({ resolvedClipPath: { type: 'circle', center: { x: 0, y: 0 }, radius: 1 }, bogus: 1 }, { strict: true }).ok, false, 'strict closes the computed channel shape');

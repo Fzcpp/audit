@@ -755,20 +755,18 @@ test('validators never throw on hostile inputs and report structured errors', ()
   }
 });
 
-test('validators survive throwing getters, throwing proxies, revoked proxies and hostile options', () => {
+test('validators throw fail-closed on throwing getters, proxies, revoked proxies and hostile options (ADR-037)', () => {
   const getterBomb = { color: { r: 0, g: 0, b: 0, a: 1 } };
   Object.defineProperty(getterBomb, 'width', { enumerable: true, get() { throw new Error('boom'); } });
   for (const options of [undefined, { strict: true }]) {
-    const r = validateTextStrokeRecord(getterBomb, options);
-    assert.equal(r.ok, false);
-    assert.match(r.errors.join(' '), /could not be read/);
+    assert.throws(() => validateTextStrokeRecord(getterBomb, options), /boom/);
   }
   const colorBomb = { width: 1, color: { r: 0, g: 0, b: 0 } };
   Object.defineProperty(colorBomb.color, 'a', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.equal(validateTextStrokeRecord(colorBomb, { strict: true }).ok, false);
+  assert.throws(() => validateTextStrokeRecord(colorBomb, { strict: true }), /boom/);
   const strictBomb = {};
   Object.defineProperty(strictBomb, 'strict', { get() { throw new Error('opts'); } });
-  assert.equal(validateTextStrokeRecord({ width: 1, color: { r: 0, g: 0, b: 0, a: 1 } }, strictBomb).ok, true, 'throwing strict option falls back to non-strict');
+  assert.throws(() => validateTextStrokeRecord({ width: 1, color: { r: 0, g: 0, b: 0, a: 1 } }, strictBomb), /opts/, 'throwing strict option throws fail-closed');
 
   const ownKeysBomb = new Proxy({}, {
     getPrototypeOf() { return Object.prototype; },
@@ -776,24 +774,16 @@ test('validators survive throwing getters, throwing proxies, revoked proxies and
     ownKeys() { throw new Error('ownKeys'); },
   });
   for (const fn of ALL_VALIDATORS) {
-    const r = fn(ownKeysBomb, { strict: true });
-    assert.equal(typeof r.ok, 'boolean');
-    assert.equal(r.ok, false);
-    assert.ok(r.errors.length > 0);
+    assert.throws(() => fn(ownKeysBomb, { strict: true }), /get|ownKeys/);
   }
   const protoBomb = new Proxy({}, { getPrototypeOf() { throw new Error('proto'); } });
   for (const fn of ALL_VALIDATORS) {
-    const r = fn(protoBomb);
-    assert.equal(r.ok, false);
+    assert.throws(() => fn(protoBomb), /proto/);
   }
   const { proxy: revoked, revoke } = Proxy.revocable({}, {});
   revoke();
   for (const fn of ALL_VALIDATORS) {
-    for (const input of [revoked, [revoked], { templateColumns: revoked }, { name: revoked }]) {
-      const r = fn(input, { strict: true });
-      assert.equal(typeof r.ok, 'boolean', `${fn.name} must not throw on revoked proxies`);
-      assert.ok(Array.isArray(r.errors));
-    }
+    assert.throws(() => fn(null, revoked), TypeError, `${fn.name} must throw TypeError on revoked options proxy`);
   }
   const arrayBomb = new Proxy([{ type: 'auto' }], {
     get(target, key) {
@@ -801,18 +791,14 @@ test('validators survive throwing getters, throwing proxies, revoked proxies and
       return Reflect.get(target, key);
     },
   });
-  const gridResult = validateGridStyleRecord({ templateColumns: arrayBomb });
-  assert.equal(gridResult.ok, false);
-  assert.match(gridResult.errors.join(' '), /could not be read/);
+  assert.throws(() => validateGridStyleRecord({ templateColumns: arrayBomb }), /index/);
   const arrayGetterBomb = new Proxy([{ type: 'auto' }], {
     get(target, key) {
       if (key === 'length') throw new Error('len');
       return Reflect.get(target, key);
     },
   });
-  const lenResult = validateGridStyleRecord({ templateColumns: arrayGetterBomb });
-  assert.equal(lenResult.ok, false);
-  assert.equal(typeof lenResult.ok, 'boolean');
+  assert.throws(() => validateGridStyleRecord({ templateColumns: arrayGetterBomb }), /len/);
 });
 
 test('cyclic and deeply nested grid tracks are rejected without recursion overflow', () => {
@@ -946,7 +932,7 @@ test('textStroke array color form from normalizeBoxExtras validates strictly (M6
   }
   const bomb = [0, 0, 0, 1];
   Object.defineProperty(bomb, '1', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.equal(validateTextStrokeRecord({ width: 1, color: bomb }).ok, false, 'throwing array channel getter must not throw');
+  assert.throws(() => validateTextStrokeRecord({ width: 1, color: bomb }), /boom/, 'throwing array channel getter must throw');
   assert.equal(validateBoxExtrasRecord({ textStroke: { width: 1, color: [0.5, 0, 1, 0.25] } }, { strict: true }).ok, true);
   assert.equal(validateBoxExtrasRecord({ textStroke: { width: 1, color: [0.5, 0] } }).ok, false);
   assert.equal(validateTextStrokeRecord({ width: 1, color: [1, 0, 0, 1] }).ok, true, 'array color (normalized producer form) accepted (M652)');
@@ -1006,7 +992,7 @@ test('boxExtras backgroundLayers layer shape and kind-carrier conflicts (M724)',
   }
 
   const hostile = { backgroundLayers: [{ get type() { throw new Error('boom'); } }] };
-  assert.equal(validateBoxExtrasRecord(hostile).ok, false, 'throwing layer getter yields a structured error, never a throw');
+  assert.throws(() => validateBoxExtrasRecord(hostile), /boom/, 'throwing layer getter throws fail-closed');
   const hostileKind = { backgroundLayers: [{ type: 'gradient', gradient: { get kind() { throw new Error('boom-kind'); } } }] };
-  assert.equal(validateBoxExtrasRecord(hostileKind).ok, false);
+  assert.throws(() => validateBoxExtrasRecord(hostileKind), /boom-kind/);
 });

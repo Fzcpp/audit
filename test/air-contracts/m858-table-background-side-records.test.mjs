@@ -123,8 +123,8 @@ test('M858 table keywords accept only canonical lowercase enums (or null/absent)
       assert.equal(validateBoxExtrasRecord({ [field]: bad }, { strict: true }).ok, false, `${field} on BoxExtras stays rejected (retired)`);
     }
     const bomb = { get [field]() { throw new Error('hostile'); } };
-    assert.equal(validateTableStyleRecord(bomb).ok, false, `tableStyle.${field} throwing getter fails closed`);
-    assert.equal(validateBoxExtrasRecord(bomb, { strict: true }).ok, false, `${field} on BoxExtras throwing getter fails closed`);
+    assert.throws(() => validateTableStyleRecord(bomb), /hostile/, `tableStyle.${field} throwing getter throws`);
+    assert.equal(validateBoxExtrasRecord(bomb, { strict: true }).ok, false, `${field} on BoxExtras retired field stays rejected`);
   }
   assert.equal(validateTableStyleRecord({ captionSide: 'left' }).ok, false, 'captionSide left/right are field-mapper values, not the M823 subset');
   assert.equal(validateTableStyleRecord({ emptyCells: 'hidden' }).ok, false, 'emptyCells uses show|hide, not visibility keywords');
@@ -164,7 +164,7 @@ test('M858 backgroundSize validates per-layer size tokens', () => {
   }
   const bomb = { get backgroundSize() { throw new Error('hostile'); } };
   assert.equal(validateBackgroundSizeRecord(bomb).ok, false);
-  assert.equal(validateBoxExtrasRecord(bomb, { strict: true }).ok, false, 'throwing retired getter fails closed');
+  assert.equal(validateBoxExtrasRecord(bomb, { strict: true }).ok, false, 'retired getter field stays rejected');
 });
 
 test('M858 backgroundPosition validates per-layer position tokens including 4-value form', () => {

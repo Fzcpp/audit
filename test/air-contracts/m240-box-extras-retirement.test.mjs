@@ -90,13 +90,13 @@ test('M240 clip geometry computed channel validates, closes in strict mode and f
   assert.equal(validateClipGeometryRecord({ resolvedClipPath: { type: 'path' } }).ok, false);
   assert.equal(validateClipGeometryRecord({ clipBox: { x: 0, y: 0, w: 0, h: 10 } }).ok, false);
   assert.equal(validateClipGeometryRecord({ clipBox: { x: 0, y: 0, w: 10, h: NaN } }).ok, false);
-  // hostile getters fail closed without throwing
+  // hostile getters propagate exceptions fail-closed (ADR-037)
   const bomb = { type: 'circle', radius: 1 };
   Object.defineProperty(bomb, 'center', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.equal(validateClipGeometryRecord({ resolvedClipPath: bomb }).ok, false);
+  assert.throws(() => validateClipGeometryRecord({ resolvedClipPath: bomb }), /boom/);
   const hostile = {};
   Object.defineProperty(hostile, 'clipBox', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.equal(validateClipGeometryRecord(hostile).ok, false);
+  assert.throws(() => validateClipGeometryRecord(hostile), /boom/);
 });
 
 test('M240 contract self-check accepts the retired table and rejects any re-declaration', () => {
