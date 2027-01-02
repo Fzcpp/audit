@@ -299,26 +299,50 @@ async function readCurrentClicks(session, arm) {
   return isNum(v) ? v : null;
 }
 
-async function runInputLatencySamples(session, arm, count = 3) {
+export async function runInputLatencySamples(session, arm, count = 3) {
   const samples = [];
   const details = [];
-  for (let i = 0; i < count; i += 1) {
-    let pending = null;
-    try {
-      pending = session.evaluateJson(buildInputLatencyPromiseExpression(arm), 12000);
-      await sleep(20);
-      await session.dispatchClick(BUTTON_CENTER.x, BUTTON_CENTER.y);
-      const res = await pending;
-      const val = res && typeof res.hitMs === 'number' && Number.isFinite(res.hitMs) ? res.hitMs : null;
-      samples.push(val);
-      details.push({ attempt: i, before: res ? res.before : null, target: res ? res.target : null, inputToVisualMs: val, polls: res ? res.polls : null, timeout: !!(res && res.timeout) });
-    } catch (err) {
-      samples.push(null);
-      details.push({ attempt: i, inputToVisualMs: null, error: String(err && err.message ? err.message : err).slice(0, 300) });
+  const inFlight = [];
+  try {
+    for (let i = 0; i < count; i += 1) {
+      let guarded = null;
+      try {
+        // Attach a rejection handler in the same tick the evaluate is issued so a
+        // late CDP timeout (e.g. 12s Runtime.evaluate timeout on busy audit frames)
+        // can never become an unhandledRejection that crashes the runner process.
+        const pending = session.evaluateJson(buildInputLatencyPromiseExpression(arm), 12000);
+        guarded = Promise.resolve(pending).then(
+          (value) => ({ ok: true, value }),
+          (error) => ({ ok: false, error }),
+        );
+        inFlight.push(guarded);
+        await sleep(20);
+        await session.dispatchClick(BUTTON_CENTER.x, BUTTON_CENTER.y);
+        const settled = await guarded;
+        if (!settled.ok) throw settled.error;
+        const res = settled.value;
+        const val = res && typeof res.hitMs === 'number' && Number.isFinite(res.hitMs) ? res.hitMs : null;
+        samples.push(val);
+        details.push({ attempt: i, before: res ? res.before : null, target: res ? res.target : null, inputToVisualMs: val, polls: res ? res.polls : null, timeout: !!(res && res.timeout) });
+      } catch (err) {
+        samples.push(null);
+        details.push({ attempt: i, inputToVisualMs: null, error: String(err && err.message ? err.message : err).slice(0, 300) });
+      }
+      await sleep(80);
     }
-    await sleep(80);
+  } catch (err) {
+    details.push({ attempt: samples.length, inputToVisualMs: null, error: String(err && err.message ? err.message : err).slice(0, 300) });
+  } finally {
+    if (inFlight.length > 0) {
+      await Promise.allSettled(inFlight);
+    }
   }
   return { median: median(samples), samples, details };
+}
+
+export function buildStressShotName(fid, arm, runIdx, mode) {
+  const modeTag = String(mode || '').toLowerCase().indexOf('uncapped') >= 0 ? '-uncapped' : '';
+  return `${fid}-${arm}-${runIdx}${modeTag}.png`;
 }
 
 async function measureWindow(session, arm, opts) {
@@ -479,7 +503,7 @@ async function executeSingleRun(session, ctx) {
       ? win.probe.renderedTextAll.slice(0, 40000)
       : [];
 
-    const shotName = `${fid}-${arm}-${runMeta.runIdx}${mode === 'uncapped' ? '-uncapped' : ''}.png`;
+    const shotName = buildStressShotName(fid, arm, runMeta.runIdx, mode);
     const shotPath = path.join(opts.outDir, 'shots', shotName);
     let nonBlankRatio = null;
     let shotInfo = null;
