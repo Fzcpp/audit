@@ -62,6 +62,13 @@ const EDGE_KEBAB = Object.assign(Object.create(null), {
   left: 'safe-area-inset-left',
 });
 
+const EDGE_INSET_LABEL = Object.assign(Object.create(null), {
+  top: 'safeAreaInsets.top',
+  right: 'safeAreaInsets.right',
+  bottom: 'safeAreaInsets.bottom',
+  left: 'safeAreaInsets.left',
+});
+
 const UNCACHEABLE_RAW = Object.freeze({ uncacheable: true });
 const ZERO_INSETS = Object.freeze({ top: 0, right: 0, bottom: 0, left: 0 });
 
@@ -282,6 +289,10 @@ function readSafeAreaInsetMemoized(env, edge) {
 }
 
 function toFiniteNumber(value, label) {
+  if (typeof value === 'number') {
+    if (Number.isFinite(value)) return value;
+    throw new TypeError(`${label}: expected finite number, got ${String(value)}`);
+  }
   const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
   if (typeof n !== 'number' || !Number.isFinite(n)) {
     throw new TypeError(`${label}: expected finite number, got ${String(value)}`);
@@ -435,14 +446,14 @@ export function normalizeSafeAreaInsetsInput(input, windowHint) {
     source = input.safeArea;
   }
   for (const edge of SAFE_AREA_EDGES) {
-    const camel = `safeAreaInset${edge[0].toUpperCase()}${edge.slice(1)}`;
-    const kebab = `safe-area-inset-${edge}`;
+    const camel = EDGE_CAMEL[edge];
+    const kebab = EDGE_KEBAB[edge];
     let raw;
     if (hasOwn(source, edge) && source[edge] !== undefined) raw = source[edge];
     else if (hasOwn(source, camel) && source[camel] !== undefined) raw = source[camel];
     else if (hasOwn(source, kebab) && source[kebab] !== undefined) raw = source[kebab];
     else continue;
-    out[edge] = nonNegative(raw, `safeAreaInsets.${edge}`);
+    out[edge] = nonNegative(raw, EDGE_INSET_LABEL[edge]);
   }
   return out;
 }
@@ -824,13 +835,7 @@ export function resolveSafeAreaInsets(sources, width, height) {
 function normalizeInsetEdges(insets) {
   if (!insets || typeof insets !== 'object') return { top: 0, right: 0, bottom: 0, left: 0 };
   try {
-    const normalized = normalizeSafeAreaInsetsInput(insets);
-    return {
-      top: normalized.top,
-      right: normalized.right,
-      bottom: normalized.bottom,
-      left: normalized.left,
-    };
+    return normalizeSafeAreaInsetsInput(insets);
   } catch {
     return { top: 0, right: 0, bottom: 0, left: 0 };
   }
@@ -859,34 +864,48 @@ function copyViewportBase(viewport) {
  * fields (width/height/dpr/scrollX/scrollY) are preserved verbatim.
  */
 export function applySafeAreaInsetsToViewport(viewport, insets) {
-  const base = copyViewportBase(viewport);
+  const out = copyViewportBase(viewport);
   const live = normalizeInsetEdges(insets);
-  const merged = { top: live.top, right: live.right, bottom: live.bottom, left: live.left };
-  const own = readProp(base, 'safeAreaInsets');
+  const own = readProp(out, 'safeAreaInsets');
   if (own && typeof own === 'object' && !Array.isArray(own)) {
-    for (const edge of SAFE_AREA_EDGES) {
-      const value = readProp(own, edge);
-      if (typeof value === 'number' && Number.isFinite(value)) merged[edge] = value > 0 ? value : 0;
-    }
+    const t = readProp(own, 'top');
+    if (typeof t === 'number' && Number.isFinite(t)) live.top = t > 0 ? t : 0;
+    const r = readProp(own, 'right');
+    if (typeof r === 'number' && Number.isFinite(r)) live.right = r > 0 ? r : 0;
+    const b = readProp(own, 'bottom');
+    if (typeof b === 'number' && Number.isFinite(b)) live.bottom = b > 0 ? b : 0;
+    const l = readProp(own, 'left');
+    if (typeof l === 'number' && Number.isFinite(l)) live.left = l > 0 ? l : 0;
   }
-  const frozenInsets = Object.freeze(merged);
-  const flat = {
-    safeAreaInsets: frozenInsets,
-    safeAreaInsetTop: merged.top,
-    safeAreaInsetRight: merged.right,
-    safeAreaInsetBottom: merged.bottom,
-    safeAreaInsetLeft: merged.left,
-    'safe-area-inset-top': merged.top,
-    'safe-area-inset-right': merged.right,
-    'safe-area-inset-bottom': merged.bottom,
-    'safe-area-inset-left': merged.left,
-  };
-  const baseEnv = readProp(base, 'env');
-  const env = {
-    ...(baseEnv && typeof baseEnv === 'object' && !Array.isArray(baseEnv) ? baseEnv : {}),
-    ...flat,
-  };
-  return { ...base, ...flat, env };
+  const frozenInsets = Object.freeze(live);
+  const t = frozenInsets.top;
+  const r = frozenInsets.right;
+  const b = frozenInsets.bottom;
+  const l = frozenInsets.left;
+  const baseEnv = readProp(out, 'env');
+  const env = baseEnv && typeof baseEnv === 'object' && !Array.isArray(baseEnv)
+    ? { ...baseEnv }
+    : {};
+  env.safeAreaInsets = frozenInsets;
+  env.safeAreaInsetTop = t;
+  env.safeAreaInsetRight = r;
+  env.safeAreaInsetBottom = b;
+  env.safeAreaInsetLeft = l;
+  env['safe-area-inset-top'] = t;
+  env['safe-area-inset-right'] = r;
+  env['safe-area-inset-bottom'] = b;
+  env['safe-area-inset-left'] = l;
+  out.safeAreaInsets = frozenInsets;
+  out.safeAreaInsetTop = t;
+  out.safeAreaInsetRight = r;
+  out.safeAreaInsetBottom = b;
+  out.safeAreaInsetLeft = l;
+  out['safe-area-inset-top'] = t;
+  out['safe-area-inset-right'] = r;
+  out['safe-area-inset-bottom'] = b;
+  out['safe-area-inset-left'] = l;
+  out.env = env;
+  return out;
 }
 
 const SAFE_AREA_RESOLVE_ENTRY_POINTS = Object.freeze([
