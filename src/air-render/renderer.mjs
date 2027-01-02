@@ -776,25 +776,47 @@ function collectBuiltinUniformLocations(gl, program) {
   };
 }
 
-const DEFERRED_LINK_TIMEOUT_MS = 5000;
+// Deferred builtin program single-handle policy (ADR-037):
+// - within DEFERRED_LINK_TIMEOUT_MS (15000ms) and still linking: report 'pending'
+//   without touching the program so callers skip non-blockingly and keep the SAME handle;
+// - linkState 'failed', timeout budget exceeded, or ready handle yielding no program:
+//   release ownership once (cancel if not transferred) and throw typed fail-closed error
+//   (PROGRAM_LINK_FAILED / PROGRAM_LINK_TIMEOUT / PROGRAM_TAKE_FAILED) with cause.
+//   Never start a second compile/link on failure or timeout.
+const DEFERRED_LINK_TIMEOUT_MS = 15000;
+
+function deferredProgramError(code, message, cause) {
+  const err = new Error(message, cause === undefined ? undefined : { cause });
+  err.name = 'DeferredProgramError';
+  err.code = code;
+  return err;
+}
+
+function cancelDeferredHandle(handle) {
+  const internal = handle && handle[PARALLEL_LINK_INTERNAL_KEY];
+  const transferred = Boolean(internal && typeof internal.isProgramTransferred === 'function' && internal.isProgramTransferred());
+  if (!transferred && handle && typeof handle.cancel === 'function') handle.cancel();
+}
 
 function getDeferredLinkState(self) {
+  if (self._deferredProgramFailure) throw self._deferredProgramFailure;
   const handle = self._deferredProgramHandle;
   if (!handle) return 'none';
+  const internal = handle[PARALLEL_LINK_INTERNAL_KEY];
   let state = null;
-  try {
-    const internal = handle[PARALLEL_LINK_INTERNAL_KEY];
-    if (internal && typeof internal.linkState === 'function') {
-      state = internal.linkState();
-    } else if (internal && typeof internal.isDoneSettled === 'function' && internal.isDoneSettled()) {
-      state = 'ready';
-    }
-  } catch { state = null; }
+  if (internal && typeof internal.linkState === 'function') {
+    state = internal.linkState();
+  } else if (internal && typeof internal.isDoneSettled === 'function' && internal.isDoneSettled()) {
+    state = 'ready';
+  }
   if (state === 'ready' || state === 'failed') return state;
+  if (state !== null && state !== 'pending') {
+    throw deferredProgramError('PROGRAM_LINK_FAILED', `air-render: deferred program handle reported invalid linkState ${String(state)}`);
+  }
   if (typeof self._deferredProgramStartedAtMs !== 'number') {
     self._deferredProgramStartedAtMs = Date.now();
   } else if (Date.now() - self._deferredProgramStartedAtMs >= DEFERRED_LINK_TIMEOUT_MS) {
-    return 'failed';
+    return 'timeout';
   }
   return 'pending';
 }
@@ -802,9 +824,19 @@ function getDeferredLinkState(self) {
 function materializeDeferredBuiltinProgram(self) {
   const handle = self._deferredProgramHandle;
   if (!handle) return;
-  self._deferredProgramHandle = null;
   let prog = null;
   try {
+    const state = getDeferredLinkState(self);
+    if (state === 'pending') return;
+    if (state === 'timeout') {
+      throw deferredProgramError(
+        'PROGRAM_LINK_TIMEOUT',
+        `air-render: deferred builtin program link exceeded ${DEFERRED_LINK_TIMEOUT_MS}ms budget (no fallback compile)`,
+      );
+    }
+    if (state === 'failed') {
+      throw deferredProgramError('PROGRAM_LINK_FAILED', 'air-render: deferred builtin program link failed (no fallback compile)');
+    }
     if (typeof handle.takeProgram === 'function') prog = handle.takeProgram();
     if (!prog) {
       const internal = handle[PARALLEL_LINK_INTERNAL_KEY];
@@ -815,13 +847,35 @@ function materializeDeferredBuiltinProgram(self) {
     if (!prog && typeof handle.takePendingProgram === 'function') {
       prog = handle.takePendingProgram();
     }
-  } catch {
-    prog = null;
+    if (!prog) {
+      throw deferredProgramError('PROGRAM_LINK_FAILED', 'air-render: deferred builtin program handle produced no linked program (no fallback compile)');
+    }
+  } catch (err) {
+    self._deferredProgramHandle = null;
+    self._deferredProgramStartedAtMs = null;
+    const typed = err && (err.code === 'PROGRAM_LINK_FAILED' || err.code === 'PROGRAM_LINK_TIMEOUT' || err.code === 'PROGRAM_TAKE_FAILED')
+      ? err
+      : deferredProgramError(
+        'PROGRAM_TAKE_FAILED',
+        `air-render: deferred builtin program handle failed to yield program: ${err && err.message ? err.message : String(err)}`,
+        err,
+      );
+    self._deferredProgramFailure = typed;
+    try {
+      cancelDeferredHandle(handle);
+    } catch {
+      const wrapped = deferredProgramError(
+        typed.code,
+        `air-render: deferred builtin program failure cleanup failed: ${typed.message}`,
+        typed,
+      );
+      self._deferredProgramFailure = wrapped;
+      throw wrapped;
+    }
+    throw typed;
   }
-  if (!prog) {
-    try { if (typeof handle.cancel === 'function') handle.cancel(); } catch { /* best-effort */ }
-    prog = compileShaderProgram(self.gl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER);
-  }
+  self._deferredProgramHandle = null;
+  self._deferredProgramStartedAtMs = null;
   self.program = prog;
   self._uniforms = collectBuiltinUniformLocations(self.gl, prog);
   self._ownsProgram = true;
@@ -2057,6 +2111,7 @@ export class WebGL2InstancedRenderer {
       : null;
     this._deferredProgramHandle = deferredBuiltinHandle;
     this._deferredProgramStartedAtMs = deferredBuiltinHandle ? Date.now() : null;
+    this._deferredProgramFailure = null;
     this._prelinkedOwnership = deferredBuiltinHandle ? null : prelinkedOwnership;
     this._ownsProgram = deferredBuiltinHandle ? true : (prelinkedBuiltinProgram || !options.program);
     this._builtinShaderClipActive = Boolean(deferredBuiltinHandle)
@@ -2917,7 +2972,10 @@ export class WebGL2InstancedRenderer {
   }
 
   _useProgramTracked(program) {
-    if (this._deferredProgramHandle && getDeferredLinkState(this) !== 'pending') materializeDeferredBuiltinProgram(this);
+    if (this._deferredProgramHandle) {
+      if (getDeferredLinkState(this) === 'pending') return;
+      materializeDeferredBuiltinProgram(this);
+    }
     const gl = this.gl;
     if (program !== this._frameProgram) {
       gl.useProgram(program);
@@ -2938,7 +2996,7 @@ export class WebGL2InstancedRenderer {
   }
 
   _applyProgramUniforms() {
-    if (this._deferredProgramHandle) {
+    if (this._deferredProgramHandle || this._deferredProgramFailure) {
       if (getDeferredLinkState(this) === 'pending') return;
       materializeDeferredBuiltinProgram(this);
     }
@@ -3182,7 +3240,7 @@ export class WebGL2InstancedRenderer {
   beginFrame(options = {}) {
     if (this._disposed) throw new Error('air-render: renderer already disposed');
     let deferredPending = false;
-    if (this._deferredProgramHandle) {
+    if (this._deferredProgramHandle || this._deferredProgramFailure) {
       if (getDeferredLinkState(this) === 'pending') deferredPending = true;
       else materializeDeferredBuiltinProgram(this);
     }
@@ -3243,7 +3301,7 @@ export class WebGL2InstancedRenderer {
     this._uniformsDirty = true;
     this._foreignDirty = true;
     this.gl.viewport(0, 0, this.pixelWidth, this.pixelHeight);
-    if (this._deferredProgramHandle && this._inFrame) {
+    if (this._deferredProgramHandle || this._deferredProgramFailure) {
       if (getDeferredLinkState(this) === 'pending') return this;
       materializeDeferredBuiltinProgram(this);
     }
@@ -3909,7 +3967,7 @@ export class WebGL2InstancedRenderer {
   _drawInstanceRange(first, n, uploadData, clipTableRef, program, hasClipHint) {
     const gl = this.gl;
     const stride = INSTANCE_STRIDE_FLOATS;
-    if (this._deferredProgramHandle) {
+    if (this._deferredProgramHandle || this._deferredProgramFailure) {
       if (getDeferredLinkState(this) === 'pending') return;
       materializeDeferredBuiltinProgram(this);
     }
@@ -4422,7 +4480,7 @@ export class WebGL2InstancedRenderer {
     this._invalidateBufferBindingCache();
     this._uniformWriteCache.clear();
     if (this._disposed) throw new Error('air-render: renderer already disposed');
-    if (this._deferredProgramHandle) {
+    if (this._deferredProgramHandle || this._deferredProgramFailure) {
       if (getDeferredLinkState(this) === 'pending') return deferredDrawPendingSkipResult(planArg, packedArg);
       materializeDeferredBuiltinProgram(this);
     }
@@ -4964,42 +5022,48 @@ export class WebGL2InstancedRenderer {
 
   dispose() {
     if (this._disposed) return;
-    if (this._deferredProgramHandle) {
-      const pendingHandle = this._deferredProgramHandle;
-      this._deferredProgramHandle = null;
-      try { if (typeof pendingHandle.cancel === 'function') pendingHandle.cancel(); } catch { /* best-effort */ }
+    const pendingHandle = this._deferredProgramHandle;
+    this._deferredProgramHandle = null;
+    this._deferredProgramStartedAtMs = null;
+    try {
+      if (pendingHandle) cancelDeferredHandle(pendingHandle);
+    } finally {
+      disposeRendererResources(this);
     }
-    const gl = this.gl;
-    this._invalidateBufferBindingCache();
-    if (typeof gl.deleteVertexArray === 'function') gl.deleteVertexArray(this.vao);
-    if (typeof gl.deleteBuffer === 'function') {
-      gl.deleteBuffer(this.quadBuffer);
-      gl.deleteBuffer(this.instanceBuffer);
-    }
-    if (this._ownsProgram && this.program && (!this._prelinkedOwnership || this._prelinkedOwnership.deleted !== true)) {
-      if (this._prelinkedOwnership) {
-        try { this._prelinkedOwnership.deleted = true; } catch { /* best-effort token */ }
-      }
-      if (typeof gl.deleteProgram === 'function') gl.deleteProgram(this.program);
-    }
-    if (typeof gl.deleteTexture === 'function') {
-      if (this._defaultGradTexture) gl.deleteTexture(this._defaultGradTexture);
-      for (let i = 0; i < this._gradStateList.length; i += 1) {
-        const state = this._gradStateList[i];
-        if (state.texture) gl.deleteTexture(state.texture);
-        state.texture = null;
-      }
-      if (this._defaultClipTexture) gl.deleteTexture(this._defaultClipTexture);
-      for (let i = 0; i < this._clipStateList.length; i += 1) {
-        const clipState = this._clipStateList[i];
-        if (clipState.texture) gl.deleteTexture(clipState.texture);
-        clipState.texture = null;
-      }
-    }
-    this._gradStateList.length = 0;
-    this._clipStateList.length = 0;
-    this._disposed = true;
   }
+}
+
+function disposeRendererResources(self) {
+  const gl = self.gl;
+  self._invalidateBufferBindingCache();
+  if (typeof gl.deleteVertexArray === 'function') gl.deleteVertexArray(self.vao);
+  if (typeof gl.deleteBuffer === 'function') {
+    gl.deleteBuffer(self.quadBuffer);
+    gl.deleteBuffer(self.instanceBuffer);
+  }
+  if (self._ownsProgram && self.program && (!self._prelinkedOwnership || self._prelinkedOwnership.deleted !== true)) {
+    if (self._prelinkedOwnership) {
+      self._prelinkedOwnership.deleted = true;
+    }
+    if (typeof gl.deleteProgram === 'function') gl.deleteProgram(self.program);
+  }
+  if (typeof gl.deleteTexture === 'function') {
+    if (self._defaultGradTexture) gl.deleteTexture(self._defaultGradTexture);
+    for (let i = 0; i < self._gradStateList.length; i += 1) {
+      const state = self._gradStateList[i];
+      if (state.texture) gl.deleteTexture(state.texture);
+      state.texture = null;
+    }
+    if (self._defaultClipTexture) gl.deleteTexture(self._defaultClipTexture);
+    for (let i = 0; i < self._clipStateList.length; i += 1) {
+      const clipState = self._clipStateList[i];
+      if (clipState.texture) gl.deleteTexture(clipState.texture);
+      clipState.texture = null;
+    }
+  }
+  self._gradStateList.length = 0;
+  self._clipStateList.length = 0;
+  self._disposed = true;
 }
 
 export function createWebGL2Renderer(options) {

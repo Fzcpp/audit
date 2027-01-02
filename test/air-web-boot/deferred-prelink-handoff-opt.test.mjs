@@ -63,6 +63,7 @@ function instrumentSlowGateGl({ completionDefault = false, failFirstLink = false
   const deletedPrograms = [];
   const uniformQueries = [];
   let linkCount = 0;
+  let compileShaderCount = 0;
   let completionGate = completionDefault;
   let linkStatusQueries = 0;
   let linkSettled = false;
@@ -75,6 +76,11 @@ function instrumentSlowGateGl({ completionDefault = false, failFirstLink = false
     p.__deleteCalls = 0;
     programs.push(p);
     return p;
+  };
+  const origCompileShader = gl.compileShader.bind(gl);
+  gl.compileShader = (s) => {
+    compileShaderCount += 1;
+    return origCompileShader(s);
   };
   const origLinkProgram = gl.linkProgram.bind(gl);
   gl.linkProgram = (p) => {
@@ -132,6 +138,7 @@ function instrumentSlowGateGl({ completionDefault = false, failFirstLink = false
     deletedPrograms,
     uniformQueries,
     get linkCount() { return linkCount; },
+    get compileShaderCount() { return compileShaderCount; },
     get linkStatusQueries() { return linkStatusQueries; },
     get linkSettled() { return linkSettled; },
     openCompletion() { completionGate = true; },
@@ -302,14 +309,48 @@ test('(b) fast GPU link (first poll tick within budget): takes original takeProg
   assert.equal(rec.programs[0].__deleteCalls, 1, 'dispose deletes fast prelinked program once');
 });
 
-test('(c) slow link that later fails LINK_STATUS: deferred materialization falls back fail-open without crashing', async () => {
+test('(c) slow link that later fails LINK_STATUS: deferred materialization fails closed with typed error, single cleanup, zero fallback compile', async () => {
+  // c1: direct renderer path — failed handle cancelled/cleaned at most once, zero compileShader failed-linkState probe.
+  {
+    const gl = createMockGL2({});
+    const handle = {
+      cancelCalls: 0,
+      cancel() { this.cancelCalls += 1; },
+      takeProgram() { return null; },
+    };
+    handle[PARALLEL_LINK_INTERNAL] = Object.freeze({
+      linkState: () => 'failed',
+      isProgramTransferred: () => false,
+    });
+    const renderer = createWebGL2Renderer({ gl, width: 64, height: 64, [DEFERRED_HANDLE_KEY]: handle });
+    assert.throws(() => renderer.beginFrame(), (err) => {
+      assert.equal(err.name, 'DeferredProgramError');
+      assert.equal(err.code, 'PROGRAM_LINK_FAILED');
+      return true;
+    });
+    assert.equal(handle.cancelCalls, 1, 'failed deferred handle cancelled exactly once');
+    assert.equal(renderer._deferredProgramHandle, null);
+    assert.equal(renderer.program, null, 'no fallback program materialized');
+    assert.throws(() => renderer.drawPlan({ count: 2 }, { instanceCount: 2 }), (err) => err && err.code === 'PROGRAM_LINK_FAILED');
+    assert.equal(handle.cancelCalls, 1, 'repeated failure rethrow never cancels a second time');
+    renderer.dispose();
+    renderer.dispose();
+    assert.equal(handle.cancelCalls, 1, 'dispose after failure never double-cancels');
+    assert.equal(gl.callsOf('compileShader').length, 0, 'zero compileShader calls across failure and dispose');
+    assert.equal(gl.callsOf('linkProgram').length, 0, 'zero linkProgram calls across failure and dispose');
+  }
+
+  // c2: real boot deferred path — late LINK_STATUS failure surfaces fail-closed through boot.render and adapter-visible lastFrame.code,
+  // handle cleaned once (no extra cancel, no double delete), and ZERO compileShader/linkProgram after initial prelink.
   const rec = instrumentSlowGateGl({ completionDefault: false, failFirstLink: true });
-  const { boot } = bootReal(createAirGameBoot, rec.gl);
+  const { boot } = bootReal(createAirGameBoot, rec.gl, { throwOnFrameError: true });
   try {
     await boot.init();
     const renderer = boot.runtimeHandle.renderer;
     assert.equal(renderer.program, null, 'link still pending past budget, renderer deferred');
     assert.equal(rec.programs.length, 1);
+    assert.equal(rec.compileShaderCount, 2, 'only the initial prelink vs+fs compiled');
+    assert.equal(rec.linkCount, 1);
 
     rec.openCompletion();
     await waitUntil(() => rec.linkSettled || rec.deletedPrograms.length > 0);
@@ -317,21 +358,38 @@ test('(c) slow link that later fails LINK_STATUS: deferred materialization falls
     assert.equal(rec.programs[0].__deleteCalls, 1, 'failed early link deleted its temporary program once by finish');
     assert.equal(renderer.program, null, 'renderer did not auto-poll; still unmaterialized until first use');
 
-    renderer.beginFrame();
-    renderer.endFrame();
+    let caught = null;
+    try {
+      boot.render(64);
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught, 'boot.render threw fail-closed typed error when deferred link failed');
+    assert.equal(caught.name, 'AirWebBootError');
+    assert.equal(caught.code, 'PROGRAM_LINK_FAILED');
+    assert.equal(caught.details.deferredProgramCode, 'PROGRAM_LINK_FAILED');
+    assert.ok(caught.cause && caught.cause.code === 'PROGRAM_LINK_FAILED', 'typed AirWebBootError preserves cause to failing assembly frame result');
+    assert.equal(boot.lastFrame.rendered, false, 'failed deferred frame never marked rendered:true');
+    assert.equal(boot.lastFrame.code, 'PROGRAM_LINK_FAILED', 'boot.lastFrame.code carries typed fail-closed code for adapter failAdapter');
+    assert.ok(boot.errors.some((entry) => entry.phase === 'frame' && entry.code === 'PROGRAM_LINK_FAILED'), 'boot.errors records frame failure with typed code');
+    assert.equal(renderer.program, null, 'renderer.program remains null — no fail-open fallback program');
+    assert.equal(renderer._uniforms, null, 'uniform locations never queried for fallback program');
+    assert.equal(rec.programs.length, 1, 'no second WebGLProgram created after deferred link failure');
+    assert.equal(rec.compileShaderCount, 2, 'zero new compileShader after initial prelink compile');
+    assert.equal(rec.linkCount, 1, 'zero new linkProgram after initial prelink link');
 
-    assert.equal(rec.programs.length, 2, 'fail-open materialization compiled one fallback program after link failure');
-    assert.equal(rec.linkCount, 2, 'linkProgram ran once for failed early link and once for fallback compile');
-    assert.notEqual(renderer.program, rec.programs[0], 'renderer does not use failed program');
-    assert.equal(renderer.program, rec.programs[1], 'renderer uses fallback compiled program');
-    assert.deepEqual(Object.keys(renderer._uniforms).sort(), EXPECTED_UNIFORM_KEYS, 'fallback materialization populates _uniforms');
-    assert.equal(renderer._builtinShaderClipActive, true);
-    assert.equal(renderer._ownsProgram, true);
+    assert.throws(() => renderer.beginFrame(), (err) => err && err.code === 'PROGRAM_LINK_FAILED', 'renderer handle failure stays sticky');
+    assert.equal(rec.programs.length, 1);
+    assert.equal(rec.compileShaderCount, 2);
   } finally {
     boot.dispose();
+    boot.dispose();
   }
+  assert.equal(rec.programs.length, 1, 'dispose never creates a fallback program');
   assert.equal(rec.programs[0].__deleteCalls, 1, 'failed early program never deleted a second time');
-  assert.equal(rec.programs[1].__deleteCalls, 1, 'fallback program deleted once on dispose');
+  assert.equal(rec.deletedPrograms.length, 1, 'total deleted programs stays exactly 1');
+  assert.equal(rec.compileShaderCount, 2, 'dispose never compiles fallback shaders');
+  assert.equal(rec.linkCount, 1, 'dispose never links fallback program');
 });
 
 test('(d) ownership & teardown: dispose before materialization cancels pending handle without leaks; after materialization deletes exactly once even if cancel follows', async () => {
@@ -406,21 +464,23 @@ test('(d) ownership & teardown: dispose before materialization cancels pending h
     assert.equal(gl.callsOf('deleteProgram').length, 1, 'post-dispose cancel still never deletes transferred program');
   }
 
-  // d4: extreme stuck-driver guard: pending longer than 5000ms wall budget falls back fail-open.
+  // d4: extreme stuck-driver guard: pending longer than 15000ms wall budget fails closed with PROGRAM_LINK_TIMEOUT (never recompiles).
   {
     const gl = createMockGL2({});
     gl.getExtension = (name) => (name === 'KHR_parallel_shader_compile' ? { COMPLETION_STATUS_KHR } : null);
     gl.getProgramParameter = (p, pname) => (pname === COMPLETION_STATUS_KHR ? false : true);
-    const handle = startParallelProgramCompileLink(gl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER, { pollIntervalMs: 5 });
+    const handle = startParallelProgramCompileLink(gl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER, { pollIntervalMs: 5, timeoutMs: 60000 });
     const renderer = createWebGL2Renderer({ gl, width: 64, height: 64, [DEFERRED_HANDLE_KEY]: handle });
     assert.equal(renderer._deferredProgramStartedAtMs !== null, true);
-    renderer._deferredProgramStartedAtMs = Date.now() - 6000;
-    renderer.beginFrame();
-    renderer.endFrame();
-    assert.ok(renderer.program, 'timeout guard materializes a fallback program instead of skipping forever');
-    assert.equal(renderer._deferredProgramHandle, null);
+    renderer._deferredProgramStartedAtMs = Date.now() - 16000;
+    assert.throws(() => renderer.beginFrame(), (err) => err && err.name === 'DeferredProgramError' && err.code === 'PROGRAM_LINK_TIMEOUT');
+    assert.equal(renderer.program, null, 'timeout guard never materializes a fallback program');
+    assert.equal(renderer._deferredProgramHandle, null, 'timeout releases deferred handle once');
     renderer.dispose();
     handle.cancel();
+    assert.equal(gl.callsOf('deleteProgram').length, 1, 'timed-out temporary program deleted exactly once');
+    assert.equal(gl.callsOf('compileShader').length, 2, 'only initial prelink shaders compiled — zero timeout fallback compile');
+    assert.equal(gl.callsOf('linkProgram').length, 1, 'only initial prelink link posted — zero timeout fallback link');
   }
 });
 
@@ -443,10 +503,14 @@ test('(e) legacy adapter parallel-warmup bridge is removed and retained bridge p
   const gl = {
     VERTEX_SHADER: 0x8b31,
     FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
     LINK_STATUS: 0x8b82,
     createShader(type) { return { id: nextShaderId++, type }; },
     shaderSource(s, src) { shaderSrc.set(s.id, src); },
     compileShader() {},
+    getShaderParameter() { return true; },
+    getShaderInfoLog() { return ''; },
+    getProgramInfoLog() { return ''; },
     createProgram() { return { id: nextProgramId++, shaders: [] }; },
     attachShader(p, s) { p.shaders.push(s); },
     linkProgram(p) {
@@ -499,7 +563,7 @@ test('(e) legacy adapter parallel-warmup bridge is removed and retained bridge p
     }
     assert.equal(timerIds.size, 0, 'poll timer cleared once prewarm is ready');
     assert.equal(deletedShaders.length, 16, '16 temporary shaders released on ready');
-    assert.equal(deletedPrograms.length, 0, 'retained programs are not delete-on-finish');
+    assert.equal(deletedPrograms.length, 0, 'ready retained programs are not deleted before handoff or release');
 
     createCompositePrograms[Symbol.for('air.composite.startPrewarm')].release(gl);
     assert.equal(deletedPrograms.length, 8, 'releasing unconsumed prewarm refs cleans up all 8 retained programs');
@@ -633,6 +697,57 @@ test('(f) BASE_SHA oracle contrast + negative source mutations: blocking baselin
   assert.throws(() => {
     assert.equal(glMut.deleted.length, 0, 'mutant must fail no-delete-after-transfer invariant');
   }, assert.AssertionError);
+
+  // Source-level mutation negative on ADR-037 fail-closed deferred materialization:
+  // re-inserting a compileShaderProgram fallback when handle produced no program
+  // must be caught because zero fallback compile/link is allowed on failure.
+  const RENDERER_REL = 'src/air-render/renderer.mjs';
+  const rendererSource = readFileSync(path.join(REPO_ROOT, RENDERER_REL), 'utf8');
+  assert.equal(rendererSource.includes('\r'), false, 'renderer.mjs uses LF');
+  const mutRendererSource = replaceOnce(
+    rendererSource,
+    `    if (!prog) {
+      throw deferredProgramError('PROGRAM_LINK_FAILED', 'air-render: deferred builtin program handle produced no linked program (no fallback compile)');
+    }`,
+    `    if (!prog) {
+      prog = compileShaderProgram(self.gl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER);
+    }`,
+    'reinsert compileShaderProgram fallback on missing deferred program',
+  );
+  const rDir = mkdtempSync(path.join(tmpdir(), 'm1151-renderer-mut-'));
+  tempDirs.push(rDir);
+  const mutRendererFile = path.join(rDir, 'renderer-mut.mjs');
+  writeFileSync(mutRendererFile, mutRendererSource.replace(
+    /(from\s+)(['"])(\.\.?\/[^'"]+)\2/g,
+    (_m, prefix, _quote, spec) => `${prefix}'${pathToFileURL(path.join(path.dirname(path.join(REPO_ROOT, RENDERER_REL)), spec)).href}'`,
+  ), 'utf8');
+  const mutRendererMod = await import(pathToFileURL(mutRendererFile).href);
+  const makeMockHandle = () => {
+    const h = {
+      cancelCalls: 0,
+      cancel() { h.cancelCalls += 1; },
+      takeProgram() { return null; },
+    };
+    h[PARALLEL_LINK_INTERNAL] = Object.freeze({ linkState: () => 'ready', isProgramTransferred: () => false });
+    return h;
+  };
+  const realGl = createMockGL2({});
+  const realRenderer = createWebGL2Renderer({ gl: realGl, width: 64, height: 64, [DEFERRED_HANDLE_KEY]: makeMockHandle() });
+  assert.throws(() => realRenderer.drawPlan({ count: 1 }, { instanceCount: 1 }), (err) => err && err.code === 'PROGRAM_LINK_FAILED');
+  assert.equal(realGl.callsOf('compileShader').length, 0, 'real renderer never compiles fallback shader when handle yields no program');
+  realRenderer.dispose();
+
+  const mutGl = createMockGL2({});
+  const mutHandle = makeMockHandle();
+  const mutRenderer = mutRendererMod.createWebGL2Renderer({ gl: mutGl, width: 64, height: 64, [DEFERRED_HANDLE_KEY]: mutHandle });
+  const mutOut = mutRenderer.drawPlan({ count: 1, instances: new Float32Array(44) }, { instanceCount: 1, buffer: new Float32Array(44) });
+  assert.ok(mutRenderer.program, 'fallback-compile mutant creates a second program');
+  assert.ok(mutGl.callsOf('compileShader').length > 0, 'fallback-compile mutant runs compileShader');
+  assert.throws(() => {
+    assert.equal(mutGl.callsOf('compileShader').length, 0, 'mutant must fail zero-fallback-compile invariant');
+  }, assert.AssertionError);
+  void mutOut;
+  mutRenderer.dispose();
 
   void t;
 });

@@ -1621,6 +1621,7 @@ const PUBLISHED_RENDERED_RUNS_ACCESSOR = Object.freeze({
 
 const FAST_PRELINK_RACE_BUDGET_MS = 45;
 const DEFERRED_PROGRAM_HANDLE_KEY = Symbol.for('air.renderer.deferredProgramHandle');
+const DEFERRED_PROGRAM_ERROR_CODES = new Set(['PROGRAM_LINK_FAILED', 'PROGRAM_LINK_TIMEOUT', 'PROGRAM_TAKE_FAILED']);
 
 function racePrelinkFastBudget(donePromise, budgetMs = FAST_PRELINK_RACE_BUDGET_MS) {
   const scope = typeof globalThis !== 'undefined' ? globalThis : null;
@@ -1714,6 +1715,7 @@ export function createAirGameBoot(input = {}) {
   let prelinkedProgramForAssembly = null;
   let prelinkedProgramGl = null;
   let prelinkedOwnershipForAssembly = null;
+  let deferredProgramHandleForAssembly = null;
   // M990 letterbox sync state (see applyScreenCanvasSizing): the virtual
   // canvas that owns the shared screen canvas, its last known layout rect,
   // and the viewport-proxy markers. Null until a shared-GL WebGL2 canvas binds.
@@ -6677,6 +6679,12 @@ export function createAirGameBoot(input = {}) {
         presentError = null;
         throw err;
       }
+      if (assemblyResult && assemblyResult.error && DEFERRED_PROGRAM_ERROR_CODES.has(assemblyResult.code)) {
+        throw airWebBootError(assemblyResult.code, String(assemblyResult.error), {
+          cause: assemblyResult,
+          deferredProgramCode: assemblyResult.code,
+        });
+      }
       if (activeSceneFrame && activeSceneFrame.overlayLinkSkipped === true) {
         // Main builtin program is still linking on the GPU (KHR_parallel_shader_compile).
         // runGamePass / game rAF drain already ran this tick; defer the AIR overlay draw
@@ -6878,6 +6886,11 @@ export function createAirGameBoot(input = {}) {
     }
     if (prelinkedProgramForAssembly) {
       attempt('prelinkedProgram', releaseUnclaimedPrelinkedProgram);
+    }
+    if (deferredProgramHandleForAssembly) {
+      const deferredHandle = deferredProgramHandleForAssembly;
+      deferredProgramHandleForAssembly = null;
+      attempt('deferredProgramHandle', () => deferredHandle.cancel());
     }
     if (loop) {
       const activeLoop = loop;
@@ -8830,13 +8843,21 @@ export function createAirGameBoot(input = {}) {
             checkDisposed('assembly');
             throw airWebBootError(CODES.ASSEMBLY_FAILED, 'air-web-boot: early parallel shader link failed before assembly (no fallback compile)');
           } else {
-            // Slow GPU link still pending after budget: hand the live handle to
-            // the renderer via a Symbol key (invisible to Object.keys/JSON/spread
+            // Slow GPU link still pending after budget: hand single-handle ownership
+            // to the renderer via a Symbol key (invisible to Object.keys/JSON/spread
             // string filters, preserved by object spread into createWebGL2Renderer).
-            // `shaderWarmup` intentionally still references `refresh` so
-            // cleanupResources() can cancel an unclaimed link on teardown; once
-            // the renderer takes the program, handle.cancel() never deletes it.
+            // The renderer keeps this SAME handle while pending (non-blocking draw
+            // skip), materializes it once ready, and fails closed with a typed error
+            // (never a second compile/link) on link failure or timeout. Boot retains
+            // only a pre-assembly claim reference so a failed createAssembly cancels
+            // an unclaimed handle; once createAssembly resolves the renderer is sole
+            // owner and boot never cancels it again.
             if (rrPlain) {
+              deferredProgramHandleForAssembly = refresh;
+              if (shaderWarmup === refresh) {
+                shaderWarmup = null;
+                shaderWarmupGl = null;
+              }
               assemblyOptions.rendererOptions = {
                 ...(rr && typeof rr === 'object' ? rr : {}),
                 [DEFERRED_PROGRAM_HANDLE_KEY]: refresh,
@@ -8859,7 +8880,13 @@ export function createAirGameBoot(input = {}) {
       prelinkedProgramForAssembly = null;
       prelinkedProgramGl = null;
       prelinkedOwnershipForAssembly = null;
+      deferredProgramHandleForAssembly = null;
     } catch (err) {
+      if (deferredProgramHandleForAssembly) {
+        const deferredHandle = deferredProgramHandleForAssembly;
+        deferredProgramHandleForAssembly = null;
+        try { deferredHandle.cancel(); } catch { /* cleanup before typed rethrow */ }
+      }
       releaseUnclaimedPrelinkedProgram();
       if (isAirWebBootError(err)) throw err;
       const code = err && err.code === 'AIR_ASSEMBLY_SHAPER_REQUIRED' ? CODES.SHAPER_REQUIRED : CODES.ASSEMBLY_FAILED;
