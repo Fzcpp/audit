@@ -1976,12 +1976,152 @@ pub fn rule_dependency_flags(table: &RuleTable) -> RuleDependencyFlags {
     flags
 }
 
+/// Atomic non-inherited properties that are safe to edit inline on a node
+/// without invalidating descendants' computed styles, selector matches, or
+/// custom properties. Anything outside this narrow whitelist — custom
+/// properties (`--*`), `all`, shorthands like `font`/`border` that expand to
+/// inherited longhands, inherited properties, or CSS-wide keywords — keeps
+/// conservative downward propagation. Note: `visibility` is inherited and is
+/// deliberately NOT in this list.
+fn is_non_inherit_safe_prop(prop: &str) -> bool {
+    matches!(
+        prop,
+        "margin"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "width"
+            | "height"
+            | "min-width"
+            | "max-width"
+            | "min-height"
+            | "max-height"
+            | "padding"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "opacity"
+            | "left"
+            | "top"
+            | "right"
+            | "bottom"
+            | "z-index"
+            | "background-color"
+            | "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width"
+    )
+}
+
+/// Conservative rule-table query: any attribute selector means inline-style
+/// changes could participate in attribute matching (e.g. `[style*=...]`), so
+/// inline edits propagate instead of being treated as non-inherited-safe.
+pub(crate) fn rule_table_has_attr_selector(table: &RuleTable) -> bool {
+    table
+        .simples
+        .iter()
+        .any(|s| matches!(s, crate::apr1::Simple::Attr { .. }))
+}
+
+fn value_has_wide_keyword(v: &str) -> bool {
+    let low = v.to_ascii_lowercase();
+    low.contains("inherit") || low.contains("revert") || low.contains("unset")
+}
+
+/// CSS-wide keyword / `all` declarations in any rule or inline declaration
+/// read a parent's computed value (e.g. `margin-top: inherit`), which couples
+/// non-inherited computed values to the ancestor chain. When present the
+/// dirty path falls back to the full resolve so propagation stays exact.
+fn has_wide_inherit_declarations(table: &RuleTable, tree: &Tree) -> bool {
+    for node in &tree.nodes {
+        for (p, v, _) in &node.inline {
+            if normalize_property_name(p) == "all" || value_has_wide_keyword(v) {
+                return true;
+            }
+        }
+    }
+    for rule in &table.rules {
+        for d in &rule.decls {
+            if normalize_property_name(&table.string_lossy(d.prop)) == "all"
+                || value_has_wide_keyword(&table.string_lossy(d.value))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Propagation fingerprint of node `i`: content a descendant's cascade or a
+/// descendant selector match can consume. Changes here (selector identity,
+/// parent link, flags, pseudo bits, and every inline declaration that is not
+/// on the narrow non-inherited safe whitelist) allow the dirty-subset resolver
+/// to propagate invalidation down the subtree. A node whose inline edit stays
+/// inside the safe whitelist (e.g. `margin-top` on `#rows`) changes only its
+/// own `node_fp`, never this fingerprint, so its descendants are not
+/// re-resolved.
+pub(crate) fn stable_parent_fingerprints(tree: &Tree, has_attr_selector: bool) -> Vec<u64> {
+    tree.nodes
+        .iter()
+        .map(|n| {
+            let mut h = 0xcbf29ce484222325u64;
+            h = fnv_u32(h, n.parent.map(|p| p.wrapping_add(1)).unwrap_or(0));
+            h = fnv_u32(h, n.kind as u32);
+            h = fnv_u32(h, n.flags);
+            h = fnv_u32(h, n.pseudo_bits);
+            h = fnv_str(h, &n.tag);
+            h = fnv_str(h, &n.id);
+            h = fnv_str(h, &n.class_raw);
+            h = fnv_u32(h, n.classes.len() as u32);
+            for c in &n.classes {
+                h = fnv_str(h, c);
+            }
+            h = fnv_u32(h, n.attrs.len() as u32);
+            for (k, v) in &n.attrs {
+                h = fnv_str(h, k);
+                h = fnv_str(h, v);
+            }
+            h = fnv_str(h, n.pseudo.as_deref().unwrap_or(""));
+            let inline_mode_is_all_safe = !has_attr_selector && n.inline.iter().all(|(p, v, imp)| {
+                let norm = normalize_property_name(p);
+                let val = split_important(v, *imp).0;
+                !norm.starts_with("--")
+                    && norm != "all"
+                    && is_non_inherit_safe_prop(&norm)
+                    && !is_inherited_prop(&norm)
+                    && !value_has_wide_keyword(&val)
+                    && !val.to_ascii_lowercase().contains("var(")
+                    && !val.to_ascii_lowercase().contains("env(")
+            });
+            // When a node's inline declarations are ALL on the non-inherited
+            // safe whitelist, its inline styles cannot affect any descendant:
+            // encode an empty inline contribution regardless of safe values.
+            // Otherwise include every inline declaration so adding or removing
+            // a non-safe declaration always changes this fingerprint.
+            if !inline_mode_is_all_safe {
+            for (p, v, imp) in &n.inline {
+                let norm = normalize_property_name(p);
+                h = fnv_str(h, p);
+                h = fnv_str(h, &norm);
+                h = fnv_str(h, v);
+                h = fnv_u32(h, *imp as u32);
+            }
+            }
+            h
+        })
+        .collect()
+}
+
 /// Per-node cascade state from a successful resolve: matched rule lists and
-/// computed entries aligned with `tree.nodes`, plus the header and per-node
-/// input fingerprints they were computed against.
+/// computed entries aligned with `tree.nodes`, plus the header, per-node input
+/// fingerprints and per-node stable inheritance/selector fingerprints.
 pub(crate) struct ResolveCache {
     pub header: HeaderKey,
     pub node_fp: Vec<u64>,
+    pub stable_fp: Vec<u64>,
     pub matched: CascadeMatches,
     pub entries: Vec<Option<ComputedEntry>>,
 }
@@ -2131,34 +2271,55 @@ pub(crate) fn resolve_dirty_with_cache(
     if rule_dependency_flags(table).any() {
         return None;
     }
+    if has_wide_inherit_declarations(table, tree) {
+        return None;
+    }
     let node_count = tree.nodes.len();
     if cache.entries.len() != node_count
         || cache.matched.len() != node_count
         || cache.node_fp.len() != node_count
+        || cache.stable_fp.len() != node_count
     {
         return None;
     }
+    let has_attr_selector = rule_table_has_attr_selector(table);
     let current_fp = node_fingerprints(tree);
-    let mut invalid: Vec<bool> = vec![false; node_count];
+    let current_stable = stable_parent_fingerprints(tree, has_attr_selector);
+    // `self_seed[i]`: node i itself must be recomputed (hint-listed or its
+    // own input fingerprint changed). A seed no longer invalidates the whole
+    // subtree by itself.
+    let mut self_seed: Vec<bool> = vec![false; node_count];
     for &idx in dirty_indices {
         if (idx as usize) >= node_count {
             return None;
         }
-        invalid[idx as usize] = true;
+        self_seed[idx as usize] = true;
     }
     for i in 0..node_count {
         if current_fp[i] != cache.node_fp[i] {
-            invalid[i] = true;
+            self_seed[i] = true;
         }
-        if let Some(p) = tree.nodes[i].parent {
-            if invalid[p as usize] {
-                invalid[i] = true;
-            }
-        }
+    }
+    let mut invalid: Vec<bool> = vec![false; node_count];
+    let mut propagate: Vec<bool> = vec![false; node_count];
+    for i in 0..node_count {
+        let from_parent = tree.nodes[i]
+            .parent
+            .map(|p| propagate[p as usize])
+            .unwrap_or(false);
+        invalid[i] = self_seed[i] || from_parent;
+        // Descendants are re-resolved only when a node's selector-visible /
+        // inherited-input state changed (stable fingerprint) or when this node
+        // already received an ancestor propagation. Pure non-inherited inline
+        // edits (e.g. `margin-top`) and stale/hint-only seeds (e.g. scrollTop)
+        // recompute only this node's own row.
+        let prev_matches = current_stable[i] == cache.stable_fp[i];
+        propagate[i] = from_parent || !prev_matches;
     }
     let ResolveCache {
         header: _,
         node_fp: _,
+        stable_fp: _,
         mut matched,
         mut entries,
     } = cache;

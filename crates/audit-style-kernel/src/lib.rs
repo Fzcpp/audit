@@ -43,8 +43,8 @@ pub mod values;
 
 use apr1::{decode_apr1, Apr1Error};
 use cascade::{
-    header_key, node_fingerprints, resolve_all_full, resolve_dirty_with_cache, ResolveCache,
-    ResolveOutput,
+    header_key, node_fingerprints, resolve_all_full, resolve_dirty_with_cache,
+    rule_table_has_attr_selector, stable_parent_fingerprints, ResolveCache, ResolveOutput,
 };
 use side_tables::SideTables;
 use tree::{decode_tree, Tree};
@@ -226,9 +226,11 @@ impl KernelSession {
                 Err(_) => return STATUS_SIDE_ENCODE_FAILED,
             }
         };
+        let has_attr_selector = rule_table_has_attr_selector(table);
         self.dirty_cache = Some(ResolveCache {
             header: header_key(tree),
             node_fp: node_fingerprints(tree),
+            stable_fp: stable_parent_fingerprints(tree, has_attr_selector),
             matched: matched_per_node,
             entries,
         });
@@ -918,7 +920,8 @@ mod dirty_subset_tests {
     use super::*;
     use crate::abi::{air_style_resolve, air_style_session_free, air_style_session_new, register_rules_arena, set_tree_arena, set_tree_arena_or_packed, with_session_ref};
     use crate::cascade::{
-        header_key, node_fingerprints, resolve_all_full, resolve_dirty_with_cache, ResolveCache,
+        header_key, node_fingerprints, resolve_all_full, resolve_dirty_with_cache,
+        rule_table_has_attr_selector, stable_parent_fingerprints, ResolveCache,
     };
     use crate::tree::{
         encode_tree_with_context_for_test, KIND_DOCUMENT, KIND_ELEMENT,
@@ -1191,6 +1194,7 @@ mod dirty_subset_tests {
         let cache = ResolveCache {
             header: header_key(&tree1),
             node_fp: node_fingerprints(&tree1),
+            stable_fp: stable_parent_fingerprints(&tree1, rule_table_has_attr_selector(&table)),
             matched,
             entries,
         };
@@ -1209,6 +1213,7 @@ mod dirty_subset_tests {
         let cache = ResolveCache {
             header: header_key(&tree1),
             node_fp: node_fingerprints(&tree1),
+            stable_fp: stable_parent_fingerprints(&tree1, rule_table_has_attr_selector(&table)),
             matched,
             entries,
         };
@@ -1224,6 +1229,7 @@ mod dirty_subset_tests {
         let cache = ResolveCache {
             header: header_key(&tree1),
             node_fp: node_fingerprints(&tree1),
+            stable_fp: stable_parent_fingerprints(&tree1, rule_table_has_attr_selector(&table)),
             matched,
             entries,
         };
@@ -1271,6 +1277,10 @@ mod dirty_subset_tests {
             let cache = ResolveCache {
                 header: header_key(&tree1),
                 node_fp: node_fingerprints(&tree1),
+                stable_fp: stable_parent_fingerprints(
+                    &tree1,
+                    rule_table_has_attr_selector(&sibling_table),
+                ),
                 matched,
                 entries,
             };
@@ -1286,5 +1296,124 @@ mod dirty_subset_tests {
             let flags = crate::cascade::rule_dependency_flags(&empty);
             assert!(!flags.any());
         }
+    }
+
+    fn margin_tree(nodes: &[(i32, &str, &str, Vec<(&str, &str, bool)>)]) -> Vec<u8> {
+        let flags = TREE_FLAG_UA_DEFAULTS
+            | TREE_FLAG_SCHEMA_REV1
+            | TREE_FLAG_SCHEMA_REV2
+            | TREE_FLAG_SCHEMA_REV3;
+        let mut encoded: Vec<(i32, u8, u32, u32, &str, &str, &str, Vec<(&str, &str)>, Vec<(&str, &str, bool)>)> =
+            vec![(-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![])];
+        for (p, tag, cls, inl) in nodes {
+            encoded.push((*p, KIND_ELEMENT, 0, 0, tag, "", cls, vec![], inl.clone()));
+        }
+        encode_tree_with_context_for_test(1000.0, 800.0, 16.0, flags, None, None, &encoded, &[])
+    }
+
+    #[test]
+    fn non_inherited_margin_seed_does_not_propagate_to_descendants() {
+        let rules_bytes = table_of(&[
+            class_rule("parent", "margin-top", "4px", 0.0),
+            class_rule("child", "font-size", "12px", 1.0),
+        ]);
+        let table = crate::apr1::decode_apr1(&rules_bytes).expect("decode rules");
+        let base_nodes = vec![
+            (0, "DIV", "parent", vec![("margin-top", "2px", false)]),
+            (1, "DIV", "child", vec![]),
+            (2, "SPAN", "child", vec![]),
+        ];
+        let tree1 = crate::tree::decode_tree(&margin_tree(&base_nodes)).expect("tree1");
+        let mut next_nodes = base_nodes.clone();
+        next_nodes[0].3 = vec![("margin-top", "18px", false)];
+        let tree2 = crate::tree::decode_tree(&margin_tree(&next_nodes)).expect("tree2");
+
+        let (_, matched, entries) = resolve_all_full(&table, &tree1);
+        let cache = ResolveCache {
+            header: header_key(&tree1),
+            node_fp: node_fingerprints(&tree1),
+            stable_fp: stable_parent_fingerprints(&tree1, rule_table_has_attr_selector(&table)),
+            matched,
+            entries,
+        };
+        // Parent DIV is row 1 (row 0 is the document).
+        let sfp1 = stable_parent_fingerprints(&tree1, false);
+        let sfp2 = stable_parent_fingerprints(&tree2, false);
+        assert_eq!(sfp1[1], sfp2[1], "safe margin-top change must not change stable fingerprint");
+        assert_ne!(node_fingerprints(&tree1)[1], node_fingerprints(&tree2)[1]);
+
+        let (out_inc, _, entries_inc) =
+            resolve_dirty_with_cache(&table, &tree2, cache, &[1]).expect("dirty path");
+        let (out_full, _, entries_full) = resolve_all_full(&table, &tree2);
+        assert_eq!(out_inc.records, out_full.records);
+        assert_eq!(out_inc.errors, out_full.errors);
+        assert_eq!(out_inc.side_tables, out_full.side_tables);
+        assert_ne!(
+            out_inc.records[1],
+            resolve_all_full(&table, &tree1).0.records[1],
+            "parent DIV's own margin must be recomputed"
+        );
+        // Descendant computed entries remain identical to their cached baseline
+        // while the parent's own margin changed.
+        assert_eq!(
+            format!("{:?}", entries_inc[2].as_ref().unwrap().effective),
+            format!("{:?}", entries_full[2].as_ref().unwrap().effective)
+        );
+        assert_eq!(
+            entries_inc[1].as_ref().unwrap().effective.get("margin-top").map(|s| s.as_str()),
+            Some("18px")
+        );
+    }
+
+    #[test]
+    fn inherited_and_custom_property_changes_propagate_and_inherit_keyword_falls_back() {
+        let rules_bytes = table_of(&[
+            class_rule("parent", "color", "#112233", 0.0),
+            class_rule("child", "color", "var(--c, #445566)", 1.0),
+        ]);
+        let table = crate::apr1::decode_apr1(&rules_bytes).expect("decode rules");
+        let base_nodes = vec![
+            (0, "DIV", "parent", vec![("--c", "#111111", false), ("font-size", "12px", false)]),
+            (1, "DIV", "child", vec![]),
+            (2, "SPAN", "child", vec![]),
+        ];
+        let tree1 = crate::tree::decode_tree(&margin_tree(&base_nodes)).expect("tree1");
+        let mut next_nodes = base_nodes.clone();
+        next_nodes[0].3 = vec![("--c", "#ee3322", false), ("font-size", "20px", false)];
+        let tree2 = crate::tree::decode_tree(&margin_tree(&next_nodes)).expect("tree2");
+
+        let (_, matched, entries) = resolve_all_full(&table, &tree1);
+        let cache = ResolveCache {
+            header: header_key(&tree1),
+            node_fp: node_fingerprints(&tree1),
+            stable_fp: stable_parent_fingerprints(&tree1, rule_table_has_attr_selector(&table)),
+            matched,
+            entries,
+        };
+        let (out_inc, _, _) =
+            resolve_dirty_with_cache(&table, &tree2, cache, &[1]).expect("dirty path");
+        let (out_full, _, _) = resolve_all_full(&table, &tree2);
+        assert_eq!(out_inc.records, out_full.records);
+        assert_eq!(out_inc.errors, out_full.errors);
+        assert_eq!(out_inc.side_tables, out_full.side_tables);
+        assert_ne!(
+            out_inc.records[3],
+            resolve_all_full(&table, &tree1).0.records[3],
+            "grandchild must inherit the updated custom property / font size"
+        );
+
+        // `margin-top: inherit` anywhere on the tree falls back to full resolve.
+        let mut inh_nodes = base_nodes.clone();
+        inh_nodes[1].3 = vec![("margin-top", "inherit", false)];
+        let tree_inh = crate::tree::decode_tree(&margin_tree(&inh_nodes)).expect("tree inherit");
+        let (_, m2, e2) = resolve_all_full(&table, &tree_inh);
+        let cache2 = ResolveCache {
+            header: header_key(&tree_inh),
+            node_fp: node_fingerprints(&tree_inh),
+            stable_fp: stable_parent_fingerprints(&tree_inh, false),
+            matched: m2,
+            entries: e2,
+        };
+        assert!(resolve_dirty_with_cache(&table, &tree_inh, cache2, &[1]).is_none());
     }
 }
