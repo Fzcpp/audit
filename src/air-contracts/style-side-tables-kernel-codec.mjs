@@ -393,6 +393,10 @@ function cloneStyleCustomPropsResult(template) {
   };
 }
 
+const SST1_STRING_CHUNK_SIZE = 1024;
+
+const SST1_STRING_CHUNK_BUFFER = new Uint16Array(SST1_STRING_CHUNK_SIZE);
+
 class SstReader {
   constructor(bytes) {
     this.bytes = bytes;
@@ -456,14 +460,23 @@ class SstReader {
   }
 
   string() {
-    const units = this.u32();
-    this.ensure(units * 2);
+    const count = this.u32();
+    this.ensure(count * 2);
+    const view = this.view;
+    const start = this.offset;
     let out = '';
-    for (let i = 0; i < units; i += 1) {
-      const offset = this.offset + i * 2;
-      out += String.fromCharCode(this.bytes[offset] | (this.bytes[offset + 1] << 8));
+    let pos = start;
+    const end = start + count * 2;
+    const buf = SST1_STRING_CHUNK_BUFFER;
+    while (pos < end) {
+      const n = Math.min(SST1_STRING_CHUNK_SIZE, (end - pos) >>> 1);
+      for (let k = 0; k < n; k += 1) {
+        buf[k] = view.getUint16(pos + k * 2, true);
+      }
+      out += String.fromCharCode.apply(null, n === SST1_STRING_CHUNK_SIZE ? buf : buf.subarray(0, n));
+      pos += n * 2;
     }
-    this.offset += units * 2;
+    this.offset = end;
     return out;
   }
 
@@ -1641,6 +1654,8 @@ const STYLE_KERNEL_SCX1_MATH_PROPERTIES = Object.freeze([
   'width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight', 'left', 'right', 'top', 'bottom',
 ]);
 
+const STYLE_KERNEL_SCX1_F32_WORD_SLOTS = Object.freeze([6, 7, 8, 15, 16, 17, 21, 25, 26, 28, 30, 42, 43, 44, 45]);
+
 const STYLE_KERNEL_EXTRAS_EXPORTS = Object.freeze([
   'air_style_extras_count',
   'air_style_extras_ptr',
@@ -1675,6 +1690,10 @@ function scr1Error(message, details = {}) {
   return new StyleKernelError(`style kernel SCR1 raw custom-props table invalid: ${message}`, STYLE_KERNEL_ERROR.SCR1_INVALID, details);
 }
 
+const SCX_UTF8_CHUNK_UNITS = 1024;
+
+const SCX_UTF8_UNIT_BUFFER = new Uint16Array(SCX_UTF8_CHUNK_UNITS);
+
 /**
  * Strict UTF-8 decode of `bytes[start..start+length)` with an injectable error
  * factory (same RFC 3629 rules as `decodeSct1Utf8`: no BOM stripping, no
@@ -1682,14 +1701,27 @@ function scr1Error(message, details = {}) {
  * points above U+10FFFF fail closed).
  */
 function decodeScxUtf8(bytes, start, length, errorFactory) {
+  if (length === 0) return '';
   const end = start + length;
-  const chunks = [];
+  const units = SCX_UTF8_UNIT_BUFFER;
+  let result = '';
+  let count = 0;
   let i = start;
   while (i < end) {
     const b0 = bytes[i];
     if (b0 < 0x80) {
-      chunks.push(String.fromCharCode(b0));
-      i += 1;
+      const limit = SCX_UTF8_CHUNK_UNITS - count;
+      const runEnd = end - i < limit ? end : i + limit;
+      while (i < runEnd) {
+        const b = bytes[i];
+        if (b >= 0x80) break;
+        units[count++] = b;
+        i += 1;
+      }
+      if (count === SCX_UTF8_CHUNK_UNITS) {
+        result += String.fromCharCode.apply(null, units);
+        count = 0;
+      }
       continue;
     }
     let cp;
@@ -1753,15 +1785,23 @@ function decodeScxUtf8(bytes, start, length, errorFactory) {
         reason: 'utf8-surrogate',
       });
     }
+    if (count > SCX_UTF8_CHUNK_UNITS - 3) {
+      result += String.fromCharCode.apply(null, units.subarray(0, count));
+      count = 0;
+    }
     if (cp <= 0xffff) {
-      chunks.push(String.fromCharCode(cp));
+      units[count++] = cp;
     } else {
       const value = cp - 0x10000;
-      chunks.push(String.fromCharCode(0xd800 + (value >> 10), 0xdc00 + (value & 0x3ff)));
+      units[count++] = 0xd800 + (value >> 10);
+      units[count++] = 0xdc00 + (value & 0x3ff);
     }
     i += need + 1;
   }
-  return chunks.join('');
+  if (count > 0) {
+    result += String.fromCharCode.apply(null, units.subarray(0, count));
+  }
+  return result;
 }
 
 /**
@@ -1929,7 +1969,7 @@ function decodeStyleExtrasTableUncached(input) {
   }
 
   const rows = new Array(nodeCount);
-  const f32Offsets = [6, 7, 8, 15, 16, 17, 21, 25, 26, 28, 30, 42, 43, 44, 45];
+  const f32Offsets = STYLE_KERNEL_SCX1_F32_WORD_SLOTS;
   for (let i = 0; i < nodeCount; i += 1) {
     const base = rowsOffset + i * STYLE_KERNEL_SCX1_ROW_BYTES;
     const w = new Array(STYLE_KERNEL_SCX1_STRIDE_U32);
@@ -1987,7 +2027,8 @@ function decodeStyleExtrasTableUncached(input) {
         reason: 'reserved-nonzero',
       });
     }
-    for (const slot of f32Offsets) {
+    for (let s = 0; s < f32Offsets.length; s += 1) {
+      const slot = f32Offsets[s];
       if (!Number.isFinite(view.getFloat32(base + slot * 4, true))) {
         throw scx1Error(`row ${i} non-finite f32 at word ${slot}`, {
           row: i,
