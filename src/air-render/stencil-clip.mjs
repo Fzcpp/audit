@@ -74,11 +74,19 @@
  *   (`captureGlState`: COLOR_WRITEMASK, STENCIL_TEST/DEPTH_TEST/BLEND/CULL_FACE/
  *   SCISSOR_TEST enables, SCISSOR_BOX, STENCIL_WRITEMASK, STENCIL_FUNC/REF/VALUE_MASK,
  *   STENCIL_FAIL/PASS_DEPTH_FAIL/PASS_DEPTH_PASS, plus STENCIL_BACK_* when readable) and
- *   restores ALL of it in a `finally` block via explicit setters (getParameter/isEnabled
- *   are used when available; otherwise deterministic WebGL defaults are restored).
+ *   restores ALL of it on both success and exception paths via explicit setters
+ *   (getParameter/isEnabled are used when available; contexts without those optional
+ *   query methods restore deterministic WebGL defaults).
  *   During mask writes the module sets colorMask(false x4), disables DEPTH_TEST, BLEND,
  *   CULL_FACE and SCISSOR_TEST, and enables STENCIL_TEST. External Three.js stencil /
  *   depth / color state is never left corrupted.
+ *   ADR-037/038 fail-closed single path: exceptions from GL state writes/queries,
+ *   stencil-mask draws, enum descriptor reads or pre-normalized symbol getters are
+ *   NEVER swallowed and NEVER trigger unclipped/fallback drawing. They throw a typed
+ *   Error with `code: ERR_STENCIL_CLIP_GL_OPERATION_FAILED` and `cause` set to the
+ *   original exception, after restoring the captured GL stencil/color-mask state and
+ *   releasing snapshot slots. Callback errors from `drawSubtreeFn`/`drawContent` also
+ *   unwind stack and GL state via `try...finally` and propagate unchanged.
  *   push()/pop() restore the ambient state themselves; to draw clipped content between
  *   them call `prepareForContentDraw()` (applies STENCIL_TEST + EQUAL(activeMask) +
  *   stencilMask(0) on top of the ambient state and returns a descriptor with `restore()`)
@@ -86,8 +94,8 @@
  *   runs the callback, restores state and pops in `finally` even when the callback throws.
  *   `drawClipped(shape, drawContent)` is the single-level hot path: for an empty stack it
  *   captures the ambient state once for push + content overlay + pop/clear (instead of
- *   three snapshot/replay passes) and restores it once at the end; nested stacks fall back
- *   to the exact push/pop sequence. pop() leaves the parent's content stencil state
+ *   three snapshot/replay passes) and restores it once at the end; nested stacks use
+ *   the exact push/pop sequence. pop() leaves the parent's content stencil state
  *   applied while parent levels remain active, and restores the exact entry ambient
  *   snapshot once the stack becomes empty. M37: flattened triangle vertices and
  *   bounding-box quads are memoized (non-enumerable symbols) on the normalized geometry
@@ -127,6 +135,7 @@ export const STENCIL_CLIP_ERROR_CODES = Object.freeze({
   TRIANGULATION_FAILED: 'ERR_STENCIL_CLIP_TRIANGULATION_FAILED',
   STACK_UNDERFLOW: 'ERR_STENCIL_CLIP_STACK_UNDERFLOW',
   DEPTH_EXCEEDED: 'ERR_STENCIL_CLIP_DEPTH_EXCEEDED',
+  GL_OPERATION_FAILED: 'ERR_STENCIL_CLIP_GL_OPERATION_FAILED',
 });
 
 // M37: renderer-side clip-shape caches attach an already-normalized geometry
@@ -207,8 +216,8 @@ function immutableEnumValue(gl, key) {
   let desc;
   try {
     desc = Object.getOwnPropertyDescriptor(gl, key);
-  } catch {
-    return undefined;
+  } catch (err) {
+    throw clipGlError('Object.getOwnPropertyDescriptor', err);
   }
   if (desc !== undefined && 'value' in desc
     && desc.writable === false && desc.configurable === false
@@ -270,8 +279,8 @@ function safeGetParameter(gl, pname) {
   if (!gl || typeof gl.getParameter !== 'function' || pname === undefined || pname === null) return undefined;
   try {
     return gl.getParameter(pname);
-  } catch {
-    return undefined;
+  } catch (err) {
+    throw clipGlError('gl.getParameter', err);
   }
 }
 
@@ -311,6 +320,15 @@ function clipStateError(codeKey, message) {
   const code = STENCIL_CLIP_ERROR_CODES[codeKey];
   const err = new Error(`${code}: ${message}`);
   err.code = code;
+  return err;
+}
+
+function clipGlError(operation, cause) {
+  const code = STENCIL_CLIP_ERROR_CODES.GL_OPERATION_FAILED;
+  const detail = cause && typeof cause.message === 'string' ? `: ${cause.message}` : '';
+  const err = new Error(`${code}: ${operation} failed${detail}`);
+  err.code = code;
+  err.cause = cause;
   return err;
 }
 
@@ -354,8 +372,8 @@ function readEnabled(gl, key) {
     try {
       const value = gl.isEnabled(pname);
       if (typeof value === 'boolean') return value;
-    } catch {
-      // fall through to getParameter / default
+    } catch (err) {
+      throw clipGlError('gl.isEnabled', err);
     }
   }
   const viaParam = safeGetParameter(gl, pname);
@@ -1446,10 +1464,8 @@ function flattenTriangles(triangles) {
       o += 2;
     }
   }
-  if (triangles && typeof triangles === 'object') {
-    try {
-      Object.defineProperty(triangles, FLAT_TRIANGLES_CACHE, { value: out, enumerable: false, configurable: true });
-    } catch (_e) { /* frozen input: return the fresh array without memoization */ }
+  if (triangles && typeof triangles === 'object' && Object.isExtensible(triangles)) {
+    Object.defineProperty(triangles, FLAT_TRIANGLES_CACHE, { value: out, enumerable: false, configurable: true });
   }
   return out;
 }
@@ -1475,10 +1491,8 @@ function bboxQuadVertices(bounds) {
   out[9] = y1;
   out[10] = x;
   out[11] = y1;
-  if (bounds && typeof bounds === 'object') {
-    try {
-      Object.defineProperty(bounds, BBOX_QUAD_CACHE, { value: out, enumerable: false, configurable: true });
-    } catch (_e) { /* frozen bounds: return the fresh array without memoization */ }
+  if (bounds && typeof bounds === 'object' && Object.isExtensible(bounds)) {
+    Object.defineProperty(bounds, BBOX_QUAD_CACHE, { value: out, enumerable: false, configurable: true });
   }
   return out;
 }
@@ -1546,7 +1560,11 @@ export function createStencilClipStack(gl, options = {}) {
   function normalizeShapeOrThrow(shape) {
     if (triangulateOverride === null && shape !== null && typeof shape === 'object') {
       let pre;
-      try { pre = shape[STENCIL_CLIP_PRE_NORMALIZED]; } catch (_e) { pre = undefined; }
+      try {
+        pre = shape[STENCIL_CLIP_PRE_NORMALIZED];
+      } catch (err) {
+        throw clipGlError('shape[STENCIL_CLIP_PRE_NORMALIZED] read', err);
+      }
       if (pre !== undefined && pre !== null && typeof pre === 'object') return pre;
     }
     return normalizeClipShape(shape, normalizeOptions);
@@ -1573,8 +1591,19 @@ export function createStencilClipStack(gl, options = {}) {
   }
 
   function captureEntryState() {
-    if (entryState === null) entryState = acquireSnapshot(snapshotPool);
-    captureInto(entryState, gl);
+    if (entryState !== null) {
+      captureInto(entryState, gl);
+      return;
+    }
+    const slot = acquireSnapshot(snapshotPool);
+    let captured = false;
+    try {
+      captureInto(slot, gl);
+      captured = true;
+    } finally {
+      if (captured) entryState = slot;
+      else releaseSnapshot(snapshotPool, slot);
+    }
   }
 
   // Clear one level's stencil bit over its bounds. The caller has already applied the
@@ -1633,32 +1662,26 @@ export function createStencilClipStack(gl, options = {}) {
     const level = stencilLevel;
     const bit = 1 << level;
     const before = acquireSnapshot(snapshotPool);
-    captureInto(before, gl);
+    let keepEntrySnapshot = false;
     try {
-      applyMaskBuildState(gl);
-      clearBitRegion(level, bit, normalized.bounds, 'push');
-      call1(gl, 'stencilMask', bit);
-      call3(gl, 'stencilFunc', enumOf(gl, 'ALWAYS'), 0, 0);
-      const keep = enumOf(gl, 'KEEP');
-      call3(gl, 'stencilOp', keep, keep, enumOf(gl, 'INVERT'));
-      if (setClipScissor) setClipScissor(normalized.bounds.slice());
-      drawGeometry(flattenTriangles(normalized.triangles), enumOf(gl, 'TRIANGLES'));
-    } catch (err) {
+      captureInto(before, gl);
       try {
-        restoreGlState(gl, before);
+        applyMaskBuildState(gl);
+        clearBitRegion(level, bit, normalized.bounds, 'push');
+        call1(gl, 'stencilMask', bit);
+        call3(gl, 'stencilFunc', enumOf(gl, 'ALWAYS'), 0, 0);
+        const keep = enumOf(gl, 'KEEP');
+        call3(gl, 'stencilOp', keep, keep, enumOf(gl, 'INVERT'));
+        if (setClipScissor) setClipScissor(normalized.bounds.slice());
+        drawGeometry(flattenTriangles(normalized.triangles), enumOf(gl, 'TRIANGLES'));
       } finally {
-        releaseSnapshot(snapshotPool, before);
+        restoreGlState(gl, before);
       }
-      throw err;
+      keepEntrySnapshot = frames.length === 0;
+      if (keepEntrySnapshot) entryState = before;
+    } finally {
+      if (!keepEntrySnapshot) releaseSnapshot(snapshotPool, before);
     }
-    try {
-      restoreGlState(gl, before);
-    } catch (err) {
-      releaseSnapshot(snapshotPool, before);
-      throw err;
-    }
-    if (frames.length === 0) entryState = before;
-    else releaseSnapshot(snapshotPool, before);
     stencilLevelCount += 1;
     activeMask |= bit;
     const stored = {
@@ -1753,32 +1776,23 @@ export function createStencilClipStack(gl, options = {}) {
       };
     }
     const before = acquireSnapshot(snapshotPool);
-    captureInto(before, gl);
     try {
-      applyMaskBuildState(gl);
-      clearBitRegion(frame.level, frame.bit, frame.bounds, 'pop');
-    } catch (err) {
+      captureInto(before, gl);
       try {
-        restoreGlState(gl, before);
+        applyMaskBuildState(gl);
+        clearBitRegion(frame.level, frame.bit, frame.bounds, 'pop');
       } finally {
-        releaseSnapshot(snapshotPool, before);
+        restoreGlState(gl, before);
       }
-      throw err;
-    }
-    try {
-      restoreGlState(gl, before);
-    } catch (err) {
+    } finally {
       releaseSnapshot(snapshotPool, before);
-      throw err;
     }
-    releaseSnapshot(snapshotPool, before);
     frames.pop();
     stencilLevelCount -= 1;
     activeMask &= ~frame.bit;
     if (emptyDepth > 0) {
       applyEmptyContentOverlay(gl);
     } else if (activeMask !== 0) {
-      // Parent levels still active: leave GL in the parent's content stencil state.
       applyContentOverlay(gl, activeMask);
     } else {
       const restoreTarget = entryState;
@@ -1953,42 +1967,41 @@ export function createStencilClipStack(gl, options = {}) {
       normalizedList[0] = normalizeShapeOrThrow(shapeOrShapes);
     }
     const beforeState = acquireSnapshot(snapshotPool);
-    captureInto(beforeState, gl);
-    let pushedCount = 0;
-    let result;
-    let primaryError = null;
-    let cleanupError = null;
+    let capturedBefore = false;
     try {
-      for (let i = 0; i < normalizedList.length; i += 1) {
-        pushNormalized(normalizedList[i], true);
-        pushedCount += 1;
-      }
-      const descriptor = buildDescriptor();
+      captureInto(beforeState, gl);
+      capturedBefore = true;
+      let pushedCount = 0;
       try {
-        result = drawSubtreeFn(descriptor);
-      } finally {
-        restoreGlState(gl, beforeState);
-      }
-    } catch (err) {
-      primaryError = err;
-    } finally {
-      for (let i = pushedCount - 1; i >= 0; i -= 1) {
+        for (let i = 0; i < normalizedList.length; i += 1) {
+          pushNormalized(normalizedList[i], true);
+          pushedCount += 1;
+        }
+        const descriptor = buildDescriptor();
         try {
-          pop();
-        } catch (popErr) {
-          if (!cleanupError) cleanupError = popErr;
+          return drawSubtreeFn(descriptor);
+        } finally {
+          restoreGlState(gl, beforeState);
+        }
+      } finally {
+        try {
+          unwindPops(pushedCount);
+        } finally {
+          restoreGlState(gl, beforeState);
         }
       }
-      try {
-        restoreGlState(gl, beforeState);
-      } catch (restoreErr) {
-        if (!cleanupError) cleanupError = restoreErr;
-      }
-      releaseSnapshot(snapshotPool, beforeState);
+    } finally {
+      if (capturedBefore) releaseSnapshot(snapshotPool, beforeState);
     }
-    if (primaryError) throw primaryError;
-    if (cleanupError) throw cleanupError;
-    return result;
+  }
+
+  function unwindPops(count) {
+    if (count <= 0) return;
+    try {
+      pop();
+    } finally {
+      unwindPops(count - 1);
+    }
   }
 
   function getActiveMask() {
@@ -1998,7 +2011,7 @@ export function createStencilClipStack(gl, options = {}) {
   // Single-shape clipped draw with a single ambient-state capture for
   // push(mask clear + coverage) + content overlay + pop(clear), instead of
   // capturing/replaying a full GL snapshot for every phase. Only valid for a
-  // fresh (empty) stack; nested stacks fall back to the exact push/pop
+  // fresh (empty) stack; nested stacks use the exact push/pop
   // sequence so parent-level content overlays stay intact. Returns a push-like
   // result ({ mode: 'stencil' | 'fbo-overflow', depth, ... }); overflow never
   // touches GL or leaves a frame on the stack (net same as push + pop).
@@ -2053,23 +2066,24 @@ export function createStencilClipStack(gl, options = {}) {
     // descriptor slices it so callers never alias cached geometry.
     const bounds = normalized.bounds;
     const before = acquireSnapshot(snapshotPool);
-    captureTouchedInto(before, gl, setClipScissor !== null || clearStencilBit !== null);
+    let maskFailed = true;
     try {
-      applyMaskBuildState(gl);
-      clearBitRegion(level, bit, bounds, 'push');
-      call1(gl, 'stencilMask', bit);
-      call3(gl, 'stencilFunc', enumOf(gl, 'ALWAYS'), 0, 0);
-      const keep = enumOf(gl, 'KEEP');
-      call3(gl, 'stencilOp', keep, keep, enumOf(gl, 'INVERT'));
-      if (setClipScissor) setClipScissor(bounds.slice());
-      drawGeometry(flattenTriangles(normalized.triangles), enumOf(gl, 'TRIANGLES'));
-    } catch (err) {
+      captureTouchedInto(before, gl, setClipScissor !== null || clearStencilBit !== null);
       try {
-        restoreClipTouchedState(gl, before);
+        applyMaskBuildState(gl);
+        clearBitRegion(level, bit, bounds, 'push');
+        call1(gl, 'stencilMask', bit);
+        call3(gl, 'stencilFunc', enumOf(gl, 'ALWAYS'), 0, 0);
+        const keep = enumOf(gl, 'KEEP');
+        call3(gl, 'stencilOp', keep, keep, enumOf(gl, 'INVERT'));
+        if (setClipScissor) setClipScissor(bounds.slice());
+        drawGeometry(flattenTriangles(normalized.triangles), enumOf(gl, 'TRIANGLES'));
+        maskFailed = false;
       } finally {
-        releaseSnapshot(snapshotPool, before);
+        if (maskFailed) restoreClipTouchedState(gl, before);
       }
-      throw err;
+    } finally {
+      if (maskFailed) releaseSnapshot(snapshotPool, before);
     }
     stencilLevelCount = 1;
     activeMask |= bit;

@@ -53,17 +53,15 @@ const GL_CONSTANTS = Object.freeze({
 
 const FALLBACK = Object.freeze({ ...GL_CONSTANTS });
 
+const HOTPATH_BASELINE_COMMIT = 'ab8841a04ba8dea0a0abfa7f72010018c4ba61b2';
+
 function loadBaselineModule() {
-  try {
-    const source = execFileSync('git', ['show', 'HEAD:src/air-render/stencil-clip.mjs'], {
-      encoding: 'utf8',
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    const url = `data:text/javascript;base64,${Buffer.from(source, 'utf8').toString('base64')}`;
-    return import(url);
-  } catch {
-    return null;
-  }
+  const source = execFileSync('git', ['show', `${HOTPATH_BASELINE_COMMIT}:src/air-render/stencil-clip.mjs`], {
+    encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  const url = `data:text/javascript;base64,${Buffer.from(source, 'utf8').toString('base64')}`;
+  return import(url);
 }
 
 function snapshotArg(value) {
@@ -566,12 +564,8 @@ function mod_create(mod, gl) {
   return mod.createStencilClipStack(gl, { drawGeometry: () => {} });
 }
 
-test('M927 differential parity vs git HEAD baseline across mutable, frozen and optional-method mock GLs', async (t) => {
+test('M927 differential parity vs pinned baseline across mutable, frozen and optional-method mock GLs', async (t) => {
   const baseline = await loadBaselineModule();
-  if (!baseline) {
-    t.skip('git HEAD baseline unavailable in this checkout');
-    return;
-  }
   assert.deepEqual(Object.keys(currentMod).sort(), Object.keys(baseline).sort());
 
   const glVariants = [
