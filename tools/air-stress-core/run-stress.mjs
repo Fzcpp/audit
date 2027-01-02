@@ -23,7 +23,7 @@ import { acquireBrowserSlot, resolveChromePath } from '../air-demo/run-headless.
 import { DEFAULT_POLICY, WINDOW_VALID_REASONS, evaluateArmGate, evaluateScenarioGate, evaluateStressReport, evaluateProbeSnapshot, resolvePolicy } from './gate.mjs';
 import { buildAbSchedule, buildAbbaSchedule, computeWindowStats, median } from './metrics.mjs';
 import { ChromeSession } from './chrome-session.mjs';
-import { buildHostBaselineExpression, buildInputLatencyPromiseExpression, buildReadyProbeExpression, buildEndWindowExpression, buildScriptErrorDigestExpression } from './browser-probes.mjs';
+import { buildHostBaselineExpression, buildInputLatencyArmExpression, buildInputLatencyReadExpression, buildReadyProbeExpression, buildEndWindowExpression, buildScriptErrorDigestExpression } from './browser-probes.mjs';
 import { buildInstrumentationInitScript } from './inject-scripts.mjs';
 import { computeNonBlankRatio, parseCssRgb } from './png-nonblank.mjs';
 import { startStressServer, verifyServerRoutes } from './http-server.mjs';
@@ -299,39 +299,87 @@ async function readCurrentClicks(session, arm) {
   return isNum(v) ? v : null;
 }
 
-export async function runInputLatencySamples(session, arm, count = 3) {
+export async function runInputLatencySamples(session, arm, count = 3, options = {}) {
   const samples = [];
   const details = [];
   const inFlight = [];
+  const track = (p) => {
+    const guarded = Promise.resolve(p).then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error }),
+    );
+    inFlight.push(guarded);
+    return guarded;
+  };
+  const evalGuarded = (expr, timeoutMs) => track(Promise.resolve().then(() => session.evaluateJson(expr, timeoutMs)));
+  const clickGuarded = () => track(Promise.resolve().then(() => session.dispatchClick(BUTTON_CENTER.x, BUTTON_CENTER.y)));
+  const errMsg = (err) => String(err && err.message ? err.message : err).slice(0, 300);
+  const probeTimeoutMs = isNum(options.probeTimeoutMs) ? options.probeTimeoutMs : 8000;
+  const readTimeoutMs = isNum(options.readTimeoutMs) ? options.readTimeoutMs : 10000;
+  const readEvalTimeoutMs = isNum(options.readEvalTimeoutMs) ? options.readEvalTimeoutMs : 15000;
+  const interSleepMs = isNum(options.interSleepMs) ? options.interSleepMs : 80;
   try {
     for (let i = 0; i < count; i += 1) {
-      let guarded = null;
       try {
-        // Attach a rejection handler in the same tick the evaluate is issued so a
-        // late CDP timeout (e.g. 12s Runtime.evaluate timeout on busy audit frames)
-        // can never become an unhandledRejection that crashes the runner process.
-        const pending = session.evaluateJson(buildInputLatencyPromiseExpression(arm), 12000);
-        guarded = Promise.resolve(pending).then(
-          (value) => ({ ok: true, value }),
-          (error) => ({ ok: false, error }),
-        );
-        inFlight.push(guarded);
-        await sleep(20);
-        await session.dispatchClick(BUTTON_CENTER.x, BUTTON_CENTER.y);
-        const settled = await guarded;
-        if (!settled.ok) throw settled.error;
-        const res = settled.value;
-        const val = res && typeof res.hitMs === 'number' && Number.isFinite(res.hitMs) ? res.hitMs : null;
-        samples.push(val);
-        details.push({ attempt: i, before: res ? res.before : null, target: res ? res.target : null, inputToVisualMs: val, polls: res ? res.polls : null, timeout: !!(res && res.timeout) });
+        const armSettled = await evalGuarded(buildInputLatencyArmExpression(arm, { timeoutMs: probeTimeoutMs }), 10000);
+        const armRes = armSettled.ok ? armSettled.value : null;
+        if (armSettled.ok && armRes && armRes.armed === true) {
+          const clickSettled = await clickGuarded();
+          if (!clickSettled.ok) {
+            samples.push(null);
+            details.push({ attempt: i, inputToVisualMs: null, error: errMsg(clickSettled.error) });
+          } else {
+            const readSettled = await evalGuarded(buildInputLatencyReadExpression({ readTimeoutMs }), readEvalTimeoutMs);
+            if (!readSettled.ok) {
+              samples.push(null);
+              details.push({ attempt: i, inputToVisualMs: null, error: errMsg(readSettled.error) });
+            } else {
+              const res = readSettled.value;
+              const hit = res && typeof res.hitMs === 'number' && Number.isFinite(res.hitMs) ? res.hitMs : null;
+              const val = (hit !== null && !(res && res.timeout)) ? hit : null;
+              const targetVal = res
+                ? (res.targetClicks !== undefined && res.targetClicks !== null ? res.targetClicks : (res.target !== undefined ? res.target : null))
+                : null;
+              samples.push(val);
+              details.push({
+                attempt: i,
+                before: res && res.before !== undefined ? res.before : null,
+                target: targetVal,
+                inputToVisualMs: val,
+                polls: res && res.polls !== undefined ? res.polls : null,
+                timeout: !!(res && res.timeout),
+              });
+            }
+          }
+        } else {
+          await clickGuarded();
+          if (!armSettled.ok) {
+            samples.push(null);
+            details.push({ attempt: i, inputToVisualMs: null, error: errMsg(armSettled.error) });
+          } else if (armRes && (typeof armRes.hitMs === 'number' || armRes.timeout !== undefined || armRes.target !== undefined)) {
+            const val = (!armRes.timeout && typeof armRes.hitMs === 'number' && Number.isFinite(armRes.hitMs)) ? armRes.hitMs : null;
+            samples.push(val);
+            details.push({
+              attempt: i,
+              before: armRes.before !== undefined ? armRes.before : null,
+              target: armRes.target !== undefined ? armRes.target : null,
+              inputToVisualMs: val,
+              polls: armRes.polls !== undefined ? armRes.polls : null,
+              timeout: !!armRes.timeout,
+            });
+          } else {
+            samples.push(null);
+            details.push({ attempt: i, inputToVisualMs: null, timeout: false, error: 'input latency arm returned unexpected response' });
+          }
+        }
       } catch (err) {
         samples.push(null);
-        details.push({ attempt: i, inputToVisualMs: null, error: String(err && err.message ? err.message : err).slice(0, 300) });
+        details.push({ attempt: i, inputToVisualMs: null, error: errMsg(err) });
       }
-      await sleep(80);
+      if (interSleepMs > 0) await sleep(interSleepMs);
     }
   } catch (err) {
-    details.push({ attempt: samples.length, inputToVisualMs: null, error: String(err && err.message ? err.message : err).slice(0, 300) });
+    details.push({ attempt: samples.length, inputToVisualMs: null, error: errMsg(err) });
   } finally {
     if (inFlight.length > 0) {
       await Promise.allSettled(inFlight);
