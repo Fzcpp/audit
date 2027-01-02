@@ -317,6 +317,11 @@ export function isConicGradientLayer(layer) {
   return classifyBackgroundLayer(layer) === 'conic';
 }
 
+const CONIC_ANGLE_TOKEN_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/i;
+const CONIC_ANGLE_LOWER_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/;
+const VAR_CALL_TOKEN_RE = /^var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,\s*([\s\S]*?))?\s*\)$/i;
+const BG_REPEAT_SPLIT_RE = /\s+/;
+
 const BG_REPEAT_STYLES = new Set(['repeat', 'no-repeat', 'repeat-x', 'repeat-y', 'round', 'space']);
 const BG_REPEAT_AXIS_KEYWORDS = new Set(['repeat', 'no-repeat', 'round', 'space']);
 const BG_REPEAT_AXIS_CANONICAL = new Map([
@@ -341,7 +346,9 @@ export function normalizeBackgroundRepeatEntry(layer) {
     if (!layer || typeof layer !== 'object') return null;
     const fromString = (raw) => {
       if (typeof raw !== 'string') return null;
-      const tokens = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      const trimmed = raw.trim().toLowerCase();
+      if (!trimmed) return null;
+      const tokens = trimmed.split(BG_REPEAT_SPLIT_RE);
       if (tokens.length === 1) {
         if (tokens[0] === 'repeat-x') return { x: 'repeat', y: 'no-repeat' };
         if (tokens[0] === 'repeat-y') return { x: 'no-repeat', y: 'repeat' };
@@ -489,7 +496,7 @@ function paintableConicLayer(layer, vars) {
     if (typeof raw === 'number' && Number.isFinite(raw)) {
       angle = raw;
     } else if (typeof raw === 'string') {
-      const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/i.exec(raw.trim());
+      const match = CONIC_ANGLE_TOKEN_RE.exec(raw.trim());
       if (match) {
         const value = Number(match[1]);
         const unit = match[2].toLowerCase();
@@ -551,7 +558,7 @@ function concreteConicStopOffset(stop, vars) {
     if (typeof token !== 'string') return null;
     let text = token.trim();
     for (let depth = 0; depth < 8; depth += 1) {
-      const match = /^var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,\s*([\s\S]*?))?\s*\)$/i.exec(text);
+      const match = VAR_CALL_TOKEN_RE.exec(text);
       if (!match) return text;
       const raw = lookup(match[1]);
       if (raw === undefined || raw === null) {
@@ -571,7 +578,7 @@ function concreteConicStopOffset(stop, vars) {
       const n = Number(text.slice(0, -1));
       return Number.isFinite(n) ? n / 100 : null;
     }
-    const angle = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/.exec(text);
+    const angle = CONIC_ANGLE_LOWER_RE.exec(text);
     if (angle) {
       const value = Number(angle[1]);
       if (!Number.isFinite(value)) return null;

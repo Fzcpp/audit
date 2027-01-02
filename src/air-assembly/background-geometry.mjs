@@ -1285,10 +1285,14 @@ function materializeVarsForText(text, vars) {
 // `resolveVars`. Returns the substituted token text, or null when it is not a
 // bare var(), the variable is unset without a fallback, or substitution would
 // recurse. Plain values pass through unchanged.
+const CONIC_FROM_ANGLE_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/i;
+const CONIC_ANGLE_LOWER_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/;
+const VAR_PREFIX_RE = /^var\(/i;
+
 function substituteVarToken(token, vars) {
   if (typeof token !== 'string') return null;
   const text = token.trim();
-  if (!/^var\(/i.test(text)) return text;
+  if (!VAR_PREFIX_RE.test(text)) return text;
   const resolved = requireValueCoreAdapter('resolveVars').resolveVars(text, materializeVarsForText(text, vars));
   return typeof resolved === 'string' ? resolved.trim() : null;
 }
@@ -1323,7 +1327,7 @@ function conicStopOffset(stop, vars) {
       const n = numeric(Number(text.slice(0, -1)));
       return n === null ? null : n / 100;
     }
-    const angle = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/.exec(text);
+    const angle = CONIC_ANGLE_LOWER_RE.exec(text);
     if (angle) {
       const value = Number(angle[1]);
       if (!Number.isFinite(value)) return null;
@@ -1447,7 +1451,7 @@ export function conicProceduralParams(gradient, vars) {
       const fromRaw = safeGet(gradient, 'from').value;
       if (typeof fromRaw === 'string') {
         const substituted = substituteVarToken(fromRaw, vars);
-        const match = substituted === null ? null : /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/i.exec(substituted.trim());
+        const match = substituted === null ? null : CONIC_FROM_ANGLE_RE.exec(substituted.trim());
         if (match) {
           const value = Number(match[1]);
           if (Number.isFinite(value)) {
