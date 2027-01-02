@@ -62,12 +62,15 @@ function rawV2Words(record) {
   return null;
 }
 
-function recordBitsText(record) {
+function recordBitsTextInto(record, out) {
   const v2 = rawV2Words(record);
-  if (!v2) return 'rec-v1-unsupported';
-  let s = '';
-  for (let i = 0; i < V2_WORDS; i++) s += (v2[i] >>> 0).toString(36) + '.';
-  return s;
+  if (!v2) {
+    out.push('rec-v1-unsupported');
+    return;
+  }
+  for (let i = 0; i < V2_WORDS; i++) {
+    out.push((v2[i] >>> 0).toString(36), '.');
+  }
 }
 
 function scalarValue(v, depth) {
@@ -78,34 +81,56 @@ function scalarValue(v, depth) {
 }
 
 function scalarText(v, depth) {
-  if (v == null) return '';
+  const out = [];
+  scalarTextInto(v, depth, out);
+  return out.length === 0 ? '' : (out.length === 1 ? out[0] : out.join(''));
+}
+
+function scalarTextInto(v, depth, out) {
+  if (v == null) return;
   const t = typeof v;
-  if (t === 'string') return v;
-  if (t === 'number') return Number.isNaN(v) ? 'NaN' : String(v);
-  if (t === 'boolean' || t === 'bigint') return String(v);
-  if (t !== 'object') return '';
-  if (isStyleRecordLike(v)) return 'SR:' + recordBitsText(v) + '|' + styleFieldsPartsText(v);
+  if (t === 'string') { out.push(v); return; }
+  if (t === 'number') { out.push(Number.isNaN(v) ? 'NaN' : String(v)); return; }
+  if (t === 'boolean' || t === 'bigint') { out.push(String(v)); return; }
+  if (t !== 'object') return;
+  if (isStyleRecordLike(v)) {
+    out.push('SR:');
+    recordBitsTextInto(v, out);
+    out.push('|', styleFieldsPartsText(v));
+    return;
+  }
   if (ArrayBuffer.isView(v)) {
     const len = Math.min(v.length, 64);
-    let s = 'TA:';
-    for (let i = 0; i < len; i++) s += String(v[i]) + ',';
-    return s;
+    out.push('TA:');
+    for (let i = 0; i < len; i++) out.push(String(v[i]), ',');
+    return;
   }
   if (v instanceof ArrayBuffer || Object.prototype.toString.call(v) === '[object ArrayBuffer]') {
-    return 'AB:' + new Uint32Array(v, 0, Math.min(V2_WORDS, Math.floor(v.byteLength / 4))).join(',');
+    out.push('AB:', new Uint32Array(v, 0, Math.min(V2_WORDS, Math.floor(v.byteLength / 4))).join(','));
+    return;
   }
-  if (depth <= 0) return 'obj';
+  if (depth <= 0) { out.push('obj'); return; }
   if (Array.isArray(v)) {
-    let s = '[';
-    for (let i = 0; i < v.length && i < 64; i++) s += scalarText(v[i], depth - 1) + ',';
-    return s + ']';
+    out.push('[');
+    const n = v.length < 64 ? v.length : 64;
+    for (let i = 0; i < n; i++) {
+      scalarTextInto(v[i], depth - 1, out);
+      out.push(',');
+    }
+    out.push(']');
+    return;
   }
-  let s = '{';
+  out.push('{');
   try {
     const keys = Object.keys(v).sort();
-    for (let i = 0; i < keys.length && i < 64; i++) s += keys[i] + ':' + scalarText(safeGet(v, keys[i]), depth - 1) + ',';
-  } catch (_e) { return s + 'err'; }
-  return s + '}';
+    const n = keys.length < 64 ? keys.length : 64;
+    for (let i = 0; i < n; i++) {
+      out.push(keys[i], ':');
+      scalarTextInto(safeGet(v, keys[i]), depth - 1, out);
+      out.push(',');
+    }
+  } catch (_e) { out.push('err'); return; }
+  out.push('}');
 }
 
 function styleFieldsPartsText(source) {
@@ -114,21 +139,21 @@ function styleFieldsPartsText(source) {
   return parts.join('|');
 }
 
-const MARGIN_ALIAS_KEYS = [
+const MARGIN_ALIAS_KEYS = Object.freeze([
   'top', 'mt', 'marginTop', 'margin-top',
   'right', 'mr', 'marginRight', 'margin-right',
   'bottom', 'mb', 'marginBottom', 'margin-bottom',
   'left', 'ml', 'marginLeft', 'margin-left',
   'block-start', 'block-end', 'inline-start', 'inline-end', 'marginAll', 'margins',
-];
-const STYLE_DIRECT_KEYS = [
+]);
+const STYLE_DIRECT_KEYS = Object.freeze([
   'aspectRatio', 'aspect-ratio', 'verticalAlign', 'vertical-align',
   'textOverflow', 'text-overflow', 'alignSelf', 'align-self', 'alignContent', 'align-content',
   'order', 'tableLayout', 'table-layout', 'borderCollapse', 'border-collapse', 'borderSpacing',
   'border-spacing', 'captionSide', 'caption-side', 'emptyCells', 'empty-cells',
   'margin',
   ...MARGIN_ALIAS_KEYS,
-];
+]);
 const MARGIN_LOWER_KEYS = new Set([
   'margin', 'marginall',
   'top', 'mt', 'margintop', 'margin-top',
@@ -152,6 +177,9 @@ const MARGIN_KEY_MEMO_LIMIT = 512;
 const marginKeyMemo = new Map();
 function isMarginAliasKey(key) {
   if (MARGIN_KEY_EXACT.has(key)) return true;
+  return isMarginAliasKeySlow(key);
+}
+function isMarginAliasKeySlow(key) {
   let hit = marginKeyMemo.get(key);
   if (hit === undefined) {
     hit = MARGIN_LOWER_KEYS.has(key.trim().toLowerCase());
@@ -161,14 +189,14 @@ function isMarginAliasKey(key) {
   return hit;
 }
 
-const GP_PROPS = [
+const GP_PROPS = Object.freeze([
   'aspect-ratio', 'vertical-align', 'text-overflow', 'align-self', 'align-content', 'order',
   'table-layout', 'border-collapse', 'border-spacing', 'caption-side', 'empty-cells',
   'margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left',
-];
-const GP_SINK_KEYS = GP_PROPS.map((prop) => 'gp:' + prop);
+]);
+const GP_SINK_KEYS = Object.freeze(GP_PROPS.map((prop) => 'gp:' + prop));
 const RE_HAS_NON_WS = /\S/;
-const DEFAULT_RECORD_KEYS = ['styleRecord', 'record', 'style'];
+const DEFAULT_RECORD_KEYS = Object.freeze(['styleRecord', 'record', 'style']);
 function numEq(a, b) {
   return a === b || (Number.isNaN(a) && Number.isNaN(b));
 }
@@ -395,8 +423,6 @@ function styleFieldsPartsUncached(source, sink, depth) {
       const keys = Object.keys(source);
       for (let i = 0; i < keys.length; i++) {
         const key = keys[i];
-        const c0 = key.charCodeAt(0);
-        if (c0 >= 48 && c0 <= 57) continue;
         if (!isMarginAliasKey(key)) continue;
         const v = source[key];
         if (v === undefined || v === null || v === '') continue;
@@ -471,7 +497,53 @@ export function styleFieldsPartsSnapshot(source) {
 // entries edit, prototype patch or non-extensible target therefore
 // invalidates exactly like an uncached walker; no VStyleDeclaration template
 // cache entry can hide a changed cssText/getPropertyValue/ownKeys reading.
+function cmpPush2(sink, a, b) {
+  if (sink.bad) return;
+  const arr = sink.arr;
+  const i = sink.idx;
+  if (i + 2 > arr.length) { sink.bad = true; return; }
+  const x0 = arr[i];
+  if (x0 !== a && !(typeof x0 === 'number' && typeof a === 'number' && Number.isNaN(x0) && Number.isNaN(a))) {
+    sink.bad = true;
+    return;
+  }
+  const x1 = arr[i + 1];
+  if (x1 !== b && !(typeof x1 === 'number' && typeof b === 'number' && Number.isNaN(x1) && Number.isNaN(b))) {
+    sink.bad = true;
+    return;
+  }
+  sink.idx = i + 2;
+}
+
+function cmpPush3(sink, a, b, c) {
+  if (sink.bad) return;
+  const arr = sink.arr;
+  const i = sink.idx;
+  if (i + 3 > arr.length) { sink.bad = true; return; }
+  const x0 = arr[i];
+  if (x0 !== a && !(typeof x0 === 'number' && typeof a === 'number' && Number.isNaN(x0) && Number.isNaN(a))) {
+    sink.bad = true;
+    return;
+  }
+  const x1 = arr[i + 1];
+  if (x1 !== b && !(typeof x1 === 'number' && typeof b === 'number' && Number.isNaN(x1) && Number.isNaN(b))) {
+    sink.bad = true;
+    return;
+  }
+  const x2 = arr[i + 2];
+  if (x2 !== c && !(typeof x2 === 'number' && typeof c === 'number' && Number.isNaN(x2) && Number.isNaN(c))) {
+    sink.bad = true;
+    return;
+  }
+  sink.idx = i + 3;
+}
+
 function styleFieldsPartsFresh(source, sink, depth) {
+  if (Array.isArray(sink)) styleFieldsPartsFreshArray(source, sink, depth);
+  else styleFieldsPartsFreshCompare(source, sink, depth);
+}
+
+function styleFieldsPartsFreshArray(source, sink, depth) {
   if (source == null || depth > 3) return;
   if (typeof source === 'string') {
     if (source) sink.push('#css', source);
@@ -479,7 +551,7 @@ function styleFieldsPartsFresh(source, sink, depth) {
   }
   if (typeof source !== 'object') return;
   try {
-    for (let i = 0; i < STYLE_DIRECT_KEYS.length; i++) {
+    for (let i = 0; i < SF_DIRECT_COUNT; i++) {
       const key = STYLE_DIRECT_KEYS[i];
       const v = source[key];
       if (v === undefined || v === null || v === '') continue;
@@ -493,7 +565,7 @@ function styleFieldsPartsFresh(source, sink, depth) {
     }
     if (typeof source.getPropertyValue === 'function') {
       const gp = source.getPropertyValue;
-      for (let i = 0; i < GP_PROPS.length; i++) {
+      for (let i = 0; i < SF_GP_COUNT; i++) {
         try {
           const v = gp.call(source, GP_PROPS[i]);
           if (typeof v === 'string' && RE_HAS_NON_WS.test(v)) sink.push(GP_SINK_KEYS[i], v);
@@ -504,8 +576,6 @@ function styleFieldsPartsFresh(source, sink, depth) {
       const keys = Object.keys(source);
       for (let i = 0; i < keys.length; i++) {
         const key = keys[i];
-        const c0 = key.charCodeAt(0);
-        if (c0 >= 48 && c0 <= 57) continue;
         if (!isMarginAliasKey(key)) continue;
         const v = source[key];
         if (v === undefined || v === null || v === '') continue;
@@ -516,7 +586,55 @@ function styleFieldsPartsFresh(source, sink, depth) {
     } catch (_e) { /* ignore */ }
     const margins = source.margins;
     if (margins && typeof margins === 'object' && margins !== source) {
-      styleFieldsPartsFresh(margins, sink, depth + 1);
+      styleFieldsPartsFreshArray(margins, sink, depth + 1);
+    }
+  } catch (_e) { sink.push('#err'); }
+}
+
+function styleFieldsPartsFreshCompare(source, sink, depth) {
+  if (source == null || depth > 3) return;
+  if (typeof source === 'string') {
+    if (source) cmpPush2(sink, '#css', source);
+    return;
+  }
+  if (typeof source !== 'object') return;
+  try {
+    for (let i = 0; i < SF_DIRECT_COUNT; i++) {
+      const key = STYLE_DIRECT_KEYS[i];
+      const v = source[key];
+      if (v === undefined || v === null || v === '') continue;
+      const t = typeof v;
+      const val = t === 'string' || t === 'number' || t === 'boolean' ? v : scalarValue(v, 3);
+      if (val !== null && val !== undefined && val !== '') cmpPush2(sink, key, val);
+    }
+    const css = source.cssText;
+    if (typeof css === 'string') {
+      if (css) cmpPush2(sink, '#css', css);
+    }
+    if (typeof source.getPropertyValue === 'function') {
+      const gp = source.getPropertyValue;
+      for (let i = 0; i < SF_GP_COUNT; i++) {
+        try {
+          const v = gp.call(source, GP_PROPS[i]);
+          if (typeof v === 'string' && RE_HAS_NON_WS.test(v)) cmpPush2(sink, GP_SINK_KEYS[i], v);
+        } catch (_e) { /* ignore */ }
+      }
+    }
+    try {
+      const keys = Object.keys(source);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (!isMarginAliasKey(key)) continue;
+        const v = source[key];
+        if (v === undefined || v === null || v === '') continue;
+        const t = typeof v;
+        const val = t === 'string' || t === 'number' || t === 'boolean' ? v : scalarValue(v, 3);
+        if (val !== null && val !== undefined && val !== '') cmpPush2(sink, key, val);
+      }
+    } catch (_e) { /* ignore */ }
+    const margins = source.margins;
+    if (margins && typeof margins === 'object' && margins !== source) {
+      styleFieldsPartsFreshCompare(margins, sink, depth + 1);
     }
   } catch (_e) { sink.push('#err'); }
 }
@@ -750,10 +868,6 @@ export function createLayoutEngine(options = {}) {
     }
     return out;
   }
-  function fieldValue(v) {
-    return v == null || v === '' ? null : scalarValue(v, 3);
-  }
-
   const NODE_EXTRA_KEYS = [
     'pseudoAspectRatio', 'aspectRatio', 'pseudoVerticalAlign', 'verticalAlign',
     'pseudoMarginAuto', 'textOverflow', 'text-overflow',
@@ -893,56 +1007,72 @@ export function createLayoutEngine(options = {}) {
     return len;
   }
 
+  function pushExtras2(sink, k, v) {
+    if (Array.isArray(sink)) sink.push(k, v);
+    else cmpPush2(sink, k, v);
+  }
+
+  function pushExtras3(sink, tag, k, v) {
+    if (Array.isArray(sink)) sink.push(tag, k, v);
+    else cmpPush3(sink, tag, k, v);
+  }
+
+  function pushSvgExtraMap(sink, map) {
+    if (!map || typeof map !== 'object') return;
+    try {
+      if (map instanceof Map || typeof map.keys === 'function') {
+        for (const k of map.keys()) {
+          const lk = String(k).toLowerCase();
+          if (lk === 'viewbox' || lk === 'width' || lk === 'height') pushExtras3(sink, '#sm', lk, map.get(k));
+        }
+      } else {
+        const oks = Object.keys(map);
+        for (let oi = 0; oi < oks.length; oi++) {
+          const lk = String(oks[oi]).toLowerCase();
+          if (lk === 'viewbox' || lk === 'width' || lk === 'height') pushExtras3(sink, '#sm', lk, map[oks[oi]]);
+        }
+      }
+    } catch (_e) { /* ignore */ }
+  }
+
   function styleFieldsOfNodeExtras(node, parts) {
-    for (let i = 0; i < NODE_EXTRA_KEYS.length; i++) {
-      const v = fieldValue(node[NODE_EXTRA_KEYS[i]]);
-      if (v !== null && v !== undefined && v !== '') parts.push(AT_KEYS[i], v);
+    for (let i = 0, n = NODE_EXTRA_KEYS.length; i < n; i++) {
+      const raw = node[NODE_EXTRA_KEYS[i]];
+      if (raw === null || raw === undefined || raw === '') continue;
+      const v = scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') pushExtras2(parts, AT_KEYS[i], v);
     }
     const tag = node._tagLower || node.tagName || node.tag || node.localName || node.nodeName;
     const isSvg = typeof tag === 'string' && tag.length === 3 && tag.toLowerCase() === 'svg';
     const hasGetAttr = typeof node.getAttribute === 'function';
     if (isSvg && hasGetAttr) {
-      for (let i = 0; i < SVG_ATTR_NAMES.length; i++) {
+      for (let i = 0, n = SVG_ATTR_NAMES.length; i < n; i++) {
         const name = SVG_ATTR_NAMES[i];
         const v = node.getAttribute(name);
-        parts.push(SVG_ATTR_NAMES[i], v == null ? '' : String(v));
+        pushExtras2(parts, name, v == null ? '' : String(v));
       }
     }
     if (hasGetAttr) {
-      for (let i = 0; i < SPAN_ATTR_NAMES.length; i++) {
-        const v = node.getAttribute(SPAN_ATTR_NAMES[i]);
-        if (v !== null && v !== undefined && v !== '') parts.push(SPAN_ATTR_NAMES[i], v);
+      for (let i = 0, n = SPAN_ATTR_NAMES.length; i < n; i++) {
+        const name = SPAN_ATTR_NAMES[i];
+        const v = node.getAttribute(name);
+        if (v !== null && v !== undefined && v !== '') pushExtras2(parts, name, v);
       }
     }
     if (isSvg) {
-      const maps = [node._attrs, node.attributes];
-      for (let m = 0; m < 2; m++) {
-        const map = maps[m];
-        if (!map || typeof map !== 'object') continue;
-        try {
-          if (map instanceof Map || typeof map.keys === 'function') {
-            for (const k of map.keys()) {
-              const lk = String(k).toLowerCase();
-              if (lk === 'viewbox' || lk === 'width' || lk === 'height') parts.push('#sm', lk, map.get(k));
-            }
-          } else {
-            const oks = Object.keys(map);
-            for (let oi = 0; oi < oks.length; oi++) {
-              const lk = String(oks[oi]).toLowerCase();
-              if (lk === 'viewbox' || lk === 'width' || lk === 'height') parts.push('#sm', lk, map[oks[oi]]);
-            }
-          }
-        } catch (_e) { /* ignore */ }
-      }
+      const map0 = node._attrs;
+      const map1 = node.attributes;
+      pushSvgExtraMap(parts, map0);
+      pushSvgExtraMap(parts, map1);
     }
     const am = node.attributes;
     const am2 = node._attrs;
-    for (let m = 0; m < SPAN_MAP_KEYS.length; m++) {
+    for (let m = 0, n = SPAN_MAP_KEYS.length; m < n; m++) {
       const k = SPAN_MAP_KEYS[m];
       const v1 = am instanceof Map ? am.get(k) : am && typeof am === 'object' ? am[k] : undefined;
       const v2 = am2 instanceof Map ? am2.get(k) : am2 && typeof am2 === 'object' ? am2[k] : undefined;
-      if (v1 !== undefined && v1 !== null && v1 !== '') parts.push('#m1', k, v1);
-      if (v2 !== undefined && v2 !== null && v2 !== '') parts.push('#m2', k, v2);
+      if (v1 !== undefined && v1 !== null && v1 !== '') pushExtras3(parts, '#m1', k, v1);
+      if (v2 !== undefined && v2 !== null && v2 !== '') pushExtras3(parts, '#m2', k, v2);
     }
     return parts;
   }
@@ -1182,14 +1312,18 @@ export function createLayoutEngine(options = {}) {
   // Never stores external out/offset; hits verify all 128 (w[i] >>> 0) words before
   // writing outWords sequentially into out[offset..offset+127].
   const v2WordsFillCache = new WeakMap();
+  const V2_FILL_INVALID = new Uint32Array(V2_WORDS).fill(0xffffffff);
   function fillV2Words(out, offset, record) {
     // Mirrors rust-layout readV2Words acceptance: Uint32Array / {u32} /
     // ArrayBuffer / other integer views passing the rev 0 / 1 / 2 / 3 schema
     // grammar above. Returns false (zero-filled with 0xffffffff cells)
     // otherwise so a v2-only mutation that flips validity still misses
     // the cache.
+    const bulkOut = out instanceof Uint32Array && ArrayBuffer.isView(out)
+      && offset >= 0 && offset + V2_WORDS <= out.length;
     if (!record || typeof record !== 'object') {
-      for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
+      if (bulkOut) out.set(V2_FILL_INVALID, offset);
+      else for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
       return false;
     }
     try {
@@ -1201,34 +1335,59 @@ export function createLayoutEngine(options = {}) {
         w = new Uint32Array(record.buffer, record.byteOffset, V2_WORDS);
       }
       if (!w || w.length < V2_WORDS) {
-        for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
+        if (bulkOut) out.set(V2_FILL_INVALID, offset);
+        else for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
         return false;
       }
+      const genuineW = w instanceof Uint32Array && ArrayBuffer.isView(w);
       const cached = v2WordsFillCache.get(record);
       if (cached !== undefined) {
+        const src = cached.srcWords;
         let same = true;
-        for (let i = 0; i < V2_WORDS; i++) {
-          if ((w[i] >>> 0) !== cached.srcWords[i]) { same = false; break; }
+        if (genuineW) {
+          for (let i = 0; i < V2_WORDS; i++) {
+            if (w[i] !== src[i]) { same = false; break; }
+          }
+        } else {
+          for (let i = 0; i < V2_WORDS; i++) {
+            if ((w[i] >>> 0) !== src[i]) { same = false; break; }
+          }
         }
         if (same) {
-          const vals = cached.outWords;
-          for (let i = 0; i < V2_WORDS; i++) out[offset + i] = vals[i];
+          if (bulkOut) out.set(cached.outWords, offset);
+          else {
+            const vals = cached.outWords;
+            for (let i = 0; i < V2_WORDS; i++) out[offset + i] = vals[i];
+          }
           return cached.ok;
         }
       }
       const ok = v2SchemaAcceptable(w);
       const entry = cached || { srcWords: new Uint32Array(V2_WORDS), outWords: new Uint32Array(V2_WORDS), ok: false };
-      for (let i = 0; i < V2_WORDS; i++) {
-        const word = ok ? (w[i] >>> 0) : 0xffffffff;
-        out[offset + i] = word;
-        entry.srcWords[i] = w[i] >>> 0;
-        entry.outWords[i] = word;
+      if (genuineW) {
+        const src = entry.srcWords;
+        const dst = entry.outWords;
+        for (let i = 0; i < V2_WORDS; i++) {
+          const wi = w[i];
+          src[i] = wi;
+          dst[i] = ok ? wi : 0xffffffff;
+        }
+        if (bulkOut) out.set(dst, offset);
+        else for (let i = 0; i < V2_WORDS; i++) out[offset + i] = dst[i];
+      } else {
+        for (let i = 0; i < V2_WORDS; i++) {
+          const word = ok ? (w[i] >>> 0) : 0xffffffff;
+          out[offset + i] = word;
+          entry.srcWords[i] = w[i] >>> 0;
+          entry.outWords[i] = word;
+        }
       }
       entry.ok = ok;
       if (cached === undefined) v2WordsFillCache.set(record, entry);
       return ok;
     } catch (_e) {
-      for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
+      if (bulkOut) out.set(V2_FILL_INVALID, offset);
+      else for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
       return false;
     }
   }
