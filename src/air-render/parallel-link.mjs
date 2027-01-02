@@ -10,6 +10,9 @@
 // compile/link failure, timeout, cancel, hostile GL) resolves `done` to false
 // and never rejects.
 
+import { MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER } from './shaders.mjs';
+import { shaderSources as compositeShaderSources } from '../air-composite/blur.mjs';
+
 export const PARALLEL_LINK_DEFAULT_POLL_INTERVAL_MS = 25;
 export const PARALLEL_LINK_DEFAULT_TIMEOUT_MS = 12000;
 
@@ -176,8 +179,9 @@ function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opti
     ? Object.freeze({ done, cancel, getProgram, takeProgram })
     : Object.freeze({ done, cancel });
 
-  // Posting phase: synchronous, no STATUS queries, no extension lookup that
-  // could block; any thrown error cleans up and settles false.
+  // Posting phase: synchronous, no STATUS queries; KHR_parallel_shader_compile
+  // is enabled once before createShader so drivers compile/link off-thread.
+  // Any thrown error cleans up and settles false.
   try {
     if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) {
       finish(false);
@@ -192,6 +196,15 @@ function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opti
         finish(false);
         return handle;
       }
+    }
+    let ext = null;
+    try {
+      ext = typeof gl.getExtension === 'function' ? gl.getExtension('KHR_parallel_shader_compile') : null;
+    } catch {
+      ext = null;
+    }
+    if (ext && ext.COMPLETION_STATUS_KHR !== undefined && ext.COMPLETION_STATUS_KHR !== null) {
+      completionStatusPname = ext.COMPLETION_STATUS_KHR;
     }
     vs = gl.createShader(gl.VERTEX_SHADER);
     if (!vs) {
@@ -215,19 +228,57 @@ function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opti
     gl.attachShader(program, vs);
     gl.attachShader(program, fs);
     gl.linkProgram(program);
-    let ext = null;
-    try {
-      ext = typeof gl.getExtension === 'function' ? gl.getExtension('KHR_parallel_shader_compile') : null;
-    } catch {
-      ext = null;
-    }
-    if (ext && ext.COMPLETION_STATUS_KHR !== undefined && ext.COMPLETION_STATUS_KHR !== null) {
-      completionStatusPname = ext.COMPLETION_STATUS_KHR;
-    }
     startedAt = nowFn();
     schedule();
   } catch {
     finish(false);
   }
   return handle;
+}
+
+function collectAdapterWarmupProgramPairs() {
+  const s = compositeShaderSources || {};
+  const fsVertex = s.fullscreenVertex || s.vertex;
+  const pairs = [
+    [MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER],
+    [fsVertex, s.copyFragment],
+    [fsVertex, s.gaussianHorizontalFragment],
+    [fsVertex, s.gaussianVerticalFragment],
+    [fsVertex, s.dualKawaseDownFragment],
+    [fsVertex, s.dualKawaseUpFragment],
+    [fsVertex, s.backdropCompositeFragment],
+    [s.groupLayerVertex, s.groupLayerFragment],
+    [fsVertex, s.shadowFragment],
+  ];
+  return pairs.filter((pair) => typeof pair[0] === 'string' && pair[0] !== '' && typeof pair[1] === 'string' && pair[1] !== '');
+}
+
+function startAdapterParallelProgramWarmup(gl, options) {
+  const handles = [];
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return handles;
+  const pairs = collectAdapterWarmupProgramPairs();
+  for (let i = 0; i < pairs.length; i += 1) {
+    try {
+      handles.push(startParallelProgramLinkWarmup(gl, pairs[i][0], pairs[i][1], options));
+    } catch {
+      // fail-open per pair
+    }
+  }
+  return handles;
+}
+
+const ADAPTER_WARMUP_BRIDGE_KEY = typeof Symbol === 'function' && typeof Symbol.for === 'function'
+  ? Symbol.for('air.adapter.parallel-warmup')
+  : null;
+if (ADAPTER_WARMUP_BRIDGE_KEY && typeof globalThis !== 'undefined') {
+  try {
+    Object.defineProperty(globalThis, ADAPTER_WARMUP_BRIDGE_KEY, {
+      value: Object.freeze({ startAdapterParallelProgramWarmup }),
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  } catch {
+    // non-extensible globalThis: adapter fail-opens without warmup bridge
+  }
 }
