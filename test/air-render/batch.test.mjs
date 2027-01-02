@@ -80,9 +80,9 @@ test('batches split on texture page change and never merge non-adjacent pages (o
   const specs = pages.map((p, i) => ({ kind: 1, x: i * 10, y: 0, w: 5, h: 5, texturePage: p }));
   const raw = makeRawInstances(specs);
   const g = groupInstances(raw, specs.length, { textures: ['texA', 'texB'] });
-  assert.equal(g.drawCalls, 4);
-  assert.deepEqual(g.batches.map((x) => [x.texturePage, x.count]), [[0, 2], [1, 1], [0, 2], [1, 2]]);
-  assert.deepEqual(g.batches.map((x) => x.texture), ['texA', 'texB', 'texA', 'texB']);
+  assert.equal(g.drawCalls, 1, 'non-textured BOX instances merge across texture pages');
+  assert.deepEqual(g.batches.map((x) => [x.texturePage, x.count]), [[-1, specs.length]]);
+  assert.equal(g.batches[0].firstInstance, 0);
 
   const b = new RenderBatcher();
   const res = b.batch(raw, { textures: ['texA', 'texB'] });
@@ -90,6 +90,11 @@ test('batches split on texture page change and never merge non-adjacent pages (o
   const xs = [];
   for (let i = 0; i < res.instanceCount; i += 1) xs.push(res.instances[i * INSTANCE_STRIDE_FLOATS + off]);
   assert.deepEqual(xs, specs.map((_, i) => i * 10), 'layering/draw order must never be reordered');
+  assert.equal(res.instanceCount, specs.length, 'merged batches keep total instance count unchanged');
+
+  const texturedSpecs = pages.map((p, i) => ({ kind: RENDER_KIND.TEXTURE_QUAD, x: i * 10, y: 0, w: 5, h: 5, texturePage: p }));
+  const tg = groupInstances(makeRawInstances(texturedSpecs), texturedSpecs.length, { textures: ['texA', 'texB'] });
+  assert.deepEqual(tg.batches.map((x) => [x.texturePage, x.count]), [[0, 2], [1, 1], [0, 2], [1, 2]], 'textured quads still split on texture page change');
 });
 
 test('without textures table, raw instances still split on texOrAtlasPage param changes', () => {
@@ -274,8 +279,8 @@ test('RenderBatcher streaming push + build produces identical batches and reuses
   b.push({ kind: 1, x: 2, w: 10, h: 10, texturePage: 0 });
   b.push({ kind: 1, x: 3, w: 10, h: 10, texturePage: 1 });
   const r1 = b.build({ textures: ['a', 'b'] });
-  assert.equal(r1.drawCalls, 2);
-  assert.deepEqual(r1.batches.map((x) => x.count), [2, 1]);
+  assert.equal(r1.drawCalls, 1);
+  assert.deepEqual(r1.batches.map((x) => x.count), [3]);
   const firstBatchObj = r1.batches[0];
 
   b.reset();
