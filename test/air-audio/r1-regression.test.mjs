@@ -36,17 +36,22 @@ test('P2-1 installOn throws INVALID_WINDOW when AudioContext cannot stick', () =
   shim2.dispose();
 });
 
-test('P2-1 installOn defineProperty fallback wires a getter-only style window', () => {
+test('P2-1 installOn fails closed without defineProperty fallback on getter-only window (ADR-037)', () => {
   const { shim } = makeShim();
   const win = {};
+  const getterFn = () => undefined;
   Object.defineProperty(win, 'AudioContext', {
-    get() { return undefined; }, configurable: true, enumerable: true,
+    get: getterFn, configurable: true, enumerable: true,
   });
-  const handle = shim.installOn(win);
-  assert.equal(win.AudioContext, shim.AudioContext);
-  assert.equal(win.webkitAudioContext, shim.AudioContext);
-  assert.equal(shim.diagnostics().installed, true);
-  handle.uninstall();
+  assert.throws(() => shim.installOn(win), (err) => {
+    assert.ok(hasCode(CODES.INVALID_WINDOW)(err));
+    assert.ok(err.cause instanceof TypeError, 'original assignment TypeError preserved on cause');
+    return true;
+  });
+  const desc = Object.getOwnPropertyDescriptor(win, 'AudioContext');
+  assert.equal(desc.get, getterFn, 'original getter untouched (no defineProperty fallback)');
+  assert.equal(win.AudioContext, undefined);
+  assert.equal(shim.diagnostics().installed, false);
   shim.dispose();
 });
 
