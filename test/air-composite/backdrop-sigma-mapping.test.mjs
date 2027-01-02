@@ -255,7 +255,7 @@ test('m985: apply() preserves TEXTURE1 caller state around the source clamp (P1-
   assert.deepEqual(env.errors, []);
 });
 
-test('m985: clampSourceTextureToEdge is a no-op (false) for missing/hostile textures and never throws', () => {
+test('m985: clampSourceTextureToEdge is a no-op (false) for missing textures and propagates hostile getter errors after restoring state', () => {
   const env = createMockGL();
   assert.equal(clampSourceTextureToEdge(env.gl, null), false);
   assert.equal(clampSourceTextureToEdge(env.gl, undefined), false);
@@ -264,11 +264,13 @@ test('m985: clampSourceTextureToEdge is a no-op (false) for missing/hostile text
   const hostile = new Proxy({}, {
     get() { throw new Error('hostile texture getter'); },
   });
-  // Proxy throws on property reads inside the mock bindTexture — the helper
-  // must swallow and restore, returning false rather than propagating.
-  let result;
-  assert.doesNotThrow(() => { result = clampSourceTextureToEdge(env.gl, hostile); });
-  assert.equal(result, false);
+  const activeBefore = env.state.activeTexture;
+  assert.throws(
+    () => clampSourceTextureToEdge(env.gl, hostile),
+    (err) => err instanceof Error && /hostile texture getter/.test(String(err.message)),
+    'hostile texture getter error propagates instead of being swallowed',
+  );
+  assert.equal(env.state.activeTexture, activeBefore, 'active texture unit restored in finally');
 });
 
 test('m985: sourceValidRect/sourceUvRect pin the snapshot sub-rect; absent sizes fall back to full texture', () => {
@@ -361,9 +363,14 @@ test('m985: NaN blur radius fails closed structured (INVALID_ITEM) with zero exe
   const spy = makeSpy();
   const pass = createBackdropBlurPass({ gl: createMockGL().gl, blur: spy });
   for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, 'abc']) {
-    const res = pass.apply([makeItem({ blur: bad })], { throwOnError: false, viewport: [0, 0, 400, 300] });
-    assert.equal(res.ok, false, `blur=${String(bad)}`);
-    assert.equal(res.code, BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM);
+    assert.throws(
+      () => pass.apply([makeItem({ blur: bad })], { throwOnError: false, viewport: [0, 0, 400, 300] }),
+      (err) => err
+        && err.name === 'BackdropBlurPassError'
+        && err instanceof RangeError
+        && err.code === BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+      `blur=${String(bad)} throws typed INVALID_ITEM`,
+    );
   }
   assert.equal(spy.calls.length, 0);
   assert.throws(
@@ -398,16 +405,19 @@ test('m985: missing/hostile backdrop handles never throw bare TypeErrors out of 
   assert.equal(resPrim.items[0].sourceTextureClamped, false, 'primitive texture was never clamped');
   assert.deepEqual(env.errors, []);
 
-  // Proxy-hostile sourceTexture: same tolerance, same honest false.
+  // Proxy-hostile sourceTexture: ADR-037 fail-closed throws typed pass error with cause.
   const hostile = new Proxy({}, {
     get() { throw new Error('hostile texture getter'); },
   });
-  let resHostile;
-  assert.doesNotThrow(() => {
-    resHostile = pass.apply([makeItem({ blur: 4 })], { viewport: [0, 0, 400, 300], sourceTexture: hostile });
-  });
-  assert.equal(resHostile.ok, true);
-  assert.equal(resHostile.items[0].sourceTextureClamped, false, 'hostile texture was never clamped');
+  assert.throws(
+    () => pass.apply([makeItem({ blur: 4 })], { viewport: [0, 0, 400, 300], sourceTexture: hostile }),
+    (err) => err
+      && err.name === 'BackdropBlurPassError'
+      && err.code === BACKDROP_BLUR_ERROR_CODES.PASS_FAILED
+      && err.cause
+      && /hostile texture getter/.test(String(err.cause.message)),
+    'hostile sourceTexture throws BackdropBlurPassError wrapping hostile texture getter cause',
+  );
 });
 
 test('m985: pooled snapshot textures carry CLAMP_TO_EDGE from fbo-pool creation (live-canvas path)', () => {

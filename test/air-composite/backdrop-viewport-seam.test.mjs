@@ -400,7 +400,7 @@ test('M1499 backdrop viewport seam: final viewport, scissor box/SCISSOR_TEST and
       pass.dispose();
     }
 
-    // (c) Error-return mode (throwOnError: false) still restores exact state
+    // (c) ADR-037 fail-closed: throwOnError:false still throws typed error and restores exact state
     {
       const env = makeEnv(entryViewport);
       const readFb = env.createFramebuffer();
@@ -423,16 +423,22 @@ test('M1499 backdrop viewport seam: final viewport, scissor box/SCISSOR_TEST and
         return originalDraw.call(this, mode, first, count);
       };
       recorder.events.length = 0;
-      const res = snap.present(ctx, { throwOnError: false });
+      assert.throws(
+        () => snap.present(ctx, { throwOnError: false }),
+        (err) => err
+          && err.name === 'BackdropBlurPassError'
+          && err.code === 'ERR_AIR_BACKDROP_BLUR_PASS_FAILED'
+          && err.cause
+          && /synthetic mid-pass error-return failure/.test(String(err.cause.message)),
+        `${label}: throwOnError:false throws typed BackdropBlurPassError with cause`,
+      );
       env.gl.drawArrays = originalDraw;
       recorder.restore();
-      assert.equal(res.ok, false, `${label}: error-return mode reports failure`);
-      assert.match(String(res.message), /synthetic mid-pass error-return failure/);
       for (const hook of recorder.events.filter((e) => e.type === 'hook')) {
         assertHookSeesEntry(hook, entryViewport, { readFb });
       }
       assertEntryState(env, entryViewport, { readFb });
-      assert.equal(realPool.getStats().inUse, 0, `${label}: pool lease released on error-return`);
+      assert.equal(realPool.getStats().inUse, 0, `${label}: pool lease released on thrown failure`);
       pass.dispose();
     }
   }

@@ -322,30 +322,44 @@ test('fail-closed: invalid mask fails before any GL work (atomic pre-validation)
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
   const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
 
-  const bad = pass.apply(
-    { items: [makeItem({ nodeId: 1 }), makeItem({ nodeId: 2, mask: { type: 'polygon', points: [{ x: 0, y: 0 }] } })] },
-    { throwOnError: false },
+  assert.throws(
+    () => pass.apply(
+      { items: [makeItem({ nodeId: 1 }), makeItem({ nodeId: 2, mask: { type: 'polygon', points: [{ x: 0, y: 0 }] } })] },
+      { throwOnError: false },
+    ),
+    (err) => err
+      && err.name === 'BackdropBlurPassError'
+      && err.code === BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM
+      && err.cause instanceof RangeError
+      && /polygon needs at least 3 points, got 1/.test(String(err.cause.message)),
+    '1-point polygon rejects atomically with INVALID_ITEM and RangeError cause',
   );
-  assert.equal(bad.ok, false);
-  assert.equal(bad.code, BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM);
-  assert.equal(bad.appliedCount, 0);
   assert.equal(env.state.copyHistory.length, 0, 'no snapshot copy ran for the valid first item');
   assert.equal(env.drawsWithProgram(createCompositePrograms(env.gl).composite).length, 0);
 
   // Symbolic (unresolved) clipPath lengths are not absolute numbers: fail closed.
-  const symbolic = pass.apply(
-    {
-      items: [makeItem({
-        clipPath: {
-          type: 'polygon',
-          points: [{ x: { type: 'length', value: 0, unit: '%' }, y: { type: 'length', value: 0, unit: '%' } }],
-        },
-      })],
-    },
-    { throwOnError: false },
+  assert.throws(
+    () => pass.apply(
+      {
+        items: [makeItem({
+          clipPath: {
+            type: 'polygon',
+            points: [
+              { x: { type: 'length', value: 0, unit: '%' }, y: { type: 'length', value: 0, unit: '%' } },
+              { x: { type: 'length', value: 10, unit: '%' }, y: { type: 'length', value: 0, unit: '%' } },
+              { x: { type: 'length', value: 0, unit: '%' }, y: { type: 'length', value: 10, unit: '%' } },
+            ],
+          },
+        })],
+      },
+      { throwOnError: false },
+    ),
+    (err) => err
+      && err.name === 'BackdropBlurPassError'
+      && err.code === BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM
+      && err.cause instanceof RangeError,
+    'symbolic clipPath polygon rejects with INVALID_ITEM',
   );
-  assert.equal(symbolic.ok, false);
-  assert.equal(symbolic.code, BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM);
   assert.equal(pool.getStats().inUse, 0);
 });
 
@@ -713,19 +727,24 @@ test('M1476/P2-5: 100-point polygon composites; >4096 points fails fast atomical
   assert.equal(env2.drawsWithProgram(compositeProg2).length, 0, 'atomic pre-validation: no sibling drawn');
   assert.equal(env2.state.copyHistory.length, 0, 'no snapshot copy before the overflow rejection');
 
-  const res2 = pass2.apply(
-    {
-      items: [
-        makeItem({ nodeId: 1 }),
-        makeItem({ nodeId: 2, resolvedClipPath: { type: 'polygon', points: manyPoints } }),
-      ],
-    },
-    { throwOnError: false },
+  assert.throws(
+    () => pass2.apply(
+      {
+        items: [
+          makeItem({ nodeId: 1 }),
+          makeItem({ nodeId: 2, resolvedClipPath: { type: 'polygon', points: manyPoints } }),
+        ],
+      },
+      { throwOnError: false },
+    ),
+    (err) => err
+      && err.name === 'BackdropBlurPassError'
+      && err instanceof RangeError
+      && err.code === BACKDROP_BLUR_ERROR_CODES.MASK_POINTS_EXCEEDED
+      && err.cause
+      && /4097 points, exceeding the 4096 point domain ceiling/.test(String(err.cause.message)),
+    'throwOnError:false still throws MASK_POINTS_EXCEEDED with RangeError cause',
   );
-  assert.equal(res2.ok, false);
-  assert.equal(res2.code, BACKDROP_BLUR_ERROR_CODES.MASK_POINTS_EXCEEDED);
-  assert.equal(res2.appliedCount, 0);
-  assert.equal(res2.skippedCount, 0, 'overflow is never degraded into a per-item skip');
   assert.equal(env2.drawsWithProgram(compositeProg2).length, 0, 'no unmasked blur drawn');
   assert.equal(env2.state.copyHistory.length, 0);
 });

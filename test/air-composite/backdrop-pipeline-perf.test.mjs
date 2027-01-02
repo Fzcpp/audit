@@ -230,7 +230,7 @@ test('m462 empty backdrop apply returns the complete empty result shape with zer
   assert.deepEqual(env.errors, []);
 });
 
-test('m462 tracker cache: reads are isolated copies, input changes are visible immediately, and no-query contexts return null', () => {
+test('m462 tracker cache: reads are isolated copies, input changes are visible immediately, and non-trackable contexts fail closed', () => {
   const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
   const gl = env.gl;
   gl.viewport(0, 0, 320, 240);
@@ -252,9 +252,18 @@ test('m462 tracker cache: reads are isolated copies, input changes are visible i
   gl.disable(gl.BLEND);
   assert.equal(readTrackedCapEnabled(gl, 'BLEND'), false, 'disable is visible immediately');
 
-  const noQuery = { drawingBufferWidth: 10, drawingBufferHeight: 10 };
-  assert.equal(readTrackedViewport(noQuery), null, 'no query channel returns null for the fallback path');
-  assert.equal(readTrackedCapEnabled(noQuery, 'BLEND'), false, 'no isEnabled channel reports false');
+  const noGetParameter = { drawingBufferWidth: 10, drawingBufferHeight: 10, isEnabled: () => false };
+  assert.throws(
+    () => readTrackedViewport(noGetParameter),
+    (err) => err && err.name === 'RenderContractError' && err.code === 'GLTRACKER_GET_PARAMETER_MISSING',
+    'missing getParameter fails closed with GLTRACKER_GET_PARAMETER_MISSING',
+  );
+  const noIsEnabled = { drawingBufferWidth: 10, drawingBufferHeight: 10, getParameter: () => null };
+  assert.throws(
+    () => readTrackedViewport(noIsEnabled),
+    (err) => err && err.name === 'RenderContractError' && err.code === 'GLTRACKER_IS_ENABLED_MISSING',
+    'missing isEnabled fails closed with GLTRACKER_IS_ENABLED_MISSING',
+  );
 });
 
 
@@ -355,12 +364,7 @@ test('m462 letterbox proxy: steady backdrop and pipeline frames add zero getPara
   }
 });
 
-test('m462 untracked fallback: steady backdrop frame keeps the pre-M462 query counts and restores caps unconditionally', () => {
-  // Non-writable viewport makes the tracker fall back to per-snapshot reads:
-  // pre-M462 steady backdrop frame issued 44 getParameter + 10 isEnabled and
-  // restored all 4 caps unconditionally (8 cap writes across the two restores).
-  // The diff-aware restore must add zero queries here and must keep restoring
-  // every saved cap (no trusted live cap cache exists in this mode).
+test('m462 non-writable viewport: gl-state-tracker fails closed with GLTRACKER_WRAP_FAILED and zero draws', () => {
   const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
   const gl = env.gl;
   gl.viewport(0, 0, 400, 300);
@@ -372,19 +376,18 @@ test('m462 untracked fallback: steady backdrop frame keeps the pre-M462 query co
     items: [makeBackdropItem()],
     viewport: { width: 400, height: 300, dpr: 1 },
   });
-  const warm = frame();
-  assert.equal(warm.ok, true, JSON.stringify(warm.error || warm.code || ''));
-  assert.equal(warm.appliedCount, 1);
-
-  counts.reset();
-  const res = frame();
-  assert.equal(res.ok, true, JSON.stringify(res.error || res.code || ''));
-  assert.equal(res.appliedCount, 1);
-  assert.ok(counts.getParameter <= 44, `fallback steady frame must not exceed the 44-query baseline, got ${counts.getParameter}`);
-  assert.ok(counts.isEnabled <= 10, `fallback steady frame must not exceed the 10-isEnabled baseline, got ${counts.isEnabled}`);
-  assert.equal(counts.capWrites, 8, 'fallback restore re-applies all four saved caps on both restores');
-  assert.equal(pool.getStats().inUse, 0);
-  assert.deepEqual(env.errors, []);
+  assert.throws(
+    frame,
+    (err) => err
+      && err.name === 'BackdropBlurPassError'
+      && err.code === 'ERR_AIR_BACKDROP_BLUR_PASS_FAILED'
+      && err.cause
+      && err.cause.code === 'GLTRACKER_WRAP_FAILED'
+      && /failed to install wrapper on gl\.viewport/.test(String(err.cause.message))
+      && err.cause.cause instanceof TypeError,
+    'non-writable gl.viewport fails closed through tracker wrap error cause chain',
+  );
+  assert.equal(pool.getStats().inUse, 0, 'no FBO lease leaked on fail-closed rejection');
 });
 
 test('m462 tracked caps: executor cap changes are restored and a post-seed enable/disable replacement falls back to unconditional restore', () => {

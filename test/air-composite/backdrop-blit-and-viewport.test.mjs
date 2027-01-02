@@ -548,8 +548,8 @@ test('M1434 backdrop-blur-pass: padY viewport is restored exactly when the blur 
     pass.dispose();
   }
 
-  // Error-return path (throwOnError: false): the pass fails closed and still
-  // restores the exact viewport before returning its failure result.
+  // ADR-037 fail-closed: throwOnError:false is no longer swallowed; mid-pass
+  // composite failures throw a typed BackdropBlurPassError after restoring state.
   {
     const { env, pool, pass, snap, ctx } = setupPaddedBackdropPresent();
     const vpSpy = spyViewport(env);
@@ -560,17 +560,23 @@ test('M1434 backdrop-blur-pass: padY viewport is restored exactly when the blur 
       }
       return originalDrawArrays.call(this, mode, first, count);
     };
-    const res = snap.present(ctx, { throwOnError: false });
-    assert.equal(res.ok, false, 'error-return mode reports failure');
-    assert.match(String(res.message), /synthetic mid-blur composite failure/);
+    assert.throws(
+      () => snap.present(ctx, { throwOnError: false }),
+      (err) => err
+        && err.name === 'BackdropBlurPassError'
+        && err.code === 'ERR_AIR_BACKDROP_BLUR_PASS_FAILED'
+        && err.cause
+        && /synthetic mid-blur composite failure/.test(String(err.cause.message)),
+      'error-return option still throws typed BackdropBlurPassError with cause chain',
+    );
     assert.deepEqual(env.state.viewport, [13, 7, CONTENT_W, CONTENT_H],
-      'caller viewport restored exactly on error-return');
+      'caller viewport restored exactly on thrown composite failure');
     assert.deepEqual(vpSpy.calls[vpSpy.calls.length - 1], [13, 7, CONTENT_W, CONTENT_H],
-      'last gl.viewport call restores the exact saved viewport on error-return');
+      'last gl.viewport call restores the exact saved viewport on composite failure');
     assert.ok(vpSpy.calls.some((call) => call[3] === TEX_H), 'padY extension was exercised before the composite failure');
-    assert.equal(env.state.framebuffers.draw, null, 'caller draw framebuffer restored on error-return');
-    assert.equal(getSnapshotSourceMeta(snap.sourceTexture), null, 'snapshot meta released on error-return');
-    assert.equal(pool.getStats().inUse, 0, 'snapshot lease released on error-return');
+    assert.equal(env.state.framebuffers.draw, null, 'caller draw framebuffer restored on composite failure');
+    assert.equal(getSnapshotSourceMeta(snap.sourceTexture), null, 'snapshot meta released on composite failure');
+    assert.equal(pool.getStats().inUse, 0, 'snapshot lease released on composite failure');
     env.gl.drawArrays = originalDrawArrays;
     vpSpy.restore();
     pass.dispose();
