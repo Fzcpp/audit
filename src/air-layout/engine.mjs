@@ -1586,13 +1586,11 @@ export function createLayoutEngine(options = {}) {
         const src = entry.srcWords;
         const dst = entry.outWords;
         if (ok) {
-          for (let i = 0; i < V2_WORDS; i++) {
-            const wi = w[i];
-            src[i] = wi;
-            dst[i] = wi;
-          }
-          if (bulkOut) out.set(dst, offset);
-          else for (let i = 0; i < V2_WORDS; i++) out[offset + i] = dst[i];
+          const view = w.length === V2_WORDS ? w : w.subarray(0, V2_WORDS);
+          src.set(view);
+          dst.set(view);
+          if (bulkOut) out.set(view, offset);
+          else for (let i = 0; i < V2_WORDS; i++) out[offset + i] = view[i];
         } else {
           for (let i = 0; i < V2_WORDS; i++) src[i] = w[i];
           dst.fill(0xffffffff);
@@ -1605,7 +1603,7 @@ export function createLayoutEngine(options = {}) {
         for (let i = 0; i < V2_WORDS; i++) {
           const word = w[i] >>> 0;
           out[offset + i] = word;
-          src[i] = w[i] >>> 0;
+          src[i] = word;
           dst[i] = word;
         }
       } else {
@@ -1614,8 +1612,8 @@ export function createLayoutEngine(options = {}) {
         for (let i = 0; i < V2_WORDS; i++) {
           out[offset + i] = 0xffffffff;
           src[i] = w[i] >>> 0;
-          dst[i] = 0xffffffff;
         }
+        dst.fill(0xffffffff);
       }
       entry.ok = ok;
       if (cached === undefined) v2WordsFillCache.set(record, entry);
@@ -1719,6 +1717,9 @@ export function createLayoutEngine(options = {}) {
     { v2Words: null, scrolls: null, texts: null, childShapes: null, v2Ok: null, fields: null },
     { v2Words: null, scrolls: null, texts: null, childShapes: null, v2Ok: null, fields: null },
   ];
+  const snapshotProbeScratch = new Uint32Array(V2_WORDS);
+  const snapshotPairScratch = [null, null];
+  const snapshotRefSeenScratch = new Set();
   let snapshotSlotCursor = 0;
   let snapshotGuardDepth = 0;
   let snapshotCaptureDepth = 0;
@@ -1788,10 +1789,11 @@ export function createLayoutEngine(options = {}) {
         v2Words = new Uint32Array(n * 2 * V2_WORDS);
         v2Ok = new Array(n * 2);
       }
-      const refSeen = new Set();
+      const refSeen = poolSlot ? snapshotRefSeenScratch : new Set();
+      refSeen.clear();
       const typedRefs = [];
-      const probe = new Uint32Array(V2_WORDS);
-      const pair = [null, null];
+      const probe = poolSlot ? snapshotProbeScratch : new Uint32Array(V2_WORDS);
+      const pair = poolSlot ? snapshotPairScratch : [null, null];
       for (let i = 0; i < n; i++) {
         const node = nodes[i];
         const rec = recordFor(node, getter);
@@ -1802,15 +1804,18 @@ export function createLayoutEngine(options = {}) {
         styleFieldsOfNode(node, rec, parts);
         const kids = childListOf(node);
         childShapes[i] = kids ? kids.length : -1;
-        scrolls[i * 2] = elementScrollOffsetOf(node, 'scrollLeft', '_scrollLeft');
-        scrolls[i * 2 + 1] = elementScrollOffsetOf(node, 'scrollTop', '_scrollTop');
+        const slot0 = i * 2;
+        scrolls[slot0] = elementScrollOffsetOf(node, 'scrollLeft', '_scrollLeft');
+        scrolls[slot0 + 1] = elementScrollOffsetOf(node, 'scrollTop', '_scrollTop');
         v2RecordFor(node, v2Getter, rec, pair, probe);
         for (let s = 0; s < 2; s++) {
-          const slot = i * 2 + s;
-          v2Ok[slot] = fillV2Words(v2Words, slot * V2_WORDS, pair[s]);
-          if (v2Ok[slot]) {
+          const slot = slot0 + s;
+          const okSlot = fillV2Words(v2Words, slot * V2_WORDS, pair[s]);
+          v2Ok[slot] = okSlot;
+          if (okSlot) {
+            const wordBase = slot * V2_WORDS + V2_REF_FIRST;
             for (let k = 0; k < V2_REF_COUNT; k++) {
-              const r = v2Words[slot * V2_WORDS + V2_REF_FIRST + k] >>> 0;
+              const r = v2Words[wordBase + k] >>> 0;
               if (r !== 0) {
                 const key = k * 4294967296 + r;
                 if (!refSeen.has(key)) { refSeen.add(key); typedRefs.push([SIDE_TABLE_KIND[k], r]); }
@@ -1819,6 +1824,7 @@ export function createLayoutEngine(options = {}) {
           }
         }
       }
+      refSeen.clear();
       typedRefs.sort(compareTypedRefPair);
       const sideTablesV2 = sideTablesV2Of(co);
       const typedVals = typedSideEntries(sideTablesV2, typedRefs);
