@@ -5288,12 +5288,38 @@ export function createAirRuntime(deps) {
     return Object.create(proto, descriptors);
   }
 
+  const TEXT_RUN_MEMO_PLAIN_QUAD_KEYS = Object.freeze([
+    'x', 'y', 'w', 'h', 'u0', 'v0', 'u1', 'v1', 'color', 'clipRect', 'pageIndex', 'key', 'codePoint',
+  ]);
+
+  function textRunMemoSimpleDataDescriptor(descriptor) {
+    return descriptor !== undefined
+      && descriptor.writable === true
+      && descriptor.configurable === true
+      && descriptor.enumerable === true
+      && 'value' in descriptor;
+  }
+
+  function cloneTextRunMemoChild(value, childDepth) {
+    return value !== null && typeof value === 'object' ? cloneTextRunMemoValue(value, childDepth) : value;
+  }
+
   function cloneTextRunMemoValue(value, depth = 0) {
     if (value === null || typeof value !== 'object') return value;
     if (depth > 8) return value;
     if (Array.isArray(value)) {
-      const out = new Array(value.length);
-      for (let i = 0; i < value.length; i += 1) out[i] = cloneTextRunMemoValue(value[i], depth + 1);
+      const len = value.length;
+      const childDepth = depth + 1;
+      if (len === 4) {
+        return [
+          cloneTextRunMemoChild(value[0], childDepth),
+          cloneTextRunMemoChild(value[1], childDepth),
+          cloneTextRunMemoChild(value[2], childDepth),
+          cloneTextRunMemoChild(value[3], childDepth),
+        ];
+      }
+      const out = new Array(len);
+      for (let i = 0; i < len; i += 1) out[i] = cloneTextRunMemoValue(value[i], childDepth);
       return out;
     }
     if (ArrayBuffer.isView(value)) {
@@ -5303,6 +5329,77 @@ export function createAirRuntime(deps) {
     const keys = Reflect.ownKeys(value);
     const n = keys.length;
     if (n > 30) return cloneTextRunMemoGeneric(value, depth);
+    if (Object.getPrototypeOf(value) === Object.prototype) {
+      const childDepth = depth + 1;
+      if (n === 13) {
+        let matches = true;
+        for (let i = 0; i < 13; i += 1) {
+          if (keys[i] !== TEXT_RUN_MEMO_PLAIN_QUAD_KEYS[i]) { matches = false; break; }
+        }
+        if (matches) {
+          const d0 = Object.getOwnPropertyDescriptor(value, 'x');
+          const d1 = Object.getOwnPropertyDescriptor(value, 'y');
+          const d2 = Object.getOwnPropertyDescriptor(value, 'w');
+          const d3 = Object.getOwnPropertyDescriptor(value, 'h');
+          const d4 = Object.getOwnPropertyDescriptor(value, 'u0');
+          const d5 = Object.getOwnPropertyDescriptor(value, 'v0');
+          const d6 = Object.getOwnPropertyDescriptor(value, 'u1');
+          const d7 = Object.getOwnPropertyDescriptor(value, 'v1');
+          const d8 = Object.getOwnPropertyDescriptor(value, 'color');
+          const d9 = Object.getOwnPropertyDescriptor(value, 'clipRect');
+          const d10 = Object.getOwnPropertyDescriptor(value, 'pageIndex');
+          const d11 = Object.getOwnPropertyDescriptor(value, 'key');
+          const d12 = Object.getOwnPropertyDescriptor(value, 'codePoint');
+          if (textRunMemoSimpleDataDescriptor(d0)
+            && textRunMemoSimpleDataDescriptor(d1)
+            && textRunMemoSimpleDataDescriptor(d2)
+            && textRunMemoSimpleDataDescriptor(d3)
+            && textRunMemoSimpleDataDescriptor(d4)
+            && textRunMemoSimpleDataDescriptor(d5)
+            && textRunMemoSimpleDataDescriptor(d6)
+            && textRunMemoSimpleDataDescriptor(d7)
+            && textRunMemoSimpleDataDescriptor(d8)
+            && textRunMemoSimpleDataDescriptor(d9)
+            && textRunMemoSimpleDataDescriptor(d10)
+            && textRunMemoSimpleDataDescriptor(d11)
+            && textRunMemoSimpleDataDescriptor(d12)) {
+            return {
+              x: cloneTextRunMemoChild(d0.value, childDepth),
+              y: cloneTextRunMemoChild(d1.value, childDepth),
+              w: cloneTextRunMemoChild(d2.value, childDepth),
+              h: cloneTextRunMemoChild(d3.value, childDepth),
+              u0: cloneTextRunMemoChild(d4.value, childDepth),
+              v0: cloneTextRunMemoChild(d5.value, childDepth),
+              u1: cloneTextRunMemoChild(d6.value, childDepth),
+              v1: cloneTextRunMemoChild(d7.value, childDepth),
+              color: cloneTextRunMemoChild(d8.value, childDepth),
+              clipRect: cloneTextRunMemoChild(d9.value, childDepth),
+              pageIndex: cloneTextRunMemoChild(d10.value, childDepth),
+              key: cloneTextRunMemoChild(d11.value, childDepth),
+              codePoint: cloneTextRunMemoChild(d12.value, childDepth),
+            };
+          }
+        }
+      } else if (n === 1 && keys[0] === 'runs') {
+        const d0 = Object.getOwnPropertyDescriptor(value, 'runs');
+        if (textRunMemoSimpleDataDescriptor(d0)) {
+          return { runs: cloneTextRunMemoChild(d0.value, childDepth) };
+        }
+      } else if (n === 3 && keys[0] === 'text' && keys[1] === 'rect' && keys[2] === 'glyphs') {
+        const d0 = Object.getOwnPropertyDescriptor(value, 'text');
+        const d1 = Object.getOwnPropertyDescriptor(value, 'rect');
+        const d2 = Object.getOwnPropertyDescriptor(value, 'glyphs');
+        if (textRunMemoSimpleDataDescriptor(d0)
+          && textRunMemoSimpleDataDescriptor(d1)
+          && textRunMemoSimpleDataDescriptor(d2)) {
+          return {
+            text: cloneTextRunMemoChild(d0.value, childDepth),
+            rect: cloneTextRunMemoChild(d1.value, childDepth),
+            glyphs: cloneTextRunMemoChild(d2.value, childDepth),
+          };
+        }
+      }
+    }
     const vals = new Array(n);
     let enumMask = 0;
     for (let i = 0; i < n; i += 1) {
@@ -5344,181 +5441,6 @@ export function createAirRuntime(deps) {
 
   function cloneTextRunMemoResult(result) {
     return cloneTextRunMemoValue(result);
-  }
-
-  const TEXT_RUN_MEMO_QUAD_KEYS = Object.freeze(['x', 'y', 'w', 'h', 'u0', 'v0', 'u1', 'v1', 'color', 'clipRect']);
-  const TEXT_RUN_MEMO_PLAIN_QUAD_KEYS = Object.freeze([
-    'x', 'y', 'w', 'h', 'u0', 'v0', 'u1', 'v1', 'color', 'clipRect', 'pageIndex', 'key', 'codePoint',
-  ]);
-  const TEXT_RUN_MEMO_RUNS_KEYS = Object.freeze(['runs']);
-  const TEXT_RUN_MEMO_RUN_KEYS = Object.freeze(['text', 'rect', 'glyphs']);
-  const TEXT_RUN_MEMO_META_KEYS = Object.freeze(['pageIndex', 'key', 'codePoint']);
-  // Shape records keyed by private memo-template objects only (never by caller-visible clones):
-  // 1 = { runs }, 2 = { text, rect, glyphs }, 3 = 13-key plain quad, 4 = 10-key class quad + hidden symbol meta.
-  const textRunMemoTemplateShapes = new WeakMap();
-
-  function textRunMemoIsPrimitive(value) {
-    return value === null || typeof value !== 'object';
-  }
-
-  function textRunMemoHasDataEnumKeys(value, keys) {
-    for (let i = 0; i < keys.length; i += 1) {
-      const d = Object.getOwnPropertyDescriptor(value, keys[i]);
-      if (!d || d.writable !== true || d.enumerable !== true || d.configurable !== true || !('value' in d)) return false;
-    }
-    return true;
-  }
-
-  function registerTextRunMemoTemplate(value, depth) {
-    if (value === null || typeof value !== 'object' || depth > 8) return;
-    if (Array.isArray(value)) {
-      for (let i = 0; i < value.length; i += 1) registerTextRunMemoTemplate(value[i], depth + 1);
-      return;
-    }
-    if (ArrayBuffer.isView(value)) return;
-    const proto = Object.getPrototypeOf(value);
-    const keys = Reflect.ownKeys(value);
-    const n = keys.length;
-    if (n === 1 && proto === Object.prototype && keys[0] === TEXT_RUN_MEMO_RUNS_KEYS[0]
-      && textRunMemoHasDataEnumKeys(value, TEXT_RUN_MEMO_RUNS_KEYS)) {
-      textRunMemoTemplateShapes.set(value, { kind: 1 });
-      registerTextRunMemoTemplate(value.runs, depth + 1);
-      return;
-    }
-    if (n === 3 && proto === Object.prototype && keys[0] === TEXT_RUN_MEMO_RUN_KEYS[0] && keys[1] === TEXT_RUN_MEMO_RUN_KEYS[1]
-      && keys[2] === TEXT_RUN_MEMO_RUN_KEYS[2] && textRunMemoHasDataEnumKeys(value, TEXT_RUN_MEMO_RUN_KEYS)
-      && textRunMemoIsPrimitive(value.text)) {
-      textRunMemoTemplateShapes.set(value, { kind: 2 });
-      registerTextRunMemoTemplate(value.rect, depth + 1);
-      registerTextRunMemoTemplate(value.glyphs, depth + 1);
-      return;
-    }
-    if (n === 13 && proto === Object.prototype) {
-      let matches = true;
-      for (let i = 0; i < 13; i += 1) {
-        if (keys[i] !== TEXT_RUN_MEMO_PLAIN_QUAD_KEYS[i]) { matches = false; break; }
-      }
-      if (matches && textRunMemoHasDataEnumKeys(value, TEXT_RUN_MEMO_PLAIN_QUAD_KEYS)
-        && textRunMemoIsPrimitive(value.x) && textRunMemoIsPrimitive(value.y)
-        && textRunMemoIsPrimitive(value.w) && textRunMemoIsPrimitive(value.h)
-        && textRunMemoIsPrimitive(value.u0) && textRunMemoIsPrimitive(value.v0)
-        && textRunMemoIsPrimitive(value.u1) && textRunMemoIsPrimitive(value.v1)
-        && textRunMemoIsPrimitive(value.pageIndex) && textRunMemoIsPrimitive(value.key)
-        && textRunMemoIsPrimitive(value.codePoint)) {
-        textRunMemoTemplateShapes.set(value, { kind: 3 });
-        registerTextRunMemoTemplate(value.color, depth + 1);
-        registerTextRunMemoTemplate(value.clipRect, depth + 1);
-        return;
-      }
-    }
-    if (n === 11 && typeof keys[10] === 'symbol') {
-      let matches = true;
-      for (let i = 0; i < 10; i += 1) {
-        if (keys[i] !== TEXT_RUN_MEMO_QUAD_KEYS[i]) { matches = false; break; }
-      }
-      if (matches && textRunMemoHasDataEnumKeys(value, TEXT_RUN_MEMO_QUAD_KEYS)
-        && textRunMemoIsPrimitive(value.x) && textRunMemoIsPrimitive(value.y)
-        && textRunMemoIsPrimitive(value.w) && textRunMemoIsPrimitive(value.h)
-        && textRunMemoIsPrimitive(value.u0) && textRunMemoIsPrimitive(value.v0)
-        && textRunMemoIsPrimitive(value.u1) && textRunMemoIsPrimitive(value.v1)) {
-        const symKey = keys[10];
-        const symDesc = Object.getOwnPropertyDescriptor(value, symKey);
-        if (symDesc && symDesc.writable === true && symDesc.enumerable === false && symDesc.configurable === true
-          && 'value' in symDesc) {
-          const meta = symDesc.value;
-          let metaOk = false;
-          if (meta !== null && typeof meta === 'object' && Object.getPrototypeOf(meta) === Object.prototype) {
-            const metaKeys = Reflect.ownKeys(meta);
-            if (metaKeys.length === 3 && metaKeys[0] === TEXT_RUN_MEMO_META_KEYS[0]
-              && metaKeys[1] === TEXT_RUN_MEMO_META_KEYS[1] && metaKeys[2] === TEXT_RUN_MEMO_META_KEYS[2]
-              && textRunMemoHasDataEnumKeys(meta, TEXT_RUN_MEMO_META_KEYS)
-              && textRunMemoIsPrimitive(meta.pageIndex) && textRunMemoIsPrimitive(meta.key)
-              && textRunMemoIsPrimitive(meta.codePoint)) {
-              metaOk = true;
-            }
-          }
-          if (metaOk) {
-            textRunMemoTemplateShapes.set(value, { kind: 4, proto, symKey });
-            registerTextRunMemoTemplate(value.color, depth + 1);
-            registerTextRunMemoTemplate(value.clipRect, depth + 1);
-            return;
-          }
-        }
-      }
-    }
-    for (let i = 0; i < n; i += 1) {
-      const key = keys[i];
-      if (typeof key !== 'string' || !TEXT_RUN_MEMO_DEEP_KEYS.has(key)) continue;
-      const descriptor = Object.getOwnPropertyDescriptor(value, key);
-      if (!descriptor || !('value' in descriptor)) continue;
-      const val = descriptor.value;
-      if (val !== null && typeof val === 'object') registerTextRunMemoTemplate(val, depth + 1);
-    }
-  }
-
-  function cloneTextRunMemoTemplateHit(value, depth = 0) {
-    if (value === null || typeof value !== 'object') return value;
-    if (depth > 8) return value;
-    if (Array.isArray(value)) {
-      const len = value.length;
-      const d1 = depth + 1;
-      if (len === 4) {
-        const a0 = value[0];
-        const a1 = value[1];
-        const a2 = value[2];
-        const a3 = value[3];
-        return [
-          a0 !== null && typeof a0 === 'object' ? cloneTextRunMemoTemplateHit(a0, d1) : a0,
-          a1 !== null && typeof a1 === 'object' ? cloneTextRunMemoTemplateHit(a1, d1) : a1,
-          a2 !== null && typeof a2 === 'object' ? cloneTextRunMemoTemplateHit(a2, d1) : a2,
-          a3 !== null && typeof a3 === 'object' ? cloneTextRunMemoTemplateHit(a3, d1) : a3,
-        ];
-      }
-      const out = new Array(len);
-      for (let i = 0; i < len; i += 1) out[i] = cloneTextRunMemoTemplateHit(value[i], d1);
-      return out;
-    }
-    const rec = textRunMemoTemplateShapes.get(value);
-    if (rec === undefined) return cloneTextRunMemoValue(value, depth);
-    const d1 = depth + 1;
-    if (rec.kind === 1) return { runs: cloneTextRunMemoTemplateHit(value.runs, d1) };
-    if (rec.kind === 2) {
-      return {
-        text: value.text,
-        rect: cloneTextRunMemoTemplateHit(value.rect, d1),
-        glyphs: cloneTextRunMemoTemplateHit(value.glyphs, d1),
-      };
-    }
-    if (rec.kind === 3) {
-      return {
-        x: value.x, y: value.y, w: value.w, h: value.h,
-        u0: value.u0, v0: value.v0, u1: value.u1, v1: value.v1,
-        color: cloneTextRunMemoTemplateHit(value.color, d1),
-        clipRect: cloneTextRunMemoTemplateHit(value.clipRect, d1),
-        pageIndex: value.pageIndex,
-        key: value.key,
-        codePoint: value.codePoint,
-      };
-    }
-    const out = Object.create(rec.proto);
-    out.x = value.x;
-    out.y = value.y;
-    out.w = value.w;
-    out.h = value.h;
-    out.u0 = value.u0;
-    out.v0 = value.v0;
-    out.u1 = value.u1;
-    out.v1 = value.v1;
-    out.color = cloneTextRunMemoTemplateHit(value.color, d1);
-    out.clipRect = cloneTextRunMemoTemplateHit(value.clipRect, d1);
-    const meta = value[rec.symKey];
-    Object.defineProperty(out, rec.symKey, {
-      value: { pageIndex: meta.pageIndex, key: meta.key, codePoint: meta.codePoint },
-      writable: true,
-      enumerable: false,
-      configurable: true,
-    });
-    return out;
   }
 
   // Bridges both shapes: options-object `layoutText(options)` (M514) and legacy `layoutText(node, ctx)`.
@@ -5570,7 +5492,6 @@ export function createAirRuntime(deps) {
         );
       }
       const storedResult = cloneTextRunMemoResult(adapted);
-      registerTextRunMemoTemplate(storedResult, 0);
       memo.set(node, {
         state: memoState,
         fontState,
@@ -5623,7 +5544,7 @@ export function createAirRuntime(deps) {
         if (memoState !== null) {
           const cached = memo.get(node);
           if (cached !== undefined && textRunMemoEntryMatches(cached, node, ctx, baseOptions, memoState, readCurrentFontState)) {
-            return cloneTextRunMemoTemplateHit(cached.result);
+            return cloneTextRunMemoResult(cached.result);
           }
         }
         let firstError = null;
