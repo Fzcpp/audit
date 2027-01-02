@@ -2,11 +2,11 @@
  * 浏览器字形栅格化器：只负责「字体注册 + 离屏 canvas 2D 栅格化 + alpha 提取 + 缓存」，
  * 不做文字度量 / 排版（度量归 FontShaper）。零 Node 内置模块导入、零 DOM 全局标识符：
  * 所有浏览器能力（FontFace、document.fonts、离屏 canvas 工厂 / document.createElement）
- * 一律经注入的 env 访问；栅格化 canvas 绝不插入 DOM。真实文档解析回退链：
+ * 一律经注入的 env 访问；栅格化 canvas 绝不插入 DOM。真实文档解析顺序：
  * `env.realDocument` → `env.document`（browser-host 用 `env.document`，故二者等价接受；
- * realDocument 优先以保持既有行为逐字节不变）。wx 回退优先
+ * realDocument 优先以保持既有行为逐字节不变）。wx 画布后端顺序为优先
  * `wx.createOffscreenCanvas()`（M619，避免误取 `wx.createCanvas()` 的首次
- * 屏幕画布，见 platform/wx/wx-env.mjs）；其不存在时才退 `wx.createCanvas()`，
+ * 屏幕画布，见 platform/wx/wx-env.mjs）；其不存在时才用 `wx.createCanvas()`，
  * 此时当前调用方均先经 getWebGL2Context() 取过屏幕画布，隔离栅格化安全；
  * 独立使用本栅格化器且宿主无 createOffscreenCanvas 时须留意此顺序。
  * `env.createCanvas()` 腿（M648）：若其返回的 canvas 自报屏幕身份
@@ -14,6 +14,9 @@
  * 形态）且 `wx.createOffscreenCanvas` 可用，则丢弃该屏幕画布改走 offscreen
  * 腿——屏幕画布不得被当作字形栅格面改尺寸/绘字。未自报身份的 env 工厂
  * 结果按既有顺序原样采用（浏览器注入工厂不受影响）。
+ * ADR-037 零容错：Canvas 2D measureText/绘制/读回或宿主 getter 抛错时绝不吞错、
+ * 绝不降级为地板度量或空白字形位图；所有失败一律以带 cause 的 typed error
+ * fail-closed 抛出且不写入缓存。
  *
  * 位图约定：
  * - 每个字形位图水平方向为 ceil(sizePx) + 两侧 padding：width = ceil(sizePx) + 2 * padding；
@@ -56,8 +59,8 @@ function normalizeFontDescriptor(font) {
     weightRaw = font.weight;
     styleRaw = font.style;
     sizePx = font.sizePx;
-  } catch {
-    throw new TypeError('GlyphRasterizer.rasterizeGlyph: font.family must be a non-empty string');
+  } catch (err) {
+    throw new TypeError('GlyphRasterizer.rasterizeGlyph: font.family must be a non-empty string', { cause: err });
   }
   if (Array.isArray(font)) {
     throw new TypeError('GlyphRasterizer.rasterizeGlyph: font descriptor object required');
@@ -108,9 +111,9 @@ export function buildGlyphFontString(font) {
       ? err.message.replace('GlyphRasterizer.rasterizeGlyph', 'GlyphRasterizer.buildGlyphFontString')
       : 'GlyphRasterizer.buildGlyphFontString: font descriptor object required';
     if (err instanceof RangeError) {
-      throw new RangeError(message);
+      throw new RangeError(message, { cause: err });
     }
-    throw new TypeError(message);
+    throw new TypeError(message, { cause: err });
   }
   const { family, weight, style, sizePx } = descriptor;
   return `${style} ${weight} ${sizePx}px ${quoteFamily(family)}`;
@@ -118,48 +121,23 @@ export function buildGlyphFontString(font) {
 
 function readBoundedMetric(metrics, keys, limit) {
   for (const key of keys) {
-    let raw;
-    try {
-      raw = metrics[key];
-    } catch {
-      continue;
-    }
+    const raw = metrics[key];
+    if (raw === undefined || raw === null) continue;
     if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
       return raw > limit ? limit : raw;
     }
+    throw new TypeError('GlyphRasterizer.rasterizeGlyph: measureText metric must be a non-negative finite number');
   }
   return 0;
-}
-
-function hasUncacheableMetric(metrics) {
-  const keys = [
-    'actualBoundingBoxAscent',
-    'fontBoundingBoxAscent',
-    'actualBoundingBoxDescent',
-    'fontBoundingBoxDescent',
-  ];
-  for (const key of keys) {
-    let raw;
-    try {
-      raw = metrics[key];
-    } catch {
-      return true;
-    }
-    if (raw !== undefined && raw !== null
-      && (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 // Metrics-driven vertical cell: reserve at least sizePx above the baseline
 // (plus 1px safety beyond measured ink ascent) and at least
 // ceil(sizePx * MIN_GLYPH_DESCENT_RATIO) below it (plus 1px safety beyond
-// measured ink descent). Missing/throwing/hostile measureText degrades to the
-// deterministic floor instead of failing the rasterization.
+// measured ink descent). Contexts without measureText use the floor; a
+// throwing measureText or invalid metric values fail closed.
 function measureVerticalCell(ctx, text, sizePx, verticalCache = null) {
-  let useCache = verticalCache !== null
+  const useCache = verticalCache !== null
     && typeof verticalCache === 'object'
     && typeof verticalCache.get === 'function'
     && typeof verticalCache.has === 'function'
@@ -170,31 +148,28 @@ function measureVerticalCell(ctx, text, sizePx, verticalCache = null) {
     && Number.isFinite(sizePx);
   let cacheKey = '';
   if (useCache) {
-    try {
-      const rawFont = ctx ? ctx.font : '';
-      const currentFont = typeof rawFont === 'string' ? rawFont : String(rawFont ?? '');
-      cacheKey = `${currentFont}\u0000${sizePx}\u0000${String(text)}`;
-    } catch {
-      useCache = false;
-      cacheKey = '';
-    }
-  }
-  if (useCache) {
+    const rawFont = ctx.font;
+    const currentFont = typeof rawFont === 'string' ? rawFont : String(rawFont ?? '');
+    cacheKey = `${currentFont}\u0000${sizePx}\u0000${String(text)}`;
     const hit = verticalCache.get(cacheKey);
     if (hit !== undefined) {
       return { ascentRoom: hit.ascentRoom, descentRoom: hit.descentRoom };
     }
   }
-  const limit = sizePx * MAX_GLYPH_METRIC_RATIO;
   let metrics = null;
   if (ctx && typeof ctx.measureText === 'function') {
+    let measured;
     try {
-      const measured = ctx.measureText(text);
-      if (measured && typeof measured === 'object') metrics = measured;
-    } catch {
-      metrics = null;
+      measured = ctx.measureText(text);
+    } catch (err) {
+      throw new Error(`GlyphRasterizer: measureText failed: ${err && err.message ? err.message : String(err)}`, { cause: err });
     }
+    if (!measured || typeof measured !== 'object') {
+      throw new Error('GlyphRasterizer: measureText returned invalid metrics');
+    }
+    metrics = measured;
   }
+  const limit = sizePx * MAX_GLYPH_METRIC_RATIO;
   const measuredAscent = metrics === null
     ? 0
     : readBoundedMetric(metrics, ['actualBoundingBoxAscent', 'fontBoundingBoxAscent'], limit);
@@ -206,7 +181,7 @@ function measureVerticalCell(ctx, text, sizePx, verticalCache = null) {
     Math.ceil(sizePx * MIN_GLYPH_DESCENT_RATIO),
     Math.ceil(measuredDescent) + 1,
   );
-  if (useCache && metrics !== null && !hasUncacheableMetric(metrics)
+  if (useCache && metrics !== null
     && Number.isFinite(ascentRoom) && Number.isFinite(descentRoom)) {
     if (!verticalCache.has(cacheKey) && verticalCache.size >= VERTICAL_METRIC_CACHE_LIMIT) {
       const oldestKey = verticalCache.keys().next().value;
@@ -218,13 +193,7 @@ function measureVerticalCell(ctx, text, sizePx, verticalCache = null) {
 }
 
 function applyContextState(ctx, fontString) {
-  let needsFontAssign = true;
-  try {
-    needsFontAssign = ctx.font !== fontString;
-  } catch {
-    needsFontAssign = true;
-  }
-  if (needsFontAssign) {
+  if (ctx.font !== fontString) {
     ctx.font = fontString;
   }
   ctx.textBaseline = 'alphabetic';
@@ -236,8 +205,9 @@ function isDetachedBuffer(buffer) {
   try {
     new DataView(buffer, 0, 0);
     return false;
-  } catch {
-    return true;
+  } catch (err) {
+    if (err instanceof TypeError) return true;
+    throw err;
   }
 }
 
@@ -267,8 +237,8 @@ export function createGlyphRasterizer(options = {}) {
   let env;
   try {
     env = options.env;
-  } catch {
-    throw new TypeError('createGlyphRasterizer requires options.env');
+  } catch (err) {
+    throw new TypeError('createGlyphRasterizer requires options.env', { cause: err });
   }
   if (!env || typeof env !== 'object' || Array.isArray(env)) {
     throw new TypeError('createGlyphRasterizer requires options.env');
@@ -276,8 +246,8 @@ export function createGlyphRasterizer(options = {}) {
   let paddingRaw;
   try {
     paddingRaw = options.padding;
-  } catch {
-    throw new TypeError('createGlyphRasterizer: padding must be a non-negative integer');
+  } catch (err) {
+    throw new TypeError('createGlyphRasterizer: padding must be a non-negative integer', { cause: err });
   }
   let padding = DEFAULT_GLYPH_PADDING;
   if (paddingRaw !== undefined) {
@@ -356,9 +326,9 @@ export function createGlyphRasterizer(options = {}) {
     let FontFaceCtor;
     try {
       FontFaceCtor = env.FontFace;
-    } catch {
+    } catch (err) {
       stats.failures += 1;
-      throw new Error('GlyphRasterizer.loadFont: env.FontFace is required');
+      throw new Error('GlyphRasterizer.loadFont: env.FontFace is required', { cause: err });
     }
     if (typeof FontFaceCtor !== 'function') {
       stats.failures += 1;
@@ -368,9 +338,9 @@ export function createGlyphRasterizer(options = {}) {
     try {
       const doc = resolveRealDocument();
       fonts = doc && doc.fonts;
-    } catch {
+    } catch (err) {
       stats.failures += 1;
-      throw new Error('GlyphRasterizer.loadFont: env.realDocument.fonts.add is required');
+      throw new Error('GlyphRasterizer.loadFont: env.realDocument.fonts.add is required', { cause: err });
     }
     if (!fonts || typeof fonts.add !== 'function') {
       stats.failures += 1;
@@ -429,16 +399,16 @@ export function createGlyphRasterizer(options = {}) {
         measureInUse = false;
       }
     } else {
-      const fallbackCanvas = createOffscreenCanvas(width, baseHeight);
-      if (typeof fallbackCanvas.getContext !== 'function') {
+      const reentrantCanvas = createOffscreenCanvas(width, baseHeight);
+      if (typeof reentrantCanvas.getContext !== 'function') {
         throw new Error('GlyphRasterizer: offscreen canvas has no getContext()');
       }
-      const fallbackCtx = fallbackCanvas.getContext('2d');
-      if (!fallbackCtx) {
+      const reentrantCtx = reentrantCanvas.getContext('2d');
+      if (!reentrantCtx) {
         throw new Error('GlyphRasterizer: 2D context unavailable on offscreen canvas');
       }
-      applyContextState(fallbackCtx, fontString);
-      ({ ascentRoom, descentRoom } = measureVerticalCell(fallbackCtx, text, descriptor.sizePx, verticalMetricCache));
+      applyContextState(reentrantCtx, fontString);
+      ({ ascentRoom, descentRoom } = measureVerticalCell(reentrantCtx, text, descriptor.sizePx, verticalMetricCache));
     }
 
     const height = ascentRoom + descentRoom;
@@ -458,8 +428,14 @@ export function createGlyphRasterizer(options = {}) {
     }
 
     applyContextState(ctx, fontString);
-    if (typeof ctx.clearRect === 'function') ctx.clearRect(0, 0, width, height);
-    if (typeof ctx.fillText === 'function') ctx.fillText(text, bearingX, baselineY);
+    if (typeof ctx.clearRect !== 'function') {
+      throw new Error('GlyphRasterizer: clearRect is required on 2D context');
+    }
+    if (typeof ctx.fillText !== 'function') {
+      throw new Error('GlyphRasterizer: fillText is required on 2D context');
+    }
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillText(text, bearingX, baselineY);
 
     if (typeof ctx.getImageData !== 'function') {
       throw new Error('GlyphRasterizer: getImageData returned invalid pixel buffer');
