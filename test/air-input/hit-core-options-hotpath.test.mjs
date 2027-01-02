@@ -190,7 +190,7 @@ test('HOTB08 setScene and testAt reuse cached options while keeping token checks
   }
 });
 
-test('HOTB08 typed error codes and invalid-input fallbacks survive option caching', () => {
+test('HOTB08 typed error codes and fail-closed invalid-input errors survive option caching', () => {
   const adapter = createHitCoreAdapter({ core: instantiateCore() });
   try {
     const { doc } = makeScene();
@@ -215,10 +215,19 @@ test('HOTB08 typed error codes and invalid-input fallbacks survive option cachin
     }
     assert.equal(stale.reads.get('getLayoutOf'), staleReads, 'the rejected input object is still cached only once');
 
-    assert.equal(adapter.hitTestDocument(null), null);
-    assert.equal(adapter.hitTestDocument({ doc, x: Number.NaN, y: 10 }), null);
-    assert.equal(adapter.hitTestDocument({ doc, x: 10 }), null);
-    assert.equal(adapter.collectHitElementsAtPoint(null, 1, 1).length, 0);
+    const invalidCalls = [
+      () => adapter.hitTestDocument(null),
+      () => adapter.hitTestDocument({ doc, x: Number.NaN, y: 10 }),
+      () => adapter.hitTestDocument({ doc, x: 10 }),
+      () => adapter.collectHitElementsAtPoint(null, 1, 1),
+      () => adapter.collectHitElementsAtPoint(doc, Number.NaN, 0),
+    ];
+    for (const call of invalidCalls) {
+      assert.throws(
+        call,
+        (err) => err instanceof HitCoreAdapterError && err.code === HIT_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      );
+    }
   } finally {
     adapter.dispose();
   }

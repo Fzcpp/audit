@@ -168,6 +168,9 @@ test('M484 S5-7b adapter constants pin ABI 5 only and the dist known mask 0x7fff
 });
 
 test('M484 S5-7b all five adapters accept the real committed dist core', () => {
+  assert.equal(createSvgCoreAdapter.length, 1);
+  assert.equal(createHitCoreAdapter.length, 1);
+  assert.equal(validateHitCore.length, 1);
   const style = createStyleCoreAdapter({ core: CORE_V5 });
   assert.equal(style.mode, 'unified-core');
   assert.equal(style.coreAbiVersion, 5);

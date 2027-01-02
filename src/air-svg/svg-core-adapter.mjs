@@ -281,20 +281,12 @@ function describeValue(value) {
   if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
     return `${typeof value} ${String(value)}`;
   }
-  try {
-    if (Array.isArray(value)) return 'array';
-  } catch {
-    return 'unprintable value';
-  }
+  if (Array.isArray(value)) return 'array';
   return typeof value;
 }
 
 function errorText(error) {
-  try {
-    return error && error.message ? String(error.message) : String(error);
-  } catch {
-    return 'unprintable error';
-  }
+  return error && error.message ? String(error.message) : String(error);
 }
 
 function safeRead(target, key) {
@@ -325,23 +317,34 @@ function readKeys(source, keys) {
   return out;
 }
 
+const ARRAY_BUFFER_BYTE_LENGTH = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
+const SHARED_BUFFER_BYTE_LENGTH = typeof SharedArrayBuffer !== 'undefined'
+  ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength').get
+  : null;
+
 function isArrayBufferLike(value) {
-  if (!value || typeof value !== 'object') return false;
+  if (!value || typeof value !== 'object' || ArrayBuffer.isView(value)) return false;
+  const tag = Object.prototype.toString.call(value);
+  let getter = null;
+  if (tag === '[object ArrayBuffer]') getter = ARRAY_BUFFER_BYTE_LENGTH;
+  else if (tag === '[object SharedArrayBuffer]') getter = SHARED_BUFFER_BYTE_LENGTH;
+  else return false;
+  if (!getter) return false;
+  const length = getter.call(value);
+  return typeof length === 'number' && Number.isFinite(length) && length >= 0;
+}
+
+function checkArrayBufferLike(value, source) {
   try {
-    const tag = Object.prototype.toString.call(value);
-    let proto = null;
-    if (tag === '[object ArrayBuffer]') proto = ArrayBuffer.prototype;
-    else if (tag === '[object SharedArrayBuffer]') {
-      if (typeof SharedArrayBuffer === 'undefined') return false;
-      proto = SharedArrayBuffer.prototype;
-    } else return false;
-    const desc = Object.getOwnPropertyDescriptor(proto, 'byteLength');
-    if (!desc || typeof desc.get !== 'function') return false;
-    const length = desc.get.call(value);
-    return typeof length === 'number' && Number.isFinite(length) && length >= 0;
-  } catch {
-    return false;
+    return isArrayBufferLike(value);
+  } catch (error) {
+    fail(
+      `svg-core-adapter: buffer brand check for ${source} threw: ${errorText(error)}`,
+      SVG_CORE_ERROR.MEMORY_INVALID,
+      { source, reason: 'invalid-buffer', cause: error },
+    );
   }
+  return false;
 }
 
 function validateMemoryShape(memory, source) {
@@ -352,7 +355,7 @@ function validateMemoryShape(memory, source) {
       { source, reason: 'not-object' },
     );
   }
-  if (isArrayBufferLike(memory) || ArrayBuffer.isView(memory)) {
+  if (checkArrayBufferLike(memory, source) || ArrayBuffer.isView(memory)) {
     fail(
       `svg-core-adapter: memory from ${source} must expose .buffer, not be a bare buffer or view`,
       SVG_CORE_ERROR.MEMORY_INVALID,
@@ -367,7 +370,7 @@ function validateMemoryShape(memory, source) {
       { source, reason: 'buffer-getter', cause: bufferRes.error },
     );
   }
-  if (!isArrayBufferLike(bufferRes.value)) {
+  if (!checkArrayBufferLike(bufferRes.value, source)) {
     fail(
       `svg-core-adapter: memory.buffer from ${source} must be a non-empty ArrayBuffer`,
       SVG_CORE_ERROR.MEMORY_INVALID,
@@ -375,7 +378,14 @@ function validateMemoryShape(memory, source) {
     );
   }
   const lenRes = safeRead(bufferRes.value, 'byteLength');
-  const byteLength = lenRes.ok ? lenRes.value : undefined;
+  if (!lenRes.ok) {
+    fail(
+      `svg-core-adapter: memory.buffer.byteLength from ${source} threw: ${errorText(lenRes.error)}`,
+      SVG_CORE_ERROR.MEMORY_INVALID,
+      { source, reason: 'byte-length-getter', cause: lenRes.error },
+    );
+  }
+  const byteLength = lenRes.value;
   if (typeof byteLength !== 'number' || !Number.isFinite(byteLength) || byteLength <= 0) {
     fail(
       `svg-core-adapter: memory.buffer.byteLength from ${source} must be a positive finite number`,
@@ -394,7 +404,7 @@ function readCapabilityMask(raw, source) {
       fail(
         `svg-core-adapter: ${source} capability object does not expose a numeric mask`,
         SVG_CORE_ERROR.CAPABILITIES_INVALID,
-        { source, reason: 'not-a-number' },
+        { source, reason: 'not-a-number', cause: maskRes.error },
       );
     }
     value = maskRes.value;
@@ -425,20 +435,32 @@ function readCapabilityMask(raw, source) {
   return mask;
 }
 
+function hasSvgExportFunction(value) {
+  for (const key of ['air_svg_abi_version', 'air_core_capabilities', 'air_svg_session_new']) {
+    const res = safeRead(value, key);
+    if (!res.ok) return { __error: res.error };
+    if (typeof res.value === 'function') return true;
+  }
+  return false;
+}
+
 function extractInjectedBinding(value) {
   if (!isObjectLike(value)) return null;
   const directExports = safeRead(value, 'exports');
+  if (!directExports.ok) return { __error: directExports.error };
   const instance = safeRead(value, 'instance');
+  if (!instance.ok) return { __error: instance.error };
   let nested = null;
-  if (directExports.ok && present(directExports.value)) {
+  if (present(directExports.value)) {
     nested = directExports.value;
-  } else if (instance.ok && present(instance.value)) {
+  } else if (present(instance.value)) {
     const instExports = safeRead(instance.value, 'exports');
-    if (instExports.ok && present(instExports.value)) nested = instExports.value;
+    if (!instExports.ok) return { __error: instExports.error };
+    if (present(instExports.value)) nested = instExports.value;
   }
   if (nested !== null) {
     if (!isObjectLike(nested)) return null;
-    let capabilities = safeRead(value, 'capabilities');
+    const capabilities = safeRead(value, 'capabilities');
     if (!capabilities.ok) return { __error: capabilities.error };
     let capsValue = capabilities.value;
     if (!present(capsValue)) {
@@ -455,9 +477,9 @@ function extractInjectedBinding(value) {
       wrapper: true,
     };
   }
-  if (typeof safeRead(value, 'air_svg_abi_version').value === 'function'
-    || typeof safeRead(value, 'air_core_capabilities').value === 'function'
-    || typeof safeRead(value, 'air_svg_session_new').value === 'function') {
+  const looksLikeExports = hasSvgExportFunction(value);
+  if (isObjectLike(looksLikeExports)) return looksLikeExports;
+  if (looksLikeExports) {
     return {
       exports: value,
       wrapperMemory: undefined,
@@ -500,8 +522,22 @@ function resolveBindingSources(options) {
     return { adapter: chosen.value, entries: [] };
   }
   const exp = safeRead(options, 'exports');
+  if (!exp.ok) {
+    fail(
+      `svg-core-adapter: options.exports getter threw: ${errorText(exp.error)}`,
+      SVG_CORE_ERROR.INVALID_OPTIONS,
+      { key: 'exports', cause: exp.error },
+    );
+  }
   const inst = safeRead(options, 'instance');
-  const wrapperShaped = (exp.ok && present(exp.value)) || (inst.ok && present(inst.value));
+  if (!inst.ok) {
+    fail(
+      `svg-core-adapter: options.instance getter threw: ${errorText(inst.error)}`,
+      SVG_CORE_ERROR.INVALID_OPTIONS,
+      { key: 'instance', cause: inst.error },
+    );
+  }
+  const wrapperShaped = present(exp.value) || present(inst.value);
   if (wrapperShaped) {
     const otherKeys = [
       ...readKeys(options, CORE_KEYS),
@@ -524,12 +560,15 @@ function resolveBindingSources(options) {
   }
   const memoryEntries = readKeys(options, MEMORY_KEYS);
   if (entries.length === 0) {
-    let looksLikeBinding = false;
-    if (typeof safeRead(options, 'air_svg_abi_version').value === 'function'
-      || typeof safeRead(options, 'air_core_capabilities').value === 'function'
-      || typeof safeRead(options, 'air_svg_session_new').value === 'function') {
-      looksLikeBinding = true;
+    const looks = hasSvgExportFunction(options);
+    if (isObjectLike(looks)) {
+      fail(
+        `svg-core-adapter: reading options export probe threw: ${errorText(looks.__error)}`,
+        SVG_CORE_ERROR.INVALID_OPTIONS,
+        { cause: looks.__error },
+      );
     }
+    const looksLikeBinding = looks === true;
     if (looksLikeBinding) {
       entries.push({ key: 'source', value: options });
     } else if (memoryEntries.length > 0) {
@@ -658,7 +697,14 @@ function probeSvgExports(exportsObj) {
   const fns = {};
   for (const name of SVG_CORE_REQUIRED_FUNCTIONS) {
     const res = safeRead(exportsObj, name);
-    if (!res.ok || typeof res.value !== 'function') {
+    if (!res.ok) {
+      fail(
+        `svg-core-adapter: reading exports.${name} threw: ${errorText(res.error)}`,
+        SVG_CORE_ERROR.INVALID_EXPORTS,
+        { exportName: name, cause: res.error },
+      );
+    }
+    if (typeof res.value !== 'function') {
       missing.push(name);
     } else {
       fns[name] = res.value;
@@ -756,7 +802,6 @@ function probeSvgQuerySurface(exportsObj, memory) {
       { namespace: 'svg', cause: error },
     );
   }
-  return null;
 }
 
 function selectMemory(exportsObj, candidates, memoryEntries) {
@@ -766,7 +811,14 @@ function selectMemory(exportsObj, candidates, memoryEntries) {
     memories.push({ source, value });
   };
   const exportsMemory = safeRead(exportsObj, 'memory');
-  if (exportsMemory.ok && present(exportsMemory.value)) {
+  if (!exportsMemory.ok) {
+    fail(
+      `svg-core-adapter: reading exports.memory threw: ${errorText(exportsMemory.error)}`,
+      SVG_CORE_ERROR.MEMORY_INVALID,
+      { source: 'exports.memory', reason: 'memory-getter', cause: exportsMemory.error },
+    );
+  }
+  if (present(exportsMemory.value)) {
     push('exports.memory', exportsMemory.value);
   }
   let wrapperSeen = false;
@@ -942,7 +994,14 @@ function createAdapter(exportsObj, memory, capabilities, coreAbiVersion, queryKe
 
   const currentBuffer = () => {
     const res = safeRead(memory, 'buffer');
-    if (!res.ok || !isArrayBufferLike(res.value)) {
+    if (!res.ok) {
+      fail(
+        'svg-core-adapter: reading shared memory buffer threw',
+        SVG_CORE_ERROR.MEMORY_INVALID,
+        { reason: 'invalid-buffer', cause: res.error },
+      );
+    }
+    if (!checkArrayBufferLike(res.value, 'shared memory')) {
       fail(
         'svg-core-adapter: shared memory buffer is no longer a live ArrayBuffer',
         SVG_CORE_ERROR.MEMORY_INVALID,
@@ -1199,7 +1258,7 @@ export function createSvgCoreAdapter(options) {
     }
     if (candidate.__error !== undefined) {
       fail(
-        `svg-core-adapter: reading ${entry.key}.capabilities threw: ${errorText(candidate.__error)}`,
+        `svg-core-adapter: reading ${entry.key} binding property threw: ${errorText(candidate.__error)}`,
         SVG_CORE_ERROR.INVALID_SOURCE,
         { key: entry.key, cause: candidate.__error },
       );

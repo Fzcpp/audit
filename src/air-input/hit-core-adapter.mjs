@@ -40,7 +40,13 @@
  *     bounds/alignment and element-only path rows; any violation throws
  *     `MALFORMED_OUTPUT` instead of returning corrupt rows;
  *   - `testAt` with `checkFresh` re-packs the live tree and throws
- *     `STALE_SCENE` when the live scene no longer matches the uploaded one.
+ *     `STALE_SCENE` when the live scene no longer matches the uploaded one;
+ *   - missing/malformed `hitTestDocument` / `collectHitElementsAtPoint` input
+ *     and throwing option/binding getters fail closed with `INVALID_OPTIONS`
+ *     (or `INVALID_CORE` / `MEMORY_INVALID` / `CAPABILITIES_INVALID`) carrying
+ *     `cause`; only a pointer missing all elements returns `null` / `[]`;
+ *   - `dispose()` frees the wasm session once and propagates traps or non-zero
+ *     free statuses as `EXPORT_CALL_FAILED` instead of swallowing them.
  *
  * Pure JS + WebAssembly only: no `node:` imports, no host globals, no
  * dynamic code generation, LF endings.
@@ -185,11 +191,7 @@ function safeGet(target, key) {
 }
 
 function errorMessage(error) {
-  try {
-    return error && error.message ? error.message : String(error);
-  } catch {
-    return 'unprintable error';
-  }
+  return error && error.message ? error.message : String(error);
 }
 
 // S5-7b (M484): ABI 5-only capability validation against the dist known
@@ -213,16 +215,34 @@ function statusName(status) {
   return STATUS_NAMES[status] || `STATUS_${String(status)}`;
 }
 
+const ARRAY_BUFFER_BYTE_LENGTH = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
+const SHARED_BUFFER_BYTE_LENGTH = typeof SharedArrayBuffer !== 'undefined'
+  ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength').get
+  : null;
+
 function isArrayBufferLike(value) {
-  if (!value || typeof value !== 'object') return false;
-  try {
-    if (value instanceof ArrayBuffer) return true;
-    if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) return true;
-    const tag = Object.prototype.toString.call(value);
-    return tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]';
-  } catch {
-    return false;
+  if (!value || typeof value !== 'object' || ArrayBuffer.isView(value)) return false;
+  const tag = Object.prototype.toString.call(value);
+  if (tag === '[object ArrayBuffer]') {
+    return typeof ARRAY_BUFFER_BYTE_LENGTH.call(value) === 'number';
   }
+  if (tag === '[object SharedArrayBuffer]' && SHARED_BUFFER_BYTE_LENGTH) {
+    return typeof SHARED_BUFFER_BYTE_LENGTH.call(value) === 'number';
+  }
+  return false;
+}
+
+function checkArrayBufferLike(value, label) {
+  try {
+    return isArrayBufferLike(value);
+  } catch (error) {
+    fail(
+      HIT_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+      `hit-core-adapter: ${label} buffer brand check threw: ${errorMessage(error)}`,
+      { reason: 'invalid-buffer', cause: error },
+    );
+  }
+  return false;
 }
 
 function validateMemory(memory) {
@@ -234,11 +254,18 @@ function validateMemory(memory) {
     );
   }
   const bufferRes = safeGet(memory, 'buffer');
-  if (!bufferRes.ok || !isArrayBufferLike(bufferRes.value)) {
+  if (!bufferRes.ok) {
+    fail(
+      HIT_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+      `hit-core-adapter: reading memory.buffer threw: ${errorMessage(bufferRes.error)}`,
+      { reason: 'buffer-getter', cause: bufferRes.error },
+    );
+  }
+  if (!checkArrayBufferLike(bufferRes.value, 'memory.buffer')) {
     fail(
       HIT_CORE_ADAPTER_ERROR.MEMORY_INVALID,
       'hit-core-adapter: memory.buffer must be an ArrayBuffer',
-      { reason: 'invalid-buffer', cause: bufferRes.error },
+      { reason: 'invalid-buffer' },
     );
   }
   return memory;
@@ -284,12 +311,21 @@ function normalizeCoreBinding(options) {
   let providedCapabilities;
   if (isObjectLike(raw) && !Array.isArray(raw)) {
     const expRes = safeGet(raw, 'exports');
-    if (expRes.ok && isObjectLike(expRes.value) && !Array.isArray(expRes.value)) {
+    if (!expRes.ok) {
+      fail(HIT_CORE_ADAPTER_ERROR.INVALID_CORE, `hit-core-adapter: reading core.exports threw: ${errorMessage(expRes.error)}`, { reason: 'exports-getter', cause: expRes.error });
+    }
+    if (isObjectLike(expRes.value) && !Array.isArray(expRes.value)) {
       exportsObj = expRes.value;
       const memRes = safeGet(raw, 'memory');
-      if (memRes.ok) providedMemory = memRes.value;
+      if (!memRes.ok) {
+        fail(HIT_CORE_ADAPTER_ERROR.MEMORY_INVALID, `hit-core-adapter: reading core.memory threw: ${errorMessage(memRes.error)}`, { reason: 'memory-getter', cause: memRes.error });
+      }
+      providedMemory = memRes.value;
       const capRes = safeGet(raw, 'capabilities');
-      if (capRes.ok) providedCapabilities = capRes.value;
+      if (!capRes.ok) {
+        fail(HIT_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID, `hit-core-adapter: reading core.capabilities threw: ${errorMessage(capRes.error)}`, { reason: 'capabilities-getter', cause: capRes.error });
+      }
+      providedCapabilities = capRes.value;
     }
   }
   if (!isObjectLike(exportsObj) || Array.isArray(exportsObj)) {
@@ -303,14 +339,20 @@ function normalizeCoreBinding(options) {
   let memory = providedMemory;
   if (memory === undefined || memory === null) {
     const memRes = safeGet(exportsObj, 'memory');
-    memory = memRes.ok ? memRes.value : undefined;
+    if (!memRes.ok) {
+      fail(HIT_CORE_ADAPTER_ERROR.MEMORY_INVALID, `hit-core-adapter: reading exports.memory threw: ${errorMessage(memRes.error)}`, { reason: 'memory-getter', cause: memRes.error });
+    }
+    memory = memRes.value;
   }
   if (memory === undefined || memory === null) {
     fail(HIT_CORE_ADAPTER_ERROR.MEMORY_INVALID, 'hit-core-adapter: core memory export is missing', {});
   }
   validateMemory(memory);
   const expMemRes = safeGet(exportsObj, 'memory');
-  if (expMemRes.ok && expMemRes.value !== undefined && expMemRes.value !== null && expMemRes.value !== memory) {
+  if (!expMemRes.ok) {
+    fail(HIT_CORE_ADAPTER_ERROR.MEMORY_INVALID, `hit-core-adapter: reading exports.memory threw: ${errorMessage(expMemRes.error)}`, { reason: 'memory-getter', cause: expMemRes.error });
+  }
+  if (expMemRes.value !== undefined && expMemRes.value !== null && expMemRes.value !== memory) {
     fail(
       HIT_CORE_ADAPTER_ERROR.MEMORY_MISMATCH,
       'hit-core-adapter: core.memory and exports.memory are different objects',
@@ -323,7 +365,7 @@ function normalizeCoreBinding(options) {
     fail(
       HIT_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
       'hit-core-adapter: air_core_abi_version export is missing or not callable',
-      { exportName: 'air_core_abi_version', missing: ['air_core_abi_version'] },
+      { exportName: 'air_core_abi_version', missing: ['air_core_abi_version'], cause: abiFnRes.error },
     );
   }
   let abiVersion;
@@ -350,7 +392,7 @@ function normalizeCoreBinding(options) {
     fail(
       HIT_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
       'hit-core-adapter: air_core_capabilities export is missing or not callable',
-      { exportName: 'air_core_capabilities', missing: ['air_core_capabilities'] },
+      { exportName: 'air_core_capabilities', missing: ['air_core_capabilities'], cause: capsFnRes.error },
     );
   }
   let rawCaps;
@@ -400,7 +442,14 @@ function normalizeCoreBinding(options) {
   const fns = {};
   for (const name of CORE_HIT_EXPORTS) {
     const res = safeGet(exportsObj, name);
-    if (!res.ok || typeof res.value !== 'function') {
+    if (!res.ok) {
+      fail(
+        HIT_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+        `hit-core-adapter: reading exports.${name} threw: ${errorMessage(res.error)}`,
+        { exportName: name, missing: [name], cause: res.error },
+      );
+    }
+    if (typeof res.value !== 'function') {
       missing.push(name);
       continue;
     }
@@ -498,7 +547,7 @@ export function createHitCoreAdapter(options) {
 
   function readMemoryBytes() {
     const buffer = memory.buffer;
-    if (!isArrayBufferLike(buffer)) {
+    if (!checkArrayBufferLike(buffer, 'memory.buffer')) {
       fail(HIT_CORE_ADAPTER_ERROR.MEMORY_INVALID, 'hit-core-adapter: memory.buffer is not an ArrayBuffer', {});
     }
     return buffer.byteLength;
@@ -546,34 +595,38 @@ export function createHitCoreAdapter(options) {
 
   const packOptionsCache = new WeakMap();
 
+  function readOption(input, key) {
+    try {
+      return input[key];
+    } catch (error) {
+      fail(
+        HIT_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        `hit-core-adapter: reading option ${key} threw: ${errorMessage(error)}`,
+        { reason: 'option-getter', cause: error },
+      );
+    }
+    return undefined;
+  }
+
   function packOptionsOf(input) {
     if (!input || typeof input !== 'object') return {};
     let cached = packOptionsCache.get(input);
     if (cached === undefined) {
       const base = {};
-      if (typeof input.getLayoutOf === 'function') base.getLayoutOf = input.getLayoutOf;
-      if (typeof input.styleOf === 'function') base.styleOf = input.styleOf;
-      if (typeof input.boxExtrasOf === 'function') base.boxExtrasOf = input.boxExtrasOf;
-      if (typeof input.getBoxExtras === 'function') base.getBoxExtras = input.getBoxExtras;
-      if (typeof input.getSideTables === 'function') base.getSideTables = input.getSideTables;
+      for (const key of ['getLayoutOf', 'styleOf', 'boxExtrasOf', 'getBoxExtras', 'getSideTables']) {
+        const fn = readOption(input, key);
+        if (typeof fn === 'function') base[key] = fn;
+      }
       cached = base;
       packOptionsCache.set(input, cached);
     }
-    const sideTables = safeGetOption(input, 'sideTables');
+    const sideTables = readOption(input, 'sideTables');
     if (sideTables !== undefined) {
       const out = Object.assign({}, cached);
       out.sideTables = sideTables;
       return out;
     }
     return cached;
-  }
-
-  function safeGetOption(input, key) {
-    try {
-      return input[key];
-    } catch {
-      return undefined;
-    }
   }
 
   function uploadPacked(packed) {
@@ -677,7 +730,15 @@ export function createHitCoreAdapter(options) {
       }
       if (kind === 'path') {
         let nt;
-        try { nt = node.nodeType; } catch { nt = undefined; }
+        try {
+          nt = node.nodeType;
+        } catch (error) {
+          fail(
+            HIT_CORE_ADAPTER_ERROR.MALFORMED_OUTPUT,
+            `hit-core-adapter: reading packed node ${row} nodeType threw: ${errorMessage(error)}`,
+            { exportName: countName, row, cause: error },
+          );
+        }
         if (nt !== 1) {
           fail(
             HIT_CORE_ADAPTER_ERROR.MALFORMED_OUTPUT,
@@ -811,16 +872,31 @@ export function createHitCoreAdapter(options) {
     };
   }
 
+  function resolveHitInput(input, label) {
+    if (!input || typeof input !== 'object') {
+      fail(HIT_CORE_ADAPTER_ERROR.INVALID_OPTIONS, `hit-core-adapter: ${label} requires an input object`, {});
+    }
+    const doc = readOption(input, 'doc') || readOption(input, 'rootDocument') || readOption(input, 'root') || null;
+    if (!doc || typeof doc !== 'object') {
+      fail(HIT_CORE_ADAPTER_ERROR.INVALID_OPTIONS, `hit-core-adapter: ${label} requires a document object`, { reason: 'missing-doc' });
+    }
+    const x = readOption(input, 'x');
+    const y = readOption(input, 'y');
+    if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y)) {
+      fail(
+        HIT_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        `hit-core-adapter: ${label} requires finite numeric x and y coordinates`,
+        { reason: 'invalid-coordinates', actual: typeof x === 'number' && Number.isFinite(x) ? y : x },
+      );
+    }
+    const sceneToken = readOption(input, 'sceneToken');
+    const expectedToken = sceneToken !== undefined ? sceneToken : readOption(input, 'expectedSceneToken');
+    return { doc, x, y, expectedToken };
+  }
+
   function hitTestDocument(input) {
     ensureLive();
-    if (!input || typeof input !== 'object') return null;
-    const doc = input.doc || input.rootDocument || input.root || null;
-    if (!doc || typeof doc !== 'object') return null;
-    const x = input.x;
-    const y = input.y;
-    if (typeof x !== 'number' || !Number.isFinite(x)) return null;
-    if (typeof y !== 'number' || !Number.isFinite(y)) return null;
-    const expectedToken = input.sceneToken !== undefined ? input.sceneToken : input.expectedSceneToken;
+    const { doc, x, y, expectedToken } = resolveHitInput(input, 'hitTestDocument');
     const activeScene = packAndUpload(doc, packOptionsOf(input), expectedToken);
     const result = runTest(activeScene, x, y, false);
     if (result.hitRows.length === 0) return null;
@@ -830,18 +906,13 @@ export function createHitCoreAdapter(options) {
   function collectHitElementsAtPoint(docOrInput, x, y, options) {
     ensureLive();
     let input;
-    if (docOrInput && typeof docOrInput === 'object' && typeof docOrInput.doc === 'object') {
+    const wrappedDoc = docOrInput && typeof docOrInput === 'object' ? readOption(docOrInput, 'doc') : undefined;
+    if (wrappedDoc && typeof wrappedDoc === 'object') {
       input = docOrInput;
     } else {
       input = { doc: docOrInput, x, y, ...(options && typeof options === 'object' ? options : {}) };
     }
-    const doc = input.doc || input.rootDocument || input.root || null;
-    if (!doc || typeof doc !== 'object') return [];
-    const px = input.x;
-    const py = input.y;
-    if (typeof px !== 'number' || !Number.isFinite(px)) return [];
-    if (typeof py !== 'number' || !Number.isFinite(py)) return [];
-    const expectedToken = input.sceneToken !== undefined ? input.sceneToken : input.expectedSceneToken;
+    const { doc, x: px, y: py, expectedToken } = resolveHitInput(input, 'collectHitElementsAtPoint');
     const activeScene = packAndUpload(doc, packOptionsOf(input), expectedToken);
     const result = runTest(activeScene, px, py, true);
     return result.hits.slice();
@@ -865,13 +936,24 @@ export function createHitCoreAdapter(options) {
     if (disposed) return false;
     disposed = true;
     scene = null;
-    let status = null;
+    let status;
     try {
       status = fns.air_hit_session_free.call(ex, handle);
-    } catch {
-      status = null;
+    } catch (error) {
+      fail(
+        HIT_CORE_ADAPTER_ERROR.EXPORT_CALL_FAILED,
+        `hit-core-adapter: air_hit_session_free() threw: ${errorMessage(error)}`,
+        { exportName: 'air_hit_session_free', cause: error },
+      );
     }
     lastDisposeStatus = status;
+    if (status !== HIT_CORE_STATUS.OK) {
+      fail(
+        HIT_CORE_ADAPTER_ERROR.EXPORT_CALL_FAILED,
+        `hit-core-adapter: air_hit_session_free(${handle}) returned ${String(status)}`,
+        { exportName: 'air_hit_session_free', status, statusName: statusName(status) },
+      );
+    }
     return true;
   }
 
