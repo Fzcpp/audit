@@ -7,7 +7,8 @@
  *
  * Channel discipline:
  *   - Acquires 1 browser slot via tools/air-demo/run-headless.mjs acquireBrowserSlot
- *     with mainRoot D:/Projects2027/lowpoly-game (refuses if .team/chrome.lock exists).
+ *     with opts.mainRoot (default D:/Projects2027/lowpoly-game on win32, WORKTREE_ROOT elsewhere;
+ *     refuses if <mainRoot>/.team/chrome.lock exists).
  *   - Launches AT MOST 1 Chrome process at a time; arms run sequentially in isolated
  *     browser contexts (create -> run -> close context before next arm/run).
  *   - Always sets windowValid=false, windowValidReasons=["development-slot-window-no-chrome-lock"].
@@ -32,7 +33,7 @@ import { FIXTURE_IDS } from './fixtures/shared-head.mjs';
 
 export const MODULE_PATH = fileURLToPath(import.meta.url);
 export const SCHEMA = 'air-stress-core-report/1';
-export const DEFAULT_MAIN_ROOT = 'D:/Projects2027/lowpoly-game';
+export const DEFAULT_MAIN_ROOT = process.platform === 'win32' ? 'D:/Projects2027/lowpoly-game' : WORKTREE_ROOT;
 export const DEFAULT_DURATION_MS = 8000;
 export const DEFAULT_WARMUP_MS = 2000;
 export const DEFAULT_READY_TIMEOUT_MS = 60000;
@@ -40,6 +41,32 @@ export const DEFAULT_VIEWPORT = Object.freeze({ width: 1280, height: 720, dpr: 1
 export const BUTTON_CENTER = Object.freeze({ x: 72, y: 114 });
 export const UNCAPPED_EXTRA_ARGS = Object.freeze(['--use-angle=d3d11', '--ignore-gpu-blocklist', '--disable-gpu-vsync', '--disable-frame-rate-limit']);
 export const DEFAULT_GPU_EXTRA_ARGS = Object.freeze(['--use-angle=d3d11', '--ignore-gpu-blocklist']);
+
+const NON_WIN32_GPU_EXTRA_ARGS = Object.freeze(['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist']);
+const WINDOWS_FONT_CANDIDATES = Object.freeze(['C:/Windows/Fonts/msyh.ttc', 'C:/Windows/Fonts/simhei.ttf']);
+const CROSS_PLATFORM_FONT_CANDIDATES = Object.freeze([
+  '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+  '/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc',
+  '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc',
+  '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+]);
+
+export function pickStressFontPath(env = process.env, existsSync = fs.existsSync, platform = process.platform) {
+  const envFont = env ? env.STRESS_FONT : undefined;
+  if (typeof envFont === 'string' && envFont.length > 0) return envFont;
+  const candidates = platform === 'win32'
+    ? [...WINDOWS_FONT_CANDIDATES, ...CROSS_PLATFORM_FONT_CANDIDATES]
+    : [...CROSS_PLATFORM_FONT_CANDIDATES];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+export function pickStressGpuExtraArgs(platform = process.platform) {
+  if (platform === 'win32') return DEFAULT_GPU_EXTRA_ARGS;
+  return NON_WIN32_GPU_EXTRA_ARGS.slice();
+}
 
 /**
  * Resolve and validate the Chrome executable right before a real browser run.
@@ -200,7 +227,7 @@ export function buildAdapterFixtures(opts) {
   const outRoot = path.join(opts.outDir, 'adapter-build');
   fs.mkdirSync(outRoot, { recursive: true });
   const script = path.join(WORKTREE_ROOT, 'tools', 'browser-adapter', 'build-game-adapter.mjs');
-  const fontPath = process.env.STRESS_FONT || 'C:/Windows/Fonts/msyh.ttc';
+  const fontPath = pickStressFontPath();
   const args = [
     '--max-old-space-size=1536',
     script,
@@ -209,11 +236,8 @@ export function buildAdapterFixtures(opts) {
     '--out-root', outRoot,
     '--engine-root', opts.engineRoot,
   ];
-  if (fs.existsSync(fontPath)) {
+  if (fontPath) {
     args.push('--font', fontPath);
-  } else {
-    const fallbackTtf = 'C:/Windows/Fonts/simhei.ttf';
-    if (fs.existsSync(fallbackTtf)) args.push('--font', fallbackTtf);
   }
   const res = cp.spawnSync(process.execPath, args, {
     cwd: WORKTREE_ROOT,
@@ -645,15 +669,18 @@ async function executeSingleRun(session, ctx) {
   return record;
 }
 
-async function runAllScenariosInChrome(opts, serverOrigin, mode, extraChromeArgs, policyOverrides) {
+async function runAllScenariosInChrome(opts, serverOrigin, mode, extraChromeArgs, policyOverrides, deps = {}) {
   const scenariosReport = [];
-  const chrome = new ChromeSession({
+  const sessionOptions = {
     chromePath: opts.chromePath,
     width: opts.viewport.width,
     height: opts.viewport.height,
     extraArgs: extraChromeArgs || [],
     callTimeoutMs: 30000,
-  });
+  };
+  const chrome = typeof deps.createChromeSession === 'function'
+    ? deps.createChromeSession(sessionOptions)
+    : new ChromeSession(sessionOptions);
   const wallDeadline = Date.now() + opts.maxRunMs;
   try {
     await chrome.launch();
@@ -767,8 +794,8 @@ export async function runStress(rawOptions = {}, deps = {}) {
     }
 
     slot = await (deps.acquireBrowserSlot || acquireBrowserSlot)({
-      mainRoot: DEFAULT_MAIN_ROOT,
-      cwd: DEFAULT_MAIN_ROOT,
+      mainRoot: opts.mainRoot,
+      cwd: opts.mainRoot,
       maxSlots: 2,
       slotWaitMs: 2000,
       owner: opts.owner,
@@ -777,13 +804,14 @@ export async function runStress(rawOptions = {}, deps = {}) {
       throw new Error(`acquireBrowserSlot 失败: ${slot && slot.reason ? slot.reason : 'unknown'}`);
     }
 
-    const mainRun = await runAllScenariosInChrome(opts, serverHandle.origin, 'vsync-default', DEFAULT_GPU_EXTRA_ARGS, policyOverrides);
+    const gpuExtraArgs = pickStressGpuExtraArgs(deps.platform || process.platform);
+    const mainRun = await runAllScenariosInChrome(opts, serverHandle.origin, 'vsync-default', gpuExtraArgs, policyOverrides, deps);
     const scenarios = mainRun.scenarios;
 
     let uncappedRun = null;
     if (opts.uncapped) {
       try {
-        uncappedRun = await runAllScenariosInChrome(opts, serverHandle.origin, 'uncapped-flags', UNCAPPED_EXTRA_ARGS, policyOverrides);
+        uncappedRun = await runAllScenariosInChrome(opts, serverHandle.origin, 'uncapped-flags', UNCAPPED_EXTRA_ARGS, policyOverrides, deps);
       } catch (err) {
         uncappedRun = { error: String(err.message || err), scenarios: [] };
       }
