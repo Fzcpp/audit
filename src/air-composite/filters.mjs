@@ -159,17 +159,12 @@ function isNoopFunctionEntry(fn) {
     const computed = filterMatrixFor(name, rawValue);
     return isIdentityColorMatrix(computed.matrix, computed.offset);
   }
-  try {
-    if (name === 'opacity') {
-      const p = unitAmount(rawValue, 'opacity');
-      return Number.isFinite(p) && clamp01(p) === 1;
-    }
-    const computed = filterMatrixFor(name, rawValue);
-    return isIdentityColorMatrix(computed.matrix, computed.offset);
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-    return false;
+  if (name === 'opacity') {
+    const p = unitAmount(rawValue, 'opacity');
+    return Number.isFinite(p) && clamp01(p) === 1;
   }
+  const computed = filterMatrixFor(name, rawValue);
+  return isIdentityColorMatrix(computed.matrix, computed.offset);
 }
 
 function hasNonIdentityAlpha(source) {
@@ -430,31 +425,26 @@ function isIdentityDescriptorObject(descriptor, opts, depth) {
  *   independent requirement).
  * `undefined`/`null`/`'none'`/`''` mean "no filter declared" and are identity
  * (`true`). A field-less OBJECT carries no filter evidence and returns `false`
- * (fail-closed — no evidence is not proof of identity). Invalid/hostile inputs
- * return false; `ValueCoreAdapterError` (kernel fault or unbound value core
- * adapter while parsing a CSS filter string) propagates and is never swallowed
- * into an identity/false verdict.
+ * (fail-closed — no evidence is not proof of identity). Non-descriptor values
+ * and CSS chains the kernel rejects as invalid grammar return `false`; thrown
+ * exceptions (malformed numeric values, throwing getters, or kernel/adapter
+ * `ValueCoreAdapterError` faults) propagate and are never caught into a verdict.
  */
 export function isIdentityFilterDescriptor(descriptor, options = {}, depth = 0) {
   if (descriptor === undefined || descriptor === null || descriptor === '') return true;
   if (descriptor === 'none') return true;
   if (depth > 3) return false;
   const opts = options && typeof options === 'object' ? options : {};
-  try {
-    if (typeof descriptor === 'string') {
-      const state = buildFilterState(descriptor);
-      return isIdentityFilterDescriptor(state, opts, depth + 1);
-    }
-    if (!descriptor || typeof descriptor !== 'object') return false;
-    if (isArrayOrView(descriptor)) return false;
-    if (descriptor.filter && typeof descriptor.filter === 'string' && !descriptor.steps && !descriptor.functions) {
-      return isIdentityFilterDescriptor(descriptor.filter, opts, depth + 1);
-    }
-    return isIdentityDescriptorObject(descriptor, opts, depth);
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-    return false;
+  if (typeof descriptor === 'string') {
+    const state = buildFilterState(descriptor);
+    return isIdentityFilterDescriptor(state, opts, depth + 1);
   }
+  if (!descriptor || typeof descriptor !== 'object') return false;
+  if (isArrayOrView(descriptor)) return false;
+  if (descriptor.filter && typeof descriptor.filter === 'string' && !descriptor.steps && !descriptor.functions) {
+    return isIdentityFilterDescriptor(descriptor.filter, opts, depth + 1);
+  }
+  return isIdentityDescriptorObject(descriptor, opts, depth);
 }
 
 /**
@@ -484,102 +474,97 @@ export function isIdentityFilterDescriptor(descriptor, options = {}, depth = 0) 
  */
 export function isIdentityFilterPlan(input, depth = 0) {
   if (!input || typeof input !== 'object' || isArrayOrView(input) || depth > 4) return false;
-  try {
-    if (hasBlockingSupportOrTruncation(input)) return false;
-    if (input.unsupportedFilter === true || input.chainTooLong === true || input.skipped === true || input.blocked === true) return false;
-    if (input.identityFilter === false) return false;
-    if (input.supported === false) {
-      const dropShadowOnly = Array.isArray(input.unsupported) && input.unsupported.length > 0
-        && input.unsupported.every((entry) => entry === 'drop-shadow');
-      if (!dropShadowOnly || hasShadowWork(input)) return false;
-    }
-    if (hasNonIdentityAlpha(input) || hasNonZeroBlur(input) || hasShadowWork(input)) return false;
-    // M958-r2 (P2): items whose draw form the direct identity quad cannot
-    // reproduce (texture/uv/matrix/radius/clip/colour diversity) fall back to
-    // the snapshot path. Resolved geo is exempt: its `matrix` is the content
-    // AABB transform (already baked into `content`), its `radius` is scaled
-    // radii, and its `color` is absent by construction.
-    if (isItemShapedInput(input) && input.identityFilter === undefined && input.groupFilter === undefined
-      && input.blurCss === undefined && hasNonDirectDrawItemForm(input)) return false;
-    if (input.backdropBlur || input.backdropFilter || input.backdrop === true || input.needsBackdrop === true) return false;
-    if (input.role === 'backdrop-blur' || input.kind === BACKDROP_KIND || input.kind === 'BACKDROP_BLUR' || input.kind === 'backdrop-blur') return false;
-    if (input.steps !== undefined) {
-      if (!isArrayOrView(input.steps) || !input.steps.every(isIdentityStep)) return false;
-    }
-    if (input.functions !== undefined) {
-      if (!isArrayOrView(input.functions) || !input.functions.every(isNoopFunctionEntry)) return false;
-    }
-    if (input.reason !== undefined && input.reason !== null) return false;
-
-    // M958-r2: a CSS-string `filter` field is a real declared filter — parse
-    // it (via buildFilterState) and require it to be identity too. The string
-    // is authoritative for the filter itself: when it is present it must
-    // classify identity (a structured field beside it cannot rescue a url()
-    // string, and a url() string can never be rescued by the gates above
-    // because the string was never parsed). It does not need to be EQUAL to
-    // any structured mirror — both must simply be identity.
-    if (typeof input.filter === 'string') {
-      if (!isIdentityFilterDescriptor(input.filter, {}, depth + 1)) return false;
-      // A string-only item (no structured seats) is decided by the string.
-      if (input.filterState === undefined || input.filterState === null
-        || (input.role === undefined && input.kind === undefined && input.itemIndex === undefined)) {
-        if (input.needsOffscreenPass === true) return false;
-        return true;
-      }
-      // Structured evidence beside the string is judged by the branches below.
-    }
-
-    // Resolved geometry (`geo` from computeFilterRegion / computeElementFilterRegion).
-    if (input.identityFilter !== undefined || input.groupFilter !== undefined || input.blurCss !== undefined) {
-      if (input.groupFilter !== undefined && input.groupFilter !== null) {
-        if (!isIdentityFilterDescriptor(input.groupFilter, { allowDerivedBlurZeroOffscreenFlag: false })) return false;
-      } else if (input.identityFilter !== true && !Array.isArray(input.steps)) {
-        return false;
-      }
-      // `identityFilter: true` alone is the claim, not evidence for it:
-      // resolved geo always carries supported/unsupported (evidence), a bare
-      // hand-written `{identityFilter:true}` does not.
-      if (input.identityFilter === true && !hasFilterEvidence(input) && !Array.isArray(input.steps)) return false;
-      return input.needsOffscreenPass !== true;
-    }
-
-    if (input.filterState !== undefined && input.filterState !== null) {
-      if (!isIdentityFilterDescriptor(input.filterState)) return false;
-      if (input.needsOffscreenPass === true && input.filterState.needsOffscreenPass !== true) return false;
-      return true;
-    }
-
-    if (input.filter !== undefined && input.filter !== null && typeof input.filter === 'object' && !isArrayOrView(input.filter)) {
-      if (!isIdentityFilterPlan({ ...input.filter, filter: undefined, steps: undefined, functions: undefined }, depth + 1)) return false;
-      if (!isIdentityFilterDescriptor(input.filter)) return false;
-      if (input.filter.state && typeof input.filter.state === 'object' && !isArrayOrView(input.filter.state)) {
-        if (!isIdentityFilterDescriptor(input.filter.state)) return false;
-      }
-      if (input.needsOffscreenPass === true && input.filter.needsOffscreenPass !== true) return false;
-      return true;
-    }
-
-    // Bare `plan.filters` mirror: no steps/functions — only alpha/blur fields.
-    if (input.itemIndex !== undefined || input.role === 'filter' || input.kind === 9) {
-      if (input.needsOffscreenPass === true) return false;
-      if (input.supported === false) return false;
-      if (input.supported === undefined && !Array.isArray(input.unsupported) && !Array.isArray(input.functions)) {
-        // Mirror without explicit `supported` still runs through the element
-        // pass degrade path — safe only when it has no unsupported list at all.
-        if (input.unsupported !== undefined) return false;
-      }
-      return true;
-    }
-
-    // Field-less objects carry no filter evidence: fail closed.
-    if (!hasFilterEvidence(input)) return false;
-
-    // Raw descriptor / state fallback (also verifies matrix/colorMatrix fields).
-    return isIdentityFilterDescriptor(input);
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-    return false;
+  if (hasBlockingSupportOrTruncation(input)) return false;
+  if (input.unsupportedFilter === true || input.chainTooLong === true || input.skipped === true || input.blocked === true) return false;
+  if (input.identityFilter === false) return false;
+  if (input.supported === false) {
+    const dropShadowOnly = Array.isArray(input.unsupported) && input.unsupported.length > 0
+      && input.unsupported.every((entry) => entry === 'drop-shadow');
+    if (!dropShadowOnly || hasShadowWork(input)) return false;
   }
+  if (hasNonIdentityAlpha(input) || hasNonZeroBlur(input) || hasShadowWork(input)) return false;
+  // M958-r2 (P2): items whose draw form the direct identity quad cannot
+  // reproduce (texture/uv/matrix/radius/clip/colour diversity) disqualify
+  // identity and use the snapshot path. Resolved geo is exempt: its `matrix`
+  // is the content AABB transform (already baked into `content`), its `radius`
+  // is scaled radii, and its `color` is absent by construction.
+  if (isItemShapedInput(input) && input.identityFilter === undefined && input.groupFilter === undefined
+    && input.blurCss === undefined && hasNonDirectDrawItemForm(input)) return false;
+  if (input.backdropBlur || input.backdropFilter || input.backdrop === true || input.needsBackdrop === true) return false;
+  if (input.role === 'backdrop-blur' || input.kind === BACKDROP_KIND || input.kind === 'BACKDROP_BLUR' || input.kind === 'backdrop-blur') return false;
+  if (input.steps !== undefined) {
+    if (!isArrayOrView(input.steps) || !input.steps.every(isIdentityStep)) return false;
+  }
+  if (input.functions !== undefined) {
+    if (!isArrayOrView(input.functions) || !input.functions.every(isNoopFunctionEntry)) return false;
+  }
+  if (input.reason !== undefined && input.reason !== null) return false;
+
+  // M958-r2: a CSS-string `filter` field is a real declared filter — parse
+  // it (via buildFilterState) and require it to be identity too. The string
+  // is authoritative for the filter itself: when it is present it must
+  // classify identity (a structured field beside it cannot rescue a url()
+  // string, and a url() string can never be rescued by the gates above
+  // because the string was never parsed). It does not need to be EQUAL to
+  // any structured mirror — both must simply be identity.
+  if (typeof input.filter === 'string') {
+    if (!isIdentityFilterDescriptor(input.filter, {}, depth + 1)) return false;
+    // A string-only item (no structured seats) is decided by the string.
+    if (input.filterState === undefined || input.filterState === null
+      || (input.role === undefined && input.kind === undefined && input.itemIndex === undefined)) {
+      if (input.needsOffscreenPass === true) return false;
+      return true;
+    }
+    // Structured evidence beside the string is judged by the branches below.
+  }
+
+  // Resolved geometry (`geo` from computeFilterRegion / computeElementFilterRegion).
+  if (input.identityFilter !== undefined || input.groupFilter !== undefined || input.blurCss !== undefined) {
+    if (input.groupFilter !== undefined && input.groupFilter !== null) {
+      if (!isIdentityFilterDescriptor(input.groupFilter, { allowDerivedBlurZeroOffscreenFlag: false })) return false;
+    } else if (input.identityFilter !== true && !Array.isArray(input.steps)) {
+      return false;
+    }
+    // `identityFilter: true` alone is the claim, not evidence for it:
+    // resolved geo always carries supported/unsupported (evidence), a bare
+    // hand-written `{identityFilter:true}` does not.
+    if (input.identityFilter === true && !hasFilterEvidence(input) && !Array.isArray(input.steps)) return false;
+    return input.needsOffscreenPass !== true;
+  }
+
+  if (input.filterState !== undefined && input.filterState !== null) {
+    if (!isIdentityFilterDescriptor(input.filterState)) return false;
+    if (input.needsOffscreenPass === true && input.filterState.needsOffscreenPass !== true) return false;
+    return true;
+  }
+
+  if (input.filter !== undefined && input.filter !== null && typeof input.filter === 'object' && !isArrayOrView(input.filter)) {
+    if (!isIdentityFilterPlan({ ...input.filter, filter: undefined, steps: undefined, functions: undefined }, depth + 1)) return false;
+    if (!isIdentityFilterDescriptor(input.filter)) return false;
+    if (input.filter.state && typeof input.filter.state === 'object' && !isArrayOrView(input.filter.state)) {
+      if (!isIdentityFilterDescriptor(input.filter.state)) return false;
+    }
+    if (input.needsOffscreenPass === true && input.filter.needsOffscreenPass !== true) return false;
+    return true;
+  }
+
+  // Bare `plan.filters` mirror: no steps/functions — only alpha/blur fields.
+  if (input.itemIndex !== undefined || input.role === 'filter' || input.kind === 9) {
+    if (input.needsOffscreenPass === true) return false;
+    if (input.supported === false) return false;
+    if (input.supported === undefined && !Array.isArray(input.unsupported) && !Array.isArray(input.functions)) {
+      // Mirror without explicit `supported` still runs through the element
+      // pass degrade path — safe only when it has no unsupported list at all.
+      if (input.unsupported !== undefined) return false;
+    }
+    return true;
+  }
+
+  // Field-less objects carry no filter evidence: fail closed.
+  if (!hasFilterEvidence(input)) return false;
+
+  // Raw descriptor / state branch (also verifies matrix/colorMatrix fields).
+  return isIdentityFilterDescriptor(input);
 }
 
 /**
@@ -795,11 +780,11 @@ export function omittedFilterDefault(name) {
 
 function resolveOmittedValue(fn, value) {
   if (value === undefined || value === null || value === '') {
-    const fallback = omittedFilterDefault(fn);
-    if (fallback === undefined) {
+    const omitted = omittedFilterDefault(fn);
+    if (omitted === undefined) {
       throw new RangeError(`filterMatrixFor: unsupported color filter '${String(fn)}'`);
     }
-    return fallback;
+    return omitted;
   }
   return value;
 }
