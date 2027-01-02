@@ -306,9 +306,11 @@ test('m737 G1: default pipeline is a real air-composite pipeline (noop contract 
 // G2: SVG renderPlanSupported stays false by design; M711 decode reaches map
 // ---------------------------------------------------------------------------
 
-test('m737 G2: svg.renderPlanSupported stays false and M711-decoded SVG reaches resourceMap', async () => {
+test('m737 G2: svg.renderPlanSupported stays false and failing createImageBitmap SVG decode records error without <img> retry', async () => {
+  let imageElementCount = 0;
   class FakeImage {
     constructor() {
+      imageElementCount += 1;
       this.onload = null;
       this.onerror = null;
       this.naturalWidth = 24;
@@ -326,9 +328,10 @@ test('m737 G2: svg.renderPlanSupported stays false and M711-decoded SVG reaches 
   const env = envBundle.env;
   env.Image = FakeImage;
   env.Blob = class FakeBlob { constructor(parts, opts) { this.parts = parts; this.type = opts && opts.type; } };
-  env.createImageBitmap = async (input) => {
-    if (input instanceof FakeImage) return { width: 24, height: 24 };
-    throw new Error('The source image could not be decoded.'); // Chrome Blob rejection (M711)
+  let bitmapCalls = 0;
+  env.createImageBitmap = async () => {
+    bitmapCalls += 1;
+    throw new Error('The source image could not be decoded.');
   };
   const html = '<html><body><svg viewBox="0 0 24 24" width="24" height="24"><path d="M8 5v14l11-7z" fill="#fff"/></svg><div>MENU</div><script>setup</script></body></html>';
   const stub = createStubAssemblyFactory({});
@@ -348,16 +351,17 @@ test('m737 G2: svg.renderPlanSupported stays false and M711-decoded SVG reaches 
     await boot.init();
     await flushAsync(20);
     const diag = boot.getDiagnostics().imageResources;
-    assert.equal(diag.svg.renderPlanSupported, false, 'flag stays false until render-plan SVG emission exists');
+    assert.equal(diag.svg.renderPlanSupported, false, 'flag stays false on stub assembly');
     assert.ok(diag.svg.entries >= 1, 'inline svg registered');
-    assert.equal(diag.svg.error, 0, 'M711 fallback decodes instead of erroring every entry');
-    assert.ok(diag.svg.ready >= 1, 'decoded entry is ready');
-    // The stub assembly exposes no textureManager, so boot cannot upload the
-    // decoded SVG into a runtime page here (real-assembly upload is pinned
-    // by m566). What boot owns end-to-end is the registry decode result:
+    assert.equal(diag.svg.error, diag.svg.entries, 'every failing SVG entry is recorded in error state');
+    assert.equal(diag.svg.ready, 0, 'no entry becomes ready when createImageBitmap rejects');
+    assert.equal(diag.svg.decodedTotal, 0, 'no SVG is decoded without fallback');
+    assert.equal(diag.svg.failedTotal, diag.svg.entries, 'failedTotal matches failed entries');
+    assert.ok(typeof diag.svg.lastError === 'string' && diag.svg.lastError.includes('could not be decoded'), `decode error recorded in diagnostics: ${diag.svg.lastError}`);
+    assert.equal(imageElementCount, 0, 'no <img> fallback retry is created after createImageBitmap rejects');
+    assert.ok(bitmapCalls >= 1, 'createImageBitmap single decoder was invoked');
     assert.ok(boot.svgRegistry, 'svg registry exists');
-    const readyKeys = [...boot.svgRegistry.resourceMap.keys()];
-    assert.ok(readyKeys.length >= 1, 'decoded SVG raster present in registry resourceMap');
+    assert.equal(boot.svgRegistry.resourceMap.size, 0, 'failed SVG decode never populates resourceMap');
     boot.render(16);
     const after = boot.getDiagnostics().imageResources;
     assert.equal(after.svg.renderPlanSupported, false);

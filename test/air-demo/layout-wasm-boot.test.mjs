@@ -124,7 +124,7 @@ test('createAirGameBoot fails closed CORE_WASM_FETCH_FAILED when the core is mis
     assert.equal(boot.state, 'failed');
     assert.equal(boot.core, null);
     assert.equal(boot.runtimeHandle, null);
-    assert.deepEqual(calls, resolveCoreWasmUrlCandidates(baseUrl), 'all default core candidates probed');
+    assert.deepEqual(calls, [resolveCoreWasmUrl(baseUrl)], 'only the canonical default core URL is requested');
     assertNoStandaloneRequests(calls, 'missing core');
   } finally {
     if (boot) boot.dispose();

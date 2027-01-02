@@ -16,6 +16,7 @@ import {
   DEMO_CSS_TEXTS,
   getDemoPrecompiledRules,
 } from '../../demo/air1-static/boot.mjs';
+import { fetchWasmWithLoader } from '../../src/air-web-boot/resources.mjs';
 import { ATLAS_PLAN_ABI, hasAtlasPlanExports, createAtlasPlanKernel } from '../../src/air-texture/atlas-plan-kernel.mjs';
 import {
   bakeFontAsset,
@@ -73,25 +74,15 @@ test('WP-UNI (a): demo boot.mjs references dist paths only and .br twin round-tr
   assert.ok(decompressed.equals(plain), '.wasm.br decompresses byte-identical to committed .wasm');
 });
 
-test('WP-UNI (a): demo fetchCoreWasm loads dist plain and falls back to dist .br with byte equality', async () => {
+test('WP-UNI (a): demo fetchCoreWasm selects dist brotli and never falls back to plain on failure', async () => {
   const plain = readRepoFile(DIST_V5_REL);
   const compressed = readRepoFile(DIST_V5_BR_REL);
-
-  const plainCalls = [];
-  const plainResult = await fetchCoreWasm(async (url) => {
-    plainCalls.push(String(url));
-    return { ok: true, status: 200, arrayBuffer: async () => plain };
-  });
-  assert.equal(plainResult.source, 'plain');
-  assert.equal(plainResult.url, DEFAULT_CORE_URL);
-  assert.equal(Buffer.from(plainResult.bytes).equals(plain), true);
-  assert.deepEqual(plainCalls, [DEFAULT_CORE_URL]);
 
   const brCalls = [];
   const brResult = await fetchCoreWasm(async (url) => {
     const u = String(url);
     brCalls.push(u);
-    if (u.endsWith('.wasm.br')) {
+    if (u === DEFAULT_CORE_BR_URL) {
       return { ok: true, status: 200, arrayBuffer: async () => compressed };
     }
     return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) };
@@ -101,7 +92,35 @@ test('WP-UNI (a): demo fetchCoreWasm loads dist plain and falls back to dist .br
   assert.equal(brResult.source, 'br');
   assert.equal(brResult.url, DEFAULT_CORE_BR_URL);
   assert.equal(Buffer.from(brResult.bytes).equals(plain), true);
-  assert.deepEqual(brCalls, [DEFAULT_CORE_URL, DEFAULT_CORE_BR_URL]);
+  assert.deepEqual(brCalls, [DEFAULT_CORE_BR_URL]);
+
+  const failCalls = [];
+  await assert.rejects(
+    fetchCoreWasm(async (url) => {
+      const u = String(url);
+      failCalls.push(u);
+      if (u === DEFAULT_CORE_URL) {
+        return { ok: true, status: 200, arrayBuffer: async () => plain };
+      }
+      return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) };
+    }, {
+      decompressBr: (bytes) => new Uint8Array(brotliDecompressSync(bytes)),
+    }),
+    (err) => err && err.code === 'AIR_WEB_BOOT_WASM_FETCH_FAILED' && err.details && err.details.url === DEFAULT_CORE_BR_URL,
+  );
+  assert.deepEqual(failCalls, [DEFAULT_CORE_BR_URL], 'plain .wasm is never fetched as a fallback');
+
+  const plainCalls = [];
+  const plainResult = await fetchWasmWithLoader(DEFAULT_CORE_URL, { preferBr: false }, {
+    fetchBytes: async (url) => {
+      plainCalls.push(String(url));
+      return { ok: true, status: 200, arrayBuffer: async () => plain };
+    },
+  });
+  assert.equal(plainResult.source, 'plain');
+  assert.equal(plainResult.url, DEFAULT_CORE_URL);
+  assert.equal(Buffer.from(plainResult.bytes).equals(plain), true);
+  assert.deepEqual(plainCalls, [DEFAULT_CORE_URL]);
 });
 
 test('WP-UNI (a): demo precompiled rules match DEMO_CSS_TEXTS and boot instantiates committed dist once', async () => {

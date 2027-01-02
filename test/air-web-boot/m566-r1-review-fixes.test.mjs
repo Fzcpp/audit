@@ -212,20 +212,28 @@ test('m566 r1 P2-1: createSvgResolverBridge resolves the same-tree node through 
   resolver.dispose();
 });
 
-test('m566 r1 P2-1: createSvgResolverBridge returns null before a resolver exists and resolves the single node regardless of throwing options', () => {
+test('m566 r1 P2-1: createSvgResolverBridge returns null before a resolver exists and propagates throwing resolve options', () => {
   const doc = buildDocumentFromHtml('<html><body><svg viewBox="0 0 4 4"><rect width="1" height="1"/></svg></body></html>');
   const svg = doc.querySelector('svg');
+  const viewportError = new Error('no viewport');
   let supplied = null;
+  let throwOptions = true;
   const bridge = createSvgResolverBridge({
     getResolver: () => supplied,
-    getResolveOptions: () => { throw new Error('no viewport'); },
+    getResolveOptions: () => {
+      if (throwOptions) throw viewportError;
+      return { viewport: { width: 100, height: 100, dpr: 1 } };
+    },
   });
   assert.equal(bridge.resolveNode(svg), null);
   assert.equal(bridge._cache.get(svg), undefined);
-  assert.doesNotThrow(() => bridge.resolveNode(null));
+  assert.equal(bridge.resolveNode(null), null);
   supplied = kernelSvgView([{ selector: 'svg', declarations: { color: 'rgb(1, 2, 3)' } }], { width: 100, height: 100 });
+  assert.throws(() => bridge.resolveNode(svg), (err) => err === viewportError, 'throwing getResolveOptions propagates without fallback');
+  assert.equal(bridge.resolveNode(null), null, 'null node short-circuits before resolve options');
+  throwOptions = false;
   const record = bridge.resolveNode(svg);
-  assert.ok(record, 'same-tree node resolves once a resolver exists');
+  assert.ok(record, 'same-tree node resolves once a resolver exists and options succeed');
   assert.equal(record.length, 128);
   assert.equal(supplied.getStyleRecordV2(svg), record);
   supplied.dispose();

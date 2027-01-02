@@ -10,10 +10,12 @@
  *     JS oracle `parseSelectorList`;
  *   - invalid selectors fail with the kernel's typed `SelectorError`
  *     (message + UTF-16 position parity with the JS oracle);
- *   - kernel unavailability fails closed with the typed
- *     `SelectorKernelUnavailableError` (no silent JS fallback): a JS-mode
- *     parser cannot be injected, missing exports are rejected, and the
- *     default path never calls the JS oracle;
+ *   - kernel unavailability fails closed with typed errors (no silent JS
+ *     fallback): `createSelectorParser` throws `SelectorKernelError`
+ *     (`SELECTOR_KERNEL_INVALID_SOURCE` / `SELECTOR_KERNEL_MISSING_EXPORTS`)
+ *     without a full kernel source, a JS-mode parser object cannot be injected
+ *     into `rule-adapter` (`SelectorKernelUnavailableError`), and the default
+ *     path never calls the JS oracle;
  *   - bake-rules (`bakeCssTextsToPrecompiledTable`) and rule-adapter
  *     (`adaptCompilerRulesToResolver`) both route the resolver string-parse
  *     path through the kernel, with the exact same resolver AST shape the
@@ -342,9 +344,15 @@ test('PARSE-1b: invalid selectors fail with the typed kernel SelectorError (orac
 });
 
 test('PARSE-1b: kernel unavailable or non-kernel parser fails closed with the typed error', () => {
-  // A JS-mode parser (no selector-parse exports) is rejected, never accepted
-  // as a silent fallback.
-  const jsParser = createSelectorParser();
+  // createSelectorParser is kernel-only: no source fails with INVALID_SOURCE
+  // and non-kernel parsers are rejected, never accepted as a silent fallback.
+  assert.throws(
+    () => createSelectorParser(),
+    (err) => err instanceof SelectorKernelError
+      && err.name === 'SelectorKernelError'
+      && err.code === 'SELECTOR_KERNEL_INVALID_SOURCE',
+  );
+  const jsParser = { mode: 'js', parseSelectorList };
   assert.equal(jsParser.mode, 'js');
   assert.throws(
     () => setSelectorKernelParser(jsParser),
@@ -355,22 +363,22 @@ test('PARSE-1b: kernel unavailable or non-kernel parser fails closed with the ty
   );
   assert.throws(
     () => parseResolverSelectorList('.a', { parser: jsParser }),
-    (err) => err instanceof SelectorKernelUnavailableError,
+    (err) => err instanceof SelectorKernelUnavailableError && err.code === 'SELECTOR_KERNEL_UNAVAILABLE',
   );
   assert.throws(
     () => parseResolverSelectorList('.a', { parser: 'js ' }),
-    (err) => err instanceof SelectorKernelUnavailableError,
+    (err) => err instanceof SelectorKernelUnavailableError && err.code === 'SELECTOR_KERNEL_UNAVAILABLE',
   );
   assert.throws(
     () => parseResolverSelectorList('.a', { parser: null }),
-    (err) => err instanceof SelectorKernelUnavailableError,
+    (err) => err instanceof SelectorKernelUnavailableError && err.code === 'SELECTOR_KERNEL_UNAVAILABLE',
   );
   assert.throws(
     () => parseResolverSelectorList('.a', 'js'),
     (err) => err instanceof SelectorKernelUnavailableError && err.code === 'SELECTOR_KERNEL_INVALID_OPTIONS',
   );
   // A partial export surface (missing the 8 air_style_selector_* functions)
-  // is rejected fail-closed by createSelectorKernelParser, so it can never be
+  // is rejected fail-closed by createSelectorParser itself, so it can never be
   // installed as the kernel parser. The unified core links the selector-parse
   // feature, so the partial surface is modelled by stripping those exports.
   const coreBinding = instantiateKernel(CORE_V5_WASM_PATH);
@@ -378,8 +386,12 @@ test('PARSE-1b: kernel unavailable or non-kernel parser fails closed with the ty
   for (const name of SELECTOR_KERNEL_FUNCTION_EXPORTS) delete partialExports[name];
   const partialStyleKernel = { exports: partialExports, memory: coreBinding.memory };
   assert.throws(
-    () => setSelectorKernelParser(createSelectorParser(partialStyleKernel)),
-    (err) => err instanceof SelectorKernelUnavailableError,
+    () => createSelectorParser(partialStyleKernel),
+    (err) => err instanceof SelectorKernelError && err.code === 'SELECTOR_KERNEL_MISSING_EXPORTS',
+  );
+  assert.throws(
+    () => setSelectorKernelParser({ mode: 'kernel' }),
+    (err) => err instanceof SelectorKernelUnavailableError && err.code === 'SELECTOR_KERNEL_UNAVAILABLE',
   );
   // Kernel-internal failures (non-SelectorError, non-SelectorKernelError) are
   // rethrown as-is; kernel ABI violations become the typed unavailable error.
