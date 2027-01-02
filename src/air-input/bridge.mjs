@@ -724,7 +724,7 @@ export function createAirInputBridge(options = {}) {
   const touchScrollEnabled = opts.touchScroll !== false;
 
   const stats = {
-    received: 0, handled: 0, ignored: 0, invalid: 0, errors: 0,
+    received: 0, handled: 0, ignored: 0, invalid: 0, errors: 0, lastError: null, lastHitTestError: null,
     pointerdown: 0, pointermove: 0, pointerup: 0, pointercancel: 0,
     mousedown: 0, mousemove: 0, mouseup: 0,
     touchstart: 0, touchmove: 0, touchend: 0, touchcancel: 0,
@@ -756,6 +756,7 @@ export function createAirInputBridge(options = {}) {
     lastHit: null,
     lastClick: null,
     lastEvent: null,
+    providerError: null,
   };
   let hoverSet = new Set();
   let hoverChain = [];
@@ -932,6 +933,22 @@ export function createAirInputBridge(options = {}) {
   };
 
   // ---- 时钟 / 视口 / 样式 / 布局 ----
+  function asBridgeError(code, message, cause) {
+    if (cause && cause.name === 'AirInputBridgeError' && typeof cause.code === 'string') return cause;
+    const err = new Error(message, { cause });
+    err.name = 'AirInputBridgeError';
+    err.code = code;
+    return err;
+  }
+
+  function failBridge(code, message, cause) {
+    const err = asBridgeError(code, message, cause);
+    stats.errors += 1;
+    stats.lastError = err;
+    state.providerError = err;
+    throw err;
+  }
+
   function now() {
     try {
       if (typeof opts.now === 'function') {
@@ -942,8 +959,8 @@ export function createAirInputBridge(options = {}) {
         const t = platform.now();
         if (typeof t === 'number' && Number.isFinite(t)) return t;
       }
-    } catch {
-      stats.errors += 1;
+    } catch (err) {
+      failBridge('AIR_INPUT_CLOCK_FAILED', 'air-input: now provider failed', err);
     }
     return Date.now();
   }
@@ -954,8 +971,8 @@ export function createAirInputBridge(options = {}) {
       if (typeof opts.viewport === 'function') return normalizeViewport(opts.viewport());
       if (opts.viewport && typeof opts.viewport === 'object') return normalizeViewport(opts.viewport);
       if (platform && typeof platform.getViewport === 'function') return normalizeViewport(platform.getViewport());
-    } catch {
-      stats.errors += 1;
+    } catch (err) {
+      failBridge('AIR_INPUT_VIEWPORT_FAILED', 'air-input: viewport provider failed', err);
     }
     return normalizeViewport(null);
   }
@@ -963,62 +980,44 @@ export function createAirInputBridge(options = {}) {
   // StyleRecord v2 side tables (ref words 108..119) win over the legacy
   // transform side tables: a 128-word row's ref word only addresses v2 rows.
   function resolveV2SideTables() {
-    try {
-      if (getStyleRecordV2SideTablesOption) {
-        const tables = getStyleRecordV2SideTablesOption();
-        return tables && typeof tables === 'object' ? tables : null;
-      }
-      if (typeof styleRecordV2SideTablesOption === 'function') {
-        const tables = styleRecordV2SideTablesOption();
-        return tables && typeof tables === 'object' ? tables : null;
-      }
-      if (styleRecordV2SideTablesOption && typeof styleRecordV2SideTablesOption === 'object') {
-        return styleRecordV2SideTablesOption;
-      }
-    } catch {
-      stats.errors += 1;
+    if (getStyleRecordV2SideTablesOption) {
+      const tables = getStyleRecordV2SideTablesOption();
+      return tables && typeof tables === 'object' ? tables : null;
     }
-    try {
-      const attached = doc._styleRecordV2SideTables;
-      if (typeof attached === 'function') {
-        const tables = attached();
-        return tables && typeof tables === 'object' ? tables : null;
-      }
-      if (attached && typeof attached === 'object') return attached;
-    } catch {
-      stats.errors += 1;
+    if (typeof styleRecordV2SideTablesOption === 'function') {
+      const tables = styleRecordV2SideTablesOption();
+      return tables && typeof tables === 'object' ? tables : null;
     }
+    if (styleRecordV2SideTablesOption && typeof styleRecordV2SideTablesOption === 'object') {
+      return styleRecordV2SideTablesOption;
+    }
+    const attached = doc._styleRecordV2SideTables;
+    if (typeof attached === 'function') {
+      const tables = attached();
+      return tables && typeof tables === 'object' ? tables : null;
+    }
+    if (attached && typeof attached === 'object') return attached;
     return null;
   }
 
   function resolveSideTables() {
     const v2 = resolveV2SideTables();
     if (v2) return v2;
-    try {
-      if (getSideTablesOption) {
-        const tables = getSideTablesOption();
-        return tables && typeof tables === 'object' ? tables : null;
-      }
-      if (typeof sideTablesOption === 'function') {
-        const tables = sideTablesOption();
-        return tables && typeof tables === 'object' ? tables : null;
-      }
-      if (sideTablesOption && typeof sideTablesOption === 'object') return sideTablesOption;
-    } catch {
-      stats.errors += 1;
+    if (getSideTablesOption) {
+      const tables = getSideTablesOption();
+      return tables && typeof tables === 'object' ? tables : null;
     }
-    // 文档级侧表回退（附加式）：桥选项未提供侧表时读取 doc._transformSideTables
-    // （对象或返回对象的函数），与打包器/适配器的入参回退保持同一契约。
-    try {
-      const attached = doc._transformSideTables;
-      if (typeof attached === 'function') {
-        const tables = attached();
-        return tables && typeof tables === 'object' ? tables : null;
-      }
-      if (attached && typeof attached === 'object') return attached;
-    } catch {
-      stats.errors += 1;
+    if (typeof sideTablesOption === 'function') {
+      const tables = sideTablesOption();
+      return tables && typeof tables === 'object' ? tables : null;
     }
+    if (sideTablesOption && typeof sideTablesOption === 'object') return sideTablesOption;
+    const attached = doc._transformSideTables;
+    if (typeof attached === 'function') {
+      const tables = attached();
+      return tables && typeof tables === 'object' ? tables : null;
+    }
+    if (attached && typeof attached === 'object') return attached;
     return null;
   }
 
@@ -1028,9 +1027,8 @@ export function createAirInputBridge(options = {}) {
     let core;
     try {
       core = getCoreOption();
-    } catch {
-      stats.errors += 1;
-      return null;
+    } catch (err) {
+      failBridge('AIR_INPUT_CORE_PROVIDER_FAILED', 'air-input: getCore provider failed', err);
     }
     if (core === null || core === undefined) return null;
     if (core !== hitAdapterCore) {
@@ -1045,21 +1043,22 @@ export function createAirInputBridge(options = {}) {
   // `styleRecord` records are never a style source (S6-5d).
   function styleOf(node) {
     if (customStyleOf) {
+      let style;
       try {
-        const style = customStyleOf(node);
-        if (style !== null && style !== undefined) return style;
-      } catch {
-        stats.errors += 1;
-        return null;
+        style = customStyleOf(node);
+      } catch (err) {
+        failBridge('AIR_INPUT_STYLE_PROVIDER_FAILED', 'air-input: getStyleOf failed', err);
       }
+      if (style !== null && style !== undefined) return style;
     }
     if (getStyleRecordV2Option) {
+      let row;
       try {
-        const row = getStyleRecordV2Option(node);
-        if (row !== null && row !== undefined) return row;
-      } catch {
-        stats.errors += 1;
+        row = getStyleRecordV2Option(node);
+      } catch (err) {
+        failBridge('AIR_INPUT_STYLE_V2_PROVIDER_FAILED', 'air-input: getStyleRecordV2 failed', err);
       }
+      if (row !== null && row !== undefined) return row;
     }
     return defaultHitStyleOfNode(node);
   }
@@ -1076,9 +1075,8 @@ export function createAirInputBridge(options = {}) {
   function layoutOf(node) {
     try {
       return customLayoutOf ? customLayoutOf(node) : defaultHitLayoutOf(doc, node);
-    } catch {
-      stats.errors += 1;
-      return null;
+    } catch (err) {
+      failBridge('AIR_INPUT_LAYOUT_PROVIDER_FAILED', 'air-input: layout provider failed', err);
     }
   }
 
@@ -1087,9 +1085,8 @@ export function createAirInputBridge(options = {}) {
     try {
       const extras = boxExtrasOption(node);
       return extras && typeof extras === 'object' ? extras : null;
-    } catch {
-      stats.errors += 1;
-      return null;
+    } catch (err) {
+      failBridge('AIR_INPUT_BOX_EXTRAS_FAILED', 'air-input: boxExtrasOf failed', err);
     }
   }
 
@@ -1106,9 +1103,8 @@ export function createAirInputBridge(options = {}) {
       else if (hostRectElement && typeof hostRectElement.getBoundingClientRect === 'function') {
         raw = hostRectElement.getBoundingClientRect();
       }
-    } catch {
-      stats.errors += 1;
-      return null;
+    } catch (err) {
+      failBridge('AIR_INPUT_HOST_RECT_FAILED', 'air-input: canvas rect provider failed', err);
     }
     return normalizeRect(raw);
   }
@@ -1140,9 +1136,8 @@ export function createAirInputBridge(options = {}) {
     let mapped;
     try {
       mapped = viewportToDocument(rawX, rawY, { viewport: resolveViewport(), event: rawEvent });
-    } catch {
-      stats.errors += 1;
-      return null;
+    } catch (err) {
+      failBridge('AIR_INPUT_VIEWPORT_MAP_FAILED', 'air-input: viewportToDocument failed', err);
     }
     if (mapped === null || mapped === undefined) return null;
     let mx;
@@ -1190,8 +1185,10 @@ export function createAirInputBridge(options = {}) {
     let adapter = null;
     try {
       adapter = ensureHitAdapter();
-    } catch {
-      adapter = null;
+    } catch (err) {
+      state.lastHit = null;
+      stats.hitTestErrors += 1;
+      throw err;
     }
     if (!adapter) {
       stats.hitTestErrors += 1;
@@ -1200,6 +1197,7 @@ export function createAirInputBridge(options = {}) {
       return null;
     }
     let res = null;
+    state.providerError = null;
     try {
       // Fresh literal per hit: hit-core-adapter packOptionsOf caches packed options in a
       // WeakMap keyed by input object identity, so a reused scratch object would pin
@@ -1207,11 +1205,21 @@ export function createAirInputBridge(options = {}) {
       res = adapter.hitTestDocument({
         doc, x, y, getLayoutOf: layoutOf, styleOf, boxExtrasOf, sideTables: resolveSideTables(),
       });
-    } catch {
+    } catch (err) {
+      state.providerError = null;
       stats.hitTestErrors += 1;
-      stats.errors += 1;
       state.lastHit = null;
-      return null;
+      const typed = asBridgeError('AIR_INPUT_HIT_TEST_FAILED', 'air-input: kernel hit test failed', err);
+      stats.lastHitTestError = typed;
+      failBridge('AIR_INPUT_HIT_TEST_FAILED', 'air-input: kernel hit test failed', typed);
+    }
+    const providerErr = state.providerError;
+    state.providerError = null;
+    if (providerErr) {
+      stats.hitTestErrors += 1;
+      state.lastHit = null;
+      stats.lastHitTestError = providerErr;
+      throw providerErr;
     }
     if (res) {
       stats.hits += 1;
@@ -1260,20 +1268,12 @@ export function createAirInputBridge(options = {}) {
   function setPseudo(node, name, active) {
     if (!node || typeof node !== 'object') return false;
     if (typeof doc.setPseudoState === 'function') {
-      try {
-        doc.setPseudoState(node, name, active);
-        return true;
-      } catch {
-        stats.errors += 1;
-      }
+      doc.setPseudoState(node, name, active);
+      return true;
     }
     if (typeof node.setPseudoState === 'function') {
-      try {
-        node.setPseudoState(name, active);
-        return true;
-      } catch {
-        stats.errors += 1;
-      }
+      node.setPseudoState(name, active);
+      return true;
     }
     return false;
   }
@@ -1617,28 +1617,23 @@ export function createAirInputBridge(options = {}) {
     const tag = String(el.tagName || '').toUpperCase();
     if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
     if (tag === 'INPUT') {
-      let type = '';
-      try { type = String(readAttrSafe(el, 'type') || el.type || 'text').trim().toLowerCase(); } catch { type = 'text'; }
+      const type = String(readAttrSafe(el, 'type') || el.type || 'text').trim().toLowerCase();
       if (type === 'hidden' || type === 'button' || type === 'submit' || type === 'reset'
         || type === 'image' || type === 'checkbox' || type === 'radio' || type === 'file'
         || type === 'range' || type === 'color') return false;
       return true;
     }
-    try {
-      if (el.isContentEditable === true) return true;
-      // air-vnode 不实现 isContentEditable（M664 实测 undefined）：读 contenteditable 属性
-      // （空串/true 为可编辑，"false" 明确关闭，与 focus.mjs isNaturallyFocusable 同口径）。
-      const ce = readAttrSafe(el, 'contenteditable');
-      return ce !== null && ce.trim().toLowerCase() !== 'false';
-    } catch { return false; }
+    if (el.isContentEditable === true) return true;
+    // air-vnode 不实现 isContentEditable（M664 实测 undefined）：读 contenteditable 属性
+    // （空串/true 为可编辑，"false" 明确关闭，与 focus.mjs isNaturallyFocusable 同口径）。
+    const ce = readAttrSafe(el, 'contenteditable');
+    return ce !== null && ce.trim().toLowerCase() !== 'false';
   }
 
   function readAttrSafe(el, name) {
     if (!el || typeof el.getAttribute !== 'function') return null;
-    try {
-      const v = el.getAttribute(name);
-      return v === undefined || v === null ? null : String(v);
-    } catch { return null; }
+    const v = el.getAttribute(name);
+    return v === undefined || v === null ? null : String(v);
   }
 
   // bridge focusElement 的通道：'keyboard'(Tab) | 'pointer'(按压)。
@@ -1674,9 +1669,7 @@ export function createAirInputBridge(options = {}) {
   }
 
   function hasRingPseudo(node, name) {
-    try {
-      return !!(node && node._pseudo && typeof node._pseudo.has === 'function' && node._pseudo.has(name));
-    } catch { return false; }
+    return !!(node && node._pseudo && typeof node._pseudo.has === 'function' && node._pseudo.has(name));
   }
 
   function clearFocusRingPseudos() {
@@ -1726,7 +1719,7 @@ export function createAirInputBridge(options = {}) {
       const prevOwner = lastExternalFocusOwner;
       const wasOwner = prevOwner === target;
       const related = wasOwner ? relatedForBlur() : null;
-      try { ev.relatedTarget = related; } catch { /* 只读事件：放弃补齐 */ }
+      ev.relatedTarget = related;
       reconcileFocusPseudo();
       if (wasOwner && activeElementNode() !== target) {
         // 最后一个归属者在本次 blur 后仍是 activeElement 时（处理器内重入改焦
@@ -1745,7 +1738,7 @@ export function createAirInputBridge(options = {}) {
       ? (prevOwner && prevOwner !== doc.body ? prevOwner : null)
       : null;
     // 重复 focus()（未切换）也补齐 relatedTarget=null（air-vnode 本体为 undefined）。
-    try { ev.relatedTarget = related; } catch { /* 只读事件：放弃补齐 */ }
+    ev.relatedTarget = related;
     if (changed) {
       // air-vnode focus() 不对前任派发 blur：切换时先在前任元素上补发
       // blur（不冒泡，relatedTarget=新元素）+ focusout，再走目标 focus/focusin，
@@ -1853,22 +1846,14 @@ export function createAirInputBridge(options = {}) {
     const shouldAttach = !state.disposed && typeof doc.addEventListener === 'function';
     if (shouldAttach === focusObserverAttached) return;
     if (shouldAttach) {
-      try {
-        doc.addEventListener('blur', observeExternalFocusBlur, true);
-        doc.addEventListener('focus', observeExternalFocusBlur, true);
-        focusObserverAttached = true;
-      } catch {
-        stats.errors += 1;
-      }
+      doc.addEventListener('blur', observeExternalFocusBlur, true);
+      doc.addEventListener('focus', observeExternalFocusBlur, true);
+      focusObserverAttached = true;
       return;
     }
-    try {
-      if (typeof doc.removeEventListener === 'function') {
-        doc.removeEventListener('blur', observeExternalFocusBlur, true);
-        doc.removeEventListener('focus', observeExternalFocusBlur, true);
-      }
-    } catch {
-      stats.errors += 1;
+    if (typeof doc.removeEventListener === 'function') {
+      doc.removeEventListener('blur', observeExternalFocusBlur, true);
+      doc.removeEventListener('focus', observeExternalFocusBlur, true);
     }
     focusObserverAttached = false;
   }
@@ -1920,58 +1905,36 @@ export function createAirInputBridge(options = {}) {
   }
 
   function snapshotEventForSequence(ev) {
-    // 浅快照：复制事件自有数据字段（不含桥内部 `_` 字段）并附带安全可调用的方法副本。
+    // 浅快照：复制事件自有数据字段（不含桥内部 `_` 字段）并附带可调用的方法副本。
     const snapshot = {};
-    try {
-      for (const key of Object.keys(ev)) {
-        if (key.startsWith('_')) continue;
-        try {
-          const val = ev[key];
-          if (typeof val !== 'function') snapshot[key] = val;
-        } catch {
-          // 单个字段读取异常跳过
-        }
-      }
-    } catch {
-      // 自有键枚举异常兜底仍返回可用对象
+    for (const key of Object.keys(ev)) {
+      if (key.startsWith('_')) continue;
+      const val = ev[key];
+      if (typeof val !== 'function') snapshot[key] = val;
     }
     // 快照上的 preventDefault/stop* 只作用于快照自身（浏览器中合成事件不阻断原事件派发），
     // 不回调 ev，避免宿主遍历 getCoalescedEvents() 调 preventDefault 意外取消主事件。
     for (const name of ['preventDefault', 'stopPropagation', 'stopImmediatePropagation', 'composedPath', 'getModifierState']) {
       let fn = null;
-      try {
-        if (name === 'composedPath' && ev && typeof ev.composedPath === 'function') {
-          fn = (...args) => {
-            try {
-              const p = Reflect.apply(ev.composedPath, ev, args);
-              return Array.isArray(p) ? p.slice() : [];
-            } catch {
-              return snapshot.target ? [snapshot.target] : [];
-            }
-          };
-        } else if (name === 'preventDefault') {
-          fn = () => {
-            try {
-              if (snapshot.cancelable !== false) snapshot.defaultPrevented = true;
-            } catch { /* ignore */ }
-          };
-        } else if (name === 'stopPropagation' || name === 'stopImmediatePropagation') {
-          fn = () => {
-            try { snapshot._stop = true; } catch { /* ignore */ }
-          };
-        } else if (name === 'getModifierState') {
-          fn = (key) => {
-            try {
-              if (key === 'Shift') return !!snapshot.shiftKey;
-              if (key === 'Control') return !!snapshot.ctrlKey;
-              if (key === 'Alt') return !!snapshot.altKey;
-              if (key === 'Meta') return !!snapshot.metaKey;
-            } catch { /* ignore */ }
-            return false;
-          };
-        }
-      } catch {
-        fn = () => undefined;
+      if (name === 'composedPath' && ev && typeof ev.composedPath === 'function') {
+        fn = (...args) => {
+          const p = Reflect.apply(ev.composedPath, ev, args);
+          return Array.isArray(p) ? p.slice() : [];
+        };
+      } else if (name === 'preventDefault') {
+        fn = () => {
+          if (snapshot.cancelable !== false) snapshot.defaultPrevented = true;
+        };
+      } else if (name === 'stopPropagation' || name === 'stopImmediatePropagation') {
+        fn = () => { snapshot._stop = true; };
+      } else if (name === 'getModifierState') {
+        fn = (key) => {
+          if (key === 'Shift') return !!snapshot.shiftKey;
+          if (key === 'Control') return !!snapshot.ctrlKey;
+          if (key === 'Alt') return !!snapshot.altKey;
+          if (key === 'Meta') return !!snapshot.metaKey;
+          return false;
+        };
       }
       Object.defineProperty(snapshot, name, {
         value: fn,
@@ -2001,19 +1964,9 @@ export function createAirInputBridge(options = {}) {
 
   function attachPointerSequenceMethods(ev) {
     if (!ev || typeof ev !== 'object') return;
-    try {
-      const makeList = () => {
-        try {
-          return [snapshotEventForSequence(ev)];
-        } catch {
-          return [ev];
-        }
-      };
-      defineHiddenMethod(ev, 'getCoalescedEvents', makeList);
-      defineHiddenMethod(ev, 'getPredictedEvents', makeList);
-    } catch {
-      // defineProperty 失败不影响事件派发
-    }
+    const makeList = () => [snapshotEventForSequence(ev)];
+    defineHiddenMethod(ev, 'getCoalescedEvents', makeList);
+    defineHiddenMethod(ev, 'getPredictedEvents', makeList);
   }
 
   function buildEvent(type, init = {}) {
@@ -2089,8 +2042,8 @@ export function createAirInputBridge(options = {}) {
     if (!target || typeof target.dispatchEvent !== 'function') return !ev.defaultPrevented;
     try {
       target.dispatchEvent(ev);
-    } catch {
-      stats.errors += 1;
+    } catch (err) {
+      failBridge('AIR_INPUT_DISPATCH_FAILED', 'air-input: target.dispatchEvent failed', err);
     }
     return ev.defaultPrevented !== true;
   }
@@ -2291,16 +2244,14 @@ export function createAirInputBridge(options = {}) {
         defineHiddenMethod(node, name, fn);
         installed.set(name, fn);
       }
-    } catch {
+    } catch (err) {
       for (const [name, fn] of installed) {
         if (node[name] !== fn) continue;
-        try {
-          const original = saved.get(name);
-          if (original) Object.defineProperty(node, name, original);
-          else delete node[name];
-        } catch { /* 回滚尽力而为 */ }
+        const original = saved.get(name);
+        if (original) Object.defineProperty(node, name, original);
+        else delete node[name];
       }
-      return;
+      throw asBridgeError('AIR_INPUT_CAPTURE_API_INSTALL_FAILED', 'air-input: failed to install capture API', err);
     }
     state.captureApi.set(node, { saved, installed });
   }
@@ -2308,13 +2259,11 @@ export function createAirInputBridge(options = {}) {
   function restoreCaptureApi(node, entry) {
     if (!entry || !(entry.saved instanceof Map)) return;
     for (const [name, original] of entry.saved) {
-      try {
-        const installed = entry.installed ? entry.installed.get(name) : null;
-        const current = Object.getOwnPropertyDescriptor(node, name);
-        if (!installed || !current || current.value !== installed) continue;
-        if (original) Object.defineProperty(node, name, original);
-        else delete node[name];
-      } catch { /* 清理异常不阻塞 dispose */ }
+      const installed = entry.installed ? entry.installed.get(name) : null;
+      const current = Object.getOwnPropertyDescriptor(node, name);
+      if (!installed || !current || current.value !== installed) continue;
+      if (original) Object.defineProperty(node, name, original);
+      else delete node[name];
     }
   }
 
@@ -2375,7 +2324,7 @@ export function createAirInputBridge(options = {}) {
 
   // 数组形态布局归一化（scroll-into-view 专用）：复用 geometry.normalizeRect。
   function rectOf(node) {
-    try { return normalizeRect(layoutOf(node)); } catch { return null; }
+    return normalizeRect(layoutOf(node));
   }
 
   function clampScroll(v, max) {
@@ -2404,15 +2353,13 @@ export function createAirInputBridge(options = {}) {
     OVERFLOW.AUTO, OVERFLOW.CLIP,
   ]);
   function styleWordLength(style) {
-    try {
-      if (style instanceof ArrayBuffer) return Math.floor(style.byteLength / 4);
-      if (ArrayBuffer.isView(style)) {
-        return typeof style.length === 'number' ? style.length : Math.floor(style.byteLength / 4);
-      }
-      if (style && typeof style === 'object' && style.u32 && typeof style.u32.length === 'number') {
-        return style.u32.length;
-      }
-    } catch { return 0; }
+    if (style instanceof ArrayBuffer) return Math.floor(style.byteLength / 4);
+    if (ArrayBuffer.isView(style)) {
+      return typeof style.length === 'number' ? style.length : Math.floor(style.byteLength / 4);
+    }
+    if (style && typeof style === 'object' && style.u32 && typeof style.u32.length === 'number') {
+      return style.u32.length;
+    }
     return 0;
   }
   function isV2StyleRecordLike(style) {
@@ -2420,26 +2367,24 @@ export function createAirInputBridge(options = {}) {
       && styleWordLength(style) >= STYLE_RECORD_V2_STRIDE_WORDS;
   }
   function v2WordsOf(style) {
-    try {
-      if (style instanceof ArrayBuffer) {
-        if (style.byteLength < STYLE_RECORD_V2_STRIDE_WORDS * 4) return null;
-        return new Uint32Array(style, 0, STYLE_RECORD_V2_STRIDE_WORDS);
+    if (style instanceof ArrayBuffer) {
+      if (style.byteLength < STYLE_RECORD_V2_STRIDE_WORDS * 4) return null;
+      return new Uint32Array(style, 0, STYLE_RECORD_V2_STRIDE_WORDS);
+    }
+    if (ArrayBuffer.isView(style)) {
+      if (style instanceof Uint32Array) {
+        return style.length >= STYLE_RECORD_V2_STRIDE_WORDS
+          ? style.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS) : null;
       }
-      if (ArrayBuffer.isView(style)) {
-        if (style instanceof Uint32Array) {
-          return style.length >= STYLE_RECORD_V2_STRIDE_WORDS
-            ? style.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS) : null;
-        }
-        if (style.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4) {
-          return new Uint32Array(style.buffer, style.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
-        }
-        return null;
+      if (style.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4) {
+        return new Uint32Array(style.buffer, style.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
       }
-      if (style && typeof style === 'object' && style.u32 && typeof style.u32.length === 'number'
-        && style.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
-        return style.u32;
-      }
-    } catch { return null; }
+      return null;
+    }
+    if (style && typeof style === 'object' && style.u32 && typeof style.u32.length === 'number'
+      && style.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
+      return style.u32;
+    }
     return null;
   }
   function v2OverflowLegacyCode(words, word) {
@@ -2475,46 +2420,44 @@ export function createAirInputBridge(options = {}) {
     let val = raw[shortKey];
     if (val === undefined || val === '') val = raw[kebabKey];
     if ((val === undefined || val === '') && typeof raw.getPropertyValue === 'function') {
-      try { val = raw.getPropertyValue(kebabKey); } catch { val = undefined; }
+      val = raw.getPropertyValue(kebabKey);
     }
     if (val !== undefined && val !== '' && val !== null) return val;
     return raw.overflow;
   }
 
   function overflowAxesOf(node) {
-    try {
-      const raw = styleOf(node);
-      if (!raw || typeof raw !== 'object') return null;
-      let kx;
-      let ky;
-      if (isV2StyleRecordLike(raw)) {
-        const words = v2WordsOf(raw);
-        if (words) {
-          kx = overflowValueKind(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_X));
-          ky = overflowValueKind(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_Y));
-        }
-      } else if (isTypedStyleRow(raw)) {
-        // Typed row without a v2 word view (retired v1 record / malformed row):
-        // no declared overflow, CSS initial visible on both axes.
-        kx = 'visible';
-        ky = 'visible';
-      } else {
-        kx = overflowValueKind(readAxisOverflowRaw(raw, 'x'));
-        ky = overflowValueKind(readAxisOverflowRaw(raw, 'y'));
+    const raw = styleOf(node);
+    if (!raw || typeof raw !== 'object') return null;
+    let kx;
+    let ky;
+    if (isV2StyleRecordLike(raw)) {
+      const words = v2WordsOf(raw);
+      if (words) {
+        kx = overflowValueKind(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_X));
+        ky = overflowValueKind(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_Y));
       }
-      kx = kx || 'visible';
-      ky = ky || 'visible';
-      // CSS Overflow 3 computed-value conversion (M687): when one axis is
-      // visible/clip and the other is not visible/clip, the first computes to
-      // auto (visible) / hidden (clip) — both programmatically scrollable.
-      // String values already convert inside overflowValueKind; v2 enum
-      // words arrive per-axis, so the conversion happens here.
-      if (kx === 'visible' && ky !== 'visible' && ky !== 'clip') kx = 'scrollable';
-      if (ky === 'visible' && kx !== 'visible' && kx !== 'clip') ky = 'scrollable';
-      if (kx === 'clip' && ky !== 'visible' && ky !== 'clip') kx = 'scrollable';
-      if (ky === 'clip' && kx !== 'visible' && kx !== 'clip') ky = 'scrollable';
-      return { x: kx, y: ky };
-    } catch { return null; }
+    } else if (isTypedStyleRow(raw)) {
+      // Typed row without a v2 word view (retired v1 record / malformed row):
+      // no declared overflow, CSS initial visible on both axes.
+      kx = 'visible';
+      ky = 'visible';
+    } else {
+      kx = overflowValueKind(readAxisOverflowRaw(raw, 'x'));
+      ky = overflowValueKind(readAxisOverflowRaw(raw, 'y'));
+    }
+    kx = kx || 'visible';
+    ky = ky || 'visible';
+    // CSS Overflow 3 computed-value conversion (M687): when one axis is
+    // visible/clip and the other is not visible/clip, the first computes to
+    // auto (visible) / hidden (clip) — both programmatically scrollable.
+    // String values already convert inside overflowValueKind; v2 enum
+    // words arrive per-axis, so the conversion happens here.
+    if (kx === 'visible' && ky !== 'visible' && ky !== 'clip') kx = 'scrollable';
+    if (ky === 'visible' && kx !== 'visible' && kx !== 'clip') ky = 'scrollable';
+    if (kx === 'clip' && ky !== 'visible' && ky !== 'clip') kx = 'scrollable';
+    if (ky === 'clip' && kx !== 'visible' && kx !== 'clip') ky = 'scrollable';
+    return { x: kx, y: ky };
   }
 
   function isScrollableAxis(kind) {
@@ -2540,7 +2483,7 @@ export function createAirInputBridge(options = {}) {
     if (!raw || typeof raw !== 'object' || isTypedStyleRow(raw)) return null;
     let p = raw.position;
     if (typeof p !== 'string' && (p === undefined || p === null || p === '') && typeof raw.getPropertyValue === 'function') {
-      try { p = raw.getPropertyValue('position'); } catch { p = undefined; }
+      p = raw.getPropertyValue('position');
     }
     if (typeof p === 'string') {
       const t = p.trim().toLowerCase();
@@ -2553,7 +2496,7 @@ export function createAirInputBridge(options = {}) {
     return null;
   }
   function styleRawOf(node) {
-    try { return styleOf(node); } catch { return null; }
+    return styleOf(node);
   }
   function positionKindOf(node) {
     return positionKindFromRaw(styleRawOf(node));
@@ -2583,7 +2526,7 @@ export function createAirInputBridge(options = {}) {
     } else if (raw && typeof raw === 'object' && !isTypedStyleRow(raw)) {
       let d = raw.display;
       if ((d === undefined || d === null || d === '') && typeof raw.getPropertyValue === 'function') {
-        try { d = raw.getPropertyValue('display'); } catch { d = undefined; }
+        d = raw.getPropertyValue('display');
       }
       if (typeof d === 'string') {
         const t = d.trim().toLowerCase();
@@ -2607,7 +2550,7 @@ export function createAirInputBridge(options = {}) {
     let v = raw[camel];
     if ((v === undefined || v === null || v === '') && kebab) v = raw[kebab];
     if ((v === undefined || v === null || v === '') && typeof raw.getPropertyValue === 'function') {
-      try { v = raw.getPropertyValue(kebab || camel); } catch { v = undefined; }
+      v = raw.getPropertyValue(kebab || camel);
     }
     return v;
   }
@@ -2641,10 +2584,9 @@ export function createAirInputBridge(options = {}) {
         : 0);
     return { top, left, marginTop, marginBottom, marginLeft };
   }
-  // 元素样式元：position kind / 是否块流 / 盒内缩 / margin；读异常回退普通流默认值。
+  // 元素样式元：position kind / 是否块流 / 盒内缩 / margin；样式读取异常 fail-closed 抛出。
   function elementFlowMetaOf(node) {
-    let raw = null;
-    try { raw = styleOf(node); } catch { raw = null; }
+    const raw = styleOf(node);
     const words = isV2StyleRecordLike(raw) ? v2WordsOf(raw) : null;
     const kind = positionKindFromRaw(raw);
     const block = displayIsBlockFlow(raw, words);
@@ -2864,62 +2806,58 @@ export function createAirInputBridge(options = {}) {
   }
 
   function gestureOverflowAxesOf(node) {
-    try {
-      const raw = styleOf(node);
-      if (!raw || typeof raw !== 'object') return { x: false, y: false };
-      let kx;
-      let ky;
-      if (isV2StyleRecordLike(raw)) {
-        const words = v2WordsOf(raw);
-        if (words) {
-          kx = gestureKindOfNumber(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_X));
-          ky = gestureKindOfNumber(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_Y));
+    const raw = styleOf(node);
+    if (!raw || typeof raw !== 'object') return { x: false, y: false };
+    let kx;
+    let ky;
+    if (isV2StyleRecordLike(raw)) {
+      const words = v2WordsOf(raw);
+      if (words) {
+        kx = gestureKindOfNumber(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_X));
+        ky = gestureKindOfNumber(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_Y));
+      }
+    } else if (isTypedStyleRow(raw)) {
+      // Typed row without a v2 word view (retired v1 record / malformed row):
+      // no declared overflow, so neither axis takes a touch gesture.
+      kx = 'visible';
+      ky = 'visible';
+    } else {
+      const axisKind = (axis) => {
+        const shortKey = axis === 'x' ? 'overflowX' : 'overflowY';
+        const kebabKey = axis === 'x' ? 'overflow-x' : 'overflow-y';
+        let val = raw[shortKey];
+        if (val === undefined || val === '') val = raw[kebabKey];
+        if ((val === undefined || val === '') && typeof raw.getPropertyValue === 'function') {
+          val = raw.getPropertyValue(kebabKey);
         }
-      } else if (isTypedStyleRow(raw)) {
-        // Typed row without a v2 word view (retired v1 record / malformed row):
-        // no declared overflow, so neither axis takes a touch gesture.
-        kx = 'visible';
-        ky = 'visible';
-      } else {
-        const axisKind = (axis) => {
-          const shortKey = axis === 'x' ? 'overflowX' : 'overflowY';
-          const kebabKey = axis === 'x' ? 'overflow-x' : 'overflow-y';
-          let val = raw[shortKey];
-          if (val === undefined || val === '') val = raw[kebabKey];
-          if ((val === undefined || val === '') && typeof raw.getPropertyValue === 'function') {
-            try { val = raw.getPropertyValue(kebabKey); } catch { val = undefined; }
-          }
-          if (val !== undefined && val !== null && val !== '') {
-            if (typeof val === 'number') return gestureKindOfNumber(val);
-            if (typeof val === 'string') {
-              const tokens = val.trim().toLowerCase().split(/\s+/).filter(Boolean);
-              return tokens.length === 1 ? gestureKindOfToken(tokens[0]) : null;
-            }
-            return null;
-          }
-          const shorthand = raw.overflow;
-          if (typeof shorthand === 'number') return gestureKindOfNumber(shorthand);
-          if (typeof shorthand === 'string') {
-            const tokens = shorthand.trim().toLowerCase().split(/\s+/).filter(Boolean);
-            if (tokens.length === 1) return gestureKindOfToken(tokens[0]);
-            if (tokens.length === 2) return gestureKindOfToken(axis === 'x' ? tokens[0] : tokens[1]);
+        if (val !== undefined && val !== null && val !== '') {
+          if (typeof val === 'number') return gestureKindOfNumber(val);
+          if (typeof val === 'string') {
+            const tokens = val.trim().toLowerCase().split(/\s+/).filter(Boolean);
+            return tokens.length === 1 ? gestureKindOfToken(tokens[0]) : null;
           }
           return null;
-        };
-        kx = axisKind('x');
-        ky = axisKind('y');
-      }
-      kx = kx || 'visible';
-      ky = ky || 'visible';
-      const nonVisibleClip = (k) => k === 'gesture' || k === 'programmatic';
-      if (kx === 'visible' && nonVisibleClip(ky)) kx = 'gesture';
-      if (ky === 'visible' && nonVisibleClip(kx)) ky = 'gesture';
-      if (kx === 'clip' && nonVisibleClip(ky)) kx = 'programmatic';
-      if (ky === 'clip' && nonVisibleClip(kx)) ky = 'programmatic';
-      return { x: kx === 'gesture', y: ky === 'gesture' };
-    } catch {
-      return { x: false, y: false };
+        }
+        const shorthand = raw.overflow;
+        if (typeof shorthand === 'number') return gestureKindOfNumber(shorthand);
+        if (typeof shorthand === 'string') {
+          const tokens = shorthand.trim().toLowerCase().split(/\s+/).filter(Boolean);
+          if (tokens.length === 1) return gestureKindOfToken(tokens[0]);
+          if (tokens.length === 2) return gestureKindOfToken(axis === 'x' ? tokens[0] : tokens[1]);
+        }
+        return null;
+      };
+      kx = axisKind('x');
+      ky = axisKind('y');
     }
+    kx = kx || 'visible';
+    ky = ky || 'visible';
+    const nonVisibleClip = (k) => k === 'gesture' || k === 'programmatic';
+    if (kx === 'visible' && nonVisibleClip(ky)) kx = 'gesture';
+    if (ky === 'visible' && nonVisibleClip(kx)) ky = 'gesture';
+    if (kx === 'clip' && nonVisibleClip(ky)) kx = 'programmatic';
+    if (ky === 'clip' && nonVisibleClip(kx)) ky = 'programmatic';
+    return { x: kx === 'gesture', y: ky === 'gesture' };
   }
 
   function readOverscrollAxisRaw(raw, axis) {
@@ -2929,44 +2867,31 @@ export function createAirInputBridge(options = {}) {
     let val = raw[shortKey];
     if (typeof val !== 'string' || val.trim() === '') val = raw[kebabKey];
     if ((typeof val !== 'string' || val.trim() === '') && typeof raw.getPropertyValue === 'function') {
-      try {
-        const viaGetter = raw.getPropertyValue(kebabKey);
-        if (typeof viaGetter === 'string' && viaGetter.trim() !== '') val = viaGetter;
-      } catch { /* 读取异常按无声明处理 */ }
+      const viaGetter = raw.getPropertyValue(kebabKey);
+      if (typeof viaGetter === 'string' && viaGetter.trim() !== '') val = viaGetter;
     }
     return typeof val === 'string' && val.trim() !== '' ? val : undefined;
   }
 
   function overscrollAxesOf(node) {
-    const fallback = { x: 'auto', y: 'auto' };
-    try {
-      const raw = styleOf(node);
-      if (!raw || typeof raw !== 'object' || isTypedStyleRow(raw)) return fallback;
-      let shorthand;
-      if (typeof raw.overscrollBehavior === 'string') shorthand = raw.overscrollBehavior;
-      else if (typeof raw['overscroll-behavior'] === 'string') shorthand = raw['overscroll-behavior'];
-      else if (typeof raw.getPropertyValue === 'function') {
-        try { shorthand = raw.getPropertyValue('overscroll-behavior'); } catch { shorthand = undefined; }
-      }
-      const parsed = parseOverscrollBehavior(typeof shorthand === 'string' ? shorthand : undefined);
-      const xSingle = readOverscrollAxisRaw(raw, 'x');
-      const ySingle = readOverscrollAxisRaw(raw, 'y');
-      return {
-        x: xSingle !== undefined ? parseOverscrollBehavior(xSingle).x : parsed.x,
-        y: ySingle !== undefined ? parseOverscrollBehavior(ySingle).y : parsed.y,
-      };
-    } catch {
-      return fallback;
-    }
+    const raw = styleOf(node);
+    if (!raw || typeof raw !== 'object' || isTypedStyleRow(raw)) return { x: 'auto', y: 'auto' };
+    let shorthand;
+    if (typeof raw.overscrollBehavior === 'string') shorthand = raw.overscrollBehavior;
+    else if (typeof raw['overscroll-behavior'] === 'string') shorthand = raw['overscroll-behavior'];
+    else if (typeof raw.getPropertyValue === 'function') shorthand = raw.getPropertyValue('overscroll-behavior');
+    const parsed = parseOverscrollBehavior(typeof shorthand === 'string' ? shorthand : undefined);
+    const xSingle = readOverscrollAxisRaw(raw, 'x');
+    const ySingle = readOverscrollAxisRaw(raw, 'y');
+    return {
+      x: xSingle !== undefined ? parseOverscrollBehavior(xSingle).x : parsed.x,
+      y: ySingle !== undefined ? parseOverscrollBehavior(ySingle).y : parsed.y,
+    };
   }
 
   function readScrollOffsetPx(node, axis) {
-    try {
-      const v = Number(axis === 'x' ? node.scrollLeft : node.scrollTop);
-      return Number.isFinite(v) ? v : 0;
-    } catch {
-      return 0;
-    }
+    const v = Number(axis === 'x' ? node.scrollLeft : node.scrollTop);
+    return Number.isFinite(v) ? v : 0;
   }
 
   // 写入单个滚动轴并返回实际应用的位移（读回差值）：宿主 setter 拒绝/只读/
@@ -2974,11 +2899,7 @@ export function createAirInputBridge(options = {}) {
   function writeScrollOffsetPx(node, axis, next) {
     const prop = axis === 'x' ? 'scrollLeft' : 'scrollTop';
     const before = readScrollOffsetPx(node, axis);
-    try {
-      node[prop] = next;
-    } catch {
-      return 0;
-    }
+    node[prop] = next;
     const after = readScrollOffsetPx(node, axis);
     return after === before ? 0 : after - before;
   }
@@ -3001,13 +2922,11 @@ export function createAirInputBridge(options = {}) {
   }
 
   function scrollRangeMaxOf(node, axis, cRect, curLeft, curTop) {
-    try {
-      const size = Number(axis === 'x' ? node.scrollWidth : node.scrollHeight);
-      const client = cRect
-        ? (axis === 'x' ? cRect.width : cRect.height)
-        : Number(axis === 'x' ? node.clientWidth : node.clientHeight);
-      if (Number.isFinite(size) && Number.isFinite(client) && size > client) return size - client;
-    } catch { /* 度量读取异常走布局估算 */ }
+    const size = Number(axis === 'x' ? node.scrollWidth : node.scrollHeight);
+    const client = cRect
+      ? (axis === 'x' ? cRect.width : cRect.height)
+      : Number(axis === 'x' ? node.clientWidth : node.clientHeight);
+    if (Number.isFinite(size) && Number.isFinite(client) && size > client) return size - client;
     return layoutRangeMaxOf(node, axis, cRect, curLeft, curTop) ?? 0;
   }
 
@@ -3077,21 +2996,15 @@ export function createAirInputBridge(options = {}) {
   }
 
   function readTouchActionRaw(node) {
-    try {
-      const raw = styleOf(node);
-      if (!raw || typeof raw !== 'object' || isTypedStyleRow(raw)) return undefined;
-      let val = raw.touchAction;
-      if (typeof val !== 'string' || val.trim() === '') val = raw['touch-action'];
-      if ((typeof val !== 'string' || val.trim() === '') && typeof raw.getPropertyValue === 'function') {
-        try {
-          const viaGetter = raw.getPropertyValue('touch-action');
-          if (typeof viaGetter === 'string' && viaGetter.trim() !== '') val = viaGetter;
-        } catch { /* 读取异常按无声明处理 */ }
-      }
-      return typeof val === 'string' && val.trim() !== '' ? val : undefined;
-    } catch {
-      return undefined;
+    const raw = styleOf(node);
+    if (!raw || typeof raw !== 'object' || isTypedStyleRow(raw)) return undefined;
+    let val = raw.touchAction;
+    if (typeof val !== 'string' || val.trim() === '') val = raw['touch-action'];
+    if ((typeof val !== 'string' || val.trim() === '') && typeof raw.getPropertyValue === 'function') {
+      const viaGetter = raw.getPropertyValue('touch-action');
+      if (typeof viaGetter === 'string' && viaGetter.trim() !== '') val = viaGetter;
     }
+    return typeof val === 'string' && val.trim() !== '' ? val : undefined;
   }
 
   // touch-action 交集（逐轴）：从按压/捕获目标沿祖先链逐元素 AND，取到
@@ -3205,28 +3118,22 @@ export function createAirInputBridge(options = {}) {
 
   function writeContainerScroll(container, top, left) {
     let wrote = false;
-    try {
-      const beforeTop = Number(container.scrollTop);
-      container.scrollTop = top;
-      if (typeof container.scrollTop !== 'number' || !Number.isFinite(beforeTop) || Math.abs(container.scrollTop - top) <= 0.5 || container.scrollTop !== beforeTop) wrote = true;
-    } catch { /* 只读忽略 */ }
-    try {
-      const beforeLeft = Number(container.scrollLeft);
-      container.scrollLeft = left;
-      if (typeof container.scrollLeft !== 'number' || !Number.isFinite(beforeLeft) || Math.abs(container.scrollLeft - left) <= 0.5 || container.scrollLeft !== beforeLeft) wrote = true;
-    } catch { /* 只读忽略 */ }
+    const beforeTop = Number(container.scrollTop);
+    container.scrollTop = top;
+    if (typeof container.scrollTop !== 'number' || !Number.isFinite(beforeTop) || Math.abs(container.scrollTop - top) <= 0.5 || container.scrollTop !== beforeTop) wrote = true;
+    const beforeLeft = Number(container.scrollLeft);
+    container.scrollLeft = left;
+    if (typeof container.scrollLeft !== 'number' || !Number.isFinite(beforeLeft) || Math.abs(container.scrollLeft - left) <= 0.5 || container.scrollLeft !== beforeLeft) wrote = true;
     return wrote;
   }
 
   function scrollIntoViewForFocus(el) {
     if (preventScrollOnFocus || !el || typeof el !== 'object') return;
     // 宿主节点实现原生 scrollIntoView 时：DOM 语义是把 el 自身滚入视野，必须调在目标 el 上
-    // （M662 误调在祖先 cur 上——cur.scrollIntoView 滚的是祖先自己）。宿主钩子抛错时回退本地滚动。
+    // （M662 误调在祖先 cur 上——cur.scrollIntoView 滚的是祖先自己）。宿主钩子抛错时 fail-closed 向上传播。
     if (typeof el.scrollIntoView === 'function') {
-      try {
-        el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-        return;
-      } catch { /* 钩子抛错：继续本地容器最小滚动 */ }
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      return;
     }
     const elRect = scrollRectOf(el);
     if (!elRect) return;
@@ -3245,8 +3152,8 @@ export function createAirInputBridge(options = {}) {
         if (cRect && elNow) {
           let curTop = 0;
           let curLeft = 0;
-          try { const v = Number(cur.scrollTop); if (Number.isFinite(v)) curTop = v; } catch { curTop = 0; }
-          try { const v = Number(cur.scrollLeft); if (Number.isFinite(v)) curLeft = v; } catch { curLeft = 0; }
+          const vTop = Number(cur.scrollTop); if (Number.isFinite(vTop)) curTop = vTop;
+          const vLeft = Number(cur.scrollLeft); if (Number.isFinite(vLeft)) curLeft = vLeft;
           const effLeft = effectiveScrollOf(cur, 'x', curLeft);
           const effTop = effectiveScrollOf(cur, 'y', curTop);
           const seed = { x: cRect.x - effLeft, y: cRect.y - effTop, width: 0, height: 0 };
@@ -3479,11 +3386,11 @@ export function createAirInputBridge(options = {}) {
   }
 
   function setCheckedProperty(node, value) {
-    try { node.checked = value; } catch { /* 宿主只读属性忽略 */ }
+    node.checked = value;
   }
 
   function isNodeChecked(node) {
-    try { return node.checked === true; } catch { return false; }
+    return node.checked === true;
   }
 
   function setRadioSelection(target, members) {
@@ -3527,7 +3434,7 @@ export function createAirInputBridge(options = {}) {
         prevChecked = isNodeChecked(target);
         if (type === 'checkbox') {
           setCheckedProperty(target, !prevChecked);
-          try { if ('indeterminate' in target) target.indeterminate = false; } catch { /* 忽略 */ }
+          if ('indeterminate' in target) target.indeterminate = false;
         } else {
           radioMembers = collectRadioGroupMembers(target);
           prevRadioChecked = null;
@@ -3573,10 +3480,8 @@ export function createAirInputBridge(options = {}) {
           && typeof parent.getAttribute === 'function'
           && typeof parent.setAttribute === 'function'
           && typeof parent.removeAttribute === 'function') {
-          try {
-            if (parent.getAttribute('open') !== null) parent.removeAttribute('open');
-            else parent.setAttribute('open', '');
-          } catch { /* 宿主只读属性忽略 */ }
+          if (parent.getAttribute('open') !== null) parent.removeAttribute('open');
+          else parent.setAttribute('open', '');
         }
       }
       // label 激活行为：对非 interactive 后代的 label 点击聚焦并转发 click 到 labeled control。
@@ -3621,10 +3526,14 @@ export function createAirInputBridge(options = {}) {
     return nearestFocusable(start, { isExcluded: isStyleExcluded });
   }
 
-  // M909 安全读：宿主对象字段 getter 可抛（敌意输入），读取异常按缺失处理，
-  // 逃生口与 hit-test 的 safeStyle/safeBox 同口径，不中断归一化。
+  // M909 字段读取（ADR-037 fail-closed）：宿主对象字段 getter 抛错时不按缺失处理，
+  // 立即抛出带 cause 的 typed AirInputBridgeError(AIR_INPUT_EVENT_FIELD_READ_FAILED)。
   function safeField(raw, name) {
-    try { return raw[name]; } catch { return undefined; }
+    try {
+      return raw[name];
+    } catch (err) {
+      failBridge('AIR_INPUT_EVENT_FIELD_READ_FAILED', `air-input: failed to read input field ${String(name)}`, err);
+    }
   }
 
   // ---- 输入归一化 ----
@@ -3674,8 +3583,7 @@ export function createAirInputBridge(options = {}) {
       if (legacyY !== null) deltaY = -legacyY;
     }
     // M56 round2: key/code read once each (legacy read them twice:
-    // typeof check + value). A hostile getter now fires exactly once —
-    // same value-or-undefined outcome per field via safeField.
+    // typeof check + value). Each getter fires at most once; throwing getters fail closed.
     const keyRaw = safeField(raw, 'key');
     const codeRaw = safeField(raw, 'code');
     out.raw = raw;
@@ -4584,12 +4492,7 @@ export function createAirInputBridge(options = {}) {
     const cap = Math.min(list.length, 16);
     const out = [];
     for (let i = 0; i < cap; i += 1) {
-      let item;
-      try {
-        item = list[i];
-      } catch {
-        continue;
-      }
+      const item = list[i];
       if (!item || typeof item !== 'object') continue;
       const id = finiteOrNull(item.identifier);
       // M1280：触点取数优先级 x/y（文档坐标，已归一化）> clientX/clientY（视口坐标，
@@ -4719,8 +4622,8 @@ export function createAirInputBridge(options = {}) {
           hookResult = wheelScrollHook(ev, target, {
             deltaX: norm.deltaX, deltaY: norm.deltaY, deltaMode: norm.deltaMode,
           });
-        } catch {
-          stats.errors += 1;
+        } catch (err) {
+          failBridge('AIR_INPUT_WHEEL_SCROLL_HOOK_FAILED', 'air-input: onDefaultScroll hook failed', err);
         }
         if (hookResult !== false && !ev.defaultPrevented) stats.wheelScrolled += 1;
       } else {
@@ -5356,8 +5259,9 @@ export function createAirInputBridge(options = {}) {
     if (off) {
       try {
         off();
-      } catch {
-        stats.errors += 1;
+      } catch (err) {
+        clearTransient();
+        failBridge('AIR_INPUT_UNSUBSCRIBE_FAILED', 'air-input: platform unsubscribe failed', err);
       }
     }
     clearTransient();
@@ -5377,11 +5281,12 @@ export function createAirInputBridge(options = {}) {
       restoreCaptureApi(node, entry);
     }
     state.captureApi.clear();
-    if (hitAdapter && typeof hitAdapter.dispose === 'function') {
-      try { hitAdapter.dispose(); } catch { /* dispose is best-effort */ }
+    try {
+      if (hitAdapter && typeof hitAdapter.dispose === 'function') hitAdapter.dispose();
+    } finally {
+      hitAdapter = null;
+      hitAdapterCore = null;
     }
-    hitAdapter = null;
-    hitAdapterCore = null;
     stats.disposes += 1;
     return true;
   }
@@ -5429,6 +5334,7 @@ export function createAirInputBridge(options = {}) {
           stats.ignored += 1;
           return false;
       }
+      state.providerError = null;
       stats.handled += 1;
       return result === true;
     } finally {

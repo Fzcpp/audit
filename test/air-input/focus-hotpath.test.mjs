@@ -95,11 +95,10 @@ test('HOT14 collectTabOrder: isHidden/isExcluded callbacks and subtree pruning s
   // 重复调用结果稳定。
   assert.deepEqual(idsOf(collectTabOrder(root, { isHidden, isExcluded })), ['visk', 'after']);
 
-  // isHidden 抛错按 false 处理，不影响其它节点收集。
-  const throwing = collectTabOrder(root, {
+  // ADR-037 fail-closed：isHidden 抛错直接传播，不按 false 容错。
+  assert.throws(() => collectTabOrder(root, {
     isHidden: () => { throw new Error('boom'); },
-  });
-  assert.deepEqual(idsOf(throwing), ['hidekid', 'visk', 'inv', 'after']);
+  }), (err) => err && err.message === 'boom');
 
   // 缺省 childNodes（非数组）安全跳过。
   assert.deepEqual(collectTabOrder({ nodeType: 9 }), []);

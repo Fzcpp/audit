@@ -134,7 +134,7 @@ test('M56 wheel: explicit connected target wins without coordinates; disconnecte
   bridge.dispose();
 });
 
-test('M56 readNormalized: hostile key/code getters fire once and never throw', () => {
+test('M56 readNormalized: ADR-037 hostile key getter fails closed after single read (code untouched)', () => {
   const { bridge } = bridgeScene('<div id="a"></div>');
   let keyReads = 0;
   let codeReads = 0;
@@ -144,9 +144,14 @@ test('M56 readNormalized: hostile key/code getters fire once and never throw', (
     get key() { keyReads += 1; throw new Error('hostile key'); },
     get code() { codeReads += 1; throw new Error('hostile code'); },
   };
-  assert.doesNotThrow(() => bridge.handleInput(hostile));
+  assert.throws(() => bridge.handleInput(hostile), (err) => {
+    assert.equal(err.name, 'AirInputBridgeError');
+    assert.equal(err.code, 'AIR_INPUT_EVENT_FIELD_READ_FAILED');
+    assert.equal(err.cause.message, 'hostile key');
+    return true;
+  });
   assert.equal(keyReads, 1, 'key getter read exactly once');
-  assert.equal(codeReads, 1, 'code getter read exactly once');
+  assert.equal(codeReads, 0, 'fail-closed aborts before reading code');
   bridge.dispose();
 });
 

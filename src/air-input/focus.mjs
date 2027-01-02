@@ -43,11 +43,10 @@
  * - `moveFocus(doc, next)` 按描述符派发并维护 `doc.activeElement`：blur/focusout 派发期间
  *   activeElement 为 body（无 body 时 documentElement），focus/focusin 派发期间为目标元素；
  *   目标已是当前焦点时无事件并返回 false（幂等）；目标不可聚焦或未接入文档时无事件、
- *   activeElement 不变、返回 false；next 为 null 时仅失焦当前元素。全程不抛错：宿主
- *   activeElement getter/setter、dispatchEvent 或判定过程的异常被收敛，后续步骤照常。
- * - 监听器异常按宿主分发器约定不穿透：air-vnode 事件系统把异常路由到
- *   `doc._eventErrorHandler` / 模块级处理器并继续其余监听器；`moveFocus` 自身对
- *   dispatchEvent 抛错同样收敛（与 bridge 的 dispatchEventSafe 一致），保证序列完整。
+ *   activeElement 不变、返回 false；next 为 null 时仅失焦当前元素。宿主 activeElement
+ *   getter/setter、dispatchEvent 或判定过程抛错时不吞错，直接 fail-closed 向上传播。
+ * - 监听器异常按宿主分发器约定路由：air-vnode 事件系统把监听器异常路由到
+ *   `doc._eventErrorHandler` / 模块级处理器；`moveFocus` 不拦截宿主 dispatchEvent 自身抛出的异常。
  * - 本层只负责事件与 activeElement；`:focus` 等伪类对账（_pseudo）仍在调用方
  *   （bridge 的焦点通道 / vnode 节点 focus()），本助手不写伪类。
  * - `focusElementProgrammatic(doc, el, options)`（M1052 程序化聚焦原语）：与节点
@@ -57,7 +56,7 @@
  *   `activeElement`、不派发事件并返回 false；`tabindex<0` 元素可编程聚焦；
  *   `options.preventScroll === true` 时不做 scroll-into-view（且不调用元素
  *   `scrollIntoView`，本层不擅自滚动），否则委托 `moveFocus` 后对文档内元素
- *   调用其 `scrollIntoView`（宿主实现，抛错收敛）。返回是否真正切焦。
+ *   调用其 `scrollIntoView`（宿主实现，抛错向上传播）。返回是否真正切焦。
  * - `blurActiveProgrammatic(doc)`（M1052）：把当前焦点元素失焦回
  *   body/documentElement（与 `moveFocus(doc, null)` 同口径，含 blur/focusout
  *   顺序）；焦点已在哨兵上时返回 false 不派发。
@@ -108,12 +107,8 @@ function ancestorBarFlags(el, needInert, needHidden, needFieldset) {
 
 function readAttr(el, name) {
   if (!el || typeof el.getAttribute !== 'function') return null;
-  try {
-    const value = el.getAttribute(name);
-    return value === undefined || value === null ? null : String(value);
-  } catch {
-    return null;
-  }
+  const value = el.getAttribute(name);
+  return value === undefined || value === null ? null : String(value);
 }
 
 // 可禁用（disableable）元素标签集，与 air-vnode query.mjs 的 DISABLEABLE_TAGS 同口径：
@@ -277,8 +272,7 @@ function radioGroupName(el) {
 // source reset the form owner 步骤 3/4）；③ 无 `form` 属性时取最近祖先 `<form>`；④ null。
 function radioFormOwner(el, formById, nearestAncestorForm) {
   if (!el || typeof el !== 'object') return null;
-  let direct;
-  try { direct = el.form; } catch { direct = undefined; }
+  const direct = el.form;
   if (direct && typeof direct === 'object' && direct.nodeType === 1) return direct;
   const formId = readAttr(el, 'form');
   if (formId !== null) {
@@ -529,15 +523,7 @@ export function isFocusableElement(el, options = {}) {
   if (needFieldset && flags.fieldsetBlocked) return false;
   if (flags.hidden) return false;
   if (!isFocusableSummaryWithTag(el, tag)) return false;
-  if (typeof options.isExcluded === 'function') {
-    let excluded = false;
-    try {
-      excluded = !!options.isExcluded(el);
-    } catch {
-      excluded = false;
-    }
-    if (excluded) return false;
-  }
+  if (typeof options.isExcluded === 'function' && options.isExcluded(el)) return false;
   if (tabIndexAttribute(el) !== null) return true;
   return isNaturallyFocusable(el);
 }
@@ -604,13 +590,7 @@ export function collectTabOrder(root, options = {}) {
     // 节点级 hidden 判定的区别只在子树层面，规范下后代亦不可达）；仍逐个计数后代，
     // 使 domIndex 与 buildDomIndex 对齐。
     let skipSubtree = readAttr(node, 'hidden') !== null;
-    if (!skipSubtree && isHidden) {
-      try {
-        skipSubtree = !!isHidden(node);
-      } catch {
-        skipSubtree = false;
-      }
-    }
+    if (!skipSubtree && isHidden) skipSubtree = !!isHidden(node);
     if (skipSubtree) {
       const skippedKids = node.childNodes;
       if (Array.isArray(skippedKids)) {
@@ -626,14 +606,7 @@ export function collectTabOrder(root, options = {}) {
       }
       return;
     }
-    let excluded = false;
-    if (isExcluded) {
-      try {
-        excluded = !!isExcluded(node);
-      } catch {
-        excluded = false;
-      }
-    }
+    const excluded = isExcluded ? !!isExcluded(node) : false;
     const tag = tagNameOf(node);
     const nodeDisabled = isDisabledElementWithTag(node, tag);
     const nodeFieldsetDisabled = fieldsetDisabled
@@ -840,31 +813,24 @@ export function nearestFocusable(start, options = {}) {
 // ---- 焦点转移事件序列与派发（M977） ----
 
 function isElementNode(node) {
-  try {
-    return !!node && typeof node === 'object' && node.nodeType === 1;
-  } catch {
-    return false;
-  }
+  return !!node && typeof node === 'object' && node.nodeType === 1;
 }
 
 function readActiveElement(doc) {
   if (!doc || (typeof doc !== 'object' && typeof doc !== 'function')) return null;
-  let active = null;
-  try { active = doc.activeElement; } catch { return null; }
+  const active = doc.activeElement;
   return isElementNode(active) ? active : null;
 }
 
 function bodyOf(doc) {
   if (!doc || typeof doc !== 'object') return null;
-  let body = null;
-  try { body = doc.body; } catch { body = null; }
+  const body = doc.body;
   return isElementNode(body) ? body : null;
 }
 
 function documentElementOf(doc) {
   if (!doc || typeof doc !== 'object') return null;
-  let el = null;
-  try { el = doc.documentElement; } catch { el = null; }
+  const el = doc.documentElement;
   return isElementNode(el) ? el : null;
 }
 
@@ -875,23 +841,17 @@ function isFocusSentinel(node, doc) {
 }
 
 function isConnectedToDocRoot(el, doc) {
-  // 从 el 上溯确认可达 doc/root；无 doc 时仅当上溯到文档节点或 body 链顶判已接入。
-  // doc.documentElement/doc.body 经安全助手预读一次（宿主 getter 抛错收敛为
-  // null），上溯过程的 nodeType/parentNode 读取同样逐个收敛，保证全程不抛错。
+  // 从 el 上溯确认可达 doc/root；宿主 getter 抛错直接 fail-closed 向上传播。
   const rootEl = doc ? documentElementOf(doc) : null;
   const bodyEl = doc ? bodyOf(doc) : null;
   let cur = el;
   let guard = 0;
   while (cur && typeof cur === 'object' && guard < 100000) {
-    let nodeType = null;
-    try { nodeType = cur.nodeType; } catch { return false; }
-    if (nodeType === 9) return true;
+    if (cur.nodeType === 9) return true;
     if (doc && cur === doc) return true;
     if (rootEl && cur === rootEl) return true;
     if (bodyEl && cur === bodyEl) return true;
-    let parent = null;
-    try { parent = cur.parentNode; } catch { return false; }
-    cur = parent;
+    cur = cur.parentNode;
     guard += 1;
   }
   return false;
@@ -925,28 +885,22 @@ export function focusSequenceEvents(prev, next, doc = null) {
 }
 
 function writeActiveElement(doc, value) {
-  try { doc.activeElement = value; } catch { /* 宿主 setter 异常收敛：序列照常推进 */ }
+  doc.activeElement = value;
 }
 
 function dispatchFocusStep(step) {
   const target = step.target;
   if (!target || typeof target.dispatchEvent !== 'function') return;
-  let ev = null;
-  try {
-    ev = new VEvent(step.type, { bubbles: step.bubbles === true, cancelable: false, detail: 0 });
-  } catch { return; }
-  try { ev.relatedTarget = step.relatedTarget || null; } catch { /* 只读事件：放弃补齐 */ }
-  try { target.dispatchEvent(ev); } catch {
-    // 监听器异常按宿主分发器约定不穿透（air-vnode 路由到错误钩子后继续）；
-    // 宿主自有分发抛错时在此收敛，保证后续序列步骤照常执行。
-  }
+  const ev = new VEvent(step.type, { bubbles: step.bubbles === true, cancelable: false, detail: 0 });
+  ev.relatedTarget = step.relatedTarget || null;
+  target.dispatchEvent(ev);
 }
 
 /**
  * 按规范顺序移动焦点：旧元素 blur/focusout 后、新元素 focus/focusin，
  * 并维护 `doc.activeElement`（失焦阶段为 body/documentElement/null，聚焦阶段为目标）。
  * 目标已是当前焦点、无可聚焦目标或未接入文档时不派发任何事件并返回 false；
- * `next` 为 null 时只失焦当前元素。判定或派发异常一律收敛（不抛错），返回焦点是否改变。
+ * `next` 为 null 时只失焦当前元素。判定或派发异常不收敛，fail-closed 向上抛出，正常返回焦点是否改变。
  * 本助手不写 `_pseudo` 焦点伪类——伪类对账仍在 bridge/vnode 的既有通道。
  *
  * 重入改焦（与 bridge.mjs `dispatchFocusEvent` 同口径）：成对步骤派发前
@@ -960,8 +914,7 @@ function dispatchFocusStep(step) {
  */
 export function moveFocus(doc, next, options = {}) {
   if (!doc || typeof doc !== 'object') return false;
-  let prev = null;
-  try { prev = readActiveElement(doc); } catch { prev = null; }
+  const prev = readActiveElement(doc);
   const oldEl = prev && !isFocusSentinel(prev, doc) ? prev : null;
   let target = null;
   if (next !== null && next !== undefined) {
@@ -969,8 +922,7 @@ export function moveFocus(doc, next, options = {}) {
     if (isFocusSentinel(next, doc)) {
       target = null;
     } else {
-      let focusable = false;
-      try { focusable = isFocusableElement(next, options || {}); } catch { focusable = false; }
+      const focusable = isFocusableElement(next, options || {});
       if (!focusable) return false;
       if (!isConnectedToDocRoot(next, doc)) return false;
       target = next;
@@ -983,7 +935,7 @@ export function moveFocus(doc, next, options = {}) {
   // 重入守卫（与 bridge.mjs dispatchFocusEvent 同口径）：处理器把焦点改到
   // 第三个真实元素时，过期成对事件（focusout/focusin）抑制且计划内后续
   // 步骤跳过，既成焦点不被预置写入覆盖。回落 body 哨兵、仍留在旧元素
-  // （我们自己的写入被宿主 setter 抛错收敛）都不视为接管，序列照常推进。
+  // （宿主 setter 抛错则 fail-closed 直接抛出）都不视为接管，序列照常推进。
   let expectedActive = oldEl;
   for (let i = 0; i < steps.length; i += 1) {
     const step = steps[i];
@@ -1015,15 +967,13 @@ export function moveFocus(doc, next, options = {}) {
 /**
  * FocusOptions 规范化（M1052）：`undefined`/`null`/非对象一律安全降级为缺省对象，
  * 未知键忽略，`preventScroll` 仅 `=== true` 时为真（与 bridge 的
- * `preventScrollOnFocus` 同口径）。不抛错：getter 抛错收敛为 false。
+ * `preventScrollOnFocus` 同口径）。`preventScroll` getter 抛错向上传播（fail-closed）。
  * @param {*} options
  * @returns {{ preventScroll: boolean }}
  */
 export function normalizeFocusOptions(options) {
   if (!options || typeof options !== 'object') return { preventScroll: false };
-  let preventScroll = false;
-  try { preventScroll = options.preventScroll === true; } catch { preventScroll = false; }
-  return { preventScroll };
+  return { preventScroll: options.preventScroll === true };
 }
 
 /**
@@ -1032,7 +982,7 @@ export function normalizeFocusOptions(options) {
  * disabled/hidden（`isExcluded` 命中，含 display:none）或未接入文档时无副作用
  * 返回 false。聚焦成功后：`preventScroll === true` 时不调用 `scrollIntoView`，
  * 否则若元素有 `scrollIntoView` 方法则以 `{ block: 'nearest', inline: 'nearest' }`
- * 调用（抛错收敛，与 bridge `scrollIntoViewForFocus` 的宿主钩子口径一致）。
+ * 调用（抛错向上传播，与 bridge `scrollIntoViewForFocus` 的宿主钩子口径一致）。
  * @param {object} doc
  * @param {object|null} el
  * @param {*} [options] FocusOptions 或缺省；透传给 `isFocusableElement` 的
@@ -1047,11 +997,10 @@ export function focusElementProgrammatic(doc, el, options = undefined) {
   const passthrough = (options && typeof options === 'object' && typeof options.isExcluded === 'function')
     ? options
     : {};
-  let moved = false;
-  try { moved = moveFocus(doc, el, passthrough); } catch { moved = false; }
+  const moved = moveFocus(doc, el, passthrough);
   if (!moved) return false;
   if (!normalized.preventScroll && typeof el.scrollIntoView === 'function') {
-    try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch { /* 宿主钩子抛错收敛 */ }
+    el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
   return true;
 }
@@ -1066,8 +1015,7 @@ export function focusElementProgrammatic(doc, el, options = undefined) {
  */
 export function blurActiveProgrammatic(doc) {
   if (!doc || typeof doc !== 'object') return false;
-  let prev = null;
-  try { prev = readActiveElement(doc); } catch { prev = null; }
+  const prev = readActiveElement(doc);
   if (!prev || isFocusSentinel(prev, doc)) return false;
-  try { return moveFocus(doc, null); } catch { return false; }
+  return moveFocus(doc, null);
 }

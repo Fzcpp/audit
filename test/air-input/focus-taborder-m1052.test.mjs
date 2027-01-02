@@ -185,7 +185,7 @@ test('M1052 normalizeFocusOptions: undefined/null/non-object safe, unknown keys 
   assert.deepEqual(normalizeFocusOptions({ unknownKey: 1, preventScroll: true, focusVisible: true }), { preventScroll: true });
   const hostile = {};
   Object.defineProperty(hostile, 'preventScroll', { get() { throw new Error('boom'); } });
-  assert.deepEqual(normalizeFocusOptions(hostile), { preventScroll: false });
+  assert.throws(() => normalizeFocusOptions(hostile), (err) => err && err.message === 'boom');
 });
 
 test('M1052 focusElementProgrammatic: options never throw; preventScroll gates scrollIntoView', () => {
@@ -222,11 +222,11 @@ test('M1052 focusElementProgrammatic: options never throw; preventScroll gates s
   // 已是当前焦点：幂等无事件路径不滚动、不重复切焦。
   assert.equal(focusElementProgrammatic(doc, b, { preventScroll: true }), false);
   assert.equal(bCalls.length, 1);
-  // 抛错的 scrollIntoView 钩子被收敛，聚焦本身仍成功。
+  // ADR-037 fail-closed：scrollIntoView 钩子抛错不再吞掉，向上传播。
   const boom = doc.getElementById('neg');
-  boom.scrollIntoView = () => { throw new Error('scroll boom'); };
-  assert.doesNotThrow(() => focusElementProgrammatic(doc, boom));
-  assert.equal(doc.activeElement, boom);
+  const scrollBoom = new Error('scroll boom');
+  boom.scrollIntoView = () => { throw scrollBoom; };
+  assert.throws(() => focusElementProgrammatic(doc, boom), (err) => err === scrollBoom);
 });
 
 test('M1052 blurActiveProgrammatic: blur/focusout order, activeElement back to body, idempotent when unfocused', () => {

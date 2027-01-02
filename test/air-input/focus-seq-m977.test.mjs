@@ -175,7 +175,7 @@ test('M977 moveFocus: capture listeners on ancestors run before target listeners
   assert.deepEqual(order, ['wrap-capture-focusin', 'b-target-focusin', 'wrap-bubble-focusin']);
 });
 
-test('M977 moveFocus: non-focusable, detached and hostile targets never throw and emit nothing', () => {
+test('M977 moveFocus: non-focusable/detached targets return false; hostile proxy getters throw fail-closed', () => {
   const doc = fixture('<button id="a">a</button><div id="plain">p</div><button id="dis" disabled>d</button>');
   const a = doc.getElementById('a');
   const plain = doc.getElementById('plain');
@@ -194,7 +194,7 @@ test('M977 moveFocus: non-focusable, detached and hostile targets never throw an
   const hostile = new Proxy({}, {
     get() { throw new Error('hostile getter'); },
   });
-  assert.equal(moveFocus(doc, hostile), false);
+  assert.throws(() => moveFocus(doc, hostile), /hostile getter/);
   assert.equal(moveFocus(doc, undefined), false);
   assert.equal(moveFocus(doc, 42), false);
   assert.equal(moveFocus(null, a), false);
@@ -223,7 +223,7 @@ test('M977 moveFocus: throwing focus listener does not abort the sequence (host 
   assert.equal(doc.activeElement, b);
 });
 
-test('M977 moveFocus: hostile activeElement getter/setter and throwing dispatchEvent stay contained', () => {
+test('M977 moveFocus: ADR-037 activeElement setter and dispatchEvent throws propagate fail-closed', () => {
   const doc = fixture();
   const a = doc.getElementById('a');
   const b = doc.getElementById('b');
@@ -243,43 +243,27 @@ test('M977 moveFocus: hostile activeElement getter/setter and throwing dispatchE
     },
   });
   try {
-    const log = [];
-    observe(doc, a, log);
-    observe(doc, b, log);
     assert.equal(moveFocus(doc, a), true);
-    assert.equal(moveFocus(doc, b), true);
-    assert.deepEqual(tuples(log), [
-      ['a', 'focus', false, null],
-      ['a', 'focusin', true, null],
-      ['a', 'blur', false, 'b'],
-      ['a', 'focusout', true, 'b'],
-      ['b', 'focus', false, 'a'],
-      ['b', 'focusin', true, 'a'],
-    ]);
+    assert.throws(() => moveFocus(doc, b), (err) => err && err.message === 'setter boom');
   } finally {
     if (original) Object.defineProperty(doc, 'activeElement', original);
     else delete doc.activeElement;
   }
-  // dispatchEvent 自身抛错（宿主分发异常）的元素：序列收敛且不穿透。
+  // ADR-037：dispatchEvent 自身抛错不再吞掉。
   const doc2 = fixture();
   const x = doc2.getElementById('a');
   const y = doc2.getElementById('b');
-  const yLog = [];
-  y.addEventListener('focus', (e) => yLog.push(e.type));
-  y.addEventListener('focusin', (e) => yLog.push(e.type));
   const origDispatch = y.dispatchEvent;
   y.dispatchEvent = () => { throw new Error('dispatch boom'); };
   try {
     assert.equal(moveFocus(doc2, x), true);
-    assert.equal(moveFocus(doc2, y), true);
-    assert.equal(doc2.activeElement, y);
+    assert.throws(() => moveFocus(doc2, y), (err) => err && err.message === 'dispatch boom');
   } finally {
     y.dispatchEvent = origDispatch;
   }
-  assert.deepEqual(yLog, []);
 });
 
-test('M977 moveFocus: hostile doc.documentElement/body getter on doc does not throw (P2-1)', () => {
+test('M977 moveFocus: ADR-037 hostile doc.documentElement/body getter throws fail-closed', () => {
   const doc = fixture();
   const a = doc.getElementById('a');
   const b = doc.getElementById('b');
@@ -296,12 +280,8 @@ test('M977 moveFocus: hostile doc.documentElement/body getter on doc does not th
     get() { throw new Error('docElement boom'); },
   });
   try {
-    assert.equal(moveFocus(doc, b), true);
-    assert.deepEqual(tuples(log), [
-      ['b', 'focus', false, null],
-      ['b', 'focusin', true, null],
-    ]);
-    assert.equal(doc.activeElement, b);
+    assert.throws(() => moveFocus(doc, b), (err) => err && err.message === 'docElement boom');
+    assert.deepEqual(tuples(log), []);
     assert.equal(bodyEl, doc.body);
   } finally {
     if (origDesc) Object.defineProperty(doc, 'documentElement', origDesc);
@@ -318,9 +298,8 @@ test('M977 moveFocus: hostile doc.documentElement/body getter on doc does not th
     get() { throw new Error('body boom'); },
   });
   try {
-    assert.equal(moveFocus(doc, a), true);
-    assert.deepEqual(aTypes, ['focus', 'focusin']);
-    assert.equal(doc.activeElement, a);
+    assert.throws(() => moveFocus(doc, a), (err) => err && err.message === 'body boom');
+    assert.deepEqual(aTypes, []);
   } finally {
     if (origBodyDesc) Object.defineProperty(doc, 'body', origBodyDesc);
     else delete doc.body;
@@ -330,7 +309,7 @@ test('M977 moveFocus: hostile doc.documentElement/body getter on doc does not th
   assert.equal(doc.activeElement, b);
 });
 
-test('M977 moveFocus: hostile parentNode getter on target chain does not throw (P2-1 explicit path)', () => {
+test('M977 moveFocus: ADR-037 hostile parentNode getter on target chain throws fail-closed', () => {
   const doc = fixture();
   const a = doc.getElementById('a');
   const b = doc.getElementById('b');
@@ -344,7 +323,7 @@ test('M977 moveFocus: hostile parentNode getter on target chain does not throw (
     get() { throw new Error('parent boom'); },
   });
   try {
-    assert.equal(moveFocus(doc, b), false);
+    assert.throws(() => moveFocus(doc, b), (err) => err && err.message === 'parent boom');
     assert.deepEqual(log, []);
     assert.equal(doc.activeElement, doc.body);
   } finally {
