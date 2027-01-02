@@ -175,7 +175,7 @@ test('rasterizeGlyph prefers env.offscreenCanvasFactory and never touches realDo
   assert.equal(env.__record.glyphCanvasRequests.length, 2);
 });
 
-test('rasterizeGlyph falls back to realDocument.createElement("canvas") when no offscreen factory', () => {
+test('rasterizeGlyph uses realDocument.createElement("canvas") host binding when no offscreen factory is configured', () => {
   const env = createFakeEnv({ noOffscreenFactory: true });
   const ctx = createFake2dContext({});
   const created = [];
@@ -216,4 +216,36 @@ test('clearCache drops cached glyphs and stats reflect the reset', () => {
 test('createGlyphRasterizer validates env option', () => {
   assert.throws(() => createGlyphRasterizer(), TypeError);
   assert.throws(() => createGlyphRasterizer({}), TypeError);
+});
+
+test('ADR-037 fail-closed: throwing measureText propagates with cause and never degrades to floor metrics', () => {
+  const boom = new Error('measureText boom');
+  let fillTextCalls = 0;
+  const ctx = createFake2dContext({});
+  ctx.measureText = () => {
+    throw boom;
+  };
+  const baseFill = ctx.fillText.bind(ctx);
+  ctx.fillText = (...args) => {
+    fillTextCalls += 1;
+    return baseFill(...args);
+  };
+  const env = createFakeEnv();
+  env.offscreenCanvasFactory = (width, height) => ({
+    width,
+    height,
+    getContext: (type) => (type === '2d' ? ctx : null),
+  });
+  const rasterizer = createGlyphRasterizer({ env });
+  let caught = null;
+  try {
+    rasterizer.rasterizeGlyph(65, FONT);
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught instanceof Error);
+  assert.equal(caught.cause, boom);
+  assert.equal(fillTextCalls, 0);
+  assert.equal(rasterizer.getCacheSize(), 0);
+  assert.equal(rasterizer.getStats().failures, 1);
 });
