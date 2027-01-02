@@ -22,7 +22,7 @@ import { AirWebBootError } from '../../src/air-web-boot/errors.mjs';
 
 const BASE_SHA = 'd0e1246cb677a628ceeb5e79377a452792691ac0';
 
-const DECODE_ASYNC_SHA256 = '33fa2884770e396ffd966331fa2fa4cb16830b4bbce2eaa063dbd926773832e3';
+const DECODE_ASYNC_SHA256 = '4a6c1b48399c5e7ded5ab2b00c37868bc6835b4aab24966bbeb59d19fa778db0';
 const GET_RECT_SHA256 = '44c20e6e319446d88092bbb15df6529f7d481072a4494bc9d18a5edfac8436a0';
 const WASM_SINGLE_PATH_SHA256 = '82341c55eb03c8ffd1efb69dd2dd45d6c19b35543854f538f46ba6c6b000307f';
 
@@ -55,9 +55,9 @@ test('ADR-037 source pins: fixed 40-hex BASE_SHA, clean catch hygiene, single-pa
   const images = readSrc('images.mjs');
   const layout = readSrc('layout.mjs');
 
-  assert.equal(sliceBetween(images, '  async function decodeAsync(input, meta) {', '\n  function load(src, img)').length > 0, true);
+  assert.equal(sliceBetween(images, '  function decodeAsync(input, meta) {', '\n  function load(src, img)').length > 0, true);
   assert.equal(
-    sha256(sliceBetween(images, '  async function decodeAsync(input, meta) {', '\n  function load(src, img)')),
+    sha256(sliceBetween(images, '  function decodeAsync(input, meta) {', '\n  function load(src, img)')),
     DECODE_ASYNC_SHA256,
   );
   assert.equal(
@@ -88,7 +88,7 @@ test('mutation negative: re-inserting a wasm.br fallback or secondary decoder ca
     '  function load(src, img)',
     '  async function fallbackDecode(input) { try { return await canonicalDecoder(input); } catch { return null; } }\n  function load(src, img)',
   );
-  assert.notEqual(sha256(sliceBetween(mutatedImages, '  async function decodeAsync(input, meta) {', '\n  function load(src, img)')), DECODE_ASYNC_SHA256);
+  assert.notEqual(sha256(sliceBetween(mutatedImages, '  function decodeAsync(input, meta) {', '\n  function load(src, img)')), DECODE_ASYNC_SHA256);
   assert.equal(/catch\s*\{\s*return null;\s*\}/.test(mutatedImages), true, 'mutation introduces forbidden catch-return null');
 
   const mutatedResources = resources.replace(

@@ -15,6 +15,7 @@ import {
   createAirGameBoot,
   createFetchTable,
   createStubAssemblyFactory,
+  readCoreWasm,
 } from './helpers.mjs';
 import { createAirGameBoot as createRawAirGameBoot } from '../../src/air-web-boot/boot.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
@@ -86,6 +87,7 @@ function bootReal(gl, extraOptions = {}) {
     fetchText: fetchTable.fetchText,
     fetchBytes: fetchTable.fetchBytes,
     options: {
+      coreWasm: readCoreWasm(),
       deps: { getSharedWebGL2: () => gl },
       ...extraOptions,
     },

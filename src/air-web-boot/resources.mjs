@@ -761,9 +761,8 @@ export function createResourceLoader(config) {
 // accepts the same decompressor injection points as `createResourceLoader`
 // (`decompressBrotli` / `decompressBr` / `DecompressionStream` / `env`) plus
 // optional `maxBytes` (config and/or per-call `meta.maxBytes`, stricter wins).
-// Plain is preferred; brotli is probed only after a plain failure when the
-// caller opts in via `meta.preferBr`/`meta.wasmBr`, config `wasmBr`/
-// `allowWasmBr`, an injected decompressor, or a `.wasm.br` URL. All failures
+// Format is chosen up front (`.wasm.br` URL, `preferBr`/`wasmBr` boolean, or
+// config `wasmBr`/`allowWasmBr`) and never switched on failure. All failures
 // are typed `AIR_WEB_BOOT_WASM_*` errors; invalid URLs, missing fetchers and
 // empty payloads fail closed instead of inventing bytes.
 export async function fetchWasmWithLoader(url, meta, loader) {

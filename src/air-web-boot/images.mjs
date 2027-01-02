@@ -1,7 +1,7 @@
 /**
  * Document image loader, SVG decode adapter and resource-map helpers for air-web-boot.
  *
- * `createDocumentImageLoader({ env, platform, getBaseUrl, baseUrl, fetchBytes, fetchTimeoutMs, decodeTimeoutMs, imageElementTimeoutUnused })` returns the
+ * `createDocumentImageLoader({ env, platform, getBaseUrl, baseUrl, fetchBytes, fetchTimeoutMs, decodeTimeoutMs })` returns the
  * loader attached through `doc.setImageLoader(loader)` (M559 vnode contract):
  *   - `load(src, img)` resolves relative `src` values against the live document base URL,
  *     reads `data:` URLs inline (pure JS base64 / percent decoding, no host globals), otherwise
@@ -34,21 +34,14 @@
  * retries) and an empty `src` clears the image without events. An explicit loader option wins;
  * otherwise a `createDocumentImageLoader` is built from the remaining options.
  *
- * `createSvgImageDecoder({ env, platform, decodeTimeoutMs, imageElementTimeoutUnused })` returns the `decodeImage(dataUrl, request)`
+ * `createSvgImageDecoder({ env, platform, decodeTimeoutMs })` returns the `decodeImage(dataUrl, request)`
  * adapter consumed by air-svg's raster cache (M564): data URL bytes are produced by the shared
- * data URL decoder and rasterized through `env.createImageBitmap` (Blob when `env.Blob` exists),
- * then `platform.decodeImage`, then `env.decodeImage`, normalizing to `{ image, width, height }`.
- * When every injected decoder fails and the env exposes a real `Image` constructor
- * (`env.Image`, falling back to `env.window.Image` / `env.realDocument.defaultView.Image`),
- * the adapter retries through an off-DOM `<img>` load of the original data URL and rasterizes
- * the decoded element with `createImageBitmap` when available (M711: headless Chrome rejects
- * every Blob-sourced bitmap — SVG and PNG alike — with `InvalidStateError: The source image
- * could not be decoded.`, while the same markup decodes through `<img>`; without the retry
- * every inline SVG on such a host fails closed as DECODE_FAILED). Non-data URL strings load
- * through the same element leg and non-string byte input is re-encoded to a data URL for it
- * (M780). An optional `options.imageElementTimeoutUnused` bounds the element wait: a load that
- * never settles fails with `image element load timed out` instead of holding the boot
- * media gate open until its fail-open budget expires. `getStats()` additionally carries the
+ * data URL decoder and rasterized through one canonical decoder chosen up front:
+ * `env.createImageBitmap` (Blob when `env.Blob` exists), else `platform.decodeImage`,
+ * else `env.decodeImage`, normalizing to `{ image, width, height }`. That single decoder is
+ * bounded by `decodeTimeoutMs` (default `IMAGE_LEG_TIMEOUT_DEFAULT_MS`); a timeout or decode
+ * failure rejects with typed `AirWebBootError` (`AIR_WEB_BOOT_IMAGE_DECODE_FAILED`, `cause`)
+ * and never retries through `<img>` or another decoder (ADR-037). `getStats()` carries the
  * bounded most-recent failure (`lastError` / `lastFailure { message }`) so decode causes are
  * distinguishable in diagnostics (M760 sections 6.3/7) without copying source markup.
  *
@@ -440,23 +433,29 @@ export function createDocumentImageLoader(options = {}) {
         ? (input, meta) => env.createImageBitmap(bytesOf(input) ? blobInputFor(env, bytesOf(input), meta && meta.mime) : input)
         : null));
 
-  async function decodeAsync(input, meta) {
+  function decodeAsync(input, meta) {
     stats.decodeCalls += 1;
     const url = meta && meta.url ? meta.url : (meta && meta.src ? meta.src : '');
     if (!canonicalDecoder) {
-      throw makeImageError('AIR_WEB_BOOT_IMAGE_DECODE_FAILED', `no image decoder available for ${url}`, url);
+      return Promise.reject(makeImageError('AIR_WEB_BOOT_IMAGE_DECODE_FAILED', `no image decoder available for ${url}`, url));
     }
-    let decoded;
+    let raced;
     try {
-      decoded = await raceLegTimeout(canonicalDecoder(input, meta), decodeTimeoutMs, 'document image decode', 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED', url);
+      raced = raceLegTimeout(canonicalDecoder(input, meta), decodeTimeoutMs, 'document image decode', 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED', url);
     } catch (err) {
-      if (err instanceof AirWebBootError) throw err;
-      throw makeImageError('AIR_WEB_BOOT_IMAGE_DECODE_FAILED', `document image decode failed for ${url}`, url, err);
+      raced = Promise.reject(err);
     }
-    const normalized = normalizeDecodedImage(decoded, meta);
-    if (normalized) return normalized;
-    const invalidCause = new Error('decoder returned an invalid image result');
-    throw makeImageError('AIR_WEB_BOOT_IMAGE_DECODE_FAILED', `document image decode failed for ${url}: invalid image result`, url, invalidCause);
+    return raced.then(
+      (decoded) => {
+        const normalized = normalizeDecodedImage(decoded, meta);
+        if (normalized) return normalized;
+        const invalidCause = new Error('decoder returned an invalid image result');
+        throw makeImageError('AIR_WEB_BOOT_IMAGE_DECODE_FAILED', `document image decode failed for ${url}: invalid image result`, url, invalidCause);
+      },
+      (err) => {
+        throw err instanceof AirWebBootError ? err : makeImageError('AIR_WEB_BOOT_IMAGE_DECODE_FAILED', `document image decode failed for ${url}: ${boundedErrorText(err)}`, url, err);
+      },
+    );
   }
 
   function load(src, img) {
@@ -469,44 +468,48 @@ export function createDocumentImageLoader(options = {}) {
     pendingSeq += 1;
     pendingEntries.set(entryId, { id: entryId, src: rawSrc, url: resolvedUrl, startedAt: pendingNowMs() });
 
-    const work = (async () => {
-      if (disposed) throw new Error('document image loader is disposed');
-      if (trimmed === '') throw new Error('document image loader requires a non-empty src');
+    let work;
+    const malformed = malformedDataUrlError(trimmed);
+    const fetchFn = env && typeof env.fetch === 'function'
+      ? (url) => env.fetch(url)
+      : fetchBytesFn;
+    if (disposed) {
+      work = Promise.reject(new Error('document image loader is disposed'));
+    } else if (trimmed === '') {
+      work = Promise.reject(new Error('document image loader requires a non-empty src'));
+    } else if (malformed) {
+      work = Promise.reject(malformed);
+    } else {
       const data = decodeDataUrl(trimmed);
       if (data) {
         stats.dataUrlCalls += 1;
-        return decodeAsync(data.bytes, { src: rawSrc, url: resolvedUrl, mime: data.mime, kind: 'data-url' });
-      }
-      // M780 gap (4): a malformed data: URL (invalid base64 / missing comma)
-      // fails closed - never fetch the raw data: string as a remote URL.
-      const malformed = malformedDataUrlError(trimmed);
-      if (malformed) throw malformed;
-      const fetchFn = env && typeof env.fetch === 'function'
-        ? (url) => env.fetch(url)
-        : fetchBytesFn;
-      if (fetchFn) {
+        work = decodeAsync(data.bytes, { src: rawSrc, url: resolvedUrl, mime: data.mime, kind: 'data-url' });
+      } else if (fetchFn) {
         stats.fetchCalls += 1;
-        const res = await raceLegTimeout(fetchFn(resolvedUrl), fetchTimeoutMs, 'document image fetch', 'AIR_WEB_BOOT_IMAGE_FETCH_FAILED', resolvedUrl).catch((err) => {
+        const onFetchError = (err) => {
           if (err && err.code === 'AIR_WEB_BOOT_IMAGE_FETCH_FAILED' && err.cause && err.cause.code === 'IMAGE_TIMEOUT') stats.fetchTimeouts += 1;
           throw err instanceof AirWebBootError ? err : makeImageError('AIR_WEB_BOOT_IMAGE_FETCH_FAILED', `image fetch failed for ${resolvedUrl}`, resolvedUrl, err);
-        });
-        const bytes = await raceLegTimeout(
-          readResponseBytes(res, resolvedUrl),
-          fetchTimeoutMs,
-          'document image fetch',
-          'AIR_WEB_BOOT_IMAGE_FETCH_FAILED',
-          resolvedUrl,
-        ).catch((err) => {
-          if (err && err.code === 'AIR_WEB_BOOT_IMAGE_FETCH_FAILED' && err.cause && err.cause.code === 'IMAGE_TIMEOUT') stats.fetchTimeouts += 1;
-          throw err instanceof AirWebBootError ? err : makeImageError('AIR_WEB_BOOT_IMAGE_FETCH_FAILED', `image fetch failed for ${resolvedUrl}`, resolvedUrl, err);
-        });
-        if (!bytes || bytes.byteLength === 0) {
-          throw makeImageError('AIR_WEB_BOOT_IMAGE_FETCH_FAILED', `image fetch returned empty bytes for ${resolvedUrl}`, resolvedUrl);
+        };
+        let fetched;
+        try {
+          fetched = Promise.resolve(fetchFn(resolvedUrl)).then((res) => readResponseBytes(res, resolvedUrl));
+        } catch (err) {
+          fetched = Promise.reject(err);
         }
-        return decodeAsync(bytes, { src: rawSrc, url: resolvedUrl, kind: 'fetched' });
+        work = raceLegTimeout(fetched, fetchTimeoutMs, 'document image fetch', 'AIR_WEB_BOOT_IMAGE_FETCH_FAILED', resolvedUrl)
+          .then(
+            (bytes) => {
+              if (!bytes || bytes.byteLength === 0) {
+                throw makeImageError('AIR_WEB_BOOT_IMAGE_FETCH_FAILED', `image fetch returned empty bytes for ${resolvedUrl}`, resolvedUrl);
+              }
+              return decodeAsync(bytes, { src: rawSrc, url: resolvedUrl, kind: 'fetched' });
+            },
+            onFetchError,
+          );
+      } else {
+        work = decodeAsync(resolvedUrl, { src: rawSrc, url: resolvedUrl, kind: 'url' });
       }
-      return decodeAsync(resolvedUrl, { src: rawSrc, url: resolvedUrl, kind: 'url' });
-    })();
+    }
 
     return work.then(
       (decoded) => {

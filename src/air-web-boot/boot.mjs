@@ -399,13 +399,13 @@
  * only wasm source — there is no standalone layout kernel fetch path). Custom
  * `deps.createAssembly` factories keep the legacy opt-in behavior (pass an
  * explicit core form to forward a core to a custom factory). Init resolves
- * candidates via `resolveCoreWasmUrlCandidates` (default relative path from
- * `CORE_WASM_RELATIVE_PATH` relative to the game base,
- * root-relative and bare-relative fallbacks; an explicit URL resolves
- * against the bases only), fetches each candidate through `loader.fetchWasm`
- * (plain preferred, `.wasm.br` fallback per M109 when `wasmBr`/
- * `allowWasmBr` or an injected decompressor opts in, 64 MiB `maxBytes` cap,
- * magic checked) or the legacy plain `fetchBytes` + unwrap path otherwise,
+ * ONE canonical core URL via `resolveCoreWasmUrl` (relative
+ * `CORE_WASM_RELATIVE_PATH` resolved against the game base, or an explicit
+ * `coreWasmUrl` resolved against the base), choosing `.wasm.br` only for an
+ * explicit `.wasm.br` URL or explicit `wasmBr`/`allowWasmBr: true` (never from
+ * an injected decompressor), and fetches that single URL once through
+ * `loader.fetchWasm` (64 MiB `maxBytes` cap, magic checked, fail-closed typed
+ * error on failure with no candidate or format retry),
  * then instantiates and validates via `src/air-kernel-core/core-loader.mjs`
  * `loadCoreWasmAsync({ abi: [5] })` (ABI version 5 only, capability
  * mask, the live ABI v5 function export pins `CORE_FUNCTION_EXPORTS_V5` +
@@ -515,7 +515,7 @@ import {
   findMainCanvas,
   isNodeConnected,
   isObjectLike,
-  resolveCoreWasmUrlCandidates,
+  resolveCoreWasmUrl,
   resolveDocumentBaseUrl,
   tagLowerOf,
 } from './resources.mjs';
@@ -1311,7 +1311,7 @@ function validateFactoryInput(input) {
   const decompressBrotli = typeof input.decompressBrotli === 'function' ? input.decompressBrotli
     : (typeof options.decompressBrotli === 'function' ? options.decompressBrotli : null);
   const decompressBr = typeof options.decompressBr === 'function' ? options.decompressBr : null;
-  const wasmBrEnabled = wasmBrRaw === true || decompressBrotli !== null || decompressBr !== null;
+  const wasmBrEnabled = wasmBrRaw === true;
 
   // Unified-core default (see the
   // module header): the single unified ABI v5 `audit_core.wasm` (path pinned by
@@ -3885,7 +3885,7 @@ export function createAirGameBoot(input = {}) {
       // M786: forward the per-decode budget to the <img> leg as well, so a
       // hanging element load fails closed inside the decoder instead of
       // only at boot's tracked-ensure race.
-      imageElementTimeoutMs: cfg.svgDecodeTimeoutMs,
+      decodeTimeoutMs: cfg.svgDecodeTimeoutMs,
     });
     // Lazy style bridge: the registry scans the single live document and the assembly
     // kernel style resolver view resolves those same nodes (created after this function runs), so the
@@ -7335,34 +7335,28 @@ export function createAirGameBoot(input = {}) {
         const coreEnvHref = env && env.location && typeof env.location.href === 'string' && env.location.href.length > 0
           ? env.location.href
           : null;
-        const coreUrls = resolveCoreWasmUrlCandidates(baseUrlResolved, cfg.coreWasmUrl, coreEnvHref);
+        const baseCoreUrl = resolveCoreWasmUrl(baseUrlResolved, cfg.coreWasmUrl, coreEnvHref);
+        const explicitBrUrl = /\.wasm\.br(?:[?#]|$)/i.test(baseCoreUrl);
+        const selectCoreBr = explicitBrUrl || cfg.wasmBr === true;
+        const coreUrl = selectCoreBr
+          ? (explicitBrUrl ? baseCoreUrl : baseCoreUrl.replace(/\.wasm(?=[?#]|$)/i, '.wasm.br'))
+          : baseCoreUrl.replace(/\.wasm\.br(?=[?#]|$)/i, '.wasm');
         let fetchedCore = null;
-        let lastCoreError = null;
-        let lastCoreUrl = coreUrls[0] || null;
-        for (const candidateUrl of coreUrls) {
-          try {
-            if (typeof loader.fetchWasm === 'function') {
-              fetchedCore = await loader.fetchWasm(candidateUrl, { maxBytes: 64 * 1024 * 1024, preferBr: cfg.wasmBr === true });
-            } else {
-              const fetchedBytes = await loader.fetchBytes(candidateUrl, { maxBytes: 64 * 1024 * 1024 });
-              const bytes = await unwrapLayoutWasmBytes(fetchedBytes, candidateUrl);
-              fetchedCore = { bytes, url: candidateUrl, source: 'plain', compressedBytes: bytes.byteLength, decompressedBytes: bytes.byteLength };
-            }
-            lastCoreUrl = fetchedCore && typeof fetchedCore.url === 'string' ? fetchedCore.url : candidateUrl;
-            lastCoreError = null;
-            break;
-          } catch (err) {
-            fetchedCore = null;
-            lastCoreError = err;
-            lastCoreUrl = candidateUrl;
-            checkDisposed('core-wasm');
-          }
+        try {
+          fetchedCore = await loader.fetchWasm(coreUrl, { maxBytes: 64 * 1024 * 1024, preferBr: selectCoreBr });
+        } catch (err) {
+          checkDisposed('core-wasm');
+          throw airWebBootError(
+            CODES.CORE_WASM_FETCH_FAILED,
+            `air-web-boot: failed to fetch unified core wasm from ${coreUrl}: ${errorMessage(err)}`,
+            { url: coreUrl, cause: err },
+          );
         }
         if (!fetchedCore || !fetchedCore.bytes || fetchedCore.bytes.byteLength === 0) {
           throw airWebBootError(
             CODES.CORE_WASM_FETCH_FAILED,
-            `air-web-boot: failed to fetch unified core wasm from ${lastCoreUrl}: ${errorMessage(lastCoreError)}`,
-            { url: lastCoreUrl, cause: lastCoreError },
+            `air-web-boot: unified core wasm from ${coreUrl} is empty`,
+            { url: coreUrl },
           );
         }
         checkDisposed('core-wasm');
@@ -7371,7 +7365,7 @@ export function createAirGameBoot(input = {}) {
         assertCoreCapabilities(resolvedCore, fetchedAbi);
         coreInfo = {
           source: fetchedCore.source || 'plain',
-          url: lastCoreUrl,
+          url: typeof fetchedCore.url === 'string' ? fetchedCore.url : coreUrl,
           capabilities: resolvedCore.capabilities >>> 0,
           abiVersion: fetchedAbi,
           compressedBytes: typeof fetchedCore.compressedBytes === 'number' ? fetchedCore.compressedBytes : null,
