@@ -6287,26 +6287,39 @@ function computePreparedUst1Words(tablesV2, hostSampledAnimation, env) {
 const STAGE_ROW_OF_PSEUDOS = [null, '::before', '::after'];
 
 function readStageRowOfTriple(rowOf, node) {
-  const out = [null, null, null];
-  let any = false;
+  const wordStride = STYLE_STRIDE_U32;
+  const pseudos = STAGE_ROW_OF_PSEUDOS;
+  let out = null;
   for (let p = 0; p < 3; p += 1) {
     let value;
     try {
-      value = rowOf(node, STAGE_ROW_OF_PSEUDOS[p]);
+      value = rowOf(node, pseudos[p]);
     } catch (_rowOfErr) {
       return false;
     }
     if (value === undefined || value === null) continue;
     const raw = isPlainRecord(value) ? value.row : value;
     if (raw === undefined || raw === null) continue;
-    const words = coerceStyleWords(raw);
-    if (words === null) return false;
-    const copy = new Uint32Array(STYLE_STRIDE_U32);
-    for (let w = 0; w < STYLE_STRIDE_U32; w += 1) copy[w] = words[w] >>> 0;
+    let copy;
+    if (raw instanceof Uint32Array) {
+      if (raw.length !== wordStride) return false;
+      copy = new Uint32Array(wordStride);
+      for (let w = 0; w < wordStride; w += 1) copy[w] = raw[w];
+    } else if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      if (raw.length !== wordStride) return false;
+      copy = new Uint32Array(wordStride);
+      for (let w = 0; w < wordStride; w += 1) {
+        const n = Number(raw[w]);
+        if (!Number.isFinite(n)) return false;
+        copy[w] = n >>> 0;
+      }
+    } else {
+      return false;
+    }
+    if (out === null) out = [null, null, null];
     out[p] = copy;
-    any = true;
   }
-  return any ? out : null;
+  return out;
 }
 
 function stageRowOfTripleEquals(cur, prev) {
@@ -6327,44 +6340,117 @@ function stageRowOfTripleEquals(cur, prev) {
 }
 
 function snapshotStageTreeInputs(root, input, rowOf) {
+  const wordStride = STYLE_STRIDE_U32;
   const visited = [];
-  const visitedKind = [];
+  let kindCap = 1024;
+  let visitedKind = new Uint8Array(kindCap);
+  let elemCap = 256;
+  let elemRows = new Uint32Array(elemCap * wordStride);
+  let elemRects = new Float64Array(elemCap * 5);
   const rowMap = new Map();
-  const elemRows = [];
-  const elemRects = [];
   const stack = [root];
+  let top = 1;
+  let vCount = 0;
+  let elemCount = 0;
   let guard = 0;
-  while (stack.length > 0) {
-    const node = stack.pop();
+  while (top > 0) {
+    const node = stack[--top];
     if (!isObjectLike(node)) continue;
     guard += 1;
     if (guard > 200000) return null;
-    const vIdx = visited.length;
-    visited.push(node);
+    if (vCount === kindCap) {
+      kindCap *= 2;
+      const grownKind = new Uint8Array(kindCap);
+      grownKind.set(visitedKind);
+      visitedKind = grownKind;
+    }
+    visited[vCount] = node;
     const triple = rowOf !== null ? readStageRowOfTriple(rowOf, node) : null;
     if (triple === false) return null;
     rowMap.set(node, triple);
     const isElem = node.nodeType === 1 || typeof node.nodeType !== 'number';
-    visitedKind.push(isElem ? 1 : 0);
+    visitedKind[vCount] = isElem ? 1 : 0;
+    vCount += 1;
     if (isElem) {
+      if (elemCount === elemCap) {
+        elemCap *= 2;
+        const grownRows = new Uint32Array(elemCap * wordStride);
+        grownRows.set(elemRows);
+        elemRows = grownRows;
+        const grownRects = new Float64Array(elemCap * 5);
+        grownRects.set(elemRects);
+        elemRects = grownRects;
+      }
       const rawRow = input.styleRecordV2Of(node, null);
-      const words = rawRow === null || rawRow === undefined ? null : coerceStyleWords(rawRow);
-      if (words === null) return null;
-      for (let w = 0; w < STYLE_STRIDE_U32; w += 1) elemRows.push(words[w] >>> 0);
+      const rowBase = elemCount * wordStride;
+      if (rawRow instanceof Uint32Array) {
+        if (rawRow.length !== wordStride) return null;
+        for (let w = 0; w < wordStride; w += 1) elemRows[rowBase + w] = rawRow[w];
+      } else if (Array.isArray(rawRow) || ArrayBuffer.isView(rawRow)) {
+        if (rawRow.length !== wordStride) return null;
+        for (let w = 0; w < wordStride; w += 1) {
+          const n = Number(rawRow[w]);
+          if (!Number.isFinite(n)) return null;
+          elemRows[rowBase + w] = n >>> 0;
+        }
+      } else {
+        return null;
+      }
       let rawLayout = null;
       try { rawLayout = input.layoutOf(node); } catch (_layoutErr) { rawLayout = null; }
-      const rect = normalizeRect(rawLayout);
-      if (rect === null || rect === undefined) {
-        elemRects.push(0, 0, 0, 0, 0);
-      } else {
-        elemRects.push(1, rect.x, rect.y, rect.w, rect.h);
+      const rectBase = elemCount * 5;
+      let hasRect = false;
+      let rx = 0;
+      let ry = 0;
+      let rw = 0;
+      let rh = 0;
+      if (rawLayout) {
+        if (Array.isArray(rawLayout) || ArrayBuffer.isView(rawLayout)) {
+          if (rawLayout.length >= 4) {
+            const x = Number(rawLayout[0]);
+            const y = Number(rawLayout[1]);
+            const w = Number(rawLayout[2]);
+            const h = Number(rawLayout[3]);
+            if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w) && Number.isFinite(h)) {
+              hasRect = true;
+              rx = x; ry = y; rw = w; rh = h;
+            }
+          }
+        } else if (typeof rawLayout === 'object') {
+          const x = rawLayout.x !== undefined ? rawLayout.x : (rawLayout.left !== undefined ? rawLayout.left : rawLayout[0]);
+          const y = rawLayout.y !== undefined ? rawLayout.y : (rawLayout.top !== undefined ? rawLayout.top : rawLayout[1]);
+          const w = rawLayout.width !== undefined ? rawLayout.width : (rawLayout.w !== undefined ? rawLayout.w : rawLayout[2]);
+          const h = rawLayout.height !== undefined ? rawLayout.height : (rawLayout.h !== undefined ? rawLayout.h : rawLayout[3]);
+          if (typeof x === 'number' && typeof y === 'number' && typeof w === 'number' && typeof h === 'number'
+            && Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w) && Number.isFinite(h)) {
+            hasRect = true;
+            rx = x; ry = y; rw = w; rh = h;
+          }
+        }
       }
+      if (hasRect) {
+        elemRects[rectBase] = 1;
+        elemRects[rectBase + 1] = rx;
+        elemRects[rectBase + 2] = ry;
+        elemRects[rectBase + 3] = rw;
+        elemRects[rectBase + 4] = rh;
+      } else {
+        elemRects[rectBase] = 0;
+        elemRects[rectBase + 1] = 0;
+        elemRects[rectBase + 2] = 0;
+        elemRects[rectBase + 3] = 0;
+        elemRects[rectBase + 4] = 0;
+      }
+      elemCount += 1;
     }
     const kids = childrenOf(node);
-    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
-    void vIdx;
+    for (let i = kids.length - 1; i >= 0; i -= 1) stack[top++] = kids[i];
   }
-  return { visited, visitedKind: new Uint8Array(visitedKind), rowMap, elemRows: new Uint32Array(elemRows), elemRects: new Float64Array(elemRects) };
+  const wordLen = elemCount * wordStride;
+  if (elemRows.length !== wordLen) elemRows = elemRows.slice(0, wordLen);
+  if (elemRects.length !== elemCount * 5) elemRects = elemRects.slice(0, elemCount * 5);
+  if (visitedKind.length !== vCount) visitedKind = visitedKind.slice(0, vCount);
+  return { visited, visitedKind, rowMap, elemRows, elemRects };
 }
 
 function matchCoercedWordsInline(rawRow, snapRows, baseW) {
