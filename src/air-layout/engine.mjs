@@ -623,29 +623,42 @@ function styleFieldsPartsFreshCompare(source, sink, depth) {
     return;
   }
   if (typeof source !== 'object') return;
+  const arr = sink.arr;
+  let idx = sink.idx;
+  let bad = sink.bad;
   try {
     for (let i = 0; i < SF_DIRECT_COUNT; i++) {
       const key = STYLE_DIRECT_KEYS[i];
       const v = source[key];
       if (v == null || v === '') continue;
       const t = typeof v;
-      if (t === 'string' || t === 'number' || t === 'boolean') {
-        cmpPush2(sink, key, v);
-      } else {
-        const val = scalarValue(v, 3);
-        if (val !== null && val !== undefined && val !== '') cmpPush2(sink, key, val);
+      let val = v;
+      if (t !== 'string' && t !== 'number' && t !== 'boolean') {
+        val = scalarValue(v, 3);
+        if (val === null || val === undefined || val === '') continue;
+      }
+      if (!bad) {
+        if (idx + 2 <= arr.length && arr[idx] === key) {
+          const x1 = arr[idx + 1];
+          if (x1 === val || (x1 !== x1 && val !== val)) { idx += 2; continue; }
+        }
+        bad = true;
       }
     }
     const css = source.cssText;
-    if (typeof css === 'string') {
-      if (css) cmpPush2(sink, '#css', css);
+    if (typeof css === 'string' && css && !bad) {
+      if (idx + 2 <= arr.length && arr[idx] === '#css' && arr[idx + 1] === css) idx += 2;
+      else bad = true;
     }
     if (typeof source.getPropertyValue === 'function') {
       const gp = source.getPropertyValue;
       for (let i = 0; i < SF_GP_COUNT; i++) {
         try {
           const v = gp.call(source, GP_PROPS[i]);
-          if (typeof v === 'string' && RE_HAS_NON_WS.test(v)) cmpPush2(sink, GP_SINK_KEYS[i], v);
+          if (typeof v === 'string' && RE_HAS_NON_WS.test(v) && !bad) {
+            if (idx + 2 <= arr.length && arr[idx] === GP_SINK_KEYS[i] && arr[idx + 1] === v) idx += 2;
+            else bad = true;
+          }
         } catch (_e) { /* ignore */ }
       }
     }
@@ -657,19 +670,31 @@ function styleFieldsPartsFreshCompare(source, sink, depth) {
         const v = source[key];
         if (v == null || v === '') continue;
         const t = typeof v;
-        if (t === 'string' || t === 'number' || t === 'boolean') {
-          cmpPush2(sink, key, v);
-        } else {
-          const val = scalarValue(v, 3);
-          if (val !== null && val !== undefined && val !== '') cmpPush2(sink, key, val);
+        let val = v;
+        if (t !== 'string' && t !== 'number' && t !== 'boolean') {
+          val = scalarValue(v, 3);
+          if (val === null || val === undefined || val === '') continue;
+        }
+        if (!bad) {
+          if (idx + 2 <= arr.length && arr[idx] === key) {
+            const x1 = arr[idx + 1];
+            if (x1 === val || (x1 !== x1 && val !== val)) { idx += 2; continue; }
+          }
+          bad = true;
         }
       }
     } catch (_e) { /* ignore */ }
+    sink.idx = idx;
+    sink.bad = bad;
     const margins = source.margins;
     if (margins && typeof margins === 'object' && margins !== source) {
       styleFieldsPartsFreshCompare(margins, sink, depth + 1);
     }
-  } catch (_e) { sink.push('#err'); }
+  } catch (_e) {
+    sink.idx = idx;
+    sink.bad = bad;
+    sink.push('#err');
+  }
 }
 
 function makeSegCompareSink() {
@@ -916,7 +941,7 @@ export function createLayoutEngine(options = {}) {
       sink.arr = entParts;
       sink.idx = seg.start;
       sink.bad = false;
-      styleFieldsPartsFresh(src, sink, 0);
+      styleFieldsPartsFreshCompare(src, sink, 0);
       return !sink.bad && sink.idx === seg.end;
     } catch (_e) {
       return false;
@@ -2308,21 +2333,25 @@ export function createLayoutEngine(options = {}) {
       const log = new Map();
       recordedHooks[h] = log;
       const isPseudo = name === 'getPseudoStyle' || name === 'getPseudoBox' || name === 'getPseudoContent';
-      passOpts[name] = function recordedHookCall(a0, a1) {
-        let v;
-        if (arguments.length >= 2) v = fn.call(this, a0, a1);
-        else v = fn.call(this, a0);
-        try {
-          if (isPseudo) {
+      if (isPseudo) {
+        passOpts[name] = function recordedPseudoHookCall(a0, a1) {
+          const v = arguments.length >= 2 ? fn.call(this, a0, a1) : fn.call(this, a0);
+          try {
             let inner = log.get(a0);
-            if (!inner) { inner = new Map(); log.set(a0, inner); }
-            if (!inner.has(a1)) inner.set(a1, { args: [a0, a1], val: v });
-          } else {
+            if (inner === undefined) { inner = new Map(); log.set(a0, inner); }
+            if (inner.get(a1) === undefined) inner.set(a1, { args: [a0, a1], val: v });
+          } catch (_recErr) { /* recording must never break layout */ }
+          return v;
+        };
+      } else {
+        passOpts[name] = function recordedHookCall(a0, a1) {
+          const v = arguments.length >= 2 ? fn.call(this, a0, a1) : fn.call(this, a0);
+          try {
             if (log.get(a0) === undefined) log.set(a0, [{ args: [a0], val: v }]);
-          }
-        } catch (_recErr) { /* recording must never break layout */ }
-        return v;
-      };
+          } catch (_recErr) { /* recording must never break layout */ }
+          return v;
+        };
+      }
     }
     return passOpts;
   }
