@@ -251,58 +251,50 @@ function pctPairLive(v) {
 
 export function matrixRecordCoeffs(raw) {
   if (!raw || typeof raw !== 'object') return false;
-  try {
-    if (pctPairLive(raw.pctW) || pctPairLive(raw.pctH)) return true;
-    if (typeof raw.pctX === 'number' && Number.isFinite(raw.pctX) && raw.pctX !== 0) return true;
-    if (typeof raw.pctY === 'number' && Number.isFinite(raw.pctY) && raw.pctY !== 0) return true;
-    return !Array.isArray(raw) && !ArrayBuffer.isView(raw) && raw.matrix !== undefined
-      && (raw.pctW !== undefined || raw.pctH !== undefined || raw.pctX !== undefined || raw.pctY !== undefined);
-  } catch (_coeffError) {
-    return false;
-  }
+  if (pctPairLive(raw.pctW) || pctPairLive(raw.pctH)) return true;
+  if (typeof raw.pctX === 'number' && Number.isFinite(raw.pctX) && raw.pctX !== 0) return true;
+  if (typeof raw.pctY === 'number' && Number.isFinite(raw.pctY) && raw.pctY !== 0) return true;
+  return !Array.isArray(raw) && !ArrayBuffer.isView(raw) && raw.matrix !== undefined
+    && (raw.pctW !== undefined || raw.pctH !== undefined || raw.pctX !== undefined || raw.pctY !== undefined);
 }
 
 
 export function normalizeMatrix(raw, boxWidth, boxHeight, depth = 0) {
   if (!raw || depth > 16) return null;
-  try {
-    if (matrixRecordCoeffs(raw)) {
-      const resolved = resolveTransformPercentMatrix(raw, boxWidth, boxHeight);
-      return Array.isArray(resolved) && resolved.length === 6
-        ? normalizeMatrix(resolved, boxWidth, boxHeight, depth + 1)
-        : null;
-    }
-    let vals = null;
-    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
-      vals = raw;
-    } else if (typeof raw === 'string') {
-      const match = MATRIX_STRING_RE.exec(raw.trim());
-      if (match) {
-        const parts = match[1].split(',');
-        if (parts.length !== 6) return null;
-        const out = [0, 0, 0, 0, 0, 0];
-        for (let i = 0; i < 6; i++) {
-          const v = Number(parts[i].trim());
-          if (!Number.isFinite(v)) return null;
-          out[i] = v;
-        }
-        return out;
-      }
-    } else if (typeof raw === 'object') {
-      if (raw.matrix !== undefined) return normalizeMatrix(raw.matrix, boxWidth, boxHeight, depth + 1);
-      vals = [raw.a !== undefined ? raw.a : raw[0], raw.b !== undefined ? raw.b : raw[1], raw.c !== undefined ? raw.c : raw[2], raw.d !== undefined ? raw.d : raw[3], raw.tx !== undefined ? raw.tx : (raw.e !== undefined ? raw.e : raw[4]), raw.ty !== undefined ? raw.ty : (raw.f !== undefined ? raw.f : raw[5])];
-    }
-    if (!vals || vals.length !== 6) return null;
-    const out = [0, 0, 0, 0, 0, 0];
-    for (let i = 0; i < 6; i++) {
-      const v = Number(vals[i]);
-      if (!Number.isFinite(v)) return null;
-      out[i] = v;
-    }
-    return out;
-  } catch (_normalizeMatrixError) {
-    return null;
+  if (matrixRecordCoeffs(raw)) {
+    const resolved = resolveTransformPercentMatrix(raw, boxWidth, boxHeight);
+    return Array.isArray(resolved) && resolved.length === 6
+      ? normalizeMatrix(resolved, boxWidth, boxHeight, depth + 1)
+      : null;
   }
+  let vals = null;
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    vals = raw;
+  } else if (typeof raw === 'string') {
+    const match = MATRIX_STRING_RE.exec(raw.trim());
+    if (match) {
+      const parts = match[1].split(',');
+      if (parts.length !== 6) return null;
+      const out = [0, 0, 0, 0, 0, 0];
+      for (let i = 0; i < 6; i++) {
+        const v = Number(parts[i].trim());
+        if (!Number.isFinite(v)) return null;
+        out[i] = v;
+      }
+      return out;
+    }
+  } else if (typeof raw === 'object') {
+    if (raw.matrix !== undefined) return normalizeMatrix(raw.matrix, boxWidth, boxHeight, depth + 1);
+    vals = [raw.a !== undefined ? raw.a : raw[0], raw.b !== undefined ? raw.b : raw[1], raw.c !== undefined ? raw.c : raw[2], raw.d !== undefined ? raw.d : raw[3], raw.tx !== undefined ? raw.tx : (raw.e !== undefined ? raw.e : raw[4]), raw.ty !== undefined ? raw.ty : (raw.f !== undefined ? raw.f : raw[5])];
+  }
+  if (!vals || vals.length !== 6) return null;
+  const out = [0, 0, 0, 0, 0, 0];
+  for (let i = 0; i < 6; i++) {
+    const v = Number(vals[i]);
+    if (!Number.isFinite(v)) return null;
+    out[i] = v;
+  }
+  return out;
 }
 
 

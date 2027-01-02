@@ -128,6 +128,18 @@ test('matrixRecordCoeffs and normalizeMatrix cover percent and literal paths', (
   assert.equal(normalizeMatrix({ matrix: [2, 0, 0, 2, 0, 0] }, 100, 100, 17), null);
 });
 
+test('matrixRecordCoeffs and normalizeMatrix fail closed on throwing getters instead of returning false/null', () => {
+  const cause = new Error('pct getter boom');
+  const hostile = Object.create(null, {
+    pctW: { get() { throw cause; } },
+  });
+  assert.throws(() => matrixRecordCoeffs(hostile), (err) => err === cause);
+  assert.throws(() => normalizeMatrix(hostile, 100, 100), (err) => err === cause);
+  const elemHostile = [1, 0, 0, 1, 2, 3];
+  Object.defineProperty(elemHostile, '4', { get() { throw cause; } });
+  assert.throws(() => normalizeMatrix(elemHostile, 100, 100), (err) => err === cause);
+});
+
 test('resolveSideRef uses per-kind keys, treats unknown kinds as transform, and keeps object-first return', () => {
   const tables = {
     gradient: ['g0'],

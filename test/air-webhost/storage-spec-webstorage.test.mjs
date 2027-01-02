@@ -105,7 +105,7 @@ test('clear() empties every key consistently', () => {
   assert.equal(storage.length, 0);
 });
 
-test('key(index) truncates like Web IDL unsigned long and never throws on hostile input', () => {
+test('key(index) truncates like Web IDL unsigned long and fails closed on throwing coercions', () => {
   const storage = createMemoryStorage({ first: '1', second: '2' });
   assert.equal(storage.key(0.9), 'first');
   assert.equal(storage.key(1.9), 'second');
@@ -119,71 +119,73 @@ test('key(index) truncates like Web IDL unsigned long and never throws on hostil
   assert.equal(storage.key(2), null);
   assert.equal(storage.key(2 ** 32), 'first');
   assert.equal(storage.key(4294967297), 'second');
-  assert.equal(storage.key(Symbol('idx')), null);
-  assert.equal(storage.key({ valueOf() { throw new Error('idx boom'); } }), null);
-  assert.equal(storage.key(Object.create(null)), null);
   assert.equal(storage.key(0n), 'first');
+
+  const isIndexFailure = (err) => err && err.code === 'WEBHOST_STORAGE_INDEX_COERCE_FAILED' && err.cause instanceof Error;
+  assert.throws(() => storage.key(Symbol('idx')), isIndexFailure);
+  const idxCause = new Error('idx boom');
+  assert.throws(
+    () => storage.key({ valueOf() { throw idxCause; } }),
+    (err) => isIndexFailure(err) && err.cause === idxCause,
+  );
+  assert.throws(() => storage.key(Object.create(null)), isIndexFailure);
 });
 
-test('throwing toString/toPrimitive and other hostile inputs never throw through the host boundary', () => {
-  const storage = createMemoryStorage();
-  const throwingToString = { toString() { throw new Error('toString boom'); } };
-  const throwingToPrimitive = { [Symbol.toPrimitive]() { throw new Error('toPrimitive boom'); } };
+test('throwing toString/toPrimitive fail closed with typed code and cause without mutating storage', () => {
+  const storage = createMemoryStorage({ kept: '1' });
+  const toStringCause = new Error('toString boom');
+  const toPrimitiveCause = new Error('toPrimitive boom');
+  const throwingToString = { toString() { throw toStringCause; } };
+  const throwingToPrimitive = { [Symbol.toPrimitive]() { throw toPrimitiveCause; } };
   const nullPrototype = Object.create(null);
+  const isStringFailure = (err) => err && err.code === 'WEBHOST_STORAGE_STRING_COERCE_FAILED' && err.cause instanceof Error;
 
-  assert.doesNotThrow(() => storage.getItem(throwingToString));
-  assert.equal(storage.getItem(throwingToString), null);
-  assert.doesNotThrow(() => storage.getItem(throwingToPrimitive));
-  assert.equal(storage.getItem(throwingToPrimitive), null);
-  assert.doesNotThrow(() => storage.getItem(nullPrototype));
-  assert.equal(storage.getItem(nullPrototype), null);
-  assert.doesNotThrow(() => storage.getItem(Symbol('sym')));
+  assert.throws(() => storage.getItem(throwingToString), (err) => isStringFailure(err) && err.cause === toStringCause);
+  assert.throws(() => storage.getItem(throwingToPrimitive), (err) => isStringFailure(err) && err.cause === toPrimitiveCause);
+  assert.throws(() => storage.getItem(nullPrototype), isStringFailure);
+  assert.equal(storage.getItem(Symbol('sym')), null);
 
-  assert.doesNotThrow(() => storage.setItem('hostile-value', throwingToString));
-  assert.equal(storage.getItem('hostile-value'), '');
-  assert.doesNotThrow(() => storage.setItem('hostile-value-2', throwingToPrimitive));
-  assert.equal(storage.getItem('hostile-value-2'), '');
-  assert.doesNotThrow(() => storage.setItem('hostile-value-3', nullPrototype));
-  assert.equal(storage.getItem('hostile-value-3'), '');
+  assert.throws(() => storage.setItem('hostile-value', throwingToString), isStringFailure);
+  assert.equal(storage.getItem('hostile-value'), null);
+  assert.throws(() => storage.setItem('hostile-value-2', throwingToPrimitive), isStringFailure);
+  assert.equal(storage.getItem('hostile-value-2'), null);
+  assert.throws(() => storage.setItem('hostile-value-3', nullPrototype), isStringFailure);
+  assert.equal(storage.getItem('hostile-value-3'), null);
 
-  const lengthBefore = storage.length;
-  assert.doesNotThrow(() => storage.setItem(throwingToString, 'hostile-key'));
-  assert.equal(storage.getItem(''), 'hostile-key');
-  assert.equal(storage.getItem(throwingToString), 'hostile-key');
-  assert.equal(storage.length, lengthBefore + 1);
-
-  assert.doesNotThrow(() => storage.removeItem(throwingToString));
+  assert.throws(() => storage.setItem(throwingToString, 'hostile-key'), isStringFailure);
   assert.equal(storage.getItem(''), null);
+  assert.equal(storage.length, 1);
+  assert.equal(storage.getItem('kept'), '1');
 
-  assert.doesNotThrow(() => { storage.namedHostile = throwingToString; });
-  assert.equal(storage.getItem('namedHostile'), '');
-  assert.equal(storage.namedHostile, '');
+  storage.setItem('', 'keep-empty');
+  assert.throws(() => storage.removeItem(throwingToString), isStringFailure);
+  assert.equal(storage.getItem(''), 'keep-empty');
 
-  assert.doesNotThrow(() => storage.key(throwingToString));
-  assert.equal(storage.key(throwingToString), null);
+  assert.throws(() => { storage.namedHostile = throwingToString; }, isStringFailure);
+  assert.equal(storage.getItem('namedHostile'), null);
+
+  assert.throws(() => storage.key(throwingToString), (err) => err && err.code === 'WEBHOST_STORAGE_INDEX_COERCE_FAILED' && err.cause === toStringCause);
 });
 
-test('seed constructors survive hostile keys, values and throwing getters', () => {
-  const throwingToString = { toString() { throw new Error('seed boom'); } };
+test('seed constructors fail closed on hostile keys, values and throwing getters', () => {
+  const seedCause = new Error('seed boom');
+  const throwingToString = { toString() { throw seedCause; } };
+  const isStringFailure = (err) => err && err.code === 'WEBHOST_STORAGE_STRING_COERCE_FAILED' && err.cause === seedCause;
 
-  const fromMap = createMemoryStorage(new Map([[throwingToString, 'map-hostile'], ['good', 2]]));
-  assert.equal(fromMap.getItem(''), 'map-hostile');
-  assert.equal(fromMap.getItem('good'), '2');
-  assert.equal(fromMap.length, 2);
+  assert.throws(() => createMemoryStorage(new Map([[throwingToString, 'map-hostile'], ['good', 2]])), isStringFailure);
+  assert.throws(() => createMemoryStorage([['arr-good', '2'], ['arr-hostile', throwingToString]]), isStringFailure);
 
-  const fromArray = createMemoryStorage([['arr-hostile', throwingToString], ['arr-good', '2']]);
-  assert.equal(fromArray.getItem('arr-hostile'), '');
-  assert.equal(fromArray.getItem('arr-good'), '2');
+  const getterCause = new Error('getter boom');
+  assert.throws(
+    () => createMemoryStorage({
+      get exploding() { throw getterCause; },
+      ok: 1,
+    }),
+    (err) => err && err.code === 'WEBHOST_STORAGE_SEED_GETTER_FAILED' && err.cause === getterCause,
+  );
 
-  const fromObject = createMemoryStorage({
-    get exploding() { throw new Error('getter boom'); },
-    ok: 1,
-  });
-  assert.equal(fromObject.getItem('exploding'), null);
-  assert.equal(fromObject.getItem('ok'), '1');
-  assert.equal(fromObject.length, 1);
-
-  assert.doesNotThrow(() => createMemoryStorage(new Map([[Symbol('s'), Symbol('v')]])));
+  const seeded = createMemoryStorage(new Map([[Symbol('s'), Symbol('v')]]));
+  assert.equal(seeded.getItem('Symbol(s)'), 'Symbol(v)');
 });
 
 test('JSON round-trip of saved settings survives a session boundary (tutorial flag pattern)', () => {
@@ -486,7 +488,7 @@ test('resolvers pass through injected storage-like implementations unchanged', (
   assert.equal(injected.getItem('k'), 'v:k');
 });
 
-test('resolvers seed plain-object, Map and array content including hostile values', () => {
+test('resolvers seed plain-object, Map and array content and fail closed on hostile coercion', () => {
   const throwingToString = { toString() { throw new Error('resolve boom'); } };
 
   const seededLocal = resolveLocalStorage({ localStorage: { prefill: 'yes', count: 2 } });
@@ -501,6 +503,8 @@ test('resolvers seed plain-object, Map and array content including hostile value
   const envSeeded = resolveLocalStorage(null, { localStorage: [['a', '1']] });
   assert.equal(envSeeded.getItem('a'), '1');
 
-  assert.doesNotThrow(() => resolveLocalStorage({ localStorage: { hostile: throwingToString } }));
-  assert.equal(resolveLocalStorage({ localStorage: { hostile: throwingToString } }).getItem('hostile'), '');
+  assert.throws(
+    () => resolveLocalStorage({ localStorage: { hostile: throwingToString } }),
+    (err) => err && err.code === 'WEBHOST_STORAGE_STRING_COERCE_FAILED',
+  );
 });
