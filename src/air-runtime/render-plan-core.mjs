@@ -6344,118 +6344,139 @@ function stageRowOfTripleEquals(cur, prev) {
   return true;
 }
 
+let snapScratchBusy = false;
+const snapScratchState = {
+  visited: [],
+  kind: new Uint8Array(1024),
+  rows: new Uint32Array(1024 * STYLE_STRIDE_U32),
+  rects: new Float64Array(1024 * 5),
+};
+
 function snapshotStageTreeInputs(root, input, rowOf) {
   const wordStride = STYLE_STRIDE_U32;
-  const visited = [];
-  let kindCap = 1024;
-  let visitedKind = new Uint8Array(kindCap);
-  let elemCap = 256;
-  let elemRows = new Uint32Array(elemCap * wordStride);
-  let elemRects = new Float64Array(elemCap * 5);
-  const rowMap = new Map();
-  const stack = [root];
-  let top = 1;
-  let vCount = 0;
-  let elemCount = 0;
-  let guard = 0;
-  while (top > 0) {
-    const node = stack[--top];
-    if (!isObjectLike(node)) continue;
-    guard += 1;
-    if (guard > 200000) return null;
-    if (vCount === kindCap) {
-      kindCap *= 2;
-      const grownKind = new Uint8Array(kindCap);
-      grownKind.set(visitedKind);
-      visitedKind = grownKind;
-    }
-    visited[vCount] = node;
-    const triple = rowOf !== null ? readStageRowOfTriple(rowOf, node) : null;
-    if (triple === false) return null;
-    rowMap.set(node, triple);
-    const isElem = node.nodeType === 1 || typeof node.nodeType !== 'number';
-    visitedKind[vCount] = isElem ? 1 : 0;
-    vCount += 1;
-    if (isElem) {
-      if (elemCount === elemCap) {
-        elemCap *= 2;
-        const grownRows = new Uint32Array(elemCap * wordStride);
-        grownRows.set(elemRows);
-        elemRows = grownRows;
-        const grownRects = new Float64Array(elemCap * 5);
-        grownRects.set(elemRects);
-        elemRects = grownRects;
+  const reuseScratch = !snapScratchBusy;
+  if (reuseScratch) snapScratchBusy = true;
+  try {
+    const visited = reuseScratch ? snapScratchState.visited : [];
+    let visitedKind = reuseScratch ? snapScratchState.kind : new Uint8Array(1024);
+    let kindCap = visitedKind.length;
+    let elemRows = reuseScratch ? snapScratchState.rows : new Uint32Array(256 * wordStride);
+    let elemRects = reuseScratch ? snapScratchState.rects : new Float64Array(256 * 5);
+    let elemCap = elemRows.length / wordStride;
+    const rowMap = new Map();
+    const stack = [root];
+    let top = 1;
+    let vCount = 0;
+    let elemCount = 0;
+    let guard = 0;
+    while (top > 0) {
+      const node = stack[--top];
+      if (!isObjectLike(node)) continue;
+      guard += 1;
+      if (guard > 200000) return null;
+      if (vCount === kindCap) {
+        kindCap *= 2;
+        const grownKind = new Uint8Array(kindCap);
+        grownKind.set(visitedKind);
+        visitedKind = grownKind;
+        if (reuseScratch) snapScratchState.kind = grownKind;
       }
-      const rawRow = input.styleRecordV2Of(node, null);
-      const rowBase = elemCount * wordStride;
-      if (rawRow instanceof Uint32Array) {
-        if (rawRow.length !== wordStride) return null;
-        for (let w = 0; w < wordStride; w += 1) elemRows[rowBase + w] = rawRow[w];
-      } else if (Array.isArray(rawRow) || ArrayBuffer.isView(rawRow)) {
-        if (rawRow.length !== wordStride) return null;
-        for (let w = 0; w < wordStride; w += 1) {
-          const n = Number(rawRow[w]);
-          if (!Number.isFinite(n)) return null;
-          elemRows[rowBase + w] = n >>> 0;
+      visited[vCount] = node;
+      const triple = rowOf !== null ? readStageRowOfTriple(rowOf, node) : null;
+      if (triple === false) return null;
+      rowMap.set(node, triple);
+      const isElem = node.nodeType === 1 || typeof node.nodeType !== 'number';
+      visitedKind[vCount] = isElem ? 1 : 0;
+      vCount += 1;
+      if (isElem) {
+        if (elemCount === elemCap) {
+          elemCap *= 2;
+          const grownRows = new Uint32Array(elemCap * wordStride);
+          grownRows.set(elemRows);
+          elemRows = grownRows;
+          if (reuseScratch) snapScratchState.rows = grownRows;
+          const grownRects = new Float64Array(elemCap * 5);
+          grownRects.set(elemRects);
+          elemRects = grownRects;
+          if (reuseScratch) snapScratchState.rects = grownRects;
         }
-      } else {
-        return null;
-      }
-      let rawLayout = null;
-      try { rawLayout = input.layoutOf(node); } catch (_layoutErr) { rawLayout = null; }
-      const rectBase = elemCount * 5;
-      let hasRect = false;
-      let rx = 0;
-      let ry = 0;
-      let rw = 0;
-      let rh = 0;
-      if (rawLayout) {
-        if (Array.isArray(rawLayout) || ArrayBuffer.isView(rawLayout)) {
-          if (rawLayout.length >= 4) {
-            const x = Number(rawLayout[0]);
-            const y = Number(rawLayout[1]);
-            const w = Number(rawLayout[2]);
-            const h = Number(rawLayout[3]);
-            if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w) && Number.isFinite(h)) {
+        const rawRow = input.styleRecordV2Of(node, null);
+        const rowBase = elemCount * wordStride;
+        if (rawRow instanceof Uint32Array) {
+          if (rawRow.length !== wordStride) return null;
+          elemRows.set(rawRow, rowBase);
+        } else if (Array.isArray(rawRow) || ArrayBuffer.isView(rawRow)) {
+          if (rawRow.length !== wordStride) return null;
+          for (let w = 0; w < wordStride; w += 1) {
+            const n = Number(rawRow[w]);
+            if (!Number.isFinite(n)) return null;
+            elemRows[rowBase + w] = n >>> 0;
+          }
+        } else {
+          return null;
+        }
+        let rawLayout = null;
+        try { rawLayout = input.layoutOf(node); } catch (_layoutErr) { rawLayout = null; }
+        const rectBase = elemCount * 5;
+        let hasRect = false;
+        let rx = 0;
+        let ry = 0;
+        let rw = 0;
+        let rh = 0;
+        if (rawLayout) {
+          if (Array.isArray(rawLayout) || ArrayBuffer.isView(rawLayout)) {
+            if (rawLayout.length >= 4) {
+              const x = Number(rawLayout[0]);
+              const y = Number(rawLayout[1]);
+              const w = Number(rawLayout[2]);
+              const h = Number(rawLayout[3]);
+              if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w) && Number.isFinite(h)) {
+                hasRect = true;
+                rx = x; ry = y; rw = w; rh = h;
+              }
+            }
+          } else if (typeof rawLayout === 'object') {
+            const x = rawLayout.x !== undefined ? rawLayout.x : (rawLayout.left !== undefined ? rawLayout.left : rawLayout[0]);
+            const y = rawLayout.y !== undefined ? rawLayout.y : (rawLayout.top !== undefined ? rawLayout.top : rawLayout[1]);
+            const w = rawLayout.width !== undefined ? rawLayout.width : (rawLayout.w !== undefined ? rawLayout.w : rawLayout[2]);
+            const h = rawLayout.height !== undefined ? rawLayout.height : (rawLayout.h !== undefined ? rawLayout.h : rawLayout[3]);
+            if (typeof x === 'number' && typeof y === 'number' && typeof w === 'number' && typeof h === 'number'
+              && Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w) && Number.isFinite(h)) {
               hasRect = true;
               rx = x; ry = y; rw = w; rh = h;
             }
           }
-        } else if (typeof rawLayout === 'object') {
-          const x = rawLayout.x !== undefined ? rawLayout.x : (rawLayout.left !== undefined ? rawLayout.left : rawLayout[0]);
-          const y = rawLayout.y !== undefined ? rawLayout.y : (rawLayout.top !== undefined ? rawLayout.top : rawLayout[1]);
-          const w = rawLayout.width !== undefined ? rawLayout.width : (rawLayout.w !== undefined ? rawLayout.w : rawLayout[2]);
-          const h = rawLayout.height !== undefined ? rawLayout.height : (rawLayout.h !== undefined ? rawLayout.h : rawLayout[3]);
-          if (typeof x === 'number' && typeof y === 'number' && typeof w === 'number' && typeof h === 'number'
-            && Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w) && Number.isFinite(h)) {
-            hasRect = true;
-            rx = x; ry = y; rw = w; rh = h;
-          }
         }
+        if (hasRect) {
+          elemRects[rectBase] = 1;
+          elemRects[rectBase + 1] = rx;
+          elemRects[rectBase + 2] = ry;
+          elemRects[rectBase + 3] = rw;
+          elemRects[rectBase + 4] = rh;
+        } else {
+          elemRects[rectBase] = 0;
+          elemRects[rectBase + 1] = 0;
+          elemRects[rectBase + 2] = 0;
+          elemRects[rectBase + 3] = 0;
+          elemRects[rectBase + 4] = 0;
+        }
+        elemCount += 1;
       }
-      if (hasRect) {
-        elemRects[rectBase] = 1;
-        elemRects[rectBase + 1] = rx;
-        elemRects[rectBase + 2] = ry;
-        elemRects[rectBase + 3] = rw;
-        elemRects[rectBase + 4] = rh;
-      } else {
-        elemRects[rectBase] = 0;
-        elemRects[rectBase + 1] = 0;
-        elemRects[rectBase + 2] = 0;
-        elemRects[rectBase + 3] = 0;
-        elemRects[rectBase + 4] = 0;
-      }
-      elemCount += 1;
+      const kids = childrenOf(node);
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack[top++] = kids[i];
     }
-    const kids = childrenOf(node);
-    for (let i = kids.length - 1; i >= 0; i -= 1) stack[top++] = kids[i];
+    const wordLen = elemCount * wordStride;
+    const outKind = visitedKind.slice(0, vCount);
+    const outRows = elemRows.slice(0, wordLen);
+    const outRects = elemRects.slice(0, elemCount * 5);
+    const outVisited = visited.slice(0, vCount);
+    return { visited: outVisited, visitedKind: outKind, rowMap, elemRows: outRows, elemRects: outRects };
+  } finally {
+    if (reuseScratch) {
+      snapScratchState.visited.length = 0;
+      snapScratchBusy = false;
+    }
   }
-  const wordLen = elemCount * wordStride;
-  if (elemRows.length !== wordLen) elemRows = elemRows.slice(0, wordLen);
-  if (elemRects.length !== elemCount * 5) elemRects = elemRects.slice(0, elemCount * 5);
-  if (visitedKind.length !== vCount) visitedKind = visitedKind.slice(0, vCount);
-  return { visited, visitedKind, rowMap, elemRows, elemRects };
 }
 
 function matchCoercedWordsInline(rawRow, snapRows, baseW) {
