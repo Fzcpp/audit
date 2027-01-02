@@ -296,46 +296,66 @@ test('multi-face resolver excludes unicode-range-incompatible faces per code poi
   );
 });
 
-test('matchBestFontFace never throws on hostile getters and skips the hostile face', () => {
-  const hostile = {};
-  Object.defineProperty(hostile, 'weight', { get() { throw new Error('hostile weight'); } });
-  Object.defineProperty(hostile, 'family', { value: 'WaveSans' });
-  Object.defineProperty(hostile, 'style', { value: 'normal' });
+test('matchBestFontFace and filterFacesForCodePoint fail closed on throwing getters', () => {
+  const hostileCause = new Error('hostile weight');
+  const hostile = {
+    family: 'WaveSans',
+    style: 'normal',
+    get weight() { throw hostileCause; },
+  };
   const good = face(400);
-  let result;
-  assert.doesNotThrow(() => { result = match([hostile, good], 400); });
-  assert.equal(result, good);
+  assert.throws(() => match([hostile, good], 400), (err) => {
+    assert.equal(err.code, 'AIR_ASSEMBLY_INVALID_OPTIONS');
+    assert.equal(err.cause, hostileCause);
+    return true;
+  });
 
-  const hostileFamily = {};
-  Object.defineProperty(hostileFamily, 'family', { get() { throw new Error('hostile family'); } });
-  Object.defineProperty(hostileFamily, 'weight', { value: 400 });
-  let result2;
-  assert.doesNotThrow(() => { result2 = matchBestFontFace([hostileFamily], { family: 'WaveSans', weight: 400 }); });
-  assert.equal(result2, null);
+  const familyCause = new Error('hostile family');
+  const hostileFamily = {
+    weight: 400,
+    get family() { throw familyCause; },
+  };
+  assert.throws(() => matchBestFontFace([hostileFamily], { family: 'WaveSans', weight: 400 }), (err) => {
+    assert.equal(err.code, 'AIR_ASSEMBLY_INVALID_OPTIONS');
+    assert.equal(err.cause, familyCause);
+    return true;
+  });
 
+  const rangeCause = new Error('hostile range');
   const hostileRange = {
     family: 'WaveSans',
     weight: 400,
     style: 'normal',
+    get unicodeRange() { throw rangeCause; },
   };
-  Object.defineProperty(hostileRange, 'unicodeRange', { get() { throw new Error('hostile range'); } });
-  let filtered;
-  assert.doesNotThrow(() => { filtered = filterFacesForCodePoint([hostileRange], 65); });
-  assert.deepEqual(filtered, [], 'hostile unicodeRange getter fails closed: the face is skipped');
+  assert.throws(() => filterFacesForCodePoint([hostileRange], 65), (err) => {
+    assert.equal(err.code, 'AIR_ASSEMBLY_INVALID_OPTIONS');
+    assert.equal(err.cause, rangeCause);
+    return true;
+  });
+  assert.throws(() => match(facesWith(hostileRange), 400, 'normal', { codePoint: 65 }), (err) => {
+    assert.equal(err.code, 'AIR_ASSEMBLY_INVALID_OPTIONS');
+    assert.equal(err.cause, rangeCause);
+    return true;
+  });
 
-  assert.doesNotThrow(() => matchBestFontFace(null, { weight: 400 }));
   assert.equal(matchBestFontFace(null, { weight: 400 }), null);
   assert.equal(matchBestFontFace([], { weight: 400 }), null);
   assert.equal(matchBestFontFace([null, 42, 'x'], { weight: 400 }), null);
-  assert.doesNotThrow(() => filterFacesForCodePoint(null, 65));
   assert.deepEqual(filterFacesForCodePoint(null, 65), []);
 
-  const hostileOptions = {};
-  Object.defineProperty(hostileOptions, 'weight', { get() { throw new Error('hostile options'); } });
-  let result3;
-  assert.doesNotThrow(() => { result3 = matchBestFontFace([good], hostileOptions); });
-  assert.equal(result3, good);
+  const optCause = new Error('hostile options');
+  const hostileOptions = { get weight() { throw optCause; } };
+  assert.throws(() => matchBestFontFace([good], hostileOptions), (err) => {
+    assert.equal(err.code, 'AIR_ASSEMBLY_INVALID_OPTIONS');
+    assert.equal(err.cause, optCause);
+    return true;
+  });
 });
+
+function facesWith(...items) {
+  return items;
+}
 
 test('normalizeFaceWeight legacy export stays single-value compatible', () => {
   assert.equal(normalizeFaceWeight(700, 'x', 400), 700);
