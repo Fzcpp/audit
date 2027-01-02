@@ -526,8 +526,7 @@ test('M1434 bucketed snapshot padY: rounded-rect shapeRect and radii shift into 
   approxArray(composite.uniforms.u_radius, [24, 24, 24, 24], 1e-9);
   approxArray(composite.uniforms.u_radiusY, [24, 24, 24, 24], 1e-9);
   assert.deepEqual(composite.viewport, [0, 0, CONTENT_W, TEX_H]);
-  snap.release();
-  assert.equal(pool.getStats().inUse, 0);
+  assert.equal(pool.getStats().inUse, 0, 'present already released the snapshot lease');
   pass.dispose();
 });
 
@@ -637,13 +636,16 @@ test('fail-closed: malformed elliptical radii and percentage strings reject befo
     { radii: [10, 10, 10, 10], verticalRadii: [10, 10, 10, 10, 10] },
   ];
   for (const radius of badRadii) {
-    const res = pass.apply(
-      { items: [makeItem({ nodeId: 1 }), makeItem({ nodeId: 2, radius })] },
-      { throwOnError: false },
+    assert.throws(
+      () => pass.apply(
+        { items: [makeItem({ nodeId: 1 }), makeItem({ nodeId: 2, radius })] },
+        { throwOnError: false },
+      ),
+      (err) => err
+        && err.name === 'BackdropBlurPassError'
+        && err.code === BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+      `rejects ${JSON.stringify(radius)} with typed INVALID_ITEM error`,
     );
-    assert.equal(res.ok, false, `rejects ${JSON.stringify(radius)}`);
-    assert.equal(res.code, BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM);
-    assert.equal(res.appliedCount, 0, 'atomic pre-validation: valid first item not applied');
   }
   assert.equal(env.state.copyHistory.length, 0, 'no snapshot copy ran for any invalid item');
   assert.equal(env.drawsWithProgram(createCompositePrograms(env.gl).composite).length, 0);

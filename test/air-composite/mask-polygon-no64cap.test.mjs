@@ -651,29 +651,30 @@ test('>4096 points fails fast with a structured MASK_POINTS_EXCEEDED error, neve
   assert.equal(rec.uploads.length, 0, 'no mask texture uploaded');
   assert.equal(pool.getStats().inUse, 0);
 
-  // errorMode / throwOnError false returns the same structured failure.
-  const res = pass.apply(
-    { items: [makeItem({ nodeId: 1 }), makeItem({ nodeId: 2, resolvedClipPath: oversizeMask })] },
-    { throwOnError: false },
+  // ADR-037: throwOnError:false also throws the typed overflow error atomically.
+  assert.throws(
+    () => pass.apply(
+      { items: [makeItem({ nodeId: 1 }), makeItem({ nodeId: 2, resolvedClipPath: oversizeMask })] },
+      { throwOnError: false },
+    ),
+    (err) => err
+      && err.name === 'BackdropBlurPassError'
+      && err.code === BACKDROP_BLUR_ERROR_CODES.MASK_POINTS_EXCEEDED
+      && err.pointCount === MAX_MASK_POINTS + 1
+      && err.maxMaskPoints === MAX_MASK_POINTS
+      && err.cause
+      && /4096 point domain ceiling/.test(String(err.cause.message)),
   );
-  assert.equal(res.ok, false);
-  assert.equal(res.applied, false);
-  assert.equal(res.code, BACKDROP_BLUR_ERROR_CODES.MASK_POINTS_EXCEEDED);
-  assert.equal(res.reasonCode, BACKDROP_BLUR_ERROR_CODES.MASK_POINTS_EXCEEDED);
-  assert.equal(res.appliedCount, 0, 'earlier sibling item was not composited (atomic pre-validation)');
-  assert.equal(res.skippedCount, 0, 'overflow is not converted into a per-item skip');
-  assert.equal(res.error.name, 'BackdropBlurPassError');
-  assert.equal(res.error.code, BACKDROP_BLUR_ERROR_CODES.MASK_POINTS_EXCEEDED);
-  assert.notEqual(res.items.length, 1);
   assert.equal(rec.env.state.copyHistory.length, 0);
   assert.equal(compositeDraws(rec.env).length, 0);
   assert.equal(pool.getStats().inUse, 0);
 
-  // Factory-level return mode reports it too, never drawing the blur unmasked.
+  // Factory-level throwOnError:false reports the same fail-closed throw.
   const returnPass = createBackdropBlurPass({ gl, fboPool: pool, throwOnError: false });
-  const res2 = returnPass.apply({ items: [makeItem({ resolvedClipPath: oversizeMask })] });
-  assert.equal(res2.ok, false);
-  assert.equal(res2.code, BACKDROP_BLUR_ERROR_CODES.MASK_POINTS_EXCEEDED);
+  assert.throws(
+    () => returnPass.apply({ items: [makeItem({ resolvedClipPath: oversizeMask })] }),
+    (err) => err && err.code === BACKDROP_BLUR_ERROR_CODES.MASK_POINTS_EXCEEDED,
+  );
   assert.equal(compositeDraws(rec.env).length, 0);
   assert.equal(rec.env.state.copyHistory.length, 0);
 
@@ -698,10 +699,15 @@ test('malformed polygon masks still fail closed and non-polygon masks are unaffe
     gl.viewport(0, 0, 400, 300);
     const pool = createFboPool({ gl, maxWidth: 1024, maxHeight: 1024 });
     const pass = createBackdropBlurPass({ gl, fboPool: pool });
-    const res = pass.apply({ items: [makeItem({ mask })] }, { throwOnError: false });
-    assert.equal(res.ok, false, `${label}: rejected`);
-    assert.equal(res.code, BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM, `${label}: INVALID_ITEM code`);
-    assert.equal(res.appliedCount, 0, `${label}: no item applied`);
+    assert.throws(
+      () => pass.apply({ items: [makeItem({ mask })] }, { throwOnError: false }),
+      (err) => err
+        && err.name === 'BackdropBlurPassError'
+        && err.code === BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM
+        && err.cause
+        && (label !== 'two points' || (err.cause instanceof RangeError && /polygon needs at least 3 points, got 2/.test(err.cause.message))),
+      `${label}: rejects with INVALID_ITEM BackdropBlurPassError`,
+    );
     assert.equal(rec.env.state.copyHistory.length, 0, `${label}: rejected before any GL work`);
     assert.equal(compositeDraws(rec.env).length, 0, `${label}: no composite draw`);
     assert.equal(rec.uploads.length, 0, `${label}: nothing uploaded`);

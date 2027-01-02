@@ -200,8 +200,7 @@ test('M866 default (no narrowSnapshot): pre-draw snapshot always copies the full
   assert.deepEqual(res.snapshotSources, ['sourceTexture', 'sourceTexture']);
   assert.equal(env.state.copyHistory.length, 1, 'no live per-item copies were issued');
   assert.deepEqual(env.errors, []);
-  snap.release();
-  assert.equal(pool.getStats().inUse, 0);
+  assert.equal(pool.getStats().inUse, 0, 'present already released the snapshot lease');
   pass.dispose();
 });
 
@@ -225,9 +224,7 @@ test('M866 default (no narrowSnapshot): custom executor, different viewport/scal
   assert.equal(res2.ok, true);
   assert.equal(res2.liveCanvas, false, 'default path keeps sampling the full T0 texture even with changed frame params');
   assert.deepEqual(env.errors, []);
-  snap.release();
-  snap2.release();
-  assert.equal(pool.getStats().inUse, 0);
+  assert.equal(pool.getStats().inUse, 0, 'both presents released their snapshot leases');
   pass.dispose();
 });
 
@@ -347,10 +344,8 @@ test('M866 opt-in narrow snapshot: every sampled page pixel maps to the same sou
   assert.equal(narrow.env.state.copyHistory.length, 2, 'present issued no copy: the narrow coverage covered every sample');
   assert.deepEqual(narrow.env.errors, []);
   assert.deepEqual(baseline.env.errors, []);
-  baseSnap.release();
-  narrowSnap.release();
-  assert.equal(baseline.pool.getStats().inUse, 0);
-  assert.equal(narrow.pool.getStats().inUse, 0);
+  assert.equal(baseline.pool.getStats().inUse, 0, 'baseline present released its snapshot lease');
+  assert.equal(narrow.pool.getStats().inUse, 0, 'narrow present released its snapshot lease');
   basePass.dispose();
   narrowPass.dispose();
 });
@@ -390,9 +385,7 @@ test('M866 opt-in contract violation: present with a superset item set throws BA
   assert.equal(env.state.copyHistory.length, 2);
   assert.deepEqual([env.state.copyHistory[1].width, env.state.copyHistory[1].height], [VW, VH]);
   assert.equal(plainSnap.present(plainCtx([{ item: A, itemIndex: 0 }, { item: B, itemIndex: 1 }])).ok, true);
-  plainSnap.release();
-  snap.release();
-  assert.equal(pool.getStats().inUse, 0);
+  assert.equal(pool.getStats().inUse, 0, 'both failed and successful presents released their leases');
   assert.deepEqual(env.errors, []);
   pass.dispose();
 });
@@ -410,7 +403,7 @@ test('M866 opt-in contract violation: custom executor, different viewport/scale,
       (err) => err && err.code === CONTRACT_CODE,
       'custom executor under opt-in fails closed',
     );
-    snap.release();
+    assert.equal(pool.getStats().inUse, 0, 'failed present released lease');
   }
   // Different viewport size
   {
@@ -420,7 +413,7 @@ test('M866 opt-in contract violation: custom executor, different viewport/scale,
       (err) => err && err.code === CONTRACT_CODE,
       'changed viewport frame under opt-in fails closed',
     );
-    snap.release();
+    assert.equal(pool.getStats().inUse, 0, 'failed present released lease');
   }
   // Different scale
   {
@@ -430,7 +423,7 @@ test('M866 opt-in contract violation: custom executor, different viewport/scale,
       (err) => err && err.code === CONTRACT_CODE,
       'changed scale under opt-in fails closed',
     );
-    snap.release();
+    assert.equal(pool.getStats().inUse, 0, 'failed present released lease');
   }
   // Appended segment filterItems (present adds an element-filter consumer)
   {
@@ -441,7 +434,7 @@ test('M866 opt-in contract violation: custom executor, different viewport/scale,
       (err) => err && err.code === CONTRACT_CODE,
       'element-filter consumer added at present under opt-in fails closed',
     );
-    snap.release();
+    assert.equal(pool.getStats().inUse, 0, 'failed present released lease');
   }
   assert.equal(env.state.copyHistory.length, 4, 'one narrow copy per opt-in snapshot; zero copies at present');
   assert.deepEqual(env.errors, []);
@@ -461,7 +454,7 @@ test('M866 opt-in custom executor with a matching covered frame still fails clos
     (err) => err && err.code === CONTRACT_CODE,
   );
   assert.equal(calls, 0, 'custom executor never ran on the frozen narrow snapshot');
-  snap.release();
+  assert.equal(pool.getStats().inUse, 0, 'failed present released lease');
   pass.dispose();
 });
 
@@ -538,7 +531,7 @@ test('M866 opt-in narrow snapshot: overlapping panels merge into one window and 
   assert.deepEqual(composites.map((d) => d.uniforms.u_shapeRect),
     items.map((item) => [item.bounds[0], item.bounds[1] + (736 - VH), item.bounds[2], item.bounds[3]]));
   assert.deepEqual(env.errors, []);
-  snap.release();
+  assert.equal(pool.getStats().inUse, 0, 'present released snapshot lease');
   pass.dispose();
 });
 
@@ -557,7 +550,7 @@ test('M866 opt-in shared chain: two same-bucket blur items keep the full-viewpor
   assert.equal(res.items[1].result.sharedBackdropReused, true);
   assert.equal(env.state.copyHistory.length, 1, 'no extra copy for the shared path');
   assert.deepEqual(env.errors, []);
-  snap.release();
+  assert.equal(pool.getStats().inUse, 0, 'present released snapshot lease');
   pass.dispose();
 });
 
@@ -630,7 +623,7 @@ test('M866 opt-in single panel with blur(0): reach 2 + guard 1 window is narrow 
   assert.equal(res.ok, true);
   assert.equal(env.state.copyHistory.length, 1, 'blur(0) composite samples inside the narrow coverage: no extra copy');
   assert.deepEqual(env.errors, []);
-  snap.release();
+  assert.equal(pool.getStats().inUse, 0, 'present released snapshot lease');
   pass.dispose();
 });
 
@@ -652,7 +645,7 @@ test('M866 opt-in narrow snapshot with no evaluable window keeps baseline full c
   pass.dispose();
 });
 
-test('M866 release after opt-in narrow snapshot: no stale meta or narrow record survives lease release', () => {
+test('M866 release after opt-in narrow snapshot: no stale meta or narrow record survives present lease release', () => {
   const { env, pool } = makeEnv();
   const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
   const snapCtx = optInCtx([{ item: makeItem(1, PANEL_A), itemIndex: 0 }]);
@@ -661,8 +654,7 @@ test('M866 release after opt-in narrow snapshot: no stale meta or narrow record 
   assert.ok(getSnapshotSourceMeta(tex));
   const res = snap.present(snapCtx);
   assert.equal(res.ok, true);
-  snap.release();
-  assert.equal(getSnapshotSourceMeta(tex), null);
+  assert.equal(getSnapshotSourceMeta(tex), null, 'present released snapshot and cleared meta');
   assert.equal(pool.getStats().inUse, 0);
   // A fresh default (full) snapshot on the same pass works and reports full bounds.
   const full = pass.snapshot({ viewport: VP, backdropItems: [{ item: makeItem(3, PANEL_B), itemIndex: 0 }] });
@@ -798,7 +790,6 @@ test('M866 opt-in non-zero viewport origin: narrow rects map into the GL window 
   assert.equal(res.ok, true);
   assert.equal(env.state.copyHistory.length, 1, 'covered opt-in present issues no extra copy');
   assert.deepEqual(env.errors, []);
-  snap.release();
   assert.equal(pool.getStats().inUse, 0);
   pass.dispose();
 });
@@ -822,7 +813,7 @@ test('M866 T0 freeze invariant: mutating the DRAW framebuffer after opt-in snaps
   assert.deepEqual(texelAt(snapTex, 120, 560), before, 'snapshot texel keeps T0 content, not the later DRAW framebuffer pixels');
   assert.equal(res.snapshotSources[0], 'sourceTexture');
   assert.deepEqual(env.errors, []);
-  snap.release();
+  assert.equal(pool.getStats().inUse, 0, 'present released snapshot lease');
   pass.dispose();
 });
 
