@@ -284,7 +284,11 @@ test('M745 attachResolvedClipPath copies with resolved geometry and preserves sy
   assert.equal(attachResolvedClipPath(null, BOX, CTX), null);
   const hostile = {};
   Object.defineProperty(hostile, 'clipPath', { get() { throw new Error('boom'); } });
-  assert.equal(attachResolvedClipPath(hostile, BOX, CTX), hostile);
+  assert.throws(
+    () => attachResolvedClipPath(hostile, BOX, CTX),
+    (err) => err.name === 'ClipPathError' && err.code === 'CLIP_PATH_ERROR'
+      && err.reason === 'attach-failed' && err.cause && err.cause.message === 'boom',
+  );
 });
 
 // ---------------------------------------------------------------------------

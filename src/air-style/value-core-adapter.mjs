@@ -3848,7 +3848,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       return { kind: 2, keywordCode: 0, len: encodeClipLengthRecord(value, operation, label) };
     }
     if (kind === 'offset') {
-      const code = keywordCodes[value.keyword];
+      const code = CLIP_POSITION_KEYWORD_CODES[value.keyword];
       if (code === undefined) {
         throw new ValueCoreAdapterError(
           `value core adapter: ${operation} ${label} carries unknown keyword '${String(value.keyword)}'`,

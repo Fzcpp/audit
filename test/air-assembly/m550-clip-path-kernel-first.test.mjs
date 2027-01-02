@@ -644,15 +644,15 @@ test('M550 kernel-first: kernelFirst adapter clean null on kernel-covered shapes
   }
   assert.equal(calls, 6, 'kernel consulted on every covered shape');
 
-  // Non-kernelFirst custom adapter without a result on an uncovered grammar
-  // shape still resolves via the JS oracle.
+  // ADR-037: once an adapter is called, a null return always stays null,
+  // even on grammar outside pre-kernel kernel coverage.
   calls = 0;
   configureClipPathKernel({
     resolveClipPath() { calls += 1; return null; },
   });
   const uncovered = parseBasicClipPath('ellipse(closest-corner farthest-corner)');
   const resolved = resolveClipPathForBox(uncovered, box, {});
-  assert.ok(resolved && resolved.type === 'ellipse');
+  assert.equal(resolved, null);
   assert.equal(calls, 1);
 });
 
@@ -681,17 +681,20 @@ test('M550 uncovered grammar routes to JS oracle and never calls wasm build', ()
     clearClipPathKernel();
   }
 
-  // Explicit CLIP_PATH_UNSUPPORTED_INPUT signal from a custom adapter also
-  // delegates that record to the JS oracle, while plain errors never do.
+  // ADR-037: an adapter throw (including CLIP_PATH_UNSUPPORTED_INPUT) never
+  // delegates to the JS oracle; it fails closed with ClipPathKernelError + cause.
   let calls = 0;
   const unsupported = new Error('custom adapter cannot encode this record');
   unsupported.code = 'CLIP_PATH_UNSUPPORTED_INPUT';
   configureClipPathKernel({
     resolveClipPath() { calls += 1; throw unsupported; },
   });
-  const shape = resolveClipPathForBox(parseBasicClipPath('inset(10px)'), box, {});
+  assert.throws(
+    () => resolveClipPathForBox(parseBasicClipPath('inset(10px)'), box, {}),
+    (err) => err.name === 'ClipPathKernelError' && err.code === 'CLIP_PATH_KERNEL_ERROR'
+      && err.cause === unsupported,
+  );
   assert.equal(calls, 1);
-  assertShapeClose(shape, { type: 'inset', rect: { x: 20, y: 30, w: 100, h: 60 }, round: null }, 'explicit unsupported signal');
 });
 
 // ---------------------------------------------------------------------------
@@ -977,11 +980,14 @@ test('M550 round-1 P1-2: kernel input-domain limits never silently return null (
       throw err;
     },
   });
-  const viaUnsupportedSignal = resolveClipPathForBox(parseBasicClipPath('circle(20px)'), smallBox, { ...baseCtx });
+  const unsupportedRecord = parseBasicClipPath('circle(20px)');
+  assert.throws(
+    () => resolveClipPathForBox(unsupportedRecord, smallBox, { ...baseCtx }),
+    (err) => err.name === 'ClipPathKernelError' && err.code === 'CLIP_PATH_KERNEL_ERROR'
+      && err.cause && err.cause.code === 'CLIP_PATH_UNSUPPORTED_INPUT',
+  );
   assert.equal(unsupportedCalls, 1);
   clearClipPathKernel();
-  const oracleCircle = resolveClipPathForBox(parseBasicClipPath('circle(20px)'), smallBox, { ...baseCtx });
-  assertShapeClose(viaUnsupportedSignal, oracleCircle, 'custom adapter unsupported signal delegates to JS');
 });
 
 test('M550 fail-closed invariant: input-domain routing never masks genuine kernel faults on covered shapes', () => {
@@ -1034,7 +1040,14 @@ test('M550 fail-closed invariant: input-domain routing never masks genuine kerne
       kernelFirst: true,
       resolveClipPath() { calls += 1; throw thrown; },
     });
-    assert.throws(() => resolveClipPathForBox(covered[0], box, { ...ctx }), isKernelFault);
+    if (thrown.code === 'CLIP_PATH_KERNEL_ERROR' || thrown.name === 'ClipPathKernelError') {
+      assert.throws(() => resolveClipPathForBox(covered[0], box, { ...ctx }), (err) => err === thrown);
+    } else {
+      assert.throws(
+        () => resolveClipPathForBox(covered[0], box, { ...ctx }),
+        (err) => isKernelFault(err) && err.cause === thrown,
+      );
+    }
     assert.equal(calls, 1);
   }
   clearClipPathKernel();
