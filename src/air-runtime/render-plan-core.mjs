@@ -6600,7 +6600,8 @@ function matchRowOfTripleInline(rowOf, node, prevTriple) {
     // Mirror `coerceStyleWords`: only 128-word arrays / typed-array views are
     // accepted by the full rebuild; anything else must fall back (fail-closed).
     if (prevRow === null || raw.length !== stride) return false;
-    if (raw instanceof Uint32Array && prevRow instanceof Uint32Array) {
+    if (!Array.isArray(raw) && !ArrayBuffer.isView(raw)) return false;
+    if (raw instanceof Uint32Array && ArrayBuffer.isView(prevRow) && prevRow instanceof Uint32Array) {
       for (let w = 0; w < stride; w += 8) {
         if (raw[w] !== prevRow[w]
           || raw[w + 1] !== prevRow[w + 1]
@@ -6613,7 +6614,6 @@ function matchRowOfTripleInline(rowOf, node, prevTriple) {
       }
       continue;
     }
-    if (!Array.isArray(raw) && !ArrayBuffer.isView(raw)) return false;
     if (!matchCoercedWordsInline(raw, prevRow, 0)) return false;
   }
   return true;

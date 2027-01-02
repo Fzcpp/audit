@@ -298,6 +298,90 @@ test('M1078 matchRowOfTripleInline and matchStageRectInline match baseline acros
       }
     }
   }
+
+  const makeFakeProtoU32 = (source) => {
+    const fake = Object.create(Uint32Array.prototype);
+    Object.defineProperty(fake, 'length', { value: 128, enumerable: true });
+    for (let i = 0; i < 128; i += 1) fake[i] = source[i];
+    return fake;
+  };
+  assert.equal(ArrayBuffer.isView(makeFakeProtoU32(u32)), false);
+
+  const exoticRawFactories = [
+    ['proxy-u32-wrapped', (log) => ({
+      row: new Proxy(u32, {
+        get(t, k) { log.push(['proxy-get', String(k)]); return Reflect.get(t, k, t); },
+      }),
+    })],
+    ['direct-proxy-u32', (log) => new Proxy(u32, {
+      get(t, k) { log.push(['proxy-get', String(k)]); return Reflect.get(t, k, t); },
+    })],
+    ['proxy-length-128-lying', (log) => ({
+      row: new Proxy(u32, {
+        get(t, k) { log.push(['proxy-get', String(k)]); return k === 'length' ? 128 : Reflect.get(t, k, t); },
+      }),
+    })],
+    ['fake-proto-u32-wrapped', () => ({ row: makeFakeProtoU32(u32) })],
+    ['fake-proto-u32-direct', () => makeFakeProtoU32(u32)],
+    ['array-proxy-wrapped', (log) => ({
+      row: new Proxy(Array.from(u32), {
+        get(t, k) { log.push(['arr-proxy-get', String(k)]); return Reflect.get(t, k); },
+      }),
+    })],
+  ];
+  const exoticPrevFactories = [
+    ['prev-u32', () => [new Uint32Array(u32), null, null]],
+    ['prev-null-triple', () => [null, null, null]],
+    ['prev-proxy-u32', (log) => [new Proxy(u32, {
+      get(t, k) { log.push(['prev-proxy-get', String(k)]); return Reflect.get(t, k, t); },
+    }), null, null]],
+    ['prev-fake-proto', () => [makeFakeProtoU32(u32), null, null]],
+    ['prev-array', () => [Array.from(u32), null, null]],
+  ];
+  for (const [pLabel, makePrev] of exoticPrevFactories) {
+    for (const [vLabel, makeVal] of exoticRawFactories) {
+      const runExotic = (mod) => {
+        const log = [];
+        const prev = makePrev(log);
+        const val = makeVal(log);
+        const node = { nodeType: 1 };
+        const calls = [];
+        const rowOf = (n, pseudo) => {
+          calls.push([pseudo]);
+          return pseudo === null ? val : null;
+        };
+        const outcome = callOutcome(() => mod.__matchRowOfTripleInline(rowOf, node, prev));
+        return { outcome, calls, log };
+      };
+      assert.deepEqual(runExotic(curHookMod), runExotic(baseHookMod), `exotic matchRowOfTripleInline prev=${pLabel} val=${vLabel}`);
+    }
+  }
+
+  {
+    const root = { nodeType: 1, nodeId: 1, childNodes: [{ nodeType: 1, nodeId: 2, childNodes: [] }] };
+    const input = { styleRecordV2Of: () => u32, layoutOf: () => ({ x: 1, y: 2, width: 30, height: 40 }) };
+    const snap = baseHookMod.__snapshotStageTreeInputs(root, input, () => Array.from(u32));
+    assert.ok(snap !== null);
+    for (const [label, makeVal] of exoticRawFactories) {
+      const runTree = (mod) => {
+        const log = [];
+        const val = makeVal(log);
+        const calls = [];
+        const rowOf = (n, pseudo) => {
+          calls.push([pseudo]);
+          return pseudo === null && n === root.childNodes[0] ? val : null;
+        };
+        const outcome = callOutcome(() => mod.__matchStageTreeInputs(root, input, rowOf, snap));
+        return { outcome, calls, log };
+      };
+      const b = runTree(baseHookMod);
+      const c = runTree(curHookMod);
+      assert.deepEqual(c, b, `matchStageTreeInputs exotic ${label}`);
+      if (label !== 'array-proxy-wrapped') {
+        assert.equal(b.outcome.value, false, `baseline rejects ${label} on matchStageTreeInputs`);
+      }
+    }
+  }
   const throwRowOf = () => { throw new Error('rowOf throws'); };
   assert.deepEqual(
     callOutcome(() => curHookMod.__matchRowOfTripleInline(throwRowOf, {}, null)),
@@ -450,6 +534,7 @@ function summarizePlan(rawRes) {
   summary.drawInstances = Array.from(res.drawPacked ? res.drawPacked.buffer : []);
   summary.drawItems = Array.from(res.drawItems || []);
   summary.batches = JSON.parse(JSON.stringify(res.batches));
+  summary.buildCount = res.buildCount;
   summary.packedBatches = JSON.parse(JSON.stringify(res.packed && res.packed.batches));
   return summary;
 }
@@ -742,6 +827,78 @@ test('M1078 M900 tokenFastPath, M937 fallback, and uncredentialed staging reuse 
   assert.ok(byLabel['m937-overrides-gt0-falls-back-to-walk'].counts.v2Calls > 0, 'M937 overrides > 0 with token falls back to walk');
   assert.ok(byLabel['m937-overrides-gt0-falls-back-to-walk'].counts.rowOfCalls > 0, 'M937 fallback walk calls rowOf');
   assert.equal(byLabel['m900-token-fastpath'].counts.v2Calls, 0, 'M900 valid token + zero overrides takes fast path');
+
+  const runProxyReuse = (mod, kind) => {
+    const adapter = mod.createRenderPlanCoreAdapter(instantiateCore());
+    const root = { nodeType: 1, nodeId: 1, tagName: 'DIV', childNodes: [], style: {}, attributes: {} };
+    const rows = new Map([[root, makeRow(0)]]);
+    rows.set(root, makeRow(0));
+    const overrideNode = { nodeType: 1, nodeId: 2, tagName: 'DIV', parentNode: root, childNodes: [], style: {}, attributes: {} };
+    root.childNodes.push(overrideNode);
+    const overrideBase = makeRow(42);
+    rows.set(overrideNode, overrideBase);
+    let mode = 'initial-array';
+    let proxyGets = 0;
+    let v2Calls = 0;
+    const rowOf = (node, pseudo) => {
+      if (node !== overrideNode || pseudo !== '::before') return null;
+      if (mode === 'initial-array') return Array.from(overrideBase);
+      if (kind === 'proxy') {
+        const target = overrideBase;
+        const proxy = new Proxy(target, {
+          get(t, k) {
+            proxyGets += 1;
+            return Reflect.get(t, k, t);
+          },
+        });
+        return { row: proxy };
+      }
+      const fake = Object.create(Uint32Array.prototype);
+      Object.defineProperty(fake, 'length', { value: 128, enumerable: true });
+      for (let i = 0; i < 128; i += 1) fake[i] = overrideBase[i];
+      return { row: fake };
+    };
+    const styleRecordV2Of = (node, pseudo) => {
+      v2Calls += 1;
+      return pseudo ? null : (rows.get(node) || null);
+    };
+    const layoutOf = (node) => (node === root ? { x: 0, y: 0, width: 200, height: 100 } : { x: 10, y: 10, width: 50, height: 20 });
+    const mkInput = (reuse) => ({
+      root,
+      viewport: { width: 200, height: 100, dpr: 1, scrollX: 0, scrollY: 0 },
+      styleRecordV2Of,
+      layoutOf,
+      hostSampledAnimation: {
+        active: true,
+        rowOf,
+        sideTables: createSideTables(),
+        animationMeta: { count: 1, runningCount: 1, timeMs: 1000 },
+        transitionMeta: null,
+        stats: { visits: 2, sampled: 2, overridesApplied: 1 },
+      },
+      reuseStagingSideTablesOnly: reuse,
+    });
+    const out = [];
+    try {
+      const r0 = adapter.build(mkInput(false));
+      out.push({ step: 'initial', summary: summarizePlan(r0), v2Calls });
+      mode = 'proxy-like';
+      proxyGets = 0; v2Calls = 0;
+      const r1 = adapter.tryBuild(mkInput(true));
+      out.push({ step: 'proxy-reuse', ok: r1.ok, summary: r1.result ? summarizePlan(r1.result) : null, v2Calls, proxyGets });
+    } finally {
+      adapter.dispose();
+    }
+    return out;
+  };
+  for (const kind of ['proxy', 'fake-proto']) {
+    const b = runProxyReuse(baseProdMod, kind);
+    const c = runProxyReuse(prodMod, kind);
+    assert.deepEqual(c, b, `uncredentialed staging reuse rejects ${kind} rowOf identically to baseline`);
+    const reuseStep = c[1];
+    assert.ok(reuseStep.v2Calls > 0, `${kind}: uncredentialed reuse must run matchStageTreeInputs/full rebuild styleRecordV2Of calls, not token skip`);
+    assert.equal(reuseStep.summary.buildCount, c[0].summary.buildCount + 1, `${kind}: rejected proxy/fake reuse triggers full rebuild (buildCount +1)`);
+  }
 });
 
 test('M1078 mutation negative controls have teeth (differential harness catches semantic divergence)', () => {
