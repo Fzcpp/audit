@@ -5,7 +5,8 @@
 // already stamped as paintable conic copies (or when no conic stamp is needed
 // at all). Verifies output equivalence against the exported two-pass contract
 // (`attachConicParamsToLayers(adaptBackgroundLayersForPaint(...))`), exact
-// shapes, by-reference fast paths and hostile input safety (pure Node).
+// shapes, by-reference fast paths and ADR-037 fail-closed error propagation
+// on throwing getters / revoked proxies (pure Node).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -102,29 +103,53 @@ test('HOT3 malformed conic marker is still stamped alongside a skipped conic lay
   assert.equal(result[0].conicStops.length, 2);
 });
 
-test('HOT3 hostile and unreadable layers keep marker semantics and index', () => {
+test('HOT3 ADR-037 throwing layer getter fails closed instead of marker fallback', () => {
+  let fallbackSpies = 0;
+  const legacyFallback = () => { fallbackSpies += 1; return { type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null }; };
+  const cause = new Error('boom-type-getter');
   const hostile = {};
-  Object.defineProperty(hostile, 'type', { get() { throw new Error('boom'); }, enumerable: true });
+  Object.defineProperty(hostile, 'type', { get() { throw cause; }, enumerable: true });
   const layers = [linearLayer(), hostile, conicLayer()];
-  const result = adaptBackgroundLayersForPaint(layers, null);
-  const twoPass = attachConicParamsToLayers(adaptBackgroundLayersForPaint(layers, null), null);
-  assert.deepEqual(result, twoPass);
-  assert.equal(result.length, 3);
-  assert.equal(result[1].type, CONIC_PAINT_UNSUPPORTED_TYPE);
-  assert.equal(result[1].gradient, null);
-  assert.equal(result[2].gradient.type, 'conic');
-  assert.equal(result[2].conicStops.length, 2);
+  const runOrFallback = (fn) => {
+    try {
+      return fn();
+    } catch (err) {
+      if (err && err.code === 'ERR_BACKGROUND_LAYER_ADAPTER') throw err;
+      return legacyFallback();
+    }
+  };
+  assert.throws(
+    () => runOrFallback(() => adaptBackgroundLayersForPaint(layers, null)),
+    (err) => {
+      assert.equal(err.name, 'BackgroundLayerAdapterError');
+      assert.equal(err.code, 'ERR_BACKGROUND_LAYER_ADAPTER');
+      assert.equal(err.cause, cause);
+      return true;
+    },
+  );
+  assert.throws(
+    () => runOrFallback(() => attachConicParamsToLayers([hostile], null)),
+    (err) => err.code === 'ERR_BACKGROUND_LAYER_ADAPTER' && err.cause === cause,
+  );
+  assert.equal(fallbackSpies, 0);
 });
 
-test('HOT3 hostile proxy layer still degrades to marker with null gradient', () => {
+test('HOT3 ADR-037 revoked proxy layer fails closed instead of null-gradient marker', () => {
   const revoked = Proxy.revocable({ type: 'gradient', gradient: { type: 'conic', stops: [] } }, {});
   revoked.revoke();
   const layers = [linearLayer(), revoked.proxy];
-  const result = adaptBackgroundLayersForPaint(layers, null);
-  assert.notEqual(result, layers);
-  assert.equal(result[1].type, CONIC_PAINT_UNSUPPORTED_TYPE);
-  assert.equal(result[1].gradient, null);
-  assert.equal(result[0], layers[0]);
+  assert.throws(
+    () => adaptBackgroundLayersForPaint(layers, null),
+    (err) => {
+      assert.equal(err.code, 'ERR_BACKGROUND_LAYER_ADAPTER');
+      assert.ok(err.cause instanceof TypeError);
+      return true;
+    },
+  );
+  assert.throws(
+    () => adaptBackgroundLayersForPaint(revoked.proxy, null),
+    (err) => err.code === 'ERR_BACKGROUND_LAYER_ADAPTER' && err.cause instanceof TypeError,
+  );
 });
 
 test('HOT3 direct attachConicParamsToLayers export still stamps raw conic layers', () => {

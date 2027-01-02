@@ -15,35 +15,26 @@
  * conic + linear/radial/url lists keep CSS layer order and layer counts.
  * Lists without conic gradients are returned by reference unchanged.
  *
- * M724 hardening (paint-boundary fail-safety, mirroring the hostile-input
- * discipline of the side-record validators):
+ * M724 hardening (paint-boundary fail-safety):
  * - A layer is conic-risk when ANY of its gradient kind carriers (`type`,
  *   `kind`, `gradientType`) reads as `'conic'` (case/whitespace-insensitive).
  *   The render plan resolves `kind` before `type`, so a shadowed
  *   `{ type: 'linear', kind: 'conic' }` layer would otherwise still paint
  *   (as linear) even though an earlier carrier declares conic.
- * - Property reads never throw: a layer whose `type`/`gradient` cannot be
- *   inspected (throwing getter, revoked proxy, ...) is rewritten to the
- *   unsupported marker with `gradient: null` instead of propagating the
- *   throw into the frame path or passing the unreadable layer through.
- *   The same discipline covers the entry points themselves: revoked-proxy
- *   inputs are returned unchanged (`adaptBackgroundLayersForPaint`) or as
- *   null extras, index reads that throw before the first rewrite still
- *   preserve entry indexes, and a list whose `length` cannot be read
- *   collapses to a single marker entry instead of passing its layers
- *   through unadapted. The M899 conic-stamp path (`attachConicParamsToLayers`)
- *   honors the same contract (P2-1): prior hostile slots fill with the safe
- *   marker instead of being re-read, stops/colors are read per element via
- *   safeGet (a throwing element/channel degrades that stop only), the layer
- *   spread is guarded, and the entry point itself is wrapped so nothing
- *   propagates into the frame path.
- * - `adaptBoxExtrasForPaint` applies the same guard to a BoxExtras record's
+ * - ADR-037 zero fault tolerance: property reads, layer spreads, proxy/array
+ *   checks and `vars` lookups never swallow exceptions into markers, empty
+ *   lists or unchanged pass-through values. Any throwing getter, revoked
+ *   proxy, or throwing `vars` callback fails closed immediately by throwing
+ *   `BackgroundLayerAdapterError` with a stable UPPER_SNAKE `.code` and the
+ *   original exception on `.cause`. `attachConicParamsToLayers` and the
+ *   entry points below honor the same single fail-closed path.
+ * - `adaptBoxExtrasForPaint` applies the same adaptation to a BoxExtras record's
  *   `backgroundLayers` (and its `background_layers` alias, including when
  *   the primary field is present but null): the render plan
  *   also consumes layer lists carried on normalized styles fed from box
  *   extras, so guarding only the `getBackgroundLayers` provider left that
- *   path able to paint conic as linear. Records without conic/hostile
- *   layers are returned by reference unchanged.
+ *   path able to paint conic as linear. Records without conic layers are
+ *   returned by reference unchanged; throwing getters fail closed.
  *
  * M974: air-render M900 shipped the conic paint primitive (kind
  * `CONIC_GRAD` = 10, `createInstanceFields`/`conicGradientGeometry`), so the
@@ -59,12 +50,14 @@
  * so the runtime emits exactly one paint item per conic layer and the
  * assembly draw boundary converts that item to the exact M900 conic item
  * shape (`background-geometry.applyBackgroundGeometryToPlan`). The
- * unsupported marker is now fail-closed only: hostile/unreadable layers and
- * malformed conic layers (no readable stops at all) still become
- * `{ type: 'conic-gradient', gradient: null | original }` markers and
- * never paint as linear. `attachConicParamsToLayers` keeps its M899
- * marker-stamping contract for direct callers, and hostile non-conic
- * behavior is unchanged.
+ * unsupported marker is now only for malformed conic grammar (no stops at
+ * all): those still become `{ type: 'conic-gradient', gradient: original }`
+ * markers and never paint as linear. Throwing getters, revoked proxies and
+ * throwing `vars` lookups throw `BackgroundLayerAdapterError` (`code`
+ * `ERR_BACKGROUND_LAYER_ADAPTER`, original error in `cause`) instead of
+ * being converted to markers or pass-through values.
+ * `attachConicParamsToLayers` keeps its M899 marker-stamping contract for
+ * direct callers on grammar-valid inputs.
  *
  * M935: every layer emitted through this adapter carries its
  * `background-repeat` flags as a normalized `backgroundRepeat: {x, y}`
@@ -103,6 +96,14 @@
 
 export const CONIC_PAINT_UNSUPPORTED_TYPE = 'conic-gradient';
 
+class BackgroundLayerAdapterError extends Error {
+  constructor(message, options) {
+    super(message, options);
+    this.name = 'BackgroundLayerAdapterError';
+    this.code = 'ERR_BACKGROUND_LAYER_ADAPTER';
+  }
+}
+
 // ---------------------------------------------------------------------------
 // M1039: multi-layer order / top-level splitting / list cycling contract
 // ---------------------------------------------------------------------------
@@ -116,7 +117,7 @@ export const CONIC_PAINT_UNSUPPORTED_TYPE = 'conic-gradient';
 // paint time (last CSS layer first). The helpers below pin the same
 // contract at this boundary so layer-text splitting and per-layer list
 // cycling can be tested against the adapter consumers without re-parsing
-// CSS in the frame path. None of them throws on hostile input.
+// CSS in the frame path. Exceptions fail closed (never swallowed).
 
 /**
  * Split a CSS background layer list on top-level commas only: commas
@@ -124,7 +125,7 @@ export const CONIC_PAINT_UNSUPPORTED_TYPE = 'conic-gradient';
  * or inside single/double quotes never split, and a backslash escape
  * inside quotes protects the following character. Mirrors
  * `air-style/value-tokenize.mjs` `splitTopLevel(text, ',')` (kept local so this adapter
- * stays dependency-free for its hostile-input boundary tests). Returns
+ * stays dependency-free for its input boundary tests). Returns
  * `[]` for non-string input; an empty string yields `['']` like the
  * upstream splitter, so callers can distinguish "no layers" from
  * "one empty layer" the same way `parseBackgroundImageLayers` does.
@@ -181,11 +182,13 @@ export function splitBackgroundLayerList(text) {
  * entries per CSS Backgrounds 3 §3.4: entry `i` is
  * `list[i % list.length]`, so a one-entry list (e.g.
  * `background-repeat: no-repeat`) repeats for every layer instead of
- * leaving trailing layers undefined. An empty/absent list falls back to
+ * leaving trailing layers undefined. An empty/absent list uses
  * `fallback` (called with the index) for every layer; a non-positive or
  * non-integer `layerCount` yields `[]`. Never returns a shorter array
  * than `layerCount` when `layerCount > 0` — the exact failure mode of
  * indexing a short list directly (`list[i]` → `undefined`).
+ * Throwing length/element getters or `fallback` callbacks propagate as
+ * `BackgroundLayerAdapterError` with `cause`.
  *
  * @param {Array<*>|*} list
  * @param {*} layerCount
@@ -193,27 +196,24 @@ export function splitBackgroundLayerList(text) {
  * @returns {Array<*>}
  */
 export function cycleBackgroundLayerList(list, layerCount, fallback) {
-  let count = 0;
-  try {
-    count = typeof layerCount === 'number' && Number.isFinite(layerCount)
-      && layerCount > 0 ? Math.floor(layerCount) : 0;
-  } catch {
-    count = 0;
-  }
+  const count = typeof layerCount === 'number' && Number.isFinite(layerCount)
+    && layerCount > 0 ? Math.floor(layerCount) : 0;
   if (count === 0) return [];
-  let length = 0;
-  try {
-    length = Array.isArray(list) ? list.length : 0;
-  } catch {
-    length = 0;
-  }
+  const length = readIsArray(list, 'cycle list Array.isArray failed') ? readProp(list, 'length', 'cycle list length read failed') : 0;
   const out = new Array(count);
   for (let i = 0; i < count; i += 1) {
     if (length > 0) {
-      const read = safeGet(list, i % length);
-      out[i] = read.ok ? read.value : (typeof fallback === 'function' ? fallback(i) : undefined);
+      try {
+        out[i] = list[i % length];
+      } catch (err) {
+        throw failClosed('cycle list element read failed', err);
+      }
     } else {
-      out[i] = typeof fallback === 'function' ? fallback(i) : undefined;
+      try {
+        out[i] = typeof fallback === 'function' ? fallback(i) : undefined;
+      } catch (err) {
+        throw failClosed('cycle list fallback callback failed', err);
+      }
     }
   }
   return out;
@@ -236,13 +236,8 @@ const BG_PAINT_ORDER_CACHE_LIMIT = 16;
 const BG_PAINT_ORDER_CACHE = new Array(BG_PAINT_ORDER_CACHE_LIMIT + 1);
 
 export function backgroundLayerPaintOrder(layerCount) {
-  let count = 0;
-  try {
-    count = typeof layerCount === 'number' && Number.isFinite(layerCount)
-      && layerCount > 0 ? Math.floor(layerCount) : 0;
-  } catch {
-    count = 0;
-  }
+  const count = typeof layerCount === 'number' && Number.isFinite(layerCount)
+    && layerCount > 0 ? Math.floor(layerCount) : 0;
   if (count <= BG_PAINT_ORDER_CACHE_LIMIT) {
     let cached = BG_PAINT_ORDER_CACHE[count];
     if (cached === undefined) {
@@ -259,21 +254,24 @@ export function backgroundLayerPaintOrder(layerCount) {
 
 const GRADIENT_KIND_FIELDS = Object.freeze(['type', 'kind', 'gradientType']);
 
-function safeGet(obj, key) {
+function failClosed(message, cause) {
+  if (cause instanceof BackgroundLayerAdapterError) return cause;
+  return new BackgroundLayerAdapterError(message, { cause });
+}
+
+function readProp(obj, key, message) {
   try {
-    return { ok: true, value: obj[key] };
-  } catch {
-    return { ok: false, value: undefined };
+    return obj[key];
+  } catch (err) {
+    throw failClosed(message, err);
   }
 }
 
-// `Array.isArray` itself throws on revoked proxies; treat those as non-arrays
-// so the never-throws contract holds at the entry points too.
-function safeIsArray(value) {
+function readIsArray(value, message) {
   try {
     return Array.isArray(value);
-  } catch {
-    return false;
+  } catch (err) {
+    throw failClosed(message, err);
   }
 }
 
@@ -281,24 +279,20 @@ function isConicKindValue(value) {
   return typeof value === 'string' && value.trim().toLowerCase() === 'conic';
 }
 
-// Classify one layer without ever throwing:
+// Classify one layer (property reads throw `BackgroundLayerAdapterError`):
 //   'conic'   - a gradient layer declaring conic on any kind carrier
-//   'hostile' - the layer cannot be inspected (a read threw); paint-unsafe
 //   'other'   - anything else (linear/radial/url/invalid shapes pass through;
 //               the render plan already marks non-gradient/non-url entries
 //               metadata-only, so only conic coercion needs this guard)
 function classifyBackgroundLayer(layer) {
   if (!layer || typeof layer !== 'object') return 'other';
-  const type = safeGet(layer, 'type');
-  if (!type.ok) return 'hostile';
-  if (type.value !== 'gradient') return 'other';
-  const gradient = safeGet(layer, 'gradient');
-  if (!gradient.ok) return 'hostile';
-  if (!gradient.value || typeof gradient.value !== 'object') return 'other';
+  const type = readProp(layer, 'type', 'background layer type read failed');
+  if (type !== 'gradient') return 'other';
+  const gradient = readProp(layer, 'gradient', 'background layer gradient read failed');
+  if (!gradient || typeof gradient !== 'object') return 'other';
   for (const field of GRADIENT_KIND_FIELDS) {
-    const kind = safeGet(gradient.value, field);
-    if (!kind.ok) return 'hostile';
-    if (isConicKindValue(kind.value)) return 'conic';
+    const kind = readProp(gradient, field, 'background gradient kind read failed');
+    if (isConicKindValue(kind)) return 'conic';
   }
   return 'other';
 }
@@ -306,9 +300,9 @@ function classifyBackgroundLayer(layer) {
 /**
  * True for a resolver background layer carrying a conic gradient
  * (`{ type: 'gradient', gradient: { type|kind: 'conic', ... } }`). Any kind
- * carrier declaring `'conic'` counts (see module header), and unreadable
- * (hostile) layers report false here while `adaptBackgroundLayersForPaint`
- * still rewrites them to the unsupported marker. Never throws.
+ * carrier declaring `'conic'` counts (see module header). Throwing property
+ * getters or revoked proxies fail closed by throwing
+ * `BackgroundLayerAdapterError` (with `cause`).
  *
  * @param {*} layer
  * @returns {boolean}
@@ -322,7 +316,6 @@ const CONIC_ANGLE_LOWER_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/;
 const VAR_CALL_TOKEN_RE = /^var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,\s*([\s\S]*?))?\s*\)$/i;
 const BG_REPEAT_SPLIT_RE = /\s+/;
 
-const BG_REPEAT_STYLES = new Set(['repeat', 'no-repeat', 'repeat-x', 'repeat-y', 'round', 'space']);
 const BG_REPEAT_AXIS_KEYWORDS = new Set(['repeat', 'no-repeat', 'round', 'space']);
 const BG_REPEAT_AXIS_CANONICAL = new Map([
   ['repeat', 'repeat'],
@@ -340,78 +333,62 @@ const BG_REPEAT_AXIS_CANONICAL = new Map([
 // `'space no-repeat'`, …), a `repeat` boolean (render-plan mirror form:
 // gradient-repeating → repeat/repeat, otherwise no-repeat), and
 // `backgroundGeometry.repeat`. Returns null when no usable carrier is
-// present. Never throws (throwing getters degrade to null).
+// present. Throwing getters fail closed (`BackgroundLayerAdapterError`).
 export function normalizeBackgroundRepeatEntry(layer) {
-  try {
-    if (!layer || typeof layer !== 'object') return null;
-    const fromString = (raw) => {
-      if (typeof raw !== 'string') return null;
-      const trimmed = raw.trim().toLowerCase();
-      if (!trimmed) return null;
-      const tokens = trimmed.split(BG_REPEAT_SPLIT_RE);
-      if (tokens.length === 1) {
-        if (tokens[0] === 'repeat-x') return { x: 'repeat', y: 'no-repeat' };
-        if (tokens[0] === 'repeat-y') return { x: 'no-repeat', y: 'repeat' };
-        return BG_REPEAT_AXIS_KEYWORDS.has(tokens[0]) ? { x: tokens[0], y: tokens[0] } : null;
-      }
-      if (tokens.length === 2 && BG_REPEAT_AXIS_KEYWORDS.has(tokens[0]) && BG_REPEAT_AXIS_KEYWORDS.has(tokens[1])) {
-        return { x: tokens[0], y: tokens[1] };
-      }
-      return null;
+  if (!layer || typeof layer !== 'object') return null;
+  const fromString = (raw) => {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim().toLowerCase();
+    if (!trimmed) return null;
+    const tokens = trimmed.split(BG_REPEAT_SPLIT_RE);
+    if (tokens.length === 1) {
+      if (tokens[0] === 'repeat-x') return { x: 'repeat', y: 'no-repeat' };
+      if (tokens[0] === 'repeat-y') return { x: 'no-repeat', y: 'repeat' };
+      return BG_REPEAT_AXIS_KEYWORDS.has(tokens[0]) ? { x: tokens[0], y: tokens[0] } : null;
+    }
+    if (tokens.length === 2 && BG_REPEAT_AXIS_KEYWORDS.has(tokens[0]) && BG_REPEAT_AXIS_KEYWORDS.has(tokens[1])) {
+      return { x: tokens[0], y: tokens[1] };
+    }
+    return null;
+  };
+  const axisRecord = (raw) => {
+    if (!raw || typeof raw !== 'object') return null;
+    const rawX = readProp(raw, 'x', 'backgroundRepeat.x read failed');
+    const rawY = readProp(raw, 'y', 'backgroundRepeat.y read failed');
+    // HOT20: single-axis keyword map replaces trim/lowercase/has chain per axis.
+    const axis = (value) => {
+      if (typeof value !== 'string') return null;
+      return BG_REPEAT_AXIS_CANONICAL.get(value.trim().toLowerCase()) ?? null;
     };
-    const axisRecord = (raw) => {
-      if (!raw || typeof raw !== 'object') return null;
-      const xRead = safeGet(raw, 'x');
-      const yRead = safeGet(raw, 'y');
-      if (!xRead.ok && !yRead.ok) return null;
-      // HOT20: single-axis keyword map replaces trim/lowercase/has chain per axis.
-      const axis = (value) => {
-        if (typeof value !== 'string') return null;
-        return BG_REPEAT_AXIS_CANONICAL.get(value.trim().toLowerCase()) ?? null;
-      };
-      const x = axis(xRead.value);
-      const y = axis(yRead.value);
-      if (x === null && y === null) return null;
-      // M1039: a bogus/absent axis degrades to the CSS initial (`repeat`,
-      // per `background-geometry.parseBackgroundRepeatEntry`/`coerceRepeatEntry`),
-      // never by copying the sibling axis — `{x:'bogus', y:'space'}` must not
-      // silently become `{x:'space', y:'space'}`. The `|| sibling` fill below
-      // remains only for the genuinely-absent-axis computed form, where the
-      // present axis already holds a valid keyword.
-      if (xRead.ok && xRead.value !== undefined && xRead.value !== null && x === null) {
-        return { x: 'repeat', y: y || 'repeat' };
-      }
-      if (yRead.ok && yRead.value !== undefined && yRead.value !== null && y === null) {
-        return { x: x || 'repeat', y: 'repeat' };
-      }
+    const x = axis(rawX);
+    const y = axis(rawY);
+    if (x === null && y === null) return null;
+    if (rawX === undefined || rawX === null || rawY === undefined || rawY === null) {
       return { x: x || y, y: y || x };
-    };
-    for (const field of ['backgroundRepeat', 'repeatX', 'repeatString']) {
-      const read = safeGet(layer, field);
-      if (!read.ok) continue;
-      const normalized = axisRecord(read.value) || fromString(read.value);
-      if (normalized) return normalized;
     }
-    const repeatRead = safeGet(layer, 'repeat');
-    if (repeatRead.ok) {
-      if (typeof repeatRead.value === 'boolean') {
-        return repeatRead.value ? { x: 'repeat', y: 'repeat' } : { x: 'no-repeat', y: 'no-repeat' };
-      }
-      const normalized = fromString(repeatRead.value) || axisRecord(repeatRead.value);
-      if (normalized) return normalized;
-    }
-    const geometryRead = safeGet(layer, 'backgroundGeometry');
-    if (geometryRead.ok && geometryRead.value && typeof geometryRead.value === 'object') {
-      const geomRepeat = safeGet(geometryRead.value, 'repeat');
-      if (geomRepeat.ok) {
-        const normalized = axisRecord(geomRepeat.value) || fromString(geomRepeat.value);
-        if (normalized) return normalized;
-      }
-    }
-    return null;
-  } catch {
-    return null;
+    // M1039: a bogus axis uses the CSS initial (`repeat`, per
+    // `background-geometry.parseBackgroundRepeatEntry`/`coerceRepeatEntry`),
+    // never copying the sibling axis.
+    return { x: x || 'repeat', y: y || 'repeat' };
+  };
+  for (const field of ['backgroundRepeat', 'repeatX', 'repeatString']) {
+    const value = readProp(layer, field, `layer.${field} read failed`);
+    const normalized = axisRecord(value) || fromString(value);
+    if (normalized) return normalized;
   }
+  const repeatValue = readProp(layer, 'repeat', 'layer.repeat read failed');
+  if (typeof repeatValue === 'boolean') {
+    return repeatValue ? { x: 'repeat', y: 'repeat' } : { x: 'no-repeat', y: 'no-repeat' };
+  }
+  const fromRepeat = fromString(repeatValue) || axisRecord(repeatValue);
+  if (fromRepeat) return fromRepeat;
+  const geometry = readProp(layer, 'backgroundGeometry', 'layer.backgroundGeometry read failed');
+  if (geometry && typeof geometry === 'object') {
+    const geomRepeat = readProp(geometry, 'repeat', 'backgroundGeometry.repeat read failed');
+    const normalized = axisRecord(geomRepeat) || fromString(geomRepeat);
+    if (normalized) return normalized;
+  }
+  return null;
 }
 
 // M1361: per-layer geometry carriers that ride a rewrite. A rewritten
@@ -428,29 +405,27 @@ const LAYER_GEOMETRY_FIELDS = Object.freeze([
 function layerGeometryCarriers(layer) {
   const carriers = {};
   for (const field of LAYER_GEOMETRY_FIELDS) {
-    const read = safeGet(layer, field);
-    if (read.ok && read.value !== undefined) carriers[field] = read.value;
+    const value = readProp(layer, field, `layer.${field} read failed`);
+    if (value !== undefined) carriers[field] = value;
   }
   return carriers;
 }
 
-// Shallow-spread `layer` copying every safely readable own enumerable
-// carrier; returns null when the spread itself throws (hostile Proxy).
-function spreadLayerSafely(layer) {
+function spreadLayer(layer) {
   try {
     return { ...layer };
-  } catch {
-    return null;
+  } catch (err) {
+    throw failClosed('background layer spread failed', err);
   }
 }
 
 function unsupportedMarker(layer) {
-  const gradient = safeGet(layer, 'gradient');
+  const gradient = readProp(layer, 'gradient', 'layer.gradient read failed');
   const repeat = normalizeBackgroundRepeatEntry(layer);
   return {
     ...layerGeometryCarriers(layer),
     type: CONIC_PAINT_UNSUPPORTED_TYPE,
-    gradient: gradient.ok && gradient.value && typeof gradient.value === 'object' ? gradient.value : null,
+    gradient: gradient && typeof gradient === 'object' ? gradient : null,
     ...(repeat ? { backgroundRepeat: repeat } : {}),
   };
 }
@@ -465,34 +440,31 @@ function unsupportedMarker(layer) {
 // `at ...` text) rides along so `conicProceduralParams` downstream keeps
 // honoring `at x y`. Angle carriers mirror background-geometry: a numeric
 // `angle`/`fromAngleDeg` wins, then a string `from`. Returns null when the
-// gradient has no readable stops at all (malformed conic -> fail-closed
-// marker). Never throws.
+// gradient has no stops at all (malformed conic grammar marker). Throwing
+// getters, spreads, or `vars` lookups fail closed (`BackgroundLayerAdapterError`).
 function paintableConicLayer(layer, vars) {
   if (!layer || typeof layer !== 'object') return null;
-  const gradientRead = safeGet(layer, 'gradient');
-  if (!gradientRead.ok || !gradientRead.value || typeof gradientRead.value !== 'object') return null;
-  const gradient = gradientRead.value;
+  const gradient = readProp(layer, 'gradient', 'layer.gradient read failed');
+  if (!gradient || typeof gradient !== 'object') return null;
   const offsets = conicStopOffsets(gradient, vars);
   if (offsets.length === 0) return null;
-  const stopsRead = safeGet(gradient, 'stops');
-  const rawStops = stopsRead.ok && safeIsArray(stopsRead.value) ? stopsRead.value : [];
+  const stopsValue = readProp(gradient, 'stops', 'gradient.stops read failed');
+  const rawStops = readIsArray(stopsValue, 'gradient.stops Array.isArray failed') ? stopsValue : [];
   const stops = offsets.map((offset, index) => {
-    const stopRead = safeGet(rawStops, index);
-    const stop = stopRead.ok ? stopRead.value : null;
+    const stop = readProp(rawStops, index, 'gradient.stops entry read failed');
     return { offset, color: conicStopColor(stop) };
   });
   let angle = null;
   const numericCarrier = (field) => {
-    const read = safeGet(gradient, field);
-    if (read.ok && typeof read.value === 'number' && Number.isFinite(read.value)) return read.value;
+    const value = readProp(gradient, field, `gradient.${field} read failed`);
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
     return null;
   };
   angle = numericCarrier('angle');
   if (angle === null) angle = numericCarrier('fromAngleDeg');
   if (angle === null) angle = numericCarrier('angleDeg');
   if (angle === null) {
-    const fromRead = safeGet(gradient, 'from');
-    const raw = fromRead.ok ? fromRead.value : null;
+    const raw = readProp(gradient, 'from', 'gradient.from read failed');
     if (typeof raw === 'number' && Number.isFinite(raw)) {
       angle = raw;
     } else if (typeof raw === 'string') {
@@ -507,16 +479,14 @@ function paintableConicLayer(layer, vars) {
       }
     }
   }
-  const descriptor = (() => {
-    const read = safeGet(gradient, 'descriptor');
-    return read.ok && typeof read.value === 'string' ? read.value : null;
-  })();
+  const rawDescriptor = readProp(gradient, 'descriptor', 'gradient.descriptor read failed');
+  const descriptor = typeof rawDescriptor === 'string' ? rawDescriptor : null;
   const repeat = normalizeBackgroundRepeatEntry(layer);
   const conicStops = stops.map((stop) => ({ offset: stop.offset, color: stop.color.slice() }));
   // M1361: spread the authored layer first so its own geometry carriers
   // (size/position/origin/clip/backgroundGeometry/…) survive the conic
   // rewrite; the structured conic fields below win on their own keys.
-  const authored = spreadLayerSafely(layer) || {};
+  const authored = spreadLayer(layer);
   return {
     ...authored,
     ...layerGeometryCarriers(layer),
@@ -539,7 +509,7 @@ function paintableConicLayer(layer, vars) {
 
 // M899: concrete conic stop offsets for one gradient record, computed
 // WITHOUT importing background-geometry (keeps this adapter dependency-free
-// for its hostile-input boundary tests). Mirrors conicStopOffset there:
+// for its input boundary tests). Mirrors conicStopOffset there:
 // numeric position/offset, '%'/'deg'/'turn' string tokens (incl. a bare
 // var(--name[, fallback]) resolved through `vars`), and {value, unit}
 // percent/angle lengths fold to fractions; px/em length stops stay null.
@@ -549,8 +519,8 @@ function concreteConicStopOffset(stop, vars) {
       if (vars instanceof Map) return vars.has(name) ? vars.get(name) : undefined;
       if (typeof vars === 'function') return vars(name);
       if (vars && typeof vars === 'object') return vars[name];
-    } catch {
-      return undefined;
+    } catch (err) {
+      throw failClosed('conic stop vars lookup failed', err);
     }
     return undefined;
   };
@@ -565,7 +535,11 @@ function concreteConicStopOffset(stop, vars) {
         if (match[2] === undefined) return null;
         text = match[2].trim();
       } else {
-        text = String(raw).trim();
+        try {
+          text = String(raw).trim();
+        } catch (err) {
+          throw failClosed('conic stop var value string conversion failed', err);
+        }
       }
     }
     return null;
@@ -594,10 +568,9 @@ function concreteConicStopOffset(stop, vars) {
     if (typeof candidate === 'number') return Number.isFinite(candidate) ? candidate : null;
     if (typeof candidate === 'string') return fromToken(candidate);
     if (candidate && typeof candidate === 'object') {
-      const valueRead = safeGet(candidate, 'value');
-      const unitRead = safeGet(candidate, 'unit');
-      const value = valueRead.ok ? valueRead.value : undefined;
-      const unit = unitRead.ok && typeof unitRead.value === 'string' ? unitRead.value.toLowerCase() : null;
+      const value = readProp(candidate, 'value', 'conic stop value read failed');
+      const rawUnit = readProp(candidate, 'unit', 'conic stop unit read failed');
+      const unit = typeof rawUnit === 'string' ? rawUnit.toLowerCase() : null;
       if (typeof value !== 'number' || !Number.isFinite(value) || unit === null) return null;
       if (unit === '%') return value / 100;
       if (unit === 'deg') return value / 360;
@@ -609,35 +582,26 @@ function concreteConicStopOffset(stop, vars) {
     return null;
   };
   for (const field of ['position', 'offset', 'length', 'rawPosition', 'raw']) {
-    const read = safeGet(stop, field);
-    if (!read.ok) continue;
-    const offset = fromCandidate(read.value);
+    const candidate = readProp(stop, field, `conic stop.${field} read failed`);
+    const offset = fromCandidate(candidate);
     if (offset !== null) return offset;
   }
   return null;
 }
 
-function safeStopsLength(stops) {
-  try {
-    const len = stops.length;
-    return typeof len === 'number' && Number.isFinite(len) && len > 0 ? len : 0;
-  } catch {
-    return 0;
-  }
-}
-
 function conicStopOffsets(gradient, vars) {
-  const stops = safeGet(gradient, 'stops');
-  if (!stops.ok || !safeIsArray(stops.value)) return [];
-  const list = stops.value;
+  const stops = readProp(gradient, 'stops', 'gradient.stops read failed');
+  if (!readIsArray(stops, 'gradient.stops Array.isArray failed')) return [];
+  const rawLength = readProp(stops, 'length', 'stops.length read failed');
+  const length = typeof rawLength === 'number' && Number.isFinite(rawLength) && rawLength > 0 ? rawLength : 0;
   const offsets = [];
-  for (let index = 0; index < safeStopsLength(list); index += 1) {
-    const read = safeGet(list, index);
-    if (!read.ok || !read.value || typeof read.value !== 'object') {
+  for (let index = 0; index < length; index += 1) {
+    const stop = readProp(stops, index, 'stops entry read failed');
+    if (!stop || typeof stop !== 'object') {
       offsets.push(null);
       continue;
     }
-    offsets.push(concreteConicStopOffset(read.value, vars));
+    offsets.push(concreteConicStopOffset(stop, vars));
   }
   return offsets;
 }
@@ -645,38 +609,33 @@ function conicStopOffsets(gradient, vars) {
 function conicStopColor(stop) {
   let color = [0, 0, 0, 1];
   if (!stop || typeof stop !== 'object') return color;
-  const colorRead = safeGet(stop, 'color');
-  const raw = colorRead.ok ? colorRead.value : null;
-  if (Array.isArray(raw)) {
+  const raw = readProp(stop, 'color', 'stop.color read failed');
+  const channel = (value, fallback) => {
+    let n;
+    try {
+      n = typeof value === 'number' ? value : Number(value);
+    } catch (err) {
+      throw failClosed('conic stop color channel conversion failed', err);
+    }
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(1, Math.max(0, n));
+  };
+  if (readIsArray(raw, 'stop.color Array.isArray failed')) {
     // M974: the paintable conic copy carries `[r,g,b,a]` array colors;
     // re-stamping it must keep them instead of degrading to opaque black.
-    const channel = (value, fallback) => {
-      const n = typeof value === 'number' ? value : Number(value);
-      if (!Number.isFinite(n)) return fallback;
-      return Math.min(1, Math.max(0, n));
-    };
     return [
-      channel(raw[0], 0),
-      channel(raw[1], 0),
-      channel(raw[2], 0),
-      channel(raw[3], 1),
+      channel(readProp(raw, 0, 'stop.color[0] read failed'), 0),
+      channel(readProp(raw, 1, 'stop.color[1] read failed'), 0),
+      channel(readProp(raw, 2, 'stop.color[2] read failed'), 0),
+      channel(readProp(raw, 3, 'stop.color[3] read failed'), 1),
     ];
   }
   if (raw && typeof raw === 'object') {
-    const channel = (value, fallback) => {
-      const n = typeof value === 'number' ? value : Number(value);
-      if (!Number.isFinite(n)) return fallback;
-      return Math.min(1, Math.max(0, n));
-    };
-    const r = safeGet(raw, 'r');
-    const g = safeGet(raw, 'g');
-    const b = safeGet(raw, 'b');
-    const a = safeGet(raw, 'a');
     color = [
-      r.ok ? channel(r.value, 0) : 0,
-      g.ok ? channel(g.value, 0) : 0,
-      b.ok ? channel(b.value, 0) : 0,
-      a.ok ? channel(a.value, 1) : 1,
+      channel(readProp(raw, 'r', 'stop.color.r read failed'), 0),
+      channel(readProp(raw, 'g', 'stop.color.g read failed'), 0),
+      channel(readProp(raw, 'b', 'stop.color.b read failed'), 0),
+      channel(readProp(raw, 'a', 'stop.color.a read failed'), 1),
     ];
   }
   return color;
@@ -694,7 +653,7 @@ function conicStopColor(stop) {
  * them). Colors normalize like conicProceduralParams (channels clamped to
  * [0,1], missing alpha = 1, missing color = opaque black). Lists without
  * conic layers are returned by reference unchanged; input is never mutated.
- * Never throws.
+ * Exceptions fail closed (`BackgroundLayerAdapterError` with `cause`).
  *
  * @param {Array<object>|*} layers
  * @param {*} [vars]
@@ -705,21 +664,8 @@ export function attachConicParamsToLayers(layers, vars) {
 }
 
 function attachConicParamsToLayersSkipping(layers, vars, skipIndices) {
-  try {
-    return attachConicParamsToLayersInner(layers, vars, skipIndices);
-  } catch {
-    return layers;
-  }
-}
-
-function attachConicParamsToLayersInner(layers, vars, skipIndices) {
-  if (!safeIsArray(layers)) return layers;
-  let length;
-  try {
-    length = layers.length;
-  } catch {
-    return layers;
-  }
+  if (!readIsArray(layers, 'layers Array.isArray failed')) return layers;
+  const length = readProp(layers, 'length', 'layers.length read failed');
   if (typeof length !== 'number' || !Number.isFinite(length) || length < 0) return layers;
   const skipCount = skipIndices === null ? 0 : skipIndices.length;
   let skipCursor = 0;
@@ -731,98 +677,61 @@ function attachConicParamsToLayersInner(layers, vars, skipIndices) {
     for (let j = 0; j < upto; j += 1) {
       if (priorSkip < skipCount && skipIndices[priorSkip] === j) {
         priorSkip += 1;
-        out.push(layers[j]);
+        out.push(readProp(layers, j, 'layers entry read failed'));
         continue;
       }
-      const prior = safeGet(layers, j);
-      out.push(prior.ok ? prior.value : { type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
+      out.push(readProp(layers, j, 'layers entry read failed'));
     }
   };
   for (let i = 0; i < length; i += 1) {
     if (skipCursor < skipCount && skipIndices[skipCursor] === i) {
       skipCursor += 1;
-      if (out !== null) out.push(layers[i]);
+      if (out !== null) out.push(readProp(layers, i, 'layers entry read failed'));
       continue;
     }
-    const read = safeGet(layers, i);
-    if (!read.ok) {
-      ensureOut(i);
-      out.push({ type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
-      continue;
-    }
-    const layer = read.value;
+    const layer = readProp(layers, i, 'layers entry read failed');
     if (!layer || typeof layer !== 'object') {
       if (out !== null) out.push(layer);
       continue;
     }
-    // One hostile layer must not abort the stamp for its siblings: degrade
-    // that entry to the unsupported marker and keep scanning (index kept).
-    try {
-      const typeRead = safeGet(layer, 'type');
-      const gradientRead = safeGet(layer, 'gradient');
-      const type = typeRead.ok ? typeRead.value : undefined;
-      const gradient = gradientRead.ok ? gradientRead.value : null;
-      const isMarker = type === CONIC_PAINT_UNSUPPORTED_TYPE;
-      const isConicGradient = type === 'gradient' && gradient && typeof gradient === 'object'
-        && GRADIENT_KIND_FIELDS.some((field) => {
-          const valueRead = safeGet(gradient, field);
-          const value = valueRead.ok ? valueRead.value : undefined;
-          return isConicKindValue(value);
-        });
-      if (!isMarker && !isConicGradient) {
-        if (out !== null) out.push(layer);
-        continue;
-      }
-      if (!gradient || typeof gradient !== 'object') {
-        if (out !== null) out.push(layer);
-        continue;
-      }
-      const offsets = conicStopOffsets(gradient, vars);
-      const stopsRead = safeGet(gradient, 'stops');
-      const rawStops = stopsRead.ok && safeIsArray(stopsRead.value) ? stopsRead.value : [];
-      const conicStops = offsets.map((offset, index) => {
-        const stopRead = safeGet(rawStops, index);
-        const stop = stopRead.ok ? stopRead.value : null;
-        return { offset, color: conicStopColor(stop) };
-      });
-      if (conicStops.length === 0) {
-        const repeatOnly = normalizeBackgroundRepeatEntry(layer);
-        if (repeatOnly !== null) {
-          ensureOut(i);
-          try {
-            out.push({ ...layer, backgroundRepeat: repeatOnly });
-          } catch {
-            out.push(layer);
-          }
-        } else if (out !== null) {
-          out.push(layer);
-        }
-        continue;
-      }
-      const repeat = normalizeBackgroundRepeatEntry(layer);
-      ensureOut(i);
-      let stamped;
-      try {
-        stamped = {
-          ...layer,
-          conicStops,
-          ...(repeat ? { backgroundRepeat: repeat } : {}),
-          ...(offsets.some((offset) => offset !== null) ? { conicResolved: true } : {}),
-        };
-      } catch {
-        stamped = {
-          type: CONIC_PAINT_UNSUPPORTED_TYPE,
-          gradient,
-          conicStops,
-          ...(repeat ? { backgroundRepeat: repeat } : {}),
-          ...(offsets.some((offset) => offset !== null) ? { conicResolved: true } : {}),
-        };
-      }
-      out.push(stamped);
-    } catch {
-      ensureOut(i);
-      out.push({ type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
+    const type = readProp(layer, 'type', 'layer.type read failed');
+    const gradient = readProp(layer, 'gradient', 'layer.gradient read failed');
+    const isMarker = type === CONIC_PAINT_UNSUPPORTED_TYPE;
+    const isConicGradient = type === 'gradient' && gradient && typeof gradient === 'object'
+      && GRADIENT_KIND_FIELDS.some((field) => isConicKindValue(readProp(gradient, field, 'gradient kind read failed')));
+    if (!isMarker && !isConicGradient) {
+      if (out !== null) out.push(layer);
+      continue;
     }
+    if (!gradient || typeof gradient !== 'object') {
+      if (out !== null) out.push(layer);
+      continue;
+    }
+    const offsets = conicStopOffsets(gradient, vars);
+    const stopsValue = readProp(gradient, 'stops', 'gradient.stops read failed');
+    const rawStops = readIsArray(stopsValue, 'gradient.stops Array.isArray failed') ? stopsValue : [];
+    const conicStops = offsets.map((offset, index) => {
+      const stop = readProp(rawStops, index, 'stops entry read failed');
+      return { offset, color: conicStopColor(stop) };
+    });
+    if (conicStops.length === 0) {
+      const repeatOnly = normalizeBackgroundRepeatEntry(layer);
+      if (repeatOnly !== null) {
+        ensureOut(i);
+        out.push({ ...spreadLayer(layer), backgroundRepeat: repeatOnly });
+      } else if (out !== null) {
+        out.push(layer);
+      }
+      continue;
+    }
+    const repeat = normalizeBackgroundRepeatEntry(layer);
+    ensureOut(i);
+    out.push({
+      ...spreadLayer(layer),
+      conicStops,
+      ...(repeat ? { backgroundRepeat: repeat } : {}),
+      ...(offsets.some((offset) => offset !== null) ? { conicResolved: true } : {}),
+    });
   }
   return out === null ? layers : out;
 }
@@ -832,48 +741,37 @@ function attachConicParamsToLayersInner(layers, vars, skipIndices) {
  * runtime render plan. Readable conic gradient layers pass through as
  * structured paintable conic layers carrying concrete `conicStops`
  * (M974; the runtime linear emission is converted to the M900 conic paint
- * item at the assembly draw boundary); layers that cannot be inspected
- * and malformed conic layers become unsupported metadata-only markers; all
- * other layers are passed through untouched. Never throws and never
- * mutates the input list.
+ * item at the assembly draw boundary); malformed conic layers (no stops)
+ * become unsupported metadata-only markers; all other layers are passed
+ * through untouched. Never mutates the input list. Throwing getters,
+ * revoked proxies, failed spreads or throwing `vars` callbacks fail closed
+ * by throwing `BackgroundLayerAdapterError` (`code: 'ERR_BACKGROUND_LAYER_ADAPTER'`)
+ * with the original error on `cause`.
  *
  * @param {Array<object>|null|undefined} layers
+ * @param {*} [vars]
  * @returns {Array<object>|null|undefined} new list when a layer was rewritten, otherwise the input
  */
 export function adaptBackgroundLayersForPaint(layers, vars) {
-  if (!safeIsArray(layers)) return layers;
-  let length;
-  try {
-    length = layers.length;
-  } catch {
-    return [{ type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null }];
-  }
+  if (!readIsArray(layers, 'layers Array.isArray failed')) return layers;
+  const length = readProp(layers, 'length', 'layers.length read failed');
   let out = null;
   let skipIndices = null;
+  let needsConicStamp = false;
   const materialize = (upto) => {
     if (out !== null) return;
     out = [];
     for (let j = 0; j < upto; j += 1) {
-      const prior = safeGet(layers, j);
-      if (!prior.ok) {
-        out.push({ type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
-        continue;
-      }
-      if (!prior.value || typeof prior.value !== 'object') {
-        out.push(prior.value);
+      const priorValue = readProp(layers, j, 'layers entry read failed');
+      if (!priorValue || typeof priorValue !== 'object') {
+        out.push(priorValue);
         continue;
       }
       // M974: a readable conic layer ahead of the rewrite trigger must
-      // still become its paintable copy; a hostile one degrades per-layer
-      // (index kept) instead of riding through unadapted.
-      const priorClass = classifyBackgroundLayer(prior.value);
-      if (priorClass === 'hostile') {
-        needsConicStamp = true;
-        out.push(unsupportedMarker(prior.value));
-        continue;
-      }
+      // still become its paintable copy.
+      const priorClass = classifyBackgroundLayer(priorValue);
       if (priorClass === 'conic') {
-        const priorPaintable = paintableConicLayer(prior.value, vars);
+        const priorPaintable = paintableConicLayer(priorValue, vars);
         if (priorPaintable !== null) {
           // HOT3: already fully conic-stamped; skip the redundant re-stamp
           // pass (`attachConicParamsToLayersSkipping`).
@@ -883,50 +781,32 @@ export function adaptBackgroundLayersForPaint(layers, vars) {
           continue;
         }
         needsConicStamp = true;
-        out.push(unsupportedMarker(prior.value));
+        out.push(unsupportedMarker(priorValue));
         continue;
       }
-      const priorType = safeGet(prior.value, 'type');
-      if (priorType.ok && priorType.value === CONIC_PAINT_UNSUPPORTED_TYPE) needsConicStamp = true;
-      const priorRepeat = normalizeBackgroundRepeatEntry(prior.value);
+      const priorType = readProp(priorValue, 'type', 'layer.type read failed');
+      if (priorType === CONIC_PAINT_UNSUPPORTED_TYPE) needsConicStamp = true;
+      const priorRepeat = normalizeBackgroundRepeatEntry(priorValue);
       if (priorRepeat !== null) {
-        try {
-          out.push({ ...prior.value, backgroundRepeat: priorRepeat });
-          continue;
-        } catch {
-          // spread hostile: keep the original layer (flags stay readable
-          // through its own carrier fields)
-        }
+        out.push({ ...spreadLayer(priorValue), backgroundRepeat: priorRepeat });
+        continue;
       }
-      out.push(prior.value);
+      out.push(priorValue);
     }
   };
-  let needsConicStamp = false;
   for (let i = 0; i < length; i += 1) {
-    const layer = safeGet(layers, i);
-    if (!layer.ok) {
-      materialize(i);
-      needsConicStamp = true;
-      out.push({ type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
-      continue;
-    }
-    const classification = classifyBackgroundLayer(layer.value);
-    if (classification === 'hostile') {
-      materialize(i);
-      needsConicStamp = true;
-      out.push(unsupportedMarker(layer.value));
-      continue;
-    }
+    const layerValue = readProp(layers, i, 'layers entry read failed');
+    const classification = classifyBackgroundLayer(layerValue);
     if (classification === 'conic') {
       // M974: readable conic layers paint through M900; only a conic layer
-      // with no readable stops stays fail-closed as the marker.
-      const paintable = layer.value && typeof layer.value === 'object'
-        ? paintableConicLayer(layer.value, vars)
+      // with no stops stays as the unsupported grammar marker.
+      const paintable = layerValue && typeof layerValue === 'object'
+        ? paintableConicLayer(layerValue, vars)
         : null;
       if (paintable === null) {
         materialize(i);
         needsConicStamp = true;
-        out.push(unsupportedMarker(layer.value));
+        out.push(unsupportedMarker(layerValue));
         continue;
       }
       materialize(i);
@@ -935,26 +815,22 @@ export function adaptBackgroundLayersForPaint(layers, vars) {
       out.push(paintable);
       continue;
     }
-    if (layer.value && typeof layer.value === 'object') {
-      const typeRead = safeGet(layer.value, 'type');
-      if (typeRead.ok && typeRead.value === CONIC_PAINT_UNSUPPORTED_TYPE) needsConicStamp = true;
+    if (layerValue && typeof layerValue === 'object') {
+      const typeValue = readProp(layerValue, 'type', 'layer.type read failed');
+      if (typeValue === CONIC_PAINT_UNSUPPORTED_TYPE) needsConicStamp = true;
     }
     // M935: a non-conic layer carrying a repeat carrier is stamped with its
     // normalized flags (copy-on-write); layers without one keep the
     // by-reference fast path exactly as before.
-    const repeat = layer.value && typeof layer.value === 'object'
-      ? normalizeBackgroundRepeatEntry(layer.value)
+    const repeat = layerValue && typeof layerValue === 'object'
+      ? normalizeBackgroundRepeatEntry(layerValue)
       : null;
     if (repeat !== null) {
       materialize(i);
-      try {
-        out.push({ ...layer.value, backgroundRepeat: repeat });
-      } catch {
-        out.push(layer.value);
-      }
+      out.push({ ...spreadLayer(layerValue), backgroundRepeat: repeat });
       continue;
     }
-    if (out !== null) out.push(layer.value);
+    if (out !== null) out.push(layerValue);
   }
   return out === null
     ? layers
@@ -967,21 +843,19 @@ export function adaptBackgroundLayersForPaint(layers, vars) {
  * `adaptBackgroundLayersForPaint`. Records carrying no layer list, or a list
  * needing no rewrite, are returned by reference unchanged; rewritten records
  * are shallow copies with the alias removed so the unadapted alias can never
- * win downstream. A record that cannot even be inspected (throwing getters
- * during the copy) yields null (no extras), mirroring the runtime's
- * provider-error handling. Never throws.
+ * win downstream. Throwing getters or failed copies fail closed by throwing
+ * `BackgroundLayerAdapterError` (with `cause`).
  *
  * @param {*} extras
+ * @param {*} [vars]
  * @returns {*}
  */
 export function adaptBoxExtrasForPaint(extras, vars) {
-  if (!extras || typeof extras !== 'object' || safeIsArray(extras)) return extras;
-  const primary = safeGet(extras, 'backgroundLayers');
-  if (!primary.ok) return null;
-  const alias = safeGet(extras, 'background_layers');
-  if (!alias.ok) return null;
-  const primaryLayers = primary.value !== undefined && primary.value !== null ? primary.value : alias.value;
-  if (!safeIsArray(primaryLayers)) return extras;
+  if (!extras || typeof extras !== 'object' || readIsArray(extras, 'extras Array.isArray failed')) return extras;
+  const primaryValue = readProp(extras, 'backgroundLayers', 'extras.backgroundLayers read failed');
+  const aliasValue = readProp(extras, 'background_layers', 'extras.background_layers read failed');
+  const primaryLayers = primaryValue !== undefined && primaryValue !== null ? primaryValue : aliasValue;
+  if (!readIsArray(primaryLayers, 'backgroundLayers Array.isArray failed')) return extras;
   const adapted = adaptBackgroundLayersForPaint(primaryLayers, vars);
   if (adapted === primaryLayers) return extras;
   try {
@@ -989,7 +863,7 @@ export function adaptBoxExtrasForPaint(extras, vars) {
     delete copy.background_layers;
     copy.backgroundLayers = adapted;
     return copy;
-  } catch {
-    return null;
+  } catch (err) {
+    throw failClosed('BoxExtras copy failed', err);
   }
 }
