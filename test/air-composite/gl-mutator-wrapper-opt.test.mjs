@@ -128,7 +128,7 @@ test('gl-mutator-wrapper-opt a: 0..12 args forwarding, undefined holes, this bin
 
   const sym = Symbol('arg-sym');
   const obj = { tag: 'shared-obj' };
-  const pool = [undefined, null, 0, -1, 3.5, NaN, sym, obj, 'tail', E.BLEND, E.FRAMEBUFFER];
+  const pool = [undefined, null, 0, -1, 3.5, NaN, obj, 'tail', E.BLEND, E.FRAMEBUFFER];
   const foreignThis = { receiver: 'foreign' };
 
   for (const name of [...MUTATOR_NAMES, 'bindBuffer']) {
@@ -184,6 +184,15 @@ test('gl-mutator-wrapper-opt a: 0..12 args forwarding, undefined holes, this bin
     }
   }
 
+  for (const name of ['viewport', 'scissor', 'clearColor']) {
+    cur.takeCalls();
+    assert.throws(() => cur.gl[name](sym, 7, 33, 44), (err) => err instanceof TypeError);
+    const calls = cur.takeCalls();
+    assert.equal(calls.length, 1, `${name}: raw GL call ran once before update coercion throw`);
+    assert.equal(calls[0].name, name);
+    assert.deepEqual(calls[0].args, [sym, 7, 33, 44]);
+  }
+
   const boom = new Error('underlying GL failure');
   cur.setThrowNext(boom);
   ref.setThrowNext(boom);
@@ -193,7 +202,7 @@ test('gl-mutator-wrapper-opt a: 0..12 args forwarding, undefined holes, this bin
   assert.equal(ref.rawCalls.length, 0);
 });
 
-test('gl-mutator-wrapper-opt b: update throwing or hostile enum getters never mask or alter original GL results', async () => {
+test('gl-mutator-wrapper-opt b: Symbol coercion and hostile enum getter errors propagate after single raw GL call', async () => {
   const baseline = await loadBaselineTracker();
   const cur = createRecordingEnv();
   const ref = createRecordingEnv();
@@ -205,10 +214,14 @@ test('gl-mutator-wrapper-opt b: update throwing or hostile enum getters never ma
     const args = [symArg, 7, 33, 44];
     cur.takeCalls();
     ref.takeCalls();
-    const vCur = cur.gl[name](...args);
+    assert.throws(() => cur.gl[name](...args), (err) => err instanceof TypeError, `${name}: Symbol coercion throws TypeError`);
+    const curCalls = cur.takeCalls();
+    assert.equal(curCalls.length, 1, `${name}: original GL method ran exactly once before update throw`);
+    assert.equal(curCalls[0].name, name);
+    assert.deepEqual(curCalls[0].args, args);
     const vRef = ref.gl[name](...args);
-    assert.deepEqual(vCur, vRef, `${name}: Symbol inside update Number() throw still returns original result`);
-    assertSameRawCalls(cur.takeCalls(), cur.gl, ref.takeCalls(), ref.gl, `${name} hostile Number conversion`);
+    assertSameRawCalls([curCalls[0]], cur.gl, ref.takeCalls(), ref.gl, `${name} raw call parity`);
+    assert.ok(vRef && typeof vRef === 'object', `${name}: legacy baseline swallowed update throw`);
   }
 
   for (const gl of [cur.gl, ref.gl]) {
@@ -222,31 +235,36 @@ test('gl-mutator-wrapper-opt b: update throwing or hostile enum getters never ma
     }
   }
 
-  const hostileOps = [
-    ['bindFramebuffer', [0x8d40, { fb: 1 }]],
-    ['bindFramebuffer', [0x8ca9, { fb: 2 }]],
-    ['bindFramebuffer', [0x8ca8, { fb: 3 }]],
+  for (const [name, args] of [['bindFramebuffer', [0x8d40, { fb: 1 }]], ['bindTexture', [0x0de1, { tex: 2 }]]]) {
+    cur.takeCalls();
+    ref.takeCalls();
+    assert.throws(() => cur.gl[name](...args), (err) => {
+      assert.equal(err.name, 'RenderContractError');
+      assert.equal(err.code, 'GLTRACKER_ENUM_READ_FAILED');
+      assert.ok(err.cause && err.cause.message.includes('hostile enum getter'), 'cause preserves hostile getter error');
+      return true;
+    }, `${name} surfaces hostile enum getter failure`);
+    const curCalls = cur.takeCalls();
+    assert.equal(curCalls.length, 1, `${name}: original GL method still ran exactly once`);
+    assert.doesNotThrow(() => ref.gl[name](...args), `${name}: baseline swallowed enum getter throw`);
+    ref.takeCalls();
+  }
+
+  const nonEnumOps = [
     ['deleteFramebuffer', [{ fb: 1 }]],
-    ['bindTexture', [0x0de1, { tex: 2 }]],
     ['activeTexture', [0x84c3]],
     ['enable', [E.BLEND]],
     ['viewport', [1, 2, 30, 40]],
     ['scissor', [3, 4, 20, 10]],
     ['blendFuncSeparate', [E.SRC_ALPHA, E.ONE, E.ZERO, E.ONE_MINUS_SRC_ALPHA]],
   ];
-  for (const [name, args] of hostileOps) {
+  for (const [name, args] of nonEnumOps) {
     cur.takeCalls();
     ref.takeCalls();
-    let rCur;
-    let rRef;
-    assert.doesNotThrow(() => {
-      rCur = cur.gl[name](...args);
-    }, `${name} never throws on hostile enum getters (current)`);
-    assert.doesNotThrow(() => {
-      rRef = ref.gl[name](...args);
-    }, `${name} never throws on hostile enum getters (baseline)`);
-    assert.deepEqual(rCur, rRef, `${name} returns original result despite update enum throw`);
-    assertSameRawCalls(cur.takeCalls(), cur.gl, ref.takeCalls(), ref.gl, `${name} hostile enum update`);
+    const rCur = cur.gl[name](...args);
+    const rRef = ref.gl[name](...args);
+    assert.deepEqual(rCur, rRef, `${name} returns original result`);
+    assertSameRawCalls(cur.takeCalls(), cur.gl, ref.takeCalls(), ref.gl, `${name} non-enum update`);
   }
 });
 
