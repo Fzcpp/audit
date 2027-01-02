@@ -155,6 +155,10 @@ function isPrimitiveRaw(raw) {
 }
 
 function positiveFiniteOrZero(raw) {
+  if (typeof raw === 'number') {
+    return raw > 0 && raw < Infinity ? raw : 0;
+  }
+  if (raw === undefined) return 0;
   let n;
   try {
     n = Number(raw);
@@ -448,11 +452,131 @@ export function getSafeAreaInset(env, edgeOrName) {
   return readSafeAreaInset(env, edge);
 }
 
-export function getSafeAreaInsets(env) {
+// Fast raw reader for plain objects (`Object.prototype` / null prototype). The
+// top-level camel/kebab slot is read first and only verified as an own
+// property when it carried a value, so the common viewport without any
+// safe-area slots costs four plain property reads per edge and zero `hasOwn`
+// calls. Nested containers keep the exact baseline order (own-check before
+// value read); any throwing getter/trap escapes to the baseline slow path in
+// `getSafeAreaInsets`. Inherited top-level accessors on non-plain prototypes
+// never reach this reader (see `getSafeAreaInsets`).
+function readEdgePlain(env, edge, camel, kebab) {
+  let v = env[camel];
+  if (v !== undefined && hasOwnPropertyFn.call(env, camel)) return v;
+  v = env[kebab];
+  if (v !== undefined && hasOwnPropertyFn.call(env, kebab)) return v;
+  const sai = readProp(env, 'safeAreaInsets');
+  if (sai && typeof sai === 'object' && hasOwnPropertyFn.call(sai, edge)) {
+    v = readProp(sai, edge);
+    if (v !== undefined) return v;
+  }
+  const sa = readProp(env, 'safeArea');
+  if (sa && typeof sa === 'object') {
+    if (hasOwnPropertyFn.call(sa, edge)) {
+      v = readProp(sa, edge);
+      if (v !== undefined) return v;
+    }
+    if (hasOwnPropertyFn.call(sa, kebab)) {
+      v = readProp(sa, kebab);
+      if (v !== undefined) return v;
+    }
+  }
+  const nestedEnv = readProp(env, 'env');
+  if (nestedEnv && typeof nestedEnv === 'object') {
+    if (hasOwnPropertyFn.call(nestedEnv, camel)) {
+      v = readProp(nestedEnv, camel);
+      if (v !== undefined) return v;
+    }
+    if (hasOwnPropertyFn.call(nestedEnv, kebab)) {
+      v = readProp(nestedEnv, kebab);
+      if (v !== undefined) return v;
+    }
+    const nestedSai = readProp(nestedEnv, 'safeAreaInsets');
+    if (nestedSai && typeof nestedSai === 'object' && hasOwnPropertyFn.call(nestedSai, edge)) {
+      v = readProp(nestedSai, edge);
+      if (v !== undefined) return v;
+    }
+    const nestedSa = readProp(nestedEnv, 'safeArea');
+    if (nestedSa && typeof nestedSa === 'object') {
+      if (hasOwnPropertyFn.call(nestedSa, edge)) {
+        v = readProp(nestedSa, edge);
+        if (v !== undefined) return v;
+      }
+      if (hasOwnPropertyFn.call(nestedSa, kebab)) {
+        v = readProp(nestedSa, kebab);
+        if (v !== undefined) return v;
+      }
+    }
+  }
+  return undefined;
+}
+
+// Own-check-first reader for non-plain env objects (class instances with own
+// accessor properties such as EnvState). Mirrors the baseline lookup order so
+// inherited accessors are never invoked; throws escape to the slow path.
+function readEdgeOwn(env, edge, camel, kebab) {
+  if (hasOwnPropertyFn.call(env, camel)) {
+    const v = env[camel];
+    if (v !== undefined) return v;
+  }
+  if (hasOwnPropertyFn.call(env, kebab)) {
+    const v = env[kebab];
+    if (v !== undefined) return v;
+  }
+  const sai = env.safeAreaInsets;
+  if (sai && typeof sai === 'object' && hasOwnPropertyFn.call(sai, edge)) {
+    const v = sai[edge];
+    if (v !== undefined) return v;
+  }
+  const sa = env.safeArea;
+  if (sa && typeof sa === 'object') {
+    if (hasOwnPropertyFn.call(sa, edge)) {
+      const v = sa[edge];
+      if (v !== undefined) return v;
+    }
+    if (hasOwnPropertyFn.call(sa, kebab)) {
+      const v = sa[kebab];
+      if (v !== undefined) return v;
+    }
+  }
+  const nestedEnv = env.env;
+  if (nestedEnv && typeof nestedEnv === 'object') {
+    if (hasOwnPropertyFn.call(nestedEnv, camel)) {
+      const v = nestedEnv[camel];
+      if (v !== undefined) return v;
+    }
+    if (hasOwnPropertyFn.call(nestedEnv, kebab)) {
+      const v = nestedEnv[kebab];
+      if (v !== undefined) return v;
+    }
+    const nestedSai = nestedEnv.safeAreaInsets;
+    if (nestedSai && typeof nestedSai === 'object' && hasOwnPropertyFn.call(nestedSai, edge)) {
+      const v = nestedSai[edge];
+      if (v !== undefined) return v;
+    }
+    const nestedSa = nestedEnv.safeArea;
+    if (nestedSa && typeof nestedSa === 'object') {
+      if (hasOwnPropertyFn.call(nestedSa, edge)) {
+        const v = nestedSa[edge];
+        if (v !== undefined) return v;
+      }
+      if (hasOwnPropertyFn.call(nestedSa, kebab)) {
+        const v = nestedSa[kebab];
+        if (v !== undefined) return v;
+      }
+    }
+  }
+  return undefined;
+}
+
+// Exact baseline (pre-optimization) implementation, kept as the fallback for
+// hostile getters / proxy traps that throw inside the fast reader.
+function getSafeAreaInsetsSlow(env) {
   if (!env || typeof env !== 'object') return ZERO_INSETS;
-  if (safeAreaPassDepth > 0 && safeAreaInsetsPassCache) {
-    const passHit = safeAreaInsetsPassCache.get(env);
-    if (passHit) return passHit.out;
+  const passCache = safeAreaInsetsPassCache;
+  if (passCache !== null) {
+    const passHit = passCache.get(env);
+    if (passHit !== undefined) return passHit;
   }
   const rawTop = readEdgeRawSource(env, 'top');
   const rawRight = readEdgeRawSource(env, 'right');
@@ -465,15 +589,7 @@ export function getSafeAreaInsets(env) {
   if (cached && allPrimitive
     && cached.rawTop === rawTop && cached.rawRight === rawRight
     && cached.rawBottom === rawBottom && cached.rawLeft === rawLeft) {
-    if (safeAreaPassDepth > 0 && safeAreaInsetsPassCache) {
-      safeAreaInsetsPassCache.set(env, {
-        rawTop,
-        rawRight,
-        rawBottom,
-        rawLeft,
-        out: cached.out,
-      });
-    }
+    if (passCache !== null) passCache.set(env, cached.out);
     return cached.out;
   }
 
@@ -486,15 +602,63 @@ export function getSafeAreaInsets(env) {
   if (allPrimitive) {
     insetsMemo.set(env, { rawTop, rawRight, rawBottom, rawLeft, out });
   }
-  if (safeAreaPassDepth > 0 && safeAreaInsetsPassCache) {
-    safeAreaInsetsPassCache.set(env, {
-      rawTop,
-      rawRight,
-      rawBottom,
-      rawLeft,
-      out,
-    });
+  if (passCache !== null) passCache.set(env, out);
+  return out;
+}
+
+export function getSafeAreaInsets(env) {
+  if (!env || typeof env !== 'object') return ZERO_INSETS;
+  // The pass cache is non-null exactly while a pass scope is active
+  // (`beginSafeAreaPass` allocates on 0 -> 1, `endSafeAreaPass` nulls on
+  // 1 -> 0); it stores the frozen result directly, so a pass hit is one
+  // WeakMap lookup and returns the same object identity as the outer memo.
+  const passCache = safeAreaInsetsPassCache;
+  if (passCache !== null) {
+    const passHit = passCache.get(env);
+    if (passHit !== undefined) return passHit;
   }
+  let rawTop, rawRight, rawBottom, rawLeft;
+  try {
+    const proto = Object.getPrototypeOf(env);
+    if (proto === Object.prototype || proto === null) {
+      rawTop = readEdgePlain(env, 'top', 'safeAreaInsetTop', 'safe-area-inset-top');
+      rawRight = readEdgePlain(env, 'right', 'safeAreaInsetRight', 'safe-area-inset-right');
+      rawBottom = readEdgePlain(env, 'bottom', 'safeAreaInsetBottom', 'safe-area-inset-bottom');
+      rawLeft = readEdgePlain(env, 'left', 'safeAreaInsetLeft', 'safe-area-inset-left');
+    } else {
+      rawTop = readEdgeOwn(env, 'top', 'safeAreaInsetTop', 'safe-area-inset-top');
+      rawRight = readEdgeOwn(env, 'right', 'safeAreaInsetRight', 'safe-area-inset-right');
+      rawBottom = readEdgeOwn(env, 'bottom', 'safeAreaInsetBottom', 'safe-area-inset-bottom');
+      rawLeft = readEdgeOwn(env, 'left', 'safeAreaInsetLeft', 'safe-area-inset-left');
+    }
+  } catch {
+    return getSafeAreaInsetsSlow(env);
+  }
+
+  // Cached entries only ever hold all-primitive raws (stored below under
+  // `allPrimitive`), so a primitive-cached raw can only be `===` to the same
+  // primitive current value; the four scalar compares alone are a sound hit
+  // test and never rebuild the result object.
+  const cached = insetsMemo.get(env);
+  if (cached !== undefined
+    && cached.rawTop === rawTop && cached.rawRight === rawRight
+    && cached.rawBottom === rawBottom && cached.rawLeft === rawLeft) {
+    if (passCache !== null) passCache.set(env, cached.out);
+    return cached.out;
+  }
+
+  const allPrimitive = isPrimitiveRaw(rawTop) && isPrimitiveRaw(rawRight)
+    && isPrimitiveRaw(rawBottom) && isPrimitiveRaw(rawLeft);
+  const out = Object.freeze({
+    top: positiveFiniteOrZero(rawTop),
+    right: positiveFiniteOrZero(rawRight),
+    bottom: positiveFiniteOrZero(rawBottom),
+    left: positiveFiniteOrZero(rawLeft),
+  });
+  if (allPrimitive) {
+    insetsMemo.set(env, { rawTop, rawRight, rawBottom, rawLeft, out });
+  }
+  if (passCache !== null) passCache.set(env, out);
   return out;
 }
 
