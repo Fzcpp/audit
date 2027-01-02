@@ -89,6 +89,7 @@ function makeKhrMockGl() {
     attachShader(p, s) { p.shaders.push(s); }, linkProgram() {},
     getExtension: (name) => (name === 'KHR_parallel_shader_compile' ? { COMPLETION_STATUS_KHR: COMPLETION } : null),
     getProgramParameter: () => true,
+    getShaderParameter: () => true,
     getUniformLocation: () => ({}), useProgram() {}, uniform1i() {},
     deleteShader() {}, deleteProgram() {},
   };

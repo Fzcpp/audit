@@ -578,7 +578,7 @@ test('c) ADR-037 fail-closed: retained bridge absent or failing (missing KHR) ne
     const noExt = makeCompositeMockGL({ hasExtension: false });
     assert.throws(
       () => bridge.startRetainedCompositePrewarm(noExt.gl),
-      (err) => err && err.name === 'RetainedPrewarmError' && err.code === 'RETAINED_PREWARM_FAILED',
+      (err) => err && err.name === 'CompositePrewarmError' && err.code === 'COMPOSITE_PREWARM_KHR_UNAVAILABLE',
     );
     assert.equal(noExt.createdPrograms.length, 0, 'no GL programs created without KHR extension');
     assert.equal(noExt.env.state.programs.size, 0, 'zero leaked programs');
@@ -598,7 +598,8 @@ test('c) ADR-037 fail-closed: retained bridge absent or failing (missing KHR) ne
       restore2();
     }
     assert.equal(adapter2.ready, false, 'boot fails closed when KHR extension missing');
-    assert.equal(adapter2.error && adapter2.error.code, 'RETAINED_PREWARM_FAILED');
+    assert.equal(adapter2.error && adapter2.error.name, 'CompositePrewarmError');
+    assert.equal(adapter2.error && adapter2.error.code, 'COMPOSITE_PREWARM_KHR_UNAVAILABLE');
     assert.equal(noExtBootM.env.callsTo('linkProgram').length, 0, 'missing KHR never falls back into legacy duplicate posts');
     assert.equal(noExtBootM.createdPrograms.length, 0);
     assert.equal(noExtBootM.timers.pendingCount(), 0);
