@@ -340,3 +340,47 @@ test('M953 non-cacheable raw fields never serve stale cached results', () => {
     assert.deepEqual(actual, expected, `stateful pointer round ${i}`);
   }
 });
+
+test('M953 null media fields keep identity cache warm hit and read null-returning getters at most once per call', () => {
+  const options = {
+    viewport: {
+      width: 800,
+      height: 600,
+      pointer: null,
+      aspectRatio: null,
+      env: { 'prefers-reduced-motion': null },
+    },
+  };
+  const first = normalizeResolverViewport(options);
+  assertParity(options, 'null media fields first call');
+  for (let i = 0; i < 5; i += 1) {
+    const out = normalizeResolverViewport(options);
+    assert.strictEqual(out, first, `null fields warm call #${i} returns identical identityEntry.result`);
+  }
+
+  let pointerReads = 0;
+  let aspectReads = 0;
+  const getterVp = { width: 810, height: 610 };
+  Object.defineProperty(getterVp, 'pointer', {
+    configurable: true,
+    get() { pointerReads += 1; return null; },
+  });
+  Object.defineProperty(getterVp, 'aspectRatio', {
+    configurable: true,
+    get() { aspectReads += 1; return null; },
+  });
+  const getterOpts = { viewport: getterVp };
+  const warm = normalizeResolverViewport(getterOpts);
+  assertParity(getterOpts, 'null-returning getters first warm check');
+  for (const expected of [warm]) {
+    pointerReads = 0;
+    aspectReads = 0;
+    for (let i = 0; i < 5; i += 1) {
+      assert.strictEqual(normalizeResolverViewport(getterOpts), expected, `getter null warm call #${i}`);
+    }
+  }
+  assert.equal(pointerReads <= 5, true, `pointer getter read ${pointerReads} times across 5 warm calls (max 1 per call)`);
+  assert.equal(aspectReads <= 5, true, `aspectRatio getter read ${aspectReads} times across 5 warm calls (max 1 per call)`);
+  assert.equal(pointerReads, 5, 'pointer getter read exactly once per warm hit');
+  assert.equal(aspectReads, 5, 'aspectRatio getter read exactly once per warm hit');
+});

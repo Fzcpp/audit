@@ -263,14 +263,11 @@ function isCacheableRawField(value) {
 }
 
 function sameRawField(a, b) {
-  if (a === b) {
-    return a !== null && typeof a !== 'object' && typeof a !== 'function';
-  }
-  if (a === null || b === null) return false;
+  if (a === null || b === null) return a === b;
   if (typeof a === 'object' || typeof b === 'object' || typeof a === 'function' || typeof b === 'function') {
     return false;
   }
-  return a !== a && b !== b;
+  return a === b || (a !== a && b !== b);
 }
 
 function compareRawFrom(prevRaw, viewport, nestedEnv, nestedMedia, envSource, mediaSource) {
