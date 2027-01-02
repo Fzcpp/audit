@@ -683,6 +683,46 @@ function familyListMemoStore(map, key, value) {
   parseMemoStats.familyList.size = familyStringListMemo.size + familyArrayListMemo.size;
 }
 
+// Single-pass depth-0 array tag identical to `memoTag(value)` for arrays, computing string tag
+// lengths arithmetically so string elements never allocate intermediate `s<len>:<item>` strings.
+function familyArrayMemoTag(value) {
+  let length;
+  let out;
+  try {
+    length = value.length;
+    if (!Number.isSafeInteger(length) || length < 0) return null;
+    out = `a${length}:`;
+    for (let i = 0; i < length; i += 1) {
+      const item = value[i];
+      if (typeof item === 'string') {
+        const len = item.length;
+        out += `${len + tagLengthOf(len) + 2}#s${len}:${item}`;
+        continue;
+      }
+      if (item === null) out += '1#l';
+      else {
+        const type = typeof item;
+        if (type === 'number') {
+          const tag = `n:${item}`;
+          out += `${tag.length}#${tag}`;
+        } else if (type === 'boolean') out += item ? '2#b1' : '2#b0';
+        else if (type === 'undefined') out += '1#u';
+        else if (type === 'bigint') {
+          const tag = `g:${item}`;
+          out += `${tag.length}#${tag}`;
+        } else if (type === 'object') {
+          const tag = memoTag(item, 1);
+          if (tag === null) return null;
+          out += `${tag.length}#${tag}`;
+        } else return null;
+      }
+    }
+  } catch (_tagError) {
+    return null;
+  }
+  return out;
+}
+
 // Normalize a CSS font-family string / name array into `{ names, css }` (ordered names plus the
 // canonical complete CSS list string), or null when no family name is present.
 export function parseFamilyListInput(value) {
@@ -703,8 +743,7 @@ export function parseFamilyListInput(value) {
     return result;
   }
   if (isArrayValue(value)) {
-    const tag = memoTag(value);
-    const key = tag !== null ? tag : null;
+    const key = familyArrayMemoTag(value);
     if (key !== null) {
       const cached = familyArrayListMemo.get(key);
       if (cached !== undefined) {
@@ -1309,14 +1348,53 @@ const DESCRIPTOR_STYLE_KEYS = Object.freeze([
 ]);
 const descriptorMemo = new Map();
 
+function tagLengthOf(tagLength) {
+  return tagLength < 10 ? 1 : tagLength < 100 ? 2 : tagLength < 1000 ? 3 : String(tagLength).length;
+}
+
 function descriptorFingerprint(style, defaultFamily, defaultSizePx) {
   if (!style || typeof style !== 'object') return null;
-  const familyTag = memoTag(defaultFamily);
-  const sizeTag = memoTag(defaultSizePx);
-  if (familyTag === null || sizeTag === null) return null;
-  const fields = readStyleFieldsForMemo(style, DESCRIPTOR_STYLE_KEYS);
-  if (fields === null) return null;
-  return `${familyTag.length}#${familyTag}|${sizeTag.length}#${sizeTag}|${fields}`;
+  let familyPart;
+  if (typeof defaultFamily === 'string') {
+    const len = defaultFamily.length;
+    familyPart = `${len + tagLengthOf(len) + 2}#s${len}:${defaultFamily}|`;
+  } else {
+    const familyTag = memoTag(defaultFamily);
+    if (familyTag === null) return null;
+    familyPart = `${familyTag.length}#${familyTag}|`;
+  }
+  let sizePart;
+  if (typeof defaultSizePx === 'number') {
+    const num = String(defaultSizePx);
+    sizePart = `${num.length + 2}#n:${num}|`;
+  } else {
+    const sizeTag = memoTag(defaultSizePx);
+    if (sizeTag === null) return null;
+    sizePart = `${sizeTag.length}#${sizeTag}|`;
+  }
+  let out = `${familyPart}${sizePart}`;
+  try {
+    for (let i = 0; i < DESCRIPTOR_STYLE_KEYS.length; i += 1) {
+      const key = DESCRIPTOR_STYLE_KEYS[i];
+      const raw = style[key];
+      if (raw === undefined) continue;
+      if (typeof raw === 'string') {
+        const len = raw.length;
+        out += `${key}=${len + tagLengthOf(len) + 2}#s${len}:${raw};`;
+        continue;
+      }
+      if (raw === null) {
+        out += `${key}=1#l;`;
+        continue;
+      }
+      const tag = memoTag(raw);
+      if (tag === null) return null;
+      out += `${key}=${tag.length}#${tag};`;
+    }
+  } catch (_readError) {
+    return null;
+  }
+  return out;
 }
 
 // Identity-keyed outer cache for descriptorMemoEntry: reuses the precomputed `{ spec, fingerprint }`
@@ -1617,7 +1695,7 @@ function computeDescriptorMemoEntry(style, defaultFamily, defaultSizePx) {
     const computed = computeFontDescriptorFromStyle(style, defaultFamily, defaultSizePx);
     const stored = Object.freeze({
       ...computed,
-      familyList: computed.familyList === null ? null : Object.freeze(computed.familyList.slice()),
+      familyList: computed.familyList === null ? null : Object.freeze(computed.familyList),
     });
     const entry = { spec: stored, fingerprint };
     memoStoreBounded(descriptorMemo, fingerprint, entry, PARSE_MEMO_LIMIT);
