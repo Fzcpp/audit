@@ -901,20 +901,6 @@ export function createLayoutEngine(options = {}) {
     }
     return out;
   }
-  const NODE_EXTRA_KEYS = [
-    'pseudoAspectRatio', 'aspectRatio', 'pseudoVerticalAlign', 'verticalAlign',
-    'pseudoMarginAuto', 'textOverflow', 'text-overflow',
-    'alignSelf', 'alignContent', 'order', 'tableStyle',
-    'tableLayout', 'table-layout', 'borderCollapse', 'border-collapse', 'borderSpacing',
-    'border-spacing', 'captionSide', 'caption-side', 'emptyCells', 'empty-cells',
-    'naturalWidth', 'naturalHeight',
-    'colSpan', 'colspan', 'columnSpan', 'COLSPAN', 'rowSpan', 'rowspan', 'ROWSPAN', 'span', 'SPAN',
-    'viewBox',
-  ];
-  const SVG_ATTR_NAMES = ['viewbox', 'width', 'height'];
-  const SPAN_ATTR_NAMES = ['colspan', 'rowspan', 'colSpan', 'rowSpan', 'span'];
-  const SPAN_MAP_KEYS = ['colspan', 'colSpan', 'rowspan', 'rowSpan', 'span'];
-  const AT_KEYS = NODE_EXTRA_KEYS.map((k) => '@' + k);
   const nodeStylePartsMemo = new WeakMap();
 
   function buildNodeSourceSeg(src, start, end) {
@@ -1069,38 +1055,313 @@ export function createLayoutEngine(options = {}) {
 
   function styleFieldsOfNodeExtras(node, parts) {
     const arrSink = Array.isArray(parts);
-    for (let i = 0, n = NODE_EXTRA_KEYS.length; i < n; i++) {
-      const raw = node[NODE_EXTRA_KEYS[i]];
-      if (raw == null || raw === '') continue;
-      const t = typeof raw;
-      let v;
-      if (t === 'string' || t === 'number' || t === 'boolean') v = raw;
-      else v = scalarValue(raw, 3);
+    let raw, v, s;
+    raw = node.pseudoAspectRatio;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
       if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push(AT_KEYS[i], v);
-        else cmpPush2(parts, AT_KEYS[i], v);
+        if (arrSink) parts.push('@pseudoAspectRatio', v);
+        else cmpPush2(parts, '@pseudoAspectRatio', v);
+      }
+    }
+    raw = node.aspectRatio;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@aspectRatio', v);
+        else cmpPush2(parts, '@aspectRatio', v);
+      }
+    }
+    raw = node.pseudoVerticalAlign;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@pseudoVerticalAlign', v);
+        else cmpPush2(parts, '@pseudoVerticalAlign', v);
+      }
+    }
+    raw = node.verticalAlign;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@verticalAlign', v);
+        else cmpPush2(parts, '@verticalAlign', v);
+      }
+    }
+    raw = node.pseudoMarginAuto;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@pseudoMarginAuto', v);
+        else cmpPush2(parts, '@pseudoMarginAuto', v);
+      }
+    }
+    raw = node.textOverflow;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@textOverflow', v);
+        else cmpPush2(parts, '@textOverflow', v);
+      }
+    }
+    raw = node['text-overflow'];
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@text-overflow', v);
+        else cmpPush2(parts, '@text-overflow', v);
+      }
+    }
+    raw = node.alignSelf;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@alignSelf', v);
+        else cmpPush2(parts, '@alignSelf', v);
+      }
+    }
+    raw = node.alignContent;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@alignContent', v);
+        else cmpPush2(parts, '@alignContent', v);
+      }
+    }
+    raw = node.order;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@order', v);
+        else cmpPush2(parts, '@order', v);
+      }
+    }
+    raw = node.tableStyle;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@tableStyle', v);
+        else cmpPush2(parts, '@tableStyle', v);
+      }
+    }
+    raw = node.tableLayout;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@tableLayout', v);
+        else cmpPush2(parts, '@tableLayout', v);
+      }
+    }
+    raw = node['table-layout'];
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@table-layout', v);
+        else cmpPush2(parts, '@table-layout', v);
+      }
+    }
+    raw = node.borderCollapse;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@borderCollapse', v);
+        else cmpPush2(parts, '@borderCollapse', v);
+      }
+    }
+    raw = node['border-collapse'];
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@border-collapse', v);
+        else cmpPush2(parts, '@border-collapse', v);
+      }
+    }
+    raw = node.borderSpacing;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@borderSpacing', v);
+        else cmpPush2(parts, '@borderSpacing', v);
+      }
+    }
+    raw = node['border-spacing'];
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@border-spacing', v);
+        else cmpPush2(parts, '@border-spacing', v);
+      }
+    }
+    raw = node.captionSide;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@captionSide', v);
+        else cmpPush2(parts, '@captionSide', v);
+      }
+    }
+    raw = node['caption-side'];
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@caption-side', v);
+        else cmpPush2(parts, '@caption-side', v);
+      }
+    }
+    raw = node.emptyCells;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@emptyCells', v);
+        else cmpPush2(parts, '@emptyCells', v);
+      }
+    }
+    raw = node['empty-cells'];
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@empty-cells', v);
+        else cmpPush2(parts, '@empty-cells', v);
+      }
+    }
+    raw = node.naturalWidth;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@naturalWidth', v);
+        else cmpPush2(parts, '@naturalWidth', v);
+      }
+    }
+    raw = node.naturalHeight;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@naturalHeight', v);
+        else cmpPush2(parts, '@naturalHeight', v);
+      }
+    }
+    raw = node.colSpan;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@colSpan', v);
+        else cmpPush2(parts, '@colSpan', v);
+      }
+    }
+    raw = node.colspan;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@colspan', v);
+        else cmpPush2(parts, '@colspan', v);
+      }
+    }
+    raw = node.columnSpan;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@columnSpan', v);
+        else cmpPush2(parts, '@columnSpan', v);
+      }
+    }
+    raw = node.COLSPAN;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@COLSPAN', v);
+        else cmpPush2(parts, '@COLSPAN', v);
+      }
+    }
+    raw = node.rowSpan;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@rowSpan', v);
+        else cmpPush2(parts, '@rowSpan', v);
+      }
+    }
+    raw = node.rowspan;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@rowspan', v);
+        else cmpPush2(parts, '@rowspan', v);
+      }
+    }
+    raw = node.ROWSPAN;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@ROWSPAN', v);
+        else cmpPush2(parts, '@ROWSPAN', v);
+      }
+    }
+    raw = node.span;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@span', v);
+        else cmpPush2(parts, '@span', v);
+      }
+    }
+    raw = node.SPAN;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@SPAN', v);
+        else cmpPush2(parts, '@SPAN', v);
+      }
+    }
+    raw = node.viewBox;
+    if (raw != null && raw !== '') {
+      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('@viewBox', v);
+        else cmpPush2(parts, '@viewBox', v);
       }
     }
     const tag = node._tagLower || node.tagName || node.tag || node.localName || node.nodeName;
     const isSvg = isSvgTag(tag);
     const hasGetAttr = typeof node.getAttribute === 'function';
     if (isSvg && hasGetAttr) {
-      for (let i = 0, n = SVG_ATTR_NAMES.length; i < n; i++) {
-        const name = SVG_ATTR_NAMES[i];
-        const v = node.getAttribute(name);
-        const s = v == null ? '' : String(v);
-        if (arrSink) parts.push(name, s);
-        else cmpPush2(parts, name, s);
-      }
+      v = node.getAttribute('viewbox');
+      s = v == null ? '' : String(v);
+      if (arrSink) parts.push('viewbox', s);
+      else cmpPush2(parts, 'viewbox', s);
+      v = node.getAttribute('width');
+      s = v == null ? '' : String(v);
+      if (arrSink) parts.push('width', s);
+      else cmpPush2(parts, 'width', s);
+      v = node.getAttribute('height');
+      s = v == null ? '' : String(v);
+      if (arrSink) parts.push('height', s);
+      else cmpPush2(parts, 'height', s);
     }
     if (hasGetAttr) {
-      for (let i = 0, n = SPAN_ATTR_NAMES.length; i < n; i++) {
-        const name = SPAN_ATTR_NAMES[i];
-        const v = node.getAttribute(name);
-        if (v !== null && v !== undefined && v !== '') {
-          if (arrSink) parts.push(name, v);
-          else cmpPush2(parts, name, v);
-        }
+      v = node.getAttribute('colspan');
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('colspan', v);
+        else cmpPush2(parts, 'colspan', v);
+      }
+      v = node.getAttribute('rowspan');
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('rowspan', v);
+        else cmpPush2(parts, 'rowspan', v);
+      }
+      v = node.getAttribute('colSpan');
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('colSpan', v);
+        else cmpPush2(parts, 'colSpan', v);
+      }
+      v = node.getAttribute('rowSpan');
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('rowSpan', v);
+        else cmpPush2(parts, 'rowSpan', v);
+      }
+      v = node.getAttribute('span');
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push('span', v);
+        else cmpPush2(parts, 'span', v);
       }
     }
     if (isSvg) {
@@ -1111,17 +1372,68 @@ export function createLayoutEngine(options = {}) {
     }
     const am = node.attributes;
     const am2 = node._attrs;
-    for (let m = 0, n = SPAN_MAP_KEYS.length; m < n; m++) {
-      const k = SPAN_MAP_KEYS[m];
-      const v1 = am instanceof Map ? am.get(k) : am && typeof am === 'object' ? am[k] : undefined;
-      const v2 = am2 instanceof Map ? am2.get(k) : am2 && typeof am2 === 'object' ? am2[k] : undefined;
+    const amIsMap = am instanceof Map;
+    const amIsObj = !amIsMap && am !== null && typeof am === 'object';
+    const am2IsMap = am2 instanceof Map;
+    const am2IsObj = !am2IsMap && am2 !== null && typeof am2 === 'object';
+    {
+      const v1 = amIsMap ? am.get('colspan') : amIsObj ? am['colspan'] : undefined;
+      const v2 = am2IsMap ? am2.get('colspan') : am2IsObj ? am2['colspan'] : undefined;
       if (v1 !== undefined && v1 !== null && v1 !== '') {
-        if (arrSink) parts.push('#m1', k, v1);
-        else cmpPush3(parts, '#m1', k, v1);
+        if (arrSink) parts.push('#m1', 'colspan', v1);
+        else cmpPush3(parts, '#m1', 'colspan', v1);
       }
       if (v2 !== undefined && v2 !== null && v2 !== '') {
-        if (arrSink) parts.push('#m2', k, v2);
-        else cmpPush3(parts, '#m2', k, v2);
+        if (arrSink) parts.push('#m2', 'colspan', v2);
+        else cmpPush3(parts, '#m2', 'colspan', v2);
+      }
+    }
+    {
+      const v1 = amIsMap ? am.get('colSpan') : amIsObj ? am['colSpan'] : undefined;
+      const v2 = am2IsMap ? am2.get('colSpan') : am2IsObj ? am2['colSpan'] : undefined;
+      if (v1 !== undefined && v1 !== null && v1 !== '') {
+        if (arrSink) parts.push('#m1', 'colSpan', v1);
+        else cmpPush3(parts, '#m1', 'colSpan', v1);
+      }
+      if (v2 !== undefined && v2 !== null && v2 !== '') {
+        if (arrSink) parts.push('#m2', 'colSpan', v2);
+        else cmpPush3(parts, '#m2', 'colSpan', v2);
+      }
+    }
+    {
+      const v1 = amIsMap ? am.get('rowspan') : amIsObj ? am['rowspan'] : undefined;
+      const v2 = am2IsMap ? am2.get('rowspan') : am2IsObj ? am2['rowspan'] : undefined;
+      if (v1 !== undefined && v1 !== null && v1 !== '') {
+        if (arrSink) parts.push('#m1', 'rowspan', v1);
+        else cmpPush3(parts, '#m1', 'rowspan', v1);
+      }
+      if (v2 !== undefined && v2 !== null && v2 !== '') {
+        if (arrSink) parts.push('#m2', 'rowspan', v2);
+        else cmpPush3(parts, '#m2', 'rowspan', v2);
+      }
+    }
+    {
+      const v1 = amIsMap ? am.get('rowSpan') : amIsObj ? am['rowSpan'] : undefined;
+      const v2 = am2IsMap ? am2.get('rowSpan') : am2IsObj ? am2['rowSpan'] : undefined;
+      if (v1 !== undefined && v1 !== null && v1 !== '') {
+        if (arrSink) parts.push('#m1', 'rowSpan', v1);
+        else cmpPush3(parts, '#m1', 'rowSpan', v1);
+      }
+      if (v2 !== undefined && v2 !== null && v2 !== '') {
+        if (arrSink) parts.push('#m2', 'rowSpan', v2);
+        else cmpPush3(parts, '#m2', 'rowSpan', v2);
+      }
+    }
+    {
+      const v1 = amIsMap ? am.get('span') : amIsObj ? am['span'] : undefined;
+      const v2 = am2IsMap ? am2.get('span') : am2IsObj ? am2['span'] : undefined;
+      if (v1 !== undefined && v1 !== null && v1 !== '') {
+        if (arrSink) parts.push('#m1', 'span', v1);
+        else cmpPush3(parts, '#m1', 'span', v1);
+      }
+      if (v2 !== undefined && v2 !== null && v2 !== '') {
+        if (arrSink) parts.push('#m2', 'span', v2);
+        else cmpPush3(parts, '#m2', 'span', v2);
       }
     }
     return parts;
@@ -1362,7 +1674,6 @@ export function createLayoutEngine(options = {}) {
   // Never stores external out/offset; hits verify all 128 (w[i] >>> 0) words before
   // writing outWords sequentially into out[offset..offset+127].
   const v2WordsFillCache = new WeakMap();
-  const V2_FILL_INVALID = new Uint32Array(V2_WORDS).fill(0xffffffff);
   function fillV2Words(out, offset, record) {
     // Mirrors rust-layout readV2Words acceptance: Uint32Array / {u32} /
     // ArrayBuffer / other integer views passing the rev 0 / 1 / 2 / 3 schema
@@ -1372,7 +1683,7 @@ export function createLayoutEngine(options = {}) {
     const bulkOut = out instanceof Uint32Array
       && offset >= 0 && offset + V2_WORDS <= out.length;
     if (!record || typeof record !== 'object') {
-      if (bulkOut) out.set(V2_FILL_INVALID, offset);
+      if (bulkOut) out.fill(0xffffffff, offset, offset + V2_WORDS);
       else for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
       return false;
     }
@@ -1385,7 +1696,7 @@ export function createLayoutEngine(options = {}) {
         w = new Uint32Array(record.buffer, record.byteOffset, V2_WORDS);
       }
       if (!w || w.length < V2_WORDS) {
-        if (bulkOut) out.set(V2_FILL_INVALID, offset);
+        if (bulkOut) out.fill(0xffffffff, offset, offset + V2_WORDS);
         else for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
         return false;
       }
@@ -1395,8 +1706,17 @@ export function createLayoutEngine(options = {}) {
         const src = cached.srcWords;
         let same = true;
         if (genuineW) {
-          for (let i = 0; i < V2_WORDS; i++) {
+          let i = 0;
+          for (; i <= V2_WORDS - 4; i += 4) {
             if (w[i] !== src[i]) { same = false; break; }
+            if (w[i + 1] !== src[i + 1]) { same = false; break; }
+            if (w[i + 2] !== src[i + 2]) { same = false; break; }
+            if (w[i + 3] !== src[i + 3]) { same = false; break; }
+          }
+          if (same) {
+            for (; i < V2_WORDS; i++) {
+              if (w[i] !== src[i]) { same = false; break; }
+            }
           }
         } else {
           for (let i = 0; i < V2_WORDS; i++) {
@@ -1417,26 +1737,43 @@ export function createLayoutEngine(options = {}) {
       if (genuineW) {
         const src = entry.srcWords;
         const dst = entry.outWords;
-        for (let i = 0; i < V2_WORDS; i++) {
-          const wi = w[i];
-          src[i] = wi;
-          dst[i] = ok ? wi : 0xffffffff;
+        if (ok) {
+          for (let i = 0; i < V2_WORDS; i++) {
+            const wi = w[i];
+            src[i] = wi;
+            dst[i] = wi;
+          }
+          if (bulkOut) out.set(dst, offset);
+          else for (let i = 0; i < V2_WORDS; i++) out[offset + i] = dst[i];
+        } else {
+          for (let i = 0; i < V2_WORDS; i++) src[i] = w[i];
+          dst.fill(0xffffffff);
+          if (bulkOut) out.fill(0xffffffff, offset, offset + V2_WORDS);
+          else for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
         }
-        if (bulkOut) out.set(dst, offset);
-        else for (let i = 0; i < V2_WORDS; i++) out[offset + i] = dst[i];
-      } else {
+      } else if (ok) {
+        const src = entry.srcWords;
+        const dst = entry.outWords;
         for (let i = 0; i < V2_WORDS; i++) {
-          const word = ok ? (w[i] >>> 0) : 0xffffffff;
+          const word = w[i] >>> 0;
           out[offset + i] = word;
-          entry.srcWords[i] = w[i] >>> 0;
-          entry.outWords[i] = word;
+          src[i] = w[i] >>> 0;
+          dst[i] = word;
+        }
+      } else {
+        const src = entry.srcWords;
+        const dst = entry.outWords;
+        for (let i = 0; i < V2_WORDS; i++) {
+          out[offset + i] = 0xffffffff;
+          src[i] = w[i] >>> 0;
+          dst[i] = 0xffffffff;
         }
       }
       entry.ok = ok;
       if (cached === undefined) v2WordsFillCache.set(record, entry);
       return ok;
     } catch (_e) {
-      if (bulkOut) out.set(V2_FILL_INVALID, offset);
+      if (bulkOut) out.fill(0xffffffff, offset, offset + V2_WORDS);
       else for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
       return false;
     }
