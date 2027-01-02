@@ -761,21 +761,27 @@ const PLAN_CANONICALIZATION_KEYS = Object.freeze([
 const hasOwn = Object.prototype.hasOwnProperty;
 const EMPTY_RECORD = Object.freeze({});
 const PLAN_CANONICALIZATION_KEY_SET = new Set(PLAN_CANONICALIZATION_KEYS);
+const OBJECT_PROTO_NAMES_IN_SET = Object.getOwnPropertyNames(Object.prototype)
+  .some((name) => PLAN_CANONICALIZATION_KEY_SET.has(name));
 
 // M837: one `Object.getOwnPropertyNames` pass + Set lookup replaces the 31
 // `hasOwnProperty` calls. Own-name enumeration includes non-enumerable own
 // properties, so this matches the legacy `hasOwn.call(item, key)` sweep
 // exactly. Inner `fields` keys were read prototype-inclusively (`key in
-// inner`), so its prototype chain is walked the same way.
+// inner`), so its prototype chain is walked the same way. Object.prototype
+// itself is skipped when none of its own names are carrier keys.
 function scanInnerCarrierKeys(inner) {
   const set = PLAN_CANONICALIZATION_KEY_SET;
   let current = inner;
   while (current !== null && current !== undefined) {
+    if (current === Object.prototype && !OBJECT_PROTO_NAMES_IN_SET) return false;
     const names = Object.getOwnPropertyNames(current);
     for (let i = 0; i < names.length; i += 1) {
       if (set.has(names[i])) return true;
     }
-    current = Object.getPrototypeOf(current);
+    const proto = Object.getPrototypeOf(current);
+    if (!OBJECT_PROTO_NAMES_IN_SET && (proto === Object.prototype || proto === null)) return false;
+    current = proto;
   }
   return false;
 }
@@ -788,7 +794,8 @@ function planItemHasCanonicalizationCarrier(item) {
   }
   // These three are read prototype-inclusively in the predicates below.
   if ('shadow' in item || 'textGradient' in item || 'gradient' in item) return true;
-  const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+  const f = item.fields;
+  const inner = f !== null && typeof f === 'object' ? f : null;
   if (inner) return scanInnerCarrierKeys(inner);
   return false;
 }
@@ -812,7 +819,8 @@ function planItemRequiresCanonicalization(item, clipAncestry) {
     if (planItemHasConicGradient(item)) return true;
     let roleProbeFailed = false;
     try {
-      const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+      const f = item.fields;
+      const inner = f !== null && typeof f === 'object' ? f : null;
       const role = item.role !== undefined ? item.role : (inner ? inner.role : undefined);
       if (role === 'outline' || role === 'form-control') {
         // M51 R2 (rev-m51-r1 P2-1): mirror planItemHasOutline /
