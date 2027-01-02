@@ -5953,12 +5953,10 @@ function clipTextGradientSourceFor(normalized, row, tables) {
 
 function pseudoPlaceholderCulledByClip(contentRect, clipRect, viewport) {
   if (!contentRect) return false;
-  // Mirror JS `rectIntersectsClip` (M710): only a clip collapsed on BOTH axes
-  // is genuinely empty; a clip collapsed on one axis is non-culling.
+  // Strict zero-area clip culling, aligned with Rust rect_intersects_clip (None encodes no clip).
   if (contentRect.w <= 0 || contentRect.h <= 0) return true;
   if (!clipRect) return false;
-  if (clipRect.w <= 0 && clipRect.h <= 0) return true;
-  if (clipRect.w <= 0 || clipRect.h <= 0) return false;
+  if (clipRect.w <= 0 || clipRect.h <= 0) return true;
   const sx = contentRect.x - viewport.scrollX;
   const sy = contentRect.y - viewport.scrollY;
   const cx = clipRect.x - viewport.scrollX;
