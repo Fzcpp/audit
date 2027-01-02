@@ -298,6 +298,104 @@ test('M1127 pool reuse across changing batch counts and switching keys preserves
   }
 });
 
+test('M1127 flags read happens after resolveProgram/table/meta-getter side effects (baseline read order)', () => {
+  console.log('test: M1127 flags read happens after resolveProgram/table/meta-getter side effects (baseline read order)');
+  const n = 6;
+  const kinds = [1, 5, 1, 5, 2, 1];
+  // 1) resolveProgram writes flags before flag-read position on each instance.
+  {
+    const makeData = () => packKinds(kinds, [0, 0, 1, 1, 0, 0], [-1, -1, -1, -1, 0, -1], [0, 0, 0, 0, 0, 0]);
+    const makeOpts = (buf) => ({
+      textures: [texA],
+      resolveProgram: (kind, i, data, base) => {
+        if (i % 2 === 0) data[base + OFF_FLAGS] = 256;
+        else data[base + OFF_FLAGS] = 128;
+        return pA;
+      },
+    });
+    const bData = makeData();
+    const cData = makeData();
+    const b = baselineMod.groupInstances(bData, n, makeOpts(bData));
+    const c = groupInstances(cData, n, makeOpts(cData));
+    assert.deepStrictEqual(c.batches, b.batches, 'resolveProgram flag writes visible at baseline flag read point');
+  }
+  // 2) meta `program` getter writes flags after meta read, still before flag-read position.
+  {
+    const makeData = () => packKinds(kinds, null, null, [0, 0, 0, 0, 0, 0]);
+    const makeMeta = (buf) => kinds.map((_, i) => ({
+      get program() {
+        buf[i * STRIDE + OFF_FLAGS] = (i % 3 === 0 ? 256 : (i % 3 === 1 ? 128 : 0));
+        return i % 2 === 0 ? pA : pB;
+      },
+    }));
+    const bData = makeData();
+    const cData = makeData();
+    const b = baselineMod.groupInstances(bData, n, { meta: makeMeta(bData), program: pA });
+    const c = groupInstances(cData, n, { meta: makeMeta(cData), program: pA });
+    assert.deepStrictEqual(c.batches, b.batches, 'meta getter flag writes visible at baseline flag read point');
+    assert.ok(b.batches.some((batch) => batch.hasGradient || batch.hasClipPath), 'test exercises gradient/clip flag effects');
+  }
+  // 3) gradTableFor callback mutates flags of a later instance (read position after callback).
+  {
+    const makeData = () => packKinds([2, 2, 2, 2], null, [0, 0, 0, 0], [0, 0, 0, 0]);
+    const makeOpts = (buf) => ({
+      gradTables: [gA, gB],
+      gradTableFor: (info) => {
+        if (info.index === 0) buf[STRIDE + OFF_FLAGS] = 256;
+        return gA;
+      },
+    });
+    const bData = makeData();
+    const cData = makeData();
+    const b = baselineMod.groupInstances(bData, 4, makeOpts(bData));
+    const c = groupInstances(cData, 4, makeOpts(cData));
+    assert.deepStrictEqual(c.batches, b.batches, 'gradTableFor flag mutation matches baseline read order');
+  }
+});
+
+test('M1127 table kind classification is lazy: unconsulted Proxy table never triggers instanceof/getPrototypeOf', () => {
+  console.log('test: M1127 table kind classification is lazy: unconsulted Proxy table never triggers instanceof/getPrototypeOf');
+  const n = 5;
+  const data = packKinds([4, 4, 1, 4, 4], [0, 0, 0, 0, 0]);
+
+  // textures Proxy never consulted when every instance has an own non-null meta.texture.
+  let texTraps = 0;
+  const texProxy = new Proxy({ 0: texB }, {
+    getPrototypeOf(t) { texTraps += 1; return Object.getPrototypeOf(t); },
+    get(t, k, r) { texTraps += 1; return Reflect.get(t, k, r); },
+  });
+  const makeMetaAllTex = () => Array.from({ length: n }, () => ({ texture: texA }));
+  const bTex = baselineMod.groupInstances(data, n, { textures: texProxy, meta: makeMetaAllTex() });
+  const cTex = groupInstances(data, n, { textures: texProxy, meta: makeMetaAllTex() });
+  assert.equal(texTraps, 0, 'unconsulted textures Proxy table must have zero traps');
+  assert.deepStrictEqual(cTex.batches, bTex.batches);
+
+  // Same unconsulted invariant for programs and gradTables proxies.
+  let progTraps = 0;
+  const progProxy = new Proxy({}, { getPrototypeOf(t) { progTraps += 1; return Object.getPrototypeOf(t); } });
+  let gradTraps = 0;
+  const gradProxy = new Proxy({}, { getPrototypeOf(t) { gradTraps += 1; return Object.getPrototypeOf(t); } });
+  const gradData = packKinds([2, 2, 2], null, [0, 0, 0]);
+  const makeMetaAllPg = () => Array.from({ length: 3 }, () => ({ program: pA, gradTable: gA }));
+  const bPg = baselineMod.groupInstances(gradData, 3, { programs: progProxy, gradTables: gradProxy, meta: makeMetaAllPg() });
+  const cPg = groupInstances(gradData, 3, { programs: progProxy, gradTables: gradProxy, meta: makeMetaAllPg() });
+  assert.equal(progTraps, 0, 'unconsulted programs Proxy table must have zero getPrototypeOf traps');
+  assert.equal(gradTraps, 0, 'unconsulted gradTables Proxy table must have zero getPrototypeOf traps');
+  assert.deepStrictEqual(cPg.batches, bPg.batches);
+
+  // Consulted on instance 1: Proxy table IS classified/used, traps > 0, parity holds.
+  let consultedTraps = 0;
+  const consultedProxy = new Proxy({ 0: texB, 1: texB }, {
+    getPrototypeOf(t) { consultedTraps += 1; return Object.getPrototypeOf(t); },
+    get(t, k, r) { return Reflect.get(t, k, r); },
+  });
+  const makeMetaSparseTex = () => Array.from({ length: n }, (_, i) => (i === 1 ? {} : { texture: texA }));
+  const bCons = baselineMod.groupInstances(data, n, { textures: consultedProxy, meta: makeMetaSparseTex() });
+  const cCons = groupInstances(data, n, { textures: consultedProxy, meta: makeMetaSparseTex() });
+  assert.ok(consultedTraps > 0, 'consulted Proxy table is inspected');
+  assert.deepStrictEqual(cCons.batches, bCons.batches, 'consulted Proxy table output matches baseline');
+});
+
 test('M1127 mutation negative: altered texture/grad merge condition diverges from baseline oracle', async () => {
   console.log('test: M1127 mutation negative: altered texture/grad merge condition diverges from baseline oracle');
   const needle = 'Object.is(open._gradKey, gradKey)';

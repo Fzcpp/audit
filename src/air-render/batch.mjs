@@ -5188,9 +5188,9 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
   const hasGradTableFor = typeof optGradTableFor === 'function';
   const hasGradTables = optGradTables != null;
   const hasOptScissor = optScissor !== undefined;
-  const texturesKind = !hasTextures ? 0 : (Array.isArray(optTextures) || ArrayBuffer.isView(optTextures)) ? 1 : (typeof optTextures === 'function' ? 2 : (optTextures instanceof Map ? 3 : 4));
-  const programsKind = !hasPrograms ? 0 : (Array.isArray(optPrograms) || ArrayBuffer.isView(optPrograms)) ? 1 : (typeof optPrograms === 'function' ? 2 : (optPrograms instanceof Map ? 3 : 4));
-  const gradTablesKind = !hasGradTables ? 0 : (Array.isArray(optGradTables) || ArrayBuffer.isView(optGradTables)) ? 1 : (typeof optGradTables === 'function' ? 2 : (optGradTables instanceof Map ? 3 : 4));
+  let texturesKind = -1;
+  let programsKind = -1;
+  let gradTablesKind = -1;
 
   let open = null;
   for (let i = 0; i < count; i += 1) {
@@ -5198,7 +5198,6 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     const kind = Math.round(data[base + OFF_PARAMS]);
     const texPage = data[base + OFF_PARAMS + 1];
     const auxHandle = data[base + OFF_PARAMS + 2];
-    const flagsRounded = Math.round(data[base + OFF_FLAGS_FIELD]);
     const rawMeta = hasMetaArray ? optMeta[i] : undefined;
     const m = rawMeta && typeof rawMeta === 'object' ? rawMeta : undefined;
 
@@ -5208,6 +5207,7 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     } else if (hasResolveProgram) {
       programRef = optResolveProgram(kind, i, data, base);
     } else if (hasPrograms) {
+      if (programsKind < 0) programsKind = Array.isArray(optPrograms) || ArrayBuffer.isView(optPrograms) ? 1 : (typeof optPrograms === 'function' ? 2 : (optPrograms instanceof Map ? 3 : 4));
       let p;
       if (programsKind === 1) p = Number.isInteger(kind) && kind >= 0 ? optPrograms[kind] : undefined;
       else if (programsKind === 2) p = optPrograms(kind);
@@ -5237,6 +5237,7 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
       texHandle = directTexture;
       textureKey = explicitKey !== undefined ? explicitKey : directTexture;
     } else if (hasTextures) {
+      if (texturesKind < 0) texturesKind = Array.isArray(optTextures) || ArrayBuffer.isView(optTextures) ? 1 : (typeof optTextures === 'function' ? 2 : (optTextures instanceof Map ? 3 : 4));
       let raw;
       if (texturesKind === 1) raw = Number.isInteger(texPage) && texPage >= 0 ? optTextures[texPage] : undefined;
       else if (texturesKind === 2) raw = optTextures(texPage);
@@ -5261,6 +5262,7 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     } else if (hasGradTableFor) {
       gradTableRef = optGradTableFor({ index: i, kind, texturePage: texPage, auxHandle, base });
     } else if (hasGradTables && (kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD || kind === CONIC_GRAD_KIND) && auxHandle >= 0) {
+      if (gradTablesKind < 0) gradTablesKind = Array.isArray(optGradTables) || ArrayBuffer.isView(optGradTables) ? 1 : (typeof optGradTables === 'function' ? 2 : (optGradTables instanceof Map ? 3 : 4));
       let g;
       if (gradTablesKind === 1) g = Number.isInteger(auxHandle) && auxHandle >= 0 ? optGradTables[auxHandle] : undefined;
       else if (gradTablesKind === 2) g = optGradTables(auxHandle);
@@ -5273,6 +5275,7 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     const gradKey = gradTableRef === undefined ? DEFAULT_GRAD_KEY : gradTableRef;
 
     const scissor = m && m.scissor !== undefined ? m.scissor : (hasOptScissor ? optScissor : null);
+    const flagsRounded = Math.round(data[base + OFF_FLAGS_FIELD]);
       // M820: glyph gradient fills sample the same grad table.
       const isGradient = kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD || kind === CONIC_GRAD_KIND
         || ((flagsRounded & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL) !== 0);
