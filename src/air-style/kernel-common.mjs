@@ -81,6 +81,13 @@ export function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
+function bytesLikeError(message, cause) {
+  const err = new TypeError(message, { cause });
+  err.code = 'STYLE_KERNEL_BYTES_INVALID';
+  if (err.cause === undefined) err.cause = cause;
+  return err;
+}
+
 export function isBytesLike(value) {
   if (!value || typeof value !== 'object') return false;
   if (value instanceof Uint8Array) return true;
@@ -88,17 +95,19 @@ export function isBytesLike(value) {
     if (value instanceof ArrayBuffer) return true;
     if (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(value)) return true;
   }
+  let tag;
   try {
-    const tag = Object.prototype.toString.call(value);
-    return tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]';
-  } catch {
-    return false;
+    tag = Object.prototype.toString.call(value);
+  } catch (err) {
+    throw bytesLikeError('isBytesLike: byte brand inspection failed', err);
   }
+  return tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]';
 }
 
 /**
  * Normalize a Uint8Array/ArrayBuffer/ArrayBufferView into a Uint8Array view.
  * Returns null for any other shape (callers raise their own typed error).
+ * Brand/view failures throw a typed error with `cause` (ADR-037).
  */
 export function toUint8Array(value) {
   if (value instanceof Uint8Array) return value;
@@ -111,8 +120,8 @@ export function toUint8Array(value) {
   try {
     const tag = Object.prototype.toString.call(value);
     if (tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]') return new Uint8Array(value);
-  } catch {
-    // fall through
+  } catch (err) {
+    throw bytesLikeError('toUint8Array: byte view conversion failed', err);
   }
   return null;
 }
