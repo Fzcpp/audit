@@ -178,17 +178,20 @@ test('M1192 without installer option backend vends contexts unwrapped (backward 
   assert.equal(stats.glSourceUnwrapInstallErrors, 0);
 });
 
-test('M1192 throwing installer is fail-soft and counted', () => {
+test('M1192 throwing installer fails closed with typed WEBGL2_UNAVAILABLE error and cause', () => {
   const screenCanvas = makeNativeCanvas('screen-native-4');
   const screenGl = screenCanvas.getContext('webgl2');
+  const rootCause = new Error('installer boom');
   const backend = createCanvasBackend({
     createHostCanvas: createFakeHostCanvasFactory(),
     getWebGL2: () => screenGl,
-    installGlSourceUnwrap: () => { throw new Error('installer boom'); },
+    installGlSourceUnwrap: () => { throw rootCause; },
   });
   const probe = detached(createVirtualCanvasElement({ id: 'throwinst', width: 64, height: 32 }));
-  const gl = backend.getContext(probe, 'webgl2');
-  assert.equal(gl, screenGl, 'context acquisition survives a throwing installer');
+  assert.throws(
+    () => backend.getContext(probe, 'webgl2'),
+    (err) => err && err.code === 'ERR_AIR_CANVAS_WEBGL2_UNAVAILABLE' && err.cause === rootCause,
+  );
   const stats = backend.getStats();
   assert.equal(stats.glSourceUnwrapInstallAttempts, 1);
   assert.equal(stats.glSourceUnwrapInstallErrors, 1);

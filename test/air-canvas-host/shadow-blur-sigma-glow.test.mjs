@@ -70,7 +70,12 @@ test('M980 shadowBlurSigma is exactly shadowBlur / 2 (spec factor, no double /2)
   assert.equal(shadowBlurSigma(NaN), 0);
   assert.equal(shadowBlurSigma(Infinity), 0);
   assert.equal(shadowBlurSigma('20'), 10, 'numeric strings coerce like WebIDL double');
-  assert.equal(shadowBlurSigma({ valueOf() { throw new Error('hostile'); } }), 0, 'never throws');
+  const sigmaCause = new Error('hostile sigma');
+  assert.throws(
+    () => shadowBlurSigma({ valueOf() { throw sigmaCause; } }),
+    (err) => err.code === 'ERR_AIR_CANVAS_DRAW_FAILED' && err.cause === sigmaCause,
+    'hostile valueOf fails closed with typed error',
+  );
 });
 
 test('M980 shadowHaloExtent is 3 * sigma, matching the downstream kernel radius cap', () => {
@@ -164,9 +169,14 @@ test('M980 enhanced invalid shadowColor writes are ignored, never thrown', () =>
   assert.equal(ctx.shadowColor, 'rgba(10, 20, 30, 0.4)', 'non-string write ignored');
   assert.equal(raw.shadowColor, 'rgba(10, 20, 30, 0.4)');
   ctx.shadowColor = { toString() { throw new Error('hostile'); } };
-  assert.equal(ctx.shadowColor, 'rgba(10, 20, 30, 0.4)', 'hostile object write ignored without throwing');
-  ctx.shadowBlur = { valueOf() { throw new Error('hostile'); } };
-  assert.equal(ctx.shadowBlur, 0, 'hostile shadowBlur write ignored without throwing');
+  assert.equal(ctx.shadowColor, 'rgba(10, 20, 30, 0.4)', 'non-string hostile object write ignored per CSSOM');
+  const blurCause = new Error('hostile blur');
+  assert.throws(
+    () => { ctx.shadowBlur = { valueOf() { throw blurCause; } }; },
+    (err) => err.code === 'ERR_AIR_CANVAS_DRAW_FAILED' && err.cause === blurCause,
+    'hostile shadowBlur valueOf propagates typed error',
+  );
+  assert.equal(ctx.shadowBlur, 0, 'failed shadowBlur write leaves tracked value unchanged');
   assert.equal(raw.shadowBlur, 0);
 });
 
@@ -296,8 +306,10 @@ test('M980 clearing the shadow (blur=0 + transparent) restores tight sub-rect di
   assert.deepEqual(plain.backend.peekDirtyRect(plain.el), { x: 7, y: 8, width: 6, height: 7 });
 });
 
-test('M980 hostile shadowColor getter on the host degrades to tracked state, never throws', () => {
+test('M980 hostile shadowColor getter on the host fails closed with typed DRAW_FAILED error and cause', () => {
   let stored = 'rgba(0, 255, 255, 0.35)';
+  const rootCause = new Error('hostile getter');
+  let throwOnRead = false;
   const rawCtx = {
     fillStyle: '#000000',
     globalAlpha: 1,
@@ -314,7 +326,7 @@ test('M980 hostile shadowColor getter on the host degrades to tracked state, nev
   };
   Object.defineProperty(rawCtx, 'shadowColor', {
     configurable: true,
-    get() { throw new Error('hostile getter'); },
+    get() { if (throwOnRead) throw rootCause; return stored; },
     set(v) { stored = v; },
   });
   const hostCanvas = {
@@ -329,11 +341,9 @@ test('M980 hostile shadowColor getter on the host degrades to tracked state, nev
   });
   const el = createVirtualCanvasElement({ width: 80, height: 60 });
   const ctx = backend.getContext(el, '2d');
-  // Seeding survived the throwing getter (tracked default), and the
-  // enhanced readback answers the tracked value instead of throwing.
-  assert.equal(ctx.shadowColor, 'rgba(0, 0, 0, 0)');
-  ctx.shadowColor = 'rgba(1, 2, 3, 0.25)';
-  assert.equal(stored, 'rgba(1, 2, 3, 0.25)', 'valid write still reaches the host setter verbatim');
-  assert.equal(ctx.shadowColor, 'rgba(1, 2, 3, 0.25)');
-  ctx.fillRect(1, 1, 5, 5);
+  assert.equal(ctx.shadowColor, 'rgba(0, 255, 255, 0.35)');
+  throwOnRead = true;
+  assert.throws(() => ctx.shadowColor, (err) => err.code === 'ERR_AIR_CANVAS_DRAW_FAILED' && err.cause === rootCause);
+  assert.throws(() => ctx.fillRect(1, 1, 5, 5), (err) => err.code === 'ERR_AIR_CANVAS_DRAW_FAILED' && err.cause === rootCause);
+  assert.equal(stored, 'rgba(0, 255, 255, 0.35)', 'no fallback state written');
 });

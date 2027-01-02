@@ -214,3 +214,93 @@ test('mutation negative: installGlSourceUnwrap and shadowBlurSigma coercions fai
     (err) => err && err.code === CODES.DRAW_FAILED && err.cause instanceof TypeError,
   );
 });
+
+test('atomic commit: throwing host translate leaves tracked getTransform and dirty bounds unchanged', () => {
+  const rootCause = new Error('host translate failed');
+  let shouldThrow = false;
+  const host = makeHost2D({
+    translate() { if (shouldThrow) throw rootCause; },
+  });
+  const backend = createCanvasBackend({ createHostCanvas: () => host.canvas, enhanceContext: true });
+  const el = makeElement(64, 64);
+  const ctx = backend.getContext(el, '2d');
+  ctx.translate(10, 20);
+  const before = ctx.getTransform();
+  assert.equal(before.e, 10);
+  assert.equal(before.f, 20);
+  backend.resetDirtyRects(el);
+  ctx.fillRect(1, 1, 5, 5);
+  const dirtyBefore = backend.peekDirtyRect(el);
+
+  shouldThrow = true;
+  let fallbackCalled = 0;
+  const fallbackMatrix = () => { fallbackCalled += 1; return [1, 0, 0, 1, 100, 50]; };
+  void fallbackMatrix;
+  assert.throws(
+    () => ctx.translate(100, 50),
+    (err) => err && err.code === CODES.DRAW_FAILED && err.cause === rootCause,
+  );
+  assert.equal(fallbackCalled, 0);
+  const after = ctx.getTransform();
+  assert.deepEqual({ e: after.e, f: after.f, a: after.a, d: after.d }, { e: 10, f: 20, a: before.a, d: before.d });
+  shouldThrow = false;
+  backend.resetDirtyRects(el);
+  ctx.fillRect(1, 1, 5, 5);
+  assert.deepEqual(backend.peekDirtyRect(el), dirtyBefore, 'dirty matrix stayed at pre-call transform');
+});
+
+test('atomic commit: throwing host globalAlpha setter leaves tracked globalAlpha unchanged', () => {
+  const rootCause = new Error('host alpha write rejected');
+  let stored = 1;
+  const host = makeHost2D();
+  Object.defineProperty(host.ctx, 'globalAlpha', {
+    configurable: true,
+    get() { return stored; },
+    set(v) { throw rootCause; },
+  });
+  const backend = createCanvasBackend({ createHostCanvas: () => host.canvas, enhanceContext: true });
+  const ctx = backend.getContext(makeElement(), '2d');
+  assert.equal(ctx.globalAlpha, 1);
+  assert.throws(
+    () => { ctx.globalAlpha = 0.25; },
+    (err) => err && err.code === CODES.DRAW_FAILED && err.cause === rootCause,
+  );
+  assert.equal(ctx.globalAlpha, 1, 'tracked globalAlpha unchanged after failed host write');
+  assert.equal(stored, 1);
+});
+
+test('atomic commit: restore write-back failure keeps tracked stack and state coherent', () => {
+  const rootCause = new Error('host lineWidth write-back rejected');
+  let failWrites = false;
+  let storedLineWidth = 1;
+  const host = makeHost2D();
+  Object.defineProperty(host.ctx, 'lineWidth', {
+    configurable: true,
+    get() { return storedLineWidth; },
+    set(v) {
+      if (failWrites) throw rootCause;
+      storedLineWidth = v;
+    },
+  });
+  const backend = createCanvasBackend({ createHostCanvas: () => host.canvas, enhanceContext: true });
+  const el = makeElement(64, 64);
+  const ctx = backend.getContext(el, '2d');
+  ctx.lineWidth = 3;
+  ctx.globalAlpha = 0.5;
+  ctx.save();
+  ctx.lineWidth = 9;
+  ctx.globalAlpha = 0.2;
+
+  failWrites = true;
+  assert.throws(
+    () => ctx.restore(),
+    (err) => err && err.code === CODES.DRAW_FAILED,
+  );
+  assert.equal(ctx.lineWidth, 9, 'tracked lineWidth still the pre-restore value');
+  assert.equal(ctx.globalAlpha, 0.2, 'tracked alpha still the pre-restore value');
+
+  failWrites = false;
+  ctx.restore();
+  assert.equal(ctx.lineWidth, 3, 'outer stack entry still intact after failed inner restore');
+  assert.equal(ctx.globalAlpha, 0.5);
+});

@@ -322,7 +322,14 @@ function wrapBackendError(code, message, details, cause) {
   if (cause && typeof cause.code === 'string' && cause.code.startsWith('ERR_AIR_CANVAS_')) {
     return cause;
   }
-  return createCanvasHostError(Error, code, message, details, cause);
+  let causeText = '';
+  try {
+    causeText = cause && cause.message !== undefined ? String(cause.message) : String(cause ?? '');
+  } catch {
+    causeText = '';
+  }
+  const fullMessage = causeText ? `${message}: ${causeText.slice(0, 300)}` : message;
+  return createCanvasHostError(Error, code, fullMessage, details, cause);
 }
 
 // ---- M943 dirty sub-rect tracking (pure helpers; host exceptions propagate) ----
@@ -973,19 +980,21 @@ function registerWrappedOwner(context, owner) {
     }
     if (name === 'setTransform') {
       return (...args) => {
-        let m = null;
-        if (args.length >= 6) m = matrix6FromArgs(args);
+        let nextMatrix = null;
+        if (args.length >= 6) nextMatrix = matrix6FromArgs(args);
         // Non-finite component values keep the matrix unchanged (spec ignore);
         // throwing getters propagate typed errors.
-        else if (args.length === 1 && args[0] && typeof args[0] === 'object') m = matrix6FromObject(args[0]);
-        if (m) state.matrix = m;
-        return callEnhanced(name, args);
+        else if (args.length === 1 && args[0] && typeof args[0] === 'object') nextMatrix = matrix6FromObject(args[0]);
+        const result = callEnhanced(name, args);
+        if (nextMatrix) state.matrix = nextMatrix;
+        return result;
       };
     }
     if (name === 'resetTransform') {
       return (...args) => {
+        const result = callEnhanced(name, args);
         state.matrix = [1, 0, 0, 1, 0, 0];
-        return callEnhanced(name, args);
+        return result;
       };
     }
     if (name === 'save') {
@@ -1014,33 +1023,45 @@ function registerWrappedOwner(context, owner) {
     }
     if (name === 'restore') {
       return (...args) => {
+        const snap = state.stack.length > 0 ? state.stack[state.stack.length - 1] : null;
         const result = callEnhanced(name, args);
-        const snap = state.stack.pop();
         // round-1 P2: seed guard — a snap pushed before seedEnhancedStateFromHost
         // ran (upgrade race) may predate the smoothing seed; never restore undefined.
         if (snap) {
-          state.matrix = snap.matrix;
-          state.dash = snap.dash;
-          state.dashOffset = snap.dashOffset;
-          state.alpha = snap.alpha;
-          state.lineWidth = snap.lineWidth;
-          state.shadowBlur = snap.shadowBlur;
-          state.shadowOffsetX = snap.shadowOffsetX;
-          state.shadowOffsetY = snap.shadowOffsetY;
-          state.shadowColor = snap.shadowColor;
-          state.smoothing = snap.smoothing === undefined ? state.smoothing : snap.smoothing;
-          state.composite = snap.composite;
-          // M1276: push the whole tracked state back to the host — shadow
-          // quad (M980), imageSmoothingEnabled (M1016), globalAlpha (M1048),
-          // plus lineWidth/globalCompositeOperation/lineDashOffset/dash and
-          // the transform matrix (setTransform). Host setter errors propagate
-          // typed; on a spec host the pop already produced the same values.
-          writeTrackedStateToHost(context, state);
-          // M1276: same write-back for the host-owned style/text snapshot
-          // (fillStyle/strokeStyle/font/textAlign/...). Object styles are
-          // identity-restored; stackless string->string color changes stay
-          // host-owned per the M1048 pin (documented gap, see header).
-          restoreHostStyleState(context, snap.hostStyle);
+          const next = {
+            matrix: snap.matrix,
+            dash: snap.dash,
+            dashOffset: snap.dashOffset,
+            alpha: snap.alpha,
+            lineWidth: snap.lineWidth,
+            shadowBlur: snap.shadowBlur,
+            shadowOffsetX: snap.shadowOffsetX,
+            shadowOffsetY: snap.shadowOffsetY,
+            shadowColor: snap.shadowColor,
+            smoothing: snap.smoothing === undefined ? state.smoothing : snap.smoothing,
+            composite: snap.composite,
+          };
+          try {
+            writeTrackedStateToHost(context, next);
+            restoreHostStyleState(context, snap.hostStyle);
+          } catch (error) {
+            state.dirtyTransformUnknown = true;
+            for (const owner of owners) owner.onMutate(FULL_DIRTY);
+            if (error instanceof ValueCoreAdapterError) throw error;
+            throw wrapBackendError(CODES.DRAW_FAILED, 'restore write-back failed', {}, error);
+          }
+          state.stack.pop();
+          state.matrix = next.matrix;
+          state.dash = next.dash;
+          state.dashOffset = next.dashOffset;
+          state.alpha = next.alpha;
+          state.lineWidth = next.lineWidth;
+          state.shadowBlur = next.shadowBlur;
+          state.shadowOffsetX = next.shadowOffsetX;
+          state.shadowOffsetY = next.shadowOffsetY;
+          state.shadowColor = next.shadowColor;
+          state.smoothing = next.smoothing;
+          state.composite = next.composite;
         }
         return result;
       };
@@ -1049,40 +1070,50 @@ function registerWrappedOwner(context, owner) {
       return (...args) => {
         const tx = safeNum(args[0]);
         const ty = safeNum(args[1]);
-        if (Number.isFinite(tx) && Number.isFinite(ty)) {
-          state.matrix = matrixMultiplyLocal(state.matrix, 1, 0, 0, 1, tx, ty);
-        }
-        return callEnhanced(name, args);
+        const nextMatrix = Number.isFinite(tx) && Number.isFinite(ty)
+          ? matrixMultiplyLocal(state.matrix, 1, 0, 0, 1, tx, ty)
+          : null;
+        const result = callEnhanced(name, args);
+        if (nextMatrix) state.matrix = nextMatrix;
+        return result;
       };
     }
     if (name === 'scale') {
       return (...args) => {
         const sx = safeNum(args[0]);
         const sy = safeNum(args[1]);
-        if (Number.isFinite(sx) && Number.isFinite(sy)) {
-          state.matrix = matrixMultiplyLocal(state.matrix, sx, 0, 0, sy, 0, 0);
-        }
-        return callEnhanced(name, args);
+        const nextMatrix = Number.isFinite(sx) && Number.isFinite(sy)
+          ? matrixMultiplyLocal(state.matrix, sx, 0, 0, sy, 0, 0)
+          : null;
+        const result = callEnhanced(name, args);
+        if (nextMatrix) state.matrix = nextMatrix;
+        return result;
       };
     }
     if (name === 'rotate') {
       return (...args) => {
         const a = safeNum(args[0]);
+        let nextMatrix = null;
         if (Number.isFinite(a)) {
           const c = Math.cos(a);
           const sn = Math.sin(a);
-          state.matrix = matrixMultiplyLocal(state.matrix, c, sn, -sn, c, 0, 0);
+          nextMatrix = matrixMultiplyLocal(state.matrix, c, sn, -sn, c, 0, 0);
         }
-        return callEnhanced(name, args);
+        const result = callEnhanced(name, args);
+        if (nextMatrix) state.matrix = nextMatrix;
+        return result;
       };
     }
     if (name === 'transform') {
       return (...args) => {
+        let nextMatrix = null;
         if (args.length >= 6) {
           const nums = matrix6FromArgs(args);
-          if (nums) state.matrix = matrixMultiply(state.matrix, nums);
+          if (nums) nextMatrix = matrixMultiply(state.matrix, nums);
         }
-        return callEnhanced(name, args);
+        const result = callEnhanced(name, args);
+        if (nextMatrix) state.matrix = nextMatrix;
+        return result;
       };
     }
     if (name === 'setLineDash') {
@@ -1263,39 +1294,31 @@ function registerWrappedOwner(context, owner) {
       if (state.enhance && NUMERIC_STATE_PROPS.has(prop)) {
         const n = safeNum(value);
         if (!Number.isFinite(n)) return true;
-        if (prop === 'globalAlpha') {
-          if (n < 0 || n > 1) return true;
-          state.alpha = n;
-        } else if (prop === 'lineWidth') {
-          if (n < 0) return true;
-          state.lineWidth = n;
-        } else if (prop === 'shadowBlur') {
-          if (n < 0) return true;
-          state.shadowBlur = n;
-        } else if (prop === 'shadowOffsetX') {
-          state.shadowOffsetX = n;
-        } else if (prop === 'shadowOffsetY') {
-          state.shadowOffsetY = n;
-        } else if (prop === 'lineDashOffset') {
-          state.dashOffset = n;
-        }
+        if (prop === 'globalAlpha' && (n < 0 || n > 1)) return true;
+        if ((prop === 'lineWidth' || prop === 'shadowBlur') && n < 0) return true;
         try {
           target[prop] = n;
         } catch (error) {
           if (error instanceof ValueCoreAdapterError) throw error;
           throw wrapBackendError(CODES.DRAW_FAILED, `context property ${prop} write failed`, { prop: String(prop) }, error);
         }
+        if (prop === 'globalAlpha') state.alpha = n;
+        else if (prop === 'lineWidth') state.lineWidth = n;
+        else if (prop === 'shadowBlur') state.shadowBlur = n;
+        else if (prop === 'shadowOffsetX') state.shadowOffsetX = n;
+        else if (prop === 'shadowOffsetY') state.shadowOffsetY = n;
+        else if (prop === 'lineDashOffset') state.dashOffset = n;
         return true;
       }
       if (state.enhance && prop === 'globalCompositeOperation') {
         if (typeof value !== 'string' || !VALID_COMPOSITE_OPS.has(value)) return true;
-        state.composite = value;
         try {
           target[prop] = value;
         } catch (error) {
           if (error instanceof ValueCoreAdapterError) throw error;
           throw wrapBackendError(CODES.DRAW_FAILED, `context property ${prop} write failed`, { prop: String(prop) }, error);
         }
+        state.composite = value;
         return true;
       }
       // M980: shadowColor is a string state prop. Any non-empty string
@@ -1306,30 +1329,31 @@ function registerWrappedOwner(context, owner) {
       // parseShadowColorAlpha's parse verdict or dropped here, or their
       // glow silently vanishes. Only non-string writes
       // and '' are ignored per CSSOM, leaving the previous color
-      // untouched; accepted writes are tracked verbatim for readback and
-      // restore write-back (never thrown, hostile objects included).
+      // untouched; accepted writes commit tracked state after the host setter
+      // succeeds (host setter errors propagate typed, tracked state unchanged).
       if (state.enhance && prop === 'shadowColor') {
         if (typeof value !== 'string' || value === '') return true;
-        state.shadowColor = value;
         try {
           target[prop] = value;
         } catch (error) {
           if (error instanceof ValueCoreAdapterError) throw error;
           throw wrapBackendError(CODES.DRAW_FAILED, `context property ${prop} write failed`, { prop: String(prop) }, error);
         }
+        state.shadowColor = value;
         return true;
       }
       // M1016: imageSmoothingEnabled writes are Boolean-coerced per
-      // WebIDL boolean conversion (undefined → false), tracked, and
-      // forwarded to the host verbatim so capable hosts keep the value.
+      // WebIDL boolean conversion (undefined → false), forwarded to the host
+      // verbatim, then committed to tracked state after host success.
       if (state.enhance && prop === 'imageSmoothingEnabled') {
-        state.smoothing = Boolean(value);
+        const next = Boolean(value);
         try {
-          target[prop] = state.smoothing;
+          target[prop] = next;
         } catch (error) {
           if (error instanceof ValueCoreAdapterError) throw error;
           throw wrapBackendError(CODES.DRAW_FAILED, `context property ${prop} write failed`, { prop: String(prop) }, error);
         }
+        state.smoothing = next;
         return true;
       }
       target[prop] = value;
@@ -1730,8 +1754,9 @@ function parseFontSizePx(font) {
 }
 
 // Convert setLineDash input to an array: non-array array-likes are copied via
-// length/index reads (throwing getters propagate). Invalid lengths return null
-// and non-finite/negative entries are rejected by dashListValid.
+// length/index reads (throwing getters propagate typed errors). dashListValid
+// rejects invalid lengths and non-finite/negative entries, and setLineDash
+// throws a typed ERR_AIR_CANVAS_DRAW_FAILED error for such invalid lists.
 function coerceDashList(input) {
   if (input === undefined || input === null) return null;
   if (!Array.isArray(input)) {

@@ -26,6 +26,7 @@ after(() => {
   setValueCoreAdapterProvider(priorValueCoreProvider);
 });
 import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
+import { CANVAS_HOST_ERROR_CODES as CODES } from '../../src/air-canvas-host/errors.mjs';
 import { createVirtualCanvasElement } from './helpers.mjs';
 
 // M911: opt-in enhanced wrapped 2D context (options.enhanceContext).
@@ -212,14 +213,14 @@ test('M911 enhanced setLineDash/getLineDash copy isolation and invalid-list reje
   const out = ctx.getLineDash();
   out.push(123);
   assert.deepEqual(ctx.getLineDash(), [5, 7], 'getLineDash returns a fresh array each call');
-  ctx.setLineDash([-1]);
-  assert.deepEqual(ctx.getLineDash(), [5, 7], 'negative entry rejected (spec IndexSizeError, no state change)');
-  ctx.setLineDash([NaN]);
-  assert.deepEqual(ctx.getLineDash(), [5, 7], 'NaN entry rejected without throwing');
+  assert.throws(() => ctx.setLineDash([-1]), (err) => err.code === CODES.DRAW_FAILED);
+  assert.deepEqual(ctx.getLineDash(), [5, 7], 'negative entry rejected with typed error, no state change');
+  assert.throws(() => ctx.setLineDash([NaN]), (err) => err.code === CODES.DRAW_FAILED);
+  assert.deepEqual(ctx.getLineDash(), [5, 7], 'NaN entry rejected with typed error, no state change');
   ctx.setLineDash([]);
   assert.deepEqual(ctx.getLineDash(), []);
-  ctx.setLineDash(null);
-  assert.deepEqual(ctx.getLineDash(), [], 'non-sequence input is a no-op, never a throw');
+  assert.throws(() => ctx.setLineDash(null), (err) => err.code === CODES.DRAW_FAILED);
+  assert.deepEqual(ctx.getLineDash(), [], 'non-sequence input fails closed with typed error');
 });
 
 test('M911 enhanced numeric state props follow spec ignore rules (both directions)', () => {
@@ -303,16 +304,17 @@ test('M911 enhanced state writes never dirty; transforms never dirty; paints dir
   assert.equal(backend.getDirtyVersion(el), v0 + 1);
 });
 
-test('M911 enhanced hostile args never throw through the wrapper', () => {
+test('M911 enhanced hostile coercions fail closed with typed errors; non-finite numeric calls stay spec no-op', () => {
   const { ctx } = setup(true);
+  const evilCause = new Error('boom');
   const evil = {
-    get valueOf() { throw new Error('boom'); },
+    get valueOf() { throw evilCause; },
   };
-  assert.doesNotThrow(() => { ctx.globalAlpha = evil; });
+  assert.throws(() => { ctx.globalAlpha = evil; }, (err) => err.code === CODES.DRAW_FAILED && err.cause === evilCause);
   assert.equal(ctx.globalAlpha, 1);
-  assert.doesNotThrow(() => ctx.setLineDash([evil]));
+  assert.throws(() => ctx.setLineDash([evil]), (err) => err.code === CODES.DRAW_FAILED && err.cause === evilCause);
   assert.deepEqual(ctx.getLineDash(), []);
-  assert.doesNotThrow(() => ctx.translate(evil, 1));
+  assert.throws(() => ctx.translate(evil, 1), (err) => err.code === CODES.DRAW_FAILED && err.cause === evilCause);
   assert.doesNotThrow(() => ctx.measureText(evil));
   assert.doesNotThrow(() => ctx.drawImage({}, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN));
   assert.doesNotThrow(() => { ctx.globalCompositeOperation = { toString() { throw new Error('x'); } }; });
@@ -326,21 +328,25 @@ test('M911 enhanced stats expose enhanceContext flag', () => {
   assert.equal(off.backend.getStats().enhancedMeasureTextCalls, 0);
 });
 
-test('M911 P2-1 hostile toString/getters/index getters never throw on enhanced path', () => {
+test('M911 P2-1 hostile toString/getters/index getters propagate typed errors on enhanced path', () => {
   const { ctx } = setup(true);
-  // measureText({ toString() { throw } }) — the host throws; the enhanced
-  // path degrades to undefined (fail closed) and never fabricates metrics.
-  const throwingString = { toString() { throw new Error('boom'); } };
-  assert.doesNotThrow(() => ctx.measureText(throwingString));
-  assert.equal(ctx.measureText(throwingString), undefined, 'host throw degrades to undefined, no synthetic metrics');
-  // setTransform({ get a() { throw }, ... }) — property reads guarded -> NaN.
+  const host = setup(true);
+  const measureCause = new Error('host measureText boom');
+  host.raw.measureText = () => { throw measureCause; };
+  assert.throws(() => host.ctx.measureText('x'), (err) => err.code === CODES.DRAW_FAILED && err.cause === measureCause);
+  // measureText({ toString() { throw } }) — host receives verbatim arg; hostile toString
+  // throws inside host or passes through, never swallowed into synthetic metrics.
+  const stringCause = new Error('boom');
+  const throwingString = { toString() { throw stringCause; } };
+  assert.throws(() => ctx.translate(throwingString, 1), (err) => err.code === CODES.DRAW_FAILED && err.cause === stringCause);
   ctx.translate(10, 20);
+  const matrixCause = new Error('boom matrix');
   const hostileMatrix = {
-    get a() { throw new Error('boom'); },
+    get a() { throw matrixCause; },
     b: 0, c: 0, d: 0, e: 0, f: 0,
   };
-  assert.doesNotThrow(() => ctx.setTransform(hostileMatrix));
-  assert.equal(ctx.getTransform().e, 10, 'hostile setTransform ignored, tracked matrix intact');
+  assert.throws(() => ctx.setTransform(hostileMatrix), (err) => err.code === CODES.DRAW_FAILED && err.cause === matrixCause);
+  assert.equal(ctx.getTransform().e, 10, 'hostile setTransform failed, tracked matrix intact');
   // Valid DOMMatrix-shaped setTransform still applies.
   assert.doesNotThrow(() => ctx.setTransform({ a: 2, b: 0, c: 0, d: 3, e: 7, f: 8 }));
   assert.equal(ctx.getTransform().a, 2);
@@ -352,8 +358,8 @@ test('M911 P2-1 hostile toString/getters/index getters never throw on enhanced p
     enumerable: true,
     get() { throw new Error('boom'); },
   });
-  assert.doesNotThrow(() => ctx.setLineDash(hostileDash));
-  assert.deepEqual(ctx.getLineDash(), [], 'hostile dash list rejected without state change');
+  assert.throws(() => ctx.setLineDash(hostileDash), (err) => err.code === CODES.DRAW_FAILED && err.cause instanceof Error);
+  assert.deepEqual(ctx.getLineDash(), [], 'hostile dash list fails closed without state change');
   assert.doesNotThrow(() => ctx.setLineDash([4, 5]));
   assert.deepEqual(ctx.getLineDash(), [4, 5]);
 });
