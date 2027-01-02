@@ -69,7 +69,6 @@ const EDGE_INSET_LABEL = Object.assign(Object.create(null), {
   left: 'safeAreaInsets.left',
 });
 
-const UNCACHEABLE_RAW = Object.freeze({ uncacheable: true });
 const ZERO_INSETS = Object.freeze({ top: 0, right: 0, bottom: 0, left: 0 });
 
 let insetValueMemo = new WeakMap();
@@ -79,14 +78,20 @@ let safeAreaEdgePassCache = null;
 let safeAreaInsetsPassCache = null;
 
 function camelKeyForEdge(edge) {
-  if (hasOwn(EDGE_CAMEL, edge)) return EDGE_CAMEL[edge];
+  if (typeof edge === 'string') {
+    const known = EDGE_CAMEL[edge];
+    if (known) return known;
+  } else if (hasOwn(EDGE_CAMEL, edge)) return EDGE_CAMEL[edge];
   const s = String(edge);
   if (!s) return '';
   return `safeAreaInset${s[0].toUpperCase()}${s.slice(1)}`;
 }
 
 function kebabKeyForEdge(edge) {
-  if (hasOwn(EDGE_KEBAB, edge)) return EDGE_KEBAB[edge];
+  if (typeof edge === 'string') {
+    const known = EDGE_KEBAB[edge];
+    if (known) return known;
+  } else if (hasOwn(EDGE_KEBAB, edge)) return EDGE_KEBAB[edge];
   const s = String(edge);
   return s ? `safe-area-inset-${s}` : '';
 }
@@ -161,11 +166,35 @@ function isPrimitiveRaw(raw) {
   return raw === undefined || raw === null || typeof raw !== 'object' && typeof raw !== 'function';
 }
 
+const NUMERIC_STRING_MEMO_LIMIT = 64;
+const numericStringMemo = new Map();
+
+function stringNumberEntry(raw) {
+  const cached = numericStringMemo.get(raw);
+  if (cached !== undefined) return cached;
+  let entry;
+  if (raw.trim() !== '') {
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) entry = { type: 1, value: 0 };
+    else if (parsed < 0) entry = { type: 2, value: parsed };
+    else entry = { type: 0, value: parsed };
+  } else {
+    entry = { type: 1, value: 0 };
+  }
+  if (numericStringMemo.size >= NUMERIC_STRING_MEMO_LIMIT) numericStringMemo.clear();
+  numericStringMemo.set(raw, entry);
+  return entry;
+}
+
 function positiveFiniteOrZero(raw) {
   if (typeof raw === 'number') {
     return raw > 0 && raw < Infinity ? raw : 0;
   }
   if (raw === undefined) return 0;
+  if (typeof raw === 'string') {
+    const entry = stringNumberEntry(raw);
+    return entry.type === 0 && entry.value > 0 ? entry.value : 0;
+  }
   let n;
   try {
     n = Number(raw);
@@ -274,17 +303,20 @@ export function readSafeAreaInset(env, edge) {
 
 function readSafeAreaInsetMemoized(env, edge) {
   const raw = readEdgeRawSource(env, edge);
-  const cacheable = isPrimitiveRaw(raw);
-  const safeRaw = cacheable ? raw : UNCACHEABLE_RAW;
-  let perEnv = insetValueMemo.get(env);
-  const cached = perEnv ? perEnv[edge] : undefined;
-  if (cached && cacheable && cached.raw === safeRaw) return cached.value;
-  const value = raw === undefined ? 0 : positiveFiniteOrZero(raw);
-  if (!perEnv) {
-    perEnv = Object.create(null);
-    insetValueMemo.set(env, perEnv);
+  if (!isPrimitiveRaw(raw)) {
+    return positiveFiniteOrZero(raw);
   }
-  perEnv[edge] = { raw: safeRaw, value };
+  const perEnv = insetValueMemo.get(env);
+  const cached = perEnv ? perEnv[edge] : undefined;
+  if (cached && cached.raw === raw) return cached.value;
+  const value = raw === undefined ? 0 : positiveFiniteOrZero(raw);
+  if (perEnv) {
+    perEnv[edge] = { raw, value };
+  } else {
+    const next = Object.create(null);
+    next[edge] = { raw, value };
+    insetValueMemo.set(env, next);
+  }
   return value;
 }
 
@@ -306,11 +338,11 @@ function nonNegative(value, label) {
     if (value < 0) throw new RangeError(`${label}: expected >= 0, got ${value}`);
     return value;
   }
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Number(value);
-    if (!Number.isFinite(parsed)) throw new TypeError(`${label}: expected finite number, got ${String(value)}`);
-    if (parsed < 0) throw new RangeError(`${label}: expected >= 0, got ${parsed}`);
-    return parsed;
+  if (typeof value === 'string') {
+    const entry = stringNumberEntry(value);
+    if (entry.type === 0) return entry.value;
+    if (entry.type === 2) throw new RangeError(`${label}: expected >= 0, got ${entry.value}`);
+    throw new TypeError(`${label}: expected finite number, got ${String(value)}`);
   }
   const n = toFiniteNumber(value, label);
   if (n < 0) throw new RangeError(`${label}: expected >= 0, got ${n}`);
@@ -369,6 +401,23 @@ function readFastInsetEdges(value) {
   return [t, r, b, l];
 }
 
+function normalizeSafeAreaRectInsets(rect, winW, winH) {
+  const left = Number(rect.left);
+  const top = Number(rect.top);
+  const rightEdge = Number(rect.right);
+  const bottomEdge = Number(rect.bottom);
+  if (!Number.isFinite(left) || !Number.isFinite(top)
+    || !Number.isFinite(rightEdge) || !Number.isFinite(bottomEdge)) {
+    throw new TypeError('safeAreaInsets: safeArea rect must carry finite left/top/right/bottom');
+  }
+  return {
+    left: nonNegative(left, 'safeAreaInsets.left'),
+    top: nonNegative(top, 'safeAreaInsets.top'),
+    right: nonNegative(winW - rightEdge, 'safeAreaInsets.right'),
+    bottom: nonNegative(winH - bottomEdge, 'safeAreaInsets.bottom'),
+  };
+}
+
 export function normalizeSafeAreaInsetsInput(input, windowHint) {
   if (input === undefined || input === null) return { top: 0, right: 0, bottom: 0, left: 0 };
   if (typeof input !== 'object') {
@@ -387,25 +436,6 @@ export function normalizeSafeAreaInsetsInput(input, windowHint) {
     return out;
   }
   const out = { top: 0, right: 0, bottom: 0, left: 0 };
-  const fromRect = (rect, winW, winH) => {
-    // wx `getSystemInfoSync().safeArea` reports the safe rect's own
-    // left/top/right/bottom edges. The window size is NOT in the rect:
-    // right/bottom insets are only derivable when the window size is known.
-    const left = Number(rect.left);
-    const top = Number(rect.top);
-    const rightEdge = Number(rect.right);
-    const bottomEdge = Number(rect.bottom);
-    if (!Number.isFinite(left) || !Number.isFinite(top)
-      || !Number.isFinite(rightEdge) || !Number.isFinite(bottomEdge)) {
-      throw new TypeError('safeAreaInsets: safeArea rect must carry finite left/top/right/bottom');
-    }
-    return {
-      left: nonNegative(left, 'safeAreaInsets.left'),
-      top: nonNegative(top, 'safeAreaInsets.top'),
-      right: nonNegative(winW - rightEdge, 'safeAreaInsets.right'),
-      bottom: nonNegative(winH - bottomEdge, 'safeAreaInsets.bottom'),
-    };
-  };
   let source = input;
   // A wx `safeArea` rect is only recognised when explicitly marked
   // (`__isWxSafeAreaRect: true`) or nested under a `safeArea` key; a bare
@@ -429,7 +459,7 @@ export function normalizeSafeAreaInsetsInput(input, windowHint) {
     if (!Number.isFinite(winW) || winW <= 0 || !Number.isFinite(winH) || winH <= 0) {
       throw new TypeError('safeAreaInsets: wx safeArea rect needs a window size (pass windowWidth/windowHeight on the env or use inset distances)');
     }
-    const derived = fromRect(rectCandidate, winW, winH);
+    const derived = normalizeSafeAreaRectInsets(rectCandidate, winW, winH);
     for (const edge of SAFE_AREA_EDGES) out[edge] = derived[edge];
     return out;
   }
@@ -453,7 +483,9 @@ export function normalizeSafeAreaInsetsInput(input, windowHint) {
     else if (hasOwn(source, camel) && source[camel] !== undefined) raw = source[camel];
     else if (hasOwn(source, kebab) && source[kebab] !== undefined) raw = source[kebab];
     else continue;
-    out[edge] = nonNegative(raw, EDGE_INSET_LABEL[edge]);
+    out[edge] = typeof raw === 'number' && raw >= 0 && raw < Infinity
+      ? raw
+      : nonNegative(raw, EDGE_INSET_LABEL[edge]);
   }
   return out;
 }
@@ -788,7 +820,14 @@ function selectSafeAreaCandidate(source, depth) {
  */
 const sourceInsetsMemo = new WeakMap();
 const SOURCE_CACHE_DIRECT = 1;
-const SOURCE_CACHE_SAFE_AREA_INSETS = 2;
+const SOURCE_CACHE_CANDIDATE = 2;
+
+const PLAIN_DISTANCE_KEYS = Object.freeze([
+  'top', 'safeAreaInsetTop', 'safe-area-inset-top',
+  'right', 'safeAreaInsetRight', 'safe-area-inset-right',
+  'bottom', 'safeAreaInsetBottom', 'safe-area-inset-bottom',
+  'left', 'safeAreaInsetLeft', 'safe-area-inset-left',
+]);
 
 function plainDistanceSnapshot(obj) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
@@ -799,20 +838,14 @@ function plainDistanceSnapshot(obj) {
   }
   const snap = new Array(24);
   let any = false;
-  for (let i = 0; i < 4; i += 1) {
-    const edge = SAFE_AREA_EDGES[i];
-    const camel = EDGE_CAMEL[edge];
-    const kebab = EDGE_KEBAB[edge];
-    const keys = [edge, camel, kebab];
-    for (let k = 0; k < 3; k += 1) {
-      const key = keys[k];
-      const v = obj[key];
-      const own = hasOwn(obj, key);
-      if (!isPrimitiveRaw(v) || (v !== undefined && !own)) return null;
-      if (v !== undefined && own) any = true;
-      snap[(i * 3 + k) * 2] = v;
-      snap[(i * 3 + k) * 2 + 1] = own ? 1 : 0;
-    }
+  for (let k = 0; k < 12; k += 1) {
+    const key = PLAIN_DISTANCE_KEYS[k];
+    const v = obj[key];
+    const own = hasOwn(obj, key);
+    if (!isPrimitiveRaw(v) || (v !== undefined && !own)) return null;
+    if (v !== undefined && own) any = true;
+    snap[k * 2] = v;
+    snap[k * 2 + 1] = own ? 1 : 0;
   }
   return any ? snap : null;
 }
@@ -827,6 +860,56 @@ function snapshotEdgesMatch(obj, snap) {
       if (!isPrimitiveRaw(v) || !Object.is(v, snap[idx])) return false;
       if (hasOwn(obj, key) !== (snap[idx + 1] === 1)) return false;
     }
+  }
+  return true;
+}
+
+function isPlainObjectOrNullProto(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  const proto = Object.getPrototypeOf(obj);
+  return proto === Object.prototype || proto === null;
+}
+
+function cacheableInsetHolder(candidate) {
+  if (!isPlainObjectOrNullProto(candidate) || candidate[SAFE_AREA_RECT_MARK] === true) return null;
+  if (hasOwn(candidate, 'safeArea')) return null;
+  if (hasOwn(candidate, 'insets')) {
+    const desc = Object.getOwnPropertyDescriptor(candidate, 'insets');
+    if (!desc || !('value' in desc) || !isPlainObjectOrNullProto(desc.value)) return null;
+    if (!Object.is(candidate.insets, desc.value)) return null;
+    return desc.value;
+  }
+  return candidate;
+}
+
+function dataDistanceSnapshot(holder) {
+  if (!isPlainObjectOrNullProto(holder) || hasOwn(holder, 'insets') || hasOwn(holder, 'safeArea')) return null;
+  const snap = new Array(24);
+  let any = false;
+  for (let k = 0; k < 12; k += 1) {
+    const key = PLAIN_DISTANCE_KEYS[k];
+    const desc = Object.getOwnPropertyDescriptor(holder, key);
+    if (desc !== undefined) {
+      if (!('value' in desc) || !isPrimitiveRaw(desc.value) || !Object.is(holder[key], desc.value)) return null;
+      snap[k * 2] = desc.value;
+      snap[k * 2 + 1] = 1;
+      if (desc.value !== undefined) any = true;
+    } else {
+      if (holder[key] !== undefined) return null;
+      snap[k * 2] = undefined;
+      snap[k * 2 + 1] = 0;
+    }
+  }
+  return any ? snap : null;
+}
+
+function candidateSnapshotMatches(candidate, holder, snap) {
+  if (!isPlainObjectOrNullProto(candidate) || candidate[SAFE_AREA_RECT_MARK] === true) return false;
+  if (cacheableInsetHolder(candidate) !== holder) return false;
+  const next = dataDistanceSnapshot(holder);
+  if (!next) return false;
+  for (let i = 0; i < 24; i += 1) {
+    if (!Object.is(next[i], snap[i])) return false;
   }
   return true;
 }
@@ -847,18 +930,9 @@ function probeSourceInsetsMemo(source, width, height) {
       if (!snapshotEdgesMatch(source, entry.snap)) return undefined;
       return entry.out;
     }
-    if (entry.kind === SOURCE_CACHE_SAFE_AREA_INSETS) {
-      const proto = Object.getPrototypeOf(source);
-      if (proto !== Object.prototype && proto !== null) return undefined;
-      const cand = source.safeAreaInsets;
-      if (!cand || typeof cand !== 'object' || Array.isArray(cand)) return undefined;
-      const cProto = Object.getPrototypeOf(cand);
-      if (cProto !== Object.prototype && cProto !== null) return undefined;
-      if (hasOwn(cand, 'insets') || hasOwn(cand, 'safeArea')
-        || cand.safeArea !== undefined || cand[SAFE_AREA_RECT_MARK] === true) {
-        return undefined;
-      }
-      if (!snapshotEdgesMatch(cand, entry.snap)) return undefined;
+    if (entry.kind === SOURCE_CACHE_CANDIDATE) {
+      if (selectSafeAreaCandidate(source, 0) !== entry.candidate) return undefined;
+      if (!candidateSnapshotMatches(entry.candidate, entry.holder, entry.snap)) return undefined;
       return entry.out;
     }
   } catch {
@@ -869,20 +943,18 @@ function probeSourceInsetsMemo(source, width, height) {
 
 function storeSourceInsetsMemo(source, candidate, width, height, out) {
   try {
-    if (candidate === source) {
-      if (source.safeAreaInsets !== undefined || source.insets !== undefined
-        || source.safeArea !== undefined || source['safe-area'] !== undefined) {
-        return;
-      }
+    if (candidate === source && source.safeAreaInsets === undefined
+      && source.insets === undefined && source.safeArea === undefined
+      && source['safe-area'] === undefined) {
       const snap = plainDistanceSnapshot(source);
       if (snap) sourceInsetsMemo.set(source, { kind: SOURCE_CACHE_DIRECT, w: width, h: height, snap, out });
       return;
     }
-    if (source.safeAreaInsets === candidate) {
-      const snap = plainDistanceSnapshot(candidate);
-      if (snap) {
-        sourceInsetsMemo.set(source, { kind: SOURCE_CACHE_SAFE_AREA_INSETS, w: width, h: height, snap, out });
-      }
+    const holder = cacheableInsetHolder(candidate);
+    if (!holder) return;
+    const snap = dataDistanceSnapshot(holder);
+    if (snap && selectSafeAreaCandidate(source, 0) === candidate) {
+      sourceInsetsMemo.set(source, { kind: SOURCE_CACHE_CANDIDATE, candidate, holder, w: width, h: height, snap, out });
     }
   } catch {
     return;
@@ -908,6 +980,7 @@ export function readSafeAreaInsetsFromSource(source, width, height) {
     storeSourceInsetsMemo(source, candidate, width, height, out);
     return out;
   } catch {
+    storeSourceInsetsMemo(source, candidate, width, height, null);
     return null;
   }
 }
