@@ -255,15 +255,16 @@ function readV2F32(words, index) {
 }
 
 function styleWordLengthOf(raw) {
-  try {
-    if (raw instanceof ArrayBuffer) return Math.floor(raw.byteLength / 4);
-    if (ArrayBuffer.isView(raw)) {
-      return typeof raw.length === 'number' ? raw.length : Math.floor(raw.byteLength / 4);
+  if (raw instanceof ArrayBuffer) return Math.floor(raw.byteLength / 4);
+  if (ArrayBuffer.isView(raw)) {
+    return typeof raw.length === 'number' ? raw.length : Math.floor(raw.byteLength / 4);
+  }
+  if (raw && typeof raw === 'object') {
+    const u32 = raw.u32;
+    if (u32 && typeof u32.length === 'number') {
+      return u32.length;
     }
-    if (raw && typeof raw === 'object' && raw.u32 && typeof raw.u32.length === 'number') {
-      return raw.u32.length;
-    }
-  } catch { return 0; }
+  }
   return 0;
 }
 
@@ -285,26 +286,26 @@ function isStyleRecordValue(raw) {
 }
 
 function v2WordsOf(raw) {
-  try {
-    if (raw instanceof ArrayBuffer) {
-      if (raw.byteLength < STYLE_RECORD_V2_STRIDE_WORDS * 4) return null;
-      return new Uint32Array(raw, 0, STYLE_RECORD_V2_STRIDE_WORDS);
+  if (raw instanceof ArrayBuffer) {
+    if (raw.byteLength < STYLE_RECORD_V2_STRIDE_WORDS * 4) return null;
+    return new Uint32Array(raw, 0, STYLE_RECORD_V2_STRIDE_WORDS);
+  }
+  if (ArrayBuffer.isView(raw)) {
+    if (raw instanceof Uint32Array) {
+      return raw.length >= STYLE_RECORD_V2_STRIDE_WORDS
+        ? raw.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS) : null;
     }
-    if (ArrayBuffer.isView(raw)) {
-      if (raw instanceof Uint32Array) {
-        return raw.length >= STYLE_RECORD_V2_STRIDE_WORDS
-          ? raw.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS) : null;
-      }
-      if (raw.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4) {
-        return new Uint32Array(raw.buffer, raw.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
-      }
-      return null;
+    if (raw.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4) {
+      return new Uint32Array(raw.buffer, raw.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
     }
-    if (raw && typeof raw === 'object' && raw.u32 && typeof raw.u32.length === 'number'
-      && raw.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
-      return raw.u32;
+    return null;
+  }
+  if (raw && typeof raw === 'object') {
+    const u32 = raw.u32;
+    if (u32 && typeof u32.length === 'number' && u32.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
+      return u32;
     }
-  } catch { return null; }
+  }
   return null;
 }
 
@@ -495,19 +496,9 @@ function v2InheritedOnlyProps(node, resolveStyle, recordInput, sideTables) {
   if (typeof resolveStyle.getStyleRecordV2 !== 'function') return null;
   const ownFields = v2LiftedFieldsOf(recordInput, sideTables);
   if (ownFields === null) return null;
-  let parent = null;
-  try {
-    parent = safeGet(node, 'parentNode');
-  } catch {
-    parent = null;
-  }
+  const parent = safeGet(node, 'parentNode');
   if (!parent || typeof parent !== 'object') return null;
-  let parentFields = null;
-  try {
-    parentFields = v2LiftedFieldsOf(resolveStyle.getStyleRecordV2(parent), sideTables);
-  } catch {
-    parentFields = null;
-  }
+  const parentFields = v2LiftedFieldsOf(resolveStyle.getStyleRecordV2(parent), sideTables);
   if (parentFields === null) return null;
   const inheritedOnly = [];
   for (const prop of V2_LIFTED_INHERITED_PROPS) {
@@ -583,15 +574,11 @@ const RESET_NON_INHERITED = new Set([
   'mix-blend-mode', 'display',
 ]);
 function authoredAttrOf(node, prop) {
-  try {
-    for (const [rawName, rawValue] of attrEntries(node)) {
-      if (String(rawName).toLowerCase() === prop) {
-        const t = String(rawValue ?? '').trim();
-        if (t) return t;
-      }
+  for (const [rawName, rawValue] of attrEntries(node)) {
+    if (String(rawName).toLowerCase() === prop) {
+      const t = String(rawValue ?? '').trim();
+      if (t) return t;
     }
-  } catch {
-    // hostile node getters degrade to no authored value
   }
   return null;
 }
@@ -604,14 +591,10 @@ function resolveInheritedResetValue(node, resolveStyle, prop) {
     seen.add(cur);
     if (safeGet(cur, 'nodeType') === 1) {
       if (resolveStyle && typeof resolveStyle.getSvgPaintEntry === 'function') {
-        try {
-          const ae = resolveStyle.getSvgPaintEntry(cur);
-          if (ae && ae.effective instanceof Map && ae.effective.has(prop)) {
-            const v = ae.effective.get(prop);
-            if (typeof v === 'string' && v.trim()) return v.trim();
-          }
-        } catch {
-          // ancestor SGP1 read failures fall through to authored attrs
+        const ae = resolveStyle.getSvgPaintEntry(cur);
+        if (ae && ae.effective instanceof Map && ae.effective.has(prop)) {
+          const v = ae.effective.get(prop);
+          if (typeof v === 'string' && v.trim()) return v.trim();
         }
       }
       const attr = authoredAttrOf(cur, prop);
@@ -689,107 +672,97 @@ function mergeResolverProps(base, entry, node, resolveStyle) {
   };
 }
 
+function packerTypedError(code, message, cause) {
+  if (cause && typeof cause === "object" && typeof cause.code === "string") return cause;
+  const err = new TypeError(message);
+  err.code = code;
+  if (cause !== undefined) err.cause = cause;
+  return err;
+}
+
 function resolveForNode(node, resolveStyle) {
-  if (resolveStyle === null || resolveStyle === undefined) return null;
   try {
-    if (typeof resolveStyle === 'function') {
-      return normalizeResolvedPlain(resolveStyle(node));
+    return resolveForNodeInner(node, resolveStyle);
+  } catch (err) {
+    throw packerTypedError("SVG_RESOLVE_STYLE_FAILED", "serializeSvgNode: resolveStyle evaluation failed", err);
+  }
+}
+
+function resolveForNodeInner(node, resolveStyle) {
+  if (resolveStyle === null || resolveStyle === undefined) return null;
+  if (typeof resolveStyle === 'function') {
+    return normalizeResolvedPlain(resolveStyle(node));
+  }
+  if (typeof resolveStyle.resolveNode === 'function') {
+    const raw = resolveStyle.resolveNode(node);
+    const cache = resolveStyle._cache;
+    const entry = cache && typeof cache.get === 'function' ? cache.get(node) : null;
+    // M492 (S6-5d): the resolver's StyleRecord v2 row is the sole record
+    // source. A v1 80-word record returned by resolveNode has no v2 row and
+    // is never slot-read: fall back to getStyleRecordV2 / the cache entry's
+    // styleRecordV2, else the documented non-v1 default (entry props only).
+    // Plain-object and Map returns are resolved-style values and go straight
+    // to normalizeResolvedPlain like before.
+    let recordInput = raw;
+    if (isStyleRecordValue(raw)) {
+      let v2Row = isV2StyleRecord(raw) ? raw : null;
+      if (v2Row === null && typeof resolveStyle.getStyleRecordV2 === 'function') {
+        const fetched = resolveStyle.getStyleRecordV2(node);
+        if (isV2StyleRecord(fetched)) v2Row = fetched;
+      }
+      if (v2Row === null && entry && isV2StyleRecord(entry.styleRecordV2)) {
+        v2Row = entry.styleRecordV2;
+      }
+      recordInput = v2Row;
     }
-    if (typeof resolveStyle.resolveNode === 'function') {
-      let raw = null;
-      try {
-        raw = resolveStyle.resolveNode(node);
-      } catch {
-        raw = null;
+    const base = normalizeResolvedPlain(recordInput);
+    // M241: lift the v2 row's textExtras side record (font-family string
+    // pool entry, font-style code, font-variant-numeric bit mask) when the
+    // resolver exposes the kernel side tables. Nothing is fabricated for
+    // resolvers without them (plain Map/function sources).
+    if (base && base.record) {
+      let sideTables = null;
+      if (typeof resolveStyle.getStyleRecordV2SideTables === 'function') {
+        sideTables = resolveStyle.getStyleRecordV2SideTables();
       }
-      let entry = null;
-      try {
-        const cache = resolveStyle._cache;
-        if (cache && typeof cache.get === 'function') entry = cache.get(node);
-      } catch {
-        entry = null;
-      }
-      // M492 (S6-5d): the resolver's StyleRecord v2 row is the sole record
-      // source. A v1 80-word record returned by resolveNode has no v2 row and
-      // is never slot-read: fall back to getStyleRecordV2 / the cache entry's
-      // styleRecordV2, else the documented non-v1 default (entry props only).
-      // Plain-object and Map returns are resolved-style values and go straight
-      // to normalizeResolvedPlain like before.
-      let recordInput = raw;
-      if (isStyleRecordValue(raw)) {
-        let v2Row = isV2StyleRecord(raw) ? raw : null;
-        if (v2Row === null && typeof resolveStyle.getStyleRecordV2 === 'function') {
-          try {
-            const fetched = resolveStyle.getStyleRecordV2(node);
-            if (isV2StyleRecord(fetched)) v2Row = fetched;
-          } catch {
-            v2Row = null;
+      if (sideTables !== null) {
+        const sideFields = v2SideRecordFieldsOf(v2WordsOf(recordInput), sideTables);
+        if (sideFields !== null) {
+          for (const [prop, value] of Object.entries(sideFields)) {
+            base.props.push([prop, value]);
           }
         }
-        if (v2Row === null && entry && isV2StyleRecord(entry.styleRecordV2)) {
-          v2Row = entry.styleRecordV2;
-        }
-        recordInput = v2Row;
       }
-      const base = normalizeResolvedPlain(recordInput);
-      // M241: lift the v2 row's textExtras side record (font-family string
-      // pool entry, font-style code, font-variant-numeric bit mask) when the
-      // resolver exposes the kernel side tables. Nothing is fabricated for
-      // resolvers without them (plain Map/function sources).
-      if (base && base.record) {
-        let sideTables = null;
-        if (typeof resolveStyle.getStyleRecordV2SideTables === 'function') {
-          try {
-            sideTables = resolveStyle.getStyleRecordV2SideTables();
-          } catch {
-            sideTables = null;
-          }
-        }
-        if (sideTables !== null) {
-          const sideFields = v2SideRecordFieldsOf(v2WordsOf(recordInput), sideTables);
-          if (sideFields !== null) {
-            for (const [prop, value] of Object.entries(sideFields)) {
-              base.props.push([prop, value]);
-            }
-          }
-        }
-        // M241: the kernel row is the element's computed style (inherited
-        // values included) and the kernel never reads SVG presentation
-        // attributes. A lifted inheritable value equal to the parent's row
-        // came from inheritance, so it must not outrank an authored
-        // presentation attribute (CSS: attribute beats inheritance).
-        const inheritedOnly = v2InheritedOnlyProps(node, resolveStyle, recordInput, sideTables);
-        if (inheritedOnly !== null && inheritedOnly.length > 0) base.inheritedOnly = inheritedOnly;
-      }
-      let sgp1Entry = null;
-      try { if (typeof resolveStyle.getSvgPaintEntry === 'function') sgp1Entry = resolveStyle.getSvgPaintEntry(node); } catch { sgp1Entry = null; }
-      if (sgp1Entry && sgp1Entry.effective instanceof Map) {
-        const sgp1Merged = mergeResolverProps(base, sgp1Entry, node, resolveStyle);
-        if (sgp1Entry.inheritedOnly && sgp1Entry.inheritedOnly.length > 0) {
-          const inh = Array.isArray(sgp1Merged.inheritedOnly) ? sgp1Merged.inheritedOnly.slice() : [];
-          for (const p of sgp1Entry.inheritedOnly) if (!inh.includes(p)) inh.push(p);
-          sgp1Merged.inheritedOnly = inh;
-        }
-        return sgp1Merged;
-      }
-      if (entry && typeof entry === 'object') {
-        const merged = mergeResolverProps(base, entry, node, resolveStyle);
-        if (merged.props.length === 0 && merged.custom.length === 0) return null;
-        return merged;
-      }
-      return base;
+      // M241: the kernel row is the element's computed style (inherited
+      // values included) and the kernel never reads SVG presentation
+      // attributes. A lifted inheritable value equal to the parent's row
+      // came from inheritance, so it must not outrank an authored
+      // presentation attribute (CSS: attribute beats inheritance).
+      const inheritedOnly = v2InheritedOnlyProps(node, resolveStyle, recordInput, sideTables);
+      if (inheritedOnly !== null && inheritedOnly.length > 0) base.inheritedOnly = inheritedOnly;
     }
-    if (typeof resolveStyle.get === 'function') {
-      let v;
-      try {
-        v = resolveStyle.get(node);
-      } catch {
-        return null;
+    const sgp1Entry = typeof resolveStyle.getSvgPaintEntry === 'function'
+      ? resolveStyle.getSvgPaintEntry(node)
+      : null;
+    if (sgp1Entry && sgp1Entry.effective instanceof Map) {
+      const sgp1Merged = mergeResolverProps(base, sgp1Entry, node, resolveStyle);
+      if (sgp1Entry.inheritedOnly && sgp1Entry.inheritedOnly.length > 0) {
+        const inh = Array.isArray(sgp1Merged.inheritedOnly) ? sgp1Merged.inheritedOnly.slice() : [];
+        for (const p of sgp1Entry.inheritedOnly) if (!inh.includes(p)) inh.push(p);
+        sgp1Merged.inheritedOnly = inh;
       }
-      return normalizeResolvedPlain(v ?? null);
+      return sgp1Merged;
     }
-  } catch {
-    return null;
+    if (entry && typeof entry === 'object') {
+      const merged = mergeResolverProps(base, entry, node, resolveStyle);
+      if (merged.props.length === 0 && merged.custom.length === 0) return null;
+      return merged;
+    }
+    return base;
+  }
+  if (typeof resolveStyle.get === 'function') {
+    const v = resolveStyle.get(node);
+    return normalizeResolvedPlain(v ?? null);
   }
   return null;
 }
@@ -802,12 +775,7 @@ function isDroppedOrUnknownElement(node) {
 
 function validateComponent(node, depth, ancestors) {
   if (!node || typeof node !== 'object') return;
-  let nodeType;
-  try {
-    nodeType = node.nodeType;
-  } catch {
-    nodeType = undefined;
-  }
+  const nodeType = node.nodeType;
   if (nodeType === NODE_TYPE_TEXT || nodeType === 8) return;
   if (nodeType === NODE_TYPE_FRAGMENT || nodeType === NODE_TYPE_DOCUMENT) {
     if (depth > SVG1_MAX_DEPTH) {
@@ -840,12 +808,7 @@ function validateComponent(node, depth, ancestors) {
 function flattenChildren(node, out) {
   for (const child of childrenOf(node)) {
     if (!child || typeof child !== 'object') continue;
-    let nodeType;
-    try {
-      nodeType = child.nodeType;
-    } catch {
-      nodeType = undefined;
-    }
+    const nodeType = child.nodeType;
     if (nodeType === NODE_TYPE_TEXT) {
       out.push(child);
     } else if (nodeType === NODE_TYPE_FRAGMENT || nodeType === NODE_TYPE_DOCUMENT) {
@@ -872,20 +835,16 @@ function normalizePackOptions(root, options) {
     );
   }
   const ancestorCustoms = [];
-  try {
-    const parent = root && typeof root === 'object' ? safeGet(root, 'parentNode') : null;
-    if (parent && typeof parent === 'object') {
-      const scope = customScopeFor(parent, null);
-      if (scope && typeof scope === 'object') {
-        for (const [k, v] of scope) {
-          if (typeof k === 'string' && CUSTOM_PROP_NAME_RE.test(k) && typeof v === 'string') {
-            ancestorCustoms.push([k, v]);
-          }
+  const parent = root && typeof root === 'object' ? safeGet(root, 'parentNode') : null;
+  if (parent && typeof parent === 'object') {
+    const scope = customScopeFor(parent, null);
+    if (scope && typeof scope === 'object') {
+      for (const [k, v] of scope) {
+        if (typeof k === 'string' && CUSTOM_PROP_NAME_RE.test(k) && typeof v === 'string') {
+          ancestorCustoms.push([k, v]);
         }
       }
     }
-  } catch {
-    ancestorCustoms.length = 0;
   }
   const customPropsRows = [];
   if (opts.customProps !== null && opts.customProps !== undefined) {
@@ -941,12 +900,8 @@ function normalizePackOptions(root, options) {
 }
 
 function hasAuthoredAttr(node, lowerName) {
-  try {
-    for (const [rawName] of attrEntries(node)) {
-      if (String(rawName).toLowerCase() === lowerName) return true;
-    }
-  } catch {
-    return false;
+  for (const [rawName] of attrEntries(node)) {
+    if (String(rawName).toLowerCase() === lowerName) return true;
   }
   return false;
 }

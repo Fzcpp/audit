@@ -531,47 +531,59 @@ test('M910: throwing getAttributeNames degrades to the attribute maps', () => {
   assert.match(out, /viewBox="0 0 24 24"/);
 });
 
-test('M910: throwing resolver callback degrades to authored values', () => {
+test('M910: throwing resolver callback fails closed with typed error and cause (ADR-037)', () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
     '<svg viewBox="0 0 24 24"><path d="M0 0" fill="red"/></svg>',
   );
-  const out = serializeSvgNode(svg, {
-    width: 24,
-    height: 24,
-    resolveStyle: () => { throw new Error('resolver boom'); },
-  });
-  assert.match(out, /fill="red"/);
+  const boom = new Error('resolver boom');
+  assert.throws(
+    () => serializeSvgNode(svg, { width: 24, height: 24, resolveStyle: () => { throw boom; } }),
+    (err) => {
+      assert.equal(err instanceof Error, true);
+      assert.equal(err.code, 'SVG_RESOLVE_STYLE_FAILED');
+      assert.equal(err.cause, boom);
+      return true;
+    },
+  );
 });
 
-test('M910: throwing parentNode getter on the root degrades instead of throwing', () => {
+test('M910: throwing parentNode getter on the root fails closed with typed error and cause (ADR-037)', () => {
   const root = duckEl('svg', { viewBox: '0 0 24 24' }, []);
+  const boom = new Error('boom');
   Object.defineProperty(root, 'parentNode', {
     configurable: true,
-    get() { throw new Error('boom'); },
+    get() { throw boom; },
   });
-  let out = null;
-  assert.doesNotThrow(() => { out = serializeSvgNode(root, { width: 24, height: 24 }); });
-  assert.match(out, /<svg[^>]*viewBox="0 0 24 24"/);
+  assert.throws(
+    () => serializeSvgNode(root, { width: 24, height: 24 }),
+    (err) => {
+      assert.equal(err instanceof Error, true);
+      assert.equal(err.code, 'SVG_QUERY_PROPERTY_READ_FAILED');
+      assert.equal(err.cause, boom);
+      return true;
+    },
+  );
 });
 
-test('M910: throwing nodeType getter degrades at the entry helpers', () => {
+test('M910: throwing nodeType getter fails closed with typed error and cause at entry helpers (ADR-037)', () => {
   const hostile = { _tagLower: 'svg', tagName: 'svg', childNodes: [], style: {} };
+  const boom = new Error('boom');
   Object.defineProperty(hostile, 'nodeType', {
     configurable: true,
-    get() { throw new Error('boom'); },
+    get() { throw boom; },
   });
-  // Entry check treats it as a non-element: the documented TypeError,
-  // never the getter's own error.
-  assert.throws(() => serializeSvgNode(hostile), (err) => {
-    assert.ok(err instanceof TypeError, String(err));
-    assert.match(err.message, /expected an <svg> element node/);
+  const checkTyped = (err) => {
+    assert.equal(err instanceof Error, true);
+    assert.equal(err.code, 'SVG_QUERY_PROPERTY_READ_FAILED');
+    assert.equal(err.cause, boom);
     return true;
-  });
-  assert.equal(svgIntrinsicSizeOf(hostile), null);
-  assert.equal(svgAspectRatioOf(hostile), null);
-  assert.deepEqual(svgCssWidthPxOf(hostile), { kind: 'none', value: null });
+  };
+  assert.throws(() => serializeSvgNode(hostile), checkTyped);
+  assert.throws(() => svgIntrinsicSizeOf(hostile), checkTyped);
+  assert.throws(() => svgAspectRatioOf(hostile), checkTyped);
+  assert.throws(() => svgCssWidthPxOf(hostile), checkTyped);
 });
 
 test('M910: NaN viewBox yields intrinsic nulls and no NaN dimensions in output', () => {
