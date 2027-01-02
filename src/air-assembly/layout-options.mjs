@@ -422,7 +422,6 @@ const TEXT_STYLE_INITIAL_VALUES = Object.freeze({
 });
 const CSS_LENGTH_TOKEN_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|%)?$/;
 const CSS_UNITLESS_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/;
-const PLAIN_ASCII_VALUE_RE = /^[\x20-\x7e]*$/;
 const OWN_PROP_SIMPLE_RE = /^[a-z][a-z-]*$/;
 const ownPropNameCache = new Map();
 const lengthTokenCache = new Map();
@@ -440,11 +439,6 @@ function cachedMapSet(cache, key, value) {
 function cachedMapGet(cache, key) {
   const hit = cache.get(key);
   return hit === CACHE_NO_VALUE ? undefined : hit;
-}
-
-function isWellFormedCssText(text) {
-  if (!PLAIN_ASCII_VALUE_RE.test(text)) return false;
-  return true;
 }
 
 function putTextField(out, key, value, onlyUndefined) {
@@ -2380,24 +2374,12 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     'font-style', 'font-weight', 'font-size', 'line-height', 'font-family',
   ]);
 
-  const EMPTY_CUSTOM_VARS = new Map();
-
-  function resolveDeclarationVars(text, customVars, hasCustomVars) {
-    if (!hasCustomVars && !text.includes('var(') && isWellFormedCssText(text)) return text;
-    return resolveVarsViaValueCore(text, customVars || EMPTY_CUSTOM_VARS);
-  }
-
   function buildOwnLonghands(sortedDecls, rawCustom) {
-    let customVars = null;
-    let hasCustomVars = false;
-    if (rawCustom instanceof Map && rawCustom.size > 0) {
-      customVars = customPropertyEntries(rawCustom);
-      hasCustomVars = customVars.size > 0;
-    }
+    const customVars = customPropertyEntries(rawCustom);
     const longhands = new Map();
     for (const d of sortedDecls) {
       if (d.prop === 'all') {
-        const allValue = resolveDeclarationVars(d.value, customVars, hasCustomVars);
+        const allValue = resolveVarsViaValueCore(d.value, customVars);
         if (allValue === null || allValue === undefined) continue;
         const t = allValue.trim().toLowerCase();
         if (t === 'initial' || t === 'inherit' || t === 'unset' || t === 'revert' || t === 'revert-layer') {
@@ -2406,7 +2388,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         continue;
       }
       if (d.prop.startsWith('--')) continue;
-      const resolved = resolveDeclarationVars(d.value, customVars, hasCustomVars);
+      const resolved = resolveVarsViaValueCore(d.value, customVars);
       if (resolved === null || resolved === undefined) continue;
       const value = resolved.trim();
       if (!value) continue;
@@ -2441,8 +2423,6 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   }
 
   const ownDeclMemo = new WeakMap();
-
-  const ownLonghandsCache = new Map();
 
   function ownDeclarationsFor(node, entry, vp) {
     if (!entry || typeof entry !== 'object') return EMPTY_OWN_DECLARATIONS;
@@ -2508,35 +2488,9 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     collectOwnInlineDeclarations(node, decls);
     const sorted = decls.sort(compareOwnDeclPriority);
     const rawCustom = safeTextField(() => entry.rawCustom);
-    const customMap = rawCustom instanceof Map ? rawCustom : null;
-    const cacheKey = ownLonghandsCacheKey(sorted, customMap);
-    if (cacheKey !== null) {
-      const cached = ownLonghandsCache.get(cacheKey);
-      if (cached !== undefined) {
-        requireValueCoreAdapter('resolveVars');
-        return cached;
-      }
-    }
-    const map = buildOwnLonghands(sorted, customMap);
-    if (cacheKey !== null) cachedMapSet(ownLonghandsCache, cacheKey, map);
+    const custom = rawCustom instanceof Map ? rawCustom : new Map();
+    const map = buildOwnLonghands(sorted, custom);
     return map;
-  }
-
-  function ownLonghandsCacheKey(sortedDecls, customMap) {
-    let hasCustom = false;
-    let customPart = '';
-    if (customMap && customMap.size > 0) {
-      hasCustom = true;
-      for (const [k, v] of customMap) {
-        customPart += `${typeof k}:${String(k).length}:${k}${typeof v}:${String(v).length}:${v};`;
-      }
-    }
-    let s = hasCustom ? 'C:' : 'N:';
-    for (let i = 0; i < sortedDecls.length; i += 1) {
-      const d = sortedDecls[i];
-      s += `${d.important ? 1 : 0}${d.inline ? 1 : 0}${d.specificity[0]},${d.specificity[1]},${d.specificity[2]}@${d.order}:${d.index}:${d.prop.length}:${d.prop}${d.value.length}:${d.value}|`;
-    }
-    return hasCustom ? s + '\nC' + customPart : s;
   }
 
   const v2TextExtrasRowCache = new WeakMap();

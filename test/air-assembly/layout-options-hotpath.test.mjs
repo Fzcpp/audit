@@ -18,6 +18,8 @@ import {
 } from '../../src/air-assembly/layout-options.mjs';
 import * as currentModule from '../../src/air-assembly/layout-options.mjs';
 import {
+  VALUE_CORE_ADAPTER_ERROR,
+  ValueCoreAdapterError,
   createValueCoreAdapter,
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
@@ -31,11 +33,13 @@ import {
 let baselineModule = null;
 const priorValueProvider = getValueCoreAdapterProvider();
 let valueAdapter = null;
+let coreExports = null;
 
 before(async () => {
   const wasmBytes = fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
   const instance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {});
-  valueAdapter = createValueCoreAdapter({ exports: instance.exports, memory: instance.exports.memory });
+  coreExports = instance.exports;
+  valueAdapter = createValueCoreAdapter({ exports: coreExports, memory: coreExports.memory });
   setValueCoreAdapterProvider(valueAdapter);
 
   const BASE_SHA = 'c4967feef03538480260d03b7e50fa7b9b670b33';
@@ -426,7 +430,169 @@ test('layout-options mutation isolation: mutating returned objects never pollute
   }
 });
 
-test('layout-options ownDeclarations cache shares pure intermediate across entries only for identical sorted declarations', () => {
+test('layout-options value-core fail-closed: unbound provider throws for non-var() declarations and shorthand', () => {
+  const prior = getValueCoreAdapterProvider();
+  try {
+    setValueCoreAdapterProvider(null);
+    const resolver = {
+      _lookupSideEntry: () => ({ effective: new Map(), fontSize: 16 }),
+      resolveNode: () => null,
+    };
+    const hooks = createResolverLayoutHooks(resolver, { viewport: { width: 800, height: 600 } });
+    const node = { nodeType: 1, tagName: 'DIV', style: { letterSpacing: '1px' }, parentNode: null };
+    assert.throws(
+      () => hooks.getTextStyle(node, { width: 800, height: 600 }),
+      (error) => error instanceof ValueCoreAdapterError
+        && error.reason === 'adapter-unbound'
+        && error.code === VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      'unbound value core must fail closed for a plain inline letter-spacing declaration',
+    );
+    const declared = {
+      _rules: [{ ast: parseSelectorList('.x'), declarations: [{ prop: 'letter-spacing', value: '1px' }], media: null, order: 0 }],
+      _lookupSideEntry: () => ({ effective: new Map(), fontSize: 16 }),
+      resolveNode: () => null,
+    };
+    const rulesHooks = createResolverLayoutHooks(declared, { viewport: { width: 800, height: 600 } });
+    const ruleNode = { nodeType: 1, tagName: 'DIV', className: 'x', style: '', parentNode: null };
+    assert.throws(
+      () => rulesHooks.getTextStyle(ruleNode, { width: 800, height: 600 }),
+      (error) => error instanceof ValueCoreAdapterError && error.reason === 'adapter-unbound',
+      'unbound value core must fail closed for a matched rule declaration',
+    );
+    setValueCoreAdapterProvider(prior);
+    const fontHooks = createResolverLayoutHooks({
+      _rules: [{ ast: parseSelectorList('.f'), declarations: [{ prop: 'font', value: 'italic 600 18px/1.4 sans-serif' }], media: null, order: 0 }],
+      _lookupSideEntry: () => ({ effective: new Map(), fontSize: 16 }),
+      resolveNode: () => null,
+    }, { viewport: { width: 800, height: 600 } });
+    setValueCoreAdapterProvider(null);
+    const fontNode = { nodeType: 1, tagName: 'DIV', className: 'f', style: '', parentNode: null };
+    assert.throws(
+      () => fontHooks.getTextStyle(fontNode, { width: 800, height: 600 }),
+      (error) => error instanceof ValueCoreAdapterError && error.reason === 'adapter-unbound',
+      'unbound value core must fail closed for a font shorthand declaration',
+    );
+  } finally {
+    setValueCoreAdapterProvider(prior);
+  }
+});
+
+function makeFaultExports(overrides) {
+  const out = { memory: coreExports.memory };
+  for (const key of Object.keys(coreExports)) {
+    if (key === 'memory') continue;
+    out[key] = typeof coreExports[key] === 'function' ? (...args) => coreExports[key](...args) : coreExports[key];
+  }
+  return Object.assign(out, overrides);
+}
+
+test('layout-options value-core fail-closed: status 11 faults on resolve_vars/expand_shorthand repeat for identical declarations on distinct entries', () => {
+  const prior = getValueCoreAdapterProvider();
+  try {
+    let faultStatus = 11;
+    let faultCode = 11;
+    let resolveCalls = 0;
+    let expandCalls = 0;
+    let faultMode = 'vars';
+    let lastFaultCode = null;
+    const exportsObj = makeFaultExports({
+      air_style_value_resolve_vars(...args) {
+        if (faultMode !== 'vars') {
+          lastFaultCode = null;
+          return coreExports.air_style_value_resolve_vars(...args);
+        }
+        resolveCalls += 1;
+        lastFaultCode = faultCode;
+        return faultStatus;
+      },
+      air_style_value_expand_shorthand(...args) {
+        if (faultMode !== 'expand') {
+          lastFaultCode = null;
+          return coreExports.air_style_value_expand_shorthand(...args);
+        }
+        expandCalls += 1;
+        lastFaultCode = faultCode;
+        return faultStatus;
+      },
+      air_style_value_error_code() {
+        if (lastFaultCode !== null) return lastFaultCode;
+        return coreExports.air_style_value_error_code();
+      },
+    });
+    setValueCoreAdapterProvider(createValueCoreAdapter({ exports: exportsObj, memory: coreExports.memory }));
+    const rules = [
+      { ast: parseSelectorList('.a'), declarations: [{ prop: 'letter-spacing', value: '1px' }], media: null, order: 0 },
+      { ast: parseSelectorList('.f'), declarations: [{ prop: 'font', value: 'italic 600 18px/1.4 sans-serif' }], media: null, order: 1 },
+    ];
+    const makeResolver = () => ({
+      _rules: rules.map((r) => ({ ...r })),
+      _lookupSideEntry: () => ({ effective: new Map(), fontSize: 16 }),
+      resolveNode: () => null,
+    });
+    const nodeA1 = { nodeType: 1, tagName: 'DIV', className: 'a', style: '', parentNode: null };
+    const nodeA2 = { nodeType: 1, tagName: 'DIV', className: 'a', style: '', parentNode: null };
+    const hooks1 = createResolverLayoutHooks(makeResolver(), { viewport: { width: 800, height: 600 } });
+    const hooks2 = createResolverLayoutHooks(makeResolver(), { viewport: { width: 800, height: 600 } });
+    assert.throws(
+      () => hooks1.getTextStyle(nodeA1, { width: 800, height: 600 }),
+      (error) => error instanceof ValueCoreAdapterError
+        && error.code === VALUE_CORE_ADAPTER_ERROR.OOB
+        && error.details && error.details.status === 11
+        && error.details.operation === 'resolveVars',
+      'first entry must propagate resolveVars status 11',
+    );
+    assert.throws(
+      () => hooks2.getTextStyle(nodeA2, { width: 800, height: 600 }),
+      (error) => error instanceof ValueCoreAdapterError
+        && error.code === VALUE_CORE_ADAPTER_ERROR.OOB
+        && error.details && error.details.status === 11
+        && error.details.operation === 'resolveVars',
+      'second distinct entry with identical declaration must also propagate resolveVars status 11',
+    );
+    assert.ok(resolveCalls >= 2, `resolve_vars kernel export must be entered per call (got ${resolveCalls})`);
+
+    faultMode = 'expand';
+    faultStatus = 11;
+    faultCode = 11;
+    const fontOnlyRules = [{ ast: parseSelectorList('.f'), declarations: [{ prop: 'font', value: 'italic 600 18px/1.4 sans-serif' }], media: null, order: 1 }];
+    const makeFontResolver = () => ({
+      _rules: fontOnlyRules,
+      _lookupSideEntry: () => ({ effective: new Map(), fontSize: 16 }),
+      resolveNode: () => null,
+    });
+    const hooksF1 = createResolverLayoutHooks(makeFontResolver(), { viewport: { width: 800, height: 600 } });
+    const hooksF2 = createResolverLayoutHooks(makeFontResolver(), { viewport: { width: 800, height: 600 } });
+    const nodeF1 = { nodeType: 1, tagName: 'DIV', className: 'f', style: '', parentNode: null };
+    const nodeF2 = { nodeType: 1, tagName: 'DIV', className: 'f', style: '', parentNode: null };
+    assert.throws(
+      () => hooksF1.getTextStyle(nodeF1, { width: 800, height: 600 }),
+      (error) => error instanceof ValueCoreAdapterError
+        && error.code === VALUE_CORE_ADAPTER_ERROR.OOB
+        && error.details && error.details.status === 11
+        && error.details.operation === 'expandShorthand',
+      'first entry must propagate expandShorthand status 11',
+    );
+    assert.throws(
+      () => hooksF2.getTextStyle(nodeF2, { width: 800, height: 600 }),
+      (error) => error instanceof ValueCoreAdapterError
+        && error.code === VALUE_CORE_ADAPTER_ERROR.OOB
+        && error.details && error.details.status === 11
+        && error.details.operation === 'expandShorthand',
+      'second distinct entry with identical font shorthand must also propagate status 11',
+    );
+    assert.ok(expandCalls >= 2, `expand_shorthand kernel export must be entered per call (got ${expandCalls})`);
+
+    // Positive control: once the fault clears the same resolver path succeeds.
+    faultMode = 'none';
+    const hooksOk = createResolverLayoutHooks(makeResolver(), { viewport: { width: 800, height: 600 } });
+    const okStyle = hooksOk.getTextStyle(nodeA1, { width: 800, height: 600 });
+    assert.ok(okStyle && typeof okStyle === 'object', 'cleared fault restores normal resolution');
+  } finally {
+    setValueCoreAdapterProvider(prior);
+  }
+});
+
+test('layout-options distinct rawCustom entries keep their own declaration results', () => {
   const node1 = { nodeType: 1, tagName: 'DIV', className: 'x', style: '', parentNode: null };
   const node2 = { nodeType: 1, tagName: 'DIV', className: 'x', style: '', parentNode: null };
   const e1 = { effective: new Map(), rawCustom: new Map([['--a', '1px']]), fontSize: 20 };
