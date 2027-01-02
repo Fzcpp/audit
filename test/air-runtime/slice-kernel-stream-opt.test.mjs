@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
 import { KERNEL_EXPANDED_INSTANCE_STREAM } from '../../src/air-runtime/render-plan-core.mjs';
-import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
+import { createAirRuntime, planBackdropDrawSegments } from '../../src/air-runtime/runtime.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
   createSideTables,
@@ -513,6 +513,124 @@ test('M1042 end-to-end createAirRuntime segmented draws and mid-frame fallbacks 
     assertDrawCallStreamsEqual(cCustom.drawCalls, bCustom.drawCalls, 'custom writeInstance packOptions');
     for (const call of cCustom.drawCalls) {
       assert.notEqual(call.packed.instanceStream, KERNEL_EXPANDED_INSTANCE_STREAM, 'custom writer bypasses kernel slice');
+    }
+  });
+});
+
+test('M1042 r1 P1: in-place plan.items element replace/swap with unchanged array ref rebuilds shared Map like baseline', async () => {
+  await withBaselineModules(({ baselineSlice, currentSlice, prepareCtx }) => {
+    const runSeq = (label, steps) => {
+      const f = makeSyntheticStream();
+      const ctx = prepareCtx(f.plan, f.fullPacked, f.ranges, f.items.length, f.total, STRIDE);
+      assert.equal(ctx.ok, true);
+      for (let i = 0; i < steps.length; i += 1) {
+        const { mutate, seg } = steps[i](f, i);
+        void mutate;
+        const expected = baselineSlice(f.plan, seg, f.fullPacked, f.buffer, f.ranges, f.items.length, f.total, STRIDE);
+        const shared = currentSlice(f.plan, seg, f.fullPacked, f.buffer, f.ranges, f.items.length, f.total, STRIDE, ctx);
+        assertSliceEqual(shared, expected, `${label} step ${i} shared`);
+        assert.equal(shared === null, expected === null, `${label} step ${i} null parity`);
+      }
+    };
+
+    runSeq('replace plan.items[2] old/new drawItems refs', [
+      (f) => ({ seg: { drawItems: [{ item: f.items[0] }, { item: f.items[4] }] } }),
+      (f) => {
+        const oldItem = f.items[2];
+        const freshItem = { kind: 77, rect: [50, 60, 70, 80], tag: 'replacement' };
+        f.plan.items[2] = freshItem;
+        assert.equal(f.plan.items, f.items, 'same plan.items array reference');
+        assert.equal(f.items[2], freshItem, 'in-place element replace');
+        f.segOldRef = { drawItems: [{ item: oldItem }, { item: f.items[0] }] };
+        f.segNewRef = { drawItems: [{ item: freshItem }, { item: f.items[4] }] };
+        return { seg: f.segOldRef };
+      },
+      (f) => ({ seg: f.segNewRef }),
+      (f) => ({ seg: { drawItems: [{ item: f.items[4] }, { item: f.items[10] }] } }),
+    ]);
+
+    runSeq('swap plan.items[0] and plan.items[4] in place repeatedly', [
+      (f) => ({ seg: { drawItems: [{ item: f.items[0] }, { item: f.items[4] }] } }),
+      (f) => {
+        const tmp = f.plan.items[0];
+        f.plan.items[0] = f.plan.items[4];
+        f.plan.items[4] = tmp;
+        return { seg: { drawItems: [{ item: f.items[4] }, { item: f.items[0] }, { item: f.items[2] }] } };
+      },
+      (f) => {
+        const tmp = f.plan.items[1];
+        f.plan.items[1] = f.plan.items[10];
+        f.plan.items[10] = tmp;
+        return { seg: { drawItems: [{ item: f.items[1] }, { item: f.items[10] }] } };
+      },
+    ]);
+
+    runSeq('replace then restore original reference across many segments', [
+      (f) => {
+        f.saved = f.plan.items[5];
+        f.plan.items[5] = { kind: 55, tag: 'temp' };
+        return { seg: { drawItems: [{ item: f.saved }] } };
+      },
+      (f) => {
+        f.plan.items[5] = f.saved;
+        return { seg: { drawItems: [{ item: f.saved }, { item: f.items[2] }] } };
+      },
+      (f) => ({ seg: { drawItems: [{ item: f.items[2] }] } }),
+    ]);
+  });
+});
+
+test('M1042 r1 P1: outer segment loop hooks mutating ctx.plan.items in place match fixed-sha baseline per segment', async () => {
+  await withBaselineModules(({ baselineRuntime }) => {
+    const pickDrawIndices = (plan, count) => {
+      const segs = planBackdropDrawSegments(plan);
+      const out = [];
+      for (const seg of segs) {
+        for (const entry of seg.drawItems) {
+          if (entry && entry.item && Number.isInteger(entry.fullIndex) && !out.includes(entry.fullIndex)) {
+            out.push(entry.fullIndex);
+            if (out.length === count) return out;
+          }
+        }
+      }
+      return out;
+    };
+    const scenarios = [
+      ['hook replaces later-segment item in place after seg 0 (old seg.drawItems ref falls back)', (ctx, fired) => {
+        if (fired.n === 0) {
+          fired.n += 1;
+          const idx = pickDrawIndices(ctx.plan, 3)[1];
+          fired.targetIndex = idx;
+          ctx.plan.items[idx] = { ...ctx.plan.items[idx], tag: 'replaced-in-place' };
+        }
+      }],
+      ['hook swaps two draw items in place after seg 0 (ranges/buffer order changes)', (ctx, fired) => {
+        if (fired.n === 0) {
+          fired.n += 1;
+          const idxs = pickDrawIndices(ctx.plan, 3);
+          const a = idxs[1];
+          const b = idxs[2];
+          const tmp = ctx.plan.items[a];
+          ctx.plan.items[a] = ctx.plan.items[b];
+          ctx.plan.items[b] = tmp;
+        }
+      }],
+      ['hook mutates plan.items on every segment boundary consecutively', (ctx, fired) => {
+        fired.n += 1;
+        const idxs = pickDrawIndices(ctx.plan, 4);
+        const slot = idxs[fired.n % idxs.length];
+        ctx.plan.items[slot] = { ...ctx.plan.items[slot], tag: `step-${fired.n}` };
+      }],
+    ];
+    for (const [label, mutateHook] of scenarios) {
+      const makeHook = () => {
+        const state = { n: 0, targetIndex: -1 };
+        return (ctx) => { mutateHook(ctx, state); };
+      };
+      const b = executeFixture(baselineRuntime, makeHook());
+      const c = executeFixture(createAirRuntime, makeHook());
+      assertDrawCallStreamsEqual(c.drawCalls, b.drawCalls, label);
+      assert.ok(c.drawCalls[0].packed.instanceStream === KERNEL_EXPANDED_INSTANCE_STREAM, `${label}: seg0 sliced before hook`);
     }
   });
 });

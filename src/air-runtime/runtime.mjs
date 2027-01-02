@@ -1336,7 +1336,16 @@ function prepareKernelStreamSliceContext(plan, fullPacked, fullRanges, fullRange
     ok: true,
     fullIndexByItem,
     fullItems,
+    fullItemsSnapshot: fullItems.slice(),
   };
+}
+
+function kernelStreamSharedCtxFresh(ctx, fullItems) {
+  if (ctx.fullItems !== fullItems || ctx.fullItemsSnapshot.length !== fullItems.length) return false;
+  for (let i = 0; i < fullItems.length; i += 1) {
+    if (ctx.fullItemsSnapshot[i] !== fullItems[i]) return false;
+  }
+  return true;
 }
 
 function sliceKernelStreamForSegment(plan, seg, fullPacked, fullBuffer, fullRanges, fullRangeCount, fullInstanceCount, stride, sharedCtx = null) {
@@ -1363,7 +1372,7 @@ function sliceKernelStreamForSegment(plan, seg, fullPacked, fullBuffer, fullRang
   }
   if (expectedStart !== fullInstanceCount) return null;
   let fullIndexByItem;
-  if (sharedCtx && sharedCtx.ok && sharedCtx.fullItems === fullItems) {
+  if (sharedCtx && sharedCtx.ok && kernelStreamSharedCtxFresh(sharedCtx, fullItems)) {
     fullIndexByItem = sharedCtx.fullIndexByItem;
   } else {
     fullIndexByItem = new Map();
@@ -1372,6 +1381,11 @@ function sliceKernelStreamForSegment(plan, seg, fullPacked, fullBuffer, fullRang
       if (item !== null && typeof item === 'object' && !fullIndexByItem.has(item)) {
         fullIndexByItem.set(item, i);
       }
+    }
+    if (sharedCtx && sharedCtx.ok) {
+      sharedCtx.fullIndexByItem = fullIndexByItem;
+      sharedCtx.fullItems = fullItems;
+      sharedCtx.fullItemsSnapshot = fullItems.slice();
     }
   }
   const segItems = [];
