@@ -306,23 +306,28 @@ test('m1029: { once: true } change listeners run for one flip only', () => {
   tracker.clear();
 });
 
-test('m1029: a throwing change listener does not block later listeners or onchange', () => {
+test('m1029: a throwing change listener fails closed with typed cause and stops onchange delivery', () => {
   let viewport = { width: 1000, height: 800, dpr: 1 };
   const tracker = createMediaTracker({ getViewport: () => viewport });
   const mql = tracker.matchMedia('(max-width: 980px)');
   const log = [];
   mql.addEventListener('change', () => { throw new Error('listener boom'); });
-  mql.addEventListener('change', (e) => log.push(['after-throw', e.matches]));
   mql.onchange = (e) => log.push(['onchange', e.matches]);
 
   viewport = { width: 900, height: 800, dpr: 1 };
-  assert.doesNotThrow(() => tracker.update());
-  assert.deepEqual(log, [['after-throw', true], ['onchange', true]]);
-  assert.equal(mql.matches, true);
+  assert.throws(
+    () => tracker.update(),
+    (err) => err.name === 'MediaTrackerError' && err.code === 'MEDIA_DISPATCH_FAILED' && err.cause?.message === 'listener boom',
+  );
+  assert.deepEqual(log, [], 'onchange never runs as a fallback after a listener failure');
+  assert.throws(
+    () => mql.dispatchEvent({ type: 'change', defaultPrevented: false }),
+    (err) => err.name === 'MediaTrackerError' && err.code === 'MEDIA_DISPATCH_FAILED' && err.cause?.message === 'listener boom',
+  );
   tracker.clear();
 });
 
-test('m1029: a throwing onchange is routed to onHandlerError and never escapes update()', () => {
+test('m1029: a throwing onchange fails closed with MEDIA_ONCHANGE_FAILED and never routes to onHandlerError fallback', () => {
   let viewport = { width: 1000, height: 800, dpr: 1 };
   const routed = [];
   const tracker = createMediaTracker({
@@ -333,9 +338,15 @@ test('m1029: a throwing onchange is routed to onHandlerError and never escapes u
   mql.onchange = () => { throw new Error('onchange boom'); };
 
   viewport = { width: 900, height: 800, dpr: 1 };
-  assert.doesNotThrow(() => tracker.update());
-  assert.deepEqual(routed, [['onchange boom', '(max-width: 980px)']]);
-  assert.equal(mql.matches, true);
+  assert.throws(
+    () => tracker.update(),
+    (err) => err.name === 'MediaTrackerError' && err.code === 'MEDIA_ONCHANGE_FAILED' && err.cause?.message === 'onchange boom',
+  );
+  assert.throws(
+    () => mql.dispatchEvent({ type: 'change', defaultPrevented: false }),
+    (err) => err.name === 'MediaTrackerError' && err.code === 'MEDIA_ONCHANGE_FAILED' && err.cause?.message === 'onchange boom',
+  );
+  assert.deepEqual(routed, [], 'onHandlerError is not a swallow/fallback path');
   tracker.clear();
 });
 
