@@ -59,7 +59,8 @@ const walkOrderStats = { builds: 0, hits: 0, nodeVisits: 0 };
 function buildWalkEntry(root) {
   const order = [];
   const kidsRefs = [];
-  const kidsSnapshots = [];
+  const lensList = [];
+  const flatKids = [];
   const ranks = new Map();
   let rank = 0;
   const stack = [root];
@@ -78,12 +79,13 @@ function buildWalkEntry(root) {
     const rawKids = node.childNodes;
     const kids = Array.isArray(rawKids) ? rawKids : null;
     kidsRefs.push(kids);
-    if (!kids) {
-      kidsSnapshots.push(null);
+    if (kids === null) {
+      lensList.push(-1);
       continue;
     }
     const kidCount = kids.length;
-    kidsSnapshots.push(kidCount > 0 ? kids.slice() : null);
+    lensList.push(kidCount);
+    for (let j = 0; j < kidCount; j += 1) flatKids.push(kids[j]);
     for (let i = kidCount - 1; i >= 0; i -= 1) stack[top++] = kids[i];
   }
   walkOrderStats.builds += 1;
@@ -91,7 +93,8 @@ function buildWalkEntry(root) {
   return {
     order,
     kidsRefs,
-    kidsSnapshots,
+    kidsLens: new Int32Array(lensList),
+    flatKids,
     ranks,
     epoch: undefined,
     rootKids,
@@ -102,8 +105,11 @@ function buildWalkEntry(root) {
 function walkEntryMatches(entry) {
   const order = entry.order;
   const kidsRefs = entry.kidsRefs;
-  const kidsSnapshots = entry.kidsSnapshots;
+  const kidsLens = entry.kidsLens;
+  const flatKids = entry.flatKids;
   const length = order.length;
+  if (kidsLens.length !== length) return false;
+  let k = 0;
   for (let i = 0; i < length; i += 1) {
     const node = order[i];
     if (node === null || typeof node !== 'object') return false;
@@ -113,18 +119,13 @@ function walkEntryMatches(entry) {
       if (Array.isArray(rawKids)) return false;
       continue;
     }
-    if (rawKids !== expected) return false;
-    const kids = rawKids;
-    const snapshot = kidsSnapshots[i];
-    if (snapshot === null) {
-      if (kids.length !== 0) return false;
-      continue;
-    }
-    const kidCount = kids.length;
-    if (kidCount !== snapshot.length) return false;
+    const kidCount = kidsLens[i];
+    if (rawKids !== expected || rawKids.length !== kidCount) return false;
+    if (kidCount === 0) continue;
     for (let j = 0; j < kidCount; j += 1) {
-      if (kids[j] !== snapshot[j]) return false;
+      if (rawKids[j] !== flatKids[k + j]) return false;
     }
+    k += kidCount;
   }
   return true;
 }
