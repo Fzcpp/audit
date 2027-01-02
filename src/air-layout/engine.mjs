@@ -22,8 +22,29 @@ export const LAYOUT_ENGINE_NAME = 'air-layout';
 
 const V2_WORDS = 128;
 
+class LayoutEngineError extends Error {
+  constructor(message, code = 'LAYOUT_ENGINE_ERROR', options = undefined) {
+    super(message, options);
+    this.name = 'LayoutEngineError';
+    this.code = code;
+  }
+}
+
+function isTypedError(value) {
+  return value instanceof Error && typeof value.code === 'string' && value.code.length > 0;
+}
+
+function failEngine(stage, err) {
+  if (isTypedError(err)) throw err;
+  throw new LayoutEngineError(
+    `air-layout engine failed at ${stage}: ${err && err.message ? err.message : String(err)}`,
+    'LAYOUT_ENGINE_FAILURE',
+    { cause: err },
+  );
+}
+
 function safeGet(obj, key) {
-  try { return obj ? obj[key] : undefined; } catch (_e) { return undefined; }
+  return obj == null ? undefined : obj[key];
 }
 
 function isStyleRecordLike(value) {
@@ -58,7 +79,9 @@ function rawV2Words(record) {
     if (record.u32 && typeof record.u32.length === 'number' && record.u32.length >= V2_WORDS) {
       return record.u32;
     }
-  } catch (_e) { /* ignore */ }
+  } catch (err) {
+    failEngine('rawV2Words', err);
+  }
   return null;
 }
 
@@ -135,7 +158,9 @@ function scalarTextInto(v, depth, out) {
       scalarTextInto(safeGet(v, keys[i]), depth - 1, out);
       out.push(',');
     }
-  } catch (_e) { out.push('err'); return; }
+  } catch (err) {
+    failEngine('scalarText', err);
+  }
   out.push('}');
 }
 
@@ -252,7 +277,6 @@ function compareTypedKeyRef(a, b) {
 const STYLE_FIELDS_CACHE = new WeakMap();
 const SF_DIRECT_COUNT = STYLE_DIRECT_KEYS.length;
 const SF_GP_COUNT = GP_PROPS.length;
-const SF_THROWN = {};
 
 function styleFieldValOf(v) {
   if (v === undefined || v === null || v === '') return v;
@@ -276,7 +300,7 @@ function matchVStyleDeclEntries(source, entry) {
   if (!cssDesc || cssDesc.get !== entry.protoCssGet) return false;
   if (source.getPropertyValue !== entry.gpRef) return false;
   let adapter;
-  try { adapter = resolveInlineCoreAdapter(); } catch (_e) { return false; }
+  try { adapter = resolveInlineCoreAdapter(); } catch (err) { failEngine('resolveInlineCoreAdapter', err); }
   if (!adapter || adapter !== entry.adapter || adapter.isDisposed || adapter.serializeEntries !== entry.serializeFn) return false;
   const entries = source._entries;
   const triples = entry.triples;
@@ -302,7 +326,7 @@ function matchStyleFieldsTrace(source, entry) {
       if (typeof gp === 'function') {
         for (let i = 0; i < SF_GP_COUNT; i++) {
           let v;
-          try { v = gp.call(source, GP_PROPS[i]); } catch (_e) { v = SF_THROWN; }
+          v = gp.call(source, GP_PROPS[i]);
           if (!traceValEq(v, tr[SF_DIRECT_COUNT + 2 + i])) return false;
         }
       }
@@ -326,7 +350,9 @@ function matchStyleFieldsTrace(source, entry) {
     const margins = source.margins;
     const mObj = margins && typeof margins === 'object' && margins !== source ? margins : null;
     return mObj === entry.marginsObj;
-  } catch (_e) { return false; }
+  } catch (err) {
+    failEngine('matchStyleFieldsTrace', err);
+  }
 }
 
 function buildStyleFieldsEntry(source) {
@@ -347,13 +373,9 @@ function buildStyleFieldsEntry(source) {
     tr.push(gp);
     if (typeof gp === 'function') {
       for (let i = 0; i < SF_GP_COUNT; i++) {
-        try {
-          const v = gp.call(source, GP_PROPS[i]);
-          tr.push(v);
-          if (typeof v === 'string' && RE_HAS_NON_WS.test(v)) own.push(GP_SINK_KEYS[i], v);
-        } catch (_e) {
-          tr.push(SF_THROWN);
-        }
+        const v = gp.call(source, GP_PROPS[i]);
+        tr.push(v);
+        if (typeof v === 'string' && RE_HAS_NON_WS.test(v)) own.push(GP_SINK_KEYS[i], v);
       }
     } else {
       for (let i = 0; i < SF_GP_COUNT; i++) tr.push(undefined);
@@ -371,16 +393,19 @@ function buildStyleFieldsEntry(source) {
         if (val !== null && val !== undefined && val !== '') own.push(key, val);
       }
       entry.keysOk = true;
-    } catch (_e) { entry.keysOk = false; }
+    } catch (err) {
+      STYLE_FIELDS_CACHE.delete(source);
+      failEngine('buildStyleFieldsEntry.keys', err);
+    }
     if (!entry.keysOk) {
       STYLE_FIELDS_CACHE.delete(source);
       return null;
     }
     const margins = source.margins;
     entry.marginsObj = margins && typeof margins === 'object' && margins !== source ? margins : null;
-  } catch (_e) {
+  } catch (err) {
     STYLE_FIELDS_CACHE.delete(source);
-    return null;
+    failEngine('buildStyleFieldsEntry', err);
   }
   if (source instanceof VStyleDeclaration && Object.getPrototypeOf(source) === VStyleDeclaration.prototype) {
     try {
@@ -406,7 +431,11 @@ function buildStyleFieldsEntry(source) {
         entry.protoCssGet = cssDesc.get;
         entry.gpRef = tr[SF_DIRECT_COUNT + 1];
       }
-    } catch (_e) { entry.vs = false; }
+    } catch (err) {
+      entry.vs = false;
+      STYLE_FIELDS_CACHE.delete(source);
+      failEngine('buildStyleFieldsEntry.vstyle', err);
+    }
   }
   if (!entry.vs) {
     STYLE_FIELDS_CACHE.delete(source);
@@ -440,10 +469,8 @@ function styleFieldsPartsUncached(source, sink, depth) {
     if (typeof source.getPropertyValue === 'function') {
       const gp = source.getPropertyValue;
       for (let i = 0; i < SF_GP_COUNT; i++) {
-        try {
-          const v = gp.call(source, GP_PROPS[i]);
-          if (typeof v === 'string' && RE_HAS_NON_WS.test(v)) sink.push(GP_SINK_KEYS[i], v);
-        } catch (_e) { /* ignore */ }
+        const v = gp.call(source, GP_PROPS[i]);
+        if (typeof v === 'string' && RE_HAS_NON_WS.test(v)) sink.push(GP_SINK_KEYS[i], v);
       }
     }
     try {
@@ -461,12 +488,16 @@ function styleFieldsPartsUncached(source, sink, depth) {
           if (val != null && val !== '') sink.push(key, val);
         }
       }
-    } catch (_e) { /* ignore */ }
+    } catch (err) {
+      failEngine('styleFieldsPartsUncached.keys', err);
+    }
     const margins = source.margins;
     if (margins !== null && typeof margins === 'object' && margins !== source) {
       styleFieldsParts(margins, sink, depth + 1);
     }
-  } catch (_e) { sink.push('#err'); }
+  } catch (err) {
+    failEngine('styleFieldsPartsUncached', err);
+  }
 }
 
 function isVStyleDeclarationMemoSource(source) {
@@ -475,8 +506,8 @@ function isVStyleDeclarationMemoSource(source) {
     if (!Array.isArray(source._entries)) return false;
     const adapter = resolveInlineCoreAdapter();
     return !!(adapter && !adapter.isDisposed && typeof adapter.serializeEntries === 'function');
-  } catch (_e) {
-    return false;
+  } catch (err) {
+    failEngine('isVStyleDeclarationMemoSource', err);
   }
 }
 
@@ -490,7 +521,7 @@ function styleFieldsParts(source, sink, depth) {
     const cached = STYLE_FIELDS_CACHE.get(source);
     if (cached !== undefined) {
       let ok = false;
-      try { ok = matchVStyleDeclEntries(source, cached) && matchStyleFieldsTrace(source, cached); } catch (_e) { ok = false; }
+      ok = matchVStyleDeclEntries(source, cached) && matchStyleFieldsTrace(source, cached);
       if (ok) {
         pushOwnParts(cached.own, sink);
         if (cached.marginsObj !== null) styleFieldsParts(cached.marginsObj, sink, depth + 1);
@@ -729,15 +760,6 @@ function makeSegCompareSink() {
   };
 }
 
-// Style-kernel resolver faults must fail the layout pass instead of degrading
-// to a missing side-table snapshot. Name/code check keeps this module free of
-// air-style kernel imports.
-function isStyleKernelResolverError(error) {
-  if (!error || typeof error !== 'object') return false;
-  if (error.name === 'StyleKernelResolverError') return true;
-  return typeof error.code === 'string' && error.code.startsWith('STYLE_KERNEL_');
-}
-
 /**
  * wasm 适配器接口（保留）。返回对接 Rust ABI v2 的布局引擎。
  * @param {{ wasmBytes?: any, WebAssemblyModule?: object, getStyleRecord?: Function, styleOf?: Function, measureTextRun?: Function, getFlexBasis?: Function, getGridStyle?: Function, getRootFontSize?: Function, rootFontSize?: number, getMarginAuto?: Function, getVerticalAlign?: Function, getAspectRatio?: Function, getIntrinsicSize?: Function, getPseudoStyle?: Function, getPseudoBox?: Function, getPseudoContent?: Function, getTableStyle?: Function, getTableSpan?: Function }} [options]
@@ -951,8 +973,8 @@ export function createLayoutEngine(options = {}) {
       sink.bad = false;
       styleFieldsPartsFreshCompare(src, sink, 0);
       return !sink.bad && sink.idx === seg.end;
-    } catch (_e) {
-      return false;
+    } catch (err) {
+      failEngine('matchWalkSeg', err);
     } finally {
       seg.checking = false;
       sink.arr = null;
@@ -983,7 +1005,9 @@ export function createLayoutEngine(options = {}) {
         }
       }
       return true;
-    } catch (_e) { return false; }
+    } catch (err) {
+      failEngine('matchNodeStyleSlice', err);
+    }
   }
 
   // Reusable scratch tuple [n, a0, a1, a2, a3] for the distinct style source
@@ -1122,7 +1146,9 @@ export function createLayoutEngine(options = {}) {
           }
         }
       }
-    } catch (_e) { /* ignore */ }
+    } catch (err) {
+      failEngine('pushSvgExtraMap', err);
+    }
   }
 
   function pushNodeExtraVal(sink, arrSink, tag, raw) {
@@ -1291,7 +1317,9 @@ export function createLayoutEngine(options = {}) {
     try {
       pushMemoNodeStyleSlice(node, record, sink);
       styleFieldsOfNodeExtras(node, sink);
-    } catch (_e) { sink.push('#node-err'); }
+    } catch (err) {
+      failEngine('styleFieldsOfNode', err);
+    }
     return sink;
   }
   function fieldsEqual(a, b) {
@@ -1322,7 +1350,7 @@ export function createLayoutEngine(options = {}) {
   }
   function recordFor(node, getter) {
     if (getter) {
-      try { return getter(node); } catch (_e) { return undefined; }
+      return getter(node);
     }
     return defaultRecordOf(node);
   }
@@ -1443,7 +1471,7 @@ export function createLayoutEngine(options = {}) {
         ? safeGet(co, 'getFontAssets')
         : (typeof safeGet(opts, 'getFontAssets') === 'function' ? safeGet(opts, 'getFontAssets') : null);
       if (getter) {
-        try { multiRaw = getter(); } catch (_getterError) { multiRaw = null; }
+        multiRaw = getter();
       }
     }
     let primaryRaw = safeGet(co, 'fontAsset');
@@ -1618,10 +1646,8 @@ export function createLayoutEngine(options = {}) {
       entry.ok = ok;
       if (cached === undefined) v2WordsFillCache.set(record, entry);
       return ok;
-    } catch (_e) {
-      if (bulkOut) out.fill(0xffffffff, offset, offset + V2_WORDS);
-      else for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
-      return false;
+    } catch (err) {
+      failEngine('fillV2Words', err);
     }
   }
   function v2GetterOf(callOptions) {
@@ -1643,7 +1669,7 @@ export function createLayoutEngine(options = {}) {
     }
     let hooked = null;
     if (getter) {
-      try { hooked = getter(node, null); } catch (_e) { hooked = null; }
+      hooked = getter(node, null);
     }
     if (hooked) { out[0] = hooked; out[1] = null; return; }
     const stamped = safeGet(node, 'styleRecordV2');
@@ -1656,17 +1682,11 @@ export function createLayoutEngine(options = {}) {
   function sideTablesV2Of(callOptions) {
     const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
     if (typeof safeGet(co, 'getStyleRecordV2SideTables') === 'function') {
-      try { return co.getStyleRecordV2SideTables() || null; } catch (_e) {
-        if (isStyleKernelResolverError(_e)) throw _e;
-        return null;
-      }
+      return co.getStyleRecordV2SideTables() || null;
     }
     if (safeGet(co, 'sideTablesV2') !== undefined) return safeGet(co, 'sideTablesV2') || null;
     if (typeof safeGet(opts, 'getStyleRecordV2SideTables') === 'function') {
-      try { return opts.getStyleRecordV2SideTables() || null; } catch (_e) {
-        if (isStyleKernelResolverError(_e)) throw _e;
-        return null;
-      }
+      return opts.getStyleRecordV2SideTables() || null;
     }
     return safeGet(opts, 'sideTablesV2') || null;
   }
@@ -1678,8 +1698,7 @@ export function createLayoutEngine(options = {}) {
     // scalarText serialization (depth-bounded, sorted keys) so in-place
     // row mutations miss. Returns 'none'/'missing'/'err' sentinels.
     if (!tables || typeof tables !== 'object') return 'none';
-    let table;
-    try { table = tables[kind]; } catch (_e) { return 'err'; }
+    const table = tables[kind];
     if (!table || typeof table !== 'object') return 'none';
     let entry;
     try {
@@ -1695,7 +1714,9 @@ export function createLayoutEngine(options = {}) {
       } else if (Object.prototype.hasOwnProperty.call(table, ref - 1)) {
         entry = table[ref - 1];
       } else return 'missing';
-    } catch (_e) { return 'err'; }
+    } catch (err) {
+      failEngine('typedEntryDesc', err);
+    }
     if (entry == null) return 'none';
     return scalarText(entry, 4);
   }
@@ -2026,7 +2047,7 @@ export function createLayoutEngine(options = {}) {
         fieldCompareSink.arr = cachedFields;
         fieldCompareSink.idx = sliceLen;
         fieldCompareSink.bad = false;
-        try { styleFieldsOfNodeExtras(node, fieldCompareSink); } catch (_e) { fieldCompareSink.push('#node-err'); }
+        styleFieldsOfNodeExtras(node, fieldCompareSink);
         if (fieldCompareSink.bad || fieldCompareSink.idx !== cachedFields.length) return false;
       }
       v2RecordFor(node, v2Getter, rec, hitPair, V2_PROBE);
@@ -2125,7 +2146,9 @@ export function createLayoutEngine(options = {}) {
         if (!Object.prototype.hasOwnProperty.call(b, k) || !valueEq(a[k], b[k], depth - 1)) return false;
       }
       return true;
-    } catch (_e) { return false; }
+    } catch (err) {
+      failEngine('valueEq', err);
+    }
   }
 
   function replayLogMatches(fn, log) {
@@ -2135,15 +2158,12 @@ export function createLayoutEngine(options = {}) {
           const e = entries[i];
           const args = e.args;
           let v;
-          try {
-            v = args.length >= 2 ? fn(args[0], args[1]) : fn(args[0]);
-          } catch (_e) { return false; }
+          v = args.length >= 2 ? fn(args[0], args[1]) : fn(args[0]);
           if (!valueEq(e.val, v, 5)) return false;
         }
       } else {
         for (const [pseudo, e] of entries) {
-          let v;
-          try { v = fn(node, pseudo); } catch (_e) { return false; }
+          const v = fn(node, pseudo);
           if (!valueEq(e.val, v, 5)) return false;
         }
       }
@@ -2169,7 +2189,7 @@ export function createLayoutEngine(options = {}) {
             let inner = log.get(a0);
             if (inner === undefined) { inner = new Map(); log.set(a0, inner); }
             if (inner.get(a1) === undefined) inner.set(a1, { args: [a0, a1], val: v });
-          } catch (_recErr) { /* recording must never break layout */ }
+          } catch (recErr) { failEngine('recordPseudoHookCall', recErr); }
           return v;
         };
       } else {
@@ -2278,7 +2298,15 @@ export function createLayoutEngine(options = {}) {
     if (passOpts.sideTablesV2 === undefined && safeGet(opts, 'sideTablesV2') !== undefined) {
       passOpts.sideTablesV2 = opts.sideTablesV2;
     }
-    const res = rust.layoutTree(rootNode, passOpts);
+    let res;
+    try {
+      res = rust.layoutTree(rootNode, passOpts);
+    } catch (err) {
+      cache = null;
+      lastResult = null;
+      lastById = null;
+      failEngine('layoutTree', err);
+    }
     // The pass itself can mutate stamped v2 records (resolver re-resolve
     // during layout); re-fingerprint so the cached snapshot describes the
     // inputs the pass actually consumed, not a pre-pass transient.
