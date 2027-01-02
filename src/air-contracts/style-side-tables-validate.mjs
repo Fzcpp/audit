@@ -1,12 +1,14 @@
 /**
- * StyleRecord v2 side-table validation: hostile-input-safe collectors,
+ * StyleRecord v2 side-table validation: structured error collectors,
  * the strict row validator and the validating `addSideRow` entry point.
  * Split out of the original single-module side-tables implementation so
  * the runtime resolver/emitter never statically pulls the (large)
  * validator/schema code into the wx engine bundle.
- * Collectors never throw, including on revoked proxies, throwing
- * getters and cyclic structures; validateSideRow throws TypeError for
- * shape problems and RangeError for out-of-range values.
+ * Collectors return structured string errors for invalid side-table data;
+ * exceptional read failures (revoked proxies, throwing getters or traps,
+ * internal validator errors) throw a TypeError carrying `cause` per
+ * ADR-037 zero fallback. validateSideRow throws TypeError for shape
+ * problems and RangeError for out-of-range values.
  *
  * Pure JS leaf for browser and WeChat mini-game bundles: zero host
  * imports, zero DOM dependency, zero host encoding globals.
@@ -81,7 +83,7 @@ const AXIS_FIELDS = Object.freeze(['kind', 'keyword', 'unit', 'value', 'pxTerm']
 const LENGTH_PAIR_FIELDS = Object.freeze(['x', 'y']);
 
 // ---------------------------------------------------------------------------
-// Safe hostile-input reads (collectors never throw)
+// Direct field reads (ADR-037: no swallow catches, no fallback values)
 // ---------------------------------------------------------------------------
 
 const OWN = Object.prototype.hasOwnProperty;
@@ -92,41 +94,25 @@ const I32_MAX = 2147483647;
 
 function isPlainRecord(value) {
   if (value === null || typeof value !== 'object') return false;
-  try {
-    const proto = Object.getPrototypeOf(value);
-    return proto === OBJECT_PROTO || proto === null;
-  } catch {
-    return false;
-  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === OBJECT_PROTO || proto === null;
 }
 
 function safeIsArray(value) {
-  try {
-    return Array.isArray(value);
-  } catch {
-    return false;
-  }
+  return Array.isArray(value);
 }
 
 function safeGet(obj, key) {
-  try {
-    return { ok: true, value: obj[key] };
-  } catch {
-    return { ok: false, value: undefined };
-  }
+  return { ok: true, value: obj[key] };
 }
 
 function safeOwnKeys(obj) {
-  try {
-    return Object.keys(obj);
-  } catch {
-    return null;
-  }
+  return Object.keys(obj);
 }
 
 function safeArrayLength(value) {
   const res = safeGet(value, 'length');
-  if (!res.ok || !Number.isInteger(res.value) || res.value < 0) return -1;
+  if (!Number.isInteger(res.value) || res.value < 0) return -1;
   return res.value;
 }
 
@@ -170,22 +156,13 @@ function tableValuesOf(table) {
 
 function checkUnknownFields(record, allowed, label, errors) {
   const keys = safeOwnKeys(record);
-  if (keys === null) {
-    errors.push(`${label} fields could not be inspected`);
-    return;
-  }
   for (const key of keys) {
     if (!allowed.includes(key)) errors.push(`${label}.${key} is not a declared field`);
   }
 }
 
-function readField(record, field, label, errors) {
-  const res = safeGet(record, field);
-  if (!res.ok) {
-    errors.push(`${label}.${field} could not be read`);
-    return { ok: false, value: undefined };
-  }
-  return { ok: true, value: res.value };
+function readField(record, field) {
+  return safeGet(record, field);
 }
 
 // ---------------------------------------------------------------------------
@@ -1619,11 +1596,26 @@ function isKnownTableKind(tableKind) {
   return typeof tableKind === 'string' && OWN.call(SIDE_TABLE_INDEX, tableKind);
 }
 
+function collectSideRowErrorsInner(tableKind, row) {
+  const errors = [];
+  if (!isKnownTableKind(tableKind)) {
+    return [`unknown side table kind ${describeValue(tableKind)}`];
+  }
+  const label = `${tableKind} row`;
+  if (!isPlainRecord(row)) {
+    return [`${label} must be a plain object, got ${describeValue(row)}`];
+  }
+  checkUnknownFields(row, ROW_FIELDS_BY_KIND[tableKind], label, errors);
+  ROW_VALIDATORS[tableKind](row, label, errors);
+  return errors;
+}
+
 /**
- * Collect structured validation errors for one typed side-table row without
- * throwing, even on hostile input (revoked proxies, throwing getters,
- * cyclic track nodes). Returns an array of human-readable error strings;
- * an empty array means the row is valid.
+ * Collect structured validation errors for one typed side-table row.
+ * Returns an array of human-readable error strings for invalid plain-data
+ * rows (including cyclic track nodes); an empty array means the row is valid.
+ * Exceptional read failures (revoked proxies, throwing getters or traps,
+ * internal validator errors) throw a TypeError with `cause` (ADR-037).
  *
  * @param {*} tableKind one of SIDE_TABLE_KIND
  * @param {*} row candidate row object
@@ -1631,19 +1623,9 @@ function isKnownTableKind(tableKind) {
  */
 export function collectSideRowErrors(tableKind, row) {
   try {
-    const errors = [];
-    if (!isKnownTableKind(tableKind)) {
-      return [`unknown side table kind ${describeValue(tableKind)}`];
-    }
-    const label = `${tableKind} row`;
-    if (!isPlainRecord(row)) {
-      return [`${label} must be a plain object, got ${describeValue(row)}`];
-    }
-    checkUnknownFields(row, ROW_FIELDS_BY_KIND[tableKind], label, errors);
-    ROW_VALIDATORS[tableKind](row, label, errors);
-    return errors;
-  } catch {
-    return [`${String(tableKind)} row: hostile input could not be validated`];
+    return collectSideRowErrorsInner(tableKind, row);
+  } catch (err) {
+    throw new TypeError('collectSideRowErrors: validation failed', { cause: err });
   }
 }
 
@@ -1703,7 +1685,7 @@ function collectTablesErrorsInner(tables) {
         errors.push(`${tableLabel}[${i}] could not be read`);
         continue;
       }
-      const rowErrors = collectSideRowErrors(kind, entry.value);
+      const rowErrors = collectSideRowErrorsInner(kind, entry.value);
       for (const e of rowErrors) errors.push(`${tableLabel}[${i}]: ${e}`);
     }
   }
@@ -1711,9 +1693,10 @@ function collectTablesErrorsInner(tables) {
 }
 
 /**
- * Collect structured validation errors for a whole side-tables container
- * without throwing, even on hostile input. An empty result means every
- * present table is an array of valid rows.
+ * Collect structured validation errors for a whole side-tables container.
+ * An empty result means every present table is an array of valid rows.
+ * Invalid plain-data containers return non-empty error strings; exceptional
+ * read failures throw a TypeError with `cause` (ADR-037 zero fallback).
  *
  * @param {*} tables candidate container from createSideTables()
  * @returns {string[]} structured errors (empty when valid)
@@ -1721,8 +1704,8 @@ function collectTablesErrorsInner(tables) {
 export function collectSideTablesErrors(tables) {
   try {
     return collectTablesErrorsInner(tables);
-  } catch {
-    return ['side tables: hostile input could not be validated'];
+  } catch (err) {
+    throw new TypeError('collectSideTablesErrors: validation failed', { cause: err });
   }
 }
 
