@@ -40,21 +40,29 @@ function escapeMemoPut(memo, key, value) {
   return value;
 }
 export function escapeText(s) {
-  // HOT03: same verdict as the chained-replace oracle (native first-special
-  // search, then one manual pass), but the pass copies untouched runs with
-  // slice() chunks after a charCodeAt scan instead of concatenating one
-  // string per source char.
   const str = String(s);
   const cacheable = str.length <= ESCAPE_MEMO_MAX_INPUT;
   if (cacheable) {
     const hit = ESCAPE_TEXT_MEMO.get(str);
     if (hit !== undefined) return hit;
   }
-  const first = str.search(ESCAPE_TEXT_FIRST_RE);
+  let first;
+  if (str.length <= 256) {
+    first = str.search(ESCAPE_TEXT_FIRST_RE);
+  } else {
+    const a = str.indexOf('&');
+    const b = str.indexOf('<');
+    const c = str.indexOf('>');
+    const d = str.indexOf('\u00a0');
+    first = a;
+    if (b !== -1 && (first === -1 || b < first)) first = b;
+    if (c !== -1 && (first === -1 || c < first)) first = c;
+    if (d !== -1 && (first === -1 || d < first)) first = d;
+  }
   if (first < 0) return cacheable ? escapeMemoPut(ESCAPE_TEXT_MEMO, str, str) : str;
   const n = str.length;
-  let out = '';
-  let start = 0;
+  let out = str.slice(0, first);
+  let start = first;
   for (let i = first; i < n; i++) {
     const c = str.charCodeAt(i);
     let rep;
@@ -71,18 +79,27 @@ export function escapeText(s) {
 }
 const ESCAPE_ATTR_FIRST_RE = /[&"\u00a0]/;
 export function escapeAttr(s) {
-  // HOT03: same shape as escapeText; oracle = & " NBSP only.
   const str = String(s);
   const cacheable = str.length <= ESCAPE_MEMO_MAX_INPUT;
   if (cacheable) {
     const hit = ESCAPE_ATTR_MEMO.get(str);
     if (hit !== undefined) return hit;
   }
-  const first = str.search(ESCAPE_ATTR_FIRST_RE);
+  let first;
+  if (str.length <= 256) {
+    first = str.search(ESCAPE_ATTR_FIRST_RE);
+  } else {
+    const a = str.indexOf('&');
+    const b = str.indexOf('"');
+    const d = str.indexOf('\u00a0');
+    first = a;
+    if (b !== -1 && (first === -1 || b < first)) first = b;
+    if (d !== -1 && (first === -1 || d < first)) first = d;
+  }
   if (first < 0) return cacheable ? escapeMemoPut(ESCAPE_ATTR_MEMO, str, str) : str;
   const n = str.length;
-  let out = '';
-  let start = 0;
+  let out = str.slice(0, first);
+  let start = first;
   for (let i = first; i < n; i++) {
     const c = str.charCodeAt(i);
     let rep;
@@ -169,8 +186,9 @@ const RAWTEXT_TAGS_FOR_SERIALIZE = new Set(['script', 'style']);
 function serializeChildren(node, rawText) {
   const kids = node.childNodes;
   if (!kids || !kids.length) return '';
+  const n = kids.length;
   let out = '';
-  for (let i = 0; i < kids.length; i++) {
+  for (let i = 0; i < n; i++) {
     const c = kids[i];
     const nt = c.nodeType;
     if (nt === 3 || nt === 4) {
