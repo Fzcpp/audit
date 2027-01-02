@@ -732,5 +732,8 @@ test('M1461 hostile/non-string inputs preserve each exported function contract',
   assert.deepEqual(normalizeTextShadowLayers([{ get x() { throw new Error('evil'); } }]), []);
   assert.deepEqual(normalizeTextShadowLayers({ get boxShadow() { throw new Error('evil'); } }), []);
   const hostileInset = { get inset() { throw new Error('evil'); } };
-  assert.equal(parseShadowOutset(hostileInset, { boxShadow: true }), 0);
+  assert.throws(
+    () => parseShadowOutset(hostileInset, { boxShadow: true }),
+    (err) => err instanceof Error && err.message === 'evil',
+  );
 });

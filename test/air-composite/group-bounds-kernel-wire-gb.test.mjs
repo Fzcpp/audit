@@ -434,21 +434,39 @@ test('gbw: ambient kernel fault fails closed in applyGroups (typed group failure
   }
 });
 
-test('gbw: error-mode return surfaces the group kernel failure as ok:false (never a silently wrong rect)', () => {
+test('gbw: errorMode return is rejected fail-closed and group kernel failure throws (never a silently wrong rect)', () => {
   clearGroupBoundsKernel();
   const spied = makeSpiedCore({ overrides: { air_render_group_bounds_compute: () => 11 } });
   withValueProvider(spied.adapter, () => {
-    const { pipeline } = setup({ errorMode: 'return' });
+    assert.throws(
+      () => setup({ errorMode: 'return' }),
+      (err) => {
+        assert.equal(err.name, 'CompositePipelineError');
+        assert.equal(err.code, 'ERR_AIR_COMPOSITE_PIPELINE_INVALID_OPTIONS');
+        assert.ok(err instanceof TypeError);
+        assert.match(err.message, /errorMode:'return' is disabled/);
+        return true;
+      },
+    );
+    const { env, pool, pipeline, acquires } = setup();
     const { plan, packed } = groupPlan({
       mode: 'normal',
       opacity: 0.5,
       effects: { boxShadow: '0 10px 30px red' },
     });
     const { renderer } = makeRecordingRenderer();
-    const result = pipeline.applyGroups(groupCtx(plan, packed, renderer));
-    assert.equal(result.ok, false, 'error mode reports failure');
-    assert.equal(result.code, 'ERR_AIR_COMPOSITE_PIPELINE_GROUP_FAILED');
-    assert.equal(result.appliedCount, 0);
+    assert.throws(
+      () => pipeline.applyGroups(groupCtx(plan, packed, renderer)),
+      (err) => {
+        assert.ok(err instanceof RenderContractError);
+        assert.equal(err.code, 'ERR_AIR_COMPOSITE_PIPELINE_GROUP_FAILED');
+        assert.ok(err.cause);
+        return true;
+      },
+    );
+    assert.equal(acquires.length, 0, 'kernel failure acquires no FBO');
+    assert.equal(pool.getStats().inUse, 0, 'no FBO leaked');
+    assert.deepEqual(env.errors, []);
   });
 });
 

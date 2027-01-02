@@ -533,29 +533,23 @@ test('m1045 P2-4: comma-separated multi-shadow lists split outside parens and ta
   }]));
 });
 
-test('m1045 P2-5: hostile top-level filter/children/clipRect getters do not leak raw host errors', () => {
+test('m1045 P2-5: hostile top-level filter/children/clipRect getters fail closed before acquire without fallback', () => {
   const { env, pool, comp, acquireSizes } = setup();
-  for (const key of ['filter', 'children']) {
+  for (const key of ['filter', 'children', 'clipRect']) {
     const opts = { opacity: 0.5, bounds: [100, 50, 80, 40] };
     Object.defineProperty(opts, key, {
       get() { throw new Error('evil_' + key); },
     });
-    const h = comp.beginGroup(opts);
-    assert.deepEqual(h.layerRect, { x: 100, y: 50, width: 80, height: 40 },
-      `hostile opts.${key} degrades to legacy layer`);
-    assert.equal(h.quadSizePx, null);
-    comp.endGroup(h);
+    assert.throws(
+      () => comp.beginGroup(opts),
+      (err) => err instanceof Error && err.message === 'evil_' + key,
+      `hostile opts.${key} propagates without legacy fallback`,
+    );
+    assert.equal(comp.getStackDepth(), 0);
+    assert.equal(pool.getStats().inUse, 0);
   }
-  // Hostile clipRect fails closed with RangeError (never silently unclipped).
-  const badClip = { opacity: 0.5, bounds: [100, 50, 80, 40] };
-  Object.defineProperty(badClip, 'clipRect', {
-    get() { throw new Error('evil_clip'); },
-  });
-  assert.throws(() => comp.beginGroup(badClip), RangeError);
 
-  assert.equal(comp.getStackDepth(), 0);
-  assert.equal(pool.getStats().inUse, 0);
-  assert.equal(acquireSizes.length, 2, 'only the two degraded legacy groups acquired FBOs');
+  assert.equal(acquireSizes.length, 0, 'no FBOs acquired for hostile getters');
   assert.deepEqual(env.errors, []);
 });
 
