@@ -527,7 +527,11 @@ test('M915 polygon vertex cap resolves up to 4096 points and fails closed above'
   Object.defineProperty(hostileIndex.points, '0', {
     get() { throw new Error('boom'); },
   });
-  assert.equal(resolveClipPathForBox(hostileIndex, BOX, CTX), null);
+  assert.throws(
+    () => resolveClipPathForBox(hostileIndex, BOX, CTX),
+    (err) => err.name === 'ClipPathError' && err.code === 'CLIP_PATH_ERROR'
+      && err.reason === 'resolve-failed' && err.cause && err.cause.message === 'boom',
+  );
 });
 
 test('M915 overflow and NaN geometry fails closed; huge boxes stay finite', () => {
@@ -547,14 +551,18 @@ test('M915 overflow and NaN geometry fails closed; huge boxes stay finite', () =
 
   const hostile = {};
   Object.defineProperty(hostile, 'type', { get() { throw new Error('boom'); } });
-  assert.equal(resolveClipPathForBox(hostile, BOX, CTX), null);
+  assert.throws(
+    () => resolveClipPathForBox(hostile, BOX, CTX),
+    (err) => err.name === 'ClipPathError' && err.code === 'CLIP_PATH_ERROR'
+      && err.reason === 'resolve-failed' && err.cause && err.cause.message === 'boom',
+  );
 
   const hostileCtx = {};
   Object.defineProperty(hostileCtx, 'fontSize', { get() { throw new Error('boom'); } });
-  const hostileResolved = resolveClipPathForBox(parseClipPath('circle(10px)'), BOX, hostileCtx);
-  assert.ok(
-    hostileResolved === null || hostileResolved.radius === 10,
-    'a hostile ctx never produces partial geometry (falls back to defaults)',
+  assert.throws(
+    () => resolveClipPathForBox(parseClipPath('circle(10px)'), BOX, hostileCtx),
+    (err) => err.name === 'ClipPathError' && err.code === 'CLIP_PATH_ERROR'
+      && err.reason === 'resolve-failed' && err.cause && err.cause.message === 'boom',
   );
 
   // Corner distances must not freeze at the first corner when squared
@@ -659,7 +667,11 @@ test('M915 clipShapeBounds returns exact rects and nulls empty shapes', () => {
   assert.equal(clipShapeBounds({ type: 'polygon', points: [{ x: 0, y: 0 }] }), null);
   const hostile = {};
   Object.defineProperty(hostile, 'type', { get() { throw new Error('boom'); } });
-  assert.equal(clipShapeBounds(hostile), null);
+  assert.throws(
+    () => clipShapeBounds(hostile),
+    (err) => err.name === 'ClipPathError' && err.code === 'CLIP_PATH_ERROR'
+      && err.reason === 'bounds-failed' && err.cause && err.cause.message === 'boom',
+  );
 
   // Finite-but-huge hand-built shapes: bounds must stay finite or null
   // (never { w: Infinity }, which serializes to null fields in JSON).

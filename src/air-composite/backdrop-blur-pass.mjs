@@ -3197,6 +3197,7 @@ export function createBackdropBlurPass(options = {}) {
       // other snapshot shape (incl. segments carrying element-filter
       // consumers) keeps the full-viewport baseline capture.
       const handle = pool.acquire({ width: contentWidth, height: contentHeight, needDepth: false });
+      const releaseSlot = { handle };
       const narrowPadY = (handle.width !== contentWidth || handle.height !== contentHeight)
         ? handle.height - contentHeight
         : 0;
@@ -3286,7 +3287,9 @@ export function createBackdropBlurPass(options = {}) {
           try {
             restoreGLState(gl, saved);
           } finally {
-            pool.release(handle);
+            const owned = releaseSlot.handle;
+            releaseSlot.handle = null;
+            if (owned !== null) pool.release(owned);
           }
         }
       }
@@ -3320,9 +3323,12 @@ export function createBackdropBlurPass(options = {}) {
       const sourceHeight = handle.height;
       const sourceBounds = contentCaptured ? [0, 0, contentWidth, contentHeight] : [0, 0, handle.width, handle.height];
       const releaseSnapshot = () => {
-        unregisterNarrowSnapshotRecord(handle.texture);
-        unregisterSnapshotSourceMeta(handle.texture);
-        pool.release(handle);
+        const owned = releaseSlot.handle;
+        if (owned === null) return;
+        releaseSlot.handle = null;
+        unregisterNarrowSnapshotRecord(owned.texture);
+        unregisterSnapshotSourceMeta(owned.texture);
+        pool.release(owned);
       };
       const presentSegment = (presentCtx, presentOpts = {}) => {
         const presentCallOpts = presentOpts && typeof presentOpts === 'object' ? presentOpts : {};

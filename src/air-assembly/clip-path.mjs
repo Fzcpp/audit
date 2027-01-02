@@ -1497,7 +1497,10 @@ export function resolveClipPathForBox(clipPath, box, ctx = {}) {
   try {
     const keyword = typeof clipPath === 'string' ? clipPathKeyword(clipPath) : null;
     if (keyword === 'none') return null;
-    const context = ctx && typeof ctx === 'object' ? ctx : {};
+    const callerContext = ctx && typeof ctx === 'object' ? ctx : null;
+    const context = callerContext && Object.isExtensible(callerContext)
+      ? callerContext
+      : Object.assign({}, callerContext || {}, { refBoxUsed: null });
     if (keyword === 'inherit' || isInheritClipPath(clipPath)) {
       const normalizedForInherit = normalizeBox(box);
       if (normalizedForInherit === null) return null;
