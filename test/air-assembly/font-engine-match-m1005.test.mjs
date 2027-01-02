@@ -346,9 +346,15 @@ test('M1005 invalid shorthand text degrades to defaults without throwing', () =>
     assert.equal(d.weight, 400);
     assert.equal(d.style, 'normal');
   }
+  const cause = new Error('hostile font getter');
   const hostile = {};
-  Object.defineProperty(hostile, 'font', { get() { throw new Error('hostile font getter'); } });
-  let hostileDescriptor;
-  assert.doesNotThrow(() => { hostileDescriptor = fontDescriptorFromStyle(hostile, 'fallback', 16); });
-  assert.equal(hostileDescriptor.family, 'fallback');
+  Object.defineProperty(hostile, 'font', { get() { throw cause; } });
+  assert.throws(
+    () => fontDescriptorFromStyle(hostile, 'fallback', 16),
+    (err) => err && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS' && err.cause === cause,
+  );
+  assert.throws(
+    () => fontDescriptorFromStyle({ fontFamily: 'Arial, "unclosed' }, 'fallback', 16),
+    (err) => err && err.code === 'AIR_FONT_STACK_INVALID_CSS_VALUE',
+  );
 });

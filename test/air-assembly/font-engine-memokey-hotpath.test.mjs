@@ -10,10 +10,10 @@
  *      next) reproduce the canonical key of their first call — the double-buffered key scratch
  *      never leaks stale slots into a later key;
  *   3. Array-valued memo fields (familyList / fontFamilyList) compare by content, miss on
- *      in-place mutation, and skip the cache for un-taggable or hostile arrays;
- *   4. `safePlainCopy` snapshot semantics stay intact for layoutText options (inherited,
- *      non-enumerable and unreadable fields stay dropped; own `__proto__` stays a data property)
- *      and measureText reads style/extra through guarded accessors without mutating callers.
+ *      in-place mutation, and fail closed on throwing getters / proxy traps;
+ *   4. `safePlainCopy` snapshot semantics stay intact for layoutText options (inherited and
+ *      non-enumerable fields stay dropped; own `__proto__` stays a data property; unreadable
+ *      own fields throw typed errors with `cause`) and measureText never mutates callers.
  */
 
 import test from 'node:test';
@@ -226,22 +226,20 @@ test('M730 array-valued family fields compare by content, miss on mutation and s
     assert.equal(untaggableAfter.misses, untaggableBefore.misses, 'skipped input never records a miss');
     assert.equal(untaggableAfter.hits, untaggableBefore.hits, 'skipped input never hits the cache');
 
-    // An array whose element getter throws must never escape measureText/layoutText; the
-    // descriptor falls back to the default family, so it canonicalizes to the plain entry.
+    // An array whose element getter throws must fail closed with a typed error (no default-family fallback).
+    const hostileCause = new Error('hostile array element');
     const hostileArr = ['AltSans', 'TestSans'];
     Object.defineProperty(hostileArr, 0, {
       get() {
-        throw new Error('hostile array element');
+        throw hostileCause;
       },
       enumerable: true,
       configurable: true,
     });
-    let hostileResult;
-    assert.doesNotThrow(() => {
-      hostileResult = engine.layoutText(layoutInput({ font: fontWith(hostileArr) }));
-    });
-    assert.ok(Array.isArray(hostileResult.lines));
-    assert.ok(Math.abs(hostileResult.width - 24.8) < 1e-6, 'hostile familyList degrades to the default family');
+    assert.throws(
+      () => engine.layoutText(layoutInput({ font: fontWith(hostileArr) })),
+      (err) => err && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS' && err.cause === hostileCause,
+    );
   } finally {
     engine.dispose();
   }
@@ -346,26 +344,26 @@ test('M730 equivalent inputs canonicalize to the same memo entry', () => {
     assert.deepEqual(protoResult.rect, base.rect, 'own __proto__ key does not change the layout');
     assert.equal(({}).letterSpacing, undefined, 'global Object.prototype is untouched');
 
-    // Unreadable own option fields read as absent (default), never throw.
+    // Unreadable own option fields fail closed with a typed error (never silently defaulted).
+    const letterSpacingCause = new Error('hostile letterSpacing');
     const unreadable = layoutInput();
     Object.defineProperty(unreadable, 'letterSpacing', {
       get() {
-        throw new Error('hostile letterSpacing');
+        throw letterSpacingCause;
       },
       enumerable: true,
       configurable: true,
     });
-    let unreadableResult;
-    assert.doesNotThrow(() => {
-      unreadableResult = engine.layoutText(unreadable);
-    });
-    assert.deepEqual(unreadableResult.rect, base.rect, 'unreadable field degrades to its default');
+    assert.throws(
+      () => engine.layoutText(unreadable),
+      (err) => err && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS' && err.cause === letterSpacingCause,
+    );
   } finally {
     engine.dispose();
   }
 });
 
-test('M730 measureText memo distinguishes every style/extra field and reads hostile fields safely', () => {
+test('M730 measureText memo distinguishes every style/extra field and fails closed on hostile fields', () => {
   const engine = createEngine();
   try {
     resetFontEngineMemoStats();
@@ -461,34 +459,39 @@ test('M730 measureText memo distinguishes every style/extra field and reads host
     assert.deepEqual(styleSnapshot, styleCopy, 'style object is not mutated');
     assert.deepEqual(extraSnapshot, extraCopy, 'extra object is not mutated');
 
-    // Hostile style/extra getters fall back to defaults without throwing.
+    // Hostile style/extra getters fail closed with a typed error (never fall back to defaults or extra.width).
+    const hostileStyleCause = new Error('hostile letterSpacing');
     const hostileStyle = new Proxy({ fontSize: 20, lineHeight: 24, whiteSpace: 'nowrap' }, {
       get(target, prop) {
-        if (prop === 'letterSpacing' || prop === 'wordSpacing' || prop === 'textAlign'
-          || prop === 'textTransform' || prop === 'lineHeight') {
-          throw new Error(`hostile ${String(prop)}`);
-        }
+        if (prop === 'letterSpacing') throw hostileStyleCause;
         return target[prop];
       },
     });
-    let hostileResult;
-    assert.doesNotThrow(() => {
-      hostileResult = engine.measureText('AB', hostileStyle);
-    });
-    assert.ok(Number.isFinite(hostileResult.width) && hostileResult.width > 0);
+    assert.throws(
+      () => engine.measureText('AB', hostileStyle),
+      (err) => err && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS' && err.cause === hostileStyleCause,
+    );
 
+    const maxWidthCause = new Error('hostile maxWidth');
     const hostileExtra = new Proxy({ width: 30 }, {
       get(target, prop) {
-        if (prop === 'maxWidth') throw new Error('hostile maxWidth');
+        if (prop === 'maxWidth') throw maxWidthCause;
         return target[prop];
       },
     });
-    const wrappedViaWidth = engine.measureText(
-      'A B A',
-      { fontSize: 20, lineHeight: 24, whiteSpace: 'normal' },
-      hostileExtra,
+    assert.throws(
+      () => engine.measureText(
+        'A B A',
+        { fontSize: 20, lineHeight: 24, whiteSpace: 'normal' },
+        hostileExtra,
+      ),
+      (err) => err && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS' && err.cause === maxWidthCause,
     );
-    assert.deepEqual(wrappedViaWidth, wrappedBase, 'throwing maxWidth falls back to extra.width');
+    assert.deepEqual(
+      engine.measureText('A B A', { fontSize: 20, lineHeight: 24, whiteSpace: 'normal' }, { width: 30 }),
+      wrappedBase,
+      'absent maxWidth still uses explicit extra.width',
+    );
   } finally {
     engine.dispose();
   }
