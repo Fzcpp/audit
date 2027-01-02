@@ -372,7 +372,7 @@ test('fbo-pool size match: bucketed acquire allocates >= requested size and matc
   assert.deepEqual(env.violations, []);
 });
 
-test('fbo-pool size match: texImage2D fallback path allocates exact requested dims per lease', () => {
+test('fbo-pool size match: texImage2D path allocates exact requested dims per lease', () => {
   const env = createStrictGL({ texImage: true });
   const pool = createFboPool({ gl: env.gl, maxWidth: 512, maxHeight: 512, bucketSize: 1 });
   const h1 = pool.acquire({ width: 40, height: 24 });

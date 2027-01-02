@@ -51,18 +51,14 @@ test('fbo-pool restoreFramebuffers still rebinds READ_FRAMEBUFFER when the track
   assert.deepEqual(env.errors, []);
 });
 
-test('fbo-pool restoreFramebuffers keeps unconditional READ_FRAMEBUFFER bind without getParameter', () => {
+test('fbo-pool fails closed with typed RenderContractError when getParameter is unavailable', () => {
   const env = createMockGL();
   delete env.gl.getParameter;
-  const pool = createFboPool({ gl: env.gl, maxWidth: 512, maxHeight: 512, bucketSize: 1 });
-  env.clearCalls();
-
-  const handle = pool.acquire({ width: 32, height: 32 });
-  const binds = readFramebufferBinds(env);
-  assert.equal(binds.length, 1, 'non-trackable contexts keep the unconditional READ_FRAMEBUFFER bind');
-  assert.equal(binds[0].args[1], null);
-
-  pool.release(handle);
-  pool.dispose();
+  assert.throws(
+    () => createFboPool({ gl: env.gl, maxWidth: 512, maxHeight: 512, bucketSize: 1 }),
+    (err) => err.name === 'RenderContractError' && err.code === 'FBO_POOL_GL_METHOD_MISSING' && /gl\.getParameter/.test(err.message),
+  );
+  assert.equal(env.state.framebuffersCreated.size, 0);
+  assert.equal(env.state.textures.size, 0);
   assert.deepEqual(env.errors, []);
 });
