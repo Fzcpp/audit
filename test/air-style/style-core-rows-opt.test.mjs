@@ -709,3 +709,76 @@ test('M982 memory growth during read calls keeps row outputs identical to baseli
   const curr = runOne((exports, memory) => createCurrentAdapter({ exports, memory }), getCurrentRowIndex);
   assert.deepEqual(curr, base);
 });
+
+test('M982 failed post-loop side read does not poison error-record reuse cache (review r1 regression)', async () => {
+  const baseline = await loadBaselineModule();
+
+  const runScenario = (createAdapter, sideFailureMode) => {
+    const mock = makeMock({ nodeCount: 2, errors: [1, 0], sideBytes: new Uint8Array([1, 2, 3, 4, 5, 6]) });
+    let throwSideRow = false;
+    const origSideRowCount = mock.exports.air_style_side_row_count;
+    mock.exports.air_style_side_row_count = function (...args) {
+      if (throwSideRow) throw new Error('side row count boom');
+      return origSideRowCount.apply(this, args);
+    };
+    const adapter = createAdapter(mock.exports, mock.memory);
+    const session = adapter.createSession();
+    const cache = freshCache();
+    try {
+      session.registerRules(APR1_BYTES).setTree(TREE_BYTES).resolve();
+      // Also cover throwing via readOutputsWithReuse() with default internal cache.
+      const out1 = session.readOutputsWithReuse(cache);
+      const out1Default = session.readOutputsWithReuse();
+
+      let threw = false;
+      if (sideFailureMode === 'sideRowCountThrow') {
+        throwSideRow = true;
+      } else {
+        mock.state.overrides.sideLenReturn = 60000;
+        mock.state.overrides.sidePtrReturn = 60000;
+      }
+      mock.state.errors = [2, 0];
+      session.resolve();
+      try {
+        session.readOutputsWithReuse(cache);
+        session.readOutputsWithReuse();
+      } catch {
+        threw = true;
+      }
+
+      throwSideRow = false;
+      mock.state.overrides = {};
+      mock.state.errors = [1, 0];
+      session.resolve();
+      const out2 = session.readOutputsWithReuse(cache);
+      const out2Default = session.readOutputsWithReuse();
+
+      return {
+        threw,
+        err0SameAsOut1: out2.nodeErrors[0] === out1.nodeErrors[0],
+        row0SameAsOut1: out2.records[0] === out1.records[0],
+        err0SameAsOut1Default: out2Default.nodeErrors[0] === out1Default.nodeErrors[0],
+        row0SameAsOut1Default: out2Default.records[0] === out1Default.records[0],
+        errCode: out2.errors[0],
+        errNodeIndex: out2.nodeErrors[0] && out2.nodeErrors[0].nodeIndex,
+        nodeErrorsDeep: out2.nodeErrors.map((e) => ({ ...e })),
+      };
+    } finally {
+      session.dispose();
+      adapter.dispose();
+    }
+  };
+
+  for (const mode of ['sideRowCountThrow', 'sideBytesBounds']) {
+    const baseRes = runScenario((exports, memory) => baseline.createStyleCoreAdapter({ exports, memory }), mode);
+    const currRes = runScenario((exports, memory) => createCurrentAdapter({ exports, memory }), mode);
+    assert.equal(currRes.threw, true, `failure injected for ${mode}`);
+    assert.equal(currRes.err0SameAsOut1, true, `err0SameAsOut1 === true for ${mode}`);
+    assert.equal(currRes.row0SameAsOut1, true, `row0SameAsOut1 === true for ${mode}`);
+    assert.equal(currRes.err0SameAsOut1Default, true, `default cache err0SameAsOut1 === true for ${mode}`);
+    assert.equal(currRes.row0SameAsOut1Default, true, `default cache row0SameAsOut1 === true for ${mode}`);
+    assert.equal(currRes.errCode, 1);
+    assert.equal(currRes.errNodeIndex, 0);
+    assert.deepEqual(currRes, baseRes, `full parity with baseline for ${mode}`);
+  }
+});

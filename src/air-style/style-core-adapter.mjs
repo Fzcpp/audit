@@ -1550,13 +1550,8 @@ function makeStyleCoreAdapter(binding) {
     const prevRows = prevMatches ? reuseCache.records : null;
     const prevCodes = prevMatches ? reuseCache.codes : null;
     const prevNodeErrorByIndex = prevMatches ? reuseCache.nodeErrorByIndex : null;
-    const nextCodes = reuseCache.codes instanceof Uint32Array && reuseCache.codes.length === nodeCount
-      ? reuseCache.codes
-      : new Uint32Array(nodeCount);
-    const nextNodeErrorByIndex = Array.isArray(reuseCache.nodeErrorByIndex)
-      && reuseCache.nodeErrorByIndex.length === nodeCount
-      ? reuseCache.nodeErrorByIndex
-      : new Array(nodeCount);
+    const nextCodes = new Uint32Array(nodeCount);
+    const nextNodeErrorByIndex = new Array(nodeCount).fill(null);
 
     if (nodeCount > 0) {
       const recordWords = nodeCount * 128;
@@ -1619,15 +1614,15 @@ function makeStyleCoreAdapter(binding) {
         records[i] = row;
         const rowCode = errorView[i];
         errors[i] = rowCode;
+        nextCodes[i] = rowCode;
         if (rowCode !== 0) {
           const cached = prevCodes !== null && prevCodes[i] === rowCode && prevNodeErrorByIndex !== null
             ? prevNodeErrorByIndex[i]
             : null;
-          const record = cached !== null && cached !== undefined ? cached : null;
-          let nextRecord = record;
-          if (nextRecord === null) {
+          let record = cached !== null && cached !== undefined ? cached : null;
+          if (record === null) {
             const info = describeStyleCoreNodeErrorCached(rowCode);
-            nextRecord = Object.freeze({
+            record = Object.freeze({
               nodeIndex: i,
               code: rowCode,
               name: info.name,
@@ -1635,12 +1630,8 @@ function makeStyleCoreAdapter(binding) {
               message: info.message,
             });
           }
-          nextNodeErrorByIndex[i] = nextRecord;
-          nextCodes[i] = rowCode;
-          nodeErrors.push(nextRecord);
-        } else {
-          nextCodes[i] = 0;
-          nextNodeErrorByIndex[i] = null;
+          nextNodeErrorByIndex[i] = record;
+          nodeErrors.push(record);
         }
       }
     }
