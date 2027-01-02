@@ -3142,10 +3142,10 @@ const DEEP_FREEZE_UST1_DONE = new WeakSet();
 
 function deepFreezeUst1(value, visited) {
   if (value === null || typeof value !== 'object') return value;
+  if (DEEP_FREEZE_UST1_DONE.has(value)) return value;
   const seen = visited === undefined ? new WeakSet() : visited;
   if (seen.has(value)) return value;
   seen.add(value);
-  if (DEEP_FREEZE_UST1_DONE.has(value)) return value;
   if (!Object.isFrozen(value)) Object.freeze(value);
   if (Array.isArray(value)) {
     const length = value.length;
