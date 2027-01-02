@@ -83,12 +83,7 @@ function readEnumDirectly(gl, key) {
 }
 
 function immutableEnumValue(gl, key) {
-  let desc;
-  try {
-    desc = Object.getOwnPropertyDescriptor(gl, key);
-  } catch {
-    return undefined;
-  }
+  const desc = Object.getOwnPropertyDescriptor(gl, key);
   if (desc !== undefined && desc.get === undefined && desc.set === undefined
     && desc.writable === false && desc.configurable === false
     && desc.value !== undefined && desc.value !== null) {
@@ -139,6 +134,7 @@ function drainGlError(gl) {
     code = gl.getError() || 0;
   } catch (err) {
     const error = new RenderContractError([{ index: null, nodeId: null, field: 'gl-state', reason: `gl.getError threw: ${err && err.message ? err.message : String(err)}`, valueSummary: null }], 1);
+    error.code = 'GROUP_LAYER_GL_GETERROR_FAILED';
     error.cause = err;
     throw error;
   }
@@ -148,7 +144,10 @@ function drainGlError(gl) {
 function assertNoGlError(gl, context) {
   const code = drainGlError(gl);
   if (code !== 0) {
-    throw new Error(`drawCompositeQuad: GL error 0x${code.toString(16)} during ${context}`);
+    const err = new Error(`drawCompositeQuad: GL error 0x${code.toString(16)} during ${context}`);
+    err.code = 'GROUP_LAYER_GL_ERROR';
+    err.glErrorCode = code;
+    throw err;
   }
 }
 
@@ -471,7 +470,7 @@ export function normalizeLayerBlendMode(blendMode) {
  * values clamp, and non-finite values (NaN, ±Infinity, non-numeric strings)
  * fail closed with a RangeError instead of uploading a poisoned alpha
  * (which could blank the group or leak NaN into the blend). Callers such as
- * the hostile-getter / Proxy sweeps catch that RangeError before any FBO is
+ * the hostile-getter / Proxy sweeps observe that RangeError before any FBO is
  * acquired, so a bad alpha never leaves a group on the stack. Pure helper —
  * no GL state is touched.
  */
@@ -845,21 +844,10 @@ function exportsCarryGroupBoundsSurface(exportsObj, memory) {
  * `groupBoundsKernel: null` pure-JS contract).
  */
 export function resolveDefaultGroupBoundsKernel() {
-  let adapter = null;
-  try {
-    adapter = resolveValueCoreAdapter();
-  } catch {
-    return null;
-  }
+  const adapter = resolveValueCoreAdapter();
   if (adapter === null || adapter === undefined) return null;
-  let exportsObj;
-  let memory;
-  try {
-    exportsObj = adapter.exports;
-    memory = adapter.memory;
-  } catch {
-    return null;
-  }
+  const exportsObj = adapter.exports;
+  const memory = adapter.memory;
   if (!exportsObj || typeof exportsObj !== 'object') return null;
   const cached = AMBIENT_GROUP_BOUNDS_KERNELS.get(exportsObj);
   if (cached !== undefined) return cached;
@@ -1419,13 +1407,7 @@ export function parseShadowOutset(value, { boxShadow = false, groupBoundsKernel 
 function parseShadowOutsetWithBinding(binding, value, boxShadow) {
   if (boxShadow && value !== null && typeof value === 'object' && safeField(value, 'inset')) {
     if (binding !== null) {
-      let parsed = null;
-      try {
-        parsed = parseShadowOutsetInput(value);
-      } catch (err) {
-        if (err instanceof ValueCoreAdapterError) throw err;
-        parsed = null;
-      }
+      const parsed = parseShadowOutsetInput(value);
       if (parsed) {
         // Exercise the kernel inset path (`inset_flag = 1` -> `-1` skip
         // sentinel -> 0 outset) so an installed kernel is actually used.
@@ -1544,33 +1526,28 @@ function computeDesiredGroupPaintBoundsWithBinding(binding, contentRect, childre
     if (!rect) continue;
     const cx1 = rect.x + rect.width;
     const cy1 = rect.y + rect.height;
-    try {
-      const boxOutset = shadowListOutsetWithBinding(null, safeField(child, 'boxShadow'), BOX_SHADOW_OPTS);
-      if (Number.isFinite(boxOutset) && boxOutset > 0) {
-        x0 = Math.min(x0, rect.x - boxOutset);
-        y0 = Math.min(y0, rect.y - boxOutset);
-        x1 = Math.max(x1, cx1 + boxOutset);
-        y1 = Math.max(y1, cy1 + boxOutset);
-      }
-      const textOutset = shadowListOutsetWithBinding(null, safeField(child, 'textShadow'), EMPTY_OPTS);
-      if (Number.isFinite(textOutset) && textOutset > 0) {
-        x0 = Math.min(x0, rect.x - textOutset);
-        y0 = Math.min(y0, rect.y - textOutset);
-        x1 = Math.max(x1, cx1 + textOutset);
-        y1 = Math.max(y1, cy1 + textOutset);
-      }
-      const filterOutsets = filterOutsetsForWithBinding(null, child);
-      for (let oi = 0; oi < filterOutsets.length; oi += 1) {
-        const g = filterOutsets[oi];
-        if (!Number.isFinite(g) || g <= 0) continue;
-        x0 = Math.min(x0, rect.x - g);
-        y0 = Math.min(y0, rect.y - g);
-        x1 = Math.max(x1, cx1 + g);
-        y1 = Math.max(y1, cy1 + g);
-      }
-    } catch (err) {
-      if (err instanceof ValueCoreAdapterError) throw err;
-      // Hostile child descriptors contribute only the base rects.
+    const boxOutset = shadowListOutsetWithBinding(null, safeField(child, 'boxShadow'), BOX_SHADOW_OPTS);
+    if (Number.isFinite(boxOutset) && boxOutset > 0) {
+      x0 = Math.min(x0, rect.x - boxOutset);
+      y0 = Math.min(y0, rect.y - boxOutset);
+      x1 = Math.max(x1, cx1 + boxOutset);
+      y1 = Math.max(y1, cy1 + boxOutset);
+    }
+    const textOutset = shadowListOutsetWithBinding(null, safeField(child, 'textShadow'), EMPTY_OPTS);
+    if (Number.isFinite(textOutset) && textOutset > 0) {
+      x0 = Math.min(x0, rect.x - textOutset);
+      y0 = Math.min(y0, rect.y - textOutset);
+      x1 = Math.max(x1, cx1 + textOutset);
+      y1 = Math.max(y1, cy1 + textOutset);
+    }
+    const filterOutsets = filterOutsetsForWithBinding(null, child);
+    for (let oi = 0; oi < filterOutsets.length; oi += 1) {
+      const g = filterOutsets[oi];
+      if (!Number.isFinite(g) || g <= 0) continue;
+      x0 = Math.min(x0, rect.x - g);
+      y0 = Math.min(y0, rect.y - g);
+      x1 = Math.max(x1, cx1 + g);
+      y1 = Math.max(y1, cy1 + g);
     }
     x0 = Math.min(x0, rect.x);
     y0 = Math.min(y0, rect.y);
@@ -1590,8 +1567,8 @@ function computeDesiredGroupPaintBoundsWithBinding(binding, contentRect, childre
 // 8-f32 kernel row: its outward-staged rect plus the max box-shadow /
 // text-shadow / filter outset columns evaluated through the kernel outset
 // exports. An inset box-shadow uses the kernel inset sentinel (`-1`), which
-// the kernel `grow` guard skips exactly like JS 0. Hostile child descriptors
-// contribute only their base rect, matching the JS catch. Kernel errors and
+// the kernel `grow` guard skips exactly like JS 0. Child descriptor getter or
+// parse faults propagate to the caller. Kernel errors and
 // non-finite kernel outputs throw GroupBoundsKernelError (fail-closed), and
 // value-core shadow parse faults / unbound adapter throw ValueCoreAdapterError.
 function computeDesiredGroupPaintBoundsViaKernel(binding, base, children) {
@@ -1605,25 +1582,18 @@ function computeDesiredGroupPaintBoundsViaKernel(binding, base, children) {
     let boxOutset = 0;
     let textOutset = 0;
     let filterOutset = 0;
-    try {
-      const boxRaw = safeField(child, 'boxShadow');
-      if (boxRaw !== undefined && boxRaw !== null) {
-        boxOutset = shadowListOutsetWithBinding(binding, boxRaw, BOX_SHADOW_OPTS);
-      }
-      const textRaw = safeField(child, 'textShadow');
-      if (textRaw !== undefined && textRaw !== null) {
-        textOutset = shadowListOutsetWithBinding(binding, textRaw, EMPTY_OPTS);
-      }
-      const childFilterOutsets = filterOutsetsForWithBinding(binding, child);
-      for (let oi = 0; oi < childFilterOutsets.length; oi += 1) {
-        const outset = childFilterOutsets[oi];
-        if (Number.isFinite(outset) && outset > filterOutset) filterOutset = outset;
-      }
-    } catch (err) {
-      if (err instanceof GroupBoundsKernelError || err instanceof ValueCoreAdapterError) throw err;
-      boxOutset = 0;
-      textOutset = 0;
-      filterOutset = 0;
+    const boxRaw = safeField(child, 'boxShadow');
+    if (boxRaw !== undefined && boxRaw !== null) {
+      boxOutset = shadowListOutsetWithBinding(binding, boxRaw, BOX_SHADOW_OPTS);
+    }
+    const textRaw = safeField(child, 'textShadow');
+    if (textRaw !== undefined && textRaw !== null) {
+      textOutset = shadowListOutsetWithBinding(binding, textRaw, EMPTY_OPTS);
+    }
+    const childFilterOutsets = filterOutsetsForWithBinding(binding, child);
+    for (let oi = 0; oi < childFilterOutsets.length; oi += 1) {
+      const outset = childFilterOutsets[oi];
+      if (Number.isFinite(outset) && outset > filterOutset) filterOutset = outset;
     }
     childRows.push([
       staged[0], staged[1], staged[2], staged[3],
@@ -1660,12 +1630,7 @@ export function computeGroupPaintBounds(contentRect, children = [], options = {}
 }
 
 function resolveLayerDpr(value, label = 'dpr') {
-  let raw;
-  try {
-    raw = value;
-  } catch {
-    throw new RangeError(`beginGroup: ${label} must be a positive finite number, got unreadable value`);
-  }
+  const raw = value;
   if (raw === undefined || raw === null) return 1;
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) {
@@ -1749,39 +1714,30 @@ function assertLayerExtentWithinLimit(layerRect, dpr, limits) {
 }
 
 function safeField(obj, key) {
-  try {
-    return obj && typeof obj === 'object' ? obj[key] : undefined;
-  } catch {
-    return undefined;
-  }
+  return obj && typeof obj === 'object' ? obj[key] : undefined;
 }
 
 function normalizePaintRect(value) {
   if (value === null || value === undefined) return null;
-  let raw;
-  try {
-    raw = safeField(value, 'bounds');
-    if (raw === undefined || raw === null) raw = safeField(value, 'rect');
-    if (raw === undefined || raw === null) raw = value;
-    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
-      if (raw.length < 4) return null;
-      const x = Number(raw[0]);
-      const y = Number(raw[1]);
-      const w = Number(raw[2]);
-      const h = Number(raw[3]);
-      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) || w < 0 || h < 0) return null;
-      return { x, y, width: w, height: h };
-    }
-    if (raw && typeof raw === 'object') {
-      const x = Number(raw.x !== undefined ? raw.x : (raw.left !== undefined ? raw.left : 0));
-      const y = Number(raw.y !== undefined ? raw.y : (raw.top !== undefined ? raw.top : 0));
-      const w = Number(raw.width !== undefined ? raw.width : raw.w);
-      const h = Number(raw.height !== undefined ? raw.height : raw.h);
-      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) || w < 0 || h < 0) return null;
-      return { x, y, width: w, height: h };
-    }
-  } catch {
-    return null;
+  let raw = safeField(value, 'bounds');
+  if (raw === undefined || raw === null) raw = safeField(value, 'rect');
+  if (raw === undefined || raw === null) raw = value;
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    if (raw.length < 4) return null;
+    const x = Number(raw[0]);
+    const y = Number(raw[1]);
+    const w = Number(raw[2]);
+    const h = Number(raw[3]);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) || w < 0 || h < 0) return null;
+    return { x, y, width: w, height: h };
+  }
+  if (raw && typeof raw === 'object') {
+    const x = Number(raw.x !== undefined ? raw.x : (raw.left !== undefined ? raw.left : 0));
+    const y = Number(raw.y !== undefined ? raw.y : (raw.top !== undefined ? raw.top : 0));
+    const w = Number(raw.width !== undefined ? raw.width : raw.w);
+    const h = Number(raw.height !== undefined ? raw.height : raw.h);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) || w < 0 || h < 0) return null;
+    return { x, y, width: w, height: h };
   }
   return null;
 }
@@ -1794,12 +1750,7 @@ function blurOutsetReachWithBinding(binding, b) {
 
 function pushFilterFnOutset(binding, fn, outsets) {
   if (!fn || typeof fn !== 'object') return false;
-  let name;
-  try {
-    name = fn.name;
-  } catch {
-    return false;
-  }
+  const name = fn.name;
   if (typeof name !== 'string') return false;
   const key = name.trim().toLowerCase();
   if (key === 'blur') {
@@ -1994,21 +1945,8 @@ function normalizeClipPath(clipPath, width, height) {
 export function shouldAllocateGroupLayer(groupOptions, options = {}) {
   const opts = groupOptions && typeof groupOptions === 'object' ? groupOptions : {};
   const binding = resolveGroupBoundsKernel(options && options.groupBoundsKernel);
-  const rethrowKernel = (err) => {
-    if (err instanceof GroupBoundsKernelError || err instanceof ValueCoreAdapterError) throw err;
-  };
-  let opacityRaw;
-  try {
-    opacityRaw = opts.opacity !== undefined && opts.opacity !== null ? opts.opacity : opts.alpha;
-  } catch {
-    return true;
-  }
-  let opacity = 1;
-  try {
-    opacity = normalizeGroupOpacity(opacityRaw);
-  } catch {
-    return true;
-  }
+  const opacityRaw = opts.opacity !== undefined && opts.opacity !== null ? opts.opacity : opts.alpha;
+  const opacity = normalizeGroupOpacity(opacityRaw);
   if (opacity < 1) return true;
   if (opts.blend !== undefined && opts.blend !== null) return true;
   const blendRaw = opts.blendMode !== undefined && opts.blendMode !== null ? opts.blendMode : opts.mixBlendMode;
@@ -2042,43 +1980,23 @@ export function shouldAllocateGroupLayer(groupOptions, options = {}) {
   if (opts.needsOffscreenPass === true || opts.forceOffscreen === true) return true;
   if (opts.needDepth === true) return true;
   if (opts.backdropFilter !== undefined && opts.backdropFilter !== null && opts.backdropFilter !== '') return true;
-  try {
-    if (filterHasOutsetsWithBinding(binding, opts.filter)) return true;
-    if (normalizeGroupFilter(opts.filter) !== null) return true;
-  } catch (err) {
-    rethrowKernel(err);
-    return true;
-  }
+  if (filterHasOutsetsWithBinding(binding, opts.filter)) return true;
+  if (normalizeGroupFilter(opts.filter) !== null) return true;
   const allocBoxShadow = safeField(opts, 'boxShadow');
   const allocTextShadow = safeField(opts, 'textShadow');
   const allocBackdropFilter = safeField(opts, 'backdropFilter');
-  try {
-    if (shadowListOutsetWithBinding(binding, allocBoxShadow, BOX_SHADOW_OPTS) > 0) return true;
-    if (shadowListOutsetWithBinding(binding, allocTextShadow, EMPTY_OPTS) > 0) return true;
-    if (filterHasOutsetsWithBinding(binding, allocBackdropFilter)) return true;
-  } catch (err) {
-    rethrowKernel(err);
-    return true;
-  }
-  let childrenRaw;
-  try {
-    childrenRaw = opts.children;
-  } catch {
-    return true;
-  }
+  if (shadowListOutsetWithBinding(binding, allocBoxShadow, BOX_SHADOW_OPTS) > 0) return true;
+  if (shadowListOutsetWithBinding(binding, allocTextShadow, EMPTY_OPTS) > 0) return true;
+  if (filterHasOutsetsWithBinding(binding, allocBackdropFilter)) return true;
+  const childrenRaw = opts.children;
   if (childrenRaw !== undefined && childrenRaw !== null) {
     const list = Array.isArray(childrenRaw) ? childrenRaw : [childrenRaw];
     for (const child of list) {
-      try {
-        if (shadowListOutsetWithBinding(binding, safeField(child, 'boxShadow'), BOX_SHADOW_OPTS) > 0) return true;
-        if (shadowListOutsetWithBinding(binding, safeField(child, 'textShadow'), EMPTY_OPTS) > 0) return true;
-        if (filterOutsetsForWithBinding(binding, child).length > 0) return true;
-        if (child && typeof child === 'object' && child.filter !== undefined && child.filter !== null && child.filter !== '') {
-          if (normalizeGroupFilter(child.filter) !== null) return true;
-        }
-      } catch (err) {
-        rethrowKernel(err);
-        return true;
+      if (shadowListOutsetWithBinding(binding, safeField(child, 'boxShadow'), BOX_SHADOW_OPTS) > 0) return true;
+      if (shadowListOutsetWithBinding(binding, safeField(child, 'textShadow'), EMPTY_OPTS) > 0) return true;
+      if (filterOutsetsForWithBinding(binding, child).length > 0) return true;
+      if (child && typeof child === 'object' && child.filter !== undefined && child.filter !== null && child.filter !== '') {
+        if (normalizeGroupFilter(child.filter) !== null) return true;
       }
     }
   }
@@ -2479,25 +2397,22 @@ function compositeBlendFactors(gl, mode) {
   return factors;
 }
 
-// Upload blend state, preferring the Separate entry points and falling back to the
-// non-separate WebGL1-era forms when a (mock/partial) context lacks them, so a requested
-// hook/mode is never silently dropped in favour of stale caller blend state. When the RGB
-// and alpha channels differ the non-separate fallback cannot express the request: apply the
-// RGB channel and leave alpha untouched rather than failing the draw.
 function applyBlendFuncSeparate(gl, factors) {
-  if (typeof gl.blendFuncSeparate === 'function') {
-    gl.blendFuncSeparate(factors[0], factors[1], factors[2], factors[3]);
-  } else if (typeof gl.blendFunc === 'function') {
-    gl.blendFunc(factors[0], factors[1]);
+  if (typeof gl.blendFuncSeparate !== 'function') {
+    const err = new Error('group-layer: gl.blendFuncSeparate is required');
+    err.code = 'GROUP_LAYER_GL_CAPABILITY_MISSING';
+    throw err;
   }
+  gl.blendFuncSeparate(factors[0], factors[1], factors[2], factors[3]);
 }
 
 function applyBlendEquationSeparate(gl, equationRgb, equationAlpha) {
-  if (typeof gl.blendEquationSeparate === 'function') {
-    gl.blendEquationSeparate(equationRgb, equationAlpha);
-  } else if (typeof gl.blendEquation === 'function') {
-    gl.blendEquation(equationRgb);
+  if (typeof gl.blendEquationSeparate !== 'function') {
+    const err = new Error('group-layer: gl.blendEquationSeparate is required');
+    err.code = 'GROUP_LAYER_GL_CAPABILITY_MISSING';
+    throw err;
   }
+  gl.blendEquationSeparate(equationRgb, equationAlpha);
 }
 
 export const groupLayerShaderSources = Object.freeze({
@@ -2578,16 +2493,11 @@ function restoreState(gl, saved) {
     const dstAlpha = b[3] === undefined || b[3] === null ? rgbDst : b[3];
     if (typeof gl.blendFuncSeparate === 'function') {
       callIf(gl, 'blendFuncSeparate', rgbSrc, rgbDst, srcAlpha, dstAlpha);
-    } else if (typeof gl.blendFunc === 'function') {
-      // Non-separate fallback mirrors applyBlendFuncSeparate: RGB channel only.
-      gl.blendFunc(rgbSrc, rgbDst);
     }
   }
   if (b[4] !== undefined && b[4] !== null) {
     if (typeof gl.blendEquationSeparate === 'function') {
       callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
-    } else if (typeof gl.blendEquation === 'function') {
-      gl.blendEquation(b[4]);
     }
   }
   callIf(gl, 'activeTexture', texture0);
@@ -3262,12 +3172,8 @@ export function createLayerCompositor(options = {}) {
         return params;
       } finally {
         if (backdropHandle) {
-          try {
-            fboPool.release(backdropHandle);
-            releaseCount += 1;
-          } catch {
-            // ignore release failure during teardown
-          }
+          fboPool.release(backdropHandle);
+          releaseCount += 1;
         }
       }
     }
@@ -3353,25 +3259,9 @@ export function createLayerCompositor(options = {}) {
     // `opacity` wins when both are present. Each option is read once, before
     // any FBO acquire; finite values clamp to [0, 1] and non-finite values
     // fail closed (RangeError) exactly like the pinned opacity contract.
-    let opacityRaw;
-    try {
-      opacityRaw = opts.opacity;
-    } catch {
-      throw new RangeError('beginGroup: opacity must be finite, got unreadable opacity');
-    }
-    if (opacityRaw === undefined || opacityRaw === null) {
-      try {
-        opacityRaw = opts.alpha;
-      } catch {
-        throw new RangeError('beginGroup: opacity must be finite, got unreadable alpha');
-      }
-    }
-    let opacity;
-    try {
-      opacity = normalizeGroupOpacity(opacityRaw);
-    } catch {
-      throw new RangeError(`beginGroup: opacity must be finite, got ${String(opacityRaw)}`);
-    }
+    let opacityRaw = opts.opacity;
+    if (opacityRaw === undefined || opacityRaw === null) opacityRaw = opts.alpha;
+    const opacity = normalizeGroupOpacity(opacityRaw);
 
     // M1477 (blueprint §4.3): per-group dpr override over the compositor
     // default. Layer FBO content size is exact device pixels
@@ -3379,12 +3269,7 @@ export function createLayerCompositor(options = {}) {
     // dpr fails closed before any acquire.
     const isZeroOpacity = opacity === 0;
 
-    let dprRaw;
-    try {
-      dprRaw = opts.dpr !== undefined && opts.dpr !== null ? opts.dpr : defaultDpr;
-    } catch {
-      throw new RangeError('beginGroup: dpr must be a positive finite number, got unreadable value');
-    }
+    const dprRaw = opts.dpr !== undefined && opts.dpr !== null ? opts.dpr : defaultDpr;
     const dpr = resolveLayerDpr(dprRaw);
 
     const rawBlendMode = opts.blendMode !== undefined && opts.blendMode !== null && !(typeof opts.blendMode === 'string' && opts.blendMode.trim() === '') ? opts.blendMode : opts.mixBlendMode;
@@ -3427,12 +3312,7 @@ export function createLayerCompositor(options = {}) {
     // none is readable, and clamp through the same target-rect path.
     let boundsSource = opts.bounds;
     if (boundsSource === undefined || boundsSource === null) {
-      let derivedChildren;
-      try {
-        derivedChildren = opts.children;
-      } catch {
-        derivedChildren = undefined;
-      }
+      const derivedChildren = opts.children;
       const derivedList = Array.isArray(derivedChildren)
         ? derivedChildren
         : (derivedChildren === undefined || derivedChildren === null ? EMPTY_LIST : [derivedChildren]);
@@ -3466,12 +3346,7 @@ export function createLayerCompositor(options = {}) {
     // is metadata today (the offscreen capture already isolates by
     // construction); it is surfaced on params/stack snapshots so hosts can
     // assert the boundary held.
-    let rawGroupFilter;
-    try {
-      rawGroupFilter = opts.filter;
-    } catch {
-      rawGroupFilter = undefined;
-    }
+    const rawGroupFilter = opts.filter;
     const groupFilter = normalizeGroupFilter(rawGroupFilter);
     const isolated = Boolean(opts.isolated) || groupFilter !== null;
     const premultiplied = opts.premultiplied !== undefined && opts.premultiplied !== null ? Boolean(opts.premultiplied) : true;
@@ -3561,19 +3436,14 @@ export function createLayerCompositor(options = {}) {
     // layer rect is then checked against the effective device/pool limit and
     // fails closed with RenderContractError(FBO_EXTENT_EXCEEDS_LIMIT) before
     // any acquire instead of silently truncating the halo to a window.
-    // Unreadable `opts.filter` / `opts.children` degrade to legacy sizing;
+    // Host getter or parser faults on `opts.filter` / `opts.children` propagate;
     // malformed / hostile `opts.clipRect` fails closed with RangeError
     // (never silently unclipped).
     let paintBounds = layerRect;
     let clipRectBounds = null;
     let clipLocalBounds = null;
     {
-      let childList;
-      try {
-        childList = opts.children;
-      } catch {
-        childList = undefined;
-      }
+      const childList = opts.children;
       const optFilter = rawGroupFilter;
       const binding = resolveGroupBoundsKernel(groupBoundsKernelOption);
       let sawSources = false;
@@ -3605,12 +3475,7 @@ export function createLayerCompositor(options = {}) {
       if (topBackdropFilter !== undefined && topBackdropFilter !== null
         && filterHasOutsetsWithBinding(binding, topBackdropFilter)) sawSources = true;
 
-      let rawClip;
-      try {
-        rawClip = opts.clipRect !== undefined ? opts.clipRect : opts.clip;
-      } catch {
-        throw new RangeError('beginGroup: clipRect must be a finite [x, y, width, height] rect (unreadable clipRect)');
-      }
+      const rawClip = opts.clipRect !== undefined ? opts.clipRect : opts.clip;
       if (rawClip !== undefined && rawClip !== null) {
         sawSources = true;
         const clip = normalizePaintRect(rawClip);
@@ -3909,12 +3774,8 @@ export function createLayerCompositor(options = {}) {
         handleEntries.delete(fboHandle);
       }
       if (fboHandle) {
-        try {
-          fboPool.release(fboHandle);
-          releaseCount += 1;
-        } catch {
-          // ignore release failure during rollback
-        }
+        fboPool.release(fboHandle);
+        releaseCount += 1;
       }
       restoreState(gl, savedState);
       throw err;
@@ -3939,32 +3800,31 @@ export function createLayerCompositor(options = {}) {
     top.closed = true;
     const savedState = top.savedState;
 
-    let failure = null;
     try {
       drawCompositeQuad(top);
       if (renderer && typeof renderer.onEndGroup === 'function') {
         renderer.onEndGroup(top);
       }
+      return top.compositeParams;
     } catch (err) {
-      failure = err;
+      if (err && err.code === undefined) {
+        const wrapped = new Error(err.message || String(err), { cause: err });
+        wrapped.code = 'GROUP_COMPOSITE_DRAW_FAILED';
+        throw wrapped;
+      }
+      throw err;
+    } finally {
+      try {
+        fboPool.release(top.fboHandle);
+        releaseCount += 1;
+      } finally {
+        handleEntries.delete(top.fboHandle);
+        handleEntries.delete(top);
+        closedCount += 1;
+        top.savedState = null;
+        restoreState(gl, savedState);
+      }
     }
-
-    let releaseError = null;
-    try {
-      fboPool.release(top.fboHandle);
-      releaseCount += 1;
-    } catch (err) {
-      releaseError = err;
-    }
-    handleEntries.delete(top.fboHandle);
-    handleEntries.delete(top);
-    closedCount += 1;
-    top.savedState = null;
-    restoreState(gl, savedState);
-
-    if (failure) throw failure;
-    if (releaseError) throw releaseError;
-    return top.compositeParams;
   }
 
   function unwind(reason = 'unwind') {
@@ -3988,6 +3848,7 @@ export function createLayerCompositor(options = {}) {
       } catch (err) {
         if (firstFailure === null) {
           firstFailure = new Error(`unwind: failed to release group ${String(top.groupId)} FBO`, { cause: err });
+          firstFailure.code = 'GROUP_LAYER_UNWIND_RELEASE_FAILED';
         }
       }
     }
