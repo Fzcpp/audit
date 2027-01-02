@@ -2046,14 +2046,15 @@ export function createCompositePipeline(options = {}) {
       const opacityRaw = raw.opacity !== undefined && raw.opacity !== null
         ? raw.opacity
         : (raw.alpha !== undefined && raw.alpha !== null ? raw.alpha : 1);
-      try {
-        opacity = normalizeGroupOpacity(opacityRaw);
-      } catch (err) {
-        if (err instanceof RangeError && !isObjectLike(opacityRaw)) {
+      if (!isObjectLike(opacityRaw) && typeof opacityRaw !== 'symbol') {
+        const opacityNum = Number(opacityRaw);
+        if (!Number.isFinite(opacityNum)) {
           fail('opacity', 'group opacity must be a finite number', 'unreadable');
         } else {
-          throw err;
+          opacity = opacityNum < 0 ? 0 : opacityNum > 1 ? 1 : opacityNum;
         }
+      } else {
+        opacity = normalizeGroupOpacity(opacityRaw);
       }
       let blendRaw = raw.blendMode;
       if (blendRaw === undefined || blendRaw === null || (typeof blendRaw === 'string' && blendRaw.trim() === '')) {
@@ -2573,44 +2574,60 @@ export function createCompositePipeline(options = {}) {
     if (disposed) return;
     disposed = true;
     let firstError = null;
-    if (prewarmStarted) {
-      prewarmStarted = false;
-      try {
-        const startPrewarm = createCompositePrograms[Symbol.for('air.composite.startPrewarm')];
-        if (startPrewarm && typeof startPrewarm.release === 'function') startPrewarm.release(gl);
-      } catch (err) {
-        firstError = err;
-      }
-    }
     try {
-      backdropPass.dispose();
-    } catch (err) {
-      if (firstError === null) firstError = err;
-    }
-    if (elementFilterOwned && elementFilterPass && typeof elementFilterPass.dispose === 'function') {
       try {
-        elementFilterPass.dispose();
-      } catch (err) {
-        if (firstError === null) firstError = err;
+        if (prewarmStarted) {
+          prewarmStarted = false;
+          try {
+            const startPrewarm = createCompositePrograms[Symbol.for('air.composite.startPrewarm')];
+            if (startPrewarm && typeof startPrewarm.release === 'function') startPrewarm.release(gl);
+          } catch (err) {
+            if (firstError === null) firstError = err;
+            throw err;
+          }
+        }
+      } finally {
+        try {
+          try {
+            backdropPass.dispose();
+          } catch (err) {
+            if (firstError === null) firstError = err;
+            throw err;
+          }
+        } finally {
+          try {
+            if (elementFilterOwned && elementFilterPass && typeof elementFilterPass.dispose === 'function') {
+              try {
+                elementFilterPass.dispose();
+              } catch (err) {
+                if (firstError === null) firstError = err;
+                throw err;
+              }
+            }
+          } finally {
+            if (groupCompositor) {
+              const comp = groupCompositor;
+              groupCompositor = null;
+              try {
+                comp.dispose();
+              } catch (err) {
+                if (firstError === null) firstError = err;
+                throw err;
+              }
+            }
+          }
+        }
       }
-    }
-    if (groupCompositor) {
-      const comp = groupCompositor;
-      groupCompositor = null;
-      try {
-        comp.dispose();
-      } catch (err) {
-        if (firstError === null) firstError = err;
+    } finally {
+      if (firstError !== null) {
+        throw makeError(
+          COMPOSITE_PIPELINE_ERROR_CODES.FAILED,
+          `composite pipeline dispose failed: ${firstError && firstError.message ? firstError.message : String(firstError)}`,
+          { stage: 'dispose' },
+          firstError,
+          Error,
+        );
       }
-    }
-    if (firstError !== null) {
-      throw makeError(
-        COMPOSITE_PIPELINE_ERROR_CODES.FAILED,
-        `composite pipeline dispose failed: ${firstError && firstError.message ? firstError.message : String(firstError)}`,
-        { stage: 'dispose' },
-        firstError,
-        Error,
-      );
     }
   }
 
