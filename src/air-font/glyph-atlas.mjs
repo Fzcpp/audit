@@ -548,6 +548,21 @@ const FONT_KEY_PLAN_CACHE = new WeakMap();
 const FONT_KEY_PLAN_INTERN = new Map();
 const FONT_KEY_PLAN_INTERN_LIMIT = 64;
 
+// Single-entry front cache for the intern table: runtime-style callers pass a
+// fresh descriptor per emit with the same field tuple, so comparing the 8 raw
+// fields against the last resolved plan skips the intern-key string build and
+// Map lookup. Only used while the last plan is still resident in the intern
+// table (evicted plans fall back to the full intern path so FIFO eviction and
+// the planInternHits/planInternMisses counters stay identical).
+let FONT_KEY_PLAN_LAST = null;
+
+function fontPlanEvictOldestIntern() {
+  const oldestKey = FONT_KEY_PLAN_INTERN.keys().next().value;
+  const oldestPlan = FONT_KEY_PLAN_INTERN.get(oldestKey);
+  FONT_KEY_PLAN_INTERN.delete(oldestKey);
+  if (oldestPlan) oldestPlan.internEvicted = true;
+}
+
 function fontPlanFieldPiece(value) {
   if (value === undefined) return 'u';
   if (value === null) return 'l';
@@ -583,6 +598,7 @@ function buildFontKeyPlan(font, rawFamily, rawFontFamily, rawWeight, rawStyle, r
   return {
     prefixes,
     signature,
+    internEvicted: false,
     rawFamily,
     rawFontFamily,
     rawWeight,
@@ -616,22 +632,40 @@ function compileFontKeyPlanCached(font, stats) {
     && Object.is(cached.rawCacheKey, rawCacheKey)) {
     return cached;
   }
-  const internKey = fontPlanInternKey(rawFamily, rawFontFamily, rawWeight, rawStyle, rawSizePx, rawFontSizePx, rawKeyPrefix, rawCacheKey);
+  // Front-cache hit: the same field tuple as the last interned plan that is
+  // still resident in the intern table (exact counter parity with the intern
+  // Map hit below, without the intern-key string build).
   let plan;
-  if (internKey !== null) {
-    plan = FONT_KEY_PLAN_INTERN.get(internKey);
-    if (plan !== undefined) {
-      if (stats) stats.planInternHits += 1;
+  const last = FONT_KEY_PLAN_LAST;
+  if (last !== null
+    && last.internEvicted !== true
+    && Object.is(last.rawFamily, rawFamily)
+    && Object.is(last.rawFontFamily, rawFontFamily)
+    && Object.is(last.rawWeight, rawWeight)
+    && Object.is(last.rawStyle, rawStyle)
+    && Object.is(last.rawSizePx, rawSizePx)
+    && Object.is(last.rawFontSizePx, rawFontSizePx)
+    && Object.is(last.rawKeyPrefix, rawKeyPrefix)
+    && Object.is(last.rawCacheKey, rawCacheKey)) {
+    plan = last;
+    if (stats) stats.planInternHits += 1;
+  } else {
+    const internKey = fontPlanInternKey(rawFamily, rawFontFamily, rawWeight, rawStyle, rawSizePx, rawFontSizePx, rawKeyPrefix, rawCacheKey);
+    if (internKey !== null) {
+      plan = FONT_KEY_PLAN_INTERN.get(internKey);
+      if (plan !== undefined) {
+        if (stats) stats.planInternHits += 1;
+      } else {
+        plan = buildFontKeyPlan(font, rawFamily, rawFontFamily, rawWeight, rawStyle, rawSizePx, rawFontSizePx, rawKeyPrefix, rawCacheKey);
+        if (stats) stats.planInternMisses += 1;
+        if (FONT_KEY_PLAN_INTERN.size >= FONT_KEY_PLAN_INTERN_LIMIT) fontPlanEvictOldestIntern();
+        FONT_KEY_PLAN_INTERN.set(internKey, plan);
+      }
+      FONT_KEY_PLAN_LAST = plan;
     } else {
       plan = buildFontKeyPlan(font, rawFamily, rawFontFamily, rawWeight, rawStyle, rawSizePx, rawFontSizePx, rawKeyPrefix, rawCacheKey);
-      if (stats) stats.planInternMisses += 1;
-      if (FONT_KEY_PLAN_INTERN.size >= FONT_KEY_PLAN_INTERN_LIMIT) {
-        FONT_KEY_PLAN_INTERN.delete(FONT_KEY_PLAN_INTERN.keys().next().value);
-      }
-      FONT_KEY_PLAN_INTERN.set(internKey, plan);
+      FONT_KEY_PLAN_LAST = null;
     }
-  } else {
-    plan = buildFontKeyPlan(font, rawFamily, rawFontFamily, rawWeight, rawStyle, rawSizePx, rawFontSizePx, rawKeyPrefix, rawCacheKey);
   }
   FONT_KEY_PLAN_CACHE.set(font, plan);
   return plan;
@@ -1226,6 +1260,8 @@ export function createGlyphAtlas(options = {}) {
     fallbackKeyMemo.clear();
     fontKeyRecordBuckets.clear();
     fontKeyBucketList.length = 0;
+    lastBucketPlan = null;
+    lastBucketTable = null;
   }
   const placements = [];
   // O(1) placement removal (M52 round 2): each placement carries its index in
@@ -1270,6 +1306,10 @@ export function createGlyphAtlas(options = {}) {
   const GLYPH_RECORD_BUCKET_ENTRY_LIMIT = 8192;
   const fontKeyRecordBuckets = new Map();
   const fontKeyBucketList = [];
+  // Single-entry cache for the most recently used record bucket (the common
+  // emitGlyphQuads hot path resolves thousands of glyphs against one planKey).
+  let lastBucketPlan = null;
+  let lastBucketTable = null;
   // Per-instance GLYPHKEY cache counters (never shared across atlas instances).
   const glyphKeyCacheStats = {
     planInternHits: 0,
@@ -1299,6 +1339,7 @@ export function createGlyphAtlas(options = {}) {
     glyphKeyCacheStats.entryEvictions = 0;
   }
   function recordCacheBucketFor(planKey) {
+    if (planKey === lastBucketPlan) return lastBucketTable;
     let table = fontKeyRecordBuckets.get(planKey);
     if (table === undefined) {
       table = new Map();
@@ -1306,10 +1347,16 @@ export function createGlyphAtlas(options = {}) {
       if (fontKeyRecordBuckets.size > GLYPH_RECORD_FONT_BUCKET_LIMIT) {
         const oldest = fontKeyBucketList.shift();
         fontKeyRecordBuckets.delete(oldest);
+        if (oldest === lastBucketPlan) {
+          lastBucketPlan = null;
+          lastBucketTable = null;
+        }
         glyphKeyCacheStats.bucketEvictions += 1;
       }
       fontKeyBucketList.push(planKey);
     }
+    lastBucketPlan = planKey;
+    lastBucketTable = table;
     return table;
   }
 
@@ -2276,6 +2323,9 @@ export function emitGlyphQuads(options = {}) {
   if (!atlas || typeof safeGet(atlas, 'getGlyph') !== 'function' || !Array.isArray(lines)) return quads;
   const lookup = makeAtlasLookup(atlas, safeGet(atlas, ATLAS_FAST));
   if (!lookup) return quads;
+  const lookupGetRecord = lookup.getRecord;
+  const lookupFast = lookup.fast === true;
+  const hasKeyResolver = typeof keyResolver === 'function';
 
   let defaultColor = color;
   try {
@@ -2362,15 +2412,50 @@ export function emitGlyphQuads(options = {}) {
         continue;
       }
       if (!g || typeof g !== 'object') continue;
-      if (safeGet(g, 'hidden') === true || safeGet(g, 'collapsed') === true) continue;
+      let rawHidden;
+      let rawCollapsed;
+      try {
+        rawHidden = g.hidden;
+      } catch (_e) {
+        rawHidden = undefined;
+      }
+      if (rawHidden === true) continue;
+      try {
+        rawCollapsed = g.collapsed;
+      } catch (_e) {
+        rawCollapsed = undefined;
+      }
+      if (rawCollapsed === true) continue;
 
-      const rawCodePoint = safeGet(g, 'codePoint');
-      const rawChar = safeGet(g, 'char');
+      let rawCodePoint;
+      let rawChar;
+      try {
+        rawCodePoint = g.codePoint;
+      } catch (_e) {
+        rawCodePoint = undefined;
+      }
+      try {
+        rawChar = g.char;
+      } catch (_e) {
+        rawChar = undefined;
+      }
       let cp;
-      if (rawCodePoint !== undefined) cp = normalizeIndexableCodePoint(rawCodePoint);
-      else if (rawChar) {
-        const charText = safeString(rawChar);
-        cp = charText ? normalizeIndexableCodePoint(charText) : null;
+      if (rawCodePoint !== undefined) {
+        if (typeof rawCodePoint === 'number') {
+          cp = Number.isInteger(rawCodePoint) && rawCodePoint >= 0 && rawCodePoint <= 0x10ffff
+            ? (rawCodePoint === 0 ? 0 : rawCodePoint)
+            : null;
+        } else {
+          cp = normalizeIndexableCodePoint(rawCodePoint);
+        }
+      } else if (rawChar) {
+        if (typeof rawChar === 'string' && rawChar.length === 1) {
+          const ch = rawChar.charCodeAt(0);
+          cp = ch === 0 ? 0 : ch;
+        } else {
+          const charText = safeString(rawChar);
+          cp = charText ? normalizeIndexableCodePoint(charText) : null;
+        }
       } else cp = null;
       if (cp === 10 || cp === 13) continue;
       // A throwing x/penX getter makes this glyph unplaceable; skip only it
@@ -2394,19 +2479,24 @@ export function emitGlyphQuads(options = {}) {
       if (!xReadable || !penXReadable) continue;
       let resolvedKey;
       let info = null;
-      const rawGlyphKey = safeGet(g, 'key');
+      let rawGlyphKey;
+      try {
+        rawGlyphKey = g.key;
+      } catch (_e) {
+        rawGlyphKey = undefined;
+      }
       if (rawGlyphKey !== undefined && rawGlyphKey !== null) {
         // 显式 key：严格命中；未命中即 missing，绝不按 codePoint 回退到其它字形
         resolvedKey = rawGlyphKey;
-        info = lookup.getRecord(resolvedKey);
-      } else if (typeof keyResolver === 'function') {
+        info = lookupGetRecord(resolvedKey);
+      } else if (hasKeyResolver) {
         try {
           resolvedKey = keyResolver(g, line, font);
         } catch (_e) {
           resolvedKey = undefined;
           info = null;
         }
-        info = resolvedKey !== undefined && resolvedKey !== null ? lookup.getRecord(resolvedKey) : null;
+        info = resolvedKey !== undefined && resolvedKey !== null ? lookupGetRecord(resolvedKey) : null;
       } else {
         // phases:4 selects the subpixel variant by the glyph pen position
         // (glyph.x block-relative, or glyph.penX when present); x is quantized
@@ -2431,7 +2521,7 @@ export function emitGlyphQuads(options = {}) {
         } else {
           info = resolveCodePointGlyph(lookup, rawChar, cp, font, primaryPrefixes, fallbackEntries, fallbackCount, glyphPhase, phaseSuffix);
         }
-        resolvedKey = info ? (lookup.fast ? info.key : safeGet(info, 'key')) : undefined;
+        resolvedKey = info ? (lookupFast ? info.key : safeGet(info, 'key')) : undefined;
       }
 
       if (!info) {
@@ -2455,9 +2545,17 @@ export function emitGlyphQuads(options = {}) {
       // 若调用方显式给了相对行左缘的 glyph.localX（且未标 blockRelative=false）则退回 lineLeft + localX 分支。
       const localX = rawGlyphX !== undefined ? finiteOrZeroNumber(rawGlyphX) : 0;
       const penXNum = safeNumber(rawPenX);
+      let rawBlockRelative;
+      if (rawPenX === undefined || penXNum === null) {
+        try {
+          rawBlockRelative = g.blockRelative;
+        } catch (_e) {
+          rawBlockRelative = undefined;
+        }
+      }
       const penScreenX = rawPenX !== undefined && penXNum !== null
         ? baseLeft + penXNum
-        : (safeGet(g, 'blockRelative') === false ? baseLeft + lineLeft + localX : baseLeft + localX);
+        : (rawBlockRelative === false ? baseLeft + lineLeft + localX : baseLeft + localX);
 
       let infoPenOffset;
       let infoBaselineY;
@@ -2469,7 +2567,7 @@ export function emitGlyphQuads(options = {}) {
       let emitV1;
       let infoPageIndex;
       let infoKey;
-      if (lookup.fast) {
+      if (lookupFast) {
         infoPenOffset = info.penOffsetX;
         infoBaselineY = info.baselineY;
         emitW = info.width;
@@ -2502,7 +2600,12 @@ export function emitGlyphQuads(options = {}) {
       // Per-glyph textStroke wins over the run-level option; missing glyphs
       // never reach here, so stroke quads always pair with a real glyph cell.
       let stroke = null;
-      const rawGlyphStroke = safeGet(g, 'textStroke');
+      let rawGlyphStroke;
+      try {
+        rawGlyphStroke = g.textStroke;
+      } catch (_e) {
+        rawGlyphStroke = undefined;
+      }
       if (rawGlyphStroke !== undefined && rawGlyphStroke !== null) {
         stroke = normalizeTextStroke(rawGlyphStroke, defaultColor);
       } else {
