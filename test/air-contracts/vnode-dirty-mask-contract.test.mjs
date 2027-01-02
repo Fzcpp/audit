@@ -1380,9 +1380,14 @@ test('KT30 ABI container and capability validators fail closed on malformed inpu
       throw new Error('hostile kind getter');
     },
   };
-  const throwingResult = validateSectionDirectory([throwingSection], 128);
-  assert.equal(throwingResult.ok, false);
-  assert.match(throwingResult.errors.join(' '), /fields must be readable/);
+  assert.throws(
+    () => validateSectionDirectory([throwingSection], 128),
+    (err) => err instanceof AirFormatError
+      && err.code === 'AIR_FORMAT_ERROR'
+      && /fields must be readable/.test(err.message)
+      && err.cause?.message === 'hostile kind getter',
+  );
+  assert.equal(validateSectionDirectory([{ kind: 'bad', offset: 40, byteLength: 8, itemCount: 0 }], 128).ok, false);
 
   const buildFile = (entries, totalBytes) => {
     const buf = new Uint8Array(totalBytes);

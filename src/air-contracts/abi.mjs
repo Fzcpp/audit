@@ -104,9 +104,10 @@ export const SECTION_RECORD_BYTES = Object.freeze({
 });
 
 export class AirFormatError extends Error {
-  constructor(message) {
-    super(message);
+  constructor(message, options) {
+    super(message, options);
     this.name = 'AirFormatError';
+    this.code = 'AIR_FORMAT_ERROR';
   }
 }
 
@@ -153,8 +154,8 @@ export function encodeDirEntry(entry) {
       itemCount: entry.itemCount,
       aux: entry.aux === undefined ? 0 : entry.aux,
     };
-  } catch {
-    throw new AirFormatError('dir entry fields must be readable');
+  } catch (err) {
+    throw new AirFormatError('dir entry fields must be readable', { cause: err });
   }
   const { kind, offset, byteLength, itemCount, aux } = fields;
   assertU32(kind, 'kind');
@@ -188,8 +189,8 @@ export function validateSectionDirectory(sections, fileByteLength, dirEnd) {
   let sectionLength;
   try {
     sectionLength = sections.length;
-  } catch {
-    return { ok: false, errors: ['sections length must be readable'] };
+  } catch (err) {
+    throw new AirFormatError('sections length must be readable', { cause: err });
   }
   if (!Number.isInteger(sectionLength) || sectionLength < 0) {
     return { ok: false, errors: ['sections length must be a non-negative integer'] };
@@ -208,9 +209,8 @@ export function validateSectionDirectory(sections, fileByteLength, dirEnd) {
     let s;
     try {
       s = sections[i];
-    } catch {
-      errors.push(`sections[${i}] must be readable`);
-      continue;
+    } catch (err) {
+      throw new AirFormatError(`sections[${i}] must be readable`, { cause: err });
     }
     if (!s || typeof s !== 'object') {
       errors.push(`sections[${i}] must be an object`);
@@ -224,9 +224,8 @@ export function validateSectionDirectory(sections, fileByteLength, dirEnd) {
       itemCount = s.itemCount;
       aux = s.aux ?? 0;
       reserved = s.reserved;
-    } catch {
-      errors.push(`sections[${i}] fields must be readable`);
-      continue;
+    } catch (err) {
+      throw new AirFormatError(`sections[${i}] fields must be readable`, { cause: err });
     }
     for (const [key, val] of [['kind', kind], ['offset', offset], ['byteLength', byteLength], ['itemCount', itemCount], ['aux', aux]]) {
       if (!Number.isInteger(val) || val < 0 || val > 0xffffffff) {
