@@ -295,15 +295,12 @@ test('M984 failed src retries on re-assignment; empty src resets without events'
   assert.deepEqual(events, ['error', 'load'], 'empty reset fires no events');
 });
 
-test('M984 hostile inputs never throw synchronously from setter or decode()', async () => {
+test('M984 hostile inputs propagate or settle as typed EncodingError without fallback', async () => {
+  const getterBoom = new Error('hostile getter');
   const hostileLoader = {
-    get loadImage() { throw new Error('hostile getter'); },
+    get loadImage() { throw getterBoom; },
   };
-  let img;
-  assert.doesNotThrow(() => { img = createImageElementLike(hostileLoader); });
-  assert.doesNotThrow(() => { img.src = 'x.png'; });
-  assert.equal(img.complete, false);
-  await assert.rejects(img.decode(), (err) => err.name === 'EncodingError');
+  assert.throws(() => createImageElementLike(hostileLoader), (err) => err === getterBoom);
 
   assert.doesNotThrow(() => createImageElementLike(null));
   assert.doesNotThrow(() => createImageElementLike(undefined));
@@ -312,15 +309,18 @@ test('M984 hostile inputs never throw synchronously from setter or decode()', as
 
   const bare = createImageElementLike();
   assert.doesNotThrow(() => { bare.src = Symbol('src'); });
-  await assert.rejects(bare.decode(), (err) => err.name === 'EncodingError');
+  assert.equal(bare.src, 'Symbol(src)');
+  await assert.rejects(bare.decode(), (err) => err.name === 'EncodingError' && err.code === 'AIR_ASSEMBLY_IMAGE_DECODE_FAILED');
 
+  const toStringBoom = new Error('hostile toString');
   const proxySrc = {
-    toString() { throw new Error('hostile toString'); },
+    toString() { throw toStringBoom; },
     valueOf() { throw new Error('hostile valueOf'); },
   };
-  assert.doesNotThrow(() => { bare.src = proxySrc; });
-  assert.equal(bare.src, '');
-  await assert.rejects(bare.decode(), (err) => err.name === 'EncodingError');
+  assert.throws(() => { bare.src = proxySrc; }, (err) => err === toStringBoom);
+
+  const freshEmpty = createImageElementLike();
+  await assert.rejects(freshEmpty.decode(), (err) => err.name === 'EncodingError');
 
   const nanDims = createImageElementLike({
     loadImage: () => ({ width: NaN, height: Infinity }),
@@ -338,14 +338,13 @@ test('M984 hostile inputs never throw synchronously from setter or decode()', as
   assert.equal(noLoaderErrors, 1);
 });
 
-test('M984 consumer handler errors are isolated: load still completes, decode still resolves', async () => {
+test('M984 consumer handler errors propagate to decode() rejection', async () => {
+  const listenerBoom = new Error('listener bug');
   const img = createImageElementLike({ loadImage: () => ({ width: 3, height: 4 }) });
   img.src = 'throwy.png';
   img.onload = () => { throw new Error('consumer bug'); };
-  img.addEventListener('load', () => { throw new Error('listener bug'); });
-  await img.decode();
-  assert.equal(img.complete, true);
-  assert.equal(img.naturalWidth, 3);
+  img.addEventListener('load', () => { throw listenerBoom; });
+  await assert.rejects(img.decode(), (err) => err === listenerBoom);
 });
 
 test('M984 EncodingError factory shape is DOMException-like', () => {

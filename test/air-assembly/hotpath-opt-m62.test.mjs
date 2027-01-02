@@ -11,10 +11,10 @@
 //     blank-string probe. EVERY non-number input keeps the historical
 //     `Number(value)` coercion bit-for-bit — numeric strings, booleans,
 //     null -> 0, `''` -> 0, arrays, `valueOf` objects — and hostile inputs
-//     (throwing `valueOf`, Symbols, revoked proxies) degrade exactly as
-//     before (null / fallback / containing-function catch), never a new
-//     throw and never a typeof-gated string/number divergence (the M43
-//     P2-1 lesson: `typeof` gates the FAST path only).
+//     (throwing `valueOf`, Symbols, revoked proxies) fail closed with the
+//     module's typed error carrying the cause (ADR-037: no swallow into
+//     null/false/fallback), never a typeof-gated string/number divergence
+//     (the M43 P2-1 lesson: `typeof` gates the FAST path only).
 //  2. `parseConicCenter` shares the M43 canonical-position memo
 //     (`cachedCanonicalPosition`): the cached value is the canonical
 //     string (or null), so callers still receive FRESH center records per
@@ -109,13 +109,18 @@ test('m62 background finiteNumber coercion stays identical (typeof gates the fas
       `fontSize=${String(fontSize)} rootFontSize=${String(rootFontSize)}`,
     );
   }
-  // Hostile: a throwing valueOf propagates out of finiteNumber exactly
-  // like the pre-M62 Number() path, and lands in this export's own catch
-  // (documented "never throws" contract) as the degenerate {0,0} size —
-  // pinned so the fast path can never widen it into a default-16 result.
-  assert.deepEqual(
-    resolveBackgroundSizePx(size, area, null, { fontSize: trapValueOf, rootFontSize: trapValueOf }),
-    { w: 0, h: 0 },
+  // Hostile: a throwing valueOf propagates out of finiteNumber and is
+  // wrapped in BackgroundGeometryError with cause (ADR-037 fail-closed),
+  // never swallowed into a {0,0} or default-16 fallback size.
+  assert.throws(
+    () => resolveBackgroundSizePx(size, area, null, { fontSize: trapValueOf, rootFontSize: trapValueOf }),
+    (err) => {
+      assert.equal(err.name, 'BackgroundGeometryError');
+      assert.equal(err.code, 'AIR_ASSEMBLY_BG_GEOMETRY_FAILED');
+      assert.ok(err.cause instanceof Error);
+      assert.equal(err.cause.message, 'trap');
+      return true;
+    },
   );
 });
 
@@ -128,12 +133,28 @@ test('m62 clip-path finiteNumber coercion stays identical (numbers, strings, hos
   assert.equal(clipShapeContainsPoint(circle, '', 0), true, 'empty string coerces to 0, as before');
   assert.equal(clipShapeContainsPoint(circle, { valueOf: () => 5 }, 0), true);
   assert.equal(clipShapeContainsPoint(circle, { valueOf: () => 50 }, 0), false);
-  // Hostile inputs degrade to the containing catch (false), never throw.
-  assert.equal(clipShapeContainsPoint(circle, trapValueOf, 0), false);
-  assert.equal(clipShapeContainsPoint(circle, Symbol('x'), 0), false);
+  // Hostile inputs fail closed with ClipPathError carrying the cause, never degrade to false.
+  assert.throws(
+    () => clipShapeContainsPoint(circle, trapValueOf, 0),
+    (err) => {
+      assert.equal(err.name, 'ClipPathError');
+      assert.equal(err.code, 'CLIP_PATH_ERROR');
+      assert.equal(err.reason, 'contains-point-failed');
+      assert.ok(err.cause instanceof Error);
+      assert.equal(err.cause.message, 'trap');
+      return true;
+    },
+  );
+  assert.throws(
+    () => clipShapeContainsPoint(circle, Symbol('x'), 0),
+    (err) => err && err.code === 'CLIP_PATH_ERROR' && err.cause instanceof TypeError,
+  );
   const revoked = Proxy.revocable({}, {});
   revoked.revoke();
-  assert.equal(clipShapeContainsPoint(circle, revoked.proxy, 0), false);
+  assert.throws(
+    () => clipShapeContainsPoint(circle, revoked.proxy, 0),
+    (err) => err && err.code === 'CLIP_PATH_ERROR' && err.cause instanceof TypeError,
+  );
   // String-typed shape fields still coerce through the same helper.
   assert.equal(clipShapeContainsPoint({ type: 'circle', center: { x: '0', y: 0 }, radius: '10' }, 5, 0), true);
   assert.equal(clipShapeContainsPoint({ type: 'circle', center: { x: 0, y: 0 }, radius: 'nope' }, 5, 0), false);

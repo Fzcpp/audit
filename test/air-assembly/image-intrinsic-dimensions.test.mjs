@@ -245,12 +245,13 @@ test('M1076 batch resourceMap and getEntries omit keys pre-load/on-error and pub
   }]);
 });
 
-test('M1076 batch failure paths never publish partial/NaN/negative dims and preserve user resourceMap entries', async () => {
+test('M1076 batch failure paths reject with typed error and never publish partial/NaN/negative dims', async () => {
   for (const mode of ['reject', 'zero-dims', 'negative-dims', 'nan-dims', 'upload-throw']) {
     const descriptors = normalizeImageDescriptors([
       { src: `${mode}.png`, aliases: [`${mode}-alias`] },
       { src: 'second.png' },
     ]);
+    let uploadCalls = 0;
     const loader = createImageResourceLoader({
       descriptors,
       decodeImage: async () => {
@@ -262,13 +263,26 @@ test('M1076 batch failure paths never publish partial/NaN/negative dims and pres
       },
       texturePipeline: {
         createImageTexture: () => {
+          uploadCalls += 1;
           if (mode === 'upload-throw') throw new Error('gpu budget');
         },
       },
     });
     assert.equal(loader.resourceMap[`${mode}.png`], undefined);
-    const result = await loader.load();
-    assert.equal(result.ok, false, `${mode} load fails`);
+    await assert.rejects(loader.load(), (err) => {
+      assert.equal(err.name, 'AirAssemblyError');
+      assert.equal(err.code, 'AIR_ASSEMBLY_IMAGE_DECODE_FAILED');
+      assert.ok(err.cause instanceof Error, `${mode} error carries cause`);
+      if (mode === 'reject') assert.match(err.cause.message, /network fail/);
+      else if (mode === 'upload-throw') assert.match(err.cause.message, /gpu budget/);
+      else assert.match(err.cause.message, /invalid dimensions/);
+      return true;
+    });
+    if (mode !== 'upload-throw') {
+      assert.equal(uploadCalls, 0, `${mode}: failed decode never uploads texture`);
+    } else {
+      assert.equal(uploadCalls, 1, 'upload attempted once, never retried');
+    }
     for (const key of [`${mode}.png`, `${mode}-alias`, 'second.png']) {
       assert.equal(loader.resourceMap[key], undefined, `${mode}: ${key} stays unpublished`);
     }
