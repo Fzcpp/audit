@@ -311,6 +311,17 @@ export const CLIP_TABLE_LAYOUT = Object.freeze({
 // the power-of-two bucket >= maxPoints (minimum DEFAULT_CLIP_POLYGON_CAPACITY,
 // maximum MAX_CLIP_POLYGON_POINTS). Non-finite, negative or above-domain
 // values throw RangeError: the domain ceiling is explicit, never clamped.
+const CLIP_TABLE_WIDTH_BUCKETS = Object.freeze((() => {
+  const texelsPerPoint = CLIP_TABLE_LAYOUT.POLYGON_TEXELS_PER_POINT;
+  const headerTexels = CLIP_TABLE_LAYOUT.TEXELS_PER_HEADER;
+  const out = [];
+  for (let capacity = DEFAULT_CLIP_POLYGON_CAPACITY; capacity < MAX_CLIP_POLYGON_POINTS; capacity *= 2) {
+    out.push(headerTexels + texelsPerPoint * capacity);
+  }
+  out.push(headerTexels + texelsPerPoint * MAX_CLIP_POLYGON_POINTS);
+  return out;
+})());
+
 export function clipTableWidthTexelsForMaxPoints(maxPoints) {
   const n = Math.ceil(Number(maxPoints));
   if (!Number.isFinite(n) || n < 0 || n > MAX_CLIP_POLYGON_POINTS) {
@@ -318,16 +329,20 @@ export function clipTableWidthTexelsForMaxPoints(maxPoints) {
       `clipTableWidthTexelsForMaxPoints: maxPoints ${String(maxPoints)} must be finite and within 0..${MAX_CLIP_POLYGON_POINTS}`,
     );
   }
-  let capacity = DEFAULT_CLIP_POLYGON_CAPACITY;
-  while (capacity < n) capacity *= 2;
-  return CLIP_TABLE_LAYOUT.TEXELS_PER_HEADER + CLIP_TABLE_LAYOUT.POLYGON_TEXELS_PER_POINT * capacity;
+  if (n <= 64) return CLIP_TABLE_WIDTH_BUCKETS[0];
+  if (n <= 128) return CLIP_TABLE_WIDTH_BUCKETS[1];
+  if (n <= 256) return CLIP_TABLE_WIDTH_BUCKETS[2];
+  if (n <= 512) return CLIP_TABLE_WIDTH_BUCKETS[3];
+  if (n <= 1024) return CLIP_TABLE_WIDTH_BUCKETS[4];
+  if (n <= 2048) return CLIP_TABLE_WIDTH_BUCKETS[5];
+  return CLIP_TABLE_WIDTH_BUCKETS[6];
 }
 
 // Base/minimum clip table row width: 1 header texel + 2 texels/point * 64
 // default capacity = 129. Kept as an exported constant for the default
 // (<= 64 point) renderer seed texture and raw-descriptor fallbacks; dynamic
 // tables report their actual row width on the descriptor (`width`).
-export const CLIP_TABLE_WIDTH = clipTableWidthTexelsForMaxPoints(DEFAULT_CLIP_POLYGON_CAPACITY);
+export const CLIP_TABLE_WIDTH = CLIP_TABLE_WIDTH_BUCKETS[0];
 
 export const GRADIENT_TABLE_LAYOUT = Object.freeze({
   TEXELS_PER_STOP: 2,
@@ -1458,11 +1473,14 @@ export function borderDashPattern(borderWidthPx, pattern) {
 export function borderDashCoverage(arcPx, borderPx, pattern) {
   const code = normalizeBorderPattern(pattern);
   if (code !== BORDER_PATTERN.DASHED && code !== BORDER_PATTERN.DOTTED) return 1;
-  const pat = borderDashPattern(borderPx, code);
-  if (!(pat.periodPx > 0)) return 1;
+  const bw = Math.max(finiteNumber(borderPx, 0), 0);
+  if (!(bw > 0)) return 1;
+  const unit = code === BORDER_PATTERN.DOTTED ? 1 : 2;
+  const dashPx = unit * bw;
+  const periodPx = Math.max(dashPx + dashPx, 0.0001);
   const arc = finiteNumber(arcPx, 0);
-  const t = arc - Math.floor(arc / pat.periodPx) * pat.periodPx;
-  return Math.min(1, Math.max(0, Math.min(t, pat.dashPx - t) + 0.5));
+  const t = arc - Math.floor(arc / periodPx) * periodPx;
+  return Math.min(1, Math.max(0, Math.min(t, dashPx - t) + 0.5));
 }
 
 // M1492: Ramanujan quarter-perimeter of an ellipse with semi-axes (rx, ry);
@@ -1498,7 +1516,11 @@ export function sdEllipticalRoundedBoxPx(px, py, halfW, halfH, radiiX, radiiY) {
   const y = finiteNumber(py, 0);
   const hw = Math.max(finiteNumber(halfW, 0), 0);
   const hh = Math.max(finiteNumber(halfH, 0), 0);
-  const [rx, ry] = cornerRadiiAtPx(x, y, radiiX, radiiY);
+  const isArrX = Array.isArray(radiiX) || ArrayBuffer.isView(radiiX);
+  const isArrY = Array.isArray(radiiY) || ArrayBuffer.isView(radiiY);
+  const cornerIndex = x < 0 ? (y < 0 ? 0 : 3) : (y < 0 ? 1 : 2);
+  const rx = isArrX ? Math.max(finiteNumber(radiiX[cornerIndex], 0), 0) : 0;
+  const ry = isArrY ? Math.max(finiteNumber(radiiY[cornerIndex], 0), 0) : rx;
   const ex = Math.abs(x) - hw;
   const ey = Math.abs(y) - hh;
   const qx = ex + rx;
