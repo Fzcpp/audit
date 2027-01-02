@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startParallelProgramCompileLink } from '../../src/air-render/parallel-link.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
 import { MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER } from '../../src/air-render/shaders.mjs';
-import { shaderSources } from '../../src/air-composite/blur.mjs';
+import { createCompositePrograms, shaderSources } from '../../src/air-composite/blur.mjs';
 import { createAirGameBoot } from '../../src/air-web-boot/boot.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
@@ -424,18 +424,21 @@ test('(d) ownership & teardown: dispose before materialization cancels pending h
   }
 });
 
-test('(e) adapter parallel warmup posts only the 8 composite pairs and never duplicates MAIN (owned by boot M888)', async () => {
-  const bridge = globalThis[ADAPTER_BRIDGE_KEY];
-  assert.ok(bridge && typeof bridge.startAdapterParallelProgramWarmup === 'function', 'parallel-link installs adapter warmup bridge');
+test('(e) legacy adapter parallel-warmup bridge is removed and retained bridge posts only the 8 composite pairs without MAIN', async () => {
+  assert.equal(globalThis[ADAPTER_BRIDGE_KEY], undefined, 'legacy air.adapter.parallel-warmup global bridge is physically removed');
+  const retainedBridge = globalThis[Symbol.for('air.adapter.retained-composite-prewarm')];
+  assert.ok(retainedBridge && typeof retainedBridge.startRetainedCompositePrewarm === 'function', 'retained prewarm bridge installed');
+  assert.equal(Object.isFrozen(retainedBridge), true);
 
   const COMPLETION = 0x91b1;
   const shaderSrc = new Map();
-  const programSources = new Map();
   let nextShaderId = 1;
   let nextProgramId = 1;
   const linkSources = [];
   const deletedPrograms = [];
-  const scheduled = [];
+  const deletedShaders = [];
+  let scheduled = [];
+  let complete = true;
 
   const gl = {
     VERTEX_SHADER: 0x8b31,
@@ -447,50 +450,70 @@ test('(e) adapter parallel warmup posts only the 8 composite pairs and never dup
     createProgram() { return { id: nextProgramId++, shaders: [] }; },
     attachShader(p, s) { p.shaders.push(s); },
     linkProgram(p) {
-      const sources = p.shaders.map((s) => shaderSrc.get(s.id));
-      programSources.set(p.id, sources);
-      linkSources.push(sources);
+      linkSources.push(p.shaders.map((s) => shaderSrc.get(s.id)));
     },
     getExtension(name) { return name === 'KHR_parallel_shader_compile' ? { COMPLETION_STATUS_KHR: COMPLETION } : null; },
-    getProgramParameter(p, pname) { return pname === COMPLETION ? true : true; },
-    deleteShader() {},
+    getProgramParameter(p, pname) { return pname === COMPLETION ? complete : true; },
+    deleteShader(s) { deletedShaders.push(s.id); },
     deleteProgram(p) { deletedPrograms.push(p.id); },
   };
 
-  const handles = bridge.startAdapterParallelProgramWarmup(gl, {
-    setTimeoutFn: (fn) => { scheduled.push(fn); return scheduled.length; },
-    clearTimeoutFn: () => {},
-  });
-  assert.equal(handles.length, 8, 'adapter warmup returns exactly 8 handles');
-  assert.equal(linkSources.length, 8, 'adapter warmup posts linkProgram exactly 8 times');
+  const prevSet = globalThis.setTimeout;
+  const prevClear = globalThis.clearTimeout;
+  const timerIds = new Set();
+  let nextTimerId = 1;
+  globalThis.setTimeout = (fn) => {
+    const id = nextTimerId++;
+    timerIds.add(id);
+    scheduled.push({ id, fn });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => { timerIds.delete(id); };
+  try {
+    assert.equal(retainedBridge.startRetainedCompositePrewarm(gl), true, 'retained bridge starts composite prewarm');
+    assert.equal(linkSources.length, 8, 'retained bridge posts linkProgram exactly 8 times');
+    assert.equal(scheduled.length, 1, 'single shared prewarm poll timer scheduled');
 
-  const fsV = shaderSources.fullscreenVertex;
-  const expectedPairs = [
-    [fsV, shaderSources.copyFragment],
-    [fsV, shaderSources.gaussianHorizontalFragment],
-    [fsV, shaderSources.gaussianVerticalFragment],
-    [fsV, shaderSources.dualKawaseDownFragment],
-    [fsV, shaderSources.dualKawaseUpFragment],
-    [fsV, shaderSources.backdropCompositeFragment],
-    [shaderSources.groupLayerVertex, shaderSources.groupLayerFragment],
-    [fsV, shaderSources.shadowFragment],
-  ];
-  assert.deepEqual(linkSources, expectedPairs, 'adapter warmup pairs equal the 8 composite pairs in order');
-  for (const [vs, fs] of linkSources) {
-    assert.notEqual(vs, MAIN_VERTEX_SHADER, 'no adapter warmup pair uses MAIN_VERTEX_SHADER');
-    assert.notEqual(fs, MAIN_FRAGMENT_SHADER, 'no adapter warmup pair uses MAIN_FRAGMENT_SHADER');
+    const fsV = shaderSources.fullscreenVertex;
+    const expectedPairs = [
+      [fsV, shaderSources.copyFragment],
+      [fsV, shaderSources.gaussianHorizontalFragment],
+      [fsV, shaderSources.gaussianVerticalFragment],
+      [fsV, shaderSources.dualKawaseDownFragment],
+      [fsV, shaderSources.dualKawaseUpFragment],
+      [fsV, shaderSources.backdropCompositeFragment],
+      [shaderSources.groupLayerVertex, shaderSources.groupLayerFragment],
+      [fsV, shaderSources.shadowFragment],
+    ];
+    assert.deepEqual(linkSources, expectedPairs, 'retained prewarm pairs equal the 8 composite pairs in order');
+    for (const [vs, fs] of linkSources) {
+      assert.notEqual(vs, MAIN_VERTEX_SHADER, 'no prewarm pair uses MAIN_VERTEX_SHADER');
+      assert.notEqual(fs, MAIN_FRAGMENT_SHADER, 'no prewarm pair uses MAIN_FRAGMENT_SHADER');
+    }
+
+    complete = true;
+    const batch = scheduled.splice(0);
+    for (const item of batch) {
+      timerIds.delete(item.id);
+      item.fn();
+    }
+    assert.equal(timerIds.size, 0, 'poll timer cleared once prewarm is ready');
+    assert.equal(deletedShaders.length, 16, '16 temporary shaders released on ready');
+    assert.equal(deletedPrograms.length, 0, 'retained programs are not delete-on-finish');
+
+    createCompositePrograms[Symbol.for('air.composite.startPrewarm')].release(gl);
+    assert.equal(deletedPrograms.length, 8, 'releasing unconsumed prewarm refs cleans up all 8 retained programs');
+    assert.equal(timerIds.size, 0);
+
+    assert.throws(() => {
+      assert.deepEqual([[MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER], ...expectedPairs], expectedPairs, 'duplicate MAIN mutation must fail exact pair list check');
+    }, assert.AssertionError);
+  } finally {
+    for (const id of timerIds) prevClear(id);
+    globalThis.setTimeout = prevSet;
+    globalThis.clearTimeout = prevClear;
+    scheduled = [];
   }
-
-  while (scheduled.length > 0) scheduled.shift()();
-  const results = await Promise.all(handles.map((h) => h.done));
-  assert.deepEqual(results, new Array(8).fill(true), 'all 8 warmup handles finish cleanly');
-  assert.equal(deletedPrograms.length, 8, 'all 8 temporary warmup programs cleaned up once');
-
-  // Negative mutation of the pair filter itself: injecting MAIN back would fail the assertion above.
-  const withDuplicateMain = [[MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER], ...expectedPairs];
-  assert.throws(() => {
-    assert.deepEqual(withDuplicateMain, expectedPairs, 'duplicate MAIN mutation must fail exact pair list check');
-  }, assert.AssertionError);
 });
 
 test('(f) BASE_SHA oracle contrast + negative source mutations: blocking baseline and blocking mutant fail non-blocking invariant', async (t) => {

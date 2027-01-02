@@ -23,8 +23,25 @@ const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const SOURCE_PATH = path.resolve(TEST_DIR, '../../tools/browser-adapter/runtime/air-adapter.mjs');
 
+function makeKhrMockGl() {
+  const COMPLETION = 0x91b1;
+  let id = 1;
+  return {
+    VERTEX_SHADER: 0x8b31, FRAGMENT_SHADER: 0x8b30, LINK_STATUS: 0x8b82,
+    createShader: (type) => ({ id: id++, type }),
+    shaderSource() {}, compileShader() {},
+    createProgram: () => ({ id: id++, shaders: [] }),
+    attachShader(p, s) { p.shaders.push(s); }, linkProgram() {},
+    getExtension: (name) => (name === 'KHR_parallel_shader_compile' ? { COMPLETION_STATUS_KHR: COMPLETION } : null),
+    getProgramParameter: () => true,
+    getUniformLocation: () => ({}), useProgram() {}, uniform1i() {},
+    deleteShader() {}, deleteProgram() {},
+  };
+}
+
 function makeStubAdapterDoc() {
   const appended = [];
+  const gl = makeKhrMockGl();
   const el = { id: '', textContent: '', style: {}, setAttribute(name, value) { this[name] = value; } };
   const doc = {
     documentElement: { dataset: {} },
@@ -37,7 +54,7 @@ function makeStubAdapterDoc() {
         return {
           width: 0,
           height: 0,
-          getContext: () => null,
+          getContext: (kind) => (kind === 'webgl2' ? gl : null),
           addEventListener() {},
           removeEventListener() {},
           getBoundingClientRect() { return { left: 0, top: 0, width: 0, height: 0 }; },
