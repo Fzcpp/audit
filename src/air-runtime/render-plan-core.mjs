@@ -3324,8 +3324,17 @@ function allocNormalizeRowCopy(src) {
 }
 
 function styleRowWordsEqual128(words, snapshot) {
-  for (let i = 0; i < STYLE_STRIDE_U32; i += 1) {
-    if (words[i] !== snapshot[i]) return false;
+  for (let w = 0; w < STYLE_STRIDE_U32; w += 8) {
+    if (
+      words[w] !== snapshot[w]
+      || words[w + 1] !== snapshot[w + 1]
+      || words[w + 2] !== snapshot[w + 2]
+      || words[w + 3] !== snapshot[w + 3]
+      || words[w + 4] !== snapshot[w + 4]
+      || words[w + 5] !== snapshot[w + 5]
+      || words[w + 6] !== snapshot[w + 6]
+      || words[w + 7] !== snapshot[w + 7]
+    ) return false;
   }
   return true;
 }
