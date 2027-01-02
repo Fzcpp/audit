@@ -441,11 +441,65 @@ function encodeUtf8Tail(buf, pos, str, start, operation) {
 }
 
 /**
- * Pack 1..3 strings into the shared scratch window with 4-byte aligned spans,
- * recording offsets/lengths in module arrays (no per-call containers).
- * Repeated tuples reuse their packed UTF-8 window from the bounded encode memo
- * (read-only JS-heap bytes; staging copies them into the freshly re-read wasm
- * memory view, so wasm memory.grow never leaves stale views).
+ * Pure-JS strict UTF-8 byte length of one string; lone surrogates fail closed
+ * as INVALID_UTF8 with the same messages (and left-to-right order) as
+ * `encodeUtf8Tail`.
+ */
+function utf8Length(str, operation) {
+  const len = str.length;
+  let i = 0;
+  while (i < len && str.charCodeAt(i) < 0x80) i += 1;
+  if (i === len) return len;
+  let bytes = i;
+  while (i < len) {
+    const cp = str.charCodeAt(i);
+    if (cp < 0x80) {
+      bytes += 1;
+      i += 1;
+    } else if (cp < 0x800) {
+      bytes += 2;
+      i += 1;
+    } else if (cp < 0xd800 || cp > 0xdfff) {
+      bytes += 3;
+      i += 1;
+    } else if (cp <= 0xdbff) {
+      if (i + 1 < len) {
+        const lo = str.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          bytes += 4;
+          i += 2;
+          continue;
+        }
+        throw new InlineCoreAdapterError(
+          INLINE_CORE_ADAPTER_ERROR.INVALID_UTF8,
+          'input contains an unpaired UTF-16 high surrogate',
+          { operation },
+        );
+      }
+      throw new InlineCoreAdapterError(
+        INLINE_CORE_ADAPTER_ERROR.INVALID_UTF8,
+        'input ends with an unpaired UTF-16 high surrogate',
+        { operation },
+      );
+    } else {
+      throw new InlineCoreAdapterError(
+        INLINE_CORE_ADAPTER_ERROR.INVALID_UTF8,
+        'input contains an unpaired UTF-16 low surrogate',
+        { operation },
+      );
+    }
+  }
+  return bytes;
+}
+
+/**
+ * Pack 1..3 strings into a fresh exact-size bundle Uint8Array (written
+ * directly at the 4-byte aligned span offsets, no scratch copy) and hand it
+ * to the encode memo; oversized/empty/non-cacheable shapes fall back to the
+ * shared scratch window. Repeated tuples reuse their packed UTF-8 window from
+ * the bounded encode memo (read-only JS-heap bytes; staging copies them into
+ * the freshly re-read wasm memory view, so wasm memory.grow never leaves
+ * stale views).
  */
 function encodeSpans(s0, s1, s2, count, operation) {
   const cacheable = count >= 1 && count <= 3;
@@ -467,54 +521,38 @@ function encodeSpans(s0, s1, s2, count, operation) {
       return;
     }
   }
-  let bound = s0.length * 3 + 4;
-  if (count > 1) bound += s1.length * 3 + 4;
-  if (count > 2) bound += s2.length * 3 + 4;
-  const buf = scratchForBytes(bound);
-  let pos = encodeIntoScratch(buf, 0, s0, operation);
-  const l0 = pos;
+  const l0 = s0.length === 0 ? 0 : utf8Length(s0, operation);
+  const l1 = count > 1 && s1.length > 0 ? utf8Length(s1, operation) : 0;
+  const l2 = count > 2 && s2.length > 0 ? utf8Length(s2, operation) : 0;
+  const off1 = (l0 + 3) & ~3;
+  const off2 = (off1 + l1 + 3) & ~3;
+  const end = count > 2 ? (off2 + l2 + 3) & ~3 : count > 1 ? (off1 + l1 + 3) & ~3 : (l0 + 3) & ~3;
   encodedSpanOffsets[0] = 0;
   encodedSpanLengths[0] = l0;
-  pos = (pos + 3) & ~3;
-  let l1 = 0;
-  let off1 = 0;
   if (count > 1) {
-    off1 = pos;
-    const end1 = encodeIntoScratch(buf, off1, s1, operation);
-    l1 = end1 - off1;
     encodedSpanOffsets[1] = off1;
     encodedSpanLengths[1] = l1;
-    pos = (end1 + 3) & ~3;
   }
-  let l2 = 0;
-  let off2 = 0;
   if (count > 2) {
-    off2 = pos;
-    const end2 = encodeIntoScratch(buf, off2, s2, operation);
-    l2 = end2 - off2;
     encodedSpanOffsets[2] = off2;
     encodedSpanLengths[2] = l2;
-    pos = (end2 + 3) & ~3;
   }
+  const packable = cacheable && end > 0 && end <= INLINE_ENCODE_CACHE_MAX_ENTRY_BYTES;
+  const buf = packable ? new Uint8Array(end) : scratchForBytes(end);
+  let pos = l0 > 0 ? encodeIntoScratch(buf, 0, s0, operation) : 0;
+  if (l1 > 0) pos = encodeIntoScratch(buf, off1, s1, operation);
+  if (l2 > 0) pos = encodeIntoScratch(buf, off2, s2, operation);
   let entry = null;
-  if (cacheable && pos > 0 && pos <= INLINE_ENCODE_CACHE_MAX_ENTRY_BYTES) {
-    const bytes = new Uint8Array(pos);
-    if (l0 > 0) bytes.set(buf.subarray(0, l0), 0);
-    if (l1 > 0) bytes.set(buf.subarray(off1, off1 + l1), off1);
-    if (l2 > 0) bytes.set(buf.subarray(off2, off2 + l2), off2);
-    entry = encodeCacheStore(s0, s1, s2, count, bytes, l0, l1, l2);
+  if (packable) {
+    entry = encodeCacheStore(s0, s1, s2, count, buf, l0, l1, l2);
   } else if (cacheable) {
     encodeCacheCounters.skips += 1;
   }
   encodedWindow = entry !== null ? entry.bytes : buf;
-  encodedWindowBytes = pos;
+  encodedWindowBytes = end;
 }
 
 function decodeAsciiRun(bytes, start, end) {
-  const len = end - start;
-  if (len === 1) return String.fromCharCode(bytes[start]);
-  if (len === 2) return String.fromCharCode(bytes[start], bytes[start + 1]);
-  if (len === 3) return String.fromCharCode(bytes[start], bytes[start + 1], bytes[start + 2]);
   let out = '';
   let i = start;
   const limit16 = end - 15;
@@ -527,9 +565,25 @@ function decodeAsciiRun(bytes, start, end) {
     );
     i += 16;
   }
-  while (i < end) {
-    out += String.fromCharCode(bytes[i]);
-    i++;
+  const rem = end - i;
+  if (rem > 0) {
+    if (rem >= 8) {
+      out += String.fromCharCode(
+        bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+        bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+      );
+      i += 8;
+    }
+    const rem2 = end - i;
+    if (rem2 >= 4) {
+      out += String.fromCharCode(bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+      i += 4;
+    }
+    if (end - i >= 2) {
+      out += String.fromCharCode(bytes[i], bytes[i + 1]);
+      i += 2;
+    }
+    if (i < end) out += String.fromCharCode(bytes[i]);
   }
   return out;
 }
