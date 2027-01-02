@@ -117,11 +117,14 @@ test('throwing getters/proxies on viewport input fail closed with declared error
   assert.equal({}.polluted, undefined);
 });
 
-test('media-query entry points survive hostile coercion and proxies', () => {
+test('media-query entry points fail closed on throwing host reads without falling back', () => {
   const env = createEnvState({ width: 800, height: 600 });
   assert.equal(evaluateMediaQuery(Symbol('q'), env), false);
   assert.equal(evaluateMediaQuery(hostileCoercion, env), false);
-  assert.equal(evaluateMediaQuery(throwingDescriptorProxy, env), false);
+  assert.throws(
+    () => evaluateMediaQuery(throwingDescriptorProxy, env),
+    (err) => err.code === 'ENV_STATE_MEDIA_QUERY_EVAL_FAILED' && err.cause?.message === 'get trap',
+  );
   assert.equal(typeof compileMediaQuery(Symbol('q')).evaluate, 'function');
   assert.equal(compileMediaQuery(Symbol('q')).mask, 0);
   assert.equal(computeEnvMaskFromMediaQueries(hostileCoercion), 0);
@@ -131,23 +134,42 @@ test('media-query entry points survive hostile coercion and proxies', () => {
     enumerable: true, configurable: true,
     get() { throw new Error('query trap'); },
   });
-  assert.equal(computeEnvMaskFromMediaQueries([trapQuery, '(min-width: 600px)']), ENV_W);
+  assert.throws(
+    () => computeEnvMaskFromMediaQueries([trapQuery, '(min-width: 600px)']),
+    (err) => err.code === 'ENV_STATE_MEDIA_MASK_FAILED' && err.cause?.message === 'query trap',
+  );
 
-  assert.equal(evaluateMediaQuery('(min-width: 600px)', throwingDescriptorProxy), false,
-    'hostile env reads as empty plain env, never as a throw');
-  assert.equal(evaluateMediaQuery('(min-width: 0px)', throwingDescriptorProxy), true);
+  assert.throws(
+    () => evaluateMediaQuery('(min-width: 600px)', throwingDescriptorProxy),
+    (err) => err.code === 'ENV_STATE_HOST_READ_FAILED' && err.cause?.message === 'descriptor trap',
+  );
+  assert.throws(
+    () => evaluateMediaQuery('(min-width: 0px)', throwingDescriptorProxy),
+    (err) => err.code === 'ENV_STATE_HOST_READ_FAILED' && err.cause?.message === 'descriptor trap',
+  );
 });
 
-test('safe-area resolvers survive hostile descriptors and throwing math hooks', () => {
+test('safe-area resolvers fail closed on throwing descriptors and throwing math hooks', () => {
   const env = createEnvState({ width: 800, height: 600, safeAreaInsets: { top: 12 } });
   assert.equal(resolveSafeAreaLengthPx('10px', env, { evaluateMath: () => { throw new Error('math trap'); } }), 10);
+  let mathCalls = 0;
+  assert.throws(
+    () => resolveSafeAreaLengthPx('calc(10px + env(safe-area-inset-top))', env, {
+      evaluateMath: () => { mathCalls += 1; throw new Error('math trap'); },
+    }),
+    (err) => err.code === 'ENV_STATE_MATH_EVAL_FAILED' && err.cause?.message === 'math trap',
+  );
+  assert.equal(mathCalls, 1);
 
   const trapDescriptor = {};
   Object.defineProperty(trapDescriptor, 'envName', {
     enumerable: true, configurable: true,
     get() { throw new Error('envName trap'); },
   });
-  assert.equal(resolveSafeAreaEnv(trapDescriptor, env), null);
+  assert.throws(
+    () => resolveSafeAreaEnv(trapDescriptor, env),
+    (err) => err.code === 'ENV_STATE_SAFE_AREA_DESCRIPTOR_READ_FAILED' && err.cause?.message === 'envName trap',
+  );
 
   const symbolFallback = { envName: 'env(unknown-var)', fallback: Symbol('fb') };
   const resolved = resolveSafeAreaEnv(symbolFallback, env);
