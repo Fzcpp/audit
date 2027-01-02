@@ -779,6 +779,54 @@ fn has_class_token(tree: &Tree, node_index: u32, token: &str) -> bool {
     node.classes.iter().any(|c| c == token)
 }
 
+fn utf16_eq_str(units: &[u16], s: &str) -> bool {
+    units.iter().copied().eq(s.encode_utf16())
+}
+
+fn units_stack_str<'a>(units: &[u16], buf: &'a mut [u8]) -> Option<&'a str> {
+    let mut len = 0usize;
+    for ch in std::char::decode_utf16(units.iter().copied()).map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER)) {
+        let mut tmp = [0u8; 4];
+        let encoded = ch.encode_utf8(&mut tmp).as_bytes();
+        if len + encoded.len() > buf.len() {
+            return None;
+        }
+        buf[len..len + encoded.len()].copy_from_slice(encoded);
+        len += encoded.len();
+    }
+    std::str::from_utf8(&buf[..len]).ok()
+}
+
+fn tag_matches_upper_units(tag: &str, units: &[u16]) -> bool {
+    if tag.is_ascii() {
+        tag.len() == units.len()
+            && tag.bytes().zip(units.iter()).all(|(b, &u)| {
+                let up = if b.is_ascii_lowercase() { b - 32 } else { b };
+                u == up as u16
+            })
+    } else {
+        utf16_eq_str(units, &tag.to_uppercase())
+    }
+}
+
+fn tag_eq_upper(tag: &str, upper: &str) -> bool {
+    if tag.is_ascii() {
+        tag.len() == upper.len()
+            && tag.bytes().zip(upper.bytes()).all(|(b, u)| b.to_ascii_uppercase() == u)
+    } else {
+        tag.to_uppercase() == upper
+    }
+}
+
+fn tags_eq_upper(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.len() == b.len()
+            && a.bytes().zip(b.bytes()).all(|(x, y)| x.to_ascii_uppercase() == y.to_ascii_uppercase())
+    } else {
+        a.to_uppercase() == b.to_uppercase()
+    }
+}
+
 fn ci_prefix(s: &str, prefix: &str) -> bool {
     s.as_bytes()
         .get(..prefix.len())
@@ -975,33 +1023,19 @@ fn matches_nth(index: usize, a: f64, b: f64) -> bool {
     diff / a >= 0.0
 }
 
-fn filtered_siblings(table: &RuleTable, tree: &Tree, node_index: u32, of: Option<&[ComplexId]>, of_type: bool) -> Vec<u32> {
+fn sibling_elements_slice<'a>(tree: &'a Tree, node_index: u32, fallback: &'a [u32; 1]) -> &'a [u32] {
     let node = &tree.nodes[node_index as usize];
-    let siblings: Vec<u32> = match node.parent {
-        None => vec![node_index],
+    match node.parent {
+        None => fallback.as_slice(),
         Some(p) => {
             let list = &tree.nodes[p as usize].child_elements;
             if list.contains(&node_index) {
-                list.clone()
+                list.as_slice()
             } else {
-                vec![node_index]
+                fallback.as_slice()
             }
         }
-    };
-    if let Some(of_list) = of {
-        return siblings
-            .into_iter()
-            .filter(|&s| of_list.iter().any(|&cid| match_complex(table, tree, cid, s)))
-            .collect();
     }
-    if of_type {
-        let tag = tag_of(tree, node_index);
-        return siblings
-            .into_iter()
-            .filter(|&s| tag_of(tree, s) == tag)
-            .collect();
-    }
-    siblings
 }
 
 fn bits_of(tree: &Tree, node_index: u32) -> u32 {
@@ -1021,6 +1055,17 @@ fn is_disableable_tag(tag: &str) -> bool {
     )
 }
 
+fn is_disableable_tag_ref(tag: &str) -> bool {
+    tag_eq_upper(tag, "BUTTON")
+        || tag_eq_upper(tag, "INPUT")
+        || tag_eq_upper(tag, "SELECT")
+        || tag_eq_upper(tag, "TEXTAREA")
+        || tag_eq_upper(tag, "OPTGROUP")
+        || tag_eq_upper(tag, "OPTION")
+        || tag_eq_upper(tag, "FIELDSET")
+        || tag_eq_upper(tag, "OBJECT")
+}
+
 fn effectively_disabled(table: &RuleTable, tree: &Tree, node_index: u32, bits: u32) -> bool {
     let node = &tree.nodes[node_index as usize];
     if (bits & PSEUDO_BIT_DISABLED) != 0 {
@@ -1030,8 +1075,7 @@ fn effectively_disabled(table: &RuleTable, tree: &Tree, node_index: u32, bits: u
         return true;
     }
     // Ancestor fieldset[disabled] (simplified: no first-legend exemption).
-    let tag = tag_of(tree, node_index);
-    let mut in_optgroup_scope = tag == "OPTION";
+    let mut in_optgroup_scope = tag_eq_upper(&node.tag, "OPTION");
     let mut cur = node.parent;
     let mut guard = 0usize;
     while let Some(ci) = cur {
@@ -1040,14 +1084,13 @@ fn effectively_disabled(table: &RuleTable, tree: &Tree, node_index: u32, bits: u
             cur = c.parent;
             continue;
         }
-        let cur_tag = c.tag.to_uppercase();
-        if cur_tag == "SELECT" {
+        if tag_eq_upper(&c.tag, "SELECT") {
             in_optgroup_scope = false;
         }
-        if cur_tag == "FIELDSET" && (c.attr("disabled").is_some() || (c.flags & NODE_FLAG_DISABLED) != 0) {
+        if tag_eq_upper(&c.tag, "FIELDSET") && (c.attr("disabled").is_some() || (c.flags & NODE_FLAG_DISABLED) != 0) {
             return true;
         }
-        if in_optgroup_scope && cur_tag == "OPTGROUP" && (c.attr("disabled").is_some() || (c.flags & NODE_FLAG_DISABLED) != 0) {
+        if in_optgroup_scope && tag_eq_upper(&c.tag, "OPTGROUP") && (c.attr("disabled").is_some() || (c.flags & NODE_FLAG_DISABLED) != 0) {
             return true;
         }
         let _ = table;
@@ -1252,14 +1295,16 @@ fn match_simple(table: &RuleTable, tree: &Tree, simple_id: u32, node_index: u32)
     match table.simple(simple_id) {
         Simple::Universal { .. } => true,
         Simple::Type { name, .. } => {
-            let node = &tree.nodes[node_index as usize];
-            node.tag.to_uppercase() == table.string_lossy(*name)
+            tag_matches_upper_units(&tree.nodes[node_index as usize].tag, table.string_units(*name))
         }
-        Simple::Id { name, .. } => match node_id(tree, node_index) {
-            Some(id) => id == table.string_lossy(*name),
+        Simple::Id { name, .. } => match node_id_ref(tree, node_index) {
+            Some(id) => utf16_eq_str(table.string_units(*name), id),
             None => false,
         },
-        Simple::Class { name, .. } => has_class_token(tree, node_index, &table.string_lossy(*name)),
+        Simple::Class { name, .. } => {
+            let units = table.string_units(*name);
+            tree.nodes[node_index as usize].classes.iter().any(|c| utf16_eq_str(units, c))
+        }
         Simple::Attr {
             name,
             op,
@@ -1267,97 +1312,155 @@ fn match_simple(table: &RuleTable, tree: &Tree, simple_id: u32, node_index: u32)
             case_insensitive,
             ..
         } => {
-            let value_str = value.map(|id| table.string_lossy(id));
-            match_attribute(
-                tree,
-                node_index,
-                &table.string_lossy(*name),
-                *op,
-                value_str.as_deref(),
-                *case_insensitive,
-            )
+            let mut name_buf = [0u8; 128];
+            let mut value_buf = [0u8; 256];
+            let name_owned;
+            let name_str = match units_stack_str(table.string_units(*name), &mut name_buf) {
+                Some(s) => s,
+                None => {
+                    name_owned = table.string_lossy(*name);
+                    name_owned.as_str()
+                }
+            };
+            let value_owned;
+            let value_str = match value {
+                Some(id) => match units_stack_str(table.string_units(*id), &mut value_buf) {
+                    Some(s) => Some(s),
+                    None => {
+                        value_owned = table.string_lossy(*id);
+                        Some(value_owned.as_str())
+                    }
+                },
+                None => None,
+            };
+            match_attribute(tree, node_index, name_str, *op, value_str, *case_insensitive)
         }
         Simple::Pseudo { name, kind, .. } => {
-            let name_str = table.string_lossy(*name);
+            let name_units = table.string_units(*name);
             let node = &tree.nodes[node_index as usize];
             match kind {
-                PseudoKind::Simple => match name_str.as_str() {
-                    "first-child" => element_index(tree, node_index) == 1,
-                    "last-child" => match node.parent {
-                        None => true,
-                        Some(p) => {
-                            let sibs = &tree.nodes[p as usize].child_elements;
-                            !sibs.is_empty() && *sibs.last().unwrap() == node_index
+                PseudoKind::Simple => {
+                    if utf16_eq_str(name_units, "first-child") {
+                        element_index(tree, node_index) == 1
+                    } else if utf16_eq_str(name_units, "last-child") {
+                        match node.parent {
+                            None => true,
+                            Some(p) => {
+                                let sibs = &tree.nodes[p as usize].child_elements;
+                                !sibs.is_empty() && *sibs.last().unwrap() == node_index
+                            }
                         }
-                    },
-                    "only-child" => match node.parent {
-                        None => true,
-                        Some(p) => {
-                            let sibs = &tree.nodes[p as usize].child_elements;
-                            sibs.len() == 1 && sibs[0] == node_index
+                    } else if utf16_eq_str(name_units, "only-child") {
+                        match node.parent {
+                            None => true,
+                            Some(p) => {
+                                let sibs = &tree.nodes[p as usize].child_elements;
+                                sibs.len() == 1 && sibs[0] == node_index
+                            }
                         }
-                    },
-                    "first-of-type" => {
-                        let list = filtered_siblings(table, tree, node_index, None, true);
-                        !list.is_empty() && list[0] == node_index
-                    }
-                    "last-of-type" => {
-                        let list = filtered_siblings(table, tree, node_index, None, true);
-                        !list.is_empty() && *list.last().unwrap() == node_index
-                    }
-                    "only-of-type" => {
-                        filtered_siblings(table, tree, node_index, None, true).len() == 1
-                    }
-                    "empty" => is_empty_element(tree, node_index),
-                    "root" => is_root_element(tree, node_index),
-                    "disabled" => {
-                        if !is_disableable_tag(&node.tag.to_uppercase()) {
+                    } else if utf16_eq_str(name_units, "first-of-type") {
+                        let fallback = [node_index];
+                        let sibs = sibling_elements_slice(tree, node_index, &fallback);
+                        sibs.iter().copied().find(|&s| {
+                            tags_eq_upper(&tree.nodes[s as usize].tag, &node.tag)
+                        }) == Some(node_index)
+                    } else if utf16_eq_str(name_units, "last-of-type") {
+                        let fallback = [node_index];
+                        let sibs = sibling_elements_slice(tree, node_index, &fallback);
+                        sibs.iter().rev().copied().find(|&s| {
+                            tags_eq_upper(&tree.nodes[s as usize].tag, &node.tag)
+                        }) == Some(node_index)
+                    } else if utf16_eq_str(name_units, "only-of-type") {
+                        let fallback = [node_index];
+                        let sibs = sibling_elements_slice(tree, node_index, &fallback);
+                        let mut count = 0usize;
+                        for &s in sibs {
+                            if tags_eq_upper(&tree.nodes[s as usize].tag, &node.tag) {
+                                count += 1;
+                                if count > 1 {
+                                    break;
+                                }
+                            }
+                        }
+                        count == 1
+                    } else if utf16_eq_str(name_units, "empty") {
+                        is_empty_element(tree, node_index)
+                    } else if utf16_eq_str(name_units, "root") {
+                        is_root_element(tree, node_index)
+                    } else if utf16_eq_str(name_units, "disabled") {
+                        if !is_disableable_tag_ref(&node.tag) {
                             false
                         } else {
                             effectively_disabled(table, tree, node_index, bits)
                         }
-                    }
-                    "enabled" => {
-                        if !is_disableable_tag(&node.tag.to_uppercase()) {
+                    } else if utf16_eq_str(name_units, "enabled") {
+                        if !is_disableable_tag_ref(&node.tag) {
                             false
                         } else {
                             !effectively_disabled(table, tree, node_index, bits)
                         }
-                    }
-                    "checked" => {
+                    } else if utf16_eq_str(name_units, "checked") {
                         node.attr("checked").is_some()
                             || (node.flags & NODE_FLAG_CHECKED) != 0
                             || (bits & PSEUDO_BIT_CHECKED) != 0
-                    }
-                    other => {
-                        if let Some(bit) = pseudo_bit_for_name(other) {
-                            if matches!(other, "hover" | "active" | "focus" | "focus-visible" | "focus-within") {
+                    } else {
+                        const STATE_PSEUDOS: [(&str, u32); 5] = [
+                            ("hover", PSEUDO_BIT_HOVER),
+                            ("active", PSEUDO_BIT_ACTIVE),
+                            ("focus", PSEUDO_BIT_FOCUS),
+                            ("focus-visible", PSEUDO_BIT_FOCUS_VISIBLE),
+                            ("focus-within", PSEUDO_BIT_FOCUS_WITHIN),
+                        ];
+                        for (pname, bit) in STATE_PSEUDOS {
+                            if utf16_eq_str(name_units, pname) {
                                 return (bits & bit) != 0;
                             }
                         }
                         false
                     }
-                },
-                PseudoKind::Selectors(list) => match name_str.as_str() {
-                    "not" => !list.iter().any(|&cid| match_complex(table, tree, cid, node_index)),
-                    "is" | "where" => list.iter().any(|&cid| match_complex(table, tree, cid, node_index)),
-                    _ => false,
-                },
+                }
+                PseudoKind::Selectors(list) => {
+                    if utf16_eq_str(name_units, "not") {
+                        !list.iter().any(|&cid| match_complex(table, tree, cid, node_index))
+                    } else if utf16_eq_str(name_units, "is") || utf16_eq_str(name_units, "where") {
+                        list.iter().any(|&cid| match_complex(table, tree, cid, node_index))
+                    } else {
+                        false
+                    }
+                }
                 PseudoKind::Has(relatives) => relatives
                     .iter()
                     .any(|rel| match_has_relative(table, tree, rel, node_index)),
                 PseudoKind::Nth { a, b, of, .. } => {
-                    let of_type = name_str == "nth-of-type" || name_str == "nth-last-of-type";
-                    let list = filtered_siblings(table, tree, node_index, of.as_deref(), of_type);
-                    let idx = match list.iter().position(|&c| c == node_index) {
+                    let is_nth_of_type = utf16_eq_str(name_units, "nth-of-type")
+                        || utf16_eq_str(name_units, "nth-last-of-type");
+                    let of_type = is_nth_of_type;
+                    let is_from_end = utf16_eq_str(name_units, "nth-last-child")
+                        || utf16_eq_str(name_units, "nth-last-of-type");
+                    let fallback = [node_index];
+                    let sibs = sibling_elements_slice(tree, node_index, &fallback);
+                    let mut pos: Option<usize> = None;
+                    let mut count: usize = 0;
+                    for &s in sibs {
+                        let keep = if let Some(of_list) = of.as_deref() {
+                            of_list.iter().any(|&cid| match_complex(table, tree, cid, s))
+                        } else if of_type {
+                            tags_eq_upper(&tree.nodes[s as usize].tag, &node.tag)
+                        } else {
+                            true
+                        };
+                        if keep {
+                            if s == node_index && pos.is_none() {
+                                pos = Some(count);
+                            }
+                            count += 1;
+                        }
+                    }
+                    let idx = match pos {
                         Some(i) => i,
                         None => return false,
                     };
-                    let index = if name_str == "nth-last-child" || name_str == "nth-last-of-type" {
-                        list.len() - idx
-                    } else {
-                        idx + 1
-                    };
+                    let index = if is_from_end { count - idx } else { idx + 1 };
                     matches_nth(index, *a, *b)
                 }
             }
@@ -3612,4 +3715,433 @@ mod tests {
             }
         }
     }
+
+    fn ref_filtered_siblings_old(
+        table: &RuleTable,
+        tree: &Tree,
+        node_index: u32,
+        of: Option<&[ComplexId]>,
+        of_type: bool,
+    ) -> Vec<u32> {
+        let node = &tree.nodes[node_index as usize];
+        let siblings: Vec<u32> = match node.parent {
+            None => vec![node_index],
+            Some(p) => {
+                let list = &tree.nodes[p as usize].child_elements;
+                if list.contains(&node_index) { list.clone() } else { vec![node_index] }
+            }
+        };
+        if let Some(of_list) = of {
+            return siblings.into_iter().filter(|&s| of_list.iter().any(|&cid| ref_match_complex_old(table, tree, cid, s))).collect();
+        }
+        if of_type {
+            let tag = tag_of(tree, node_index);
+            return siblings.into_iter().filter(|&s| tag_of(tree, s) == tag).collect();
+        }
+        siblings
+    }
+
+    fn ref_effectively_disabled_old(table: &RuleTable, tree: &Tree, node_index: u32, bits: u32) -> bool {
+        let node = &tree.nodes[node_index as usize];
+        if (bits & PSEUDO_BIT_DISABLED) != 0 { return true; }
+        if node.attr("disabled").is_some() || (node.flags & NODE_FLAG_DISABLED) != 0 { return true; }
+        let tag = tag_of(tree, node_index);
+        let mut in_optgroup_scope = tag == "OPTION";
+        let mut cur = node.parent;
+        let mut guard = 0usize;
+        while let Some(ci) = cur {
+            let c = &tree.nodes[ci as usize];
+            if !c.is_element() { cur = c.parent; continue; }
+            let cur_tag = c.tag.to_uppercase();
+            if cur_tag == "SELECT" { in_optgroup_scope = false; }
+            if cur_tag == "FIELDSET" && (c.attr("disabled").is_some() || (c.flags & NODE_FLAG_DISABLED) != 0) { return true; }
+            if in_optgroup_scope && cur_tag == "OPTGROUP" && (c.attr("disabled").is_some() || (c.flags & NODE_FLAG_DISABLED) != 0) { return true; }
+            let _ = table;
+            cur = c.parent;
+            guard += 1;
+            if guard > 1_000_000 { break; }
+        }
+        false
+    }
+
+    fn ref_match_simple_old(table: &RuleTable, tree: &Tree, simple_id: u32, node_index: u32) -> bool {
+        let bits = bits_of(tree, node_index);
+        match table.simple(simple_id) {
+            Simple::Universal { .. } => true,
+            Simple::Type { name, .. } => {
+                tree.nodes[node_index as usize].tag.to_uppercase() == table.string_lossy(*name)
+            }
+            Simple::Id { name, .. } => match node_id(tree, node_index) {
+                Some(id) => id == table.string_lossy(*name),
+                None => false,
+            },
+            Simple::Class { name, .. } => has_class_token(tree, node_index, &table.string_lossy(*name)),
+            Simple::Attr { name, op, value, case_insensitive, .. } => {
+                let value_str = value.map(|id| table.string_lossy(id));
+                match_attribute(tree, node_index, &table.string_lossy(*name), *op, value_str.as_deref(), *case_insensitive)
+            }
+            Simple::Pseudo { name, kind, .. } => {
+                let name_str = table.string_lossy(*name);
+                let node = &tree.nodes[node_index as usize];
+                match kind {
+                    PseudoKind::Simple => match name_str.as_str() {
+                        "first-child" => element_index(tree, node_index) == 1,
+                        "last-child" => match node.parent {
+                            None => true,
+                            Some(p) => {
+                                let sibs = &tree.nodes[p as usize].child_elements;
+                                !sibs.is_empty() && *sibs.last().unwrap() == node_index
+                            }
+                        },
+                        "only-child" => match node.parent {
+                            None => true,
+                            Some(p) => {
+                                let sibs = &tree.nodes[p as usize].child_elements;
+                                sibs.len() == 1 && sibs[0] == node_index
+                            }
+                        },
+                        "first-of-type" => {
+                            let list = ref_filtered_siblings_old(table, tree, node_index, None, true);
+                            !list.is_empty() && list[0] == node_index
+                        }
+                        "last-of-type" => {
+                            let list = ref_filtered_siblings_old(table, tree, node_index, None, true);
+                            !list.is_empty() && *list.last().unwrap() == node_index
+                        }
+                        "only-of-type" => ref_filtered_siblings_old(table, tree, node_index, None, true).len() == 1,
+                        "empty" => is_empty_element(tree, node_index),
+                        "root" => is_root_element(tree, node_index),
+                        "disabled" => {
+                            if !is_disableable_tag(&node.tag.to_uppercase()) { false } else { ref_effectively_disabled_old(table, tree, node_index, bits) }
+                        }
+                        "enabled" => {
+                            if !is_disableable_tag(&node.tag.to_uppercase()) { false } else { !ref_effectively_disabled_old(table, tree, node_index, bits) }
+                        }
+                        "checked" => node.attr("checked").is_some() || (node.flags & NODE_FLAG_CHECKED) != 0 || (bits & PSEUDO_BIT_CHECKED) != 0,
+                        other => {
+                            if let Some(bit) = pseudo_bit_for_name(other) {
+                                if matches!(other, "hover" | "active" | "focus" | "focus-visible" | "focus-within") { return (bits & bit) != 0; }
+                            }
+                            false
+                        }
+                    },
+                    PseudoKind::Selectors(list) => match name_str.as_str() {
+                        "not" => !list.iter().any(|&cid| ref_match_complex_old(table, tree, cid, node_index)),
+                        "is" | "where" => list.iter().any(|&cid| ref_match_complex_old(table, tree, cid, node_index)),
+                        _ => false,
+                    },
+                    PseudoKind::Has(relatives) => relatives.iter().any(|rel| match_has_relative(table, tree, rel, node_index)),
+                    PseudoKind::Nth { a, b, of, .. } => {
+                        let of_type = name_str == "nth-of-type" || name_str == "nth-last-of-type";
+                        let list = ref_filtered_siblings_old(table, tree, node_index, of.as_deref(), of_type);
+                        let idx = match list.iter().position(|&c| c == node_index) { Some(i) => i, None => return false };
+                        let index = if name_str == "nth-last-child" || name_str == "nth-last-of-type" { list.len() - idx } else { idx + 1 };
+                        matches_nth(index, *a, *b)
+                    }
+                }
+            }
+        }
+    }
+
+    fn ref_match_compound_old(table: &RuleTable, tree: &Tree, compound_id: u32, node_index: u32) -> bool {
+        let node = &tree.nodes[node_index as usize];
+        if !node.is_element() { return false; }
+        for &sid in &table.compound(compound_id).simples {
+            if !ref_match_simple_old(table, tree, sid, node_index) { return false; }
+        }
+        true
+    }
+
+    fn ref_match_complex_old(table: &RuleTable, tree: &Tree, complex_id: ComplexId, node_index: u32) -> bool {
+        let complex = table.complex(complex_id);
+        if complex.parts.is_empty() { return false; }
+        ref_match_complex_from_old(table, tree, complex_id, complex.parts.len() as i32 - 1, node_index)
+    }
+
+    fn ref_match_complex_from_old(table: &RuleTable, tree: &Tree, complex_id: ComplexId, index: i32, node_index: u32) -> bool {
+        let complex = table.complex(complex_id);
+        if index < 0 || index as usize >= complex.parts.len() { return false; }
+        let idx = index as usize;
+        if !ref_match_compound_old(table, tree, complex.parts[idx], node_index) { return false; }
+        if idx == 0 { return true; }
+        match complex.combinators[idx - 1] {
+            1 => match parent_element(tree, node_index) { Some(p) => ref_match_complex_from_old(table, tree, complex_id, index - 1, p), None => false },
+            0 => {
+                let mut p = parent_element(tree, node_index);
+                while let Some(anc) = p {
+                    if ref_match_complex_from_old(table, tree, complex_id, index - 1, anc) { return true; }
+                    p = parent_element(tree, anc);
+                }
+                false
+            }
+            2 => match prev_element_sibling(tree, node_index) { Some(prev) => ref_match_complex_from_old(table, tree, complex_id, index - 1, prev), None => false },
+            3 => {
+                let mut prev = prev_element_sibling(tree, node_index);
+                while let Some(prev_id) = prev {
+                    if ref_match_complex_from_old(table, tree, complex_id, index - 1, prev_id) { return true; }
+                    prev = prev_element_sibling(tree, prev_id);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn match_simple_zero_alloc_matches_reference_all_branches() {
+        let long_name = format!("data-{}", "n".repeat(180));
+        let long_val = format!("v{}", "x".repeat(320));
+        let mut nth_of = Vec::new();
+        nth_of.push(9);
+        enc_spec(&mut nth_of, [0, 1, 0]);
+        enc_str(&mut nth_of, "nth-of-type");
+        nth_of.push(3);
+        nth_of.extend_from_slice(&1.0f64.to_le_bytes());
+        nth_of.extend_from_slice(&1.0f64.to_le_bytes());
+        enc_str(&mut nth_of, "n+1");
+        nth_of.push(1);
+        let of_cx_for_type = single_compound_complex(&[mk_type("span", [0, 0, 1])], [0, 0, 1]);
+        nth_of.extend_from_slice(&1u32.to_le_bytes());
+        nth_of.extend_from_slice(&of_cx_for_type);
+
+        let mut list_pseudo = |pname: &str, inner_names: &[&str]| -> Vec<u8> {
+            let mut s = Vec::new();
+            s.push(9);
+            enc_spec(&mut s, [0, 1, 0]);
+            enc_str(&mut s, pname);
+            s.push(1);
+            s.extend_from_slice(&(inner_names.len() as u32).to_le_bytes());
+            for inner in inner_names {
+                let cx = single_compound_complex(&[mk_class(inner, [0, 1, 0])], [0, 1, 0]);
+                s.extend_from_slice(&cx);
+            }
+            s
+        };
+
+        let simple_defs: Vec<Vec<u8>> = vec![
+            mk_type("div", [0, 0, 1]),
+            mk_type("DIV", [0, 0, 1]),
+            mk_type("SPAN", [0, 0, 1]),
+            mk_type("ä", [0, 0, 1]),
+            mk_id("main", [1, 0, 0]),
+            mk_id("anchor-2", [1, 0, 0]),
+            mk_class("a", [0, 1, 0]),
+            mk_class("b", [0, 1, 0]),
+            mk_class("item", [0, 1, 0]),
+            mk_class("café", [0, 1, 0]),
+            mk_attr("data-k", "yes", [0, 1, 0]),
+            mk_attr("CLASS", "a b", [0, 1, 0]),
+            {
+                let mut s = Vec::new();
+                simple_attr(&mut s, "data-lang", 3, Some("en"), false, [0, 1, 0]);
+                s
+            },
+            {
+                let mut s = Vec::new();
+                simple_attr(&mut s, "title", 4, Some("pre"), true, [0, 1, 0]);
+                s
+            },
+            {
+                let mut s = Vec::new();
+                simple_attr(&mut s, "title", 5, Some("suf"), true, [0, 1, 0]);
+                s
+            },
+            {
+                let mut s = Vec::new();
+                simple_attr(&mut s, "title", 6, Some("mid"), true, [0, 1, 0]);
+                s
+            },
+            {
+                let mut s = Vec::new();
+                simple_attr(&mut s, &long_name, 1, Some(&long_val), false, [0, 1, 0]);
+                s
+            },
+            {
+                let mut s = Vec::new();
+                simple_attr(&mut s, "rel", 2, Some("tag"), false, [0, 1, 0]);
+                s
+            },
+            pseudo_simple("first-child", 0, [0, 1, 0]),
+            pseudo_simple("last-child", 0, [0, 1, 0]),
+            pseudo_simple("only-child", 0, [0, 1, 0]),
+            pseudo_simple("first-of-type", 0, [0, 1, 0]),
+            pseudo_simple("last-of-type", 0, [0, 1, 0]),
+            pseudo_simple("only-of-type", 0, [0, 1, 0]),
+            pseudo_simple("empty", 0, [0, 1, 0]),
+            pseudo_simple("root", 0, [0, 1, 0]),
+            pseudo_simple("disabled", 0, [0, 1, 0]),
+            pseudo_simple("enabled", 0, [0, 1, 0]),
+            pseudo_simple("checked", 0, [0, 1, 0]),
+            pseudo_simple("hover", 0, [0, 1, 0]),
+            pseudo_simple("focus-visible", 0, [0, 1, 0]),
+            list_pseudo("not", &["b"]),
+            list_pseudo("is", &["item", "b"]),
+            list_pseudo("where", &["a"]),
+            {
+                let mut s = Vec::new();
+                s.push(9);
+                enc_spec(&mut s, [0, 1, 0]);
+                enc_str(&mut s, "nth-child");
+                s.push(3);
+                s.extend_from_slice(&2.0f64.to_le_bytes());
+                s.extend_from_slice(&1.0f64.to_le_bytes());
+                enc_str(&mut s, "2n+1");
+                s.push(0);
+                s
+            },
+            {
+                let mut s = Vec::new();
+                s.push(9);
+                enc_spec(&mut s, [0, 1, 0]);
+                enc_str(&mut s, "nth-last-child");
+                s.push(3);
+                s.extend_from_slice(&1.0f64.to_le_bytes());
+                s.extend_from_slice(&1.0f64.to_le_bytes());
+                enc_str(&mut s, "n+1");
+                s.push(0);
+                s
+            },
+            {
+                let mut s = Vec::new();
+                s.push(9);
+                enc_spec(&mut s, [0, 1, 0]);
+                enc_str(&mut s, "nth-of-type");
+                s.push(3);
+                s.extend_from_slice(&2.0f64.to_le_bytes());
+                s.extend_from_slice(&0.0f64.to_le_bytes());
+                enc_str(&mut s, "2n");
+                s.push(0);
+                s
+            },
+            {
+                let mut s = Vec::new();
+                s.push(9);
+                enc_spec(&mut s, [0, 1, 0]);
+                enc_str(&mut s, "nth-last-of-type");
+                s.push(3);
+                s.extend_from_slice(&0.0f64.to_le_bytes());
+                s.extend_from_slice(&1.0f64.to_le_bytes());
+                enc_str(&mut s, "1");
+                s.push(0);
+                s
+            },
+            {
+                let mut s = Vec::new();
+                s.push(9);
+                enc_spec(&mut s, [0, 1, 0]);
+                enc_str(&mut s, "nth-child");
+                s.push(3);
+                s.extend_from_slice(&2.0f64.to_le_bytes());
+                s.extend_from_slice(&1.0f64.to_le_bytes());
+                enc_str(&mut s, "2n+1");
+                s.push(1);
+                let of_cx = single_compound_complex(&[mk_class("a", [0, 1, 0])], [0, 1, 0]);
+                s.extend_from_slice(&1u32.to_le_bytes());
+                s.extend_from_slice(&of_cx);
+                s
+            },
+            nth_of,
+            {
+                let mut s = Vec::new();
+                s.push(9);
+                enc_spec(&mut s, [0, 1, 0]);
+                enc_str(&mut s, "has");
+                s.push(2);
+                s.extend_from_slice(&1u32.to_le_bytes());
+                s.push(1);
+                let rel = single_compound_complex(&[mk_class("item", [0, 1, 0])], [0, 1, 0]);
+                s.extend_from_slice(&rel);
+                s
+            },
+            mk_univ([0, 0, 0]),
+        ];
+
+        let mut compounds: Vec<Vec<u8>> = simple_defs.iter().map(|s| mk_compound(std::slice::from_ref(s), None, [0, 1, 1])).collect();
+        compounds.push(mk_compound(&[mk_type("div", [0, 0, 1]), mk_class("a", [0, 1, 0]), pseudo_simple("first-of-type", 0, [0, 1, 0])], None, [0, 1, 2]));
+        let rules: Vec<Vec<u8>> = compounds
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let cx = mk_complex(std::slice::from_ref(c), &[], None, [0, 1, 1]);
+                rule_bytes(&[cx], [0, 1, 1], i as f64)
+            })
+            .collect();
+        let table = table_from_rules(&rules);
+
+        let long_name_ref: &str = &long_name;
+        let long_val_ref: &str = &long_val;
+        let nodes = vec![
+            (-1, KIND_DOCUMENT, 0, 0, "#document", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "main", "a b", vec![("data-k", "yes"), ("title", "PreMidSuf")], vec![]),
+            (1, KIND_ELEMENT, 0, 0, "div", "", "item café", vec![("data-k", "no"), ("rel", "tag other")], vec![]),
+            (1, KIND_ELEMENT, 0, 0, "SPAN", "anchor-2", "b", vec![("data-lang", "en-US")], vec![]),
+            (1, KIND_ELEMENT, 0, 0, "span", "", "a", vec![(long_name_ref, long_val_ref)], vec![]),
+            (1, KIND_ELEMENT, 1, 0, "BUTTON", "", "item", vec![("disabled", "")], vec![]),
+            (1, KIND_ELEMENT, 0, 0, "button", "", "", vec![], vec![]),
+            (1, KIND_ELEMENT, 0, 0, "ä", "", "café", vec![], vec![]),
+            (2, KIND_ELEMENT, 0, 0, "option", "", "a", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "FIELDSET", "", "", vec![("disabled", "")], vec![]),
+            (9, KIND_ELEMENT, 0, 0, "OPTGROUP", "", "", vec![], vec![]),
+            (10, KIND_ELEMENT, 0, 0, "option", "", "item", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, PSEUDO_BIT_CHECKED | PSEUDO_BIT_HOVER, "INPUT", "", "checked-box", vec![], vec![]),
+        ];
+        let mut tree = crate::tree::decode_tree(&encode_tree_for_test(1280.0, 800.0, 16.0, &nodes)).unwrap();
+        tree.nodes[2].pseudo_bits |= PSEUDO_BIT_FOCUS_VISIBLE;
+        tree.nodes[6].pseudo_bits |= PSEUDO_BIT_DISABLED;
+
+        let mut saw_true = 0usize;
+        let mut saw_false = 0usize;
+        for simple_id in 0..table.simples.len() as u32 {
+            for node_index in 0..tree.nodes.len() as u32 {
+                let got = match_simple(&table, &tree, simple_id, node_index);
+                let expected = ref_match_simple_old(&table, &tree, simple_id, node_index);
+                assert_eq!(got, expected, "match_simple sid={simple_id} node={node_index}");
+                if got { saw_true += 1; } else { saw_false += 1; }
+            }
+        }
+        for cid in 0..table.compounds.len() as u32 {
+            for node_index in 0..tree.nodes.len() as u32 {
+                assert_eq!(
+                    match_compound(&table, &tree, cid, node_index),
+                    ref_match_compound_old(&table, &tree, cid, node_index),
+                    "match_compound cid={cid} node={node_index}"
+                );
+            }
+        }
+        for cx_id in 0..table.complexes.len() as u32 {
+            for node_index in 0..tree.nodes.len() as u32 {
+                assert_eq!(
+                    match_complex(&table, &tree, cx_id, node_index),
+                    ref_match_complex_old(&table, &tree, cx_id, node_index),
+                    "match_complex cx={cx_id} node={node_index}"
+                );
+            }
+        }
+
+        let mut sur_table = table.clone();
+        sur_table.strings.push(vec![b'd' as u16, 0xD800u16]);
+        let attr_sur_name = (sur_table.strings.len() - 1) as u32;
+        sur_table.strings.push(vec![b'v' as u16, 0xDFFFu16]);
+        let attr_sur_val = (sur_table.strings.len() - 1) as u32;
+        sur_table.simples.push(Simple::Attr {
+            name: attr_sur_name,
+            op: 1,
+            value: Some(attr_sur_val),
+            case_insensitive: false,
+            spec: Spec([0, 1, 0]),
+        });
+        let sur_sid = (sur_table.simples.len() - 1) as u32;
+        let mut sur_tree = tree.clone();
+        sur_tree.nodes[1].attrs.push((
+            String::from_utf16_lossy(&[b'd' as u16, 0xD800u16]),
+            String::from_utf16_lossy(&[b'v' as u16, 0xDFFFu16]),
+        ));
+        assert_eq!(
+            match_simple(&sur_table, &sur_tree, sur_sid, 1),
+            ref_match_simple_old(&sur_table, &sur_tree, sur_sid, 1)
+        );
+        assert!(saw_true > 10, "expected positive branch coverage, got {saw_true}");
+        assert!(saw_false > 10, "expected negative branch coverage, got {saw_false}");
+    }
+
 }
