@@ -27,8 +27,8 @@ function requireValueCoreAdapter(operation) {
 }
 
 // Call sites only read the normalized { value, unit, expression } fields, so
-// parsed lengths are safe to share by raw source text. Non-string inputs keep
-// the historical null result without reaching the kernel.
+// parsed lengths are safe to share by raw source text. Non-string inputs return
+// null without reaching the kernel; adapter/kernel errors propagate (ADR-037).
 function parseLengthMemo(text) {
   if (typeof text !== 'string') return null;
   const hit = parsedLengthCache.get(text);
@@ -132,7 +132,8 @@ function parseTransformTranslateParts(raw, parentFontSize, rootFontSize, viewpor
 // height), both in percent units: tx += (pctW[0]*W + pctH[0]*H)/100,
 // ty += (pctW[1]*W + pctH[1]*H)/100. A legacy `{ pctX, pctY }` pair is
 // accepted as pctW=[pctX,0], pctH=[0,pctY]. Non-finite box sizes and
-// coefficients count as 0, mirroring air-input's percent fallback.
+// coefficients count as 0. Non-object/malformed shapes return null; throwing
+// getters or Proxy traps propagate instead of defaulting to identity (ADR-037).
 export function resolveTransformPercentMatrix(record, boxWidth, boxHeight) {
   if (!record || typeof record !== 'object') return null;
   let matrix = null;
@@ -146,22 +147,18 @@ export function resolveTransformPercentMatrix(record, boxWidth, boxHeight) {
     const b = Number(value[1]);
     return Number.isFinite(a) && Number.isFinite(b) ? [a, b] : null;
   };
-  try {
-    if (Array.isArray(record) || ArrayBuffer.isView(record)) {
-      if (record.length !== 6) return null;
-      matrix = record;
-    } else {
-      matrix = record.matrix;
-    }
-    const pw = pair(record.pctW);
-    const ph = pair(record.pctH);
-    if (pw) { wx = pw[0]; wy = pw[1]; }
-    if (ph) { hx = ph[0]; hy = ph[1]; }
-    if (!pw && typeof record.pctX === 'number' && Number.isFinite(record.pctX)) wx = record.pctX;
-    if (!ph && typeof record.pctY === 'number' && Number.isFinite(record.pctY)) hy = record.pctY;
-  } catch (_recordError) {
-    return null;
+  if (Array.isArray(record) || ArrayBuffer.isView(record)) {
+    if (record.length !== 6) return null;
+    matrix = record;
+  } else {
+    matrix = record.matrix;
   }
+  const pw = pair(record.pctW);
+  const ph = pair(record.pctH);
+  if (pw) { wx = pw[0]; wy = pw[1]; }
+  if (ph) { hx = ph[0]; hy = ph[1]; }
+  if (!pw && typeof record.pctX === 'number' && Number.isFinite(record.pctX)) wx = record.pctX;
+  if (!ph && typeof record.pctY === 'number' && Number.isFinite(record.pctY)) hy = record.pctY;
   if (!matrix || matrix.length !== 6) return null;
   const out = new Array(6);
   for (let i = 0; i < 6; i += 1) {
