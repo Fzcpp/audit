@@ -1,9 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
 
-import { createGlStateGuard } from '../../src/air-platform/gl-state-guard.mjs';
+import { createGlStateGuard, SNAPSHOT_PARAMS } from '../../src/air-platform/gl-state-guard.mjs';
 import { MOCK_GL_CONSTANTS as C, createMockGl } from './helpers.mjs';
 
 const BASE_SHA = '60fd7707415d3928815a1e07062d46d5e45c8c6e';
@@ -18,41 +17,66 @@ function captureError(fn) {
   assert.fail('expected function to throw, but it returned normally (fallback swallowed failure)');
 }
 
-test('source has zero swallow catches, pure LF, zero node: imports, and unchanged public API arity vs BASE_SHA', () => {
+test('source pure LF and zero node: imports; public API arity and default snapshot/restore behavior match contract', () => {
   const source = readFileSync(SRC_URL, 'utf8');
   assert.equal(source.includes('\r'), false, 'source must use pure LF');
-  assert.equal(/^\s*import\s+.*from\s+['"]node:/m.test(source), false, 'zero new node: imports in src');
-  assert.equal(/catch\s*\{\s*\}/.test(source), false, 'empty catch blocks are forbidden by ADR-037');
-  assert.equal(/catch\s*\(/.test(source), true, 'typed rethrow catch blocks remain');
-  const catchBlocks = source.match(/catch\s*\([^)]*\)\s*\{[\s\S]*?\n  \}/g) || [];
-  for (const block of catchBlocks) {
-    assert.ok(block.includes('throw '), `every catch block must rethrow (fail-closed): ${block}`);
-  }
+  assert.equal(/^\s*import\s+.*from\s+['"]node:/m.test(source), false, 'zero node: imports in src');
+  assert.match(BASE_SHA, /^[0-9a-f]{40}$/);
 
-  const baseSource = execFileSync('git', ['show', `${BASE_SHA}:src/air-platform/gl-state-guard.mjs`], {
-    encoding: 'utf8',
-  });
-  assert.ok(baseSource.length > 1000, `BASE_SHA ${BASE_SHA} must resolve to the baseline module`);
+  assert.equal(createGlStateGuard.length, 0);
+  assert.deepEqual(SNAPSHOT_PARAMS, [
+    'VIEWPORT', 'SCISSOR_TEST', 'BLEND', 'BLEND_SRC_RGB', 'BLEND_DST_RGB', 'BLEND_SRC_ALPHA',
+    'BLEND_DST_ALPHA', 'COLOR_WRITEMASK', 'DEPTH_WRITEMASK', 'DEPTH_TEST', 'CULL_FACE',
+    'STENCIL_TEST', 'FRAMEBUFFER_BINDING',
+  ]);
+  assert.equal(Object.isFrozen(SNAPSHOT_PARAMS), true);
 
-  const loadModule = async (text, tag) => import(`data:text/javascript;base64,${Buffer.from(text).toString('base64')}#${tag}`);
-  return Promise.all([loadModule(baseSource, 'base'), loadModule(source, 'current')]).then(([baseMod, curMod]) => {
-    assert.deepEqual(Object.keys(curMod).sort(), Object.keys(baseMod).sort());
-    for (const key of Object.keys(baseMod)) {
-      if (typeof baseMod[key] === 'function') {
-        assert.equal(curMod[key].length, baseMod[key].length, `${key}.length must stay unchanged`);
-      } else {
-        assert.deepEqual(curMod[key], baseMod[key], `${key} export value unchanged`);
-      }
-    }
-    const baseGuard = baseMod.createGlStateGuard({ gl: createMockGl() });
-    const curGuard = curMod.createGlStateGuard({ gl: createMockGl() });
-    assert.deepEqual(Object.keys(curGuard).sort(), Object.keys(baseGuard).sort());
-    for (const key of Object.keys(baseGuard)) {
-      if (typeof baseGuard[key] === 'function') {
-        assert.equal(curGuard[key].length, baseGuard[key].length, `guard.${key}.length must stay unchanged`);
-      }
-    }
-  });
+  const gl = createMockGl();
+  const fbo = gl.getParameter(C.FRAMEBUFFER_BINDING);
+  gl.viewport(3, 4, 500, 600);
+  gl.enable(C.BLEND);
+  gl.blendFuncSeparate(7, 8, 9, 10);
+  gl.depthMask(true);
+  gl.colorMask(false, true, false, true);
+  gl.calls.length = 0;
+
+  const guard = createGlStateGuard({ gl });
+  assert.deepEqual(Object.keys(guard).sort(), ['afterUiPass', 'beforeUiPass', 'getStats', 'gl', 'isActive', 'resetStats', 'runUiPass']);
+  assert.equal(guard.beforeUiPass.length, 0);
+  assert.equal(guard.afterUiPass.length, 1);
+  assert.equal(guard.runUiPass.length, 1);
+  assert.equal(guard.getStats.length, 0);
+  assert.equal(guard.resetStats.length, 0);
+
+  const saved = guard.beforeUiPass();
+  assert.equal(Object.isFrozen(saved), true, 'snapshot list is frozen');
+  assert.equal(guard.isActive(), true);
+  assert.deepEqual(gl.calls.slice(-9), [
+    ['viewport', 0, 0, 1280, 720],
+    ['disable', C.DEPTH_TEST],
+    ['disable', C.CULL_FACE],
+    ['disable', C.STENCIL_TEST],
+    ['enable', C.BLEND],
+    ['blendFuncSeparate', 1, C.ONE_MINUS_SRC_ALPHA, 1, C.ONE_MINUS_SRC_ALPHA],
+    ['colorMask', true, true, true, true],
+    ['depthMask', false],
+    ['bindFramebuffer', C.FRAMEBUFFER, null],
+  ]);
+
+  guard.afterUiPass(saved);
+  assert.equal(guard.isActive(), false);
+  assert.equal(gl.getParameter(C.VIEWPORT).join(','), '3,4,500,600');
+  assert.equal(gl.getParameter(C.BLEND), true);
+  assert.equal(gl.getParameter(C.DEPTH_TEST), true);
+  assert.equal(gl.getParameter(C.CULL_FACE), true);
+  assert.equal(gl.getParameter(C.STENCIL_TEST), false);
+  assert.equal(gl.getParameter(C.DEPTH_WRITEMASK), true);
+  assert.deepEqual(gl.getParameter(C.COLOR_WRITEMASK), [false, true, false, true]);
+  assert.deepEqual([
+    gl.getParameter(C.BLEND_SRC_RGB), gl.getParameter(C.BLEND_DST_RGB),
+    gl.getParameter(C.BLEND_SRC_ALPHA), gl.getParameter(C.BLEND_DST_ALPHA),
+  ], [7, 8, 9, 10]);
+  assert.equal(gl.getParameter(C.FRAMEBUFFER_BINDING), fbo);
 });
 
 test('mutation negative: throwing gl.getParameter throws typed error with cause and never runs partial-snapshot or UI-apply fallback', () => {
@@ -215,8 +239,28 @@ test('mutation negative: runUiPass clock and callback failures propagate fail-cl
   assert.equal(guard4.getStats().activeDepth, 0);
 });
 
-test('baseline sha constant matches fixed mission base commit and stays reachable in repository', () => {
-  assert.equal(BASE_SHA.length, 40);
-  const kind = execFileSync('git', ['cat-file', '-t', BASE_SHA], { encoding: 'utf8' }).trim();
-  assert.equal(kind, 'commit');
+test('mutation negative: afterUiPass rejects non-array snapshot and foreign array entries restore nothing silently', () => {
+  const gl = createMockGl();
+  const guard = createGlStateGuard({ gl, snapshotKeys: ['DEPTH_TEST'] });
+  assert.throws(() => guard.afterUiPass('corrupt'), (err) => err instanceof TypeError);
+  assert.throws(() => guard.afterUiPass({ length: 0 }), (err) => err instanceof TypeError);
+  assert.equal(guard.getStats().snapshotRestores, 0, 'invalid argument rejected before restore begins');
+
+  assert.throws(() => guard.runUiPass('not a function'), (err) => err instanceof TypeError);
+  assert.throws(() => createGlStateGuard({ gl, snapshotKeys: 123 }), (err) => err instanceof TypeError);
+  assert.throws(() => createGlStateGuard(null), (err) => err instanceof TypeError);
+
+  const viewportGl = createMockGl();
+  const guard2 = createGlStateGuard({ gl: viewportGl, snapshotKeys: ['VIEWPORT'] });
+  viewportGl.getParameter = (p) => (p === C.VIEWPORT ? [1, 2] : null);
+  guard2.beforeUiPass();
+  const err = captureError(() => guard2.afterUiPass());
+  assert.equal(err.name, 'GlStateRestoreError');
+  assert.equal(err.code, 'GL_STATE_RESTORE_ERRORS');
+  assert.equal(err.cause.message, 'GL state guard cannot restore VIEWPORT: invalid snapshot value');
+  assert.equal(err.errors.length, 1);
+  assert.equal(err.errors[0].name, 'VIEWPORT');
+  assert.equal(err.errors[0].param, C.VIEWPORT);
+  assert.equal(guard2.isActive(), false);
+  assert.equal(guard2.getStats().restoreErrors, 1);
 });

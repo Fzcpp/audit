@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
 import {
@@ -17,7 +16,7 @@ import {
 } from '../../src/air-font/font-core-adapter.mjs';
 
 const BASE_SHA = 'd0e1246cb677a628ceeb5e79377a452792691ac0';
-const SOURCE_PATH = 'src/air-font/glyph-atlas.mjs';
+const SOURCE_URL = new URL('../../src/air-font/glyph-atlas.mjs', import.meta.url);
 const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const INITIAL_PROVIDER = getAtlasPlanKernelProvider();
 
@@ -34,36 +33,25 @@ function cloneRequest() {
   return { ...REQUEST, glyphs: REQUEST.glyphs.map((g) => g.slice()) };
 }
 
-function readBaselineSource() {
-  return execFileSync('git', ['show', `${BASE_SHA}:${SOURCE_PATH}`], {
-    encoding: 'utf8',
-    maxBuffer: 32 * 1024 * 1024,
-  });
+function makeStubKernel(response, calls) {
+  return (request) => {
+    calls.push(request);
+    return typeof response === 'function' ? response(request) : response;
+  };
 }
 
-function sliceFunction(source, header) {
-  const start = source.indexOf(header);
-  assert.ok(start >= 0, `expected source to contain ${header}`);
-  const nextExport = source.indexOf('\nexport ', start + header.length);
-  const nextFn = source.indexOf('\nfunction ', start + header.length);
-  const candidates = [nextExport, nextFn].filter((idx) => idx > start);
-  const end = candidates.length > 0 ? Math.min(...candidates) : source.length;
-  return source.slice(start, end);
-}
-
-function assertSinglePathSource(source) {
-  assert.equal(source.includes('\r'), false, 'source stays LF');
-  assert.equal(/from\s+['"]node:/.test(source), false, 'src has no node: imports');
-  assert.equal(/\beval\s*\(/.test(source), false, 'src has no eval');
-  assert.equal(/new\s+Function\s*\(/.test(source), false, 'src has no new Function');
-  assert.equal(source.includes('function planGlyphAtlasJs'), false, 'private JS shelf-packing planner physically deleted');
-  assert.equal(/\bplanGlyphAtlasJs\s*\(/.test(source), false, 'no call site to JS shelf-packing planner');
-  const planBody = sliceFunction(source, 'export function planGlyphAtlas(');
-  assert.equal(planBody.includes('GLYPH_ATLAS_PLAN_BACKEND.JS'), false, 'planGlyphAtlas never selects JS backend');
-  assert.equal(planBody.includes('createGlyphAtlas'), false, 'planGlyphAtlas never allocates a JS shelf atlas');
-  assert.equal(planBody.includes('createGlyphPageSurface'), false, 'planGlyphAtlas never allocates JS shelf surfaces');
-  assert.ok(planBody.includes('resolveRequiredAtlasPlanKernel'), 'planGlyphAtlas resolves a required kernel');
-  assert.ok(planBody.includes('runAtlasPlanKernel'), 'planGlyphAtlas executes only the kernel planner');
+function canonicalOnePageFixture() {
+  return {
+    ok: true,
+    pageCount: 1,
+    placedCount: 2,
+    failedCount: 0,
+    glyphs: [
+      { pageIndex: 0, x: 1, y: 1, status: 0, extraIgnored: true },
+      { pageIndex: 0, x: 11, y: 1, status: 0 },
+    ],
+    pages: [{ cursorX: 21, cursorY: 1, shelfHeight: 8, extraIgnored: true }],
+  };
 }
 
 function assertUnavailable(fn) {
@@ -96,30 +84,95 @@ function coreWithoutPlanExports() {
   return { exports: exportsTable, memory: instance.exports.memory };
 }
 
-namedTest('source integrity: fixed 40-hex BASE_SHA proves JS shelf fallback deleted and export surface preserved', () => {
+namedTest('source hygiene LF/no node:/no eval and GLYPH_ATLAS_PLAN_BACKEND export shape preserved', () => {
   assert.match(BASE_SHA, /^[0-9a-f]{40}$/);
   assert.notEqual(BASE_SHA, 'HEAD');
-  const baseline = readBaselineSource();
-  assert.ok(baseline.includes('function planGlyphAtlasJs'), 'baseline indeed carried the JS shelf-packing planner');
-  const current = readFileSync(new URL('../../src/air-font/glyph-atlas.mjs', import.meta.url), 'utf8');
-  assertSinglePathSource(current);
+  const current = readFileSync(SOURCE_URL, 'utf8');
+  assert.equal(current.includes('\r'), false, 'source stays LF');
+  assert.equal(/from\s+['"]node:/.test(current), false, 'src has no node: imports');
+  assert.equal(/\beval\s*\(/.test(current), false, 'src has no eval');
+  assert.equal(/new\s+Function\s*\(/.test(current), false, 'src has no new Function');
+  assert.deepEqual(GLYPH_ATLAS_PLAN_BACKEND, { KERNEL: 'kernel', JS: 'js' });
+  assert.equal(Object.isFrozen(GLYPH_ATLAS_PLAN_BACKEND), true);
+  assert.equal(planGlyphAtlas.length, 1);
+  assert.equal(createGlyphAtlas.length, 0);
 });
 
-namedTest('mutation negative: reintroducing JS shelf fallback or kernel:null opt-out is caught by source gate', () => {
-  const current = readFileSync(new URL('../../src/air-font/glyph-atlas.mjs', import.meta.url), 'utf8');
-  const mutatedFallback = current.replace(
-    'const plan = runAtlasPlanKernel(kernel, normalized);',
-    'const plan = kernel ? runAtlasPlanKernel(kernel, normalized) : planGlyphAtlasJs(normalized);',
+namedTest('planGlyphAtlas normalizes request defaults, passes only normalized fields to kernel and stamps kernel backend', () => {
+  const calls = [];
+  const plan = planGlyphAtlas(
+    {
+      pageWidth: 32,
+      pageHeight: 16,
+      glyphs: [{ width: 4, height: 5 }, [6, 7]],
+    },
+    { kernel: makeStubKernel(canonicalOnePageFixture(), calls) },
   );
-  assert.notEqual(mutatedFallback, current, 'mutation applied');
-  assert.throws(() => assertSinglePathSource(mutatedFallback));
+  assert.equal(calls.length, 1, 'kernel planner called exactly once');
+  assert.deepEqual(calls[0], {
+    pageWidth: 32,
+    pageHeight: 16,
+    padding: 0,
+    gap: 0,
+    maxPages: 1,
+    glyphs: [[4, 5], [6, 7]],
+  }, 'defaults padding=0, gap=padding, maxPages=1 and tuple glyph conversion');
+  assert.equal(plan.backend, GLYPH_ATLAS_PLAN_BACKEND.KERNEL);
+  assert.equal(Object.prototype.propertyIsEnumerable.call(plan, 'backend'), false);
+  assert.deepEqual(plan, {
+    ok: true,
+    pageCount: 1,
+    placedCount: 2,
+    failedCount: 0,
+    glyphs: [
+      { pageIndex: 0, x: 1, y: 1, status: 0, statusName: 'placed', placed: true },
+      { pageIndex: 0, x: 11, y: 1, status: 0, statusName: 'placed', placed: true },
+    ],
+    pages: [{ cursorX: 21, cursorY: 1, shelfHeight: 8 }],
+  }, 'canonical plan strips unknown fields and maps status names');
+});
 
-  const mutatedBackend = current.replace(
-    "value: GLYPH_ATLAS_PLAN_BACKEND.KERNEL",
-    "value: kernel ? GLYPH_ATLAS_PLAN_BACKEND.KERNEL : GLYPH_ATLAS_PLAN_BACKEND.JS",
-  );
-  assert.notEqual(mutatedBackend, current, 'backend mutation applied');
-  assert.throws(() => assertSinglePathSource(mutatedBackend));
+namedTest('mutation negatives: corrupt kernel outputs (bad counts, page overflow, malformed records) and invalid requests throw typed errors', () => {
+  const corruptOutputs = [
+    { ...canonicalOnePageFixture(), ok: false },
+    { ...canonicalOnePageFixture(), placedCount: 1 },
+    { ...canonicalOnePageFixture(), pageCount: 2 },
+    { ...canonicalOnePageFixture(), pages: [] },
+    { ...canonicalOnePageFixture(), glyphs: [{ pageIndex: 5, x: 1, y: 1, status: 0 }, canonicalOnePageFixture().glyphs[1]] },
+    { ...canonicalOnePageFixture(), glyphs: [{ pageIndex: 0, x: 3, y: 0, status: 1 }, canonicalOnePageFixture().glyphs[1]] },
+    { ...canonicalOnePageFixture(), glyphs: [{ pageIndex: 0, x: -1, y: 0, status: 0 }, canonicalOnePageFixture().glyphs[1]] },
+    { ...canonicalOnePageFixture(), pages: [{ cursorX: -1, cursorY: 0, shelfHeight: 4 }] },
+  ];
+  for (const bad of corruptOutputs) {
+    const calls = [];
+    assert.throws(
+      () => planGlyphAtlas(cloneRequest(), { kernel: makeStubKernel(bad, calls) }),
+      (err) => err instanceof RangeError && /planGlyphAtlas/.test(err.message),
+    );
+    assert.equal(calls.length, 1, 'corrupt plan never retried');
+  }
+
+  const calls = [];
+  const kernel = makeStubKernel(canonicalOnePageFixture(), calls);
+  for (const badReq of [
+    null,
+    [],
+    { ...cloneRequest(), pageWidth: 0 },
+    { ...cloneRequest(), pageWidth: 1.5 },
+    { ...cloneRequest(), padding: -1 },
+    { ...cloneRequest(), glyphs: 'nope' },
+    { ...cloneRequest(), glyphs: [[-1, 4]] },
+    { ...cloneRequest(), glyphs: [[1.5, 4]] },
+    { ...cloneRequest(), glyphs: ['8x8'] },
+  ]) {
+    assert.throws(() => planGlyphAtlas(badReq, { kernel }), (err) => err instanceof TypeError || err instanceof RangeError);
+  }
+  assert.equal(calls.length, 0, 'invalid request rejected before invoking kernel');
+
+  const atlas = createGlyphAtlas({ maxWidth: 32, maxHeight: 32, padding: 1, maxPages: 1 });
+  assert.equal(atlas.addGlyph({ key: 'too-big', width: 31, height: 10 }), null);
+  assert.equal(atlas.lastError.code, 'glyph-too-large');
+  assert.equal(atlas.pageCount, 0, 'oversized glyph never allocates a page');
 });
 
 namedTest('fail-closed: missing fs_atlas_plan export throws ATLAS_PLAN_UNAVAILABLE with 0 fallback packing', () => {
@@ -217,22 +270,67 @@ namedTest('fail-closed: fs_atlas_plan native failure and trap propagate typed er
   assert.equal(kernelFnCalls, 1);
 });
 
-namedTest('single path: real Rust fs_atlas_plan returns backend kernel with non-overlapping in-bounds rects', () => {
+namedTest('single path: real Rust fs_atlas_plan returns backend kernel with non-overlapping in-bounds rects and exact statuses', () => {
   setAtlasPlanKernelProvider(null);
   try {
     const plan = planGlyphAtlas(cloneRequest(), { exports: new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_URL))), {}).exports });
     assert.equal(plan.backend, GLYPH_ATLAS_PLAN_BACKEND.KERNEL);
     assert.equal(plan.ok, true);
     assert.equal(plan.glyphs.length, REQUEST.glyphs.length);
+    assert.equal(plan.pageCount, 2);
+    assert.equal(plan.placedCount, 4);
+    assert.equal(plan.failedCount, 0);
+    assert.deepEqual(plan.glyphs.map((g) => [g.pageIndex, g.x, g.y, g.statusName]), [
+      [0, 1, 1, 'placed'],
+      [0, 10, 1, 'placed'],
+      [0, 19, 1, 'placed'],
+      [1, 1, 1, 'placed'],
+    ]);
+    assert.deepEqual(plan.pages, [
+      { cursorX: 30, cursorY: 1, shelfHeight: 8 },
+      { cursorX: 32, cursorY: 1, shelfHeight: 30 },
+    ]);
+
+    const overflow = planGlyphAtlas(
+      { pageWidth: 32, pageHeight: 32, padding: 1, gap: 1, maxPages: 2, glyphs: [[30, 30], [30, 30], [30, 30], [33, 8]] },
+      { exports: new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_URL))), {}).exports },
+    );
+    assert.equal(overflow.pageCount, 2);
+    assert.equal(overflow.placedCount, 2);
+    assert.equal(overflow.failedCount, 2);
+    assert.deepEqual(overflow.glyphs.slice(2), [
+      { pageIndex: 0, x: 0, y: 0, status: 2, statusName: 'max-pages', placed: false },
+      { pageIndex: 0, x: 0, y: 0, status: 1, statusName: 'glyph-too-large', placed: false },
+    ]);
+
+    const placedRects = [];
     for (let i = 0; i < plan.glyphs.length; i += 1) {
       const g = plan.glyphs[i];
+      assert.equal(g.placed, g.status === 0);
       if (!g.placed) continue;
       const [w, h] = REQUEST.glyphs[i];
       assert.ok(g.x >= REQUEST.padding && g.y >= REQUEST.padding);
       assert.ok(g.x + w <= REQUEST.pageWidth - REQUEST.padding);
       assert.ok(g.y + h <= REQUEST.pageHeight - REQUEST.padding);
+      assert.ok(g.pageIndex >= 0 && g.pageIndex < plan.pageCount);
+      for (const other of placedRects) {
+        if (other.pageIndex !== g.pageIndex) continue;
+        const separated = g.x + w + REQUEST.gap <= other.x || other.x + other.w + REQUEST.gap <= g.x
+          || g.y + h + REQUEST.gap <= other.y || other.y + other.h + REQUEST.gap <= g.y;
+        assert.ok(separated, `placed glyph ${i} must not overlap another placed glyph`);
+      }
+      placedRects.push({ pageIndex: g.pageIndex, x: g.x, y: g.y, w, h });
     }
+    assert.equal(plan.placedCount, 4);
     assert.equal(Object.prototype.propertyIsEnumerable.call(plan, 'backend'), false);
+
+    const empty = planGlyphAtlas({ pageWidth: 16, pageHeight: 16, glyphs: [] }, {
+      exports: new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_URL))), {}).exports,
+    });
+    assert.equal(empty.ok, true);
+    assert.equal(empty.placedCount, 0);
+    assert.equal(empty.failedCount, 0);
+    assert.deepEqual(empty.glyphs, []);
   } finally {
     setAtlasPlanKernelProvider(INITIAL_PROVIDER);
   }

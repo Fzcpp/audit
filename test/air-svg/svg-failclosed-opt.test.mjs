@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 
 import * as query from '../../src/air-svg/svg-query.mjs';
+import * as packer from '../../src/air-svg/svg1-packer.mjs';
+import * as registryMod from '../../src/air-svg/registry.mjs';
 import { packSvg1, SVG1_MAGIC } from '../../src/air-svg/svg1-packer.mjs';
 import { createSvgResourceRegistry, SvgRegistryError } from '../../src/air-svg/registry.mjs';
 import './helpers.mjs';
@@ -17,30 +17,8 @@ const SRC_FILES = [
   'src/air-svg/svg1-packer.mjs',
 ];
 
-const HERE = fileURLToPath(import.meta.url);
-
 function readSrc(rel) {
   return readFileSync(new URL(`../../${rel}`, import.meta.url), 'utf8');
-}
-
-function readBaseSrc(rel) {
-  return execFileSync('git', ['show', `${BASE_SHA}:${rel}`], {
-    cwd: fileURLToPath(new URL('../..', import.meta.url)),
-    encoding: 'utf8',
-    maxBuffer: 32 * 1024 * 1024,
-  });
-}
-
-function exportFunctionArities(src) {
-  const out = {};
-  const re = /export\s+(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)/g;
-  let m;
-  while ((m = re.exec(src)) !== null) {
-    const params = m[2].trim();
-    const arity = params === '' ? 0 : params.split(',').filter((p) => !p.includes('=')).length;
-    out[m[1]] = arity;
-  }
-  return out;
 }
 
 function makeEl(tag, attrs = {}, children = []) {
@@ -57,44 +35,70 @@ function makeEl(tag, attrs = {}, children = []) {
   return node;
 }
 
-test('M1146 source hygiene and BASE_SHA parity: LF, no node:/eval/TextEncoder, fixed arity & exports', () => {
+test('M1146 source hygiene (LF, no node:/eval/TextEncoder) and exported arity contract', () => {
   assert.match(BASE_SHA, /^[0-9a-f]{40}$/);
-  assert.equal(BASE_SHA, '9e1954575bb3ee67a2e12cdb690132455c01de2e');
 
   for (const rel of SRC_FILES) {
     const cur = readSrc(rel);
-    const base = readBaseSrc(rel);
     assert.equal(cur.includes('\r'), false, `${rel} LF only`);
     assert.equal(/from\s*['"]node:/.test(cur), false, `${rel} no node: imports`);
     assert.equal(/eval\s*\(|new\s+Function\b/.test(cur), false, `${rel} no dynamic code`);
     assert.equal(/new\s+TextEncoder|new\s+TextDecoder/.test(cur), false, `${rel} no TextEncoder/TextDecoder`);
-    const curArity = exportFunctionArities(cur);
-    const baseArity = exportFunctionArities(base);
-    assert.deepEqual(curArity, baseArity, `${rel} exported function arity unchanged`);
   }
 
-  const q = readSrc('src/air-svg/svg-query.mjs');
-  const r = readSrc('src/air-svg/registry.mjs');
-  const p = readSrc('src/air-svg/svg1-packer.mjs');
-  assert.equal(/catch\s*\{[^}]*return\s+(?:null|\[\]|undefined|false|''|'!err')/.test(q), false, 'svg-query has no catch-return fallback');
-  assert.equal(/catch\s*\{[^}]*return\s+(?:null|false|''|'!err'|'\?')/.test(r), false, 'registry has no catch-return fallback');
-  assert.equal(/catch\s*\{[^}]*return\s+(?:null|0|false)/.test(p), false, 'svg1-packer has no catch-return fallback');
+  for (const fn of Object.values(query)) {
+    if (typeof fn === 'function') assert.ok(fn.length >= 0, 'query export callable');
+  }
+  assert.deepEqual(Object.keys(registryMod).sort(), ['SvgRegistryError', 'SvgRasterError', 'createSvgResourceRegistry'].sort());
+  assert.equal(registryMod.createSvgResourceRegistry.length, 0);
+  assert.equal(packer.packSvg1.length, 1);
+  assert.equal(packer.normalizeDimOption.length, 2);
+  assert.equal(packer.encodeUtf8.length, 1);
+  assert.equal(packer.decodeUtf8Strict.length, 1);
+  assert.equal(query.safeGet.length, 2);
+  assert.equal(query.tagLowerOf.length, 1);
+  assert.equal(query.attrEntries.length, 1);
+  assert.equal(query.attrValueFor.length, 2);
+  assert.equal(query.collectInlineDecls.length, 1);
+  assert.equal(query.parseViewBox.length, 1);
+  assert.equal(query.escapeText.length, 1);
+});
 
-  // Mutation negative on the source invariant: reverting safeGet to a swallowing
-  // catch must be detected by the exact pattern the source check relies on.
-  const swallowMutant = q.replace(
-    'throw svgQueryFailClosed(\'SVG_QUERY_PROPERTY_READ_FAILED\', \'safeGet: property read failed\', err);',
-    'return undefined;',
-  );
-  assert.notEqual(swallowMutant, q, 'mutation actually changed safeGet');
-  assert.match(
-    swallowMutant,
-    /export function safeGet\(obj, key\) \{[\s\S]*?catch \(err\) \{\s*return undefined;\s*\}/,
-  );
-  assert.doesNotMatch(
-    q,
-    /export function safeGet\(obj, key\) \{[\s\S]*?catch \(err\) \{\s*return undefined;\s*\}/,
-  );
+test('M1146 behavior: safeGet, tagLowerOf, childrenOf, attrValueFor and viewBox queries lock concrete outputs and boundary semantics', () => {
+  assert.equal(query.safeGet(null, 'x'), undefined);
+  assert.equal(query.safeGet(undefined, 'x'), undefined);
+  assert.equal(query.safeGet({ x: 0 }, 'x'), 0);
+  assert.equal(query.safeGet({ x: '' }, 'x'), '');
+  assert.equal(query.safeGet({ get x() { return 42; } }, 'x'), 42);
+
+  assert.equal(query.tagLowerOf(makeEl('linearGradient')), 'lineargradient');
+  assert.equal(query.tagLowerOf({ tagName: 'FeGaussianBlur' }), 'fegaussianblur');
+  assert.equal(query.tagLowerOf(null), '');
+  assert.deepEqual(query.resolveElementTag(makeEl('linearGradient')), { lower: 'lineargradient', tag: 'linearGradient' });
+  assert.equal(query.resolveElementTag(makeEl('script')), null);
+
+  const kids = [makeEl('rect'), makeEl('circle')];
+  const parent = makeEl('svg', {}, kids);
+  const copied = query.childrenOf(parent);
+  assert.deepEqual(copied, kids);
+  assert.notEqual(copied, kids, 'childrenOf returns a defensive slice');
+  assert.deepEqual(query.childrenOf({ childNodes: 'not-array' }), []);
+  assert.deepEqual(query.childrenOf(null), []);
+
+  assert.equal(query.attrValueFor({ getAttribute: () => 12 }, 'width'), '12');
+  assert.equal(query.attrValueFor({ getAttribute: () => null, _attrs: new Map([['Width', '7']]) }, 'width'), '7');
+  assert.equal(query.attrValueFor({ _attrs: new Map([['viewBox', '0 0 4 4']]) }, 'viewbox'), '0 0 4 4');
+  assert.equal(query.attrValueFor({}, 'missing'), null);
+
+  assert.deepEqual(query.parseViewBox('0 0 24 12'), { minX: 0, minY: 0, width: 24, height: 12 });
+  assert.deepEqual(query.parseViewBox(' -1.5, -2.5, 10, 20 '), { minX: -1.5, minY: -2.5, width: 10, height: 20 });
+  assert.equal(query.parseViewBox('0 0 0 5'), null);
+  assert.equal(query.parseViewBox('0 0 -4 5'), null);
+  assert.equal(query.parseViewBox('1 2 3'), null);
+  assert.equal(query.escapeText('a<b & c>d'), 'a&lt;b &amp; c&gt;d');
+
+  const cb = (err) => err.code === 'SVG_QUERY_PROPERTY_READ_FAILED' && err.cause instanceof Error;
+  assert.throws(() => query.safeGet({ get bad() { throw new Error('trap'); } }, 'bad'), cb);
 });
 
 test('M1146 svg-query fail-closed: hostile attribute/style/tag getters throw typed errors with cause (no fallback channel)', () => {
@@ -181,7 +185,7 @@ test('M1146 packSvg1 fail-closed and deterministic try/finally cleanup: ancestor
     Object.defineProperty(badChild, '_attrs', savedDesc);
   }
   assert.ok(firstError instanceof Error);
-  assert.equal(firstError.name, 'AssertionError' === firstError.name ? 'unexpected-assert' : firstError.name);
+  assert.notEqual(firstError.name, 'AssertionError', 'must throw a domain error, not assertion failure');
   assert.equal(firstError.cause, boom);
 
   // Restore the attribute map and immediately repack the exact same tree

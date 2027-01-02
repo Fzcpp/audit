@@ -6,7 +6,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { execFileSync } from 'node:child_process';
 
 import * as mod from '../../src/platform/wx/wx-env.mjs';
 
@@ -32,19 +31,40 @@ test('ADR-037 BASE_SHA pin, pure LF, zero bare/fallback catches and unchanged ex
   assert.equal(/\bcatch\s*\([^)]*\)\s*\{[^{}]*\breturn\b/.test(source), false, 'no catch-and-return fallback legs');
   assert.equal(/^import\s+.*from\s+['"]node:/m.test(source), false, 'zero node: imports in src');
 
-  const baseSource = execFileSync('git', ['show', `${BASE_SHA}:src/platform/wx/wx-env.mjs`], { encoding: 'utf8' });
-  const baseMod = await import(`data:text/javascript;base64,${Buffer.from(baseSource).toString('base64')}`);
-  assert.deepEqual(Object.keys(mod).sort(), Object.keys(baseMod).sort(), 'export names unchanged');
-  for (const key of Object.keys(baseMod)) {
-    if (typeof baseMod[key] === 'function') {
-      assert.equal(mod[key].length, baseMod[key].length, `${key}.length unchanged`);
-    }
-  }
+  assert.deepEqual(Object.keys(mod).sort(), [
+    'WX_ENV_EVIDENCE_LAYER',
+    'WX_ENV_IMPLEMENTED_APIS',
+    'WX_ENV_SCHEMA_VERSION',
+    'WX_ENV_UNSUPPORTED_APIS',
+    'WxShimError',
+    'WxShimUnsupportedError',
+    'createWxEnv',
+    'installWxEnv',
+  ], 'export names match the public contract');
+  assert.equal(mod.WX_ENV_SCHEMA_VERSION, 'audit-wx-env/1');
+  assert.equal(mod.WX_ENV_EVIDENCE_LAYER, 'L1-static-host-shim');
+  assert.equal(mod.createWxEnv.length, 0);
+  assert.equal(mod.installWxEnv.length, 1);
+  assert.equal(mod.WxShimError.length, 2);
+  assert.equal(mod.WxShimUnsupportedError.length, 2);
+
   const { wx } = mod.createWxEnv();
-  const { wx: baseWx } = baseMod.createWxEnv();
-  for (const key of Object.keys(baseWx)) {
-    if (typeof baseWx[key] === 'function') assert.equal(wx[key].length, baseWx[key].length, `wx.${key}.length unchanged`);
+  for (const name of mod.WX_ENV_IMPLEMENTED_APIS) {
+    assert.equal(typeof wx[name], 'function', `implemented wx.${name} is a function`);
   }
+  for (const name of mod.WX_ENV_UNSUPPORTED_APIS) {
+    assert.throws(() => wx[name](), (err) => err instanceof mod.WxShimUnsupportedError && err.code === 'WX_SHIM_UNSUPPORTED_API');
+  }
+  assert.equal(wx.getSystemInfoSync.length, 0);
+  assert.equal(wx.getStorageSync.length, 1);
+  assert.equal(wx.setStorageSync.length, 2);
+  assert.equal(wx.onTouchStart.length, 1);
+
+  const host = { wx: 'sentinel' };
+  const installed = mod.installWxEnv(host);
+  assert.equal(host.wx, installed.wx);
+  installed.dispose();
+  assert.equal(host.wx, 'sentinel', 'dispose restores prior host.wx');
 });
 
 test('mutation negative: toJSON throwing inside storage serialization rethrows typed WxShimError with cause and stores nothing', () => {
