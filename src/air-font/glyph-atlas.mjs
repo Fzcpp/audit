@@ -52,17 +52,17 @@
  *   atlas-texture-uploader 对 glyph-atlas 页与 glyph-page 分配器因此走同一
  *   份页跟踪契约（shelf 对象在 page 生命周期内保持同一引用，clearDynamicPage
  *   淘汰时换新对象以保留 uploader/atlas-tracker 的 shelf 身份变更检测）。
- * - 内核规划器接线（M404，默认关闭的 Rust `atlas-plan` 特性）：planGlyphAtlas 与
- *   atlas.planGlyphs 在注入源（kernel / adapter / exports / instance 等）携带
- *   fs_atlas_plan / fs_atlas_plan_output_ptr / fs_atlas_plan_output_len 时走 Rust
- *   内核（fresh atlas、overflowPolicy 'fail'、无 preset 页），否则回退到 JS shelf
- *   打包 oracle（createGlyphAtlas / createGlyphPageSurface）；createGlyphAtlas /
- *   addGlyph 的生产默认路径不变。
+ * - 内核规划器接线（ADR-037 单路径）：planGlyphAtlas 与 atlas.planGlyphs 必须走
+ *   Rust fs_atlas_plan 内核（注入源 kernel / adapter / exports / instance 等携带
+ *   fs_atlas_plan / fs_atlas_plan_output_ptr / fs_atlas_plan_output_len，或模块级
+ *   provider 绑定该内核）；内核缺失、显式 kernel: null、provider 为空或返回空/无效源
+ *   均 fail-closed 抛 FontCoreAdapterError（code=ATLAS_PLAN_UNAVAILABLE），内核调用
+ *   失败抛带 cause 的 typed error，绝不回退 JS shelf 打包；createGlyphAtlas / addGlyph
+ *   的增量状态存储路径仍由 canonical page surface 承担。
  * - 默认内核 provider（M536）：模块级 provider（setAtlasPlanKernelProvider /
  *   getAtlasPlanKernelProvider）让统一核心（dist）在未显式传入 kernel 选项时
- *   默认绑定 fs_atlas_plan 内核；显式 options.kernel / atlasPlanKernel / planKernel
- *   仍然优先，显式 null 为本次调用关闭内核（回退 JS）；provider 返回无效源时
- *   fail-closed 抛 TypeError，绝不静默回退 JS shelf 打包。
+ *   绑定 fs_atlas_plan 内核；显式 options.kernel / atlasPlanKernel / planKernel 优先，
+ *   显式 null 或 provider 无内核时计划接口 fail-closed 抛 ATLAS_PLAN_UNAVAILABLE。
  */
 
 import {
@@ -77,13 +77,14 @@ import {
   createAtlasPlanKernel,
   hasAtlasPlanExports,
 } from '../air-texture/atlas-plan-kernel.mjs';
+import { FONT_CORE_ERROR, FontCoreAdapterError } from './font-core-adapter.mjs';
 
-// M404 RES-1: feature-detected Rust atlas-plan kernel wiring. `planGlyphAtlas`
-// uses the additive `fs_atlas_plan` / `fs_atlas_plan_output_ptr` /
-// `fs_atlas_plan_output_len` exports when an injected binding carries them
-// (the default-off `atlas-plan` profile build of crates/audit-font-shaper) and
-// falls back to the canonical JS shelf packing oracle otherwise. The JS
-// `createGlyphAtlas` path stays the production default.
+// ADR-037 single-path atlas planning: `planGlyphAtlas` and `atlas.planGlyphs`
+// require the Rust `fs_atlas_plan` / `fs_atlas_plan_output_ptr` /
+// `fs_atlas_plan_output_len` exports (or an equivalent plan/planAtlas facade)
+// and fail closed with `FontCoreAdapterError` (`ATLAS_PLAN_UNAVAILABLE`) when
+// the surface is absent or fails. Stateful `createGlyphAtlas` / `addGlyph`
+// storage continues to use the canonical page surface.
 export const GLYPH_ATLAS_PLAN_BACKEND = Object.freeze({
   KERNEL: 'kernel',
   JS: 'js',
@@ -717,7 +718,7 @@ function resolvePlatformAdvance(raster, font, cp, extra) {
 }
 
 // ---------------------------------------------------------------------------
-// M404 RES-1: feature-detected Rust atlas-plan kernel wiring + JS fallback
+// ADR-037: required Rust atlas-plan kernel wiring + fail-closed resolution
 // ---------------------------------------------------------------------------
 
 const ATLAS_PLAN_KERNEL_OPTION_KEYS = Object.freeze([
@@ -737,14 +738,12 @@ const ATLAS_PLAN_KERNEL_SOURCE_KEYS = Object.freeze([
   'instance',
 ]);
 
-// Feature detection for a single injected source. Accepts a `plan(request)`
-// facade/function, a font-core adapter carrying `hasAtlasPlan` + `planAtlas`,
-// or a wasm binding (exports table, `{ exports, memory }` wrapper or Instance)
-// whose exports include the three additive `fs_atlas_plan*` functions. Returns
-// null when the source has no atlas-plan surface (e.g. the default 18-export
-// dist), which keeps the caller on the JS fallback path. A source that does
-// carry the surface but fails kernel construction (e.g. invalid memory) throws
-// fail-closed instead of degrading to null.
+// Introspection probe for a single source (used by `detectAtlasPlanKernel` and
+// by `font-engine.mjs` to discover whether an optional candidate binding carries
+// the surface). Plan execution never uses this probe to select a fallback: it
+// goes through `resolveRequiredAtlasPlanKernel`, which throws `FontCoreAdapterError`
+// with code `ATLAS_PLAN_UNAVAILABLE` whenever the surface is absent or cannot
+// be bound.
 function atlasPlanKernelFromSource(source) {
   if (source === undefined || source === null) return null;
   if (typeof source === 'function') return { plan: source };
@@ -766,11 +765,12 @@ function atlasPlanKernelFromSource(source) {
 }
 
 /**
- * Feature-detect the optional atlas-plan kernel from an injected source.
- * Returns a `{ plan(request) }` facade or `null` when the source has no
- * atlas-plan surface (JS fallback). A source that advertises the surface but
- * fails kernel construction (invalid memory, malformed binding) throws the
- * typed `AtlasPlanKernelError` instead of being swallowed into null.
+ * Probe whether `source` exposes an atlas-plan kernel surface without throwing
+ * on absent surfaces. Returns a `{ plan(request) }` facade or `null` when the
+ * source has no atlas-plan surface. A source that advertises the surface but
+ * fails kernel construction throws the typed `AtlasPlanKernelError`. Plan
+ * execution (`planGlyphAtlas` / `atlas.planGlyphs`) never falls back to JS on a
+ * null probe: it requires a kernel via `requireAtlasPlanKernel`.
  */
 export function detectAtlasPlanKernel(source) {
   return atlasPlanKernelFromSource(source);
@@ -803,12 +803,11 @@ function atlasPlanSourceDefect(source) {
   return 'source carries no atlas-plan surface (expected plan(request), a font-core adapter with hasAtlasPlan, or wasm exports carrying fs_atlas_plan/fs_atlas_plan_output_ptr/fs_atlas_plan_output_len)';
 }
 
-// M536: module-level default atlas-plan kernel provider. `font-engine.mjs`
-// binds it for the lifetime of an assembly font engine that carries a core
-// with the `fs_atlas_plan*` surface so standalone `planGlyphAtlas` calls (and
-// atlases created without an explicit kernel option) use the Rust planner by
-// default. Explicit per-call options always win; an explicit null kernel
-// option disables the kernel for that call.
+// M536 / ADR-037: module-level default atlas-plan kernel provider. Explicit
+// per-call kernel/source options win over the provider; when neither supplies
+// a valid Rust planner (including explicit null kernel options, a missing
+// provider, or a provider returning null), planning fails closed with
+// `FontCoreAdapterError` (`ATLAS_PLAN_UNAVAILABLE`).
 let atlasPlanKernelProvider = null;
 
 /**
@@ -857,59 +856,139 @@ export function hasAtlasPlanKernelOption(options) {
   return false;
 }
 
+function atlasPlanUnavailable(message, cause) {
+  return new FontCoreAdapterError(
+    message,
+    FONT_CORE_ERROR.ATLAS_PLAN_UNAVAILABLE,
+    cause === undefined ? undefined : { cause },
+  );
+}
+
+function wrapAtlasPlanKernelConstruction(source, defectPrefix) {
+  try {
+    return atlasPlanKernelFromSource(source);
+  } catch (cause) {
+    if (cause instanceof FontCoreAdapterError) throw cause;
+    const wrapped = atlasPlanUnavailable(
+      `glyph-atlas: ${defectPrefix} (${atlasPlanSourceDefect(source)}): ${safeString(cause && cause.message) ?? 'kernel construction failed'}`,
+      cause,
+    );
+    throw wrapped;
+  }
+}
+
 function resolveProviderAtlasPlanKernel() {
   const provider = atlasPlanKernelProvider;
-  if (provider === null || provider === undefined) return null;
+  if (provider === null || provider === undefined) {
+    throw atlasPlanUnavailable('glyph-atlas: atlas-plan kernel is unavailable (no module provider or explicit kernel configured)');
+  }
   let source = provider;
   if (typeof provider === 'function') {
     try {
       source = provider();
-    } catch (error) {
-      throw new TypeError(
-        `glyph-atlas: atlas-plan kernel provider threw: ${safeString(error && error.message) ?? 'unknown error'}`,
-        { cause: error },
+    } catch (cause) {
+      throw atlasPlanUnavailable(
+        `glyph-atlas: atlas-plan kernel provider threw: ${safeString(cause && cause.message) ?? 'unknown error'}`,
+        cause,
       );
     }
   }
-  if (source === null || source === undefined) return null;
-  const kernel = atlasPlanKernelFromSource(source);
+  if (source === null || source === undefined) {
+    throw atlasPlanUnavailable('glyph-atlas: atlas-plan kernel is unavailable (provider returned no kernel)');
+  }
+  const kernel = wrapAtlasPlanKernelConstruction(source, 'atlas-plan kernel provider returned an invalid source');
   if (!kernel) {
-    throw new TypeError(
+    throw atlasPlanUnavailable(
       `glyph-atlas: atlas-plan kernel provider returned an invalid source (${atlasPlanSourceDefect(source)})`,
     );
   }
   return kernel;
 }
 
-function resolveAtlasPlanKernel(options) {
+function resolveRequiredAtlasPlanKernel(options) {
   if (options && typeof options === 'object') {
     for (let i = 0; i < ATLAS_PLAN_KERNEL_OPTION_KEYS.length; i += 1) {
       const key = ATLAS_PLAN_KERNEL_OPTION_KEYS[i];
       const raw = safeGet(options, key);
-      // Explicit null disables the kernel (and the provider) for this call.
-      if (raw === null) return null;
+      if (raw === null) {
+        throw atlasPlanUnavailable(`glyph-atlas: options.${key} is null; Rust atlas-plan kernel is required`);
+      }
       if (raw === undefined) continue;
-      const kernel = atlasPlanKernelFromSource(raw);
+      const kernel = wrapAtlasPlanKernelConstruction(raw, `options.${key} is not an atlas-plan kernel`);
       if (!kernel) {
-        throw new TypeError(
+        throw atlasPlanUnavailable(
           `glyph-atlas: options.${key} is not an atlas-plan kernel (${atlasPlanSourceDefect(raw)})`,
         );
       }
       return kernel;
     }
-    let explicitSource = false;
     for (let i = 0; i < ATLAS_PLAN_KERNEL_SOURCE_KEYS.length; i += 1) {
-      const raw = safeGet(options, ATLAS_PLAN_KERNEL_SOURCE_KEYS[i]);
-      if (raw === undefined || raw === null) continue;
-      explicitSource = true;
-      const kernel = atlasPlanKernelFromSource(raw);
+      const key = ATLAS_PLAN_KERNEL_SOURCE_KEYS[i];
+      const raw = safeGet(options, key);
+      if (raw === undefined) continue;
+      if (raw === null) {
+        throw atlasPlanUnavailable(`glyph-atlas: options.${key} is null; Rust atlas-plan kernel is required`);
+      }
+      const kernel = wrapAtlasPlanKernelConstruction(raw, `options.${key} is not an atlas-plan source`);
       if (kernel) return kernel;
+      throw atlasPlanUnavailable(
+        `glyph-atlas: options.${key} lacks the required fs_atlas_plan surface (${atlasPlanSourceDefect(raw)})`,
+      );
     }
-    // An explicit source option wins over the provider even when it lacks the
-    // atlas-plan surface (feature-detected JS fallback for that call).
-    if (explicitSource) return null;
   }
   return resolveProviderAtlasPlanKernel();
+}
+
+function runAtlasPlanKernel(kernel, normalized) {
+  let result;
+  try {
+    result = kernel.plan({
+      pageWidth: normalized.pageWidth,
+      pageHeight: normalized.pageHeight,
+      padding: normalized.padding,
+      gap: normalized.gap,
+      maxPages: normalized.maxPages,
+      glyphs: normalized.glyphs,
+    });
+  } catch (cause) {
+    if (cause instanceof FontCoreAdapterError) throw cause;
+    const typed = cause instanceof Error
+      ? new FontCoreAdapterError(
+        `glyph-atlas: atlas plan failed: ${cause.message || cause.name}`,
+        typeof cause.code === 'string' ? cause.code : FONT_CORE_ERROR.ATLAS_PLAN_FAILED,
+        { cause },
+      )
+      : new FontCoreAdapterError(
+        `glyph-atlas: atlas plan failed: ${safeString(cause) ?? 'unknown error'}`,
+        FONT_CORE_ERROR.ATLAS_PLAN_FAILED,
+        { cause },
+      );
+    throw typed;
+  }
+  return canonicalAtlasPlanResult(result, normalized.glyphs.length);
+}
+
+function peekAtlasPlanKernel(opts, explicitPlanOption) {
+  if (explicitPlanOption) {
+    for (let i = 0; i < ATLAS_PLAN_KERNEL_OPTION_KEYS.length; i += 1) {
+      const key = ATLAS_PLAN_KERNEL_OPTION_KEYS[i];
+      const raw = safeGet(opts, key);
+      if (raw === undefined) continue;
+      return raw === null ? null : atlasPlanKernelFromSource(raw);
+    }
+    for (let i = 0; i < ATLAS_PLAN_KERNEL_SOURCE_KEYS.length; i += 1) {
+      const key = ATLAS_PLAN_KERNEL_SOURCE_KEYS[i];
+      const raw = safeGet(opts, key);
+      if (raw === undefined) continue;
+      return raw === null ? null : atlasPlanKernelFromSource(raw);
+    }
+    return null;
+  }
+  const provider = atlasPlanKernelProvider;
+  if (provider === null || provider === undefined) return null;
+  const source = typeof provider === 'function' ? provider() : provider;
+  if (source === null || source === undefined) return null;
+  return atlasPlanKernelFromSource(source);
 }
 
 function readAtlasPlanInteger(request, key, fallback, min, max, required = false) {
@@ -1038,162 +1117,30 @@ function canonicalAtlasPlanResult(result, count) {
   return { ok: true, pageCount, placedCount, failedCount, glyphs, pages };
 }
 
-function planGlyphAtlasJs(normalized) {
-  const { pageWidth, pageHeight, padding, gap, maxPages, glyphs } = normalized;
-  const placedGlyph = (pageIndex, x, y) => ({
-    pageIndex,
-    x,
-    y,
-    status: KERNEL_ATLAS_PLAN_STATUS.PLACED,
-    statusName: KERNEL_ATLAS_PLAN_STATUS_NAMES[KERNEL_ATLAS_PLAN_STATUS.PLACED],
-    placed: true,
-  });
-  const failedGlyph = (status) => ({
-    pageIndex: 0,
-    x: 0,
-    y: 0,
-    status,
-    statusName: KERNEL_ATLAS_PLAN_STATUS_NAMES[status],
-    placed: false,
-  });
-  if (gap === padding) {
-    // Canonical JS oracle for the production glyph-atlas contract
-    // (gap === padding): createGlyphAtlas + addGlyph with overflowPolicy 'fail'
-    // on a fresh atlas.
-    const atlas = createGlyphAtlas({
-      maxWidth: pageWidth,
-      maxHeight: pageHeight,
-      padding,
-      format: 'r8',
-      maxPages,
-      overflowPolicy: 'fail',
-      // The JS oracle never binds the module kernel provider: this call is the
-      // unbound reference path (M536).
-      kernel: null,
-    });
-    const outGlyphs = new Array(glyphs.length);
-    let placedCount = 0;
-    for (let i = 0; i < glyphs.length; i += 1) {
-      const [width, height] = glyphs[i];
-      const info = atlas.addGlyph({ key: `plan-${i}`, width, height });
-      if (info) {
-        placedCount += 1;
-        outGlyphs[i] = placedGlyph(info.pageIndex, info.x, info.y);
-      } else {
-        const code = atlas.lastError ? atlas.lastError.code : undefined;
-        if (code === ATLAS_ADD_ERROR.GLYPH_TOO_LARGE) {
-          outGlyphs[i] = failedGlyph(KERNEL_ATLAS_PLAN_STATUS.GLYPH_TOO_LARGE);
-        } else if (code === ATLAS_ADD_ERROR.MAX_PAGES) {
-          outGlyphs[i] = failedGlyph(KERNEL_ATLAS_PLAN_STATUS.MAX_PAGES);
-        } else {
-          throw new RangeError(`planGlyphAtlas JS oracle failed with unexpected atlas error ${safeString(code) ?? typeof code}`);
-        }
-      }
-    }
-    const pages = atlas.getPages().map((page) => ({
-      cursorX: page.shelf.cursorX,
-      cursorY: page.shelf.cursorY,
-      shelfHeight: page.shelf.shelfHeight,
-    }));
-    return { ok: true, pageCount: pages.length, placedCount, failedCount: glyphs.length - placedCount, glyphs: outGlyphs, pages };
-  }
-  // Arbitrary gap (kernel-only parameter): the canonical page-surface shelf
-  // allocator with the same fresh-atlas reverse page scan.
-  const surfaces = [];
-  const fitsBlank = (width, height) => padding + width <= pageWidth - padding && padding + height <= pageHeight - padding;
-  const newSurface = () => createGlyphPageSurface({ width: pageWidth, height: pageHeight, format: 'r8', padding, gap });
-  const outGlyphs = new Array(glyphs.length);
-  let placedCount = 0;
-  for (let i = 0; i < glyphs.length; i += 1) {
-    const [width, height] = glyphs[i];
-    if (width === 0 || height === 0) {
-      if (surfaces.length === 0) surfaces.push(newSurface());
-      placedCount += 1;
-      outGlyphs[i] = placedGlyph(surfaces.length - 1, 0, 0);
-      continue;
-    }
-    if (!fitsBlank(width, height)) {
-      outGlyphs[i] = failedGlyph(KERNEL_ATLAS_PLAN_STATUS.GLYPH_TOO_LARGE);
-      continue;
-    }
-    let pageIndex = -1;
-    let spot = null;
-    for (let p = surfaces.length - 1; p >= 0; p -= 1) {
-      const alloc = surfaces[p].alloc(width, height);
-      if (alloc) {
-        pageIndex = p;
-        spot = alloc;
-        break;
-      }
-    }
-    if (!spot && surfaces.length < maxPages) {
-      surfaces.push(newSurface());
-      pageIndex = surfaces.length - 1;
-      spot = surfaces[pageIndex].alloc(width, height);
-      if (!spot) {
-        surfaces.pop();
-        pageIndex = -1;
-      }
-    }
-    if (spot) {
-      placedCount += 1;
-      outGlyphs[i] = placedGlyph(pageIndex, spot.x, spot.y);
-    } else {
-      outGlyphs[i] = failedGlyph(KERNEL_ATLAS_PLAN_STATUS.MAX_PAGES);
-    }
-  }
-  const pages = surfaces.map((surface) => ({
-    cursorX: surface.shelf.cursorX,
-    cursorY: surface.shelf.cursorY,
-    shelfHeight: surface.shelf.shelfHeight,
-  }));
-  return { ok: true, pageCount: pages.length, placedCount, failedCount: glyphs.length - placedCount, glyphs: outGlyphs, pages };
-}
-
 /**
- * Plan fresh-atlas glyph shelf placements with the feature-detected Rust
- * `atlas-plan` kernel when an injected source carries the three additive
- * `fs_atlas_plan*` exports, and with the canonical JS shelf packing oracle
- * otherwise. The JS `createGlyphAtlas` path stays the production default.
+ * Plan fresh-atlas glyph shelf placements with the required Rust `fs_atlas_plan*`
+ * kernel (resolved from explicit options or the module-level provider).
+ * There is no JS shelf-packing fallback: missing/unavailable kernels (including
+ * explicit `kernel: null` or an unbound provider) throw `FontCoreAdapterError`
+ * with code `ATLAS_PLAN_UNAVAILABLE`, and kernel execution failures throw a
+ * `FontCoreAdapterError` preserving the original error via `cause`.
  *
  * Request: `{ pageWidth, pageHeight, padding = 0, gap = padding, maxPages = 1,
  * glyphs: [{ width, height } | [width, height], ...] }`.
  *
  * Returns `{ ok: true, pageCount, placedCount, failedCount, glyphs, pages }`
  * (`glyphs[i] = { pageIndex, x, y, status, statusName, placed }`,
- * `pages[i] = { cursorX, cursorY, shelfHeight }`); the chosen backend is
- * exposed as the non-enumerable `backend` property (`'kernel'` | `'js'`).
+ * `pages[i] = { cursorX, cursorY, shelfHeight }`); the non-enumerable `backend`
+ * property is always `'kernel'`.
  *
  * Options may carry the kernel source as `kernel` / `atlasPlanKernel` /
  * `planKernel`, or as `adapter` / `fontCore` / `exports` / `instance` etc.
- * (feature-detected; a source without the atlas-plan surface falls back to JS
- * for that call). When no kernel/source option is supplied, the module-level
- * provider installed via `setAtlasPlanKernelProvider` supplies the kernel; an
- * explicit `null` kernel option disables the kernel for this call. A provider
- * that returns an invalid source throws a TypeError (fail-closed, never a
- * silent JS fallback).
  */
 export function planGlyphAtlas(request, options = {}) {
   const normalized = normalizeAtlasPlanRequest(request);
-  const kernel = resolveAtlasPlanKernel(options);
-  let result;
-  let backend;
-  if (kernel) {
-    result = kernel.plan({
-      pageWidth: normalized.pageWidth,
-      pageHeight: normalized.pageHeight,
-      padding: normalized.padding,
-      gap: normalized.gap,
-      maxPages: normalized.maxPages,
-      glyphs: normalized.glyphs,
-    });
-    backend = GLYPH_ATLAS_PLAN_BACKEND.KERNEL;
-  } else {
-    result = planGlyphAtlasJs(normalized);
-    backend = GLYPH_ATLAS_PLAN_BACKEND.JS;
-  }
-  const plan = canonicalAtlasPlanResult(result, normalized.glyphs.length);
-  Object.defineProperty(plan, 'backend', { value: backend, enumerable: false });
+  const kernel = resolveRequiredAtlasPlanKernel(options);
+  const plan = runAtlasPlanKernel(kernel, normalized);
+  Object.defineProperty(plan, 'backend', { value: GLYPH_ATLAS_PLAN_BACKEND.KERNEL, enumerable: false });
   return plan;
 }
 
@@ -1238,11 +1185,7 @@ export function createGlyphAtlas(options = {}) {
     throw new RangeError(`unknown overflowPolicy "${safeString(overflowPolicy) ?? typeof overflowPolicy}" (expected 'fail' or 'evict-lru')`);
   }
 
-  // M404 RES-1 / M536: feature-detect an optional atlas-plan kernel injected
-  // through options (kernel / atlasPlanKernel / adapter / fontCore / exports
-  // ...), or resolved from the module-level provider bound by the font engine.
-  // Without an atlas-plan surface the atlas stays on the JS shelf packing path.
-  const planKernel = resolveAtlasPlanKernel(opts);
+  const explicitPlanOption = hasAtlasPlanKernelOption(opts);
 
   const pages = [];
   const glyphs = new Map();
@@ -2034,8 +1977,12 @@ export function createGlyphAtlas(options = {}) {
       let desc;
       try {
         desc = typeof factoryOrDescriptor === 'function' ? factoryOrDescriptor(key) : factoryOrDescriptor;
-      } catch (_e) {
-        return fail(ATLAS_ADD_ERROR.INVALID_GLYPH, 'ensureGlyph factory failed');
+      } catch (cause) {
+        throw new FontCoreAdapterError(
+          `glyph-atlas: ensureGlyph factory failed: ${safeString(cause && cause.message) ?? 'unknown error'}`,
+          FONT_CORE_ERROR.INVALID_ARGUMENT,
+          { cause },
+        );
       }
       if (!desc || typeof desc !== 'object') return fail(ATLAS_ADD_ERROR.INVALID_GLYPH, 'ensureGlyph descriptor must be an object');
       const descKey = safeGet(desc, 'key');
@@ -2101,8 +2048,12 @@ export function createGlyphAtlas(options = {}) {
       let raster;
       try {
         raster = rasterize(cp, rasterFont);
-      } catch (_e) {
-        return fail(ATLAS_ADD_ERROR.INVALID_GLYPH, `rasterizeGlyph failed for codePoint ${cp}`);
+      } catch (cause) {
+        throw new FontCoreAdapterError(
+          `glyph-atlas: rasterizeGlyph failed for codePoint ${cp}: ${safeString(cause && cause.message) ?? 'unknown error'}`,
+          FONT_CORE_ERROR.EXPORT_CALL_FAILED,
+          { cause, codePoint: cp },
+        );
       }
       if (!raster || typeof raster !== 'object') {
         return fail(ATLAS_ADD_ERROR.INVALID_GLYPH, `rasterizeGlyph returned no glyph for codePoint ${cp}`);
@@ -2177,14 +2128,14 @@ export function createGlyphAtlas(options = {}) {
       const rec = lookupRecord(key);
       return rec && rec.source ? rec.source : null;
     },
-    /** 是否注入了带 atlas-plan 导出的内核规划器（缺省 false，走 JS shelf 打包）。 */
+    /** 当前是否可解析到 Rust atlas-plan 内核规划器（planGlyphs 必须有内核，绝不回退 JS）。 */
     get hasAtlasPlanKernel() {
-      return planKernel !== null;
+      return peekAtlasPlanKernel(opts, explicitPlanOption) !== null;
     },
     /**
-     * 用本图集的 maxWidth / maxHeight / padding / maxPages 规划一批新图集字形放置。
-     * 注入了 atlas-plan 内核时走 Rust 内核（fs_atlas_plan），否则走 JS shelf 打包回退；
-     * 纯规划、不修改本图集状态。返回结构与 planGlyphAtlas 一致。
+     * 用本图集的 maxWidth / maxHeight / padding / maxPages 通过 Rust fs_atlas_plan 内核规划一批新图集字形放置。
+     * 纯规划、不修改本图集状态；内核缺失（含显式 kernel: null 或未绑定 provider）时
+     * fail-closed 抛 FontCoreAdapterError（code=ATLAS_PLAN_UNAVAILABLE），绝不回退 JS shelf 打包。
      */
     planGlyphs: (glyphs) => planGlyphAtlas(
       {
@@ -2195,7 +2146,7 @@ export function createGlyphAtlas(options = {}) {
         maxPages,
         glyphs,
       },
-      { kernel: planKernel },
+      explicitPlanOption ? opts : {},
     ),
     /** 将图集页数据按契约暴露给上传层（page 对象引用保持稳定，便于脏矩形跟踪）。 */
     _pagesRef: pages,

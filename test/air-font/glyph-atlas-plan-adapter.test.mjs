@@ -1,19 +1,19 @@
-// M404 RES-1: feature-detected atlas-plan kernel wiring for the glyph atlas
-// (`planGlyphAtlas` / `createGlyphAtlas().planGlyphs`) and the canonical
+// M404 RES-1 / ADR-037: single-path Rust atlas-plan kernel wiring for
+// `planGlyphAtlas` / `createGlyphAtlas().planGlyphs` and the canonical
 // font-core adapter (`hasAtlasPlan` / `planAtlas`).
 //
 // Pins:
 //   1. a unified-core binding without the three `fs_atlas_plan*` exports is
-//      feature-detected as having no atlas-plan surface:
-//      `adapter.hasAtlasPlan === false`, `planAtlas` fails closed with
-//      `ATLAS_PLAN_UNAVAILABLE`, and `planGlyphAtlas` stays on the JS shelf
-//      packing fallback;
+//      reported as having no atlas-plan surface: `adapter.hasAtlasPlan === false`,
+//      `adapter.planAtlas` and `planGlyphAtlas` / `atlas.planGlyphs` all fail
+//      closed with `FontCoreAdapterError` code `ATLAS_PLAN_UNAVAILABLE` (no JS
+//      shelf packing fallback);
 //   2. the unified `dist` core (`crates/audit-core/dist/audit_core.wasm`)
-//      carries the atlas-plan slice exports and is detected: the adapter stages
+//      carries the atlas-plan slice exports and is bound: the adapter stages
 //      request pairs in the shared Font slot and decodes the output word
-//      layout, and `planGlyphAtlas` routes to the kernel;
-//   3. kernel vs JS fallback vs `createGlyphAtlas` / `createGlyphPageSurface`
-//      oracle parity over randomized fresh-atlas sequences (gap === padding
+//      layout, and `planGlyphAtlas` routes to the Rust kernel;
+//   3. Rust kernel vs adapter vs `createGlyphAtlas` / `createGlyphPageSurface`
+//      reference parity over randomized fresh-atlas sequences (gap === padding
 //      and arbitrary gap);
 //   4. fail-closed paths (bad requests, glyph cap, native status codes, traps,
 //      malformed output headers/records, partial export surfaces).
@@ -27,7 +27,9 @@ import {
   GLYPH_ATLAS_PLAN_BACKEND,
   createGlyphAtlas,
   detectAtlasPlanKernel,
+  getAtlasPlanKernelProvider,
   planGlyphAtlas,
+  setAtlasPlanKernelProvider,
 } from '../../src/air-font/glyph-atlas.mjs';
 import {
   FONT_CORE_ATLAS_PLAN_ABI,
@@ -54,8 +56,7 @@ function freshCoreInstance() {
 }
 
 // ABI-5 core binding with the three additive fs_atlas_plan* exports removed:
-// models a core without the atlas-plan surface (feature detection must fall
-// back to the JS shelf packing).
+// models a core without the atlas-plan surface (planning must fail closed).
 function coreWithoutAtlasPlan() {
   const instance = freshCoreInstance();
   const exportsTable = {};
@@ -79,6 +80,10 @@ function expectAdapterError(fn, code, check = () => {}) {
   assert.equal(caught.errorCode, code);
   check(caught);
   return caught;
+}
+
+function expectPlanUnavailable(fn, check = () => {}) {
+  return expectAdapterError(fn, FONT_CORE_ERROR.ATLAS_PLAN_UNAVAILABLE, check);
 }
 
 // Minimal mock binding: the 15 required fs_* exports plus the 3 optional
@@ -249,7 +254,7 @@ function assertPlanMatchesOracle(result, oracle, label) {
 // Feature detection
 // ---------------------------------------------------------------------------
 
-test('a core without the atlas-plan surface: adapter and glyph-atlas stay on the JS fallback', () => {
+test('a core without the atlas-plan surface: adapter and glyph-atlas fail closed with ATLAS_PLAN_UNAVAILABLE', () => {
   const mod = CORE_MODULE;
   assert.equal(WebAssembly.Module.imports(mod).length, 0);
   const binding = coreWithoutAtlasPlan();
@@ -278,13 +283,18 @@ test('a core without the atlas-plan surface: adapter and glyph-atlas stay on the
   assert.equal(detectAtlasPlanKernel({}), null);
   assert.equal(detectAtlasPlanKernel(null), null);
 
-  const kernelAttempt = planGlyphAtlas(request, { adapter });
-  const fallback = planGlyphAtlas(request);
-  assert.equal(kernelAttempt.backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
-  assert.equal(fallback.backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
-  assert.deepEqual(kernelAttempt, fallback);
-  assert.deepEqual(planGlyphAtlas(request, { exports: instance.exports }), fallback);
-  assert.equal(planGlyphAtlas(request, { adapter }).backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
+  const initialProvider = getAtlasPlanKernelProvider();
+  try {
+    setAtlasPlanKernelProvider(null);
+    expectPlanUnavailable(() => planGlyphAtlas(request));
+    expectPlanUnavailable(() => planGlyphAtlas(request, { adapter }));
+    expectPlanUnavailable(() => planGlyphAtlas(request, { exports: instance.exports }));
+    expectPlanUnavailable(() => planGlyphAtlas(request, { instance: binding }));
+    expectPlanUnavailable(() => planGlyphAtlas(request, { kernel: null }));
+    expectPlanUnavailable(() => planGlyphAtlas(request, { kernel: {} }));
+  } finally {
+    setAtlasPlanKernelProvider(initialProvider);
+  }
 });
 
 test('unified dist core is detected: adapter exposes planAtlas and stages/decodes the ABI words', () => {
@@ -343,12 +353,10 @@ test('unified dist core is detected: adapter exposes planAtlas and stages/decode
   // Feature detection through the adapter routes planGlyphAtlas to the kernel.
   const viaAdapter = planGlyphAtlas(request, { adapter });
   const viaKernel = planGlyphAtlas(request, { kernel: createAtlasPlanKernel(instance) });
-  const jsFallback = planGlyphAtlas(request);
   assert.equal(viaAdapter.backend, GLYPH_ATLAS_PLAN_BACKEND.KERNEL);
   assert.equal(viaKernel.backend, GLYPH_ATLAS_PLAN_BACKEND.KERNEL);
-  assert.equal(jsFallback.backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
   assert.deepEqual(viaAdapter, viaKernel);
-  assert.deepEqual(viaAdapter, jsFallback);
+  assert.deepEqual(viaAdapter, adapter.planAtlas(request));
   assert.equal(detectAtlasPlanKernel(instance).plan(request).placedCount, 2);
   assert.equal(detectAtlasPlanKernel(instance.exports).plan(request).placedCount, 2);
   assert.equal(detectAtlasPlanKernel(adapter).plan(request).placedCount, 2);
@@ -358,7 +366,7 @@ test('unified dist core is detected: adapter exposes planAtlas and stages/decode
 // Kernel vs JS fallback vs oracle parity
 // ---------------------------------------------------------------------------
 
-test('planGlyphAtlas kernel matches the JS fallback and the createGlyphAtlas oracle (gap === padding)', () => {
+test('planGlyphAtlas Rust kernel matches adapter.planAtlas and the createGlyphAtlas reference (gap === padding)', () => {
   const configs = [
     { pageWidth: 32, pageHeight: 32, padding: 1, maxPages: 1, seed: 0x4041 },
     { pageWidth: 64, pageHeight: 48, padding: 2, maxPages: 3, seed: 0x4042 },
@@ -367,7 +375,9 @@ test('planGlyphAtlas kernel matches the JS fallback and the createGlyphAtlas ora
     { pageWidth: 128, pageHeight: 64, padding: 2, maxPages: 2, seed: 0x4045 },
     { pageWidth: 24, pageHeight: 20, padding: 0, maxPages: 3, seed: 0x4046 },
   ];
-  const kernel = createAtlasPlanKernel(freshCoreInstance());
+  const instance = freshCoreInstance();
+  const kernel = createAtlasPlanKernel(instance);
+  const adapter = createFontCoreAdapter(freshCoreInstance());
   for (const config of configs) {
     const rng = makeRng(config.seed);
     const sizes = randomSizes(rng, config.pageWidth, config.pageHeight, 200);
@@ -381,12 +391,12 @@ test('planGlyphAtlas kernel matches the JS fallback and the createGlyphAtlas ora
     };
     const oracle = runJsAtlasOracle(config, sizes);
     const kernelResult = planGlyphAtlas(request, { kernel });
-    const jsResult = planGlyphAtlas(request);
+    const adapterResult = planGlyphAtlas(request, { adapter });
     assert.equal(kernelResult.backend, GLYPH_ATLAS_PLAN_BACKEND.KERNEL);
-    assert.equal(jsResult.backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
-    assert.deepEqual(kernelResult, jsResult, `seed 0x${config.seed.toString(16)}: kernel vs JS fallback`);
+    assert.equal(adapterResult.backend, GLYPH_ATLAS_PLAN_BACKEND.KERNEL);
+    assert.deepEqual(kernelResult, adapterResult, `seed 0x${config.seed.toString(16)}: kernel vs adapter`);
     assertPlanMatchesOracle(kernelResult, oracle, `kernel seed 0x${config.seed.toString(16)}`);
-    assertPlanMatchesOracle(jsResult, oracle, `js seed 0x${config.seed.toString(16)}`);
+    assertPlanMatchesOracle(adapterResult, oracle, `adapter seed 0x${config.seed.toString(16)}`);
     assert.ok(kernelResult.placedCount > 0, 'fixture placed glyphs');
     assert.ok(kernelResult.failedCount > 0, 'fixture exercised overflow/oversize failures');
     // `backend` is non-enumerable: the plan shape stays the canonical 6 keys.
@@ -394,7 +404,7 @@ test('planGlyphAtlas kernel matches the JS fallback and the createGlyphAtlas ora
   }
 });
 
-test('planGlyphAtlas kernel matches the JS fallback for arbitrary gap (kernel-only parameter)', () => {
+test('planGlyphAtlas kernel matches the canonical page-surface reference for arbitrary gap (kernel-only parameter)', () => {
   const cases = [
     { pageWidth: 64, pageHeight: 48, padding: 2, gap: 0, maxPages: 1, seed: 0x4051 },
     { pageWidth: 48, pageHeight: 32, padding: 1, gap: 3, maxPages: 1, seed: 0x4052 },
@@ -413,10 +423,9 @@ test('planGlyphAtlas kernel matches the JS fallback for arbitrary gap (kernel-on
       glyphs: sizes,
     };
     const kernelResult = planGlyphAtlas(request, { kernel });
-    const jsResult = planGlyphAtlas(request);
+    const adapterResult = planGlyphAtlas(request, { kernel: createFontCoreAdapter(freshCoreInstance()) });
     assert.equal(kernelResult.backend, GLYPH_ATLAS_PLAN_BACKEND.KERNEL);
-    assert.equal(jsResult.backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
-    assert.deepEqual(kernelResult, jsResult, `gap ${spec.gap}: kernel vs JS fallback`);
+    assert.deepEqual(kernelResult, adapterResult, `gap ${spec.gap}: kernel vs adapter`);
 
     // Single-page oracle: canonical page-surface shelf allocator with explicit gap.
     const reference = createGlyphPageSurface({
@@ -456,11 +465,12 @@ test('planGlyphAtlas kernel matches the JS fallback for arbitrary gap (kernel-on
 
 test('planGlyphAtlas edge cases match the oracle (zero-size, oversized padding, exact fit, empty)', () => {
   const kernel = createAtlasPlanKernel(freshCoreInstance());
+  const adapter = createFontCoreAdapter(freshCoreInstance());
   const check = (config, sizes, label) => {
     const request = { ...config, gap: config.padding, glyphs: sizes };
     const kernelResult = planGlyphAtlas(request, { kernel });
-    const jsResult = planGlyphAtlas(request);
-    assert.deepEqual(kernelResult, jsResult, `${label}: kernel vs JS fallback`);
+    const adapterResult = planGlyphAtlas(request, { adapter });
+    assert.deepEqual(kernelResult, adapterResult, `${label}: kernel vs adapter`);
     assertPlanMatchesOracle(kernelResult, runJsAtlasOracle(config, sizes), label);
     return kernelResult;
   };
@@ -636,7 +646,7 @@ test('adapter planAtlas maps native failures, traps and malformed output to type
   expectAdapterError(() => createFontCoreAdapter(outOfBounds).planAtlas(valid), FONT_CORE_ERROR.MEMORY_OUT_OF_BOUNDS);
 });
 
-test('partial or hostile atlas-plan export surfaces are feature-detected as unavailable (JS fallback)', () => {
+test('partial or hostile atlas-plan export surfaces fail closed with ATLAS_PLAN_UNAVAILABLE', () => {
   const valid = { pageWidth: 16, pageHeight: 16, padding: 1, gap: 1, maxPages: 1, glyphs: [[4, 4]] };
   for (const omitted of FONT_CORE_ATLAS_PLAN_FUNCTIONS) {
     const mock = makeAtlasPlanMock({ omit: [omitted], outputWords: [1, 1, 0, 0, 1, 1, 0, 6, 1, 4] });
@@ -646,9 +656,8 @@ test('partial or hostile atlas-plan export surfaces are feature-detected as unav
     expectAdapterError(() => adapter.planAtlas(valid), FONT_CORE_ERROR.ATLAS_PLAN_UNAVAILABLE, (error) => {
       assert.deepEqual([...error.missing], [omitted]);
     });
-    const plan = planGlyphAtlas(valid, { exports: mock.exports });
-    assert.equal(plan.backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
-    assert.equal(plan.placedCount, 1);
+    expectPlanUnavailable(() => planGlyphAtlas(valid, { exports: mock.exports }));
+    expectPlanUnavailable(() => planGlyphAtlas(valid, { adapter }));
     assert.equal(detectAtlasPlanKernel(mock.exports), null);
   }
 
@@ -703,9 +712,9 @@ test('planGlyphAtlas rejects malformed requests, kernels and kernel results fail
   );
   assert.equal(kernelCalls, 0);
 
-  // Explicitly injected kernel must be a valid kernel surface.
+  // Explicitly injected kernel must be a valid kernel surface (typed fail-closed error).
   for (const bad of [{}, { plan: 1 }, 'kernel', 42]) {
-    assert.throws(() => planGlyphAtlas(valid, { kernel: bad }), TypeError);
+    assert.throws(() => planGlyphAtlas(valid, { kernel: bad }), FontCoreAdapterError);
   }
 
   // Function kernels are accepted.
@@ -740,7 +749,7 @@ test('planGlyphAtlas rejects malformed requests, kernels and kernel results fail
   }
 });
 
-test('createGlyphAtlas feature-detects an injected kernel and keeps the JS default path intact', () => {
+test('createGlyphAtlas planGlyphs requires the Rust kernel and fails closed without one', () => {
   const profileAdapter = createFontCoreAdapter(freshCoreInstance());
   const defaultAdapter = createFontCoreAdapter(coreWithoutAtlasPlan());
 
@@ -748,14 +757,21 @@ test('createGlyphAtlas feature-detects an injected kernel and keeps the JS defau
   const config = { maxWidth: 32, maxHeight: 32, padding: 1, maxPages: 2 };
   const oracle = runJsAtlasOracle({ pageWidth: 32, pageHeight: 32, padding: 1, maxPages: 2 }, sizes);
 
-  // Default atlas: no kernel surface, planGlyphs stays on the JS fallback.
-  const plain = createGlyphAtlas(config);
-  assert.equal(plain.hasAtlasPlanKernel, false);
-  const plainPlan = plain.planGlyphs(sizes);
-  assert.equal(plainPlan.backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
-  assertPlanMatchesOracle(plainPlan, oracle, 'default atlas JS fallback');
-  assert.equal(plain.pageCount, 0, 'planGlyphs does not mutate the atlas');
-  assert.equal(plain.size, 0);
+  // Default atlas with no provider bound: planGlyphs fails closed, never runs JS shelf packing.
+  const initialProvider = getAtlasPlanKernelProvider();
+  let plainPlan;
+  try {
+    setAtlasPlanKernelProvider(null);
+    const plain = createGlyphAtlas(config);
+    assert.equal(plain.hasAtlasPlanKernel, false);
+    expectPlanUnavailable(() => plain.planGlyphs(sizes));
+    assert.equal(plain.pageCount, 0, 'failed planGlyphs does not mutate the atlas');
+    assert.equal(plain.size, 0);
+    assert.throws(() => plain.planGlyphs('nope'), TypeError);
+    assert.throws(() => plain.planGlyphs([[4, 4.5]]), RangeError);
+  } finally {
+    setAtlasPlanKernelProvider(initialProvider);
+  }
 
   // Kernel-injected atlas routes planGlyphs to the Rust planner.
   const withKernel = createGlyphAtlas({ ...config, kernel: createAtlasPlanKernel(freshCoreInstance()) });
@@ -763,20 +779,27 @@ test('createGlyphAtlas feature-detects an injected kernel and keeps the JS defau
   const kernelPlan = withKernel.planGlyphs(sizes);
   assert.equal(kernelPlan.backend, GLYPH_ATLAS_PLAN_BACKEND.KERNEL);
   assertPlanMatchesOracle(kernelPlan, oracle, 'kernel atlas planGlyphs');
-  assert.deepEqual(kernelPlan, plainPlan, 'kernel and JS fallback plans agree');
   assert.equal(withKernel.pageCount, 0, 'planGlyphs does not mutate the atlas');
   assert.equal(withKernel.size, 0);
+  plainPlan = kernelPlan;
 
-  // Adapter injection is feature-detected the same way.
+  // Adapter injection requires hasAtlasPlan === true; otherwise fail closed at planGlyphs.
   const withAdapter = createGlyphAtlas({ ...config, adapter: profileAdapter });
   assert.equal(withAdapter.hasAtlasPlanKernel, true);
   assert.equal(withAdapter.planGlyphs(sizes).backend, GLYPH_ATLAS_PLAN_BACKEND.KERNEL);
   const withDefaultAdapter = createGlyphAtlas({ ...config, adapter: defaultAdapter });
   assert.equal(withDefaultAdapter.hasAtlasPlanKernel, false);
-  assert.equal(withDefaultAdapter.planGlyphs(sizes).backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
-  assert.deepEqual(withDefaultAdapter.planGlyphs(sizes), plainPlan);
+  expectPlanUnavailable(() => withDefaultAdapter.planGlyphs(sizes));
+  assert.throws(() => withDefaultAdapter.planGlyphs('nope'), TypeError);
+  assert.throws(() => withDefaultAdapter.planGlyphs([[4, 4.5]]), RangeError);
+  assert.deepEqual(plainPlan, kernelPlan);
 
-  // The atlas stateful JS path is unchanged: addGlyph still shelf-packs in JS.
+  // Explicit kernel: null never opts into JS fallback: planGlyphs fails closed.
+  const nullKernelAtlas = createGlyphAtlas({ ...config, kernel: null });
+  assert.equal(nullKernelAtlas.hasAtlasPlanKernel, false);
+  expectPlanUnavailable(() => nullKernelAtlas.planGlyphs(sizes));
+
+  // The stateful addGlyph storage path is unchanged.
   const live = createGlyphAtlas({ ...config, kernel: createAtlasPlanKernel(freshCoreInstance()) });
   const first = live.addGlyph({ key: 'a', width: 10, height: 10 });
   assert.equal(first.pageIndex, 0);
@@ -784,10 +807,6 @@ test('createGlyphAtlas feature-detects an injected kernel and keeps the JS defau
   assert.equal(first.y, 1);
   assert.equal(live.pageCount, 1);
   assert.equal(live.size, 1);
-
-  // Invalid glyph lists fail closed on planGlyphs too.
-  assert.throws(() => plain.planGlyphs('nope'), TypeError);
-  assert.throws(() => plain.planGlyphs([[4, 4.5]]), RangeError);
 });
 
 test('glyph-atlas and adapter expose the optional atlas-plan ABI constants', () => {
