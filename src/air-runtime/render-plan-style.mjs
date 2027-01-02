@@ -2031,6 +2031,7 @@ export function selectionFlagsForRun(run, node) {
   let anyFlag = false;
   const flags = new Array(count);
   for (let i = 0; i < count; i += 1) {
+    if (!(i in glyphs)) continue;
     const flag = selectionFlagOf(glyphs[i]);
     if (flag !== undefined) anyFlag = true;
     flags[i] = flag === true;
@@ -2051,7 +2052,9 @@ export function selectionFlagsForRun(run, node) {
     }
     if (runRanges.length > 0) {
       const outFlags = new Array(count);
-      for (let i = 0; i < count; i += 1) outFlags[i] = false;
+      for (let i = 0; i < count; i += 1) {
+        if (i in glyphs) outFlags[i] = false;
+      }
       for (let r = 0; r < runRanges.length; r += 1) {
         const one = runRanges[r];
         const end = Math.min(one.end, count);
@@ -2069,16 +2072,20 @@ export function selectionFlagsForRun(run, node) {
     range = null;
     wholeRun = false;
   }
-  const fillValue = wholeRun ? true : false;
   if (wholeRun || !range) {
+    const fillValue = wholeRun ? true : false;
     const outFlags = new Array(count);
-    for (let i = 0; i < count; i += 1) outFlags[i] = fillValue;
+    for (let i = 0; i < count; i += 1) {
+      if (i in glyphs) outFlags[i] = fillValue;
+    }
     return outFlags;
   }
   const start = range.start;
   const end = range.end;
   const outFlags = new Array(count);
-  for (let i = 0; i < count; i += 1) outFlags[i] = i >= start && i < end;
+  for (let i = 0; i < count; i += 1) {
+    if (i in glyphs) outFlags[i] = i >= start && i < end;
+  }
   return outFlags;
 }
 
@@ -2087,9 +2094,9 @@ export function selectionFlagsForRun(run, node) {
 export function selectionSegmentsForRun(run, flags) {
   const glyphs = run && Array.isArray(run.glyphs) ? run.glyphs : [];
   const segments = [];
-  if (!flags) return segments;
   for (let i = 0; i < glyphs.length; i += 1) {
-    if (!flags[i] || !(i in glyphs)) continue;
+    if (!(i in glyphs)) continue;
+    if (!flags || !flags[i]) continue;
     const glyph = glyphs[i];
     const rect = glyph.rect;
     const last = segments.length > 0 ? segments[segments.length - 1] : null;
@@ -3927,11 +3934,9 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
     throw createGlyphsUnavailableError(`${unpaintable} visible text glyph(s) have no explicit atlas UVs/texture page; supply emitGlyphQuads with a glyph atlas or explicit UV/page glyphs`);
   }
   if (glyphs.length === 0) return [];
-  const visualTextRaw = raw.visualText;
-  const rawTextValue = visualTextRaw !== undefined ? visualTextRaw : raw.text;
-  const text = typeof visualTextRaw === 'string'
-    ? visualTextRaw
-    : (typeof rawTextValue === 'string' ? rawTextValue : (typeof node.textContent === 'string' ? node.textContent : ''));
+  const text = typeof raw.visualText === 'string'
+    ? raw.visualText
+    : (typeof raw.text === 'string' ? raw.text : (typeof node.textContent === 'string' ? node.textContent : ''));
   const bounds = boundsOfGlyphs(glyphs);
   const width = boxWidth > 0 ? boxWidth : (bounds ? bounds.w : 1);
   const height = boxHeight > 0 ? boxHeight : (bounds ? bounds.h : 1);

@@ -682,6 +682,85 @@ test('seeded differential fuzz across hot loops matches baseline bit-for-bit and
   assert.deepStrictEqual(optSeq, baseSeq, "value-core kernel call sequence and totals unchanged");
 });
 
+test('review r1 edge parity: visualText non-string fallback chain and sparse glyphs hole preservation', () => {
+  const mkLinesRaw = (visualText, text, includeText) => {
+    const raw = {
+      lines: [{ y: 0, height: 14, glyphs: [{ x: 0, advancePx: 8, codePoint: 65, uvs: [0, 0, 1, 1], textureRef: 0 }] }],
+      visualText,
+    };
+    if (includeText) raw.text = text;
+    return raw;
+  };
+  const fallbackNodes = [{ textContent: 'NODE_TC' }, {}];
+  for (const node of fallbackNodes) {
+    for (const [visualText, expectedWithText] of [
+      [null, 'hello world'],
+      [0, 'hello world'],
+      [false, 'hello world'],
+      ['', ''],
+      [undefined, 'hello world'],
+      ['visual', 'visual'],
+    ]) {
+      const withText = compareCall('lines visualText with raw.text', 'normalizeTextRuns', () => [
+        node,
+        mkLinesRaw(visualText, 'hello world', true),
+        { x: 0, y: 0, w: 100, h: 30 },
+      ]);
+      assert.equal(withText[0].text, expectedWithText);
+      assert.deepStrictEqual(Object.keys(withText[0]), Object.keys(baseline.normalizeTextRuns(node, mkLinesRaw(visualText, 'hello world', true), { x: 0, y: 0, w: 100, h: 30 })[0]));
+
+      const withoutText = compareCall('lines visualText without raw.text', 'normalizeTextRuns', () => [
+        node,
+        mkLinesRaw(visualText, undefined, false),
+        { x: 0, y: 0, w: 100, h: 30 },
+      ]);
+      const expectedFallback = typeof visualText === 'string' ? visualText : (typeof node.textContent === 'string' ? node.textContent : '');
+      assert.equal(withoutText[0].text, expectedFallback);
+
+      for (const rawTextVal of [0, false, null, ['arr']]) {
+        compareCall('lines raw.text non-string fallback', 'normalizeTextRuns', () => [
+          node,
+          mkLinesRaw(visualText, rawTextVal, true),
+          undefined,
+        ]);
+      }
+    }
+  }
+
+  const g0 = { rect: { x: 0, y: 0, w: 8, h: 12 } };
+  const g2 = { rect: { x: 16, y: 0, w: 8, h: 12 } };
+  const sparseRuns = [];
+  for (const makeGlyphs of [
+    () => new Array(3),
+    () => [g0, , g2],
+    () => [, { selected: true }, ,],
+    () => { const a = [,]; a[2] = { isSelected: 'true' }; return a; },
+  ]) {
+    sparseRuns.push(
+      { glyphs: makeGlyphs() },
+      { glyphs: makeGlyphs(), selectionRange: [0, 2] },
+      { glyphs: makeGlyphs(), selectionRange: [0, 3] },
+      { glyphs: makeGlyphs(), selectionRange: [1, 2] },
+      { glyphs: makeGlyphs(), selectionRanges: [[0, 1], [2, 3]] },
+      { glyphs: makeGlyphs(), selected: true },
+      { glyphs: makeGlyphs(), selection: 'true' },
+    );
+  }
+  for (let i = 0; i < sparseRuns.length; i += 1) {
+    for (const node of [undefined, null, {}, { selectionRange: [0, 3] }, { selectionRange: [0, 1] }, { selected: true }, { selection: true }]) {
+      const actual = optimized.selectionFlagsForRun(sparseRuns[i], node);
+      const expected = baseline.selectionFlagsForRun(sparseRuns[i], node);
+      assert.deepStrictEqual(actual, expected, `sparse flags[${i}] deepStrictEqual`);
+      assert.deepStrictEqual(Object.keys(actual), Object.keys(expected), `sparse flags[${i}] Object.keys`);
+      assert.equal(actual.length, expected.length);
+
+      for (const flagsArg of [actual, expected, [true, true, true], [false, true, false], null, undefined]) {
+        compareCall(`sparse segments[${i}]`, 'selectionSegmentsForRun', () => [sparseRuns[i], flagsArg]);
+      }
+    }
+  }
+});
+
 test('mutation negative controls: comparator rejects field, bit-level and byte-level drift', () => {
   const input = { fontSize: 16, borderWidths: [1, 2, 3, 4], color: [0.25, 0.5, 0.75, 1], paddingWidths: [2, 2, 2, 2] };
   const expected = baseline.normalizeStyle(input);
