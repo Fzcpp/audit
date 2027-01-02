@@ -125,7 +125,7 @@
  * consumers keep their metadata. Never mutates the input; kernel faults throw
  * `ClipPathKernelError` rather than painting unclipped geometry.
  *
- * Hit-test / scissor helpers for resolved shapes (pure, never throwing):
+ * Hit-test / scissor helpers for resolved shapes (pure):
  *   - `clipShapeBounds(shape)` -> exact `{ x, y, w, h }` bounding rect or
  *     `null` for empty/invalid shapes. This is the correct rectangular
  *     scissor companion for rect-like shapes; the renderer itself consumes
@@ -136,6 +136,8 @@
  *     honoring polygon fill rules (`nonzero` winding / `evenodd` ray cast),
  *     inset rects with elliptical rounded corners, circles and ellipses.
  *     Boundary points count as inside; invalid shapes/points return false.
+ *     Both helpers throw `ClipPathError` (`code: 'CLIP_PATH_ERROR'`, `cause`)
+ *     when a getter on `shape` throws (ADR-037: never swallowed to null/false).
  *   - `resolveClipPathString(text, box, ctx)` -> parse + resolve in one go.
  *   - `ctx.vars` (`{ '--cut': '12px' }` or a `Map`) substitutes `var()`
  *     references in the declaration before parsing/resolving, so a game
@@ -161,34 +163,28 @@
  * `air_render_*` build session). `configureClipPathKernel(source)` installs
  * the kernel-backed resolver.
  *
- * M550 kernel-first routing:
+ * M550 / ADR-037 kernel-first routing:
  *   - unconfigured (`clearClipPathKernel()` / bare unit tests): the pure JS
- *     oracle body resolves every shape and never throws;
+ *     oracle body resolves every shape; host getter/proxy faults propagate
+ *     as typed `ClipPathError` (`code: 'CLIP_PATH_ERROR'`, `cause`);
  *   - configured: `resolveClipPathForBox` (and `resolveClipPathString` /
  *     `attachResolvedClipPath` through it) resolves through the installed
  *     adapter's `resolveClipPath`. A valid kernel shape (validated by
  *     `sanitizeKernelClipShape`) is returned directly, never recomputed in JS;
- *   - kernel errors NEVER fall back to JS: any throw from
- *     `adapter.resolveClipPath` (except an explicit unsupported-input signal
- *     or explicit empty signal) and any malformed non-null kernel shape fails
- *     closed by throwing a typed `ClipPathKernelError` (`code:
- *     'CLIP_PATH_KERNEL_ERROR'`). `attachResolvedClipPath`,
- *     `resolveClipPathString` and inherit chains propagate these faults
- *     instead of returning `extras` / `null` / unclipped paint;
- *   - JS fallback is restricted to records outside UST1 kernel coverage
- *     (`kernelUncoveredReasonForRecord` checked before the kernel call for
- *     the built-in `kernelFirst` adapter, or signaled via
- *     `code: 'CLIP_PATH_UNSUPPORTED_INPUT'`): non-affine `min()`/`max()`/
- *     `clamp()` calc expressions, ellipse `closest-corner` / `farthest-corner`
- *     per-axis radii (kernel uses a single hypot distance for both axes),
- *     and input domains outside the kernel's f32 / UST1 / context limits.
- *     Calc radii/round values with `pct === 0 && px < 0` encode as `0px`
- *     (matching the CSS radius clamp to 0) and other negative-capable
- *     affine radii encode as UST1 `linear` (kernel clamps resolved radii
- *     to `>= 0` per axis base like the JS oracle).
- *     For non-`kernelFirst` prebuilt adapters, JS runs on an explicit
- *     unsupported-input signal or on a `null` return for an uncovered
- *     record; a `null` return on a covered record stays `null`.
+ *   - kernel errors NEVER fall back to JS or unclipped paint: any non-fault
+ *     throw from `adapter.resolveClipPath` is wrapped as a typed
+ *     `ClipPathKernelError` (`code: 'CLIP_PATH_KERNEL_ERROR'`, `cause`), and
+ *     any malformed non-null kernel shape throws `ClipPathKernelError`.
+ *     `attachResolvedClipPath`, `resolveClipPathString` and inherit chains
+ *     propagate these faults instead of returning `extras` / `null`;
+ *   - JS oracle resolution is restricted to the unconfigured path and
+ *     pre-kernel coverage diversion (`kernelUncoveredReasonForRecord`
+ *     checked before the kernel call for `kernelFirst` adapters): non-affine
+ *     `min()`/`max()`/`clamp()` calc expressions, ellipse `closest-corner` /
+ *     `farthest-corner` per-axis radii (kernel uses a single hypot distance
+ *     for both axes), and input domains outside the kernel's f32 / UST1 /
+ *     context limits. Once an adapter is called, a `null` return always
+ *     stays `null` and an adapter throw never triggers JS resolution.
  *
  * M450: `src/air-assembly/assembly.mjs` calls `configureClipPathKernel` with
  * the validated unified core binding when the core exposes the abi-v8 clip
@@ -225,8 +221,30 @@ export const CLIP_GEOMETRY_BOXES = Object.freeze([
 
 const GEOMETRY_BOX_SET = new Set(CLIP_GEOMETRY_BOXES);
 
-function rethrowValueCoreAdapterError(error) {
-  if (error instanceof ValueCoreAdapterError) throw error;
+const CLIP_PATH_ERROR_CODE = 'CLIP_PATH_ERROR';
+
+function makeClipPathError(reason, cause) {
+  if (cause instanceof ValueCoreAdapterError || isKernelFaultError(cause)) throw cause;
+  if (cause && typeof cause === 'object' && cause.code === CLIP_PATH_ERROR_CODE) return cause;
+  const suffix = cause && typeof cause.message === 'string' && cause.message ? `: ${cause.message}` : '';
+  const error = new Error(`CLIP_PATH_FAULT:${String(reason)}${suffix}`, { cause });
+  error.name = 'ClipPathError';
+  error.code = CLIP_PATH_ERROR_CODE;
+  error.reason = reason;
+  return error;
+}
+
+function readProp(obj, key) {
+  return obj[key];
+}
+
+function isArray(value) {
+  return Array.isArray(value);
+}
+
+function arrayLength(value) {
+  const n = value.length;
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
 }
 
 // Every clip-path grammar/resolution step (parse, box resolution, calc
@@ -261,14 +279,6 @@ function evaluateCalc(text, ctx) {
   return requireValueCoreAdapter('evaluateCalc').evaluateCalc(text, ctx);
 }
 
-function safeGet(obj, key) {
-  try {
-    return { ok: true, value: obj[key] };
-  } catch {
-    return { ok: false, value: undefined };
-  }
-}
-
 function finiteNumber(value) {
   // M62: numeric fast path — the overwhelmingly common caller shape is an
   // already-numeric length/coordinate. `typeof` is checked first so the
@@ -281,35 +291,13 @@ function finiteNumber(value) {
   return Number.isFinite(n) ? n : null;
 }
 
-// Hostile-input discipline for array reads: `Array.isArray` throws on revoked
-// proxies and indexed getters can throw per entry.
-function safeIsArray(value) {
-  try {
-    return Array.isArray(value);
-  } catch {
-    return false;
-  }
-}
-
-function safeLength(value) {
-  try {
-    const n = value.length;
-    return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
-  } catch {
-    return null;
-  }
-}
-
 function normalizeBox(box) {
-  if (!box || typeof box !== 'object') return null;
+  if (!box || typeof box !== 'object' || isArray(box)) return null;
   const read = (primary, fallback) => {
-    const first = safeGet(box, primary);
-    if (!first.ok) return null;
-    if (first.value !== undefined && first.value !== null) return finiteNumber(first.value);
+    const first = box[primary];
+    if (first !== undefined && first !== null) return finiteNumber(first);
     if (fallback === null) return null;
-    const second = safeGet(box, fallback);
-    if (!second.ok) return null;
-    return finiteNumber(second.value);
+    return finiteNumber(box[fallback]);
   };
   const x = read('x', 'left');
   const y = read('y', 'top');
@@ -350,13 +338,11 @@ function normalizeContainment(points, vertexMax, px, py) {
   };
 }
 
-// One inset side from a px insets record; missing/invalid sides count as 0
-// (a partially-known inset record degrades to the border box, never throws).
+// One inset side from a px insets record; missing sides count as 0 per CSS
+// box shorthand defaults; throwing getters propagate.
 function insetSide(insets, side) {
   if (!insets || typeof insets !== 'object') return 0;
-  const res = safeGet(insets, side);
-  if (!res.ok) return 0;
-  const n = finiteNumber(res.value);
+  const n = finiteNumber(insets[side]);
   return n !== null && n > 0 ? n : 0;
 }
 
@@ -379,9 +365,9 @@ function insetBox(box, insets) {
 // fill/stroke bbox geometry here and fail closed to `null` in both the JS oracle
 // and the kernel path (never silently approximated to a different box).
 function computeReferenceBoxPlan(clipPath, borderBox, ctx, box = null) {
-  const overrideRes = safeGet(ctx, 'referenceBox');
-  if (overrideRes.ok && overrideRes.value) {
-    const explicit = normalizeBox(overrideRes.value);
+  const override = ctx === null || ctx === undefined ? undefined : readProp(ctx, 'referenceBox');
+  if (override) {
+    const explicit = normalizeBox(override);
     if (explicit !== null) {
       return {
         kind: CLIP_PATH_KERNEL_REFBOX_KIND.BORDER_BOX,
@@ -392,9 +378,8 @@ function computeReferenceBoxPlan(clipPath, borderBox, ctx, box = null) {
       };
     }
   }
-  const refBox = safeGet(clipPath, 'refBox');
-  if (!refBox.ok) return null;
-  const keyword = typeof refBox.value === 'string' ? refBox.value.trim().toLowerCase() : '';
+  const refBox = clipPath === null || clipPath === undefined ? undefined : readProp(clipPath, 'refBox');
+  const keyword = typeof refBox === 'string' ? refBox.trim().toLowerCase() : '';
   if (keyword === '' || keyword === 'border-box'
     || (keyword !== 'padding-box' && keyword !== 'content-box'
       && keyword !== 'fill-box' && keyword !== 'stroke-box')) {
@@ -460,37 +445,33 @@ function resolveReferenceBox(clipPath, borderBox, ctx, box = null) {
 }
 
 function isInsetsGroup(value) {
-  if (!value || typeof value !== 'object' || safeIsArray(value)) return false;
+  if (!value || typeof value !== 'object' || isArray(value)) return false;
   for (const side of ['top', 'right', 'bottom', 'left']) {
-    const res = safeGet(value, side);
-    if (!res.ok || res.value === undefined) return false;
+    if (value[side] === undefined) return false;
   }
   return true;
 }
 
 function isReferenceInsets(value) {
   if (!value || typeof value !== 'object') return false;
-  const border = safeGet(value, 'border');
-  const padding = safeGet(value, 'padding');
-  return border.ok && padding.ok && isInsetsGroup(border.value) && isInsetsGroup(padding.value);
+  return isInsetsGroup(value.border) && isInsetsGroup(value.padding);
 }
 
 function readPxPair(obj, prefix, unitSuffix, valueSuffix) {
-  const unitRes = safeGet(obj, `${prefix}${unitSuffix}`);
-  const valueRes = safeGet(obj, `${prefix}${valueSuffix}`);
-  if (!unitRes.ok || !valueRes.ok) return null;
-  if (unitRes.value !== undefined && unitRes.value !== null && unitRes.value !== 'px' && unitRes.value !== 1) {
+  const unit = obj[`${prefix}${unitSuffix}`];
+  const value = obj[`${prefix}${valueSuffix}`];
+  if (unit !== undefined && unit !== null && unit !== 'px' && unit !== 1) {
     return null;
   }
-  return finiteNumber(valueRes.value);
+  return finiteNumber(value);
 }
 
 function readInsetsFromPair(obj, entries) {
   const out = {};
   for (const [key, prefix] of entries) {
-    const direct = safeGet(obj, key);
-    if (direct.ok && direct.value !== undefined && direct.value !== null) {
-      const n = finiteNumber(direct.value);
+    const direct = obj[key];
+    if (direct !== undefined && direct !== null) {
+      const n = finiteNumber(direct);
       if (n === null) return null;
       out[key] = n;
       continue;
@@ -517,14 +498,10 @@ const V2_F32 = new Float32Array(1);
 const V2_U32 = new Uint32Array(V2_F32.buffer);
 
 function readV2PxWord(words, unitIndex, valueIndex) {
-  try {
-    if ((words[unitIndex] >>> 0) !== 1) return 0;
-    V2_U32[0] = words[valueIndex] >>> 0;
-    const value = V2_F32[0];
-    return Number.isFinite(value) ? value : 0;
-  } catch {
-    return 0;
-  }
+  if ((words[unitIndex] >>> 0) !== 1) return 0;
+  V2_U32[0] = words[valueIndex] >>> 0;
+  const value = V2_F32[0];
+  return Number.isFinite(value) ? value : 0;
 }
 
 // Resolve border/padding insets from ctx.referenceInsets, a stamped
@@ -533,47 +510,42 @@ function readV2PxWord(words, unitIndex, valueIndex) {
 // v2 word array (`styleRecordV2` on ctx/box, 128 words).
 function referenceInsetsFrom(ctx, box) {
   if (ctx && typeof ctx === 'object') {
-    const insetsRes = safeGet(ctx, 'referenceInsets');
-    if (insetsRes.ok && isReferenceInsets(insetsRes.value)) return insetsRes.value;
+    const insets = ctx.referenceInsets;
+    if (isReferenceInsets(insets)) return insets;
   }
   const sources = [ctx, box];
   for (const source of sources) {
     if (!source || typeof source !== 'object') continue;
-    const insetsRes = safeGet(source, 'referenceInsets');
-    if (insetsRes.ok && isReferenceInsets(insetsRes.value)) return insetsRes.value;
-    const stamped = safeGet(source, 'clipReferenceInsets');
-    if (stamped.ok && isReferenceInsets(stamped.value)) return stamped.value;
-    const borderRes = safeGet(source, 'borderInsets');
-    const paddingRes = safeGet(source, 'paddingInsets');
-    if (borderRes.ok && paddingRes.ok && isInsetsGroup(borderRes.value) && isInsetsGroup(paddingRes.value)) {
-      return { border: borderRes.value, padding: paddingRes.value };
+    const insets = source.referenceInsets;
+    if (isReferenceInsets(insets)) return insets;
+    const stamped = source.clipReferenceInsets;
+    if (isReferenceInsets(stamped)) return stamped;
+    const borderVal = source.borderInsets;
+    const paddingVal = source.paddingInsets;
+    if (isInsetsGroup(borderVal) && isInsetsGroup(paddingVal)) {
+      return { border: borderVal, padding: paddingVal };
     }
-    const borderOnly = safeGet(source, 'borderInsets');
-    if (borderOnly.ok && isInsetsGroup(borderOnly.value)) {
+    if (isInsetsGroup(borderVal)) {
       return {
-        border: borderOnly.value,
+        border: borderVal,
         padding: { top: 0, right: 0, bottom: 0, left: 0 },
       };
     }
-    const bwRes = safeGet(source, 'borderWidths');
-    const pwRes = safeGet(source, 'paddingWidths');
+    const bwVal = source.borderWidths;
+    const pwVal = source.paddingWidths;
     const readQuadArray = (arr) => {
-      if (!safeIsArray(arr) || safeLength(arr) !== 4) return null;
+      if (!isArray(arr) || arrayLength(arr) !== 4) return null;
       const out = [];
       for (let i = 0; i < 4; i += 1) {
-        const v = safeGet(arr, i);
-        if (!v.ok) return null;
-        const n = finiteNumber(v.value);
+        const n = finiteNumber(arr[i]);
         if (n === null) return null;
         out.push(n);
       }
       return { top: out[0], right: out[1], bottom: out[2], left: out[3] };
     };
-    if (bwRes.ok && pwRes.ok) {
-      const border = readQuadArray(bwRes.value);
-      const padding = readQuadArray(pwRes.value);
-      if (border && padding) return { border, padding };
-    }
+    const border = readQuadArray(bwVal);
+    const padding = readQuadArray(pwVal);
+    if (border && padding) return { border, padding };
     const named = [
       ['top', 'borderTopWidth'], ['right', 'borderRightWidth'],
       ['bottom', 'borderBottomWidth'], ['left', 'borderLeftWidth'],
@@ -582,17 +554,17 @@ function referenceInsetsFrom(ctx, box) {
       ['top', 'paddingTop'], ['right', 'paddingRight'],
       ['bottom', 'paddingBottom'], ['left', 'paddingLeft'],
     ];
-    const border = readInsetsFromPair(source, named);
-    const padding = readInsetsFromPair(source, pNamed);
-    if (border && padding) return { border, padding };
+    const borderPair = readInsetsFromPair(source, named);
+    const paddingPair = readInsetsFromPair(source, pNamed);
+    if (borderPair && paddingPair) return { border: borderPair, padding: paddingPair };
 
     for (const key of ['styleRecordV2', 'styleSourceRow']) {
-      const rowRes = safeGet(source, key);
-      if (rowRes.ok && rowRes.value && typeof rowRes.value.length === 'number' && rowRes.value.length >= 43) {
+      const row = source[key];
+      if (row && typeof row.length === 'number' && row.length >= 43) {
         const borderFromRow = {};
         const paddingFromRow = {};
         for (const [field, [u, v]] of Object.entries(V2_INSET_WORDS)) {
-          const value = readV2PxWord(rowRes.value, u, v);
+          const value = readV2PxWord(row, u, v);
           if (field.startsWith('border')) borderFromRow[field.slice(6).toLowerCase()] = value;
           else paddingFromRow[field.slice(7).toLowerCase()] = value;
         }
@@ -617,9 +589,9 @@ function referenceInsetsFrom(ctx, box) {
 
 function readVarsMap(ctx) {
   if (!ctx || typeof ctx !== 'object') return null;
-  const res = safeGet(ctx, 'vars');
-  if (!res.ok || res.value === undefined || res.value === null) return null;
-  return res.value;
+  const value = ctx.vars;
+  if (value === undefined || value === null) return null;
+  return value;
 }
 
 function varsLookup(vars) {
@@ -628,20 +600,14 @@ function varsLookup(vars) {
     && typeof vars.has === 'function'
     && Object.prototype.toString.call(vars) === '[object Map]';
   if (isMap) {
-    return (name) => {
-      try {
-        return vars.has(name) ? vars.get(name) : undefined;
-      } catch {
-        return undefined;
-      }
-    };
+    return (name) => (vars.has(name) ? vars.get(name) : undefined);
   }
   // Plain object (or record-like): only string values count as definitions;
   // a non-string value is simply undefined, so a var() with a fallback still
-  // resolves and one without fails closed.
+  // resolves and one without fails closed. Throwing getters propagate.
   return (name) => {
-    const got = safeGet(vars, name);
-    return got.ok && typeof got.value === 'string' ? got.value : undefined;
+    const value = vars[name];
+    return typeof value === 'string' ? value : undefined;
   };
 }
 
@@ -666,12 +632,7 @@ function collectVarsEntries(text, lookup) {
       const name = match[0];
       if (!seen.has(name)) {
         seen.add(name);
-        let value;
-        try {
-          value = lookup(name);
-        } catch {
-          value = undefined;
-        }
+        const value = lookup(name);
         if (typeof value === 'string') {
           entries.push([name, value]);
           if (value.indexOf('--') !== -1) next.push(value);
@@ -695,12 +656,7 @@ function substituteClipVars(text, ctx) {
   // No vars map: fallbacks still resolve (an absent property uses its
   // fallback), a var() without one fails closed via resolveVars -> null.
   const entries = lookup === null ? [] : collectVarsEntries(text, lookup);
-  try {
-    return requireValueCoreAdapter('resolveVars').resolveVars(text, entries);
-  } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return null;
-  }
+  return requireValueCoreAdapter('resolveVars').resolveVars(text, entries);
 }
 
 // Substitute var() references inside a calc()/clamp()/min()/max() expression
@@ -723,16 +679,14 @@ function clipPathKeyword(clipPath) {
 
 function isInheritClipPath(clipPath) {
   if (typeof clipPath === 'string') return clipPathKeyword(clipPath) === 'inherit';
-  if (!clipPath || typeof clipPath !== 'object' || safeIsArray(clipPath)) return false;
-  const type = safeGet(clipPath, 'type');
-  if (!type.ok || typeof type.value !== 'string') return false;
-  // M88: one trim/lowercase fold serves both verdicts (previously the
-  // type string was folded twice per record probe).
-  const typeKeyword = type.value.trim().toLowerCase();
+  if (!clipPath || typeof clipPath !== 'object' || isArray(clipPath)) return false;
+  const type = clipPath.type;
+  if (typeof type !== 'string') return false;
+  const typeKeyword = type.trim().toLowerCase();
   if (typeKeyword === 'inherit') return true;
   if (typeKeyword !== 'keyword') return false;
-  const value = safeGet(clipPath, 'value');
-  return value.ok && typeof value.value === 'string' && value.value.trim().toLowerCase() === 'inherit';
+  const value = clipPath.value;
+  return typeof value === 'string' && value.trim().toLowerCase() === 'inherit';
 }
 
 // Clone already-resolved px geometry for the inherit pass-through. The shape
@@ -741,68 +695,51 @@ function isInheritClipPath(clipPath) {
 // (throwing getters), or oversized fails closed to null. The clone is a plain
 // record with only the canonical fields, so no caller mutation leaks back.
 function cloneResolvedClipShape(shape) {
-  try {
-    if (!shape || typeof shape !== 'object' || Array.isArray(shape)) return null;
-    const typeRes = safeGet(shape, 'type');
-    if (!typeRes.ok || typeof typeRes.value !== 'string') return null;
-    if (typeRes.value === 'polygon') {
-      const pointsRes = safeGet(shape, 'points');
-      if (!pointsRes.ok || !safeIsArray(pointsRes.value)) return null;
-      const count = safeLength(pointsRes.value);
-      if (count === null || count < 3 || count > MAX_RESOLVED_CLIP_POINTS) return null;
-      const fillRes = safeGet(shape, 'fillRule');
-      const fillRule = fillRes.ok && fillRes.value === 'evenodd' ? 'evenodd' : 'nonzero';
-      const points = [];
-      for (let i = 0; i < count; i += 1) {
-        const entry = safeGet(pointsRes.value, i);
-        if (!entry.ok) return null;
-        const pt = readFinitePoint(entry.value);
-        if (pt === null) return null;
-        points.push(pt);
-      }
-      return { type: 'polygon', fillRule, points };
+  if (!shape || typeof shape !== 'object' || Array.isArray(shape)) return null;
+  const type = shape.type;
+  if (typeof type !== 'string') return null;
+  if (type === 'polygon') {
+    const pointsRaw = shape.points;
+    if (!Array.isArray(pointsRaw)) return null;
+    const count = arrayLength(pointsRaw);
+    if (count === null || count < 3 || count > MAX_RESOLVED_CLIP_POINTS) return null;
+    const fillRule = shape.fillRule === 'evenodd' ? 'evenodd' : 'nonzero';
+    const points = [];
+    for (let i = 0; i < count; i += 1) {
+      const pt = readFinitePoint(pointsRaw[i]);
+      if (pt === null) return null;
+      points.push(pt);
     }
-    if (typeRes.value === 'inset') {
-      const rectRes = safeGet(shape, 'rect');
-      if (!rectRes.ok) return null;
-      const rect = readResolvedRect(rectRes.value);
-      if (rect === null || !Number.isFinite(rect.x) || !Number.isFinite(rect.y)
-        || !Number.isFinite(rect.w) || !Number.isFinite(rect.h)) return null;
-      let round = null;
-      const roundRes = safeGet(shape, 'round');
-      if (!roundRes.ok) return null;
-      if (roundRes.value !== undefined && roundRes.value !== null) {
-        const horizontal = readRoundQuad(roundRes.value, 'horizontal');
-        if (horizontal === null) return null;
-        const vertical = readRoundQuad(roundRes.value, 'vertical');
-        round = { horizontal, vertical };
-      }
-      return { type: 'inset', rect, round };
-    }
-    if (typeRes.value === 'circle') {
-      const centerRes = safeGet(shape, 'center');
-      const radiusRes = safeGet(shape, 'radius');
-      if (!centerRes.ok || !radiusRes.ok) return null;
-      const center = readFinitePoint(centerRes.value);
-      const radius = finiteNumber(radiusRes.value);
-      if (center === null || radius === null || radius < 0) return null;
-      return { type: 'circle', center, radius };
-    }
-    if (typeRes.value === 'ellipse') {
-      const centerRes = safeGet(shape, 'center');
-      const rxRes = safeGet(shape, 'radiusX');
-      const ryRes = safeGet(shape, 'radiusY');
-      if (!centerRes.ok || !rxRes.ok || !ryRes.ok) return null;
-      const center = readFinitePoint(centerRes.value);
-      const radiusX = finiteNumber(rxRes.value);
-      const radiusY = finiteNumber(ryRes.value);
-      if (center === null || radiusX === null || radiusY === null || radiusX < 0 || radiusY < 0) return null;
-      return { type: 'ellipse', center, radiusX, radiusY };
-    }
-    return null;
-  } catch {
-    return null;
+    return { type: 'polygon', fillRule, points };
   }
+  if (type === 'inset') {
+    const rect = readResolvedRect(shape.rect);
+    if (rect === null || !Number.isFinite(rect.x) || !Number.isFinite(rect.y)
+      || !Number.isFinite(rect.w) || !Number.isFinite(rect.h)) return null;
+    let round = null;
+    const roundRaw = shape.round;
+    if (roundRaw !== undefined && roundRaw !== null) {
+      const horizontal = readRoundQuad(roundRaw, 'horizontal');
+      if (horizontal === null) return null;
+      const vertical = readRoundQuad(roundRaw, 'vertical');
+      round = { horizontal, vertical };
+    }
+    return { type: 'inset', rect, round };
+  }
+  if (type === 'circle') {
+    const center = readFinitePoint(shape.center);
+    const radius = finiteNumber(shape.radius);
+    if (center === null || radius === null || radius < 0) return null;
+    return { type: 'circle', center, radius };
+  }
+  if (type === 'ellipse') {
+    const center = readFinitePoint(shape.center);
+    const radiusX = finiteNumber(shape.radiusX);
+    const radiusY = finiteNumber(shape.radiusY);
+    if (center === null || radiusX === null || radiusY === null || radiusX < 0 || radiusY < 0) return null;
+    return { type: 'ellipse', center, radiusX, radiusY };
+  }
+  return null;
 }
 
 // Resolve an inherit clip through parent metadata. `parentClipPath` (symbolic)
@@ -821,20 +758,17 @@ function resolveInheritedClipPath(ctx, box, depth, seen) {
     visited.add(current);
     hops += 1;
     if (hops > 16) return null;
-    const parentRes = safeGet(current, 'parentClipPath');
-    if (!parentRes.ok) return null;
-    const parent = parentRes.value;
+    const parent = current.parentClipPath;
     if (parent !== undefined && parent !== null) {
       if (isInheritClipPath(parent) && typeof parent === 'object') {
         // Chain: follow the parent record's own parentClipPath target. A
         // bare inherit record with no target falls through to the
         // resolved-geometry metadata on this ctx, else fails closed.
         if (visited.has(parent)) return null;
-        const inner = safeGet(parent, 'parentClipPath');
-        if (!inner.ok) return null;
-        if (inner.value !== undefined && inner.value !== null) {
+        const inner = parent.parentClipPath;
+        if (inner !== undefined && inner !== null) {
           visited.add(parent);
-          current = { ...current, parentClipPath: inner.value };
+          current = { ...current, parentClipPath: inner };
           continue;
         }
       } else if (typeof parent === 'string') {
@@ -850,10 +784,9 @@ function resolveInheritedClipPath(ctx, box, depth, seen) {
         return null;
       }
     }
-    const resolvedParent = safeGet(current, 'parentResolvedClipPath');
-    if (!resolvedParent.ok) return null;
-    if (resolvedParent.value !== undefined && resolvedParent.value !== null) {
-      return cloneResolvedClipShape(resolvedParent.value);
+    const resolvedParent = current.parentResolvedClipPath;
+    if (resolvedParent !== undefined && resolvedParent !== null) {
+      return cloneResolvedClipShape(resolvedParent);
     }
     return null;
   }
@@ -890,35 +823,31 @@ function withinLengthLimit(value) {
 }
 
 function sanitizeLength(rawLength, ctx) {
-  if (!rawLength || typeof rawLength !== 'object' || safeIsArray(rawLength)) return null;
-  const typeRes = safeGet(rawLength, 'type');
-  if (!typeRes.ok) return null;
-  if (typeRes.value !== undefined && typeRes.value !== 'length') return null;
-  const unitRes = safeGet(rawLength, 'unit');
-  if (!unitRes.ok || typeof unitRes.value !== 'string') return null;
-  const unit = unitRes.value;
+  if (!rawLength || typeof rawLength !== 'object' || isArray(rawLength)) return null;
+  const type = rawLength.type;
+  if (type !== undefined && type !== 'length') return null;
+  const unit = rawLength.unit;
+  if (typeof unit !== 'string') return null;
   if (unit === 'calc') {
-    const exprRes = safeGet(rawLength, 'expression');
-    if (!exprRes.ok || typeof exprRes.value !== 'string') return null;
-    const expression = substituteExpressionVars(exprRes.value, ctx);
+    const expr = rawLength.expression;
+    if (typeof expr !== 'string') return null;
+    const expression = substituteExpressionVars(expr, ctx);
     if (expression === null) return null;
     return { type: 'length', value: 0, unit: 'calc', expression };
   }
-  const valueRes = safeGet(rawLength, 'value');
-  if (!valueRes.ok) return null;
-  const numeric = valueRes.value === undefined || valueRes.value === null ? 0 : finiteNumber(valueRes.value);
+  const rawValue = rawLength.value;
+  const numeric = rawValue === undefined || rawValue === null ? 0 : finiteNumber(rawValue);
   if (numeric === null) return null;
   return { type: 'length', value: numeric, unit };
 }
 
 function sanitizeRadius(rawRadius, ctx) {
-  if (!rawRadius || typeof rawRadius !== 'object' || safeIsArray(rawRadius)) return null;
-  const typeRes = safeGet(rawRadius, 'type');
-  if (!typeRes.ok) return null;
-  if (typeRes.value === 'keyword') {
-    const valRes = safeGet(rawRadius, 'value');
-    if (!valRes.ok || typeof valRes.value !== 'string') return null;
-    const low = valRes.value.trim().toLowerCase();
+  if (!rawRadius || typeof rawRadius !== 'object' || isArray(rawRadius)) return null;
+  const type = rawRadius.type;
+  if (type === 'keyword') {
+    const value = rawRadius.value;
+    if (typeof value !== 'string') return null;
+    const low = value.trim().toLowerCase();
     if (low !== 'closest-side' && low !== 'farthest-side'
       && low !== 'closest-corner' && low !== 'farthest-corner') return null;
     return { type: 'keyword', value: low };
@@ -931,36 +860,34 @@ function centerPositionItem() {
 }
 
 function positionItemKeyword(item) {
-  if (!item || typeof item !== 'object' || safeIsArray(item)) return null;
-  const typeRes = safeGet(item, 'type');
-  if (!typeRes.ok || typeRes.value !== 'keyword') return null;
-  const valRes = safeGet(item, 'value');
-  if (!valRes.ok || typeof valRes.value !== 'string') return null;
-  return valRes.value.trim().toLowerCase();
+  if (!item || typeof item !== 'object' || isArray(item)) return null;
+  if (item.type !== 'keyword') return null;
+  const value = item.value;
+  if (typeof value !== 'string') return null;
+  return value.trim().toLowerCase();
 }
 
 function sanitizePositionAxisItem(item, axis, ctx) {
-  if (!item || typeof item !== 'object' || safeIsArray(item)) return null;
-  const typeRes = safeGet(item, 'type');
-  if (!typeRes.ok) return null;
-  if (typeRes.value === 'offset') {
-    const kwRes = safeGet(item, 'keyword');
-    const offRes = safeGet(item, 'offset');
-    if (!kwRes.ok || !offRes.ok || typeof kwRes.value !== 'string') return null;
-    const low = kwRes.value.trim().toLowerCase();
+  if (!item || typeof item !== 'object' || isArray(item)) return null;
+  const type = item.type;
+  if (type === 'offset') {
+    const keyword = item.keyword;
+    const offsetRaw = item.offset;
+    if (typeof keyword !== 'string') return null;
+    const low = keyword.trim().toLowerCase();
     if (axis === 'x') {
       if (low !== 'left' && low !== 'right') return null;
     } else if (low !== 'top' && low !== 'bottom') {
       return null;
     }
-    const offset = sanitizeLength(offRes.value, ctx);
+    const offset = sanitizeLength(offsetRaw, ctx);
     if (offset === null) return null;
     return { type: 'offset', keyword: low, offset };
   }
-  if (typeRes.value === 'keyword') {
-    const valRes = safeGet(item, 'value');
-    if (!valRes.ok || typeof valRes.value !== 'string') return null;
-    const low = valRes.value.trim().toLowerCase();
+  if (type === 'keyword') {
+    const value = item.value;
+    if (typeof value !== 'string') return null;
+    const low = value.trim().toLowerCase();
     if (axis === 'x') {
       if (low !== 'left' && low !== 'center' && low !== 'right') return null;
     } else if (low !== 'top' && low !== 'center' && low !== 'bottom') {
@@ -972,14 +899,13 @@ function sanitizePositionAxisItem(item, axis, ctx) {
 }
 
 function sanitizePosition(rawPosition, ctx) {
-  const pos = rawPosition && typeof rawPosition === 'object' && !safeIsArray(rawPosition)
+  const pos = rawPosition && typeof rawPosition === 'object' && !isArray(rawPosition)
     ? rawPosition
     : {};
-  const xRes = safeGet(pos, 'x');
-  const yRes = safeGet(pos, 'y');
-  if (!xRes.ok || !yRes.ok) return null;
-  let xRaw = xRes.value === undefined || xRes.value === null ? centerPositionItem() : xRes.value;
-  let yRaw = yRes.value === undefined || yRes.value === null ? centerPositionItem() : yRes.value;
+  const xVal = pos.x;
+  const yVal = pos.y;
+  let xRaw = xVal === undefined || xVal === null ? centerPositionItem() : xVal;
+  let yRaw = yVal === undefined || yVal === null ? centerPositionItem() : yVal;
   // A lone top/bottom keyword in x names the y axis (legacy parser
   // normalization; canonical parseClipPosition already folds this).
   const xKeyword = positionItemKeyword(xRaw);
@@ -994,12 +920,10 @@ function sanitizePosition(rawPosition, ctx) {
 }
 
 function sanitizeRadiusList(list, ctx) {
-  if (!safeIsArray(list) || safeLength(list) !== 4) return null;
+  if (!isArray(list) || arrayLength(list) !== 4) return null;
   const out = [];
   for (let i = 0; i < 4; i += 1) {
-    const entry = safeGet(list, i);
-    if (!entry.ok) return null;
-    const len = sanitizeLength(entry.value, ctx);
+    const len = sanitizeLength(list[i], ctx);
     if (len === null) return null;
     out.push(len);
   }
@@ -1010,15 +934,14 @@ function sanitizeRadiusList(list, ctx) {
 // fails the whole shape closed), or `{ horizontal, vertical }`.
 function sanitizeRound(rawRound, ctx) {
   if (rawRound === undefined || rawRound === null) return null;
-  if (typeof rawRound !== 'object' || safeIsArray(rawRound)) return undefined;
-  const horizRes = safeGet(rawRound, 'horizontal');
-  const vertRes = safeGet(rawRound, 'vertical');
-  if (!horizRes.ok || !vertRes.ok) return undefined;
-  const horizontal = sanitizeRadiusList(horizRes.value, ctx);
+  if (typeof rawRound !== 'object' || isArray(rawRound)) return undefined;
+  const horizontalRaw = rawRound.horizontal;
+  const verticalRaw = rawRound.vertical;
+  const horizontal = sanitizeRadiusList(horizontalRaw, ctx);
   if (horizontal === null) return undefined;
   let vertical = null;
-  if (vertRes.value !== undefined && vertRes.value !== null) {
-    vertical = sanitizeRadiusList(vertRes.value, ctx);
+  if (verticalRaw !== undefined && verticalRaw !== null) {
+    vertical = sanitizeRadiusList(verticalRaw, ctx);
     if (vertical === null) return undefined;
   }
   return { horizontal, vertical };
@@ -1028,27 +951,20 @@ function sanitizeRound(rawRound, ctx) {
 // Returns `{ kind, canonical }` or null. Pure shape conversion: no tokenizing,
 // no math evaluation, no resolution.
 function prepareSymbolicShape(clipPath, ctx) {
-  const typeRes = safeGet(clipPath, 'type');
-  if (!typeRes.ok || typeof typeRes.value !== 'string') return null;
-  const kind = typeRes.value;
+  const kind = clipPath && typeof clipPath === 'object' ? clipPath.type : undefined;
+  if (typeof kind !== 'string') return null;
   if (kind === 'polygon') {
-    const pointsRes = safeGet(clipPath, 'points');
-    if (!pointsRes.ok || !safeIsArray(pointsRes.value)) return null;
-    const count = safeLength(pointsRes.value);
+    const pointsRaw = clipPath.points;
+    if (!isArray(pointsRaw)) return null;
+    const count = arrayLength(pointsRaw);
     if (count === null || count < 3 || count > MAX_RESOLVED_CLIP_POINTS) return null;
-    const fillRes = safeGet(clipPath, 'fillRule');
-    const fillRule = fillRes.ok && fillRes.value === 'evenodd' ? 'evenodd' : 'nonzero';
+    const fillRule = clipPath.fillRule === 'evenodd' ? 'evenodd' : 'nonzero';
     const points = [];
     for (let i = 0; i < count; i += 1) {
-      const entry = safeGet(pointsRes.value, i);
-      if (!entry.ok) return null;
-      const point = entry.value;
-      if (!point || typeof point !== 'object' || safeIsArray(point)) return null;
-      const xRes = safeGet(point, 'x');
-      const yRes = safeGet(point, 'y');
-      if (!xRes.ok || !yRes.ok) return null;
-      const x = sanitizeLength(xRes.value, ctx);
-      const y = sanitizeLength(yRes.value, ctx);
+      const point = pointsRaw[i];
+      if (!point || typeof point !== 'object' || isArray(point)) return null;
+      const x = sanitizeLength(point.x, ctx);
+      const y = sanitizeLength(point.y, ctx);
       if (x === null || y === null) return null;
       points.push({ x, y });
     }
@@ -1057,15 +973,11 @@ function prepareSymbolicShape(clipPath, ctx) {
   if (kind === 'inset' || kind === 'rect' || kind === 'xywh') {
     const sides = {};
     for (const side of ['top', 'right', 'bottom', 'left']) {
-      const res = safeGet(clipPath, side);
-      if (!res.ok) return null;
-      const len = sanitizeLength(res.value, ctx);
+      const len = sanitizeLength(clipPath[side], ctx);
       if (len === null) return null;
       sides[side] = len;
     }
-    const roundRes = safeGet(clipPath, 'round');
-    if (!roundRes.ok) return null;
-    const round = sanitizeRound(roundRes.value, ctx);
+    const round = sanitizeRound(clipPath.round, ctx);
     if (round === undefined) return null;
     return {
       kind,
@@ -1080,36 +992,30 @@ function prepareSymbolicShape(clipPath, ctx) {
     };
   }
   if (kind === 'circle') {
-    const radiusRes = safeGet(clipPath, 'radius');
-    if (!radiusRes.ok) return null;
     const defaultRadius = { type: 'keyword', value: 'closest-side' };
-    const rawRadius = radiusRes.value === undefined || radiusRes.value === null
+    const radiusVal = clipPath.radius;
+    const rawRadius = radiusVal === undefined || radiusVal === null
       ? defaultRadius
-      : radiusRes.value;
+      : radiusVal;
     const radius = sanitizeRadius(rawRadius, ctx);
     if (radius === null) return null;
-    const posRes = safeGet(clipPath, 'position');
-    if (!posRes.ok) return null;
-    const position = sanitizePosition(posRes.value, ctx);
+    const position = sanitizePosition(clipPath.position, ctx);
     if (position === null) return null;
     return { kind, canonical: { type: 'circle', radius, position } };
   }
   if (kind === 'ellipse') {
-    const rxRes = safeGet(clipPath, 'radiusX');
-    const ryRes = safeGet(clipPath, 'radiusY');
-    if (!rxRes.ok || !ryRes.ok) return null;
-    const rxRaw = rxRes.value === undefined || rxRes.value === null
+    const rxVal = clipPath.radiusX;
+    const ryVal = clipPath.radiusY;
+    const rxRaw = rxVal === undefined || rxVal === null
       ? { type: 'keyword', value: 'closest-side' }
-      : rxRes.value;
-    const ryRaw = ryRes.value === undefined || ryRes.value === null
+      : rxVal;
+    const ryRaw = ryVal === undefined || ryVal === null
       ? { type: 'keyword', value: 'closest-side' }
-      : ryRes.value;
+      : ryVal;
     const radiusX = sanitizeRadius(rxRaw, ctx);
     const radiusY = sanitizeRadius(ryRaw, ctx);
     if (radiusX === null || radiusY === null) return null;
-    const posRes = safeGet(clipPath, 'position');
-    if (!posRes.ok) return null;
-    const position = sanitizePosition(posRes.value, ctx);
+    const position = sanitizePosition(clipPath.position, ctx);
     if (position === null) return null;
     return { kind, canonical: { type: 'ellipse', radiusX, radiusY, position } };
   }
@@ -1208,39 +1114,31 @@ function ellipseAxisRadius(symbolicItem, canonicalValue, axis, cx, cy, refBox) {
 }
 
 function convertResolvedPolygon(result, refBox) {
-  const pointsRes = safeGet(result, 'points');
-  if (!pointsRes.ok || !safeIsArray(pointsRes.value)) return null;
-  const count = safeLength(pointsRes.value);
+  const pointsRaw = result.points;
+  if (!isArray(pointsRaw)) return null;
+  const count = arrayLength(pointsRaw);
   if (count === null || count < 3) return null;
   const points = [];
   for (let i = 0; i < count; i += 1) {
-    const entry = safeGet(pointsRes.value, i);
-    if (!entry.ok) return null;
-    const point = entry.value;
+    const point = pointsRaw[i];
     if (!point || typeof point !== 'object') return null;
-    const xRes = safeGet(point, 'x');
-    const yRes = safeGet(point, 'y');
-    if (!xRes.ok || !yRes.ok) return null;
-    const px = xRes.value;
-    const py = yRes.value;
+    const px = point.x;
+    const py = point.y;
     if (!withinLengthLimit(px) || !withinLengthLimit(py)) return null;
     const ax = refBox.x + px;
     const ay = refBox.y + py;
     if (!Number.isFinite(ax) || !Number.isFinite(ay)) return null;
     points.push({ x: ax, y: ay });
   }
-  const fillRes = safeGet(result, 'fillRule');
-  const fillRule = fillRes.ok && fillRes.value === 'evenodd' ? 'evenodd' : 'nonzero';
+  const fillRule = result.fillRule === 'evenodd' ? 'evenodd' : 'nonzero';
   return { type: 'polygon', fillRule, points };
 }
 
 function readResolvedRadiusQuad(values) {
-  if (!safeIsArray(values) || safeLength(values) !== 4) return null;
+  if (!isArray(values) || arrayLength(values) !== 4) return null;
   const out = [];
   for (let i = 0; i < 4; i += 1) {
-    const entry = safeGet(values, i);
-    if (!entry.ok) return null;
-    const value = entry.value;
+    const value = values[i];
     if (!withinLengthLimit(value) || value < 0) return null;
     out.push(Object.is(value, -0) ? 0 : value);
   }
@@ -1248,15 +1146,10 @@ function readResolvedRadiusQuad(values) {
 }
 
 function convertResolvedInset(result, prepared, refBox) {
-  const topRes = safeGet(result, 'top');
-  const rightRes = safeGet(result, 'right');
-  const bottomRes = safeGet(result, 'bottom');
-  const leftRes = safeGet(result, 'left');
-  if (!topRes.ok || !rightRes.ok || !bottomRes.ok || !leftRes.ok) return null;
-  const top = topRes.value;
-  const rightRaw = rightRes.value;
-  const bottomRaw = bottomRes.value;
-  const left = leftRes.value;
+  const top = result.top;
+  const rightRaw = result.right;
+  const bottomRaw = result.bottom;
+  const left = result.left;
   if (!withinLengthLimit(top) || !withinLengthLimit(rightRaw)
     || !withinLengthLimit(bottomRaw) || !withinLengthLimit(left)) return null;
   let right = rightRaw;
@@ -1286,13 +1179,10 @@ function convertResolvedInset(result, prepared, refBox) {
   let round = null;
   const symbolicRound = prepared.canonical.round;
   if (symbolicRound !== null && symbolicRound !== undefined) {
-    const roundRes = safeGet(result, 'round');
-    if (!roundRes.ok || !roundRes.value || typeof roundRes.value !== 'object') return null;
-    const horizRes = safeGet(roundRes.value, 'horizontal');
-    const vertRes = safeGet(roundRes.value, 'vertical');
-    if (!horizRes.ok || !vertRes.ok) return null;
-    const horizontal = readResolvedRadiusQuad(horizRes.value);
-    const verticalFull = readResolvedRadiusQuad(vertRes.value);
+    const roundVal = result.round;
+    if (!roundVal || typeof roundVal !== 'object') return null;
+    const horizontal = readResolvedRadiusQuad(roundVal.horizontal);
+    const verticalFull = readResolvedRadiusQuad(roundVal.vertical);
     if (horizontal === null || verticalFull === null) return null;
     let vertical = verticalFull;
     // Single authored radius list (no `/` pair): the canonical resolver
@@ -1308,12 +1198,8 @@ function convertResolvedInset(result, prepared, refBox) {
 }
 
 function convertResolvedCircle(result, prepared, refBox) {
-  const cxRes = safeGet(result, 'centerX');
-  const cyRes = safeGet(result, 'centerY');
-  const radiusRes = safeGet(result, 'radius');
-  if (!cxRes.ok || !cyRes.ok || !radiusRes.ok) return null;
-  const centerX = cxRes.value;
-  const centerY = cyRes.value;
+  const centerX = result.centerX;
+  const centerY = result.centerY;
   if (typeof centerX !== 'number' || !Number.isFinite(centerX)
     || typeof centerY !== 'number' || !Number.isFinite(centerY)) return null;
   const position = prepared.canonical.position;
@@ -1325,7 +1211,7 @@ function convertResolvedCircle(result, prepared, refBox) {
     radius = circleKeywordRadius(symbolicRadius.value, centerX, centerY, refBox.w, refBox.h);
     if (radius === null) return null;
   } else {
-    radius = radiusRes.value;
+    radius = result.radius;
     if (!withinLengthLimit(radius) || radius < 0) return null;
   }
   if (typeof radius !== 'number' || !Number.isFinite(radius) || radius < 0) return null;
@@ -1335,23 +1221,18 @@ function convertResolvedCircle(result, prepared, refBox) {
 }
 
 function convertResolvedEllipse(result, prepared, refBox) {
-  const cxRes = safeGet(result, 'centerX');
-  const cyRes = safeGet(result, 'centerY');
-  const rxRes = safeGet(result, 'radiusX');
-  const ryRes = safeGet(result, 'radiusY');
-  if (!cxRes.ok || !cyRes.ok || !rxRes.ok || !ryRes.ok) return null;
-  const centerX = cxRes.value;
-  const centerY = cyRes.value;
+  const centerX = result.centerX;
+  const centerY = result.centerY;
   if (typeof centerX !== 'number' || !Number.isFinite(centerX)
     || typeof centerY !== 'number' || !Number.isFinite(centerY)) return null;
   const position = prepared.canonical.position;
   if (!positionItemWithinLimit(position.x, centerX, refBox.w)) return null;
   if (!positionItemWithinLimit(position.y, centerY, refBox.h)) return null;
   const radiusX = ellipseAxisRadius(
-    prepared.canonical.radiusX, rxRes.value, 'x', centerX, centerY, refBox,
+    prepared.canonical.radiusX, result.radiusX, 'x', centerX, centerY, refBox,
   );
   const radiusY = ellipseAxisRadius(
-    prepared.canonical.radiusY, ryRes.value, 'y', centerX, centerY, refBox,
+    prepared.canonical.radiusY, result.radiusY, 'y', centerX, centerY, refBox,
   );
   if (radiusX === null || radiusY === null) return null;
   if (!Number.isFinite(radiusX) || !Number.isFinite(radiusY)) return null;
@@ -1366,53 +1247,34 @@ function finiteKernelNumber(value) {
 
 // Kernel failure codes (fail closed: never replaced by JS geometry).
 const CLIP_PATH_KERNEL_ERROR_CODE = 'CLIP_PATH_KERNEL_ERROR';
-const CLIP_PATH_UNSUPPORTED_INPUT_CODE = 'CLIP_PATH_UNSUPPORTED_INPUT';
-const CLIP_PATH_KERNEL_EMPTY_CODE = 'CLIP_PATH_KERNEL_EMPTY_SIGNAL';
 const CLIP_KERNEL_FAULT_PREFIX = 'CLIP_PATH_KERNEL_FAULT:';
-const CLIP_KERNEL_UNSUPPORTED_PREFIX = 'CLIP_PATH_KERNEL_UNSUPPORTED:';
 
 function makeKernelFaultError(reason, cause) {
   if (isKernelFaultError(cause) && reason === cause.reason) return cause;
   const suffix = cause && typeof cause.message === 'string' && cause.message ? `: ${cause.message}` : '';
-  const error = new Error(`${CLIP_KERNEL_FAULT_PREFIX}${String(reason)}${suffix}`);
+  const error = new Error(`${CLIP_KERNEL_FAULT_PREFIX}${String(reason)}${suffix}`, { cause });
   error.name = 'ClipPathKernelError';
   error.code = CLIP_PATH_KERNEL_ERROR_CODE;
   error.errorCode = CLIP_PATH_KERNEL_ERROR_CODE;
-  error.reason = reason;
-  if (cause !== undefined) error.cause = cause;
-  return error;
-}
-
-function makeUnsupportedInputError(reason) {
-  const error = new Error(`${CLIP_KERNEL_UNSUPPORTED_PREFIX}${reason}`);
-  error.name = 'ClipPathUnsupportedError';
-  error.code = CLIP_PATH_UNSUPPORTED_INPUT_CODE;
   error.reason = reason;
   return error;
 }
 
 function isKernelFaultError(error) {
   if (!error || (typeof error !== 'object' && typeof error !== 'function')) return false;
-  if (safeGet(error, 'code').value === CLIP_PATH_KERNEL_ERROR_CODE) return true;
-  return safeGet(error, 'name').value === 'ClipPathKernelError';
+  if (error.code === CLIP_PATH_KERNEL_ERROR_CODE) return true;
+  return error.name === 'ClipPathKernelError';
 }
 
-// Only an explicit unsupported-input signal (or explicit empty-clip signal)
-// diverts away from typed kernel-fault failure. Any other throw from an
-// installed kernel adapter is a kernel fault and fails closed with
-// `ClipPathKernelError` — never swallowed into JS geometry.
-function classifyKernelThrown(error) {
-  if (isKernelFaultError(error)) {
-    return { kind: 'fault', error: makeKernelFaultError(safeGet(error, 'reason').value || 'kernel-fault', error) };
-  }
-  if (error && typeof error === 'object') {
-    const code = safeGet(error, 'code').value;
-    if (code === CLIP_PATH_UNSUPPORTED_INPUT_CODE || code === 'CLIP_PATH_KERNEL_UNSUPPORTED') {
-      return { kind: 'unsupported' };
-    }
-    if (code === CLIP_PATH_KERNEL_EMPTY_CODE) return { kind: 'empty' };
-  }
-  return { kind: 'fault', error: makeKernelFaultError('kernel-threw', error) };
+// An adapter throw is only diverted for the kernel's explicit domain
+// signals (`CLIP_PATH_UNSUPPORTED_INPUT` / `CLIP_PATH_KERNEL_EMPTY_SIGNAL`)
+// or an already-typed `ClipPathKernelError` (rethrown unchanged). Any other
+// throw propagates unchanged with its original cause/stack so host or
+// programming errors are never masked as kernel faults or substituted.
+function wrapAdapterThrown(error) {
+  if (isKernelFaultError(error)) return error;
+  if (error instanceof ValueCoreAdapterError) return error;
+  return makeKernelFaultError('kernel-threw', error);
 }
 
 // Fail-closed validation of a kernel-produced resolved shape before it is
@@ -1420,31 +1282,26 @@ function classifyKernelThrown(error) {
 // this also guards prebuilt adapters so a malformed shape never reaches paint.
 function sanitizeKernelClipShape(shape) {
   if (!shape || typeof shape !== 'object' || Array.isArray(shape)) return null;
-  const typeRes = safeGet(shape, 'type');
-  if (!typeRes.ok) return null;
-  const type = typeRes.value;
+  const type = shape.type;
   if (type === 'polygon') {
-    const fillRuleRes = safeGet(shape, 'fillRule');
-    if (!fillRuleRes.ok || (fillRuleRes.value !== 'nonzero' && fillRuleRes.value !== 'evenodd')) {
+    const fillRule = shape.fillRule;
+    if (fillRule !== 'nonzero' && fillRule !== 'evenodd') {
       return null;
     }
-    const pointsRes = safeGet(shape, 'points');
-    if (!pointsRes.ok || !safeIsArray(pointsRes.value)) return null;
-    const points = pointsRes.value;
-    const pointCount = safeLength(points);
+    const points = shape.points;
+    if (!isArray(points)) return null;
+    const pointCount = arrayLength(points);
     if (pointCount === null || pointCount < 3 || pointCount > MAX_RESOLVED_CLIP_POINTS) return null;
     for (let i = 0; i < pointCount; i += 1) {
-      const point = safeGet(points, i);
-      if (!point.ok || !point.value || typeof point.value !== 'object') return null;
-      const xRes = safeGet(point.value, 'x');
-      const yRes = safeGet(point.value, 'y');
-      if (!xRes.ok || !yRes.ok || !finiteKernelNumber(xRes.value) || !finiteKernelNumber(yRes.value)) {
+      const point = points[i];
+      if (!point || typeof point !== 'object') return null;
+      if (!finiteKernelNumber(point.x) || !finiteKernelNumber(point.y)) {
         return null;
       }
     }
     return {
       type: 'polygon',
-      fillRule: fillRuleRes.value,
+      fillRule,
       points: Array.from({ length: pointCount }, (_, i) => ({
         x: points[i].x,
         y: points[i].y,
@@ -1452,40 +1309,36 @@ function sanitizeKernelClipShape(shape) {
     };
   }
   if (type === 'inset') {
-    const rectRes = safeGet(shape, 'rect');
-    if (!rectRes.ok || !rectRes.value || typeof rectRes.value !== 'object') return null;
+    const rectRaw = shape.rect;
+    if (!rectRaw || typeof rectRaw !== 'object') return null;
     const rect = {};
     for (const key of ['x', 'y', 'w', 'h']) {
-      const valueRes = safeGet(rectRes.value, key);
-      if (!valueRes.ok || !finiteKernelNumber(valueRes.value)) return null;
-      rect[key] = cleanZeroNumber(valueRes.value);
+      if (!finiteKernelNumber(rectRaw[key])) return null;
+      rect[key] = cleanZeroNumber(rectRaw[key]);
     }
-    const roundRes = safeGet(shape, 'round');
-    if (!roundRes.ok) return null;
+    const roundVal = shape.round;
     let round = null;
-    if (roundRes.value !== null && roundRes.value !== undefined) {
-      const value = roundRes.value;
-      if (typeof value !== 'object' || Array.isArray(value)) return null;
-      const horizontalRes = safeGet(value, 'horizontal');
-      if (!horizontalRes.ok || !safeIsArray(horizontalRes.value) || safeLength(horizontalRes.value) !== 4) {
+    if (roundVal !== null && roundVal !== undefined) {
+      if (typeof roundVal !== 'object' || Array.isArray(roundVal)) return null;
+      const horizontalRaw = roundVal.horizontal;
+      if (!isArray(horizontalRaw) || arrayLength(horizontalRaw) !== 4) {
         return null;
       }
       const horizontal = [];
       for (let i = 0; i < 4; i += 1) {
-        const valueRes = safeGet(horizontalRes.value, i);
-        if (!valueRes.ok || !finiteKernelNumber(valueRes.value) || valueRes.value < 0) return null;
-        horizontal.push(cleanZeroNumber(valueRes.value));
+        const v = horizontalRaw[i];
+        if (!finiteKernelNumber(v) || v < 0) return null;
+        horizontal.push(cleanZeroNumber(v));
       }
-      const verticalRes = safeGet(value, 'vertical');
-      if (!verticalRes.ok) return null;
+      const verticalRaw = roundVal.vertical;
       let vertical = null;
-      if (verticalRes.value !== null && verticalRes.value !== undefined) {
-        if (!safeIsArray(verticalRes.value) || safeLength(verticalRes.value) !== 4) return null;
+      if (verticalRaw !== null && verticalRaw !== undefined) {
+        if (!isArray(verticalRaw) || arrayLength(verticalRaw) !== 4) return null;
         vertical = [];
         for (let i = 0; i < 4; i += 1) {
-          const valueRes = safeGet(verticalRes.value, i);
-          if (!valueRes.ok || !finiteKernelNumber(valueRes.value) || valueRes.value < 0) return null;
-          vertical.push(cleanZeroNumber(valueRes.value));
+          const v = verticalRaw[i];
+          if (!finiteKernelNumber(v) || v < 0) return null;
+          vertical.push(cleanZeroNumber(v));
         }
       }
       round = { horizontal, vertical };
@@ -1493,30 +1346,28 @@ function sanitizeKernelClipShape(shape) {
     return { type: 'inset', rect, round };
   }
   if (type === 'circle' || type === 'ellipse') {
-    const centerRes = safeGet(shape, 'center');
-    if (!centerRes.ok || !centerRes.value || typeof centerRes.value !== 'object') return null;
-    const cxRes = safeGet(centerRes.value, 'x');
-    const cyRes = safeGet(centerRes.value, 'y');
-    if (!cxRes.ok || !cyRes.ok || !finiteKernelNumber(cxRes.value) || !finiteKernelNumber(cyRes.value)) {
+    const centerRaw = shape.center;
+    if (!centerRaw || typeof centerRaw !== 'object') return null;
+    if (!finiteKernelNumber(centerRaw.x) || !finiteKernelNumber(centerRaw.y)) {
       return null;
     }
-    const center = { x: cleanZeroNumber(cxRes.value), y: cleanZeroNumber(cyRes.value) };
+    const center = { x: cleanZeroNumber(centerRaw.x), y: cleanZeroNumber(centerRaw.y) };
     if (type === 'circle') {
-      const radiusRes = safeGet(shape, 'radius');
-      if (!radiusRes.ok || !finiteKernelNumber(radiusRes.value) || radiusRes.value < 0) return null;
-      return { type: 'circle', center, radius: cleanZeroNumber(radiusRes.value) };
+      const radius = shape.radius;
+      if (!finiteKernelNumber(radius) || radius < 0) return null;
+      return { type: 'circle', center, radius: cleanZeroNumber(radius) };
     }
-    const rxRes = safeGet(shape, 'radiusX');
-    const ryRes = safeGet(shape, 'radiusY');
-    if (!rxRes.ok || !ryRes.ok || !finiteKernelNumber(rxRes.value) || !finiteKernelNumber(ryRes.value)) {
+    const rx = shape.radiusX;
+    const ry = shape.radiusY;
+    if (!finiteKernelNumber(rx) || !finiteKernelNumber(ry)) {
       return null;
     }
-    if (rxRes.value < 0 || ryRes.value < 0) return null;
+    if (rx < 0 || ry < 0) return null;
     return {
       type: 'ellipse',
       center,
-      radiusX: cleanZeroNumber(rxRes.value),
-      radiusY: cleanZeroNumber(ryRes.value),
+      radiusX: cleanZeroNumber(rx),
+      radiusY: cleanZeroNumber(ry),
     };
   }
   return null;
@@ -1524,30 +1375,29 @@ function sanitizeKernelClipShape(shape) {
 
 function normalizeResolveContext(ctx, box) {
   const context = ctx && typeof ctx === 'object' ? ctx : {};
-  const fontSize = finiteNumber(safeGet(context, 'fontSize').value) ?? 16;
-  const rootFontSize = finiteNumber(safeGet(context, 'rootFontSize').value) ?? 16;
-  const viewportRaw = safeGet(context, 'viewport');
-  const viewportObj = viewportRaw.ok && viewportRaw.value && typeof viewportRaw.value === 'object'
-    ? viewportRaw.value
+  const fontSize = finiteNumber(context.fontSize) ?? 16;
+  const rootFontSize = finiteNumber(context.rootFontSize) ?? 16;
+  const viewportRaw = context.viewport;
+  const viewportObj = viewportRaw && typeof viewportRaw === 'object'
+    ? viewportRaw
     : {};
   const viewport = {
-    width: finiteNumber(safeGet(viewportObj, 'width').value) ?? 0,
-    height: finiteNumber(safeGet(viewportObj, 'height').value) ?? 0,
+    width: finiteNumber(viewportObj.width) ?? 0,
+    height: finiteNumber(viewportObj.height) ?? 0,
   };
-  const refBoxRaw = safeGet(context, 'referenceBox');
   return {
     fontSize,
     rootFontSize,
     viewport,
-    referenceBox: refBoxRaw.ok ? refBoxRaw.value : undefined,
+    referenceBox: context.referenceBox,
     referenceInsets: referenceInsetsFrom(context, box),
-    vars: safeGet(context, 'vars').ok ? safeGet(context, 'vars').value : undefined,
+    vars: context.vars,
     refBoxUsed: null,
   };
 }
 
 function reportRefBoxUsed(context, refBox) {
-  try { context.refBoxUsed = refBox; } catch { /* probe stays empty */ }
+  if (context && typeof context === 'object') context.refBoxUsed = refBox;
 }
 
 // Shared JS oracle resolution body (also the pure-JS unconfigured path).
@@ -1584,11 +1434,6 @@ function kernelEmptyClipShape() {
   };
 }
 
-function referenceBoxForKernelEmpty(clipPath, normalizedBox, resolvedCtx, context, boxSource) {
-  const refBox = resolveReferenceBox(clipPath, normalizedBox, resolvedCtx, boxSource || normalizedBox);
-  return refBox === null ? normalizedBox : refBox;
-}
-
 function resolveClippedWithKernel(activeKernel, clipPath, normalizedBox, context, resolvedCtx, boxSource) {
   const boxArg = boxSource && typeof boxSource === 'object' ? boxSource : normalizedBox;
   if (activeKernel.kernelFirst === true) {
@@ -1601,14 +1446,7 @@ function resolveClippedWithKernel(activeKernel, clipPath, normalizedBox, context
   try {
     kernelShape = activeKernel.resolveClipPath(clipPath, boxArg, context);
   } catch (error) {
-    const classified = classifyKernelThrown(error);
-    if (classified.kind === 'fault') throw classified.error;
-    if (classified.kind === 'empty') {
-      const refBox = referenceBoxForKernelEmpty(clipPath, normalizedBox, resolvedCtx, context, boxSource);
-      reportRefBoxUsed(context, refBox);
-      return kernelEmptyClipShape();
-    }
-    return resolveJsOracleShape(clipPath, normalizedBox, resolvedCtx, context, boxSource);
+    throw wrapAdapterThrown(error);
   }
   if (kernelShape !== null && kernelShape !== undefined) {
     const safeShape = sanitizeKernelClipShape(kernelShape);
@@ -1622,12 +1460,7 @@ function resolveClippedWithKernel(activeKernel, clipPath, normalizedBox, context
     reportRefBoxUsed(context, kernelRefBox !== null ? kernelRefBox.effective : normalizedBox);
     return safeShape;
   }
-  if (activeKernel.kernelFirst === true) {
-    return null;
-  }
-  const uncovered = kernelUncoveredReasonForRecord(clipPath, context, boxSource, normalizedBox);
-  if (uncovered === null) return null;
-  return resolveJsOracleShape(clipPath, normalizedBox, resolvedCtx, context, boxSource);
+  return null;
 }
 
 /**
@@ -1636,7 +1469,8 @@ function resolveClippedWithKernel(activeKernel, clipPath, normalizedBox, context
  * (or a missing/invalid box) yields `null` on the JS oracle path.
  *
  * When no clip kernel is configured (`clearClipPathKernel()` / default bare
- * unit tests) the pure JS oracle body resolves the shape and never throws.
+ * unit tests) the pure JS oracle body resolves the shape; host getter faults
+ * throw `ClipPathError` (`code: 'CLIP_PATH_ERROR'`, `cause`).
  *
  * When a clip kernel adapter is configured (`configureClipPathKernel`):
  *   - valid kernel-resolved shapes return directly (validated and copied by
@@ -1671,7 +1505,7 @@ export function resolveClipPathForBox(clipPath, box, ctx = {}) {
       if (inherited !== null) reportRefBoxUsed(context, normalizedForInherit);
       return inherited;
     }
-    if (!clipPath || typeof clipPath !== 'object' || safeIsArray(clipPath)) return null;
+    if (!clipPath || typeof clipPath !== 'object' || isArray(clipPath)) return null;
     const normalizedBox = normalizeBox(box);
     if (normalizedBox === null) return null;
     const resolvedCtx = normalizeResolveContext(context, box);
@@ -1680,23 +1514,15 @@ export function resolveClipPathForBox(clipPath, box, ctx = {}) {
     }
     return resolveJsOracleShape(clipPath, normalizedBox, resolvedCtx, context, box);
   } catch (error) {
-    if (isKernelFaultError(error)) throw error;
-    rethrowValueCoreAdapterError(error);
-    return null;
+    throw makeClipPathError('resolve-failed', error);
   }
 }
 
 // Resolve plus report the reference box actually used (for `clipBox`).
 function resolveClipPathWithRefBox(clipPath, box, ctx) {
-  let probe = {};
-  try {
-    probe = ctx && typeof ctx === 'object' ? { ...ctx } : {};
-  } catch {
-    probe = {};
-  }
+  const probe = ctx && typeof ctx === 'object' ? { ...ctx } : {};
   const resolved = resolveClipPathForBox(clipPath, box, probe);
-  let refBoxUsed = null;
-  try { refBoxUsed = probe.refBoxUsed || null; } catch { refBoxUsed = null; }
+  const refBoxUsed = probe.refBoxUsed || null;
   return { resolved, refBoxUsed };
 }
 
@@ -1720,44 +1546,41 @@ function resolveClipPathWithRefBox(clipPath, box, ctx) {
  * @returns {*} the record, a copy carrying the resolved geometry, or null
  */
 export function attachResolvedClipPath(extras, box, ctx = {}) {
-  if (!extras || typeof extras !== 'object' || Array.isArray(extras)) return extras;
-  const clipPath = safeGet(extras, 'clipPath');
-  // Object records and the string form (`clipPath: 'inherit'`,
-  // `clipPath: 'polygon(...)'`) all resolve; a missing/empty declaration
-  // (null, '', number, boolean) leaves the record unchanged.
-  if (!clipPath.ok) return extras;
-  if (!clipPath.value || (typeof clipPath.value !== 'object' && typeof clipPath.value !== 'string')) {
-    return extras;
-  }
-  if (typeof clipPath.value === 'string' && clipPath.value.trim() === '') return extras;
-  const context = ctx && typeof ctx === 'object' ? ctx : {};
-  const effectiveCtx = { ...context };
-  if (effectiveCtx.referenceInsets === undefined) {
-    const stamped = safeGet(extras, 'clipReferenceInsets');
-    if (stamped.ok && stamped.value && typeof stamped.value === 'object') {
-      effectiveCtx.referenceInsets = stamped.value;
+  try {
+    if (!extras || typeof extras !== 'object' || Array.isArray(extras)) return extras;
+    const clipPath = extras.clipPath;
+    // Object records and the string form (`clipPath: 'inherit'`,
+    // `clipPath: 'polygon(...)'`) all resolve; a missing/empty declaration
+    // (null, '', number, boolean) leaves the record unchanged.
+    if (!clipPath || (typeof clipPath !== 'object' && typeof clipPath !== 'string')) {
+      return extras;
     }
-  }
-  // Parent clip metadata may ride on the extras record itself as
-  // non-enumerable stamps (mirroring clipReferenceInsets); ctx wins.
-  for (const stampKey of ['parentClipPath', 'parentResolvedClipPath']) {
-    if (effectiveCtx[stampKey] === undefined) {
-      const stamped = safeGet(extras, stampKey);
-      if (stamped.ok && stamped.value !== undefined && stamped.value !== null) {
-        effectiveCtx[stampKey] = stamped.value;
+    if (typeof clipPath === 'string' && clipPath.trim() === '') return extras;
+    const context = ctx && typeof ctx === 'object' ? ctx : {};
+    const effectiveCtx = { ...context };
+    if (effectiveCtx.referenceInsets === undefined) {
+      const stamped = extras.clipReferenceInsets;
+      if (stamped && typeof stamped === 'object') {
+        effectiveCtx.referenceInsets = stamped;
       }
     }
-  }
-  try {
-    const { resolved, refBoxUsed } = resolveClipPathWithRefBox(clipPath.value, box, effectiveCtx);
+    // Parent clip metadata may ride on the extras record itself as
+    // non-enumerable stamps (mirroring clipReferenceInsets); ctx wins.
+    for (const stampKey of ['parentClipPath', 'parentResolvedClipPath']) {
+      if (effectiveCtx[stampKey] === undefined) {
+        const stamped = extras[stampKey];
+        if (stamped !== undefined && stamped !== null) {
+          effectiveCtx[stampKey] = stamped;
+        }
+      }
+    }
+    const { resolved, refBoxUsed } = resolveClipPathWithRefBox(clipPath, box, effectiveCtx);
     if (resolved === null) return extras;
     const clipBox = refBoxUsed || normalizeBox(box);
     if (clipBox === null) return extras;
     return { ...extras, resolvedClipPath: resolved, clipBox };
   } catch (error) {
-    if (isKernelFaultError(error)) throw error;
-    rethrowValueCoreAdapterError(error);
-    return extras;
+    throw makeClipPathError('attach-failed', error);
   }
 }
 
@@ -1767,16 +1590,13 @@ export function attachResolvedClipPath(extras, box, ctx = {}) {
 
 function stampRefBox(record, refBox) {
   if (!record || typeof record !== 'object' || !refBox) return record;
-  try {
-    Object.defineProperty(record, 'refBox', {
-      value: refBox,
-      enumerable: false,
-      configurable: true,
-      writable: true,
-    });
-  } catch {
-    // Frozen records keep the plain shape; resolution then uses border-box.
-  }
+  if (Object.isFrozen(record) || !Object.isExtensible(record)) return record;
+  Object.defineProperty(record, 'refBox', {
+    value: refBox,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
   return record;
 }
 
@@ -1877,7 +1697,9 @@ function parseRectOrXywh(name, inner) {
  * optional geometry-box prefix (`border-box`/`padding-box`/`content-box`/
  * `fill-box`/`stroke-box`, stamped non-enumerably as `refBox`). Returns
  * `null` for `none`, `url(...)`, `path(...)` and any malformed declaration.
- * Never throws.
+ * CSS grammar misses return `null`; throwing `ctx.vars` getters or kernel
+ * `ValueCoreAdapterError` faults propagate (wrapped in `ClipPathError` with
+ * `code: 'CLIP_PATH_ERROR'` and `cause` when non-kernel-typed).
  *
  * `var()` references substitute through `ctx.vars` before parsing (see the
  * module header): with no vars context a var()-bearing declaration stays
@@ -1915,17 +1737,17 @@ export function parseBasicClipPath(text, ctx = {}) {
     }
     return null;
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return null;
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw makeClipPathError('parse-failed', error);
   }
 }
 
 /**
  * Parse and resolve a `clip-path` declaration string in one call:
  * `parseBasicClipPath(text)` against `box`. Returns the resolved shape or
- * `null` (none/url()/malformed/unresolvable). Never throws on JS oracle or
- * parse failures; when a clip kernel is configured, kernel faults throw
- * `ClipPathKernelError` (`code: 'CLIP_PATH_KERNEL_ERROR'`).
+ * `null` (none/url()/malformed/unresolvable). Kernel faults throw
+ * `ClipPathKernelError` (`code: 'CLIP_PATH_KERNEL_ERROR'`); host/getter faults
+ * throw `ClipPathError` (`code: 'CLIP_PATH_ERROR'`) with `cause`.
  *
  * @param {*} text declaration string
  * @param {*} box laid-out border box
@@ -1933,19 +1755,10 @@ export function parseBasicClipPath(text, ctx = {}) {
  * @returns {object|null}
  */
 export function resolveClipPathString(text, box, ctx = {}) {
-  // Kernel faults fail closed (throw), never swallowed into an unclipped string resolution;
-  // non-kernel parse/hostile-input errors still return null.
   if (typeof text === 'string' && clipPathKeyword(text) === 'inherit') {
     return resolveClipPathForBox({ type: 'inherit' }, box, ctx);
   }
-  let record = null;
-  try {
-    record = parseBasicClipPath(text, ctx);
-  } catch (error) {
-    if (isKernelFaultError(error)) throw error;
-    rethrowValueCoreAdapterError(error);
-    return null;
-  }
+  const record = parseBasicClipPath(text, ctx);
   if (record === null) return null;
   return resolveClipPathForBox(record, box, ctx);
 }
@@ -1956,11 +1769,8 @@ export function resolveClipPathString(text, box, ctx = {}) {
 
 function readFinitePoint(point) {
   if (!point || typeof point !== 'object') return null;
-  const x = safeGet(point, 'x');
-  const y = safeGet(point, 'y');
-  if (!x.ok || !y.ok) return null;
-  const fx = finiteNumber(x.value);
-  const fy = finiteNumber(y.value);
+  const fx = finiteNumber(point.x);
+  const fy = finiteNumber(point.y);
   return fx === null || fy === null ? null : { x: fx, y: fy };
 }
 
@@ -1968,9 +1778,8 @@ function readResolvedRect(rect) {
   if (!rect || typeof rect !== 'object') return null;
   const read = (keys) => {
     for (const key of keys) {
-      const res = safeGet(rect, key);
-      if (!res.ok) return null;
-      if (res.value !== undefined && res.value !== null) return finiteNumber(res.value);
+      const value = rect[key];
+      if (value !== undefined && value !== null) return finiteNumber(value);
     }
     return null;
   };
@@ -1983,12 +1792,10 @@ function readResolvedRect(rect) {
 }
 
 function readRadiusQuad(values) {
-  if (!safeIsArray(values) || safeLength(values) !== 4) return null;
+  if (!isArray(values) || arrayLength(values) !== 4) return null;
   const out = [];
   for (let i = 0; i < 4; i += 1) {
-    const res = safeGet(values, i);
-    if (!res.ok) return null;
-    const n = finiteNumber(res.value);
+    const n = finiteNumber(values[i]);
     if (n === null) return null;
     out.push(Math.max(0, n));
   }
@@ -1997,9 +1804,7 @@ function readRadiusQuad(values) {
 
 function readRoundQuad(round, field) {
   if (!round || typeof round !== 'object') return null;
-  const res = safeGet(round, field);
-  if (!res.ok) return null;
-  return readRadiusQuad(res.value);
+  return readRadiusQuad(round[field]);
 }
 
 // Bounded memo for the pure clip-geometry helpers: the same resolved shape is
@@ -2038,7 +1843,7 @@ function memoizedClipBounds(key, x, y, w, h) {
 const polygonGeometryMemo = new Map();
 
 function buildPolygonGeometry(points) {
-  const count = safeLength(points);
+  const count = arrayLength(points);
   if (count === null || count < 3 || count > MAX_RESOLVED_CLIP_POINTS) return null;
   const geometry = {
     points: [],
@@ -2049,9 +1854,7 @@ function buildPolygonGeometry(points) {
     vertexMax: 0,
   };
   for (let i = 0; i < count; i += 1) {
-    const entry = safeGet(points, i);
-    if (!entry.ok) return null;
-    const pt = readFinitePoint(entry.value);
+    const pt = readFinitePoint(points[i]);
     if (pt === null) return null;
     if (pt.x < geometry.minX) geometry.minX = pt.x;
     if (pt.y < geometry.minY) geometry.minY = pt.y;
@@ -2078,34 +1881,29 @@ function polygonGeometry(points) {
 export function clipShapeBounds(shape) {
   try {
     if (!shape || typeof shape !== 'object' || Array.isArray(shape)) return null;
-    const typeRes = safeGet(shape, 'type');
-    if (!typeRes.ok || typeof typeRes.value !== 'string') return null;
-    if (typeRes.value === 'polygon') {
-      const pointsRes = safeGet(shape, 'points');
-      if (!pointsRes.ok || !safeIsArray(pointsRes.value)) return null;
-      const geometry = polygonGeometry(pointsRes.value);
+    const type = shape.type;
+    if (typeof type !== 'string') return null;
+    if (type === 'polygon') {
+      const points = shape.points;
+      if (!Array.isArray(points)) return null;
+      const geometry = polygonGeometry(points);
       if (geometry === null) return null;
       const w = geometry.maxX - geometry.minX;
       const h = geometry.maxY - geometry.minY;
       if (!Number.isFinite(w) || !Number.isFinite(h) || !(w > 0) || !(h > 0)) return null;
       return { x: geometry.minX, y: geometry.minY, w, h };
     }
-    if (typeRes.value === 'inset') {
-      const rectRes = safeGet(shape, 'rect');
-      if (!rectRes.ok) return null;
-      const rect = readResolvedRect(rectRes.value);
+    if (type === 'inset') {
+      const rect = readResolvedRect(shape.rect);
       if (rect === null || !(rect.w > 0) || !(rect.h > 0)) return null;
       if (!Number.isFinite(rect.x) || !Number.isFinite(rect.y)
         || !Number.isFinite(rect.w) || !Number.isFinite(rect.h)) return null;
       const key = `i|${boundScalar(rect.x)}|${boundScalar(rect.y)}|${boundScalar(rect.w)}|${boundScalar(rect.h)}`;
       return memoizedClipBounds(key, rect.x, rect.y, rect.w, rect.h);
     }
-    if (typeRes.value === 'circle') {
-      const centerRes = safeGet(shape, 'center');
-      const radiusRes = safeGet(shape, 'radius');
-      if (!centerRes.ok || !radiusRes.ok) return null;
-      const center = readFinitePoint(centerRes.value);
-      const radius = finiteNumber(radiusRes.value);
+    if (type === 'circle') {
+      const center = readFinitePoint(shape.center);
+      const radius = finiteNumber(shape.radius);
       if (center === null || radius === null || !(radius > 0)) return null;
       const bounds = { x: center.x - radius, y: center.y - radius, w: radius * 2, h: radius * 2 };
       if (!Number.isFinite(bounds.x) || !Number.isFinite(bounds.y)
@@ -2113,14 +1911,10 @@ export function clipShapeBounds(shape) {
       const key = `c|${boundScalar(center.x)}|${boundScalar(center.y)}|${boundScalar(radius)}`;
       return memoizedClipBounds(key, bounds.x, bounds.y, bounds.w, bounds.h);
     }
-    if (typeRes.value === 'ellipse') {
-      const centerRes = safeGet(shape, 'center');
-      const rxRes = safeGet(shape, 'radiusX');
-      const ryRes = safeGet(shape, 'radiusY');
-      if (!centerRes.ok || !rxRes.ok || !ryRes.ok) return null;
-      const center = readFinitePoint(centerRes.value);
-      const rx = finiteNumber(rxRes.value);
-      const ry = finiteNumber(ryRes.value);
+    if (type === 'ellipse') {
+      const center = readFinitePoint(shape.center);
+      const rx = finiteNumber(shape.radiusX);
+      const ry = finiteNumber(shape.radiusY);
       if (center === null || rx === null || ry === null || !(rx > 0) || !(ry > 0)) return null;
       const bounds = { x: center.x - rx, y: center.y - ry, w: rx * 2, h: ry * 2 };
       if (!Number.isFinite(bounds.x) || !Number.isFinite(bounds.y)
@@ -2129,8 +1923,8 @@ export function clipShapeBounds(shape) {
       return memoizedClipBounds(key, bounds.x, bounds.y, bounds.w, bounds.h);
     }
     return null;
-  } catch {
-    return null;
+  } catch (error) {
+    throw makeClipPathError('bounds-failed', error);
   }
 }
 
@@ -2183,15 +1977,13 @@ function polygonContains(geometry, fillRule, px, py) {
 }
 
 function insetContains(shape, px, py) {
-  const rectRes = safeGet(shape, 'rect');
-  if (!rectRes.ok) return false;
-  const rect = readResolvedRect(rectRes.value);
+  const rect = readResolvedRect(shape.rect);
   if (rect === null || !(rect.w > 0) || !(rect.h > 0)) return false;
   if (px < rect.x || px > rect.x + rect.w || py < rect.y || py > rect.y + rect.h) return false;
-  const roundRes = safeGet(shape, 'round');
-  if (!roundRes.ok || roundRes.value === undefined || roundRes.value === null) return true;
-  let horizontal = readRoundQuad(roundRes.value, 'horizontal');
-  let vertical = readRoundQuad(roundRes.value, 'vertical');
+  const roundVal = shape.round;
+  if (roundVal === undefined || roundVal === null) return true;
+  let horizontal = readRoundQuad(roundVal, 'horizontal');
+  let vertical = readRoundQuad(roundVal, 'vertical');
   if (horizontal === null && vertical === null) return true;
   if (horizontal === null) horizontal = vertical.slice();
   if (vertical === null) vertical = horizontal.slice();
@@ -2229,8 +2021,8 @@ function insetContains(shape, px, py) {
 /**
  * Point-in-shape test for a resolved clip shape. Boundary points count as
  * inside. Invalid shapes or non-finite points return `false` (fail closed:
- * a point is never reported inside geometry that did not resolve). Never
- * throws.
+ * a point is never reported inside geometry that did not resolve). Throwing
+ * getters on `shape` throw `ClipPathError` (`code: 'CLIP_PATH_ERROR'`).
  *
  * @param {*} shape resolved shape from `resolveClipPathForBox`
  * @param {*} x point x (absolute layout px)
@@ -2243,38 +2035,30 @@ export function clipShapeContainsPoint(shape, x, y) {
     const py = finiteNumber(y);
     if (px === null || py === null) return false;
     if (!shape || typeof shape !== 'object' || Array.isArray(shape)) return false;
-    const typeRes = safeGet(shape, 'type');
-    if (!typeRes.ok || typeof typeRes.value !== 'string') return false;
-    if (typeRes.value === 'polygon') {
-      const pointsRes = safeGet(shape, 'points');
-      if (!pointsRes.ok || !safeIsArray(pointsRes.value)) return false;
-      const geometry = polygonGeometry(pointsRes.value);
+    const type = shape.type;
+    if (typeof type !== 'string') return false;
+    if (type === 'polygon') {
+      const points = shape.points;
+      if (!Array.isArray(points)) return false;
+      const geometry = polygonGeometry(points);
       if (geometry === null) return false;
-      const fillRes = safeGet(shape, 'fillRule');
-      const fillRule = fillRes.ok && fillRes.value === 'evenodd' ? 'evenodd' : 'nonzero';
+      const fillRule = shape.fillRule === 'evenodd' ? 'evenodd' : 'nonzero';
       return polygonContains(geometry, fillRule, px, py);
     }
-    if (typeRes.value === 'inset') return insetContains(shape, px, py);
-    if (typeRes.value === 'circle') {
-      const centerRes = safeGet(shape, 'center');
-      const radiusRes = safeGet(shape, 'radius');
-      if (!centerRes.ok || !radiusRes.ok) return false;
-      const center = readFinitePoint(centerRes.value);
-      const radius = finiteNumber(radiusRes.value);
+    if (type === 'inset') return insetContains(shape, px, py);
+    if (type === 'circle') {
+      const center = readFinitePoint(shape.center);
+      const radius = finiteNumber(shape.radius);
       if (center === null || radius === null || !(radius > 0)) return false;
       // hypot avoids dx*dx overflow (Infinity <= Infinity) for huge
       // hand-built shapes; a non-finite distance fails closed.
       const dist = Math.hypot(px - center.x, py - center.y);
       return Number.isFinite(dist) && dist <= radius;
     }
-    if (typeRes.value === 'ellipse') {
-      const centerRes = safeGet(shape, 'center');
-      const rxRes = safeGet(shape, 'radiusX');
-      const ryRes = safeGet(shape, 'radiusY');
-      if (!centerRes.ok || !rxRes.ok || !ryRes.ok) return false;
-      const center = readFinitePoint(centerRes.value);
-      const rx = finiteNumber(rxRes.value);
-      const ry = finiteNumber(ryRes.value);
+    if (type === 'ellipse') {
+      const center = readFinitePoint(shape.center);
+      const rx = finiteNumber(shape.radiusX);
+      const ry = finiteNumber(shape.radiusY);
       if (center === null || rx === null || ry === null || !(rx > 0) || !(ry > 0)) return false;
       // Scaled comparison: normalize ex/Ey into [-1, 1] without squaring
       // huge distances; hypot keeps the sum finite-checkable.
@@ -2285,8 +2069,8 @@ export function clipShapeContainsPoint(shape, x, y) {
       return Number.isFinite(norm) && norm <= 1;
     }
     return false;
-  } catch {
-    return false;
+  } catch (error) {
+    throw makeClipPathError('contains-point-failed', error);
   }
 }
 
@@ -2505,10 +2289,10 @@ function decodeUtf8Pure(bytes) {
 
 function isClipKernelMemoryLike(value) {
   if (!value || typeof value !== 'object') return false;
-  const buffer = safeGet(value, 'buffer');
-  if (!buffer.ok || !buffer.value || typeof buffer.value !== 'object') return false;
-  const byteLength = safeGet(buffer.value, 'byteLength');
-  return byteLength.ok && typeof byteLength.value === 'number' && byteLength.value >= 0;
+  const buffer = value.buffer;
+  if (!buffer || typeof buffer !== 'object') return false;
+  const byteLength = buffer.byteLength;
+  return typeof byteLength === 'number' && byteLength >= 0;
 }
 
 function isClipKernelExportsLike(value) {
@@ -2518,6 +2302,7 @@ function isClipKernelExportsLike(value) {
 // Normalize every accepted kernel injection shape (wasm exports table, wasm
 // Instance, `{ exports, memory }` wrapper, or alias wrappers such as
 // `{ kernel }` / `{ unifiedCore }`) to one exports table + one shared memory.
+// Throwing host getters propagate to the caller.
 function normalizeClipPathKernelSource(source) {
   if (!isClipKernelExportsLike(source)) return null;
   const seen = new Set();
@@ -2526,40 +2311,35 @@ function normalizeClipPathKernelSource(source) {
   const visit = (value, depth) => {
     if (depth > 4 || !isClipKernelExportsLike(value) || seen.has(value)) return;
     seen.add(value);
-    const exportsRes = safeGet(value, 'exports');
-    if (exportsRes.ok && isClipKernelExportsLike(exportsRes.value)) {
-      candidates.push(exportsRes.value);
-      const memRes = safeGet(value, 'memory');
-      if (memory === null && memRes.ok && isClipKernelMemoryLike(memRes.value)) {
-        memory = memRes.value;
+    const exportsVal = value.exports;
+    if (isClipKernelExportsLike(exportsVal)) {
+      candidates.push(exportsVal);
+      const memVal = value.memory;
+      if (memory === null && isClipKernelMemoryLike(memVal)) {
+        memory = memVal;
       }
-      if (exportsRes.value !== value) visit(exportsRes.value, depth + 1);
+      if (exportsVal !== value) visit(exportsVal, depth + 1);
       return;
     }
     candidates.push(value);
-    const memRes = safeGet(value, 'memory');
-    if (memory === null && memRes.ok && isClipKernelMemoryLike(memRes.value)) {
-      memory = memRes.value;
+    const memVal = value.memory;
+    if (memory === null && isClipKernelMemoryLike(memVal)) {
+      memory = memVal;
     }
     for (const key of CLIP_KERNEL_SOURCE_ALIAS_KEYS) {
-      const alias = safeGet(value, key);
-      if (alias.ok && alias.value !== undefined && alias.value !== null && alias.value !== value) {
-        visit(alias.value, depth + 1);
+      const alias = value[key];
+      if (alias !== undefined && alias !== null && alias !== value) {
+        visit(alias, depth + 1);
       }
     }
   };
-  try {
-    visit(source, 0);
-  } catch {
-    return null;
-  }
+  visit(source, 0);
   // Prefer the first candidate that carries the render ABI probe: alias
   // wrappers (e.g. `{ unifiedCore: { exports } }`) sit before the real
   // exports table in the candidate list.
   let exportsObj = null;
   for (const candidate of candidates) {
-    const probe = safeGet(candidate, 'air_render_abi_version');
-    if (probe.ok && typeof probe.value === 'function') {
+    if (typeof candidate.air_render_abi_version === 'function') {
       exportsObj = candidate;
       break;
     }
@@ -2567,15 +2347,18 @@ function normalizeClipPathKernelSource(source) {
   if (exportsObj === null && candidates.length > 0) exportsObj = candidates[0];
   if (exportsObj === null) return null;
   if (memory === null) {
-    const memRes = safeGet(exportsObj, 'memory');
-    if (memRes.ok && isClipKernelMemoryLike(memRes.value)) memory = memRes.value;
+    const memVal = exportsObj.memory;
+    if (isClipKernelMemoryLike(memVal)) memory = memVal;
   }
   return { exports: exportsObj, memory };
 }
 
 /**
  * Feature-detect the render kernel `abi-v8` clip-path resolution surface on
- * an injected kernel source. Never throws.
+ * an injected kernel source. Non-kernel shapes report `available: false`;
+ * throwing host getters or throwing `air_render_abi_version` /
+ * `air_render_clip_refbox_stride_u32` probes fail closed by throwing a typed
+ * `ClipPathKernelError` (`code: 'CLIP_PATH_KERNEL_ERROR'`) with `cause`.
  *
  * @param {*} source wasm exports table, wasm Instance, `{ exports, memory }`
  *   wrapper, or an alias wrapper (`kernel` / `unifiedCore` / ...)
@@ -2593,11 +2376,11 @@ export function detectClipPathKernelAbiV8(source) {
   let abiVersion = null;
   let clipRefboxStrideU32 = null;
   let reason = null;
-  let normalized = null;
+  let normalized;
   try {
     normalized = normalizeClipPathKernelSource(source);
-  } catch {
-    normalized = null;
+  } catch (error) {
+    throw makeKernelFaultError('kernel-source-probe-threw', error);
   }
   if (normalized === null) {
     reason = 'kernel-source-invalid';
@@ -2612,8 +2395,7 @@ export function detectClipPathKernelAbiV8(source) {
   }
   const exportsObj = normalized.exports;
   for (const name of CLIP_PATH_KERNEL_REQUIRED_FUNCTIONS) {
-    const res = safeGet(exportsObj, name);
-    if (!res.ok || typeof res.value !== 'function') missing.push(name);
+    if (typeof exportsObj[name] !== 'function') missing.push(name);
   }
   abiV8 = CLIP_PATH_KERNEL_V8_EXPORTS.every((name) => !missing.includes(name));
   const memoryOk = normalized.memory !== null;
@@ -2626,8 +2408,8 @@ export function detectClipPathKernelAbiV8(source) {
       const abi = exportsObj.air_render_abi_version();
       abiVersion = typeof abi === 'number' ? abi : null;
       if (abiVersion !== CLIP_PATH_KERNEL_ABI_VERSION) reason = 'abi-version-mismatch';
-    } catch {
-      reason = 'abi-probe-failed';
+    } catch (error) {
+      throw makeKernelFaultError('abi-probe-threw', error);
     }
     if (reason === null) {
       try {
@@ -2636,8 +2418,8 @@ export function detectClipPathKernelAbiV8(source) {
         if (clipRefboxStrideU32 !== CLIP_PATH_KERNEL_REFBOX_STRIDE_U32) {
           reason = 'clip-refbox-stride-mismatch';
         }
-      } catch {
-        reason = 'stride-probe-failed';
+      } catch (error) {
+        throw makeKernelFaultError('stride-probe-threw', error);
       }
     }
   }
@@ -2903,7 +2685,7 @@ function isKernelUst1ClipRowValid(row) {
   if (!row || typeof row !== 'object') return false;
   if (!Number.isInteger(row.kind) || row.kind < 1 || row.kind > 6) return false;
   if (!Number.isInteger(row.fillRule) || row.fillRule < 0 || row.fillRule > 2) return false;
-  if (!safeIsArray(row.points) || row.points.length > UST1_MAX_CLIP_POINTS) return false;
+  if (!Array.isArray(row.points) || row.points.length > UST1_MAX_CLIP_POINTS) return false;
   if (row.kind === SIDE_V2_CLIP_KIND.polygon) {
     if (row.points.length < 3) return false;
   } else if (row.points.length !== 0) {
@@ -2917,7 +2699,7 @@ function isKernelUst1ClipRowValid(row) {
   }
   for (const key of ['roundHorizontal', 'roundVertical']) {
     const list = row[key];
-    if (!safeIsArray(list)) return false;
+    if (!Array.isArray(list)) return false;
     if (list.length !== 0 && list.length !== 4) return false;
     for (const len of list) {
       if (!isKernelUst1LenValid(len, true)) return false;
@@ -2988,34 +2770,31 @@ function exceedsF32SubpixelBox(box) {
 //   outcome 'null'        - invalid/unresolvable record, box or reference box
 //                           (JS oracle also returns `null`)
 function planKernelClipRecord(clipPath, box, ctx, boxSource = null) {
-  try {
-    if (!clipPath || typeof clipPath !== 'object' || safeIsArray(clipPath)) {
-      return { outcome: 'null', reason: 'non-object-record' };
-    }
-    const normalizedBox = normalizeBox(box);
-    if (normalizedBox === null) return { outcome: 'null', reason: 'invalid-box' };
-    const context = ctx && typeof ctx === 'object' ? ctx : {};
-    const fontSize = finiteNumber(safeGet(context, 'fontSize').value) ?? 16;
-    const rootFontSize = finiteNumber(safeGet(context, 'rootFontSize').value) ?? 16;
-    const viewportRes = safeGet(context, 'viewport');
-    const viewportObj = viewportRes.ok && viewportRes.value && typeof viewportRes.value === 'object'
-      ? viewportRes.value
-      : {};
-    const viewport = {
-      width: finiteNumber(safeGet(viewportObj, 'width').value) ?? 0,
-      height: finiteNumber(safeGet(viewportObj, 'height').value) ?? 0,
-    };
-    const source = boxSource !== undefined && boxSource !== null ? boxSource : box;
-    const referenceBoxRes = safeGet(context, 'referenceBox');
-    const varsRes = safeGet(context, 'vars');
-    const resolvedCtx = {
-      fontSize,
-      rootFontSize,
-      viewport,
-      referenceBox: referenceBoxRes.ok ? referenceBoxRes.value : undefined,
-      referenceInsets: referenceInsetsFrom(context, source),
-      vars: varsRes.ok ? varsRes.value : undefined,
-    };
+  if (!clipPath || typeof clipPath !== 'object' || isArray(clipPath)) {
+    return { outcome: 'null', reason: 'non-object-record' };
+  }
+  const normalizedBox = normalizeBox(box);
+  if (normalizedBox === null) return { outcome: 'null', reason: 'invalid-box' };
+  const context = ctx && typeof ctx === 'object' ? ctx : {};
+  const fontSize = finiteNumber(context.fontSize) ?? 16;
+  const rootFontSize = finiteNumber(context.rootFontSize) ?? 16;
+  const viewportRaw = context.viewport;
+  const viewportObj = viewportRaw && typeof viewportRaw === 'object'
+    ? viewportRaw
+    : {};
+  const viewport = {
+    width: finiteNumber(viewportObj.width) ?? 0,
+    height: finiteNumber(viewportObj.height) ?? 0,
+  };
+  const source = boxSource !== undefined && boxSource !== null ? boxSource : box;
+  const resolvedCtx = {
+    fontSize,
+    rootFontSize,
+    viewport,
+    referenceBox: context.referenceBox,
+    referenceInsets: referenceInsetsFrom(context, source),
+    vars: context.vars,
+  };
     const prepared = prepareSymbolicShape(clipPath, resolvedCtx);
     if (prepared === null) return { outcome: 'null', reason: 'symbolic-shape-invalid' };
     const refPlan = computeReferenceBoxPlan(clipPath, normalizedBox, resolvedCtx, source);
@@ -3085,27 +2864,18 @@ function planKernelClipRecord(clipPath, box, ctx, boxSource = null) {
       rootFontSize,
       viewport: { width: viewport.width, height: viewport.height },
     };
-    const clipRow = encodeKernelUst1ClipRow(prepared, refPlan.effective, calcCtx);
-    if (clipRow === null || !isKernelUst1ClipRowValid(clipRow)) {
-      return { outcome: 'unsupported', reason: 'clip-row-unencodable' };
-    }
-    return { outcome: 'ready', clipRow, refPlan, fontSize, rootFontSize, viewport, prepared };
-  } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return { outcome: 'null', reason: 'invalid-input' };
+  const clipRow = encodeKernelUst1ClipRow(prepared, refPlan.effective, calcCtx);
+  if (clipRow === null || !isKernelUst1ClipRowValid(clipRow)) {
+    return { outcome: 'unsupported', reason: 'clip-row-unencodable' };
   }
+  return { outcome: 'ready', clipRow, refPlan, fontSize, rootFontSize, viewport, prepared };
 }
 
 function kernelUncoveredReasonForRecord(clipPath, context, boxSource, normalizedBox) {
-  try {
-    const normBox = normalizedBox || normalizeBox(box) || { x: 0, y: 0, w: 100, h: 100 };
-    const plan = planKernelClipRecord(clipPath, normBox, context || {}, boxSource);
-    if (plan.outcome === 'unsupported') return plan.reason || 'kernel-domain-unsupported';
-    return null;
-  } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return null;
-  }
+  const normBox = normalizedBox || normalizeBox(box) || { x: 0, y: 0, w: 100, h: 100 };
+  const plan = planKernelClipRecord(clipPath, normBox, context || {}, boxSource);
+  if (plan.outcome === 'unsupported') return plan.reason || 'kernel-domain-unsupported';
+  return null;
 }
 
 // Reconstruct exact JS-geometry coordinates when the kernel returns its
@@ -3269,23 +3039,10 @@ export function createClipPathKernelAdapter(source) {
   const memory = normalized.memory;
 
   function encodeClipUst1Words(clipRow) {
-    if (!isKernelUst1ClipRowValid(clipRow)) {
-      throw makeUnsupportedInputError('ust1-clip-row-out-of-domain');
-    }
     const tables = {};
     for (const name of CLIP_KERNEL_UST1_TABLES) tables[name] = [];
     tables.clipShapes = [clipRow];
-    let bytes;
-    try {
-      bytes = encodeUst1({ tables, strings: [] });
-    } catch (error) {
-      // A schema validation RangeError on our own staged row is an input-domain
-      // representation limit, never a kernel fault (and never touches wasm).
-      if (error instanceof RangeError) {
-        throw makeUnsupportedInputError('ust1-encode-range');
-      }
-      throw error;
-    }
+    const bytes = encodeUst1({ tables, strings: [] });
     const wordCount = bytes.length >>> 2;
     const words = new Uint32Array(wordCount);
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -3413,84 +3170,50 @@ export function createClipPathKernelAdapter(source) {
   }
 
   function readKernelProtocolError(handle) {
-    const ptrFn = safeGet(exportsObj, 'air_render_protocol_error_ptr').value;
-    const lenFn = safeGet(exportsObj, 'air_render_protocol_error_len').value;
+    const ptrFn = exportsObj.air_render_protocol_error_ptr;
+    const lenFn = exportsObj.air_render_protocol_error_len;
     if (typeof ptrFn !== 'function' || typeof lenFn !== 'function') return '';
-    try {
-      const len = lenFn(handle) >>> 0;
-      const ptr = ptrFn(handle) >>> 0;
-      if (len === 0 || ptr === 0) return '';
-      const buffer = safeGet(memory, 'buffer');
-      if (!buffer.ok || !buffer.value || ptr + len > buffer.value.byteLength) return '';
-      const bytes = new Uint8Array(buffer.value, ptr, len);
-      return decodeUtf8Pure(bytes);
-    } catch {
-      return '';
-    }
+    const len = lenFn(handle) >>> 0;
+    const ptr = ptrFn(handle) >>> 0;
+    if (len === 0 || ptr === 0) return '';
+    const buffer = memory.buffer;
+    if (!buffer || ptr + len > buffer.byteLength) return '';
+    const bytes = new Uint8Array(buffer, ptr, len);
+    return decodeUtf8Pure(bytes);
   }
 
   function readKernelLastStatus(handle) {
-    const statusFn = safeGet(exportsObj, 'air_render_last_status').value;
+    const statusFn = exportsObj.air_render_last_status;
     if (typeof statusFn !== 'function') return null;
-    try {
-      return statusFn(handle) >>> 0;
-    } catch {
-      return null;
-    }
+    return statusFn(handle) >>> 0;
   }
 
   function readKernelUnsupportedFeature(handle) {
-    const fn = safeGet(exportsObj, 'air_render_unsupported_feature').value;
+    const fn = exportsObj.air_render_unsupported_feature;
     if (typeof fn !== 'function') return 0;
-    try {
-      return fn(handle) >>> 0;
-    } catch {
-      return 0;
-    }
+    return fn(handle) >>> 0;
   }
 
   function readKernelClipTable(handle, prepared) {
-    let len = 0;
-    let width = 0;
-    let height = 0;
-    let ptr = 0;
-    try {
-      len = exportsObj.air_render_clip_table_len(handle) >>> 0;
-      if (len === 0) return { kind: 'malformed', reason: 'empty-clip-table' };
-      height = exportsObj.air_render_clip_table_height(handle) >>> 0;
-      width = exportsObj.air_render_clip_table_width(handle) >>> 0;
-      ptr = exportsObj.air_render_clip_table_ptr(handle) >>> 0;
-    } catch (error) {
-      throw makeKernelFaultError('clip-table-probe-threw', error);
-    }
+    const len = exportsObj.air_render_clip_table_len(handle) >>> 0;
+    if (len === 0) return { kind: 'malformed', reason: 'empty-clip-table' };
+    const height = exportsObj.air_render_clip_table_height(handle) >>> 0;
+    const width = exportsObj.air_render_clip_table_width(handle) >>> 0;
+    const ptr = exportsObj.air_render_clip_table_ptr(handle) >>> 0;
     if (height !== 1 || width === 0 || ptr === 0 || (ptr % 4) !== 0 || len < width * 4) {
       return { kind: 'malformed', reason: `bad-clip-table-dims:${width}x${height}:${len}` };
     }
-    const buffer = safeGet(memory, 'buffer');
-    if (!buffer.ok || !buffer.value || typeof buffer.value.byteLength !== 'number'
-      || ptr + len * 4 > buffer.value.byteLength) {
+    const buffer = memory.buffer;
+    if (!buffer || typeof buffer.byteLength !== 'number'
+      || ptr + len * 4 > buffer.byteLength) {
       return { kind: 'malformed', reason: 'clip-table-out-of-bounds' };
     }
-    let data;
-    try {
-      data = new Float32Array(buffer.value, ptr, len).slice();
-    } catch (error) {
-      throw makeKernelFaultError('clip-table-read-failed', error);
-    }
+    const data = new Float32Array(buffer, ptr, len).slice();
     return decodeKernelClipShapeRow(data, prepared);
   }
 
   function runKernelClipBuild(clipRow, refPlan, fontSize, rootFontSize, viewport, prepared) {
-    let ust1Words;
-    try {
-      ust1Words = encodeClipUst1Words(clipRow);
-    } catch (error) {
-      if (error && typeof error === 'object'
-        && safeGet(error, 'code').value === CLIP_PATH_UNSUPPORTED_INPUT_CODE) {
-        return { kind: 'unsupported', reason: safeGet(error, 'reason').value || 'ust1-encode' };
-      }
-      return { kind: 'fault', reason: 'ust1-encode-failed', cause: error };
-    }
+    const ust1Words = encodeClipUst1Words(clipRow);
     const nodes = new Uint32Array(2 * 12);
     // Node 0: unpainted root element (display block, transparent background).
     nodes[0] = 0xffffffff;
@@ -3558,36 +3281,29 @@ export function createClipPathKernelAdapter(source) {
     const tables = [nodes, children, styles, ust1Words, refbox];
     let totalWords = 0;
     for (const words of tables) totalWords += words.length;
-    let basePtr = 0;
-    try {
-      basePtr = exportsObj.air_render_input_ensure_capacity(totalWords * 4) >>> 0;
-    } catch (error) {
-      return { kind: 'fault', reason: 'ensure-capacity-threw', cause: error };
+    const basePtr = exportsObj.air_render_input_ensure_capacity(totalWords * 4) >>> 0;
+    if (basePtr === 0) {
+      throw makeKernelFaultError('ensure-capacity-null', new Error('air_render_input_ensure_capacity returned 0'));
     }
-    if (basePtr === 0) return { kind: 'fault', reason: 'ensure-capacity-null' };
-    const bufferRes = safeGet(memory, 'buffer');
-    if (!bufferRes.ok || !bufferRes.value || typeof bufferRes.value.byteLength !== 'number'
-      || basePtr + totalWords * 4 > bufferRes.value.byteLength) {
-      return { kind: 'fault', reason: 'input-buffer-out-of-bounds' };
+    const buffer = memory.buffer;
+    if (!buffer || typeof buffer.byteLength !== 'number'
+      || basePtr + totalWords * 4 > buffer.byteLength) {
+      throw makeKernelFaultError('input-buffer-out-of-bounds', new RangeError('staged clip input exceeds wasm memory'));
     }
-    let ptrs;
-    try {
-      const view = new Uint32Array(bufferRes.value, basePtr, totalWords);
-      ptrs = [];
-      let offset = 0;
-      for (const words of tables) {
-        view.set(words, offset);
-        ptrs.push(basePtr + offset * 4);
-        offset += words.length;
-      }
-    } catch (error) {
-      return { kind: 'fault', reason: 'input-buffer-stage-failed', cause: error };
+    const view = new Uint32Array(buffer, basePtr, totalWords);
+    const ptrs = [];
+    let offset = 0;
+    for (const words of tables) {
+      view.set(words, offset);
+      ptrs.push(basePtr + offset * 4);
+      offset += words.length;
     }
     const [nodesPtr, childrenPtr, stylesPtr, ust1Ptr, refboxPtr] = ptrs;
-    let handle = 0;
+    const handle = exportsObj.air_render_session_new() >>> 0;
+    if (handle === 0) {
+      throw makeKernelFaultError('session-new-failed', new Error('air_render_session_new returned 0'));
+    }
     try {
-      handle = exportsObj.air_render_session_new() >>> 0;
-      if (handle === 0) return { kind: 'fault', reason: 'session-new-failed' };
       const stages = [
         ['set-viewport', () => exportsObj.air_render_set_viewport(handle, viewport.width, viewport.height, 1, 0, 0)],
         ['set-tree', () => exportsObj.air_render_set_tree(handle, nodesPtr, nodes.length, childrenPtr, children.length)],
@@ -3600,11 +3316,11 @@ export function createClipPathKernelAdapter(source) {
       for (const [label, fn] of stages) {
         const status = fn() >>> 0;
         if (status !== 0) {
-          return {
-            kind: 'fault',
-            reason: `${label}-status-${status}`,
-            protocolError: readKernelProtocolError(handle),
-          };
+          const protocolError = readKernelProtocolError(handle);
+          throw makeKernelFaultError(
+            `${label}-status-${status}`,
+            new Error(protocolError ? `${label}-status-${status} (${protocolError})` : `${label}-status-${status}`),
+          );
         }
       }
       const buildStatus = exportsObj.air_render_build(handle) >>> 0;
@@ -3620,9 +3336,10 @@ export function createClipPathKernelAdapter(source) {
         if (buildStatus === 2 && protocolError === 'clip-shape-invalid') {
           return { kind: 'input-rejected', reason: protocolError, status: lastStatus ?? buildStatus };
         }
+        const reason = `build-status-${buildStatus}`;
         return {
           kind: 'fault',
-          reason: `build-status-${buildStatus}`,
+          reason,
           status: lastStatus ?? buildStatus,
           protocolError,
           unsupportedFeature,
@@ -3634,16 +3351,10 @@ export function createClipPathKernelAdapter(source) {
       }
       return decoded;
     } catch (error) {
-      if (isKernelFaultError(error)) return { kind: 'fault', reason: 'kernel-fault', cause: error };
-      return { kind: 'fault', reason: 'kernel-export-threw', cause: error };
+      if (isKernelFaultError(error)) throw error;
+      throw makeKernelFaultError('kernel-export-threw', error);
     } finally {
-      if (handle !== 0) {
-        try {
-          exportsObj.air_render_session_free(handle);
-        } catch {
-          // Session release is best-effort and never masks the result/fault.
-        }
-      }
+      exportsObj.air_render_session_free(handle);
     }
   }
 
@@ -3665,18 +3376,12 @@ export function createClipPathKernelAdapter(source) {
   //     kernel/export/protocol/table faults (never silently substitutes JS).
   function runAdapterResolve(clipPath, box, ctx) {
     const plan = planKernelClip(clipPath, box, ctx);
-    if (plan.outcome === 'null') return null;
-    if (plan.outcome === 'unsupported') {
-      throw makeUnsupportedInputError(plan.reason);
-    }
+    if (plan.outcome === 'null' || plan.outcome === 'unsupported') return null;
     const result = runKernelClipBuild(
       plan.clipRow, plan.refPlan, plan.fontSize, plan.rootFontSize, plan.viewport, plan.prepared,
     );
-    if (result.kind === 'unsupported') {
-      throw makeUnsupportedInputError(result.reason);
-    }
     if (result.kind === 'shape') {
-      try { plan.context.refBoxUsed = plan.refPlan.effective; } catch { /* probe stays empty */ }
+      reportRefBoxUsed(plan.context, plan.refPlan.effective);
       return result.shape;
     }
     if (result.kind === 'empty') {
@@ -3688,7 +3393,7 @@ export function createClipPathKernelAdapter(source) {
         plan.viewport,
       );
       if (reconstructed !== null) {
-        try { plan.context.refBoxUsed = plan.refPlan.effective; } catch { /* probe stays empty */ }
+        reportRefBoxUsed(plan.context, plan.refPlan.effective);
       }
       return reconstructed;
     }
@@ -3697,7 +3402,7 @@ export function createClipPathKernelAdapter(source) {
     }
     throw makeKernelFaultError(
       result.reason,
-      result.cause || new Error(
+      new Error(
         result.protocolError ? `${result.reason} (${result.protocolError})` : result.reason,
       ),
     );
@@ -3713,10 +3418,6 @@ export function createClipPathKernelAdapter(source) {
         return runAdapterResolve(clipPath, box, ctx);
       } catch (error) {
         if (isKernelFaultError(error)) throw error;
-        if (error && typeof error === 'object'
-          && safeGet(error, 'code').value === CLIP_PATH_UNSUPPORTED_INPUT_CODE) {
-          return null;
-        }
         throw makeKernelFaultError('adapter-threw', error);
       }
     },
@@ -3724,14 +3425,7 @@ export function createClipPathKernelAdapter(source) {
       if (typeof text !== 'string') return null;
       const low = text.trim().toLowerCase();
       if (low === 'inherit' || low === 'none' || low === '') return null;
-      let record = null;
-      try {
-        record = parseBasicClipPath(text, ctx);
-      } catch (error) {
-        if (isKernelFaultError(error)) throw error;
-        rethrowValueCoreAdapterError(error);
-        return null;
-      }
+      const record = parseBasicClipPath(text, ctx);
       if (record === null) return null;
       return this.resolveClipPath(record, box, ctx);
     },

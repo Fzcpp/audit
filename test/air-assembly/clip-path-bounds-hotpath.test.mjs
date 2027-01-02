@@ -193,11 +193,22 @@ test('M665 invalid shapes still fail closed to null/false after memoization', ()
   assert.equal(clipShapeContainsPoint(null, 0, 0), false);
   assert.equal(clipShapeContainsPoint({ type: 'circle', center: { x: 0, y: 0 }, radius: 1 }, NaN, 0), false);
 
-  // Hostile getters must not poison the memo and must keep failing closed.
+  // Throwing getters fail closed with a typed error and never poison the memo.
   const hostile = {};
   Object.defineProperty(hostile, 'type', { get() { throw new Error('boom'); } });
-  assert.equal(clipShapeBounds(hostile), null);
-  assert.equal(clipShapeContainsPoint(hostile, 0, 0), false);
+  assert.throws(
+    () => clipShapeBounds(hostile),
+    (error) => error.code === 'CLIP_PATH_ERROR' && error.name === 'ClipPathError' && error.cause?.message === 'boom',
+  );
+  assert.throws(
+    () => clipShapeContainsPoint(hostile, 0, 0),
+    (error) => error.code === 'CLIP_PATH_ERROR' && error.cause?.message === 'boom',
+  );
+  assert.deepEqual(
+    clipShapeBounds({ type: 'circle', center: { x: 1, y: 2 }, radius: 3 }),
+    { x: -2, y: -1, w: 6, h: 6 },
+    'memo stays clean after a throwing getter',
+  );
 
   // Huge-but-finite geometry keeps its overflow-safe behavior on memo hits.
   const huge = { type: 'polygon', points: [{ x: -1e200, y: 0 }, { x: 1e200, y: 0 }, { x: 0, y: 1e200 }] };
