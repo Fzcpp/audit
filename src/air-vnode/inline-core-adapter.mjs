@@ -676,6 +676,7 @@ function createAdapterInstance(exports, memory) {
 
   const spanPtrs = new Uint32Array(MAX_ENCODED_SPANS);
   const spanLens = new Uint32Array(MAX_ENCODED_SPANS);
+  let stageMemView = null;
 
   /**
    * Publish the packed scratch window (1..3 spans, each 4-byte aligned) into
@@ -708,18 +709,32 @@ function createAdapterInstance(exports, memory) {
         { operation, base, bytes: total },
       );
     }
-    const src = encodedWindow.length === total ? encodedWindow : encodedWindow.subarray(0, total);
-    new Uint8Array(buf, base, total).set(src);
-    for (let i = 0; i < count; i++) {
-      const len = encodedSpanLengths[i];
-      if (len === 0) {
-        spanPtrs[i] = 0;
-        spanLens[i] = 0;
-      } else {
-        spanPtrs[i] = base + encodedSpanOffsets[i];
-        spanLens[i] = len;
-      }
+    let dst = stageMemView;
+    if (dst === null || dst.buffer !== buf) {
+      dst = stageMemView = new Uint8Array(buf);
     }
+    const src = encodedWindow;
+    if (src.length === total) {
+      dst.set(src, base);
+    } else {
+      for (let i = 0, j = base; i < total; i++, j++) dst[j] = src[i];
+    }
+    let p0 = 0, n0 = 0, p1 = 0, n1 = 0, p2 = 0, n2 = 0;
+    if (count > 0) {
+      n0 = encodedSpanLengths[0];
+      if (n0 !== 0) p0 = base + encodedSpanOffsets[0];
+    }
+    if (count > 1) {
+      n1 = encodedSpanLengths[1];
+      if (n1 !== 0) p1 = base + encodedSpanOffsets[1];
+    }
+    if (count > 2) {
+      n2 = encodedSpanLengths[2];
+      if (n2 !== 0) p2 = base + encodedSpanOffsets[2];
+    }
+    spanPtrs[0] = p0; spanLens[0] = n0;
+    spanPtrs[1] = p1; spanLens[1] = n1;
+    spanPtrs[2] = p2; spanLens[2] = n2;
   };
 
   /** Decode the kernel entry records + string pool into fresh JS triples. */
