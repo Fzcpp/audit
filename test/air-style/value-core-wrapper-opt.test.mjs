@@ -27,7 +27,7 @@ const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core
 const current = await import(pathToFileURL(ADAPTER_PATH).href);
 
 function loadBaseline() {
-  const source = execFileSync('git', ['show', 'audit-tower-base:src/air-style/value-core-adapter.mjs'], {
+  const source = execFileSync('git', ['show', '345512bd6f9b996a956c7a80fc5f98ca8829360f:src/air-style/value-core-adapter.mjs'], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,

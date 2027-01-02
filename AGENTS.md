@@ -295,6 +295,18 @@
 - **npm 加速**：在服务器上安装 npm 依赖可使用 `npm ci --registry=https://registry.npmmirror.com`（或 `npm install --registry=https://registry.npmmirror.com`）加速；该镜像参数仅作为命令行临时参数使用，不为此在仓库内提交改写 registry 的配置文件。
 - **apt/dpkg 串行铁律（已发生过的运维事故教训）**：**严禁同时运行两个 `apt`/`apt-get`/`dpkg` 进程**。曾因并发 dpkg 造成 dpkg 状态写入中断；任何系统包操作前必须确认前一个 apt/dpkg 进程已完全退出，若状态损坏须先串行执行 `sudo dpkg --configure -a` 修复后再继续，绝不在后台并行装包。
 
+## 5B. 本机测试与重计算资源硬闸（2027-01-02 物理内存耗尽事故后强制生效）
+
+> 事故教训（【代码实证】日志与实测）：本机物理内存 21.4 GB，单次 `safe-node-test` 实测峰值约 6 个 node 进程 / 1.2 GB 工作集，且旧版监控每 700ms 拉起一次 491ms 的 PowerShell WMI 查询。20–30 个 agent 并发跑测试物理需求超 35 GB，把系统可用物理内存压到 790 MB，造成 `git.exe` `0xc0000409` 崩溃、`spawn UNKNOWN`、引擎 68 分钟零日志后被桌面壳强杀重启（全部后台 agent 随之团灭）。以下纪律为硬红线：
+
+1. **所有 `.test.mjs` 必须且只能走全局带闸入口**：`SAFE_TEST_MAX_SEC=90 node D:/Projects2027/lowpoly-game/out/safe-node-test.mjs <1–6 个明确 .test.mjs 路径>`。该入口内置全机最多 **4 个测试树并发**的原子锁槽（`out/test-gate/slots/`）、可用物理内存 **<4 GB 拒绝开测排队**、运行中可用内存 **<1.8 GB 立即 taskkill 测试树**、默认堆上限 1536 MB / 树 RSS 上限 2048 MB / 墙钟上限（`SAFE_TEST_MAX_SEC` 封顶 240s）。
+   - 日志出现 `[safe-node-test] queued` 表示在等全机测试槽位，**属正常现象**，必须设足 Bash timeout（建议 180–240s）前台等待完成，**绝不**并行发起多个测试 Bash 调用、绝不裸跑 `node --test` / `npm test` 绕过该闸。
+2. **自定义重验证/基准/差分脚本同样走全局闸**：写入自己 worktree 的 gitignored `out/<name>.mjs` 后，用 `node D:/Projects2027/lowpoly-game/out/safe-heavy-node.mjs out/<name>.mjs` 执行（或 `node D:/Projects2027/lowpoly-game/out/safe-heavy-node.mjs --eval "..."`）。该包装器与 `safe-node-test.mjs` **共用同一个全局槽位池**、默认堆上限 1024 MB、默认 90s 超时与同一内存下限。**禁止**直接裸跑 `node -e` 大循环脚本。
+3. **Rust/wasm 重编纪律**：同一时刻全仓最多 **1 个**改 `crates/` 并重建 `audit_core.wasm` 的 mission（其余 mission 严禁改 `crates/`、严禁跑 cargo）。重编使用全新 `os.tmpdir()` 下的 `CARGO_TARGET_DIR`，`cargo test` 与 `build-wasm.mjs` 不得与其他 cargo 并发跑；临时目录验证路径在 `os.tmpdir()` 内后用 Node `fs.rmSync` 清理。
+4. **测试基线 oracle 必须用固定 commit sha**：测试里 `git show` 取基线模块一律用固定 40 位 sha 字面量（如基点 sha 或合入 merge 的第一父提交 `M^1`），**严禁**写 `'audit-tower-base'` 或 `'HEAD'`（合并后移动 ref 会指到优化后代码，导致自比恒真失去牙齿或 spy 断言自指红）。
+5. **本机活跃 agent 并发上限 14（硬上限 16，取代 ADR-035 在本机的数值执行口径；32 仅作理论参考）**：以 harness `TaskList` 实时在跑任务（worker + reviewer 合计）为准，本机 21.4 GB 物理内存上持续目标 **10–14 个真实任务**，严禁超 16；全局 4 槽测试闸与 4 GB 内存下限为不可关闭的物理兜底。真活优先、不凑数；任务只做小切口并在硬盒内收尾。
+6. **运维禁区**：严禁对 `.tower/worktrees`、`.tower/comms`、各 worktree `out/` 或会话 `agents/` 目录跑递归 `du` / 无过滤递归 `grep -r`（瞬时产生巨量磁盘扫描与工具超时）；本地不跑无授权 Chrome（需浏览器门必须任务单授权并遵守 §5 锁槽）；远端清理进程只用 `pkill -x chrome`，禁止 `pkill -f` 匹配可能出现在自身命令行里的路径字符串。
+
 ## 6. 测试、性能与像素门纪律
 
 1. **纯 Node 门（ADR-032 迁移期口径）**：在 `audit/` 下执行 `npm test`（等价 `node --test`）并确认 0 fail、0 非预期 skip 的要求**在终态迁移期延后到稳定化阶段**（见 §1B / `docs/12` §10）：迁移期只强制 build 成功与架构/数据完整性/内存安全/ABI 契约正确，逐任务测试与 wall-clock/性能/计时阈值类测试（timer ceilings、microbenchmark 等）**不修、不重跑、不阻塞**，结果如实登记 backlog；报告里写实际执行过的命令与 `pass`/`fail` 数，不要写「应该能过」。稳定化阶段恢复全量 0 fail 要求。

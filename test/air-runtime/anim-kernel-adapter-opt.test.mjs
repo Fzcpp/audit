@@ -36,7 +36,7 @@ const WASM_MODULE = new WebAssembly.Module(WASM_BYTES);
 function loadBaseline() {
   let source;
   try {
-    source = execFileSync('git', ['show', 'audit-tower-base:src/air-runtime/anim-kernel-adapter.mjs'], {
+    source = execFileSync('git', ['show', '55612248770fdf3fbf80238c1d9dcc130e0f288e:src/air-runtime/anim-kernel-adapter.mjs'], {
       cwd: adapterDir,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
