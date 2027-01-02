@@ -276,6 +276,8 @@ export function shadowHaloExtent(shadowBlur) {
 // fails closed by throwing ValueCoreAdapterError. Every ValueCoreAdapterError
 // (unbound, invalid provider binding, status 11/12, bad UTF-8, throwing export)
 // is rethrown from the catch below instead of degrading to NaN.
+const COLOR_PARSE_OPTIONS = Object.freeze({ strict: false });
+
 function requireKernelColorAdapter(operation) {
   const adapter = resolveValueCoreAdapter();
   if (adapter === null) {
@@ -292,7 +294,7 @@ export function parseShadowColorAlpha(color) {
   try {
     const adapter = requireKernelColorAdapter('parseShadowColorAlpha');
     if (typeof color !== 'string') return NaN;
-    const parsed = adapter.parseColor(color, { strict: false });
+    const parsed = adapter.parseColor(color, COLOR_PARSE_OPTIONS);
     if (parsed) return parsed.a;
     const s = color.trim().toLowerCase();
     if (s === '') return 0;
@@ -491,7 +493,7 @@ function contextHasShadowOrFilter(ctx) {
         shadowVisible = true;
       } else {
         const adapter = requireKernelColorAdapter('contextHasShadowOrFilter');
-        const parsed = adapter.parseColor(color, { strict: false });
+        const parsed = adapter.parseColor(color, COLOR_PARSE_OPTIONS);
         shadowVisible = parsed ? parsed.a > 0 : color.trim() !== '';
       }
     }
@@ -501,7 +503,7 @@ function contextHasShadowOrFilter(ctx) {
     if (!Number.isFinite(blur) || !Number.isFinite(ox) || !Number.isFinite(oy)) return true;
     if (blur > 0 || ox !== 0 || oy !== 0) return true;
     const filter = ctx ? ctx.filter : undefined;
-    if (typeof filter === 'string') {
+    if (typeof filter === 'string' && filter !== 'none' && filter !== '') {
       const lowerFilter = filter.trim().toLowerCase();
       if (lowerFilter !== '' && lowerFilter !== 'none') return true;
     }
@@ -533,7 +535,7 @@ function preflightDrawColors(ctx) {
       continue;
     }
     if (typeof value !== 'string') continue;
-    adapter.parseColor(value, { strict: false });
+    adapter.parseColor(value, COLOR_PARSE_OPTIONS);
   }
 }
 
@@ -836,20 +838,33 @@ function registerWrappedOwner(context, owner) {
       }
       return;
     }
-    if (name === 'translate' || name === 'scale' || name === 'rotate' || name === 'transform') {
-      let local = null;
-      if (name === 'translate') {
-        const tx = safeNum(args[0]);
-        const ty = safeNum(args[1]);
-        if (Number.isFinite(tx) && Number.isFinite(ty)) local = [1, 0, 0, 1, tx, ty];
-      } else if (name === 'scale') {
-        const sx = safeNum(args[0]);
-        const sy = safeNum(args[1]);
-        if (Number.isFinite(sx) && Number.isFinite(sy)) local = [sx, 0, 0, sy, 0, 0];
-      } else if (name === 'rotate') {
-        const a = safeNum(args[0]);
-        if (Number.isFinite(a)) local = [Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), 0, 0];
-      } else if (args.length >= 6) local = matrix6FromArgs(args);
+    if (name === 'translate') {
+      const tx = safeNum(args[0]);
+      const ty = safeNum(args[1]);
+      if (Number.isFinite(tx) && Number.isFinite(ty)) state.dirtyMatrix = matrixMultiplyLocal(state.dirtyMatrix, 1, 0, 0, 1, tx, ty);
+      else state.dirtyTransformUnknown = true;
+      return;
+    }
+    if (name === 'scale') {
+      const sx = safeNum(args[0]);
+      const sy = safeNum(args[1]);
+      if (Number.isFinite(sx) && Number.isFinite(sy)) state.dirtyMatrix = matrixMultiplyLocal(state.dirtyMatrix, sx, 0, 0, sy, 0, 0);
+      else state.dirtyTransformUnknown = true;
+      return;
+    }
+    if (name === 'rotate') {
+      const a = safeNum(args[0]);
+      if (Number.isFinite(a)) {
+        const c = Math.cos(a);
+        const sn = Math.sin(a);
+        state.dirtyMatrix = matrixMultiplyLocal(state.dirtyMatrix, c, sn, -sn, c, 0, 0);
+      } else {
+        state.dirtyTransformUnknown = true;
+      }
+      return;
+    }
+    if (name === 'transform') {
+      const local = args.length >= 6 ? matrix6FromArgs(args) : null;
       if (local) state.dirtyMatrix = matrixMultiply(state.dirtyMatrix, local);
       else state.dirtyTransformUnknown = true;
     }
@@ -910,8 +925,10 @@ function registerWrappedOwner(context, owner) {
           break;
         }
       }
-      callArgs = callArgs.slice();
-      callArgs[0] = resolved;
+      if (resolved !== callArgs[0]) {
+        callArgs = callArgs.slice();
+        callArgs[0] = resolved;
+      }
     }
     // M911 P2-1: a missing host method or a host call that throws degrades
     // to undefined with no dirty bump; tracked enhancements still apply.
@@ -959,7 +976,7 @@ function registerWrappedOwner(context, owner) {
       };
     }
     if (name === 'getTransform') {
-      return () => matrixToDOMMatrixLike(state.matrix.slice());
+      return () => matrixToDOMMatrixLike(state.matrix);
     }
     if (name === 'setTransform') {
       return (...args) => {
@@ -1039,7 +1056,7 @@ function registerWrappedOwner(context, owner) {
         const tx = safeNum(args[0]);
         const ty = safeNum(args[1]);
         if (Number.isFinite(tx) && Number.isFinite(ty)) {
-          state.matrix = matrixMultiply(state.matrix, [1, 0, 0, 1, tx, ty]);
+          state.matrix = matrixMultiplyLocal(state.matrix, 1, 0, 0, 1, tx, ty);
         }
         return callEnhanced(name, args);
       };
@@ -1049,7 +1066,7 @@ function registerWrappedOwner(context, owner) {
         const sx = safeNum(args[0]);
         const sy = safeNum(args[1]);
         if (Number.isFinite(sx) && Number.isFinite(sy)) {
-          state.matrix = matrixMultiply(state.matrix, [sx, 0, 0, sy, 0, 0]);
+          state.matrix = matrixMultiplyLocal(state.matrix, sx, 0, 0, sy, 0, 0);
         }
         return callEnhanced(name, args);
       };
@@ -1060,7 +1077,7 @@ function registerWrappedOwner(context, owner) {
         if (Number.isFinite(a)) {
           const c = Math.cos(a);
           const sn = Math.sin(a);
-          state.matrix = matrixMultiply(state.matrix, [c, sn, -sn, c, 0, 0]);
+          state.matrix = matrixMultiplyLocal(state.matrix, c, sn, -sn, c, 0, 0);
         }
         return callEnhanced(name, args);
       };
@@ -1106,8 +1123,9 @@ function registerWrappedOwner(context, owner) {
       };
     }
     if (name === 'drawImage') {
+      const resolveOwners = (src) => ownersResolveSource(owners, src);
       return (...args) => {
-        const normalized = normalizeDrawImageArgs(args, (src) => ownersResolveSource(owners, src));
+        const normalized = normalizeDrawImageArgs(args, resolveOwners);
         if (normalized === null) return undefined;
         return callEnhanced(name, normalized);
       };
@@ -1213,7 +1231,7 @@ function registerWrappedOwner(context, owner) {
           // entirely (a real host throws; the fake host records it).
           let callArgs = args;
           if (name === 'drawImage' && args.length === 9) {
-            const normalized = normalizeDrawImageArgs(args, (src) => src);
+            const normalized = normalizeDrawImageArgs(args, null);
             if (normalized === null) return undefined;
             callArgs = normalized;
           }
@@ -1333,6 +1351,7 @@ function unregisterWrappedOwner(context, owner) {
 // props and method args below: Number(), with throwing valueOf/getters
 // collapsing to NaN (callers then apply the spec ignore/zero rules).
 function safeNum(value) {
+  if (typeof value === 'number') return value;
   try {
     return Number(value);
   } catch (error) {
@@ -1345,7 +1364,8 @@ function safeNum(value) {
 // degrades to NaN so matrix-shaped inputs never throw through the wrapper.
 function safePropNum(obj, key) {
   try {
-    return safeNum(obj[key]);
+    const v = obj[key];
+    return typeof v === 'number' ? v : safeNum(v);
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
     return NaN;
@@ -1510,17 +1530,23 @@ const RESTORED_HOST_STATE_PROPS = [
 
 function snapshotHostStyleState(context) {
   const snapshot = {};
-  for (const prop of RESTORED_HOST_STATE_PROPS) {
+  const props = RESTORED_HOST_STATE_PROPS;
+  for (let i = 0; i < props.length; i += 1) {
+    const prop = props[i];
     const value = readStateProp(context, prop);
     if (value !== undefined && value !== null) snapshot[prop] = value;
   }
   return snapshot;
 }
 
+const hasOwn = Object.prototype.hasOwnProperty;
+
 function restoreHostStyleState(context, snapshot) {
   if (!snapshot || typeof snapshot !== 'object') return;
-  for (const prop of RESTORED_HOST_STATE_PROPS) {
-    if (!Object.prototype.hasOwnProperty.call(snapshot, prop)) continue;
+  const props = RESTORED_HOST_STATE_PROPS;
+  for (let i = 0; i < props.length; i += 1) {
+    const prop = props[i];
+    if (!hasOwn.call(snapshot, prop)) continue;
     const saved = snapshot[prop];
     if (saved === undefined || saved === null) continue;
     const current = readStateProp(context, prop);
@@ -1586,8 +1612,20 @@ function writeTrackedStateToHost(context, state) {
 }
 
 function matrixMultiply(m1, m2) {
-  const [a1, b1, c1, d1, e1, f1] = m1;
-  const [a2, b2, c2, d2, e2, f2] = m2;
+  const a1 = m1[0], b1 = m1[1], c1 = m1[2], d1 = m1[3], e1 = m1[4], f1 = m1[5];
+  const a2 = m2[0], b2 = m2[1], c2 = m2[2], d2 = m2[3], e2 = m2[4], f2 = m2[5];
+  return [
+    a1 * a2 + c1 * b2,
+    b1 * a2 + d1 * b2,
+    a1 * c2 + c1 * d2,
+    b1 * c2 + d1 * d2,
+    a1 * e2 + c1 * f2 + e1,
+    b1 * e2 + d1 * f2 + f1,
+  ];
+}
+
+function matrixMultiplyLocal(m1, a2, b2, c2, d2, e2, f2) {
+  const a1 = m1[0], b1 = m1[1], c1 = m1[2], d1 = m1[3], e1 = m1[4], f1 = m1[5];
   return [
     a1 * a2 + c1 * b2,
     b1 * a2 + d1 * b2,
@@ -1621,7 +1659,7 @@ function matrixArgsToArray(args) {
 }
 
 function invertMatrix2D(m) {
-  const [a, b, c, d, e, f] = m;
+  const a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5];
   const det = a * d - b * c;
   if (det === 0 || !Number.isFinite(det)) return [NaN, NaN, NaN, NaN, NaN, NaN];
   return [
@@ -1665,13 +1703,13 @@ function matrixToDOMMatrixLike(m) {
       const tx = args.length > 0 ? safeNum(args[0]) : NaN;
       const ty = args.length > 1 ? safeNum(args[1]) : 0;
       if (!Number.isFinite(tx) || !Number.isFinite(ty)) return matrixToDOMMatrixLike(self);
-      return matrixToDOMMatrixLike(matrixMultiply(self, [1, 0, 0, 1, tx, ty]));
+      return matrixToDOMMatrixLike(matrixMultiplyLocal(self, 1, 0, 0, 1, tx, ty));
     },
     scale(...args) {
       const sx = args.length > 0 ? safeNum(args[0]) : NaN;
       const sy = args.length > 1 ? safeNum(args[1]) : sx;
       if (!Number.isFinite(sx) || !Number.isFinite(sy)) return matrixToDOMMatrixLike(self);
-      return matrixToDOMMatrixLike(matrixMultiply(self, [sx, 0, 0, sy, 0, 0]));
+      return matrixToDOMMatrixLike(matrixMultiplyLocal(self, sx, 0, 0, sy, 0, 0));
     },
     rotate(...args) {
       const deg = args.length > 0 ? safeNum(args[0]) : NaN;
@@ -1679,7 +1717,7 @@ function matrixToDOMMatrixLike(m) {
       const rad = (deg * Math.PI) / 180;
       const c = Math.cos(rad);
       const sn = Math.sin(rad);
-      return matrixToDOMMatrixLike(matrixMultiply(self, [c, sn, -sn, c, 0, 0]));
+      return matrixToDOMMatrixLike(matrixMultiplyLocal(self, c, sn, -sn, c, 0, 0));
     },
     toString() {
       return `matrix(${self[0]}, ${self[1]}, ${self[2]}, ${self[3]}, ${self[4]}, ${self[5]})`;
@@ -1785,57 +1823,19 @@ function ownersResolveSource(owners, src) {
   return resolved;
 }
 
-function readSourceSize(source, resolveSource) {
-  const measured = typeof resolveSource === 'function' ? resolveSource(source) : source;
-  // Per the HTML Standard the source bounds are the image's INTRINSIC size:
-  // naturalWidth/naturalHeight for images, videoWidth/videoHeight for videos
-  // (canvas / ImageBitmap / OffscreenCanvas expose width/height as their
-  // intrinsic size). A loaded <img width=300> with naturalWidth=100 must clip
-  // against 100. Precedence per axis (round-1 P1-1): natural*, then video*,
-  // then width/height. A finite intrinsic read >= 0 WINS outright — including
-  // 0, which means unloaded/broken ("no frame yet" for video) and drops via
-  // the imgW/imgH <= 0 guard rather than falling back to the layout width;
-  // only a NaN (unreadable/absent) intrinsic read falls through. Mixed pairs
-  // resolve per axis so a source exposing only naturalWidth still measures.
-  const pick = (naturalKey, videoKey, plainKey) => {
-    const nv = safePropNum(measured, naturalKey);
-    if (Number.isFinite(nv) && nv >= 0) return nv;
-    const vv = safePropNum(measured, videoKey);
-    if (Number.isFinite(vv) && vv >= 0) return vv;
-    return safePropNum(measured, plainKey);
-  };
-  return {
-    imgW: pick('naturalWidth', 'videoWidth', 'width'),
-    imgH: pick('naturalHeight', 'videoHeight', 'height'),
-  };
+// Per the HTML Standard the source bounds are the image's INTRINSIC size:
+// natural*, then video*, then width/height per axis (round-1 P1-1). A finite
+// read >= 0 wins outright (0 = unloaded/broken); only NaN falls through.
+function readIntrinsicAxis(measured, naturalKey, videoKey, plainKey) {
+  const nv = safePropNum(measured, naturalKey);
+  if (Number.isFinite(nv) && nv >= 0) return nv;
+  const vv = safePropNum(measured, videoKey);
+  if (Number.isFinite(vv) && vv >= 0) return vv;
+  return safePropNum(measured, plainKey);
 }
 
-function clipAxis(s, span, d, dSpan, imgSize) {
-  // s/span describe the (possibly flipped) source interval in image px;
-  // d/dSpan the destination interval. The clipped source interval is
-  // intersected with [0, imgSize]; the destination interval is clipped in
-  // the same proportion. `inside` is true when no clipping happened.
-  const s0 = Math.min(s, s + span);
-  const s1 = Math.max(s, s + span);
-  const cs0 = Math.max(s0, 0);
-  const cs1 = Math.min(s1, imgSize);
-  const destLeftMin = dSpan >= 0 ? d : d + dSpan;
-  const destSpanAbs = Math.abs(dSpan);
-  const srcSpanAbs = Math.abs(span);
-  const f0 = (cs0 - s0) / srcSpanAbs;
-  const fw = (cs1 - cs0) / srcSpanAbs;
-  // When source and destination flip in opposite directions, the clipped
-  // left part of the source corresponds to the clipped right part of the
-  // destination, so the retained fraction anchors from the far edge.
-  const disagree = (span < 0) !== (dSpan < 0);
-  const startFrac = disagree ? 1 - f0 - fw : f0;
-  return {
-    cs0,
-    cSpanAbs: cs1 - cs0,
-    cd: destLeftMin + startFrac * destSpanAbs,
-    cdSpanAbs: fw * destSpanAbs,
-    inside: cs0 === s0 && cs1 === s1,
-  };
+function cleanNegativeZero(v) {
+  return v === 0 ? 0 : v;
 }
 
 // Normalizes a drawImage call. Returns the arg array to forward (the
@@ -1844,6 +1844,8 @@ function clipAxis(s, span, d, dSpan, imgSize) {
 // positive sizes, or null when the spec draws nothing: zero sw/sh,
 // source fully outside the image, or a 9-arg source whose size is unreadable
 // (broken image: draw nothing without throwing, never call the host).
+// Scalar interval math avoids per-call axis/result objects and closures on
+// the unchanged fast path.
 function normalizeDrawImageArgs(args, resolveSource) {
   if (args.length !== 9) return args;
   const sx = safeNum(args[1]);
@@ -1854,20 +1856,48 @@ function normalizeDrawImageArgs(args, resolveSource) {
   const dy = safeNum(args[6]);
   const dw = safeNum(args[7]);
   const dh = safeNum(args[8]);
-  if (![sx, sy, sw, sh, dx, dy, dw, dh].every((n) => Number.isFinite(n))) return args;
+  if (!Number.isFinite(sx) || !Number.isFinite(sy) || !Number.isFinite(sw) || !Number.isFinite(sh)
+    || !Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(dw) || !Number.isFinite(dh)) return args;
   if (sw === 0 || sh === 0) return null;
-  const { imgW, imgH } = readSourceSize(args[0], resolveSource);
+  const measured = typeof resolveSource === 'function' ? resolveSource(args[0]) : args[0];
+  const imgW = readIntrinsicAxis(measured, 'naturalWidth', 'videoWidth', 'width');
+  const imgH = readIntrinsicAxis(measured, 'naturalHeight', 'videoHeight', 'height');
   if (!Number.isFinite(imgW) || !Number.isFinite(imgH) || imgW <= 0 || imgH <= 0) return null;
-  const ax = clipAxis(sx, sw, dx, dw, imgW);
-  const ay = clipAxis(sy, sh, dy, dh, imgH);
-  if (ax.cSpanAbs <= 0 || ay.cSpanAbs <= 0) return null;
-  const unchanged = ax.inside && ay.inside && sw >= 0 && sh >= 0 && dw >= 0 && dh >= 0;
+
+  const x0 = Math.min(sx, sx + sw);
+  const x1 = Math.max(sx, sx + sw);
+  const cx0 = Math.max(x0, 0);
+  const cx1 = Math.min(x1, imgW);
+  const cxSpanAbs = cx1 - cx0;
+
+  const y0 = Math.min(sy, sy + sh);
+  const y1 = Math.max(sy, sy + sh);
+  const cy0 = Math.max(y0, 0);
+  const cy1 = Math.min(y1, imgH);
+  const cySpanAbs = cy1 - cy0;
+
+  if (cxSpanAbs <= 0 || cySpanAbs <= 0) return null;
+  const unchanged = cx0 === x0 && cx1 === x1 && cy0 === y0 && cy1 === y1
+    && sw >= 0 && sh >= 0 && dw >= 0 && dh >= 0;
   if (unchanged) return args;
-  const clean = (v) => (v === 0 ? 0 : v);
+
+  const dxLeft = dw >= 0 ? dx : dx + dw;
+  const dyTop = dh >= 0 ? dy : dy + dh;
+  const dwAbs = Math.abs(dw);
+  const dhAbs = Math.abs(dh);
+  const swAbs = Math.abs(sw);
+  const shAbs = Math.abs(sh);
+  const fx0 = (cx0 - x0) / swAbs;
+  const fxw = cxSpanAbs / swAbs;
+  const fy0 = (cy0 - y0) / shAbs;
+  const fyw = cySpanAbs / shAbs;
+  const cdx = dxLeft + ((sw < 0) !== (dw < 0) ? 1 - fx0 - fxw : fx0) * dwAbs;
+  const cdy = dyTop + ((sh < 0) !== (dh < 0) ? 1 - fy0 - fyw : fy0) * dhAbs;
+
   return [
     args[0],
-    clean(ax.cs0), clean(ay.cs0), clean(ax.cSpanAbs), clean(ay.cSpanAbs),
-    clean(ax.cd), clean(ay.cd), clean(ax.cdSpanAbs), clean(ay.cdSpanAbs),
+    cleanNegativeZero(cx0), cleanNegativeZero(cy0), cleanNegativeZero(cxSpanAbs), cleanNegativeZero(cySpanAbs),
+    cleanNegativeZero(cdx), cleanNegativeZero(cdy), cleanNegativeZero(fxw * dwAbs), cleanNegativeZero(fyw * dhAbs),
   ];
 }
 
@@ -1966,7 +1996,8 @@ function readDimension(element, prop) {
 }
 
 function readBackingDimension(canvas, prop) {
-  const value = Number(canvas[prop]);
+  const raw = canvas[prop];
+  const value = typeof raw === 'number' ? raw : Number(raw);
   return Number.isFinite(value) && value >= 0 ? Math.floor(value) : -1;
 }
 
@@ -2300,7 +2331,7 @@ export function createCanvasBackend(options = {}) {
       const clipped = clipRectToCanvas(rec.dirtyRect, rec.width, rec.height);
       if (clipped === null) return null;
       if (rec.width > 0 && rec.height > 0 && clipped.width * clipped.height > 0.5 * rec.width * rec.height) return 'full';
-      return { x: clipped.x, y: clipped.y, width: clipped.width, height: clipped.height };
+      return clipped;
     } catch {
       return 'full';
     }
@@ -2630,7 +2661,7 @@ export function createCanvasBackend(options = {}) {
   function getContext(canvasEl, kind, attrs) {
     assertUsable('getContext');
     getContextCalls += 1;
-    const type = kind === undefined || kind === null ? '2d' : String(kind).toLowerCase();
+    const type = kind === undefined || kind === null || kind === '2d' ? '2d' : (kind === 'webgl2' ? 'webgl2' : String(kind).toLowerCase());
     // M860: canonicalize alias spellings ({ canvasEl } / { __raw } / host
     // canvas / any backing-field wrapper) to the record element so every
     // spelling of one canvas shares a single record, context, and backing.
@@ -2655,7 +2686,7 @@ export function createCanvasBackend(options = {}) {
       throw createCanvasHostError(TypeError, CODES.INVALID_ELEMENT, `createCanvasBackend.toDataURL: canvas element must be an object, got ${elementLabel(canvasEl)}`);
     }
 
-    const mime = type === undefined || type === null || type === '' ? 'image/png' : String(type);
+    const mime = type === undefined || type === null || type === '' ? 'image/png' : (typeof type === 'string' ? type : String(type));
     const rec = lookupRecord(canvasEl);
 
     if (rec && rec.webgl2Context && !rec.context2d) {
@@ -2860,11 +2891,11 @@ export function createCanvasBackend(options = {}) {
     // getOrCreateRecord's structured INVALID_ELEMENT error in getContext.
     if (seen.has(input)) return null;
     seen.add(input);
-    if (records.has(input)) {
-      const rec = records.get(input);
+    const directRec = records.get(input);
+    if (directRec !== undefined) {
       // A minted host canvas keyed directly (records maps host -> rec too)
       // canonicalizes to its element, matching getContext(host) behavior.
-      return rec ? rec.element : input;
+      return directRec.element;
     }
     const raw = input.__raw;
     if (isObjectLike(raw) && raw !== input && !seen.has(raw)) {
@@ -2903,7 +2934,7 @@ export function createCanvasBackend(options = {}) {
       if (!isObjectLike(inner) || inner === input || seen.has(inner)) continue;
       const resolved = canonicalizeContextElement(inner, seen);
       if (!isObjectLike(resolved) || resolved === input) continue;
-      if (records.has(resolved)) return resolved;
+      if (records.get(resolved) !== undefined) return resolved;
       if (firstUnwrapped === null) firstUnwrapped = resolved;
     }
     if (firstUnwrapped !== null) return firstUnwrapped;
@@ -3028,8 +3059,8 @@ export function createCanvasBackend(options = {}) {
       const rec = lookupRecord(canvasElOrInput);
       if (!rec) return null;
       const rect = peekRecordDirtyRect(rec);
-      const opts = options && typeof options === 'object' ? options : {};
-      const doReset = opts.reset !== false && rect !== null;
+      const opts = options && typeof options === 'object' ? options : null;
+      const doReset = (opts === null || opts.reset !== false) && rect !== null;
       if (doReset) resetRecordDirtyRect(rec);
       return rect;
     } catch {
