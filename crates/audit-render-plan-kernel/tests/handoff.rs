@@ -1019,8 +1019,11 @@ fn rev1_style_rows_build_identically_and_fail_closed_through_session() {
         .collect();
     assert_eq!(node_ids, vec![1, 3, 2]);
 
-    // Rev2 (valid extras) builds identically to rev0/rev1; rev3 (M441, with
-    // the background-clip:text bit) builds identically too.
+    // Rev2 (valid extras) and rev3 without extras bits build identically to
+    // rev0/rev1. Rev3 word 126 bit 20 (M441 background-clip:text) suppresses
+    // the marked node's own background surface: its box item switches to
+    // ROLE_CODE_BORDER with transparent fill while unmarked children keep
+    // byte-identical item rows.
     {
         let mut rev2_styles = styles_rev1.clone();
         rev2_styles[0] = 2;
@@ -1032,6 +1035,19 @@ fn rev1_style_rows_build_identically_and_fail_closed_through_session() {
         assert_eq!(wasm_abi::air_render_session_free(h2), 1);
     }
     {
+        let mut rev3_plain_styles = styles_rev1.clone();
+        rev3_plain_styles[0] = 3;
+        let h3_plain = new_session();
+        set_basic(h3_plain, &nodes, &children, &rev3_plain_styles);
+        assert_eq!(wasm_abi::air_render_build(h3_plain), STATUS_OK);
+        assert_eq!(protocol_error(h3_plain), "");
+        assert_eq!(
+            snapshot(h3_plain),
+            snap0,
+            "rev3 row without bit 20 builds identically"
+        );
+        assert_eq!(wasm_abi::air_render_session_free(h3_plain), 1);
+
         let mut rev3_styles = styles_rev1.clone();
         rev3_styles[0] = 3;
         rev3_styles[126] = 1 << 20;
@@ -1039,7 +1055,65 @@ fn rev1_style_rows_build_identically_and_fail_closed_through_session() {
         set_basic(h3, &nodes, &children, &rev3_styles);
         assert_eq!(wasm_abi::air_render_build(h3), STATUS_OK);
         assert_eq!(protocol_error(h3), "");
-        assert_eq!(snapshot(h3), snap0, "rev3 row builds identically");
+        let snap3 = snapshot(h3);
+        assert_eq!(snap3.item_count, snap0.item_count);
+        fn rows_for_node(snap: &Snapshot, node_id: i32) -> Vec<&[u32]> {
+            snap.items
+                .chunks_exact(ITEM_STRIDE_FLOATS)
+                .filter(|row| f32::from_bits(row[kernel::ITEM_OFF_NODE_ID]) as i32 == node_id)
+                .collect()
+        }
+        let root0 = rows_for_node(&snap0, 1);
+        let root3 = rows_for_node(&snap3, 1);
+        assert_eq!(root0.len(), 1);
+        assert_eq!(root3.len(), 1);
+        assert_eq!(
+            root0[0][kernel::ITEM_OFF_ROLE],
+            (kernel::ROLE_CODE_BACKGROUND as f32).to_bits()
+        );
+        assert_eq!(
+            root3[0][kernel::ITEM_OFF_ROLE],
+            (kernel::ROLE_CODE_BORDER as f32).to_bits()
+        );
+        assert_eq!(
+            &root3[0][kernel::ITEM_OFF_COLOR..kernel::ITEM_OFF_COLOR + 4],
+            &[0u32; 4]
+        );
+        assert_ne!(root0[0], root3[0]);
+        for idx in 0..ITEM_STRIDE_FLOATS {
+            if idx != kernel::ITEM_OFF_ROLE
+                && !(kernel::ITEM_OFF_COLOR..kernel::ITEM_OFF_COLOR + 4).contains(&idx)
+            {
+                assert_eq!(root3[0][idx], root0[0][idx], "root item word {idx} unchanged");
+            }
+        }
+        for child_id in [2, 3] {
+            let c0 = rows_for_node(&snap0, child_id);
+            let c3 = rows_for_node(&snap3, child_id);
+            assert!(!c0.is_empty());
+            assert_eq!(c3, c0, "child nodeId {child_id} item rows unchanged");
+        }
+        assert_eq!(snap3.matrices, snap0.matrices);
+        assert_eq!(snap3.batches, snap0.batches);
+        assert_eq!(snap3.grad, snap0.grad);
+        assert_eq!(snap3.clip, snap0.clip);
+        assert_eq!(snap3.draw, snap0.draw);
+        assert_eq!(snap3.text_shadows, snap0.text_shadows);
+        assert_eq!(snap3.instance_count, snap0.instance_count);
+        assert_eq!(
+            snap3.instances[INSTANCE_STRIDE_FLOATS..],
+            snap0.instances[INSTANCE_STRIDE_FLOATS..],
+            "child instances unchanged"
+        );
+        for idx in 0..INSTANCE_STRIDE_FLOATS {
+            if !(16..20).contains(&idx) {
+                assert_eq!(
+                    snap3.instances[idx], snap0.instances[idx],
+                    "root instance word {idx} unchanged"
+                );
+            }
+        }
+        assert_eq!(&snap3.instances[16..20], &[0u32; 4]);
         assert_eq!(wasm_abi::air_render_session_free(h3), 1);
     }
 
