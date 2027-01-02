@@ -138,7 +138,10 @@ function treeError(message, details = {}) {
 function readMediaField(source, camelKey, kebabKey) {
   if (!source || typeof source !== 'object') return undefined;
   try {
-    if (camelKey !== kebabKey && source[camelKey] !== undefined) return source[camelKey];
+    if (camelKey !== kebabKey) {
+      const camelValue = source[camelKey];
+      if (camelValue !== undefined) return camelValue;
+    }
     return source[kebabKey];
   } catch {
     return undefined;
@@ -147,6 +150,7 @@ function readMediaField(source, camelKey, kebabKey) {
 
 function normalizePointerValue(raw) {
   if (raw === undefined || raw === null || typeof raw === 'boolean') return null;
+  if (typeof raw === 'string' && POINTER_KEYWORDS.has(raw)) return raw;
   const v = String(raw).trim().toLowerCase();
   return POINTER_KEYWORDS.has(v) ? v : null;
 }
@@ -154,6 +158,7 @@ function normalizePointerValue(raw) {
 function normalizeHoverValue(raw) {
   if (raw === undefined || raw === null) return null;
   if (typeof raw === 'boolean') return raw ? 'hover' : 'none';
+  if (typeof raw === 'string' && HOVER_KEYWORDS.has(raw)) return raw;
   const v = String(raw).trim().toLowerCase();
   return HOVER_KEYWORDS.has(v) ? v : null;
 }
@@ -161,6 +166,7 @@ function normalizeHoverValue(raw) {
 function normalizeReducedMotionValue(raw) {
   if (raw === undefined || raw === null) return 'no-preference';
   if (typeof raw === 'boolean') return raw ? 'reduce' : 'no-preference';
+  if (raw === 'reduce') return 'reduce';
   const v = String(raw).trim().toLowerCase();
   return v === 'reduce' ? 'reduce' : 'no-preference';
 }
@@ -257,11 +263,14 @@ function isCacheableRawField(value) {
 }
 
 function sameRawField(a, b) {
-  if (a === null || b === null) return a === b;
+  if (a === b) {
+    return a !== null && typeof a !== 'object' && typeof a !== 'function';
+  }
+  if (a === null || b === null) return false;
   if (typeof a === 'object' || typeof b === 'object' || typeof a === 'function' || typeof b === 'function') {
     return false;
   }
-  return a === b || (a !== a && b !== b);
+  return a !== a && b !== b;
 }
 
 function compareRawFrom(prevRaw, viewport, nestedEnv, nestedMedia, envSource, mediaSource) {
