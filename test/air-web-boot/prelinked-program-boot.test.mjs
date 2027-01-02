@@ -1,7 +1,8 @@
 // M841/M888: real-assembly boot hands the prelinked main shader program to the
 // renderer through rendererOptions (prelinkedBuiltinProgram) so the renderer
 // constructor performs zero shader compile/link calls; mock/custom assembly
-// options stay untouched and failures fall back to the synchronous path.
+// options stay untouched. M1142 (ADR-037): disableShaderWarmup is retired and
+// warmup failures fail closed with typed errors instead of sync fallback.
 // M888: the single program posted at t~0 is retained and reused at assembly
 // time (no cancel of the early handle and no second parallel link).
 
@@ -126,22 +127,18 @@ test('prelinked boot: real assembly hands the prelinked program to the renderer 
   assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[0]).length, 1, 'no double delete');
 });
 
-test('prelinked boot: disableShaderWarmup skips warmup and renderer compiles synchronously as before', async () => {
+test('prelinked boot: retired disableShaderWarmup option fails closed INVALID_OPTIONS at factory time with zero GL work', () => {
   const gl = createMockGL2({});
   const rec = instrumentGl(gl);
-  const boot = bootReal(gl, { disableShaderWarmup: true });
-  try {
-    await boot.init();
-    const renderer = boot.runtimeHandle.renderer;
-    assert.equal(rec.programs.length, 1, 'no warmup programs when warmup disabled');
-    assert.equal(renderer.program, rec.programs[0], 'renderer compiled its own program');
-    assert.equal(renderer._builtinShaderClipActive, true);
-    assert.equal(renderer._ownsProgram, true);
-    assert.equal(rec.events.filter((e) => e === 'compileShader').length, 2, 'sync compile of vs+fs');
-  } finally {
-    boot.dispose();
-  }
-  assert.equal(rec.deletedPrograms.length, 1);
+  assert.throws(() => bootReal(gl, { disableShaderWarmup: true }), (err) => {
+    assert.equal(err.name, 'AirWebBootError');
+    assert.equal(err.code, 'AIR_WEB_BOOT_INVALID_OPTIONS');
+    assert.match(err.message, /disableShaderWarmup/);
+    return true;
+  });
+  assert.equal(rec.programs.length, 0, 'no program created when disableShaderWarmup is rejected');
+  assert.equal(rec.events.filter((e) => e === 'compileShader').length, 0, 'zero shader compiles');
+  assert.equal(rec.deletedPrograms.length, 0);
 });
 
 test('prelinked boot: caller-supplied rendererOptions.program is respected and warmup program is cleaned up', async () => {
@@ -166,25 +163,22 @@ test('prelinked boot: caller-supplied rendererOptions.program is respected and w
   assert.equal(rec.deletedPrograms.includes(customProgram), false);
 });
 
-test('prelinked boot: warmup link failure falls back to synchronous renderer compile', async () => {
+test('prelinked boot: warmup link failure fails closed with typed error and exact single deletion (no sync fallback)', async () => {
   const gl = createMockGL2({});
-  // failLinks: 1 fails the early link only; the renderer sync fallback link succeeds.
   const rec = instrumentGl(gl, { failLinks: 1 });
   const boot = bootReal(gl);
-  try {
-    await boot.init();
-    const renderer = boot.runtimeHandle.renderer;
-    assert.equal(rec.programs.length, 2, 'one failed early program plus the renderer sync program');
-    assert.equal(renderer.program, rec.programs[1]);
-    assert.equal(renderer._builtinShaderClipActive, true, 'sync fallback keeps builtin shader clip active');
-    assert.equal(renderer._ownsProgram, true);
-    assert.equal(rec.deletedPrograms.length, 1, 'failed early program deleted once on link failure');
-    assert.deepEqual(rec.deletedPrograms, [rec.programs[0]]);
-  } finally {
-    boot.dispose();
-  }
-  assert.equal(rec.deletedPrograms.length, 2);
-  assert.equal(rec.deletedPrograms[1], rec.programs[1]);
+  await assert.rejects(boot.init(), (err) => {
+    assert.equal(err.name, 'AirWebBootError');
+    assert.equal(err.code, 'AIR_WEB_BOOT_ASSEMBLY_FAILED');
+    return true;
+  });
+  assert.equal(rec.programs.length, 1, 'only the failed early program exists — zero renderer sync fallback program');
+  assert.equal(rec.events.filter((e) => e.startsWith('linkProgram:')).length, 1, 'linkProgram ran exactly once');
+  assert.equal(rec.events.filter((e) => e === 'compileShader').length, 2, 'only early vs+fs compiled');
+  assert.deepEqual(rec.deletedPrograms, [rec.programs[0]], 'failed early program deleted once on link failure');
+  boot.dispose();
+  boot.dispose();
+  assert.equal(rec.deletedPrograms.length, 1, 'dispose after failed init never double deletes');
 });
 
 test('prelinked boot: renderer constructor failure (gl:null) cleans up prelinked program exactly once', async () => {

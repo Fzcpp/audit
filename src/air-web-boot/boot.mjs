@@ -914,11 +914,13 @@ function validateFactoryInput(input) {
   // code points always throw FontAssetMissingAdvanceError; no relaxed mode).
   // M346 also retired the style/render-plan mode & fallback knobs
   // (styleKernelMode, styleKernelFallback, renderPlanMode, renderPlanFallback).
-  // Passing any of these fails closed.
+  // M1142 (ADR-037) retired disableShaderWarmup: builtin shader prelink is the
+  // single path on real-assembly boots. Passing any of these fails closed.
   const LEGACY_BOOT_OPTION_KEYS = [
     'shaper', 'fontBytes', 'fontFaces', 'fontFamilies',
     'metricsProvider', 'strictFontAsset', 'rasterizeGlyph', 'rasterizeMissingGlyphs',
     'styleKernelMode', 'styleKernelFallback', 'renderPlanMode', 'renderPlanFallback',
+    'disableShaderWarmup',
   ];
   const passedLegacyKeys = LEGACY_BOOT_OPTION_KEYS.filter((key) => (
     (input[key] !== undefined && input[key] !== null)
@@ -7416,21 +7418,24 @@ export function createAirGameBoot(input = {}) {
     // program on the handle. compileShader / linkProgram return immediately and
     // the ANGLE link runs in the background while HTML, unified core, scripts and
     // fonts load; assembly reuses this exact handle and hands the already-linked
-    // program straight to the renderer (no cancel + relink).
-    // Real-assembly boots only; mock/custom deps.createAssembly boots and
-    // `options.disableShaderWarmup === true` skip it entirely. Fail-open:
-    // acquisition or start failures leave shaderWarmup null.
-    if ((typeof deps.createAssembly !== 'function' || deps.createAssembly === createAir1RuntimeAssembly)
-      && options.disableShaderWarmup !== true) {
+    // program straight to the renderer (no cancel + relink, no fallback compile).
+    // Real-assembly boots only; mock/custom deps.createAssembly boots skip it.
+    // Fail-closed (ADR-037): GL acquisition or early start failures throw typed
+    // errors instead of leaving shaderWarmup null for an assembly-time re-link.
+    if (typeof deps.createAssembly !== 'function' || deps.createAssembly === createAir1RuntimeAssembly) {
+      let warmGl = null;
       try {
-        const warmGl = getSharedGL();
-        if (warmGl) {
-          shaderWarmup = startParallelProgramCompileLink(warmGl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER);
-          shaderWarmupGl = warmGl;
-        }
-      } catch {
+        warmGl = getSharedGL();
+      } catch (err) {
+        throw airWebBootError(CODES.WEBGL2_UNAVAILABLE, `air-web-boot: early shader warmup WebGL2 acquisition failed: ${errorMessage(err)}`, { cause: err });
+      }
+      try {
+        shaderWarmup = startParallelProgramCompileLink(warmGl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER);
+        shaderWarmupGl = warmGl;
+      } catch (err) {
         shaderWarmup = null;
         shaderWarmupGl = null;
+        throw airWebBootError(CODES.ASSEMBLY_FAILED, `air-web-boot: early shader warmup failed to start: ${errorMessage(err)}`, { cause: err });
       }
     }
 
@@ -8746,31 +8751,20 @@ export function createAirGameBoot(input = {}) {
     assemblyOptions.resourceMap = prepareBootResourceMap();
     // M888: reuse the early compile+link handle so the program linked in the
     // background since t≈0 is handed directly to the renderer — never cancelled
-    // and never relinked here. Only when no early handle exists (e.g. warm GL
-    // was unavailable at t≈0) do we start one bounded fallback link now.
-    // `done` always resolves within parallel-link's internal timeoutMs and
-    // never rejects. On success (and only when the caller did not supply its
-    // own program/vertexShader/fragmentShader) the exact linked program is
-    // transferred via takeProgram() with the prelinkedOwnership token; any
-    // untransferred retained program is deleted once by the trailing cancel().
-    // On failure/timeout the sync compile path runs unchanged (fail-open).
-    if ((typeof deps.createAssembly !== 'function' || deps.createAssembly === createAir1RuntimeAssembly)
-      && options.disableShaderWarmup !== true) {
+    // and never relinked here. Fail-closed (ADR-037): no fresh fallback link is
+    // started when the early handle is missing, and early link failure or
+    // handoff failure throws a typed error instead of falling back to a
+    // synchronous compile in the renderer. On success (and only when the caller
+    // did not supply its own program/vertexShader/fragmentShader) the exact
+    // linked program is transferred via takeProgram() with the
+    // prelinkedOwnership token; any untransferred retained program is deleted
+    // once by cancel()/cleanupResources().
+    if (typeof deps.createAssembly !== 'function' || deps.createAssembly === createAir1RuntimeAssembly) {
+      checkDisposed('assembly');
       if (!shaderWarmup) {
-        checkDisposed('assembly');
-        let warmGl = null;
-        try {
-          warmGl = getSharedGL();
-          if (warmGl) {
-            shaderWarmup = startParallelProgramCompileLink(warmGl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER);
-            shaderWarmupGl = warmGl;
-          }
-        } catch {
-          shaderWarmup = null;
-          shaderWarmupGl = null;
-        }
+        throw airWebBootError(CODES.ASSEMBLY_FAILED, 'air-web-boot: early shader warmup handle is missing at assembly (no fallback link path)');
       }
-      if (shaderWarmup) {
+      {
         const refresh = shaderWarmup;
         const refreshGl = shaderWarmupGl;
         const rr = assemblyOptions.rendererOptions;
@@ -8786,11 +8780,10 @@ export function createAirGameBoot(input = {}) {
             shaderWarmup = null;
             shaderWarmupGl = null;
           }
-          try { refresh.cancel(); } catch { /* best-effort */ }
+          try { refresh.cancel(); } catch { /* cleanup */ }
           checkDisposed('assembly');
         } else {
-          let raceState = 'pending';
-          try { raceState = await racePrelinkFastBudget(refresh.done, FAST_PRELINK_RACE_BUDGET_MS); } catch { raceState = 'pending'; }
+          const raceState = await racePrelinkFastBudget(refresh.done, FAST_PRELINK_RACE_BUDGET_MS);
           if (raceState === 'linked') {
             if (shaderWarmup === refresh) {
               shaderWarmup = null;
@@ -8798,35 +8791,44 @@ export function createAirGameBoot(input = {}) {
             }
             try {
               const candidate = typeof refresh.getProgram === 'function' ? refresh.getProgram() : null;
-              if (rrPlain && candidate && !callerOwnsShaders && typeof refresh.takeProgram === 'function') {
-                const linkedProgram = refresh.takeProgram();
-                if (linkedProgram) {
-                  const ownership = { claimed: false, deleted: false };
-                  assemblyOptions.rendererOptions = {
-                    ...(rr && typeof rr === 'object' ? rr : {}),
-                    program: linkedProgram,
-                    prelinkedBuiltinProgram: true,
-                    prelinkedOwnership: ownership,
-                  };
-                  prelinkedProgramForAssembly = linkedProgram;
-                  prelinkedProgramGl = refreshGl;
-                  prelinkedOwnershipForAssembly = ownership;
-                }
+              if (!rrPlain || !candidate || typeof refresh.takeProgram !== 'function') {
+                throw new Error('linked early handle has no transferable builtin program');
               }
-            } catch { /* fail-open: keep default synchronous compile */ }
-            // Idempotent post-settlement cancel: deletes the retained program only
-            // when takeProgram() did not transfer it to the renderer.
-            try { refresh.cancel(); } catch { /* idempotent no-op */ }
+              const linkedProgram = refresh.takeProgram();
+              if (!linkedProgram || linkedProgram !== candidate) {
+                throw new Error('takeProgram() did not return the linked builtin program');
+              }
+              const ownership = { claimed: false, deleted: false };
+              assemblyOptions.rendererOptions = {
+                ...(rr && typeof rr === 'object' ? rr : {}),
+                program: linkedProgram,
+                prelinkedBuiltinProgram: true,
+                prelinkedOwnership: ownership,
+              };
+              prelinkedProgramForAssembly = linkedProgram;
+              prelinkedProgramGl = refreshGl;
+              prelinkedOwnershipForAssembly = ownership;
+            } catch (err) {
+              releaseUnclaimedPrelinkedProgram();
+              throw isAirWebBootError(err)
+                ? err
+                : airWebBootError(CODES.ASSEMBLY_FAILED, `air-web-boot: early prelinked program handoff failed: ${errorMessage(err)}`, { cause: err });
+            } finally {
+              // Idempotent post-settlement cancel: deletes the retained program only
+              // when takeProgram() did not transfer it to the renderer.
+              try { refresh.cancel(); } catch { /* idempotent cleanup */ }
+            }
             checkDisposed('assembly');
           } else if (raceState === 'failed') {
-            // Link already failed within budget: release handle and let the
-            // renderer run its default synchronous compile path unchanged.
+            // Early link failed: clean up the handle and fail closed with a typed
+            // error — never run a second compile/link at assembly.
             if (shaderWarmup === refresh) {
               shaderWarmup = null;
               shaderWarmupGl = null;
             }
-            try { refresh.cancel(); } catch { /* best-effort */ }
+            try { refresh.cancel(); } catch { /* cleanup */ }
             checkDisposed('assembly');
+            throw airWebBootError(CODES.ASSEMBLY_FAILED, 'air-web-boot: early parallel shader link failed before assembly (no fallback compile)');
           } else {
             // Slow GPU link still pending after budget: hand the live handle to
             // the renderer via a Symbol key (invisible to Object.keys/JSON/spread
