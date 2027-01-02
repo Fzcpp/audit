@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
+import { CANVAS_HOST_ERROR_CODES as CODES } from '../../src/air-canvas-host/errors.mjs';
 import {
   createValueCoreAdapter,
   getValueCoreAdapterProvider,
@@ -74,13 +75,24 @@ test('M1048 enhanced: invalid globalAlpha writes are ignored (previous retained,
     assert.equal(raw.globalAlpha, 0.5, `host never sees ${String(bad)}`);
     assert.ok(Number.isFinite(raw.globalAlpha), 'host alpha stays finite after invalid writes');
   }
-  // Hostile coercions degrade to NaN and are ignored the same way.
+  // Throwing coercions fail closed with typed errors; tracked and host alpha stay unchanged.
   const evil = { get valueOf() { throw new Error('boom'); } };
-  assert.doesNotThrow(() => { ctx.globalAlpha = evil; });
+  assert.throws(
+    () => { ctx.globalAlpha = evil; },
+    (err) => err.name === 'AirCanvasHostError'
+      && err.code === CODES.DRAW_FAILED
+      && err.cause instanceof Error
+      && err.cause.message === 'boom',
+  );
   assert.equal(ctx.globalAlpha, 0.5);
   assert.equal(raw.globalAlpha, 0.5);
-  assert.doesNotThrow(() => { ctx.globalAlpha = Symbol('x'); });
-  assert.equal(ctx.globalAlpha, 0.5, 'Symbol write ignored, never thrown');
+  assert.throws(
+    () => { ctx.globalAlpha = Symbol('x'); },
+    (err) => err.name === 'AirCanvasHostError'
+      && err.code === CODES.DRAW_FAILED
+      && err.cause instanceof TypeError,
+  );
+  assert.equal(ctx.globalAlpha, 0.5, 'Symbol coercion throws typed error, tracked alpha retained');
   assert.equal(raw.globalAlpha, 0.5);
   // A paint after the invalid storm still composites at exactly 0.5.
   ctx.fillStyle = 'rgba(255,90,110,0.35)';

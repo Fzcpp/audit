@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
+import { CANVAS_HOST_ERROR_CODES as CODES } from '../../src/air-canvas-host/errors.mjs';
 import {
   createValueCoreAdapter,
   getValueCoreAdapterProvider,
@@ -157,7 +158,7 @@ test('M1048 enhanced unbalanced restore() leaves alpha untouched (host counts it
   assert.equal(raw.globalAlpha, 0.33, 'no snapshot means no write-back');
 });
 
-test('M1048 enhanced restore() write-back is guarded: a throwing host alpha setter never breaks restore', () => {
+test('M1048 enhanced globalAlpha write-back fails closed when the host alpha setter throws', () => {
   const hosts = [];
   const backend = createCanvasBackend({
     enhanceContext: true,
@@ -170,15 +171,51 @@ test('M1048 enhanced restore() write-back is guarded: a throwing host alpha sett
   const el = createVirtualCanvasElement({ width: 200, height: 200 });
   const ctx = backend.getContext(el, '2d');
   const raw = hosts[0].ctx;
+  let refuseWrites = false;
+  let hostAlpha = 1;
   Object.defineProperty(raw, 'globalAlpha', {
     configurable: true,
-    get() { return 1; },
-    set() { throw new Error('host alpha setter refuses writes'); },
+    get() { return hostAlpha; },
+    set(v) {
+      if (refuseWrites) throw new Error('host alpha setter refuses writes');
+      hostAlpha = v;
+    },
   });
-  ctx.globalAlpha = 0.4; // tracked + forwarded (forward throws, swallowed)
-  assert.equal(ctx.globalAlpha, 0.4, 'tracked value still answers');
+  ctx.globalAlpha = 0.4;
+  assert.equal(ctx.globalAlpha, 0.4);
+  assert.equal(hostAlpha, 0.4);
   ctx.save();
+
+  refuseWrites = true;
+  assert.throws(
+    () => { ctx.globalAlpha = 0.8; },
+    (err) => err.name === 'AirCanvasHostError'
+      && err.code === CODES.DRAW_FAILED
+      && err.prop === 'globalAlpha'
+      && err.cause instanceof Error
+      && err.cause.message === 'host alpha setter refuses writes',
+  );
+  assert.equal(ctx.globalAlpha, 0.4, 'failed host write leaves tracked alpha unchanged');
+  assert.equal(hostAlpha, 0.4, 'failed host write leaves host alpha unchanged');
+  refuseWrites = false;
+  ctx.restore();
+  assert.equal(ctx.globalAlpha, 0.4);
+
+  ctx.save();
+  refuseWrites = false;
   ctx.globalAlpha = 0.8;
-  assert.doesNotThrow(() => ctx.restore(), 'write-back throw is contained');
-  assert.equal(ctx.globalAlpha, 0.4, 'tracked alpha rolled back despite the throwing host');
+  refuseWrites = true;
+  assert.throws(
+    () => ctx.restore(),
+    (err) => err.name === 'AirCanvasHostError'
+      && err.code === CODES.DRAW_FAILED
+      && err.message.includes('restore write-back failed')
+      && (() => {
+        for (let c = err.cause; c; c = c.cause) {
+          if (c.message === 'host alpha setter refuses writes') return true;
+        }
+        return false;
+      })(),
+  );
+  assert.equal(ctx.globalAlpha, 0.8, 'failed restore write-back commits no partial tracked alpha');
 });

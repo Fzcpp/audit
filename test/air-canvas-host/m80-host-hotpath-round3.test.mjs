@@ -46,7 +46,7 @@ import {
 //   >50% full fault, out-of-canvas no-op, detach on peek) while mutating
 //   the record-owned accumulator in place instead of allocating per paint;
 // - matrix6 scalar readers keep the finite guard (one NaN -> 'full' fault
-//   / ignored setTransform, hostile getters -> NaN) without slice/map
+//   / ignored setTransform, hostile getters -> typed error) without slice/map
 //   temporaries;
 // - the plain wrapper reflects live host method assignment (no stale
 //   memo), and a throwing host paint still suppresses the dirty bump;
@@ -159,18 +159,29 @@ test('M80 scalar matrix reads keep the finite guard (fault full / ignored set)',
   assert.deepEqual(backend.peekDirtyRect(el), { x: 15, y: 16, width: 10, height: 10 });
   ctx.resetTransform();
 
-  // Object-form setTransform with a hostile getter degrades to NaN -> the
-  // dirty tracker faults 'full' (never a throw once the host call succeeds;
-  // pinned against the base implementation, which faults full here too).
+  // Object-form setTransform with a hostile getter fails closed with a typed
+  // error before reaching the host; tracked/dirty matrix stays unchanged.
   backend.resetDirtyRects(el);
   ctx.resetTransform();
+  ctx.setTransform(1, 0, 0, 1, 3, 4);
+  backend.resetDirtyRects(el);
   const hostile = { a: 1, b: 0, c: 0, d: 1, e: 5 };
   Object.defineProperty(hostile, 'f', {
     get() { throw new Error('hostile f'); },
   });
-  ctx.setTransform(hostile);
+  const raw = backend.getRawContext2D(el);
+  const setTransformCallsBefore = raw.opLog.filter((n) => n === 'setTransform').length;
+  assert.throws(
+    () => ctx.setTransform(hostile),
+    (err) => err.name === 'AirCanvasHostError'
+      && err.code === CODES.DRAW_FAILED
+      && err.prop === 'f'
+      && err.cause instanceof Error
+      && err.cause.message === 'hostile f',
+  );
+  assert.equal(raw.opLog.filter((n) => n === 'setTransform').length, setTransformCallsBefore + 1, 'plain wrapper forwards to host before post-call dirty read');
   ctx.fillRect(10, 10, 10, 10);
-  assert.equal(backend.peekDirtyRect(el), 'full', 'hostile matrix getter faults full, never throws');
+  assert.deepEqual(backend.peekDirtyRect(el), { x: 13, y: 14, width: 10, height: 10 }, 'prior transform retained after rejected setTransform');
 });
 
 test('M80 enhanced setTransform/transform scalar reads keep finite guard', () => {
@@ -238,22 +249,28 @@ test('M80 plain wrapper throwing host paint never bumps dirty version', () => {
   assert.ok(backend.getDirtyVersion(el) > v0, 'successful paint advances again');
 });
 
-test('M80 enhanced wrapper throwing host paint degrades without dirty bump', () => {
+test('M80 enhanced wrapper throwing host paint throws typed error without dirty bump', () => {
   const { backend, el } = setupBackend({ enhanceContext: true });
   const ctx = backend.getContext(el, '2d');
   const raw = backend.getRawContext2D(el);
   const v0 = backend.getDirtyVersion(el);
   const original = raw.fillRect;
-  // fillRect is a generic (non-intercepted) paint name: in enhance mode it
-  // rides the plain memo, whose live delegate throws through (pinned), and
-  // the dirty bump is suppressed either way. Intercepted names (fillText)
-  // degrade to undefined through callEnhanced instead — also no bump.
+  // fillRect is a generic (non-intercepted) paint name: its plain delegate
+  // throws through and suppresses the dirty bump. Intercepted names (fillText)
+  // throw typed AirCanvasHostError through callEnhanced — also no bump.
   raw.fillRect = () => { throw new Error('host paint boom'); };
   assert.throws(() => ctx.fillRect(0, 0, 10, 10), /host paint boom/);
   assert.equal(backend.getDirtyVersion(el), v0, 'failed enhanced-generic paint must not bump');
   const originalFillText = raw.fillText;
   raw.fillText = () => { throw new Error('host text boom'); };
-  assert.equal(ctx.fillText('x', 5, 5), undefined, 'intercepted enhanced paint degrades to undefined');
+  assert.throws(
+    () => ctx.fillText('x', 5, 5),
+    (err) => err.name === 'AirCanvasHostError'
+      && err.code === CODES.DRAW_FAILED
+      && err.method === 'fillText'
+      && err.cause instanceof Error
+      && err.cause.message === 'host text boom',
+  );
   assert.equal(backend.getDirtyVersion(el), v0, 'failed intercepted paint must not bump');
   raw.fillRect = original;
   raw.fillText = originalFillText;
