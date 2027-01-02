@@ -110,6 +110,7 @@ function createStrictGL() {
   const boundByUnit = new Map();
   const pixelStore = new Map();
   for (const pname of UNPACK_PNAMES) pixelStore.set(pname, AMBIENT_UNPACK[pname]);
+  const enabledCaps = new Set();
   let activeUnit = 0;
   let nextHandleId = 1;
   let pboBinding = { pboId: 'ambient-pbo-object' };
@@ -228,6 +229,18 @@ function createStrictGL() {
     pixelStorei(pname, value) {
       record('pixelStorei', arguments);
       pixelStore.set(pname, value);
+    },
+
+    isEnabled(cap) {
+      return enabledCaps.has(cap);
+    },
+
+    enable(cap) {
+      enabledCaps.add(cap);
+    },
+
+    disable(cap) {
+      enabledCaps.delete(cap);
     },
 
     texParameteri(target, pname, value) {

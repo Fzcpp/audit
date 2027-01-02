@@ -137,6 +137,7 @@ function trackedRead(gl, read) {
   let sig = TRACKED_READ_SIG.get(gl);
   if (sig === null) return undefined;
   try {
+    if (typeof gl.isEnabled !== 'function') return undefined;
     if (sig === undefined) {
       for (const name of ['getParameter', 'activeTexture', 'bindTexture', 'pixelStorei']) {
         const desc = Object.getOwnPropertyDescriptor(gl, name);
@@ -162,9 +163,9 @@ function trackedRead(gl, read) {
       return undefined;
     }
     return read();
-  } catch (_err) {
+  } catch (err) {
     TRACKED_READ_SIG.set(gl, null);
-    return undefined;
+    throw typedCauseError('ERR_AIR_TEXTURE_TRACKED_READ', 'createTextureManager: tracked GL state read failed', err);
   }
 }
 
@@ -180,6 +181,7 @@ function readTrackedBinding(gl, unitEnum) {
 const TRACKED_PIXELSTORE_TRUST = new WeakMap();
 
 function readTrackedPixelStore(gl, pname) {
+  if (typeof gl.isEnabled !== 'function') return undefined;
   const value = trackedRead(gl, () => readTrackedPixelStorei(gl, pname));
   if (value === undefined) return undefined;
   // Only trust the tracked UNPACK cache when the live query channel actually
@@ -188,13 +190,12 @@ function readTrackedPixelStore(gl, pname) {
   // pname contributes no snapshot entry. Probed once per context.
   let trusted = TRACKED_PIXELSTORE_TRUST.get(gl);
   if (trusted === undefined) {
-    trusted = false;
     try {
       const probeName = typeof gl.UNPACK_ALIGNMENT === 'number' ? gl.UNPACK_ALIGNMENT : 0x0cf5;
       const probe = gl.getParameter(probeName);
       trusted = typeof probe === 'boolean' || (typeof probe === 'number' && Number.isFinite(probe));
-    } catch (_err) {
-      trusted = false;
+    } catch (err) {
+      throw typedCauseError('ERR_AIR_TEXTURE_UNPACK_QUERY', 'createTextureManager: UNPACK probe query failed', err);
     }
     TRACKED_PIXELSTORE_TRUST.set(gl, trusted);
   }
@@ -265,50 +266,49 @@ function structuredError(Ctor, code, message, details) {
   return err;
 }
 
-function describeValue(value) {
-  // Error-message formatting must never throw on its own: a hostile
-  // toString/Symbol.toPrimitive getter would otherwise mask the documented
-  // validation error with a raw throw (M861).
-  try {
-    return String(value);
-  } catch (_describeError) {
-    return '<unreadable>';
-  }
+function typedCauseError(code, message, cause) {
+  const Ctor = cause instanceof TypeError ? TypeError : (cause instanceof RangeError ? RangeError : Error);
+  const detail = cause && cause.message ? cause.message : String(cause);
+  const err = new Ctor(`${message}: ${detail}`, { cause });
+  err.code = code;
+  return err;
 }
 
-const UNREADABLE_OPTION = Symbol('unreadable-option');
+function describeValue(value) {
+  try {
+    return String(value);
+  } catch (err) {
+    throw typedCauseError('ERR_AIR_TEXTURE_DESCRIBE_VALUE', 'createTextureManager: value stringification failed', err);
+  }
+}
 
 function readOption(options, name) {
   try {
     return options[name];
-  } catch (_readError) {
-    return UNREADABLE_OPTION;
+  } catch (err) {
+    throw typedCauseError('ERR_AIR_TEXTURE_OPTION_READ', `createTextureManager: option ${name} read failed`, err);
   }
 }
 
 function safeNumber(value) {
-  // Number() coercion invokes valueOf/toString/Symbol.toPrimitive on the
-  // returned value; a hostile one throws raw. NaN routes to the documented
-  // validation error instead (M861 follow-up).
   try {
     return Number(value);
-  } catch (_coerceError) {
-    return NaN;
+  } catch (err) {
+    throw typedCauseError('ERR_AIR_TEXTURE_OPTION_NUMBER', 'createTextureManager: numeric option coercion failed', err);
   }
 }
 
 function safeLowerString(value) {
   try {
     return String(value).toLowerCase();
-  } catch (_coerceError) {
-    return null;
+  } catch (err) {
+    throw typedCauseError('ERR_AIR_TEXTURE_OPTION_STRING', 'createTextureManager: string option coercion failed', err);
   }
 }
 
 // M934: M912 image-rendering sampling hint vocabulary ('pixelated' /
-// 'crisp-edges' -> nearest, everything else -> linear). A hostile value
-// whose string coercion throws degrades to the linear default instead of
-// escaping creation (safeLowerString already returns null for it).
+// 'crisp-edges' -> nearest, recognized linear spellings -> linear, other
+// strings -> no hint). Coercion failures fail closed with a coded cause.
 function normalizeSamplingHint(value) {
   if (value === undefined || value === null) return null;
   const hint = safeLowerString(value);
@@ -317,15 +317,8 @@ function normalizeSamplingHint(value) {
   return null;
 }
 
-// M934/M861: read an optional hint field off create options without ever
-// letting a throwing getter escape creation raw — an unreadable hint
-// degrades to "no hint" (null), exactly like safeLowerString's null path.
 function readHintField(options, name) {
-  try {
-    return options[name];
-  } catch (_readError) {
-    return undefined;
-  }
+  return readOption(options, name);
 }
 
 // M1277: per-axis sampler / upload-option vocabulary. Two materials sharing
@@ -335,9 +328,8 @@ function readHintField(options, name) {
 // mismatched sRGB storage, flipped, repeat-wrapped, double-premultiplied).
 // Each option now resolves to a canonical effective value stored on the
 // record and folded into the cache key space, so variants never collide
-// while identical effective options still dedupe. Hostile getters and
-// uncoercible values degrade to the documented defaults instead of
-// escaping creation raw (M861/M934 precedent).
+// while identical effective options still dedupe. Absent fields use the
+// documented defaults; throwing getters/coercions fail closed (ADR-037).
 const MIN_FILTER_NAMES = Object.freeze([
   'nearest', 'linear', 'nearest-mipmap-nearest', 'linear-mipmap-nearest',
   'nearest-mipmap-linear', 'linear-mipmap-linear',
@@ -394,7 +386,6 @@ function normalizeColorSpaceOption(options) {
   // sRGB spelling selects sRGB-aware internal formats.
   if (raw === undefined || raw === null) return 'linear';
   const hint = safeLowerString(raw);
-  if (hint === null) return 'linear';
   const compact = hint.replace(/[^a-z0-9]/g, '');
   if (compact === '' || compact === 'srgb' || compact === 'srgb8' || compact === 'srgbalpha8'
     || compact === 'srgb8alpha8' || compact === 'srgblinear') return 'srgb';
@@ -595,8 +586,6 @@ function keyMismatchError(key, field, requested, existing) {
 }
 
 export function createTextureManager(options = {}) {
-  // Guarded option reads (M861): a throwing options/gl getter must fail with
-  // the documented TypeError, not leak the raw getter throw.
   const glOption = isObjectLike(options) ? readOption(options, 'gl') : undefined;
   if (!isObjectLike(options) || !isObjectLike(glOption)) {
     throw new TypeError('createTextureManager: options.gl must be a WebGL2 context or compatible mock');
@@ -606,8 +595,8 @@ export function createTextureManager(options = {}) {
     let methodFn;
     try {
       methodFn = gl[method];
-    } catch (_methodReadError) {
-      methodFn = undefined;
+    } catch (err) {
+      throw typedCauseError('ERR_AIR_TEXTURE_GL_METHOD_READ', `createTextureManager: gl.${method} read failed`, err);
     }
     if (typeof methodFn !== 'function') {
       throw new TypeError(`createTextureManager: gl.${method} must be a function`);
@@ -615,9 +604,6 @@ export function createTextureManager(options = {}) {
   }
 
   const maxTextureBytesOption = readOption(options, 'maxTextureBytes');
-  if (maxTextureBytesOption === UNREADABLE_OPTION) {
-    throw new RangeError('createTextureManager: maxTextureBytes must be a non-negative number');
-  }
   const maxTextureBytes = maxTextureBytesOption === undefined || maxTextureBytesOption === null
     ? Infinity
     : safeNumber(maxTextureBytesOption);
@@ -626,13 +612,11 @@ export function createTextureManager(options = {}) {
   }
 
   function constOf(name) {
-    // A throwing GL constant getter degrades to the fallback constant
-    // (M861) instead of escaping construction raw.
     let value;
     try {
       value = gl[name];
-    } catch (_constReadError) {
-      value = undefined;
+    } catch (err) {
+      throw typedCauseError('ERR_AIR_TEXTURE_GL_ENUM_READ', `createTextureManager: gl.${name} read failed`, err);
     }
     return value !== undefined && value !== null ? value : FALLBACK_GL[name];
   }
@@ -671,8 +655,8 @@ export function createTextureManager(options = {}) {
     let value;
     try {
       value = gl[name];
-    } catch (_constReadError) {
-      value = undefined;
+    } catch (err) {
+      throw typedCauseError('ERR_AIR_TEXTURE_GL_ENUM_READ', `createTextureManager: gl.${name} read failed`, err);
     }
     return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
   }
@@ -778,12 +762,10 @@ export function createTextureManager(options = {}) {
   let lastKnownActiveEnum = null;
 
   function glMethod(name) {
-    // A throwing GL method getter degrades like a missing method (M861):
-    // getParameter/activeTexture/pixelStorei are optional in this module.
     try {
       return gl[name];
-    } catch (_methodReadError) {
-      return undefined;
+    } catch (err) {
+      throw typedCauseError('ERR_AIR_TEXTURE_GL_METHOD_READ', `createTextureManager: gl.${name} read failed`, err);
     }
   }
 
@@ -797,7 +779,7 @@ export function createTextureManager(options = {}) {
     try {
       value = getParameterFn.call(gl, ACTIVE_TEXTURE);
     } catch (err) {
-      return null;
+      throw typedCauseError('ERR_AIR_TEXTURE_ACTIVE_TEXTURE_QUERY', 'createTextureManager: ACTIVE_TEXTURE query failed', err);
     }
     if (typeof value === 'number' && Number.isFinite(value) && value >= TEXTURE0) {
       return value;
@@ -827,11 +809,6 @@ export function createTextureManager(options = {}) {
     }
     const restoreEnum = queried !== null ? queried : lastKnownActiveEnum;
     const targetEnum = TEXTURE0 + targetUnit;
-    // A throwing switch to the target unit propagates with no state
-    // recorded (fn never ran) and known-active tracking dropped, since
-    // the active unit is now unknown (M829). Without this the tracking
-    // assignment below was unreachable on throw but a stale non-null
-    // value survived, letting a later restore target the wrong unit.
     try {
       activeTextureFn.call(gl, targetEnum);
     } catch (switchError) {
@@ -839,34 +816,19 @@ export function createTextureManager(options = {}) {
       throw switchError;
     }
     lastKnownActiveEnum = targetEnum;
-    let result;
-    let fnError;
-    let fnFailed = false;
     try {
-      result = fn();
-    } catch (err) {
-      fnFailed = true;
-      fnError = err;
-    }
-    if (restoreEnum !== null && restoreEnum !== targetEnum) {
-      try {
-        activeTextureFn.call(gl, restoreEnum);
-        lastKnownActiveEnum = restoreEnum;
-      } catch (restoreError) {
-        // The restore switch failed: the active unit is now unknown, so
-        // drop the known-active tracking (the next call re-queries GL)
-        // instead of asserting a unit GL may not be on (M800). A throwing
-        // restore must never mask the operation's own failure; when the
-        // operation succeeded, its result is already recorded in the bind
-        // caches, so the restore failure surfaces only alongside a fn
-        // failure (where the fn error stays caller-visible).
-        lastKnownActiveEnum = null;
-        if (!fnFailed) return result;
-        throw fnError;
+      return fn();
+    } finally {
+      if (restoreEnum !== null && restoreEnum !== targetEnum) {
+        try {
+          activeTextureFn.call(gl, restoreEnum);
+          lastKnownActiveEnum = restoreEnum;
+        } catch (restoreError) {
+          lastKnownActiveEnum = null;
+          throw typedCauseError('ERR_AIR_TEXTURE_ACTIVE_RESTORE', 'createTextureManager: active texture unit restore failed', restoreError);
+        }
       }
     }
-    if (fnFailed) throw fnError;
-    return result;
   }
 
   function isCachedBound(unit, handle) {
@@ -906,8 +868,8 @@ export function createTextureManager(options = {}) {
   }
 
   // GL query for the texture currently bound on the active unit. Returns
-  // undefined when the answer is unknown (no getParameter, throwing getter,
-  // non-numeric result) so callers fall back to an explicit bind.
+  // undefined only when getParameter is absent or reports a non-handle value;
+  // query/getter throws fail closed with a coded error (ADR-037).
   function readBoundHandleOnActiveUnit() {
     const activeEnum = readTrackedActiveEnum(gl);
     if (activeEnum !== undefined) {
@@ -922,8 +884,8 @@ export function createTextureManager(options = {}) {
     let value;
     try {
       value = getParameterFn.call(gl, TEXTURE_BINDING_2D);
-    } catch (_queryError) {
-      return undefined;
+    } catch (err) {
+      throw typedCauseError('ERR_AIR_TEXTURE_BINDING_QUERY', 'createTextureManager: TEXTURE_BINDING_2D query failed', err);
     }
     // WebGL2 getParameter(TEXTURE_BINDING_2D) returns the texture object or
     // null; mocks may return numbers/undefined, which count as unknown.
@@ -1006,7 +968,7 @@ export function createTextureManager(options = {}) {
   // snapshot in a finally once the calls return. Without a restore, a game's
   // own later uploads (e.g. Three.js crossy 3D textures expecting its FLIP_Y /
   // alignment) would silently inherit the atlas pins. The snapshot is read
-  // live before pinning (single guarded read per getter like M861): the pinned
+  // live before pinning (one read per pname; read failures throw coded): the pinned
   // tuple carries no caller information, so a live tuple that still equals the
   // pins must never overwrite the held snapshot. restoreUnpackState() remains
   // a public escape hatch for hosts that manage UNPACK state across a batch
@@ -1034,8 +996,8 @@ export function createTextureManager(options = {}) {
       } else {
         try {
           v = getParam.call(gl, pname);
-        } catch (_err) {
-          continue;
+        } catch (err) {
+          throw typedCauseError('ERR_AIR_TEXTURE_UNPACK_QUERY', 'createTextureManager: UNPACK snapshot query failed', err);
         }
       }
       if (typeof v === 'number' || typeof v === 'boolean') entries.push([pname, v]);
@@ -1043,8 +1005,6 @@ export function createTextureManager(options = {}) {
     return entries;
   }
 
-  // Applies held entries via pixelStorei. Map -> single guarded fn read so a
-  // flip-flopping getter can never escape mid-restore.
   function applyUnpackEntries(entries) {
     if (!entries || entries.length === 0) return;
     const pixelStoreiFn = glMethod('pixelStorei');
@@ -1052,8 +1012,8 @@ export function createTextureManager(options = {}) {
     for (const [pname, value] of entries) {
       try {
         pixelStoreiFn.call(gl, pname, value);
-      } catch (_err) {
-        // Best-effort: a throwing restore must never mask the upload.
+      } catch (err) {
+        throw typedCauseError('ERR_AIR_TEXTURE_UNPACK_RESTORE', 'createTextureManager: UNPACK restore failed', err);
       }
     }
   }
@@ -1122,16 +1082,20 @@ export function createTextureManager(options = {}) {
   // uploads are transformed in-process (transformUploadPixels) so the
   // standard pin (flip/premultiply off) applies; native `source` uploads
   // instead pin the record's flipY/premultiply through the GL flags so
-  // the GPU applies them exactly once. Extra applies happen via the same
-  // single guarded pixelStorei read as the standard pin.
+  // the GPU applies them exactly once. Extra applies use one cached
+  // pixelStorei read just like the standard pin.
   function applyCreateUnpackPins(flipY, premultiplyAlpha) {
     const pixelStoreiFn = glMethod('pixelStorei');
     if (typeof pixelStoreiFn === 'function') {
-      if (UNPACK_FLIP_Y_WEBGL !== undefined && UNPACK_FLIP_Y_WEBGL !== null) {
-        pixelStoreiFn.call(gl, UNPACK_FLIP_Y_WEBGL, flipY === true);
-      }
-      if (UNPACK_PREMULTIPLY_ALPHA_WEBGL !== undefined && UNPACK_PREMULTIPLY_ALPHA_WEBGL !== null) {
-        pixelStoreiFn.call(gl, UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiplyAlpha === true);
+      try {
+        if (UNPACK_FLIP_Y_WEBGL !== undefined && UNPACK_FLIP_Y_WEBGL !== null) {
+          pixelStoreiFn.call(gl, UNPACK_FLIP_Y_WEBGL, flipY === true);
+        }
+        if (UNPACK_PREMULTIPLY_ALPHA_WEBGL !== undefined && UNPACK_PREMULTIPLY_ALPHA_WEBGL !== null) {
+          pixelStoreiFn.call(gl, UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiplyAlpha === true);
+        }
+      } catch (err) {
+        throw typedCauseError('ERR_AIR_TEXTURE_UNPACK_PIN', 'createTextureManager: source UNPACK pin failed', err);
       }
     }
     // M1277: record the standard pinned tuple as this section's caller
@@ -1165,9 +1129,9 @@ export function createTextureManager(options = {}) {
     // caller actually re-dirtied something since our last pin (live differs
     // from the pinned tuple). When live still equals the pinned tuple the
     // caller has not touched unpack state, so the previously held snapshot
-    // (captured before our first pin) must survive. getParameter is one
-    // guarded call per pname (M861-safe); minimal mocks that report no
-    // numbers/booleans leave any prior snapshot untouched.
+    // (captured before our first pin) must survive. getParameter is queried
+    // once per pname; minimal mocks that report no numbers/booleans leave any
+    // prior snapshot untouched.
     const snap = readUnpackSnapshot();
     if (snap && snap.length > 0) {
       const differsFromPinned = snap.some(
@@ -1181,14 +1145,18 @@ export function createTextureManager(options = {}) {
       );
       if (differsFromPinned || (!callerUnpackSnapshot && !isPinnedTuple)) callerUnpackSnapshot = snap;
     }
-    // Single guarded read (M861 follow-up): re-reading gl.pixelStorei per
-    // pin let a flip-flopping getter escape createTexture/updateSubTexture
-    // raw; cache the fn and .call(gl, ...) like activeTexture.
+    // Single method read (via glMethod, fail-closed): cache the fn and
+    // .call(gl, ...) like activeTexture so flip-flopping getters cannot
+    // redirect individual pin writes.
     const pixelStoreiFn = glMethod('pixelStorei');
     if (typeof pixelStoreiFn !== 'function') return;
     for (const pname of UNPACK_PNAMES_EARLY) {
       if (PINNED_UNPACK_VALUES.has(pname)) {
-        pixelStoreiFn.call(gl, pname, PINNED_UNPACK_VALUES.get(pname));
+        try {
+          pixelStoreiFn.call(gl, pname, PINNED_UNPACK_VALUES.get(pname));
+        } catch (err) {
+          throw typedCauseError('ERR_AIR_TEXTURE_UNPACK_PIN', 'createTextureManager: UNPACK pin failed', err);
+        }
       }
     }
   }
@@ -1209,8 +1177,8 @@ export function createTextureManager(options = {}) {
     if (typeof getParameterFn === 'function') {
       try {
         saved = getParameterFn.call(gl, PIXEL_UNPACK_BUFFER_BINDING);
-      } catch (_pboQueryError) {
-        readable = false;
+      } catch (err) {
+        throw typedCauseError('ERR_AIR_TEXTURE_PBO_QUERY', 'createTextureManager: PIXEL_UNPACK_BUFFER query failed', err);
       }
     } else {
       readable = false;
@@ -1223,8 +1191,8 @@ export function createTextureManager(options = {}) {
       : null;
     try {
       bindBufferFn.call(gl, PIXEL_UNPACK_BUFFER, null);
-    } catch (_pboUnbindError) {
-      return null;
+    } catch (err) {
+      throw typedCauseError('ERR_AIR_TEXTURE_PBO_UNBIND', 'createTextureManager: PIXEL_UNPACK_BUFFER unbind failed', err);
     }
     return { bindBufferFn, unbound: true, handle };
   }
@@ -1233,8 +1201,8 @@ export function createTextureManager(options = {}) {
     if (!snap || !snap.unbound) return;
     try {
       snap.bindBufferFn.call(gl, PIXEL_UNPACK_BUFFER, snap.handle);
-    } catch (_pboRestoreError) {
-      // Best-effort restore: a failing PBO restore must never mask the upload result.
+    } catch (err) {
+      throw typedCauseError('ERR_AIR_TEXTURE_PBO_RESTORE', 'createTextureManager: PIXEL_UNPACK_BUFFER restore failed', err);
     }
   }
 
@@ -1272,10 +1240,11 @@ export function createTextureManager(options = {}) {
     if (!saved) return;
     try {
       restorePrimaryBindingValue(saved);
-    } catch (_restorePrimaryError) {
+    } catch (err) {
       boundHandleByUnit.delete(0);
       boundTexIdByUnit.delete(0);
       primaryBoundTexId = null;
+      throw typedCauseError('ERR_AIR_TEXTURE_PRIMARY_RESTORE', 'createTextureManager: primary binding restore failed', err);
     }
   }
 
@@ -1314,21 +1283,23 @@ export function createTextureManager(options = {}) {
   }
 
   // Read live pixel bytes + pixel stride width from a page-like object.
+  // Returns null only when the page exposes no pixel container; getters,
+  // getPixels() failures and invalid pixel types fail closed.
   function readPagePixels(page) {
     if (!page || typeof page !== 'object') return null;
     let raw = null;
     try {
       raw = typeof page.getPixels === 'function' ? page.getPixels() : page.data;
-    } catch (_err) {
-      return null;
+    } catch (err) {
+      throw typedCauseError('ERR_AIR_TEXTURE_PAGE_READ', 'createTextureManager: page pixels read failed', err);
     }
-    if (!raw) return null;
+    if (raw === undefined || raw === null) return null;
     try {
       const view = asPixelView(raw, 'r8', 'data');
       const pw = Number(page.width);
       return { pixels: view, width: Number.isInteger(pw) && pw > 0 ? pw : 0 };
-    } catch (_err) {
-      return null;
+    } catch (err) {
+      throw typedCauseError('ERR_AIR_TEXTURE_PAGE_PIXELS', 'createTextureManager: page pixel view invalid', err);
     }
   }
 
@@ -1525,8 +1496,8 @@ export function createTextureManager(options = {}) {
     let hasConst = false;
     try {
       hasConst = gl.TEXTURE_BINDING_2D !== undefined && gl.TEXTURE_BINDING_2D !== null;
-    } catch (_err) {
-      hasConst = false;
+    } catch (err) {
+      throw typedCauseError('ERR_AIR_TEXTURE_GL_ENUM_READ', 'createTextureManager: gl.TEXTURE_BINDING_2D read failed', err);
     }
     if (hasConst) {
       live = withActiveUnit(0, () => readBoundHandleOnActiveUnit());
@@ -1798,14 +1769,16 @@ export function createTextureManager(options = {}) {
         }
       }
       if (extractFailed) {
-        // M1037: retry the exact peeked rects first; only a persistently
-        // unextractable mirror escalates — a single extract failure keeps
-        // accounting visible via pending state + failure counters.
         flushFailuresTotal += 1;
         flushRetryRectsTotal += transfers.length;
         lastFlushFailure = { texId: rec.texId, reason: 'extract-failed', rects: transfers.length };
         atlasBatcher.restore(key, snapshot);
-        continue;
+        throw structuredError(
+          Error,
+          'ERR_AIR_TEXTURE_EXTRACT_FAILED',
+          'createTextureManager.flushAtlasUploads: dirty sub-rect extraction failed',
+          { texId: rec.texId },
+        );
       }
 
       // M1037 failure-atomic flush: peek first (snapshot above), consume ONLY
@@ -1815,33 +1788,26 @@ export function createTextureManager(options = {}) {
       // retries the exact unsent rects instead of losing them or falling
       // back to a blunt full-page re-upload.
       atlasBatcher.consume(key);
-      let failureError = null;
-      let failureIndex = -1;
-      for (let i = 0; i < transfers.length; i += 1) {
-        const t = transfers[i];
-        let result;
-        try {
-          result = uploadSubRectNow(rec, t.x, t.y, t.width, t.height, payloads[i]);
-        } catch (err) {
-          failureError = err;
-          failureIndex = i;
-          break;
+      let completed = 0;
+      try {
+        for (let i = 0; i < transfers.length; i += 1) {
+          const t = transfers[i];
+          const result = uploadSubRectNow(rec, t.x, t.y, t.width, t.height, payloads[i]);
+          if (result === false) {
+            throw structuredError(
+              Error,
+              'ERR_AIR_TEXTURE_UPLOAD_FAILED',
+              'createTextureManager.flushAtlasUploads: texSubImage2D returned false',
+              { texId: rec.texId },
+            );
+          }
+          bytes += result;
+          uploaded += 1;
+          rects += 1;
+          completed += 1;
         }
-        if (result === false) {
-          failureError = new Error('createTextureManager.flushAtlasUploads: texSubImage2D returned false');
-          failureIndex = i;
-          break;
-        }
-        bytes += result;
-        uploaded += 1;
-        rects += 1;
-      }
-      if (failureError) {
-        // M1037: record failure BEFORE rethrow (visible even to no-catch
-        // callers via getAtlasDirtyStats); re-mark exact unsent rects.
-        // Re-mark only the FAILED + unsent rects (already-uploaded prefix is
-        // on the GPU and tracked in gpuShadow); never drop to full silently.
-        const remaining = transfers.slice(failureIndex).map((t) => ({ x: t.x, y: t.y, w: t.width, h: t.height }));
+      } catch (err) {
+        const remaining = transfers.slice(completed).map((t) => ({ x: t.x, y: t.y, w: t.width, h: t.height }));
         const restoreSnap = snapshot.full || escalatedFull
           ? { full: true, rects: [] }
           : { full: false, rects: remaining };
@@ -1849,7 +1815,7 @@ export function createTextureManager(options = {}) {
         flushFailuresTotal += 1;
         flushRetryRectsTotal += remaining.length;
         lastFlushFailure = { texId: rec.texId, reason: 'upload-failed', rects: remaining.length };
-        throw failureError;
+        throw err;
       }
       pendingUploadsFlushed += 1;
     }
@@ -1876,8 +1842,8 @@ export function createTextureManager(options = {}) {
         let fn;
         try {
           fn = gl[name];
-        } catch (_err) {
-          fn = undefined;
+        } catch (err) {
+          throw typedCauseError('ERR_AIR_TEXTURE_GL_METHOD_READ', `createTextureManager: gl.${name} read failed`, err);
         }
         if (typeof fn !== 'function') continue;
         const wrapped = function batchedDrawHook(...args) {
@@ -1888,10 +1854,11 @@ export function createTextureManager(options = {}) {
           const restore = () => {
             try {
               restoreUploadContextForDraw(ctx);
-            } catch (_restoreError) {
+            } catch (restoreError) {
               boundHandleByUnit.delete(0);
               boundTexIdByUnit.delete(0);
               primaryBoundTexId = null;
+              throw typedCauseError('ERR_AIR_TEXTURE_DRAW_RESTORE', 'createTextureManager: draw-hook context restore failed', restoreError);
             }
           };
           try {
@@ -1908,21 +1875,19 @@ export function createTextureManager(options = {}) {
         try {
           gl[name] = wrapped;
           originals.push([name, fn]);
-        } catch (_assignError) {
-          // Non-writable GL method (some mocks / host bindings): bindTexture
-          // and explicit flush hooks still cover the draw boundary.
+        } catch (assignError) {
+          throw typedCauseError('ERR_AIR_TEXTURE_DRAW_HOOK_INSTALL', `createTextureManager: cannot install ${name} draw hook`, assignError);
         }
       }
       if (originals.length > 0) {
         removeDrawHooks = () => {
-          for (const [name, fn] of originals) {
-            try {
+          try {
+            for (const [name, fn] of originals) {
               if (gl[name] !== undefined) gl[name] = fn;
-            } catch (_restoreError) {
-              // best-effort restore
             }
+          } finally {
+            removeDrawHooks = null;
           }
-          removeDrawHooks = null;
         };
       }
     } finally {
@@ -1984,14 +1949,13 @@ export function createTextureManager(options = {}) {
       }
     }
     if (isObjectLike(texIdOrKey)) {
-      // Single guarded read (M861): a throwing texId getter resolves as
-      // unknown (has() false, release() no-op) instead of escaping every
-      // lookup; reading once also pins flip-flopping getters.
+      // Single read pins flip-flopping getters; a throwing texId getter
+      // fails closed with a coded cause (ADR-037).
       let embeddedTexId;
       try {
         embeddedTexId = texIdOrKey.texId;
-      } catch (_texIdReadError) {
-        embeddedTexId = undefined;
+      } catch (texIdReadError) {
+        throw typedCauseError('ERR_AIR_TEXTURE_LOOKUP_READ', 'createTextureManager: texture texId lookup read failed', texIdReadError);
       }
       if (embeddedTexId !== undefined && byId.has(embeddedTexId)) {
         return byId.get(embeddedTexId);
@@ -2074,9 +2038,8 @@ export function createTextureManager(options = {}) {
     if (primaryBoundTexId === rec.texId) {
       primaryBoundTexId = null;
     }
-    // Single guarded read + cached call (M861 follow-up, mirroring
-    // pixelStorei): a flip-flopping deleteTexture getter must not escape
-    // release()/destroyAll() raw after accounting already completed.
+    // Single method read + cached call (glMethod fails closed on throwing
+    // getters with a coded cause).
     const deleteTextureFn = glMethod('deleteTexture');
     if (typeof deleteTextureFn === 'function') {
       deleteTextureFn.call(gl, rec.handle);
@@ -2413,12 +2376,7 @@ export function createTextureManager(options = {}) {
         }
         const rollbackDeleteFn = glMethod('deleteTexture');
         if (typeof rollbackDeleteFn === 'function') {
-          try {
-            rollbackDeleteFn.call(gl, handle);
-          } catch (_deleteError) {
-            // Best-effort rollback: the original upload error stays the
-            // caller-visible failure (M774).
-          }
+          rollbackDeleteFn.call(gl, handle);
         }
         throw err;
       } finally {
@@ -2498,14 +2456,10 @@ export function createTextureManager(options = {}) {
     },
 
     acquire(texIdOrKeyOrOptions) {
-      // Guarded classification read (M861): a throwing texId/width getter
-      // routes to the record lookup (unknown texture) instead of escaping.
       if (isObjectLike(texIdOrKeyOrOptions)) {
         const embeddedTexId = readOption(texIdOrKeyOrOptions, 'texId');
-        const embeddedWidth = embeddedTexId === UNREADABLE_OPTION
-          ? UNREADABLE_OPTION
-          : readOption(texIdOrKeyOrOptions, 'width');
-        if (embeddedTexId === undefined && embeddedWidth !== undefined && embeddedWidth !== UNREADABLE_OPTION) {
+        const embeddedWidth = readOption(texIdOrKeyOrOptions, 'width');
+        if (embeddedTexId === undefined && embeddedWidth !== undefined) {
           return api.createTexture(texIdOrKeyOrOptions);
         }
       }
@@ -3286,31 +3240,21 @@ export function createTextureManager(options = {}) {
     },
 
     destroyAll() {
-      // A throwing host delete must not skip the remaining records (M774);
-      // every record is unaccounted before its delete, so rethrow the first
-      // failure only after the sweep completes.
-      let firstError;
-      let hasError = false;
-      for (const rec of Array.from(byId.values())) {
-        try {
+      try {
+        for (const rec of Array.from(byId.values())) {
           destroyRecord(rec);
-        } catch (err) {
-          if (!hasError) {
-            hasError = true;
-            firstError = err;
-          }
         }
+      } finally {
+        boundHandleByUnit.clear();
+        boundTexIdByUnit.clear();
+        primaryBoundTexId = null;
+        lastKnownActiveEnum = null;
+        pinnedTexIds.clear();
+        atlasBatcher.clear();
+        atlasMirrors.clear();
+        atlasGpuShadows.clear();
+        if (removeDrawHooks) removeDrawHooks();
       }
-      boundHandleByUnit.clear();
-      boundTexIdByUnit.clear();
-      primaryBoundTexId = null;
-      lastKnownActiveEnum = null;
-      pinnedTexIds.clear();
-      atlasBatcher.clear();
-      atlasMirrors.clear();
-      atlasGpuShadows.clear();
-      if (removeDrawHooks) removeDrawHooks();
-      if (hasError) throw firstError;
     },
   };
 
@@ -3443,8 +3387,10 @@ function compileShader(targetGl, type, source, label) {
     }
     return shader;
   } catch (err) {
-    if (typeof targetGl.deleteShader === 'function') {
-      try { targetGl.deleteShader(shader); } catch { /* best effort */ }
+    try {
+      if (typeof targetGl.deleteShader === 'function') targetGl.deleteShader(shader);
+    } catch (cleanupErr) {
+      throw typedCauseError('ERR_AIR_TEXTURE_QUAD_CLEANUP', `built-in ${label} shader cleanup failed`, cleanupErr);
     }
     throw err;
   }
@@ -3454,50 +3400,33 @@ function destroyProgramResources(res) {
   const targetGl = res.gl;
   try {
     if (res.vao && typeof targetGl.deleteVertexArray === 'function') targetGl.deleteVertexArray(res.vao);
-  } catch { /* best effort */ }
-  try {
     if (res.buffer && typeof targetGl.deleteBuffer === 'function') targetGl.deleteBuffer(res.buffer);
-  } catch { /* best effort */ }
-  try {
     if (res.program && typeof targetGl.deleteProgram === 'function') targetGl.deleteProgram(res.program);
-  } catch { /* best effort */ }
-  res.vao = null;
-  res.buffer = null;
-  res.program = null;
+  } finally {
+    res.vao = null;
+    res.buffer = null;
+    res.program = null;
+  }
 }
 
 function safeParam(targetGl, pname) {
   if (pname === undefined || pname === null || typeof targetGl.getParameter !== 'function') return undefined;
-  try {
-    const v = targetGl.getParameter(pname);
-    return v === undefined ? undefined : v;
-  } catch {
-    return undefined;
-  }
+  return targetGl.getParameter(pname);
 }
 
 function safeCapEnabled(targetGl, cap) {
   if (cap === undefined || cap === null) return undefined;
-  try {
-    if (typeof targetGl.isEnabled === 'function') return Boolean(targetGl.isEnabled(cap));
-    const v = safeParam(targetGl, cap);
-    return typeof v === 'boolean' ? v : undefined;
-  } catch {
-    return undefined;
-  }
+  if (typeof targetGl.isEnabled === 'function') return Boolean(targetGl.isEnabled(cap));
+  const v = safeParam(targetGl, cap);
+  return typeof v === 'boolean' ? v : undefined;
 }
 
 function captureTrackedDrawState(targetGl, drawUnitEnum) {
   const activeTracked = readTrackedActiveEnum(targetGl);
   if (activeTracked === undefined) return null;
-  let snap;
-  try {
-    snap = snapshotTrackedGLState(targetGl, {
-      capNames: ['BLEND', 'DEPTH_TEST', 'CULL_FACE', 'SCISSOR_TEST'],
-    });
-  } catch (_err) {
-    return null;
-  }
+  const snap = snapshotTrackedGLState(targetGl, {
+    capNames: ['BLEND', 'DEPTH_TEST', 'CULL_FACE', 'SCISSOR_TEST'],
+  });
   const e = (name) => enumOf(name, targetGl);
   const texture0 = e('TEXTURE0');
   const prevActive = activeTracked >= texture0 ? activeTracked : drawUnitEnum;
@@ -3553,12 +3482,8 @@ function captureDrawState(targetGl, drawUnitEnum) {
     blendEqAlpha: safeParam(targetGl, e('BLEND_EQUATION_ALPHA')),
   };
   if (typeof targetGl.getParameter === 'function') {
-    try {
-      targetGl.activeTexture(drawUnitEnum);
-      state.drawUnitBound = targetGl.getParameter(e('TEXTURE_BINDING_2D'));
-    } catch {
-      state.drawUnitBound = undefined;
-    }
+    targetGl.activeTexture(drawUnitEnum);
+    state.drawUnitBound = targetGl.getParameter(e('TEXTURE_BINDING_2D'));
   }
   return state;
 }
@@ -3566,73 +3491,58 @@ function captureDrawState(targetGl, drawUnitEnum) {
 function restoreDrawState(targetGl, state) {
   if (!state) return;
   const e = (name) => enumOf(name, targetGl);
-  try {
-    targetGl.useProgram(state.currentProgram !== undefined ? state.currentProgram : null);
-  } catch { /* best effort restore */ }
-  try {
-    if (state.vao !== undefined && typeof targetGl.bindVertexArray === 'function') {
-      targetGl.bindVertexArray(state.vao || null);
-    }
-  } catch { /* best effort restore */ }
-  try {
-    if (state.arrayBuffer !== undefined) {
-      targetGl.bindBuffer(e('ARRAY_BUFFER'), state.arrayBuffer || null);
-    }
-  } catch { /* best effort restore */ }
-  try {
-    targetGl.activeTexture(state.drawUnitEnum);
-    if (state.drawUnitBound !== undefined) {
-      targetGl.bindTexture(e('TEXTURE_2D'), state.drawUnitBound || null);
-    }
-    targetGl.activeTexture(state.activeTexture);
-  } catch { /* best effort restore */ }
-  try {
-    const vp = state.viewport;
-    if (vp && typeof vp.length === 'number' && vp.length >= 4) {
-      targetGl.viewport(Number(vp[0]), Number(vp[1]), Number(vp[2]), Number(vp[3]));
-    }
-  } catch { /* best effort restore */ }
+  targetGl.useProgram(state.currentProgram !== undefined ? state.currentProgram : null);
+  if (state.vao !== undefined && typeof targetGl.bindVertexArray === 'function') {
+    targetGl.bindVertexArray(state.vao || null);
+  }
+  if (state.arrayBuffer !== undefined) {
+    targetGl.bindBuffer(e('ARRAY_BUFFER'), state.arrayBuffer || null);
+  }
+  targetGl.activeTexture(state.drawUnitEnum);
+  if (state.drawUnitBound !== undefined) {
+    targetGl.bindTexture(e('TEXTURE_2D'), state.drawUnitBound || null);
+  }
+  targetGl.activeTexture(state.activeTexture);
+  const vp = state.viewport;
+  if (vp && typeof vp.length === 'number' && vp.length >= 4) {
+    targetGl.viewport(Number(vp[0]), Number(vp[1]), Number(vp[2]), Number(vp[3]));
+  }
   const restoreCap = (capName, enabled) => {
     if (enabled === undefined) return;
     const cap = e(capName);
-    try {
-      if (enabled) targetGl.enable(cap);
-      else targetGl.disable(cap);
-    } catch { /* best effort restore */ }
+    if (enabled) targetGl.enable(cap);
+    else targetGl.disable(cap);
   };
   restoreCap('BLEND', state.blend);
   restoreCap('DEPTH_TEST', state.depthTest);
   restoreCap('CULL_FACE', state.cullFace);
   restoreCap('SCISSOR_TEST', state.scissorTest);
-  try {
-    const vals = [state.blendSrcRgb, state.blendDstRgb, state.blendSrcAlpha, state.blendDstAlpha];
-    if (vals.every((v) => typeof v === 'number')) {
-      if (typeof targetGl.blendFuncSeparate === 'function') targetGl.blendFuncSeparate(vals[0], vals[1], vals[2], vals[3]);
-      else if (typeof targetGl.blendFunc === 'function') targetGl.blendFunc(vals[0], vals[1]);
-    }
-  } catch { /* best effort restore */ }
-  try {
-    if (typeof state.blendEqRgb === 'number' || typeof state.blendEqAlpha === 'number') {
-      const rgb = typeof state.blendEqRgb === 'number' ? state.blendEqRgb : e('FUNC_ADD');
-      const alpha = typeof state.blendEqAlpha === 'number' ? state.blendEqAlpha : rgb;
-      if (typeof targetGl.blendEquationSeparate === 'function') targetGl.blendEquationSeparate(rgb, alpha);
-      else if (typeof targetGl.blendEquation === 'function') targetGl.blendEquation(rgb);
-    }
-  } catch { /* best effort restore */ }
-  try {
-    const sb = state.scissorBox;
-    if (sb && typeof sb.length === 'number' && sb.length >= 4 && typeof targetGl.scissor === 'function') {
-      targetGl.scissor(Number(sb[0]), Number(sb[1]), Number(sb[2]), Number(sb[3]));
-    }
-  } catch { /* best effort restore */ }
+  const vals = [state.blendSrcRgb, state.blendDstRgb, state.blendSrcAlpha, state.blendDstAlpha];
+  if (vals.every((v) => typeof v === 'number')) {
+    if (typeof targetGl.blendFuncSeparate === 'function') targetGl.blendFuncSeparate(vals[0], vals[1], vals[2], vals[3]);
+    else if (typeof targetGl.blendFunc === 'function') targetGl.blendFunc(vals[0], vals[1]);
+  }
+  if (typeof state.blendEqRgb === 'number' || typeof state.blendEqAlpha === 'number') {
+    const rgb = typeof state.blendEqRgb === 'number' ? state.blendEqRgb : e('FUNC_ADD');
+    const alpha = typeof state.blendEqAlpha === 'number' ? state.blendEqAlpha : rgb;
+    if (typeof targetGl.blendEquationSeparate === 'function') targetGl.blendEquationSeparate(rgb, alpha);
+    else if (typeof targetGl.blendEquation === 'function') targetGl.blendEquation(rgb);
+  }
+  const sb = state.scissorBox;
+  if (sb && typeof sb.length === 'number' && sb.length >= 4 && typeof targetGl.scissor === 'function') {
+    targetGl.scissor(Number(sb[0]), Number(sb[1]), Number(sb[2]), Number(sb[3]));
+  }
 }
 
 function markQuadStage(err, stage) {
-  const wrapped = err instanceof Error ? err : new Error(String(err));
+  const wrapped = err instanceof Error ? err : new Error(String(err), { cause: err });
   if (wrapped.quadStage === undefined) {
-    try {
-      wrapped.quadStage = stage;
-    } catch { /* frozen error object: keep the original throw */ }
+    if (Object.isFrozen(wrapped) || !Object.isExtensible(wrapped)) {
+      const outer = new Error(wrapped.message, { cause: wrapped });
+      outer.quadStage = stage;
+      return outer;
+    }
+    wrapped.quadStage = stage;
   }
   return wrapped;
 }
@@ -3675,10 +3585,8 @@ export function createTextureQuadDrawer() {
         }
       }
       if (typeof targetGl.detachShader === 'function') {
-        try {
-          targetGl.detachShader(program, vs);
-          targetGl.detachShader(program, fs);
-        } catch { /* best effort */ }
+        targetGl.detachShader(program, vs);
+        targetGl.detachShader(program, fs);
       }
       if (typeof targetGl.deleteShader === 'function') {
         targetGl.deleteShader(vs);
@@ -3717,13 +3625,13 @@ export function createTextureQuadDrawer() {
       programCreations += 1;
       return res;
     } catch (err) {
-      if (vs && typeof targetGl.deleteShader === 'function') {
-        try { targetGl.deleteShader(vs); } catch { /* best effort */ }
+      try {
+        if (vs && typeof targetGl.deleteShader === 'function') targetGl.deleteShader(vs);
+        if (fs && typeof targetGl.deleteShader === 'function') targetGl.deleteShader(fs);
+        destroyProgramResources({ gl: targetGl, program, buffer, vao });
+      } catch (cleanupErr) {
+        throw typedCauseError('ERR_AIR_TEXTURE_QUAD_CLEANUP', 'built-in quad program creation cleanup failed', cleanupErr);
       }
-      if (fs && typeof targetGl.deleteShader === 'function') {
-        try { targetGl.deleteShader(fs); } catch { /* best effort */ }
-      }
-      destroyProgramResources({ gl: targetGl, program, buffer, vao });
       throw err;
     }
   }
@@ -3773,7 +3681,7 @@ export function createTextureQuadDrawer() {
         targetGl.disable(e('BLEND'));
       }
       for (const cap of ['DEPTH_TEST', 'CULL_FACE', 'SCISSOR_TEST']) {
-        try { targetGl.disable(e(cap)); } catch { /* optional capability */ }
+        targetGl.disable(e(cap));
       }
 
       targetGl.drawArrays(e('TRIANGLE_STRIP'), 0, QUAD_VERTICES.length / QUAD_VERTEX_FLOATS);
@@ -3784,9 +3692,8 @@ export function createTextureQuadDrawer() {
       try {
         restoreDrawState(targetGl, snapshot);
       } catch (restoreErr) {
-        if (typeof opts.onRestoreError === 'function') {
-          try { opts.onRestoreError(restoreErr); } catch { /* error recorder must not mask draw result */ }
-        }
+        if (typeof opts.onRestoreError === 'function') opts.onRestoreError(restoreErr);
+        throw typedCauseError('ERR_AIR_TEXTURE_QUAD_STATE_RESTORE', 'built-in quad draw state restore failed', restoreErr);
       }
     }
   }
