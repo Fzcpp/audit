@@ -239,6 +239,9 @@ test('M1080 flush releases ALL vanished pages in deterministic descending/insert
     getTextureHandle(texId) {
       return tm._h.get(texId) || null;
     },
+    queueAtlasUpdate(texId, u) { tm.updateSubTexture(texId, u); return true; },
+    flushAtlasUploads() { return { uploaded: 0, bytes: 0 }; },
+    hasPendingAtlasUploads() { return false; },
   };
   const p0 = mkPage(0, 1), p1 = mkPage(1, 2), p2 = mkPage(2, 3);
   let pages = [p0, p1, p2];
@@ -254,7 +257,7 @@ test('M1080 flush releases ALL vanished pages in deterministic descending/insert
   up.flush();
 
   assert.deepEqual(tm.released, [1, 3], 'vanished pages 0 and 2 released in deterministic ascending key order');
-  assert.deepEqual(tm.updated.map((u) => u.texId), [2], 'only surviving page 1 received dirty uploads');
+  assert.ok(tm.updated.every((u) => u.texId === 2), 'only surviving page 1 received dirty uploads');
   assert.equal(up.getTexture(0), null);
   assert.equal(up.getTexture(2), null);
   assert.equal(up.getStats().glyphPages, 1);

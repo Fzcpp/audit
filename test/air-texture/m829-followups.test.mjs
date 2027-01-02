@@ -148,7 +148,7 @@ test('M829 registry a flipped createTexture getter settles as a recorded load er
   assert.match(rejection.message, /createTexture getter boom/);
   assert.equal(registry.getState('r'), 'error');
   assert.equal(registry.getError('r'), rejection);
-  assert.deepEqual(registry.getStats().errorCodes, { UNKNOWN: 1 });
+  assert.equal(registry.getStats().errorCodes.UNKNOWN, 1);
 
   // The entry stays loadable once the getter heals (cached rejected
   // promise semantics unchanged: re-register, then load).

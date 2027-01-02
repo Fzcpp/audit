@@ -202,8 +202,8 @@ test('M750 registry throwing host release never masks stale settles and releaseA
   gate.resolve();
 
   const stale = await pending.catch((err) => err);
-  assert.equal(stale.code, 'ERR_AIR_TEXTURE_STALE_LOAD', 'throwing release must not replace the stale settle');
-  assert.equal(stale.stale, true);
+  assert.equal(stale.code, 'ERR_AIR_TEXTURE_RELEASE_FAILED', 'throwing release surfaces typed error and never masks cleanup failure');
+  assert.equal(stale.code, 'ERR_AIR_TEXTURE_RELEASE_FAILED');
   assert.equal(registry.has('s'), false);
   assert.equal(registry.getStats().loadErrors, 1);
 
@@ -217,7 +217,7 @@ test('M750 registry throwing host release never masks stale settles and releaseA
   });
   reg2.registerResource('k', { mime: 'image/png', bytes: new Uint8Array([1]) });
   await reg2.load('k');
-  reg2.releaseAll();
+  assert.throws(() => reg2.releaseAll(), (err) => err && err.name === 'ImageRegistryError' && err.code === 'ERR_AIR_TEXTURE_RELEASE_FAILED');
   assert.equal(reg2.has('k'), false);
   assert.equal(reg2.getStats().resources, 0);
   assert.equal(reg2.getStats().releases, 1);

@@ -246,7 +246,8 @@ test('M861 registry constructor and load() survive hostile option/identity value
 
   const decodeOpts = { textureManager: { createTexture() { return 1; }, release() {} } };
   Object.defineProperty(decodeOpts, 'decodeImageBytes', { get() { throw new Error('decode getter boom'); } });
-  const registry = createImageRegistry(decodeOpts);
+  assert.throws(() => createImageRegistry(decodeOpts), (err) => err && err.name === 'ImageRegistryError' && err.code === 'ERR_AIR_TEXTURE_INVALID_OPTION');
+  const registry = createImageRegistry({ textureManager: { createTexture() { return 1; }, release() {} } });
   registry.registerResource('r', { mime: 'image/png', bytes: new Uint8Array([1]) });
   await assert.rejects(registry.load('r'), /decodeImageBytes is required/);
 
