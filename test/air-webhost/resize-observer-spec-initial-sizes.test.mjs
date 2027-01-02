@@ -318,17 +318,27 @@ test('m1011: devicePixelContentBoxSize thresholds notifications only for device-
   service.dispose();
 });
 
-test('m1011: unknown box values fall back to content-box instead of throwing on virtual targets', async () => {
+test('m1011: unknown box values throw TypeError and never subscribe on virtual targets', async () => {
   const service = createResizeObserverService({});
-  const el = mockElement({ width: 50, height: 50 });
-  const seen = [];
-  const ro = new service.ResizeObserver((entries) => seen.push(entries));
-  assert.doesNotThrow(() => ro.observe(el, { box: 'not-a-box' }));
-  await flushMicrotasks();
-  assert.equal(seen.length, 1);
-  el.width = 80;
-  service.checkSizes();
-  assert.equal(seen.length, 2, 'fallback content-box tracking still notifies on change');
-  ro.disconnect();
-  service.dispose();
+  try {
+    const el = mockElement({ width: 50, height: 50 });
+    const seen = [];
+    const ro = new service.ResizeObserver((entries) => seen.push(entries));
+    assert.throws(() => ro.observe(el, { box: 'not-a-box' }), TypeError);
+    assert.throws(() => ro.observe(el, { box: 42 }), TypeError);
+    assert.throws(() => ro.observe(el, { get box() { throw new Error('box getter boom'); } }), /box getter boom/);
+    await flushMicrotasks();
+    assert.equal(seen.length, 0, 'rejected observe never schedules an initial entry');
+    assert.equal(ro._virtualTargets.size, 0);
+
+    ro.observe(el, { box: 'content-box' });
+    await flushMicrotasks();
+    assert.equal(seen.length, 1);
+    el.width = 80;
+    service.checkSizes();
+    assert.equal(seen.length, 2, 'valid content-box tracking still notifies on change');
+    ro.disconnect();
+  } finally {
+    service.dispose();
+  }
 });

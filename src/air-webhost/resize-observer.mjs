@@ -7,17 +7,15 @@
  *   - native elements forward to an injected (or env-provided) native
  *     ResizeObserver with the caller's callback (entries pass through
  *     `_deliver`, so callback errors are routed to `onCallbackError` when
- *     provided), and a native `observe` rejection falls back to a virtual
- *     subscription;
+ *     provided, otherwise rethrown), and a native `observe` rejection cleans
+ *     up partial registration and throws fail-closed with no virtual fallback;
  *   - virtual (air-vnode) elements subscribe virtually: one asynchronous
  *     initial entry from the element's current rect (even at 0x0 — the
  *     initial observation always fires), then the host-driven size check
  *     (host resize) reports changes synchronously into the callback
  *     (delivery is immediate, as entries pass through `_deliver`; a throwing
  *     callback is routed to `onCallbackError` when provided, otherwise
- *     swallowed — matching `timers.mjs`, where callback throws are routed
- *     to `onError` when given and dropped otherwise, so a game bug never
- *     kills the embedding host process);
+ *     rethrown so failures never pass silently);
  *   - `unobserve`/`disconnect` are safe no-ops for unknown targets.
  * `options.getDevicePixelRatio(target)` sizes `devicePixelContentBoxSize`
  * (defaults to the native content size when no getter is supplied).
@@ -35,8 +33,8 @@
  *   - `observe(target, { box })` selects which box gates notifications
  *     (`content-box` default, `border-box`, or
  *     `device-pixel-content-box`); entries still carry every size, and an
- *     unknown box value falls back to `content-box` on virtual targets
- *     (native targets keep forwarding the option verbatim);
+ *     unknown box value throws `TypeError` (native targets keep forwarding
+ *     the option verbatim);
  *   - multiple changes between checks coalesce into one entry per target
  *     with the latest size;
  *   - a frame-level loop guard bounds re-entrant delivery: a re-entrant
@@ -62,13 +60,13 @@ function isObjectLike(value) {
 }
 
 function normalizeBox(value) {
-  return value === BOX_BORDER || value === BOX_DEVICE_PIXEL ? value : BOX_CONTENT;
+  if (value === undefined || value === null || value === BOX_CONTENT) return BOX_CONTENT;
+  if (value === BOX_BORDER || value === BOX_DEVICE_PIXEL) return value;
+  throw new TypeError(`Failed to execute 'observe' on 'ResizeObserver': unknown box option '${String(value)}'`);
 }
 
 function readBoxOption(observeOptions) {
-  try {
-    if (observeOptions && typeof observeOptions === 'object') return normalizeBox(observeOptions.box);
-  } catch { /* fall through to the default box */ }
+  if (isObjectLike(observeOptions)) return normalizeBox(observeOptions.box);
   return BOX_CONTENT;
 }
 
@@ -78,24 +76,20 @@ function rectOf(target) {
   let left = 0;
   let top = 0;
   let hasRect = false;
-  try {
-    if (target && typeof target.getBoundingClientRect === 'function') {
-      const rect = target.getBoundingClientRect();
-      if (rect && typeof rect === 'object') {
-        hasRect = true;
-        left = Number(rect.left) || 0;
-        top = Number(rect.top) || 0;
-        width = Number(rect.width) || 0;
-        height = Number(rect.height) || 0;
-      }
+  if (target && typeof target.getBoundingClientRect === 'function') {
+    const rect = target.getBoundingClientRect();
+    if (rect && typeof rect === 'object') {
+      hasRect = true;
+      left = Number(rect.left) || 0;
+      top = Number(rect.top) || 0;
+      width = Number(rect.width) || 0;
+      height = Number(rect.height) || 0;
     }
-  } catch { /* keep zero rect */ }
-  if (!hasRect) {
+  }
+  if (!hasRect && target) {
     // No rect provider at all: client size is the only size signal left.
-    try {
-      width = Number(target && target.clientWidth) || 0;
-      height = Number(target && target.clientHeight) || 0;
-    } catch { /* ignore unavailable client size */ }
+    width = Number(target.clientWidth) || 0;
+    height = Number(target.clientHeight) || 0;
   }
   if (!Number.isFinite(width) || width < 0) width = 0;
   if (!Number.isFinite(height) || height < 0) height = 0;
@@ -106,10 +100,8 @@ function rectOf(target) {
 
 function pxValue(style, name) {
   let raw;
-  try {
-    if (style && typeof style.getPropertyValue === 'function') raw = style.getPropertyValue(name);
-    else if (style && typeof style === 'object') raw = style[name];
-  } catch { return 0; }
+  if (style && typeof style.getPropertyValue === 'function') raw = style.getPropertyValue(name);
+  else if (style && typeof style === 'object') raw = style[name];
   const value = typeof raw === 'number' ? raw : Number.parseFloat(String(raw == null ? '' : raw));
   return Number.isFinite(value) && value > 0 ? value : 0;
 }
@@ -117,22 +109,20 @@ function pxValue(style, name) {
 function insetsOf(target) {
   // Padding/border insets from computed style when the target's view exposes
   // one; zero when no style surface is reachable (rect-size fallback).
-  try {
-    const view = target && target.ownerDocument && target.ownerDocument.defaultView;
-    if (!view || typeof view.getComputedStyle !== 'function') return null;
-    const style = view.getComputedStyle(target);
-    if (!style) return null;
-    return {
-      paddingLeft: pxValue(style, 'padding-left'),
-      paddingRight: pxValue(style, 'padding-right'),
-      paddingTop: pxValue(style, 'padding-top'),
-      paddingBottom: pxValue(style, 'padding-bottom'),
-      borderLeft: pxValue(style, 'border-left-width'),
-      borderRight: pxValue(style, 'border-right-width'),
-      borderTop: pxValue(style, 'border-top-width'),
-      borderBottom: pxValue(style, 'border-bottom-width'),
-    };
-  } catch { return null; }
+  const view = target && target.ownerDocument && target.ownerDocument.defaultView;
+  if (!view || typeof view.getComputedStyle !== 'function') return null;
+  const style = view.getComputedStyle(target);
+  if (!style) return null;
+  return {
+    paddingLeft: pxValue(style, 'padding-left'),
+    paddingRight: pxValue(style, 'padding-right'),
+    paddingTop: pxValue(style, 'padding-top'),
+    paddingBottom: pxValue(style, 'padding-bottom'),
+    borderLeft: pxValue(style, 'border-left-width'),
+    borderRight: pxValue(style, 'border-right-width'),
+    borderTop: pxValue(style, 'border-top-width'),
+    borderBottom: pxValue(style, 'border-bottom-width'),
+  };
 }
 
 function measureOf(target) {
@@ -199,17 +189,15 @@ export function createResizeObserverService(options = {}) {
 
   function isHostDisposed() {
     if (disposed) return true;
-    try { return Boolean(isDisposed()); } catch { return false; }
+    return Boolean(isDisposed());
   }
 
   function isNativeElement(target) {
     if (!isObjectLike(target) || !nativeCtor) return false;
     // An element owned by this host's virtual document is virtual by
-    // definition. Any other object with an Element shape is attempted
-    // natively first and falls back to virtual on a native rejection.
-    try {
-      if (doc && target.ownerDocument === doc) return false;
-    } catch { /* continue with shape probes */ }
+    // definition. Any other object with an Element shape is observed
+    // natively, and a native rejection throws fail-closed.
+    if (doc && target.ownerDocument === doc) return false;
     return typeof target.nodeType === 'number'
       && typeof target.getBoundingClientRect === 'function'
       && !('__isVirtualElementForResizeObserver' in target);
@@ -234,11 +222,12 @@ export function createResizeObserverService(options = {}) {
       try {
         this._callback(entries, this);
       } catch (err) {
-        // No reporter: drop, matching `timers.mjs` — rethrowing would crash
-        // the host from the initial-microtask and native pass-through routes.
         if (reportError) {
-          try { reportError(err, this); } catch { /* ignore reporter failures */ }
+          reportError(err, this);
+          return;
         }
+        if (err instanceof Error) throw err;
+        throw new Error('ResizeObserver callback threw a non-Error value', { cause: err });
       }
     }
 
@@ -292,19 +281,15 @@ export function createResizeObserverService(options = {}) {
       // sets); virtual targets always report [] here so a pending initial
       // entry still reaches the callback on its microtask.
       if (this._native && typeof this._native.takeRecords === 'function') {
-        try { return this._native.takeRecords(); } catch { return []; }
+        return this._native.takeRecords();
       }
       return [];
     }
 
     _devicePixelRatio(target) {
       if (!getDevicePixelRatio) return 1;
-      try {
-        const value = Number(getDevicePixelRatio(target));
-        return Number.isFinite(value) && value > 0 ? value : 1;
-      } catch {
-        return 1;
-      }
+      const value = Number(getDevicePixelRatio(target));
+      return Number.isFinite(value) && value > 0 ? value : 1;
     }
 
     _ensureNative() {
@@ -378,12 +363,24 @@ export function createResizeObserverService(options = {}) {
         return;
       }
       if (nativeCtor && isNativeElement(target)) {
+        const native = this._ensureNative();
         try {
-          const native = this._ensureNative();
           native.observe(target, observeOptions);
-          this._nativeTargets.add(target);
-          return;
-        } catch { /* rejected native-looking target: subscribe virtually */ }
+        } catch (err) {
+          this._nativeTargets.delete(target);
+          if (this._native) {
+            if (typeof this._native.unobserve === 'function') this._native.unobserve(target);
+            if (this._nativeTargets.size === 0) {
+              const attached = this._native;
+              this._native = null;
+              if (typeof attached.disconnect === 'function') attached.disconnect();
+            }
+          }
+          if (err instanceof Error) throw err;
+          throw new Error("Failed to execute 'observe' on 'ResizeObserver': native observe failed", { cause: err });
+        }
+        this._nativeTargets.add(target);
+        return;
       }
       this._subscribeVirtual(target, box);
     }
@@ -392,11 +389,12 @@ export function createResizeObserverService(options = {}) {
       if (this._nativeTargets.has(target)) {
         this._nativeTargets.delete(target);
         if (this._native && typeof this._native.unobserve === 'function') {
-          try { this._native.unobserve(target); } catch { /* best-effort */ }
+          this._native.unobserve(target);
         }
         if (this._nativeTargets.size === 0 && this._native) {
-          try { this._native.disconnect(); } catch { /* best-effort */ }
+          const attached = this._native;
           this._native = null;
+          if (typeof attached.disconnect === 'function') attached.disconnect();
         }
         return;
       }
@@ -409,10 +407,9 @@ export function createResizeObserverService(options = {}) {
       this._nativeTargets.clear();
       this._virtualTargets.clear();
       this._virtualOverflow.clear();
-      if (this._native) {
-        try { this._native.disconnect(); } catch { /* best-effort */ }
-        this._native = null;
-      }
+      const attached = this._native;
+      this._native = null;
+      if (attached && typeof attached.disconnect === 'function') attached.disconnect();
       active.delete(this);
     }
 
@@ -448,15 +445,11 @@ export function createResizeObserverService(options = {}) {
     }
   }
 
-  try {
-    Object.defineProperty(AirResizeObserver, 'name', { value: 'ResizeObserver', configurable: true });
-  } catch { /* keep default class name */ }
+  Object.defineProperty(AirResizeObserver, 'name', { value: 'ResizeObserver', configurable: true });
 
   function hasPendingChangeOutside(excluded) {
     for (const observer of active) {
-      try {
-        if (observer._hasPendingChangeOutside(excluded)) return true;
-      } catch { /* one broken observer must not block the scan */ }
+      if (observer._hasPendingChangeOutside(excluded)) return true;
     }
     return false;
   }
@@ -485,7 +478,7 @@ export function createResizeObserverService(options = {}) {
     const delivered = new Set();
     try {
       for (const observer of [...active]) {
-        try { observer._checkSizes(delivered); } catch { /* one broken observer must not block others */ }
+        observer._checkSizes(delivered);
       }
     } finally {
       delivering = false;
@@ -509,10 +502,16 @@ export function createResizeObserverService(options = {}) {
     if (disposed) return;
     disposed = true;
     followUpQueued = false;
+    let firstError = null;
     for (const observer of [...active]) {
-      try { observer.disconnect(); } catch { /* ignore */ }
+      try {
+        observer.disconnect();
+      } catch (err) {
+        if (firstError === null) firstError = err;
+      }
     }
     active.clear();
+    if (firstError !== null) throw firstError;
   }
 
   return {

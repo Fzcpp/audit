@@ -1,13 +1,13 @@
 // HOSTSESSOPT (M1099): guard tests for host.mjs lazy createHostKernelSession
 // lifecycle and getComputedStyle parity against the pinned BASE_SHA module.
 //
-// Why host.mjs is unchanged (src 0 diff):
-// - host.mjs:884-887 getHostDocumentResolver() returns the cached
-//   hostDocumentResolver without checking kernelFacade.disposed, and
-//   host.mjs:890-901 pollSuppliedResolver() re-polls the lazy supplier on every
-//   resolve. A non-null supplier can later return null (or throw) and switch
-//   back to the host-owned fallback, and handle.attachStyleResolver /
-//   detachStyleResolver also switch resolvers back to the fallback.
+// Session reuse and lazy supplier lifecycle against the pinned BASE_SHA module:
+// - getHostDocumentResolver() returns the cached hostDocumentResolver without
+//   checking kernelFacade.disposed, and pollSuppliedResolver() re-polls the lazy
+//   supplier on every resolve. A non-null supplier can later return null and
+//   switch back to the host-owned resolver, and handle.attachStyleResolver /
+//   detachStyleResolver also switch resolvers back to it. Under ADR-037 a
+//   throwing supplier fails closed (throws) instead of falling back.
 // - Disposing the fallback session on supplier takeover without rebuilding
 //   makes that switch-back throw STYLE_KERNEL_RESOLVER_DISPOSED; rebuilding it
 //   would open a second kernel session and register the APR1 rules twice,
@@ -328,7 +328,7 @@ test('HOSTSESSOPT pre-assembly fallback getComputedStyle matches BASE_SHA across
   assert.equal(pair.live.core.calls.sessionFree, 1, 'double host dispose does not double-free');
 });
 
-test('HOSTSESSOPT lazy supplier takeover, switch-back to null/throw/primitive, and attach/detach match BASE_SHA without eager session release', () => {
+test('HOSTSESSOPT lazy supplier takeover, switch-back to null/primitive, throwing supplier fail-closed, and attach/detach without eager session release', () => {
   const liveBorrowed = makeBorrowedView('rgb(200, 10, 10)');
   const baseBorrowed = makeBorrowedView('rgb(200, 10, 10)');
   const attachedLive = makeBorrowedView('rgb(40, 50, 60)');
@@ -368,7 +368,13 @@ test('HOSTSESSOPT lazy supplier takeover, switch-back to null/throw/primitive, a
       assert.equal(afterNull.snap.color, 'rgb(10, 20, 30)');
       assert.equal(pair.live.core.calls.sessionNew, 1, 'pinned: host-owned kernel session reused after switch-back');
 
-      assertStepParity('throwing supplier falls back', pair.live, pair.base, queryX, queryX, () => setModes('throwing'));
+      liveMode = 'throwing';
+      const throwingLive = queryX(pair.live);
+      assert.equal(throwingLive.ok, false, 'throwing supplier fails closed on live host');
+      assert.equal(throwingLive.error.message, 'supplier boom');
+      assert.equal(pair.live.core.calls.sessionFree, 0, 'host-owned session not released by supplier failure');
+      setModes('borrowed');
+      assertStepParity('recover after throwing supplier via borrowed view', pair.live, pair.base, queryX, queryX, () => {});
       assertStepParity('primitive supplier falls back', pair.live, pair.base, queryX, queryX, () => setModes('primitive'));
       assertStepParity('second takeover', pair.live, pair.base, queryX, queryX, () => setModes('borrowed'));
 

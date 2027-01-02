@@ -250,7 +250,7 @@ test('explicit timeOrigin option and custom epoch are respected on Date and perf
   }
 });
 
-test('never-throws on invalid/hostile Date args and hostile clock sources', () => {
+test('fails closed on hostile Date coercion args and hostile clock sources', () => {
   let t = 10;
   const hostileClock = {
     get now() {
@@ -264,50 +264,44 @@ test('never-throws on invalid/hostile Date args and hostile clock sources', () =
   const host = createAirWebHost({ doc: blankDoc(), viewport: VIEWPORT, clock: hostileClock });
   try {
     const { window: win } = host;
-    for (const bad of [undefined, 'not a date at all', Symbol('bad date'), 10n, NaN, { valueOf() { throw new Error('valueOf boom'); } }]) {
-      assert.doesNotThrow(() => {
-        const d = new win.Date(bad);
-        assert.ok(d instanceof win.Date);
-        assert.ok(d instanceof Date);
-      }, `new Date(${String(bad)}) must not throw`);
-      assert.doesNotThrow(() => {
-        const d0 = new win.Date();
-        assert.ok(Number.isFinite(d0.getTime()));
-      });
+    for (const bad of ['not a date at all', NaN]) {
+      const d = new win.Date(bad);
+      assert.ok(d instanceof win.Date && d instanceof Date);
+      assert.ok(Number.isNaN(d.getTime()), 'native Invalid Date semantics for non-throwing invalid values');
     }
-    assert.doesNotThrow(() => win.Date.parse(Symbol('parse')));
-    assert.ok(Number.isNaN(win.Date.parse(Symbol('parse'))));
-    assert.doesNotThrow(() => win.Date.UTC(Symbol('utc')));
-    assert.ok(Number.isNaN(win.Date.UTC(Symbol('utc'))));
-    assert.doesNotThrow(() => win.setTimeout(() => {}, Symbol('delay')));
+    assert.throws(() => new win.Date(Symbol('bad date')), TypeError);
+    assert.throws(() => new win.Date(10n), TypeError);
+    assert.throws(() => new win.Date({ valueOf() { throw new Error('valueOf boom'); } }), /valueOf boom/);
+    assert.ok(Number.isFinite(new win.Date().getTime()));
+    assert.throws(() => win.Date.parse(Symbol('parse')), TypeError);
+    assert.throws(() => win.Date.UTC(Symbol('utc')), TypeError);
 
-    // Hostile clock throwing -> resolveNow falls back to scheduler/platform/virtualNow without throwing.
+    // Hostile clock throwing / returning non-number fails closed, never falls back to virtualNow.
+    const isClockFailure = (err) => err && err.code === 'WEBHOST_CLOCK_FAILED' && Boolean(err.cause);
     t = -1;
-    assert.doesNotThrow(() => win.Date.now());
-    assert.doesNotThrow(() => win.performance.now());
-    assert.ok(Number.isFinite(win.Date.now()));
+    assert.throws(() => win.Date.now(), isClockFailure);
+    assert.throws(() => win.performance.now(), isClockFailure);
+    assert.throws(() => new win.Date(), isClockFailure);
 
     t = -2;
-    assert.doesNotThrow(() => win.Date.now());
-    assert.ok(Number.isFinite(win.Date.now()));
+    assert.throws(() => win.Date.now(), isClockFailure);
+    assert.throws(() => win.performance.now(), isClockFailure);
 
     t = 42;
     assert.equal(win.Date.now(), win.performance.timeOrigin + 42);
+    assert.equal(win.performance.now(), 42);
   } finally {
     host.dispose();
   }
 
-  const nullClockHost = createAirWebHost({
-    doc: blankDoc(),
-    viewport: VIEWPORT,
-    clock: { get now() { throw new Error('getter boom'); } },
-  });
-  try {
-    assert.doesNotThrow(() => nullClockHost.window.Date.now());
-    assert.doesNotThrow(() => nullClockHost.window.performance.now());
-  } finally {
-    nullClockHost.dispose();
-  }
+  assert.throws(
+    () => createAirWebHost({
+      doc: blankDoc(),
+      viewport: VIEWPORT,
+      clock: { get now() { throw new Error('getter boom'); } },
+    }),
+    (err) => err && err.code === 'WEBHOST_CLOCK_FAILED' && err.cause && err.cause.message === 'getter boom',
+  );
 });
 
 test('options.virtualTime seeds a pinned virtual timeline with aligned Date.now', () => {

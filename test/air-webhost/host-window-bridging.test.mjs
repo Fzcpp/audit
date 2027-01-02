@@ -13,7 +13,7 @@
  *   injected hook (or the built-in service) with arguments preserved.
  * - Missing or throwing optional host methods (platform.getViewport,
  *   platform/scheduler frame hooks, env timers, clock, postMessage/close
- *   hooks) degrade gracefully instead of crashing host creation or use.
+ *   hooks) throw fail-closed instead of falling back to fabricated values.
  *
  * Helpers are self-contained in this file; no shared fixtures are edited.
  */
@@ -604,33 +604,35 @@ test('self postMessage with a scheduler delivers via a 0ms timer task with event
 });
 
 // ---------------------------------------------------------------------------
-// Missing / throwing optional host methods degrade gracefully
+// Missing / throwing optional host methods fail closed (ADR-037)
 // ---------------------------------------------------------------------------
 
-test('throwing platform.getViewport falls back to the default viewport without crashing', () => {
-  const host = createAirWebHost({
-    doc: makeDoc(),
-    platform: { getViewport() { throw new Error('vp boom'); } },
-  });
-  try {
-    assert.equal(host.window.innerWidth, 0);
-    assert.equal(host.window.innerHeight, 0);
-    assert.equal(host.window.devicePixelRatio, 1);
-    host.resize({ width: 500, height: 400, dpr: 1 });
-    assert.equal(host.window.innerWidth, 500, 'explicit resize still works after the fallback');
-  } finally { host.dispose(); }
+test('throwing platform.getViewport throws fail-closed instead of falling back to default viewport', () => {
+  const boom = new Error('vp boom');
+  assert.throws(
+    () => createAirWebHost({
+      doc: makeDoc(),
+      platform: { getViewport() { throw boom; } },
+    }),
+    (err) => err === boom,
+  );
 });
 
-test('throwing clock degrades performance.now/Date.now to finite fallback values', () => {
+test('throwing clock fails closed with WEBHOST_CLOCK_FAILED across performance.now/Date.now/mark', () => {
   const host = makeHost({ clock: () => { throw new Error('clock boom'); } });
   try {
-    const now = host.window.performance.now();
-    assert.equal(typeof now, 'number');
-    assert.ok(Number.isFinite(now), 'performance.now stays finite');
-    assert.equal(typeof host.window.Date.now(), 'number');
-    assert.ok(Number.isFinite(host.window.Date.now()));
-    const mark = host.window.performance.mark('m');
-    assert.ok(Number.isFinite(mark.startTime), 'mark still works on the fallback clock');
+    const check = (err) => {
+      assert.equal(err.name, 'AirWebHostError');
+      assert.equal(err.code, 'WEBHOST_CLOCK_FAILED');
+      assert.ok(err.cause instanceof Error);
+      assert.equal(err.cause.message, 'clock boom');
+      return true;
+    };
+    assert.throws(() => host.window.performance.now(), check);
+    assert.throws(() => host.window.Date.now(), check);
+    assert.throws(() => new host.window.Date(), check);
+    assert.throws(() => host.window.performance.mark('m'), check);
+    assert.equal(host.window.performance.getEntries().length, 0);
   } finally { host.dispose(); }
 });
 
