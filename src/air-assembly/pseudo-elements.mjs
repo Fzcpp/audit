@@ -39,7 +39,9 @@
  *       * descriptor style/content come from `pseudoHooks` when supplied (the effective layout
  *         hooks — resolver-backed by default, explicit caller hooks when configured); otherwise
  *         from `styleResolver.resolvePseudo(origin, pseudo, { viewport })` / `getPseudoContent`;
- *         `layoutBox` is the layout box from the map. Hook precedence mirrors air-layout
+ *         `layoutBox` is the layout box from the map. Any exception from resolver methods,
+ *         hooks or style getters fails closed with a typed `StyleKernelResolverError`
+ *         (`cause` preserved), never falling back to null/empty output. Hook precedence mirrors air-layout
  *         `readPseudoSpec`: a `getPseudoBox` result is authoritative only when it is a non-null
  *         object (non-object values fall back to `getPseudoStyle`), and absent/empty hook content
  *         defers to wrapper `content` / `text` fields instead of forcing `''`;
@@ -55,7 +57,7 @@
 
 import { normalizePseudoElementName, preparePseudoElements } from '../air-runtime/render-plan-pseudo.mjs';
 import { lookupPseudoBox } from '../air-layout/rust-layout.mjs';
-import { StyleKernelResolverError } from '../air-style/kernel-common.mjs';
+import { STYLE_KERNEL_RESOLVER_ERROR, StyleKernelResolverError } from '../air-style/kernel-common.mjs';
 import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_RECORD_V2_SCHEMA_REV_V2,
@@ -73,6 +75,11 @@ import {
 } from '../air-contracts/style-side-tables-core.mjs';
 
 export const PSEUDO_LAYOUT_ELEMENTS = Object.freeze(['::before', '::after']);
+
+function pseudoBridgeError(message, cause) {
+  if (cause instanceof StyleKernelResolverError) return cause;
+  return new StyleKernelResolverError(message, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, { cause });
+}
 
 // Module-level canonical lookup table plus a bounded memo for the pure string normalization.
 // Layout and paint loops normalize the same pseudo names per node; the memo keeps repeats to a
@@ -340,7 +347,7 @@ function readV2F32Word(words, index) {
 // unset/block, keeping words 120..127 zero). Rev2/rev3 rows keep the rev1
 // payload at words 120..125 and carry extras at 126/127, so they rewrite word
 // 1 + word 120 exactly like rev1. Returns the input unchanged when the row
-// already resolves to inline or cannot be rewritten safely.
+// already resolves to inline or carries a schema rev with no inline override.
 function cloneStyleRecordV2WithInlineDisplay(value) {
   const words = styleRecordV2WordsOf(value);
   if (!words) return value;
@@ -353,23 +360,19 @@ function cloneStyleRecordV2WithInlineDisplay(value) {
     && (!hasRev1Override || (words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0) === inlineCode)) {
     return value;
   }
-  try {
-    const copy = new Uint32Array(words.length);
-    copy.set(words);
-    copy[STYLE_V2_WORD.DISPLAY] = inlineCode;
-    if (hasRev1Override) {
-      copy[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] = inlineCode;
-    } else if (rev === 0) {
-      // Rev0 rows require words 120..127 zero; only the layout display word
-      // can carry the inline default (the rev1 override word is unavailable).
-      if (copy[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] !== 0) return value;
-    } else {
-      return value;
-    }
-    return copy;
-  } catch (_v2CloneError) {
+  const copy = new Uint32Array(words.length);
+  copy.set(words);
+  copy[STYLE_V2_WORD.DISPLAY] = inlineCode;
+  if (hasRev1Override) {
+    copy[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] = inlineCode;
+  } else if (rev === 0) {
+    // Rev0 rows require words 120..127 zero; only the layout display word
+    // can carry the inline default (the rev1 override word is unavailable).
+    if (copy[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] !== 0) return value;
+  } else {
     return value;
   }
+  return copy;
 }
 
 // True / false when the resolver can prove whether the winning pseudo declarations set `display`;
@@ -386,27 +389,24 @@ function pseudoDeclaredDisplay(resolver, node, name) {
     if (entry && entry.effective && typeof entry.effective.has === 'function') {
       return entry.effective.has('display');
     }
-  } catch (_entryReadError) {
-    // Opaque resolver internals fall through to unknown.
+  } catch (error) {
+    throw pseudoBridgeError('pseudo declared-display lookup failed', error);
   }
   return null;
 }
 
 // M492 (S6-5d): the resolver's StyleRecord v2 row for a node (or its pseudo
 // element). `getStyleRecordV2` is authoritative when present; the resolver
-// cache entry's `styleRecordV2` is the same row. Returns null when the
-// resolver exposes no v2 row (documented non-v1 default: no record reads).
+// cache entry's `styleRecordV2` is consulted only when `getStyleRecordV2`
+// returns no v2 row, never after a throw. Returns null when the resolver
+// exposes no v2 row (documented non-v1 default: no record reads).
 function resolverStyleRecordV2(resolver, node, pseudoElement) {
   if (!resolver || typeof resolver !== 'object') return null;
-  if (typeof resolver.getStyleRecordV2 === 'function') {
-    try {
+  try {
+    if (typeof resolver.getStyleRecordV2 === 'function') {
       const row = resolver.getStyleRecordV2(node, pseudoElement === undefined ? null : pseudoElement);
       if (isStyleRecordV2Shape(row)) return row;
-    } catch (_v2RowError) {
-      // fall through to the resolver cache entry
     }
-  }
-  try {
     let entry = null;
     if (typeof resolver._lookupSideEntry === 'function') {
       entry = resolver._lookupSideEntry(node, pseudoElement);
@@ -419,8 +419,8 @@ function resolverStyleRecordV2(resolver, node, pseudoElement) {
       }
     }
     if (entry && isStyleRecordV2Shape(entry.styleRecordV2)) return entry.styleRecordV2;
-  } catch (_v2EntryError) {
-    // Opaque resolver internals fall through to unknown.
+  } catch (error) {
+    throw pseudoBridgeError('pseudo StyleRecord v2 lookup failed', error);
   }
   return null;
 }
@@ -430,7 +430,7 @@ function resolverStyleRecordV2(resolver, node, pseudoElement) {
 // string->id interner instead. Read the origin row's textExtras
 // `fontFamilyId` so plain pseudo styles inherit the kernel font family
 // without the JS resolver's `entry.effective` side entry.
-// Allocation-free interner fallback: a module-level `Map.prototype.forEach` visitor avoids the
+// Allocation-free interner scan: a module-level `Map.prototype.forEach` visitor avoids the
 // iterator and per-entry `[value, id]` tuple arrays a `for...of` loop allocates on every call.
 // The forward Map is mutated in place (kernel pool seeding appends entries), so the scan reads
 // live contents with the original first-match rule: first non-empty string whose strict id
@@ -462,8 +462,7 @@ function recordV2FontFamily(words, resolver) {
   try {
     tables = resolver.getStyleRecordV2SideTables();
   } catch (error) {
-    if (error instanceof StyleKernelResolverError) throw error;
-    return undefined;
+    throw pseudoBridgeError('getStyleRecordV2SideTables failed', error);
   }
   if (!tables || typeof tables !== 'object') return undefined;
   const extras = Array.isArray(tables.textExtras) ? tables.textExtras[extrasId - 1] : null;
@@ -478,8 +477,8 @@ function recordV2FontFamily(words, resolver) {
   let interner;
   try {
     interner = getStyleRecordV2Interner(tables);
-  } catch (_internerError) {
-    return undefined;
+  } catch (error) {
+    throw pseudoBridgeError('StyleRecord v2 interner lookup failed', error);
   }
   const families = interner && interner.fontFamilies;
   if (families instanceof Map) {
@@ -530,29 +529,28 @@ function originInheritedStyle(resolver, node, options) {
     try {
       record = resolver.resolveNode(node, options);
     } catch (error) {
-      if (error instanceof StyleKernelResolverError) throw error;
-      record = null;
+      throw pseudoBridgeError('origin resolveNode failed', error);
     }
   }
   let entry = null;
   try {
     if (typeof resolver._lookupSideEntry === 'function') entry = resolver._lookupSideEntry(node);
     if (!entry && resolver._cache instanceof Map) entry = resolver._cache.get(node) || null;
-  } catch (_originEntryError) {
-    entry = null;
+  } catch (error) {
+    throw pseudoBridgeError('origin side entry lookup failed', error);
   }
   if (record && typeof record === 'object') {
+    let fields;
     try {
-      const fields = recordInheritedStyleFields(record, resolver, node);
-      if (fields) {
-        if (fields.color !== undefined) base.color = fields.color;
-        if (fields.fontSize !== undefined) base.fontSize = fields.fontSize;
-        if (fields.fontWeight !== undefined) base.fontWeight = fields.fontWeight;
-        if (fields.fontFamily !== undefined) base.fontFamily = fields.fontFamily;
-      }
+      fields = recordInheritedStyleFields(record, resolver, node);
     } catch (error) {
-      if (error instanceof StyleKernelResolverError) throw error;
-      // Non-contract record: rely on resolver entry fields below.
+      throw pseudoBridgeError('origin inherited style record read failed', error);
+    }
+    if (fields) {
+      if (fields.color !== undefined) base.color = fields.color;
+      if (fields.fontSize !== undefined) base.fontSize = fields.fontSize;
+      if (fields.fontWeight !== undefined) base.fontWeight = fields.fontWeight;
+      if (fields.fontFamily !== undefined) base.fontFamily = fields.fontFamily;
     }
   }
   if (entry && typeof entry === 'object') {
@@ -615,7 +613,9 @@ function normalizePseudoStyleValue(value, resolver, node, name, options) {
   }
   for (const key of ['style', 'styleRecord', 'record']) {
     let inner;
-    try { inner = value[key]; } catch (_innerReadError) { continue; }
+    try { inner = value[key]; } catch (error) {
+      throw pseudoBridgeError('pseudo style field read failed', error);
+    }
     if (!inner || typeof inner !== 'object') continue;
     let normalized;
     if (isStyleRecordV2Shape(inner)) {
@@ -648,7 +648,9 @@ function withPseudoV2Descriptor(value) {
   }
   for (const key of ['style', 'styleRecord', 'record']) {
     let inner;
-    try { inner = value[key]; } catch (_innerReadError) { continue; }
+    try { inner = value[key]; } catch (error) {
+      throw pseudoBridgeError('pseudo descriptor style field read failed', error);
+    }
     if (!inner || typeof inner !== 'object') continue;
     if (isStyleRecordV2Shape(inner)) {
       const words = styleRecordV2WordsOf(inner);
@@ -707,11 +709,11 @@ export function createPseudoElementsFromLayout(input = {}) {
       try {
         boxValue = pseudoHooks.getPseudoBox(node, name);
       } catch (error) {
-        if (error instanceof StyleKernelResolverError) throw error;
-        boxValue = null;
+        throw pseudoBridgeError('getPseudoBox hook failed', error);
       }
       // Match air-layout readPseudoSpec: only a non-null, non-array object return is
-      // authoritative; primitives (eg true) and arrays fall back to getPseudoStyle.
+      // authoritative; primitives (eg true) and arrays defer to getPseudoStyle on the
+      // non-exceptional path (a throw from getPseudoBox fails closed above).
       if (boxValue !== null
         && boxValue !== undefined
         && typeof boxValue === 'object'
@@ -725,8 +727,7 @@ export function createPseudoElementsFromLayout(input = {}) {
       try {
         value = pseudoHooks.getPseudoStyle(node, name);
       } catch (error) {
-        if (error instanceof StyleKernelResolverError) throw error;
-        value = null;
+        throw pseudoBridgeError('getPseudoStyle hook failed', error);
       }
       return preparedStyleFromHookValue(value);
     }
@@ -737,15 +738,19 @@ export function createPseudoElementsFromLayout(input = {}) {
     if (!lookupPseudoBox(layoutPseudos, node, pseudo)) return null;
     const name = normalizePseudoNameCached(pseudo);
     if (name === null) return null;
-    if (pseudoHooks) {
-      return withPseudoV2Descriptor(
-        normalizePseudoStyleValue(resolveHookStyle(node, name), resolver, node, name, options),
-      );
+    try {
+      if (pseudoHooks) {
+        return withPseudoV2Descriptor(
+          normalizePseudoStyleValue(resolveHookStyle(node, name), resolver, node, name, options),
+        );
+      }
+      const record = resolver.resolvePseudo(node, name, options);
+      return record && typeof record === 'object'
+        ? withPseudoV2Descriptor(normalizePseudoStyleValue(record, resolver, node, name, options))
+        : null;
+    } catch (error) {
+      throw pseudoBridgeError('pseudo style resolution failed', error);
     }
-    const record = resolver.resolvePseudo(node, name, options);
-    return record && typeof record === 'object'
-      ? withPseudoV2Descriptor(normalizePseudoStyleValue(record, resolver, node, name, options))
-      : null;
   }
 
   function getPseudoContent(node, pseudo) {
@@ -756,16 +761,19 @@ export function createPseudoElementsFromLayout(input = {}) {
       try {
         const value = hookPseudoContentValue(hookContent(node, name));
         // Empty/absent hook content means "no opinion": return undefined so
-        // preparePseudoElements falls back to wrapper content/text fields (or ''), matching
+        // preparePseudoElements defers to wrapper content/text fields (or ''), matching
         // air-layout's descriptor-content precedence in readPseudoSpec.
         return value === '' ? undefined : value;
       } catch (error) {
-        if (error instanceof StyleKernelResolverError) throw error;
-        return undefined;
+        throw pseudoBridgeError('getPseudoContent hook failed', error);
       }
     }
-    const info = resolver.getPseudoContent(node, name, contentOptions);
-    return adaptPseudoContentForPaint(info);
+    try {
+      const info = resolver.getPseudoContent(node, name, contentOptions);
+      return adaptPseudoContentForPaint(info);
+    } catch (error) {
+      throw pseudoBridgeError('getPseudoContent failed', error);
+    }
   }
 
   function layoutPseudoBox(node, pseudo) {
