@@ -30,9 +30,9 @@
  * `getAnimationStyle`, `transitionStyleOf` / `getTransitionStyle`) and
  * optional per-visit pause elapsed (`animationPauseEntryOf`).
  *
- * Contract decisions (pinned by tests in
- * `test/air-runtime/s2h-host-sampled-animation.test.mjs` and
- * `test/air-runtime/s2h-provider-fallback.test.mjs`):
+ * Contract decisions (fail-closed per ADR-037: provider, keyframes lookup,
+ * pause callback, side-table interner and override decode failures throw
+ * typed `HostAnimationSamplerError` with `cause`; never swallowed):
  *   - record precedence mirrors the JS walker oracle (`sampledStyleFor` in
  *     `test/air-render-plan-kernel/helpers.mjs`):
  *       animations: row word 116 animationStyle > `animationStyleOf`
@@ -215,12 +215,7 @@ function v2SideTableInternedValue(tables, bucket, id) {
     const value = pool[id - 1];
     return typeof value === 'string' ? value : null;
   }
-  let interner;
-  try {
-    interner = getStyleRecordV2Interner(tables);
-  } catch (_internerError) {
-    return null;
-  }
+  const interner = getStyleRecordV2Interner(tables);
   const map = interner && interner[bucket];
   if (!(map instanceof Map)) return null;
   for (const [value, internedId] of map) {
@@ -391,18 +386,14 @@ function isDeeplyFrozenValue(value, seen) {
   }
   if (seen !== undefined && seen.has(value)) return true;
   if (!Object.isFrozen(value)) return false;
-  try {
-    const keys = Object.keys(value);
-    // Lazy cycle-guard Set: roots rejected by isFrozen, already-proven roots and
-    // childless frozen objects never allocate one.
-    let nextSeen = seen;
-    if (keys.length > 0 && nextSeen === undefined) nextSeen = new Set();
-    if (nextSeen !== undefined) nextSeen.add(value);
-    for (let i = 0; i < keys.length; i += 1) {
-      if (!isDeeplyFrozenValue(value[keys[i]], nextSeen)) return false;
-    }
-  } catch (_err) {
-    return false;
+  const keys = Object.keys(value);
+  // Lazy cycle-guard Set: roots rejected by isFrozen, already-proven roots and
+  // childless frozen objects never allocate one.
+  let nextSeen = seen;
+  if (keys.length > 0 && nextSeen === undefined) nextSeen = new Set();
+  if (nextSeen !== undefined) nextSeen.add(value);
+  for (let i = 0; i < keys.length; i += 1) {
+    if (!isDeeplyFrozenValue(value[keys[i]], nextSeen)) return false;
   }
   provenFrozenValueRoots.add(value);
   return true;
@@ -486,11 +477,15 @@ function writeKeyframesExactAndGather(names, lookup) {
   for (let i = 0; i < names.length; i += 1) {
     const rawName = names[i];
     const name = rawName.trim();
-    let frames = null;
+    let frames;
     try {
       frames = lookup(rawName);
-    } catch (_lookupError) {
-      frames = null;
+    } catch (error) {
+      throw new HostAnimationSamplerError(
+        `host animation sampler keyframes lookup failed for "${name}": ${error && error.message ? error.message : String(error)}`,
+        HOST_SAMPLER_ERROR.INVALID_KEYFRAMES,
+        { cause: error, keyframeName: name },
+      );
     }
     if (Array.isArray(frames) && frames.length > 0 && name !== '') {
       let block = KF_GATHERED_POOL[KF_GATHERED_COUNT];
@@ -617,17 +612,12 @@ function listSignature(list) {
     const cached = recordSignatureCache.get(list);
     if (cached !== undefined) return cached;
   }
-  let signature;
-  try {
-    const items = new Array(list.length);
-    for (let i = 0; i < list.length; i += 1) {
-      const record = list[i];
-      items[i] = record && typeof record === 'object' ? record : String(record);
-    }
-    signature = JSON.stringify(items);
-  } catch (_signatureError) {
-    return null;
+  const items = new Array(list.length);
+  for (let i = 0; i < list.length; i += 1) {
+    const record = list[i];
+    items[i] = record && typeof record === 'object' ? record : String(record);
   }
+  const signature = JSON.stringify(items);
   if (Object.isFrozen(list)) recordSignatureCache.set(list, signature);
   return signature;
 }
@@ -1052,8 +1042,12 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       if (!structured && animationStyleOf !== null) {
         try {
           structured = animationStyleOf(visit.node, pseudo);
-        } catch (_animationStyleError) {
-          structured = null;
+        } catch (error) {
+          throw new HostAnimationSamplerError(
+            `host animation sampler animationStyleOf provider failed for visit ${i}: ${error && error.message ? error.message : String(error)}`,
+            HOST_SAMPLER_ERROR.INVALID_INPUT,
+            { cause: error, visitIndex: i },
+          );
         }
         if (!isObjectLike(structured)) structured = null;
       }
@@ -1082,8 +1076,12 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
         if (!transitionStructured && transitionStyleOf !== null) {
           try {
             transitionStructured = transitionStyleOf(visit.node, pseudo);
-          } catch (_transitionStyleError) {
-            transitionStructured = null;
+          } catch (error) {
+            throw new HostAnimationSamplerError(
+              `host animation sampler transitionStyleOf provider failed for visit ${i}: ${error && error.message ? error.message : String(error)}`,
+              HOST_SAMPLER_ERROR.INVALID_INPUT,
+              { cause: error, visitIndex: i },
+            );
           }
         }
         transitionRecords = resolveTransitionRecordsCached(style, styleMeta, transitionStructured);
@@ -1107,15 +1105,23 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
           if (style !== null) {
             try {
               pauseEntryOf(visit.node, pseudo, style);
-            } catch (_pauseError) {
-              // Removal notification is best-effort; sampling proceeds statically.
+            } catch (error) {
+              throw new HostAnimationSamplerError(
+                `host animation sampler animationPauseEntryOf removal failed for visit ${i}: ${error && error.message ? error.message : String(error)}`,
+                HOST_SAMPLER_ERROR.INVALID_INPUT,
+                { cause: error, visitIndex: i },
+              );
             }
           }
         } else {
           try {
             pauseEntry = pauseEntryOf(visit.node, pseudo, effectiveStyle);
-          } catch (_pauseError) {
-            pauseEntry = null;
+          } catch (error) {
+            throw new HostAnimationSamplerError(
+              `host animation sampler animationPauseEntryOf failed for visit ${i}: ${error && error.message ? error.message : String(error)}`,
+              HOST_SAMPLER_ERROR.INVALID_INPUT,
+              { cause: error, visitIndex: i },
+            );
           }
         }
       }
@@ -1143,7 +1149,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       }
 
       // Synthesize a UST1 animations row when the resolver row lacks the
-      // records the kernel must sample (provider / shorthand fallback, or
+      // records the kernel must sample (provider / shorthand records, or
       // transition records absent from a row that only carries animations).
       const kernelAnimationRecords = animationSamplingActive ? animationRecords : EMPTY_RECORDS;
       const kernelTransitionRecords = transitionSamplingActive && Array.isArray(transitionRecords)
@@ -1386,8 +1392,12 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
           } else {
             overrides = decodeRowOverrides(rows[i], outRow, effectiveTables, overrideMask);
           }
-        } catch (_decodeError) {
-          overrides = null;
+        } catch (error) {
+          throw new HostAnimationSamplerError(
+            `host animation sampler override decode failed for visit ${i}: ${error && error.message ? error.message : String(error)}`,
+            HOST_SAMPLER_ERROR.KERNEL,
+            { cause: error, visitIndex: i },
+          );
         }
         if (overrides !== null) overridesApplied += 1;
       }
@@ -1588,11 +1598,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
   function dispose() {
     if (disposed) return false;
     disposed = true;
-    try {
-      return session.dispose();
-    } catch (_disposeError) {
-      return false;
-    }
+    return session.dispose();
   }
 
   function report() {
