@@ -1285,6 +1285,10 @@ function materializeVarsForText(text, vars) {
 // `resolveVars`. Returns the substituted token text, or null when it is not a
 // bare var(), the variable is unset without a fallback, or substitution would
 // recurse. Plain values pass through unchanged.
+const CONIC_FROM_ANGLE_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/i;
+const CONIC_ANGLE_LOWER_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/;
+const VAR_PREFIX_RE = /^var\(/i;
+
 function substituteVarToken(token, vars) {
   if (typeof token !== 'string') return null;
   const text = token.trim();
@@ -1438,118 +1442,7 @@ function fixupConicStops(stops) {
  * @param {Map<string,string>|object} [vars] custom-property values for var() stop tokens
  * @returns {object|null}
  */
-const CONIC_FROM_ANGLE_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/i;
-const CONIC_ANGLE_LOWER_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/;
-const VAR_PREFIX_RE = /^var\(/i;
-const CONIC_PARAMS_CACHE_LIMIT = 256;
-const CONIC_PARAMS_MAX_STOPS = 64;
-const conicParamsCache = new Map();
-
-function cloneConicParamsValue(value) {
-  if (Array.isArray(value)) {
-    const arr = new Array(value.length);
-    for (let i = 0; i < value.length; i += 1) arr[i] = cloneConicParamsValue(value[i]);
-    return arr;
-  }
-  if (value && typeof value === 'object') {
-    const out = {};
-    for (const key of Object.keys(value)) out[key] = cloneConicParamsValue(value[key]);
-    return out;
-  }
-  return value;
-}
-
-function pushConicSigToken(sig, v) {
-  sig.push(v);
-  if (v && typeof v === 'object') {
-    if (Array.isArray(v)) {
-      sig.push(v.length, v[0], v[1], v[2], v[3]);
-    } else {
-      sig.push(v.value, v.unit, v.r, v.g, v.b);
-    }
-  } else {
-    sig.push(undefined, undefined, undefined, undefined, undefined);
-  }
-}
-
-function readConicCacheSig(gradient) {
-  const angle = safeGet(gradient, 'angle');
-  const fromAngleDeg = safeGet(gradient, 'fromAngleDeg');
-  const from = safeGet(gradient, 'from');
-  const descriptor = safeGet(gradient, 'descriptor');
-  const repeating = safeGet(gradient, 'repeating');
-  const stopsRead = safeGet(gradient, 'stops');
-  if (!angle.ok || !fromAngleDeg.ok || !from.ok || !descriptor.ok || !repeating.ok || !stopsRead.ok) return null;
-  const stops = stopsRead.value;
-  const sig = [];
-  pushConicSigToken(sig, angle.value);
-  pushConicSigToken(sig, fromAngleDeg.value);
-  pushConicSigToken(sig, from.value);
-  pushConicSigToken(sig, descriptor.value);
-  pushConicSigToken(sig, repeating.value);
-  if (!Array.isArray(stops)) {
-    sig.push(null, -1);
-    return sig;
-  }
-  if (stops.length > CONIC_PARAMS_MAX_STOPS) return null;
-  const iterRead = safeGet(stops, Symbol.iterator);
-  if (!iterRead.ok) return null;
-  sig.push(stops, stops.length, iterRead.value);
-  for (let i = 0; i < stops.length; i += 1) {
-    const stopRead = safeGet(stops, i);
-    if (!stopRead.ok) return null;
-    const stop = stopRead.value;
-    if (!stop || typeof stop !== 'object') {
-      sig.push(stop);
-      for (let k = 0; k < 24; k += 1) sig.push(undefined);
-      continue;
-    }
-    const offset = safeGet(stop, 'offset');
-    const position = safeGet(stop, 'position');
-    const color = safeGet(stop, 'color');
-    const length = safeGet(stop, 'length');
-    if (!offset.ok || !position.ok || !color.ok || !length.ok) return null;
-    sig.push(stop);
-    pushConicSigToken(sig, offset.value);
-    pushConicSigToken(sig, position.value);
-    pushConicSigToken(sig, color.value);
-    pushConicSigToken(sig, length.value);
-  }
-  return sig;
-}
-
 export function conicProceduralParams(gradient, vars) {
-  if (!gradient || typeof gradient !== 'object' || (vars !== undefined && vars !== null)) {
-    return computeConicProceduralParams(gradient, vars);
-  }
-  let adapter = null;
-  try {
-    adapter = resolveValueCoreAdapter();
-  } catch {
-    return computeConicProceduralParams(gradient, vars);
-  }
-  if (adapter === null || adapter === undefined) return computeConicProceduralParams(gradient, vars);
-  const sig = readConicCacheSig(gradient);
-  if (sig === null) return computeConicProceduralParams(gradient, vars);
-  const cached = conicParamsCache.get(gradient);
-  if (cached !== undefined && cached.adapter === adapter && cached.sig.length === sig.length) {
-    let hit = true;
-    for (let i = 0; i < cached.sig.length; i += 1) {
-      if (!Object.is(cached.sig[i], sig[i])) { hit = false; break; }
-    }
-    if (hit) return cloneConicParamsValue(cached.params);
-  }
-  const params = computeConicProceduralParams(gradient, vars);
-  if (params !== null && sig.length > 0) {
-    if (conicParamsCache.size >= CONIC_PARAMS_CACHE_LIMIT) {
-      conicParamsCache.delete(conicParamsCache.keys().next().value);
-    }
-    conicParamsCache.set(gradient, { adapter, sig: sig.slice(), params: cloneConicParamsValue(params) });
-  }
-  return params;
-}
-
-function computeConicProceduralParams(gradient, vars) {
   if (!gradient || typeof gradient !== 'object') return null;
   try {
     let angleRaw = finiteNumber(safeGet(gradient, 'angle').value);

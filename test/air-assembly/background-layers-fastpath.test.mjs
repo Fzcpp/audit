@@ -17,8 +17,8 @@ import {
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
-function loadBaselineModule(relPath, tmpDir) {
-  const source = execFileSync('git', ['show', `HEAD:${relPath}`], {
+function loadBaselineModule(relPath, ref, tmpDir) {
+  const source = execFileSync('git', ['show', `${ref}:${relPath}`], {
     cwd: ROOT,
     encoding: 'utf8',
     maxBuffer: 32 * 1024 * 1024,
@@ -29,16 +29,26 @@ function loadBaselineModule(relPath, tmpDir) {
   });
   const outFile = path.join(tmpDir, path.basename(relPath));
   fs.writeFileSync(outFile, rewritten, 'utf8');
-  return import(`${pathToFileURL(outFile).href}?baseline=1`);
+  return import(`${pathToFileURL(outFile).href}?baseline=${ref.replace(/[^a-zA-Z0-9_-]/g, '_')}`);
+}
+
+let baseRef = 'audit-tower-base';
+try {
+  execFileSync('git', ['rev-parse', '--verify', 'audit-tower-base'], { cwd: ROOT, stdio: 'ignore' });
+  const checkSrc = execFileSync('git', ['show', `audit-tower-base:src/air-assembly/background-geometry.mjs`], { cwd: ROOT, encoding: 'utf8' });
+  if (checkSrc.includes('conicParamsCache')) baseRef = '759a084a';
+} catch {
+  baseRef = '759a084a';
 }
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-layers-fastpath-'));
-const baseAdapter = await loadBaselineModule('src/air-assembly/background-layers-adapter.mjs', tmpDir);
-const baseGeometry = await loadBaselineModule('src/air-assembly/background-geometry.mjs', tmpDir);
+const baseAdapter = await loadBaselineModule('src/air-assembly/background-layers-adapter.mjs', baseRef, tmpDir);
+const baseGeometry = await loadBaselineModule('src/air-assembly/background-geometry.mjs', baseRef, tmpDir);
 
 const CORE_WASM = fs.readFileSync(path.join(ROOT, 'crates/audit-core/dist/audit_core.wasm'));
 const CORE_EXPORTS = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {}).exports;
 const REAL_ADAPTER = createValueCoreAdapter({ exports: CORE_EXPORTS, memory: CORE_EXPORTS.memory });
+const CONIC_PAINT_UNSUPPORTED_TYPE_FOR_TEST = 'conic-gradient';
 
 test.after(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -132,7 +142,7 @@ function layerCorpus() {
     [{ type: 'url', url: 'a.png', repeat: true }, { type: 'url', url: 'b.png', backgroundGeometry: { repeat: { x: 'repeat-x', y: 'bogus' } } }],
     [{ type: 'url', url: 'a.png', backgroundRepeat: '   ' }, { type: 'url', url: 'b.png', backgroundRepeat: '  no-repeat   repeat  ' }],
     [conicLayer({}, { backgroundRepeat: 'repeat-x' }), { type: 'url', url: 'u', backgroundRepeat: { x: 'round' } }],
-    [conicLayer(), { type: CONIC_PAINT_UNSUPPORTED_TYPE_FOR_TEST, gradient: null }, linearLayer()],
+    [conicLayer(), { type: CONIC_PAINT_UNSUPPORTED_TYPE_FOR_TEST, gradient: null, conicStops: [{ offset: 0.5, color: [0.1, 0.2, 0.3, 0.4] }] }, linearLayer()],
     [h1, linearLayer(), h2],
     [linearLayer(), h3, conicLayer()],
     [h4],
@@ -143,15 +153,15 @@ function layerCorpus() {
   ];
 }
 
-const CONIC_PAINT_UNSUPPORTED_TYPE_FOR_TEST = 'conic-gradient';
-
-test('M914 exports and src hygiene unchanged (no node: imports, identical export surface)', () => {
+test('M914 exports unchanged, zero cross-call cache state, no node: imports', () => {
   assert.deepEqual(Object.keys(fastAdapter).sort(), Object.keys(baseAdapter).sort());
   assert.deepEqual(Object.keys(fastGeometry).sort(), Object.keys(baseGeometry).sort());
   for (const rel of ['src/air-assembly/background-layers-adapter.mjs', 'src/air-assembly/background-geometry.mjs']) {
     const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
     assert.doesNotMatch(text, /from\s+['"]node:/);
     assert.doesNotMatch(text, /import\s*\(\s*['"]node:/);
+    assert.doesNotMatch(text, /adaptLayersCache|readAdaptLayerSignature|conicParamsCache|readConicCacheSig|computeAdaptBackgroundLayersForPaint|computeConicProceduralParams/);
+    assert.equal(text.includes('\r'), false, `${rel} must use LF line endings`);
   }
 });
 
@@ -197,113 +207,215 @@ test('M914 adaptBackgroundLayersForPaint matches baseline with vars Map/object/f
   });
 });
 
-test('M914 adaptBackgroundLayersForPaint isolates caller mutations on cached outputs and inputs', () => {
+test('M914 reviewer counterexample 1: marker conicStops/color edits are never shared across calls', () => {
   withProvider(REAL_ADAPTER, () => {
-    const layers = [
-      conicLayer({ stops: [{ color: { r: 1, g: 0, b: 0, a: 1 }, position: '10%' }, { color: { r: 0, g: 1, b: 0, a: 1 }, position: '50%' }] }, { backgroundRepeat: 'repeat-x' }),
-      linearLayer(),
-      urlLayer('bottom.png'),
-    ];
+    const marker = {
+      type: CONIC_PAINT_UNSUPPORTED_TYPE_FOR_TEST,
+      gradient: { type: 'conic', stops: [{ position: '0%', color: { r: 1, g: 0, b: 0, a: 1 } }, { position: '100%' }] },
+      conicStops: [{ offset: 0, color: [1, 0, 0, 1] }, { offset: 1, color: [0, 0, 1, 1] }],
+      conicResolved: true,
+      backgroundRepeat: { x: 'repeat', y: 'repeat' },
+    };
+    const layers = [marker, linearLayer()];
     const expectedFirst = baseAdapter.adaptBackgroundLayersForPaint(layers);
-    const first = fastAdapter.adaptBackgroundLayersForPaint(layers);
-    assert.deepEqual(first, expectedFirst);
+    const rCold = fastAdapter.adaptBackgroundLayersForPaint(layers);
+    assert.deepEqual(rCold, expectedFirst);
 
-    const conicEntry = first[0];
-    first.reverse();
-    conicEntry.conicStops[0].color[0] = 0.123;
-    conicEntry.conicStops[0].offset = 999;
-    conicEntry.gradient.stops[0].offset = -5;
-    conicEntry.backgroundRepeat.x = 'mutated';
-    conicEntry.extraField = true;
-    first.push({ bogus: true });
+    const untouchedExpected = baseAdapter.adaptBackgroundLayersForPaint(layers);
+    rCold[0].conicStops[0].color[0] = 0.123;
+    rCold[0].conicStops[0].color[3] = 0.456;
+    rCold[0].conicStops[0].offset = 999;
+    rCold[0].conicStops.push({ offset: 5, color: [9, 9, 9, 9] });
 
-    const second = fastAdapter.adaptBackgroundLayersForPaint(layers);
-    assert.deepEqual(second, expectedFirst, 'mutating prior output cannot poison next call');
-    assert.notEqual(second, first);
-    assert.notEqual(second[0], expectedFirst[0]);
+    const next = fastAdapter.adaptBackgroundLayersForPaint(layers);
+    assert.deepEqual(next, untouchedExpected, 'caller mutation of returned marker conicStops/color does not leak into next call');
+    assert.equal(next[0].conicStops[0].color[0], 1);
+    assert.equal(next[0].conicStops[0].color[3], 1);
+    assert.notEqual(next[0].conicStops, rCold[0].conicStops);
 
-    layers[2] = linearLayer();
-    const afterArraySwap = fastAdapter.adaptBackgroundLayersForPaint(layers);
-    assert.deepEqual(afterArraySwap, baseAdapter.adaptBackgroundLayersForPaint(layers), 'in-place array element swap recomputes');
-
-    layers[0].gradient.stops[0].position = '77%';
-    const afterPropEdit = fastAdapter.adaptBackgroundLayersForPaint(layers);
-    assert.deepEqual(afterPropEdit, baseAdapter.adaptBackgroundLayersForPaint(layers), 'in-place gradient stop edit recomputes');
-
-    layers[1].repeat = 'no-repeat';
-    const afterRepeatEdit = fastAdapter.adaptBackgroundLayersForPaint(layers);
-    assert.deepEqual(afterRepeatEdit, baseAdapter.adaptBackgroundLayersForPaint(layers), 'in-place repeat edit recomputes');
-
-    const clean = [linearLayer(), urlLayer()];
-    assert.equal(fastAdapter.adaptBackgroundLayersForPaint(clean), clean);
-    assert.equal(fastAdapter.adaptBackgroundLayersForPaint(clean), clean);
-
-    const malformed = { type: 'gradient', gradient: { type: 'conic', stops: [] } };
-    const repeatPlain = { type: 'url', url: 'p.png', repeat: 'repeat-x' };
-    const sharedGradLinear = linearLayer();
-    const mixed = [sharedGradLinear, conicLayer(), malformed, repeatPlain, urlLayer()];
-    const expectedMixed = baseAdapter.adaptBackgroundLayersForPaint(mixed);
-    const warmMixed = fastAdapter.adaptBackgroundLayersForPaint(mixed);
-    assert.deepEqual(warmMixed, expectedMixed);
-    assert.equal(warmMixed[0], sharedGradLinear, 'pass-through layer identity preserved on warm hit');
-    assert.equal(warmMixed[0].gradient, sharedGradLinear.gradient);
-    assert.equal(warmMixed[4], mixed[4], 'trailing pass-through url identity preserved on warm hit');
-    assert.equal(warmMixed[2].gradient, malformed.gradient, 'unsupported marker keeps input gradient handle');
-    assert.equal(warmMixed[3].gradient, repeatPlain.gradient, 'repeat copy keeps input gradient handle');
-    assert.notEqual(warmMixed[3], repeatPlain);
-    assert.notEqual(warmMixed[1], mixed[1]);
-    assert.notEqual(warmMixed[1].gradient, mixed[1].gradient);
-    assert.notEqual(warmMixed[1].conicStops, fastAdapter.adaptBackgroundLayersForPaint(mixed)[1].conicStops);
+    marker.conicStops[1].color[2] = 0.77;
+    marker.conicStops[1].offset = 0.9;
+    const afterInputEdit = fastAdapter.adaptBackgroundLayersForPaint(layers);
+    assert.deepEqual(afterInputEdit, baseAdapter.adaptBackgroundLayersForPaint(layers), 'in-place input marker edit reflected');
   });
 });
 
-test('M914 adaptBackgroundLayersForPaint deterministic randomized differential parity (warm + fresh inputs)', () => {
+test('M914 reviewer counterexample 2: in-place layer.src change reflects immediately', () => {
   withProvider(REAL_ADAPTER, () => {
-    let seed = 0x5eed1234;
+    const l0 = { type: 'url', url: 'a.png', src: 'a.png' };
+    const layers = [l0, conicLayer(), { type: 'url', url: 'c.png', src: 'c.png', repeat: 'repeat-x' }];
+    const first = fastAdapter.adaptBackgroundLayersForPaint(layers);
+    assert.deepEqual(first, baseAdapter.adaptBackgroundLayersForPaint(layers));
+    l0.src = 'b.png';
+    layers[2].src = 'd.png';
+    const second = fastAdapter.adaptBackgroundLayersForPaint(layers);
+    assert.equal(second[0].src, 'b.png');
+    assert.equal(second[2].src, 'd.png');
+    assert.deepEqual(second, baseAdapter.adaptBackgroundLayersForPaint(layers));
+    // Unchanged pass-through layers are returned by reference (baseline contract),
+    // while the rewritten repeat layer is always a fresh copy.
+    assert.equal(second[0], l0);
+    assert.notEqual(second[2], layers[2]);
+  });
+});
+
+test('M914 reviewer counterexample 3: in-place gradient stop rawPosition / raw / color.a changes reflect immediately', () => {
+  withProvider(REAL_ADAPTER, () => {
+    const grad = {
+      type: 'conic',
+      angle: 20,
+      descriptor: 'at center',
+      stops: [
+        { rawPosition: '10%', color: { r: 0.5, g: 0.25, b: 0.75, a: 0.4 } },
+        { raw: '50%', position: undefined, offset: undefined, color: { r: 1, g: 1, b: 1, a: 1 } },
+        { position: '90%', color: { r: 0, g: 0, b: 1, a: 0.8 } },
+      ],
+    };
+    const layers = [{ type: 'gradient', gradient: grad }];
+    const first = fastAdapter.adaptBackgroundLayersForPaint(layers);
+    assert.deepEqual(first, baseAdapter.adaptBackgroundLayersForPaint(layers));
+
+    grad.stops[0].rawPosition = '40%';
+    grad.stops[0].color.a = 0.9;
+    grad.stops[1].raw = '66%';
+    grad.stops[2].color.a = 0.2;
+
+    const second = fastAdapter.adaptBackgroundLayersForPaint(layers);
+    assert.deepEqual(second, baseAdapter.adaptBackgroundLayersForPaint(layers));
+    assert.equal(second[0].conicStops[0].offset, 0.4);
+    assert.equal(second[0].conicStops[0].color[3], 0.9);
+    assert.equal(second[0].conicStops[1].offset, 0.66);
+    assert.equal(second[0].conicStops[2].color[3], 0.2);
+
+    grad.stops[0].color.a = 0.3;
+    const p1 = fastGeometry.conicProceduralParams(grad);
+    const expectedP1 = baseGeometry.conicProceduralParams(grad);
+    assert.deepEqual(p1, expectedP1);
+    grad.stops[0].color.a = 0.95;
+    const p2 = fastGeometry.conicProceduralParams(grad);
+    assert.deepEqual(p2, baseGeometry.conicProceduralParams(grad));
+    assert.notDeepEqual(p2.stops[0].color, p1.stops[0].color);
+    p1.stops[0].color[3] = -7;
+    assert.equal(fastGeometry.conicProceduralParams(grad).stops[0].color[3], 0.95);
+  });
+});
+
+test('M914 randomized 1000-layer-list differential parity (conic markers, conicStops, vars branches, random mutations)', () => {
+  withProvider(REAL_ADAPTER, () => {
+    let seed = 0x9e3779b9;
     const rand = () => {
       seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
       return seed / 0x100000000;
     };
-    const pick = (list) => list[Math.floor(rand() * list.length) % list.length];
-    const pool = layerCorpus().filter((v) => {
-      try { return Array.isArray(v) && typeof v.length === 'number' && v.length < 16; } catch { return false; }
-    }).flat();
-    pool.push(conicLayer(), linearLayer(), urlLayer(), conicLayer({ stops: [] }));
-    for (let round = 0; round < 160; round += 1) {
-      const count = Math.floor(rand() * 5);
-      const arr = [];
-      for (let j = 0; j < count; j += 1) {
-        const item = pick(pool);
-        let copy = item;
-        if (item && typeof item === 'object' && rand() < 0.5) {
-          try { copy = { ...item }; } catch { copy = item; }
-        }
-        arr.push(copy);
+    const int = (n) => Math.floor(rand() * n) % n;
+    const pick = (list) => list[int(list.length)];
+    const colorStr = (arr) => (arr ? [rand(), rand(), rand(), rand()] : { r: rand(), g: rand(), b: rand(), a: rand() });
+    const makeStop = () => {
+      const posField = pick(['position', 'offset', 'rawPosition', 'raw', 'none']);
+      const val = pick([0, 0.5, 1, `${int(100)}%`, `${int(360)}deg`, '0.5turn', { value: int(30), unit: pick(['px', 'em', '%', 'turn']) }, 'var(--p, 25%)']);
+      const s = { color: colorStr(rand() < 0.5) };
+      if (posField !== 'none') s[posField] = val;
+      if (rand() < 0.2) s.length = { value: int(30), unit: 'px' };
+      return rand() < 0.05 ? null : s;
+    };
+    const makeLayer = () => {
+      const kind = int(7);
+      if (kind === 0) {
+        return { type: 'url', url: `img${int(4)}.png`, src: `src${int(4)}.png`, repeat: pick([undefined, 'repeat-x', 'no-repeat', 'space no-repeat', true, false]), backgroundRepeat: pick([undefined, 'repeat-y', { x: 'round', y: 'repeat' }]) };
       }
-      const expected = baseAdapter.adaptBackgroundLayersForPaint(arr, undefined);
-      const first = fastAdapter.adaptBackgroundLayersForPaint(arr);
-      assert.deepEqual(first, expected, `random round ${round} cold`);
-      assert.equal(first === arr, expected === arr, `random round ${round} cold identity`);
-      const second = fastAdapter.adaptBackgroundLayersForPaint(arr);
-      assert.deepEqual(second, expected, `random round ${round} warm`);
-      assert.equal(second === arr, expected === arr, `random round ${round} warm identity`);
-      const twin = arr.slice();
-      const fromTwin = fastAdapter.adaptBackgroundLayersForPaint(twin);
-      assert.deepEqual(fromTwin, expected, `random round ${round} fresh array twin`);
-    }
-  });
-});
+      if (kind === 1) {
+        const stops = Array.from({ length: int(4) }, makeStop);
+        return {
+          type: 'gradient',
+          gradient: {
+            type: 'conic',
+            angle: pick([undefined, 0, 45, -90, 720]),
+            from: pick([undefined, '30deg', 'var(--a)', 'bad']),
+            fromAngleDeg: pick([undefined, null, 15]),
+            descriptor: pick([undefined, 'at center', 'at 30% 70%', 'at right 10px bottom 20%']),
+            repeating: pick([false, true]),
+            stops,
+          },
+          size: pick([undefined, 'cover', '50%']),
+          repeat: pick([undefined, true, false, 'repeat-x']),
+        };
+      }
+      if (kind === 2) {
+        return { type: 'gradient', gradient: { type: pick(['linear', 'radial']), angle: int(360), stops: Array.from({ length: int(3) }, makeStop) } };
+      }
+      if (kind === 3) {
+        const m = {
+          type: CONIC_PAINT_UNSUPPORTED_TYPE_FOR_TEST,
+          gradient: rand() < 0.5 ? { type: 'conic', stops: Array.from({ length: int(3) }, makeStop) } : null,
+          conicStops: [{ offset: rand(), color: [rand(), rand(), rand(), rand()] }],
+          conicResolved: true,
+        };
+        if (rand() < 0.3) m.backgroundRepeat = { x: 'no-repeat', y: 'repeat' };
+        return m;
+      }
+      if (kind === 4) {
+        return { type: 'gradient', gradient: { type: 'conic', kind: 'conic', stops: [] } };
+      }
+      if (kind === 5) {
+        return { type: 'gradient', gradient: { type: 'linear', kind: pick(['linear', 'conic']), stops: [makeStop()] } };
+      }
+      return { type: 'url', url: `u${int(4)}.png`, repeat: 'repeat-y', position: pick([undefined, '50% 50%']) };
+    };
+    const varsPool = [
+      undefined,
+      null,
+      new Map([['--p', '33%'], ['--a', '90deg']]),
+      { '--p': '0.25turn', '--a': '45deg' },
+      (name) => (name === '--p' ? '15deg' : undefined),
+    ];
+    for (let iter = 0; iter < 1000; iter += 1) {
+      const count = int(5);
+      const layers = Array.from({ length: count }, makeLayer);
+      const vars = pick(varsPool);
+      const expected1 = baseAdapter.adaptBackgroundLayersForPaint(layers, vars);
+      const r1 = fastAdapter.adaptBackgroundLayersForPaint(layers, vars);
+      assert.deepEqual(r1, expected1, `iter ${iter} call 1`);
+      assert.equal(r1 === layers, expected1 === layers, `iter ${iter} identity 1`);
 
-test('M914 adaptBackgroundLayersForPaint bounded cache survives >256 distinct arrays', () => {
-  withProvider(REAL_ADAPTER, () => {
-    const seen = [];
-    for (let i = 0; i < 300; i += 1) {
-      const arr = [conicLayer({ angle: i }), linearLayer()];
-      seen.push([arr, baseAdapter.adaptBackgroundLayersForPaint(arr)]);
-      assert.deepEqual(fastAdapter.adaptBackgroundLayersForPaint(arr), seen[i][1]);
-    }
-    for (let i = 0; i < seen.length; i += 7) {
-      assert.deepEqual(fastAdapter.adaptBackgroundLayersForPaint(seen[i][0]), seen[i][1]);
+      // Mutate an arbitrary input field in place between the two calls.
+      if (layers.length > 0 && rand() < 0.7) {
+        const target = layers[int(layers.length)];
+        if (target && typeof target === 'object') {
+          target.src = `edited-${iter}`;
+          target.url = `edited-${iter}.png`;
+          if (target.gradient && typeof target.gradient === 'object' && Array.isArray(target.gradient.stops) && target.gradient.stops.length > 0) {
+            const s = target.gradient.stops[int(target.gradient.stops.length)];
+            if (s && typeof s === 'object') {
+              s.rawPosition = `${int(100)}%`;
+              s.position = `${int(100)}%`;
+              if (s.color && typeof s.color === 'object' && !Array.isArray(s.color)) s.color.a = rand();
+            }
+            target.gradient.angle = int(360);
+            target.gradient.descriptor = pick([undefined, 'at 20% 80%', 'at center']);
+          }
+          if (Array.isArray(target.conicStops) && target.conicStops.length > 0) {
+            target.conicStops[0].offset = rand();
+            if (Array.isArray(target.conicStops[0].color)) target.conicStops[0].color[0] = rand();
+          }
+          if (rand() < 0.2) layers[int(layers.length)] = makeLayer();
+        }
+      }
+      const expected2 = baseAdapter.adaptBackgroundLayersForPaint(layers, vars);
+      const r2 = fastAdapter.adaptBackgroundLayersForPaint(layers, vars);
+      assert.deepEqual(r2, expected2, `iter ${iter} call 2 (post-mutation)`);
+
+      // Caller mutates r2's nested arrays/objects -> must never affect subsequent call.
+      if (Array.isArray(r2) && r2.length > 0 && r2 !== layers) {
+        for (const entry of r2) {
+          if (entry && Array.isArray(entry.conicStops)) {
+            entry.conicStops[0] = { offset: -99, color: [-1, -1, -1, -1] };
+            entry.conicStops.reverse();
+          }
+        }
+      }
+      const expected3 = baseAdapter.adaptBackgroundLayersForPaint(layers, vars);
+      const r3 = fastAdapter.adaptBackgroundLayersForPaint(layers, vars);
+      assert.deepEqual(r3, expected3, `iter ${iter} call 3 (after caller output mutation)`);
     }
   });
 });
@@ -329,59 +441,52 @@ test('M914 conicProceduralParams matches baseline for gradient inputs and non-ob
         const expected = baseGeometry.conicProceduralParams(input, vars);
         const actual = fastGeometry.conicProceduralParams(input, vars);
         assert.deepEqual(actual, expected, `conic case ${i} (vars=${String(vars)})`);
-        const repeat = fastGeometry.conicProceduralParams(input, vars);
-        assert.deepEqual(repeat, expected, `conic repeat case ${i}`);
-        if (expected !== null && input) assert.notEqual(repeat, actual, 'cached conic params returns fresh outer object');
       }
+    }
+    for (const vars of [new Map([['--charge', '35%']]), { '--charge': '40%' }, null]) {
+      const g = conicLayer({ from: 'var(--a, 10deg)', stops: [{ position: 'var(--charge, 5%)', color: { r: 1, g: 0, b: 0, a: 1 } }] }).gradient;
+      assert.deepEqual(fastGeometry.conicProceduralParams(g, vars), baseGeometry.conicProceduralParams(g, vars));
     }
   });
 });
 
-test('M914 conicProceduralParams isolates deep caller mutations and tracks input edits', () => {
+test('M914 conicProceduralParams returns fresh non-shared objects on every call and reflects in-place edits', () => {
   withProvider(REAL_ADAPTER, () => {
     const grad = conicLayer({
       angle: 10,
       descriptor: 'at right 10px bottom 20%',
-      stops: [{ position: '0%', color: { r: 1, g: 0, b: 0, a: 1 } }, { position: '50%' }, { position: '100%', color: { r: 0, g: 0, b: 1, a: 1 } }],
+      stops: [
+        { rawPosition: '0%', color: { r: 1, g: 0, b: 0, a: 1 } },
+        { position: '50%' },
+        { position: '100%', color: { r: 0, g: 0, b: 1, a: 1 } },
+      ],
     }).gradient;
     const expected = baseGeometry.conicProceduralParams(grad);
     const first = fastGeometry.conicProceduralParams(grad);
     assert.deepEqual(first, expected);
+    grad.stops[0].rawPosition = '25%';
+    grad.stops[0].color.a = 0.25;
+    const second = fastGeometry.conicProceduralParams(grad);
+    assert.deepEqual(second, baseGeometry.conicProceduralParams(grad));
+    assert.notDeepEqual(second, first, 'in-place edit reflected');
+
+    assert.notEqual(second, expected);
+    assert.notEqual(second.center, expected.center);
+    assert.notEqual(second.center.x, expected.center.x);
+    assert.notEqual(second.center.x.offset, expected.center.x.offset);
+    assert.notEqual(second.stops, expected.stops);
+    assert.notEqual(second.stops[0], expected.stops[0]);
+    assert.notEqual(second.stops[0].color, expected.stops[0].color);
 
     first.angleDeg = 12345;
-    first.fromAngleDeg = -1;
-    first.repeating = !first.repeating;
-    first.kind = 'broken';
     first.center.x.offset.value = 888;
-    first.center.x.offset.unit = 'em';
-    first.center.x.keyword = 'left';
-    first.center.y = { type: 'bogus' };
     first.stops[0].color[0] = 0.5;
-    first.stops[0].offset = 0.99;
-    first.stops[1].color[2] = 0.25;
-    first.stops.length = 1;
-    first.injected = 'yes';
-
-    const second = fastGeometry.conicProceduralParams(grad);
-    assert.deepEqual(second, expected, 'mutating cached conic result cannot poison later calls');
-    assert.notEqual(second.center.x, first.center.x);
-    assert.notEqual(second.stops[0].color, first.stops[0].color);
-
-    grad.angle = 90;
-    grad.stops[0].position = '30%';
-    grad.stops[0].color.r = 0.25;
-    assert.deepEqual(fastGeometry.conicProceduralParams(grad), baseGeometry.conicProceduralParams(grad), 'in-place gradient edit recomputes');
-
-    grad.descriptor = 'at 40% 60%';
-    assert.deepEqual(fastGeometry.conicProceduralParams(grad), baseGeometry.conicProceduralParams(grad), 'descriptor edit recomputes');
-
-    grad.stops[1].length = { value: 12, unit: 'px' };
-    grad.stops[1].position = null;
-    assert.deepEqual(fastGeometry.conicProceduralParams(grad), baseGeometry.conicProceduralParams(grad), 'length stop edit recomputes');
+    const third = fastGeometry.conicProceduralParams(grad);
+    assert.deepEqual(third, second, 'mutating prior result cannot affect later calls');
   });
 });
 
-test('M914 conicProceduralParams never bypasses fail-closed kernel provider errors via cache', () => {
+test('M914 conicProceduralParams preserves fail-closed kernel provider errors', () => {
   const grad = conicLayer({ angle: -90, descriptor: 'at 30% 70%' }).gradient;
   withProvider(REAL_ADAPTER, () => {
     assert.deepEqual(fastGeometry.conicProceduralParams(grad), baseGeometry.conicProceduralParams(grad));
@@ -389,22 +494,18 @@ test('M914 conicProceduralParams never bypasses fail-closed kernel provider erro
   const prior = getValueCoreAdapterProvider();
   try {
     setValueCoreAdapterProvider(null);
-    assert.throws(() => fastGeometry.conicProceduralParams(grad), (err) => {
-      assert.ok(err instanceof ValueCoreAdapterError);
-      return true;
-    });
+    assert.throws(() => fastGeometry.conicProceduralParams(grad), ValueCoreAdapterError);
     assert.throws(() => baseGeometry.conicProceduralParams(grad), ValueCoreAdapterError);
 
     const target = {};
     for (const name of Object.keys(CORE_EXPORTS)) {
       const value = CORE_EXPORTS[name];
       target[name] = name === 'air_style_value_parse_background_position'
-        ? () => { throw new Error('injected trap after warm cache'); }
+        ? () => { throw new Error('injected trap'); }
         : value;
     }
     setValueCoreAdapterProvider(createValueCoreAdapter({ exports: target, memory: CORE_EXPORTS.memory }));
     assert.throws(() => fastGeometry.conicProceduralParams(grad), ValueCoreAdapterError);
-    assert.throws(() => baseGeometry.conicProceduralParams(grad), ValueCoreAdapterError);
 
     setValueCoreAdapterProvider(REAL_ADAPTER);
     assert.deepEqual(fastGeometry.conicProceduralParams(grad), baseGeometry.conicProceduralParams(grad));
@@ -413,18 +514,8 @@ test('M914 conicProceduralParams never bypasses fail-closed kernel provider erro
   }
 });
 
-test('M914 conicProceduralParams bounded cache (256 entries) and conicParamsForLayers parity', () => {
+test('M914 conicParamsForLayers parity on mixed layers', () => {
   withProvider(REAL_ADAPTER, () => {
-    const grads = [];
-    for (let i = 0; i < 300; i += 1) {
-      grads.push(conicLayer({ angle: i * 3, descriptor: `at ${(i % 90) + 1}% 50%` }).gradient);
-    }
-    for (const g of grads) {
-      assert.deepEqual(fastGeometry.conicProceduralParams(g), baseGeometry.conicProceduralParams(g));
-    }
-    for (let i = 0; i < grads.length; i += 5) {
-      assert.deepEqual(fastGeometry.conicProceduralParams(grads[i]), baseGeometry.conicProceduralParams(grads[i]));
-    }
     const layers = [conicLayer(), linearLayer(), conicLayer({ angle: -30 }), { type: 'gradient', gradient: { kind: 'conic', stops: [{ position: '10%' }] } }];
     const expectedMap = baseGeometry.conicParamsForLayers(layers);
     const actualMap = fastGeometry.conicParamsForLayers(layers);
