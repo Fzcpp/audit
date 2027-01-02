@@ -165,7 +165,10 @@ function adapterCurrentColorOption(currentColor) {
     const g = currentColor.g;
     const b = currentColor.b;
     const a = currentColor.a === undefined ? 1 : currentColor.a;
-    if ([r, g, b, a].every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    if (typeof r === 'number' && Number.isFinite(r)
+      && typeof g === 'number' && Number.isFinite(g)
+      && typeof b === 'number' && Number.isFinite(b)
+      && typeof a === 'number' && Number.isFinite(a)) {
       return { r, g, b, a };
     }
   }
@@ -508,42 +511,6 @@ function toLayer(layer) {
 export function normalizeTextShadowLayers(raw) {
   if (raw === null || raw === undefined) return [];
   if (typeof raw === 'string') return parseTextShadowCssString(raw);
-  const emptyToLayer = (layer) => {
-    try {
-      if (!layer || typeof layer !== 'object') return null;
-      let x;
-      let y;
-      let blur;
-      let colorRaw;
-      if (Array.isArray(layer) || ArrayBuffer.isView(layer)) {
-        x = Number(layer[0]);
-        y = Number(layer[1]);
-        blur = Math.max(0, finiteOr(Number(layer[2]), 0));
-        colorRaw = layer[4];
-      } else {
-        x = Number(layer.x !== undefined ? layer.x : layer.offsetX);
-        y = Number(layer.y !== undefined ? layer.y : layer.offsetY);
-        const blurRaw = layer.blur !== undefined ? layer.blur
-          : (layer.blurRadius !== undefined ? layer.blurRadius : 0);
-        blur = Math.max(0, finiteOr(blurRaw, 0));
-        colorRaw = layer.color;
-      }
-      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur)) return null;
-      let color = null;
-      if (colorRaw !== undefined && colorRaw !== null) {
-        try { color = normalizeColor4(colorRaw, null); } catch (error) {
-          if (error instanceof ValueCoreAdapterError) throw error;
-          color = null;
-        }
-      }
-      if (!color) color = [0, 0, 0, 1];
-      if (!(color[3] > 0)) return null;
-      return { x, y, blur, color };
-    } catch (error) {
-      if (error instanceof ValueCoreAdapterError) throw error;
-      return null;
-    }
-  };
   try {
     if (Array.isArray(raw.textShadow)) return normalizeTextShadowLayers(raw.textShadow);
   } catch (error) {
@@ -630,6 +597,13 @@ function firstDefinedValue(values) {
   return null;
 }
 
+function firstDefined3(a, b, c) {
+  if (a !== undefined && a !== null) return a;
+  if (b !== undefined && b !== null) return b;
+  if (c !== undefined && c !== null) return c;
+  return null;
+}
+
 function firstDefined4(a, b, c, d) {
   if (a !== undefined && a !== null) return a;
   if (b !== undefined && b !== null) return b;
@@ -664,17 +638,20 @@ function normalizeUv(raw) {
     const v0 = Number(raw.v0);
     const u1 = Number(raw.u1);
     const v1 = Number(raw.v1);
-    if ([u0, v0, u1, v1].every(Number.isFinite)) return [u0, v0, u1, v1];
-    return null;
+    return Number.isFinite(u0) && Number.isFinite(v0) && Number.isFinite(u1) && Number.isFinite(v1)
+      ? [u0, v0, u1, v1]
+      : null;
   }
   if (!(Array.isArray(raw) || ArrayBuffer.isView(raw)) || raw.length < 4) return null;
-  const out = [];
-  for (let i = 0; i < 4; i++) {
-    const v = Number(raw[i]);
-    if (!Number.isFinite(v)) return null;
-    out.push(v);
-  }
-  return out;
+  const v0 = Number(raw[0]);
+  if (!Number.isFinite(v0)) return null;
+  const v1 = Number(raw[1]);
+  if (!Number.isFinite(v1)) return null;
+  const v2 = Number(raw[2]);
+  if (!Number.isFinite(v2)) return null;
+  const v3 = Number(raw[3]);
+  if (!Number.isFinite(v3)) return null;
+  return [v0, v1, v2, v3];
 }
 
 // M992: box-relative border-radius resolution. The packed StyleRecord stores
@@ -807,13 +784,14 @@ function radiusRawFromStyleFields(fields) {
   const shorthand = typeof fields.borderRadius === 'string' ? fields.borderRadius
     : (typeof fields['border-radius'] === 'string' ? fields['border-radius'] : null);
   if (shorthand !== null && shorthand.trim() !== '') return shorthand;
-  const corners = [
-    fields.borderTopLeftRadius !== undefined ? fields.borderTopLeftRadius : fields['border-top-left-radius'],
-    fields.borderTopRightRadius !== undefined ? fields.borderTopRightRadius : fields['border-top-right-radius'],
-    fields.borderBottomRightRadius !== undefined ? fields.borderBottomRightRadius : fields['border-bottom-right-radius'],
-    fields.borderBottomLeftRadius !== undefined ? fields.borderBottomLeftRadius : fields['border-bottom-left-radius'],
-  ];
-  if (corners.some((value) => value !== undefined && value !== null)) return { corners };
+  const c0 = fields.borderTopLeftRadius !== undefined ? fields.borderTopLeftRadius : fields['border-top-left-radius'];
+  const c1 = fields.borderTopRightRadius !== undefined ? fields.borderTopRightRadius : fields['border-top-right-radius'];
+  const c2 = fields.borderBottomRightRadius !== undefined ? fields.borderBottomRightRadius : fields['border-bottom-right-radius'];
+  const c3 = fields.borderBottomLeftRadius !== undefined ? fields.borderBottomLeftRadius : fields['border-bottom-left-radius'];
+  if ((c0 !== undefined && c0 !== null) || (c1 !== undefined && c1 !== null)
+    || (c2 !== undefined && c2 !== null) || (c3 !== undefined && c3 !== null)) {
+    return { corners: [c0, c1, c2, c3] };
+  }
   return null;
 }
 
@@ -821,23 +799,22 @@ function effectiveRadiiPair(pairs, boxWidth, boxHeight) {
   const w = Math.max(0, finiteOr(boxWidth, 0));
   const h = Math.max(0, finiteOr(boxHeight, 0));
   if (!(w > 0) || !(h > 0)) return { radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0] };
-  const [tl, tr, br, bl] = pairs;
+  const p0 = pairs[0];
+  const p1 = pairs[1];
+  const p2 = pairs[2];
+  const p3 = pairs[3];
   let f = 1;
-  // CSS global overlap factor: horizontal sides sum horizontal radii against
-  // width, vertical sides sum vertical radii against height; one f scales
-  // all eight radii uniformly.
-  const sides = [
-    [tl[0] + tr[0], w],
-    [tr[1] + br[1], h],
-    [br[0] + bl[0], w],
-    [bl[1] + tl[1], h],
-  ];
-  for (const [sum, side] of sides) {
-    if (sum > side) f = Math.min(f, side / sum);
-  }
+  let sum = p0[0] + p1[0];
+  if (sum > w) f = Math.min(f, w / sum);
+  sum = p1[1] + p2[1];
+  if (sum > h) f = Math.min(f, h / sum);
+  sum = p2[0] + p3[0];
+  if (sum > w) f = Math.min(f, w / sum);
+  sum = p3[1] + p0[1];
+  if (sum > h) f = Math.min(f, h / sum);
   return {
-    radius: pairs.map(([rx]) => Math.max(0, rx * f)),
-    radiusY: pairs.map(([, ry]) => Math.max(0, ry * f)),
+    radius: [Math.max(0, p0[0] * f), Math.max(0, p1[0] * f), Math.max(0, p2[0] * f), Math.max(0, p3[0] * f)],
+    radiusY: [Math.max(0, p0[1] * f), Math.max(0, p1[1] * f), Math.max(0, p2[1] * f), Math.max(0, p3[1] * f)],
   };
 }
 
@@ -956,8 +933,8 @@ export function defaultNormalizedStyle() {
 
 function lookupFontFamilyValue(sideTables, ref) {
   if (!sideTables || typeof sideTables !== 'object') return undefined;
-  for (const key of ['fontFamilies', 'fontFamily', 'families']) {
-    const table = sideTables[key];
+  for (let i = 0; i < FONT_FAMILY_LOOKUP_KEYS.length; i += 1) {
+    const table = sideTables[FONT_FAMILY_LOOKUP_KEYS[i]];
     if (table === undefined || table === null) continue;
     let value;
     if (typeof table === 'function') value = table(ref);
@@ -1040,17 +1017,20 @@ function positiveFinite(value) {
 
 // Natural size for object-fit math: resource entry fields first, then the IMG host readback (`naturalWidth`).
 export function naturalSizeOf(resource, node) {
-  const fromResource = resource && typeof resource === 'object'
-    ? [
-      positiveFinite(resource.naturalWidth) || positiveFinite(resource.width),
-      positiveFinite(resource.naturalHeight) || positiveFinite(resource.height),
-    ]
-    : [null, null];
-  const fromNode = node && typeof node === 'object'
-    ? [positiveFinite(node.naturalWidth), positiveFinite(node.naturalHeight)]
-    : [null, null];
-  const width = fromResource[0] !== null ? fromResource[0] : fromNode[0];
-  const height = fromResource[1] !== null ? fromResource[1] : fromNode[1];
+  let rw = null;
+  let rh = null;
+  if (resource && typeof resource === 'object') {
+    rw = positiveFinite(resource.naturalWidth) || positiveFinite(resource.width);
+    rh = positiveFinite(resource.naturalHeight) || positiveFinite(resource.height);
+  }
+  let nw = null;
+  let nh = null;
+  if (node && typeof node === 'object') {
+    nw = positiveFinite(node.naturalWidth);
+    nh = positiveFinite(node.naturalHeight);
+  }
+  const width = rw !== null ? rw : nw;
+  const height = rh !== null ? rh : nh;
   if (width === null || height === null || !(width > 0) || !(height > 0)) return null;
   return { width, height };
 }
@@ -1760,12 +1740,19 @@ export function normalizeTextDecoration(raw, options = {}) {
 function textDecorationFromFields(source, fontSize, rootFontSize, baseColor) {
   if (!source || typeof source !== 'object') return null;
   try {
-    if (source.textDecoration === undefined && source['text-decoration'] === undefined
-      && source.textDecorationLine === undefined && source['text-decoration-line'] === undefined
-      && source.textDecorationStyle === undefined && source['text-decoration-style'] === undefined
-      && source.textDecorationColor === undefined && source['text-decoration-color'] === undefined
-      && source.textDecorationThickness === undefined && source['text-decoration-thickness'] === undefined
-      && source.textUnderlineOffset === undefined && source['text-underline-offset'] === undefined
+    const hasDirectField = source.textDecoration !== undefined
+      || source['text-decoration'] !== undefined
+      || source.textDecorationLine !== undefined
+      || source['text-decoration-line'] !== undefined
+      || source.textDecorationStyle !== undefined
+      || source['text-decoration-style'] !== undefined
+      || source.textDecorationColor !== undefined
+      || source['text-decoration-color'] !== undefined
+      || source.textDecorationThickness !== undefined
+      || source['text-decoration-thickness'] !== undefined
+      || source.textUnderlineOffset !== undefined
+      || source['text-underline-offset'] !== undefined;
+    if (!hasDirectField
       && source.lines === undefined && source.thickness === undefined && source.offset === undefined
       && typeof source.style !== 'string') {
       return null;
@@ -1899,7 +1886,7 @@ export function normalizeSelectionStyle(raw, options = {}) {
     const c2 = raw.selectionColor;
     const c3 = raw.foregroundColor;
     const backgroundColor = selectionColorValue(bgRaw, currentColor);
-    const color = selectionColorValue(firstDefinedValue([c1, c2, c3]), currentColor);
+    const color = selectionColorValue(firstDefined3(c1, c2, c3), currentColor);
     if (!backgroundColor && !color) return null;
     return { backgroundColor, color };
   } catch (error) {
@@ -1972,7 +1959,7 @@ function selectionInfoOf(raw) {
     const r3 = raw.selection;
     range = selectionRangeFromValue(r1 !== undefined && r1 !== null ? r1 : (r2 !== undefined && r2 !== null ? r2 : r3));
     if (flag === undefined) {
-      const sel = raw.selection;
+      const sel = r3;
       if (sel === true) flag = true;
       else if (sel === false) flag = false;
       else if (typeof sel === 'string') {
@@ -1986,10 +1973,6 @@ function selectionInfoOf(raw) {
   } catch (_e) {
     return { flag, range };
   }
-}
-
-function selectionFlagValue(raw) {
-  return selectionInfoOf(raw).flag;
 }
 
 function selectionRangeEndpoint(value) {
@@ -2020,8 +2003,8 @@ function selectionRangeFromValue(value) {
       startRaw = value[0];
       endRaw = value[1];
     } else {
-      startRaw = firstDefinedValue([value.startOffset, value.start, value.from, value.begin, value.offsetStart]);
-      endRaw = firstDefinedValue([value.endOffset, value.end, value.to, value.offsetEnd]);
+      startRaw = firstDefined5(value.startOffset, value.start, value.from, value.begin, value.offsetStart);
+      endRaw = firstDefined4(value.endOffset, value.end, value.to, value.offsetEnd);
       if (startRaw === undefined || endRaw === undefined) return null;
     }
     let start = selectionRangeEndpoint(startRaw);
@@ -2044,12 +2027,14 @@ function selectionRangeFromValue(value) {
 // selection metadata at all keeps plans byte-identical (no highlight items).
 export function selectionFlagsForRun(run, node) {
   const glyphs = run && Array.isArray(run.glyphs) ? run.glyphs : [];
+  const count = glyphs.length;
   let anyFlag = false;
-  const flags = glyphs.map((glyph) => {
-    const flag = selectionFlagValue(glyph);
+  const flags = new Array(count);
+  for (let i = 0; i < count; i += 1) {
+    const flag = selectionFlagOf(glyphs[i]);
     if (flag !== undefined) anyFlag = true;
-    return flag === true;
-  });
+    flags[i] = flag === true;
+  }
   if (anyFlag) return flags;
   let range = null;
   let wholeRun = false;
@@ -2057,18 +2042,22 @@ export function selectionFlagsForRun(run, node) {
     const runInfo = selectionInfoOf(run);
     const runRanges = [];
     if (runInfo.range) runRanges.push(runInfo.range);
-    if (run && Array.isArray(run.selectionRanges)) {
-      for (const entry of run.selectionRanges) {
-        const parsed = selectionRangeFromValue(entry);
+    const selectionRangesRaw = run && run.selectionRanges;
+    if (Array.isArray(selectionRangesRaw)) {
+      for (let i = 0; i < selectionRangesRaw.length; i += 1) {
+        const parsed = selectionRangeFromValue(selectionRangesRaw[i]);
         if (parsed) runRanges.push(parsed);
       }
     }
     if (runRanges.length > 0) {
-      const flags = glyphs.map(() => false);
-      for (const one of runRanges) {
-        for (let i = Math.max(0, one.start); i < Math.min(one.end, glyphs.length); i++) flags[i] = true;
+      const outFlags = new Array(count);
+      for (let i = 0; i < count; i += 1) outFlags[i] = false;
+      for (let r = 0; r < runRanges.length; r += 1) {
+        const one = runRanges[r];
+        const end = Math.min(one.end, count);
+        for (let i = Math.max(0, one.start); i < end; i += 1) outFlags[i] = true;
       }
-      return flags;
+      return outFlags;
     }
     if (runInfo.flag === true) wholeRun = true;
     else {
@@ -2080,9 +2069,17 @@ export function selectionFlagsForRun(run, node) {
     range = null;
     wholeRun = false;
   }
-  if (wholeRun) return glyphs.map(() => true);
-  if (!range) return glyphs.map(() => false);
-  return glyphs.map((_, i) => i >= range.start && i < range.end);
+  const fillValue = wholeRun ? true : false;
+  if (wholeRun || !range) {
+    const outFlags = new Array(count);
+    for (let i = 0; i < count; i += 1) outFlags[i] = fillValue;
+    return outFlags;
+  }
+  const start = range.start;
+  const end = range.end;
+  const outFlags = new Array(count);
+  for (let i = 0; i < count; i += 1) outFlags[i] = i >= start && i < end;
+  return outFlags;
 }
 
 // M871: merge consecutive selected glyphs into layout-space highlight segments
@@ -2090,24 +2087,27 @@ export function selectionFlagsForRun(run, node) {
 export function selectionSegmentsForRun(run, flags) {
   const glyphs = run && Array.isArray(run.glyphs) ? run.glyphs : [];
   const segments = [];
-  glyphs.forEach((glyph, i) => {
-    if (!flags || !flags[i]) return;
+  if (!flags) return segments;
+  for (let i = 0; i < glyphs.length; i += 1) {
+    if (!flags[i] || !(i in glyphs)) continue;
+    const glyph = glyphs[i];
+    const rect = glyph.rect;
     const last = segments.length > 0 ? segments[segments.length - 1] : null;
     if (last && last.end === i - 1
-      && Math.abs(last.rect.y - glyph.rect.y) <= TEXT_PAINT_EPS
-      && Math.abs(last.rect.h - glyph.rect.h) <= TEXT_PAINT_EPS) {
-      const maxX = Math.max(last.rect.x + last.rect.w, glyph.rect.x + glyph.rect.w);
-      last.rect.x = Math.min(last.rect.x, glyph.rect.x);
+      && Math.abs(last.rect.y - rect.y) <= TEXT_PAINT_EPS
+      && Math.abs(last.rect.h - rect.h) <= TEXT_PAINT_EPS) {
+      const maxX = Math.max(last.rect.x + last.rect.w, rect.x + rect.w);
+      last.rect.x = Math.min(last.rect.x, rect.x);
       last.rect.w = maxX - last.rect.x;
       last.end = i;
     } else {
       segments.push({
-        rect: { x: glyph.rect.x, y: glyph.rect.y, w: glyph.rect.w, h: glyph.rect.h },
+        rect: { x: rect.x, y: rect.y, w: rect.w, h: rect.h },
         start: i,
         end: i,
       });
     }
-  });
+  }
   return segments;
 }
 
@@ -2288,19 +2288,21 @@ export function normalizeTextStrokeRecord(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) return null;
   let width = 0;
   try {
-    width = Number(raw.width !== undefined ? raw.width : raw.widthPx);
+    const wRaw = raw.width;
+    const wVal = wRaw !== undefined ? wRaw : raw.widthPx;
+    width = typeof wVal === 'number' ? wVal : Number(wVal);
   } catch (_e) {
     return null;
   }
-  if (!Number.isFinite(width) || width <= 0) return null;
+  if (!(width > 0) || !Number.isFinite(width)) return null;
   let color = null;
   try {
-    color = normalizeColor4(raw.color !== undefined ? raw.color : raw.strokeColor, null);
+    const colorRaw = raw.color;
+    color = normalizeColor4(colorRaw !== undefined ? colorRaw : raw.strokeColor, null);
   } catch (_e) {
     return null;
   }
-  if (!color) return null;
-  if (color[3] <= 0) return null;
+  if (!color || color[3] <= 0) return null;
   return { width, color };
 }
 
@@ -2316,23 +2318,34 @@ export function normalizeTransformOriginRecord(raw) {
     // Bare CSS origin shorthand ('left top', 'center', 'top', '10px 20%', ...): split positional
     // tokens; a lone top/bottom keyword names Y with X centered (air-input grammar), a lone other
     // token names X with Y centered. Tokens are axis-validated at resolve time.
-    const tokens = raw.trim().split(WS_COMMA_SPLIT_RE).filter((t) => t !== '');
-    if (tokens.length === 0 || tokens.length > 3) return null;
-    const low = tokens.map((t) => t.toLowerCase());
-    const isYKeyword = (t) => t === 'top' || t === 'bottom';
-    if (tokens.length === 1) {
-      return isYKeyword(low[0])
-        ? { x: '50%', y: tokens[0] }
-        : { x: tokens[0], y: '50%' };
+    const rawTokens = raw.trim().split(WS_COMMA_SPLIT_RE);
+    let n = 0;
+    for (let i = 0; i < rawTokens.length; i += 1) {
+      if (rawTokens[i] !== '') rawTokens[n++] = rawTokens[i];
     }
-    if (isYKeyword(low[0]) && !isYKeyword(low[1])) {
-      return { x: tokens[1], y: tokens[0] };
+    rawTokens.length = n;
+    if (n === 0 || n > 3) return null;
+    const t0 = rawTokens[0];
+    if (n === 1) {
+      const l0 = t0.toLowerCase();
+      return l0 === 'top' || l0 === 'bottom'
+        ? { x: '50%', y: t0 }
+        : { x: t0, y: '50%' };
     }
-    const isXKeyword = (t) => t === 'left' || t === 'right';
-    if (isXKeyword(low[1]) && !isXKeyword(low[0])) {
-      return { x: tokens[1], y: tokens[0] };
+    const t1 = rawTokens[1];
+    const l0 = t0.toLowerCase();
+    const l1 = t1.toLowerCase();
+    const y0 = l0 === 'top' || l0 === 'bottom';
+    const y1 = l1 === 'top' || l1 === 'bottom';
+    if (y0 && !y1) {
+      return { x: t1, y: t0 };
     }
-    return { x: tokens[0], y: tokens[1] };
+    const x0 = l0 === 'left' || l0 === 'right';
+    const x1 = l1 === 'left' || l1 === 'right';
+    if (x1 && !x0) {
+      return { x: t1, y: t0 };
+    }
+    return { x: t0, y: t1 };
   }
   if (!raw || typeof raw !== 'object') return null;
   let x;
@@ -2407,7 +2420,8 @@ export function normalizeTextFillColor(value) {
 }
 
 function selectBoxField(source, camel, kebab) {
-  return source[camel] !== undefined ? source[camel] : source[kebab];
+  const camelVal = source[camel];
+  return camelVal !== undefined ? camelVal : source[kebab];
 }
 
 export function normalizeBoxExtras(raw, options) {
@@ -2435,6 +2449,14 @@ export function normalizeBoxExtras(raw, options) {
   const fontVariantNumericRaw = skipFontVariantNumeric ? null : selectBoxField(raw, 'fontVariantNumeric', 'font_variant_numeric');
   const backgroundLayersRaw = skipBackgroundLayers ? null : selectBoxField(raw, 'backgroundLayers', 'background_layers');
   const transformOriginRaw = selectBoxField(raw, 'transformOrigin', 'transform_origin');
+  const clipPathRaw = raw.clipPath;
+  const backdropRaw = raw.backdropFilter !== undefined ? raw.backdropFilter : raw.backdrop_filter;
+  const filterRaw = skipFilter ? null : raw.filter;
+  const animationRaw = skipAnimation ? null : raw.animation;
+  const transitionRaw = skipTransition ? null : raw.transition;
+  const backgroundClipRaw = selectBoxField(raw, 'backgroundClip', 'background_clip');
+  const textFillRaw = skipTextFillColor ? undefined : selectBoxField(raw, 'textFillColor', 'text_fill_color');
+  const textStrokeRaw = skipTextStroke ? undefined : selectBoxField(raw, 'textStroke', 'text_stroke');
 
   let fontVariantNumeric = null;
   if (!skipFontVariantNumeric && Array.isArray(fontVariantNumericRaw)) {
@@ -2444,31 +2466,25 @@ export function normalizeBoxExtras(raw, options) {
       if (typeof keyword === 'string') fontVariantNumeric.push(keyword);
     }
   }
-  const clipPathRaw = raw.clipPath;
-  const backdropRaw = raw.backdropFilter !== undefined ? raw.backdropFilter : raw.backdrop_filter;
   return {
     objectFit: skipObjectFit ? null : normalizeObjectFit(objectFitRaw),
     objectPosition: skipObjectPosition
       ? null
       : (objectPositionRaw !== undefined && objectPositionRaw !== null ? cloneExtraValue(objectPositionRaw) : null),
     clipPath: !skipClipPath && clipPathRaw && typeof clipPathRaw === 'object' && !Array.isArray(clipPathRaw) ? cloneExtraValue(clipPathRaw) : null,
-    filter: skipFilter ? [] : normalizeFilterChain(raw.filter),
+    filter: skipFilter ? [] : normalizeFilterChain(filterRaw),
     backdropFilter: skipBackdropFilter ? [] : normalizeFilterChain(backdropRaw),
     fontVariantNumeric,
-    animation: !skipAnimation && typeof raw.animation === 'string' ? raw.animation : null,
-    transition: !skipTransition && typeof raw.transition === 'string' ? raw.transition : null,
+    animation: typeof animationRaw === 'string' ? animationRaw : null,
+    transition: typeof transitionRaw === 'string' ? transitionRaw : null,
     backgroundLayers: !skipBackgroundLayers && Array.isArray(backgroundLayersRaw) ? cloneExtraValue(backgroundLayersRaw) : null,
     // M791-R2: no `textGradient` key here. The strict contracts validator does not declare a
     // BoxExtras field by that name, so emitting it (cloned or null) breaks strict validation of
     // legitimate normalized output (M775). The clipped-text glyph fill still resolves an explicit
     // record from the raw extras via mergeBoxExtrasFields below; only the normalized record omits it.
-    backgroundClip: normalizeBackgroundClip(selectBoxField(raw, 'backgroundClip', 'background_clip')),
-    textFillColor: skipTextFillColor
-      ? null
-      : normalizeTextFillColor(selectBoxField(raw, 'textFillColor', 'text_fill_color')),
-    textStroke: skipTextStroke
-      ? null
-      : normalizeTextStrokeRecord(selectBoxField(raw, 'textStroke', 'text_stroke')),
+    backgroundClip: normalizeBackgroundClip(backgroundClipRaw),
+    textFillColor: skipTextFillColor ? null : normalizeTextFillColor(textFillRaw),
+    textStroke: skipTextStroke ? null : normalizeTextStrokeRecord(textStrokeRaw),
     // M850: the strict BoxExtras contract declares no textOverflow/textDecoration field,
     // so the normalized record never emits them (like textGradient); mergeBoxExtrasFields
     // reads both raw from extras instead.
@@ -2584,9 +2600,11 @@ function mergeBoxExtrasFields(explicit, extras, options) {
   // no longer carries `textGradient` (undeclared in the strict contracts validator); only plain-object
   // records are accepted, matching explicitBoxFieldsFromStyle.
   let textGradientSource = explicit.textGradient !== undefined ? explicit.textGradient : null;
-  if (textGradientSource === null && extras && typeof extras === 'object' && !Array.isArray(extras)
-    && extras.textGradient && typeof extras.textGradient === 'object' && !Array.isArray(extras.textGradient)) {
-    textGradientSource = cloneExtraValue(extras.textGradient);
+  if (textGradientSource === null && extras && typeof extras === 'object' && !Array.isArray(extras)) {
+    const rawTextGradient = extras.textGradient;
+    if (rawTextGradient && typeof rawTextGradient === 'object' && !Array.isArray(rawTextGradient)) {
+      textGradientSource = cloneExtraValue(rawTextGradient);
+    }
   }
   let textStroke = !skipTextStroke && explicit.textStroke !== undefined ? explicit.textStroke : null;
   if (!skipTextStroke && textStroke === null && box && box.textStroke) textStroke = box.textStroke;
@@ -2758,26 +2776,25 @@ const EMPTY_EXPLICIT_BOX_FIELDS = {
 
 function normalizeNonNegativeSides4(value) {
   if (typeof value === 'number') {
-    const v = Math.max(0, finiteOr(value, 0));
+    const v = value > 0 && Number.isFinite(value) ? value : 0;
     return [v, v, v, v];
   }
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
     const len = value.length;
     if (len >= 4) {
-      return [
-        Math.max(0, finiteOr(Number(value[0]), 0)),
-        Math.max(0, finiteOr(Number(value[1]), 0)),
-        Math.max(0, finiteOr(Number(value[2]), 0)),
-        Math.max(0, finiteOr(Number(value[3]), 0)),
-      ];
+      let a = Number(value[0]); a = a > 0 && Number.isFinite(a) ? a : 0;
+      let b = Number(value[1]); b = b > 0 && Number.isFinite(b) ? b : 0;
+      let c = Number(value[2]); c = c > 0 && Number.isFinite(c) ? c : 0;
+      let d = Number(value[3]); d = d > 0 && Number.isFinite(d) ? d : 0;
+      return [a, b, c, d];
     }
     if (len === 2) {
-      const a = Math.max(0, finiteOr(Number(value[0]), 0));
-      const b = Math.max(0, finiteOr(Number(value[1]), 0));
+      let a = Number(value[0]); a = a > 0 && Number.isFinite(a) ? a : 0;
+      let b = Number(value[1]); b = b > 0 && Number.isFinite(b) ? b : 0;
       return [a, b, a, b];
     }
     if (len === 1) {
-      const a = Math.max(0, finiteOr(Number(value[0]), 0));
+      let a = Number(value[0]); a = a > 0 && Number.isFinite(a) ? a : 0;
       return [a, a, a, a];
     }
   }
@@ -2971,29 +2988,31 @@ export function normalizeStyle(raw, sideTables, extras, v2) {
     return mergeV2ClipGeometry(normalizeStyleRecordV2Only(v2ctx), extras);
   }
   const s = raw;
-  const borderWidths = normalizeNonNegativeSides4(
-    s.borderWidths !== undefined
-      ? s.borderWidths
-      : (s.borderWidth !== undefined
-        ? s.borderWidth
-        : (s.borderWidthTop === undefined && s.borderWidthRight === undefined && s.borderWidthBottom === undefined && s.borderWidthLeft === undefined
-          ? undefined
-          : [s.borderWidthTop, s.borderWidthRight, s.borderWidthBottom, s.borderWidthLeft])),
-  );
+  const bwField = s.borderWidths;
+  const bwScalar = s.borderWidth;
+  let bwInput = bwField !== undefined ? bwField : bwScalar;
+  if (bwInput === undefined) {
+    const t = s.borderWidthTop, r = s.borderWidthRight, b = s.borderWidthBottom, l = s.borderWidthLeft;
+    bwInput = t === undefined && r === undefined && b === undefined && l === undefined ? undefined : [t, r, b, l];
+  }
+  const borderWidths = normalizeNonNegativeSides4(bwInput);
   const borderWidth = Math.max(borderWidths[0], borderWidths[1], borderWidths[2], borderWidths[3]);
   const borderStyle = s.borderStyle !== undefined
     ? enumFrom(s.borderStyle, BORDER_STYLE_BY_NAME, BORDER_STYLE.NONE)
     : (borderWidth > 0 ? BORDER_STYLE.SOLID : BORDER_STYLE.NONE);
   let transform = null;
   let transformRef = null;
-  if (s.transform !== undefined && s.transform !== null) {
-    transform = matrixRecordCoeffs(s.transform) ? s.transform : normalizeMatrix(s.transform);
-    if (!transform && typeof s.transform === 'number') transformRef = refValue(s.transform);
+  const transformInput = s.transform;
+  if (transformInput !== undefined && transformInput !== null) {
+    transform = matrixRecordCoeffs(transformInput) ? transformInput : normalizeMatrix(transformInput);
+    if (!transform && typeof transformInput === 'number') transformRef = refValue(transformInput);
   }
-  if (s.transformRef !== undefined && s.transformRef !== null) {
-    transformRef = refValue(s.transformRef);
+  const transformRefInput = s.transformRef;
+  if (transformRefInput !== undefined && transformRefInput !== null) {
+    transformRef = refValue(transformRefInput);
   }
-  const shadowRef = s.shadowRef !== undefined ? refValue(s.shadowRef) : refValue(s.shadow);
+  const shadowRefInput = s.shadowRef;
+  const shadowRef = shadowRefInput !== undefined ? refValue(shadowRefInput) : refValue(s.shadow);
   const gradRef = s.gradRef !== undefined
     ? refValue(s.gradRef)
     : (s.gradientRef !== undefined ? refValue(s.gradientRef) : (s.gradient !== undefined ? refValue(s.gradient) : refValue(s.backgroundGradient)));
@@ -3014,8 +3033,15 @@ export function normalizeStyle(raw, sideTables, extras, v2) {
   // Prefer complete family-list fields over the single-name `fontFamily` compat field: pre-normalized
   // styles carry `fontFamily` (first name) together with `fontFamilyList` / `fontFamilyCss`, and a second
   // normalization pass must not truncate the list back to the first family.
-  if (Array.isArray(s.fontFamilyList)) {
-    const names = s.fontFamilyList.filter((name) => typeof name === 'string' && name.trim() !== '').map((name) => name.trim());
+  const fontFamilyListRaw = s.fontFamilyList;
+  if (Array.isArray(fontFamilyListRaw)) {
+    const names = [];
+    for (let i = 0; i < fontFamilyListRaw.length; i += 1) {
+      const name = fontFamilyListRaw[i];
+      if (typeof name !== 'string') continue;
+      const trimmed = name.trim();
+      if (trimmed !== '') names.push(trimmed);
+    }
     if (names.length > 0) plainList = names;
   }
   if (plainList === null && typeof s.fontFamilyCss === 'string') {
@@ -3036,6 +3062,13 @@ export function normalizeStyle(raw, sideTables, extras, v2) {
   const ownRadiusRaw = radiusRawFromStyleFields(s);
   const radiusRaw = ownRadiusRaw !== null ? ownRadiusRaw : radiusRawFromStyleFields(extras);
   const textShadowRef = textShadowRefOf(s, shadowRef, sideTables);
+  const pwField = s.paddingWidths;
+  const pwScalar = s.padding;
+  let paddingInput = pwField !== undefined ? pwField : pwScalar;
+  if (paddingInput === undefined) {
+    const t = s.paddingTop, r = s.paddingRight, b = s.paddingBottom, l = s.paddingLeft;
+    paddingInput = t === undefined && r === undefined && b === undefined && l === undefined ? undefined : [t, r, b, l];
+  }
   const out = {
     bgColor: normalizeColor4(s.bgColor !== undefined ? s.bgColor : (s.backgroundColor !== undefined ? s.backgroundColor : s.background), [0, 0, 0, 0]),
     color: normalizeColor4(s.color !== undefined ? s.color : s.textColor, DEFAULT_COLOR),
@@ -3096,15 +3129,7 @@ export function normalizeStyle(raw, sideTables, extras, v2) {
     textDecoration: boxFields.textDecoration,
     selectionStyle: boxFields.selectionStyle,
     transformOrigin: boxFields.transformOrigin,
-    paddingWidths: normalizeNonNegativeSides4(
-      s.paddingWidths !== undefined
-        ? s.paddingWidths
-        : (s.padding !== undefined
-          ? s.padding
-          : (s.paddingTop === undefined && s.paddingRight === undefined && s.paddingBottom === undefined && s.paddingLeft === undefined
-            ? undefined
-            : [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft])),
-    ),
+    paddingWidths: normalizeNonNegativeSides4(paddingInput),
     whiteSpace: boxFields.whiteSpace !== null ? boxFields.whiteSpace : enumKeyName(s.whiteSpace, WHITE_SPACE, 'normal'),
     wordBreak: boxFields.wordBreak !== null ? boxFields.wordBreak : 'normal',
     overflowWrap: boxFields.overflowWrap !== null ? boxFields.overflowWrap : 'normal',
@@ -3672,10 +3697,14 @@ function normalizeGlyph(raw) {
   const rawRect = raw.rect;
   let rect = rawRect ? normalizeRect(rawRect) : null;
   if (!rect) {
-    const x = raw.x !== undefined ? raw.x : raw.left;
-    const y = raw.y !== undefined ? raw.y : raw.top;
-    const w = raw.width !== undefined ? raw.width : raw.w;
-    const h = raw.height !== undefined ? raw.height : raw.h;
+    const xRaw = raw.x;
+    const yRaw = raw.y;
+    const widthRaw = raw.width;
+    const heightRaw = raw.height;
+    const x = xRaw !== undefined ? xRaw : raw.left;
+    const y = yRaw !== undefined ? yRaw : raw.top;
+    const w = widthRaw !== undefined ? widthRaw : raw.w;
+    const h = heightRaw !== undefined ? heightRaw : raw.h;
     const nx = Number(x);
     const ny = Number(y);
     const nw = Number(w);
@@ -3685,27 +3714,34 @@ function normalizeGlyph(raw) {
     }
   }
   if (!rect || rect.w <= 0 || rect.h <= 0) return null;
-  // M514 emitGlyphQuads quads expose { u0, v0, u1, v1, pageIndex } (pageIndex non-enumerable) with no `uvs`/`rect`.
-  const uvRaw = firstDefined4(raw.uvs, raw.glyphUvs, raw.uvRect, raw.uv);
+  const uvA = raw.uvs;
+  const uvRaw = firstDefined4(uvA, raw.glyphUvs, raw.uvRect, raw.uv);
   let uvs = uvRaw !== null ? normalizeUv(uvRaw) : null;
-  if (!uvs && raw.u0 !== undefined) {
-    const u0 = Number(raw.u0);
-    const v0 = Number(raw.v0);
-    const u1 = Number(raw.u1);
-    const v1 = Number(raw.v1);
-    if (Number.isFinite(u0) && Number.isFinite(v0) && Number.isFinite(u1) && Number.isFinite(v1)) {
-      uvs = [u0, v0, u1, v1];
+  if (!uvs) {
+    const u0Raw = raw.u0;
+    if (u0Raw !== undefined) {
+      const u0 = Number(u0Raw);
+      const v0 = Number(raw.v0);
+      const u1 = Number(raw.u1);
+      const v1 = Number(raw.v1);
+      if (Number.isFinite(u0) && Number.isFinite(v0) && Number.isFinite(u1) && Number.isFinite(v1)) {
+        uvs = [u0, v0, u1, v1];
+      }
     }
   }
   const textureRef = firstDefined5(raw.textureRef, raw.page, raw.atlasPage, raw.texPage, raw.pageIndex);
-  // M1439: preserve the glyph's code point (M514 quads carry non-enumerable `codePoint`, legacy
-  // records may use `cp` / `char` / `charCode`) so paint can recognize a real U+2026 glyph.
-  const rawCodePoint = raw.codePoint !== undefined ? raw.codePoint : raw.cp;
+  const codePointRaw = raw.codePoint;
+  const rawCodePoint = codePointRaw !== undefined ? codePointRaw : raw.cp;
   let codePoint;
   if (typeof rawCodePoint === 'number' && Number.isFinite(rawCodePoint)) codePoint = rawCodePoint;
-  else if (typeof rawCodePoint === 'string' && rawCodePoint.length > 0 && Number.isFinite(Number(rawCodePoint))) codePoint = Number(rawCodePoint);
-  const char = typeof raw.char === 'string' && raw.char.length > 0 ? raw.char : undefined;
-  const charCode = typeof raw.charCode === 'number' && Number.isFinite(raw.charCode) ? raw.charCode : undefined;
+  else if (typeof rawCodePoint === 'string' && rawCodePoint.length > 0) {
+    const parsedCp = Number(rawCodePoint);
+    if (Number.isFinite(parsedCp)) codePoint = parsedCp;
+  }
+  const charRaw = raw.char;
+  const char = typeof charRaw === 'string' && charRaw.length > 0 ? charRaw : undefined;
+  const charCodeRaw = raw.charCode;
+  const charCode = typeof charCodeRaw === 'number' && Number.isFinite(charCodeRaw) ? charCodeRaw : undefined;
   const out = {
     rect,
     uvs,
@@ -3713,10 +3749,7 @@ function normalizeGlyph(raw) {
     color: normalizeColor4(raw.color, null),
     textFillColor: normalizeTextFillColor(raw.textFillColor),
     textStroke: normalizeTextStrokeRecord(raw.textStroke),
-    // M850: raw decoration declaration (shorthand/record/longhand fields), resolved at
-    // paint time against the effective font size; undefined = not declared on this glyph.
     textDecoration: textDecorationSourceValue(raw),
-    // M871: declared selected flag (undefined when the glyph declares nothing).
     selection: selectionFlagOf(raw),
   };
   if (codePoint !== undefined) out.codePoint = codePoint;
@@ -3730,11 +3763,12 @@ function boundsOfGlyphs(glyphs) {
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
-  for (const g of glyphs) {
-    minX = Math.min(minX, g.rect.x);
-    minY = Math.min(minY, g.rect.y);
-    maxX = Math.max(maxX, g.rect.x + g.rect.w);
-    maxY = Math.max(maxY, g.rect.y + g.rect.h);
+  for (let i = 0; i < glyphs.length; i += 1) {
+    const r = glyphs[i].rect;
+    minX = Math.min(minX, r.x);
+    minY = Math.min(minY, r.y);
+    maxX = Math.max(maxX, r.x + r.w);
+    maxY = Math.max(maxY, r.y + r.h);
   }
   if (!Number.isFinite(minX) || !Number.isFinite(minY) || maxX <= minX || maxY <= minY) return null;
   return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
@@ -3761,11 +3795,24 @@ function isWhitespaceCodePoint(cp) {
   return cp === 9 || cp === 10 || cp === 13 || cp === 32 || cp === 0xa0;
 }
 
+function normalizeUvFromU0(g) {
+  const u0Raw = g.u0;
+  if (u0Raw === undefined) return null;
+  const u0 = Number(u0Raw);
+  const v0 = Number(g.v0);
+  const u1 = Number(g.u1);
+  const v1 = Number(g.v1);
+  return Number.isFinite(u0) && Number.isFinite(v0) && Number.isFinite(u1) && Number.isFinite(v1)
+    ? [u0, v0, u1, v1]
+    : null;
+}
+
 function textRunsFromLayoutLines(node, raw, fallbackRect) {
   const lines = raw.lines;
   const originX = fallbackRect ? fallbackRect.x : 0;
   const originY = fallbackRect ? fallbackRect.y : 0;
-  const rawRect = raw.rect && typeof raw.rect === 'object' ? raw.rect : null;
+  const rawRectRaw = raw.rect;
+  const rawRect = rawRectRaw && typeof rawRectRaw === 'object' ? rawRectRaw : null;
   const rawWidth = finiteOr(raw.width, rawRect ? finiteOr(rawRect.width, 0) : 0);
   const rawHeight = finiteOr(raw.height, rawRect ? finiteOr(rawRect.height, 0) : 0);
   const boxWidth = fallbackRect && fallbackRect.w > 0 ? fallbackRect.w : rawWidth;
@@ -3773,14 +3820,9 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
   const rawPageRef = firstDefined5(raw.textureRef, raw.page, raw.atlasPage, raw.texPage, raw.pageIndex);
   const glyphs = [];
   let unpaintable = 0;
-  // M871: collect every line's selection declaration so it survives the
-  // flattening into the single returned run: per-glyph flags ride on the
-  // normalized glyphs verbatim (see below), while a line-level range is
-  // re-based by the number of *surviving* glyphs already flattened (the
-  // range indices count paintable glyphs of that line, preceding lines in
-  // flattened order) and later lines' ranges are shifted forward likewise.
+  const lineCount = lines.length;
   let siblingLineHeight = 0;
-  for (let i = 0; i < lines.length; i += 1) {
+  for (let i = 0; i < lineCount; i += 1) {
     const candidate = lines[i];
     if (!candidate || typeof candidate !== 'object') continue;
     const candidateHeight = finiteOr(candidate.height, 0);
@@ -3788,67 +3830,88 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
   }
   const fallbackLineHeight = boxHeight > 0 ? boxHeight : siblingLineHeight;
   const lineRanges = [];
-  for (let li = 0; li < lines.length; li += 1) {
+  for (let li = 0; li < lineCount; li += 1) {
     const line = lines[li];
-    if (!line || typeof line !== 'object' || !Array.isArray(line.glyphs)) continue;
+    if (!line || typeof line !== 'object') continue;
+    const lineGlyphs = line.glyphs;
+    if (!Array.isArray(lineGlyphs)) continue;
     const lineYRaw = line.y;
     const lineY = typeof lineYRaw === 'number' && Number.isFinite(lineYRaw) ? lineYRaw : finiteOr(line.lineTop, 0);
-    const lineHeight = Math.max(0, finiteOr(line.height, boxHeight));
+    const lineHeightRaw = finiteOr(line.height, boxHeight);
+    const lineHeight = lineHeightRaw > 0 ? lineHeightRaw : 0;
     const linePageRef = firstDefined6(line.textureRef, line.page, line.atlasPage, line.texPage, line.pageIndex, rawPageRef);
-    const lineSelRaw = line.selectionRange ?? line.selectedRange ?? line.selection;
+    const selRangeRaw = line.selectionRange;
+    const selSelectedRaw = selRangeRaw !== undefined && selRangeRaw !== null ? null : line.selectedRange;
+    const lineSelRaw = selRangeRaw !== undefined && selRangeRaw !== null
+      ? selRangeRaw
+      : (selSelectedRaw !== undefined && selSelectedRaw !== null ? selSelectedRaw : line.selection);
     const lineSelection = selectionRangeFromValue(lineSelRaw);
     const lineBase = glyphs.length;
-    const lineGlyphs = line.glyphs;
-    let lineSurvivors = 0;
-    for (let gi = 0; gi < lineGlyphs.length; gi += 1) {
+    const lineGlyphCount = lineGlyphs.length;
+    const hasLineHeight = lineHeight > 0;
+    for (let gi = 0; gi < lineGlyphCount; gi += 1) {
       const g = lineGlyphs[gi];
       if (!g || typeof g !== 'object') continue;
       if (g.hidden === true || g.collapsed === true) continue;
-      const cp = glyphCodePointOf(g);
+      const gChar = g.char;
+      const cpCode = g.codePoint;
+      const cp = cpCode !== undefined && cpCode !== null
+        ? cpCode
+        : (typeof gChar === 'string' && gChar.length > 0 ? gChar.codePointAt(0) : undefined);
       if (cp === 10 || cp === 13) continue;
-      const gxRaw = g.x !== undefined ? g.x : g.penX;
-      const gx = typeof gxRaw === 'number' && Number.isFinite(gxRaw) ? gxRaw : 0;
-      const advance = g.advancePx !== undefined
-        ? g.advancePx
-        : (g.advance !== undefined ? g.advance : (g.w !== undefined ? g.w : g.width));
+      const gxRaw = g.x;
+      const gxVal = gxRaw !== undefined ? gxRaw : g.penX;
+      const gx = typeof gxVal === 'number' && Number.isFinite(gxVal) ? gxVal : 0;
+      const advancePxRaw = g.advancePx;
+      const advanceRaw = advancePxRaw !== undefined ? advancePxRaw : g.advance;
+      const advance = advanceRaw !== undefined
+        ? advanceRaw
+        : (g.w !== undefined ? g.w : g.width);
       const w = typeof advance === 'number' && Number.isFinite(advance) ? advance : 0;
-      const ghRaw = g.h !== undefined ? g.h : g.height;
-      const glyphHeight = typeof ghRaw === 'number' && Number.isFinite(ghRaw) ? ghRaw : 0;
-      const resolvedLineHeight = lineHeight > 0
-        ? lineHeight
-        : (glyphHeight > 0 ? glyphHeight : fallbackLineHeight);
-      if (!(w > 0) || !(resolvedLineHeight > 0)) continue;
+      if (!(w > 0)) continue;
+      let resolvedLineHeight;
+      if (hasLineHeight) {
+        resolvedLineHeight = lineHeight;
+      } else {
+        const ghRaw = g.h;
+        const ghVal = ghRaw !== undefined ? ghRaw : g.height;
+        const glyphHeight = typeof ghVal === 'number' && Number.isFinite(ghVal) ? ghVal : 0;
+        resolvedLineHeight = glyphHeight > 0 ? glyphHeight : fallbackLineHeight;
+        if (!(resolvedLineHeight > 0)) continue;
+      }
       const uvsRaw = firstDefined4(g.uvs, g.glyphUvs, g.uvRect, g.uv);
       const pageRef = firstDefined6(g.textureRef, g.page, g.atlasPage, g.texPage, g.pageIndex, linePageRef);
-      // M871: carry the glyph's declared selection flag through normalization
-      // (scalar flag only — a range-shaped `selection` resolves as the
-      // line/run range, never as a whole-glyph/per-glyph truth).
       const glyphFlag = selectionFlagOf(g);
-      const source = {
-        x: originX + gx,
-        y: originY + lineY,
-        width: w,
-        height: resolvedLineHeight,
-        textureRef: pageRef,
-        color: g.color,
-      };
-      if (uvsRaw !== null) source.uvs = uvsRaw;
-      else if (g.u0 !== undefined) {
-        source.u0 = g.u0;
-        source.v0 = g.v0;
-        source.u1 = g.u1;
-        source.v1 = g.v1;
+      const nx = Number(originX + gx);
+      const ny = Number(originY + lineY);
+      let rect = null;
+      if (Number.isFinite(nx) && Number.isFinite(ny)) rect = { x: nx, y: ny, w, h: resolvedLineHeight };
+      if (!rect) continue;
+      const uvs = uvsRaw !== null ? normalizeUv(uvsRaw) : normalizeUvFromU0(g);
+      let codePoint;
+
+      if (typeof cp === 'number' && Number.isFinite(cp)) codePoint = cp;
+      else if (typeof cp === 'string' && cp.length > 0) {
+        const parsedCp = Number(cp);
+        if (Number.isFinite(parsedCp)) codePoint = parsedCp;
       }
-      if (cp !== undefined) source.codePoint = cp;
-      if (typeof g.char === 'string' && g.char.length > 0) source.char = g.char;
-      if (glyphFlag !== undefined) source.selected = glyphFlag;
-      const normalized = normalizeGlyph(source);
-      if (!normalized) continue;
-      const hasUvs = Array.isArray(normalized.uvs) && normalized.uvs.length === 4;
-      const hasPage = typeof normalized.textureRef === 'number' && Number.isFinite(normalized.textureRef) && normalized.textureRef >= 0;
+      const char = typeof gChar === 'string' && gChar.length > 0 ? gChar : undefined;
+      const normalized = {
+        rect,
+        uvs,
+        textureRef: pageRef,
+        color: normalizeColor4(g.color, null),
+        textFillColor: null,
+        textStroke: null,
+        textDecoration: undefined,
+        selection: glyphFlag,
+      };
+      if (codePoint !== undefined) normalized.codePoint = codePoint;
+      if (char !== undefined) normalized.char = char;
+      const hasUvs = uvs !== null;
+      const hasPage = typeof pageRef === 'number' && Number.isFinite(pageRef) && pageRef >= 0;
       if (hasUvs && hasPage) {
         glyphs.push(normalized);
-        lineSurvivors += 1;
       } else if (cp === undefined || !isWhitespaceCodePoint(cp)) {
         unpaintable += 1;
       }
@@ -3864,21 +3927,19 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
     throw createGlyphsUnavailableError(`${unpaintable} visible text glyph(s) have no explicit atlas UVs/texture page; supply emitGlyphQuads with a glyph atlas or explicit UV/page glyphs`);
   }
   if (glyphs.length === 0) return [];
-  const text = typeof raw.visualText === 'string'
-    ? raw.visualText
-    : (typeof raw.text === 'string' ? raw.text : (typeof node.textContent === 'string' ? node.textContent : ''));
+  const visualTextRaw = raw.visualText;
+  const rawTextValue = visualTextRaw !== undefined ? visualTextRaw : raw.text;
+  const text = typeof visualTextRaw === 'string'
+    ? visualTextRaw
+    : (typeof rawTextValue === 'string' ? rawTextValue : (typeof node.textContent === 'string' ? node.textContent : ''));
   const bounds = boundsOfGlyphs(glyphs);
   const width = boxWidth > 0 ? boxWidth : (bounds ? bounds.w : 1);
   const height = boxHeight > 0 ? boxHeight : (bounds ? bounds.h : 1);
-  const resultSelection = runSelectionFields(raw);
-  // M871: a multi-line result has no single run range — carry every line's
-  // re-based range so paint can resolve them all against the flattened glyphs.
-  // A top-level range still applies as-is; per-glyph flags (any declared)
-  // win over all ranges at paint time, mirroring the `runs` path.
+  const resultSelection = selectionInfoOf(raw);
   let selectionRanges = null;
   if (lineRanges.length > 0) {
     selectionRanges = [];
-    if (resultSelection.selectionRange) selectionRanges.push(resultSelection.selectionRange);
+    if (resultSelection.range) selectionRanges.push(resultSelection.range);
     for (let i = 0; i < lineRanges.length; i += 1) selectionRanges.push(lineRanges[i]);
   }
   const run = {
@@ -3890,33 +3951,19 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
     textureRef: rawPageRef,
     textFillColor: normalizeTextFillColor(raw.textFillColor),
     textStroke: normalizeTextStrokeRecord(raw.textStroke),
-    // M850: raw decoration declaration at the lines-result level.
     textDecoration: textDecorationSourceValue(raw),
   };
-  // M871: run-level selection range / flag at the lines-result level.
-  if (resultSelection.selectionRange) run.selectionRange = resultSelection.selectionRange;
-  if (resultSelection.selection !== undefined) run.selection = resultSelection.selection;
+  if (resultSelection.range) run.selectionRange = resultSelection.range;
+  if (resultSelection.flag !== undefined) run.selection = resultSelection.flag;
   if (selectionRanges) run.selectionRanges = selectionRanges;
   return [run];
 }
 
-// M871: the run-level selection declaration for one raw run record, in the
-// normalized shape paint resolves: the parsed range when one is declared
-// (via `selectionRange` / `selectedRange` / a range-valued `selection`), else
-// the declared scalar `selection` flag. A range `selection` must never be
-// re-stamped as a `selection: true` run flag (that would select the whole run).
-function runSelectionFields(raw) {
-  const info = selectionInfoOf(raw);
-  return {
-    ...(info.range ? { selectionRange: info.range } : null),
-    ...(info.flag !== undefined ? { selection: info.flag } : null),
-  };
-}
-
 export function normalizeTextRuns(node, raw, fallbackRect) {
   if (raw === null || raw === undefined) return [];
-  if (typeof raw === 'object' && !Array.isArray(raw) && Array.isArray(raw.lines)) {
-    return textRunsFromLayoutLines(node, raw, fallbackRect);
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    const topLines = raw.lines;
+    if (Array.isArray(topLines)) return textRunsFromLayoutLines(node, raw, fallbackRect);
   }
   let runList;
   if (Array.isArray(raw)) {
@@ -3932,7 +3979,8 @@ export function normalizeTextRuns(node, raw, fallbackRect) {
   } else if (typeof raw === 'string') {
     runList = [{ text: raw }];
   } else if (typeof raw === 'object') {
-    if (Array.isArray(raw.runs)) runList = raw.runs;
+    const rawRuns = raw.runs;
+    if (Array.isArray(rawRuns)) runList = rawRuns;
     else runList = [raw];
   } else {
     return [];
@@ -3945,29 +3993,31 @@ export function normalizeTextRuns(node, raw, fallbackRect) {
     if (!run || typeof run !== 'object') continue;
     const glyphs = [];
     let lineSelectionRanges = null;
-    if (Array.isArray(run.glyphs)) {
-      const rawGlyphs = run.glyphs;
-      for (let gi = 0; gi < rawGlyphs.length; gi += 1) {
-        const g = normalizeGlyph(rawGlyphs[gi]);
+    const runGlyphs = run.glyphs;
+    if (Array.isArray(runGlyphs)) {
+      for (let gi = 0; gi < runGlyphs.length; gi += 1) {
+        const g = normalizeGlyph(runGlyphs[gi]);
         if (g) glyphs.push(g);
       }
     }
-    if (glyphs.length === 0 && Array.isArray(run.lines)) {
-      // A run may carry layout lines instead of flat glyphs; flatten them with
-      // the top-level lines normalization while keeping this run's own fields.
-      const lineRuns = textRunsFromLayoutLines(node, { ...run, lines: run.lines }, fallbackRect);
+    const runLines = run.lines;
+    if (glyphs.length === 0 && Array.isArray(runLines)) {
+      const lineRuns = textRunsFromLayoutLines(node, { ...run, lines: runLines }, fallbackRect);
       if (lineRuns.length > 0) {
-        for (const g of lineRuns[0].glyphs) glyphs.push(g);
+        const flatGlyphs = lineRuns[0].glyphs;
+        for (let gi = 0; gi < flatGlyphs.length; gi += 1) glyphs.push(flatGlyphs[gi]);
         if (Array.isArray(lineRuns[0].selectionRanges)) lineSelectionRanges = lineRuns[0].selectionRanges;
       }
     }
-    const text = typeof run.text === 'string' ? run.text : (typeof node.textContent === 'string' ? node.textContent : '');
+    const runText = run.text;
+    const text = typeof runText === 'string' ? runText : (typeof node.textContent === 'string' ? node.textContent : '');
     const rect = normalizeRect(run.rect) || boundsOfGlyphs(glyphs) || fallbackRect;
     if (!rect) continue;
     if (rect.w <= 0 || rect.h <= 0) continue;
     if (!text && glyphs.length === 0) continue;
     let glyphCount;
-    if (Number.isInteger(run.glyphCount) && run.glyphCount >= 0) glyphCount = run.glyphCount;
+    const runGlyphCount = run.glyphCount;
+    if (Number.isInteger(runGlyphCount) && runGlyphCount >= 0) glyphCount = runGlyphCount;
     else if (glyphs.length > 0) glyphCount = glyphs.length;
     else glyphCount = codePointLength(text);
     const textureRef = firstDefined5(run.textureRef, run.page, run.atlasPage, run.texPage, run.pageIndex);
@@ -3980,7 +4030,6 @@ export function normalizeTextRuns(node, raw, fallbackRect) {
       textureRef,
       textFillColor: normalizeTextFillColor(run.textFillColor),
       textStroke: normalizeTextStrokeRecord(run.textStroke),
-      // M850: raw decoration declaration at the run level (resolved at paint time).
       textDecoration: textDecorationSourceValue(run),
     };
     // M871: run-level selection range / flag (resolved at paint time against
@@ -3989,10 +4038,11 @@ export function normalizeTextRuns(node, raw, fallbackRect) {
     const selectionInfo = selectionInfoOf(run);
     if (selectionInfo.range) outRun.selectionRange = selectionInfo.range;
     if (selectionInfo.flag !== undefined) outRun.selection = selectionInfo.flag;
-    if (Array.isArray(run.selectionRanges)) {
+    const runSelectionRanges = run.selectionRanges;
+    if (Array.isArray(runSelectionRanges)) {
       const ranges = [];
-      for (let i = 0; i < run.selectionRanges.length; i += 1) {
-        const parsed = selectionRangeFromValue(run.selectionRanges[i]);
+      for (let i = 0; i < runSelectionRanges.length; i += 1) {
+        const parsed = selectionRangeFromValue(runSelectionRanges[i]);
         if (parsed) ranges.push(parsed);
       }
       outRun.selectionRanges = ranges;
