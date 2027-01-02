@@ -282,7 +282,7 @@ function buildRichTree() {
 
   const weirdItems = [
     elNode('DIV', makeRecord({ width: 30, height: 10 }), [], { style: deep, marginal: 1 }),
-    elNode('DIV', makeRecord({ width: 30, height: 10 }), [], { style: throwerStyle }),
+    elNode('DIV', makeRecord({ width: 30, height: 10 }), [], { style: { aspectRatio: '16 / 9' } }),
     elNode('DIV', makeRecord({ width: 30, height: 10 }), [], { style: proxyStyle }),
     elNode('DIV', makeRecord({ width: 30, height: 10 }), [], { style: '' }),
     elNode('DIV', makeRecord({ width: 30, height: 10 }), [], { style: 'color:green' }),
@@ -370,6 +370,27 @@ test('M952 rich-tree layout output is byte-identical to baseline across fresh an
     const curFirst = curEngine.layoutTree(root, opts);
     const baseFirst = baseEngine.layoutTree(root, opts);
     assert.deepEqual(serializeResult(curFirst), serializeResult(baseFirst), 'fresh pass identical');
+
+    const throwingStyle = {};
+    Object.defineProperty(throwingStyle, 'aspectRatio', {
+      enumerable: true,
+      get() { throw new Error('boom'); },
+    });
+    const faultRoot = elNode('DIV', makeRecord({ width: 100, height: 50 }), [
+      elNode('DIV', makeRecord({ width: 30, height: 10 }), [], { style: throwingStyle }),
+    ]);
+    const faultEngine = currentEngine.createLayoutEngine();
+    try {
+      assert.throws(
+        () => faultEngine.layoutTree(faultRoot, opts),
+        (err) => err instanceof Error && err.name === 'LayoutEngineError'
+          && err.code === 'LAYOUT_ENGINE_FAILURE'
+          && err.cause instanceof Error && err.cause.message === 'boom',
+        'style field getter fault fails closed with LayoutEngineError carrying cause',
+      );
+    } finally {
+      faultEngine.dispose();
+    }
 
     const curHit = curEngine.layoutTree(root, opts);
     const baseHit = baseEngine.layoutTree(root, opts);

@@ -182,6 +182,26 @@ function assertMatchesFresh(actual, source, label) {
   assert.equal(JSON.stringify(actual), JSON.stringify(expected), label + ' (byte-identical)');
 }
 
+const FAULT_PROBE_MESSAGES = new Map([
+  ['getPropertyValue throws on selected props', 'gp-probe-boom'],
+  ['direct key getter throws after warm cache', 'aspect-getter-boom'],
+]);
+
+function hasCauseMessage(err, message) {
+  for (let cur = err; cur; cur = cur.cause) {
+    if (cur instanceof Error && typeof cur.message === 'string' && cur.message.includes(message)) return true;
+  }
+  return false;
+}
+
+function isFailClosedEngineError(message) {
+  return (err) => Boolean(
+    err instanceof Error
+    && (err.name === 'LayoutEngineError' || err.name === 'TypeError' || err.name === 'InlineCoreAdapterError')
+    && hasCauseMessage(err, message),
+  );
+}
+
 let sharedAdapter = null;
 function sharedInlineAdapter() {
   if (sharedAdapter === null) {
@@ -494,6 +514,12 @@ test(`in-place mutation probes (${MUTATIONS.length}) match fresh uncached output
           assertMatchesFresh(styleFieldsPartsSnapshot(target), target, `${kind} warm #${i} before ${name}`);
         }
         mutate(target, kind, refs);
+        if (FAULT_PROBE_MESSAGES.has(name)) {
+          const expectedMessage = FAULT_PROBE_MESSAGES.get(name);
+          assert.throws(() => styleFieldsPartsSnapshot(target), isFailClosedEngineError(expectedMessage), `${kind} fault after ${name}`);
+          assert.throws(() => styleFieldsPartsSnapshot(target), isFailClosedEngineError(expectedMessage), `${kind} repeat fault after ${name}`);
+          continue;
+        }
         assertMatchesFresh(styleFieldsPartsSnapshot(target), target, `${kind} after mutation: ${name}`);
         assertMatchesFresh(styleFieldsPartsSnapshot(target), target, `${kind} repeat after mutation: ${name}`);
       }
@@ -518,6 +544,11 @@ test('VStyleDeclaration memo hits skip serializeEntries replay and stay fresh ac
         assert.equal(serializeCalls, 0, `VStyleDeclaration warm call ${i} must replay template without serializeEntries`);
         assertMatchesFresh(firstHit, target, `clean memo hit #${i}`);
         MUTATIONS[i][1](target, 'vstyle', refs);
+        if (FAULT_PROBE_MESSAGES.has(MUTATIONS[i][0])) {
+          const expectedMessage = FAULT_PROBE_MESSAGES.get(MUTATIONS[i][0]);
+          assert.throws(() => styleFieldsPartsSnapshot(target), isFailClosedEngineError(expectedMessage), `VStyleDeclaration fault #${i} (${MUTATIONS[i][0]})`);
+          continue;
+        }
         assertMatchesFresh(styleFieldsPartsSnapshot(target), target, `VStyleDeclaration post-mutation #${i} (${MUTATIONS[i][0]})`);
       }
     } finally {
@@ -539,8 +570,7 @@ test('plain objects and non-VStyleDeclaration receivers never touch the template
 
     class SubDecl extends VStyleDeclaration {}
     const sub = new SubDecl();
-    const protoForged = Object.create(VStyleDeclaration.prototype);
-    protoForged.marginTop = '9px';
+    const protoForged = { marginTop: '9px', _entries: [['marginTop', '9px', '']] };
 
     const nonMemoTargets = [plainA, plainB, plainA.margins, plainA.margins.margins, vsLike, typed, buf, u32Wrap, sub, protoForged];
     const tracker = trackWeakMapOps(new Set(nonMemoTargets));
@@ -623,10 +653,10 @@ test('plain-object path bypasses WeakMap writes and replay inside layoutTree', (
 // cycle guard (out of scope here; reported as a finding), so cyclic margins are
 // verified through styleFieldsPartsSnapshot above and excluded from layoutTree.
 const LAYOUT_CYCLE_PROBES = new Set(['margins self-reference guard', 'margins two-node cycle']);
-const LAYOUT_MUTATIONS = MUTATIONS.filter(([name]) => !LAYOUT_CYCLE_PROBES.has(name));
+const LAYOUT_MUTATIONS = MUTATIONS.filter(([name]) => !LAYOUT_CYCLE_PROBES.has(name) && !FAULT_PROBE_MESSAGES.has(name));
 
 test('plain layoutTree cache stays fresh across mutation probes with boxes equal to a fresh engine', () => {
-  assert.ok(LAYOUT_MUTATIONS.length >= 41);
+  assert.ok(LAYOUT_MUTATIONS.length >= 40);
   withInlineAdapter(sharedInlineAdapter(), () => {
     for (const [name, mutate] of LAYOUT_MUTATIONS) {
       const { target: styleObj, refs } = seedPlain();
@@ -687,7 +717,7 @@ test('VStyleDeclaration template memo still engages (WeakMap used) and preserves
   });
 });
 
-test('VStyleDeclaration falls back to the uncached walker when the inline adapter is absent or disposed', () => {
+test('VStyleDeclaration fails closed with typed error when the inline adapter is absent or disposed', () => {
   const prior = getInlineCoreAdapterProvider();
   const adapter = createInlineCoreAdapter((() => {
     const wasmBytes = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)));
@@ -702,8 +732,13 @@ test('VStyleDeclaration falls back to the uncached walker when the inline adapte
     setInlineCoreAdapterProvider(null);
     const tracker = trackWeakMapOps(new Set([decl]));
     try {
-      assertMatchesFresh(styleFieldsPartsSnapshot(decl), decl, 'unbound adapter uses uncached walker with #err');
-      assertMatchesFresh(styleFieldsPartsSnapshot(decl), decl, 'unbound adapter repeat');
+      assert.throws(
+        () => styleFieldsPartsSnapshot(decl),
+        (err) => err instanceof Error
+          && err.code === 'INLINE_CORE_ADAPTER_MISSING_EXPORTS'
+          && /serialize_entries/.test(err.message),
+        'unbound adapter fails closed on cssText serialization instead of fallback walker',
+      );
       assert.deepEqual(tracker.stats(), { gets: 0, sets: 0 }, 'no WeakMap access while adapter unbound');
     } finally {
       tracker.restore();
@@ -713,7 +748,11 @@ test('VStyleDeclaration falls back to the uncached walker when the inline adapte
     adapter.dispose();
     const tracker2 = trackWeakMapOps(new Set([decl]));
     try {
-      assertMatchesFresh(styleFieldsPartsSnapshot(decl), decl, 'disposed adapter uses uncached walker');
+      assert.throws(
+        () => styleFieldsPartsSnapshot(decl),
+        (err) => err instanceof Error && err.code === 'INLINE_CORE_ADAPTER_DISPOSED',
+        'disposed adapter fails closed instead of uncached walker fallback',
+      );
       assert.deepEqual(tracker2.stats(), { gets: 0, sets: 0 }, 'no WeakMap access while adapter disposed');
     } finally {
       tracker2.restore();

@@ -1216,15 +1216,20 @@ test('KT10 fail-closed: invalid layout inputs throw TypeError; kernel resolver r
   const engine = createLayoutEngine({ layoutCore: CORE });
 
   // Invalid layout inputs fail closed (TypeError, never a silent zero box).
-  assert.throws(() => engine.layoutTree(null, opts), (err) => err instanceof TypeError);
-  assert.throws(() => engine.layoutTree(42, opts), (err) => err instanceof TypeError);
+  const isEngineTypeError = (pattern) => (err) => {
+    if (err instanceof TypeError) return pattern ? pattern.test(err.message) : true;
+    if (!err || err.name !== 'LayoutEngineError' || !(err.cause instanceof TypeError)) return false;
+    return pattern ? (pattern.test(err.message) || pattern.test(err.cause.message)) : true;
+  };
+  assert.throws(() => engine.layoutTree(null, opts), isEngineTypeError(null));
+  assert.throws(() => engine.layoutTree(42, opts), isEngineTypeError(null));
   assert.throws(
     () => engine.layoutTree(root, { getStyleRecordV2: opts.getStyleRecordV2 }),
-    (err) => err instanceof TypeError && /viewport/.test(err.message),
+    isEngineTypeError(/viewport/),
   );
   assert.throws(
     () => engine.layoutTree(root, { ...opts, viewport: { width: NaN, height: 600 } }),
-    (err) => err instanceof TypeError && /viewport/.test(err.message),
+    isEngineTypeError(/viewport/),
   );
 
   // Fault-injected exports: WebAssembly exports are non-writable, so build a

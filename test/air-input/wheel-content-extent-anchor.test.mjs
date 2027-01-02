@@ -12,8 +12,28 @@ import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 import { encodeStyleRecordV2, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { getHitCore } from './helpers.mjs';
+import { readFileSync } from 'node:fs';
+import {
+  createInlineCoreAdapter,
+  setInlineCoreAdapterProvider,
+  getInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 
 const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });
+
+const INLINE_ADAPTER = createInlineCoreAdapter((() => {
+  const bytes = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)));
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+  return { exports: instance.exports, memory: instance.exports.memory };
+})());
+let priorInlineProvider = null;
+test.before(() => {
+  priorInlineProvider = getInlineCoreAdapterProvider();
+  setInlineCoreAdapterProvider(INLINE_ADAPTER);
+});
+test.after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+});
 
 // M831 simulation: writing scrollTop/scrollLeft on an overflow-clipping element
 // shifts every non-fixed descendant layout rect by -scrollTop/-scrollLeft (the
