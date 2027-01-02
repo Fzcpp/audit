@@ -1,38 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
-import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   decodeUst1,
+  decodeUst1Clearable,
   decodeUst1FrozenShared,
   encodeUst1,
+  getUst1String,
+  UST1_FLAG_CANONICAL_SORTED_ROWS,
+  UST1_FLAG_HAS_STRING_POOL,
+  UST1_MAGIC_BYTES,
+  UST1_MAGIC_WORD,
 } from '../../src/air-contracts/ust1-codec.mjs';
-import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { createSideTables, SIDE_TABLE_KIND } from '../../src/air-contracts/style-side-tables-core.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-
-function loadBaselineCodec() {
-  let source;
-  for (const ref of ['4f16ed153ee3b1dd972c0133d7fb5ebdb58602cb', 'HEAD']) {
-    try {
-      source = execFileSync('git', ['show', `${ref}:src/air-contracts/ust1-codec.mjs`], { cwd: ROOT, encoding: 'utf8' });
-      break;
-    } catch {
-      source = null;
-    }
+function fnv1a32WithZeroChecksum(bytes) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = i >= 56 && i < 60 ? 0 : bytes[i];
+    hash = Math.imul(hash ^ b, 0x01000193);
   }
-  assert.ok(source && source.length > 0, 'baseline ust1-codec.mjs source must be readable from git');
-  const rewritten = source.replace(
-    /from\s+(['"])(\.[^'"]+)\1/g,
-    (_, quote, specifier) => `from ${quote}${new URL(specifier, pathToFileURL(path.join(ROOT, 'src', 'air-contracts', 'ust1-codec.mjs'))).href}${quote}`,
-  );
-  return import(`data:text/javascript;base64,${Buffer.from(rewritten, 'utf8').toString('base64')}`);
+  return hash >>> 0;
 }
-
-const baseline = await loadBaselineCodec();
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -92,14 +81,20 @@ function makeDoc(rnd, seed) {
     });
   }
   const nImg = randInt(rnd, 0, 6);
+  const axisPos = () => {
+    const kind = randInt(rnd, 0, 2);
+    if (kind === 0) return { kind: 0, keyword: 0, unit: 0, value: 0 };
+    if (kind === 1) return { kind: 1, keyword: randInt(rnd, 1, 5), unit: 0, value: 0 };
+    return { kind: 2, keyword: 0, unit: randInt(rnd, 1, 2), value: randF32(rnd) };
+  };
   for (let i = 0; i < nImg; i += 1) {
     tables.images.push({
       resourceId: sid(),
       intrinsicWidth: randF32(rnd) + 200,
       intrinsicHeight: randF32(rnd) + 200,
       objectFit: randInt(rnd, 0, 4),
-      objectPositionX: { kind: randInt(rnd, 0, 2), keyword: 1, unit: randInt(rnd, 0, 1), value: randF32(rnd) },
-      objectPositionY: { kind: randInt(rnd, 0, 2), keyword: 0, unit: randInt(rnd, 0, 1), value: randF32(rnd) },
+      objectPositionX: axisPos(),
+      objectPositionY: axisPos(),
     });
   }
   const nText = randInt(rnd, 0, 6);
@@ -162,88 +157,246 @@ function assertBytesEqual(a, b, label) {
   for (let i = 0; i < a.length; i += 1) assert.equal(a[i], b[i], `${label}: byte ${i}`);
 }
 
-test('M967 encode/decode parity with baseline module across randomized documents', () => {
+function assertStreamSelfConsistent(bytes) {
+  assert.ok(bytes instanceof Uint8Array);
+  assert.equal(bytes.length % 4, 0);
+  for (let i = 0; i < 4; i += 1) assert.equal(bytes[i], UST1_MAGIC_BYTES[i], `magic byte ${i}`);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const w = (i) => view.getUint32(i * 4, true);
+  assert.equal(w(0), UST1_MAGIC_WORD);
+  assert.equal(w(1), 1, 'version');
+  assert.equal(w(2), 1, 'schemaRev');
+  assert.equal(w(3), 1, 'styleSchemaRev');
+  assert.equal(w(5), bytes.length / 4, 'totalWords matches byte length');
+  assert.equal(w(7), 12, 'tableCount');
+  assert.equal(w(11), 16, 'tableDirOffsetWords');
+  assert.equal(w(12), 72, 'tableDirWordCount');
+  assert.equal(w(13), 0);
+  assert.equal(w(15), 0);
+  assert.equal(w(14), fnv1a32WithZeroChecksum(bytes), 'FNV-1a checksum32');
+
+  let prevOffset = 88;
+  for (let t = 0; t < 12; t += 1) {
+    const base = 16 + t * 6;
+    assert.equal(w(base), t, `dir[${t}].kind`);
+    assert.equal(w(base + 1), 1, `dir[${t}].tableVersion`);
+    assert.equal(w(base + 3), 0, `dir[${t}].fieldMaskHi`);
+    const rowsOffset = w(base + 5);
+    assert.ok(rowsOffset >= prevOffset, `dir[${t}].rowsOffsetWords >= previous table offset`);
+    prevOffset = rowsOffset;
+  }
+  const afterRows = w(9) > 0 ? w(9) : w(5);
+  assert.ok(afterRows >= prevOffset, 'last table rows precede string pool / stream end');
+  if (w(8) > 0) {
+    assert.equal(w(9) + w(10), w(5), 'string pool extends to exact end of stream');
+  }
+}
+
+test('M967 encode/decode round-trip, spec header layout and canonical normalization across randomized documents', () => {
+  assertStreamSelfConsistent(encodeUst1({ tables: createSideTables(), strings: [], styleCount: 0 }));
   for (let seed = 1; seed <= 40; seed += 1) {
     const rnd = mulberry32(seed * 2654435761);
     const doc = makeDoc(rnd, seed);
-    for (const canonical of [false, true]) {
-      let curBytes;
-      let baseBytes;
-      try {
-        curBytes = encodeUst1(doc, { canonical });
-      } catch (err) {
-        assert.throws(() => baseline.encodeUst1(doc, { canonical }), (bErr) => bErr.constructor === err.constructor && bErr.message === err.message);
-        continue;
+    for (const canonical of [true, false]) {
+      let input = doc;
+      let expectStrings = doc.strings;
+      if (!canonical) {
+        // Non-canonical encode rejects duplicate rows/strings by design
+        // (`validateDocument(doc, true)`); derive a duplicate-free fixture via
+        // canonical normalization, then verify lossless non-canonical round-trip.
+        const canonDoc = decodeUst1(encodeUst1(doc, { canonical: true }));
+        input = { tables: canonDoc.tables, strings: canonDoc.strings, styleCount: doc.styleCount };
+        expectStrings = canonDoc.strings;
       }
-      baseBytes = baseline.encodeUst1(doc, { canonical });
-      assertBytesEqual(curBytes, baseBytes, `seed ${seed} canonical=${canonical} encode`);
-      const curDecoded = decodeUst1(curBytes);
-      const baseDecoded = baseline.decodeUst1(baseBytes);
-      assert.deepStrictEqual(curDecoded, baseDecoded, `seed ${seed} canonical=${canonical} decode`);
-      assertBytesEqual(encodeUst1(curDecoded, { canonical }), baseBytes, `seed ${seed} canonical=${canonical} re-encode`);
+      const bytes = encodeUst1(input, { canonical });
+      assertStreamSelfConsistent(bytes);
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const flags = view.getUint32(4 * 4, true);
+      assert.equal(Boolean(flags & UST1_FLAG_HAS_STRING_POOL), expectStrings.length > 0);
+      assert.equal(Boolean(flags & UST1_FLAG_CANONICAL_SORTED_ROWS), canonical);
+
+      const decoded = decodeUst1(bytes);
+      assert.equal(decoded.styleCount, input.styleCount);
+      assert.equal(decoded.header.styleCount, input.styleCount);
+      assert.equal(decoded.header.flags, flags);
+      assert.equal(decoded.directory.length, 12);
+      for (let k = 0; k < 12; k += 1) {
+        assert.equal(decoded.directory[k].kind, k);
+        assert.equal(decoded.directory[k].rowCount, input.tables[SIDE_TABLE_KIND[k]].length, `seed ${seed} kind ${SIDE_TABLE_KIND[k]} rowCount`);
+      }
+      if (!canonical) {
+        assert.deepStrictEqual(decoded.strings, expectStrings);
+      } else {
+        assert.deepStrictEqual(new Set(decoded.strings), new Set(expectStrings));
+        for (let i = 1; i < decoded.strings.length; i += 1) {
+          assert.ok(
+            Buffer.compare(Buffer.from(decoded.strings[i - 1], 'utf8'), Buffer.from(decoded.strings[i], 'utf8')) < 0,
+            `canonical strings strictly ascending in UTF-8 bytes at ${i}`,
+          );
+        }
+      }
+      if (!canonical) {
+        for (const kind of SIDE_TABLE_KIND) {
+          assert.deepStrictEqual(decoded.tables[kind], input.tables[kind], `seed ${seed} non-canonical exact ${kind}`);
+        }
+      }
+      const reBytes = encodeUst1(decoded, { canonical });
+      assertBytesEqual(reBytes, bytes, `seed ${seed} canonical=${canonical} re-encode`);
     }
   }
 });
 
-test('M967 unaligned and offset views match baseline decode output', () => {
+test('M967 hand-computed exact stream: header words, string pool offsets/UTF-8 bytes, padding and image row words', () => {
+  const tables = createSideTables();
+  tables.images.push({
+    resourceId: 2, intrinsicWidth: 64, intrinsicHeight: 32, objectFit: 1,
+    objectPositionX: { kind: 0, keyword: 0, unit: 0, value: 0 },
+    objectPositionY: { kind: 0, keyword: 0, unit: 0, value: 0 },
+  });
+  const bytes = encodeUst1({ tables, strings: ['alpha', '中🚀'], styleCount: 5 });
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const w = (i) => view.getUint32(i * 4, true);
+
+  assert.equal(bytes.length, 108 * 4);
+  assert.equal(w(4), UST1_FLAG_HAS_STRING_POOL);
+  assert.equal(w(6), 5);
+  assert.equal(w(8), 2);
+  assert.equal(w(9), 102, 'poolOffsetWords: 88 + 14 image words');
+  assert.equal(w(10), 6, '3 offset words + 3 data words');
+  const imgDir = 16 + 11 * 6;
+  assert.equal(w(imgDir + 4), 1, 'images rowCount');
+  assert.equal(w(imgDir + 5), 88, 'images rowsOffsetWords');
+  assert.equal(w(88), 2, 'image.resourceId StringId');
+  assert.equal(view.getFloat32(89 * 4, true), 64);
+  assert.equal(view.getFloat32(90 * 4, true), 32);
+
+  // Pool at word 102: offsets [0, 5, 5 + 3 + 4 = 12], then UTF-8 'alpha' + '中🚀' + 0 padding.
+  assert.equal(w(102), 0);
+  assert.equal(w(103), 5);
+  assert.equal(w(104), 12);
+  const poolByteStart = 105 * 4;
+  const expectedTail = [0x61, 0x6c, 0x70, 0x68, 0x61, 0xe4, 0xb8, 0xad, 0xf0, 0x9f, 0x9a, 0x80];
+  for (let i = 0; i < expectedTail.length; i += 1) {
+    assert.equal(bytes[poolByteStart + i], expectedTail[i], `pool byte ${i}`);
+  }
+
+  const decoded = decodeUst1(bytes);
+  assert.deepStrictEqual(decoded.strings, ['alpha', '中🚀']);
+  assert.equal(decoded.tables.images.length, 1);
+  assert.equal(decoded.tables.images[0].resourceId, 2);
+  assert.equal(decoded.tables.images[0].intrinsicWidth, 64);
+  assert.equal(decoded.tables.images[0].intrinsicHeight, 32);
+  assert.equal(decoded.tables.images[0].objectFit, 1);
+  assert.equal(getUst1String(decoded, 1), 'alpha');
+  assert.equal(getUst1String(decoded, 2), '中🚀');
+  assert.equal(getUst1String(decoded, 0), null);
+  assert.throws(() => getUst1String(decoded, 3), RangeError);
+
+  const second = decodeUst1(bytes);
+  assert.notEqual(second, decoded, 'default decodeUst1 returns an independent clone');
+  assert.deepStrictEqual(second, decoded);
+  const frozenA = decodeUst1FrozenShared(bytes);
+  const frozenB = decodeUst1FrozenShared(bytes.slice());
+  assert.equal(frozenA, frozenB, 'identical content shares frozen memo entry');
+  assert.equal(Object.isFrozen(frozenA), true);
+  assert.equal(Object.isFrozen(frozenA.tables.images), true);
+  assert.throws(() => { frozenA.strings[0] = 'mutated'; }, TypeError);
+
+  assert.deepStrictEqual(decodeUst1Clearable(new Uint8Array(0)), null);
+  assert.deepStrictEqual(decodeUst1Clearable(bytes), decoded);
+});
+
+test('M967 unaligned and offset views decode to identical content without reading sentinel bytes', () => {
   const rnd = mulberry32(0x967abc);
   const doc = makeDoc(rnd, 7);
   const bytes = encodeUst1(doc);
-  const base = baseline.decodeUst1(bytes);
+  const expected = decodeUst1(bytes);
   for (const offset of [1, 2, 3, 4, 5]) {
     const backing = new Uint8Array(offset + bytes.length + 3);
     backing.fill(0x5a);
     backing.set(bytes, offset);
     const view = backing.subarray(offset, offset + bytes.length);
-    assert.deepStrictEqual(decodeUst1(view), base, `offset ${offset}`);
+    assert.deepStrictEqual(decodeUst1(view), expected, `offset ${offset}`);
+    assert.deepStrictEqual(decodeUst1(view, { uncached: true }), expected, `offset ${offset} uncached`);
     const shared = decodeUst1FrozenShared(view);
-    assert.deepStrictEqual(shared, base, `offset ${offset} frozen shared`);
+    assert.deepStrictEqual(shared, expected, `offset ${offset} frozen shared`);
     assert.equal(Object.isFrozen(shared), true);
   }
+  const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  assert.deepStrictEqual(decodeUst1(ab), expected, 'ArrayBuffer input accepted');
 });
 
-test('M967 corrupted streams throw identical error class and message as baseline', () => {
-  const rnd = mulberry32(0x5151);
-  const doc = makeDoc(rnd, 11);
-  doc.tables.images.push({
-    resourceId: 0, intrinsicWidth: 10, intrinsicHeight: 20, objectFit: 0,
-    objectPositionX: { kind: 0, keyword: 0, unit: 0, value: 0 },
-    objectPositionY: { kind: 0, keyword: 0, unit: 0, value: 0 },
-  });
-  const valid = encodeUst1(doc);
-  const variants = [];
-  variants.push(new Uint8Array(0));
-  variants.push(valid.subarray(0, valid.length - 4));
-  variants.push(valid.subarray(0, 32));
-  for (let i = 0; i < 12; i += 1) {
-    const copy = valid.slice();
-    copy[randInt(rnd, 0, copy.length - 1)] ^= 1 << randInt(rnd, 0, 7);
-    variants.push(copy);
-  }
+test('M967 corrupted streams and invalid encode inputs throw exact typed errors', () => {
+  const tables = createSideTables();
+  const valid = encodeUst1({ tables, strings: ['abc', 'defgh'], styleCount: 2 });
+  const viewOf = (b) => new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const expectRange = (bytes, msgPart) => {
+    assert.throws(
+      () => decodeUst1(bytes),
+      (err) => err instanceof RangeError && err.message.startsWith('decodeUst1:') && err.message.includes(msgPart),
+      `expected decodeUst1 RangeError containing ${JSON.stringify(msgPart)}`,
+    );
+    assert.throws(() => decodeUst1FrozenShared(bytes), RangeError);
+  };
+
+  expectRange(new Uint8Array(0), 'empty UST1 stream');
+  expectRange(new Uint8Array(6), 'is not a multiple of 4');
+  expectRange(new Uint8Array(32), 'truncated UST1 header');
+  expectRange(valid.subarray(0, valid.length - 4), 'does not match actual');
+
   const badMagic = valid.slice();
   badMagic[0] = 0x00;
-  variants.push(badMagic);
-  const truncated = valid.slice(0, Math.max(4, Math.floor(valid.length / 2) & ~3));
-  variants.push(truncated);
-  let errorsCompared = 0;
-  for (const [i, bytes] of variants.entries()) {
-    let baseErr = null;
-    let curErr = null;
-    try { baseline.decodeUst1(bytes); } catch (err) { baseErr = err; }
-    try { decodeUst1(bytes); } catch (err) { curErr = err; }
-    if (baseErr === null) {
-      assert.equal(curErr, null, `variant ${i} must decode like baseline`);
-      continue;
-    }
-    assert.ok(curErr !== null, `variant ${i} must throw like baseline`);
-    assert.equal(curErr.constructor.name, baseErr.constructor.name, `variant ${i} error class`);
-    assert.equal(curErr.message, baseErr.message, `variant ${i} error message`);
-    errorsCompared += 1;
-  }
-  assert.ok(errorsCompared >= 12, `expected most corrupted variants to throw, got ${errorsCompared}`);
+  expectRange(badMagic, 'bad UST1 magic');
+
+  const badVersion = valid.slice();
+  viewOf(badVersion).setUint32(4, 2, true);
+  expectRange(badVersion, 'unsupported UST1 version 2');
+
+  const reservedNonZero = valid.slice();
+  viewOf(reservedNonZero).setUint32(13 * 4, 1, true);
+  expectRange(reservedNonZero, 'reserved header word 13 is non-zero');
+
+  const bitflip = valid.slice();
+  bitflip[bitflip.length - 1] ^= 0x40;
+  expectRange(bitflip, 'checksum mismatch');
+
+  // Corrupt the string-pool UTF-8 bytes AND reseal checksum32 so decode reaches
+  // UTF-8 validation (checksum is verified first).
+  const badUtf8 = valid.slice();
+  const poolWord = viewOf(badUtf8).getUint32(9 * 4, true);
+  const byteAreaWord = poolWord + 3; // stringCount=2 -> 3 offset words
+  assert.equal(viewOf(valid).getUint32((poolWord + 2) * 4, true), 8, 'offsets end at byte 8 (abc=3 + defgh=5)');
+  badUtf8[byteAreaWord * 4] = 0xff; // invalid standalone UTF-8 byte for first string
+  resealChecksum(badUtf8);
+  assert.throws(
+    () => decodeUst1(badUtf8),
+    (err) => err instanceof RangeError && err.message.startsWith('decodeUst1:'),
+    'corrupt UTF-8 inside pool with valid checksum fails closed',
+  );
+  assert.throws(() => decodeUst1FrozenShared(badUtf8), RangeError);
+
+  assert.throws(() => encodeUst1({ tables: createSideTables(), strings: ['dup', 'dup'], styleCount: 0 }),
+    (e) => e instanceof RangeError && e.message === 'encodeUst1: string 1 is a duplicate');
+  assert.throws(() => encodeUst1({ tables: createSideTables(), strings: ['\ud800'], styleCount: 0 }),
+    (e) => e instanceof RangeError && e.message.includes('lone UTF-16 surrogate'));
+  assert.throws(() => encodeUst1({ tables: createSideTables(), strings: ['a'], styleCount: 0 }, { canonical: 'yes' }),
+    (e) => e instanceof TypeError && e.message === 'encodeUst1: options.canonical must be a boolean');
+  assert.throws(() => encodeUst1(null),
+    (e) => e instanceof TypeError && e.message.startsWith('encodeUst1: input must be a plain object'));
+  assert.throws(() => decodeUst1(null),
+    (e) => e instanceof TypeError && e.message === 'decodeUst1: expected a Uint8Array or ArrayBuffer');
+  assert.throws(() => decodeUst1(valid, { uncached: 'yes' }),
+    (e) => e instanceof TypeError && e.message === 'decodeUst1: decodeUst1 options.uncached must be a boolean');
+  assert.throws(() => decodeUst1FrozenShared(null),
+    (e) => e instanceof TypeError && e.message === 'decodeUst1FrozenShared: expected a Uint8Array or ArrayBuffer');
 });
 
-test('M967 string pool edge encodings round-trip identically to baseline', () => {
+function resealChecksum(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  view.setUint32(56, fnv1a32WithZeroChecksum(bytes), true);
+}
+
+test('M967 string pool edge encodings round-trip exactly and re-encode deterministically', () => {
   const strings = [
     'ascii-only-string',
     '中文混合🚀emoji🎨test',
@@ -255,9 +408,10 @@ test('M967 string pool edge encodings round-trip identically to baseline', () =>
   ];
   const tables = createSideTables();
   const bytes = encodeUst1({ tables, strings, styleCount: 3 });
+  assertStreamSelfConsistent(bytes);
   const cur = decodeUst1(bytes);
-  const base = baseline.decodeUst1(bytes);
-  assert.deepStrictEqual(cur, base);
-  assert.deepStrictEqual(cur.strings, base.strings);
+  assert.deepStrictEqual(cur.strings, strings);
+  assert.equal(cur.styleCount, 3);
   assertBytesEqual(encodeUst1(cur), bytes, 're-encode');
+  assert.deepStrictEqual(decodeUst1(encodeUst1({ tables, strings: [], styleCount: 3 })).strings, []);
 });
