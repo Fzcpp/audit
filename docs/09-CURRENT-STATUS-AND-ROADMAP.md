@@ -124,6 +124,69 @@
 
 **上一轮（2026-12-30，as-of base `e415afee4049f9d4d10bab48379861694885ce62`，M246 文档同步；已被上方 as-of `6ac5cc6` 最新段 supersede，原文保留）**：项目处于**无妥协 AIR1 终态重建的加速收敛期**。工作政策为**架构优先的激进终态策略（ADR-032，用户 2026-12-30 指令）**：迁移期允许回归（如实登记 backlog）、逐任务测试与全量 `npm test` 延后到稳定化阶段、wall-clock/性能/计时阈值类测试不修不重跑不阻塞、评审只阻塞架构/数据完整性/内存安全/ABI 契约四类、波次制每波最多 32 并行、每波收尾 commit+push（细则 `docs/12` §10）；模型策略 **UnseeFast DeepSeek V4.1 Flash 1214 默认 + Unsee K3.2 Flash 视觉**。**最新合并状态见 §0.1k**：`e6e223f7..e415afee4` 共 21 个 merge + 29 个非 merge 提交合入（M212 style 零拷贝、M213 font 零拷贝、M214 svg 适配、M215 tools 单 core 旧加载器退役、M216 文档同步、M223 wx legacy 二 wasm 退役、M224 UST1 gridTracks canonical extension、M225 anim 适配、M226 hit 适配、M227/M234/M239 三轮 core 重编、M228 Web 预烘焙默认 fail-closed、M229 layout UST1 side-table consumer、M230 arena handoff registry、M231 render abi-v2 filters/backdrop/text-shadow、M232 wx 切 ABI v2 `dist-v2`、M233 Web 切 ABI v2 `dist-v2` + hit/svg/anim adapter、M236 style gridTracks + env() safe-area、M238 v2 pins、M241 arena handoff `publish_batch`）；统一核心 v1 `audit_core.wasm` **1,655,589 B / 112 exports / ABI 1 / caps `0x7e`**（`.br` 449,732 B），ABI v2 `dist-v2/audit_core.wasm` **2,197,205 B / 159 exports / ABI 2 / caps `0xffe`**（`.br` 558,910 B，`abi-v2` feature 默认 off，Web/wx 运行默认已切 `dist-v2`），`crates/` 11 个 crate；在途见 §0.1k（M240/M242/M243/M244/M245 未合入；M1/M2 正式硬门仍未通过，迁移期延后执行，不冒称）。§0.1g–§0.1j 为 `820de50b`/`e6e223f7` 时点快照保留，§0.1b–§0.1f、§1 及更早各批次同为历史台账。
 
+### 0.1ad 性能攻坚与增量内核阶段进展（2027-01-02 实时台账，DOCSYNC / M948 追加，dated 2027-01-02）
+
+> 本节为 **2027-01-02** 性能攻坚与增量内核波次的置顶状态/路线小节，插在 §0.1ac 之前；原 §0.1ac、§0.1ab 及更早全部历史快照正文保留不改写。证据分层：`【代码实证】` = 本任务在 worktree HEAD `3b321820` 以 `git merge-base --is-ancestor`、`git log`、Node `WebAssembly`/`sha256sum` 与源码只读核对实测；数字性性能结果除注明外均为任务/主管口径的 `windowValid=false` 开发参考测量，本任务未独立复测、未启动 Chrome。**所有浏览器与 Node 微基准数字均为 `windowValid=false` 开发参考窗（不作硬门或基线证据）**。
+
+**A. 硬门与模型/集成口径（不变红线）**
+
+- **正式硬门状态不变**：**M1 / M2 / M3 / L3 / L4 正式硬门仍未通过 / 未验**；**L4 微信真机未测**（无 L4 主张）；所有浏览器与 Node 微基准数字均为 **`windowValid=false`** 开发参考窗（本机常态 50Hz/20ms vsync 截断且并发负载高），不作硬门或基线证据。
+- **模型与并发**：全员后台 worker/reviewer 模型按 **ADR-036** 统一显式 `Unsee/kimi-k3.2-flash`（max 思考，不得省略 `model` 走默认）；并发硬上限 **32**（**ADR-035**，真活优先、不凑数）。
+- **Rust 与集成纪律**：单线重编 `crates/audit-core/dist/audit_core.wasm`（源码 + `.br` + manifest 同提交、评审干净临时 target 重建核 sha）；Tower 直推 `audit-tower-base:main` → `Fzcpp/audit:main` 后由外层 **Sync audit gitlink bump → Build check → Deploy** 自动部署链路不变。本节当前树实测产物（【代码实证】）：`audit_core.wasm` **3,033,766 B** / `.br` **749,355 B** / **325 exports** / **0 imports** / `air_core_abi_version()=5` / `air_core_capabilities()=0x7ffffffe` / sha256 `d1e0164acf482a67f6c0fd61c994f8eb78207629d5f92773babd6a3ccc3eadf1`。
+
+**B. 已合入并推送主干的两大 Rust 内核修复【代码实证（merge 祖先关系）/ 任务口径（性能数字）】**
+
+- **M897（merge `fb5372f6`，已在 HEAD 祖先）**：Rust 样式脏子集增量解析——`air_style_set_tree` 以 bit31 长度通道携带 `[u32 ast1Len][AST1][u32 dirtyCount][dirty indices]` 脏索引尾包（`crates/audit-style-kernel/src/abi.rs:526` `set_tree_arena_or_packed`、`lib.rs:59` `pending_dirty`；普通 `set_tree`/规则注册/`resolve` 即清除），**零新增导出**，保持 **325 exports / ABI 5 / caps `0x7ffffffe`**；增量复用 computed entry，`emit`/`side_tables` intern 仍按原顺序全量执行保证字节一致；HeaderKey + node 指纹 + 规则依赖 flag（`+`/`~`/`:has`/结构伪类）不满足时保守回退全量。**M919 纯 Node 实测（`windowValid=false` 开发参考）**：s1 场景失效集 **6.1%**（371/6052 节点），`air_style_resolve` wasm 均值 **808ms→200ms（−75.2%）**、整趟 `resolveDirty` **−72%**；s3 场景因 `scrollTop` 在 `#scroller` 入队 `DIRTY.SUBTREE` 且 `#rows` 上 `marginTop` 修改，失效集达 **8009/8037（99.7%）**，当时收益≈0。后续改进方向 **M924（DIRTYINHERIT，在途未合入）**：区分自身重算与非继承 inline 不向下传播（白名单原子非继承属性）。
+- **M917（merge `0f3fb282`，已在 HEAD 祖先）**：修复 Rust `crates/audit-render-plan-kernel/src/plan.rs:965` `rect_intersects_clip` 把 overflow 裁剪求交后「宽或高被钳成 0 的零面积交集」误判为「该轴不裁」导致屏外内容全部发射的问题（M912 查实 s3 屏内仅约 20 个可见 text run 却发射 **4,005 run / 50,901 字形实例**、s1 4,005 run 中 **3,807** 在 stage 外）；M917 后 clip 任一轴 `<=0` 即视为空区域裁掉（当前源码 `:972-974` 实测 `if (clip[2] <= 0.0 || clip[3] <= 0.0) { return false; }`，【代码实证】），保留 `None` 无裁剪与 M710 `subtree_extent` 救援；评审在干净临时 target 重建与提交 wasm 逐字节一致。配套 JS 伪占位对齐 **M922（merge `26f71b1b`）**。
+
+**C. UST1 深冻结与解码缓存链【代码实证（源码）/ 任务口径（比例）】**
+
+- M908 把 UST1 解码缓存容量限在 32 条，工作集 >32 时 LRU 颠簸；M921 在 `0f3fb282` 上测得 `deepFreezeUst1` 因 M908 重写 WeakSet 流程 self 升至约 **7.0%**，`decodeUst1Bytes` 本身未增而深冻结增 **4.7 倍**（`windowValid=false` 开发参考）。
+- **M923（merge `67839888`，已部署）**：`deepFreezeUst1` 的 `DEEP_FREEZE_UST1_DONE.has(value)` 提前到 `new WeakSet()` 之前，恢复零分配命中（当前 `src/air-contracts/ust1-codec.mjs:3147-3148` 实测，【代码实证】）。
+- **M934（merge `35e5de0a`）**：`UST1_DECODE_MEMO` 容量改为 **256 条 + 16 MiB 字节预算**双上限（当前 `ust1-codec.mjs:3064-3065` 实测 `UST1_DECODE_MEMO_CAPACITY = 256`、`UST1_DECODE_MEMO_MAX_BYTES = 16 * 1024 * 1024`，【代码实证】）。
+
+**D. 已合入的纯 JS 热点优化批次（均经独立评审 clean 合入并陆续推送 `Fzcpp/audit:main`；merge/提交均已在 HEAD 祖先核对【代码实证】）**
+
+| Mission | merge sha（短） | 优化要点与约束 |
+|---|---|---|
+| M902 | `be93a81b` | 边框展开快路（`d7387ef6`：共享 scratch、零分配位拷贝）。 |
+| M903 | `4e833e46` | 字体描述符 frozen 命中优化（`cc244af5`；含 accessor→freeze 防晋级漏洞修复 `1dd753e8`）。 |
+| M904 | `fbdf2e36` | v2 meta 改私有 WeakMap（`7a8cd7f9`）。 |
+| M905 | `0d8559aa` | backdrop/composite 枚举与收集优化（`08865755`）。 |
+| M906 | `14e8f255` | 布局 UST1 编码缓存，保留每次 `set_side_tables` 调用以维持 sticky/segment 失效契约（`2f82edb8`；r1 `6854c5ff` 解绑 ust1RowKey JSON memo 防串扰）。 |
+| M907 | `6dc54c4f` | 字形 quad 发射（`c1e49301`）。 |
+| M909 | `a4fd164e` | normalizeStyle 纯子函数优化（`935fd0b9`；r1 `758f3a8b`）。 |
+| M910 | `759a084a` | prescripts 消费端缓存（`2df7a821`）。 |
+| M911 | `b0442074` | layout-options 纯 token 优化，r1 移除跳过 value-core 的越界缓存（`ee9fb47f`、`4c5bec87`）。 |
+| M915 | `58eec258` | 动画 records 后处理，保留 value-core 调用顺序与 unbound fail-closed（`92e6f005`、`6280653f`、`daf3ee86`）。 |
+| M916 | `5765d16b` | origin 解析 LRU（`50b7a6dc`）。 |
+| M925 | `8b34b37c` | refbox map 缓存（`544332f5`：填 style refbox 稠密 `Uint8Array`，不做跨 build 缓存）。 |
+| M926 | `5436c82b` | 动画 visits 分配（`57c1eade`：`collectHostSampledVisits` 每帧伪元素访问分配削减）。 |
+| M927 | `38d10873` | stencil 枚举/callIf（`39ba5627`）。 |
+| M928 | `68e1d7a9` | shelf 分配局部优化（`d62790c6`）。 |
+| M930 | `c07a09aa` | rust-layout 伪元素规范化（`832c9ba4`）。 |
+| M931 | `2a8747fc` | 选择器编译字节句柄缓存，不缓存查询结果（`149792d0`）。 |
+
+**E. 自回归发现与在途修复（诚实登记，不预写为已合入）**
+
+- **M932 实测（HEAD `6783988` 时点，`windowValid=false`，n=2，任务口径）**：M900 的 stage token 在 token 不匹配或 `overridesApplied !== 0` 时直接 `return null` 回退全量 `preparePlanInput`，导致 clash 稳态 `preparePlanInput` 占比从基线 **0%** 涨到 **24.75%**、`buildMs` mean 从约 **6.88ms** 涨到约 **16.73ms**、rAF mean 从约 **22ms** 退化到约 **32ms**——**已派 M937（STAGEFALLBACKRESTORE，在途未合入）**：token 不命中时回退基线 `matchStageTreeInputs` 校验复用而非直接丢全量。同次飞刀 audit 稳态 rAF mean/p50 **20.0ms**、**0 帧**超 33ms（flippy 冷启动 ready 约 **3.88s** vs orig 约 **1.02s**，`windowValid=false` 开发参考）。
+- **在途未合入任务（不预写为已合入）**：**M937**（恢复 clash staging 复用，消 M900 回归）、**M924**（DIRTYINHERIT：s3 非继承 inline/scroll hint 不打穿增量失效集）、**INPUTLATFIX**（修正输入延迟探针时序）。
+
+**F. 压力测试、工具与输入证据（全部 `windowValid=false` 或纯 Node 参考）**
+
+- **M894 十场景 stress（`d4ac3bac` 基线，`windowValid=false`）**：`tokenMatchRatio` 全 **1.0**、`lagTicks` 全 **0**、`pageErrors` **0**；但 audit 帧耗仍远高于 DOM（如 s1 `rafJsP50` 约 **1.8s**、s3 约 **1.8–2.1s**、s9 深列表诊断约 **8.6s**），gate 失败部分由 runner 自身 bug 引起。
+- **M920（merge `43991529`，已合入）**：修复 `runInputLatencySamples` 孤儿 Promise 超时 reject 崩进程、`browser-probes` 模板字符串内 `\d` 被转义成 `d` 导致 audit `hudLagMs` 恒 `null`（修复后真实冒烟测得 `hudLagMs` 约 **202.4ms**，`windowValid=false`）与 uncapped 截图覆盖。
+- **M929（提交 `2da9ea95`，纯 Node 证明）**：CDP 点击其实 **100%** 到达按钮（M920 冒烟 JSON `clicks` **0→4** 且 `clickLag=0`）；`inputToVisualMs` 为 `null` 的真因是 runner 先跨 CDP 读 `before` 再发点击的时序交叉，`before` 已包含本次点击导致死等 `C:before+1`——已派在途 **INPUTLATFIX**（页内先武装一次性 click 监听再发点击的探针，未合入）。
+- **M935（merge `84fe07ae`，已合入）**：修正预存 handoff.rs rev3 bit20 过期测试期望（对齐 M397 `background-clip:text` 背景抑制语义）。
+
+**G. 路线图下一步优先级（当前计划，非已完成）**
+
+1. 合入在途 **M937**，恢复 clash staging 复用，消除 M900 回归；
+2. 合入在途 **M924**，使 s3 非继承 inline/scroll hint 不打穿增量失效集；
+3. 合入在途 **INPUTLATFIX** 后，用修复后的 runner 在干净低负载窗重测 s1–s10 DOM vs audit（届时才可能产出 `windowValid=true` 正式数据，当前仍为 `windowValid=false` 参考）；
+4. 按新稳态 profile 清理剩余热点（如 scissor `getParameter` 需寻找不破坏裸写观测的新机制、冷启动 shader 并行链接与资源瀑布）；
+5. **ADR-030** 终态「重 Rust 轻 JS」迁移与 ADR-033 零包袱清理继续，硬门验收待架构 100% 终态后在干净窗统一运行。
+
 ### 0.1ac 2027-01-02 性能治理与修复波次合并台账、当前瓶颈与在途路线（DOCSPERF1 / M872 文档同步，dated 2027-01-02）
 
 > 本节为 **2027-01-02** 性能治理波次的最新状态/路线与在途依赖小节，插入在 §0.1 系列最前（不覆盖 §0.1ab 及更早历史快照，也不改动 §0.1i 延后测试与已知回归 backlog）；证据数字明细与口径标签侧重见 `docs/11` §0.1aa。本地分支 `audit-tower-base` 已合入下列全部已合入项并推送到远端 `Fzcpp/audit` `main`，最新已推 HEAD = **`8c7e14f51617b351c7d1da0c8e53e35595ba6d32`**（M844 merge `8c7e14f5`）。本 worktree `git rev-parse HEAD` = `8c7e14f51617b351c7d1da0c8e53e35595ba6d32`【代码实证】；`38b1b2bc^..8c7e14f5` 实测 **23 个 `--first-parent` merge / 0 非 merge**【代码实证】。下列 merge sha 均已在本 worktree 经 `git merge-base --is-ancestor <sha> HEAD` 核为祖先【代码实证】；事实描述按 Chief 实查 `git log`、测试输出与代码核对整理，本任务为纯文档任务，未启动 Chrome/Playwright、未联网、未复跑浏览器测量或 cargo 重建。
