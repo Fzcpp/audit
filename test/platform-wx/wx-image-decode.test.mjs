@@ -207,7 +207,7 @@ test('PNG bytes are written under USER_DATA_PATH/__audit_img and loaded from the
   assert.deepEqual(calls.unlink, []);
 });
 
-test('cleanupTempFile:true unlinks only the temp file this call wrote (best-effort)', async () => {
+test('cleanupTempFile:true unlinks only the temp file this call wrote', async () => {
   const { fs, calls } = createMockFs();
   const mock = createMockWxImage(loadOnNextTick(10, 10));
   mock.wx.env = { USER_DATA_PATH: 'wxfile://usr' };
@@ -216,32 +216,43 @@ test('cleanupTempFile:true unlinks only the temp file this call wrote (best-effo
   assert.deepEqual(calls.unlink, [`wxfile://usr/__audit_img/${fnv1aHex(PNG_BYTES)}.png`]);
 });
 
-test('temp file write failure falls back to a base64 data URI for PNG/JPEG', async () => {
+test('temp file write failure fails closed without falling back to a data URI', async () => {
   const mock = createMockWxImage(loadOnNextTick(12, 24));
   mock.wx.env = { USER_DATA_PATH: 'wxfile://usr' };
+  const diskFull = new Error('disk full');
   mock.wx.getFileSystemManager = () => ({
     mkdirSync() {},
-    writeFileSync() { throw new Error('disk full'); },
+    writeFileSync() { throw diskFull; },
   });
-  const result = await decodeWxImage(mock.wx, PNG_BYTES, { timeoutMs: 0 });
-  assert.equal(result.width, 12);
-  assert.equal(mock.srcs[0], `data:image/png;base64,${bytesToBase64(PNG_BYTES)}`);
+  await assert.rejects(
+    () => decodeWxImage(mock.wx, PNG_BYTES, { timeoutMs: 0 }),
+    (err) => err instanceof WxImageDecodeError
+      && err.code === WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED
+      && err.cause === diskFull,
+  );
+  assert.deepEqual(mock.srcs, []);
 });
 
-test('missing FileSystemManager or USER_DATA_PATH falls back to a data URI', async () => {
+test('missing FileSystemManager or USER_DATA_PATH fails closed instead of falling back to a data URI', async () => {
   const noFs = createMockWxImage(loadOnNextTick(5, 6));
   noFs.wx.env = { USER_DATA_PATH: 'wxfile://usr' };
-  await decodeWxImage(noFs.wx, PNG_BYTES, { timeoutMs: 0 });
-  assert.equal(noFs.srcs[0], `data:image/png;base64,${bytesToBase64(PNG_BYTES)}`);
+  await assert.rejects(
+    () => decodeWxImage(noFs.wx, PNG_BYTES, { timeoutMs: 0 }),
+    (err) => err instanceof WxImageDecodeError && err.code === WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
+  );
+  assert.deepEqual(noFs.srcs, []);
 
   const { fs } = createMockFs();
   const noUserPath = createMockWxImage(loadOnNextTick(5, 6));
   noUserPath.wx.getFileSystemManager = () => fs;
-  await decodeWxImage(noUserPath.wx, PNG_BYTES, { timeoutMs: 0 });
-  assert.equal(noUserPath.srcs[0], `data:image/png;base64,${bytesToBase64(PNG_BYTES)}`);
+  await assert.rejects(
+    () => decodeWxImage(noUserPath.wx, PNG_BYTES, { timeoutMs: 0 }),
+    (err) => err instanceof WxImageDecodeError && err.code === WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
+  );
+  assert.deepEqual(noUserPath.srcs, []);
 });
 
-test('async writeFile fallback is used when writeFileSync is missing', async () => {
+test('async writeFile is used when writeFileSync is missing and fail callback rejects typed error', async () => {
   const writes = [];
   const mock = createMockWxImage(loadOnNextTick(7, 7));
   mock.wx.env = { USER_DATA_PATH: 'usr' };
@@ -264,29 +275,41 @@ test('async writeFile fallback is used when writeFileSync is missing', async () 
     mkdirSync() {},
     writeFile(opts) { opts.fail({ errMsg: 'writeFile:fail no space' }); },
   });
-  await decodeWxImage(failWrite.wx, JPEG_BYTES, { timeoutMs: 0 });
-  assert.equal(failWrite.srcs[0], `data:image/jpeg;base64,${bytesToBase64(JPEG_BYTES)}`);
+  await assert.rejects(
+    () => decodeWxImage(failWrite.wx, JPEG_BYTES, { timeoutMs: 0 }),
+    (err) => err instanceof WxImageDecodeError
+      && err.code === WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED
+      && err.cause && err.cause.errMsg === 'writeFile:fail no space',
+  );
+  assert.deepEqual(failWrite.srcs, []);
 });
 
-test('mkdirSync already-exists errors are ignored; other mkdir errors still let the write fail into data URI fallback', async () => {
+test('mkdir failures fail closed without attempting a data URI fallback', async () => {
   const { fs, calls } = createMockFs();
   const existsErr = Object.assign(new Error('mkdirSync:fail directory already exists'), { errCode: 'WX_SHIM_DIR_EXISTS' });
   fs.mkdirSync = () => { throw existsErr; };
   const mock = createMockWxImage(loadOnNextTick(9, 9));
   mock.wx.env = { USER_DATA_PATH: 'wxfile://usr' };
   mock.wx.getFileSystemManager = () => fs;
-  await decodeWxImage(mock.wx, PNG_BYTES, { timeoutMs: 0 });
-  assert.equal(calls.write.length, 1);
-  assert.equal(mock.srcs[0], `wxfile://usr/__audit_img/${fnv1aHex(PNG_BYTES)}.png`);
+  await assert.rejects(
+    () => decodeWxImage(mock.wx, PNG_BYTES, { timeoutMs: 0 }),
+    (err) => err instanceof WxImageDecodeError && err.code === WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED && err.cause === existsErr,
+  );
+  assert.equal(calls.write.length, 0);
+  assert.deepEqual(mock.srcs, []);
 
   const broken = createMockWxImage(loadOnNextTick(9, 9));
   broken.wx.env = { USER_DATA_PATH: 'wxfile://usr' };
+  const eacces = new Error('EACCES');
   broken.wx.getFileSystemManager = () => ({
-    mkdirSync() { throw new Error('EACCES'); },
+    mkdirSync() { throw eacces; },
     writeFileSync() { throw new Error('no such directory'); },
   });
-  await decodeWxImage(broken.wx, PNG_BYTES, { timeoutMs: 0 });
-  assert.equal(broken.srcs[0], `data:image/png;base64,${bytesToBase64(PNG_BYTES)}`);
+  await assert.rejects(
+    () => decodeWxImage(broken.wx, PNG_BYTES, { timeoutMs: 0 }),
+    (err) => err instanceof WxImageDecodeError && err.code === WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED && err.cause === eacces,
+  );
+  assert.deepEqual(broken.srcs, []);
 });
 
 // --- SVG bytes / data URIs -------------------------------------------------
@@ -376,43 +399,38 @@ test('URL-encoded SVG data URI string is rejected unless options.svgToPng is sup
   assert.equal(withConv.srcs[0], `data:image/png;base64,${bytesToBase64(PNG_BYTES)}`);
 });
 
-test('base64 SVG data URI string retries through svgToPng when wx.createImage errors', async () => {
+test('base64 SVG data URI load failure rejects with cause and never retries through svgToPng', async () => {
   const dataUri = `data:image/svg+xml;base64,${bytesToBase64(SVG_BYTES)}`;
+  const hostError = { errMsg: 'RET_NOT_EXISTS' };
   const failing = (img) => {
-    queueMicrotask(() => { if (typeof img.onerror === 'function') img.onerror({ errMsg: 'RET_NOT_EXISTS' }); });
+    queueMicrotask(() => { if (typeof img.onerror === 'function') img.onerror(hostError); });
   };
   const noConv = createMockWxImage(failing);
   await assert.rejects(
     () => decodeWxImage(noConv.wx, dataUri, { timeoutMs: 0 }),
     (err) => err instanceof WxImageDecodeError
       && err.code === WX_IMAGE_DECODE_ERROR_CODES.SVG_DECODE_FAILED
-      && /svgToPng/.test(err.message),
+      && err.cause === hostError,
   );
 
-  const seen = [];
-  const withConv = createMockWxImage((img) => {
-    if (img._src.startsWith('data:image/png')) {
-      queueMicrotask(() => {
-        img.naturalWidth = 6;
-        img.naturalHeight = 6;
-        img.onload({ type: 'load' });
-      });
-      return;
-    }
-    failing(img);
-  });
-  const result = await decodeWxImage(withConv.wx, dataUri, {
-    timeoutMs: 0,
-    writeTempFile: false,
-    svgToPng(svgText, ctx) {
-      seen.push({ svgText, source: ctx.source });
-      return PNG_BYTES;
-    },
-  });
-  assert.equal(result.width, 6);
-  assert.equal(seen[0].svgText, SVG_TEXT);
-  assert.equal(withConv.srcs.length, 2);
-  assert.equal(withConv.srcs[1], `data:image/png;base64,${bytesToBase64(PNG_BYTES)}`);
+  let converterCalls = 0;
+  const withConv = createMockWxImage(failing);
+  await assert.rejects(
+    () => decodeWxImage(withConv.wx, dataUri, {
+      timeoutMs: 0,
+      writeTempFile: false,
+      svgToPng() {
+        converterCalls += 1;
+        return PNG_BYTES;
+      },
+    }),
+    (err) => err instanceof WxImageDecodeError
+      && err.code === WX_IMAGE_DECODE_ERROR_CODES.SVG_DECODE_FAILED
+      && err.cause === hostError,
+  );
+  assert.equal(converterCalls, 0);
+  assert.equal(withConv.srcs.length, 1);
+  assert.equal(withConv.srcs[0], dataUri);
 });
 
 // --- WebP & unknown formats ------------------------------------------------
@@ -495,22 +513,24 @@ test('unknown bytes throw a descriptive unsupported-format error', async () => {
   assert.equal(mock.createCalls, 0);
 });
 
-// --- load failures, zero dimensions, fallbacks -----------------------------
+// --- load failures and zero dimensions -------------------------------------
 
-test('onerror rejects with WX_IMAGE_LOAD_FAILED including host errMsg', async () => {
+test('onerror rejects with WX_IMAGE_LOAD_FAILED including host errMsg and cause', async () => {
+  const hostError = { errMsg: 'decode failed: bad crc' };
   const mock = createMockWxImage((img) => {
-    queueMicrotask(() => { img.onerror({ errMsg: 'decode failed: bad crc' }); });
+    queueMicrotask(() => { img.onerror(hostError); });
   });
   await assert.rejects(
     () => decodeWxImage(mock.wx, 'broken.png', { timeoutMs: 0 }),
     (err) => err instanceof WxImageDecodeError
       && err.code === WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED
+      && err.cause === hostError
       && /broken\.png/.test(err.message)
       && /bad crc/.test(err.message),
   );
 });
 
-test('onload with 0x0 dimensions rejects unless options width/height fallback is provided', async () => {
+test('onload with 0x0 dimensions always rejects even when dimension options are provided', async () => {
   const zero = createMockWxImage((img) => {
     queueMicrotask(() => { img.onload({ type: 'load' }); });
   });
@@ -518,22 +538,24 @@ test('onload with 0x0 dimensions rejects unless options width/height fallback is
     () => decodeWxImage(zero.wx, 'zero.png', { timeoutMs: 0 }),
     (err) => err instanceof WxImageDecodeError
       && err.code === WX_IMAGE_DECODE_ERROR_CODES.NO_DIMENSIONS
-      && /options\.width\/options\.height/.test(err.message),
+      && err.cause instanceof Error,
   );
 
-  const zero2 = createMockWxImage((img) => {
+  const withWidthOption = createMockWxImage((img) => {
     queueMicrotask(() => { img.onload({ type: 'load' }); });
   });
-  const fallback = await decodeWxImage(zero2.wx, 'zero.png', { timeoutMs: 0, width: 50, height: 25 });
-  assert.equal(fallback.width, 50);
-  assert.equal(fallback.height, 25);
+  await assert.rejects(
+    () => decodeWxImage(withWidthOption.wx, 'zero.png', { timeoutMs: 0, width: 50, height: 25 }),
+    (err) => err instanceof WxImageDecodeError && err.code === WX_IMAGE_DECODE_ERROR_CODES.NO_DIMENSIONS,
+  );
 
-  const zero3 = createMockWxImage((img) => {
+  const withExpectedOption = createMockWxImage((img) => {
     queueMicrotask(() => { img.onload({ type: 'load' }); });
   });
-  const expected = await decodeWxImage(zero3.wx, 'zero.png', { timeoutMs: 0, expectedWidth: 60, expectedHeight: 30 });
-  assert.equal(expected.width, 60);
-  assert.equal(expected.height, 30);
+  await assert.rejects(
+    () => decodeWxImage(withExpectedOption.wx, 'zero.png', { timeoutMs: 0, expectedWidth: 60, expectedHeight: 30 }),
+    (err) => err instanceof WxImageDecodeError && err.code === WX_IMAGE_DECODE_ERROR_CODES.NO_DIMENSIONS,
+  );
 
   const partial = createMockWxImage((img) => {
     queueMicrotask(() => {
@@ -542,9 +564,10 @@ test('onload with 0x0 dimensions rejects unless options width/height fallback is
       img.onload({ type: 'load' });
     });
   });
-  const mixed = await decodeWxImage(partial.wx, 'partial.png', { timeoutMs: 0, height: 24 });
-  assert.equal(mixed.width, 48);
-  assert.equal(mixed.height, 24);
+  await assert.rejects(
+    () => decodeWxImage(partial.wx, 'partial.png', { timeoutMs: 0, height: 24 }),
+    (err) => err instanceof WxImageDecodeError && err.code === WX_IMAGE_DECODE_ERROR_CODES.NO_DIMENSIONS,
+  );
 });
 
 // --- timeout & sync-complete guard -----------------------------------------
