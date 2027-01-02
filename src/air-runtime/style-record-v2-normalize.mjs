@@ -239,7 +239,12 @@ function v2Color4Valid(raw) {
   return false;
 }
 
-const STYLE_V2_META = Symbol('airRuntimeStyleV2');
+// The v2 meta lives in a module-private WeakMap keyed by the style object.
+// A per-style hidden symbol property had to be attached with
+// Object.defineProperty on every fresh normalized style (enumerable:false),
+// which dominated the hot path; WeakMap get/set keeps the meta invisible to
+// Object.keys, spread, JSON and deepStrictEqual without that cost.
+const STYLE_V2_META_MAP = new WeakMap();
 
 const V2_F32_SCRATCH = new Float32Array(1);
 const V2_U32_SCRATCH = new Uint32Array(V2_F32_SCRATCH.buffer);
@@ -362,14 +367,12 @@ export const V2_CLIP_RADIUS_KEYWORD_NAME = new Map([
   [SIDE_V2_CLIP_RADIUS_KEYWORD.farthestCorner, 'farthest-corner'],
 ]);
 export function styleV2MetaOf(style) {
-  return style && typeof style === 'object' ? style[STYLE_V2_META] || null : null;
+  return style && typeof style === 'object' ? (STYLE_V2_META_MAP.get(style) || null) : null;
 }
 
 export function attachStyleV2Meta(style, meta) {
   if (!style || typeof style !== 'object' || !meta) return style;
-  Object.defineProperty(style, STYLE_V2_META, {
-    value: meta, enumerable: false, configurable: true, writable: true,
-  });
+  STYLE_V2_META_MAP.set(style, meta);
   return style;
 }
 
@@ -1634,6 +1637,12 @@ const NORMALIZE_STYLE_V2_CONTENT_CACHE_MAX = 1024;
 // keyed by an FNV-1a hash of the 128 words, one entry per hash, verified by a
 // full word-snapshot compare. Entries never hold row or table references.
 const NORMALIZE_STYLE_V2_CONTENT_CACHE = new Map();
+// Reference hint for callers that reuse the same words array (M873 style-row
+// reuse): words instance -> numeric cache key. Holds only a number, so FIFO
+// eviction still bounds memory. A hit is accepted only when the key still
+// resolves in the bounded cache AND the full 128-word snapshot matches; any
+// in-place edit of words misses and falls back to hashing the live words.
+const V2_CONTENT_REF_CACHE = new WeakMap();
 
 // Callers replace top-level fields on the normalized style (clip geometry,
 // host extras, animation overrides), so a cached template is only ever handed
@@ -1644,14 +1653,17 @@ const NORMALIZE_STYLE_V2_CONTENT_CACHE = new Map();
 function cloneNormalizedV2Style(t) {
   const fontFamilyList = t.fontFamilyList;
   const fontVariantNumeric = t.fontVariantNumeric;
+  const textShadowRef = t.textShadowRef;
+  const filter = t.filter;
+  const backdropFilter = t.backdropFilter;
   const copy = {
-    bgColor: t.bgColor.slice(),
-    color: t.color.slice(),
-    borderColor: t.borderColor.slice(),
-    borderWidths: t.borderWidths.slice(),
+    bgColor: [t.bgColor[0], t.bgColor[1], t.bgColor[2], t.bgColor[3]],
+    color: [t.color[0], t.color[1], t.color[2], t.color[3]],
+    borderColor: [t.borderColor[0], t.borderColor[1], t.borderColor[2], t.borderColor[3]],
+    borderWidths: [t.borderWidths[0], t.borderWidths[1], t.borderWidths[2], t.borderWidths[3]],
     borderWidth: t.borderWidth,
     borderStyle: t.borderStyle,
-    radius: t.radius.slice(),
+    radius: [t.radius[0], t.radius[1], t.radius[2], t.radius[3]],
     radiusRaw: t.radiusRaw,
     opacity: t.opacity,
     mixBlendMode: t.mixBlendMode,
@@ -1665,7 +1677,7 @@ function cloneNormalizedV2Style(t) {
     transform: t.transform,
     transformRef: t.transformRef,
     shadowRef: t.shadowRef,
-    textShadowRef: t.textShadowRef.slice(),
+    textShadowRef: textShadowRef.length === 0 ? [] : textShadowRef.slice(),
     gradRef: t.gradRef,
     backgroundLayers: t.backgroundLayers,
     textGradient: t.textGradient,
@@ -1686,8 +1698,8 @@ function cloneNormalizedV2Style(t) {
     clipPath: t.clipPath,
     resolvedClipPath: t.resolvedClipPath,
     clipBox: t.clipBox,
-    filter: t.filter.slice(),
-    backdropFilter: t.backdropFilter.slice(),
+    filter: filter.length === 0 ? [] : filter.slice(),
+    backdropFilter: backdropFilter.length === 0 ? [] : backdropFilter.slice(),
     fontVariantNumeric: Array.isArray(fontVariantNumeric) ? fontVariantNumeric.slice() : fontVariantNumeric,
     animation: t.animation,
     transition: t.transition,
@@ -1698,7 +1710,7 @@ function cloneNormalizedV2Style(t) {
     textDecoration: t.textDecoration,
     selectionStyle: t.selectionStyle,
     transformOrigin: t.transformOrigin,
-    paddingWidths: t.paddingWidths.slice(),
+    paddingWidths: [t.paddingWidths[0], t.paddingWidths[1], t.paddingWidths[2], t.paddingWidths[3]],
     whiteSpace: t.whiteSpace,
     wordBreak: t.wordBreak,
     overflowWrap: t.overflowWrap,
@@ -1708,14 +1720,21 @@ function cloneNormalizedV2Style(t) {
   if (t.radiusPercent !== undefined) copy.radiusPercent = t.radiusPercent;
   if (t.outlineStyle !== undefined) copy.outlineStyle = t.outlineStyle;
   if (t.outlineWidthPresent !== undefined) copy.outlineWidthPresent = t.outlineWidthPresent;
-  const meta = t[STYLE_V2_META];
-  if (meta) attachStyleV2Meta(copy, meta);
+  const meta = STYLE_V2_META_MAP.get(t);
+  if (meta) STYLE_V2_META_MAP.set(copy, meta);
   return copy;
 }
 
 function v2WordsSnapshotEqual(words, snapshot) {
-  for (let i = 0; i < STYLE_RECORD_V2_STRIDE_WORDS; i += 1) {
-    if ((words[i] >>> 0) !== snapshot[i]) return false;
+  for (let i = 0; i < STYLE_RECORD_V2_STRIDE_WORDS; i += 8) {
+    if (words[i] !== snapshot[i]
+      || words[i + 1] !== snapshot[i + 1]
+      || words[i + 2] !== snapshot[i + 2]
+      || words[i + 3] !== snapshot[i + 3]
+      || words[i + 4] !== snapshot[i + 4]
+      || words[i + 5] !== snapshot[i + 5]
+      || words[i + 6] !== snapshot[i + 6]
+      || words[i + 7] !== snapshot[i + 7]) return false;
   }
   return true;
 }
@@ -1757,6 +1776,7 @@ function v2ContentCacheStore(hash, words, style) {
     words: words.slice(),
     style: cloneNormalizedV2Style(style),
   });
+  V2_CONTENT_REF_CACHE.set(words, hash);
 }
 
 const NORMALIZE_STYLE_V2_SIDEFORM_CACHE_MAX = 1024;
@@ -1772,6 +1792,7 @@ const NORMALIZE_STYLE_V2_SIDEFORM_CACHE_MAX = 1024;
 // cannot change in place; anything else still goes through
 // v2SideValueSnapshotEqual).
 const NORMALIZE_STYLE_V2_SIDEFORM_CACHE = new Map();
+const V2_SIDEFORM_REF_CACHE = new WeakMap();
 const V2_SIDE_SNAPSHOT_UNSUPPORTED = Symbol('v2SideSnapshotUnsupported');
 
 // Positive-only memo for deeply frozen plain data graphs: a frozen plain-only
@@ -2069,6 +2090,7 @@ function v2SideFormCacheStore(key, words, rows, tables, refBox, gradLen, deps, s
     deps: depEntries,
     style: cloneNormalizedV2Style(style),
   });
+  V2_SIDEFORM_REF_CACHE.set(words, key);
   return true;
 }
 
@@ -2202,9 +2224,17 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     && !v2HasSideTableRef(words);
   let contentHash = -1;
   if (tableIndependent) {
+    const hintHash = V2_CONTENT_REF_CACHE.get(words);
+    if (hintHash !== undefined) {
+      const hintEntry = v2ContentCacheLookup(hintHash, words);
+      if (hintEntry !== undefined) return cloneNormalizedV2Style(hintEntry.style);
+    }
     contentHash = v2WordsHash(words);
     const contentEntry = v2ContentCacheLookup(contentHash, words);
-    if (contentEntry !== undefined) return cloneNormalizedV2Style(contentEntry.style);
+    if (contentEntry !== undefined) {
+      V2_CONTENT_REF_CACHE.set(words, contentHash);
+      return cloneNormalizedV2Style(contentEntry.style);
+    }
   }
 
   let rows;
@@ -2218,6 +2248,11 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   const sideDeps = tableIndependent ? null : [];
   let sideKey = null;
   if (!tableIndependent) {
+    const hintKey = V2_SIDEFORM_REF_CACHE.get(words);
+    if (hintKey !== undefined && NORMALIZE_STYLE_V2_SIDEFORM_CACHE.has(hintKey)) {
+      const sideEntry = v2SideFormCacheLookup(hintKey, words, tables, refBox, gradLen);
+      if (sideEntry !== undefined) return cloneNormalizedV2Style(sideEntry.style);
+    }
     sideKey = v2SideFormCacheKey(words, refBox, gradLen);
     const sideEntry = v2SideFormCacheLookup(sideKey, words, tables, refBox, gradLen);
     if (sideEntry !== undefined) return cloneNormalizedV2Style(sideEntry.style);
