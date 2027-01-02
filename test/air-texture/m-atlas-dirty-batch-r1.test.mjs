@@ -33,7 +33,10 @@ function createSimGL() {
     [GL.UNPACK_ALIGNMENT, 4],
     [GL.UNPACK_SKIP_PIXELS, 0],
     [GL.UNPACK_SKIP_ROWS, 0],
+    [GL.UNPACK_FLIP_Y_WEBGL, false],
+    [GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false],
   ]);
+  const enabledCaps = new Set();
 
   function currentBound() {
     return boundByUnit.get(activeUnit) || null;
@@ -72,6 +75,10 @@ function createSimGL() {
 
   const gl = {
     ...GL,
+    UNPACK_ROW_LENGTH: 0x0cf2,
+    isEnabled(cap) { return enabledCaps.has(cap); },
+    enable(cap) { enabledCaps.add(cap); },
+    disable(cap) { enabledCaps.delete(cap); },
     calls,
     draws,
     boundByUnit,
@@ -535,12 +542,21 @@ test('M951 r1 P2-3 uploader.bindTexture page-based for page object & index; bind
   }
   assert.ok(rawTexId !== null);
 
+  uploader.manager.invalidateBindCache();
   uploader.bindTexture(atlas.getPages()[0], 0);
   assert.equal(gl.boundByUnit.get(GL.TEXTURE0), page0Handle, 'bindTexture(pageObj) works');
+  assert.throws(
+    () => uploader.bindTexture(0, 0),
+    (err) => err && err.name === 'AtlasTextureUploaderError' && err.code === 'ERR_AIR_ATLAS_BIND_FAILED',
+  );
+  uploader.manager.invalidateBindCache();
   uploader.bindTexture(0, 0);
   assert.equal(gl.boundByUnit.get(GL.TEXTURE0), page0Handle, 'bindTexture(0) works');
 
   const infoLate = atlas.addGlyph(makeGlyph('late', 67, 12, 12, 99));
+  assert.equal(uploader.bindTexture(infoLate, 1), true);
+  assert.equal(gl.boundByUnit.get(GL.TEXTURE0 + 1), page0Handle);
+  uploader.manager.bindTexture(null, 0);
   uploader.bindTexture(infoLate, 0);
   gl.drawArrays(GL.TRIANGLES, 0, 3);
   assert.deepEqual(gl.draws.at(-1).snapshot, atlas.getPages()[0].data);

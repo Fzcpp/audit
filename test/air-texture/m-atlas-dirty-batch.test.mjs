@@ -30,8 +30,11 @@ function createPixelMockGL() {
     [GL.UNPACK_ALIGNMENT, 4],
     [GL.UNPACK_SKIP_PIXELS, 0],
     [GL.UNPACK_SKIP_ROWS, 0],
+    [GL.UNPACK_FLIP_Y_WEBGL, false],
+    [GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false],
     [0x0cf2, 0], // UNPACK_ROW_LENGTH
   ]);
+  const enabledCaps = new Set();
   const draws = [];
 
   function currentBound() {
@@ -84,8 +87,11 @@ function createPixelMockGL() {
     getParameter(pname) {
       if (pname === GL.ACTIVE_TEXTURE) return activeUnit;
       if (pname === GL.TEXTURE_BINDING_2D) return currentBound();
-      return null;
+      return pixelStore.has(pname) ? pixelStore.get(pname) : null;
     },
+    isEnabled(cap) { return enabledCaps.has(cap); },
+    enable(cap) { enabledCaps.add(cap); },
+    disable(cap) { enabledCaps.delete(cap); },
     bindTexture(target, handle) {
       calls.push({ method: 'bindTexture', args: [target, handle] });
       boundByUnit.set(activeUnit, handle || null);
@@ -367,6 +373,7 @@ test('M951 second frame with zero new glyphs issues ZERO uploads; partial 10-gly
     assert.equal(gl.callsTo('texImage2D').length, 0);
 
     // Even with an actual draw on the idle frame, still zero uploads.
+    uploader.manager.invalidateBindCache();
     uploader.bindTexture(0);
     gl.drawArrays(GL.TRIANGLE_STRIP, 0, 4);
     assert.equal(gl.callsTo('texSubImage2D').length, 0, 'draw on idle frame still issues ZERO uploads');
@@ -434,10 +441,24 @@ test('M951 bindTexture-for-draw flushes late glyph adds before binding on both m
   const H = 256;
   const gl = createPixelMockGL();
   const atlas = createGlyphAtlas({ maxWidth: W, maxHeight: H, padding: 2, format: 'r8' });
-  const uploader = createGlyphAtlasUploader({ atlas, gl });
+  const manager = createTextureManager({ gl });
+  const uploader = createGlyphAtlasUploader({
+    atlas,
+    gl,
+    textureManager: {
+      ...manager,
+      createTexture: (opts) => manager.createTexture(opts),
+      updateSubTexture: (texId, update) => manager.updateSubTexture(texId, update),
+      queueAtlasUpdate: (texId, update) => manager.queueAtlasUpdate(texId, update),
+      flushAtlasUploads: (texId) => manager.flushAtlasUploads(texId),
+      bindTexture: (texId, unit) => { manager.bindTexture(texId, unit); return true; },
+      getTextureHandle: (texId) => manager.getTextureHandle(texId),
+    },
+  });
   atlas.addGlyph(makeGlyph('A', 65, 12, 14, 5));
   uploader.sync();
   // Confirm uploader.bindTexture resolves the GL texture on unit 0.
+  uploader.manager.invalidateBindCache();
   uploader.bindTexture(0, 0);
   assert.equal(gl.boundByUnit.get(GL.TEXTURE0), uploader.getTexture(0));
 
@@ -446,6 +467,7 @@ test('M951 bindTexture-for-draw flushes late glyph adds before binding on both m
   const infoD = atlas.addGlyph(makeGlyph('D', 68, 12, 14, 211));
   assert.ok(infoD);
   const beforeSubs = gl.callsTo('texSubImage2D').length;
+  uploader.manager.bindTexture(null, 0);
   uploader.bindTexture(0, 0);
   gl.drawArrays(GL.TRIANGLE_STRIP, 0, 4);
   const afterSubs = gl.callsTo('texSubImage2D').length;
@@ -640,7 +662,7 @@ test('M951 batcher unit API (createAtlasUploadBatcher) and duplicate addGlyph id
   uploader.dispose();
 });
 
-test('M951 hostile / malformed dirty rect inputs never throw and never produce NaN rects', () => {
+test('M951 hostile dirty rect inputs fail closed with AtlasDirtyError and non-finite shapes never yield NaN rects', () => {
   const hostileRect = new Proxy({}, {
     get() {
       throw new Error('hostile getter');
@@ -651,11 +673,26 @@ test('M951 hostile / malformed dirty rect inputs never throw and never produce N
       throw new Error('hostile option getter');
     },
   });
-  assert.doesNotThrow(() => coalesceDirtyRects([hostileRect, null, undefined, 42, 'x', {}], hostileOpts));
-  assert.deepEqual(coalesceDirtyRects([hostileRect, { x: NaN, y: 0, w: 5, h: 5 }, { x: 2, y: 2, w: -3, h: 4 }], { width: 64, height: 64 }), []);
+  assert.throws(
+    () => coalesceDirtyRects([hostileRect, null, undefined, 42, 'x', {}], hostileOpts),
+    (err) => err && err.name === 'AtlasDirtyError'
+      && err.code === 'ATLAS_DIRTY_INVALID_OPTION'
+      && err.cause && /hostile option getter/.test(err.cause.message || ''),
+  );
+  assert.throws(
+    () => coalesceDirtyRects([hostileRect, { x: NaN, y: 0, w: 5, h: 5 }, { x: 2, y: 2, w: -3, h: 4 }], { width: 64, height: 64 }),
+    (err) => err && err.name === 'AtlasDirtyError'
+      && err.code === 'ATLAS_DIRTY_RECT_INVALID'
+      && err.cause && /hostile getter/.test(err.cause.message || ''),
+  );
+  assert.deepEqual(coalesceDirtyRects([{ x: NaN, y: 0, w: 5, h: 5 }, { x: 2, y: 2, w: -3, h: 4 }], { width: 64, height: 64 }), []);
   assert.deepEqual(coalesceDirtyRects(null, { width: 64, height: 64 }), []);
-  assert.doesNotThrow(() => normalizeDirtyRect({ x: Symbol('s'), y: 0, w: 2, h: 2 }, 32, 32));
-  assert.equal(normalizeDirtyRect({ x: Symbol('s'), y: 0, w: 2, h: 2 }, 32, 32), null);
+  assert.throws(
+    () => normalizeDirtyRect({ x: Symbol('s'), y: 0, w: 2, h: 2 }, 32, 32),
+    (err) => err && err.name === 'AtlasDirtyError'
+      && err.code === 'ATLAS_DIRTY_RECT_INVALID'
+      && err.cause instanceof TypeError,
+  );
 });
 
 test('M951 multi-frame interleaved overlapping rects, immediate uploads, and dirty UNPACK state stay pixel-exact', () => {
