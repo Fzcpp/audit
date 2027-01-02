@@ -360,6 +360,76 @@
 
 - **诚实红线（不变）**：M1 正式 `windowValid=true` 硬门、M2 十五门、M3、L3/L4 均仍未通过/未验；体积/sha 仅 provenance 不换算时延；本任务未跑 cargo/全量 `node --test`/浏览器；「已合入」为 `git log`/祖先关系事实，不冒称运行时全绿或测试全绿；评审/分支声明测试数已标注来源；M235/M237/M253 survey 报告未入库，仅以 tower 台账/收件箱与摘要为准。
 
+### 0.1ac 2027-01-02 性能攻坚第二波证据台账（M924/M936/M937/M969 修复、M949–M975 JS 热点批、M964 真实游戏纯 Node profile 与 audit-tencent s5 证据，DOCSYNC2 / M988 追加，dated 2027-01-02；全部性能测量为 windowValid=false 开发参考）
+
+> 置顶证据小节，插在 M948 所加 **§0.1ab** 之前；§0.1ab（其中「M937/M924/INPUTLATFIX 在途未合入」为其 `3b321820` 时点历史记录）、§0.1aa 及以下全部历史原文保留不改写。对应状态/路线小节见 `docs/09` **§0.1ae**。本 worktree `git rev-parse HEAD` 实测 = 本地 `audit-tower-base` = **`658389557c96ecadd2150ff2eafeb624d965ec60`**（短 `65838955`）；`git rev-list --count --first-parent` 实测 `6c2ca8c5..HEAD` = **26**（26 merge + 0 非 merge）、`4f16ed15~20..HEAD` = **24**（24 merge）【代码实证】。所有 merge sha 均由本任务 `git log` 实查并以 `git merge-base --is-ancestor <sha> HEAD` 核验祖先关系【代码实证】；性能比例、微基准与远端浏览器运行数字除注明产物实测外均为任务/主管口径 **`windowValid=false` 开发参考【未证实待验】**，本任务未启动 Chrome/Playwright、未联网、未跑 cargo 重建、未重跑性能基准。
+
+**A. 口径与当前产物实测**
+
+- **硬门红线不变**：**M1 正式 `windowValid=true` 硬门、M2 十五门、M3、L3 模拟器、L4 真机均仍未通过 / 未验；L4 未测（无 L4 主张）**。本表所有性能数字均为 **`windowValid=false` 开发参考**，不作硬门或基线证据。
+- **Tower 直推与模型并发口径**：日常 Tower 直推 `audit-tower-base:main` → `Fzcpp/audit:main` **不运行也不冒充 PR 必需检查**（`scope-guard` / `directed-tests` / `kernel-gate`）；模型按 **ADR-036** 全员显式 `Unsee/kimi-k3.2-flash`（max 思考），并发硬上限 **32**（**ADR-035**，持续目标约 26–30）。
+- **统一核心产物（本任务在当前 HEAD 用 Node `fs`/`crypto`/`WebAssembly` 实测【代码实证】）**：`crates/audit-core/dist/audit_core.wasm` **3,040,017 B**、sha256 **`34c55e9749ccca883abee2877ac4c3699a4cd06f2715ae8443b912de4ecb7fa4`**（短 `34c55e97…fa4`）、**325 exports**、**0 imports**、实例化调用 `air_core_abi_version()=5`、`air_core_capabilities()=0x7ffffffe`（2147483646）；`audit_core.wasm.br` **753,518 B**、sha256 `d60cff5bbf43788f8fec75fb1030c0de11af33627e3c19d370c5d8ca583208c4`（`d60cff5b…08c4`）。该产物即 **M924**（merge `13b183b4`）重编版本，`test/air-core-gate/core-v5-dist-pin.test.mjs:97` pin 一致；字节/sha 仅作 provenance，不换算时延。
+
+**B. 已合入内核与工具修复证据（merge 均为 HEAD 祖先【代码实证】）**
+
+| Mission / merge sha | 代码与测试落盘证据【代码实证】 | 性能 / 运行口径与边界 |
+|---|---|---|
+| **M924 DIRTYINHERIT** `13b183b4`（全 `13b183b4259c24b9fdf574fcc5d744781d02094c`；分支提交 `c11377b4`） | `13b183b4^1..13b183b4` 改 7 文件（+748/−26）：重编 `audit_core.wasm`（3,033,766→3,040,017 B）+ `.br`（749,355→753,518 B）+ manifest + `core-v5-dist-pin.test.mjs`；`cascade.rs`（+181）、`lib.rs`（+135）实现窄白名单**非继承属性** inline 修改不改 `stable_fp`、不向下传播（当前 `cascade.rs:1981` 窄白名单注释、`:2061` 非继承安全白名单说明、`:2124` `pub stable_fp: Vec<u64>`、`:2316-2322` 实测）；新增 `test/air-style/dirty-inherit-scope-parity.test.mjs`（432 行，`:315` 注释 `2200 randomized steps`、7 类 raw 字节对拍 **0 diff**，`:431` 输出 8,003 节点 s3-shaped 基准）。 | 测试自带 8,003 节点 s3-shaped 基准：`air_style_resolve` dirty median **100.85ms** vs full **267.21ms**（任务口径 **`windowValid=false`**【未证实待验】，本任务未重跑）。wasm 导出 325 / ABI 5 / caps `0x7ffffffe` / 0 imports 不变。 |
+| **M937 STAGEFALLBACKRESTORE** `49506af3`（全 `49506af325c3f79f8f149c98f7c7e5f735c9b15c`） | 改 2 文件（+333/−15）：`src/air-runtime/render-plan-core.mjs`（`matchStageTreeInputs` 定义 `:6443`，回退路径注释 `:6530-6531`、`:6577-6587` 实测）在 staging token 未命中时恢复基线 `matchStageTreeInputs` 校验复用而非直接返回 `null` 全量；新增 `test/air-runtime/stage-token-fallback-restore.test.mjs`（315 行，含 `overridesApplied` 非零复用与字节一致性）。 | 定向修复 **M900** stage token 快路自回归（M932 在 `windowValid=false` 曾测 `preparePlanInput` 占比 0%→24.75%、`buildMs` mean ~6.88→~16.73ms）。修复后性能收益未在干净窗重测，`windowValid=false`【未证实待验】。 |
+| **M936 INPUTLATFIX** `15cd0bc0`（全 `15cd0bc0b19eea68aa615b3476c3ed8901f7b377`） | 改 3 文件（+690/−58）：`tools/air-stress-core/browser-probes.mjs` 页内武装一次性 click 探针（含 r1 `click count advance beyond baseline`，提交信息明确防止非按钮点击伪造 0ms 命中）+ `tools/air-stress-core/run-stress.mjs` 采样循环（`:354/:359/:382/:396/:401` 实测失败/超时/异常路径均写 `inputToVisualMs: null`）+ `test/air-stress-core/input-latency-inpage-probe.test.mjs`（420 行）。 | 消除 M929 查实的跨 CDP `before` 竞态；未命中按钮 / 计数未增 / 超时如实返回 **`null` 不伪造 `0`**。探针工具正确性证据，非帧率硬门。 |
+| **M969 RUNNERLINUXFIX** `266f9a64`（全 `266f9a64610cf5ccf724458e54623f6e80200669`；提交 `f099f778`） | 改 2 文件（+233/−14）：`tools/air-stress-core/run-stress.mjs:45` `NON_WIN32_GPU_EXTRA_ARGS`（`--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist`）、`:48-49` Noto CJK `.ttc` 候选路径、`:10/:169` `mainRoot` 平台默认；新增 `test/air-stress-core/linux-platform-defaults.test.mjs`（191 行）。 | 已随 **`521547a8`**（M970 merge `521547a8b55a2d2baed1dee5f8402e5c6bf1683f`）推送（任务上下文口径，本任务未查远端 API）。远端 `audit-tencent` 实测见 E.b。 |
+
+**C. 已合入 JS 热点优化批证据（`git log` 实查 merge sha，`git merge-base --is-ancestor` 全部判 yes【代码实证】）**
+
+| Mission | merge sha（短） | 分支内实测提交与说明 | 证据边界 |
+|---|---|---|---|
+| **M949** TEXTRUNCLONE | `dc3ad8ce` | `ecb5a467` `perf(runtime): M949 fast text run memo clone without getOwnPropertyDescriptors on hit`（`cloneTextRunMemoValue` 特化拷贝） | 新主干 profile 中其 self 占比约 **19.8% / 16.9% → 8.3% / 9.4%**（任务口径 **`windowValid=false`**【未证实待验】，本任务未复测）。 |
+| M950 SIDEFREEZE | `1706326c` | `804c40bf` 削减 `freezeSideCodecTemplate` C++ 边界开销 + FIFO side codec memo | `windowValid=false` / 未测【未证实待验】。 |
+| M951 GLYPHLOOKUP | `82f7354f` | `2b45d7e5` glyph-atlas `lookupRecord` 回退 memo 与 `hiddenSlot` 优化 | 同上。 |
+| M952 ENGINESTYLEFIELDS | `ba1daaeb` | `489e36c8` 削减 `styleFieldsPartsFresh` / extras / `fillV2Words` churn（带字节对拍测试） | 字节等价有测试，收益 `windowValid=false`。 |
+| **M953** RESOLVERVP | `ad4b7c3f` | `9da41bc3` `normalizeResolverViewport` media 字符串快路径 + **修复提交 `77856a12` `sameRawField` null 基线对齐** | 含正确性修复；收益 `windowValid=false`。 |
+| M954 SNAPLOOKUP | `453bf0b0` | `d8a30cb0` snapshot 复用避免逐节点 `contextKeyOf` 字符串构造 | `windowValid=false`【未证实待验】。 |
+| M955 V2NORMCLONE | `b3783a00` | `2b19ce55` 精简 `isDeeplyFrozenDataGraph` 内层检查 | 同上。 |
+| M956 TEXTLAYOUTITEMS | `5b448430` | `c94f1eca` text-layout 跳过 MRU memo 空转、精简 `buildItems` | 同上。 |
+| **M957** RPCWALK | `9a11ded3` | `7c95da3e` **render-plan `walk` 迭代化** + 精简 `memoizeNormalizeRowForKernel` | 同上。 |
+| M958 INLINEENCODE | `1986686c` | `4f1cc5c4` 削减 `encodeSpans` 与 `evictOldestEncodeEntry` churn | 同上。 |
+| M959 FONTENGINEHOT | `80d1ff5b` | `82c2f9cb` font-engine 深冻结证明与 family-list memo 精简 | 同上。 |
+| M960 RUSTLAYOUTHOT | `90d6fc70` | `06cd3e96` `ust1RowKey` 拼接削减、counted enums 提升、字体覆盖缓存 | 同上。 |
+| M961 UST1FREEZEOPT | `da881ae0` | `b26a2be0` 迭代式已证冻结 `deepFreezeUst1`（不动 LRU） | 同上。 |
+| M962 ANIMSAMPLEFROZEN | `6deae6ad` | `107b5cfb` host-animation-sampler 已证冻结根 memo | 同段已入 HEAD，顺带如实列出。 |
+| M963 NORMALIZERUNS | `f1138629` | `adc5a88d` 削减 `normalizeTextRuns` / `normalizeGlyph` 每字形临时数组 | `windowValid=false`【未证实待验】。 |
+| M965 BATCHPICKOPT | `4c30ad43` | `be9f35ee` 实例打包器 tracker bridge 查找提升与 attribute 偏移预计算 | 同上。 |
+| M966 LAYOUTOPSHOT | `65838955` | `5b3fd509` layout-options 纯 JS 分配削减（不跳过 value-core）；merge 即当前 HEAD | 同上。 |
+| M967 UST1DECODEINNER | `dc436fb5` | `58930504` UST1 decode/encode 内层字符串表循环优化 | 同上。 |
+| M968 TEXTWRAPADVANCE | `f585a50d` | `036479d8` `normalizeWhiteSpaceText` 与 `getAdvance` / wrap-core 开销削减 | 同上。 |
+| M970 INLINEASCIIOPT | `521547a8` | `e5fab1a4` `encodeSpans` 拷贝削减与 `decodeAsciiRun` 尾部循环优化 | 同上。 |
+| **M975** KERNELTREENODEST | `4f16ed15` | `8bb4ff3b` `fillRawFields` / `compareRawFrom` 内联循环 | 同上。 |
+
+- **区间精确构成核对（【代码实证】，脚本按 `p1..merge` 提交信息提取任务号实测）**：`git log --merges --first-parent 6c2ca8c5..HEAD` 恰为 **26 个 merge**，精确清单为：上表 **21 个 JS 优化**（M949 `dc3ad8ce`、M950 `1706326c`、M951 `82f7354f`、M952 `ba1daaeb`、M953 `ad4b7c3f`、M954 `453bf0b0`、M955 `b3783a00`、M956 `5b448430`、M957 `9a11ded3`、M958 `1986686c`、M959 `80d1ff5b`、M960 `90d6fc70`、M961 `da881ae0`、M962 `6deae6ad`、M963 `f1138629` 共 15 个，加 M965 `4c30ad43`、M966 `65838955`、M967 `dc436fb5`、M968 `f585a50d` 4 个，加 M970 `521547a8`、M975 `4f16ed15` 2 个）+ **M924 `13b183b4`、M936 `15cd0bc0`、M969 `266f9a64`**（3 个内核/工具修复）+ **M942 `c81a1d15`**（COMPPIPEOPT）、**M943 `7386ece8`**（SHAPERVIEW）（2 个）= 21 + 3 + 2 = **26 个**（0 非 merge）。`4f16ed15~20..HEAD` 实测 **24 个 merge + 0 非 merge**。边界说明：`6c2ca8c5`（M938 SAFEAREAOPT merge）本身是区间下界故不含在差集内；**M937 `49506af3`、M939 `05bc1424`、M940 `374b3736`、M941 `95abbf5e`、M944 `ca05fa6d`、M945 `d3c10aec`、M946 `b481d990`** 可从 `6c2ca8c5` 到达（被差集排除），但经 `git merge-base --is-ancestor` 逐一核验**全部是 HEAD 祖先、均已合入**。另 **M964 REALGAMEPROF** 为 `kind=survey` 且 Tower 状态 `merged`（零代码 diff、分支 ref 停在 `6c2ca8c5`），不计入代码 merge 数。
+
+**D. 在途 / 评审中未合入清单（不在 HEAD 祖先，绝不写成已合入）**
+
+- **M971 DIRTYINHERIT2**（Tower `active`）：Rust 单线精确 `inherit` 关键字与 style 属性选择器回退收窄；分支 `feat/dirtyinherit2-precise-style-keyword-and` 自 `ba1daaeb` 切出，**HEAD 祖先中无 M971 merge**（`git log` 全 refs 检索到的 `e20d2099` 为历史其他任务 `Refs: M971` 提交且亦非 HEAD 祖先）【代码实证】。
+- **M972–M987 中未合入项**（Tower 台账状态 + 特征提交 `git merge-base --is-ancestor` 实测 **NOT in HEAD**【代码实证】）：
+  - `active`：**M972** TEXTRUNCLONE2、**M973** GLYPHINFOFAST、**M978** TREEHASHOPT（`07615bce` 未入 HEAD）、**M979** ANIMADAPTEROPT、**M981** SAFEAREALOOKUP、**M982** STYLEADAPTERROWS、**M983** TEXTENCSEG、**M984** ATLASUPLOADOPT、**M985** GLTRACKERSNAP、**M986** RENDERERDRAWOPT、**M987** HOSTANIMSTAGE（注意：全 refs `git log --grep=M98x` 可能命中早期历史同号旧 mission 提交，判断「当前波次是否合入」一律以当前波分支与 Tower 台账为准，本表按当前波任务核对）。
+  - `completed`（待评审/待合入）：**M974** ENGINESTYLE3（`2389f088` 未入 HEAD）、**M976** RUSTLAYOUTLOOP（`a2a0c40c` 未入 HEAD）、**M977** RPCNORM2（`1bd55e75` 未入 HEAD）、**M980** VALUECOREWRAP（`969621db` 未入 HEAD）。
+
+**E. 画像与腾讯云验证证据（口径严格隔离）**
+
+- **E.a M964 REALGAMEPROF 纯 Node CPU profile**（`kind=survey`、零代码 diff；口径：任务/主管实测汇总，`windowValid=false`【未证实待验】，本任务未复跑）：
+  - 场景与宿主：`flippy-knife` / `clash-royale` / `crossy-road` 主界面 **`images-pending` 门控态**，**mock GL**、纯 Node 运行 adapter bundle（非 Chrome、非真 GPU 上屏）。
+  - 整体分解：每帧墙钟 **33.56–78.20ms**；**JS `src` self ~87–92%**，**wasm self 仅 ~4–6%**。
+  - 文件 self 前列：`engine.mjs` **18.3–21.0%**、`rust-layout.mjs` **14.2–17.6%**、`kernel-tree-encode.mjs` **7.8–8.7%**、`render-plan-core.mjs` **7.1–11%**。
+  - 新暴露热点与后续派发：**`value-core-adapter.mjs` 2.5–3.9%**、**`safe-area.mjs` 1.7–2.9%**——已派后续优化任务（当前对应在途/待合入 **M980 VALUECOREWRAP**、**M981 SAFEAREALOOKUP** 等，见 D，未写成已合入）。
+- **E.b 腾讯云 `audit-tencent`（Ubuntu 24.04，4 核 8G，无 GPU，Chromium 140）实测**（任务口径动态运行证据，本纯文档任务未启浏览器复跑；性能项 `windowValid=false`）：
+  - **跨平台功能正确性正向证据**：M969 合入后 audit **`s5-blur-clips`** 实测 **`ready=true`、`pageErrors=[]`、`tokenMatchRatio=1.000`、`lagTicks=0`**。
+  - **SwiftShader 性能边界证据**：该机 SwiftShader CPU 软栅格下 s5 重模糊 audit 臂 **rAF JS P50 ~7206ms、`rafFps` ~0.17**（`inputToVisualMs` 超时如实返回 **`null`**，与 M936 不伪造 0 一致）；同一窗口 orig（原版 DOM）`rafFps` 也降至 **~2.3**。结论：**无 GPU SwiftShader 不适合做重模糊帧率性能门**——低帧率来自 CPU 软栅格重模糊瓶颈，**非引擎功能错误**；不得用该窗帧率判性能硬门通过或失败。远端临时快照**已清理**（任务口径）。
+
+**F. 本任务自检记录（纯文档 scope）**
+
+- 只改 `docs/09-CURRENT-STATUS-AND-ROADMAP.md` 与本文件；未启 Chrome/Playwright、未改代码、未 push、未 `git add -A`。
+- 验证命令：`mkdir -p out && SAFE_TEST_MAX_SEC=120 node D:/Projects2027/lowpoly-game/out/safe-node-test.mjs test/smoke.test.mjs` → 实测 **`EXIT=0`**，`tests 6 / pass 6 / fail 0`（日志在 gitignored `out/smoke.log`）；`git diff --check` 无输出。
+
 ### 0.1ab 2027-01-02 性能攻坚与增量内核修复证据台账（M897/M917/M922/M923/M934 Rust 内核与 JS 热点批次，DOCSYNC / M948 追加，dated 2027-01-02；全部测量为 windowValid=false 开发参考）
 
 > 置顶证据小节，插在 §0.1aa 之前；原 §0.1aa 及以下历史快照正文保留不改写。worktree HEAD = `3b321820`；下列 merge sha 均已在本 worktree 经 `git merge-base --is-ancestor <sha> HEAD` 核为祖先【代码实证】，产物与源码事实经本任务 Node `WebAssembly`/`sha256sum`/只读核对【代码实证】；性能比例与浏览器数字为任务/主管口径的 **`windowValid=false` 开发参考窗**（`windowValid=false 开发参考，不作硬门或基线证据`），本任务未独立复测、未启动 Chrome/Playwright、未联网、未跑 cargo 重建。**M1 / M2 / M3 / L3 / L4 正式硬门仍未通过 / 未验；L4 微信真机未测（无 L4 主张）**。
