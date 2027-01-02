@@ -310,6 +310,15 @@ function runScenario(createPass, scenario) {
 
 
 
+const OVERFLOW_BLUR_STATE = Object.freeze({
+  blurPx: 2,
+  alpha: 1,
+  steps: Object.freeze([]),
+  functions: Object.freeze([Object.freeze({ name: 'blur', value: 2 })]),
+  supported: true,
+  unsupported: Object.freeze([]),
+});
+
 const SCENARIOS = [
   {
     name: 'identity fast path with drawItem hook across multiple items',
@@ -480,13 +489,116 @@ const SCENARIOS = [
       },
     ],
   },
+  {
+    name: 'radii reference overflow with finite radius fails closed before GL',
+    expectZeroGl: true,
+    steps: [
+      {
+        kind: 'apply',
+        items: [
+          {
+            kind: 9,
+            role: 'filter',
+            bounds: [0, 0, 1e308, 100],
+            filterState: OVERFLOW_BLUR_STATE,
+            radius: 5,
+          },
+        ],
+        opts: { viewport: { width: 320, height: 240 }, scale: 10 },
+      },
+      {
+        kind: 'apply',
+        items: [
+          {
+            kind: 9,
+            role: 'filter',
+            bounds: [0, 0, 1e308, 100],
+            filterState: OVERFLOW_BLUR_STATE,
+            radius: 0,
+          },
+        ],
+        opts: { viewport: { width: 320, height: 240 }, scale: 10 },
+      },
+      {
+        kind: 'apply',
+        items: [
+          {
+            kind: 9,
+            role: 'filter',
+            bounds: [0, 0, 1e308, 100],
+            filterState: OVERFLOW_BLUR_STATE,
+            radius: '5',
+          },
+        ],
+        opts: { viewport: { width: 320, height: 240 }, scale: 10 },
+      },
+      {
+        kind: 'apply',
+        items: [
+          {
+            kind: 9,
+            role: 'filter',
+            bounds: [0, 0, 1e308, 100],
+            filterState: OVERFLOW_BLUR_STATE,
+            radius: [3, 4, 5, 6],
+          },
+        ],
+        opts: { viewport: { width: 320, height: 240 }, scale: 10 },
+      },
+    ],
+  },
+  {
+    name: 'radii raw entry error precedence beats non-finite width guard',
+    expectZeroGl: true,
+    steps: [
+      {
+        kind: 'apply',
+        items: [
+          {
+            kind: 9,
+            role: 'filter',
+            bounds: [0, 0, 1e308, 100],
+            filterState: OVERFLOW_BLUR_STATE,
+            radius: 'bad',
+          },
+        ],
+        opts: { viewport: { width: 320, height: 240 }, scale: 10 },
+      },
+      {
+        kind: 'apply',
+        items: [
+          {
+            kind: 9,
+            role: 'filter',
+            bounds: [0, 0, 1e308, 100],
+            filterState: OVERFLOW_BLUR_STATE,
+            radius: [3, 'bad'],
+          },
+        ],
+        opts: { viewport: { width: 320, height: 240 }, scale: 10 },
+      },
+      {
+        kind: 'apply',
+        items: [
+          {
+            kind: 9,
+            role: 'filter',
+            bounds: [0, 0, 1e308, 100],
+            filterState: OVERFLOW_BLUR_STATE,
+            radius: { topLeft: 1, topRight: 'bad', bottomRight: 2, bottomLeft: 3 },
+          },
+        ],
+        opts: { viewport: { width: 320, height: 240 }, scale: 10 },
+      },
+    ],
+  },
 ];
 
 for (const scenario of SCENARIOS) {
   test(`M1112 GL transcript, draws, hook args and result parity: ${scenario.name}`, () => {
     const base = runScenario(baselineModule.createElementFilterPass, scenario);
     const next = runScenario(branchModule.createElementFilterPass, scenario);
-    assert.ok(base.log.length > 0 || scenario.steps.some((s) => s.kind === 'computeRegion'), 'scenario exercises GL work or region compute');
+    assert.ok(base.log.length > 0 || scenario.expectZeroGl || scenario.steps.some((s) => s.kind === 'computeRegion'), 'scenario exercises GL work or region compute or expected zero-GL fail-closed');
     assert.deepEqual(next.log, base.log, 'GL method name + exact argument sequence must match baseline');
     assert.deepEqual(next.draws, base.draws, 'draw history (uniforms/viewport/caps) must match baseline');
     assert.deepEqual(next.results, base.results, 'returned results and running pass stats must match baseline');
@@ -496,6 +608,26 @@ for (const scenario of SCENARIOS) {
     assert.equal(next.disposeError, base.disposeError);
     assert.equal(next.uniqueHookArrays, true, 'every hook invocation receives fresh independent arrays');
     assert.equal(base.uniqueHookArrays, true);
+    const errCodeOf = (r) => (r.ok ? r.value && r.value.code : r.code);
+    const errMsgOf = (r) => (r.ok ? r.value && r.value.message : r.message);
+    if (scenario.name.startsWith('radii reference overflow')) {
+      assert.deepEqual(base.log, [], 'baseline emits zero GL calls on overflow');
+      assert.deepEqual(next.log, [], 'branch emits zero GL calls on overflow');
+      assert.deepEqual(base.results.map(errCodeOf), Array(4).fill('ERR_AIR_ELEMENT_FILTER_PASS_FAILED'));
+      assert.match(String(errMsgOf(base.results[0])), /normalizeRadii: width\/height must be finite, got Infinityx1000/);
+      assert.deepEqual(next.results.map(errMsgOf), base.results.map(errMsgOf));
+    }
+    if (scenario.name.startsWith('radii raw entry error precedence')) {
+      assert.deepEqual(next.log, [], 'error-precedence path emits zero GL calls');
+      assert.deepEqual(base.log, [], 'baseline error-precedence path emits zero GL calls');
+      for (let i = 0; i < next.results.length; i += 1) {
+        assert.equal(errCodeOf(next.results[i]), 'ERR_AIR_ELEMENT_FILTER_INVALID_ITEM');
+        assert.equal(errCodeOf(next.results[i]), errCodeOf(base.results[i]));
+        assert.match(String(errMsgOf(next.results[i])), /radius[^\n]*must be finite/);
+        assert.equal(/normalizeRadii: width\/height/.test(String(errMsgOf(next.results[i]))), false, 'radius finiteness error wins over width guard');
+        assert.equal(errMsgOf(next.results[i]), errMsgOf(base.results[i]));
+      }
+    }
     if (scenario.useDrawHook) {
       assert.ok(next.hookCalls.length > 0, 'drawItemHook was actually invoked');
     }

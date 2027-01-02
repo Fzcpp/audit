@@ -1016,7 +1016,10 @@ function strictNum(value) {
   return NaN;
 }
 
-function clampRadiusValue(v, maxR) {
+function clampRadiusValue(v, maxR, w, h, width, height) {
+  if (!Number.isFinite(w) || !Number.isFinite(h)) {
+    throw new RangeError(`normalizeRadii: width/height must be finite, got ${String(width)}x${String(height)}`);
+  }
   if (v === undefined || v === null) return 0;
   const n = Number(v);
   if (!Number.isFinite(n)) {
@@ -1042,7 +1045,7 @@ function parseRadiiTarget(rawRadius, width, height, scale) {
         RangeError,
       );
     }
-    const r = clampRadiusValue(Math.max(0, n) * scale, maxR);
+    const r = clampRadiusValue(Math.max(0, n) * scale, maxR, w, h, width, height);
     return [r, r, r, r];
   }
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
@@ -1061,7 +1064,7 @@ function parseRadiiTarget(rawRadius, width, height, scale) {
       }
       s0 = Math.max(0, s0) * scale;
       if (len === 1) {
-        const r = clampRadiusValue(s0, maxR);
+        const r = clampRadiusValue(s0, maxR, w, h, width, height);
         return [r, r, r, r];
       }
       const v1 = value[1];
@@ -1077,8 +1080,8 @@ function parseRadiiTarget(rawRadius, width, height, scale) {
       }
       s1 = Math.max(0, s1) * scale;
       if (len === 2) {
-        const a = clampRadiusValue(s0, maxR);
-        const b = clampRadiusValue(s1, maxR);
+        const a = clampRadiusValue(s0, maxR, w, h, width, height);
+        const b = clampRadiusValue(s1, maxR, w, h, width, height);
         return [a, b, a, b];
       }
       const v2 = value[2];
@@ -1094,9 +1097,9 @@ function parseRadiiTarget(rawRadius, width, height, scale) {
       }
       s2 = Math.max(0, s2) * scale;
       if (len === 3) {
-        const a = clampRadiusValue(s0, maxR);
-        const b = clampRadiusValue(s1, maxR);
-        const c = clampRadiusValue(s2, maxR);
+        const a = clampRadiusValue(s0, maxR, w, h, width, height);
+        const b = clampRadiusValue(s1, maxR, w, h, width, height);
+        const c = clampRadiusValue(s2, maxR, w, h, width, height);
         return [a, b, c, b];
       }
       const v3 = value[3];
@@ -1112,10 +1115,10 @@ function parseRadiiTarget(rawRadius, width, height, scale) {
       }
       s3 = Math.max(0, s3) * scale;
       return [
-        clampRadiusValue(s0, maxR),
-        clampRadiusValue(s1, maxR),
-        clampRadiusValue(s2, maxR),
-        clampRadiusValue(s3, maxR),
+        clampRadiusValue(s0, maxR, w, h, width, height),
+        clampRadiusValue(s1, maxR, w, h, width, height),
+        clampRadiusValue(s2, maxR, w, h, width, height),
+        clampRadiusValue(s3, maxR, w, h, width, height),
       ];
     }
   }
@@ -1169,10 +1172,10 @@ function parseRadiiTarget(rawRadius, width, height, scale) {
       );
     }
     return [
-      clampRadiusValue(Math.max(0, n0) * scale, maxR),
-      clampRadiusValue(Math.max(0, n1) * scale, maxR),
-      clampRadiusValue(Math.max(0, n2) * scale, maxR),
-      clampRadiusValue(Math.max(0, n3) * scale, maxR),
+      clampRadiusValue(Math.max(0, n0) * scale, maxR, w, h, width, height),
+      clampRadiusValue(Math.max(0, n1) * scale, maxR, w, h, width, height),
+      clampRadiusValue(Math.max(0, n2) * scale, maxR, w, h, width, height),
+      clampRadiusValue(Math.max(0, n3) * scale, maxR, w, h, width, height),
     ];
   }
   throw fail(
