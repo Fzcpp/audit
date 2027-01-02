@@ -2557,6 +2557,7 @@ export function createBackdropBlurPass(options = {}) {
     }
     const callOpts = callOptions && typeof callOptions === 'object' ? callOptions : {};
     const skipOuterSavedRestore = callOpts.__airSkipOuterSavedRestore === true;
+    const outerRestoresState = callOpts.__airOuterRestoresState === true;
     const throwOnError = callOpts.throwOnError !== undefined
       ? Boolean(callOpts.throwOnError)
       : (callOpts.errorMode === 'return' ? false : options.throwOnError !== false && options.errorMode !== 'return');
@@ -3168,7 +3169,9 @@ export function createBackdropBlurPass(options = {}) {
           try { releaseRetainedShared(entry.handle); } catch { /* best-effort shared-chain release */ }
         }
       }
-      if (skipOuterSavedRestore && outerSaved && outerSaved.hasStateQuery && isFullyTrackedContext(gl)) {
+      if (outerRestoresState) {
+        // Outer scope restores the identical entry state in its immediately following finally.
+      } else if (skipOuterSavedRestore && outerSaved && outerSaved.hasStateQuery && isFullyTrackedContext(gl)) {
         applyGLStateTransition(gl, snapshotGLState(gl), outerSaved);
       } else {
         restoreGLState(gl, outerSaved);
