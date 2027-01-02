@@ -85,6 +85,10 @@
  *     `renderedFrames`, `failedFrames` and `lastFailure` (frameIndex, code,
  *     error, phase + structured feature/featureName/nodeId/reason/stage) for the
  *     most recent `{ rendered: false }` fail-closed frame result.
+ *   - ADR-037 zero fault tolerance: teardown, frame loop, layout and stats paths
+ *     never catch-and-ignore. Frame-loop render failures stop the loop and throw
+ *     typed `WX_AIR_BOOT_FRAME_FAILED` with `cause`; host, kernel provider and
+ *     teardown errors propagate directly.
  *
  * Evidence layer: L1-static-host-shim (pure Node mocks; not run on L3/L4).
  */
@@ -149,6 +153,7 @@ export const WX_AIR_BOOT_ERROR_CODES = Object.freeze({
   READY_FAILED: 'WX_AIR_BOOT_READY_FAILED',
   RUN_SCRIPT_FAILED: 'WX_AIR_BOOT_RUN_SCRIPT_FAILED',
   INPUT_FAILED: 'WX_AIR_BOOT_INPUT_FAILED',
+  FRAME_FAILED: 'WX_AIR_BOOT_FRAME_FAILED',
 });
 
 export class WxAirBootError extends Error {
@@ -596,12 +601,8 @@ export async function createWxAirBoot(options = {}) {
     const previous = inlineCorePreviousProvider;
     inlineCoreInstalledProvider = null;
     inlineCorePreviousProvider = null;
-    try {
-      if (getInlineCoreAdapterProvider() === installed) {
-        setInlineCoreAdapterProvider(previous === null || previous === undefined ? null : previous);
-      }
-    } catch {
-      // Best-effort teardown.
+    if (getInlineCoreAdapterProvider() === installed) {
+      setInlineCoreAdapterProvider(previous === null || previous === undefined ? null : previous);
     }
   }
 
@@ -611,12 +612,8 @@ export async function createWxAirBoot(options = {}) {
     const previous = valueCorePreviousProvider;
     valueCoreInstalledProvider = null;
     valueCorePreviousProvider = null;
-    try {
-      if (getValueCoreAdapterProvider() === installed) {
-        setValueCoreAdapterProvider(previous === null || previous === undefined ? null : previous);
-      }
-    } catch {
-      // Best-effort teardown.
+    if (getValueCoreAdapterProvider() === installed) {
+      setValueCoreAdapterProvider(previous === null || previous === undefined ? null : previous);
     }
   }
 
@@ -626,11 +623,7 @@ export async function createWxAirBoot(options = {}) {
     if (inlineCoreAdapterBoot !== null) {
       const adapter = inlineCoreAdapterBoot;
       inlineCoreAdapterBoot = null;
-      try {
-        if (typeof adapter.dispose === 'function') adapter.dispose();
-      } catch {
-        // Best-effort teardown.
-      }
+      if (typeof adapter.dispose === 'function') adapter.dispose();
     }
     valueCoreAdapterBoot = null;
   }
@@ -671,12 +664,8 @@ export async function createWxAirBoot(options = {}) {
     if (animKernelAdapter === null) return;
     const adapter = animKernelAdapter;
     animKernelAdapter = null;
-    try {
-      if (typeof getAnimKernelAdapter === 'function' && getAnimKernelAdapter() === adapter) {
-        setAnimKernelAdapter(null);
-      }
-    } catch {
-      // Best-effort teardown.
+    if (getAnimKernelAdapter() === adapter) {
+      setAnimKernelAdapter(null);
     }
   }
 
@@ -687,30 +676,18 @@ export async function createWxAirBoot(options = {}) {
     const doc = boundDoc;
     boundDoc = null;
     if (doc && typeof doc.setQueryCoreProvider === 'function' && queryCoreProvider !== null) {
-      try {
-        if (doc._queryCoreProvider === queryCoreProvider) doc.setQueryCoreProvider(null);
-      } catch {
-        // Best-effort teardown.
-      }
+      if (doc._queryCoreProvider === queryCoreProvider) doc.setQueryCoreProvider(null);
     }
     queryCoreProvider = null;
     if (doc && typeof doc.setHitCoreProvider === 'function' && hitCoreProvider !== null) {
-      try {
-        if (doc._hitCoreProvider === hitCoreProvider) doc.setHitCoreProvider(null);
-      } catch {
-        // Best-effort teardown.
-      }
+      if (doc._hitCoreProvider === hitCoreProvider) doc.setHitCoreProvider(null);
     }
     hitCoreProvider = null;
     if (bootSvgCoreAdapter !== null) {
       const adapter = bootSvgCoreAdapter;
       bootSvgCoreAdapter = null;
-      try {
-        if (typeof getConfiguredSvgCore === 'function' && getConfiguredSvgCore() === adapter) {
-          clearConfiguredSvgCore();
-        }
-      } catch {
-        // Best-effort teardown.
+      if (getConfiguredSvgCore() === adapter) {
+        clearConfiguredSvgCore();
       }
     }
   }
@@ -905,12 +882,12 @@ export async function createWxAirBoot(options = {}) {
         memory: coreExports.memory,
         capabilities: coreCapabilities,
       };
+      boundDoc = doc;
       if (typeof doc.setQueryCoreProvider === 'function') {
         queryCoreProvider = () => coreHandle;
         try {
           doc.setQueryCoreProvider(queryCoreProvider);
         } catch (err) {
-          queryCoreProvider = null;
           throw new WxAirBootError(
             `createWxAirBoot: document query core provider wiring failed: ${errorMessage(err)}`,
             WX_AIR_BOOT_ERROR_CODES.KERNEL_PROVIDER_FAILED,
@@ -923,7 +900,6 @@ export async function createWxAirBoot(options = {}) {
         try {
           doc.setHitCoreProvider(hitCoreProvider);
         } catch (err) {
-          hitCoreProvider = null;
           throw new WxAirBootError(
             `createWxAirBoot: document hit core provider wiring failed: ${errorMessage(err)}`,
             WX_AIR_BOOT_ERROR_CODES.KERNEL_PROVIDER_FAILED,
@@ -931,7 +907,6 @@ export async function createWxAirBoot(options = {}) {
           );
         }
       }
-      boundDoc = doc;
     }
     try {
       bootSvgCoreAdapter = configureSvgCore({ exports: coreExports, memory: coreExports.memory, capabilities: coreCapabilities });
@@ -1048,21 +1023,9 @@ export async function createWxAirBoot(options = {}) {
     layoutFeedback.attachAssembly(assembly);
 
     // 8. Shared air-input bridge over the single document, fed by platform.onInput.
-    const getLayoutOf = (node) => {
-      const runtimeHandle = assembly && assembly.runtime ? assembly.runtime : null;
-      if (runtimeHandle && typeof runtimeHandle.getLayoutBox === 'function') {
-        try {
-          const box = runtimeHandle.getLayoutBox(node);
-          if (box) return box;
-        } catch {
-          // Fall through to a caller-provided document layout provider.
-        }
-      }
-      const provider = doc && doc._layoutProvider ? doc._layoutProvider : null;
-      if (typeof provider === 'function') return provider(node);
-      if (provider && typeof provider.getRect === 'function') return provider.getRect(node);
-      return null;
-    };
+    // ADR-037: hit-test geometry reads only the runtime layout box; layout query
+    // errors propagate and never fall back to a document layout provider.
+    const getLayoutOf = (node) => assembly.runtime.getLayoutBox(node);
     const bridgeOptions = {
       doc,
       platform: host,
@@ -1149,9 +1112,12 @@ export async function createWxAirBoot(options = {}) {
       try {
         renderFrame(timestamp);
       } catch (err) {
-        lastError = err;
         stop();
-        return;
+        throw new WxAirBootError(
+          `createWxAirBoot: animation frame render failed: ${errorMessage(err)}`,
+          WX_AIR_BOOT_ERROR_CODES.FRAME_FAILED,
+          err,
+        );
       }
       if (running && !disposed) scheduleFrame();
     }
@@ -1182,54 +1148,31 @@ export async function createWxAirBoot(options = {}) {
       if (pendingFrameId !== null) {
         const id = pendingFrameId;
         pendingFrameId = null;
-        try {
-          host.cancelFrame(id);
-        } catch {
-          // Best-effort cancel.
-        }
+        host.cancelFrame(id);
       }
       return wasActive;
     }
 
     function dispose() {
       if (disposed) return { disposed: true, alreadyDisposed: true };
-      disposed = true;
-      try { stop(); } catch { /* best-effort teardown */ }
-      try { inputBridge.dispose(); } catch { /* best-effort teardown */ }
-      try { layoutFeedback.detach(); } catch { /* best-effort teardown */ }
+      stop();
+      if (inputBridge) inputBridge.dispose();
+      if (layoutFeedback) layoutFeedback.detach();
       clearKernelProviders();
       clearAnimKernelAdapter();
-      try { assembly.dispose(); } catch { /* best-effort teardown */ }
+      assembly.dispose();
       clearBootCoreAdapters();
-      try { host.dispose(); } catch { /* best-effort teardown */ }
-      try {
-        if (shaper && typeof shaper.dispose === 'function') shaper.dispose();
-      } catch {
-        // Best-effort teardown.
-      }
+      host.dispose();
+      if (shaper && typeof shaper.dispose === 'function') shaper.dispose();
+      disposed = true;
       return { disposed: true, alreadyDisposed: false };
     }
 
     function getStats() {
-      let assemblyStats = null;
-      try {
-        assemblyStats = typeof assembly.getStats === 'function' ? assembly.getStats() : null;
-      } catch {
-        assemblyStats = null;
-      }
-      let inputStats = null;
-      try {
-        const inputState = typeof inputBridge.getState === 'function' ? inputBridge.getState() : null;
-        inputStats = inputState && inputState.stats ? { ...inputState.stats } : null;
-      } catch {
-        inputStats = null;
-      }
-      let viewport = null;
-      try {
-        viewport = host.getViewport();
-      } catch {
-        viewport = null;
-      }
+      const assemblyStats = typeof assembly.getStats === 'function' ? assembly.getStats() : null;
+      const inputState = typeof inputBridge.getState === 'function' ? inputBridge.getState() : null;
+      const inputStats = inputState && inputState.stats ? { ...inputState.stats } : null;
+      const viewport = host.getViewport();
       return {
         schema: WX_AIR_BOOT_SCHEMA_VERSION,
         evidenceLayer: WX_AIR_BOOT_EVIDENCE_LAYER,
@@ -1288,20 +1231,12 @@ export async function createWxAirBoot(options = {}) {
   } catch (err) {
     clearKernelProviders();
     clearAnimKernelAdapter();
-    if (inputBridge && typeof inputBridge.dispose === 'function') {
-      try { inputBridge.dispose(); } catch { /* best-effort cleanup */ }
-    }
-    if (layoutFeedback && typeof layoutFeedback.detach === 'function') {
-      try { layoutFeedback.detach(); } catch { /* best-effort cleanup */ }
-    }
-    if (assembly && typeof assembly.dispose === 'function') {
-      try { assembly.dispose(); } catch { /* best-effort cleanup */ }
-    }
+    if (inputBridge && typeof inputBridge.dispose === 'function') inputBridge.dispose();
+    if (layoutFeedback && typeof layoutFeedback.detach === 'function') layoutFeedback.detach();
+    if (assembly && typeof assembly.dispose === 'function') assembly.dispose();
     clearBootCoreAdapters();
-    if (fontResult && fontResult.shaper && typeof fontResult.shaper.dispose === 'function') {
-      try { fontResult.shaper.dispose(); } catch { /* best-effort cleanup */ }
-    }
-    try { host.dispose(); } catch { /* best-effort cleanup */ }
+    if (fontResult && fontResult.shaper && typeof fontResult.shaper.dispose === 'function') fontResult.shaper.dispose();
+    host.dispose();
     throw err;
   }
 }
