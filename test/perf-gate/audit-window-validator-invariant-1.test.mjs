@@ -48,7 +48,7 @@ function makeValidMeta(overrides = {}) {
   };
 }
 
-test('M1194 不变量：revoked proxy ratioValues 不得抛错穿透公开 API', () => {
+test('M1194 不变量（ADR-037）：revoked proxy ratioValues 抛带 cause 的 typed error 不洗绿', () => {
   const revoked = Proxy.revocable([], {});
   revoked.revoke();
   const meta = makeValidMeta({
@@ -57,10 +57,12 @@ test('M1194 不变量：revoked proxy ratioValues 不得抛错穿透公开 API',
       preWindow: { pass: true, ratioValues: revoked.proxy },
     },
   });
-  let res;
-  assert.doesNotThrow(() => { res = evaluateCleanWindow({ outerMeta: meta }); });
-  assert.equal(res.windowValid, false);
-  assert.equal(res.checks.preWindowProbeWithin25Pct, false);
+  assert.throws(() => evaluateCleanWindow({ outerMeta: meta }), (err) => {
+    assert.equal(err.name, 'WindowValidatorError');
+    assert.equal(err.code, 'WINDOW_VALIDATOR_ERROR');
+    assert.ok(err.cause instanceof TypeError);
+    return true;
+  });
 });
 
 test('M1194 不变量：循环引用 ratioValues 容器不得栈溢出穿透（深度上限失败关闭）', () => {
@@ -73,21 +75,26 @@ test('M1194 不变量：循环引用 ratioValues 容器不得栈溢出穿透（�
   assert.equal(res.windowValid, false);
 });
 
-test('M1194 不变量：values 代理 length 抛错不得穿透公开 API', () => {
+test('M1194 不变量（ADR-037）：values 代理 length 抛错以带 cause 的 typed error 失败关闭', () => {
+  const boom = new Error('len boom');
   const arr = new Proxy([], {
     get(t, p) {
-      if (p === 'length') throw new Error('len boom');
+      if (p === 'length') throw boom;
       return t[p];
     },
   });
-  let res;
-  assert.doesNotThrow(() => {
-    res = evaluateCleanWindow({
+  assert.throws(
+    () => evaluateCleanWindow({
       outerMeta: makeValidMeta(),
       preWindowProbes: { values: arr, baseline: 100 },
-    });
-  });
-  assert.equal(res.windowValid, false);
+    }),
+    (err) => {
+      assert.equal(err.name, 'WindowValidatorError');
+      assert.equal(err.code, 'WINDOW_VALIDATOR_ERROR');
+      assert.equal(err.cause, boom);
+      return true;
+    },
+  );
 });
 
 test('M1194 不变量：preLock 自报 pass=false 不得洗绿（与 lock-lib 对拍）', () => {
@@ -130,17 +137,22 @@ test('M1194 不变量：附加探针 pass 为非布尔真值不得洗绿（extra
   assert.equal(res.checks.preWindowProbeWithin25Pct, false);
 });
 
-test('M1194 不变量：附加探针 pass getter 抛错不得穿透且失败关闭', () => {
+test('M1194 不变量（ADR-037）：附加探针 pass getter 抛错以带 cause 的 typed error 失败关闭', () => {
+  const boom = new Error('pass boom');
   const badExtra = {};
   Object.defineProperty(badExtra, 'pass', {
-    get() { throw new Error('pass boom'); },
+    get() { throw boom; },
     enumerable: true,
   });
-  let res;
-  assert.doesNotThrow(() => {
-    res = evaluateCleanWindow({ outerMeta: makeValidMeta(), preWindowProbes: badExtra });
-  });
-  assert.equal(res.windowValid, false);
+  assert.throws(
+    () => evaluateCleanWindow({ outerMeta: makeValidMeta(), preWindowProbes: badExtra }),
+    (err) => {
+      assert.equal(err.name, 'WindowValidatorError');
+      assert.equal(err.code, 'WINDOW_VALIDATOR_ERROR');
+      assert.equal(err.cause, boom);
+      return true;
+    },
+  );
 });
 
 test('M1194 不变量：meta preWindow.ratioValues 有状态 getter 只读一次（防二次读洗绿）', () => {
