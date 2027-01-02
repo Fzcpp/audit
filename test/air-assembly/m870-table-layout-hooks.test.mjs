@@ -16,6 +16,7 @@
 // `undefined` answers), and explicit caller hooks always win.
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
 import fs from 'node:fs';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
@@ -163,10 +164,22 @@ test('M870 hook drops invalid/CSS-wide/percent values per field and yields undef
   }, { viewport: VP });
   assert.equal(empty.getTableStyle(table, VP), undefined);
 
+  let lookupCalls = 0;
   const throwing = createResolverLayoutHooks({
-    _lookupSideEntry() { throw new Error('boom'); },
+    _lookupSideEntry() {
+      lookupCalls += 1;
+      throw new Error('boom');
+    },
   }, { viewport: VP });
-  assert.equal(throwing.getTableStyle(table, VP), undefined);
+  assert.throws(
+    () => throwing.getTableStyle(table, VP),
+    (err) => err.name === 'AirAssemblyError'
+      && err.code === AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED
+      && err.details?.operation === 'getTableStyle'
+      && err.cause instanceof Error
+      && err.cause.message === 'boom',
+  );
+  assert.equal(lookupCalls, 1, 'side-entry lookup fault propagates without retry');
 });
 
 test('M870 hook accepts the full caption-side keyword set and rejects non-strings', () => {
@@ -183,7 +196,7 @@ test('M870 hook accepts the full caption-side keyword set and rejects non-string
   assert.equal(numeric.getTableStyle(table, VP), undefined);
 });
 
-test('M870 explicit resolver.getTableStyle accessor wins; throwing/empty accessor fails safe to the side record', () => {
+test('M870 explicit resolver.getTableStyle accessor wins; throwing accessor fails closed without side fallback', () => {
   const table = { nodeType: 1, tagName: 'TABLE' };
   const sideEntry = { tableStyle: { tableLayout: 'fixed' } };
   const accessorWins = createResolverLayoutHooks({
@@ -192,11 +205,23 @@ test('M870 explicit resolver.getTableStyle accessor wins; throwing/empty accesso
   }, { viewport: VP });
   assert.deepEqual(accessorWins.getTableStyle(table, VP), { tableLayout: 'auto', borderCollapse: 'collapse' });
 
+  let sideReads = 0;
   const throwing = createResolverLayoutHooks({
-    _lookupSideEntry: () => sideEntry,
+    _lookupSideEntry: () => {
+      sideReads += 1;
+      return sideEntry;
+    },
     getTableStyle() { throw new Error('boom'); },
   }, { viewport: VP });
-  assert.deepEqual(throwing.getTableStyle(table, VP), { tableLayout: 'fixed' }, 'throwing accessor falls back to the side record');
+  assert.throws(
+    () => throwing.getTableStyle(table, VP),
+    (err) => err.name === 'AirAssemblyError'
+      && err.code === AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED
+      && err.details?.operation === 'getTableStyle'
+      && err.cause instanceof Error
+      && err.cause.message === 'boom',
+  );
+  assert.equal(sideReads, 0, 'throwing accessor does not fall back to the side record');
 
   const bogus = createResolverLayoutHooks({ getTableStyle: () => 'bogus' }, { viewport: VP });
   assert.equal(bogus.getTableStyle(table, VP), undefined);
@@ -266,7 +291,7 @@ test('M870 hook falls back to colspan/rowspan attributes when the IDL surface is
   assert.deepEqual(hooks.getTableSpan(capped, VP), { colSpan: 1000, rowSpan: 65535 }, 'reads clamp to the HTML table-model caps');
 });
 
-test('M870 explicit resolver.getTableSpan accessor wins; invalid accessor answers fail safe to the node surface', () => {
+test('M870 explicit resolver.getTableSpan accessor wins; throwing accessor fails closed without IDL fallback', () => {
   const cell = { nodeType: 1, colSpan: 4, rowSpan: 5 };
   const accessorWins = createResolverLayoutHooks({
     getTableSpan: (node, options) => {
@@ -276,10 +301,22 @@ test('M870 explicit resolver.getTableSpan accessor wins; invalid accessor answer
   }, { viewport: VP });
   assert.deepEqual(accessorWins.getTableSpan(cell, VP), { colSpan: 2, rowSpan: 1 });
 
+  let spanCalls = 0;
   const throwing = createResolverLayoutHooks({
-    getTableSpan() { throw new Error('boom'); },
+    getTableSpan() {
+      spanCalls += 1;
+      throw new Error('boom');
+    },
   }, { viewport: VP });
-  assert.deepEqual(throwing.getTableSpan(cell, VP), { colSpan: 4, rowSpan: 5 }, 'throwing accessor falls back to the IDL surface');
+  assert.throws(
+    () => throwing.getTableSpan(cell, VP),
+    (err) => err.name === 'AirAssemblyError'
+      && err.code === AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED
+      && err.details?.operation === 'getTableSpan'
+      && err.cause instanceof Error
+      && err.cause.message === 'boom',
+  );
+  assert.equal(spanCalls, 1, 'throwing accessor propagates rather than falling back to the IDL surface');
 
   const bogus = createResolverLayoutHooks({ getTableSpan: () => ({ colSpan: -1 }) }, { viewport: VP });
   assert.equal(bogus.getTableSpan(cell, VP), undefined);

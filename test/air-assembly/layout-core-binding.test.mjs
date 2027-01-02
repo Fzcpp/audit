@@ -638,19 +638,39 @@ test('M132 resolver enforces ABI5 capability mask rules and cross-checks exports
       (err) => assert.equal(err.details.reason, reason),
     );
   }
+  let capsProbeCalls = 0;
   const throwingExports = {
     ...funcs,
     air_core_abi_version: () => 5,
     air_core_capabilities: () => {
+      capsProbeCalls += 1;
       throw new Error('caps exploded');
     },
   };
+  const beforeProbeFailure = capsProbeCalls;
   assert.throws(
     () => resolveAssemblyLayoutCoreOptions({ layoutExports: throwingExports, memory: real.memory }, {}),
-    (err) => err.code === AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID
-      && err.details.reason === 'threw'
-      && err.details.cause instanceof Error
-      && /caps exploded/.test(err.details.cause.message),
+    (err) => err.name === 'AirAssemblyError'
+      && err.code === AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID
+      && err.details.operation === 'air_core_capabilities'
+      && err.cause instanceof Error
+      && err.cause.message === 'caps exploded'
+      && err.details.cause === err.cause
+      && /air_core_capabilities\(\) probe threw: caps exploded/.test(err.message),
+  );
+  assert.equal(capsProbeCalls, beforeProbeFailure + 1, 'capability probe failure is not swallowed into a fallback mask');
+  expectAssemblyError(
+    () => createAir1RuntimeAssembly({
+      ...base,
+      layoutExports: throwingExports,
+      memory: real.memory,
+    }),
+    AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID,
+    (err) => {
+      assert.equal(err.details.operation, 'air_core_capabilities');
+      assert.ok(err.cause instanceof Error);
+      assert.equal(err.cause.message, 'caps exploded');
+    },
   );
 
   // Wrapper capabilities disagreeing with exports.air_core_capabilities() fail at

@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 
 import * as layoutOptions from '../../src/air-assembly/layout-options.mjs';
 import { createResolverLayoutHooks } from '../../src/air-assembly/layout-options.mjs';
+import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
 import {
   createValueCoreAdapter,
   getValueCoreAdapterProvider,
@@ -381,26 +382,42 @@ test('freshness: style mutations reflect through public accessors without servin
   });
 });
 
-test('hostile proxies and null-ish resolvers fail soft without throwing', () => {
+test('null-ish resolvers fail soft and hostile proxy hook faults throw typed errors', () => {
   const hooksNull = createResolverLayoutHooks(null, {});
   assert.equal(hooksNull.getGridStyle(elementNode('DIV')), null);
   assert.equal(hooksNull.getRootFontSize(elementNode('DIV')), undefined);
   assert.equal(hooksNull.getFlexBasis(elementNode('DIV')), undefined);
 
+  const hostileCalls = new Map();
   const hostile = new Proxy({}, {
     get(target, prop) {
       if (prop === 'getGridStyle' || prop === 'getMarginAuto' || prop === 'getRootFontSize' || prop === 'getFlexBasis') {
-        return () => { throw new Error(`boom ${String(prop)}`); };
+        return () => {
+          hostileCalls.set(prop, (hostileCalls.get(prop) || 0) + 1);
+          throw new Error(`boom ${String(prop)}`);
+        };
       }
       return undefined;
     },
   });
   const hooks = createResolverLayoutHooks(hostile, { viewport: { width: 100, height: 100 } });
   const node = elementNode('DIV');
-  assert.equal(hooks.getGridStyle(node, { width: 100, height: 100 }), null);
-  assert.equal(hooks.getMarginAuto(node, { width: 100, height: 100 }), undefined);
-  assert.equal(hooks.getRootFontSize(node, { width: 100, height: 100 }), undefined);
-  assert.equal(hooks.getFlexBasis(node, { width: 100, height: 100 }), undefined);
+  for (const [method, args] of [
+    ['getGridStyle', [node, { width: 100, height: 100 }]],
+    ['getMarginAuto', [node, { width: 100, height: 100 }]],
+    ['getRootFontSize', [node, { width: 100, height: 100 }]],
+    ['getFlexBasis', [node, { width: 100, height: 100 }]],
+  ]) {
+    assert.throws(
+      () => hooks[method](...args),
+      (err) => err.name === 'AirAssemblyError'
+        && err.code === AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED
+        && err.details?.operation === method
+        && err.cause instanceof Error
+        && err.cause.message === `boom ${method}`,
+    );
+    assert.equal(hostileCalls.get(method), 1, `${method} failure propagates without swallowing or retry`);
+  }
 });
 
 test('resolver cache records (contextKey/dirty) are revalidated through public resolveNode before side-record reads', () => {

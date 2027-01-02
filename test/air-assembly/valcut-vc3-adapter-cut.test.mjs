@@ -392,10 +392,31 @@ test('M162 bound: conic params resolve through the kernel (center position parse
     { '--a': 'var(--b)', '--b': '40%' },
   );
   assert.ok(Math.abs(nested.get(0).stops[0].offset - 0.4) <= 1e-6);
-  // A throwing getter degrades to the inline fallback (no throw).
+  // A throwing carrier fails closed with typed BackgroundGeometryError carrying cause.
+  let getterReads = 0;
   const throwingVars = {};
-  Object.defineProperty(throwingVars, '--charge', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.deepEqual(offsetsOf(throwingVars), [0, 0]);
+  Object.defineProperty(throwingVars, '--charge', {
+    enumerable: true,
+    get() {
+      getterReads += 1;
+      throw new Error('boom');
+    },
+  });
+  assert.throws(
+    () => conicParamsFromBackgroundImage(text, throwingVars),
+    (err) => err.name === 'BackgroundGeometryError'
+      && err.code === 'AIR_ASSEMBLY_BG_CONIC_FAILED'
+      && err.cause instanceof Error
+      && err.cause.message === 'boom',
+  );
+  assert.equal(getterReads, 1, 'throwing var getter is not retried or degraded to inline fallback');
+  assert.throws(
+    () => conicParamsFromBackgroundImage(text, () => { throw new Error('fn boom'); }),
+    (err) => err.name === 'BackgroundGeometryError'
+      && err.code === 'AIR_ASSEMBLY_BG_CONIC_FAILED'
+      && err.cause instanceof Error
+      && err.cause.message === 'fn boom',
+  );
 });
 
 test('M162 bound: backgroundGeometryForNode reads the side entry through the kernel', () => {

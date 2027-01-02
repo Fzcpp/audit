@@ -12,6 +12,7 @@ import {
 } from '../../src/air-assembly/layout-options.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { STYLE_KERNEL_RESOLVER_ERROR, StyleKernelResolverError } from '../../src/air-style/kernel-common.mjs';
+import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
 import {
   assertClose,
   colorMatches,
@@ -313,12 +314,12 @@ test('per-call getMarginAuto on direct layoutTree wins over resolver-backed hook
   }
 });
 
-test('resolver lacking or throwing getMarginAuto keeps legacy zero-margin placement', async () => {
+test('resolver lacking getMarginAuto keeps zero-margin placement and throwing accessor fails closed', async () => {
   // The assembly's handle.styleResolver is a frozen kernel resolver view, so
   // the stub resolver cannot be injected onto it. The same layout contract is
   // exercised through layoutTree with the stub resolver-backed hooks:
   // createResolverLayoutHooks omits getMarginAuto when the resolver lacks the
-  // accessor and degrades to undefined when it throws a non-kernel error.
+  // accessor and propagates a typed AirAssemblyError when it throws.
   const { gl, handle } = build({
     html: '<div class="c"></div>',
     cssTexts: ['.c { width: 80px; height: 20px; margin: 0 auto; background: #ff0000; }'],
@@ -329,22 +330,32 @@ test('resolver lacking or throwing getMarginAuto keeps legacy zero-margin placem
     const getStyleRecord = (node) => handle.styleResolver.resolveNode(node, { viewport });
     const c = handle.doc.querySelector('.c');
     for (const accessor of [undefined, () => { throw new Error('margin boom'); }]) {
-      const stub = accessor === undefined ? {} : { getMarginAuto: accessor };
+      let calls = 0;
+      const stub = accessor === undefined ? {} : {
+        getMarginAuto(node, options) {
+          calls += 1;
+          return accessor(node, options);
+        },
+      };
       const hooks = createResolverLayoutHooks(stub, { viewport });
+      const forwardMarginAuto = (node) => (typeof hooks.getMarginAuto === 'function' ? hooks.getMarginAuto(node, viewport) : undefined);
       if (accessor === undefined) {
         assert.equal(hooks.getMarginAuto, undefined, 'missing accessor omits the margin-auto hook');
+        const result = handle.layoutEngine.layoutTree(handle.root, { viewport, getStyleRecord, getMarginAuto: forwardMarginAuto });
+        assert.equal(result.nodes.get(c).x, 0, 'missing accessor keeps zero-margin placement');
       } else {
-        assert.equal(hooks.getMarginAuto(c, viewport), undefined, 'throwing accessor degrades to no auto');
+        const checkError = (err) => {
+          assert.equal(err.name, 'AirAssemblyError');
+          assert.equal(err.code, AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED);
+          assert.equal(err.details?.operation, 'getMarginAuto');
+          assert.ok(err.cause instanceof Error);
+          assert.equal(err.cause.message, 'margin boom');
+          return true;
+        };
+        assert.throws(() => hooks.getMarginAuto(c, viewport), checkError);
+        assert.throws(() => handle.layoutEngine.layoutTree(handle.root, { viewport, getStyleRecord, getMarginAuto: forwardMarginAuto }), checkError);
+        assert.ok(calls >= 2, 'margin hook was invoked rather than skipped');
       }
-      // Forwarding the hook result verbatim (undefined when the hook is
-      // absent) is what buildLayoutCallContext injects into the layout call;
-      // the engine must keep legacy zero-margin placement for it.
-      const result = handle.layoutEngine.layoutTree(handle.root, {
-        viewport,
-        getStyleRecord,
-        getMarginAuto: (node) => (typeof hooks.getMarginAuto === 'function' ? hooks.getMarginAuto(node, viewport) : undefined),
-      });
-      assert.equal(result.nodes.get(c).x, 0, accessor ? 'throwing accessor degrades to no auto' : 'missing accessor degrades to no auto');
     }
     // The assembly's own resolver-backed path still centers the box.
     const result = handle.renderFrame(10);
@@ -453,14 +464,28 @@ test('createResolverLayoutHooks exposes new hooks only for supported resolver ac
     ['content', 'card', '::before', 640],
   ]);
 
+  let marginCalls = 0;
+  let pseudoStyleCalls = 0;
+  let pseudoContentCalls = 0;
   const throwing = createResolverLayoutHooks({
-    getMarginAuto() { throw new Error('boom'); },
-    resolvePseudo() { throw new Error('boom'); },
-    getPseudoContent() { throw new Error('boom'); },
+    getMarginAuto() { marginCalls += 1; throw new Error('boom'); },
+    resolvePseudo() { pseudoStyleCalls += 1; throw new Error('boom'); },
+    getPseudoContent() { pseudoContentCalls += 1; throw new Error('boom'); },
   });
-  assert.equal(throwing.getMarginAuto({ id: 'x' }, { width: 10, height: 10 }), undefined);
-  assert.equal(throwing.getPseudoStyle({ id: 'x' }, '::before', { width: 10, height: 10 }), null);
-  assert.equal(throwing.getPseudoContent({ id: 'x' }, '::before', { width: 10, height: 10 }), 'none');
+  const expectBoom = (operation) => (err) => {
+    assert.equal(err.name, 'AirAssemblyError');
+    assert.equal(err.code, AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED);
+    assert.equal(err.details?.operation, operation);
+    assert.ok(err.cause instanceof Error);
+    assert.equal(err.cause.message, 'boom');
+    return true;
+  };
+  assert.throws(() => throwing.getMarginAuto({ id: 'x' }, { width: 10, height: 10 }), expectBoom('getMarginAuto'));
+  assert.throws(() => throwing.getPseudoStyle({ id: 'x' }, '::before', { width: 10, height: 10 }), expectBoom('getPseudoStyle'));
+  assert.throws(() => throwing.getPseudoContent({ id: 'x' }, '::before', { width: 10, height: 10 }), expectBoom('getPseudoContent'));
+  assert.equal(marginCalls, 1, 'throwing margin accessor is not retried or swallowed');
+  assert.equal(pseudoStyleCalls, 1, 'throwing pseudo style accessor is not retried or swallowed');
+  assert.equal(pseudoContentCalls, 1, 'throwing pseudo content accessor is not retried or swallowed');
 });
 
 test('getMarginAuto hook routes synthetic pseudo nodes to the origin pseudo side record', () => {
