@@ -257,7 +257,7 @@ function assertEqSigmaShadowOracle(run, blurPx, shadowOrdinal = 0) {
 test('M1102 oracle integrity: fixed 40-hex BASE_SHA, source sha256 pin, LF pure ESM, unchanged exports and fn.length', () => {
   assert.match(BASE_SHA, /^[0-9a-f]{40}$/);
   assert.notEqual(BASE_SHA, 'HEAD');
-  assert.notEqual(BASE_SHA, 'audit-tower-base');
+  assert.notEqual(BASE_SHA, '5699ece117e65d0811f848a692c5931bb25b36ee');
   assert.equal(createHash('sha256').update(rawBaseline, 'utf8').digest('hex'), BASELINE_SOURCE_SHA256);
   assert.equal(typeof baselineModule.createElementFilterPass, 'function');
 
