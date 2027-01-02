@@ -7,13 +7,34 @@ import assert from 'node:assert/strict';
 
 import { createGlyphAtlasUploader } from '../../src/air-texture/atlas-texture-uploader.mjs';
 import { createTextureManager } from '../../src/air-texture/texture-manager.mjs';
-import { createMockGL, GL } from './helpers.mjs';
+import { createMockGL as createBaseMockGL, GL } from './helpers.mjs';
 
 const TEXTURE_BINDING_2D = 0x8069;
 
+function createMockGL() {
+  const gl = createBaseMockGL();
+  gl.TEXTURE_BINDING_2D = TEXTURE_BINDING_2D;
+  const enabledCaps = new Set();
+  let pboBinding = null;
+  const baseGetParameter = gl.getParameter;
+  gl.getParameter = function getParameter(pname) {
+    if (pname === TEXTURE_BINDING_2D) return gl.boundByUnit.get(gl.activeUnit) || null;
+    if (pname === 0x88ef) return pboBinding;
+    if (gl.pixelStore.has(pname)) return gl.pixelStore.get(pname);
+    return baseGetParameter.call(gl, pname);
+  };
+  gl.isEnabled = function isEnabled(cap) { return enabledCaps.has(cap); };
+  gl.enable = function enable(cap) { enabledCaps.add(cap); };
+  gl.disable = function disable(cap) { enabledCaps.delete(cap); };
+  gl.bindBuffer = function bindBuffer(target, buffer) {
+    gl.calls.push({ method: 'bindBuffer', args: [target, buffer], activeUnit: gl.activeUnit });
+    if (target === 0x88ec) pboBinding = buffer;
+  };
+  return gl;
+}
+
 function createStateTrackingGL() {
   const gl = createMockGL();
-  gl.TEXTURE_BINDING_2D = TEXTURE_BINDING_2D;
   gl.getParameter = function getParameter(pname) {
     gl.calls.push({ method: 'getParameter', args: [pname], activeUnit: gl.activeUnit });
     if (pname === GL.ACTIVE_TEXTURE) return GL.TEXTURE0 + gl.activeUnit;

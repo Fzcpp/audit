@@ -121,11 +121,14 @@ test('M908 update dedups only when GL confirms the handle is still bound', () =>
   assert.equal(gl.boundByUnit.get(0), tm.getTextureHandle(tex));
 });
 
-test('M908 upload falls back to an explicit bind when the live binding is unknown', () => {
-  // No getParameter at all: the manager cannot confirm anything, so every
-  // upload must bind explicitly (never trust the stale cache).
-  const gl = createMockGL();
-  delete gl.getParameter;
+test('M908 explicit bind with minimal GL query surface and fail-closed throwing getParameter', () => {
+  // Minimal GL query surface reporting null for TEXTURE_BINDING_2D: live
+  // binding cannot confirm the handle, so uploads must bind explicitly.
+  const gl = patchLiveBinding(createMockGL());
+  const enabledCaps = new Set();
+  gl.isEnabled = (cap) => enabledCaps.has(cap);
+  const baseGetParameter = gl.getParameter;
+  gl.getParameter = (pname) => (pname === TEXTURE_BINDING_2D ? null : baseGetParameter(pname));
   const tm = createTextureManager({ gl });
   const W = 32;
   const H = 32;
@@ -143,13 +146,22 @@ test('M908 upload falls back to an explicit bind when the live binding is unknow
   assert.equal(countInk(handle.backing), 16);
   assert.equal(gl.boundByUnit.get(0), handle);
 
-  // A throwing getParameter degrades the same way.
-  gl.getParameter = () => {
-    throw new Error('getParameter boom');
-  };
+  // ADR-037: a throwing getParameter fails closed with typed cause and never uploads.
+  const boom = new Error('getParameter boom');
+  gl.getParameter = () => { throw boom; };
   stampCell(page, W, 12, 12, 4, 4, 255);
-  tm.updateSubTexture(tex, { x: 0, y: 0, width: W, height: H, data: page });
-  assert.equal(countInk(handle.backing), 32);
+  assert.throws(
+    () => tm.updateSubTexture(tex, { x: 0, y: 0, width: W, height: H, data: page }),
+    (err) => {
+      let cur = err;
+      while (cur) {
+        if (cur === boom) return true;
+        cur = cur.cause;
+      }
+      return false;
+    },
+  );
+  assert.equal(countInk(handle.backing), 16, 'no upload performed after getParameter failure');
 });
 
 test('M908 createTexture binds its own storage even after external unit-0 rebinds', () => {

@@ -183,6 +183,10 @@ function createRecordingGL() {
     },
     drawArrays() {},
   };
+  const enabledCaps = new Set();
+  gl.isEnabled = function isEnabled(cap) { return enabledCaps.has(cap); };
+  gl.enable = function enable(cap) { enabledCaps.add(cap); };
+  gl.disable = function disable(cap) { enabledCaps.delete(cap); };
   return gl;
 }
 

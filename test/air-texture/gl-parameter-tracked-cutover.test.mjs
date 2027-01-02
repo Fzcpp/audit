@@ -36,8 +36,6 @@ function createCountingGL() {
     ACTIVE_TEXTURE: C.ACTIVE_TEXTURE,
     TEXTURE0: C.TEXTURE0,
     UNPACK_ROW_LENGTH: C.UNPACK_ROW_LENGTH,
-    UNPACK_IMAGE_HEIGHT: C.UNPACK_IMAGE_HEIGHT,
-    UNPACK_COLORSPACE_CONVERSION_WEBGL: C.UNPACK_COLORSPACE_CONVERSION_WEBGL,
     UNPACK_FLIP_Y_WEBGL: C.UNPACK_FLIP_Y_WEBGL,
     UNPACK_PREMULTIPLY_ALPHA_WEBGL: C.UNPACK_PREMULTIPLY_ALPHA_WEBGL,
     UNPACK_ALIGNMENT: C.UNPACK_ALIGNMENT,
@@ -55,11 +53,22 @@ function createCountingGL() {
   }
   gl.pixelStore.set(C.UNPACK_COLORSPACE_CONVERSION_WEBGL, 0x9244);
   gl.pixelStore.set(C.UNPACK_ALIGNMENT, 4);
+  // UNPACK_IMAGE_HEIGHT / UNPACK_COLORSPACE_CONVERSION_WEBGL are outside
+  // gl-state-tracker's tracked pixel-store set; contexts exposing them get a
+  // per-bracket live query by design (M1463). Keep them unexposed here so the
+  // M450 cutover test measures the tracked UNPACK tuple path.
+  delete gl.UNPACK_IMAGE_HEIGHT;
+  delete gl.UNPACK_COLORSPACE_CONVERSION_WEBGL;
+  gl.pixelStore.delete(C.UNPACK_IMAGE_HEIGHT);
+  gl.pixelStore.delete(C.UNPACK_COLORSPACE_CONVERSION_WEBGL);
   let pboBinding = null;
+  const enabledCaps = new Set();
+  gl.isEnabled = function isEnabled(cap) { return enabledCaps.has(cap); };
+  gl.enable = function enable(cap) { enabledCaps.add(cap); };
+  gl.disable = function disable(cap) { enabledCaps.delete(cap); };
   const TRACKED_PNAMES = new Set([
     C.ACTIVE_TEXTURE, C.TEXTURE_BINDING_2D, C.UNPACK_ALIGNMENT, C.UNPACK_SKIP_PIXELS,
-    C.UNPACK_SKIP_ROWS, C.UNPACK_ROW_LENGTH, C.UNPACK_IMAGE_HEIGHT,
-    C.UNPACK_COLORSPACE_CONVERSION_WEBGL, C.UNPACK_FLIP_Y_WEBGL,
+    C.UNPACK_SKIP_ROWS, C.UNPACK_ROW_LENGTH, C.UNPACK_FLIP_Y_WEBGL,
     C.UNPACK_PREMULTIPLY_ALPHA_WEBGL,
   ]);
   const counts = { getParameter: 0, tracked: 0, byPname: new Map() };
