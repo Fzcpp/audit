@@ -436,9 +436,20 @@ function cachedMapSet(cache, key, value) {
   return value;
 }
 
-function cachedMapGet(cache, key) {
-  const hit = cache.get(key);
-  return hit === CACHE_NO_VALUE ? undefined : hit;
+function hasAnyOwnKey(obj) {
+  for (const key in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) return true;
+  }
+  return false;
+}
+
+function readTextProp(target, key) {
+  try {
+    return target == null ? undefined : target[key];
+  } catch (_textPropError) {
+    rethrowKernelFailure(_textPropError);
+    return undefined;
+  }
 }
 
 function putTextField(out, key, value, onlyUndefined) {
@@ -458,12 +469,12 @@ function formatTrackNumber(value) {
   if (!Number.isFinite(value) || value < 0) return null;
   const normalized = value === 0 ? 0 : value;
   const text = String(normalized);
-  if (!/[eE]/.test(text)) return text;
-  const match = /^(-?)(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(text);
+  if (text.indexOf('e') === -1) return text;
+  const match = /^(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(text);
   if (!match) return null;
-  const intPart = match[2];
-  const fraction = match[3] || '';
-  const exponent = Number(match[4]);
+  const intPart = match[1];
+  const fraction = match[2] || '';
+  const exponent = Number(match[3]);
   if (!Number.isFinite(exponent)) return null;
   const digits = intPart + fraction;
   const point = intPart.length + exponent;
@@ -471,8 +482,7 @@ function formatTrackNumber(value) {
   if (point <= 0) expanded = `0.${'0'.repeat(-point)}${digits}`;
   else if (point >= digits.length) expanded = `${digits}${'0'.repeat(point - digits.length)}`;
   else expanded = `${digits.slice(0, point)}.${digits.slice(point)}`;
-  expanded = expanded.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
-  return match[1] === '-' ? `-${expanded}` : expanded;
+  return expanded.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
 }
 
 // Validate a track length unit through the bound value core adapter's `parseLength`
@@ -704,9 +714,13 @@ export function serializeGridTrack(track, context = null) {
         if (countText === null) return 'auto';
       }
       if (!Array.isArray(track.tracks) || track.tracks.length === 0) return 'auto';
-      const body = track.tracks.map((inner) => serializeGridTrack(inner, context)).filter(Boolean).join(' ');
-      if (!body) return 'auto';
-      return `repeat(${countText}, ${body})`;
+      const parts = [];
+      for (let i = 0; i < track.tracks.length; i += 1) {
+        const inner = serializeGridTrack(track.tracks[i], context);
+        if (inner) parts.push(inner);
+      }
+      if (parts.length === 0) return 'auto';
+      return `repeat(${countText}, ${parts.join(' ')})`;
     }
     case 'line-names': {
       const names = Array.isArray(track.names)
@@ -1038,7 +1052,9 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         // Default root font size.
       }
     }
-    return { parentFontSize: fontSize, rootFontSize, ...(isPlainObject(viewport) ? { viewport } : {}) };
+    return isPlainObject(viewport)
+      ? { parentFontSize: fontSize, rootFontSize, viewport }
+      : { parentFontSize: fontSize, rootFontSize };
   }
 
   function marginAutoFor(node, viewport, validation) {
@@ -1178,7 +1194,12 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       : calcContextForNode(node, viewport);
     const evalExpr = (expr, percentBase) => {
       try {
-        const res = evaluateCalcViaValueCore(expr, { ...ctx, percentBase: percentBase == null ? 0 : percentBase });
+        const res = evaluateCalcViaValueCore(expr, {
+          parentFontSize: ctx.parentFontSize,
+          rootFontSize: ctx.rootFontSize,
+          viewport: ctx.viewport,
+          percentBase: percentBase == null ? 0 : percentBase,
+        });
         return res && res.unit === 'px' && Number.isFinite(res.value) ? res.value : null;
       } catch (_mathEvalError) {
         rethrowKernelFailure(_mathEvalError);
@@ -1369,7 +1390,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     if (captionSide !== undefined) out.captionSide = captionSide;
     const emptyCells = normalizeTableKeyword('emptyCells', readTableField(raw, 'emptyCells', 'empty-cells'));
     if (emptyCells !== undefined) out.emptyCells = emptyCells;
-    return Object.keys(out).length > 0 ? out : undefined;
+    return hasAnyOwnKey(out) ? out : undefined;
   }
 
   function tableStyleFor(node, viewport, validation) {
@@ -1803,7 +1824,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         : undefined;
       const order = accessorOrder !== undefined ? accessorOrder : side.order;
       if (order !== undefined) out.order = order;
-      return Object.keys(out).length > 0 ? out : undefined;
+      return hasAnyOwnKey(out) ? out : undefined;
     } catch (_flexStyleError) {
       rethrowKernelFailure(_flexStyleError);
       return undefined;
@@ -1953,7 +1974,10 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     const fsKey = fontSize === undefined ? 'u' : (Object.is(fontSize, -0) ? '-0' : String(fontSize));
     const rfsKey = rootFontSize === undefined ? 'u' : (Object.is(rootFontSize, -0) ? '-0' : String(rootFontSize));
     const key = cacheable ? `${raw}\n${fsKey}\n${rfsKey}` : null;
-    if (key !== null && lengthTokenCache.has(key)) return cachedMapGet(lengthTokenCache, key);
+    if (key !== null) {
+      const hit = lengthTokenCache.get(key);
+      if (hit !== undefined) return hit === CACHE_NO_VALUE ? undefined : hit;
+    }
     const result = spacingLengthToPxUncached(raw, fontSize, rootFontSize);
     if (key !== null) cachedMapSet(lengthTokenCache, key, result);
     return result;
@@ -1995,7 +2019,10 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     const pfsKey = parentFontSize === undefined ? 'u' : String(parentFontSize);
     const rfsKey = rootFontSize === undefined ? 'u' : String(rootFontSize);
     const key = cacheable ? `${raw}\n${pfsKey}\n${rfsKey}` : null;
-    if (key !== null && fontSizeTokenCache.has(key)) return cachedMapGet(fontSizeTokenCache, key);
+    if (key !== null) {
+      const hit = fontSizeTokenCache.get(key);
+      if (hit !== undefined) return hit === CACHE_NO_VALUE ? undefined : hit;
+    }
     const text = raw.trim().toLowerCase().replace(/\s*!important\s*$/, '').trim();
     let result;
     if (text === '' || text === 'normal' || CSS_WIDE_KEYWORDS.has(text) || text.startsWith('var(') || text.startsWith('calc(')) {
@@ -2046,7 +2073,10 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     const fsKey = fontSize === undefined ? 'u' : (Object.is(fontSize, -0) ? '-0' : String(fontSize));
     const rfsKey = rootFontSize === undefined ? 'u' : (Object.is(rootFontSize, -0) ? '-0' : String(rootFontSize));
     const key = cacheable ? `${raw}\n${fsKey}\n${rfsKey}` : null;
-    if (key !== null && lineHeightTokenCache.has(key)) return cachedMapGet(lineHeightTokenCache, key);
+    if (key !== null) {
+      const hit = lineHeightTokenCache.get(key);
+      if (hit !== undefined) return hit === CACHE_NO_VALUE ? undefined : hit;
+    }
     const result = lineHeightToPxUncached(raw, fontSize, rootFontSize);
     if (key !== null) cachedMapSet(lineHeightTokenCache, key, result);
     return result;
@@ -2078,7 +2108,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   function cleanTextKeyword(raw) {
     if (typeof raw !== 'string') return undefined;
     if (raw.length <= 64) {
-      if (cleanKeywordCache.has(raw)) return cachedMapGet(cleanKeywordCache, raw);
+      const hit = cleanKeywordCache.get(raw);
+      if (hit !== undefined) return hit === CACHE_NO_VALUE ? undefined : hit;
       const value = raw.trim().toLowerCase().replace(/\s*!important\s*$/, '').trim();
       const out = value === '' ? undefined : value;
       cachedMapSet(cleanKeywordCache, raw, out);
@@ -2231,7 +2262,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   function textStyleFieldsFromRaw(raw, fontSize, rootFontSize, out = {}, onlyUndefined = false) {
     putTextField(out, 'letterSpacing', spacingLengthToPx(rawField(raw, 'letterSpacing', 'letter-spacing'), fontSize, rootFontSize), onlyUndefined);
     putTextField(out, 'wordSpacing', spacingLengthToPx(rawField(raw, 'wordSpacing', 'word-spacing'), fontSize, rootFontSize), onlyUndefined);
-    const rawLhPx = safeTextField(() => raw.lineHeightPx);
+    const rawLhPx = readTextProp(raw, 'lineHeightPx');
     if (rawLhPx !== undefined) {
       if (typeof rawLhPx === 'number') {
         if (Number.isFinite(rawLhPx) && rawLhPx >= 0) putTextField(out, 'lineHeightPx', rawLhPx, onlyUndefined);
@@ -3229,7 +3260,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         ? entry.computedBox
         : null;
       if (out.fontStyle === undefined && computedBox) {
-        const value = normalizeFontStyleKeyword(safeTextField(() => computedBox.fontStyle));
+        const value = normalizeFontStyleKeyword(readTextProp(computedBox, 'fontStyle'));
         if (value !== undefined) out.fontStyle = value;
       }
       if (out.fontStyle === undefined && !isElement && !parentEntry) {
@@ -3238,15 +3269,15 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       }
       if (computedBox) {
         if (out.whiteSpace === undefined) {
-          const value = normalizeWhiteSpaceKeyword(safeTextField(() => computedBox.whiteSpace));
+          const value = normalizeWhiteSpaceKeyword(readTextProp(computedBox, 'whiteSpace'));
           if (value !== undefined) out.whiteSpace = value;
         }
         if (out.wordBreak === undefined) {
-          const value = normalizeWordBreakKeyword(safeTextField(() => computedBox.wordBreak));
+          const value = normalizeWordBreakKeyword(readTextProp(computedBox, 'wordBreak'));
           if (value !== undefined) out.wordBreak = value;
         }
         if (out.overflowWrap === undefined) {
-          const value = normalizeOverflowWrapKeyword(safeTextField(() => computedBox.overflowWrap));
+          const value = normalizeOverflowWrapKeyword(readTextProp(computedBox, 'overflowWrap'));
           if (value !== undefined) out.overflowWrap = value;
         }
       }
@@ -3269,7 +3300,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         const scxWordSpacing = computedExtraWordSpacingFor(node, viewport, fontSize);
         if (scxWordSpacing !== undefined) out.wordSpacing = scxWordSpacing;
       }
-      return Object.keys(out).length > 0 ? out : undefined;
+      return hasAnyOwnKey(out) ? out : undefined;
     } catch (textStyleError) {
       if (textStyleError instanceof ValueCoreAdapterError) throw textStyleError;
       rethrowKernelFailure(textStyleError);
