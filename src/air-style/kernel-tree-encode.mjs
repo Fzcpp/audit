@@ -250,60 +250,66 @@ const DEFAULT_RESOLVER_VIEWPORT = Object.freeze({
   }),
 });
 
-function compareRawFrom(prevRaw, viewport, nestedEnv, nestedMedia, envSource, mediaSource) {
-  for (let i = 0; i < 5; i += 1) {
-    const source = i === 0 ? viewport : (i === 1 ? nestedEnv : (i === 2 ? nestedMedia : (i === 3 ? envSource : mediaSource)));
-    const base = i * VIEWPORT_RAW_FIELDS_PER_SOURCE;
-    if (!source || typeof source !== 'object') {
-      if (
-        prevRaw[base] !== undefined || prevRaw[base + 1] !== undefined
-        || prevRaw[base + 2] !== undefined || prevRaw[base + 3] !== undefined
-        || prevRaw[base + 4] !== undefined || prevRaw[base + 5] !== undefined
-        || prevRaw[base + 6] !== undefined
-      ) return false;
-      continue;
-    }
-    let v;
-    let pv;
-    try { v = source.pointer; } catch { v = undefined; }
-    pv = prevRaw[base];
-    if (v !== pv ? (v === v || pv === pv) : (pv !== null && (typeof pv === 'object' || typeof pv === 'function'))) return false;
-    try {
-      v = source.pointerCoarse;
-      if (v === undefined) v = source['pointer-coarse'];
-    } catch { v = undefined; }
-    pv = prevRaw[base + 1];
-    if (v !== pv ? (v === v || pv === pv) : (pv !== null && (typeof pv === 'object' || typeof pv === 'function'))) return false;
-    try { v = source.hover; } catch { v = undefined; }
-    pv = prevRaw[base + 2];
-    if (v !== pv ? (v === v || pv === pv) : (pv !== null && (typeof pv === 'object' || typeof pv === 'function'))) return false;
-    try {
-      v = source.anyPointer;
-      if (v === undefined) v = source['any-pointer'];
-    } catch { v = undefined; }
-    pv = prevRaw[base + 3];
-    if (v !== pv ? (v === v || pv === pv) : (pv !== null && (typeof pv === 'object' || typeof pv === 'function'))) return false;
-    try {
-      v = source.anyHover;
-      if (v === undefined) v = source['any-hover'];
-    } catch { v = undefined; }
-    pv = prevRaw[base + 4];
-    if (v !== pv ? (v === v || pv === pv) : (pv !== null && (typeof pv === 'object' || typeof pv === 'function'))) return false;
-    try {
-      v = source.aspectRatio;
-      if (v === undefined) v = source['aspect-ratio'];
-    } catch { v = undefined; }
-    pv = prevRaw[base + 5];
-    if (v !== pv ? (v === v || pv === pv) : (pv !== null && (typeof pv === 'object' || typeof pv === 'function'))) return false;
-    try {
-      v = source.prefersReducedMotion;
-      if (v === undefined) v = source['prefers-reduced-motion'];
-      if (v === undefined) v = source.reducedMotion;
-    } catch { v = REDUCED_MOTION_THREW; }
-    pv = prevRaw[base + 6];
-    if (v !== pv ? (v === v || pv === pv) : (pv !== null && (typeof pv === 'object' || typeof pv === 'function'))) return false;
+function compareSource7(prevRaw, base, source) {
+  if (!source || typeof source !== 'object') {
+    return prevRaw[base] === undefined && prevRaw[base + 1] === undefined
+      && prevRaw[base + 2] === undefined && prevRaw[base + 3] === undefined
+      && prevRaw[base + 4] === undefined && prevRaw[base + 5] === undefined
+      && prevRaw[base + 6] === undefined;
   }
+  let v;
+  let pv;
+  try { v = source.pointer; } catch { v = undefined; }
+  pv = prevRaw[base];
+  if (v !== pv ? (v === v || pv === pv) : (pv !== null && (typeof pv === 'object' || typeof pv === 'function'))) return false;
+  try {
+    v = source.pointerCoarse;
+    if (v === undefined) v = source['pointer-coarse'];
+  } catch { v = undefined; }
+  pv = prevRaw[base + 1];
+  if (v !== pv ? (v === v || pv === pv) : (pv !== null && (typeof pv === 'object' || typeof pv === 'function'))) return false;
+  try { v = source.hover; } catch { v = undefined; }
+  pv = prevRaw[base + 2];
+  if (v !== pv ? (v === v || pv === pv) : (pv !== null && (typeof pv === 'object' || typeof pv === 'function'))) return false;
+  try {
+    v = source.anyPointer;
+    if (v === undefined) v = source['any-pointer'];
+  } catch { v = undefined; }
+  pv = prevRaw[base + 3];
+  if (v !== pv ? (v === v || pv === pv) : (pv !== null && (typeof pv === 'object' || typeof pv === 'function'))) return false;
+  try {
+    v = source.anyHover;
+    if (v === undefined) v = source['any-hover'];
+  } catch { v = undefined; }
+  pv = prevRaw[base + 4];
+  if (v !== pv ? (v === v || pv === pv) : (pv !== null && (typeof pv === 'object' || typeof pv === 'function'))) return false;
+  try {
+    v = source.aspectRatio;
+    if (v === undefined) v = source['aspect-ratio'];
+  } catch { v = undefined; }
+  pv = prevRaw[base + 5];
+  if (v !== pv ? (v === v || pv === pv) : (pv !== null && (typeof pv === 'object' || typeof pv === 'function'))) return false;
+  try {
+    v = source.prefersReducedMotion;
+    if (v === undefined) v = source['prefers-reduced-motion'];
+    if (v === undefined) v = source.reducedMotion;
+  } catch { v = REDUCED_MOTION_THREW; }
+  pv = prevRaw[base + 6];
+  if (v !== pv ? (v === v || pv === pv) : (pv !== null && (typeof pv === 'object' || typeof pv === 'function'))) return false;
   return true;
+}
+
+function compareRawFrom(prevRaw, viewport, nestedEnv, nestedMedia, envSource, mediaSource) {
+  return compareSource7(prevRaw, 0, viewport)
+    && compareSource7(prevRaw, VIEWPORT_RAW_FIELDS_PER_SOURCE, nestedEnv)
+    && compareSource7(prevRaw, VIEWPORT_RAW_FIELDS_PER_SOURCE * 2, nestedMedia)
+    && compareSource7(prevRaw, VIEWPORT_RAW_FIELDS_PER_SOURCE * 3, envSource)
+    && compareSource7(prevRaw, VIEWPORT_RAW_FIELDS_PER_SOURCE * 4, mediaSource);
+}
+
+function isCacheableRawField(value) {
+  const t = typeof value;
+  return value === null || t === 'undefined' || t === 'string' || t === 'boolean' || t === 'number';
 }
 
 function fillSource7(raw, base, source) {
@@ -315,59 +321,57 @@ function fillSource7(raw, base, source) {
     raw[base + 4] = undefined;
     raw[base + 5] = undefined;
     raw[base + 6] = undefined;
-    return;
+    return true;
   }
-  let p0;
-  try { p0 = source.pointer; } catch { p0 = undefined; }
-  let p1;
+  let ok = true;
+  let v;
+  try { v = source.pointer; } catch { v = undefined; }
+  raw[base] = v;
+  if (!isCacheableRawField(v)) ok = false;
   try {
-    p1 = source.pointerCoarse;
-    if (p1 === undefined) p1 = source['pointer-coarse'];
-  } catch { p1 = undefined; }
-  let p2;
-  try { p2 = source.hover; } catch { p2 = undefined; }
-  let p3;
+    v = source.pointerCoarse;
+    if (v === undefined) v = source['pointer-coarse'];
+  } catch { v = undefined; }
+  raw[base + 1] = v;
+  if (!isCacheableRawField(v)) ok = false;
+  try { v = source.hover; } catch { v = undefined; }
+  raw[base + 2] = v;
+  if (!isCacheableRawField(v)) ok = false;
   try {
-    p3 = source.anyPointer;
-    if (p3 === undefined) p3 = source['any-pointer'];
-  } catch { p3 = undefined; }
-  let p4;
+    v = source.anyPointer;
+    if (v === undefined) v = source['any-pointer'];
+  } catch { v = undefined; }
+  raw[base + 3] = v;
+  if (!isCacheableRawField(v)) ok = false;
   try {
-    p4 = source.anyHover;
-    if (p4 === undefined) p4 = source['any-hover'];
-  } catch { p4 = undefined; }
-  let p5;
+    v = source.anyHover;
+    if (v === undefined) v = source['any-hover'];
+  } catch { v = undefined; }
+  raw[base + 4] = v;
+  if (!isCacheableRawField(v)) ok = false;
   try {
-    p5 = source.aspectRatio;
-    if (p5 === undefined) p5 = source['aspect-ratio'];
-  } catch { p5 = undefined; }
-  let p6;
+    v = source.aspectRatio;
+    if (v === undefined) v = source['aspect-ratio'];
+  } catch { v = undefined; }
+  raw[base + 5] = v;
+  if (!isCacheableRawField(v)) ok = false;
   try {
-    p6 = source.prefersReducedMotion;
-    if (p6 === undefined) p6 = source['prefers-reduced-motion'];
-    if (p6 === undefined) p6 = source.reducedMotion;
-  } catch { p6 = REDUCED_MOTION_THREW; }
-  raw[base] = p0;
-  raw[base + 1] = p1;
-  raw[base + 2] = p2;
-  raw[base + 3] = p3;
-  raw[base + 4] = p4;
-  raw[base + 5] = p5;
-  raw[base + 6] = p6;
+    v = source.prefersReducedMotion;
+    if (v === undefined) v = source['prefers-reduced-motion'];
+    if (v === undefined) v = source.reducedMotion;
+  } catch { v = REDUCED_MOTION_THREW; }
+  raw[base + 6] = v;
+  if (!isCacheableRawField(v)) ok = false;
+  return ok;
 }
 
 function fillRawFields(raw, viewport, nestedEnv, nestedMedia, envSource, mediaSource) {
-  fillSource7(raw, 0, viewport);
-  fillSource7(raw, VIEWPORT_RAW_FIELDS_PER_SOURCE, nestedEnv);
-  fillSource7(raw, VIEWPORT_RAW_FIELDS_PER_SOURCE * 2, nestedMedia);
-  fillSource7(raw, VIEWPORT_RAW_FIELDS_PER_SOURCE * 3, envSource);
-  fillSource7(raw, VIEWPORT_RAW_FIELDS_PER_SOURCE * 4, mediaSource);
-  for (let i = 0; i < VIEWPORT_RAW_FIELD_COUNT; i += 1) {
-    const value = raw[i];
-    const t = typeof value;
-    if (!(value === null || t === 'undefined' || t === 'string' || t === 'boolean' || t === 'number')) return false;
-  }
-  return true;
+  let ok = fillSource7(raw, 0, viewport);
+  if (!fillSource7(raw, VIEWPORT_RAW_FIELDS_PER_SOURCE, nestedEnv)) ok = false;
+  if (!fillSource7(raw, VIEWPORT_RAW_FIELDS_PER_SOURCE * 2, nestedMedia)) ok = false;
+  if (!fillSource7(raw, VIEWPORT_RAW_FIELDS_PER_SOURCE * 3, envSource)) ok = false;
+  if (!fillSource7(raw, VIEWPORT_RAW_FIELDS_PER_SOURCE * 4, mediaSource)) ok = false;
+  return ok;
 }
 
 function viewportScalarPrefixMatches(entry, width, height, saTop, saRight, saBottom, saLeft) {
@@ -549,8 +553,10 @@ function isElementNode(node) {
 }
 
 function nodeTextOf(node) {
-  if (typeof node.textContent === 'string') return node.textContent;
-  if (typeof node.data === 'string') return node.data;
+  const text = node.textContent;
+  if (typeof text === 'string') return text;
+  const data = node.data;
+  if (typeof data === 'string') return data;
   return '';
 }
 
@@ -598,16 +604,7 @@ function normalizePropertyName(prop) {
   return PROPERTY_ALIASES[p] || p;
 }
 
-function splitImportant(rawValue, important) {
-  let value = rawValue === null || rawValue === undefined ? '' : String(rawValue).trim();
-  let imp = important === true || important === 'important';
-  const m = /^(.*?)\s*!\s*important\s*$/i.exec(value);
-  if (m) {
-    value = m[1].trim();
-    imp = true;
-  }
-  return { value, important: imp };
-}
+const IMPORTANT_SUFFIX_RE = /^(.*?)\s*!\s*important\s*$/i;
 
 function parseStyleText(text, push) {
   if (typeof text !== 'string') return;
@@ -748,9 +745,15 @@ function encodeInlineDeclarationSegment(decls) {
 function pushNormalizedDecl(out, prop, value, important) {
   const rawName = normalizePropertyNameCached(prop);
   if (!rawName) return;
-  const parsed = splitImportant(value, important);
-  if (!parsed.value) return;
-  out.push([asWriteString(rawName), asWriteString(parsed.value), parsed.important]);
+  let text = value === null || value === undefined ? '' : String(value).trim();
+  let imp = important === true || important === 'important';
+  const m = IMPORTANT_SUFFIX_RE.exec(text);
+  if (m) {
+    text = m[1].trim();
+    imp = true;
+  }
+  if (!text) return;
+  out.push([asWriteString(rawName), asWriteString(text), imp]);
 }
 
 function parseStyleTextInto(text, out) {
@@ -1377,8 +1380,11 @@ export function encodeTreeV2(root, options = {}) {
       writer.f64(mediaBlock.aspectRatio);
     }
     for (let entryIndex = 0; entryIndex < entries.length; entryIndex += 1) {
-      const { node, parentIndex, kind, isElement } = entries[entryIndex];
-      writer.i32(parentIndex);
+      const entry = entries[entryIndex];
+      const node = entry.node;
+      const kind = entry.kind;
+      const isElement = entry.isElement;
+      writer.i32(entry.parentIndex);
       writer.u8(kind);
       let nodeFlags = 0;
       if (isElement) {
@@ -1386,7 +1392,8 @@ export function encodeTreeV2(root, options = {}) {
         if (node.checked === true) nodeFlags |= 2;
       }
       const text = nodeTextOf(node);
-      const hasChildren = Array.isArray(node.childNodes) && node.childNodes.length > 0;
+      const childNodes = node.childNodes;
+      const hasChildren = Array.isArray(childNodes) && childNodes.length > 0;
       if (kind === KIND_TEXT) {
         if (text.length > 0) nodeFlags |= 4;
       } else if (!hasChildren && text.length > 0) {
@@ -1403,9 +1410,12 @@ export function encodeTreeV2(root, options = {}) {
         pseudoBits = defaultNodePseudoBits(node);
       }
       writer.u32(pseudoBits);
-      writeString(writer, typeof node.tagName === 'string' ? node.tagName : '');
-      writeString(writer, typeof node.id === 'string' ? node.id : '');
-      writeString(writer, typeof node.className === 'string' ? node.className : '');
+      const tagName = node.tagName;
+      const nodeId = node.id;
+      const className = node.className;
+      writeString(writer, typeof tagName === 'string' ? tagName : '');
+      writeString(writer, typeof nodeId === 'string' ? nodeId : '');
+      writeString(writer, typeof className === 'string' ? className : '');
       const attrEntries = readAttributeEntries(node);
       writer.u32(attrEntries.length);
       for (let a = 0; a < attrEntries.length; a += 1) {

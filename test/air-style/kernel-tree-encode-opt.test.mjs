@@ -1476,3 +1476,409 @@ test('M875 P1 regression: __proto__ / constructor / prototype-named inline props
     assert.deepEqual(decodeInlineByTag(cleanBytes, 'DIV')[0], [['color', 'purple', false], ['font-size', '12px', false]]);
   }
 });
+
+
+// ---------------------------------------------------------------------------
+// M1081 KTENCODEOPT: fillSource7 / normalizeResolverViewport / encodeTreeV2
+// differential parity against fixed-SHA baseline module + mutation negatives.
+// ---------------------------------------------------------------------------
+
+import fsM1081 from 'node:fs';
+import osM1081 from 'node:os';
+import pathM1081 from 'node:path';
+import cpM1081 from 'node:child_process';
+import { pathToFileURL as pathToFileURLM1081, fileURLToPath as fileURLToPathM1081 } from 'node:url';
+
+const M1081_BASE_SHA = '80db9817b5d663985f221d42b4db43ae9aedc8d7';
+const M1081_MODULE_REL = 'src/air-style/kernel-tree-encode.mjs';
+const M1081_HERE = pathM1081.dirname(fileURLToPathM1081(import.meta.url));
+const M1081_REPO_ROOT = pathM1081.resolve(M1081_HERE, '..', '..');
+
+async function m1081LoadBaseline() {
+  assert.match(M1081_BASE_SHA, /^[0-9a-f]{40}$/, 'fixed 40-hex BASE_SHA');
+  const rawSource = cpM1081.execFileSync('git', ['show', `${M1081_BASE_SHA}:${M1081_MODULE_REL}`], {
+    cwd: M1081_REPO_ROOT,
+    maxBuffer: 32 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).toString('utf8');
+  const moduleDir = pathM1081.dirname(pathM1081.join(M1081_REPO_ROOT, M1081_MODULE_REL));
+  const rewritten = rawSource.replace(
+    /(from\s+')(\.\.?\/[^']+)(')/g,
+    (full, pre, spec, post) => `${pre}${pathToFileURLM1081(pathM1081.resolve(moduleDir, spec)).href}${post}`,
+  );
+  const dir = fsM1081.mkdtempSync(pathM1081.join(osM1081.tmpdir(), 'm1081-kte-base-'));
+  const file = pathM1081.join(dir, 'kernel-tree-encode-base.mjs');
+  try {
+    fsM1081.writeFileSync(file, rewritten, 'utf8');
+    return await import(pathToFileURLM1081(file).href);
+  } finally {
+    fsM1081.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const m1081BaselineMod = await m1081LoadBaseline();
+const m1081CurrentMod = await import('../../src/air-style/kernel-tree-encode.mjs');
+
+function m1081Rng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function m1081Pick(rng, arr) {
+  return arr[Math.floor(rng() * arr.length)];
+}
+
+function m1081AssertBytesExact(actual, expected, label) {
+  assert.ok(actual instanceof Uint8Array, `${label}: Uint8Array`);
+  assert.equal(actual.byteLength, expected.byteLength, `${label}: byteLength`);
+  assert.deepStrictEqual(actual, expected, `${label}: deepStrictEqual bytes`);
+  for (let i = 0; i < actual.length; i += 1) {
+    if (actual[i] !== expected[i]) assert.fail(`${label}: byte ${i} differs: ${actual[i]} vs ${expected[i]}`);
+  }
+}
+
+function m1081Words(bytes) {
+  const padded = new Uint8Array(Math.ceil(bytes.length / 4) * 4);
+  padded.set(bytes);
+  const out = [];
+  const dv = new DataView(padded.buffer);
+  for (let o = 0; o < padded.length; o += 4) out.push(dv.getUint32(o, true));
+  return out;
+}
+
+function m1081BuildTree(rng, maxDepth, maxNodes) {
+  let budget = 0;
+  const tags = ['div', 'span', 'a', 'button', 'input', 'section', '自定义-tag', 'svg'];
+  const classes = ['a b c', 'item active', '多 类 名', 'x'.repeat(140), '', 'row col-3'];
+  const texts = ['', 'hello', '中文🚀😀混合', 'line1\nline2\t"q"\'s', 'z'.repeat(300)];
+  function makeNode(depth) {
+    budget += 1;
+    if (depth >= maxDepth || budget >= maxNodes || rng() < 0.28) {
+      const kind = rng();
+      if (kind < 0.7) return textNode(m1081Pick(rng, texts));
+      if (kind < 0.85) return { tagName: '#COMMENT', nodeType: 8, textContent: m1081Pick(rng, texts), childNodes: [] };
+      return { tagName: '#CDATA_SECTION_NODE', nodeType: 4, data: m1081Pick(rng, texts), childNodes: [] };
+    }
+    const attrs = rng() < 0.4
+      ? new Map([['data-x', `${budget}`], ['title', m1081Pick(rng, ['t"<>', '中文', null, false, true])], ['hidden', true], ['obj', { skip: 1 }]])
+      : {
+        'data-idx': budget,
+        'aria-label': m1081Pick(rng, ['label', '', null, false, true, 42]),
+        title: m1081Pick(rng, ['t"q', 'a&b', undefined]),
+        empty: '',
+      };
+    const node = {
+      nodeType: 1,
+      tagName: m1081Pick(rng, tags),
+      id: rng() < 0.5 ? `id-${budget}` : undefined,
+      className: m1081Pick(rng, classes),
+      attributes: attrs,
+      style: m1081Pick(rng, [
+        'color: red; font-size: 12px !important; --custom: url(a;b:c)',
+        { color: 'blue', marginTop: '4px ! important', wordWrap: 'break-word', '--x': '1' },
+        { constructor: 'bold', '__proto__': 'x', display: 'flex' },
+        '',
+        {},
+        null,
+      ]),
+      textContent: rng() < 0.2 ? m1081Pick(rng, texts) : '',
+      disabled: rng() < 0.2,
+      checked: rng() < 0.2,
+      childNodes: [],
+    };
+    const kids = 1 + Math.floor(rng() * 4);
+    for (let i = 0; i < kids && budget < maxNodes; i += 1) node.childNodes.push(makeNode(depth + 1));
+    if (rng() < 0.3) node.__pseudoStates = m1081Pick(rng, [['hover'], ['focus', 'active'], 'hover', new Set(['focus-visible'])]);
+    if (rng() < 0.2) node.__pseudoElements = m1081Pick(rng, [['::before'], [':after'], ['::part(label)']]);
+    return node;
+  }
+  return { nodeType: 9, tagName: '#DOCUMENT', childNodes: [makeNode(0), makeNode(0)], attributes: {} };
+}
+
+function m1081DeepTree(depth) {
+  let root = { nodeType: 1, tagName: 'div', className: 'deep', childNodes: [], attributes: { 'data-depth': depth } };
+  let cur = root;
+  for (let d = 1; d < depth; d += 1) {
+    const next = { nodeType: 1, tagName: d % 2 ? 'span' : 'div', className: `lvl-${d}`, childNodes: [], attributes: {}, style: `color: rgb(${d}, 0, 1)` };
+    cur.childNodes.push(next);
+    cur = next;
+  }
+  cur.childNodes.push(textNode(`leaf-${depth}`));
+  return root;
+}
+
+function m1081FlatTree(count) {
+  const children = [];
+  for (let i = 0; i < count; i += 1) {
+    children.push(el(i % 3 === 0 ? 'li' : 'div', {
+      className: `c1 c2 c3-${i % 11}`,
+      attributes: { 'data-k': `${i}`, 'data-v': `v-${i % 37}` },
+      style: i % 2 ? 'padding: 2px; border: 1px solid #000' : { fontSize: '13px' },
+    }, [textNode(`row ${i}`)]));
+  }
+  return { nodeType: 1, tagName: 'ul', className: 'flat', childNodes: children, attributes: {} };
+}
+
+test('M1081 export surface, fn.length and pure ESM source match fixed-SHA baseline', () => {
+  const curKeys = Object.keys(m1081CurrentMod).sort();
+  const baseKeys = Object.keys(m1081BaselineMod).sort();
+  assert.deepStrictEqual(curKeys, baseKeys, 'export names and count unchanged');
+  for (const key of curKeys) {
+    const c = m1081CurrentMod[key];
+    const b = m1081BaselineMod[key];
+    assert.equal(typeof c, typeof b, `${key} typeof`);
+    if (typeof c === 'function') {
+      assert.equal(c.length, b.length, `${key}.length unchanged`);
+    } else {
+      assert.equal(c, b, `${key} const value`);
+    }
+  }
+  assert.equal(m1081CurrentMod.normalizeResolverViewport.length, 0);
+  assert.equal(m1081CurrentMod.encodeTreeV2.length, 1);
+  assert.equal(m1081CurrentMod.collectTreeEntries.length, 1);
+  assert.equal(m1081CurrentMod.treeNodeCount.length, 1);
+  const src = fsM1081.readFileSync(pathM1081.join(M1081_REPO_ROOT, M1081_MODULE_REL), 'utf8');
+  assert.equal(src.includes('\r'), false, 'LF only');
+  assert.equal(/from\s+['"]node:/.test(src), false, 'no node: imports');
+  assert.equal(/import\s*\(\s*['"]node:/.test(src), false, 'no dynamic node: imports');
+});
+
+test('M1081 encodeTreeV2 bytes and words match fixed-SHA baseline across shapes, options and VirtualDocument', () => {
+  const rng = m1081Rng(0x1081c0de);
+  const optionSets = [
+    {},
+    { viewport: { width: 1280, height: 800 }, schemaRev: 1, defaultFontSize: 18, uaDefaults: false },
+    { viewport: { width: 390, height: 844, safeAreaInsets: { top: 47 } }, schemaRev: 2, safeAreaInsets: { top: 47, right: 0, bottom: 34, left: 0 }, media: { pointer: 'coarse', hover: 'none', anyPointer: 'fine', anyHover: 'hover', prefersReducedMotion: 'reduce', aspectRatio: '16/9' } },
+    { schemaRev: 3, safeAreaInsets: [10, 20, 30, 40], pseudoStates: ['hover', 'focus'], pseudoElements: ['::before', ':after'] },
+    { pseudoElements: ['::marker', '::part(x)'], globalPseudoStates: new Set(['active', 'disabled']) },
+    { nodePseudoStates: (node) => (node.tagName === 'button' ? ['hover'] : []), viewport: { width: -0, height: 0 }, defaultFontSize: 14.5 },
+  ];
+  const special = doc([
+    el('DIV', { id: 'id"special', className: 'a  b\tc', attributes: { title: 'a"b<c>&d', 'data-unicode': '🚀\u0000\uFFFF', boolT: true, boolF: false, nil: null }, style: 'content: "a;b:c"; --Foo: 10px; width: calc(100% - 2px) !IMPORTANT' }, [
+      textNode('text\0with\u0000null🎉'),
+      { tagName: '#COMMENT', textContent: 'comment <>&', childNodes: [] },
+    ]),
+  ]);
+  const trees = [
+    doc([]),
+    el('div'),
+    textNode('single root text'),
+    m1081FlatTree(300),
+    m1081DeepTree(80),
+    special,
+  ];
+  for (let i = 0; i < 24; i += 1) trees.push(m1081BuildTree(rng, 3 + (i % 4), 40 + i * 9));
+
+  for (let t = 0; t < trees.length; t += 1) {
+    for (let o = 0; o < optionSets.length; o += 1) {
+      if ((t + o) % 2 !== 0 && t > 5) continue;
+      const opts = optionSets[o];
+      const expected = m1081BaselineMod.encodeTreeV2(trees[t], opts);
+      const actual = m1081CurrentMod.encodeTreeV2(trees[t], opts);
+      const label = `tree[${t}] opts[${o}]`;
+      m1081AssertBytesExact(actual, expected, label);
+      assert.deepStrictEqual(m1081Words(actual), m1081Words(expected), `${label}: uint32 words match`);
+      assert.equal(m1081CurrentMod.treeNodeCount(trees[t], opts), m1081BaselineMod.treeNodeCount(trees[t], opts), `${label}: treeNodeCount`);
+      const curColl = m1081CurrentMod.collectTreeEntries(trees[t], opts);
+      const baseColl = m1081BaselineMod.collectTreeEntries(trees[t], opts);
+      assert.deepStrictEqual(
+        { entries: curColl.entries, pseudoEntries: curColl.pseudoEntries },
+        { entries: baseColl.entries, pseudoEntries: baseColl.pseudoEntries },
+        `${label}: collectTreeEntries deep parity`,
+      );
+    }
+  }
+
+  const vdoc = createVirtualDocument();
+  const root = vdoc.createElement('div');
+  root.className = 'root cls';
+  root.setAttribute('data-id', '7');
+  for (let i = 0; i < 25; i += 1) {
+    const child = vdoc.createElement(i % 2 ? 'span' : 'p');
+    child.textContent = `node ${i} 中文`;
+    child.style.cssText = i % 3 === 0 ? 'color: red; font-weight: bold' : 'margin: 0; padding: 4px';
+    root.appendChild(child);
+  }
+  for (const schemaRev of [0, 1, 2, 3]) {
+    const opts = { viewport: { width: 1024, height: 768 }, schemaRev, media: { pointer: 'fine', aspectRatio: 4 / 3 } };
+    m1081AssertBytesExact(
+      m1081CurrentMod.encodeTreeV2(root, opts),
+      m1081BaselineMod.encodeTreeV2(root, opts),
+      `VirtualDocument schemaRev=${schemaRev}`,
+    );
+  }
+
+  const badInputs = [
+    [null, {}],
+    ['bad', {}],
+    [m1081FlatTree(3), { schemaRev: 5 }],
+    [m1081FlatTree(3), { media: ['pointer'] }],
+    [{ tagName: 'div', childNodes: [null] }, {}],
+    [m1081FlatTree(3), { pseudoElements: [''] }],
+    [m1081FlatTree(3), { safeAreaInsets: { top: NaN } }],
+    [m1081FlatTree(3), { media: { pointer: 'invalid' } }],
+  ];
+  for (let i = 0; i < badInputs.length; i += 1) {
+    const [r, o] = badInputs[i];
+    let bErr = null;
+    let cErr = null;
+    try { m1081BaselineMod.encodeTreeV2(r, o); } catch (e) { bErr = e; }
+    try { m1081CurrentMod.encodeTreeV2(r, o); } catch (e) { cErr = e; }
+    assert.equal(Boolean(cErr), Boolean(bErr), `bad input ${i} throw parity`);
+    if (bErr) {
+      assert.equal(cErr.name, bErr.name, `bad input ${i} error name`);
+      assert.equal(cErr.message, bErr.message, `bad input ${i} error message`);
+    }
+  }
+});
+
+test('M1081 normalizeResolverViewport matches fixed-SHA baseline on defaults, partial fields, boundary numbers and getter traces', () => {
+  const boundaryNums = [0, -0, 1, -1, -42.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER, '1280', '-0', ' 640.5 ', '', 'abc', '0x20', null, undefined, true, false, 10n, Symbol('w')];
+  const inputs = [
+    undefined, null, 0, 'x', {}, { viewport: null }, { viewport: 0 }, { viewport: 'str' },
+    { viewport: {} }, { viewport: { width: 1280, height: 720 } },
+  ];
+  for (const w of boundaryNums) {
+    for (const h of [0, -0, NaN, Infinity, -10, '800']) {
+      inputs.push({ viewport: { width: w, height: h, aspectRatio: w } });
+    }
+  }
+  const mediaVals = [undefined, null, 'fine', 'coarse', 'none', ' FINE ', true, false, 'hover', 'reduce', 'no-preference', 0, -0, NaN, 1.5, '16/9', ' 4 / 3 ', '16/0', 'bogus', '', 'a/b/c'];
+  for (let i = 0; i < 200; i += 1) {
+    const vp = { width: mediaVals[i % mediaVals.length], height: mediaVals[(i * 3) % mediaVals.length] };
+    if (i % 2 === 0) vp.pointer = mediaVals[(i * 7) % mediaVals.length];
+    if (i % 3 === 0) vp.hover = mediaVals[(i * 5) % mediaVals.length];
+    if (i % 5 === 0) vp.aspectRatio = mediaVals[(i * 11) % mediaVals.length];
+    if (i % 7 === 0) vp['prefers-reduced-motion'] = mediaVals[(i * 13) % mediaVals.length];
+    const input = { viewport: vp };
+    if (i % 3 === 0) vp.env = { pointer: mediaVals[i % mediaVals.length], safeAreaInsets: { top: mediaVals[i % 8], left: '12' } };
+    if (i % 4 === 0) vp.media = { hover: mediaVals[(i + 1) % mediaVals.length], aspectRatio: mediaVals[(i + 2) % mediaVals.length] };
+    if (i % 6 === 0) input.env = { pointerCoarse: true, anyPointer: 'coarse' };
+    if (i % 8 === 0) input.media = { anyHover: false, prefersReducedMotion: 'reduce' };
+    inputs.push(input);
+  }
+
+  for (const pass of [0, 1]) {
+    const baseRes = inputs.map((inp) => {
+      try { return { value: m1081BaselineMod.normalizeResolverViewport(inp) }; }
+      catch (e) { return { err: { name: e.name, message: e.message } }; }
+    });
+    const curRes = inputs.map((inp) => {
+      try { return { value: m1081CurrentMod.normalizeResolverViewport(inp) }; }
+      catch (e) { return { err: { name: e.name, message: e.message } }; }
+    });
+    for (let i = 0; i < inputs.length; i += 1) {
+      if (baseRes[i].err || curRes[i].err) {
+        assert.deepStrictEqual(curRes[i].err, baseRes[i].err, `pass ${pass} input ${i} error parity`);
+        continue;
+      }
+      assert.deepStrictEqual(curRes[i].value, baseRes[i].value, `pass ${pass} input ${i} deepStrictEqual value`);
+      assert.deepStrictEqual(Object.keys(curRes[i].value), Object.keys(baseRes[i].value), `input ${i} outer key order`);
+      assert.deepStrictEqual(Object.keys(curRes[i].value.safeArea), Object.keys(baseRes[i].value.safeArea), `input ${i} safeArea keys`);
+      assert.deepStrictEqual(Object.keys(curRes[i].value.media), Object.keys(baseRes[i].value.media), `input ${i} media keys`);
+      assert.deepStrictEqual(Object.getOwnPropertyDescriptors(curRes[i].value), Object.getOwnPropertyDescriptors(baseRes[i].value), `input ${i} property descriptors`);
+      assert.equal(Object.isFrozen(curRes[i].value), true, `input ${i} result frozen`);
+    }
+  }
+
+  const defaultOut = m1081CurrentMod.normalizeResolverViewport();
+  assert.strictEqual(m1081CurrentMod.normalizeResolverViewport({}), defaultOut);
+  assert.strictEqual(m1081CurrentMod.normalizeResolverViewport({ viewport: null }), defaultOut);
+  assert.deepStrictEqual(defaultOut, m1081BaselineMod.normalizeResolverViewport());
+
+  const liveVp = { width: 1000, height: 500 };
+  const sharedOpts = { viewport: liveVp };
+  const first = m1081CurrentMod.normalizeResolverViewport(sharedOpts);
+  liveVp.width = 1500;
+  const second = m1081CurrentMod.normalizeResolverViewport(sharedOpts);
+  assert.equal(second.width, 1500, 'live width re-read on mutation (no compiled.viewport baking)');
+  assert.notStrictEqual(second, first);
+
+  const runScript = (fn) => {
+    const logs = [];
+    const outputs = [];
+    // Use a fresh log array via closure: rebuild with explicit log capture.
+    const localInputs = [];
+    const makeLogged = (tag, fields) => {
+      const target = { width: 500, height: 250 };
+      for (const [k, v] of Object.entries(fields)) {
+        Object.defineProperty(target, k, {
+          configurable: true,
+          get() {
+            logs.push(`${tag}.${k}`);
+            if (v === 'THROW') throw new Error(`${tag}.${k}`);
+            if (v && v.__nested) return v.obj;
+            return v;
+          },
+        });
+      }
+      return target;
+    };
+    for (let i = 0; i < 20; i += 1) {
+      const vp = makeLogged('vp', {
+        pointer: i % 4 === 0 ? 'THROW' : 'coarse',
+        pointerCoarse: undefined,
+        hover: i % 5 === 0 ? 'THROW' : 'none',
+        aspectRatio: i % 3 === 0 ? 1.5 : '4/3',
+        prefersReducedMotion: i % 6 === 0 ? 'THROW' : undefined,
+        'prefers-reduced-motion': i % 6 === 0 ? 'reduce' : undefined,
+        env: { __nested: true, obj: { pointer: 'fine' } },
+        media: { __nested: true, obj: { hover: 'hover' } },
+      });
+      const opts = { viewport: vp };
+      if (i % 3 === 0) opts.env = makeLogged('env', { anyPointer: 'fine' });
+      if (i % 4 === 0) opts.media = makeLogged('media', { aspectRatio: '16/9' });
+      localInputs.push(opts);
+      localInputs.push(opts);
+    }
+    for (const opts of localInputs) {
+      const before = logs.length;
+      let res;
+      let err = null;
+      try { res = fn(opts); } catch (e) { err = e.message; }
+      outputs.push({ err, value: res || null, reads: logs.slice(before) });
+    }
+    return outputs;
+  };
+  assert.deepStrictEqual(runScript(m1081CurrentMod.normalizeResolverViewport), runScript(m1081BaselineMod.normalizeResolverViewport), 'getter read order/count and error parity across warm/miss');
+});
+
+test('M1081 mutation negatives: corrupted tree bytes or mutated viewport outputs are rejected by parity checks', () => {
+  const rng = m1081Rng(0xbadc0ffe);
+  const tree = m1081BuildTree(rng, 4, 120);
+  const opts = { viewport: { width: 1280, height: 720 }, schemaRev: 3, safeAreaInsets: { top: 10, right: 5, bottom: 20, left: 5 }, media: { pointer: 'coarse', hover: 'hover' }, pseudoElements: ['::before'] };
+
+  const expectedBytes = m1081BaselineMod.encodeTreeV2(tree, opts);
+  const actualBytes = m1081CurrentMod.encodeTreeV2(tree, opts);
+  m1081AssertBytesExact(actualBytes, expectedBytes, 'pre-mutation baseline equality');
+
+  const corruptedBit = actualBytes.slice();
+  corruptedBit[36] ^= 1;
+  assert.notDeepStrictEqual(corruptedBit, expectedBytes, 'single-bit AST1 flag mutation changes bytes');
+  assert.notDeepStrictEqual(m1081Words(corruptedBit), m1081Words(expectedBytes), 'flag mutation changes uint32 words');
+
+  const corruptedByte = actualBytes.slice();
+  corruptedByte[Math.min(corruptedByte.length - 1, 44)] ^= 0xff;
+  assert.notDeepStrictEqual(corruptedByte, expectedBytes, 'payload byte mutation changes bytes');
+  assert.throws(() => m1081AssertBytesExact(corruptedByte, expectedBytes, 'mutant'), /byteLength|deepStrictEqual|differ/);
+
+  const truncated = actualBytes.slice(0, actualBytes.length - 4);
+  assert.throws(() => m1081AssertBytesExact(truncated, expectedBytes, 'truncated'), /byteLength/);
+
+  const vpInput = { viewport: { width: 1200, height: 600, pointer: 'fine', hover: 'hover', aspectRatio: '16/9' } };
+  const expectedVp = m1081BaselineMod.normalizeResolverViewport(vpInput);
+  const actualVp = m1081CurrentMod.normalizeResolverViewport(vpInput);
+  assert.deepStrictEqual(actualVp, expectedVp);
+  const mutantVp = { ...actualVp, width: actualVp.width + 1 };
+  assert.notDeepStrictEqual(mutantVp, expectedVp, 'mutated width fails deepStrictEqual');
+  const mutantKeyOrder = { height: actualVp.height, width: actualVp.width };
+  assert.notDeepStrictEqual(Object.keys(mutantKeyOrder), Object.keys(actualVp).slice(0, 2), 'mutated key order differs');
+  assert.throws(() => assert.deepStrictEqual({ ...actualVp, pointer: 'none' }, expectedVp), assert.AssertionError);
+  assert.throws(() => assert.deepStrictEqual({ ...actualVp, media: { ...actualVp.media, aspectRatio: 1 } }, expectedVp), assert.AssertionError);
+});
