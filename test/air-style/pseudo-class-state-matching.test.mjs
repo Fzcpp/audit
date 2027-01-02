@@ -339,14 +339,15 @@ test('M1402 unsupported/unknown pseudo-classes fail closed, never match-all', ()
   btn.setPseudoState('hover', true);
   const states = new Set(['hover', 'bogus', 'visited']);
 
-  for (const sel of [':bogus', 'button:bogus', ':visited', ':hover:bogus', 'button::before']) {
-    assert.equal(matches(btn, sel, states), false, sel);
-    assert.equal(matchSelector(sel, btn, states).matched, false, sel);
+  for (const sel of [':bogus', 'button:bogus', ':visited', ':hover:bogus']) {
+    const isInvalid = (err) => err instanceof SelectorError && err.code === 'SELECTOR_INVALID';
+    assert.throws(() => matches(btn, sel, states), isInvalid, sel);
+    assert.throws(() => matchSelector(sel, btn, states), isInvalid, sel);
+    assert.throws(() => parseSelectorList(sel), isInvalid, sel);
+    assert.throws(() => specificityOf(sel), isInvalid, sel);
   }
-  assert.throws(() => parseSelectorList(':bogus'), SelectorError);
-  assert.throws(() => parseSelectorList(':visited'), SelectorError);
-  assert.deepEqual(specificityOf(':bogus'), [0, 0, 0]);
-  assert.deepEqual(specificityOf('button:bogus'), [0, 0, 0]);
+  assert.equal(matches(btn, 'button::before', states), false);
+  assert.equal(matchSelector('button::before', btn, states).matched, false);
 
   // A forged AST carrying an unknown pseudo name must not match either,
   // even when the caller state set happens to contain that name.

@@ -216,16 +216,42 @@ test('M889 dispose drops native subscriptions and media subscribers', () => {
   assert.throws(() => host.matchMedia('(pointer: fine)'), /disposed/);
 });
 
-test('M889 hostile throws from subscribers and onchange stay isolated', () => {
+test('M889 hostile throws from listeners and onchange propagate instead of being swallowed', () => {
   const env = createFakeEnv();
   const fake = makeFakeWindowMatchMedia({ pointer: 'fine', hover: 'hover' });
   env.window.matchMedia = (q) => fake.matchMedia(q);
   const host = createBrowserHost(env);
   host.getMediaState();
-  host.onMediaChange(() => { throw new Error('boom subscriber'); });
+  let subscriberCalls = 0;
+  host.onMediaChange(() => { subscriberCalls += 1; });
   const mql = host.matchMedia('(pointer: coarse)');
+  let onchangeCalls = 0;
   mql.addEventListener('change', () => { throw new Error('boom listener'); });
-  mql.onchange = () => { throw new Error('boom onchange'); };
-  assert.doesNotThrow(() => fake.setPointerHover('coarse', 'hover'));
+  mql.onchange = () => { onchangeCalls += 1; throw new Error('boom onchange'); };
+  assert.throws(
+    () => fake.setPointerHover('coarse', 'hover'),
+    (err) => err instanceof Error && err.message === 'boom listener',
+  );
   assert.equal(mql.matches, true);
+  assert.equal(onchangeCalls, 0, 'later onchange slot does not run after listener throws');
+  assert.equal(subscriberCalls, 0, 'media subscribers do not run after listener throws');
+
+  const cleanMql = host.matchMedia('(hover: hover)');
+  const hoverCause = new Error('boom onchange');
+  let hoverOnchangeCalls = 0;
+  cleanMql.onchange = () => { hoverOnchangeCalls += 1; throw hoverCause; };
+  assert.throws(
+    () => fake.setPointerHover('coarse', 'none'),
+    (err) => err === hoverCause,
+  );
+  assert.equal(cleanMql.matches, false);
+  assert.equal(hoverOnchangeCalls, 1);
+
+  const subCause = new Error('boom subscriber');
+  host.onMediaChange(() => { throw subCause; });
+  env.window.innerWidth = 960;
+  assert.throws(
+    () => host.getMediaState(),
+    (err) => err === subCause,
+  );
 });
