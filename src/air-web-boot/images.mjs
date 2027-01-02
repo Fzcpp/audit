@@ -598,10 +598,10 @@ export function createSvgImageDecoder(options = {}) {
   const platform = isObjectLike(opts.platform) ? opts.platform : null;
   const stats = { calls: 0, createImageBitmap: 0, platform: 0, env: 0, imageElement: 0, failed: 0, lastError: null, lastFailure: null };
   const decodeTimeoutMs = legTimeoutMs(opts.decodeTimeoutMs, IMAGE_LEG_TIMEOUT_DEFAULT_MS);
-  const canonicalKind = platform && typeof platform.decodeImage === 'function'
-    ? 'platform'
-    : (env && typeof env.createImageBitmap === 'function'
-      ? 'createImageBitmap'
+  const canonicalKind = env && typeof env.createImageBitmap === 'function'
+    ? 'createImageBitmap'
+    : (platform && typeof platform.decodeImage === 'function'
+      ? 'platform'
       : (env && typeof env.decodeImage === 'function' ? 'env' : null));
 
   async function decodeSvgImage(dataUrl, request) {

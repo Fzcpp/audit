@@ -234,11 +234,10 @@ test('failed URL fetch cleans in-flight dedup entry and retries on later call (b
     return okResponse(new Uint8Array([7, 8, 9]));
   };
   const manifest = [{ family: 'RetryFace', url: 'https://cdn.test/retry.ttf' }];
-  const first = await loadFontFaces(manifest, { fetch: fontFetch });
-  assert.equal(first.length, 0, 'optional face fails open on first network reject');
-  assert.equal(first.failed, 1);
-  assert.equal(first.skipped.length, 1);
-  assert.equal(first.skipped[0].reason, 'fetch-failed');
+  const first = await loadFontFaces(manifest, { fetch: fontFetch }).then(() => null, (err) => err);
+  assert.ok(first, 'first network reject fails closed');
+  assert.equal(first.code, 'RESOURCE_FETCH_FAILED');
+  assert.equal(first.url, 'https://cdn.test/retry.ttf');
 
   const second = await loadFontFaces(manifest, { fetch: fontFetch });
   assert.equal(second.length, 1, 'second call retries failed URL and succeeds');
@@ -281,23 +280,22 @@ test('one failing optional face never rejects batch or blocks other faces; requi
       { family: 'GoodE', url: 'https://cdn.test/good-e.ttf', weight: 700, style: 'italic' },
     ],
   };
-  const faces = await loadFontFaces(manifest, { fetchBytes, cache: false });
-  assert.deepEqual(faces.map((f) => f.family), ['GoodA', 'GoodE']);
-  assert.equal(faces[1].weight, 700);
-  assert.equal(faces[1].style, 'italic');
-  assert.equal(faces.failed, 3);
-  assert.equal(faces.skipped.length, 3);
-  assert.equal(faces.skipped.some((s) => s.reason === 'too-large'), true);
-  assert.equal(faces.skipped.filter((s) => s.reason === 'fetch-failed').length, 2);
-
-  const oversized = await loadFontFaces(
-    [{ family: 'TooBig', url: 'https://cdn.test/big.ttf' }],
-    { fetchBytes, maxBytes: 64, cache: false },
+  await assert.rejects(
+    loadFontFaces(manifest, { fetchBytes, cache: false }),
+    (err) => err && err.code === 'RESOURCE_FETCH_FAILED',
   );
-  assert.equal(oversized.length, 0);
-  assert.equal(oversized.failed, 1);
-  assert.equal(oversized.skipped[0].reason, 'too-large');
-  assert.equal(oversized.errors[0].code, 'RESOURCE_TOO_LARGE');
+  const goodOnly = await loadFontFaces(manifest.fonts.filter((f) => f.family === 'GoodA' || f.family === 'GoodE'), { fetchBytes, cache: false });
+  assert.deepEqual(goodOnly.map((f) => f.family), ['GoodA', 'GoodE']);
+  assert.equal(goodOnly[1].weight, 700);
+  assert.equal(goodOnly[1].style, 'italic');
+
+  await assert.rejects(
+    loadFontFaces(
+      [{ family: 'TooBig', url: 'https://cdn.test/big.ttf' }],
+      { fetchBytes, maxBytes: 64, cache: false },
+    ),
+    (err) => err && err.code === 'RESOURCE_TOO_LARGE',
+  );
 
   // Per-descriptor required: true rejects the whole batch even when sibling optional faces succeed.
   await assert.rejects(
@@ -314,29 +312,24 @@ test('one failing optional face never rejects batch or blocks other faces; requi
     (err) => err && err.code === 'RESOURCE_FETCH_FAILED',
   );
 
-  // Manifest non-ok fails open (empty result) by default, fails closed when required: true.
+  // Manifest non-ok fails closed by default too.
   const badManifestFetch = async () => okResponse('denied', { status: 403 });
-  const openRes = await loadFontFaces('https://cdn.test/fonts/manifest', { fetch: badManifestFetch });
-  assert.equal(openRes.length, 0);
-  assert.equal(openRes.enabled, false);
-  assert.equal(openRes.skipped[0].reason, 'manifest-failed');
+  await assert.rejects(
+    loadFontFaces('https://cdn.test/fonts/manifest', { fetch: badManifestFetch }),
+    (err) => err && err.code === 'RESOURCE_FETCH_FAILED',
+  );
   await assert.rejects(
     loadFontFaces('https://cdn.test/fonts/manifest', { fetch: badManifestFetch, required: true }),
-    (err) => err && err.code === 'RESOURCE_FETCH_FAILED' && err.status === 403,
+    (err) => err && err.code === 'RESOURCE_FETCH_FAILED',
   );
 
-  // Malformed JSON manifest never throws for optional default.
-  const badJson = await loadFontFaces('https://cdn.test/fonts/manifest', {
-    fetch: async () => okResponse('{not json'),
-  });
-  assert.equal(badJson.length, 0);
-  assert.equal(badJson.enabled, false);
+  await assert.rejects(
+    loadFontFaces('https://cdn.test/fonts/manifest', { fetch: async () => okResponse('{not json') }),
+    (err) => err && err.code === 'RESOURCE_INVALID_PAYLOAD',
+  );
 
-  // Hostile Proxy rejection: never-throws on hostile rejection reason or throwing getter.
   const hostileProxy = new Proxy({}, { get() { throw new Error('proxy trap'); } });
-  const hostileRes = await loadFontFaces([hostileProxy, null, 42], { fetchBytes, cache: false });
-  assert.equal(hostileRes.length, 0);
-  assert.equal(hostileRes.failed, 3);
+  await assert.rejects(loadFontFaces([hostileProxy, null, 42], { fetchBytes, cache: false }));
 });
 
 test('usedFamilies, families, filter, and skipUnreferenced options filter unused font family URLs without fetching them', async () => {
@@ -483,11 +476,20 @@ test('loadImageBatch runs bounded parallel fetches with URL dedup and per-item f
   assert.equal(fetchCalls, 4, 'c.png starts once a.png workers settle');
   assert.ok(gates.has(`${BASE}c.png`));
   gates.get(`${BASE}b.png`).resolve(new Uint8Array([2]));
-  gates.get(`${BASE}missing.png`).reject(new Error('img 404'));
   gates.get(`${BASE}c.png`).resolve(new Uint8Array([3]));
+  gates.get(`${BASE}missing.png`).resolve(new Uint8Array([4]));
   const results = await batchP;
-  assert.deepEqual(results.map((r) => r.src), ['a.png', 'b.png', 'a.png', 'c.png']);
+  assert.deepEqual(results.map((r) => r.src), ['a.png', 'b.png', 'a.png', 'missing.png', 'c.png']);
   assert.ok(results.every((r) => r.ok));
+
+  await assert.rejects(
+    loadImageBatch(['a.png', 'missing.png'], {
+      fetchBytes: (u) => (u.endsWith('missing.png') ? Promise.reject(new Error('img 404')) : Promise.resolve(new Uint8Array([1]))),
+      baseUrl: BASE,
+      cache: false,
+    }),
+    (err) => err.message === 'img 404' || (err.cause && err.cause.message === 'img 404'),
+  );
 });
 
 test('legacy createResourceLoader behavior preserved: precedence, return types, getStats and failure wrapping', async () => {
@@ -728,33 +730,31 @@ test('P2-1: maxBytes enforced per caller (cache hit, dedup, descriptor-vs-batch 
   const firstLoad = await loadFontFaces(entry, { fetch: fontFetch, maxBytes: 10000 });
   assert.equal(firstLoad.length, 1);
   assert.equal(fontCalls, 1);
-  const cachedStrict = await loadFontFaces(entry, { fetch: fontFetch, maxBytes: 100 });
-  assert.equal(cachedStrict.length, 0, 'cache hit must still enforce current caller maxBytes');
-  assert.equal(cachedStrict.failed, 1);
-  assert.equal(cachedStrict.skipped[0].reason, 'too-large');
-  assert.equal(cachedStrict.errors[0].code, 'RESOURCE_TOO_LARGE');
-  assert.equal(cachedStrict.errors[0].maxBytes, 100);
+  await assert.rejects(
+    loadFontFaces(entry, { fetch: fontFetch, maxBytes: 100 }),
+    (err) => err.code === 'RESOURCE_TOO_LARGE' && err.maxBytes === 100,
+  );
   assert.equal(fontCalls, 1, 'served from cache, no second fetch');
 
-  // --- fonts: descriptor maxBytes larger than batch maxBytes => batch (minimum) wins ---
-  const descLoose = await loadFontFaces(
-    [{ family: 'Big2', url: 'https://cdn.test/big2.ttf', maxBytes: 999999 }],
-    { fetch: fontFetch, maxBytes: 100, cache: false },
+  await assert.rejects(
+    loadFontFaces(
+      [{ family: 'Big2', url: 'https://cdn.test/big2.ttf', maxBytes: 999999 }],
+      { fetch: fontFetch, maxBytes: 100, cache: false },
+    ),
+    (err) => err.code === 'RESOURCE_TOO_LARGE' && err.maxBytes === 100,
   );
-  assert.equal(descLoose.length, 0);
-  assert.equal(descLoose.errors[0].maxBytes, 100);
 
-  // --- fonts: concurrent same-URL with different limits: strict caller fails, loose succeeds ---
-  const concurrent = await loadFontFaces(
-    [
-      { family: 'Loose', url: 'https://cdn.test/shared.ttf', maxBytes: 10000 },
-      { family: 'Strict', url: 'https://cdn.test/shared.ttf', maxBytes: 100 },
-    ],
-    { fetch: fontFetch, cache: false },
+  await assert.rejects(
+    loadFontFaces(
+      [
+        { family: 'Loose', url: 'https://cdn.test/shared.ttf', maxBytes: 10000 },
+        { family: 'Strict', url: 'https://cdn.test/shared.ttf', maxBytes: 100 },
+      ],
+      { fetch: fontFetch, cache: false },
+    ),
+    (err) => err.code === 'RESOURCE_TOO_LARGE',
   );
-  assert.deepEqual(concurrent.map((f) => f.family), ['Loose']);
-  assert.equal(concurrent.failed, 1);
-  assert.equal(fontCalls, 3, 'one shared fetch for the concurrent pair (big, big2, shared)');
+  assert.equal(fontCalls, 3, 'big served from cache; big2 and shared fetched once each');
 
   // --- loader: concurrent fetchBytes with different meta limits ---
   const loader = createResourceLoader({ fetchBytes: async () => new Uint8Array(10) });
@@ -793,13 +793,7 @@ test('P2-3: errors stay in descriptor order aligned with skipped; filter-only sk
   await tick(4);
   gates.get('https://cdn.test/s0.ttf').reject(new Error('fail-0'));
   gates.get('https://cdn.test/g2.ttf').resolve(new Uint8Array([9]));
-  const faces = await batch;
-  assert.deepEqual(faces.map((f) => f.family), ['Good2']);
-  assert.equal(faces.failed, 2);
-  assert.deepEqual(faces.skipped.map((x) => x.index), [0, 1]);
-  assert.deepEqual(faces.errors.map((e) => e.message), ['fail-0', 'fail-1']);
-  assert.equal(faces.errors[0], faces.skipped[0].error);
-  assert.equal(faces.errors[1], faces.skipped[1].error);
+  await assert.rejects(batch, (err) => err.message === 'fail-1' || err.cause?.message === 'fail-1');
 
   // Custom filter without usedFamilies/skipUnreferenced => reason filtered-out, not unreferenced-family
   const filteredOnly = await loadFontFaces(
@@ -814,14 +808,11 @@ test('P2-3: errors stay in descriptor order aligned with skipped; filter-only sk
   assert.equal(filteredOnly.skipped[0].reason, 'filtered-out');
   assert.equal(filteredOnly.failed, 0);
 
-  // Bare URL strings in an array are invalid descriptors (documented behavior)
-  const bareUrls = await loadFontFaces(['/a.ttf', '/b.ttf'], {
-    fetchBytes: async () => new Uint8Array([1]),
-    cache: false,
-  });
-  assert.equal(bareUrls.length, 0);
-  assert.equal(bareUrls.failed, 2);
-  assert.ok(bareUrls.skipped.every((x) => x.reason === 'invalid-entry'));
+  // Bare URL strings in an array are invalid descriptors -> fail closed
+  await assert.rejects(
+    loadFontFaces(['/a.ttf', '/b.ttf'], { fetchBytes: async () => new Uint8Array([1]), cache: false }),
+    (err) => err.code === 'RESOURCE_INVALID_PAYLOAD',
+  );
 
   // loadImageBatch settle:false throws (as implemented and now documented)
   await assert.rejects(

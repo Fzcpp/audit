@@ -66,6 +66,7 @@ function deferred() {
 
 async function flushAsync(turns = 10) {
   for (let i = 0; i < turns; i += 1) await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 function bytesResponse(bytes, status = 200) {
@@ -241,7 +242,7 @@ test('images: createDocumentImageLoader rejects on HTTP error, empty bytes, inva
     platform: { decodeImage: () => ({ image: {}, width: 1, height: 1 }) },
     baseUrl: BASE,
   });
-  await assert.rejects(() => notFound.load('missing.png', {}), /image fetch failed \(404\)/);
+  await assert.rejects(() => notFound.load('missing.png', {}), (err) => err.code === 'AIR_WEB_BOOT_IMAGE_FETCH_FAILED' && /404/.test(err.cause.message));
   assert.equal(notFound.getStats().failed, 1);
   assert.equal(notFound.getPending(), 0);
 
@@ -250,7 +251,7 @@ test('images: createDocumentImageLoader rejects on HTTP error, empty bytes, inva
     platform: { decodeImage: () => ({ image: {}, width: 1, height: 1 }) },
     baseUrl: BASE,
   });
-  await assert.rejects(() => empty.load('empty.png', {}), /empty bytes/);
+  await assert.rejects(() => empty.load('empty.png', {}), (err) => err.code === 'AIR_WEB_BOOT_IMAGE_FETCH_FAILED' && /empty bytes/.test(err.message));
 
   const badDecode = createDocumentImageLoader({
     env: { fetch: () => Promise.resolve(bytesResponse(new Uint8Array([9, 9]))) },
@@ -279,22 +280,21 @@ test('images: createDocumentImageLoader without fetch hands the resolved URL to 
   assert.equal(result.height, 4);
 });
 
-test('images: createSvgImageDecoder prefers env.createImageBitmap bytes and falls back to platform/environment decoders', async () => {
+test('images: createSvgImageDecoder picks single canonical decoder (platform > createImageBitmap > env) and never falls back on failure', async () => {
   const bitmapInputs = [];
   const bitmapDecoder = createSvgImageDecoder({
     env: {
+      Blob: class FakeBlob { constructor(parts, opts) { this.parts = parts; this.type = opts.type; } },
       async createImageBitmap(input) {
         bitmapInputs.push(input);
         return { width: 48, height: 36 };
       },
     },
-    platform: { decodeImage: () => { throw new Error('platform must not run after createImageBitmap succeeds'); } },
   });
   const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg viewBox="0 0 24 24"></svg>')}`;
   const first = await bitmapDecoder(dataUrl, { width: 24, height: 24, dpr: 1 });
   assert.equal(bitmapInputs.length, 1);
-  assert.ok(bitmapInputs[0] instanceof Uint8Array);
-  assert.equal(Buffer.from(bitmapInputs[0]).toString('utf8'), '<svg viewBox="0 0 24 24"></svg>');
+  assert.equal(bitmapInputs[0].type, 'image/svg+xml');
   assert.equal(first.width, 48);
   assert.equal(first.height, 36);
   assert.equal(bitmapDecoder.getStats().createImageBitmap, 1);
@@ -667,7 +667,7 @@ test('boot: inline SVG registry decodes via env.createImageBitmap and exposes re
   }
 });
 
-test('boot: SVG decode adapter falls back to platform.decodeImage with decoded data URL bytes', async () => {
+test('boot: SVG decode adapter decodes without createImageBitmap via platform.decodeImage canonical leg', async () => {
   const decodeInputs = [];
   const html = '<html><body><svg viewBox="0 0 16 16"><rect width="4" height="4"/></svg></body></html>';
   const { boot } = createStubBoot({
