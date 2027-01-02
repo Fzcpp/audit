@@ -390,7 +390,34 @@ pub struct SideTablesSnapshot {
     grid_line_names: usize,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
+struct TableIndex {
+    buckets: std::collections::HashMap<u64, Vec<u32>>,
+    indexed_len: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct InternIndex {
+    gradients: TableIndex,
+    shadows: TableIndex,
+    transforms: TableIndex,
+    clip_shapes: TableIndex,
+    filters: TableIndex,
+    backdrop_filters: TableIndex,
+    background_layers: TableIndex,
+    grid_tracks: TableIndex,
+    animations: TableIndex,
+    text_extras: TableIndex,
+    table_styles: TableIndex,
+    images: TableIndex,
+    resources: TableIndex,
+    font_families: TableIndex,
+    keyframes: TableIndex,
+    properties: TableIndex,
+    grid_line_names: TableIndex,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct SideTables {
     pub gradients: Vec<GradientRow>,
     pub shadows: Vec<ShadowsRow>,
@@ -409,59 +436,82 @@ pub struct SideTables {
     pub keyframes: Vec<String>,
     pub properties: Vec<String>,
     pub grid_line_names: Vec<String>,
+    index: InternIndex,
+}
+
+impl PartialEq for SideTables {
+    fn eq(&self, other: &Self) -> bool {
+        self.gradients == other.gradients
+            && self.shadows == other.shadows
+            && self.transforms == other.transforms
+            && self.clip_shapes == other.clip_shapes
+            && self.filters == other.filters
+            && self.backdrop_filters == other.backdrop_filters
+            && self.background_layers == other.background_layers
+            && self.grid_tracks == other.grid_tracks
+            && self.animations == other.animations
+            && self.text_extras == other.text_extras
+            && self.table_styles == other.table_styles
+            && self.images == other.images
+            && self.resources == other.resources
+            && self.font_families == other.font_families
+            && self.keyframes == other.keyframes
+            && self.properties == other.properties
+            && self.grid_line_names == other.grid_line_names
+    }
 }
 
 impl SideTables {
     pub fn intern_gradient(&mut self, row: GradientRow) -> u32 {
-        intern_row(&mut self.gradients, row)
+        intern_row(&mut self.gradients, &mut self.index.gradients, row)
     }
     pub fn intern_shadows(&mut self, row: ShadowsRow) -> u32 {
-        intern_row(&mut self.shadows, row)
+        intern_row(&mut self.shadows, &mut self.index.shadows, row)
     }
     pub fn intern_transform(&mut self, row: TransformRow) -> u32 {
-        intern_row(&mut self.transforms, row)
+        intern_row(&mut self.transforms, &mut self.index.transforms, row)
     }
     pub fn intern_clip_shape(&mut self, row: ClipShapeRow) -> u32 {
-        intern_row(&mut self.clip_shapes, row)
+        intern_row(&mut self.clip_shapes, &mut self.index.clip_shapes, row)
     }
     pub fn intern_filters(&mut self, row: FiltersRow) -> u32 {
-        intern_row(&mut self.filters, row)
+        intern_row(&mut self.filters, &mut self.index.filters, row)
     }
     pub fn intern_backdrop_filters(&mut self, row: FiltersRow) -> u32 {
-        intern_row(&mut self.backdrop_filters, row)
+        intern_row(&mut self.backdrop_filters, &mut self.index.backdrop_filters, row)
     }
     pub fn intern_background_layers(&mut self, row: BackgroundLayersRow) -> u32 {
-        intern_row(&mut self.background_layers, row)
+        intern_row(&mut self.background_layers, &mut self.index.background_layers, row)
     }
     pub fn intern_grid_tracks(&mut self, row: GridTracksRow) -> u32 {
-        intern_row(&mut self.grid_tracks, row)
+        intern_row(&mut self.grid_tracks, &mut self.index.grid_tracks, row)
     }
     pub fn intern_animations(&mut self, row: AnimationsRow) -> u32 {
-        intern_row(&mut self.animations, row)
+        intern_row(&mut self.animations, &mut self.index.animations, row)
     }
     pub fn intern_text_extras(&mut self, row: TextExtrasRow) -> u32 {
-        intern_row(&mut self.text_extras, row)
+        intern_row(&mut self.text_extras, &mut self.index.text_extras, row)
     }
     pub fn intern_table_styles(&mut self, row: TableStylesRow) -> u32 {
-        intern_row(&mut self.table_styles, row)
+        intern_row(&mut self.table_styles, &mut self.index.table_styles, row)
     }
     pub fn intern_images(&mut self, row: ImagesRow) -> u32 {
-        intern_row(&mut self.images, row)
+        intern_row(&mut self.images, &mut self.index.images, row)
     }
     pub fn intern_resource(&mut self, value: &str) -> u32 {
-        intern_string(&mut self.resources, value)
+        intern_string(&mut self.resources, &mut self.index.resources, value)
     }
     pub fn intern_font_family(&mut self, value: &str) -> u32 {
-        intern_string(&mut self.font_families, value)
+        intern_string(&mut self.font_families, &mut self.index.font_families, value)
     }
     pub fn intern_keyframes(&mut self, value: &str) -> u32 {
-        intern_string(&mut self.keyframes, value)
+        intern_string(&mut self.keyframes, &mut self.index.keyframes, value)
     }
     pub fn intern_property(&mut self, value: &str) -> u32 {
-        intern_string(&mut self.properties, value)
+        intern_string(&mut self.properties, &mut self.index.properties, value)
     }
     pub fn intern_grid_line_name(&mut self, value: &str) -> u32 {
-        intern_string(&mut self.grid_line_names, value)
+        intern_string(&mut self.grid_line_names, &mut self.index.grid_line_names, value)
     }
     pub fn row_counts(&self) -> [usize; SIDE_TABLE_COUNT] {
         [
@@ -523,27 +573,433 @@ impl SideTables {
         self.keyframes.truncate(snapshot.keyframes);
         self.properties.truncate(snapshot.properties);
         self.grid_line_names.truncate(snapshot.grid_line_names);
+        self.index = InternIndex::default();
     }
 }
 
-fn intern_row<T: PartialEq>(rows: &mut Vec<T>, row: T) -> u32 {
-    for (i, existing) in rows.iter().enumerate() {
-        if *existing == row {
-            return (i + 1) as u32;
+fn sync_row_index<T: InternHash>(rows: &[T], index: &mut TableIndex) {
+    if index.indexed_len > rows.len() {
+        index.buckets.clear();
+        index.indexed_len = 0;
+    }
+    if index.indexed_len < rows.len() {
+        for i in index.indexed_len..rows.len() {
+            let h = rows[i].hash64();
+            index.buckets.entry(h).or_default().push((i + 1) as u32);
+        }
+        index.indexed_len = rows.len();
+    }
+}
+
+fn intern_row<T: PartialEq + InternHash>(rows: &mut Vec<T>, index: &mut TableIndex, row: T) -> u32 {
+    sync_row_index(rows, index);
+    if !(row == row) {
+        rows.push(row);
+        return rows.len() as u32;
+    }
+    let h = row.hash64();
+    if let Some(bucket) = index.buckets.get(&h) {
+        for &id in bucket {
+            if rows[(id - 1) as usize] == row {
+                return id;
+            }
         }
     }
     rows.push(row);
-    rows.len() as u32
+    let id = rows.len() as u32;
+    index.buckets.entry(h).or_default().push(id);
+    index.indexed_len = rows.len();
+    id
 }
 
-fn intern_string(values: &mut Vec<String>, value: &str) -> u32 {
-    for (i, existing) in values.iter().enumerate() {
-        if existing == value {
-            return (i + 1) as u32;
+fn intern_string(values: &mut Vec<String>, index: &mut TableIndex, value: &str) -> u32 {
+    if index.indexed_len > values.len() {
+        index.buckets.clear();
+        index.indexed_len = 0;
+    }
+    for i in index.indexed_len..values.len() {
+        let h = hash_string(&values[i]);
+        index.buckets.entry(h).or_default().push((i + 1) as u32);
+    }
+    index.indexed_len = values.len();
+
+    let h = hash_string(value);
+    if let Some(bucket) = index.buckets.get(&h) {
+        for &id in bucket {
+            if values[(id - 1) as usize] == value {
+                return id;
+            }
         }
     }
     values.push(value.to_string());
-    values.len() as u32
+    let id = values.len() as u32;
+    index.buckets.entry(h).or_default().push(id);
+    index.indexed_len = values.len();
+    id
+}
+
+struct H64(u64);
+
+impl H64 {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+    fn bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn u8(&mut self, v: u8) {
+        self.bytes(&[v]);
+    }
+    fn u32(&mut self, v: u32) {
+        self.bytes(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.bytes(&v.to_le_bytes());
+    }
+    fn bool(&mut self, v: bool) {
+        self.u8(u8::from(v));
+    }
+    fn f64(&mut self, v: f64) {
+        self.u64(norm_f64(v).to_bits());
+    }
+    fn opt_f64(&mut self, v: Option<f64>) {
+        match v {
+            Some(x) => {
+                self.u8(1);
+                self.f64(x);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn str(&mut self, s: &str) {
+        self.u64(s.len() as u64);
+        self.bytes(s.as_bytes());
+    }
+    fn f64_slice(&mut self, values: &[f64]) {
+        self.u64(values.len() as u64);
+        for &v in values {
+            self.f64(v);
+        }
+    }
+    fn u32_slice(&mut self, values: &[u32]) {
+        self.u64(values.len() as u64);
+        for &v in values {
+            self.u32(v);
+        }
+    }
+    fn color4(&mut self, c: &[f64; 4]) {
+        for &v in c {
+            self.f64(v);
+        }
+    }
+    fn length(&mut self, l: &SideLength) {
+        self.f64(l.value);
+        self.u32(l.unit);
+        self.opt_f64(l.px_term);
+    }
+    fn axis(&mut self, a: &AxisPos) {
+        self.u32(a.kind);
+        self.u32(a.keyword);
+        self.u32(a.unit);
+        self.f64(a.value);
+        self.opt_f64(a.px_term);
+    }
+    fn stop(&mut self, s: &GradientStopRow) {
+        self.length(&s.offset);
+        self.color4(&s.color);
+    }
+    fn shadow_layer(&mut self, l: &ShadowLayerRow) {
+        self.f64(l.offset_x);
+        self.f64(l.offset_y);
+        self.f64(l.blur);
+        self.f64(l.spread);
+        self.color4(&l.color);
+        self.bool(l.inset);
+    }
+    fn filter_step(&mut self, s: &FilterStepRow) {
+        self.u32(s.kind);
+        self.f64(s.value);
+        self.u32(s.resource_id);
+        self.u32(s.shadow_ref);
+        self.f64(s.offset_x);
+        self.f64(s.offset_y);
+        self.f64(s.blur);
+        self.color4(&s.color);
+    }
+    fn bg_layer(&mut self, l: &BgLayerRow) {
+        self.u32(l.kind);
+        self.color4(&l.color);
+        self.u32(l.gradient_ref);
+        self.u32(l.image_ref);
+        self.u32(l.size_kind);
+        self.length(&l.size_x);
+        self.length(&l.size_y);
+        self.axis(&l.position_x);
+        self.axis(&l.position_y);
+        self.u32(l.repeat_x);
+        self.u32(l.repeat_y);
+        self.u32(l.clip);
+        self.u32(l.origin);
+        self.u32(l.attachment);
+    }
+    fn track(&mut self, node: &GridTrackNode) {
+        self.u32(node.kind);
+        self.u32(node.unit);
+        self.f64(node.value);
+        self.opt_f64(node.px_term);
+        self.u32(node.count_kind);
+        self.u32(node.count);
+        match &node.min {
+            Some(child) => {
+                self.u8(1);
+                self.track(child);
+            }
+            None => self.u8(0),
+        }
+        match &node.max {
+            Some(child) => {
+                self.u8(1);
+                self.track(child);
+            }
+            None => self.u8(0),
+        }
+        match &node.fit_value {
+            Some(child) => {
+                self.u8(1);
+                self.track(child);
+            }
+            None => self.u8(0),
+        }
+        self.u64(node.tracks.len() as u64);
+        for child in &node.tracks {
+            self.track(child);
+        }
+        self.u32_slice(&node.name_ids);
+    }
+    fn track_list(&mut self, tracks: &[GridTrackNode]) {
+        self.u64(tracks.len() as u64);
+        for node in tracks {
+            self.track(node);
+        }
+    }
+    fn grid_line(&mut self, line: &GridLineRow) {
+        self.u32(line.kind);
+        self.u32(line.value);
+        self.u32(line.name);
+    }
+    fn animation_entry(&mut self, e: &AnimationEntryRow) {
+        self.u32(e.entry_kind);
+        self.u32(e.keyframes_ref);
+        self.u32(e.property_id);
+        self.f64(e.duration);
+        self.f64(e.delay);
+        self.u32(e.easing_kind);
+        self.u32(e.easing_keyword);
+        self.f64(e.bezier_x1);
+        self.f64(e.bezier_y1);
+        self.f64(e.bezier_x2);
+        self.f64(e.bezier_y2);
+        self.u32(e.steps_count);
+        self.u32(e.steps_position);
+        self.u32(e.iteration_kind);
+        self.f64(e.iteration_count);
+        self.u32(e.direction);
+        self.u32(e.fill_mode);
+        self.u32(e.play_state);
+        self.f64_slice(&e.easing_stops);
+    }
+}
+
+fn hash_string(value: &str) -> u64 {
+    let mut h = H64::new();
+    h.str(value);
+    h.0
+}
+
+trait InternHash {
+    fn write_hash(&self, h: &mut H64);
+    fn hash64(&self) -> u64 {
+        let mut h = H64::new();
+        self.write_hash(&mut h);
+        h.0
+    }
+}
+
+impl InternHash for GradientRow {
+    fn write_hash(&self, h: &mut H64) {
+        h.u32(self.kind);
+        h.f64(self.angle_value);
+        h.u32(self.angle_unit);
+        h.length(&self.center_x);
+        h.length(&self.center_y);
+        h.length(&self.end_x);
+        h.length(&self.end_y);
+        h.u32(self.shape);
+        h.u32(self.size_kind);
+        h.length(&self.size_x);
+        h.length(&self.size_y);
+        h.u64(self.stops.len() as u64);
+        for stop in &self.stops {
+            h.stop(stop);
+        }
+    }
+}
+
+impl InternHash for ShadowsRow {
+    fn write_hash(&self, h: &mut H64) {
+        h.u32(self.target);
+        h.u32(self.box_layers);
+        h.u32(self.text_layers);
+        h.u64(self.layers.len() as u64);
+        for layer in &self.layers {
+            h.shadow_layer(layer);
+        }
+    }
+}
+
+impl InternHash for TransformRow {
+    fn write_hash(&self, h: &mut H64) {
+        h.f64_slice(&self.matrix);
+        h.length(&self.origin_x);
+        h.length(&self.origin_y);
+        h.length(&self.origin_z);
+        h.f64(self.translate_percent_x);
+        h.f64(self.translate_percent_y);
+        h.f64(self.translate_percent_cross_x);
+        h.f64(self.translate_percent_cross_y);
+        h.length(&self.perspective);
+    }
+}
+
+impl InternHash for ClipShapeRow {
+    fn write_hash(&self, h: &mut H64) {
+        h.u32(self.kind);
+        h.u32(self.fill_rule);
+        h.u64(self.points.len() as u64);
+        for (x, y) in &self.points {
+            h.length(x);
+            h.length(y);
+        }
+        h.length(&self.inset_top);
+        h.length(&self.inset_right);
+        h.length(&self.inset_bottom);
+        h.length(&self.inset_left);
+        h.u64(self.round_horizontal.len() as u64);
+        for l in &self.round_horizontal {
+            h.length(l);
+        }
+        h.u64(self.round_vertical.len() as u64);
+        for l in &self.round_vertical {
+            h.length(l);
+        }
+        h.axis(&self.radius);
+        h.axis(&self.radius_x);
+        h.axis(&self.radius_y);
+        h.axis(&self.position_x);
+        h.axis(&self.position_y);
+        h.f64(self.ref_box_x);
+        h.f64(self.ref_box_y);
+        h.f64(self.ref_box_w);
+        h.f64(self.ref_box_h);
+    }
+}
+
+impl InternHash for FiltersRow {
+    fn write_hash(&self, h: &mut H64) {
+        h.u64(self.steps.len() as u64);
+        for step in &self.steps {
+            h.filter_step(step);
+        }
+    }
+}
+
+impl InternHash for BackgroundLayersRow {
+    fn write_hash(&self, h: &mut H64) {
+        h.u64(self.layers.len() as u64);
+        for layer in &self.layers {
+            h.bg_layer(layer);
+        }
+    }
+}
+
+impl InternHash for GridTracksRow {
+    fn write_hash(&self, h: &mut H64) {
+        h.u32(self.axis);
+        h.track_list(&self.tracks);
+        h.track_list(&self.column_tracks);
+        h.track_list(&self.row_tracks);
+        h.u32(self.auto_flow);
+        h.grid_line(&self.column_start);
+        h.grid_line(&self.column_end);
+        h.grid_line(&self.row_start);
+        h.grid_line(&self.row_end);
+        h.u32(self.grid_flags);
+        h.track_list(&self.auto_columns);
+        h.track_list(&self.auto_rows);
+    }
+}
+
+impl InternHash for TextExtrasRow {
+    fn write_hash(&self, h: &mut H64) {
+        h.bool(self.has_text_stroke);
+        h.f64(self.text_stroke_width);
+        h.color4(&self.text_stroke_color);
+        h.bool(self.has_text_fill_color);
+        h.color4(&self.text_fill_color);
+        h.u32(self.font_variant_numeric_mask);
+        h.u32(self.font_family_id);
+        h.u32(self.font_style);
+        h.u32(self.white_space);
+        h.u32(self.word_break);
+        h.u32(self.overflow_wrap);
+        h.u32(self.flex_basis_kind);
+        h.f64(self.flex_basis_value);
+        h.f64(self.flex_basis_px_term);
+        match &self.border_colors {
+            Some(colors) => {
+                h.u8(1);
+                for c in colors {
+                    h.color4(c);
+                }
+            }
+            None => h.u8(0),
+        }
+    }
+}
+
+impl InternHash for TableStylesRow {
+    fn write_hash(&self, h: &mut H64) {
+        h.u32(self.table_layout);
+        h.u32(self.border_collapse);
+        h.length(&self.border_spacing_x);
+        h.length(&self.border_spacing_y);
+        h.u32(self.border_spacing_count);
+        h.u32(self.caption_side);
+        h.u32(self.empty_cells);
+    }
+}
+
+impl InternHash for ImagesRow {
+    fn write_hash(&self, h: &mut H64) {
+        h.u32(self.resource_id);
+        h.f64(self.intrinsic_width);
+        h.f64(self.intrinsic_height);
+        h.u32(self.object_fit);
+        h.axis(&self.object_position_x);
+        h.axis(&self.object_position_y);
+    }
+}
+
+impl InternHash for AnimationsRow {
+    fn write_hash(&self, h: &mut H64) {
+        h.u64(self.entries.len() as u64);
+        for entry in &self.entries {
+            h.animation_entry(entry);
+        }
+    }
 }
 
 fn norm_f64(v: f64) -> f64 {
@@ -1822,5 +2278,869 @@ mod tests {
         assert_eq!(tables.intern_font_family("Comic"), 2);
         assert_eq!(tables.intern_keyframes("fade"), 2);
         assert_eq!(tables.intern_property("transform"), 2);
+    }
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 16
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn fuzz_f64(rng: &mut Lcg) -> f64 {
+        const SPECIAL: [f64; 12] = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            2.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            10.0,
+            -10.0,
+        ];
+        match rng.below(400) {
+            0 => return f64::NAN,
+            1 => return f64::INFINITY,
+            2 => return f64::NEG_INFINITY,
+            _ => {}
+        }
+        match rng.below(20) {
+            0..=7 => SPECIAL[[0, 1, 2, 3, 4, 5, 6, 10][rng.below(8)]],
+            8..=11 => 0.0,
+            12..=14 => -0.0,
+            _ => (rng.below(17) as f64 - 8.0) * 0.5,
+        }
+    }
+
+    fn fuzz_len(rng: &mut Lcg) -> SideLength {
+        SideLength {
+            value: fuzz_f64(rng),
+            unit: rng.below(9) as u32,
+            px_term: if rng.below(3) == 0 { None } else { Some(fuzz_f64(rng)) },
+        }
+    }
+
+    fn fuzz_axis(rng: &mut Lcg) -> AxisPos {
+        AxisPos {
+            kind: rng.below(4) as u32,
+            keyword: rng.below(6) as u32,
+            unit: rng.below(5) as u32,
+            value: fuzz_f64(rng),
+            px_term: if rng.below(2) == 0 { None } else { Some(fuzz_f64(rng)) },
+        }
+    }
+
+    fn fuzz_color(rng: &mut Lcg) -> [f64; 4] {
+        [fuzz_f64(rng), fuzz_f64(rng), fuzz_f64(rng), fuzz_f64(rng)]
+    }
+
+    fn fuzz_string(rng: &mut Lcg) -> String {
+        match rng.below(12) {
+            0 => String::new(),
+            1 => "Arial".to_string(),
+            2 => "\"Test Font\", monospace".to_string(),
+            3 => "😀-grid-line".to_string(),
+            4 => "a".repeat(300 + rng.below(200)),
+            _ => {
+                let len = rng.below(24);
+                (0..len)
+                    .map(|_| char::from(b'a' + (rng.below(5) as u8)))
+                    .collect()
+            }
+        }
+    }
+
+    fn perturb_len(l: &mut SideLength, rng: &mut Lcg) {
+        match rng.below(3) {
+            0 => l.value = fuzz_f64(rng),
+            1 => l.unit = rng.below(9) as u32,
+            _ => l.px_term = if rng.below(2) == 0 { None } else { Some(fuzz_f64(rng)) },
+        }
+    }
+
+    fn gen_gradient(rng: &mut Lcg) -> GradientRow {
+        let stops = (0..rng.below(4))
+            .map(|_| GradientStopRow { offset: fuzz_len(rng), color: fuzz_color(rng) })
+            .collect();
+        GradientRow {
+            kind: rng.below(6) as u32,
+            angle_value: fuzz_f64(rng),
+            angle_unit: rng.below(4) as u32,
+            center_x: fuzz_len(rng),
+            center_y: fuzz_len(rng),
+            end_x: fuzz_len(rng),
+            end_y: fuzz_len(rng),
+            shape: rng.below(3) as u32,
+            size_kind: rng.below(4) as u32,
+            size_x: fuzz_len(rng),
+            size_y: fuzz_len(rng),
+            stops,
+        }
+    }
+
+    fn perturb_gradient(r: &mut GradientRow, rng: &mut Lcg) {
+        match rng.below(6) {
+            0 => r.angle_value = fuzz_f64(rng),
+            1 => r.kind = rng.below(6) as u32,
+            2 => perturb_len(&mut r.center_x, rng),
+            3 => perturb_len(&mut r.size_y, rng),
+            4 => {
+                let _idx = rng.below(r.stops.len().max(1));
+                if let Some(s) = r.stops.get_mut(_idx) {
+                    s.color = fuzz_color(rng);
+                }
+            }
+            _ => r.stops.push(GradientStopRow { offset: fuzz_len(rng), color: fuzz_color(rng) }),
+        }
+    }
+
+    fn gen_shadows(rng: &mut Lcg) -> ShadowsRow {
+        let layers = (0..rng.below(4))
+            .map(|_| ShadowLayerRow {
+                offset_x: fuzz_f64(rng),
+                offset_y: fuzz_f64(rng),
+                blur: fuzz_f64(rng),
+                spread: fuzz_f64(rng),
+                color: fuzz_color(rng),
+                inset: rng.below(2) == 0,
+            })
+            .collect();
+        ShadowsRow {
+            target: rng.below(4) as u32,
+            box_layers: rng.below(3) as u32,
+            text_layers: rng.below(3) as u32,
+            layers,
+        }
+    }
+
+    fn perturb_shadows(r: &mut ShadowsRow, rng: &mut Lcg) {
+        match rng.below(4) {
+            0 => r.target = rng.below(4) as u32,
+            1 => {
+                let _idx = rng.below(r.layers.len().max(1));
+                if let Some(l) = r.layers.get_mut(_idx) {
+                    l.blur = fuzz_f64(rng);
+                    l.inset = !l.inset;
+                }
+            }
+            _ => r.layers.push(ShadowLayerRow {
+                offset_x: 0.0,
+                offset_y: -0.0,
+                blur: fuzz_f64(rng),
+                spread: 0.0,
+                color: fuzz_color(rng),
+                inset: false,
+            }),
+        }
+    }
+
+    fn gen_transform(rng: &mut Lcg) -> TransformRow {
+        TransformRow {
+            matrix: [
+                fuzz_f64(rng),
+                fuzz_f64(rng),
+                fuzz_f64(rng),
+                fuzz_f64(rng),
+                fuzz_f64(rng),
+                fuzz_f64(rng),
+            ],
+            origin_x: fuzz_len(rng),
+            origin_y: fuzz_len(rng),
+            origin_z: fuzz_len(rng),
+            translate_percent_x: fuzz_f64(rng),
+            translate_percent_y: fuzz_f64(rng),
+            translate_percent_cross_x: fuzz_f64(rng),
+            translate_percent_cross_y: fuzz_f64(rng),
+            perspective: fuzz_len(rng),
+        }
+    }
+
+    fn perturb_transform(r: &mut TransformRow, rng: &mut Lcg) {
+        match rng.below(3) {
+            0 => r.matrix[rng.below(6)] = fuzz_f64(rng),
+            1 => perturb_len(&mut r.origin_x, rng),
+            _ => r.translate_percent_x = fuzz_f64(rng),
+        }
+    }
+
+    fn gen_clip(rng: &mut Lcg) -> ClipShapeRow {
+        let points = (0..rng.below(4)).map(|_| (fuzz_len(rng), fuzz_len(rng))).collect();
+        let rh = (0..rng.below(3)).map(|_| fuzz_len(rng)).collect();
+        let rv = (0..rng.below(3)).map(|_| fuzz_len(rng)).collect();
+        ClipShapeRow {
+            kind: rng.below(5) as u32,
+            fill_rule: rng.below(3) as u32,
+            points,
+            inset_top: fuzz_len(rng),
+            inset_right: fuzz_len(rng),
+            inset_bottom: fuzz_len(rng),
+            inset_left: fuzz_len(rng),
+            round_horizontal: rh,
+            round_vertical: rv,
+            radius: fuzz_axis(rng),
+            radius_x: fuzz_axis(rng),
+            radius_y: fuzz_axis(rng),
+            position_x: fuzz_axis(rng),
+            position_y: fuzz_axis(rng),
+            ref_box_x: fuzz_f64(rng),
+            ref_box_y: fuzz_f64(rng),
+            ref_box_w: fuzz_f64(rng),
+            ref_box_h: fuzz_f64(rng),
+        }
+    }
+
+    fn perturb_clip(r: &mut ClipShapeRow, rng: &mut Lcg) {
+        match rng.below(3) {
+            0 => perturb_len(&mut r.inset_top, rng),
+            1 => r.position_x.value = fuzz_f64(rng),
+            _ => r.kind = rng.below(5) as u32,
+        }
+    }
+
+    fn fuzz_filter_step(rng: &mut Lcg) -> FilterStepRow {
+        FilterStepRow {
+            kind: rng.below(6) as u32,
+            value: fuzz_f64(rng),
+            resource_id: rng.below(5) as u32,
+            shadow_ref: rng.below(4) as u32,
+            offset_x: fuzz_f64(rng),
+            offset_y: fuzz_f64(rng),
+            blur: fuzz_f64(rng),
+            color: fuzz_color(rng),
+        }
+    }
+
+    fn gen_filters(rng: &mut Lcg) -> FiltersRow {
+        FiltersRow { steps: (0..rng.below(4)).map(|_| fuzz_filter_step(rng)).collect() }
+    }
+
+    fn perturb_filters(r: &mut FiltersRow, rng: &mut Lcg) {
+        let _idx = rng.below(r.steps.len().max(1));
+        if let Some(s) = r.steps.get_mut(_idx) {
+            s.value = fuzz_f64(rng);
+        } else {
+            r.steps.push(fuzz_filter_step(rng));
+        }
+    }
+
+    fn fuzz_bg_layer(rng: &mut Lcg) -> BgLayerRow {
+        BgLayerRow {
+            kind: rng.below(4) as u32,
+            color: fuzz_color(rng),
+            gradient_ref: rng.below(6) as u32,
+            image_ref: rng.below(6) as u32,
+            size_kind: rng.below(4) as u32,
+            size_x: fuzz_len(rng),
+            size_y: fuzz_len(rng),
+            position_x: fuzz_axis(rng),
+            position_y: fuzz_axis(rng),
+            repeat_x: rng.below(4) as u32,
+            repeat_y: rng.below(4) as u32,
+            clip: rng.below(4) as u32,
+            origin: rng.below(4) as u32,
+            attachment: rng.below(4) as u32,
+        }
+    }
+
+    fn gen_bg_layers(rng: &mut Lcg) -> BackgroundLayersRow {
+        BackgroundLayersRow { layers: (0..rng.below(4)).map(|_| fuzz_bg_layer(rng)).collect() }
+    }
+
+    fn perturb_bg_layers(r: &mut BackgroundLayersRow, rng: &mut Lcg) {
+        let _idx = rng.below(r.layers.len().max(1));
+        if let Some(l) = r.layers.get_mut(_idx) {
+            perturb_len(&mut l.size_x, rng);
+        } else {
+            r.layers.push(fuzz_bg_layer(rng));
+        }
+    }
+
+    fn fuzz_track(rng: &mut Lcg, depth: usize) -> GridTrackNode {
+        let min = if depth < 2 && rng.below(3) == 0 {
+            Some(Box::new(fuzz_track(rng, depth + 1)))
+        } else {
+            None
+        };
+        let max = if depth < 2 && rng.below(4) == 0 {
+            Some(Box::new(fuzz_track(rng, depth + 1)))
+        } else {
+            None
+        };
+        let fit_value = if depth < 2 && rng.below(5) == 0 {
+            Some(Box::new(fuzz_track(rng, depth + 1)))
+        } else {
+            None
+        };
+        let tracks = if depth < 2 {
+            (0..rng.below(3)).map(|_| fuzz_track(rng, depth + 1)).collect()
+        } else {
+            Vec::new()
+        };
+        GridTrackNode {
+            kind: rng.below(5) as u32,
+            unit: rng.below(4) as u32,
+            value: fuzz_f64(rng),
+            px_term: if rng.below(2) == 0 { None } else { Some(fuzz_f64(rng)) },
+            count_kind: rng.below(3) as u32,
+            count: rng.below(5) as u32,
+            min,
+            max,
+            fit_value,
+            tracks,
+            name_ids: (0..rng.below(4)).map(|_| rng.below(6) as u32).collect(),
+        }
+    }
+
+    fn gen_grid_tracks(rng: &mut Lcg) -> GridTracksRow {
+        let tracks = (0..rng.below(3)).map(|_| fuzz_track(rng, 0)).collect();
+        let column_tracks = (0..rng.below(2)).map(|_| fuzz_track(rng, 0)).collect();
+        let row_tracks = (0..rng.below(2)).map(|_| fuzz_track(rng, 0)).collect();
+        let auto_columns = (0..rng.below(2)).map(|_| fuzz_track(rng, 0)).collect();
+        let auto_rows = (0..rng.below(2)).map(|_| fuzz_track(rng, 0)).collect();
+        GridTracksRow {
+            axis: rng.below(2) as u32,
+            tracks,
+            column_tracks,
+            row_tracks,
+            auto_flow: rng.below(5) as u32,
+            column_start: GridLineRow {
+                kind: rng.below(3) as u32,
+                value: rng.below(5) as u32,
+                name: rng.below(4) as u32,
+            },
+            column_end: GridLineRow {
+                kind: rng.below(3) as u32,
+                value: rng.below(5) as u32,
+                name: rng.below(4) as u32,
+            },
+            row_start: GridLineRow {
+                kind: rng.below(3) as u32,
+                value: rng.below(5) as u32,
+                name: rng.below(4) as u32,
+            },
+            row_end: GridLineRow {
+                kind: rng.below(3) as u32,
+                value: rng.below(5) as u32,
+                name: rng.below(4) as u32,
+            },
+            grid_flags: rng.below(8) as u32,
+            auto_columns,
+            auto_rows,
+        }
+    }
+
+    fn perturb_grid_tracks(r: &mut GridTracksRow, rng: &mut Lcg) {
+        match rng.below(3) {
+            0 => r.axis = rng.below(2) as u32,
+            1 => r.grid_flags = rng.below(8) as u32,
+            _ => {
+                if let Some(t) = r.tracks.get_mut(0) {
+                    t.value = fuzz_f64(rng);
+                } else {
+                    r.tracks.push(fuzz_track(rng, 0));
+                }
+            }
+        }
+    }
+
+    fn gen_text_extras(rng: &mut Lcg) -> TextExtrasRow {
+        let border_colors = if rng.below(2) == 0 {
+            None
+        } else {
+            Some([
+                fuzz_color(rng),
+                fuzz_color(rng),
+                fuzz_color(rng),
+                fuzz_color(rng),
+            ])
+        };
+        TextExtrasRow {
+            has_text_stroke: rng.below(2) == 0,
+            text_stroke_width: fuzz_f64(rng),
+            text_stroke_color: fuzz_color(rng),
+            has_text_fill_color: rng.below(2) == 0,
+            text_fill_color: fuzz_color(rng),
+            font_variant_numeric_mask: rng.below(16) as u32,
+            font_family_id: rng.below(8) as u32,
+            font_style: rng.below(4) as u32,
+            white_space: rng.below(6) as u32,
+            word_break: rng.below(4) as u32,
+            overflow_wrap: rng.below(4) as u32,
+            flex_basis_kind: rng.below(4) as u32,
+            flex_basis_value: fuzz_f64(rng),
+            flex_basis_px_term: fuzz_f64(rng),
+            border_colors,
+        }
+    }
+
+    fn perturb_text_extras(r: &mut TextExtrasRow, rng: &mut Lcg) {
+        match rng.below(3) {
+            0 => r.text_stroke_width = fuzz_f64(rng),
+            1 => r.font_family_id = rng.below(8) as u32,
+            _ => r.flex_basis_px_term = fuzz_f64(rng),
+        }
+    }
+
+    fn gen_table_styles(rng: &mut Lcg) -> TableStylesRow {
+        TableStylesRow {
+            table_layout: rng.below(3) as u32,
+            border_collapse: rng.below(3) as u32,
+            border_spacing_x: fuzz_len(rng),
+            border_spacing_y: fuzz_len(rng),
+            border_spacing_count: rng.below(3) as u32,
+            caption_side: rng.below(4) as u32,
+            empty_cells: rng.below(3) as u32,
+        }
+    }
+
+    fn perturb_table_styles(r: &mut TableStylesRow, rng: &mut Lcg) {
+        perturb_len(&mut r.border_spacing_x, rng);
+    }
+
+    fn gen_images(rng: &mut Lcg) -> ImagesRow {
+        ImagesRow {
+            resource_id: rng.below(8) as u32,
+            intrinsic_width: fuzz_f64(rng),
+            intrinsic_height: fuzz_f64(rng),
+            object_fit: rng.below(5) as u32,
+            object_position_x: fuzz_axis(rng),
+            object_position_y: fuzz_axis(rng),
+        }
+    }
+
+    fn perturb_images(r: &mut ImagesRow, rng: &mut Lcg) {
+        match rng.below(3) {
+            0 => r.intrinsic_width = fuzz_f64(rng),
+            1 => r.intrinsic_height = fuzz_f64(rng),
+            _ => r.object_position_x.value = fuzz_f64(rng),
+        }
+        if rng.below(2) == 0 {
+            r.resource_id = rng.below(8) as u32;
+        }
+    }
+
+    fn fuzz_anim_entry(rng: &mut Lcg) -> AnimationEntryRow {
+        let easing_stops = (0..rng.below(4)).map(|_| fuzz_f64(rng)).collect();
+        AnimationEntryRow {
+            entry_kind: rng.below(2) as u32,
+            keyframes_ref: rng.below(6) as u32,
+            property_id: rng.below(6) as u32,
+            duration: fuzz_f64(rng),
+            delay: fuzz_f64(rng),
+            easing_kind: rng.below(5) as u32,
+            easing_keyword: rng.below(4) as u32,
+            bezier_x1: fuzz_f64(rng),
+            bezier_y1: fuzz_f64(rng),
+            bezier_x2: fuzz_f64(rng),
+            bezier_y2: fuzz_f64(rng),
+            steps_count: rng.below(6) as u32,
+            steps_position: rng.below(4) as u32,
+            iteration_kind: rng.below(2) as u32,
+            iteration_count: fuzz_f64(rng),
+            direction: rng.below(4) as u32,
+            fill_mode: rng.below(5) as u32,
+            play_state: rng.below(3) as u32,
+            easing_stops,
+        }
+    }
+
+    fn gen_animations(rng: &mut Lcg) -> AnimationsRow {
+        AnimationsRow { entries: (0..rng.below(3)).map(|_| fuzz_anim_entry(rng)).collect() }
+    }
+
+    fn perturb_animations(r: &mut AnimationsRow, rng: &mut Lcg) {
+        let _idx = rng.below(r.entries.len().max(1));
+        if let Some(e) = r.entries.get_mut(_idx) {
+            e.duration = fuzz_f64(rng);
+        } else {
+            r.entries.push(fuzz_anim_entry(rng));
+        }
+    }
+
+    fn ref_intern<T: PartialEq>(rows: &mut Vec<T>, row: T) -> u32 {
+        for (i, existing) in rows.iter().enumerate() {
+            if *existing == row {
+                return (i + 1) as u32;
+            }
+        }
+        rows.push(row);
+        rows.len() as u32
+    }
+
+    macro_rules! check_row_type {
+        ($ty:ty, $method:ident, $field:ident, $gen:ident, $perturb:ident, $seed:expr) => {{
+            let mut rng = Lcg($seed);
+            let mut tables = SideTables::default();
+            let mut reference: Vec<$ty> = Vec::new();
+            let mut clean_pool: Vec<$ty> = Vec::new();
+            for iter in 0..5000 {
+                let mut row = if !clean_pool.is_empty() && rng.below(4) != 0 {
+                    let mut cloned = clean_pool[rng.below(clean_pool.len())].clone();
+                    $perturb(&mut cloned, &mut rng);
+                    cloned
+                } else {
+                    $gen(&mut rng)
+                };
+                if row == row && (clean_pool.len() < 128 || rng.below(64) == 0) {
+                    if clean_pool.len() >= 128 {
+                        let idx = rng.below(clean_pool.len());
+                        clean_pool[idx] = row.clone();
+                    } else {
+                        clean_pool.push(row.clone());
+                    }
+                }
+                let expected = ref_intern(&mut reference, row.clone());
+                let got = tables.$method(row);
+                assert_eq!(got, expected, concat!(stringify!($method), " returned id mismatch"));
+                assert_eq!(tables.$field.len(), reference.len());
+                if iter % 100 == 99 {
+                    let mut lhs_t = SideTables::default();
+                    let mut rhs_t = SideTables::default();
+                    lhs_t.$field = tables.$field.clone();
+                    rhs_t.$field = reference.clone();
+                    assert_eq!(
+                        serialize_side_tables(&lhs_t),
+                        serialize_side_tables(&rhs_t),
+                        concat!(stringify!($field), " Vec content mismatch")
+                    );
+                }
+                assert_eq!(tables.row_counts(), [
+                    tables.gradients.len(),
+                    tables.shadows.len(),
+                    tables.transforms.len(),
+                    tables.clip_shapes.len(),
+                    tables.filters.len(),
+                    tables.backdrop_filters.len(),
+                    tables.background_layers.len(),
+                    tables.grid_tracks.len(),
+                    tables.animations.len(),
+                    tables.text_extras.len(),
+                    tables.table_styles.len(),
+                    tables.images.len(),
+                ]);
+            }
+            (tables, reference)
+        }};
+    }
+
+    macro_rules! check_string_type {
+        ($method:ident, $field:ident, $seed:expr) => {{
+            let mut rng = Lcg($seed);
+            let mut tables = SideTables::default();
+            let mut reference: Vec<String> = Vec::new();
+            for _ in 0..5000 {
+                let value = if !reference.is_empty() && rng.below(3) != 0 {
+                    reference[rng.below(reference.len())].clone()
+                } else {
+                    fuzz_string(&mut rng)
+                };
+                let expected = ref_intern(&mut reference, value.clone());
+                let got = tables.$method(&value);
+                assert_eq!(got, expected, concat!(stringify!($method), " returned id mismatch"));
+                assert_eq!(tables.$field, reference);
+            }
+            (tables, reference)
+        }};
+    }
+
+    #[test]
+    fn intern_matches_linear_reference_for_all_17_tables() {
+        check_row_type!(GradientRow, intern_gradient, gradients, gen_gradient, perturb_gradient, 0x1001);
+        check_row_type!(ShadowsRow, intern_shadows, shadows, gen_shadows, perturb_shadows, 0x1002);
+        check_row_type!(TransformRow, intern_transform, transforms, gen_transform, perturb_transform, 0x1003);
+        check_row_type!(ClipShapeRow, intern_clip_shape, clip_shapes, gen_clip, perturb_clip, 0x1004);
+        check_row_type!(FiltersRow, intern_filters, filters, gen_filters, perturb_filters, 0x1005);
+        check_row_type!(FiltersRow, intern_backdrop_filters, backdrop_filters, gen_filters, perturb_filters, 0x1006);
+        check_row_type!(
+            BackgroundLayersRow,
+            intern_background_layers,
+            background_layers,
+            gen_bg_layers,
+            perturb_bg_layers,
+            0x1007
+        );
+        check_row_type!(
+            GridTracksRow,
+            intern_grid_tracks,
+            grid_tracks,
+            gen_grid_tracks,
+            perturb_grid_tracks,
+            0x1008
+        );
+        check_row_type!(AnimationsRow, intern_animations, animations, gen_animations, perturb_animations, 0x1009);
+        check_row_type!(
+            TextExtrasRow,
+            intern_text_extras,
+            text_extras,
+            gen_text_extras,
+            perturb_text_extras,
+            0x100a
+        );
+        check_row_type!(
+            TableStylesRow,
+            intern_table_styles,
+            table_styles,
+            gen_table_styles,
+            perturb_table_styles,
+            0x100b
+        );
+        check_row_type!(ImagesRow, intern_images, images, gen_images, perturb_images, 0x100c);
+        check_string_type!(intern_resource, resources, 0x2001);
+        check_string_type!(intern_font_family, font_families, 0x2002);
+        check_string_type!(intern_keyframes, keyframes, 0x2003);
+        check_string_type!(intern_property, properties, 0x2004);
+        check_string_type!(intern_grid_line_name, grid_line_names, 0x2005);
+    }
+
+    fn assert_tables_match_ref(tables: &SideTables, reference: &SideTables) {
+        assert_eq!(tables.row_counts(), reference.row_counts());
+        assert_eq!(tables.gradients.len(), reference.gradients.len());
+        assert_eq!(tables.shadows.len(), reference.shadows.len());
+        assert_eq!(tables.transforms.len(), reference.transforms.len());
+        assert_eq!(tables.clip_shapes.len(), reference.clip_shapes.len());
+        assert_eq!(tables.filters.len(), reference.filters.len());
+        assert_eq!(tables.backdrop_filters.len(), reference.backdrop_filters.len());
+        assert_eq!(tables.background_layers.len(), reference.background_layers.len());
+        assert_eq!(tables.grid_tracks.len(), reference.grid_tracks.len());
+        assert_eq!(tables.animations.len(), reference.animations.len());
+        assert_eq!(tables.text_extras.len(), reference.text_extras.len());
+        assert_eq!(tables.table_styles.len(), reference.table_styles.len());
+        assert_eq!(tables.images.len(), reference.images.len());
+        assert_eq!(
+            serialize_side_tables(tables),
+            serialize_side_tables(reference),
+            "SST1 bytes differ from reference"
+        );
+        assert_eq!(tables.resources, reference.resources);
+        assert_eq!(tables.font_families, reference.font_families);
+        assert_eq!(tables.keyframes, reference.keyframes);
+        assert_eq!(tables.properties, reference.properties);
+        assert_eq!(tables.grid_line_names, reference.grid_line_names);
+    }
+
+    fn random_insert(tables: &mut SideTables, reference: &mut SideTables, rng: &mut Lcg) {
+        let pick_table = rng.below(17);
+        match pick_table {
+            0 => {
+                let r = gen_gradient(rng);
+                assert_eq!(tables.intern_gradient(r.clone()), ref_intern(&mut reference.gradients, r));
+            }
+            1 => {
+                let r = gen_shadows(rng);
+                assert_eq!(tables.intern_shadows(r.clone()), ref_intern(&mut reference.shadows, r));
+            }
+            2 => {
+                let r = gen_transform(rng);
+                assert_eq!(tables.intern_transform(r.clone()), ref_intern(&mut reference.transforms, r));
+            }
+            3 => {
+                let r = gen_clip(rng);
+                assert_eq!(tables.intern_clip_shape(r.clone()), ref_intern(&mut reference.clip_shapes, r));
+            }
+            4 => {
+                let r = gen_filters(rng);
+                assert_eq!(tables.intern_filters(r.clone()), ref_intern(&mut reference.filters, r));
+            }
+            5 => {
+                let r = gen_filters(rng);
+                assert_eq!(
+                    tables.intern_backdrop_filters(r.clone()),
+                    ref_intern(&mut reference.backdrop_filters, r)
+                );
+            }
+            6 => {
+                let r = gen_bg_layers(rng);
+                assert_eq!(
+                    tables.intern_background_layers(r.clone()),
+                    ref_intern(&mut reference.background_layers, r)
+                );
+            }
+            7 => {
+                let r = gen_grid_tracks(rng);
+                assert_eq!(
+                    tables.intern_grid_tracks(r.clone()),
+                    ref_intern(&mut reference.grid_tracks, r)
+                );
+            }
+            8 => {
+                let r = gen_animations(rng);
+                assert_eq!(
+                    tables.intern_animations(r.clone()),
+                    ref_intern(&mut reference.animations, r)
+                );
+            }
+            9 => {
+                let r = gen_text_extras(rng);
+                assert_eq!(
+                    tables.intern_text_extras(r.clone()),
+                    ref_intern(&mut reference.text_extras, r)
+                );
+            }
+            10 => {
+                let r = gen_table_styles(rng);
+                assert_eq!(
+                    tables.intern_table_styles(r.clone()),
+                    ref_intern(&mut reference.table_styles, r)
+                );
+            }
+            11 => {
+                let r = gen_images(rng);
+                assert_eq!(tables.intern_images(r.clone()), ref_intern(&mut reference.images, r));
+            }
+            12 => {
+                let s = fuzz_string(rng);
+                assert_eq!(tables.intern_resource(&s), ref_intern(&mut reference.resources, s));
+            }
+            13 => {
+                let s = fuzz_string(rng);
+                assert_eq!(
+                    tables.intern_font_family(&s),
+                    ref_intern(&mut reference.font_families, s)
+                );
+            }
+            14 => {
+                let s = fuzz_string(rng);
+                assert_eq!(tables.intern_keyframes(&s), ref_intern(&mut reference.keyframes, s));
+            }
+            15 => {
+                let s = fuzz_string(rng);
+                assert_eq!(tables.intern_property(&s), ref_intern(&mut reference.properties, s));
+            }
+            _ => {
+                let s = fuzz_string(rng);
+                assert_eq!(
+                    tables.intern_grid_line_name(&s),
+                    ref_intern(&mut reference.grid_line_names, s)
+                );
+            }
+        }
+        assert_tables_match_ref(tables, reference);
+    }
+
+    fn truncate_ref(reference: &mut SideTables, snap: SideTablesSnapshot) {
+        reference.gradients.truncate(snap.gradients);
+        reference.shadows.truncate(snap.shadows);
+        reference.transforms.truncate(snap.transforms);
+        reference.clip_shapes.truncate(snap.clip_shapes);
+        reference.filters.truncate(snap.filters);
+        reference.backdrop_filters.truncate(snap.backdrop_filters);
+        reference.background_layers.truncate(snap.background_layers);
+        reference.grid_tracks.truncate(snap.grid_tracks);
+        reference.animations.truncate(snap.animations);
+        reference.text_extras.truncate(snap.text_extras);
+        reference.table_styles.truncate(snap.table_styles);
+        reference.images.truncate(snap.images);
+        reference.resources.truncate(snap.resources);
+        reference.font_families.truncate(snap.font_families);
+        reference.keyframes.truncate(snap.keyframes);
+        reference.properties.truncate(snap.properties);
+        reference.grid_line_names.truncate(snap.grid_line_names);
+    }
+
+    #[test]
+    fn snapshot_restore_2000_step_mixed_sequence_matches_linear_model() {
+        let mut rng = Lcg(0x5eed_cafe);
+        let mut tables = SideTables::default();
+        let mut reference = SideTables::default();
+        let mut stack: Vec<SideTablesSnapshot> = Vec::new();
+
+        for step in 0..2000 {
+            match rng.below(10) {
+                0..=2 => stack.push(tables.snapshot()),
+                3..=4 => {
+                    let snap = if stack.is_empty() || rng.below(3) == 0 {
+                        tables.snapshot()
+                    } else {
+                        let idx = rng.below(stack.len());
+                        stack.swap_remove(idx)
+                    };
+                    tables.restore(snap);
+                    truncate_ref(&mut reference, snap);
+                }
+                _ => random_insert(&mut tables, &mut reference, &mut rng),
+            }
+            if step % 97 == 0 {
+                let s = fuzz_string(&mut rng);
+                tables.properties.push(s.clone());
+                reference.properties.push(s);
+                assert_tables_match_ref(&tables, &reference);
+            }
+            assert_tables_match_ref(&tables, &reference);
+        }
+    }
+
+    #[test]
+    fn partial_eq_ignores_intern_index_and_direct_pushes_stay_consistent() {
+        let clean_grad = GradientRow {
+            kind: 1,
+            angle_value: 45.0,
+            angle_unit: 1,
+            center_x: SideLength::new(10.0, 1),
+            center_y: SideLength::unset(),
+            end_x: SideLength::unset(),
+            end_y: SideLength::unset(),
+            shape: 0,
+            size_kind: 0,
+            size_x: SideLength::unset(),
+            size_y: SideLength::unset(),
+            stops: vec![GradientStopRow {
+                offset: SideLength::new(0.0, 2),
+                color: [1.0, 0.0, 0.0, 1.0],
+            }],
+        };
+        let mut interned = SideTables::default();
+        assert_eq!(interned.intern_font_family("Arial"), 1);
+        assert_eq!(interned.intern_font_family("Comic Sans"), 2);
+        assert_eq!(interned.intern_property("opacity"), 1);
+        assert_eq!(interned.intern_gradient(clean_grad), 1);
+
+        let mut pushed = SideTables::default();
+        pushed.font_families.push("Arial".to_string());
+        pushed.font_families.push("Comic Sans".to_string());
+        pushed.properties.push("opacity".to_string());
+        pushed.gradients.push(interned.gradients[0].clone());
+
+        assert_eq!(interned, pushed);
+        assert_eq!(pushed, interned);
+
+        let mut direct = pushed.clone();
+        assert_eq!(direct.intern_font_family("Arial"), 1);
+        assert_eq!(direct.intern_font_family("Comic Sans"), 2);
+        assert_eq!(direct.intern_font_family("Verdana"), 3);
+        assert_eq!(direct.font_families.len(), 3);
+        assert_eq!(direct.intern_property("opacity"), 1);
+
+        let minus_zero = SideLength::new(-0.0, 0);
+        let plus_zero = SideLength::new(0.0, 0);
+        assert_eq!(minus_zero.value.to_bits(), plus_zero.value.to_bits());
+        let mut a = ImagesRow {
+            resource_id: 1,
+            intrinsic_width: -0.0,
+            intrinsic_height: 2.0,
+            object_fit: 0,
+            object_position_x: AxisPos::unset(),
+            object_position_y: AxisPos::unset(),
+        };
+        let b = ImagesRow { intrinsic_width: 0.0, ..a.clone() };
+        assert_eq!(a.hash64(), b.hash64());
+        assert_eq!(a, b);
+        a.intrinsic_width = f64::NAN;
+        assert_ne!(a, a);
+        let mut nan_tables = SideTables::default();
+        for expected_id in 1..=64u32 {
+            assert_eq!(nan_tables.intern_images(a.clone()), expected_id);
+        }
+        assert_eq!(nan_tables.images.len(), 64);
     }
 }
