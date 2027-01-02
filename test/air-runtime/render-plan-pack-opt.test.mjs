@@ -1,8 +1,7 @@
 // M899 PACKWRITEOPT: differential tests for the optimized render-plan pack writer
 // (src/air-runtime/render-plan-pack.mjs). Compares the current module against the
-// pre-optimization baseline module (loaded from `audit-tower-base` via git when
-// available) over 1000+ randomized items across every field kind, plus explicit
-// expected vectors so a clean clone without git history stays self-contained.
+// pre-optimization baseline module pinned at BASE_SHA via git over 1000+ randomized
+// items across every field kind, plus explicit hand-computed expected vectors.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -20,6 +19,7 @@ import {
 import { INSTANCE_STRIDE_FLOATS, writeInstance } from '../../src/air-contracts/instance-layout.mjs';
 import { ClipShapeTableBuilder } from '../../src/air-render/batch.mjs';
 
+const BASE_SHA = '60fd7707415d3928815a1e07062d46d5e45c8c6e';
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, '../..');
 const PACK_REL = 'src/air-runtime/render-plan-pack.mjs';
@@ -191,17 +191,12 @@ function makeClipItems(rng, count) {
 }
 
 async function loadBaseline() {
-  let source;
-  try {
-    source = execFileSync('git', ['show', `audit-tower-base:${PACK_REL}`], {
-      cwd: REPO_ROOT,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-  } catch (_gitError) {
-    return null;
-  }
-  if (!source || !source.includes('export function packRenderPlan')) return null;
+  const source = execFileSync('git', ['show', `${BASE_SHA}:${PACK_REL}`], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  assert.ok(source.includes('export function packRenderPlan'), 'baseline source exports packRenderPlan');
   // Rebase relative imports onto absolute file URLs so the temp copy outside
   // src/ resolves the exact same dependencies as the module under test.
   const rebased = source.replace(/from '(\.{1,2}\/[^']+)'/g, (_m, rel) => {
@@ -210,13 +205,14 @@ async function loadBaseline() {
   });
   const dir = mkdtempSync(path.join(os.tmpdir(), 'm899-pack-baseline-'));
   const file = path.join(dir, 'render-plan-pack-baseline.mjs');
-  writeFileSync(file, rebased, 'utf8');
   try {
+    writeFileSync(file, rebased, 'utf8');
     const mod = await import(pathToFileURL(file).href);
+    assert.equal(typeof mod.packRenderPlan, 'function');
     return { mod, dir };
-  } catch (loadError) {
+  } catch (err) {
     rmSync(dir, { recursive: true, force: true });
-    return null;
+    throw err;
   }
 }
 
@@ -260,19 +256,6 @@ test('M899 differential: 1000+ randomized items match the pre-optimization basel
     const current = await import('../../src/air-runtime/render-plan-pack.mjs');
     const compare = (label, items, options) => {
       const got = current.packRenderPlan({ items }, options);
-      if (baseline === null) {
-        // Self-contained fallback: the public fields mapper + writeInstance
-        // oracle is the original contract the direct writer must match.
-        const buf = new Float32Array(items.length * INSTANCE_STRIDE_FLOATS);
-        for (let i = 0; i < items.length; i += 1) {
-          const fields = renderPlanItemToInstanceFields(items[i]);
-          writeInstance(buf, i, fields);
-        }
-        if (options && options.target) {
-          assert.ok(got.buffer === options.target, `${label}: target reused`);
-        }
-        return;
-      }
       const ref = baseline.mod.packRenderPlan({ items }, options);
       assertPlanEqual(got, ref, label);
     };
@@ -286,10 +269,8 @@ test('M899 differential: 1000+ randomized items match the pre-optimization basel
         continue;
       }
       const gotFields = current.renderPlanItemToInstanceFields(item);
-      if (baseline !== null) {
-        const refFields = baseline.mod.renderPlanItemToInstanceFields(item);
-        assertFieldsEqual(gotFields, refFields, `item#${i}`);
-      }
+      const refFields = baseline.mod.renderPlanItemToInstanceFields(item);
+      assertFieldsEqual(gotFields, refFields, `item#${i}`);
       compare(`pack#${i}`, [item]);
     }
 
@@ -326,16 +307,14 @@ test('M899 differential: 1000+ randomized items match the pre-optimization basel
       const origin = transformOriginValue(rngO);
       const rect = [0, 0, rand(rngO, 0, 300), rand(rngO, 0, 300)];
       const got = current.resolveTransformOriginPx(origin, rect);
-      if (baseline !== null) {
-        assert.deepEqual(got, baseline.mod.resolveTransformOriginPx(origin, rect), `origin#${o}`);
-      }
+      assert.deepEqual(got, baseline.mod.resolveTransformOriginPx(origin, rect), `origin#${o}`);
     }
   } finally {
-    if (baseline !== null) rmSync(baseline.dir, { recursive: true, force: true });
+    rmSync(baseline.dir, { recursive: true, force: true });
   }
 });
 
-test('M899 explicit vectors: packed floats match hand-computed expectations (git-free fallback)', () => {
+test('M899 explicit vectors: packed floats match hand-computed expectations', () => {
   const items = [
     { kind: 1, rect: [10, 20, 30, 40], color: [0.2, 0.4, 0.6, 1], borderColor: [1, 0, 0, 1] },
     { kind: 5, glyphUvs: [0.1, 0.2, 0.3, 0.4], textStroke: { width: 2, color: [0, 0, 1, 1] }, rect: [1, 2, 3, 4] },
@@ -435,22 +414,18 @@ test('M899 origin whitespace witnesses: full JS \\s (plus comma) splits/trims li
     for (const [origin, expected] of cases) {
       const got = resolveTransformOriginPx(origin, rect);
       assert.deepEqual(got, expected, `helper ${JSON.stringify(origin)}`);
-      if (baseline !== null) {
-        assert.deepEqual(got, baseline.mod.resolveTransformOriginPx(origin, rect), `baseline helper ${JSON.stringify(origin)}`);
-      }
+      assert.deepEqual(got, baseline.mod.resolveTransformOriginPx(origin, rect), `baseline helper ${JSON.stringify(origin)}`);
       const packed = packRenderPlan({ items: [{ kind: 1, rect, transformOrigin: origin }] });
       assert.equal(packed.buffer[10], expected[0], `packed originX ${JSON.stringify(origin)}`);
       assert.equal(packed.buffer[11], expected[1], `packed originY ${JSON.stringify(origin)}`);
       const viaItemOrigin = packRenderPlan({ items: [{ kind: 1, rect, origin }] });
       assert.equal(viaItemOrigin.buffer[10], expected[0], `packed item.origin originX ${JSON.stringify(origin)}`);
       assert.equal(viaItemOrigin.buffer[11], expected[1], `packed item.origin originY ${JSON.stringify(origin)}`);
-      if (baseline !== null) {
-        const ref = baseline.mod.packRenderPlan({ items: [{ kind: 1, rect, transformOrigin: origin }] });
-        assert.ok(bytesOf(packed.buffer).equals(bytesOf(ref.buffer)), `baseline packed ${JSON.stringify(origin)}`);
-      }
+      const ref = baseline.mod.packRenderPlan({ items: [{ kind: 1, rect, transformOrigin: origin }] });
+      assert.ok(bytesOf(packed.buffer).equals(bytesOf(ref.buffer)), `baseline packed ${JSON.stringify(origin)}`);
     }
   } finally {
-    if (baseline !== null) rmSync(baseline.dir, { recursive: true, force: true });
+    rmSync(baseline.dir, { recursive: true, force: true });
   }
 });
 

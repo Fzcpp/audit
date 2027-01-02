@@ -181,22 +181,12 @@ function readColor4(raw, out) {
 
 // Mirrors normalizeTextStrokeRecord without allocating: returns the positive
 // stroke width and stores the clamped stroke color in STROKE_SCRATCH, or 0 when
-// the stroke is absent/invalid/transparent (never throws on hostile getters).
+// the stroke is absent/invalid/transparent. Field read errors propagate.
 function readTextStrokeWidth(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) return 0;
-  let width = 0;
-  try {
-    width = Number(raw.width !== undefined ? raw.width : raw.widthPx);
-  } catch (_strokeWidthError) {
-    return 0;
-  }
+  const width = Number(raw.width !== undefined ? raw.width : raw.widthPx);
   if (!Number.isFinite(width) || width <= 0) return 0;
-  let ok = false;
-  try {
-    ok = readColor4(raw.color !== undefined ? raw.color : raw.strokeColor, STROKE_SCRATCH);
-  } catch (_strokeColorError) {
-    return 0;
-  }
+  const ok = readColor4(raw.color !== undefined ? raw.color : raw.strokeColor, STROKE_SCRATCH);
   if (!ok || STROKE_SCRATCH[3] <= 0) return 0;
   return width;
 }
@@ -284,63 +274,57 @@ function resolveOriginPair(origin, width, height) {
     let x;
     let y;
     let z;
-    try {
-      if (Array.isArray(origin) || ArrayBuffer.isView(origin)) {
-        if (origin.length === 0) {
-          PACK_ORIGIN_X = 0;
-          PACK_ORIGIN_Y = 0;
-          return;
-        }
-        x = origin[0];
-        y = origin.length > 1 ? origin[1] : undefined;
-        if (x === undefined && y === undefined) {
-          PACK_ORIGIN_X = 0;
-          PACK_ORIGIN_Y = 0;
-          return;
-        }
-        if (typeof x !== 'number' && typeof x !== 'string') {
-          PACK_ORIGIN_X = 0;
-          PACK_ORIGIN_Y = 0;
-          return;
-        }
-        if (y !== undefined && typeof y !== 'number' && typeof y !== 'string') {
-          PACK_ORIGIN_X = 0;
-          PACK_ORIGIN_Y = 0;
-          return;
-        }
-        nx = x;
-        ny = y === undefined ? '50%' : y;
-      } else {
-        x = origin.x;
-        y = origin.y;
-        z = origin.z;
-        if (x === undefined && y === undefined && z === undefined) {
-          PACK_ORIGIN_X = 0;
-          PACK_ORIGIN_Y = 0;
-          return;
-        }
-        if (x !== undefined && typeof x !== 'number' && typeof x !== 'string') {
-          PACK_ORIGIN_X = 0;
-          PACK_ORIGIN_Y = 0;
-          return;
-        }
-        if (y !== undefined && typeof y !== 'number' && typeof y !== 'string') {
-          PACK_ORIGIN_X = 0;
-          PACK_ORIGIN_Y = 0;
-          return;
-        }
-        if (z !== undefined && z !== null && typeof z !== 'string') {
-          PACK_ORIGIN_X = 0;
-          PACK_ORIGIN_Y = 0;
-          return;
-        }
-        nx = x === undefined ? '50%' : x;
-        ny = y === undefined ? '50%' : y;
+    if (Array.isArray(origin) || ArrayBuffer.isView(origin)) {
+      if (origin.length === 0) {
+        PACK_ORIGIN_X = 0;
+        PACK_ORIGIN_Y = 0;
+        return;
       }
-    } catch (_originError) {
-      PACK_ORIGIN_X = 0;
-      PACK_ORIGIN_Y = 0;
-      return;
+      x = origin[0];
+      y = origin.length > 1 ? origin[1] : undefined;
+      if (x === undefined && y === undefined) {
+        PACK_ORIGIN_X = 0;
+        PACK_ORIGIN_Y = 0;
+        return;
+      }
+      if (typeof x !== 'number' && typeof x !== 'string') {
+        PACK_ORIGIN_X = 0;
+        PACK_ORIGIN_Y = 0;
+        return;
+      }
+      if (y !== undefined && typeof y !== 'number' && typeof y !== 'string') {
+        PACK_ORIGIN_X = 0;
+        PACK_ORIGIN_Y = 0;
+        return;
+      }
+      nx = x;
+      ny = y === undefined ? '50%' : y;
+    } else {
+      x = origin.x;
+      y = origin.y;
+      z = origin.z;
+      if (x === undefined && y === undefined && z === undefined) {
+        PACK_ORIGIN_X = 0;
+        PACK_ORIGIN_Y = 0;
+        return;
+      }
+      if (x !== undefined && typeof x !== 'number' && typeof x !== 'string') {
+        PACK_ORIGIN_X = 0;
+        PACK_ORIGIN_Y = 0;
+        return;
+      }
+      if (y !== undefined && typeof y !== 'number' && typeof y !== 'string') {
+        PACK_ORIGIN_X = 0;
+        PACK_ORIGIN_Y = 0;
+        return;
+      }
+      if (z !== undefined && z !== null && typeof z !== 'string') {
+        PACK_ORIGIN_X = 0;
+        PACK_ORIGIN_Y = 0;
+        return;
+      }
+      nx = x === undefined ? '50%' : x;
+      ny = y === undefined ? '50%' : y;
     }
   }
   const w = width > 0 ? width : 0;
@@ -847,10 +831,11 @@ function writeRenderPlanItemInstance(target, base, item, clipped, clipShape, cli
 // (`{ ...basePackOptions, target: scratch }`, runtime.mjs full/draw/segment
 // packs) copy the same context reference and keep slot numbering stable across
 // every segment of one frame. The Symbol is enumerable so object spread copies
-// it; options objects that cannot be mutated (Object.freeze / sealed / hostile
-// hosts) fall back to a WeakMap keyed by a plan-carried ancestry object
+// it. Segment/draw views that pass fresh option objects for the same plan share
+// the builder through a WeakMap keyed by the plan's ancestry object
 // (`nodeClipShapes` / `nodeParentIds`, shared by identity across segment and
-// draw views) and then by the options object identity — never throwing.
+// draw views). Non-extensible options carry no symbol and are keyed directly by
+// options identity in that WeakMap; read/write traps propagate their errors.
 const PACK_CLIP_CTX_SYMBOL = Symbol('airRuntime.clipPackContext');
 
 const sharedPackClipBuilders = new WeakMap();
@@ -858,34 +843,29 @@ const sharedPackClipBuilders = new WeakMap();
 
 function packClipContextOf(clipOptions) {
   if (!clipOptions || typeof clipOptions !== 'object') return null;
-  try {
-    if (!Object.prototype.hasOwnProperty.call(clipOptions, PACK_CLIP_CTX_SYMBOL)) return null;
-    const ctx = clipOptions[PACK_CLIP_CTX_SYMBOL];
-    if (ctx && typeof ctx === 'object'
-      && ctx.builder && typeof ctx.builder.addShape === 'function'
-      && typeof ctx.builder.build === 'function') {
-      return ctx;
-    }
-  } catch (_packClipCtxReadError) { /* hostile options: treat as absent */ }
+  if (!Object.prototype.hasOwnProperty.call(clipOptions, PACK_CLIP_CTX_SYMBOL)) return null;
+  const ctx = clipOptions[PACK_CLIP_CTX_SYMBOL];
+  if (ctx && typeof ctx === 'object'
+    && ctx.builder && typeof ctx.builder.addShape === 'function'
+    && typeof ctx.builder.build === 'function') {
+    return ctx;
+  }
   return null;
 }
 
 
 function attachPackClipContext(clipOptions, builder) {
   if (!clipOptions || typeof clipOptions !== 'object') return;
-  try {
-    clipOptions[PACK_CLIP_CTX_SYMBOL] = { builder };
-  } catch (_packClipCtxWriteError) { /* frozen/sealed/hostile options: WeakMap fallback */ }
+  if (!Object.isExtensible(clipOptions) && !Object.prototype.hasOwnProperty.call(clipOptions, PACK_CLIP_CTX_SYMBOL)) return;
+  clipOptions[PACK_CLIP_CTX_SYMBOL] = { builder };
 }
 
 
 function packClipItemPick(item, key) {
   if (!item || typeof item !== 'object') return undefined;
-  try {
-    if (Object.prototype.hasOwnProperty.call(item, key) && item[key] !== undefined) return item[key];
-    const inner = item.fields && typeof item.fields === 'object' && !Array.isArray(item.fields) ? item.fields : null;
-    if (inner && Object.prototype.hasOwnProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
-  } catch (_packClipPickError) { /* hostile getter: treat as absent */ }
+  if (Object.prototype.hasOwnProperty.call(item, key) && item[key] !== undefined) return item[key];
+  const inner = item.fields && typeof item.fields === 'object' && !Array.isArray(item.fields) ? item.fields : null;
+  if (inner && Object.prototype.hasOwnProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
   return undefined;
 }
 
@@ -897,21 +877,19 @@ function packClipItemInfo(item, out) {
   info.hasSlot = false;
   info.slot = null;
   if (!item || typeof item !== 'object') return info;
-  try {
-    const shape = packClipItemPick(item, 'resolvedClipPath');
-    if (shape !== undefined && shape !== null) {
-      info.shape = shape;
-      info.hasSignal = true;
-    }
-    const symbolic = packClipItemPick(item, 'clipPath');
-    if (symbolic !== undefined && symbolic !== null) info.hasSignal = true;
-    let slotRaw = packClipItemPick(item, 'clipSlot');
-    if (slotRaw === undefined) slotRaw = packClipItemPick(item, 'clipHandle');
-    if (typeof slotRaw === 'number' && Number.isFinite(slotRaw) && Math.round(slotRaw) >= 0) {
-      info.slot = Math.round(slotRaw);
-      info.hasSlot = true;
-    }
-  } catch (_packClipInfoError) { /* hostile item: keep no-signal */ }
+  const shape = packClipItemPick(item, 'resolvedClipPath');
+  if (shape !== undefined && shape !== null) {
+    info.shape = shape;
+    info.hasSignal = true;
+  }
+  const symbolic = packClipItemPick(item, 'clipPath');
+  if (symbolic !== undefined && symbolic !== null) info.hasSignal = true;
+  let slotRaw = packClipItemPick(item, 'clipSlot');
+  if (slotRaw === undefined) slotRaw = packClipItemPick(item, 'clipHandle');
+  if (typeof slotRaw === 'number' && Number.isFinite(slotRaw) && Math.round(slotRaw) >= 0) {
+    info.slot = Math.round(slotRaw);
+    info.hasSlot = true;
+  }
   return info;
 }
 
@@ -929,45 +907,35 @@ function packClipItemNodeId(item) {
 
 function packClipLookup(map, key) {
   if (map === null || map === undefined) return undefined;
-  try {
-    if (typeof map.get === 'function') return map.get(key);
-    if (typeof map !== 'object') return undefined;
-    if (HAS_OWN.call(map, key)) return map[key];
-    const asString = String(key);
-    if (HAS_OWN.call(map, asString)) return map[asString];
-    if (typeof key === 'string') {
-      const asNumber = Number(key);
-      if (Number.isInteger(asNumber) && HAS_OWN.call(map, asNumber)) return map[asNumber];
-    }
-  } catch (_packClipLookupError) { /* hostile map: treat as absent */ }
+  if (typeof map.get === 'function') return map.get(key);
+  if (typeof map !== 'object') return undefined;
+  if (HAS_OWN.call(map, key)) return map[key];
+  const asString = String(key);
+  if (HAS_OWN.call(map, asString)) return map[asString];
+  if (typeof key === 'string') {
+    const asNumber = Number(key);
+    if (Number.isInteger(asNumber) && HAS_OWN.call(map, asNumber)) return map[asNumber];
+  }
   return undefined;
 }
 
 
 function packClipAncestryOf(plan) {
   if (!plan || typeof plan !== 'object' || ArrayBuffer.isView(plan) || Array.isArray(plan)) return null;
-  try {
-    const rawParents = plan.nodeParentIds;
-    const rawShapes = plan.nodeClipShapes;
-    const parents = rawParents !== undefined && rawParents !== null ? rawParents : null;
-    const shapes = rawShapes !== undefined && rawShapes !== null ? rawShapes : null;
-    if (parents === null && shapes === null) return null;
-    return { nodeParentIds: parents, nodeClipShapes: shapes };
-  } catch (_packClipAncestryError) {
-    return null;
-  }
+  const rawParents = plan.nodeParentIds;
+  const rawShapes = plan.nodeClipShapes;
+  const parents = rawParents !== undefined && rawParents !== null ? rawParents : null;
+  const shapes = rawShapes !== undefined && rawShapes !== null ? rawShapes : null;
+  if (parents === null && shapes === null) return null;
+  return { nodeParentIds: parents, nodeClipShapes: shapes };
 }
 
 
 function packClipAncestryHasShapes(ancestry) {
   if (!ancestry || ancestry.nodeClipShapes === null || ancestry.nodeClipShapes === undefined) return false;
-  try {
-    const shapes = ancestry.nodeClipShapes;
-    if (typeof shapes.get === 'function' && typeof shapes.size === 'number') return shapes.size > 0;
-    return Object.keys(shapes).length > 0;
-  } catch (_packClipShapesError) {
-    return false;
-  }
+  const shapes = ancestry.nodeClipShapes;
+  if (typeof shapes.get === 'function' && typeof shapes.size === 'number') return shapes.size > 0;
+  return Object.keys(shapes).length > 0;
 }
 
 
@@ -1049,12 +1017,8 @@ function readPackClipRectValue(value) {
 }
 
 function packClipItemRect(item) {
-  try {
-    return readPackClipRectValue(packClipItemPick(item, 'clipBox'))
-      || readPackClipRectValue(packClipItemPick(item, 'rect'));
-  } catch (_packClipRectError) {
-    return null;
-  }
+  return readPackClipRectValue(packClipItemPick(item, 'clipBox'))
+    || readPackClipRectValue(packClipItemPick(item, 'rect'));
 }
 
 
@@ -1168,11 +1132,8 @@ export function packRenderPlan(plan, options = {}) {
   }
   const useSuppliedTableOnly = clipInputs !== null && suppliedClipTable !== null && explicitClipBuilder === null && !clipInputsHaveShapes;
   let clipBuilder = explicitClipBuilder;
-  // P3-1: when options is frozen and the plan carries no ancestry carrier
-  // (nodeClipShapes / nodeParentIds), spread clones of that frozen options
-  // object cannot share this builder across clones; production runtime
-  // segment/draw views always carry the shared plan ancestry maps, which is
-  // the contract that keeps slots consistent there.
+  // Segment/draw views pass extensible options objects so the attached context
+  // (or the shared plan ancestry carrier below) keeps clip slot numbering stable.
   const ensureClipBuilder = () => {
     if (clipBuilder !== null) return clipBuilder;
     if (clipOptions !== null) {
