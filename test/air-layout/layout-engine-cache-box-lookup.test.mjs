@@ -373,3 +373,89 @@ test('M1044 layoutPseudos/layoutSticky route through the same cache', () => {
   assert.equal(engine.getStats().layoutPasses, 1, 'side queries did not rerun layout');
   assert.equal(engine.getLayoutBox(child).w, 50);
 });
+
+test('M1272 fresh style parts compare: cache parity, mutation negatives and alias-key prefilter', () => {
+  const m2 = { marginRight: '2px' };
+  const m1 = { marginTop: '3px', margins: m2 };
+  const plain = {
+    aspectRatio: '16 / 9',
+    'aspect-ratio': '4 / 3',
+    verticalAlign: 'middle',
+    order: NaN,
+    marginTop: '4px',
+    cssText: 'padding: 1px',
+    margins: m1,
+    getPropertyValue(prop) {
+      if (prop === 'margin-left') return '6px';
+      if (prop === 'vertical-align') return '  ';
+      return '';
+    },
+  };
+  const u32 = new Uint32Array(128);
+  for (let i = 0; i < 128; i++) u32[i] = i + 1;
+  u32.marginLeft = '5px';
+
+  const child = el({ width: 60, height: 20 }, [], { style: plain });
+  const root = el({ width: 200, height: 100 }, [child], { style: u32 });
+  const engine = createLayoutEngine();
+  try {
+    const opts = {
+      getStyleRecord: (n) => n.record || null,
+      viewport: { width: 800, height: 600 },
+      measureTextRun: charMeasurer,
+    };
+    const r1 = engine.layoutTree(root, opts);
+    const r2 = engine.layoutTree(root, opts);
+    assert.equal(r2, r1, 'clean unchanged style sources hit result cache via fresh compare');
+
+    plain.marginTop = '9px';
+    const r3 = engine.layoutTree(root, opts);
+    assert.notEqual(r3, r1, 'in-place marginTop edit invalidates memoized style parts');
+    assert.ok(r3.nodes.get(root), 'root box present after invalidation');
+
+    plain.marginTop = '4px';
+    const r4 = engine.layoutTree(root, opts);
+    assert.notEqual(r4, r3, 'reverted value differs from cached 9px parts');
+    assert.deepEqual([r4.nodes.get(root).w, r4.nodes.get(root).h], [r1.nodes.get(root).w, r1.nodes.get(root).h]);
+
+    plain[' MarginLeft '] = '11px';
+    const r5 = engine.layoutTree(root, opts);
+    assert.notEqual(r5, r4, 'whitespace-padded margin alias add is detected by own-key scan');
+
+    m2.marginRight = '12px';
+    const r6 = engine.layoutTree(root, opts);
+    assert.notEqual(r6, r5, 'nested margins grandchild mutation invalidates');
+    m2.marginRight = '2px';
+    delete plain[' MarginLeft '];
+
+    u32.marginLeft = '15px';
+    const r7 = engine.layoutTree(root, { ...opts, dirtyNodes: [root] });
+    assert.ok(r7.nodes.size === r1.nodes.size, 'typed-array expando style still layouts cleanly');
+    assert.equal(engine.getLayoutBox(child) !== undefined, true);
+
+    let reads = 0;
+    const prox = new Proxy({ aspectRatio: '1 / 1', marginTop: '3px', cssText: '', margins: { marginLeft: '2px' } }, {
+      get(t, k, r) {
+        if (typeof k === 'string' && !k.startsWith('gp:')) reads++;
+        return Reflect.get(t, k, r);
+      },
+    });
+    const e2 = createLayoutEngine();
+    try {
+      const c = el({ width: 40, height: 20 }, [], { style: prox });
+      const rt = el({ width: 100, height: 80 }, [c]);
+      const o2 = { getStyleRecord: (n) => n.record || null, viewport: { width: 200, height: 200 } };
+      const a = e2.layoutTree(rt, o2);
+      assert.equal(e2.layoutTree(rt, o2), a, 'Proxy style source hits on clean repeat');
+      reads = 0;
+      e2.layoutTree(rt, o2);
+      assert.ok(reads > 0 && reads < 500, `Proxy get reads stay bounded (${reads})`);
+      prox.marginTop = '8px';
+      assert.notEqual(e2.layoutTree(rt, o2), a, 'Proxy trap value mutation invalidates fresh compare');
+    } finally {
+      e2.dispose();
+    }
+  } finally {
+    engine.dispose();
+  }
+});
