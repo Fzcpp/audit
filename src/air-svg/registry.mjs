@@ -1360,6 +1360,10 @@ export function createSvgResourceRegistry(options = {}) {
     assertAlive('ensureAll');
     const snapshot = [...entries.values()];
     const box = { firstError: null };
+    const settleDrainTail = (promise, firstError) => Promise.resolve(promise).then(
+      () => firstError,
+      () => firstError,
+    );
     const runFrom = async (startIndex) => {
       let i = startIndex;
       try {
@@ -1390,7 +1394,7 @@ export function createSvgResourceRegistry(options = {}) {
         return box.firstError;
       } catch (err) {
         if (box.firstError === null) box.firstError = err;
-        throw runFrom(i + 1);
+        throw await settleDrainTail(runFrom(i + 1), box.firstError);
       }
     };
     const firstError = await runFrom(0);
