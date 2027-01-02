@@ -1676,11 +1676,27 @@ function buildFacade(options, binding) {
     rulesGeneration: -1,
   };
 
+  // M978: 8x unrolled FNV-1a 32-bit. Iterations stay in strict byte order
+  // (xor then `Math.imul(hash, 0x01000193)` per byte); the tail loop handles
+  // the remaining bytes. Hash output is bit-identical to the one-byte loop for
+  // every input, including lengths < 8 and non-multiple-of-8 tails.
   function treeBytesHash(bytes) {
     let hash = 0x811c9dc5;
-    for (let i = 0; i < bytes.length; i += 1) {
-      hash ^= bytes[i];
-      hash = Math.imul(hash, 0x01000193);
+    const len = bytes.length;
+    const limit = len - 7;
+    let i = 0;
+    for (; i < limit; i += 8) {
+      hash = Math.imul(hash ^ bytes[i], 0x01000193);
+      hash = Math.imul(hash ^ bytes[i + 1], 0x01000193);
+      hash = Math.imul(hash ^ bytes[i + 2], 0x01000193);
+      hash = Math.imul(hash ^ bytes[i + 3], 0x01000193);
+      hash = Math.imul(hash ^ bytes[i + 4], 0x01000193);
+      hash = Math.imul(hash ^ bytes[i + 5], 0x01000193);
+      hash = Math.imul(hash ^ bytes[i + 6], 0x01000193);
+      hash = Math.imul(hash ^ bytes[i + 7], 0x01000193);
+    }
+    for (; i < len; i += 1) {
+      hash = Math.imul(hash ^ bytes[i], 0x01000193);
     }
     return hash >>> 0;
   }
@@ -1688,7 +1704,20 @@ function buildFacade(options, binding) {
   function treeBytesEqual(a, b) {
     if (a === b) return true;
     if (a === null || b === null || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
+    const len = a.length;
+    const limit = len - 7;
+    let i = 0;
+    for (; i < limit; i += 8) {
+      if (a[i] !== b[i]
+        || a[i + 1] !== b[i + 1]
+        || a[i + 2] !== b[i + 2]
+        || a[i + 3] !== b[i + 3]
+        || a[i + 4] !== b[i + 4]
+        || a[i + 5] !== b[i + 5]
+        || a[i + 6] !== b[i + 6]
+        || a[i + 7] !== b[i + 7]) return false;
+    }
+    for (; i < len; i += 1) {
       if (a[i] !== b[i]) return false;
     }
     return true;
@@ -1744,6 +1773,9 @@ function buildFacade(options, binding) {
     return true;
   }
 
+  const EMPTY_NODE_ERRORS = Object.freeze([]);
+  const treeEntriesOptions = { pseudoElements: rulePseudoElements };
+
   // M460: bounded LRU of decoded side-table graphs keyed by content
   // fingerprint. See `sideBytesFingerprint` / `freezeSideTablesDeep`.
   const sideTableCache = new Map();
@@ -1779,9 +1811,9 @@ function buildFacade(options, binding) {
     return tables;
   }
 
-  function uploadTreeOnSession(targetSession, bytes) {
+  function uploadTreeOnSession(targetSession, bytes, knownHash) {
     const length = bytes.length;
-    const hash = treeBytesHash(bytes);
+    const hash = knownHash !== undefined ? knownHash : treeBytesHash(bytes);
     if (treeUploadCache.session === targetSession
       && treeUploadCache.rulesGeneration === rulesGeneration
       && treeUploadCache.length === length
@@ -2512,7 +2544,7 @@ function buildFacade(options, binding) {
           if (!sameUpload) {
             let hintIndices = null;
             try {
-              const collected = collectTreeEntries(root, { pseudoElements: rulePseudoElements });
+              const collected = collectTreeEntries(root, treeEntriesOptions);
               const indexByNode = new Map();
               for (const entry of collected.entries) indexByNode.set(entry.node, entry.index);
               const list = [];
@@ -2544,7 +2576,7 @@ function buildFacade(options, binding) {
         if (usedDirtyHint) {
           state.session.resolveDirtyHint();
         } else {
-          if (uploadTreeOnSession(state.session, treeBytes)) {
+          if (uploadTreeOnSession(state.session, treeBytes, treeHash)) {
             state.stats.setTreeUploadCount += 1;
           } else {
             state.stats.setTreeSkipCount += 1;
@@ -2559,7 +2591,7 @@ function buildFacade(options, binding) {
       ({ out, sideTables, contentRows } = readOutputsFromSession());
       state.stats.resolveMemoMissCount += 1;
     }
-    const { entries, pseudoEntries } = collectTreeEntries(root, { pseudoElements: rulePseudoElements });
+    const { entries, pseudoEntries } = collectTreeEntries(root, treeEntriesOptions);
     const expectedNodeCount = entries.length + pseudoEntries.length;
     if (out.nodeCount !== expectedNodeCount) {
       throw resolverError(
@@ -2578,9 +2610,13 @@ function buildFacade(options, binding) {
     const layoutMatch = canTryLayoutMatch && cacheEntryMatchesNodes(prevSnapshot, entries, pseudoEntries);
 
     const prevNodeErrorRecords = prevSnapshot !== null ? prevSnapshot.nodeErrorRecords : null;
-    let nextNodeErrorRecords = new Array(out.nodeCount).fill(null);
-    const nodeErrorList = [];
+    let nextNodeErrorRecords = null;
+    let nodeErrorList = null;
     const pushRowError = (index, error, kind, node, pseudo) => {
+      if (nextNodeErrorRecords === null) {
+        nextNodeErrorRecords = new Array(out.nodeCount).fill(null);
+        nodeErrorList = [];
+      }
       let record = prevNodeErrorRecords !== null ? prevNodeErrorRecords[index] : null;
       if (record === null
         || record.code !== error
@@ -2588,16 +2624,26 @@ function buildFacade(options, binding) {
         || record.node !== node
         || record.pseudo !== pseudo) {
         const info = describeRowError(error);
-        record = Object.freeze({
-          nodeIndex: index,
-          code: error,
-          name: info.name,
-          errorCode: info.errorCode,
-          message: info.message,
-          kind,
-          node,
-          ...(pseudo !== undefined ? { pseudo } : {}),
-        });
+        record = Object.freeze(pseudo !== undefined
+          ? {
+            nodeIndex: index,
+            code: error,
+            name: info.name,
+            errorCode: info.errorCode,
+            message: info.message,
+            kind,
+            node,
+            pseudo,
+          }
+          : {
+            nodeIndex: index,
+            code: error,
+            name: info.name,
+            errorCode: info.errorCode,
+            message: info.message,
+            kind,
+            node,
+          });
       }
       nextNodeErrorRecords[index] = record;
       nodeErrorList.push(record);
@@ -2606,7 +2652,7 @@ function buildFacade(options, binding) {
     let stylesV2;
     let elementInfo;
     let pseudoByNode;
-    let nodeErrors;
+    let nodeErrors = EMPTY_NODE_ERRORS;
     let sgp1ByNode = null;
     let reusedSnapshotMaps = false;
     if (cacheEntry !== null && cacheEntryMatchesNodes(cacheEntry, entries, pseudoEntries)) {
@@ -2718,10 +2764,12 @@ function buildFacade(options, binding) {
           }
         }
       }
-      nodeErrors = prevSnapshot.nodeErrors.length === nodeErrorList.length
-        && nodeErrorList.every((rec, idx) => rec === prevSnapshot.nodeErrors[idx])
-        ? prevSnapshot.nodeErrors
-        : Object.freeze(nodeErrorList.slice());
+      if (nodeErrorList !== null) {
+        nodeErrors = prevSnapshot.nodeErrors.length === nodeErrorList.length
+          && nodeErrorList.every((rec, idx) => rec === prevSnapshot.nodeErrors[idx])
+          ? prevSnapshot.nodeErrors
+          : Object.freeze(nodeErrorList.slice());
+      }
     } else {
       stylesV2 = new Map();
       elementInfo = new Map();
@@ -2764,8 +2812,9 @@ function buildFacade(options, binding) {
           pushRowError(pseudoEntry.index, error, 'pseudo', pseudoEntry.node, normalizedPseudo);
         }
       }
-      nodeErrors = Object.freeze(nodeErrorList.slice());
+      if (nodeErrorList !== null) nodeErrors = Object.freeze(nodeErrorList.slice());
     }
+    if (nextNodeErrorRecords === null) nextNodeErrorRecords = new Array(out.nodeCount).fill(null);
     if (nodeErrors.length > 0 && !allowNodeErrors) {
       const first = nodeErrors[0];
       const errorCode = first.code === STYLE_KERNEL_ROW_ERROR.NON_REPRESENTABLE
