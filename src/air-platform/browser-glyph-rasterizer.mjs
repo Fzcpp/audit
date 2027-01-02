@@ -290,6 +290,8 @@ export function createGlyphRasterizer(options = {}) {
   const cache = new Map();
   const verticalMetricCache = new Map();
   const families = new Set();
+  let measureOnlyCtx = null;
+  let measureInUse = false;
   const stats = {
     fontsLoaded: 0,
     rasterizeCalls: 0,
@@ -399,26 +401,46 @@ export function createGlyphRasterizer(options = {}) {
   function rasterizeUncached(codePoint, descriptor, key, fontString) {
     const cell = Math.ceil(descriptor.sizePx);
     const width = cell + padding * 2;
-    // Pre-measure baseline cell: horizontal width plus the minimum descent
-    // headroom floor. Measured metrics can only grow the vertical cell; the
-    // canvas is resized below when they do.
     const baseHeight = cell + Math.max(Math.ceil(descriptor.sizePx * MIN_GLYPH_DESCENT_RATIO), 1);
     if (!Number.isSafeInteger(width) || width > MAX_GLYPH_CELL || !Number.isSafeInteger(baseHeight) || baseHeight > MAX_GLYPH_CELL) {
       throw new RangeError('GlyphRasterizer.rasterizeGlyph: font.sizePx exceeds the maximum glyph canvas size');
     }
 
-    const canvas = createOffscreenCanvas(width, baseHeight);
-    if (typeof canvas.getContext !== 'function') {
-      throw new Error('GlyphRasterizer: offscreen canvas has no getContext()');
-    }
-    let ctx = canvas.getContext('2d');
-    if (!ctx) {
-      throw new Error('GlyphRasterizer: 2D context unavailable on offscreen canvas');
+    const text = String.fromCodePoint(codePoint);
+    let ascentRoom;
+    let descentRoom;
+    if (!measureInUse) {
+      if (measureOnlyCtx === null) {
+        const mcanvas = createOffscreenCanvas(32, 32);
+        if (typeof mcanvas.getContext !== 'function') {
+          throw new Error('GlyphRasterizer: offscreen canvas has no getContext()');
+        }
+        const mctx = mcanvas.getContext('2d');
+        if (!mctx) {
+          throw new Error('GlyphRasterizer: 2D context unavailable on offscreen canvas');
+        }
+        measureOnlyCtx = mctx;
+      }
+      measureInUse = true;
+      try {
+        applyContextState(measureOnlyCtx, fontString);
+        ({ ascentRoom, descentRoom } = measureVerticalCell(measureOnlyCtx, text, descriptor.sizePx, verticalMetricCache));
+      } finally {
+        measureInUse = false;
+      }
+    } else {
+      const fallbackCanvas = createOffscreenCanvas(width, baseHeight);
+      if (typeof fallbackCanvas.getContext !== 'function') {
+        throw new Error('GlyphRasterizer: offscreen canvas has no getContext()');
+      }
+      const fallbackCtx = fallbackCanvas.getContext('2d');
+      if (!fallbackCtx) {
+        throw new Error('GlyphRasterizer: 2D context unavailable on offscreen canvas');
+      }
+      applyContextState(fallbackCtx, fontString);
+      ({ ascentRoom, descentRoom } = measureVerticalCell(fallbackCtx, text, descriptor.sizePx, verticalMetricCache));
     }
 
-    applyContextState(ctx, fontString);
-    const text = String.fromCodePoint(codePoint);
-    const { ascentRoom, descentRoom } = measureVerticalCell(ctx, text, descriptor.sizePx, verticalMetricCache);
     const height = ascentRoom + descentRoom;
     if (!Number.isSafeInteger(height) || height > MAX_GLYPH_CELL) {
       throw new RangeError('GlyphRasterizer.rasterizeGlyph: font.sizePx exceeds the maximum glyph canvas size');
@@ -426,20 +448,16 @@ export function createGlyphRasterizer(options = {}) {
     const bearingX = padding;
     const baselineY = ascentRoom;
 
-    if (height !== baseHeight) {
-      // Resizing a real canvas (and the wx ShimCanvas) resets the 2D context
-      // state, so re-acquire the context and re-apply the draw settings.
-      canvas.height = height;
-      if (typeof canvas.getContext === 'function') {
-        const fresh = canvas.getContext('2d');
-        if (fresh) ctx = fresh;
-      }
-      if (!ctx) {
-        throw new Error('GlyphRasterizer: 2D context unavailable on offscreen canvas');
-      }
-      applyContextState(ctx, fontString);
+    const canvas = createOffscreenCanvas(width, height);
+    if (typeof canvas.getContext !== 'function') {
+      throw new Error('GlyphRasterizer: offscreen canvas has no getContext()');
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('GlyphRasterizer: 2D context unavailable on offscreen canvas');
     }
 
+    applyContextState(ctx, fontString);
     if (typeof ctx.clearRect === 'function') ctx.clearRect(0, 0, width, height);
     if (typeof ctx.fillText === 'function') ctx.fillText(text, bearingX, baselineY);
 
