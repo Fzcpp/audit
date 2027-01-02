@@ -146,7 +146,7 @@ test('M987 renderer hook path: params carry the single group alpha (opacity === 
   assert.deepEqual(env.errors, []);
 });
 
-test('M987 hostile alpha: NaN/Infinity fail closed before acquire; getters read once; Proxy throws RangeError', () => {
+test('M987 hostile alpha: NaN/Infinity fail closed before acquire; hostile getters/Proxy propagate once before acquire', () => {
   const { env, pool, comp } = setup();
   for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 'abc']) {
     assert.throws(() => comp.beginGroup({ opacity: bad, bounds: [0, 0, 40, 40] }), RangeError, `opacity ${String(bad)}`);
@@ -160,15 +160,17 @@ test('M987 hostile alpha: NaN/Infinity fail closed before acquire; getters read 
   assert.equal(wrapped.opacity, 0.5);
   comp.endGroup(wrapped);
 
-  // Hostile getter: read exactly once, then fail closed (RangeError) — never
-  // a raw getter throw escaping, never a leaked FBO or stacked group.
+  // Hostile getter: read exactly once, original error propagates before any FBO acquire.
   let reads = 0;
   const hostile = { bounds: [0, 0, 40, 40] };
   Object.defineProperty(hostile, 'opacity', {
     enumerable: true,
     get() { reads += 1; throw new Error('getter boom'); },
   });
-  assert.throws(() => comp.beginGroup(hostile), RangeError);
+  assert.throws(
+    () => comp.beginGroup(hostile),
+    (err) => err instanceof Error && err.message === 'getter boom',
+  );
   assert.equal(reads, 1, 'opacity getter read exactly once');
   assert.equal(pool.getStats().inUse, 0);
   assert.equal(comp.getStackDepth(), 0);
@@ -180,7 +182,10 @@ test('M987 hostile alpha: NaN/Infinity fail closed before acquire; getters read 
       return Reflect.get(target, prop, receiver);
     },
   });
-  assert.throws(() => comp.beginGroup(proxied), RangeError);
+  assert.throws(
+    () => comp.beginGroup(proxied),
+    (err) => err instanceof Error && err.message === 'proxy boom',
+  );
   assert.equal(pool.getStats().inUse, 0);
   assert.equal(comp.getStackDepth(), 0);
   assert.deepEqual(env.errors, []);

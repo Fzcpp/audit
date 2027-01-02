@@ -345,9 +345,17 @@ test('SHCOL: invalid color strings still fail closed (kernel null -> typed error
     const env = createMockGL({ defaultViewportWidth: 200, defaultViewportHeight: 150 });
     env.gl.viewport(0, 0, 200, 150);
     const pool = createFboPool({ gl: env.gl, maxWidth: 512, maxHeight: 512 });
-    const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool, throwOnError: false });
-    const res = pass.apply([{ kind: 8, bounds: [10, 10, 40, 40], blur: 4, radius: 2, opacity: 1 }], { tintColor: 'not-a-color' });
-    assert.equal(res.ok, false);
+    const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
+    assert.throws(
+      () => pass.apply([{ kind: 8, bounds: [10, 10, 40, 40], blur: 4, radius: 2, opacity: 1 }], { tintColor: 'not-a-color' }),
+      (err) => {
+        assert.equal(err.name, 'BackdropBlurPassError');
+        assert.ok(err instanceof TypeError);
+        assert.ok(err.cause instanceof TypeError);
+        assert.match(err.cause.message, /normalizeTintColor: unsupported color string 'not-a-color'/);
+        return true;
+      },
+    );
     assert.equal(env.state.drawHistory.length, 0);
   });
 });

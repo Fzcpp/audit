@@ -276,9 +276,17 @@ test('m677 backdrop tintColor: hex strings and {r,g,b,a} objects reach u_tintCol
     (err) => err.name === 'BackdropBlurPassError' && err.code === BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS,
   );
   const drawsBefore = env.state.drawHistory.length;
-  const rBad = pass.apply([item], { tintColor: 'not-a-color', throwOnError: false });
-  assert.equal(rBad.ok, false);
-  assert.equal(rBad.code, BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS);
+  assert.throws(
+    () => pass.apply([item], { tintColor: 'not-a-color' }),
+    (err) => {
+      assert.equal(err.name, 'BackdropBlurPassError');
+      assert.equal(err.code, BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS);
+      assert.ok(err instanceof TypeError);
+      assert.ok(err.cause instanceof TypeError);
+      assert.match(err.cause.message, /normalizeTintColor: unsupported color string 'not-a-color'/);
+      return true;
+    },
+  );
   assert.equal(env.state.drawHistory.length, drawsBefore, 'invalid tintColor fails before any draw');
   assert.equal(pool.getStats().inUse, 0);
 
@@ -315,12 +323,18 @@ test('m677 radii follow-up (M667 GAP-F): normalizeRadii expands CSS 2/3-value ar
   const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
 
   for (const badRadius of [[NaN, 5], [8, Infinity], [NaN], [NaN, 5, 2], [1, 2, NaN, 4]]) {
-    const res = pass.apply(
-      [{ kind: 8, bounds: [10, 10, 40, 40], blur: 2, radius: badRadius }],
-      { throwOnError: false },
+    const drawsBeforeBad = env.state.drawHistory.length;
+    assert.throws(
+      () => pass.apply([{ kind: 8, bounds: [10, 10, 40, 40], blur: 2, radius: badRadius }]),
+      (err) => {
+        assert.equal(err.name, 'BackdropBlurPassError');
+        assert.equal(err.code, BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM);
+        assert.ok(err instanceof RangeError);
+        return true;
+      },
+      `radius ${String(badRadius)} must fail closed`,
     );
-    assert.equal(res.ok, false, `radius ${JSON.stringify(badRadius)} must fail`);
-    assert.equal(res.code, BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM);
+    assert.equal(env.state.drawHistory.length, drawsBeforeBad, 'invalid radius fails before any draw');
   }
   assert.equal(pool.getStats().inUse, 0);
 
