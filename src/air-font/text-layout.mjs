@@ -1340,9 +1340,13 @@ function buildItems(plan, reader, letterSpacing, wordSpacing, kerning, preserveS
     if (hasGetFontId && advanceFontId === undefined) {
       throw new TypeError('layoutText: metricsProvider getFontId must return a string or null');
     }
-    const item = { kind: 'char', cp, char: chars[i], baseAdvance, kern: 0, advancePx: baseAdvance + (wordSep ? wordSpacing : 0), wordSep, hidden: false, spacingAfter: spacing };
-    if (advanceFontId !== undefined) item.fontId = advanceFontId;
-    items[i] = item;
+    const ch = chars[i];
+    const advancePx = baseAdvance + (wordSep ? wordSpacing : 0);
+    if (advanceFontId !== undefined) {
+      items[i] = { kind: 'char', cp, char: ch, baseAdvance, kern: 0, advancePx, wordSep, hidden: false, spacingAfter: spacing, fontId: advanceFontId };
+    } else {
+      items[i] = { kind: 'char', cp, char: ch, baseAdvance, kern: 0, advancePx, wordSep, hidden: false, spacingAfter: spacing };
+    }
   }
 
   // 跨簇间若有被忽略的零宽格式符（如 A\u200B 组合记号前的 ZWSP），kern 只在相邻可见基字间计算（跳过中间 hidden 项）。
@@ -1357,17 +1361,16 @@ function buildItems(plan, reader, letterSpacing, wordSpacing, kerning, preserveS
       }
       if (ignored[i] === 1) continue;
       const it = items[i];
-      if (lastVisibleCp >= 0) {
-        // M913: kern only within one selected face (a fontId change zeroes it
-        // even when the provider itself returns a cross-face pair value).
-        const fontId = it.fontId;
-        if (fontId === undefined || prevVisibleFontId === undefined || prevVisibleFontId === fontId) {
-          const k = Number(getKern(lastVisibleCp, it.cp));
-          it.kern = Number.isFinite(k) ? k : 0;
-        }
+      const cp = it.cp;
+      const fontId = it.fontId;
+      // M913: kern only within one selected face (a fontId change zeroes it).
+      if (lastVisibleCp >= 0
+        && (fontId === undefined || prevVisibleFontId === undefined || prevVisibleFontId === fontId)) {
+        const k = Number(getKern(lastVisibleCp, cp));
+        it.kern = Number.isFinite(k) ? k : 0;
       }
-      lastVisibleCp = it.cp;
-      prevVisibleFontId = it.fontId;
+      lastVisibleCp = cp;
+      prevVisibleFontId = fontId;
     }
   }
   // M1001 tabular-nums 步进等宽化：在 kern/letterSpacing(wordSpacing) 叠加前把数字
@@ -1381,28 +1384,20 @@ function buildItems(plan, reader, letterSpacing, wordSpacing, kerning, preserveS
   // 只在「tabular 请求且本文含数字」时发生，至多每 face 10 次有界查询。provider 已按
   // face 声明应用 tnum 时补测取到的也是其等宽 advance，替换结果天然不变（不双倍计算）。
   if (tabularNumeric) {
-    const faceKeys = [];
     const seenFaces = new Set();
+    const maxima = new Map();
     for (let i = 0; i < n; i += 1) {
       const it = items[i];
-      if (it.kind !== 'char' || it.cp < 0x30 || it.cp > 0x39 || it.hidden) continue;
-      if (it.baseAdvance === undefined || !Number.isFinite(it.baseAdvance)) continue;
+      const cp = it.cp;
+      if (it.kind !== 'char' || cp < 0x30 || cp > 0x39 || it.hidden) continue;
+      const baseAdvance = it.baseAdvance;
+      if (baseAdvance === undefined || !Number.isFinite(baseAdvance)) continue;
       const key = it.fontId === undefined ? '' : it.fontId;
-      if (!seenFaces.has(key)) {
-        seenFaces.add(key);
-        faceKeys.push(key);
-      }
+      seenFaces.add(key);
+      const cur = maxima.get(key);
+      if (cur === undefined || baseAdvance > cur) maxima.set(key, baseAdvance);
     }
-    if (faceKeys.length > 0) {
-      const maxima = new Map();
-      for (let i = 0; i < n; i += 1) {
-        const it = items[i];
-        if (it.kind !== 'char' || it.cp < 0x30 || it.cp > 0x39 || it.hidden) continue;
-        if (it.baseAdvance === undefined || !Number.isFinite(it.baseAdvance)) continue;
-        const key = it.fontId === undefined ? '' : it.fontId;
-        const cur = maxima.get(key);
-        if (cur === undefined || it.baseAdvance > cur) maxima.set(key, it.baseAdvance);
-      }
+    if (seenFaces.size > 0) {
       // 按 face 补测未出现数字：getFontId 解析每只数字的真实 face 后在组内取最大；
       // 无 getFontId 的 reader 只有单组，`0`..`9` 直接经同一 reader 测宽。
       if (reader.getFontId) {
@@ -1438,8 +1433,10 @@ function buildItems(plan, reader, letterSpacing, wordSpacing, kerning, preserveS
       }
       for (let i = 0; i < n; i += 1) {
         const it = items[i];
-        if (it.kind !== 'char' || it.cp < 0x30 || it.cp > 0x39 || it.hidden) continue;
-        if (it.baseAdvance === undefined || !Number.isFinite(it.baseAdvance)) continue;
+        const cp = it.cp;
+        if (it.kind !== 'char' || cp < 0x30 || cp > 0x39 || it.hidden) continue;
+        const baseAdvance = it.baseAdvance;
+        if (baseAdvance === undefined || !Number.isFinite(baseAdvance)) continue;
         const common = maxima.get(it.fontId === undefined ? '' : it.fontId);
         if (common !== undefined && Number.isFinite(common)) it.baseAdvance = common;
       }
@@ -1450,8 +1447,9 @@ function buildItems(plan, reader, letterSpacing, wordSpacing, kerning, preserveS
     if (it.kind === 'hard-break') continue;
     // 制表位 item 的 baseAdvance 待行内重排赋值，此处 advancePx 仅为占位 0（不参与非制表位路径，
     // 且 layoutText 的 tabStops 分支在建行前必经 resolveTabAdvances 覆写）。
-    if (it.baseAdvance === undefined) { it.advancePx = 0; continue; }
-    it.advancePx = it.baseAdvance + it.kern
+    const baseAdvance = it.baseAdvance;
+    if (baseAdvance === undefined) { it.advancePx = 0; continue; }
+    it.advancePx = baseAdvance + it.kern
       + (it.spacingAfter ? letterSpacing : 0)
       + (it.wordSep ? wordSpacing : 0);
   }
@@ -2546,10 +2544,11 @@ function computeLayoutWrapCore({
   const prefixWidth = new Float64Array(n + 1);
   let allStepsNonNegative = true;
   for (let i = 0; i < n; i += 1) {
+    if (kindCol[i] === 2) continue;
     const it = items[i];
-    if (it.kind === 'hard-break') continue;
     const extraSpacing = (it.spacingAfter ? letterSpacing : 0) + (it.wordSep ? wordSpacing : 0);
-    if (it.baseAdvance + extraSpacing < 0 || it.baseAdvance + it.kern + extraSpacing < 0) {
+    const baseAdvance = it.baseAdvance;
+    if (baseAdvance + extraSpacing < 0 || baseAdvance + it.kern + extraSpacing < 0) {
       allStepsNonNegative = false;
       break;
     }
@@ -2632,16 +2631,19 @@ function computeLayoutWrapCore({
         // 制表位模式下 \t 的 baseAdvance 尚未决（undefined）：扫描期按当前行 pen 虚拟展开
         // （不回写 items，避免上一行试探扫描把本行 tab 钉死在错误 pen 上，如 '字（\t字'）；
         // 决行后由 buildRawLine 的 resolveTabAdvances 按行内 pen 一次定案并回写。
-        let stepBase = items[i].baseAdvance;
-        if (tabStops && cpCol[i] === 0x09 && stepBase === undefined) {
-          const nextStop = (Math.floor(prefixWidth[i] / tabSizePx) + 1) * tabSizePx;
-          stepBase = nextStop - prefixWidth[i];
+        const it = items[i];
+        const cp = cpCol[i];
+        const pw = prefixWidth[i];
+        let stepBase = it.baseAdvance;
+        if (tabStops && cp === 0x09 && stepBase === undefined) {
+          const nextStop = (Math.floor(pw / tabSizePx) + 1) * tabSizePx;
+          stepBase = nextStop - pw;
         }
-        prefixWidth[i + 1] = prefixWidth[i] + (stepBase === undefined ? 0 : stepBase) + (i > start ? items[i].kern : 0)
-          + (items[i].spacingAfter ? letterSpacing : 0) + (items[i].wordSep ? wordSpacing : 0);
+        prefixWidth[i + 1] = pw + (stepBase === undefined ? 0 : stepBase) + (i > start ? it.kern : 0)
+          + (it.spacingAfter ? letterSpacing : 0) + (it.wordSep ? wordSpacing : 0);
         // 软连字符行尾显形时宽度按 U+002D 真实 advance 计：断行宽度探针须与最终排出宽度一致，
         // 否则带 30px 连字符的窄容器会误选该断点并排出超宽行（M748）。
-        if (cpCol[i] === 0x00ad) {
+        if (cp === 0x00ad) {
           if (shyAdvance < 0) shyAdvance = Math.max(0, Number(advanceReader(0x2d)) || 0);
           prefixWidth[i + 1] += shyAdvance;
         }
@@ -2670,6 +2672,7 @@ function computeLayoutWrapCore({
           }
         }
         const pulled = strictEnd < trimmedEnd;
+        const trimmedWidth = prefixWidth[trimmedEnd];
         if (strictEnd > start) {
           const w = prefixWidth[strictEnd];
           if (firstOpportunity < 0) firstOpportunity = strictEnd;
@@ -2682,11 +2685,10 @@ function computeLayoutWrapCore({
         }
         if (pulled && trimmedEnd > start) {
           // 合法断点被回退到开括号之前（或开括号就在行首）：保留未回退断点作为紧急回退候选
-          const w = prefixWidth[trimmedEnd];
-          if (w <= lineWrapEps) relaxedBestOpportunity = trimmedEnd;
+          if (trimmedWidth <= lineWrapEps) relaxedBestOpportunity = trimmedEnd;
         }
         if (isLastItem) break;
-        if (allStepsNonNegative && prefixWidth[trimmedEnd] > lineWrapEps) {
+        if (allStepsNonNegative && trimmedWidth > lineWrapEps) {
           // 步进全部非负时后续 trimmedEnd 只会更宽；strictEnd 单调不减，后续不可能再出现
           // 更晚且放得下的合法/紧急断点（同一 strictEnd 也不算更优），立即结束扫描避免 O(n^2)/O(n^3)。
           break;
@@ -2742,7 +2744,8 @@ function computeLayoutWrapCore({
 
       // 兜底字素簇完整性守卫（CSS Text 3 §5「grapheme clusters must stay together」/ UAX #14 LB9）：
       // 任何软折行路径都不得让 chosenEnd 落在字素簇内部；若落入则推进到该簇末尾（绝不跨硬换行）。
-      while (chosenEnd > start && chosenEnd < n && chosenEnd - 1 < sameCluster.length && sameCluster[chosenEnd - 1]) {
+      const sameClusterLen = sameCluster.length;
+      while (chosenEnd > start && chosenEnd < n && chosenEnd - 1 < sameClusterLen && sameCluster[chosenEnd - 1]) {
         chosenEnd += 1;
       }
       if (nextPos < chosenEnd) nextPos = chosenEnd;
