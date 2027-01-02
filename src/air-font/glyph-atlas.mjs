@@ -140,22 +140,12 @@ const GLYPH_INFO_META = Symbol('airGlyphInfoMeta');
 const QUAD_META = Symbol('airQuadMeta');
 const PLACEMENT_META = Symbol('airPlacementMeta');
 
-function hiddenSlot(target, key, value) {
-  Object.defineProperty(target, key, {
-    value,
-    writable: true,
-    enumerable: false,
-    configurable: true,
-  });
-}
-
 // Public glyph info: the 9 enumerable location fields stay own data
 // properties, while the metadata fields are prototype accessors over one
 // module-private symbol-keyed record. Enumerability is unchanged (Object.keys /
 // JSON.stringify / for-in / spread see only the 9 location fields) and values
 // stay writable, while each instance is built with one stable hidden class and
-// a single hidden slot instead of 11 Object.defineProperty map transitions
-// per glyph.
+// a single hidden slot installed inline (no per-instance helper frame).
 class GlyphInfo {
   constructor(rec) {
     this.pageIndex = rec.pageIndex;
@@ -167,18 +157,23 @@ class GlyphInfo {
     this.v1 = rec.v1;
     this.width = rec.width;
     this.height = rec.height;
-    hiddenSlot(this, GLYPH_INFO_META, {
-      key: rec.key,
-      bearingX: rec.bearingX,
-      anchorX: rec.anchorX,
-      anchorY: rec.anchorY,
-      penOffsetX: rec.penOffsetX,
-      baselineY: rec.baselineY,
-      advancePx: rec.advancePx,
-      advanceSource: rec.advanceSource,
-      codePoint: rec.codePoint,
-      char: rec.char,
-      preset: rec.preset,
+    Object.defineProperty(this, GLYPH_INFO_META, {
+      value: {
+        key: rec.key,
+        bearingX: rec.bearingX,
+        anchorX: rec.anchorX,
+        anchorY: rec.anchorY,
+        penOffsetX: rec.penOffsetX,
+        baselineY: rec.baselineY,
+        advancePx: rec.advancePx,
+        advanceSource: rec.advanceSource,
+        codePoint: rec.codePoint,
+        char: rec.char,
+        preset: rec.preset,
+      },
+      writable: true,
+      enumerable: false,
+      configurable: true,
     });
   }
 
@@ -223,7 +218,12 @@ class Quad {
     this.v1 = v1;
     this.color = color;
     this.clipRect = clipRect;
-    hiddenSlot(this, QUAD_META, { pageIndex, key, codePoint });
+    Object.defineProperty(this, QUAD_META, {
+      value: { pageIndex, key, codePoint },
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
   }
 
   get pageIndex() { return this[QUAD_META].pageIndex; }
@@ -245,7 +245,12 @@ class Placement {
     this.y = y;
     this.width = width;
     this.height = height;
-    hiddenSlot(this, PLACEMENT_META, { index: -1 });
+    Object.defineProperty(this, PLACEMENT_META, {
+      value: { index: -1 },
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
   }
 
   get _index() { return this[PLACEMENT_META].index; }
@@ -1246,6 +1251,8 @@ export function createGlyphAtlas(options = {}) {
   // codePoint → Set<key> 与 key 首次入表序号：裸 cp 回查按 glyphs 的插入序取首个匹配记录，
   // 避免每次回查/淘汰全表线性扫描（M630 K4）；键重录且 cp 改变时同步维护，序号保留其 Map 原序位。
   const cpIndex = new Map();
+  const cpFirstKey = new Map();
+  const cpFirstOrder = new Map();
   const keyOrder = new Map();
   let keyOrderSeq = 0;
   // M503 GLYPHLOOKUP: fallback lookup 入参 key → canonical key（或 LOOKUP_MEMO_MISS 负缓存哨兵）。
@@ -1456,9 +1463,16 @@ export function createGlyphAtlas(options = {}) {
     if (!keys) {
       keys = new Set();
       cpIndex.set(cp, keys);
-      invalidateLookupMemo();
     }
     keys.add(key);
+    const order = keyOrder.get(key);
+    if (order !== undefined) {
+      const curOrder = cpFirstOrder.get(cp);
+      if (curOrder === undefined || order < curOrder) {
+        cpFirstOrder.set(cp, order);
+        cpFirstKey.set(cp, key);
+      }
+    }
     invalidateLookupMemo();
   }
 
@@ -1467,7 +1481,29 @@ export function createGlyphAtlas(options = {}) {
     const keys = cpIndex.get(cp);
     if (!keys) return;
     keys.delete(key);
-    if (keys.size === 0) cpIndex.delete(cp);
+    if (keys.size === 0) {
+      cpIndex.delete(cp);
+      cpFirstKey.delete(cp);
+      cpFirstOrder.delete(cp);
+    } else if (cpFirstKey.get(cp) === key) {
+      let nextKey;
+      let nextOrder = Infinity;
+      for (const candidateKey of keys) {
+        const order = keyOrder.get(candidateKey);
+        if (order !== undefined && order < nextOrder) {
+          nextOrder = order;
+          nextKey = candidateKey;
+        }
+      }
+      if (nextKey === undefined) {
+        cpIndex.delete(cp);
+        cpFirstKey.delete(cp);
+        cpFirstOrder.delete(cp);
+      } else {
+        cpFirstKey.set(cp, nextKey);
+        cpFirstOrder.set(cp, nextOrder);
+      }
+    }
     invalidateLookupMemo();
   }
 
@@ -1742,17 +1778,18 @@ export function createGlyphAtlas(options = {}) {
   function lookupRecord(key) {
     if (key === undefined || key === null) return null;
     const keyType = typeof key;
+    if (keyType !== 'string' && keyType !== 'number') {
+      const directOther = glyphs.get(key);
+      return directOther !== undefined ? directOther : null;
+    }
     const direct = glyphs.get(key);
     if (direct !== undefined) return direct;
-    const memoizable = keyType === 'string' || keyType === 'number';
-    if (memoizable) {
-      const cached = fallbackKeyMemo.get(key);
-      if (cached !== undefined) {
-        if (cached === LOOKUP_MEMO_MISS) return null;
-        const live = glyphs.get(cached);
-        if (live !== undefined) return live;
-        fallbackKeyMemo.delete(key);
-      }
+    const cached = fallbackKeyMemo.get(key);
+    if (cached !== undefined) {
+      if (cached === LOOKUP_MEMO_MISS) return null;
+      const live = glyphs.get(cached);
+      if (live !== undefined) return live;
+      fallbackKeyMemo.delete(key);
     }
     let canonicalKey = null;
     let rec = null;
@@ -1763,33 +1800,20 @@ export function createGlyphAtlas(options = {}) {
         if (rec !== null) canonicalKey = target;
       }
     }
-    if (canonicalKey === null && (keyType === 'number' || keyType === 'string')) {
+    if (canonicalKey === null) {
       const cp = lookupCodePoint(key);
       if (cp !== null) {
-        const indexedKeys = cpIndex.get(cp);
-        if (indexedKeys !== undefined && indexedKeys.size > 0) {
-          let firstKey = null;
-          let firstOrder = Infinity;
-          for (const candidateKey of indexedKeys) {
-            const order = keyOrder.get(candidateKey);
-            if (order !== undefined && order < firstOrder) {
-              firstOrder = order;
-              firstKey = candidateKey;
-            }
-          }
-          if (firstKey !== null) {
-            rec = glyphs.get(firstKey) || null;
-            if (rec !== null) canonicalKey = firstKey;
-          }
+        const firstKey = cpFirstKey.get(cp);
+        if (firstKey !== undefined) {
+          rec = glyphs.get(firstKey) || null;
+          if (rec !== null) canonicalKey = firstKey;
         }
       }
     }
-    if (memoizable) {
-      if (fallbackKeyMemo.size >= FALLBACK_MEMO_LIMIT) {
-        fallbackKeyMemo.delete(fallbackKeyMemo.keys().next().value);
-      }
-      fallbackKeyMemo.set(key, canonicalKey === null ? LOOKUP_MEMO_MISS : canonicalKey);
+    if (fallbackKeyMemo.size >= FALLBACK_MEMO_LIMIT) {
+      fallbackKeyMemo.delete(fallbackKeyMemo.keys().next().value);
     }
+    fallbackKeyMemo.set(key, canonicalKey === null ? LOOKUP_MEMO_MISS : canonicalKey);
     return rec;
   }
 
@@ -1976,6 +2000,8 @@ export function createGlyphAtlas(options = {}) {
     glyphs.clear();
     aliases.clear();
     cpIndex.clear();
+    cpFirstKey.clear();
+    cpFirstOrder.clear();
     keyOrder.clear();
     invalidateLookupMemo();
     keyOrderSeq = 0;
