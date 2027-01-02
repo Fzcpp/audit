@@ -9,7 +9,7 @@
  *   same resolveNow used by performance.now and virtual Date.now, so timer
  *   deadlines and Date.now advance on one shared timeline. When the platform
  *   offers requestFrame, frames pump due timers. When requestFrame is absent,
- *   an injected host timer (env.setTimeout fallback) pumps the queue instead.
+ *   an injected host timer (env.setTimeout) pumps the queue instead.
  * - Timers are bounded: an interval re-arms from the current time so a delayed
  *   frame cannot leave it permanently behind or cause a catch-up storm.
  *
@@ -21,8 +21,10 @@
  *   kind. One-shot timers leave the active set before their callback runs;
  *   intervals stay registered while their callback runs so self-clear works.
  *
- * Callbacks are wrapped so throws are routed to onCallbackError instead of
- * escaping into the scheduler. dispose() cancels every pending task.
+ * Callback throws are reported to the configured onCallbackError/onError host
+ * error hook; without a hook (or if the hook itself throws) the error propagates.
+ * Host scheduler, clock, delay-coercion and cancel failures are never swallowed.
+ * dispose() cancels every pending task.
  */
 
 /**
@@ -32,12 +34,8 @@
  * produces a negative deadline, so the fake/virtual clock cannot tight-loop.
  */
 function normalizeDelay(delay) {
-  try {
-    const n = Number(delay);
-    return Number.isFinite(n) && n > 0 ? n % 4294967296 : 0;
-  } catch {
-    return 0;
-  }
+  const n = Number(delay);
+  return Number.isFinite(n) && n > 0 ? n % 4294967296 : 0;
 }
 
 /**
@@ -167,7 +165,14 @@ export function createPlatformTimerQueue(options = {}) {
     records.set(id, rec);
     pumpPendingCount += 1;
     if (!earliestDirty && rec.due < earliestDue) earliestDue = rec.due;
-    requestTick();
+    try {
+      requestTick();
+    } catch (err) {
+      records.delete(id);
+      pumpPendingCount -= 1;
+      if (rec.due === earliestDue) earliestDirty = true;
+      throw err;
+    }
     return id;
   }
 
@@ -181,9 +186,8 @@ export function createPlatformTimerQueue(options = {}) {
         rec.cb(...rec.args);
       }
     } catch (err) {
-      if (onError) {
-        try { onError(err, rec.kind); } catch { /* ignore */ }
-      }
+      if (!onError) throw err;
+      onError(err, rec.kind);
     } finally {
       callbackNestingLevel = previousNestingLevel;
     }
@@ -246,8 +250,8 @@ export function createPlatformTimerQueue(options = {}) {
       runDue(time, typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : null);
     } finally {
       running = false;
+      if (!disposed && hasQueueRecords() && !requestingFrame) scheduleFrame();
     }
-    if (!disposed && hasQueueRecords() && !requestingFrame) scheduleFrame();
   }
 
   function cancelPump() {
@@ -258,7 +262,7 @@ export function createPlatformTimerQueue(options = {}) {
     pumpHandle = null;
     pumpDue = 0;
     if (fallbackClearTimeout && handle !== null && handle !== undefined) {
-      try { fallbackClearTimeout(handle); } catch { /* ignore */ }
+      fallbackClearTimeout(handle);
     }
   }
 
@@ -277,8 +281,8 @@ export function createPlatformTimerQueue(options = {}) {
       runDue(time, null);
     } finally {
       running = false;
+      ensurePump();
     }
-    ensurePump();
   }
 
   function ensurePump() {
@@ -314,10 +318,7 @@ export function createPlatformTimerQueue(options = {}) {
         pumpHandle = null;
         pumpDue = 0;
       }
-      if (onError) {
-        try { onError(err, 'timeout'); } catch { /* ignore */ }
-      }
-      return;
+      throw new AirTimerError('AIR_TIMER_HOST_SCHEDULE_FAILED', 'Host setTimeout failed to schedule timer pump', err);
     }
     if (pumpScheduled && generation === pumpGeneration) {
       pumpHandle = handle === undefined ? null : handle;
@@ -396,9 +397,8 @@ export function createPlatformTimerQueue(options = {}) {
           try {
             cb(typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : now());
           } catch (err) {
-            if (onError) {
-              try { onError(err, 'frame'); } catch { /* ignore */ }
-            }
+            if (!onError) throw err;
+            onError(err, 'frame');
           } finally {
             callbackNestingLevel = previousNestingLevel;
           }
@@ -424,7 +424,7 @@ export function createPlatformTimerQueue(options = {}) {
         platformFrameHandles.delete(id);
         clearTimer(id);
         if (platformCancel) {
-          try { platformCancel(handle); } catch { /* ignore platform cancel failures */ }
+          platformCancel(handle);
         }
         return;
       }
@@ -432,7 +432,7 @@ export function createPlatformTimerQueue(options = {}) {
       return;
     }
     if (hasPlatformFrame && platformCancel) {
-      try { platformCancel(id); } catch { /* ignore platform cancel failures */ }
+      platformCancel(id);
     }
   }
 
@@ -443,18 +443,21 @@ export function createPlatformTimerQueue(options = {}) {
     pumpPendingCount = 0;
     earliestDue = Infinity;
     earliestDirty = false;
-    if (platformCancel) {
-      for (const handle of platformFrameHandles.values()) {
-        try { platformCancel(handle); } catch { /* ignore */ }
+    try {
+      if (platformCancel) {
+        for (const handle of platformFrameHandles.values()) {
+          platformCancel(handle);
+        }
       }
+      if (framePending && frameHandle !== null && platformCancel) {
+        platformCancel(frameHandle);
+      }
+    } finally {
+      platformFrameHandles.clear();
+      framePending = false;
+      frameHandle = null;
+      cancelPump();
     }
-    platformFrameHandles.clear();
-    cancelPump();
-    if (framePending && frameHandle !== null && platformCancel) {
-      try { platformCancel(frameHandle); } catch { /* ignore */ }
-    }
-    framePending = false;
-    frameHandle = null;
   }
 
   return {
@@ -469,9 +472,17 @@ export function createPlatformTimerQueue(options = {}) {
   };
 }
 
+class AirTimerError extends Error {
+  constructor(code, message, cause) {
+    super(message, { cause });
+    this.name = 'AirTimerError';
+    this.code = code;
+  }
+}
+
 /**
  * Unified timer service exposed on the virtual window.
- * Uses the injected scheduler when provided (falling back to a platform queue
+ * Uses the injected scheduler when provided (using a platform queue
  * for missing primitives), tracks every task, and cancels them on dispose().
  * setTimeout, setInterval and requestAnimationFrame share one ID pool here,
  * so any of clearTimeout / clearInterval / cancelAnimationFrame cancels any
@@ -538,8 +549,8 @@ export function createTimerService(options = {}) {
   }
 
   function reportCallbackError(err, kind) {
-    if (!onCallbackError) return;
-    try { onCallbackError(err, kind); } catch { /* ignore error reporter failures */ }
+    if (!onCallbackError) throw err;
+    onCallbackError(err, kind);
   }
 
   function unregister(id) {
@@ -552,7 +563,7 @@ export function createTimerService(options = {}) {
   function cancelTask(id) {
     const task = unregister(id);
     if (task && task.cancel) {
-      try { task.cancel(); } catch { /* ignore injected cancel failures */ }
+      task.cancel();
     }
   }
 
@@ -611,8 +622,16 @@ export function createTimerService(options = {}) {
         // the interval is only re-armed afterwards if still registered.
         const previousNestingLevel = callbackNestingLevel;
         callbackNestingLevel = task.nestingLevel;
-        try { cb(...args); } catch (err) { reportCallbackError(err, 'interval'); } finally {
+        let completed = false;
+        try {
+          cb(...args);
+          completed = true;
+        } catch (err) {
+          reportCallbackError(err, 'interval');
+          completed = true;
+        } finally {
           callbackNestingLevel = previousNestingLevel;
+          if (!completed) tasks.delete(id);
         }
         if (!disposed && tasks.has(id)) arm();
       };
@@ -681,9 +700,12 @@ export function createTimerService(options = {}) {
     // Deleting the current key during Map iteration is well defined, so the
     // disposed flag (which blocks new tasks) lets dispose cancel every tracked
     // task without snapshotting the keys into a temporary array.
-    for (const id of tasks.keys()) cancelTask(id);
-    tasks.clear();
-    if (ownedQueue) ownedQueue.dispose();
+    try {
+      for (const id of tasks.keys()) cancelTask(id);
+      if (ownedQueue) ownedQueue.dispose();
+    } finally {
+      tasks.clear();
+    }
   }
 
   return {
