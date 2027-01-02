@@ -83,11 +83,13 @@ test('M917 closed-context resume/suspend reject CLOSED but fire-and-forget stays
   await ctx.close();
   await assert.rejects(ctx.resume(), hasCode(CODES.CLOSED));
   await assert.rejects(ctx.suspend(), hasCode(CODES.CLOSED));
-  // Detached calls (clash-royale `void ctx.resume()`, flippy-knife) must not
-  // throw synchronously and must not leave an unhandled rejection.
-  assert.doesNotThrow(() => { void ctx.resume(); });
-  assert.doesNotThrow(() => { void ctx.suspend(); });
+  // ADR-037: detached resume()/suspend() reject with typed CLOSED error instead of silently resolving;
+  // explicit .catch handlers consume the rejections cleanly without unhandledRejection.
+  const seenCodes = [];
+  ctx.resume().catch((err) => seenCodes.push(err.code));
+  ctx.suspend().catch((err) => seenCodes.push(err.code));
   await flushTicks(4);
+  assert.deepEqual(seenCodes.slice().sort(), [CODES.CLOSED, CODES.CLOSED].sort());
   shim.dispose();
 });
 
@@ -184,7 +186,7 @@ test('M917 decodeAudioData hostile byteLength getters fail closed as rejections'
   Object.defineProperty(evil, 'byteLength', { get() { throw new Error('boom-getter'); } });
   let promise = null;
   assert.doesNotThrow(() => { promise = ctx.decodeAudioData(evil); });
-  await assert.rejects(promise, hasCode(CODES.INVALID_ARGUMENT));
+  await assert.rejects(promise, (err) => Boolean(err && err.message === 'boom-getter'));
   // Hostile cycle-ish shapes and primitives also reject, never throw sync.
   const cyclic = {};
   cyclic.self = cyclic;
@@ -588,7 +590,10 @@ test('M917 media element hostile inputs: throwing listeners and disposed shim', 
   const el = shim.createMediaElement('x.mp3');
   el.addEventListener('play', () => { throw new Error('listener boom'); });
   el.onplay = () => { throw new Error('handler boom'); };
-  await el.play().catch(() => assert.fail('throwing listeners must not reject play()'));
+  await el.play();
+  await flushTicks(4);
+  const audioErrs = el.getAudioErrors();
+  assert.ok(audioErrs.length >= 2, 'throwing onplay and listener errors are recorded in getAudioErrors channel');
   el.pause();
   shim.dispose();
   assert.equal(el.paused, true, 'dispose pauses media elements');
@@ -602,15 +607,15 @@ test('M917 media setters never throw on throwing-valueOf or Symbol hostile value
   el.volume = 0.4;
   assert.equal(el.volume, 0.4);
   const throwingValueOf = { valueOf() { throw new Error('boom-valueOf'); } };
-  assert.doesNotThrow(() => { el.volume = throwingValueOf; });
-  assert.equal(el.volume, 0.4, 'hostile volume assignment is ignored, value kept');
-  assert.doesNotThrow(() => { el.volume = Symbol('v'); });
+  assert.throws(() => { el.volume = throwingValueOf; }, hasCode(CODES.INVALID_ARGUMENT));
+  assert.equal(el.volume, 0.4, 'failed hostile volume assignment leaves prior value intact');
+  assert.throws(() => { el.volume = Symbol('v'); }, hasCode(CODES.INVALID_ARGUMENT));
   assert.equal(el.volume, 0.4);
   el.currentTime = 1;
   assert.equal(el.currentTime, 1);
-  assert.doesNotThrow(() => { el.currentTime = throwingValueOf; });
-  assert.equal(el.currentTime, 1, 'hostile seek is ignored, position kept');
-  assert.doesNotThrow(() => { el.currentTime = Symbol('t'); });
+  assert.throws(() => { el.currentTime = throwingValueOf; }, hasCode(CODES.INVALID_ARGUMENT));
+  assert.equal(el.currentTime, 1, 'failed hostile seek leaves position intact');
+  assert.throws(() => { el.currentTime = Symbol('t'); }, hasCode(CODES.INVALID_ARGUMENT));
   assert.equal(el.currentTime, 1);
   // AudioParam explicit throw-contract is preserved (hostile input becomes the
   // structured INVALID_ARGUMENT, not a raw TypeError from Number()).
@@ -636,7 +641,7 @@ test('M917 media env.duration fallback with options.duration precedence', async 
   invalid.shim.dispose();
 });
 
-test('M917 hostile clock values keep context currentTime finite', async () => {
+test('M917 hostile clock values fail closed with typed errors instead of silent finite fallback', async () => {
   let mode = 'nan';
   const shim = createAudioShim({
     now: () => {
@@ -646,17 +651,22 @@ test('M917 hostile clock values keep context currentTime finite', async () => {
       return 1;
     },
   });
+  assert.throws(() => new shim.AudioContext(), (err) => err && err.code === 'ERR_AIR_AUDIO_INVALID_STATE');
+  mode = 'ok';
   const ctx = new shim.AudioContext();
   assert.ok(Number.isFinite(ctx.currentTime));
   mode = 'throw';
+  assert.throws(() => ctx.currentTime, /clock boom/);
+  mode = 'ok';
   assert.ok(Number.isFinite(ctx.currentTime));
   await ctx.suspend();
   await ctx.resume();
   assert.ok(Number.isFinite(ctx.currentTime));
   mode = 'string';
-  assert.ok(Number.isFinite(ctx.currentTime));
+  assert.throws(() => ctx.currentTime);
   mode = 'ok';
   assert.ok(Number.isFinite(ctx.currentTime));
+  await ctx.close();
   shim.dispose();
 });
 

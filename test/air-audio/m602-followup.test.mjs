@@ -74,7 +74,7 @@ test('M602-F2b closed-source param connect rejects CLOSED and records nothing', 
 // M602-F3: a throwing injected clock must not break currentTime or the
 // suspend/resume/close transitions that read it; time falls back to the last
 // known value and the context stays usable.
-test('M602-F3 throwing injected clock falls back instead of breaking state transitions', async () => {
+test('M602-F3 throwing injected clock fails closed instead of silently substituting stale time', async () => {
   let t = 0;
   let boom = false;
   const shim = createAudioShim({
@@ -87,6 +87,8 @@ test('M602-F3 throwing injected clock falls back instead of breaking state trans
   t = 1;
   assert.equal(ctx.currentTime, 1);
   boom = true;
+  assert.throws(() => ctx.currentTime, /clock boom/);
+  boom = false;
   assert.equal(ctx.currentTime, 1);
   await ctx.suspend();
   assert.equal(ctx.state, 'suspended');

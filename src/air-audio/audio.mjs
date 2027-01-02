@@ -2769,11 +2769,23 @@ export class HTMLAudioElementShim {
 
   _emit(type) {
     const event = { type, target: this };
+    const deliver = (fn) => {
+      let r;
+      try {
+        r = safeCall(fn, this, [event]);
+      } catch (cause) {
+        this._recordMediaError(type, cause);
+        return;
+      }
+      if (r && typeof r.then === 'function') {
+        Promise.resolve(r).then(undefined, (cause) => { this._recordMediaError(type, cause); });
+      }
+    };
     const handler = safeGet(this, 'on' + type);
-    if (typeof handler === 'function') safeCall(handler, this, [event]);
+    if (typeof handler === 'function') deliver(handler);
     const list = this._listeners.get(type);
     if (list) {
-      for (const fn of Array.from(list)) safeCall(fn, this, [event]);
+      for (const fn of Array.from(list)) deliver(fn);
     }
   }
 
@@ -2910,7 +2922,8 @@ export class HTMLAudioElementShim {
   }
 
   play() {
-    return Promise.resolve().then(() => {
+    let hostCallResult;
+    try {
       const generation = ++this._playGeneration;
       if (this._ended || (Number.isFinite(this._duration) && this._currentTime >= this._duration && this._duration > 0)) {
         this._currentTime = 0;
@@ -2925,17 +2938,19 @@ export class HTMLAudioElementShim {
         this._emit('play');
       });
 
-      // Optional host media bridge (ADR-037): host play() sync throws and
-      // Promise rejections are recorded as typed media errors and reject
-      // el.play() with that typed AirAudioError — never resolve quietly.
+      // ADR-037: host play() sync throws and Promise rejections reject el.play()
+      // with typed AirAudioError (never swallowed), while play() itself always
+      // returns a Promise and never throws synchronously.
       const hostPlay = this._resolveHostPlay();
-      if (!hostPlay) return undefined;
-      return Promise.resolve()
-        .then(() => hostPlay.fn.call(hostPlay.owner, this))
-        .catch((cause) => {
-          throw this._recordMediaError('play', cause);
-        });
-    });
+      if (!hostPlay) return Promise.resolve();
+      hostCallResult = hostPlay.fn.call(hostPlay.owner, this);
+    } catch (cause) {
+      return Promise.reject(this._recordMediaError('play', cause));
+    }
+    return Promise.resolve(hostCallResult).then(
+      (value) => value,
+      (cause) => { throw this._recordMediaError('play', cause); },
+    );
   }
 
   pause() {
