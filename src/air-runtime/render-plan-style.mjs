@@ -230,10 +230,8 @@ const ISOLATION_STYLE_KEYS = Object.freeze(['isolation']);
 function readKeyedPaintField(source, keys) {
   if (!source || typeof source !== 'object') return undefined;
   for (let i = 0; i < keys.length; i++) {
-    try {
-      const value = source[keys[i]];
-      if (value !== undefined && value !== null) return value;
-    } catch (_keyedPaintReadError) { /* hostile getter: treat as absent */ }
+    const value = source[keys[i]];
+    if (value !== undefined && value !== null) return value;
   }
   return undefined;
 }
@@ -256,30 +254,23 @@ function normalizeIsolationPaint(raw) {
  * Pure (M1474): whether a `mix-blend-mode` keyword is supported by the group
  * execution path. CSS Compositing Level 1 keywords (plus `plus-lighter`) must
  * also classify as supported through air-composite group-layer's
- * `classifyLayerBlendMode` (the same table `beginGroup` enforces). Never throws.
+ * `classifyLayerBlendMode` (the same table `beginGroup` enforces). Classifier
+ * faults propagate (ADR-037 fail closed).
  */
 export function isSupportedMixBlendModeKeyword(keyword) {
   if (typeof keyword !== 'string') return false;
   const token = keyword.trim().toLowerCase();
   if (!MIX_BLEND_GROUP_KEYWORDS.has(token)) return false;
-  try {
-    return classifyLayerBlendMode(token).supported === true;
-  } catch (_blendClassifyError) {
-    return false;
-  }
+  return classifyLayerBlendMode(token).supported === true;
 }
 
 function describeContractValue(value) {
-  try {
-    if (typeof value === 'string') {
-      const trimmed = value.length > 64 ? `${value.slice(0, 64)}...` : value;
-      return JSON.stringify(trimmed);
-    }
-    const rendered = String(value);
-    return `${typeof value} ${rendered.length > 64 ? `${rendered.slice(0, 64)}...` : rendered}`;
-  } catch (_describeError) {
-    return 'unreadable';
+  if (typeof value === 'string') {
+    const trimmed = value.length > 64 ? `${value.slice(0, 64)}...` : value;
+    return JSON.stringify(trimmed);
   }
+  const rendered = String(value);
+  return `${typeof value} ${rendered.length > 64 ? `${rendered.slice(0, 64)}...` : rendered}`;
 }
 
 function blendIsolationContractError(nodeId, field, value, reason) {
@@ -347,14 +338,8 @@ export function canonicalShadowLayerToRuntimeLayer(layer) {
 function parseTextShadowCssString(raw) {
   const text = String(raw).trim();
   if (!text || text.toLowerCase() === 'none') return [];
-  let parsed = null;
-  try {
-    parsed = requireValueCoreAdapter('parseShadowList')
-      .parseShadowList(text, { currentColor: { r: 0, g: 0, b: 0, a: 1 } });
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-    return [];
-  }
+  const parsed = requireValueCoreAdapter('parseShadowList')
+    .parseShadowList(text, { currentColor: { r: 0, g: 0, b: 0, a: 1 } });
   if (!Array.isArray(parsed) || shadowHasPercentageLength(text)) return [];
   const out = [];
   for (const layer of parsed) {
@@ -389,102 +374,88 @@ const SHADOW_LAYER_CACHE = new Map();
 
 function computeShadowLayer(layer) {
   if (!layer || typeof layer !== 'object') return null;
-  try {
-    let x;
-    let y;
-    let blur;
-    let colorRaw;
-    if (Array.isArray(layer) || ArrayBuffer.isView(layer)) {
-      x = Number(layer[0]);
-      y = Number(layer[1]);
-      blur = Math.max(0, finiteOr(Number(layer[2]), 0));
-      colorRaw = layer[4];
-    } else {
-      x = Number(layer.x !== undefined ? layer.x : layer.offsetX);
-      y = Number(layer.y !== undefined ? layer.y : layer.offsetY);
-      const blurRaw = layer.blur !== undefined ? layer.blur
-        : (layer.blurRadius !== undefined ? layer.blurRadius : 0);
-      blur = Math.max(0, finiteOr(blurRaw, 0));
-      colorRaw = layer.color;
-    }
-    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur)) return null;
-    let color = null;
-    if (colorRaw !== undefined && colorRaw !== null) {
-      try { color = normalizeColor4(colorRaw, null); } catch (error) {
-        if (error instanceof ValueCoreAdapterError) throw error;
-        color = null;
-      }
-    }
-    if (!color) color = [0, 0, 0, 1];
-    if (!(color[3] > 0)) return null;
-    return { x, y, blur, color };
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-    return null;
+  let x;
+  let y;
+  let blur;
+  let colorRaw;
+  if (Array.isArray(layer) || ArrayBuffer.isView(layer)) {
+    x = Number(layer[0]);
+    y = Number(layer[1]);
+    blur = Math.max(0, finiteOr(Number(layer[2]), 0));
+    colorRaw = layer[4];
+  } else {
+    x = Number(layer.x !== undefined ? layer.x : layer.offsetX);
+    y = Number(layer.y !== undefined ? layer.y : layer.offsetY);
+    const blurRaw = layer.blur !== undefined ? layer.blur
+      : (layer.blurRadius !== undefined ? layer.blurRadius : 0);
+    blur = Math.max(0, finiteOr(blurRaw, 0));
+    colorRaw = layer.color;
   }
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur)) return null;
+  let color = null;
+  if (colorRaw !== undefined && colorRaw !== null) {
+    color = normalizeColor4(colorRaw, null);
+  }
+  if (!color) color = [0, 0, 0, 1];
+  if (!(color[3] > 0)) return null;
+  return { x, y, blur, color };
 }
 
 function shadowLayerCacheKey(layer) {
-  try {
-    if (!layer || typeof layer !== 'object') return null;
-    let x;
-    let y;
-    let blur;
-    let colorRaw;
-    if (Array.isArray(layer) || ArrayBuffer.isView(layer)) {
-      x = Number(layer[0]);
-      y = Number(layer[1]);
-      blur = Math.max(0, finiteOr(Number(layer[2]), 0));
-      colorRaw = layer[4];
-      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(blur)
-        && (colorRaw === undefined || colorRaw === null || typeof colorRaw === 'number')) {
-        return 'a:' + x + ',' + y + ',' + blur + ',' + (colorRaw === undefined || colorRaw === null ? 'd' : ('n' + colorRaw));
-      }
-      if (colorRaw !== undefined && colorRaw !== null && typeof colorRaw === 'object'
-        && !Array.isArray(colorRaw) && !ArrayBuffer.isView(colorRaw)) {
-        const r = colorRaw.r !== undefined ? colorRaw.r : colorRaw.R;
-        const g = colorRaw.g !== undefined ? colorRaw.g : colorRaw.G;
-        const b = colorRaw.b !== undefined ? colorRaw.b : colorRaw.B;
-        const a = colorRaw.a !== undefined ? colorRaw.a : (colorRaw.A !== undefined ? colorRaw.A : (colorRaw.alpha !== undefined ? colorRaw.alpha : 1));
-        if (typeof r === 'number' && typeof g === 'number' && typeof b === 'number' && typeof a === 'number'
-          && Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
-          return 'ao:' + x + ',' + y + ',' + blur + ',' + r + ',' + g + ',' + b + ',' + a;
-        }
-      }
-      return null;
+  if (!layer || typeof layer !== 'object') return null;
+  let x;
+  let y;
+  let blur;
+  let colorRaw;
+  if (Array.isArray(layer) || ArrayBuffer.isView(layer)) {
+    x = Number(layer[0]);
+    y = Number(layer[1]);
+    blur = Math.max(0, finiteOr(Number(layer[2]), 0));
+    colorRaw = layer[4];
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(blur)
+      && (colorRaw === undefined || colorRaw === null || typeof colorRaw === 'number')) {
+      return 'a:' + x + ',' + y + ',' + blur + ',' + (colorRaw === undefined || colorRaw === null ? 'd' : ('n' + colorRaw));
     }
-    if (typeof layer !== 'object') return null;
-    x = layer.x !== undefined ? layer.x : layer.offsetX;
-    y = layer.y !== undefined ? layer.y : layer.offsetY;
-    const blurRaw = layer.blur !== undefined ? layer.blur : (layer.blurRadius !== undefined ? layer.blurRadius : 0);
-    colorRaw = layer.color;
-    if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) return null;
-    if (typeof blurRaw !== 'number' || !Number.isFinite(blurRaw)) return null;
-    if (colorRaw === undefined || colorRaw === null) return 'o:' + x + ',' + y + ',' + blurRaw + ',d';
-    if (typeof colorRaw === 'number') return 'o:' + x + ',' + y + ',' + blurRaw + ',n' + colorRaw;
-    if (Array.isArray(colorRaw) || ArrayBuffer.isView(colorRaw)) {
-      if (colorRaw.length < 3 || colorRaw.length > 12) return null;
-      let key = 'o:' + x + ',' + y + ',' + blurRaw + ',a';
-      for (let i = 0; i < colorRaw.length; i += 1) {
-        const v = Number(colorRaw[i]);
-        if (!Number.isFinite(v)) return null;
-        key += ',' + v;
-      }
-      return key;
-    }
-    if (typeof colorRaw === 'object' && colorRaw !== null) {
-      let r; let g; let b; let a;
-      try { r = colorRaw.r !== undefined ? colorRaw.r : colorRaw.R; } catch (_e) { return null; }
-      try { g = colorRaw.g !== undefined ? colorRaw.g : colorRaw.G; } catch (_e) { return null; }
-      try { b = colorRaw.b !== undefined ? colorRaw.b : colorRaw.B; } catch (_e) { return null; }
-      try { a = colorRaw.a !== undefined ? colorRaw.a : (colorRaw.A !== undefined ? colorRaw.A : (colorRaw.alpha !== undefined ? colorRaw.alpha : 1)); } catch (_e) { return null; }
+    if (colorRaw !== undefined && colorRaw !== null && typeof colorRaw === 'object'
+      && !Array.isArray(colorRaw) && !ArrayBuffer.isView(colorRaw)) {
+      const r = colorRaw.r !== undefined ? colorRaw.r : colorRaw.R;
+      const g = colorRaw.g !== undefined ? colorRaw.g : colorRaw.G;
+      const b = colorRaw.b !== undefined ? colorRaw.b : colorRaw.B;
+      const a = colorRaw.a !== undefined ? colorRaw.a : (colorRaw.A !== undefined ? colorRaw.A : (colorRaw.alpha !== undefined ? colorRaw.alpha : 1));
       if (typeof r === 'number' && typeof g === 'number' && typeof b === 'number' && typeof a === 'number'
         && Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
-        return 'o:' + x + ',' + y + ',' + blurRaw + ',r' + r + ',' + g + ',' + b + ',' + a;
+        return 'ao:' + x + ',' + y + ',' + blur + ',' + r + ',' + g + ',' + b + ',' + a;
       }
     }
-  } catch (_e) {
     return null;
+  }
+  x = layer.x !== undefined ? layer.x : layer.offsetX;
+  y = layer.y !== undefined ? layer.y : layer.offsetY;
+  const blurRaw = layer.blur !== undefined ? layer.blur : (layer.blurRadius !== undefined ? layer.blurRadius : 0);
+  colorRaw = layer.color;
+  if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) return null;
+  if (typeof blurRaw !== 'number' || !Number.isFinite(blurRaw)) return null;
+  if (colorRaw === undefined || colorRaw === null) return 'o:' + x + ',' + y + ',' + blurRaw + ',d';
+  if (typeof colorRaw === 'number') return 'o:' + x + ',' + y + ',' + blurRaw + ',n' + colorRaw;
+  if (Array.isArray(colorRaw) || ArrayBuffer.isView(colorRaw)) {
+    if (colorRaw.length < 3 || colorRaw.length > 12) return null;
+    let key = 'o:' + x + ',' + y + ',' + blurRaw + ',a';
+    for (let i = 0; i < colorRaw.length; i += 1) {
+      const v = Number(colorRaw[i]);
+      if (!Number.isFinite(v)) return null;
+      key += ',' + v;
+    }
+    return key;
+  }
+  if (typeof colorRaw === 'object' && colorRaw !== null) {
+    const r = colorRaw.r !== undefined ? colorRaw.r : colorRaw.R;
+    const g = colorRaw.g !== undefined ? colorRaw.g : colorRaw.G;
+    const b = colorRaw.b !== undefined ? colorRaw.b : colorRaw.B;
+    const a = colorRaw.a !== undefined ? colorRaw.a : (colorRaw.A !== undefined ? colorRaw.A : (colorRaw.alpha !== undefined ? colorRaw.alpha : 1));
+    if (typeof r === 'number' && typeof g === 'number' && typeof b === 'number' && typeof a === 'number'
+      && Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
+      return 'o:' + x + ',' + y + ',' + blurRaw + ',r' + r + ',' + g + ',' + b + ',' + a;
+    }
   }
   return null;
 }
@@ -511,12 +482,7 @@ function toLayer(layer) {
 export function normalizeTextShadowLayers(raw) {
   if (raw === null || raw === undefined) return [];
   if (typeof raw === 'string') return parseTextShadowCssString(raw);
-  try {
-    if (Array.isArray(raw.textShadow)) return normalizeTextShadowLayers(raw.textShadow);
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-    return [];
-  }
+  if (Array.isArray(raw.textShadow)) return normalizeTextShadowLayers(raw.textShadow);
   let list;
   if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
     const first = raw.length > 0 ? raw[0] : undefined;
@@ -687,13 +653,7 @@ function parseRadiusLengthToken(token, percentBase, lengthCtx) {
   const needsBase = len.unit === '%'
     || (len.unit === 'calc' && typeof len.expression === 'string' && len.expression.includes('%'));
   if (needsBase && !(percentBase > 0)) return null;
-  let px = null;
-  try {
-    px = resolveLengthViaValueCore(len, { ...(lengthCtx || {}), percentBase });
-  } catch (radiusResolveError) {
-    if (radiusResolveError instanceof ValueCoreAdapterError) throw radiusResolveError;
-    return null;
-  }
+  const px = resolveLengthViaValueCore(len, { ...(lengthCtx || {}), percentBase });
   return px !== null && Number.isFinite(px) ? Math.max(0, px) : null;
 }
 
@@ -745,21 +705,10 @@ function parseBorderRadiusRaw(raw, boxWidth, boxHeight, lengthCtx) {
   const text = raw.trim().toLowerCase();
   if (text === '') return null;
   if (text === '0') return [[0, 0], [0, 0], [0, 0], [0, 0]];
-  let slashParts = null;
-  try {
-    slashParts = splitTopLevel(text, '/');
-  } catch (_radiusSplitError) {
-    return null;
-  }
+  const slashParts = splitTopLevel(text, '/');
   if (!slashParts || slashParts.length > 2) return null;
-  let hTokens = null;
-  let vTokens = null;
-  try {
-    hTokens = expandRadiusQuad(splitValueTokens(slashParts[0].trim()));
-    vTokens = expandRadiusQuad(splitValueTokens((slashParts.length === 2 ? slashParts[1] : slashParts[0]).trim()));
-  } catch (_radiusTokenError) {
-    return null;
-  }
+  const hTokens = expandRadiusQuad(splitValueTokens(slashParts[0].trim()));
+  const vTokens = expandRadiusQuad(splitValueTokens((slashParts.length === 2 ? slashParts[1] : slashParts[0]).trim()));
   if (!hTokens || !vTokens) return null;
   const pairs = [];
   for (let i = 0; i < 4; i += 1) {
@@ -1271,26 +1220,11 @@ export function resolveObjectFitGeometry(input = {}) {
 }
 
 export function normalizeFilterChain(raw) {
-  // M851 r2 (P2-B): cloneExtraValue walks own keys, so a throwing accessor or a
-  // Proxy entry would propagate out of normalizeStyle/emitItem and abort the
-  // frame build. A hostile entry degrades to [] (none) like normalizeStyle's
-  // other hostile-read guards; a good entry before a hostile one degrades the
-  // whole chain to [] rather than partially cloning it.
-  let list;
-  try {
-    if (!Array.isArray(raw)) return [];
-    list = raw;
-  } catch (_hostileFilterChainError) {
-    return [];
-  }
+  if (!Array.isArray(raw)) return [];
   const out = [];
-  try {
-    for (const entry of list) {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-      out.push(cloneExtraValue(entry));
-    }
-  } catch (_hostileFilterChainError) {
-    return [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    out.push(cloneExtraValue(entry));
   }
   return out;
 }
@@ -1312,61 +1246,51 @@ const TEXT_DECORATION_STYLES = Object.freeze(['solid', 'double', 'dotted', 'dash
 // `text-overflow` keyword extraction (M850), mirroring air-layout M740/M790: accepts a bare keyword
 // string (trailing `!important` stripped), a `{ textOverflow | 'text-overflow' | value | text }` box,
 // or a `cssText`/declaration string carrying a `text-overflow:` declaration (last valid wins).
-// Returns `'ellipsis' | 'clip' | null`; never throws on hostile getters.
+// Returns `'ellipsis' | 'clip' | null` for absent/invalid CSS values.
 export function normalizeTextOverflow(raw) {
-  try {
-    if (raw === null || raw === undefined) return null;
-    if (typeof raw === 'string') {
-      const trimmed = raw.trim();
-      if (!trimmed) return null;
-      const bare = trimmed.toLowerCase().replace(IMPORTANT_SUFFIX_RE, '');
-      if (bare === 'ellipsis' || bare === 'clip') return bare;
-      let found = null;
-      for (const decl of trimmed.split(';')) {
-        const idx = decl.indexOf(':');
-        if (idx < 0) continue;
-        if (decl.slice(0, idx).trim().toLowerCase() !== 'text-overflow') continue;
-        const val = decl.slice(idx + 1).trim().replace(IMPORTANT_SUFFIX_I_RE, '').trim().toLowerCase();
-        if (val === 'ellipsis' || val === 'clip') found = val;
-      }
-      return found;
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const bare = trimmed.toLowerCase().replace(IMPORTANT_SUFFIX_RE, '');
+    if (bare === 'ellipsis' || bare === 'clip') return bare;
+    let found = null;
+    for (const decl of trimmed.split(';')) {
+      const idx = decl.indexOf(':');
+      if (idx < 0) continue;
+      if (decl.slice(0, idx).trim().toLowerCase() !== 'text-overflow') continue;
+      const val = decl.slice(idx + 1).trim().replace(IMPORTANT_SUFFIX_I_RE, '').trim().toLowerCase();
+      if (val === 'ellipsis' || val === 'clip') found = val;
     }
-    if (typeof raw === 'object' && !Array.isArray(raw) && !ArrayBuffer.isView(raw)) {
-      const inner = raw.textOverflow !== undefined ? raw.textOverflow
-        : (raw['text-overflow'] !== undefined ? raw['text-overflow'] : (raw.value !== undefined ? raw.value : raw.text));
-      if (inner !== undefined && inner !== raw) return normalizeTextOverflow(inner);
-      const css = raw.cssText;
-      if (typeof css === 'string') return normalizeTextOverflow(css);
-      const getProp = raw.getPropertyValue;
-      if (typeof getProp === 'function') return normalizeTextOverflow(getProp.call(raw, 'text-overflow'));
-    }
-  } catch (_e) {
-    return null;
+    return found;
+  }
+  if (typeof raw === 'object' && !Array.isArray(raw) && !ArrayBuffer.isView(raw)) {
+    const inner = raw.textOverflow !== undefined ? raw.textOverflow
+      : (raw['text-overflow'] !== undefined ? raw['text-overflow'] : (raw.value !== undefined ? raw.value : raw.text));
+    if (inner !== undefined && inner !== raw) return normalizeTextOverflow(inner);
+    const css = raw.cssText;
+    if (typeof css === 'string') return normalizeTextOverflow(css);
+    const getProp = raw.getPropertyValue;
+    if (typeof getProp === 'function') return normalizeTextOverflow(getProp.call(raw, 'text-overflow'));
   }
   return null;
 }
 
 function textOverflowFromStyleFields(source) {
   if (source === null || source === undefined || typeof source !== 'object') return null;
-  try {
-    const direct = normalizeTextOverflow(
-      source.textOverflow !== undefined ? source.textOverflow : source['text-overflow'],
-    );
-    if (direct) return direct;
-  } catch (_e) { /* fall through */ }
-  try {
-    if (typeof source.cssText === 'string') {
-      const fromCss = normalizeTextOverflow(source.cssText);
-      if (fromCss) return fromCss;
-    }
-  } catch (_e) { /* ignore */ }
-  try {
-    const getProp = source.getPropertyValue;
-    if (typeof getProp === 'function') {
-      const fromGetter = normalizeTextOverflow(getProp.call(source, 'text-overflow'));
-      if (fromGetter) return fromGetter;
-    }
-  } catch (_e) { /* ignore */ }
+  const direct = normalizeTextOverflow(
+    source.textOverflow !== undefined ? source.textOverflow : source['text-overflow'],
+  );
+  if (direct) return direct;
+  if (typeof source.cssText === 'string') {
+    const fromCss = normalizeTextOverflow(source.cssText);
+    if (fromCss) return fromCss;
+  }
+  const getProp = source.getPropertyValue;
+  if (typeof getProp === 'function') {
+    const fromGetter = normalizeTextOverflow(getProp.call(source, 'text-overflow'));
+    if (fromGetter) return fromGetter;
+  }
   return null;
 }
 
@@ -1425,25 +1349,19 @@ function parseDecorationThicknessValue(value, fontSize, rootFontSize) {
 function withDecorationMeta(record, meta) {
   if (!record || typeof record !== 'object') return record;
   if (meta && Object.keys(meta).length > 0) {
-    try {
-      Object.defineProperty(record, DECORATION_META, {
-        value: meta,
-        enumerable: false,
-        writable: true,
-        configurable: true,
-      });
-    } catch (_e) { /* non-fatal */ }
+    Object.defineProperty(record, DECORATION_META, {
+      value: meta,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
   }
   return record;
 }
 
 export function decorationMetaOf(record) {
   if (!record || typeof record !== 'object') return null;
-  try {
-    return record[DECORATION_META] || null;
-  } catch (_e) {
-    return null;
-  }
+  return record[DECORATION_META] || null;
 }
 
 function applyDeclarationText(text, onProperty) {
@@ -1491,8 +1409,7 @@ export function normalizeTextDecoration(raw, options = {}) {
   const fontSize = typeof opts.fontSize === 'number' && Number.isFinite(opts.fontSize) && opts.fontSize > 0 ? opts.fontSize : 16;
   const rootFontSize = typeof opts.rootFontSize === 'number' && Number.isFinite(opts.rootFontSize) && opts.rootFontSize > 0 ? opts.rootFontSize : DEFAULT_ROOT_FONT_SIZE;
   const currentColor = Array.isArray(opts.currentColor) ? opts.currentColor : null;
-  try {
-    if (raw === null || raw === undefined) return null;
+  if (raw === null || raw === undefined) return null;
     const linesFound = new Set();
     let style = 'solid';
     let color = null;
@@ -1727,10 +1644,6 @@ export function normalizeTextDecoration(raw, options = {}) {
       thickness: resolvedThickness,
       offset,
     }, meta);
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-    return null;
-  }
 }
 
 // M850: resolve the effective text-decoration record for one style-ish source set.
@@ -1739,37 +1652,32 @@ export function normalizeTextDecoration(raw, options = {}) {
 // `baseColor` supplies currentColor so `currentColor` tokens resolve eagerly when known.
 function textDecorationFromFields(source, fontSize, rootFontSize, baseColor) {
   if (!source || typeof source !== 'object') return null;
-  try {
-    const hasDirectField = source.textDecoration !== undefined
-      || source['text-decoration'] !== undefined
-      || source.textDecorationLine !== undefined
-      || source['text-decoration-line'] !== undefined
-      || source.textDecorationStyle !== undefined
-      || source['text-decoration-style'] !== undefined
-      || source.textDecorationColor !== undefined
-      || source['text-decoration-color'] !== undefined
-      || source.textDecorationThickness !== undefined
-      || source['text-decoration-thickness'] !== undefined
-      || source.textUnderlineOffset !== undefined
-      || source['text-underline-offset'] !== undefined;
-    if (!hasDirectField
-      && source.lines === undefined && source.thickness === undefined && source.offset === undefined
-      && typeof source.style !== 'string') {
-      return null;
-    }
-    const fontPx = typeof fontSize === 'number' && Number.isFinite(fontSize) && fontSize > 0
-      ? fontSize
-      : Math.max(1, finiteOr(source.fontSize, 16));
-    const rootPx = typeof rootFontSize === 'number' && Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : DEFAULT_ROOT_FONT_SIZE;
-    const record = source.textDecoration !== undefined ? source.textDecoration : source['text-decoration'];
-    if (record && typeof record === 'object' && !Array.isArray(record) && Array.isArray(record.lines) && record.lines.length > 0) {
-      return normalizeTextDecoration(record, { fontSize: fontPx, rootFontSize: rootPx, currentColor: baseColor });
-    }
-    return normalizeTextDecoration(source, { fontSize: fontPx, rootFontSize: rootPx, currentColor: baseColor });
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
+  const hasDirectField = source.textDecoration !== undefined
+    || source['text-decoration'] !== undefined
+    || source.textDecorationLine !== undefined
+    || source['text-decoration-line'] !== undefined
+    || source.textDecorationStyle !== undefined
+    || source['text-decoration-style'] !== undefined
+    || source.textDecorationColor !== undefined
+    || source['text-decoration-color'] !== undefined
+    || source.textDecorationThickness !== undefined
+    || source['text-decoration-thickness'] !== undefined
+    || source.textUnderlineOffset !== undefined
+    || source['text-underline-offset'] !== undefined;
+  if (!hasDirectField
+    && source.lines === undefined && source.thickness === undefined && source.offset === undefined
+    && typeof source.style !== 'string') {
     return null;
   }
+  const fontPx = typeof fontSize === 'number' && Number.isFinite(fontSize) && fontSize > 0
+    ? fontSize
+    : Math.max(1, finiteOr(source.fontSize, 16));
+  const rootPx = typeof rootFontSize === 'number' && Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : DEFAULT_ROOT_FONT_SIZE;
+  const record = source.textDecoration !== undefined ? source.textDecoration : source['text-decoration'];
+  if (record && typeof record === 'object' && !Array.isArray(record) && Array.isArray(record.lines) && record.lines.length > 0) {
+    return normalizeTextDecoration(record, { fontSize: fontPx, rootFontSize: rootPx, currentColor: baseColor });
+  }
+  return normalizeTextDecoration(source, { fontSize: fontPx, rootFontSize: rootPx, currentColor: baseColor });
 }
 
 export function cloneTextDecoration(record) {
@@ -1797,32 +1705,22 @@ export const DEFAULT_SELECTION_STYLE = Object.freeze({
 });
 
 function selectionColorValue(value, currentColor) {
-  try {
-    if (value === undefined || value === null) return null;
-    if (typeof value === 'string') {
-      const parsed = parseDecorationColorToken(value, currentColor);
-      return parsed === undefined ? null : parsed;
-    }
-    return normalizeColor4(value, null);
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-    return null;
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'string') {
+    const parsed = parseDecorationColorToken(value, currentColor);
+    return parsed === undefined ? null : parsed;
   }
+  return normalizeColor4(value, null);
 }
 
 export function cloneSelectionStyle(record) {
   if (!record || typeof record !== 'object' || Array.isArray(record) || ArrayBuffer.isView(record)) return null;
-  try {
-    const backgroundColor = record.backgroundColor !== undefined
-      ? selectionColorValue(record.backgroundColor, null)
-      : null;
-    const color = record.color !== undefined ? selectionColorValue(record.color, null) : null;
-    if (!backgroundColor && !color) return null;
-    return { backgroundColor, color };
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-    return null;
-  }
+  const backgroundColor = record.backgroundColor !== undefined
+    ? selectionColorValue(record.backgroundColor, null)
+    : null;
+  const color = record.color !== undefined ? selectionColorValue(record.color, null) : null;
+  if (!backgroundColor && !color) return null;
+  return { backgroundColor, color };
 }
 
 /**
@@ -1834,65 +1732,58 @@ export function cloneSelectionStyle(record) {
  * wrapper carrying `selectionStyle` / `'::selection'` / `selection`. Colors
  * accept CSS strings (via the kernel decoration color parser, `currentColor`
  * resolved through `options.currentColor`) and array/object RGBA forms.
- * Returns null when neither channel declares a usable color; hostile getters
- * degrade to null, while unbound value-core parsing or typed
- * `ValueCoreAdapterError` kernel faults throw (fail closed).
+ * Returns null when neither channel declares a usable color; getter and
+ * unbound value-core / `ValueCoreAdapterError` kernel faults throw (fail closed).
  */
 export function normalizeSelectionStyle(raw, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const currentColor = Array.isArray(opts.currentColor) ? opts.currentColor : null;
-  try {
-    if (raw === null || raw === undefined) return null;
-    if (typeof raw === 'string') {
-      const text = raw.trim();
-      if (!text) return null;
-      let backgroundColor = null;
-      let color = null;
-      let found = false;
-      for (const decl of text.split(';')) {
-        const idx = decl.indexOf(':');
-        if (idx < 0) continue;
-        const prop = decl.slice(0, idx).trim().toLowerCase();
-        const value = decl.slice(idx + 1).trim().replace(IMPORTANT_SUFFIX_I_RE, '').trim();
-        if (!value) continue;
-        if (prop === 'background-color' || prop === 'background') {
-          const parsed = selectionColorValue(value, currentColor);
-          if (parsed) { backgroundColor = parsed; found = true; }
-        } else if (prop === 'color') {
-          const parsed = selectionColorValue(value, currentColor);
-          if (parsed) { color = parsed; found = true; }
-        }
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'string') {
+    const text = raw.trim();
+    if (!text) return null;
+    let backgroundColor = null;
+    let color = null;
+    let found = false;
+    for (const decl of text.split(';')) {
+      const idx = decl.indexOf(':');
+      if (idx < 0) continue;
+      const prop = decl.slice(0, idx).trim().toLowerCase();
+      const value = decl.slice(idx + 1).trim().replace(IMPORTANT_SUFFIX_I_RE, '').trim();
+      if (!value) continue;
+      if (prop === 'background-color' || prop === 'background') {
+        const parsed = selectionColorValue(value, currentColor);
+        if (parsed) { backgroundColor = parsed; found = true; }
+      } else if (prop === 'color') {
+        const parsed = selectionColorValue(value, currentColor);
+        if (parsed) { color = parsed; found = true; }
       }
-      return found ? { backgroundColor, color } : null;
     }
-    if (typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) return null;
-    for (let k = 0; k < SELECTION_WRAP_KEYS.length; k += 1) {
-      const key = SELECTION_WRAP_KEYS[k];
-      let inner;
-      try { inner = raw[key]; } catch (_e) { continue; }
-      if (inner === undefined || inner === null || inner === raw) continue;
-      if (typeof inner !== 'string' && (typeof inner !== 'object' || Array.isArray(inner))) continue;
-      const nested = normalizeSelectionStyle(inner, { currentColor });
-      if (nested) return nested;
-    }
-    const bg1 = raw.backgroundColor;
-    const bg2 = raw['background-color'];
-    const bg3 = raw.background;
-    const bg4 = raw.selectionBackgroundColor;
-    const bg5 = raw.selectionBgColor;
-    const bg6 = raw.selectionBackground;
-    const bgRaw = firstDefined6(bg1, bg2, bg3, bg4, bg5, bg6);
-    const c1 = raw.color;
-    const c2 = raw.selectionColor;
-    const c3 = raw.foregroundColor;
-    const backgroundColor = selectionColorValue(bgRaw, currentColor);
-    const color = selectionColorValue(firstDefined3(c1, c2, c3), currentColor);
-    if (!backgroundColor && !color) return null;
-    return { backgroundColor, color };
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-    return null;
+    return found ? { backgroundColor, color } : null;
   }
+  if (typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) return null;
+  for (let k = 0; k < SELECTION_WRAP_KEYS.length; k += 1) {
+    const key = SELECTION_WRAP_KEYS[k];
+    const inner = raw[key];
+    if (inner === undefined || inner === null || inner === raw) continue;
+    if (typeof inner !== 'string' && (typeof inner !== 'object' || Array.isArray(inner))) continue;
+    const nested = normalizeSelectionStyle(inner, { currentColor });
+    if (nested) return nested;
+  }
+  const bg1 = raw.backgroundColor;
+  const bg2 = raw['background-color'];
+  const bg3 = raw.background;
+  const bg4 = raw.selectionBackgroundColor;
+  const bg5 = raw.selectionBgColor;
+  const bg6 = raw.selectionBackground;
+  const bgRaw = firstDefined6(bg1, bg2, bg3, bg4, bg5, bg6);
+  const c1 = raw.color;
+  const c2 = raw.selectionColor;
+  const c3 = raw.foregroundColor;
+  const backgroundColor = selectionColorValue(bgRaw, currentColor);
+  const color = selectionColorValue(firstDefined3(c1, c2, c3), currentColor);
+  if (!backgroundColor && !color) return null;
+  return { backgroundColor, color };
 }
 
 // M871: explicit selection channels on a style/extras source. Plain
@@ -1901,29 +1792,23 @@ export function normalizeSelectionStyle(raw, options = {}) {
 // records and the flat `selectionBackground*` / `selectionColor` spellings do.
 function selectionStyleFromFields(source, currentColor) {
   if (!source || typeof source !== 'object') return null;
-  try {
-    for (let k = 0; k < SELECTION_FIELD_KEYS.length; k += 1) {
-      const key = SELECTION_FIELD_KEYS[k];
-      let inner;
-      try { inner = source[key]; } catch (_e) { continue; }
-      if (inner === undefined || inner === null || inner === source) continue;
-      const nested = normalizeSelectionStyle(inner, { currentColor });
-      if (nested) return nested;
-    }
-    const bg1 = source.selectionBackgroundColor;
-    const bg2 = source.selectionBgColor;
-    const bg3 = source.selectionBackground;
-    const backgroundColor = selectionColorValue(
-      bg1 !== undefined && bg1 !== null ? bg1 : (bg2 !== undefined && bg2 !== null ? bg2 : (bg3 !== undefined && bg3 !== null ? bg3 : null)),
-      currentColor,
-    );
-    const color = selectionColorValue(source.selectionColor, currentColor);
-    if (!backgroundColor && !color) return null;
-    return { backgroundColor, color };
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-    return null;
+  for (let k = 0; k < SELECTION_FIELD_KEYS.length; k += 1) {
+    const key = SELECTION_FIELD_KEYS[k];
+    const inner = source[key];
+    if (inner === undefined || inner === null || inner === source) continue;
+    const nested = normalizeSelectionStyle(inner, { currentColor });
+    if (nested) return nested;
   }
+  const bg1 = source.selectionBackgroundColor;
+  const bg2 = source.selectionBgColor;
+  const bg3 = source.selectionBackground;
+  const backgroundColor = selectionColorValue(
+    bg1 !== undefined && bg1 !== null ? bg1 : (bg2 !== undefined && bg2 !== null ? bg2 : (bg3 !== undefined && bg3 !== null ? bg3 : null)),
+    currentColor,
+  );
+  const color = selectionColorValue(source.selectionColor, currentColor);
+  if (!backgroundColor && !color) return null;
+  return { backgroundColor, color };
 }
 
 // M871: resolve which of `raw`'s glyphs are selected. `raw.selection` carries
@@ -1941,38 +1826,34 @@ function selectionStyleFromFields(source, currentColor) {
 function selectionInfoOf(raw) {
   let flag = undefined;
   let range = null;
-  try {
-    if (!raw || typeof raw !== 'object') return { flag, range };
-    for (let k = 0; k < SELECTION_FLAG_KEYS.length; k += 1) {
-      const value = raw[SELECTION_FLAG_KEYS[k]];
-      if (value === undefined || value === null) continue;
-      if (value === true) { flag = true; break; }
-      if (value === false) { flag = false; break; }
-      if (typeof value === 'string') {
-        const t = value.trim().toLowerCase();
-        if (t === 'true') { flag = true; break; }
-        if (t === 'false') { flag = false; break; }
-      }
+  if (!raw || typeof raw !== 'object') return { flag, range };
+  for (let k = 0; k < SELECTION_FLAG_KEYS.length; k += 1) {
+    const value = raw[SELECTION_FLAG_KEYS[k]];
+    if (value === undefined || value === null) continue;
+    if (value === true) { flag = true; break; }
+    if (value === false) { flag = false; break; }
+    if (typeof value === 'string') {
+      const t = value.trim().toLowerCase();
+      if (t === 'true') { flag = true; break; }
+      if (t === 'false') { flag = false; break; }
     }
-    const r1 = raw.selectionRange;
-    const r2 = raw.selectedRange;
-    const r3 = raw.selection;
-    range = selectionRangeFromValue(r1 !== undefined && r1 !== null ? r1 : (r2 !== undefined && r2 !== null ? r2 : r3));
-    if (flag === undefined) {
-      const sel = r3;
-      if (sel === true) flag = true;
-      else if (sel === false) flag = false;
-      else if (typeof sel === 'string') {
-        const t = sel.trim().toLowerCase();
-        if (t === 'true') flag = true;
-        else if (t === 'false') flag = false;
-      }
-      if (flag === undefined && raw.state === 'selected') flag = true;
-    }
-    return { flag, range };
-  } catch (_e) {
-    return { flag, range };
   }
+  const r1 = raw.selectionRange;
+  const r2 = raw.selectedRange;
+  const r3 = raw.selection;
+  range = selectionRangeFromValue(r1 !== undefined && r1 !== null ? r1 : (r2 !== undefined && r2 !== null ? r2 : r3));
+  if (flag === undefined) {
+    const sel = r3;
+    if (sel === true) flag = true;
+    else if (sel === false) flag = false;
+    else if (typeof sel === 'string') {
+      const t = sel.trim().toLowerCase();
+      if (t === 'true') flag = true;
+      else if (t === 'false') flag = false;
+    }
+    if (flag === undefined && raw.state === 'selected') flag = true;
+  }
+  return { flag, range };
 }
 
 function selectionRangeEndpoint(value) {
@@ -1994,28 +1875,24 @@ function selectionRangeEndpoint(value) {
 // code-point indices over a run's glyphs. Backward ranges swap; empty,
 // negative-start or unparseable ranges return null.
 function selectionRangeFromValue(value) {
-  try {
-    if (!value || typeof value !== 'object') return null;
-    let startRaw;
-    let endRaw;
-    if (Array.isArray(value) || ArrayBuffer.isView(value)) {
-      if (value.length < 2) return null;
-      startRaw = value[0];
-      endRaw = value[1];
-    } else {
-      startRaw = firstDefined5(value.startOffset, value.start, value.from, value.begin, value.offsetStart);
-      endRaw = firstDefined4(value.endOffset, value.end, value.to, value.offsetEnd);
-      if (startRaw === undefined || endRaw === undefined) return null;
-    }
-    let start = selectionRangeEndpoint(startRaw);
-    let end = selectionRangeEndpoint(endRaw);
-    if (start === null || end === null || start < 0 || end < 0) return null;
-    if (end < start) { const swap = start; start = end; end = swap; }
-    if (!(end > start)) return null;
-    return { start, end };
-  } catch (_e) {
-    return null;
+  if (!value || typeof value !== 'object') return null;
+  let startRaw;
+  let endRaw;
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+    if (value.length < 2) return null;
+    startRaw = value[0];
+    endRaw = value[1];
+  } else {
+    startRaw = firstDefined5(value.startOffset, value.start, value.from, value.begin, value.offsetStart);
+    endRaw = firstDefined4(value.endOffset, value.end, value.to, value.offsetEnd);
+    if (startRaw === undefined || endRaw === undefined) return null;
   }
+  let start = selectionRangeEndpoint(startRaw);
+  let end = selectionRangeEndpoint(endRaw);
+  if (start === null || end === null || start < 0 || end < 0) return null;
+  if (end < start) { const swap = start; start = end; end = swap; }
+  if (!(end > start)) return null;
+  return { start, end };
 }
 
 // M871: resolve which of a run's glyphs are selected. Explicit per-glyph flags
@@ -2039,38 +1916,33 @@ export function selectionFlagsForRun(run, node) {
   if (anyFlag) return flags;
   let range = null;
   let wholeRun = false;
-  try {
-    const runInfo = selectionInfoOf(run);
-    const runRanges = [];
-    if (runInfo.range) runRanges.push(runInfo.range);
-    const selectionRangesRaw = run && run.selectionRanges;
-    if (Array.isArray(selectionRangesRaw)) {
-      for (let i = 0; i < selectionRangesRaw.length; i += 1) {
-        const parsed = selectionRangeFromValue(selectionRangesRaw[i]);
-        if (parsed) runRanges.push(parsed);
-      }
+  const runInfo = selectionInfoOf(run);
+  const runRanges = [];
+  if (runInfo.range) runRanges.push(runInfo.range);
+  const selectionRangesRaw = run && run.selectionRanges;
+  if (Array.isArray(selectionRangesRaw)) {
+    for (let i = 0; i < selectionRangesRaw.length; i += 1) {
+      const parsed = selectionRangeFromValue(selectionRangesRaw[i]);
+      if (parsed) runRanges.push(parsed);
     }
-    if (runRanges.length > 0) {
-      const outFlags = new Array(count);
-      for (let i = 0; i < count; i += 1) {
-        if (i in glyphs) outFlags[i] = false;
-      }
-      for (let r = 0; r < runRanges.length; r += 1) {
-        const one = runRanges[r];
-        const end = Math.min(one.end, count);
-        for (let i = Math.max(0, one.start); i < end; i += 1) outFlags[i] = true;
-      }
-      return outFlags;
+  }
+  if (runRanges.length > 0) {
+    const outFlags = new Array(count);
+    for (let i = 0; i < count; i += 1) {
+      if (i in glyphs) outFlags[i] = false;
     }
-    if (runInfo.flag === true) wholeRun = true;
-    else {
-      const nodeInfo = selectionInfoOf(node);
-      if (nodeInfo.range) range = nodeInfo.range;
-      else if (nodeInfo.flag === true) wholeRun = true;
+    for (let r = 0; r < runRanges.length; r += 1) {
+      const one = runRanges[r];
+      const end = Math.min(one.end, count);
+      for (let i = Math.max(0, one.start); i < end; i += 1) outFlags[i] = true;
     }
-  } catch (_e) {
-    range = null;
-    wholeRun = false;
+    return outFlags;
+  }
+  if (runInfo.flag === true) wholeRun = true;
+  else {
+    const nodeInfo = selectionInfoOf(node);
+    if (nodeInfo.range) range = nodeInfo.range;
+    else if (nodeInfo.flag === true) wholeRun = true;
   }
   if (wholeRun || !range) {
     const fillValue = wholeRun ? true : false;
@@ -2224,29 +2096,16 @@ export function cloneFilterState(state) {
 /**
  * Pure (M851): build the air-composite filter state for one normalized element
  * `filter` chain through `buildFilterState`. Returns null when the chain is
- * absent/empty, carries no paint work (identity-only / unsupported-only), or
- * the composite builder fails closed on hostile entries — the plan then keeps
- * the legacy `filter` chain metadata with no composite item. Never throws.
+ * absent/empty or carries no paint work (identity-only / unsupported-only).
+ * Hostile entry reads and composite builder faults propagate (ADR-037).
  */
 export function buildElementFilterState(chain) {
-  // M851 r2 (P2-B): the classification/adaptation reads run before the
-  // buildFilterState try/catch, so a throwing accessor or a Proxy entry would
-  // propagate out of here into paintBoxSurface/buildRenderPlan. Reading a
-  // hostile chain fails closed to null (legacy filter metadata only), exactly
-  // like the normalizeStyle hostile-read guards elsewhere in this module.
-  let hasPaintWork;
-  let functions;
-  try {
-    if (!Array.isArray(chain) || chain.length === 0) return null;
-    hasPaintWork = filterChainHasPaintWork(chain);
-    if (!hasPaintWork) return null;
-    functions = [];
-    for (const entry of chain) {
-      const fn = filterChainEntryToCompositeFunction(entry);
-      if (fn) functions.push(fn);
-    }
-  } catch (_hostileChainError) {
-    return null;
+  if (!Array.isArray(chain) || chain.length === 0) return null;
+  if (!filterChainHasPaintWork(chain)) return null;
+  const functions = [];
+  for (const entry of chain) {
+    const fn = filterChainEntryToCompositeFunction(entry);
+    if (fn) functions.push(fn);
   }
   if (!functions || functions.length === 0) return null;
   // `normalizeParsedFilter` inside buildFilterState spreads the functions
@@ -2259,16 +2118,11 @@ export function buildElementFilterState(chain) {
     if (fn.name === 'blur' && typeof fn.value === 'number' && fn.value > 0) blurPxSum += fn.value;
     if ((fn.name === 'drop-shadow' || fn.name === 'url') && !unsupported.includes(fn.name)) unsupported.push(fn.name);
   }
-  let state = null;
-  try {
-    state = buildFilterState({
-      functions,
-      blurPx: blurPxSum,
-      ...(unsupported.length > 0 ? { unsupported, supported: false } : {}),
-    });
-  } catch (_filterStateError) {
-    return null;
-  }
+  const state = buildFilterState({
+    functions,
+    blurPx: blurPxSum,
+    ...(unsupported.length > 0 ? { unsupported, supported: false } : {}),
+  });
   if (!state || typeof state !== 'object') return null;
   const steps = Array.isArray(state.steps) ? state.steps : [];
   const blurPx = typeof state.blurPx === 'number' && Number.isFinite(state.blurPx) && state.blurPx > 0
@@ -2288,27 +2142,17 @@ export function buildElementFilterState(chain) {
  * `{ width, color: { r, g, b, a } }` and runtime array-color/widthPx forms (colors
  * read through `normalizeColor4`, so string colors are rejected). Returns null for
  * non-objects, non-finite or non-positive widths, unparseable colors, and
- * fully transparent strokes; never throws on hostile getters. A missing color
+ * fully transparent strokes. Getter faults propagate (ADR-037). A missing color
  * stays null here (callers may fall back to the fill color).
  */
 export function normalizeTextStrokeRecord(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) return null;
-  let width = 0;
-  try {
-    const wRaw = raw.width;
-    const wVal = wRaw !== undefined ? wRaw : raw.widthPx;
-    width = typeof wVal === 'number' ? wVal : Number(wVal);
-  } catch (_e) {
-    return null;
-  }
+  const wRaw = raw.width;
+  const wVal = wRaw !== undefined ? wRaw : raw.widthPx;
+  const width = typeof wVal === 'number' ? wVal : Number(wVal);
   if (!(width > 0) || !Number.isFinite(width)) return null;
-  let color = null;
-  try {
-    const colorRaw = raw.color;
-    color = normalizeColor4(colorRaw !== undefined ? colorRaw : raw.strokeColor, null);
-  } catch (_e) {
-    return null;
-  }
+  const colorRaw = raw.color;
+  const color = normalizeColor4(colorRaw !== undefined ? colorRaw : raw.strokeColor, null);
   if (!color || color[3] <= 0) return null;
   return { width, color };
 }
@@ -2316,9 +2160,9 @@ export function normalizeTextStrokeRecord(raw) {
 /**
  * Pure: validate + clone one transform-origin token in any producer form it reaches the plan
  * (`{x, y, z}` resolver tokens, resolved pixel `{x, y}`, or `[ox, oy]` arrays; axis values may be
- * numbers or keyword/percentage/`px` strings). Returns null for absent/invalid/hostile input, so a
- * bogus origin degrades to the legacy zero origin slots. Unknown extra axes are dropped; a present
- * `z` is kept verbatim (2D paint ignores it).
+ * numbers or keyword/percentage/`px` strings). Returns null for absent/invalid tokens so a
+ * bogus origin degrades to the legacy zero origin slots; getter faults propagate. Unknown extra
+ * axes are dropped; a present `z` is kept verbatim (2D paint ignores it).
  */
 export function normalizeTransformOriginRecord(raw) {
   if (typeof raw === 'string') {
@@ -2358,22 +2202,18 @@ export function normalizeTransformOriginRecord(raw) {
   let x;
   let y;
   let z;
-  try {
-    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
-      if (raw.length === 0) return null;
-      x = raw[0];
-      y = raw.length > 1 ? raw[1] : undefined;
-      if (x === undefined && y === undefined) return null;
-      if (typeof x !== 'number' && typeof x !== 'string') return null;
-      if (y !== undefined && typeof y !== 'number' && typeof y !== 'string') return null;
-      return { x, y: y === undefined ? '50%' : y };
-    }
-    x = raw.x;
-    y = raw.y;
-    z = raw.z;
-  } catch (_e) {
-    return null;
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    if (raw.length === 0) return null;
+    x = raw[0];
+    y = raw.length > 1 ? raw[1] : undefined;
+    if (x === undefined && y === undefined) return null;
+    if (typeof x !== 'number' && typeof x !== 'string') return null;
+    if (y !== undefined && typeof y !== 'number' && typeof y !== 'string') return null;
+    return { x, y: y === undefined ? '50%' : y };
   }
+  x = raw.x;
+  y = raw.y;
+  z = raw.z;
   if (x === undefined && y === undefined && z === undefined) return null;
   if (x !== undefined && typeof x !== 'number' && typeof x !== 'string') return null;
   if (y !== undefined && typeof y !== 'number' && typeof y !== 'string') return null;
@@ -2550,21 +2390,13 @@ function mergeBoxExtrasFields(explicit, extras, options) {
   // the raw extras record the runtime clip-resolution provider stamps (cloned like textGradient).
   let resolvedClipPath = explicit.resolvedClipPath !== undefined ? explicit.resolvedClipPath : null;
   if (resolvedClipPath === null && extras && typeof extras === 'object' && !Array.isArray(extras)) {
-    try {
-      const rawResolved = extras.resolvedClipPath;
-      if (rawResolved && typeof rawResolved === 'object' && !Array.isArray(rawResolved)) resolvedClipPath = cloneExtraValue(rawResolved);
-    } catch (_resolvedClipError) {
-      resolvedClipPath = null;
-    }
+    const rawResolved = extras.resolvedClipPath;
+    if (rawResolved && typeof rawResolved === 'object' && !Array.isArray(rawResolved)) resolvedClipPath = cloneExtraValue(rawResolved);
   }
   let clipBox = explicit.clipBox !== undefined ? explicit.clipBox : null;
   if (clipBox === null && extras && typeof extras === 'object' && !Array.isArray(extras)) {
-    try {
-      const rawClipBox = extras.clipBox;
-      if (rawClipBox && typeof rawClipBox === 'object' && !Array.isArray(rawClipBox)) clipBox = cloneExtraValue(rawClipBox);
-    } catch (_clipBoxError) {
-      clipBox = null;
-    }
+    const rawClipBox = extras.clipBox;
+    if (rawClipBox && typeof rawClipBox === 'object' && !Array.isArray(rawClipBox)) clipBox = cloneExtraValue(rawClipBox);
   }
   if (!skipClipPath && (clipPath === null || resolvedClipPath === null)) { resolvedClipPath = null; clipBox = null; }
   let filter = explicit.filter !== undefined ? explicit.filter : null;
@@ -2627,34 +2459,19 @@ function mergeBoxExtrasFields(explicit, extras, options) {
   // and the decoration record is cloned so styles never alias provider records.
   let textOverflow = explicit.textOverflow !== undefined ? explicit.textOverflow : null;
   if (textOverflow === null && extras && typeof extras === 'object' && !Array.isArray(extras)) {
-    try {
-      textOverflow = textOverflowFromStyleFields(extras);
-    } catch (error) {
-      if (error instanceof ValueCoreAdapterError) throw error;
-      textOverflow = null;
-    }
+    textOverflow = textOverflowFromStyleFields(extras);
   }
   let textDecoration = explicit.textDecoration !== undefined ? explicit.textDecoration : null;
   if (textDecoration === null && extras && typeof extras === 'object' && !Array.isArray(extras)) {
-    try {
-      const fontSizeHint = explicit.fontSizeHint;
-      const hintColor = explicit.colorHint !== undefined ? explicit.colorHint : null;
-      textDecoration = textDecorationFromFields(extras, fontSizeHint, explicit.rootFontSizeHint, hintColor);
-    } catch (error) {
-      if (error instanceof ValueCoreAdapterError) throw error;
-      textDecoration = null;
-    }
+    const fontSizeHint = explicit.fontSizeHint;
+    const hintColor = explicit.colorHint !== undefined ? explicit.colorHint : null;
+    textDecoration = textDecorationFromFields(extras, fontSizeHint, explicit.rootFontSizeHint, hintColor);
   }
   // M871: `::selection` declaration rides the same explicit > extras merge
   // (read raw from extras — the normalized extras record has no slot for it).
   let selectionStyle = explicit.selectionStyle !== undefined ? explicit.selectionStyle : null;
   if (selectionStyle === null && extras && typeof extras === 'object' && !Array.isArray(extras)) {
-    try {
-      selectionStyle = selectionStyleFromFields(extras, null);
-    } catch (error) {
-      if (error instanceof ValueCoreAdapterError) throw error;
-      selectionStyle = null;
-    }
+    selectionStyle = selectionStyleFromFields(extras, null);
   }
   // M1474: mix-blend-mode / isolation fields ride the same explicit > extras
   // merge (the packed StyleRecord and strict BoxExtras record have no slot for
@@ -2809,37 +2626,21 @@ function normalizeNonNegativeSides4(value) {
 }
 
 function textShadowRefOf(s, shadowRef, sideTables) {
-  let fields = [];
-  try {
-    fields = normalizeTextShadowLayers(
-      s.textShadowRef !== undefined ? s.textShadowRef
-        : (s.textShadow !== undefined ? s.textShadow : s.textShadows),
-    );
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-    fields = [];
-  }
+  let fields = normalizeTextShadowLayers(
+    s.textShadowRef !== undefined ? s.textShadowRef
+      : (s.textShadow !== undefined ? s.textShadow : s.textShadows),
+  );
   if (fields.length === 0) {
-    try {
-      const grouped = resolveSideRef(sideTables, 'shadow', shadowRef);
-      if (grouped && Array.isArray(grouped.textShadow)) {
-        fields = normalizeTextShadowLayers(grouped.textShadow);
-      }
-    } catch (error) {
-      if (error instanceof ValueCoreAdapterError) throw error;
-      // keep explicit fields ([]) — hostile side tables degrade to none
+    const grouped = resolveSideRef(sideTables, 'shadow', shadowRef);
+    if (grouped && Array.isArray(grouped.textShadow)) {
+      fields = normalizeTextShadowLayers(grouped.textShadow);
     }
   }
   return fields;
 }
 
 function explicitSelectionStyle(s) {
-  try {
-    return selectionStyleFromFields(s, normalizeColor4(s.color !== undefined ? s.color : s.textColor, DEFAULT_COLOR));
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-    return null;
-  }
+  return selectionStyleFromFields(s, normalizeColor4(s.color !== undefined ? s.color : s.textColor, DEFAULT_COLOR));
 }
 
 function v2RecordWordsEqual(a, b) {
@@ -2860,21 +2661,13 @@ function mergeV2ClipGeometry(style, extras) {
   let resolvedClipPath = null;
   let clipBox = null;
   if (hasSymbolicClip && extras && typeof extras === 'object' && !Array.isArray(extras)) {
-    try {
-      const rawResolved = extras.resolvedClipPath;
-      if (rawResolved && typeof rawResolved === 'object' && !Array.isArray(rawResolved)) {
-        resolvedClipPath = cloneExtraValue(rawResolved);
-      }
-    } catch (_resolvedClipError) {
-      resolvedClipPath = null;
+    const rawResolved = extras.resolvedClipPath;
+    if (rawResolved && typeof rawResolved === 'object' && !Array.isArray(rawResolved)) {
+      resolvedClipPath = cloneExtraValue(rawResolved);
     }
-    try {
-      const rawClipBox = extras.clipBox;
-      if (rawClipBox && typeof rawClipBox === 'object' && !Array.isArray(rawClipBox)) {
-        clipBox = cloneExtraValue(rawClipBox);
-      }
-    } catch (_clipBoxError) {
-      clipBox = null;
+    const rawClipBox = extras.clipBox;
+    if (rawClipBox && typeof rawClipBox === 'object' && !Array.isArray(rawClipBox)) {
+      clipBox = cloneExtraValue(rawClipBox);
     }
     if (resolvedClipPath === null) clipBox = null;
   }
@@ -2893,37 +2686,21 @@ export function mergeV2HostExtrasFields(style, extras, words) {
   const textExtrasRef = wordsOk && SIDE_TABLE_REF_WORD.textExtras !== undefined ? (words[SIDE_TABLE_REF_WORD.textExtras] >>> 0) : 0;
   const clipShapesRef = wordsOk && SIDE_TABLE_REF_WORD.clipShapes !== undefined ? (words[SIDE_TABLE_REF_WORD.clipShapes] >>> 0) : 0;
   if (style.textDecoration == null) {
-    try {
-      const fontSizeHint = Math.max(1, finiteOr(style.fontSize, 16));
-      const hintColor = Array.isArray(style.color) ? style.color : null;
-      const decoded = textDecorationFromFields(extras, fontSizeHint, DEFAULT_ROOT_FONT_SIZE, hintColor);
-      if (decoded !== null && decoded !== undefined) style.textDecoration = decoded;
-    } catch (error) {
-      if (error instanceof ValueCoreAdapterError) throw error;
-      // Keep the v2 default when extras textDecoration cannot be normalized.
-    }
+    const fontSizeHint = Math.max(1, finiteOr(style.fontSize, 16));
+    const hintColor = Array.isArray(style.color) ? style.color : null;
+    const decoded = textDecorationFromFields(extras, fontSizeHint, DEFAULT_ROOT_FONT_SIZE, hintColor);
+    if (decoded !== null && decoded !== undefined) style.textDecoration = decoded;
   }
   if (style.selectionStyle == null) {
-    try {
-      const decoded = selectionStyleFromFields(extras, null);
-      if (decoded !== null && decoded !== undefined) style.selectionStyle = decoded;
-    } catch (error) {
-      if (error instanceof ValueCoreAdapterError) throw error;
-      // Keep the v2 default when extras selectionStyle cannot be normalized.
-    }
+    const decoded = selectionStyleFromFields(extras, null);
+    if (decoded !== null && decoded !== undefined) style.selectionStyle = decoded;
   }
   const needFilter = filterRef === 0 && (!Array.isArray(style.filter) || style.filter.length === 0);
   const needBackdrop = backdropRef === 0 && (!Array.isArray(style.backdropFilter) || style.backdropFilter.length === 0);
   const needStroke = textExtrasRef === 0 && (style.textStroke === null || style.textStroke === undefined);
   const needClip = clipShapesRef === 0 && (style.clipPath === null || style.clipPath === undefined);
   if (needFilter || needBackdrop || needStroke || needClip) {
-    let box = null;
-    try {
-      box = normalizeBoxExtras(extras);
-    } catch (error) {
-      if (error instanceof ValueCoreAdapterError) throw error;
-      box = null;
-    }
+    const box = normalizeBoxExtras(extras);
     if (box) {
       if (needFilter && Array.isArray(box.filter) && box.filter.length > 0) style.filter = box.filter;
       if (needBackdrop && Array.isArray(box.backdropFilter) && box.backdropFilter.length > 0) {
@@ -3374,11 +3151,7 @@ export function truncateRunGlyphs(run, rightEdge, resolveEllipsis, ellipsisText)
   const getEllipsis = () => {
     if (!ellipsisResolved) {
       ellipsisResolved = true;
-      try {
-        ellipsisInfo = typeof resolveEllipsis === 'function' ? resolveEllipsis() : null;
-      } catch (_ellipsisError) {
-        ellipsisInfo = null;
-      }
+      ellipsisInfo = typeof resolveEllipsis === 'function' ? resolveEllipsis() : null;
     }
     return ellipsisInfo;
   };
@@ -3612,21 +3385,16 @@ export function textDecorationBars(record, glyphs, fontSize) {
 const NONE_DECORATION = Object.freeze({ lines: Object.freeze([]) });
 
 export function resolveDecorationForPaint(rawValue, styleRecord, fontSize, rootFontSize, fallbackColor, inheritedRecord) {
-  try {
-    if (rawValue !== undefined) {
-      return normalizeTextDecoration(rawValue, { fontSize, rootFontSize, currentColor: fallbackColor }) || NONE_DECORATION;
+  if (rawValue !== undefined) {
+    return normalizeTextDecoration(rawValue, { fontSize, rootFontSize, currentColor: fallbackColor }) || NONE_DECORATION;
+  }
+  const fromStyle = cloneTextDecoration(styleRecord);
+  if (fromStyle) {
+    const meta = decorationMetaOf(fromStyle);
+    if (!meta || !Array.isArray(meta.originColor)) {
+      return withDecorationMeta(fromStyle, { ...(meta || {}), originColor: Array.isArray(fallbackColor) ? fallbackColor.slice(0, 4) : null });
     }
-    const fromStyle = cloneTextDecoration(styleRecord);
-    if (fromStyle) {
-      const meta = decorationMetaOf(fromStyle);
-      if (!meta || !Array.isArray(meta.originColor)) {
-        return withDecorationMeta(fromStyle, { ...(meta || {}), originColor: Array.isArray(fallbackColor) ? fallbackColor.slice(0, 4) : null });
-      }
-      return fromStyle;
-    }
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-    return cloneTextDecoration(inheritedRecord);
+    return fromStyle;
   }
   return cloneTextDecoration(inheritedRecord);
 }
@@ -3649,19 +3417,15 @@ function codePointLength(text) {
 // Returns undefined when the record declares nothing (fall through to the style record).
 function textDecorationSourceValue(raw) {
   if (!raw || typeof raw !== 'object') return undefined;
-  try {
-    if (raw.textDecoration !== undefined && raw.textDecoration !== null) return raw.textDecoration;
-    if (raw['text-decoration'] !== undefined && raw['text-decoration'] !== null) return raw['text-decoration'];
-    if (Array.isArray(raw.lines) && raw.lines.length > 0) return raw;
-    if (raw.textDecorationLine !== undefined || raw['text-decoration-line'] !== undefined
-      || raw.textDecorationStyle !== undefined || raw['text-decoration-style'] !== undefined
-      || raw.textDecorationColor !== undefined || raw['text-decoration-color'] !== undefined
-      || raw.textDecorationThickness !== undefined || raw['text-decoration-thickness'] !== undefined
-      || raw.textUnderlineOffset !== undefined || raw['text-underline-offset'] !== undefined) {
-      return raw;
-    }
-  } catch (_e) {
-    return undefined;
+  if (raw.textDecoration !== undefined && raw.textDecoration !== null) return raw.textDecoration;
+  if (raw['text-decoration'] !== undefined && raw['text-decoration'] !== null) return raw['text-decoration'];
+  if (Array.isArray(raw.lines) && raw.lines.length > 0) return raw;
+  if (raw.textDecorationLine !== undefined || raw['text-decoration-line'] !== undefined
+    || raw.textDecorationStyle !== undefined || raw['text-decoration-style'] !== undefined
+    || raw.textDecorationColor !== undefined || raw['text-decoration-color'] !== undefined
+    || raw.textDecorationThickness !== undefined || raw['text-decoration-thickness'] !== undefined
+    || raw.textUnderlineOffset !== undefined || raw['text-underline-offset'] !== undefined) {
+    return raw;
   }
   return undefined;
 }
@@ -3672,30 +3436,26 @@ function selectionFlagOf(raw) {
   // A range-shaped `selection` (array/range record) yields no flag here — it
   // is applied as a run/node range, never as a per-glyph truth.
   if (!raw || typeof raw !== 'object') return undefined;
-  try {
-    for (let k = 0; k < SELECTION_FLAG_KEYS.length; k += 1) {
-      const value = raw[SELECTION_FLAG_KEYS[k]];
-      if (value === undefined || value === null) continue;
-      if (value === true) return true;
-      if (value === false) return false;
-      if (typeof value === 'string') {
-        const t = value.trim().toLowerCase();
-        if (t === 'true') return true;
-        if (t === 'false') return false;
-      }
-    }
-    const sel = raw.selection;
-    if (sel === true) return true;
-    if (sel === false) return false;
-    if (typeof sel === 'string') {
-      const t = sel.trim().toLowerCase();
+  for (let k = 0; k < SELECTION_FLAG_KEYS.length; k += 1) {
+    const value = raw[SELECTION_FLAG_KEYS[k]];
+    if (value === undefined || value === null) continue;
+    if (value === true) return true;
+    if (value === false) return false;
+    if (typeof value === 'string') {
+      const t = value.trim().toLowerCase();
       if (t === 'true') return true;
       if (t === 'false') return false;
     }
-    if (raw.state === 'selected') return true;
-  } catch (_e) {
-    return undefined;
   }
+  const sel = raw.selection;
+  if (sel === true) return true;
+  if (sel === false) return false;
+  if (typeof sel === 'string') {
+    const t = sel.trim().toLowerCase();
+    if (t === 'true') return true;
+    if (t === 'false') return false;
+  }
+  if (raw.state === 'selected') return true;
   return undefined;
 }
 
