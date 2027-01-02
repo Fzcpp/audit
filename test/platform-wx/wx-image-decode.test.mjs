@@ -634,6 +634,70 @@ test('custom timeoutMs is honored and timeoutMs:0 disables timer scheduling', as
   assert.deepEqual(delays, [25]);
 });
 
+test('timer scheduling and image.src assignment failures reject with wrapped cause and clear timer state', async () => {
+  const scheduleErr = new Error('setTimeout unavailable');
+  const cleared = [];
+  const scheduleFail = createMockWxImage(() => {});
+  await assert.rejects(
+    () => decodeWxImage(scheduleFail.wx, 'sched.png', {
+      timeoutMs: 50,
+      setTimeout() { throw scheduleErr; },
+      clearTimeout(id) { cleared.push(id); },
+    }),
+    (err) => err instanceof WxImageDecodeError
+      && err.code === WX_IMAGE_DECODE_ERROR_CODES.TIMEOUT
+      && err.cause === scheduleErr,
+  );
+  assert.deepEqual(scheduleFail.srcs, []);
+  assert.deepEqual(cleared, []);
+
+  const clearedAfterSrc = [];
+  const srcErr = new Error('src setter boom');
+  const srcFailWx = {
+    createImage() {
+      return {
+        set src(value) { throw srcErr; },
+      };
+    },
+  };
+  await assert.rejects(
+    () => decodeWxImage(srcFailWx, 'bad-src.png', {
+      timeoutMs: 50,
+      setTimeout() { return 77; },
+      clearTimeout(id) { clearedAfterSrc.push(id); },
+    }),
+    (err) => err instanceof WxImageDecodeError
+      && err.code === WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED
+      && err.cause === srcErr,
+  );
+  assert.deepEqual(clearedAfterSrc, [77]);
+});
+
+test('dimension getter and clearTimeout failures reject without unhandled exceptions', async () => {
+  const getterErr = new Error('naturalWidth getter boom');
+  const getterFail = createMockWxImage((img) => {
+    img.complete = true;
+    Object.defineProperty(img, 'naturalWidth', {
+      get() { throw getterErr; },
+    });
+  });
+  await assert.rejects(
+    () => decodeWxImage(getterFail.wx, 'getter.png', { timeoutMs: 0 }),
+    (err) => err === getterErr,
+  );
+
+  const clearErr = new Error('clearTimeout boom');
+  const clearFail = createMockWxImage(loadOnNextTick(8, 8));
+  await assert.rejects(
+    () => decodeWxImage(clearFail.wx, 'clear.png', {
+      timeoutMs: 100,
+      setTimeout() { return 5; },
+      clearTimeout() { throw clearErr; },
+    }),
+    (err) => err === clearErr,
+  );
+});
+
 test('synchronous complete flag or dimensions resolve on the next microtask (double-resolve guarded)', async () => {
   const syncComplete = createMockWxImage((img) => {
     img.complete = true;

@@ -501,7 +501,6 @@ async function loadWxImage(wx, src, options) {
     );
   }
   return new Promise((resolve, reject) => {
-
     let settled = false;
     let timerId = null;
     const clearTimer = () => {
@@ -511,24 +510,26 @@ async function loadWxImage(wx, src, options) {
       const clearFn = pickClearTimeout(options);
       if (clearFn) clearFn(id);
     };
-    const finishResolve = () => {
-      if (settled) return;
-      settled = true;
-      try {
-        clearTimer();
-        resolve(normalizeImageResult(image, src));
-      } catch (err) {
-        reject(err);
-      }
-    };
-    const finishReject = (err) => {
-      if (settled) return;
-      settled = true;
+    const settleReject = (err) => {
       try {
         clearTimer();
       } finally {
         reject(err);
       }
+    };
+    const finishResolve = () => {
+      if (settled) return;
+      settled = true;
+      void (async () => {
+        const result = normalizeImageResult(image, src);
+        clearTimer();
+        resolve(result);
+      })().catch(settleReject);
+    };
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      settleReject(err);
     };
 
     image.onload = () => finishResolve();
@@ -540,56 +541,53 @@ async function loadWxImage(wx, src, options) {
       ));
     };
 
-    const timeoutMs = resolveTimeoutMs(options.timeoutMs);
-    if (timeoutMs !== null) {
-      const setFn = pickSetTimeout(options);
-      if (setFn) {
-        try {
-          timerId = setFn(() => {
+    const start = async () => {
+      const timeoutMs = resolveTimeoutMs(options.timeoutMs);
+      if (timeoutMs !== null) {
+        const setFn = pickSetTimeout(options);
+        if (setFn) {
+          try {
+            timerId = setFn(() => {
+              timerId = null;
+              finishReject(new WxImageDecodeError(
+                `decodeWxImage: timed out after ${timeoutMs}ms waiting for image load (${describeSrc(src)})`,
+                WX_IMAGE_DECODE_ERROR_CODES.TIMEOUT,
+                new Error(`wx image decode timeout after ${timeoutMs}ms`),
+              ));
+            }, timeoutMs);
+            if (timerId && typeof timerId === 'object' && typeof timerId.unref === 'function') {
+              timerId.unref();
+            }
+          } catch (err) {
             timerId = null;
-            finishReject(new WxImageDecodeError(
-              `decodeWxImage: timed out after ${timeoutMs}ms waiting for image load (${describeSrc(src)})`,
+            throw new WxImageDecodeError(
+              `decodeWxImage: scheduling decode timeout failed: ${describeError(err)}`,
               WX_IMAGE_DECODE_ERROR_CODES.TIMEOUT,
-              new Error(`wx image decode timeout after ${timeoutMs}ms`),
-            ));
-          }, timeoutMs);
-          if (timerId && typeof timerId === 'object' && typeof timerId.unref === 'function') {
-            timerId.unref();
+              err,
+            );
           }
-        } catch (err) {
-          timerId = null;
-          finishReject(new WxImageDecodeError(
-            `decodeWxImage: scheduling decode timeout failed: ${describeError(err)}`,
-            WX_IMAGE_DECODE_ERROR_CODES.TIMEOUT,
-            err,
-          ));
-          return;
         }
       }
-    }
 
-    try {
-      image.src = src;
-    } catch (err) {
-      finishReject(new WxImageDecodeError(
-        `decodeWxImage: assigning image.src failed for ${describeSrc(src)}: ${describeError(err)}`,
-        WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
-        err,
-      ));
-      return;
-    }
-
-    // Some wx hosts/mocks report completion synchronously (complete flag or
-    // dimensions present right after src assignment, with no onload event).
-    // Resolve on the next microtask once; finishResolve is double-resolve guarded.
-    Promise.resolve().then(() => {
-      if (settled) return;
       try {
-        if (image.complete === true || hasSynchronousDimensions(image)) finishResolve();
+        image.src = src;
       } catch (err) {
-        finishReject(err);
+        throw new WxImageDecodeError(
+          `decodeWxImage: assigning image.src failed for ${describeSrc(src)}: ${describeError(err)}`,
+          WX_IMAGE_DECODE_ERROR_CODES.LOAD_FAILED,
+          err,
+        );
       }
-    });
+
+      // Some wx hosts/mocks report completion synchronously (complete flag or
+      // dimensions present right after src assignment, with no onload event).
+      // Resolve on the next microtask once; finishResolve is double-resolve guarded.
+      await Promise.resolve();
+      if (settled) return;
+      if (image.complete === true || hasSynchronousDimensions(image)) finishResolve();
+    };
+
+    void start().catch(finishReject);
   });
 }
 
