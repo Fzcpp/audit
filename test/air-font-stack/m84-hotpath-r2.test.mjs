@@ -35,8 +35,9 @@ test('M84 parse bulk runs keep exact quoted/unquoted semantics', () => {
   const longIdent = 'A'.repeat(64);
   assert.deepEqual(parseFontFamilyList(`"${longQuoted}", Arial`), [longQuoted, 'Arial']);
   assert.deepEqual(parseFontFamilyList(`${longIdent}, Arial`), [longIdent, 'Arial']);
-  // Errors still fail closed at the same class of input.
-  for (const bad of ['"unterminated', 'Arial,', '', '9lives, Arial', '"a\nb"', 'Arial,,Segoe']) {
+  // EOF auto-closes unclosed strings per CSS Syntax; other errors still fail closed.
+  assert.deepEqual(parseFontFamilyList('"unterminated'), ['unterminated']);
+  for (const bad of ['Arial,', '', '9lives, Arial', '"a\nb"', 'Arial,,Segoe']) {
     assert.throws(
       () => parseFontFamilyList(bad),
       (err) => err instanceof FontStackError && err.code === FONT_STACK_ERROR.INVALID_CSS_VALUE,

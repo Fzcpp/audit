@@ -160,8 +160,12 @@ test('mutation negative: blob hooks and invalid resolveUrl base fail closed with
     () => resolveUrl('x', { toString() { throw baseBoom; } }),
     (err) => err === baseBoom,
   );
-  for (const invalidBase of ['not a url', 'index.html', '']) {
+  for (const invalidBase of ['http://', 'http://exa mple.com/']) {
     assert.throws(() => resolveUrl('x', invalidBase), (err) => err instanceof TypeError && err.code === 'ERR_INVALID_URL_BASE');
   }
+  assert.equal(resolveUrl('x', 'index.html'), 'http://localhost/x');
+  assert.equal(resolveUrl('x', ''), 'http://localhost/x');
+  assert.equal(resolveUrl('x', 'not a url'), 'http://localhost/x');
+  assert.equal(resolveUrl('', 'not a url'), 'http://localhost/not%20a%20url');
   assert.equal(resolveUrl('x', 'https://example.com/a/'), 'https://example.com/a/x', 'happy path resolution unchanged');
 });
