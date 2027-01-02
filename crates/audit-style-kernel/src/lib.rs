@@ -45,7 +45,7 @@ use apr1::{decode_apr1, Apr1Error};
 use cascade::{
     header_key, node_fingerprints, resolve_all_full_with_index,
     resolve_dirty_with_cache_with_index, rule_table_has_attr_selector,
-    stable_parent_fingerprints, ResolveCache, ResolveOutput,
+    stable_parent_fingerprints, DirtyScratch, ResolveCache, ResolveOutput,
 };
 use selector::SelectorIndex;
 use side_tables::SideTables;
@@ -65,6 +65,7 @@ pub struct KernelSession {
     /// dirty-subset path; validated against the tree header and per-node
     /// input fingerprints on every use and cleared on rule registration.
     dirty_cache: Option<ResolveCache>,
+    dirty_scratch: DirtyScratch,
     rules_epoch: u64,
     cached_selector_index: Option<(u64, SelectorIndex)>,
     /// Non-canonical UST1 v1 side-table stream stored as little-endian `u32`
@@ -209,7 +210,14 @@ impl KernelSession {
         let mut incremental = None;
         if let Some(dirty) = hint.as_deref() {
             if let Some(cache) = self.dirty_cache.take() {
-                incremental = resolve_dirty_with_cache_with_index(table, tree, cache, dirty, index);
+                incremental = resolve_dirty_with_cache_with_index(
+                    table,
+                    tree,
+                    cache,
+                    dirty,
+                    index,
+                    &mut self.dirty_scratch,
+                );
             }
         }
         let (out, matched_per_node, entries) = match incremental {
@@ -1522,5 +1530,165 @@ mod dirty_subset_tests {
         // Parallel session's own cache is completely independent.
         assert_eq!(fresh_r1.rules.as_ref().unwrap().rules.len(), 2);
         assert_eq!(session.rules.as_ref().unwrap().rules.len(), 3);
+    }
+
+    #[test]
+    fn dirty_scratch_reuses_allocations_and_isolates_residue() {
+        use crate::cascade::{write_node_fingerprints, write_stable_parent_fingerprints};
+
+        let r1 = table_of(&[
+            class_rule("parent", "color", "#010203", 0.0),
+            class_rule("child", "font-size", "12px", 1.0),
+            class_rule("parent", "margin-top", "4px", 2.0),
+        ]);
+        let tree_v1 = margin_tree(&[
+            (0, "DIV", "parent", vec![("margin-top", "2px", false)]),
+            (1, "DIV", "child", vec![("color", "#111111", false)]),
+            (2, "SPAN", "child", vec![]),
+        ]);
+        let tree_v2 = margin_tree(&[
+            (0, "DIV", "parent", vec![("margin-top", "30px", false), ("color", "#445566", false)]),
+            (1, "DIV", "child", vec![("color", "#222222", false)]),
+            (2, "SPAN", "child", vec![]),
+        ]);
+        let tree_small = margin_tree(&[(0, "DIV", "parent", vec![])]);
+
+        let t1 = crate::tree::decode_tree(&tree_v1).expect("decode t1");
+        let ts = crate::tree::decode_tree(&tree_small).expect("decode ts");
+        let table = crate::apr1::decode_apr1(&r1).expect("decode rules");
+
+        let mut dirty_fp = vec![u64::MAX; 64];
+        let fp_cap = dirty_fp.capacity();
+        write_node_fingerprints(&t1, &mut dirty_fp);
+        assert_eq!(dirty_fp, node_fingerprints(&t1));
+        assert_eq!(dirty_fp.capacity(), fp_cap);
+        write_node_fingerprints(&ts, &mut dirty_fp);
+        assert_eq!(dirty_fp, node_fingerprints(&ts));
+        assert_eq!(dirty_fp.len(), ts.nodes.len());
+        assert_eq!(dirty_fp.capacity(), fp_cap);
+
+        let mut dirty_stable = vec![u64::MAX; 64];
+        let stable_cap = dirty_stable.capacity();
+        write_stable_parent_fingerprints(&t1, false, &mut dirty_stable);
+        assert_eq!(dirty_stable, stable_parent_fingerprints(&t1, false));
+        assert_eq!(dirty_stable.capacity(), stable_cap);
+        write_stable_parent_fingerprints(&ts, false, &mut dirty_stable);
+        assert_eq!(dirty_stable, stable_parent_fingerprints(&ts, false));
+        assert_eq!(dirty_stable.capacity(), stable_cap);
+
+        let mut session = KernelSession::default();
+        session.register_rules(&r1).expect("register R1");
+        session.set_tree(&tree_v1).expect("set tree v1");
+        assert_eq!(session.resolve(), STATUS_OK);
+
+        let scratch_ptrs = |s: &KernelSession| {
+            (
+                s.dirty_scratch.current_fp.as_ptr() as usize,
+                s.dirty_scratch.current_stable.as_ptr() as usize,
+                s.dirty_scratch.self_seed.as_ptr() as usize,
+                s.dirty_scratch.invalid.as_ptr() as usize,
+                s.dirty_scratch.propagate.as_ptr() as usize,
+            )
+        };
+
+        let mut first_dirty_ptrs = None;
+        for round in 0..12u32 {
+            let use_t2 = round % 3 != 0;
+            let tree_bytes = if use_t2 { &tree_v2 } else { &tree_v1 };
+            session.set_tree(tree_bytes).expect("set tree");
+            let hint = match round % 4 {
+                0 => Some(Vec::new()),
+                1 => Some(vec![1]),
+                2 => Some(vec![0, 1, 2, 1]),
+                _ => Some(vec![2, 0]),
+            };
+            assert_eq!(session.resolve_with_hint(hint), STATUS_OK);
+            let ptrs = scratch_ptrs(&session);
+            assert_ne!(ptrs.0, 0, "scratch buffers allocated");
+            if let Some(expected_ptrs) = first_dirty_ptrs {
+                assert_eq!(ptrs, expected_ptrs, "round {round} must reuse scratch buffers");
+            } else {
+                first_dirty_ptrs = Some(ptrs);
+            }
+            assert_eq!(session.dirty_scratch.current_fp.len(), t1.nodes.len());
+            assert_eq!(session.dirty_scratch.self_seed.len(), t1.nodes.len());
+            assert_eq!(session.dirty_scratch.invalid.len(), t1.nodes.len());
+            assert_eq!(session.dirty_scratch.propagate.len(), t1.nodes.len());
+
+            let mut fresh = KernelSession::default();
+            fresh.register_rules(&r1).expect("fresh rules");
+            fresh.set_tree(tree_bytes).expect("fresh tree");
+            assert_eq!(fresh.resolve(), STATUS_OK);
+            assert_eq!(session.records(), fresh.records(), "round {round} records");
+            assert_eq!(session.errors(), fresh.errors(), "round {round} errors");
+            assert_eq!(session.side_bytes_le(), fresh.side_bytes_le(), "round {round} side bytes");
+        }
+
+        let ptrs_before_small = scratch_ptrs(&session);
+        session.set_tree(&tree_small).expect("set small tree");
+        assert_eq!(session.resolve_with_hint(Some(vec![0])), STATUS_OK);
+        assert_eq!(session.dirty_scratch.self_seed.len(), t1.nodes.len());
+        assert_eq!(scratch_ptrs(&session), ptrs_before_small, "header-mismatch fallback leaves buffers allocated");
+
+        let mut table_scratch = DirtyScratch {
+            current_fp: vec![u64::MAX; 32],
+            current_stable: vec![u64::MAX; 32],
+            self_seed: vec![true; 32],
+            invalid: vec![true; 32],
+            propagate: vec![true; 32],
+        };
+        let table_ptrs = (
+            table_scratch.current_fp.as_ptr() as usize,
+            table_scratch.current_stable.as_ptr() as usize,
+            table_scratch.self_seed.as_ptr() as usize,
+            table_scratch.invalid.as_ptr() as usize,
+            table_scratch.propagate.as_ptr() as usize,
+        );
+        let make_cache = |fp_override: Option<Vec<u64>>| {
+            let (_, matched, entries) = resolve_all_full(&table, &t1);
+            ResolveCache {
+                header: header_key(&t1),
+                node_fp: fp_override.unwrap_or_else(|| node_fingerprints(&t1)),
+                stable_fp: stable_parent_fingerprints(&t1, false),
+                matched,
+                entries,
+            }
+        };
+        assert!(crate::cascade::resolve_dirty_with_cache_with_index(
+            &table,
+            &t1,
+            make_cache(Some(vec![0; t1.nodes.len() - 1])),
+            &[1],
+            &SelectorIndex::build(&table),
+            &mut table_scratch,
+        ).is_none(), "node_fp length mismatch must fall back");
+        assert!(crate::cascade::resolve_dirty_with_cache_with_index(
+            &table,
+            &t1,
+            make_cache(None),
+            &[],
+            &SelectorIndex::build(&table),
+            &mut table_scratch,
+        ).is_some(), "poisoned scratch contents must not affect clean cache");
+        assert_eq!(
+            (
+                table_scratch.current_fp.as_ptr() as usize,
+                table_scratch.current_stable.as_ptr() as usize,
+                table_scratch.self_seed.as_ptr() as usize,
+                table_scratch.invalid.as_ptr() as usize,
+                table_scratch.propagate.as_ptr() as usize,
+            ),
+            table_ptrs,
+            "preallocated large scratch buffers reused without realloc",
+        );
+
+        session.set_tree(&tree_v1).expect("set v1 after shrink");
+        assert_eq!(session.resolve_with_hint(Some(vec![0, 1, 2])), STATUS_OK);
+        let mut fresh = KernelSession::default();
+        fresh.register_rules(&r1).expect("fresh rules 2");
+        fresh.set_tree(&tree_v1).expect("fresh tree 2");
+        assert_eq!(fresh.resolve(), STATUS_OK);
+        assert_eq!(session.records(), fresh.records());
+        assert_eq!(session.side_bytes_le(), fresh.side_bytes_le());
     }
 }
