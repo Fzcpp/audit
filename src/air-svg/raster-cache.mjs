@@ -113,55 +113,40 @@ function normalizeExplicitDim(value, label) {
 }
 
 function safeRead(obj, key) {
-  try { return obj ? obj[key] : undefined; } catch { return undefined; }
+  return obj ? obj[key] : undefined;
 }
 
 function safeMessageOf(err) {
-  try {
-    return err && err.message ? String(err.message) : String(err);
-  } catch {
-    return 'unknown error';
-  }
+  return err && typeof err.message === 'string' ? err.message : String(err);
 }
 
 function viewBoxSize(node) {
   let vb = null;
   const getAttribute = safeRead(node, 'getAttribute');
   if (typeof getAttribute === 'function') {
-    try { vb = getAttribute.call(node, 'viewBox') ?? getAttribute.call(node, 'viewbox'); }
-    catch { vb = null; }
+    vb = getAttribute.call(node, 'viewBox') ?? getAttribute.call(node, 'viewbox');
   }
   if (typeof vb !== 'string') {
-    // M1123: hostile duck-typed nodes may throw on `_attrs`/`attributes`
-    // reads, on Map iteration, or on String(key) coercion; degrade to
-    // the next channel / no viewBox instead of propagating (mirrors the
-    // serialize.mjs attrEntries never-throws contract), so a hostile
-    // node can neither crash rasterize sizing nor mask a usable
-    // fallback channel.
+    // ADR-037: attribute channel reads, Map lookups/iteration, pair
+    // destructuring and key coercion propagate their errors fail-closed
+    // instead of degrading to another channel or an absent viewBox.
+    // Nullish getAttribute return is normal attribute absence.
     const mapOf = (key) => {
       const v = safeRead(node, key);
       return v instanceof Map ? v : null;
     };
-    let entries = [];
     const attrsMap = mapOf('_attrs');
     const fallbackMap = attrsMap ? null : mapOf('attributes');
     const map = attrsMap ?? fallbackMap;
     if (map) {
-      // M22 hot-path: iterate the Map directly — the [...entries()] copy
-      // allocated a pair array for every node on every rasterize.
       let fastHit = false;
-      try {
-        if (map.get('viewBox') !== undefined) { vb = map.get('viewBox'); fastHit = true; }
-        else if (map.has('viewbox')) { vb = map.get('viewbox'); fastHit = true; }
-      } catch { fastHit = false; }
+      if (map.get('viewBox') !== undefined) { vb = map.get('viewBox'); fastHit = true; }
+      else if (map.has('viewbox')) { vb = map.get('viewbox'); fastHit = true; }
       if (!fastHit) {
-        try { entries = [...map.entries()]; } catch { entries = []; }
+        const entries = [...map.entries()];
         for (const pair of entries) {
-          let k;
-          let v;
-          try { [k, v] = pair; } catch { continue; }
-          let ks;
-          try { ks = String(k).toLowerCase(); } catch { continue; }
+          const [k, v] = pair;
+          const ks = String(k).toLowerCase();
           if (ks === 'viewbox') { vb = v; break; }
         }
       }
@@ -176,10 +161,8 @@ function viewBoxSize(node) {
 function attrDim(node, name) {
   const getAttribute = safeRead(node, 'getAttribute');
   if (typeof getAttribute === 'function') {
-    try {
-      const v = getAttribute.call(node, name);
-      if (typeof v === 'string' && v.trim()) return v.trim();
-    } catch { /* fall through */ }
+    const v = getAttribute.call(node, name);
+    if (typeof v === 'string' && v.trim()) return v.trim();
   }
   return null;
 }
@@ -282,16 +265,16 @@ function normalizeCacheMaxEntries(value) {
 }
 
 export function createSvgRasterCache(options = {}) {
-  // M1123: a throwing `decodeImage`/`maxEntries` getter (or a Proxy
-  // options object) must fail closed with the documented TypeError,
-  // not leak the hostile getter's own error.
+  // ADR-037: a throwing `decodeImage`/`maxEntries` getter (or a Proxy
+  // options object) fails closed with the documented TypeError and
+  // preserves the original getter error on `cause`.
   let decodeImage;
   let maxEntriesRaw;
   try {
     decodeImage = options && typeof options === 'object' ? options.decodeImage : undefined;
     maxEntriesRaw = options && typeof options === 'object' ? options.maxEntries : undefined;
-  } catch {
-    throw new TypeError('createSvgRasterCache: options.decodeImage function is required');
+  } catch (err) {
+    throw new TypeError('createSvgRasterCache: options.decodeImage function is required', { cause: err });
   }
   if (typeof decodeImage !== 'function') {
     throw new TypeError('createSvgRasterCache: options.decodeImage function is required');
@@ -364,13 +347,10 @@ export function createSvgRasterCache(options = {}) {
 
   function markDirty(node, options) {
     if (!node || (typeof node !== 'object' && typeof node !== 'function')) return 0;
-    // M1123: texture invalidation must never throw on a hostile tree.
-    // Throwing `parentNode`/`childNodes` getters (or a Proxy child
-    // list) truncate that walk branch instead of propagating; entries
-    // already collected are still dropped.
-    let exactOnly = false;
-    try { exactOnly = Boolean(options && typeof options === 'object' && options.exact); }
-    catch { exactOnly = false; }
+    // ADR-037: throwing `parentNode`/`childNodes`/`exact` getters (or a
+    // Proxy child list) propagate fail-closed; silently truncating the
+    // walk would skip invalidation and serve stale pixels.
+    const exactOnly = Boolean(options && typeof options === 'object' && options.exact);
     const affected = new Set();
     if (exactOnly) {
       if (byNode.has(node)) affected.add(node);
@@ -390,11 +370,8 @@ export function createSvgRasterCache(options = {}) {
         if (visited.has(current)) continue;
         visited.add(current);
         if (byNode.has(current)) affected.add(current);
-        let kids = [];
-        try {
-          const raw = current.childNodes;
-          if (Array.isArray(raw)) kids = [...raw];
-        } catch { kids = []; }
+        const raw = current.childNodes;
+        const kids = Array.isArray(raw) ? [...raw] : [];
         for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
       }
     }
@@ -428,11 +405,10 @@ export function createSvgRasterCache(options = {}) {
         'createSvgRasterCache.rasterize: an <svg> node is required',
       );
     }
-    // M1123: snapshot every option field exactly once, behind a guard.
-    // A throwing getter / Proxy traps on `opts` (e.g. `dpr`) must reject
-    // with the structured BAD_DIMENSIONS contract, not leak the hostile
-    // error; fields are read once so a getter cannot change value
-    // between the size derivation and the serialization/key steps.
+    // Snapshot every option field exactly once so a getter cannot
+    // change value between size derivation and serialization/key steps.
+    // ADR-037: a throwing getter / Proxy trap rejects with BAD_DIMENSIONS
+    // and preserves the original error on `cause`.
     let dprRaw;
     let widthRaw;
     let heightRaw;
@@ -452,8 +428,10 @@ export function createSvgRasterCache(options = {}) {
       customProps = opts.customProps;
       resolveStyle = opts.resolveStyle;
       rootFontSize = opts.rootFontSize;
-    } catch {
-      throw badDims('createSvgRasterCache.rasterize: dpr must be a positive number');
+    } catch (err) {
+      const e = badDims('createSvgRasterCache.rasterize: dpr must be a positive number');
+      e.cause = err;
+      throw e;
     }
     const dpr = normalizeDpr(dprRaw);
     const explicitWidth = normalizeExplicitDim(widthRaw, 'width');
@@ -469,15 +447,11 @@ export function createSvgRasterCache(options = {}) {
       if (typeof cssWidthPxRaw === 'number' && Number.isFinite(cssWidthPxRaw) && cssWidthPxRaw > 0) {
         cssWidthPx = cssWidthPxRaw;
       } else {
-        try {
-          const css = svgCssWidthPxOf(svgNode, {
-            resolveStyle,
-            rootFontSize,
-          });
-          if (css && css.kind === 'px' && css.value > 0) cssWidthPx = css.value;
-        } catch {
-          cssWidthPx = null;
-        }
+        const css = svgCssWidthPxOf(svgNode, {
+          resolveStyle,
+          rootFontSize,
+        });
+        if (css && css.kind === 'px' && css.value > 0) cssWidthPx = css.value;
       }
     }
     const base = deriveRasterSize(svgNode, explicitWidth, explicitHeight, cssWidthPx, dpr);
@@ -544,28 +518,39 @@ export function createSvgRasterCache(options = {}) {
             { key, cause: err },
           );
         }
-        // M1123: read the decoder result exactly once, behind a guard.
-        // Throwing getters, hostile Proxies, Symbol/BigInt dimensions
-        // and throwing valueOf must fail closed as DECODE_FAILED —
-        // never leak the decoder's own error or a raw TypeError, and
-        // never re-read a getter that could change value mid-check.
+        // ADR-037: read the decoder result fields exactly once; a
+        // throwing getter or Proxy trap fails closed as DECODE_FAILED
+        // with the original error preserved on `cause`. Non-throwing
+        // invalid shapes fail with the same structured code.
         let decodedImage;
         let decodedWidth;
         let decodedHeight;
-        let shapeOk = Boolean(decoded) && typeof decoded === 'object';
+        const shapeOk = Boolean(decoded) && typeof decoded === 'object';
         if (shapeOk) {
           try {
             decodedImage = decoded.image;
             decodedWidth = decoded.width;
             decodedHeight = decoded.height;
-          } catch {
-            shapeOk = false;
+          } catch (err) {
+            throw new SvgRasterError(
+              'DECODE_FAILED',
+              'createSvgRasterCache.rasterize: decodeImage must resolve with {image, width, height}',
+              { key, cause: err },
+            );
           }
         }
         const numericDim = (v) => {
           if (typeof v !== 'number' && typeof v !== 'string') return NaN;
-          const n = Number(v);
-          return Number.isFinite(n) && n > 0 ? n : NaN;
+          try {
+            const n = Number(v);
+            return Number.isFinite(n) && n > 0 ? n : NaN;
+          } catch (err) {
+            throw new SvgRasterError(
+              'DECODE_FAILED',
+              'createSvgRasterCache.rasterize: decodeImage must resolve with {image, width, height}',
+              { key, cause: err },
+            );
+          }
         };
         const dw = numericDim(decodedWidth);
         const dh = numericDim(decodedHeight);
