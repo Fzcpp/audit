@@ -41,24 +41,16 @@ test('hostOptions/env overrides win over realm fallbacks', () => {
   overridden.dispose();
 });
 
-test('hostile options getters do not break host creation and fall back to realm globals', () => {
-  const hostileOptions = { doc: blankDoc(), viewport: DEFAULT_VIEWPORT };
+test('hostile options getters propagate their errors and fail host creation closed', () => {
   for (const key of ['URL', 'TextEncoder', 'AbortController', 'atob', 'fetch']) {
+    const hostileOptions = { doc: blankDoc(), viewport: DEFAULT_VIEWPORT };
+    const boom = new Error('hostile ' + key);
     Object.defineProperty(hostileOptions, key, {
       enumerable: true,
-      get() { throw new Error('hostile ' + key); },
+      get() { throw boom; },
     });
+    assert.throws(() => createAirWebHost(hostileOptions), (err) => err === boom);
   }
-  let host;
-  assert.doesNotThrow(() => {
-    host = createAirWebHost(hostileOptions);
-  });
-  assert.equal(typeof host.window.URL, 'function');
-  assert.equal(typeof host.window.TextEncoder, 'function');
-  assert.equal(typeof host.window.AbortController, 'function');
-  // Hostile fetch getter resolves to no injected fetch.
-  assert.equal(host.window.fetch, undefined);
-  host.dispose();
 });
 
 test('fetch is exposed only when injected (options > env > platform), never auto-installed', () => {

@@ -115,18 +115,24 @@ test('performance.now remains virtual-clock aligned alongside marks', () => {
   host.dispose();
 });
 
-test('performance APIs never throw on hostile inputs', () => {
+test('performance APIs fail closed with TypeError on hostile inputs', () => {
   const host = createAirWebHost({ doc: blankDoc(), viewport: DEFAULT_VIEWPORT });
-  const perf = host.window.performance;
-  const hostile = Object.create(null);
-  Object.defineProperty(hostile, 'toString', {
-    get() { throw new Error('hostile toString getter'); },
-  });
-  assert.doesNotThrow(() => perf.mark(hostile));
-  assert.doesNotThrow(() => perf.measure('m', hostile));
-  assert.doesNotThrow(() => perf.getEntriesByName(hostile));
-  assert.doesNotThrow(() => perf.mark());
-  assert.doesNotThrow(() => perf.measure());
-  assert.equal(Array.isArray(perf.getEntriesByName({ toString() { throw new Error('x'); } })), true);
-  host.dispose();
+  try {
+    const perf = host.window.performance;
+    const hostile = Object.create(null);
+    Object.defineProperty(hostile, 'toString', {
+      get() { throw new Error('hostile toString getter'); },
+    });
+    assert.throws(() => perf.mark(hostile), /hostile toString getter/);
+    assert.throws(() => perf.measure(hostile), /hostile toString getter/);
+    assert.throws(() => perf.measure('m', { get end() { throw new Error('end getter boom'); } }), /end getter boom/);
+    assert.throws(() => perf.measure('m', { get start() { throw new Error('start getter boom'); } }), /start getter boom/);
+    assert.throws(() => perf.getEntriesByName(hostile), /hostile toString getter/);
+    assert.throws(() => perf.mark(), TypeError);
+    assert.throws(() => perf.measure(), TypeError);
+    assert.throws(() => perf.getEntriesByName({ toString() { throw new Error('x'); } }), /x/);
+    assert.deepEqual(perf.getEntries(), [], 'hostile inputs never record fabricated entries');
+  } finally {
+    host.dispose();
+  }
 });

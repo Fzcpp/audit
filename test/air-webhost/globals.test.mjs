@@ -1211,7 +1211,7 @@ test('M787: native elements still work through an injected native ResizeObserver
   assert.equal(calls[0].entries, nativeEntries, 'entries pass through by identity');
   assert.equal(calls[0].observer, ro, 'observer argument is the wrapper');
 
-  // A native-rejected foreign target falls back to a virtual subscription.
+  // A native-rejected foreign target fails closed with no virtual fallback.
   const foreign = {
     nodeType: 1,
     ownerDocument: { nodeType: 9 },
@@ -1223,11 +1223,15 @@ test('M787: native elements still work through an injected native ResizeObserver
   };
   const foreignCalls = [];
   const ro2 = new win.ResizeObserver((entries) => foreignCalls.push(entries));
-  assert.doesNotThrow(() => ro2.observe(foreign));
+  assert.throws(
+    () => ro2.observe(foreign),
+    (err) => err instanceof TypeError && err.message.includes("parameter 1 is not of type 'Element'"),
+  );
   await Promise.resolve();
   await Promise.resolve();
-  assert.equal(foreignCalls.length, 1, 'virtual initial entry delivered after rejection');
-  assert.equal(foreignCalls[0][0].contentRect.width, 640);
+  assert.equal(foreignCalls.length, 0, 'native rejection never delivers a virtual fallback entry');
+  assert.equal(ro2._nativeTargets.has(foreign), false);
+  assert.equal(ro2._native, null, 'failed native subscription is cleaned up');
 
   ro.unobserve(realEl);
   assert.deepEqual(instances[0].unobserved, [realEl]);

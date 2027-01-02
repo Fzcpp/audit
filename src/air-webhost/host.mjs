@@ -73,6 +73,22 @@ import {
   toUint8Array,
 } from '../air-style/kernel-common.mjs';
 
+const WEBHOST_CLOCK_FAILED = 'WEBHOST_CLOCK_FAILED';
+const WEBHOST_EVENT_CTOR_FAILED = 'WEBHOST_EVENT_CTOR_FAILED';
+const WEBHOST_DISPOSE_FAILED = 'WEBHOST_DISPOSE_FAILED';
+
+class AirWebHostError extends Error {
+  constructor(message, code, options) {
+    super(message, options);
+    this.name = 'AirWebHostError';
+    this.code = code;
+  }
+}
+
+function clockFailure(message, cause) {
+  return new AirWebHostError(message, WEBHOST_CLOCK_FAILED, { cause });
+}
+
 const NAVIGATOR_DEFAULTS = Object.freeze({
   userAgent: 'AirWebHost/1.0',
   platform: 'air',
@@ -94,8 +110,7 @@ function collectNavigatorSource(env, options) {
       if (known in source) keys.add(known);
     }
     for (const key of keys) {
-      let value;
-      try { value = source[key]; } catch { continue; }
+      const value = source[key];
       if (value !== undefined) merged[key] = value;
     }
   }
@@ -252,8 +267,7 @@ const WEB_GLOBAL_NAMES = Object.freeze([
 const REALM_WEB_GLOBALS = (() => {
   const out = {};
   for (const name of WEB_GLOBAL_NAMES) {
-    let value;
-    try { value = HOST_GLOBAL ? HOST_GLOBAL[name] : undefined; } catch { value = undefined; }
+    const value = HOST_GLOBAL ? HOST_GLOBAL[name] : undefined;
     Object.defineProperty(out, name, {
       value,
       enumerable: true,
@@ -265,21 +279,25 @@ const REALM_WEB_GLOBALS = (() => {
 })();
 
 function resolveWebGlobalCtor(options, env, key) {
-  const fromOptions = safeProperty(options, key);
+  const fromOptions = readProperty(options, key);
   if (typeof fromOptions === 'function') return fromOptions;
-  const fromEnv = safeProperty(env, key);
+  const fromEnv = readProperty(env, key);
   if (typeof fromEnv === 'function') return fromEnv;
   const fallback = REALM_WEB_GLOBALS[key];
   return typeof fallback === 'function' ? fallback : null;
 }
 
 function finiteClock(value) {
-  try {
-    const n = Number(value);
-    return Number.isFinite(n) ? n : null;
-  } catch {
-    return null;
+  if (value === undefined || value === null) return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function readClockValue(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw clockFailure('AirWebHost: clock source must return a finite number', new TypeError(`invalid clock value type: ${typeof value}`));
   }
+  return value;
 }
 
 function hasCallableNow(source) {
@@ -288,26 +306,22 @@ function hasCallableNow(source) {
   if (typeof source !== 'object') return false;
   try {
     return typeof source.now === 'function';
-  } catch {
-    return false;
+  } catch (err) {
+    throw clockFailure('AirWebHost: clock source now getter threw', err);
   }
 }
 
-function safeProperty(source, key) {
-  try {
-    return source ? source[key] : undefined;
-  } catch {
-    return undefined;
-  }
+function readProperty(source, key) {
+  return source ? source[key] : undefined;
 }
 
 /**
  * Callable ctor mirroring the native Date whose zero-arg construction,
  * bare-call string form and static now() read the host virtual timeline
  * (timeOrigin + monotonic now()). Explicit constructor args behave like
- * native Date, and invalid/hostile args yield an Invalid Date instance
- * instead of throwing. A plain function (not a class) so bare calls like
- * native Date(...) return a string instead of throwing; the prototype
+ * native Date and hostile coercion errors propagate; clock errors throw
+ * fail-closed. A plain function (not a class) so bare calls like
+ * native Date(...) return a string; the prototype
  * chain is then rewired to match the class-subclass shape:
  * Object.getPrototypeOf(Ctor) === RealDate and
  * Object.getPrototypeOf(Ctor.prototype) === RealDate.prototype keep real
@@ -320,35 +334,13 @@ function createVirtualDateCtor(epochNow) {
     if (new.target === undefined) {
       // Bare call: native Date(...) ignores its args and returns the
       // current-time string; mirror that on the virtual timeline.
-      try {
-        return Reflect.construct(RealDate, [epochNow()]).toString();
-      } catch {
-        try {
-          return Reflect.construct(RealDate, [NaN]).toString();
-        } catch {
-          return '';
-        }
-      }
+      return Reflect.construct(RealDate, [epochNow()]).toString();
     }
     const target = typeof new.target === 'function' ? new.target : AirVirtualDate;
     if (args.length === 0) {
-      try {
-        return Reflect.construct(RealDate, [epochNow()], target);
-      } catch {
-        // fall through to safe Invalid Date construction
-      }
-    } else {
-      try {
-        return Reflect.construct(RealDate, args, target);
-      } catch {
-        // Symbol/BigInt/throwing coercion args never escape as throws
-      }
+      return Reflect.construct(RealDate, [epochNow()], target);
     }
-    try {
-      return Reflect.construct(RealDate, [NaN], target);
-    } catch {
-      return Reflect.construct(RealDate, [NaN]);
-    }
+    return Reflect.construct(RealDate, args, target);
   }
   Object.setPrototypeOf(AirVirtualDate, RealDate);
   Object.setPrototypeOf(AirVirtualDate.prototype, RealDate.prototype);
@@ -361,13 +353,13 @@ function createVirtualDateCtor(epochNow) {
     },
     parse: {
       value: function parse(value) {
-        try { return RealDate.parse(value); } catch { return NaN; }
+        return RealDate.parse(value);
       },
       writable: true, enumerable: false, configurable: true,
     },
     UTC: {
       value: function UTC(...utcArgs) {
-        try { return RealDate.UTC(...utcArgs); } catch { return NaN; }
+        return RealDate.UTC(...utcArgs);
       },
       writable: true, enumerable: false, configurable: true,
     },
@@ -376,43 +368,31 @@ function createVirtualDateCtor(epochNow) {
 }
 
 function hostAttr(el, name) {
-  try {
-    if (el && typeof el.getAttribute === 'function') {
-      const value = el.getAttribute(name);
-      return value === null || value === undefined ? null : String(value);
-    }
-  } catch {
-    return null;
+  if (el && typeof el.getAttribute === 'function') {
+    const value = el.getAttribute(name);
+    return value === null || value === undefined ? null : String(value);
   }
   return null;
 }
 
 function hostLinkedSheetText(el) {
   if (!el || typeof el !== 'object') return '';
-  try {
-    const sheet = el.sheet;
-    if (sheet && typeof sheet === 'object') {
-      if (typeof sheet.cssText === 'string' && sheet.cssText.trim()) return sheet.cssText;
-      if (typeof sheet.text === 'string' && sheet.text.trim()) return sheet.text;
-      if (typeof sheet._cssText === 'string' && sheet._cssText.trim()) return sheet._cssText;
-      if (Array.isArray(sheet.cssRules)) {
-        const text = sheet.cssRules
-          .map((rule) => (rule && typeof rule.cssText === 'string' ? rule.cssText : ''))
-          .filter(Boolean)
-          .join('\n');
-        if (text.trim()) return text;
-      }
+  const sheet = el.sheet;
+  if (sheet && typeof sheet === 'object') {
+    if (typeof sheet.cssText === 'string' && sheet.cssText.trim()) return sheet.cssText;
+    if (typeof sheet.text === 'string' && sheet.text.trim()) return sheet.text;
+    if (typeof sheet._cssText === 'string' && sheet._cssText.trim()) return sheet._cssText;
+    if (Array.isArray(sheet.cssRules)) {
+      const text = sheet.cssRules
+        .map((rule) => (rule && typeof rule.cssText === 'string' ? rule.cssText : ''))
+        .filter(Boolean)
+        .join('\n');
+      if (text.trim()) return text;
     }
-  } catch {
-    // fall through to element carriers
   }
   for (const key of ['cssText', '_cssText', 'sheetText', '_sheetText', 'resourceText', '_resourceText']) {
-    try {
-      const value = el[key];
-      if (typeof value === 'string' && value.trim()) return value;
-    } catch {
-      // hostile getter: try the next carrier
-    }
+    const value = el[key];
+    if (typeof value === 'string' && value.trim()) return value;
   }
   return '';
 }
@@ -435,30 +415,17 @@ function hostWalkElements(doc, visit) {
     if (!node || typeof node !== 'object' || seen.has(node)) continue;
     seen.add(node);
     if (node.nodeType === 1) visit(node);
-    let children = null;
-    try {
-      children = node.childNodes;
-    } catch {
-      children = null;
-    }
+    const children = node.childNodes;
     if (Array.isArray(children) || ArrayBuffer.isView(children)) {
       for (let i = children.length - 1; i >= 0; i -= 1) stack.push(children[i]);
     }
   }
-  if (guard >= 100000 || seen.size <= 1) {
-    try {
-      for (const el of doc.querySelectorAll('style') || []) {
-        if (el && typeof el === 'object' && !seen.has(el)) visit(el);
-      }
-    } catch {
-      // best effort
+  if ((guard >= 100000 || seen.size <= 1) && typeof doc.querySelectorAll === 'function') {
+    for (const el of doc.querySelectorAll('style') || []) {
+      if (el && typeof el === 'object' && !seen.has(el)) visit(el);
     }
-    try {
-      for (const el of doc.querySelectorAll('link') || []) {
-        if (el && typeof el === 'object' && !seen.has(el)) visit(el);
-      }
-    } catch {
-      // best effort
+    for (const el of doc.querySelectorAll('link') || []) {
+      if (el && typeof el === 'object' && !seen.has(el)) visit(el);
     }
   }
 }
@@ -600,72 +567,90 @@ export function createAirWebHost(options = {}) {
 
   // Clock chain (shared by performance.now, timers and virtual Date):
   // options.clock (fn or .now()) -> platform.now -> scheduler.now ->
-  // env.performance.now -> virtualNow fallback (0 unless options.virtualTime
-  // is a finite seed). An injected clock source or options.virtualTime
-  // activates the virtual timeline (timeOrigin + resolveNow()); with none of
-  // those configured the host keeps native real Date semantics.
-  const optionClock = safeProperty(options, 'clock');
-  const optionVirtualTime = safeProperty(options, 'virtualTime');
+  // env.performance.now -> virtualNow (when no source is configured). The
+  // first configured clock source is authoritative: a throwing source or a
+  // non-finite result fails closed with WEBHOST_CLOCK_FAILED rather than
+  // falling through to a secondary clock. An injected clock source or
+  // options.virtualTime activates the virtual timeline (timeOrigin +
+  // resolveNow()); with none of those configured the host keeps native real
+  // Date semantics.
+  const optionClock = readProperty(options, 'clock');
+  const optionVirtualTime = readProperty(options, 'virtualTime');
   const virtualTimeSeed = finiteClock(optionVirtualTime);
   const customClockActive = hasCallableNow(optionClock)
     || optionVirtualTime === true
     || (typeof optionVirtualTime === 'number' && virtualTimeSeed !== null)
     || hasCallableNow(platform)
     || hasCallableNow(scheduler)
-    || hasCallableNow(safeProperty(env, 'performance'));
+    || hasCallableNow(readProperty(env, 'performance'));
 
   let virtualNow = typeof optionVirtualTime === 'number' && virtualTimeSeed !== null ? virtualTimeSeed : 0;
   function callNowMethod(source) {
+    if (!source) return null;
+    let fn;
     try {
-      if (!source || typeof source.now !== 'function') return null;
-      return finiteClock(source.now());
-    } catch {
-      return null;
+      fn = source.now;
+    } catch (err) {
+      throw clockFailure('AirWebHost: clock source now getter threw', err);
     }
+    if (typeof fn !== 'function') return null;
+    let raw;
+    try {
+      raw = fn.call(source);
+    } catch (err) {
+      throw clockFailure('AirWebHost: clock source now() threw', err);
+    }
+    return readClockValue(raw);
   }
   function resolveNow() {
     if (optionClock !== undefined && optionClock !== null) {
-      let candidate = null;
-      try {
-        if (typeof optionClock === 'function') candidate = finiteClock(optionClock());
-        else if (typeof optionClock === 'object') candidate = callNowMethod(optionClock);
-      } catch {
-        candidate = null;
+      if (typeof optionClock === 'function') {
+        try {
+          return readClockValue(optionClock());
+        } catch (err) {
+          if (err instanceof AirWebHostError) throw err;
+          throw clockFailure('AirWebHost: options.clock threw', err);
+        }
       }
-      if (candidate !== null) return candidate;
+      if (typeof optionClock === 'object') {
+        const fromOptionClock = callNowMethod(optionClock);
+        if (fromOptionClock !== null) return fromOptionClock;
+      }
+      throw clockFailure('AirWebHost: options.clock is not a clock function or .now() object', new TypeError('invalid options.clock'));
     }
     const fromPlatform = callNowMethod(platform);
     if (fromPlatform !== null) return fromPlatform;
     const fromScheduler = callNowMethod(scheduler);
     if (fromScheduler !== null) return fromScheduler;
-    const fromEnvPerf = callNowMethod(safeProperty(env, 'performance'));
+    const fromEnvPerf = callNowMethod(readProperty(env, 'performance'));
     if (fromEnvPerf !== null) return fromEnvPerf;
     return virtualNow;
   }
 
-  const explicitTimeOrigin = finiteClock(safeProperty(options, 'timeOrigin'));
+  const explicitTimeOrigin = finiteClock(readProperty(options, 'timeOrigin'));
   const clockTimeOrigin = typeof optionClock === 'object' && optionClock !== null
-    ? finiteClock(safeProperty(optionClock, 'timeOrigin'))
+    ? finiteClock(readProperty(optionClock, 'timeOrigin'))
     : null;
   const envPerfTimeOrigin = customClockActive
-    ? finiteClock(safeProperty(safeProperty(env, 'performance'), 'timeOrigin'))
+    ? finiteClock(readProperty(readProperty(env, 'performance'), 'timeOrigin'))
     : null;
   const virtualTimeOrigin = explicitTimeOrigin !== null
     ? explicitTimeOrigin
     : (clockTimeOrigin !== null
       ? clockTimeOrigin
       : (envPerfTimeOrigin !== null ? envPerfTimeOrigin : DEFAULT_VIRTUAL_TIME_ORIGIN));
-  const defaultTimeOrigin = (() => {
-    const epoch = finiteClock(RealDate.now());
-    const offset = finiteClock(resolveNow());
-    const origin = (epoch !== null ? epoch : DEFAULT_VIRTUAL_TIME_ORIGIN) - (offset !== null ? offset : 0);
-    return Number.isFinite(origin) ? origin : DEFAULT_VIRTUAL_TIME_ORIGIN;
-  })();
+  let cachedDefaultTimeOrigin = null;
+  function getDefaultTimeOrigin() {
+    if (cachedDefaultTimeOrigin === null) cachedDefaultTimeOrigin = RealDate.now() - resolveNow();
+    return cachedDefaultTimeOrigin;
+  }
 
   function virtualEpochNow() {
-    const offset = finiteClock(resolveNow());
-    const value = virtualTimeOrigin + (offset !== null ? offset : 0);
-    return Number.isFinite(value) ? value : virtualTimeOrigin;
+    const value = virtualTimeOrigin + resolveNow();
+    if (!Number.isFinite(value)) {
+      throw clockFailure('AirWebHost: virtual epoch time is non-finite', new RangeError('virtual epoch overflow'));
+    }
+    return value;
   }
 
   const dateCtor = customClockActive ? createVirtualDateCtor(virtualEpochNow) : RealDate;
@@ -728,7 +713,7 @@ export function createAirWebHost(options = {}) {
 
   let platformViewport = { width: 0, height: 0, dpr: 1 };
   if (platform && typeof platform.getViewport === 'function') {
-    try { platformViewport = normalizeViewport(platform.getViewport(), platformViewport); } catch { /* ignore */ }
+    platformViewport = normalizeViewport(platform.getViewport(), platformViewport);
   }
   let currentViewport = normalizeViewport(options.viewport, platformViewport);
   function getViewportCopy() {
@@ -874,9 +859,13 @@ export function createAirWebHost(options = {}) {
       try {
         hostDocumentResolver = makeFreshKernelBridge(hostKernelFacade, doc, getViewportCopy());
       } catch (err) {
-        try { hostKernelFacade.dispose(); } catch { /* best effort */ }
+        const facade = hostKernelFacade;
         hostKernelFacade = null;
-        throw err;
+        try {
+          facade.dispose();
+        } finally {
+          throw err;
+        }
       }
     }
     return hostDocumentResolver;
@@ -889,24 +878,25 @@ export function createAirWebHost(options = {}) {
   let lastHostFallbackError = null;
   function pollSuppliedResolver() {
     if (lazyComputedSupplier) {
-      let supplied = null;
-      try {
-        supplied = lazyComputedSupplier();
-      } catch {
-        supplied = null;
-      }
+      const supplied = lazyComputedSupplier();
       if (supplied && typeof supplied === 'object') return supplied;
     }
     return initialInjectedResolver || null;
   }
   // Effective resolver for the service: a lazily supplied/borrowed resolver
-  // wins, then the host-owned kernel fallback. The service swallows supplier
-  // errors while polling, so hostGetComputedStyle surfaces the recorded error
-  // fail-closed when no borrowed/attached resolver is active. The supplier
-  // always returns the same resolver shape the base host used (a non-null
-  // object), so lazy -> null switches back to the host-owned fallback.
+  // wins, then the host-owned kernel resolver. Supplier failures are recorded
+  // and rethrown so hostGetComputedStyle surfaces them fail-closed even when
+  // the inner service catches getResolver errors. lazy -> null switches back
+  // to the host-owned kernel resolver.
   const getResolverForService = () => {
-    const supplied = pollSuppliedResolver();
+    lastHostFallbackError = null;
+    let supplied = null;
+    try {
+      supplied = pollSuppliedResolver();
+    } catch (err) {
+      lastHostFallbackError = err;
+      throw err;
+    }
     if (supplied) return supplied;
     try {
       const owned = getHostDocumentResolver();
@@ -925,9 +915,9 @@ export function createAirWebHost(options = {}) {
   });
   function hostGetComputedStyle(element, pseudoElement) {
     if (injectedComputedHook) return injectedComputedHook(element, pseudoElement);
-    // Trigger the resolver poll first: the service swallows supplier errors,
-    // so the recorded host-owned fallback error is surfaced fail-closed here
-    // (a manually attached resolver short-circuits the poll without error).
+    // Trigger the resolver poll first: the service catches getResolver errors
+    // internally, so the recorded supplier/host error is surfaced fail-closed
+    // here (a manually attached resolver short-circuits the poll without error).
     lastHostFallbackError = null;
     computedStyleService.getResolver();
     if (lastHostFallbackError !== null) throw lastHostFallbackError;
@@ -937,11 +927,15 @@ export function createAirWebHost(options = {}) {
   function makeEvent(type, init) {
     const eventOptions = init && typeof init === 'object' ? init : {};
     let event = null;
-    if (typeof EventCtor === 'function') {
-      try { event = new EventCtor(type, eventOptions); } catch { event = null; }
+    try {
+      event = new EventCtor(type, eventOptions);
+    } catch (err) {
+      throw new AirWebHostError('AirWebHost: Event constructor failed', WEBHOST_EVENT_CTOR_FAILED, { cause: err });
     }
     if (!event || typeof event !== 'object') {
-      try { event = new VEvent(type, eventOptions); } catch { event = { type: String(type) }; }
+      throw new AirWebHostError('AirWebHost: Event constructor returned a non-object', WEBHOST_EVENT_CTOR_FAILED, {
+        cause: new TypeError('Event constructor must produce an object'),
+      });
     }
     if (typeof event.type !== 'string' || event.type === '') trySet(event, 'type', String(type));
     if (typeof event.bubbles !== 'boolean') trySet(event, 'bubbles', Boolean(eventOptions.bubbles));
@@ -969,11 +963,15 @@ export function createAirWebHost(options = {}) {
   function makeErrorEvent(init) {
     const eventOptions = init && typeof init === 'object' ? init : {};
     let event = null;
-    if (typeof ErrorEventCtor === 'function') {
-      try { event = new ErrorEventCtor('error', eventOptions); } catch { event = null; }
+    try {
+      event = new ErrorEventCtor('error', eventOptions);
+    } catch (err) {
+      throw new AirWebHostError('AirWebHost: ErrorEvent constructor failed', WEBHOST_EVENT_CTOR_FAILED, { cause: err });
     }
     if (!event || typeof event !== 'object') {
-      try { event = new VErrorEvent('error', eventOptions); } catch { event = new VEvent('error', eventOptions); }
+      throw new AirWebHostError('AirWebHost: ErrorEvent constructor returned a non-object', WEBHOST_EVENT_CTOR_FAILED, {
+        cause: new TypeError('ErrorEvent constructor must produce an object'),
+      });
     }
     if (typeof event.type !== 'string' || event.type === '') trySet(event, 'type', 'error');
     if (typeof event.cancelable !== 'boolean') trySet(event, 'cancelable', Boolean(eventOptions.cancelable));
@@ -1168,25 +1166,19 @@ export function createAirWebHost(options = {}) {
   hist = createHistory({ location: loc, dispatchPopState });
 
   const navigatorObj = collectNavigatorSource(env, options);
-  // M983: bounded performance entries. Marks/measures are additive and
-  // non-throwing so per-frame instrumentation can never break the host;
-  // the cache is capped FIFO so an unbounded mark loop cannot grow memory.
+  // M983: bounded performance entries. Marks/measures are additive with a
+  // FIFO cache capped at 2000; hostile name/options inputs and clock failures
+  // throw instead of recording fabricated names or timestamps.
   const PERFORMANCE_ENTRY_CAP = 2000;
   const performanceEntries = [];
   function safePerformanceNow() {
-    try {
-      const value = resolveNow();
-      return Number.isFinite(value) ? value : 0;
-    } catch {
-      return 0;
-    }
+    return resolveNow();
   }
   function safeEntryName(value) {
-    try {
-      return value === undefined || value === null ? '' : String(value);
-    } catch {
-      return '';
+    if (value === undefined) {
+      throw new TypeError('performance entry name is required');
     }
+    return String(value);
   }
   function pushPerformanceEntry(entry) {
     performanceEntries.push(entry);
@@ -1218,26 +1210,24 @@ export function createAirWebHost(options = {}) {
           }
         }
       } else if (startOrOptions && typeof startOrOptions === 'object') {
-        try {
-          if (typeof startOrOptions.start === 'string') {
-            for (let i = performanceEntries.length - 1; i >= 0; i -= 1) {
-              if (performanceEntries[i].entryType === 'mark' && performanceEntries[i].name === startOrOptions.start) {
-                startEntry = performanceEntries[i];
-                break;
-              }
-            }
-          } else if (Number.isFinite(Number(startOrOptions.start))) {
-            startTime = Number(startOrOptions.start);
-          }
-          if (typeof startOrOptions.end === 'string') {
-            for (let i = performanceEntries.length - 1; i >= 0; i -= 1) {
-              if (performanceEntries[i].entryType === 'mark' && performanceEntries[i].name === startOrOptions.end) {
-                endEntry = performanceEntries[i];
-                break;
-              }
+        if (typeof startOrOptions.start === 'string') {
+          for (let i = performanceEntries.length - 1; i >= 0; i -= 1) {
+            if (performanceEntries[i].entryType === 'mark' && performanceEntries[i].name === startOrOptions.start) {
+              startEntry = performanceEntries[i];
+              break;
             }
           }
-        } catch { /* hostile options object: keep now-based timing */ }
+        } else if (startOrOptions.start !== undefined && Number.isFinite(Number(startOrOptions.start))) {
+          startTime = Number(startOrOptions.start);
+        }
+        if (typeof startOrOptions.end === 'string') {
+          for (let i = performanceEntries.length - 1; i >= 0; i -= 1) {
+            if (performanceEntries[i].entryType === 'mark' && performanceEntries[i].name === startOrOptions.end) {
+              endEntry = performanceEntries[i];
+              break;
+            }
+          }
+        }
       }
       if (typeof endMarkName === 'string') {
         for (let i = performanceEntries.length - 1; i >= 0; i -= 1) {
@@ -1250,11 +1240,9 @@ export function createAirWebHost(options = {}) {
       if (startEntry) startTime = startEntry.startTime;
       endTime = endEntry ? endEntry.startTime : now;
       if (!endEntry && startOrOptions && typeof startOrOptions === 'object') {
-        try {
-          if (Number.isFinite(Number(startOrOptions.end)) && typeof startOrOptions.end !== 'string') {
-            endTime = Number(startOrOptions.end);
-          }
-        } catch { /* keep now */ }
+        if (startOrOptions.end !== undefined && Number.isFinite(Number(startOrOptions.end)) && typeof startOrOptions.end !== 'string') {
+          endTime = Number(startOrOptions.end);
+        }
       }
       const entry = {
         name: safeEntryName(measureName),
@@ -1310,7 +1298,7 @@ export function createAirWebHost(options = {}) {
     enumerable: true,
     configurable: true,
     get() {
-      return customClockActive ? virtualTimeOrigin : defaultTimeOrigin;
+      return customClockActive ? virtualTimeOrigin : getDefaultTimeOrigin();
     },
   });
 
@@ -1426,9 +1414,9 @@ export function createAirWebHost(options = {}) {
   // fetch policy: expose only an explicitly injected fetch (options/env/
   // platform). The module never auto-installs the realm fetch, so a bare
   // host leaves win.fetch undefined exactly as before.
-  const optionsFetch = safeProperty(options, 'fetch');
-  const envFetch = safeProperty(env, 'fetch');
-  const platformFetch = safeProperty(platform, 'fetch');
+  const optionsFetch = readProperty(options, 'fetch');
+  const envFetch = readProperty(env, 'fetch');
+  const platformFetch = readProperty(platform, 'fetch');
   const injectedFetch = typeof optionsFetch === 'function'
     ? optionsFetch
     : (typeof envFetch === 'function'
@@ -1558,7 +1546,7 @@ export function createAirWebHost(options = {}) {
     if (typeof visualViewportObj.onresize === 'function') {
       try { visualViewportObj.onresize.call(visualViewportObj, vvEvent); } catch (err) { hostConsole.error('visualViewport.onresize threw:', err); }
     }
-    try { resizeObserverService.checkSizes(); } catch { /* isolated observer failure */ }
+    resizeObserverService.checkSizes();
     return getViewportCopy();
   }
 
@@ -1596,23 +1584,42 @@ export function createAirWebHost(options = {}) {
   function dispose() {
     if (disposed) return;
     disposed = true;
-    try { timerService.dispose(); } catch { /* ignore */ }
-    try { mediaTracker.clear(); } catch { /* ignore */ }
-    try { computedStyleService.dispose(); } catch { /* ignore */ }
+    let firstError = null;
+    const step = (fn) => {
+      try {
+        fn();
+      } catch (err) {
+        if (firstError === null) firstError = err;
+      }
+    };
+    step(() => timerService.dispose());
+    step(() => mediaTracker.clear());
+    step(() => computedStyleService.dispose());
     if (hostKernelFacade !== null) {
-      try { hostKernelFacade.dispose(); } catch { /* ignore */ }
+      const facade = hostKernelFacade;
       hostKernelFacade = null;
+      step(() => facade.dispose());
     }
     hostDocumentResolver = null;
-    try { resizeObserverService.dispose(); } catch { /* ignore */ }
-    if (doc._eventErrorHandler === docEventErrorHandler) {
-      doc._eventErrorHandler = previousEventErrorHandler === undefined ? null : previousEventErrorHandler;
+    step(() => resizeObserverService.dispose());
+    step(() => {
+      if (doc._eventErrorHandler === docEventErrorHandler) {
+        doc._eventErrorHandler = previousEventErrorHandler === undefined ? null : previousEventErrorHandler;
+      }
+    });
+    step(() => {
+      if (doc.dispatchEvent === dispatchDocumentWithWindow) {
+        if (hadOwnDocDispatch) doc.dispatchEvent = previousDocDispatch;
+        else delete doc.dispatchEvent;
+      }
+    });
+    step(() => {
+      if (doc.defaultView === win) doc.defaultView = previousDefaultView;
+    });
+    if (firstError !== null) {
+      if (firstError instanceof AirWebHostError) throw firstError;
+      throw new AirWebHostError('AirWebHost: dispose failed', WEBHOST_DISPOSE_FAILED, { cause: firstError });
     }
-    if (doc.dispatchEvent === dispatchDocumentWithWindow) {
-      if (hadOwnDocDispatch) doc.dispatchEvent = previousDocDispatch;
-      else delete doc.dispatchEvent;
-    }
-    if (doc.defaultView === win) doc.defaultView = previousDefaultView;
   }
 
   const handle = {
