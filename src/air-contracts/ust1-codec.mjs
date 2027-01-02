@@ -330,8 +330,10 @@ function normalizeF32Value(value, label) {
 // ---------------------------------------------------------------------------
 
 function isValidUtf8Text(text) {
-  for (let i = 0; i < text.length; i += 1) {
+  const len = text.length;
+  for (let i = 0; i < len; i += 1) {
     const c = text.charCodeAt(i);
+    if (c < 0x80) continue;
     if (c >= 0xd800 && c <= 0xdbff) {
       if (i + 1 >= text.length) return false;
       const lo = text.charCodeAt(i + 1);
@@ -347,9 +349,12 @@ function isValidUtf8Text(text) {
 function utf8ByteLength(text, label) {
   if (typeof text !== 'string') throw new TypeError(`${label} must be a string, got ${describeValue(text)}`);
   let length = 0;
-  for (let i = 0; i < text.length; i += 1) {
+  const textLen = text.length;
+  for (let i = 0; i < textLen; i += 1) {
     const cp = text.charCodeAt(i);
-    if (cp >= 0xd800 && cp <= 0xdbff) {
+    if (cp < 0x80) {
+      length += 1;
+    } else if (cp >= 0xd800 && cp <= 0xdbff) {
       if (i + 1 >= text.length) throw new RangeError(`${label} contains a lone high surrogate`);
       const lo = text.charCodeAt(i + 1);
       if (lo < 0xdc00 || lo > 0xdfff) throw new RangeError(`${label} contains a lone high surrogate`);
@@ -357,8 +362,6 @@ function utf8ByteLength(text, label) {
       length += 4;
     } else if (cp >= 0xdc00 && cp <= 0xdfff) {
       throw new RangeError(`${label} contains a lone low surrogate`);
-    } else if (cp < 0x80) {
-      length += 1;
     } else if (cp < 0x800) {
       length += 2;
     } else {
@@ -370,17 +373,20 @@ function utf8ByteLength(text, label) {
 
 function utf8WriteBytes(text, out, offset) {
   let pos = offset;
-  for (let i = 0; i < text.length; i += 1) {
+  const textLen = text.length;
+  for (let i = 0; i < textLen; i += 1) {
     let cp = text.charCodeAt(i);
+    if (cp < 0x80) {
+      out[pos] = cp;
+      pos += 1;
+      continue;
+    }
     if (cp >= 0xd800 && cp <= 0xdbff) {
       const lo = text.charCodeAt(i + 1);
       cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
       i += 1;
     }
-    if (cp < 0x80) {
-      out[pos] = cp;
-      pos += 1;
-    } else if (cp < 0x800) {
+    if (cp < 0x800) {
       out[pos] = 0xc0 | (cp >> 6);
       out[pos + 1] = 0x80 | (cp & 0x3f);
       pos += 2;
@@ -407,41 +413,59 @@ function utf8EncodeText(text, label) {
 }
 
 const asciiCodes = new Array(4096);
+let utf8DecodeUnits = new Uint16Array(16384);
+
+function asciiBytesToString(bytes, start, end) {
+  let out = '';
+  let i = start;
+  for (; i + 15 < end; i += 16) {
+    out += String.fromCharCode(
+      bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+      bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+      bytes[i + 8], bytes[i + 9], bytes[i + 10], bytes[i + 11],
+      bytes[i + 12], bytes[i + 13], bytes[i + 14], bytes[i + 15],
+    );
+  }
+  for (; i < end; i += 1) out += String.fromCharCode(bytes[i]);
+  return out;
+}
+
+function utf8UnitsToString(units, count) {
+  if (count <= 4096) return String.fromCharCode.apply(null, units.subarray(0, count));
+  let out = '';
+  for (let k = 0; k < count; k += 4096) {
+    const chunkEnd = k + 4096 < count ? k + 4096 : count;
+    out += String.fromCharCode.apply(null, units.subarray(k, chunkEnd));
+  }
+  return out;
+}
 
 function utf8DecodeSlice(bytes, start, end, index) {
   let i = start;
   while (i < end && bytes[i] < 0x80) i += 1;
-  if (i === end) {
-    const len = end - start;
-    if (len <= 4096) {
-      for (let k = 0; k < len; k += 1) asciiCodes[k] = bytes[start + k];
-      asciiCodes.length = len;
-      return String.fromCharCode.apply(null, asciiCodes);
+  if (i === end) return asciiBytesToString(bytes, start, end);
+  const byteLen = end - start;
+  let units;
+  if (byteLen <= 1048576) {
+    if (utf8DecodeUnits.length < byteLen) {
+      utf8DecodeUnits = new Uint16Array(Math.max(byteLen, utf8DecodeUnits.length * 2));
     }
-    let ascii = '';
-    for (let k = start; k < end; k += 4096) {
-      const chunkEnd = k + 4096 < end ? k + 4096 : end;
-      const chunkLen = chunkEnd - k;
-      for (let j = 0; j < chunkLen; j += 1) asciiCodes[j] = bytes[k + j];
-      asciiCodes.length = chunkLen;
-      ascii += String.fromCharCode.apply(null, asciiCodes);
-    }
-    return ascii;
+    units = utf8DecodeUnits;
+  } else {
+    units = new Uint16Array(byteLen);
   }
-  const units = [];
-  for (let k = start; k < i; k += 1) units.push(bytes[k]);
+  let n = 0;
+  for (let k = start; k < i; k += 1) units[n++] = bytes[k];
   while (i < end) {
     const b0 = bytes[i];
-    let cp;
     if (b0 < 0x80) {
-      cp = b0;
+      units[n++] = b0;
       i += 1;
     } else if (b0 >= 0xc2 && b0 <= 0xdf) {
       if (i + 1 >= end) throw new RangeError(`string ${index} is not valid UTF-8`);
       const b1 = bytes[i + 1];
       if ((b1 & 0xc0) !== 0x80) throw new RangeError(`string ${index} is not valid UTF-8`);
-      cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
-      if (cp < 0x80) throw new RangeError(`string ${index} is not valid UTF-8`);
+      units[n++] = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
       i += 2;
     } else if (b0 >= 0xe0 && b0 <= 0xef) {
       if (i + 2 >= end) throw new RangeError(`string ${index} is not valid UTF-8`);
@@ -450,8 +474,7 @@ function utf8DecodeSlice(bytes, start, end, index) {
       if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) throw new RangeError(`string ${index} is not valid UTF-8`);
       if (b0 === 0xe0 && b1 < 0xa0) throw new RangeError(`string ${index} is not valid UTF-8`);
       if (b0 === 0xed && b1 >= 0xa0) throw new RangeError(`string ${index} is not valid UTF-8`);
-      cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
-      if (cp < 0x800) throw new RangeError(`string ${index} is not valid UTF-8`);
+      units[n++] = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
       i += 3;
     } else if (b0 >= 0xf0 && b0 <= 0xf4) {
       if (i + 3 >= end) throw new RangeError(`string ${index} is not valid UTF-8`);
@@ -463,26 +486,17 @@ function utf8DecodeSlice(bytes, start, end, index) {
       }
       if (b0 === 0xf0 && b1 < 0x90) throw new RangeError(`string ${index} is not valid UTF-8`);
       if (b0 === 0xf4 && b1 > 0x8f) throw new RangeError(`string ${index} is not valid UTF-8`);
-      cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+      const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
       if (cp < 0x10000 || cp > 0x10ffff) throw new RangeError(`string ${index} is not valid UTF-8`);
+      const v = cp - 0x10000;
+      units[n++] = 0xd800 + (v >> 10);
+      units[n++] = 0xdc00 + (v & 0x3ff);
       i += 4;
     } else {
       throw new RangeError(`string ${index} is not valid UTF-8`);
     }
-    if (cp <= 0xffff) {
-      units.push(cp);
-    } else {
-      const v = cp - 0x10000;
-      units.push(0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff));
-    }
   }
-  const n = units.length;
-  if (n <= 4096) return String.fromCharCode.apply(null, units);
-  let out = '';
-  for (let k = 0; k < n; k += 4096) {
-    out += String.fromCharCode.apply(null, units.slice(k, k + 4096));
-  }
-  return out;
+  return utf8UnitsToString(units, n);
 }
 
 function compareByteRanges(a, aStart, aEnd, b, bStart, bEnd) {
@@ -505,20 +519,24 @@ function compareByteArrays(a, b) {
 function compareWordRanges(a, aStart, aEnd, b, bStart, bEnd) {
   const aLen = aEnd - aStart;
   const bLen = bEnd - bStart;
-  const common = Math.min(aLen, bLen);
+  const common = aLen < bLen ? aLen : bLen;
   for (let i = 0; i < common; i += 1) {
     const x = a[aStart + i] >>> 0;
     const y = b[bStart + i] >>> 0;
     if (x !== y) {
-      for (let shift = 0; shift < 32; shift += 8) {
-        const xb = (x >>> shift) & 0xff;
-        const yb = (y >>> shift) & 0xff;
-        if (xb !== yb) return xb < yb ? -1 : 1;
-      }
+      const x0 = x & 0xff;
+      const y0 = y & 0xff;
+      if (x0 !== y0) return x0 < y0 ? -1 : 1;
+      const x1 = (x >>> 8) & 0xff;
+      const y1 = (y >>> 8) & 0xff;
+      if (x1 !== y1) return x1 < y1 ? -1 : 1;
+      const x2 = (x >>> 16) & 0xff;
+      const y2 = (y >>> 16) & 0xff;
+      if (x2 !== y2) return x2 < y2 ? -1 : 1;
+      return (x >>> 24) < (y >>> 24) ? -1 : 1;
     }
   }
-  if (aLen === bLen) return 0;
-  return aLen < bLen ? -1 : 1;
+  return aLen === bLen ? 0 : (aLen < bLen ? -1 : 1);
 }
 
 function compareRowWords(a, b) {
@@ -526,19 +544,33 @@ function compareRowWords(a, b) {
 }
 
 function wordRangesEqual(a, aStart, aEnd, b, bStart, bEnd) {
-  if (aEnd - aStart !== bEnd - bStart) return false;
-  for (let i = aStart, j = bStart; i < aEnd; i += 1, j += 1) {
-    if ((a[i] >>> 0) !== (b[j] >>> 0)) return false;
+  const len = aEnd - aStart;
+  if (len !== bEnd - bStart) return false;
+  let i = aStart;
+  let j = bStart;
+  const bulkEnd = aEnd - 3;
+  for (; i < bulkEnd; i += 4, j += 4) {
+    if (a[i] !== b[j] || a[i + 1] !== b[j + 1] || a[i + 2] !== b[j + 2] || a[i + 3] !== b[j + 3]) return false;
+  }
+  for (; i < aEnd; i += 1, j += 1) {
+    if (a[i] !== b[j]) return false;
   }
   return true;
 }
 
 function hashWordRange(words, start, end) {
   let hash = UST1_FNV1A32_OFFSET_BASIS;
-  for (let i = start; i < end; i += 1) {
-    hash = Math.imul(hash ^ (words[i] >>> 0), UST1_FNV1A32_PRIME) >>> 0;
+  const prime = UST1_FNV1A32_PRIME;
+  const bulkEnd = end - 3;
+  let i = start;
+  for (; i < bulkEnd; i += 4) {
+    hash = Math.imul(hash ^ words[i], prime);
+    hash = Math.imul(hash ^ words[i + 1], prime);
+    hash = Math.imul(hash ^ words[i + 2], prime);
+    hash = Math.imul(hash ^ words[i + 3], prime);
   }
-  return hash;
+  for (; i < end; i += 1) hash = Math.imul(hash ^ words[i], prime);
+  return hash >>> 0;
 }
 
 const f32Scratch = new Float32Array(1);
@@ -566,18 +598,25 @@ function bitsToF32(bits, label) {
 function computeUst1Checksum(bytes) {
   let hash = UST1_FNV1A32_OFFSET_BASIS;
   const length = bytes.length;
+  const prime = UST1_FNV1A32_PRIME;
   const headerEnd = length < 56 ? length : 56;
-  for (let i = 0; i < headerEnd; i += 1) {
-    hash = Math.imul(hash ^ bytes[i], UST1_FNV1A32_PRIME) >>> 0;
-  }
+  let i = 0;
+  for (; i < headerEnd; i += 1) hash = Math.imul(hash ^ bytes[i], prime);
   if (length > 56) {
     const zeroEnd = length < 60 ? length : 60;
-    for (let i = 56; i < zeroEnd; i += 1) {
-      hash = Math.imul(hash, UST1_FNV1A32_PRIME) >>> 0;
+    for (; i < zeroEnd; i += 1) hash = Math.imul(hash, prime);
+    const bulkEnd = length - 7;
+    for (; i < bulkEnd; i += 8) {
+      hash = Math.imul(hash ^ bytes[i], prime);
+      hash = Math.imul(hash ^ bytes[i + 1], prime);
+      hash = Math.imul(hash ^ bytes[i + 2], prime);
+      hash = Math.imul(hash ^ bytes[i + 3], prime);
+      hash = Math.imul(hash ^ bytes[i + 4], prime);
+      hash = Math.imul(hash ^ bytes[i + 5], prime);
+      hash = Math.imul(hash ^ bytes[i + 6], prime);
+      hash = Math.imul(hash ^ bytes[i + 7], prime);
     }
-    for (let i = zeroEnd; i < length; i += 1) {
-      hash = Math.imul(hash ^ bytes[i], UST1_FNV1A32_PRIME) >>> 0;
-    }
+    for (; i < length; i += 1) hash = Math.imul(hash ^ bytes[i], prime);
   }
   return hash >>> 0;
 }
@@ -1899,61 +1938,88 @@ function validateRow(kind, row, ctx) {
 // Row word encoding (canonical field order, mask-aware)
 // ---------------------------------------------------------------------------
 
+function pushSinkWord(out, word) {
+  const len = out.len;
+  let words = out.words;
+  if (len === words.length) {
+    words = new Uint32Array(len * 2);
+    words.set(out.words);
+    out.words = words;
+  }
+  words[len] = word >>> 0;
+  out.len = len + 1;
+}
+
 function pushF32Word(out, value, context) {
-  out.push(f32Bits(value, context));
+  pushSinkWord(out, f32Bits(value, context));
 }
 
 function pushLengthWords(out, len, context) {
-  out.push(len.unit >>> 0);
-  pushF32Word(out, len.value, context);
-  pushF32Word(out, len.pxTerm, context);
+  pushSinkWord(out, len.unit);
+  pushSinkWord(out, f32Bits(len.value, context));
+  pushSinkWord(out, f32Bits(len.pxTerm, context));
 }
 
 function pushColorWords(out, color, context) {
-  for (let i = 0; i < 4; i += 1) pushF32Word(out, color[i], context);
+  pushF32Word(out, color[0], context);
+  pushF32Word(out, color[1], context);
+  pushF32Word(out, color[2], context);
+  pushF32Word(out, color[3], context);
 }
 
 function pushAxisWords(out, axis, context) {
-  out.push(axis.kind >>> 0);
-  out.push(axis.keyword >>> 0);
-  out.push(axis.unit >>> 0);
-  pushF32Word(out, axis.value, context);
-  pushF32Word(out, axis.pxTerm, context);
+  pushSinkWord(out, axis.kind);
+  pushSinkWord(out, axis.keyword);
+  pushSinkWord(out, axis.unit);
+  pushSinkWord(out, f32Bits(axis.value, context));
+  pushSinkWord(out, f32Bits(axis.pxTerm, context));
 }
 
 function pushLineWords(out, line) {
-  out.push(line.kind >>> 0);
-  out.push(line.value >>> 0);
-  out.push(line.name >>> 0);
+  pushSinkWord(out, line.kind);
+  pushSinkWord(out, line.value);
+  pushSinkWord(out, line.name);
 }
 
 function pushTrackWords(out, node, depth, context) {
   if (depth > UST1_MAX_TRACK_DEPTH) {
     throw new RangeError(`value ${depth} exceeds limit ${UST1_MAX_TRACK_DEPTH} at ${context}`);
   }
-  out.push(node.kind >>> 0);
-  out.push(node.unit >>> 0);
+  pushSinkWord(out, node.kind);
+  pushSinkWord(out, node.unit);
   pushF32Word(out, node.value, context);
   pushF32Word(out, node.pxTerm, context);
-  out.push(node.countKind >>> 0);
-  out.push(node.count >>> 0);
-  for (const child of [node.min, node.max, node.fitValue]) {
-    if (child === null) {
-      out.push(0);
-    } else {
-      out.push(1);
-      pushTrackWords(out, child, depth + 1, context);
-    }
+  pushSinkWord(out, node.countKind);
+  pushSinkWord(out, node.count);
+  const min = node.min;
+  if (min === null) pushSinkWord(out, 0);
+  else {
+    pushSinkWord(out, 1);
+    pushTrackWords(out, min, depth + 1, context);
   }
-  out.push(node.tracks.length >>> 0);
-  for (const child of node.tracks) pushTrackWords(out, child, depth + 1, context);
-  out.push(node.nameIds.length >>> 0);
-  for (const id of node.nameIds) out.push(id >>> 0);
+  const max = node.max;
+  if (max === null) pushSinkWord(out, 0);
+  else {
+    pushSinkWord(out, 1);
+    pushTrackWords(out, max, depth + 1, context);
+  }
+  const fitValue = node.fitValue;
+  if (fitValue === null) pushSinkWord(out, 0);
+  else {
+    pushSinkWord(out, 1);
+    pushTrackWords(out, fitValue, depth + 1, context);
+  }
+  pushSinkWord(out, node.tracks.length);
+  const children = node.tracks;
+  for (let i = 0; i < children.length; i += 1) pushTrackWords(out, children[i], depth + 1, context);
+  const nameIds = node.nameIds;
+  pushSinkWord(out, nameIds.length);
+  for (let i = 0; i < nameIds.length; i += 1) pushSinkWord(out, nameIds[i]);
 }
 
 function pushTrackListWords(out, tracks, context) {
-  out.push(tracks.length >>> 0);
-  for (const track of tracks) pushTrackWords(out, track, 1, context);
+  pushSinkWord(out, tracks.length);
+  for (let i = 0; i < tracks.length; i += 1) pushTrackWords(out, tracks[i], 1, context);
 }
 
 function createRowSink() {
@@ -1961,14 +2027,7 @@ function createRowSink() {
     words: new Uint32Array(256),
     len: 0,
     push(word) {
-      const len = this.len;
-      if (len === this.words.length) {
-        const next = new Uint32Array(len * 2);
-        next.set(this.words);
-        this.words = next;
-      }
-      this.words[len] = word;
-      this.len = len + 1;
+      pushSinkWord(this, word);
     },
   };
 }
@@ -1976,17 +2035,17 @@ function createRowSink() {
 function encodeRowWordsInto(out, kind, row, fieldMaskLo) {
   switch (kind) {
     case 'gradients': {
-      out.push(row.kind >>> 0);
+      pushSinkWord(out, row.kind >>> 0);
       pushLengthWords(out, row.angle, 'gradients.angle');
       pushLengthWords(out, row.center.x, 'gradients.centerX');
       pushLengthWords(out, row.center.y, 'gradients.centerY');
       pushLengthWords(out, row.end.x, 'gradients.endX');
       pushLengthWords(out, row.end.y, 'gradients.endY');
-      out.push(row.shape >>> 0);
-      out.push(row.sizeKind >>> 0);
+      pushSinkWord(out, row.shape >>> 0);
+      pushSinkWord(out, row.sizeKind >>> 0);
       pushLengthWords(out, row.sizeX, 'gradients.sizeX');
       pushLengthWords(out, row.sizeY, 'gradients.sizeY');
-      out.push(row.stops.length >>> 0);
+      pushSinkWord(out, row.stops.length >>> 0);
       for (const stop of row.stops) {
         pushLengthWords(out, stop.offset, 'gradients.stop.offset');
         pushColorWords(out, stop.color, 'gradients.stop.color');
@@ -1994,17 +2053,17 @@ function encodeRowWordsInto(out, kind, row, fieldMaskLo) {
       break;
     }
     case 'shadows': {
-      out.push(row.target >>> 0);
-      out.push(row.boxLayers >>> 0);
-      out.push(row.textLayers >>> 0);
-      out.push(row.layers.length >>> 0);
+      pushSinkWord(out, row.target >>> 0);
+      pushSinkWord(out, row.boxLayers >>> 0);
+      pushSinkWord(out, row.textLayers >>> 0);
+      pushSinkWord(out, row.layers.length >>> 0);
       for (const layer of row.layers) {
         pushF32Word(out, layer.offsetX, 'shadows.offsetX');
         pushF32Word(out, layer.offsetY, 'shadows.offsetY');
         pushF32Word(out, layer.blur, 'shadows.blur');
         pushF32Word(out, layer.spread, 'shadows.spread');
         pushColorWords(out, layer.color, 'shadows.color');
-        out.push(layer.inset ? 1 : 0);
+        pushSinkWord(out, layer.inset ? 1 : 0);
       }
       break;
     }
@@ -2021,9 +2080,9 @@ function encodeRowWordsInto(out, kind, row, fieldMaskLo) {
       break;
     }
     case 'clipShapes': {
-      out.push(row.kind >>> 0);
-      out.push(row.fillRule >>> 0);
-      out.push(row.points.length >>> 0);
+      pushSinkWord(out, row.kind >>> 0);
+      pushSinkWord(out, row.fillRule >>> 0);
+      pushSinkWord(out, row.points.length >>> 0);
       for (const point of row.points) {
         pushLengthWords(out, point.x, 'clipShapes.point.x');
         pushLengthWords(out, point.y, 'clipShapes.point.y');
@@ -2032,9 +2091,9 @@ function encodeRowWordsInto(out, kind, row, fieldMaskLo) {
       pushLengthWords(out, row.insetRight, 'clipShapes.insetRight');
       pushLengthWords(out, row.insetBottom, 'clipShapes.insetBottom');
       pushLengthWords(out, row.insetLeft, 'clipShapes.insetLeft');
-      out.push(row.roundHorizontal.length >>> 0);
+      pushSinkWord(out, row.roundHorizontal.length >>> 0);
       for (const len of row.roundHorizontal) pushLengthWords(out, len, 'clipShapes.roundHorizontal');
-      out.push(row.roundVertical.length >>> 0);
+      pushSinkWord(out, row.roundVertical.length >>> 0);
       for (const len of row.roundVertical) pushLengthWords(out, len, 'clipShapes.roundVertical');
       pushAxisWords(out, row.radius, 'clipShapes.radius');
       pushAxisWords(out, row.radiusX, 'clipShapes.radiusX');
@@ -2049,12 +2108,12 @@ function encodeRowWordsInto(out, kind, row, fieldMaskLo) {
     }
     case 'filters':
     case 'backdropFilters': {
-      out.push(row.steps.length >>> 0);
+      pushSinkWord(out, row.steps.length >>> 0);
       for (const step of row.steps) {
-        out.push(step.kind >>> 0);
+        pushSinkWord(out, step.kind >>> 0);
         pushF32Word(out, step.value, 'filters.value');
-        out.push(step.resourceId >>> 0);
-        out.push(step.shadowRef >>> 0);
+        pushSinkWord(out, step.resourceId >>> 0);
+        pushSinkWord(out, step.shadowRef >>> 0);
         pushF32Word(out, step.offsetX, 'filters.offsetX');
         pushF32Word(out, step.offsetY, 'filters.offsetY');
         pushF32Word(out, step.blur, 'filters.blur');
@@ -2063,84 +2122,84 @@ function encodeRowWordsInto(out, kind, row, fieldMaskLo) {
       break;
     }
     case 'backgroundLayers': {
-      out.push(row.layers.length >>> 0);
+      pushSinkWord(out, row.layers.length >>> 0);
       for (const layer of row.layers) {
-        out.push(layer.kind >>> 0);
+        pushSinkWord(out, layer.kind >>> 0);
         pushColorWords(out, layer.color, 'backgroundLayers.color');
-        out.push(layer.gradientRef >>> 0);
-        out.push(layer.imageRef >>> 0);
-        out.push(layer.sizeKind >>> 0);
+        pushSinkWord(out, layer.gradientRef >>> 0);
+        pushSinkWord(out, layer.imageRef >>> 0);
+        pushSinkWord(out, layer.sizeKind >>> 0);
         pushLengthWords(out, layer.sizeX, 'backgroundLayers.sizeX');
         pushLengthWords(out, layer.sizeY, 'backgroundLayers.sizeY');
         pushAxisWords(out, layer.positionX, 'backgroundLayers.positionX');
         pushAxisWords(out, layer.positionY, 'backgroundLayers.positionY');
-        out.push(layer.repeatX >>> 0);
-        out.push(layer.repeatY >>> 0);
-        out.push(layer.clip >>> 0);
-        out.push(layer.origin >>> 0);
-        out.push(layer.attachment >>> 0);
+        pushSinkWord(out, layer.repeatX >>> 0);
+        pushSinkWord(out, layer.repeatY >>> 0);
+        pushSinkWord(out, layer.clip >>> 0);
+        pushSinkWord(out, layer.origin >>> 0);
+        pushSinkWord(out, layer.attachment >>> 0);
       }
       break;
     }
     case 'gridTracks': {
-      out.push(row.axis >>> 0);
+      pushSinkWord(out, row.axis >>> 0);
       pushTrackListWords(out, row.tracks, 'gridTracks.tracks');
       pushTrackListWords(out, row.columnTracks, 'gridTracks.columnTracks');
       pushTrackListWords(out, row.rowTracks, 'gridTracks.rowTracks');
-      if (fieldMaskLo & UST1_GRID_EXT_AUTO_FLOW) out.push(row.autoFlow >>> 0);
+      if (fieldMaskLo & UST1_GRID_EXT_AUTO_FLOW) pushSinkWord(out, row.autoFlow >>> 0);
       if (fieldMaskLo & UST1_GRID_EXT_PLACEMENT) {
         pushLineWords(out, row.columnStart);
         pushLineWords(out, row.columnEnd);
         pushLineWords(out, row.rowStart);
         pushLineWords(out, row.rowEnd);
       }
-      if (fieldMaskLo & UST1_GRID_EXT_FLAGS) out.push(row.flags >>> 0);
+      if (fieldMaskLo & UST1_GRID_EXT_FLAGS) pushSinkWord(out, row.flags >>> 0);
       if (fieldMaskLo & UST1_GRID_EXT_AUTO_COLUMNS) pushTrackListWords(out, row.autoColumns, 'gridTracks.autoColumns');
       if (fieldMaskLo & UST1_GRID_EXT_AUTO_ROWS) pushTrackListWords(out, row.autoRows, 'gridTracks.autoRows');
       break;
     }
     case 'animations': {
-      out.push(row.entries.length >>> 0);
+      pushSinkWord(out, row.entries.length >>> 0);
       for (const entry of row.entries) {
-        out.push(entry.entryKind >>> 0);
-        out.push(entry.keyframesRef >>> 0);
-        out.push(entry.propertyId >>> 0);
+        pushSinkWord(out, entry.entryKind >>> 0);
+        pushSinkWord(out, entry.keyframesRef >>> 0);
+        pushSinkWord(out, entry.propertyId >>> 0);
         pushF32Word(out, entry.duration, 'animations.duration');
         pushF32Word(out, entry.delay, 'animations.delay');
-        out.push(entry.easingKind >>> 0);
-        out.push(entry.easingKeyword >>> 0);
+        pushSinkWord(out, entry.easingKind >>> 0);
+        pushSinkWord(out, entry.easingKeyword >>> 0);
         pushF32Word(out, entry.bezierX1, 'animations.bezierX1');
         pushF32Word(out, entry.bezierY1, 'animations.bezierY1');
         pushF32Word(out, entry.bezierX2, 'animations.bezierX2');
         pushF32Word(out, entry.bezierY2, 'animations.bezierY2');
-        out.push(entry.stepsCount >>> 0);
-        out.push(entry.stepsPosition >>> 0);
-        out.push(entry.iterationKind >>> 0);
+        pushSinkWord(out, entry.stepsCount >>> 0);
+        pushSinkWord(out, entry.stepsPosition >>> 0);
+        pushSinkWord(out, entry.iterationKind >>> 0);
         pushF32Word(out, entry.iterationCount, 'animations.iterationCount');
-        out.push(entry.direction >>> 0);
-        out.push(entry.fillMode >>> 0);
-        out.push(entry.playState >>> 0);
-        out.push(entry.easingStops.length >>> 0);
+        pushSinkWord(out, entry.direction >>> 0);
+        pushSinkWord(out, entry.fillMode >>> 0);
+        pushSinkWord(out, entry.playState >>> 0);
+        pushSinkWord(out, entry.easingStops.length >>> 0);
         for (const stop of entry.easingStops) pushF32Word(out, stop, 'animations.easingStops');
       }
       break;
     }
     case 'textExtras': {
-      out.push(row.hasTextStroke ? 1 : 0);
+      pushSinkWord(out, row.hasTextStroke ? 1 : 0);
       pushF32Word(out, row.textStrokeWidth, 'textExtras.textStrokeWidth');
       pushColorWords(out, row.textStrokeColor, 'textExtras.textStrokeColor');
-      out.push(row.hasTextFillColor ? 1 : 0);
+      pushSinkWord(out, row.hasTextFillColor ? 1 : 0);
       pushColorWords(out, row.textFillColor, 'textExtras.textFillColor');
-      out.push(row.fontVariantNumericMask >>> 0);
-      out.push(row.fontFamilyId >>> 0);
-      out.push(row.fontStyle >>> 0);
-      out.push(row.whiteSpace >>> 0);
-      out.push(row.wordBreak >>> 0);
-      out.push(row.overflowWrap >>> 0);
-      out.push(row.flexBasisKind >>> 0);
+      pushSinkWord(out, row.fontVariantNumericMask >>> 0);
+      pushSinkWord(out, row.fontFamilyId >>> 0);
+      pushSinkWord(out, row.fontStyle >>> 0);
+      pushSinkWord(out, row.whiteSpace >>> 0);
+      pushSinkWord(out, row.wordBreak >>> 0);
+      pushSinkWord(out, row.overflowWrap >>> 0);
+      pushSinkWord(out, row.flexBasisKind >>> 0);
       pushF32Word(out, row.flexBasisValue, 'textExtras.flexBasisValue');
       pushF32Word(out, row.flexBasisPxTerm, 'textExtras.flexBasisPxTerm');
-      if (fieldMaskLo & TEXT_EXTRAS_FONT_CHAIN_BIT) out.push(row.fontChainId >>> 0);
+      if (fieldMaskLo & TEXT_EXTRAS_FONT_CHAIN_BIT) pushSinkWord(out, row.fontChainId >>> 0);
       if (fieldMaskLo & TEXT_EXTRAS_BORDER_COLORS_BIT) {
         const sides = Array.isArray(row.borderColors) ? row.borderColors : null;
         for (let side = 0; side < 4; side += 1) {
@@ -2150,20 +2209,20 @@ function encodeRowWordsInto(out, kind, row, fieldMaskLo) {
       break;
     }
     case 'tableStyles': {
-      out.push(row.tableLayout >>> 0);
-      out.push(row.borderCollapse >>> 0);
+      pushSinkWord(out, row.tableLayout >>> 0);
+      pushSinkWord(out, row.borderCollapse >>> 0);
       pushLengthWords(out, row.borderSpacingX, 'tableStyles.borderSpacingX');
       pushLengthWords(out, row.borderSpacingY, 'tableStyles.borderSpacingY');
-      out.push(row.borderSpacingCount >>> 0);
-      out.push(row.captionSide >>> 0);
-      out.push(row.emptyCells >>> 0);
+      pushSinkWord(out, row.borderSpacingCount >>> 0);
+      pushSinkWord(out, row.captionSide >>> 0);
+      pushSinkWord(out, row.emptyCells >>> 0);
       break;
     }
     case 'images': {
-      out.push(row.resourceId >>> 0);
+      pushSinkWord(out, row.resourceId >>> 0);
       pushF32Word(out, row.intrinsicWidth, 'images.intrinsicWidth');
       pushF32Word(out, row.intrinsicHeight, 'images.intrinsicHeight');
-      out.push(row.objectFit >>> 0);
+      pushSinkWord(out, row.objectFit >>> 0);
       pushAxisWords(out, row.objectPositionX, 'images.objectPositionX');
       pushAxisWords(out, row.objectPositionY, 'images.objectPositionY');
       break;
@@ -2177,109 +2236,124 @@ function encodeRowWordsInto(out, kind, row, fieldMaskLo) {
 // Row word decoding (strict, bounds-checked, canonical-aware)
 // ---------------------------------------------------------------------------
 
+class Ust1WordReader {
+  constructor(words, start, end, canonical) {
+    this.words = words;
+    this.cursor = start;
+    this.end = end;
+    this.canonical = canonical;
+  }
+
+  remaining() {
+    return this.end - this.cursor;
+  }
+
+  u32(context) {
+    const cursor = this.cursor;
+    if (cursor >= this.end) {
+      throw new RangeError(`truncated UST1 stream at ${context}`);
+    }
+    this.cursor = cursor + 1;
+    return this.words[cursor] >>> 0;
+  }
+
+  f32(context) {
+    const bits = this.u32(context);
+    u32Scratch[0] = bits;
+    const value = f32Scratch[0];
+    if (!Number.isFinite(value)) {
+      throw new RangeError(`non-finite f32 at ${context}`);
+    }
+    if (this.canonical && bits === 0x80000000) {
+      throw new RangeError(`negative zero f32 in canonical stream at ${context}`);
+    }
+    return value === 0 ? 0 : value;
+  }
+
+  bool(context) {
+    const word = this.u32(context);
+    if (word === 0) return false;
+    if (word === 1) return true;
+    throw new RangeError(`invalid bool word ${word} at ${context}`);
+  }
+
+  count(max, context) {
+    const value = this.u32(context);
+    if (value > max) {
+      throw new RangeError(`value ${value} exceeds limit ${max} at ${context}`);
+    }
+    if (value > this.end - this.cursor) {
+      throw new RangeError(`truncated UST1 stream at ${context}`);
+    }
+    return value;
+  }
+
+  length(context) {
+    const unit = this.u32(context);
+    const value = this.f32(context);
+    const pxTerm = this.f32(context);
+    return { unit, value, pxTerm };
+  }
+
+  color(context) {
+    return [this.f32(context), this.f32(context), this.f32(context), this.f32(context)];
+  }
+
+  axis(context) {
+    const kind = this.u32(context);
+    const keyword = this.u32(context);
+    const unit = this.u32(context);
+    const value = this.f32(context);
+    const pxTerm = this.f32(context);
+    return { kind, keyword, unit, value, pxTerm };
+  }
+
+  line(context) {
+    const kind = this.u32(context);
+    const value = this.u32(context);
+    const name = this.u32(context);
+    return { kind, value, name };
+  }
+
+  optionalTrack(depth, context) {
+    const word = this.u32(context);
+    if (word === 0) return null;
+    if (word === 1) return this.track(depth, context);
+    throw new RangeError(`invalid bool word ${word} at ${context}`);
+  }
+
+  track(depth, context) {
+    if (depth > UST1_MAX_TRACK_DEPTH) {
+      throw new RangeError(`value ${depth} exceeds limit ${UST1_MAX_TRACK_DEPTH} at ${context}`);
+    }
+    const kind = this.u32(context);
+    const unit = this.u32(context);
+    const value = this.f32(context);
+    const pxTerm = this.f32(context);
+    const countKind = this.u32(context);
+    const count = this.u32(context);
+    const min = this.optionalTrack(depth + 1, context);
+    const max = this.optionalTrack(depth + 1, context);
+    const fitValue = this.optionalTrack(depth + 1, context);
+    const trackCount = this.count(UST1_MAX_CHILDREN, context);
+    const tracks = new Array(trackCount);
+    for (let i = 0; i < trackCount; i += 1) tracks[i] = this.track(depth + 1, context);
+    const nameCount = this.count(UST1_MAX_CHILDREN, context);
+    const nameIds = new Array(nameCount);
+    for (let i = 0; i < nameCount; i += 1) nameIds[i] = this.u32(context);
+    return { kind, unit, value, pxTerm, countKind, count, min, max, fitValue, tracks, nameIds };
+  }
+
+  trackList(context) {
+    const count = this.count(UST1_MAX_CHILDREN, context);
+    const tracks = new Array(count);
+    for (let i = 0; i < count; i += 1) tracks[i] = this.track(1, context);
+    return tracks;
+  }
+}
+
 function makeWordReader(words, start, end, canonical) {
-  return {
-    words,
-    cursor: start,
-    end,
-    canonical,
-    remaining() {
-      return this.end - this.cursor;
-    },
-    u32(context) {
-      if (this.cursor >= this.end) {
-        throw new RangeError(`truncated UST1 stream at ${context}`);
-      }
-      const value = this.words[this.cursor] >>> 0;
-      this.cursor += 1;
-      return value;
-    },
-    f32(context) {
-      const bits = this.u32(context);
-      u32Scratch[0] = bits;
-      const value = f32Scratch[0];
-      if (!Number.isFinite(value)) {
-        throw new RangeError(`non-finite f32 at ${context}`);
-      }
-      if (this.canonical && bits === 0x80000000) {
-        throw new RangeError(`negative zero f32 in canonical stream at ${context}`);
-      }
-      return value === 0 ? 0 : value;
-    },
-    bool(context) {
-      const word = this.u32(context);
-      if (word === 0) return false;
-      if (word === 1) return true;
-      throw new RangeError(`invalid bool word ${word} at ${context}`);
-    },
-    count(max, context) {
-      const value = this.u32(context);
-      if (value > max) {
-        throw new RangeError(`value ${value} exceeds limit ${max} at ${context}`);
-      }
-      if (value > this.remaining()) {
-        throw new RangeError(`truncated UST1 stream at ${context}`);
-      }
-      return value;
-    },
-    length(context) {
-      const unit = this.u32(context);
-      const value = this.f32(context);
-      const pxTerm = this.f32(context);
-      return { unit, value, pxTerm };
-    },
-    color(context) {
-      return [this.f32(context), this.f32(context), this.f32(context), this.f32(context)];
-    },
-    axis(context) {
-      const kind = this.u32(context);
-      const keyword = this.u32(context);
-      const unit = this.u32(context);
-      const value = this.f32(context);
-      const pxTerm = this.f32(context);
-      return { kind, keyword, unit, value, pxTerm };
-    },
-    line(context) {
-      return {
-        kind: this.u32(context),
-        value: this.u32(context),
-        name: this.u32(context),
-      };
-    },
-    optionalTrack(depth, context) {
-      const word = this.u32(context);
-      if (word === 0) return null;
-      if (word === 1) return this.track(depth, context);
-      throw new RangeError(`invalid bool word ${word} at ${context}`);
-    },
-    track(depth, context) {
-      if (depth > UST1_MAX_TRACK_DEPTH) {
-        throw new RangeError(`value ${depth} exceeds limit ${UST1_MAX_TRACK_DEPTH} at ${context}`);
-      }
-      const kind = this.u32(context);
-      const unit = this.u32(context);
-      const value = this.f32(context);
-      const pxTerm = this.f32(context);
-      const countKind = this.u32(context);
-      const count = this.u32(context);
-      const min = this.optionalTrack(depth + 1, context);
-      const max = this.optionalTrack(depth + 1, context);
-      const fitValue = this.optionalTrack(depth + 1, context);
-      const trackCount = this.count(UST1_MAX_CHILDREN, context);
-      const tracks = new Array(trackCount);
-      for (let i = 0; i < trackCount; i += 1) tracks[i] = this.track(depth + 1, context);
-      const nameCount = this.count(UST1_MAX_CHILDREN, context);
-      const nameIds = new Array(nameCount);
-      for (let i = 0; i < nameCount; i += 1) nameIds[i] = this.u32(context);
-      return { kind, unit, value, pxTerm, countKind, count, min, max, fitValue, tracks, nameIds };
-    },
-    trackList(context) {
-      const count = this.count(UST1_MAX_CHILDREN, context);
-      const tracks = new Array(count);
-      for (let i = 0; i < count; i += 1) tracks[i] = this.track(1, context);
-      return tracks;
-    },
-  };
+  return new Ust1WordReader(words, start, end, canonical);
 }
 
 function decodeGradientsRow(r) {
@@ -2805,11 +2879,24 @@ function canonicalizeDocument(doc) {
   const uniqueByString = new Map();
   for (let i = 0; i < inputStrings.length; i += 1) {
     const s = inputStrings[i];
-    const bytes = utf8EncodeText(s, `strings[${i}]`);
-    if (!uniqueByString.has(s)) uniqueByString.set(s, { s, bytes });
+    let bmpOnly = true;
+    for (let k = 0; k < s.length; k += 1) {
+      if (s.charCodeAt(k) >= 0xd800) {
+        bmpOnly = false;
+        break;
+      }
+    }
+    if (!uniqueByString.has(s)) {
+      uniqueByString.set(s, { s, bmpOnly, bytes: null });
+    }
   }
   const canonicalPairs = Array.from(uniqueByString.values());
-  canonicalPairs.sort((a, b) => compareByteArrays(a.bytes, b.bytes));
+  canonicalPairs.sort((a, b) => {
+    if (a.bmpOnly && b.bmpOnly) return a.s < b.s ? -1 : (a.s > b.s ? 1 : 0);
+    if (a.bytes === null) a.bytes = utf8EncodeText(a.s, 'string');
+    if (b.bytes === null) b.bytes = utf8EncodeText(b.s, 'string');
+    return compareByteArrays(a.bytes, b.bytes);
+  });
   const newIdByString = new Map();
   for (let i = 0; i < canonicalPairs.length; i += 1) {
     newIdByString.set(canonicalPairs[i].s, i + 1);
@@ -3130,10 +3217,9 @@ function cloneUst1Value(value) {
     }
     return out;
   }
-  const keys = Object.keys(value);
   const out = {};
-  for (let i = 0; i < keys.length; i += 1) {
-    const key = keys[i];
+  for (const key in value) {
+    if (!OWN.call(value, key)) continue;
     const item = value[key];
     out[key] = item !== null && typeof item === "object" ? cloneUst1Value(item) : item;
   }
