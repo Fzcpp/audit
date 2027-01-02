@@ -341,7 +341,7 @@ test('GL 门兼容 scenarios 数组/字典与 {glDrawCallsUi} / stats 包装', (
   assert.equal(evaluateM1Gates(rObj).overallPass, true);
 });
 
-test('异常 report 输入不抛错且失败关闭；统计计数自洽', () => {
+test('非对象 report 输入按缺失指标失败关闭且不抛错；统计计数自洽', () => {
   for (const bad of [null, undefined, 0, 'x', [], true]) {
     const res = evaluateM1Gates(bad);
     assert.equal(res.overallPass, false);

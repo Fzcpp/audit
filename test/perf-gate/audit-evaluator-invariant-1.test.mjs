@@ -124,11 +124,13 @@ test('M1127 不变量：segments 循环引用 backdropMode 不得让滚动段候
   assert.equal(g.status, 'pass');
 });
 
-test('M1127 不变量：segments 第一段 metrics getter 抛错时滚动门失败关闭（不得误采信后继段）', () => {
+test('M1201 ADR-037：segments 第一段 metrics getter 抛错时抛带 cause 的类型化错误（不得误采信后继段）', () => {
+  const boom = new Error('metrics boom');
   const badSeg = { segment: 'cr-scroll', backdropMode: 'live' };
   Object.defineProperty(badSeg, 'metrics', {
-    get() { throw new Error('metrics boom'); },
+    get() { throw boom; },
   });
+  let fallbackHits = 0;
   const report = makePassingReport({
     scroll: undefined,
     segments: [
@@ -136,14 +138,17 @@ test('M1127 不变量：segments 第一段 metrics getter 抛错时滚动门失�
       {
         segment: 'cr-scroll-2',
         backdropMode: 'live',
-        metrics: { drawMs: { mean: 2.0, count: 10, validCount: 10 } },
+        get metrics() { fallbackHits += 1; return { drawMs: { mean: 2.0, count: 10, validCount: 10 } }; },
       },
     ],
   });
-  const res = evaluateM1Gates(report);
-  const g = gateOf(res, M1_GATE_IDS.scrollDrawMsLiveBackdrop);
-  assert.equal(g.status, 'fail');
-  assert.equal(g.reason, 'invalid-samples');
+  assert.throws(() => evaluateM1Gates(report), (err) => {
+    assert.equal(err.name, 'PerfGateEvaluationError');
+    assert.equal(err.code, 'PERF_GATE_EVALUATION_ERROR');
+    assert.equal(err.cause, boom);
+    return true;
+  });
+  assert.equal(fallbackHits, 0);
 });
 
 test('M1127 不变量：segments BigInt backdropMode 不得抛错穿透裁决（后继合法段仍可采信）', () => {
@@ -184,29 +189,31 @@ test('M1127 不变量：用户伪造 __metricCandidate 的非字符串 sourcePat
   assert.equal(typeof g.sourcePath === 'string' || g.sourcePath === null, true);
 });
 
-test('M1127 不变量：renderSummaryMarkdown 对 summary 抛错 getter 不抛错（失败关闭渲染）', () => {
+test('M1201 ADR-037：renderSummaryMarkdown 对 summary 抛错 getter 抛带 cause 的类型化错误', () => {
+  const boom = new Error('overallPass boom');
   const summary = {};
   Object.defineProperty(summary, 'overallPass', {
-    get() { throw new Error('overallPass boom'); },
+    get() { throw boom; },
   });
-  let md;
-  assert.doesNotThrow(() => {
-    md = renderSummaryMarkdown(makePassingReport(), [], summary);
+  assert.throws(() => renderSummaryMarkdown(makePassingReport(), [], summary), (err) => {
+    assert.equal(err.name, 'PerfGateEvaluationError');
+    assert.equal(err.code, 'PERF_GATE_EVALUATION_ERROR');
+    assert.equal(err.cause, boom);
+    return true;
   });
-  assert.equal(typeof md, 'string');
-  assert.match(md, /FAIL/);
 });
 
-test('M1127 不变量：renderSummaryMarkdown 对 gate 元素抛错 getter 不抛错', () => {
+test('M1201 ADR-037：renderSummaryMarkdown 对 gate 元素抛错 getter 抛带 cause 的类型化错误', () => {
+  const boom = new Error('measured boom');
   const g = { gateId: 'x-gate', status: 'pass', threshold: 1, message: 'ok' };
   Object.defineProperty(g, 'measured', {
-    get() { throw new Error('measured boom'); },
+    get() { throw boom; },
   });
-  let md;
-  assert.doesNotThrow(() => {
-    md = renderSummaryMarkdown(makePassingReport(), [g], { overallPass: false });
+  assert.throws(() => renderSummaryMarkdown(makePassingReport(), [g], { overallPass: false }), (err) => {
+    assert.equal(err.code, 'PERF_GATE_EVALUATION_ERROR');
+    assert.equal(err.cause, boom);
+    return true;
   });
-  assert.match(md, /x-gate/);
 });
 
 test('M1127 不变量：renderSummaryMarkdown 对 report.gates 有状态 getter 只读一次（防二次读漂移抛错）', () => {
@@ -228,28 +235,30 @@ test('M1127 不变量：renderSummaryMarkdown 对 report.gates 有状态 getter 
   assert.match(md, /stateful-gate/);
 });
 
-test('M1127 不变量：renderSummaryMarkdown 对 gates 数组元素抛错 getter 不抛错', () => {
+test('M1201 ADR-037：renderSummaryMarkdown 对 gates 数组元素抛错 getter 抛带 cause 的类型化错误', () => {
+  const boom = new Error('elem boom');
   const arr = [];
   Object.defineProperty(arr, '0', {
-    get() { throw new Error('elem boom'); },
+    get() { throw boom; },
   });
-  let md;
-  assert.doesNotThrow(() => {
-    md = renderSummaryMarkdown(makePassingReport(), arr, { overallPass: true });
+  assert.throws(() => renderSummaryMarkdown(makePassingReport(), arr, { overallPass: true }), (err) => {
+    assert.equal(err.code, 'PERF_GATE_EVALUATION_ERROR');
+    assert.equal(err.cause, boom);
+    return true;
   });
-  assert.match(md, /unreadable/);
 });
 
-test('M1127 不变量：renderSummaryMarkdown 对 gateId 抛错 getter 不抛错', () => {
+test('M1201 ADR-037：renderSummaryMarkdown 对 gateId 抛错 getter 抛带 cause 的类型化错误', () => {
+  const boom = new Error('gateId boom');
   const g = { status: 'pass', measured: 1, threshold: 1, message: 'ok' };
   Object.defineProperty(g, 'gateId', {
-    get() { throw new Error('gateId boom'); },
+    get() { throw boom; },
   });
-  let md;
-  assert.doesNotThrow(() => {
-    md = renderSummaryMarkdown(makePassingReport(), [g], { overallPass: true });
+  assert.throws(() => renderSummaryMarkdown(makePassingReport(), [g], { overallPass: true }), (err) => {
+    assert.equal(err.code, 'PERF_GATE_EVALUATION_ERROR');
+    assert.equal(err.cause, boom);
+    return true;
   });
-  assert.equal(typeof md, 'string');
 });
 
 test('M1127 有效输入不回归：renderSummaryMarkdown 正常门表保持可读', () => {
