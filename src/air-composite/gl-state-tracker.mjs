@@ -27,11 +27,12 @@
  *     the proxied viewport for the current microtask tick, and property-access
  *     traps on gl.viewport/gl.scissor drop that memo synchronously on any
  *     write (a proxied call, boot's bypassed call, or an external method
- *     assignment) so the next read re-queries exactly once; proxies whose
- *     `bypass` never toggles keep per-snapshot reads, and once the proxy is
- *     restored the raw methods are wrapped and tracking resumes. Proxied
- *     scissor boxes mirror the same bypassSeen-gated mode cache, observable
- *     signature and write-trap invalidation as proxied viewports;
+ *     assignment) so the next read re-queries exactly once; snapshots share
+ *     that same-tick memo (and observable signature) for proxies whose
+ *     `bypass` never toggles too, and once the proxy is restored the raw
+ *     methods are wrapped and tracking resumes. Proxied scissor boxes mirror
+ *     the same bypassSeen-gated mode cache, observable signature, same-tick
+ *     memo and write-trap invalidation as proxied viewports;
  *   - snapshots copy cached values only, never call getParameter per frame;
  *   - contexts whose methods cannot be wrapped (frozen/exotic host objects, no
  *     getParameter) transparently fall back to the previous per-snapshot read.
@@ -855,8 +856,9 @@ function installStateWrappers(gl, state) {
       const proxyField = PROXY_FIELD_BY_METHOD.get(name);
       if (proxyField && transformProxyInstalled(gl, proxyField)) {
         // Leave the proxy function object (and its dispose marker) intact and
-        // read the applied transform from GL per snapshot instead. Trap the
-        // property so any write through or around the proxy drops the memo.
+        // read the applied transform through the same-tick proxy memo instead.
+        // Trap the property so any write through or around the proxy drops the
+        // memo.
         state[proxyField.flag] = true;
         installProxyWriteTrap(gl, state, proxyField);
         continue;
@@ -1089,9 +1091,15 @@ function refreshProxiedScissorFromModeCache(gl, state, observableHint) {
 function refreshProxiedTransform(gl, state, field) {
   if (!state[field.flag]) return;
   if (!transformProxyInstalled(gl, field) && tryAdoptTransform(gl, state, field)) return;
-  if (state.proxyBypassSeen) {
-    if (field === PROXY_VIEWPORT_FIELD && refreshProxiedViewportFromModeCache(gl, state)) return;
-    if (field === PROXY_SCISSOR_FIELD && refreshProxiedScissorFromModeCache(gl, state)) return;
+  const isViewport = field === PROXY_VIEWPORT_FIELD;
+  const observable = isViewport ? readProxyViewportSignature(gl) : readProxyScissorSignature(gl);
+  if (state.proxyBypassSeen && observable) {
+    if (isViewport && refreshProxiedViewportFromModeCache(gl, state, observable)) return;
+    if (!isViewport && refreshProxiedScissorFromModeCache(gl, state, observable)) return;
+  }
+  const fresh = isViewport ? state.proxyViewportFresh : state.proxyScissorFresh;
+  if (fresh && (!observable || (isViewport ? sameProxyViewportSignature(state) : sameProxyScissorSignature(state)))) {
+    return;
   }
   state[field.stateKey] = queryQuad(gl, field.pname);
 }
