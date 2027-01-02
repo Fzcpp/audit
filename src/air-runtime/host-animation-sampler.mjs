@@ -1512,8 +1512,8 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       if (pseudoKey === '') {
         row = rowByNode.get(node) || null;
         if (row === null) {
-          const nodeId = Number.isInteger(node.nodeId) ? node.nodeId : null;
-          if (nodeId !== null) row = rowByNodeId.get(nodeId) || null;
+          const nid = node.nodeId;
+          if (typeof nid === 'number' && Number.isInteger(nid)) row = rowByNodeId.get(nid) || null;
         }
       } else {
         if (pseudoRowByNode !== null) {
@@ -1521,9 +1521,9 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
           if (byPseudo) row = byPseudo.get(pseudoKey) || null;
         }
         if (row === null && pseudoRowByNodeId !== null) {
-          const nodeId = Number.isInteger(node.nodeId) ? node.nodeId : null;
-          if (nodeId !== null) {
-            const byPseudoId = pseudoRowByNodeId.get(nodeId);
+          const nid = node.nodeId;
+          if (typeof nid === 'number' && Number.isInteger(nid)) {
+            const byPseudoId = pseudoRowByNodeId.get(nid);
             if (byPseudoId) row = byPseudoId.get(pseudoKey) || null;
           }
         }
