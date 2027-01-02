@@ -11,7 +11,7 @@
  *     harness row-for-row;
  *   - resolveStyleCoreSelectorParser exposes the kernel parser for bindings
  *     that advertise the 8 selector-parse exports (the unified core dist)
- *     and returns null (JS fallback) for absent / partial surfaces (exports
+ *     and returns null for absent / partial surfaces (exports
  *     without selector-parse, partial exports, non-object input);
  *   - a complete selector surface with a wrong selector ABI fails closed.
  */
@@ -196,8 +196,7 @@ test('M477 kernel parser parse errors surface as SelectorError with JS parser pa
   );
 });
 
-test('M477 createSelectorParser binding shapes fail closed or fall back to the JS parser', () => {
-  // Non-object kernel export surfaces fail closed with the typed kernel error.
+test('M477/M1172 ADR-037 createSelectorParser binding shapes fail closed with no JS parser fallback', () => {
   for (const bad of [42, 'parser', true]) {
     assert.throws(
       () => createSelectorParser({ exports: bad, memory: null }),
@@ -206,35 +205,36 @@ test('M477 createSelectorParser binding shapes fail closed or fall back to the J
       `createSelectorParser rejects ${String(bad)}`,
     );
   }
-  // Object surfaces without the selector-parse exports settle on the JS
-  // parser instead of throwing at construction.
   for (const jsOnly of [{}, { parseSelectorList: 'nope' }, []]) {
-    const parser = createSelectorParser({ exports: jsOnly, memory: null });
-    assert.equal(parser.mode, 'js', `${JSON.stringify(jsOnly)} falls back to the JS parser`);
-    assert.deepEqual(parser.parseSelectorList('.a > .b'), parseSelectorList('.a > .b'));
+    assert.throws(
+      () => createSelectorParser({ exports: jsOnly, memory: null }),
+      (err) => err instanceof SelectorKernelError && err.code === 'SELECTOR_KERNEL_MISSING_EXPORTS',
+      `${JSON.stringify(jsOnly)} fails closed without falling back to the JS parser`,
+    );
   }
+  assert.throws(
+    () => createSelectorParser(),
+    (err) => err instanceof SelectorKernelError && err.code === 'SELECTOR_KERNEL_INVALID_SOURCE',
+  );
 });
 
-test('M477 resolveStyleCoreSelectorParser: kernel parser for selector-parse surfaces, null for JS fallback', () => {
-  // Absent / non-object sources keep the JS fallback.
+test('M477 resolveStyleCoreSelectorParser: kernel parser for selector-parse surfaces, null when surface absent', () => {
+  // Absent / non-object sources yield no kernel parser (null).
   assert.equal(resolveStyleCoreSelectorParser(undefined), null);
   assert.equal(resolveStyleCoreSelectorParser(null), null);
   assert.equal(resolveStyleCoreSelectorParser(42), null);
   assert.equal(resolveStyleCoreSelectorParser({}), null);
 
-  // Surface without selector-parse exports -> JS fallback.
-  const noSelectorParse = new Proxy(coreV5.exports, {
-    get(target, prop, receiver) {
-      if (typeof prop === 'string' && prop.startsWith('air_style_selector_') && !prop.startsWith('air_style_selector_query_')) {
-        return undefined;
-      }
-      return Reflect.get(target, prop, receiver);
-    },
-  });
+  // Surface without selector-parse exports -> null (no kernel parser).
+  const noSelectorParse = {};
+  for (const key of Object.keys(coreV5.exports)) {
+    if (key.startsWith('air_style_selector_') && !key.startsWith('air_style_selector_query_')) continue;
+    noSelectorParse[key] = coreV5.exports[key];
+  }
   assert.equal(hasSelectorKernelExports(noSelectorParse), false);
   assert.equal(resolveStyleCoreSelectorParser({ exports: noSelectorParse, memory: coreV5.memory }), null);
 
-  // Partial selector surface is treated as absent -> JS fallback.
+  // Partial selector surface is treated as absent -> null.
   const partial = { ...selectorWasm.exports };
   delete partial.air_style_selector_error_message_len;
   assert.equal(resolveStyleCoreSelectorParser({ exports: partial, memory: selectorWasm.memory }), null);
