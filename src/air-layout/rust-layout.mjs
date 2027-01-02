@@ -1987,6 +1987,67 @@ function buildDefaultWords() {
   return DEFAULT_WORDS_TEMPLATE.slice();
 }
 
+const TEXT_ROW_MAX_WIDTH_BITS = f32Bits(100);
+const TEXT_ROW_WORDS_TEMPLATE = (() => {
+  const words = DEFAULT_WORDS_TEMPLATE.slice();
+  writeEnumWord(words, V2W.DISPLAY, 'display', 'inline-block');
+  return words;
+})();
+
+function buildTextRowWordsTemplate() {
+  return TEXT_ROW_WORDS_TEMPLATE.slice();
+}
+
+function normalizeTextOverflowValue(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number') return value === 1 ? 'ellipsis' : (value === 0 ? 'clip' : null);
+  if (typeof value === 'string') {
+    const s = value.trim().toLowerCase();
+    if (s === 'ellipsis') return 'ellipsis';
+    if (s === 'clip') return 'clip';
+    return null;
+  }
+  if (typeof value === 'object') {
+    let inner;
+    try {
+      inner = value.textOverflow !== undefined ? value.textOverflow
+        : (value['text-overflow'] !== undefined ? value['text-overflow']
+          : (value.value !== undefined ? value.value : value.text));
+    } catch (_rawReadError) { return null; }
+    return normalizeTextOverflowValue(inner);
+  }
+  return null;
+}
+
+const DEFAULT_EMPTY_CALL_OPTIONS = Object.freeze({});
+const FONT_ASSET_FALLBACK_STATUS_LUT = (() => {
+  const lut = new Uint8Array(64);
+  for (const s of [21, 22, 23, 24, 25, 26, 39]) lut[s] = 1;
+  return lut;
+})();
+const FONT_ASSET_FALLBACK_DISABLED_PASS = Object.freeze({ disableFontAssets: true });
+
+const LINE_TEXT_PROPERTY_DESC = {
+  value: '',
+  enumerable: false,
+  writable: true,
+  configurable: true,
+};
+
+function codePointOffsetsOf(text) {
+  const offsets = [0];
+  const len = text.length;
+  for (let i = 0; i < len; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i += 1;
+    }
+    offsets.push(i + 1);
+  }
+  return offsets;
+}
+
 function asMathDecompTable(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
 }
@@ -6480,31 +6541,31 @@ export function createRustLayout(options = {}) {
       } else {
         meta[row] = resolveStyleFor(nodes[row], env, null, null);
       }
-      if (isTextRows[row] && meta[row].words[V2W.DISPLAY] !== DISPLAY_NONE_CODE) {
+      const info = meta[row];
+      if (isTextRows[row] && info.words[V2W.DISPLAY] !== DISPLAY_NONE_CODE) {
         // Text nodes are anonymous inline text runs: keep only the inherited
         // text-ish style fields; box-model / positioning properties from the
         // parent element record never apply to the text node itself.
-        const src = meta[row].words;
-        const textWords = buildDefaultWords();
-        textWords[V2W.DISPLAY] = DISPLAY_INLINE_BLOCK_CODE;
+        const src = info.words;
+        const textWords = buildTextRowWordsTemplate();
         // `text-indent` is deliberately not inherited by the anonymous text row:
         // the containing block already applies its first-line indent to this
         // inline-block item, so copying it into the row's own style would
         // subtract the indent a second time from the row's wrap budget.
-        for (let w = 0; w < TEXT_ROW_INHERITED_WORDS.length; w += 1) {
-          const word = TEXT_ROW_INHERITED_WORDS[w];
+        for (let i = 0; i < TEXT_ROW_INHERITED_WORDS.length; i += 1) {
+          const word = TEXT_ROW_INHERITED_WORDS[i];
           textWords[word] = src[word] >>> 0;
         }
         // Shrink-to-fit clamp: wrapping inline-block text runs wrap at the
         // containing block content width and shrink to the measured run width.
         // Nowrap/pre runs keep their full measured width (overflowing the
         // container until text-overflow: ellipsis truncates them).
-        const wsKw = meta[row].snapshot && meta[row].snapshot.whiteSpaceKeyword;
+        const wsKw = info.snapshot && info.snapshot.whiteSpaceKeyword;
         if (wsKw !== 'nowrap' && wsKw !== 'pre') {
           textWords[V2W.MAX_WIDTH_UNIT] = V2U.percent;
-          textWords[V2W.MAX_WIDTH_VALUE] = f32Bits(100);
+          textWords[V2W.MAX_WIDTH_VALUE] = TEXT_ROW_MAX_WIDTH_BITS;
         }
-        meta[row].words = textWords;
+        info.words = textWords;
       }
       if (isTextRows[row]) {
         // Anonymous text runs are in-flow inline content of their parent box:
@@ -6513,22 +6574,20 @@ export function createRustLayout(options = {}) {
         // `position: absolute` would flag the text row NODE_ABSOLUTE and make
         // the kernel skip it as out-of-flow inline content, collapsing the
         // parent's intrinsic width to its padding/border chrome.
-        meta[row].absolute = false;
-        meta[row].fixed = false;
-        meta[row].sticky = false;
-        meta[row].transformCb = false;
-        meta[row].hasOrder = false;
-        meta[row].clipsOverflow = false;
-        meta[row].overflowVisible = true;
-        meta[row].borderLeft = 0;
-        meta[row].borderTop = 0;
-        meta[row].borderRight = 0;
-        meta[row].borderBottom = 0;
+        info.absolute = false;
+        info.fixed = false;
+        info.sticky = false;
+        info.transformCb = false;
+        info.hasOrder = false;
+        info.clipsOverflow = false;
+        info.overflowVisible = true;
+        info.borderLeft = 0;
+        info.borderTop = 0;
+        info.borderRight = 0;
+        info.borderBottom = 0;
       }
-      if ((meta[row].words[V2W.VERTICAL_ALIGN] >>> 0) === 0) {
-        const vaWords = meta[row].words.slice(0, STYLE_WORDS);
-        vaWords[V2W.VERTICAL_ALIGN] = VA_TOP_CODE;
-        meta[row].words = vaWords;
+      if ((info.words[V2W.VERTICAL_ALIGN] >>> 0) === 0) {
+        info.words[V2W.VERTICAL_ALIGN] = VA_TOP_CODE;
       }
       meta[row].parentRow = parentRows[row];
       meta[row].row = row;
@@ -7103,10 +7162,8 @@ export function createRustLayout(options = {}) {
       run.row = row;
       rowRunId[row] = runs.length;
       if (!selectedAsset) {
-        const textWords = meta[row].words.slice(0, STYLE_WORDS);
-        textWords[V2W.LINE_HEIGHT_KIND] = STYLE_V2_KIND.lineHeight.px;
-        textWords[V2W.LINE_HEIGHT_VALUE] = f32Bits(run.normalLineHeight);
-        meta[row].words = textWords;
+        info.words[V2W.LINE_HEIGHT_KIND] = STYLE_V2_KIND.lineHeight.px;
+        info.words[V2W.LINE_HEIGHT_VALUE] = f32Bits(run.normalLineHeight);
       }
       runs.push(run);
     }
@@ -7249,10 +7306,8 @@ export function createRustLayout(options = {}) {
         return copy || words;
       };
       if (n > 0 && !isTextRows[0] && Number.isFinite(rootFontSize) && rootFontSize > 0) {
-        const rootWords = meta[0].words.slice(0, STYLE_WORDS);
-        rootWords[V2W.FONT_SIZE_KIND] = STYLE_V2_KIND.scalar.value;
-        rootWords[V2W.FONT_SIZE_VALUE] = f32Bits(rootFontSize);
-        meta[0].words = rootWords;
+        meta[0].words[V2W.FONT_SIZE_KIND] = STYLE_V2_KIND.scalar.value;
+        meta[0].words[V2W.FONT_SIZE_VALUE] = f32Bits(rootFontSize);
       }
       const foldViewportUnits = (words) => {
         let copy = null;
@@ -7663,9 +7718,17 @@ export function createRustLayout(options = {}) {
     const pseudoEntries = [];
     const hasPseudoTable = pseudoCount === outCount && pseudoPtr !== 0 && pseudoCount > 0;
 
+    const sourceOffsetsCache = new Map();
     const readLines = (rowStart, rowCount, sourceText) => {
       const lines = [];
-      const chars = typeof sourceText === 'string' && sourceText.length > 0 ? Array.from(sourceText) : null;
+      let chars = null;
+      if (rowCount > 0 && linesPtr !== 0 && typeof sourceText === 'string' && sourceText.length > 0) {
+        chars = sourceOffsetsCache.get(sourceText);
+        if (chars === undefined) {
+          chars = codePointOffsetsOf(sourceText);
+          sourceOffsetsCache.set(sourceText, chars);
+        }
+      }
       if (rowCount > 0 && linesPtr !== 0) {
         for (let j = 0; j < rowCount; j += 1) {
           const lineIdx = rowStart + j;
@@ -7681,18 +7744,21 @@ export function createRustLayout(options = {}) {
           if (chars) {
             const startChar = outU32[lbw + (LINE_OFF_START_CHAR >>> 2)];
             const endChar = outU32[lbw + (LINE_OFF_END_CHAR >>> 2)];
-            if (endChar > startChar && startChar < chars.length) {
+            const offsets = chars;
+            const charLen = offsets.length - 1;
+            if (endChar > startChar && startChar < charLen) {
               const lineFlags = outU32[lbw + (LINE_OFF_FLAGS >>> 2)];
               // LINE_FLAG_ELLIPSIS lines reserve the trailing slot (end_char-1)
               // for the rendered U+2026 ellipsis; the source prefix is
               // [start_char, end_char - 1).
-              const slice = (lineFlags & LINE_FLAG_ELLIPSIS) !== 0
-                ? `${chars.slice(startChar, Math.min(Math.max(startChar, endChar - 1), chars.length)).join('')}\u2026`
-                : chars.slice(startChar, Math.min(endChar, chars.length)).join('');
+              const endSlot = (lineFlags & LINE_FLAG_ELLIPSIS) !== 0
+                ? Math.min(Math.max(startChar, endChar - 1), charLen)
+                : Math.min(endChar, charLen);
+              let slice = sourceText.slice(offsets[startChar], offsets[endSlot]);
+              if ((lineFlags & LINE_FLAG_ELLIPSIS) !== 0) slice += '\u2026';
               try {
-                Object.defineProperty(line, 'text', {
-                  value: slice, enumerable: false, writable: true, configurable: true,
-                });
+                LINE_TEXT_PROPERTY_DESC.value = slice;
+                Object.defineProperty(line, 'text', LINE_TEXT_PROPERTY_DESC);
               } catch (_lineSliceErr) { /* ignore */ }
             }
           }
@@ -7722,6 +7788,14 @@ export function createRustLayout(options = {}) {
       };
     };
 
+    const pseudoTextByOriginKind = pseudoSpecs.length > 0 ? new Map() : null;
+    if (pseudoTextByOriginKind) {
+      for (let pi = 0; pi < pseudoSpecs.length; pi += 1) {
+        const spec = pseudoSpecs[pi];
+        const key = spec.originRow * 4 + spec.kind;
+        if (!pseudoTextByOriginKind.has(key)) pseudoTextByOriginKind.set(key, spec.text || '');
+      }
+    }
     const outputOriginRows = new Array(outCount);
     for (let i = 0; i < outCount; i += 1) {
       const rowOffset = outPtr + i * outStride;
@@ -7759,11 +7833,9 @@ export function createRustLayout(options = {}) {
         nodesMap.set(nodes[originRow], box);
       } else if (kind === 1 || kind === 2) {
         let pseudoText = '';
-        for (let pi = 0; pi < pseudoSpecs.length; pi += 1) {
-          if (pseudoSpecs[pi].originRow === originRow && pseudoSpecs[pi].kind === kind) {
-            pseudoText = pseudoSpecs[pi].text || '';
-            break;
-          }
+        if (pseudoTextByOriginKind) {
+          const found = pseudoTextByOriginKind.get(originRow * 4 + kind);
+          if (found !== undefined) pseudoText = found;
         }
         const box = readBoxAt(rowOffset, pseudoText);
         pseudoEntries.push({
@@ -7954,9 +8026,11 @@ export function createRustLayout(options = {}) {
     }
 
     // 14. clipRect (previous engine semantics: nearest clipping ancestor padding box chain).
-    const selfClip = new Array(n).fill(null);
-    const paddingBoxByRow = new Array(n).fill(null);
-    const maxRightByRow = new Array(n).fill(-Infinity);
+    const selfClipFlat = new Float64Array(n * 4);
+    const hasSelfClip = new Uint8Array(n);
+    const needPaddingBox = stickyCount > 0 && stickyPtr !== 0;
+    const paddingBoxFlat = needPaddingBox ? new Float64Array(n * 4) : null;
+    const maxRightByRow = new Float64Array(n).fill(-Infinity);
     for (let row = n - 1; row >= 0; row -= 1) {
       const box = boxByRow[row];
       if (!box) continue;
@@ -7971,30 +8045,69 @@ export function createRustLayout(options = {}) {
       if (!box) continue;
       const info = meta[row];
       const p = parentRows[row];
-      const inherited = info.fixed ? null : (p >= 0 ? selfClip[p] : null);
-      box.clipRect = inherited ? [inherited[0], inherited[1], inherited[2], inherited[3]] : null;
-      const pb = [
-        box.x + info.borderLeft,
-        box.y + info.borderTop,
-        Math.max(0, box.w - info.borderLeft - info.borderRight),
-        Math.max(0, box.h - info.borderTop - info.borderBottom),
-      ];
-      paddingBoxByRow[row] = pb;
-      selfClip[row] = info.clipsOverflow ? intersectClip(inherited, pb) : inherited;
+      const hasInherited = !info.fixed && p >= 0 && hasSelfClip[p] === 1;
+      const pi4 = p * 4;
+      let clipRect = null;
+      if (hasInherited) {
+        clipRect = [
+          selfClipFlat[pi4], selfClipFlat[pi4 + 1],
+          selfClipFlat[pi4 + 2], selfClipFlat[pi4 + 3],
+        ];
+      }
+      box.clipRect = clipRect;
+      const pbX = box.x + info.borderLeft;
+      const pbY = box.y + info.borderTop;
+      const pbW = Math.max(0, box.w - info.borderLeft - info.borderRight);
+      const pbH = Math.max(0, box.h - info.borderTop - info.borderBottom);
+      if (needPaddingBox) {
+        const ri4 = row * 4;
+        paddingBoxFlat[ri4] = pbX;
+        paddingBoxFlat[ri4 + 1] = pbY;
+        paddingBoxFlat[ri4 + 2] = pbW;
+        paddingBoxFlat[ri4 + 3] = pbH;
+      }
       if (info.clipsOverflow) {
-        const pbW = pb[2];
-        const pbRight = pb[0] + pbW;
+        hasSelfClip[row] = 1;
+        const ri4 = row * 4;
+        if (hasInherited) {
+          const x0 = Math.max(selfClipFlat[pi4], pbX);
+          const y0 = Math.max(selfClipFlat[pi4 + 1], pbY);
+          const x1 = Math.min(selfClipFlat[pi4] + selfClipFlat[pi4 + 2], pbX + pbW);
+          const y1 = Math.min(selfClipFlat[pi4 + 1] + selfClipFlat[pi4 + 3], pbY + pbH);
+          selfClipFlat[ri4] = x0;
+          selfClipFlat[ri4 + 1] = y0;
+          selfClipFlat[ri4 + 2] = Math.max(0, x1 - x0);
+          selfClipFlat[ri4 + 3] = Math.max(0, y1 - y0);
+        } else {
+          selfClipFlat[ri4] = pbX;
+          selfClipFlat[ri4 + 1] = pbY;
+          selfClipFlat[ri4 + 2] = pbW;
+          selfClipFlat[ri4 + 3] = pbH;
+        }
+        const pbRight = pbX + pbW;
         const childRight = maxRightByRow[row];
         const overflowRight = Number.isFinite(childRight) ? childRight : pbRight;
-        const scrollW = Math.max(pbW, overflowRight - pb[0] + info.borderRight);
+        const scrollW = Math.max(pbW, overflowRight - pbX + info.borderRight);
         if (Number.isFinite(scrollW) && scrollW > 0) box.scrollWidth = scrollW;
+      } else if (hasInherited) {
+        hasSelfClip[row] = 1;
+        const ri4 = row * 4;
+        selfClipFlat[ri4] = selfClipFlat[pi4];
+        selfClipFlat[ri4 + 1] = selfClipFlat[pi4 + 1];
+        selfClipFlat[ri4 + 2] = selfClipFlat[pi4 + 2];
+        selfClipFlat[ri4 + 3] = selfClipFlat[pi4 + 3];
       }
     }
     for (let i = 0; i < pseudoEntries.length; i += 1) {
       const entry = pseudoEntries[i];
       const info = meta[entry.originRow];
-      const clip = info.fixed ? null : selfClip[entry.originRow];
-      entry.box.clipRect = clip ? [clip[0], clip[1], clip[2], clip[3]] : null;
+      const ci4 = entry.originRow * 4;
+      entry.box.clipRect = (!info.fixed && hasSelfClip[entry.originRow] === 1)
+        ? [
+          selfClipFlat[ci4], selfClipFlat[ci4 + 1],
+          selfClipFlat[ci4 + 2], selfClipFlat[ci4 + 3],
+        ]
+        : null;
       let byPseudo = pseudosMap.get(nodes[entry.originRow]);
       if (!byPseudo) {
         byPseudo = new Map();
@@ -8005,27 +8118,8 @@ export function createRustLayout(options = {}) {
 
     // 14b. text-overflow: ellipsis (single-line nowrap text in a clipping box).
     {
-      const normalizeOverflowValue = (value) => {
-        if (value === null || value === undefined) return null;
-        if (typeof value === 'number') return value === 1 ? 'ellipsis' : (value === 0 ? 'clip' : null);
-        if (typeof value === 'string') {
-          const s = value.trim().toLowerCase();
-          if (s === 'ellipsis') return 'ellipsis';
-          if (s === 'clip') return 'clip';
-          return null;
-        }
-        if (typeof value === 'object') {
-          let inner;
-          try {
-            inner = value.textOverflow !== undefined ? value.textOverflow
-              : (value['text-overflow'] !== undefined ? value['text-overflow']
-                : (value.value !== undefined ? value.value : value.text));
-          } catch (_rawReadError) { return null; }
-          return normalizeOverflowValue(inner);
-        }
-        return null;
-      };
-      const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+      const normalizeOverflowValue = normalizeTextOverflowValue;
+      const co = callOptions && typeof callOptions === 'object' ? callOptions : DEFAULT_EMPTY_CALL_OPTIONS;
       const defaultRaw = co.textOverflow !== undefined ? co.textOverflow : opts.textOverflow;
       const defaultOverflow = normalizeOverflowValue(defaultRaw);
       for (let row = 0; row < n; row += 1) {
@@ -8139,7 +8233,11 @@ export function createRustLayout(options = {}) {
         const subtreeEnd = outView.getUint32(sb + STICKY_OFF_SUBTREE_END, true);
         const parentRow = parentRows[row];
         const parentNode = parentRow >= 0 ? nodes[parentRow] : null;
-        const pb = paddingBoxByRow[row] || [box.x, box.y, box.w, box.h];
+        const ri4 = row * 4;
+        const pb0 = paddingBoxFlat ? paddingBoxFlat[ri4] : box.x;
+        const pb1 = paddingBoxFlat ? paddingBoxFlat[ri4 + 1] : box.y;
+        const pb2 = paddingBoxFlat ? paddingBoxFlat[ri4 + 2] : box.w;
+        const pb3 = paddingBoxFlat ? paddingBoxFlat[ri4 + 3] : box.h;
         stickyMap.set(node, {
           node,
           parentNode,
@@ -8160,7 +8258,7 @@ export function createRustLayout(options = {}) {
           },
           cbContentBox: cbRect,
           insetCbBox: cbRect,
-          paddingBox: [pb[0], pb[1], pb[2], pb[3]],
+          paddingBox: [pb0, pb1, pb2, pb3],
           recordRange: [row, Math.max(row + 1, subtreeEnd)],
           flags: outView.getUint32(sb + STICKY_OFF_FLAGS, true),
         });
@@ -8389,17 +8487,19 @@ export function createRustLayout(options = {}) {
     if (!err || typeof err !== 'object') return false;
     if (err.code === 'AIR_LAYOUT_FONT_ASSET_REGISTER') return true;
     const status = err.details && typeof err.details === 'object' ? err.details.status : undefined;
-    return typeof status === 'number' && FONT_ASSET_FALLBACK_STATUSES.has(status >>> 0);
+    if (typeof status !== 'number') return false;
+    const code = status >>> 0;
+    return code < FONT_ASSET_FALLBACK_STATUS_LUT.length && FONT_ASSET_FALLBACK_STATUS_LUT[code] === 1;
   }
 
-  function layoutTree(rootNode, callOptions = {}) {
+  function layoutTree(rootNode, callOptions = DEFAULT_EMPTY_CALL_OPTIONS) {
     try {
       return layoutTreeInternal(rootNode, callOptions, null);
     } catch (err) {
       if (!activeFontAssetAttempt || !isFontAssetFallbackError(err)) throw err;
       activeFontAssetAttempt = false;
       releaseSession();
-      return layoutTreeInternal(rootNode, callOptions, { disableFontAssets: true });
+      return layoutTreeInternal(rootNode, callOptions, FONT_ASSET_FALLBACK_DISABLED_PASS);
     }
   }
 
