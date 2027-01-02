@@ -1316,70 +1316,130 @@ export function createLayoutEngine(options = {}) {
     return out;
   }
 
+  // M918: double-buffered snapshot scratch pool. Snapshot buffers never escape
+  // the engine (only cache.parts retains a snapshot), so misses alternate two
+  // slots and never overwrite the slot backing cache.parts. Buffers grow only.
+  // Re-entrant captures (during tryReuse/capture) bypass the pool with fresh
+  // buffers so an ancestor comparison's snapshot cannot be clobbered.
+  const snapshotSlots = [
+    { v2Words: null, scrolls: null, texts: null, childShapes: null, v2Ok: null, fields: null },
+    { v2Words: null, scrolls: null, texts: null, childShapes: null, v2Ok: null, fields: null },
+  ];
+  let snapshotSlotCursor = 0;
+  let snapshotGuardDepth = 0;
+  let snapshotCaptureDepth = 0;
+  function acquireSnapshotSlot() {
+    const cachedSlot = cache && cache.parts ? cache.parts.poolSlot : null;
+    for (let k = 0; k < 2; k++) {
+      const idx = (snapshotSlotCursor + k) & 1;
+      const candidate = snapshotSlots[idx];
+      if (candidate === cachedSlot) continue;
+      snapshotSlotCursor = (idx + 1) & 1;
+      return candidate;
+    }
+    return null;
+  }
   function captureSnapshot(rootNode, callOptions) {
     const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
-    const getter = styleGetterOf(co);
-    const v2Getter = v2GetterOf(co);
-    const nodes = collectNodes(rootNode);
-    const n = nodes.length;
-    const vp = viewportOf(co);
-    const meas = typeof safeGet(co, 'measureTextRun') === 'function' ? co.measureTextRun : (typeof opts.measureTextRun === 'function' ? opts.measureTextRun : null);
-    const rfs = rootFontSizeOf(co);
-    const tod = textOverflowDefaultOf(co);
-    const fontAssetSig = fontAssetSigOf(co);
-    const hookFns = new Array(hookSources.length);
-    for (let h = 0; h < hookSources.length; h++) hookFns[h] = effectiveHook(co, hookSources[h]);
+    const usePool = snapshotGuardDepth === 0 && snapshotCaptureDepth === 0;
+    const poolSlot = usePool ? acquireSnapshotSlot() : null;
+    if (usePool) snapshotCaptureDepth += 1;
+    try {
+      const getter = styleGetterOf(co);
+      const v2Getter = v2GetterOf(co);
+      const nodes = collectNodes(rootNode);
+      const n = nodes.length;
+      const vp = viewportOf(co);
+      const meas = typeof safeGet(co, 'measureTextRun') === 'function' ? co.measureTextRun : (typeof opts.measureTextRun === 'function' ? opts.measureTextRun : null);
+      const rfs = rootFontSizeOf(co);
+      const tod = textOverflowDefaultOf(co);
+      const fontAssetSig = fontAssetSigOf(co);
+      const hookFns = new Array(hookSources.length);
+      for (let h = 0; h < hookSources.length; h++) hookFns[h] = effectiveHook(co, hookSources[h]);
 
-    // Capture live values into immutable snapshots (numbers/strings/arrays)
-    // so later in-place mutations never mutate the cached snapshot itself.
-    const texts = new Array(n);
-    const fields = new Array(n);
-    const childShapes = new Array(n);
-    const scrolls = new Float64Array(n * 2);
-    // StyleRecord v2 fingerprints: [carried/hooked, stamped] per node, 128
-    // words each; plus the set of referenced typed side-table rows (kind, ref).
-    const v2Words = new Uint32Array(n * 2 * V2_WORDS);
-    const v2Ok = new Array(n * 2);
-    const refSeen = new Set();
-    const typedRefs = [];
-    const probe = new Uint32Array(V2_WORDS);
-    const pair = [null, null];
-    for (let i = 0; i < n; i++) {
-      const node = nodes[i];
-      const rec = recordFor(node, getter);
-      texts[i] = isTextLike(node) ? nodeTextOf(node) : '';
-      const parts = [];
-      styleFieldsOfNode(node, rec, parts);
-      fields[i] = parts;
-      const kids = childListOf(node);
-      childShapes[i] = kids ? kids.length : -1;
-      scrolls[i * 2] = elementScrollOffsetOf(node, 'scrollLeft', '_scrollLeft');
-      scrolls[i * 2 + 1] = elementScrollOffsetOf(node, 'scrollTop', '_scrollTop');
-      v2RecordFor(node, v2Getter, rec, pair, probe);
-      for (let s = 0; s < 2; s++) {
-        const slot = i * 2 + s;
-        v2Ok[slot] = fillV2Words(v2Words, slot * V2_WORDS, pair[s]);
-        if (v2Ok[slot]) {
-          for (let k = 0; k < V2_REF_COUNT; k++) {
-            const r = v2Words[slot * V2_WORDS + V2_REF_FIRST + k] >>> 0;
-            if (r !== 0) {
-              const key = k * 4294967296 + r;
-              if (!refSeen.has(key)) { refSeen.add(key); typedRefs.push([SIDE_TABLE_KIND[k], r]); }
+      // Capture live values into immutable snapshots (numbers/strings/arrays)
+      // so later in-place mutations never mutate the cached snapshot itself.
+      let texts;
+      let fields;
+      let childShapes;
+      let scrolls;
+      let v2Words;
+      let v2Ok;
+      if (poolSlot) {
+        texts = poolSlot.texts || (poolSlot.texts = []);
+        texts.length = n;
+        fields = poolSlot.fields || (poolSlot.fields = []);
+        fields.length = n;
+        childShapes = poolSlot.childShapes || (poolSlot.childShapes = []);
+        childShapes.length = n;
+        v2Ok = poolSlot.v2Ok || (poolSlot.v2Ok = []);
+        v2Ok.length = n * 2;
+        scrolls = poolSlot.scrolls;
+        if (!scrolls || scrolls.length < n * 2) {
+          scrolls = new Float64Array(n * 2);
+          poolSlot.scrolls = scrolls;
+        }
+        // StyleRecord v2 fingerprints: [carried/hooked, stamped] per node, 128
+        // words each; plus the set of referenced typed side-table rows (kind, ref).
+        v2Words = poolSlot.v2Words;
+        if (!v2Words || v2Words.length < n * 2 * V2_WORDS) {
+          v2Words = new Uint32Array(n * 2 * V2_WORDS);
+          poolSlot.v2Words = v2Words;
+        }
+      } else {
+        texts = new Array(n);
+        fields = new Array(n);
+        childShapes = new Array(n);
+        scrolls = new Float64Array(n * 2);
+        v2Words = new Uint32Array(n * 2 * V2_WORDS);
+        v2Ok = new Array(n * 2);
+      }
+      const refSeen = new Set();
+      const typedRefs = [];
+      const probe = new Uint32Array(V2_WORDS);
+      const pair = [null, null];
+      for (let i = 0; i < n; i++) {
+        const node = nodes[i];
+        const rec = recordFor(node, getter);
+        texts[i] = isTextLike(node) ? nodeTextOf(node) : '';
+        let parts = fields[i];
+        if (!parts) parts = fields[i] = [];
+        else parts.length = 0;
+        styleFieldsOfNode(node, rec, parts);
+        const kids = childListOf(node);
+        childShapes[i] = kids ? kids.length : -1;
+        scrolls[i * 2] = elementScrollOffsetOf(node, 'scrollLeft', '_scrollLeft');
+        scrolls[i * 2 + 1] = elementScrollOffsetOf(node, 'scrollTop', '_scrollTop');
+        v2RecordFor(node, v2Getter, rec, pair, probe);
+        for (let s = 0; s < 2; s++) {
+          const slot = i * 2 + s;
+          v2Ok[slot] = fillV2Words(v2Words, slot * V2_WORDS, pair[s]);
+          if (v2Ok[slot]) {
+            for (let k = 0; k < V2_REF_COUNT; k++) {
+              const r = v2Words[slot * V2_WORDS + V2_REF_FIRST + k] >>> 0;
+              if (r !== 0) {
+                const key = k * 4294967296 + r;
+                if (!refSeen.has(key)) { refSeen.add(key); typedRefs.push([SIDE_TABLE_KIND[k], r]); }
+              }
             }
           }
         }
       }
+      typedRefs.sort(compareTypedRefPair);
+      const sideTablesV2 = sideTablesV2Of(co);
+      const typedVals = typedSideEntries(sideTablesV2, typedRefs);
+
+      // Hook identities + pseudoEnabled gate (hook outputs are captured by
+      // recording during a real pass and replayed lazily on identity change).
+      const pseudoEnabled = typeof hookFns[PSEUDO_STYLE_IDX] === 'function'
+        || typeof hookFns[PSEUDO_BOX_IDX] === 'function';
+
+      const snapshot = { rootNode, vp, meas, rfs, tod, fontAssetSig, pseudoEnabled, nodes, texts, fields, childShapes, scrolls, hookFnIds: hookFns, v2Words, v2Ok, typedRefs, typedVals, sideTablesV2Fn: effectiveHook(co, 'getStyleRecordV2SideTables'), sideTablesV2Ref: sideTablesV2 };
+      if (poolSlot) snapshot.poolSlot = poolSlot;
+      return snapshot;
+    } finally {
+      if (usePool) snapshotCaptureDepth -= 1;
     }
-    typedRefs.sort(compareTypedRefPair);
-    const sideTablesV2 = sideTablesV2Of(co);
-    const typedVals = typedSideEntries(sideTablesV2, typedRefs);
-
-    // Hook identities + pseudoEnabled gate (hook outputs are captured by
-    // recording during a real pass and replayed lazily on identity change).
-    const pseudoEnabled = typeof hookFns[PSEUDO_STYLE_IDX] === 'function'
-      || typeof hookFns[PSEUDO_BOX_IDX] === 'function';
-
-    return { rootNode, vp, meas, rfs, tod, fontAssetSig, pseudoEnabled, nodes, texts, fields, childShapes, scrolls, hookFnIds: hookFns, v2Words, v2Ok, typedRefs, typedVals, sideTablesV2Fn: effectiveHook(co, 'getStyleRecordV2SideTables'), sideTablesV2Ref: sideTablesV2 };
   }
 
   function dirtyHinted(callOptions) {
@@ -1417,14 +1477,18 @@ export function createLayoutEngine(options = {}) {
 
     // StyleRecord v2 (128 words, hooked + stamped per node): pure-v2
     // mutations (no v1 record change) must miss. Validity flips miss too.
+    // Pooled snapshot buffers carry spare capacity beyond n*2*V2_WORDS, so
+    // compare the logical prefix (n is identical on both snapshots here).
     if (cached.v2Words && fresh.v2Words) {
-      if (cached.v2Words.length !== fresh.v2Words.length) return false;
+      const v2WordsLen = n * 2 * V2_WORDS;
+      if (cached.v2Words.length < v2WordsLen || fresh.v2Words.length < v2WordsLen) return false;
+      if (cached.v2Ok.length !== n * 2 || fresh.v2Ok.length !== n * 2) return false;
       for (let i = 0; i < cached.v2Ok.length; i++) {
         if (cached.v2Ok[i] !== fresh.v2Ok[i]) return false;
       }
       const cv = cached.v2Words;
       const fv = fresh.v2Words;
-      for (let i = 0; i < cv.length; i++) {
+      for (let i = 0; i < v2WordsLen; i++) {
         if (cv[i] !== fv[i]) return false;
       }
     } else if ((cached.v2Words != null) !== (fresh.v2Words != null)) return false;
@@ -1527,7 +1591,7 @@ export function createLayoutEngine(options = {}) {
     const cachedScrolls = cached.scrolls;
     const n = cachedNodes.length;
     if (hitNodes.length !== n) return false;
-    if (!cachedScrolls || cachedScrolls.length !== n * 2) return false;
+    if (!cachedScrolls || cachedScrolls.length < n * 2) return false;
     for (let i = 0; i < n; i++) {
       const node = hitNodes[i];
       if (cachedNodes[i] !== node) return false;
@@ -1540,7 +1604,8 @@ export function createLayoutEngine(options = {}) {
     }
     const cv = cached.v2Words;
     const cOk = cached.v2Ok;
-    if (!cv || !cOk || cv.length !== n * 2 * V2_WORDS || cOk.length !== n * 2) return false;
+    // Pooled snapshot buffers carry spare capacity beyond n*2*V2_WORDS.
+    if (!cv || !cOk || cv.length < n * 2 * V2_WORDS || cOk.length !== n * 2) return false;
     const getter = styleGetterOf(co);
     const v2Getter = hitHookFns[V2_GETTER_IDX];
     hitTypedKeys.length = 0;
@@ -1614,12 +1679,17 @@ export function createLayoutEngine(options = {}) {
   }
 
   function tryReuse(cached, rootNode, co) {
-    if (hitBusy) return canReuse(cached, captureSnapshot(rootNode, co));
-    hitBusy = true;
+    snapshotGuardDepth += 1;
     try {
-      return snapshotMatchesCache(cached, rootNode, co);
+      if (hitBusy) return canReuse(cached, captureSnapshot(rootNode, co));
+      hitBusy = true;
+      try {
+        return snapshotMatchesCache(cached, rootNode, co);
+      } finally {
+        hitBusy = false;
+      }
     } finally {
-      hitBusy = false;
+      snapshotGuardDepth -= 1;
     }
   }
 
