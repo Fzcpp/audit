@@ -264,9 +264,15 @@ const F32_NAN_BITS = 0x7fc00000;
 // (missing glyph / missing or undecodable asset / unsupported font-run spec).
 const FONT_ASSET_FALLBACK_STATUSES = new Set([21, 22, 23, 24, 25, 26, 39]);
 
+const FONT_FAMILY_KEY_MEMO = new Map();
 function normalizeFontFamilyKey(value) {
   if (typeof value !== 'string') return '';
-  return value.trim().replace(/^['"]|['"]$/g, '').trim().toLowerCase();
+  const hit = FONT_FAMILY_KEY_MEMO.get(value);
+  if (hit !== undefined) return hit;
+  const key = value.trim().replace(/^['"]|['"]$/g, '').trim().toLowerCase();
+  if (FONT_FAMILY_KEY_MEMO.size >= 256) FONT_FAMILY_KEY_MEMO.clear();
+  FONT_FAMILY_KEY_MEMO.set(value, key);
+  return key;
 }
 
 const FONT_ASSET_STYLE_ORDER = Object.freeze({
@@ -295,13 +301,21 @@ function normalizeFontAssetWeight(value, fallback = 400) {
   return value > 1000 ? 1000 : value;
 }
 
+const PARSE_FONT_FAMILY_MEMO = new Map();
+const FONT_STYLE_NORMALIZE_MEMO = new Map();
+const OBLIQUE_ANGLE_RE = /^oblique\s+[+-]?\d+(?:\.\d+)?\s*deg$/;
+const DEG_ANGLE_RE = /^[+-]?\d+(?:\.\d+)?\s*deg$/;
 function normalizeFontAssetStyle(value) {
   if (typeof value !== 'string') return 'normal';
+  const hit = FONT_STYLE_NORMALIZE_MEMO.get(value);
+  if (hit !== undefined) return hit;
   const text = value.trim().toLowerCase();
-  if (text === 'normal' || text === 'italic' || text === 'oblique') return text;
-  if (/^oblique\s+[+-]?\d+(?:\.\d+)?\s*deg$/.test(text)) return 'oblique';
-  if (/^[+-]?\d+(?:\.\d+)?\s*deg$/.test(text)) return 'oblique';
-  return 'normal';
+  let out = 'normal';
+  if (text === 'normal' || text === 'italic' || text === 'oblique') out = text;
+  else if (OBLIQUE_ANGLE_RE.test(text) || DEG_ANGLE_RE.test(text)) out = 'oblique';
+  if (FONT_STYLE_NORMALIZE_MEMO.size >= 128) FONT_STYLE_NORMALIZE_MEMO.clear();
+  FONT_STYLE_NORMALIZE_MEMO.set(value, out);
+  return out;
 }
 
 // CSS Fonts 4 weight buckets (mirrors air-font-stack weightPreferenceRank so 600 matches 700).
@@ -343,6 +357,15 @@ function parseFontFamilyNames(raw) {
     return names;
   }
   if (typeof raw !== 'string') return [];
+  const hit = PARSE_FONT_FAMILY_MEMO.get(raw);
+  if (hit !== undefined) return hit;
+  const names = parseFontFamilyNamesString(raw);
+  if (PARSE_FONT_FAMILY_MEMO.size >= 256) PARSE_FONT_FAMILY_MEMO.clear();
+  PARSE_FONT_FAMILY_MEMO.set(raw, names);
+  return names;
+}
+
+function parseFontFamilyNamesString(raw) {
   const names = [];
   let current = '';
   let quote = null;
@@ -387,9 +410,9 @@ function fontAssetCoversText(asset, text, whiteSpaceKeyword) {
   const preserveSpaces = kw === 'pre' || kw === 'pre-wrap' || kw === 'break-spaces';
   const preservesBreaks = preserveSpaces || kw === 'pre-line';
   let needSpace = false;
-  const chars = Array.from(text);
-  for (let i = 0; i < chars.length; i += 1) {
-    const cp = chars[i].codePointAt(0);
+  for (let i = 0; i < text.length; i += 1) {
+    const cp = text.codePointAt(i);
+    if (cp > 0xffff) i += 1;
     if (cp === 0x0A || cp === 0x0D) {
       if (!preservesBreaks) needSpace = true;
       continue;
@@ -1871,7 +1894,7 @@ function applyFlexBasis(words, value) {
   else writeLength(words, V2W.FLEX_BASIS_UNIT, len.tag, V2W.FLEX_BASIS_VALUE, len.value);
 }
 
-function buildDefaultWords() {
+const DEFAULT_WORDS_TEMPLATE = (() => {
   const words = new Uint32Array(STYLE_WORDS);
   writeEnumWord(words, V2W.DISPLAY, 'display', 'block');
   writeEnumWord(words, V2W.POSITION, 'position', 'static');
@@ -1891,6 +1914,14 @@ function buildDefaultWords() {
   words[V2W.LINE_HEIGHT_KIND] = STYLE_V2_KIND.lineHeight.px;
   words[V2W.LINE_HEIGHT_VALUE] = f32Bits(19.2);
   return words;
+})();
+
+function buildDefaultWords() {
+  return DEFAULT_WORDS_TEMPLATE.slice();
+}
+
+function asMathDecompTable(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
 }
 
 function mathDecompForRow(env, node, record) {
@@ -1900,10 +1931,9 @@ function mathDecompForRow(env, node, record) {
   // resolver-record layout; the legacy hidden `__airMathLengths` property is
   // never consulted (stale records carrying it fall back to the viewport-folded
   // PX slot, i.e. fail closed).
-  const asTable = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
   let table = null;
   if (env && typeof env.getMathLengthDecomps === 'function') {
-    try { table = asTable(env.getMathLengthDecomps(node, null)); } catch (_mathHookErr) {
+    try { table = asMathDecompTable(env.getMathLengthDecomps(node, null)); } catch (_mathHookErr) {
       if (isStyleKernelResolverError(_mathHookErr)) throw _mathHookErr;
       table = null;
     }
@@ -1915,7 +1945,7 @@ function mathDecompForRow(env, node, record) {
       if (typeof src === 'function') raw = src(node);
       else if (typeof src.get === 'function') raw = src.get(node);
       else if (src && typeof src === 'object') raw = src[node];
-      table = asTable(raw);
+      table = asMathDecompTable(raw);
     } catch (_mathTableErr) {
       if (isStyleKernelResolverError(_mathTableErr)) throw _mathTableErr;
       table = null;
@@ -1923,7 +1953,7 @@ function mathDecompForRow(env, node, record) {
   }
   if (!table && record && typeof record === 'object') {
     try {
-      table = asTable(record.mathLengthDecomps);
+      table = asMathDecompTable(record.mathLengthDecomps);
     } catch (_attachedErr) { table = null; }
   }
   return table;
@@ -1969,9 +1999,20 @@ function mathDecompBranchValue(branch, base, snapshot, vp, rootFontSize) {
   return px;
 }
 
+const DECOMP_TYPE_MEMO = new Map();
+function mathDecompTypeOf(raw) {
+  if (typeof raw !== 'string') return '';
+  const hit = DECOMP_TYPE_MEMO.get(raw);
+  if (hit !== undefined) return hit;
+  const t = raw.toLowerCase();
+  if (DECOMP_TYPE_MEMO.size >= 64) DECOMP_TYPE_MEMO.clear();
+  DECOMP_TYPE_MEMO.set(raw, t);
+  return t;
+}
+
 function resolveMathDecompValue(decomp, base, snapshot, vp, rootFontSize) {
   if (!decomp || typeof decomp !== 'object') return null;
-  const type = typeof decomp.type === 'string' ? decomp.type.toLowerCase() : '';
+  const type = mathDecompTypeOf(decomp.type);
   if (Array.isArray(decomp.branches) && decomp.branches.length > 0) {
     const values = [];
     for (let i = 0; i < decomp.branches.length; i += 1) {
@@ -2029,6 +2070,8 @@ function resolveMathDecompValue(decomp, base, snapshot, vp, rootFontSize) {
   }
   return null;
 }
+
+const SIDE_OVERRIDE_ONLY_MISSING_FLAGS = Object.freeze({ onlyMissing: true });
 
 function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, flags = null, capture = null) {
   if (!words) return;
@@ -2255,33 +2298,41 @@ const TEXT_TRANSFORM_KEYWORDS = Object.freeze(['none', 'uppercase', 'lowercase',
 // strings (src/air-runtime/runtime.mjs:4148-4150, src/air-assembly/font-engine.mjs:2546-2558).
 // ---------------------------------------------------------------------------
 
+const ENUM_REVERSE_LOOKUP = new WeakMap();
+function enumKeywordOf(tableName, code) {
+  if (!code) return undefined;
+  const table = STYLE_V2_ENUM[tableName];
+  if (!table || typeof table !== 'object') return undefined;
+  let reverse = ENUM_REVERSE_LOOKUP.get(table);
+  if (!reverse) {
+    reverse = new Map();
+    for (const key of Object.keys(table)) {
+      if (!reverse.has(table[key])) reverse.set(table[key], key);
+    }
+    ENUM_REVERSE_LOOKUP.set(table, reverse);
+  }
+  return reverse.get(code);
+}
+
+function snapshotLenPx(w, unitWord, valueWord, fallback) {
+  const tag = w[unitWord] >>> 0;
+  if (tag !== V2U.px && tag !== V2U.percent && tag !== V2U.em && tag !== V2U.rem && tag !== V2U.vw && tag !== V2U.vh) {
+    return fallback;
+  }
+  const v = bitsF32(w[valueWord] >>> 0);
+  return Number.isFinite(v) ? v : fallback;
+}
+
+function snapshotScalar(w, kindWord, valueWord, fallback) {
+  if ((w[kindWord] >>> 0) === 0) return fallback;
+  const v = bitsF32(w[valueWord] >>> 0);
+  return Number.isFinite(v) ? v : fallback;
+}
+
 function styleSnapshotFromV2(words) {
   const w = words;
-  const enumName = (tableName, word) => {
-    const table = STYLE_V2_ENUM[tableName];
-    if (!table || typeof table !== 'object') return undefined;
-    const code = w[word] >>> 0;
-    if (code === 0) return undefined;
-    for (const key of Object.keys(table)) {
-      if (table[key] === code) return key;
-    }
-    return undefined;
-  };
-  const lenPx = (unitWord, valueWord, fallback) => {
-    const tag = w[unitWord] >>> 0;
-    if (tag !== V2U.px && tag !== V2U.percent && tag !== V2U.em && tag !== V2U.rem && tag !== V2U.vw && tag !== V2U.vh) {
-      return fallback;
-    }
-    const v = bitsF32(w[valueWord] >>> 0);
-    return Number.isFinite(v) ? v : fallback;
-  };
-  const scalar = (kindWord, valueWord, fallback) => {
-    if ((w[kindWord] >>> 0) === 0) return fallback;
-    const v = bitsF32(w[valueWord] >>> 0);
-    return Number.isFinite(v) ? v : fallback;
-  };
-  const wsKw = enumName('whiteSpace', V2W.WHITE_SPACE) || 'normal';
-  const taKw = enumName('textAlign', V2W.TEXT_ALIGN) || 'left';
+  const wsKw = enumKeywordOf('whiteSpace', w[V2W.WHITE_SPACE] >>> 0) || 'normal';
+  const taKw = enumKeywordOf('textAlign', w[V2W.TEXT_ALIGN] >>> 0) || 'left';
   const ttCode = w[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] >>> 0;
   const ttKw = ttCode < TEXT_TRANSFORM_KEYWORDS.length ? TEXT_TRANSFORM_KEYWORDS[ttCode] : 'none';
   const letterSpacing = bitsF32(w[STYLE_V2_PAINT_WORD.LETTER_SPACING] >>> 0);
@@ -2292,16 +2343,16 @@ function styleSnapshotFromV2(words) {
     boxSizing: 0,
     overflowX: 0,
     overflowY: 0,
-    flexGrow: scalar(V2W.FLEX_GROW_KIND, V2W.FLEX_GROW_VALUE, 0),
-    flexShrink: scalar(V2W.FLEX_SHRINK_KIND, V2W.FLEX_SHRINK_VALUE, 1),
-    gapX: lenPx(V2W.COLUMN_GAP_UNIT, V2W.COLUMN_GAP_VALUE, 0),
-    gapY: lenPx(V2W.ROW_GAP_UNIT, V2W.ROW_GAP_VALUE, 0),
-    fontSize: scalar(V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE, 16),
+    flexGrow: snapshotScalar(w, V2W.FLEX_GROW_KIND, V2W.FLEX_GROW_VALUE, 0),
+    flexShrink: snapshotScalar(w, V2W.FLEX_SHRINK_KIND, V2W.FLEX_SHRINK_VALUE, 1),
+    gapX: snapshotLenPx(w, V2W.COLUMN_GAP_UNIT, V2W.COLUMN_GAP_VALUE, 0),
+    gapY: snapshotLenPx(w, V2W.ROW_GAP_UNIT, V2W.ROW_GAP_VALUE, 0),
+    fontSize: snapshotScalar(w, V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE, 16),
     lineHeight: (() => {
       const kind = w[V2W.LINE_HEIGHT_KIND] >>> 0;
       const v = bitsF32(w[V2W.LINE_HEIGHT_VALUE] >>> 0);
       if (kind === STYLE_V2_KIND.lineHeight.px && Number.isFinite(v) && v > 0) return v;
-      if (kind === STYLE_V2_KIND.lineHeight.unitless && Number.isFinite(v) && v > 0) return v * scalar(V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE, 16);
+      if (kind === STYLE_V2_KIND.lineHeight.unitless && Number.isFinite(v) && v > 0) return v * snapshotScalar(w, V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE, 16);
       return 19.2;
     })(),
     letterSpacing: Number.isFinite(letterSpacing) ? letterSpacing : 0,
@@ -2310,7 +2361,7 @@ function styleSnapshotFromV2(words) {
     whiteSpace: wsKw,
     textTransform: ttKw,
     visibility: 0,
-    opacity: scalar(V2W.OPACITY_KIND, V2W.OPACITY_VALUE, 1),
+    opacity: snapshotScalar(w, V2W.OPACITY_KIND, V2W.OPACITY_VALUE, 1),
     zIndex: (w[V2W.Z_INDEX_KIND] >>> 0) === STYLE_V2_KIND.zIndex.integer ? (w[V2W.Z_INDEX_VALUE] | 0) : 0,
     fontFamilyStrId: 0xffffffff,
     whiteSpaceKeyword: wsKw,
@@ -2324,26 +2375,47 @@ function styleSnapshotFromV2(words) {
 // ---------------------------------------------------------------------------
 
 const PSEUDO_CONTENT_SKIP = new Set(['none', 'normal']);
+const PSEUDO_NAMES = Object.freeze(['::before', '::after']);
+const PSEUDO_NAME_MEMO = new Map();
+const PSEUDO_STYLE_KEYS = Object.freeze(['styleRecord', 'style', 'record']);
+const PSEUDO_CONTENT_WS_RE = /^\s+/;
+const CSS_HEX_CHAR_RE = /[0-9a-fA-F]/;
+const CSS_WS_CHAR_RE = /[ \t\n\r\f]/;
+const PSEUDO_CONTENT_TEXT_MEMO = new Map();
+const PSEUDO_CONTENT_EMPTY = Object.freeze({ skip: false, text: '' });
+const PSEUDO_CONTENT_SKIP_VAL = Object.freeze({ skip: true, text: '' });
 
 function normalizePseudoName(pseudo) {
   if (typeof pseudo !== 'string') return null;
+  const hit = PSEUDO_NAME_MEMO.get(pseudo);
+  if (hit !== undefined) return hit;
   let s = pseudo.trim().toLowerCase();
   if (s.slice(0, 2) === '::') s = s.slice(2);
   else if (s[0] === ':') s = s.slice(1);
-  if (s === 'before') return '::before';
-  if (s === 'after') return '::after';
-  return null;
+  const resolved = s === 'before' ? '::before' : (s === 'after' ? '::after' : null);
+  if (PSEUDO_NAME_MEMO.size >= 256) PSEUDO_NAME_MEMO.clear();
+  PSEUDO_NAME_MEMO.set(pseudo, resolved);
+  return resolved;
 }
 
 function parsePseudoContentText(value) {
+  const hit = PSEUDO_CONTENT_TEXT_MEMO.get(value);
+  if (hit !== undefined) return hit;
+  const resolved = parsePseudoContentTextUncached(value);
+  const frozen = Object.freeze(resolved);
+  if (PSEUDO_CONTENT_TEXT_MEMO.size >= 512) PSEUDO_CONTENT_TEXT_MEMO.clear();
+  PSEUDO_CONTENT_TEXT_MEMO.set(value, frozen);
+  return frozen;
+}
+
+function parsePseudoContentTextUncached(value) {
   const trimmed = value.trim();
-  if (!trimmed) return { skip: false, text: '' };
+  if (!trimmed) return PSEUDO_CONTENT_EMPTY;
   const lower = trimmed.toLowerCase();
-  if (PSEUDO_CONTENT_SKIP.has(lower)) return { skip: true, text: '' };
+  if (PSEUDO_CONTENT_SKIP.has(lower)) return PSEUDO_CONTENT_SKIP_VAL;
   if (trimmed[0] !== '"' && trimmed[0] !== "'") {
-    const fnLower = trimmed.toLowerCase();
-    if (fnLower.startsWith('attr(') || fnLower.startsWith('counter(') || fnLower.startsWith('url(')) {
-      return { skip: false, text: '' };
+    if (lower.startsWith('attr(') || lower.startsWith('counter(') || lower.startsWith('url(')) {
+      return PSEUDO_CONTENT_EMPTY;
     }
     return { skip: false, text: trimmed };
   }
@@ -2380,7 +2452,8 @@ function parsePseudoContentText(value) {
       i = j;
       continue;
     }
-    const ws = trimmed.slice(i).match(/^\s+/);
+    PSEUDO_CONTENT_WS_RE.lastIndex = 0;
+    const ws = PSEUDO_CONTENT_WS_RE.exec(trimmed.slice(i));
     if (ws) { i += ws[0].length; continue; }
     return { skip: false, text: trimmed };
   }
@@ -2396,14 +2469,14 @@ function decodeCssStringEscapes(text) {
     const next = text[i + 1];
     if (next === '\n' || next === '\f') { i += 1; continue; }
     if (next === '\r') { i += text[i + 2] === '\n' ? 2 : 1; continue; }
-    if (/[0-9a-fA-F]/.test(next)) {
+    if (CSS_HEX_CHAR_RE.test(next)) {
       let j = i + 1;
       let hex = '';
-      while (j < text.length && hex.length < 6 && /[0-9a-fA-F]/.test(text[j])) {
+      while (j < text.length && hex.length < 6 && CSS_HEX_CHAR_RE.test(text[j])) {
         hex += text[j];
         j += 1;
       }
-      if (j < text.length && /[ \t\n\r\f]/.test(text[j])) j += 1;
+      if (j < text.length && CSS_WS_CHAR_RE.test(text[j])) j += 1;
       const cp = parseInt(hex, 16);
       out += (cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) ? '\uFFFD' : String.fromCodePoint(cp);
       i = j - 1;
@@ -2416,7 +2489,7 @@ function decodeCssStringEscapes(text) {
 }
 
 function normalizePseudoContentValue(value) {
-  if (value === undefined || value === null || value === false) return { skip: false, text: '' };
+  if (value === undefined || value === null || value === false) return PSEUDO_CONTENT_EMPTY;
   if (typeof value === 'string') return parsePseudoContentText(value);
   if (typeof value === 'number') return { skip: false, text: String(value) };
   if (Array.isArray(value)) {
@@ -2426,27 +2499,28 @@ function normalizePseudoContentValue(value) {
       if (part.skip) return part;
       out += part.text;
     }
-    return { skip: false, text: out };
+    return out === '' ? PSEUDO_CONTENT_EMPTY : { skip: false, text: out };
   }
   if (typeof value === 'object') {
-    if (value.skip === true || value.enabled === false) return { skip: true, text: '' };
+    if (value.skip === true || value.enabled === false) return PSEUDO_CONTENT_SKIP_VAL;
     if (value.content !== undefined) return normalizePseudoContentValue(value.content);
     if (value.text !== undefined) return normalizePseudoContentValue(value.text);
-    return { skip: false, text: '' };
+    return PSEUDO_CONTENT_EMPTY;
   }
-  return { skip: false, text: '' };
+  return PSEUDO_CONTENT_EMPTY;
 }
 
-function unwrapPseudoStyleValue(value) {
-  if (isStyleRecordLike(value)) return { style: value, descriptor: null };
-  if (!value || typeof value !== 'object') return null;
-  const keys = ['styleRecord', 'style', 'record'];
-  for (let i = 0; i < keys.length; i += 1) {
+function unwrapPseudoStyleValueInto(value, out) {
+  out.style = null;
+  out.descriptor = null;
+  if (isStyleRecordLike(value)) { out.style = value; return true; }
+  if (!value || typeof value !== 'object') return false;
+  for (let i = 0; i < PSEUDO_STYLE_KEYS.length; i += 1) {
     let rec;
-    try { rec = value[keys[i]]; } catch (_e) { rec = undefined; }
-    if (isStyleRecordLike(rec)) return { style: rec, descriptor: value };
+    try { rec = value[PSEUDO_STYLE_KEYS[i]]; } catch (_e) { rec = undefined; }
+    if (isStyleRecordLike(rec)) { out.style = rec; out.descriptor = value; return true; }
   }
-  return null;
+  return false;
 }
 
 function readPseudoDescriptorFields(descriptor) {
@@ -2472,6 +2546,7 @@ function readPseudoDescriptorFields(descriptor) {
 
 function readPseudoSpecFor(env, origin, pseudo) {
   const state = { style: null, contentRaw: undefined, marginAuto: undefined, verticalAlign: undefined, skipped: false };
+  const unwrapped = { style: null, descriptor: null };
   let boxAuthoritative = false;
   if (typeof env.getPseudoBox === 'function') {
     let value = null;
@@ -2492,9 +2567,9 @@ function readPseudoSpecFor(env, origin, pseudo) {
         if (fields.hasContent) state.contentRaw = fields.contentRaw;
         if (fields.marginAuto !== undefined) state.marginAuto = fields.marginAuto;
         if (fields.verticalAlign !== undefined) state.verticalAlign = fields.verticalAlign;
-        let unwrapped = null;
-        try { unwrapped = unwrapPseudoStyleValue(value); } catch (_pseudoBoxUnwrapError) { unwrapped = null; }
-        if (unwrapped) state.style = unwrapped.style;
+        let hasUnwrapped = false;
+        try { hasUnwrapped = unwrapPseudoStyleValueInto(value, unwrapped); } catch (_pseudoBoxUnwrapError) { hasUnwrapped = false; }
+        if (hasUnwrapped) state.style = unwrapped.style;
       }
     }
   }
@@ -2504,9 +2579,9 @@ function readPseudoSpecFor(env, origin, pseudo) {
       if (isStyleKernelResolverError(_pseudoStyleError)) throw _pseudoStyleError;
       value = null;
     }
-    let unwrapped = null;
-    try { unwrapped = unwrapPseudoStyleValue(value); } catch (_pseudoStyleUnwrapError) { unwrapped = null; }
-    if (unwrapped) {
+    let hasUnwrapped = false;
+    try { hasUnwrapped = unwrapPseudoStyleValueInto(value, unwrapped); } catch (_pseudoStyleUnwrapError) { hasUnwrapped = false; }
+    if (hasUnwrapped) {
       state.style = unwrapped.style;
       const fields = readPseudoDescriptorFields(unwrapped.descriptor);
       if (fields.skipped) state.skipped = true;
@@ -2896,6 +2971,21 @@ function ust1AutoTrackNode() {
   };
 }
 
+function ust1TrackNodeOfKind(kind) {
+  return {
+    kind,
+    unit: 0,
+    value: 0,
+    countKind: 0,
+    count: 0,
+    min: null,
+    max: null,
+    fitValue: null,
+    tracks: [],
+    nameIds: [],
+  };
+}
+
 // Parse one CSS track token into a UST1 TrackNode (mirrors the former AIRS
 // track parser; line names are interned into the UST1 string pool).
 function ust1TrackNodeFromToken(token, ctx) {
@@ -2903,8 +2993,8 @@ function ust1TrackNodeFromToken(token, ctx) {
   if (!text) return null;
   const lower = text.toLowerCase();
   if (lower === 'auto') return ust1AutoTrackNode();
-  if (lower === 'min-content') return { ...ust1AutoTrackNode(), kind: SIDE_V2_GRID_TRACK_KIND.minContent };
-  if (lower === 'max-content') return { ...ust1AutoTrackNode(), kind: SIDE_V2_GRID_TRACK_KIND.maxContent };
+  if (lower === 'min-content') return ust1TrackNodeOfKind(SIDE_V2_GRID_TRACK_KIND.minContent);
+  if (lower === 'max-content') return ust1TrackNodeOfKind(SIDE_V2_GRID_TRACK_KIND.maxContent);
   if (lower === 'none' || lower === 'subgrid' || lower === 'initial') return null;
   if (text[0] === '[' && text[text.length - 1] === ']') {
     const names = text.slice(1, -1).trim().split(/\s+/).filter(Boolean);
@@ -2913,7 +3003,9 @@ function ust1TrackNodeFromToken(token, ctx) {
       if (sideIdentNameValid(name)) nameIds.push(ctx.intern(name));
     }
     if (nameIds.length === 0) return null;
-    return { ...ust1AutoTrackNode(), kind: SIDE_V2_GRID_TRACK_KIND.lineNames, nameIds };
+    const node = ust1TrackNodeOfKind(SIDE_V2_GRID_TRACK_KIND.lineNames);
+    node.nameIds = nameIds;
+    return node;
   }
   if (lower.startsWith('minmax(') && text.endsWith(')')) {
     const inner = text.slice(7, -1);
@@ -2921,12 +3013,17 @@ function ust1TrackNodeFromToken(token, ctx) {
     if (parts.length < 2) return ust1AutoTrackNode();
     const a = ust1TrackNodeFromToken(parts[0].trim(), ctx) || ust1AutoTrackNode();
     const b = ust1TrackNodeFromToken(parts.slice(1).join(',').trim(), ctx) || ust1AutoTrackNode();
-    return { ...ust1AutoTrackNode(), kind: SIDE_V2_GRID_TRACK_KIND.minmax, min: a, max: b };
+    const node = ust1TrackNodeOfKind(SIDE_V2_GRID_TRACK_KIND.minmax);
+    node.min = a;
+    node.max = b;
+    return node;
   }
   if (lower.startsWith('fit-content(') && text.endsWith(')')) {
     const inner = text.slice(12, -1);
-    const node = ust1TrackNodeFromToken(inner.trim(), ctx) || ust1AutoTrackNode();
-    return { ...ust1AutoTrackNode(), kind: SIDE_V2_GRID_TRACK_KIND.fitContent, fitValue: node };
+    const fitNode = ust1TrackNodeFromToken(inner.trim(), ctx) || ust1AutoTrackNode();
+    const node = ust1TrackNodeOfKind(SIDE_V2_GRID_TRACK_KIND.fitContent);
+    node.fitValue = fitNode;
+    return node;
   }
   if (lower.startsWith('repeat(') && text.endsWith(')')) {
     const inner = text.slice(7, -1);
@@ -2951,20 +3048,29 @@ function ust1TrackNodeFromToken(token, ctx) {
       countKind = SIDE_V2_GRID_REPEAT_KIND.integer;
       count = Math.trunc(n) >>> 0;
     }
-    return { ...ust1AutoTrackNode(), kind: SIDE_V2_GRID_TRACK_KIND.repeat, countKind, count, tracks };
+    const node = ust1TrackNodeOfKind(SIDE_V2_GRID_TRACK_KIND.repeat);
+    node.countKind = countKind;
+    node.count = count;
+    node.tracks = tracks;
+    return node;
   }
   const lenMatch = SIDE_TRACK_LENGTH_RE.exec(lower);
   if (lenMatch) {
     const v = Number(lenMatch[1]);
     if (!Number.isFinite(v)) return ust1AutoTrackNode();
     const unitCode = SIDE_UNIT_CODE[(lenMatch[2] || 'px').toLowerCase()] || 1;
-    return { ...ust1AutoTrackNode(), kind: SIDE_V2_GRID_TRACK_KIND.length, unit: unitCode, value: v };
+    const node = ust1TrackNodeOfKind(SIDE_V2_GRID_TRACK_KIND.length);
+    node.unit = unitCode;
+    node.value = v;
+    return node;
   }
   const frMatch = SIDE_TRACK_FR_RE.exec(lower);
   if (frMatch) {
     const v = Number(frMatch[1]);
     if (!Number.isFinite(v) || v < 0) return ust1AutoTrackNode();
-    return { ...ust1AutoTrackNode(), kind: SIDE_V2_GRID_TRACK_KIND.fr, value: v };
+    const node = ust1TrackNodeOfKind(SIDE_V2_GRID_TRACK_KIND.fr);
+    node.value = v;
+    return node;
   }
   return ust1AutoTrackNode();
 }
@@ -3135,18 +3241,29 @@ function readSideTextOverflowFromStyleFields(source) {
 // table (px/%/em/rem/vw/vh) are encoded; keywords and unrepresentable
 // units/lengths return null (fail-closed: no rev1 write, the legacy keyword
 // word stays authoritative).
+const SIDE_VA_ZERO_RE = /^[+-]?0+(?:\.0*)?$/;
+const SIDE_VA_LEN_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%|em|rem|vw|vh)$/;
+const SIDE_VA_MEMO = new Map();
 function sideVerticalAlignPayload(raw) {
   if (typeof raw !== 'string') return null;
+  const hit = SIDE_VA_MEMO.get(raw);
+  if (hit !== undefined) return hit;
   const text = raw.trim().replace(/\s*!important\s*$/i, '').trim().toLowerCase();
-  if (!text) return null;
-  if (/^[+-]?0+(?:\.0*)?$/.test(text)) return [SIDE_UNIT_CODE.px, f32Bits(0)];
-  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%|em|rem|vw|vh)$/.exec(text);
-  if (!m) return null;
-  const unit = SIDE_UNIT_CODE[m[2]];
-  if (!unit) return null;
-  const value = Number(m[1]);
-  if (!Number.isFinite(value) || !Number.isFinite(Math.fround(value))) return null;
-  return [unit, f32Bits(value)];
+  let out = null;
+  if (text) {
+    if (SIDE_VA_ZERO_RE.test(text)) out = [SIDE_UNIT_CODE.px, f32Bits(0)];
+    else {
+      const m = SIDE_VA_LEN_RE.exec(text);
+      if (m) {
+        const unit = SIDE_UNIT_CODE[m[2]];
+        const value = Number(m[1]);
+        if (unit && Number.isFinite(value) && Number.isFinite(Math.fround(value))) out = [unit, f32Bits(value)];
+      }
+    }
+  }
+  if (SIDE_VA_MEMO.size >= 512) SIDE_VA_MEMO.clear();
+  SIDE_VA_MEMO.set(raw, out);
+  return out;
 }
 
 // Transform percentage flag subset of TRANSFORM_PCT_MASK. Percent translate
@@ -3353,8 +3470,16 @@ const SIDE_TABLE_KEYWORDS = Object.freeze({
   emptyCells: Object.freeze(['show', 'hide']),
 });
 
+const SIDE_CLEAN_KEYWORD_MEMO = new Map();
+const IMPORTANT_TAIL_RE = /\s*!important\s*$/i;
 function sideCleanKeyword(raw) {
-  return typeof raw === 'string' ? raw.trim().replace(/\s*!important\s*$/i, '').trim().toLowerCase() : '';
+  if (typeof raw !== 'string') return '';
+  const hit = SIDE_CLEAN_KEYWORD_MEMO.get(raw);
+  if (hit !== undefined) return hit;
+  const s = raw.trim().replace(IMPORTANT_TAIL_RE, '').trim().toLowerCase();
+  if (SIDE_CLEAN_KEYWORD_MEMO.size >= 512) SIDE_CLEAN_KEYWORD_MEMO.clear();
+  SIDE_CLEAN_KEYWORD_MEMO.set(raw, s);
+  return s;
 }
 
 function sideSpacingTokenPx(token, fontSize, rootFontSize, viewport) {
@@ -5586,10 +5711,11 @@ export function createRustLayout(options = {}) {
 
   // ---- style resolution ---------------------------------------------------
 
+  const DEFAULT_RECORD_KEYS = Object.freeze(['styleRecord', 'record', 'style']);
+
   function defaultRecordOf(node) {
-    const keys = ['styleRecord', 'record', 'style'];
-    for (let i = 0; i < keys.length; i += 1) {
-      const cand = safeGet(node, keys[i]);
+    for (let i = 0; i < DEFAULT_RECORD_KEYS.length; i += 1) {
+      const cand = safeGet(node, DEFAULT_RECORD_KEYS[i]);
       if (isStyleRecordLike(cand)) return cand;
     }
     return null;
@@ -5617,6 +5743,17 @@ export function createRustLayout(options = {}) {
     return tables && typeof tables === 'object' ? tables : null;
   }
 
+  const PSEUDO_BOX_SLOT_PAIRS = Object.freeze([
+    [V2W.PADDING_TOP_UNIT, V2W.PADDING_TOP_VALUE],
+    [V2W.PADDING_RIGHT_UNIT, V2W.PADDING_RIGHT_VALUE],
+    [V2W.PADDING_BOTTOM_UNIT, V2W.PADDING_BOTTOM_VALUE],
+    [V2W.PADDING_LEFT_UNIT, V2W.PADDING_LEFT_VALUE],
+    [V2W.BORDER_TOP_WIDTH_UNIT, V2W.BORDER_TOP_WIDTH_VALUE],
+    [V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE],
+    [V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE],
+    [V2W.BORDER_LEFT_WIDTH_UNIT, V2W.BORDER_LEFT_WIDTH_VALUE],
+  ]);
+
   function pseudoStyleHasExplicitBox(words) {
     if (!words) return false;
     const positivePx = (unitWord, valueWord) => {
@@ -5627,17 +5764,8 @@ export function createRustLayout(options = {}) {
     };
     if (positivePx(V2W.WIDTH_UNIT, V2W.WIDTH_VALUE)) return true;
     if (positivePx(V2W.HEIGHT_UNIT, V2W.HEIGHT_VALUE)) return true;
-    for (const [unitWord, valueWord] of [
-      [V2W.PADDING_TOP_UNIT, V2W.PADDING_TOP_VALUE],
-      [V2W.PADDING_RIGHT_UNIT, V2W.PADDING_RIGHT_VALUE],
-      [V2W.PADDING_BOTTOM_UNIT, V2W.PADDING_BOTTOM_VALUE],
-      [V2W.PADDING_LEFT_UNIT, V2W.PADDING_LEFT_VALUE],
-      [V2W.BORDER_TOP_WIDTH_UNIT, V2W.BORDER_TOP_WIDTH_VALUE],
-      [V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE],
-      [V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE],
-      [V2W.BORDER_LEFT_WIDTH_UNIT, V2W.BORDER_LEFT_WIDTH_VALUE],
-    ]) {
-      if (positivePx(unitWord, valueWord)) return true;
+    for (let i = 0; i < PSEUDO_BOX_SLOT_PAIRS.length; i += 1) {
+      if (positivePx(PSEUDO_BOX_SLOT_PAIRS[i][0], PSEUDO_BOX_SLOT_PAIRS[i][1])) return true;
     }
     return false;
   }
@@ -5708,9 +5836,7 @@ export function createRustLayout(options = {}) {
       // the side-channel hooks.
       words = new Uint32Array(v2);
       const vaCapture = { verticalAlignRaw: null };
-      applySideChannelOverrides(words, pseudoName ? null : node, env, pseudoSpec || null, record, {
-        onlyMissing: true,
-      }, vaCapture);
+      applySideChannelOverrides(words, pseudoName ? null : node, env, pseudoSpec || null, record, SIDE_OVERRIDE_ONLY_MISSING_FLAGS, vaCapture);
       verticalAlignRaw = vaCapture.verticalAlignRaw;
     } else {
       // Documented v2-only default (block flow, contract defaults): a node
@@ -5922,11 +6048,12 @@ export function createRustLayout(options = {}) {
 
   // ---- intrinsic size / table span ---------------------------------------
 
+  const TAG_NAME_KEYS = Object.freeze(['_tagLower', 'tagName', 'tag', 'localName', 'nodeName']);
+
   function nodeTagLowerOf(node) {
     if (!node || typeof node !== 'object') return '';
-    const candidates = [node._tagLower, node.tagName, node.tag, node.localName, node.nodeName];
-    for (let i = 0; i < candidates.length; i += 1) {
-      const raw = candidates[i];
+    for (let i = 0; i < TAG_NAME_KEYS.length; i += 1) {
+      const raw = node[TAG_NAME_KEYS[i]];
       if (typeof raw === 'string' && raw.trim() !== '') return raw.trim().toLowerCase();
     }
     return '';
@@ -6052,13 +6179,57 @@ export function createRustLayout(options = {}) {
     }
     if (!Number.isFinite(colSpan) || colSpan < 1) colSpan = 1;
     if (!Number.isFinite(rowSpan) || rowSpan < 1) rowSpan = 1;
-    return {
-      colSpan: Math.min(65535, Math.max(1, Math.trunc(colSpan))),
-      rowSpan: Math.min(65535, Math.max(1, Math.trunc(rowSpan))),
-    };
+    const c = Math.min(65535, Math.max(1, Math.trunc(colSpan)));
+    const r = Math.min(65535, Math.max(1, Math.trunc(rowSpan)));
+    if (c === 1 && r === 1) return SPAN_ONE;
+    return { colSpan: c, rowSpan: r };
   }
 
   // ---- main layout pass ---------------------------------------------------
+
+  const TEXT_ROW_INHERITED_WORDS = Object.freeze([
+    V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE,
+    V2W.LINE_HEIGHT_KIND, V2W.LINE_HEIGHT_VALUE,
+    V2W.WHITE_SPACE, V2W.TEXT_ALIGN, V2W.VERTICAL_ALIGN,
+    STYLE_V2_PAINT_WORD.LETTER_SPACING,
+    STYLE_V2_PAINT_WORD.FONT_WEIGHT,
+    STYLE_V2_PAINT_WORD.TEXT_TRANSFORM,
+  ]);
+  const COLLAPSIBLE_WS_ONLY_RE = /^[ \t\r\n\f]+$/;
+  const WS_EDGE_TRIM_RE = /^[ \t\r\n\f]+|[ \t\r\n\f]+$/g;
+  const WS_COLLAPSE_RE = /[ \t\r\n\f]+/g;
+  const REM_SLOTS = Object.freeze([
+    [V2W.WIDTH_UNIT, V2W.WIDTH_VALUE], [V2W.HEIGHT_UNIT, V2W.HEIGHT_VALUE],
+    [V2W.MIN_WIDTH_UNIT, V2W.MIN_WIDTH_VALUE], [V2W.MAX_WIDTH_UNIT, V2W.MAX_WIDTH_VALUE],
+    [V2W.MIN_HEIGHT_UNIT, V2W.MIN_HEIGHT_VALUE], [V2W.MAX_HEIGHT_UNIT, V2W.MAX_HEIGHT_VALUE],
+    [V2W.MARGIN_TOP_UNIT, V2W.MARGIN_TOP_VALUE], [V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE],
+    [V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_BOTTOM_VALUE], [V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE],
+    [V2W.PADDING_TOP_UNIT, V2W.PADDING_TOP_VALUE], [V2W.PADDING_RIGHT_UNIT, V2W.PADDING_RIGHT_VALUE],
+    [V2W.PADDING_BOTTOM_UNIT, V2W.PADDING_BOTTOM_VALUE], [V2W.PADDING_LEFT_UNIT, V2W.PADDING_LEFT_VALUE],
+    [V2W.BORDER_TOP_WIDTH_UNIT, V2W.BORDER_TOP_WIDTH_VALUE], [V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE],
+    [V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE], [V2W.BORDER_LEFT_WIDTH_UNIT, V2W.BORDER_LEFT_WIDTH_VALUE],
+    [V2W.TOP_UNIT, V2W.TOP_VALUE], [V2W.RIGHT_UNIT, V2W.RIGHT_VALUE],
+    [V2W.BOTTOM_UNIT, V2W.BOTTOM_VALUE], [V2W.LEFT_UNIT, V2W.LEFT_VALUE],
+    [V2W.ROW_GAP_UNIT, V2W.ROW_GAP_VALUE], [V2W.COLUMN_GAP_UNIT, V2W.COLUMN_GAP_VALUE],
+    [V2W.GAP_UNIT, V2W.GAP_VALUE], [V2W.FLEX_BASIS_UNIT, V2W.FLEX_BASIS_VALUE],
+  ]);
+  const MATH_DECOMP_PROP_KEYS = Object.freeze([
+    'width', 'height', 'left', 'right', 'top', 'bottom',
+    'minWidth', 'maxWidth', 'minHeight', 'maxHeight', 'min-width', 'max-width', 'min-height', 'max-height',
+  ]);
+  const DISPLAY_FLEX_CODE = enumCodeOf(STYLE_V2_ENUM.display, 'flex');
+  const DISPLAY_INLINE_FLEX_CODE = enumCodeOf(STYLE_V2_ENUM.display, 'inline-flex');
+  const DISPLAY_INLINE_CODE = enumCodeOf(STYLE_V2_ENUM.display, 'inline');
+  const DISPLAY_INLINE_BLOCK_CODE = enumCodeOf(STYLE_V2_ENUM.display, 'inline-block');
+  const DISPLAY_INLINE_GRID_CODE = enumCodeOf(STYLE_V2_ENUM.display, 'inline-grid');
+  const DISPLAY_GRID_CODE = enumCodeOf(STYLE_V2_ENUM.display, 'grid');
+  const BLOCKIFYING_PARENT_DISPLAYS = new Set([
+    DISPLAY_FLEX_CODE, DISPLAY_INLINE_FLEX_CODE, DISPLAY_GRID_CODE, DISPLAY_INLINE_GRID_CODE,
+  ]);
+  const INLINE_LEVEL_DISPLAYS = new Set([
+    DISPLAY_INLINE_CODE, DISPLAY_INLINE_BLOCK_CODE, DISPLAY_INLINE_FLEX_CODE, DISPLAY_INLINE_GRID_CODE,
+  ]);
+  const SPAN_ONE = Object.freeze({ colSpan: 1, rowSpan: 1 });
 
   function layoutTreeInternal(rootNode, callOptions = {}, passInternal = null) {
     if (disposed) {
@@ -6164,15 +6335,9 @@ export function createRustLayout(options = {}) {
         // the containing block already applies its first-line indent to this
         // inline-block item, so copying it into the row's own style would
         // subtract the indent a second time from the row's wrap budget.
-        for (const w of [
-          V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE,
-          V2W.LINE_HEIGHT_KIND, V2W.LINE_HEIGHT_VALUE,
-          V2W.WHITE_SPACE, V2W.TEXT_ALIGN, V2W.VERTICAL_ALIGN,
-          STYLE_V2_PAINT_WORD.LETTER_SPACING,
-          STYLE_V2_PAINT_WORD.FONT_WEIGHT,
-          STYLE_V2_PAINT_WORD.TEXT_TRANSFORM,
-        ]) {
-          textWords[w] = src[w] >>> 0;
+        for (let w = 0; w < TEXT_ROW_INHERITED_WORDS.length; w += 1) {
+          const word = TEXT_ROW_INHERITED_WORDS[w];
+          textWords[word] = src[word] >>> 0;
         }
         // Shrink-to-fit clamp: wrapping inline-block text runs wrap at the
         // containing block content width and shrink to the measured run width.
@@ -6216,7 +6381,6 @@ export function createRustLayout(options = {}) {
     // modes (matches the previous engine's collapsed-whitespace policy and
     // keeps flex/grid from creating anonymous items for indentation text).
     {
-      const collapsibleWsOnly = /^[ \t\r\n\f]+$/;
       let removed = 0;
       for (let row = 0; row < n; row += 1) {
         if (!isTextRows[row]) continue;
@@ -6226,13 +6390,13 @@ export function createRustLayout(options = {}) {
           const pRow = parentRows[row];
           if (pRow >= 0 && meta[pRow] && meta[pRow].words) {
             const pd = meta[pRow].words[V2W.DISPLAY] >>> 0;
-            if (pd === enumCodeOf(STYLE_V2_ENUM.display, 'flex') || pd === enumCodeOf(STYLE_V2_ENUM.display, 'inline-flex')) {
-              const trimmed = textOfRows[row].replace(/^[ \t\r\n\f]+|[ \t\r\n\f]+$/g, '').replace(/[ \t\r\n\f]+/g, ' ');
+            if (pd === DISPLAY_FLEX_CODE || pd === DISPLAY_INLINE_FLEX_CODE) {
+              const trimmed = textOfRows[row].replace(WS_EDGE_TRIM_RE, '').replace(WS_COLLAPSE_RE, ' ');
               if (trimmed !== textOfRows[row]) textOfRows[row] = trimmed;
             }
           }
         }
-        if (!preserving && (textOfRows[row] === '' || collapsibleWsOnly.test(textOfRows[row]))) {
+        if (!preserving && (textOfRows[row] === '' || COLLAPSIBLE_WS_ONLY_RE.test(textOfRows[row]))) {
           removed += 1;
           meta[row].__dropRow = true;
         }
@@ -6289,9 +6453,11 @@ export function createRustLayout(options = {}) {
       for (let row = 0; row < n; row += 1) {
         const table = mathDecompForRow(env, nodes[row], meta[row].record);
         if (table) {
-          const hasKey = ['width', 'height', 'left', 'right', 'top', 'bottom',
-            'minWidth', 'maxWidth', 'minHeight', 'maxHeight', 'min-width', 'max-width', 'min-height', 'max-height']
-            .some((key) => table[key] && typeof table[key] === 'object');
+          let hasKey = false;
+          for (let k = 0; k < MATH_DECOMP_PROP_KEYS.length; k += 1) {
+            const val = table[MATH_DECOMP_PROP_KEYS[k]];
+            if (val && typeof val === 'object') { hasKey = true; break; }
+          }
           if (hasKey) {
             decompByRow[row] = table;
             anyMath = true;
@@ -6373,9 +6539,9 @@ export function createRustLayout(options = {}) {
             contentW[row] = Math.max(0, boxW - chromeX);
           } else {
             const displayNo = words[V2W.DISPLAY] >>> 0;
-            const isInline = displayNo === enumCodeOf(STYLE_V2_ENUM.display, 'inline')
-              || displayNo === enumCodeOf(STYLE_V2_ENUM.display, 'inline-block')
-              || displayNo === enumCodeOf(STYLE_V2_ENUM.display, 'inline-flex');
+            const isInline = displayNo === DISPLAY_INLINE_CODE
+              || displayNo === DISPLAY_INLINE_BLOCK_CODE
+              || displayNo === DISPLAY_INLINE_FLEX_CODE;
             if (!isInline && !isTextRows[row]) {
               contentW[row] = Math.max(0, cbW - marL - marR - chromeX);
             }
@@ -6783,7 +6949,8 @@ export function createRustLayout(options = {}) {
       for (let row = 0; row < n; row += 1) {
         if (isTextRows[row] || hidden[row]) continue;
         const originNode = nodes[row];
-        for (const pseudoName of ['::before', '::after']) {
+        for (let pIdx = 0; pIdx < PSEUDO_NAMES.length; pIdx += 1) {
+          const pseudoName = PSEUDO_NAMES[pIdx];
           const spec = readPseudoSpecFor(env, originNode, pseudoName);
           if (!spec) continue;
           const synthetic = { nodeType: 1, tag: pseudoName, pseudoOf: originNode, pseudo: pseudoName };
@@ -6808,9 +6975,9 @@ export function createRustLayout(options = {}) {
           // block box so the text lays out inside the styled pseudo box.
           if (spec.text !== '' && pseudoStyleHasExplicitBox(pseudoStyle.words)) {
             const pDisplay = pseudoStyle.words[V2W.DISPLAY] >>> 0;
-            const atomicInline = pDisplay === enumCodeOf(STYLE_V2_ENUM.display, 'inline-block')
-              || pDisplay === enumCodeOf(STYLE_V2_ENUM.display, 'inline-flex')
-              || pDisplay === enumCodeOf(STYLE_V2_ENUM.display, 'inline-grid');
+            const atomicInline = pDisplay === DISPLAY_INLINE_BLOCK_CODE
+              || pDisplay === DISPLAY_INLINE_FLEX_CODE
+              || pDisplay === DISPLAY_INLINE_GRID_CODE;
             if (atomicInline && originHasNoContent(originNode)) {
               const lifted = pseudoStyle.words.slice(0, STYLE_WORDS);
               lifted[V2W.DISPLAY] = enumCodeOf(STYLE_V2_ENUM.display, 'block');
@@ -6894,21 +7061,6 @@ export function createRustLayout(options = {}) {
     // resolves rem against a fixed 16px base and only feeds root_font_size to
     // text metrics).
     {
-      const REM_SLOTS = [
-        [V2W.WIDTH_UNIT, V2W.WIDTH_VALUE], [V2W.HEIGHT_UNIT, V2W.HEIGHT_VALUE],
-        [V2W.MIN_WIDTH_UNIT, V2W.MIN_WIDTH_VALUE], [V2W.MAX_WIDTH_UNIT, V2W.MAX_WIDTH_VALUE],
-        [V2W.MIN_HEIGHT_UNIT, V2W.MIN_HEIGHT_VALUE], [V2W.MAX_HEIGHT_UNIT, V2W.MAX_HEIGHT_VALUE],
-        [V2W.MARGIN_TOP_UNIT, V2W.MARGIN_TOP_VALUE], [V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE],
-        [V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_BOTTOM_VALUE], [V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE],
-        [V2W.PADDING_TOP_UNIT, V2W.PADDING_TOP_VALUE], [V2W.PADDING_RIGHT_UNIT, V2W.PADDING_RIGHT_VALUE],
-        [V2W.PADDING_BOTTOM_UNIT, V2W.PADDING_BOTTOM_VALUE], [V2W.PADDING_LEFT_UNIT, V2W.PADDING_LEFT_VALUE],
-        [V2W.BORDER_TOP_WIDTH_UNIT, V2W.BORDER_TOP_WIDTH_VALUE], [V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE],
-        [V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE], [V2W.BORDER_LEFT_WIDTH_UNIT, V2W.BORDER_LEFT_WIDTH_VALUE],
-        [V2W.TOP_UNIT, V2W.TOP_VALUE], [V2W.RIGHT_UNIT, V2W.RIGHT_VALUE],
-        [V2W.BOTTOM_UNIT, V2W.BOTTOM_VALUE], [V2W.LEFT_UNIT, V2W.LEFT_VALUE],
-        [V2W.ROW_GAP_UNIT, V2W.ROW_GAP_VALUE], [V2W.COLUMN_GAP_UNIT, V2W.COLUMN_GAP_VALUE],
-        [V2W.GAP_UNIT, V2W.GAP_VALUE], [V2W.FLEX_BASIS_UNIT, V2W.FLEX_BASIS_VALUE],
-      ];
       const foldRem = (words) => {
         let copy = null;
         for (let i = 0; i < REM_SLOTS.length; i += 1) {
@@ -7436,26 +7588,16 @@ export function createRustLayout(options = {}) {
     // the fragment's own line box. A healthy kernel box already matches this
     // geometry and is left untouched.
     {
-      const inlineDisplay = enumCodeOf(STYLE_V2_ENUM.display, 'inline');
+      const inlineDisplay = DISPLAY_INLINE_CODE;
       // Flex and grid items are blockified (CSS Display 3 §2.7), so an
       // `inline` child of a flex/grid container is laid out as a block box;
       // repairing it from descendant text widths would overwrite its
       // explicit width with the intrinsic text width.
-      const blockifyingParentDisplays = new Set([
-        enumCodeOf(STYLE_V2_ENUM.display, 'flex'),
-        enumCodeOf(STYLE_V2_ENUM.display, 'inline-flex'),
-        enumCodeOf(STYLE_V2_ENUM.display, 'grid'),
-        enumCodeOf(STYLE_V2_ENUM.display, 'inline-grid'),
-      ]);
+      const blockifyingParentDisplays = BLOCKIFYING_PARENT_DISPLAYS;
       // Inline-level element boxes (atomic inlines and nested plain inlines)
       // contribute their own border box as a fragment of an enclosing inline
       // box; using the inner text rows instead would drop the nested chrome.
-      const inlineLevelDisplays = new Set([
-        inlineDisplay,
-        enumCodeOf(STYLE_V2_ENUM.display, 'inline-block'),
-        enumCodeOf(STYLE_V2_ENUM.display, 'inline-flex'),
-        enumCodeOf(STYLE_V2_ENUM.display, 'inline-grid'),
-      ]);
+      const inlineLevelDisplays = INLINE_LEVEL_DISPLAYS;
       const subtreeEnd = new Int32Array(n);
       for (let row = 0; row < n; row += 1) subtreeEnd[row] = row + 1;
       for (let row = n - 1; row >= 0; row -= 1) {
