@@ -15,10 +15,12 @@
  *   转发给 onInput 消费者，不转发原始 touch*（浏览器的规范触摸流是 pointer*）；
  *   touch* 归一化仍保留给直接调用方，多指 changedTouches 可用
  *   expandTouchChangedTouches 逐指展开，pointerId 经 TOUCH_POINTER_ID_OFFSET 偏移。
- * - 公开面不变量（加固，valid-input 行为不变）：本模块永不抛错——任何
- *   字段读取都 fail-closed 为缺失值（扔出异常的 getter、抛错的 Proxy
- *   trap、`now()` 抛错/返回不可用值均按未提供处理），非法/未知输入
- *   统一映射为 null（normalizePointerLike）/ []（expandTouchChangedTouches）；
+ * - 公开面契约（ADR-037 零容错零回退）：字段 getter、Proxy trap、`canvasRect`
+ *   读取或 `now()` 抛出的异常绝不吞掉或回退为默认值，统一包装为带 `code`
+ *   （INPUT_TRANSFORM_FIELD_READ_FAILED / INPUT_TRANSFORM_NOW_FAILED）与
+ *   `cause` 的 TypeError 抛出；非异常的未知/非法输入仍返回
+ *   null（normalizePointerLike）/ []（expandTouchChangedTouches），缺失字段
+ *   仍按规范默认值处理；
  *   touch 列表 length 必须是安全整数（负数、小数、NaN/Infinity、BigInt
  *   或超大值均按缺失处理），迭代上限钳制，列表元素逐项快照后构造全新
  *   纯对象（从不回写/复用输入对象）。有限数值中的 -0 一律规范为 +0
@@ -87,12 +89,14 @@ const MOUSE_SET = new Set(MOUSE_INPUT_TYPES);
 // hostile length (e.g. 2**31) cannot turn one event into a hang / OOM.
 const MAX_TOUCH_ITEMS = 64;
 
-function safeGet(obj, key) {
+function readField(obj, key) {
   if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return undefined;
   try {
     return obj[key];
-  } catch {
-    return undefined;
+  } catch (err) {
+    const wrapped = new TypeError(`input-transform: failed to read field "${String(key)}"`, { cause: err });
+    wrapped.code = 'INPUT_TRANSFORM_FIELD_READ_FAILED';
+    throw wrapped;
   }
 }
 
@@ -109,40 +113,40 @@ function finiteOr(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) ? canonZero(value) : fallback;
 }
 
-// Snapshot of a TouchList-like: entry objects still to be read via safeGet.
-// Returns null when the list itself is unusable (absent, throwing length,
-// non-integer/unsafe/negative length); [] when usable-but-empty.
+// Snapshot of a TouchList-like: entry objects still to be read via readField.
+// Returns null when the list itself is absent or has a non-integer/unsafe/
+// negative length; [] when usable-but-empty. Getter errors propagate.
 function touchList(rawEv, key) {
-  const list = safeGet(rawEv, key);
+  const list = readField(rawEv, key);
   if (!isObjectLike(list)) return null;
-  const len = safeGet(list, 'length');
+  const len = readField(list, 'length');
   if (typeof len !== 'number' || !Number.isSafeInteger(len) || len < 0) return null;
   if (len === 0) return [];
   const out = [];
   const limit = Math.min(len, MAX_TOUCH_ITEMS);
   for (let i = 0; i < limit; i += 1) {
-    const t = safeGet(list, i);
+    const t = readField(list, i);
     if (isObjectLike(t)) out.push(t);
   }
   return out;
 }
 
 // First usable touch entry (changedTouches preferred, then touches), read
-// once and returned as the raw entry for safeGet-based field reads.
+// once and returned as the raw entry for readField-based field reads.
 function pickTouch(rawEv) {
-  const changed = safeGet(rawEv, 'changedTouches');
+  const changed = readField(rawEv, 'changedTouches');
   if (isObjectLike(changed)) {
-    const len = safeGet(changed, 'length');
+    const len = readField(changed, 'length');
     if (typeof len === 'number' && Number.isSafeInteger(len) && len > 0) {
-      const first = safeGet(changed, 0);
+      const first = readField(changed, 0);
       if (isObjectLike(first)) return first;
     }
   }
-  const touches = safeGet(rawEv, 'touches');
+  const touches = readField(rawEv, 'touches');
   if (isObjectLike(touches)) {
-    const len = safeGet(touches, 'length');
+    const len = readField(touches, 'length');
     if (typeof len === 'number' && Number.isSafeInteger(len) && len > 0) {
-      const first = safeGet(touches, 0);
+      const first = readField(touches, 0);
       if (isObjectLike(first)) return first;
     }
   }
@@ -167,7 +171,7 @@ function defaultButtonsFor(type, button) {
 }
 
 function resolveTimestamp(rawEv, now) {
-  const ts = safeGet(rawEv, 'timeStamp');
+  const ts = readField(rawEv, 'timeStamp');
   if (typeof ts === 'number' && Number.isFinite(ts)) {
     return canonZero(ts);
   }
@@ -175,8 +179,10 @@ function resolveTimestamp(rawEv, now) {
     let v;
     try {
       v = now();
-    } catch {
-      return 0;
+    } catch (err) {
+      const wrapped = new TypeError('input-transform: now() threw', { cause: err });
+      wrapped.code = 'INPUT_TRANSFORM_NOW_FAILED';
+      throw wrapped;
     }
     return finiteOr(v, 0);
   }
@@ -186,7 +192,7 @@ function resolveTimestamp(rawEv, now) {
 function resolvePointerType(rawEv, type, isTouch) {
   if (isTouch) return 'touch';
   if (POINTER_SET.has(type)) {
-    const pt = safeGet(rawEv, 'pointerType');
+    const pt = readField(rawEv, 'pointerType');
     return typeof pt === 'string' && pt ? pt : 'mouse';
   }
   if (MOUSE_SET.has(type)) return 'mouse';
@@ -203,15 +209,15 @@ function validTouchIdentifier(value) {
 }
 
 function mapTouchItem(t, left, top) {
-  const cx = finiteOr(safeGet(t, 'clientX'), 0);
-  const cy = finiteOr(safeGet(t, 'clientY'), 0);
+  const cx = finiteOr(readField(t, 'clientX'), 0);
+  const cy = finiteOr(readField(t, 'clientY'), 0);
   const item = {
     clientX: cx,
     clientY: cy,
     x: canonZero(cx - left),
     y: canonZero(cy - top),
   };
-  const ident = validTouchIdentifier(safeGet(t, 'identifier'));
+  const ident = validTouchIdentifier(readField(t, 'identifier'));
   if (ident !== undefined) item.identifier = ident;
   return item;
 }
@@ -224,14 +230,14 @@ function mapTouchItem(t, left, top) {
  */
 export function normalizePointerLike(rawEv, options = {}) {
   if (!isObjectLike(rawEv)) return null;
-  const type = safeGet(rawEv, 'type');
+  const type = readField(rawEv, 'type');
   if (typeof type !== 'string' || !SUPPORTED_SET.has(type)) return null;
 
   const opts = isObjectLike(options) ? options : {};
-  const rawRect = safeGet(opts, 'canvasRect');
+  const rawRect = readField(opts, 'canvasRect');
   const rect = isObjectLike(rawRect) ? rawRect : null;
-  const left = rect ? finiteOr(safeGet(rect, 'left'), 0) : 0;
-  const top = rect ? finiteOr(safeGet(rect, 'top'), 0) : 0;
+  const left = rect ? finiteOr(readField(rect, 'left'), 0) : 0;
+  const top = rect ? finiteOr(readField(rect, 'top'), 0) : 0;
 
   const isKey = KEYBOARD_SET.has(type);
   const isTouch = TOUCH_SET.has(type);
@@ -240,46 +246,46 @@ export function normalizePointerLike(rawEv, options = {}) {
   let x = 0;
   let y = 0;
   if (!isKey) {
-    x = canonZero(finiteOr(safeGet(source, 'clientX'), 0) - left);
-    y = canonZero(finiteOr(safeGet(source, 'clientY'), 0) - top);
+    x = canonZero(finiteOr(readField(source, 'clientX'), 0) - left);
+    y = canonZero(finiteOr(readField(source, 'clientY'), 0) - top);
   }
 
-  const button = finiteOr(safeGet(source, 'button'), finiteOr(safeGet(rawEv, 'button'), 0));
-  const buttons = finiteOr(safeGet(source, 'buttons'), finiteOr(safeGet(rawEv, 'buttons'), defaultButtonsFor(type, button)));
+  const button = finiteOr(readField(source, 'button'), finiteOr(readField(rawEv, 'button'), 0));
+  const buttons = finiteOr(readField(source, 'buttons'), finiteOr(readField(rawEv, 'buttons'), defaultButtonsFor(type, button)));
 
   const out = { type, x, y, button, buttons };
 
   if (isKey) {
-    const k = safeGet(rawEv, 'key');
-    const c = safeGet(rawEv, 'code');
+    const k = readField(rawEv, 'key');
+    const c = readField(rawEv, 'code');
     out.key = typeof k === 'string' ? k : '';
     out.code = typeof c === 'string' ? c : '';
   }
   if (type === 'wheel') {
-    out.deltaX = finiteOr(safeGet(rawEv, 'deltaX'), 0);
-    out.deltaY = finiteOr(safeGet(rawEv, 'deltaY'), 0);
-    out.deltaMode = finiteOr(safeGet(rawEv, 'deltaMode'), 0);
+    out.deltaX = finiteOr(readField(rawEv, 'deltaX'), 0);
+    out.deltaY = finiteOr(readField(rawEv, 'deltaY'), 0);
+    out.deltaMode = finiteOr(readField(rawEv, 'deltaMode'), 0);
   }
 
-  out.ctrlKey = !!safeGet(rawEv, 'ctrlKey');
-  out.shiftKey = !!safeGet(rawEv, 'shiftKey');
-  out.altKey = !!safeGet(rawEv, 'altKey');
-  out.metaKey = !!safeGet(rawEv, 'metaKey');
+  out.ctrlKey = !!readField(rawEv, 'ctrlKey');
+  out.shiftKey = !!readField(rawEv, 'shiftKey');
+  out.altKey = !!readField(rawEv, 'altKey');
+  out.metaKey = !!readField(rawEv, 'metaKey');
 
   const pointerType = resolvePointerType(rawEv, type, isTouch);
   if (pointerType !== null) out.pointerType = pointerType;
 
   if (POINTER_SET.has(type)) {
-    const pid = safeGet(rawEv, 'pointerId');
+    const pid = readField(rawEv, 'pointerId');
     if (typeof pid === 'number' && Number.isFinite(pid)) {
       out.pointerId = canonZero(pid);
     }
-    const primary = safeGet(rawEv, 'isPrimary');
+    const primary = readField(rawEv, 'isPrimary');
     if (typeof primary === 'boolean') {
       out.isPrimary = primary;
     }
   } else if (isTouch) {
-    const ident = validTouchIdentifier(safeGet(source, 'identifier'));
+    const ident = validTouchIdentifier(readField(source, 'identifier'));
     if (ident !== undefined) {
       out.pointerId = TOUCH_POINTER_ID_OFFSET + ident;
     }
@@ -293,7 +299,7 @@ export function normalizePointerLike(rawEv, options = {}) {
     }
   }
 
-  out.timeStamp = resolveTimestamp(rawEv, safeGet(opts, 'now'));
+  out.timeStamp = resolveTimestamp(rawEv, readField(opts, 'now'));
   return out;
 }
 
@@ -311,30 +317,30 @@ export function normalizePointerLike(rawEv, options = {}) {
  */
 export function expandTouchChangedTouches(rawEv, options = {}) {
   if (!isObjectLike(rawEv)) return [];
-  const type = safeGet(rawEv, 'type');
+  const type = readField(rawEv, 'type');
   if (typeof type !== 'string' || !SUPPORTED_SET.has(type)) return [];
   if (!TOUCH_SET.has(type)) {
     const out = normalizePointerLike(rawEv, options);
     return out ? [out] : [];
   }
-  // Snapshot the changed-touch entries once (touchList fails closed to null
-  // on an unusable list); each entry is then re-read via safeGet inside
-  // normalizePointerLike, so a list mutated mid-expansion cannot inject
+  // Snapshot the changed-touch entries once (touchList returns null for an
+  // absent/non-integer-length list); each entry is then re-read via readField
+  // inside normalizePointerLike, so a list mutated mid-expansion cannot inject
   // entries beyond the snapshot nor make the loop hang.
   const changed = touchList(rawEv, 'changedTouches');
   if (changed !== null && changed.length > 0) {
     const out = [];
-    const touchesSnap = safeGet(rawEv, 'touches');
+    const touchesSnap = readField(rawEv, 'touches');
     const base = {
       type,
       touches: touchesSnap,
-      button: safeGet(rawEv, 'button'),
-      buttons: safeGet(rawEv, 'buttons'),
-      ctrlKey: safeGet(rawEv, 'ctrlKey'),
-      shiftKey: safeGet(rawEv, 'shiftKey'),
-      altKey: safeGet(rawEv, 'altKey'),
-      metaKey: safeGet(rawEv, 'metaKey'),
-      timeStamp: safeGet(rawEv, 'timeStamp'),
+      button: readField(rawEv, 'button'),
+      buttons: readField(rawEv, 'buttons'),
+      ctrlKey: readField(rawEv, 'ctrlKey'),
+      shiftKey: readField(rawEv, 'shiftKey'),
+      altKey: readField(rawEv, 'altKey'),
+      metaKey: readField(rawEv, 'metaKey'),
+      timeStamp: readField(rawEv, 'timeStamp'),
     };
     for (const t of changed) {
       const single = { ...base, changedTouches: [t] };
