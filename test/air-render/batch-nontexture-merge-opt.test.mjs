@@ -147,26 +147,74 @@ function resolveInstanceTexHandle(i, base, data, options, metaList, specs) {
   return lookupTexPage(options, data[base + OFF_PARAMS + 1]);
 }
 
+function instanceNeedsBinding(i, data, options, metaList, specs) {
+  const base = i * STRIDE;
+  const kind = Math.round(data[base + OFF_PARAMS]);
+  if (isTexturedRenderKind(kind)) return true;
+  const metaItem = metaList && metaList[i] && typeof metaList[i] === 'object' ? metaList[i] : null;
+  const specItem = specs && specs[i] && typeof specs[i] === 'object' ? specs[i] : null;
+  const entries = metaList && metaList !== specs ? [metaItem, specItem] : [specItem];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.texture !== undefined && entry.texture !== null && unwrapNonNull(entry.texture) !== null) return true;
+    if (entry.textureKey !== undefined && entry.textureKey !== null) return true;
+  }
+  return false;
+}
+
 function assertBatchTextureSafety(result, data, options = {}, meta, label = '', specs) {
   const batches = result.batches;
   const metaList = meta !== undefined ? meta : options.meta;
   assert.equal(result.drawCalls, batches.length, `${label}: drawCalls equals batch count`);
   assertContiguousCoverage(batches, result.count, label);
   for (const b of batches) {
-    const handles = [];
+    const bindingInstances = [];
     for (let i = b.firstInstance; i < b.firstInstance + b.count; i += 1) {
       const base = i * STRIDE;
       const kind = Math.round(data[base + OFF_PARAMS]);
-      if (isTexturedRenderKind(kind)) {
-        const h = resolveInstanceTexHandle(i, base, data, options, metaList, specs);
-        if (h !== null) handles.push(h);
+      if (!instanceNeedsBinding(i, data, options, metaList, specs)) continue;
+      const h = resolveInstanceTexHandle(i, base, data, options, metaList, specs);
+      bindingInstances.push({ i, kind, page: data[base + OFF_PARAMS + 1], handle: h });
+    }
+    for (const entry of bindingInstances) {
+      if (entry.handle !== null) {
+        assert.ok(
+          Object.is(b.texture, entry.handle),
+          `${label}: handled instance ${entry.i} sits in a batch whose b.texture Object.is its handle`,
+        );
+      } else {
+        assert.equal(
+          b.texture,
+          null,
+          `${label}: unresolved-handle texture instance ${entry.i} must NOT land in a batch with non-null b.texture`,
+        );
+      }
+      if (b.texture !== null) {
+        // If renderer resolves by b.texture (non-null), it binds b.texture; also
+        // verify the batch's page declaration cannot silently select a foreign
+        // non-null page handle for an unresolved instance.
+        assert.ok(entry.handle !== null && Object.is(entry.handle, b.texture), `${label}: non-null b.texture only on handled instances`);
+      } else if (b.texturePage !== undefined && b.texturePage >= 0 && entry.handle === null) {
+        // b.texturePage is >= 0 only when the unresolved texture instances in this
+        // batch share that page; lookup on that page must not resolve a non-null handle.
+        assert.equal(
+          lookupTexPage(options, b.texturePage),
+          null,
+          `${label}: b.texturePage ${b.texturePage} resolves to null handle for unresolved instance ${entry.i}`,
+        );
+        assert.equal(entry.page, b.texturePage, `${label}: unresolved instance shares b.texturePage when b.texturePage >= 0`);
       }
     }
-    for (let a = 0; a < handles.length; a += 1) {
-      for (let c = a + 1; c < handles.length; c += 1) {
-        assert.ok(Object.is(handles[a], handles[c]), `${label}: two textured instances in one batch share Object.is texture handle`);
+    for (let a = 0; a < bindingInstances.length; a += 1) {
+      for (let c = a + 1; c < bindingInstances.length; c += 1) {
+        const ha = bindingInstances[a].handle;
+        const hc = bindingInstances[c].handle;
+        if (ha !== null && hc !== null) {
+          assert.ok(Object.is(ha, hc), `${label}: two textured instances in one batch share Object.is texture handle`);
+        } else {
+          assert.ok(ha === null && hc === null, `${label}: handled and unresolved-handle texture instances never share a batch`);
+        }
       }
-      assert.ok(Object.is(b.texture, handles[a]), `${label}: batch.texture is the shared textured handle`);
     }
   }
 }
@@ -206,7 +254,7 @@ test('a) textureA -> other-page BOX -> same textureA merges into 1 batch with ha
   assert.equal(current.batches[0].count, 3);
   assert.equal(current.batches[0].firstInstance, 0);
   assertContiguousCoverage(current.batches, current.count, 'a');
-  assertBatchTextureSafety(current, current.instances, {}, undefined, 'a');
+  assertBatchTextureSafety(current, current.instances, {}, undefined, 'a', specs);
 
   for (let i = 0; i < specs.length; i += 1) {
     assert.ok(Object.is(specs[i], specRefs[i]), `spec reference ${i} unchanged`);
@@ -239,7 +287,8 @@ test('a2) cross-page BOX merges into page1 glyph + page0 glyph runs of the same 
   assert.equal(leading.drawCalls, 1, 'non-textured run adopts first textured handle and keeps merging');
   assert.equal(leading.batches[0].texture, texA, 'adopted handle written to batch.texture');
   assert.equal(leading.batches[0].textureKey, texA, 'textureKey follows adopted handle');
-  assertBatchTextureSafety(leading, leading.instances);
+  const leadingMeta = [undefined, { texture: texA }, undefined, { texture: texA }];
+  assertBatchTextureSafety(leading, leading.instances, {}, leadingMeta, 'a2 leading');
 
   // With a textures table, a BOX's page-table lookup must not overwrite the open batch handle.
   const viaTableSpecs = [glyph(0, 2), box(30, 0), glyph(70, 2)];
@@ -265,15 +314,16 @@ test('b) textureA -> BOX -> textureB splits into 2 batches and never mixes handl
   assert.equal(result.drawCalls, 2, 'texture switch splits after absorbing trailing BOX of run A into run A');
   assert.deepEqual(result.batches.map((b) => [b.count, b.texture]), [[2, texA], [3, texB]]);
   assertContiguousCoverage(result.batches, result.count, 'b');
-  assertBatchTextureSafety(result, result.instances);
+  assertBatchTextureSafety(result, result.instances, {}, undefined, 'b', specs);
 
   // Explicit non-null texture on a non-textured BOX is still a binding constraint.
-  const constrainedBox = groupInstances([
+  const constrainedSpecs = [
     glyph(0, 0, { texture: texA }),
     box(20, 0, { texture: texB }),
-  ]);
+  ];
+  const constrainedBox = groupInstances(constrainedSpecs);
   assert.equal(constrainedBox.drawCalls, 2, 'BOX with explicit non-null texture keeps its own binding constraint');
-  assertBatchTextureSafety(constrainedBox, constrainedBox.instances);
+  assertBatchTextureSafety(constrainedBox, constrainedBox.instances, {}, undefined, 'b constrained', constrainedSpecs);
 
   // Pure non-textured BOX batches spanning pages have texturePage -1 and no textured pages in renderer scan.
   const pureNonTex = groupInstances([box(0, 1), box(20, 2), box(40, 3)], undefined, { textures: { 1: texA, 2: texB, 3: texC } });
@@ -365,8 +415,13 @@ test('e) 500 randomized mixed kind/texPage/program/scissor sequences preserve M1
 
   for (let trial = 0; trial < 500; trial += 1) {
     const n = 1 + Math.floor(rand() * 36);
-    const usePageTable = rand() < 0.5;
-    const textures = usePageTable ? [texA, texB, texC, texA] : undefined;
+    // Deliberately vary sparse/missing-page texture tables: full table, only
+    // page 0 present, pages 0 and 2 present, or no table at all. texturePage
+    // spans 0..3, so pages 1..3 frequently resolve to texHandle === null.
+    const tableMode = trial % 4;
+    const textures = tableMode === 0
+      ? [texA, texB, texC, texA]
+      : (tableMode === 1 ? { 0: texA } : (tableMode === 2 ? { 0: texA, 2: texB } : undefined));
     const specs = [];
     const meta = [];
     for (let i = 0; i < n; i += 1) {
@@ -416,13 +471,52 @@ test('e) 500 randomized mixed kind/texPage/program/scissor sequences preserve M1
       }
     }
     const opts = passMeta ? { textures, meta } : { textures };
+    // Mirror groupInstances' meta assignment (inherited = callerMeta[i] when object,
+    // else the spec item itself) so the checker inspects the exact same meta as computeBatchesInto.
+    const effectiveMeta = passMeta
+      ? meta.map((m, i) => (m && typeof m === 'object' ? m : specs[i]))
+      : specs;
     const current = groupInstances(specs, specs.length, opts);
-    assertBatchTextureSafety(current, current.instances, opts, meta, `trial ${trial}`, specs);
+    assertBatchTextureSafety(current, current.instances, opts, effectiveMeta, `trial ${trial}`);
 
     // Per-instance bytes and sequence identity match the baseline exactly (only grouping changes).
-    const baseline = baselineMod.groupInstances(specs, specs.length, { ...opts, meta: meta.slice() });
+    const baseline = baselineMod.groupInstances(specs, specs.length, { ...opts });
     assert.deepEqual(Array.from(current.instances), Array.from(baseline.instances), `trial ${trial}: instance bytes match baseline`);
     assert.equal(current.instanceCount, baseline.instanceCount, `trial ${trial}: instanceCount matches baseline`);
+
+    // Real renderer drawPlan missing-texture parity: in 'throw' policy the
+    // candidate must throw (or not throw) with the exact same error code and
+    // page as the baseline; in 'skip' policy missingTextures must match baseline
+    // (no missing page swallowed, none spuriously reported).
+    const runDrawParity = (built, policy) => {
+      const gl = createMockGL2();
+      const r = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1, missingTexturePolicy: policy });
+      r.beginFrame();
+      let error = null;
+      let missingTextures = null;
+      try {
+        const s = r.drawPlan({
+          instances: built.instances,
+          count: built.count,
+          textures,
+          batchesInfo: built.batches,
+        });
+        missingTextures = s.missingTextures;
+      } catch (err) {
+        error = { code: err && err.code, page: err && err.page };
+      }
+      r.endFrame();
+      r.dispose();
+      return { error, missingTextures };
+    };
+    const throwCur = runDrawParity(current, 'throw');
+    const throwBase = runDrawParity(baseline, 'throw');
+    assert.deepEqual(throwCur.error, throwBase.error, `trial ${trial}: drawPlan throw error code/page matches baseline`);
+    if (trial % 10 === 0) {
+      const skipCur = runDrawParity(current, 'skip');
+      const skipBase = runDrawParity(baseline, 'skip');
+      assert.equal(skipCur.missingTextures, skipBase.missingTextures, `trial ${trial}: drawPlan skip missingTextures matches baseline`);
+    }
 
     // Also verify pre-packed TypedArray rows with explicit meta and shared batch pool reuse.
     const raw = packReference(specs);
@@ -481,9 +575,125 @@ test('f) renderer drawPlan consumes mixed batches natively: b.texture selects ha
   }
 });
 
+test('g) unresolved texture pages keep baseline fail-closed behavior in drawPlan under throw and skip policies', () => {
+  const gl0 = createMockGL2();
+  const tex0 = gl0.createTexture();
+  const tex1 = gl0.createTexture();
+  const cases = [
+    {
+      name: 'BOX(page0 in table) -> GLYPH(page1 missing)',
+      specs: [
+        { kind: RENDER_KIND.BOX, x: 0, y: 0, w: 40, h: 20, texturePage: 0 },
+        { kind: RENDER_KIND.GLYPH, x: 50, y: 0, w: 12, h: 16, texturePage: 1 },
+      ],
+      textures: [tex0],
+      pageMap: { 0: tex0 },
+    },
+    {
+      name: 'GLYPH(page1 missing) -> BOX -> GLYPH(page1 missing)',
+      specs: [
+        { kind: RENDER_KIND.GLYPH, x: 0, y: 0, w: 12, h: 16, texturePage: 1 },
+        { kind: RENDER_KIND.BOX, x: 20, y: 0, w: 40, h: 20, texturePage: 0 },
+        { kind: RENDER_KIND.GLYPH, x: 70, y: 0, w: 12, h: 16, texturePage: 1 },
+      ],
+      textures: [tex0],
+      pageMap: { 0: tex0 },
+    },
+    {
+      name: 'GLYPH(page1 missing) -> BOX -> GLYPH(page0 handled)',
+      specs: [
+        { kind: RENDER_KIND.GLYPH, x: 0, y: 0, w: 12, h: 16, texturePage: 1 },
+        { kind: RENDER_KIND.BOX, x: 20, y: 0, w: 40, h: 20, texturePage: 1 },
+        { kind: RENDER_KIND.GLYPH, x: 70, y: 0, w: 12, h: 16, texturePage: 0 },
+      ],
+      textures: [tex0],
+      pageMap: { 0: tex0 },
+    },
+    {
+      name: 'BOX(page0) -> GLYPH(page1 missing) -> BOX(page2 missing) -> GLYPH(page1 missing)',
+      specs: [
+        { kind: RENDER_KIND.BOX, x: 0, y: 0, w: 40, h: 20, texturePage: 0 },
+        { kind: RENDER_KIND.GLYPH, x: 50, y: 0, w: 12, h: 16, texturePage: 1 },
+        { kind: RENDER_KIND.BOX, x: 90, y: 0, w: 40, h: 20, texturePage: 2 },
+        { kind: RENDER_KIND.GLYPH, x: 140, y: 0, w: 12, h: 16, texturePage: 1 },
+      ],
+      textures: [tex0, null, null, tex1],
+      pageMap: { 0: tex0, 3: tex1 },
+    },
+  ];
+
+  for (const scenario of cases) {
+    for (const policy of ['throw', 'skip']) {
+      for (const useBatchesInfo of [true, false]) {
+        const runWith = (mod, groupOpts) => {
+          const built = mod.groupInstances(scenario.specs, scenario.specs.length, groupOpts);
+          const gl = createMockGL2();
+          const r = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1, missingTexturePolicy: policy });
+          r.beginFrame();
+          gl.clearCallLog();
+          let stats = null;
+          let error = null;
+          const plan = {
+            instances: built.instances,
+            count: built.count,
+            textures: scenario.textures,
+          };
+          if (useBatchesInfo) plan.batchesInfo = built.batches;
+          try {
+            stats = r.drawPlan(plan);
+          } catch (err) {
+            error = { code: err && err.code, page: err && err.page };
+          }
+          r.endFrame();
+          r.dispose();
+          const draws = gl.callsOf('drawArraysInstanced').map((d) => d[3]);
+          return {
+            error,
+            draws,
+            summary: stats ? {
+              drawCalls: stats.drawCalls,
+              instanceCount: stats.instanceCount,
+              skippedInstances: stats.skippedInstances,
+              skippedBatches: stats.skippedBatches,
+              missingTextures: stats.missingTextures,
+              splitBatches: stats.splitBatches,
+            } : null,
+            batches: built.batches.map((b) => ({
+              firstInstance: b.firstInstance,
+              count: b.count,
+              texture: b.texture,
+              textureKey: b.textureKey,
+              texturePage: b.texturePage,
+            })),
+          };
+        };
+
+        const groupOpts = { textures: scenario.pageMap };
+        const want = runWith(baselineMod, groupOpts);
+        const got = runWith(currentBatch, groupOpts);
+        assert.deepEqual(
+          got,
+          want,
+          `${scenario.name} [policy=${policy}, explicitBatches=${useBatchesInfo}] matches fixed-sha baseline drawPlan result`,
+        );
+        if (scenario.name.startsWith('BOX(page0 in table)')) {
+          const checked = groupInstances(scenario.specs, scenario.specs.length, groupOpts);
+          assertBatchTextureSafety(checked, checked.instances, groupOpts, undefined, 'g minimal', scenario.specs);
+          if (policy === 'throw') {
+            assert.deepEqual(got.error, { code: 'ERR_AIR_RENDER_TEXTURE_MISSING', page: 1 }, `${scenario.name} throw policy fails closed on page 1`);
+          } else {
+            assert.equal(got.summary.missingTextures, 1, `${scenario.name} skip counts missing page texture`);
+            assert.equal(got.summary.skippedBatches, 1, `${scenario.name} skip skips the missing batch`);
+          }
+        }
+      }
+    }
+  }
+});
+
 test('mutation negative: breaking the handle-identity check merges different texture handles and turns safety assertions red', async () => {
   const currentSource = readFileSync(join(REPO_ROOT, SOURCE_REL), 'utf8');
-  const needle = 'currentTexHandle !== null\n          && Object.is(openTexHandle, currentTexHandle)\n          && Object.is(open.textureKey, textureKey)';
+  const needle = 'Object.is(open._texInstanceHandle, currentTexHandle)\n          && Object.is(open.textureKey, textureKey)';
   assert.ok(currentSource.includes(needle), 'mutation target guard exists verbatim in batch.mjs');
   const mutatedSource = currentSource.replace(needle, 'true');
   assert.notEqual(mutatedSource, currentSource, 'mutation actually changes source');
