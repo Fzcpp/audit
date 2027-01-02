@@ -318,7 +318,7 @@ function classifyScript(el, options) {
 function hasBooleanAttribute(el, name) {
   if (!el) return false;
   if (typeof el.hasAttribute === 'function') {
-    try { return el.hasAttribute(name) === true; } catch { return false; }
+    return el.hasAttribute(name) === true;
   }
   return attrOf(el, name) !== null;
 }
@@ -494,7 +494,15 @@ export function createSyntheticModuleForNamespace(namespace, SyntheticModuleClas
   const names = Object.keys(namespace);
   const values = {};
   for (const name of names) {
-    try { values[name] = namespace[name]; } catch { values[name] = undefined; }
+    try {
+      values[name] = namespace[name];
+    } catch (err) {
+      throw createModuleError(
+        MODULE_ERROR_CODES.EVALUATE,
+        `Module namespace export "${name}" could not be read: ${errorText(err)}`,
+        { exportName: name, cause: err },
+      );
+    }
   }
   const mod = new SyntheticModuleClass(names, function () {
     for (const name of names) {
@@ -506,6 +514,7 @@ export function createSyntheticModuleForNamespace(namespace, SyntheticModuleClas
 
 const PRESCRIPTS_VERSION = 1;
 const PRESCRIPTS_DEFAULT_TIMEOUT_MS = 1200;
+const PRESCRIPTS_ABSENT = Symbol('prescripts-absent');
 
 function prescriptsFnv1a32(text) {
   let hash = 0x811c9dc5;
@@ -1193,11 +1202,7 @@ export function createScriptRunner(context) {
       const parts = before.split('/').filter((part) => part.length > 0);
       if (parts.length === 0) return null;
       const raw = parts[parts.length - 1];
-      try {
-        return decodeURIComponent(raw);
-      } catch {
-        return raw;
-      }
+      return decodeURIComponent(raw);
     }
 
     function resolveSidecarFetchUrl() {
@@ -1226,66 +1231,83 @@ export function createScriptRunner(context) {
       return persistedMalformedKeys.has(runtimeUrl);
     }
 
-    function readSidecarResponseJson(response) {
-      if (!response || typeof response !== 'object') return Promise.resolve(null);
+    function prescriptsLoadError(message, cause, url) {
+      return createModuleError(MODULE_ERROR_CODES.LOAD, message, {
+        moduleUrl: url || undefined,
+        cause: cause === undefined ? new Error(message) : cause,
+      });
+    }
+
+    function readSidecarResponseJson(response, url) {
+      if (!response || typeof response !== 'object') {
+        const cause = new Error(`Sidecar response is not an object for ${url}`);
+        cause.code = 'PRESCRIPTS_RESPONSE_ERROR';
+        return Promise.reject(prescriptsLoadError(`Sidecar load failed for ${url}: invalid response object`, cause, url));
+      }
+      const status = typeof response.status === 'number' ? response.status : null;
+      if (status === 404) return Promise.resolve(PRESCRIPTS_ABSENT);
       if (response.ok === false
-        || (response.ok === undefined && typeof response.status === 'number' && response.status >= 400)) {
-        return Promise.resolve(null);
+        || (response.ok === undefined && status !== null && status >= 400)) {
+        const cause = new Error(`Sidecar HTTP error ${status === null ? 'unknown' : status} for ${url}`);
+        cause.code = 'PRESCRIPTS_HTTP_ERROR';
+        cause.status = status;
+        return Promise.reject(prescriptsLoadError(`Sidecar load failed for ${url}: HTTP ${status === null ? 'unknown' : status}`, cause, url));
       }
       if (typeof response.json === 'function') {
-        return Promise.resolve().then(() => response.json()).catch(() => null);
+        return Promise.resolve().then(() => response.json());
       }
       if (typeof response.text === 'function') {
-        return Promise.resolve().then(() => response.text()).then((text) => {
-          try { return JSON.parse(String(text)); } catch { return null; }
-        }).catch(() => null);
+        return Promise.resolve().then(() => response.text()).then((text) => JSON.parse(String(text)));
       }
-      return Promise.resolve(null);
+      const cause = new Error(`Sidecar response has no json/text reader for ${url}`);
+      cause.code = 'PRESCRIPTS_RESPONSE_ERROR';
+      return Promise.reject(prescriptsLoadError(`Sidecar load failed for ${url}: response is not JSON-readable`, cause, url));
     }
 
     function getSidecarLookup() {
       if (sidecarDisabled || typeof sidecarFetch !== 'function') return Promise.resolve(null);
       if (sidecarPromise) return sidecarPromise;
-      const url = resolveSidecarFetchUrl();
-      if (!url || typeof url !== 'string') {
-        sidecarPromise = Promise.resolve(null);
-        return sidecarPromise;
-      }
-      sidecarPromise = new Promise((resolve) => {
-        let settled = false;
+      sidecarPromise = (async () => {
+        const url = resolveSidecarFetchUrl();
+        if (!url || typeof url !== 'string') {
+          throw prescriptsLoadError('Sidecar fetch URL could not be resolved', new Error('invalid sidecar URL'), '');
+        }
         let timer = null;
-        const finish = (value) => {
-          if (settled) return;
-          settled = true;
+        try {
+          const timeoutPromise = new Promise((_, reject) => {
+            if (typeof globalThis !== 'undefined' && typeof globalThis.setTimeout === 'function' && sidecarTimeoutMs > 0) {
+              timer = globalThis.setTimeout(() => {
+                const cause = new Error(`prescripts sidecar fetch timed out after ${sidecarTimeoutMs}ms (${url})`);
+                cause.code = 'PRESCRIPTS_TIMEOUT';
+                reject(prescriptsLoadError(`Sidecar load timed out for ${url} after ${sidecarTimeoutMs}ms`, cause, url));
+              }, sidecarTimeoutMs);
+            }
+          });
+          const payload = await Promise.race([
+            Promise.resolve()
+              .then(() => sidecarFetch(url, { credentials: 'same-origin' }))
+              .then((response) => readSidecarResponseJson(response, url)),
+            timeoutPromise,
+          ]);
+          if (payload === PRESCRIPTS_ABSENT) return null;
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)
+            || payload.version !== PRESCRIPTS_VERSION || !Array.isArray(payload.entries)) {
+            const cause = new Error(`Invalid prescripts payload schema or version for ${url}`);
+            cause.code = 'PRESCRIPTS_SCHEMA_ERROR';
+            throw prescriptsLoadError(`Sidecar protocol/schema error for ${url}: expected version ${PRESCRIPTS_VERSION} and entries array`, cause, url);
+          }
+          return buildPrescriptsLookup(payload);
+        } catch (err) {
+          if (err && err.__airModuleError === true) throw err;
+          throw prescriptsLoadError(`Sidecar load failed for ${url}: ${errorText(err)}`, err, url);
+        } finally {
           if (timer !== null) {
-            try { globalThis.clearTimeout(timer); } catch { /* ignore timer cleanup failure */ }
+            globalThis.clearTimeout(timer);
             timer = null;
           }
-          resolve(value);
-        };
-        try {
-          if (typeof globalThis !== 'undefined' && typeof globalThis.setTimeout === 'function' && sidecarTimeoutMs > 0) {
-            timer = globalThis.setTimeout(() => finish(null), sidecarTimeoutMs);
-            if (timer && typeof timer.unref === 'function') timer.unref();
-          }
-        } catch {
-          timer = null;
         }
-        Promise.resolve()
-          .then(() => sidecarFetch(url, { credentials: 'same-origin' }))
-          .then(readSidecarResponseJson)
-          .then((payload) => {
-            if (!payload || typeof payload !== 'object' || payload.version !== PRESCRIPTS_VERSION || !Array.isArray(payload.entries)) {
-              finish(null);
-              return;
-            }
-            try {
-              finish(buildPrescriptsLookup(payload));
-            } catch {
-              finish(null);
-            }
-          }, () => finish(null));
-      });
+      })();
+      sidecarPromise.catch(() => undefined);
       return sidecarPromise;
     }
 
@@ -1361,19 +1383,15 @@ export function createScriptRunner(context) {
 
     function dispatchScriptElementEvent(el, type, error) {
       if (!el || typeof el.dispatchEvent !== 'function') return;
-      try {
-        const event = new VEvent(type, { bubbles: false, cancelable: false });
-        if (error !== undefined) event.error = error;
-        el.dispatchEvent(event);
-      } catch {
-        // Element listener failures are isolated from the script run.
-      }
+      const event = new VEvent(type, { bubbles: false, cancelable: false });
+      if (error !== undefined) event.error = error;
+      el.dispatchEvent(event);
     }
 
     // Warm the sidecar lookup in parallel with the first script source load
-    // (one fetch per runScripts, fail-open on 404/timeout/malformed JSON).
+    // (one fetch per runScripts; 404 absence is a miss, transport errors fail closed).
     if (!sidecarDisabled && typeof sidecarFetch === 'function') {
-      try { void getSidecarLookup(); } catch { /* fail-open */ }
+      void getSidecarLookup();
     }
 
     const plans = elements.map((el, index) => {
@@ -1420,43 +1438,31 @@ export function createScriptRunner(context) {
     function installModuleRuntime() {
       if (runtimeInstalled) return true;
       if (!win || (typeof win !== 'object' && typeof win !== 'function')) return false;
-      try {
-        runtimePreviousDescriptor = Object.getOwnPropertyDescriptor(win, MODULE_RUNTIME_KEY);
-        Object.defineProperty(win, MODULE_RUNTIME_KEY, {
-          value: moduleRuntime,
-          writable: true,
-          configurable: true,
-          enumerable: false,
-        });
-        runtimeInstalled = true;
-        return true;
-      } catch {
-        runtimeInstalled = false;
-        runtimePreviousDescriptor = null;
-        return false;
-      }
+      runtimePreviousDescriptor = Object.getOwnPropertyDescriptor(win, MODULE_RUNTIME_KEY);
+      Object.defineProperty(win, MODULE_RUNTIME_KEY, {
+        value: moduleRuntime,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+      runtimeInstalled = true;
+      return true;
     }
 
     function uninstallModuleRuntime() {
       if (!runtimeInstalled) return;
       moduleRuntime.active = null;
       runtimeInstalled = false;
-      try {
-        if (runtimePreviousDescriptor) Object.defineProperty(win, MODULE_RUNTIME_KEY, runtimePreviousDescriptor);
-        else delete win[MODULE_RUNTIME_KEY];
-      } catch {
-        // Restoring the window descriptor is best-effort.
-      }
+      if (runtimePreviousDescriptor) Object.defineProperty(win, MODULE_RUNTIME_KEY, runtimePreviousDescriptor);
+      else delete win[MODULE_RUNTIME_KEY];
       runtimePreviousDescriptor = null;
     }
 
     function normalizeModuleFailure(err, record) {
       if (err && typeof err === 'object' && err.__airModuleError === true) return err;
       if (err && typeof err === 'object' && typeof err.code === 'string' && err.code.startsWith('MODULE_')) {
-        try {
+        if (Object.isExtensible(err)) {
           Object.defineProperty(err, '__airModuleError', { value: true, enumerable: false, configurable: true });
-        } catch {
-          // ignore non-extensible error objects
         }
         return err;
       }
@@ -1569,12 +1575,8 @@ export function createScriptRunner(context) {
     }
 
     function responseContentType(response) {
-      try {
-        if (response && response.headers && typeof response.headers.get === 'function') {
-          return String(response.headers.get('content-type') || '').toLowerCase();
-        }
-      } catch {
-        return '';
+      if (response && response.headers && typeof response.headers.get === 'function') {
+        return String(response.headers.get('content-type') || '').toLowerCase();
       }
       return '';
     }
@@ -1793,11 +1795,7 @@ export function createScriptRunner(context) {
       for (const key of Object.keys(source)) {
         const descriptor = Object.getOwnPropertyDescriptor(source, key);
         if (!descriptor) continue;
-        try {
-          Object.defineProperty(out, key, descriptor);
-        } catch {
-          // Non-copyable export descriptors are skipped.
-        }
+        Object.defineProperty(out, key, descriptor);
       }
       return out;
     }
@@ -1899,12 +1897,8 @@ export function createScriptRunner(context) {
       if (!record.namespaceTagged) {
         record.namespaceTagged = true;
         if (typeof Symbol === 'function' && Symbol.toStringTag) {
-          try {
-            Object.defineProperty(ns, Symbol.toStringTag, { value: 'Module', configurable: true });
-          } catch {
-            // Symbol tagging is best-effort.
-          }
-        }
+        Object.defineProperty(ns, Symbol.toStringTag, { value: 'Module', configurable: true });
+      }
       }
       const parsed = record.parsed;
       if (!parsed) return;
@@ -2107,11 +2101,7 @@ export function createScriptRunner(context) {
       err.importerUrl = importer;
       err.moduleUrl = importer;
       if (cause !== undefined) err.cause = cause;
-      try {
-        Object.defineProperty(err, '__airModuleError', { value: true, enumerable: false, configurable: true });
-      } catch {
-        err.__airModuleError = true;
-      }
+      Object.defineProperty(err, '__airModuleError', { value: true, enumerable: false, configurable: true });
       return err;
     }
 
@@ -2257,11 +2247,7 @@ export function createScriptRunner(context) {
       const ns = record.namespace;
       if (!ns || record.namespaceTagged) return;
       record.namespaceTagged = true;
-      try {
-        Object.defineProperty(ns, Symbol.toStringTag, { value: 'Module', configurable: true });
-      } catch {
-        // Symbol tagging is best-effort.
-      }
+      Object.defineProperty(ns, Symbol.toStringTag, { value: 'Module', configurable: true });
       const value = record.jsonValue;
       const defaultClone = freezeJsonValue(cloneJsonValue(value));
       defineExportGetter(ns, 'default', () => defaultClone);
@@ -2290,12 +2276,8 @@ export function createScriptRunner(context) {
           const index = await getSidecarLookup();
           let hit = null;
           if (index && !wasMalformedSidecarKey(record.key)) {
-            try {
-              const found = matchPrescriptEntry(index, record.source, record.url, allowDynamicImport);
-              if (found) hit = found.parsed;
-            } catch {
-              hit = null;
-            }
+            const found = matchPrescriptEntry(index, record.source, record.url, allowDynamicImport);
+            if (found) hit = found.parsed;
           }
           record.sidecarParsed = hit || null;
           record.parsed = hit || runTransformModuleSource(record.source, record.url);
@@ -2370,23 +2352,14 @@ export function createScriptRunner(context) {
 
     function hostDisposed() {
       if (!isDisposed) return false;
-      try {
-        return isDisposed() === true;
-      } catch {
-        return false;
-      }
+      return isDisposed() === true;
     }
 
     function disposedDynamicImportError(specifier, importerUrl, importerRecord) {
       const importer = typeof importerUrl === 'string' && importerUrl.length > 0
         ? importerUrl
         : (importerRecord && importerRecord.url ? importerRecord.url : '(unknown module)');
-      let rawSpecifier;
-      try {
-        rawSpecifier = specifier === null || specifier === undefined ? '' : String(specifier);
-      } catch {
-        rawSpecifier = '';
-      }
+      const rawSpecifier = specifier === null || specifier === undefined ? '' : String(specifier);
       return createModuleError(
         MODULE_ERROR_CODES.EVALUATE,
         `Module dynamic import "${rawSpecifier}" imported by ${importer} failed to evaluate: AirWebHost host has been disposed`,
@@ -2408,7 +2381,15 @@ export function createScriptRunner(context) {
         ? record.refreshImports
         : (record.slot && typeof record.slot.refreshImports === 'function' ? record.slot.refreshImports : null);
       if (fn) {
-        try { fn(); } catch { /* best-effort snapshot refresh */ }
+        try {
+          fn();
+        } catch (err) {
+          throw createModuleError(
+            MODULE_ERROR_CODES.EVALUATE,
+            `Module import binding refresh failed for ${record.url || '(unknown module)'}: ${errorText(err)}`,
+            { moduleUrl: record.url || undefined, cause: err },
+          );
+        }
       }
     }
 
@@ -2635,14 +2616,18 @@ export function createScriptRunner(context) {
       }
 
       await evaluateRecord(entryRecord);
-      for (const rec of evalContext.evaluatedOrder) {
-        if (rec && typeof rec.refreshImports === 'function') {
-          try {
-            rec.refreshImports();
-          } catch {
-            // Import binding refresh is best-effort; keep the last snapshot on failure.
-          }
+      try {
+        for (const rec of evalContext.evaluatedOrder) {
+          refreshRecordImports(rec);
         }
+      } catch (err) {
+        if (entryRecord.state !== 'failed') {
+          entryRecord.state = 'failed';
+          entryRecord.failure = err;
+          entryRecord.failureKind = 'module';
+          entryRecord.visitState = 'failed';
+        }
+        throw err;
       }
     }
 
@@ -2713,10 +2698,7 @@ export function createScriptRunner(context) {
             if (!record.namespace) record.namespace = Object.create(null);
             record.namespaceTagged = true;
             if (typeof Symbol === "function" && Symbol.toStringTag) {
-              try {
-                Object.defineProperty(record.namespace, Symbol.toStringTag, { value: "Module", configurable: true });
-              } catch {
-              }
+              Object.defineProperty(record.namespace, Symbol.toStringTag, { value: "Module", configurable: true });
             }
             fillModuleEntry(entry, record);
           });
@@ -2777,12 +2759,8 @@ export function createScriptRunner(context) {
         getSidecarLookup().then((index) => {
           let hit = null;
           if (index && !wasMalformedSidecarKey(recordKey)) {
-            try {
-              const found = matchPrescriptEntry(index, code, moduleBase, allowDynamicImport);
-              if (found) hit = found.parsed;
-            } catch {
-              hit = null;
-            }
+            const found = matchPrescriptEntry(index, code, moduleBase, allowDynamicImport);
+            if (found) hit = found.parsed;
           }
           let parsed;
           try {
@@ -2791,29 +2769,27 @@ export function createScriptRunner(context) {
             reportEntryTransformFailure(err);
             return;
           }
-          try {
-            applyModuleEntryParsed(parsed, !!hit);
-          } catch (internalErr) {
-            if (hit) {
-              let fallbackParsed;
-              try {
-                fallbackParsed = runTransformModuleSource(code, moduleBase);
-              } catch (syntaxErr) {
-                reportEntryTransformFailure(syntaxErr);
-                return;
-              }
-              applyModuleEntryParsed(fallbackParsed, false);
-              return;
-            }
-            reportEntryTransformFailure(internalErr);
-          }
-        }).catch(() => {
-          try {
-            const fallbackParsed = runTransformModuleSource(code, moduleBase);
-            applyModuleEntryParsed(fallbackParsed, false);
-          } catch (err) {
-            reportEntryTransformFailure(err);
-          }
+          applyModuleEntryParsed(parsed, !!hit);
+        }).catch((err) => {
+          const failure = err && err.__airModuleError === true
+            ? err
+            : createModuleError(
+              MODULE_ERROR_CODES.LOAD,
+              `Sidecar match/load failed for ${moduleBase}: ${errorText(err)}`,
+              { moduleUrl: moduleBase, cause: err },
+            );
+          const failedRecord = createModuleRecord(recordKey, moduleBase, !isExternal);
+          failedRecord.source = code;
+          failedRecord.sourceLoaded = true;
+          failedRecord.state = "failed";
+          failedRecord.failure = failure;
+          failedRecord.failureKind = "module";
+          failedRecord.visitState = "failed";
+          failedRecord.ownLoadError = null;
+          if (isExternal) moduleCache.set(recordKey, failedRecord);
+          entry.imports = [];
+          entry.dependencies = [];
+          hooks.reportModuleFailure(failedRecord, failure);
         });
         return;
       }
@@ -2834,9 +2810,9 @@ export function createScriptRunner(context) {
       if (doc && typeof doc === 'object') doc.readyState = 'interactive';
       const domContentLoaded = new VEvent('DOMContentLoaded', { bubbles: true, cancelable: false });
       if (dispatchDocumentEvent) {
-        try { dispatchDocumentEvent(domContentLoaded); } catch { /* document listener failures are isolated */ }
+        dispatchDocumentEvent(domContentLoaded);
       } else {
-        try { doc.dispatchEvent(domContentLoaded); } catch { /* document listener failures are isolated */ }
+        doc.dispatchEvent(domContentLoaded);
         dispatchWindowBubbled(domContentLoaded);
       }
     }
@@ -3018,7 +2994,8 @@ export function createScriptRunner(context) {
           if (extra.fields && typeof extra.fields === 'object' && typeof record === 'object') {
             for (const key of Object.keys(extra.fields)) {
               if (record[key] === undefined) {
-                try { record[key] = extra.fields[key]; } catch { /* ignore read-only records */ }
+                const desc = Object.getOwnPropertyDescriptor(record, key);
+                if (!desc || desc.writable || typeof desc.set === 'function') record[key] = extra.fields[key];
               }
             }
           }
@@ -3432,7 +3409,15 @@ export function createScriptRunner(context) {
       startAsyncPlans();
       runLoop();
     } catch (err) {
-      uninstallModuleRuntime();
+      try {
+        uninstallModuleRuntime();
+      } catch (cleanupErr) {
+        return Promise.reject(createModuleError(
+          MODULE_ERROR_CODES.EVALUATE,
+          `Module runtime cleanup failed after ${errorText(err)}: ${errorText(cleanupErr)}`,
+          { cause: cleanupErr },
+        ));
+      }
       return Promise.reject(err);
     }
     if (asyncMode) return outer;

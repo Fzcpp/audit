@@ -256,20 +256,17 @@ test('real HTTP 404 sidecar fails open to original transform and still fetches o
   }
 });
 
-test('source hash mismatch, 404, rejection, timeout and invalid JSON fail open to original transform', async () => {
-  const source = 'globalThis.__sidecarUnavailableFallback = (globalThis.__sidecarUnavailableFallback || 0) + 1;\n';
+test('source hash mismatch and 404 remain normal cache misses that run original source transform', async () => {
+  const source = 'globalThis.__sidecarCacheMissRan = (globalThis.__sidecarCacheMissRan || 0) + 1;\n';
   const files = { [`${DEPLOY_BASE}game.js`]: source };
   const wrongHashEntry = makeEntry({ source, url: `${BUILD_ORIGIN}/alpha/game/game.js` });
   wrongHashEntry.sourceHash = (wrongHashEntry.sourceHash ^ 0x12345678) >>> 0;
-  const cases = [
+  const missCases = [
     { name: '404', fetch: async () => jsonResponse(null, 404) },
-    { name: 'reject-abort', fetch: async () => { const e = new Error('aborted'); e.name = 'AbortError'; throw e; } },
-    { name: 'timeout', fetch: () => new Promise(() => {}), timeoutMs: 40 },
-    { name: 'bad-json-text', fetch: async () => ({ ok: true, status: 200, text: () => Promise.resolve('{not json') }) },
-    { name: 'wrong-version', payload: { version: 2, entries: [makeEntry({ source, url: `${BUILD_ORIGIN}/alpha/game/game.js` })] } },
+    { name: 'http-404-despite-ok-flag', fetch: async () => ({ ok: true, status: 404, json: async () => { throw new Error('must not parse 404 body'); } }) },
     { name: 'hash-mismatch', payload: { version: 1, entries: [wrongHashEntry] } },
   ];
-  for (const c of cases) {
+  for (const c of missCases) {
     let calls = 0;
     const rt = setupRuntime('<script type="module" src="./game.js"></script>', {
       baseUrl: DEPLOY_BASE,
@@ -280,11 +277,66 @@ test('source hash mismatch, 404, rejection, timeout and invalid JSON fail open t
         return jsonResponse(c.payload);
       },
     });
-    const summary = await withTimeout(rt.run(c.timeoutMs ? { prescriptsTimeoutMs: c.timeoutMs } : {}), 3000, c.name);
-    assert.equal(summary.failed, 0, c.name);
-    assert.equal(rt.win.__sidecarUnavailableFallback, 1, c.name);
+    const summary = await withTimeout(rt.run(), 3000, c.name);
+    assert.equal(summary.failed, 0, `${c.name}: ${JSON.stringify(summary.errors)}`);
+    assert.equal(rt.win.__sidecarCacheMissRan, 1, c.name);
+    assert.equal(rt.host.errors.length, 0, `${c.name}: cache miss reports no error`);
     assert.equal(calls, 1, `${c.name}: sidecar fetch attempted once`);
     rt.host.dispose();
+  }
+});
+
+test('sidecar transport, timeout, HTTP, JSON and schema failures fail closed with MODULE_LOAD_ERROR and never run source', async () => {
+  const source = 'globalThis.__sidecarTransportFallback = (globalThis.__sidecarTransportFallback || 0) + 1;\n';
+  const files = { [`${DEPLOY_BASE}game.js`]: source };
+  const errorCases = [
+    { name: 'http-500', fetch: async () => jsonResponse({ error: 'boom' }, 500) },
+    { name: 'http-403', fetch: async () => ({ ok: false, status: 403, json: async () => ({ version: 1, entries: [] }) }) },
+    { name: 'reject-network', fetch: async () => { throw new Error('network down'); } },
+    { name: 'reject-abort', fetch: async () => { const e = new Error('aborted'); e.name = 'AbortError'; throw e; } },
+    { name: 'timeout', fetch: () => new Promise(() => {}), timeoutMs: 40 },
+    { name: 'bad-json-text', fetch: async () => ({ ok: true, status: 200, text: () => Promise.resolve('{not json') }) },
+    { name: 'json-reject', fetch: async () => ({ ok: true, status: 200, json: () => Promise.reject(new SyntaxError('bad json body')) }) },
+    { name: 'wrong-version', payload: { version: 2, entries: [makeEntry({ source, url: `${BUILD_ORIGIN}/alpha/game/game.js` })] } },
+    { name: 'missing-version', payload: { entries: [] } },
+    { name: 'entries-not-array', payload: { version: 1, entries: {} } },
+    { name: 'null-payload', payload: null },
+    { name: 'array-payload', payload: [] },
+    { name: 'non-object-response', fetch: async () => null },
+    { name: 'unreadable-response', fetch: async () => ({ ok: true, status: 200 }) },
+  ];
+  for (const c of errorCases) {
+    const rejections = trackUnhandledRejections();
+    let calls = 0;
+    let summary;
+    try {
+      const rt = setupRuntime('<script type="module" src="./game.js"></script>', {
+        baseUrl: DEPLOY_BASE,
+        files,
+        sidecarFetch: async (...args) => {
+          calls += 1;
+          if (c.fetch) return c.fetch(...args);
+          return jsonResponse(c.payload);
+        },
+      });
+      summary = await withTimeout(rt.run(c.timeoutMs ? { prescriptsTimeoutMs: c.timeoutMs } : {}), 3000, c.name);
+      assert.equal(summary.failed, 1, `${c.name}: must fail closed`);
+      assert.equal(summary.executed, 0, `${c.name}: no module executed`);
+      assert.equal(rt.win.__sidecarTransportFallback, undefined, `${c.name}: source transform fallback must never execute`);
+      assert.equal(summary.errors.length, 1, `${c.name}: exactly one reported error`);
+      const rec = summary.errors[0];
+      assert.equal(rec.code, 'MODULE_LOAD_ERROR', `${c.name}: typed code on summary record`);
+      assert.equal(rec.phase, 'module-load', `${c.name}: module-load phase`);
+      assert.ok(rec.error && rec.error.code === 'MODULE_LOAD_ERROR', `${c.name}: typed error object`);
+      assert.ok(rec.error.cause !== undefined && rec.error.cause !== null, `${c.name}: error carries cause`);
+      assert.ok(rt.host.errors.some((e) => e.code === 'MODULE_LOAD_ERROR' && e.error && e.error.cause != null), `${c.name}: host.errors channel receives typed error with cause`);
+      assert.equal(calls, 1, `${c.name}: sidecar fetch attempted once`);
+      rt.host.dispose();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      assert.deepEqual(rejections.seen, [], `${c.name}: no unhandled rejections`);
+    } finally {
+      rejections.stop();
+    }
   }
 });
 
