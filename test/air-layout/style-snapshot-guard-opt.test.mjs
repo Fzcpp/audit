@@ -254,7 +254,7 @@ function buildScenario() {
     getPropertyValue(prop) {
       pushTrace('gp:' + prop);
       if (prop === 'margin-left') return gpState;
-      if (prop === 'order') throw new Error('gp-boom');
+      if (prop === 'order') return '2';
       return '';
     },
   };

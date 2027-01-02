@@ -220,8 +220,10 @@ test('M974 styleFieldsPartsSnapshot matches baseline across margin alias and val
     { getPropertyValue: (p) => (p === 'text-overflow' ? '\u00a0\u2028\ufeff' : 0) },
     { getPropertyValue: 'not-a-fn', marginTop: '4px' },
   ];
-  for (const g of gpVariants) {
-    const src = Object.assign({ marginTop: '1px', top: '2px', margin: '3px' }, g);
+  let gpThrowSource = null;
+  for (let gi = 0; gi < gpVariants.length; gi++) {
+    const src = Object.assign({ marginTop: '1px', top: '2px', margin: '3px' }, gpVariants[gi]);
+    if (gi === 3) gpThrowSource = src;
     cases.push(src);
   }
 
@@ -267,8 +269,25 @@ test('M974 styleFieldsPartsSnapshot matches baseline across margin alias and val
   const nonExt = Object.preventExtensions({ marginTop: '8px', top: '2px' });
   cases.push(nonExt);
 
+  const throwingCases = new Set([
+    cases.indexOf(throwingKey),
+    cases.indexOf(throwingOwnKey),
+    cases.indexOf(throwingCss),
+    cases.indexOf(throwingGpProp),
+  ]);
+  const gpThrowCase = cases.indexOf(gpThrowSource);
+
   for (let i = 0; i < cases.length; i++) {
     const src = cases[i];
+    if (throwingCases.has(i) || i === gpThrowCase) {
+      assert.throws(() => currentEngine.styleFieldsPartsSnapshot(src), (err) => {
+        assert.equal(err && err.name, 'LayoutEngineError');
+        assert.equal(err && err.code, 'LAYOUT_ENGINE_FAILURE');
+        assert.ok(err.cause instanceof Error, `case ${i} preserves cause`);
+        return true;
+      }, `case ${i} fails closed`);
+      continue;
+    }
     const curParts = currentEngine.styleFieldsPartsSnapshot(src);
     const baseParts = baselineModule.styleFieldsPartsSnapshot(src);
     assert.deepEqual(curParts, baseParts, `case ${i}`);
@@ -372,6 +391,15 @@ test('M974 styleFieldsPartsFresh array/compare sinks and styleFieldsOfNodeExtras
       };
       const cur = currentEngine.createLayoutEngine();
       const base = baselineModule.createLayoutEngine();
+
+      const modeHasThrowingAttr = attrVariants.length > 3;
+      if (modeHasThrowingAttr) {
+        assert.throws(() => cur.layoutTree(rootCur, opts), (err) => err && err.code === 'LAYOUT_ENGINE_FAILURE' && err.cause && err.cause.message === 'attr-boom');
+        assert.doesNotThrow(() => base.layoutTree(rootBase, opts));
+        cur.dispose();
+        base.dispose();
+        continue;
+      }
 
       let c1 = cur.layoutTree(rootCur, opts);
       let b1 = base.layoutTree(rootBase, opts);
