@@ -516,6 +516,117 @@ function prescriptsFnv1a32(text) {
   return hash >>> 0;
 }
 
+const PRESCRIPTS_JSON_HEX = '0123456789abcdef';
+const PRESCRIPTS_JSON_OMIT = {};
+
+function prescriptsFnvRange(text, start, end, hash) {
+  for (let i = start; i < end; i += 1) {
+    hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193);
+  }
+  return hash;
+}
+
+function prescriptsFnvLiteral(text, hash) {
+  return prescriptsFnvRange(text, 0, text.length, hash);
+}
+
+function prescriptsHashJsonString(text, hash) {
+  hash = Math.imul(hash ^ 34, 0x01000193);
+  const len = text.length;
+  for (let i = 0; i < len; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c >= 0x20 && c !== 34 && c !== 92) {
+      if (c < 0xd800 || c > 0xdfff) {
+        hash = Math.imul(hash ^ c, 0x01000193);
+        continue;
+      }
+      if (c <= 0xdbff && i + 1 < len) {
+        const low = text.charCodeAt(i + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          hash = Math.imul(hash ^ c, 0x01000193);
+          hash = Math.imul(hash ^ low, 0x01000193);
+          i += 1;
+          continue;
+        }
+      }
+    }
+    if (c === 34) {
+      hash = prescriptsFnvLiteral('\\"', hash);
+    } else if (c === 92) {
+      hash = prescriptsFnvLiteral('\\\\', hash);
+    } else if (c === 8) {
+      hash = prescriptsFnvLiteral('\\b', hash);
+    } else if (c === 9) {
+      hash = prescriptsFnvLiteral('\\t', hash);
+    } else if (c === 10) {
+      hash = prescriptsFnvLiteral('\\n', hash);
+    } else if (c === 12) {
+      hash = prescriptsFnvLiteral('\\f', hash);
+    } else if (c === 13) {
+      hash = prescriptsFnvLiteral('\\r', hash);
+    } else {
+      hash = Math.imul(hash ^ 92, 0x01000193);
+      hash = Math.imul(hash ^ 117, 0x01000193);
+      hash = Math.imul(hash ^ PRESCRIPTS_JSON_HEX.charCodeAt((c >>> 12) & 15), 0x01000193);
+      hash = Math.imul(hash ^ PRESCRIPTS_JSON_HEX.charCodeAt((c >>> 8) & 15), 0x01000193);
+      hash = Math.imul(hash ^ PRESCRIPTS_JSON_HEX.charCodeAt((c >>> 4) & 15), 0x01000193);
+      hash = Math.imul(hash ^ PRESCRIPTS_JSON_HEX.charCodeAt(c & 15), 0x01000193);
+    }
+  }
+  return Math.imul(hash ^ 34, 0x01000193);
+}
+
+function prescriptsStreamJsonInto(value, hash, stack, key) {
+  if (value === null) return prescriptsFnvLiteral('null', hash);
+  const type = typeof value;
+  if (type === 'string') return prescriptsHashJsonString(value, hash);
+  if (type === 'number') return prescriptsFnvLiteral(Number.isFinite(value) ? String(value) : 'null', hash);
+  if (type === 'boolean') return value ? prescriptsFnvLiteral('true', hash) : prescriptsFnvLiteral('false', hash);
+  if (type === 'bigint') throw new TypeError('Do not know how to serialize a BigInt');
+  if (type !== 'object') return PRESCRIPTS_JSON_OMIT;
+
+  if (typeof value.toJSON === 'function') {
+    return prescriptsStreamJsonInto(value.toJSON(key), hash, stack, key);
+  }
+  if (stack.indexOf(value) !== -1) {
+    throw new TypeError('Converting circular structure to JSON');
+  }
+  stack.push(value);
+  if (Array.isArray(value)) {
+    hash = Math.imul(hash ^ 91, 0x01000193);
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) hash = Math.imul(hash ^ 44, 0x01000193);
+      const itemHash = prescriptsStreamJsonInto(value[i], hash, stack, String(i));
+      hash = itemHash === PRESCRIPTS_JSON_OMIT ? prescriptsFnvLiteral('null', hash) : itemHash;
+    }
+    stack.pop();
+    return Math.imul(hash ^ 93, 0x01000193);
+  }
+
+  hash = Math.imul(hash ^ 123, 0x01000193);
+  const keys = Object.keys(value);
+  let wrote = false;
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    let candidate = hash;
+    if (wrote) candidate = Math.imul(candidate ^ 44, 0x01000193);
+    candidate = prescriptsHashJsonString(k, candidate);
+    candidate = Math.imul(candidate ^ 58, 0x01000193);
+    const childHash = prescriptsStreamJsonInto(value[k], candidate, stack, k);
+    if (childHash !== PRESCRIPTS_JSON_OMIT) {
+      hash = childHash;
+      wrote = true;
+    }
+  }
+  stack.pop();
+  return Math.imul(hash ^ 125, 0x01000193);
+}
+
+function prescriptsJsonFnv1a32Stream(value) {
+  const hash = prescriptsStreamJsonInto(value, 0x811c9dc5, [], '');
+  return (hash === PRESCRIPTS_JSON_OMIT ? prescriptsFnvLiteral('null', 0x811c9dc5) : hash) >>> 0;
+}
+
 // Memoized URL/rel derivation for prescripts entries. Entries are created
 // inside buildPrescriptsLookup() and stay private to this module: the lookup
 // index is closure-private, matchPrescriptEntry() callers only consume
@@ -525,11 +636,12 @@ function prescriptsFnv1a32(text) {
 const prescriptsEntryPartsCache = new WeakMap();
 
 // Memoized prescriptsParsedHash() results keyed by the parsed object
-// reference. The cache record validates the entry URL string, the
-// parsed.code string reference and a signature of the remaining hashed
-// fields, so an in-place mutation of entry.parsed (even when the payload
-// object is supplied by a custom sidecar fetch) recomputes the hash instead
-// of accepting a stale value. Sidecar entries never escape the runtime:
+// reference. The hash streams the exact JSON token sequence through FNV-1a
+// without materializing a multi-megabyte JSON string. The cache record
+// validates the entry URL string, the parsed.code string reference and a
+// signature of the remaining hashed fields, so an in-place mutation of
+// entry.parsed (even when the payload object is supplied by a custom sidecar
+// fetch) recomputes the hash instead of accepting a stale value. Sidecar entries never escape the runtime:
 // buildPrescriptsLookup() returns only lookup maps held in the run closure,
 // matchPrescriptEntry() is module-private and both call sites discard
 // `found.entry`, and evaluator metadata only carries copied import/export
@@ -555,7 +667,7 @@ function prescriptsParsedHash(moduleUrl, parsed) {
   if (cached && cached.url === moduleUrl && cached.code === code && cached.signature === signature) {
     return cached.hash;
   }
-  const hash = prescriptsFnv1a32(JSON.stringify([
+  const hash = prescriptsJsonFnv1a32Stream([
     moduleUrl,
     code,
     parsed.imports,
@@ -564,7 +676,7 @@ function prescriptsParsedHash(moduleUrl, parsed) {
     parsed.exportSpecs,
     parsed.staticExportNames,
     parsed.passthrough,
-  ]));
+  ]);
   prescriptsParsedHashCache.set(parsed, { url: moduleUrl, code, signature, hash });
   return hash;
 }
@@ -915,7 +1027,7 @@ function matchPrescriptEntry(index, source, runtimeUrl, allowDynamicImport) {
     // Every predicate below is a pure, side-effect-free read of the candidate,
     // so checking the cheap source hash before the parsed shape/hash checks
     // selects exactly the same candidates in the same order while skipping
-    // JSON.stringify of large parsed.code for non-matching candidates. The
+    // parsed hashing of large parsed.code for non-matching candidates. The
     // source hash itself stays lazy: it is computed at most once per call and
     // only after a candidate survives the length/type filters.
     if (hashChecked === null) hashChecked = prescriptsFnv1a32(source);
