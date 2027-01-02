@@ -922,8 +922,9 @@ function storeProxyViewportModeEntry(state, mapping, nativeW, nativeH, quad) {
   entry.viewport[3] = quad[3];
 }
 
-function refreshProxiedViewportFromModeCache(gl, state) {
-  if (!readProxyViewportSignature(gl)) return false;
+function refreshProxiedViewportFromModeCache(gl, state, observableHint) {
+  const observable = observableHint === undefined ? readProxyViewportSignature(gl) : observableHint;
+  if (!observable) return false;
   noteProxyBypassObservation(state);
   const mapping = proxyViewportSigScratch.mapping;
   const nativeW = proxyViewportSigScratch.nativeW;
@@ -991,8 +992,9 @@ function storeProxyScissorModeEntry(state, mapping, nativeW, nativeH, quad) {
   entry.scissorBox[3] = quad[3];
 }
 
-function refreshProxiedScissorFromModeCache(gl, state) {
-  if (!readProxyScissorSignature(gl)) return false;
+function refreshProxiedScissorFromModeCache(gl, state, observableHint) {
+  const observable = observableHint === undefined ? readProxyScissorSignature(gl) : observableHint;
+  if (!observable) return false;
   noteProxyScissorBypassObservation(state);
   const mapping = proxyScissorSigScratch.mapping;
   const nativeW = proxyScissorSigScratch.nativeW;
@@ -1218,7 +1220,7 @@ function refreshProxiedViewportForRead(gl, state) {
   const observable = readProxyViewportSignature(gl);
   noteProxyBypassObservation(state);
   if (state.proxyBypassSeen && observable) {
-    if (refreshProxiedViewportFromModeCache(gl, state)) {
+    if (refreshProxiedViewportFromModeCache(gl, state, observable)) {
       storeProxyViewportSignature(state);
       return;
     }
@@ -1252,7 +1254,7 @@ function refreshProxiedScissorForRead(gl, state) {
   const observable = readProxyScissorSignature(gl);
   noteProxyScissorBypassObservation(state);
   if (state.proxyBypassSeen && observable) {
-    if (refreshProxiedScissorFromModeCache(gl, state)) {
+    if (refreshProxiedScissorFromModeCache(gl, state, observable)) {
       storeProxyScissorSignature(state);
       return;
     }
