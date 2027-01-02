@@ -4756,22 +4756,96 @@ export function createAirRuntime(deps) {
     return options;
   }
 
+  // Precomputes the cp-independent key prefixes for a font descriptor so per-glyph key resolution
+  // and missing-glyph lookup only concatenate the codePoint suffix onto the exact `fontKeyCandidatesFor`
+  // prefixes (same candidate strings, same order, same getGlyph call sequence). Raw field values are
+  // snapshotted so in-place descriptor mutations rebuild prefixes; accessor/exotic fields fall back.
+  function makeFontKeyPrefixPlan(font) {
+    if (!font || typeof font !== 'object') return null;
+    const fieldNames = ['family', 'fontFamily', 'weight', 'style', 'sizePx', 'fontSizePx', 'keyPrefix', 'cacheKey'];
+    const raw = new Array(fieldNames.length);
+    for (let i = 0; i < fieldNames.length; i += 1) {
+      const desc = Object.getOwnPropertyDescriptor(font, fieldNames[i]);
+      if (desc && !('value' in desc)) return null;
+      const v = font[fieldNames[i]];
+      const type = typeof v;
+      if (type === 'object' || type === 'function' || type === 'symbol' || type === 'bigint') return null;
+      raw[i] = v;
+    }
+    const keyPrefix = raw[6];
+    const cacheKey = raw[7];
+    const spec = normalizeFontDescriptor(font);
+    if (!spec) return null;
+    const prefixes = [];
+    if (keyPrefix !== undefined) {
+      prefixes.push(`${keyPrefix}|`, `${keyPrefix}:`);
+    }
+    if (cacheKey !== undefined) {
+      prefixes.push(`${cacheKey}|`, `${cacheKey}:`);
+    }
+    prefixes.push(
+      `${spec.family}|${spec.weight}|${spec.style}|${spec.sizePx}|`,
+      `${spec.family}:${spec.weight}:${spec.style}:${spec.sizePx}:`,
+    );
+    return { prefixes, raw, fieldNames };
+  }
+
+  function fontKeyPrefixPlanFor(cache, font) {
+    let entry = cache.get(font);
+    if (entry === undefined) {
+      entry = makeFontKeyPrefixPlan(font);
+      cache.set(font, entry || null);
+      return entry;
+    }
+    if (!entry) return null;
+    const { raw, fieldNames } = entry;
+    for (let i = 0; i < fieldNames.length; i += 1) {
+      if (!Object.is(font[fieldNames[i]], raw[i])) {
+        const rebuilt = makeFontKeyPrefixPlan(font);
+        cache.set(font, rebuilt);
+        return rebuilt;
+      }
+    }
+    return entry;
+  }
+
   // Resolves glyph keys under M514's strict contract: when a font descriptor is present only exact
   // font-key candidates (keyPrefix/cacheKey aliases + `family|weight|style|sizePx|cp`) are accepted, so a
   // missing glyph can never be substituted by another font/size sharing the codePoint. Bare char/codePoint
   // keys are only used when no font descriptor exists at all.
   function makeGlyphKeyResolver(atlas, font) {
     if (!atlas || typeof atlas.getGlyph !== 'function') return undefined;
+    let planCache = null;
     return function resolveGlyphKey(glyph, line, fontArg) {
       if (glyph && glyph.key !== undefined && glyph.key !== null) return glyph.key;
       const f = fontArg && typeof fontArg === 'object' ? fontArg : font;
       const cp = glyphCodePointOf(glyph);
-      const candidates = [];
-      if (normalizeFontDescriptor(f)) {
-        if (cp !== undefined) {
-          for (const key of fontKeyCandidatesFor(f, cp)) candidates.push(key);
+      if (f && typeof f === 'object') {
+        if (cp === undefined) return undefined;
+        if (!planCache) planCache = new WeakMap();
+        const plan = fontKeyPrefixPlanFor(planCache, f);
+        if (plan) {
+          const prefixes = plan.prefixes;
+          let firstCandidate;
+          for (let i = 0; i < prefixes.length; i += 1) {
+            const candidate = `${prefixes[i]}${cp}`;
+            if (i === 0) firstCandidate = candidate;
+            if (atlas.getGlyph(candidate)) return candidate;
+          }
+          return firstCandidate;
         }
-      } else if (glyph) {
+        const fallbackCandidates = fontKeyCandidatesFor(f, cp);
+        if (fallbackCandidates.length > 0) {
+          for (let i = 0; i < fallbackCandidates.length; i += 1) {
+            const candidate = fallbackCandidates[i];
+            if (candidate === undefined || candidate === null) continue;
+            if (atlas.getGlyph(candidate)) return candidate;
+          }
+          return fallbackCandidates[0];
+        }
+      }
+      const candidates = [];
+      if (glyph) {
         if (glyph.char !== undefined && glyph.char !== null) candidates.push(glyph.char);
         if (cp !== undefined) {
           try {
@@ -4826,19 +4900,35 @@ export function createAirRuntime(deps) {
     if (!font) return false;
     const metricsProvider = options && options.metricsProvider && typeof options.metricsProvider === 'object'
       ? options.metricsProvider : undefined;
+    if (!Array.isArray(lines)) return false;
+    const plan = makeFontKeyPrefixPlan(font);
+    const prefixes = plan ? plan.prefixes : null;
     const attempted = new Set();
     let added = 0;
-    if (!Array.isArray(lines)) return false;
-    for (const line of lines) {
+    for (let li = 0; li < lines.length; li += 1) {
+      const line = lines[li];
       if (!line || !Array.isArray(line.glyphs)) continue;
-      for (const glyph of line.glyphs) {
+      const glyphs = line.glyphs;
+      for (let gi = 0; gi < glyphs.length; gi += 1) {
+        const glyph = glyphs[gi];
         if (!glyph || glyph.hidden === true || glyph.collapsed === true) continue;
         const cp = glyphCodePointOf(glyph);
         if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) continue;
         if (WHITESPACE_CODE_POINTS.has(cp)) continue;
         if (attempted.has(cp)) continue;
         attempted.add(cp);
-        if (atlasHasFontGlyph(atlas, font, cp)) continue;
+        if (prefixes) {
+          let found = false;
+          for (let pi = 0; pi < prefixes.length; pi += 1) {
+            if (atlas.getGlyph(`${prefixes[pi]}${cp}`)) {
+              found = true;
+              break;
+            }
+          }
+          if (found) continue;
+        } else if (atlasHasFontGlyph(atlas, font, cp)) {
+          continue;
+        }
         try {
           const addedGlyph = atlas.addGlyphFromPlatform(rasterizer, cp, font, metricsProvider ? { metricsProvider } : {});
           if (addedGlyph) added += 1;
