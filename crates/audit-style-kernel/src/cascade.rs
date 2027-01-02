@@ -21,6 +21,7 @@
 //! and stay error 0.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::apr1::RuleTable;
 use crate::content::{parse_counter_list, parse_css_content};
@@ -308,7 +309,7 @@ pub(crate) struct ComputedEntry {
     pub line_height: f64,
     pub letter_spacing: f64,
     pub color: Color,
-    pub raw_custom: BTreeMap<String, String>,
+    pub raw_custom: Rc<BTreeMap<String, String>>,
     pub effective: BTreeMap<String, String>,
     pub inherited_effective: BTreeMap<String, String>,
     pub enum_computed: HashMap<String, u32>,
@@ -374,7 +375,7 @@ impl Default for ComputedEntry {
             line_height: 19.2,
             letter_spacing: 0.0,
             color: Color::BLACK,
-            raw_custom: BTreeMap::new(),
+            raw_custom: Rc::new(BTreeMap::new()),
             effective: BTreeMap::new(),
             inherited_effective: BTreeMap::new(),
             enum_computed: HashMap::new(),
@@ -2283,6 +2284,9 @@ pub(crate) fn resolve_all_full_with_index(
     let node_count = tree.nodes.len();
     let mut matched_per_node: CascadeMatches = vec![Vec::new(); node_count];
     let mut entries: Vec<Option<ComputedEntry>> = vec![None; node_count];
+    let mut pre_rule_decls: Vec<Option<Box<[PreRuleDecl]>>> =
+        (0..table.rules.len()).map(|_| None).collect();
+    let mut decls_scratch: Vec<Decl> = Vec::new();
     for node_index in 0..node_count {
         let node = &tree.nodes[node_index as usize];
         let source = if node.is_pseudo() {
@@ -2313,6 +2317,8 @@ pub(crate) fn resolve_all_full_with_index(
             parent: parent_entry,
             source,
             matched: &matched,
+            pre_rule_decls: &mut pre_rule_decls,
+            decls_scratch: &mut decls_scratch,
         });
         matched_per_node[node_index] = matched;
         entries[node_index] = resolved;
@@ -2377,7 +2383,7 @@ fn emit_all(tree: &Tree, entries: &[Option<ComputedEntry>]) -> ResolveOutput {
         for (i, entry) in entries.iter().enumerate() {
             if let Some(entry) = entry.as_ref() {
                 if !entry.raw_custom.is_empty() {
-                    custom_rows.push((i as u32, entry.raw_custom.clone()));
+                    custom_rows.push((i as u32, entry.raw_custom.as_ref().clone()));
                 }
             }
         }
@@ -2497,6 +2503,9 @@ pub(crate) fn resolve_dirty_with_cache_with_index(
     } = cache;
     if invalid.iter().any(|&v| v) {
         let env = MediaEnv::from_tree(tree);
+        let mut pre_rule_decls: Vec<Option<Box<[PreRuleDecl]>>> =
+        (0..table.rules.len()).map(|_| None).collect();
+        let mut decls_scratch: Vec<Decl> = Vec::new();
         for node_index in 0..node_count {
             if !invalid[node_index] {
                 continue;
@@ -2534,6 +2543,8 @@ pub(crate) fn resolve_dirty_with_cache_with_index(
                     parent: parent_entry,
                     source,
                     matched: &matched_now,
+                    pre_rule_decls: &mut pre_rule_decls,
+                    decls_scratch: &mut decls_scratch,
                 })
             };
             matched[node_index] = matched_now;
@@ -2553,6 +2564,14 @@ enum PseudoSource<'a> {
     Pseudo { origin: u32, name: &'a str },
 }
 
+struct PreRuleDecl {
+    prop: String,
+    value: String,
+    important: bool,
+    order: f64,
+    index: u32,
+}
+
 struct ResolveNodeInput<'a, 'b> {
     table: &'a RuleTable,
     tree: &'a Tree,
@@ -2560,37 +2579,54 @@ struct ResolveNodeInput<'a, 'b> {
     parent: Option<&'a ComputedEntry>,
     source: PseudoSource<'b>,
     matched: &'a [(u32, crate::apr1::Spec)],
+    pre_rule_decls: &'a mut Vec<Option<Box<[PreRuleDecl]>>>,
+    decls_scratch: &'a mut Vec<Decl>,
 }
 
 fn collect_rule_declarations(
     table: &RuleTable,
     rule_index: u32,
     spec: crate::apr1::Spec,
+    pre_rule_decls: &mut [Option<Box<[PreRuleDecl]>>],
     decls: &mut Vec<Decl>,
 ) {
-    let rule = &table.rules[rule_index as usize];
-    let mut normalized_index = 0u32;
-    for d in &rule.decls {
-        let prop = normalize_property_name(&table.string_lossy(d.prop));
-        if prop.is_empty() {
-            continue;
+    let slot = &mut pre_rule_decls[rule_index as usize];
+    if slot.is_none() {
+        let rule = &table.rules[rule_index as usize];
+        let mut pre: Vec<PreRuleDecl> = Vec::with_capacity(rule.decls.len());
+        let mut normalized_index = 0u32;
+        for d in &rule.decls {
+            let prop = normalize_property_name(&table.string_lossy(d.prop));
+            if prop.is_empty() {
+                continue;
+            }
+            let raw_value = table.string_lossy(d.value);
+            let (value, important) = split_important(&raw_value, d.important);
+            if value.is_empty() {
+                continue;
+            }
+            pre.push(PreRuleDecl {
+                prop,
+                value,
+                important,
+                order: rule.order,
+                index: normalized_index,
+            });
+            normalized_index += 1;
         }
-        let raw_value = table.string_lossy(d.value);
-        let (value, important) = split_important(&raw_value, d.important);
-        if value.is_empty() {
-            continue;
-        }
+        *slot = Some(pre.into_boxed_slice());
+    }
+    for p in slot.as_ref().unwrap().iter() {
         decls.push(Decl {
-            prop,
-            value,
-            important,
+            prop: p.prop.clone(),
+            value: p.value.clone(),
+            important: p.important,
             inline: false,
             ua: false,
             specificity: spec.0,
-            order: rule.order,
-            index: normalized_index,
+            order: p.order,
+            index: p.index,
         });
-        normalized_index += 1;
     }
 }
 
@@ -2720,9 +2756,8 @@ fn explicit_border_width_sides(
 /// M479: effective style keyword for one border side (`border-<side>-style`
 /// falls back to the `border-style` shorthand; an absent declaration keeps the
 /// CSS initial `none`).
-fn border_side_style(effective: &BTreeMap<String, String>, side: &str) -> String {
-    let prop = format!("border-{side}-style");
-    if let Some(raw) = effective.get(&prop) {
+fn border_side_style(effective: &BTreeMap<String, String>, side_style_prop: &str) -> String {
+    if let Some(raw) = effective.get(side_style_prop) {
         return trim_ws(raw).to_lowercase();
     }
     if let Some(raw) = effective.get("border-style") {
@@ -2740,11 +2775,22 @@ fn resolve_border_side_colors(
     current: Color,
     rec: &LegacyRecord,
 ) -> Option<[[f64; 4]; 4]> {
+    const BORDER_SIDE_STYLES: [&str; 4] = [
+        "border-top-style",
+        "border-right-style",
+        "border-bottom-style",
+        "border-left-style",
+    ];
+    const BORDER_SIDE_COLORS: [&str; 4] = [
+        "border-top-color",
+        "border-right-color",
+        "border-bottom-color",
+        "border-left-color",
+    ];
     let width_slots = [L_BT, L_BR, L_BB, L_BL];
-    let sides = ["top", "right", "bottom", "left"];
     let mut colors = [[0.0f64; 4]; 4];
-    for (i, side) in sides.iter().enumerate() {
-        let style = border_side_style(effective, side);
+    for i in 0..4 {
+        let style = border_side_style(effective, BORDER_SIDE_STYLES[i]);
         match style.as_str() {
             "none" | "hidden" => continue,
             "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset" => return None,
@@ -2754,9 +2800,8 @@ fn resolve_border_side_colors(
         if !(width > 0.0) {
             continue;
         }
-        let prop = format!("border-{side}-color");
         let raw = effective
-            .get(&prop)
+            .get(BORDER_SIDE_COLORS[i])
             .or_else(|| effective.get("border-color"));
         let Some(raw) = raw else { continue };
         let Some(c) = parse_color(raw, Some(current)) else {
@@ -2775,56 +2820,65 @@ fn resolve_border_side_colors(
 }
 
 fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
-    let ResolveNodeInput { table, tree, node_index, parent, source, matched } = input;
+    let ResolveNodeInput {
+        table,
+        tree,
+        node_index,
+        parent,
+        source,
+        matched,
+        pre_rule_decls,
+        decls_scratch,
+    } = input;
     let viewport_w = tree.viewport_w;
     let viewport_h = tree.viewport_h;
     let default_font_size = tree.default_font_size;
 
-    let mut decls: Vec<Decl> = Vec::new();
-    match source {
-        PseudoSource::Element => {
-            for &(rule_index, spec) in matched {
-                collect_rule_declarations(table, rule_index, spec, &mut decls);
-            }
-            if tree.ua_defaults {
-                collect_ua_declarations(tree, node_index, &mut decls);
-            }
-            collect_inline_declarations(tree, node_index, &mut decls);
+    if matches!(source, PseudoSource::Pseudo { .. }) && matched.is_empty() {
+        // No pseudo-element rule matches: JS `resolvePseudo` returns
+        // null, so the kernel leaves the row unresolved.
+        return None;
+    }
+    let decls = decls_scratch;
+    decls.clear();
+    for &(rule_index, spec) in matched {
+        collect_rule_declarations(table, rule_index, spec, pre_rule_decls, decls);
+    }
+    if matches!(source, PseudoSource::Element) {
+        if tree.ua_defaults {
+            collect_ua_declarations(tree, node_index, decls);
         }
-        PseudoSource::Pseudo { .. } => {
-            if matched.is_empty() {
-                // No pseudo-element rule matches: JS `resolvePseudo` returns
-                // null, so the kernel leaves the row unresolved.
-                return None;
-            }
-            for &(rule_index, spec) in matched {
-                collect_rule_declarations(table, rule_index, spec, &mut decls);
-            }
-        }
+        collect_inline_declarations(tree, node_index, decls);
     }
 
     // cascadeRaw: priority sort, last (highest priority) declaration wins.
-    let mut sorted_all = decls.clone();
-    sorted_all.sort_by(compare_priority);
-    let mut winners: Vec<Decl> = Vec::new();
-    for d in &sorted_all {
-        winners.retain(|x| x.prop != d.prop);
-        winners.push(d.clone());
+    decls.sort_by(compare_priority);
+    let mut seen_props: HashSet<&str> = HashSet::with_capacity(decls.len());
+    let mut keep: Vec<usize> = Vec::new();
+    for (i, d) in decls.iter().enumerate().rev() {
+        if seen_props.insert(d.prop.as_str()) {
+            keep.push(i);
+        }
     }
+    keep.reverse();
+    drop(seen_props);
 
-    let parent_custom = parent.map(|p| p.raw_custom.clone()).unwrap_or_default();
-    let mut raw_custom = parent_custom;
-    for d in &winners {
+    let mut raw_custom: Rc<BTreeMap<String, String>> = match parent {
+        Some(p) => Rc::clone(&p.raw_custom),
+        None => Rc::new(BTreeMap::new()),
+    };
+    for &i in &keep {
+        let d = &decls[i];
         if !d.prop.starts_with("--") {
             continue;
         }
         let kw = trim_ws(&d.value).to_lowercase();
         if kw == "initial" {
-            raw_custom.remove(&d.prop);
+            Rc::make_mut(&mut raw_custom).remove(&d.prop);
         } else if kw == "inherit" || kw == "unset" {
             // keep inherited entry
         } else {
-            raw_custom.insert(d.prop.clone(), d.value.clone());
+            Rc::make_mut(&mut raw_custom).insert(d.prop.clone(), d.value.clone());
         }
     }
     let lookup = |name: &str| -> Option<String> { raw_custom.get(name).cloned() };
@@ -2843,7 +2897,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
     let env_scan_ctx = LengthCtx::new(parent_font_size, root_font_size, viewport_w, viewport_h)
         .with_safe_area(tree.safe_area);
     let mut unsupported_value = false;
-    for d in &decls {
+    for d in decls.iter() {
         if d.prop.starts_with("--") {
             continue;
         }
@@ -2868,7 +2922,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
 
     let mut normal_decls: Vec<Decl> = Vec::new();
     let mut side_decls: Vec<Decl> = Vec::new();
-    for d in &decls {
+    for d in decls.iter() {
         if !d.prop.starts_with("--") && is_side_table_cascade_prop(&d.prop) {
             side_decls.push(d.clone());
         } else {
@@ -2915,7 +2969,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
         declared_side_props.insert(d.prop.clone());
     }
     let mut all_decl_props: HashSet<String> = HashSet::new();
-    for d in &decls {
+    for d in decls.iter() {
         if d.prop.starts_with("--") {
             continue;
         }
@@ -3388,13 +3442,13 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             None => continue,
         };
         let px = if prop.starts_with("border-") && prop.ends_with("-width") {
-            let (side_name, side_index) = match *prop {
-                "border-top-width" => ("top", 0usize),
-                "border-right-width" => ("right", 1usize),
-                "border-bottom-width" => ("bottom", 2usize),
-                _ => ("left", 3usize),
+            let (side_style_prop, side_index) = match *prop {
+                "border-top-width" => ("border-top-style", 0usize),
+                "border-right-width" => ("border-right-style", 1usize),
+                "border-bottom-width" => ("border-bottom-style", 2usize),
+                _ => ("border-left-style", 3usize),
             };
-            let style = border_side_style(&effective, side_name);
+            let style = border_side_style(&effective, side_style_prop);
             if (style == "none" || style == "hidden") && !explicit_border_width[side_index] {
                 // M479 CSS 2.1 computed border-width: a none/hidden side whose
                 // width was only defaulted by the shorthand expansion computes
