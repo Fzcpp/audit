@@ -153,29 +153,61 @@ test('prelink early reuse: single program linked at t≈0 before core wasm fetch
   assert.equal(rec.deletedPrograms.length, 1);
 });
 
-test('prelink early reuse: early link still pending at assembly is awaited on the same handle (never cancelled, never relinked)', async () => {
+test('prelink non-blocking: init and render skip overlay while link pending without cancel/relink and materialize the same program once ready', async () => {
   const gl = createMockGL2({});
   let completionReady = false;
   const rec = instrumentGl(gl, { getCompletion: () => completionReady });
+  const origGetUniformLocation = gl.getUniformLocation.bind(gl);
+  gl.getUniformLocation = (p, name) => {
+    if (!completionReady && p === rec.programs[0]) throw new Error('SYNC_BLOCK_ON_LINKING_PROGRAM');
+    return origGetUniformLocation(p, name);
+  };
+  const origUseProgram = gl.useProgram.bind(gl);
+  gl.useProgram = (p) => {
+    if (!completionReady && p && p === rec.programs[0]) throw new Error('SYNC_BLOCK_ON_LINKING_PROGRAM');
+    return origUseProgram(p);
+  };
+  const origDrawArraysInstanced = gl.drawArraysInstanced.bind(gl);
+  gl.drawArraysInstanced = (mode, first, count, instanceCount) => {
+    if (!completionReady && gl.state.currentProgram === rec.programs[0]) throw new Error('SYNC_BLOCK_ON_LINKING_PROGRAM');
+    return origDrawArraysInstanced(mode, first, count, instanceCount);
+  };
   const boot = bootReal(gl);
   const initPromise = boot.init();
   let settledEarly = false;
   initPromise.then(() => { settledEarly = true; }, () => { settledEarly = true; });
   try {
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    assert.equal(settledEarly, false, 'boot still waiting while early parallel link has not completed');
-    assert.equal(rec.programs.length, 1, 'only the early program exists while waiting');
-    assert.equal(rec.linkCount, 1, 'no relink submitted while waiting on early link');
+    await initPromise;
+    assert.equal(settledEarly, true, 'boot.init() resolves without waiting for slow early parallel link');
+    assert.equal(completionReady, false, 'link was still pending when init settled');
+    assert.equal(rec.programs.length, 1, 'only the early program exists after non-blocking init');
+    assert.equal(rec.linkCount, 1, 'no relink submitted while link is pending');
     assert.equal(rec.deletedPrograms.length, 0, 'early handle was not cancelled while pending');
 
-    completionReady = true;
-    await initPromise;
-
     const renderer = boot.runtimeHandle.renderer;
-    assert.equal(rec.programs.length, 1, 'after completion assembly still used the single early program');
+    assert.equal(renderer.program, null, 'program not materialized yet while link is still pending');
+    assert.equal(rec.programs.length, 1, 'renderer constructor did not compile a second program');
+
+    let gameTicks = 0;
+    boot.frameQueue.add(() => { gameTicks += 1; });
+    const pendingFrame = boot.render(16);
+    assert.equal(pendingFrame.rendered, false, 'pending overlay render reports rendered:false');
+    assert.equal(boot.lastFrame.rendered, false);
+    assert.equal(gameTicks, 1, 'game rAF callback drained during pending render');
+    assert.equal(renderer.program, null, 'renderer skipped AIR overlay while link pending');
+    assert.equal(rec.programs.length, 1, 'still no second program compiled during pending render');
+
+    completionReady = true;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const readyFrame = boot.render(32);
+    assert.equal(readyFrame.rendered, true, 'overlay rendered once link is complete');
+
+    assert.equal(rec.programs.length, 1, 'after completion renderer used the single early program');
     assert.equal(rec.linkCount, 1, 'linkProgram ran only once for the whole boot');
-    assert.equal(renderer.program, rec.programs[0], 'renderer uses the awaited early program');
+    assert.equal(renderer.program, rec.programs[0], 'renderer materialized the exact early-linked program on first ready draw');
+    assert.deepEqual(Object.keys(renderer._uniforms).sort(), ['clipScroll', 'clipTable', 'dpr', 'gradTable', 'texture', 'viewport']);
     assert.equal(rec.compiledSources.length, 2, 'no extra shader compilation after early link finished');
+    assert.equal(rec.deletedPrograms.length, 0, 'program not deleted before dispose');
   } finally {
     boot.dispose();
   }

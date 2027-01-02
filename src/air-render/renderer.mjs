@@ -749,6 +749,85 @@ export function compileShaderProgram(gl, vertexSource = MAIN_VERTEX_SHADER, frag
   return program;
 }
 
+const DEFERRED_PROGRAM_HANDLE_KEY = Symbol.for('air.renderer.deferredProgramHandle');
+const PARALLEL_LINK_INTERNAL_KEY = Symbol.for('air.parallelLink.internal');
+
+function collectBuiltinUniformLocations(gl, program) {
+  return {
+    viewport: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uViewport') : null,
+    dpr: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uDpr') : null,
+    texture: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uTexture') : null,
+    gradTable: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uGradTable') : null,
+    clipTable: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uClipTable') : null,
+    clipScroll: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uClipScroll') : null,
+  };
+}
+
+const DEFERRED_LINK_TIMEOUT_MS = 5000;
+
+function getDeferredLinkState(self) {
+  const handle = self._deferredProgramHandle;
+  if (!handle) return 'none';
+  let state = null;
+  try {
+    const internal = handle[PARALLEL_LINK_INTERNAL_KEY];
+    if (internal && typeof internal.linkState === 'function') {
+      state = internal.linkState();
+    } else if (internal && typeof internal.isDoneSettled === 'function' && internal.isDoneSettled()) {
+      state = 'ready';
+    }
+  } catch { state = null; }
+  if (state === 'ready' || state === 'failed') return state;
+  if (typeof self._deferredProgramStartedAtMs !== 'number') {
+    self._deferredProgramStartedAtMs = Date.now();
+  } else if (Date.now() - self._deferredProgramStartedAtMs >= DEFERRED_LINK_TIMEOUT_MS) {
+    return 'failed';
+  }
+  return 'pending';
+}
+
+function materializeDeferredBuiltinProgram(self) {
+  const handle = self._deferredProgramHandle;
+  if (!handle) return;
+  self._deferredProgramHandle = null;
+  let prog = null;
+  try {
+    if (typeof handle.takeProgram === 'function') prog = handle.takeProgram();
+    if (!prog) {
+      const internal = handle[PARALLEL_LINK_INTERNAL_KEY];
+      if (internal && typeof internal.takePendingProgram === 'function') {
+        prog = internal.takePendingProgram();
+      }
+    }
+    if (!prog && typeof handle.takePendingProgram === 'function') {
+      prog = handle.takePendingProgram();
+    }
+  } catch {
+    prog = null;
+  }
+  if (!prog) {
+    try { if (typeof handle.cancel === 'function') handle.cancel(); } catch { /* best-effort */ }
+    prog = compileShaderProgram(self.gl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER);
+  }
+  self.program = prog;
+  self._uniforms = collectBuiltinUniformLocations(self.gl, prog);
+  self._ownsProgram = true;
+  self._builtinShaderClipActive = true;
+  self._samplersProgram = UNKNOWN;
+  self._uniformsDirty = true;
+}
+
+function deferredDrawPendingSkipResult(planArg, packedArg) {
+  let count = 0;
+  const p = planArg && typeof planArg === 'object' && !ArrayBuffer.isView(planArg) ? planArg : null;
+  const pk = packedArg && typeof packedArg === 'object' && !ArrayBuffer.isView(packedArg) ? packedArg : null;
+  if (p && Number.isInteger(p.count) && p.count > 0) count = p.count;
+  else if (p && Number.isInteger(p.instanceCount) && p.instanceCount > 0) count = p.instanceCount;
+  else if (pk && Number.isInteger(pk.instanceCount) && pk.instanceCount > 0) count = pk.instanceCount;
+  else if (ArrayBuffer.isView(planArg) || Array.isArray(planArg)) count = Math.floor(planArg.length / INSTANCE_STRIDE_FLOATS);
+  return { instanceCount: count, drawCalls: 0, deferredProgramPending: true };
+}
+
 function resolveColor4(color, fallback, out) {
   const src = color || fallback;
   if (typeof src.length === 'number') {
@@ -1953,23 +2032,33 @@ export class WebGL2InstancedRenderer {
       && typeof options.prelinkedOwnership === 'object'
       ? options.prelinkedOwnership
       : null;
-    this._prelinkedOwnership = prelinkedOwnership;
-    this._ownsProgram = prelinkedBuiltinProgram || !options.program;
-    this._builtinShaderClipActive = prelinkedBuiltinProgram || (!options.program && !options.vertexShader && !options.fragmentShader);
-    this.program = options.program || compileShaderProgram(
-      gl,
-      options.vertexShader || MAIN_VERTEX_SHADER,
-      options.fragmentShader || MAIN_FRAGMENT_SHADER,
-    );
-
-    this._uniforms = {
-      viewport: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uViewport') : null,
-      dpr: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uDpr') : null,
-      texture: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uTexture') : null,
-      gradTable: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uGradTable') : null,
-      clipTable: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uClipTable') : null,
-      clipScroll: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uClipScroll') : null,
-    };
+    const deferredHandleCandidate = options && typeof options === 'object'
+      ? options[DEFERRED_PROGRAM_HANDLE_KEY]
+      : null;
+    const deferredBuiltinHandle = deferredHandleCandidate
+      && !options.program
+      && !options.vertexShader
+      && !options.fragmentShader
+      ? deferredHandleCandidate
+      : null;
+    this._deferredProgramHandle = deferredBuiltinHandle;
+    this._deferredProgramStartedAtMs = deferredBuiltinHandle ? Date.now() : null;
+    this._prelinkedOwnership = deferredBuiltinHandle ? null : prelinkedOwnership;
+    this._ownsProgram = deferredBuiltinHandle ? true : (prelinkedBuiltinProgram || !options.program);
+    this._builtinShaderClipActive = Boolean(deferredBuiltinHandle)
+      || prelinkedBuiltinProgram
+      || (!options.program && !options.vertexShader && !options.fragmentShader);
+    if (deferredBuiltinHandle) {
+      this.program = null;
+      this._uniforms = null;
+    } else {
+      this.program = options.program || compileShaderProgram(
+        gl,
+        options.vertexShader || MAIN_VERTEX_SHADER,
+        options.fragmentShader || MAIN_FRAGMENT_SHADER,
+      );
+      this._uniforms = collectBuiltinUniformLocations(gl, this.program);
+    }
 
     this._gradStatesByData = new WeakMap();
     this._gradStateList = [];
@@ -2812,6 +2901,7 @@ export class WebGL2InstancedRenderer {
   }
 
   _useProgramTracked(program) {
+    if (this._deferredProgramHandle && getDeferredLinkState(this) !== 'pending') materializeDeferredBuiltinProgram(this);
     const gl = this.gl;
     if (program !== this._frameProgram) {
       gl.useProgram(program);
@@ -2832,6 +2922,10 @@ export class WebGL2InstancedRenderer {
   }
 
   _applyProgramUniforms() {
+    if (this._deferredProgramHandle) {
+      if (getDeferredLinkState(this) === 'pending') return;
+      materializeDeferredBuiltinProgram(this);
+    }
     const u = this._uniforms;
     this._setUniform2f(u.viewport, this.width, this.height);
     this._setUniform1f(u.dpr, this.dpr);
@@ -3071,6 +3165,11 @@ export class WebGL2InstancedRenderer {
 
   beginFrame(options = {}) {
     if (this._disposed) throw new Error('air-render: renderer already disposed');
+    let deferredPending = false;
+    if (this._deferredProgramHandle) {
+      if (getDeferredLinkState(this) === 'pending') deferredPending = true;
+      else materializeDeferredBuiltinProgram(this);
+    }
     const opts = options && typeof options === 'object' ? options : {};
     // M989: an explicit beginFrame owns the frame (drawPlans inside it do
     // not per-call restore; endFrame / boot's split drain restore).
@@ -3103,7 +3202,7 @@ export class WebGL2InstancedRenderer {
     this._applyRenderState();
     this._ensureVaoBound();
 
-    const shouldClear = opts.clear === undefined ? true : Boolean(opts.clear);
+    const shouldClear = !deferredPending && (opts.clear === undefined ? true : Boolean(opts.clear));
     if (shouldClear) {
       const clearColor = this._clearColorScratch;
       resolveColor4(opts.color, DEFAULT_CLEAR_COLOR, clearColor);
@@ -3128,6 +3227,10 @@ export class WebGL2InstancedRenderer {
     this._uniformsDirty = true;
     this._foreignDirty = true;
     this.gl.viewport(0, 0, this.pixelWidth, this.pixelHeight);
+    if (this._deferredProgramHandle && this._inFrame) {
+      if (getDeferredLinkState(this) === 'pending') return this;
+      materializeDeferredBuiltinProgram(this);
+    }
     if (this._inFrame && this._frameProgram === this.program) {
       // Apply immediately for the program already active, but keep _uniformsDirty so the next draw that uses
       // the main program re-syncs uViewport/uDpr as well (covers callers that resize between drawPlan calls).
@@ -3790,6 +3893,10 @@ export class WebGL2InstancedRenderer {
   _drawInstanceRange(first, n, uploadData, clipTableRef, program, hasClipHint) {
     const gl = this.gl;
     const stride = INSTANCE_STRIDE_FLOATS;
+    if (this._deferredProgramHandle) {
+      if (getDeferredLinkState(this) === 'pending') return;
+      materializeDeferredBuiltinProgram(this);
+    }
     if (n <= 0) return;
     let hasClip = hasClipHint === true;
     if (hasClipHint === undefined) {
@@ -4291,6 +4398,10 @@ export class WebGL2InstancedRenderer {
     this._invalidateBufferBindingCache();
     this._uniformWriteCache.clear();
     if (this._disposed) throw new Error('air-render: renderer already disposed');
+    if (this._deferredProgramHandle) {
+      if (getDeferredLinkState(this) === 'pending') return deferredDrawPendingSkipResult(planArg, packedArg);
+      materializeDeferredBuiltinProgram(this);
+    }
     if (!this._inFrame) {
       this._startFrame();
       this._applyRenderState();
@@ -4829,6 +4940,11 @@ export class WebGL2InstancedRenderer {
 
   dispose() {
     if (this._disposed) return;
+    if (this._deferredProgramHandle) {
+      const pendingHandle = this._deferredProgramHandle;
+      this._deferredProgramHandle = null;
+      try { if (typeof pendingHandle.cancel === 'function') pendingHandle.cancel(); } catch { /* best-effort */ }
+    }
     const gl = this.gl;
     this._invalidateBufferBindingCache();
     if (typeof gl.deleteVertexArray === 'function') gl.deleteVertexArray(this.vao);

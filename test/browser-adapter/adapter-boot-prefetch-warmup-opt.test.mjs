@@ -118,8 +118,8 @@ function makeRecordingGl() {
     COMPLETION_STATUS_KHR,
     events,
     timers,
-    createShader(type) { const s = { id: seq++, type, deleted: false }; events.push(['createShader', s.id]); return s; },
-    shaderSource(s, src) { s.source = src; },
+    createShader(type) { const s = { id: seq++, type, deleted: false, source: '' }; events.push(['createShader', s.id, type]); return s; },
+    shaderSource(s, src) { s.source = src; events.push(['shaderSource', s.id, src]); },
     compileShader(s) { events.push(['compileShader', s.id]); },
     createProgram() { const p = { id: seq++, deleted: false, shaders: [] }; events.push(['createProgram', p.id]); return p; },
     attachShader(p, s) { p.shaders.push(s); },
@@ -374,7 +374,7 @@ test('M1088: sidecar URL derivation skips prescripts prefetch when pathname has 
   assert.equal(prescriptCalls.length, 0, 'no prescripts prefetch when /game/ is at root (deriveGameIdForSidecar returns null)');
 });
 
-test('M1088: early GL context is created once, wrapped once, and composite + main shader pairs warmed via parallel-link', async (t) => {
+test('M1088: early GL context is created once, wrapped once, and only the 8 composite shader pairs (no duplicate MAIN) warmed via parallel-link', async (t) => {
   const net = makeNetwork({ html: gameHtml() });
   const { gl, events, timers } = makeRecordingGl();
   const env = makeHostEnv({ net, gl });
@@ -390,14 +390,15 @@ test('M1088: early GL context is created once, wrapped once, and composite + mai
   assert.equal(env.getWebgl2ContextCalls(), 1, 'later getWebGL2Context reuses cached GL without recreating');
 
   const linkEvents = events.filter((e) => e[0] === 'linkProgram');
-  assert.ok(linkEvents.length >= 9, `expected at least 9 program links (main + 8 composite pairs), got ${linkEvents.length}`);
-  const shaderSourcesUsed = [];
+  assert.equal(linkEvents.length, 8, `expected exactly 8 composite program links (no duplicate MAIN; boot M888 posts MAIN once), got ${linkEvents.length}`);
+  const shaderById = new Map();
   for (const e of events) {
-    if (e[0] === 'compileShader') {
-      void e;
-    }
+    if (e[0] === 'createShader') shaderById.set(e[1], { type: e[2], source: '' });
+    if (e[0] === 'shaderSource') shaderById.get(e[1]).source = e[2];
   }
-  void shaderSourcesUsed;
+  const sourcesSeen = [...shaderById.values()].map((s) => s.source);
+  assert.equal(sourcesSeen.includes(MAIN_VERTEX_SHADER), false, 'adapter warmup must not post MAIN_VERTEX_SHADER (boot M888 owns MAIN)');
+  assert.equal(sourcesSeen.includes(MAIN_FRAGMENT_SHADER), false, 'adapter warmup must not post MAIN_FRAGMENT_SHADER (boot M888 owns MAIN)');
   const extEvents = events.filter((e) => e[0] === 'getExtension' && e[1] === 'KHR_parallel_shader_compile');
   assert.equal(extEvents.length, linkEvents.length, 'each warmup handle queries KHR_parallel_shader_compile exactly once');
   while (timers.length > 0) {
@@ -411,7 +412,7 @@ test('M1088: early GL context is created once, wrapped once, and composite + mai
   assert.equal(deletedShaders, linkEvents.length * 2, 'every warmup temporary shader is deleted by finish');
 });
 
-test('M1088: composite shaderSources mapping covers all 8 distinct composite specs plus main pair', () => {
+test('M1088: composite shaderSources mapping covers all 8 distinct composite specs (MAIN owned by boot M888, not adapter warmup)', () => {
   const pairs = [
     [shaderSources.fullscreenVertex, shaderSources.copyFragment],
     [shaderSources.fullscreenVertex, shaderSources.gaussianHorizontalFragment],

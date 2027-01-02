@@ -10,7 +10,6 @@
 // compile/link failure, timeout, cancel, hostile GL) resolves `done` to false
 // and never rejects.
 
-import { MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER } from './shaders.mjs';
 import { shaderSources as compositeShaderSources } from '../air-composite/blur.mjs';
 
 export const PARALLEL_LINK_DEFAULT_POLL_INTERVAL_MS = 25;
@@ -59,6 +58,7 @@ function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opti
   const nowFn = typeof opts.now === 'function' ? opts.now : () => Date.now();
 
   let settled = false;
+  let settledOk = false;
   let resolveDone = null;
   const done = new Promise((resolve) => { resolveDone = resolve; });
 
@@ -68,6 +68,7 @@ function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opti
   let fs = null;
   let program = null;
   let retainedProgram = null;
+  let programTransferred = false;
   let startedAt = 0;
 
   function safeDeleteProgram(p) {
@@ -84,6 +85,7 @@ function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opti
   function finish(value) {
     if (settled) return;
     settled = true;
+    settledOk = Boolean(value);
     if (timerId !== null) {
       const id = timerId;
       timerId = null;
@@ -100,7 +102,11 @@ function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opti
       try { if (f && typeof gl.deleteShader === 'function') gl.deleteShader(f); } catch { /* best-effort */ }
     }
     const ok = Boolean(value);
-    if (ok && keepProgramOnSuccess && p) {
+    if (programTransferred) {
+      // Ownership already handed to the deferred consumer; finish() still
+      // releases vs/fs (attached shaders stay alive on the program per GL) and
+      // never deletes or retains the program object itself.
+    } else if (ok && keepProgramOnSuccess && p) {
       retainedProgram = p;
     } else {
       safeDeleteProgram(p);
@@ -109,6 +115,7 @@ function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opti
   }
 
   function cancel() {
+    if (programTransferred) return;
     if (!settled) {
       finish(false);
       return;
@@ -123,9 +130,39 @@ function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opti
   }
 
   function takeProgram() {
+    if (programTransferred) return null;
     const p = retainedProgram;
     retainedProgram = null;
+    if (p) programTransferred = true;
     return p;
+  }
+
+  function isDoneSettled() {
+    return settled;
+  }
+
+  function linkState() {
+    if (!settled) return 'pending';
+    return settledOk ? 'ready' : 'failed';
+  }
+
+  function isProgramTransferred() {
+    return programTransferred;
+  }
+
+  function takePendingProgram() {
+    if (programTransferred) return null;
+    if (retainedProgram) {
+      const retained = retainedProgram;
+      retainedProgram = null;
+      programTransferred = true;
+      return retained;
+    }
+    if (!settled && program) {
+      programTransferred = true;
+      return program;
+    }
+    return null;
   }
 
   function schedule() {
@@ -176,8 +213,17 @@ function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opti
   }
 
   const handle = keepProgramOnSuccess
-    ? Object.freeze({ done, cancel, getProgram, takeProgram })
-    : Object.freeze({ done, cancel });
+    ? { done, cancel, getProgram, takeProgram }
+    : { done, cancel };
+  if (typeof Symbol === 'function' && typeof Symbol.for === 'function') {
+    Object.defineProperty(handle, Symbol.for('air.parallelLink.internal'), {
+      value: Object.freeze({ isDoneSettled, linkState, takePendingProgram, isProgramTransferred }),
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+  }
+  Object.freeze(handle);
 
   // Posting phase: synchronous, no STATUS queries; KHR_parallel_shader_compile
   // is enabled once before createShader so drivers compile/link off-thread.
@@ -240,7 +286,6 @@ function collectAdapterWarmupProgramPairs() {
   const s = compositeShaderSources || {};
   const fsVertex = s.fullscreenVertex || s.vertex;
   const pairs = [
-    [MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER],
     [fsVertex, s.copyFragment],
     [fsVertex, s.gaussianHorizontalFragment],
     [fsVertex, s.gaussianVerticalFragment],
