@@ -90,36 +90,59 @@ test('pool-abi: adjacent (touching) ranges are not overlaps', () => {
   assert.deepEqual(v, { ok: true, errors: [] });
 });
 
-test('pool-abi: validateSectionDirectory fails closed on throwing getters instead of throwing', () => {
+test('pool-abi: validateSectionDirectory fails closed with AirFormatError on throwing getters', () => {
+  const isReadableFormatError = (err) => err instanceof AirFormatError
+    && err.code === 'AIR_FORMAT_ERROR'
+    && /fields must be readable/.test(err.message)
+    && err.cause?.message === 'boom';
+
   const evil = { kind: SECTION_KIND.BLOB, offset: 64, byteLength: 8, itemCount: 0 };
   Object.defineProperty(evil, 'aux', { get() { throw new Error('boom'); } });
-  const v = validateSectionDirectory([evil], 128);
-  assert.equal(v.ok, false);
-  assert.match(v.errors.join(' '), /readable/);
+  assert.throws(() => validateSectionDirectory([evil], 128), isReadableFormatError);
 
   const evilReserved = { kind: SECTION_KIND.BLOB, offset: 64, byteLength: 8, itemCount: 0 };
   Object.defineProperty(evilReserved, 'reserved', { get() { throw new Error('boom'); } });
-  assert.equal(validateSectionDirectory([evilReserved], 128).ok, false);
+  assert.throws(() => validateSectionDirectory([evilReserved], 128), isReadableFormatError);
+
+  const ordinaryBad = validateSectionDirectory([{ kind: -1, offset: 64, byteLength: 8, itemCount: 0 }], 128);
+  assert.equal(ordinaryBad.ok, false);
+  assert.ok(ordinaryBad.errors.length > 0);
 });
 
-test('pool-abi: validateSectionDirectory fails closed on a hostile sections array', () => {
+test('pool-abi: validateSectionDirectory fails closed with AirFormatError on hostile sections array', () => {
   const throwingLength = new Proxy([], {
     get(t, k) { if (k === 'length') throw new Error('boom'); return t[k]; },
   });
-  assert.equal(validateSectionDirectory(throwingLength, 128).ok, false);
+  assert.throws(
+    () => validateSectionDirectory(throwingLength, 128),
+    (err) => err instanceof AirFormatError
+      && err.code === 'AIR_FORMAT_ERROR'
+      && /sections length must be readable/.test(err.message)
+      && err.cause?.message === 'boom',
+  );
 
   const throwingIndex = new Proxy([{ kind: SECTION_KIND.BLOB, offset: 64, byteLength: 8, itemCount: 0 }], {
     get(t, k) { if (k === '0') throw new Error('boom'); return t[k]; },
   });
-  const v = validateSectionDirectory(throwingIndex, 128);
-  assert.equal(v.ok, false);
-  assert.match(v.errors.join(' '), /readable/);
+  assert.throws(
+    () => validateSectionDirectory(throwingIndex, 128),
+    (err) => err instanceof AirFormatError
+      && err.code === 'AIR_FORMAT_ERROR'
+      && /sections\[0\] must be readable/.test(err.message)
+      && err.cause?.message === 'boom',
+  );
 });
 
-test('pool-abi: encodeDirEntry wraps throwing getters as AirFormatError', () => {
+test('pool-abi: encodeDirEntry wraps throwing getters as AirFormatError with cause', () => {
   const evil = { kind: SECTION_KIND.BLOB, offset: 88, byteLength: 8, itemCount: 0 };
   Object.defineProperty(evil, 'offset', { get() { throw new Error('boom'); } });
-  assert.throws(() => encodeDirEntry(evil), AirFormatError);
+  assert.throws(
+    () => encodeDirEntry(evil),
+    (err) => err instanceof AirFormatError
+      && err.code === 'AIR_FORMAT_ERROR'
+      && /dir entry fields must be readable/.test(err.message)
+      && err.cause?.message === 'boom',
+  );
 });
 
 test('pool-abi: encodeDirEntry still defaults aux to 0 and writes reserved 0', () => {
