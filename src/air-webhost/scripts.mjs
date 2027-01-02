@@ -516,6 +516,14 @@ const PRESCRIPTS_VERSION = 1;
 const PRESCRIPTS_DEFAULT_TIMEOUT_MS = 1200;
 const PRESCRIPTS_ABSENT = Symbol('prescripts-absent');
 
+function resolveHostGlobal() {
+  if (typeof GameGlobal !== 'undefined' && GameGlobal) return GameGlobal;
+  if (typeof window !== 'undefined' && window) return window;
+  if (typeof self !== 'undefined' && self) return self;
+  if (typeof global !== 'undefined' && global) return global;
+  return undefined;
+}
+
 function prescriptsFnv1a32(text) {
   let hash = 0x811c9dc5;
   const len = text.length;
@@ -1273,10 +1281,11 @@ export function createScriptRunner(context) {
           throw prescriptsLoadError('Sidecar fetch URL could not be resolved', new Error('invalid sidecar URL'), '');
         }
         let timer = null;
+        const hostG = resolveHostGlobal();
         try {
           const timeoutPromise = new Promise((_, reject) => {
-            if (typeof globalThis !== 'undefined' && typeof globalThis.setTimeout === 'function' && sidecarTimeoutMs > 0) {
-              timer = globalThis.setTimeout(() => {
+            if (hostG && typeof hostG.setTimeout === 'function' && sidecarTimeoutMs > 0) {
+              timer = hostG.setTimeout(() => {
                 const cause = new Error(`prescripts sidecar fetch timed out after ${sidecarTimeoutMs}ms (${url})`);
                 cause.code = 'PRESCRIPTS_TIMEOUT';
                 reject(prescriptsLoadError(`Sidecar load timed out for ${url} after ${sidecarTimeoutMs}ms`, cause, url));
@@ -1302,7 +1311,8 @@ export function createScriptRunner(context) {
           throw prescriptsLoadError(`Sidecar load failed for ${url}: ${errorText(err)}`, err, url);
         } finally {
           if (timer !== null) {
-            globalThis.clearTimeout(timer);
+            if (hostG && typeof hostG.clearTimeout === 'function') hostG.clearTimeout(timer);
+            else clearTimeout(timer);
             timer = null;
           }
         }
