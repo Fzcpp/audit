@@ -1469,6 +1469,20 @@ function normalizeContentDelegate(options) {
   );
 }
 
+const PSEUDO_NORMALIZE_CACHE_LIMIT = 256;
+const pseudoNormalizeCache = new Map();
+
+function normalizePseudoCached(value) {
+  const cached = pseudoNormalizeCache.get(value);
+  if (cached !== undefined) return cached;
+  const normalized = normalizePseudoElement(value);
+  if (pseudoNormalizeCache.size >= PSEUDO_NORMALIZE_CACHE_LIMIT) {
+    pseudoNormalizeCache.clear();
+  }
+  pseudoNormalizeCache.set(value, normalized);
+  return normalized;
+}
+
 function normalizePseudoList(value, label) {
   if (value === undefined || value === null) return null;
   if (!Array.isArray(value)) {
@@ -3146,30 +3160,63 @@ function buildFacade(options, binding) {
     let pseudo = null;
     let options;
     if (typeof pseudoOrOptions === 'string') {
-      pseudo = normalizePseudoElement(pseudoOrOptions);
+      pseudo = normalizePseudoCached(pseudoOrOptions);
       if (pseudo === null) return null;
     } else if (pseudoOrOptions !== null && typeof pseudoOrOptions === 'object' && !Array.isArray(pseudoOrOptions)) {
       options = pseudoOrOptions;
     }
     ensureSnapshotForNode(node, options);
+    const snap = state.snapshot;
     if (pseudo !== null) {
       if (!rulePseudoElements.includes(pseudo)) return null;
-      const info = lookupPseudoInfo(node, pseudo);
+      if (!snap) return null;
+      const byPseudo = snap.pseudoByNode.get(node);
+      const info = byPseudo ? (byPseudo.get(pseudo) || null) : null;
       if (!info || info.error !== 0 || !info.resolved) return null;
       return info.row;
     }
-    const info = lookupElementInfo(node);
+    const info = snap ? (snap.elementInfo.get(node) || null) : null;
     if (!info || info.error !== 0) return null;
     return info.row;
   }
 
   function sideRowFor(row, kind) {
     if (!row) return null;
-    const refWord = SIDE_TABLE_REF_WORD[kind];
-    const ref = row[refWord] >>> 0;
+    let ref;
+    switch (kind) {
+      case 'textExtras': ref = row[SIDE_TABLE_REF_WORD.textExtras] >>> 0; break;
+      case 'tableStyles': ref = row[SIDE_TABLE_REF_WORD.tableStyles] >>> 0; break;
+      case 'gridTracks': ref = row[SIDE_TABLE_REF_WORD.gridTracks] >>> 0; break;
+      case 'transforms': ref = row[SIDE_TABLE_REF_WORD.transforms] >>> 0; break;
+      case 'animations': ref = row[SIDE_TABLE_REF_WORD.animations] >>> 0; break;
+      case 'images': ref = row[SIDE_TABLE_REF_WORD.images] >>> 0; break;
+      case 'shadows': ref = row[SIDE_TABLE_REF_WORD.shadows] >>> 0; break;
+      case 'filters': ref = row[SIDE_TABLE_REF_WORD.filters] >>> 0; break;
+      case 'backdropFilters': ref = row[SIDE_TABLE_REF_WORD.backdropFilters] >>> 0; break;
+      case 'clipShapes': ref = row[SIDE_TABLE_REF_WORD.clipShapes] >>> 0; break;
+      case 'gradients': ref = row[SIDE_TABLE_REF_WORD.gradients] >>> 0; break;
+      case 'backgroundLayers': ref = row[SIDE_TABLE_REF_WORD.backgroundLayers] >>> 0; break;
+      default: ref = row[SIDE_TABLE_REF_WORD[kind]] >>> 0; break;
+    }
     if (ref === 0) return null;
     const tables = state.snapshot ? state.snapshot.sideTables : state.sideTables;
-    const table = tables ? tables[kind] : null;
+    if (!tables) return null;
+    let table;
+    switch (kind) {
+      case 'textExtras': table = tables.textExtras; break;
+      case 'tableStyles': table = tables.tableStyles; break;
+      case 'gridTracks': table = tables.gridTracks; break;
+      case 'transforms': table = tables.transforms; break;
+      case 'animations': table = tables.animations; break;
+      case 'images': table = tables.images; break;
+      case 'shadows': table = tables.shadows; break;
+      case 'filters': table = tables.filters; break;
+      case 'backdropFilters': table = tables.backdropFilters; break;
+      case 'clipShapes': table = tables.clipShapes; break;
+      case 'gradients': table = tables.gradients; break;
+      case 'backgroundLayers': table = tables.backgroundLayers; break;
+      default: table = tables[kind]; break;
+    }
     if (!Array.isArray(table) || ref > table.length) return null;
     return table[ref - 1] || null;
   }
