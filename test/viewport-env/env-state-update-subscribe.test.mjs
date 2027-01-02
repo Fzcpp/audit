@@ -158,17 +158,22 @@ test('multiple subscribers each fire; unsubscribing one leaves the other', () =>
   assert.equal(b, 2);
 });
 
-test('a throwing subscriber does not break the update or other subscribers', () => {
+test('a throwing subscriber propagates a typed error and finally restores notification bookkeeping', () => {
   const env = createEnvState({ width: 800, height: 600 });
   let good = 0;
   const offBad = env.subscribe(() => { throw new Error('subscriber boom'); });
   const offGood = env.subscribe(() => { good += 1; });
 
-  assert.doesNotThrow(() => env.setViewport({ width: 700 }));
-  assert.equal(env.width, 700, 'update applied despite throwing subscriber');
-  assert.equal(good, 1, 'later subscribers still run');
+  assert.throws(
+    () => env.setViewport({ width: 700 }),
+    (err) => err.code === 'ENV_STATE_SUBSCRIBER_FAILED' && err.cause?.message === 'subscriber boom',
+  );
+  assert.equal(env.width, 700, 'state update itself is committed before listener notification');
+  assert.equal(good, 0, 'throwing subscriber aborts the pass instead of being swallowed');
 
   offBad();
+  assert.doesNotThrow(() => env.setViewport({ width: 650 }), '_notifying flag must be reset by finally');
+  assert.equal(good, 1);
   offGood();
 });
 

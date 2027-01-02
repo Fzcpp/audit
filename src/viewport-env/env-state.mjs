@@ -158,14 +158,6 @@ const FEATURE_NAME_LOOKUP = Object.freeze({
 const QUERY_COMPILE_CACHE_LIMIT = 512;
 const queryCompileCache = new Map();
 
-function safeStringify(value) {
-  try {
-    return String(value);
-  } catch {
-    return '[unprintable]';
-  }
-}
-
 function describeRejectedValue(value) {
   const t = typeof value;
   if (t === 'string') return value.length > 40 ? `${value.slice(0, 40)}...` : value;
@@ -174,12 +166,25 @@ function describeRejectedValue(value) {
   return t;
 }
 
+function errorMessage(err) {
+  return err instanceof Error && typeof err.message === 'string' ? err.message : 'non-error thrown';
+}
+
+function rethrowTyped(err, code, message) {
+  if (err && typeof err === 'object' && typeof err.code === 'string' && err.code.startsWith('ENV_STATE_')) {
+    throw err;
+  }
+  const wrapped = new Error(`${message} (${errorMessage(err)})`, { cause: err });
+  wrapped.code = code;
+  throw wrapped;
+}
+
 function readKey(obj, key) {
+  if (!obj || typeof obj !== 'object') return undefined;
   try {
-    if (!obj || typeof obj !== 'object') return undefined;
     return hasOwnInternal(obj, key) ? obj[key] : undefined;
-  } catch {
-    return undefined;
+  } catch (err) {
+    rethrowTyped(err, 'ENV_STATE_HOST_READ_FAILED', `env-state: unreadable key "${key}"`);
   }
 }
 
@@ -194,22 +199,32 @@ const HOVER_POINTER_TRAP_KEYS = new Set([
 ]);
 
 function trapTaggedError(key, cause) {
-  const wrapped = new Error(cause instanceof Error ? cause.message : 'trap');
+  const wrapped = new Error(cause instanceof Error ? cause.message : 'trap', { cause });
   wrapped.trapKey = key;
-  wrapped.cause = cause;
+  wrapped.code = 'ENV_STATE_OPTION_TRAP';
   return wrapped;
 }
 
 function throwDeclaredTrap(err, entryLabel, typeNoun) {
-  if (err instanceof TypeError || err instanceof RangeError) throw err;
+  if (err instanceof TypeError || err instanceof RangeError) {
+    if (err.code === undefined) err.code = 'ENV_STATE_INVALID_INPUT';
+    throw err;
+  }
   const cause = err && typeof err === 'object' && 'cause' in err ? err.cause : err;
-  if (cause instanceof TypeError || cause instanceof RangeError) throw cause;
+  if (cause instanceof TypeError || cause instanceof RangeError) {
+    if (cause.code === undefined) cause.code = 'ENV_STATE_INVALID_INPUT';
+    throw cause;
+  }
   const key = err && typeof err === 'object' ? err.trapKey : undefined;
   const msg = cause instanceof Error ? cause.message : 'trap';
   if (key && HOVER_POINTER_TRAP_KEYS.has(key)) {
-    throw new RangeError(`${entryLabel}: unreadable hover/pointer (${msg})`);
+    const wrapped = new RangeError(`${entryLabel}: unreadable hover/pointer (${msg})`, { cause });
+    wrapped.code = 'ENV_STATE_OPTION_TRAP';
+    throw wrapped;
   }
-  throw new TypeError(`${entryLabel}: unreadable ${typeNoun} (${msg})`);
+  const wrapped = new TypeError(`${entryLabel}: unreadable ${typeNoun} (${msg})`, { cause });
+  wrapped.code = 'ENV_STATE_OPTION_TRAP';
+  throw wrapped;
 }
 
 // Base fail-closed semantics: every allowed key is probed through
@@ -410,20 +425,19 @@ function aspectValue(width, height) {
 
 function hasOwn(obj, key) {
   if (obj === null || obj === undefined || (typeof obj !== 'object' && typeof obj !== 'function')) return false;
-  try {
-    return hasOwnPropertyFn.call(obj, key);
-  } catch {
-    return false;
-  }
+  return hasOwnPropertyFn.call(obj, key);
 }
 
 function pickFirst(obj, keys) {
   if (!obj || typeof obj !== 'object') return undefined;
   for (const key of keys) {
-    if (!hasOwn(obj, key)) continue;
-    let v;
-    try { v = obj[key]; } catch { v = undefined; }
-    if (v !== undefined) return v;
+    try {
+      if (!hasOwn(obj, key)) continue;
+      const v = obj[key];
+      if (v !== undefined) return v;
+    } catch (err) {
+      rethrowTyped(err, 'ENV_STATE_HOST_READ_FAILED', `env-state: unreadable key "${key}"`);
+    }
   }
   return undefined;
 }
@@ -518,7 +532,7 @@ function readEnvFeature(env, feature) {
     if (typeof feature === 'string' && feature.startsWith('safe-area-inset-')) {
       const edge = feature.slice('safe-area-inset-'.length);
       if (SAFE_AREA_EDGES.includes(edge)) {
-        try { return readSafeAreaInset(target, edge); } catch { return 0; }
+        return readSafeAreaInset(target, edge);
       }
     }
     return undefined;
@@ -596,7 +610,7 @@ function readEnvFeature(env, feature) {
   if (typeof feature === 'string' && feature.startsWith('safe-area-inset-')) {
     const edge = feature.slice('safe-area-inset-'.length);
     if (SAFE_AREA_EDGES.includes(edge)) {
-      try { return readSafeAreaInset(target, edge); } catch { return 0; }
+      return readSafeAreaInset(target, edge);
     }
   }
   return undefined;
@@ -881,7 +895,11 @@ class EnvState {
       const state = this;
       for (const listener of Array.from(this._listeners)) {
         if (!this._listeners.has(listener)) continue;
-        try { listener(snapshot, mask, state); } catch { /* subscriber errors are isolated */ }
+        try {
+          listener(snapshot, mask, state);
+        } catch (err) {
+          rethrowTyped(err, 'ENV_STATE_SUBSCRIBER_FAILED', 'env-state: subscriber notification failed');
+        }
       }
     } finally {
       this._notifying = false;
@@ -995,6 +1013,11 @@ class EnvState {
     this._notify(mask);
   }
 
+  /**
+   * Subscribe to state changes. Listener exceptions are never swallowed:
+   * notification aborts, `_notifying` is reset in `finally`, and an Error with
+   * `code: 'ENV_STATE_SUBSCRIBER_FAILED'` and `cause` set is thrown.
+   */
   subscribe(listener) {
     if (typeof listener !== 'function') {
       throw new TypeError('subscribe: expected a listener function');
@@ -1957,13 +1980,9 @@ function coercibleQueryText(mqString) {
 
 function isSafeCompiledQuery(value) {
   if (!value || typeof value !== 'object') return false;
-  try {
-    return typeof value.evaluate === 'function'
-      && typeof value.mask === 'number'
-      && Number.isFinite(value.mask);
-  } catch {
-    return false;
-  }
+  return typeof value.evaluate === 'function'
+    && typeof value.mask === 'number'
+    && Number.isFinite(value.mask);
 }
 
 export function compileMediaQuery(mqString) {
@@ -1990,17 +2009,17 @@ export function evaluateMediaQuery(mqString, envState) {
     return mqString.some((q) => evaluateMediaQuery(q, envState));
   }
   const text = coercibleQueryText(mqString);
-  if (text === null) {
-    if (isSafeCompiledQuery(mqString)) {
-      try { return Boolean(mqString.evaluate(envState || {})); } catch { return false; }
-    }
-    return false;
-  }
   try {
+    if (text === null) {
+      if (isSafeCompiledQuery(mqString)) {
+        return Boolean(mqString.evaluate(envState || {}));
+      }
+      return false;
+    }
     const compiled = compileMediaQuery(mqString);
     return Boolean(compiled.evaluate(envState || {}));
-  } catch {
-    return false;
+  } catch (err) {
+    rethrowTyped(err, 'ENV_STATE_MEDIA_QUERY_EVAL_FAILED', 'evaluateMediaQuery: evaluation failed');
   }
 }
 
@@ -2030,7 +2049,9 @@ export function parseSafeAreaEnvName(envBody) {
  * @returns {{value:number|null, edge:string|null, name:string|null, fallback:string|null, known:boolean}|null}
  *   `null` only for non-string / non-object input or text that is not an
  *   `env()` call at all. Unknown variables resolve to `value: null` with
- *   `known: false` (fail-closed: callers drop the declaration).
+ *   `known: false` (fail-closed: callers drop the declaration). Throwing
+ *   descriptor getters propagate as an Error with
+ *   `code: 'ENV_STATE_SAFE_AREA_DESCRIPTOR_READ_FAILED'` and `cause` set.
  */
 export function resolveSafeAreaEnv(input, env) {
   let body = null;
@@ -2045,13 +2066,9 @@ export function resolveSafeAreaEnv(input, env) {
     let fallbackRaw;
     try {
       name = input.envName ?? input.name ?? input.raw;
-    } catch {
-      return null;
-    }
-    try {
       fallbackRaw = input.fallback;
-    } catch {
-      fallbackRaw = undefined;
+    } catch (err) {
+      rethrowTyped(err, 'ENV_STATE_SAFE_AREA_DESCRIPTOR_READ_FAILED', 'resolveSafeAreaEnv: descriptor getter failed');
     }
     if (typeof name !== 'string' || !name.trim()) return null;
     body = typeof name === 'string' && /^env\(/i.test(name.trim()) && name.trim().endsWith(')')
@@ -2097,7 +2114,9 @@ export function resolveSafeAreaEnv(input, env) {
  * their resolved pixel value before the math evaluator runs, so consumers
  * keep a single evaluation path. Returns `null` when the token is not a
  * resolvable length (unknown env variable without fallback, malformed math,
- * or a bare number other than 0-with-unit) — never a fabricated 0.
+ * or a bare number other than 0-with-unit) — never a fabricated 0. Exceptions
+ * thrown by `options.evaluateMath` or by its result getters propagate as an
+ * Error with `code: 'ENV_STATE_MATH_EVAL_FAILED'` and `cause` preserved.
  *
  * The optional `evaluateMath` hook is the caller's evaluator
  * `(text, ctx) => ({ value, unit } | null)`; when omitted, a minimal built-in
@@ -2141,8 +2160,8 @@ export function resolveSafeAreaLengthPx(text, env, options = {}) {
     let res;
     try {
       res = opts.evaluateMath(substituted, ctx);
-    } catch {
-      return null;
+    } catch (err) {
+      rethrowTyped(err, 'ENV_STATE_MATH_EVAL_FAILED', 'resolveSafeAreaLengthPx: evaluateMath hook failed');
     }
     if (!res || typeof res !== 'object') return null;
     let rawValue;
@@ -2150,8 +2169,8 @@ export function resolveSafeAreaLengthPx(text, env, options = {}) {
     try {
       rawValue = res.value;
       rawUnit = res.unit;
-    } catch {
-      return null;
+    } catch (err) {
+      rethrowTyped(err, 'ENV_STATE_MATH_EVAL_FAILED', 'resolveSafeAreaLengthPx: math result getter failed');
     }
     const value = typeof rawValue === 'number' && Number.isFinite(rawValue)
       ? rawValue
@@ -2441,35 +2460,27 @@ export function computeEnvMaskFromMediaQueries(mqList) {
   if (typeof mqList === 'string') {
     list = [mqList];
   } else if (Array.isArray(mqList) || (typeof mqList?.[Symbol.iterator] === 'function' && typeof mqList !== 'function')) {
-    try {
-      list = Array.from(mqList);
-    } catch {
-      return 0;
-    }
+    list = Array.from(mqList);
   } else {
     list = [mqList];
   }
   let mask = 0;
   for (const item of list) {
     if (item === null || item === undefined || item === '') continue;
-    let q;
-    if (typeof item === 'string') {
-      q = item;
-    } else if (isSafeCompiledQuery(item)) {
-      try { mask |= item.mask & ENV_ALL; } catch { /* ignore hostile compiled query */ }
-      continue;
-    } else {
-      try {
-        q = item.query ?? item.media ?? item.condition ?? '';
-      } catch {
-        q = '';
-      }
-    }
-    if (!q) continue;
     try {
+      let q;
+      if (typeof item === 'string') {
+        q = item;
+      } else if (isSafeCompiledQuery(item)) {
+        mask |= item.mask & ENV_ALL;
+        continue;
+      } else {
+        q = item.query ?? item.media ?? item.condition ?? '';
+      }
+      if (!q) continue;
       mask |= compileMediaQuery(q).mask;
-    } catch {
-      /* hostile query text contributes no bits */
+    } catch (err) {
+      rethrowTyped(err, 'ENV_STATE_MEDIA_MASK_FAILED', 'computeEnvMaskFromMediaQueries: query item failed');
     }
   }
   return mask & ENV_ALL;
