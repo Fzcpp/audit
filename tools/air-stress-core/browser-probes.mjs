@@ -209,6 +209,21 @@ export function buildInputLatencyArmExpression(arm, opts = {}) {
     var timer = null;
     var cleaned = false;
     var listenerAttached = false;
+    function baselineSnapshotText() {
+      try {
+        if (!isAuditArm) {
+          var doc = win.document || (typeof document !== 'undefined' ? document : null);
+          var el = doc && doc.getElementById ? doc.getElementById('stress-clicks') : null;
+          return el ? String(el.textContent || '') : null;
+        }
+        var rt = (win.__auditAdapter && Array.isArray(win.__auditAdapter.renderedText)) ? win.__auditAdapter.renderedText : [];
+        var parts = [];
+        for (var i = 0; i < rt.length; i++) {
+          parts.push(typeof rt[i] === 'string' ? rt[i] : (rt[i] && typeof rt[i].text === 'string' ? rt[i].text : ''));
+        }
+        return parts.join('\\u0001');
+      } catch (e) { return null; }
+    }
     var probe = {
       armed: true,
       active: true,
@@ -219,6 +234,7 @@ export function buildInputLatencyArmExpression(arm, opts = {}) {
       targetClicks: null,
       target: null,
       baseline: readClicks(),
+      baselineText: baselineSnapshotText(),
       polls: 0,
       _cleanup: null
     };
@@ -232,27 +248,50 @@ export function buildInputLatencyArmExpression(arm, opts = {}) {
       }
     }
     probe._cleanup = cleanup;
+    function finishTimeout() {
+      probe.hitMs = null;
+      probe.done = true;
+      probe.timeout = true;
+      probe.active = false;
+      cleanup();
+    }
     function beginWatch(t0) {
       if (probe.done || cleaned) return;
-      var cur = readClicks();
-      probe.targetClicks = cur;
-      probe.target = cur;
+      var baseline = probe.baseline;
+      var hasBaseline = typeof baseline === 'number' && isFinite(baseline);
       function check() {
         if (probe.done || cleaned) return;
         probe.polls += 1;
         var now = nowMs();
-        if (renderedHasC(cur)) {
+        if (now - t0 >= timeoutMs) { finishTimeout(); return; }
+        var cur = readClicks();
+        if (cur === null || typeof cur !== 'number' || !isFinite(cur)) {
+          timer = win.setTimeout(check, 16);
+          return;
+        }
+        if (hasBaseline) {
+          if (cur > baseline) {
+            probe.targetClicks = cur;
+            probe.target = cur;
+            if (renderedHasC(cur)) {
+              probe.hitMs = Math.max(0, now - t0);
+              probe.done = true;
+              probe.timeout = false;
+              probe.active = false;
+              cleanup();
+              return;
+            }
+          }
+          timer = win.setTimeout(check, 16);
+          return;
+        }
+        var snap = baselineSnapshotText();
+        if (probe.baselineText !== null && snap !== null && snap !== probe.baselineText) {
+          probe.targetClicks = cur;
+          probe.target = cur;
           probe.hitMs = Math.max(0, now - t0);
           probe.done = true;
           probe.timeout = false;
-          probe.active = false;
-          cleanup();
-          return;
-        }
-        if (now - t0 >= timeoutMs) {
-          probe.hitMs = null;
-          probe.done = true;
-          probe.timeout = true;
           probe.active = false;
           cleanup();
           return;

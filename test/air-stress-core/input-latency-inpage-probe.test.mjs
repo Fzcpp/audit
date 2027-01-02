@@ -274,3 +274,147 @@ test('arm + read expressions compile and arm returns synchronously with baseline
     sim.getProbe()._cleanup();
   }
 });
+
+
+
+function createMinimalWindowSim({ baseline = 5, renderText = 'C:5' } = {}) {
+  let now = 1000;
+  let nextId = 1;
+  const timers = new Map();
+  const winListeners = [];
+  const clicksEl = { textContent: renderText };
+  const sandbox = {
+    performance: { now: () => now },
+    setTimeout: (fn, delay) => {
+      const id = nextId++;
+      timers.set(id, { id, at: now + Math.max(0, Number(delay) || 0), fn });
+      return id;
+    },
+    clearTimeout: (id) => { timers.delete(id); },
+    Promise,
+    JSON,
+    Number,
+    String,
+    Math,
+    Array,
+    isFinite,
+    parseInt,
+  };
+  const win = {
+    setTimeout: sandbox.setTimeout,
+    clearTimeout: sandbox.clearTimeout,
+    addEventListener(type, fn) { if (type === 'click') winListeners.push(fn); },
+    removeEventListener(type, fn) {
+      if (type !== 'click') return;
+      const i = winListeners.indexOf(fn);
+      if (i >= 0) winListeners.splice(i, 1);
+    },
+    __stressBridge: { ready: true, clicks: baseline, clicksText: renderText },
+    __stressState: { clicks: baseline },
+    __auditAdapter: { ready: true, renderedText: [{ text: renderText }] },
+  };
+  sandbox.window = win;
+  sandbox.document = { getElementById: (id) => (id === 'stress-clicks' ? clicksEl : null) };
+  sandbox.globalThis = sandbox;
+  win.performance = sandbox.performance;
+  win.document = sandbox.document;
+  const context = vm.createContext(sandbox);
+
+  const advance = (ms) => {
+    const target = now + ms;
+    for (;;) {
+      let next = null;
+      for (const e of timers.values()) {
+        if (e.at <= target && (next === null || e.at < next.at || (e.at === next.at && e.id < next.id))) next = e;
+      }
+      if (!next) break;
+      timers.delete(next.id);
+      now = next.at;
+      next.fn();
+    }
+    now = target;
+  };
+  const flush = async () => { for (let i = 0; i < 20; i += 1) await Promise.resolve(); };
+  const fireClick = () => {
+    const ev = { type: 'click', timeStamp: now, bubbles: true };
+    for (const fn of winListeners.slice()) fn(ev);
+  };
+  const runExprToPromise = (expr) => {
+    const p = vm.runInContext(expr, context);
+    let settled = false;
+    p.then(() => { settled = true; }, () => { settled = true; });
+    return {
+      advanceUntilSettled: async (maxMs = 5000) => {
+        const startWall = Date.now();
+        let simMs = 0;
+        while (!settled && Date.now() - startWall < maxMs) {
+          advance(25);
+          simMs += 25;
+          await flush();
+          if (simMs > maxMs * 2) break;
+        }
+        return await p;
+      },
+    };
+  };
+  return { context, advance, flush, fireClick, runExprToPromise, getWin: () => win, getClicksEl: () => clicksEl };
+}
+
+test('P1-1 negative: baseline=5, window click without incrementing clicks -> inputToVisualMs null & timeout true (never 0)', async () => {
+  for (const arm of ['audit', 'orig']) {
+    const s = createMinimalWindowSim({ baseline: 5, renderText: 'C:5' });
+    const armed = vm.runInContext(buildInputLatencyArmExpression(arm, { timeoutMs: 300 }), s.context);
+    assert.deepEqual({ ...armed }, { armed: true, baseline: 5 });
+    assert.equal(s.getWin().__ilProbe.baseline, 5);
+
+    const pending = s.runExprToPromise(buildInputLatencyReadExpression({ readTimeoutMs: 600 }));
+    s.fireClick();
+    await s.flush();
+    s.advance(0);
+    await s.flush();
+    s.advance(50);
+    const out = await pending.advanceUntilSettled(2000);
+    assert.equal(out.inputToVisualMs, null, JSON.stringify(out));
+    assert.notEqual(out.inputToVisualMs, 0);
+    assert.equal(out.hitMs, null);
+    assert.equal(out.timeout, true);
+    assert.equal(out.targetClicks, null);
+  }
+});
+
+test('P1-1 positive: click then ~50ms delayed counter 5->6 and rendered C:6 produces real non-null latency', async () => {
+  for (const arm of ['audit', 'orig']) {
+    const s = createMinimalWindowSim({ baseline: 5, renderText: 'C:5' });
+    const armed = vm.runInContext(buildInputLatencyArmExpression(arm, { timeoutMs: 2000 }), s.context);
+    assert.equal(armed.baseline, 5);
+
+    s.getWin().addEventListener('click', () => {
+      s.context.setTimeout(() => {
+        const next = 6;
+        s.getWin().__stressBridge.clicks = next;
+        s.getWin().__stressBridge.clicksText = 'C:' + next;
+        s.getWin().__stressState.clicks = next;
+        s.getClicksEl().textContent = 'C:' + next;
+        s.getWin().__auditAdapter.renderedText = [{ text: 'C:' + next }];
+      }, 50);
+    }, false);
+
+    const readPromise = vm.runInContext(buildInputLatencyReadExpression({ readTimeoutMs: 1000 }), s.context);
+    s.fireClick();
+    await s.flush();
+    s.advance(0);
+    await s.flush();
+    let settled = false;
+    readPromise.then(() => { settled = true; }, () => { settled = true; });
+    const startWall = Date.now();
+    while (!settled && Date.now() - startWall < 2000) {
+      s.advance(16);
+      await s.flush();
+    }
+    const out = await readPromise;
+    assert.equal(out.inputToVisualMs !== null && Number.isFinite(out.inputToVisualMs), true, JSON.stringify(out));
+    assert.ok(out.inputToVisualMs >= 45 && out.inputToVisualMs <= 90, `expected ~50ms latency, got ${out.inputToVisualMs}`);
+    assert.equal(out.targetClicks, 6);
+    assert.equal(out.timeout, false);
+  }
+});
