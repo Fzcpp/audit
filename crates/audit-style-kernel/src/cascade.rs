@@ -2016,38 +2016,59 @@ fn is_non_inherit_safe_prop(prop: &str) -> bool {
     )
 }
 
-/// Conservative rule-table query: any attribute selector means inline-style
-/// changes could participate in attribute matching (e.g. `[style*=...]`), so
-/// inline edits propagate instead of being treated as non-inherited-safe.
+/// Conservative rule-table query: only `[style]` (or namespaced `|style`)
+/// attribute selectors read the style attribute string directly rather than
+/// ordinary `attrs` (which `stable_parent_fingerprints` already hashes).
 pub(crate) fn rule_table_has_attr_selector(table: &RuleTable) -> bool {
-    table
-        .simples
+    table.simples.iter().any(|s| match s {
+        crate::apr1::Simple::Attr { name, .. } => {
+            let n = table.string_lossy(*name).to_ascii_lowercase();
+            n == "style" || n.ends_with("|style")
+        }
+        _ => false,
+    })
+}
+
+fn value_is_exact_inherit(v: &str) -> bool {
+    trim_ws(v).eq_ignore_ascii_case("inherit")
+}
+
+fn decl_forces_wide_inherit_fallback(prop: &str, raw_value: &str, important: bool) -> bool {
+    let norm = normalize_property_name(prop);
+    if norm == "all" {
+        return true;
+    }
+    if !longhands_of(&norm)
         .iter()
-        .any(|s| matches!(s, crate::apr1::Simple::Attr { .. }))
+        .any(|lp| is_non_inherit_safe_prop(lp))
+    {
+        return false;
+    }
+    let (val, _) = split_important(raw_value, important);
+    value_is_exact_inherit(&val)
 }
 
-fn value_has_wide_keyword(v: &str) -> bool {
-    let low = v.to_ascii_lowercase();
-    low.contains("inherit") || low.contains("revert") || low.contains("unset")
-}
-
-/// CSS-wide keyword / `all` declarations in any rule or inline declaration
-/// read a parent's computed value (e.g. `margin-top: inherit`), which couples
-/// non-inherited computed values to the ancestor chain. When present the
-/// dirty path falls back to the full resolve so propagation stays exact.
+/// `all` declarations or exact `inherit` on a non-inherited-safe property (or a
+/// shorthand expanding to one) can couple a child's non-inherited value to its
+/// parent's computed value (e.g. `margin-top: inherit`). Inherited-property
+/// `inherit` (like `font: inherit` / `color: inherit`) already propagates via
+/// the parent's `stable_fp`, and `unset`/`revert` on non-inherited properties
+/// resolve to initial/cascade values rather than the parent's computed value.
 fn has_wide_inherit_declarations(table: &RuleTable, tree: &Tree) -> bool {
     for node in &tree.nodes {
-        for (p, v, _) in &node.inline {
-            if normalize_property_name(p) == "all" || value_has_wide_keyword(v) {
+        for (p, v, imp) in &node.inline {
+            if decl_forces_wide_inherit_fallback(p, v, *imp) {
                 return true;
             }
         }
     }
     for rule in &table.rules {
         for d in &rule.decls {
-            if normalize_property_name(&table.string_lossy(d.prop)) == "all"
-                || value_has_wide_keyword(&table.string_lossy(d.value))
-            {
+            if decl_forces_wide_inherit_fallback(
+                &table.string_lossy(d.prop),
+                &table.string_lossy(d.value),
+                d.important,
+            ) {
                 return true;
             }
         }
@@ -2092,7 +2113,7 @@ pub(crate) fn stable_parent_fingerprints(tree: &Tree, has_attr_selector: bool) -
                     && norm != "all"
                     && is_non_inherit_safe_prop(&norm)
                     && !is_inherited_prop(&norm)
-                    && !value_has_wide_keyword(&val)
+                    && !value_is_exact_inherit(&val)
                     && !val.to_ascii_lowercase().contains("var(")
                     && !val.to_ascii_lowercase().contains("env(")
             });
@@ -5040,5 +5061,226 @@ mod tests {
             2.0f32.to_bits(),
             "border-style: none; border-width: 2px keeps the explicit width"
         );
+    }
+
+    fn m971_compound_rule(
+        tag: u8,
+        name: &str,
+        extra: Option<(&str, u8)>,
+        decls: &[(&str, &str)],
+        order: f64,
+    ) -> Vec<u8> {
+        let mut w = Vec::new();
+        w.push(1);
+        enc_spec(&mut w, [0, 2, 0]);
+        enc_str(&mut w, "div.m971-fixture[data-selector=\"long-enough-selector-text\"]");
+        w.extend_from_slice(&1u32.to_le_bytes());
+        w.push(2);
+        enc_spec(&mut w, [0, 2, 0]);
+        w.push(0);
+        w.extend_from_slice(&1u32.to_le_bytes());
+        w.push(3);
+        enc_spec(&mut w, [0, 2, 0]);
+        w.push(0);
+        w.extend_from_slice(&1u32.to_le_bytes());
+        w.push(tag);
+        enc_spec(&mut w, [0, 1, 0]);
+        enc_str(&mut w, name);
+        if tag == 8 {
+            let (val, op) = extra.unwrap_or(("", 0));
+            w.push(op);
+            if op != 0 {
+                w.push(1);
+                enc_str(&mut w, val);
+            } else {
+                w.push(0);
+            }
+            w.push(0);
+        }
+        w.extend_from_slice(&0u32.to_le_bytes());
+        w.extend_from_slice(&(decls.len() as u32).to_le_bytes());
+        for (prop, value) in decls {
+            enc_str(&mut w, prop);
+            enc_str(&mut w, value);
+            w.push(0);
+        }
+        w.push(0);
+        enc_spec(&mut w, [0, 2, 0]);
+        w.extend_from_slice(&order.to_le_bytes());
+        w.push(0);
+        w.push(0);
+        w.push(0);
+        w
+    }
+
+    fn m971_attr_rule(attr_name: &str, prop: &str, val: &str, order: f64) -> Vec<u8> {
+        m971_compound_rule(8, attr_name, Some(("on", 1)), &[(prop, val)], order)
+    }
+
+    fn m971_cache(table: &RuleTable, tree: &Tree) -> ResolveCache {
+        let (_, matched, entries) = resolve_all_full(table, tree);
+        ResolveCache {
+            header: header_key(tree),
+            node_fp: node_fingerprints(tree),
+            stable_fp: stable_parent_fingerprints(tree, rule_table_has_attr_selector(table)),
+            matched,
+            entries,
+        }
+    }
+
+    fn m971_inline_tree(
+        parent_inline: Vec<(&str, &str, bool)>,
+        child_inline: Vec<(&str, &str, bool)>,
+        data_k: &str,
+        attrs_parent: &[(&str, &str)],
+    ) -> Vec<u8> {
+        let mut p_attrs = vec![("data-k", data_k)];
+        for (k, v) in attrs_parent {
+            p_attrs.push((k, v));
+        }
+        let flags = TREE_FLAG_UA_DEFAULTS
+            | TREE_FLAG_SCHEMA_REV1
+            | TREE_FLAG_SCHEMA_REV2
+            | TREE_FLAG_SCHEMA_REV3;
+        crate::tree::encode_tree_with_context_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            flags,
+            None,
+            None,
+            &[
+                (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "p", "p", p_attrs, parent_inline),
+                (1, KIND_ELEMENT, 0, 0, "DIV", "", "c", vec![], child_inline.clone()),
+                (2, KIND_ELEMENT, 0, 0, "SPAN", "", "leaf", vec![], child_inline),
+            ],
+            &[],
+        )
+    }
+
+    #[test]
+    fn m971_rule_table_attr_selector_only_matches_style() {
+        let t1 = table(&[
+            m971_attr_rule("data-k", "color", "#111111", 0.0),
+            m971_compound_rule(8, "type", None, &[("color", "#222222")], 1.0),
+        ]);
+        assert!(!rule_table_has_attr_selector(&t1), "[data-k]/[type] must not gate inline mode");
+
+        for name in ["style", "STYLE", "Style", "svg|style", "ns|STYLE"] {
+            let t2 = table(&[m971_attr_rule(name, "color", "#111111", 0.0)]);
+            assert!(rule_table_has_attr_selector(&t2), "{name} must match style attr selector");
+        }
+        for name in ["data-style", "mystyle", "|data-style"] {
+            let t3 = table(&[m971_attr_rule(name, "color", "#111111", 0.0)]);
+            assert!(!rule_table_has_attr_selector(&t3), "{name} must not match style attr selector");
+        }
+    }
+
+    #[test]
+    fn m971_exact_inherit_guard_narrowing() {
+        assert!(decl_forces_wide_inherit_fallback("all", "10px", false));
+        assert!(decl_forces_wide_inherit_fallback("margin", " inherit ", false));
+        assert!(decl_forces_wide_inherit_fallback("MARGIN-TOP", "INHERIT !important", false));
+        assert!(decl_forces_wide_inherit_fallback("margin-left", "inherit", true));
+        assert!(!decl_forces_wide_inherit_fallback("margin-top", "unset", false));
+        assert!(!decl_forces_wide_inherit_fallback("margin-top", "revert", false));
+        assert!(!decl_forces_wide_inherit_fallback("margin-top", "revert-layer", false));
+        assert!(!decl_forces_wide_inherit_fallback("margin-top", "var(--m, inherit)", false));
+        assert!(!decl_forces_wide_inherit_fallback("font", "inherit", false));
+        assert!(!decl_forces_wide_inherit_fallback("color", "inherit", false));
+        assert!(!decl_forces_wide_inherit_fallback("color", "unset", false));
+        assert!(!decl_forces_wide_inherit_fallback("--custom", "inherit", false));
+        assert!(!decl_forces_wide_inherit_fallback("content", "\"inherit\"", false));
+    }
+
+    #[test]
+    fn m971_dirty_scope_with_data_attr_and_font_color_inherit_rules() {
+        let rules = table(&[
+            m971_attr_rule("data-k", "color", "#ff0000", 0.0),
+            class_rule("c", &[("font", "inherit"), ("color", "inherit"), ("margin", "2px")], 1.0),
+        ]);
+        assert!(!rule_table_has_attr_selector(&rules));
+        assert!(!has_wide_inherit_declarations(&rules, &decode_tree(&m971_inline_tree(
+            vec![("margin-top", "10px", false)], vec![], "off", &[]
+        )).unwrap()));
+
+        // Parent margin edit (inline): child computed entries are reused (not re-resolved).
+        let t1 = decode_tree(&m971_inline_tree(vec![("margin-top", "10px", false)], vec![], "off", &[])).unwrap();
+        let t2 = decode_tree(&m971_inline_tree(vec![("margin-top", "24px", false)], vec![], "off", &[])).unwrap();
+        assert_eq!(rule_table_has_attr_selector(&rules), false);
+        assert_eq!(
+            stable_parent_fingerprints(&t1, rule_table_has_attr_selector(&rules)),
+            stable_parent_fingerprints(&t2, rule_table_has_attr_selector(&rules)),
+        );
+        let (_, _, base_entries) = resolve_all_full(&rules, &t1);
+        let cache = m971_cache(&rules, &t1);
+        let (out_inc, _, entries_inc) = resolve_dirty_with_cache(&rules, &t2, cache, &[1]).expect("dirty path");
+        let (out_full, _, entries_full) = resolve_all_full(&rules, &t2);
+        assert_eq!(out_inc.records, out_full.records);
+        assert_eq!(out_inc.side_tables, out_full.side_tables);
+        for i in 2..t2.nodes.len() {
+            assert_eq!(
+                format!("{:?}", entries_inc[i].as_ref().unwrap().effective),
+                format!("{:?}", base_entries[i].as_ref().unwrap().effective),
+                "child {i} entry not re-resolved on parent margin-only edit"
+            );
+            assert_eq!(
+                format!("{:?}", entries_inc[i].as_ref().unwrap().effective),
+                format!("{:?}", entries_full[i].as_ref().unwrap().effective),
+                "child {i} entry must match full resolve"
+            );
+        }
+
+        // Rule with margin: inherit present forces full fallback even on parent inline edit.
+        let rules_inh = table(&[
+            m971_attr_rule("data-k", "color", "#ff0000", 0.0),
+            class_rule("c", &[("margin", "inherit")], 1.0),
+        ]);
+        let cache_inh = m971_cache(&rules_inh, &t1);
+        assert!(resolve_dirty_with_cache(&rules_inh, &t2, cache_inh, &[1]).is_none());
+
+        // Child inline margin: inherit or margin-top: INHERIT !important falls back to full.
+        for val in ["inherit", "INHERIT !important"] {
+            let c_inh = decode_tree(&m971_inline_tree(
+                vec![("margin-top", "24px", false)],
+                vec![("margin-top", val, false)],
+                "off",
+                &[],
+            )).unwrap();
+            let c_cache = m971_cache(&rules, &c_inh);
+            assert!(resolve_dirty_with_cache(&rules, &c_inh, c_cache, &[2]).is_none());
+        }
+
+        // content: "inherit" and content: "unset" strings do NOT trigger full fallback.
+        let rules_str = table(&[
+            m971_attr_rule("data-k", "color", "#ff0000", 0.0),
+            class_rule("c", &[("content", "\"inherit unset\""), ("font", "inherit"), ("color", "inherit")], 1.0),
+        ]);
+        assert!(!has_wide_inherit_declarations(&rules_str, &t2));
+        let cache_str = m971_cache(&rules_str, &t1);
+        assert!(resolve_dirty_with_cache(&rules_str, &t2, cache_str, &[1]).is_some());
+
+        // [style*=margin] selector presence must keep inline declarations in stable_fp.
+        let rules_style_attr = table(&[
+            m971_compound_rule(8, "style", Some(("margin", 6)), &[("color", "#00ff00")], 0.0),
+        ]);
+        assert!(rule_table_has_attr_selector(&rules_style_attr));
+        assert_ne!(
+            stable_parent_fingerprints(&t1, rule_table_has_attr_selector(&rules_style_attr)),
+            stable_parent_fingerprints(&t2, rule_table_has_attr_selector(&rules_style_attr)),
+        );
+
+        // [data-k] selector on parent still propagates when data-k attribute itself changes:
+        // attrs are hashed in stable_parent_fingerprints, so child's [data-k] match updates.
+        let t3 = decode_tree(&m971_inline_tree(
+            vec![("margin-top", "10px", false)], vec![], "on", &[]
+        )).unwrap();
+        let cache3 = m971_cache(&rules, &t1);
+        let (out_inc3, _, _) = resolve_dirty_with_cache(&rules, &t3, cache3, &[1]).expect("dirty path");
+        let (out_full3, _, _) = resolve_all_full(&rules, &t3);
+        assert_eq!(out_inc3.records, out_full3.records);
+        assert_eq!(out_inc3.side_tables, out_full3.side_tables);
+        assert_ne!(out_inc3.records[2], resolve_all_full(&rules, &t1).0.records[2], "child [data-k] must re-resolve via ancestor");
     }
 }
