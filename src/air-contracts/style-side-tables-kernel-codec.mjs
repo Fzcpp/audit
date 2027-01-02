@@ -162,32 +162,40 @@ function sstError(message, details = {}) {
   return new StyleKernelError(`style kernel SST1 side tables invalid: ${message}`, STYLE_KERNEL_ERROR.SST1_INVALID, details);
 }
 
-const SIDE_CODEC_MEMO_CONTENT_LIMIT = 16;
+const SIDE_CODEC_MEMO_CONTENT_LIMIT = 64;
 
 const sideCodecMemoByContent = new Map();
 
-let sideCodecMemoEntryCount = 0;
-
-let sideCodecMemoTick = 0;
+const sideCodecMemoFifo = [];
 
 const SIDE_CODEC_FREEZE_DONE = new WeakSet();
 
-function freezeSideCodecTemplate(value, visited) {
+function freezeSideCodecTemplate(value) {
   if (value === null || typeof value !== 'object') return value;
-  const seen = visited === undefined ? new WeakSet() : visited;
-  if (seen.has(value)) return value;
-  seen.add(value);
   if (SIDE_CODEC_FREEZE_DONE.has(value)) return value;
-  if (!Object.isFrozen(value)) Object.freeze(value);
+  const seen = new Set();
+  freezeSideCodecWalk(value, seen);
+  for (const node of seen) SIDE_CODEC_FREEZE_DONE.add(node);
+  return value;
+}
+
+function freezeSideCodecWalk(value, seen) {
+  if (SIDE_CODEC_FREEZE_DONE.has(value) || seen.has(value)) return;
+  seen.add(value);
+  Object.freeze(value);
   if (Array.isArray(value)) {
     const length = value.length;
-    for (let i = 0; i < length; i += 1) freezeSideCodecTemplate(value[i], seen);
+    for (let i = 0; i < length; i += 1) {
+      const child = value[i];
+      if (child !== null && typeof child === 'object') freezeSideCodecWalk(child, seen);
+    }
   } else {
     const keys = Object.keys(value);
-    for (let i = 0; i < keys.length; i += 1) freezeSideCodecTemplate(value[keys[i]], seen);
+    for (let i = 0; i < keys.length; i += 1) {
+      const child = value[keys[i]];
+      if (child !== null && typeof child === 'object') freezeSideCodecWalk(child, seen);
+    }
   }
-  SIDE_CODEC_FREEZE_DONE.add(value);
-  return value;
 }
 
 function sideCodecHashBytes(bytes) {
@@ -311,38 +319,27 @@ function memoizeSideCodec(kind, input, variant, compute, clone) {
         && cached.byteLength === byteLength
         && sideCodecBytesEqual(cached.bytes, input)
       ) {
-        cached.lastUsed = ++sideCodecMemoTick;
         return clone(cached.value);
       }
     }
   }
   const value = compute();
   freezeSideCodecTemplate(value);
-  const now = ++sideCodecMemoTick;
-  const newEntry = { kind, variant, hash, byteLength, bytes: input.slice(), value, lastUsed: now };
+  const newEntry = { contentKey, kind, variant, hash, byteLength, bytes: input.slice(), value };
   if (bucket !== undefined) {
     bucket.push(newEntry);
   } else {
     sideCodecMemoByContent.set(contentKey, [newEntry]);
   }
-  sideCodecMemoEntryCount += 1;
-  while (sideCodecMemoEntryCount > SIDE_CODEC_MEMO_CONTENT_LIMIT) {
-    let oldestBucketKey;
-    let oldestEntryIndex = -1;
-    let oldestTick = Infinity;
-    for (const [key, list] of sideCodecMemoByContent) {
-      for (let i = 0; i < list.length; i += 1) {
-        if (list[i].lastUsed < oldestTick) {
-          oldestTick = list[i].lastUsed;
-          oldestBucketKey = key;
-          oldestEntryIndex = i;
-        }
-      }
-    }
-    const oldestList = sideCodecMemoByContent.get(oldestBucketKey);
-    oldestList.splice(oldestEntryIndex, 1);
-    if (oldestList.length === 0) sideCodecMemoByContent.delete(oldestBucketKey);
-    sideCodecMemoEntryCount -= 1;
+  sideCodecMemoFifo.push(newEntry);
+  while (sideCodecMemoFifo.length > SIDE_CODEC_MEMO_CONTENT_LIMIT) {
+    const oldest = sideCodecMemoFifo.shift();
+    const oldestList = sideCodecMemoByContent.get(oldest.contentKey);
+    if (oldestList === undefined) continue;
+    const index = oldestList.indexOf(oldest);
+    if (index === -1) continue;
+    oldestList.splice(index, 1);
+    if (oldestList.length === 0) sideCodecMemoByContent.delete(oldest.contentKey);
   }
   return clone(value);
 }
