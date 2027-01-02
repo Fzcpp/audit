@@ -1579,9 +1579,25 @@ const MARGIN_SIDE_ALIASES = Object.freeze({
   'block-start': 'top', 'block-end': 'bottom', 'inline-start': 'left', 'inline-end': 'right',
 });
 
+const MARGIN_SIDE_EXACT = new Map([
+  ['top', 'top'], ['mt', 'top'], ['marginTop', 'top'], ['margin-top', 'top'],
+  ['right', 'right'], ['mr', 'right'], ['marginRight', 'right'], ['margin-right', 'right'],
+  ['bottom', 'bottom'], ['mb', 'bottom'], ['marginBottom', 'bottom'], ['margin-bottom', 'bottom'],
+  ['left', 'left'], ['ml', 'left'], ['marginLeft', 'left'], ['margin-left', 'left'],
+  ['block-start', 'top'], ['block-end', 'bottom'], ['inline-start', 'left'], ['inline-end', 'right'],
+]);
+const MARGIN_GP_PROPS = Object.freeze(['margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left']);
+const MARGIN_GP_SIDES = Object.freeze(['', 'top', 'right', 'bottom', 'left']);
+const MARGIN_NON_WS_RE = /\S/;
+
 function marginSideFromKey(key) {
   if (typeof key !== 'string') return null;
   return MARGIN_SIDE_ALIASES[key.trim().toLowerCase()] || null;
+}
+
+function marginSideFast(key) {
+  const hit = MARGIN_SIDE_EXACT.get(key);
+  return hit !== undefined ? hit : marginSideFromKey(key);
 }
 
 function isAutoMarker(v) {
@@ -1595,23 +1611,27 @@ function isAutoMarker(v) {
   return false;
 }
 
-function applyShorthandAutoTokens(tokens, out, tokenIsAuto) {
-  const vals = tokens.map((t) => tokenIsAuto(t));
-  if (vals.length === 1) {
-    if (vals[0]) { out.top = true; out.right = true; out.bottom = true; out.left = true; }
-  } else if (vals.length === 2) {
-    if (vals[0]) { out.top = true; out.bottom = true; }
-    if (vals[1]) { out.left = true; out.right = true; }
-  } else if (vals.length === 3) {
-    if (vals[0]) out.top = true;
-    if (vals[1]) { out.left = true; out.right = true; }
-    if (vals[2]) out.bottom = true;
-  } else if (vals.length >= 4) {
-    if (vals[0]) out.top = true;
-    if (vals[1]) out.right = true;
-    if (vals[2]) out.bottom = true;
-    if (vals[3]) out.left = true;
+function applyShorthandAutoTokens(tokens, out, tokenIsAuto, maxLen = 4) {
+  const n = tokens.length < maxLen ? tokens.length : maxLen;
+  if (n === 1) {
+    if (tokenIsAuto(tokens[0])) { out.top = true; out.right = true; out.bottom = true; out.left = true; }
+  } else if (n === 2) {
+    if (tokenIsAuto(tokens[0])) { out.top = true; out.bottom = true; }
+    if (tokenIsAuto(tokens[1])) { out.left = true; out.right = true; }
+  } else if (n === 3) {
+    if (tokenIsAuto(tokens[0])) out.top = true;
+    if (tokenIsAuto(tokens[1])) { out.left = true; out.right = true; }
+    if (tokenIsAuto(tokens[2])) out.bottom = true;
+  } else if (n >= 4) {
+    if (tokenIsAuto(tokens[0])) out.top = true;
+    if (tokenIsAuto(tokens[1])) out.right = true;
+    if (tokenIsAuto(tokens[2])) out.bottom = true;
+    if (tokenIsAuto(tokens[3])) out.left = true;
   }
+}
+
+function isAutoShorthandToken(t) {
+  return String(t).trim().toLowerCase() === 'auto';
 }
 
 function parseMarginAutoString(raw, out) {
@@ -1620,16 +1640,29 @@ function parseMarginAutoString(raw, out) {
   if (!s) return;
   s = s.replace(/!important\s*$/i, '').trim();
   if (!s) return;
-  const parts = s.split(/[,\s]+/).filter(Boolean);
-  if (!parts.length) return;
-  const sideNames = parts.map((p) => marginSideFromKey(p.replace(/^-/, '')));
-  const hasAutoWord = parts.some((p) => p.toLowerCase() === 'auto');
-  if (!hasAutoWord && sideNames.every((s) => s !== null)) {
-    for (let i = 0; i < sideNames.length; i += 1) out[sideNames[i]] = true;
+  const rawParts = s.split(/[,\s]+/);
+  const parts = [];
+  for (let i = 0; i < rawParts.length; i += 1) {
+    if (rawParts[i]) parts.push(rawParts[i]);
+  }
+  const n = parts.length;
+  if (n === 0) return;
+  let hasAutoWord = false;
+  let allSides = true;
+  const sideNames = new Array(n);
+  for (let i = 0; i < n; i += 1) {
+    const p = parts[i];
+    if (!hasAutoWord && p.toLowerCase() === 'auto') hasAutoWord = true;
+    const side = marginSideFromKey(p.charCodeAt(0) === 45 ? p.slice(1) : p);
+    sideNames[i] = side;
+    if (side === null) allSides = false;
+  }
+  if (!hasAutoWord && allSides) {
+    for (let i = 0; i < n; i += 1) out[sideNames[i]] = true;
     return;
   }
-  if (parts.length <= 4) {
-    applyShorthandAutoTokens(parts, out, (t) => String(t).trim().toLowerCase() === 'auto');
+  if (n <= 4) {
+    applyShorthandAutoTokens(parts, out, isAutoShorthandToken);
   }
 }
 
@@ -1661,6 +1694,20 @@ function parseStyleTextMargins(text, out) {
   }
 }
 
+function readMarginAutoKey(source, key, out) {
+  const c0 = key.charCodeAt(0);
+  if (c0 >= 48 && c0 <= 57) return;
+  if (key === 'margin' || key === 'marginAll') {
+    const v = readStyleFieldValue(source, key);
+    if (typeof v === 'string') parseMarginAutoString(v, out);
+    else if (Array.isArray(v)) applyShorthandAutoTokens(v, out, isAutoMarker, 4);
+    return;
+  }
+  const side = marginSideFast(key);
+  if (!side) return;
+  if (isAutoMarker(readStyleFieldValue(source, key))) out[side] = true;
+}
+
 function readMarginAutoFromStyleFields(source, out) {
   if (source == null) return;
   if (typeof source === 'string') { parseStyleTextMargins(source, out); return; }
@@ -1669,31 +1716,18 @@ function readMarginAutoFromStyleFields(source, out) {
   if (typeof cssText === 'string') parseStyleTextMargins(cssText, out);
   const getProp = readStyleFieldValue(source, 'getPropertyValue');
   if (typeof getProp === 'function') {
-    const props = ['margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left'];
-    for (let i = 0; i < props.length; i += 1) {
+    for (let i = 0; i < 5; i += 1) {
       let val;
-      try { val = getProp.call(source, props[i]); } catch (_getError) { val = undefined; }
-      if (typeof val !== 'string' || !val.trim()) continue;
-      if (props[i] === 'margin') parseMarginAutoString(val, out);
-      else {
-        const side = marginSideFromKey(props[i]);
-        if (side && isAutoMarker(val)) out[side] = true;
-      }
+      try { val = getProp.call(source, MARGIN_GP_PROPS[i]); } catch (_getError) { val = undefined; }
+      if (typeof val !== 'string' || !MARGIN_NON_WS_RE.test(val)) continue;
+      if (i === 0) parseMarginAutoString(val, out);
+      else if (isAutoMarker(val)) out[MARGIN_GP_SIDES[i]] = true;
     }
   }
   let keys = [];
   try { keys = Object.keys(source); } catch (_keysError) { keys = []; }
   for (let i = 0; i < keys.length; i += 1) {
-    const key = keys[i];
-    if (key === 'margin' || key === 'marginAll') {
-      const v = readStyleFieldValue(source, key);
-      if (typeof v === 'string') parseMarginAutoString(v, out);
-      else if (Array.isArray(v)) applyShorthandAutoTokens(v.slice(0, 4), out, isAutoMarker);
-      continue;
-    }
-    const side = marginSideFromKey(key);
-    if (!side) continue;
-    if (isAutoMarker(readStyleFieldValue(source, key))) out[side] = true;
+    readMarginAutoKey(source, keys[i], out);
   }
   const marginsObj = readStyleFieldValue(source, 'margins');
   if (marginsObj && typeof marginsObj === 'object' && marginsObj !== source) {
@@ -1709,16 +1743,18 @@ function mergeMarginAutoSides(out, sides) {
   if (sides.left) out.left = true;
 }
 
-const MARGIN_SLOT_ROWS = Object.freeze(['top', 'right', 'bottom', 'left']);
 const MARGIN_SLOT_UNIT_WORDS = Object.freeze([V2W.MARGIN_TOP_UNIT, V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_LEFT_UNIT]);
 const MARGIN_SLOT_VALUE_WORDS = Object.freeze([V2W.MARGIN_TOP_VALUE, V2W.MARGIN_RIGHT_VALUE, V2W.MARGIN_BOTTOM_VALUE, V2W.MARGIN_LEFT_VALUE]);
 
 const CLEAN_VERTICAL_ALIGN_MEMO = new Map();
+const TRIM_OR_IMPORTANT_EDGE_RE = /^\s|\s$|!/;
 function cleanVerticalAlignString(raw) {
-  if (typeof raw !== 'string') return '';
+  if (typeof raw !== 'string' || raw.length === 0) return '';
   const hit = CLEAN_VERTICAL_ALIGN_MEMO.get(raw);
   if (hit !== undefined) return hit;
-  const cleaned = raw.trim().replace(/\s*!important\s*$/i, '').trim();
+  const cleaned = TRIM_OR_IMPORTANT_EDGE_RE.test(raw)
+    ? raw.trim().replace(/\s*!important\s*$/i, '').trim()
+    : raw;
   if (CLEAN_VERTICAL_ALIGN_MEMO.size >= 512) CLEAN_VERTICAL_ALIGN_MEMO.clear();
   CLEAN_VERTICAL_ALIGN_MEMO.set(raw, cleaned);
   return cleaned;
@@ -1738,18 +1774,24 @@ function normalizeVerticalAlignValue(raw) {
   return resolved;
 }
 
+const VA_DECL_MEMO = new Map();
 function verticalAlignFromDeclarations(text) {
   if (typeof text !== 'string' || !text) return null;
+  const memoHit = VA_DECL_MEMO.get(text);
+  if (memoHit !== undefined) return memoHit;
   const decls = text.split(';');
   let found = null;
   for (let i = 0; i < decls.length; i += 1) {
-    const idx = decls[i].indexOf(':');
+    const decl = decls[i];
+    const idx = decl.indexOf(':');
     if (idx < 0) continue;
-    if (decls[i].slice(0, idx).trim().toLowerCase() === 'vertical-align') {
-      const val = decls[i].slice(idx + 1).trim();
+    if (decl.slice(0, idx).trim().toLowerCase() === 'vertical-align') {
+      const val = decl.slice(idx + 1).trim();
       if (cleanVerticalAlignString(val)) found = val;
     }
   }
+  if (VA_DECL_MEMO.size >= 512) VA_DECL_MEMO.clear();
+  VA_DECL_MEMO.set(text, found);
   return found;
 }
 
@@ -1758,10 +1800,10 @@ function readVerticalAlignFromStyleFields(source) {
   try {
     if (typeof source === 'string') return verticalAlignFromDeclarations(source);
     if (typeof source !== 'object') return null;
-    const direct = cleanVerticalAlignString(source.verticalAlign)
-      ? source.verticalAlign
-      : (cleanVerticalAlignString(source['vertical-align']) ? source['vertical-align'] : null);
-    if (direct !== null) return direct;
+    const va = source.verticalAlign;
+    if (typeof va === 'string' && cleanVerticalAlignString(va)) return va;
+    const dashed = source['vertical-align'];
+    if (typeof dashed === 'string' && cleanVerticalAlignString(dashed)) return dashed;
     const css = source.cssText;
     if (typeof css === 'string') {
       const fromCss = verticalAlignFromDeclarations(css);
@@ -1771,7 +1813,7 @@ function readVerticalAlignFromStyleFields(source) {
     if (typeof getProp === 'function') {
       try {
         const v = getProp.call(source, 'vertical-align');
-        if (cleanVerticalAlignString(v)) return v;
+        if (typeof v === 'string' && cleanVerticalAlignString(v)) return v;
       } catch (_getError) { /* ignore */ }
     }
   } catch (_fieldError) { /* ignore malformed style fields */ }
@@ -2155,56 +2197,56 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
     }
   }
   if (marginAuthoritative) {
-    for (let m = 0; m < MARGIN_SLOT_ROWS.length; m += 1) {
-      const side = MARGIN_SLOT_ROWS[m];
-      const unitWord = MARGIN_SLOT_UNIT_WORDS[m];
-      const valueWord = MARGIN_SLOT_VALUE_WORDS[m];
-      if (marginSides[side]) {
-        writeAutoKeyword(words, unitWord, valueWord);
+    const slots = MARGIN_SLOT_UNIT_WORDS;
+    for (let m = 0; m < 4; m += 1) {
+      const side = m === 0 ? marginSides.top : m === 1 ? marginSides.right : m === 2 ? marginSides.bottom : marginSides.left;
+      const unitWord = slots[m];
+      if (side) {
+        words[unitWord] = V2U.autoKeyword;
+        words[MARGIN_SLOT_VALUE_WORDS[m]] = 0;
       } else if ((words[unitWord] >>> 0) === V2U.autoKeyword) {
         words[unitWord] = V2U.px;
-        words[valueWord] = f32Bits(0);
+        words[MARGIN_SLOT_VALUE_WORDS[m]] = 0;
       }
     }
-  } else {
+  } else if (marginSides.top || marginSides.right || marginSides.bottom || marginSides.left) {
     applyMarginAuto(words, marginSides);
   }
 
   const needVerticalAlign = !onlyMissing || (words[V2W.VERTICAL_ALIGN] >>> 0) === 0;
   let verticalAlign = null;
-  const considerVa = (src) => {
-    if (verticalAlign !== null || src == null) return;
-    const v = readVerticalAlignFromStyleFields(src);
-    if (v !== null) verticalAlign = v;
-  };
   if (pseudoDescriptor && pseudoDescriptor.verticalAlign !== undefined) {
     verticalAlign = pseudoDescriptor.verticalAlign;
   }
   if (needVerticalAlign && verticalAlign === null) {
-    considerVa(record);
-    if (pseudoDescriptor && pseudoDescriptor.style) considerVa(pseudoDescriptor.style);
-    if (node && typeof node === 'object') {
-      considerVa(safeGet(node, 'style'));
+    const pseudoStyle = pseudoDescriptor ? pseudoDescriptor.style : null;
+    if (record != null) verticalAlign = readVerticalAlignFromStyleFields(record);
+    if (verticalAlign === null && pseudoStyle) verticalAlign = readVerticalAlignFromStyleFields(pseudoStyle);
+    if (verticalAlign === null && node && typeof node === 'object') {
+      const nodeStyle = safeGet(node, 'style');
+      if (nodeStyle != null) verticalAlign = readVerticalAlignFromStyleFields(nodeStyle);
       const styleRecordField = safeGet(node, 'styleRecord');
-      if (styleRecordField && styleRecordField !== record) considerVa(styleRecordField);
+      if (verticalAlign === null && styleRecordField && styleRecordField !== record) {
+        verticalAlign = readVerticalAlignFromStyleFields(styleRecordField);
+      }
       if (verticalAlign === null) {
         const pv = safeGet(node, 'pseudoVerticalAlign');
-        if (cleanVerticalAlignString(pv)) verticalAlign = pv;
+        if (typeof pv === 'string' && cleanVerticalAlignString(pv)) verticalAlign = pv;
       }
       if (verticalAlign === null) {
         const direct = safeGet(node, 'verticalAlign');
-        if (cleanVerticalAlignString(direct)) verticalAlign = direct;
+        if (typeof direct === 'string' && cleanVerticalAlignString(direct)) verticalAlign = direct;
       }
       if (verticalAlign === null) {
         const dashed = safeGet(node, 'vertical-align');
-        if (cleanVerticalAlignString(dashed)) verticalAlign = dashed;
+        if (typeof dashed === 'string' && cleanVerticalAlignString(dashed)) verticalAlign = dashed;
       }
     }
     if (verticalAlign === null && typeof env.getVerticalAlign === 'function') {
       const hookNode = pseudoDescriptor ? synthetic : node;
       try {
         const hooked = env.getVerticalAlign(hookNode, null);
-        if (cleanVerticalAlignString(hooked)) verticalAlign = hooked;
+        if (typeof hooked === 'string' && cleanVerticalAlignString(hooked)) verticalAlign = hooked;
       } catch (_vErr) {
         if (isStyleKernelResolverError(_vErr)) throw _vErr;
       }
@@ -2219,17 +2261,28 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
   const needAspectRatio = !onlyMissing || (words[V2W.ASPECT_RATIO_KIND] >>> 0) === 0;
   if (needAspectRatio) {
     let aspectRatio = null;
-    const considerAr = (src) => {
-      if (aspectRatio !== null || src == null) return;
-      const v = aspectRatioDeclFromStyleFields(src);
+    const pseudoStyle = pseudoDescriptor ? pseudoDescriptor.style : null;
+    if (record != null) {
+      const v = aspectRatioDeclFromStyleFields(record);
       if (v !== null && v !== undefined && v !== '') aspectRatio = v;
-    };
-    considerAr(record);
-    if (pseudoDescriptor && pseudoDescriptor.style) considerAr(pseudoDescriptor.style);
-    if (node && typeof node === 'object') {
-      considerAr(safeGet(node, 'style'));
-      const styleRecordField = safeGet(node, 'styleRecord');
-      if (styleRecordField && styleRecordField !== record) considerAr(styleRecordField);
+    }
+    if (aspectRatio === null && pseudoStyle) {
+      const v = aspectRatioDeclFromStyleFields(pseudoStyle);
+      if (v !== null && v !== undefined && v !== '') aspectRatio = v;
+    }
+    if (aspectRatio === null && node && typeof node === 'object') {
+      const nodeStyle = safeGet(node, 'style');
+      if (nodeStyle != null) {
+        const v = aspectRatioDeclFromStyleFields(nodeStyle);
+        if (v !== null && v !== undefined && v !== '') aspectRatio = v;
+      }
+      if (aspectRatio === null) {
+        const styleRecordField = safeGet(node, 'styleRecord');
+        if (styleRecordField && styleRecordField !== record) {
+          const v = aspectRatioDeclFromStyleFields(styleRecordField);
+          if (v !== null && v !== undefined && v !== '') aspectRatio = v;
+        }
+      }
       if (aspectRatio === null) {
         const pa = safeGet(node, 'pseudoAspectRatio');
         if (pa !== undefined && pa !== null && pa !== '') aspectRatio = pa;
@@ -2275,9 +2328,10 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
         flexStyle = null;
       }
     }
-    let alignSelf = flexStyle && typeof flexStyle === 'object' ? safeGet(flexStyle, 'alignSelf') : undefined;
-    let alignContent = flexStyle && typeof flexStyle === 'object' ? safeGet(flexStyle, 'alignContent') : undefined;
-    let order = flexStyle && typeof flexStyle === 'object' ? safeGet(flexStyle, 'order') : undefined;
+    const flexObj = flexStyle !== null && typeof flexStyle === 'object';
+    let alignSelf = flexObj ? safeGet(flexStyle, 'alignSelf') : undefined;
+    let alignContent = flexObj ? safeGet(flexStyle, 'alignContent') : undefined;
+    let order = flexObj ? safeGet(flexStyle, 'order') : undefined;
     if (alignSelf === undefined && needAlignSelf && typeof env.getAlignSelf === 'function') {
       try { alignSelf = env.getAlignSelf(node, null); } catch (_sErr) {
         if (isStyleKernelResolverError(_sErr)) throw _sErr;
@@ -2296,13 +2350,16 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
         order = undefined;
       }
     }
-    if (alignSelf === undefined && needAlignSelf && node && typeof node === 'object') {
-      alignSelf = safeGet(node, 'alignSelf') !== undefined ? safeGet(node, 'alignSelf') : safeGet(node, 'align-self');
+    const nodeObj = node !== null && typeof node === 'object';
+    if (alignSelf === undefined && needAlignSelf && nodeObj) {
+      alignSelf = safeGet(node, 'alignSelf');
+      if (alignSelf === undefined) alignSelf = safeGet(node, 'align-self');
     }
-    if (alignContent === undefined && needAlignContent && node && typeof node === 'object') {
-      alignContent = safeGet(node, 'alignContent') !== undefined ? safeGet(node, 'alignContent') : safeGet(node, 'align-content');
+    if (alignContent === undefined && needAlignContent && nodeObj) {
+      alignContent = safeGet(node, 'alignContent');
+      if (alignContent === undefined) alignContent = safeGet(node, 'align-content');
     }
-    if (order === undefined && needOrder && node && typeof node === 'object') order = safeGet(node, 'order');
+    if (order === undefined && needOrder && nodeObj) order = safeGet(node, 'order');
     if (needAlignSelf && alignSelf !== undefined) applyAlignmentHook(words, V2W.ALIGN_SELF, alignSelf);
     if (needAlignContent && alignContent !== undefined) applyAlignmentHook(words, V2W.ALIGN_CONTENT, alignContent);
     if (needOrder && order !== undefined) applyOrder(words, order);
@@ -5902,22 +5959,19 @@ export function createRustLayout(options = {}) {
     // follows the documented v2-only default style below and a v1 record is
     // never converted.
     let v2 = readV2Words(record);
-    if (v2 === null) {
+    if (v2 === null && env.getStyleRecordV2) {
       let hookedV2 = null;
-      if (env.getStyleRecordV2) {
-        try { hookedV2 = readV2Words(env.getStyleRecordV2(node, pseudoName || null)); } catch (_v2Err) {
-          if (isStyleKernelResolverError(_v2Err)) throw _v2Err;
-          hookedV2 = null;
-        }
+      try { hookedV2 = readV2Words(env.getStyleRecordV2(node, pseudoName || null)); } catch (_v2Err) {
+        if (isStyleKernelResolverError(_v2Err)) throw _v2Err;
+        hookedV2 = null;
       }
-      if (hookedV2) {
-        v2 = hookedV2;
-      } else if (!pseudoName) {
-        const stamped = readV2Words(safeGet(node, 'styleRecordV2'));
-        if (stamped) {
-          const stampedSource = safeGet(node, 'styleRecord');
-          if (!record || !stampedSource || stampedSource === record) v2 = stamped;
-        }
+      if (hookedV2) v2 = hookedV2;
+    }
+    if (v2 === null && !pseudoName) {
+      const stamped = readV2Words(safeGet(node, 'styleRecordV2'));
+      if (stamped) {
+        const stampedSource = safeGet(node, 'styleRecord');
+        if (!record || !stampedSource || stampedSource === record) v2 = stamped;
       }
     }
     let verticalAlignRaw = null;
