@@ -1052,3 +1052,152 @@ test('M1111 mutation negative controls: disabling pairwise guards breaks baselin
   const mutSegsAB = mutSkipAB.planBackdropDrawSegments(planOf(itemsOverlapWin));
   assert.ok(mutSegsAB.length < baselineMod.planBackdropDrawSegments(planOf(itemsOverlapWin)).length, 'mutant merges overlapping windows');
 });
+
+
+test('M1111 r1 P1 regressions: reviewer counterexamples (a)-(e) all rejected, clean P still merges', () => {
+  // Positive control: clean plain P far from both windows STILL merges.
+  const cleanP = [
+    bItem(1, [100, 100, 60, 60], 8),
+    boxItem(2, [600, 600, 20, 20]),
+    bItem(3, [280, 100, 60, 60], 8),
+  ];
+  const cleanBase = baselineMod.planBackdropDrawSegments(planOf(cleanP));
+  const cleanCur = currentPlanSegments(planOf(cleanP));
+  assert.equal(cleanBase.length, 2);
+  assert.equal(cleanCur.length, 1, 'clean plain P far from windows still merges');
+  assert.deepEqual(cleanCur[0].backdropItems.map((b) => b.item.nodeId), [1, 3]);
+  assert.deepEqual(cleanCur[0].drawItems.map((d) => d.item.nodeId), [2]);
+
+  // (a) Exact reviewer tx/ty translation repro: P bounds at [600,600] but tx:-330, ty:-500 paints at [270,100] inside W_B.
+  const txReproA = { kind: 8, role: 'backdrop-blur', bounds: [100, 100, 60, 60], rect: [100, 100, 60, 60], blur: 8, matrix: [1, 0, 0, 1, 0, 0] };
+  const txReproP = { kind: 1, role: 'background', bounds: [600, 600, 20, 20], rect: [600, 600, 20, 20], color: [1, 0, 0, 1], matrix: [1, 0, 0, 1, 0, 0], tx: -330, ty: -500 };
+  const txReproB = { kind: 8, role: 'backdrop-blur', bounds: [280, 100, 60, 60], rect: [280, 100, 60, 60], blur: 8, matrix: [1, 0, 0, 1, 0, 0] };
+  assertRejectedIdenticalToBaseline('(a) P tx/ty inside W_B', [txReproA, txReproP, txReproB]);
+  assertRejectedIdenticalToBaseline('(a2) P tx=0 ty=0 defined', makePairMod((p) => { p.tx = 0; p.ty = 0; }));
+  assertRejectedIdenticalToBaseline('(a3) P aMatLoc1 / aMatLoc2', makePairMod((p) => { p.aMatLoc1 = [1, 0, 0, 1]; }));
+  assertRejectedIdenticalToBaseline('(a4) P originPx / transformOrigin', makePairMod((p) => { p.originPx = [10, 10]; }));
+  assertRejectedIdenticalToBaseline('(a5) A tx / B originY', [
+    (() => { const a = bItem(1, [100, 100, 60, 60], 8); a.tx = 50; return a; })(),
+    boxItem(2, [600, 600, 20, 20]),
+    (() => { const b = bItem(3, [280, 100, 60, 60], 8); b.originY = 5; return b; })(),
+  ]);
+
+  // (b) Outline flag 512 / role:'outline' with extra/aExtra ring reaching into W_B.
+  for (const mut of [
+    (p) => { p.role = 'outline'; p.flags = 512; p.rect = [250, 115, 20, 20]; p.bounds = p.rect.slice(); p.extra = [20, 10, 0, 0]; p.aExtra = [20, 10, 0, 0]; },
+    (p) => { p.role = 'background'; p.flags = 512; p.rect = [250, 115, 20, 20]; p.bounds = p.rect.slice(); p.aExtra = [20, 10, 0, 0]; },
+    (p) => { p.flags = 512; },
+  ]) {
+    const a = bItem(1, [100, 100, 60, 60], 8);
+    const p = boxItem(2, [600, 600, 20, 20]);
+    mut(p);
+    if (p.role === 'outline' || p.role === 'background') {
+      p.rect = [250, 115, 20, 20];
+      p.bounds = p.rect.slice();
+    }
+    const b = bItem(3, [282, 100, 60, 60], 8);
+    assertRejectedIdenticalToBaseline('(b) outline ring into W_B', [a, p, b]);
+  }
+
+  // (c) flags:1 OUTER_SHADOW / flags:2 INSET_SHADOW on role:'background' with large blur/offset.
+  for (const fl of [1, 2]) {
+    assertRejectedIdenticalToBaseline(`(c) shadow flag ${fl} on background`, makePairMod((p) => {
+      p.role = 'background';
+      p.flags = fl;
+      p.rect = [240, 110, 20, 20];
+      p.bounds = p.rect.slice();
+      p.extra = [40, 10, 20, 0];
+    }));
+  }
+  assertRejectedIdenticalToBaseline('(c2) CLIP_PATH flag 128 / GLYPH_STROKE flag 64', makePairMod((p) => { p.flags = 128 | 64; }));
+
+  // (d) string textShadow, plural textShadows, top-level boxShadow, fields.boxShadow.
+  assertRejectedIdenticalToBaseline('(d1) string textShadow', makePairMod((p) => { p.textShadow = '0 0 30px rgba(255,0,0,1)'; }));
+  assertRejectedIdenticalToBaseline('(d2) plural textShadows', makePairMod((p) => { p.textShadows = [{ x: 30, y: 0, blur: 30 }]; }));
+  assertRejectedIdenticalToBaseline('(d3) top-level boxShadow', makePairMod((p) => { p.boxShadow = '20px 0 30px red'; }));
+  assertRejectedIdenticalToBaseline('(d4) fields.boxShadow', makePairMod((p) => { p.fields = { boxShadow: [{ offsetX: 30, blur: 20 }] }; }));
+  assertRejectedIdenticalToBaseline('(d5) fields non-empty other key', makePairMod((p) => { p.fields = { custom: 1 }; }));
+  assertRejectedIdenticalToBaseline('(d6) outlineWidth / outlineOffset / shadow / filter on P', makePairMod((p) => {
+    p.outlineWidth = 24;
+    p.outlineOffset = 12;
+  }));
+  assertRejectedIdenticalToBaseline('(d7) backdropFilter on P', makePairMod((p) => { p.backdropFilter = 'blur(8px)'; }));
+
+  // (e) partially out-of-viewport A, B, or P -> reject merge (never clamp and merge).
+  assertRejectedIdenticalToBaseline('(e1) A partially offscreen left', [
+    bItem(1, [-30, 100, 100, 60], 8),
+    boxItem(2, [600, 600, 20, 20]),
+    bItem(3, [800, 500, 100, 60], 8),
+  ]);
+  assertRejectedIdenticalToBaseline('(e2) B partially past viewport right', [
+    bItem(1, [100, 100, 100, 60], 8),
+    boxItem(2, [600, 600, 20, 20]),
+    bItem(3, [1170, 500, 100, 60], 8),
+  ]);
+  assertRejectedIdenticalToBaseline('(e3) P partially above top edge', [
+    bItem(1, [100, 100, 100, 60], 8),
+    boxItem(2, [600, -5, 20, 20]),
+    bItem(3, [800, 500, 100, 60], 8),
+  ]);
+  assertRejectedIdenticalToBaseline('(e4) P past bottom edge with dpr=2 units check', [
+    bItem(1, [100, 100, 100, 60], 8),
+    boxItem(2, [600, 795, 20, 20]),
+    bItem(3, [800, 500, 100, 60], 8),
+  ]);
+
+  // Scale provenance: pixelScale mismatch rejects; consistent scale merges.
+  const pxMismatch = planOf([
+    bItem(1, [100, 100, 100, 60], 8),
+    boxItem(2, [600, 600, 20, 20]),
+    bItem(3, [800, 500, 100, 60], 8),
+  ], { width: 1200, height: 800, dpr: 1, pixelScale: 2 });
+  const psPlan = currentPlanSegments(pxMismatch);
+  assert.deepEqual(psPlan, baselineMod.planBackdropDrawSegments(pxMismatch), 'pixelScale mismatch rejects');
+});
+
+function makePairMod(mutP) {
+  const a = bItem(1, [100, 100, 60, 60], 8);
+  const p = boxItem(2, [600, 600, 20, 20]);
+  const b = bItem(3, [282, 100, 60, 60], 8);
+  mutP(p);
+  return [a, p, b];
+}
+
+test('M1111 r1 mutation negative: removing new tx/ty guard makes exact reviewer repro merge (test turns red)', async () => {
+  const mutTx = await loadMutant('mut-tx-guard', [
+    [
+      'if (item.tx !== undefined || item.ty !== undefined) return true;',
+      'if (false) return true;',
+    ],
+  ]);
+  const a = { kind: 8, role: 'backdrop-blur', bounds: [100, 100, 60, 60], rect: [100, 100, 60, 60], blur: 8, matrix: [1, 0, 0, 1, 0, 0] };
+  const p = { kind: 1, role: 'background', bounds: [600, 600, 20, 20], rect: [600, 600, 20, 20], color: [1, 0, 0, 1], matrix: [1, 0, 0, 1, 0, 0], tx: -330, ty: -500 };
+  const b = { kind: 8, role: 'backdrop-blur', bounds: [280, 100, 60, 60], rect: [280, 100, 60, 60], blur: 8, matrix: [1, 0, 0, 1, 0, 0] };
+  const plan = planOf([a, p, b]);
+
+  // Live module rejects and matches baseline.
+  const live = currentPlanSegments(plan);
+  const base = baselineMod.planBackdropDrawSegments(plan);
+  assert.deepEqual(live, base, 'live module rejects tx/ty P');
+  assert.equal(live.length, base.length);
+
+  // Mutant without the tx/ty guard merges into 1 segment -> the r1 regression assertion would fail (turn red).
+  const mutSegs = mutTx.planBackdropDrawSegments(plan);
+  assert.notDeepEqual(mutSegs, base, 'mutant removing tx/ty guard diverges from baseline (regression test turns red)');
+  assert.equal(mutSegs.length, 1, 'mutant unsafely merges P into B segment');
+
+  // Mutant removing new OUTLINE flag 512 guard also merges case (b).
+  const mutOutline = await loadMutant('mut-outline-guard', [
+    [
+      'Math.trunc(flags) & (1 | 2 | 64 | 128 | 512)',
+      'Math.trunc(flags) & (1 | 2 | 64 | 128)',
+    ],
+  ]);
+  const pOutline = boxItem(2, [600, 600, 20, 20], [1, 0, 0, 1]);
+  pOutline.flags = 512;
+  pOutline.extra = [20, 10, 0, 0];
+  pOutline.aExtra = [20, 10, 0, 0];
+  const outlinePlan = planOf([bItem(1, [100, 100, 60, 60], 8), pOutline, bItem(3, [800, 500, 100, 60], 8)]);
+  assert.equal(currentPlanSegments(outlinePlan).length, baselineMod.planBackdropDrawSegments(outlinePlan).length);
+  assert.ok(mutOutline.planBackdropDrawSegments(outlinePlan).length < baselineMod.planBackdropDrawSegments(outlinePlan).length);
+});
