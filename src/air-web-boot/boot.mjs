@@ -6005,6 +6005,7 @@ export function createAirGameBoot(input = {}) {
       return out;
     };
     const fontEngine = handle && handle.fontEngine && typeof handle.fontEngine === 'object' ? handle.fontEngine : null;
+    let measureCache = new WeakMap();
     const measureTextRun = (input) => {
       if (!fontEngine || typeof fontEngine.measureText !== 'function') {
         const err = new Error('initial-layout measureTextRun requires fontEngine.measureText');
@@ -6014,6 +6015,19 @@ export function createAirGameBoot(input = {}) {
       const inp = input && typeof input === 'object' ? input : {};
       const text = typeof inp.text === 'string' ? inp.text : '';
       const style = inp.style && typeof inp.style === 'object' ? inp.style : {};
+      let widthKey;
+      let cacheableInput = true;
+      try {
+        widthKey = inp.maxWidth !== undefined ? inp.maxWidth : inp.width;
+      } catch {
+        cacheableInput = false;
+      }
+      const byText = cacheableInput ? measureCache.get(style) : undefined;
+      const byWidth = byText ? byText.get(text) : undefined;
+      if (byWidth && byWidth.has(widthKey)) {
+        const cached = byWidth.get(widthKey);
+        return cached.lines ? { width: cached.width, height: cached.height, lines: cached.lines } : { width: cached.width, height: cached.height };
+      }
       const measured = fontEngine.measureText.call(fontEngine, text, style, inp);
       if (!measured || typeof measured !== 'object' || !Number.isFinite(measured.width) || !Number.isFinite(measured.height)) {
         const err = new Error('initial-layout fontEngine.measureText returned non-finite metrics');
@@ -6023,6 +6037,14 @@ export function createAirGameBoot(input = {}) {
       const width = Math.max(0, measured.width);
       const height = Math.max(0, measured.height);
       const lines = Array.isArray(measured.lines) ? measured.lines : null;
+      if (cacheableInput) {
+        const cached = lines ? { width, height, lines } : { width, height };
+        const nextByText = byText || new Map();
+        const nextByWidth = byWidth || new Map();
+        nextByWidth.set(widthKey, cached);
+        if (!byWidth) nextByText.set(text, nextByWidth);
+        if (!byText) measureCache.set(style, nextByText);
+      }
       return lines ? { width, height, lines } : { width, height };
     };
     if (layoutFeedback && typeof layoutFeedback.invalidateBoxes === 'function') {
@@ -6032,9 +6054,16 @@ export function createAirGameBoot(input = {}) {
         // Fresh capture below still replaces the snapshot.
       }
     }
-    flushLiveDocumentDirty();
+    if (docHasPendingDirty()) flushLiveDocumentDirty();
     const rootNode = handle.root || (handle.doc && handle.doc.documentElement) || null;
     if (!rootNode) return false;
+    if (resolver && typeof resolver.resolveTree === 'function') {
+      try {
+        resolver.resolveTree(rootNode, resolveOptions);
+      } catch {
+        // Best-effort batch warmup: per-node getStyleRecord try/catch fallback below stays authoritative.
+      }
+    }
     try {
       const result = engine.layoutTree(rootNode, {
         viewport: viewportWithSafeArea(),
@@ -6050,6 +6079,8 @@ export function createAirGameBoot(input = {}) {
         ...(err && err.code ? { code: err.code } : {}),
       });
       return false;
+    } finally {
+      measureCache = new WeakMap();
     }
   }
 
