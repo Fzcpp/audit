@@ -101,7 +101,7 @@ export function buildEndWindowExpression({ completedStart, baseline1, arm, windo
     if (isAuditArm) {
       var mH = null;
       for (var ri = 0; ri < renderedStrings.length && mH === null; ri++) {
-        var mm = /(?:^|[^0-9A-Za-z])H-(\d{1,9})-([0-9a-zA-Z]{1,8})(?![0-9A-Za-z])/.exec(renderedStrings[ri]);
+        var mm = /(?:^|[^0-9A-Za-z])H-([0-9]{1,9})-([0-9a-zA-Z]{1,8})(?![0-9A-Za-z])/.exec(renderedStrings[ri]);
         if (mm) mH = Number(mm[1]);
       }
       if (mH !== null && window.__stressBridge && typeof window.__stressBridge.getSeqAgeMs === 'function') {
