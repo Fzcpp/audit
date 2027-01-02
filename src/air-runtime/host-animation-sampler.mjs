@@ -98,10 +98,17 @@ import {
 } from './render-plan-anim-records.mjs';
 import {
   styleV2MetaOf,
-  v2AnimationStyleFromRow,
-  v2RowState,
+  V2_EASING_KEYWORD_TOKEN,
+  V2_STEPS_POSITION_TOKEN,
+  V2_ANIMATION_DIRECTION_NAME,
+  V2_FILL_MODE_NAME,
+  V2_PLAY_STATE_NAME,
 } from './style-record-v2-normalize.mjs';
-import { SIDE_TABLE_KIND } from '../air-contracts/style-side-tables-core.mjs';
+import {
+  SIDE_TABLE_KIND,
+  SIDE_TABLE_REF_WORD,
+  getStyleRecordV2Interner,
+} from '../air-contracts/style-side-tables-core.mjs';
 
 export const HOST_ANIMATION_SAMPLER_SCHEMA = 'host-animation-sampler/1';
 
@@ -199,11 +206,112 @@ function normalizePseudo(pseudo) {
   return pseudo;
 }
 
+function v2SideTableInternedValue(tables, bucket, id) {
+  if (!tables || typeof tables !== 'object' || !Number.isInteger(id) || id <= 0) return null;
+  const pool = tables[bucket];
+  if (Array.isArray(pool)) {
+    const value = pool[id - 1];
+    return typeof value === 'string' ? value : null;
+  }
+  let interner;
+  try {
+    interner = getStyleRecordV2Interner(tables);
+  } catch (_internerError) {
+    return null;
+  }
+  const map = interner && interner[bucket];
+  if (!(map instanceof Map)) return null;
+  for (const [value, internedId] of map) {
+    if (internedId === id) return value;
+  }
+  return null;
+}
+
+// Same output as `v2AnimationStyleFromRow(v2RowState({ words: row, tables }, 'animations').row, tables)`
+// without allocating the intermediate `{ words, tables }`, `{ available, row }` and
+// `{ animations, transitions }` wrapper objects; entry records are reused directly
+// (downstream `resolveAnimationRecordsWith` / `resolveTransitionRecordsForStyle`
+// always copy record own properties before returning them to callers).
+const EMPTY_RECORDS = Object.freeze([]);
+const ROW_ANIM_ANIMATIONS = [];
+const ROW_ANIM_TRANSITIONS = [];
+const ROW_ANIM_STYLE_SCRATCH = { animations: EMPTY_RECORDS, transitions: EMPTY_RECORDS };
+
 function decodeVisitAnimationStyle(row, tables) {
   if ((row[WORD_ANIMATIONS_REF] >>> 0) === 0) return null;
-  const state = v2RowState({ words: row, tables }, 'animations');
-  if (!state || !state.available || !state.row) return null;
-  return v2AnimationStyleFromRow(state.row, tables);
+  const id = row[SIDE_TABLE_REF_WORD.animations] >>> 0;
+  if (id === 0 || !tables || typeof tables !== 'object') return null;
+  const table = tables.animations;
+  if (!Array.isArray(table) || id > table.length) return null;
+  const decodedRow = table[id - 1];
+  if (!decodedRow || typeof decodedRow !== 'object' || !Array.isArray(decodedRow.entries)) return null;
+
+  const entries = decodedRow.entries;
+  const animations = ROW_ANIM_ANIMATIONS;
+  const transitions = ROW_ANIM_TRANSITIONS;
+  animations.length = 0;
+  transitions.length = 0;
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (!entry || typeof entry !== 'object') return null;
+    const easingKind = entry.easingKind >>> 0;
+    let timingFunction = null;
+    if (easingKind === 1) {
+      const token = V2_EASING_KEYWORD_TOKEN.get(entry.easingKeyword >>> 0);
+      timingFunction = token !== undefined ? token : null;
+    } else if (easingKind === 2) {
+      const x1 = Number(entry.bezierX1);
+      const y1 = Number(entry.bezierY1);
+      const x2 = Number(entry.bezierX2);
+      const y2 = Number(entry.bezierY2);
+      if (!(Number.isFinite(x1) && Number.isFinite(y1) && Number.isFinite(x2) && Number.isFinite(y2))) return null;
+      timingFunction = `cubic-bezier(${x1}, ${y1}, ${x2}, ${y2})`;
+    } else if (easingKind === 3) {
+      const count = Number(entry.stepsCount);
+      const position = V2_STEPS_POSITION_TOKEN.get(entry.stepsPosition >>> 0);
+      if (!Number.isInteger(count) || count < 1 || position === undefined) return null;
+      timingFunction = `steps(${count}, ${position})`;
+    }
+    if (timingFunction === null) return null;
+    const duration = Number(entry.duration);
+    const delay = Number(entry.delay);
+    if (!Number.isFinite(duration) || !Number.isFinite(delay)) return null;
+    const entryKind = entry.entryKind >>> 0;
+    if (entryKind === 1) {
+      let name = null;
+      const keyframesId = entry.keyframesRef >>> 0;
+      if (keyframesId !== 0) {
+        name = v2SideTableInternedValue(tables, 'keyframes', keyframesId);
+        if (typeof name !== 'string') return null;
+      }
+      const direction = V2_ANIMATION_DIRECTION_NAME.get(entry.direction >>> 0);
+      const fillMode = V2_FILL_MODE_NAME.get(entry.fillMode >>> 0);
+      const playState = V2_PLAY_STATE_NAME.get(entry.playState >>> 0);
+      if (!direction || !fillMode || !playState) return null;
+      const iterationKind = entry.iterationKind >>> 0;
+      let iterationCount;
+      if (iterationKind === 2) iterationCount = 'infinite';
+      else if (iterationKind === 1) {
+        iterationCount = Number(entry.iterationCount);
+        if (!Number.isFinite(iterationCount) || !(iterationCount > 0)) return null;
+      } else return null;
+      animations.push({ name, duration, delay, timingFunction, iterationCount, direction, fillMode, playState });
+    } else if (entryKind === 2) {
+      let property = 'all';
+      const propertyId = entry.propertyId >>> 0;
+      if (propertyId !== 0) {
+        property = v2SideTableInternedValue(tables, 'properties', propertyId);
+        if (typeof property !== 'string') return null;
+      }
+      transitions.push({ property, duration, delay, timingFunction });
+    } else {
+      return null;
+    }
+  }
+  if (animations.length === 0 && transitions.length === 0) return null;
+  ROW_ANIM_STYLE_SCRATCH.animations = animations.length > 0 ? animations : EMPTY_RECORDS;
+  ROW_ANIM_STYLE_SCRATCH.transitions = transitions.length > 0 ? transitions : EMPTY_RECORDS;
+  return ROW_ANIM_STYLE_SCRATCH;
 }
 
 // Kernel-decoded style side tables (style kernel `air_style_side_bytes_*`
@@ -253,16 +361,13 @@ function readProvider(frameInput, primary, alias) {
   return null;
 }
 
-const EMPTY_RECORDS = Object.freeze([]);
 const SHORTHAND_CACHE_LIMIT = 128;
 const KEYFRAMES_CACHE_LIMIT = 256;
 const SYNTHESIS_ENTRY_LIMIT = 256;
 
 const UST1_LOCAL_CACHE_LIMIT = 32;
 
-function keyframeNamesSignature(names) {
-  return names.map((name) => name.toLowerCase()).sort().join('\u0000');
-}
+const KF_GATHERED_POOL = [];
 
 // Positive-only memo of proven deeply frozen roots. Only a traversal that
 // completed every reachable own enumerable child (never short-circuited on
@@ -368,9 +473,14 @@ function writeFramesExactUncached(frames) {
   }
 }
 
-function keyframesContentExact(names, lookup) {
+// Fills KF_EXACT_SCRATCH and KF_GATHERED_POOL in a single pass over `names` so
+// `lookup` is called exactly once per name per frame. Pooled `{ name, frames }`
+// blocks are only read synchronously by `encodeKey1Keyframes` on cache misses.
+let KF_GATHERED_COUNT = 0;
+
+function writeKeyframesExactAndGather(names, lookup) {
   KF_EXACT_SCRATCH.length = 0;
-  const gathered = [];
+  KF_GATHERED_COUNT = 0;
   for (let i = 0; i < names.length; i += 1) {
     const rawName = names[i];
     const name = rawName.trim();
@@ -381,14 +491,21 @@ function keyframesContentExact(names, lookup) {
       frames = null;
     }
     if (Array.isArray(frames) && frames.length > 0 && name !== '') {
-      gathered.push({ name, frames });
+      let block = KF_GATHERED_POOL[KF_GATHERED_COUNT];
+      if (block === undefined) {
+        block = { name, frames };
+        KF_GATHERED_POOL[KF_GATHERED_COUNT] = block;
+      } else {
+        block.name = name;
+        block.frames = frames;
+      }
+      KF_GATHERED_COUNT += 1;
       KF_EXACT_SCRATCH.push('blk', name);
       writeFramesExact(frames);
     } else {
       KF_EXACT_SCRATCH.push('nil', name);
     }
   }
-  return gathered;
 }
 
 function exactScratchMatches(cachedExact) {
@@ -564,7 +681,9 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
   const visitStatesScratch = [];
   const visitStatePool = [];
   const pauseElapsedScratch = [];
-  const keyframeNamesScratch = new Set();
+  const keyframeNamesSet = new Set();
+  const keyframeNamesList = [];
+  const keyframeLowerList = [];
   const transitionStructuredScratch = { transitions: null };
   // Bounded memos for pure string/object-keyed parse results: shorthand
   // animation/transition strings (easing + timing parsing through the value
@@ -626,25 +745,26 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     }
   }
 
-  function keyframesWordsFor(lookup, names, signature) {
+  function keyframesWordsFor(lookup, names, cacheKey) {
     // Exact value verification of every referenced keyframe (offset, every
     // declaration key/value, timing string) on every frame. Frozen frame arrays
     // are verified once and memoized by identity; mutable arrays are walked
-    // field-by-field without string concatenation. Cache hits are zero-string
-    // allocation and collision-free.
-    const gathered = keyframesContentExact(names, lookup);
-    const cached = keyframesCache.get(signature);
+    // field-by-field without string concatenation. Cache hits allocate no arrays
+    // and never touch encodeKey1Keyframes.
+    writeKeyframesExactAndGather(names, lookup);
+    const cached = keyframesCache.get(cacheKey);
     if (cached !== undefined && cached.lookup === lookup && exactScratchMatches(cached.exact)) {
-      keyframesCache.delete(signature);
-      keyframesCache.set(signature, cached);
+      keyframesCache.delete(cacheKey);
+      keyframesCache.set(cacheKey, cached);
       return cached.value;
     }
+    const gathered = KF_GATHERED_POOL.slice(0, KF_GATHERED_COUNT);
     const value = gathered.length === 0 ? null : encodeKey1Keyframes({ keyframes: gathered });
     if (keyframesCache.size >= KEYFRAMES_CACHE_LIMIT) {
       const oldest = keyframesCache.keys().next().value;
       keyframesCache.delete(oldest);
     }
-    keyframesCache.set(signature, { lookup, value, exact: KF_EXACT_SCRATCH.slice() });
+    keyframesCache.set(cacheKey, { lookup, value, exact: KF_EXACT_SCRATCH.slice() });
     return value;
   }
 
@@ -839,7 +959,7 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     const nodeRows = nodeRowsScratch;
     const visitStates = visitStatesScratch;
     const pauseElapsed = pauseElapsedScratch;
-    const keyframeNames = keyframeNamesScratch;
+    const keyframeNames = keyframeNamesSet;
     rows.length = 0;
     kernelRows.length = 0;
     nodeRows.length = 0;
@@ -1065,9 +1185,14 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     if (animationSamplingActive) {
       let signature = '';
       if (keyframeNames.size > 0) {
-        const names = [...keyframeNames];
-        signature = names.slice().sort().join('\u0000');
-        keyframesWords = keyframesWordsFor(keyframesLookup, names, keyframeNamesSignature(names));
+        const names = keyframeNamesList;
+        names.length = 0;
+        for (const name of keyframeNames) names.push(name);
+        keyframeLowerList.length = 0;
+        for (let i = 0; i < names.length; i += 1) keyframeLowerList.push(names[i].toLowerCase());
+        keyframeLowerList.sort();
+        signature = keyframeLowerList.join('\u0000');
+        keyframesWords = keyframesWordsFor(keyframesLookup, names, signature);
       }
       if (keyframesWords !== sessionKeyframes || signature !== sessionKeyframesSignature) {
         if (keyframesWords !== null) session.setKeyframes(keyframesWords);
