@@ -120,6 +120,7 @@ import {
 import { createFboPool } from './fbo-pool.mjs';
 import { ValueCoreAdapterError } from '../air-style/value-core-adapter.mjs';
 import {
+  isFullyTrackedContext,
   readTrackedActiveTexture,
   readTrackedCapEnabled,
   readTrackedTextureBinding,
@@ -2555,6 +2556,7 @@ export function createBackdropBlurPass(options = {}) {
       );
     }
     const callOpts = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    const skipOuterSavedRestore = callOpts.__airSkipOuterSavedRestore === true;
     const throwOnError = callOpts.throwOnError !== undefined
       ? Boolean(callOpts.throwOnError)
       : (callOpts.errorMode === 'return' ? false : options.throwOnError !== false && options.errorMode !== 'return');
@@ -2579,9 +2581,9 @@ export function createBackdropBlurPass(options = {}) {
     };
 
     // M1499: `outerSaved` is the public pass entry GL snapshot (captured
-    // before any viewport / scissor / framebuffer mutation, via
-    // getParameter(VIEWPORT) when available and copied into a fresh array).
-    // It is the restore target for callback boundaries and the final exit.
+    // before any viewport / scissor / framebuffer mutation, via tracked state).
+    // It is the restore target for callback boundaries, the default-executor
+    // item entry state, and the final exit.
     let outerSaved = null;
     const ensureOuterSaved = () => {
       if (!outerSaved) outerSaved = snapshotGLState(gl);
@@ -2738,6 +2740,11 @@ export function createBackdropBlurPass(options = {}) {
         );
       }
       const pool = callPool || resolvePoolForCall(useDefaultExecutor || executor === undefined);
+      // Default built-in executor restores every item's entry GL state itself
+      // and an internal FBO pool has no host callbacks between items, so items
+      // share `outerSaved` without per-item snapshot/restore replays. Custom
+      // executors and host pools keep the per-item snapshot/restore contract.
+      const shareItemEntryState = useDefaultExecutor && callPool === undefined && !hasExplicitPool;
 
       const targetFramebuffer = callOpts.targetFramebuffer !== undefined
         ? callOpts.targetFramebuffer
@@ -3012,7 +3019,7 @@ export function createBackdropBlurPass(options = {}) {
         // blur.mjs plans zero blur passes and issues only the composite
         // draw (never a sigma division), which is the identity fast path
         // for the default executor; custom executors see the same zeros.
-        const itemSaved = snapshotGLState(gl);
+        const itemSaved = shareItemEntryState ? outerSaved : snapshotGLState(gl);
         const savedViewport = itemSaved.viewport ? itemSaved.viewport.slice() : null;
         let viewportExtended = false;
         let blurResult;
@@ -3028,8 +3035,8 @@ export function createBackdropBlurPass(options = {}) {
           // texW===contentW). Default-framebuffer composites need the GL
           // viewport height extended by padY so the shader's page coordinate
           // stays `realPageY + padY`; target-framebuffer composites use the
-          // shifted targetOriginY compensation instead. Wrapper restores
-          // itemSaved right after the executor returns.
+          // shifted targetOriginY compensation instead. Wrapper restores the
+          // extended viewport right after the executor returns.
           if (useDefaultExecutor && snapshotMetaMatches
             && (snapshotMeta.contentWidth !== snapshotMeta.textureWidth
               || snapshotMeta.contentHeight !== snapshotMeta.textureHeight)) {
@@ -3105,7 +3112,7 @@ export function createBackdropBlurPass(options = {}) {
               gl.viewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]);
             }
           } finally {
-            restoreGLState(gl, itemSaved);
+            if (!shareItemEntryState) restoreGLState(gl, itemSaved);
           }
         }
 
@@ -3161,7 +3168,11 @@ export function createBackdropBlurPass(options = {}) {
           try { releaseRetainedShared(entry.handle); } catch { /* best-effort shared-chain release */ }
         }
       }
-      restoreGLState(gl, outerSaved);
+      if (skipOuterSavedRestore && outerSaved && outerSaved.hasStateQuery && isFullyTrackedContext(gl)) {
+        applyGLStateTransition(gl, snapshotGLState(gl), outerSaved);
+      } else {
+        restoreGLState(gl, outerSaved);
+      }
     }
   }
 

@@ -1263,6 +1263,15 @@ export function createCompositePipeline(options = {}) {
     if (forward.earlyRelease === undefined && factoryEarlyRelease !== undefined) {
       forward.earlyRelease = factoryEarlyRelease;
     }
+    // Internal-only: composite()/presentSegment() already snapshot `saved` around
+    // this runBackdrop call and restore it in `finally`. With zero custom layers
+    // (so runPhase invokes no external callbacks) and no host FBO pool callbacks,
+    // the pass's outerSaved restore duplicates this scope's final restore.
+    if (layers.length === 0
+      && (options.fboPool === undefined || options.fboPool === null)
+      && (callOpts.fboPool === undefined || callOpts.fboPool === null)) {
+      forward.__airSkipOuterSavedRestore = true;
+    }
     if (!(rawCtx && rawCtx.__m765SegmentObserve === true)) stats.backdropRuns += 1;
     const backdropResult = backdropPass.composite(backdropCtx, forward);
     exec.backdropResult = backdropResult;
