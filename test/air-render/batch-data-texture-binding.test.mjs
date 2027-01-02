@@ -373,8 +373,8 @@ test('M1462 renderer pass: >=5 batches sharing tables bind each table once per u
     env.resetLog();
     const stats1 = r.drawPlan(plan);
     const pass1Draws = env.drawLog.slice();
-    assert.equal(stats1.drawCalls, 12, 'two clip-state runs per batch (gradient + clipped box)');
-    assert.equal(pass1Draws.length, 12, 'twelve drawArraysInstanced calls audited');
+    assert.equal(stats1.drawCalls, 6, 'one instanced draw per batch (gradient + clipped box coalesced)');
+    assert.equal(pass1Draws.length, 6, 'six drawArraysInstanced calls audited');
     assert.equal(stats1.textureUploads, 2, 'fresh grad + clip tables upload once each');
     const gradTex = pass1Draws[0].grad;
     const clipTex = pass1Draws[0].clip;
@@ -402,8 +402,8 @@ test('M1462 renderer pass: >=5 batches sharing tables bind each table once per u
     env.resetLog();
     const stats2 = r.drawPlan(plan);
     const pass2Draws = env.drawLog.slice();
-    assert.equal(stats2.drawCalls, 12);
-    assert.equal(pass2Draws.length, 12);
+    assert.equal(stats2.drawCalls, 6);
+    assert.equal(pass2Draws.length, 6);
     assert.equal(stats2.textureUploads, 0, 'unchanged tables upload nothing');
     for (let i = 0; i < pass2Draws.length; i += 1) {
       assertDrawTables(pass2Draws[i], gradTex, clipTex, `pass 2 draw ${i}`);
@@ -441,9 +441,9 @@ test('M1462 renderer pass: >=5 batches sharing tables bind each table once per u
     };
     const stats3b = r.drawPlan(plan2);
     const pass3Draws = env.drawLog.slice();
-    assert.equal(drawCallsAfter3a, 12);
-    assert.equal(stats3b.drawCalls, 24, 'cumulative draw calls across both drawPlans in the frame');
-    assert.equal(pass3Draws.length, 24, '6 batches x 2 clip-state runs in each drawPlan');
+    assert.equal(drawCallsAfter3a, 6);
+    assert.equal(stats3b.drawCalls, 12, 'cumulative draw calls across both drawPlans in the frame');
+    assert.equal(pass3Draws.length, 12, '6 batches x 1 instanced draw in each drawPlan');
     assert.equal(uploadsAfter3a, 0, 'first drawPlan is steady');
     assert.equal(stats3b.textureUploads, 2, 'version changes refresh both tables in place');
     for (let i = 0; i < pass3Draws.length; i += 1) {
@@ -485,7 +485,7 @@ test('M1462 renderer public entry: standalone drawPlan re-binds tables after ext
     // First standalone public batch call (implicit frame, no explicit endFrame).
     r.drawPlan(plan);
     const firstDraws = env.drawLog.slice();
-    assert.equal(firstDraws.length, 10, 'five batches x 2 clip-state runs audited on the first public call');
+    assert.equal(firstDraws.length, 5, 'five batches x 1 instanced draw audited on the first public call');
     const gradTex = firstDraws[0].grad;
     const clipTex = firstDraws[0].clip;
     for (let i = 0; i < firstDraws.length; i += 1) {
@@ -502,7 +502,7 @@ test('M1462 renderer public entry: standalone drawPlan re-binds tables after ext
 
     r.drawPlan(plan);
     const secondDraws = env.drawLog.slice();
-    assert.equal(secondDraws.length, 10, 'five batches x 2 clip-state runs audited on the second public call');
+    assert.equal(secondDraws.length, 5, 'five batches x 1 instanced draw audited on the second public call');
     for (let i = 0; i < secondDraws.length; i += 1) {
       assertDrawTables(secondDraws[i], gradTex, clipTex, `drawPlan 2 draw ${i}`);
     }

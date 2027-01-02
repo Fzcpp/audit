@@ -3781,8 +3781,10 @@ export class WebGL2InstancedRenderer {
     return stencilShape;
   }
 
-  // Draw a contiguous instance range; ranges carrying CLIP_PATH instances are split into
-  // clip-state runs and drawn through the bit-plane stencil clip stack (push -> draw -> pop).
+  // Draw a contiguous instance range. With the builtin shader (shaderOnlyClip) the fragment
+  // shader resolves both aClipRect and CLIP_PATH coverage per instance, so the whole range
+  // draws in one instanced call; other programs split CLIP_PATH ranges into clip-state runs
+  // drawn through the bit-plane stencil clip stack (push -> draw -> pop).
   // `hasClipHint` (M37): when the caller already scanned exactly this range, pass
   // `scan.hasClipPath` to skip the pre-scan below; `undefined` keeps the internal scan.
   _drawInstanceRange(first, n, uploadData, clipTableRef, program, hasClipHint) {
@@ -3808,7 +3810,25 @@ export class WebGL2InstancedRenderer {
       return;
     }
     const shaderOnlyClip = Boolean(this._builtinShaderClipActive && program === this.program);
-    const stack = shaderOnlyClip ? null : this._ensureStencilClipStack();
+    if (shaderOnlyClip) {
+      for (let k = 0; k < n; k += 1) {
+        const base = (first + k) * stride;
+        if ((Math.round(uploadData[base + PARAMS_OFFSET + 3]) & INSTANCE_FLAGS.CLIP_PATH) !== 0) {
+          const slot = Math.round(uploadData[base + PARAMS_OFFSET + 2]);
+          if (slot < 0) {
+            throw this._clipContractError('clip-path', 'CLIP_PATH instance has no clip table slot', `slot=${slot}`, null);
+          }
+        }
+      }
+      this._useProgramTracked(program);
+      this._trackInstanceClips(uploadData, first, n, true);
+      this._bindInstanceAttribOffsets(first);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+      this._recordDrawCall();
+      this._stats.instanceCount += n;
+      return;
+    }
+    const stack = this._ensureStencilClipStack();
     let i = 0;
     while (i < n) {
       const base = (first + i) * stride;
@@ -3822,7 +3842,7 @@ export class WebGL2InstancedRenderer {
         const jClipped = (jFlags & INSTANCE_FLAGS.CLIP_PATH) !== 0;
         const jSlot = Math.round(uploadData[jBase + PARAMS_OFFSET + 2]);
         if (jClipped !== clipped) break;
-        if (clipped && !shaderOnlyClip && jSlot !== slot) break;
+        if (clipped && jSlot !== slot) break;
         j += 1;
       }
       const runLen = j - i;
@@ -3835,19 +3855,6 @@ export class WebGL2InstancedRenderer {
       } else {
         if (slot < 0) {
           throw this._clipContractError('clip-path', 'CLIP_PATH instance has no clip table slot', `slot=${slot}`, null);
-        }
-        if (shaderOnlyClip) {
-          // M500: the builtin AIR fragment shader resolves clip coverage per pixel from
-          // uClipTable (clipShapeCoverage with 1px AA), so the stencil mask is redundant.
-          // Draw the run directly and keep program/VAO caches intact.
-          this._useProgramTracked(program);
-          this._trackInstanceClips(uploadData, first + i, runLen, true);
-          this._bindInstanceAttribOffsets(first + i);
-          gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runLen);
-          this._recordDrawCall();
-          this._stats.instanceCount += runLen;
-          i = j;
-          continue;
         }
         const shape = this._stencilShapeForSlot(clipTableRef, slot);
         const drawClippedContent = () => {
