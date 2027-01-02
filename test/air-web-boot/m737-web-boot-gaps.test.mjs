@@ -230,14 +230,27 @@ test('m737 G1: present-only user composite is honored (present alias), still no 
 });
 
 test('m737 G1: hostile GL snapshot fails closed with RenderContractError (init still succeeds)', async () => {
-  // A GL object that satisfies the read-only peek (truthy shared GL) but
-  // explodes when the composite pipeline snapshots GL state: pass a bare
-  // object whose methods throw on first use.
+  const { createMockGL2 } = await import('./helpers.mjs');
   const envBundle = createFakeEnv();
-  const hostileGl = new Proxy({}, {
-    get(_target, prop) {
-      if (prop === 'canvas' || prop === 'drawingBufferWidth' || prop === 'drawingBufferHeight') return 0;
-      return () => { throw new Error('hostile GL'); };
+  const baseGl = createMockGL2({});
+  let hostile = false;
+  const hostileCause = new Error('hostile GL');
+  const hostileGl = new Proxy(baseGl, {
+    get(target, prop, receiver) {
+      if (prop === 'isContextLost') return () => false;
+      if (prop === 'createFramebuffer') return () => ({ id: 1 });
+      if (prop === 'checkFramebufferStatus') return () => target.FRAMEBUFFER_COMPLETE;
+      if (['deleteFramebuffer', 'deleteTexture', 'bindFramebuffer', 'bindTexture', 'framebufferTexture2D',
+        'bindRenderbuffer', 'deleteRenderbuffer', 'texParameteri', 'renderbufferStorage', 'framebufferRenderbuffer'].includes(prop)) {
+        return () => {};
+      }
+      if (prop === 'getParameter') {
+        return (...args) => {
+          if (hostile) throw hostileCause;
+          return target.getParameter(...args);
+        };
+      }
+      return Reflect.get(target, prop, receiver);
     },
   });
   const factory = compositeDriverAssembly({
@@ -266,6 +279,7 @@ test('m737 G1: hostile GL snapshot fails closed with RenderContractError (init s
   try {
     await boot.init();
     const hook = factory.instances[0].record.options.composite;
+    hostile = true;
     assert.throws(
       () => hook.snapshot({
         phase: 'pre-draw-snapshot',
@@ -274,8 +288,14 @@ test('m737 G1: hostile GL snapshot fails closed with RenderContractError (init s
         plan: { items: [{ kind: RENDER_KIND.BACKDROP_BLUR, nodeId: 1, blur: 3 }] },
         viewport: { width: 640, height: 480, dpr: 1 },
       }),
-      (err) => err instanceof RenderContractError && typeof err.code === 'string',
-      'hostile GL snapshot fails closed as RenderContractError',
+      (err) => {
+        if (!(err instanceof RenderContractError) || typeof err.code !== 'string') return false;
+        for (let cur = err; cur; cur = cur.cause) {
+          if (cur === hostileCause) return true;
+        }
+        return false;
+      },
+      'hostile GL snapshot fails closed as RenderContractError with hostile cause in chain',
     );
     const diag = boot.getDiagnostics();
     assert.ok(diag.frames.compositeSnapshotCalls >= 1);

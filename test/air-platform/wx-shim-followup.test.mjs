@@ -90,39 +90,64 @@ test('M632 decodeImage rejects zero-size results from bitmap and wx-image legs',
   );
 });
 
-test('M632 onResize falls through a throwing ResizeObserver to window resize, then rethrows when all fail', () => {
+test('M632 onResize uses working ResizeObserver and fails closed with typed cause when RO setup fails', () => {
+  const okEnv = createFakeEnv();
+  const host = createBrowserHost(okEnv);
+  const okSeen = [];
+  const okOff = host.onResize((vp) => okSeen.push(vp));
+  assert.equal(okEnv.__record.observers.length, 1);
+  okEnv.__record.observers[0].trigger();
+  assert.deepEqual(okSeen, [{ width: 800, height: 600, dpr: 2 }]);
+  okOff();
+  assert.equal(okEnv.__record.observerDisconnected.length, 1);
+
+  const roCause = new Error('RO unavailable');
   class ThrowingObserver {
-    constructor() { throw new Error('RO unavailable'); }
+    constructor() { throw roCause; }
   }
   const env = createFakeEnv();
   env.ResizeObserver = ThrowingObserver;
   delete env.__record;
-  const host = createBrowserHost(env);
+  const throwingHost = createBrowserHost(env);
   const seen = [];
-  const off = host.onResize((vp) => seen.push(vp));
+  assert.throws(
+    () => throwingHost.onResize((vp) => seen.push(vp)),
+    (err) => err instanceof Error
+      && err.code === 'BROWSER_HOST_RESIZE_OBSERVER_FAILED'
+      && err.cause === roCause,
+  );
   env.window.innerWidth = 640;
   env.window.innerHeight = 480;
   env.window.dispatch('resize', {});
-  assert.deepEqual(seen, [{ width: 640, height: 480, dpr: 2 }]);
-  off();
+  assert.deepEqual(seen, [], 'window resize fallback must never receive callbacks after RO setup failure');
+  assert.equal(env.window.listenerCount('resize'), 0, 'window resize fallback listener must never be attached');
 
-  // observe() throwing falls through the same way.
+  let disconnected = 0;
+  const observeCause = new Error('observe boom');
   class ObserveThrowingObserver {
-    observe() { throw new Error('observe boom'); }
-    disconnect() {}
+    observe() { throw observeCause; }
+    disconnect() { disconnected += 1; }
   }
   const env2 = createFakeEnv();
   env2.ResizeObserver = ObserveThrowingObserver;
-  const seen2 = [];
-  createBrowserHost(env2).onResize((vp) => seen2.push(vp));
+  assert.throws(
+    () => createBrowserHost(env2).onResize(() => {}),
+    (err) => err instanceof Error
+      && err.code === 'BROWSER_HOST_RESIZE_OBSERVER_FAILED'
+      && err.cause === observeCause,
+  );
+  assert.equal(disconnected, 1, 'partially constructed observer is disconnected');
   env2.window.dispatch('resize', {});
-  assert.equal(seen2.length, 1);
+  assert.equal(env2.window.listenerCount('resize'), 0);
 
-  // Every backend failing rethrows the original RO error (no silent swallow).
   const bare = createFakeEnv({ noResizeObserver: true });
-  bare.ResizeObserver = ThrowingObserver;
   delete bare.window.removeEventListener;
-  assert.throws(() => createBrowserHost(bare).onResize(() => {}), /RO unavailable/);
+  assert.throws(
+    () => createBrowserHost(bare).onResize(() => {}),
+    (err) => err instanceof Error
+      && err.code === 'BROWSER_HOST_RESIZE_UNAVAILABLE'
+      && err.message.includes('BrowserHost.onResize requires'),
+  );
 });
 
 test('M632 onInput degrades to canvas-only subscription without env.window', async () => {

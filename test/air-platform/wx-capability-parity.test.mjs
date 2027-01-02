@@ -46,7 +46,7 @@ test('M619 browser rAF still wins over wx rAF when both exist', () => {
   assert.equal(wxRafCalls, 0);
 });
 
-test('M619 getViewport falls back to wx.getWindowInfo then getSystemInfoSync', () => {
+test('M619 getViewport uses wx.getWindowInfo then getSystemInfoSync and fails closed on wx info errors', () => {
   const hostA = createBrowserHost(bareEnv({
     getWindowInfo: () => ({ windowWidth: 390, windowHeight: 844, pixelRatio: 3 }),
   }));
@@ -57,11 +57,23 @@ test('M619 getViewport falls back to wx.getWindowInfo then getSystemInfoSync', (
   }));
   assert.deepEqual(hostB.getViewport(), { width: 375, height: 812, dpr: 2 });
 
-  // A throwing info API degrades to the honest zero viewport, never NaN.
+  const cause = new Error('no info');
+  let legacyInfoCalls = 0;
   const hostC = createBrowserHost(bareEnv({
-    getWindowInfo() { throw new Error('no info'); },
+    getWindowInfo() { throw cause; },
+    getSystemInfoSync() {
+      legacyInfoCalls += 1;
+      return { windowWidth: 375, windowHeight: 812, pixelRatio: 2 };
+    },
   }));
-  assert.deepEqual(hostC.getViewport(), { width: 0, height: 0, dpr: 1 });
+  assert.throws(
+    () => hostC.getViewport(),
+    (err) => err instanceof Error
+      && err.code === 'BROWSER_HOST_VIEWPORT_INFO_FAILED'
+      && err.cause === cause
+      && err.cause.message === 'no info',
+  );
+  assert.equal(legacyInfoCalls, 0, 'getSystemInfoSync fallback must not run after getWindowInfo throws');
 });
 
 test('M619 getViewport keeps browser innerWidth when window exists (wx info ignored)', () => {
