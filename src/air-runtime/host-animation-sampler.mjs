@@ -557,6 +557,26 @@ function validStructuredTransitionRecords(records) {
   return records.every((record) => record && typeof record === 'object' && !Array.isArray(record));
 }
 
+function isTrimWhitespaceCode(code) {
+  if (code > 32) {
+    return code === 160 || code === 0x1680
+      || (code >= 0x2000 && code <= 0x200a) || code === 0x2028 || code === 0x2029
+      || code === 0x202f || code === 0x205f || code === 0x3000 || code === 0xfeff;
+  }
+  return (code >= 9 && code <= 13) || code === 32;
+}
+
+function hasNonTrimWhitespace(value) {
+  const len = value.length;
+  if (len === 0) return false;
+  if (!isTrimWhitespaceCode(value.charCodeAt(0))
+    && !isTrimWhitespaceCode(value.charCodeAt(len - 1))) return true;
+  for (let i = 1; i < len - 1; i += 1) {
+    if (!isTrimWhitespaceCode(value.charCodeAt(i))) return true;
+  }
+  return false;
+}
+
 function hasStructuredAnimationSource(style, styleMeta) {
   if (style === null || typeof style !== 'object') return false;
   let raw = style.animations;
@@ -672,6 +692,13 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
   // leaves no stale entries behind.
   const viewportScratch = { width: 0, height: 0 };
   const resolveResultScratch = { effectiveStyle: null, records: null, hasAny: false };
+  const overlayResolveScratch = {
+    animations: undefined,
+    animationStyle: undefined,
+    animation: undefined,
+    animationPlayState: undefined,
+    'animation-play-state': undefined,
+  };
   const pauseEntryPool = [];
   let emptyUst1Words = null;
   const rowsScratch = [];
@@ -768,16 +795,17 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     return value;
   }
 
-  function resolveVisitAnimationRecords(style, styleMeta, structured) {
+  function resolveVisitAnimationRecords(style, styleMeta, structured, pauseEntryOf) {
     if (!structured && !hasStructuredAnimationSource(style, styleMeta)) {
-      if (style !== null && typeof style.animation === 'string' && style.animation.trim().length > 0) {
+      const shorthand = style !== null ? style.animation : undefined;
+      if (typeof shorthand === 'string' && hasNonTrimWhitespace(shorthand)) {
         const psRaw = style.animationPlayState !== undefined
           ? style.animationPlayState
           : style['animation-play-state'];
         const psKey = psRaw === undefined || psRaw === null
           ? ''
           : (Array.isArray(psRaw) ? psRaw.map((s) => String(s)).join('\u0001') : String(psRaw));
-        const key = `${style.animation}\u0000${psKey}`;
+        const key = `${shorthand}\u0000${psKey}`;
         let cached = animationShorthandCache.get(key);
         if (cached === undefined) {
           const resolved = resolveAnimationRecordsForStyle(style);
@@ -798,30 +826,58 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       resolveResultScratch.hasAny = false;
       return resolveResultScratch;
     }
-    let effectiveStyle = style;
     if (structured) {
       const records = structured.animations !== undefined ? structured.animations : structured;
       if (records && (Array.isArray(records) || typeof records === 'object')) {
-        if (style !== null) {
-          // Prototype overlay keeps the resolved-records precedence without
-          // spreading a 128-word Uint32Array style row into a fresh object.
-          effectiveStyle = Object.create(style);
-          effectiveStyle.animations = records;
-        } else {
-          effectiveStyle = { animations: records };
+        // `resolveAnimationRecordsForStyle` consumes synchronously and reads only
+        // animations / animationStyle / animation / play-state fields (plus style
+        // metadata only when `animations` is nullish, which overlay records never
+        // are). Resolve on a fixed-shape scratch so property reads stay on own
+        // properties; release references immediately afterwards.
+        const scratch = overlayResolveScratch;
+        scratch.animations = records;
+        scratch.animation = style !== null ? style.animation : undefined;
+        scratch.animationPlayState = style !== null ? style.animationPlayState : undefined;
+        scratch['animation-play-state'] = style !== null ? style['animation-play-state'] : undefined;
+        let resolved;
+        try {
+          resolved = resolveAnimationRecordsForStyle(scratch);
+        } finally {
+          scratch.animations = undefined;
+          scratch.animation = undefined;
+          scratch.animationPlayState = undefined;
+          scratch['animation-play-state'] = undefined;
         }
+        const resolvedRecords = Array.isArray(resolved) ? resolved : EMPTY_RECORDS;
+        // `effectiveStyle` is only forwarded to the external pause callback (never
+        // returned by `sample()`). Use a fixed-shape own-property literal covering
+        // every field the runtime pause/origin logic reads instead of a prototype
+        // overlay object per visit.
+        const effectiveStyle = pauseEntryOf === null ? style : {
+          animations: records,
+          animation: style !== null ? style.animation : undefined,
+          animationPlayState: style !== null ? style.animationPlayState : undefined,
+          'animation-play-state': style !== null ? style['animation-play-state'] : undefined,
+          animationCreatedAtMs: style !== null ? style.animationCreatedAtMs : undefined,
+          createdAtMs: style !== null ? style.createdAtMs : undefined,
+          animationStartAtMs: style !== null ? style.animationStartAtMs : undefined,
+        };
+        resolveResultScratch.effectiveStyle = effectiveStyle;
+        resolveResultScratch.records = resolvedRecords;
+        resolveResultScratch.hasAny = resolvedRecords.length > 0;
+        return resolveResultScratch;
       }
     }
-    const resolved = resolveAnimationRecordsForStyle(effectiveStyle);
+    const resolved = resolveAnimationRecordsForStyle(style);
     const resolvedRecords = Array.isArray(resolved) ? resolved : EMPTY_RECORDS;
-    resolveResultScratch.effectiveStyle = effectiveStyle;
+    resolveResultScratch.effectiveStyle = style;
     resolveResultScratch.records = resolvedRecords;
     resolveResultScratch.hasAny = resolvedRecords.length > 0;
     return resolveResultScratch;
   }
   function resolveTransitionRecordsCached(style, styleMeta, transitionStructured) {
     if (transitionStructured === null && !hasStructuredTransitionSource(style, styleMeta)
-      && style !== null && typeof style.transition === 'string' && style.transition.trim().length > 0) {
+      && style !== null && typeof style.transition === 'string' && hasNonTrimWhitespace(style.transition)) {
       const key = style.transition;
       let cached = transitionShorthandCache.get(key);
       if (cached === undefined) {
@@ -999,13 +1055,13 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       }
       const styleAnimationShorthand = style !== null
         && typeof style.animation === 'string'
-        && style.animation.trim().length > 0;
+        && hasNonTrimWhitespace(style.animation);
       const hasShorthand = styleAnimationShorthand || rowAnimations.length > 0;
       const hasAnimationInput = hasShorthand || Boolean(structured);
       let effectiveStyle = style;
       let animationRecords = EMPTY_RECORDS;
       if (hasAnimationInput) {
-        const resolved = resolveVisitAnimationRecords(style, styleMeta, structured);
+        const resolved = resolveVisitAnimationRecords(style, styleMeta, structured, pauseEntryOf);
         effectiveStyle = resolved.effectiveStyle;
         if (resolved.hasAny) animationRecords = resolved.records;
       }
@@ -1030,7 +1086,8 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       }
 
       if (animationSamplingActive && animationRecords.length > 0) {
-        for (const record of animationRecords) {
+        for (let r = 0; r < animationRecords.length; r += 1) {
+          const record = animationRecords[r];
           const name = record && typeof record.name === 'string' ? record.name.trim() : '';
           if (name) keyframeNames.add(name);
         }
