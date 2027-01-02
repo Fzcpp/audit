@@ -3330,6 +3330,17 @@ function styleRowWordsEqual128(words, snapshot) {
   return true;
 }
 
+function hashStyleWords32(words) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < STYLE_STRIDE_U32; i += 4) {
+    h = Math.imul(h ^ words[i], 0x01000193) >>> 0;
+    h = Math.imul(h ^ words[i + 1], 0x01000193) >>> 0;
+    h = Math.imul(h ^ words[i + 2], 0x01000193) >>> 0;
+    h = Math.imul(h ^ words[i + 3], 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
 function normalizeStyleRowWordsValidated(words, nodeId) {
   const row = words.slice();
   const rev = row[0] >>> 0;
@@ -3373,6 +3384,16 @@ function normalizeStyleRowForKernelUncached(rawRow, nodeId) {
   return { row, original, stripped, revDowngraded: false };
 }
 
+function findNormalizeRowContent(words) {
+  const bucket = normalizeRowForKernelContentCache.get(hashStyleWords32(words));
+  if (bucket === undefined) return undefined;
+  for (let b = 0; b < bucket.length; b += 1) {
+    const hit = bucket[b];
+    if (styleRowWordsEqual128(words, hit.words)) return hit;
+  }
+  return undefined;
+}
+
 function memoizeNormalizeRowForKernel(rawRow, coreAbiVersion, nodeId) {
   if (rawRow instanceof Uint32Array && rawRow.length === STYLE_STRIDE_U32) {
     const byId = normalizeRowForKernelIdentityCache.get(rawRow);
@@ -3384,26 +3405,20 @@ function memoizeNormalizeRowForKernel(rawRow, coreAbiVersion, nodeId) {
         revDowngraded: false,
       };
     }
-    const bucketOuter = normalizeRowForKernelContentCache.get(rawRow[1]);
-    const bucket = bucketOuter !== undefined ? bucketOuter.get(rawRow[76]) : undefined;
-    if (bucket !== undefined) {
-      for (let b = 0; b < bucket.length; b += 1) {
-        const hit = bucket[b];
-        if (styleRowWordsEqual128(rawRow, hit.words)) {
-          normalizeRowForKernelIdentityCache.set(rawRow, hit);
-          return {
-            row: allocNormalizeRowCopy(hit.row),
-            original: rawRow.subarray(0),
-            stripped: hit.stripped,
-            revDowngraded: false,
-          };
-        }
-      }
+    const hit = findNormalizeRowContent(rawRow);
+    if (hit !== undefined) {
+      normalizeRowForKernelIdentityCache.set(rawRow, hit);
+      return {
+        row: allocNormalizeRowCopy(hit.row),
+        original: rawRow.subarray(0),
+        stripped: hit.stripped,
+        revDowngraded: false,
+      };
     }
     const original = rawRow.subarray(0);
     const { row, stripped } = normalizeStyleRowWordsValidated(original, nodeId);
     const template = { words: original.slice(), row: row.slice(), stripped };
-    insertNormalizeRowContent(rawRow[1], rawRow[76], template);
+    insertNormalizeRowContent(template);
     normalizeRowForKernelIdentityCache.set(rawRow, template);
     return { row, original, stripped, revDowngraded: false };
   }
@@ -3423,47 +3438,37 @@ function memoizeNormalizeRowForKernel(rawRow, coreAbiVersion, nodeId) {
       };
     }
   }
-  const bucketOuter = normalizeRowForKernelContentCache.get(words[1]);
-  const bucket = bucketOuter !== undefined ? bucketOuter.get(words[76]) : undefined;
-  if (bucket !== undefined) {
-    for (let b = 0; b < bucket.length; b += 1) {
-      const hit = bucket[b];
-      if (styleRowWordsEqual128(words, hit.words)) {
-        if (trackIdentity) normalizeRowForKernelIdentityCache.set(rawRow, hit);
-        return {
-          row: allocNormalizeRowCopy(hit.row),
-          original: words,
-          stripped: hit.stripped,
-          revDowngraded: false,
-        };
-      }
-    }
+  const hit = findNormalizeRowContent(words);
+  if (hit !== undefined) {
+    if (trackIdentity) normalizeRowForKernelIdentityCache.set(rawRow, hit);
+    return {
+      row: allocNormalizeRowCopy(hit.row),
+      original: words,
+      stripped: hit.stripped,
+      revDowngraded: false,
+    };
   }
   const original = words;
   const { row, stripped } = normalizeStyleRowWordsValidated(original, nodeId);
   const template = { words: original.slice(), row: row.slice(), stripped };
-  insertNormalizeRowContent(words[1], words[76], template);
+  insertNormalizeRowContent(template);
   if (trackIdentity) {
     normalizeRowForKernelIdentityCache.set(rawRow, template);
   }
   return { row, original, stripped, revDowngraded: false };
 }
 
-function insertNormalizeRowContent(w1, w76, template) {
+function insertNormalizeRowContent(template) {
   if (normalizeRowForKernelContentCount >= NORMALIZE_ROW_FOR_KERNEL_CACHE_MAX) {
     normalizeRowForKernelContentCache.clear();
     normalizeRowForKernelContentCount = 0;
   }
-  let bucketOuter = normalizeRowForKernelContentCache.get(w1);
-  if (bucketOuter === undefined) {
-    bucketOuter = new Map();
-    normalizeRowForKernelContentCache.set(w1, bucketOuter);
-  }
-  const bucket = bucketOuter.get(w76);
+  const h = hashStyleWords32(template.words);
+  const bucket = normalizeRowForKernelContentCache.get(h);
   if (bucket !== undefined) {
     bucket.push(template);
   } else {
-    bucketOuter.set(w76, [template]);
+    normalizeRowForKernelContentCache.set(h, [template]);
   }
   normalizeRowForKernelContentCount += 1;
 }
