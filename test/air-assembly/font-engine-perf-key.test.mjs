@@ -227,7 +227,7 @@ test('M662 caller mutation of options or nested font fields after a call never p
   }
 });
 
-test('M662 unknown option fields skip the cache and hostile option objects never throw', () => {
+test('M662 unknown option fields skip the cache and hostile option objects fail closed', () => {
   const engine = createEngine();
   try {
     resetFontEngineMemoStats();
@@ -236,41 +236,32 @@ test('M662 unknown option fields skip the cache and hostile option objects never
     assert.notEqual(a, b, 'unknown option field is not cached');
     assert.deepEqual(a.rect, b.rect);
 
+    const ownKeysCause = new Error('hostile ownKeys trap');
     const hostileOptions = new Proxy({ text: 'AB', lineHeightPx: 24, whiteSpace: 'nowrap' }, {
       get(target, prop) {
         if (prop === 'font') throw new Error('hostile font getter');
         return target[prop];
       },
       ownKeys() {
-        throw new Error('hostile ownKeys trap');
+        throw ownKeysCause;
       },
     });
-    let hostileResult;
-    assert.doesNotThrow(() => {
-      hostileResult = engine.layoutText(hostileOptions);
-    });
-    assert.ok(Array.isArray(hostileResult.lines));
+    assert.throws(
+      () => engine.layoutText(hostileOptions),
+      (err) => err && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS' && err.cause === ownKeysCause,
+    );
 
-    // Raw `font` objects are no longer plain-copied by layoutText: throwing accessors must be
-    // absorbed by the guarded descriptor readers.
+    const familyCause = new Error('hostile family');
     const hostileFont = {
       sizePx: 20,
       get family() {
-        throw new Error('hostile family');
-      },
-      get fontFamily() {
-        throw new Error('hostile fontFamily');
-      },
-      get fontFamilyList() {
-        throw new Error('hostile familyList');
+        throw familyCause;
       },
     };
-    let fontResult;
-    assert.doesNotThrow(() => {
-      fontResult = engine.layoutText({ text: 'AB', font: hostileFont, lineHeightPx: 24, whiteSpace: 'nowrap' });
-    });
-    assert.ok(Array.isArray(fontResult.lines));
-    assert.ok(fontResult.width > 0);
+    assert.throws(
+      () => engine.layoutText({ text: 'AB', font: hostileFont, lineHeightPx: 24, whiteSpace: 'nowrap' }),
+      (err) => err && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS' && err.cause === familyCause,
+    );
   } finally {
     engine.dispose();
   }

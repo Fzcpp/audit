@@ -378,12 +378,8 @@ export function toBytes(value) {
 }
 
 function parseCssFirstFamilyName(trimmed) {
-  try {
-    const parsed = parseFontFamilyList(trimmed);
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed[0];
-  } catch (_parseError) {
-    // Caller falls back to its own lenient handling.
-  }
+  const parsed = parseFontFamilyList(trimmed);
+  if (Array.isArray(parsed) && parsed.length > 0) return parsed[0];
   return null;
 }
 
@@ -402,11 +398,7 @@ function literalFamilyName(entry) {
 }
 
 function isArrayValue(value) {
-  try {
-    return Array.isArray(value);
-  } catch (_isArrayError) {
-    return false;
-  }
+  return Array.isArray(value);
 }
 
 export function firstFontFamilyName(value) {
@@ -485,7 +477,7 @@ function memoStoreBounded(map, key, value, limit) {
 
 // Content tag for memo keys: primitives encode losslessly, arrays encode their items,
 // anything else (objects/functions/symbols) returns null so the caller skips the memo
-// rather than risking a stale hit. Never throws on hostile values.
+// rather than risking a stale hit. Throwing getters/proxy traps fail closed.
 function memoTag(value, depth = 0) {
   if (value === null) return 'l';
   const type = typeof value;
@@ -501,15 +493,13 @@ function memoTag(value, depth = 0) {
 
 // Array tags are built straight off `value[i]` without the intermediate `safeArrayValues` copy
 // and per-item tag variables; the emitted `<length>#<itemTag>` form is identical to the
-// item-wise encoder. An unreadable element (throwing getter / proxy trap) skips the memo (null)
-// instead of serving a partial tag, and non-array objects / functions / symbols stay untaggable.
+// item-wise encoder. Non-array objects / functions / symbols stay untaggable (null); throwing
+// getters or proxy traps propagate as typed AIR_ASSEMBLY_INVALID_OPTIONS with `cause`.
 function arrayMemoTag(value, depth) {
-  let length;
-  let out;
   try {
-    length = value.length;
+    const length = value.length;
     if (!Number.isSafeInteger(length) || length < 0) return null;
-    out = `a${length}:`;
+    let out = `a${length}:`;
     for (let i = 0; i < length; i += 1) {
       const item = value[i];
       let tag;
@@ -528,10 +518,10 @@ function arrayMemoTag(value, depth) {
       }
       out += `${tag.length}#${tag}`;
     }
-  } catch (_tagError) {
-    return null;
+    return out;
+  } catch (err) {
+    rethrowTypedOrOptions(err, 'font-engine memo key: failed to read array value');
   }
-  return out;
 }
 
 // M945: bounded pure-string memo for candidateMemoKey key composition. Entries are keyed only
@@ -621,22 +611,17 @@ function deepFreezeInner(value, visited) {
   if (visited.has(value)) return true;
   visited.add(value);
   let allFrozen = true;
-  try {
-    if (Array.isArray(value)) {
-      for (let i = 0; i < value.length; i += 1) {
-        if (!deepFreezeInner(value[i], visited)) allFrozen = false;
-      }
-    } else {
-      const keys = Object.keys(value);
-      for (let i = 0; i < keys.length; i += 1) {
-        if (!deepFreezeInner(value[keys[i]], visited)) allFrozen = false;
-      }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      if (!deepFreezeInner(value[i], visited)) allFrozen = false;
     }
-    Object.freeze(value);
-  } catch (_freezeError) {
-    // Hostile/exotic object: leave unfrozen and never record it as proven frozen.
-    return false;
+  } else {
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i += 1) {
+      if (!deepFreezeInner(value[keys[i]], visited)) allFrozen = false;
+    }
   }
+  Object.freeze(value);
   if (!Object.isFrozen(value)) return false;
   if (allFrozen) deepFrozenValues.add(value);
   return allFrozen;
@@ -686,12 +671,10 @@ function familyListMemoStore(map, key, value) {
 // Single-pass depth-0 array tag identical to `memoTag(value)` for arrays, computing string tag
 // lengths arithmetically so string elements never allocate intermediate `s<len>:<item>` strings.
 function familyArrayMemoTag(value) {
-  let length;
-  let out;
   try {
-    length = value.length;
+    const length = value.length;
     if (!Number.isSafeInteger(length) || length < 0) return null;
-    out = `a${length}:`;
+    let out = `a${length}:`;
     for (let i = 0; i < length; i += 1) {
       const item = value[i];
       if (typeof item === 'string') {
@@ -717,10 +700,10 @@ function familyArrayMemoTag(value) {
         } else return null;
       }
     }
-  } catch (_tagError) {
-    return null;
+    return out;
+  } catch (err) {
+    rethrowTypedOrOptions(err, 'font-engine family list memo: failed to read array value');
   }
-  return out;
 }
 
 // Normalize a CSS font-family string / name array into `{ names, css }` (ordered names plus the
@@ -752,21 +735,10 @@ export function parseFamilyListInput(value) {
       }
     }
     const names = [];
-    let length = 0;
-    try {
-      length = value.length;
-    } catch (_lengthError) {
-      length = 0;
-    }
+    const length = value.length;
     if (Number.isSafeInteger(length) && length > 0) {
       for (let i = 0; i < length; i += 1) {
-        let item;
-        try {
-          item = value[i];
-        } catch (_itemError) {
-          continue;
-        }
-        const name = literalFamilyName(item);
+        const name = literalFamilyName(value[i]);
         if (name) names.push(name);
       }
     }
@@ -791,20 +763,14 @@ export function parseFamilyListInput(value) {
 function parseFamilyListString(value) {
   const trimmed = value.trim();
   if (!trimmed) return null;
-  try {
-    const parsed = parseFontFamilyList(trimmed);
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      const names = parsed.slice();
-      let css = quoteFamilyForCss(names[0]);
-      for (let i = 1; i < names.length; i += 1) css += ', ' + quoteFamilyForCss(names[i]);
-      return { names, css };
-    }
-  } catch (_parseError) {
-    // Fall through to the lenient first-name helper.
+  const parsed = parseFontFamilyList(trimmed);
+  if (Array.isArray(parsed) && parsed.length > 0) {
+    const names = parsed.slice();
+    let css = quoteFamilyForCss(names[0]);
+    for (let i = 1; i < names.length; i += 1) css += ', ' + quoteFamilyForCss(names[i]);
+    return { names, css };
   }
-  const first = firstFontFamilyName(trimmed);
-  if (!first) return null;
-  return { names: [first], css: quoteFamilyForCss(first) };
+  return null;
 }
 
 function positiveNumber(value, fallback) {
@@ -1053,9 +1019,8 @@ const SHORTHAND_MEMO_NULL_RESULT = Object.freeze({ miss: true });
 
 function readStyleFieldsForMemo(s, keys) {
   let out = '';
-  let i = 0;
   try {
-    for (; i < keys.length; i += 1) {
+    for (let i = 0; i < keys.length; i += 1) {
       const raw = s[keys[i]];
       // An explicit `undefined` is read as absent by every descriptor/shorthand reader, so
       // omitting it keeps the fingerprint injective without emitting `key=u;` padding.
@@ -1064,10 +1029,10 @@ function readStyleFieldsForMemo(s, keys) {
       if (tag === null) return null;
       out += `${keys[i]}=${tag.length}#${tag};`;
     }
-  } catch (_readError) {
-    return null;
+    return out;
+  } catch (err) {
+    rethrowTypedOrOptions(err, 'font-engine style memo: failed to read style fields');
   }
-  return out;
 }
 
 function styleShorthandFingerprint(s, sizeTag) {
@@ -1180,28 +1145,24 @@ function requestedStyleBase(style) {
 // to 400 (never bold). Kept in sync with font-faces.mjs clampFontWeight / resources.mjs.
 export function normalizeRequestedFontWeight(value, fallback = 400) {
   const fb = Number.isFinite(safeNumber(fallback, NaN)) && fallback > 0 ? fallback : 400;
-  try {
-    if (typeof value === 'string') {
-      const text = value.trim().toLowerCase();
-      if (text === 'normal') return 400;
-      if (text === 'bold') return 700;
-      if (text === 'bolder') return 700;
-      if (text === 'lighter') return 300;
-      if (text === '') return fb;
-      const first = text.split(/\s+/)[0];
-      const n = Number(first);
-      if (Number.isFinite(n) && n > 0) return n > 1000 ? 1000 : n;
-      return fb;
-    }
-    if (typeof value === 'number') {
-      if (!Number.isFinite(value) || value <= 0) return fb;
-      return value > 1000 ? 1000 : value;
-    }
-    if (Array.isArray(value)) {
-      for (const entry of safeArrayValues(value)) return normalizeRequestedFontWeight(entry, fb);
-      return fb;
-    }
-  } catch (_weightError) {
+  if (typeof value === 'string') {
+    const text = value.trim().toLowerCase();
+    if (text === 'normal') return 400;
+    if (text === 'bold') return 700;
+    if (text === 'bolder') return 700;
+    if (text === 'lighter') return 300;
+    if (text === '') return fb;
+    const first = text.split(/\s+/)[0];
+    const n = Number(first);
+    if (Number.isFinite(n) && n > 0) return n > 1000 ? 1000 : n;
+    return fb;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) return fb;
+    return value > 1000 ? 1000 : value;
+  }
+  if (Array.isArray(value)) {
+    for (const entry of safeArrayValues(value)) return normalizeRequestedFontWeight(entry, fb);
     return fb;
   }
   return fb;
@@ -1221,30 +1182,16 @@ function nonNegInt(value, fallback) {
 }
 
 function isNonEmptyArray(value) {
-  if (!isArrayValue(value)) return false;
-  try {
-    return value.length > 0;
-  } catch (_lengthError) {
-    return false;
-  }
+  return Array.isArray(value) && value.length > 0;
 }
 
 function safeArrayValues(value) {
-  if (!isArrayValue(value)) return [];
+  if (!Array.isArray(value)) return [];
   const items = [];
-  let length = 0;
-  try {
-    length = value.length;
-  } catch (_lengthError) {
-    return items;
-  }
+  const length = value.length;
   if (!Number.isSafeInteger(length) || length <= 0) return items;
   for (let i = 0; i < length; i += 1) {
-    try {
-      items.push(value[i]);
-    } catch (_itemError) {
-      // Skip unreadable elements so readable family names still resolve.
-    }
+    items.push(value[i]);
   }
   return items;
 }
@@ -1254,21 +1201,22 @@ function safeGet(target, key, fallback = undefined) {
   try {
     const value = target[key];
     return value === undefined ? fallback : value;
-  } catch (_readError) {
-    return fallback;
+  } catch (err) {
+    rethrowTypedOrOptions(err, `font-engine: failed to read property "${String(key)}"`);
   }
 }
 
 function safeNumber(value, fallback) {
-  // M62: numeric fast path — numbers skip the try/catch + Number() (both
-  // identity for them); every non-number still goes through the historical
-  // guarded coercion, so string/object traps degrade exactly as before.
   if (typeof value === 'number') return Number.isFinite(value) ? value : fallback;
   try {
     const n = Number(value);
     return Number.isFinite(n) ? n : fallback;
-  } catch (_numberError) {
-    return fallback;
+  } catch (err) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      `font-engine: failed to coerce numeric value: ${errorMessage(err)}`,
+      { cause: err },
+    );
   }
 }
 
@@ -1301,38 +1249,29 @@ function wordSpacingPx(value, fontSizePx) {
 
 // Own enumerable data snapshot with `excludeKeys` filtered out. `Object.keys` covers both plain
 // and exotic objects in one call (own enumerable string keys only, so inherited/non-enumerable
-// fields of class instances and hostile proxies collapse to `{}` instead of throwing); the
-// exclusion lookup is skipped entirely when no set is supplied, and unreadable properties are
-// omitted rather than thrown.
+// fields stay excluded); unreadable own properties and throwing proxy traps fail closed.
 function safePlainCopy(source, excludeKeys) {
   const out = {};
   if (!source || typeof source !== 'object') return out;
-  let keys;
   try {
-    keys = Object.keys(source);
-  } catch (_keysError) {
+    const keys = Object.keys(source);
+    const hasExclude = excludeKeys !== undefined && excludeKeys !== null;
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      if (hasExclude && excludeKeys.has(key)) continue;
+      const value = source[key];
+      // Plain assignment defines a writable/enumerable/configurable own data property just like
+      // defineProperty on a fresh object, without allocating a descriptor object per key.
+      if (key === '__proto__') {
+        Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
+      } else {
+        out[key] = value;
+      }
+    }
     return out;
+  } catch (err) {
+    rethrowTypedOrOptions(err, 'font-engine: failed to copy own properties');
   }
-  const hasExclude = excludeKeys !== undefined && excludeKeys !== null;
-  for (let i = 0; i < keys.length; i += 1) {
-    const key = keys[i];
-    if (hasExclude && excludeKeys.has(key)) continue;
-    let value;
-    try {
-      value = source[key];
-    } catch (_readError) {
-      // Omit unreadable property so downstream helpers use their defaults.
-      continue;
-    }
-    // Plain assignment defines a writable/enumerable/configurable own data property just like
-    // defineProperty on a fresh object, without allocating a descriptor object per key.
-    if (key === '__proto__') {
-      Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
-    } else {
-      out[key] = value;
-    }
-  }
-  return out;
 }
 
 /**
@@ -1391,10 +1330,10 @@ function descriptorFingerprint(style, defaultFamily, defaultSizePx) {
       if (tag === null) return null;
       out += `${key}=${tag.length}#${tag};`;
     }
-  } catch (_readError) {
-    return null;
+    return out;
+  } catch (err) {
+    rethrowTypedOrOptions(err, 'font-engine descriptor fingerprint: failed to read style fields');
   }
-  return out;
 }
 
 // Identity-keyed outer cache for descriptorMemoEntry: reuses the precomputed `{ spec, fingerprint }`
@@ -1425,32 +1364,16 @@ const builtinGetPrototypeOf = Object.getPrototypeOf;
 const builtinIsFrozen = Object.isFrozen;
 
 // Proxy detection without importing `node:util` (browser/wx safe):
-//  - Node: `process.getBuiltinModule('util').types.isProxy` (built-in C++ check, zero trap side effects);
-//  - browser/standalone: `structuredClone` throws DataCloneError on a Proxy.
-// If neither exists (`proxyProbe === null`) the frozen-skip fast path stays disabled and every hit
+// `process.getBuiltinModule('util').types.isProxy` (built-in C++ check, zero trap side effects).
+// If absent (`proxyProbe === null`) the frozen-skip fast path stays disabled and every hit
 // verifies via `descriptorMatchesSnapshot` (which compares actual property values directly).
 const proxyProbe = (() => {
-  try {
-    if (typeof process !== 'undefined' && typeof process.getBuiltinModule === 'function') {
-      const util = process.getBuiltinModule('util');
-      if (util && util.types && typeof util.types.isProxy === 'function') {
-        const fn = util.types.isProxy;
-        return (value) => {
-          try { return fn(value) === true ? true : false; } catch (_proxyCheckError) { return true; }
-        };
-      }
+  if (typeof process !== 'undefined' && typeof process.getBuiltinModule === 'function') {
+    const util = process.getBuiltinModule('util');
+    if (util && util.types && typeof util.types.isProxy === 'function') {
+      const fn = util.types.isProxy;
+      return (value) => fn(value) === true;
     }
-  } catch (_builtinError) {
-    // Restricted builtin lookup: fall through to structuredClone.
-  }
-  try {
-    if (typeof structuredClone === 'function') {
-      return (value) => {
-        try { structuredClone(value); return false; } catch (_cloneError) { return true; }
-      };
-    }
-  } catch (_cloneProbeError) {
-    // No structuredClone either.
   }
   return null;
 })();
@@ -1468,47 +1391,38 @@ function isCleanDescriptorPrototype(proto) {
   if (typeof proto !== 'object') return false;
   const cached = cleanPrototypeCache.get(proto);
   if (cached !== undefined) return cached;
-  try {
-    for (let current = proto; current !== null && current !== Object.prototype; current = builtinGetPrototypeOf(current)) {
-      for (let i = 0; i < DESCRIPTOR_KEY_COUNT; i += 1) {
-        if (builtinGetOwnPropertyDescriptor(current, DESCRIPTOR_STYLE_KEYS[i]) !== undefined) {
-          cleanPrototypeCache.set(proto, false);
-          return false;
-        }
-      }
-    }
+  for (let current = proto; current !== null && current !== Object.prototype; current = builtinGetPrototypeOf(current)) {
     for (let i = 0; i < DESCRIPTOR_KEY_COUNT; i += 1) {
-      if (builtinGetOwnPropertyDescriptor(Object.prototype, DESCRIPTOR_STYLE_KEYS[i]) !== undefined) {
+      if (builtinGetOwnPropertyDescriptor(current, DESCRIPTOR_STYLE_KEYS[i]) !== undefined) {
         cleanPrototypeCache.set(proto, false);
         return false;
       }
     }
-    cleanPrototypeCache.set(proto, true);
-    return true;
-  } catch (_protoCleanError) {
-    cleanPrototypeCache.set(proto, false);
-    return false;
   }
+  for (let i = 0; i < DESCRIPTOR_KEY_COUNT; i += 1) {
+    if (builtinGetOwnPropertyDescriptor(Object.prototype, DESCRIPTOR_STYLE_KEYS[i]) !== undefined) {
+      cleanPrototypeCache.set(proto, false);
+      return false;
+    }
+  }
+  cleanPrototypeCache.set(proto, true);
+  return true;
 }
 
 // Verifies own descriptors once at snapshot time and builds a bit mask of which DESCRIPTOR_STYLE_KEYS
-// are own data properties. Returns `-1` on own accessor / non-data slot or throwing trap, and `-2`
+// are own data properties. Returns `-1` on own accessor / non-data slot, and `-2`
 // when a Proxy is detected so Proxies bypass identity caching entirely.
 function ownDataPropertyMask(value) {
   if (proxyStatus(value) === true) return -2;
   let mask = 0;
-  try {
-    for (let i = 0; i < DESCRIPTOR_KEY_COUNT; i += 1) {
-      const pd = builtinGetOwnPropertyDescriptor(value, DESCRIPTOR_STYLE_KEYS[i]);
-      if (pd !== undefined) {
-        if (!('value' in pd)) return -1;
-        mask |= (1 << i);
-      }
+  for (let i = 0; i < DESCRIPTOR_KEY_COUNT; i += 1) {
+    const pd = builtinGetOwnPropertyDescriptor(value, DESCRIPTOR_STYLE_KEYS[i]);
+    if (pd !== undefined) {
+      if (!('value' in pd)) return -1;
+      mask |= (1 << i);
     }
-    return mask;
-  } catch (_ownDescError) {
-    return -1;
   }
+  return mask;
 }
 
 // Only plain objects (Object.prototype / null prototype) with no own accessors and no inherited
@@ -1516,48 +1430,30 @@ function ownDataPropertyMask(value) {
 // and Proxies keep the conservative computeDescriptorMemoEntry path.
 function isPlainDescriptorIdentityTarget(value) {
   if (value === null || typeof value !== 'object') return false;
-  try {
-    if (Array.isArray(value)) return false;
-    if (proxyProbe !== null && proxyProbe(value)) return false;
-    const proto = builtinGetPrototypeOf(value);
-    if (proto === null) return true;
-    if (proto !== Object.prototype) return false;
-    return isCleanDescriptorPrototype(proto);
-  } catch (_protoError) {
-    return false;
-  }
+  if (Array.isArray(value)) return false;
+  if (proxyProbe !== null && proxyProbe(value)) return false;
+  const proto = builtinGetPrototypeOf(value);
+  if (proto === null) return true;
+  if (proto !== Object.prototype) return false;
+  return isCleanDescriptorPrototype(proto);
 }
 
 function snapshotArraySlot(raw) {
-  let length;
-  try {
-    length = raw.length;
-  } catch (_lengthError) {
-    return null;
-  }
+  const length = raw.length;
   if (!Number.isSafeInteger(length) || length < 0 || length > MAX_SNAPSHOT_ARRAY_LENGTH) return null;
   if (proxyStatus(raw) === true) return null;
-  let proto;
-  try {
-    proto = builtinGetPrototypeOf(raw);
-  } catch (_protoError) {
-    return null;
-  }
+  const proto = builtinGetPrototypeOf(raw);
   if (proto !== Array.prototype && proto !== null) return null;
   const copy = new Array(length);
-  try {
-    for (let j = 0; j < length; j += 1) {
-      const pd = builtinGetOwnPropertyDescriptor(raw, j);
-      if (pd === undefined || !('value' in pd)) return null;
-      const item = pd.value;
-      const itemType = typeof item;
-      if (item !== null && itemType !== 'string' && itemType !== 'number'
-        && itemType !== 'boolean' && itemType !== 'undefined') return null;
-      if (itemType === 'number' && !Number.isFinite(item)) return null;
-      copy[j] = item;
-    }
-  } catch (_itemError) {
-    return null;
+  for (let j = 0; j < length; j += 1) {
+    const pd = builtinGetOwnPropertyDescriptor(raw, j);
+    if (pd === undefined || !('value' in pd)) return null;
+    const item = pd.value;
+    const itemType = typeof item;
+    if (item !== null && itemType !== 'string' && itemType !== 'number'
+      && itemType !== 'boolean' && itemType !== 'undefined') return null;
+    if (itemType === 'number' && !Number.isFinite(item)) return null;
+    copy[j] = item;
   }
   return copy;
 }
@@ -1567,27 +1463,23 @@ function descriptorMatchesSnapshot(style, slot) {
   if (builtinGetPrototypeOf(style) !== slot.proto) return false;
   const vals = slot.vals;
   const arrayCopies = slot.arrayCopies;
-  try {
-    for (let i = 0; i < DESCRIPTOR_KEY_COUNT; i += 1) {
-      const key = DESCRIPTOR_STYLE_KEYS[i];
-      const expected = vals[i];
-      if (arrayCopies[i] === undefined) {
-        if (style[key] !== expected) return false;
-      } else {
-        const current = style[key];
-        if (!isArrayValue(current)) return false;
-        const snap = arrayCopies[i];
-        const len = snap.length;
-        if (current.length !== len) return false;
-        for (let j = 0; j < len; j += 1) {
-          if (current[j] !== snap[j]) return false;
-        }
+  for (let i = 0; i < DESCRIPTOR_KEY_COUNT; i += 1) {
+    const key = DESCRIPTOR_STYLE_KEYS[i];
+    const expected = vals[i];
+    if (arrayCopies[i] === undefined) {
+      if (style[key] !== expected) return false;
+    } else {
+      const current = style[key];
+      if (!isArrayValue(current)) return false;
+      const snap = arrayCopies[i];
+      const len = snap.length;
+      if (current.length !== len) return false;
+      for (let j = 0; j < len; j += 1) {
+        if (current[j] !== snap[j]) return false;
       }
     }
-    return true;
-  } catch (_readError) {
-    return false;
   }
+  return true;
 }
 
 // `frozenVerified` hit path: zero getOwnPropertyDescriptor calls, zero prototype walks.
@@ -1598,25 +1490,21 @@ function descriptorFrozenSlotMatches(style, slot) {
   const vals = slot.vals;
   const arrayCopies = slot.arrayCopies;
   const ownMask = slot.ownMask;
-  try {
-    for (let i = 0; i < DESCRIPTOR_KEY_COUNT; i += 1) {
-      if ((ownMask & (1 << i)) === 0) {
-        if (style[DESCRIPTOR_STYLE_KEYS[i]] !== vals[i]) return false;
-      } else if (arrayCopies[i] !== undefined) {
-        const current = style[DESCRIPTOR_STYLE_KEYS[i]];
-        if (!isArrayValue(current)) return false;
-        const snap = arrayCopies[i];
-        const len = snap.length;
-        if (current.length !== len) return false;
-        for (let j = 0; j < len; j += 1) {
-          if (current[j] !== snap[j]) return false;
-        }
+  for (let i = 0; i < DESCRIPTOR_KEY_COUNT; i += 1) {
+    if ((ownMask & (1 << i)) === 0) {
+      if (style[DESCRIPTOR_STYLE_KEYS[i]] !== vals[i]) return false;
+    } else if (arrayCopies[i] !== undefined) {
+      const current = style[DESCRIPTOR_STYLE_KEYS[i]];
+      if (!isArrayValue(current)) return false;
+      const snap = arrayCopies[i];
+      const len = snap.length;
+      if (current.length !== len) return false;
+      for (let j = 0; j < len; j += 1) {
+        if (current[j] !== snap[j]) return false;
       }
     }
-    return true;
-  } catch (_readError) {
-    return false;
   }
+  return true;
 }
 
 // Called only after a snapshot match: promotes a live slot to the frozen fast path once the
@@ -1745,9 +1633,24 @@ function descriptorMemoEntry(style, defaultFamily, defaultSizePx) {
   return entry;
 }
 
+function rethrowTypedOrOptions(err, context) {
+  if (err && typeof err.code === 'string' && err.code.length > 0) throw err;
+  throw airAssemblyError(
+    AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+    `${context}: ${errorMessage(err)}`,
+    { cause: err },
+  );
+}
+
+
+
 // Public callers get a fresh unfrozen descriptor (and mutable familyList) on both miss and hit.
 export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSizePx = 16) {
-  return cloneDescriptor(descriptorMemoEntry(style, defaultFamily, defaultSizePx).spec);
+  try {
+    return cloneDescriptor(descriptorMemoEntry(style, defaultFamily, defaultSizePx).spec);
+  } catch (err) {
+    rethrowTypedOrOptions(err, 'fontDescriptorFromStyle');
+  }
 }
 
 function computeFontDescriptorFromStyle(style, defaultFamily, defaultSizePx) {
@@ -2246,12 +2149,8 @@ export function createAssemblyFontEngine(options = {}) {
     atlasPlanProviderInstalled = false;
     atlasPlanProviderInstalledValue = null;
     atlasPlanProviderPrevious = null;
-    try {
-      if (getAtlasPlanKernelProvider() === installed) {
-        setAtlasPlanKernelProvider(previous ?? null);
-      }
-    } catch (_atlasPlanProviderRestoreError) {
-      // Best-effort teardown.
+    if (getAtlasPlanKernelProvider() === installed) {
+      setAtlasPlanKernelProvider(previous ?? null);
     }
   }
 
@@ -2264,8 +2163,8 @@ export function createAssemblyFontEngine(options = {}) {
     if (shaper && typeof shaper.hasFamily === 'function') {
       try {
         if (shaper.hasFamily(family) === true) return true;
-      } catch (_familyError) {
-        // Fall through to the families actually opened through this adapter.
+      } catch (err) {
+        rethrowTypedOrOptions(err, `font-engine hasRegisteredFamily(${String(family)})`);
       }
     }
     return openedFamilies.has(family);
@@ -2301,8 +2200,8 @@ export function createAssemblyFontEngine(options = {}) {
         try {
           const raw = resolveFontFamilyList(ref);
           if (typeof raw === 'string' && raw.trim() !== '') return raw.trim();
-        } catch (_familyListError) {
-          // Fall through to the descriptor's own family field.
+        } catch (err) {
+          rethrowTypedOrOptions(err, `font-engine: resolveFontFamilyList(${String(ref)}) failed`);
         }
       }
     }
@@ -2388,15 +2287,11 @@ export function createAssemblyFontEngine(options = {}) {
       faceCoversByCmapCache.set(face, byCp);
     }
     if (byCp.has(cp)) return byCp.get(cp);
+    const bytes = toBytes(safeGet(face, 'bytes', undefined));
     let covered = false;
-    try {
-      const bytes = toBytes(safeGet(face, 'bytes', undefined));
-      if (bytes && bytes.byteLength > 0) {
-        const faceIndex = nonNegInt(safeGet(face, 'faceIndex', undefined), 0);
-        covered = fontHasCodePoint(bytes, cp, faceIndex) === true;
-      }
-    } catch (_cmapError) {
-      covered = false;
+    if (bytes && bytes.byteLength > 0) {
+      const faceIndex = nonNegInt(safeGet(face, 'faceIndex', undefined), 0);
+      covered = fontHasCodePoint(bytes, cp, faceIndex) === true;
     }
     byCp.set(cp, covered);
     return covered;
@@ -2458,12 +2353,7 @@ export function createAssemblyFontEngine(options = {}) {
     const requestedWeight = requestedSpec ? requestedSpec.weight : 400;
     const requestedStyle = requestedSpec ? requestedStyleBase(requestedSpec.style) : 'normal';
     const styleOrder = fontStyleFallbackOrder(requestedStyle);
-    let facesSnapshot;
-    try {
-      facesSnapshot = multiFace.faces.slice();
-    } catch (_facesError) {
-      return null;
-    }
+    const facesSnapshot = multiFace.faces.slice();
     let best = null;
     let bestScore = null;
     for (let i = 0; i < facesSnapshot.length; i += 1) {
@@ -2564,16 +2454,11 @@ export function createAssemblyFontEngine(options = {}) {
     const spec = descriptorMemoEntry(input, defaultFamily, defaultSizePx).spec;
     const rawFamily = familyListInputOf(input);
     const requested = firstFontFamilyName(rawFamily !== undefined ? rawFamily : '');
-    // Never let a hostile descriptor getter escape resolveRasterFont: fall back to the
-    // canonical spec (default family at the requested weight) for the copy step.
+    // Descriptor property reads and copy failures propagate fail-closed.
     function rasterCopy(patch) {
       const out = safePlainCopy(input, null);
       for (const key of Object.keys(patch)) {
-        try {
-          Object.defineProperty(out, key, { value: patch[key], enumerable: true, writable: true, configurable: true });
-        } catch (_defineError) {
-          // Hostile copy target: the canonical fields below still apply.
-        }
+        Object.defineProperty(out, key, { value: patch[key], enumerable: true, writable: true, configurable: true });
       }
       return out;
     }
@@ -2810,13 +2695,9 @@ export function createAssemblyFontEngine(options = {}) {
         addName(spec.family);
       }
       if (multiResolver) {
-        try {
-          const { chain } = multiChainFor(face);
-          for (const chainFace of chain) {
-            if (chainFace && typeof chainFace === 'object') addName(chainFace.family);
-          }
-        } catch (_chainError) {
-          // Chain resolution failure keeps the requested family list as-is.
+        const { chain } = multiChainFor(face);
+        for (const chainFace of chain) {
+          if (chainFace && typeof chainFace === 'object') addName(chainFace.family);
         }
       }
       if (names.length === 0) addName(defaultFamily);
@@ -3054,20 +2935,16 @@ export function createAssemblyFontEngine(options = {}) {
     function fontFamilyStrIdHookActiveFor(face) {
       if (!resolveFontFamilyList) return false;
       if (face === null || typeof face !== 'object' || proxyStatus(face) !== false) return true;
-      try {
-        const pd = builtinGetOwnPropertyDescriptor(face, 'fontFamilyStrId');
-        if (pd === undefined) {
-          // Without a getter or Proxy on this synchronous step, a missing own `fontFamilyStrId`
-          // on a clean-prototype plain object cannot change before `familyListInputOf` reads it.
-          return builtinGetPrototypeOf(face) !== Object.prototype
-            || builtinGetOwnPropertyDescriptor(Object.prototype, 'fontFamilyStrId') !== undefined;
-        }
-        if (!('value' in pd)) return true;
-        const ref = pd.value;
-        return ref !== undefined && ref !== null && ref !== 0xffffffff;
-      } catch (_descError) {
-        return true;
+      const pd = builtinGetOwnPropertyDescriptor(face, 'fontFamilyStrId');
+      if (pd === undefined) {
+        // Without a getter or Proxy on this synchronous step, a missing own `fontFamilyStrId`
+        // on a clean-prototype plain object cannot change before `familyListInputOf` reads it.
+        return builtinGetPrototypeOf(face) !== Object.prototype
+          || builtinGetOwnPropertyDescriptor(Object.prototype, 'fontFamilyStrId') !== undefined;
       }
+      if (!('value' in pd)) return true;
+      const ref = pd.value;
+      return ref !== undefined && ref !== null && ref !== 0xffffffff;
     }
 
     function fontLookupForFace(face) {
@@ -3716,18 +3593,12 @@ export function createAssemblyFontEngine(options = {}) {
     const wsType = typeof wordSpacing;
     if (wsType !== 'number' && wsType !== 'string' && wsType !== 'boolean') return undefined;
     if (opts === null || typeof opts !== 'object' || font === null || typeof font !== 'object') return undefined;
-    let optsKeys;
-    let fontKeys;
-    try {
-      const optsProto = Object.getPrototypeOf(opts);
-      const fontProto = Object.getPrototypeOf(font);
-      if ((optsProto !== Object.prototype && optsProto !== null)
-        || (fontProto !== Object.prototype && fontProto !== null)) return undefined;
-      optsKeys = Object.keys(opts);
-      fontKeys = Object.keys(font);
-    } catch (_fastKeyError) {
-      return undefined;
-    }
+    const optsProto = Object.getPrototypeOf(opts);
+    const fontProto = Object.getPrototypeOf(font);
+    if ((optsProto !== Object.prototype && optsProto !== null)
+      || (fontProto !== Object.prototype && fontProto !== null)) return undefined;
+    const optsKeys = Object.keys(opts);
+    const fontKeys = Object.keys(font);
     const optsSlots = layoutMemoOptsSlots;
     const fontSlots = layoutMemoFontSlots;
     const pair = lastLayoutMemo !== null && lastLayoutMemo.optsVals === layoutMemoValsA.opts
@@ -3966,12 +3837,43 @@ export function createAssemblyFontEngine(options = {}) {
     layoutText(options = {}) {
       assertAlive();
       assertFontReady();
+      try {
+        return layoutTextFailClosed(options);
+      } catch (err) {
+        rethrowTypedOrOptions(err, 'font-engine layoutText');
+      }
+    },
+    /**
+     * Layout-engine measure callback: returns `{ width, height, lines:[{x,y,w,h}] }`.
+     */
+    measureText(text, style, extra) {
+      assertAlive();
+      assertFontReady();
+      try {
+        return measureTextFailClosed(text, style, extra);
+      } catch (err) {
+        rethrowTypedOrOptions(err, 'font-engine measureText');
+      }
+    },
+    emitGlyphQuads(options = {}) {
+      assertAlive();
+      assertFontReady();
+      return emitGlyphQuadsFailClosed(options);
+    },
+    getStats() {
+      return fontEngineGetStats();
+    },
+    dispose() {
+      return fontEngineDispose();
+    },
+  };
+
+  function layoutTextFailClosed(options) {
       const opts = safePlainCopy(options, LAYOUT_OPTIONS_EXCLUDE_KEYS);
       const rawOpts = options && typeof options === 'object' ? options : {};
       const rawStyle = safeGet(rawOpts, 'style', null);
-      // `style` / `font` are only read through guarded accessors (`layoutFontSpec` →
-      // `fontDescriptorFromStyle` / `familyListInputOf` / `safeGet`), so they pass through without
-      // another plain copy: the single `opts` copy above is the only snapshot layoutText mutates.
+      // `style` / `font` are read per key via `safeGet` / `layoutFontSpec` (which fail closed
+      // on throwing getters), so they pass through without another plain copy.
       const style = rawStyle && typeof rawStyle === 'object' ? rawStyle : null;
       const rawFont = safeGet(rawOpts, 'font', undefined);
       const fontInput = rawFont !== undefined ? rawFont : (style || undefined);
@@ -3989,8 +3891,12 @@ export function createAssemblyFontEngine(options = {}) {
       if (opts.text !== undefined && opts.text !== null && typeof opts.text !== 'string') {
         try {
           opts.text = String(opts.text);
-        } catch (_textError) {
-          opts.text = '';
+        } catch (err) {
+          throw airAssemblyError(
+            AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+            `font-engine layoutText: text is not string-coercible: ${errorMessage(err)}`,
+            { cause: err },
+          );
         }
       }
       if (opts.letterSpacing !== undefined) {
@@ -3999,23 +3905,21 @@ export function createAssemblyFontEngine(options = {}) {
           : safeNumber(opts.letterSpacing, 0);
       }
       return runTextLayout(opts, font, metricsProvider, wordSpacing);
-    },
-    /**
-     * Layout-engine measure callback: returns `{ width, height, lines:[{x,y,w,h}] }`.
-     */
-    measureText(text, style, extra) {
-      assertAlive();
-      assertFontReady();
+  }
+
+  function measureTextFailClosed(text, style, extra) {
       let raw = '';
       try {
         raw = text === null || text === undefined ? '' : String(text);
-      } catch (_textError) {
-        raw = '';
+      } catch (err) {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+          `font-engine measureText: text is not string-coercible: ${errorMessage(err)}`,
+          { cause: err },
+        );
       }
-      // `style` is read only through guarded per-key accessors below and `layoutFontSpec`
-      // (which reads through `safeGet` / fingerprint-guarded memo helpers), so no plain copy is
-      // taken: the previous `safePlainCopy(style)` duplicated the whole style record on every
-      // measure while no consumer ever mutated it.
+      // `style` is read per key through `layoutFontSpec` / `safeGet` (which propagate
+      // unreadable properties as typed errors), so no plain copy is needed.
       const s = style && typeof style === 'object' ? style : {};
       const font = layoutFontSpec(s);
       const fontSizePx = font.sizePx;
@@ -4043,8 +3947,8 @@ export function createAssemblyFontEngine(options = {}) {
         textAlign: rawTextAlign === undefined || rawTextAlign === null ? 'left' : rawTextAlign,
         textTransform: rawTextTransform === undefined || rawTextTransform === null ? 'none' : rawTextTransform,
       };
-      // `extra` is read through guarded accessors as well (maxWidth, then width fallback), so no
-      // plain copy is taken; unreadable fields read as absent, matching the previous copy.
+      // `extra` is read per key via `safeGet` (maxWidth, then width when maxWidth is absent),
+      // so no plain copy is taken and unreadable fields fail closed.
       const extraObj = extra && typeof extra === 'object' ? extra : null;
       if (extraObj) {
         const explicitMaxWidth = safeGet(extraObj, 'maxWidth', undefined);
@@ -4062,78 +3966,63 @@ export function createAssemblyFontEngine(options = {}) {
         h: Math.max(0, Number.isFinite(line.height) ? line.height : lineHeightPx),
       }));
       return { width, height, lines };
-    },
-    /**
-     * Runtime-facing emitGlyphQuads(options) delegating to air-font with the shared atlas.
-     */
-    emitGlyphQuads(options = {}) {
-      assertAlive();
-      assertFontReady();
-      const opts = options && typeof options === 'object' ? { ...options } : {};
-      if (!opts.atlas) opts.atlas = atlas;
-      if (!opts.font) {
-        const spec = descriptorMemoEntry(null, defaultFamily, defaultSizePx).spec;
-        opts.font = { ...spec, familyList: spec.familyList ? spec.familyList.slice() : null };
+  }
+
+  function emitGlyphQuadsFailClosed(options) {
+    const opts = options && typeof options === 'object' ? { ...options } : {};
+    if (!opts.atlas) opts.atlas = atlas;
+    if (!opts.font) {
+      const spec = descriptorMemoEntry(null, defaultFamily, defaultSizePx).spec;
+      opts.font = { ...spec, familyList: spec.familyList ? spec.familyList.slice() : null };
+    }
+    return emitGlyphQuadsImpl(opts);
+  }
+
+  function fontEngineGetStats() {
+    const atlasStats = atlas && typeof atlas.getStats === 'function' ? atlas.getStats() : null;
+    return {
+      family: defaultFamily,
+      faceOpened,
+      openedFamilies: [...openedFamilies],
+      disposed,
+      textLayoutKernel: textLayoutKernelSource,
+      glyphCount: atlasStats ? atlasStats.glyphCount : 0,
+      atlas: atlasStats,
+      atlasGeneration: atlasTracker ? atlasTracker.generation : 0,
+      faces: multiFace ? multiFace.faces.map(publicFaceInfo) : [],
+      fallbackFamilies: multiFace ? multiFace.fallbackFamilies.slice() : [],
+      fontStack: multiResolver
+        ? { faceCount: multiResolver.size, defaultChain: multiResolver.defaultChainNames.slice(), perCodePointFallback: true }
+        : null,
+      fontAssetCount: fontAssetEntries.length,
+      fontAssetFamilies: fontAssetEntries.map((entry) => entry.family || null),
+      metricsSource: fontAssetProvider !== null
+        ? 'font-asset'
+        : (shaperBackedMetricsProvider !== null && metricsProvider === shaperBackedMetricsProvider ? 'shaper' : 'missing-font-asset'),
+    };
+  }
+
+  function fontEngineDispose() {
+    if (disposed) return { disposed: true, alreadyDisposed: true };
+    disposed = true;
+    try {
+      if (textLayoutKernelFacade && typeof textLayoutKernelFacade.dispose === 'function') {
+        textLayoutKernelFacade.dispose();
       }
-      return emitGlyphQuadsImpl(opts);
-    },
-    getStats() {
-      const atlasStats = atlas && typeof atlas.getStats === 'function' ? atlas.getStats() : null;
-      return {
-        family: defaultFamily,
-        faceOpened,
-        openedFamilies: [...openedFamilies],
-        disposed,
-        textLayoutKernel: textLayoutKernelSource,
-        glyphCount: atlasStats ? atlasStats.glyphCount : 0,
-        atlas: atlasStats,
-        atlasGeneration: atlasTracker ? atlasTracker.generation : 0,
-        faces: multiFace ? multiFace.faces.map(publicFaceInfo) : [],
-        fallbackFamilies: multiFace ? multiFace.fallbackFamilies.slice() : [],
-        fontStack: multiResolver
-          ? { faceCount: multiResolver.size, defaultChain: multiResolver.defaultChainNames.slice(), perCodePointFallback: true }
-          : null,
-        fontAssetCount: fontAssetEntries.length,
-        fontAssetFamilies: fontAssetEntries.map((entry) => entry.family || null),
-        metricsSource: fontAssetProvider !== null
-          ? 'font-asset'
-          : (shaperBackedMetricsProvider !== null && metricsProvider === shaperBackedMetricsProvider ? 'shaper' : 'missing-font-asset'),
-      };
-    },
-    dispose() {
-      if (disposed) return { disposed: true, alreadyDisposed: true };
-      disposed = true;
-      try {
-        if (textLayoutKernelFacade && typeof textLayoutKernelFacade.dispose === 'function') {
-          try {
-            textLayoutKernelFacade.dispose();
-          } catch (_kernelError) {
-            // Best-effort session release.
-          }
-        }
-        textLayoutKernelFacade = null;
-        if (atlas && typeof atlas.clear === 'function') {
-          try {
-            atlas.clear();
-          } catch (_clearError) {
-            // Best-effort cleanup.
-          }
-        }
-        if (ownsShaper && typeof shaper.dispose === 'function') {
-          try {
-            shaper.dispose();
-          } catch (_shaperError) {
-            // Best-effort cleanup.
-          }
-        }
-      } finally {
-        // M536: restore the module atlas-plan provider even if a teardown step
-        // above throws (identity-guarded so newer engines keep their provider).
-        restoreAtlasPlanKernelProvider();
+      textLayoutKernelFacade = null;
+      if (atlas && typeof atlas.clear === 'function') {
+        atlas.clear();
       }
-      return { disposed: true, alreadyDisposed: false };
-    },
-  };
+      if (ownsShaper && typeof shaper.dispose === 'function') {
+        shaper.dispose();
+      }
+    } finally {
+      // M536: restore the module atlas-plan provider even if a teardown step
+      // above throws (identity-guarded so newer engines keep their provider).
+      restoreAtlasPlanKernelProvider();
+    }
+    return { disposed: true, alreadyDisposed: false };
+  }
 
   // M536: bind the module atlas-plan provider for the engine lifetime only after
   // every fallible construction step has completed, so a constructor failure can
