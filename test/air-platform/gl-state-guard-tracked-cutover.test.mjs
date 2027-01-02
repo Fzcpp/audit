@@ -352,3 +352,49 @@ test('guard hot-path contract: resolved descriptors are reused internally while 
   assert.equal(guard.getStats().snapshotCaptures, 2);
   assert.equal(guard.getStats().restoreErrors, 0);
 });
+
+test('guard restore isolation: frozen snapshot with throwing index getter restores remaining entries and aggregates error', () => {
+  const gl = createMockGl();
+  const guard = createGlStateGuard({ gl, snapshotKeys: [] });
+
+  const clean = Object.freeze([
+    Object.freeze({ name: 'VIEWPORT', param: C.VIEWPORT, value: [1, 2, 300, 200] }),
+    Object.freeze({ name: 'BLEND', param: C.BLEND, value: false }),
+  ]);
+  guard.afterUiPass(clean);
+  assert.deepEqual(gl.calls, [
+    ['disable', C.BLEND],
+    ['viewport', 1, 2, 300, 200],
+  ], 'normal frozen snapshot restores cleanly in reverse order');
+  assert.equal(guard.getStats().restoreErrors, 0);
+
+  gl.calls.length = 0;
+  const arr = [
+    Object.freeze({ name: 'VIEWPORT', param: C.VIEWPORT, value: [1, 2, 3, 4] }),
+    null,
+    Object.freeze({ name: 'BLEND', param: C.BLEND, value: false }),
+  ];
+  Object.defineProperty(arr, 1, {
+    get() { throw new Error('idx-boom'); },
+    configurable: true,
+  });
+  Object.freeze(arr);
+
+  assert.throws(
+    () => guard.afterUiPass(arr),
+    (err) => {
+      assert.equal(err.name, 'GlStateRestoreError');
+      assert.equal(err.code, 'GL_STATE_RESTORE_ERRORS');
+      assert.equal(err.errors.length, 1);
+      assert.equal(err.errors[0].name, 'SNAPSHOT_ENTRY');
+      assert.equal(err.errors[0].error.message, 'idx-boom');
+      return true;
+    },
+  );
+  assert.equal(guard.getStats().restoreErrors, 1, 'stats.restoreErrors increments by 1 for the failed index');
+  assert.deepEqual(gl.calls, [
+    ['disable', C.BLEND],
+    ['viewport', 1, 2, 3, 4],
+  ], 'both BLEND and VIEWPORT entries are still restored in reverse order around the failed index');
+  assert.equal(guard.getStats().activeDepth, 0);
+});

@@ -359,23 +359,6 @@ export function createGlStateGuard(options = {}) {
     if (typeof length !== 'number' || !Number.isFinite(length) || length < 0) length = 0;
     length = Math.floor(length);
     let recordErrors = null;
-    if (length === 0) {
-      if (errors !== null) {
-        stats.restoreErrors += errors.length;
-        throwRestoreAggregate(errors);
-      }
-      return;
-    }
-    if (Array.isArray(saved) && Object.isFrozen(saved)) {
-      for (let i = 0; i < length; i += 1) {
-        const entry = saved[i];
-        if (entry !== null && typeof entry === 'object' && Object.isFrozen(entry)) continue;
-        recordErrors = new Array(length);
-        break;
-      }
-    } else {
-      recordErrors = new Array(length);
-    }
     const entries = new Array(length);
     for (let i = 0; i < length; i += 1) {
       try {
@@ -452,12 +435,12 @@ export function createGlStateGuard(options = {}) {
       }
     }
     if (errors !== null && errors.length > 0) {
-      throwRestoreAggregate(errors);
+      stats.restoreErrors += errors.length;
+      throw buildRestoreAggregate(errors);
     }
   }
 
-  function throwRestoreAggregate(errors) {
-    stats.restoreErrors += errors.length;
+  function buildRestoreAggregate(errors) {
     const names = errors.map((entry) => entry.name).join(', ');
     const aggregate = new Error(
       `GL state guard failed to restore ${errors.length} parameter(s): ${names}`,
@@ -466,7 +449,7 @@ export function createGlStateGuard(options = {}) {
     aggregate.name = 'GlStateRestoreError';
     aggregate.code = 'GL_STATE_RESTORE_ERRORS';
     aggregate.errors = errors;
-    throw aggregate;
+    return aggregate;
   }
 
   function applyUiState() {
