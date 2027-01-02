@@ -618,6 +618,7 @@ const ITEM_PLAN_MAX_TEXT_LENGTH = 65536;
 const ITEM_PLAN_CACHE_CHAR_BUDGET = 262144;
 const itemPlanCaches = [new Map(), new Map()]; // [0] trim-edge modes, [1] pre/pre-wrap
 const itemPlanCacheChars = [0, 0];
+const itemPlanLastKeys = [null, null];
 
 // Bounded caches for pure short-text preprocessing (applyTextTransform and
 // normalizeWhiteSpaceText). Both are deterministic functions of (text, mode)
@@ -668,18 +669,24 @@ function f32MemoBits(value) {
 
 function createKernelMemoCache() {
   const cache = new Map();
+  const NO_KEY = {};
+  let lastKey = NO_KEY;
   let chars = 0;
   const reset = () => {
     cache.clear();
     chars = 0;
+    lastKey = NO_KEY;
   };
   kernelMemoResets.add(reset);
   const handle = {
     get(key) {
       const entry = cache.get(key);
       if (entry === undefined) return undefined;
-      cache.delete(key);
-      cache.set(key, entry);
+      if (key !== lastKey) {
+        cache.delete(key);
+        cache.set(key, entry);
+        lastKey = key;
+      }
       return entry.value;
     },
     set(key, value, textLength) {
@@ -695,9 +702,11 @@ function createKernelMemoCache() {
         if (oldestKey === undefined) break;
         const oldest = cache.get(oldestKey);
         cache.delete(oldestKey);
+        if (oldestKey === lastKey) lastKey = NO_KEY;
         chars -= oldest.chars;
       }
       cache.set(key, { value, chars: length });
+      lastKey = key;
       chars += length;
     },
     reset,
@@ -953,11 +962,16 @@ function buildLayoutWrapMemoKey(
   return key;
 }
 
+let layoutWrapMemoLastKey = null;
+
 function getLayoutWrapMemo(key) {
   const entry = layoutWrapMemo.get(key);
   if (entry === undefined) return undefined;
-  layoutWrapMemo.delete(key);
-  layoutWrapMemo.set(key, entry);
+  if (key !== layoutWrapMemoLastKey) {
+    layoutWrapMemo.delete(key);
+    layoutWrapMemo.set(key, entry);
+    layoutWrapMemoLastKey = key;
+  }
   return entry;
 }
 
@@ -1011,6 +1025,7 @@ function setLayoutWrapMemo(key, rawLines, fallbackRuns, textLength) {
     if (oldestKey === undefined) break;
     const oldest = layoutWrapMemo.get(oldestKey);
     layoutWrapMemo.delete(oldestKey);
+    if (oldestKey === layoutWrapMemoLastKey) layoutWrapMemoLastKey = null;
     layoutWrapMemoChars -= oldest.chars;
   }
   layoutWrapMemo.set(key, {
@@ -1018,6 +1033,7 @@ function setLayoutWrapMemo(key, rawLines, fallbackRuns, textLength) {
     fallbackRuns: fallbackRuns === undefined ? undefined : freezeFallbackRuns(cloneFallbackRuns(fallbackRuns)),
     chars: length,
   });
+  layoutWrapMemoLastKey = key;
   layoutWrapMemoChars += length;
 }
 
@@ -1033,6 +1049,7 @@ export function clearTextLayoutMemoCaches() {
   }
   layoutWrapMemo.clear();
   layoutWrapMemoChars = 0;
+  layoutWrapMemoLastKey = null;
   textTransformShortCache.clear();
   whiteSpaceShortCache.clear();
   shortTextCacheChars[0] = 0;
@@ -1218,8 +1235,11 @@ function getItemPlan(normalizedText, preserveSpaces) {
   const cache = itemPlanCaches[slot];
   const cached = cache.get(normalizedText);
   if (cached !== undefined) {
-    cache.delete(normalizedText);
-    cache.set(normalizedText, cached);
+    if (itemPlanLastKeys[slot] !== normalizedText) {
+      cache.delete(normalizedText);
+      cache.set(normalizedText, cached);
+      itemPlanLastKeys[slot] = normalizedText;
+    }
     return cached;
   }
   const plan = computeItemPlan(normalizedText, preserveSpaces);
@@ -1230,9 +1250,11 @@ function getItemPlan(normalizedText, preserveSpaces) {
       const oldest = cache.keys().next().value;
       if (oldest === undefined) break;
       cache.delete(oldest);
+      if (itemPlanLastKeys[slot] === oldest) itemPlanLastKeys[slot] = null;
       chars -= oldest.length;
     }
     cache.set(normalizedText, plan);
+    itemPlanLastKeys[slot] = normalizedText;
     itemPlanCacheChars[slot] = chars + len;
   }
   return plan;
@@ -1258,6 +1280,9 @@ function buildItems(plan, reader, letterSpacing, wordSpacing, kerning, preserveS
   const spacingAfter = plan.spacingAfter;
   const ignored = plan.ignored;
   const hasGetFontId = typeof reader.getFontId === 'function';
+  const getAdvance = reader.getAdvance;
+  const getFontId = hasGetFontId ? reader.getFontId : null;
+  const getKern = reader.getKern;
   const items = new Array(n);
   for (let i = 0; i < n; i += 1) {
     const k = kind[i];
@@ -1268,8 +1293,8 @@ function buildItems(plan, reader, letterSpacing, wordSpacing, kerning, preserveS
       continue;
     }
     if (k === 1) {
-      const baseAdvance = reader.getAdvance(0x20);
-      const spaceFontId = hasGetFontId ? reader.getFontId(0x20) : undefined;
+      const baseAdvance = getAdvance(0x20);
+      const spaceFontId = hasGetFontId ? getFontId(0x20) : undefined;
       items[i] = { kind: 'space', cp: 0x20, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance + wordSpacing, wordSep: true, hidden: false, spacingAfter: spacing, fontId: spaceFontId };
       continue;
     }
@@ -1282,9 +1307,9 @@ function buildItems(plan, reader, letterSpacing, wordSpacing, kerning, preserveS
       items[i] = { kind: 'char', cp, char: chars[i], baseAdvance: undefined, kern: 0, advancePx: 0, wordSep: false, hidden: false, spacingAfter: spacing };
       continue;
     }
-    const baseAdvance = reader.getAdvance(cp);
+    const baseAdvance = getAdvance(cp);
     const wordSep = wordSeps[i] === 1;
-    const advanceFontId = hasGetFontId ? reader.getFontId(cp) : undefined;
+    const advanceFontId = hasGetFontId ? getFontId(cp) : undefined;
     if (hasGetFontId && advanceFontId === undefined) {
       throw new TypeError('layoutText: metricsProvider getFontId must return a string or null');
     }
@@ -1294,29 +1319,29 @@ function buildItems(plan, reader, letterSpacing, wordSpacing, kerning, preserveS
   }
 
   // 跨簇间若有被忽略的零宽格式符（如 A\u200B 组合记号前的 ZWSP），kern 只在相邻可见基字间计算（跳过中间 hidden 项）。
-  let lastVisibleCp = -1;
-  let prevVisibleItem = null;
-  for (let i = 0; i < n; i += 1) {
-    if (kind[i] === 2) {
-      lastVisibleCp = -1;
-      prevVisibleItem = null;
-      continue;
-    }
-    if (ignored[i] === 1) continue;
-    const it = items[i];
-    if (kerning && lastVisibleCp >= 0) {
-      // M913: kern only within one selected face (a fontId change zeroes it
-      // even when the provider itself returns a cross-face pair value).
-      const sameFace = it.fontId === undefined || prevVisibleItem === null
-        || prevVisibleItem.fontId === undefined
-        || prevVisibleItem.fontId === it.fontId;
-      if (sameFace) {
-        const k = Number(reader.getKern(lastVisibleCp, it.cp));
-        it.kern = Number.isFinite(k) ? k : 0;
+  if (kerning) {
+    let lastVisibleCp = -1;
+    let prevVisibleFontId;
+    for (let i = 0; i < n; i += 1) {
+      if (kind[i] === 2) {
+        lastVisibleCp = -1;
+        prevVisibleFontId = undefined;
+        continue;
       }
+      if (ignored[i] === 1) continue;
+      const it = items[i];
+      if (lastVisibleCp >= 0) {
+        // M913: kern only within one selected face (a fontId change zeroes it
+        // even when the provider itself returns a cross-face pair value).
+        const fontId = it.fontId;
+        if (fontId === undefined || prevVisibleFontId === undefined || prevVisibleFontId === fontId) {
+          const k = Number(getKern(lastVisibleCp, it.cp));
+          it.kern = Number.isFinite(k) ? k : 0;
+        }
+      }
+      lastVisibleCp = it.cp;
+      prevVisibleFontId = it.fontId;
     }
-    lastVisibleCp = it.cp;
-    prevVisibleItem = it;
   }
   // M1001 tabular-nums 步进等宽化：在 kern/letterSpacing(wordSpacing) 叠加前把数字
   // baseAdvance 归一为同 face 全部 `0`..`9` 的共同 advance（替换而非叠加，provider 已
