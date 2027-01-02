@@ -371,9 +371,8 @@ test('makeListenerRecord matches parseListenerOptions for every option shape', (
     assert.equal(rec.fn, fn);
   }
   const hostile = { get capture() { throw new Error('boom'); }, once: true };
-  const rec = makeListenerRecord(fn, hostile);
-  assert.equal(rec.capture, false);
-  assert.equal(rec.once, true);
+  assert.throws(() => makeListenerRecord(fn, hostile), /boom/);
+  assert.throws(() => parseListenerOptions(hostile), /boom/);
   const nullSignal = makeListenerRecord(fn, { signal: null });
   assert.equal(nullSignal.signal, null);
   const objSignal = { aborted: false, addEventListener() {} };
