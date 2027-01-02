@@ -454,26 +454,32 @@ export function createGlyphPageSurface(options = {}) {
     return out;
   }
 
+  const maxShelfX = width - padding;
+  const maxShelfY = height - padding;
+
   // Row-band shelf placement: left-to-right on the current shelf, wrapping to
   // a new shelf (cursorY + shelfHeight + gap) when the width overflows a
   // non-empty shelf. A rect that does not fit returns null and leaves the
   // shelf cursor untouched. This is the single shelf-packing implementation
   // shared by glyph-atlas pages and the glyph-page allocator facade.
   function alloc(rectWidth, rectHeight) {
-    const maxX = width - padding;
-    const maxY = height - padding;
-    let nextX = shelf.cursorX;
-    let nextY = shelf.cursorY;
-    let nextRowHeight = Math.max(shelf.shelfHeight, rectHeight);
-    if (nextX + rectWidth > maxX && nextX > padding) {
+    const s = shelf;
+    const shelfY = s.cursorY;
+    const shelfH = s.shelfHeight;
+    let nextX = s.cursorX;
+    let nextY = shelfY;
+    let nextRowHeight = Math.max(shelfH, rectHeight);
+    let rightX = nextX + rectWidth;
+    if (rightX > maxShelfX && nextX > padding) {
       nextX = padding;
-      nextY = shelf.cursorY + shelf.shelfHeight + gap;
+      nextY = shelfY + shelfH + gap;
       nextRowHeight = rectHeight;
+      rightX = nextX + rectWidth;
     }
-    if (nextX + rectWidth > maxX || nextY + rectHeight > maxY) return null;
-    shelf.cursorX = nextX + rectWidth + gap;
-    shelf.cursorY = nextY;
-    shelf.shelfHeight = nextRowHeight;
+    if (rightX > maxShelfX || nextY + rectHeight > maxShelfY) return null;
+    s.cursorX = rightX + gap;
+    s.cursorY = nextY;
+    s.shelfHeight = nextRowHeight;
     return { x: nextX, y: nextY };
   }
 
