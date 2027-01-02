@@ -99,22 +99,30 @@ struct PoolMap {
 }
 
 fn build_pool_map(tables: &SideTables) -> PoolMap {
-    let mut strings: Vec<String> = Vec::new();
-    let mut index: HashMap<String, u32> = HashMap::new();
-    fn map_pool(
-        pool: &[String],
+    let total_pool_len = tables
+        .resources
+        .len()
+        .saturating_add(tables.font_families.len())
+        .saturating_add(tables.keyframes.len())
+        .saturating_add(tables.properties.len())
+        .saturating_add(tables.grid_line_names.len());
+    let mut strings: Vec<String> = Vec::with_capacity(total_pool_len);
+    let mut index: HashMap<&str, u32> = HashMap::with_capacity(total_pool_len);
+    fn map_pool<'a>(
+        pool: &'a [String],
         strings: &mut Vec<String>,
-        index: &mut HashMap<String, u32>,
+        index: &mut HashMap<&'a str, u32>,
     ) -> Vec<u32> {
         let mut map = Vec::with_capacity(pool.len() + 1);
         map.push(0);
         for value in pool {
-            let id = match index.get(value) {
-                Some(&existing) => existing,
-                None => {
+            let key = value.as_str();
+            let id = match index.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
                     strings.push(value.clone());
                     let new_id = strings.len() as u32;
-                    index.insert(value.clone(), new_id);
+                    entry.insert(new_id);
                     new_id
                 }
             };
@@ -534,10 +542,191 @@ pub fn build_ust1_document(tables: &SideTables) -> Result<Ust1Document, Ust1Erro
     })
 }
 
+fn push_word_le(out: &mut Vec<u8>, word: u32) {
+    out.extend_from_slice(&word.to_le_bytes());
+}
+
+fn encode_ust1_noncanonical_stream(doc: &Ust1Document) -> Result<Vec<u8>, Ust1Error> {
+    use audit_ust1::{
+        TableKind, FLAG_HAS_STRING_POOL, UST1_HEADER_WORDS, UST1_MAGIC, UST1_MAX_ROWS_PER_TABLE,
+        UST1_MAX_WORDS, UST1_ROWS_BASE_OFFSET_WORDS, UST1_SCHEMA_REV, UST1_STYLE_SCHEMA_REV,
+        UST1_TABLE_COUNT, UST1_TABLE_DIR_OFFSET_WORDS, UST1_TABLE_DIR_WORDS, UST1_TABLE_VERSION,
+        UST1_VERSION,
+    };
+
+    let mut table_entries: Vec<audit_ust1::TableDirEntry> = Vec::with_capacity(UST1_TABLE_COUNT);
+    let mut table_words: Vec<u32> = Vec::new();
+    let mut cursor: usize = UST1_ROWS_BASE_OFFSET_WORDS;
+
+    for kind in TableKind::ALL {
+        let mask = if kind == TableKind::GridTracks {
+            audit_ust1::grid_tracks_field_mask(&doc.tables.grid_tracks)
+        } else if kind == TableKind::TextExtras {
+            audit_ust1::text_extras_field_mask(&doc.tables.text_extras)
+        } else {
+            audit_ust1::canonical_field_mask(kind)
+        };
+        let row_count = doc.tables.row_count(kind);
+        if row_count > UST1_MAX_ROWS_PER_TABLE {
+            return Err(Ust1Error::RowCountLimit {
+                kind: kind.as_u32(),
+                count: row_count as u32,
+            });
+        }
+        let start = table_words.len();
+        let mut count_seen = 0usize;
+        audit_ust1::codec::visit_kind_rows(&doc.tables, kind, |_index, row| {
+            let words = audit_ust1::encode_row_words(kind, &row, mask)?;
+            table_words.extend_from_slice(&words);
+            count_seen += 1;
+            Ok(())
+        })?;
+        if count_seen != row_count {
+            return Err(Ust1Error::InvalidValue {
+                context: "table row count mismatch",
+                value: count_seen as u32,
+            });
+        }
+        let words_len = table_words.len() - start;
+        let offset = u32::try_from(cursor).map_err(|_| Ust1Error::WordCountOverflow {
+            words: cursor,
+            max: UST1_MAX_WORDS,
+        })?;
+        cursor = cursor
+            .checked_add(words_len)
+            .ok_or(Ust1Error::WordCountOverflow {
+                words: usize::MAX,
+                max: UST1_MAX_WORDS,
+            })?;
+        table_entries.push(audit_ust1::TableDirEntry {
+            kind,
+            table_version: UST1_TABLE_VERSION,
+            field_mask_lo: mask,
+            field_mask_hi: 0,
+            row_count: row_count as u32,
+            rows_offset_words: offset,
+        });
+    }
+
+    let (pool_offset, pool_word_count, pool_data_bytes) = if doc.strings.is_empty() {
+        (0u32, 0usize, 0usize)
+    } else {
+        let offset = u32::try_from(cursor).map_err(|_| Ust1Error::WordCountOverflow {
+            words: cursor,
+            max: UST1_MAX_WORDS,
+        })?;
+        let mut running_bytes = 0usize;
+        for s in &doc.strings {
+            running_bytes = running_bytes
+                .checked_add(s.len())
+                .ok_or(Ust1Error::WordCountOverflow {
+                    words: usize::MAX,
+                    max: UST1_MAX_WORDS,
+                })?;
+            u32::try_from(running_bytes).map_err(|_| Ust1Error::WordCountOverflow {
+                words: usize::MAX,
+                max: UST1_MAX_WORDS,
+            })?;
+        }
+        let padded_bytes = running_bytes
+            .checked_add(3)
+            .map(|n| n & !3usize)
+            .ok_or(Ust1Error::WordCountOverflow {
+                words: usize::MAX,
+                max: UST1_MAX_WORDS,
+            })?;
+        let words_count = (doc.strings.len() + 1)
+            .checked_add(padded_bytes / 4)
+            .ok_or(Ust1Error::WordCountOverflow {
+                words: usize::MAX,
+                max: UST1_MAX_WORDS,
+            })?;
+        (offset, words_count, padded_bytes)
+    };
+
+    let total_words = cursor
+        .checked_add(pool_word_count)
+        .ok_or(Ust1Error::WordCountOverflow {
+            words: usize::MAX,
+            max: UST1_MAX_WORDS,
+        })?;
+    if total_words > UST1_MAX_WORDS {
+        return Err(Ust1Error::WordCountOverflow {
+            words: total_words,
+            max: UST1_MAX_WORDS,
+        });
+    }
+    let string_count =
+        u32::try_from(doc.strings.len()).map_err(|_| Ust1Error::WordCountOverflow {
+            words: usize::MAX,
+            max: UST1_MAX_WORDS,
+        })?;
+
+    let flags = if doc.strings.is_empty() {
+        0
+    } else {
+        FLAG_HAS_STRING_POOL
+    };
+
+    let mut bytes: Vec<u8> = Vec::with_capacity(total_words * 4);
+    for word in [
+        UST1_MAGIC,
+        UST1_VERSION,
+        UST1_SCHEMA_REV,
+        UST1_STYLE_SCHEMA_REV,
+        flags,
+        total_words as u32,
+        doc.style_count,
+        UST1_TABLE_COUNT as u32,
+        string_count,
+        pool_offset,
+        pool_word_count as u32,
+        UST1_TABLE_DIR_OFFSET_WORDS,
+        UST1_TABLE_DIR_WORDS as u32,
+        0,
+        0,
+        0,
+    ] {
+        push_word_le(&mut bytes, word);
+    }
+    for entry in &table_entries {
+        push_word_le(&mut bytes, entry.kind.as_u32());
+        push_word_le(&mut bytes, entry.table_version);
+        push_word_le(&mut bytes, entry.field_mask_lo);
+        push_word_le(&mut bytes, entry.field_mask_hi);
+        push_word_le(&mut bytes, entry.row_count);
+        push_word_le(&mut bytes, entry.rows_offset_words);
+    }
+    debug_assert_eq!(bytes.len(), UST1_HEADER_WORDS * 4 + UST1_TABLE_DIR_WORDS * 4);
+    for word in &table_words {
+        push_word_le(&mut bytes, *word);
+    }
+    if !doc.strings.is_empty() {
+        push_word_le(&mut bytes, 0);
+        let mut offset = 0u32;
+        for s in &doc.strings {
+            offset += s.len() as u32;
+            push_word_le(&mut bytes, offset);
+        }
+        let pool_data_start = bytes.len();
+        for s in &doc.strings {
+            bytes.extend_from_slice(s.as_bytes());
+        }
+        while (bytes.len() - pool_data_start) % 4 != 0 {
+            bytes.push(0);
+        }
+        debug_assert_eq!(bytes.len() - pool_data_start, pool_data_bytes);
+    }
+    debug_assert_eq!(bytes.len(), total_words * 4);
+    audit_ust1::update_checksum(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Encode `tables` as a non-canonical UST1 v1 stream (fail-closed).
 pub fn encode_side_tables_ust1(tables: &SideTables) -> Result<Vec<u8>, Ust1Error> {
     let doc = build_ust1_document(tables)?;
-    audit_ust1::encode(&doc)
+    audit_ust1::validate_document(&doc)?;
+    encode_ust1_noncanonical_stream(&doc)
 }
 
 /// Strictly decode and validate a UST1 side-table stream.
@@ -951,5 +1140,192 @@ mod tests {
         let grid_dir = 16 + 7 * 6;
         assert_eq!(word(grid_dir + 2), 0x1f, "gridTracks mask 0x1f");
         assert_eq!(word(grid_dir + 4), 1, "one gridTracks row");
+    }
+
+    fn reference_pool_map(tables: &SideTables) -> PoolMap {
+        let mut strings: Vec<String> = Vec::new();
+        fn map_pool(pool: &[String], strings: &mut Vec<String>) -> Vec<u32> {
+            let mut map = Vec::with_capacity(pool.len() + 1);
+            map.push(0);
+            for value in pool {
+                let id = match strings.iter().position(|s| s == value) {
+                    Some(pos) => (pos + 1) as u32,
+                    None => {
+                        strings.push(value.clone());
+                        strings.len() as u32
+                    }
+                };
+                map.push(id);
+            }
+            map
+        }
+        let resources = map_pool(&tables.resources, &mut strings);
+        let font_families = map_pool(&tables.font_families, &mut strings);
+        let keyframes = map_pool(&tables.keyframes, &mut strings);
+        let properties = map_pool(&tables.properties, &mut strings);
+        let grid_line_names = map_pool(&tables.grid_line_names, &mut strings);
+        PoolMap {
+            strings,
+            resources,
+            font_families,
+            keyframes,
+            properties,
+            grid_line_names,
+        }
+    }
+
+    fn reference_encode(tables: &SideTables) -> Result<Vec<u8>, Ust1Error> {
+        let pool = reference_pool_map(tables);
+        let converted = convert_tables(tables, &pool)?;
+        let doc = Ust1Document {
+            style_count: UST1_STYLE_COUNT,
+            strings: pool.strings,
+            tables: converted,
+        };
+        audit_ust1::encode(&doc)
+    }
+
+    #[test]
+    fn pool_and_stream_match_linear_reference_on_large_mixed_strings() {
+        let mut tables = SideTables::default();
+        let long_ascii = format!("data:image/svg+xml,{}", "abcdef0123456789".repeat(800));
+        let long_unicode = format!("字体🚀家族-{}", "中文段落😀🎨与稀有字符𠀀𪚥".repeat(900));
+        let specials = [
+            "",
+            " ",
+            "\0",
+            "a\0b",
+            "\r\n\t\\\"'`<> &",
+            "ascii-only-font-0123456789",
+            "中文无衬线",
+            "😀🚀🎨🌏🍕🎉",
+            "𠀀𪚥𐀀􏿿",
+            "\u{7f}\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{ffff}\u{10000}\u{10ffff}",
+            "e\u{301} combining",
+            "e\u{301}combining-과",
+        ];
+        let mut corpus: Vec<String> = specials.iter().map(|s| s.to_string()).collect();
+        corpus.push(long_ascii.clone());
+        corpus.push(long_unicode.clone());
+        for i in 0..2400usize {
+            if i % 3 == 0 {
+                corpus.push(format!("shared-token-{}", i % 64));
+            } else if i % 3 == 1 {
+                corpus.push(format!("\"Font Family {}\" , sans-serif 😀", i % 50));
+            } else {
+                corpus.push(specials[i % specials.len()].to_string());
+            }
+        }
+        assert!(corpus.len() > 2000);
+
+        for i in 0..240usize {
+            tables.resources.push(corpus[i % corpus.len()].clone());
+            tables
+                .font_families
+                .push(corpus[(i * 7 + 3) % corpus.len()].clone());
+            tables.keyframes.push(corpus[(i * 11 + 1) % corpus.len()].clone());
+            tables.properties.push(corpus[(i * 13 + 5) % corpus.len()].clone());
+            tables
+                .grid_line_names
+                .push(corpus[(i * 17 + 9) % corpus.len()].clone());
+
+            let mut image = valid_tables().images[0].clone();
+            image.resource_id = ((i % tables.resources.len()) + 1) as u32;
+            image.intrinsic_width = 16.0 + i as f64;
+            tables.images.push(image);
+
+            let mut text = valid_tables().text_extras[0].clone();
+            text.font_family_id = ((i % tables.font_families.len()) + 1) as u32;
+            text.flex_basis_value = i as f64 * 0.5;
+            tables.text_extras.push(text);
+
+            let mut anim = valid_tables().animations[0].clone();
+            for (e_idx, entry) in anim.entries.iter_mut().enumerate() {
+                if entry.entry_kind == 1 {
+                    entry.keyframes_ref = ((i % tables.keyframes.len()) + 1) as u32;
+                    entry.property_id = 0;
+                } else {
+                    entry.keyframes_ref = 0;
+                    entry.property_id = ((i % tables.properties.len()) + 1) as u32;
+                }
+                entry.duration = 1.0 + i as f64 + e_idx as f64 * 0.125;
+            }
+            tables.animations.push(anim);
+
+            let mut line_name = GridTrackNode::simple(9);
+            line_name.name_ids = vec![
+                ((i % tables.grid_line_names.len()) + 1) as u32,
+                ((i * 3 % tables.grid_line_names.len()) + 1) as u32,
+            ];
+            tables.grid_tracks.push(GridTracksRow {
+                axis: 3,
+                tracks: vec![line_name.clone()],
+                column_tracks: vec![line_name],
+                row_tracks: vec![GridTrackNode::simple(1)],
+                auto_flow: 6,
+                column_start: GridLineRow { kind: 3, value: 1, name: ((i % tables.grid_line_names.len()) + 1) as u32 },
+                column_end: GridLineRow { kind: 4, value: 2, name: ((i * 5 % tables.grid_line_names.len()) + 1) as u32 },
+                row_start: GridLineRow { kind: 1, value: 2, name: 0 },
+                row_end: GridLineRow { kind: 2, value: 3, name: 0 },
+                grid_flags: 1,
+                auto_columns: vec![{
+                    let mut n = GridTrackNode::simple(2);
+                    n.unit = 1;
+                    n.value = 10.0 + i as f64;
+                    n
+                }],
+                auto_rows: Vec::new(),
+            });
+        }
+
+        let ref_pool = reference_pool_map(&tables);
+        let ref_doc = Ust1Document {
+            style_count: UST1_STYLE_COUNT,
+            strings: ref_pool.strings.clone(),
+            tables: convert_tables(&tables, &ref_pool).expect("ref convert"),
+        };
+        assert_eq!(build_ust1_document(&tables).expect("doc"), ref_doc);
+
+        let expected = reference_encode(&tables).expect("reference encode");
+        let actual = encode_side_tables_ust1(&tables).expect("optimized encode");
+        assert_eq!(actual, expected);
+        assert_eq!(decode_side_tables_ust1(&actual).expect("decode"), ref_doc);
+
+        let mut dup = tables.clone();
+        dup.table_styles.push(TableStylesRow {
+            table_layout: 1,
+            border_collapse: 1,
+            border_spacing_x: SideLength::new(0.0, 1),
+            border_spacing_y: SideLength::unset(),
+            border_spacing_count: 1,
+            caption_side: 1,
+            empty_cells: 1,
+        });
+        dup.table_styles.push(dup.table_styles[0].clone());
+        assert_eq!(
+            encode_side_tables_ust1(&dup).unwrap_err(),
+            reference_encode(&dup).unwrap_err()
+        );
+
+        let mut bad_ref = tables.clone();
+        bad_ref.images[0].resource_id = u32::MAX;
+        assert_eq!(
+            encode_side_tables_ust1(&bad_ref).unwrap_err(),
+            reference_encode(&bad_ref).unwrap_err()
+        );
+
+        let mut non_finite = tables;
+        non_finite.shadows = valid_tables().shadows;
+        non_finite.shadows[0].layers[0].blur = f64::NAN;
+        assert_eq!(
+            encode_side_tables_ust1(&non_finite).unwrap_err(),
+            reference_encode(&non_finite).unwrap_err()
+        );
+
+        let empty = SideTables::default();
+        assert_eq!(
+            encode_side_tables_ust1(&empty).unwrap(),
+            reference_encode(&empty).unwrap()
+        );
     }
 }
