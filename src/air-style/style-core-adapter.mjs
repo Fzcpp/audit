@@ -1552,15 +1552,9 @@ function makeStyleCoreAdapter(binding) {
     const prevNodeErrorByIndex = prevMatches ? reuseCache.nodeErrorByIndex : null;
     const nextCodes = new Uint32Array(nodeCount);
     const nextNodeErrorByIndex = new Array(nodeCount).fill(null);
-    let wordScratch = reuseCache.wordScratch;
-    if (!(wordScratch instanceof Uint32Array) || wordScratch.length < nodeCount * STYLE_CORE_RECORD_WORDS) {
-      wordScratch = new Uint32Array(nodeCount * STYLE_CORE_RECORD_WORDS);
-      reuseCache.wordScratch = wordScratch;
-    }
 
     if (nodeCount > 0) {
-      const words = STYLE_CORE_RECORD_WORDS;
-      const recordWords = nodeCount * words;
+      const recordWords = nodeCount * 128;
       const recordBytes = recordWords * 4;
       const errorBytes = nodeCount * 4;
       if (!Number.isSafeInteger(recordWords) || !Number.isSafeInteger(recordBytes)) {
@@ -1599,29 +1593,26 @@ function makeStyleCoreAdapter(binding) {
       try {
         flat = new Uint32Array(buffer, stylesPtr, recordWords);
         errorView = new Uint32Array(buffer, errorsPtr, nodeCount);
-        wordScratch.set(flat);
       } catch (error) {
         throw abiViolation('record typed views could not be created', { cause: error });
       }
-      for (let i = 0, offset = 0; i < nodeCount; i += 1, offset += words) {
+      for (let i = 0, offset = 0; i < nodeCount; i += 1, offset += 128) {
         const prevRow = prevRows !== null ? prevRows[i] : null;
         let row = prevRow;
-        let changed = !(prevRow instanceof Uint32Array) || prevRow.length !== words;
-        if (!changed) {
-          for (let k = 0; k < words; k += 1) {
-            if (prevRow[k] !== wordScratch[offset + k]) {
-              changed = true;
+        if (!(prevRow instanceof Uint32Array) || prevRow.length !== 128) {
+          row = flat.slice(offset, offset + 128);
+          setStyleCoreRowIndex(row, i);
+        } else {
+          for (let k = 0; k < 128; k += 1) {
+            if (prevRow[k] !== flat[offset + k]) {
+              row = flat.slice(offset, offset + 128);
+              setStyleCoreRowIndex(row, i);
               break;
             }
           }
         }
-        if (changed) {
-          row = new Uint32Array(words);
-          for (let k = 0; k < words; k += 1) row[k] = wordScratch[offset + k];
-          setStyleCoreRowIndex(row, i);
-        }
         records[i] = row;
-        const rowCode = errorView[i] >>> 0;
+        const rowCode = errorView[i];
         errors[i] = rowCode;
         nextCodes[i] = rowCode;
         if (rowCode !== 0) {
