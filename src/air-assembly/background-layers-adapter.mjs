@@ -535,7 +535,11 @@ function concreteConicStopOffset(stop, vars) {
         if (match[2] === undefined) return null;
         text = match[2].trim();
       } else {
-        text = String(raw).trim();
+        try {
+          text = String(raw).trim();
+        } catch (err) {
+          throw failClosed('conic stop var value string conversion failed', err);
+        }
       }
     }
     return null;
@@ -606,27 +610,27 @@ function conicStopColor(stop) {
   let color = [0, 0, 0, 1];
   if (!stop || typeof stop !== 'object') return color;
   const raw = readProp(stop, 'color', 'stop.color read failed');
-  if (Array.isArray(raw)) {
+  const channel = (value, fallback) => {
+    let n;
+    try {
+      n = typeof value === 'number' ? value : Number(value);
+    } catch (err) {
+      throw failClosed('conic stop color channel conversion failed', err);
+    }
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(1, Math.max(0, n));
+  };
+  if (readIsArray(raw, 'stop.color Array.isArray failed')) {
     // M974: the paintable conic copy carries `[r,g,b,a]` array colors;
     // re-stamping it must keep them instead of degrading to opaque black.
-    const channel = (value, fallback) => {
-      const n = typeof value === 'number' ? value : Number(value);
-      if (!Number.isFinite(n)) return fallback;
-      return Math.min(1, Math.max(0, n));
-    };
     return [
-      channel(raw[0], 0),
-      channel(raw[1], 0),
-      channel(raw[2], 0),
-      channel(raw[3], 1),
+      channel(readProp(raw, 0, 'stop.color[0] read failed'), 0),
+      channel(readProp(raw, 1, 'stop.color[1] read failed'), 0),
+      channel(readProp(raw, 2, 'stop.color[2] read failed'), 0),
+      channel(readProp(raw, 3, 'stop.color[3] read failed'), 1),
     ];
   }
   if (raw && typeof raw === 'object') {
-    const channel = (value, fallback) => {
-      const n = typeof value === 'number' ? value : Number(value);
-      if (!Number.isFinite(n)) return fallback;
-      return Math.min(1, Math.max(0, n));
-    };
     color = [
       channel(readProp(raw, 'r', 'stop.color.r read failed'), 0),
       channel(readProp(raw, 'g', 'stop.color.g read failed'), 0),

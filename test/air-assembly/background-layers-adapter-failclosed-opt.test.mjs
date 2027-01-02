@@ -138,6 +138,66 @@ test('ADR-037 mutation negative: throwing kernel vars lookup fails closed instea
   const badLengthLayer = { type: 'gradient', gradient: { type: 'conic', stops: badStops } };
   assertTypedFailClosed(() => adaptBackgroundLayersForPaint([badLengthLayer]), lengthCause);
 
+  const revokedColor = Proxy.revocable([1, 0, 0, 1], {});
+  revokedColor.revoke();
+  const revokedColorLayer = {
+    type: 'gradient',
+    gradient: { type: 'conic', stops: [{ color: revokedColor.proxy, position: '0%' }] },
+  };
+  assertTypedFailClosed(() => adaptBackgroundLayersForPaint([revokedColorLayer]));
+  assertTypedFailClosed(() => attachConicParamsToLayers([revokedColorLayer]));
+
+  assert.equal(fallbackSpy, 0);
+});
+
+test('ADR-037 mutation negative: throwing channel valueOf/toString and var value toString fail closed with cause', () => {
+  let fallbackSpy = 0;
+  const valueOfCause = new Error('hostile channel valueOf trap');
+  const badArrayChannel = [{ valueOf() { throw valueOfCause; } }, 0, 0, 1];
+  const arrayChannelLayer = {
+    type: 'gradient',
+    gradient: { type: 'conic', stops: [{ color: badArrayChannel, position: '0%' }] },
+  };
+  assertTypedFailClosed(() => adaptBackgroundLayersForPaint([arrayChannelLayer]), valueOfCause);
+  assertTypedFailClosed(() => attachConicParamsToLayers([{
+    type: 'conic-gradient',
+    gradient: { type: 'conic', stops: [{ color: badArrayChannel, position: '0%' }] },
+  }]), valueOfCause);
+
+  const toPrimitiveCause = new Error('hostile channel Symbol.toPrimitive trap');
+  const badObjectChannel = {
+    r: { [Symbol.toPrimitive]() { throw toPrimitiveCause; } },
+    g: 0.2,
+    b: 0.3,
+    a: 1,
+  };
+  const objectChannelLayer = {
+    type: 'gradient',
+    gradient: { type: 'conic', stops: [{ color: badObjectChannel, position: '25%' }] },
+  };
+  assertTypedFailClosed(() => adaptBackgroundLayersForPaint([objectChannelLayer]), toPrimitiveCause);
+
+  const toStringCause = new Error('hostile var value toString trap');
+  const hostileVarValue = { toString() { throw toStringCause; } };
+  const varsReturningHostile = () => hostileVarValue;
+  const conicWithVar = {
+    type: 'gradient',
+    gradient: {
+      type: 'conic',
+      stops: [{ color: 'red', position: 'var(--hostile)' }, { color: 'blue', position: '100%' }],
+    },
+  };
+  assertTypedFailClosed(() => adaptBackgroundLayersForPaint([conicWithVar], varsReturningHostile), toStringCause);
+  assertTypedFailClosed(() => attachConicParamsToLayers([conicWithVar], new Map([['--hostile', hostileVarValue]])), toStringCause);
+
+  const rawArrayCause = new Error('hostile channel index getter');
+  const getterColor = [0.1, 0.2, 0.3, 1];
+  Object.defineProperty(getterColor, 1, { get() { throw rawArrayCause; }, enumerable: true });
+  assertTypedFailClosed(() => adaptBackgroundLayersForPaint([{
+    type: 'gradient',
+    gradient: { type: 'conic', stops: [{ color: getterColor, position: '0%' }] },
+  }]), rawArrayCause);
+
   assert.equal(fallbackSpy, 0);
 });
 
