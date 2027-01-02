@@ -215,6 +215,13 @@ const FALLBACK_GL = Object.freeze({
   VIEWPORT: 0x0ba2,
 });
 
+const EMPTY_DRAW_OPTIONS = Object.freeze({});
+
+const DRAW_BUILT_IN_RECT_KEYS = Object.freeze(['rect', 'uvRect', 'viewport', 'opacity']);
+const DRAW_BUILT_IN_SELECTOR_KEYS = Object.freeze([
+  'entryId', 'id', 'key', 'texture', 'texId', 'entry', 'result',
+]);
+
 const PRESENT_CONTEXT_KEYS = Object.freeze([
   'presenter', 'gl', 'viewport', 'builtIn', 'canvasEl', 'source', 'textureHandle', 'glTexture',
   'opacity', 'rect', 'uvRect', 'blend', 'unit', 'upload', 'backend', 'backing', 'element',
@@ -295,8 +302,25 @@ export function createCanvasTexturePresenter(options = {}) {
     }
   }
 
-  function enumOf(name, targetGl = gl) {
-    return targetGl[name] !== undefined && targetGl[name] !== null ? targetGl[name] : FALLBACK_GL[name];
+  const enumValueCache = new WeakMap();
+
+  function enumOf(name, targetGl) {
+    const useCache = targetGl !== undefined && isObjectLike(targetGl);
+    const ctx = targetGl === undefined ? gl : targetGl;
+    if (useCache) {
+      const byName = enumValueCache.get(ctx);
+      if (byName !== undefined && hasOwn(byName, name)) return byName[name];
+      const desc = Object.getOwnPropertyDescriptor(ctx, name);
+      if (desc && desc.get === undefined && desc.set === undefined
+        && desc.writable === false && desc.configurable === false
+        && desc.value !== undefined && desc.value !== null) {
+        const cache = byName || Object.create(null);
+        cache[name] = desc.value;
+        if (!byName) enumValueCache.set(ctx, cache);
+        return desc.value;
+      }
+    }
+    return ctx[name] !== undefined && ctx[name] !== null ? ctx[name] : FALLBACK_GL[name];
   }
 
   const MAX_TEXTURE_SIZE = enumOf('MAX_TEXTURE_SIZE');
@@ -1873,7 +1897,8 @@ export function createCanvasTexturePresenter(options = {}) {
       const y = Number.isFinite(Number(vp.y)) ? Number(vp.y) : 0;
       return [Math.round(x * dpr), Math.round(y * dpr), Math.max(0, Math.round(Number(vp.width) * dpr)), Math.max(0, Math.round(Number(vp.height) * dpr))];
     }
-    const curVp = safeParam(targetGl, enumOf('VIEWPORT', targetGl));
+    const viewPortEnum = enumOf('VIEWPORT', targetGl);
+    const curVp = safeParam(targetGl, viewPortEnum);
     if (opts.rect && (Array.isArray(opts.rect) || ArrayBuffer.isView(opts.rect)) && opts.rect.length >= 4) {
       const curH = curVp && curVp.length >= 4 && Number(curVp[3]) > 0 ? Number(curVp[3]) : (Number(targetGl.drawingBufferHeight) || 0);
       const dpr = vp && typeof vp === 'object' && Number.isFinite(Number(vp.dpr)) && Number(vp.dpr) > 0 ? Number(vp.dpr) : 1;
@@ -1916,9 +1941,10 @@ export function createCanvasTexturePresenter(options = {}) {
     if (!element && !explicitCanvas && !(backend && opts.upload === true)) return null;
     const uploadOpts = {};
     if (opts.backend !== undefined) uploadOpts.backend = opts.backend;
-    for (const key of ['frameId', 'version', 'dirty', 'key']) {
-      if (hasOwn(opts, key)) uploadOpts[key] = opts[key];
-    }
+    if (hasOwn(opts, 'frameId')) uploadOpts.frameId = opts.frameId;
+    if (hasOwn(opts, 'version')) uploadOpts.version = opts.version;
+    if (hasOwn(opts, 'dirty')) uploadOpts.dirty = opts.dirty;
+    if (hasOwn(opts, 'key')) uploadOpts.key = opts.key;
     if (element) return { target: element, opts: uploadOpts };
     if (explicitCanvas) return { target: explicitCanvas, opts: uploadOpts };
     return { target: backend, opts: uploadOpts };
@@ -2008,7 +2034,38 @@ export function createCanvasTexturePresenter(options = {}) {
     return resolveReadbackEntry(view);
   }
 
-  function runBuiltInDraw(optionsOrCtx = {}) {
+  const quadDrawOptsPool = [];
+  let quadDrawOptsDepth = 0;
+
+  function acquireQuadDrawOpts() {
+    const depth = quadDrawOptsDepth;
+    quadDrawOptsDepth = depth + 1;
+    let qo = quadDrawOptsPool[depth];
+    if (!qo) {
+      qo = {
+        handle: null,
+        unit: defaultUnit,
+        viewport: null,
+        uvRect: null,
+        opacity: 1,
+        alphaFromRed: formatName === 'r8',
+        premultiply: !(premultiplyAlpha || formatName === 'r8'),
+        blend: true,
+        onRestoreError: recordError,
+      };
+      quadDrawOptsPool[depth] = qo;
+    }
+    return qo;
+  }
+
+  function releaseQuadDrawOpts(qo) {
+    quadDrawOptsDepth -= 1;
+    qo.handle = null;
+    qo.viewport = null;
+    qo.uvRect = null;
+  }
+
+  function runBuiltInDraw(optionsOrCtx = EMPTY_DRAW_OPTIONS) {
     assertNotDisposed('draw');
     const opts = isObjectLike(optionsOrCtx) ? optionsOrCtx : {};
     const targetGl = resolveBuiltInTargetGl(opts);
@@ -2116,18 +2173,15 @@ export function createCanvasTexturePresenter(options = {}) {
     const opacity = typeof opts.opacity === 'number' && Number.isFinite(opts.opacity) ? opts.opacity : 1;
     const vp = resolveBuiltInViewport(opts, targetGl, info);
     const blend = opts.blend !== false;
+    const quadDrawOpts = acquireQuadDrawOpts();
     try {
-      builtInDrawer.draw(targetGl, {
-        handle,
-        unit: drawUnit,
-        viewport: vp,
-        uvRect,
-        opacity,
-        alphaFromRed: formatName === 'r8',
-        premultiply: !(premultiplyAlpha || formatName === 'r8'),
-        blend,
-        onRestoreError: recordError,
-      });
+      quadDrawOpts.handle = handle;
+      quadDrawOpts.unit = drawUnit;
+      quadDrawOpts.viewport = vp;
+      quadDrawOpts.uvRect = uvRect;
+      quadDrawOpts.opacity = opacity;
+      quadDrawOpts.blend = blend;
+      builtInDrawer.draw(targetGl, quadDrawOpts);
       builtInDrawCalls += 1;
       return {
         ok: true,
@@ -2160,6 +2214,7 @@ export function createCanvasTexturePresenter(options = {}) {
       recordError(wrapped);
       throw wrapped;
     } finally {
+      if (quadDrawOpts) releaseQuadDrawOpts(quadDrawOpts);
       invalidateManagerBindCache(externalTextureManager || internalManager);
     }
   }
@@ -2185,9 +2240,9 @@ export function createCanvasTexturePresenter(options = {}) {
   function draw(optionsOrTarget) {
     assertNotDisposed('draw');
     if (optionsOrTarget === undefined) {
-      return runBuiltInDraw({});
+      return runBuiltInDraw(EMPTY_DRAW_OPTIONS);
     }
-    const opts = isObjectLike(optionsOrTarget) ? optionsOrTarget : {};
+    const opts = isObjectLike(optionsOrTarget) ? optionsOrTarget : EMPTY_DRAW_OPTIONS;
     if (opts.builtIn === true) {
       return runBuiltInDraw(opts);
     }
@@ -2236,7 +2291,7 @@ export function createCanvasTexturePresenter(options = {}) {
           drawBuiltIn: (overrides) => {
             const ov = overrides && typeof overrides === 'object' ? overrides : {};
             const merged = { ...ov };
-            for (const key of ['rect', 'uvRect', 'viewport', 'opacity']) {
+            for (const key of DRAW_BUILT_IN_RECT_KEYS) {
               if (merged[key] === undefined && opts[key] !== undefined) merged[key] = opts[key];
             }
             // M860: forward the outer draw's entry selection so
@@ -2253,7 +2308,7 @@ export function createCanvasTexturePresenter(options = {}) {
                 && opts.textureHandle === undefined && opts.glTexture === undefined) {
                 merged.handle = opts.handle;
               }
-              for (const key of ['entryId', 'id', 'key', 'texture', 'texId', 'entry', 'result']) {
+              for (const key of DRAW_BUILT_IN_SELECTOR_KEYS) {
                 if (merged[key] === undefined && opts[key] !== undefined) merged[key] = opts[key];
               }
             }
