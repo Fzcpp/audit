@@ -291,12 +291,14 @@ test('frozen script element rejects typed inline setup with SCRIPT_LOAD_ERROR an
   assert.equal(caught.stats.loaded, 0);
 });
 
-test('env.realDocument fallback triggers when env.document has no createElement', async () => {
+test('env.realDocument fallback is removed: unusable env.document rejects without touching realDocument', async () => {
   const { doc } = createEventDoc();
-  const stats = await loadScriptsSequentially({
-    env: { document: { createElement: 'nope' }, realDocument: doc },
-    scripts: [{ inline: 'fallback();' }],
-  });
-  assert.equal(stats.loaded, 1);
-  assert.equal(doc.head.children[0].textContent, 'fallback();');
+  await assert.rejects(
+    loadScriptsSequentially({
+      env: { document: { createElement: 'nope' }, realDocument: doc },
+      scripts: [{ inline: 'fallback();' }],
+    }),
+    /env\.document\.createElement/,
+  );
+  assert.equal(doc.head.children.length, 0);
 });

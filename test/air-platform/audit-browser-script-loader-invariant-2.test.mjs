@@ -98,7 +98,7 @@ test('property-style scripts load via onload and handlers are cleared after sett
   assert.equal(script.onerror, null);
 });
 
-test('truthy non-function addEventListener falls back to property handlers', async () => {
+test('truthy non-function addEventListener rejects with SCRIPT_LOAD_ERROR instead of property handler fallback', async () => {
   const doc = {
     head: {
       children: [],
@@ -111,16 +111,16 @@ test('truthy non-function addEventListener falls back to property handlers', asy
       return { src: '', textContent: '', type: '', addEventListener: 'nope', removeEventListener: 42 };
     },
   };
-  const promise = loadScriptsSequentially({ env: { document: doc }, scripts: [{ src: 'a.js' }] });
-  await flush();
-  const script = doc.head.children[0];
-  assert.equal(typeof script.onload, 'function');
-  script.onload({});
-  const stats = await promise;
-  assert.equal(stats.loaded, 1);
+  const err = await catchErr(loadScriptsSequentially({ env: { document: doc }, scripts: [{ src: 'a.js' }] }));
+  assert.equal(err.code, 'SCRIPT_LOAD_ERROR');
+  assert.ok(err.cause instanceof TypeError);
+  assert.equal(err.src, 'a.js');
+  assert.equal(err.stats.aborted, true);
+  assert.equal(doc.head.children.length, 0, 'script must never be appended when listener setup fails');
+  assert.equal(doc.head.children.some((s) => typeof s.onload === 'function'), false);
 });
 
-test('removeEventListener throwing during settle does not block resolution', async () => {
+test('removeEventListener throwing during settle rejects fail-closed with cause instead of being swallowed', async () => {
   const listeners = new Map();
   const doc = {
     head: {
@@ -151,11 +151,10 @@ test('removeEventListener throwing during settle does not block resolution', asy
   const promise = loadScriptsSequentially({ env: { document: doc }, scripts: [{ src: 'a.js' }] });
   await flush();
   doc.head.children[0].dispatch('load', {});
-  const winner = await Promise.race([
-    promise.then(() => 'resolved', (err) => `rejected:${err && err.message}`),
-    flush().then(() => 'stuck'),
-  ]);
-  assert.equal(winner, 'resolved');
+  const err = await catchErr(promise);
+  assert.equal(err.code, 'SCRIPT_LOAD_ERROR');
+  assert.equal(err.cause.message, 'remove boom');
+  assert.equal(err.stats.aborted, true);
 });
 
 test('addEventListener throwing rejects as SCRIPT_LOAD_ERROR with stats instead of hanging', async () => {
