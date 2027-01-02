@@ -19,7 +19,8 @@
  *     (`[[lo, hi], ...]`, default `[[0, 0x10FFFF]]` when absent) and `stretch` passthrough.
  *     `matchBestFontFace` / `filterFacesForCodePoint` below implement CSS Fonts matching over
  *     these descriptors directly (weight ranges, L4 weight fallback order, style fallback
- *     order, unicode-range filtering) and never throw on malformed/hostile descriptors.
+ *     order, unicode-range filtering). Throwing descriptor getters or invalid descriptor
+ *     values fail closed with typed errors instead of being skipped or defaulted.
  *   - `options.fontFamilies`: array of fallback-chain descriptors, flattened in declaration order
  *       - CSS family-list string: '"TestSans", "CjkSans", sans-serif'
  *       - array of family names: ['TestSans', 'CjkSans']
@@ -56,8 +57,7 @@
  *     name at the host rasterizer; weight/style selection is authoritative in the shaper metrics
  *     and in the raster descriptor routed by `resolveRasterFont(font, codePoint)`.
  *   - Per-code-point fallback uses the air-font-stack built-in cmap reader (formats 0/4/6/12/13).
- *     When bytes cannot be probed (unsupported cmap or malformed bytes) coverage is treated as
- *     unknown and the primary chain face is used.
+ *     cmap probe failures (unsupported cmap or malformed bytes) propagate as typed errors.
  *   - Complex shaping (GSUB ligatures / contextual forms) is not performed; coverage fallback
  *     only selects a whole face per code point.
  *
@@ -68,9 +68,8 @@ import {
   createFontStack,
   matchFontFace,
   parseFontFamilyList,
-  FONT_STACK_ERROR,
 } from '../air-font-stack/index.mjs';
-import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
+import { AIR_ASSEMBLY_ERROR, AirAssemblyError, airAssemblyError, errorMessage } from './errors.mjs';
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -105,12 +104,7 @@ export function encodeFontFamilySideTableValue(rawCss) {
   if (typeof rawCss !== 'string') return rawCss;
   const trimmed = rawCss.trim();
   if (trimmed === '') return rawCss;
-  let names;
-  try {
-    names = parseFontFamilyList(trimmed);
-  } catch (_parseError) {
-    return rawCss;
-  }
+  const names = parseFontFamilyList(trimmed);
   if (!Array.isArray(names) || names.length <= 1) return rawCss;
   const inner = names.map((name) => quoteFamilyToken(String(name).trim())).filter(Boolean).join(', ');
   if (!inner) return rawCss;
@@ -257,8 +251,7 @@ export function pickFontFaceSource(srcValue) {
 
 function firstStringValue(obj, keys) {
   for (const key of keys) {
-    const value = tryGet(obj, key);
-    if (value === HOSTILE_GET) return HOSTILE_GET;
+    const value = obj[key];
     if (typeof value === 'string' && value.trim() !== '') return value;
   }
   return undefined;
@@ -266,24 +259,24 @@ function firstStringValue(obj, keys) {
 
 function bytesForUrl(bytesByUrl, url) {
   if (!bytesByUrl || typeof url !== 'string' || url === '') return null;
-  try {
-    if (bytesByUrl instanceof Map) return bytesByUrl.get(url) ?? null;
-    if (isPlainObject(bytesByUrl)) return bytesByUrl[url] ?? null;
-  } catch (_err) {
-    return null;
-  }
+  if (bytesByUrl instanceof Map) return bytesByUrl.get(url) ?? null;
+  if (isPlainObject(bytesByUrl)) return bytesByUrl[url] ?? null;
   return null;
 }
 
 export function fontFaceDescriptorFromCssRule(rule, bytesByUrl) {
   if (!rule || typeof rule !== 'object' || Array.isArray(rule)) return null;
   const familyValue = firstStringValue(rule, ['font-family', 'fontFamily', 'family', 'name']);
-  if (familyValue === HOSTILE_GET || familyValue === undefined) return null;
+  if (familyValue === undefined) return null;
   let familyNames;
   try {
     familyNames = parseFontFamilyList(familyValue);
-  } catch (_err) {
-    return null;
+  } catch (err) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.CSS_TEXT_INVALID,
+      `fontFaceDescriptorFromCssRule: invalid font-family: ${errorMessage(err)}`,
+      { cause: err },
+    );
   }
   const family = familyNames && familyNames.length > 0 ? String(familyNames[0]).trim() : '';
   if (family === '') return null;
@@ -294,18 +287,15 @@ export function fontFaceDescriptorFromCssRule(rule, bytesByUrl) {
     : [];
   let inlineBytes = null;
   for (const key of ['bytes', 'fontBytes', 'data']) {
-    const value = tryGet(rule, key);
-    if (value === HOSTILE_GET) return null;
+    const value = rule[key];
     if (value !== undefined && value !== null) { inlineBytes = binaryBytes(value); break; }
   }
   if (!inlineBytes && pick) inlineBytes = binaryBytes(bytesForUrl(bytesByUrl, pick.url));
-  const weightRaw = tryGet(rule, 'font-weight');
-  const styleRaw = tryGet(rule, 'font-style');
-  const unicodeRaw = tryGet(rule, 'unicode-range');
-  const stretchRaw = tryGet(rule, 'font-stretch');
-  const faceIndexRaw = tryGet(rule, 'faceIndex');
-  if (weightRaw === HOSTILE_GET || styleRaw === HOSTILE_GET || unicodeRaw === HOSTILE_GET
-    || stretchRaw === HOSTILE_GET || faceIndexRaw === HOSTILE_GET) return null;
+  const weightRaw = rule['font-weight'];
+  const styleRaw = rule['font-style'];
+  const unicodeRaw = rule['unicode-range'];
+  const stretchRaw = rule['font-stretch'];
+  const faceIndexRaw = rule.faceIndex;
   const descriptor = {
     family,
     weight: weightRaw !== undefined && weightRaw !== null ? weightRaw : rule.weight,
@@ -448,30 +438,11 @@ function normalizeFaceIndex(value, label) {
   return numeric;
 }
 
-function safeGet(obj, key) {
-  try {
-    return obj != null ? obj[key] : undefined;
-  } catch (_err) {
-    return undefined;
-  }
-}
-
-const HOSTILE_GET = Symbol('hostileGet');
-
-function tryGet(obj, key) {
-  try {
-    return obj != null ? obj[key] : undefined;
-  } catch (_err) {
-    return HOSTILE_GET;
-  }
-}
-
 function describeBadValue(value) {
-  try {
-    return JSON.stringify(value);
-  } catch (_err) {
-    return String(typeof value);
+  if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
+    return Object.prototype.toString.call(value);
   }
+  return String(value);
 }
 
 /**
@@ -578,11 +549,7 @@ export const FONT_STYLE_FALLBACK_ORDER = Object.freeze({
 });
 
 export function normalizeStyleForMatch(value) {
-  try {
-    return normalizeFaceStyleAngle(value, 'font style', 'normal').style;
-  } catch (_err) {
-    return 'normal';
-  }
+  return normalizeFaceStyleAngle(value, 'font style', 'normal').style;
 }
 
 export function fontStyleFallbackOrder(style) {
@@ -668,36 +635,27 @@ export function normalizeUnicodeRange(value, label = 'unicode-range') {
 export function unicodeRangeIncludes(ranges, codePoint) {
   const cp = normalizeCodePoint(codePoint);
   if (cp === null) return false;
-  try {
-    const list = ranges === undefined || ranges === null ? DEFAULT_UNICODE_RANGE : ranges;
-    if (!Array.isArray(list)) return true;
-    for (const range of list) {
-      if (!Array.isArray(range) || range.length !== 2) continue;
-      const lo = range[0];
-      const hi = range[1];
-      if (typeof lo !== 'number' || typeof hi !== 'number' || !Number.isFinite(lo) || !Number.isFinite(hi)) continue;
-      if (cp >= lo && cp <= hi) return true;
-    }
-    return false;
-  } catch (_err) {
-    return false;
+  const list = ranges === undefined || ranges === null ? DEFAULT_UNICODE_RANGE : ranges;
+  if (!Array.isArray(list)) return true;
+  for (const range of list) {
+    if (!Array.isArray(range) || range.length !== 2) continue;
+    const lo = range[0];
+    const hi = range[1];
+    if (typeof lo !== 'number' || typeof hi !== 'number' || !Number.isFinite(lo) || !Number.isFinite(hi)) continue;
+    if (cp >= lo && cp <= hi) return true;
   }
+  return false;
 }
 
 export function faceUnicodeRangeRanges(face) {
-  try {
-    for (const key of ['unicodeRange', 'unicode-range', 'unicodeRanges']) {
-      const value = tryGet(face, key);
-      if (value === HOSTILE_GET) return null;
-      if (value !== undefined && value !== null) {
-        const parsed = parseUnicodeRangeDescriptor(value);
-        return parsed.ranges === null ? null : parsed.ranges;
-      }
+  for (const key of ['unicodeRange', 'unicode-range', 'unicodeRanges']) {
+    const value = face[key];
+    if (value !== undefined && value !== null) {
+      const parsed = parseUnicodeRangeDescriptor(value);
+      return parsed.ranges === null ? null : parsed.ranges;
     }
-    return DEFAULT_UNICODE_RANGE;
-  } catch (_err) {
-    return null;
   }
+  return DEFAULT_UNICODE_RANGE;
 }
 
 function normalizeStretchValue(value) {
@@ -711,76 +669,46 @@ export function normalizeFaceFamilyKey(value) {
   if (typeof value !== 'string') return '';
   let text = value.trim();
   if (text === '') return '';
-  try {
-    const names = parseFontFamilyList(text);
-    text = names && names.length > 0 ? String(names[0]) : text;
-  } catch (_err) {
-    text = text.replace(/^['"]|['"]$/g, '');
-  }
+  const names = parseFontFamilyList(text);
+  text = names && names.length > 0 ? String(names[0]) : text;
   return text.trim().toLowerCase();
 }
 
-function safeFaceFamilyKey(face) {
-  const family = tryGet(face, 'family');
-  if (family === HOSTILE_GET) return '';
-  try {
-    return normalizeFaceFamilyKey(family);
-  } catch (_err) {
-    return '';
-  }
+function faceFamilyKeyOf(face) {
+  return normalizeFaceFamilyKey(face.family);
 }
 
 function faceWeightBoundsForMatch(face) {
-  try {
-    const minRaw = tryGet(face, 'weightMin');
-    const maxRaw = tryGet(face, 'weightMax');
-    if (minRaw === HOSTILE_GET || maxRaw === HOSTILE_GET) return null;
-    if (typeof minRaw === 'number' && typeof maxRaw === 'number'
-      && Number.isFinite(minRaw) && Number.isFinite(maxRaw)
-      && minRaw >= 1 && maxRaw <= 1000 && minRaw <= maxRaw) {
-      return { min: minRaw, max: maxRaw };
-    }
-    const weightRangeRaw = tryGet(face, 'weightRange');
-    const fontWeightRangeRaw = tryGet(face, 'fontWeightRange');
-    if (weightRangeRaw === HOSTILE_GET || fontWeightRangeRaw === HOSTILE_GET) return null;
-    const rangeRaw = weightRangeRaw !== undefined ? weightRangeRaw : fontWeightRangeRaw;
-    if (rangeRaw !== undefined && rangeRaw !== null) {
-      try {
-        const range = normalizeFaceWeightRange(rangeRaw, 'face.weightRange', 400);
-        return { min: range.min, max: range.max };
-      } catch (_err) {
-        // fall through to the single weight
-      }
-    }
-    const weightRaw = tryGet(face, 'weight');
-    const fontWeightRaw = tryGet(face, 'fontWeight');
-    if (weightRaw === HOSTILE_GET || fontWeightRaw === HOSTILE_GET) return null;
-    const singleRaw = weightRaw !== undefined ? weightRaw : fontWeightRaw;
-    if (singleRaw !== undefined && singleRaw !== null) {
-      try {
-        const range = normalizeFaceWeightRange(singleRaw, 'face.weight', 400);
-        return { min: range.min, max: range.max };
-      } catch (_err) {
-        return null;
-      }
-    }
-    return { min: 400, max: 400 };
-  } catch (_err) {
-    return null;
+  const minRaw = face.weightMin;
+  const maxRaw = face.weightMax;
+  if (typeof minRaw === 'number' && typeof maxRaw === 'number'
+    && Number.isFinite(minRaw) && Number.isFinite(maxRaw)
+    && minRaw >= 1 && maxRaw <= 1000 && minRaw <= maxRaw) {
+    return { min: minRaw, max: maxRaw };
   }
+  const weightRangeRaw = face.weightRange;
+  const fontWeightRangeRaw = face.fontWeightRange;
+  const rangeRaw = weightRangeRaw !== undefined ? weightRangeRaw : fontWeightRangeRaw;
+  if (rangeRaw !== undefined && rangeRaw !== null) {
+    const range = normalizeFaceWeightRange(rangeRaw, 'face.weightRange', 400);
+    return { min: range.min, max: range.max };
+  }
+  const weightRaw = face.weight;
+  const fontWeightRaw = face.fontWeight;
+  const singleRaw = weightRaw !== undefined ? weightRaw : fontWeightRaw;
+  if (singleRaw !== undefined && singleRaw !== null) {
+    const range = normalizeFaceWeightRange(singleRaw, 'face.weight', 400);
+    return { min: range.min, max: range.max };
+  }
+  return { min: 400, max: 400 };
 }
 
 function faceStyleForMatch(face) {
-  try {
-    const styleRaw = tryGet(face, 'style');
-    const fontStyleRaw = tryGet(face, 'fontStyle');
-    if (styleRaw === HOSTILE_GET || fontStyleRaw === HOSTILE_GET) return null;
-    const raw = styleRaw !== undefined ? styleRaw : fontStyleRaw;
-    if (raw === undefined || raw === null) return 'normal';
-    return normalizeStyleForMatch(raw);
-  } catch (_err) {
-    return null;
-  }
+  const styleRaw = face.style;
+  const fontStyleRaw = face.fontStyle;
+  const raw = styleRaw !== undefined ? styleRaw : fontStyleRaw;
+  if (raw === undefined || raw === null) return 'normal';
+  return normalizeStyleForMatch(raw);
 }
 
 function faceCoversCodePoint(face, codePoint) {
@@ -840,7 +768,7 @@ function snapshotFaceFields(faces) {
     }
     const snap = new Array(FACE_MEMO_FIELDS.length);
     for (let field = 0; field < FACE_MEMO_FIELDS.length; field += 1) {
-      snap[field] = tryGet(face, FACE_MEMO_FIELDS[field]);
+      snap[field] = face[FACE_MEMO_FIELDS[field]];
     }
     out[index] = snap;
   }
@@ -857,7 +785,7 @@ function memoEntryMatches(entry, faces) {
     const snap = fields[index];
     if (snap === null) continue;
     for (let field = 0; field < FACE_MEMO_FIELDS.length; field += 1) {
-      if (!Object.is(tryGet(face, FACE_MEMO_FIELDS[field]), snap[field])) return false;
+      if (!Object.is(face[FACE_MEMO_FIELDS[field]], snap[field])) return false;
     }
   }
   return true;
@@ -877,25 +805,24 @@ export function matchBestFontFace(faces, options = {}) {
   try {
     if (!Array.isArray(faces) || faces.length === 0) return null;
     const opts = isPlainObject(options) ? options : {};
-    const weightRaw = tryGet(opts, 'weight');
-    const styleRaw = tryGet(opts, 'style');
-    const familyRaw = tryGet(opts, 'family');
-    const codePointRaw = tryGet(opts, 'codePoint');
-    const stretchRaw = tryGet(opts, 'stretch');
-    const requestedWeight = clampFontWeight(weightRaw === HOSTILE_GET ? undefined : weightRaw);
-    const requestedStyle = normalizeStyleForMatch(styleRaw === HOSTILE_GET ? undefined : styleRaw);
-    const requestedFamily = familyRaw === HOSTILE_GET ? undefined : familyRaw;
-    const familyKey = typeof requestedFamily === 'string' && requestedFamily.trim() !== ''
-      ? normalizeFaceFamilyKey(requestedFamily)
+    const weightRaw = opts.weight;
+    const styleRaw = opts.style;
+    const familyRaw = opts.family;
+    const codePointRaw = opts.codePoint;
+    const stretchRaw = opts.stretch;
+    const requestedWeight = clampFontWeight(weightRaw);
+    const requestedStyle = normalizeStyleForMatch(styleRaw);
+    const familyKey = typeof familyRaw === 'string' && familyRaw.trim() !== ''
+      ? normalizeFaceFamilyKey(familyRaw)
       : null;
-    const codePoint = codePointRaw === HOSTILE_GET ? null : normalizeCodePoint(codePointRaw);
-    const stretchKey = stretchRaw === HOSTILE_GET ? null : normalizeStretchValue(stretchRaw);
+    const codePoint = normalizeCodePoint(codePointRaw);
+    const stretchKey = normalizeStretchValue(stretchRaw);
     const memoKey = JSON.stringify([
       faceMatchArrayId(faces), familyKey, requestedWeight, requestedStyle, stretchKey, codePoint,
     ]);
     const memoEntry = faceMatchMemo.get(memoKey);
     if (memoEntry !== undefined && memoEntryMatches(memoEntry, faces)) return memoEntry.result;
-    const styleOrder = FONT_STYLE_FALLBACK_ORDER[requestedStyle] || ['normal', 'oblique', 'italic'];
+    const styleOrder = FONT_STYLE_FALLBACK_ORDER[requestedStyle];
     const bestCoveredFace = [null, null, null];
     const bestCoveredRank = [null, null, null];
     const bestAllFace = [null, null, null];
@@ -904,27 +831,11 @@ export function matchBestFontFace(faces, options = {}) {
     for (let index = 0; index < faces.length; index += 1) {
       const face = faces[index];
       if (!face || typeof face !== 'object') continue;
-      let bounds;
-      let style;
-      try {
-        const faceFamily = tryGet(face, 'family');
-        if (faceFamily === HOSTILE_GET) continue;
-        if (familyKey !== null && normalizeFaceFamilyKey(faceFamily) !== familyKey) continue;
-        bounds = faceWeightBoundsForMatch(face);
-        if (bounds === null) continue;
-        style = faceStyleForMatch(face);
-        if (style === null) continue;
-      } catch (_err) {
-        continue;
-      }
-      let covered = false;
-      if (codePoint !== null) {
-        try {
-          covered = faceCoversCodePoint(face, codePoint);
-        } catch (_err) {
-          covered = false;
-        }
-      }
+      const faceFamily = face.family;
+      if (familyKey !== null && normalizeFaceFamilyKey(faceFamily) !== familyKey) continue;
+      const bounds = faceWeightBoundsForMatch(face);
+      const style = faceStyleForMatch(face);
+      const covered = codePoint !== null ? faceCoversCodePoint(face, codePoint) : false;
       const slot = FACE_STYLE_SLOTS[style];
       if (slot === undefined) {
         if (covered) hasCovered = true;
@@ -949,7 +860,6 @@ export function matchBestFontFace(faces, options = {}) {
     const poolFaces = hasCovered ? bestCoveredFace : bestAllFace;
     for (let orderIndex = 0; orderIndex < styleOrder.length; orderIndex += 1) {
       const slot = FACE_STYLE_SLOTS[styleOrder[orderIndex]];
-      if (slot === undefined) continue;
       const picked = poolFaces[slot];
       if (picked !== null) {
         result = picked;
@@ -958,8 +868,9 @@ export function matchBestFontFace(faces, options = {}) {
     }
     storeFaceMatchMemo(faces, memoKey, result);
     return result;
-  } catch (_err) {
-    return null;
+  } catch (err) {
+    if (err instanceof AirAssemblyError) throw err;
+    throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, `matchBestFontFace: ${errorMessage(err)}`, { cause: err });
   }
 }
 
@@ -970,15 +881,12 @@ export function filterFacesForCodePoint(faces, codePoint) {
     if (cp === null) return faces.slice();
     const out = [];
     for (const face of faces) {
-      try {
-        if (face && typeof face === 'object' && faceCoversCodePoint(face, cp)) out.push(face);
-      } catch (_err) {
-        // hostile face object: skip
-      }
+      if (face && typeof face === 'object' && faceCoversCodePoint(face, cp)) out.push(face);
     }
     return out;
-  } catch (_err) {
-    return [];
+  } catch (err) {
+    if (err instanceof AirAssemblyError) throw err;
+    throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, `filterFacesForCodePoint: ${errorMessage(err)}`, { cause: err });
   }
 }
 
@@ -1304,16 +1212,11 @@ function familyNamesOf(familyList, fallbackNames) {
     return names.length > 0 ? names : fallbackNames.slice();
   }
   if (typeof familyList === 'string') {
-    try {
-      const names = parseFontFamilyList(familyList);
-      if (names && names.length > 0) return names;
-    } catch (_parseError) {
-      // Fall through to raw trim / default chain.
-    }
-    const trimmed = familyList.trim().replace(/^['"]|['"]$/g, '');
-    return trimmed ? [trimmed] : fallbackNames.slice();
+    const names = parseFontFamilyList(familyList);
+    if (names && names.length > 0) return names;
+    throw invalid('family list must contain at least one family name');
   }
-  return fallbackNames.slice();
+  throw invalid('family list must be a string or an array of family names');
 }
 
 /**
@@ -1348,22 +1251,18 @@ export function createMultiFaceResolver(config) {
   function resolveList(names, weight, style) {
     const out = [];
     if (!Array.isArray(names) || names.length === 0) return out;
-    try {
-      const resolved = stack.resolveChain(names, { weight, style });
-      if (Array.isArray(resolved)) {
-        for (const face of resolved) {
-          if (face && typeof face === 'object') out.push(face);
-        }
+    const resolved = stack.resolveChain(names, { weight, style });
+    if (resolved !== undefined && resolved !== null) {
+      for (const face of resolved) {
+        if (face && typeof face === 'object') out.push(face);
       }
-    } catch (_resolveError) {
-      // Invalid chain input: treated as no match.
     }
     for (const name of names) {
       const key = normalizeFaceFamilyKey(name);
       if (!key) continue;
       for (const face of faces) {
         if (face && typeof face === 'object'
-          && safeFaceFamilyKey(face) === key
+          && faceFamilyKeyOf(face) === key
           && !out.includes(face)) {
           out.push(face);
         }
@@ -1373,7 +1272,8 @@ export function createMultiFaceResolver(config) {
   }
 
   function chainFor(familyList, weight = 400, style = 'normal') {
-    const names = familyNamesOf(familyList, effectiveFallback);
+    try {
+      const names = familyNamesOf(familyList, effectiveFallback);
     const cacheKey = `${names.join('\u0001').toLowerCase()}|${weight}|${style}`;
     const cached = chainCache.get(cacheKey);
     if (cached !== undefined) return cached;
@@ -1384,19 +1284,19 @@ export function createMultiFaceResolver(config) {
       seen.add(face);
       chain.push(face);
     };
-    for (const face of resolveList(names, weight, style)) push(face);
-    for (const face of resolveList(effectiveFallback, weight, style)) push(face);
-    if (chain.length === 0 && faces.length > 0) {
-      try {
+      for (const face of resolveList(names, weight, style)) push(face);
+      for (const face of resolveList(effectiveFallback, weight, style)) push(face);
+      if (chain.length === 0 && faces.length > 0) {
         const best = matchFontFace(faces, { weight, style });
         if (best) push(best);
-      } catch (_matchError) {
-        // No faces matchable for this weight/style via direct match.
       }
+      if (chainCache.size >= CHAIN_CACHE_LIMIT) chainCache.clear();
+      chainCache.set(cacheKey, chain);
+      return chain;
+    } catch (err) {
+      if (err instanceof AirAssemblyError) throw err;
+      throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, `chainFor: ${errorMessage(err)}`, { cause: err });
     }
-    if (chainCache.size >= CHAIN_CACHE_LIMIT) chainCache.clear();
-    chainCache.set(cacheKey, chain);
-    return chain;
   }
 
   function coverageOf(face, codePoint) {
@@ -1413,14 +1313,8 @@ export function createMultiFaceResolver(config) {
       const result = stack.hasCodePoint(face, cp);
       if (result && typeof result.then === 'function') covered = null;
       else covered = result === true ? true : (result === false ? false : null);
-    } catch (_coverageError) {
-      const code = _coverageError && _coverageError.code;
-      if (code === FONT_STACK_ERROR.UNSUPPORTED_CMAP || code === FONT_STACK_ERROR.INVALID_FONT_BYTES
-        || code === FONT_STACK_ERROR.CMAP_UNAVAILABLE || code === FONT_STACK_ERROR.INVALID_FACE) {
-        covered = null;
-      } else {
-        covered = null;
-      }
+    } catch (err) {
+      throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, `coverageOf: ${errorMessage(err)}`, { cause: err });
     }
     byCp.set(cp, covered);
     return covered;
@@ -1452,14 +1346,14 @@ export function createMultiFaceResolver(config) {
     effectiveFallback.forEach((name, index) => noteRank(name, 1000 + index));
     const listed = faces.filter((face) => {
       if (!face || typeof face !== 'object') return false;
-      return rankByKey.has(safeFaceFamilyKey(face));
+      return rankByKey.has(faceFamilyKeyOf(face));
     });
     const filtered = filterFacesForCodePoint(listed, codePoint);
     return filtered
       .slice()
       .sort((a, b) => {
-        const rankA = rankByKey.get(safeFaceFamilyKey(a));
-        const rankB = rankByKey.get(safeFaceFamilyKey(b));
+        const rankA = rankByKey.get(faceFamilyKeyOf(a));
+        const rankB = rankByKey.get(faceFamilyKeyOf(b));
         if (rankA !== rankB) return rankA - rankB;
         return faces.indexOf(a) - faces.indexOf(b);
       });

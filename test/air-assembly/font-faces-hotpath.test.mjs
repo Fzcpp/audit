@@ -154,21 +154,42 @@ test('tampering with the returned face reference never corrupts stored entries',
   assert.equal(indexOfFace(faces, first), indexOfFace(refFaces, reference));
 });
 
-test('hostile options and faces keep returning safe results across memo hits', () => {
+test('throwing options and face getters fail closed with typed errors and are never memoized', () => {
   const good = makeFace('HotMemoHostile', 400, 'normal');
-  const hostileFace = {
+  const faceCause = new Error('boom face weight');
+  let goodReads = 0;
+  const spiedGood = {
     family: 'HotMemoHostile',
-    get weight() { throw new Error('boom'); },
+    get weight() { goodReads += 1; return 400; },
+    weightMin: 400,
+    weightMax: 400,
     style: 'normal',
     unicodeRange: FULL_RANGE,
   };
-  const faces = [hostileFace, good];
+  const hostileFace = {
+    family: 'HotMemoHostile',
+    get weight() { throw faceCause; },
+    style: 'normal',
+    unicodeRange: FULL_RANGE,
+  };
+  const faces = [hostileFace, spiedGood];
   const opts = { family: 'HotMemoHostile', weight: 400 };
-  assert.equal(matchBestFontFace(faces, opts), good);
-  assert.equal(matchBestFontFace(faces, opts), good);
-  const hostileOptions = { family: 'HotMemoHostile', get weight() { throw new Error('boom'); } };
-  assert.doesNotThrow(() => matchBestFontFace(faces, hostileOptions));
-  assert.equal(matchBestFontFace(faces, hostileOptions), good);
+  for (let i = 0; i < 2; i += 1) {
+    assert.throws(() => matchBestFontFace(faces, opts), (err) => {
+      assert.equal(err.code, 'AIR_ASSEMBLY_INVALID_OPTIONS');
+      assert.equal(err.cause, faceCause);
+      return true;
+    });
+  }
+  assert.equal(goodReads, 0, 'sibling fallback face weight never read after hostile failure');
+
+  const optionCause = new Error('boom option weight');
+  const hostileOptions = { family: 'HotMemoHostile', get weight() { throw optionCause; } };
+  assert.throws(() => matchBestFontFace([good], hostileOptions), (err) => {
+    assert.equal(err.code, 'AIR_ASSEMBLY_INVALID_OPTIONS');
+    assert.equal(err.cause, optionCause);
+    return true;
+  });
   assert.equal(matchBestFontFace(null, opts), null);
   assert.equal(matchBestFontFace([], opts), null);
 });
