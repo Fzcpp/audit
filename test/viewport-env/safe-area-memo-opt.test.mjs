@@ -233,3 +233,66 @@ test('memo opt: wx rect and wrapper shapes route through the slow path with wind
   assert.deepEqual(normalizeSafeAreaInsetsInput({ top: 1, right: 2, bottom: 3, left: 4 }, { width: 390, height: 844 }),
     { top: 1, right: 2, bottom: 3, left: 4 });
 });
+
+test('memo opt: hidden wrapper keys, Proxy trap divergence and -0 stay on the baseline path', () => {
+  // Non-enumerable own `insets` wrapper: baseline reads it, fast path must not
+  // short-circuit on enumerable-key count.
+  const hiddenInsets = { top: 1, right: 2, bottom: 3, left: 4 };
+  Object.defineProperty(hiddenInsets, 'insets', {
+    value: { top: 9, right: 8, bottom: 7, left: 6 }, enumerable: false, configurable: true,
+  });
+  assert.deepEqual(normalizeSafeAreaInsetsInput(hiddenInsets), { top: 9, right: 8, bottom: 7, left: 6 });
+  assert.deepEqual(normalizeSafeAreaInsetsInput(hiddenInsets), { top: 9, right: 8, bottom: 7, left: 6 },
+    'repeated call stays stable');
+
+  const hiddenBadInsets = { top: 1, right: 2, bottom: 3, left: 4 };
+  Object.defineProperty(hiddenBadInsets, 'insets', { value: 'bad', enumerable: false, configurable: true });
+  assert.throws(() => normalizeSafeAreaInsetsInput(hiddenBadInsets),
+    { name: 'TypeError', message: 'safeAreaInsets: expected an object { top, right, bottom, left }' });
+
+  // Non-enumerable own wx rect mark: baseline derives right/bottom insets.
+  const hiddenRectMark = { top: 10, right: 20, bottom: 30, left: 10 };
+  Object.defineProperty(hiddenRectMark, '__isWxSafeAreaRect', { value: true, enumerable: false, configurable: true });
+  assert.deepEqual(normalizeSafeAreaInsetsInput(hiddenRectMark, { width: 390, height: 844 }),
+    { top: 10, right: 370, bottom: 814, left: 10 });
+  assert.throws(() => normalizeSafeAreaInsetsInput(hiddenRectMark),
+    { name: 'TypeError', message: /wx safeArea rect needs a window size/ });
+
+  // Proxy whose getOwnPropertyDescriptor trap reports 10 but get trap returns -1:
+  // baseline reads -1 and throws RangeError; fast path must fall back to it.
+  const target = { top: 10, right: 20, bottom: 30, left: 40 };
+  const divergent = new Proxy(target, {
+    getOwnPropertyDescriptor(obj, key) {
+      const d = Object.getOwnPropertyDescriptor(obj, key);
+      return d ? d : undefined;
+    },
+    get(obj, key, receiver) {
+      if (key === 'top') return -1;
+      return Reflect.get(obj, key, receiver);
+    },
+  });
+  assert.throws(() => normalizeSafeAreaInsetsInput(divergent),
+    { name: 'RangeError', message: 'safeAreaInsets.top: expected >= 0, got -1' });
+
+  // Getter edges (descriptor has no `value`) fall back to the slow path.
+  let getterReads = 0;
+  const getterEdges = {
+    get top() { getterReads += 1; return 1; },
+    get right() { getterReads += 1; return 2; },
+    get bottom() { getterReads += 1; return 3; },
+    get left() { getterReads += 1; return 4; },
+  };
+  assert.deepEqual(normalizeSafeAreaInsetsInput(getterEdges), { top: 1, right: 2, bottom: 3, left: 4 });
+  assert.equal(getterReads, 8, 'getter edges use the baseline slow path (two reads per edge, no fast path)');
+
+  // -0 edges keep the baseline sign result and never pollute the +0 memo entry.
+  const negZero = normalizeSafeAreaInsetsInput({ top: -0, right: 0, bottom: 0, left: 0 });
+  assert.equal(Object.is(negZero.top, -0), true, 'baseline nonNegative preserves -0');
+  assert.equal(Object.is(negZero.right, 0), true);
+  const positiveZero = normalizeSafeAreaInsetsInput({ top: 0, right: 0, bottom: 0, left: 0 });
+  assert.equal(Object.is(positiveZero.top, 0), true, '+0 tuple is not served the -0 cached value');
+  assert.equal(Object.is(positiveZero.left, 0), true);
+  const negZeroKey = normalizeSafeAreaInsetsInput({ top: -0, right: 0, bottom: 0, left: 0 });
+  assert.equal(Object.is(negZeroKey.top, -0), true, '-0 input repeats consistently');
+  assert.notEqual(negZero, positiveZero);
+});
