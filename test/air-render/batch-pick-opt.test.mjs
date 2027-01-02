@@ -265,7 +265,68 @@ test('M965 packing parity: createInstanceFields / RenderBatcher / groupInstances
 
   const want = runPackingPipeline(baseline, specBatches);
   const got = runPackingPipeline(currentBatch, specBatches);
-  assert.deepEqual(got, want);
+
+  // Byte-identical packing contracts are unchanged: instance fields, packed
+  // buffer bytes, groupInstances results, writers and table snapshots match
+  // the fixed baseline SHA exactly.
+  assert.deepEqual(got.fields, want.fields, 'createInstanceFields results and grad bytes match baseline');
+  assert.deepEqual(got.writers, want.writers, 'writer outputs and logs match baseline');
+  assert.deepEqual(got.groups, want.groups, 'groupInstances outputs match baseline');
+  for (let b = 0; b < got.batches.length; b += 1) {
+    const g = got.batches[b];
+    const w = want.batches[b];
+    assert.deepEqual(g.pushErrors, w.pushErrors, `batch ${b}: pushErrors unchanged`);
+    assert.equal(g.count, w.count, `batch ${b}: instance count unchanged`);
+    assert.equal(g.capacityInstances, w.capacityInstances, `batch ${b}: capacityInstances unchanged`);
+    assert.deepEqual(g.instanceBytes, w.instanceBytes, `batch ${b}: packed instance bytes unchanged`);
+    assert.deepEqual(g.instanceWords, w.instanceWords, `batch ${b}: packed instance words unchanged`);
+    assert.deepEqual(g.gradTable, w.gradTable, `batch ${b}: gradTable unchanged`);
+    assert.deepEqual(g.clipTable, w.clipTable, `batch ${b}: clipTable unchanged`);
+
+    const flattenDrawOrder = (list) => {
+      const seq = [];
+      for (const batch of list) {
+        for (let i = 0; i < batch.count; i += 1) seq.push(batch.firstInstance + i);
+      }
+      return seq;
+    };
+    assert.deepEqual(
+      flattenDrawOrder(g.batches),
+      flattenDrawOrder(w.batches),
+      `batch ${b}: batch draw sequence expands to identical instance order 0..count-1`,
+    );
+    assert.deepEqual(
+      flattenDrawOrder(w.batches),
+      Array.from({ length: w.count }, (_, i) => i),
+      `batch ${b}: baseline batches cover every instance exactly once in order`,
+    );
+  }
+
+  // M1086 non-textured instances (BOX/gradients) now merge across texture pages
+  // into adjacent runs of the same handle/program; pin the exact merged batch
+  // structure and drawCalls (baseline was [19,17,18,3]).
+  assert.deepEqual(got.batches.map((b) => b.drawCalls), [16, 15, 15, 3], 'M1086 RenderBatcher drawCalls after non-textured cross-page merge');
+  assert.deepEqual(
+    got.batches.map((b) => b.batches.map((x) => x.count)),
+    [
+      [1, 3, 1, 1, 25, 10, 1, 2, 5, 1, 1, 1, 25, 9, 2, 4],
+      [1, 4, 1, 25, 10, 1, 2, 5, 1, 1, 1, 25, 9, 2, 4],
+      [1, 3, 1, 1, 25, 10, 1, 2, 5, 2, 1, 25, 9, 2, 4],
+      [1, 2, 1],
+    ],
+    'M1086 exact per-batch instance counts for RenderBatcher',
+  );
+  for (let b = 0; b < got.batches.length; b += 1) {
+    const gb = got.batches[b].batches;
+    for (let k = 0; k < gb.length; k += 1) {
+      assert.equal(gb[k].byteOffset, gb[k].firstInstance * STRIDE * 4, `batch ${b}[${k}]: byteOffset matches firstInstance`);
+      assert.equal(gb[k].byteLength, gb[k].count * STRIDE * 4, `batch ${b}[${k}]: byteLength matches count`);
+      assert.equal(gb[k].instanceCount, gb[k].count, `batch ${b}[${k}]: instanceCount matches count`);
+      if (gb[k].count > 0 && k + 1 < gb.length) {
+        assert.equal(gb[k].firstInstance + gb[k].count, gb[k + 1].firstInstance, `batch ${b}[${k}]: contiguous next batch`);
+      }
+    }
+  }
   assert.ok(got.batches[0].count > 32, 'expansions produced instances');
 
   // Mutable-return contract of createInstanceFields is preserved (fresh arrays per call).
@@ -302,9 +363,29 @@ test('M965 GL upload call sequence and renderer vertexAttribPointer/draw calls m
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, b.count);
     }
     renderer.dispose();
-    return log;
+    const draws = log.filter(([name]) => name === 'drawArraysInstanced');
+    const nonDrawLog = log.filter(([name]) => name !== 'drawArraysInstanced');
+    const intervals = [];
+    let cursor = 0;
+    const flatOrder = [];
+    for (const d of draws) {
+      const instances = d[1][3];
+      intervals.push({ instances, first: cursor });
+      for (let i = 0; i < instances; i += 1) flatOrder.push(cursor + i);
+      cursor += instances;
+    }
+    return { log, nonDrawLog, draws, intervals, flatOrder, totalDrawn: cursor, totalInstances: count };
   }
-  assert.deepEqual(drawWithRenderer(currentBatch), drawWithRenderer(baseline));
+  const baseDraw = drawWithRenderer(baseline);
+  const curDraw = drawWithRenderer(currentBatch);
+  assert.deepEqual(curDraw.nonDrawLog, baseDraw.nonDrawLog, 'all non-draw GL calls (including vertexAttribPointer) match baseline');
+  assert.deepEqual(baseDraw.draws.map((d) => d[1][3]), [4, 2, 39, 1, 4, 1, 1, 39, 1, 5, 1, 39, 1], 'baseline draw counts unchanged');
+  assert.deepEqual(curDraw.draws.map((d) => d[1][3]), [4, 2, 39, 5, 1, 1, 39, 5, 1, 1, 39, 1], 'M1086 merged draw instance counts');
+  assert.equal(curDraw.draws.length, 12, 'M1086 merged non-textured batches reduce drawArraysInstanced calls from 13 to 12');
+  assert.equal(curDraw.totalDrawn, baseDraw.totalDrawn, 'sum of drawn instance counts equals baseline');
+  assert.equal(curDraw.totalDrawn, curDraw.totalInstances, 'all instances drawn exactly once');
+  assert.deepEqual(curDraw.flatOrder, baseDraw.flatOrder, 'expanded instance intervals equal baseline order 1:1');
+  assert.deepEqual(curDraw.flatOrder, Array.from({ length: curDraw.totalInstances }, (_, i) => i), 'draw intervals are contiguous and ordered');
 });
 
 test('M965 trackerBridgeOf hoisting: one bridge lookup per table upload, cached read semantics preserved', async () => {

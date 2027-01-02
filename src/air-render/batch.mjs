@@ -5162,6 +5162,8 @@ function resetBatchObject(target) {
   target._clipKey = null;
   target._mixKind = false;
   target._mixTexPage = false;
+  target._texInstanceHandle = null;
+  target._hasTexInstance = false;
   return target;
 }
 
@@ -5263,24 +5265,56 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     // tells the renderer to bind the clip data texture for this batch.
     const hasClip = (Math.round(data[base + OFF_FLAGS_FIELD]) & INSTANCE_FLAGS.CLIP_PATH) !== 0;
 
-    // Merge compatibility: same program, same texture binding, same
-    // gradTable, same scissor. The binding is the resolved handle plus
-    // the declared textureKey identity: an explicit textureKey alone
-    // never proves two instances share one binding — items carrying
-    // different handles (or resolved from different pages through the
-    // textures table) under one key must still flush, or the batch
-    // would bind the first handle for every quad. With no handle to
-    // prove sharing, textureKey is the identity only within one page.
-    // M1294.
-    const sameTextureBinding = open !== null
+    // M1086: kinds that never sample uTexture (BOX, gradients, border strips,
+    // shadow/outline copies) merge across texture pages and across an open
+    // batch's bound texture handle. Textured kinds keep the M1294 single-handle
+    // binding rule (BACKDROP_BLUR included: under a foreign program it draws
+    // and samples uTexture, and a non-null b.texture disables splitMixedPages),
+    // as do instances with an explicit texture/textureKey constraint. Textured
+    // instances with no resolvable handle keep the exact baseline binding
+    // predicate so missing-texture throw/skip stays fail-closed.
+    const needsTextureBinding = isTexturedRenderKind(kind)
+      || directTexture !== undefined
+      || explicitKey !== undefined;
+    const currentTexHandle = texHandle == null ? null : texHandle;
+    const baselineSameTextureBinding = open !== null
       && Object.is(open.textureKey, textureKey)
-      && Object.is(open.texture, texHandle == null ? null : texHandle)
-      && (texHandle != null || open.texture != null || open.texturePage === texPage);
+      && Object.is(open.texture, currentTexHandle)
+      && (currentTexHandle !== null || open.texture !== null || open.texturePage === texPage);
+    let sameTextureBinding = baselineSameTextureBinding;
+    let adoptTexHandle = false;
+    if (open !== null && needsTextureBinding) {
+      if (currentTexHandle === null) {
+        // Unresolved-handle texture instances always use the exact baseline
+        // binding predicate above (and never enter the non-textured relaxed
+        // branch). Once an open batch carries an unresolved texture instance
+        // (_hasTexInstance && _texInstanceHandle === null), neither handled
+        // texture instances nor non-textured page changes relax it below.
+      } else if (!open._hasTexInstance) {
+        sameTextureBinding = true;
+        adoptTexHandle = true;
+      } else if (open._texInstanceHandle !== null) {
+        sameTextureBinding = Object.is(open._texInstanceHandle, currentTexHandle)
+          && Object.is(open.textureKey, textureKey);
+      } else {
+        sameTextureBinding = false;
+      }
+    } else if (open !== null && !(open._hasTexInstance && open._texInstanceHandle === null)) {
+      sameTextureBinding = true;
+    }
     if (open
       && Object.is(open.programKey, programKey)
       && sameTextureBinding
       && Object.is(open._gradKey, gradKey)
       && sameScissor(open.scissor, scissor)) {
+      if (adoptTexHandle) {
+        open._hasTexInstance = true;
+        open._texInstanceHandle = currentTexHandle;
+        open.texture = currentTexHandle;
+        open.textureKey = textureKey;
+      } else if (needsTextureBinding) {
+        open._hasTexInstance = true;
+      }
       open.count += 1;
       open.instanceCount = open.count;
       open.byteLength = open.count * INSTANCE_STRIDE_BYTES;
@@ -5310,6 +5344,8 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     batchObj.programKey = programKey;
     batchObj.texture = texHandle == null ? null : texHandle;
     batchObj.textureKey = textureKey;
+    batchObj._texInstanceHandle = needsTextureBinding ? currentTexHandle : null;
+    batchObj._hasTexInstance = needsTextureBinding;
     batchObj.gradTable = gradTableRef;
     batchObj._gradKey = gradKey;
     batchObj.scissor = scissor;
@@ -5323,6 +5359,7 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     const b = outBatches[i];
     if (b._mixKind) b.kind = -1;
     if (b._mixTexPage) b.texturePage = -1;
+    if (b._hasTexInstance && b._texInstanceHandle !== null) b.texture = b._texInstanceHandle;
   }
   return outBatches;
 }
