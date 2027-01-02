@@ -248,7 +248,23 @@ function mutateForStep(root, step, mode) {
   const parent = parents.length > 0 ? pick(parents) : elements[0];
   const dirty = [];
   const addDirty = (n) => { const idx = rowIndexOf(root, n); if (idx >= 0) dirty.push(idx); };
-  const kind = mode || (step % 12);
+  const kind = mode !== undefined ? mode : (step % 12);
+  if (kind !== 6 && kind !== 9) {
+    // P2 fix: restore child inline styles from any previous case-6 wide keyword
+    // (margin: inherit / margin-top: inherit / all: unset) back to `{}` or a safe
+    // non-inherited value so subsequent steps exercise the narrowed dirty path
+    // instead of staying permanently stuck in full fallback.
+    for (const n of elements) {
+      const st = n.style || {};
+      const isWide = Object.prototype.hasOwnProperty.call(st, 'all')
+        || (st.margin && String(st.margin).toLowerCase().includes('inherit'))
+        || (st['margin-top'] && String(st['margin-top']).toLowerCase().includes('inherit'));
+      if (isWide) {
+        n.style = rnd() % 2 === 0 ? {} : { 'margin-top': `${1 + (rnd() % 9)}px` };
+        addDirty(n);
+      }
+    }
+  }
   switch (kind) {
     case 0: // parent non-inherited inline changes (margin/width/padding/opacity/bg/height)
     case 1: {
@@ -340,6 +356,18 @@ test('M971 DIRTYINHERIT2: >=1200 randomized steps over rich rules, hint session 
     let hintOnlySteps = 0;
     let inheritedSteps = 0;
     let styleAttrSteps = 0;
+    let nonWideInlineSteps = 0;
+    const hasWideInline = (r) => {
+      for (const n of allElements(r)) {
+        const st = n.style || {};
+        for (const [k, v] of Object.entries(st)) {
+          if (k === 'all') return true;
+          const kl = String(k).toLowerCase();
+          if ((kl === 'margin' || kl === 'margin-top') && String(v).trim().toLowerCase() === 'inherit') return true;
+        }
+      }
+      return false;
+    };
     const BATCHES = 12;
     const STEPS_PER_BATCH = 100; // 1200 randomized steps
     for (let batch = 0; batch < BATCHES; batch += 1) {
@@ -371,6 +399,7 @@ test('M971 DIRTYINHERIT2: >=1200 randomized steps over rich rules, hint session 
         if (forcedMode === 2 || forcedMode === 3) inheritedSteps += 1;
         if (forcedMode === 7) hintOnlySteps += 1;
         if (forcedMode === 11) styleAttrSteps += 1;
+        if (!hasWideInline(root)) nonWideInlineSteps += 1;
         const bytes = encodeRoot(root);
         assert.equal(sA.setTree(bytes), 0, `batch ${batch} step ${step} A setTree`);
         assert.equal(sA.resolve(), 0, `batch ${batch} step ${step} A resolve`);
@@ -385,12 +414,83 @@ test('M971 DIRTYINHERIT2: >=1200 randomized steps over rich rules, hint session 
     }
     assert.ok(comparisons >= 1200, `expected >= 1200 comparisons, got ${comparisons}`);
     assert.ok(nonInheritParentSteps > 100 && inheritedSteps > 100 && hintOnlySteps > 60 && styleAttrSteps > 20, 'coverage of non-inherited, inherited, hint-only and style-attribute mutations');
-    console.log(`[M971 parity] ${comparisons} comparisons x 7 outputs = 0 byte diff (nonInherit=${nonInheritParentSteps}, inherited=${inheritedSteps}, hintOnly=${hintOnlySteps}, styleAttr=${styleAttrSteps})`);
+    assert.ok(nonWideInlineSteps > 500, `narrowed non-wide-inline dirty path must be exercised (>500 steps), got ${nonWideInlineSteps}`);
+    console.log(`[M971 parity] ${comparisons} comparisons x 7 outputs = 0 byte diff (nonInherit=${nonInheritParentSteps}, inherited=${inheritedSteps}, hintOnly=${hintOnlySteps}, styleAttr=${styleAttrSteps}, nonWideInlineSteps=${nonWideInlineSteps})`);
   } finally {
     sA.dispose();
     sB.dispose();
     sC.dispose();
   }
+});
+
+test('M971 targeted var(--m, inherit) rule and inline regression vs full A and full C', () => {
+  const f32At = (snap, row, word) => new DataView(snap.records.buffer, snap.records.byteOffset).getFloat32((row * 128 + word) * 4, true);
+
+  const runScenario = (label, rules, childStyleFn, parentStyleFn) => {
+    const coreA = newCoreInstance();
+    const coreB = newCoreInstance();
+    const coreC = newCoreInstance();
+    const sA = makeSession(coreA);
+    const sB = makeSession(coreB);
+    const sC = makeSession(coreC);
+    try {
+      const apr1 = encodeKernelRules(rules);
+      for (const s of [sA, sB, sC]) s.registerRules(apr1);
+      const child = el('DIV', { className: 'child', style: {} });
+      const parent = el('DIV', { className: 'p', id: 'p0', style: { 'margin-top': '10px' }, children: [child] });
+      const root = doc([parent]);
+      linkParents(root);
+      const bytes0 = encodeRoot(root);
+      for (const s of [sA, sB, sC]) {
+        assert.equal(s.setTree(bytes0), 0, `${label} init setTree`);
+        assert.equal(s.resolve(), 0, `${label} init resolve`);
+      }
+      assertSevenEqual(sB.snapshot(), sA.snapshot(), sC.snapshot(), `${label} init`);
+
+      const parentIdx = rowIndexOf(root, parent);
+      const childIdx = rowIndexOf(root, child);
+      assert.ok(parentIdx >= 0 && childIdx >= 0, `${label} indices`);
+      const results = [];
+      for (const withM of [false, true]) {
+        for (const px of [10, 40]) {
+          parent.style = parentStyleFn(withM, px);
+          child.style = childStyleFn(withM);
+          const bytes = encodeRoot(root);
+          assert.equal(sA.setTree(bytes), 0); assert.equal(sA.resolve(), 0);
+          assert.equal(sC.setTree(bytes), 0); assert.equal(sC.resolve(), 0);
+          assert.equal(sB.setTreePacked(bytes, [parentIdx, childIdx]), 0);
+          assert.equal(sB.resolve(), 0);
+          assertSevenEqual(sB.snapshot(), sA.snapshot(), sC.snapshot(), `${label} withM=${withM} px=${px}`);
+          results.push(f32At(sB.snapshot(), childIdx, 20));
+        }
+      }
+      return results;
+    } finally {
+      sA.dispose();
+      sB.dispose();
+      sC.dispose();
+    }
+  };
+
+  // 1) Rule .child { margin-top: var(--m, inherit) }:
+  //    --m undefined -> child inherits parent margin (10 then 40); --m: 15px -> 15.
+  const r1 = runScenario(
+    'rule var(--m, inherit)',
+    [{ selector: '.child', declarations: { 'margin-top': 'var(--m, inherit)' } }],
+    () => ({}),
+    (withM, px) => ({ 'margin-top': `${px}px`, ...(withM ? { '--m': '15px' } : {}) }),
+  );
+  assert.deepEqual(r1, [10, 40, 15, 15], `rule var(--m, inherit) child margin-top values: ${r1}`);
+
+  // 2) Inline child margin-top: var(--m, inherit) with --m undefined -> inherits parent (10 then 40).
+  const r2 = runScenario(
+    'inline var(--m, inherit)',
+    [{ selector: '.child', declarations: { color: '#112233' } }],
+    () => ({ 'margin-top': 'var(--m, inherit)' }),
+    (withM, px) => ({ 'margin-top': `${px}px` }),
+  );
+  assert.deepEqual(r2, [10, 40, 10, 40], `inline var(--m, inherit) child margin-top values: ${r2}`);
+  console.log(`[M971 var-fallback] rule values=${r1.join(',')} inline values=${r2.join(',')} all 7 outputs 0 byte diff`);
 });
 
 test('M971 s3-rich-rules benchmark windowValid=false', () => {
