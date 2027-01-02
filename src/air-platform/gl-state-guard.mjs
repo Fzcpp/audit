@@ -75,19 +75,6 @@ const PARAM_NAME_BY_VALUE = new Map(
   Object.entries(GL_CONSTANT_VALUES).map(([name, value]) => [value, name]),
 );
 
-const BOOLEAN_CAPABILITIES = new Set([
-  'BLEND',
-  'CULL_FACE',
-  'DEPTH_TEST',
-  'STENCIL_TEST',
-  'SCISSOR_TEST',
-  'DITHER',
-  'POLYGON_OFFSET_FILL',
-  'SAMPLE_ALPHA_TO_COVERAGE',
-  'SAMPLE_COVERAGE',
-  'RASTERIZER_DISCARD',
-]);
-
 const BLEND_FACTOR_NAMES = Object.freeze([
   'BLEND_SRC_RGB',
   'BLEND_DST_RGB',
@@ -95,7 +82,14 @@ const BLEND_FACTOR_NAMES = Object.freeze([
   'BLEND_DST_ALPHA',
 ]);
 
-const BLEND_FACTOR_SET = new Set(BLEND_FACTOR_NAMES);
+const EMPTY_SNAPSHOT = Object.freeze([]);
+
+function isBlendFactorName(name) {
+  return name === 'BLEND_SRC_RGB'
+    || name === 'BLEND_DST_RGB'
+    || name === 'BLEND_SRC_ALPHA'
+    || name === 'BLEND_DST_ALPHA';
+}
 
 function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -141,8 +135,9 @@ function copySnapshotValue(value) {
 }
 
 function freezeSnapshotList(saved) {
-  for (const entry of saved) {
-    if (entry && typeof entry === 'object') {
+  for (let i = 0, len = saved.length; i < len; i += 1) {
+    const entry = saved[i];
+    if (entry !== null && typeof entry === 'object') {
       const value = entry.value;
       if (value !== null && typeof value === 'object') {
         Object.freeze(value);
@@ -233,38 +228,54 @@ export function createGlStateGuard(options = {}) {
     return null;
   }
 
-  function captureSnapshot() {
-    if (!snapshotEntries) return freezeSnapshotList([]);
+  let cachedResolvedList = null;
+
+  function getResolvedList() {
+    if (cachedResolvedList !== null) return cachedResolvedList;
     const resolvedList = [];
     const seen = new Set();
     let needsBlendGroup = false;
-    for (const entry of snapshotEntries) {
-      const resolved = paramFor(entry);
+    for (let i = 0, len = snapshotEntries.length; i < len; i += 1) {
+      const resolved = paramFor(snapshotEntries[i]);
       if (!resolved || seen.has(resolved.param)) continue;
       seen.add(resolved.param);
       resolvedList.push(resolved);
-      if (BLEND_FACTOR_SET.has(resolved.name)) needsBlendGroup = true;
+      if (isBlendFactorName(resolved.name)) needsBlendGroup = true;
     }
     if (needsBlendGroup) {
-      for (const name of BLEND_FACTOR_NAMES) {
-        const resolved = paramFor(name);
+      for (let i = 0; i < BLEND_FACTOR_NAMES.length; i += 1) {
+        const resolved = paramFor(BLEND_FACTOR_NAMES[i]);
         if (!resolved || seen.has(resolved.param)) continue;
         seen.add(resolved.param);
         resolvedList.push(resolved);
       }
     }
-    if (resolvedList.length > 0 && typeof gl.getParameter !== 'function') {
-      stats.snapshotErrors += resolvedList.length;
+    cachedResolvedList = resolvedList;
+    return resolvedList;
+  }
+
+  function captureSnapshot() {
+    if (!snapshotEntries) return EMPTY_SNAPSHOT;
+    const resolvedList = getResolvedList();
+    const count = resolvedList.length;
+    if (count === 0) {
+      stats.snapshotCaptures += 1;
+      return EMPTY_SNAPSHOT;
+    }
+    const getParameter = gl.getParameter;
+    if (typeof getParameter !== 'function') {
+      stats.snapshotErrors += count;
       throw Object.assign(
         new TypeError('GL state guard cannot capture snapshot: gl.getParameter is unavailable'),
         { code: 'GL_STATE_GET_PARAMETER_UNAVAILABLE' },
       );
     }
-    const saved = [];
-    for (const resolved of resolvedList) {
+    const saved = new Array(count);
+    for (let i = 0; i < count; i += 1) {
+      const resolved = resolvedList[i];
       let value;
       try {
-        value = gl.getParameter(resolved.param);
+        value = getParameter.call(gl, resolved.param);
       } catch (err) {
         stats.snapshotErrors += 1;
         throw Object.assign(
@@ -272,7 +283,7 @@ export function createGlStateGuard(options = {}) {
           { code: 'GL_STATE_SNAPSHOT_CAPTURE_FAILED', param: resolved.param, paramName: resolved.name },
         );
       }
-      saved.push({ name: resolved.name, param: resolved.param, value: copySnapshotValue(value) });
+      saved[i] = { name: resolved.name, param: resolved.param, value: copySnapshotValue(value) };
     }
     stats.snapshotCaptures += 1;
     return freezeSnapshotList(saved);
@@ -280,12 +291,20 @@ export function createGlStateGuard(options = {}) {
 
   function restoreEntry(entry) {
     const { name, param, value } = entry;
-    if (BOOLEAN_CAPABILITIES.has(name)) {
-      if (value) gl.enable(param);
-      else gl.disable(param);
-      return;
-    }
     switch (name) {
+      case 'BLEND':
+      case 'CULL_FACE':
+      case 'DEPTH_TEST':
+      case 'STENCIL_TEST':
+      case 'SCISSOR_TEST':
+      case 'DITHER':
+      case 'POLYGON_OFFSET_FILL':
+      case 'SAMPLE_ALPHA_TO_COVERAGE':
+      case 'SAMPLE_COVERAGE':
+      case 'RASTERIZER_DISCARD':
+        if (value) gl.enable(param);
+        else gl.disable(param);
+        return;
       case 'FRAMEBUFFER_BINDING':
         gl.bindFramebuffer(glConst(gl, 'FRAMEBUFFER'), value);
         return;
@@ -330,23 +349,23 @@ export function createGlStateGuard(options = {}) {
 
   function restoreSnapshot(saved) {
     stats.snapshotRestores += 1;
-    const errors = [];
+    let errors = null;
     let length = 0;
     try {
       length = saved.length;
     } catch (error) {
-      errors.push({ name: 'SNAPSHOT_ENTRY', param: null, error });
+      errors = [{ name: 'SNAPSHOT_ENTRY', param: null, error }];
     }
     if (typeof length !== 'number' || !Number.isFinite(length) || length < 0) length = 0;
     length = Math.floor(length);
+    let recordErrors = null;
     const entries = new Array(length);
-    const recordErrors = new Array(length);
     for (let i = 0; i < length; i += 1) {
       try {
         entries[i] = saved[i];
-        recordErrors[i] = null;
       } catch (error) {
         entries[i] = null;
+        if (recordErrors === null) recordErrors = new Array(length);
         recordErrors[i] = error;
       }
     }
@@ -355,24 +374,28 @@ export function createGlStateGuard(options = {}) {
     let blendSrcAlpha;
     let blendDstAlpha;
     for (let i = 0; i < length; i += 1) {
-      if (recordErrors[i]) continue;
+      if (recordErrors !== null && recordErrors[i]) continue;
       try {
         const entry = entries[i];
-        if (entry && BLEND_FACTOR_SET.has(entry.name)) {
+        if (entry !== null && typeof entry === 'object') {
           const blendName = entry.name;
-          const blendValue = entry.value;
-          if (blendName === 'BLEND_SRC_RGB') blendSrcRgb = blendValue;
-          else if (blendName === 'BLEND_DST_RGB') blendDstRgb = blendValue;
-          else if (blendName === 'BLEND_SRC_ALPHA') blendSrcAlpha = blendValue;
-          else if (blendName === 'BLEND_DST_ALPHA') blendDstAlpha = blendValue;
+          if (isBlendFactorName(blendName)) {
+            const blendValue = entry.value;
+            if (blendName === 'BLEND_SRC_RGB') blendSrcRgb = blendValue;
+            else if (blendName === 'BLEND_DST_RGB') blendDstRgb = blendValue;
+            else if (blendName === 'BLEND_SRC_ALPHA') blendSrcAlpha = blendValue;
+            else blendDstAlpha = blendValue;
+          }
         }
       } catch (error) {
+        if (recordErrors === null) recordErrors = new Array(length);
         if (!recordErrors[i]) recordErrors[i] = error;
       }
     }
     let blendRestored = false;
     for (let i = length - 1; i >= 0; i -= 1) {
-      if (recordErrors[i]) {
+      if (recordErrors !== null && recordErrors[i]) {
+        if (errors === null) errors = [];
         errors.push({ name: 'SNAPSHOT_ENTRY', param: null, error: recordErrors[i] });
         continue;
       }
@@ -381,15 +404,17 @@ export function createGlStateGuard(options = {}) {
       try {
         name = entry ? entry.name : undefined;
       } catch (error) {
+        if (errors === null) errors = [];
         errors.push({ name: 'SNAPSHOT_ENTRY', param: null, error });
         continue;
       }
-      if (BLEND_FACTOR_SET.has(name)) {
+      if (isBlendFactorName(name)) {
         if (blendRestored) continue;
         blendRestored = true;
         try {
           restoreBlendFactors(blendSrcRgb, blendDstRgb, blendSrcAlpha, blendDstAlpha);
         } catch (error) {
+          if (errors === null) errors = [];
           errors.push({ name: 'BLEND_FACTORS', param: null, error });
         }
         continue;
@@ -401,24 +426,30 @@ export function createGlStateGuard(options = {}) {
         try {
           param = entry ? entry.param : null;
         } catch (paramErr) {
+          if (errors === null) errors = [];
           errors.push({ name: 'SNAPSHOT_ENTRY', param: null, error: paramErr });
           continue;
         }
+        if (errors === null) errors = [];
         errors.push({ name: typeof name === 'string' ? name : 'SNAPSHOT_ENTRY', param, error });
       }
     }
-    if (errors.length > 0) {
+    if (errors !== null && errors.length > 0) {
       stats.restoreErrors += errors.length;
-      const names = errors.map((entry) => entry.name).join(', ');
-      const aggregate = new Error(
-        `GL state guard failed to restore ${errors.length} parameter(s): ${names}`,
-        { cause: errors[0].error },
-      );
-      aggregate.name = 'GlStateRestoreError';
-      aggregate.code = 'GL_STATE_RESTORE_ERRORS';
-      aggregate.errors = errors;
-      throw aggregate;
+      throw buildRestoreAggregate(errors);
     }
+  }
+
+  function buildRestoreAggregate(errors) {
+    const names = errors.map((entry) => entry.name).join(', ');
+    const aggregate = new Error(
+      `GL state guard failed to restore ${errors.length} parameter(s): ${names}`,
+      { cause: errors[0].error },
+    );
+    aggregate.name = 'GlStateRestoreError';
+    aggregate.code = 'GL_STATE_RESTORE_ERRORS';
+    aggregate.errors = errors;
+    return aggregate;
   }
 
   function applyUiState() {

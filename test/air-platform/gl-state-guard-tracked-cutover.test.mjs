@@ -191,3 +191,210 @@ test('presenter: letterbox viewport proxy is left intact and its applied viewpor
   assert.deepEqual(Array.from(p2.slice(0, 4)), [0, 0, 320, 180]);
   assert.equal(gl.viewport, proxy);
 });
+
+function countCallsByOp(calls) {
+  const counts = {};
+  for (const call of calls) {
+    counts[call[0]] = (counts[call[0]] || 0) + 1;
+  }
+  return counts;
+}
+
+function createSpyGl() {
+  const gl = createMockGl();
+  const spyCalls = [];
+  const methods = [
+    'getParameter',
+    'enable',
+    'disable',
+    'viewport',
+    'blendFuncSeparate',
+    'colorMask',
+    'depthMask',
+    'bindFramebuffer',
+  ];
+  for (const name of methods) {
+    const original = gl[name];
+    gl[name] = function spy(...args) {
+      spyCalls.push([name, ...args]);
+      return original.apply(this, args);
+    };
+  }
+  return { gl, spyCalls };
+}
+
+test('guard spy-GL: default before/after pass issues exact getParameter and mutator call counts once', () => {
+  const { gl, spyCalls } = createSpyGl();
+  seedCustom3dState(gl);
+  const guard = createGlStateGuard({ gl });
+
+  spyCalls.length = 0;
+  const saved = guard.beforeUiPass();
+  assert.equal(saved.length, SNAPSHOT_PARAMS.length);
+  assert.deepEqual(
+    spyCalls.filter((c) => c[0] === 'getParameter').map((c) => c[1]),
+    SNAPSHOT_PARAMS.map((name) => C[name]),
+    'capture reads each default param live exactly once in SNAPSHOT_PARAMS order',
+  );
+  assert.deepEqual(countCallsByOp(spyCalls), {
+    getParameter: 13,
+    viewport: 1,
+    disable: 3,
+    enable: 1,
+    blendFuncSeparate: 1,
+    colorMask: 1,
+    depthMask: 1,
+    bindFramebuffer: 1,
+  });
+
+  spyCalls.length = 0;
+  guard.afterUiPass(saved);
+  assert.deepEqual(countCallsByOp(spyCalls), {
+    bindFramebuffer: 1,
+    enable: 4,
+    disable: 1,
+    depthMask: 1,
+    colorMask: 1,
+    blendFuncSeparate: 1,
+    viewport: 1,
+  }, 'restore issues one write per restorable param and a single merged blendFuncSeparate');
+  assert.deepEqual(spyCalls, [
+    ['bindFramebuffer', C.FRAMEBUFFER, { id: 'target-fbo' }],
+    ['enable', C.STENCIL_TEST],
+    ['enable', C.CULL_FACE],
+    ['enable', C.DEPTH_TEST],
+    ['depthMask', false],
+    ['colorMask', true, false, true, false],
+    ['blendFuncSeparate', C.SRC_ALPHA, C.ONE_MINUS_SRC_ALPHA, C.SRC_ALPHA, C.ONE_MINUS_SRC_ALPHA],
+    ['disable', C.BLEND],
+    ['enable', C.SCISSOR_TEST],
+    ['viewport', 10, 20, 640, 480],
+  ], 'reverse restore order and captured values are preserved');
+});
+
+test('guard spy-GL: unchanged next pass still reads live GL and never serves a stale cached snapshot', () => {
+  const { gl, spyCalls } = createSpyGl();
+  seedCustom3dState(gl);
+  const guard = createGlStateGuard({ gl, snapshotKeys: ['BLEND', 'DEPTH_TEST', 'VIEWPORT'] });
+
+  guard.beforeUiPass();
+  guard.afterUiPass();
+  spyCalls.length = 0;
+
+  guard.beforeUiPass();
+  guard.afterUiPass();
+  assert.deepEqual(countCallsByOp(spyCalls), {
+    getParameter: 3,
+    viewport: 2,
+    disable: 4,
+    enable: 2,
+    blendFuncSeparate: 1,
+    colorMask: 1,
+    depthMask: 1,
+    bindFramebuffer: 1,
+  }, 'even unchanged state re-reads getParameter on capture and restores every captured entry');
+});
+
+test('guard mutation negative: external write matching UI state during pass is still overwritten by snapshot restore', () => {
+  const { gl, spyCalls } = createSpyGl();
+  seedCustom3dState(gl);
+  const guard = createGlStateGuard({ gl, snapshotKeys: ['BLEND', 'VIEWPORT', 'DEPTH_WRITEMASK'] });
+  const rawEnable = gl.enable;
+  const rawViewport = gl.viewport;
+
+  guard.beforeUiPass();
+  rawEnable(C.BLEND);
+  rawViewport(77, 88, 123, 456);
+  spyCalls.length = 0;
+
+  guard.afterUiPass();
+  assert.deepEqual(spyCalls, [
+    ['depthMask', false],
+    ['viewport', 10, 20, 640, 480],
+    ['disable', C.BLEND],
+  ], 'restore must write snapshot values even though external state differs from UI state');
+  assert.equal(gl.getParameter(C.BLEND), false);
+  assert.deepEqual(gl.getParameter(C.VIEWPORT), [10, 20, 640, 480]);
+
+  gl.disable(C.BLEND);
+  spyCalls.length = 0;
+  guard.afterUiPass([
+    { name: 'BLEND', param: C.BLEND, value: false },
+    { name: 'VIEWPORT', param: C.VIEWPORT, value: [1, 2, 3, 4] },
+  ]);
+  assert.deepEqual(spyCalls, [
+    ['viewport', 1, 2, 3, 4],
+    ['disable', C.BLEND],
+  ], 'explicit snapshot values drive restore writes unconditionally');
+});
+
+test('guard hot-path contract: resolved descriptors are reused internally while returned snapshots stay isolated and frozen', () => {
+  const gl = createMockGl();
+  const seenParams = [];
+  const baseGetParameter = gl.getParameter.bind(gl);
+  gl.getParameter = (param) => {
+    seenParams.push(param);
+    return baseGetParameter(param);
+  };
+  const guard = createGlStateGuard({ gl, snapshotKeys: ['BLEND_SRC_RGB', C.BLEND_SRC_RGB, 'VIEWPORT'] });
+  const first = guard.beforeUiPass();
+  guard.afterUiPass(first);
+  const second = guard.beforeUiPass();
+  guard.afterUiPass(second);
+
+  assert.deepEqual(seenParams, [
+    C.BLEND_SRC_RGB, C.VIEWPORT, C.BLEND_DST_RGB, C.BLEND_SRC_ALPHA, C.BLEND_DST_ALPHA,
+    C.BLEND_SRC_RGB, C.VIEWPORT, C.BLEND_DST_RGB, C.BLEND_SRC_ALPHA, C.BLEND_DST_ALPHA,
+  ], 'blend group expansion and dedupe produce identical live reads on every capture');
+  assert.notEqual(first, second, 'each capture returns a fresh snapshot array');
+  assert.notEqual(first[0], second[0], 'snapshot entries are not shared across captures');
+  assert.ok(Object.isFrozen(first) && Object.isFrozen(first[0]));
+  assert.equal(guard.getStats().snapshotCaptures, 2);
+  assert.equal(guard.getStats().restoreErrors, 0);
+});
+
+test('guard restore isolation: frozen snapshot with throwing index getter restores remaining entries and aggregates error', () => {
+  const gl = createMockGl();
+  const guard = createGlStateGuard({ gl, snapshotKeys: [] });
+
+  const clean = Object.freeze([
+    Object.freeze({ name: 'VIEWPORT', param: C.VIEWPORT, value: [1, 2, 300, 200] }),
+    Object.freeze({ name: 'BLEND', param: C.BLEND, value: false }),
+  ]);
+  guard.afterUiPass(clean);
+  assert.deepEqual(gl.calls, [
+    ['disable', C.BLEND],
+    ['viewport', 1, 2, 300, 200],
+  ], 'normal frozen snapshot restores cleanly in reverse order');
+  assert.equal(guard.getStats().restoreErrors, 0);
+
+  gl.calls.length = 0;
+  const arr = [
+    Object.freeze({ name: 'VIEWPORT', param: C.VIEWPORT, value: [1, 2, 3, 4] }),
+    null,
+    Object.freeze({ name: 'BLEND', param: C.BLEND, value: false }),
+  ];
+  Object.defineProperty(arr, 1, {
+    get() { throw new Error('idx-boom'); },
+    configurable: true,
+  });
+  Object.freeze(arr);
+
+  assert.throws(
+    () => guard.afterUiPass(arr),
+    (err) => {
+      assert.equal(err.name, 'GlStateRestoreError');
+      assert.equal(err.code, 'GL_STATE_RESTORE_ERRORS');
+      assert.equal(err.errors.length, 1);
+      assert.equal(err.errors[0].name, 'SNAPSHOT_ENTRY');
+      assert.equal(err.errors[0].error.message, 'idx-boom');
+      return true;
+    },
+  );
+  assert.equal(guard.getStats().restoreErrors, 1, 'stats.restoreErrors increments by 1 for the failed index');
+  assert.deepEqual(gl.calls, [
+    ['disable', C.BLEND],
+    ['viewport', 1, 2, 3, 4],
+  ], 'both BLEND and VIEWPORT entries are still restored in reverse order around the failed index');
+  assert.equal(guard.getStats().activeDepth, 0);
+});
