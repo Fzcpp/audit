@@ -3,16 +3,15 @@
  * array (optionally forwarding to an injected host console) and counts error
  * level calls via errors().
  *
- * Hardening contract (never-throw boundary): a console call must never throw
- * back into game code, whatever the arguments look like — circular or
- * mutually-referential objects, BigInt/Symbol values, null-prototype objects,
- * throwing getters/toString/valueOf, a hostile `forward` console, or a
- * throwing clock. Entry formatting is computed eagerly with a local,
- * dependency-free formatter (no Node `util`), so downstream reporting can
- * stringify entries without re-inspecting raw game objects. The raw
- * arguments stay on each entry (`args`) for identity-based consumers;
- * `text` carries the safe formatted rendering and `message` the first
- * formatted argument (the shape runner/report layers read).
+ * Fail-closed contract (ADR-037): ordinary values — including circular or
+ * mutually-referential object graphs, BigInt and Symbol primitives — are
+ * formatted without throwing (cyclic object inspection terminates at the
+ * ancestor cycle guard with `[Circular]`). Hostile failures — throwing
+ * getters/toString/valueOf/JSON serialization, a throwing clock, a throwing
+ * forward console method or method getter — never silently fall back or
+ * swallow: they surface as WebHostConsoleError with `code` and `cause`.
+ * Forward-console failures throw after the entry has been recorded.
+ * Entry formatting uses a local dependency-free formatter (no Node `util`).
  */
 
 const LEVELS = Object.freeze(['log', 'info', 'warn', 'error', 'debug', 'trace']);
@@ -22,21 +21,26 @@ const MAX_KEYS = 20;
 const MAX_ITEMS = 20;
 const MAX_STRING = 200;
 
-function safeClockTime(now) {
-  try {
-    const value = now();
-    return typeof value === 'number' && Number.isFinite(value) ? value : 0;
-  } catch {
-    return 0;
+class WebHostConsoleError extends Error {
+  constructor(code, message, cause) {
+    super(message, { cause });
+    this.name = 'WebHostConsoleError';
+    this.code = code;
+    if (cause !== undefined && this.cause === undefined) this.cause = cause;
   }
 }
 
-function safeToString(value) {
+function readClockTime(now) {
+  let value;
   try {
-    return String(value);
-  } catch {
-    return '[unprintable]';
+    value = now();
+  } catch (err) {
+    throw new WebHostConsoleError('WEBHOST_CONSOLE_CLOCK_FAILED', 'console clock threw', err);
   }
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new WebHostConsoleError('WEBHOST_CONSOLE_CLOCK_INVALID', 'console clock returned a non-finite number');
+  }
+  return value;
 }
 
 function truncateString(text) {
@@ -50,93 +54,62 @@ function inspectValue(value, depth, ancestors) {
   if (type === 'string') return depth === 0 ? value : JSON.stringify(value);
   if (type === 'number' || type === 'boolean') return String(value);
   if (type === 'bigint') return `${value}n`;
-  if (type === 'symbol') {
-    try { return String(value); } catch { return '[symbol]'; }
-  }
+  if (type === 'symbol') return String(value);
   if (type === 'function') {
-    let name = '';
-    try { name = typeof value.name === 'string' ? value.name : ''; } catch { name = ''; }
+    const name = typeof value.name === 'string' ? value.name : '';
     return `[Function${name ? `: ${name}` : ''}]`;
   }
-  // Objects from here on.
   if (ancestors.has(value)) return '[Circular]';
   if (depth >= MAX_DEPTH) return '[Object]';
-  let isArray = false;
-  try { isArray = Array.isArray(value); } catch { return '[unprintable]'; }
+  const isArray = Array.isArray(value);
   ancestors.add(value);
   try {
     if (isArray) {
-      let length = 0;
-      try { length = value.length; } catch { length = 0; }
+      const length = value.length;
       const parts = [];
       const limit = Math.min(length, MAX_ITEMS);
       for (let i = 0; i < limit; i += 1) {
-        let item;
-        try { item = value[i]; } catch { parts.push('[Thrown]'); continue; }
-        parts.push(inspectValue(item, depth + 1, ancestors));
+        parts.push(inspectValue(value[i], depth + 1, ancestors));
       }
       if (length > MAX_ITEMS) parts.push(`... ${length - MAX_ITEMS} more`);
       return `[${parts.join(', ')}]`;
     }
-    let keys;
-    try { keys = Object.keys(value); } catch { return '[unprintable]'; }
+    const keys = Object.keys(value);
     const parts = [];
     const limit = Math.min(keys.length, MAX_KEYS);
     for (let i = 0; i < limit; i += 1) {
       const key = keys[i];
-      let item;
-      try { item = value[key]; } catch { parts.push(`${key}: [Thrown]`); continue; }
-      parts.push(`${key}: ${inspectValue(item, depth + 1, ancestors)}`);
+      parts.push(`${key}: ${inspectValue(value[key], depth + 1, ancestors)}`);
     }
     if (keys.length > MAX_KEYS) parts.push(`... ${keys.length - MAX_KEYS} more`);
     return parts.length > 0 ? `{ ${parts.join(', ')} }` : '{}';
-  } catch {
-    return '[unprintable]';
   } finally {
     ancestors.delete(value);
   }
 }
 
 function inspectTop(value) {
-  try {
-    // Primitives (and functions, whose inspect branch returns before the
-    // cycle set is consulted) never touch the ancestor set, so they skip
-    // the per-argument Set allocation on the formatting hot path.
-    if (value === null || typeof value !== 'object') return inspectValue(value, 0, null);
-    return inspectValue(value, 0, new Set());
-  } catch {
-    return '[unprintable]';
-  }
+  if (value === null || typeof value !== 'object') return inspectValue(value, 0, null);
+  return inspectValue(value, 0, new Set());
 }
 
 function formatForPlaceholder(specifier, value) {
   switch (specifier) {
-    case 's': {
-      if (typeof value === 'string') return value;
-      if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
-        // Template-literal-style coercion so %s mirrors String(value) for
-        // ordinary objects, but guarded: inspectValue never throws and
-        // never recurses into cycles.
-        try { return String(value); } catch { return inspectTop(value); }
-      }
-      return safeToString(value);
-    }
+    case 's':
+      return String(value);
     case 'd':
     case 'i': {
-      let num;
-      try { num = Number(value); } catch { return 'NaN'; }
+      const num = Number(value);
       if (specifier === 'i') return String(Number.isNaN(num) ? NaN : Math.trunc(num));
       return String(num);
     }
-    case 'f': {
-      try { return String(Number(value)); } catch { return 'NaN'; }
-    }
+    case 'f':
+      return String(Number(value));
     case 'o':
     case 'O':
       return inspectTop(value);
-    case 'j': {
-      try { return JSON.stringify(value); } catch { return '[Circular]'; }
-    }
+    case 'j':
+      return JSON.stringify(value);
     case 'c':
       return '';
     default:
@@ -148,7 +121,9 @@ function formatForPlaceholder(specifier, value) {
  * Format a console call's arguments the way browsers/Node do: when the first
  * argument is a string it is a format string consuming `%s %d %i %f %o %O %j
  * %c %%` placeholders; leftover arguments are appended space-separated.
- * Never throws; missing placeholder arguments stay literal.
+ * Missing placeholder arguments stay literal. Cyclic object references
+ * format without throwing; hostile getters/toString/valueOf/JSON failures
+ * throw WebHostConsoleError with `code` and `cause`.
  */
 export function formatConsoleArgs(args) {
   try {
@@ -156,15 +131,12 @@ export function formatConsoleArgs(args) {
     if (list.length === 0) return '';
     const first = list[0];
     if (typeof first !== 'string') {
-      // Single building pass: inspect each argument once and join with a
-      // space, into one pre-sized array.
       const parts = new Array(list.length);
       for (let i = 0; i < list.length; i++) parts[i] = inspectTop(list[i]);
       return parts.join(' ');
     }
     let argIndex = 1;
     let result = '';
-    // Plain messages (no '%' anywhere) skip the per-character scan.
     if (first.includes('%')) {
       let i = 0;
       while (i < first.length) {
@@ -205,8 +177,9 @@ export function formatConsoleArgs(args) {
       result = result.length > 0 ? `${result} ${rest.join(' ')}` : rest.join(' ');
     }
     return truncateString(result);
-  } catch {
-    return '[unprintable]';
+  } catch (err) {
+    if (err instanceof WebHostConsoleError) throw err;
+    throw new WebHostConsoleError('WEBHOST_CONSOLE_FORMAT_FAILED', 'console argument formatting failed', err);
   }
 }
 
@@ -217,71 +190,85 @@ function isConsoleSpecifier(specifier) {
 }
 
 function getForwardFn(forward, level) {
+  let fn;
   try {
-    const fn = forward[level];
-    if (typeof fn === 'function') return fn;
-  } catch { /* hostile getter: fall through to the log fallback */ }
-  try {
-    const fallback = forward.log;
-    return typeof fallback === 'function' ? fallback : null;
-  } catch {
-    return null;
+    fn = forward[level];
+  } catch (err) {
+    throw new WebHostConsoleError('WEBHOST_CONSOLE_FORWARD_LOOKUP_FAILED', `console forward ${level} getter threw`, err);
   }
+  if (typeof fn === 'function') return fn;
+  try {
+    fn = forward.log;
+  } catch (err) {
+    throw new WebHostConsoleError('WEBHOST_CONSOLE_FORWARD_LOOKUP_FAILED', 'console forward log getter threw', err);
+  }
+  return typeof fn === 'function' ? fn : null;
 }
 
 export function createHostConsole(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
-  let forward = null;
-  try { forward = opts.forward && typeof opts.forward === 'object' ? opts.forward : null; } catch { forward = null; }
-  const now = (() => {
-    try { return typeof opts.now === 'function' ? opts.now : () => 0; } catch { return () => 0; }
-  })();
+  let forwardValue;
+  let nowOption;
+  try {
+    forwardValue = opts.forward;
+    nowOption = opts.now;
+  } catch (err) {
+    throw new WebHostConsoleError('WEBHOST_CONSOLE_OPTIONS_FAILED', 'console options getter threw', err);
+  }
+  const forward = forwardValue !== null && (typeof forwardValue === 'object' || typeof forwardValue === 'function')
+    ? forwardValue
+    : null;
+  const clock = typeof nowOption === 'function' ? nowOption : () => 0;
   const entries = [];
 
   function record(level, args) {
-    // Formatting happens before any state mutation so a hostile argument can
-    // never leave a half-recorded entry; formatConsoleArgs never throws.
     const text = formatConsoleArgs(args);
+    const time = readClockTime(clock);
     const entry = {
       level,
       args: args.slice(),
       text,
       message: text,
-      time: safeClockTime(now),
+      time,
     };
     entries.push(entry);
     if (forward) {
       const fn = getForwardFn(forward, level);
       if (fn) {
-        try { fn.apply(forward, args); } catch { /* injected console failures must not break scripts */ }
+        try {
+          fn.apply(forward, args);
+        } catch (err) {
+          throw new WebHostConsoleError('WEBHOST_CONSOLE_FORWARD_FAILED', `console forward ${level} threw after recording entry`, err);
+        }
       }
     }
     return undefined;
   }
 
   function recordAssert(args) {
-    // Spec: assert(condition, ...message). Nothing is recorded (and nothing
-    // forwarded) while the condition holds; a failed assertion is one error
-    // entry whose message excludes the condition itself.
-    let condition;
-    try { condition = args[0]; } catch { condition = false; }
+    const condition = args[0];
     if (condition) return undefined;
     const messageArgs = args.slice(1);
     const text = messageArgs.length > 0
       ? `Assertion failed: ${formatConsoleArgs(messageArgs)}`
       : 'Assertion failed';
+    const time = readClockTime(clock);
     const entry = {
       level: 'error',
       args: messageArgs,
       text,
       message: text,
-      time: safeClockTime(now),
+      time,
     };
     entries.push(entry);
     if (forward) {
       const fn = getForwardFn(forward, 'error');
       if (fn) {
-        try { fn.call(forward, text); } catch { /* injected console failures must not break scripts */ }
+        try {
+          fn.call(forward, text);
+        } catch (err) {
+          throw new WebHostConsoleError('WEBHOST_CONSOLE_FORWARD_FAILED', 'console forward assert threw after recording entry', err);
+        }
       }
     }
     return undefined;

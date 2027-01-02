@@ -1,16 +1,27 @@
 /**
- * M1034: virtual console formatting / error-counting hardening.
+ * M1034: virtual console formatting / error-counting hardening (ADR-037 fail-closed).
  *
- * Pins the never-throw boundary (circular, BigInt, Symbol, null-prototype,
- * throwing getters/toString/valueOf, hostile forward/clock), level routing
- * (only `error` counts as an error), console.assert spec semantics,
- * `%`-placeholder handling without throwing on missing args, and detached
- * invocation (`const { log } = console; log('x')`).
+ * Pins non-throwing formatting for ordinary values (circular graphs via the
+ * ancestor cycle guard, BigInt, Symbol, null-prototype), fail-closed typed
+ * WebHostConsoleError (with code/cause) for hostile throwing getters/toString/
+ * clock/forward console and `%j` JSON failures, level routing (only `error`
+ * counts as an error), console.assert spec semantics, `%`-placeholder
+ * handling on missing args, and detached invocation.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createHostConsole, formatConsoleArgs } from '../../src/air-webhost/console.mjs';
+import {
+  createHostConsole,
+  formatConsoleArgs,
+} from '../../src/air-webhost/console.mjs';
+
+function isConsoleError(code, causeMessage) {
+  return (err) => err instanceof Error
+    && err.name === 'WebHostConsoleError'
+    && err.code === code
+    && (causeMessage === undefined || String(err.cause?.message).includes(causeMessage));
+}
 
 test('level routing: only error counts as error; warn/debug/log never do', () => {
   const c = createHostConsole({ now: () => 7 });
@@ -55,41 +66,54 @@ test('never throws on circular and mutually-referential objects', () => {
   assert.equal(c.entries[0].args[0], self);
 });
 
-test('never throws on BigInt, Symbol, null-prototype and hostile objects', () => {
+test('BigInt, Symbol, null-prototype format without throwing while hostile getters/toString fail closed', () => {
   const c = createHostConsole();
   const nullProto = Object.create(null);
   nullProto.answer = 42n;
-  const throwingGetter = {};
-  Object.defineProperty(throwingGetter, 'boom', {
-    enumerable: true,
-    get() { throw new Error('getter boom'); },
-  });
-  const throwingToString = {
-    toString() { throw new Error('toString boom'); },
-    valueOf() { throw new Error('valueOf boom'); },
-  };
-  const cases = [
+  const safeCases = [
     10n,
     Symbol('tag'),
     nullProto,
-    throwingGetter,
-    throwingToString,
     undefined,
     null,
     () => {},
-    [1n, Symbol('s'), self0()],
+    [1n, Symbol('s'), null],
   ];
-  function self0() { return null; }
-  for (const value of cases) {
+  for (const value of safeCases) {
     assert.doesNotThrow(() => c.log(value), `log(${typeof value}) must not throw`);
-    assert.doesNotThrow(() => c.log('%s %j %o', value, value, value), '%-formatting must not throw');
+    assert.doesNotThrow(() => c.log('%o', value), '%o formatting must not throw');
   }
-  assert.equal(c.entries.length, cases.length * 2);
+  assert.doesNotThrow(() => c.log('%s %s', 10n, Symbol('tag')));
+  assert.throws(() => c.log('%s', nullProto), isConsoleError('WEBHOST_CONSOLE_FORMAT_FAILED'));
+  assert.equal(c.entries.length, safeCases.length * 2 + 1);
+  assert.throws(
+    () => c.log('%j', 10n),
+    (err) => err.name === 'WebHostConsoleError' && err.code === 'WEBHOST_CONSOLE_FORMAT_FAILED' && err.cause instanceof TypeError,
+  );
+  assert.equal(c.entries.length, safeCases.length * 2 + 1);
   for (const entry of c.entries) {
     assert.equal(typeof entry.text, 'string');
     assert.ok(entry.text.length > 0);
   }
   assert.doesNotThrow(() => JSON.stringify(c.entries.map((e) => e.text)));
+
+  const throwingGetter = {};
+  Object.defineProperty(throwingGetter, 'boom', {
+    enumerable: true,
+    get() { throw new Error('getter boom'); },
+  });
+  const beforeGetter = c.entries.length;
+  assert.throws(() => c.log(throwingGetter), isConsoleError('WEBHOST_CONSOLE_FORMAT_FAILED', 'getter boom'));
+  assert.throws(() => formatConsoleArgs(['%j', throwingGetter]), isConsoleError('WEBHOST_CONSOLE_FORMAT_FAILED', 'getter boom'));
+  assert.equal(c.entries.length, beforeGetter);
+
+  const throwingToString = {
+    toString() { throw new Error('toString boom'); },
+    valueOf() { throw new Error('valueOf boom'); },
+  };
+  assert.throws(() => c.log('%s', throwingToString), isConsoleError('WEBHOST_CONSOLE_FORMAT_FAILED', 'toString boom'));
+  assert.throws(() => formatConsoleArgs(['%s', throwingToString]), isConsoleError('WEBHOST_CONSOLE_FORMAT_FAILED', 'toString boom'));
+  assert.throws(() => formatConsoleArgs(['%d', throwingToString]), isConsoleError('WEBHOST_CONSOLE_FORMAT_FAILED', 'valueOf boom'));
 });
 
 test('deeply nested objects are depth-limited, not stack-overflowed', () => {
@@ -100,27 +124,32 @@ test('deeply nested objects are depth-limited, not stack-overflowed', () => {
   assert.match(c.entries[0].text, /\[Object\]/);
 });
 
-test('hostile clock and forward console never propagate into game code', () => {
+test('hostile clock and forward console fail closed with typed cause after recording forward entries', () => {
   const throwingClock = createHostConsole({ now() { throw new Error('clock boom'); } });
-  assert.doesNotThrow(() => throwingClock.error('x'));
-  assert.equal(throwingClock.errors(), 1);
-  assert.equal(throwingClock.entries[0].time, 0);
+  assert.throws(() => throwingClock.error('x'), isConsoleError('WEBHOST_CONSOLE_CLOCK_FAILED', 'clock boom'));
+  assert.equal(throwingClock.errors(), 0);
+  assert.equal(throwingClock.entries.length, 0);
+
+  const invalidClock = createHostConsole({ now: () => Number.NaN });
+  assert.throws(() => invalidClock.log('x'), (err) => err.name === 'WebHostConsoleError' && err.code === 'WEBHOST_CONSOLE_CLOCK_INVALID');
 
   const evilForward = {};
   Object.defineProperty(evilForward, 'log', {
     get() { throw new Error('forward getter boom'); },
   });
   const c2 = createHostConsole({ forward: evilForward });
-  assert.doesNotThrow(() => c2.log('x'));
+  assert.throws(() => c2.log('x'), isConsoleError('WEBHOST_CONSOLE_FORWARD_LOOKUP_FAILED', 'forward getter boom'));
   assert.equal(c2.entries.length, 1);
+  assert.equal(c2.entries[0].text, 'x');
 
   const throwingForward = {
     log() { throw new Error('forward log boom'); },
     error() { throw new Error('forward error boom'); },
   };
   const c3 = createHostConsole({ forward: throwingForward });
-  assert.doesNotThrow(() => c3.log('y'));
-  assert.doesNotThrow(() => c3.error('z'));
+  assert.throws(() => c3.log('y'), isConsoleError('WEBHOST_CONSOLE_FORWARD_FAILED', 'forward log boom'));
+  assert.throws(() => c3.error('z'), isConsoleError('WEBHOST_CONSOLE_FORWARD_FAILED', 'forward error boom'));
+  assert.equal(c3.entries.length, 2);
   assert.equal(c3.errors(), 1);
 });
 
@@ -170,14 +199,19 @@ test('format placeholders substitute, and missing args never throw', () => {
   assert.equal(formatConsoleArgs(['%j', { a: 1 }]), '{"a":1}');
   const circular = {};
   circular.me = circular;
-  assert.equal(formatConsoleArgs(['%j', circular]), '[Circular]');
+  assert.throws(() => formatConsoleArgs(['%j', circular]), (err) => (
+    err.name === 'WebHostConsoleError'
+    && err.code === 'WEBHOST_CONSOLE_FORMAT_FAILED'
+    && err.cause instanceof TypeError
+  ));
+  assert.match(formatConsoleArgs(['%o', circular]), /me: \[Circular\]/);
   assert.equal(formatConsoleArgs(['left', 1, 'two', null]), 'left 1 two null');
   assert.equal(formatConsoleArgs([]), '');
   assert.equal(formatConsoleArgs(['plain']), 'plain');
   assert.equal(formatConsoleArgs([42, 'answer']), '42 answer');
 
   const c = createHostConsole();
-  assert.doesNotThrow(() => c.log('%s %d %i %f %o %j %%'));
+  assert.doesNotThrow(() => c.log('%s %d %i %f %o %%'));
   assert.doesNotThrow(() => c.error('%s', Symbol('x'), 1n, { deep: circular }));
   assert.equal(c.errors(), 1);
 });
