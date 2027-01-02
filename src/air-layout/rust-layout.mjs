@@ -4251,6 +4251,8 @@ const LAYOUT_SEGMENT_NAME_TO_KIND = Object.freeze({
   LAYOUT_CHILDREN: LAYOUT_SEGMENT_KIND.CHILDREN,
 });
 
+const layoutExtrasStrideCache = new WeakMap();
+
 export function createRustLayout(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   let resolved = resolveWasmBinding(opts);
@@ -6429,6 +6431,13 @@ export function createRustLayout(options = {}) {
   ]);
   const SPAN_ONE = Object.freeze({ colSpan: 1, rowSpan: 1 });
 
+  let liScratchBusy = false;
+  const liScratchIsTextRows = [];
+  const liScratchTextOfRows = [];
+  const liScratchSeen = new Set();
+  const liScratchStackNodes = [];
+  const liScratchStackParents = [];
+
   function layoutTreeInternal(rootNode, callOptions = {}, passInternal = null) {
     if (disposed) {
       throw new RustLayoutError('rust-layout: layout engine has been disposed', 'AIR_LAYOUT_DISPOSED', { stage: 'layout' });
@@ -6445,10 +6454,18 @@ export function createRustLayout(options = {}) {
     // the fallback path unchanged; a `hooks-v1` kernel receives the typed rows
     // (marginAuto / tableSpan / textStyle / mathLengthDecomps / pseudoContent)
     // and merges them into its internal side records.
-    const layoutExtrasStride = (typeof api.air_layout_set_layout_extras === 'function'
-      && typeof api.air_layout_layout_extras_stride_u32 === 'function')
-      ? (api.air_layout_layout_extras_stride_u32() >>> 0)
-      : 0;
+    const extrasSetFn = api.air_layout_set_layout_extras;
+    const extrasStrideFn = api.air_layout_layout_extras_stride_u32;
+    const extrasCacheable = (typeof api === 'object' && api !== null) || typeof api === 'function';
+    let extrasCache = extrasCacheable ? layoutExtrasStrideCache.get(api) : null;
+    if (!extrasCache || extrasCache.setFn !== extrasSetFn || extrasCache.strideFn !== extrasStrideFn) {
+      const stride = (typeof extrasSetFn === 'function' && typeof extrasStrideFn === 'function')
+        ? (extrasStrideFn.call(api) >>> 0)
+        : 0;
+      extrasCache = { setFn: extrasSetFn, strideFn: extrasStrideFn, stride };
+      if (extrasCacheable) layoutExtrasStrideCache.set(api, extrasCache);
+    }
+    const layoutExtrasStride = extrasCache.stride;
     const layoutExtrasEnabled = layoutExtrasStride === LAYOUT_EXTRAS_STRIDE_U32;
     const handoff = resolveLayoutHandoffOption(api, callOptions.handoff);
     const useStyleRowsSegment = handoff !== null;
@@ -6461,13 +6478,23 @@ export function createRustLayout(options = {}) {
       : null;
 
     // 1. Collect nodes in DFS preorder (same traversal + guards as the prior engine).
+    const reuseScratch = !liScratchBusy;
+    if (reuseScratch) liScratchBusy = true;
+    const isTextRows = reuseScratch ? liScratchIsTextRows : [];
+    const textOfRows = reuseScratch ? liScratchTextOfRows : [];
+    const seen = reuseScratch ? liScratchSeen : new Set();
+    const stackNodes = reuseScratch ? liScratchStackNodes : [];
+    const stackParents = reuseScratch ? liScratchStackParents : [];
+    isTextRows.length = 0;
+    textOfRows.length = 0;
+    seen.clear();
+    stackNodes.length = 0;
+    stackParents.length = 0;
+    stackNodes.push(rootNode);
+    stackParents.push(-1);
+    try {
     const nodes = [];
     const parentRows = [];
-    const isTextRows = [];
-    const textOfRows = [];
-    const seen = new Set();
-    const stackNodes = [rootNode];
-    const stackParents = [-1];
     let guard = 0;
     while (stackNodes.length > 0 && guard <= 200000) {
       guard += 1;
@@ -8462,6 +8489,16 @@ export function createRustLayout(options = {}) {
       result.segmentIds = publishSegments();
     }
     return result;
+    } finally {
+      if (reuseScratch) {
+        isTextRows.length = 0;
+        textOfRows.length = 0;
+        seen.clear();
+        stackNodes.length = 0;
+        stackParents.length = 0;
+        liScratchBusy = false;
+      }
+    }
   }
 
   // M192: FontAsset runs are the default when FAF1 bytes are supplied. If the
