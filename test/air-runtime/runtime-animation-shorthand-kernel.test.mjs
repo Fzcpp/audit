@@ -248,7 +248,6 @@ test('runtime.mjs source imports match the exact kernel allowlist', () => {
     './diagnostics.mjs',
     './host-animation-sampler.mjs',
     './render-plan-core.mjs',
-    './render-plan-pack.mjs',
     './render-plan-pseudo.mjs',
     './render-plan-style.mjs',
     './render-plan-view.mjs',

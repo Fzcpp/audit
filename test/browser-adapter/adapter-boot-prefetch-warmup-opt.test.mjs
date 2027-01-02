@@ -115,6 +115,12 @@ function makeRecordingGl() {
     VERTEX_SHADER: 0x8b31,
     FRAGMENT_SHADER: 0x8b30,
     LINK_STATUS: 0x8b82,
+    COMPILE_STATUS: 0x8b81,
+    VIEWPORT: 0x0ba2,
+    SCISSOR_BOX: 0x0c10,
+    COLOR_CLEAR_VALUE: 0x0c22,
+    TEXTURE0: 0x84c0,
+    ACTIVE_TEXTURE: 0x84e0,
     COMPLETION_STATUS_KHR,
     events,
     timers,
@@ -126,10 +132,18 @@ function makeRecordingGl() {
     linkProgram(p) { events.push(['linkProgram', p.id]); },
     getExtension(name) { events.push(['getExtension', name]); return name === 'KHR_parallel_shader_compile' ? { COMPLETION_STATUS_KHR } : null; },
     getProgramParameter(p, pname) { events.push(['getProgramParameter', pname]); return true; },
+    getShaderParameter(s, pname) { return true; },
     getUniformLocation(p, name) { events.push(['getUniformLocation', p && p.id, name]); return { program: p, name }; },
     useProgram(p) { events.push(['useProgram', p && p.id]); },
     uniform1i(loc, v) { events.push(['uniform1i', loc && loc.name, v]); },
-    getParameter() { return null; },
+    getParameter(pname) {
+      if (pname === gl.VIEWPORT || pname === gl.SCISSOR_BOX) return [0, 0, 300, 150];
+      if (pname === gl.COLOR_CLEAR_VALUE) return [0, 0, 0, 0];
+      return null;
+    },
+    isEnabled() { return false; },
+    activeTexture() {},
+    pixelStorei() {},
     deleteShader(s) { if (s && !s.deleted) { s.deleted = true; events.push(['deleteShader', s.id]); } },
     deleteProgram(p) { if (p && !p.deleted) { p.deleted = true; events.push(['deleteProgram', p.id]); } },
   };
