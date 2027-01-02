@@ -6653,7 +6653,6 @@ function matchStageTreeInputs(root, input, rowOf, snap) {
   let top = 1;
   let guard = 0;
   let vIdx = 0;
-  let elemIdx = 0;
   let rowBase = 0;
   let rectBase = 0;
   const wordStride = STYLE_STRIDE_U32;
@@ -6664,6 +6663,7 @@ function matchStageTreeInputs(root, input, rowOf, snap) {
   const snapElemRows = snap.elemRows;
   const snapElemRects = snap.elemRects;
   const snapElemRectsLength = snapElemRects.length;
+  const isU32SnapRows = snapElemRows instanceof Uint32Array;
   if (rowOf !== null) {
     while (top > 0) {
       const node = stack[--top];
@@ -6680,11 +6680,23 @@ function matchStageTreeInputs(root, input, rowOf, snap) {
         const rawRow = input.styleRecordV2Of(node, null);
         if (rawRow === null || rawRow === undefined || typeof rawRow !== 'object' || rawRow.length !== wordStride) return false;
         if (!Array.isArray(rawRow) && !ArrayBuffer.isView(rawRow)) return false;
-        if (!matchCoercedWordsInline(rawRow, snapElemRows, rowBase)) return false;
+        if (isU32SnapRows && rawRow instanceof Uint32Array) {
+          for (let w = 0; w < wordStride; w += 8) {
+            if (rawRow[w] !== snapElemRows[rowBase + w]
+              || rawRow[w + 1] !== snapElemRows[rowBase + w + 1]
+              || rawRow[w + 2] !== snapElemRows[rowBase + w + 2]
+              || rawRow[w + 3] !== snapElemRows[rowBase + w + 3]
+              || rawRow[w + 4] !== snapElemRows[rowBase + w + 4]
+              || rawRow[w + 5] !== snapElemRows[rowBase + w + 5]
+              || rawRow[w + 6] !== snapElemRows[rowBase + w + 6]
+              || rawRow[w + 7] !== snapElemRows[rowBase + w + 7]) return false;
+          }
+        } else if (!matchCoercedWordsInline(rawRow, snapElemRows, rowBase)) {
+          return false;
+        }
         let rawLayout = null;
         try { rawLayout = input.layoutOf(node); } catch (_layoutErr) { rawLayout = null; }
         if (!matchStageRectInline(rawLayout, snapElemRects, rectBase)) return false;
-        elemIdx += 1;
         rowBase += wordStride;
         rectBase += 5;
       }
@@ -6713,11 +6725,23 @@ function matchStageTreeInputs(root, input, rowOf, snap) {
         const rawRow = input.styleRecordV2Of(node, null);
         if (rawRow === null || rawRow === undefined || typeof rawRow !== 'object' || rawRow.length !== wordStride) return false;
         if (!Array.isArray(rawRow) && !ArrayBuffer.isView(rawRow)) return false;
-        if (!matchCoercedWordsInline(rawRow, snapElemRows, rowBase)) return false;
+        if (isU32SnapRows && rawRow instanceof Uint32Array) {
+          for (let w = 0; w < wordStride; w += 8) {
+            if (rawRow[w] !== snapElemRows[rowBase + w]
+              || rawRow[w + 1] !== snapElemRows[rowBase + w + 1]
+              || rawRow[w + 2] !== snapElemRows[rowBase + w + 2]
+              || rawRow[w + 3] !== snapElemRows[rowBase + w + 3]
+              || rawRow[w + 4] !== snapElemRows[rowBase + w + 4]
+              || rawRow[w + 5] !== snapElemRows[rowBase + w + 5]
+              || rawRow[w + 6] !== snapElemRows[rowBase + w + 6]
+              || rawRow[w + 7] !== snapElemRows[rowBase + w + 7]) return false;
+          }
+        } else if (!matchCoercedWordsInline(rawRow, snapElemRows, rowBase)) {
+          return false;
+        }
         let rawLayout = null;
         try { rawLayout = input.layoutOf(node); } catch (_layoutErr) { rawLayout = null; }
         if (!matchStageRectInline(rawLayout, snapElemRects, rectBase)) return false;
-        elemIdx += 1;
         rowBase += wordStride;
         rectBase += 5;
       }
@@ -9326,9 +9350,19 @@ function compareFilterStepIndex(a, b) {
 
 function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings, itemIndex, matrixRow, stepMatrixByKey) {
   const fnCount = functionRows.length;
-  const sortedFns = new Array(fnCount);
-  for (let i = 0; i < fnCount; i += 1) sortedFns[i] = functionRows[i];
-  sortedFns.sort(compareFilterFunctionIndex);
+  let sortedFns = functionRows;
+  if (fnCount > 1) {
+    let ordered = true;
+    for (let i = 1; i < fnCount; i += 1) {
+      if (!(functionRows[i - 1].functionIndex <= functionRows[i].functionIndex)) { ordered = false; break; }
+    }
+    if (!ordered) {
+      const copy = new Array(fnCount);
+      for (let i = 0; i < fnCount; i += 1) copy[i] = functionRows[i];
+      copy.sort(compareFilterFunctionIndex);
+      sortedFns = copy;
+    }
+  }
   const kindNames = FILTER_KIND_NAME_BY_CODE;
   const functions = new Array(fnCount);
   const unsupported = [];
@@ -9363,10 +9397,23 @@ function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings
     }
   }
   const stepCount = stepRows.length;
-  const sortedSteps = new Array(stepCount);
-  for (let i = 0; i < stepCount; i += 1) sortedSteps[i] = stepRows[i];
-  sortedSteps.sort(compareFilterStepIndex);
+  let sortedSteps = stepRows;
+  if (stepCount > 1) {
+    let ordered = true;
+    for (let i = 1; i < stepCount; i += 1) {
+      if (!(stepRows[i - 1].stepIndex <= stepRows[i].stepIndex)) { ordered = false; break; }
+    }
+    if (!ordered) {
+      const copy = new Array(stepCount);
+      for (let i = 0; i < stepCount; i += 1) copy[i] = stepRows[i];
+      copy.sort(compareFilterStepIndex);
+      sortedSteps = copy;
+    }
+  }
   const steps = new Array(stepCount);
+  let cachedStepItem;
+  let hasCachedStepItem = false;
+  let cachedByStep;
   for (let i = 0; i < stepCount; i += 1) {
     const row = sortedSteps[i];
     const name = kindNames[row.kind];
@@ -9377,7 +9424,12 @@ function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings
         { label: 'filterSteps', kind: row.kind, itemIndex },
       );
     }
-    const byStep = stepMatrixByKey ? stepMatrixByKey.get(row.itemIndex) : undefined;
+    if (!hasCachedStepItem || !Object.is(row.itemIndex, cachedStepItem)) {
+      cachedStepItem = row.itemIndex;
+      hasCachedStepItem = true;
+      cachedByStep = stepMatrixByKey ? stepMatrixByKey.get(row.itemIndex) : undefined;
+    }
+    const byStep = cachedByStep;
     const stepMatrixRow = byStep !== undefined ? byStep.get(row.stepIndex) : undefined;
     if (!stepMatrixRow) {
       throw coreError(
@@ -9987,19 +10039,70 @@ function decodeKernelOutputs(out) {
   const shadowWords = out.textShadows;
   const textShadowCount = Math.floor(shadowWords.length / TEXT_SHADOW_STRIDE_FLOATS);
   if (textShadowCount > 0) {
-    const textShadowRowsByItem = new Map();
-    for (let i = 0, base = 0; i < textShadowCount; i += 1, base += TEXT_SHADOW_STRIDE_FLOATS) {
+    const nextRow = new Int32Array(textShadowCount);
+    const headRow = new Map();
+    for (let i = textShadowCount - 1, base = i * TEXT_SHADOW_STRIDE_FLOATS; i >= 0; i -= 1, base -= TEXT_SHADOW_STRIDE_FLOATS) {
       const itemIndex = Math.round(shadowWords[base]);
-      const rows = textShadowRowsByItem.get(itemIndex);
-      if (rows !== undefined) rows.push(base);
-      else textShadowRowsByItem.set(itemIndex, [base]);
+      const prevHead = headRow.get(itemIndex);
+      nextRow[i] = prevHead === undefined ? -1 : prevHead;
+      headRow.set(itemIndex, i);
     }
-    textShadowRowsByItem.forEach(attachDecodeTextShadowItem, {
-      items,
-      textShadowMeta,
-      pseudoTextShadowMeta,
-      shadowWords,
-    });
+    const itemLen = items.length;
+    for (let i = 0, base = 0; i < textShadowCount; i += 1, base += TEXT_SHADOW_STRIDE_FLOATS) {
+      if (headRow.get(Math.round(shadowWords[base])) !== i) continue;
+      const itemIndex = Math.round(shadowWords[base]);
+      if (!Number.isInteger(itemIndex) || itemIndex < 0 || itemIndex >= itemLen) continue;
+      const item = items[itemIndex];
+      if (!item) continue;
+      const pcode = item.pseudo === "::before" ? 1 : (item.pseudo === "::after" ? 2 : 0);
+      const meta = pcode !== 0
+        ? (pseudoTextShadowMeta ? pseudoTextShadowMeta.get(`${item.nodeId}:${pcode}:${f32Bits(item.opacity)}`) : null)
+        : (textShadowMeta ? textShadowMeta.get(item.nodeId) : null);
+      let layers = null;
+      if (meta && Array.isArray(meta.layers) && meta.layers.length > 0) {
+        const metaLayers = meta.layers;
+        const rebuilt = [];
+        for (let li = 0, ln = metaLayers.length; li < ln; li += 1) {
+          const raw = metaLayers[li];
+          const alpha = clamp01(raw.color[3] * meta.opacity);
+          if (!(alpha > 0)) continue;
+          rebuilt.push({
+            x: raw.x,
+            y: raw.y,
+            blur: raw.blur,
+            color: [raw.color[0], raw.color[1], raw.color[2], alpha],
+          });
+        }
+        let matched = 0;
+        for (let r = i; r !== -1; r = nextRow[r]) matched += 1;
+        if (matched === rebuilt.length) layers = rebuilt;
+      }
+      if (!layers) {
+        let count = 0;
+        for (let r = i; r !== -1; r = nextRow[r]) count += 1;
+        layers = new Array(count);
+        let li = 0;
+        for (let r = i; r !== -1; r = nextRow[r], li += 1) {
+          const base = r * TEXT_SHADOW_STRIDE_FLOATS;
+          layers[li] = {
+            x: shadowWords[base + 1],
+            y: shadowWords[base + 2],
+            blur: shadowWords[base + 3],
+            color: [
+              shadowWords[base + 4],
+              shadowWords[base + 5],
+              shadowWords[base + 6],
+              shadowWords[base + 7],
+            ],
+          };
+        }
+      }
+      if (Array.isArray(item.textShadow)) {
+        for (let li = 0, ln = layers.length; li < ln; li += 1) item.textShadow.push(layers[li]);
+      } else {
+        item.textShadow = layers;
+      }
+    }
   }
   // Composite items reattach resolvedClipPath decoded from the clip table.
   if (out.clipTable) {
