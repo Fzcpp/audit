@@ -58,6 +58,8 @@ function installBootProxy(env) {
   Object.defineProperty(gl, '__airScissorProxyState', { value: state, configurable: true, enumerable: false });
   return {
     state,
+    rawScissor: originalScissor,
+    rawViewport: original,
     withBypass(fn) {
       const prev = state.bypass;
       state.bypass = true;
@@ -185,4 +187,51 @@ test('M901: proxied scissor write and FBO switch invalidate and return the exact
   env.gl.scissor(1, 2, 30, 20);
   assert.deepEqual(readTrackedScissorBox(env.gl), [1, 62, 30, 20], 'default FBO re-maps scissor exactly');
   assert.deepEqual(env.errors, []);
+});
+
+test('M901 r1: raw bypass write followed by a mapping-refreshing proxy write must not return a stale cached quad', () => {
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  env.gl.viewport(0, 0, 320, 240);
+  const proxy = installBootProxy(env);
+  env.gl.scissor(0, 0, 200, 100);
+  const queries = instrument(env);
+  warmProxy(env, proxy, queries);
+
+  // Reviewer repro: raw underlying scissor write (bypasses the property trap),
+  // immediately followed by a mapped gl.viewport that rebuilds state.mapping.
+  proxy.rawScissor.call(env.gl, 7, 8, 90, 40);
+  env.gl.viewport(0, 0, 160, 120);
+  assert.deepEqual(readTrackedScissorBox(env.gl), [7, 8, 90, 40], 'raw scissor write is observed after mapping refresh');
+  assert.deepEqual(snapshotPipelineGLState(env.gl).scissorBox, [7, 8, 90, 40], 'snapshot scissorBox matches raw write');
+
+  // Symmetric viewport path: raw viewport write then a mapped gl.scissor that
+  // rebuilds state.mapping.
+  proxy.rawViewport.call(env.gl, 9, 10, 120, 90);
+  env.gl.scissor(1, 1, 50, 50);
+  assert.deepEqual(snapshotPipelineGLState(env.gl).viewport, [9, 10, 120, 90], 'raw viewport write is observed after mapping refresh');
+  assert.deepEqual(env.errors, []);
+});
+
+test('M901 r1: equal-valued fresh mapping objects keep the same-tick cache hit (value compare, not identity)', async () => {
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  env.gl.viewport(0, 0, 320, 240);
+  const proxy = installBootProxy(env);
+  env.gl.scissor(0, 0, 200, 100);
+  const queries = instrument(env);
+  // Warm with a mapped call so the stored slot carries a real mapping snapshot.
+  env.gl.viewport(0, 0, 320, 240);
+  warmProxy(env, proxy, queries);
+  readTrackedScissorBox(env.gl);
+  queries.reset();
+
+  // Same-argument mapped viewport call rebuilds state.mapping as a fresh object
+  // with identical field values (boot refreshLetterboxMapping shape). The
+  // scissor slot must still match by value within the same tick.
+  env.gl.viewport(0, 0, 320, 240);
+  assert.deepEqual(readTrackedScissorBox(env.gl), [0, 60, 200, 100], 'scissor cached value survives equal-valued mapping object');
+  assert.equal(queries.scissor(), 0, 'no SCISSOR_BOX re-query for an equal-valued fresh mapping object');
+
+  // Next microtask tick expires the same-tick memo: re-read must equal native.
+  await Promise.resolve();
+  assert.deepEqual(readTrackedScissorBox(env.gl), Array.from(env.state.scissorBox), 'cross-tick read equals native baseline');
 });
