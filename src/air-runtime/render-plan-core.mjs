@@ -3125,7 +3125,8 @@ function rowIsHidden(row) {
 function isTextNodeNode(node) {
   if (!node || typeof node !== 'object') return false;
   if (node.nodeType === 3) return true;
-  return node.tagName === '#TEXT' || node.tagName === '#TEXT_NODE';
+  const tagName = node.tagName;
+  return tagName === '#TEXT' || tagName === '#TEXT_NODE';
 }
 
 function nodeIdOf(node) {
@@ -3308,19 +3309,14 @@ const normalizeRowForKernelIdentityCache = new WeakMap();
 
 function styleRowWordsEqual128(words, snapshot) {
   for (let i = 0; i < STYLE_STRIDE_U32; i += 1) {
-    if ((words[i] >>> 0) !== snapshot[i]) return false;
+    if (words[i] !== snapshot[i]) return false;
   }
   return true;
 }
 
-function normalizeStyleRowForKernelUncached(rawRow, coreAbiVersion, nodeId) {
-  const original = coerceStyleWords(rawRow);
-  if (original === null) {
-    failStyle(nodeId, 'style-row-shape');
-  }
-  const row = original.slice();
+function normalizeStyleRowWordsValidated(words, nodeId) {
+  const row = words.slice();
   const rev = row[0] >>> 0;
-  const revDowngraded = false;
   if (rev > STYLE_RECORD_V2_SCHEMA_REV_V3) {
     failStyle(nodeId, 'schema-rev-unsupported', { schemaRev: rev });
   }
@@ -3341,67 +3337,91 @@ function normalizeStyleRowForKernelUncached(rawRow, coreAbiVersion, nodeId) {
     }
   }
   let stripped = 0;
-  for (const word of RENDER_PLAN_CORE_HOST_OWNED_WORDS) {
+  const hostWords = RENDER_PLAN_CORE_HOST_OWNED_WORDS;
+  for (let i = 0, n = hostWords.length; i < n; i += 1) {
+    const word = hostWords[i];
     if (word >= 0 && word < STYLE_STRIDE_U32 && row[word] !== 0) {
       row[word] = 0;
       stripped += 1;
     }
   }
-  return { row, original, stripped, revDowngraded };
+  return { row, stripped };
+}
+
+function normalizeStyleRowForKernelUncached(rawRow, nodeId) {
+  const original = coerceStyleWords(rawRow);
+  if (original === null) {
+    failStyle(nodeId, 'style-row-shape');
+  }
+  const { row, stripped } = normalizeStyleRowWordsValidated(original, nodeId);
+  return { row, original, stripped, revDowngraded: false };
 }
 
 function memoizeNormalizeRowForKernel(rawRow, coreAbiVersion, nodeId) {
-  const words = coerceStyleWords(rawRow);
-  if (words === null) {
-    return normalizeStyleRowForKernelUncached(rawRow, coreAbiVersion, nodeId);
-  }
-  const freshOriginal = () => (rawRow instanceof Uint32Array ? rawRow.subarray(0) : words);
-  if (rawRow !== null && typeof rawRow === 'object') {
-    const entry = normalizeRowForKernelIdentityCache.get(rawRow);
-    if (entry !== undefined && styleRowWordsEqual128(words, entry.words)) {
+  const validU32 = rawRow instanceof Uint32Array && rawRow.length === STYLE_STRIDE_U32;
+  if (validU32) {
+    const byId = normalizeRowForKernelIdentityCache.get(rawRow);
+    if (byId !== undefined && styleRowWordsEqual128(rawRow, byId.words)) {
       return {
-        row: entry.row.slice(),
-        original: freshOriginal(),
-        stripped: entry.stripped,
+        row: byId.row.slice(),
+        original: rawRow.subarray(0),
+        stripped: byId.stripped,
         revDowngraded: false,
       };
     }
   }
-  let h1 = 0x811c9dc5;
-  let h2 = 0x1b873593;
-  for (let i = 0; i < STYLE_STRIDE_U32; i += 1) {
-    const word = words[i] >>> 0;
-    h1 = Math.imul(h1 ^ word, 0x01000193);
-    h2 = Math.imul(h2 ^ word, 0x85ebca6b);
+  const words = validU32 ? rawRow : coerceStyleWords(rawRow);
+  if (words === null) {
+    return normalizeStyleRowForKernelUncached(rawRow, nodeId);
   }
-  const key = (h1 >>> 1) * 4194304 + ((h2 >>> 10) & 0x3fffff);
-  const hit = normalizeRowForKernelContentCache.get(key);
-  if (hit !== undefined && hit.length === words.length && styleRowWordsEqual128(words, hit.words)) {
-    if (rawRow !== null && typeof rawRow === 'object') {
-      normalizeRowForKernelIdentityCache.set(rawRow, hit);
+  const trackIdentity = rawRow !== null && typeof rawRow === 'object';
+  if (!validU32 && trackIdentity) {
+    const byId = normalizeRowForKernelIdentityCache.get(rawRow);
+    if (byId !== undefined && styleRowWordsEqual128(words, byId.words)) {
+      return {
+        row: byId.row.slice(),
+        original: words,
+        stripped: byId.stripped,
+        revDowngraded: false,
+      };
     }
+  }
+  let h = 0x811c9dc5;
+  for (let i = 0; i < STYLE_STRIDE_U32; i += 1) {
+    h = Math.imul(h ^ words[i], 0x01000193);
+  }
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  const key = h >>> 2;
+  const hit = normalizeRowForKernelContentCache.get(key);
+  if (hit !== undefined && styleRowWordsEqual128(words, hit.words)) {
+    if (trackIdentity) normalizeRowForKernelIdentityCache.set(rawRow, hit);
     return {
       row: hit.row.slice(),
-      original: freshOriginal(),
+      original: validU32 ? rawRow.subarray(0) : words,
       stripped: hit.stripped,
       revDowngraded: false,
     };
   }
-  const result = normalizeStyleRowForKernelUncached(rawRow, coreAbiVersion, nodeId);
+  const original = validU32 ? rawRow.subarray(0) : words;
+  const { row, stripped } = normalizeStyleRowWordsValidated(original, nodeId);
   const template = {
-    words: words.slice(),
-    row: result.row.slice(),
-    stripped: result.stripped,
+    words: original.slice(),
+    row: row.slice(),
+    stripped,
     length: words.length,
   };
   if (normalizeRowForKernelContentCache.size >= NORMALIZE_ROW_FOR_KERNEL_CACHE_MAX) {
     normalizeRowForKernelContentCache.clear();
   }
   normalizeRowForKernelContentCache.set(key, template);
-  if (rawRow !== null && typeof rawRow === 'object') {
+  if (trackIdentity) {
     normalizeRowForKernelIdentityCache.set(rawRow, template);
   }
-  return result;
+  return { row, original, stripped, revDowngraded: false };
 }
 
 /**
@@ -6991,7 +7011,9 @@ export function preparePlanInput(input, env = {}) {
       layers: rec.inheritedTextShadow,
     });
   }
-  function walk(node, parentRec, ancestors, isRoot) {
+  let walkChildrenMode = 0;
+  let walkKids = null;
+  function walk(node, parentRec, ancestors) {
     guard += 1;
     if (guard > 200000) {
       throw coreError('render-plan core staging tree walk exceeded node guard', RENDER_PLAN_CORE_ERROR.INVALID_INPUT);
@@ -7002,17 +7024,19 @@ export function preparePlanInput(input, env = {}) {
     const extras = readExtras(node);
     const rawLayout = readLayout(node);
     const rect = normalizeRect(rawLayout);
-    if (!isTextNodeNode(node)) {
+    const isText = isTextNodeNode(node);
+    if (!isText) {
       // Non-element DOM nodes (comment 8, doctype 10, fragment 11, CDATA 4)
       // carry no StyleRecord v2 row and emit no paint items; walk any
       // children with the current ancestor context instead of failing closed.
       // Only an explicit non-element nodeType takes this path: fixtures without
       // a numeric nodeType keep the element contract.
-      if (typeof node.nodeType === 'number' && node.nodeType !== 1) {
+      const nodeType = node.nodeType;
+      if (typeof nodeType === 'number' && nodeType !== 1) {
         const kids = childrenOf(node);
-        for (const child of kids) {
-          const childRec = walk(child, parentRec, ancestors, false);
-          if (childRec && parentRec) parentRec.children.push(childRec.index);
+        if (kids.length > 0) {
+          walkKids = kids;
+          walkChildrenMode = 1;
         }
         return null;
       }
@@ -7192,12 +7216,8 @@ export function preparePlanInput(input, env = {}) {
       }      if (normalized.display === DISPLAY_NONE) return rec;
       const kids = childrenOf(node);
       if (kids.length > 0) {
-        ancestors.push(rec);
-        for (const child of kids) {
-          const childRec = walk(child, rec, ancestors, false);
-          if (childRec) rec.children.push(childRec.index);
-        }
-        ancestors.pop();
+        walkKids = kids;
+        walkChildrenMode = 2;
       }
       return rec;
     }
@@ -7349,22 +7369,29 @@ export function preparePlanInput(input, env = {}) {
         }
         let probeResolved = false;
         let probeMemo = null;
-        const fontSig = (() => {
-          const s = effectiveStyle;
-          let family = '';
-          if (Array.isArray(s.fontFamilyList) && s.fontFamilyList.length > 0) {
-            family = s.fontFamilyList.filter((name) => typeof name === 'string').join(',');
-          } else if (typeof s.fontFamilyCss === 'string' && s.fontFamilyCss !== '') {
-            family = s.fontFamilyCss;
-          } else if (typeof s.fontFamily === 'string') {
-            family = s.fontFamily;
+        const s = effectiveStyle;
+        let family = '';
+        if (Array.isArray(s.fontFamilyList) && s.fontFamilyList.length > 0) {
+          let hasFamily = false;
+          for (let i = 0; i < s.fontFamilyList.length; i += 1) {
+            const name = s.fontFamilyList[i];
+            if (typeof name !== 'string') continue;
+            family = hasFamily ? `${family},${name}` : name;
+            hasFamily = true;
           }
-          const size = Number.isFinite(Number(s.fontSize)) ? Number(s.fontSize) : '';
-          const weight = Number.isFinite(Number(s.fontWeight)) ? Number(s.fontWeight) : '';
-          const fontStyle = typeof s.fontStyle === 'string' ? s.fontStyle : '';
-          const spacing = Number.isFinite(Number(s.letterSpacing)) ? Number(s.letterSpacing) : 0;
-          return `${family}|${size}|${weight}|${fontStyle}|${spacing}`;
-        })();
+        } else if (typeof s.fontFamilyCss === 'string' && s.fontFamilyCss !== '') {
+          family = s.fontFamilyCss;
+        } else if (typeof s.fontFamily === 'string') {
+          family = s.fontFamily;
+        }
+        const sizeNum = Number(s.fontSize);
+        const weightNum = Number(s.fontWeight);
+        const size = Number.isFinite(sizeNum) ? sizeNum : '';
+        const weight = Number.isFinite(weightNum) ? weightNum : '';
+        const fontStyle = typeof s.fontStyle === 'string' ? s.fontStyle : '';
+        const spacingNum = Number(s.letterSpacing);
+        const spacing = Number.isFinite(spacingNum) ? spacingNum : 0;
+        const fontSig = `${family}|${size}|${weight}|${fontStyle}|${spacing}`;
         const getProbe = () => {
           if (!probeResolved) {
             probeResolved = true;
@@ -7476,7 +7503,45 @@ export function preparePlanInput(input, env = {}) {
     return rec;
   }
 
-  walk(input.root, null, [], true);
+  const walkAncestors = [];
+  const walkStackNode = [];
+  const walkStackParent = [];
+  const walkStackAncLen = [];
+  function walkTree(root) {
+    let sp = 0;
+    walkStackNode[0] = root;
+    walkStackParent[0] = null;
+    walkStackAncLen[0] = 0;
+    sp = 1;
+    while (sp > 0) {
+      sp -= 1;
+      const node = walkStackNode[sp];
+      const parentRec = walkStackParent[sp];
+      const ancLen = walkStackAncLen[sp];
+      walkStackNode[sp] = undefined;
+      walkStackParent[sp] = undefined;
+      if (walkAncestors.length !== ancLen) walkAncestors.length = ancLen;
+      walkChildrenMode = 0;
+      const rec = walk(node, parentRec, walkAncestors);
+      if (rec !== null && parentRec !== null) parentRec.children.push(rec.index);
+      const mode = walkChildrenMode;
+      if (mode !== 0) {
+        const kids = walkKids;
+        walkKids = null;
+        const childParent = mode === 2 ? rec : parentRec;
+        const childAncLen = mode === 2 ? ancLen + 1 : ancLen;
+        if (mode === 2) walkAncestors.push(rec);
+        for (let i = kids.length - 1; i >= 0; i -= 1) {
+          walkStackNode[sp] = kids[i];
+          walkStackParent[sp] = childParent;
+          walkStackAncLen[sp] = childAncLen;
+          sp += 1;
+        }
+      }
+    }
+  }
+
+  walkTree(input.root);
   if (pseudoResolverFn !== null) {
     collectResolverPseudoEntriesAdapter(
       nodes[0],
