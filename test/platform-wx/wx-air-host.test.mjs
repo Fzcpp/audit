@@ -367,11 +367,21 @@ test('getViewport reads live wx.getWindowInfo (else getSystemInfoSync) and refle
     createWxAirHost({ wx: { getWindowInfo: () => ({ windowWidth: 10, windowHeight: 20, pixelRatio: 0 }) } }).getViewport(),
     { width: 10, height: 20, dpr: 1 },
   );
-  assert.deepEqual(
-    createWxAirHost({ wx: { getWindowInfo() { throw new Error('no info'); } } }).getViewport(),
-    { width: 0, height: 0, dpr: 1 },
+  const infoBoom = new Error('no info');
+  assert.throws(
+    () => createWxAirHost({ wx: { getWindowInfo() { throw infoBoom; } } }).getViewport(),
+    (err) => err instanceof WxAirHostError
+      && err.code === 'WX_AIR_HOST_VIEWPORT_UNAVAILABLE'
+      && err.cause === infoBoom,
   );
-  assert.deepEqual(createWxAirHost({ wx: {} }).getViewport(), { width: 0, height: 0, dpr: 1 });
+  assert.throws(
+    () => createWxAirHost({ wx: {} }).getViewport(),
+    (err) => err instanceof WxAirHostError && err.code === 'WX_AIR_HOST_VIEWPORT_UNAVAILABLE',
+  );
+  assert.throws(
+    () => createWxAirHost({ wx: { getWindowInfo: () => ({ windowWidth: NaN, windowHeight: 20 }) } }).getViewport(),
+    (err) => err instanceof WxAirHostError && err.code === 'WX_AIR_HOST_VIEWPORT_UNAVAILABLE',
+  );
 });
 
 test('getViewport reflects resize updates on the wx-env shim', () => {
@@ -384,23 +394,27 @@ test('getViewport reflects resize updates on the wx-env shim', () => {
   assert.deepEqual(host.getViewport(), { width: 500, height: 700, dpr: 2 });
 });
 
-test('now is monotonic non-decreasing, tolerates invalid/throwing clocks, and falls back to a finite clock', () => {
+test('now is monotonic non-decreasing and fails closed on invalid/throwing clocks instead of falling back', () => {
   const sequence = [100, 90, 105, NaN, 105.5];
   let idx = 0;
   const host = createWxAirHost({ wx: {}, now: () => sequence[idx++] });
   assert.equal(host.now(), 100);
   assert.equal(host.now(), 100);
   assert.equal(host.now(), 105);
-  const fallback = host.now();
-  assert.ok(typeof fallback === 'number' && Number.isFinite(fallback));
-  assert.ok(fallback >= 105);
-  assert.ok(host.now() >= fallback);
+  assert.throws(
+    () => host.now(),
+    (err) => err instanceof WxAirHostError && err.code === 'WX_AIR_HOST_CLOCK_FAILED',
+  );
+  assert.ok(host.now() >= 105);
 
-  const hostThrows = createWxAirHost({ wx: {}, now: () => { throw new Error('clock boom'); } });
-  const t1 = hostThrows.now();
-  assert.ok(Number.isFinite(t1));
-  const t2 = hostThrows.now();
-  assert.ok(Number.isFinite(t2) && t2 >= t1);
+  const clockBoom = new Error('clock boom');
+  const hostThrows = createWxAirHost({ wx: {}, now: () => { throw clockBoom; } });
+  assert.throws(
+    () => hostThrows.now(),
+    (err) => err instanceof WxAirHostError
+      && err.code === 'WX_AIR_HOST_CLOCK_FAILED'
+      && err.cause === clockBoom,
+  );
 
   const hostDefault = createWxAirHost({ wx: {} });
   let prev = hostDefault.now();

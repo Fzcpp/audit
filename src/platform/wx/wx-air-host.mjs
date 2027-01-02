@@ -19,14 +19,23 @@
  *   context (or the first error) is cached once.
  * - getViewport: live wx.getWindowInfo() (else wx.getSystemInfoSync()) ->
  *   { width: windowWidth, height: windowHeight, dpr: pixelRatio || 1 }.
+ *   ADR-037: missing window info APIs, thrown host errors, or non-finite
+ *   windowWidth/windowHeight fail closed with typed WxAirHostError
+ *   (WX_AIR_HOST_VIEWPORT_UNAVAILABLE, with cause on host throw); never
+ *   substitutes a default { width: 0, height: 0, dpr: 1 } viewport.
  * - now: options.now / host global performance.now (GameGlobal / window / self
  *   / global; ES2018-safe host-global lookup, no ES2019+ global-object
  *   builtin) when available, else Date.now, clamped non-decreasing (monotonic ms).
+ *   Clock source is chosen by availability only: a throwing or non-finite
+ *   options.now / performance.now fails closed with WX_AIR_HOST_CLOCK_FAILED
+ *   (and cause on throw) instead of falling back to another clock.
  * - requestFrame / cancelFrame: prefers screenCanvas.requestAnimationFrame /
  *   cancelAnimationFrame when present (wx main canvas exposes rAF on some
  *   clients), else wx.requestAnimationFrame / wx.cancelAnimationFrame (the
  *   idiom verified in platform/wx/wx-env.mjs), else the host global
- *   requestAnimationFrame.
+ *   requestAnimationFrame. wx.createCanvas() errors propagate fail-closed
+ *   (CANVAS_UNAVAILABLE with cause); cancelling on a backend without
+ *   cancelAnimationFrame fails closed with RAF_UNAVAILABLE (never a noop).
  * - loadFont(family, bytes): delegates to loadWxFontBytes (file write under
  *   __audit_fonts/ + wx.loadFont + family mapping cache).
  * - rasterizeGlyph(codePoint, font): synchronous, delegates to rasterizeWxGlyph
@@ -51,8 +60,10 @@
  *   touch identifier, pointerType 'touch', timeStamp now(). The AIR input
  *   bridge synthesizes click/dblclick from this pointer sequence (no raw
  *   touch* events, no synthetic click here — same shape browser-host emits).
- *   Falls back to screen-canvas pointerdown/move/up/cancel listeners when no
- *   wx.onTouch* API exists. Unsubscribe calls wx.offTouch* / removeEventListener.
+ *   Uses screen-canvas pointerdown/move/up/cancel listeners when no
+ *   wx.onTouch* API exists (host capability shape adaptation). Unsubscribe
+ *   calls wx.offTouch* / removeEventListener. Input normalization and
+ *   unsubscribe exceptions propagate to the caller (never caught and dropped).
  * - onResize(cb): wx.onWindowResize(handler) -> cb({ width, height, dpr })
  *   (payload-derived when numeric windowWidth/windowHeight present, else live
  *   getViewport()); unsubscribe via wx.offWindowResize(handler).
@@ -113,6 +124,9 @@ const CANVAS_POINTER_EVENTS = Object.freeze(['pointerdown', 'pointermove', 'poin
 
 const MAX_TOUCH_LIST_ITEMS = 64;
 
+const VIEWPORT_UNAVAILABLE_CODE = 'WX_AIR_HOST_VIEWPORT_UNAVAILABLE';
+const CLOCK_FAILED_CODE = 'WX_AIR_HOST_CLOCK_FAILED';
+
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
@@ -131,11 +145,7 @@ function finiteOrNull(value) {
 
 function safeGet(obj, key) {
   if (!isObjectLike(obj)) return undefined;
-  try {
-    return obj[key];
-  } catch {
-    return undefined;
-  }
+  return obj[key];
 }
 
 // ES2018-safe host global lookup: the WeChat JSVM exposes GameGlobal and
@@ -219,11 +229,7 @@ function verifyWebGL2Context(ctx) {
 }
 
 function isLostGl(ctx) {
-  try {
-    return !!ctx && typeof ctx.isContextLost === 'function' && ctx.isContextLost() === true;
-  } catch {
-    return false;
-  }
+  return !!ctx && typeof ctx.isContextLost === 'function' && ctx.isContextLost() === true;
 }
 
 /**
@@ -355,7 +361,19 @@ export function createWxAirHost(options = {}) {
       );
       throw glError;
     }
-    const missing = verifyWebGL2Context(ctx);
+    let missing;
+    let lost = false;
+    try {
+      missing = verifyWebGL2Context(ctx);
+      if (missing.length === 0) lost = isLostGl(ctx);
+    } catch (err) {
+      glError = new WxAirHostError(
+        `${WX_AIR_HOST_WEBGL2_REQUIRED_MESSAGE}: context capability/lost check threw: ${describeError(err)}`,
+        WX_AIR_HOST_ERROR_CODES.WEBGL2_REQUIRED,
+        err,
+      );
+      throw glError;
+    }
     if (missing.length > 0) {
       glError = new WxAirHostError(
         `${WX_AIR_HOST_WEBGL2_REQUIRED_MESSAGE}: context lacks WebGL2-only methods (${missing.join(', ')})`,
@@ -363,7 +381,7 @@ export function createWxAirHost(options = {}) {
       );
       throw glError;
     }
-    if (isLostGl(ctx)) {
+    if (lost) {
       glError = new WxAirHostError(
         `${WX_AIR_HOST_WEBGL2_REQUIRED_MESSAGE}: context is lost`,
         WX_AIR_HOST_ERROR_CODES.WEBGL2_REQUIRED,
@@ -375,41 +393,74 @@ export function createWxAirHost(options = {}) {
   }
 
   function getViewport() {
-    let info = null;
-    try {
-      if (typeof wx.getWindowInfo === 'function') info = wx.getWindowInfo();
-      else if (typeof wx.getSystemInfoSync === 'function') info = wx.getSystemInfoSync();
-    } catch {
-      info = null;
+    const hasWindowInfo = typeof wx.getWindowInfo === 'function';
+    if (!hasWindowInfo && typeof wx.getSystemInfoSync !== 'function') {
+      throw new WxAirHostError(
+        'WxAirHost.getViewport: wx.getWindowInfo and wx.getSystemInfoSync are both unavailable',
+        VIEWPORT_UNAVAILABLE_CODE,
+      );
     }
-    const rawWidth = finiteOr(safeGet(info, 'windowWidth'), 0);
-    const rawHeight = finiteOr(safeGet(info, 'windowHeight'), 0);
-    const rawDpr = finiteOr(safeGet(info, 'pixelRatio'), 1);
+    let rawWidth;
+    let rawHeight;
+    let rawDpr;
+    try {
+      const info = hasWindowInfo ? wx.getWindowInfo() : wx.getSystemInfoSync();
+      if (info && typeof info === 'object') {
+        rawWidth = info.windowWidth;
+        rawHeight = info.windowHeight;
+        rawDpr = info.pixelRatio;
+      }
+    } catch (err) {
+      throw new WxAirHostError(
+        `WxAirHost.getViewport: wx window info read failed: ${describeError(err)}`,
+        VIEWPORT_UNAVAILABLE_CODE,
+        err,
+      );
+    }
+    if (typeof rawWidth !== 'number' || !Number.isFinite(rawWidth)
+      || typeof rawHeight !== 'number' || !Number.isFinite(rawHeight)) {
+      throw new WxAirHostError(
+        'WxAirHost.getViewport: wx window info lacks finite numeric windowWidth/windowHeight',
+        VIEWPORT_UNAVAILABLE_CODE,
+      );
+    }
     const width = rawWidth > 0 ? rawWidth : 0;
     const height = rawHeight > 0 ? rawHeight : 0;
-    const dpr = rawDpr > 0 ? rawDpr : 1;
+    const dpr = typeof rawDpr === 'number' && Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
     return { width, height, dpr };
   }
 
   function now() {
-    let value = null;
+    let value;
     if (typeof options.now === 'function') {
       try {
-        const v = options.now();
-        if (typeof v === 'number' && Number.isFinite(v)) value = v;
-      } catch {
-        value = null;
+        value = options.now();
+      } catch (err) {
+        throw new WxAirHostError(
+          `WxAirHost.now: options.now() threw: ${describeError(err)}`,
+          CLOCK_FAILED_CODE,
+          err,
+        );
       }
-    }
-    if (value === null && perfNow) {
+    } else if (perfNow) {
       try {
-        const v = perfNow();
-        if (typeof v === 'number' && Number.isFinite(v)) value = v;
-      } catch {
-        value = null;
+        value = perfNow();
+      } catch (err) {
+        throw new WxAirHostError(
+          `WxAirHost.now: host performance.now() threw: ${describeError(err)}`,
+          CLOCK_FAILED_CODE,
+          err,
+        );
       }
+    } else {
+      value = Date.now();
     }
-    if (value === null) value = Date.now();
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw new WxAirHostError(
+        'WxAirHost.now: clock returned a non-finite timestamp',
+        CLOCK_FAILED_CODE,
+      );
+    }
     if (value < lastNow) value = lastNow;
     lastNow = value;
     return value;
@@ -419,7 +470,7 @@ export function createWxAirHost(options = {}) {
     if (rafBackend) return rafBackend;
     let canvas = screenCanvas;
     if (!canvas && typeof wx.createCanvas === 'function') {
-      try { canvas = getScreenCanvas(); } catch { canvas = null; }
+      canvas = getScreenCanvas();
     }
     if (canvas && typeof canvas.requestAnimationFrame === 'function') {
       rafBackend = {
@@ -427,7 +478,7 @@ export function createWxAirHost(options = {}) {
         raf: (cb) => canvas.requestAnimationFrame(cb),
         caf: typeof canvas.cancelAnimationFrame === 'function'
           ? (id) => canvas.cancelAnimationFrame(id)
-          : () => {},
+          : null,
       };
       return rafBackend;
     }
@@ -437,7 +488,7 @@ export function createWxAirHost(options = {}) {
         raf: (cb) => wx.requestAnimationFrame(cb),
         caf: typeof wx.cancelAnimationFrame === 'function'
           ? (id) => wx.cancelAnimationFrame(id)
-          : () => {},
+          : null,
       };
       return rafBackend;
     }
@@ -448,11 +499,21 @@ export function createWxAirHost(options = {}) {
         raf: (cb) => hostGlobal.requestAnimationFrame(cb),
         caf: typeof hostGlobal.cancelAnimationFrame === 'function'
           ? (id) => hostGlobal.cancelAnimationFrame(id)
-          : () => {},
+          : null,
       };
       return rafBackend;
     }
     return null;
+  }
+
+  function cancelBackendFrame(backend, id) {
+    if (!backend.caf) {
+      throw new WxAirHostError(
+        'WxAirHost.cancelFrame: cancelAnimationFrame unavailable on active rAF backend',
+        WX_AIR_HOST_ERROR_CODES.RAF_UNAVAILABLE,
+      );
+    }
+    backend.caf(id);
   }
 
   function requestFrame(cb) {
@@ -478,7 +539,7 @@ export function createWxAirHost(options = {}) {
     if (id === undefined || id === null) return;
     const backend = rafBackend || resolveRafBackend();
     if (!backend) return;
-    backend.caf(id);
+    cancelBackendFrame(backend, id);
   }
 
   function loadFont(family, bytes) {
@@ -548,7 +609,7 @@ export function createWxAirHost(options = {}) {
               ));
               return;
             }
-            const statusCode = finiteOrNull(res.statusCode);
+            const statusCode = finiteOrNull(safeGet(res, 'statusCode'));
             if (statusCode === null || statusCode < 200 || statusCode > 299) {
               finish(reject, new WxAirHostError(
                 `WxAirHost.fetchBytes: HTTP ${statusCode === null ? 'unknown' : statusCode} for ${url} (statusCode must be 200..299)`,
@@ -556,11 +617,9 @@ export function createWxAirHost(options = {}) {
               ));
               return;
             }
-            try {
-              finish(resolve, toFreshBytes(res.data, `wx.request response for ${url}`));
-            } catch (err) {
-              finish(reject, err);
-            }
+            Promise.resolve()
+              .then(() => toFreshBytes(safeGet(res, 'data'), `wx.request response for ${url}`))
+              .then((bytes) => finish(resolve, bytes), (err) => finish(reject, err));
           },
           fail(err) {
             finish(reject, new WxAirHostError(
@@ -571,11 +630,11 @@ export function createWxAirHost(options = {}) {
           },
         });
       } catch (err) {
-        finish(reject, new WxAirHostError(
+        throw new WxAirHostError(
           `WxAirHost.fetchBytes: wx.request threw for ${url}: ${describeError(err)}`,
           WX_AIR_HOST_ERROR_CODES.FETCH_FAILED,
           err,
-        ));
+        );
       }
     });
   }
@@ -583,7 +642,15 @@ export function createWxAirHost(options = {}) {
   async function readLocalBytes(url) {
     let manager = null;
     if (typeof wx.getFileSystemManager === 'function') {
-      try { manager = wx.getFileSystemManager(); } catch { manager = null; }
+      try {
+        manager = wx.getFileSystemManager();
+      } catch (err) {
+        throw new WxAirHostError(
+          `WxAirHost.fetchBytes: wx.getFileSystemManager threw for ${url}: ${describeError(err)}`,
+          WX_AIR_HOST_ERROR_CODES.FETCH_FAILED,
+          err,
+        );
+      }
     }
     if (!isObjectLike(manager)) {
       throw new WxAirHostError(
@@ -616,11 +683,9 @@ export function createWxAirHost(options = {}) {
           manager.readFile({
             filePath: url,
             success(res) {
-              try {
-                finish(resolve, toFreshBytes(safeGet(res, 'data'), `readFile(${url})`));
-              } catch (err) {
-                finish(reject, err);
-              }
+              Promise.resolve()
+                .then(() => toFreshBytes(safeGet(res, 'data'), `readFile(${url})`))
+                .then((bytes) => finish(resolve, bytes), (err) => finish(reject, err));
             },
             fail(err) {
               finish(reject, new WxAirHostError(
@@ -631,11 +696,11 @@ export function createWxAirHost(options = {}) {
             },
           });
         } catch (err) {
-          finish(reject, new WxAirHostError(
+          throw new WxAirHostError(
             `WxAirHost.fetchBytes: readFile threw for ${url}: ${describeError(err)}`,
             WX_AIR_HOST_ERROR_CODES.FETCH_FAILED,
             err,
-          ));
+          );
         }
       });
     }
@@ -760,13 +825,18 @@ export function createWxAirHost(options = {}) {
 
   function readCanvasRect(canvas) {
     if (canvas && typeof canvas.getBoundingClientRect === 'function') {
+      let raw;
       try {
-        const raw = canvas.getBoundingClientRect();
-        if (raw && typeof raw === 'object') {
-          return { left: finiteOr(raw.left, 0), top: finiteOr(raw.top, 0) };
-        }
-      } catch {
-        // fall through to origin
+        raw = canvas.getBoundingClientRect();
+      } catch (err) {
+        throw new WxAirHostError(
+          `WxAirHost.onInput: canvas.getBoundingClientRect() threw: ${describeError(err)}`,
+          WX_AIR_HOST_ERROR_CODES.INPUT_UNAVAILABLE,
+          err,
+        );
+      }
+      if (raw && typeof raw === 'object') {
+        return { left: finiteOr(safeGet(raw, 'left'), 0), top: finiteOr(safeGet(raw, 'top'), 0) };
       }
     }
     return { left: 0, top: 0 };
@@ -809,12 +879,7 @@ export function createWxAirHost(options = {}) {
       for (const sub of touchSubs) {
         const handler = (rawEvent) => {
           if (!active) return;
-          let events;
-          try {
-            events = buildTouchPointerEvents(sub.pointerType, rawEvent);
-          } catch {
-            return;
-          }
+          const events = buildTouchPointerEvents(sub.pointerType, rawEvent);
           for (const ev of events) {
             if (!active) return;
             cb(ev);
@@ -829,7 +894,7 @@ export function createWxAirHost(options = {}) {
         for (const [sub, handler] of attached) {
           const offFn = wx[sub.off];
           if (typeof offFn === 'function') {
-            try { offFn.call(wx, handler); } catch { /* best-effort off* */ }
+            offFn.call(wx, handler);
           }
         }
         attached.length = 0;
@@ -847,12 +912,7 @@ export function createWxAirHost(options = {}) {
     for (const type of CANVAS_POINTER_EVENTS) {
       const handler = (rawEvent) => {
         if (!active) return;
-        let ev;
-        try {
-          ev = buildCanvasPointerEvent(canvas, type, rawEvent);
-        } catch {
-          return;
-        }
+        const ev = buildCanvasPointerEvent(canvas, type, rawEvent);
         if (!active) return;
         cb(ev);
       };
@@ -864,7 +924,7 @@ export function createWxAirHost(options = {}) {
       active = false;
       for (const [type, handler] of attached) {
         if (typeof canvas.removeEventListener === 'function') {
-          try { canvas.removeEventListener(type, handler); } catch { /* best-effort */ }
+          canvas.removeEventListener(type, handler);
         }
       }
       attached.length = 0;
@@ -902,7 +962,7 @@ export function createWxAirHost(options = {}) {
       if (!active) return;
       active = false;
       if (typeof wx.offWindowResize === 'function') {
-        try { wx.offWindowResize(handler); } catch { /* best-effort off* */ }
+        wx.offWindowResize(handler);
       }
     });
   }
@@ -923,29 +983,26 @@ export function createWxAirHost(options = {}) {
   /**
    * Additive teardown (not part of the 13-method contract): cancels frames this
    * host handed out and unsubscribes every live onInput/onResize subscription.
-   * Idempotent.
+   * Idempotent once completed; cancellation/unsubscribe failures fail closed
+   * by throwing to the caller instead of being swallowed.
    */
   function dispose() {
     if (disposed) return { disposed: true, alreadyDisposed: true };
     const frames = Array.from(liveFrameIds);
     liveFrameIds.clear();
+    disposed = true;
     if (frames.length > 0) {
       const backend = rafBackend || resolveRafBackend();
       if (backend) {
         for (const id of frames) {
-          try {
-            if (id !== undefined && id !== null) backend.caf(id);
-          } catch {
-            // best-effort teardown
-          }
+          if (id !== undefined && id !== null) cancelBackendFrame(backend, id);
         }
       }
     }
-    disposed = true;
     const unsubscribes = Array.from(liveUnsubscribes);
     liveUnsubscribes.clear();
     for (const unsubscribe of unsubscribes) {
-      try { unsubscribe(); } catch { /* best-effort teardown */ }
+      unsubscribe();
     }
     return { disposed: true, alreadyDisposed: false };
   }
