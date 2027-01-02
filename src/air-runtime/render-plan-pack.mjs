@@ -130,6 +130,8 @@ const IDENTITY_M5 = IDENTITY_MATRIX[5];
 
 
 const FROZEN_ZERO4 = Object.freeze([0, 0, 0, 0]);
+const HAS_OWN = Object.prototype.hasOwnProperty;
+const PARENT_INDEX_RE = /^-?\d+$/;
 
 
 // Reusable scratch slots for the allocation-free pack path (single-threaded JS;
@@ -930,12 +932,12 @@ function packClipLookup(map, key) {
   try {
     if (typeof map.get === 'function') return map.get(key);
     if (typeof map !== 'object') return undefined;
-    if (Object.prototype.hasOwnProperty.call(map, key)) return map[key];
+    if (HAS_OWN.call(map, key)) return map[key];
     const asString = String(key);
-    if (Object.prototype.hasOwnProperty.call(map, asString)) return map[asString];
+    if (HAS_OWN.call(map, asString)) return map[asString];
     if (typeof key === 'string') {
       const asNumber = Number(key);
-      if (Number.isInteger(asNumber) && Object.prototype.hasOwnProperty.call(map, asNumber)) return map[asNumber];
+      if (Number.isInteger(asNumber) && HAS_OWN.call(map, asNumber)) return map[asNumber];
     }
   } catch (_packClipLookupError) { /* hostile map: treat as absent */ }
   return undefined;
@@ -945,8 +947,10 @@ function packClipLookup(map, key) {
 function packClipAncestryOf(plan) {
   if (!plan || typeof plan !== 'object' || ArrayBuffer.isView(plan) || Array.isArray(plan)) return null;
   try {
-    const parents = plan.nodeParentIds !== undefined && plan.nodeParentIds !== null ? plan.nodeParentIds : null;
-    const shapes = plan.nodeClipShapes !== undefined && plan.nodeClipShapes !== null ? plan.nodeClipShapes : null;
+    const rawParents = plan.nodeParentIds;
+    const rawShapes = plan.nodeClipShapes;
+    const parents = rawParents !== undefined && rawParents !== null ? rawParents : null;
+    const shapes = rawShapes !== undefined && rawShapes !== null ? rawShapes : null;
     if (parents === null && shapes === null) return null;
     return { nodeParentIds: parents, nodeClipShapes: shapes };
   } catch (_packClipAncestryError) {
@@ -967,19 +971,59 @@ function packClipAncestryHasShapes(ancestry) {
 }
 
 
+function packClipTreeShapeFinish(memo, path, tailValue, tailCost, isMemoHit) {
+  const len = path.length;
+  const baseOffset = isMemoHit ? len : len - 1;
+  const result = (len > 0 && baseOffset + tailCost > 2048) ? null : tailValue;
+  for (let k = 0; k < len; k += 1) {
+    const cost = (baseOffset - k) + tailCost;
+    if (cost <= 1024) memo.set(path[k], { value: tailValue, cost });
+  }
+  path.length = 0;
+  return result;
+}
+
+
+// Per-call memo on the local `ancestry` wrapper (discarded when packRenderPlan returns;
+// never exposed in the result). Each cached entry stores the exact baseline iteration
+// count `cost <= 1024` of reaching its terminal (shape or clean null). Backfilled
+// prefixes only enter the memo when their exact total cost stays <= 1024, and a node
+// returns the terminal value iff its exact total cost to reach it is <= 2048.
 function packClipTreeShape(nodeId, ancestry) {
   if (!ancestry || typeof nodeId !== 'number' || !Number.isInteger(nodeId) || nodeId < 0) return null;
+  const nodeClipShapes = ancestry.nodeClipShapes;
+  const nodeParentIds = ancestry.nodeParentIds;
+  let memo = ancestry.shapeMemo;
+  let path = ancestry.shapePath;
+  if (memo === undefined || path === undefined) {
+    memo = new Map();
+    path = [];
+    ancestry.shapeMemo = memo;
+    ancestry.shapePath = path;
+  }
   let current = nodeId;
   for (let depth = 0; depth < 2048; depth += 1) {
-    const shape = packClipLookup(ancestry.nodeClipShapes, current);
-    if (shape !== undefined && shape !== null && typeof shape === 'object') return shape;
-    const parent = packClipLookup(ancestry.nodeParentIds, current);
-    if (parent === undefined || parent === null || parent === -1 || parent === '-1') return null;
-    if (typeof parent !== 'number' && typeof parent !== 'string') return null;
-    const next = typeof parent === 'string' && /^-?\d+$/.test(parent) ? Number(parent) : parent;
-    if (next === current) return null;
+    const hit = memo.get(current);
+    if (hit !== undefined) {
+      return packClipTreeShapeFinish(memo, path, hit.value, hit.cost, true);
+    }
+    path.push(current);
+    const shape = packClipLookup(nodeClipShapes, current);
+    if (shape !== undefined && shape !== null && typeof shape === 'object') {
+      return packClipTreeShapeFinish(memo, path, shape, 1, false);
+    }
+    const parent = packClipLookup(nodeParentIds, current);
+    if (parent === undefined || parent === null || parent === -1 || parent === '-1'
+      || (typeof parent !== 'number' && typeof parent !== 'string')) {
+      return packClipTreeShapeFinish(memo, path, null, 1, false);
+    }
+    const next = typeof parent === 'string' && PARENT_INDEX_RE.test(parent) ? Number(parent) : parent;
+    if (next === current) {
+      return packClipTreeShapeFinish(memo, path, null, 1, false);
+    }
     current = next;
   }
+  path.length = 0;
   return null;
 }
 
