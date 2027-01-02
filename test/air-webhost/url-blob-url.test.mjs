@@ -491,15 +491,42 @@ test('blob registry forwards to injected platform hooks (fetch-reachable store)'
   platformRegistry.revokeObjectURL(u2);
   assert.equal(platformStore.has(u2), false);
 
-  // A throwing hook must not crash creation/revocation.
-  const angry = createBlobUrlRegistry({
-    registerBlobUrl() { throw new Error('boom'); },
-    revokeBlobUrl() { throw new Error('boom'); },
+  // Throwing hooks fail closed with typed errors and preserve store consistency.
+  const registerBoom = new Error('register-boom');
+  const revokeBoom = new Error('revoke-boom');
+  const resolveBoom = new Error('resolve-boom');
+  let externalStore = new Map();
+  const strictRegistry = createBlobUrlRegistry({
+    registerBlobUrl(u, b) { externalStore.set(u, b); },
+    revokeBlobUrl(u) { externalStore.delete(u); },
+    resolveBlobUrl(u) { return externalStore.get(u) || null; },
   });
-  const u3 = angry.createObjectURL(blob);
-  assert.equal(angry.resolveBlobUrl(u3), blob);
-  angry.revokeObjectURL(u3);
-  assert.equal(angry.resolveBlobUrl(u3), null);
+  const u3 = strictRegistry.createObjectURL(blob);
+  assert.equal(strictRegistry.resolveBlobUrl(u3), blob);
+  assert.equal(externalStore.get(u3), blob);
+  strictRegistry.revokeObjectURL(u3);
+  assert.equal(strictRegistry.resolveBlobUrl(u3), null);
+
+  const angry = createBlobUrlRegistry({
+    registerBlobUrl() { throw registerBoom; },
+    revokeBlobUrl() { throw revokeBoom; },
+    resolveBlobUrl() { throw resolveBoom; },
+  });
+  assert.throws(
+    () => angry.createObjectURL(blob),
+    (err) => err instanceof TypeError && err.code === 'ERR_BLOB_REGISTER_HOOK_FAILED' && err.cause === registerBoom,
+  );
+  assert.equal(angry.store.size, 0);
+  angry.store.set('blob:nodedata:kept', blob);
+  assert.throws(
+    () => angry.revokeObjectURL('blob:nodedata:kept'),
+    (err) => err instanceof TypeError && err.code === 'ERR_BLOB_REVOKE_HOOK_FAILED' && err.cause === revokeBoom,
+  );
+  assert.equal(angry.store.get('blob:nodedata:kept'), blob);
+  assert.throws(
+    () => angry.resolveBlobUrl('blob:nodedata:missing'),
+    (err) => err instanceof TypeError && err.code === 'ERR_BLOB_RESOLVE_HOOK_FAILED' && err.cause === resolveBoom,
+  );
 });
 
 test('blob:nodedata: URLs from one constructor do not leak into another registry', () => {
