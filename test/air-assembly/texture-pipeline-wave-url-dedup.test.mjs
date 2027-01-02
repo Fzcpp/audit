@@ -510,7 +510,7 @@ test('releaseImageTexture / releasePage unbinds one page without freeing shared 
   assert.equal(backend.releaseCalls.length, 1);
 });
 
-test('never-throws on null, malformed, failed, and hostile-throwing image records on safe lookup/invalidate/release paths', async () => {
+test('absent targets are no-ops while hostile-throwing image getters fail closed without fallback', async () => {
   const { pipeline } = createPipelineWithFakeBackend();
 
   assert.doesNotThrow(() => {
@@ -538,23 +538,21 @@ test('never-throws on null, malformed, failed, and hostile-throwing image record
     });
   }
 
-  assert.doesNotThrow(() => {
-    pipeline.invalidateImageTexture(hostile);
-    pipeline.getImageTextureEntry(hostile);
-  });
-  assert.doesNotThrow(() => pipeline.getCanonicalImageKey(hostile));
+  assert.equal(pipeline.getImageTextureEntry(hostile), null, 'lookup by non-integer/non-string key never reads descriptor getters');
+  assert.throws(() => pipeline.invalidateImageTexture(hostile), /hostile getter on page/);
+  assert.throws(() => pipeline.getCanonicalImageKey(hostile), /hostile getter on src/);
+  assert.throws(() => pipeline.loadImageTexture(hostile), /hostile getter on src/);
 
   const hostileResults = await Promise.allSettled([
-    pipeline.loadImageTexture(null),
-    pipeline.loadImageTexture(undefined),
-    pipeline.loadImageTexture(42),
-    pipeline.loadImageTexture({}),
-    pipeline.loadImageTexture(hostile),
-    pipeline.loadImageTexture({ src: 'broken.png', failed: true, error: new Error('decode failed') }),
-    pipeline.loadImageTexture({ src: 'status-error.png', status: 'error' }),
-    pipeline.loadImageTexture({ src: 'null-decode.png', decodeImage: () => Promise.resolve(null) }),
-    pipeline.loadImageTexture({ src: 'reject-decode.png', decodeImage: () => Promise.reject(new Error('404')) }),
-    pipeline.loadImageTexture({ src: 'zero-dims.png', source: { width: 0, height: 0 } }),
+    Promise.resolve().then(() => pipeline.loadImageTexture(null)),
+    Promise.resolve().then(() => pipeline.loadImageTexture(undefined)),
+    Promise.resolve().then(() => pipeline.loadImageTexture(42)),
+    Promise.resolve().then(() => pipeline.loadImageTexture({})),
+    Promise.resolve().then(() => pipeline.loadImageTexture({ src: 'broken.png', failed: true, error: new Error('decode failed') })),
+    Promise.resolve().then(() => pipeline.loadImageTexture({ src: 'status-error.png', status: 'error' })),
+    Promise.resolve().then(() => pipeline.loadImageTexture({ src: 'null-decode.png', decodeImage: () => Promise.resolve(null) })),
+    Promise.resolve().then(() => pipeline.loadImageTexture({ src: 'reject-decode.png', decodeImage: () => Promise.reject(new Error('404')) })),
+    Promise.resolve().then(() => pipeline.loadImageTexture({ src: 'zero-dims.png', source: { width: 0, height: 0 } })),
   ]);
   assert.ok(hostileResults.every((r) => r.status === 'rejected' && r.reason instanceof Error), 'malformed/failed async records reject cleanly with Error rather than raw throws or hangs');
   assert.equal(pipeline.getStats().imageInFlight, 0, 'all rejected malformed loads cleaned their in-flight entries');

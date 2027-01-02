@@ -399,8 +399,13 @@ test('P2-4: identical concurrent same-page calls return the identical promise', 
   pipeline.dispose();
 });
 
-test('P2-5: hostile uvRect.map and atlasOptions ownKeys never throw synchronously', async () => {
+test('P2-5: draw-time uvRect stays out of texture identity while hostile atlas identity getters throw', () => {
   const { pipeline } = fakePipeline();
+  let decodeCalls = 0;
+  const decodeSpy = () => {
+    decodeCalls += 1;
+    return Promise.resolve({ source: { id: 'fallback' }, width: 4, height: 4 });
+  };
   const hostileUv = [0, 0, 1, 1];
   Object.defineProperty(hostileUv, 'map', {
     get() { throw new Error('hostile map getter'); },
@@ -408,17 +413,29 @@ test('P2-5: hostile uvRect.map and atlasOptions ownKeys never throw synchronousl
   const hostileAtlasOptions = new Proxy({}, {
     ownKeys() { throw new Error('hostile ownKeys'); },
   });
-  assert.doesNotThrow(() => pipeline.getCanonicalImageKey({ src: 'a.png', uvRect: hostileUv }));
-  assert.doesNotThrow(() => pipeline.getCanonicalImageKey({ src: 'a.png', atlasOptions: hostileAtlasOptions }));
-  assert.doesNotThrow(() => pipeline.invalidateImageTexture({ src: 'a.png', uvRect: hostileUv }));
-  assert.doesNotThrow(() => pipeline.invalidateImageTexture({ src: 'a.png', atlasOptions: hostileAtlasOptions }));
 
-  let loadPromise;
-  assert.doesNotThrow(() => {
-    loadPromise = pipeline.loadImageTexture({ src: 'a.png', uvRect: hostileUv, page: IMAGE_PAGE_BASE + 2800 });
-  });
-  const settled = await Promise.allSettled([loadPromise]);
-  assert.equal(settled[0].status, 'rejected', 'hostile load rejects via the promise, never synchronously');
+  assert.doesNotThrow(() => pipeline.getCanonicalImageKey({ src: 'a.png', uvRect: hostileUv }));
+  assert.throws(
+    () => pipeline.getCanonicalImageKey({ src: 'a.png', atlasKey: hostileUv }),
+    /hostile map getter/,
+  );
+  assert.throws(
+    () => pipeline.getCanonicalImageKey({ src: 'a.png', atlasOptions: hostileAtlasOptions }),
+    /hostile ownKeys/,
+  );
+  assert.throws(
+    () => pipeline.invalidateImageTexture({ src: 'a.png', atlasKey: hostileUv }),
+    /hostile map getter/,
+  );
+  assert.throws(
+    () => pipeline.invalidateImageTexture({ src: 'a.png', atlasOptions: hostileAtlasOptions }),
+    /hostile ownKeys/,
+  );
+  assert.throws(
+    () => pipeline.loadImageTexture({ src: 'a.png', atlasOptions: hostileAtlasOptions, page: IMAGE_PAGE_BASE + 2800, decodeImage: decodeSpy }),
+    /hostile ownKeys/,
+  );
+  assert.equal(decodeCalls, 0, 'fallback decoder spy never invoked on key derivation failure');
   assert.equal(pipeline.getStats().imageInFlight, 0);
   pipeline.dispose();
 });
