@@ -128,11 +128,13 @@ test('resolveViewportOption(undefined/null) reads the platform viewport once wit
   assert.deepEqual(resolveViewportOption({}, undefined), { width: 800, height: 600, dpr: 1 });
   assert.deepEqual(resolveViewportOption({ getViewport: 'nope' }, undefined), { width: 800, height: 600, dpr: 1 });
 
-  // Throwing getViewport is swallowed to the default (loose path).
-  assert.deepEqual(
-    resolveViewportOption({ getViewport() { throw new Error('boom'); } }, undefined),
-    { width: 800, height: 600, dpr: 1 },
+  // Throwing getViewport fails closed with INVALID_OPTIONS and preserves cause (never falls back).
+  const viewportCause = new Error('boom');
+  const vpErr = expectInvalidOptions(
+    () => resolveViewportOption({ getViewport() { throw viewportCause; } }, undefined),
+    /getViewport/,
   );
+  assert.equal(vpErr.cause, viewportCause);
 
   // A live reading of 0x0 / negative / NaN falls back instead of propagating.
   for (const live of [
@@ -276,24 +278,13 @@ test('createPlatformView fails closed with PLATFORM_INVALID for a missing/incomp
   );
 });
 
-test('viewport helpers never leak NaN for a sweep of hostile inputs', () => {
-  const throwingValueOf = () => ({ valueOf() { throw new Error('no valueOf'); } });
-  const throwingGetter = (key) => Object.defineProperty({}, key, {
-    enumerable: true,
-    get() { throw new Error('no getter'); },
-  });
-  const hostile = [
+test('viewport helpers never leak NaN for ordinary primitive/object coercions (WebIDL ToNumber)', () => {
+  const ordinary = [
     undefined, null, 0, -0, NaN, Infinity, -Infinity, '', 'x', true, false,
     [], {}, { width: undefined }, { width: null, height: null, dpr: null },
     { width: [], height: {}, dpr: [] }, { width: {}, height: [], dpr: {} },
-    { width: Symbol('w'), height: Symbol('h'), dpr: Symbol('d') },
-    { width: 1200, height: Symbol('h'), dpr: 2 },
-    { width: throwingValueOf(), height: 800, dpr: 2 },
-    { width: 1200, height: throwingValueOf(), dpr: throwingValueOf() },
-    throwingGetter('width'),
-    { width: 1200, height: 800, dpr: Symbol('d') },
   ];
-  for (const raw of hostile) {
+  for (const raw of ordinary) {
     assertFinitePositiveViewport(normalizeViewportLoose(raw));
     assertFinitePositiveViewport(normalizeViewportLoose(raw, raw));
     assertFinitePositiveViewport(resolveViewportOption(null, undefined));
@@ -301,48 +292,43 @@ test('viewport helpers never leak NaN for a sweep of hostile inputs', () => {
   }
 });
 
-test('Symbol / throwing-valueOf / throwing-getter fields fall back loose and reject strict (P2-1)', () => {
+test('Symbol / throwing-valueOf / throwing-getter fields and throwing getViewport fail closed (ADR-037)', () => {
   const sym = Symbol('x');
-  // Loose: hosting Symbol fields fall back per-field; good fields kept.
-  assert.deepEqual(
-    normalizeViewportLoose({ width: sym, height: 800, dpr: 2 }),
-    { width: 800, height: 800, dpr: 2 },
+  // Loose normalizeViewportLoose propagates native ToNumber / getter errors without swallowing them.
+  assert.throws(() => normalizeViewportLoose({ width: sym, height: 800, dpr: 2 }), TypeError);
+  assert.throws(() => normalizeViewportLoose({ width: 1200, height: sym, dpr: sym }), TypeError);
+  assert.throws(() => normalizeViewportLoose(null, { width: sym, height: sym, dpr: sym }), TypeError);
+  assert.throws(
+    () => normalizeViewportLoose({ width: 0, height: 0, dpr: 0 }, { width: sym, height: 480, dpr: sym }),
+    TypeError,
   );
-  assert.deepEqual(
-    normalizeViewportLoose({ width: 1200, height: sym, dpr: sym }),
-    { width: 1200, height: 600, dpr: 1 },
-  );
-  // Symbol fallback fields sanitize to DEFAULT_VIEWPORT (no raw TypeError).
-  assert.deepEqual(normalizeViewportLoose(null, { width: sym, height: sym, dpr: sym }), { width: 800, height: 600, dpr: 1 });
-  assert.deepEqual(
-    normalizeViewportLoose({ width: 0, height: 0, dpr: 0 }, { width: sym, height: 480, dpr: sym }),
-    { width: 800, height: 480, dpr: 1 },
-  );
-  // Throwing valueOf / throwing getter fall back loose instead of throwing.
-  const badCoerce = { valueOf() { throw new Error('nope'); } };
-  assert.deepEqual(
-    normalizeViewportLoose({ width: badCoerce, height: 800, dpr: 2 }),
-    { width: 800, height: 800, dpr: 2 },
-  );
+  const coerceCause = new Error('nope');
+  const badCoerce = { valueOf() { throw coerceCause; } };
+  assert.throws(() => normalizeViewportLoose({ width: badCoerce, height: 800, dpr: 2 }), (err) => err === coerceCause);
+  const getterCause = new Error('getter nope');
   const throwingWidth = Object.defineProperty({}, 'width', {
     enumerable: true,
-    get() { throw new Error('nope'); },
+    get() { throw getterCause; },
   });
   throwingWidth.height = 800;
   throwingWidth.dpr = 2;
-  assert.deepEqual(normalizeViewportLoose(throwingWidth), { width: 800, height: 800, dpr: 2 });
+  assert.throws(() => normalizeViewportLoose(throwingWidth), (err) => err === getterCause);
 
-  // Strict: Symbol / throwing fields reject with INVALID_OPTIONS, not raw TypeError.
+  // Loose resolveViewportOption propagates throwing-field errors instead of returning DEFAULT_VIEWPORT.
+  assert.throws(() => resolveViewportOption({ getViewport: () => ({ width: sym, height: 800, dpr: 2 }) }, undefined), TypeError);
+  assert.throws(() => resolveViewportOption({ getViewport: () => ({ width: badCoerce, height: 800, dpr: 2 }) }, undefined), (err) => err === coerceCause);
+
+  // Strict: Symbol / throwing fields reject with INVALID_OPTIONS and preserve original cause.
   const platform = createFakePlatform({});
-  expectInvalidOptions(() => resolveViewportOption(platform, { width: sym, height: 800, dpr: 1 }), /viewport/);
-  expectInvalidOptions(() => resolveViewportOption(platform, { width: 1200, height: sym, dpr: 1 }), /viewport/);
-  expectInvalidOptions(() => resolveViewportOption(platform, { width: 1200, height: 800, dpr: sym }), /dpr/);
-  expectInvalidOptions(() => resolveViewportOption(platform, { width: badCoerce, height: 800, dpr: 1 }), /viewport/);
-  expectInvalidOptions(() => resolveViewportOption(platform, throwingWidth), /viewport/);
+  assert.ok(expectInvalidOptions(() => resolveViewportOption(platform, { width: sym, height: 800, dpr: 1 }), /viewport/).cause instanceof TypeError);
+  assert.ok(expectInvalidOptions(() => resolveViewportOption(platform, { width: 1200, height: sym, dpr: 1 }), /viewport/).cause instanceof TypeError);
+  assert.ok(expectInvalidOptions(() => resolveViewportOption(platform, { width: 1200, height: 800, dpr: sym }), /dpr/).cause instanceof TypeError);
+  assert.equal(expectInvalidOptions(() => resolveViewportOption(platform, { width: badCoerce, height: 800, dpr: 1 }), /viewport/).cause, coerceCause);
+  assert.equal(expectInvalidOptions(() => resolveViewportOption(platform, throwingWidth), /viewport/).cause, getterCause);
   const throwingDpr = {
     width: 1200,
     height: 800,
-    get dpr() { throw new Error('nope'); },
+    get dpr() { throw getterCause; },
   };
-  expectInvalidOptions(() => resolveViewportOption(platform, throwingDpr), /dpr/);
+  assert.equal(expectInvalidOptions(() => resolveViewportOption(platform, throwingDpr), /dpr/).cause, getterCause);
 });
