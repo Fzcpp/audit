@@ -181,6 +181,47 @@ test('prelinked boot: warmup link failure fails closed with typed error and exac
   assert.equal(rec.deletedPrograms.length, 1, 'dispose after failed init never double deletes');
 });
 
+test('prelinked boot: slow warmup link failing after deferred handoff fails closed in renderer/boot with zero second compile (M1151 ADR-037)', async () => {
+  const COMPLETION_STATUS_KHR = 0x91b1;
+  const gl = createMockGL2({});
+  let completion = false;
+  const rec = instrumentGl(gl, { failLinks: 1 });
+  gl.getExtension = (name) => (name === 'KHR_parallel_shader_compile' ? { COMPLETION_STATUS_KHR } : null);
+  gl.getProgramParameter = (p, pname) => {
+    if (pname === COMPLETION_STATUS_KHR) return completion;
+    if (pname === gl.LINK_STATUS) return p.linked !== false;
+    return true;
+  };
+  const boot = bootReal(gl, { throwOnFrameError: true });
+  try {
+    await boot.init();
+    assert.equal(rec.programs.length, 1, 'deferred handoff after 45ms budget created no second program');
+    const renderer = boot.runtimeHandle.renderer;
+    assert.equal(renderer.program, null, 'renderer deferred pending slow link');
+    assert.equal(rec.events.filter((e) => e === 'compileShader').length, 2);
+
+    completion = true;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(rec.deletedPrograms.length, 1, 'failed early link cleaned its program once');
+
+    assert.throws(() => boot.render(32), (err) => {
+      assert.equal(err.name, 'AirWebBootError');
+      assert.equal(err.code, 'PROGRAM_LINK_FAILED');
+      return true;
+    });
+    assert.equal(boot.lastFrame.rendered, false);
+    assert.equal(boot.lastFrame.code, 'PROGRAM_LINK_FAILED');
+    assert.equal(rec.programs.length, 1, 'zero renderer fallback compile after slow-link failure');
+    assert.equal(rec.events.filter((e) => e === 'compileShader').length, 2, 'compileShader count unchanged from initial prelink');
+    assert.equal(rec.events.filter((e) => e.startsWith('linkProgram:')).length, 1, 'linkProgram count unchanged from initial prelink');
+  } finally {
+    completion = true;
+    boot.dispose();
+    boot.dispose();
+  }
+  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[0]).length, 1, 'failed program never double deleted across dispose');
+});
+
 test('prelinked boot: renderer constructor failure (gl:null) cleans up prelinked program exactly once', async () => {
   const gl = createMockGL2({});
   const rec = instrumentGl(gl);
