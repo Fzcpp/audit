@@ -1,0 +1,351 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { performance } from 'node:perf_hooks';
+
+import { maskNonCode, auditSource, auditFiles } from '../../tools/adr037-catch-audit/audit-catches.mjs';
+
+const BASE_SHA = 'ab8841a04ba8dea0a0abfa7f72010018c4ba61b2';
+const TOOL_URL = new URL('../../tools/adr037-catch-audit/audit-catches.mjs', import.meta.url);
+const SELF_URL = new URL(import.meta.url);
+const REPO_ROOT = new URL('../../', import.meta.url);
+
+function codesOf(result) {
+  return result.violations.map((v) => v.code);
+}
+
+function warningCodesOf(result) {
+  return result.warnings.map((w) => w.code);
+}
+
+function countNewlinePositions(text) {
+  const positions = [];
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '\n') positions.push(i);
+  }
+  return positions;
+}
+
+test('CATCHAUDIT hygiene, BASE_SHA pin, exact exports and function arities', () => {
+  assert.equal(BASE_SHA, 'ab8841a04ba8dea0a0abfa7f72010018c4ba61b2');
+  assert.match(BASE_SHA, /^[0-9a-f]{40}$/);
+
+  const toolRaw = fs.readFileSync(TOOL_URL, 'utf8');
+  assert.equal(toolRaw.includes('\r'), false, 'tool source is pure LF');
+  const forbiddenMod = 'child' + '_process';
+  assert.equal(toolRaw.includes(forbiddenMod), false, 'tool never references child process module');
+  assert.equal(toolRaw.includes('require('), false, 'tool has no CommonJS require');
+  const nodeImports = [...toolRaw.matchAll(/from\s+['"]node:([^'"]+)['"]/g)].map((m) => m[1]);
+  assert.deepEqual([...new Set(nodeImports)].sort(), ['fs', 'path', 'url']);
+
+  const selfRaw = fs.readFileSync(SELF_URL, 'utf8');
+  assert.equal(selfRaw.includes('\r'), false, 'test file is pure LF');
+  assert.equal(selfRaw.includes(forbiddenMod), false, 'test never references child process module');
+
+  assert.equal(typeof maskNonCode, 'function');
+  assert.equal(typeof auditSource, 'function');
+  assert.equal(typeof auditFiles, 'function');
+  assert.equal(maskNonCode.length, 1);
+  assert.equal(auditSource.length, 2);
+  assert.equal(auditFiles.length, 2);
+});
+
+test('maskNonCode preserves exact length and newline positions while blanking comments, strings and regex bodies', () => {
+  const src = [
+    'const a = 1; // try { } catch { return 1; } trailing comment',
+    '/* multi-line comment with "quotes" and `ticks`',
+    '   and } catch { } inside */',
+    'const s1 = \'catch { "unterminated escape \\" still string\';',
+    'const s2 = "try { return \\"globalThis\\"; }";',
+    'const r1 = /catch\\s*\\{/g;',
+    'return /[\\/]try[{}]/u.test(s1);',
+    'const div = total / 2 / 1;',
+    'const t = `raw try { catch {`;',
+  ].join('\n');
+
+  const masked = maskNonCode(src);
+  assert.equal(masked.length, src.length);
+  assert.deepEqual(countNewlinePositions(masked), countNewlinePositions(src));
+  assert.equal(masked.includes('catch'), false, 'no catch keyword survives inside comments/strings/regex/templates');
+  assert.equal(masked.includes('globalThis'), false, 'globalThis inside string is masked');
+  assert.ok(masked.includes('const div = total / 2 / 1;'), 'division operators are preserved');
+  assert.ok(masked.includes('return '), 'code outside literals is preserved');
+  assert.ok(masked.includes('const a = 1;'), 'code before line comment is preserved');
+});
+
+test('allowed ADR-038 F2 shapes produce zero violations and advisory warnings never enter hard gate', () => {
+  const allowedSources = [
+    'function f() { try { a(); } finally { b(); } }',
+    'function f() { try { a(); } catch (err) { clean(); throw err; } }',
+    "function f() { try { a(); } catch (err) { throw new Foo('x', { cause: err }); } }",
+    'function f() { try { a(); } catch (err) { for (const x of items) { continue; } throw err; } }',
+    'function f() { try { a(); } catch (err) { const g = () => { return 1; }; g(); throw err; } }',
+    'function f() { try { a(); } catch (err) { function cleanup() { return 1; } cleanup(); throw err; } }',
+    'function f() { try { a(); } catch (err) { while (ok) { break; } throw err; } }',
+    'function f() { try { a(); } catch (err) { throw makeTyped(err); } }',
+    'function f() { try { a(); } catch (e) { throw lastErr; } }',
+  ];
+  for (const src of allowedSources) {
+    const res = auditSource(src, 'allowed.mjs');
+    assert.equal(res.violationCount, 0, `expected 0 violations for: ${src}; got ${JSON.stringify(res.violations)}`);
+    assert.deepEqual(res.violations, []);
+    assert.equal(res.warningCount, 0, `expected 0 warnings for: ${src}`);
+  }
+
+  const noCause = auditSource("try { a(); } catch (err) { throw new Foo('x'); }", 'warn.mjs');
+  assert.equal(noCause.violationCount, 0);
+  assert.equal(noCause.warningCount, 1);
+  assert.deepEqual(warningCodesOf(noCause), ['THROW_WITHOUT_CAUSE_HINT']);
+
+  const stringContainsCause = auditSource("try { a(); } catch (err) { throw new Foo('no cause here'); }", 'warn2.mjs');
+  assert.equal(stringContainsCause.warningCount, 1, "'cause' inside string literal does not satisfy cause hint");
+
+  const logsAndRethrow = auditSource('try { a(); } catch (err) { console.error(err); throw err; }', 'warn3.mjs');
+  assert.equal(logsAndRethrow.violationCount, 0);
+  assert.ok(warningCodesOf(logsAndRethrow).includes('CATCH_LOGS_AND_RETHROWS'));
+
+  const condThrow = auditSource('try { a(); } catch (err) { if (err) { throw err; } }', 'warn4.mjs');
+  assert.equal(condThrow.violationCount, 0);
+  assert.deepEqual(warningCodesOf(condThrow), ['REVIEW_THROW_CONTROL_FLOW']);
+});
+
+test('each hard violation code is reported with exact stable string and accurate line/column', () => {
+  const bareSrc = [
+    'function f() {',
+    '  try { a(); } catch { return null; }',
+    '}',
+  ].join('\n');
+  const bare = auditSource(bareSrc, 'bare.mjs');
+  const bareCodes = codesOf(bare);
+  assert.ok(bareCodes.includes('BARE_CATCH_NO_BINDING'));
+  assert.ok(bareCodes.includes('CATCH_RETURN'));
+  assert.ok(bareCodes.includes('NO_THROW_IN_CATCH'));
+  assert.ok(bareCodes.includes('ENDS_WITHOUT_THROW'));
+  assert.equal(bare.violationCount, bare.violations.length);
+  for (const v of bare.violations) {
+    assert.equal(v.file, 'bare.mjs');
+    assert.equal(v.line, 2, `${v.code} must point at line 2`);
+    assert.ok(v.column >= 15 && v.column <= 30, `column ${v.column} near catch on line 2`);
+    assert.equal(typeof v.snippet, 'string');
+    assert.ok(v.snippet.includes('catch'));
+  }
+  const bareCodeEntry = bare.violations.find((v) => v.code === 'BARE_CATCH_NO_BINDING');
+  assert.equal(bareCodeEntry.column, bareSrc.split('\n')[1].indexOf('catch') + 1);
+  assert.equal(bare.byCode.BARE_CATCH_NO_BINDING, 1);
+
+  const emptySrc = 'function f() {\n  try { a(); } catch (e) {}\n}\n';
+  const empty = auditSource(emptySrc, 'empty.mjs');
+  assert.deepEqual(codesOf(empty), ['EMPTY_CATCH', 'NO_THROW_IN_CATCH']);
+  assert.equal(empty.violations[0].line, 2);
+  assert.equal(empty.byCode.EMPTY_CATCH, 1);
+
+  const semiOnly = auditSource('try { a(); } catch (e) { ; ; }', 'semi.mjs');
+  assert.ok(codesOf(semiOnly).includes('EMPTY_CATCH'), 'semicolon-only body counts as empty');
+
+  const retSrc = 'function f() {\n  try { a(); }\n  catch (e) {\n    return fallback();\n  }\n}';
+  const ret = auditSource(retSrc, 'ret.mjs');
+  assert.ok(codesOf(ret).includes('CATCH_RETURN'));
+  assert.ok(codesOf(ret).includes('NO_THROW_IN_CATCH'));
+  assert.ok(codesOf(ret).includes('ENDS_WITHOUT_THROW'));
+  assert.equal(ret.violations.find((v) => v.code === 'CATCH_RETURN').line, 4);
+  assert.equal(ret.violations.find((v) => v.code === 'ENDS_WITHOUT_THROW').line, 4);
+
+  const contSrc = 'function f() {\n  for (let i = 0; i < 3; i++) {\n    try { f(); } catch (e) { continue; }\n  }\n}';
+  const cont = auditSource(contSrc, 'cont.mjs');
+  assert.ok(codesOf(cont).includes('CATCH_CONTINUE_OR_BREAK'));
+  assert.ok(codesOf(cont).includes('NO_THROW_IN_CATCH'));
+  assert.ok(codesOf(cont).includes('ENDS_WITHOUT_THROW'));
+  assert.equal(cont.violations.find((v) => v.code === 'CATCH_CONTINUE_OR_BREAK').line, 3);
+
+  const brkSrc = 'function f() {\n  label: {\n    try { f(); } catch (e) { break label; throw e; }\n  }\n}';
+  const brk = auditSource(brkSrc, 'brk.mjs');
+  assert.ok(codesOf(brk).includes('CATCH_CONTINUE_OR_BREAK'));
+  assert.ok(!codesOf(brk).includes('NO_THROW_IN_CATCH'));
+  assert.ok(!codesOf(brk).includes('ENDS_WITHOUT_THROW'));
+
+  const logSrc = 'function f() {\n  try { a(); } catch (e) { log(e); }\n}';
+  const log = auditSource(logSrc, 'log.mjs');
+  assert.deepEqual(codesOf(log), ['NO_THROW_IN_CATCH', 'ENDS_WITHOUT_THROW']);
+  assert.equal(log.violations[0].line, 2);
+
+  const noThrowAfterCleanup = auditSource('try { a(); } catch (e) { cleanup(); doMore(); }', 'clean.mjs');
+  assert.ok(codesOf(noThrowAfterCleanup).includes('NO_THROW_IN_CATCH'));
+  assert.ok(codesOf(noThrowAfterCleanup).includes('ENDS_WITHOUT_THROW'));
+
+  const ifWithoutBracesReturn = auditSource('try { a(); } catch (e) { if (e) return null; throw e; }', 'ifret.mjs');
+  assert.ok(codesOf(ifWithoutBracesReturn).includes('CATCH_RETURN'), 'unbraced if return at top-level is flagged');
+});
+
+test('masking negatives: comment/string/template/regex decoys never trigger while adjacent real catch is caught at exact line', () => {
+  const realCatchLine = 9;
+  const src = [
+    '// catch { return null; } and globalThis in line comment',
+    '/* try { } catch { } globalThis */',
+    '/* multi line',
+    '   try { } catch { return 1; } */',
+    'const a = "catch { return null }"; const b = \'globalThis try {\';',
+    'const t = `try { } catch { return 1 } globalThis`;',
+    'const re = /catch\\s*\\{[^}]*return/g;',
+    'const div = 100 / 5;',
+    'function bad() { try { a(); } catch { return null; } }',
+    'function good() { try { a(); } catch (err) { throw err; } }',
+  ].join('\n');
+  assert.equal(src.split('\n')[realCatchLine - 1].includes('catch { return null; }'), true);
+
+  const res = auditSource(src, 'decoys.mjs');
+  assert.ok(res.violationCount >= 1, 'real adjacent catch must be caught');
+  for (const v of res.violations) {
+    assert.equal(v.line, realCatchLine, `unexpected violation at line ${v.line} (${v.code}) from masked decoy`);
+  }
+  assert.ok(codesOf(res).includes('BARE_CATCH_NO_BINDING'));
+  assert.deepEqual(res.globalThisRefs, [], 'globalThis only in comments/strings/templates is not a code reference');
+
+  const realRef = src + '\nconst g = globalThis;\n';
+  const res2 = auditSource(realRef, 'with-global.mjs');
+  assert.equal(res2.globalThisRefs.length, 1);
+  assert.deepEqual(res2.globalThisRefs[0], { line: realCatchLine + 2, column: 11 });
+});
+
+test('nested template literals, comments and braces inside ${ } expressions do not break brace matching', () => {
+  const src = [
+    'const obj = `outer ${ { a: `inner ${x + `deep ${y}`}` } /* } */ } end ${ /* } */ ok ? "}" : `z ${ { b: 1 } }` } tail`;',
+    'try { run(); } catch (err) { throw err; }',
+    'try { run(); } catch { cleanup(); }',
+  ].join('\n');
+
+  const masked = maskNonCode(src);
+  assert.equal(masked.length, src.length);
+  assert.deepEqual(countNewlinePositions(masked), countNewlinePositions(src));
+  assert.equal(masked.includes('inner'), false);
+  assert.ok(masked.includes('x +'), 'expression inside nested template is preserved as code');
+
+  const res = auditSource(src, 'nested-template.mjs');
+  assert.ok(res.violations.length > 0, 'bad catch on line 3 detected after complex template');
+  for (const v of res.violations) {
+    assert.equal(v.line, 3, `expected violations only on line 3, got ${v.code} at ${v.line}`);
+  }
+
+  const exprGlobal = auditSource('const s = `${globalThis}`;', 'tpl-global.mjs');
+  assert.equal(exprGlobal.globalThisRefs.length, 1, 'globalThis inside template ${ } expression is real code');
+
+  const exprBadCatch = auditSource('const s = `${ (() => { try { f(); } catch { return 1; } })() }`;', 'tpl-catch.mjs');
+  assert.ok(codesOf(exprBadCatch).includes('BARE_CATCH_NO_BINDING'), 'real catch inside template expression is audited');
+});
+
+test('globalThis counting uses identifier word boundaries on masked code only', () => {
+  const src = [
+    'const a = globalThis;',
+    'const b = myglobalThis + globalThisExtra + _globalThis;',
+    '// globalThis',
+    '/* globalThis */',
+    'const s = "globalThis";',
+    'const r = /globalThis/;',
+    'const t = `globalThis`;',
+  ].join('\n');
+  const res = auditSource(src, 'gt.mjs');
+  assert.deepEqual(res.globalThisRefs, [{ line: 1, column: 11 }]);
+  assert.equal(res.violationCount, 0);
+});
+
+test('mutation negatives: clean try/catch flips to violating when throw rethrow is replaced by fallback return', () => {
+  const clean = [
+    'export function loadThing() {',
+    '  try {',
+    '    return readRequired();',
+    '  } catch (err) {',
+    '    releaseHandle();',
+    '    throw err;',
+    '  }',
+    '}',
+  ].join('\n');
+
+  const cleanRes = auditSource(clean, 'clean.mjs');
+  assert.equal(cleanRes.violationCount, 0);
+  assert.deepEqual(cleanRes.violations, []);
+
+  const mutatedReturn = clean.replace('throw err;', 'return fallbackValue;');
+  assert.notEqual(mutatedReturn, clean, 'mutation actually changed source');
+  const mutRes1 = auditSource(mutatedReturn, 'mutated-return.mjs');
+  assert.ok(mutRes1.violationCount >= 1, 'return fallback mutation is caught');
+  assert.ok(codesOf(mutRes1).includes('CATCH_RETURN'));
+  assert.ok(codesOf(mutRes1).includes('NO_THROW_IN_CATCH'));
+  assert.ok(codesOf(mutRes1).includes('ENDS_WITHOUT_THROW'));
+
+  const mutatedBare = clean.replace('catch (err)', 'catch');
+  assert.notEqual(mutatedBare, clean);
+  const mutRes2 = auditSource(mutatedBare, 'mutated-bare.mjs');
+  assert.ok(codesOf(mutRes2).includes('BARE_CATCH_NO_BINDING'), 'dropping binding mutation is caught');
+
+  const mutatedSwallow = clean.replace('throw err;', 'console.log(err);');
+  assert.notEqual(mutatedSwallow, clean);
+  const mutRes3 = auditSource(mutatedSwallow, 'mutated-swallow.mjs');
+  assert.ok(codesOf(mutRes3).includes('NO_THROW_IN_CATCH'), 'swallow mutation is caught');
+
+  const stringDecoy = clean.replace('releaseHandle();', 'const note = "catch { return 1; }"; releaseHandle();');
+  assert.equal(auditSource(stringDecoy, 'string-decoy.mjs').violationCount, 0, 'string content mentioning catch is not flagged');
+});
+
+test('auditFiles reads fixture files, resolves rootDir, sorts deterministically and aggregates byCode/globalThisRefs', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'catch-audit-test-'));
+  t.after(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  fs.writeFileSync(path.join(tmp, 'b.mjs'), 'try { a(); } catch (e) { return 1; }\nconst x = globalThis;\n', 'utf8');
+  fs.writeFileSync(path.join(tmp, 'a.mjs'), 'try { a(); } catch {}\n', 'utf8');
+  fs.mkdirSync(path.join(tmp, 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(tmp, 'sub', 'c.js'), 'try { a(); } finally { b(); }\n', 'utf8');
+
+  const relFiles = ['sub/c.js', 'b.mjs', 'a.mjs'];
+  const res1 = auditFiles(relFiles, { rootDir: tmp });
+  const res2 = auditFiles(['a.mjs', 'b.mjs', 'sub/c.js'], { rootDir: tmp });
+
+  assert.equal(res1.filesScanned, 3);
+  assert.deepEqual(res1.violations, res2.violations, 'violation ordering is independent of input order');
+  assert.deepEqual(res1.byCode, res2.byCode);
+  assert.equal(res1.byCode.BARE_CATCH_NO_BINDING, 1);
+  assert.equal(res1.byCode.CATCH_RETURN, 1);
+  assert.equal(res1.violationCount, Object.values(res1.byCode).reduce((a, b) => a + b, 0));
+  assert.equal(res1.warnings.length, res1.warningCount);
+  assert.deepEqual(res1.globalThisRefs, [{ file: 'b.mjs', line: 2, column: 11 }]);
+  assert.equal(res1.violations[0].file, 'a.mjs', 'sorted by file first');
+
+  const absRes = auditFiles([path.join(tmp, 'a.mjs')]);
+  assert.equal(absRes.filesScanned, 1);
+  assert.ok(absRes.violationCount > 0);
+});
+
+test('real repository smoke check: auditFiles on 5 known src files completes fast with well-shaped report', () => {
+  const repoRootPath = decodeURIComponent(REPO_ROOT.pathname).replace(/^\/([A-Za-z]:)/, '$1');
+  const webhostDir = path.join(repoRootPath, 'src', 'air-webhost');
+  const candidates = fs.readdirSync(webhostDir)
+    .filter((name) => name.endsWith('.mjs'))
+    .sort()
+    .slice(0, 4)
+    .map((name) => path.posix.join('src/air-webhost', name));
+  candidates.push('src/air-web-boot/errors.mjs');
+  assert.equal(candidates.length, 5);
+
+  const t0 = performance.now();
+  const report = auditFiles(candidates, { rootDir: repoRootPath });
+  const elapsed = performance.now() - t0;
+
+  assert.ok(elapsed < 1000, `auditFiles on 5 repo files took ${elapsed.toFixed(1)}ms (<1000ms required)`);
+  assert.equal(report.filesScanned, 5);
+  assert.equal(typeof report.violationCount, 'number');
+  assert.ok(report.violationCount >= 0);
+  assert.equal(typeof report.warningCount, 'number');
+  assert.equal(Array.isArray(report.violations), true);
+  assert.equal(Array.isArray(report.warnings), true);
+  assert.equal(Array.isArray(report.globalThisRefs), true);
+  assert.equal(typeof report.byCode, 'object');
+  assert.equal(report.violations.length, report.violationCount);
+  assert.equal(Object.values(report.byCode).reduce((a, b) => a + b, 0), report.violationCount);
+  for (const ref of report.globalThisRefs) {
+    assert.equal(typeof ref.file, 'string');
+    assert.ok(Number.isInteger(ref.line) && ref.line >= 1);
+    assert.ok(Number.isInteger(ref.column) && ref.column >= 1);
+  }
+});
