@@ -1,7 +1,8 @@
 // M888: BOOTPRELINKREUSE — the t≈0 early parallel compile+link handle retains its
 // linked program and is reused at assembly time (never cancelled + relinked), so
 // renderer gets that exact WebGLProgram via takeProgram() + prelinkedOwnership.
-// Fallback fresh link runs only when no early handle exists; caller shader
+// M1142 (ADR-037): no fallback fresh link or sync compile exists — early warmup
+// acquisition/link failures fail closed with typed errors. Caller shader
 // options always win and untransferred retained programs are deleted once.
 
 import test from 'node:test';
@@ -215,38 +216,32 @@ test('prelink non-blocking: init and render skip overlay while link pending with
   assert.equal(rec.deletedPrograms.length, 1);
 });
 
-test('prelink early reuse: fresh fallback link starts at assembly only when early handle is null (early warm GL threw)', async () => {
+test('prelink early reuse fail-closed: early warm GL acquisition throw fails init with typed WEBGL2_UNAVAILABLE and no assembly fallback link', async () => {
   const gl = createMockGL2({});
   const rec = instrumentGl(gl);
-  const linkWarmGlCalls = [];
-  const origInstrumentedLink = gl.linkProgram;
   let warmGlCalls = 0;
-  gl.linkProgram = (p) => {
-    linkWarmGlCalls.push(warmGlCalls);
-    return origInstrumentedLink(p);
-  };
+  const injected = new Error('transient early WebGL2 acquisition failure');
 
   const boot = bootReal(gl, {}, {
     getSharedWebGL2: () => {
       warmGlCalls += 1;
-      if (warmGlCalls === 1) throw new Error('transient early WebGL2 acquisition failure');
-      return gl;
+      throw injected;
     },
   });
-  try {
-    await boot.init();
-    const renderer = boot.runtimeHandle.renderer;
-    assert.ok(warmGlCalls >= 2, `early GL attempt plus fallback GL acquisition happened (calls=${warmGlCalls})`);
-    assert.deepEqual(linkWarmGlCalls, [2], 'fallback parallel link posted exactly once after warmGl became available');
-    assert.equal(rec.programs.length, 1, 'exactly one program created by the fallback parallel link');
-    assert.equal(rec.linkCount, 1, 'renderer performed zero sync link');
-    assert.equal(renderer.program, rec.programs[0], 'renderer receives the fallback prelinked program');
-    assert.equal(renderer._ownsProgram, true);
-    assert.equal(rec.deletedPrograms.length, 0);
-  } finally {
-    boot.dispose();
-  }
-  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[0]).length, 1);
+  await assert.rejects(boot.init(), (err) => {
+    assert.equal(err.name, 'AirWebBootError');
+    assert.equal(err.code, 'AIR_WEB_BOOT_WEBGL2_UNAVAILABLE');
+    assert.equal(err.cause, injected);
+    return true;
+  });
+  assert.equal(warmGlCalls, 1, 'early WebGL2 acquisition attempted exactly once; never retried at assembly');
+  assert.equal(rec.programs.length, 0, 'zero programs created when early GL acquisition fails');
+  assert.equal(rec.linkCount, 0, 'zero linkProgram calls — no fallback compile/link');
+  assert.equal(rec.compiledSources.length, 0, 'zero shader compiles');
+  assert.equal(rec.deletedPrograms.length, 0);
+  boot.dispose();
+  boot.dispose();
+  assert.equal(rec.deletedPrograms.length, 0);
 });
 
 test('prelink early reuse: early link finishes then boot fails before assembly — cleanupResources deletes retained early program exactly once', async () => {
@@ -331,22 +326,20 @@ test('prelink early reuse: caller program/vertexShader/fragmentShader combinatio
   }
 });
 
-test('prelink early reuse: throwing early linkProgram fails open to sync compile once without assembly relink or double delete', async () => {
+test('prelink early reuse fail-closed: throwing early linkProgram fails init with typed error, deletes failed program once and never recompiles', async () => {
   const gl = createMockGL2({});
   const rec = instrumentGl(gl, { throwOnLinkNumber: 1 });
   const boot = bootReal(gl);
-  try {
-    await boot.init();
-    const renderer = boot.runtimeHandle.renderer;
-    assert.equal(rec.programs.length, 2, 'one failed early program plus the renderer synchronous program (no fallback parallel link)');
-    assert.equal(rec.linkCount, 2, 'linkProgram called once by failed early handle and once by renderer sync compile');
-    assert.equal(rec.linkEvents[1].program, renderer.program, 'second linkProgram was the renderer sync compile');
-    assert.equal(renderer.program, rec.programs[1], 'renderer uses its synchronously compiled program');
-    assert.equal(renderer._ownsProgram, true);
-    assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[0]).length, 1, 'failed early program deleted exactly once by parallel-link');
-  } finally {
-    boot.dispose();
-  }
-  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[0]).length, 1, 'no double delete of failed early program on dispose');
-  assert.equal(rec.deletedPrograms.filter((p) => p === rec.programs[1]).length, 1, 'renderer program deleted once on dispose');
+  await assert.rejects(boot.init(), (err) => {
+    assert.equal(err.name, 'AirWebBootError');
+    assert.equal(err.code, 'AIR_WEB_BOOT_ASSEMBLY_FAILED');
+    return true;
+  });
+  assert.equal(rec.programs.length, 1, 'only the failed early program exists — renderer never compiled a second program');
+  assert.equal(rec.linkCount, 1, 'linkProgram called only once by the failed early handle');
+  assert.equal(rec.compiledSources.length, 2, 'only the early VS+FS compiled; zero fallback shader compilation');
+  assert.deepEqual(rec.deletedPrograms, [rec.programs[0]], 'failed early program deleted exactly once');
+  boot.dispose();
+  boot.dispose();
+  assert.equal(rec.deletedPrograms.length, 1, 'no double delete of failed early program on dispose');
 });
