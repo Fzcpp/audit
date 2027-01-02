@@ -233,7 +233,7 @@ test('CSC P0-3 non-conic geometry helpers propagate ValueCoreAdapterError (backg
 // 2. Non-kernel input keeps the documented fail-safe contract
 // ---------------------------------------------------------------------------
 
-test('CSC P0-3 non-kernel hostile input still degrades without throwing', () => {
+test('CSC P0-3 non-kernel invalid input returns empty/null and hostile stops fail closed', () => {
   withProvider(realAdapter(), () => {
     assert.equal(conicProceduralParams(null), null);
     assert.equal(conicProceduralParams('conic'), null);
@@ -242,11 +242,15 @@ test('CSC P0-3 non-kernel hostile input still degrades without throwing', () => 
     assert.equal(conicParamsFromBackgroundImage('not-a-gradient').size, 0, 'invalid CSS text -> empty Map');
     assert.equal(conicParamsFromBackgroundImage('linear-gradient(red, blue)').size, 0, 'non-conic layer -> empty Map');
 
-    // Hostile gradient whose stops iterable throws a plain Error: the catch
-    // must still swallow the non-kernel error and return null.
+    // Hostile gradient whose stops iterable throws: fails closed with
+    // BackgroundGeometryError carrying the original cause.
     const hostileStops = [{ color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 }];
     hostileStops[Symbol.iterator] = () => { throw new Error('boom-iter'); };
-    assert.equal(conicProceduralParams({ type: 'conic', angle: 0, stops: hostileStops }), null);
+    assert.throws(
+      () => conicProceduralParams({ type: 'conic', angle: 0, stops: hostileStops }),
+      (err) => err && err.name === 'BackgroundGeometryError' && err.code === 'AIR_ASSEMBLY_BG_CONIC_FAILED'
+        && err.cause instanceof Error && err.cause.message === 'boom-iter',
+    );
   });
 
   // M162 VC3: the background geometry parsers have no JS fallback; an unbound
@@ -499,9 +503,12 @@ test('CSC P0-3 assembly collectBackgroundInfo rethrows ValueCoreAdapterError fro
       );
     });
 
-    // Non-kernel hostile layer list still degrades silently (no frame failure).
+    // Hostile layer type getter propagates its error (no silent drop); null/empty args stay inert.
     withProvider(realAdapter(), () => {
-      assert.doesNotThrow(() => collect({ nodeId: 1 }, null, [{ get type() { throw new Error('boom-type'); } }]));
+      assert.throws(
+        () => collect({ nodeId: 1 }, null, [{ get type() { throw new Error('boom-type'); } }]),
+        (err) => err instanceof Error && err.message === 'boom-type',
+      );
       assert.doesNotThrow(() => collect(null, null, layers));
       assert.doesNotThrow(() => collect(orb, null, null));
     });
@@ -554,14 +561,17 @@ test('CSC P0-3 wrapped renderer.drawPlan rethrows ValueCoreAdapterError from ret
       },
     );
 
-    // Non-kernel failure keeps the legacy fallback: the plain error is
-    // swallowed and the base draw proceeds with the original plan.
+    // Non-kernel failure also fails closed: applyKernelBackgroundGeometryToPlan
+    // wraps the plain error in BackgroundGeometryError and no fallback draw runs.
     const plain = new Error('non-kernel draw fault');
     const plainPlan = { ...captured };
     Object.defineProperty(plainPlan, 'backgroundLayers', { enumerable: true, get() { throw plain; } });
-    assert.doesNotThrow(() => {
-      handle.renderer.drawPlan(plainPlan, { buffer: new Float32Array(4000), instanceCount: 1 }, {});
-    }, 'non-kernel draw-boundary error still degrades');
+    assert.throws(
+      () => handle.renderer.drawPlan(plainPlan, { buffer: new Float32Array(4000), instanceCount: 1 }, {}),
+      (err) => err && err.name === 'BackgroundGeometryError' && err.code === 'AIR_ASSEMBLY_BG_KERNEL_GEOMETRY_FAILED'
+        && err.cause === plain,
+      'non-kernel draw-boundary error fails closed with cause',
+    );
 
     // The normal wrapper path still retiles/paints without throwing.
     const normalPacked = { buffer: new Float32Array(4000), instanceCount: 1 };

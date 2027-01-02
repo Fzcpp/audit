@@ -165,7 +165,19 @@ test('M974 adapter resolves var(--charge) stop tokens on the paintable conic cop
   assert.deepEqual(idle[0].gradient.stops.map((s) => s.offset), [0, 0], 'fallback token resolves when unset');
 });
 
-test('M974 adapter keeps the unsupported marker only for malformed conic and hostile layers', () => {
+function causeChainIncludes(err, text) {
+  for (let cur = err; cur; cur = cur.cause) {
+    if (typeof cur.message === 'string' && cur.message.includes(text)) return true;
+  }
+  return false;
+}
+
+function isAdapterFaultWithCause(text) {
+  return (err) => err && err.name === 'BackgroundLayerAdapterError'
+    && err.code === 'ERR_BACKGROUND_LAYER_ADAPTER' && causeChainIncludes(err, text);
+}
+
+test('M974 adapter keeps the unsupported marker for unreadable conic grammar and fails closed on hostile getters', () => {
   // No readable stops at all -> fail-closed marker (never paints linear).
   const empty = adaptBackgroundLayersForPaint([{ type: 'gradient', gradient: { type: 'conic', stops: [] } }]);
   assert.equal(empty[0].type, CONIC_PAINT_UNSUPPORTED_TYPE);
@@ -174,13 +186,11 @@ test('M974 adapter keeps the unsupported marker only for malformed conic and hos
   const noGradient = adaptBackgroundLayersForPaint([{ type: 'gradient', gradient: { kind: 'conic' } }]);
   assert.equal(noGradient[0].type, CONIC_PAINT_UNSUPPORTED_TYPE);
 
-  // Hostile layers still become markers and never throw.
+  // Hostile layer getters fail closed with BackgroundLayerAdapterError + cause.
   const hostileType = { get type() { throw new Error('boom-type'); } };
   const hostileGradient = { type: 'gradient', get gradient() { throw new Error('boom-gradient'); } };
-  for (const hostile of [hostileType, hostileGradient]) {
-    const adapted = adaptBackgroundLayersForPaint([hostile]);
-    assert.equal(adapted.length, 1);
-    assert.equal(adapted[0].type, CONIC_PAINT_UNSUPPORTED_TYPE);
+  for (const [hostile, causeText] of [[hostileType, 'boom-type'], [hostileGradient, 'boom-gradient']]) {
+    assert.throws(() => adaptBackgroundLayersForPaint([hostile]), isAdapterFaultWithCause(causeText));
   }
 
   // Non-conic identity is unchanged.
@@ -200,31 +210,36 @@ test('M974 adapter keeps the unsupported marker only for malformed conic and hos
   assert.equal(stamped[0].conicResolved, true);
 });
 
-test('M974 adapter never throws on hostile conic shapes and a conic ahead of a rewriting sibling converts too', () => {
-  // Throwing stops element: per-stop degradation keeps the layer paintable.
+test('M974 adapter fails closed on hostile conic traps and clean conics ahead of siblings still convert', () => {
+  // Throwing stops element: fails closed instead of degrading per stop.
   const stops = [];
   Object.defineProperty(stops, '0', {
     configurable: true,
     get() { throw new Error('boomstop'); },
   });
   stops[1] = { color: { r: 0, g: 0, b: 1, a: 1 }, position: '50%' };
-  const adapted = adaptBackgroundLayersForPaint([{ type: 'gradient', gradient: { type: 'conic', stops } }]);
-  assert.equal(adapted[0].type, 'gradient');
-  assert.equal(adapted[0].gradient.stops.length, 2);
-  assert.deepEqual(adapted[0].gradient.stops[1].color, [0, 0, 1, 1]);
+  assert.throws(
+    () => adaptBackgroundLayersForPaint([{ type: 'gradient', gradient: { type: 'conic', stops } }]),
+    isAdapterFaultWithCause('boomstop'),
+  );
 
-  // A readable conic before a hostile index still converts (index kept).
+  // Throwing layer index in a multi-layer array fails closed for the whole call.
   const hostileIndex = [];
   hostileIndex[0] = conicLayer();
   Object.defineProperty(hostileIndex, '1', {
     configurable: true,
     get() { throw new Error('boom-index'); },
   });
-  const mixed = adaptBackgroundLayersForPaint(hostileIndex);
-  assert.equal(mixed.length, 2);
-  assert.equal(mixed[0].type, 'gradient', 'prior conic converted, not carried through raw');
-  assert.equal(mixed[0].gradient.kind, 'conic');
-  assert.deepEqual(mixed[1], { type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
+  assert.throws(() => adaptBackgroundLayersForPaint(hostileIndex), isAdapterFaultWithCause('boom-index'));
+
+  // Clean sibling list still converts the conic layer in place.
+  const cleanMixed = adaptBackgroundLayersForPaint([
+    conicLayer(),
+    { type: 'gradient', gradient: { type: 'linear', stops: [] } },
+  ]);
+  assert.equal(cleanMixed.length, 2);
+  assert.equal(cleanMixed[0].type, 'gradient');
+  assert.equal(cleanMixed[0].gradient.kind, 'conic');
 
   // Box-extras alias path converts the same way and drops the alias.
   const extras = { background_layers: [conicLayer()] };
@@ -370,15 +385,18 @@ test('M974 applyBackgroundGeometryToPlan honors an `at` center and drops unresol
   assert.equal(layer.reason, 'conic-unresolved');
   assert.equal(layer.itemCount, 0);
 
-  // Hostile inputs never throw.
+  // Null input is inert; hostile item getters fail closed with BackgroundGeometryError + cause chain.
   assert.equal(applyBackgroundGeometryToPlan(null, null).changed, false);
   const hostilePlan = fakeLinearConicPlan();
   Object.defineProperty(hostilePlan.items[0], 'gradient', {
     configurable: true,
     get() { throw new Error('boom-gradient'); },
   });
-  const hostile = applyBackgroundGeometryToPlan(hostilePlan, info);
-  assert.equal(hostile.plan.items.length, 0, 'hostile item drops to metadata-only instead of throwing');
+  assert.throws(
+    () => applyBackgroundGeometryToPlan(hostilePlan, info),
+    (err) => err && err.name === 'BackgroundGeometryError' && err.code === 'AIR_ASSEMBLY_BG_GEOMETRY_FAILED'
+      && causeChainIncludes(err, 'boom-gradient'),
+  );
 });
 
 // ---------------------------------------------------------------------------

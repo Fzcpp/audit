@@ -10,6 +10,7 @@ import {
 } from '../../src/air-assembly/font-engine.mjs';
 import { layoutText as rawLayoutText, applyTextTransform } from '../../src/air-font/text-layout.mjs';
 import { TEXT_TRANSFORM } from '../../src/air-contracts/style-contract.mjs';
+import { buildTestTtf } from './helpers.mjs';
 
 const TEXT = 'alpha beta gamma';
 
@@ -148,15 +149,33 @@ test('M952 wordSpacing default/0 unchanged and numeric string / px / em / % / ne
   }
 });
 
-test('M952 hostile style records with throwing getters, ownKeys traps, Symbol/valueOf traps never throw in measureText/layoutText', () => {
+function causeChainIncludes(err, text) {
+  for (let cur = err; cur; cur = cur.cause) {
+    if (typeof cur.message === 'string' && cur.message.includes(text)) return true;
+  }
+  return false;
+}
+
+function isInvalidOptionsCause(text) {
+  return (err) => err && err.name === 'AirAssemblyError' && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS' && causeChainIncludes(err, text);
+}
+
+test('M952 hostile style records with throwing getters, ownKeys traps, Symbol/valueOf traps fail closed in measureText/layoutText', () => {
   const engine = createEngine();
   try {
+    const descriptorReadKeys = new Set([
+      'font', 'fontSize', 'family', 'fontFamily', 'fontFamilyList', 'familyList',
+      'fontFamilyCss', 'familyCss', 'fontFamilyName', 'sizePx', 'fontSizePx',
+      'weight', 'fontWeight', 'style', 'fontStyle', 'lineHeightPx', 'lineHeight',
+    ]);
+    const measureOnlyReadKeys = new Set(['letterSpacing', 'wordSpacing', 'whiteSpace', 'textAlign', 'textTransform', 'maxWidth']);
     const hostileKeys = [
       'fontFamily', 'fontFamilyList', 'familyList', 'fontFamilyCss', 'familyCss', 'family',
       'fontFamilyName', 'fontFamilyStrId', 'fontSize', 'fontSizePx', 'sizePx', 'fontWeight',
       'weight', 'style', 'lineHeight', 'letterSpacing', 'wordSpacing', 'whiteSpace', 'textAlign',
       'textTransform', 'text', 'maxWidth', 'metricsProvider',
     ];
+    const cleanMeasure = engine.measureText(TEXT, { fontSize: 20, lineHeight: 24, wordSpacing: 3 });
     for (const badKey of hostileKeys) {
       const target = { fontSize: 20, lineHeight: 24, wordSpacing: 3, text: TEXT };
       const hostile = new Proxy(target, {
@@ -171,9 +190,18 @@ test('M952 hostile style records with throwing getters, ownKeys traps, Symbol/va
           throw new Error('hostile getOwnPropertyDescriptor trap');
         },
       });
-      assert.doesNotThrow(() => engine.measureText(TEXT, hostile, hostile), `measureText with throwing ${badKey} / ownKeys`);
-      assert.doesNotThrow(() => engine.layoutText(hostile), `layoutText with throwing ${badKey} / ownKeys`);
-      assert.doesNotThrow(() => engine.layoutText({ text: TEXT, font: hostile, style: hostile }), `layoutText nested font/style ${badKey}`);
+      if (descriptorReadKeys.has(badKey) || measureOnlyReadKeys.has(badKey)) {
+        assert.throws(() => engine.measureText(TEXT, hostile, hostile), isInvalidOptionsCause(`hostile getter ${badKey}`), `measureText with throwing ${badKey}`);
+      } else {
+        assert.deepEqual(engine.measureText(TEXT, hostile, hostile), cleanMeasure, `measureText never reads ${badKey}`);
+      }
+      assert.throws(() => engine.layoutText(hostile), isInvalidOptionsCause('hostile ownKeys trap'), `layoutText with throwing ownKeys (${badKey})`);
+      if (descriptorReadKeys.has(badKey) || badKey === 'wordSpacing') {
+        assert.throws(() => engine.layoutText({ text: TEXT, font: hostile, style: hostile }), isInvalidOptionsCause(`hostile getter ${badKey}`), `layoutText nested font/style ${badKey}`);
+      } else {
+        const nested = engine.layoutText({ text: TEXT, font: hostile, style: hostile });
+        assert.ok(Number.isFinite(nested.width) && nested.width > 0, `layoutText nested never reads ${badKey}`);
+      }
     }
 
     const proxyNoTrapThrow = new Proxy({}, {
@@ -187,9 +215,8 @@ test('M952 hostile style records with throwing getters, ownKeys traps, Symbol/va
         return { enumerable: true, configurable: true };
       },
     });
-    const mFallback = engine.measureText(TEXT, proxyNoTrapThrow, proxyNoTrapThrow);
-    assert.equal(mFallback.width, 178, 'all-throwing getters fall back to default wordSpacing=0 width');
-    assert.doesNotThrow(() => engine.layoutText(proxyNoTrapThrow));
+    assert.throws(() => engine.measureText(TEXT, proxyNoTrapThrow, proxyNoTrapThrow), isInvalidOptionsCause('every getter throws'));
+    assert.throws(() => engine.layoutText(proxyNoTrapThrow), isInvalidOptionsCause('every getter throws'));
 
     const symbolTrap = {
       [Symbol.toPrimitive]() {
@@ -202,13 +229,23 @@ test('M952 hostile style records with throwing getters, ownKeys traps, Symbol/va
         throw new Error('toString trap');
       },
     };
-    assert.doesNotThrow(() => engine.measureText(symbolTrap, { fontSize: 20, wordSpacing: symbolTrap, letterSpacing: symbolTrap, lineHeight: symbolTrap }, { maxWidth: symbolTrap }));
-    assert.doesNotThrow(() => engine.layoutText({ text: symbolTrap, font: { sizePx: 20 }, wordSpacing: symbolTrap, letterSpacing: symbolTrap, lineHeightPx: symbolTrap }));
+    assert.throws(
+      () => engine.measureText(symbolTrap, { fontSize: 20, wordSpacing: symbolTrap, letterSpacing: symbolTrap, lineHeight: symbolTrap }, { maxWidth: symbolTrap }),
+      isInvalidOptionsCause('Symbol.toPrimitive trap'),
+    );
+    assert.throws(
+      () => engine.measureText(TEXT, { fontSize: 20, letterSpacing: symbolTrap, lineHeight: 24 }),
+      isInvalidOptionsCause('Symbol.toPrimitive trap'),
+    );
+    assert.throws(
+      () => engine.layoutText({ text: symbolTrap, font: { sizePx: 20 }, wordSpacing: symbolTrap, letterSpacing: symbolTrap, lineHeightPx: symbolTrap }),
+      isInvalidOptionsCause('Symbol.toPrimitive trap'),
+    );
 
     const revocable = Proxy.revocable({ fontSize: 20, wordSpacing: 3 }, {});
     revocable.revoke();
-    assert.doesNotThrow(() => engine.measureText(TEXT, revocable.proxy, revocable.proxy));
-    assert.doesNotThrow(() => engine.layoutText(revocable.proxy));
+    assert.throws(() => engine.measureText(TEXT, revocable.proxy, revocable.proxy), isInvalidOptionsCause('revoked'));
+    assert.throws(() => engine.layoutText(revocable.proxy), isInvalidOptionsCause('revoked'));
   } finally {
     engine.dispose();
   }
@@ -298,14 +335,14 @@ test('M952 textTransform is applied exactly once inside air-font text-layout and
   }
 });
 
-test('M952 review r1 P2-1: hostile fontFamilyList/familyList Proxy length/element/iterator traps never escape measureText/layoutText', () => {
+test('M952 review r1 P2-1: fontFamilyList/familyList Proxy traps fail closed on indexed reads and skip unused iterator', () => {
   const engine = createEngine();
   const multiEngine = createAssemblyFontEngine({
     shaper: createStubShaper(),
     fontFamily: 'TestSans',
     fontFaces: [
-      { family: 'TestSans', bytes: new Uint8Array([1, 2, 3, 4]) },
-      { family: 'FallbackSans', bytes: new Uint8Array([5, 6, 7, 8]) },
+      { family: 'TestSans', bytes: buildTestTtf({ codePoints: [32, 97, 98], advances: [500, 600, 600] }), weight: 400 },
+      { family: 'FallbackSans', bytes: buildTestTtf({ codePoints: [32, 97, 98], advances: [500, 600, 600] }), weight: 400 },
     ],
     fontFamilies: ['FallbackSans'],
     defaultFontSizePx: 20,
@@ -339,30 +376,39 @@ test('M952 review r1 P2-1: hostile fontFamilyList/familyList Proxy length/elemen
     });
 
     const defaultFamilyBaseline = engine.measureText('a b', { fontFamily: 'TestSans', fontSize: 20 });
-    const familyFallbackBaseline = engine.measureText('a b', { fontFamily: 'FallbackSans', fontSize: 20 });
 
     for (const [label, arrProxy] of [
       ['length get trap', throwingLengthProxy],
       ['Symbol.iterator trap', throwingIteratorProxy],
       ['element get trap', throwingElementProxy],
     ]) {
+      const causeText = label === 'length get trap' ? 'proxy length trap'
+        : label === 'element get trap' ? 'proxy element trap' : null;
+
       for (const field of ['fontFamilyList', 'familyList']) {
         const style = { [field]: arrProxy, fontFamily: 'FallbackSans', fontSize: 20, lineHeight: 24, whiteSpace: 'nowrap' };
-        let measured;
-        assert.doesNotThrow(() => { measured = engine.measureText('a b', style); }, `measureText ${field} ${label}`);
-        assert.doesNotThrow(() => engine.layoutText({ text: 'a b', font: style }), `layoutText font ${field} ${label}`);
-        assert.doesNotThrow(() => engine.layoutText({ text: 'a b', style }), `layoutText style ${field} ${label}`);
-        assert.doesNotThrow(() => multiEngine.measureText('a b', style), `multi-face measureText ${field} ${label}`);
-        assert.doesNotThrow(() => multiEngine.layoutText({ text: 'a b', font: style }), `multi-face layoutText ${field} ${label}`);
-        assert.doesNotThrow(() => fontDescriptorFromStyle(style, 'TestSans', 20), `fontDescriptorFromStyle ${field} ${label}`);
-        assert.doesNotThrow(() => parseFamilyListInput(arrProxy), `parseFamilyListInput ${label}`);
-        assert.doesNotThrow(() => firstFontFamilyName(arrProxy), `firstFontFamilyName ${label}`);
-        assert.doesNotThrow(() => normalizeFontFamily(arrProxy, 'TestSans'), `normalizeFontFamily ${label}`);
-
-        if (label === 'element get trap') {
-          assert.equal(measured.width, familyFallbackBaseline.width, `${field} ${label}: falls through to explicit fontFamily='FallbackSans'`);
+        if (causeText === null) {
+          // Readers index arrays by position rather than iterating, so an unused Symbol.iterator trap never fires.
+          const measured = engine.measureText('a b', style);
+          assert.ok(Number.isFinite(measured.width) && measured.width > 0, `measureText ${field} ${label}`);
+          assert.doesNotThrow(() => engine.layoutText({ text: 'a b', font: style }), `layoutText font ${field} ${label}`);
+          assert.doesNotThrow(() => engine.layoutText({ text: 'a b', style }), `layoutText style ${field} ${label}`);
+          assert.doesNotThrow(() => multiEngine.measureText('a b', style), `multi-face measureText ${field} ${label}`);
+          assert.doesNotThrow(() => multiEngine.layoutText({ text: 'a b', font: style }), `multi-face layoutText ${field} ${label}`);
+          assert.doesNotThrow(() => fontDescriptorFromStyle(style, 'TestSans', 20), `fontDescriptorFromStyle ${field} ${label}`);
+          assert.deepEqual(parseFamilyListInput(arrProxy), { names: ['TestSans'], css: 'TestSans' });
+          assert.equal(firstFontFamilyName(arrProxy), 'TestSans');
+          assert.equal(normalizeFontFamily(arrProxy, 'TestSans'), 'TestSans');
         } else {
-          assert.equal(measured.width, defaultFamilyBaseline.width, `${field} ${label}: throwing length/iterator does not override explicit fontFamily`);
+          assert.throws(() => engine.measureText('a b', style), isInvalidOptionsCause(causeText), `measureText ${field} ${label}`);
+          assert.throws(() => engine.layoutText({ text: 'a b', font: style }), isInvalidOptionsCause(causeText), `layoutText font ${field} ${label}`);
+          assert.throws(() => engine.layoutText({ text: 'a b', style }), isInvalidOptionsCause(causeText), `layoutText style ${field} ${label}`);
+          assert.throws(() => multiEngine.measureText('a b', style), isInvalidOptionsCause(causeText), `multi-face measureText ${field} ${label}`);
+          assert.throws(() => multiEngine.layoutText({ text: 'a b', font: style }), isInvalidOptionsCause(causeText), `multi-face layoutText ${field} ${label}`);
+          assert.throws(() => fontDescriptorFromStyle(style, 'TestSans', 20), isInvalidOptionsCause(causeText), `fontDescriptorFromStyle ${field} ${label}`);
+          assert.throws(() => parseFamilyListInput(arrProxy), isInvalidOptionsCause(causeText), `parseFamilyListInput ${label}`);
+          assert.throws(() => firstFontFamilyName(arrProxy), (err) => causeChainIncludes(err, causeText), `firstFontFamilyName ${label}`);
+          assert.throws(() => normalizeFontFamily(arrProxy, 'TestSans'), (err) => causeChainIncludes(err, causeText), `normalizeFontFamily ${label}`);
         }
       }
       const bothFields = {
@@ -373,8 +419,13 @@ test('M952 review r1 P2-1: hostile fontFamilyList/familyList Proxy length/elemen
         lineHeight: 24,
         whiteSpace: 'nowrap',
       };
-      assert.doesNotThrow(() => engine.measureText('a b', bothFields), `both list fields hostile (${label})`);
-      assert.doesNotThrow(() => engine.layoutText({ text: 'a b', font: bothFields }), `layoutText both list fields hostile (${label})`);
+      if (causeText === null) {
+        assert.equal(engine.measureText('a b', bothFields).width, defaultFamilyBaseline.width, `both list fields iterator trap unused (${label})`);
+        assert.doesNotThrow(() => engine.layoutText({ text: 'a b', font: bothFields }), `layoutText both list fields (${label})`);
+      } else {
+        assert.throws(() => engine.measureText('a b', bothFields), isInvalidOptionsCause(causeText), `both list fields hostile (${label})`);
+        assert.throws(() => engine.layoutText({ text: 'a b', font: bothFields }), isInvalidOptionsCause(causeText), `layoutText both list fields hostile (${label})`);
+      }
     }
 
     const validList = engine.measureText('a b', { fontFamilyList: ['TestSans', 'FallbackSans'], fontSize: 20 });
@@ -412,7 +463,7 @@ test('M952 review r1 P2-2: own enumerable "__proto__" key is copied as an own da
     assert.equal(Object.getPrototypeOf(Object.prototype), null, 'global Object.prototype unpolluted');
     assert.equal({}.wordSpacing, undefined, 'global Object.prototype has no wordSpacing');
 
-    const protoProxy = new Proxy({}, {
+    const strictProtoProxy = new Proxy({}, {
       ownKeys() {
         return ['__proto__', 'wordSpacing', 'fontSize'];
       },
@@ -427,6 +478,23 @@ test('M952 review r1 P2-2: own enumerable "__proto__" key is copied as an own da
         throw new Error(`unexpected get ${String(key)}`);
       },
     });
+    assert.throws(() => engine.measureText('a b', strictProtoProxy), isInvalidOptionsCause('unexpected get font'));
+
+    const protoProxy = new Proxy({}, {
+      ownKeys() {
+        return ['__proto__', 'wordSpacing', 'fontSize'];
+      },
+      getOwnPropertyDescriptor(_t, key) {
+        if (key === '__proto__' || key === 'wordSpacing' || key === 'fontSize') return { enumerable: true, configurable: true };
+        return undefined;
+      },
+      get(_t, key) {
+        if (key === '__proto__') return { wordSpacing: 99, fontSize: 99 };
+        if (key === 'wordSpacing') return 3;
+        if (key === 'fontSize') return 20;
+        return undefined;
+      },
+    });
     assert.equal(engine.measureText('a b', protoProxy).width, 32, 'own wordSpacing=3 on Proxy is honored (29 + 3px on 1 space) while __proto__ object is inert');
 
     assert.equal(fontDescriptorFromStyle(protoStyle).sizePx, 20, 'direct fontDescriptorFromStyle call with __proto__ key uses own fontSize');
@@ -435,7 +503,7 @@ test('M952 review r1 P2-2: own enumerable "__proto__" key is copied as an own da
   }
 });
 
-test('M952 review r2 P2: revoked Proxy arrays in fontFamilyList/familyList never throw via Array.isArray', () => {
+test('M952 review r2 P2: revoked Proxy arrays in fontFamilyList/familyList fail closed on Array.isArray TypeError', () => {
   const engine = createEngine();
   const multiEngine = createAssemblyFontEngine({
     shaper: createStubShaper(),
@@ -447,6 +515,7 @@ test('M952 review r2 P2: revoked Proxy arrays in fontFamilyList/familyList never
     fontFamilies: ['FallbackSans'],
     defaultFontSizePx: 20,
   });
+  const isRevokedTypeError = (err) => err instanceof TypeError && causeChainIncludes(err, 'revoked');
   try {
     const baseline = engine.measureText('a b', { fontFamily: 'TestSans', fontSize: 20, lineHeight: 24, whiteSpace: 'nowrap' });
     assert.equal(baseline.width, 29);
@@ -458,41 +527,27 @@ test('M952 review r2 P2: revoked Proxy arrays in fontFamilyList/familyList never
     ]) {
       const revoked = makeRevoked();
 
-      let parsed;
-      assert.doesNotThrow(() => { parsed = parseFamilyListInput(revoked); }, 'parseFamilyListInput(revokedProxyArray) never throws');
-      assert.equal(parsed, null);
-
-      let firstName;
-      assert.doesNotThrow(() => { firstName = firstFontFamilyName(revoked); }, 'firstFontFamilyName(revokedProxyArray) never throws');
-      assert.equal(firstName, '');
-
-      assert.equal(normalizeFontFamily(revoked, 'TestSans'), 'TestSans');
-      assert.equal(normalizeFontFamily(revoked), 'font');
+      assert.throws(() => parseFamilyListInput(revoked), isRevokedTypeError, 'parseFamilyListInput(revokedProxyArray) throws TypeError');
+      assert.throws(() => firstFontFamilyName(revoked), isRevokedTypeError, 'firstFontFamilyName(revokedProxyArray) throws TypeError');
+      assert.throws(() => normalizeFontFamily(revoked, 'TestSans'), isRevokedTypeError);
+      assert.throws(() => normalizeFontFamily(revoked), isRevokedTypeError);
 
       for (const field of ['fontFamilyList', 'familyList']) {
         const style = { [field]: revoked, fontFamily: 'FallbackSans', fontSize: 20, lineHeight: 24, whiteSpace: 'nowrap' };
-        const expectedFallback = engine.measureText('a b', { fontFamily: 'FallbackSans', fontSize: 20, lineHeight: 24, whiteSpace: 'nowrap' });
-
-        let measured;
-        assert.doesNotThrow(() => { measured = engine.measureText('a b', style); }, `measureText ${field} revoked Proxy array never throws`);
-        assert.equal(measured.width, expectedFallback.width, `${field} revoked Proxy array falls through to explicit fontFamily`);
-
-        assert.doesNotThrow(() => { engine.layoutText({ text: 'a b', font: style }); }, `layoutText font ${field} revoked Proxy array never throws`);
-        assert.doesNotThrow(() => { engine.layoutText({ text: 'a b', style }); }, `layoutText style ${field} revoked Proxy array never throws`);
-        assert.doesNotThrow(() => { engine.measureText('a b', { [field]: revoked, fontSize: 20 }); }, `measureText ${field} revoked without fontFamily never throws`);
-        assert.doesNotThrow(() => { fontDescriptorFromStyle(style, 'TestSans', 20); }, `fontDescriptorFromStyle ${field} revoked never throws`);
-        assert.doesNotThrow(() => { multiEngine.measureText('a b', style); }, `multi-face measureText ${field} revoked never throws`);
-        assert.doesNotThrow(() => { multiEngine.layoutText({ text: 'a b', font: style }); }, `multi-face layoutText font ${field} revoked never throws`);
-        assert.doesNotThrow(() => { multiEngine.resolveFaceSpec(style); }, `multi-face resolveFaceSpec ${field} revoked never throws`);
-        assert.doesNotThrow(() => { multiEngine.resolveRasterFont(style, 97); }, `multi-face resolveRasterFont ${field} revoked never throws`);
-
-        const descriptor = fontDescriptorFromStyle({ [field]: revoked, fontSize: 20 }, 'TestSans', 20);
-        assert.equal(descriptor.family, 'TestSans', `${field} revoked falls back to defaultFamily`);
-        assert.equal(descriptor.sizePx, 20);
+        assert.throws(() => engine.measureText('a b', style), isInvalidOptionsCause('revoked'), `measureText ${field} revoked fails closed`);
+        assert.throws(() => engine.layoutText({ text: 'a b', font: style }), isInvalidOptionsCause('revoked'), `layoutText font ${field} revoked fails closed`);
+        assert.throws(() => engine.layoutText({ text: 'a b', style }), isInvalidOptionsCause('revoked'), `layoutText style ${field} revoked fails closed`);
+        assert.throws(() => engine.measureText('a b', { [field]: revoked, fontSize: 20 }), isInvalidOptionsCause('revoked'), `measureText ${field} revoked without fontFamily fails closed`);
+        assert.throws(() => fontDescriptorFromStyle(style, 'TestSans', 20), isInvalidOptionsCause('revoked'), `fontDescriptorFromStyle ${field} revoked fails closed`);
+        assert.throws(() => multiEngine.measureText('a b', style), isInvalidOptionsCause('revoked'), `multi-face measureText ${field} revoked fails closed`);
+        assert.throws(() => multiEngine.layoutText({ text: 'a b', font: style }), isInvalidOptionsCause('revoked'), `multi-face layoutText font ${field} revoked fails closed`);
+        assert.throws(() => multiEngine.resolveFaceSpec(style), isInvalidOptionsCause('revoked'), `multi-face resolveFaceSpec ${field} revoked fails closed`);
+        assert.throws(() => multiEngine.resolveRasterFont(style, 97), isInvalidOptionsCause('revoked'), `multi-face resolveRasterFont ${field} revoked fails closed`);
+        assert.throws(() => fontDescriptorFromStyle({ [field]: revoked, fontSize: 20 }, 'TestSans', 20), isInvalidOptionsCause('revoked'), `${field} revoked fails closed instead of defaultFamily`);
       }
 
       const bothRevoked = { fontFamilyList: revoked, familyList: makeRevoked(), fontFamily: 'TestSans', fontSize: 20, lineHeight: 24, whiteSpace: 'nowrap' };
-      assert.equal(engine.measureText('a b', bothRevoked).width, baseline.width, 'both fontFamilyList and familyList revoked falls back to fontFamily');
+      assert.throws(() => engine.measureText('a b', bothRevoked), isInvalidOptionsCause('revoked'), 'both fontFamilyList and familyList revoked fail closed');
     }
 
     const liveRevocable = Proxy.revocable(['FallbackSans', 'TestSans'], {});
@@ -502,8 +557,8 @@ test('M952 review r2 P2: revoked Proxy arrays in fontFamilyList/familyList never
     }, 'non-revoked Proxy array still parses normally');
     assert.equal(firstFontFamilyName(liveRevocable.proxy), 'FallbackSans');
     liveRevocable.revoke();
-    assert.equal(parseFamilyListInput(liveRevocable.proxy), null, 'same Proxy array after revoke returns null cleanly');
-    assert.equal(firstFontFamilyName(liveRevocable.proxy), '', 'same Proxy array after revoke returns empty first name cleanly');
+    assert.throws(() => parseFamilyListInput(liveRevocable.proxy), isRevokedTypeError, 'same Proxy array after revoke throws TypeError');
+    assert.throws(() => firstFontFamilyName(liveRevocable.proxy), isRevokedTypeError, 'same Proxy array firstFontFamilyName after revoke throws TypeError');
   } finally {
     engine.dispose();
     multiEngine.dispose();

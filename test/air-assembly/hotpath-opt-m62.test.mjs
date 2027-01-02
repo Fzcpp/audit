@@ -202,10 +202,16 @@ test('m62 font-engine safeNumber coercion stays identical (sizes, weights, hosti
   // String default size still coerces through positiveNumber/safeNumber.
   assert.equal(fontDescriptorFromStyle({ fontFamily: 'Arial' }, 'font', '20').sizePx, 20);
   assert.equal(fontDescriptorFromStyle({ fontFamily: 'Arial', sizePx: { valueOf: () => 20 } }, 'font', 16).sizePx, 20);
-  assert.equal(
-    fontDescriptorFromStyle({ fontFamily: 'Arial', sizePx: trapValueOf }, 'font', 16).sizePx,
-    16,
-    'throwing valueOf degrades to the fallback, as before',
+  assert.throws(
+    () => fontDescriptorFromStyle({ fontFamily: 'Arial', sizePx: trapValueOf }, 'font', 16),
+    (err) => {
+      assert.equal(err.name, 'AirAssemblyError');
+      assert.equal(err.code, 'AIR_ASSEMBLY_INVALID_OPTIONS');
+      assert.ok(err.cause instanceof Error);
+      assert.equal(err.cause.message, 'trap');
+      return true;
+    },
+    'throwing valueOf fails closed with AirAssemblyError carrying cause',
   );
   // Boolean fontSize coerces to 1 through Number() (positiveNumber accepts
   // it verbatim) — historical behavior, pinned so a typeof gate can never
