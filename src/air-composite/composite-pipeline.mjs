@@ -114,12 +114,14 @@ import {
   collectBackdropBlurItems,
   extractBackdropSegmentItems,
   resolveSnapshotSegmentItems,
+  isBackdropBlurItem,
   BACKDROP_BLUR_ERROR_CODES,
 } from './backdrop-blur-pass.mjs';
 import {
   createElementFilterPass,
   collectFilterItems,
   extractFilterSegmentItems,
+  isElementFilterItem,
   ELEMENT_FILTER_ERROR_CODES,
 } from './filter-exec.mjs';
 import {
@@ -255,11 +257,91 @@ function segmentEntryItem(entry) {
   return entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry;
 }
 
-function mapSegmentItems(segEntries) {
-  const out = new Array(segEntries.length);
-  for (let i = 0; i < segEntries.length; i += 1) out[i] = segmentEntryItem(segEntries[i]);
+function countTruthySegmentItems(segEntries) {
+  let count = 0;
+  for (let i = 0; i < segEntries.length; i += 1) {
+    if (segmentEntryItem(segEntries[i])) count += 1;
+  }
+  return count;
+}
+
+function collectTruthySegmentItems(segEntries) {
+  const out = [];
+  for (let i = 0; i < segEntries.length; i += 1) {
+    const item = segmentEntryItem(segEntries[i]);
+    if (item) out.push(item);
+  }
   return out;
 }
+
+function countListItems(list, predicate) {
+  let count = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    if (predicate(list[i])) count += 1;
+  }
+  return count;
+}
+
+function countPlanBackdropItems(planLike) {
+  if (Array.isArray(planLike)) return countListItems(planLike, isBackdropBlurItem);
+  if (typeof planLike === 'object') {
+    const items = planLike.items;
+    if (items !== undefined && items !== null) {
+      if (Array.isArray(items)) return countListItems(items, isBackdropBlurItem);
+      return collectBackdropBlurItems(planLike).length;
+    }
+    const blurs = planLike.backdropBlurs;
+    if (blurs !== undefined && blurs !== null && Array.isArray(blurs)) {
+      return countListItems(blurs, isBackdropBlurItem);
+    }
+  }
+  return collectBackdropBlurItems(planLike).length;
+}
+
+function countPlanFilterItems(planLike) {
+  if (Array.isArray(planLike)) return countListItems(planLike, isElementFilterItem);
+  if (typeof planLike === 'object') {
+    const items = planLike.items;
+    if (items !== undefined && items !== null) {
+      if (Array.isArray(items)) return countListItems(items, isElementFilterItem);
+      return collectFilterItems(planLike).length;
+    }
+    const filters = planLike.filters;
+    if (filters !== undefined && filters !== null && Array.isArray(filters)) {
+      return countListItems(filters, isElementFilterItem);
+    }
+  }
+  return collectFilterItems(planLike).length;
+}
+
+function compareGroupNodes(a, b) {
+  return (a.start - b.start) || (b.end - a.end) || (a.index - b.index);
+}
+
+function collectPlanFilterBareItems(planSource) {
+  let list = null;
+  if (Array.isArray(planSource)) {
+    list = planSource;
+  } else if (planSource.items !== undefined && planSource.items !== null) {
+    if (Array.isArray(planSource.items)) list = planSource.items;
+  } else if (planSource.filters !== undefined && planSource.filters !== null) {
+    if (Array.isArray(planSource.filters)) list = planSource.filters;
+  }
+  if (list === null) {
+    const collected = collectFilterItems(planSource);
+    const fallback = new Array(collected.length);
+    for (let i = 0; i < collected.length; i += 1) fallback[i] = collected[i].item;
+    return fallback;
+  }
+  const out = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i];
+    if (item !== null && item !== undefined && isElementFilterItem(item)) out.push(item);
+  }
+  return out;
+}
+
+const NO_LAYERS = Object.freeze([]);
 
 const GROUP_DRAW_SKIP_ROLES = new Set([
   'group-open', 'group-close', 'backdrop-blur', 'filter', 'FILTER_FILTER',
@@ -948,8 +1030,9 @@ export function createCompositePipeline(options = {}) {
   }
 
   function runPhase(phase, exec, rawCtx, planLike, packed) {
-    const phaseLayers = layersByPhase.get(phase) || [];
-    for (const layer of phaseLayers) {
+    const phaseLayers = layersByPhase.get(phase) || NO_LAYERS;
+    for (let li = 0; li < phaseLayers.length; li += 1) {
+      const layer = phaseLayers[li];
       exec.stage = 'layer';
       exec.phase = phase;
       exec.layer = layer;
@@ -1068,14 +1151,13 @@ export function createCompositePipeline(options = {}) {
     return blurs.map((item) => ({ itemIndex: item && Number.isInteger(item.itemIndex) ? item.itemIndex : undefined, item }));
   }
 
-  function runBackdrop(exec, rawCtx, planLike, packed, callOpts, precomputed = null) {
+  function runBackdrop(exec, rawCtx, planLike, packed, callOpts, precomputedSeg = undefined) {
     exec.stage = 'backdrop-blur';
     exec.phase = 'backdrop-blur';
     const backdropCtx = { plan: planLike, packed, timestamp: exec.timestamp };
-    const segEntries = precomputed !== null ? precomputed.segEntries : segmentEntries(rawCtx, callOpts);
+    const segEntries = precomputedSeg !== undefined ? precomputedSeg : segmentEntries(rawCtx, callOpts);
     if (segEntries !== null) {
       backdropCtx.backdropItems = segEntries;
-      backdropCtx.backdropBlurs = precomputed !== null ? precomputed.segBlurs : mapSegmentItems(segEntries);
     }
     if (exec.viewport !== null && exec.viewport !== undefined) backdropCtx.viewport = exec.viewport;
     if (rawCtx.targetFramebuffer !== undefined) backdropCtx.targetFramebuffer = rawCtx.targetFramebuffer;
@@ -1165,7 +1247,7 @@ export function createCompositePipeline(options = {}) {
     return null;
   }
 
-  function runFilter(exec, rawCtx, planLike, packed, callOpts, precomputed = null) {
+  function runFilter(exec, rawCtx, planLike, packed, callOpts, precomputedSeg = undefined) {
     exec.stage = 'element-filter';
     exec.phase = 'element-filter';
     if (!elementFilterPass) {
@@ -1178,10 +1260,9 @@ export function createCompositePipeline(options = {}) {
       );
     }
     const filterCtx = { plan: planLike, packed, timestamp: exec.timestamp };
-    const segEntries = precomputed !== null ? precomputed.segEntries : segmentFilterEntries(rawCtx, callOpts);
+    const segEntries = precomputedSeg !== undefined ? precomputedSeg : segmentFilterEntries(rawCtx, callOpts);
     if (segEntries !== null) {
       filterCtx.filterItems = segEntries;
-      filterCtx.filters = precomputed !== null ? precomputed.segBlurs : mapSegmentItems(segEntries);
     }
     if (exec.viewport !== null && exec.viewport !== undefined) filterCtx.viewport = exec.viewport;
     if (rawCtx.targetFramebuffer !== undefined) filterCtx.targetFramebuffer = rawCtx.targetFramebuffer;
@@ -1270,16 +1351,11 @@ export function createCompositePipeline(options = {}) {
 
       let matchedCount = 0;
       const segEntriesPre = segmentEntries(rawCtx, callOpts);
-      let segPrecomputed = null;
       if (segEntriesPre !== null) {
-        const segItems = mapSegmentItems(segEntriesPre);
-        segPrecomputed = { segEntries: segEntriesPre, segBlurs: segItems };
-        for (let i = 0; i < segItems.length; i += 1) {
-          if (segItems[i]) matchedCount += 1;
-        }
+        matchedCount = countTruthySegmentItems(segEntriesPre);
       } else if (planLike !== null && planLike !== undefined) {
         try {
-          matchedCount = collectBackdropBlurItems(planLike).length;
+          matchedCount = countPlanBackdropItems(planLike);
         } catch (err) {
           throw wrapCollectError(err);
         }
@@ -1287,17 +1363,12 @@ export function createCompositePipeline(options = {}) {
 
       let filterMatchedCount = 0;
       const filterSegPre = segmentFilterEntries(rawCtx, callOpts);
-      let filterPrecomputed = null;
       if (filterSegPre !== null) {
-        const segFilterItems = mapSegmentItems(filterSegPre);
-        filterPrecomputed = { segEntries: filterSegPre, segBlurs: segFilterItems };
-        for (let i = 0; i < segFilterItems.length; i += 1) {
-          if (segFilterItems[i]) filterMatchedCount += 1;
-        }
+        filterMatchedCount = countTruthySegmentItems(filterSegPre);
       } else if (planLike !== null && planLike !== undefined
         && (Array.isArray(planLike) || Array.isArray(planLike.items) || Array.isArray(planLike.filters))) {
         try {
-          filterMatchedCount = collectFilterItems(planLike).length;
+          filterMatchedCount = countPlanFilterItems(planLike);
         } catch (err) {
           throw wrapCollectError(err);
         }
@@ -1315,13 +1386,13 @@ export function createCompositePipeline(options = {}) {
       try {
         runPhase('before-blur', exec, rawCtx, planLike, packed);
         if (matchedCount > 0 && !observeOnly) {
-          const backdropResult = runBackdrop(exec, rawCtx, planLike, packed, callOpts, segPrecomputed);
+          const backdropResult = runBackdrop(exec, rawCtx, planLike, packed, callOpts, segEntriesPre);
           if (!backdropResult || !backdropResult.ok) throw wrapBackdropFailure(backdropResult);
         } else if (matchedCount > 0 && observeOnly) {
           exec.backdropResult = { ok: true, appliedCount: 1, itemCount: matchedCount, skippedCount: 0, liveCanvas: true, liveCanvasItems: 1, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
         }
         if (filterMatchedCount > 0 && !observeOnly) {
-          const filterResult = runFilter(exec, rawCtx, planLike, packed, callOpts, filterPrecomputed);
+          const filterResult = runFilter(exec, rawCtx, planLike, packed, callOpts, filterSegPre);
           if (!filterResult || !filterResult.ok) throw wrapFilterFailure(filterResult);
         } else if (filterMatchedCount > 0 && observeOnly) {
           exec.filterResult = { ok: true, appliedCount: 1, itemCount: filterMatchedCount, skippedCount: 0, liveCanvas: true, liveCanvasItems: 1, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
@@ -1395,9 +1466,12 @@ export function createCompositePipeline(options = {}) {
       // 'backdropItems or backdropBlurs segment is required' on sheep-sheep).
       // Malformed explicit segment arrays still fail closed in the resolvers.
       const explicitBackdropItems = extractBackdropSegmentItems(rawCtx, callOpts);
-      const backdropDerived = explicitFilterItems !== null && explicitBackdropItems === null
-        ? null
-        : resolveSnapshotSegmentItems(rawCtx, callOpts, planLike);
+      let backdropDerived = null;
+      if (explicitFilterItems === null || explicitBackdropItems !== null) {
+        backdropDerived = explicitBackdropItems !== null
+          ? explicitBackdropItems
+          : resolveSnapshotSegmentItems(rawCtx, callOpts, planLike);
+      }
       const backdropSegItems = backdropDerived || [];
       let filterSegItems = explicitFilterItems;
       if (filterSegItems === null && explicitBackdropItems === null) {
@@ -1410,7 +1484,7 @@ export function createCompositePipeline(options = {}) {
               && ((filterPlanSource.items !== undefined && filterPlanSource.items !== null)
                 || (filterPlanSource.filters !== undefined && filterPlanSource.filters !== null)));
           if (hasFilterPlanSource) {
-            filterSegItems = collectFilterItems(filterPlanSource).map((entry) => entry.item);
+            filterSegItems = collectPlanFilterBareItems(filterPlanSource);
           }
         }
       }
@@ -1529,30 +1603,30 @@ export function createCompositePipeline(options = {}) {
             ? pRaw.packed
             : (pPlan && typeof pPlan === 'object' && pPlan.packed !== undefined ? pPlan.packed : packed);
           const pSeg = segmentEntries(pRaw, presentCallOpts);
-          const pItems = pSeg !== null
-            ? pSeg.map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry)).filter(Boolean)
-            : backdropSegItems;
-          const pMatched = pItems.map((item, i) => {
-            const entry = pSeg !== null ? pSeg[i] : null;
-            return { item, itemIndex: entry && Number.isInteger(entry.itemIndex) ? entry.itemIndex : i };
-          });
+          const pItems = pSeg !== null ? collectTruthySegmentItems(pSeg) : backdropSegItems;
+          const pMatchedCount = pItems.length;
           let pFilterMatched = [];
           const pFilterSeg = segmentFilterEntries(pRaw, presentCallOpts);
           if (pFilterSeg !== null) {
-            const segItemsF = pFilterSeg
-              .map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry))
-              .filter(Boolean);
-            for (let i = 0; i < segItemsF.length; i += 1) {
-              const entry = pFilterSeg[i];
+            pFilterMatched = [];
+            let outCount = 0;
+            for (let i = 0; i < pFilterSeg.length; i += 1) {
+              const item = segmentEntryItem(pFilterSeg[i]);
+              if (!item) continue;
+              const entry = pFilterSeg[outCount];
               pFilterMatched.push({
-                item: segItemsF[i],
-                itemIndex: entry && Number.isInteger(entry.itemIndex) ? entry.itemIndex : i,
+                item,
+                itemIndex: entry && Number.isInteger(entry.itemIndex) ? entry.itemIndex : outCount,
               });
+              outCount += 1;
             }
           } else if (hasFilterSeg) {
-            pFilterMatched = filterSegItems.map((item, i) => ({ item, itemIndex: i }));
+            pFilterMatched = new Array(filterSegItems.length);
+            for (let i = 0; i < filterSegItems.length; i += 1) {
+              pFilterMatched[i] = { item: filterSegItems[i], itemIndex: i };
+            }
           }
-          if (pMatched.length === 0 && pFilterMatched.length === 0 && layers.length === 0) {
+          if (pMatchedCount === 0 && pFilterMatched.length === 0 && layers.length === 0) {
             stats.noopRuns += 1;
             return makeSuccessResult(true, pExec);
           }
@@ -1561,7 +1635,7 @@ export function createCompositePipeline(options = {}) {
           const saved = snapshotGLState(gl);
           try {
             runPhase('before-blur', pExec, pRaw, pPlan, pPacked);
-            if (pMatched.length > 0 && !(pRaw && pRaw.__m765ObserveOnly === true)) {
+            if (pMatchedCount > 0 && !(pRaw && pRaw.__m765ObserveOnly === true)) {
               const mergedCallOpts = { ...presentCallOpts, backdropItems: pItems };
               // M1311: present through the same pixel mapping the snapshot
               // captured with, so region/viewport stay in the snapshot frame.
@@ -1579,7 +1653,7 @@ export function createCompositePipeline(options = {}) {
               if (!backdropResult || !backdropResult.ok) throw wrapBackdropFailure(backdropResult);
             }
             if (pRaw && pRaw.__m765ObserveOnly === true) {
-              pExec.backdropResult = { ok: true, appliedCount: pMatched.length ? 1 : 0, itemCount: pMatched.length, skippedCount: 0, liveCanvas: true, liveCanvasItems: pMatched.length ? 1 : 0, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
+              pExec.backdropResult = { ok: true, appliedCount: pMatchedCount ? 1 : 0, itemCount: pMatchedCount, skippedCount: 0, liveCanvas: true, liveCanvasItems: pMatchedCount ? 1 : 0, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
             }
             if (pFilterMatched.length > 0 && !(pRaw && pRaw.__m765ObserveOnly === true)) {
               const filterCallOpts = { ...presentCallOpts, filterItems: pFilterMatched };
@@ -1916,6 +1990,7 @@ export function createCompositePipeline(options = {}) {
     const itemCount = items ? items.length : null;
     const errors = [];
     const normalized = [];
+    const blendClassifyOptions = { hasProgrammableShaderPath: !options.program };
     for (let i = 0; i < groupsRaw.length; i += 1) {
       const raw = groupsRaw[i];
       if (!raw || typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) {
@@ -1949,7 +2024,7 @@ export function createCompositePipeline(options = {}) {
         fail('mix-blend-mode', 'group blend keyword is unreadable', 'unreadable');
         blendRaw = undefined;
       }
-      const blendInfo = classifyLayerBlendMode(blendRaw, { hasProgrammableShaderPath: !options.program });
+      const blendInfo = classifyLayerBlendMode(blendRaw, blendClassifyOptions);
       if (!blendInfo.supported) {
         fail(
           'mix-blend-mode',
@@ -2021,11 +2096,13 @@ export function createCompositePipeline(options = {}) {
     if (errors.length > 0) throw new RenderContractError(errors, groupsRaw.length);
     // Order by paint range (outer first); validate proper nesting (no crossing
     // ranges) and build the group tree. Equal ranges nest (outer = lower index).
-    const ordered = normalized.slice().sort((a, b) => (a.start - b.start) || (b.end - a.end) || (a.index - b.index));
+    const ordered = normalized;
+    ordered.sort(compareGroupNodes);
     const roots = [];
     const stack = [];
     const nestingErrors = [];
-    for (const node of ordered) {
+    for (let oi = 0; oi < ordered.length; oi += 1) {
+      const node = ordered[oi];
       while (stack.length > 0 && node.start >= stack[stack.length - 1].end) stack.pop();
       if (stack.length > 0) {
         const parent = stack[stack.length - 1];
@@ -2389,7 +2466,9 @@ export function createCompositePipeline(options = {}) {
             drawCallCount += 1;
           };
           let cursor = node.start;
-          for (const child of node.children) {
+          const children = node.children;
+          for (let ci = 0; ci < children.length; ci += 1) {
+            const child = children[ci];
             if (child.start > cursor) drawRange(cursor, child.start);
             executeNode(child);
             cursor = Math.max(cursor, child.end);
@@ -2411,7 +2490,8 @@ export function createCompositePipeline(options = {}) {
             height: params.contentHeight,
           });
         };
-        for (const root of execution.roots) executeNode(root);
+        const rootNodes = execution.roots;
+        for (let ri = 0; ri < rootNodes.length; ri += 1) executeNode(rootNodes[ri]);
       } catch (err) {
         if (compositor) {
           try { compositor.unwind('applyGroups-error'); } catch { /* best-effort release */ }
