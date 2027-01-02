@@ -144,23 +144,21 @@ test('M1123 invariant: decoder result numeric fields are read exactly once', asy
   assert.equal(res.width, 24);
 });
 
-// M1123: a decoder throwing an object whose `message` getter throws
-// must still surface a structured DECODE_FAILED (the cause is kept),
-// and the wrapper message must not itself throw.
-test('M1123 invariant: decode error with throwing message getter stays structured', async () => {
+// ADR-037: a throwing `message` getter while formatting a decode error
+// propagates fail-closed (never substituted with 'unknown error'), and
+// the failed entry is still evicted.
+test('ADR-037 invariant: decode error with throwing message getter propagates and evicts', async () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, SIMPLE);
   const bad = {};
   Object.defineProperty(bad, 'message', { get() { throw new Error('msg-getter'); } });
   const cache = createSvgRasterCache({ decodeImage: async () => { throw bad; } });
   await assert.rejects(cache.rasterize(svg), (err) => {
-    assert.ok(err instanceof SvgRasterError);
-    assert.equal(err.code, 'DECODE_FAILED');
-    assert.equal(err.cause, bad);
-    assert.match(err.message, /decodeImage failed/);
+    assert.equal(err.message, 'msg-getter');
     return true;
   });
   assert.equal(cache.size(), 0);
+  assert.equal(cache.has(svg), false);
 });
 
 test('M1123 invariant: non-Error decode throws keep cause and structured code', async () => {
@@ -178,10 +176,9 @@ test('M1123 invariant: non-Error decode throws keep cause and structured code', 
   }
 });
 
-// M1123: markDirty must never throw on a hostile tree. Throwing
-// parentNode/childNodes getters truncate that walk branch; entries
-// collected from other branches are still dropped.
-test('M1123 invariant: markDirty never throws on throwing parentNode/childNodes getters', async () => {
+// ADR-037: markDirty propagates throwing parentNode/childNodes getters
+// fail-closed instead of truncating the walk and risking stale pixels.
+test('ADR-037 invariant: markDirty throws on throwing parentNode/childNodes getters', async () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, SIMPLE);
   const { decodeImage } = fakeDecoder();
@@ -191,29 +188,25 @@ test('M1123 invariant: markDirty never throws on throwing parentNode/childNodes 
 
   const evilParent = { childNodes: [] };
   Object.defineProperty(evilParent, 'parentNode', { get() { throw new Error('parent-getter'); } });
-  assert.equal(cache.markDirty(evilParent), 0);
+  assert.throws(() => cache.markDirty(evilParent), /parent-getter/);
   assert.equal(cache.size(), 1);
 
   const evilKids = { parentNode: null };
   Object.defineProperty(evilKids, 'childNodes', { get() { throw new Error('kids-getter'); } });
-  assert.equal(cache.markDirty(evilKids), 0);
+  assert.throws(() => cache.markDirty(evilKids), /kids-getter/);
   assert.equal(cache.size(), 1);
 
-  // Hostile root whose childNodes getter throws, wrapping the cached svg:
-  // the svg itself is unreachable from the hostile branch, so nothing drops
-  // and nothing throws.
   const hostileRoot = {};
   Object.defineProperty(hostileRoot, 'childNodes', { get() { throw new Error('root-kids'); } });
   Object.defineProperty(hostileRoot, 'parentNode', { value: null });
-  assert.equal(cache.markDirty(hostileRoot), 0);
+  assert.throws(() => cache.markDirty(hostileRoot), /root-kids/);
   assert.equal(cache.size(), 1);
 
-  // The real svg is still invalidated normally afterwards.
   assert.equal(cache.markDirty(svg), 1);
   assert.equal(cache.size(), 0);
 });
 
-test('M1123 invariant: markDirty hostile descendant branch does not block other drops', async () => {
+test('ADR-037 invariant: markDirty hostile descendant getter throws instead of partial silent drop', async () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, SIMPLE);
   const { decodeImage } = fakeDecoder();
@@ -223,14 +216,16 @@ test('M1123 invariant: markDirty hostile descendant branch does not block other 
   const evilChild = { parentNode: null };
   Object.defineProperty(evilChild, 'childNodes', { get() { throw new Error('child-kids'); } });
   const host = { parentNode: null, childNodes: [evilChild, svg] };
-  // Descendant walk visits svg (collected) and evilChild (throws on read);
-  // the collected entry must still be dropped and no error escapes.
+  assert.throws(() => cache.markDirty(host), /child-kids/);
+  assert.equal(cache.size(), 1);
+
+  host.childNodes = [svg];
   assert.equal(cache.markDirty(host), 1);
   assert.equal(cache.size(), 0);
   assert.equal(cache.has(svg), false);
 });
 
-test('M1123 invariant: markDirty with Proxy childNodes does not throw', async () => {
+test('ADR-037 invariant: markDirty with throwing Proxy childNodes propagates', async () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, SIMPLE);
   const { decodeImage } = fakeDecoder();
@@ -240,7 +235,7 @@ test('M1123 invariant: markDirty with Proxy childNodes does not throw', async ()
     parentNode: null,
     childNodes: new Proxy([svg], { get() { throw new Error('len-get'); } }),
   };
-  assert.doesNotThrow(() => cache.markDirty(evil));
+  assert.throws(() => cache.markDirty(evil), /len-get/);
   assert.equal(cache.size(), 1);
   assert.equal(cache.markDirty(svg), 1);
 });
@@ -257,24 +252,21 @@ test('M1123 invariant: markDirty cyclic parentNode terminates without throwing',
   assert.equal(cache.size(), 1);
 });
 
-// ADR-037: attribute read failures fail closed as a typed SvgRasterError
-// (code SERIALIZE_FAILED) rather than silently degrading or leaking the raw Error.
-test('M1123 invariant: throwing _attrs getter fails closed with typed SERIALIZE_FAILED error', async () => {
+// ADR-037: attribute read failures fail closed and propagate rather than
+// silently degrading to a fallback viewBox or default size.
+test('ADR-037 invariant: throwing _attrs getter fails closed by rejecting rasterize', async () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, SIMPLE);
   const { decodeImage } = fakeDecoder();
   const cache = createSvgRasterCache({ decodeImage });
   Object.defineProperty(svg, '_attrs', { get() { throw new Error('attrs-boom'); } });
   try {
-    let caught = null;
-    try {
-      await cache.rasterize(svg, { width: 10, height: 10 });
-    } catch (err) {
-      caught = err;
-    }
-    assert.ok(caught, 'rasterize must reject when _attrs getter throws');
-    assert.equal(caught.code, 'SERIALIZE_FAILED');
-    assert.notEqual(caught.message, 'attrs-boom', 'raw error must not escape unwrapped');
+    await assert.rejects(cache.rasterize(svg, { width: 10, height: 10 }), (err) => {
+      assert.ok(err instanceof Error);
+      assert.equal(err.message, 'attrs-boom');
+      return true;
+    });
+    assert.equal(cache.size(), 0);
   } finally {
     delete svg._attrs;
   }
