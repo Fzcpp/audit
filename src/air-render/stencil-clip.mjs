@@ -412,6 +412,188 @@ function captureGlState(gl) {
   };
 }
 
+function createSnapshotSlot() {
+  const back = {
+    writeMask: 0,
+    func: { func: 0, ref: 0, mask: 0 },
+    op: { sfail: 0, dpfail: 0, dppass: 0 },
+  };
+  return {
+    colorMask: [true, true, true, true],
+    stencilTest: false,
+    depthTest: false,
+    blend: false,
+    cullFace: false,
+    scissorTest: false,
+    scissorBox: null,
+    stencilWriteMask: 0xff,
+    stencilFunc: { func: 0, ref: 0, mask: 0xff },
+    stencilOp: { sfail: 0, dpfail: 0, dppass: 0 },
+    stencilBack: null,
+    _back: back,
+  };
+}
+
+function captureInto(snap, gl) {
+  const defaults = DEFAULT_GL_STATE;
+  const sf = snap.stencilFunc;
+  sf.func = readNumericParam(gl, 'STENCIL_FUNC', defaults.stencilFunc.func);
+  sf.ref = clampByte(readNumericParam(gl, 'STENCIL_REF', defaults.stencilFunc.ref));
+  sf.mask = clampByte(readNumericParam(gl, 'STENCIL_VALUE_MASK', defaults.stencilFunc.mask));
+  const so = snap.stencilOp;
+  so.sfail = readNumericParam(gl, 'STENCIL_FAIL', defaults.stencilOp.sfail);
+  so.dpfail = readNumericParam(gl, 'STENCIL_PASS_DEPTH_FAIL', defaults.stencilOp.dpfail);
+  so.dppass = readNumericParam(gl, 'STENCIL_PASS_DEPTH_PASS', defaults.stencilOp.dppass);
+  const backFunc = readOptionalNumericParam(gl, 'STENCIL_BACK_FUNC');
+  if (backFunc !== undefined) {
+    const back = snap._back;
+    back.writeMask = clampByte(readOptionalNumericParam(gl, 'STENCIL_BACK_WRITEMASK') ?? 0xff);
+    back.func.func = backFunc;
+    back.func.ref = clampByte(readOptionalNumericParam(gl, 'STENCIL_BACK_REF') ?? 0);
+    back.func.mask = clampByte(readOptionalNumericParam(gl, 'STENCIL_BACK_VALUE_MASK') ?? 0xff);
+    back.op.sfail = readOptionalNumericParam(gl, 'STENCIL_BACK_FAIL') ?? DEFAULT_STENCIL_OP.sfail;
+    back.op.dpfail = readOptionalNumericParam(gl, 'STENCIL_BACK_PASS_DEPTH_FAIL') ?? DEFAULT_STENCIL_OP.dpfail;
+    back.op.dppass = readOptionalNumericParam(gl, 'STENCIL_BACK_PASS_DEPTH_PASS') ?? DEFAULT_STENCIL_OP.dppass;
+    snap.stencilBack = back;
+  } else {
+    snap.stencilBack = null;
+  }
+  const cmValue = safeGetParameter(gl, enumOf(gl, 'COLOR_WRITEMASK'));
+  const cm = snap.colorMask;
+  if (isArrayLike4(cmValue)) {
+    cm[0] = !!cmValue[0];
+    cm[1] = !!cmValue[1];
+    cm[2] = !!cmValue[2];
+    cm[3] = !!cmValue[3];
+  } else {
+    cm[0] = defaults.colorMask[0];
+    cm[1] = defaults.colorMask[1];
+    cm[2] = defaults.colorMask[2];
+    cm[3] = defaults.colorMask[3];
+  }
+  snap.stencilTest = readEnabled(gl, 'STENCIL_TEST');
+  snap.depthTest = readEnabled(gl, 'DEPTH_TEST');
+  snap.blend = readEnabled(gl, 'BLEND');
+  snap.cullFace = readEnabled(gl, 'CULL_FACE');
+  snap.scissorTest = readEnabled(gl, 'SCISSOR_TEST');
+  const boxValue = safeGetParameter(gl, enumOf(gl, 'SCISSOR_BOX'));
+  if (isArrayLike4(boxValue)) {
+    const n0 = Number(boxValue[0]);
+    const n1 = Number(boxValue[1]);
+    const n2 = Number(boxValue[2]);
+    const n3 = Number(boxValue[3]);
+    if (Number.isFinite(n0) && Number.isFinite(n1) && Number.isFinite(n2) && Number.isFinite(n3)) {
+      const box = snap.scissorBox;
+      if (box) {
+        box[0] = n0;
+        box[1] = n1;
+        box[2] = n2;
+        box[3] = n3;
+      } else {
+        snap.scissorBox = [n0, n1, n2, n3];
+      }
+    } else {
+      snap.scissorBox = null;
+    }
+  } else {
+    snap.scissorBox = null;
+  }
+  snap.stencilWriteMask = clampByte(readNumericParam(gl, 'STENCIL_WRITEMASK', defaults.stencilWriteMask));
+  return snap;
+}
+
+function captureTouchedInto(snap, gl, includeScissor) {
+  const defaults = DEFAULT_GL_STATE;
+  const cmValue = safeGetParameter(gl, enumOf(gl, 'COLOR_WRITEMASK'));
+  const cm = snap.colorMask;
+  if (isArrayLike4(cmValue)) {
+    cm[0] = !!cmValue[0];
+    cm[1] = !!cmValue[1];
+    cm[2] = !!cmValue[2];
+    cm[3] = !!cmValue[3];
+  } else {
+    cm[0] = defaults.colorMask[0];
+    cm[1] = defaults.colorMask[1];
+    cm[2] = defaults.colorMask[2];
+    cm[3] = defaults.colorMask[3];
+  }
+  snap.stencilTest = readEnabled(gl, 'STENCIL_TEST');
+  snap.depthTest = readEnabled(gl, 'DEPTH_TEST');
+  snap.blend = readEnabled(gl, 'BLEND');
+  snap.cullFace = readEnabled(gl, 'CULL_FACE');
+  snap.scissorTest = readEnabled(gl, 'SCISSOR_TEST');
+  snap.stencilWriteMask = clampByte(readNumericParam(gl, 'STENCIL_WRITEMASK', defaults.stencilWriteMask));
+  const sf = snap.stencilFunc;
+  sf.func = readNumericParam(gl, 'STENCIL_FUNC', defaults.stencilFunc.func);
+  sf.ref = clampByte(readNumericParam(gl, 'STENCIL_REF', defaults.stencilFunc.ref));
+  sf.mask = clampByte(readNumericParam(gl, 'STENCIL_VALUE_MASK', defaults.stencilFunc.mask));
+  const so = snap.stencilOp;
+  so.sfail = readNumericParam(gl, 'STENCIL_FAIL', defaults.stencilOp.sfail);
+  so.dpfail = readNumericParam(gl, 'STENCIL_PASS_DEPTH_FAIL', defaults.stencilOp.dpfail);
+  so.dppass = readNumericParam(gl, 'STENCIL_PASS_DEPTH_PASS', defaults.stencilOp.dppass);
+  const backFunc = readOptionalNumericParam(gl, 'STENCIL_BACK_FUNC');
+  if (backFunc !== undefined) {
+    const back = snap._back;
+    back.writeMask = clampByte(readOptionalNumericParam(gl, 'STENCIL_BACK_WRITEMASK') ?? 0xff);
+    back.func.func = backFunc;
+    back.func.ref = clampByte(readOptionalNumericParam(gl, 'STENCIL_BACK_REF') ?? 0);
+    back.func.mask = clampByte(readOptionalNumericParam(gl, 'STENCIL_BACK_VALUE_MASK') ?? 0xff);
+    back.op.sfail = readOptionalNumericParam(gl, 'STENCIL_BACK_FAIL') ?? DEFAULT_STENCIL_OP.sfail;
+    back.op.dpfail = readOptionalNumericParam(gl, 'STENCIL_BACK_PASS_DEPTH_FAIL') ?? DEFAULT_STENCIL_OP.dpfail;
+    back.op.dppass = readOptionalNumericParam(gl, 'STENCIL_BACK_PASS_DEPTH_PASS') ?? DEFAULT_STENCIL_OP.dppass;
+    snap.stencilBack = back;
+  } else {
+    snap.stencilBack = null;
+  }
+  if (includeScissor) {
+    const boxValue = safeGetParameter(gl, enumOf(gl, 'SCISSOR_BOX'));
+    if (isArrayLike4(boxValue)) {
+      const n0 = Number(boxValue[0]);
+      const n1 = Number(boxValue[1]);
+      const n2 = Number(boxValue[2]);
+      const n3 = Number(boxValue[3]);
+      if (Number.isFinite(n0) && Number.isFinite(n1) && Number.isFinite(n2) && Number.isFinite(n3)) {
+        const box = snap.scissorBox;
+        if (box) {
+          box[0] = n0;
+          box[1] = n1;
+          box[2] = n2;
+          box[3] = n3;
+        } else {
+          snap.scissorBox = [n0, n1, n2, n3];
+        }
+      } else {
+        snap.scissorBox = null;
+      }
+    } else {
+      snap.scissorBox = null;
+    }
+  } else {
+    snap.scissorBox = null;
+  }
+  return snap;
+}
+
+function createSnapshotPool() {
+  return { free: [], count: 0 };
+}
+
+function acquireSnapshot(pool) {
+  const top = pool.count;
+  if (top > 0) {
+    const slot = pool.free[top - 1];
+    pool.free[top - 1] = undefined;
+    pool.count = top - 1;
+    return slot;
+  }
+  return createSnapshotSlot();
+}
+
+function releaseSnapshot(pool, slot) {
+  pool.free[pool.count] = slot;
+  pool.count += 1;
+}
+
 function setCapability(gl, key, enabled) {
   const pname = enumOf(gl, key);
   if (enabled) callIf(gl, 'enable', pname);
@@ -446,49 +628,6 @@ function restoreGlState(gl, snap) {
 // Lean snapshot for the drawClipped hot path: only the fields that mask-build,
 // stencil writes, scissor hooks and content callbacks can mutate. The exported
 // captureGlState/restoreGlState pair stays untouched for standalone callers.
-function captureClipTouchedState(gl, includeScissor) {
-  const defaults = DEFAULT_GL_STATE;
-  const snap = {
-    colorMask: readColorMask(gl, defaults.colorMask),
-    stencilTest: readEnabled(gl, 'STENCIL_TEST'),
-    depthTest: readEnabled(gl, 'DEPTH_TEST'),
-    blend: readEnabled(gl, 'BLEND'),
-    cullFace: readEnabled(gl, 'CULL_FACE'),
-    scissorTest: readEnabled(gl, 'SCISSOR_TEST'),
-    stencilWriteMask: clampByte(readNumericParam(gl, 'STENCIL_WRITEMASK', defaults.stencilWriteMask)),
-    stencilFunc: {
-      func: readNumericParam(gl, 'STENCIL_FUNC', defaults.stencilFunc.func),
-      ref: clampByte(readNumericParam(gl, 'STENCIL_REF', defaults.stencilFunc.ref)),
-      mask: clampByte(readNumericParam(gl, 'STENCIL_VALUE_MASK', defaults.stencilFunc.mask)),
-    },
-    stencilOp: {
-      sfail: readNumericParam(gl, 'STENCIL_FAIL', defaults.stencilOp.sfail),
-      dpfail: readNumericParam(gl, 'STENCIL_PASS_DEPTH_FAIL', defaults.stencilOp.dpfail),
-      dppass: readNumericParam(gl, 'STENCIL_PASS_DEPTH_PASS', defaults.stencilOp.dppass),
-    },
-  };
-  let stencilBack = null;
-  const backFunc = readOptionalNumericParam(gl, 'STENCIL_BACK_FUNC');
-  if (backFunc !== undefined) {
-    stencilBack = {
-      writeMask: clampByte(readOptionalNumericParam(gl, 'STENCIL_BACK_WRITEMASK') ?? 0xff),
-      func: {
-        func: backFunc,
-        ref: clampByte(readOptionalNumericParam(gl, 'STENCIL_BACK_REF') ?? 0),
-        mask: clampByte(readOptionalNumericParam(gl, 'STENCIL_BACK_VALUE_MASK') ?? 0xff),
-      },
-      op: {
-        sfail: readOptionalNumericParam(gl, 'STENCIL_BACK_FAIL') ?? DEFAULT_STENCIL_OP.sfail,
-        dpfail: readOptionalNumericParam(gl, 'STENCIL_BACK_PASS_DEPTH_FAIL') ?? DEFAULT_STENCIL_OP.dpfail,
-        dppass: readOptionalNumericParam(gl, 'STENCIL_BACK_PASS_DEPTH_PASS') ?? DEFAULT_STENCIL_OP.dppass,
-      },
-    };
-  }
-  snap.stencilBack = stencilBack;
-  if (includeScissor) snap.scissorBox = readBoxParam(gl, 'SCISSOR_BOX');
-  return snap;
-}
-
 function restoreClipTouchedState(gl, snap) {
   if (!snap) return;
   if (snap.colorMask) {
@@ -1382,6 +1521,8 @@ export function createStencilClipStack(gl, options = {}) {
   }
 
   const frames = [];
+  const snapshotPool = createSnapshotPool();
+  let stencilLevelCount = 0;
   let activeMask = 0;
   let overflowDepth = 0;
   let emptyDepth = 0;
@@ -1402,16 +1543,25 @@ export function createStencilClipStack(gl, options = {}) {
     let mask = 0;
     let overflow = 0;
     let empty = 0;
+    let stencil = 0;
     for (let i = 0; i < frames.length; i += 1) {
       const frame = frames[i];
-      if (frame.mode === 'stencil') mask |= frame.bit;
-      else if (frame.mode === 'fbo-overflow') overflow += 1;
+      if (frame.mode === 'stencil') {
+        mask |= frame.bit;
+        stencil += 1;
+      } else if (frame.mode === 'fbo-overflow') overflow += 1;
       else empty += 1;
     }
     activeMask = mask;
     overflowDepth = overflow;
     emptyDepth = empty;
+    stencilLevelCount = stencil;
     return mask;
+  }
+
+  function captureEntryState() {
+    if (entryState === null) entryState = acquireSnapshot(snapshotPool);
+    captureInto(entryState, gl);
   }
 
   // Clear one level's stencil bit over its bounds. The caller has already applied the
@@ -1430,10 +1580,7 @@ export function createStencilClipStack(gl, options = {}) {
   }
 
   function pushNormalized(normalized) {
-    let stencilLevel = 0;
-    for (let i = 0; i < frames.length; i += 1) {
-      if (frames[i].mode === 'stencil') stencilLevel += 1;
-    }
+    const stencilLevel = stencilLevelCount;
     const depth = frames.length + 1;
     if (stencilLevel >= maxDepth) {
       if (overflowMode === 'throw') {
@@ -1471,7 +1618,8 @@ export function createStencilClipStack(gl, options = {}) {
     }
     const level = stencilLevel;
     const bit = 1 << level;
-    const before = captureGlState(gl);
+    const before = acquireSnapshot(snapshotPool);
+    captureInto(before, gl);
     try {
       applyMaskBuildState(gl);
       clearBitRegion(level, bit, normalized.bounds, 'push');
@@ -1481,10 +1629,23 @@ export function createStencilClipStack(gl, options = {}) {
       callIf(gl, 'stencilOp', keep, keep, enumOf(gl, 'INVERT'));
       if (setClipScissor) setClipScissor(normalized.bounds.slice());
       drawGeometry(flattenTriangles(normalized.triangles), enumOf(gl, 'TRIANGLES'));
-    } finally {
+    } catch (err) {
+      try {
+        restoreGlState(gl, before);
+      } finally {
+        releaseSnapshot(snapshotPool, before);
+      }
+      throw err;
+    }
+    try {
       restoreGlState(gl, before);
+    } catch (err) {
+      releaseSnapshot(snapshotPool, before);
+      throw err;
     }
     if (frames.length === 0) entryState = before;
+    else releaseSnapshot(snapshotPool, before);
+    stencilLevelCount += 1;
     activeMask |= bit;
     const stored = {
       mode: 'stencil',
@@ -1516,7 +1677,7 @@ export function createStencilClipStack(gl, options = {}) {
   // NEVER until pop().
   function pushEmpty(boundsInput) {
     const bounds = normalizeEmptyClipBounds(boundsInput);
-    if (frames.length === 0) entryState = captureGlState(gl);
+    if (frames.length === 0) captureEntryState();
     const depth = frames.length + 1;
     frames.push({ mode: 'empty', level: null, bit: 0, depth, bounds, activeMask });
     emptyDepth += 1;
@@ -1539,7 +1700,7 @@ export function createStencilClipStack(gl, options = {}) {
     const frame = frames[frames.length - 1];
     if (frame.mode === 'fbo-overflow') {
       frames.pop();
-      recomputeCounts();
+      overflowDepth -= 1;
       return {
         mode: 'fbo-overflow',
         reason: 'clip-depth-exceeded',
@@ -1552,7 +1713,7 @@ export function createStencilClipStack(gl, options = {}) {
     }
     if (frame.mode === 'empty') {
       frames.pop();
-      recomputeCounts();
+      emptyDepth -= 1;
       if (emptyDepth > 0) {
         applyEmptyContentOverlay(gl);
       } else if (activeMask !== 0) {
@@ -1560,7 +1721,11 @@ export function createStencilClipStack(gl, options = {}) {
       } else {
         const restoreTarget = entryState;
         entryState = null;
-        restoreGlState(gl, restoreTarget || defaultGlState());
+        try {
+          restoreGlState(gl, restoreTarget || defaultGlState());
+        } finally {
+          if (restoreTarget) releaseSnapshot(snapshotPool, restoreTarget);
+        }
       }
       return {
         mode: 'empty',
@@ -1572,15 +1737,29 @@ export function createStencilClipStack(gl, options = {}) {
         bounds: frame.bounds.slice(),
       };
     }
-    const before = captureGlState(gl);
+    const before = acquireSnapshot(snapshotPool);
+    captureInto(before, gl);
     try {
       applyMaskBuildState(gl);
       clearBitRegion(frame.level, frame.bit, frame.bounds, 'pop');
-    } finally {
-      restoreGlState(gl, before);
+    } catch (err) {
+      try {
+        restoreGlState(gl, before);
+      } finally {
+        releaseSnapshot(snapshotPool, before);
+      }
+      throw err;
     }
+    try {
+      restoreGlState(gl, before);
+    } catch (err) {
+      releaseSnapshot(snapshotPool, before);
+      throw err;
+    }
+    releaseSnapshot(snapshotPool, before);
     frames.pop();
-    recomputeCounts();
+    stencilLevelCount -= 1;
+    activeMask &= ~frame.bit;
     if (emptyDepth > 0) {
       applyEmptyContentOverlay(gl);
     } else if (activeMask !== 0) {
@@ -1589,7 +1768,11 @@ export function createStencilClipStack(gl, options = {}) {
     } else {
       const restoreTarget = entryState;
       entryState = null;
-      restoreGlState(gl, restoreTarget || defaultGlState());
+      try {
+        restoreGlState(gl, restoreTarget || defaultGlState());
+      } finally {
+        if (restoreTarget) releaseSnapshot(snapshotPool, restoreTarget);
+      }
     }
     return {
       mode: 'stencil',
@@ -1604,22 +1787,41 @@ export function createStencilClipStack(gl, options = {}) {
 
   function buildDescriptor() {
     const depth = frames.length;
-    const bits = new Array(depth);
-    let bitCount = 0;
-    let overflowCount = 0;
-    let emptyCount = 0;
-    for (let i = 0; i < depth; i += 1) {
-      const frame = frames[i];
-      if (frame.mode === 'stencil') {
-        bits[bitCount] = frame.bit;
-        bitCount += 1;
-      } else if (frame.mode === 'fbo-overflow') overflowCount += 1;
-      else emptyCount += 1;
-    }
-    bits.length = bitCount;
-    const mask = activeMask;
+    const overflowCount = overflowDepth;
+    const emptyCount = emptyDepth;
     const overflow = overflowCount > 0;
+    if (depth === 0) {
+      const keep = enumOf(gl, 'KEEP');
+      return {
+        stencilTest: false,
+        stencilFunc: enumOf(gl, 'ALWAYS'),
+        ref: 0,
+        mask: 0xff,
+        stencilMask: 0xff,
+        stencilOp: [keep, keep, keep],
+        depth: 0,
+        activeStencilDepth: 0,
+        overflowDepth: 0,
+        emptyDepth: 0,
+        activeMask: 0,
+        overflow: false,
+        empty: false,
+        mode: 'none',
+        bits: [],
+        restore() {},
+      };
+    }
+    const mask = activeMask;
     if (emptyCount > 0) {
+      const bits = new Array(stencilLevelCount);
+      let bitCount = 0;
+      for (let i = 0; i < depth; i += 1) {
+        const frame = frames[i];
+        if (frame.mode === 'stencil') {
+          bits[bitCount] = frame.bit;
+          bitCount += 1;
+        }
+      }
       const before = captureGlState(gl);
       applyEmptyContentOverlay(gl);
       const keep = enumOf(gl, 'KEEP');
@@ -1631,7 +1833,7 @@ export function createStencilClipStack(gl, options = {}) {
         stencilMask: 0,
         stencilOp: [keep, keep, keep],
         depth,
-        activeStencilDepth: bits.length,
+        activeStencilDepth: bitCount,
         overflowDepth: overflowCount,
         emptyDepth: emptyCount,
         activeMask: mask,
@@ -1665,6 +1867,15 @@ export function createStencilClipStack(gl, options = {}) {
         restore() {},
       };
     }
+    const bits = new Array(stencilLevelCount);
+    let bitCount = 0;
+    for (let i = 0; i < depth; i += 1) {
+      const frame = frames[i];
+      if (frame.mode === 'stencil') {
+        bits[bitCount] = frame.bit;
+        bitCount += 1;
+      }
+    }
     const before = captureGlState(gl);
     applyContentOverlay(gl, mask);
     const keep = enumOf(gl, 'KEEP');
@@ -1676,7 +1887,7 @@ export function createStencilClipStack(gl, options = {}) {
       stencilMask: 0,
       stencilOp: [keep, keep, keep],
       depth,
-      activeStencilDepth: bits.length,
+      activeStencilDepth: bitCount,
       overflowDepth: overflowCount,
       emptyDepth: 0,
       activeMask: mask,
@@ -1726,7 +1937,8 @@ export function createStencilClipStack(gl, options = {}) {
     } else {
       normalizedList[0] = normalizeShapeOrThrow(shapeOrShapes);
     }
-    const beforeState = captureGlState(gl);
+    const beforeState = acquireSnapshot(snapshotPool);
+    captureInto(beforeState, gl);
     const pushed = new Array(normalizedList.length);
     let pushedCount = 0;
     let result;
@@ -1758,6 +1970,7 @@ export function createStencilClipStack(gl, options = {}) {
       } catch (restoreErr) {
         if (!cleanupError) cleanupError = restoreErr;
       }
+      releaseSnapshot(snapshotPool, beforeState);
     }
     if (primaryError) throw primaryError;
     if (cleanupError) throw cleanupError;
@@ -1780,10 +1993,7 @@ export function createStencilClipStack(gl, options = {}) {
       throw clipTypeError('INVALID_OPTIONS', 'drawClipped requires a draw callback function');
     }
     const normalized = normalizeShapeOrThrow(shape);
-    let stencilLevel = 0;
-    for (let i = 0; i < frames.length; i += 1) {
-      if (frames[i].mode === 'stencil') stencilLevel += 1;
-    }
+    const stencilLevel = stencilLevelCount;
     const depth = frames.length + 1;
     if (stencilLevel >= maxDepth) {
       if (overflowMode === 'throw') {
@@ -1828,7 +2038,8 @@ export function createStencilClipStack(gl, options = {}) {
     // internal clears so the bbox-quad memo hits across runs; the returned
     // descriptor slices it so callers never alias cached geometry.
     const bounds = normalized.bounds;
-    const before = captureClipTouchedState(gl, setClipScissor !== null || clearStencilBit !== null);
+    const before = acquireSnapshot(snapshotPool);
+    captureTouchedInto(before, gl, setClipScissor !== null || clearStencilBit !== null);
     try {
       applyMaskBuildState(gl);
       clearBitRegion(level, bit, bounds, 'push');
@@ -1839,9 +2050,14 @@ export function createStencilClipStack(gl, options = {}) {
       if (setClipScissor) setClipScissor(bounds.slice());
       drawGeometry(flattenTriangles(normalized.triangles), enumOf(gl, 'TRIANGLES'));
     } catch (err) {
-      restoreClipTouchedState(gl, before);
+      try {
+        restoreClipTouchedState(gl, before);
+      } finally {
+        releaseSnapshot(snapshotPool, before);
+      }
       throw err;
     }
+    stencilLevelCount = 1;
     activeMask |= bit;
     const stored = { mode: 'stencil', level, bit, depth: 1, bounds, activeMask };
     frames.push(stored);
@@ -1882,7 +2098,11 @@ export function createStencilClipStack(gl, options = {}) {
         frames.pop();
         entryState = null;
         recomputeCounts();
-        restoreClipTouchedState(gl, before);
+        try {
+          restoreClipTouchedState(gl, before);
+        } finally {
+          releaseSnapshot(snapshotPool, before);
+        }
       }
     }
     return {
@@ -1898,9 +2118,16 @@ export function createStencilClipStack(gl, options = {}) {
   }
 
   function getState() {
-    const replay = new Array(frames.length);
-    for (let i = 0; i < frames.length; i += 1) {
+    const depth = frames.length;
+    const bits = new Array(stencilLevelCount);
+    let bitCount = 0;
+    const replay = new Array(depth);
+    for (let i = 0; i < depth; i += 1) {
       const frame = frames[i];
+      if (frame.mode === 'stencil') {
+        bits[bitCount] = frame.bit;
+        bitCount += 1;
+      }
       replay[i] = {
         mode: frame.mode,
         level: frame.level,
@@ -1910,22 +2137,11 @@ export function createStencilClipStack(gl, options = {}) {
         activeMask: frame.activeMask,
       };
     }
-    const bits = new Array(replay.length);
-    let bitCount = 0;
-    let overflowCount = 0;
-    let emptyCount = 0;
-    for (let i = 0; i < replay.length; i += 1) {
-      const frame = replay[i];
-      if (frame.mode === 'stencil') {
-        bits[bitCount] = frame.bit;
-        bitCount += 1;
-      } else if (frame.mode === 'fbo-overflow') overflowCount += 1;
-      else emptyCount += 1;
-    }
-    bits.length = bitCount;
+    const overflowCount = overflowDepth;
+    const emptyCount = emptyDepth;
     return {
-      depth: replay.length,
-      activeStencilDepth: bits.length,
+      depth,
+      activeStencilDepth: bitCount,
       overflowDepth: overflowCount,
       emptyDepth: emptyCount,
       overflow: overflowCount > 0,
