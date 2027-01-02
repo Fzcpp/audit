@@ -300,3 +300,22 @@ test('gl-state-tracker: after proxy dispose the raw methods are adopted and read
   assert.equal(queries.viewport() - beforeSteady, 0, 'raw methods are wrapped and steady reads are query-free');
   assert.deepEqual(env.errors, []);
 });
+
+test('gl-state-tracker ADR-037: proxied snapshot getParameter failure fails closed with typed error and never serves stale viewport', () => {
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  env.gl.viewport(0, 60, 320, 240);
+  installBootProxy(env, { mode: 'letterbox' });
+  assert.deepEqual(snapshotPipelineGLState(env.gl).viewport, [0, 60, 320, 240], 'seed caches applied viewport');
+
+  const boom = new Error('proxied VIEWPORT query failure');
+  const rawGetParameter = env.gl.getParameter;
+  env.gl.getParameter = function failingViewportQuery(pname) {
+    if (pname === GL.VIEWPORT) throw boom;
+    return rawGetParameter.call(this, pname);
+  };
+  assert.throws(
+    () => snapshotPipelineGLState(env.gl),
+    (err) => err && err.name === 'RenderContractError' && err.code === 'GLTRACKER_GET_PARAMETER_FAILED' && err.cause === boom,
+    'snapshot must throw typed GLTRACKER_GET_PARAMETER_FAILED with cause, never return the cached [0, 60, 320, 240]',
+  );
+});
