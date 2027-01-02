@@ -95,10 +95,16 @@ test('m718 backdrop origins: non-finite targetOrigin fails closed; ctx origins f
   const pool = createFboPool({ gl: env.gl, maxWidth: 512, maxHeight: 512 });
   const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
   for (const badOpts of [{ targetOriginX: NaN }, { targetOriginY: Infinity }, { targetOriginX: 'x' }]) {
-    const res = pass.apply([ITEM], { ...badOpts, throwOnError: false });
-    assert.equal(res.ok, false, `rejects ${JSON.stringify(badOpts)}`);
-    assert.equal(res.code, BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS);
-    assert.equal(res.appliedCount, 0);
+    assert.throws(
+      () => pass.apply([ITEM], { ...badOpts, throwOnError: false }),
+      (err) => err.name === 'BackdropBlurPassError' && err.code === BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS,
+      `rejects ${JSON.stringify(badOpts)} by throwing`,
+    );
+    assert.throws(
+      () => pass.apply([ITEM], badOpts),
+      (err) => err.name === 'BackdropBlurPassError' && err.code === BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS
+        && err.appliedCount === undefined,
+    );
   }
   assert.throws(
     () => pass.apply([ITEM], { targetOriginX: NaN }),

@@ -309,7 +309,6 @@ test('M1389 backdrop-blur-pass: padded bucket snapshot maps copy/composite UVs o
     'default-framebuffer composite covers the virtual frame height');
   assert.deepEqual(env.state.viewport, [0, 0, CONTENT_W, CONTENT_H], 'caller viewport restored after present');
 
-  snap.release();
   assert.equal(getSnapshotSourceMeta(snap.sourceTexture), null);
   assert.equal(pool.getStats().inUse, 0);
   pass.dispose();
@@ -354,7 +353,6 @@ test('M1389 backdrop-blur-pass: blur(0) composite on a padded snapshot samples c
   assert.deepEqual(compositeDraw.viewport, [0, 0, CONTENT_W, TEX_H]);
   assert.deepEqual(env.state.viewport, [0, 0, CONTENT_W, CONTENT_H]);
 
-  snap.release();
   assert.equal(pool.getStats().inUse, 0);
   pass.dispose();
 });
@@ -391,7 +389,6 @@ test('M1389 backdrop-blur-pass: exact-size textures and unregistered sourceTextu
       'exact-size snapshot keeps the unshifted region');
     assert.deepEqual(draw.uniforms.u_window, [wx, wy, ww, wh], 'exact-size snapshot keeps the unshifted window');
     assert.deepEqual(draw.viewport, [0, 0, CONTENT_W, CONTENT_H], 'exact-size snapshot keeps the caller viewport');
-    snap.release();
     assert.equal(pool.getStats().inUse, 0);
     pass.dispose();
   }
@@ -425,7 +422,6 @@ test('M1389 backdrop-blur-pass: exact-size textures and unregistered sourceTextu
     approxArray(draw.uniforms.u_uvRect, exactLegacyUv, 1e-9, 'exact 1024x896 bucket keeps legacy UV');
     assert.deepEqual(draw.uniforms.u_rect, [region[0], region[1], region[2], region[3]]);
     assert.deepEqual(draw.viewport, [0, 0, exactW, exactH]);
-    snap.release();
     pass.dispose();
   }
 
@@ -647,7 +643,6 @@ test('M1389 backdrop-blur-pass: padded snapshot shifts mask geometry into the vi
     assert.deepEqual(draw.uniforms.u_rect, [region[0], region[1] + PAD_TOP, region[2], region[3]],
       `${label}: region shifted into the virtual frame`);
     check(draw.uniforms, env);
-    snap.release();
     assert.equal(pool.getStats().inUse, 0, `${label}: zero leaked FBOs`);
     pass.dispose();
   }
@@ -700,7 +695,6 @@ test('M1389 backdrop-blur-pass: padded snapshot target-framebuffer composite lan
     1e-9,
     'target-framebuffer composite samples content rows',
   );
-  snap.release();
   assert.equal(pool.getStats().inUse, 0);
   pass.dispose();
 });

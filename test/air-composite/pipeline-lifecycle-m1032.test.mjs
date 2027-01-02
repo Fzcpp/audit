@@ -260,9 +260,10 @@ test('m1032 double present fails closed without re-sampling the released snapsho
     () => snap.present(ctx),
     (err) => err.code === COMPOSITE_PIPELINE_ERROR_CODES.FAILED,
   );
-  const returned = snap.present(ctx, { throwOnError: false });
-  assert.equal(returned.ok, false);
-  assert.equal(returned.code, COMPOSITE_PIPELINE_ERROR_CODES.FAILED);
+  assert.throws(
+    () => snap.present(ctx, { throwOnError: false }),
+    (err) => err.code === COMPOSITE_PIPELINE_ERROR_CODES.FAILED && /already presented/.test(err.message),
+  );
 
   assert.equal(
     env.state.drawHistory.length,

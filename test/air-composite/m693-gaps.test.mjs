@@ -14,52 +14,47 @@ function setup() {
   return { env, pool, comp };
 }
 
-// G1 (blend hooks): when a context lacks blendEquationSeparate/blendFuncSeparate, the
-// composite draw used to skip the upload entirely and keep stale caller blend state.
-// The non-separate fallbacks (blendEquation/blendFunc) now carry the RGB channel.
-test('m693 blend: missing blendEquationSeparate falls back to blendEquation (no stale equation)', () => {
+// G1 (blend hooks): ADR-037 group-layer requires blendEquationSeparate/blendFuncSeparate
+// instead of silently falling back to non-separate entry points that drop alpha channels.
+test('m693 blend: missing blendEquationSeparate fails closed with GROUP_LAYER_GL_CAPABILITY_MISSING and no fallback', () => {
   const { env, pool, comp } = setup();
+  let blendEquationCalls = 0;
+  const baseBlendEquation = env.gl.blendEquation.bind(env.gl);
+  env.gl.blendEquation = (...args) => { blendEquationCalls += 1; return baseBlendEquation(...args); };
   env.gl.blendEquationSeparate = undefined;
   env.state.blendEquation = [GL.FUNC_SUBTRACT, GL.FUNC_SUBTRACT];
-  const h = comp.beginGroup({
-    opacity: 1,
-    bounds: [0, 0, 40, 40],
-    blend: { factors: ['ONE', 'ZERO', 'ONE', 'ZERO'], equationSeparate: ['FUNC_SUBTRACT', 'FUNC_ADD'] },
-  });
-  comp.endGroup(h);
-  const draw = env.state.drawHistory[env.state.drawHistory.length - 1];
-  assert.equal(draw.blendEquation[0], GL.FUNC_SUBTRACT, 'RGB equation reaches the draw via fallback');
+  assert.throws(
+    () => comp.beginGroup({
+      opacity: 1,
+      bounds: [0, 0, 40, 40],
+      blend: { factors: ['ONE', 'ZERO', 'ONE', 'ZERO'], equationSeparate: ['FUNC_SUBTRACT', 'FUNC_ADD'] },
+    }),
+    (err) => err.code === 'GROUP_LAYER_GL_CAPABILITY_MISSING' && /blendEquationSeparate/.test(err.message),
+  );
+  assert.equal(blendEquationCalls, 0, 'non-separate blendEquation fallback never runs');
   assert.equal(pool.getStats().inUse, 0);
-  assert.deepEqual(env.errors, []);
-
-  // No-hook default mode also resets to FUNC_ADD through the same fallback.
-  env.state.blendEquation = [GL.FUNC_SUBTRACT, GL.FUNC_SUBTRACT];
-  const h2 = comp.beginGroup({ opacity: 1, bounds: [0, 0, 40, 40] });
-  comp.endGroup(h2);
-  const draw2 = env.state.drawHistory[env.state.drawHistory.length - 1];
-  assert.equal(draw2.blendEquation[0], GL.FUNC_ADD, 'default FUNC_ADD applied via fallback');
-  assert.equal(pool.getStats().inUse, 0);
+  assert.equal(comp.getStackDepth(), 0);
 });
 
-test('m693 blend: missing blendFuncSeparate falls back to blendFunc for hook and interior draws', () => {
+test('m693 blend: missing blendFuncSeparate fails closed with GROUP_LAYER_GL_CAPABILITY_MISSING and no fallback', () => {
   const { env, pool, comp } = setup();
+  let blendFuncCalls = 0;
+  const baseBlendFunc = env.gl.blendFunc.bind(env.gl);
+  env.gl.blendFunc = (...args) => { blendFuncCalls += 1; return baseBlendFunc(...args); };
   delete env.gl.blendFuncSeparate;
   env.state.blendFunc = [9, 9, 9, 9];
-  const h = comp.beginGroup({
-    opacity: 1,
-    bounds: [0, 0, 40, 40],
-    premultiplied: false,
-    blend: { factors: ['SRC_ALPHA', 'ONE_MINUS_SRC_ALPHA', 'ONE', 'ZERO'] },
-  });
-  assert.deepEqual(
-    env.state.blendFunc.slice(0, 2),
-    [GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA],
-    'interior straight-alpha factors applied via fallback at beginGroup',
+  assert.throws(
+    () => comp.beginGroup({
+      opacity: 1,
+      bounds: [0, 0, 40, 40],
+      premultiplied: false,
+      blend: { factors: ['SRC_ALPHA', 'ONE_MINUS_SRC_ALPHA', 'ONE', 'ZERO'] },
+    }),
+    (err) => err.code === 'GROUP_LAYER_GL_CAPABILITY_MISSING' && /blendFuncSeparate/.test(err.message),
   );
-  comp.endGroup(h);
-  const draw = env.state.drawHistory[env.state.drawHistory.length - 1];
-  assert.deepEqual(draw.blendFunc.slice(0, 2), [GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA], 'hook factors applied via fallback at composite');
+  assert.equal(blendFuncCalls, 0, 'non-separate blendFunc fallback never runs');
   assert.equal(pool.getStats().inUse, 0);
+  assert.equal(comp.getStackDepth(), 0);
   assert.deepEqual(env.errors, []);
 });
 
