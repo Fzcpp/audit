@@ -424,8 +424,8 @@ test('M909 K11: target is focused input/canvas/button; body fallback; bubbles to
   bridge.dispose();
 });
 
-// --- K12: stopImmediatePropagation + throwing listener isolation ---
-test('M909 K12: stopImmediatePropagation halts same-target listeners; throwing listener isolated, state intact', () => {
+// --- K12: stopImmediatePropagation + throwing listener ADR-037 fail-closed ---
+test('M909 K12: stopImmediatePropagation halts same-target listeners; throwing listener fails closed typed, state intact', () => {
   const d = scene('<button id="b1">1</button>');
   const b1 = d.getElementById('b1');
   const bridge = createAirInputBridge({ doc: d, getLayoutOf: () => null });
@@ -444,9 +444,16 @@ test('M909 K12: stopImmediatePropagation halts same-target listeners; throwing l
   const seen = [];
   bb.addEventListener('keydown', () => { throw new Error('boom'); });
   bb.addEventListener('keydown', (e) => seen.push(e.key));
-  assert.doesNotThrow(() => down(bridge2, { key: 'a', code: 'KeyA' }, 1000));
-  assert.deepEqual(seen, ['a'], 'later listeners still run after a throwing listener');
-  // internal state not corrupted: next key still dispatches with correct fields
+  assert.throws(() => down(bridge2, { key: 'a', code: 'KeyA' }, 1000), (err) => {
+    assert.equal(err.name, 'AirInputBridgeError');
+    assert.equal(err.code, 'AIR_INPUT_DISPATCH_FAILED');
+    assert.equal(err.message, 'air-input: target.dispatchEvent failed');
+    assert.equal(err.cause && err.cause.message, 'boom');
+    return true;
+  });
+  assert.deepEqual(seen, [], 'ADR-037: throwing listener is not isolated/swallowed; sibling listeners do not run after failure');
+  // internal state not corrupted: clean non-throwing target still dispatches with correct fields
+  bb.removeEventListener('keydown', bb._listeners.get('keydown')[0].listener);
   const log = [];
   capture(bb, ['keydown'], log);
   down(bridge2, { key: 'b', code: 'KeyB' }, 1100);

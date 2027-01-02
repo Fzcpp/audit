@@ -69,7 +69,7 @@ test('M233 P2-1: replacing the provider disposes the previous adapter before cre
   assert.equal(second.counts.freed, 1);
 });
 
-test('M233 P2-1: lazy provider source swap / null / throw disposes the cached adapter', () => {
+test('M233 P2-1: lazy provider source swap / null disposes the cached adapter; throw propagates (ADR-037)', () => {
   const { d, a } = makeDoc();
   const first = countedCore();
   const second = countedCore();
@@ -97,6 +97,14 @@ test('M233 P2-1: lazy provider source swap / null / throw disposes the cached ad
   assert.equal(createdBeforeThrow, 3, 'provider swap to equivalent handle recreates its adapter');
   assert.equal(second.counts.freed, 2, 'previous adapter disposed when provider is replaced');
   throwNow = true;
-  assert.equal(d.elementFromPoint(10, 10), null, 'throwing provider fails closed');
-  assert.equal(second.counts.freed, 3, 'adapter disposed when provider throws');
+  assert.throws(() => d.elementFromPoint(10, 10), (err) => err && err.message === 'provider boom',
+    'throwing provider propagates fail-closed (ADR-037)');
+  assert.equal(second.counts.freed, 2,
+    'provider throws before cached adapter disposal; handle detaches reference and rethrows');
+  throwNow = false;
+  assert.equal(d.elementFromPoint(10, 10), a, 'provider recovers after throw without retaining stale adapter');
+  assert.equal(second.counts.created, 4);
+  assert.equal(second.counts.freed, 2);
+  d.setHitCoreProvider(null);
+  assert.equal(second.counts.freed, 3, 'later clear disposes the current cached adapter once');
 });

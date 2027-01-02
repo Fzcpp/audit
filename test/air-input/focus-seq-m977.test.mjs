@@ -202,23 +202,25 @@ test('M977 moveFocus: non-focusable/detached targets return false; hostile proxy
   assert.deepEqual(log, []);
 });
 
-test('M977 moveFocus: throwing focus listener does not abort the sequence (host dispatcher convention)', () => {
+test('M977 moveFocus: throwing focus listener propagates fail-closed and aborts remaining sequence (ADR-037)', () => {
   const doc = fixture();
   const a = doc.getElementById('a');
   const b = doc.getElementById('b');
   const log = [];
-  a.addEventListener('blur', () => { throw new Error('listener boom'); });
+  a.addEventListener('blur', () => { throw new Error('listener boom'); }, { once: true });
   observe(doc, a, log);
   observe(doc, b, log);
   assert.equal(moveFocus(doc, a), true);
   log.length = 0;
-  // blur 监听器抛错后，同事件其余监听器与后续 focus/focusin 照常到达（不穿透）。
+  // ADR-037：blur 监听器抛错直接穿透 moveFocus，中断同事件其余监听器与后续 focusout/focus/focusin。
+  assert.throws(() => moveFocus(doc, b), (err) => err && err.message === 'listener boom');
+  assert.deepEqual(tuples(log), []);
+  assert.equal(doc.activeElement, doc.body, 'activeElement already moved to blur sentinel before dispatch, with no retry');
+  // 故障 once 监听器已消费移除后可正常聚焦，不残留半序列状态。
   assert.equal(moveFocus(doc, b), true);
   assert.deepEqual(tuples(log), [
-    ['a', 'blur', false, 'b'],
-    ['a', 'focusout', true, 'b'],
-    ['b', 'focus', false, 'a'],
-    ['b', 'focusin', true, 'a'],
+    ['b', 'focus', false, null],
+    ['b', 'focusin', true, null],
   ]);
   assert.equal(doc.activeElement, b);
 });
