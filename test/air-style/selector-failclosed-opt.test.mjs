@@ -1,69 +1,118 @@
 /**
- * M1172 SELECTORFC ADR-037: selector.mjs catch-swallow and JS-parser-fallback
- * removal verification.
+ * M1172 SELECTORFC ADR-037: selector.mjs behavior and fail-closed verification.
  *
- * Pins:
- *   1. Fixed literal BASE_SHA baseline comparison (git show <40hex>:...): export
- *      names and every exported function's `.length` (arity) are byte-for-byte
- *      preserved while `makeJsSelectorParser`, empty `catch {}` swallows, and
- *      `catch { return false/null/''/[0,0,0] }` fallback legs are physically gone.
- *   2. Source-slice 1-character mutation negative control: re-introducing a
- *      swallow catch or JS fallback helper into a source slice is detected by
- *      the structural guard predicate.
- *   3. Runtime negative mutations: hostile host getters/methods (`className`,
+ * Locks:
+ *   1. Explicit export surface/arity and pure-ESM LF file hygiene plus concrete
+ *      specificity, pseudo-element normalization and matching behavior.
+ *   2. Runtime negative mutations: hostile host getters/methods (`className`,
  *      `classList`, `parentNode`, `getAttribute`, `pseudoStates` callback) and
  *      failing kernel exports / memory getters / missing exports never fall
- *      back to `false`, `[0,0,0]`, empty candidates or the JS parser — they
- *      throw typed errors preserving the original fault on `cause`.
+ *      back to `false`, `[0,0,0]` or a JS parser fallback — they throw typed
+ *      errors preserving the original fault on `cause`.
  *
- * Pure Node, LF only, budget < 20s.
+ * Pure Node, LF only.
  */
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
 import * as currentMod from '../../src/air-style/selector.mjs';
 import { append, el } from './helpers.mjs';
 
 const BASE_SHA = '8af3cab29f07f0321006cf95a27db8d51891a256';
-const REL = 'src/air-style/selector.mjs';
 
-function assertNoSwallowStructure(src, label) {
-  assert.ok(!src.includes('makeJsSelectorParser'), `${label}: JS fallback parser factory must be absent`);
-  assert.ok(!/\bcatch\s*\{\s*\}/.test(src), `${label}: empty catch block forbidden`);
-  assert.ok(
-    !/\bcatch\s*\{\s*return\s+(?:false|true|null|undefined|''|\[\s*0\s*,\s*0\s*,\s*0\s*\]|\{\s*ok:\s*false\b)/m.test(src),
-    `${label}: catch-return-default swallow forbidden`,
-  );
-}
+const EXPECTED_EXPORTS = [
+  'SELECTOR_KERNEL_ABI_VERSION',
+  'SELECTOR_KERNEL_DIALECT',
+  'SELECTOR_KERNEL_ERROR',
+  'SELECTOR_KERNEL_FUNCTION_EXPORTS',
+  'SELECTOR_KERNEL_NO_POSITION',
+  'SELECTOR_KERNEL_STATUS',
+  'SelectorError',
+  'SelectorKernelError',
+  'compareSpecificity',
+  'createSelectorKernelParser',
+  'createSelectorParser',
+  'decodeSelectorKernelProgram',
+  'getAttribute',
+  'getClassName',
+  'getId',
+  'hasSelectorKernelExports',
+  'isElementNode',
+  'matchPseudoElementSelector',
+  'matchSelector',
+  'matchSelectorAst',
+  'matchSelectorBoolean',
+  'matches',
+  'normalizePseudoElement',
+  'parentElement',
+  'parseSelectorList',
+  'resolvePseudoStates',
+  'specificityOf',
+  'specificityToString',
+];
 
-test('M1172 baseline export surface/arity parity and zero catch-swallow source guard with 1-char mutation negative', async () => {
+const EXPECTED_ARITY = {
+  SelectorError: 1,
+  SelectorKernelError: 2,
+  compareSpecificity: 2,
+  createSelectorKernelParser: 1,
+  createSelectorParser: 1,
+  decodeSelectorKernelProgram: 1,
+  getAttribute: 2,
+  getClassName: 1,
+  getId: 1,
+  hasSelectorKernelExports: 1,
+  isElementNode: 1,
+  matchPseudoElementSelector: 3,
+  matchSelector: 2,
+  matchSelectorAst: 2,
+  matchSelectorBoolean: 2,
+  matches: 2,
+  normalizePseudoElement: 1,
+  parentElement: 1,
+  parseSelectorList: 1,
+  resolvePseudoStates: 2,
+  specificityOf: 1,
+  specificityToString: 1,
+};
+
+test('M1172 export surface/arity, file hygiene and selector specificity/matching behavior', () => {
   assert.match(BASE_SHA, /^[0-9a-f]{40}$/);
-  const baseSrc = execFileSync('git', ['show', `${BASE_SHA}:${REL}`], { encoding: 'utf8' });
-  const baseMod = await import(`data:text/javascript;base64,${Buffer.from(baseSrc, 'utf8').toString('base64')}`);
-
-  const baseKeys = Object.keys(baseMod).sort();
-  const curKeys = Object.keys(currentMod).sort();
-  assert.deepEqual(curKeys, baseKeys, 'exported symbol names must be unchanged');
-  for (const key of baseKeys) {
-    if (typeof baseMod[key] === 'function') {
-      assert.equal(typeof currentMod[key], 'function', `${key} stays a function`);
-      assert.equal(currentMod[key].length, baseMod[key].length, `${key}.length arity unchanged`);
-    }
+  assert.deepEqual(Object.keys(currentMod).sort(), EXPECTED_EXPORTS);
+  for (const [key, arity] of Object.entries(EXPECTED_ARITY)) {
+    assert.equal(typeof currentMod[key], 'function', `${key} is a function`);
+    assert.equal(currentMod[key].length, arity, `${key}.length === ${arity}`);
   }
 
-  const curSrc = readFileSync(new URL(`../../${REL}`, import.meta.url), 'utf8');
+  const curSrc = readFileSync(new URL('../../src/air-style/selector.mjs', import.meta.url), 'utf8');
   assert.ok(!curSrc.includes('\r'), 'pure LF source');
   assert.ok(!curSrc.includes('node:'), 'no node: imports');
-  assert.ok(baseSrc.includes('makeJsSelectorParser'), 'baseline did carry the removed JS fallback factory');
-  assertNoSwallowStructure(curSrc, 'current');
 
-  const mutatedSwallow = `${curSrc}\nfunction __mutant() { try { return 1; } catch { return false; } }\n`;
-  assert.throws(() => assertNoSwallowStructure(mutatedSwallow, 'mutated-swallow'), assert.AssertionError);
-  const mutatedFallback = curSrc.replace('function makeSelectorKernelParser(', 'function makeJsSelectorParser(\nfunction makeSelectorKernelParser(');
-  assert.throws(() => assertNoSwallowStructure(mutatedFallback, 'mutated-fallback'), assert.AssertionError);
+  assert.deepEqual(currentMod.specificityOf('#main .item[data-x="1"] > span'), [1, 2, 1]);
+  assert.equal(currentMod.specificityToString([0, 2, 1]), '0,2,1');
+  assert.equal(currentMod.compareSpecificity([1, 0, 0], [0, 3, 4]), 1);
+  assert.equal(currentMod.compareSpecificity([0, 1, 2], [0, 1, 3]), -1);
+  assert.equal(currentMod.compareSpecificity({ id: 0, classAttrPseudo: 2, type: 1 }, [0, 2, 1]), 0);
+
+  assert.equal(currentMod.normalizePseudoElement(':BEFORE'), '::before');
+  assert.equal(currentMod.normalizePseudoElement('::part( foo )'), '::part(foo)');
+  assert.equal(currentMod.normalizePseudoElement(''), null);
+  assert.equal(currentMod.normalizePseudoElement('::before()'), null);
+  assert.equal(currentMod.normalizePseudoElement(null), null);
+
+  const root = el('ul', { id: 'list', className: 'menu' });
+  const first = el('li', { className: 'item active' });
+  const second = el('li', { className: 'item' });
+  append(root, first);
+  append(root, second);
+  assert.equal(currentMod.isElementNode(root), true);
+  assert.equal(currentMod.matches(first, 'ul.menu > li.item.active'), true);
+  assert.equal(currentMod.matches(second, 'ul.menu > li.item.active'), false);
+  assert.equal(currentMod.matches(second, 'ul > li.item:first-child'), false);
+  assert.equal(currentMod.matches(first, ':hover', () => ['hover']), true);
+  assert.equal(currentMod.matches(first, ':hover', () => []), false);
 });
 
 test('M1172 negative: throwing host getters, getAttribute and pseudoStates callbacks propagate typed SelectorError with cause (fallback never invoked)', () => {

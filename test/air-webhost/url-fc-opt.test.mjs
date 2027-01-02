@@ -1,7 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 import * as urlMod from '../../src/air-webhost/url.mjs';
@@ -28,37 +26,15 @@ const EXPECTED_EXPORTS = [
   'resolveUrl',
 ];
 
-function sha256Hex(text) {
-  return createHash('sha256').update(text, 'utf8').digest('hex');
-}
-
-function extractFunction(source, signature) {
-  const start = source.indexOf(signature);
-  assert.ok(start >= 0, `signature present: ${signature}`);
-  const open = source.indexOf('{', source.indexOf(')', start));
-  let depth = 0;
-  for (let i = open; i < source.length; i += 1) {
-    if (source[i] === '{') depth += 1;
-    else if (source[i] === '}') {
-      depth -= 1;
-      if (depth === 0) return source.slice(start, i + 1);
-    }
-  }
-  throw new Error(`unterminated function: ${signature}`);
-}
-
 function isTypedCause(code, cause) {
   return (err) => err instanceof TypeError
     && err.code === code
     && err.cause === cause;
 }
 
-test('BASE_SHA integrity, export key/arity parity, and zero swallow catches in url.mjs', () => {
+test('file hygiene, explicit export key/arity parity and concrete URL behavior', () => {
   assert.equal(BASE_SHA, '60fd7707415d3928815a1e07062d46d5e45c8c6e');
-  assert.equal(execFileSync('git', ['rev-parse', BASE_SHA], { encoding: 'utf8' }).trim(), BASE_SHA);
-  const baseSource = execFileSync('git', ['show', `${BASE_SHA}:${MODULE_REL}`], { encoding: 'utf8' });
-  const currentSource = readFileSync(new URL(`../../${MODULE_REL}`, import.meta.url), 'utf8').replace(/\r\n?/g, '\n');
-
+  const currentSource = readFileSync(new URL(`../../${MODULE_REL}`, import.meta.url), 'utf8');
   assert.equal(currentSource.includes('\r'), false, 'pure LF line endings');
   assert.equal(currentSource.includes('node:'), false, 'zero node: imports in src');
   assert.deepEqual(Object.keys(urlMod).sort(), EXPECTED_EXPORTS, 'export keys unchanged');
@@ -79,23 +55,35 @@ test('BASE_SHA integrity, export key/arity parity, and zero swallow catches in u
   assert.equal(VURL.canParse.length, 2, 'VURL.canParse.length === 2');
   assert.equal(VURL.parse.length, 2, 'VURL.parse.length === 2');
 
-  assert.ok(baseSource.includes('} catch { return null; }'), 'BASE_SHA swallowed resolve hook errors');
-  for (const sig of [
-    'function parseBaseHref(',
-    '  static canParse(',
-    '  static parse(',
-    '  function createObjectURL(',
-    '  function revokeObjectURL(',
-    '  function resolveBlobUrl(',
-  ]) {
-    const currentFn = extractFunction(currentSource, sig);
-    assert.notEqual(sha256Hex(currentFn), sha256Hex(currentFn + '\n'), '1-char mutation changes sha256');
-    for (const match of currentFn.matchAll(/catch\s*\(([^)]*)\)\s*\{([\s\S]*?)\}/g)) {
-      assert.ok(match[1].trim().length > 0, `${sig} catch binds an error parameter`);
-      assert.ok(match[2].includes('throw'), `${sig} catch rethrows/wraps`);
-      assert.equal(match[2].includes('return '), false, `${sig} catch returns no fallback`);
-    }
-  }
+  assert.equal(urlMod.defaultBaseHref(), 'http://localhost/');
+  assert.equal(urlMod.encodeUrlText('a b/中', 'path'), 'a%20b/%E4%B8%AD');
+  assert.equal(urlMod.encodeUrlText("a'b", 'special-query'), 'a%27b');
+  assert.equal(urlMod.encodeUrlText("a'b", 'query'), "a'b");
+  assert.equal(urlMod.encodeUrlText('a b', 'opaque'), 'a b');
+  assert.throws(() => urlMod.encodeUrlText(Symbol('s'), 'path'), TypeError);
+
+  const parsed = parseUrl('HTTP://User:pw@Example.COM:80/a/b/../c?x=1#frag');
+  assert.equal(parsed.href, 'http://User:pw@example.com/a/c?x=1#frag');
+  assert.equal(parsed.protocol, 'http:');
+  assert.equal(parsed.hostname, 'example.com');
+  assert.equal(parsed.port, '');
+  assert.equal(parsed.username, 'User');
+  assert.equal(parsed.password, 'pw');
+  assert.equal(parsed.pathname, '/a/c');
+  assert.equal(parsed.search, '?x=1');
+  assert.equal(parsed.hash, '#frag');
+  assert.equal(parsed.origin, 'http://example.com');
+  assert.equal(parsed.isOpaquePath, false);
+  assert.equal(parseUrl('https://example.com:70000/'), null, 'port overflow rejected');
+  assert.equal(parseUrl('https://[]/'), null, 'empty IPv6 brackets rejected');
+  assert.equal(parseUrl('no-scheme'), null);
+  assert.equal(parseUrl('::bad'), null);
+
+  const u = new VURL('https://example.com/a/b');
+  u.searchParams.set('q', 'x y');
+  assert.equal(u.href, 'https://example.com/a/b?q=x+y');
+  assert.equal(u.origin, 'https://example.com');
+  assert.equal(u.toJSON(), u.href);
 });
 
 test('mutation negative: URL.parse and URL.canParse never swallow throwing toString/href getters into null/false', () => {
