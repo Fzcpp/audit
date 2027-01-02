@@ -13,13 +13,13 @@
 // Two layers:
 //   1. Always-run coverage with a JS mock of the abi-v8 export contract:
 //      feature detection (missing / partial / wrong stride / wrong ABI /
-//      wrapper shapes / throwing probes), adapter construction fail-closed,
+//      wrapper shapes; throwing probes throw ClipPathKernelError), adapter construction fail-closed,
 //      routing + staged input assertions (refbox row kind/insets, viewport,
 //      context, style fontSize/clipShapeRef, decodable UST1 side table),
 //      fail-closed ClipPathKernelError on protocol error / empty table /
 //      malformed table / throwing exports, kernel empty-sentinel
 //      reconstruction without JS oracle geometry, uncovered records declined
-//      before any kernel call, and hostile-input no-throw.
+//      before any kernel call, and typed errors on revoked proxies.
 //   2. Real abi-v8 kernel parity against the committed unified core
 //      `crates/audit-core/dist/audit_core.wasm` (ABI 5, render abi 3):
 //      resolved shapes match `resolveClipPathForBox` within 1e-3 for
@@ -362,22 +362,27 @@ test('M400 detect: wrong stride / wrong ABI version / missing memory fail closed
   assert.equal(noMemReport.reason, 'memory-missing');
 });
 
-test('M400 detect: throwing probes and hostile getters never escape', () => {
+test('M400/ADR-037 detect: throwing probes and hostile getters throw ClipPathKernelError with cause', () => {
   const { exports } = createMockKernel();
+  const assertDetectFault = (fn, reason, causeMessage) => {
+    assert.throws(fn, (error) => {
+      assert.equal(error.name, 'ClipPathKernelError');
+      assert.equal(error.code, 'CLIP_PATH_KERNEL_ERROR');
+      assert.equal(error.reason, reason);
+      assert.equal(error.cause?.message, causeMessage);
+      return true;
+    });
+  };
+
   const throwingAbi = { ...exports, air_render_abi_version: () => { throw new Error('abi boom'); } };
-  const abiReport = detectClipPathKernelAbiV8(throwingAbi);
-  assert.equal(abiReport.available, false);
-  assert.equal(abiReport.reason, 'abi-probe-failed');
+  assertDetectFault(() => detectClipPathKernelAbiV8(throwingAbi), 'abi-probe-threw', 'abi boom');
 
   const throwingStride = { ...exports, air_render_clip_refbox_stride_u32: () => { throw new Error('stride boom'); } };
-  const strideReport = detectClipPathKernelAbiV8(throwingStride);
-  assert.equal(strideReport.available, false);
-  assert.equal(strideReport.reason, 'stride-probe-failed');
+  assertDetectFault(() => detectClipPathKernelAbiV8(throwingStride), 'stride-probe-threw', 'stride boom');
 
   const hostile = {};
   Object.defineProperty(hostile, 'exports', { get() { throw new Error('hostile'); }, enumerable: true });
-  const hostileReport = detectClipPathKernelAbiV8(hostile);
-  assert.equal(hostileReport.available, false);
+  assertDetectFault(() => detectClipPathKernelAbiV8(hostile), 'kernel-source-probe-threw', 'hostile');
 });
 
 test('M400 detect: wrapper / instance / alias shapes normalize to the same kernel', () => {
@@ -747,23 +752,30 @@ test('M400/M550 routing: kernel-uncovered records resolve without calling the ke
   });
 });
 
-test('M400 adapter: hostile inputs never throw', () => {
+test('M400/ADR-037 adapter: invalid records return null per contract; revoked proxies throw typed errors', () => {
   const { exports } = createMockKernel({ clipTable: insetTable({ x: 0, y: 0, w: 5, h: 5 }) });
   const adapter = createClipPathKernelAdapter(exports);
+  clearClipPathKernel();
   const hostile = [
     null, undefined, 42, 'polygon(0 0, 10px 0, 0 10px)', [], {}, { type: 'polygon' },
     { type: 'inset', top: { type: 'length', value: 1, unit: 'bogus' } },
     { type: 'circle', radius: { type: 'length', value: 1, unit: 'calc', expression: 'min(10px, 5%)' } },
   ];
   for (const input of hostile) {
-    assert.doesNotThrow(() => adapter.resolveClipPath(input, BOX, { ...CTX }));
+    assert.equal(adapter.resolveClipPath(input, BOX, { ...CTX }), null);
     assert.doesNotThrow(() => resolveClipPathForBox(input, BOX, { ...CTX }));
   }
   const revoked = Proxy.revocable({}, {});
   revoked.revoke();
-  assert.equal(adapter.resolveClipPath(revoked.proxy, BOX, { ...CTX }), null);
+  assert.throws(
+    () => adapter.resolveClipPath(revoked.proxy, BOX, { ...CTX }),
+    (error) => error.code === 'CLIP_PATH_KERNEL_ERROR' && error.cause instanceof TypeError,
+  );
   assert.equal(adapter.resolveClipPathString(revoked.proxy, BOX, { ...CTX }), null);
-  assert.equal(resolveClipPathForBox(revoked.proxy, BOX, { ...CTX }), null);
+  assert.throws(
+    () => resolveClipPathForBox(revoked.proxy, BOX, { ...CTX }),
+    (error) => error.code === 'CLIP_PATH_ERROR' && error.cause instanceof TypeError,
+  );
 });
 
 // ---------------------------------------------------------------------------

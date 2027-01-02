@@ -709,18 +709,26 @@ test('M450/M550 non-ABI5 cores and missing abi-v8 clip exports fail closed at as
     assert.equal(getClipPathKernel(), null, `ABI ${abi} rejection installs no clip kernel`);
   }
 
-  // A throwing render ABI probe is also rejected at construction (the render
-  // plan core adapter cannot bind), leaving no clip kernel installed.
+  // A throwing render ABI probe fails closed with a typed ClipPathKernelError
+  // (cause preserved) and is also rejected at construction, leaving no clip kernel installed.
   clearClipPathKernel();
   const throwingAbi = {
     ...v5,
     air_render_abi_version: () => { throw new Error('abi probe boom'); },
   };
-  assert.equal(detectClipPathKernelAbiV8(throwingAbi).available, false);
+  assert.throws(
+    () => detectClipPathKernelAbiV8(throwingAbi),
+    (error) => error.name === 'ClipPathKernelError'
+      && error.code === 'CLIP_PATH_KERNEL_ERROR'
+      && error.reason === 'abi-probe-threw'
+      && error.cause?.message === 'abi probe boom',
+  );
   assert.throws(
     () => buildWiringAssembly(throwingAbi, v5.memory),
     (error) => error.name === 'AirAssemblyError'
-      && error.code === AIR_ASSEMBLY_ERROR.RUNTIME_FAILED,
+      && error.code === AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID
+      && error.cause?.code === 'CLIP_PATH_KERNEL_ERROR'
+      && error.cause?.cause?.message === 'abi probe boom',
   );
   assert.equal(getClipPathKernel(), null, 'throwing ABI probe installs no clip kernel');
 

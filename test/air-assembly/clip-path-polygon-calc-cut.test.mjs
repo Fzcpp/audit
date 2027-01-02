@@ -388,23 +388,29 @@ test('M1259 var() inside inset()/circle() calc resolves through ctx.vars', () =>
   assert.ok(Math.abs(circle.radius - expected) < 1e-9, `radius ${circle.radius} ~= ${expected}`);
 });
 
-test('M1259 hostile var/inherit inputs fail closed without throwing', () => {
+test('M1259/ADR-037 var/inherit CSS grammar misses return null while throwing host getters fail closed', () => {
   // Self-referential var (infinite substitution) -> null, no hang/throw.
   const cyclicVars = { ...CTX, vars: { '--cut': 'var(--cut)' } };
   assert.equal(resolveClipPathString(BOXHEAD_VAR, BOX, cyclicVars), null);
-  // var() resolving to a non-length -> null.
+  // var() resolving to a non-length -> null (CSS var() grammar contract).
   assert.equal(resolveClipPathString(BOXHEAD_VAR, BOX, { ...CTX, vars: { '--cut': 'red' } }), null);
-  // vars map with a throwing getter -> fail closed.
+  // vars map with a throwing getter -> typed fail-closed error with cause.
   const hostileVars = {};
   Object.defineProperty(hostileVars, '--cut', { get() { throw new Error('boom'); } });
-  assert.equal(resolveClipPathString(BOXHEAD_VAR, BOX, { ...CTX, vars: hostileVars }), null);
+  assert.throws(
+    () => resolveClipPathString(BOXHEAD_VAR, BOX, { ...CTX, vars: hostileVars }),
+    (error) => error.code === 'CLIP_PATH_ERROR' && error.cause?.message === 'boom',
+  );
   // Non-object vars / non-string values -> null where the var is needed.
   assert.equal(resolveClipPathString(BOXHEAD_VAR, BOX, { ...CTX, vars: 'nope' }), null);
   assert.equal(resolveClipPathString(BOXHEAD_VAR, BOX, { ...CTX, vars: { '--cut': 12 } }), null);
-  // Hostile parentClipPath getter -> null, never throws.
+  // Hostile parentClipPath getter -> typed error, never swallowed to null.
   const hostileCtx = {};
   Object.defineProperty(hostileCtx, 'parentClipPath', { get() { throw new Error('boom'); } });
-  assert.equal(resolveClipPathForBox({ type: 'inherit' }, BOX, hostileCtx), null);
+  assert.throws(
+    () => resolveClipPathForBox({ type: 'inherit' }, BOX, hostileCtx),
+    (error) => error.code === 'CLIP_PATH_ERROR' && error.cause?.message === 'boom',
+  );
   // var() payload that breaks out of the calc (unbalanced parens) -> null.
   assert.equal(
     resolveClipPathString('polygon(0 0, calc(100% - var(--cut)) 0, 0 100%)', BOX, { ...CTX, vars: { '--cut': '12px)' } }),
