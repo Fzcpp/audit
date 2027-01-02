@@ -2158,7 +2158,7 @@ function resolveLayoutMetricsProvider(opts) {
 
 const ZERO_KERN_FN = () => 0;
 
-function makeMetricReader(metricsProviderInput, fontSpec) {
+function makeMetricReader(metricsProviderInput, fontSpec, sizePxOverride) {
   // A FontShaperAuthority is normalized through its own provider adapter so
   // its face-size guard, NO_FACE / DISPOSED / ENGINE_STATE_CONFLICT errors and
   // parsed-face metrics reach layoutText unchanged (fail-closed).
@@ -2199,18 +2199,20 @@ function makeMetricReader(metricsProviderInput, fontSpec) {
   // 或带 familyList 的 font 描述会静默丢失回退链/列表（主 family 未注册时误抛 FACE_NOT_FOUND
   // 或误取默认 face），混合 CJK/Latin 回退度量因此不可达。仅在调用方显式给出时透传，
   // 缺省 face 键集与既有测试钉住的形状不变。
+  const fontSizePx = sizePxOverride === undefined ? fontSpec.sizePx : sizePxOverride;
   const face = {
     family,
     fontFamily: family,
-    sizePx: fontSpec.sizePx,
-    fontSizePx: fontSpec.sizePx,
-    fontSize: fontSpec.sizePx,
+    sizePx: fontSizePx,
+    fontSizePx,
+    fontSize: fontSizePx,
     weight,
     style,
   };
   for (let i = 0; i < FACE_PASSTHROUGH_KEYS.length; i += 1) {
     const key = FACE_PASSTHROUGH_KEYS[i];
-    if (fontSpec[key] !== undefined) face[key] = fontSpec[key];
+    const value = fontSpec[key];
+    if (value !== undefined) face[key] = value;
   }
 
   // 参数签名探测（M818）：标准契约 (face, codePoint) / (face, left, right)，简化假 provider
@@ -2351,7 +2353,6 @@ function makeMetricReader(metricsProviderInput, fontSpec) {
   const rawDesc = metrics.descent !== undefined ? metrics.descent
     : (metrics.descentPx !== undefined ? metrics.descentPx : metrics.descenderPx);
 
-  const fontSizePx = fontSpec.sizePx;
   // 若 provider 返回的是未缩放的字体单位（带 unitsPerEm 且数值明显超出 px 范围），按比例换算到 px
   const upem = safeFiniteNumber(metrics.unitsPerEm);
   const rawMetricsSize = metrics.sizePx !== undefined
@@ -2797,7 +2798,11 @@ export function layoutText(options = {}) {
   const includeKerning = !fontKerningDisabled && opts.includeKerning !== false && opts.kerning !== false;
 
   const resolvedMetricsProvider = resolveLayoutMetricsProvider(opts);
-  const reader = makeMetricReader(resolvedMetricsProvider, copyObjectWith(font, 'sizePx', fontSizePx));
+  const fontProto = Object.getPrototypeOf(font);
+  const plainFont = (fontProto === Object.prototype || fontProto === null)
+    && Object.keys(font).length === Object.getOwnPropertyNames(font).length;
+  const fontSpec = plainFont ? font : copyObjectWith(font, 'sizePx', fontSizePx);
+  const reader = makeMetricReader(resolvedMetricsProvider, fontSpec, fontSizePx);
   const ascentPx = reader.ascentPx;
   const descentPx = reader.descentPx;
   // lineHeightPx 严格按像素（不把 (0,4) 小数当倍数）；无单位倍数只用于 opts.lineHeight。
@@ -3493,11 +3498,13 @@ function kernelScalarCount(text) {
 // Strict UTF-8 encoding without TextEncoder (lone surrogates -> U+FFFD, the
 // same convention as the kernel-side surrogate handling).
 function encodeKernelUtf8(text) {
-  const bytes = [];
-  for (let i = 0; i < text.length; i += 1) {
+  const len = text.length;
+  const out = new Uint8Array(len * 3);
+  let n = 0;
+  for (let i = 0; i < len; i += 1) {
     let cp = text.charCodeAt(i);
     if (cp >= 0xd800 && cp <= 0xdbff) {
-      if (i + 1 < text.length) {
+      if (i + 1 < len) {
         const low = text.charCodeAt(i + 1);
         if (low >= 0xdc00 && low <= 0xdfff) {
           cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
@@ -3512,21 +3519,26 @@ function encodeKernelUtf8(text) {
       cp = 0xfffd;
     }
     if (cp < 0x80) {
-      bytes.push(cp);
+      out[n] = cp;
+      n += 1;
     } else if (cp < 0x800) {
-      bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+      out[n] = 0xc0 | (cp >> 6);
+      out[n + 1] = 0x80 | (cp & 0x3f);
+      n += 2;
     } else if (cp < 0x10000) {
-      bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      out[n] = 0xe0 | (cp >> 12);
+      out[n + 1] = 0x80 | ((cp >> 6) & 0x3f);
+      out[n + 2] = 0x80 | (cp & 0x3f);
+      n += 3;
     } else {
-      bytes.push(
-        0xf0 | (cp >> 18),
-        0x80 | ((cp >> 12) & 0x3f),
-        0x80 | ((cp >> 6) & 0x3f),
-        0x80 | (cp & 0x3f),
-      );
+      out[n] = 0xf0 | (cp >> 18);
+      out[n + 1] = 0x80 | ((cp >> 12) & 0x3f);
+      out[n + 2] = 0x80 | ((cp >> 6) & 0x3f);
+      out[n + 3] = 0x80 | (cp & 0x3f);
+      n += 4;
     }
   }
-  return Uint8Array.from(bytes);
+  return n === out.length ? out : out.subarray(0, n);
 }
 
 function kernelStatusError(exportName, status, context = undefined) {
@@ -3821,14 +3833,6 @@ export function createTextLayoutKernel(source, options = {}) {
 
   function writeSlotBytes(ptr, bytes) {
     new Uint8Array(memory.buffer, ptr, bytes.byteLength).set(bytes);
-  }
-
-  function writeSlotU32(ptr, value) {
-    new DataView(memory.buffer).setUint32(ptr, value >>> 0, true);
-  }
-
-  function writeSlotF32(ptr, value) {
-    new DataView(memory.buffer).setFloat32(ptr, value, true);
   }
 
   function readSlotU32(ptr) {
@@ -4138,19 +4142,35 @@ export function createTextLayoutKernel(source, options = {}) {
       const countPtr = allocSlot(slot, 4, 4);
       const metricsPtr = allocSlot(slot, TEXT_LAYOUT_KERNEL_ABI.METRICS_BYTES, 4);
       if (bytes.byteLength > 0) writeSlotBytes(textPtr, bytes);
-      writeSlotF32(optionsPtr + 0, fontSizePx);
-      writeSlotF32(optionsPtr + 4, letterSpacing);
-      writeSlotF32(optionsPtr + 8, wordSpacing);
-      writeSlotF32(optionsPtr + 12, lineHeightPx);
-      writeSlotU32(optionsPtr + 16, whiteSpaceCode);
-      writeSlotU32(optionsPtr + 20, 0);
-      writeSlotU32(optionsPtr + 24, tabSizeRaw);
-      writeSlotU32(optionsPtr + 28, flags);
-      const status = callKernelExport(
-        'air_layout_text_measure',
-        fns.air_layout_text_measure,
-        [handle, assetId, textPtr, bytes.byteLength, optionsPtr, advancesPtr, advancesCap, countPtr, metricsPtr],
-      );
+      const optionsView = new DataView(memory.buffer);
+      optionsView.setFloat32(optionsPtr + 0, fontSizePx, true);
+      optionsView.setFloat32(optionsPtr + 4, letterSpacing, true);
+      optionsView.setFloat32(optionsPtr + 8, wordSpacing, true);
+      optionsView.setFloat32(optionsPtr + 12, lineHeightPx, true);
+      optionsView.setUint32(optionsPtr + 16, whiteSpaceCode >>> 0, true);
+      optionsView.setUint32(optionsPtr + 20, 0, true);
+      optionsView.setUint32(optionsPtr + 24, tabSizeRaw >>> 0, true);
+      optionsView.setUint32(optionsPtr + 28, flags >>> 0, true);
+      let rawStatus;
+      try {
+        rawStatus = fns.air_layout_text_measure(
+          handle, assetId, textPtr, bytes.byteLength, optionsPtr, advancesPtr, advancesCap, countPtr, metricsPtr,
+        );
+      } catch (error) {
+        throw textLayoutKernelError(
+          `text-layout kernel air_layout_text_measure threw: ${error && error.message ? error.message : String(error)}`,
+          TEXT_LAYOUT_KERNEL_ERROR.EXPORT_CALL_FAILED,
+          { exportName: 'air_layout_text_measure' },
+        );
+      }
+      if (typeof rawStatus !== 'number' || !Number.isInteger(rawStatus)) {
+        throw textLayoutKernelError(
+          `text-layout kernel air_layout_text_measure returned a non-integer result ${String(rawStatus)}`,
+          TEXT_LAYOUT_KERNEL_ERROR.INVALID_RESULT,
+          { exportName: 'air_layout_text_measure' },
+        );
+      }
+      const status = rawStatus >>> 0;
       if (status !== TEXT_LAYOUT_KERNEL_ABI.STATUS.OK) {
         throw kernelStatusError('air_layout_text_measure', status, { fontAssetId: assetId });
       }
@@ -4386,7 +4406,7 @@ export function measureTextRun(options = {}) {
     return { text: normalized, ...measured };
   }
 
-  const reader = makeMetricReader(resolveLayoutMetricsProvider(opts), copyObjectWith(font, 'sizePx', fontSizePx));
+  const reader = makeMetricReader(resolveLayoutMetricsProvider(opts), font, fontSizePx);
   let fallbackFont = font;
   if (tabularExplicit === true && !effectiveTabularNumericRequested(font)) {
     fallbackFont = copyObjectWith(font, 'fontVariantNumeric', 'tabular-nums');
