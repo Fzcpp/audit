@@ -6531,7 +6531,20 @@ function matchStageRectInline(rawLayout, snapRects, baseR) {
             && snapRects[baseR + 4] === lh;
         }
       }
-    } else if (!ArrayBuffer.isView(rawLayout)) {
+    } else if (ArrayBuffer.isView(rawLayout)) {
+      if (rawLayout.length >= 4) {
+        const lx = Number(rawLayout[0]);
+        const ly = Number(rawLayout[1]);
+        const lw = Number(rawLayout[2]);
+        const lh = Number(rawLayout[3]);
+        if (Number.isFinite(lx) && Number.isFinite(ly) && Number.isFinite(lw) && Number.isFinite(lh)) {
+          return snapRects[baseR] === 1 && snapRects[baseR + 1] === lx
+            && snapRects[baseR + 2] === ly && snapRects[baseR + 3] === lw
+            && snapRects[baseR + 4] === lh;
+        }
+      }
+      return snapRects[baseR] === 0;
+    } else {
       const rx = rawLayout.x;
       const ry = rawLayout.y;
       if (typeof rx === 'number' && typeof ry === 'number' && Number.isFinite(rx) && Number.isFinite(ry)) {
@@ -6566,6 +6579,7 @@ function matchStageRectInline(rawLayout, snapRects, baseR) {
 
 function matchRowOfTripleInline(rowOf, node, prevTriple) {
   const hasPrev = prevTriple !== null && prevTriple !== undefined;
+  const stride = STYLE_STRIDE_U32;
   for (let p = 0; p < 3; p += 1) {
     let value;
     try {
@@ -6585,8 +6599,21 @@ function matchRowOfTripleInline(rowOf, node, prevTriple) {
     }
     // Mirror `coerceStyleWords`: only 128-word arrays / typed-array views are
     // accepted by the full rebuild; anything else must fall back (fail-closed).
-    if (prevRow === null || raw.length !== STYLE_STRIDE_U32) return false;
+    if (prevRow === null || raw.length !== stride) return false;
     if (!Array.isArray(raw) && !ArrayBuffer.isView(raw)) return false;
+    if (raw instanceof Uint32Array && ArrayBuffer.isView(prevRow) && prevRow instanceof Uint32Array) {
+      for (let w = 0; w < stride; w += 8) {
+        if (raw[w] !== prevRow[w]
+          || raw[w + 1] !== prevRow[w + 1]
+          || raw[w + 2] !== prevRow[w + 2]
+          || raw[w + 3] !== prevRow[w + 3]
+          || raw[w + 4] !== prevRow[w + 4]
+          || raw[w + 5] !== prevRow[w + 5]
+          || raw[w + 6] !== prevRow[w + 6]
+          || raw[w + 7] !== prevRow[w + 7]) return false;
+      }
+      continue;
+    }
     if (!matchCoercedWordsInline(raw, prevRow, 0)) return false;
   }
   return true;
@@ -6598,6 +6625,8 @@ function matchStageTreeInputs(root, input, rowOf, snap) {
   let guard = 0;
   let vIdx = 0;
   let elemIdx = 0;
+  let rowBase = 0;
+  let rectBase = 0;
   const wordStride = STYLE_STRIDE_U32;
   const snapVisited = snap.visited;
   const snapVisitedLength = snapVisited.length;
@@ -6609,11 +6638,12 @@ function matchStageTreeInputs(root, input, rowOf, snap) {
   if (rowOf !== null) {
     while (top > 0) {
       const node = stack[--top];
-      if (!isObjectLike(node)) continue;
+      if (node === null || (typeof node !== 'object' && typeof node !== 'function')) continue;
       guard += 1;
       if (guard > 200000 || vIdx >= snapVisitedLength) return false;
       if (snapVisited[vIdx] !== node) return false;
-      const isElem = node.nodeType === 1 || typeof node.nodeType !== 'number';
+      const nodeType = node.nodeType;
+      const isElem = nodeType === 1 || typeof nodeType !== 'number';
       if ((isElem ? 1 : 0) !== snapVisitedKind[vIdx]) return false;
       vIdx += 1;
       if (!matchRowOfTripleInline(rowOf, node, snapRowMap.get(node))) return false;
@@ -6621,14 +6651,17 @@ function matchStageTreeInputs(root, input, rowOf, snap) {
         const rawRow = input.styleRecordV2Of(node, null);
         if (rawRow === null || rawRow === undefined || typeof rawRow !== 'object' || rawRow.length !== wordStride) return false;
         if (!Array.isArray(rawRow) && !ArrayBuffer.isView(rawRow)) return false;
-        if (!matchCoercedWordsInline(rawRow, snapElemRows, elemIdx * wordStride)) return false;
+        if (!matchCoercedWordsInline(rawRow, snapElemRows, rowBase)) return false;
         let rawLayout = null;
         try { rawLayout = input.layoutOf(node); } catch (_layoutErr) { rawLayout = null; }
-        if (!matchStageRectInline(rawLayout, snapElemRects, elemIdx * 5)) return false;
+        if (!matchStageRectInline(rawLayout, snapElemRects, rectBase)) return false;
         elemIdx += 1;
+        rowBase += wordStride;
+        rectBase += 5;
       }
       if (typeof node === 'object') {
-        const kids = Array.isArray(node.childNodes) ? node.childNodes : (Array.isArray(node.children) ? node.children : null);
+        const childNodes = node.childNodes;
+        const kids = Array.isArray(childNodes) ? childNodes : (Array.isArray(node.children) ? node.children : null);
         if (kids !== null) {
           for (let i = kids.length - 1; i >= 0; i -= 1) stack[top++] = kids[i];
         }
@@ -6637,11 +6670,12 @@ function matchStageTreeInputs(root, input, rowOf, snap) {
   } else {
     while (top > 0) {
       const node = stack[--top];
-      if (!isObjectLike(node)) continue;
+      if (node === null || (typeof node !== 'object' && typeof node !== 'function')) continue;
       guard += 1;
       if (guard > 200000 || vIdx >= snapVisitedLength) return false;
       if (snapVisited[vIdx] !== node) return false;
-      const isElem = node.nodeType === 1 || typeof node.nodeType !== 'number';
+      const nodeType = node.nodeType;
+      const isElem = nodeType === 1 || typeof nodeType !== 'number';
       if ((isElem ? 1 : 0) !== snapVisitedKind[vIdx]) return false;
       vIdx += 1;
       const prevT = snapRowMap.get(node);
@@ -6650,21 +6684,24 @@ function matchStageTreeInputs(root, input, rowOf, snap) {
         const rawRow = input.styleRecordV2Of(node, null);
         if (rawRow === null || rawRow === undefined || typeof rawRow !== 'object' || rawRow.length !== wordStride) return false;
         if (!Array.isArray(rawRow) && !ArrayBuffer.isView(rawRow)) return false;
-        if (!matchCoercedWordsInline(rawRow, snapElemRows, elemIdx * wordStride)) return false;
+        if (!matchCoercedWordsInline(rawRow, snapElemRows, rowBase)) return false;
         let rawLayout = null;
         try { rawLayout = input.layoutOf(node); } catch (_layoutErr) { rawLayout = null; }
-        if (!matchStageRectInline(rawLayout, snapElemRects, elemIdx * 5)) return false;
+        if (!matchStageRectInline(rawLayout, snapElemRects, rectBase)) return false;
         elemIdx += 1;
+        rowBase += wordStride;
+        rectBase += 5;
       }
       if (typeof node === 'object') {
-        const kids = Array.isArray(node.childNodes) ? node.childNodes : (Array.isArray(node.children) ? node.children : null);
+        const childNodes = node.childNodes;
+        const kids = Array.isArray(childNodes) ? childNodes : (Array.isArray(node.children) ? node.children : null);
         if (kids !== null) {
           for (let i = kids.length - 1; i >= 0; i -= 1) stack[top++] = kids[i];
         }
       }
     }
   }
-  return vIdx === snapVisitedLength && elemIdx * 5 === snapElemRectsLength;
+  return vIdx === snapVisitedLength && rectBase === snapElemRectsLength;
 }
 
 function stageViewportSame(a, b) {
@@ -8924,6 +8961,24 @@ function applyItemMatrixRows(items, itemMatrixWords) {
   }
 }
 
+function remapDrawEntries(list, key, indexMap) {
+  const remappedList = [];
+  for (let i = 0, ln = list.length; i < ln; i += 1) {
+    const entry = list[i];
+    if (!entry || !Number.isInteger(entry[key])) {
+      if (entry !== null) remappedList.push(entry);
+      continue;
+    }
+    const mapped = indexMap[entry[key]];
+    if (mapped >= 0) {
+      const copy = { ...entry };
+      copy[key] = mapped;
+      remappedList.push(copy);
+    }
+  }
+  return remappedList;
+}
+
 function decodeBatchRows(batchWords) {
   const count = Math.floor(batchWords.length / BATCH_STRIDE_U32);
   const out = new Array(count);
@@ -9771,8 +9826,11 @@ function attachKernelBorderColors(out, items) {
   }
 }
 
+const EMPTY_DECODE_ROWS = [];
+
 function decodeKernelOutputs(out) {
-  const viewport = out.prepared.viewport;
+  const prepared = out.prepared;
+  const viewport = prepared.viewport;
   const itemWords = out.itemWords;
   const items = decodeItemRows(itemWords);
   attachKernelBorderColors(out, items);
@@ -9786,17 +9844,17 @@ function decodeKernelOutputs(out) {
   // layers match the JS plan oracle byte-for-byte. Fall back to the table row
   // whenever the raw layer sequence cannot be aligned 1:1 (invisible-layer
   // count mismatch, or unavailable/ambiguous staged meta).
-  const rawTextShadowMeta = out.prepared ? out.prepared.nodeTextShadowMeta : null;
+  const rawTextShadowMeta = prepared ? prepared.nodeTextShadowMeta : null;
   const textShadowMeta = rawTextShadowMeta instanceof Map ? rawTextShadowMeta : null;
-  const rawPseudoTextShadowMeta = out.prepared ? out.prepared.pseudoTextShadowMeta : null;
+  const rawPseudoTextShadowMeta = prepared ? prepared.pseudoTextShadowMeta : null;
   const pseudoTextShadowMeta = rawPseudoTextShadowMeta instanceof Map ? rawPseudoTextShadowMeta : null;
-  const pseudoItemMeta = out.prepared && out.prepared.pseudoItemMeta instanceof Map
-    ? out.prepared.pseudoItemMeta
+  const pseudoItemMeta = prepared && prepared.pseudoItemMeta instanceof Map
+    ? prepared.pseudoItemMeta
     : null;
-  const textShadowCount = Math.floor(out.textShadows.length / TEXT_SHADOW_STRIDE_FLOATS);
+  const shadowWords = out.textShadows;
+  const textShadowCount = Math.floor(shadowWords.length / TEXT_SHADOW_STRIDE_FLOATS);
   if (textShadowCount > 0) {
     const textShadowRowsByItem = new Map();
-    const shadowWords = out.textShadows;
     for (let i = 0, base = 0; i < textShadowCount; i += 1, base += TEXT_SHADOW_STRIDE_FLOATS) {
       const itemIndex = Math.round(shadowWords[base]);
       const rows = textShadowRowsByItem.get(itemIndex);
@@ -9812,8 +9870,10 @@ function decodeKernelOutputs(out) {
         ? (pseudoTextShadowMeta ? pseudoTextShadowMeta.get(`${item.nodeId}:${pcode}:${f32Bits(item.opacity)}`) : null)
         : (textShadowMeta ? textShadowMeta.get(item.nodeId) : null);
       if (meta && Array.isArray(meta.layers) && meta.layers.length > 0) {
+        const metaLayers = meta.layers;
         const rebuilt = [];
-        for (const raw of meta.layers) {
+        for (let li = 0, ln = metaLayers.length; li < ln; li += 1) {
+          const raw = metaLayers[li];
           const alpha = clamp01(raw.color[3] * meta.opacity);
           if (!(alpha > 0)) continue;
           rebuilt.push({
@@ -9843,8 +9903,11 @@ function decodeKernelOutputs(out) {
           };
         }
       }
-      if (Array.isArray(item.textShadow)) item.textShadow.push(...layers);
-      else item.textShadow = layers;
+      if (Array.isArray(item.textShadow)) {
+        for (let li = 0, ln = layers.length; li < ln; li += 1) item.textShadow.push(layers[li]);
+      } else {
+        item.textShadow = layers;
+      }
     }
   }
   // Composite items reattach resolvedClipPath decoded from the clip table.
@@ -9976,7 +10039,7 @@ function decodeKernelOutputs(out) {
         { label: 'filterMatrices', matrixCount: filterMatrices.length, stateCount: filterStates.length },
       );
     }
-    for (let i = 0; i < filterStates.length; i += 1) {
+    for (let i = 0, fn = filterStates.length; i < fn; i += 1) {
       const state = filterStates[i];
       const row = filterMatrices[i];
       if (row.itemIndex !== state.itemIndex) {
@@ -9993,10 +10056,19 @@ function decodeKernelOutputs(out) {
           { label: 'filterMatrices', row: i, itemIndex: row.itemIndex },
         );
       }
-      const finite = Number.isFinite(row.alpha) && Number.isFinite(row.blurPx)
-        && row.matrix.every((value) => Number.isFinite(value))
-        && row.offset.every((value) => Number.isFinite(value))
-        && row.reserved.every((word) => word === 0);
+      let finite = Number.isFinite(row.alpha) && Number.isFinite(row.blurPx);
+      const rm = row.matrix;
+      for (let k = 0; finite && k < rm.length; k += 1) {
+        if (!Number.isFinite(rm[k])) finite = false;
+      }
+      const ro = row.offset;
+      for (let k = 0; finite && k < ro.length; k += 1) {
+        if (!Number.isFinite(ro[k])) finite = false;
+      }
+      const rr = row.reserved;
+      for (let k = 0; finite && k < rr.length; k += 1) {
+        if (rr[k] !== 0) finite = false;
+      }
       if (!finite) {
         throw coreError(
           `render-plan kernel filter-matrix row ${i} (item ${row.itemIndex}) carries a non-finite matrix/offset/alpha/blurPx or non-zero reserved word`,
@@ -10021,7 +10093,7 @@ function decodeKernelOutputs(out) {
   const filterStepMatrices = filterStepMatrixAvailable
     ? decodeFilterStepMatrixRows(out.filterStepMatrices)
     : [];
-  const filterStepMatrixByKey = new Map();
+  let filterStepMatrixByKey = null;
   if (filterSteps.length > 0 && !filterStepMatrixAvailable) {
     throw coreError(
       `render-plan kernel filter-step table has ${filterSteps.length} row(s) but the filter-step-matrix table is unavailable`,
@@ -10037,7 +10109,7 @@ function decodeKernelOutputs(out) {
         { label: 'filterStepMatrices', matrixCount: filterStepMatrices.length, stepCount: filterSteps.length },
       );
     }
-    for (let i = 0; i < filterSteps.length; i += 1) {
+    for (let i = 0, sn = filterSteps.length; i < sn; i += 1) {
       const step = filterSteps[i];
       const row = filterStepMatrices[i];
       if (row.itemIndex !== step.itemIndex || row.stepIndex !== step.stepIndex) {
@@ -10054,9 +10126,19 @@ function decodeKernelOutputs(out) {
           },
         );
       }
-      const finite = row.matrix.every((value) => Number.isFinite(value))
-        && row.offset.every((value) => Number.isFinite(value))
-        && row.reserved.every((word) => word === 0);
+      let finite = true;
+      const rm = row.matrix;
+      for (let k = 0; k < rm.length; k += 1) {
+        if (!Number.isFinite(rm[k])) { finite = false; break; }
+      }
+      const ro = row.offset;
+      for (let k = 0; finite && k < ro.length; k += 1) {
+        if (!Number.isFinite(ro[k])) finite = false;
+      }
+      const rr = row.reserved;
+      for (let k = 0; finite && k < rr.length; k += 1) {
+        if (rr[k] !== 0) finite = false;
+      }
       if (!finite) {
         throw coreError(
           `render-plan kernel filter-step-matrix row ${i} (item ${row.itemIndex} step ${row.stepIndex}) carries a non-finite matrix/offset or non-zero reserved word`,
@@ -10064,6 +10146,7 @@ function decodeKernelOutputs(out) {
           { label: 'filterStepMatrices', row: i, itemIndex: row.itemIndex, stepIndex: row.stepIndex },
         );
       }
+      if (filterStepMatrixByKey === null) filterStepMatrixByKey = new Map();
       let byStep = filterStepMatrixByKey.get(row.itemIndex);
       if (byStep === undefined) {
         byStep = new Map();
@@ -10079,12 +10162,12 @@ function decodeKernelOutputs(out) {
     if (list) list.push(row);
     else filterFunctionsByItem.set(row.itemIndex, [row]);
   }
-  const preparedUst1 = out.prepared ? out.prepared.ust1Words : null;
+  const preparedUst1 = prepared ? prepared.ust1Words : null;
   const filterUst1Info = filterStates.length > 0 && preparedUst1 !== null && preparedUst1 !== undefined
     ? readUst1S2dInfo(preparedUst1)
     : null;
-  const filterStrings = filterUst1Info ? filterUst1Info.strings : [];
-  for (let stateIndex = 0; stateIndex < filterStates.length; stateIndex += 1) {
+  const filterStrings = filterUst1Info ? filterUst1Info.strings : EMPTY_DECODE_ROWS;
+  for (let stateIndex = 0, fsn = filterStates.length; stateIndex < fsn; stateIndex += 1) {
     const state = filterStates[stateIndex];
     const item = items[state.itemIndex];
     if (!item || item.role !== 'filter') {
@@ -10094,12 +10177,13 @@ function decodeKernelOutputs(out) {
         { label: 'filterStates', itemIndex: state.itemIndex },
       );
     }
+    const itemIndex = state.itemIndex;
     const descriptor = reconstructFilterStateDescriptor(
       state,
-      filterStepsByItem.get(state.itemIndex) || [],
-      filterFunctionsByItem.get(state.itemIndex) || [],
+      filterStepsByItem.get(itemIndex) || EMPTY_DECODE_ROWS,
+      filterFunctionsByItem.get(itemIndex) || EMPTY_DECODE_ROWS,
       filterStrings,
-      state.itemIndex,
+      itemIndex,
       filterMatrices[stateIndex] || null,
       filterStepMatrixByKey,
     );
@@ -10122,25 +10206,35 @@ function decodeKernelOutputs(out) {
   // ellipsis metadata and materialize the textDecorations / selectionHighlights
   // mirrors from the staged descriptor info + item row word 70 bits.
   const nodeMetaMap = new Map();
-  const runsInfo = out.prepared.runsInfo;
+  const runsInfo = prepared.runsInfo;
   const runsInfoLen = Array.isArray(runsInfo) ? runsInfo.length : 0;
   for (let ri = 0; ri < runsInfoLen; ri += 1) {
     const info = runsInfo[ri];
     if (!info || !info.nodeMeta) continue;
-    let entry = nodeMetaMap.get(info.nodeId);
+    const nodeMeta = info.nodeMeta;
+    const infoNodeId = info.nodeId;
+    let entry = nodeMetaMap.get(infoNodeId);
     if (!entry) {
       entry = {
-        selectionRecord: info.nodeMeta.selectionRecord || null,
-        textGradient: info.nodeMeta.textGradient || null,
+        selectionRecord: nodeMeta.selectionRecord || null,
+        textGradient: nodeMeta.textGradient || null,
         decorations: [],
-        fontSize: info.nodeMeta.fontSize || 16,
+        fontSize: nodeMeta.fontSize || 16,
       };
-      nodeMetaMap.set(info.nodeId, entry);
+      nodeMetaMap.set(infoNodeId, entry);
     }
-    for (const deco of info.nodeMeta.decorations || []) {
-      if (!entry.decorations.some((d) => d.lineCode === deco.lineCode && d.styleCode === deco.styleCode)) {
-        entry.decorations.push(deco);
+    const decos = nodeMeta.decorations || EMPTY_DECODE_ROWS;
+    const entryDecos = entry.decorations;
+    for (let di = 0, dn = decos.length; di < dn; di += 1) {
+      const deco = decos[di];
+      const lineCode = deco.lineCode;
+      const styleCode = deco.styleCode;
+      let found = false;
+      for (let ei = 0, en = entryDecos.length; ei < en; ei += 1) {
+        const d = entryDecos[ei];
+        if (d.lineCode === lineCode && d.styleCode === styleCode) { found = true; break; }
       }
+      if (!found) entryDecos.push(deco);
     }
   }
   const textDecorations = [];
@@ -10167,9 +10261,12 @@ function decodeKernelOutputs(out) {
       const nm = nodeMetaMap.get(item.nodeId);
       let decoEntry = null;
       if (nm) {
-        decoEntry = nm.decorations.find((d) => d.lineCode === lineCode && d.styleCode === styleCode)
-          || nm.decorations[0]
-          || null;
+        const decos = nm.decorations;
+        for (let di = 0, dn = decos.length; di < dn; di += 1) {
+          const d = decos[di];
+          if (d.lineCode === lineCode && d.styleCode === styleCode) { decoEntry = d; break; }
+        }
+        if (decoEntry === null) decoEntry = decos[0] || null;
       }
       const fontSize = nm && nm.fontSize ? nm.fontSize : 16;
       const thickness = decoEntry && typeof decoEntry.thickness === 'number' && decoEntry.thickness > 0
@@ -10223,9 +10320,10 @@ function decodeKernelOutputs(out) {
   // decoded item and box mirror match the JS plan shape. Duplicate same-origin
   // + pseudo descriptors with the same content-box rect consume their staged
   // descriptors in emission order (per-key cursor).
-  const pseudoItemMetaCursor = new Map();
+  const itemTotal = items.length;
   if (pseudoItemMeta !== null) {
-    for (let i = 0, itemCount = items.length; i < itemCount; i += 1) {
+    const pseudoItemMetaCursor = new Map();
+    for (let i = 0; i < itemTotal; i += 1) {
       const item = items[i];
       if (item.kind !== RENDER_KIND.BOX || item.role !== 'pseudo-content') continue;
       item.placeholder = true;
@@ -10244,7 +10342,7 @@ function decodeKernelOutputs(out) {
       }
     }
   } else {
-    for (let i = 0, itemCount = items.length; i < itemCount; i += 1) {
+    for (let i = 0; i < itemTotal; i += 1) {
       const item = items[i];
       if (item.kind !== RENDER_KIND.BOX || item.role !== 'pseudo-content') continue;
       item.placeholder = true;
@@ -10253,8 +10351,18 @@ function decodeKernelOutputs(out) {
   const boxes = [];
   const backdropBlurs = [];
   const filters = [];
-  for (let i = 0, itemCount = items.length; i < itemCount; i += 1) {
+  const pageSet = new Set();
+  let prevPage = -1;
+  let hasPrevPage = false;
+  for (let i = 0; i < itemTotal; i += 1) {
     const item = items[i];
+    const page = item.texOrAtlasPage;
+    const normalizedPage = Number.isFinite(page) ? Math.max(0, Math.trunc(page)) : 0;
+    if (!hasPrevPage || normalizedPage !== prevPage) {
+      pageSet.add(normalizedPage);
+      prevPage = normalizedPage;
+      hasPrevPage = true;
+    }
     const kind = item.kind;
     const rc = item.roleCode;
     if (kind === RENDER_KIND.BOX && (rc === 1 || rc === 2 || rc === 8)) {
@@ -10314,19 +10422,7 @@ function decodeKernelOutputs(out) {
       filters.push(mirror);
     }
   }
-  const textRuns = buildTextRunsMirror(items, out.prepared.runsInfo, viewport);
-  const pageSet = new Set();
-  let prevPage = -1;
-  let hasPrevPage = false;
-  for (let i = 0, itemCount = items.length; i < itemCount; i += 1) {
-    const page = items[i].texOrAtlasPage;
-    const normalizedPage = Number.isFinite(page) ? Math.max(0, Math.trunc(page)) : 0;
-    if (!hasPrevPage || normalizedPage !== prevPage) {
-      pageSet.add(normalizedPage);
-      prevPage = normalizedPage;
-      hasPrevPage = true;
-    }
-  }
+  const textRuns = buildTextRunsMirror(items, runsInfo, viewport);
   // M368 S2d: reattach adapter-owned resourceId / src strings (and IMG
   // object-fit extras) onto the decoded TEXTURE_QUAD items, then materialize
   // the `images` / `backgroundLayers` mirrors. The kernel image-item
@@ -10334,7 +10430,7 @@ function decodeKernelOutputs(out) {
   // StringId mapped through the staged string pool (node-bound IMG/SVG rows
   // carry resource_id 0 in the kernel and reattach from the staged node
   // binding map instead).
-  const s2dInfo = out.prepared && out.prepared.s2d ? out.prepared.s2d : null;
+  const s2dInfo = prepared && prepared.s2d ? prepared.s2d : null;
   const imageItemsWords = out.imageItems;
   const imageRecords = decodeImageItemRows(imageItemsWords || new Float32Array(0));
   const images = [];
@@ -10420,7 +10516,7 @@ function decodeKernelOutputs(out) {
   // `nodeId:pseudoCode` for the mirror reconstruction below.
   const bgLayerInfoWords = out.bgLayerInfo;
   const bgLayerInfoRecords = decodeBgLayerInfoRows(bgLayerInfoWords || new Float32Array(0));
-  const bgLayerInfoByKey = new Map();
+  let bgLayerInfoByKey = null;
   for (let bi = 0, bn = bgLayerInfoRecords.length; bi < bn; bi += 1) {
     const record = bgLayerInfoRecords[bi];
     if (record.layerType !== BG_LAYER_TYPE_GRADIENT) continue;
@@ -10439,6 +10535,7 @@ function decodeKernelOutputs(out) {
       item.layerCount = record.layerCount;
     }
     const key = `${record.nodeId}:${record.pseudo}`;
+    if (bgLayerInfoByKey === null) bgLayerInfoByKey = new Map();
     let list = bgLayerInfoByKey.get(key);
     if (!list) {
       list = [];
@@ -10446,8 +10543,9 @@ function decodeKernelOutputs(out) {
     }
     list.push(record);
   }
-  const nodeMirrorInfo = s2dInfo && s2dInfo.nodeMirrorInfo instanceof Map ? s2dInfo.nodeMirrorInfo : new Map();
-  if (nodeMirrorInfo.size > 0 || bgLayerInfoByKey.size > 0) {
+  const bgLayerInfoMap = bgLayerInfoByKey || new Map();
+  const nodeMirrorInfo = s2dInfo && s2dInfo.nodeMirrorInfo instanceof Map ? s2dInfo.nodeMirrorInfo : null;
+  if ((nodeMirrorInfo !== null && nodeMirrorInfo.size > 0) || bgLayerInfoByKey !== null) {
     const layerRecordsByKey = new Map();
     for (const record of imageRecords) {
       if ((record.flags & IMAGE_ITEM_FLAG.LAYER) === 0) continue;
@@ -10464,8 +10562,8 @@ function decodeKernelOutputs(out) {
     // (gradient layers) plus the abi-v5 image-item rows (url layers), keeping
     // the JS `emitPreparedGradientLayer` mirror field set.
     const buildS2fMirrorEntry = (info, key, layerRecords) => {
-      const infoRecords = bgLayerInfoByKey.get(key) || [];
-      const layers = Array.isArray(info.layers) ? info.layers : [];
+      const infoRecords = bgLayerInfoMap.get(key) || EMPTY_DECODE_ROWS;
+      const layers = Array.isArray(info.layers) ? info.layers : EMPTY_DECODE_ROWS;
       const recordsByLayer = new Map();
       for (const record of infoRecords) {
         let list = recordsByLayer.get(record.layerIndex);
@@ -10550,10 +10648,10 @@ function decodeKernelOutputs(out) {
         },
       };
     };
-    for (const [key, info] of nodeMirrorInfo) {
+    if (nodeMirrorInfo !== null) for (const [key, info] of nodeMirrorInfo) {
       const layers = info.layers;
-      const layerRecords = layerRecordsByKey.get(key) || [];
-      if (bgLayerInfoByKey.has(key)) {
+      const layerRecords = layerRecordsByKey.get(key) || EMPTY_DECODE_ROWS;
+      if (bgLayerInfoMap.has(key)) {
         layerEntries.push(buildS2fMirrorEntry(info, key, layerRecords));
         continue;
       }
@@ -10657,15 +10755,15 @@ function decodeKernelOutputs(out) {
     }
     // S2f info rows for a node/pseudo without a staged layer descriptor list
     // still materialize a mirror entry from the kernel table alone.
-    for (const [key, infoRecords] of bgLayerInfoByKey) {
-      if (nodeMirrorInfo.has(key)) continue;
+    for (const [key, infoRecords] of bgLayerInfoMap) {
+      if (nodeMirrorInfo !== null && nodeMirrorInfo.has(key)) continue;
       const first = infoRecords[0];
       if (!first) continue;
       const pseudo = first.pseudo === 1 ? '::before' : (first.pseudo === 2 ? '::after' : null);
       layerEntries.push(buildS2fMirrorEntry(
         { nodeId: first.nodeId, pseudo, layers: [] },
         key,
-        layerRecordsByKey.get(key) || [],
+        layerRecordsByKey.get(key) || EMPTY_DECODE_ROWS,
       ));
     }
     layerEntries.sort((a, b) => a.order - b.order);
@@ -10696,7 +10794,7 @@ function decodeKernelOutputs(out) {
       bgLayerInfoRecords,
       backgroundLayers,
       viewport,
-      out.prepared ? out.prepared.rootFontSize : 16,
+      prepared ? prepared.rootFontSize : 16,
     );
   }
   const plan = {
@@ -10728,14 +10826,14 @@ function decodeKernelOutputs(out) {
   // transition meta symbols (`render-plan-view.mjs` exports both) on the kernel plan when the
   // host sampler reported them; runtime plan reuse reads them to decide
   // whether a cached frame can be reused (runningCount / trackCount).
-  const hostAnimationMeta = out.prepared ? out.prepared.animationMeta : null;
+  const hostAnimationMeta = prepared ? prepared.animationMeta : null;
   if (hostAnimationMeta !== null && hostAnimationMeta !== undefined) {
     Object.defineProperty(plan, AIR_PLAN_ANIMATION_META, {
       value: hostAnimationMeta,
       enumerable: false,
     });
   }
-  const hostTransitionMeta = out.prepared ? out.prepared.transitionMeta : null;
+  const hostTransitionMeta = prepared ? prepared.transitionMeta : null;
   if (hostTransitionMeta !== null && hostTransitionMeta !== undefined) {
     Object.defineProperty(plan, AIR_PLAN_TRANSITION_META, {
       value: hostTransitionMeta,
@@ -10768,9 +10866,9 @@ function decodeKernelOutputs(out) {
       );
     }
     let expectedStart = 0;
-    for (let i = 0; i < itemInstanceRangeCount; i += 1) {
-      const start = itemInstanceRanges[i * ITEM_INSTANCE_RANGE_STRIDE_U32] >>> 0;
-      const count = itemInstanceRanges[i * ITEM_INSTANCE_RANGE_STRIDE_U32 + 1] >>> 0;
+    for (let i = 0, irBase = 0; i < itemInstanceRangeCount; i += 1, irBase += ITEM_INSTANCE_RANGE_STRIDE_U32) {
+      const start = itemInstanceRanges[irBase] >>> 0;
+      const count = itemInstanceRanges[irBase + 1] >>> 0;
       if (count < 1) {
         throw coreError(
           `render-plan kernel instance-range row ${i} has instance count ${count} (expected >= 1)`,
@@ -10833,29 +10931,32 @@ function decodeKernelOutputs(out) {
       drawItemsList.push(items[src]);
       drawSources.push(src);
     }
-    const remapEntry = (entry, key) => {
-      if (!entry || !Number.isInteger(entry[key])) return entry;
-      const mapped = indexMap[entry[key]];
-      return mapped >= 0 ? { ...entry, [key]: mapped } : null;
-    };
-    const remapList = (list, key) => {
-      // M859: single-pass push loop (no intermediate .map() result array).
-      // Keep `null` filter parity with `.filter((entry) => entry !== null)`.
-      const remappedList = [];
-      for (let i = 0; i < list.length; i += 1) {
-        const entry = list[i];
-        if (!entry || !Number.isInteger(entry[key])) {
-          if (entry !== null) remappedList.push(entry);
+    const remapList = (list, key) => remapDrawEntries(list, key, indexMap);
+    const remappedBgLayers = [];
+    for (let bi = 0, bn = backgroundLayers.length; bi < bn; bi += 1) {
+      const entry = backgroundLayers[bi];
+      if (!entry || typeof entry !== 'object' || !Array.isArray(entry.layers)) {
+        if (entry !== null) remappedBgLayers.push(entry);
+        continue;
+      }
+      const srcLayers = entry.layers;
+      const layers = [];
+      for (let li = 0, ln = srcLayers.length; li < ln; li += 1) {
+        const layer = srcLayers[li];
+        if (!layer || !Number.isInteger(layer.itemIndex)) {
+          if (layer !== null) layers.push(layer);
           continue;
         }
-        const mapped = indexMap[entry[key]];
-        if (mapped >= 0) remappedList.push({ ...entry, [key]: mapped });
+        const mapped = indexMap[layer.itemIndex];
+        if (mapped >= 0) layers.push({ ...layer, itemIndex: mapped });
       }
-      return remappedList;
-    };
+      if (srcLayers.length > 0 && layers.length === 0) continue;
+      remappedBgLayers.push({ ...entry, layers });
+    }
     const drawPageSet = new Set();
-    for (const item of drawItemsList) {
-      drawPageSet.add(Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0);
+    for (let di = 0, dn = drawItemsList.length; di < dn; di += 1) {
+      const page = drawItemsList[di].texOrAtlasPage;
+      drawPageSet.add(Number.isFinite(page) ? Math.max(0, Math.trunc(page)) : 0);
     }
     drawPlan = {
       ...plan,
@@ -10863,14 +10964,7 @@ function decodeKernelOutputs(out) {
       boxes: remapList(boxes, 'itemIndex'),
       textRuns: remapList(textRuns, 'instanceIndex'),
       images: remapList(images, 'itemIndex'),
-      backgroundLayers: backgroundLayers.map((entry) => {
-        if (!entry || typeof entry !== 'object' || !Array.isArray(entry.layers)) return entry;
-        const layers = entry.layers
-          .map((layer) => remapEntry(layer, 'itemIndex'))
-          .filter((layer) => layer !== null);
-        if (entry.layers.length > 0 && layers.length === 0) return null;
-        return { ...entry, layers };
-      }).filter((entry) => entry !== null),
+      backgroundLayers: remappedBgLayers,
       textDecorations: remapList(textDecorations, 'itemIndex'),
       selectionHighlights: remapList(selectionHighlights, 'itemIndex'),
       itemCount: drawItemsList.length,
