@@ -104,8 +104,8 @@ test('tracked-read on hostile accessor context degrades and never leaks into loa
   Object.defineProperty(hostile, 'getParameter', { get() { throw new Error('boom'); } });
   manager.gl = hostile;
   registry.registerResource('f', { source: { width: 1, height: 1 }, width: 1, height: 1 });
-  await registry.load('f');
-  assert.equal(manager.created.length, 2, 'load completes on an unreadable context');
+  await assert.rejects(registry.load('f'), (err) => err && err.name === 'ImageRegistryError' && typeof err.code === 'string');
+  assert.equal(registry.getState('f'), 'error', 'hostile GL context fails closed into recorded error state');
 });
 
 test('resolveBoolHintScalar: registry defaults match resolveBoolHintOf semantics', async () => {

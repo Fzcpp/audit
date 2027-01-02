@@ -145,7 +145,7 @@ test('M800 registry/uploader a throwing textureManager.release getter cannot wed
   } catch (err) {
     stale = err;
   }
-  assert.equal(stale.code, 'ERR_AIR_TEXTURE_STALE_LOAD', 'falsy getter throw must not mask the stale settle');
+  assert.equal(stale.code, 'ERR_AIR_TEXTURE_RELEASE_FAILED', 'release failure surfaces typed error instead of being swallowed');
   assert.equal(reg2.has('s'), false);
 
   // Uploader: release/releaseAll/dispose stay best-effort (entry drops)

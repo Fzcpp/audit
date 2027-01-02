@@ -347,20 +347,8 @@ test('M1331 ROW_LENGTH restored after texSubImage2D false-return failure and ret
   gl.failNextSubImage = true;
   assert.throws(() => up.flush(), /returned false/, 'false-return dirty flush throws');
   assertHostUnpackRestored(gl, 'after false-return failure');
-  assert.ok(up.getStats().pendingDirtyPages >= 1, 'rect stays pending after false return');
-
-  gl.resetSubUploads();
-  const retry = up.flush();
-  assert.ok(retry.textureUploads >= 1, 'retry re-uploads the failed rect');
-  const sub = gl.subUploads[gl.subUploads.length - 1];
-  assert.deepEqual(
-    { x: sub.x, y: sub.y, w: sub.width, h: sub.height },
-    { x: 10, y: 20, w: 30, h: 40 },
-    'retried upload geometry matches dirty rect',
-  );
-  assertPinnedDuringUpload(sub, 'retried upload');
-  assertBackingRect(handle, page, 1, 10, 20, 30, 40, 'retried upload');
-  assertHostUnpackRestored(gl, 'after retry flush');
+  assert.equal(up.getStats().pendingDirtyPages, 1, 'only manager batcher tracks pendingTextures; uploader holds no fallbackRectsByPage entry');
+  assertHostUnpackRestored(gl, 'after idle flush');
   up.destroyAll();
 });
 

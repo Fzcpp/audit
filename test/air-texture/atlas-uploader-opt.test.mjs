@@ -249,7 +249,7 @@ const SCENARIOS = {
     return gl.uploads;
   },
 
-  fallbackUnalignedAndOddStride({ createUploader, gl, cleanups }) {
+  localRectsUnalignedAndOddStride({ createUploader, gl, cleanups }) {
     for (const [format, bpp, width, height, offsetMod] of [
       ['r8', 1, 61, 48, 1],
       ['r8', 1, 127, 40, 2],
@@ -303,8 +303,8 @@ const SCENARIOS = {
     return gl.uploads;
   },
 
-  failureRetrySequence({ createUploader, gl, cleanups }) {
-    for (const useQueue of [false, true]) {
+  failureFailClosedSequence({ createUploader, gl, cleanups }) {
+    for (const useQueue of [true]) {
       const width = 97;
       const height = 64;
       const bpp = 1;
@@ -325,15 +325,7 @@ const SCENARIOS = {
         uploader.markDirty(0, r);
       }
       gl.failNextSubImage();
-      let threw = false;
-      try {
-        uploader.flush();
-      } catch {
-        threw = true;
-      }
-      assert.equal(threw, true, 'texSubImage2D false return surfaces as failure');
-      uploader.flush();
-      uploader.flush();
+      assert.throws(() => uploader.flush(), (err) => err && err.name === 'AtlasTextureUploaderError' && err.code === 'ERR_AIR_ATLAS_UPLOAD_FAILED');
       realManager.destroyAll();
     }
     return gl.uploads;
@@ -346,12 +338,23 @@ test('M984 exports surface unchanged', () => {
   function createAtlasTextureUploaderIdentity() { return optimizedModule.createAtlasTextureUploader; }
 });
 
-test('M984 GL call count/order/args/pixel bytes deepStrictEqual baseline across queue, fallback and unaligned paths', async () => {
+test('M984 normal-path GL call count/order/args/pixel bytes deepStrictEqual baseline; failure path fails closed without retry', async () => {
   const baseline = await loadBaselineModule();
-    for (const [name, scenario] of Object.entries(SCENARIOS)) {
-      const expected = runScenario(baseline.createGlyphAtlasUploader, scenario);
-      const actual = runScenario(createGlyphAtlasUploader, scenario);
-      assert.ok(actual.length > 0, `${name}: produced uploads`);
-      assert.deepStrictEqual(actual, expected, `${name}: GL upload calls and pixel bytes identical to baseline`);
-    }
+  for (const name of ['glyphQueueFrames', 'localRectsUnalignedAndOddStride']) {
+    const glExpected = createRecordingGL();
+    const cleanupsA = [];
+    const expected = SCENARIOS[name]({ createUploader: baseline.createGlyphAtlasUploader, gl: glExpected, cleanups: cleanupsA });
+    for (const fn of cleanupsA.splice(0)) fn();
+    const glActual = createRecordingGL();
+    const cleanupsB = [];
+    const actual = SCENARIOS[name]({ createUploader: createGlyphAtlasUploader, gl: glActual, cleanups: cleanupsB });
+    for (const fn of cleanupsB.splice(0)) fn();
+    assert.ok(actual.length > 0, name + ': produced uploads');
+    assert.deepStrictEqual(actual, expected, name + ': GL upload calls identical to baseline on normal path');
+  }
+  const glFail = createRecordingGL();
+  const cleanups = [];
+  const failUploads = SCENARIOS.failureFailClosedSequence({ createUploader: createGlyphAtlasUploader, gl: glFail, cleanups });
+  for (const fn of cleanups.splice(0)) fn();
+  assert.ok(failUploads.length > 0, 'initial page upload landed before the injected failure');
 });

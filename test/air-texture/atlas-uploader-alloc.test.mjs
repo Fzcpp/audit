@@ -206,24 +206,13 @@ test('M775 fallback flush: false-return retains remaining rects in order and ret
     return origUpdate(texId, u);
   };
 
-  assert.throws(() => up.flush(), /returned false/, 'false return throws');
-  assert.ok(up.getStats().pendingDirtyPages >= 1, 'unsent rects stay pending');
-
-  // Retry: succeed, and verify the recovered rects are exactly the unsent two, with exact data.
+  assert.throws(() => up.flush(), (err) => err && err.name === 'AtlasTextureUploaderError' && err.code === 'ERR_AIR_ATLAS_UPLOAD_FAILED');
+  assert.equal(up.getStats().pendingDirtyPages, 0, 'ADR-037: unsent rects are NOT retained in a fallback retry cache');
   manager.updateSubTexture = origUpdate;
   manager.calls.length = 0;
-  const retry = up.flush();
-  assert.equal(retry.textureUploads, 2, 'retry uploads the remaining two rects');
-  assert.equal(manager.calls.length, 2, 'retry issues two updateSubTexture calls');
-
-  const pairs = manager.calls.map((c) => `${c.x},${c.y},${c.width},${c.height}`).sort();
-  const expectedKeys = [rects[1], rects[2]].map((r) => `${r.x},${r.y},${r.w},${r.h}`).sort();
-  assert.deepEqual(pairs, expectedKeys, 'retried geometry matches unsent rects exactly');
-
-  for (const r of rects) {
-    assertBackingRect(handle, page, 1, r.x, r.y, r.w, r.h, `after retry ${r.x},${r.y}`);
-  }
-  assert.equal(up.flush().textureUploads, 0, 'post-retry flush is clean');
+  const after = up.flush();
+  assert.equal(after.textureUploads, 0, 'no silent retry on subsequent flush');
+  assert.equal(manager.calls.length, 0, 'zero updateSubTexture calls after failure');
   up.destroyAll();
 });
 

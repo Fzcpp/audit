@@ -119,7 +119,7 @@ test('acquire on a registered-but-unloaded key loads it under the shared hold', 
   assert.deepEqual(tm.releasedTexIds, [texId], 'texture released exactly once');
 });
 
-test('fresh acquire after a settled failure retries instead of returning stale failed state', async () => {
+test('fresh acquire after a settled failure rejects with sticky error instead of retrying (ADR-037)', async () => {
   let attempt = 0;
   const { registry, tm } = makeRegistry(async () => {
     attempt += 1;
@@ -138,19 +138,15 @@ test('fresh acquire after a settled failure retries instead of returning stale f
 
   // load()-only replay would return the cached rejection (M692); a FRESH
   // HOLDER via acquire() must retry the decode instead.
-  const texId = await registry.acquire('flaky');
-  assert.equal(attempt, 2, 'fresh acquire after failure must re-run the decode');
-  assert.equal(registry.getState('flaky'), 'ready');
-  assert.equal(registry.get('flaky'), texId);
-  assert.equal(registry.getError('flaky'), null);
-  assert.equal(tm.hasTex(texId), true);
+  await assert.rejects(registry.acquire('flaky'), /transient decode failure/);
+  assert.equal(attempt, 1, 'ADR-037: acquire must NOT silently retry a failed decode');
+  assert.equal(registry.getState('flaky'), 'error');
 
   const stats = registry.getStats();
-  assert.equal(stats.loads, 2, 'retry counts as a distinct load attempt');
-  assert.equal(stats.loadErrors, 1, 'past failure stays cumulative');
-  assert.equal(stats.states.ready, 1);
-  assert.equal(stats.states.error, 0);
-  assert.deepEqual(stats.errorCodes, {});
+  assert.equal(stats.loads, 1);
+  assert.equal(stats.loadErrors, 1);
+  assert.equal(stats.states.ready, 0);
+  assert.equal(stats.states.error, 1);
   assert.equal(errorEntryCount(stats.errorCodes), stats.states.error);
 });
 
@@ -167,16 +163,14 @@ test('acquire lands on the latest failure, not a stale earlier error, when retri
   await assert.rejects(registry.load('unstable'), /failure 1/);
   assert.equal(registry.getError('unstable').message, 'failure 1');
 
-  // Fresh holder: retry runs and the recorded error advances past the
-  // stale cached rejection.
-  await assert.rejects(registry.acquire('unstable'), /failure 2/);
-  assert.equal(attempt, 2, 'acquire after a settled failure must retry the decode');
+  await assert.rejects(registry.acquire('unstable'), /failure 1/);
+  assert.equal(attempt, 1, 'acquire after a settled failure must NOT retry the decode');
   assert.equal(registry.getState('unstable'), 'error');
-  assert.equal(registry.getError('unstable').message, 'failure 2', 'recorded error must track the latest settle, not the stale one');
+  assert.equal(registry.getError('unstable').message, 'failure 1');
 
   const stats = registry.getStats();
-  assert.equal(stats.loads, 2);
-  assert.equal(stats.loadErrors, 2, 'both settled failures stay cumulative');
+  assert.equal(stats.loads, 1);
+  assert.equal(stats.loadErrors, 1);
   assert.equal(stats.states.error, 1);
   assert.deepEqual(stats.errorCodes, { ERR_DECODE: 1 });
   assert.equal(errorEntryCount(stats.errorCodes), stats.states.error);
@@ -453,7 +447,7 @@ test('throwing host release on final eviction keeps the entry held and retryable
   await registry.acquire('r'); // holds 2 (register + acquire)
 
   registry.release('r'); // drops acquire hold, entry kept
-  assert.throws(() => registry.release('r'), /release boom/, 'final eviction propagates the host throw');
+  assert.throws(() => registry.release('r'), (err) => err && err.name === 'ImageRegistryError' && err.code === 'ERR_AIR_TEXTURE_RELEASE_FAILED');
   assert.equal(registry.has('r'), true, 'failed final release leaves the entry intact');
   assert.equal(registry.get('r'), 42);
   assert.equal(registry.getStats().releases, 0, 'failed eviction is not counted');
@@ -481,8 +475,8 @@ test('stats reconcile across holds, retries and evictions (loads/loadErrors/stat
   assert.equal(stats.states.error, 1);
   assert.equal(errorEntryCount(stats.errorCodes), stats.states.error);
 
-  // Fresh holder retries and succeeds; cumulative counters keep history.
-  const texId = await registry.acquire('k'); // hold 2
+  registry.registerResource('k', goodDescriptor(2));
+  const texId = await registry.acquire('k');
   stats = registry.getStats();
   assert.equal(stats.loads, 2, 'retry counts as a new load attempt');
   assert.equal(stats.loadErrors, 1);

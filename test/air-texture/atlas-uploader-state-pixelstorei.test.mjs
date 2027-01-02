@@ -304,8 +304,8 @@ test('M1080 texSubImage2D returning false on dirty-rect flush never marks page c
 
   assert.throws(() => up.flush(), /returned false/);
   assertHostState(gl, prior, 'false-return dirty flush');
-  assert.equal(tm.getAtlasDirtyStats().pendingTextures, 1, 'dirty rects still pending after false return');
-  assert.ok(up.getStats().pendingDirtyPages >= 1, 'uploader dirty stats still report pending work');
+  assert.equal(tm.getAtlasDirtyStats().pendingTextures, 1, 'manager batcher retains its own failed rects');
+  assert.equal(up.getStats().pendingDirtyPages, 1, 'pendingDirtyPages reflects manager batcher pendingTextures only, no uploader fallbackRectsByPage');
   assert.equal(handle.backing[1 * 16 + 1], 10, 'failed rect did not write pixels to GPU');
 
   gl.texSubImage2D = origSub;
@@ -445,17 +445,13 @@ test('M1080 minimal custom manager whose updateSubTexture returns false or throw
     page.data.fill(99, 4, 8);
     up.markDirty(0, { x: 4, y: 0, w: 4, h: 1 });
     tm.failNext = failureMode;
-    const expectedUploadsBefore = uploads.length;
-    assert.throws(() => up.flush(), failureMode === 'false' ? /returned false/ : /custom sub fail/);
+    assert.throws(() => up.flush(), (err) => err && err.name === 'AtlasTextureUploaderError' && err.code === 'ERR_AIR_ATLAS_UPLOAD_FAILED');
     assert.equal(h.backing[4], 1, 'failed rect not on GPU backing');
-
-    // Flush again: failed rect must still be pending and uploaded now.
+    assert.equal(up.getStats().pendingDirtyPages, 0, 'no local fallback retry cache retained');
     const beforeRetry = uploads.length;
     const res = up.flush();
-    assert.ok(res.textureUploads >= 1, `${failureMode}: retry uploaded failed rect`);
-    assert.ok(uploads.length > beforeRetry, 'updateSubTexture called on retry');
-    assert.equal(h.backing[4], 99, `${failureMode}: failed rect bytes landed on retry`);
-    assert.ok(beforeRetry > expectedUploadsBefore, 'failure attempted updateSubTexture');
+    assert.equal(res.textureUploads, 0, `${failureMode}: ADR-037 forbids silent retry loop`);
+    assert.equal(uploads.length, beforeRetry, 'no further updateSubTexture calls on later flush');
 
     // Identical re-blit (same bytes as already on GPU) after successful retry: still uploads via markDirty
     // (fallbackRectsByPage path is explicit dirty, not shadow-deduped) or zero dirty stays clean.
