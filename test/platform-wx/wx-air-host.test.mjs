@@ -712,7 +712,7 @@ test('decodeImage delegates to the wx image decoder (string and byte inputs)', a
       return img;
     },
   };
-  const host = createWxAirHost({ wx, timeoutMs: 0 });
+  const host = createWxAirHost({ wx, timeoutMs: 0, writeTempFile: false });
   const decoded = await host.decodeImage('hero.png');
   assert.equal(decoded.width, 20);
   assert.equal(decoded.height, 10);
