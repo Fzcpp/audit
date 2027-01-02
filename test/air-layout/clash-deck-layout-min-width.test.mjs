@@ -305,7 +305,7 @@ test('M1166 deck layout: min(1180px, 100%) wrapper keeps the 332px rail and pill
   assert.equal(slotsBox.w, 564);
   const boxes = cards.map((c) => boxOf(res, c));
   for (const b of boxes) {
-    assert.ok(Math.abs(b.h - (b.w * 4) / 3) < 1, `card keeps 3/4 ratio (w=${b.w} h=${b.h})`);
+    assert.ok(Math.abs(b.contentH - (b.contentW * 4) / 3) < 0.01, `card content keeps 3/4 ratio (contentW=${b.contentW} contentH=${b.contentH} w=${b.w} h=${b.h})`);
     assert.ok(b.x >= slotsBox.x && b.x + b.w <= slotsBox.x + slotsBox.w + 1, 'card inside the slots grid');
   }
   for (let i = 0; i < boxes.length; i += 1) {
@@ -333,7 +333,7 @@ test('M1166 deck layout: kernel grid keeps the wrapper inset, 332px rail track a
   const slotsBox = boxOf(res, slots);
   const boxes = cards.map((c) => boxOf(res, c));
   for (const b of boxes) {
-    assert.ok(Math.abs(b.h - (b.w * 4) / 3) < 1, `card keeps 3/4 ratio (w=${b.w} h=${b.h})`);
+    assert.ok(Math.abs(b.contentH - (b.contentW * 4) / 3) < 0.01, `card content keeps 3/4 ratio (contentW=${b.contentW} contentH=${b.contentH} w=${b.w} h=${b.h})`);
     assert.ok(b.x >= slotsBox.x && b.x + b.w <= slotsBox.x + slotsBox.w + 1, 'card inside the slots grid');
   }
   for (let i = 0; i < boxes.length; i += 1) {

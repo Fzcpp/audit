@@ -154,11 +154,12 @@ test('M464 control: block-level text regression matches the no-indent baseline',
   // Structural guard: the anonymous text row copies an explicit allow-list of
   // inherited words; an indent word must never join that list.
   const source = fs.readFileSync(new URL('../../src/air-layout/rust-layout.mjs', import.meta.url), 'utf8');
-  const copyStart = source.indexOf('const textWords = buildDefaultWords();');
+  const copyStart = source.indexOf('const textWords = buildTextRowWordsTemplate();');
   assert.ok(copyStart >= 0, 'anonymous text row copy block present');
-  const loopStart = source.indexOf('for (const w of [', copyStart);
-  const loopEnd = source.indexOf(']) {', loopStart);
-  assert.ok(loopStart > copyStart && loopEnd > loopStart, 'copy allow-list loop present');
+  assert.ok(source.indexOf('TEXT_ROW_INHERITED_WORDS[i]', copyStart) > copyStart, 'copy loop iterates TEXT_ROW_INHERITED_WORDS');
+  const loopStart = source.indexOf('const TEXT_ROW_INHERITED_WORDS = Object.freeze([');
+  const loopEnd = source.indexOf('])', loopStart);
+  assert.ok(loopStart > 0 && loopEnd > loopStart && loopEnd < copyStart, 'copy allow-list present');
   const copyList = source.slice(loopStart, loopEnd);
   assert.equal(/indent/i.test(copyList), false, 'anonymous row copy list carries no text-indent word');
 });

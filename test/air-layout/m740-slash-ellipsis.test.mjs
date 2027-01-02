@@ -89,6 +89,8 @@ function rect(box) {
   return box ? [box.x, box.y, box.w, box.h] : null;
 }
 
+const LH = Math.fround(19.2);
+
 test('M740 B1: empty inline slash in flex-centred title row keeps size and centres cross-axis', () => {
   const a = el({ display: 'inline' }, [text('AA')]);
   const slash = el({ display: 'inline', width: 50, height: 10 });
@@ -98,9 +100,9 @@ test('M740 B1: empty inline slash in flex-centred title row keeps size and centr
     [a, slash, b],
   );
   const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
-  assert.deepEqual(rect(res.nodes.get(a)), [355, 0, 20, 20]);
-  assert.deepEqual(rect(res.nodes.get(slash)), [375, 5, 50, 10]);
-  assert.deepEqual(rect(res.nodes.get(b)), [425, 0, 20, 20]);
+  assert.deepEqual(rect(res.nodes.get(a)), [355, 0, 20, LH]);
+  assert.deepEqual(rect(res.nodes.get(slash)), [375, (LH - 10) / 2, 50, 10]);
+  assert.deepEqual(rect(res.nodes.get(b)), [425, 0, 20, LH]);
 });
 
 test('M740 B1: relative inline slash sizes its absolute ::after containing block', () => {
@@ -139,8 +141,8 @@ test('M740 B1: non-empty inline still ignores declared width/height (M579 rule i
   const span = el({ display: 'inline', width: 999, height: 999 }, [text('AA')]);
   const root = el({ width: 800 }, [span]);
   const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
-  assert.deepEqual(rect(res.nodes.get(span)), [0, 0, 20, 20]);
-  assert.equal(res.nodes.get(root).h, 20);
+  assert.deepEqual(rect(res.nodes.get(span)), [0, 0, 20, LH]);
+  assert.equal(res.nodes.get(root).h, LH);
 });
 
 test('M740 B1: empty inline with only width advances siblings; only height grows the line', () => {
@@ -174,15 +176,14 @@ test('M740 B1: tall empty inline joins the line box; declared baseline aligns it
   const t1 = make();
   const r1 = layout(t1.root, { measureTextRun: charMeasurer(10, 20) });
   assert.equal(r1.nodes.get(t1.slash).h, 10);
-  assert.equal(r1.nodes.get(t1.root).h, 20);
+  assert.equal(r1.nodes.get(t1.root).h, LH);
 
   const t2 = make();
   const r2 = layout(t2.root, {
     measureTextRun: charMeasurer(10, 20),
     getVerticalAlign: (n) => (n === t2.slash ? 'baseline' : null),
   });
-  // Line baseline = text bottom (20); the 10px-tall empty box bottom-aligns there.
-  assert.deepEqual(rect(r2.nodes.get(t2.slash)), [20, 10, 50, 10]);
+  assert.deepEqual(rect(r2.nodes.get(t2.slash)), [20, LH - 10, 50, 10]);
 });
 
 test('M740 B7: nowrap ellipsis truncates to the available width and flags the box', () => {
@@ -194,9 +195,9 @@ test('M740 B7: nowrap ellipsis truncates to the available width and flags the bo
   });
   const box = res.nodes.get(t);
   assert.equal(box.ellipsis, true);
-  assert.deepEqual(rect(box), [0, 0, 60, 20]);
+  assert.deepEqual(rect(box), [0, 0, 60, LH]);
   assert.deepEqual(box.lines.map((l) => [l.x, l.y, l.w, l.h]), [[0, 0, 60, 20]]);
-  assert.equal(res.nodes.get(root).h, 20);
+  assert.equal(res.nodes.get(root).h, LH);
 });
 
 test('M740 B7: no declaration (clip default) leaves the overflowing line untouched', () => {
@@ -205,7 +206,7 @@ test('M740 B7: no declaration (clip default) leaves the overflowing line untouch
   const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
   const box = res.nodes.get(t);
   assert.equal(box.ellipsis, undefined);
-  assert.deepEqual(rect(box), [0, 0, 100, 20]);
+  assert.deepEqual(rect(box), [0, 0, 100, LH]);
 });
 
 test('M740 B7: ellipsis declaration without clipping overflow does not truncate', () => {
