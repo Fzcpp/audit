@@ -184,13 +184,17 @@
 //   (an upload result passed as `handle`) resolves through that value's own
 //   guarded precedence. Wrapped values carrying their own naming fields
 //   keep that precedence (a stale wrapped entryId/handle resolves nothing).
-// - When a supplied backend rejects every resolution path with ERR_AIR_CANVAS_DISPOSED, the
-//   presenter falls back to the last-known backing canvas it resolved for that element (a
-//   WeakMap recorded on each successful upload) and uploads it with the always-upload fallback
-//   (a dead backend cannot report dirty versions). The last element seen per backend keeps
-//   `upload(backend)` working after dispose too. An element/backend with no cached backing still
-//   fails with the structured BACKING_UNAVAILABLE error (never a leaked DISPOSED); non-DISPOSED
-//   backend errors still propagate unchanged.
+// - Fail-closed backend and GL errors (ADR-037): backend errors (including
+//   ERR_AIR_CANVAS_DISPOSED from syncElement/getDirtyVersion/getHostCanvas/
+//   getContext/getPrimaryElement/getCanvasElements/peekDirtyRect/getRawContext2D/
+//   resetDirtyRects), __drawVersion/getImageData exceptions, manager.has/
+//   getTextureHandle exceptions, and gl.getParameter exceptions propagate
+//   fail-closed as structured AirCanvasHostError (UPLOAD_FAILED / GL_REQUIRED /
+//   DRAW_FAILED with `cause` when originating from untyped host/GL exceptions,
+//   or the original typed AirCanvasHostError preserved unchanged). There is no
+//   cached-backing resurrection, full-upload-on-read-failure, or swallowed
+//   restore/teardown error path. Normal dirty-rect / unchanged-token no-op
+//   skips remain the documented optimization contract.
 
 import {
   RENDER_KIND,
@@ -209,11 +213,6 @@ import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './error
 // Compatibility re-exports: the shaders live in the air-texture texture-manager quad drawer.
 export const PRESENTER_QUAD_VERTEX_SHADER = TEXTURE_QUAD_VERTEX_SHADER;
 export const PRESENTER_QUAD_FRAGMENT_SHADER = TEXTURE_QUAD_FRAGMENT_SHADER;
-
-const FALLBACK_GL = Object.freeze({
-  MAX_TEXTURE_SIZE: 0x0d33,
-  VIEWPORT: 0x0ba2,
-});
 
 const EMPTY_DRAW_OPTIONS = Object.freeze({});
 
@@ -320,10 +319,17 @@ export function createCanvasTexturePresenter(options = {}) {
         return desc.value;
       }
     }
-    return ctx[name] !== undefined && ctx[name] !== null ? ctx[name] : FALLBACK_GL[name];
+    const value = ctx[name];
+    if (value === undefined || value === null) {
+      throw createCanvasHostError(
+        TypeError,
+        CODES.GL_REQUIRED,
+        `createCanvasTexturePresenter: WebGL2 enum ${name} is missing or null on context`,
+        { enum: name },
+      );
+    }
+    return value;
   }
-
-  const MAX_TEXTURE_SIZE = enumOf('MAX_TEXTURE_SIZE');
 
   const defaultBackend = options.backend || null;
 
@@ -383,10 +389,6 @@ export function createCanvasTexturePresenter(options = {}) {
   let nextEntryId = 1;
   let nextPrimaryKey = 1;
   let primaryEntry = null;
-  // M707 F3: last-known backing canvas per element and last element per backend,
-  // used to degrade disposed-backend uploads instead of failing resolution.
-  const lastKnownBacking = new WeakMap();
-  const lastKnownBackendElement = new WeakMap();
 
   let disposed = false;
   let uploadCalls = 0;
@@ -411,6 +413,22 @@ export function createCanvasTexturePresenter(options = {}) {
     if (errors.length > 64) errors.shift();
   }
 
+  function throwUploadFailure(err, message, details) {
+    if (err && err.name === 'AirCanvasHostError' && typeof err.code === 'string') {
+      recordError(err);
+      throw err;
+    }
+    const wrapped = createCanvasHostError(
+      Error,
+      CODES.UPLOAD_FAILED,
+      `${message}: ${err && err.message ? err.message : String(err)}`,
+      details || {},
+      err,
+    );
+    recordError(wrapped);
+    throw wrapped;
+  }
+
   function assertNotDisposed(operation) {
     if (disposed) {
       throw createCanvasHostError(Error, CODES.DISPOSED, `createCanvasTexturePresenter.${operation}: presenter has been disposed`);
@@ -418,12 +436,25 @@ export function createCanvasTexturePresenter(options = {}) {
   }
 
   function queryParam(pname, fallback) {
-    if (typeof gl.getParameter !== 'function') return fallback;
+    if (typeof gl.getParameter !== 'function') {
+      throw createCanvasHostError(
+        TypeError,
+        CODES.GL_REQUIRED,
+        'createCanvasTexturePresenter: gl.getParameter is required to read GL state',
+        { pname },
+      );
+    }
     try {
       const value = gl.getParameter(pname);
       return value === undefined ? fallback : value;
-    } catch {
-      return fallback;
+    } catch (err) {
+      throw createCanvasHostError(
+        Error,
+        CODES.GL_REQUIRED,
+        `createCanvasTexturePresenter: gl.getParameter(${String(pname)}) failed: ${err && err.message ? err.message : String(err)}`,
+        { pname },
+        err,
+      );
     }
   }
 
@@ -445,14 +476,11 @@ export function createCanvasTexturePresenter(options = {}) {
     try {
       return fn();
     } finally {
-      if (canSave) {
-        try {
-          manager.restorePrimaryBinding(saved);
-        } catch (err) {
-          recordError(err);
-        }
+      try {
+        if (canSave) manager.restorePrimaryBinding(saved);
+      } finally {
+        invalidateManagerBindCache(manager);
       }
-      invalidateManagerBindCache(manager);
     }
   }
 
@@ -461,7 +489,6 @@ export function createCanvasTexturePresenter(options = {}) {
     entry.manager = manager;
     const prevTexId = entry.texId;
     let newTexId = null;
-    let succeeded = false;
 
     try {
       // Do not pass `key` to textureManager.createTexture: air-texture keys are
@@ -488,90 +515,73 @@ export function createCanvasTexturePresenter(options = {}) {
       entry.height = height;
       storageAllocations += 1;
       if (isResize) resizeReallocations += 1;
-      succeeded = true;
     } catch (err) {
-      // Clean up only the partially created new texture; entry still points at the old texture.
-      if (newTexId !== null && newTexId !== prevTexId && typeof manager.release === 'function') {
-        try {
+      try {
+        if (newTexId !== null && newTexId !== prevTexId && typeof manager.release === 'function') {
           manager.release(newTexId);
-        } catch (cleanupErr) {
-          recordError(cleanupErr);
         }
+      } finally {
         invalidateManagerBindCache(manager);
       }
       throw err;
     }
 
-    if (succeeded && prevTexId !== null && prevTexId !== newTexId && typeof manager.release === 'function') {
+    if (prevTexId !== null && prevTexId !== newTexId && typeof manager.release === 'function') {
       try {
         manager.release(prevTexId);
-      } catch (err) {
-        recordError(err);
+      } finally {
+        invalidateManagerBindCache(manager);
       }
-      invalidateManagerBindCache(manager);
     }
   }
 
   // M943: read the backend's dirty box without consuming it. Returns null
   // (clean), 'full', or a validated {x,y,width,height} int rect clipped to
-  // the canvas. Never throws; any unexpected shape faults 'full'.
+  // the canvas. Backend failures propagate to the caller's typed error path.
   function peekBackendDirtyRect(backend, element, width, height) {
-    try {
-      if (!dirtySubRectEnabled || !backend || typeof backend.peekDirtyRect !== 'function') return 'full';
-      const raw = backend.peekDirtyRect(element);
-      if (raw === null || raw === undefined) return null;
-      if (raw === 'full') return 'full';
-      if (!raw || typeof raw !== 'object') return 'full';
-      const { x, y, width: w, height: h } = raw;
-      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return 'full';
-      if (w <= 0 || h <= 0) return null;
-      const cx = Math.max(0, Math.floor(x));
-      const cy = Math.max(0, Math.floor(y));
-      const cw = Math.min(width, Math.ceil(x + w)) - cx;
-      const ch = Math.min(height, Math.ceil(y + h)) - cy;
-      if (cw <= 0 || ch <= 0) return null;
-      if (width > 0 && height > 0 && cw * ch > 0.5 * width * height) return 'full';
-      return { x: cx, y: cy, width: cw, height: ch };
-    } catch {
-      return 'full';
-    }
+    if (!dirtySubRectEnabled || !backend || typeof backend.peekDirtyRect !== 'function') return 'full';
+    const raw = backend.peekDirtyRect(element);
+    if (raw === null || raw === undefined) return null;
+    if (raw === 'full') return 'full';
+    if (!raw || typeof raw !== 'object') return 'full';
+    const { x, y, width: w, height: h } = raw;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return 'full';
+    if (w <= 0 || h <= 0) return null;
+    const cx = Math.max(0, Math.floor(x));
+    const cy = Math.max(0, Math.floor(y));
+    const cw = Math.min(width, Math.ceil(x + w)) - cx;
+    const ch = Math.min(height, Math.ceil(y + h)) - cy;
+    if (cw <= 0 || ch <= 0) return null;
+    if (width > 0 && height > 0 && cw * ch > 0.5 * width * height) return 'full';
+    return { x: cx, y: cy, width: cw, height: ch };
   }
 
   function resetBackendDirtyRect(backend, element) {
-    try {
-      if (!backend) return;
-      if (typeof backend.resetDirtyRects === 'function') backend.resetDirtyRects(element);
-      else if (typeof backend.consumeDirtyRects === 'function') backend.consumeDirtyRects(element);
-    } catch { /* a failed reset only costs a future full upload */ }
+    if (!backend) return;
+    if (typeof backend.resetDirtyRects === 'function') backend.resetDirtyRects(element);
+    else if (typeof backend.consumeDirtyRects === 'function') backend.consumeDirtyRects(element);
   }
 
   // M943: crop the dirty device-pixel rectangle out of the raw 2D context as
   // an ImageData patch (width = rect.width, height = rect.height). Uploading a
   // tightly-sized ImageData with UNPACK_SKIP_PIXELS/ROWS = 0 avoids relying on
   // GL UNPACK_SKIP_* support (ignored on real WeChat device WebGL per
-  // docs/07 §6.1) and works with strict mock GL source overloads. Never throws;
-  // returns null when the sub-rect pixels cannot be read (caller then uploads
-  // the full canvas once, keeping pixels identical).
+  // docs/07 §6.1) and works with strict mock GL source overloads. Context and
+  // getImageData failures propagate instead of falling back to a full upload.
   function readSubRectImageData(backend, element, source, rect) {
-    try {
-      if (!rect || rect.width <= 0 || rect.height <= 0) return null;
-      let rawCtx = null;
-      if (backend && typeof backend.getRawContext2D === 'function') {
-        try { rawCtx = backend.getRawContext2D(element); } catch { rawCtx = null; }
-        if (!rawCtx) {
-          try { rawCtx = backend.getRawContext2D(source); } catch { rawCtx = null; }
-        }
-      }
-      if (!rawCtx && source && typeof source.getContext === 'function') {
-        rawCtx = source.getContext('2d');
-      }
-      if (!rawCtx || typeof rawCtx.getImageData !== 'function') return null;
-      const img = rawCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
-      if (!img || img.width !== rect.width || img.height !== rect.height || !img.data) return null;
-      return img;
-    } catch {
-      return null;
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+    let rawCtx = null;
+    if (backend && typeof backend.getRawContext2D === 'function') {
+      rawCtx = backend.getRawContext2D(element);
+      if (!rawCtx) rawCtx = backend.getRawContext2D(source);
     }
+    if (!rawCtx && source && typeof source.getContext === 'function') {
+      rawCtx = source.getContext('2d');
+    }
+    if (!rawCtx || typeof rawCtx.getImageData !== 'function') return null;
+    const img = rawCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    if (!img || img.width !== rect.width || img.height !== rect.height || !img.data) return null;
+    return img;
   }
 
   // M943: upload `rect` (device-pixel box, top-left origin) using the already
@@ -617,19 +627,18 @@ export function createCanvasTexturePresenter(options = {}) {
   }
 
   function destroyEntryGpu(entry) {
-    if (entry.manager) {
-      try {
-        if (entry.texId !== null && typeof entry.manager.release === 'function') {
-          entry.manager.release(entry.texId);
-        }
-      } catch (err) {
-        recordError(err);
+    try {
+      if (entry.manager && entry.texId !== null && typeof entry.manager.release === 'function') {
+        entry.manager.release(entry.texId);
       }
-      invalidateManagerBindCache(entry.manager);
+    } catch (err) {
+      throwUploadFailure(err, 'createCanvasTexturePresenter: failed to release GPU texture');
+    } finally {
+      if (entry.manager) invalidateManagerBindCache(entry.manager);
+      entry.texId = null;
+      entry.handle = null;
+      entry.ready = false;
     }
-    entry.texId = null;
-    entry.handle = null;
-    entry.ready = false;
   }
 
   function lookupEntryByElement(element) {
@@ -753,42 +762,21 @@ export function createCanvasTexturePresenter(options = {}) {
     }
 
     if (backend) {
-      // A disposed backend rejects every entry point with DISPOSED; degrade
-      // through the chain so a previously minted host canvas still resolves
-      // (M694). Only DISPOSED falls through; other failures propagate.
-      // M707 F3: when the backend is disposed and the element has a
-      // last-known backing cached by an earlier upload, use it.
-      let sawDisposed = false;
-      const callBackend = (fn) => {
-        try {
-          return fn();
-        } catch (err) {
-          if (err && err.code === CODES.DISPOSED) {
-            sawDisposed = true;
-            return null;
-          }
-          throw err;
-        }
-      };
       if (typeof backend.getOrCreateHostCanvas === 'function') {
-        const c = callBackend(() => backend.getOrCreateHostCanvas(element));
+        const c = backend.getOrCreateHostCanvas(element);
         if (c) return { canvas: c, backend };
       }
       if (typeof backend.getHostCanvas === 'function') {
-        const c = callBackend(() => backend.getHostCanvas(element));
+        const c = backend.getHostCanvas(element);
         if (c) return { canvas: c, backend };
       }
       if (typeof backend.getContext === 'function') {
-        const ctx = callBackend(() => backend.getContext(element, '2d'));
+        const ctx = backend.getContext(element, '2d');
         if (ctx && ctx.canvas) return { canvas: unwrapSource(ctx.canvas), backend };
         if (typeof backend.getHostCanvas === 'function') {
-          const c = callBackend(() => backend.getHostCanvas(element));
+          const c = backend.getHostCanvas(element);
           if (c) return { canvas: c, backend };
         }
-      }
-      if (sawDisposed && isObjectLike(element)) {
-        const cached = lastKnownBacking.get(element);
-        if (isObjectLike(cached)) return { canvas: cached, backend };
       }
     }
 
@@ -823,10 +811,6 @@ export function createCanvasTexturePresenter(options = {}) {
       );
     }
 
-    if (isObjectLike(element) && typeof element.getContext === 'function') {
-      return { canvas: element, backend };
-    }
-
     throw createCanvasHostError(
       Error,
       CODES.BACKING_UNAVAILABLE,
@@ -836,16 +820,11 @@ export function createCanvasTexturePresenter(options = {}) {
   }
 
   function syncBackendSize(element, backend) {
-    // A disposed backend rejects syncElement with DISPOSED synchronously; wrap
-    // so the presenter degrades to the backend's last-known-version path
-    // (getDirtyVersion also rejects after dispose, so resolveDirtyVersion
-    // falls back to canvas version signals / always-upload) instead of
-    // crashing the upload (M694). Only DISPOSED is swallowed.
     if (backend && typeof backend.syncElement === 'function' && element) {
       try {
         backend.syncElement(element);
       } catch (err) {
-        if (!err || err.code !== CODES.DISPOSED) throw err;
+        throwUploadFailure(err, 'createCanvasTexturePresenter.upload: backend.syncElement failed');
       }
     }
   }
@@ -857,31 +836,24 @@ export function createCanvasTexturePresenter(options = {}) {
     if (resolved.dirtyFlag !== undefined) {
       return { mode: 'dirty-flag', token: resolved.dirtyFlag === true };
     }
-    if (resolved.backend && typeof resolved.backend.getDirtyVersion === 'function' && element) {
-      // A disposed backend rejects getDirtyVersion with DISPOSED; fall through
-      // to canvas version signals / always-upload (M694).
-      let v = null;
-      try {
-        v = resolved.backend.getDirtyVersion(element);
-      } catch (err) {
-        if (!err || err.code !== CODES.DISPOSED) throw err;
+    try {
+      if (resolved.backend && typeof resolved.backend.getDirtyVersion === 'function' && element) {
+        const v = resolved.backend.getDirtyVersion(element);
+        if (typeof v === 'number') return { mode: 'version', token: v };
       }
-      if (typeof v === 'number') return { mode: 'version', token: v };
-    }
-    if (canvas) {
-      if (typeof canvas.__drawVersion === 'function') {
-        try {
+      if (canvas) {
+        if (typeof canvas.__drawVersion === 'function') {
           return { mode: 'version', token: canvas.__drawVersion() };
-        } catch {
-          // fall through
+        }
+        if (typeof canvas.drawVersion === 'number' && Number.isFinite(canvas.drawVersion)) {
+          return { mode: 'version', token: canvas.drawVersion };
+        }
+        if (typeof canvas.dirtyVersion === 'number' && Number.isFinite(canvas.dirtyVersion)) {
+          return { mode: 'version', token: canvas.dirtyVersion };
         }
       }
-      if (typeof canvas.drawVersion === 'number' && Number.isFinite(canvas.drawVersion)) {
-        return { mode: 'version', token: canvas.drawVersion };
-      }
-      if (typeof canvas.dirtyVersion === 'number' && Number.isFinite(canvas.dirtyVersion)) {
-        return { mode: 'version', token: canvas.dirtyVersion };
-      }
+    } catch (err) {
+      throwUploadFailure(err, 'createCanvasTexturePresenter.upload: dirty version query failed');
     }
     return { mode: 'always', token: null };
   }
@@ -916,32 +888,20 @@ export function createCanvasTexturePresenter(options = {}) {
   }
 
   function resolveBackendPrimaryElement(backend) {
-    // Returns { element, disposed }: `disposed` is true only when the backend
-    // rejected a lookup with DISPOSED (failures of other codes propagate).
-    // Callers may consult the last-known element cache only when disposed is
-    // true — a live backend with no elements left (e.g. after release) must
-    // behave like a never-used one and fail structured BACKING_UNAVAILABLE.
-    if (!isObjectLike(backend)) return { element: null, disposed: false };
-    let sawDisposed = false;
-    if (typeof backend.getPrimaryElement === 'function') {
-      try {
+    if (!isObjectLike(backend)) return null;
+    try {
+      if (typeof backend.getPrimaryElement === 'function') {
         const primary = backend.getPrimaryElement();
-        if (primary) return { element: primary, disposed: false };
-      } catch (err) {
-        if (!err || err.code !== CODES.DISPOSED) throw err;
-        sawDisposed = true;
+        if (primary) return primary;
       }
-    }
-    if (typeof backend.getCanvasElements === 'function') {
-      try {
+      if (typeof backend.getCanvasElements === 'function') {
         const list = backend.getCanvasElements();
-        if (Array.isArray(list) && list.length > 0) return { element: list[0], disposed: false };
-      } catch (err) {
-        if (!err || err.code !== CODES.DISPOSED) throw err;
-        sawDisposed = true;
+        if (Array.isArray(list) && list.length > 0) return list[0];
       }
+    } catch (err) {
+      throwUploadFailure(err, 'createCanvasTexturePresenter.upload: backend element lookup failed');
     }
-    return { element: null, disposed: sawDisposed };
+    return null;
   }
 
   function runUpload(target, optionsOrFrameId, multi) {
@@ -953,14 +913,7 @@ export function createCanvasTexturePresenter(options = {}) {
 
     const resolved = resolveInput(target, opts);
     if (resolved.backend && !resolved.element) {
-      // Backend shorthand: resolve the primary element, falling back to the
-      // last-known element only when the backend itself is DISPOSED (same
-      // gating as uploadAll). A live backend with no elements (e.g. after
-      // release) must not resurrect its record through the cache.
-      const primary = resolveBackendPrimaryElement(resolved.backend);
-      resolved.element = primary.element
-        || (primary.disposed && isObjectLike(resolved.backend) ? lastKnownBackendElement.get(resolved.backend) : null)
-        || null;
+      resolved.element = resolveBackendPrimaryElement(resolved.backend);
       if (!resolved.element) {
         throw createCanvasHostError(
           Error,
@@ -970,22 +923,19 @@ export function createCanvasTexturePresenter(options = {}) {
         );
       }
     }
-    if (resolved.backend && typeof resolved.backend === 'object' && isObjectLike(resolved.element)) {
-      lastKnownBackendElement.set(resolved.backend, resolved.element);
-    }
     if (resolved.backend) {
       syncBackendSize(resolved.element, resolved.backend);
     }
 
-    const { canvas } = resolveBacking(resolved);
+    let canvas;
+    try {
+      canvas = resolveBacking(resolved).canvas;
+    } catch (err) {
+      if (err && err.name === 'AirCanvasHostError' && typeof err.code === 'string') throw err;
+      throwUploadFailure(err, 'createCanvasTexturePresenter.upload: backend canvas resolution failed');
+    }
     if (!canvas) {
       throw createCanvasHostError(Error, CODES.BACKING_UNAVAILABLE, 'createCanvasTexturePresenter.upload: resolved backing canvas is null');
-    }
-    // M707 F3: remember the resolved backing per element (and the canvas itself)
-    // so an upload through a later-disposed backend can degrade to it.
-    if (isObjectLike(canvas)) {
-      if (isObjectLike(resolved.element)) lastKnownBacking.set(resolved.element, canvas);
-      lastKnownBacking.set(canvas, canvas);
     }
 
     let width = Number(canvas.width);
@@ -1077,19 +1027,24 @@ export function createCanvasTexturePresenter(options = {}) {
     }
 
     if (versionContinuous) {
-      const peeked = peekBackendDirtyRect(backendForDirty, resolved.element, width, height);
-      // M943 P2-1: a null (empty) box after a version bump falls through to a
-      // full upload. Tracked ops may have been zero-area/off-canvas, but
-      // pixels can also have changed via an untracked path sharing the
-      // backing (raw context, second wrapContexts:false backend); skipping
-      // the GL upload would leave stale texture pixels. Never invent a
-      // sub-rect from an empty box.
-      if (peeked !== null && peeked !== 'full') {
-        const patch = readSubRectImageData(backendForDirty, resolved.element, canvas, peeked);
-        if (patch) {
-          subRect = peeked;
-          subPatch = patch;
+      try {
+        const peeked = peekBackendDirtyRect(backendForDirty, resolved.element, width, height);
+        // M943 P2-1: a null (empty) box after a version bump falls through to a
+        // full upload. Tracked ops may have been zero-area/off-canvas, but
+        // pixels can also have changed via an untracked path sharing the
+        // backing (raw context, second wrapContexts:false backend); skipping
+        // the GL upload would leave stale texture pixels. Never invent a
+        // sub-rect from an empty box.
+        if (peeked !== null && peeked !== 'full') {
+          const patch = readSubRectImageData(backendForDirty, resolved.element, canvas, peeked);
+          if (patch) {
+            subRect = peeked;
+            subPatch = patch;
+          }
         }
+      } catch (err) {
+        entry.forceNextUpload = true;
+        throwUploadFailure(err, `createCanvasTexturePresenter.upload: dirty sub-rect inspection failed for ${width}x${height}`, { width, height });
       }
     }
 
@@ -1099,15 +1054,16 @@ export function createCanvasTexturePresenter(options = {}) {
         allocateStorage(entry, width, height, canvas, hadPreviousGpu);
       } catch (err) {
         // Keep the previous good texture, dimensions and ready flag intact on resize failure.
-        const wrapped = createCanvasHostError(
-          Error,
-          CODES.UPLOAD_FAILED,
-          `createCanvasTexturePresenter.upload: texture allocation/upload failed for ${width}x${height}: ${err && err.message ? err.message : String(err)}`,
-          { width, height, previousWidth: entry.width, previousHeight: entry.height },
+        entry.forceNextUpload = true;
+        if (err && err.name === 'AirCanvasHostError' && typeof err.code === 'string') {
+          recordError(err);
+          throw err;
+        }
+        throwUploadFailure(
           err,
+          `createCanvasTexturePresenter.upload: texture allocation/upload failed for ${width}x${height}`,
+          { width, height, previousWidth: entry.width, previousHeight: entry.height },
         );
-        recordError(wrapped);
-        throw wrapped;
       }
       if (hadPreviousGpu) entry.reallocations += 1;
     } else {
@@ -1122,19 +1078,22 @@ export function createCanvasTexturePresenter(options = {}) {
       } catch (err) {
         entry.ready = false;
         entry.forceNextUpload = true;
-        const wrapped = createCanvasHostError(
-          Error,
-          CODES.UPLOAD_FAILED,
-          `createCanvasTexturePresenter.upload: texSubImage2D failed for ${width}x${height}: ${err && err.message ? err.message : String(err)}`,
-          { width, height },
+        throwUploadFailure(
           err,
+          `createCanvasTexturePresenter.upload: texSubImage2D failed for ${width}x${height}`,
+          { width, height },
         );
-        recordError(wrapped);
-        throw wrapped;
       }
     }
     // M943: the dirty box resets only after a successful upload.
-    if (backendForDirty) resetBackendDirtyRect(backendForDirty, resolved.element);
+    if (backendForDirty) {
+      try {
+        resetBackendDirtyRect(backendForDirty, resolved.element);
+      } catch (err) {
+        entry.forceNextUpload = true;
+        throwUploadFailure(err, `createCanvasTexturePresenter.upload: backend dirty reset failed for ${width}x${height}`, { width, height });
+      }
+    }
 
     rememberEntryIdentity(entry, resolved.element, canvas);
     entry.dirtyMode = dirtyInfo.mode === 'dirty-flag' ? 'dirty-flag' : dirtyInfo.mode;
@@ -1164,14 +1123,22 @@ export function createCanvasTexturePresenter(options = {}) {
 
   // MAX_TEXTURE_SIZE is a context-lifetime constant: query it once instead of
   // issuing a synchronous gl.getParameter on every upload and getStats() read.
-  // A throwing/absent getParameter keeps the documented 16384 fallback and is
-  // retried on the next call.
+  // Missing MAX_TEXTURE_SIZE enum, missing getParameter, throwing getParameter,
+  // or a non-positive/non-finite result all fail closed with GL_REQUIRED.
   function resolveEffectiveMaxSize() {
     if (explicitMaxSize !== null) return Math.floor(explicitMaxSize);
     if (glMaxSizeCache === null) {
-      const fromGl = Number(queryParam(MAX_TEXTURE_SIZE, 0));
+      const maxTextureSizeEnum = enumOf('MAX_TEXTURE_SIZE');
+      const fromGl = Number(queryParam(maxTextureSizeEnum, 0));
       if (Number.isFinite(fromGl) && fromGl > 0) glMaxSizeCache = fromGl;
-      else return 16384;
+      else {
+        throw createCanvasHostError(
+          Error,
+          CODES.GL_REQUIRED,
+          `createCanvasTexturePresenter: gl.getParameter(MAX_TEXTURE_SIZE) returned invalid value ${String(fromGl)}`,
+          { value: fromGl },
+        );
+      }
     }
     return glMaxSizeCache;
   }
@@ -1231,19 +1198,9 @@ export function createCanvasTexturePresenter(options = {}) {
 
   function getManagerHandle(manager, texId) {
     if (!manager || texId === null || texId === undefined) return null;
-    if (typeof manager.has === 'function') {
-      try {
-        if (!manager.has(texId)) return null;
-      } catch {
-        return null;
-      }
-    }
-    try {
-      if (typeof manager.getTextureHandle === 'function') return manager.getTextureHandle(texId);
-      if (typeof manager.getHandle === 'function') return manager.getHandle(texId);
-    } catch {
-      return null;
-    }
+    if (typeof manager.has === 'function' && !manager.has(texId)) return null;
+    if (typeof manager.getTextureHandle === 'function') return manager.getTextureHandle(texId);
+    if (typeof manager.getHandle === 'function') return manager.getHandle(texId);
     return null;
   }
 
@@ -1765,7 +1722,7 @@ export function createCanvasTexturePresenter(options = {}) {
   function defaultQuadFields(opts, rectInput) {
     let rect = rectInput;
     if (!rect || rect.length < 4) {
-      const vp = queryParam(gl.VIEWPORT !== undefined ? gl.VIEWPORT : 0x0ba2, null);
+      const vp = queryParam(enumOf('VIEWPORT'), null);
       const glWidth = Array.isArray(vp) || ArrayBuffer.isView(vp) ? Number(vp[2]) : Number(gl.drawingBufferWidth);
       const glHeight = Array.isArray(vp) || ArrayBuffer.isView(vp) ? Number(vp[3]) : Number(gl.drawingBufferHeight);
       rect = opts.x !== undefined && opts.width !== undefined
@@ -1876,12 +1833,22 @@ export function createCanvasTexturePresenter(options = {}) {
   }
 
   function safeParam(targetGl, pname) {
-    if (pname === undefined || pname === null || typeof targetGl.getParameter !== 'function') return undefined;
+    if (pname === undefined || pname === null) {
+      throw createCanvasHostError(TypeError, CODES.GL_REQUIRED, 'createCanvasTexturePresenter.draw: VIEWPORT enum is required for viewport query');
+    }
+    if (typeof targetGl.getParameter !== 'function') {
+      throw createCanvasHostError(TypeError, CODES.GL_REQUIRED, 'createCanvasTexturePresenter.draw: targetGl.getParameter is required for viewport query', { target: 'viewport' });
+    }
     try {
-      const v = targetGl.getParameter(pname);
-      return v === undefined ? undefined : v;
-    } catch {
-      return undefined;
+      return targetGl.getParameter(pname);
+    } catch (err) {
+      throw createCanvasHostError(
+        Error,
+        CODES.DRAW_FAILED,
+        `createCanvasTexturePresenter.draw: targetGl.getParameter(${String(pname)}) failed: ${err && err.message ? err.message : String(err)}`,
+        { target: 'viewport' },
+        err,
+      );
     }
   }
 
@@ -2051,7 +2018,15 @@ export function createCanvasTexturePresenter(options = {}) {
         alphaFromRed: formatName === 'r8',
         premultiply: !(premultiplyAlpha || formatName === 'r8'),
         blend: true,
-        onRestoreError: recordError,
+        onRestoreError(err) {
+          throw createCanvasHostError(
+            Error,
+            CODES.DRAW_FAILED,
+            `createCanvasTexturePresenter.draw: GL state restore after quad draw failed: ${err && err.message ? err.message : String(err)}`,
+            { target: 'restore' },
+            err,
+          );
+        },
       };
       quadDrawOptsPool[depth] = qo;
     }
@@ -2457,15 +2432,16 @@ export function createCanvasTexturePresenter(options = {}) {
     }
     entries.clear();
     primaryEntry = null;
-    builtInDrawer.dispose();
-    if (internalManager && typeof internalManager.destroyAll === 'function') {
-      try {
+    try {
+      builtInDrawer.dispose();
+      if (internalManager && typeof internalManager.destroyAll === 'function') {
         internalManager.destroyAll();
-      } catch (err) {
-        recordError(err);
       }
+    } catch (err) {
+      throwUploadFailure(err, 'createCanvasTexturePresenter.dispose: GPU resource teardown failed');
+    } finally {
+      disposed = true;
     }
-    disposed = true;
     return true;
   }
 
@@ -2491,11 +2467,7 @@ export function createCanvasTexturePresenter(options = {}) {
         try {
           list = targets.getCanvasElements();
         } catch (err) {
-          if (!err || err.code !== CODES.DISPOSED) throw err;
-          // M707 F3: a disposed backend cannot enumerate elements; reuse the
-          // last element seen for it (if any) so the cached backing still uploads.
-          const known = isObjectLike(targets) ? lastKnownBackendElement.get(targets) : null;
-          list = known ? [known] : [];
+          throwUploadFailure(err, 'createCanvasTexturePresenter.uploadAll: backend.getCanvasElements failed');
         }
       } else {
         list = [];

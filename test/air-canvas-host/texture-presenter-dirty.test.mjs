@@ -360,24 +360,26 @@ test('unpack: present()/draw built-in path that uploads also restores caller UNP
   assertUnpackRestored(gl.pixelStore, before, 'present() auto-upload must not leak UNPACK state to Three.js');
 });
 
-test('unpack: gl without getParameter still applies presenter contract during upload (fallback snapshot path)', () => {
-  // A minimal gl whose getParameter is absent: capture falls back to defaults
-  // (align 4, flip false...). The upload itself must still see flipY/premul.
-  const gl = createMockGL();
-  const realGet = gl.getParameter;
-  gl.getParameter = undefined;
+test('unpack: missing or throwing gl.getParameter fails closed with GL_REQUIRED and never uploads (ADR-037)', () => {
   const canvas = createHostCanvas(10, 10);
-  const presenter = createCanvasTexturePresenter({ gl, flipY: true, premultiplyAlpha: true });
-  const r = presenter.upload(canvas, { frameId: 1 });
-  assert.equal(r.uploaded, true);
-  const during = gl.textures[0].subUploads[0].unpack;
-  assert.equal(during[C.UNPACK_FLIP_Y_WEBGL], true);
-  assert.equal(during[C.UNPACK_PREMULTIPLY_ALPHA_WEBGL], true);
-  assert.equal(during[C.UNPACK_ALIGNMENT], 1);
-  gl.getParameter = realGet;
-  // Restore wrote the fallback defaults; assert only that values are the
-  // documented fallbacks (no crash, no presenter values left behind).
-  assert.notEqual(gl.pixelStore.get(C.UNPACK_FLIP_Y_WEBGL), undefined);
+  const missingGl = createMockGL();
+  missingGl.getParameter = undefined;
+  const missingPresenter = createCanvasTexturePresenter({ gl: missingGl, flipY: true, premultiplyAlpha: true });
+  assert.throws(
+    () => missingPresenter.upload(canvas, { frameId: 1 }),
+    (err) => err.name === 'AirCanvasHostError' && err.code === CODES.GL_REQUIRED,
+  );
+  assert.equal(missingGl.callsTo('texSubImage2D').length, 0, 'no upload proceeds on fallback snapshot path');
+
+  const throwingGl = createMockGL();
+  const raw = new Error('getParameter context lost');
+  throwingGl.getParameter = () => { throw raw; };
+  const throwingPresenter = createCanvasTexturePresenter({ gl: throwingGl, flipY: true, premultiplyAlpha: true });
+  assert.throws(
+    () => throwingPresenter.upload(canvas, { frameId: 1 }),
+    (err) => err.name === 'AirCanvasHostError' && err.code === CODES.GL_REQUIRED && err.cause === raw,
+  );
+  assert.equal(throwingGl.callsTo('texSubImage2D').length, 0);
 });
 
 test('dirty+unpack: dirtyVersion numeric canvas signal (documented in header) is honored', () => {

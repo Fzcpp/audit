@@ -487,11 +487,35 @@ test('mutable mock: writable enum value is re-read after mutation and stays iden
   });
 });
 
-test('frozen constant mock with missing/enum-null constants falls back identically to audit-tower-base', (t) => {
-  t.baselineMod = baselineMod;
-  assertParity(t, 'frozen-omit-viewport', { frozen: true, omit: ['VIEWPORT'] }, typicalPresentFlow);
-  assertParity(t, 'frozen-null-viewport', { frozen: true, nullConstants: ['VIEWPORT'] }, typicalPresentFlow);
-  assertParity(t, 'frozen-omit-max-texture-size', { frozen: true, omit: ['MAX_TEXTURE_SIZE'] }, typicalPresentFlow);
+test('missing or null VIEWPORT / MAX_TEXTURE_SIZE constants fail closed with GL_REQUIRED instead of fallback (ADR-037)', () => {
+  for (const mockOpts of [
+    { frozen: true, omit: ['VIEWPORT'] },
+    { frozen: true, nullConstants: ['VIEWPORT'] },
+  ]) {
+    const rec = createRecordingGl(mockOpts);
+    const canvas = createFakeHostCanvas(320, 180);
+    const presenter = currentMod.createCanvasTexturePresenter({ gl: rec.gl });
+    presenter.upload(canvas, { frameId: 1 });
+    const drawsBefore = rec.calls.filter((c) => c.method === 'drawArrays').length;
+    assert.throws(
+      () => presenter.draw({ gl: rec.gl, rect: [0, 0, 160, 90] }),
+      (err) => err.name === 'AirCanvasHostError' && err.code === 'ERR_AIR_CANVAS_GL_REQUIRED',
+    );
+    assert.equal(rec.calls.filter((c) => c.method === 'drawArrays').length, drawsBefore, 'no quad draw issued on missing VIEWPORT enum');
+  }
+  for (const mockOpts of [
+    { frozen: true, omit: ['MAX_TEXTURE_SIZE'] },
+    { frozen: true, nullConstants: ['MAX_TEXTURE_SIZE'] },
+  ]) {
+    const rec = createRecordingGl(mockOpts);
+    const canvas = createFakeHostCanvas(320, 180);
+    const presenter = currentMod.createCanvasTexturePresenter({ gl: rec.gl });
+    assert.throws(
+      () => presenter.upload(canvas, { frameId: 1 }),
+      (err) => err.name === 'AirCanvasHostError' && err.code === 'ERR_AIR_CANVAS_GL_REQUIRED',
+    );
+    assert.equal(rec.calls.filter((c) => c.method === 'texSubImage2D').length, 0, 'no texture upload on missing MAX_TEXTURE_SIZE enum');
+  }
 });
 
 test('accessor-backed enum is never cached and matches audit-tower-base across changing values', (t) => {
