@@ -4092,6 +4092,7 @@ export function createRustLayout(options = {}) {
   let cachedDv = null;
   let cachedBytes = null;
   let cachedU32 = null;
+  const cachedMemViewRecord = { dv: null, bytes: null, u32: null };
   // Zero-filled scratch array of exactly `len` elements, reused across passes
   // while the requested length matches `new Ctor(len)`'s fresh-allocation
   // contents.
@@ -4108,12 +4109,15 @@ export function createRustLayout(options = {}) {
   function memViews(api) {
     const buffer = api.memory.buffer;
     if (buffer !== cachedMemBuffer) {
-      cachedMemBuffer = buffer;
       cachedDv = new DataView(buffer);
       cachedBytes = new Uint8Array(buffer);
       cachedU32 = new Uint32Array(buffer);
+      cachedMemBuffer = buffer;
+      cachedMemViewRecord.dv = cachedDv;
+      cachedMemViewRecord.bytes = cachedBytes;
+      cachedMemViewRecord.u32 = cachedU32;
     }
-    return { dv: cachedDv, bytes: cachedBytes, u32: cachedU32 };
+    return cachedMemViewRecord;
   }
   let activeFontAssetAttempt = false;
   const stats = { nodeCount: 0, measuredTextNodes: 0, layoutPasses: 0 };
@@ -4368,7 +4372,7 @@ export function createRustLayout(options = {}) {
       };
       const rowBytes = STICKY_SCROLL_STRIDE_WORDS * 4;
       const basePtr = stageInputArena(api, outRows * rowBytes + 64);
-      const view = new DataView(api.memory.buffer);
+      const view = memViews(api).dv;
       for (let outRow = 0; outRow < outRows; outRow += 1) {
         const originRow = lastOutputOriginRows[outRow];
         let rawEntry;
@@ -4399,7 +4403,7 @@ export function createRustLayout(options = {}) {
     const decoded = [];
     const byNode = new Map();
     if (count > 0 && ptr !== 0) {
-      const out = new DataView(api.memory.buffer);
+      const out = memViews(api).dv;
       for (let i = 0; i < count; i += 1) {
         const base = ptr + i * strideBytes;
         const nodeRow = out.getUint32(base + 0, true);
@@ -4714,7 +4718,7 @@ export function createRustLayout(options = {}) {
   function registerFontAssetBytes(api, handle, id, bytes) {
     try {
       const basePtr = stageInputArena(api, Math.max(1, bytes.byteLength) + 64);
-      const mem = new Uint8Array(api.memory.buffer);
+      const mem = memViews(api).bytes;
       mem.set(bytes, basePtr);
       const status = api.air_layout_register_font_asset(handle, id, basePtr, bytes.byteLength) >>> 0;
       return status === 0;
