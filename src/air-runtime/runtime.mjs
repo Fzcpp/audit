@@ -988,6 +988,323 @@ function optionalMs(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+const BD_MERGE_GAP_PX = 2;
+const BD_MERGE_WINDOW_PAD_RATIO = 0.05;
+const BD_MERGE_WINDOW_PAD_PX = 2;
+
+function bdMergeRectsSeparated(a, b, gap = BD_MERGE_GAP_PX) {
+  const ax0 = a[0];
+  const ay0 = a[1];
+  const ax1 = a[0] + a[2];
+  const ay1 = a[1] + a[3];
+  const bx0 = b[0];
+  const by0 = b[1];
+  const bx1 = b[0] + b[2];
+  const by1 = b[1] + b[3];
+  return ax1 + gap < bx0 || bx1 + gap < ax0 || ay1 + gap < by0 || by1 + gap < ay0;
+}
+
+function bdMergeParseRect(raw, requirePositive = true) {
+  if (raw === undefined || raw === null) return null;
+  let x;
+  let y;
+  let w;
+  let h;
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    if (raw.length < 4) return null;
+    x = Number(raw[0]);
+    y = Number(raw[1]);
+    w = Number(raw[2]);
+    h = Number(raw[3]);
+  } else if (typeof raw === 'object') {
+    x = Number(raw.x !== undefined ? raw.x : (raw.left !== undefined ? raw.left : raw[0]));
+    y = Number(raw.y !== undefined ? raw.y : (raw.top !== undefined ? raw.top : raw[1]));
+    w = Number(raw.width !== undefined ? raw.width : (raw.w !== undefined ? raw.w : raw[2]));
+    h = Number(raw.height !== undefined ? raw.height : (raw.h !== undefined ? raw.h : raw[3]));
+  } else {
+    return null;
+  }
+  if (![x, y, w, h].every(Number.isFinite)) return null;
+  if (requirePositive ? (w <= 0 || h <= 0) : (w < 0 || h < 0)) return null;
+  return [x, y, w, h];
+}
+
+function bdMergeRawBounds(item) {
+  if (item.bounds !== undefined && item.bounds !== null) return item.bounds;
+  if (item.rect !== undefined && item.rect !== null) return item.rect;
+  if (item.x !== undefined || item.left !== undefined) {
+    return {
+      x: item.x !== undefined ? item.x : item.left,
+      y: item.y !== undefined ? item.y : item.top,
+      width: item.width !== undefined ? item.width : item.w,
+      height: item.height !== undefined ? item.height : item.h,
+    };
+  }
+  return null;
+}
+
+function bdMergeHasNontrivialTransform(item) {
+  if (item.transformRef !== undefined && item.transformRef !== null && item.transformRef !== 0) return true;
+  for (const key of ['transform', 'matrix', 'transformMatrix']) {
+    const v = item[key];
+    if (v === undefined || v === null) continue;
+    if (typeof v === 'string') {
+      if (v.trim().toLowerCase() !== 'none' && v.trim() !== '') return true;
+      continue;
+    }
+    if (!Array.isArray(v) && !ArrayBuffer.isView(v)) return true;
+    if (v.length === 6) {
+      if (Number(v[0]) !== 1 || Number(v[1]) !== 0 || Number(v[2]) !== 0
+        || Number(v[3]) !== 1 || Number(v[4]) !== 0 || Number(v[5]) !== 0) return true;
+      continue;
+    }
+    if (v.length === 16) {
+      const id = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+      for (let k = 0; k < 16; k += 1) if (Number(v[k]) !== id[k]) return true;
+      continue;
+    }
+    return true;
+  }
+  for (const key of ['rotation', 'rotate', 'rotationDeg']) {
+    const v = item[key];
+    if (v !== undefined && v !== null && Number(v) !== 0) return true;
+  }
+  if (item.tx !== undefined || item.ty !== undefined) return true;
+  if ((item.aMatLoc1 !== undefined && item.aMatLoc1 !== null)
+    || (item.aMatLoc2 !== undefined && item.aMatLoc2 !== null)) return true;
+  for (const key of ['origin', 'originPx', 'originX', 'originY', 'transformOrigin']) {
+    if (item[key] !== undefined && item[key] !== null) return true;
+  }
+  return false;
+}
+
+function bdMergeResolveFrame(plan) {
+  const vp = plan && typeof plan === 'object' ? plan.viewport : null;
+  if (!vp || typeof vp !== 'object') return null;
+  const dpr = vp.dpr !== undefined && vp.dpr !== null ? Number(vp.dpr) : 1;
+  const scaleRaw = vp.scale !== undefined && vp.scale !== null ? vp.scale : dpr;
+  const scale = Number(scaleRaw);
+  const blurScale = vp.blurScale !== undefined && vp.blurScale !== null ? Number(vp.blurScale) : scale;
+  if (vp.pixelScale !== undefined && vp.pixelScale !== null) {
+    const ps = Number(vp.pixelScale);
+    if (Number.isFinite(ps) && Math.abs(ps - scale) > 1e-6) return null;
+  }
+  const lw = Number(vp.width !== undefined ? vp.width : vp.w);
+  const lh = Number(vp.height !== undefined ? vp.height : vp.h);
+  if (!Number.isFinite(scale) || scale <= 0 || !Number.isFinite(blurScale) || blurScale <= 0) return null;
+  if (!Number.isFinite(lw) || !Number.isFinite(lh) || lw <= 0 || lh <= 0) return null;
+  const vw = vp.pixelWidth !== undefined ? Number(vp.pixelWidth) : lw * scale;
+  const vh = vp.pixelHeight !== undefined ? Number(vp.pixelHeight) : lh * scale;
+  if (!Number.isFinite(vw) || !Number.isFinite(vh) || vw <= 0 || vh <= 0) return null;
+  return { scale, blurScale, vw, vh, lw, lh };
+}
+
+function bdMergeClampedRegion(item, frame) {
+  if (!item || typeof item !== 'object' || bdMergeHasNontrivialTransform(item)) return null;
+  const raw = bdMergeParseRect(bdMergeRawBounds(item), true);
+  if (!raw) return null;
+  const { scale, vw, vh, lw, lh } = frame;
+  if (raw[0] < 0 || raw[1] < 0 || raw[0] + raw[2] > lw || raw[1] + raw[3] > lh) return null;
+  const sx = raw[0] * scale;
+  const sy = raw[1] * scale;
+  let x0 = Math.floor(sx);
+  let y0 = Math.floor(sy);
+  let x1 = Math.ceil(sx + raw[2] * scale);
+  let y1 = Math.ceil(sy + raw[3] * scale);
+  const clipRaw = item.clipRect !== undefined ? item.clipRect : item.clip;
+  if (clipRaw !== undefined && clipRaw !== null) {
+    const clip = bdMergeParseRect(clipRaw, false);
+    if (!clip) return null;
+    x0 = Math.max(x0, Math.floor(clip[0] * scale));
+    y0 = Math.max(y0, Math.floor(clip[1] * scale));
+    x1 = Math.min(x1, Math.ceil((clip[0] + clip[2]) * scale));
+    y1 = Math.min(y1, Math.ceil((clip[1] + clip[3]) * scale));
+  }
+  x0 = Math.max(0, Math.min(vw, x0));
+  y0 = Math.max(0, Math.min(vh, y0));
+  x1 = Math.max(x0, Math.min(vw, x1));
+  y1 = Math.max(y0, Math.min(vh, y1));
+  if (x1 <= x0 || y1 <= y0) return null;
+  return [x0, y0, x1 - x0, y1 - y0];
+}
+
+function bdMergeBackdropGeometry(item, frame) {
+  const region = bdMergeClampedRegion(item, frame);
+  if (!region) return null;
+  const backdrop = item.backdrop && typeof item.backdrop === 'object' ? item.backdrop : null;
+  const extra = item.extra;
+  const candidates = [
+    item.blur, item.blurPx, item.backdropBlur,
+    backdrop ? backdrop.blur : undefined,
+    extra && (Array.isArray(extra) || ArrayBuffer.isView(extra)) ? extra[0] : undefined,
+  ];
+  let rawBlur = 0;
+  for (const c of candidates) {
+    if (c !== undefined && c !== null) { rawBlur = c; break; }
+  }
+  const blurCss = Number(rawBlur);
+  if (!Number.isFinite(blurCss) || blurCss < 0) return null;
+  const blurPx = blurCss * frame.blurScale;
+  const reach = blurPx > 0 ? Math.ceil(blurPx * 1.5) + 2 : 2;
+  const winX0 = Math.max(0, Math.floor(region[0] - reach));
+  const winY0 = Math.max(0, Math.floor(region[1] - reach));
+  const winX1 = Math.min(frame.vw, Math.ceil(region[0] + region[2] + reach));
+  const winY1 = Math.min(frame.vh, Math.ceil(region[1] + region[3] + reach));
+  const winW = Math.max(0, winX1 - winX0);
+  const winH = Math.max(0, winY1 - winY0);
+  if (winW <= 0 || winH <= 0) return null;
+  const padX = winW * BD_MERGE_WINDOW_PAD_RATIO + BD_MERGE_WINDOW_PAD_PX;
+  const padY = winH * BD_MERGE_WINDOW_PAD_RATIO + BD_MERGE_WINDOW_PAD_PX;
+  const safeWindow = [
+    winX0 - padX,
+    winY0 - padY,
+    winW + 2 * padX,
+    winH + 2 * padY,
+  ];
+  return { drawRect: region, safeWindow };
+}
+
+const BD_MERGE_REJECTED_ORDINARY_KEYS = [
+  'boxShadow', 'boxShadows', 'shadow', 'outline', 'outlineWidth', 'outlineOffset',
+  'textShadow', 'textShadows', 'textShadowList', 'backgroundLayers',
+  'backdropFilter', 'filter',
+];
+
+function bdMergeHasUnsafeOrdinaryCarrier(item) {
+  if (item.role === 'outline' || item.role === 'shadow') return true;
+  const flags = item.flags === undefined || item.flags === null ? 0 : Number(item.flags);
+  if (!Number.isFinite(flags) || (Math.trunc(flags) & (1 | 2 | 64 | 128 | 512)) !== 0) return true;
+  if (item.fields !== undefined && item.fields !== null) {
+    if (typeof item.fields !== 'object' || Object.keys(item.fields).length > 0) return true;
+  }
+  for (const key of BD_MERGE_REJECTED_ORDINARY_KEYS) {
+    for (const src of [item, item.fields]) {
+      if (!src || typeof src !== 'object') continue;
+      const v = src[key];
+      if (v === undefined || v === null) continue;
+      if (key === 'textShadow') return true;
+      if (Array.isArray(v)) {
+        if (v.length > 0) return true;
+      } else if (typeof v === 'string') {
+        if (v.trim() !== '' && v.trim() !== 'none') return true;
+      } else {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function bdMergeOrdinaryBox(item, frame) {
+  if (!item || typeof item !== 'object' || bdMergeHasNontrivialTransform(item)) return null;
+  if (isGroupRenderItem(item) || isFilterRenderItem(item) || isBackdropBlurRenderItem(item)) return null;
+  if (bdMergeHasUnsafeOrdinaryCarrier(item)) return null;
+  const blend = item.mixBlendMode !== undefined ? item.mixBlendMode : item.blendMode;
+  if (blend !== undefined && blend !== null && blend !== 'normal' && blend !== 0) return null;
+  const region = bdMergeClampedRegion(item, frame);
+  if (!region) return null;
+  const pad = 4 * frame.scale;
+  return [region[0] - pad, region[1] - pad, region[2] + 2 * pad, region[3] + 2 * pad];
+}
+
+function bdMergeTouchesGroups(plan, startIdx, endIdx) {
+  if (!Array.isArray(plan.groups) || plan.groups.length === 0) return false;
+  for (const g of plan.groups) {
+    if (!g || typeof g !== 'object') return true;
+    const s = Number.isInteger(g.itemStart) ? g.itemStart : null;
+    const e = Number.isInteger(g.itemEnd) ? g.itemEnd : null;
+    if (s === null || e === null) return true;
+    if (s < endIdx && startIdx < e) return true;
+    if (s <= startIdx && endIdx <= e) return true;
+  }
+  return false;
+}
+
+function bdMergeCanJoinSegments(plan, cur, next, frame) {
+  if (!cur || !next || cur.backdropItems.length === 0 || next.backdropItems.length === 0) return false;
+  if ((cur.filterItems && cur.filterItems.length > 0) || (next.filterItems && next.filterItems.length > 0)) return false;
+  if (next.drawItems.length === 0) return false;
+  let minIdx = Infinity;
+  let maxIdx = -Infinity;
+  for (const b of cur.backdropItems) {
+    minIdx = Math.min(minIdx, b.itemIndex);
+    maxIdx = Math.max(maxIdx, b.itemIndex);
+  }
+  for (const d of next.drawItems) {
+    if (!Number.isInteger(d.fullIndex)) return false;
+    minIdx = Math.min(minIdx, d.fullIndex);
+    maxIdx = Math.max(maxIdx, d.fullIndex);
+  }
+  for (const b of next.backdropItems) {
+    minIdx = Math.min(minIdx, b.itemIndex);
+    maxIdx = Math.max(maxIdx, b.itemIndex);
+  }
+  if (bdMergeTouchesGroups(plan, minIdx, maxIdx + 1)) return false;
+  const planItems = Array.isArray(plan.items) ? plan.items : null;
+  if (planItems) {
+    for (let i = Math.max(0, minIdx); i <= maxIdx && i < planItems.length; i += 1) {
+      if (isGroupRenderItem(planItems[i])) return false;
+    }
+  }
+
+  const aItems = [];
+  for (const entry of cur.backdropItems) {
+    const g = bdMergeBackdropGeometry(entry && entry.item, frame);
+    if (!g) return false;
+    aItems.push(g);
+  }
+  const bItems = [];
+  for (const entry of next.backdropItems) {
+    const g = bdMergeBackdropGeometry(entry && entry.item, frame);
+    if (!g) return false;
+    bItems.push(g);
+  }
+  const pBoxes = [];
+  for (const entry of next.drawItems) {
+    const box = bdMergeOrdinaryBox(entry && entry.item, frame);
+    if (!box) return false;
+    pBoxes.push(box);
+  }
+
+  // Condition 1 (+ 1b): B's safe sampling window must not sample pixels painted by P or by A.
+  for (const b of bItems) {
+    for (const pb of pBoxes) {
+      if (!bdMergeRectsSeparated(b.safeWindow, pb)) return false;
+    }
+    for (const a of aItems) {
+      if (!bdMergeRectsSeparated(b.safeWindow, a.drawRect)) return false;
+    }
+  }
+  // Condition 2: P drawn before A/B composite instead of after A must paint identical pixels.
+  for (const pb of pBoxes) {
+    for (const a of aItems) {
+      if (!bdMergeRectsSeparated(pb, a.drawRect)) return false;
+      if (!bdMergeRectsSeparated(pb, a.safeWindow)) return false;
+    }
+    for (const b of bItems) {
+      if (!bdMergeRectsSeparated(pb, b.drawRect)) return false;
+    }
+  }
+  return true;
+}
+
+function mergeSafeBackdropSegments(plan, segments) {
+  if (!Array.isArray(segments) || segments.length < 2) return segments;
+  const frame = bdMergeResolveFrame(plan);
+  if (!frame) return segments;
+  const out = [];
+  for (const seg of segments) {
+    const prev = out.length > 0 ? out[out.length - 1] : null;
+    if (prev && bdMergeCanJoinSegments(plan, prev, seg, frame)) {
+      prev.drawItems = prev.drawItems.concat(seg.drawItems);
+      prev.backdropItems = prev.backdropItems.concat(seg.backdropItems);
+      continue;
+    }
+    out.push(seg);
+  }
+  return out;
+}
+
 // M765: pre-draw snapshot split for backdrop blur (RC2). Splits the ordered
 // plan items into draw segments at every run of `BACKDROP_BLUR` items: draw
 // items before a backdrop run form a segment that must be painted (and
@@ -1065,7 +1382,11 @@ export function planBackdropDrawSegments(plan, options = undefined) {
     current.drawItems.push({ item, fullIndex: i });
   }
   segments.push(current);
-  return segments;
+  try {
+    return mergeSafeBackdropSegments(plan, segments);
+  } catch {
+    return segments;
+  }
 }
 
 // M765: derive the renderer draw view for one pre-draw segment. Mirrors
