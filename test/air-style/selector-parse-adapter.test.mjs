@@ -6,11 +6,12 @@
  * standalone `dist-selector` artifact is retired (ADR-033): the unified core
  * `crates/audit-core/dist/audit_core.wasm` carries the 8 exports natively.
  * This suite covers the JS adapter wiring:
- *   - feature detection: `hasSelectorKernelExports` / `createSelectorParser`
- *     pick the kernel parser only when all 8 exports are present; the JS
- *     oracle `parseSelectorList` is the `createSelectorParser` fallback when
- *     the selector surface is absent, while the committed ABI 5 core
- *     (`dist`) natively carries the 8 exports and selects the kernel parser;
+ *   - feature detection: `hasSelectorKernelExports` reports whether all 8
+ *     exports are present (throwing getters throw typed errors) and
+ *     `createSelectorParser` is kernel-only: absent, partial or missing
+ *     selector surfaces fail closed with `SelectorKernelError` and never
+ *     fall back to a JS parser, while the committed ABI 5 core (`dist`)
+ *     natively carries the 8 exports and selects the kernel parser;
  *   - parity: kernel AST (style + query dialects), error message + UTF-16
  *     position parity vs the JS oracles, deterministic CSP1 program bytes,
  *     limits, malformed program rejection and fail-closed ABI checks;
@@ -256,51 +257,25 @@ test('M402/M606 dist surface: the unified core dist exposes the 8 selector expor
 });
 
 // ---------------------------------------------------------------------------
-// Feature detection + JS fallback
+// Kernel-only parser factory + feature detection (ADR-037: no JS fallback)
 // ---------------------------------------------------------------------------
 
-test('M402 feature detect: absent selector surface falls back to the JS oracle parser', () => {
-  const noSource = createSelectorParser();
-  assert.equal(noSource.mode, 'js');
-  assert.equal(noSource.available, false);
-  assert.equal(noSource.fallback, true);
-  assert.equal(noSource.reason, 'no-source');
-  assert.equal(noSource.source, null);
-  assert.equal(noSource.abiVersion, null);
-  assert.deepEqual([...noSource.missing], []);
-  assert.ok(Object.isFrozen(noSource));
-  assert.deepEqual(noSource.parseSelectorList('div#app.card > span, *[hidden] + p'), parseSelectorList('div#app.card > span, *[hidden] + p'));
-  const parsed = noSource.parse('div > span');
-  assert.equal(parsed.ok, true);
-  assert.equal(parsed.status, 0);
-  assert.equal(parsed.dialect, 'style');
-  assert.equal(parsed.program, null);
-  assert.deepEqual(parsed.ast, parseSelectorList('div > span'));
-  expectKernelError(
-    () => noSource.parse('div', SELECTOR_KERNEL_DIALECT.QUERY),
-    SELECTOR_KERNEL_ERROR.DIALECT_UNSUPPORTED,
-    (err) => err.dialect === 1,
-  );
-  expectKernelError(() => noSource.parseSelectorGroup('div'), SELECTOR_KERNEL_ERROR.DIALECT_UNSUPPORTED);
-  expectKernelError(() => noSource.parse('div', 7), SELECTOR_KERNEL_ERROR.INVALID_OPTIONS);
-  assert.equal(createSelectorParser(noSource), noSource);
-
-  // A synthetic binding without selector-parse exports: feature absent, JS fallback.
-  const fallback = createSelectorParser({ exports: coreNoSelector, memory: coreNoSelectorMemory });
-  assert.equal(fallback.mode, 'js');
-  assert.equal(fallback.available, false);
-  assert.equal(fallback.reason, 'missing-exports');
-  assert.equal(fallback.source, 'exports');
-  assert.deepEqual([...fallback.missing], [...SELECTOR_KERNEL_FUNCTION_EXPORTS]);
-  assert.deepEqual(fallback.parseSelectorList('div, .a.b, #x'), parseSelectorList('div, .a.b, #x'));
-  const rawFallback = createSelectorParser(coreNoSelector);
-  assert.equal(rawFallback.mode, 'js');
-  assert.equal(rawFallback.source, 'rawExports');
-  assert.deepEqual([...rawFallback.missing], [...SELECTOR_KERNEL_FUNCTION_EXPORTS]);
-  const emptyFallback = createSelectorParser({});
-  assert.equal(emptyFallback.mode, 'js');
-  assert.equal(emptyFallback.reason, 'missing-exports');
-  assert.deepEqual([...emptyFallback.missing], [...SELECTOR_KERNEL_FUNCTION_EXPORTS]);
+test('M402/M1172 ADR-037: createSelectorParser is kernel-only and never falls back to a JS parser', () => {
+  for (const absent of [undefined, null]) {
+    expectKernelError(() => createSelectorParser(absent), SELECTOR_KERNEL_ERROR.INVALID_SOURCE);
+  }
+  expectKernelError(() => createSelectorParser(42), SELECTOR_KERNEL_ERROR.INVALID_OPTIONS);
+  for (const missingExports of [
+    { exports: coreNoSelector, memory: coreNoSelectorMemory },
+    coreNoSelector,
+    {},
+  ]) {
+    expectKernelError(
+      () => createSelectorParser(missingExports),
+      SELECTOR_KERNEL_ERROR.MISSING_EXPORTS,
+      (err) => err.missing.length === SELECTOR_KERNEL_FUNCTION_EXPORTS.length,
+    );
+  }
   expectKernelError(
     () => createSelectorParser({ exports: null }),
     SELECTOR_KERNEL_ERROR.INVALID_EXPORTS,
@@ -309,15 +284,19 @@ test('M402 feature detect: absent selector surface falls back to the JS oracle p
   assert.equal(hasSelectorKernelExports({}), false);
   assert.equal(hasSelectorKernelExports('nope'), false);
 
-  // Partial surface (7 of 8) is treated as absent, not as a hard failure.
   const partial = { ...selectorWasm.exports };
   delete partial.air_style_selector_program_len;
   assert.equal(hasSelectorKernelExports(partial), false);
-  const partialParser = createSelectorParser({ exports: partial, memory: selectorWasm.memory });
-  assert.equal(partialParser.mode, 'js');
-  assert.equal(partialParser.reason, 'missing-exports');
-  assert.deepEqual([...partialParser.missing], ['air_style_selector_program_len']);
-  assert.deepEqual(partialParser.parseSelectorList('div > span'), parseSelectorList('div > span'));
+  expectKernelError(
+    () => createSelectorParser({ exports: partial, memory: selectorWasm.memory }),
+    SELECTOR_KERNEL_ERROR.MISSING_EXPORTS,
+    (err) => err.missing.length === 1 && err.missing[0] === 'air_style_selector_program_len',
+  );
+
+  const kernelOnly = createSelectorParser({ exports: selectorWasm.exports, memory: selectorWasm.memory });
+  assert.equal(kernelOnly.mode, 'kernel');
+  assert.equal(kernelOnly.fallback, false);
+  assert.equal(createSelectorParser(kernelOnly), kernelOnly);
 });
 
 test('M402 feature detect: full selector surface selects the kernel parser', () => {
@@ -358,10 +337,8 @@ test('M402 feature detect: full selector surface selects the kernel parser', () 
     () => createSelectorKernelParser({ exports: { ...selectorWasm.exports }, memory: null }),
     SELECTOR_KERNEL_ERROR.INVALID_MEMORY,
   );
-  expectKernelError(
-    () => createSelectorKernelParser(createSelectorParser()),
-    SELECTOR_KERNEL_ERROR.MISSING_EXPORTS,
-  );
+  expectKernelError(() => createSelectorParser(), SELECTOR_KERNEL_ERROR.INVALID_SOURCE);
+  expectKernelError(() => createSelectorParser({}), SELECTOR_KERNEL_ERROR.MISSING_EXPORTS);
 });
 
 // ---------------------------------------------------------------------------
@@ -853,7 +830,12 @@ test('M402 kernel parser fail-closed ABI checks and memory growth refresh', () =
     enumerable: true,
     get() { throw new Error('selector getter boom'); },
   });
-  assert.equal(hasSelectorKernelExports(hostile), false);
+  assert.throws(
+    () => hasSelectorKernelExports(hostile),
+    (err) => err instanceof SelectorKernelError
+      && err.code === SELECTOR_KERNEL_ERROR.INVALID_EXPORTS
+      && err.exportName === 'air_style_selector_parse',
+  );
   expectKernelError(
     () => createSelectorParser({ exports: hostile, memory: selectorWasm.memory }),
     SELECTOR_KERNEL_ERROR.INVALID_EXPORTS,
@@ -1019,9 +1001,9 @@ test('M402 style-core-adapter: selector ABI mismatch, probe failure and hostile 
     enumerable: true,
     get() { throw new Error('selector parse getter boom'); },
   });
-  expectAdapterError(
+  expectKernelError(
     () => createStyleCoreAdapter({ exports: hostile, memory }),
-    STYLE_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
+    SELECTOR_KERNEL_ERROR.INVALID_EXPORTS,
     (err) => err.exportName === 'air_style_selector_parse'
       && err.cause.message === 'selector parse getter boom',
   );

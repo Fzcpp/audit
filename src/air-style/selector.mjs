@@ -34,15 +34,18 @@
  * never its An+B argument; pseudo-elements count `(0,0,1)` each.
  * `parseSelectorList` throws SelectorError on invalid syntax; `specificityOf`,
  * `matches`, `matchSelector`, `matchSelectorAst` and `matchPseudoElementSelector`
- * never throw on malformed/hostile input and fail closed (`false` / `[0,0,0]`).
+ * propagate invalid-selector `SelectorError` and fail closed on host/kernel
+ * faults by throwing a typed error with `cause` (never swallowing into `false`).
  */
 
 export class SelectorError extends Error {
   constructor(message, info = {}) {
     super(message);
     this.name = 'SelectorError';
+    this.code = info.code === undefined ? 'SELECTOR_INVALID' : info.code;
     if (info.selector !== undefined) this.selector = info.selector;
     if (info.position !== undefined) this.position = info.position;
+    if (info.cause !== undefined) this.cause = info.cause;
   }
 }
 
@@ -792,8 +795,8 @@ function specComponent(v) {
 }
 
 /**
- * Compute the max specificity of a selector string or AST. Never throws:
- * malformed selector strings or invalid AST values yield `[0, 0, 0]`.
+ * Compute the max specificity of a selector string or AST. Throws
+ * `SelectorError` on invalid selector text or malformed AST input.
  * @param {string|object} selectorOrAst
  * @returns {number[]}
  */
@@ -804,10 +807,10 @@ export function specificityOf(selectorOrAst) {
       const s = selectorOrAst.specificity;
       return [specComponent(s[0]), specComponent(s[1]), specComponent(s[2])];
     }
-  } catch {
-    return [0, 0, 0];
+    throw new SelectorError('specificityOf requires a selector string or an AST with specificity');
+  } catch (error) {
+    throw wrapSelectorFault(error, 'specificityOf');
   }
-  return [0, 0, 0];
 }
 
 /**
@@ -818,14 +821,10 @@ export function specificityOf(selectorOrAst) {
  * @returns {boolean}
  */
 export function isElementNode(node) {
-  try {
-    if (!node || typeof node !== 'object') return false;
-    if (typeof node.nodeType === 'number' && node.nodeType !== 1) return false;
-    const tag = node.tagName;
-    return typeof tag === 'string' && tag.length > 0 && tag[0] !== '#';
-  } catch {
-    return false;
-  }
+  if (!node || typeof node !== 'object') return false;
+  if (typeof node.nodeType === 'number' && node.nodeType !== 1) return false;
+  const tag = node.tagName;
+  return typeof tag === 'string' && tag.length > 0 && tag[0] !== '#';
 }
 
 function isArrayLike(v) {
@@ -835,12 +834,8 @@ function isArrayLike(v) {
 
 function childNodeList(parent) {
   if (!parent || typeof parent !== 'object') return null;
-  try {
-    if (isArrayLike(parent.childNodes)) return parent.childNodes;
-    if (isArrayLike(parent.children)) return parent.children;
-  } catch {
-    return null;
-  }
+  if (isArrayLike(parent.childNodes)) return parent.childNodes;
+  if (isArrayLike(parent.children)) return parent.children;
   return null;
 }
 
@@ -858,26 +853,17 @@ function childElements(parent) {
 function parentNodeOf(node) {
   // Virtual trees come in two shapes: DOM-style `parentNode` and
   // `parentElement`-only links (no parentNode field). Prefer parentNode;
-  // fall back to parentElement so combinators and positional pseudos do
-  // not silently miss on the second shape.
-  try {
-    if (!node || (typeof node !== 'object' && typeof node !== 'function')) return null;
-    const p = node.parentNode;
-    if (p !== undefined && p !== null) return p;
-    const pe = node.parentElement;
-    return pe === undefined ? null : pe;
-  } catch {
-    return null;
-  }
+  // fall back to parentElement when parentNode is absent.
+  if (!node || (typeof node !== 'object' && typeof node !== 'function')) return null;
+  const p = node.parentNode;
+  if (p !== undefined && p !== null) return p;
+  const pe = node.parentElement;
+  return pe === undefined ? null : pe;
 }
 
 export function parentElement(node) {
-  try {
-    const p = parentNodeOf(node);
-    return isElementNode(p) ? p : null;
-  } catch {
-    return null;
-  }
+  const p = parentNodeOf(node);
+  return isElementNode(p) ? p : null;
 }
 
 function normalizeAttrValue(v) {
@@ -936,37 +922,33 @@ function lookupAttrItems(attrs, lowerName) {
   // Shared scan for array / NamedNodeMap-like attribute containers:
   // numeric indices, `item(i)`, or plain {name, value} entries.
   if (!attrs || typeof attrs !== 'object') return undefined;
-  try {
-    if (typeof attrs.item === 'function' && isArrayLike(attrs)) {
-      const len = Math.min(attrs.length, 100000);
-      for (let i = 0; i < len; i++) {
-        const item = attrs.item(i);
-        if (item && typeof item.name === 'string' && attrItemNameMatches(item.name, lowerName)) {
-          return normalizeAttrValue(attrItemValue(item));
-        }
+  if (typeof attrs.item === 'function' && isArrayLike(attrs)) {
+    const len = Math.min(attrs.length, 100000);
+    for (let i = 0; i < len; i++) {
+      const item = attrs.item(i);
+      if (item && typeof item.name === 'string' && attrItemNameMatches(item.name, lowerName)) {
+        return normalizeAttrValue(attrItemValue(item));
       }
-      return null;
     }
-    if (Array.isArray(attrs)) {
-      for (let i = 0; i < Math.min(attrs.length, 100000); i++) {
-        const item = attrs[i];
-        if (item && typeof item.name === 'string' && attrItemNameMatches(item.name, lowerName)) {
-          return normalizeAttrValue(attrItemValue(item));
-        }
+    return null;
+  }
+  if (Array.isArray(attrs)) {
+    for (let i = 0; i < Math.min(attrs.length, 100000); i++) {
+      const item = attrs[i];
+      if (item && typeof item.name === 'string' && attrItemNameMatches(item.name, lowerName)) {
+        return normalizeAttrValue(attrItemValue(item));
       }
-      return null;
     }
-    if (isArrayLike(attrs)) {
-      const len = Math.min(attrs.length, 100000);
-      for (let i = 0; i < len; i++) {
-        const item = attrs[i];
-        if (item && typeof item.name === 'string' && attrItemNameMatches(item.name, lowerName)) {
-          return normalizeAttrValue(attrItemValue(item));
-        }
+    return null;
+  }
+  if (isArrayLike(attrs)) {
+    const len = Math.min(attrs.length, 100000);
+    for (let i = 0; i < len; i++) {
+      const item = attrs[i];
+      if (item && typeof item.name === 'string' && attrItemNameMatches(item.name, lowerName)) {
+        return normalizeAttrValue(attrItemValue(item));
       }
-      return null;
     }
-  } catch {
     return null;
   }
   return undefined;
@@ -974,67 +956,58 @@ function lookupAttrItems(attrs, lowerName) {
 
 function lookupAttributeRaw(node, lowerName) {
   if (!node || typeof node !== 'object') return null;
-  try {
-    const attrs = node.attributes;
-    if (attrs) {
-      const attrsType = typeof attrs;
-      if (attrsType === 'object' && typeof attrs.get !== 'function' && typeof attrs.has !== 'function'
-        && typeof attrs.getNamedItem !== 'function' && typeof attrs.item !== 'function' && !Array.isArray(attrs)) {
-        let arrayLike = false;
-        try {
-          arrayLike = isArrayLike(attrs);
-        } catch {
-          return null;
-        }
-        if (!arrayLike) {
-          for (const k in attrs) {
-            if (!hasOwnPropFn.call(attrs, k)) continue;
-            if (attrItemNameMatches(k, lowerName)) return normalizeAttrValue(attrs[k]);
-          }
-          if (typeof node.getAttribute === 'function') {
-            const v = node.getAttribute(lowerName);
-            return normalizeAttrValue(v);
-          }
-          return null;
-        }
-      }
-      if (typeof attrs.get === 'function' && typeof attrs.has === 'function') {
-        if (attrs.has(lowerName)) return normalizeAttrValue(attrs.get(lowerName));
-        for (const [k, v] of attrs) {
-          if (typeof k === 'string' && attrItemNameMatches(k, lowerName)) return normalizeAttrValue(v);
-        }
-        return null;
-      }
-      if (typeof attrs.getNamedItem === 'function') {
-        const direct = attrs.getNamedItem(lowerName);
-        if (direct) return normalizeAttrValue(attrItemValue(direct));
-        if (isArrayLike(attrs)) {
-          for (let i = 0; i < Math.min(attrs.length, 100000); i++) {
-            const item = attrs[i];
-            if (item && typeof item.name === 'string' && attrItemNameMatches(item.name, lowerName)) {
-              return normalizeAttrValue(attrItemValue(item));
-            }
-          }
-        }
-        return null;
-      }
-      if (typeof attrs === 'object' && (Array.isArray(attrs) || typeof attrs.item === 'function' || isArrayLike(attrs))) {
-        const scanned = lookupAttrItems(attrs, lowerName);
-        if (scanned !== undefined) return scanned;
-      }
-      if (typeof attrs === 'object' && !Array.isArray(attrs)) {
+  const attrs = node.attributes;
+  if (attrs) {
+    const attrsType = typeof attrs;
+    if (attrsType === 'object' && typeof attrs.get !== 'function' && typeof attrs.has !== 'function'
+      && typeof attrs.getNamedItem !== 'function' && typeof attrs.item !== 'function' && !Array.isArray(attrs)) {
+      const arrayLike = isArrayLike(attrs);
+      if (!arrayLike) {
         for (const k in attrs) {
           if (!hasOwnPropFn.call(attrs, k)) continue;
           if (attrItemNameMatches(k, lowerName)) return normalizeAttrValue(attrs[k]);
         }
+        if (typeof node.getAttribute === 'function') {
+          const v = node.getAttribute(lowerName);
+          return normalizeAttrValue(v);
+        }
+        return null;
       }
     }
-    if (typeof node.getAttribute === 'function') {
-      const v = node.getAttribute(lowerName);
-      return normalizeAttrValue(v);
+    if (typeof attrs.get === 'function' && typeof attrs.has === 'function') {
+      if (attrs.has(lowerName)) return normalizeAttrValue(attrs.get(lowerName));
+      for (const [k, v] of attrs) {
+        if (typeof k === 'string' && attrItemNameMatches(k, lowerName)) return normalizeAttrValue(v);
+      }
+      return null;
     }
-  } catch {
-    return null;
+    if (typeof attrs.getNamedItem === 'function') {
+      const direct = attrs.getNamedItem(lowerName);
+      if (direct) return normalizeAttrValue(attrItemValue(direct));
+      if (isArrayLike(attrs)) {
+        for (let i = 0; i < Math.min(attrs.length, 100000); i++) {
+          const item = attrs[i];
+          if (item && typeof item.name === 'string' && attrItemNameMatches(item.name, lowerName)) {
+            return normalizeAttrValue(attrItemValue(item));
+          }
+        }
+      }
+      return null;
+    }
+    if (typeof attrs === 'object' && (Array.isArray(attrs) || typeof attrs.item === 'function' || isArrayLike(attrs))) {
+      const scanned = lookupAttrItems(attrs, lowerName);
+      if (scanned !== undefined) return scanned;
+    }
+    if (typeof attrs === 'object' && !Array.isArray(attrs)) {
+      for (const k in attrs) {
+        if (!hasOwnPropFn.call(attrs, k)) continue;
+        if (attrItemNameMatches(k, lowerName)) return normalizeAttrValue(attrs[k]);
+      }
+    }
+  }
+  if (typeof node.getAttribute === 'function') {
+    const v = node.getAttribute(lowerName);
+    return normalizeAttrValue(v);
   }
   return null;
 }
@@ -1048,22 +1021,16 @@ function lookupAttributeRaw(node, lowerName) {
  */
 export function getAttribute(node, name) {
   if (!node || (typeof node !== 'object' && typeof node !== 'function')) return null;
-  try {
-    const lower = lowerFast(name);
-    const raw = lookupAttributeRaw(node, lower);
-    if (raw !== null) return raw;
-    if (lower === 'class') {
-      const fromClassName = classNameString(node);
-      if (fromClassName) return fromClassName;
-      const fromList = enumerableClassListString(node);
-      if (fromList) return fromList;
-      return null;
-    }
-    if (lower === 'id') {
-      if (node.id !== undefined && node.id !== null && node.id !== '') return String(node.id);
-      return null;
-    }
-  } catch {
+  const lower = lowerFast(name);
+  const raw = lookupAttributeRaw(node, lower);
+  if (raw !== null) return raw;
+  if (lower === 'class') {
+    const fromClassName = classNameString(node);
+    if (fromClassName) return fromClassName;
+    return enumerableClassListString(node) || null;
+  }
+  if (lower === 'id') {
+    if (node.id !== undefined && node.id !== null && node.id !== '') return String(node.id);
     return null;
   }
   return null;
@@ -1071,16 +1038,12 @@ export function getAttribute(node, name) {
 
 function classNameString(node) {
   // A non-empty string className is authoritative. SVG-style nodes expose
-  // an object whose `baseVal` string carries the classes; a throwing or
-  // non-string className simply yields no string (never propagates).
-  try {
-    const cn = node ? node.className : undefined;
-    if (typeof cn === 'string') return cn;
-    if (cn && typeof cn === 'object' && typeof cn.baseVal === 'string' && cn.baseVal) {
-      return cn.baseVal;
-    }
-  } catch {
-    return '';
+  // an object whose `baseVal` string carries the classes; host getter
+  // exceptions propagate to the caller (never swallowed).
+  const cn = node ? node.className : undefined;
+  if (typeof cn === 'string') return cn;
+  if (cn && typeof cn === 'object' && typeof cn.baseVal === 'string' && cn.baseVal) {
+    return cn.baseVal;
   }
   return '';
 }
@@ -1089,58 +1052,50 @@ function enumerableClassListString(node) {
   // Enumerate classList tokens from any iterable / array-like /
   // forEach / values() / item(i) shape. `contains`-only lists cannot be
   // enumerated; classSet() falls back to `contains` per-token there.
-  try {
-    const list = node ? node.classList : undefined;
-    if (!list || (typeof list !== 'object' && typeof list !== 'function')) return '';
-    let out = null;
-    if (typeof list.forEach === 'function') {
-      list.forEach((c) => {
-        const s = String(c);
+  const list = node ? node.classList : undefined;
+  if (!list || (typeof list !== 'object' && typeof list !== 'function')) return '';
+  let out = null;
+  if (typeof list.forEach === 'function') {
+    list.forEach((c) => {
+      const s = String(c);
+      out = out === null ? s : `${out} ${s}`;
+    });
+  } else if (typeof list.values === 'function') {
+    const it = list.values();
+    if (it && typeof it.next === 'function') {
+      let step = it.next();
+      let guard = 0;
+      while (!step.done && guard < 100000) {
+        const s = String(step.value);
         out = out === null ? s : `${out} ${s}`;
-      });
-    } else if (typeof list.values === 'function') {
-      const it = list.values();
-      if (it && typeof it.next === 'function') {
-        let step = it.next();
-        let guard = 0;
-        while (!step.done && guard < 100000) {
-          const s = String(step.value);
-          out = out === null ? s : `${out} ${s}`;
-          guard += 1;
-          step = it.next();
-        }
-      }
-    } else if (typeof list[Symbol.iterator] === 'function') {
-      for (const c of list) {
-        const s = String(c);
-        out = out === null ? s : `${out} ${s}`;
-      }
-    } else if (isArrayLike(list)) {
-      const len = Math.min(list.length, 100000);
-      for (let i = 0; i < len; i++) {
-        const v = typeof list.item === 'function' ? list.item(i) : list[i];
-        if (v === null || v === undefined) continue;
-        const s = String(v);
-        out = out === null ? s : `${out} ${s}`;
+        guard += 1;
+        step = it.next();
       }
     }
-    return out === null ? '' : out;
-  } catch {
-    return '';
+  } else if (typeof list[Symbol.iterator] === 'function') {
+    for (const c of list) {
+      const s = String(c);
+      out = out === null ? s : `${out} ${s}`;
+    }
+  } else if (isArrayLike(list)) {
+    const len = Math.min(list.length, 100000);
+    for (let i = 0; i < len; i++) {
+      const v = typeof list.item === 'function' ? list.item(i) : list[i];
+      if (v === null || v === undefined) continue;
+      const s = String(v);
+      out = out === null ? s : `${out} ${s}`;
+    }
   }
+  return out === null ? '' : out;
 }
 
 function classListContains(node, token) {
-  try {
-    const list = node ? node.classList : undefined;
-    if (!list || (typeof list !== 'object' && typeof list !== 'function')) return false;
-    if (typeof list.contains === 'function') return Boolean(list.contains(token));
-    if (Array.isArray(list)) return list.includes(token);
-    if (list instanceof Set) return list.has(token);
-    return false;
-  } catch {
-    return false;
-  }
+  const list = node ? node.classList : undefined;
+  if (!list || (typeof list !== 'object' && typeof list !== 'function')) return false;
+  if (typeof list.contains === 'function') return Boolean(list.contains(token));
+  if (Array.isArray(list)) return list.includes(token);
+  if (list instanceof Set) return list.has(token);
+  return false;
 }
 
 export function getClassName(node) {
@@ -1204,12 +1159,8 @@ function hasClassToken(node, token) {
 
 export function getId(node) {
   if (!node || typeof node !== 'object') return '';
-  try {
-    const id = node.id;
-    if (typeof id === 'string' && id) return id;
-  } catch {
-    return '';
-  }
+  const id = node.id;
+  if (typeof id === 'string' && id) return id;
   const raw = lookupAttributeRaw(node, 'id');
   return raw === null ? '' : raw;
 }
@@ -1660,13 +1611,9 @@ function matchAttribute(simple, node) {
 const DISABLEABLE_TAGS = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTGROUP', 'OPTION', 'FIELDSET', 'OBJECT']);
 
 function tagUpper(node) {
-  try {
-    const raw = node && node.tagName;
-    if (typeof raw === 'string') return raw.length === 0 ? '' : upperCached(raw);
-    return String(raw || '').toUpperCase();
-  } catch {
-    return '';
-  }
+  const raw = node && node.tagName;
+  if (typeof raw === 'string') return raw.length === 0 ? '' : upperCached(raw);
+  return String(raw || '').toUpperCase();
 }
 
 function isInFirstLegendOf(node, fieldset) {
@@ -1996,12 +1943,21 @@ function scanComplexList(entries, vnode, pseudoStates, wantedPseudoElement, matc
   return hasBest ? [b0, b1, b2] : null;
 }
 
+function wrapSelectorFault(error, operation) {
+  if (error instanceof SelectorError || error instanceof SelectorKernelError) return error;
+  return new SelectorError(
+    `selector ${operation} failed: ${error && error.message ? String(error.message) : String(error)}`,
+    { code: 'SELECTOR_HOST_FAULT', cause: error },
+  );
+}
+
 /**
  * Match against an AST (or selector string) and report the highest specificity
  * among the complex selectors that matched. Used by the resolver for cascade
  * specificity. Complex selectors carrying a pseudo-element are skipped: they
- * target the pseudo-element, not the element itself. Never throws: malformed
- * selectors or ASTs fail closed to `{ matched: false, specificity: [0,0,0] }`.
+ * target the pseudo-element, not the element itself. Invalid selector text
+ * throws `SelectorError`; host getter/kernel faults throw a typed error with
+ * `cause`. Non-matching selectors return `{ matched: false, specificity: [0,0,0] }`.
  *
  * @param {object|string} ast
  * @param {object} vnode
@@ -2024,8 +1980,8 @@ export function matchSelector(ast, vnode, pseudoStates = null) {
     }
     const best = scanComplexList(entries, vnode, pseudoStates, null, false);
     return best === null ? { matched: false, specificity: EMPTY_SPEC } : { matched: true, specificity: best };
-  } catch {
-    return { matched: false, specificity: EMPTY_SPEC };
+  } catch (error) {
+    throw wrapSelectorFault(error, 'matchSelector');
   }
 }
 
@@ -2033,7 +1989,7 @@ export function matchSelector(ast, vnode, pseudoStates = null) {
  * Match pseudo-element selectors against their originating element. Complex
  * selectors whose pseudo-element equals the normalized `pseudoElement` are
  * tested; the pseudo-element marker itself matches the origin element.
- * Never throws on malformed selectors or arguments.
+ * Invalid selectors and host faults throw typed errors (never swallowed).
  *
  * @param {object|string} ast
  * @param {object} vnode originating element
@@ -2056,13 +2012,13 @@ export function matchPseudoElementSelector(ast, vnode, pseudoElement, pseudoStat
     }
     const best = scanComplexList(entries, vnode, pseudoStates, wanted, true);
     return best === null ? { matched: false, specificity: EMPTY_SPEC } : { matched: true, specificity: best };
-  } catch {
-    return { matched: false, specificity: EMPTY_SPEC };
+  } catch (error) {
+    throw wrapSelectorFault(error, 'matchPseudoElementSelector');
   }
 }
 
 /**
- * Boolean matcher for a parsed AST or selector string. Never throws.
+ * Boolean matcher for a parsed AST or selector string. Propagates typed errors.
  * @param {object|string} ast
  * @param {object} vnode
  * @param {*} [pseudoStates]
@@ -2076,7 +2032,7 @@ export function matchSelectorAst(ast, vnode, pseudoStates = null) {
  * Allocation-free boolean counterpart of `matchSelector` for cascade callers
  * that already know the rule specificity: matches any pseudo-element-free
  * complex selector in the list without materializing specificity arrays.
- * Never throws; malformed selectors/ASTs fail closed to false.
+ * Invalid selectors and host faults throw typed errors (never false fallback).
  * @param {object|string} ast
  * @param {object} vnode
  * @param {*} [pseudoStates]
@@ -2097,8 +2053,8 @@ export function matchSelectorBoolean(ast, vnode, pseudoStates = null) {
       if (matchComplex(complex, vnode, pseudoStates)) return true;
     }
     return false;
-  } catch {
-    return false;
+  } catch (error) {
+    throw wrapSelectorFault(error, 'matchSelectorBoolean');
   }
 }
 
@@ -2114,8 +2070,9 @@ function parseCached(text) {
 }
 
 /**
- * Convenience matcher accepting a selector string or parsed AST. Never throws
- * on malformed selector strings or hostile input: returns `false`.
+ * Convenience matcher accepting a selector string or parsed AST. Invalid
+ * selector syntax throws `SelectorError`; host/kernel faults throw typed
+ * errors with `cause`. Non-matching selectors return `false`.
  * @param {object} vnode
  * @param {string|object} astOrText
  * @param {*} [pseudoStates]
@@ -2125,22 +2082,21 @@ export function matches(vnode, astOrText, pseudoStates = null) {
   try {
     const ast = typeof astOrText === 'string' ? parseCached(astOrText) : astOrText;
     return matchSelectorAst(ast, vnode, pseudoStates);
-  } catch {
-    return false;
+  } catch (error) {
+    throw wrapSelectorFault(error, 'matches');
   }
 }
 
 // ---------------------------------------------------------------------------
-// VNODE-1b: optional kernel selector parser (feature-detect + JS fallback)
+// VNODE-1b: kernel selector parser (kernel-only, no JS parser fallback)
 // ---------------------------------------------------------------------------
 //
 // `crates/audit-style-kernel` exposes 8 `air_style_selector_*` functions behind
-// the default-off `selector-parse` Cargo feature (M392), which the unified core
-// `crates/audit-core/dist/audit_core.wasm` enables. Hosts
-// that inject a kernel carrying those exports can parse through the Rust
-// parser; when the exports are absent (a unified core built without the
-// `selector-parse` feature) the JS oracle `parseSelectorList`
-// stays in charge. Parse results are deterministic CSP1 programs (format in
+// the `selector-parse` Cargo feature (M392), which the unified core
+// `crates/audit-core/dist/audit_core.wasm` enables. Hosts must inject a kernel
+// carrying those exports; missing or partial exports fail closed with
+// `SelectorKernelError` (`SELECTOR_KERNEL_MISSING_EXPORTS`) and never switch to
+// a JS parser. Parse results are deterministic CSP1 programs (format in
 // `selector_parse.rs`), decoded here into the exact AST shape the oracle
 // returns; parse failures throw `SelectorError` with the oracle message and
 // UTF-16 position parity (`.selector` carries the parsed input text — the ABI
@@ -2239,8 +2195,12 @@ function isSelectorArrayBuffer(buffer) {
     if (tag !== '[object ArrayBuffer]' && tag !== '[object SharedArrayBuffer]') return false;
     const length = buffer.byteLength;
     return typeof length === 'number' && Number.isFinite(length) && length > 0;
-  } catch {
-    return false;
+  } catch (error) {
+    throw new SelectorKernelError(
+      `selector kernel: buffer inspection threw: ${selectorErrorText(error)}`,
+      SELECTOR_KERNEL_ERROR.INVALID_MEMORY,
+      { reason: 'buffer-inspection', cause: error },
+    );
   }
 }
 
@@ -2661,20 +2621,18 @@ function inspectSelectorKernelExports(exportsObj) {
 }
 
 /**
- * Feature-detect the optional `selector-parse` exports (all 8
- * `air_style_selector_*` functions callable). Returns false for any missing
- * export, non-object input or throwing getter.
+ * Feature-detect the `selector-parse` exports (all 8 `air_style_selector_*`
+ * functions callable). Returns `true` when all 8 exports are callable and
+ * `false` for non-object input or a missing / non-function export. A throwing
+ * export getter fails closed by throwing `SelectorKernelError`
+ * (`SELECTOR_KERNEL_INVALID_EXPORTS`) with the original error on `cause`.
  *
  * @param {object} exportsObj
  * @returns {boolean}
  */
 export function hasSelectorKernelExports(exportsObj) {
   if (!isSelectorObject(exportsObj)) return false;
-  try {
-    return inspectSelectorKernelExports(exportsObj).present;
-  } catch {
-    return false;
-  }
+  return inspectSelectorKernelExports(exportsObj).present;
 }
 
 const SELECTOR_KERNEL_BINDING_WRAPPER_KEYS = Object.freeze(['core', 'unifiedCore', 'styleCore']);
@@ -2769,55 +2727,6 @@ function readSelectorKernelBinding(options) {
 }
 
 const SELECTOR_PARSER_INSTANCES = new WeakSet();
-
-function makeJsSelectorParser(reason, source, missing) {
-  const parser = {
-    mode: 'js',
-    available: false,
-    fallback: true,
-    reason,
-    source,
-    abiVersion: null,
-    missing: Object.freeze(missing.slice()),
-    parse(text, dialect = SELECTOR_KERNEL_DIALECT.STYLE) {
-      const dialectCode = dialect === undefined ? SELECTOR_KERNEL_DIALECT.STYLE : dialect;
-      if (dialectCode === SELECTOR_KERNEL_DIALECT.STYLE) {
-        return Object.freeze({
-          ok: true,
-          status: SELECTOR_KERNEL_STATUS.OK,
-          dialect: 'style',
-          ast: parseSelectorList(text),
-          program: null,
-        });
-      }
-      if (dialectCode === SELECTOR_KERNEL_DIALECT.QUERY) {
-        throw new SelectorKernelError(
-          'selector parser: query-dialect parsing requires the selector kernel (selector-parse feature)',
-          SELECTOR_KERNEL_ERROR.DIALECT_UNSUPPORTED,
-          { dialect: dialectCode },
-        );
-      }
-      throw new SelectorKernelError(
-        `selector parser: unknown selector dialect ${String(dialect)}`,
-        SELECTOR_KERNEL_ERROR.INVALID_OPTIONS,
-        { dialect },
-      );
-    },
-    parseSelectorList(text) {
-      return parseSelectorList(text);
-    },
-    parseSelectorGroup() {
-      throw new SelectorKernelError(
-        'selector parser: query-dialect parsing requires the selector kernel (selector-parse feature)',
-        SELECTOR_KERNEL_ERROR.DIALECT_UNSUPPORTED,
-        { dialect: SELECTOR_KERNEL_DIALECT.QUERY },
-      );
-    },
-  };
-  Object.freeze(parser);
-  SELECTOR_PARSER_INSTANCES.add(parser);
-  return parser;
-}
 
 function makeSelectorKernelParser(exportsObj, memory, source) {
   const inspected = inspectSelectorKernelExports(exportsObj);
@@ -3093,13 +3002,6 @@ export function createSelectorKernelParser(options) {
     );
   }
   if (isSelectorObject(options) && SELECTOR_PARSER_INSTANCES.has(options)) {
-    if (options.mode !== 'kernel') {
-      throw new SelectorKernelError(
-        'selector kernel parser source is a JS fallback parser (no selector-parse exports)',
-        SELECTOR_KERNEL_ERROR.MISSING_EXPORTS,
-        { missing: options.missing.slice() },
-      );
-    }
     return options;
   }
   const binding = readSelectorKernelBinding(options);
@@ -3107,24 +3009,14 @@ export function createSelectorKernelParser(options) {
 }
 
 /**
- * Feature-detecting selector parser facade. Returns the kernel parser when the
- * injected source carries all 8 `air_style_selector_*` exports, otherwise a JS
- * fallback parser backed by the oracle `parseSelectorList` (style dialect).
- * With no source at all the JS fallback is returned (`reason: 'no-source'`),
- * so callers can always `createSelectorParser(options).parseSelectorList(text)`.
+ * Kernel-only selector parser facade. Requires an injected source carrying all
+ * 8 `air_style_selector_*` exports and builds the kernel parser (identical to
+ * `createSelectorKernelParser`). Absent source or missing exports fail closed
+ * with `SelectorKernelError` — there is no JS parser fallback.
  *
- * @param {object} [options]
- * @returns {object} frozen parser `{ mode: 'kernel'|'js', available, fallback, reason, source, abiVersion, missing, parse, parseSelectorList, parseSelectorGroup }`
+ * @param {object} options
+ * @returns {object} frozen parser `{ mode: 'kernel', available, fallback: false, reason: null, source, abiVersion, missing, parse, parseSelectorList, parseSelectorGroup }`
  */
 export function createSelectorParser(options) {
-  if (options === undefined || options === null) {
-    return makeJsSelectorParser('no-source', null, []);
-  }
-  if (isSelectorObject(options) && SELECTOR_PARSER_INSTANCES.has(options)) return options;
-  const binding = readSelectorKernelBinding(options);
-  const inspected = inspectSelectorKernelExports(binding.exports);
-  if (!inspected.present) {
-    return makeJsSelectorParser('missing-exports', binding.source, inspected.missing);
-  }
-  return makeSelectorKernelParser(binding.exports, binding.memory, binding.source);
+  return createSelectorKernelParser(options);
 }

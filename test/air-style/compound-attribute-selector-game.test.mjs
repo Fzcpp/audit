@@ -15,6 +15,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  SelectorError,
   compareSpecificity,
   getAttribute,
   matchSelector,
@@ -469,26 +470,33 @@ test('M1257 attribute container shapes: array, NamedNodeMap-like, Map, getAttrib
   assert.equal(matches(gaNode, '[data-action]'), true);
 });
 
-test('M1257 hostile nodes and malformed selectors fail closed without throwing', () => {
+test('M1257 ADR-037: hostile node getters and malformed selectors throw typed errors (no silent false fallback)', () => {
+  const classNameBoom = new Error('className boom');
   const evilClassName = el('div', { attributes: { 'data-x': '1' } });
   Object.defineProperty(evilClassName, 'className', {
-    get() { throw new Error('boom'); },
+    get() { throw classNameBoom; },
   });
-  assert.equal(typeof matches(evilClassName, '.a'), 'boolean');
+  assert.throws(
+    () => matches(evilClassName, '.a'),
+    (err) => err instanceof SelectorError && err.code === 'SELECTOR_HOST_FAULT' && err.cause === classNameBoom,
+  );
   assert.equal(matches(evilClassName, '[data-x="1"]'), true);
 
-  const evilClassList = el('div', { className: 'x' });
+  const classListBoom = new Error('classList boom');
+  const evilClassList = el('div', { className: '', attributes: {} });
   Object.defineProperty(evilClassList, 'classList', {
-    get() { throw new Error('boom'); },
+    get() { throw classListBoom; },
   });
-  assert.equal(matches(evilClassList, '.x'), true);
-  assert.equal(matches(evilClassList, '.y'), false);
+  assert.throws(
+    () => matches(evilClassList, '.x'),
+    (err) => err instanceof SelectorError && err.code === 'SELECTOR_HOST_FAULT' && err.cause === classListBoom,
+  );
 
   const node = el('button', {
     className: 'menu-btn',
     attributes: { 'data-action': 'play' },
   });
-  assert.equal(matches(node, '.menu-btn[data-action='), false);
-  assert.deepEqual(specificityOf('.menu-btn[data-action='), [0, 0, 0]);
-  assert.equal(matches(node, '.menu-btn[data-action="play"'), false);
+  assert.throws(() => matches(node, '.menu-btn[data-action='), SelectorError);
+  assert.throws(() => specificityOf('.menu-btn[data-action='), SelectorError);
+  assert.throws(() => matches(node, '.menu-btn[data-action="play"'), SelectorError);
 });
