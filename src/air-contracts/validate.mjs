@@ -72,56 +72,8 @@ import { INSTANCE_ATTRIBS, INSTANCE_STRIDE_BYTES, INSTANCE_STRIDE_FLOATS, QUAD_A
 import { PLATFORM_METHODS } from './platform-contract.mjs';
 import { AUDIT_ENGINE_TAG, AUDIT_GLOBAL_NAME } from './diagnostics-contract.mjs';
 
-function safeGet(obj, key) {
-  try {
-    return { ok: true, value: obj[key] };
-  } catch {
-    return { ok: false, value: undefined };
-  }
-}
-
-function safeEntries(obj) {
-  try {
-    return { ok: true, entries: Object.entries(obj) };
-  } catch {
-    return { ok: false, entries: [] };
-  }
-}
-
-function safeValues(obj) {
-  try {
-    return { ok: true, values: Object.values(obj) };
-  } catch {
-    return { ok: false, values: [] };
-  }
-}
-
 function isObjectLike(v) {
   return v !== null && (typeof v === 'object' || typeof v === 'function');
-}
-
-function safeHasOwn(obj, key) {
-  try {
-    return Object.prototype.hasOwnProperty.call(obj, key);
-  } catch {
-    return false;
-  }
-}
-
-function safeIsArray(v) {
-  try {
-    return Array.isArray(v);
-  } catch {
-    return false;
-  }
-}
-
-function safeIsFrozen(obj) {
-  try {
-    return Object.isFrozen(obj);
-  } catch {
-    return false;
-  }
 }
 
 function describeNonInteger(v) {
@@ -132,17 +84,13 @@ function describeNonInteger(v) {
 }
 
 function checkUniqueValues(obj, label, errors) {
-  if (!isObjectLike(obj) || safeIsFrozen(obj) !== true) {
+  if (!isObjectLike(obj) || Object.isFrozen(obj) !== true) {
     errors.push(`${label} must be a frozen object`);
     return;
   }
-  const got = safeValues(obj);
-  if (!got.ok) {
-    errors.push(`${label} values are not readable`);
-    return;
-  }
+  const values = Object.values(obj);
   const seen = new Set();
-  for (const v of got.values) {
+  for (const v of values) {
     if (!Number.isInteger(v)) errors.push(`${label} has non-integer value ${describeNonInteger(v)}`);
     if (seen.has(v)) errors.push(`${label} has duplicate value ${describeNonInteger(v)}`);
     seen.add(v);
@@ -151,9 +99,7 @@ function checkUniqueValues(obj, label, errors) {
 
 function checkEnumFromZero(obj, label, errors) {
   checkUniqueValues(obj, label, errors);
-  const got = safeValues(obj);
-  if (!got.ok) return;
-  const vals = [...got.values].sort((a, b) => {
+  const vals = Object.values(obj).sort((a, b) => {
     const av = typeof a === 'number' && Number.isFinite(a) ? a : Number.POSITIVE_INFINITY;
     const bv = typeof b === 'number' && Number.isFinite(b) ? b : Number.POSITIVE_INFINITY;
     return av - bv;
@@ -168,17 +114,16 @@ function checkEnumFromZero(obj, label, errors) {
 
 function checkBitmask(obj, label, errors) {
   checkUniqueValues(obj, label, errors);
-  const got = safeValues(obj);
-  if (!got.ok) return;
+  const values = Object.values(obj);
   let union = 0;
-  for (const v of got.values) {
+  for (const v of values) {
     if (!Number.isInteger(v) || v <= 0 || (v & (v - 1)) !== 0) {
       errors.push(`${label} bitmask value ${describeNonInteger(v)} is not a single-bit power of two`);
       continue;
     }
     union |= v;
   }
-  for (const v of got.values) {
+  for (const v of values) {
     if (!Number.isInteger(v) || v <= 0) continue;
     if ((v & ~union) !== 0) errors.push(`${label} bitmask overflow`);
   }
@@ -208,11 +153,10 @@ export function validateSideRecordContracts(overrides) {
       opts = overrides;
     }
   }
-  const optFields = isObjectLike(opts) ? safeGet(opts, 'fields') : { ok: true, value: undefined };
-  const fieldsMalformed = optFields.ok && optFields.value !== undefined && !isObjectLike(optFields.value);
-  const fieldsRaw = optFields.ok && isObjectLike(optFields.value) ? optFields.value : {};
-  if (!optFields.ok) errors.push('overrides.fields is not readable');
-  else if (fieldsMalformed) errors.push('overrides.fields is not readable');
+  const fieldsValue = opts.fields;
+  const fieldsMalformed = fieldsValue !== undefined && !isObjectLike(fieldsValue);
+  const fieldsRaw = isObjectLike(fieldsValue) ? fieldsValue : {};
+  if (fieldsMalformed) errors.push('overrides.fields is not readable');
   const fieldListNames = [
     'TEXT_STROKE_FIELDS',
     'TEXT_STROKE_COLOR_FIELDS',
@@ -230,30 +174,17 @@ export function validateSideRecordContracts(overrides) {
     GRID_STYLE_FIELDS,
   };
   const fieldLists = {};
-  const fieldListUnreadable = new Set();
   for (const name of fieldListNames) {
-    const got = isObjectLike(fieldsRaw) ? safeGet(fieldsRaw, name) : { ok: true, value: undefined };
-    if (!got.ok) {
-      fieldLists[name] = undefined;
-      fieldListUnreadable.add(name);
-      errors.push(`${name} is not readable`);
-    } else {
-      fieldLists[name] = got.value !== undefined ? got.value : fieldDefaults[name];
-    }
+    const value = fieldsRaw[name];
+    fieldLists[name] = value !== undefined ? value : fieldDefaults[name];
   }
-  const boxGot = safeGet(opts, 'boxExtrasFields');
-  const boxExtrasFields = boxGot.ok && boxGot.value !== undefined ? boxGot.value : BOX_EXTRAS_FIELDS;
-  if (!boxGot.ok) errors.push('overrides.boxExtrasFields is not readable');
-  const tosGot = safeGet(opts, 'transformOriginSlot');
-  const transformOriginSlot = tosGot.ok && tosGot.value !== undefined ? tosGot.value : TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD;
-  if (!tosGot.ok) errors.push('overrides.transformOriginSlot is not readable');
-  const trackGot = safeGet(opts, 'trackKindNames');
-  const trackKindNames = trackGot.ok && trackGot.value !== undefined ? trackGot.value : GRID_TRACK_KIND_NAMES;
-  if (!trackGot.ok) errors.push('overrides.trackKindNames is not readable');
-  const validatorsGot = safeGet(opts, 'validators');
-  const validatorsMalformed = validatorsGot.ok && validatorsGot.value !== undefined && !isObjectLike(validatorsGot.value);
-  const injectedRaw = validatorsGot.ok && isObjectLike(validatorsGot.value) ? validatorsGot.value : {};
-  if (!validatorsGot.ok || validatorsMalformed) errors.push('overrides.validators is not readable');
+  const boxExtrasFields = opts.boxExtrasFields !== undefined ? opts.boxExtrasFields : BOX_EXTRAS_FIELDS;
+  const transformOriginSlot = opts.transformOriginSlot !== undefined ? opts.transformOriginSlot : TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD;
+  const trackKindNames = opts.trackKindNames !== undefined ? opts.trackKindNames : GRID_TRACK_KIND_NAMES;
+  const validatorsValue = opts.validators;
+  const validatorsMalformed = validatorsValue !== undefined && !isObjectLike(validatorsValue);
+  const injectedRaw = isObjectLike(validatorsValue) ? validatorsValue : {};
+  if (validatorsMalformed) errors.push('overrides.validators is not readable');
   const defaults = {
     validateTextStrokeRecord,
     validateAnimationRecord,
@@ -277,116 +208,75 @@ export function validateSideRecordContracts(overrides) {
     validateBackgroundPositionRecord,
   };
   const validators = { ...defaults };
-  {
-    const injEntries = safeEntries(injectedRaw);
-    if (!injEntries.ok) errors.push('overrides.validators is not readable');
-    else {
-      for (const [key, value] of injEntries.entries) {
-        if (Object.prototype.hasOwnProperty.call(defaults, key)) validators[key] = value;
-      }
-    }
+  for (const [key, value] of Object.entries(injectedRaw)) {
+    if (Object.prototype.hasOwnProperty.call(defaults, key)) validators[key] = value;
   }
 
   for (const name of fieldListNames) {
-    if (fieldListUnreadable.has(name)) continue;
     const list = fieldLists[name];
-    if (!safeIsArray(list)) {
+    if (!Array.isArray(list)) {
       errors.push(`${name} must be an array`);
       continue;
     }
-    let items;
-    try {
-      items = [...list];
-    } catch {
-      errors.push(`${name} is not readable`);
-      continue;
-    }
+    const items = [...list];
     if (new Set(items).size !== items.length) errors.push(`${name} has duplicate field names`);
     for (const field of items) {
       if (typeof field !== 'string' || field === '') errors.push(`${name} has a non-string or empty field name`);
     }
   }
-  const boxIsArray = safeIsArray(boxExtrasFields);
-  let boxList = [];
-  if (boxIsArray) {
-    try {
-      boxList = [...boxExtrasFields];
-    } catch {
-      boxList = [];
-      errors.push('BOX_EXTRAS_FIELDS is not readable');
-    }
-  }
+  const boxIsArray = Array.isArray(boxExtrasFields);
+  const boxList = boxIsArray ? [...boxExtrasFields] : [];
   for (const required of ['textStroke', 'animation', 'transition', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'boxShadow', 'textShadow', 'backgroundLayers', 'backgroundClip', 'textFillColor', 'clipPath', 'objectFit', 'objectPosition', 'filter', 'backdropFilter', 'fontVariantNumeric']) {
     if (!boxList.includes(required)) errors.push(`BOX_EXTRAS_FIELDS must declare ${required}`);
   }
   for (const retired of RETIRED_BOX_EXTRAS_FIELDS) {
     if (boxList.includes(retired)) errors.push(`BOX_EXTRAS_FIELDS must not declare retired ${retired}`);
   }
-  if (!tosGot.ok || transformOriginSlot !== 'transformOrigin' || (boxIsArray && boxList.includes(transformOriginSlot))) {
+  if (transformOriginSlot !== 'transformOrigin' || (boxIsArray && boxList.includes(transformOriginSlot))) {
     errors.push('TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD must be the additive transformOrigin slot outside BOX_EXTRAS_FIELDS');
   }
-  if (safeIsArray(fieldLists.TRANSITION_FIELDS) && safeIsArray(fieldLists.ANIMATION_FIELDS)) {
-    let transitionItems;
-    let animationItems;
-    try {
-      transitionItems = [...fieldLists.TRANSITION_FIELDS];
-    } catch {
-      transitionItems = null;
-    }
-    try {
-      animationItems = [...fieldLists.ANIMATION_FIELDS];
-    } catch {
-      animationItems = null;
-    }
-    if (transitionItems === null || animationItems === null) {
-      errors.push('TRANSITION_FIELDS/ANIMATION_FIELDS are not readable');
-    } else {
-      const animationSet = new Set(animationItems);
-      if (!transitionItems.includes('property')) errors.push('TRANSITION_FIELDS must include property');
-      for (const field of transitionItems) {
-        if (field !== 'property' && !animationSet.has(field)) {
-          const label = typeof field === 'string' ? field : describeNonInteger(field);
-          errors.push(`TRANSITION_FIELDS.${label} must be shared with ANIMATION_FIELDS`);
-        }
+  if (Array.isArray(fieldLists.TRANSITION_FIELDS) && Array.isArray(fieldLists.ANIMATION_FIELDS)) {
+    const transitionItems = [...fieldLists.TRANSITION_FIELDS];
+    const animationItems = [...fieldLists.ANIMATION_FIELDS];
+    const animationSet = new Set(animationItems);
+    if (!transitionItems.includes('property')) errors.push('TRANSITION_FIELDS must include property');
+    for (const field of transitionItems) {
+      if (field !== 'property' && !animationSet.has(field)) {
+        const label = typeof field === 'string' ? field : describeNonInteger(field);
+        errors.push(`TRANSITION_FIELDS.${label} must be shared with ANIMATION_FIELDS`);
       }
     }
   }
-  const trackEntriesGot = isObjectLike(trackKindNames) ? safeEntries(trackKindNames) : { ok: false, entries: [] };
-  const kindEntries = trackEntriesGot.ok ? trackEntriesGot.entries : [];
-  const enumEntries = Object.entries(GRID_TRACK_KIND);
-  const enumValues = new Set(Object.values(GRID_TRACK_KIND));
-  if (!trackEntriesGot.ok) {
+  if (!isObjectLike(trackKindNames)) {
     errors.push('GRID_TRACK_KIND_NAMES is not readable');
-  } else if (kindEntries.length !== enumEntries.length) {
-    errors.push('GRID_TRACK_KIND_NAMES must map GRID_TRACK_KIND 1:1');
   } else {
-    const seenNames = new Set();
-    const seenValues = new Set();
-    let valuesUnreadable = false;
-    for (const [enumKey, enumValue] of enumEntries) {
-      const expectedName = enumKey.toLowerCase().replace(/_/g, '-');
-      if (!safeHasOwn(trackKindNames, expectedName)) {
-        errors.push(`GRID_TRACK_KIND_NAMES missing ${expectedName} for GRID_TRACK_KIND.${enumKey}`);
-        continue;
+    const kindEntries = Object.entries(trackKindNames);
+    const enumEntries = Object.entries(GRID_TRACK_KIND);
+    const enumValues = new Set(Object.values(GRID_TRACK_KIND));
+    if (kindEntries.length !== enumEntries.length) {
+      errors.push('GRID_TRACK_KIND_NAMES must map GRID_TRACK_KIND 1:1');
+    } else {
+      const seenNames = new Set();
+      const seenValues = new Set();
+      for (const [enumKey, enumValue] of enumEntries) {
+        const expectedName = enumKey.toLowerCase().replace(/_/g, '-');
+        if (!Object.prototype.hasOwnProperty.call(trackKindNames, expectedName)) {
+          errors.push(`GRID_TRACK_KIND_NAMES missing ${expectedName} for GRID_TRACK_KIND.${enumKey}`);
+          continue;
+        }
+        seenNames.add(expectedName);
+        const actual = trackKindNames[expectedName];
+        if (typeof actual !== 'number' || !Number.isInteger(actual) || actual !== enumValue) {
+          errors.push(`GRID_TRACK_KIND_NAMES.${expectedName} does not match GRID_TRACK_KIND.${enumKey}`);
+        }
+        seenValues.add(actual);
       }
-      seenNames.add(expectedName);
-      const gotValue = safeGet(trackKindNames, expectedName);
-      if (!gotValue.ok) {
-        valuesUnreadable = true;
-        errors.push(`GRID_TRACK_KIND_NAMES.${expectedName} is not readable`);
-        continue;
+      if (seenValues.size !== enumValues.size) {
+        errors.push('GRID_TRACK_KIND_NAMES must cover every GRID_TRACK_KIND value exactly once');
       }
-      const actual = gotValue.value;
-      if (typeof actual !== 'number' || !Number.isInteger(actual) || actual !== enumValue) {
-        errors.push(`GRID_TRACK_KIND_NAMES.${expectedName} does not match GRID_TRACK_KIND.${enumKey}`);
+      for (const [key] of kindEntries) {
+        if (!seenNames.has(key)) errors.push(`GRID_TRACK_KIND_NAMES has unexpected entry ${key}`);
       }
-      seenValues.add(actual);
-    }
-    if (valuesUnreadable || seenValues.size !== enumValues.size) {
-      errors.push('GRID_TRACK_KIND_NAMES must cover every GRID_TRACK_KIND value exactly once');
-    }
-    for (const [key] of kindEntries) {
-      if (!seenNames.has(key)) errors.push(`GRID_TRACK_KIND_NAMES has unexpected entry ${key}`);
     }
   }
   const canonicalChecks = [
@@ -418,31 +308,18 @@ export function validateSideRecordContracts(overrides) {
     ['validateBackgroundPositionRecord', 'rejects its canonical shape', () => validators.validateBackgroundPositionRecord('right 10px bottom 20px', { strict: true })],
   ];
   for (const [fnName, message, run] of canonicalChecks) {
-    let result;
-    try {
-      result = run();
-    } catch {
-      result = { ok: false };
-    }
-    let okValue = false;
-    if (result && typeof result === 'object') {
-      const got = safeGet(result, 'ok');
-      okValue = got.ok && got.value === true;
-    }
+    const result = run();
+    const okValue = result !== null && typeof result === 'object' && result.ok === true;
     if (!okValue) errors.push(`${fnName} ${message}`);
   }
   // M240: retired BoxExtras fields must fail closed in strict mode while the
   // computed clip-geometry channel closes against CLIP_GEOMETRY_FIELDS.
   for (const retired of RETIRED_BOX_EXTRAS_FIELDS) {
-    let rejected = false;
-    try {
-      rejected = validators.validateBoxExtrasRecord({ [retired]: null }, { strict: true }).ok === false;
-    } catch {
-      rejected = false;
-    }
+    const result = validators.validateBoxExtrasRecord({ [retired]: null }, { strict: true });
+    const rejected = result !== null && typeof result === 'object' && result.ok === false;
     if (!rejected) errors.push(`validateBoxExtrasRecord must reject retired field ${retired} in strict mode`);
   }
-  if (!safeIsArray(CLIP_GEOMETRY_FIELDS) || !CLIP_GEOMETRY_FIELDS.includes('resolvedClipPath') || !CLIP_GEOMETRY_FIELDS.includes('clipBox')) {
+  if (!Array.isArray(CLIP_GEOMETRY_FIELDS) || !CLIP_GEOMETRY_FIELDS.includes('resolvedClipPath') || !CLIP_GEOMETRY_FIELDS.includes('clipBox')) {
     errors.push('CLIP_GEOMETRY_FIELDS must declare resolvedClipPath and clipBox');
   }
   return { ok: errors.length === 0, errors };

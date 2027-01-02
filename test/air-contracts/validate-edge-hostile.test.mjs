@@ -68,48 +68,37 @@ test('GRID_TRACK_KIND_NAMES -0 is equal to 0 per contract and stays green, other
   assert.match(bad.errors.join(' '), /GRID_TRACK_KIND_NAMES\.fr does not match/);
 });
 
-test('trackKindNames hostile values (throwing toString/valueOf/Symbol.toPrimitive) never throw', () => {
+test('trackKindNames non-throwing exotic values are pure value mismatches returning {ok:false}', () => {
   const hostiles = [
     { toString() { throw new Error('tostr'); }, valueOf() { throw new Error('valueOf'); } },
     { [Symbol.toPrimitive]() { throw new Error('sym'); } },
     Object.create(null),
   ];
   for (const evil of hostiles) {
-    let r;
-    assert.doesNotThrow(() => {
-      r = validateSideRecordContracts({ trackKindNames: { ...GRID_TRACK_KIND_NAMES, fr: evil } });
-    });
+    const r = validateSideRecordContracts({ trackKindNames: { ...GRID_TRACK_KIND_NAMES, fr: evil } });
     assertResultShape(r);
     assert.equal(r.ok, false);
     assert.match(r.errors.join(' '), /does not match/);
   }
 });
 
-test('trackKindNames throwing getter and revoked proxy fail closed instead of throwing', () => {
+test('trackKindNames throwing getter, revoked proxy and throwing proxy traps propagate errors', () => {
   const throwing = withThrowingGetter(GRID_TRACK_KIND_NAMES, 'fr');
-  assert.doesNotThrow(() => validateSideRecordContracts({ trackKindNames: throwing }));
-  const r1 = validateSideRecordContracts({ trackKindNames: throwing });
-  assertResultShape(r1);
-  assert.equal(r1.ok, false);
-  assert.match(r1.errors.join(' '), /not readable|does not match/);
+  assert.throws(() => validateSideRecordContracts({ trackKindNames: throwing }), /boom-fr/);
 
-  let r2;
-  assert.doesNotThrow(() => {
-    r2 = validateSideRecordContracts({ trackKindNames: revokedProxy() });
-  });
-  assertResultShape(r2);
-  assert.equal(r2.ok, false);
-  assert.match(r2.errors.join(' '), /not readable/);
+  assert.throws(() => validateSideRecordContracts({ trackKindNames: revokedProxy() }), TypeError);
 
   const proxyThrow = new Proxy({}, {
     get() { throw new Error('proxy-get'); },
     ownKeys() { throw new Error('proxy-own'); },
+    getOwnPropertyDescriptor() { throw new Error('proxy-gopd'); },
   });
-  let r3;
-  assert.doesNotThrow(() => {
-    r3 = validateSideRecordContracts({ trackKindNames: proxyThrow });
+  assert.throws(() => validateSideRecordContracts({ trackKindNames: proxyThrow }), /proxy-get|proxy-own|proxy-gopd/);
+
+  const proxyGetThrow = new Proxy({ ...GRID_TRACK_KIND_NAMES }, {
+    get() { throw new Error('proxy-get-only'); },
   });
-  assert.equal(r3.ok, false);
+  assert.throws(() => validateSideRecordContracts({ trackKindNames: proxyGetThrow }), /proxy-get-only/);
 });
 
 test('trackKindNames null-proto object with NaN rejects; valid null-proto copy stays green', () => {
@@ -133,135 +122,108 @@ test('fields lists reject NaN/Infinity/-0/undefined/null elements and never coer
   assert.match(validateSideRecordContracts({ fields: { ANIMATION_FIELDS: NaN } }).errors.join(' '), /must be an array/);
 });
 
-test('fields hostile getters, proxies and revoked proxies fail closed without throwing', () => {
+test('fields throwing getters and revoked proxies throw; null-proto values stay value-validated', () => {
   const throwingFields = {};
   Object.defineProperty(throwingFields, 'TEXT_STROKE_FIELDS', {
     enumerable: true,
     get() { throw new Error('boom-fields'); },
   });
-  let r;
-  assert.doesNotThrow(() => {
-    r = validateSideRecordContracts({ fields: throwingFields });
-  });
-  assertResultShape(r);
-  assert.equal(r.ok, false);
-  assert.match(r.errors.join(' '), /TEXT_STROKE_FIELDS is not readable/);
-
-  assert.doesNotThrow(() => {
-    r = validateSideRecordContracts({ fields: revokedProxy() });
-  });
-  assert.equal(r.ok, false);
+  assert.throws(() => validateSideRecordContracts({ fields: throwingFields }), /boom-fields/);
+  assert.throws(() => validateSideRecordContracts({ fields: revokedProxy() }), TypeError);
 
   const npFields = Object.create(null);
   npFields.TEXT_STROKE_FIELDS = ['width'];
   assert.equal(validateSideRecordContracts({ fields: npFields }).ok, true);
 });
 
-test('TRANSITION_FIELDS hostile element toString never throws and is reported unreadable-safe', () => {
+test('TRANSITION_FIELDS non-throwing exotic element formats via describeNonInteger without coercion', () => {
   const evil = { toString() { throw new Error('elem-tostr'); }, valueOf() { throw new Error('elem-valueOf'); } };
-  let r;
-  assert.doesNotThrow(() => {
-    r = validateSideRecordContracts({ fields: { TRANSITION_FIELDS: ['property', evil] } });
-  });
+  const r = validateSideRecordContracts({ fields: { TRANSITION_FIELDS: ['property', evil] } });
   assertResultShape(r);
   assert.equal(r.ok, false);
   assert.match(r.errors.join(' '), /must be shared with ANIMATION_FIELDS/);
 });
 
-test('overrides primitive / NaN / throwing getter / revoked proxy fail closed (null/undefined keep defaults)', () => {
+test('overrides primitive / NaN fail value validation (null/undefined keep defaults)', () => {
   for (const bad of [NaN, 0, 1, -0, Infinity, 'x', true]) {
-    let r;
-    assert.doesNotThrow(() => {
-      r = validateSideRecordContracts(bad);
-    }, `overrides=${String(bad)}`);
+    const r = validateSideRecordContracts(bad);
     assertResultShape(r);
     assert.equal(r.ok, false, `overrides=${String(bad)}`);
     assert.match(r.errors.join(' '), /overrides must be an object/);
   }
-  // Function/array overrides carry no readable override slots: treated as default-empty.
+  // Function/array overrides carry no override slots: treated as default-empty.
   for (const okish of [() => {}, [], Object.create(null)]) {
-    assert.doesNotThrow(() => validateSideRecordContracts(okish));
+    assert.deepEqual(validateSideRecordContracts(okish), { ok: true, errors: [] });
   }
   assert.deepEqual(validateSideRecordContracts(null), { ok: true, errors: [] });
+});
 
+test('overrides throwing slot getters and revoked override proxy propagate errors', () => {
   const throwing = {};
   Object.defineProperty(throwing, 'fields', {
     enumerable: true,
     get() { throw new Error('ov-fields'); },
   });
-  let r;
-  assert.doesNotThrow(() => {
-    r = validateSideRecordContracts(throwing);
-  });
-  assertResultShape(r);
-  assert.equal(r.ok, false);
-  assert.match(r.errors.join(' '), /not readable/);
-
-  assert.doesNotThrow(() => {
-    r = validateSideRecordContracts(revokedProxy());
-  });
-  assertResultShape(r);
-  assert.equal(r.ok, false);
+  assert.throws(() => validateSideRecordContracts(throwing), /ov-fields/);
+  assert.throws(() => validateSideRecordContracts(revokedProxy()), TypeError);
 });
 
-test('boxExtrasFields hostile inputs never throw and fail closed', () => {
-  let r;
-  assert.doesNotThrow(() => {
-    r = validateSideRecordContracts({ boxExtrasFields: [NaN, Infinity, -0] });
-  });
+test('boxExtrasFields non-array values fail value validation; hostile proxies/getters throw', () => {
+  const r = validateSideRecordContracts({ boxExtrasFields: [NaN, Infinity, -0] });
   assert.equal(r.ok, false);
   assert.match(r.errors.join(' '), /BOX_EXTRAS_FIELDS must declare textStroke/);
 
-  assert.doesNotThrow(() => {
-    r = validateSideRecordContracts({ boxExtrasFields: revokedProxy({ _arr: true }) });
-  });
-  assert.equal(r.ok, false);
-
-  assert.doesNotThrow(() => {
-    r = validateSideRecordContracts({ boxExtrasFields: new Proxy([], { get() { throw new Error('box-get'); } }) });
-  });
-  assert.equal(r.ok, false);
+  assert.throws(() => validateSideRecordContracts({ boxExtrasFields: revokedProxy({ _arr: true }) }), TypeError);
+  assert.throws(
+    () => validateSideRecordContracts({ boxExtrasFields: new Proxy([], { get() { throw new Error('box-get'); } }) }),
+    /box-get/,
+  );
+  const nonArrayBox = validateSideRecordContracts({ boxExtrasFields: 'textStroke' });
+  assert.equal(nonArrayBox.ok, false);
+  assert.match(nonArrayBox.errors.join(' '), /BOX_EXTRAS_FIELDS must declare/);
 
   const throwingSlot = {};
   Object.defineProperty(throwingSlot, 'transformOriginSlot', {
     enumerable: true,
     get() { throw new Error('tos-get'); },
   });
-  assert.doesNotThrow(() => {
-    r = validateSideRecordContracts(throwingSlot);
-  });
-  assert.equal(r.ok, false);
-  assert.match(r.errors.join(' '), /not readable|TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD/);
+  assert.throws(() => validateSideRecordContracts(throwingSlot), /tos-get/);
 });
 
-test('injected validators with hostile result getters / throwing functions fail closed', () => {
-  let r;
-  assert.doesNotThrow(() => {
-    r = validateSideRecordContracts({
+test('injected validators throwing result getters / throwing functions propagate; bad values stay structured', () => {
+  assert.throws(
+    () => validateSideRecordContracts({
       validators: { validateTextStrokeRecord: () => ({ get ok() { throw new Error('ok-get'); } }) },
-    });
-  });
-  assertResultShape(r);
-  assert.equal(r.ok, false);
-  assert.match(r.errors.join(' '), /validateTextStrokeRecord rejects its canonical shape/);
+    }),
+    /ok-get/,
+  );
 
-  assert.doesNotThrow(() => {
-    r = validateSideRecordContracts({
+  assert.throws(
+    () => validateSideRecordContracts({
       validators: { validateTransitionRecord: () => { throw new Error('boom'); } },
-    });
-  });
-  assert.equal(r.ok, false);
-  assert.match(r.errors.join(' '), /validateTransitionRecord rejects TRANSITION_DEFAULT/);
+    }),
+    /boom/,
+  );
 
   for (const ret of [null, undefined, {}, { ok: NaN }, { ok: 1 }, { ok: Infinity }]) {
-    r = validateSideRecordContracts({ validators: { validateTextStrokeRecord: () => ret } });
+    const r = validateSideRecordContracts({ validators: { validateTextStrokeRecord: () => ret } });
+    assertResultShape(r);
     assert.equal(r.ok, false, `ret=${JSON.stringify(ret)}`);
+    assert.match(r.errors.join(' '), /validateTextStrokeRecord rejects its canonical shape/);
   }
-  // Non-function injected validator cannot crash span: canonical call throws TypeError internally, caught.
-  assert.doesNotThrow(() => {
-    r = validateSideRecordContracts({ validators: { validateTextStrokeRecord: 42 } });
-  });
-  assert.equal(r.ok, false);
+  assert.throws(
+    () => validateSideRecordContracts({ validators: { validateTextStrokeRecord: 42 } }),
+    TypeError,
+  );
+});
+
+test('injected validator throwing on retired BoxExtras probe propagates instead of falling back', () => {
+  assert.throws(
+    () => validateSideRecordContracts({
+      validators: { validateBoxExtrasRecord: () => { throw new Error('retired-probe-boom'); } },
+    }),
+    /retired-probe-boom/,
+  );
 });
 
 test('validateSideRecordContracts never mutates caller input (order, values, -0 preserved)', () => {
@@ -280,37 +242,29 @@ test('validateSideRecordContracts never mutates caller input (order, values, -0 
   // Frozen inputs validate without throwing (no in-place sort/write attempted).
   const frozenTrack = Object.freeze({ ...GRID_TRACK_KIND_NAMES, length: -0 });
   const frozenFields = Object.freeze({ ANIMATION_FIELDS: Object.freeze(['name', 'duration']) });
-  assert.doesNotThrow(() => validateSideRecordContracts({ fields: frozenFields, trackKindNames: frozenTrack }));
   const rf = validateSideRecordContracts({ fields: frozenFields, trackKindNames: frozenTrack });
   assertResultShape(rf);
   assert.equal(Object.isFrozen(frozenTrack), true);
   assert.equal(Object.is(frozenTrack.length, -0), true);
 });
 
-test('primitive fields/validators slots fail closed instead of silently defaulting green (P2-1)', () => {
+test('primitive fields/validators slots fail value validation instead of silently defaulting green (P2-1)', () => {
   for (const bad of [NaN, Infinity, -Infinity, 'x', 42, 0, true, null]) {
-    let r;
-    assert.doesNotThrow(() => {
-      r = validateSideRecordContracts({ fields: bad });
-    }, `fields=${String(bad)}`);
-    assertResultShape(r);
-    assert.equal(r.ok, false, `fields=${String(bad)}`);
-    assert.match(r.errors.join(' '), /overrides\.fields is not readable/, `fields=${String(bad)}`);
-    assert.doesNotThrow(() => {
-      r = validateSideRecordContracts({ validators: bad });
-    }, `validators=${String(bad)}`);
-    assertResultShape(r);
-    assert.equal(r.ok, false, `validators=${String(bad)}`);
-    assert.match(r.errors.join(' '), /overrides\.validators is not readable/, `validators=${String(bad)}`);
+    const rf = validateSideRecordContracts({ fields: bad });
+    assertResultShape(rf);
+    assert.equal(rf.ok, false, `fields=${String(bad)}`);
+    assert.match(rf.errors.join(' '), /overrides\.fields is not readable/, `fields=${String(bad)}`);
+
+    const rv = validateSideRecordContracts({ validators: bad });
+    assertResultShape(rv);
+    assert.equal(rv.ok, false, `validators=${String(bad)}`);
+    assert.match(rv.errors.join(' '), /overrides\.validators is not readable/, `validators=${String(bad)}`);
   }
-  // Explicit undefined keeps prior default-green behavior, as with trackKindNames.
   assert.deepEqual(validateSideRecordContracts({ fields: undefined, validators: undefined }), { ok: true, errors: [] });
   assert.deepEqual(validateAllContracts(), { ok: true, errors: [] });
 });
 
 test('shared helper error strings stay pinned to the legacy bare rendering (P2-2)', () => {
-  const { validateSideRecordContracts: run } = { validateSideRecordContracts };
-  void run;
   assert.deepEqual(validateAllContracts(), { ok: true, errors: [] });
 });
 
