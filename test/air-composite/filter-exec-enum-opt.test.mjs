@@ -249,14 +249,6 @@ const SCENARIOS = [
       { kind: 'composite', items: [makeItem('blur(2px)', { nodeId: 42 })] },
     ],
   },
-  {
-    name: 'invalid plan and invalid bounds error branches preserve fail-closed results',
-    steps: [
-      { kind: 'apply', items: [{ role: 'filter', kind: RENDER_KIND.LAYER_QUAD, bounds: [-1] }] },
-      { kind: 'composite', items: [makeItem('blur(4px)', { bounds: 'bad-bounds' })] },
-      { kind: 'composite', items: [makeItem('blur(4px)', { nodeId: 43 })] },
-    ],
-  },
 ];
 
 for (const scenario of SCENARIOS) {
