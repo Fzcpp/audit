@@ -1418,7 +1418,8 @@ function parseLengthInput(input) {
   if (input === undefined || input === null) return null;
   if (typeof input === 'number') return Number.isFinite(input) ? { tag: V2U.px, value: input } : null;
   if (typeof input === 'string') {
-    if (LENGTH_INPUT_MEMO.has(input)) return LENGTH_INPUT_MEMO.get(input);
+    const memoHit = LENGTH_INPUT_MEMO.get(input);
+    if (memoHit !== undefined) return memoHit;
     const resolved = parseLengthInputString(input);
     if (LENGTH_INPUT_MEMO.size >= 512) LENGTH_INPUT_MEMO.clear();
     LENGTH_INPUT_MEMO.set(input, resolved);
@@ -1890,7 +1891,8 @@ function parseAspectRatio(value) {
     return null;
   }
   if (typeof value !== 'string') return null;
-  if (ASPECT_RATIO_STRING_MEMO.has(value)) return ASPECT_RATIO_STRING_MEMO.get(value);
+  const memoHit = ASPECT_RATIO_STRING_MEMO.get(value);
+  if (memoHit !== undefined) return memoHit;
   const resolved = parseAspectRatioString(value);
   if (ASPECT_RATIO_STRING_MEMO.size >= 512) ASPECT_RATIO_STRING_MEMO.clear();
   ASPECT_RATIO_STRING_MEMO.set(value, resolved);
@@ -2318,6 +2320,7 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
     const normalizedVa = normalizeVerticalAlignValue(verticalAlign);
     if (normalizedVa !== null) applyVerticalAlign(words, normalizedVa);
   }
+  const capturedVa = needVerticalAlign && verticalAlign !== null ? verticalAlign : null;
 
   const needAspectRatio = !onlyMissing || (words[V2W.ASPECT_RATIO_KIND] >>> 0) === 0;
   if (needAspectRatio) {
@@ -2425,6 +2428,7 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
     if (needAlignContent && alignContent !== undefined) applyAlignmentHook(words, V2W.ALIGN_CONTENT, alignContent);
     if (needOrder && order !== undefined) applyOrder(words, order);
   }
+  return capture && typeof capture === 'object' ? capture.verticalAlignRaw : capturedVa;
 }
 
 // Canonical CSS text-transform keywords indexed by the
@@ -2472,14 +2476,45 @@ function snapshotScalar(w, kindWord, valueWord, fallback) {
   return Number.isFinite(v) ? v : fallback;
 }
 
+function buildReverseEnumMap(table) {
+  const map = new Map();
+  for (const key of Object.keys(table)) {
+    if (!map.has(table[key])) map.set(table[key], key);
+  }
+  return map;
+}
+const WS_KEYWORD_BY_CODE = buildReverseEnumMap(STYLE_V2_ENUM.whiteSpace);
+const TA_KEYWORD_BY_CODE = buildReverseEnumMap(STYLE_V2_ENUM.textAlign);
+const STYLE_DISPLAY_NONE_CODE = enumCodeOf(STYLE_V2_ENUM.display, 'none');
+const STYLE_POSITION_FIXED_CODE = enumCodeOf(STYLE_V2_ENUM.position, 'fixed');
+const STYLE_POSITION_ABSOLUTE_CODE = enumCodeOf(STYLE_V2_ENUM.position, 'absolute');
+const STYLE_POSITION_STICKY_CODE = enumCodeOf(STYLE_V2_ENUM.position, 'sticky');
+const STYLE_OVERFLOW_VISIBLE_CODE = enumCodeOf(STYLE_V2_ENUM.overflow, 'visible') || 1;
+
+function positivePxOrZero(w, unitWord, valueWord) {
+  if ((w[unitWord] >>> 0) !== V2U.px) return 0;
+  const v = bitsF32(w[valueWord] >>> 0);
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}
+
 function styleSnapshotFromV2(words) {
   const w = words;
-  const wsKw = enumKeywordOf('whiteSpace', w[V2W.WHITE_SPACE] >>> 0) || 'normal';
-  const taKw = enumKeywordOf('textAlign', w[V2W.TEXT_ALIGN] >>> 0) || 'left';
+  const wsCode = w[V2W.WHITE_SPACE] >>> 0;
+  const taCode = w[V2W.TEXT_ALIGN] >>> 0;
+  const wsKw = (wsCode !== 0 ? WS_KEYWORD_BY_CODE.get(wsCode) : undefined) || 'normal';
+  const taKw = (taCode !== 0 ? TA_KEYWORD_BY_CODE.get(taCode) : undefined) || 'left';
   const ttCode = w[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] >>> 0;
   const ttKw = ttCode < TEXT_TRANSFORM_KEYWORDS.length ? TEXT_TRANSFORM_KEYWORDS[ttCode] : 'none';
   const letterSpacing = bitsF32(w[STYLE_V2_PAINT_WORD.LETTER_SPACING] >>> 0);
   const fontWeight = bitsF32(w[STYLE_V2_PAINT_WORD.FONT_WEIGHT] >>> 0);
+  const lhKind = w[V2W.LINE_HEIGHT_KIND] >>> 0;
+  const lhRaw = bitsF32(w[V2W.LINE_HEIGHT_VALUE] >>> 0);
+  let lineHeight = 19.2;
+  if (lhKind === STYLE_V2_KIND.lineHeight.px && Number.isFinite(lhRaw) && lhRaw > 0) {
+    lineHeight = lhRaw;
+  } else if (lhKind === STYLE_V2_KIND.lineHeight.unitless && Number.isFinite(lhRaw) && lhRaw > 0) {
+    lineHeight = lhRaw * snapshotScalar(w, V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE, 16);
+  }
   return {
     display: 1,
     position: 0,
@@ -2491,13 +2526,7 @@ function styleSnapshotFromV2(words) {
     gapX: snapshotLenPx(w, V2W.COLUMN_GAP_UNIT, V2W.COLUMN_GAP_VALUE, 0),
     gapY: snapshotLenPx(w, V2W.ROW_GAP_UNIT, V2W.ROW_GAP_VALUE, 0),
     fontSize: snapshotScalar(w, V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE, 16),
-    lineHeight: (() => {
-      const kind = w[V2W.LINE_HEIGHT_KIND] >>> 0;
-      const v = bitsF32(w[V2W.LINE_HEIGHT_VALUE] >>> 0);
-      if (kind === STYLE_V2_KIND.lineHeight.px && Number.isFinite(v) && v > 0) return v;
-      if (kind === STYLE_V2_KIND.lineHeight.unitless && Number.isFinite(v) && v > 0) return v * snapshotScalar(w, V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE, 16);
-      return 19.2;
-    })(),
+    lineHeight,
     letterSpacing: Number.isFinite(letterSpacing) ? letterSpacing : 0,
     fontWeight: Number.isFinite(fontWeight) && fontWeight > 0 ? fontWeight : 400,
     textAlign: taKw,
@@ -5415,9 +5444,9 @@ export function createRustLayout(options = {}) {
     return true;
   }
 
-  function dirtyAncestorMask(parents, n, dirtyRows) {
+  function dirtyAncestorMask(parents, n, dirtyRows, count = dirtyRows.length) {
     const mask = reuseBuffer('delta.ancestorMask', n, Uint8Array);
-    for (let i = 0; i < dirtyRows.length; i += 1) {
+    for (let i = 0; i < count; i += 1) {
       const row = dirtyRows[i];
       if (row >= 0 && row < n) mask[row] = 1;
     }
@@ -5522,43 +5551,86 @@ export function createRustLayout(options = {}) {
   // `air_layout_set_tree` baseline path. Throws on ABI failures or an
   // unrepaired output parity mismatch so the caller can discard the session
   // and rebuild it from scratch.
+  const deltaPatchRowsScratch = [];
+  const deltaPatchMasksScratch = [];
+  const deltaStyleIdsScratch = [];
+  const deltaRunIdsScratch = [];
+  let deltaScratchBusy = false;
+
   function tryApplyIncrementalDelta(api, state, header) {
     const last = lastSubmission;
     const handle = sessionHandle;
     if (!last || !handle) return false;
-    if (state.nodeCount !== last.nodeCount
-      || state.styleCount !== last.styleCount
-      || state.textRunCount < last.textRunCount) return false;
-    if (state.pseudoSig !== last.pseudoSig) return false;
     const n = state.nodeCount;
-    if (!state.parents || !last.parents || state.parents.length !== n || last.parents.length !== n) return false;
-    if (!state.styles || !last.styles || state.styles.length !== state.styleCount || last.styles.length !== last.styleCount) return false;
-    if (!state.runs || !last.runs || state.runs.length !== state.textRunCount || last.runs.length !== last.textRunCount) return false;
-    if (!state.textRunIds || !last.textRunIds || state.textRunIds.length !== n || last.textRunIds.length !== n) return false;
-    if (!state.flags || !last.flags || state.flags.length !== n || last.flags.length !== n) return false;
-    const textRunCountGrew = state.textRunCount > last.textRunCount;
+    const styleCount = state.styleCount;
+    const textRunCount = state.textRunCount;
+    const lastTextRunCount = last.textRunCount;
+    if (n !== last.nodeCount
+      || styleCount !== last.styleCount
+      || textRunCount < lastTextRunCount) return false;
+    if (state.pseudoSig !== last.pseudoSig) return false;
+    const sParents = state.parents;
+    const lParents = last.parents;
+    if (!sParents || !lParents || sParents.length !== n || lParents.length !== n) return false;
+    const sStyles = state.styles;
+    const lStyles = last.styles;
+    if (!sStyles || !lStyles || sStyles.length !== styleCount || lStyles.length !== last.styleCount) return false;
+    const sRuns = state.runs;
+    const lRuns = last.runs;
+    if (!sRuns || !lRuns || sRuns.length !== textRunCount || lRuns.length !== lastTextRunCount) return false;
+    const sRunIds = state.textRunIds;
+    const lRunIds = last.textRunIds;
+    if (!sRunIds || !lRunIds || sRunIds.length !== n || lRunIds.length !== n) return false;
+    const sFlags = state.flags;
+    const lFlags = last.flags;
+    if (!sFlags || !lFlags || sFlags.length !== n || lFlags.length !== n) return false;
+    const sIW = state.intrinsicW;
+    const lIW = last.intrinsicW;
+    const sIH = state.intrinsicH;
+    const lIH = last.intrinsicH;
+    const sColSpan = state.colSpan;
+    const lColSpan = last.colSpan;
+    const sRowSpan = state.rowSpan;
+    const lRowSpan = last.rowSpan;
+    const textRunCountGrew = textRunCount > lastTextRunCount;
 
-    const patches = [];
+    const reuseDeltaArrays = !deltaScratchBusy;
+    if (reuseDeltaArrays) deltaScratchBusy = true;
+    try {
+    const patchRows = reuseDeltaArrays ? deltaPatchRowsScratch : [];
+    const patchMasks = reuseDeltaArrays ? deltaPatchMasksScratch : [];
+    const styleUpserts = reuseDeltaArrays ? deltaStyleIdsScratch : [];
+    const runUpdates = reuseDeltaArrays ? deltaRunIdsScratch : [];
+    patchRows.length = 0;
+    patchMasks.length = 0;
+    styleUpserts.length = 0;
+    runUpdates.length = 0;
     for (let row = 0; row < n; row += 1) {
       let mask = 0;
-      if (state.parents[row] !== last.parents[row]) mask |= PATCH_PARENT_INDEX;
-      if (state.flags[row] !== last.flags[row]) mask |= PATCH_FLAGS;
-      if (state.textRunIds[row] !== last.textRunIds[row]) mask |= PATCH_TEXT_RUN_ID;
-      if (!f32Same(state.intrinsicW[row], last.intrinsicW[row])) mask |= PATCH_INTRINSIC_W;
-      if (!f32Same(state.intrinsicH[row], last.intrinsicH[row])) mask |= PATCH_INTRINSIC_H;
-      if (state.colSpan[row] !== last.colSpan[row]) mask |= PATCH_COL_SPAN;
-      if (state.rowSpan[row] !== last.rowSpan[row]) mask |= PATCH_ROW_SPAN;
-      if (mask !== 0) patches.push({ row, mask });
+      if (sParents[row] !== lParents[row]) mask |= PATCH_PARENT_INDEX;
+      if (sFlags[row] !== lFlags[row]) mask |= PATCH_FLAGS;
+      if (sRunIds[row] !== lRunIds[row]) mask |= PATCH_TEXT_RUN_ID;
+      if (!f32Same(sIW[row], lIW[row])) mask |= PATCH_INTRINSIC_W;
+      if (!f32Same(sIH[row], lIH[row])) mask |= PATCH_INTRINSIC_H;
+      if (sColSpan[row] !== lColSpan[row]) mask |= PATCH_COL_SPAN;
+      if (sRowSpan[row] !== lRowSpan[row]) mask |= PATCH_ROW_SPAN;
+      if (mask !== 0) {
+        patchRows.push(row);
+        patchMasks.push(mask);
+      }
     }
-    const styleUpserts = [];
-    for (let s = 0; s < state.styleCount; s += 1) {
-      if (!words128Same(state.styles[s], last.styles[s])) styleUpserts.push(s);
+    const patchCount = patchRows.length;
+    for (let s = 0; s < styleCount; s += 1) {
+      if (!words128Same(sStyles[s], lStyles[s])) styleUpserts.push(s);
     }
-    const runUpdates = [];
-    for (let r = 0; r < state.textRunCount; r += 1) {
-      if (r >= last.textRunCount || !runSame(state.runs[r], last.runs[r])) runUpdates.push(r);
+    const styleUpsertCount = styleUpserts.length;
+    for (let r = 0; r < textRunCount; r += 1) {
+      if (r >= lastTextRunCount || !runSame(sRuns[r], lRuns[r])) runUpdates.push(r);
     }
-    const sideChanged = !u32ArraySame(state.sideTableWords, last.sideTableWords);
+    const runUpdateCount = runUpdates.length;
+    const sideWords = state.sideTableWords;
+    const sideWordCount = sideWords.length;
+    const sideChanged = !u32ArraySame(sideWords, last.sideTableWords);
 
     // Minimal dirty-row set: only rows whose own inputs changed ride the
     // incremental relayout (the kernel expands them to ancestor closure and
@@ -5569,37 +5641,38 @@ export function createRustLayout(options = {}) {
     // 1:1 row mapping back to the base columns, so pseudo-active passes keep
     // the historical all-rows dirty submission.
     const dirtyFlags = reuseBuffer('delta.dirtyFlags', n, Uint8Array);
+    const dirtyList = reuseBuffer('delta.dirtyList', n, Uint32Array);
     let dirtyAll = false;
-    for (let i = 0; i < patches.length; i += 1) dirtyFlags[patches[i].row] = 1;
+    for (let i = 0; i < patchCount; i += 1) dirtyFlags[patchRows[i]] = 1;
     // A reparented row changes the child set of both its old and new parent,
     // so both parent rows (and through them their subtrees) ride the relayout.
     for (let row = 0; row < n; row += 1) {
-      if (state.parents[row] === last.parents[row]) continue;
-      const oldParent = last.parents[row];
+      if (sParents[row] === lParents[row]) continue;
+      const oldParent = lParents[row];
       if (oldParent >= 0 && oldParent < n) dirtyFlags[oldParent] = 1;
-      const newParent = state.parents[row];
+      const newParent = sParents[row];
       if (newParent >= 0 && newParent < n) dirtyFlags[newParent] = 1;
     }
-    for (let i = 0; i < styleUpserts.length; i += 1) {
+    for (let i = 0; i < styleUpsertCount; i += 1) {
       const id = styleUpserts[i];
       // Style row ids are node rows 0..n-1 plus pseudo rows n.. onwards.
       if (id < n) dirtyFlags[id] = 1;
       else dirtyAll = true;
     }
-    if (runUpdates.length > 0) {
-      const runChanged = reuseBuffer('delta.runChanged', state.textRunCount, Uint8Array);
-      for (let i = 0; i < runUpdates.length; i += 1) runChanged[runUpdates[i]] = 1;
+    if (runUpdateCount > 0) {
+      const runChanged = reuseBuffer('delta.runChanged', textRunCount, Uint8Array);
+      for (let i = 0; i < runUpdateCount; i += 1) runChanged[runUpdates[i]] = 1;
       for (let row = 0; row < n; row += 1) {
-        const rid = state.textRunIds[row];
+        const rid = sRunIds[row];
         if (rid !== NONE_TEXT_RUN && rid < runChanged.length && runChanged[rid]) dirtyFlags[row] = 1;
       }
     }
     if (sideChanged || state.pseudoCount > 0 || !headerSame(state.header, last.header)) dirtyAll = true;
-    const dirtyRows = [];
+    let dirtyCount = 0;
     if (dirtyAll) {
-      for (let row = 0; row < n; row += 1) dirtyRows.push(row);
+      for (let row = 0; row < n; row += 1) dirtyList[dirtyCount++] = row;
     } else {
-      for (let row = 0; row < n; row += 1) if (dirtyFlags[row] !== 0) dirtyRows.push(row);
+      for (let row = 0; row < n; row += 1) if (dirtyFlags[row] !== 0) dirtyList[dirtyCount++] = row;
     }
 
     let cursor = 0;
@@ -5611,20 +5684,20 @@ export function createRustLayout(options = {}) {
       return p;
     };
     const headerOff = reserve(HEADER_BYTES, 4);
-    const patchOff = patches.length > 0 ? reserve(patches.length * PATCH_DESC_BYTES, 4) : 0;
-    const styleIdsOff = styleUpserts.length > 0 ? reserve(styleUpserts.length * 4, 4) : 0;
-    const styleWordsOff = styleUpserts.length > 0 ? reserve(styleUpserts.length * STYLE_BYTES, 4) : 0;
-    const runDescBaseOff = runUpdates.length > 0 ? reserve(runUpdates.length * TEXT_DESC_BYTES, 4) : 0;
-    const runBytesOffs = new Array(runUpdates.length);
-    const runAdvOffs = new Array(runUpdates.length);
-    for (let i = 0; i < runUpdates.length; i += 1) {
-      const run = state.runs[runUpdates[i]];
+    const patchOff = patchCount > 0 ? reserve(patchCount * PATCH_DESC_BYTES, 4) : 0;
+    const styleIdsOff = styleUpsertCount > 0 ? reserve(styleUpsertCount * 4, 4) : 0;
+    const styleWordsOff = styleUpsertCount > 0 ? reserve(styleUpsertCount * STYLE_BYTES, 4) : 0;
+    const runDescBaseOff = runUpdateCount > 0 ? reserve(runUpdateCount * TEXT_DESC_BYTES, 4) : 0;
+    const runBytesOffs = new Array(runUpdateCount);
+    const runAdvOffs = new Array(runUpdateCount);
+    for (let i = 0; i < runUpdateCount; i += 1) {
+      const run = sRuns[runUpdates[i]];
       runBytesOffs[i] = reserve(Math.max(1, run.fontBytes), 1);
       const advCount = run.advances ? run.advances.length : 0;
       runAdvOffs[i] = reserve(Math.max(4, advCount * 4), 4);
     }
-    const sideOff = sideChanged && state.sideTableWords.length > 0
-      ? reserve(state.sideTableWords.length * 4, 4)
+    const sideOff = sideChanged && sideWordCount > 0
+      ? reserve(sideWordCount * 4, 4)
       : 0;
     // Dirty-row list buffer is sized for the full row count so parity-guard
     // retries can rewrite an expanded dirty set without reallocating.
@@ -5651,41 +5724,45 @@ export function createRustLayout(options = {}) {
     dv.setFloat32(headerPtr + 8, header.width, true);
     dv.setFloat32(headerPtr + 12, header.height, true);
     dv.setFloat32(headerPtr + 16, header.rootFontSize, true);
-    dv.setUint32(headerPtr + 20, state.nodeCount, true);
-    dv.setUint32(headerPtr + 24, state.styleCount, true);
-    dv.setUint32(headerPtr + 28, state.textRunCount, true);
+    dv.setUint32(headerPtr + 20, n, true);
+    dv.setUint32(headerPtr + 24, styleCount, true);
+    dv.setUint32(headerPtr + 28, textRunCount, true);
     dv.setUint32(headerPtr + 32, header.fontAssetId === undefined ? FONT_ASSET_NONE : header.fontAssetId, true);
     dv.setFloat32(headerPtr + 36, header.scrollX, true);
     dv.setFloat32(headerPtr + 40, header.scrollY, true);
     dv.setFloat32(headerPtr + 44, header.dpr, true);
 
-    for (let i = 0; i < patches.length; i += 1) {
-      const p = abs(patchOff) + i * PATCH_DESC_BYTES;
-      const { row, mask } = patches[i];
+    const patchBasePtr = patchCount > 0 ? abs(patchOff) : 0;
+    for (let i = 0; i < patchCount; i += 1) {
+      const p = patchBasePtr + i * PATCH_DESC_BYTES;
+      const row = patchRows[i];
       dv.setUint32(p + 0, 0, true);
       dv.setUint32(p + 4, row, true);
-      dv.setUint32(p + 8, mask >>> 0, true);
-      dv.setInt32(p + 12, state.parents[row], true);
+      dv.setUint32(p + 8, patchMasks[i] >>> 0, true);
+      dv.setInt32(p + 12, sParents[row], true);
       dv.setUint32(p + 16, row, true);
-      dv.setUint32(p + 20, state.flags[row] >>> 0, true);
-      dv.setUint32(p + 24, state.textRunIds[row] >>> 0, true);
-      dv.setFloat32(p + 28, state.intrinsicW[row], true);
-      dv.setFloat32(p + 32, state.intrinsicH[row], true);
-      dv.setUint32(p + 36, state.colSpan[row], true);
-      dv.setUint32(p + 40, state.rowSpan[row], true);
+      dv.setUint32(p + 20, sFlags[row] >>> 0, true);
+      dv.setUint32(p + 24, sRunIds[row] >>> 0, true);
+      dv.setFloat32(p + 28, sIW[row], true);
+      dv.setFloat32(p + 32, sIH[row], true);
+      dv.setUint32(p + 36, sColSpan[row], true);
+      dv.setUint32(p + 40, sRowSpan[row], true);
       dv.setUint32(p + 44, row, true);
       dv.setUint32(p + 48, 0, true);
     }
-    for (let i = 0; i < styleUpserts.length; i += 1) {
+    const styleIdsBasePtr = styleUpsertCount > 0 ? abs(styleIdsOff) : 0;
+    const styleWordsBasePtr = styleUpsertCount > 0 ? abs(styleWordsOff) : 0;
+    for (let i = 0; i < styleUpsertCount; i += 1) {
       const id = styleUpserts[i];
-      dv.setUint32(abs(styleIdsOff) + i * 4, id, true);
-      const words = state.styles[id];
-      const p = abs(styleWordsOff) + i * STYLE_BYTES;
+      dv.setUint32(styleIdsBasePtr + i * 4, id, true);
+      const words = sStyles[id];
+      const p = styleWordsBasePtr + i * STYLE_BYTES;
       for (let w = 0; w < STYLE_WORDS; w += 1) dv.setUint32(p + w * 4, words[w] >>> 0, true);
     }
-    for (let i = 0; i < runUpdates.length; i += 1) {
-      const run = state.runs[runUpdates[i]];
-      const desc = abs(runDescBaseOff) + i * TEXT_DESC_BYTES;
+    const runDescBasePtr = runUpdateCount > 0 ? abs(runDescBaseOff) : 0;
+    for (let i = 0; i < runUpdateCount; i += 1) {
+      const run = sRuns[runUpdates[i]];
+      const desc = runDescBasePtr + i * TEXT_DESC_BYTES;
       const bytesPtr = abs(runBytesOffs[i]);
       const advPtr = abs(runAdvOffs[i]);
       const fontAssetId = run.fontAssetId === undefined ? FONT_ASSET_NONE : run.fontAssetId;
@@ -5715,36 +5792,35 @@ export function createRustLayout(options = {}) {
     }
     if (sideOff) {
       const sidePtr = abs(sideOff);
-      for (let i = 0; i < state.sideTableWords.length; i += 1) {
-        dv.setUint32(sidePtr + i * 4, state.sideTableWords[i] >>> 0, true);
+      for (let i = 0; i < sideWordCount; i += 1) {
+        dv.setUint32(sidePtr + i * 4, sideWords[i] >>> 0, true);
       }
     }
-    if (dirtyRows.length > 0) {
-      const dirtyPtr = abs(dirtyOff);
-      for (let i = 0; i < dirtyRows.length; i += 1) dv.setUint32(dirtyPtr + i * 4, dirtyRows[i] >>> 0, true);
+    const dirtyPtrAbs = abs(dirtyOff);
+    if (dirtyCount > 0) {
+      for (let i = 0; i < dirtyCount; i += 1) dv.setUint32(dirtyPtrAbs + i * 4, dirtyList[i], true);
     }
     const deltaPtr = abs(deltaOff);
     for (let off = 0; off < DELTA_DESC_BYTES; off += 4) dv.setUint32(deltaPtr + off, 0, true);
-    const patchPtr = patches.length > 0 ? abs(patchOff) : 0;
-    dv.setUint32(deltaPtr + 36, patchPtr, true);
-    dv.setUint32(deltaPtr + 48, styleUpserts.length > 0 ? abs(styleIdsOff) : 0, true);
-    dv.setUint32(deltaPtr + 52, styleUpserts.length > 0 ? abs(styleWordsOff) : 0, true);
-    dv.setUint32(deltaPtr + 60, runUpdates.length > 0 ? abs(runDescBaseOff) : 0, true);
-    dv.setUint32(deltaPtr + 76, patches.length >>> 0, true);
-    dv.setUint32(deltaPtr + 88, styleUpserts.length >>> 0, true);
+    dv.setUint32(deltaPtr + 36, patchCount > 0 ? patchBasePtr : 0, true);
+    dv.setUint32(deltaPtr + 48, styleUpsertCount > 0 ? styleIdsBasePtr : 0, true);
+    dv.setUint32(deltaPtr + 52, styleUpsertCount > 0 ? styleWordsBasePtr : 0, true);
+    dv.setUint32(deltaPtr + 60, runUpdateCount > 0 ? runDescBasePtr : 0, true);
+    dv.setUint32(deltaPtr + 76, patchCount >>> 0, true);
+    dv.setUint32(deltaPtr + 88, styleUpsertCount >>> 0, true);
     dv.setUint32(deltaPtr + 96, textRunCountGrew ? 1 : 0, true);
-    dv.setUint32(deltaPtr + 100, textRunCountGrew ? state.textRunCount : 0, true);
-    dv.setUint32(deltaPtr + 104, runUpdates.length >>> 0, true);
+    dv.setUint32(deltaPtr + 100, textRunCountGrew ? textRunCount : 0, true);
+    dv.setUint32(deltaPtr + 104, runUpdateCount >>> 0, true);
 
-    if (patches.length > 0 || styleUpserts.length > 0 || runUpdates.length > 0 || textRunCountGrew) {
+    if (patchCount > 0 || styleUpsertCount > 0 || runUpdateCount > 0 || textRunCountGrew) {
       const applyStatus = api.air_layout_apply_delta(handle, deltaPtr) >>> 0;
       expectOk(applyStatus, 'apply_delta', 'air_layout_apply_delta');
     }
     if (sideChanged) {
       const sideStatus = api.air_layout_set_side_tables(
         handle,
-        state.sideTableWords.length > 0 ? abs(sideOff) : 0,
-        state.sideTableWords.length,
+        sideWordCount > 0 ? abs(sideOff) : 0,
+        sideWordCount,
       ) >>> 0;
       expectOk(sideStatus, 'side_tables', 'air_layout_set_side_tables');
     }
@@ -5755,20 +5831,18 @@ export function createRustLayout(options = {}) {
     // drift by 1 ulp when a clean subtree is restored at a moved offset; on
     // any such divergence expand the dirty set to the moved subtrees and
     // retry once, then throw so the caller rebuilds via full `set_tree`.
-    let currentDirty = dirtyRows;
     let attempt = 0;
     let acceptedSnapshot = null;
     for (;;) {
       refreshViews();
-      if (currentDirty.length > 0) {
-        const dirtyPtr = abs(dirtyOff);
-        for (let i = 0; i < currentDirty.length; i += 1) dv.setUint32(dirtyPtr + i * 4, currentDirty[i] >>> 0, true);
+      if (dirtyCount > 0) {
+        for (let i = 0; i < dirtyCount; i += 1) dv.setUint32(dirtyPtrAbs + i * 4, dirtyList[i], true);
       }
       const relayoutStatus = api.air_layout_relayout(
         handle,
         headerPtr,
-        currentDirty.length > 0 ? abs(dirtyOff) : 0,
-        currentDirty.length,
+        dirtyCount > 0 ? dirtyPtrAbs : 0,
+        dirtyCount,
       ) >>> 0;
       expectOk(relayoutStatus, 'relayout', 'air_layout_relayout');
       const snap = captureOutputSnapshot(api, handle, n, lastOutputSnapshot ? 1 - lastOutputSnapshot.slot : 0);
@@ -5776,13 +5850,13 @@ export function createRustLayout(options = {}) {
         acceptedSnapshot = snap;
         break;
       }
-      const dirtyMask = dirtyAncestorMask(state.parents, n, currentDirty);
-      const mismatches = [];
+      const dirtyMask = dirtyAncestorMask(sParents, n, dirtyList, dirtyCount);
+      let firstMismatch = -1;
       for (let row = 0; row < n; row += 1) {
         if (dirtyMask[row] !== 0) continue;
-        if (!cleanRowMatches(lastOutputSnapshot, snap, row)) mismatches.push(row);
+        if (!cleanRowMatches(lastOutputSnapshot, snap, row)) { firstMismatch = row; break; }
       }
-      if (mismatches.length === 0) {
+      if (firstMismatch < 0) {
         acceptedSnapshot = snap;
         break;
       }
@@ -5790,20 +5864,23 @@ export function createRustLayout(options = {}) {
         throw new RustLayoutError('rust-layout: incremental delta output parity mismatch', 'AIR_LAYOUT_DELTA_PARITY', { stage: 'delta' });
       }
       const nextMask = reuseBuffer('delta.nextMask', n, Uint8Array);
-      for (let i = 0; i < currentDirty.length; i += 1) nextMask[currentDirty[i]] = 1;
-      const ends = subtreeEndsOf(state.parents, n);
-      for (let i = 0; i < mismatches.length; i += 1) {
-        const r = mismatches[i];
+      for (let i = 0; i < dirtyCount; i += 1) nextMask[dirtyList[i]] = 1;
+      const ends = subtreeEndsOf(sParents, n);
+      for (let r = firstMismatch; r < n; r += 1) {
+        if (dirtyMask[r] !== 0 || cleanRowMatches(lastOutputSnapshot, snap, r)) continue;
         for (let d = r; d < ends[r]; d += 1) nextMask[d] = 1;
       }
-      const nextDirty = [];
-      for (let row = 0; row < n; row += 1) if (nextMask[row] !== 0) nextDirty.push(row);
-      currentDirty = nextDirty;
+      let nextCount = 0;
+      for (let row = 0; row < n; row += 1) if (nextMask[row] !== 0) dirtyList[nextCount++] = row;
+      dirtyCount = nextCount;
       attempt += 1;
     }
     lastOutputSnapshot = acceptedSnapshot;
     lastSubmission = state;
     return true;
+    } finally {
+      if (reuseDeltaArrays) deltaScratchBusy = false;
+    }
   }
 
   function dispose() {
@@ -5913,8 +5990,10 @@ export function createRustLayout(options = {}) {
   const DEFAULT_RECORD_KEYS = Object.freeze(['styleRecord', 'record', 'style']);
 
   function defaultRecordOf(node) {
+    if (!node || typeof node !== 'object') return null;
     for (let i = 0; i < DEFAULT_RECORD_KEYS.length; i += 1) {
       const cand = safeGet(node, DEFAULT_RECORD_KEYS[i]);
+      if (cand instanceof Uint32Array || ArrayBuffer.isView(cand)) return cand;
       if (isStyleRecordLike(cand)) return cand;
     }
     return null;
@@ -6031,9 +6110,7 @@ export function createRustLayout(options = {}) {
       // authoritative input; only fields the record cannot carry yet consult
       // the side-channel hooks.
       words = new Uint32Array(v2);
-      const vaCapture = { verticalAlignRaw: null };
-      applySideChannelOverrides(words, pseudoName ? null : node, env, pseudoSpec || null, record, SIDE_OVERRIDE_ONLY_MISSING_FLAGS, vaCapture);
-      verticalAlignRaw = vaCapture.verticalAlignRaw;
+      verticalAlignRaw = applySideChannelOverrides(words, pseudoName ? null : node, env, pseudoSpec || null, record, SIDE_OVERRIDE_ONLY_MISSING_FLAGS, null);
     } else {
       // Documented v2-only default (block flow, contract defaults): a node
       // lacking a StyleRecord v2 row never converts a v1 80-word record.
@@ -6049,23 +6126,18 @@ export function createRustLayout(options = {}) {
   function finishStyleMeta(node, env, words, snapshot, record, pseudoSpec) {
     const displayCode = words[V2W.DISPLAY] >>> 0;
     const positionCode = words[V2W.POSITION] >>> 0;
-    const displayNone = displayCode === enumCodeOf(STYLE_V2_ENUM.display, 'none');
-    const fixed = positionCode === enumCodeOf(STYLE_V2_ENUM.position, 'fixed');
-    const absolute = positionCode === enumCodeOf(STYLE_V2_ENUM.position, 'absolute');
-    const sticky = positionCode === enumCodeOf(STYLE_V2_ENUM.position, 'sticky');
+    const displayNone = displayCode === STYLE_DISPLAY_NONE_CODE;
+    const fixed = positionCode === STYLE_POSITION_FIXED_CODE;
+    const absolute = positionCode === STYLE_POSITION_ABSOLUTE_CODE;
+    const sticky = positionCode === STYLE_POSITION_STICKY_CODE;
     const overflowX = words[V2W.OVERFLOW_X] >>> 0 || words[V2W.OVERFLOW] >>> 0;
     const overflowY = words[V2W.OVERFLOW_Y] >>> 0 || words[V2W.OVERFLOW] >>> 0;
-    const overVisible = enumCodeOf(STYLE_V2_ENUM.overflow, 'visible') || 1;
+    const overVisible = STYLE_OVERFLOW_VISIBLE_CODE;
     const clipsOverflow = (overflowX !== 0 && overflowX !== overVisible) || (overflowY !== 0 && overflowY !== overVisible);
-    const pxOrZero = (unitWord, valueWord) => {
-      if ((words[unitWord] >>> 0) !== V2U.px) return 0;
-      const v = bitsF32(words[valueWord] >>> 0);
-      return Number.isFinite(v) && v > 0 ? v : 0;
-    };
-    const borderLeft = pxOrZero(V2W.BORDER_LEFT_WIDTH_UNIT, V2W.BORDER_LEFT_WIDTH_VALUE);
-    const borderTop = pxOrZero(V2W.BORDER_TOP_WIDTH_UNIT, V2W.BORDER_TOP_WIDTH_VALUE);
-    const borderRight = pxOrZero(V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE);
-    const borderBottom = pxOrZero(V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE);
+    const borderLeft = positivePxOrZero(words, V2W.BORDER_LEFT_WIDTH_UNIT, V2W.BORDER_LEFT_WIDTH_VALUE);
+    const borderTop = positivePxOrZero(words, V2W.BORDER_TOP_WIDTH_UNIT, V2W.BORDER_TOP_WIDTH_VALUE);
+    const borderRight = positivePxOrZero(words, V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE);
+    const borderBottom = positivePxOrZero(words, V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE);
     const hasOrder = (words[V2W.ORDER_KIND] >>> 0) === STYLE_V2_KIND.order.integer;
     // S6-5d: transform containing-block presence comes from the StyleRecord v2
     // transforms ref word only (the v1 TRANSFORM_REF slot is retired). The v2
