@@ -6556,27 +6556,30 @@ function tryReuseStageCacheForSideTables(input, planEnv, c) {
   // `renderOnly: true` only on a frame where every non-rowOf plan input equals
   // the last cached build, the whole-tree `matchStageTreeInputs` walk is
   // redundant: with the credential present we never re-walk. Wholesale reuse
-  // of the cached staging is only legal when both the recorded build and this
-  // frame had zero host-sampled row overrides (then every `rowOf` row equals
-  // its resolver row, which the version token proved unchanged); otherwise
-  // the caller falls through to a full `preparePlanInput` (and re-records the
-  // candidate) with the walk skipped. Calls without a matching credential keep
-  // the conservative `matchStageTreeInputs` validation unchanged.
+  // of the cached staging on this fast path is only legal when both the
+  // recorded build and this frame had zero host-sampled row overrides (then
+  // every `rowOf` row equals its resolver row, which the version token proved
+  // unchanged).
+  //
+  // M937: the credential fast path is a subset of the baseline reuse. Whenever
+  // the fast path cannot be proven safe (token missing, version or
+  // `renderOnly` mismatch, or any sampled-row override on either frame) the
+  // function falls back to the baseline `matchStageTreeInputs` whole-tree
+  // validation instead of returning null: if the tree still matches the
+  // recorded snapshot the staged plan is reused exactly as before the token.
+  // Only a genuinely changed tree returns null and triggers a full rebuild.
   const tokenMatches = token !== null
     && token.renderOnly === true
     && typeof c.tokenProviderVersion === 'string'
     && token.providerVersion === c.tokenProviderVersion;
-  let reusable = false;
-  if (tokenMatches) {
-    reusable = token.noSampledOverrides === true
-      && hsStats !== null
-      && hsStats.overridesApplied === 0
-      && c.tokenNoOverrides === true;
-  } else {
+  const tokenFastPath = tokenMatches
+    && token.noSampledOverrides === true
+    && hsStats !== null
+    && hsStats.overridesApplied === 0
+    && c.tokenNoOverrides === true;
+  if (!tokenFastPath) {
     if (!matchStageTreeInputs(input.root, input, hs.rowOf, c)) return null;
-    reusable = true;
   }
-  if (!reusable) return null;
 
   const tablesV2 = isObjectLike(input.styleRecordV2SideTables) ? input.styleRecordV2SideTables : null;
   const hsNorm = normalizeHostSampledAnimation(hs, { nodeId: -1 });
