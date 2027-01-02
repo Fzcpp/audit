@@ -25,8 +25,10 @@
 //    自有键被消费后不透传，其余白名单键原样转发给 createWxAirBoot；任何
 //    未知/已退役键在任何分包资产读取前以 WX_ENTRY_INVALID_OPTIONS 失败。
 //    仅内核模式，无 JS 引擎回退路径：没有模式旋钮参数，未知键统一由严格白名单拒绝。
-// 5) 最小 L3 探针 runL3Probe：AIR1 容器/池校验 + 尽力触达 wasm/loadFont/canvas2d；
-//    无包内资产（wasmUrl/fontPath 未显式给出）时对应项 skipped，不凭空调用。
+// 5) L3 探针 runL3Probe：AIR1 容器/池校验 + wasm/loadFont/canvas2d 桥接读取；
+//    无包内资产（wasmUrl/fontPath 未显式给出）时对应项 skipped；读取/实例化/
+//    宿主调用抛错一律以带 code 与 cause 的 WxEntryError fail-closed 抛出，
+//    不吞错、不返回 error 兜底报告、不伪造成功（ADR-037）。
 //
 // 证据层级：L1-static-host-shim（纯 Node 可测）。未在 L3 模拟器/L4 真机实跑
 // （docs/07 §8.2），结论不得外推为微信验收通过。
@@ -220,11 +222,12 @@ const AIR1_SECTION_STRINGS = 0x0002;
 const AIR1_STRING_POOL_HEADER_SIZE = 12;
 
 export class WxEntryError extends Error {
-  constructor(message, code) {
+  constructor(message, code, cause = undefined) {
     super(message);
     this.name = 'WxEntryError';
     this.code = code || 'WX_ENTRY_ERROR';
     this.errCode = this.code;
+    if (cause !== undefined) this.cause = cause;
   }
 }
 
@@ -565,7 +568,6 @@ export function createWxEntry(options = {}) {
     if (byName.has(s.name)) throw new TypeError(`createWxEntry: duplicate subpackage name "${s.name}"`);
     byName.set(s.name, { name: s.name, root: normalizeRoot(s.root), independent: s.independent === true });
   }
-  const schedule = typeof options.schedule === 'function' ? options.schedule : (fn) => { fn(); };
   const raf = typeof options.requestAnimationFrame === 'function'
     ? options.requestAnimationFrame
     : (typeof wx.requestAnimationFrame === 'function' ? wx.requestAnimationFrame.bind(wx) : null);
@@ -610,22 +612,29 @@ export function createWxEntry(options = {}) {
         return;
       }
       let settled = false;
-      wx.loadSubpackage({
-        name,
-        success(res) {
-          if (settled) return;
+      try {
+        wx.loadSubpackage({
+          name,
+          success(res) {
+            if (settled) return;
+            settled = true;
+            loaded.add(name);
+            resolve({ ...decl, result: res });
+          },
+          fail(err) {
+            if (settled) return;
+            settled = true;
+            const e = new WxEntryError(`loadSubpackage(${name}) failed: ${err && (err.errMsg || err.message) ? (err.errMsg || err.message) : String(err)}`, 'WX_ENTRY_LOAD_SUBPACKAGE_FAILED', err);
+            if (err && err.errCode !== undefined) e.hostErrCode = err.errCode;
+            reject(e);
+          },
+        });
+      } catch (err) {
+        if (!settled) {
           settled = true;
-          loaded.add(name);
-          resolve({ ...decl, result: res || {} });
-        },
-        fail(err) {
-          if (settled) return;
-          settled = true;
-          const e = new WxEntryError(`loadSubpackage(${name}) failed: ${err && (err.errMsg || err.message) ? (err.errMsg || err.message) : String(err)}`, (err && err.errCode) || 'WX_ENTRY_LOAD_SUBPACKAGE_FAILED');
-          e.cause = err;
-          reject(e);
-        },
-      });
+          reject(new WxEntryError(`loadSubpackage(${name}) threw: ${err && err.message ? err.message : String(err)}`, 'WX_ENTRY_LOAD_SUBPACKAGE_FAILED', err));
+        }
+      }
     });
   }
 
@@ -641,15 +650,24 @@ export function createWxEntry(options = {}) {
         return;
       }
       let settled = false;
-      wx.preDownloadSubpackage({
-        name,
-        success(res) { if (!settled) { settled = true; resolve(res || {}); } },
-        fail(err) {
-          if (settled) return;
+      try {
+        wx.preDownloadSubpackage({
+          name,
+          success(res) { if (!settled) { settled = true; resolve(res); } },
+          fail(err) {
+            if (settled) return;
+            settled = true;
+            const e = new WxEntryError(`preDownloadSubpackage(${name}) failed`, 'WX_ENTRY_PREDOWNLOAD_FAILED', err);
+            if (err && err.errCode !== undefined) e.hostErrCode = err.errCode;
+            reject(e);
+          },
+        });
+      } catch (err) {
+        if (!settled) {
           settled = true;
-          reject(new WxEntryError(`preDownloadSubpackage(${name}) failed`, (err && err.errCode) || 'WX_ENTRY_PREDOWNLOAD_FAILED'));
-        },
-      });
+          reject(new WxEntryError(`preDownloadSubpackage(${name}) threw: ${err && err.message ? err.message : String(err)}`, 'WX_ENTRY_PREDOWNLOAD_FAILED', err));
+        }
+      }
     });
   }
 
@@ -896,35 +914,43 @@ export function createWxEntry(options = {}) {
     try {
       controller = await createAirBoot(airOptions);
     } catch (e) {
-      if (e && typeof e === 'object' && typeof e.code !== 'string') {
-        e.code = 'WX_ENTRY_AIR_BOOT_FAILED';
-      }
-      throw e;
+      if (e instanceof WxEntryError) throw e;
+      throw new WxEntryError(
+        `bootGame(${subName}): createWxAirBoot failed: ${e && e.message ? e.message : String(e)}`,
+        (e && typeof e.code === 'string') ? e.code : 'WX_ENTRY_AIR_BOOT_FAILED',
+        e,
+      );
     }
     if (token && token.stopped === true) {
-      try { if (controller && typeof controller.dispose === 'function') controller.dispose(); } catch { /* best-effort teardown */ }
+      try {
+        if (controller && typeof controller.dispose === 'function') controller.dispose();
+      } catch (disposeErr) {
+        throw new WxEntryError('bootGame: dispose after stopped token failed', 'WX_ENTRY_DISPOSE_FAILED', disposeErr);
+      }
       throw new WxEntryError('bootGame: boot token was stopped before the AIR1 boot resolved', 'WX_ENTRY_BOOT_STOPPED');
     }
     if (currentController && currentController !== controller) {
-      try { if (typeof currentController.dispose === 'function') currentController.dispose(); } catch { /* best-effort teardown */ }
+      const previous = currentController;
+      currentController = null;
+      try {
+        if (typeof previous.dispose === 'function') previous.dispose();
+      } catch (disposeErr) {
+        throw new WxEntryError('bootGame: dispose of previous controller failed', 'WX_ENTRY_DISPOSE_FAILED', disposeErr);
+      }
     }
     currentController = controller;
     return controller;
   }
 
-  // 最小 L3 探针（同步、绝不抛错）：loadSubpackage 成功后经本 entry 的
-  // readAir1Package 读分包 AIR1（容器头 + SEC_STRINGS 池校验），再尽力
-  // 触达 WXWebAssembly.instantiate（仅当 options.wasmUrl 指向包内
-  // .wasm/.wasm.br 路径字符串时；字节 instantiate 在 wx 上不可靠，见
-  // docs/07 §4）、wx.loadFont（仅当 options.fontPath 显式给出包内字体路径
-  // ——即构建期已把字体拷入包内——时才真实调用；未给则 skipped，绝不凭空
-  // 路径触发模拟器 ENOENT error 行，R2 P2-3；生成启动器同口径见
-  // tools/wx-build 的 FONT_PATH）与 2D canvas
-  // （createCanvas().getContext('2d').measureText）。每项结果打
-  // 一行 [audit-wx-build] 结构化日志并汇总为结构化报告返回；宿主缺失任一
-  // 能力只反映在报告字段里（status: 'unavailable'|'error'|...），不抛错。
-  // 证据层级仍为 L1-static-host-shim：本函数在 Node/浏览器 mock 下的通过
-  // 只证明契约自洽；L3 模拟器结论须用 wechatide 控制台日志另行取证。
+  // L3 探针（同步）：loadSubpackage 成功后经本 entry 的 readAir1Package
+  // 读分包 AIR1（容器头 + SEC_STRINGS 池校验），并按显式参数触达
+  // WXWebAssembly.instantiate、wx.loadFont 与 2D canvas measureText。
+  // 未显式给出 wasmUrl / fontPath 时对应项为 skipped（非故障，不凭空调用）；
+  // 宿主能力缺失报告 unavailable，wx.loadFont 返回 null 如实报告 null。
+  // ADR-037：AIR1 读取/解析失败、wasm instantiate 抛错或 reject、loadFont /
+  // createCanvas / measureText / log 抛错一律以带 code 与 cause 的
+  // WxEntryError fail-closed 抛出，绝不吞错继续、绝不返回 { status: 'error' }
+  // 兜底报告、绝不伪造成功。返回值即文档化探针报告通道（非异常路径）。
   function runL3Probe(name, probeOptions = {}) {
     if (!isPlainObject(probeOptions)) throw new TypeError('runL3Probe: options must be a plain object');
     const logFn = typeof probeOptions.log === 'function' ? probeOptions.log : (typeof console !== 'undefined' && console && typeof console.log === 'function' ? console.log.bind(console) : null);
@@ -933,29 +959,32 @@ export function createWxEntry(options = {}) {
       const line = `${PROBE_LOG_PREFIX} ${msg}`;
       lines.push(line);
       if (logFn) {
-        try { logFn(line); } catch { /* 探针日志失败绝不中断启动器 */ }
+        try {
+          logFn(line);
+        } catch (err) {
+          throw new WxEntryError(`runL3Probe(${name}): probe log failed: ${err && err.message ? err.message : String(err)}`, 'WX_ENTRY_PROBE_LOG_FAILED', err);
+        }
       }
     };
     const report = { name: String(name), air1: null, wasm: null, loadFont: null, canvas2d: null, lines };
 
-    // 1) AIR1：分包须已 load 成功；读字节 → 容器头 + 字符串池校验。
+    let air1Result;
     try {
-      const { container, strings, bytes } = readAir1Package(name, probeOptions.relPath || 'package.bin');
-      const poolCount = strings ? strings.size : -1;
-      report.air1 = {
-        status: 'ok',
-        sections: container.sections.length,
-        bytes: bytes.byteLength,
-        pool: strings ? 'ok' : 'none',
-        poolCount,
-      };
-      emit(`air1 sections=${report.air1.sections} bytes=${report.air1.bytes} pool=${report.air1.pool} poolCount=${poolCount} name=${name}`);
-    } catch (e) {
-      report.air1 = { status: 'error', message: e && e.message ? e.message : String(e) };
-      emit(`probe air1 error: ${name} ${report.air1.message}`);
+      air1Result = readAir1Package(name, probeOptions.relPath || 'package.bin');
+    } catch (err) {
+      throw new WxEntryError(`runL3Probe(${name}): AIR1 probe read failed: ${err && err.message ? err.message : String(err)}`, 'WX_ENTRY_PROBE_AIR1_FAILED', err);
     }
+    const { container, strings, bytes } = air1Result;
+    const poolCount = strings ? strings.size : -1;
+    report.air1 = {
+      status: 'ok',
+      sections: container.sections.length,
+      bytes: bytes.byteLength,
+      pool: strings ? 'ok' : 'none',
+      poolCount,
+    };
+    emit(`air1 sections=${report.air1.sections} bytes=${report.air1.bytes} pool=${report.air1.pool} poolCount=${poolCount} name=${name}`);
 
-    // 2) WXWebAssembly：无 wasm 资产或无宿主全局都只报告、不伪造成功。
     const wasmHost = probeOptions.wxWebAssembly || (typeof WXWebAssembly !== 'undefined' ? WXWebAssembly : null) || (typeof WebAssembly !== 'undefined' ? WebAssembly : null);
     const wasmUrl = typeof probeOptions.wasmUrl === 'string' ? probeOptions.wasmUrl : null;
     if (!wasmHost || typeof wasmHost.instantiate !== 'function') {
@@ -965,77 +994,76 @@ export function createWxEntry(options = {}) {
       report.wasm = { status: 'skipped', reason: 'no wasm asset in package' };
       emit('probe wasm skipped: no wasm asset in package');
     } else if (wasmUrl.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').split('/').includes('..') || !WASM_URL_RE.test(wasmUrl)) {
-      report.wasm = { status: 'invalid', url: wasmUrl };
-      emit(`probe wasm invalid: ${wasmUrl}`);
+      throw new WxEntryError(`runL3Probe(${name}): invalid wasmUrl "${wasmUrl}"`, 'WX_ENTRY_PROBE_WASM_INVALID');
     } else {
       const clean = wasmUrl.replace(/^\.\//, '').replace(/^\/+/, '');
+      let out;
       try {
-        const out = wasmHost.instantiate(clean, {});
-        const done = (res) => {
-          const inst = (res && res.instance) || res;
-          const exportsList = inst && inst.exports && typeof inst.exports === 'object' ? Object.keys(inst.exports) : [];
-          report.wasm = { status: 'ok', url: clean, exports: exportsList };
-          emit(`probe wasm instantiate ok: ${clean} exports=${exportsList.join(',')}`);
-        };
-        if (out && typeof out.then === 'function') {
-          out.then(done, (err) => {
-            report.wasm = { status: 'error', url: clean, message: err && err.message ? err.message : String(err) };
-            emit(`probe wasm instantiate failed: ${clean} ${report.wasm.message}`);
-          });
-          report.wasm = { status: 'pending', url: clean };
-        } else {
-          done(out);
-        }
-      } catch (e) {
-        report.wasm = { status: 'error', url: clean, message: e && e.message ? e.message : String(e) };
-        emit(`probe wasm error: ${report.wasm.message}`);
+        out = wasmHost.instantiate(clean, {});
+      } catch (err) {
+        throw new WxEntryError(`runL3Probe(${name}): wasm instantiate threw for ${clean}: ${err && err.message ? err.message : String(err)}`, 'WX_ENTRY_PROBE_WASM_FAILED', err);
       }
-    }
-
-    // 3) wx.loadFont：官方同步返回 family 字符串或 null（失败不抛）。仅在
-    // 显式 fontPath（构建期 --font 已拷入包内）时真实调用；缺省 skipped，
-    // 避免对不存在的固定路径无条件调用产生模拟器 [error] ENOENT 行（R2 P2-3）。
-    try {
-      if (typeof wx.loadFont !== 'function') {
-        report.loadFont = { status: 'unavailable' };
-        emit('probe loadFont unavailable');
-      } else if (!probeOptions.fontPath) {
-        report.loadFont = { status: 'skipped', reason: 'no font asset in package' };
-        emit('probe loadFont skipped: no font asset in package');
-      } else if (String(probeOptions.fontPath).replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').split('/').includes('..')) {
-        report.loadFont = { status: 'invalid', path: String(probeOptions.fontPath) };
-        emit(`probe loadFont invalid: ${String(probeOptions.fontPath)}`);
+      const done = (res) => {
+        const inst = (res && res.instance) || res;
+        const exportsList = inst && inst.exports && typeof inst.exports === 'object' ? Object.keys(inst.exports) : [];
+        report.wasm = { status: 'ok', url: clean, exports: exportsList };
+        emit(`probe wasm instantiate ok: ${clean} exports=${exportsList.join(',')}`);
+      };
+      if (out && typeof out.then === 'function') {
+        out.then(done, (err) => {
+          throw new WxEntryError(`runL3Probe(${name}): wasm instantiate rejected for ${clean}: ${err && err.message ? err.message : String(err)}`, 'WX_ENTRY_PROBE_WASM_FAILED', err);
+        });
+        report.wasm = { status: 'pending', url: clean };
       } else {
-        const family = wx.loadFont(probeOptions.fontPath);
-        const ok = typeof family === 'string' && family.length > 0;
-        report.loadFont = { status: ok ? 'ok' : 'null', family: ok ? family : null, path: String(probeOptions.fontPath) };
-        emit(`probe loadFont family=${ok ? family : (family === null ? 'null' : String(family))}`);
+        done(out);
       }
-    } catch (e) {
-      report.loadFont = { status: 'error', message: e && e.message ? e.message : String(e) };
-      emit(`probe loadFont error: ${report.loadFont.message}`);
     }
 
-    // 4) 2D canvas：createCanvas().getContext('2d').measureText 可用性。
-    try {
-      if (typeof wx.createCanvas !== 'function') {
+    if (typeof wx.loadFont !== 'function') {
+      report.loadFont = { status: 'unavailable' };
+      emit('probe loadFont unavailable');
+    } else if (!probeOptions.fontPath) {
+      report.loadFont = { status: 'skipped', reason: 'no font asset in package' };
+      emit('probe loadFont skipped: no font asset in package');
+    } else if (String(probeOptions.fontPath).replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').split('/').includes('..')) {
+      throw new WxEntryError(`runL3Probe(${name}): invalid fontPath "${String(probeOptions.fontPath)}"`, 'WX_ENTRY_PROBE_FONT_INVALID');
+    } else {
+      let family;
+      try {
+        family = wx.loadFont(probeOptions.fontPath);
+      } catch (err) {
+        throw new WxEntryError(`runL3Probe(${name}): wx.loadFont threw: ${err && err.message ? err.message : String(err)}`, 'WX_ENTRY_PROBE_LOAD_FONT_FAILED', err);
+      }
+      const ok = typeof family === 'string' && family.length > 0;
+      report.loadFont = { status: ok ? 'ok' : 'null', family: ok ? family : null, path: String(probeOptions.fontPath) };
+      emit(`probe loadFont family=${ok ? family : (family === null ? 'null' : String(family))}`);
+    }
+
+    if (typeof wx.createCanvas !== 'function') {
+      report.canvas2d = { status: 'unavailable' };
+      emit('probe canvas2d unavailable');
+    } else {
+      let canvas;
+      let ctx;
+      try {
+        canvas = wx.createCanvas();
+        ctx = canvas && typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null;
+      } catch (err) {
+        throw new WxEntryError(`runL3Probe(${name}): wx.createCanvas/getContext failed: ${err && err.message ? err.message : String(err)}`, 'WX_ENTRY_PROBE_CANVAS_FAILED', err);
+      }
+      if (!ctx || typeof ctx.measureText !== 'function') {
         report.canvas2d = { status: 'unavailable' };
         emit('probe canvas2d unavailable');
       } else {
-        const canvas = wx.createCanvas();
-        const ctx = canvas && typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null;
-        if (ctx && typeof ctx.measureText === 'function') {
-          const width = ctx.measureText('Ag').width;
-          report.canvas2d = { status: 'ok', measureWidth: width };
-          emit(`probe canvas2d ok measure=${width}`);
-        } else {
-          report.canvas2d = { status: 'unavailable' };
-          emit('probe canvas2d unavailable');
+        let width;
+        try {
+          width = ctx.measureText('Ag').width;
+        } catch (err) {
+          throw new WxEntryError(`runL3Probe(${name}): measureText failed: ${err && err.message ? err.message : String(err)}`, 'WX_ENTRY_PROBE_CANVAS_FAILED', err);
         }
+        report.canvas2d = { status: 'ok', measureWidth: width };
+        emit(`probe canvas2d ok measure=${width}`);
       }
-    } catch (e) {
-      report.canvas2d = { status: 'error', message: e && e.message ? e.message : String(e) };
-      emit(`probe canvas2d error: ${report.canvas2d.message}`);
     }
 
     return report;
@@ -1052,18 +1080,35 @@ export function createWxEntry(options = {}) {
   }
 
   function stop() {
+    let disposeError = null;
     if (currentController) {
       const controller = currentController;
       currentController = null;
-      try { if (typeof controller.dispose === 'function') controller.dispose(); } catch { /* ignore */ }
+      try {
+        if (typeof controller.dispose === 'function') controller.dispose();
+      } catch (err) {
+        disposeError = err;
+      }
     }
-    if (!currentToken) return;
-    currentToken.stopped = true;
+    if (currentToken) {
+      currentToken.stopped = true;
+    }
     for (const id of pendingTimers) {
-      if (clearTimeoutFn) { try { clearTimeoutFn(id); } catch { /* ignore */ } }
+      if (!clearTimeoutFn) {
+        if (!disposeError) disposeError = new Error('clearTimeout is unavailable on host');
+        continue;
+      }
+      try {
+        clearTimeoutFn(id);
+      } catch (err) {
+        if (!disposeError) disposeError = err;
+      }
     }
     pendingTimers.clear();
     currentToken = null;
+    if (disposeError) {
+      throw new WxEntryError(`stop: cleanup failed: ${disposeError && disposeError.message ? disposeError.message : String(disposeError)}`, 'WX_ENTRY_DISPOSE_FAILED', disposeError);
+    }
   }
 
   function guard(token, fn, label) {
@@ -1074,9 +1119,9 @@ export function createWxEntry(options = {}) {
   }
 
   function scheduleGuarded(token, fn, delay) {
+    if (token.stopped === true) return undefined;
     if (!setTimeoutFn) {
-      // 宿主无 setTimeout 注入时退 schedule 同步形态，但仍做 token 守卫。
-      return schedule(() => { if (token.stopped !== true) fn(); });
+      throw new WxEntryError('scheduleGuarded: setTimeout is unavailable on host', 'WX_ENTRY_TIMER_UNAVAILABLE');
     }
     const id = setTimeoutFn(() => {
       pendingTimers.delete(id);
@@ -1089,12 +1134,10 @@ export function createWxEntry(options = {}) {
 
   function requestFrame(token, cb) {
     if (typeof cb !== 'function') throw new TypeError('requestFrame: callback must be a function');
-    if (token.stopped === true) return 0;
     if (!raf) {
-      // 无宿主 rAF 时用 schedule 退化一帧（纯 Node 测试形态）。
-      schedule(() => { if (token.stopped !== true) cb(Date.now()); });
-      return 0;
+      throw new WxEntryError('requestFrame: requestAnimationFrame is unavailable on host', 'WX_ENTRY_RAF_UNAVAILABLE');
     }
+    if (token.stopped === true) return 0;
     return raf((ts) => {
       if (token.stopped === true) return;
       cb(ts);
@@ -1102,7 +1145,16 @@ export function createWxEntry(options = {}) {
   }
 
   function cancelFrame(id) {
-    if (cancelRaf && id) { try { cancelRaf(id); } catch { /* ignore */ } }
+    if (!cancelRaf) {
+      throw new WxEntryError('cancelFrame: cancelAnimationFrame is unavailable on host', 'WX_ENTRY_RAF_UNAVAILABLE');
+    }
+    if (id) {
+      try {
+        cancelRaf(id);
+      } catch (err) {
+        throw new WxEntryError(`cancelFrame(${id}) failed: ${err && err.message ? err.message : String(err)}`, 'WX_ENTRY_RAF_CANCEL_FAILED', err);
+      }
+    }
   }
 
   return Object.freeze({

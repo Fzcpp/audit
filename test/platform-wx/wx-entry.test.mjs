@@ -402,6 +402,44 @@ test('bootGame token guard: stale token rejects before boot and disposes a contr
   assert.equal(entry.currentController, null);
 });
 
+test('ADR-037 bootGame never swallows createAirBoot or teardown failures (typed error + cause, no fallback)', async () => {
+  const { wx } = makeBootEnv();
+  const bootCause = new Error('kernel boot failed');
+  const failingBoot = createWxEntry({
+    wx,
+    subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+    createAirBoot: async () => { throw bootCause; },
+  });
+  await failingBoot.loadSubpackage('audit-smoke');
+  await assert.rejects(
+    failingBoot.bootGame('audit-smoke', {}),
+    (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_AIR_BOOT_FAILED' && e.cause === bootCause,
+  );
+  assert.equal(failingBoot.currentController, null, 'failed boot never fabricates a controller');
+
+  const disposeCause = new Error('teardown failed');
+  const staleController = {
+    dispose() { throw disposeCause; },
+  };
+  let resolveBoot = null;
+  const teardownEntry = createWxEntry({
+    wx,
+    subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+    createAirBoot: () => new Promise((resolve) => { resolveBoot = resolve; }),
+  });
+  await teardownEntry.loadSubpackage('audit-smoke');
+  const token = teardownEntry.start();
+  const pending = teardownEntry.bootGame('audit-smoke', { token });
+  await new Promise((r) => setTimeout(r, 5));
+  teardownEntry.stop();
+  resolveBoot(staleController);
+  await assert.rejects(
+    pending,
+    (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_DISPOSE_FAILED' && e.cause === disposeCause,
+  );
+  assert.equal(teardownEntry.currentController, null);
+});
+
 // ---------------------------------------------------------------------------
 // Phase F precompiled rules default (fail-closed) + keyframes sidecar
 // ---------------------------------------------------------------------------
