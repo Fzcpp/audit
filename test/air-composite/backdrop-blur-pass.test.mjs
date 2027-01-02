@@ -545,12 +545,15 @@ test('structured fail-closed: fboPool returning null/invalid handle or throwing 
   const passNull = createBackdropBlurPass({ gl: env.gl, fboPool: nullPool, blur: makeBlurSpy() });
   // Injected blur spy does not touch pool handles; test default executor path with failing pool.
   const passDefault = createBackdropBlurPass({ gl: env.gl, fboPool: nullPool });
-  const resNull = passDefault.apply([makeItem()], { throwOnError: false });
-  assert.equal(resNull.ok, false, 'null FBO handle fails closed');
-  assert.equal(resNull.applied, false);
-  assert.equal(typeof resNull.code, 'string');
-  assert.ok(resNull.code.length > 0);
-  assert.ok(resNull.error instanceof Error);
+  assert.throws(
+    () => passDefault.apply([makeItem()], { throwOnError: false }),
+    (err) => {
+      assert.equal(err.name, 'BackdropBlurPassError');
+      assert.equal(typeof err.code, 'string');
+      assert.ok(err.code.length > 0);
+      return true;
+    },
+  );
 
   const throwPool = {
     acquire() {
@@ -577,15 +580,18 @@ test('structured fail-closed: fboPool returning null/invalid handle or throwing 
   const realPool = createFboPool({ gl: env.gl });
   realPool.dispose();
   const passDisposedPool = createBackdropBlurPass({ gl: env.gl, fboPool: realPool, blur: makeBlurSpy() });
-  const resDisposed = passDisposedPool.apply([makeItem()], { throwOnError: false });
-  assert.equal(resDisposed.ok, false);
-  assert.equal(resDisposed.code, BACKDROP_BLUR_ERROR_CODES.FBO_POOL_REQUIRED);
+  assert.throws(
+    () => passDisposedPool.apply([makeItem()], { throwOnError: false }),
+    (err) => err.code === BACKDROP_BLUR_ERROR_CODES.FBO_POOL_REQUIRED,
+  );
 
-  // Non-throwing mode returns structured failure object.
+  // ADR-037: throwOnError:false never converts pool failure into a return object.
   const spy = makeBlurSpy();
   const passSpyPool = createBackdropBlurPass({ gl: env.gl, fboPool: realPool, blur: spy });
-  const resModeReturn = passSpyPool.apply([makeItem()], { throwOnError: false });
-  assert.equal(resModeReturn.ok, false);
+  assert.throws(
+    () => passSpyPool.apply([makeItem()], { throwOnError: false }),
+    (err) => err.code === BACKDROP_BLUR_ERROR_CODES.FBO_POOL_REQUIRED,
+  );
   assert.equal(spy.calls.length, 0, 'fail-closed before invoking blur when fboPool unusable');
 });
 
@@ -594,10 +600,10 @@ test('structured fail-closed: gl without framebuffer snapshot or blur program su
     getParameter: () => undefined,
   };
   const pass = createBackdropBlurPass({ gl: minimalGl, fboPool: makeFakePool() });
-  const res = pass.apply([makeItem()], { throwOnError: false });
-  assert.equal(res.ok, false);
-  assert.equal(typeof res.code, 'string');
-  assert.ok(res.error instanceof Error);
+  assert.throws(
+    () => pass.apply([makeItem()], { throwOnError: false }),
+    (err) => err.name === 'BackdropBlurPassError' && typeof err.code === 'string' && err.cause instanceof Error,
+  );
 
   const env = createMockGL();
   env.gl.viewport(0, 0, 400, 300);
@@ -630,28 +636,35 @@ test('invalid inputs fail closed with structured errors: malformed plan, bounds,
     ['totally invalid input', BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN],
   ];
   for (const [input, expectedCode] of cases) {
-    const res = pass.apply(input, { throwOnError: false });
-    assert.equal(res.ok, false, `expected failure for ${JSON.stringify(input)}`);
-    assert.equal(res.code, expectedCode);
+    assert.throws(
+      () => pass.apply(input, { throwOnError: false }),
+      (err) => err.code === expectedCode && err.name === 'BackdropBlurPassError',
+    );
     assert.throws(() => pass.apply(input), (err) => err.code === expectedCode && err.name === 'BackdropBlurPassError');
   }
   assert.equal(blurSpy.calls.length, 0, 'no blur executed on invalid items before valid ones');
 
   // Valid first item then invalid second item: pre-validation fails closed atomically (zero blur calls).
-  const atomic = pass.apply([makeItem({ nodeId: 1 }), makeItem({ bounds: 'bad', nodeId: 2 })], { throwOnError: false });
-  assert.equal(atomic.ok, false);
-  assert.equal(atomic.appliedCount, 0);
+  assert.throws(
+    () => pass.apply([makeItem({ nodeId: 1 }), makeItem({ bounds: 'bad', nodeId: 2 })], { throwOnError: false }),
+    (err) => err.code === BACKDROP_BLUR_ERROR_CODES.INVALID_BOUNDS,
+  );
   assert.equal(blurSpy.calls.length, 0, 'atomic pre-validation prevents partial UI corruption');
 });
 
 test('blur executor failure: subsequent items are not applied, error is structured, pass recovers on next call', () => {
   const blurSpy = makeBlurSpy({ throwAt: 1 });
   const pass = createBackdropBlurPass({ gl: createMockGL().gl, blur: blurSpy });
-  const res = pass.apply([makeItem({ nodeId: 1 }), makeItem({ nodeId: 2 }), makeItem({ nodeId: 3 })], { throwOnError: false });
-  assert.equal(res.ok, false);
-  assert.equal(res.code, BACKDROP_BLUR_ERROR_CODES.PASS_FAILED);
-  assert.equal(res.failedItemIndex, 1);
-  assert.equal(res.appliedCount, 1);
+  assert.throws(
+    () => pass.apply([makeItem({ nodeId: 1 }), makeItem({ nodeId: 2 }), makeItem({ nodeId: 3 })], { throwOnError: false }),
+    (err) => {
+      assert.equal(err.code, BACKDROP_BLUR_ERROR_CODES.PASS_FAILED);
+      assert.equal(err.cause.message, 'synthetic blur failure at 1');
+      assert.equal(err.failedItemIndex, 1);
+      assert.equal(err.details.appliedCount, 1);
+      return true;
+    },
+  );
   assert.equal(blurSpy.calls.length, 2, 'third item never started');
 
   // Next frame with fresh spy (non-throwing) succeeds cleanly.
@@ -665,9 +678,10 @@ test('blur executor failure: subsequent items are not applied, error is structur
 test('blur executor returning false is treated as failure (fail-closed), null result is tolerated', () => {
   const falseBlur = () => false;
   const passFalse = createBackdropBlurPass({ gl: createMockGL().gl, blur: falseBlur });
-  const resFalse = passFalse.apply([makeItem()], { throwOnError: false });
-  assert.equal(resFalse.ok, false);
-  assert.equal(resFalse.code, BACKDROP_BLUR_ERROR_CODES.PASS_FAILED);
+  assert.throws(
+    () => passFalse.apply([makeItem()], { throwOnError: false }),
+    (err) => err.code === BACKDROP_BLUR_ERROR_CODES.PASS_FAILED,
+  );
 
   const passNull = createBackdropBlurPass({ gl: createMockGL().gl, blur: makeBlurSpy({ returnNull: true }) });
   const resNull = passNull.apply([makeItem()]);
@@ -968,18 +982,27 @@ test('GL state restore: caller scissorBox and stencil/depth caps survive pass ex
   assert.deepEqual(env.state.scissorBox, [7, 11, 123, 77]);
 });
 
-test('factory errorMode:"return" and throwOnError:false return structured failure objects without throwing', () => {
+test('ADR-037: factory errorMode:"return" and throwOnError:false still throw typed errors with cause', () => {
+  const injected = new Error('driver lost context');
   const failingBlur = () => {
-    throw new Error('driver lost context');
+    throw injected;
   };
   const pass = createBackdropBlurPass({ gl: createMockGL().gl, blur: failingBlur, errorMode: 'return' });
-  const res = pass.apply([makeItem()]);
-  assert.equal(res.ok, false);
-  assert.equal(typeof res.code, 'string');
-  assert.equal(res.error.message.includes('driver lost context'), true);
-  assert.equal(res.error.cause.message, 'driver lost context');
-  assert.equal(Array.isArray(res.errors), true);
-  assert.equal(res.errors.length, 1);
+  assert.throws(
+    () => pass.apply([makeItem()]),
+    (err) => {
+      assert.equal(err.name, 'BackdropBlurPassError');
+      assert.equal(typeof err.code, 'string');
+      assert.equal(err.message.includes('driver lost context'), true);
+      assert.equal(err.cause, injected);
+      return true;
+    },
+  );
+  const passFlag = createBackdropBlurPass({ gl: createMockGL().gl, blur: failingBlur, throwOnError: false });
+  assert.throws(
+    () => passFlag.apply([makeItem()], { errorMode: 'return' }),
+    (err) => err.code === BACKDROP_BLUR_ERROR_CODES.PASS_FAILED && err.cause === injected,
+  );
 });
 
 test('blur config object { algorithm, levels, blurScale } is accepted and forwarded to default blur implementation', () => {
@@ -996,9 +1019,10 @@ test('blur config object { algorithm, levels, blurScale } is accepted and forwar
 test('zero viewport dimensions fail closed with INVALID_VIEWPORT structured error and zero blur calls', () => {
   const blurSpy = makeBlurSpy();
   const pass = createBackdropBlurPass({ gl: createMockGL().gl, blur: blurSpy });
-  const res = pass.apply([makeItem()], { viewport: { width: 0, height: 0 }, throwOnError: false });
-  assert.equal(res.ok, false);
-  assert.equal(res.code, BACKDROP_BLUR_ERROR_CODES.INVALID_VIEWPORT);
+  assert.throws(
+    () => pass.apply([makeItem()], { viewport: { width: 0, height: 0 }, throwOnError: false }),
+    (err) => err.code === BACKDROP_BLUR_ERROR_CODES.INVALID_VIEWPORT,
+  );
   assert.throws(
     () => pass.apply([makeItem()], { viewport: [0, 0, -5, 100] }),
     (err) => err.code === BACKDROP_BLUR_ERROR_CODES.INVALID_VIEWPORT,

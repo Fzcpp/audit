@@ -2,8 +2,7 @@
  * Backdrop blur wiring pass for M544 `RENDER_KIND.BACKDROP_BLUR` (= 8) RenderPlan items.
  *
  * Factory: `createBackdropBlurPass({ gl, fboPool?, blur?, viewport? })` (extra optional fields:
- * `algorithm` `'kawase' | 'gaussian'`, `levels`, `dpr`, `scale`, `blurScale`, `tintColor`,
- * `throwOnError` default true / `errorMode: 'return'`).
+ * `algorithm` `'kawase' | 'gaussian'`, `levels`, `dpr`, `scale`, `blurScale`, `tintColor`).
  *
  * Pass order contract: apply during composite AFTER UI draw of the backdrop content into the
  * current target (`pass.composite(ctx)` is directly compatible with `air-runtime` `deps.composite`
@@ -90,11 +89,10 @@
  * CSS px, or `{ width, height, dpr?, x?, y?, pixelWidth?, pixelHeight? }`; when omitted, the live
  * `gl.getParameter(gl.VIEWPORT)` (then `drawingBufferWidth/Height`) is used.
  *
- * Fail-closed structured errors: every failure throws `BackdropBlurPassError` (`err.code` in
- * `BACKDROP_BLUR_ERROR_CODES`, `err.details`, `err.cause`) unless `throwOnError: false` /
- * `errorMode: 'return'` (or factory `throwOnError: false` / `errorMode: 'return'`) is set, in
- * which case `{ ok: false, code, reasonCode, message, error, errors, failedItemIndex, ... }` is
- * returned. Item geometry is pre-validated before any GL work so invalid input never causes
+ * Fail-closed structured errors (ADR-037): every failure throws `BackdropBlurPassError`
+ * (`err.code` in `BACKDROP_BLUR_ERROR_CODES`, `err.details`, `err.cause`) — single error path,
+ * never `{ ok: false }` fallback returns and never a skipped/unblurred blur on error.
+ * Item geometry is pre-validated before any GL work so invalid input never causes
  * partial compositing. GL state (including the scissor box) is snapshotted/restored in
  * `finally` and all pooled FBO handles acquired by `blur.mjs` are released on success and failure.
  *
@@ -247,12 +245,7 @@ function readGLEnum(gl, key) {
 // non-configurability/writability), gl[key] always equals desc.value. Mutable
 // plain-object mocks never satisfy this and keep reading gl[key] every call.
 function immutableEnumValue(gl, key) {
-  let desc;
-  try {
-    desc = Object.getOwnPropertyDescriptor(gl, key);
-  } catch {
-    return undefined;
-  }
+  const desc = Object.getOwnPropertyDescriptor(gl, key);
   if (desc !== undefined && desc.get === undefined && desc.set === undefined
     && desc.writable === false && desc.configurable === false
     && desc.value !== undefined && desc.value !== null) {
@@ -352,7 +345,7 @@ export function createBackdropBlurPassError(code, message, details = undefined, 
   if (cause !== undefined) err.cause = cause;
   if (Ctor && Ctor !== Error && err instanceof Ctor === false) {
     // Keep constructor compatibility for callers passing TypeError/RangeError.
-    try { Object.setPrototypeOf(err, Ctor.prototype); } catch { /* keep RenderContractError */ }
+    Object.setPrototypeOf(err, Ctor.prototype);
     // Restore RenderContractError identity fields after prototype swap.
     err.name = 'BackdropBlurPassError';
     err.code = code;
@@ -446,21 +439,17 @@ function attemptGLStep(state, gl, method, a0, a1, a2, a3) {
 }
 
 function readTrackedCapsForRestore(gl) {
-  try {
-    if (typeof gl.enable !== 'function' || typeof gl.disable !== 'function'
-      || gl.enable.name !== TRACKED_CAP_MUTATOR_NAME
-      || gl.disable.name !== TRACKED_CAP_MUTATOR_NAME) {
-      return null;
-    }
-    const liveCaps = {};
-    for (let i = 0; i < GL_CAP_KEYS.length; i += 1) {
-      const key = GL_CAP_KEYS[i];
-      liveCaps[key] = readTrackedCapEnabled(gl, key);
-    }
-    return liveCaps;
-  } catch {
+  if (typeof gl.enable !== 'function' || typeof gl.disable !== 'function'
+    || gl.enable.name !== TRACKED_CAP_MUTATOR_NAME
+    || gl.disable.name !== TRACKED_CAP_MUTATOR_NAME) {
     return null;
   }
+  const liveCaps = {};
+  for (let i = 0; i < GL_CAP_KEYS.length; i += 1) {
+    const key = GL_CAP_KEYS[i];
+    liveCaps[key] = readTrackedCapEnabled(gl, key);
+  }
+  return liveCaps;
 }
 
 function restoreGLState(gl, saved) {
@@ -656,27 +645,12 @@ function invokeWithEntryGLState(gl, entrySaved, callback) {
   if (typeof callback !== 'function') return undefined;
   if (!entrySaved || !entrySaved.hasStateQuery) return callback();
   const passSaved = snapshotGLState(gl);
-  let result;
-  let failure = null;
-  let failed = false;
   applyGLStateTransition(gl, passSaved, entrySaved);
   try {
-    result = callback();
-  } catch (err) {
-    failed = true;
-    failure = err;
+    return callback();
+  } finally {
+    applyGLStateTransition(gl, snapshotGLState(gl), passSaved);
   }
-  try {
-    const afterCallback = snapshotGLState(gl);
-    applyGLStateTransition(gl, afterCallback, passSaved);
-  } catch (err) {
-    if (!failed) {
-      failed = true;
-      failure = err;
-    }
-  }
-  if (failed) throw failure;
-  return result;
 }
 
 // M1499: host-supplied FBO pools expose acquire/release hooks that run inside
@@ -1351,24 +1325,17 @@ export function clampSourceTextureToEdge(gl, texture) {
   // M36: tracked reads (no per-call getParameter / activeTexture round-trip).
   const savedActive = readTrackedActiveTexture(gl);
   const prevTex = readTrackedTextureBinding(gl, texture0);
-  let ok = true;
   try {
     callIf(gl, 'activeTexture', texture0);
     callIf(gl, 'bindTexture', textureTarget, texture);
     callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_WRAP_S'), enumOf(gl, 'CLAMP_TO_EDGE'));
     callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_WRAP_T'), enumOf(gl, 'CLAMP_TO_EDGE'));
-  } catch {
-    ok = false;
+    return true;
   } finally {
-    try {
-      callIf(gl, 'activeTexture', texture0);
-      callIf(gl, 'bindTexture', textureTarget, prevTex);
-    } catch {
-      // best-effort restore; clamping result already recorded above
-    }
+    callIf(gl, 'activeTexture', texture0);
+    callIf(gl, 'bindTexture', textureTarget, prevTex);
     callIf(gl, 'activeTexture', savedActive);
   }
-  return ok;
 }
 
 function parseFiniteNumberValue(value) {
@@ -1504,29 +1471,24 @@ function itemWindowContentRect(geo, frame) {
   if (!geo || geo.skipped) return null;
   if (!(geo.region[2] > 0) || !(geo.region[3] > 0)) return null;
   const padY = frame.padY || 0;
-  let win;
-  try {
-    const shiftedShape = geo.shapeRect
-      ? [geo.shapeRect[0], geo.shapeRect[1] + padY, geo.shapeRect[2], geo.shapeRect[3]]
-      : geo.shapeRect;
-    const shiftedMask = geo.mask && padY > 0 ? shiftBackdropMaskY(geo.mask, padY) : geo.mask;
-    const plan = backdropFilterPassPlan({
-      rect: [geo.region[0], geo.region[1] + padY, geo.region[2], geo.region[3]],
-      radius: geo.radius,
-      verticalRadii: geo.verticalRadii,
-      shapeRect: shiftedShape,
-      mask: shiftedMask,
-      blurPx: geo.blurPx,
-      viewportWidth: frame.viewportWidth,
-      viewportHeight: frame.viewportHeight,
-      levels: geo.levels,
-      algorithm: geo.algorithm,
-      kawaseEquivalentSigma: geo.kawaseEquivalentSigma === true,
-    });
-    win = plan.windowRect;
-  } catch {
-    return null;
-  }
+  const shiftedShape = geo.shapeRect
+    ? [geo.shapeRect[0], geo.shapeRect[1] + padY, geo.shapeRect[2], geo.shapeRect[3]]
+    : geo.shapeRect;
+  const shiftedMask = geo.mask && padY > 0 ? shiftBackdropMaskY(geo.mask, padY) : geo.mask;
+  const plan = backdropFilterPassPlan({
+    rect: [geo.region[0], geo.region[1] + padY, geo.region[2], geo.region[3]],
+    radius: geo.radius,
+    verticalRadii: geo.verticalRadii,
+    shapeRect: shiftedShape,
+    mask: shiftedMask,
+    blurPx: geo.blurPx,
+    viewportWidth: frame.viewportWidth,
+    viewportHeight: frame.viewportHeight,
+    levels: geo.levels,
+    algorithm: geo.algorithm,
+    kawaseEquivalentSigma: geo.kawaseEquivalentSigma === true,
+  });
+  const win = plan.windowRect;
   if (!(win[2] > 0) || !(win[3] > 0)) return null;
   const x0 = win[0];
   const x1 = win[0] + win[2];
@@ -1576,67 +1538,63 @@ function hasSegmentFilterConsumers(input, callOpts) {
 // item contributes, two items share a blur bucket (full-frame shared chain),
 // or the merged area is not smaller than the full content rect.
 function computeNarrowSnapshotRects(segmentItems, callOpts, vpInfo, scales, frame) {
-  try {
-    if (!Array.isArray(segmentItems) || segmentItems.length === 0) return null;
-    if (!vpInfo || !vpInfo.viewport || !(frame.contentWidth > 0) || !(frame.contentHeight > 0)) return null;
-    const globalClip = callOpts && (callOpts.clipRect !== undefined || callOpts.clip !== undefined)
-      ? parseClipRect(callOpts.clipRect !== undefined ? callOpts.clipRect : callOpts.clip, 'options.clipRect')
-      : null;
-    const raw = [];
-    const blurBucketCounts = new Map();
-    for (let i = 0; i < segmentItems.length; i += 1) {
-      const bare = segmentItems[i];
-      if (!bare || typeof bare !== 'object' || !isBackdropBlurItem(bare)) continue;
-      let itemForRegion = bare;
-      if (globalClip) {
-        const own = parseClipRect(bare.clipRect !== undefined ? bare.clipRect : bare.clip, `item[${i}].clipRect`);
-        const mergedCss = own ? intersectRects(own, globalClip) : globalClip;
-        itemForRegion = { ...bare, clipRect: mergedCss.slice() };
-      }
-      const geo = computeRegionFromItem(itemForRegion, {
-        scale: scales.scale,
-        blurScale: scales.blurScale,
-        viewport: vpInfo.viewport,
-        viewportWidth: vpInfo.width,
-        viewportHeight: vpInfo.height,
-      });
-      const rect = itemWindowContentRect(geo, frame);
-      if (rect !== null) {
-        raw.push(rect);
-        if (geo.blurPx > 0) {
-          // Shared-chain detection (conservative superset by blurPx bucket): two
-          // items in the same bucket share a full-viewport blur chain on the
-          // sourceTexture present path, so keep the full-viewport snapshot.
-          const bucket = Math.round(geo.blurPx * 1024);
-          blurBucketCounts.set(bucket, (blurBucketCounts.get(bucket) || 0) + 1);
-          if (blurBucketCounts.get(bucket) >= 2) return null;
-        }
+  if (!Array.isArray(segmentItems) || segmentItems.length === 0) return null;
+  if (!vpInfo || !vpInfo.viewport || !(frame.contentWidth > 0) || !(frame.contentHeight > 0)) return null;
+  const globalClip = callOpts && (callOpts.clipRect !== undefined || callOpts.clip !== undefined)
+    ? parseClipRect(callOpts.clipRect !== undefined ? callOpts.clipRect : callOpts.clip, 'options.clipRect')
+    : null;
+  const raw = [];
+  const blurBucketCounts = new Map();
+  for (let i = 0; i < segmentItems.length; i += 1) {
+    const bare = segmentItems[i];
+    if (!bare || typeof bare !== 'object' || !isBackdropBlurItem(bare)) continue;
+    let itemForRegion = bare;
+    if (globalClip) {
+      const own = parseClipRect(bare.clipRect !== undefined ? bare.clipRect : bare.clip, `item[${i}].clipRect`);
+      const mergedCss = own ? intersectRects(own, globalClip) : globalClip;
+      itemForRegion = { ...bare, clipRect: mergedCss.slice() };
+    }
+    const geo = computeRegionFromItem(itemForRegion, {
+      scale: scales.scale,
+      blurScale: scales.blurScale,
+      viewport: vpInfo.viewport,
+      viewportWidth: vpInfo.width,
+      viewportHeight: vpInfo.height,
+    });
+    const rect = itemWindowContentRect(geo, frame);
+    if (rect !== null) {
+      raw.push(rect);
+      if (geo.blurPx > 0) {
+        // Shared-chain detection (conservative superset by blurPx bucket): two
+        // items in the same bucket share a full-viewport blur chain on the
+        // sourceTexture present path, so keep the full-viewport snapshot.
+        const bucket = Math.round(geo.blurPx * 1024);
+        blurBucketCounts.set(bucket, (blurBucketCounts.get(bucket) || 0) + 1);
+        if (blurBucketCounts.get(bucket) >= 2) return null;
       }
     }
-    if (raw.length === 0) return null;
-    const merged = [];
-    for (let i = 0; i < raw.length; i += 1) {
-      let r = raw[i].slice();
-      let j = 0;
-      while (j < merged.length) {
-        const m = merged[j];
-        if (rectsTouchOrOverlap(r, m)) {
-          r = unionTexelRect(r, m);
-          merged.splice(j, 1);
-          j = 0;
-        } else {
-          j += 1;
-        }
-      }
-      merged.push(r);
-    }
-    let area = 0;
-    for (let i = 0; i < merged.length; i += 1) area += merged[i][2] * merged[i][3];
-    if (!(area > 0) || area >= frame.contentWidth * frame.contentHeight) return null;
-    return merged;
-  } catch {
-    return null;
   }
+  if (raw.length === 0) return null;
+  const merged = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    let r = raw[i].slice();
+    let j = 0;
+    while (j < merged.length) {
+      const m = merged[j];
+      if (rectsTouchOrOverlap(r, m)) {
+        r = unionTexelRect(r, m);
+        merged.splice(j, 1);
+        j = 0;
+      } else {
+        j += 1;
+      }
+    }
+    merged.push(r);
+  }
+  let area = 0;
+  for (let i = 0; i < merged.length; i += 1) area += merged[i][2] * merged[i][3];
+  if (!(area > 0) || area >= frame.contentWidth * frame.contentHeight) return null;
+  return merged;
 }
 
 // True only when the T0-frozen narrow snapshot provably contains every texel
@@ -2509,7 +2467,6 @@ export function createBackdropBlurPass(options = {}) {
         ownedPool = createFboPool({ gl });
         return ownedPool;
       } catch (err) {
-        if (!useDefaultExecutor) return undefined;
         throw createBackdropBlurPassError(
           BACKDROP_BLUR_ERROR_CODES.FBO_UNAVAILABLE,
           `createBackdropBlurPass: failed to create internal FBO pool: ${err && err.message ? err.message : String(err)}`,
@@ -2558,9 +2515,6 @@ export function createBackdropBlurPass(options = {}) {
     const callOpts = callOptions && typeof callOptions === 'object' ? callOptions : {};
     const skipOuterSavedRestore = callOpts.__airSkipOuterSavedRestore === true;
     const outerRestoresState = callOpts.__airOuterRestoresState === true;
-    const throwOnError = callOpts.throwOnError !== undefined
-      ? Boolean(callOpts.throwOnError)
-      : (callOpts.errorMode === 'return' ? false : options.throwOnError !== false && options.errorMode !== 'return');
 
     const result = {
       ok: true,
@@ -2936,16 +2890,12 @@ export function createBackdropBlurPass(options = {}) {
           if (rawSh !== undefined) passOpts.sourceHeight = rawSh;
         }
         // M985: sanitise the source rect before it reaches the executor so
-        // NaN/hostile sizes can never produce NaN UVs, and pin the valid
-        // UV sub-rect + edge-clamp evidence on passOpts. Hostile getters
-        // on the raw values degrade to "unspecified" (executor default).
+        // NaN sizes can never produce NaN UVs, and pin the valid
+        // UV sub-rect + edge-clamp evidence on passOpts.
         {
-          let rawB;
-          let rawW;
-          let rawH;
-          try { rawB = passOpts.sourceBounds; } catch (err) { throw new RenderContractError([{ index: null, nodeId: null, field: 'source-bounds', reason: `unreadable sourceBounds: ${err && err.message ? err.message : String(err)}`, valueSummary: null }], 1); }
-          try { rawW = passOpts.sourceWidth; } catch (err) { throw new RenderContractError([{ index: null, nodeId: null, field: 'source-bounds', reason: `unreadable sourceWidth: ${err && err.message ? err.message : String(err)}`, valueSummary: null }], 1); }
-          try { rawH = passOpts.sourceHeight; } catch (err) { throw new RenderContractError([{ index: null, nodeId: null, field: 'source-bounds', reason: `unreadable sourceHeight: ${err && err.message ? err.message : String(err)}`, valueSummary: null }], 1); }
+          const rawB = passOpts.sourceBounds;
+          const rawW = passOpts.sourceWidth;
+          const rawH = passOpts.sourceHeight;
           const sanitized = sanitizeSourceBounds(rawB, rawW, rawH);
           const sBounds = sanitized.bounds;
           const sWidth = sanitized.width;
@@ -3080,12 +3030,6 @@ export function createBackdropBlurPass(options = {}) {
           if (segmentObserveDepth === 0) stats.blurCalls += 1;
           blurResult = invokeBlur(executor, passOpts);
           if (blurResult && (typeof blurResult === 'object' || typeof blurResult === 'function') && typeof blurResult.then === 'function') {
-            // Observe a rejecting thenable before failing closed so it never escapes unhandled.
-            try {
-              Promise.resolve(blurResult).catch(() => {});
-            } catch {
-              // best-effort: observing the thenable must never mask the async failure
-            }
             throw createBackdropBlurPassError(
               BACKDROP_BLUR_ERROR_CODES.PASS_FAILED,
               `createBackdropBlurPass: blur executor returned a thenable for item ${itemIndex}; blur executors must be synchronous`,
@@ -3150,23 +3094,15 @@ export function createBackdropBlurPass(options = {}) {
         : classifyStageError(err, 'backdrop-blur-pass', {
           itemIndex: currentItemIndex,
           appliedCount: result.appliedCount,
+          failedItemIndex: currentItemIndex,
         });
       if (segmentObserveDepth === 0) stats.failures += 1;
       stats.lastError = wrapped;
-      result.ok = false;
-      result.applied = false;
-      result.code = wrapped.code;
-      result.reasonCode = wrapped.code;
-      result.message = wrapped.message;
-      result.error = wrapped;
-      result.failedItemIndex = currentItemIndex;
-      result.errors.push(wrapped);
-      if (throwOnError) throw wrapped;
-      return result;
+      throw wrapped;
     } finally {
       if (releaseRetainedShared) {
         for (const entry of sharedBackdropCache) {
-          try { releaseRetainedShared(entry.handle); } catch { /* best-effort shared-chain release */ }
+          releaseRetainedShared(entry.handle);
         }
       }
       if (outerRestoresState) {
@@ -3229,10 +3165,9 @@ export function createBackdropBlurPass(options = {}) {
     }
     const ctx = ctxOrPlan && typeof ctxOrPlan === 'object' ? ctxOrPlan : {};
     const callOpts = callOptions && typeof callOptions === 'object' ? callOptions : {};
-    // M890: tolerate plain composite ctx ({ viewport, plan, packed, timestamp })
-    // with no segment arrays by deriving the segment from ctx.plan's
-    // BACKDROP_BLUR items (mirrors composite()'s collectBackdropBlurItems
-    // fallback). No segment source at all returns null — the documented
+    // M890: derive segment from plain composite ctx ({ viewport, plan, packed,
+    // timestamp }) with no segment arrays via ctx.plan's BACKDROP_BLUR items
+    // (mirrors composite()'s collectBackdropBlurItems). No segment source at all returns null — the documented
     // "no snapshot available" signal hosts (boot.compositeHook.snapshot)
     // already handle by falling back to the classic composite-present pair —
     // instead of throwing INVALID_PLAN into the frame. Explicit malformed
@@ -3344,20 +3279,16 @@ export function createBackdropBlurPass(options = {}) {
             Error,
           );
         }
-      } catch (err) {
-        // M1499: restore the snapshot's entry GL state before the host
-        // pool.release callback runs, so a failed capture's temporary
-        // framebuffer binding / disabled scissor / clear color never leaks
-        // into the host hook (the outer finally restores again idempotently).
-        let cleanupErr = null;
-        try { restoreGLState(gl, saved); } catch (e) { cleanupErr = e; }
-        try { pool.release(handle); } catch (e) { if (!cleanupErr) cleanupErr = e; }
-        if (cleanupErr) {
-          const error = new RenderContractError([{ index: null, nodeId: null, field: 'fbo-release', reason: `snapshot failure cleanup threw: ${cleanupErr && cleanupErr.message ? cleanupErr.message : String(cleanupErr)}`, valueSummary: null }], 1);
-          error.cause = err;
-          throw error;
+      } finally {
+        if (!contentCaptured) {
+          // Restore entry GL state before the host pool.release callback runs,
+          // then release the acquired handle (deterministic cleanup only).
+          try {
+            restoreGLState(gl, saved);
+          } finally {
+            pool.release(handle);
+          }
         }
-        throw err;
       }
       // M1389/M1434: expose the unpadded capture rect for both copy and blit
       // paths (1:1 bottom-left anchored content inside the bucket texture;
@@ -3391,7 +3322,7 @@ export function createBackdropBlurPass(options = {}) {
       const releaseSnapshot = () => {
         unregisterNarrowSnapshotRecord(handle.texture);
         unregisterSnapshotSourceMeta(handle.texture);
-        try { pool.release(handle); } catch { /* best-effort */ }
+        pool.release(handle);
       };
       const presentSegment = (presentCtx, presentOpts = {}) => {
         const presentCallOpts = presentOpts && typeof presentOpts === 'object' ? presentOpts : {};
@@ -3416,16 +3347,12 @@ export function createBackdropBlurPass(options = {}) {
         if (mergedOpts.clipRect === undefined && mergedOpts.clip === undefined && presentCtx && presentCtx.clip !== undefined) {
           mergedOpts.clipRect = presentCtx.clip;
         }
-        let result = null;
-        let caught = null;
         try {
-          result = apply(fullPlan, { ...mergedOpts, backdropItems: segItems });
-        } catch (err) {
-          caught = err;
+          const result = apply(fullPlan, { ...mergedOpts, backdropItems: segItems });
+          return { ...result, segmentAppliedCount: result ? result.appliedCount || 0 : 0, snapshotTexture: sourceTexture };
+        } finally {
+          releaseSnapshot();
         }
-        releaseSnapshot();
-        if (caught) throw caught;
-        return { ...result, segmentAppliedCount: result ? result.appliedCount || 0 : 0, snapshotTexture: sourceTexture };
       };
       return {
         ok: true,
@@ -3465,12 +3392,9 @@ export function createBackdropBlurPass(options = {}) {
     if (disposed) return;
     disposed = true;
     if (ownedPool) {
-      try {
-        ownedPool.dispose();
-      } catch {
-        // best-effort teardown of pass-owned pool
-      }
+      const poolToDispose = ownedPool;
       ownedPool = null;
+      poolToDispose.dispose();
     }
   }
 
@@ -3489,39 +3413,14 @@ export function createBackdropBlurPass(options = {}) {
       const snap = snapshot(ctxOrPlan, callOptions);
       if (!snap || typeof snap.present !== 'function' || current === ownComposite) return snap;
       const origPresent = snap.present;
-      snap.present = (presentCtx, presentOpts = {}) => {
-        const result = origPresent(presentCtx, presentOpts);
-        const presentCallOpts = presentOpts && typeof presentOpts === 'object' ? presentOpts : {};
-        const wrappedThrow = presentCallOpts.throwOnError !== undefined
-          ? Boolean(presentCallOpts.throwOnError)
-          : (presentCallOpts.errorMode === 'return' ? false : options.throwOnError !== false && options.errorMode !== 'return');
+      snap.present = (presentCtx) => {
+        const result = origPresent(presentCtx);
         const segmentCtx = presentCtx && typeof presentCtx === 'object' ? presentCtx : ctxOrPlan;
-        let observed;
         segmentObserveDepth += 1;
         try {
-          observed = current.call(handle, segmentCtx);
-        } catch (err) {
+          current.call(handle, segmentCtx);
+        } finally {
           segmentObserveDepth -= 1;
-          if (!wrappedThrow) {
-            return {
-              ok: false,
-              code: err && err.code,
-              reasonCode: err && err.code,
-              message: err && err.message ? err.message : String(err),
-              error: err,
-              errors: [err],
-              appliedCount: result ? result.appliedCount || 0 : 0,
-              items: result ? result.items || [] : [],
-              results: result ? result.results || [] : [],
-              backdropResult: result,
-            };
-          }
-          throw err;
-        }
-        segmentObserveDepth -= 1;
-        if (observed && typeof observed === 'object' && observed.ok === false) {
-          if (wrappedThrow) throw (observed.error || observed);
-          return observed;
         }
         return result;
       };
