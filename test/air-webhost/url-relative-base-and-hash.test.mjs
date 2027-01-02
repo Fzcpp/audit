@@ -143,10 +143,14 @@ test('path and special-query encoding matches WHATWG percent-encode sets', () =>
   assert.equal(u.href, 'http://127.0.0.1:8765/a?q=a%27b');
 });
 
-test('relative bases fall back to the default base and VURL shares resolveUrl semantics', () => {
+test('relative bases fail closed with ERR_INVALID_URL_BASE and VURL shares resolveUrl semantics', () => {
   assert.equal(defaultBaseHref(), 'http' + '://' + 'localhost/');
-  assert.equal(resolve('x.js', 'index.html'), defaultBaseHref() + 'x.js');
-  assert.equal(resolve('x.js', 'sub/dir/page.html'), defaultBaseHref() + 'x.js');
+  for (const badBase of ['index.html', 'sub/dir/page.html']) {
+    assert.throws(
+      () => resolve('x.js', badBase),
+      (err) => err instanceof TypeError && err.code === 'ERR_INVALID_URL_BASE',
+    );
+  }
   assert.equal(new VURL('./assets/a.png', GAME_BASE).href, ORIGIN + '/game/sheep-sheep/assets/a.png');
   assert.equal(new VURL('?v=2', QUERY_BASE).href, GAME_BASE + '?v=2');
   assert.equal(new VURL('#icon', QUERY_BASE).href, GAME_BASE + '?level=3#icon');

@@ -9,6 +9,14 @@ export function defaultBaseHref() {
   return 'http' + '://' + 'localhost/';
 }
 
+class URLHostError extends TypeError {
+  constructor(code, message, options) {
+    super(message, options);
+    this.name = 'URLHostError';
+    this.code = code;
+  }
+}
+
 const SPECIAL_DEFAULT_PORTS = Object.freeze({
   http: '80',
   https: '443',
@@ -535,10 +543,11 @@ export function parseUrl(input) {
 
 /**
  * Resolve a possibly relative URL reference against an absolute base URL.
- * Returns null when the reference cannot be parsed against the base
+ * Returns null when the reference cannot be resolved against the base
  * (relative reference against an opaque-path base, or an invalid absolute
- * URL); callers keep their legacy fallback for that case. Empty segments
- * ('//') inside paths are retained.
+ * reference). An invalid base fails closed with a TypeError carrying code
+ * ERR_INVALID_URL_BASE rather than substituting a default base. Empty
+ * segments ('//') inside paths are retained.
  * @param {string} input
  * @param {string} baseHref
  * @returns {string|null}
@@ -551,11 +560,16 @@ const BASE_CACHE_LIMIT = 32;
 const BASE_CACHE = new Map();
 
 function parseBaseHref(baseHref) {
-  if (typeof baseHref !== 'string') return parseUrl(baseHref) || parseUrl(defaultBaseHref());
+  if (typeof baseHref !== 'string') {
+    const parsed = parseUrl(baseHref);
+    if (parsed === null) throw new URLHostError('ERR_INVALID_URL_BASE', 'Invalid base URL');
+    return parsed;
+  }
   const key = preprocessUrlText(baseHref);
   const cached = BASE_CACHE.get(key);
   if (cached !== undefined) return cached;
-  const parsed = parseUrl(key) || parseUrl(defaultBaseHref());
+  const parsed = parseUrl(key);
+  if (parsed === null) throw new URLHostError('ERR_INVALID_URL_BASE', 'Invalid base URL');
   if (BASE_CACHE.size >= BASE_CACHE_LIMIT) BASE_CACHE.clear();
   BASE_CACHE.set(key, parsed);
   return parsed;
@@ -1474,45 +1488,42 @@ export class VURL {
   toJSON() { return this._parts.href; }
 
   static canParse(input, base) {
-    const Ctor = typeof this === 'function' ? this : VURL;
-    // WebIDL conversions (Symbol input/base) throw before validation;
-    // only genuine parse failures read as false.
+    // WebIDL conversions and host getters (Symbol, throwing toString or
+    // href getter) throw straight through; only genuine URL parse failures
+    // return false.
     if (arguments.length === 0) {
       throw new TypeError('Failed to execute canParse on URL: 1 argument required, but only 0 present.');
     }
-    if (typeof input === 'symbol') {
-      throw new TypeError('Cannot convert a Symbol value to a string');
+    const hasBase = arguments.length >= 2 && base !== undefined;
+    const inputText = input instanceof VURL ? input.href : toDomString(input);
+    if (hasBase) {
+      const baseText = base instanceof VURL ? base.href : toDomString(base);
+      if (parseUrl(baseText) === null) return false;
+      const resolved = resolveUrl(inputText, baseText);
+      return resolved !== null && parseUrl(resolved) !== null;
     }
-    if (arguments.length >= 2 && base !== undefined && typeof base === 'symbol') {
-      throw new TypeError('Cannot convert a Symbol value to a string');
-    }
-    try {
-      void (arguments.length >= 2 && base !== undefined ? new Ctor(input, base) : new Ctor(input));
-      return true;
-    } catch {
-      return false;
-    }
+    return parseUrl(inputText) !== null;
   }
 
   static parse(input, base) {
     // Native URL.parse always builds the base URL class, even when
     // invoked on a subclass; subclasses that need their own instances
     // override this (see createURLConstructor). WebIDL conversions
-    // (missing/Symbol arguments) throw; parse failures read as null.
+    // (missing/Symbol arguments) and throwing conversions/getters throw;
+    // genuine URL parse failures return null.
     if (arguments.length === 0) {
       throw new TypeError('Failed to execute parse on URL: 1 argument required, but only 0 present.');
     }
-    if (typeof input === 'symbol') {
-      throw new TypeError('Cannot convert a Symbol value to a string');
+    const hasBase = arguments.length >= 2 && base !== undefined;
+    const inputText = input instanceof VURL ? input.href : toDomString(input);
+    if (hasBase) {
+      const baseText = base instanceof VURL ? base.href : toDomString(base);
+      if (parseUrl(baseText) === null) return null;
+      const resolved = resolveUrl(inputText, baseText);
+      if (resolved === null || parseUrl(resolved) === null) return null;
+      return new VURL(resolved);
     }
-    if (arguments.length >= 2 && base !== undefined && typeof base === 'symbol') {
-      throw new TypeError('Cannot convert a Symbol value to a string');
-    }
-    try {
-      return arguments.length >= 2 && base !== undefined ? new VURL(input, base) : new VURL(input);
-    } catch {
-      return null;
-    }
+    return parseUrl(inputText) === null ? null : new VURL(inputText);
   }
 }
 
@@ -1531,8 +1542,9 @@ Object.defineProperty(VURL.prototype, Symbol.toStringTag, {
 // `revokeBlobUrl` / `resolveBlobUrl`) when present so an injected fetch or
 // resource loader can serve the bytes; otherwise the registry itself keeps
 // the blob reachable via `resolveBlobUrl(url)` for fetch wrappers that
-// consult it. Revoked URLs are removed (or reported to the hook) and never
-// crash the caller.
+// consult it. Revoked URLs are removed after the hook succeeds. Hook
+// failures fail closed with a typed error carrying `code` and `cause` and
+// never mutate local registry state.
 // ---------------------------------------------------------------------------
 
 let blobUrlCounter = 0;
@@ -1573,7 +1585,11 @@ export function createBlobUrlRegistry(options) {
     const id = mintBlobUrlId();
     const url = origin ? 'blob:' + origin + '/' + id : 'blob:nodedata:' + id;
     if (registerHook) {
-      try { registerHook(url, blob); } catch { /* a failing hook must not crash creation */ }
+      try {
+        registerHook(url, blob);
+      } catch (err) {
+        throw new URLHostError('ERR_BLOB_REGISTER_HOOK_FAILED', 'registerBlobUrl hook failed', { cause: err });
+      }
     }
     store.set(url, blob);
     return url;
@@ -1584,18 +1600,25 @@ export function createBlobUrlRegistry(options) {
       throw new TypeError('Cannot convert a Symbol value to a string');
     }
     const text = String(url == null ? '' : url);
-    const had = store.delete(text);
     if (revokeHook) {
-      try { revokeHook(text); } catch { /* revoke is best-effort */ }
+      try {
+        revokeHook(text);
+      } catch (err) {
+        throw new URLHostError('ERR_BLOB_REVOKE_HOOK_FAILED', 'revokeBlobUrl hook failed', { cause: err });
+      }
     }
-    void had;
+    store.delete(text);
   }
 
   function resolveBlobUrl(url) {
     const text = String(url == null ? '' : url);
     if (store.has(text)) return store.get(text);
     if (resolveHook) {
-      try { return resolveHook(text) || null; } catch { return null; }
+      try {
+        return resolveHook(text) || null;
+      } catch (err) {
+        throw new URLHostError('ERR_BLOB_RESOLVE_HOOK_FAILED', 'resolveBlobUrl hook failed', { cause: err });
+      }
     }
     return null;
   }
@@ -1635,21 +1658,21 @@ export function createURLConstructor(options) {
     static parse(input, base) {
       // The bound class is installed as the realm URL, so parse() must
       // return instances of it (games check instanceof against it).
-      // Missing/Symbol arguments still throw WebIDL TypeErrors.
+      // Missing/Symbol arguments and throwing conversions/getters throw;
+      // genuine URL parse failures return null.
       if (arguments.length === 0) {
         throw new TypeError('Failed to execute parse on URL: 1 argument required, but only 0 present.');
       }
-      if (typeof input === 'symbol') {
-        throw new TypeError('Cannot convert a Symbol value to a string');
+      const hasBase = arguments.length >= 2 && base !== undefined;
+      const inputText = input instanceof VURL ? input.href : toDomString(input);
+      if (hasBase) {
+        const baseText = base instanceof VURL ? base.href : toDomString(base);
+        if (parseUrl(baseText) === null) return null;
+        const resolved = resolveUrl(inputText, baseText);
+        if (resolved === null || parseUrl(resolved) === null) return null;
+        return new BoundURL(resolved);
       }
-      if (arguments.length >= 2 && base !== undefined && typeof base === 'symbol') {
-        throw new TypeError('Cannot convert a Symbol value to a string');
-      }
-      try {
-        return arguments.length >= 2 && base !== undefined ? new BoundURL(input, base) : new BoundURL(input);
-      } catch {
-        return null;
-      }
+      return parseUrl(inputText) === null ? null : new BoundURL(inputText);
     }
   }
   Object.defineProperty(BoundURL, 'name', { value: 'URL' });
