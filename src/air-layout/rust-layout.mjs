@@ -3688,57 +3688,44 @@ function ust1JsonMemo(text) {
   return quoted;
 }
 function ust1RowKey(value, parts = null, depth = 0) {
-  const root = parts === null;
-  if (root) parts = [];
-  let result = "";
-  if (value === null || value === undefined) {
-    result = "n";
-  } else {
-    const t = typeof value;
-    if (t === "number") {
-      result = "#" + (Object.is(value, -0) || value === 0 ? 0 : value);
-    } else if (t === "boolean") {
-      result = value ? "t" : "f";
-    } else if (t === "string") {
-      result = "s" + ust1JsonMemo(value);
-    } else if (Array.isArray(value)) {
-      parts.push("[");
-      const len = value.length;
-      for (let i = 0; i < len; i += 1) {
-        if (i > 0) parts.push(",");
-        if (i in value) ust1RowKey(value[i], parts, depth + 1);
-      }
-      parts.push("]");
-      if (root) return parts.join("");
-      return "";
-    } else if (t === "object") {
-      const keys = Object.keys(value);
-      let sorted = true;
-      for (let i = 1; i < keys.length; i += 1) {
-        if (keys[i - 1] > keys[i]) { sorted = false; break; }
-      }
-      if (!sorted) keys.sort();
-      parts.push("{");
-      let first = true;
-      for (let i = 0; i < keys.length; i += 1) {
-        const k = keys[i];
-        const v = value[k];
-        if (v === undefined) continue;
-        if (!first) parts.push(",");
-        first = false;
-        parts.push(ust1JsonMemo(k), ":");
-        ust1RowKey(v, parts, depth + 1);
-      }
-      parts.push("}");
-      if (root) return parts.join("");
-      return "";
-    } else {
-      result = "u";
-    }
+  if (parts != null) {
+    parts.push(ust1RowKey(value));
+    return "";
   }
-  if (root) return result;
-  parts.push(result);
-  return "";
+  if (value === null || value === undefined) return "n";
+  const t = typeof value;
+  if (t === "number") return "#" + (Object.is(value, -0) || value === 0 ? 0 : value);
+  if (t === "boolean") return value ? "t" : "f";
+  if (t === "string") return "s" + ust1JsonMemo(value);
+  if (Array.isArray(value)) {
+    let s = "[";
+    const len = value.length;
+    for (let i = 0; i < len; i += 1) {
+      if (i > 0) s += ",";
+      if (i in value) s += ust1RowKey(value[i]);
+    }
+    return s + "]";
+  }
+  if (t === "object") {
+    const keys = Object.keys(value);
+    let sorted = true;
+    for (let i = 1; i < keys.length; i += 1) {
+      if (keys[i - 1] > keys[i]) { sorted = false; break; }
+    }
+    if (!sorted) keys.sort();
+    let s = "{";
+    let first = true;
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      const v = value[k];
+      if (v === undefined) continue;
+      if (!first) s += ",";
+      first = false;
+      s += ust1JsonMemo(k) + ":" + ust1RowKey(v);
+    }
+    return s + "}";
+  }
+  return "u";
 }
 
 // Sorted own-key list for a forwarded resolver row (computed once after all
@@ -3754,19 +3741,17 @@ function ust1SortedOwnKeys(row) {
   return keys;
 }
 function ust1RowKeyWithFields(row, keys) {
-  const parts = ["{"];
+  let s = "{";
   let first = true;
   for (let i = 0; i < keys.length; i += 1) {
     const k = keys[i];
     const v = row[k];
     if (v === undefined) continue;
-    if (!first) parts.push(",");
+    if (!first) s += ",";
     first = false;
-    parts.push(ust1JsonMemo(k), ":");
-    ust1RowKey(v, parts, 1);
+    s += ust1JsonMemo(k) + ":" + ust1RowKey(v);
   }
-  parts.push("}");
-  return parts.join("");
+  return s + "}";
 }
 
 // Collect table formatting declarations from the legacy style-field / hook
