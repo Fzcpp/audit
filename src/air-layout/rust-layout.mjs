@@ -390,15 +390,40 @@ function parseFontFamilyNamesString(raw) {
   return names;
 }
 
+const FONT_COVER_CACHE_LIMIT = 2048;
+const fontCoverCaches = new WeakMap();
+
 // Mirrors the Rust FontChain single-face coverage rule: an advance table entry
 // plus, when coverage intervals are baked, membership in them.
 function fontAssetCoversCodePoint(asset, cp) {
   if (!asset || !Number.isInteger(cp)) return false;
-  const advance = advanceForCodePoint(asset, cp);
-  if (typeof advance !== 'number' || !Number.isFinite(advance)) return false;
+  const cps = asset.codePoints;
+  const advances = asset.advances;
   const coverage = asset.coverageIntervals;
-  if (Array.isArray(coverage) && coverage.length > 0 && !codePointInIntervals(coverage, cp)) return false;
-  return true;
+  let entry = (typeof asset === 'object' || typeof asset === 'function') ? fontCoverCaches.get(asset) : null;
+  if (entry && entry.cps === cps && entry.advances === advances && entry.coverage === coverage
+    && entry.cpsLen === (cps ? cps.length : -1) && entry.covLen === (coverage ? coverage.length : -1)) {
+    const hit = entry.map.get(cp);
+    if (hit !== undefined) return hit;
+  } else {
+    entry = {
+      cps, advances, coverage,
+      cpsLen: cps ? cps.length : -1,
+      covLen: coverage ? coverage.length : -1,
+      map: new Map(),
+    };
+    if (asset && (typeof asset === 'object' || typeof asset === 'function')) fontCoverCaches.set(asset, entry);
+  }
+  const advance = advanceForCodePoint(asset, cp);
+  let covered = typeof advance === 'number' && Number.isFinite(advance);
+  if (covered && Array.isArray(coverage) && coverage.length > 0 && !codePointInIntervals(coverage, cp)) {
+    covered = false;
+  }
+  if (entry) {
+    if (entry.map.size >= FONT_COVER_CACHE_LIMIT) entry.map.clear();
+    entry.map.set(cp, covered);
+  }
+  return covered;
 }
 
 // Conservative coverage probe mirroring font_run_bridge whitespace handling:
@@ -3544,35 +3569,58 @@ function ust1JsonMemo(text) {
   }
   return quoted;
 }
-function ust1RowKey(value) {
-  if (value === null || value === undefined) return "n";
-  const t = typeof value;
-  if (t === "number") return "#" + (Object.is(value, -0) || value === 0 ? 0 : value);
-  if (t === "boolean") return value ? "t" : "f";
-  if (t === "string") return "s" + ust1JsonMemo(value);
-  if (Array.isArray(value)) {
-    let out = "[";
-    for (let i = 0; i < value.length; i += 1) {
-      if (i > 0) out += ",";
-      if (i in value) out += ust1RowKey(value[i]);
+function ust1RowKey(value, parts = null, depth = 0) {
+  const root = parts === null;
+  if (root) parts = [];
+  let result = "";
+  if (value === null || value === undefined) {
+    result = "n";
+  } else {
+    const t = typeof value;
+    if (t === "number") {
+      result = "#" + (Object.is(value, -0) || value === 0 ? 0 : value);
+    } else if (t === "boolean") {
+      result = value ? "t" : "f";
+    } else if (t === "string") {
+      result = "s" + ust1JsonMemo(value);
+    } else if (Array.isArray(value)) {
+      parts.push("[");
+      const len = value.length;
+      for (let i = 0; i < len; i += 1) {
+        if (i > 0) parts.push(",");
+        if (i in value) ust1RowKey(value[i], parts, depth + 1);
+      }
+      parts.push("]");
+      if (root) return parts.join("");
+      return "";
+    } else if (t === "object") {
+      const keys = Object.keys(value);
+      let sorted = true;
+      for (let i = 1; i < keys.length; i += 1) {
+        if (keys[i - 1] > keys[i]) { sorted = false; break; }
+      }
+      if (!sorted) keys.sort();
+      parts.push("{");
+      let first = true;
+      for (let i = 0; i < keys.length; i += 1) {
+        const k = keys[i];
+        const v = value[k];
+        if (v === undefined) continue;
+        if (!first) parts.push(",");
+        first = false;
+        parts.push(ust1JsonMemo(k), ":");
+        ust1RowKey(v, parts, depth + 1);
+      }
+      parts.push("}");
+      if (root) return parts.join("");
+      return "";
+    } else {
+      result = "u";
     }
-    return out + "]";
   }
-  if (t === "object") {
-    const keys = Object.keys(value).sort();
-    let out = "{";
-    let first = true;
-    for (let i = 0; i < keys.length; i += 1) {
-      const k = keys[i];
-      const v = value[k];
-      if (v === undefined) continue;
-      if (!first) out += ",";
-      first = false;
-      out += ust1JsonMemo(k) + ":" + ust1RowKey(v);
-    }
-    return out + "}";
-  }
-  return "u";
+  if (root) return result;
+  parts.push(result);
+  return "";
 }
 
 // Collect table formatting declarations from the legacy style-field / hook
@@ -6221,8 +6269,12 @@ export function createRustLayout(options = {}) {
     'width', 'height', 'left', 'right', 'top', 'bottom',
     'minWidth', 'maxWidth', 'minHeight', 'maxHeight', 'min-width', 'max-width', 'min-height', 'max-height',
   ]);
+  const DISPLAY_NONE_CODE = enumCodeOf(STYLE_V2_ENUM.display, 'none');
+  const DISPLAY_BLOCK_CODE = enumCodeOf(STYLE_V2_ENUM.display, 'block');
   const DISPLAY_FLEX_CODE = enumCodeOf(STYLE_V2_ENUM.display, 'flex');
   const DISPLAY_INLINE_FLEX_CODE = enumCodeOf(STYLE_V2_ENUM.display, 'inline-flex');
+  const VA_TOP_CODE = enumCodeOf(STYLE_V2_ENUM.verticalAlign, 'top');
+  const BOX_SIZING_BORDER_BOX_CODE = enumCodeOf(STYLE_V2_ENUM.boxSizing, 'border-box');
   const DISPLAY_INLINE_CODE = enumCodeOf(STYLE_V2_ENUM.display, 'inline');
   const DISPLAY_INLINE_BLOCK_CODE = enumCodeOf(STYLE_V2_ENUM.display, 'inline-block');
   const DISPLAY_INLINE_GRID_CODE = enumCodeOf(STYLE_V2_ENUM.display, 'inline-grid');
@@ -6272,12 +6324,13 @@ export function createRustLayout(options = {}) {
     const isTextRows = [];
     const textOfRows = [];
     const seen = new Set();
-    const stack = [{ node: rootNode, parent: -1 }];
+    const stackNodes = [rootNode];
+    const stackParents = [-1];
     let guard = 0;
-    while (stack.length > 0 && guard <= 200000) {
+    while (stackNodes.length > 0 && guard <= 200000) {
       guard += 1;
-      const item = stack.pop();
-      const node = item.node;
+      const parentRow = stackParents.pop();
+      const node = stackNodes.pop();
       if (!node || typeof node !== 'object' || seen.has(node)) continue;
       seen.add(node);
       const textLike = isTextLike(node);
@@ -6285,14 +6338,17 @@ export function createRustLayout(options = {}) {
       if (textLike && text === '') continue;
       const row = nodes.length;
       nodes.push(node);
-      parentRows.push(item.parent);
+      parentRows.push(parentRow);
       isTextRows.push(textLike);
       textOfRows.push(text);
       if (!textLike) {
         const kids = childListOf(node);
         if (kids) {
           for (let i = kids.length - 1; i >= 0; i -= 1) {
-            if (kids[i] && typeof kids[i] === 'object') stack.push({ node: kids[i], parent: row });
+            if (kids[i] && typeof kids[i] === 'object') {
+              stackNodes.push(kids[i]);
+              stackParents.push(row);
+            }
           }
         }
       }
@@ -6328,13 +6384,13 @@ export function createRustLayout(options = {}) {
       } else {
         meta[row] = resolveStyleFor(nodes[row], env, null, null);
       }
-      if (isTextRows[row] && meta[row].words[V2W.DISPLAY] !== enumCodeOf(STYLE_V2_ENUM.display, 'none')) {
+      if (isTextRows[row] && meta[row].words[V2W.DISPLAY] !== DISPLAY_NONE_CODE) {
         // Text nodes are anonymous inline text runs: keep only the inherited
         // text-ish style fields; box-model / positioning properties from the
         // parent element record never apply to the text node itself.
         const src = meta[row].words;
         const textWords = buildDefaultWords();
-        textWords[V2W.DISPLAY] = enumCodeOf(STYLE_V2_ENUM.display, 'inline-block');
+        textWords[V2W.DISPLAY] = DISPLAY_INLINE_BLOCK_CODE;
         // `text-indent` is deliberately not inherited by the anonymous text row:
         // the containing block already applies its first-line indent to this
         // inline-block item, so copying it into the row's own style would
@@ -6375,7 +6431,7 @@ export function createRustLayout(options = {}) {
       }
       if ((meta[row].words[V2W.VERTICAL_ALIGN] >>> 0) === 0) {
         const vaWords = meta[row].words.slice(0, STYLE_WORDS);
-        vaWords[V2W.VERTICAL_ALIGN] = enumCodeOf(STYLE_V2_ENUM.verticalAlign, 'top');
+        vaWords[V2W.VERTICAL_ALIGN] = VA_TOP_CODE;
         meta[row].words = vaWords;
       }
       meta[row].parentRow = parentRows[row];
@@ -6507,7 +6563,7 @@ export function createRustLayout(options = {}) {
           const marR = wordPx(words, V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE, cbW, snap) || 0;
           const chromeX = padL + padR + borL + borR;
           const chromeV = padT + padB + borT + borB;
-          const borderBox = (words[V2W.BOX_SIZING] >>> 0) === enumCodeOf(STYLE_V2_ENUM.boxSizing, 'border-box');
+          const borderBox = (words[V2W.BOX_SIZING] >>> 0) === BOX_SIZING_BORDER_BOX_CODE;
 
           let resolvedWidthCss = null;
           if (table && table.width) {
@@ -6905,7 +6961,9 @@ export function createRustLayout(options = {}) {
         }
         if (patched) info.words = words;
       }
-      sideTableRowCounts = UST1_SIDE_TABLES.map((kind) => ust1.tables[kind].length);
+      const rowCounts = new Array(UST1_SIDE_TABLES.length);
+      for (let k = 0; k < UST1_SIDE_TABLES.length; k += 1) rowCounts[k] = ust1.tables[UST1_SIDE_TABLES[k]].length;
+      sideTableRowCounts = rowCounts;
       // M254: when the kernel reads STYLE_UST1 from an ABI v3 handoff segment
       // the JS UST1 wire encoder/word exchange is skipped entirely (row counts
       // above still drive the JS-side dangling-ref sanitization for parity).
@@ -6984,7 +7042,7 @@ export function createRustLayout(options = {}) {
               || pDisplay === DISPLAY_INLINE_GRID_CODE;
             if (atomicInline && originHasNoContent(originNode)) {
               const lifted = pseudoStyle.words.slice(0, STYLE_WORDS);
-              lifted[V2W.DISPLAY] = enumCodeOf(STYLE_V2_ENUM.display, 'block');
+              lifted[V2W.DISPLAY] = DISPLAY_BLOCK_CODE;
               pseudoStyle.words = lifted;
             }
           }
@@ -7068,7 +7126,9 @@ export function createRustLayout(options = {}) {
       const foldRem = (words) => {
         let copy = null;
         for (let i = 0; i < REM_SLOTS.length; i += 1) {
-          const [unitWord, valueWord] = REM_SLOTS[i];
+          const slot = REM_SLOTS[i];
+          const unitWord = slot[0];
+          const valueWord = slot[1];
           if ((words[unitWord] >>> 0) !== V2U.rem) continue;
           if (!copy) copy = words.slice(0, STYLE_WORDS);
           const v = bitsF32(words[valueWord] >>> 0);
@@ -7091,7 +7151,9 @@ export function createRustLayout(options = {}) {
       const foldViewportUnits = (words) => {
         let copy = null;
         for (let i = 0; i < REM_SLOTS.length; i += 1) {
-          const [unitWord, valueWord] = REM_SLOTS[i];
+          const slot = REM_SLOTS[i];
+          const unitWord = slot[0];
+          const valueWord = slot[1];
           const tag = words[unitWord] >>> 0;
           if (tag !== V2U.vw && tag !== V2U.vh) continue;
           if (!copy) copy = words.slice(0, STYLE_WORDS);
