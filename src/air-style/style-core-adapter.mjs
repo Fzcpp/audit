@@ -407,36 +407,28 @@ function present(value) {
   return value !== undefined && value !== null;
 }
 
-function readProp(target, key) {
+function readProp(target, key, wrapError) {
   try {
-    return { ok: true, value: target[key] };
+    return target[key];
   } catch (error) {
-    return { ok: false, error };
+    throw wrapError ? wrapError(error) : error;
   }
 }
 
 function isArrayBufferLike(buffer, requireNonEmpty = false) {
   if (!buffer || typeof buffer !== 'object') return false;
-  try {
-    const tag = Object.prototype.toString.call(buffer);
-    if (tag !== '[object ArrayBuffer]' && tag !== '[object SharedArrayBuffer]') return false;
-    const length = buffer.byteLength;
-    if (typeof length !== 'number' || !Number.isFinite(length)) return false;
-    return requireNonEmpty ? length > 0 : length >= 0;
-  } catch (_bufferError) {
-    return false;
-  }
+  const tag = Object.prototype.toString.call(buffer);
+  if (tag !== '[object ArrayBuffer]' && tag !== '[object SharedArrayBuffer]') return false;
+  const length = buffer.byteLength;
+  if (typeof length !== 'number' || !Number.isFinite(length)) return false;
+  return requireNonEmpty ? length > 0 : length >= 0;
 }
 
 function isBytesLike(value) {
   if (!value || typeof value !== 'object') return false;
-  try {
-    if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(value)) return true;
-    const tag = Object.prototype.toString.call(value);
-    return tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]';
-  } catch (_bytesError) {
-    return false;
-  }
+  if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(value)) return true;
+  const tag = Object.prototype.toString.call(value);
+  return tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]';
 }
 
 function normalizeBytes(value, label) {
@@ -496,15 +488,12 @@ function validateMemoryValue(value, source) {
       { source, reason: 'not-memory' },
     );
   }
-  const bufferRes = readProp(value, 'buffer');
-  if (!bufferRes.ok) {
-    throw new StyleCoreAdapterError(
-      `style core adapter: memory.buffer getter from ${source} threw: ${errorText(bufferRes.error)}`,
-      STYLE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
-      { source, reason: 'buffer-getter', cause: bufferRes.error },
-    );
-  }
-  if (!isArrayBufferLike(bufferRes.value, true)) {
+  const buffer = readProp(value, 'buffer', (error) => new StyleCoreAdapterError(
+    `style core adapter: memory.buffer getter from ${source} threw: ${errorText(error)}`,
+    STYLE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+    { source, reason: 'buffer-getter', cause: error },
+  ));
+  if (!isArrayBufferLike(buffer, true)) {
     throw new StyleCoreAdapterError(
       `style core adapter: memory buffer from ${source} must be a non-empty ArrayBuffer`,
       STYLE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
@@ -573,15 +562,12 @@ export function apr1StatusToJsErrorName(status) {
 
 function hasRawExportsShape(value) {
   for (const key of MARKER_EXPORT_KEYS) {
-    const result = readProp(value, key);
-    if (!result.ok) {
-      throw new StyleCoreAdapterError(
-        `style core adapter: reading exports.${key} threw: ${errorText(result.error)}`,
-        STYLE_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
-        { exportName: key, cause: result.error },
-      );
-    }
-    if (result.value !== undefined) return true;
+    const propValue = readProp(value, key, (error) => new StyleCoreAdapterError(
+      `style core adapter: reading exports.${key} threw: ${errorText(error)}`,
+      STYLE_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
+      { exportName: key, cause: error },
+    ));
+    if (propValue !== undefined) return true;
   }
   let keys;
   try {
@@ -599,15 +585,12 @@ function hasRawExportsShape(value) {
 function readOptionEntries(options) {
   const entries = {};
   for (const key of ALL_OPTION_KEYS) {
-    const result = readProp(options, key);
-    if (!result.ok) {
-      throw new StyleCoreAdapterError(
-        `style core adapter: options.${key} getter threw: ${errorText(result.error)}`,
-        STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { key, cause: result.error },
-      );
-    }
-    if (present(result.value)) entries[key] = result.value;
+    const propValue = readProp(options, key, (error) => new StyleCoreAdapterError(
+      `style core adapter: options.${key} getter threw: ${errorText(error)}`,
+      STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { key, cause: error },
+    ));
+    if (present(propValue)) entries[key] = propValue;
   }
   return entries;
 }
@@ -641,54 +624,39 @@ function extractInjectedBinding(value, key, explicitCore) {
       { source: key, reason: 'not-object' },
     );
   }
-  const nestedRes = readProp(value, 'exports');
-  if (!nestedRes.ok) {
-    throw new StyleCoreAdapterError(
-      `style core adapter: injected ${key}.exports getter threw: ${errorText(nestedRes.error)}`,
-      STYLE_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
-      { source: key, field: 'exports', cause: nestedRes.error },
-    );
-  }
+  const nestedExports = readProp(value, 'exports', (error) => new StyleCoreAdapterError(
+    `style core adapter: injected ${key}.exports getter threw: ${errorText(error)}`,
+    STYLE_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
+    { source: key, field: 'exports', cause: error },
+  ));
   let exportsValue = value;
   let wrapperMemory;
   let capabilities;
-  if (present(nestedRes.value)) {
-    if (!isObjectLike(nestedRes.value)) {
+  if (present(nestedExports)) {
+    if (!isObjectLike(nestedExports)) {
       throw new StyleCoreAdapterError(
         `style core adapter: injected ${key}.exports must be an exports object`,
         STYLE_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
         { source: key, reason: 'invalid-nested-exports' },
       );
     }
-    exportsValue = nestedRes.value;
-    const memoryRes = readProp(value, 'memory');
-    if (!memoryRes.ok) {
-      throw new StyleCoreAdapterError(
-        `style core adapter: injected ${key}.memory getter threw: ${errorText(memoryRes.error)}`,
-        STYLE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
-        { source: key, reason: 'memory-getter', cause: memoryRes.error },
-      );
-    }
-    wrapperMemory = memoryRes.value;
-    const capRes = readProp(value, 'capabilities');
-    if (!capRes.ok) {
-      throw new StyleCoreAdapterError(
-        `style core adapter: injected ${key}.capabilities getter threw: ${errorText(capRes.error)}`,
-        STYLE_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
-        { source: key, reason: 'getter-threw', cause: capRes.error },
-      );
-    }
-    capabilities = capRes.value;
+    exportsValue = nestedExports;
+    wrapperMemory = readProp(value, 'memory', (error) => new StyleCoreAdapterError(
+      `style core adapter: injected ${key}.memory getter threw: ${errorText(error)}`,
+      STYLE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+      { source: key, reason: 'memory-getter', cause: error },
+    ));
+    capabilities = readProp(value, 'capabilities', (error) => new StyleCoreAdapterError(
+      `style core adapter: injected ${key}.capabilities getter threw: ${errorText(error)}`,
+      STYLE_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
+      { source: key, reason: 'getter-threw', cause: error },
+    ));
     if (!present(capabilities)) {
-      const altRes = readProp(value, 'airCoreCapabilities');
-      if (!altRes.ok) {
-        throw new StyleCoreAdapterError(
-          `style core adapter: injected ${key}.airCoreCapabilities getter threw: ${errorText(altRes.error)}`,
-          STYLE_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
-          { source: key, reason: 'getter-threw', cause: altRes.error },
-        );
-      }
-      capabilities = altRes.value;
+      capabilities = readProp(value, 'airCoreCapabilities', (error) => new StyleCoreAdapterError(
+        `style core adapter: injected ${key}.airCoreCapabilities getter threw: ${errorText(error)}`,
+        STYLE_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
+        { source: key, reason: 'getter-threw', cause: error },
+      ));
     }
   }
   return {
@@ -703,16 +671,13 @@ function readStyleFunctions(exportsObj) {
   const fns = {};
   const missing = [];
   for (const name of STYLE_CORE_FUNCTION_EXPORTS) {
-    const result = readProp(exportsObj, name);
-    if (!result.ok) {
-      throw new StyleCoreAdapterError(
-        `style core adapter: reading exports.${name} threw: ${errorText(result.error)}`,
-        STYLE_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
-        { exportName: name, cause: result.error },
-      );
-    }
-    if (typeof result.value !== 'function') missing.push(name);
-    else fns[name] = result.value;
+    const fn = readProp(exportsObj, name, (error) => new StyleCoreAdapterError(
+      `style core adapter: reading exports.${name} threw: ${errorText(error)}`,
+      STYLE_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
+      { exportName: name, cause: error },
+    ));
+    if (typeof fn !== 'function') missing.push(name);
+    else fns[name] = fn;
   }
   if (missing.length > 0) {
     throw new StyleCoreAdapterError(
@@ -785,23 +750,17 @@ function validateCapabilitiesMask(raw, source) {
 }
 
 function validateUnifiedCoreContract(exportsObj, candidates, explicitCore, optionCapabilities) {
-  const abiRes = readProp(exportsObj, 'air_core_abi_version');
-  if (!abiRes.ok) {
-    throw new StyleCoreAdapterError(
-      `style core adapter: reading exports.air_core_abi_version threw: ${errorText(abiRes.error)}`,
-      STYLE_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
-      { exportName: 'air_core_abi_version', cause: abiRes.error },
-    );
-  }
-  const capsRes = readProp(exportsObj, 'air_core_capabilities');
-  if (!capsRes.ok) {
-    throw new StyleCoreAdapterError(
-      `style core adapter: reading exports.air_core_capabilities threw: ${errorText(capsRes.error)}`,
-      STYLE_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
-      { exportName: 'air_core_capabilities', cause: capsRes.error },
-    );
-  }
-  const probePresent = abiRes.value !== undefined || capsRes.value !== undefined;
+  const abiFn = readProp(exportsObj, 'air_core_abi_version', (error) => new StyleCoreAdapterError(
+    `style core adapter: reading exports.air_core_abi_version threw: ${errorText(error)}`,
+    STYLE_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
+    { exportName: 'air_core_abi_version', cause: error },
+  ));
+  const capsFn = readProp(exportsObj, 'air_core_capabilities', (error) => new StyleCoreAdapterError(
+    `style core adapter: reading exports.air_core_capabilities threw: ${errorText(error)}`,
+    STYLE_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
+    { exportName: 'air_core_capabilities', cause: error },
+  ));
+  const probePresent = abiFn !== undefined || capsFn !== undefined;
   let keys;
   try {
     keys = Object.keys(exportsObj);
@@ -831,8 +790,8 @@ function validateUnifiedCoreContract(exportsObj, candidates, explicitCore, optio
     return { mode: 'standalone', coreAbiVersion: null, capabilities: null };
   }
   const missing = [];
-  if (typeof abiRes.value !== 'function') missing.push('air_core_abi_version');
-  if (typeof capsRes.value !== 'function') missing.push('air_core_capabilities');
+  if (typeof abiFn !== 'function') missing.push('air_core_abi_version');
+  if (typeof capsFn !== 'function') missing.push('air_core_capabilities');
   if (missing.length > 0) {
     throw new StyleCoreAdapterError(
       `style core adapter: unified-core exports are missing ${missing.join(', ')}`,
@@ -842,7 +801,7 @@ function validateUnifiedCoreContract(exportsObj, candidates, explicitCore, optio
   }
   let coreAbi;
   try {
-    coreAbi = abiRes.value.call(exportsObj);
+    coreAbi = abiFn.call(exportsObj);
   } catch (error) {
     throw new StyleCoreAdapterError(
       `style core adapter: air_core_abi_version() threw: ${errorText(error)}`,
@@ -859,7 +818,7 @@ function validateUnifiedCoreContract(exportsObj, candidates, explicitCore, optio
   }
   let rawMask;
   try {
-    rawMask = capsRes.value.call(exportsObj);
+    rawMask = capsFn.call(exportsObj);
   } catch (error) {
     throw new StyleCoreAdapterError(
       `style core adapter: air_core_capabilities() threw: ${errorText(error)}`,
@@ -872,15 +831,11 @@ function validateUnifiedCoreContract(exportsObj, candidates, explicitCore, optio
   for (const entry of wrapperCapabilities) {
     let raw = entry.value;
     if (typeof raw !== 'number' && isObjectLike(raw)) {
-      const maskRes = readProp(raw, 'mask');
-      if (!maskRes.ok) {
-        throw new StyleCoreAdapterError(
-          `style core adapter: ${entry.label}.mask getter threw: ${errorText(maskRes.error)}`,
-          STYLE_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
-          { source: entry.label, reason: 'mask-getter', cause: maskRes.error },
-        );
-      }
-      raw = maskRes.value;
+      raw = readProp(raw, 'mask', (error) => new StyleCoreAdapterError(
+        `style core adapter: ${entry.label}.mask getter threw: ${errorText(error)}`,
+        STYLE_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
+        { source: entry.label, reason: 'mask-getter', cause: error },
+      ));
     }
     const mask = validateCapabilitiesMask(raw, entry.label);
     if (wrapperMask === null) {
@@ -905,16 +860,13 @@ function validateUnifiedCoreContract(exportsObj, candidates, explicitCore, optio
 
 function resolveMemoryBinding(optionEntries, exportsObj, candidates) {
   const entries = [];
-  const exportsMemoryRes = readProp(exportsObj, 'memory');
-  if (!exportsMemoryRes.ok) {
-    throw new StyleCoreAdapterError(
-      `style core adapter: exports.memory getter threw: ${errorText(exportsMemoryRes.error)}`,
-      STYLE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
-      { reason: 'exports-memory-getter', source: 'exports.memory', cause: exportsMemoryRes.error },
-    );
-  }
-  if (present(exportsMemoryRes.value)) {
-    entries.push({ source: 'exports.memory', value: exportsMemoryRes.value });
+  const exportsMemory = readProp(exportsObj, 'memory', (error) => new StyleCoreAdapterError(
+    `style core adapter: exports.memory getter threw: ${errorText(error)}`,
+    STYLE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+    { reason: 'exports-memory-getter', source: 'exports.memory', cause: error },
+  ));
+  if (present(exportsMemory)) {
+    entries.push({ source: 'exports.memory', value: exportsMemory });
   }
   for (const entry of candidates) {
     if (present(entry.candidate.wrapperMemory)) {
@@ -961,15 +913,12 @@ function resolveMemoryBinding(optionEntries, exportsObj, candidates) {
 function inspectSelectorSurface(exportsObj) {
   const missing = [];
   for (const name of SELECTOR_KERNEL_FUNCTION_EXPORTS) {
-    const res = readProp(exportsObj, name);
-    if (!res.ok) {
-      throw new SelectorKernelError(
-        `selector kernel: reading exports.${name} threw: ${errorText(res.error)}`,
-        SELECTOR_KERNEL_ERROR.INVALID_EXPORTS,
-        { exportName: name, cause: res.error },
-      );
-    }
-    if (typeof res.value !== 'function') missing.push(name);
+    const fn = readProp(exportsObj, name, (error) => new SelectorKernelError(
+      `selector kernel: reading exports.${name} threw: ${errorText(error)}`,
+      SELECTOR_KERNEL_ERROR.INVALID_EXPORTS,
+      { exportName: name, cause: error },
+    ));
+    if (typeof fn !== 'function') missing.push(name);
   }
   return missing;
 }
@@ -1063,21 +1012,18 @@ function detectSelectorSurface(exportsObj, memory) {
 export function resolveStyleCoreSelectorParser(source) {
   if (!isObjectLike(source)) return null;
   let exportsObj = null;
-  const exportsRes = readProp(source, 'exports');
-  if (exportsRes.ok && isObjectLike(exportsRes.value)) {
-    exportsObj = exportsRes.value;
+  const nestedExports = readProp(source, 'exports');
+  if (isObjectLike(nestedExports)) {
+    exportsObj = nestedExports;
   } else if (hasSelectorKernelExports(source)) {
     exportsObj = source;
   } else {
     return null;
   }
   if (!hasSelectorKernelExports(exportsObj)) return null;
-  let memory;
-  const memRes = readProp(source, 'memory');
-  if (memRes.ok && memRes.value !== undefined) memory = memRes.value;
+  let memory = readProp(source, 'memory');
   if (memory === undefined) {
-    const exportsMemRes = readProp(exportsObj, 'memory');
-    if (exportsMemRes.ok) memory = exportsMemRes.value;
+    memory = readProp(exportsObj, 'memory');
   }
   const surface = detectSelectorSurface(exportsObj, memory);
   return surface.available ? surface.parser : null;
@@ -1826,11 +1772,10 @@ function makeStyleCoreAdapter(binding) {
 
     function dispose() {
       if (sessionDisposed) return false;
-      let failure = null;
       try {
         fns.air_style_session_free.call(exportsObj, handle);
       } catch (error) {
-        failure = new StyleCoreAdapterError(
+        throw new StyleCoreAdapterError(
           `style core adapter: air_style_session_free() threw: ${errorText(error)}`,
           STYLE_CORE_ADAPTER_ERROR.EXPORT_CALL_FAILED,
           { operation: 'air_style_session_free', exportName: 'air_style_session_free', cause: error },
@@ -1846,7 +1791,6 @@ function makeStyleCoreAdapter(binding) {
         live.delete(handle);
         totalFreed += 1;
       }
-      if (failure !== null) throw failure;
       return true;
     }
 
@@ -1980,45 +1924,29 @@ function makeStyleCoreAdapter(binding) {
       return { rules: input, tree: maybeTree, options };
     }
     if (isObjectLike(input)) {
-      const rulesRes = readProp(input, 'rules');
-      if (!rulesRes.ok) {
-        throw new StyleCoreAdapterError(
-          `style core adapter: resolve input.rules getter threw: ${errorText(rulesRes.error)}`,
-          STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-          { key: 'rules', cause: rulesRes.error },
-        );
-      }
-      const treeRes = readProp(input, 'tree');
-      if (!treeRes.ok) {
-        throw new StyleCoreAdapterError(
-          `style core adapter: resolve input.tree getter threw: ${errorText(treeRes.error)}`,
-          STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-          { key: 'tree', cause: treeRes.error },
-        );
-      }
-      let rules = rulesRes.value;
+      let rules = readProp(input, 'rules', (error) => new StyleCoreAdapterError(
+        `style core adapter: resolve input.rules getter threw: ${errorText(error)}`,
+        STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { key: 'rules', cause: error },
+      ));
+      let tree = readProp(input, 'tree', (error) => new StyleCoreAdapterError(
+        `style core adapter: resolve input.tree getter threw: ${errorText(error)}`,
+        STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { key: 'tree', cause: error },
+      ));
       if (rules === undefined) {
-        const altRules = readProp(input, 'rulesBytes');
-        if (!altRules.ok) {
-          throw new StyleCoreAdapterError(
-            `style core adapter: resolve input.rulesBytes getter threw: ${errorText(altRules.error)}`,
-            STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-            { key: 'rulesBytes', cause: altRules.error },
-          );
-        }
-        rules = altRules.value;
+        rules = readProp(input, 'rulesBytes', (error) => new StyleCoreAdapterError(
+          `style core adapter: resolve input.rulesBytes getter threw: ${errorText(error)}`,
+          STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { key: 'rulesBytes', cause: error },
+        ));
       }
-      let tree = treeRes.value;
       if (tree === undefined) {
-        const altTree = readProp(input, 'treeBytes');
-        if (!altTree.ok) {
-          throw new StyleCoreAdapterError(
-            `style core adapter: resolve input.treeBytes getter threw: ${errorText(altTree.error)}`,
-            STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-            { key: 'treeBytes', cause: altTree.error },
-          );
-        }
-        tree = altTree.value;
+        tree = readProp(input, 'treeBytes', (error) => new StyleCoreAdapterError(
+          `style core adapter: resolve input.treeBytes getter threw: ${errorText(error)}`,
+          STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { key: 'treeBytes', cause: error },
+        ));
       }
       return { rules, tree, options: input };
     }
@@ -2044,15 +1972,12 @@ function makeStyleCoreAdapter(binding) {
         { operation: 'resolve', missing },
       );
     }
-    const allowRes = readProp(parsed.options, 'allowNodeErrors');
-    if (!allowRes.ok) {
-      throw new StyleCoreAdapterError(
-        `style core adapter: resolve allowNodeErrors getter threw: ${errorText(allowRes.error)}`,
-        STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-        { operation: 'resolve', key: 'allowNodeErrors', cause: allowRes.error },
-      );
-    }
-    const allowNodeErrors = allowRes.value === true;
+    const allowNodeErrorsValue = readProp(parsed.options, 'allowNodeErrors', (error) => new StyleCoreAdapterError(
+      `style core adapter: resolve allowNodeErrors getter threw: ${errorText(error)}`,
+      STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation: 'resolve', key: 'allowNodeErrors', cause: error },
+    ));
+    const allowNodeErrors = allowNodeErrorsValue === true;
     const session = createSession();
     let result;
     try {
@@ -2133,15 +2058,11 @@ function makeStyleCoreAdapter(binding) {
           { key: 'disposeOptions', type: typeof disposeOptions },
         );
       }
-      const forceRes = readProp(disposeOptions, 'force');
-      if (!forceRes.ok) {
-        throw new StyleCoreAdapterError(
-          `style core adapter: dispose options.force getter threw: ${errorText(forceRes.error)}`,
-          STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-          { key: 'force', cause: forceRes.error },
-        );
-      }
-      force = forceRes.value === true;
+      force = readProp(disposeOptions, 'force', (error) => new StyleCoreAdapterError(
+        `style core adapter: dispose options.force getter threw: ${errorText(error)}`,
+        STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { key: 'force', cause: error },
+      )) === true;
     }
     if (live.size > 0 && !force) {
       const handles = [...live.keys()];
@@ -2151,19 +2072,20 @@ function makeStyleCoreAdapter(binding) {
         { operation: 'dispose', live: live.size, handles },
       );
     }
-    let firstError = null;
-    if (live.size > 0) {
-      const sessions = [...live.values()];
+    const sessions = [...live.values()];
+    try {
       for (const session of sessions) {
-        try {
-          session.dispose();
-        } catch (error) {
-          if (firstError === null) firstError = error;
-        }
+        session.dispose();
       }
+    } catch (error) {
+      throw new StyleCoreAdapterError(
+        `style core adapter: session disposal failed: ${errorText(error)}`,
+        STYLE_CORE_ADAPTER_ERROR.EXPORT_CALL_FAILED,
+        { operation: 'dispose', cause: error },
+      );
+    } finally {
+      disposed = true;
     }
-    disposed = true;
-    if (firstError !== null) throw firstError;
     return true;
   }
 
