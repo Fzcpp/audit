@@ -5,7 +5,10 @@ import {
   VALUE_CORE_ADAPTER_ERROR,
 } from '../air-style/value-core-adapter.mjs';
 import {
+  isFullyTrackedContext,
+  readCachedTrackedParameter,
   readTrackedActiveTexture,
+  readTrackedCapEnabled,
   readTrackedCurrentProgram,
   readTrackedMaxTextureSize,
   readTrackedPixelStorei,
@@ -2432,15 +2435,84 @@ function snapshotGLState(gl) {
 }
 
 const RESTORE_CAP_KEYS = Object.freeze(['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']);
+const TRACKED_CAP_MUTATOR_NAME = 'trackedGLStateMutator';
+
+function sameSavedQuad(savedQuad, liveQuad) {
+  if (!savedQuad || !liveQuad || savedQuad.length < 4 || liveQuad.length < 4) return false;
+  return savedQuad[0] !== undefined && savedQuad[0] !== null && savedQuad[0] === liveQuad[0]
+    && savedQuad[1] !== undefined && savedQuad[1] !== null && savedQuad[1] === liveQuad[1]
+    && savedQuad[2] !== undefined && savedQuad[2] !== null && savedQuad[2] === liveQuad[2]
+    && savedQuad[3] !== undefined && savedQuad[3] !== null && savedQuad[3] === liveQuad[3];
+}
+
+function readCachedRestoreValue(gl, key) {
+  const pname = enumOf(gl, key);
+  if (pname === undefined || pname === null) return undefined;
+  const cached = readCachedTrackedParameter(gl, pname);
+  return cached && cached.hit === true && cached.value !== undefined ? cached.value : undefined;
+}
+
+function readRestoreLiveMirror(gl, texture0, activeUnit) {
+  try {
+    if (!isFullyTrackedContext(gl)) return null;
+    let caps = null;
+    if (typeof gl.isEnabled === 'function'
+      && typeof gl.enable === 'function' && typeof gl.disable === 'function'
+      && gl.enable.name === TRACKED_CAP_MUTATOR_NAME && gl.disable.name === TRACKED_CAP_MUTATOR_NAME) {
+      caps = {};
+      for (let i = 0; i < RESTORE_CAP_KEYS.length; i += 1) {
+        const key = RESTORE_CAP_KEYS[i];
+        caps[key] = readTrackedCapEnabled(gl, key);
+      }
+    }
+    const activeTex = readCachedRestoreValue(gl, 'ACTIVE_TEXTURE');
+    const unit0Binding = activeTex === texture0
+      ? readCachedRestoreValue(gl, 'TEXTURE_BINDING_2D')
+      : readTrackedTextureBinding(gl, texture0);
+    let activeBinding;
+    if (activeUnit !== undefined && activeUnit !== texture0) {
+      activeBinding = activeTex === activeUnit
+        ? readCachedRestoreValue(gl, 'TEXTURE_BINDING_2D')
+        : readTrackedTextureBinding(gl, activeUnit);
+    }
+    return {
+      drawFb: readCachedRestoreValue(gl, 'DRAW_FRAMEBUFFER_BINDING'),
+      readFb: readCachedRestoreValue(gl, 'READ_FRAMEBUFFER_BINDING'),
+      prog: readCachedRestoreValue(gl, 'CURRENT_PROGRAM'),
+      vao: readCachedRestoreValue(gl, 'VERTEX_ARRAY_BINDING'),
+      clearColor: readCachedRestoreValue(gl, 'COLOR_CLEAR_VALUE'),
+      blend: [
+        readCachedRestoreValue(gl, 'BLEND_SRC_RGB'),
+        readCachedRestoreValue(gl, 'BLEND_DST_RGB'),
+        readCachedRestoreValue(gl, 'BLEND_SRC_ALPHA'),
+        readCachedRestoreValue(gl, 'BLEND_DST_ALPHA'),
+        readCachedRestoreValue(gl, 'BLEND_EQUATION_RGB'),
+        readCachedRestoreValue(gl, 'BLEND_EQUATION_ALPHA'),
+      ],
+      activeTex,
+      unit0Binding,
+      activeBinding,
+      caps,
+    };
+  } catch {
+    return null;
+  }
+}
 
 function restoreGLState(gl, saved) {
   const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
   const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
   const textureTarget = enumOf(gl, 'TEXTURE_2D');
   const texture0 = enumOf(gl, 'TEXTURE0');
-  callIf(gl, 'bindFramebuffer', drawTarget, saved.drawFb || null);
+  const live = readRestoreLiveMirror(gl, texture0, saved.activeTex);
+  const savedDrawFb = saved.drawFb || null;
+  if (!live || live.drawFb === undefined || live.drawFb !== savedDrawFb) {
+    callIf(gl, 'bindFramebuffer', drawTarget, savedDrawFb);
+  }
   if (saved.readFb !== undefined) {
-    callIf(gl, 'bindFramebuffer', readTarget, saved.readFb);
+    if (!live || live.readFb === undefined || live.readFb !== saved.readFb) {
+      callIf(gl, 'bindFramebuffer', readTarget, saved.readFb);
+    }
   }
   if (saved.viewport) {
     callIf(gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
@@ -2448,45 +2520,93 @@ function restoreGLState(gl, saved) {
   if (saved.scissorBox) {
     callIf(gl, 'scissor', saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
   }
-  callIf(gl, 'useProgram', saved.prog || null);
-  if (saved.vao !== null && typeof gl.bindVertexArray === 'function') {
-    callIf(gl, 'bindVertexArray', saved.vao || null);
+  const savedProg = saved.prog || null;
+  if (!live || live.prog === undefined || live.prog !== savedProg) {
+    callIf(gl, 'useProgram', savedProg);
   }
-  if (saved.clearColor && typeof gl.clearColor === 'function') {
+  if (saved.vao !== null && typeof gl.bindVertexArray === 'function') {
+    const savedVao = saved.vao || null;
+    if (!live || live.vao === undefined || live.vao !== savedVao) {
+      callIf(gl, 'bindVertexArray', savedVao);
+    }
+  }
+  if (saved.clearColor && typeof gl.clearColor === 'function'
+    && !sameSavedQuad(saved.clearColor, live ? live.clearColor : null)) {
     gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
   }
+  const liveCaps = live ? live.caps : null;
   for (let i = 0; i < RESTORE_CAP_KEYS.length; i += 1) {
     const key = RESTORE_CAP_KEYS[i];
     if (saved.caps[key] === undefined) continue;
+    if (liveCaps && liveCaps[key] === saved.caps[key]) continue;
     if (saved.caps[key]) callIf(gl, 'enable', enumOf(gl, key));
     else callIf(gl, 'disable', enumOf(gl, key));
   }
   const b = saved.blend;
+  const lb = live ? live.blend : null;
   const rgbSrc = b[0];
   const rgbDst = b[1];
   if (rgbSrc !== undefined && rgbSrc !== null && rgbDst !== undefined && rgbDst !== null) {
     const srcAlpha = b[2] === undefined || b[2] === null ? rgbSrc : b[2];
     const dstAlpha = b[3] === undefined || b[3] === null ? rgbDst : b[3];
-    if (typeof gl.blendFuncSeparate === 'function') {
-      callIf(gl, 'blendFuncSeparate', rgbSrc, rgbDst, srcAlpha, dstAlpha);
-    } else if (typeof gl.blendFunc === 'function') {
-      gl.blendFunc(rgbSrc, rgbDst);
+    const skipFactors = typeof gl.blendFuncSeparate === 'function'
+      && lb && lb[0] !== undefined && lb[0] !== null
+      && lb[1] !== undefined && lb[1] !== null
+      && lb[2] !== undefined && lb[2] !== null
+      && lb[3] !== undefined && lb[3] !== null
+      && lb[0] === rgbSrc && lb[1] === rgbDst
+      && lb[2] === srcAlpha && lb[3] === dstAlpha;
+    if (!skipFactors) {
+      if (typeof gl.blendFuncSeparate === 'function') {
+        callIf(gl, 'blendFuncSeparate', rgbSrc, rgbDst, srcAlpha, dstAlpha);
+      } else if (typeof gl.blendFunc === 'function') {
+        gl.blendFunc(rgbSrc, rgbDst);
+      }
     }
   }
   if (b[4] !== undefined && b[4] !== null) {
-    if (typeof gl.blendEquationSeparate === 'function') {
-      callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
-    } else if (typeof gl.blendEquation === 'function') {
-      gl.blendEquation(b[4]);
+    const eqAlpha = b[5] === undefined || b[5] === null ? b[4] : b[5];
+    const skipEquation = typeof gl.blendEquationSeparate === 'function'
+      && lb && lb[4] !== undefined && lb[4] !== null && lb[4] === b[4]
+      && lb[5] !== undefined && lb[5] !== null && lb[5] === eqAlpha;
+    if (!skipEquation) {
+      if (typeof gl.blendEquationSeparate === 'function') {
+        callIf(gl, 'blendEquationSeparate', b[4], eqAlpha);
+      } else if (typeof gl.blendEquation === 'function') {
+        gl.blendEquation(b[4]);
+      }
     }
   }
-  callIf(gl, 'activeTexture', texture0);
-  callIf(gl, 'bindTexture', textureTarget, saved.unit0Binding);
-  if (saved.activeTex !== undefined && saved.activeTex !== texture0) {
-    callIf(gl, 'activeTexture', saved.activeTex);
+  const targetActive = saved.activeTex === undefined ? texture0 : saved.activeTex;
+  if (!live || live.activeTex === undefined || live.activeTex === null || live.unit0Binding === undefined) {
+    callIf(gl, 'activeTexture', texture0);
+    callIf(gl, 'bindTexture', textureTarget, saved.unit0Binding);
+    if (saved.activeTex !== undefined && saved.activeTex !== texture0) {
+      callIf(gl, 'activeTexture', saved.activeTex);
+      callIf(gl, 'bindTexture', textureTarget, saved.activeBinding);
+    }
+    if (saved.activeTex !== undefined) callIf(gl, 'activeTexture', saved.activeTex);
+    return;
+  }
+  let curActive = live.activeTex;
+  if (live.unit0Binding !== saved.unit0Binding) {
+    if (curActive !== texture0) {
+      callIf(gl, 'activeTexture', texture0);
+      curActive = texture0;
+    }
+    callIf(gl, 'bindTexture', textureTarget, saved.unit0Binding);
+  }
+  if (saved.activeTex !== undefined && saved.activeTex !== texture0
+    && (live.activeBinding === undefined || live.activeBinding !== saved.activeBinding)) {
+    if (curActive !== saved.activeTex) {
+      callIf(gl, 'activeTexture', saved.activeTex);
+      curActive = saved.activeTex;
+    }
     callIf(gl, 'bindTexture', textureTarget, saved.activeBinding);
   }
-  if (saved.activeTex !== undefined) callIf(gl, 'activeTexture', saved.activeTex);
+  if (curActive !== targetActive) {
+    callIf(gl, 'activeTexture', targetActive);
+  }
 }
 
 // M586: within one pass `apply()` call, panels with the same source texture,
