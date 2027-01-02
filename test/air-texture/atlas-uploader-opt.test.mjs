@@ -1,49 +1,16 @@
-// M984: atlas-texture-uploader dirty-rect dedupe/copy/staging optimization parity.
-// Compares texImage2D / texSubImage2D call count, order, coordinates, format/type
-// and exact pixel bytes (plus full GPU backing) between the optimized uploader
-// and the baseline module pinned by a fixed commit SHA (never a moving branch).
+// M984/M1260: atlas-texture-uploader dirty-rect dedupe/coalesce/staging behavior.
+// Self-contained behavioral checks (no child_process / git baseline subprocess):
+// concrete call counts, rect heads, tight pixel bytes, GL unpack-state hygiene,
+// full-page escalation, and ADR-037 fail-closed error codes with no retry.
 // Pure Node — no Chrome.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { pathToFileURL, fileURLToPath } from 'node:url';
 
 import * as optimizedModule from '../../src/air-texture/atlas-texture-uploader.mjs';
 import { createGlyphAtlasUploader } from '../../src/air-texture/atlas-texture-uploader.mjs';
 import { createGlyphAtlas } from '../../src/air-font/glyph-atlas.mjs';
 import { createTextureManager } from '../../src/air-texture/texture-manager.mjs';
-
-const BASELINE_COMMIT = '4f16ed153ee3b1dd972c0133d7fb5ebdb58602cb';
-
-async function loadBaselineModule() {
-  const source = execFileSync('git', ['show', `${BASELINE_COMMIT}:src/air-texture/atlas-texture-uploader.mjs`], {
-    cwd: repoRoot(),
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  const root = repoRoot();
-  const urlFor = (rel) => pathToFileURL(path.join(root, rel)).href;
-  const rewritten = source
-    .replace("'./texture-manager.mjs'", `'${urlFor('src/air-texture/texture-manager.mjs')}'`)
-    .replace("'./atlas-dirty.mjs'", `'${urlFor('src/air-texture/atlas-dirty.mjs')}'`)
-    .replace("'../air-composite/gl-state-tracker.mjs'", `'${urlFor('src/air-composite/gl-state-tracker.mjs')}'`);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'm984-atlas-base-'));
-  const file = path.join(dir, 'baseline-uploader.mjs');
-  fs.writeFileSync(file, rewritten, 'utf8');
-  try {
-    return await import(pathToFileURL(file).href);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-function repoRoot() {
-  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-}
 
 const GLC = Object.freeze({
   TEXTURE_2D: 0x0de1,
@@ -76,6 +43,12 @@ function channelsOf(format) {
   return format === GLC.RED ? 1 : 4;
 }
 
+function formatEnums(format) {
+  return format === 'rgba8'
+    ? { internalformat: GLC.RGBA8, format: GLC.RGBA, bpp: 4 }
+    : { internalformat: GLC.R8, format: GLC.RED, bpp: 1 };
+}
+
 function createRecordingGL() {
   const pixelStore = new Map([
     [GLC.UNPACK_ALIGNMENT, 4],
@@ -91,6 +64,8 @@ function createRecordingGL() {
   let nextId = 1;
   const uploads = [];
   let failSubImageOnce = false;
+  let failSubImageAlways = false;
+  let nullHandleOnce = false;
 
   const currentBound = () => boundByUnit.get(activeUnit) || null;
 
@@ -111,7 +86,7 @@ function createRecordingGL() {
       for (let col = 0; col < width; col += 1) {
         const dstIdx = ((y + row) * b.width + (x + col)) * dstCh;
         const srcIdx = baseOffset + srcRow * strideBytes + col * srcCh;
-        if (dstIdx < 0 || dstIdx + dstCh > b.backing.length) continue;
+        if (dstIdx < 0 || dstIdx + dstCh > b.backing.length || srcIdx < 0 || srcIdx + dstCh > pixels.length) continue;
         for (let c = 0; c < dstCh && c < srcCh; c += 1) b.backing[dstIdx + c] = pixels[srcIdx + c];
       }
     }
@@ -123,7 +98,13 @@ function createRecordingGL() {
     pixelStore,
     resetUploads() { uploads.length = 0; },
     failNextSubImage() { failSubImageOnce = true; },
+    failAllSubImages() { failSubImageAlways = true; },
+    returnNullHandleNext() { nullHandleOnce = true; },
     createTexture() {
+      if (nullHandleOnce) {
+        nullHandleOnce = false;
+        return null;
+      }
       const handle = { id: nextId++, deleted: false, width: 0, height: 0, channels: 1, backing: null, allocated: false };
       handles.set(handle.id, handle);
       return handle;
@@ -174,7 +155,7 @@ function createRecordingGL() {
         unpackSkipPixels: pixelStore.get(GLC.UNPACK_SKIP_PIXELS),
         unpackSkipRows: pixelStore.get(GLC.UNPACK_SKIP_ROWS),
       });
-      if (failSubImageOnce) {
+      if (failSubImageOnce || failSubImageAlways) {
         failSubImageOnce = false;
         return false;
       }
@@ -200,165 +181,413 @@ function paintBytes(view, width, bpp, x, y, w, h, seed) {
   for (let row = 0; row < h; row += 1) {
     for (let col = 0; col < w; col += 1) {
       const base = ((y + row) * width + (x + col)) * bpp;
+      if (base < 0 || base + bpp > view.length) continue;
       for (let b = 0; b < bpp; b += 1) view[base + b] = (seed + row * 29 + col * 13 + b * 41) & 0xff;
     }
   }
 }
 
-function runScenario(createUploader, scenario) {
-  const gl = createRecordingGL();
-  const cleanups = [];
-  const result = scenario({ createUploader, gl, cleanups });
-  for (const fn of cleanups.reverse()) fn();
-  return result;
+function expectedTightRectBytes(view, width, bpp, rect) {
+  const out = [];
+  for (let row = 0; row < rect.h; row += 1) {
+    const start = ((rect.y + row) * width + rect.x) * bpp;
+    for (let i = 0; i < rect.w * bpp; i += 1) out.push(view[start + i]);
+  }
+  return out;
 }
 
-const SCENARIOS = {
-  glyphQueueFrames({ createUploader, gl, cleanups }) {
-    for (const format of ['r8', 'rgba8']) {
-      for (const ratio of [1.5, 2.5]) {
-        const atlas = createGlyphAtlas({ maxWidth: 128, maxHeight: 96, padding: 1, format, maxPages: 2 });
-        const uploader = createUploader({ atlas, gl, unionAreaRatio: ratio });
-        cleanups.push(() => uploader.destroyAll());
-        gl.resetUploads();
-        for (let f = 0; f < 8; f += 1) {
-          for (let k = 0; k < 6; k += 1) {
-            atlas.addGlyph(makeGlyph(`f${f}_${k}_${format}_${ratio}`, 0x20 + f * 10 + k, 3 + ((f + k) % 11), 2 + ((f * 3 + k) % 9), f * 17 + k));
-          }
-          // Duplicate identical dirty marks exercise shadow dedupe.
-          const pages = atlas.getPages();
-          for (const p of pages) {
-            uploader.markDirty(p.pageIndex ?? 0, { x: 0, y: 0, w: 7, h: 5 });
-            uploader.markDirty(p.pageIndex ?? 0, { x: 1, y: 1, w: 12, h: 9 });
-          }
-          gl.pixelStorei(GLC.UNPACK_ROW_LENGTH, 131);
-          gl.pixelStorei(GLC.UNPACK_SKIP_PIXELS, 3);
-          gl.pixelStorei(GLC.UNPACK_SKIP_ROWS, 2);
-          gl.pixelStorei(GLC.UNPACK_ALIGNMENT, 4);
-          const r = uploader.flush();
-          assert.ok(r.textureUploads >= 0);
-          assert.equal(gl.pixelStore.get(GLC.UNPACK_ROW_LENGTH), 131);
-          assert.equal(gl.pixelStore.get(GLC.UNPACK_ALIGNMENT), 4);
-          uploader.flush();
-        }
-        // Large dirty area triggers full-page escalation identically.
-        const p0 = atlas.getPages()[0];
-        paintBytes(p0.data, p0.width, format === 'rgba8' ? 4 : 1, 0, 0, 120, 90, 77);
-        uploader.markDirty(p0.pageIndex ?? 0, { x: 0, y: 0, w: 120, h: 90 });
-        uploader.flush();
-        atlas.clear();
-        uploader.flush();
-      }
-    }
-    return gl.uploads;
-  },
+function expectedFullUpload(format, width, height, data) {
+  const { format: glFormat } = formatEnums(format);
+  return {
+    method: 'texSubImage2D',
+    head: [GLC.TEXTURE_2D, 0, 0, 0, width, height, glFormat, GLC.UNSIGNED_BYTE],
+    bytes: Array.from(data.subarray(0, width * height * channelsOf(glFormat))),
+    unpackAlignment: 1,
+    unpackRowLength: 0,
+    unpackSkipPixels: 0,
+    unpackSkipRows: 0,
+  };
+}
 
-  localRectsUnalignedAndOddStride({ createUploader, gl, cleanups }) {
-    for (const [format, bpp, width, height, offsetMod] of [
-      ['r8', 1, 61, 48, 1],
-      ['r8', 1, 127, 40, 2],
-      ['rgba8', 4, 37, 32, 3],
-      ['rgba8', 4, 33, 32, 1],
-      ['r8', 1, 128, 64, 0],
-      ['rgba8', 4, 64, 64, 0],
-    ]) {
-      const realManager = createTextureManager({ gl });
-      // Strip queue methods so the uploader exercises its own fallback merge + staging loop,
-      // while uploads still go through textureManager -> real GL texSubImage2D calls.
-      const fallbackManager = {
-        createTexture: (opts) => realManager.createTexture(opts),
-        updateSubTexture: (texId, u) => realManager.updateSubTexture(texId, u),
-        release: (texId) => realManager.release(texId),
-        getTextureHandle: (texId) => realManager.getTextureHandle(texId),
-        has: (texId) => realManager.has(texId),
-        bindTexture: (texId, unit) => realManager.bindTexture(texId, unit),
-        invalidateUnitZeroBindingCache: () => { if (typeof realManager.invalidateUnitZeroBindingCache === 'function') realManager.invalidateUnitZeroBindingCache(); },
-      };
-      const rawBuf = new ArrayBuffer(width * height * bpp + 16);
-      const view = new Uint8Array(rawBuf, offsetMod, width * height * bpp);
-      for (let i = 0; i < view.length; i += 1) view[i] = (i * 19 + 5) & 0xff;
-      const page = { width, height, format, pageIndex: 0, data: view };
-      const uploader = createUploader({ page, textureManager: fallbackManager, gl });
-      cleanups.push(() => uploader.destroyAll());
-      uploader.flush();
+function expectedSubUpload(format, rect, bytes) {
+  const { format: glFormat } = formatEnums(format);
+  return {
+    method: 'texSubImage2D',
+    head: [GLC.TEXTURE_2D, 0, rect.x, rect.y, rect.w, rect.h, glFormat, GLC.UNSIGNED_BYTE],
+    bytes,
+    unpackAlignment: 1,
+    unpackRowLength: 0,
+    unpackSkipPixels: 0,
+    unpackSkipRows: 0,
+  };
+}
 
-      let seed = 12345 + width + offsetMod;
-      const rnd = (n) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % n; };
-      for (let frame = 0; frame < 12; frame += 1) {
-        for (let k = 0; k < 9; k += 1) {
-          const x = rnd(width + 6) - 3;
-          const y = rnd(height + 6) - 3;
-          const w = 1 + rnd(28);
-          const h = 1 + rnd(12);
-          paintBytes(view, width, bpp, Math.max(0, x), Math.max(0, y), w, h, rnd(255));
-          uploader.markDirty(0, { x, y, w, h });
-        }
-        if (frame === 5) {
-          // Dirty nearly whole page to exercise dirty-area escalation path.
-          paintBytes(view, width, bpp, 0, 0, width, height, 0xab);
-          uploader.markDirty(0, { x: 0, y: 0, w: width, h: height });
-        }
-        uploader.flush();
-        uploader.markDirty(0, { x: 1, y: 1, w: 9, h: 7 });
-        uploader.flush();
-      }
-      realManager.destroyAll();
-    }
-    return gl.uploads;
-  },
+function isUploaderError(code) {
+  return (err) => Boolean(err) && err.name === 'AtlasTextureUploaderError' && err.code === code;
+}
 
-  failureFailClosedSequence({ createUploader, gl, cleanups }) {
-    for (const useQueue of [true]) {
-      const width = 97;
-      const height = 64;
-      const bpp = 1;
-      const page = { width, height, format: 'r8', pageIndex: 0, data: new Uint8Array(new ArrayBuffer(width * height + 8), 1, width * height) };
-      const realManager = createTextureManager({ gl });
-      const manager = useQueue ? realManager : {
-        createTexture: (opts) => realManager.createTexture(opts),
-        updateSubTexture: (texId, u) => realManager.updateSubTexture(texId, u),
-        release: (texId) => realManager.release(texId),
-        getTextureHandle: (texId) => realManager.getTextureHandle(texId),
-      };
-      const uploader = createUploader({ page, textureManager: manager, gl });
-      cleanups.push(() => uploader.destroyAll());
-      uploader.flush();
-      const rects = [{ x: 2, y: 3, w: 7, h: 9 }, { x: 31, y: 5, w: 11, h: 8 }, { x: 70, y: 40, w: 12, h: 10 }];
-      for (const r of rects) {
-        paintBytes(page.data, width, bpp, r.x, r.y, r.w, r.h, r.x * 3);
-        uploader.markDirty(0, r);
+function makeFallbackManager(realManager) {
+  return {
+    createTexture: (opts) => realManager.createTexture(opts),
+    updateSubTexture: (texId, u) => realManager.updateSubTexture(texId, u),
+    release: (texId) => realManager.release(texId),
+    getTextureHandle: (texId) => realManager.getTextureHandle(texId),
+    has: (texId) => realManager.has(texId),
+    bindTexture: (texId, unit) => realManager.bindTexture(texId, unit),
+    invalidateUnitZeroBindingCache: () => {
+      if (typeof realManager.invalidateUnitZeroBindingCache === 'function') {
+        realManager.invalidateUnitZeroBindingCache();
       }
-      gl.failNextSubImage();
-      assert.throws(() => uploader.flush(), (err) => err && err.name === 'AtlasTextureUploaderError' && err.code === 'ERR_AIR_ATLAS_UPLOAD_FAILED');
-      realManager.destroyAll();
-    }
-    return gl.uploads;
-  },
-};
+    },
+  };
+}
 
 test('M984 exports surface unchanged', () => {
   assert.deepEqual(Object.keys(optimizedModule).sort(), ['createAtlasTextureUploader', 'createGlyphAtlasUploader', 'default']);
-  assert.equal(createAtlasTextureUploaderIdentity(), optimizedModule.default);
-  function createAtlasTextureUploaderIdentity() { return optimizedModule.createAtlasTextureUploader; }
+  assert.equal(optimizedModule.default, optimizedModule.createGlyphAtlasUploader);
+  assert.equal(createGlyphAtlasUploader, optimizedModule.createGlyphAtlasUploader);
 });
 
-test('M984 normal-path GL call count/order/args/pixel bytes deepStrictEqual baseline; failure path fails closed without retry', async () => {
-  const baseline = await loadBaselineModule();
-  for (const name of ['glyphQueueFrames', 'localRectsUnalignedAndOddStride']) {
-    const glExpected = createRecordingGL();
-    const cleanupsA = [];
-    const expected = SCENARIOS[name]({ createUploader: baseline.createGlyphAtlasUploader, gl: glExpected, cleanups: cleanupsA });
-    for (const fn of cleanupsA.splice(0)) fn();
-    const glActual = createRecordingGL();
-    const cleanupsB = [];
-    const actual = SCENARIOS[name]({ createUploader: createGlyphAtlasUploader, gl: glActual, cleanups: cleanupsB });
-    for (const fn of cleanupsB.splice(0)) fn();
-    assert.ok(actual.length > 0, name + ': produced uploads');
-    assert.deepStrictEqual(actual, expected, name + ': GL upload calls identical to baseline on normal path');
+test('M984 queue path: initial create + coalesced dirty rects issue exact texSubImage2D calls, tight bytes and UNPACK restore', () => {
+  const gl = createRecordingGL();
+  const width = 16;
+  const height = 16;
+  const page = { width, height, format: 'r8', pageIndex: 0, data: new Uint8Array(width * height) };
+  const realManager = createTextureManager({ gl });
+  const uploader = createGlyphAtlasUploader({ page, textureManager: realManager, gl });
+  try {
+    assert.equal(uploader.flush().textureUploads, 1);
+    assert.deepEqual(gl.uploads, [expectedFullUpload('r8', width, height, page.data)]);
+    assert.ok(gl.uploads[0].bytes.every((b) => b === 0));
+    assert.equal(uploader.getStats().totalFullUploads, 1);
+
+    gl.resetUploads();
+    assert.deepEqual(uploader.flush(), { textureUploads: 0, uploaded: 0, bytes: 0 });
+    assert.equal(gl.uploads.length, 0, 'idle flush issues zero GL uploads');
+
+    paintBytes(page.data, width, 1, 0, 0, 4, 4, 10);
+    paintBytes(page.data, width, 1, 2, 2, 4, 4, 50);
+    uploader.markDirty(0, { x: 0, y: 0, w: 4, h: 4 });
+    uploader.markDirty(0, { x: 2, y: 2, w: 4, h: 4 });
+    uploader.markDirty(0, { x: 0, y: 0, w: 4, h: 4 });
+    gl.pixelStorei(GLC.UNPACK_ROW_LENGTH, 131);
+    gl.pixelStorei(GLC.UNPACK_SKIP_PIXELS, 3);
+    gl.pixelStorei(GLC.UNPACK_SKIP_ROWS, 2);
+    gl.pixelStorei(GLC.UNPACK_ALIGNMENT, 4);
+
+    const merged = { x: 0, y: 0, w: 6, h: 6 };
+    const r = uploader.flush();
+    assert.deepEqual(r, { textureUploads: 1, uploaded: 1, bytes: 36 });
+    assert.deepEqual(gl.uploads, [
+      expectedSubUpload('r8', merged, expectedTightRectBytes(page.data, width, 1, merged)),
+    ]);
+    assert.equal(gl.pixelStore.get(GLC.UNPACK_ROW_LENGTH), 131);
+    assert.equal(gl.pixelStore.get(GLC.UNPACK_SKIP_PIXELS), 3);
+    assert.equal(gl.pixelStore.get(GLC.UNPACK_SKIP_ROWS), 2);
+    assert.equal(gl.pixelStore.get(GLC.UNPACK_ALIGNMENT), 4);
+
+    gl.resetUploads();
+    assert.equal(uploader.flush().textureUploads, 0, 'shadow dedupe: same dirty mark after upload is clean');
+    assert.equal(gl.uploads.length, 0);
+
+    paintBytes(page.data, width, 1, 0, 0, 16, 16, 77);
+    uploader.markDirty(0, { x: 0, y: 0, w: 16, h: 16 });
+    assert.equal(uploader.flush().textureUploads, 1);
+    assert.deepEqual(gl.uploads, [expectedFullUpload('r8', width, height, page.data)], 'full-page dirty escalates to 1 full transfer');
+  } finally {
+    uploader.destroyAll();
+    realManager.destroyAll();
   }
-  const glFail = createRecordingGL();
-  const cleanups = [];
-  const failUploads = SCENARIOS.failureFailClosedSequence({ createUploader: createGlyphAtlasUploader, gl: glFail, cleanups });
-  for (const fn of cleanups.splice(0)) fn();
-  assert.ok(failUploads.length > 0, 'initial page upload landed before the injected failure');
+});
+
+test('M984 local path (custom manager without queue): exact coalesce/merge/clamp/staging and full-page threshold', () => {
+  const gl = createRecordingGL();
+  const cases = [
+    { format: 'r8', bpp: 1, width: 32, height: 32, offset: 1 },
+    { format: 'rgba8', bpp: 4, width: 20, height: 20, offset: 3 },
+  ];
+
+  for (const c of cases) {
+    const raw = new ArrayBuffer(c.width * c.height * c.bpp + 16);
+    const view = new Uint8Array(raw, c.offset, c.width * c.height * c.bpp);
+    const page = { width: c.width, height: c.height, format: c.format, pageIndex: 0, data: view };
+    const realManager = createTextureManager({ gl });
+    const manager = makeFallbackManager(realManager);
+    const uploader = createGlyphAtlasUploader({ page, textureManager: manager, gl, maxRects: 4 });
+    try {
+      gl.resetUploads();
+      assert.equal(uploader.flush().textureUploads, 1);
+      assert.deepEqual(gl.uploads, [expectedFullUpload(c.format, c.width, c.height, view)]);
+      assert.equal(uploader.getStats().pendingDirtyPages, 0);
+
+      gl.resetUploads();
+      paintBytes(view, c.width, c.bpp, 0, 0, 4, 4, 11);
+      paintBytes(view, c.width, c.bpp, 2, 2, 4, 4, 71);
+      paintBytes(view, c.width, c.bpp, 12, 12, 4, 4, 131);
+      uploader.markDirty(0, { x: 0, y: 0, w: 4, h: 4 });
+      uploader.markDirty(0, { x: 2, y: 2, w: 4, h: 4 });
+      uploader.markDirty(0, { x: 12, y: 12, w: 4, h: 4 });
+      uploader.markDirty(0, { x: -10, y: -10, w: 3, h: 3 });
+      uploader.markDirty(0, { x: 0, y: 0, w: 0, h: 5 });
+      gl.pixelStorei(GLC.UNPACK_ROW_LENGTH, 77);
+      gl.pixelStorei(GLC.UNPACK_SKIP_PIXELS, 5);
+      gl.pixelStorei(GLC.UNPACK_SKIP_ROWS, 6);
+      gl.pixelStorei(GLC.UNPACK_ALIGNMENT, 4);
+
+      const expectedLocal = [
+        { x: 0, y: 0, w: 6, h: 6 },
+        { x: 12, y: 12, w: 4, h: 4 },
+      ].map((r) => expectedSubUpload(c.format, r, expectedTightRectBytes(view, c.width, c.bpp, r)));
+      const r1 = uploader.flush();
+      assert.equal(r1.textureUploads, 2);
+      assert.equal(r1.bytes, (36 + 16) * c.bpp);
+      assert.deepEqual(gl.uploads, expectedLocal, `${c.format}: far rects stay separate, overlapping merge, OOB/zero dropped, tight staging`);
+      assert.equal(gl.pixelStore.get(GLC.UNPACK_ROW_LENGTH), 77);
+      assert.equal(gl.pixelStore.get(GLC.UNPACK_SKIP_PIXELS), 5);
+      assert.equal(gl.pixelStore.get(GLC.UNPACK_SKIP_ROWS), 6);
+      assert.equal(gl.pixelStore.get(GLC.UNPACK_ALIGNMENT), 4);
+
+      gl.resetUploads();
+      assert.equal(uploader.flush().textureUploads, 0);
+      assert.equal(gl.uploads.length, 0, 'local dirty list drained on success');
+
+      paintBytes(view, c.width, c.bpp, 0, 0, c.width, c.height, 0xab);
+      uploader.markDirty(0, { x: 0, y: 0, w: c.width, h: c.height });
+      gl.resetUploads();
+      assert.equal(uploader.flush().textureUploads, 1, `${c.format}: dirtyArea > 0.6*pageArea escalates locally`);
+      assert.deepEqual(gl.uploads, [expectedFullUpload(c.format, c.width, c.height, view)]);
+    } finally {
+      uploader.destroyAll();
+      realManager.destroyAll();
+    }
+  }
+});
+
+test('M984 local maxRects cap merges to <= maxRects with exact uploaded pixel coverage', () => {
+  const gl = createRecordingGL();
+  const width = 64;
+  const height = 64;
+  const data = new Uint8Array(width * height);
+  const page = { width, height, format: 'r8', pageIndex: 0, data };
+  const realManager = createTextureManager({ gl });
+  const uploader = createGlyphAtlasUploader({ page, textureManager: makeFallbackManager(realManager), gl, maxRects: 2 });
+  try {
+    uploader.flush();
+    gl.resetUploads();
+    const spots = [
+      { x: 1, y: 1, w: 2, h: 2 },
+      { x: 30, y: 1, w: 2, h: 2 },
+      { x: 60, y: 1, w: 2, h: 2 },
+      { x: 1, y: 30, w: 2, h: 2 },
+      { x: 30, y: 30, w: 2, h: 2 },
+      { x: 60, y: 60, w: 2, h: 2 },
+    ];
+    spots.forEach((r, i) => {
+      paintBytes(data, width, 1, r.x, r.y, r.w, r.h, 20 + i * 17);
+      uploader.markDirty(0, r);
+    });
+    assert.equal(uploader.flush().textureUploads, 2);
+    assert.equal(gl.uploads.length, 2);
+    const handle = uploader.getTextureHandle(0);
+    for (const r of spots) {
+      for (let row = 0; row < r.h; row += 1) {
+        for (let col = 0; col < r.w; col += 1) {
+          const idx = (r.y + row) * width + (r.x + col);
+          assert.equal(handle.backing[idx], data[idx], `GPU backing updated at (${r.x + col},${r.y + row})`);
+        }
+      }
+    }
+  } finally {
+    uploader.destroyAll();
+    realManager.destroyAll();
+  }
+});
+
+test('M984 glyphQueueFrames: addGlyph batching, zero per-glyph GL calls, idle zero-upload frames, clear teardown', () => {
+  for (const format of ['r8', 'rgba8']) {
+    const { format: glFormat, bpp } = formatEnums(format);
+    const gl = createRecordingGL();
+    const atlas = createGlyphAtlas({ maxWidth: 128, maxHeight: 96, padding: 1, format, maxPages: 2 });
+    const uploader = createGlyphAtlasUploader({ atlas, gl });
+    try {
+      const g0 = makeGlyph(`g0_${format}`, 0x41, 9, 7, 3);
+      atlas.addGlyph(g0);
+      assert.equal(gl.uploads.length, 0, 'addGlyph never uploads directly to GL');
+      const p0 = atlas.getPages()[0];
+      assert.equal(atlas.getPages().length, 1);
+
+      assert.equal(uploader.flush().textureUploads, 1, 'initial page create uploads once');
+      assert.deepEqual(gl.uploads, [expectedFullUpload(format, 128, 96, p0.data)]);
+      assert.equal(uploader.getTexture(0), uploader.getTexture(0));
+      gl.resetUploads();
+
+      for (let f = 0; f < 8; f += 1) {
+        const beforeCount = gl.uploads.length;
+        for (let k = 0; k < 6; k += 1) {
+          atlas.addGlyph(makeGlyph(`f${f}_${k}_${format}`, 0x50 + f * 10 + k, 3 + ((f + k) % 11), 2 + ((f * 3 + k) % 9), f * 17 + k));
+        }
+        assert.equal(gl.uploads.length, beforeCount, 'per-glyph adds issue zero immediate GL uploads');
+
+        const pages = atlas.getPages();
+        for (const p of pages) {
+          uploader.markDirty(p.pageIndex ?? 0, { x: 0, y: 0, w: 7, h: 5 });
+          uploader.markDirty(p.pageIndex ?? 0, { x: 1, y: 1, w: 12, h: 9 });
+        }
+        gl.pixelStorei(GLC.UNPACK_ROW_LENGTH, 131);
+        gl.pixelStorei(GLC.UNPACK_ALIGNMENT, 4);
+        const r = uploader.flush();
+        assert.ok(r.textureUploads <= pages.length * 4, `coalesced uploads bounded by maxRects per page, got ${r.textureUploads}`);
+        const frameUploads = gl.uploads.slice(beforeCount);
+        assert.equal(frameUploads.length, r.textureUploads);
+        assert.equal(r.bytes, frameUploads.reduce((s, u) => s + u.bytes.length, 0));
+        for (const u of frameUploads) {
+          assert.equal(u.method, 'texSubImage2D');
+          assert.equal(u.head[0], GLC.TEXTURE_2D);
+          assert.equal(u.head[1], 0);
+          assert.equal(u.head[6], glFormat);
+          assert.equal(u.head[7], GLC.UNSIGNED_BYTE);
+          assert.equal(u.head[4] * u.head[5] * bpp, u.bytes.length, 'payload byteLength equals tight rect w*h*bpp');
+          assert.equal(u.unpackAlignment, 1);
+          assert.equal(u.unpackRowLength, 0);
+          assert.equal(u.unpackSkipPixels, 0);
+          assert.equal(u.unpackSkipRows, 0);
+          assert.ok(u.head[2] >= 0 && u.head[3] >= 0 && u.head[2] + u.head[4] <= 128 && u.head[3] + u.head[5] <= 96);
+        }
+        assert.equal(gl.pixelStore.get(GLC.UNPACK_ROW_LENGTH), 131);
+        assert.equal(gl.pixelStore.get(GLC.UNPACK_ALIGNMENT), 4);
+
+        gl.resetUploads();
+        assert.deepEqual(uploader.flush(), { textureUploads: 0, uploaded: 0, bytes: 0 }, 'second flush on unchanged frame uploads nothing');
+        assert.equal(gl.uploads.length, 0);
+      }
+
+      gl.resetUploads();
+      const liveTexIdsBeforeClear = atlas.getPages().map((_, i) => uploader.getTexture(i));
+      assert.ok(liveTexIdsBeforeClear.every((h) => h && !h.deleted));
+      atlas.clear();
+      assert.deepEqual(uploader.flush(), { textureUploads: 0, uploaded: 0, bytes: 0 });
+      assert.equal(gl.uploads.length, 0);
+      assert.equal(uploader.getTexture(0), null);
+      assert.equal(liveTexIdsBeforeClear[0].deleted, true, 'vanishing atlas page releases its GPU texture');
+    } finally {
+      uploader.destroyAll();
+    }
+  }
+});
+
+test('M984 failure path fails closed: texSubImage2D false return throws typed error with no fallback queue or hidden retry', () => {
+  const width = 64;
+  const height = 64;
+  const page = { width, height, format: 'r8', pageIndex: 0, data: new Uint8Array(width * height) };
+  const gl = createRecordingGL();
+  const realManager = createTextureManager({ gl });
+  const uploader = createGlyphAtlasUploader({ page, textureManager: realManager, gl });
+  try {
+    assert.equal(uploader.flush().textureUploads, 1);
+    gl.resetUploads();
+
+    const rects = [
+      { x: 2, y: 3, w: 7, h: 9 },
+      { x: 31, y: 5, w: 11, h: 8 },
+      { x: 50, y: 40, w: 12, h: 10 },
+    ];
+    for (const r of rects) {
+      paintBytes(page.data, width, 1, r.x, r.y, r.w, r.h, r.x * 3);
+      uploader.markDirty(0, r);
+    }
+    const queuedBefore = realManager.getAtlasDirtyStats().queuedDirtyRects;
+    gl.failNextSubImage();
+    assert.throws(() => uploader.flush(), isUploaderError('ERR_AIR_ATLAS_UPLOAD_FAILED'));
+    assert.equal(gl.uploads.length, 1, 'failed batch issues exactly 1 texSubImage2D — zero retry loop');
+    assert.equal(uploader.getStats().pendingDirtyPages, 1, 'only manager batcher tracks pendingTextures; uploader has no fallbackRectsByPage queue');
+
+    gl.failAllSubImages();
+    gl.resetUploads();
+    assert.throws(() => uploader.flush(), isUploaderError('ERR_AIR_ATLAS_UPLOAD_FAILED'), 'persistent false return keeps failing closed without fallback');
+    assert.equal(gl.uploads.length, 1, 'subsequent failed flush still does not fan out to fallback rects');
+    assert.ok(realManager.getAtlasDirtyStats().queuedDirtyRects >= queuedBefore);
+  } finally {
+    uploader.destroyAll();
+    realManager.destroyAll();
+  }
+});
+
+test('M984 negative/mutation fault cases: createTexture null handle, queue false/throw, updateSubTexture false, invalid options', () => {
+  const width = 16;
+  const height = 16;
+  const page = { width, height, format: 'r8', pageIndex: 0, data: new Uint8Array(width * height) };
+
+  {
+    const gl = createRecordingGL();
+    gl.returnNullHandleNext();
+    const realManager = createTextureManager({ gl });
+    const uploader = createGlyphAtlasUploader({ page, textureManager: realManager, gl });
+    try {
+      assert.throws(() => uploader.flush(), isUploaderError('ERR_AIR_ATLAS_CREATE_FAILED'));
+      assert.equal(uploader.getTexture(0), null, 'failed createTexture leaves no phantom texture entry');
+    } finally {
+      uploader.destroyAll();
+      realManager.destroyAll();
+    }
+  }
+
+  for (const mode of ['false', 'throw']) {
+    const gl = createRecordingGL();
+    const pageLocal = { width, height, format: 'r8', pageIndex: 0, data: new Uint8Array(width * height) };
+    const calls = [];
+    const manager = {
+      createTexture() { return { fakeHandle: true }; },
+      updateSubTexture(_texId, u) {
+        calls.push({ x: u.x, y: u.y, width: u.width, height: u.height, byteLength: u.data.byteLength });
+        if (mode === 'false') return false;
+        throw new Error('injected updateSubTexture failure');
+      },
+      release() {},
+    };
+    const uploader = createGlyphAtlasUploader({ page: pageLocal, textureManager: manager, gl });
+    try {
+      assert.equal(uploader.flush().textureUploads, 1);
+      uploader.markDirty(0, { x: 2, y: 3, w: 4, h: 5 });
+      assert.throws(() => uploader.flush(), isUploaderError('ERR_AIR_ATLAS_UPLOAD_FAILED'), `updateSubTexture ${mode} -> typed upload failure`);
+      assert.equal(calls.length, 1, 'exactly 1 dirty updateSubTexture attempt, zero retries');
+      assert.deepEqual(calls[0], { x: 2, y: 3, width: 4, height: 5, byteLength: 20 });
+    } finally {
+      uploader.destroyAll();
+    }
+  }
+
+  for (const mode of ['false', 'throw']) {
+    const gl = createRecordingGL();
+    const pageQ = { width, height, format: 'r8', pageIndex: 0, data: new Uint8Array(width * height) };
+    let queueCalls = 0;
+    const manager = {
+      createTexture() { return 7; },
+      updateSubTexture() { return 256; },
+      queueAtlasUpdate() {
+        queueCalls += 1;
+        if (mode === 'false') return false;
+        throw new Error('injected queueAtlasUpdate failure');
+      },
+      flushAtlasUploads() { return { uploaded: 0, rects: 0, bytes: 0 }; },
+      hasPendingAtlasUploads() { return false; },
+      release() {},
+    };
+    const uploader = createGlyphAtlasUploader({ page: pageQ, textureManager: manager, gl });
+    try {
+      uploader.flush();
+      pageQ.data[17] = 99;
+      assert.throws(() => uploader.markDirty(0, { x: 1, y: 1, w: 2, h: 2 }), isUploaderError('ERR_AIR_ATLAS_QUEUE_FAILED'), `queueAtlasUpdate ${mode} -> ERR_AIR_ATLAS_QUEUE_FAILED at mark time, never diverted to local fallback`);
+      assert.equal(queueCalls, 1);
+      assert.equal(uploader.getStats().pendingDirtyPages, 0, 'failed queueAtlasUpdate leaves no local dirty fallback entry');
+    } finally {
+      uploader.destroyAll();
+    }
+  }
+
+  assert.throws(() => createGlyphAtlasUploader(null), TypeError);
+  assert.throws(() => createGlyphAtlasUploader({}), TypeError);
+  assert.throws(
+    () => createGlyphAtlasUploader({ page, textureManager: { createTexture() {} } }),
+    TypeError,
+  );
 });

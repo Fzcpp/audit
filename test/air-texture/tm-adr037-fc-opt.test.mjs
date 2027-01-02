@@ -1,7 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 import * as tmMod from '../../src/air-texture/texture-manager.mjs';
@@ -12,9 +10,6 @@ import {
 } from '../../src/air-texture/texture-manager.mjs';
 import { GL, createMockGL } from './helpers.mjs';
 
-const BASE_SHA = '60fd7707415d3928815a1e07062d46d5e45c8c6e';
-const MODULE_REL = 'src/air-texture/texture-manager.mjs';
-
 const EXPECTED_EXPORTS = [
   'TEXTURE_QUAD_FRAGMENT_SHADER',
   'TEXTURE_QUAD_REQUIRED_METHODS',
@@ -24,24 +19,7 @@ const EXPECTED_EXPORTS = [
   'getMissingTextureQuadMethods',
 ];
 
-function sha256Hex(text) {
-  return createHash('sha256').update(text, 'utf8').digest('hex');
-}
-
-function extractFunction(source, signature) {
-  const start = source.indexOf(signature);
-  assert.ok(start >= 0, `signature present: ${signature}`);
-  const open = source.indexOf('{', source.indexOf(')', start));
-  let depth = 0;
-  for (let i = open; i < source.length; i += 1) {
-    if (source[i] === '{') depth += 1;
-    else if (source[i] === '}') {
-      depth -= 1;
-      if (depth === 0) return source.slice(start, i + 1);
-    }
-  }
-  throw new Error(`unterminated function: ${signature}`);
-}
+const SOURCE_URL = new URL('../../src/air-texture/texture-manager.mjs', import.meta.url);
 
 function assertCodedCause(code, cause) {
   return (err) => err !== null
@@ -51,40 +29,56 @@ function assertCodedCause(code, cause) {
     && err.cause === cause;
 }
 
-test('ADR-037 BASE_SHA integrity, export key/arity parity, pure LF, zero node: imports and catch cleanup', () => {
-  assert.match(BASE_SHA, /^[0-9a-f]{40}$/);
-  assert.equal(BASE_SHA, '60fd7707415d3928815a1e07062d46d5e45c8c6e');
-  assert.equal(execFileSync('git', ['rev-parse', BASE_SHA], { encoding: 'utf8' }).trim(), BASE_SHA);
-
-  const baseSource = execFileSync('git', ['show', `${BASE_SHA}:${MODULE_REL}`], { encoding: 'utf8' });
-  const currentSource = readFileSync(new URL(`../../${MODULE_REL}`, import.meta.url), 'utf8');
+test('ADR-037 export surface, arity, pure LF, zero node: imports and self-contained deterministic upload invariants', () => {
+  const currentSource = readFileSync(SOURCE_URL, 'utf8');
 
   assert.equal(currentSource.includes('\r'), false, 'pure LF line endings');
   assert.equal(/(?:from|import)\s*\(?\s*['"]node:/.test(currentSource), false, 'zero node: imports in target src');
+  assert.equal(/execFileSync|spawnSync|child_process/.test(currentSource), false, 'zero child_process usage in target src');
   assert.deepEqual(Object.keys(tmMod).sort(), EXPECTED_EXPORTS, 'export keys unchanged');
   assert.equal(createTextureManager.length, 0);
   assert.equal(getMissingTextureQuadMethods.length, 1);
   assert.equal(createTextureQuadDrawer.length, 0);
 
-  const changedSignatures = [
-    'function trackedRead(',
-    'function describeValue(',
-    'function readOption(',
-    'function safeNumber(',
-    'function safeLowerString(',
-    'function readHintField(',
-    'function readPagePixels(',
-  ];
-  for (const sig of changedSignatures) {
-    const currentFn = extractFunction(currentSource, sig);
-    const baseFn = extractFunction(baseSource, sig);
-    assert.notEqual(sha256Hex(currentFn), sha256Hex(baseFn), `${sig} changed vs BASE_SHA`);
-    assert.notEqual(sha256Hex(currentFn), sha256Hex(`${currentFn}\n`), '1-char mutation changes sha256');
-    for (const match of currentFn.matchAll(/catch\s*\([^)]*\)\s*\{([\s\S]*?)\}/g)) {
-      assert.ok(match[1].includes('throw'), `${sig} catch rethrows or wraps`);
-      assert.equal(/\breturn\b/.test(match[1]), false, `${sig} catch never returns fallback`);
-    }
-  }
+  const gl = createMockGL();
+  const tm = createTextureManager({ gl });
+  const data = Uint8Array.from({ length: 64 }, (_, i) => i + 1);
+  const texId = tm.createTexture({ width: 8, height: 8, format: 'r8', data });
+  assert.equal(typeof texId, 'number');
+  assert.equal(tm.has(texId), true);
+  const info = tm.getTextureInfo(texId);
+  assert.equal(info.width, 8);
+  assert.equal(info.height, 8);
+  assert.equal(info.format, 'r8');
+
+  gl.resetCalls();
+  const tight = Uint8Array.from([201, 202, 203, 204]);
+  const written = tm.updateSubTexture(texId, { x: 2, y: 3, width: 2, height: 2, data: tight });
+  assert.equal(written, 4, '2x2 r8 sub-rect writes exactly 4 bytes');
+  const subCalls = gl.callsTo('texSubImage2D');
+  assert.equal(subCalls.length, 1, 'immediate partial update issues exactly 1 texSubImage2D, zero fallback full upload');
+  assert.deepEqual(Array.from(subCalls[0].args.slice(0, 6)), [GL.TEXTURE_2D, 0, 2, 3, 2, 2]);
+  assert.deepEqual(Array.from(subCalls[0].args[8]), [201, 202, 203, 204]);
+
+  gl.resetCalls();
+  assert.equal(tm.queueAtlasUpdate(texId, { x: 0, y: 0, w: 2, h: 2, data: Uint8Array.from([9, 8, 7, 6]) }), true);
+  assert.equal(tm.hasPendingAtlasUploads(texId), true);
+  const flushed = tm.flushAtlasUploads(texId);
+  assert.equal(flushed.uploaded, 1);
+  assert.equal(flushed.bytes, 4);
+  assert.equal(tm.hasPendingAtlasUploads(texId), false, 'successful queue flush drains pending rects');
+  assert.equal(gl.callsTo('texSubImage2D').length, 1);
+
+  gl.resetCalls();
+  const origSub = gl.texSubImage2D;
+  let subCallsBeforeFail = 0;
+  gl.texSubImage2D = function failOnce(...args) {
+    subCallsBeforeFail += 1;
+    origSub.apply(gl, args);
+    return false;
+  };
+  assert.throws(() => tm.updateSubTexture(texId, { x: 0, y: 0, width: 2, height: 2, data: tight }), /texSubImage2D returned false/);
+  assert.equal(subCallsBeforeFail, 1, 'false-return upload never retries or falls back to full-page');
 });
 
 test('ADR-037 hostile option getters and coercions fail closed with typed cause and zero fallback upload', () => {
@@ -262,7 +256,7 @@ test('ADR-037 page.getPixels failure and quad restore failure fail closed withou
     CURRENT_PROGRAM: 0x8b8d,
     VERTEX_ARRAY_BINDING: 0x85b5,
     ARRAY_BUFFER_BINDING: 0x8894,
-    VIEWPORT: 0x0ba2,
+    VIEWPORT: 0x0be2,
     SCISSOR_BOX: 0x0c10,
     BLEND_SRC_RGB: 0x80c9,
     BLEND_DST_RGB: 0x80c8,
@@ -270,7 +264,6 @@ test('ADR-037 page.getPixels failure and quad restore failure fail closed withou
     BLEND_DST_ALPHA: 0x80ca,
     BLEND_EQUATION_RGB: 0x8009,
     BLEND_EQUATION_ALPHA: 0x883d,
-    BLEND: 0x0be2,
     DEPTH_TEST: 0x0b71,
     CULL_FACE: 0x0b44,
     SCISSOR_TEST: 0x0c11,

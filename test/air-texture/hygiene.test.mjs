@@ -31,6 +31,29 @@ test('air-texture runtime source has zero node: imports, DOM globals, eval/new F
   }
 });
 
+const ALLOWED_TEST_BUILTINS = ['node:test', 'node:assert/strict', 'node:fs', 'node:path', 'node:url', 'node:os'];
+
+function staticImportSpecifiers(raw) {
+  const specs = [];
+  const lines = raw.split('\n');
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!/^[ \t]*import(?:\s|$)/.test(lines[i]) || /^[ \t]*import\s*\(/.test(lines[i])) continue;
+    let stmt = lines[i];
+    const bare = /^[ \t]*import\s+(['"])([^'"]+)\1/.exec(stmt);
+    if (bare) {
+      specs.push(bare[2]);
+      continue;
+    }
+    let m = /\bfrom\s+(['"])([^'"]+)\1/.exec(stmt);
+    for (let j = i + 1; !m && j < lines.length && j - i < 40; j += 1) {
+      stmt += '\n' + lines[j];
+      m = /\bfrom\s+(['"])([^'"]+)\1/.exec(stmt);
+    }
+    if (m) specs.push(m[2]);
+  }
+  return specs;
+}
+
 test('air-texture test files avoid third-party top-level imports, eval literals and hardcoded drive paths', () => {
   const files = listMjs(testDir);
   assert.ok(files.length >= 5);
@@ -42,17 +65,13 @@ test('air-texture test files avoid third-party top-level imports, eval literals 
     const forbiddenDeps = new RegExp(['play' + 'wright', 'png' + 'js'].join('|'));
     assert.equal(forbiddenDeps.test(raw), false, `${file} must not reference third-party browser/png packages`);
     assert.equal(/\b[A-Za-z]:[\\/]/.test(raw), false, `${file} must not hardcode drive-letter paths`);
-    for (const m of raw.matchAll(/(?:from|import)\s*['"]([^'"]+)['"]/g)) {
-      const spec = m[1];
+    for (const spec of staticImportSpecifiers(raw)) {
       assert.ok(
         spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('node:'),
         `${file} has disallowed import ${spec}`,
       );
       if (spec.startsWith('node:')) {
-        assert.ok(
-          ['node:test', 'node:assert/strict', 'node:fs', 'node:path', 'node:url', 'node:os'].includes(spec),
-          `${file} imports disallowed builtin ${spec}`,
-        );
+        assert.ok(ALLOWED_TEST_BUILTINS.includes(spec), `${file} imports disallowed builtin ${spec}`);
       }
     }
   }
