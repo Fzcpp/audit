@@ -322,12 +322,7 @@ function wrapBackendError(code, message, details, cause) {
   if (cause && typeof cause.code === 'string' && cause.code.startsWith('ERR_AIR_CANVAS_')) {
     return cause;
   }
-  let causeText = '';
-  try {
-    causeText = cause && cause.message !== undefined ? String(cause.message) : String(cause ?? '');
-  } catch {
-    causeText = '';
-  }
+  const causeText = cause && cause.message !== undefined ? String(cause.message) : String(cause ?? '');
   const fullMessage = causeText ? `${message}: ${causeText.slice(0, 300)}` : message;
   return createCanvasHostError(Error, code, fullMessage, details, cause);
 }

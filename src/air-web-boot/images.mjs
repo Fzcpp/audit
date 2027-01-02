@@ -135,10 +135,15 @@ function legTimeoutMs(value, fallbackMs) {
   if (value === null) return null;
   return positiveTimeoutMs(value);
 }
-function raceLegTimeout(promise, timeoutMs, label, code, url) {
-  if (timeoutMs === null) return promise;
+function raceLegTimeout(leg, timeoutMs, label, code, url) {
+  const startLeg = typeof leg === 'function' ? leg : () => leg;
+  if (timeoutMs === null) {
+    return new Promise((resolve) => {
+      resolve(startLeg());
+    });
+  }
   if (!HOST_GLOBAL || typeof HOST_GLOBAL.setTimeout !== 'function') {
-    throw makeImageError(code, `${label} timer unavailable`, url);
+    return Promise.reject(makeImageError(code, `${label} timer unavailable`, url));
   }
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -160,7 +165,7 @@ function raceLegTimeout(promise, timeoutMs, label, code, url) {
       },
       timeoutMs,
     );
-    Promise.resolve(promise).then(
+    Promise.resolve(startLeg()).then(
       (value) => settle(resolve, value),
       (err) => settle(reject, err),
     );
@@ -439,12 +444,9 @@ export function createDocumentImageLoader(options = {}) {
     if (!canonicalDecoder) {
       return Promise.reject(makeImageError('AIR_WEB_BOOT_IMAGE_DECODE_FAILED', `no image decoder available for ${url}`, url));
     }
-    let raced;
-    try {
-      raced = raceLegTimeout(canonicalDecoder(input, meta), decodeTimeoutMs, 'document image decode', 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED', url);
-    } catch (err) {
-      raced = Promise.reject(err);
-    }
+    const raced = raceLegTimeout(
+      () => canonicalDecoder(input, meta), decodeTimeoutMs, 'document image decode', 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED', url,
+    );
     return raced.then(
       (decoded) => {
         const normalized = normalizeDecodedImage(decoded, meta);
@@ -490,13 +492,8 @@ export function createDocumentImageLoader(options = {}) {
           if (err && err.code === 'AIR_WEB_BOOT_IMAGE_FETCH_FAILED' && err.cause && err.cause.code === 'IMAGE_TIMEOUT') stats.fetchTimeouts += 1;
           throw err instanceof AirWebBootError ? err : makeImageError('AIR_WEB_BOOT_IMAGE_FETCH_FAILED', `image fetch failed for ${resolvedUrl}`, resolvedUrl, err);
         };
-        let fetched;
-        try {
-          fetched = Promise.resolve(fetchFn(resolvedUrl)).then((res) => readResponseBytes(res, resolvedUrl));
-        } catch (err) {
-          fetched = Promise.reject(err);
-        }
-        work = raceLegTimeout(fetched, fetchTimeoutMs, 'document image fetch', 'AIR_WEB_BOOT_IMAGE_FETCH_FAILED', resolvedUrl)
+        const fetchLeg = () => Promise.resolve(fetchFn(resolvedUrl)).then((res) => readResponseBytes(res, resolvedUrl));
+        work = raceLegTimeout(fetchLeg, fetchTimeoutMs, 'document image fetch', 'AIR_WEB_BOOT_IMAGE_FETCH_FAILED', resolvedUrl)
           .then(
             (bytes) => {
               if (!bytes || bytes.byteLength === 0) {
@@ -953,14 +950,9 @@ export function documentImageResource(src, entry, presentation) {
 // `normalizeImageRendering` in air-assembly/image-resources.mjs (which cannot
 // be imported here without a new dependency edge): `pixelated`/`crisp-edges`
 // -> nearest-neighbour, everything else (auto/smooth/unknown/hostile) -> linear.
-// Throws are swallowed to the auto default; never throws.
+// Only primitive strings normalize; non-strings and hostile String subclasses default to auto.
 export function normalizeBootImageRenderingHint(value) {
-  let raw = '';
-  try {
-    raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
-  } catch (err) {
-    raw = '';
-  }
+  const raw = typeof value === 'string' ? String.prototype.toLowerCase.call(String.prototype.trim.call(value)) : '';
   const keyword = raw === 'pixelated' || raw === 'crisp-edges' || raw === 'crisp_edges' || raw === 'smooth' || raw === 'auto'
     ? raw.replace(/_/g, '-')
     : 'auto';

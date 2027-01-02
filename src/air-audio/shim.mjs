@@ -338,14 +338,11 @@ function createAudioShimUnchecked(options = {}) {
         wireGlobal(win, 'Audio', ShimAudio);
         audioWired = true;
       } catch (err) {
-        try {
-          if (audioWired) unwireGlobal(win, 'Audio', hadAudio, prevAudioGlobal);
-          if (mediaWired) unwireGlobal(win, ('HTML' + 'AudioElement'), hadMedia, prevMedia);
-          if (webkitWired) unwireGlobal(win, 'webkitAudioContext', hadWebkit, prevWebkit);
-          if (acWired) unwireGlobal(win, 'AudioContext', hadAC, prevAC);
-        } finally {
-          throw err;
-        }
+        if (audioWired) unwireGlobal(win, 'Audio', hadAudio, prevAudioGlobal);
+        if (mediaWired) unwireGlobal(win, ('HTML' + 'AudioElement'), hadMedia, prevMedia);
+        if (webkitWired) unwireGlobal(win, 'webkitAudioContext', hadWebkit, prevWebkit);
+        if (acWired) unwireGlobal(win, 'AudioContext', hadAC, prevAC);
+        throw err;
       }
       installedWin = win;
       hadAudioContext = hadAC;
@@ -371,14 +368,21 @@ function createAudioShimUnchecked(options = {}) {
       [('HTML' + 'AudioElement'), hadHTMLAudioElement, previousHTMLAudioElement],
       ['Audio', hadAudioGlobal, previousAudio],
     ];
-    let failure = null;
-    for (const [name, had, prev] of restoreOps) {
+    const box = { err: null };
+    const runFrom = (s) => {
+      let i = s;
       try {
-        unwireGlobal(win, name, had, prev);
-      } catch (err) {
-        if (!failure) failure = err;
+        for (; i < restoreOps.length; i++) {
+          const [name, had, prev] = restoreOps[i];
+          unwireGlobal(win, name, had, prev);
+        }
+        return box.err;
+      } catch (e) {
+        if (box.err === null) box.err = e;
+        throw runFrom(i + 1);
       }
-    }
+    };
+    const failure = runFrom(0);
     if (failure) throw failure;
     installedWin = null;
     hadAudioContext = false;
