@@ -231,32 +231,12 @@ const OWN = Object.prototype.hasOwnProperty;
 // Bitmask validation / parsing
 // ---------------------------------------------------------------------------
 
-function safeIsArray(value) {
-  try {
-    return Array.isArray(value);
-  } catch {
-    return false;
-  }
-}
-
 function describeValue(value) {
   if (value === null) return 'null';
   if (typeof value === 'number') return `number ${String(value)}`;
   if (typeof value === 'bigint') return `bigint ${String(value)}`;
-  if (safeIsArray(value)) return 'array';
+  if (typeof value === 'object' && Array.isArray(value)) return 'array';
   return typeof value;
-}
-
-function errorMessage(err) {
-  try {
-    return err && err.message ? err.message : String(err);
-  } catch {
-    try {
-      return String(err);
-    } catch {
-      return 'unprintable error';
-    }
-  }
 }
 
 /**
@@ -268,7 +248,7 @@ function readProperty(obj, key, label, code) {
     return obj[key];
   } catch (err) {
     throw new CapabilityRouterError(
-      `${label}: reading property ${JSON.stringify(key)} threw: ${errorMessage(err)}`,
+      `${label}: reading property ${JSON.stringify(key)} threw`,
       code,
       { cause: err },
     );
@@ -283,7 +263,7 @@ function isPlainObject(value) {
     return proto === Object.prototype || proto === null;
   } catch (err) {
     throw new CapabilityRouterError(
-      `options probe threw: ${errorMessage(err)}`,
+      'options probe threw',
       CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
       { cause: err },
     );
@@ -308,7 +288,7 @@ function readOwnProperty(obj, key, label, code) {
     has = OWN.call(obj, key);
   } catch (err) {
     throw new CapabilityRouterError(
-      `${label}: reading property ${JSON.stringify(key)} threw: ${errorMessage(err)}`,
+      `${label}: reading property ${JSON.stringify(key)} threw`,
       code,
       { cause: err },
     );
@@ -318,7 +298,7 @@ function readOwnProperty(obj, key, label, code) {
 
 function profileFromOptions(options, label = 'options') {
   if (options === undefined || options === null) return resolveCapabilityProfile(5);
-  if (typeof options !== 'object' || safeIsArray(options)) {
+  if (typeof options !== 'object' || Array.isArray(options)) {
     throw new CapabilityRouterError(
       `${label} must be an object`,
       CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
@@ -368,14 +348,23 @@ export function validateCapabilities(value, options = {}) {
   return mask;
 }
 
-/** Non-throwing twin of {@link validateCapabilities}. */
+/**
+ * Non-throwing predicate for a candidate mask and profile option. Invalid
+ * masks / non-ABI-5 `options.abi` values return `false` without throwing;
+ * hostile getters on `options` propagate their thrown error (never swallowed).
+ */
 export function isValidCapabilities(value, options = {}) {
-  try {
-    validateCapabilities(value, options);
-    return true;
-  } catch {
-    return false;
+  if (options !== undefined && options !== null) {
+    if (typeof options !== 'object' || Array.isArray(options)) return false;
+    const abi = OWN.call(options, 'abi') ? options.abi : undefined;
+    if (abi !== undefined && abi !== null && abi !== 5) return false;
   }
+  return typeof value === 'number'
+    && Number.isInteger(value)
+    && value >= 0
+    && value <= 0xffffffff
+    && (value & CORE_CAP_V5.RESERVED) === 0
+    && ((value & ~CORE_KNOWN_MASK_V5) >>> 0) === 0;
 }
 
 /**
@@ -413,7 +402,7 @@ export function readCapabilitiesFromExports(exportsObj, options = {}) {
     raw = fn.call(exportsObj);
   } catch (err) {
     throw new CapabilityRouterError(
-      `air_core_capabilities() threw: ${errorMessage(err)}`,
+      'air_core_capabilities() threw',
       CAPABILITY_ROUTER_ERROR.CAPABILITIES_UNAVAILABLE,
       { cause: err },
     );
@@ -567,7 +556,7 @@ function normalizeMode(value, label) {
 
 function normalizeTables(value, label, profile = CORE_CAPABILITY_PROFILES[5]) {
   if (value === undefined || value === null) return Object.freeze({});
-  if (typeof value !== 'object' || safeIsArray(value)) {
+  if (typeof value !== 'object' || Array.isArray(value)) {
     throw new CapabilityRouterError(
       `${label} must be an object mapping namespace -> table`,
       CAPABILITY_ROUTER_ERROR.INVALID_TABLES,
@@ -579,7 +568,7 @@ function normalizeTables(value, label, profile = CORE_CAPABILITY_PROFILES[5]) {
     keys = Object.keys(value);
   } catch (err) {
     throw new CapabilityRouterError(
-      `${label}: enumerating namespaces threw: ${errorMessage(err)}`,
+      `${label}: enumerating namespaces threw`,
       CAPABILITY_ROUTER_ERROR.INVALID_TABLES,
       { cause: err },
     );
