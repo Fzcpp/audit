@@ -1087,19 +1087,62 @@ export function planBackdropDrawSegments(plan, options = undefined) {
 // full-plan indices the same way). A filter item smuggled into `drawItems`
 // (hand-built segment) is moved to `filterItems` here so it can never reach
 // the renderer pack either.
+function remapSegmentListIndices(list, key, ordinalLut, ordinalBase, ordinalSpan, localOrdinal) {
+  if (!Array.isArray(list)) return list;
+  const out = [];
+  if (ordinalLut !== null) {
+    const lut = ordinalLut;
+    const base = ordinalBase;
+    const span = ordinalSpan;
+    for (let k = 0, len = list.length; k < len; k += 1) {
+      const entry = list[k];
+      if (!entry || typeof entry !== 'object') continue;
+      const idx = entry[key];
+      if (!Number.isInteger(idx)) continue;
+      const off = idx - base;
+      if (off < 0 || off >= span) continue;
+      const mapped = lut[off];
+      if (mapped < 0) continue;
+      const copy = { ...entry };
+      copy[key] = mapped;
+      out.push(copy);
+    }
+  } else {
+    for (let k = 0, len = list.length; k < len; k += 1) {
+      const entry = list[k];
+      if (!entry || typeof entry !== 'object') continue;
+      const idx = entry[key];
+      if (!Number.isInteger(idx)) continue;
+      const mapped = localOrdinal.get(idx);
+      if (mapped === undefined) continue;
+      const copy = { ...entry };
+      copy[key] = mapped;
+      out.push(copy);
+    }
+  }
+  return out;
+}
+
 export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
   if (!plan || typeof plan !== 'object' || !segment || !Array.isArray(segment.drawItems)) return null;
   // Defensive (M851 r2): filter items in drawItems degrade to filterItems;
   // group boundary markers (M1474) are never draw items either.
-  const smuggledFilters = [];
-  const effectiveDrawItems = [];
-  for (const entry of segment.drawItems) {
+  const drawItems = [];
+  const fullIndices = [];
+  let smuggledFilters = null;
+  const segDrawItems = segment.drawItems;
+  for (let i = 0, len = segDrawItems.length; i < len; i += 1) {
+    const entry = segDrawItems[i];
     if (!entry) continue;
-    if (isFilterRenderItem(entry.item)) smuggledFilters.push(entry);
-    else if (isGroupRenderItem(entry.item)) continue;
-    else effectiveDrawItems.push(entry);
+    if (isFilterRenderItem(entry.item)) {
+      if (smuggledFilters === null) smuggledFilters = [];
+      smuggledFilters.push(entry);
+    } else if (isGroupRenderItem(entry.item)) continue;
+    else {
+      drawItems.push(entry.item);
+      fullIndices.push(entry.fullIndex);
+    }
   }
-  const drawItems = effectiveDrawItems.map((d) => d.item);
   // Segment-local ordinal lookup: dense Int32Array table for ordinary plan-index
   // ranges (the common case), falling back to a Map for sparse/huge fullIndex
   // values or non-integer ordinals. Both paths resolve identical ordinals.
@@ -1110,8 +1153,9 @@ export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
   let minOrdinal = Infinity;
   let maxOrdinal = -Infinity;
   let allIntegral = true;
-  for (let i = 0; i < effectiveDrawItems.length; i += 1) {
-    const fi = effectiveDrawItems[i].fullIndex;
+  const drawCount = drawItems.length;
+  for (let i = 0; i < drawCount; i += 1) {
+    const fi = fullIndices[i];
     if (!Number.isInteger(fi)) { allIntegral = false; break; }
     if (fi < minOrdinal) minOrdinal = fi;
     if (fi > maxOrdinal) maxOrdinal = fi;
@@ -1120,82 +1164,63 @@ export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
   // (max 8x slack, capped at 1M entries) so adversarial sparse ordinal ranges
   // never allocate a giant table; sparse ranges take the Map path.
   const span = maxOrdinal - minOrdinal + 1;
-  if (allIntegral && effectiveDrawItems.length > 0 && maxOrdinal >= minOrdinal
-    && span <= 1048576 && span <= effectiveDrawItems.length * 8) {
+  let pageSet = null;
+  if (drawCount > 0) pageSet = new Set();
+  if (allIntegral && drawCount > 0 && maxOrdinal >= minOrdinal
+    && span <= 1048576 && span <= drawCount * 8) {
     ordinalBase = minOrdinal;
     ordinalSpan = span;
     ordinalLut = new Int32Array(ordinalSpan).fill(-1);
-    for (let i = 0; i < effectiveDrawItems.length; i += 1) ordinalLut[effectiveDrawItems[i].fullIndex - ordinalBase] = i;
+    for (let i = 0; i < drawCount; i += 1) ordinalLut[fullIndices[i] - ordinalBase] = i;
   } else {
     localOrdinal = new Map();
-    for (let i = 0; i < effectiveDrawItems.length; i += 1) {
-      localOrdinal.set(effectiveDrawItems[i].fullIndex, i);
+    for (let i = 0; i < drawCount; i += 1) {
+      localOrdinal.set(fullIndices[i], i);
     }
   }
-  const remapLocal = (index) => {
-    if (!Number.isInteger(index)) return -1;
-    if (ordinalLut !== null) {
-      const off = index - ordinalBase;
-      return off >= 0 && off < ordinalSpan ? ordinalLut[off] : -1;
-    }
-    const mapped = localOrdinal.get(index);
-    return mapped === undefined ? -1 : mapped;
-  };
-  const remapList = (list, key) => {
-    if (!Array.isArray(list)) return list;
-    const out = new Array(list.length);
-    let n = 0;
-    if (ordinalLut !== null) {
-      const lut = ordinalLut;
-      const base = ordinalBase;
-      const span = ordinalSpan;
-      for (let k = 0; k < list.length; k += 1) {
-        const entry = list[k];
-        if (!entry || typeof entry !== 'object') continue;
-        const idx = entry[key];
-        if (!Number.isInteger(idx)) continue;
-        const off = idx - base;
-        if (off < 0 || off >= span) continue;
-        const mapped = lut[off];
-        if (mapped < 0) continue;
-        const copy = { ...entry };
-        copy[key] = mapped;
-        out[n++] = copy;
-      }
-    } else {
-      for (let k = 0; k < list.length; k += 1) {
-        const entry = list[k];
-        if (!entry || typeof entry !== 'object') continue;
-        const idx = entry[key];
-        if (!Number.isInteger(idx)) continue;
-        const mapped = localOrdinal.get(idx);
-        if (mapped === undefined) continue;
-        const copy = { ...entry };
-        copy[key] = mapped;
-        out[n++] = copy;
-      }
-    }
-    out.length = n;
-    return out;
-  };
-  const boxes = remapList(plan.boxes, 'itemIndex');
-  const textRuns = remapList(plan.textRuns, 'instanceIndex');
-  const images = remapList(plan.images, 'itemIndex');
+  for (let i = 0; i < drawCount; i += 1) {
+    const item = drawItems[i];
+    pageSet.add(item && Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0);
+  }
+  const boxes = remapSegmentListIndices(plan.boxes, 'itemIndex', ordinalLut, ordinalBase, ordinalSpan, localOrdinal);
+  const textRuns = remapSegmentListIndices(plan.textRuns, 'instanceIndex', ordinalLut, ordinalBase, ordinalSpan, localOrdinal);
+  const images = remapSegmentListIndices(plan.images, 'itemIndex', ordinalLut, ordinalBase, ordinalSpan, localOrdinal);
   let backgroundLayers = plan.backgroundLayers;
   if (Array.isArray(plan.backgroundLayers)) {
     backgroundLayers = [];
-    for (const entry of plan.backgroundLayers) {
+    const srcBackgroundLayers = plan.backgroundLayers;
+    for (let e = 0, eLen = srcBackgroundLayers.length; e < eLen; e += 1) {
+      const entry = srcBackgroundLayers[e];
       if (!entry || typeof entry !== 'object' || !Array.isArray(entry.layers)) continue;
       const layers = [];
-      for (const layer of entry.layers) {
-        if (!layer || typeof layer !== 'object' || !Number.isInteger(layer.itemIndex)) continue;
-        const mapped = remapLocal(layer.itemIndex);
+      const srcLayers = entry.layers;
+      for (let l = 0, lLen = srcLayers.length; l < lLen; l += 1) {
+        const layer = srcLayers[l];
+        if (!layer || typeof layer !== 'object') continue;
+        const layerIdx = layer.itemIndex;
+        if (!Number.isInteger(layerIdx)) continue;
+        let mapped;
+        if (ordinalLut !== null) {
+          const off = layerIdx - ordinalBase;
+          mapped = off >= 0 && off < ordinalSpan ? ordinalLut[off] : -1;
+        } else {
+          const m = localOrdinal.get(layerIdx);
+          mapped = m === undefined ? -1 : m;
+        }
         if (mapped >= 0) layers.push({ ...layer, itemIndex: mapped });
       }
       if (layers.length === 0) continue;
       const mappedEntry = { ...entry, layers };
       if (Number.isInteger(entry.itemIndex)) {
-        const mapped = remapLocal(entry.itemIndex);
+        const entryIdx = entry.itemIndex;
+        let mapped;
+        if (ordinalLut !== null) {
+          const off = entryIdx - ordinalBase;
+          mapped = off >= 0 && off < ordinalSpan ? ordinalLut[off] : -1;
+        } else {
+          const m = localOrdinal.get(entryIdx);
+          mapped = m === undefined ? -1 : m;
+        }
         if (mapped >= 0) mappedEntry.itemIndex = mapped;
         else delete mappedEntry.itemIndex;
       }
@@ -1208,24 +1233,29 @@ export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
   // M851 r2 (P1-A): segment filters mirror — this segment's filter items at
   // FULL-PLAN itemIndex, like backdropBlurs, from the segment's filterItems
   // plus any filter item smuggled into drawItems above.
-  const segmentFilterByIndex = new Map();
-  const addSegmentFilter = (entry) => {
-    if (!entry || typeof entry !== 'object' || !Number.isInteger(entry.itemIndex)) return;
-    segmentFilterByIndex.set(entry.itemIndex, entry);
-  };
+  let segmentFilterByIndex = null;
   if (Array.isArray(segment.filterItems)) {
-    for (const f of segment.filterItems) {
-      addSegmentFilter(f && f.item ? { ...f.item, itemIndex: f.itemIndex } : f);
+    const srcFilters = segment.filterItems;
+    for (let i = 0, len = srcFilters.length; i < len; i += 1) {
+      const f = srcFilters[i];
+      const cand = f && f.item ? { ...f.item, itemIndex: f.itemIndex } : f;
+      if (!cand || typeof cand !== 'object' || !Number.isInteger(cand.itemIndex)) continue;
+      if (segmentFilterByIndex === null) segmentFilterByIndex = new Map();
+      segmentFilterByIndex.set(cand.itemIndex, cand);
     }
   }
-  for (const entry of smuggledFilters) {
-    addSegmentFilter({ ...entry.item, itemIndex: entry.fullIndex });
+  if (smuggledFilters !== null) {
+    for (let i = 0, len = smuggledFilters.length; i < len; i += 1) {
+      const entry = smuggledFilters[i];
+      const cand = { ...entry.item, itemIndex: entry.fullIndex };
+      if (!Number.isInteger(cand.itemIndex)) continue;
+      if (segmentFilterByIndex === null) segmentFilterByIndex = new Map();
+      segmentFilterByIndex.set(cand.itemIndex, cand);
+    }
   }
-  const segmentFilters = [...segmentFilterByIndex.values()].sort((a, b) => a.itemIndex - b.itemIndex);
-  const pageSet = new Set();
-  for (const item of drawItems) {
-    pageSet.add(item && Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0);
-  }
+  const segmentFilters = segmentFilterByIndex === null
+    ? []
+    : [...segmentFilterByIndex.values()].sort((a, b) => a.itemIndex - b.itemIndex);
   const view = {
     ...plan,
     items: drawItems,
@@ -1233,10 +1263,10 @@ export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
     textRuns,
     images,
     backgroundLayers,
-    itemCount: drawItems.length,
+    itemCount: drawCount,
     backdropBlurs: segmentBackdropBlurs,
     ...(Array.isArray(plan.filters) || segmentFilters.length > 0 ? { filters: segmentFilters } : {}),
-    texturePages: [...pageSet].sort((a, b) => a - b),
+    texturePages: pageSet === null ? [] : [...pageSet].sort((a, b) => a - b),
     gradTable: plan.gradTable,
   };
   delete view.batches;
@@ -6356,7 +6386,7 @@ export function createAirRuntime(deps) {
       const seenMap = textScanSeenMap;
       const textSeenMap = textScanTextSeenMap;
       const stack = textScanStack;
-      stack.push(root);
+      stack[0] = root;
       let top = 1;
       let guard = 0;
       let hasDuplicateTextRefs = false;
@@ -6365,8 +6395,10 @@ export function createAirRuntime(deps) {
         const node = stack[--top];
         if (!node || typeof node !== 'object') continue;
         if (node.nodeType === 3 || node.tagName === '#TEXT' || node.tagName === '#TEXT_NODE') {
-          if (textSeenMap.get(node) === generation) hasDuplicateTextRefs = true;
-          else textSeenMap.set(node, generation);
+          if (!hasDuplicateTextRefs) {
+            if (textSeenMap.get(node) === generation) hasDuplicateTextRefs = true;
+            else textSeenMap.set(node, generation);
+          }
           entries[out] = node;
           entries[out + 1] = nodeTextContent(node);
           out += 2;
@@ -6384,7 +6416,7 @@ export function createAirRuntime(deps) {
       handedOff = true;
       return entries;
     } finally {
-      textScanStack.length = 0;
+      for (let i = 0, n = textScanStack.length; i < n; i += 1) textScanStack[i] = null;
       textScanInFlight = false;
       if (!handedOff) {
         if (slot !== -1) {
