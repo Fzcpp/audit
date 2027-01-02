@@ -385,7 +385,18 @@ struct BucketIndex {
     id_buckets: HashMap<String, Vec<u32>>,
     class_buckets: HashMap<String, Vec<u32>>,
     type_buckets: HashMap<String, Vec<u32>>,
+    type_keys: Vec<String>,
+    type_hash_map: HashMap<u64, Vec<u32>>,
     universal: Vec<u32>,
+}
+
+fn fnv1a_hash_bytes(bytes: impl Iterator<Item = u8>) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 impl BucketIndex {
@@ -441,37 +452,86 @@ impl BucketIndex {
         self.universal.push(entry_id);
     }
 
+    fn finalize_type_lookup(&mut self) {
+        self.type_keys = self.type_buckets.keys().cloned().collect();
+        self.type_keys.sort_unstable();
+        self.type_hash_map.clear();
+        for (k, key) in self.type_keys.iter().enumerate() {
+            let hash = fnv1a_hash_bytes(key.bytes());
+            self.type_hash_map.entry(hash).or_default().push(k as u32);
+        }
+    }
+
     fn candidates(&self, tree: &Tree, node_index: u32) -> Vec<u32> {
+        let mut v = Vec::with_capacity(32);
+        self.candidates_into(tree, node_index, &mut v);
+        v
+    }
+
+    fn candidates_into(&self, tree: &Tree, node_index: u32, out: &mut Vec<u32>) {
         let node = &tree.nodes[node_index as usize];
-        let mut out: Vec<u32> = Vec::new();
-        if let Some(id) = node_id(tree, node_index) {
-            if let Some(list) = self.id_buckets.get(&id) {
+        out.clear();
+        if let Some(id) = node_id_ref(tree, node_index) {
+            if let Some(list) = self.id_buckets.get(id) {
                 out.extend_from_slice(list);
             }
         }
         for class in &node.classes {
-            if let Some(list) = self.class_buckets.get(class) {
+            if let Some(list) = self.class_buckets.get(class.as_str()) {
                 out.extend_from_slice(list);
             }
         }
-        let tag = node.tag.to_uppercase();
-        if let Some(list) = self.type_buckets.get(&tag) {
-            out.extend_from_slice(list);
+        if node.tag.is_ascii() {
+            if !self.type_hash_map.is_empty() {
+                let hash = fnv1a_hash_bytes(node.tag.bytes().map(|b| b.to_ascii_uppercase()));
+                if let Some(indices) = self.type_hash_map.get(&hash) {
+                    for &k in indices {
+                        let key = &self.type_keys[k as usize];
+                        if node.tag.bytes().map(|b| b.to_ascii_uppercase()).eq(key.bytes()) {
+                            if let Some(list) = self.type_buckets.get(key) {
+                                out.extend_from_slice(list);
+                            }
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let tag = node.tag.to_ascii_uppercase();
+                if let Some(list) = self.type_buckets.get(&tag) {
+                    out.extend_from_slice(list);
+                }
+            }
+        } else {
+            let tag = node.tag.to_uppercase();
+            if let Some(list) = self.type_buckets.get(&tag) {
+                out.extend_from_slice(list);
+            }
         }
         out.extend_from_slice(&self.universal);
         out.sort_unstable();
         out.dedup();
-        out
     }
 
     /// One entry per rule (best specificity of the matching complexes) that
     /// may match `node_index`, in rule order.
     fn matching(&self, table: &RuleTable, tree: &Tree, node_index: u32, env: &MediaEnv) -> Vec<(u32, Spec)> {
-        let candidates = self.candidates(tree, node_index);
+        let mut cand_scratch = Vec::with_capacity(32);
+        self.matching_with_scratch(table, tree, node_index, env, &mut cand_scratch)
+    }
+
+    fn matching_with_scratch(
+        &self,
+        table: &RuleTable,
+        tree: &Tree,
+        node_index: u32,
+        env: &MediaEnv,
+        cand_scratch: &mut Vec<u32>,
+    ) -> Vec<(u32, Spec)> {
+        self.candidates_into(tree, node_index, cand_scratch);
         let mut out: Vec<(u32, Spec)> = Vec::with_capacity(8);
         let mut current_rule: Option<u32> = None;
         let mut best: Option<Spec> = None;
-        for entry_id in candidates {
+        for &entry_id in cand_scratch.iter() {
             let entry = &self.entries[entry_id as usize];
             if current_rule != Some(entry.rule_index) {
                 if let (Some(rule_index), Some(spec)) = (current_rule, best) {
@@ -549,17 +609,33 @@ impl SelectorIndex {
                 }
             }
         }
+        index.elements.finalize_type_lookup();
+        for bucket in index.pseudos.values_mut() {
+            bucket.finalize_type_lookup();
+        }
         index
     }
 
     /// Element rules matching `node_index` (pseudo-element complexes are
     /// skipped, exactly like JS `collectMatchingDeclarations`).
     pub fn matching_rules(&self, table: &RuleTable, tree: &Tree, node_index: u32, env: &MediaEnv) -> Vec<(u32, Spec)> {
+        let mut cand_scratch = Vec::with_capacity(32);
+        self.matching_rules_with_scratch(table, tree, node_index, env, &mut cand_scratch)
+    }
+
+    pub(crate) fn matching_rules_with_scratch(
+        &self,
+        table: &RuleTable,
+        tree: &Tree,
+        node_index: u32,
+        env: &MediaEnv,
+        scratch: &mut Vec<u32>,
+    ) -> Vec<(u32, Spec)> {
         let node = &tree.nodes[node_index as usize];
         if !node.is_element() {
             return Vec::new();
         }
-        self.elements.matching(table, tree, node_index, env)
+        self.elements.matching_with_scratch(table, tree, node_index, env, scratch)
     }
 
     /// Pseudo-element rules for `pseudo_name` matching the originating
@@ -574,23 +650,40 @@ impl SelectorIndex {
         pseudo_name: &str,
         env: &MediaEnv,
     ) -> Vec<(u32, Spec)> {
+        let mut cand_scratch = Vec::with_capacity(32);
+        self.matching_pseudo_rules_with_scratch(table, tree, origin_index, pseudo_name, env, &mut cand_scratch)
+    }
+
+    pub(crate) fn matching_pseudo_rules_with_scratch(
+        &self,
+        table: &RuleTable,
+        tree: &Tree,
+        origin_index: u32,
+        pseudo_name: &str,
+        env: &MediaEnv,
+        scratch: &mut Vec<u32>,
+    ) -> Vec<(u32, Spec)> {
         let node = &tree.nodes[origin_index as usize];
         if !node.is_element() {
             return Vec::new();
         }
         match self.pseudos.get(pseudo_name) {
-            Some(bucket) => bucket.matching(table, tree, origin_index, env),
+            Some(bucket) => bucket.matching_with_scratch(table, tree, origin_index, env, scratch),
             None => Vec::new(),
         }
     }
 }
 
-pub fn node_id(tree: &Tree, node_index: u32) -> Option<String> {
+fn node_id_ref<'a>(tree: &'a Tree, node_index: u32) -> Option<&'a str> {
     let node = &tree.nodes[node_index as usize];
     if !node.id.is_empty() {
-        return Some(node.id.clone());
+        return Some(node.id.as_str());
     }
-    node.attr("id").map(|s| s.to_string())
+    node.attr("id")
+}
+
+pub fn node_id(tree: &Tree, node_index: u32) -> Option<String> {
+    node_id_ref(tree, node_index).map(|s| s.to_string())
 }
 
 fn get_attribute_ref<'a>(tree: &'a Tree, node_index: u32, name: &str) -> Option<&'a str> {
@@ -2594,5 +2687,383 @@ mod tests {
                 "get_attribute_ref mismatch at case {i}"
             );
         }
+    }
+
+    fn mk_class(name: &str, spec: [u32; 3]) -> Vec<u8> {
+        let mut s = Vec::new();
+        simple_class(&mut s, name, spec);
+        s
+    }
+
+    fn mk_attr(name: &str, value: &str, spec: [u32; 3]) -> Vec<u8> {
+        let mut s = Vec::new();
+        simple_attr(&mut s, name, 1, Some(value), false, spec);
+        s
+    }
+
+    fn mk_type(name: &str, spec: [u32; 3]) -> Vec<u8> {
+        let mut s = Vec::new();
+        s.push(4);
+        enc_spec(&mut s, spec);
+        enc_str(&mut s, name);
+        s
+    }
+
+    fn mk_id(name: &str, spec: [u32; 3]) -> Vec<u8> {
+        let mut s = Vec::new();
+        s.push(6);
+        enc_spec(&mut s, spec);
+        enc_str(&mut s, name);
+        s
+    }
+
+    fn mk_univ(spec: [u32; 3]) -> Vec<u8> {
+        let mut s = Vec::new();
+        s.push(5);
+        enc_spec(&mut s, spec);
+        s
+    }
+
+    fn mk_compound(simples: &[Vec<u8>], pseudo: Option<&str>, spec: [u32; 3]) -> Vec<u8> {
+        let mut w = Vec::new();
+        w.push(3);
+        enc_spec(&mut w, spec);
+        match pseudo {
+            Some(p) => {
+                w.push(1);
+                enc_str(&mut w, p);
+            }
+            None => w.push(0),
+        }
+        w.extend_from_slice(&(simples.len() as u32).to_le_bytes());
+        for s in simples {
+            w.extend_from_slice(s);
+        }
+        w
+    }
+
+    fn mk_complex(
+        compounds: &[Vec<u8>],
+        combinators: &[u8],
+        pseudo: Option<&str>,
+        spec: [u32; 3],
+    ) -> Vec<u8> {
+        let mut w = Vec::new();
+        w.push(2);
+        enc_spec(&mut w, spec);
+        match pseudo {
+            Some(p) => {
+                w.push(1);
+                enc_str(&mut w, p);
+            }
+            None => w.push(0),
+        }
+        w.extend_from_slice(&(compounds.len() as u32).to_le_bytes());
+        for c in compounds {
+            w.extend_from_slice(c);
+        }
+        w.extend_from_slice(&(combinators.len() as u32).to_le_bytes());
+        for c in combinators {
+            w.push(*c);
+        }
+        w
+    }
+
+    fn baseline_candidates(bucket: &BucketIndex, tree: &Tree, node_index: u32) -> Vec<u32> {
+        let node = &tree.nodes[node_index as usize];
+        let mut out: Vec<u32> = Vec::new();
+        if let Some(id) = node_id(tree, node_index) {
+            if let Some(list) = bucket.id_buckets.get(&id) {
+                out.extend_from_slice(list);
+            }
+        }
+        for class in &node.classes {
+            if let Some(list) = bucket.class_buckets.get(class) {
+                out.extend_from_slice(list);
+            }
+        }
+        let tag = node.tag.to_uppercase();
+        if let Some(list) = bucket.type_buckets.get(&tag) {
+            out.extend_from_slice(list);
+        }
+        out.extend_from_slice(&bucket.universal);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn baseline_matching(
+        bucket: &BucketIndex,
+        table: &RuleTable,
+        tree: &Tree,
+        node_index: u32,
+        env: &MediaEnv,
+    ) -> Vec<(u32, Spec)> {
+        let candidates = baseline_candidates(bucket, tree, node_index);
+        let mut out: Vec<(u32, Spec)> = Vec::with_capacity(8);
+        let mut current_rule: Option<u32> = None;
+        let mut best: Option<Spec> = None;
+        for entry_id in candidates {
+            let entry = &bucket.entries[entry_id as usize];
+            if current_rule != Some(entry.rule_index) {
+                if let (Some(rule_index), Some(spec)) = (current_rule, best) {
+                    out.push((rule_index, spec));
+                }
+                current_rule = Some(entry.rule_index);
+                best = None;
+            }
+            let rule = &table.rules[entry.rule_index as usize];
+            if !media_matches(table, &rule.media, env) {
+                continue;
+            }
+            if !match_complex(table, tree, entry.complex, node_index) {
+                continue;
+            }
+            let spec = entry.spec;
+            best = Some(match best {
+                Some(prev) => {
+                    if compare_spec(spec, prev) == std::cmp::Ordering::Greater {
+                        spec
+                    } else {
+                        prev
+                    }
+                }
+                None => spec,
+            });
+        }
+        if let (Some(rule_index), Some(spec)) = (current_rule, best) {
+            out.push((rule_index, spec));
+        }
+        out
+    }
+
+    #[test]
+    fn candidate_scratch_and_zero_alloc_lookups_match_baseline() {
+        let tags = ["div", "DIV", "DiV", "span", "SPAN", "svg", "SVG", "html", "HTML", "section", "É", "é", "ß"];
+        let ids = ["item-0", "item-1", "item-7", "main", "row-3", "卡片", ""];
+        let classes = ["a", "b", "card", "item", "first", "last", "café", "中文", "x"];
+
+        let mut rules = Vec::new();
+        for i in 0..500u32 {
+            let t = tags[(i as usize * 5) % tags.len()];
+            let id = ids[(i as usize * 3) % ids.len()];
+            let c1 = classes[(i as usize * 7) % classes.len()];
+            let c2 = classes[(i as usize * 11 + 3) % classes.len()];
+            let spec = [i % 3, (i % 5) + 1, (i % 7)];
+            let leaf = match i % 10 {
+                0 if !id.is_empty() => mk_compound(
+                    &[mk_id(id, [1, 0, 0]), mk_class(c1, [0, 1, 0])],
+                    None,
+                    [1, 1, 0],
+                ),
+                1 => mk_compound(
+                    &[
+                        mk_type(t, [0, 0, 1]),
+                        mk_class(c1, [0, 1, 0]),
+                        mk_class(c2, [0, 1, 0]),
+                    ],
+                    None,
+                    [0, 2, 1],
+                ),
+                2 => mk_compound(&[mk_type(t, [0, 0, 1])], None, [0, 0, 1]),
+                3 => mk_compound(&[mk_univ([0, 0, 0])], None, [0, 0, 0]),
+                4 => mk_compound(
+                    &[
+                        mk_class(c1, [0, 1, 0]),
+                        mk_class(c2, [0, 1, 0]),
+                        mk_attr("data-kind", "row", [0, 1, 0]),
+                    ],
+                    None,
+                    [0, 3, 0],
+                ),
+                5 => {
+                    let pseudo = if i % 2 == 0 { "::before" } else { "::after" };
+                    let cx = mk_complex(
+                        &[mk_compound(
+                            &[mk_type(t, [0, 0, 1]), mk_class(c1, [0, 1, 0])],
+                            Some(pseudo),
+                            spec,
+                        )],
+                        &[],
+                        Some(pseudo),
+                        spec,
+                    );
+                    rules.push(rule_bytes(&[cx], spec, i as f64));
+                    continue;
+                }
+                6 => {
+                    let pseudo = if i % 3 == 0 { "::before" } else { "::after" };
+                    let cx = mk_complex(
+                        &[mk_compound(
+                            &[mk_univ([0, 0, 0])],
+                            Some(pseudo),
+                            spec,
+                        )],
+                        &[],
+                        Some(pseudo),
+                        spec,
+                    );
+                    rules.push(rule_bytes(&[cx], spec, i as f64));
+                    continue;
+                }
+                _ => mk_compound(&[mk_class(c1, [0, 1, 0]), mk_class(c2, [0, 1, 0])], None, [0, 2, 0]),
+            };
+            let anc = mk_compound(
+                &[mk_type(tags[(i as usize * 3 + 1) % tags.len()], [0, 0, 1]), mk_class("wrap", [0, 1, 0])],
+                None,
+                [0, 1, 1],
+            );
+            let comb = match i % 4 {
+                0 => 0u8,
+                1 => 1u8,
+                2 => 2u8,
+                _ => 3u8,
+            };
+            let cx = if i % 3 == 0 {
+                mk_complex(&[anc, leaf], &[comb], None, spec)
+            } else if i % 7 == 0 {
+                let cx2 = mk_complex(
+                    &[anc, mk_compound(&[mk_class(c2, [0, 1, 0])], None, [0, 1, 0])],
+                    &[1],
+                    None,
+                    [0, 2, 1],
+                );
+                rules.push(rule_bytes(&[cx2], spec, i as f64 + 0.5));
+                mk_complex(&[leaf], &[], None, spec)
+            } else {
+                mk_complex(&[leaf], &[], None, spec)
+            };
+            rules.push(rule_bytes(&[cx], spec, i as f64));
+        }
+        let table = table_from_rules(&rules);
+        let index = SelectorIndex::build(&table);
+        assert_eq!(index.elements.type_keys.len(), index.elements.type_buckets.len());
+
+        let mut owned_nodes: Vec<(i32, u8, u32, u32, String, String, String, Vec<(String, String)>, Vec<(String, String, bool)>)> =
+            vec![(-1, KIND_DOCUMENT, 0, 0, "#document".into(), String::new(), String::new(), vec![], vec![])];
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        let mut rand = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for i in 0..2000u32 {
+            let parent = if i < 8 {
+                0i32
+            } else {
+                let r = rand() as usize % (i as usize);
+                (r.max(1)) as i32
+            };
+            let tag = tags[(rand() as usize) % tags.len()].to_string();
+            let id = ids[(rand() as usize) % ids.len()].to_string();
+            let mut cls_list: Vec<String> = Vec::new();
+            for _ in 0..(rand() % 4) {
+                cls_list.push(classes[(rand() as usize) % classes.len()].to_string());
+            }
+            if i % 5 == 0 {
+                cls_list.push(cls_list.first().cloned().unwrap_or_else(|| "a".into()));
+            }
+            let cls = cls_list.join(" ");
+            let mut attrs: Vec<(String, String)> = vec![("data-kind".into(), if i % 3 == 0 { "row".into() } else { "col".into() })];
+            if i % 4 == 0 {
+                attrs.push(("id".into(), ids[(i as usize * 3) % ids.len()].to_string()));
+            } else if i % 7 == 0 {
+                attrs.push(("ID".into(), format!("attr-id-{}", i % 5)));
+            }
+            owned_nodes.push((
+                parent,
+                KIND_ELEMENT,
+                (rand() % 4) as u32,
+                (rand() % 2) as u32,
+                tag,
+                id,
+                cls,
+                attrs,
+                vec![],
+            ));
+        }
+        let borrowed: Vec<_> = owned_nodes
+            .iter()
+            .map(|(p, k, f, pb, t, id, c, a, inl)| {
+                (
+                    *p,
+                    *k,
+                    *f,
+                    *pb,
+                    t.as_str(),
+                    id.as_str(),
+                    c.as_str(),
+                    a.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(),
+                    inl.iter().map(|(k, v, b)| (k.as_str(), v.as_str(), *b)).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let bytes = encode_tree_for_test(1280.0, 800.0, 16.0, &borrowed);
+        let tree = decode_tree(&bytes).unwrap();
+        let env = MediaEnv::from_tree(&tree);
+        assert_eq!(tree.nodes.len(), 2001);
+
+        let mut cand_scratch: Vec<u32> = Vec::with_capacity(64);
+        let mut results_scratch: Vec<(Vec<(u32, Spec)>, Vec<(u32, Spec)>)> = Vec::new();
+        let mut snapshots: Vec<(usize, Vec<(u32, Spec)>)> = Vec::new();
+        for ni in 0..tree.nodes.len() {
+            let ni32 = ni as u32;
+            let mut into_out = Vec::new();
+            index.elements.candidates_into(&tree, ni32, &mut into_out);
+            assert_eq!(into_out, baseline_candidates(&index.elements, &tree, ni32), "candidates_into node {ni}");
+
+            let expected_elem = baseline_matching(&index.elements, &table, &tree, ni32, &env);
+            let got_public = index.matching_rules(&table, &tree, ni32, &env);
+            assert_eq!(got_public, expected_elem, "public matching_rules node {ni}");
+            let got_scratch = index.matching_rules_with_scratch(&table, &tree, ni32, &env, &mut cand_scratch);
+            assert_eq!(got_scratch, expected_elem, "scratch matching_rules node {ni}");
+
+            for pseudo in ["::before", "::after"] {
+                let expected_p = match index.pseudos.get(pseudo) {
+                    Some(b) => baseline_matching(b, &table, &tree, ni32, &env),
+                    None => Vec::new(),
+                };
+                let got_pub_p = index.matching_pseudo_rules(&table, &tree, ni32, pseudo, &env);
+                assert_eq!(got_pub_p, expected_p, "public {pseudo} node {ni}");
+                let got_scr_p = index.matching_pseudo_rules_with_scratch(&table, &tree, ni32, pseudo, &env, &mut cand_scratch);
+                assert_eq!(got_scr_p, expected_p, "scratch {pseudo} node {ni}");
+                results_scratch.push((got_scr_p, expected_p));
+            }
+
+            if ni < 32 {
+                snapshots.push((ni, got_scratch.clone()));
+            }
+            if ni % 100 == 0 {
+                assert!(cand_scratch.capacity() >= 64);
+                results_scratch.push((got_scratch, expected_elem));
+            }
+        }
+        for (ni, snap) in &snapshots {
+            let ni32 = *ni as u32;
+            let expected = baseline_matching(&index.elements, &table, &tree, ni32, &env);
+            assert_eq!(snap, &expected, "earlier returned Vec must stay independent after scratch reuse");
+        }
+        for (got, expected) in &results_scratch {
+            assert_eq!(got, expected, "retained returned Vec must not be mutated by later scratch reuse");
+        }
+        for ni in 0..tree.nodes.len() {
+            let expected_id = {
+                let node = &tree.nodes[ni];
+                if !node.id.is_empty() {
+                    Some(node.id.clone())
+                } else {
+                    node.attr("id").map(|s| s.to_string())
+                }
+            };
+            assert_eq!(node_id(&tree, ni as u32), expected_id);
+        }
+        let mut unfinalized = BucketIndex::default();
+        unfinalized.type_buckets.insert("DIV".to_string(), vec![0]);
+        let mut uf_out = Vec::new();
+        unfinalized.candidates_into(&tree, 1, &mut uf_out);
+        assert_eq!(uf_out, baseline_candidates(&unfinalized, &tree, 1));
+        let _ = index.elements.candidates(&tree, 1);
+        let _ = index.elements.matching(&table, &tree, 1, &env);
     }
 }

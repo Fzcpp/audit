@@ -2287,6 +2287,7 @@ pub(crate) fn resolve_all_full_with_index(
     let mut pre_rule_decls: Vec<Option<Box<[PreRuleDecl]>>> =
         (0..table.rules.len()).map(|_| None).collect();
     let mut decls_scratch: Vec<Decl> = Vec::new();
+    let mut cand_scratch: Vec<u32> = Vec::with_capacity(64);
     for node_index in 0..node_count {
         let node = &tree.nodes[node_index as usize];
         let source = if node.is_pseudo() {
@@ -2305,9 +2306,11 @@ pub(crate) fn resolve_all_full_with_index(
             .parent
             .and_then(|p| entries[p as usize].as_ref());
         let matched = match source {
-            PseudoSource::Element => index.matching_rules(table, tree, node_index as u32, &env),
+            PseudoSource::Element => {
+                index.matching_rules_with_scratch(table, tree, node_index as u32, &env, &mut cand_scratch)
+            }
             PseudoSource::Pseudo { origin, name } => {
-                index.matching_pseudo_rules(table, tree, origin, name, &env)
+                index.matching_pseudo_rules_with_scratch(table, tree, origin, name, &env, &mut cand_scratch)
             }
         };
         let resolved = resolve_node(ResolveNodeInput {
@@ -2506,6 +2509,7 @@ pub(crate) fn resolve_dirty_with_cache_with_index(
         let mut pre_rule_decls: Vec<Option<Box<[PreRuleDecl]>>> =
         (0..table.rules.len()).map(|_| None).collect();
         let mut decls_scratch: Vec<Decl> = Vec::new();
+        let mut cand_scratch: Vec<u32> = Vec::with_capacity(64);
         for node_index in 0..node_count {
             if !invalid[node_index] {
                 continue;
@@ -2528,9 +2532,11 @@ pub(crate) fn resolve_dirty_with_cache_with_index(
                 continue;
             };
             let matched_now = match source {
-                PseudoSource::Element => index.matching_rules(table, tree, node_index as u32, &env),
+                PseudoSource::Element => {
+                    index.matching_rules_with_scratch(table, tree, node_index as u32, &env, &mut cand_scratch)
+                }
                 PseudoSource::Pseudo { origin, name } => {
-                    index.matching_pseudo_rules(table, tree, origin, name, &env)
+                    index.matching_pseudo_rules_with_scratch(table, tree, origin, name, &env, &mut cand_scratch)
                 }
             };
             let parent_idx = node.parent.map(|p| p as usize);
