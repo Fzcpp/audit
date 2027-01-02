@@ -329,7 +329,7 @@ test('KEY1 encoder rejects malformed specs fail-closed', () => {
   }
 });
 
-test('keyframesFromLookup gathers producer frames and skips missing/empty entries', () => {
+test('keyframesFromLookup gathers producer frames, skips missing/empty entries and fails closed on lookup faults', () => {
   const frames = [
     { offset: 0, declarations: { opacity: '0' } },
     { offset: 1, declarations: { opacity: '1' } },
@@ -340,11 +340,17 @@ test('keyframesFromLookup gathers producer frames and skips missing/empty entrie
     if (name === 'boom') throw new Error('hostile');
     return null;
   };
-  const spec = keyframesFromLookup(lookup, ['fade', 'FADE', 'missing', 'empty', 'boom', '', null, 3, 'fade']);
+  const spec = keyframesFromLookup(lookup, ['fade', 'FADE', 'missing', 'empty', '', null, 3, 'fade']);
   assert.equal(spec.keyframes.length, 1);
   assert.equal(spec.keyframes[0].name, 'fade');
   assert.equal(spec.keyframes[0].frames, frames);
   assert.deepEqual(keyframesFromLookup(null, ['fade']), { keyframes: [] });
+
+  expectError(() => keyframesFromLookup(lookup, ['boom']), ANIM_KERNEL_ERROR.INVALID_KEYFRAMES, 'hostile lookup fault');
+  assert.throws(
+    () => keyframesFromLookup(lookup, ['fade', 'boom']),
+    (err) => err && err.code === ANIM_KERNEL_ERROR.INVALID_KEYFRAMES && err.cause instanceof Error && err.cause.message === 'hostile',
+  );
 });
 
 test('UST1 packer round-trips decoded docs, converts ASV2 containers and preserves non-canonical flag', () => {

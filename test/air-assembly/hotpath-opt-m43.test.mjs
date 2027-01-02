@@ -367,25 +367,33 @@ test('m43 backgroundGeometryForNode resolved values match base across rootFontSi
   assert.equal(stockRead.state.calls, 1, 'string root field still consults the resolver');
 });
 
-test('m43 backgroundGeometryForNode degrades to defaults without a resolver read path', () => {
+test('m43 backgroundGeometryForNode uses defaults without a resolver read path and fails closed on resolver/entry faults', () => {
   // No getRootFontSize at all + no entry fields: documented 16px defaults.
   const bare = { _lookupSideEntry: () => entryWith({ fontSize: undefined, rootFontSizeForChildren: undefined }) };
   assert.ok(backgroundGeometryForNode(bare, {}, undefined, { layerCount: 1, viewport: VIEWPORT }));
-  // A throwing resolver read degrades to the same defaults (never throws).
+  // A throwing resolver read fails closed with BackgroundGeometryError + cause.
   const throwing = resolverWith(
     entryWith({ fontSize: undefined, rootFontSizeForChildren: undefined }),
     { throwOnRoot: true },
   );
-  assert.ok(backgroundGeometryForNode(throwing.resolver, {}, undefined, { layerCount: 1, viewport: VIEWPORT }));
+  assert.throws(
+    () => backgroundGeometryForNode(throwing.resolver, {}, undefined, { layerCount: 1, viewport: VIEWPORT }),
+    (err) => err && err.name === 'BackgroundGeometryError' && err.code === 'AIR_ASSEMBLY_BG_GEOMETRY_FAILED'
+      && err.cause instanceof Error && err.cause.message === 'boom',
+  );
   assert.equal(throwing.state.calls, 1);
-  // Throwing entry getters degrade through safeGet to the fallback read.
+  // Throwing entry getters fail closed before any resolver read.
   const evil = {};
   Object.defineProperty(evil, 'fontSize', { get() { throw new Error('x'); } });
   Object.defineProperty(evil, 'rootFontSizeForChildren', { get() { throw new Error('y'); } });
   evil.effective = new Map([['background-size', '10px']]);
   const evilRead = resolverWith(evil, { rootValue: 66 });
-  assert.ok(backgroundGeometryForNode(evilRead.resolver, {}, undefined, { layerCount: 1, viewport: VIEWPORT }));
-  assert.equal(evilRead.state.calls, 1);
+  assert.throws(
+    () => backgroundGeometryForNode(evilRead.resolver, {}, undefined, { layerCount: 1, viewport: VIEWPORT }),
+    (err) => err && err.name === 'BackgroundGeometryError' && err.code === 'AIR_ASSEMBLY_BG_GEOMETRY_FAILED'
+      && err.cause instanceof Error && err.cause.message === 'x',
+  );
+  assert.equal(evilRead.state.calls, 0);
 });
 
 // ---------------------------------------------------------------------------

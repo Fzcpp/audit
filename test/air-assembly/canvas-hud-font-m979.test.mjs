@@ -324,7 +324,16 @@ test('M979 real Windows symbol/CJK faces cover hearts and CJK distinctly (guarde
   }
 });
 
-test('M979 hostile getters on fontFamilyList/fontWeight never throw and fall back to regular weight', () => {
+test('M979 hostile getters on fontFamilyList/fontWeight fail closed and clean styles default to regular weight', () => {
+  const hasCause = (err, text) => {
+    for (let cur = err; cur; cur = cur.cause) {
+      if (typeof cur.message === 'string' && cur.message.includes(text)) return true;
+    }
+    return false;
+  };
+  const isInvalidOptionsWithCause = (text) => (err) => (
+    err && err.name === 'AirAssemblyError' && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS' && hasCause(err, text)
+  );
   const hostile = new Proxy(
     { fontFamilyList: ['Consolas'], fontWeight: 'bold', fontSize: 16 },
     {
@@ -334,13 +343,20 @@ test('M979 hostile getters on fontFamilyList/fontWeight never throw and fall bac
       },
     },
   );
-  assert.doesNotThrow(() => fontDescriptorFromStyle(hostile, 'X', 16));
-  assert.equal(fontDescriptorFromStyle(hostile, 'X', 16).weight, 400);
-  assert.doesNotThrow(() => normalizeRequestedFontWeight({
+  assert.throws(() => fontDescriptorFromStyle(hostile, 'X', 16), isInvalidOptionsWithCause('hostile getter'));
+  assert.equal(fontDescriptorFromStyle({ fontFamilyList: ['Consolas'], fontSize: 16 }, 'X', 16).weight, 400);
+  assert.equal(normalizeRequestedFontWeight({
     toString() {
       throw new Error('trap');
     },
-  }));
+  }), 400);
+  assert.throws(() => fontDescriptorFromStyle({
+    fontSize: {
+      valueOf() {
+        throw new Error('trap');
+      },
+    },
+  }, 'X', 16), isInvalidOptionsWithCause('trap'));
 
   const engine = createAssemblyFontEngine({
     shaper: stubShaper(),
@@ -351,9 +367,9 @@ test('M979 hostile getters on fontFamilyList/fontWeight never throw and fall bac
     fontFamilies: ['TestSans'],
   });
   try {
-    assert.doesNotThrow(() => engine.metricsProvider.getAdvance(hostile, 65));
-    assert.doesNotThrow(() => engine.resolveRasterFont(hostile, WHITE_HEART));
-    assert.doesNotThrow(() => engine.measureText('♥♡点击', hostile));
+    assert.throws(() => engine.metricsProvider.getAdvance(hostile, 65), isInvalidOptionsWithCause('hostile getter'));
+    assert.throws(() => engine.resolveRasterFont(hostile, WHITE_HEART), isInvalidOptionsWithCause('hostile getter'));
+    assert.throws(() => engine.measureText('♥♡点击', hostile), isInvalidOptionsWithCause('hostile getter'));
   } finally {
     engine.dispose();
   }
