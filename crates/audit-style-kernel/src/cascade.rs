@@ -1890,9 +1890,15 @@ fn fnv_str(mut h: u64, s: &str) -> u64 {
 /// changes its fingerprint, so the Rust side independently detects input
 /// changes even when the JS dirty hint misses them.
 pub fn node_fingerprints(tree: &Tree) -> Vec<u64> {
-    tree.nodes
-        .iter()
-        .map(|n| {
+    let mut out = Vec::with_capacity(tree.nodes.len());
+    write_node_fingerprints(tree, &mut out);
+    out
+}
+
+pub(crate) fn write_node_fingerprints(tree: &Tree, out: &mut Vec<u64>) {
+    out.clear();
+    out.reserve(tree.nodes.len());
+    out.extend(tree.nodes.iter().map(|n| {
             let mut h = 0xcbf29ce484222325u64;
             h = fnv_u32(h, n.parent.map(|p| p.wrapping_add(1)).unwrap_or(0));
             h = fnv_u32(h, n.kind as u32);
@@ -1918,8 +1924,7 @@ pub fn node_fingerprints(tree: &Tree) -> Vec<u64> {
             }
             h = fnv_str(h, n.pseudo.as_deref().unwrap_or(""));
             h
-        })
-        .collect()
+    }))
 }
 
 /// Conservative rule-table dependency flags: any of these makes a node's
@@ -2181,9 +2186,15 @@ fn has_wide_inherit_declarations(table: &RuleTable, tree: &Tree) -> bool {
 /// own `node_fp`, never this fingerprint, so its descendants are not
 /// re-resolved.
 pub(crate) fn stable_parent_fingerprints(tree: &Tree, has_attr_selector: bool) -> Vec<u64> {
-    tree.nodes
-        .iter()
-        .map(|n| {
+    let mut out = Vec::with_capacity(tree.nodes.len());
+    write_stable_parent_fingerprints(tree, has_attr_selector, &mut out);
+    out
+}
+
+pub(crate) fn write_stable_parent_fingerprints(tree: &Tree, has_attr_selector: bool, out: &mut Vec<u64>) {
+    out.clear();
+    out.reserve(tree.nodes.len());
+    out.extend(tree.nodes.iter().map(|n| {
             let mut h = 0xcbf29ce484222325u64;
             h = fnv_u32(h, n.parent.map(|p| p.wrapping_add(1)).unwrap_or(0));
             h = fnv_u32(h, n.kind as u32);
@@ -2228,8 +2239,7 @@ pub(crate) fn stable_parent_fingerprints(tree: &Tree, has_attr_selector: bool) -
             }
             }
             h
-        })
-        .collect()
+    }))
 }
 
 /// Per-node cascade state from a successful resolve: matched rule lists and
@@ -2383,13 +2393,30 @@ fn emit_all(tree: &Tree, entries: &[Option<ComputedEntry>]) -> ResolveOutput {
 /// `None` — the caller then runs the full resolve — when the header changed,
 /// the rule table uses sibling combinators / `:has()` / structural pseudos,
 /// the cached shape does not match, or any hint index is out of range.
+#[derive(Default)]
+pub(crate) struct DirtyScratch {
+    pub current_fp: Vec<u64>,
+    pub current_stable: Vec<u64>,
+    pub self_seed: Vec<bool>,
+    pub invalid: Vec<bool>,
+    pub propagate: Vec<bool>,
+}
+
 pub(crate) fn resolve_dirty_with_cache(
     table: &RuleTable,
     tree: &Tree,
     cache: ResolveCache,
     dirty_indices: &[u32],
 ) -> Option<(ResolveOutput, CascadeMatches, Vec<Option<ComputedEntry>>)> {
-    resolve_dirty_with_cache_with_index(table, tree, cache, dirty_indices, &SelectorIndex::build(table))
+    let mut scratch = DirtyScratch::default();
+    resolve_dirty_with_cache_with_index(
+        table,
+        tree,
+        cache,
+        dirty_indices,
+        &SelectorIndex::build(table),
+        &mut scratch,
+    )
 }
 
 pub(crate) fn resolve_dirty_with_cache_with_index(
@@ -2398,6 +2425,7 @@ pub(crate) fn resolve_dirty_with_cache_with_index(
     cache: ResolveCache,
     dirty_indices: &[u32],
     index: &SelectorIndex,
+    scratch: &mut DirtyScratch,
 ) -> Option<(ResolveOutput, CascadeMatches, Vec<Option<ComputedEntry>>)> {
     if header_key(tree) != cache.header {
         return None;
@@ -2417,12 +2445,20 @@ pub(crate) fn resolve_dirty_with_cache_with_index(
         return None;
     }
     let has_attr_selector = rule_table_has_attr_selector(table);
-    let current_fp = node_fingerprints(tree);
-    let current_stable = stable_parent_fingerprints(tree, has_attr_selector);
+    let DirtyScratch {
+        current_fp,
+        current_stable,
+        self_seed,
+        invalid,
+        propagate,
+    } = scratch;
+    write_node_fingerprints(tree, current_fp);
+    write_stable_parent_fingerprints(tree, has_attr_selector, current_stable);
     // `self_seed[i]`: node i itself must be recomputed (hint-listed or its
     // own input fingerprint changed). A seed no longer invalidates the whole
     // subtree by itself.
-    let mut self_seed: Vec<bool> = vec![false; node_count];
+    self_seed.clear();
+    self_seed.resize(node_count, false);
     for &idx in dirty_indices {
         if (idx as usize) >= node_count {
             return None;
@@ -2434,8 +2470,10 @@ pub(crate) fn resolve_dirty_with_cache_with_index(
             self_seed[i] = true;
         }
     }
-    let mut invalid: Vec<bool> = vec![false; node_count];
-    let mut propagate: Vec<bool> = vec![false; node_count];
+    invalid.clear();
+    invalid.resize(node_count, false);
+    propagate.clear();
+    propagate.resize(node_count, false);
     for i in 0..node_count {
         let from_parent = tree.nodes[i]
             .parent
