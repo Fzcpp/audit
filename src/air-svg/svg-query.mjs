@@ -859,44 +859,61 @@ export function splitOpaquePaintColor(color) {
   return null;
 }
 
-export function tagLowerOf(node) {
-  // M910: hostile getters on `_tagLower`/`tagName`/`nodeName` degrade to ''.
-  let lower = undefined;
-  try { lower = node._tagLower; } catch { lower = undefined; }
-  if (typeof lower === 'string' && lower) return lower.toLowerCase();
-  let t = undefined;
-  try { t = node.tagName; } catch { t = undefined; }
-  if (typeof t !== 'string' || !t) {
-    try { t = node.nodeName; } catch { t = undefined; }
+class SvgQueryError extends Error {
+  constructor(code, message, cause) {
+    super(message);
+    this.name = 'SvgQueryError';
+    this.code = code;
+    if (cause !== undefined) this.cause = cause;
   }
-  return typeof t === 'string' ? t.toLowerCase() : '';
+}
+
+function svgQueryFailClosed(code, message, err) {
+  if (err instanceof SvgQueryError || err instanceof TypeError || err instanceof RangeError) return err;
+  return new SvgQueryError(code, message, err);
+}
+
+export function tagLowerOf(node) {
+  try {
+    const lower = node ? node._tagLower : undefined;
+    if (typeof lower === 'string' && lower) return lower.toLowerCase();
+    let t = node ? node.tagName : undefined;
+    if (typeof t !== 'string' || !t) {
+      t = node ? node.nodeName : undefined;
+    }
+    return typeof t === 'string' ? t.toLowerCase() : '';
+  } catch (err) {
+    throw svgQueryFailClosed('SVG_QUERY_TAG_READ_FAILED', 'tagLowerOf: tag property read failed', err);
+  }
 }
 
 export function resolveElementTag(node) {
-  const lower = tagLowerOf(node);
-  if (!SVG_LOCAL_NAME_RE.test(lower)) return null;
-  if (!SVG_ELEMENT_ALLOWLIST.has(lower)) return null;
-  let tag = SVG_TAG_CANONICAL_EXTRA[lower] || canonicalSvgTagName(lower);
-  let candidate = undefined;
-  try { candidate = node._tagCanonical; } catch { candidate = undefined; }
-  if (typeof candidate === 'string' && candidate
-    && candidate.toLowerCase() === lower
-    && /^[A-Za-z][A-Za-z0-9._-]*$/.test(candidate)) {
-    tag = candidate;
+  try {
+    const lower = tagLowerOf(node);
+    if (!SVG_LOCAL_NAME_RE.test(lower)) return null;
+    if (!SVG_ELEMENT_ALLOWLIST.has(lower)) return null;
+    let tag = SVG_TAG_CANONICAL_EXTRA[lower] || canonicalSvgTagName(lower);
+    const candidate = node ? node._tagCanonical : undefined;
+    if (typeof candidate === 'string' && candidate
+      && candidate.toLowerCase() === lower
+      && /^[A-Za-z][A-Za-z0-9._-]*$/.test(candidate)) {
+      tag = candidate;
+    }
+    if (!/^[A-Za-z][A-Za-z0-9._-]*$/.test(tag)) return null;
+    if (!SVG_ELEMENT_ALLOWLIST.has(tag.toLowerCase())) return null;
+    return { lower, tag };
+  } catch (err) {
+    throw svgQueryFailClosed('SVG_QUERY_TAG_READ_FAILED', 'resolveElementTag: tag read failed', err);
   }
-  if (!/^[A-Za-z][A-Za-z0-9._-]*$/.test(tag)) return null;
-  if (!SVG_ELEMENT_ALLOWLIST.has(tag.toLowerCase())) return null;
-  return { lower, tag };
 }
 
 export function childrenOf(node) {
-  let kids;
   try {
-    kids = node ? node.childNodes : null;
-  } catch {
-    return [];
+    const kids = node ? node.childNodes : null;
+    return Array.isArray(kids) ? kids.slice() : [];
+  } catch (err) {
+    throw svgQueryFailClosed('SVG_QUERY_CHILDREN_READ_FAILED', 'childrenOf: childNodes read failed', err);
   }
-  return Array.isArray(kids) ? kids.slice() : [];
 }
 
 export function textDataOf(node) {
@@ -907,50 +924,39 @@ export function textDataOf(node) {
 }
 
 export function attrEntries(node) {
-  // M910: hostile duck-typed nodes may throw on any of these reads
-  // (`_attrs` getter, `getAttributeNames`, `attributes`); degrade to the
-  // next channel / empty list instead of propagating (never-throws).
-  const mapOf = (key) => {
-    let v;
-    try { v = node ? node[key] : undefined; } catch { return null; }
-    return v instanceof Map ? v : null;
-  };
-  const attrsMap = mapOf('_attrs');
-  if (attrsMap) {
-    try { return [...attrsMap.entries()]; } catch { /* fall through */ }
-  }
-  const named = mapOf('attributes');
-  if (named) {
-    try { return [...named.entries()]; } catch { /* fall through */ }
-  }
-  let getNames = null;
-  try { getNames = node ? node.getAttributeNames : null; } catch { getNames = null; }
-  if (typeof getNames === 'function') {
-    const out = [];
-    let names = null;
-    try { names = getNames.call(node); } catch { names = null; }
-    if (Array.isArray(names)) {
-      // M22 hot-path: one guarded getAttribute binding for the whole loop
-      // (duck-typed nodes may expose getAttribute only as a getter; the
-      // previous per-name re-read re-probed it for every attribute).
-      let getAttr = null;
-      try { getAttr = typeof node.getAttribute === 'function' ? node.getAttribute : null; }
-      catch { getAttr = null; }
-      for (const name of names) {
-        let v = '';
-        try {
-          v = getAttr ? getAttr.call(node, name) : '';
-        } catch { v = ''; }
-        out.push([name, v ?? '']);
+  // Channel order: _attrs Map, attributes Map, getAttributeNames/getAttribute,
+  // then plain-object attributes. An exception on a present channel fails
+  // closed with a typed error; it never falls through to another channel.
+  try {
+    const mapOf = (key) => {
+      const v = node ? node[key] : undefined;
+      return v instanceof Map ? v : null;
+    };
+    const attrsMap = mapOf('_attrs');
+    if (attrsMap) return [...attrsMap.entries()];
+    const named = mapOf('attributes');
+    if (named) return [...named.entries()];
+    const getNames = node ? node.getAttributeNames : null;
+    if (typeof getNames === 'function') {
+      const out = [];
+      const names = getNames.call(node);
+      if (Array.isArray(names)) {
+        const rawGetAttr = node.getAttribute;
+        const getAttr = typeof rawGetAttr === 'function' ? rawGetAttr : null;
+        for (const name of names) {
+          const v = getAttr ? getAttr.call(node, name) : '';
+          out.push([name, v ?? '']);
+        }
+        return out;
       }
       return out;
     }
-    return out;
+    const attrsObj = node ? node.attributes : null;
+    if (attrsObj && typeof attrsObj === 'object') return Object.entries(attrsObj);
+    return [];
+  } catch (err) {
+    throw svgQueryFailClosed('SVG_QUERY_ATTR_READ_FAILED', 'attrEntries: attribute read failed', err);
   }
-  let attrsObj = null;
-  try { attrsObj = node ? node.attributes : null; } catch { attrsObj = null; }
-  if (attrsObj && typeof attrsObj === 'object') return Object.entries(attrsObj);
-  return [];
 }
 
 export function nodeAttrValue(node, lowerName) {
@@ -959,49 +965,45 @@ export function nodeAttrValue(node, lowerName) {
   // inherited-reset walks call this per property). Friendly names
   // (lowerName is always lowercase at call sites) match case-insensitively
   // over _attrs first, then attributes, exactly like attrEntries.
-  const keyed = (key) => {
-    let v;
-    try { v = node ? node[key] : undefined; } catch { return null; }
-    if (!(v instanceof Map)) return null;
-    if (v.has(lowerName)) return v.get(lowerName);
-    for (const [k, value] of v) {
-      if (String(k).toLowerCase() === lowerName) return value;
+  try {
+    const keyed = (key) => {
+      const v = node ? node[key] : undefined;
+      if (!(v instanceof Map)) return null;
+      if (v.has(lowerName)) return v.get(lowerName);
+      for (const [k, value] of v) {
+        if (String(k).toLowerCase() === lowerName) return value;
+      }
+      return null;
+    };
+    let found = keyed('_attrs');
+    if (found === null) found = keyed('attributes');
+    if (found !== null) return xmlSafeText(found == null ? '' : found);
+    const getNames = node ? node.getAttributeNames : null;
+    if (typeof getNames === 'function') {
+      const names = getNames.call(node);
+      if (Array.isArray(names)) {
+        const rawGetAttr = node.getAttribute;
+        const getAttr = typeof rawGetAttr === 'function' ? rawGetAttr : null;
+        for (const name of names) {
+          if (String(name).toLowerCase() !== lowerName) continue;
+          const v = getAttr ? getAttr.call(node, name) : '';
+          return xmlSafeText(v == null ? '' : v);
+        }
+      }
+      return null;
     }
-    return null;
-  };
-  let found = keyed('_attrs');
-  if (found === null) found = keyed('attributes');
-  if (found !== null) return xmlSafeText(found == null ? '' : found);
-  // Fall back to the getAttributeNames/getAttribute channel (nodeAttrValue
-  // previously reached it through attrEntries when no Map existed).
-  let getNames = null;
-  try { getNames = node ? node.getAttributeNames : null; } catch { getNames = null; }
-  if (typeof getNames === 'function') {
-    let names = null;
-    try { names = getNames.call(node); } catch { names = null; }
-    if (Array.isArray(names)) {
-      let getAttr = null;
-      try { getAttr = typeof node.getAttribute === 'function' ? node.getAttribute : null; }
-      catch { getAttr = null; }
-      for (const name of names) {
-        if (String(name).toLowerCase() !== lowerName) continue;
-        let v = '';
-        try { v = getAttr ? getAttr.call(node, name) : ''; } catch { v = ''; }
-        return xmlSafeText(v == null ? '' : v);
+    const attrsObj = node ? node.attributes : null;
+    if (attrsObj && typeof attrsObj === 'object' && !(attrsObj instanceof Map)) {
+      for (const k of Object.keys(attrsObj)) {
+        if (String(k).toLowerCase() === lowerName) {
+          return xmlSafeText(attrsObj[k] == null ? '' : attrsObj[k]);
+        }
       }
     }
     return null;
+  } catch (err) {
+    throw svgQueryFailClosed('SVG_QUERY_ATTR_READ_FAILED', 'nodeAttrValue: attribute read failed', err);
   }
-  let attrsObj = null;
-  try { attrsObj = node ? node.attributes : null; } catch { attrsObj = null; }
-  if (attrsObj && typeof attrsObj === 'object' && !(attrsObj instanceof Map)) {
-    for (const k of Object.keys(attrsObj)) {
-      if (String(k).toLowerCase() === lowerName) {
-        return xmlSafeText(attrsObj[k] == null ? '' : attrsObj[k]);
-      }
-    }
-  }
-  return null;
 }
 
 export function cssNewlineLengthAt(s, i) {
@@ -2331,77 +2333,68 @@ export function entriesStyleDecls(style) {
     }
     if (backgroundShorthandWouldSynth(entries)) return null;
     return out;
-  } catch {
-    return null;
+  } catch (err) {
+    throw svgQueryFailClosed('SVG_QUERY_STYLE_READ_FAILED', 'entriesStyleDecls: style read failed', err);
   }
 }
 
 export function plainStyleObjectDecls(style) {
-  // M910: a hostile style object (throwing getter, proxy trap) degrades
-  // per-key instead of aborting the whole element serialization.
-  const fast = entriesStyleDecls(style);
-  if (fast !== null) return fast;
-  const out = [];
-  let keys = [];
-  try { keys = Object.keys(style); } catch { return out; }
-  for (const key of keys) {
-    if (key === 'cssText' || key === 'length') continue;
-    let val;
-    try { val = style[key]; } catch { continue; }
-    if (val === null || val === undefined || typeof val === 'function') continue;
-    if (typeof val === 'object') {
-      try {
+  try {
+    const fast = entriesStyleDecls(style);
+    if (fast !== null) return fast;
+    const out = [];
+    const keys = Object.keys(style);
+    for (const key of keys) {
+      if (key === 'cssText' || key === 'length') continue;
+      const val = style[key];
+      if (val === null || val === undefined || typeof val === 'function') continue;
+      if (typeof val === 'object') {
         if (typeof val.value === 'string' && val.value) {
           out.push({ prop: normalizeStyleProp(key), value: val.value, important: val.important === true });
         }
-      } catch { /* skip hostile nested object */ }
-      continue;
+        continue;
+      }
+      const value = String(val).trim();
+      if (value) {
+        out.push({ prop: normalizeStyleProp(key), value, important: false });
+      }
     }
-    let value = '';
-    try { value = String(val).trim(); } catch { continue; }
-    if (value) {
-      out.push({ prop: normalizeStyleProp(key), value, important: false });
-    }
+    return out;
+  } catch (err) {
+    throw svgQueryFailClosed('SVG_QUERY_STYLE_READ_FAILED', 'plainStyleObjectDecls: style read failed', err);
   }
-  return out;
 }
 
 export function collectInlineDecls(node) {
-  // M910: `node.style` may be a throwing getter; `node.getAttribute`
-  // may throw too. Both degrade to the attribute-map channel / [].
-  let style;
-  try { style = node ? node.style : undefined; } catch { style = undefined; }
-  if (typeof style === 'string' && style) return parseStyleDecls(style);
-  if (style && typeof style === 'object') {
-    // M86 round-3: a corroborated VStyleDeclaration `_entries` list is read
-    // directly (see entriesStyleDecls); only shapes it rejects pay the
-    // cssText serialize + re-parse. An empty fast-path result is final —
-    // it must not fall through to the style-attribute channel, exactly
-    // like a non-empty cssText result.
-    const fast = entriesStyleDecls(style);
-    if (fast !== null) return fast;
-    let cssText = undefined;
-    try { cssText = style.cssText; } catch { cssText = undefined; }
-    if (typeof cssText === 'string' && cssText) return parseStyleDecls(cssText);
-    return plainStyleObjectDecls(style);
-  }
-  let getAttr = null;
-  try { getAttr = node ? node.getAttribute : null; } catch { getAttr = null; }
-  if (typeof getAttr === 'function') {
-    try {
+  try {
+    const style = node ? node.style : undefined;
+    if (typeof style === 'string' && style) return parseStyleDecls(style);
+    if (style && typeof style === 'object') {
+      // M86 round-3: a corroborated VStyleDeclaration `_entries` list is read
+      // directly (see entriesStyleDecls); only shapes it rejects pay the
+      // cssText serialize + re-parse. An empty fast-path result is final —
+      // it must not fall through to the style-attribute channel, exactly
+      // like a non-empty cssText result.
+      const fast = entriesStyleDecls(style);
+      if (fast !== null) return fast;
+      const cssText = style.cssText;
+      if (typeof cssText === 'string' && cssText) return parseStyleDecls(cssText);
+      return plainStyleObjectDecls(style);
+    }
+    const getAttr = node ? node.getAttribute : null;
+    if (typeof getAttr === 'function') {
       const v = getAttr.call(node, 'style');
       if (typeof v === 'string' && v) return parseStyleDecls(v);
-    } catch { /* fall through to attribute maps */ }
-  }
-  let fromMap;
-  try {
+    }
     const m = node && node._attrs instanceof Map
       ? node._attrs
       : (node && node.attributes instanceof Map ? node.attributes : null);
-    fromMap = m ? m.get('style') : undefined;
-  } catch { fromMap = undefined; }
-  if (typeof fromMap === 'string' && fromMap) return parseStyleDecls(fromMap);
-  return [];
+    const fromMap = m ? m.get('style') : undefined;
+    if (typeof fromMap === 'string' && fromMap) return parseStyleDecls(fromMap);
+    return [];
+  } catch (err) {
+    throw svgQueryFailClosed('SVG_QUERY_STYLE_READ_FAILED', 'collectInlineDecls: inline style read failed', err);
+  }
 }
 
 export function sanitizeStyleDecls(decls) {
@@ -2567,8 +2560,9 @@ function styleRecordV2WordsOf(value) {
         ? value.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS)
         : null;
     }
-    if (value.u32 && typeof value.u32.length === 'number') {
-      return value.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS ? value.u32 : null;
+    const u32 = value.u32;
+    if (u32 && typeof u32.length === 'number') {
+      return u32.length >= STYLE_RECORD_V2_STRIDE_WORDS ? u32 : null;
     }
     if (isArrayBufferLike(value)) {
       return value.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4
@@ -2580,8 +2574,8 @@ function styleRecordV2WordsOf(value) {
         ? new Uint32Array(value.buffer, value.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS)
         : null;
     }
-  } catch (_v2WordsError) {
-    return null;
+  } catch (err) {
+    throw svgQueryFailClosed('SVG_QUERY_RECORD_READ_FAILED', 'styleRecordV2WordsOf: record read failed', err);
   }
   return null;
 }
@@ -2628,8 +2622,8 @@ function styleRecordV2RowFromResolver(resolver, node, raw) {
     try {
       const row = resolver.getStyleRecordV2(node);
       if (styleRecordV2WordsOf(row) !== null) return row;
-    } catch (_v2RowError) {
-      // fall through to the resolver cache entry
+    } catch (err) {
+      throw svgQueryFailClosed('SVG_QUERY_RESOLVER_FAILED', 'getStyleRecordV2 failed', err);
     }
   }
   const entry = readResolverEntry(resolver, node);
@@ -2964,8 +2958,7 @@ export function fallbackResolvesConcretely(fallback, scope, depth, active) {
 export function customScopeFor(node, resolverEntry) {
   const entries = [];
   const collectFrom = (el) => {
-    let decls = [];
-    try { decls = collectInlineDecls(el); } catch { decls = []; }
+    const decls = collectInlineDecls(el);
     for (const d of decls) {
       if (d && typeof d.prop === 'string' && d.prop.startsWith('--')) {
         entries.push([d.prop, d.value]);
@@ -2979,12 +2972,11 @@ export function customScopeFor(node, resolverEntry) {
   // declarations above override it for plain-object/no-resolver paths.
   const ancestors = [];
   const seen = new Set();
-  // M910: `parentNode` may be a throwing getter on hostile nodes.
   const parentOf = (n) => {
     try {
       return n && typeof n === 'object' ? n.parentNode : null;
-    } catch {
-      return null;
+    } catch (err) {
+      throw svgQueryFailClosed('SVG_QUERY_PARENT_READ_FAILED', 'customScopeFor: parentNode read failed', err);
     }
   };
   let cur = parentOf(node);
@@ -3009,8 +3001,7 @@ export function customScopeFor(node, resolverEntry) {
 export function resolvedCustomScopeFor(node, resolveStyle) {
   if (resolveStyle === null || resolveStyle === undefined) return null;
   if (typeof resolveStyle === 'object' && typeof resolveStyle.resolveNode === 'function') {
-    let entry = null;
-    try { entry = readResolverEntry(resolveStyle, node); } catch { entry = null; }
+    const entry = readResolverEntry(resolveStyle, node);
     if (entry && entry.rawCustom instanceof Map) {
       return { entry, scope: customScopeFor(node, entry) };
     }
@@ -3071,12 +3062,14 @@ export const CUSTOM_PROPS = Symbol('airSvgCustomProps');
 
 export function readResolverEntry(resolver, node) {
   if (!resolver || typeof resolver !== 'object') return null;
-  let cache;
-  try { cache = resolver._cache; } catch { return null; }
-  if (!(cache instanceof Map)) return null;
-  let entry;
-  try { entry = cache.get(node); } catch { return null; }
-  return entry && typeof entry === 'object' ? entry : null;
+  try {
+    const cache = resolver._cache;
+    if (!(cache instanceof Map)) return null;
+    const entry = cache.get(node);
+    return entry && typeof entry === 'object' ? entry : null;
+  } catch (err) {
+    throw svgQueryFailClosed('SVG_QUERY_RESOLVER_FAILED', 'readResolverEntry: resolver cache read failed', err);
+  }
 }
 
 export function normalizeCascadePropName(prop) {
@@ -3102,16 +3095,18 @@ export function compareCascadeDecl(a, b) {
 
 export function collectResolverCandidates(resolver, node, knownInlineDecls) {
   const candidates = [];
-  let rules = null;
-  try { rules = resolver._rules; } catch { rules = null; }
+  let rules;
+  try {
+    rules = resolver._rules;
+  } catch (err) {
+    throw svgQueryFailClosed('SVG_QUERY_RESOLVER_FAILED', 'collectResolverCandidates: _rules read failed', err);
+  }
   if (Array.isArray(rules)) {
     for (const rule of rules) {
       if (!rule || typeof rule !== 'object' || !rule.ast) continue;
-      let mediaOk = true;
-      try { mediaOk = matchesMedia(rule.media, DEFAULT_RESOLVER_VIEWPORT); } catch { mediaOk = false; }
+      const mediaOk = matchesMedia(rule.media, DEFAULT_RESOLVER_VIEWPORT);
       if (!mediaOk) continue;
-      let match = null;
-      try { match = matchSelector(rule.ast, node, null); } catch { match = null; }
+      const match = matchSelector(rule.ast, node, null);
       if (!match || !match.matched) continue;
       const specificity = Array.isArray(match.specificity) ? match.specificity : [0, 0, 0];
       const decls = Array.isArray(rule.declarations) ? rule.declarations : [];
@@ -3165,12 +3160,11 @@ export function formatInheritedResetValue(prop, raw) {
 
 export function resolveInheritedResetValue(resolver, node, prop) {
   const seen = new Set();
-  // M910: hostile `parentNode` getters degrade to the initial value.
   const parentOf = (n) => {
     try {
       return n && typeof n === 'object' ? n.parentNode : null;
-    } catch {
-      return null;
+    } catch (err) {
+      throw svgQueryFailClosed('SVG_QUERY_PARENT_READ_FAILED', 'resolveInheritedResetValue: parentNode read failed', err);
     }
   };
   let cur = parentOf(node);
@@ -3262,20 +3256,18 @@ export function readResolverCascaded(entry) {
 export function resolveStyleFor(node, resolveStyle, knownInlineDecls) {
   if (resolveStyle === null || resolveStyle === undefined) return null;
   if (typeof resolveStyle === 'function') {
-    // M910: a throwing resolver callback degrades to "no resolved
-    // values" for this element instead of aborting the whole subtree.
     try {
       return normalizeResolved(resolveStyle(node));
-    } catch {
-      return null;
+    } catch (err) {
+      throw svgQueryFailClosed('SVG_QUERY_RESOLVER_FAILED', 'resolveStyle callback failed', err);
     }
   }
   if (typeof resolveStyle.resolveNode === 'function') {
     let raw;
     try {
       raw = resolveStyle.resolveNode(node);
-    } catch {
-      return null;
+    } catch (err) {
+      throw svgQueryFailClosed('SVG_QUERY_RESOLVER_FAILED', 'resolveNode failed', err);
     }
     // M492 (S6-5d): a StyleRecord return reads the resolver's v2 row
     // (returned v2 row, else getStyleRecordV2 / cache entry styleRecordV2).
@@ -3295,8 +3287,8 @@ export function resolveStyleFor(node, resolveStyle, knownInlineDecls) {
       if (typeof resolveStyle.getStyleRecordV2SideTables === 'function') {
         try {
           sideTables = resolveStyle.getStyleRecordV2SideTables();
-        } catch {
-          sideTables = null;
+        } catch (err) {
+          throw svgQueryFailClosed('SVG_QUERY_RESOLVER_FAILED', 'getStyleRecordV2SideTables failed', err);
         }
       }
       if (sideTables !== null) {
@@ -3316,12 +3308,12 @@ export function resolveStyleFor(node, resolveStyle, knownInlineDecls) {
       let parentFields = null;
       if (typeof resolveStyle.getStyleRecordV2 === 'function') {
         try {
-          const parent = safeGet(node, 'parentNode');
+          const parent = node != null ? node.parentNode : null;
           if (parent && typeof parent === 'object') {
             parentFields = v2LiftedFieldsOf(resolveStyle.getStyleRecordV2(parent), sideTables);
           }
-        } catch {
-          parentFields = null;
+        } catch (err) {
+          throw svgQueryFailClosed('SVG_QUERY_RESOLVER_FAILED', 'parent StyleRecordV2 read failed', err);
         }
       }
       if (ownFields !== null && parentFields !== null) {
@@ -3343,20 +3335,15 @@ export function resolveStyleFor(node, resolveStyle, knownInlineDecls) {
     // skipped entirely when the entry has no effective map (both helpers
     // returned null then).
     let candidates = null;
-    let candidatesFailed = false;
     if (entry && entry.effective instanceof Map) {
       // The walk always runs when an effective entry exists: resets need
       // it whenever any RESET_CAPABLE prop is still pending, and the M720
       // direct-cascade set needs it unconditionally (a fully-populated
       // effective map still carries direct declarations the bake must
       // honor over inherited values).
-      try {
-        candidates = collectResolverCandidates(resolveStyle, node, knownInlineDecls);
-      } catch {
-        candidatesFailed = true;
-      }
+      candidates = collectResolverCandidates(resolveStyle, node, knownInlineDecls);
     }
-    const resets = candidatesFailed ? null : computeResolverResets(resolveStyle, node, entry, candidates);
+    const resets = computeResolverResets(resolveStyle, node, entry, candidates);
     if (base && base[RECORD_NORMALIZED]) {
       base[RECORD_OPACITY_CASCADE] = Boolean(
         (entry && entry.effective instanceof Map && entry.effective.has('opacity'))
@@ -3364,9 +3351,7 @@ export function resolveStyleFor(node, resolveStyle, knownInlineDecls) {
       );
     }
     const cascaded = readResolverCascaded(entry);
-    const direct = candidatesFailed
-      ? null
-      : computeResolverDirectCascades(entry, candidates);
+    const direct = computeResolverDirectCascades(entry, candidates);
     let merged = null;
     if (cascaded && base) merged = Object.assign({}, cascaded, base);
     else if (cascaded) merged = { ...cascaded };
@@ -3391,8 +3376,8 @@ export function resolveStyleFor(node, resolveStyle, knownInlineDecls) {
     let sgp1Paint = null;
     try {
       if (typeof resolveStyle.getSvgPaintEntry === 'function') sgp1Paint = resolveStyle.getSvgPaintEntry(node);
-    } catch {
-      sgp1Paint = null;
+    } catch (err) {
+      throw svgQueryFailClosed('SVG_QUERY_RESOLVER_FAILED', 'getSvgPaintEntry failed', err);
     }
     if (sgp1Paint && sgp1Paint.resets && typeof sgp1Paint.resets === 'object') {
       const sgp1ResetKeys = Object.keys(sgp1Paint.resets);
@@ -3407,7 +3392,11 @@ export function resolveStyleFor(node, resolveStyle, knownInlineDecls) {
   }
   if (typeof resolveStyle.get === 'function') {
     let v;
-    try { v = resolveStyle.get(node); } catch { return null; }
+    try {
+      v = resolveStyle.get(node);
+    } catch (err) {
+      throw svgQueryFailClosed('SVG_QUERY_RESOLVER_FAILED', 'resolveStyle.get failed', err);
+    }
     return normalizeResolved(v ?? null);
   }
   return null;
@@ -3421,17 +3410,14 @@ export function resolveStyleFor(node, resolveStyle, knownInlineDecls) {
  * scope for chaining.
  */
 /**
- * Safe property read for hostile duck-typed nodes (M910): a throwing
- * getter (`node.style`, `node.parentNode`, …) degrades to the fallback
- * instead of propagating out of the serializer. `safeGet` is for plain
- * reads only; structured channels (Maps, resolver caches) keep their
- * own guarded reads.
+ * Direct property read helper. A throwing getter fails closed: the error
+ * propagates instead of returning a fallback value.
  */
 export function safeGet(obj, key) {
   try {
     return obj != null ? obj[key] : undefined;
-  } catch {
-    return undefined;
+  } catch (err) {
+    throw svgQueryFailClosed('SVG_QUERY_PROPERTY_READ_FAILED', 'safeGet: property read failed', err);
   }
 }
 
@@ -3615,18 +3601,14 @@ export function viewportTransform(viewportW, viewportH, viewBox, par) {
  * `<view>`/`<image>`-like node carrying `viewBox` +
  * `preserveAspectRatio` attributes, mapping its viewBox into the given
  * pixel viewport. Returns the affine `[a,b,c,d,e,f]` or null when the
- * viewBox or the viewport is unusable — never throws. The serializer
+ * viewBox or the viewport is unusable; node/attribute read failures throw typed errors. The serializer
  * uses this to bake nested viewport transforms (see serializeElement);
  * hosts may also call it directly for layout/debug.
  */
 export function svgViewportTransform(node, viewportW, viewportH) {
-  try {
-    if (!node || typeof node !== 'object') return null;
-    const vb = parseViewBox(attrValueFor(node, 'viewbox'));
-    return viewportTransform(viewportW, viewportH, vb, parsePreserveAspectRatio(attrValueFor(node, 'preserveaspectratio')));
-  } catch {
-    return null;
-  }
+  if (!node || typeof node !== 'object') return null;
+  const vb = parseViewBox(attrValueFor(node, 'viewbox'));
+  return viewportTransform(viewportW, viewportH, vb, parsePreserveAspectRatio(attrValueFor(node, 'preserveaspectratio')));
 }
 
 /**
@@ -3694,29 +3676,25 @@ export function resolveNestedViewport(node, parentW, parentH) {
  * attributes with `%` resolved against the parent viewport and `px`/
  * unitless lengths taken literally; a single resolved axis scales
  * through the viewBox aspect. Returns `{width, height}` with null axes
- * when unresolvable — never throws.
+ * when unresolvable; attribute read failures throw typed errors.
  */
 export function svgNestedViewportSize(node, parentW, parentH) {
-  try {
-    if (!node || typeof node !== 'object') return { width: null, height: null };
-    const { width, height } = resolveNestedViewport(node, parentW, parentH);
-    // Public contract: a single resolved axis scales through the
-    // viewBox aspect (the serializer resolves the other channels
-    // before falling back to this fill).
-    const vb = parseViewBox(attrValueFor(node, 'viewbox'));
-    if (!vb) return { width, height };
-    if (width !== null && height === null) {
-      const filled = (width * vb.height) / vb.width;
-      return { width, height: Number.isFinite(filled) && filled >= 0 ? filled : null };
-    }
-    if (height !== null && width === null) {
-      const filled = (height * vb.width) / vb.height;
-      return { width: Number.isFinite(filled) && filled >= 0 ? filled : null, height };
-    }
-    return { width, height };
-  } catch {
-    return { width: null, height: null };
+  if (!node || typeof node !== 'object') return { width: null, height: null };
+  const { width, height } = resolveNestedViewport(node, parentW, parentH);
+  // Public contract: a single resolved axis scales through the
+  // viewBox aspect (the serializer resolves the other channels
+  // before falling back to this fill).
+  const vb = parseViewBox(attrValueFor(node, 'viewbox'));
+  if (!vb) return { width, height };
+  if (width !== null && height === null) {
+    const filled = (width * vb.height) / vb.width;
+    return { width, height: Number.isFinite(filled) && filled >= 0 ? filled : null };
   }
+  if (height !== null && width === null) {
+    const filled = (height * vb.width) / vb.height;
+    return { width: Number.isFinite(filled) && filled >= 0 ? filled : null, height };
+  }
+  return { width, height };
 }
 
 export function fmtMatrixNum(n) {
@@ -3731,36 +3709,35 @@ export function matrixTransformAttr(m) {
 }
 
 export function attrValueFor(node, lowerName) {
-  if (node && typeof node.getAttribute === 'function') {
-    try {
-      const v = node.getAttribute(lowerName);
+  try {
+    const getAttr = node ? node.getAttribute : null;
+    if (typeof getAttr === 'function') {
+      const v = getAttr.call(node, lowerName);
       if (typeof v === 'string') return v;
       if (v !== null && v !== undefined) return String(v);
-    } catch { /* fall through to attribute maps */ }
-  }
-  const maps = [];
-  // M910: hostile `_attrs`/`attributes` getters degrade to no maps.
-  try {
-    if (node && node._attrs instanceof Map) maps.push(node._attrs);
-  } catch { /* skip hostile getter */ }
-  try {
-    if (node && node.attributes instanceof Map) maps.push(node.attributes);
-  } catch { /* skip hostile getter */ }
-  for (const map of maps) {
-    for (const [k, v] of map) {
-      if (String(k).toLowerCase() === lowerName) return v == null ? '' : String(v);
     }
-  }
-  if (node && node.attributes && typeof node.attributes === 'object'
-    && !(node.attributes instanceof Map)) {
-    for (const k of Object.keys(node.attributes)) {
-      if (String(k).toLowerCase() === lowerName) {
-        const v = node.attributes[k];
-        return v == null ? '' : String(v);
+    const maps = [];
+    const attrsMap = node ? node._attrs : null;
+    if (attrsMap instanceof Map) maps.push(attrsMap);
+    const namedMap = node ? node.attributes : null;
+    if (namedMap instanceof Map) maps.push(namedMap);
+    for (const map of maps) {
+      for (const [k, v] of map) {
+        if (String(k).toLowerCase() === lowerName) return v == null ? '' : String(v);
       }
     }
+    if (namedMap && typeof namedMap === 'object' && !(namedMap instanceof Map)) {
+      for (const k of Object.keys(namedMap)) {
+        if (String(k).toLowerCase() === lowerName) {
+          const v = namedMap[k];
+          return v == null ? '' : String(v);
+        }
+      }
+    }
+    return null;
+  } catch (err) {
+    throw svgQueryFailClosed('SVG_QUERY_ATTR_READ_FAILED', 'attrValueFor: attribute read failed', err);
   }
-  return null;
 }
 
 export function parseSvgLengthAttr(value) {
@@ -4058,12 +4035,13 @@ export function svgCssWidthPxOf(node, options = {}) {
           pushRawWidthChannels(channels, raw);
         }
       }
-    } catch { /* fall through to inline style */ }
+    } catch (err) {
+      throw svgQueryFailClosed('SVG_QUERY_RESOLVER_FAILED', 'svgCssWidthPxOf: resolveStyle read failed', err);
+    }
   }
   // 2. Inline style declaration (node.style string/object, then the style
   // attribute maps — the same precedence collectInlineDecls uses).
-  let decls = [];
-  try { decls = collectInlineDecls(node); } catch { decls = []; }
+  const decls = collectInlineDecls(node);
   const win = winningInlineDecl(decls, 'width');
   if (win && typeof win.value === 'string' && win.value.trim()) {
     channels.push({ kind: 'inline', value: win.value });
@@ -4126,8 +4104,8 @@ export function buildCustomScopeFor(node, customProps) {
   let parent = null;
   try {
     parent = node && typeof node === 'object' ? node.parentNode : null;
-  } catch {
-    parent = null;
+  } catch (err) {
+    throw svgQueryFailClosed('SVG_QUERY_PARENT_READ_FAILED', 'buildCustomScopeFor: parentNode read failed', err);
   }
   const scope = customScopeFor(parent, null);
   return mergeCustomPropsIntoScope(scope, customProps);
@@ -4175,13 +4153,10 @@ export function rootScopePieces(node, resolveStyle, options) {
     usesXlink: false,
     derived: { width: null, height: null },
   };
-  let resolved = null;
-  try { resolved = resolveStyleFor(node, resolveStyle); } catch { resolved = null; }
-  let inlineDecls = [];
-  try { inlineDecls = sanitizeStyleDecls(collectInlineDecls(node)); } catch { inlineDecls = []; }
+  const resolved = resolveStyleFor(node, resolveStyle);
+  const inlineDecls = sanitizeStyleDecls(collectInlineDecls(node));
   const declIndex = buildDeclIndex(inlineDecls);
-  let attrs;
-  try { attrs = buildAttrMap(node, ctx); } catch { attrs = new Map(); }
+  const attrs = buildAttrMap(node, ctx);
   const varScope = customScopeFor(node, null);
   if (resolved && resolved[CUSTOM_PROPS] && typeof resolved[CUSTOM_PROPS] === 'object') {
     for (const [k, v] of Object.entries(resolved[CUSTOM_PROPS])) varScope.set(k, v);
@@ -4327,12 +4302,7 @@ export function rootEffectiveFill(node, options = {}) {
  */
 export function resolvedStyleSignature(node, resolveStyle) {
   if (resolveStyle === null || resolveStyle === undefined) return '';
-  let resolved;
-  try {
-    resolved = resolveStyleFor(node, resolveStyle);
-  } catch (err) {
-    return `!err:${err && err.message ? err.message : String(err)}`;
-  }
+  const resolved = resolveStyleFor(node, resolveStyle);
   if (!resolved) return '';
   if (activeSvgQueryKernel !== null) {
     const props = [];
@@ -4920,10 +4890,11 @@ export function isSvgQueryKernelAdapter(value) {
 }
 
 function readSvgQueryBindingProperty(target, key) {
+  if (target === null || target === undefined) return undefined;
   try {
     return target[key];
-  } catch {
-    return undefined;
+  } catch (err) {
+    throw svgQueryFailClosed('SVG_QUERY_BINDING_READ_FAILED', 'SVG query kernel binding property read failed', err);
   }
 }
 

@@ -185,44 +185,28 @@ function isSvgElement(node) {
 }
 
 function childrenOf(node) {
-  // M22 hot-path: hostile childNodes getters degrade to [] (collectSvgNodes
-  // and signatureOf walk through this helper; a Proxy-backed tree must not
-  // throw out of scan/refresh).
-  try {
-    return node && Array.isArray(node.childNodes) ? node.childNodes : [];
-  } catch {
-    return [];
-  }
+  return node && Array.isArray(node.childNodes) ? node.childNodes : [];
 }
 
 function attrEntriesOf(node) {
   // M86 round-3: the Map channels return the live entries iterator instead
   // of materializing a pair array. The signature walk iterates it once and
   // never mutates the source map mid-walk, so the `parts.sort()` verdict is
-  // unchanged; an entries() throw still degrades to the next channel
-  // exactly like the spread did.
-  try {
-    if (node._attrs instanceof Map) return node._attrs.entries();
-  } catch { /* fall through */ }
-  try {
-    if (node.attributes instanceof Map) return node.attributes.entries();
-  } catch { /* fall through */ }
-  try {
-    if (typeof node.getAttributeNames === 'function') {
-      const out = [];
-      for (const name of node.getAttributeNames()) {
-        let v = '';
-        try { v = node.getAttribute(name); } catch { v = ''; }
-        out.push([name, v ?? '']);
-      }
-      return out;
+  // unchanged. A throwing channel fails closed instead of falling through.
+  if (node && node._attrs instanceof Map) return node._attrs.entries();
+  if (node && node.attributes instanceof Map) return node.attributes.entries();
+  const named = node ? node.attributes : null;
+  if (node && typeof node.getAttributeNames === 'function') {
+    const out = [];
+    for (const name of node.getAttributeNames()) {
+      const v = node.getAttribute(name);
+      out.push([name, v ?? '']);
     }
-  } catch { /* fall through */ }
-  try {
-    if (node.attributes && typeof node.attributes === 'object') {
-      return Object.entries(node.attributes);
-    }
-  } catch { /* fall through */ }
+    return out;
+  }
+  if (named && typeof named === 'object') {
+    return Object.entries(named);
+  }
   return [];
 }
 
@@ -235,7 +219,7 @@ function mapAttrValue(node, lowerName) {
   // getAttributeNames channel, then the plain-object channel — the
   // first channel that carries the name decides, as before.
   const fromMap = (map) => {
-    let hit = map.has(lowerName);
+    const hit = map.has(lowerName);
     if (hit) {
       const v = map.get(lowerName);
       return { found: true, value: v == null ? '' : String(v) };
@@ -247,39 +231,32 @@ function mapAttrValue(node, lowerName) {
     }
     return { found: false, value: null };
   };
-  try {
-    if (node && node._attrs instanceof Map) {
-      const hit = fromMap(node._attrs);
+  if (node) {
+    const attrs = node._attrs;
+    if (attrs instanceof Map) {
+      const hit = fromMap(attrs);
       if (hit.found) return hit.value;
     }
-  } catch { /* fall through */ }
-  try {
-    if (node && node.attributes instanceof Map) {
-      const hit = fromMap(node.attributes);
+    const named = node.attributes;
+    if (named instanceof Map) {
+      const hit = fromMap(named);
       if (hit.found) return hit.value;
     }
-  } catch { /* fall through */ }
-  try {
     if (typeof node.getAttributeNames === 'function') {
-      let getAttr = null;
-      try { getAttr = typeof node.getAttribute === 'function' ? node.getAttribute : null; }
-      catch { getAttr = null; }
+      const getAttr = typeof node.getAttribute === 'function' ? node.getAttribute : null;
       for (const name of node.getAttributeNames()) {
         if (String(name).toLowerCase() !== lowerName) continue;
-        let v = '';
-        try { v = getAttr ? getAttr.call(node, name) : ''; } catch { v = ''; }
+        const v = getAttr ? getAttr.call(node, name) : '';
         return v == null ? '' : String(v);
       }
       return null;
     }
-  } catch { /* fall through */ }
-  try {
-    if (node && node.attributes && typeof node.attributes === 'object') {
-      for (const [k, v] of Object.entries(node.attributes)) {
+    if (named && typeof named === 'object') {
+      for (const [k, v] of Object.entries(named)) {
         if (String(k).toLowerCase() === lowerName) return v == null ? '' : String(v);
       }
     }
-  } catch { /* fall through */ }
+  }
   return null;
 }
 
@@ -289,12 +266,8 @@ function deriveSize(node) {
   // the other through the viewBox aspect; otherwise the viewBox size).
   // Fractional viewBox dimensions are preserved here — raster pixel
   // rounding happens in the raster cache (normalizeRasterDims).
-  try {
-    const size = svgIntrinsicSizeOf(node);
-    return size ? { width: size.width, height: size.height } : null;
-  } catch {
-    return null;
-  }
+  const size = svgIntrinsicSizeOf(node);
+  return size ? { width: size.width, height: size.height } : null;
 }
 
 // M841: default raster size = intrinsic size, upscaled (never downscaled)
@@ -306,12 +279,7 @@ function deriveSize(node) {
 // widths are not convertible here and keep the intrinsic size.
 function cssUpscaledSize(node, size, resolveStyle, rootFontSize) {
   if (!size || !(size.width > 0) || !(size.height > 0)) return size;
-  let css = null;
-  try {
-    css = svgCssWidthPxOf(node, { resolveStyle, rootFontSize });
-  } catch {
-    return size;
-  }
+  const css = svgCssWidthPxOf(node, { resolveStyle, rootFontSize });
   if (!css || css.kind !== 'px' || !(css.value > size.width)) return size;
   const ratio = svgAspectRatioOf(node) || size;
   const upW = Math.round(css.value);
@@ -357,12 +325,8 @@ function scaleOneSided(width, height, node, explicitWidth, explicitHeight) {
 // fill resolution, so the key segment tracks exactly what the raster
 // bakes ('' when the root declares no fill).
 function rootColorFillFor(node, resolveStyle, customProps, colorOverride) {
-  try {
-    const both = rootEffectiveColorAndFill(node, { resolveStyle, customProps, colorOverride });
-    return { color: both.color, fill: both.fill };
-  } catch {
-    return { color: '', fill: '' };
-  }
+  const both = rootEffectiveColorAndFill(node, { resolveStyle, customProps, colorOverride });
+  return { color: both.color, fill: both.fill };
 }
 
 // M742-r2 P2-1: deterministic fingerprint of the effective var() scope
@@ -374,16 +338,12 @@ function rootColorFillFor(node, resolveStyle, customProps, colorOverride) {
 // entry's bitmap. Entries are sorted by name; values are encoded so
 // separators cannot collide. An empty scope fingerprints to ''.
 function customScopeFingerprint(node, customProps) {
-  try {
-    const scope = buildCustomScopeFor(node, customProps);
-    if (!(scope instanceof Map) || scope.size === 0) return '';
-    const names = [...scope.keys()].sort();
-    return names
-      .map((name) => `${encodeURIComponent(name)}=${encodeURIComponent(String(scope.get(name)))}`)
-      .join('&');
-  } catch {
-    return '';
-  }
+  const scope = buildCustomScopeFor(node, customProps);
+  if (!(scope instanceof Map) || scope.size === 0) return '';
+  const names = [...scope.keys()].sort();
+  return names
+    .map((name) => `${encodeURIComponent(name)}=${encodeURIComponent(String(scope.get(name)))}`)
+    .join('&');
 }
 
 // M1318: collision-proof additive discriminator for the variant id.
@@ -416,19 +376,18 @@ function encodeKeySegment(value) {
   const s = value === null || value === undefined ? '' : String(value);
   try {
     return encodeURIComponent(s);
-  } catch {
+  } catch (err) {
+    if (!(err instanceof URIError)) throw err;
     // Lone surrogate(s): percent-encode the raw UTF-16 code units so the
-    // segment stays a stable, reversible distinct string instead of
-    // throwing URIError out of ensure()/get(). Distinct lone code units
-    // map to distinct %uXXXX tokens; well-formed text never hits this.
+    // segment stays a stable, reversible distinct string. Distinct lone
+    // code units map to distinct %uXXXX tokens.
     let out = '';
     for (let i = 0; i < s.length; i += 1) {
       const code = s.charCodeAt(i);
       if (code >= 0xd800 && code <= 0xdfff) {
         out += `%u${code.toString(16).padStart(4, '0')}`;
       } else {
-        const ch = s[i];
-        try { out += encodeURIComponent(ch); } catch { out += `%u${code.toString(16).padStart(4, '0')}`; }
+        out += encodeURIComponent(s[i]);
       }
     }
     return out;
@@ -468,11 +427,7 @@ function variantDiscriminator(widthStr, heightStr, dprStr, encodedColor, encoded
 }
 
 function styleSignatureFor(node, resolveStyle) {
-  try {
-    return resolvedStyleSignature(node, resolveStyle);
-  } catch {
-    return '!err';
-  }
+  return resolvedStyleSignature(node, resolveStyle);
 }
 
 function inlineStyleSignatureOf(node) {
@@ -481,21 +436,19 @@ function inlineStyleSignatureOf(node) {
   if (!style || typeof style !== 'object') return '';
   if (typeof style.cssText === 'string' && style.cssText) return `;${style.cssText}`;
   let parts = '';
-  try {
-    for (const key of Object.keys(style)) {
-      if (key === 'cssText' || key === 'length') continue;
-      const val = style[key];
-      if (val === null || val === undefined || typeof val === 'function') continue;
-      if (typeof val === 'object') {
-        if (typeof val.value === 'string' && val.value) {
-          parts += `;${String(key)}=${val.value}${val.important === true ? '!important' : ''}`;
-        }
-        continue;
+  for (const key of Object.keys(style)) {
+    if (key === 'cssText' || key === 'length') continue;
+    const val = style[key];
+    if (val === null || val === undefined || typeof val === 'function') continue;
+    if (typeof val === 'object') {
+      if (typeof val.value === 'string' && val.value) {
+        parts += `;${String(key)}=${val.value}${val.important === true ? '!important' : ''}`;
       }
-      const text = String(val).trim();
-      if (text) parts += `;${String(key)}=${text}`;
+      continue;
     }
-  } catch { return ';?style'; }
+    const text = String(val).trim();
+    if (text) parts += `;${String(key)}=${text}`;
+  }
   return parts;
 }
 
@@ -547,12 +500,8 @@ function signatureOf(root, resolveStyle) {
         continue;
       }
       const parts = [];
-      try {
-        for (const [k, v] of attrEntriesOf(node)) {
-          parts.push(`${String(k)}=${v == null ? '' : String(v)}`);
-        }
-      } catch {
-        parts.push('?');
+      for (const [k, v] of attrEntriesOf(node)) {
+        parts.push(`${String(k)}=${v == null ? '' : String(v)}`);
       }
       parts.sort();
       out += `<${tagLowerOf(node)}[${parts.join('\u0001')}]`;
@@ -868,15 +817,10 @@ export function createSvgResourceRegistry(options = {}) {
     if (explicitColor !== null) {
       color = explicitColor;
       if (/var\(/i.test(explicitColor)) {
-        let resolved = null;
-        try {
-          resolved = resolveVarTokenValue(
-            explicitColor,
-            buildCustomScopeFor(node, customProps),
-          );
-        } catch {
-          resolved = null;
-        }
+        const resolved = resolveVarTokenValue(
+          explicitColor,
+          buildCustomScopeFor(node, customProps),
+        );
         if (resolved !== null && resolved.trim()) color = resolved.trim();
       }
       // M22 hot-path: one combined traversal for the fill identity (the
@@ -1178,12 +1122,8 @@ export function createSvgResourceRegistry(options = {}) {
     unsubscribe = null;
     const source = dirtySourceOf(currentDoc);
     if (source) {
-      try {
-        const off = source.onDirtyBatch(onDirtyBatch);
-        if (typeof off === 'function') unsubscribe = off;
-      } catch {
-        unsubscribe = null;
-      }
+      const off = source.onDirtyBatch(onDirtyBatch);
+      if (typeof off === 'function') unsubscribe = off;
     }
   }
 
@@ -1191,7 +1131,7 @@ export function createSvgResourceRegistry(options = {}) {
     const off = unsubscribe;
     unsubscribe = null;
     if (off) {
-      try { off(); } catch { /* disposal stays best-effort */ }
+      off();
     }
   }
 
