@@ -249,13 +249,15 @@ test('layout feedback captures AIR1 layout boxes and syncs clientWidth/clientHei
     await boot.init();
     const panel = boot.doc.getElementById('panel');
     assert.equal(boot.doc._layoutProvider, boot.layout.provider);
-    assert.equal(boot.doc.body.clientWidth, 640, 'root fallback uses the viewport before the first layout');
-    assert.equal(boot.doc.body.clientHeight, 480);
+    assert.equal(boot.doc.body.clientWidth, 0, 'no viewport root fallback before the first layout capture');
+    assert.equal(boot.doc.body.clientHeight, 0);
     assert.equal(panel.clientWidth, 0, 'no box exists before the assembly lays out');
     assert.equal(boot.layout.getRect(panel), null);
 
     const result = boot.render(16);
     assert.equal(result.rendered, true);
+    assert.equal(boot.doc.body.clientWidth, 640, 'body box comes from captured AIR1 layout after render');
+    assert.equal(boot.doc.body.clientHeight, 480);
     assert.equal(panel.clientWidth, 120);
     assert.equal(panel.clientHeight, 48);
     assert.deepEqual(panel.getBoundingClientRect(), {
@@ -275,14 +277,16 @@ test('layout feedback captures AIR1 layout boxes and syncs clientWidth/clientHei
   }
 });
 
-test('getLayoutOf fallback and viewport root fallback cover nodes without runtime layout boxes', async () => {
+test('missing runtime layout boxes return null geometry and never invoke getLayoutOf/root fallback (ADR-037)', async () => {
   const html = '<html><body><div id="ghost"></div><div id="sized"></div></body></html>';
   const stubAssembly = createStubAssemblyFactory({ skipLayout: true });
+  let getLayoutOfCalls = 0;
   const { boot } = buildBoot({
     html,
     baseUrl: undefined,
     stubAssembly,
     getLayoutOf(node) {
+      getLayoutOfCalls += 1;
       if (node && node.getAttribute && node.getAttribute('id') === 'sized') {
         return { x: 5, y: 6, width: 40, height: 20 };
       }
@@ -291,14 +295,19 @@ test('getLayoutOf fallback and viewport root fallback cover nodes without runtim
   });
   try {
     await boot.init();
-    assert.equal(boot.doc.getElementById('sized').clientWidth, 40);
-    assert.equal(boot.doc.getElementById('sized').clientHeight, 20);
-    assert.equal(boot.doc.getElementById('sized').getBoundingClientRect().left, 5);
+    const sized = boot.doc.getElementById('sized');
+    assert.equal(boot.layout.getRect(sized), null);
+    assert.equal(sized.clientWidth, 0);
+    assert.equal(sized.clientHeight, 0);
+    assert.equal(sized.getBoundingClientRect().left, 0);
     assert.equal(boot.doc.getElementById('ghost').clientWidth, 0);
-    assert.equal(boot.doc.documentElement.clientWidth, 640);
+    assert.equal(boot.doc.documentElement.clientWidth, 0);
     const stats = boot.layout.getStats();
-    assert.ok(stats.fallbackHits >= 2);
+    assert.equal(stats.fallbackHits, 0);
+    assert.equal(stats.rootFallback, 0);
     assert.equal(stats.captures, 0);
+    assert.ok(stats.misses >= 1);
+    assert.equal(getLayoutOfCalls, 0, 'getLayoutOf fallback is never invoked');
   } finally {
     boot.dispose();
   }

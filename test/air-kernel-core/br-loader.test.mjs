@@ -348,7 +348,7 @@ test('DecompressionStream failures fail closed (constructor, missing surfaces, r
   );
 });
 
-test('live wasm loader path: plain 404 falls back to the real .wasm.br artifact and fails closed on corruption', async () => {
+test('live wasm loader path ADR-037: plain 404 never switches to .br, explicit .br format still decodes real artifact and fails closed on corruption', async () => {
   const PLAIN = 'https://cdn.test/game/audit_core.wasm';
   const BR = 'https://cdn.test/game/audit_core.wasm.br';
   const calls = [];
@@ -358,17 +358,50 @@ test('live wasm loader path: plain 404 falls back to the real .wasm.br artifact 
     return Promise.reject(new Error(`404 ${url}`));
   };
   const loader = createWasmLoader({ fetchBytes, decompressBrotli: zlibDecompress });
-  const out = await loader.fetchWasm(PLAIN);
+  await assert.rejects(
+    loader.fetchWasm(PLAIN),
+    (err) => {
+      assert.equal(isAirWebBootError(err), true);
+      assert.equal(err.code, CODES.WASM_FETCH_FAILED);
+      assert.equal(err.details.url, PLAIN);
+      assert.ok(err.cause && /404/.test(err.cause.message), 'original fetch 404 cause preserved');
+      return true;
+    },
+  );
+  assert.deepEqual(calls, [PLAIN], 'plain 404 must never fall back to requesting .wasm.br');
+
+  calls.length = 0;
+  const out = await loader.fetchWasm(BR);
   assert.equal(out.source, 'br');
   assert.equal(out.url, BR);
   assert.equal(out.compressedBytes, CORE_BR.byteLength);
   assert.equal(out.decompressedBytes, CORE_WASM.byteLength);
   assert.equal(bytesEqual(out.bytes, CORE_WASM), true);
-  assert.deepEqual(calls, [PLAIN, BR]);
+  assert.deepEqual(calls, [BR]);
 
-  const standalone = await fetchWasmWithLoader(PLAIN, { decompressBrotli: zlibDecompress }, { fetchBytes });
+  calls.length = 0;
+  const standalone = await fetchWasmWithLoader(BR, { decompressBrotli: zlibDecompress }, { fetchBytes });
   assert.equal(standalone.source, 'br');
   assert.equal(bytesEqual(standalone.bytes, CORE_WASM), true);
+  assert.deepEqual(calls, [BR]);
+
+  calls.length = 0;
+  const explicitBr = await loader.fetchWasm(PLAIN, { preferBr: true });
+  assert.equal(explicitBr.source, 'br');
+  assert.equal(explicitBr.url, BR);
+  assert.equal(bytesEqual(explicitBr.bytes, CORE_WASM), true);
+  assert.deepEqual(calls, [BR], 'explicit preferBr:true fetches only the brotli URL once without touching plain');
+
+  const brFailCalls = [];
+  const brFailLoader = createWasmLoader({
+    fetchBytes: (url) => { brFailCalls.push(url); return Promise.reject(new Error('br 404 ' + url)); },
+    decompressBrotli: zlibDecompress,
+  });
+  await assert.rejects(
+    brFailLoader.fetchWasm(PLAIN, { preferBr: true }),
+    (err) => err.code === CODES.WASM_FETCH_FAILED && err.details.url === BR,
+  );
+  assert.deepEqual(brFailCalls, [BR], 'explicit preferBr:true failure never falls back to plain .wasm');
 
   const corrupt = corruptCopy(CORE_BR, [200, CORE_BR.byteLength - 100]);
   const corruptLoader = createWasmLoader({
@@ -376,7 +409,7 @@ test('live wasm loader path: plain 404 falls back to the real .wasm.br artifact 
     decompressBrotli: zlibDecompress,
   });
   await assert.rejects(
-    corruptLoader.fetchWasm(PLAIN),
+    corruptLoader.fetchWasm(BR),
     (err) => err.code === CODES.WASM_BR_DECOMPRESS_FAILED && err.details.url === BR,
   );
 
@@ -386,7 +419,7 @@ test('live wasm loader path: plain 404 falls back to the real .wasm.br artifact 
     decompressBrotli: zlibDecompress,
   });
   await assert.rejects(
-    invalidLoader.fetchWasm(PLAIN),
+    invalidLoader.fetchWasm(BR),
     (err) => err.code === CODES.WASM_INVALID && err.details.url === BR,
   );
 });

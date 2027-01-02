@@ -107,7 +107,9 @@ test('m891 doc loader: never-settling fetch times out via fetchTimeoutMs, counts
     baseUrl: BASE,
   });
   await assert.rejects(loader.load('assets/models/icons/unit_knight.png', {}), (err) => {
-    assert.match(err.message, /image fetch failed for https:\/\/games\.test\/game\/assets\/models\/icons\/unit_knight\.png: document image fetch timed out after 20ms/);
+    assert.equal(err.code, 'AIR_WEB_BOOT_IMAGE_FETCH_FAILED');
+    assert.match(err.message, /document image fetch timed out after 20ms/);
+    assert.equal(err.cause && err.cause.code, 'IMAGE_TIMEOUT');
     return true;
   });
   const stats = loader.getStats();
@@ -157,18 +159,19 @@ test('m891 doc loader: fetchTimeoutMs does not disturb a normal fetch+decode', a
 });
 
 // ---------------------------------------------------------------------------
-// Decode leg bound + fetched-bytes <img> retry (M891)
+// Decode leg bound: fail-closed timeout, never <img> retry (ADR-037)
 // ---------------------------------------------------------------------------
 
-test('m891 doc loader: never-settling byte decoders time out and retry fetched PNG bytes through the <img> leg', async () => {
+test('m891 doc loader ADR-037: never-settling canonical byte decoder times out fail-closed without <img> retry', async () => {
   const { FakeImage, instances } = makeFakeImageClass({ naturalWidth: 256, naturalHeight: 256 });
   let platformCalls = 0;
+  let bitmapCalls = 0;
   const loader = createDocumentImageLoader({
     env: {
       Image: FakeImage,
       Blob: FakeBlob,
       fetch: () => Promise.resolve(pngFetchResponse()),
-      createImageBitmap: never,
+      createImageBitmap: () => { bitmapCalls += 1; return never(); },
     },
     platform: {
       decodeImage: () => { platformCalls += 1; return never(); },
@@ -176,29 +179,24 @@ test('m891 doc loader: never-settling byte decoders time out and retry fetched P
     decodeTimeoutMs: 20,
     baseUrl: BASE,
   });
-  const result = await loader.load('assets/models/icons/unit_knight.png', {});
-  assert.equal(result.width, 256);
-  assert.equal(result.height, 256);
-  assert.equal(platformCalls, 1);
-  assert.equal(instances.length, 1, 'timed-out fetched PNG retries through the element leg');
-  assert.ok(
-    instances[0].src.startsWith('data:image/png;base64,'),
-    `fetched PNG re-encodes with the sniffed png mime, got ${instances[0].src.slice(0, 60)}`,
-  );
-  assert.equal(
-    Buffer.from(instances[0].src.split(',')[1], 'base64').toString('hex'),
-    Buffer.from(PNG_MAGIC).toString('hex'),
-    'the element leg receives the fetched bytes verbatim',
-  );
+  await assert.rejects(loader.load('assets/models/icons/unit_knight.png', {}), (err) => {
+    assert.equal(err.code, 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED');
+    assert.equal(err.message, 'document image decode timed out after 20ms');
+    assert.equal(err.cause && err.cause.code, 'IMAGE_TIMEOUT');
+    return true;
+  });
+  assert.equal(platformCalls, 1, 'canonical platform.decodeImage invoked exactly once');
+  assert.equal(bitmapCalls, 0, 'never falls back to env.createImageBitmap after platform timeout');
+  assert.equal(instances.length, 0, 'never constructs <img> retry after decoder timeout');
   const stats = loader.getStats();
-  assert.equal(stats.imageElement, 1);
-  assert.equal(stats.decoded, 1);
-  assert.equal(stats.failed, 0);
+  assert.equal(stats.imageElement, 0);
+  assert.equal(stats.decoded, 0);
+  assert.equal(stats.failed, 1);
   assert.equal(loader.getPending(), 0);
 });
 
-test('m891 doc loader: fetched PNG whose decoders all time out and whose element leg also fails settles failed with the timeout cause', async () => {
-  const { FakeImage } = makeFakeImageClass({ failLoad: true });
+test('m891 doc loader ADR-037: decoder timeout settles failed with timeout cause and imageElement stays 0', async () => {
+  const { FakeImage, instances } = makeFakeImageClass({ failLoad: true });
   const loader = createDocumentImageLoader({
     env: {
       Image: FakeImage,
@@ -212,10 +210,12 @@ test('m891 doc loader: fetched PNG whose decoders all time out and whose element
     baseUrl: BASE,
   });
   await assert.rejects(loader.load('assets/models/icons/unit_knight.png', {}), (err) => {
-    assert.match(err.message, /document image decode failed/);
-    assert.match(err.message, /timed out/, 'the first (timeout) cause stays first');
+    assert.equal(err.code, 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED');
+    assert.match(err.message, /document image decode timed out after 20ms/);
+    assert.equal(err.cause && err.cause.code, 'IMAGE_TIMEOUT', 'timeout cause preserved');
     return true;
   });
+  assert.equal(instances.length, 0);
   const stats = loader.getStats();
   assert.equal(stats.failed, 1);
   assert.equal(stats.imageElement, 0);
@@ -239,50 +239,53 @@ test('m891 doc loader: fetched bytes that reject with a real decode error do NOT
   assert.equal(loader.getStats().imageElement, 0);
 });
 
-test('m891 doc loader: never-settling decode with no <img> leg settles failed instead of holding pending', async () => {
+test('m891 doc loader ADR-037: never-settling decode with no element leg settles failed instead of holding pending', async () => {
   const loader = createDocumentImageLoader({
     env: { fetch: () => Promise.resolve(pngFetchResponse()) },
     platform: { decodeImage: never },
     decodeTimeoutMs: 20,
     baseUrl: BASE,
   });
-  await assert.rejects(loader.load('assets/models/icons/unit_archer.png', {}), /document image decode failed.*timed out/);
+  await assert.rejects(loader.load('assets/models/icons/unit_archer.png', {}), /document image decode timed out after 20ms/);
   assert.equal(loader.getPending(), 0);
   assert.equal(loader.getStats().failed, 1);
   assert.match(loader.getStats().lastError, /timed out/);
 });
 
-test('m891 doc loader: data-URL load with never-settling decoders times out per leg and fails closed', async () => {
+test('m891 doc loader ADR-037: data-URL load with never-settling decoders times out and fails closed without fallback', async () => {
+  let bitmapCalls = 0;
   const loader = createDocumentImageLoader({
-    env: { Blob: FakeBlob, createImageBitmap: never },
+    env: { Blob: FakeBlob, createImageBitmap: () => { bitmapCalls += 1; return never(); } },
     platform: { decodeImage: never },
     decodeTimeoutMs: 20,
     baseUrl: BASE,
   });
   await assert.rejects(loader.load(svgDataUrl(PLAY_ICON), {}), (err) => {
-    assert.match(err.message, /document image decode failed/);
+    assert.equal(err.code, 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED');
+    assert.match(err.message, /document image decode timed out after 20ms/);
     assert.match(err.message, /timed out/);
     return true;
   });
+  assert.equal(bitmapCalls, 0, 'env.createImageBitmap is not used as fallback after platform timeout');
   const stats = loader.getStats();
   assert.equal(stats.dataUrlCalls, 1);
   assert.equal(stats.failed, 1);
   assert.equal(loader.getPending(), 0);
 });
 
-test('m891 doc loader: fetchTimeoutMs null keeps the historical unbounded pending behaviour', async () => {
+test('m891 doc loader: fetchTimeoutMs null keeps explicit unbounded pending behaviour', async () => {
   const loader = createDocumentImageLoader({
     env: { fetch: never },
     fetchTimeoutMs: null,
     decodeTimeoutMs: null,
     baseUrl: BASE,
   });
+  let settledErr = null;
   const pendingLoad = loader.load('assets/models/icons/unit_knight.png', {});
-  // Attach handlers immediately so the eventual (never) settle cannot surface
-  // as an unhandled rejection if the test process outlives it.
-  pendingLoad.catch(() => {});
+  pendingLoad.then(() => { settledErr = 'resolved'; }, (err) => { settledErr = err; });
   await new Promise((resolve) => setTimeout(resolve, 60));
-  assert.equal(loader.getPending(), 1, 'unbounded default keeps the historical pending behaviour');
+  assert.equal(settledErr, null, 'explicit null budget neither resolves nor rejects within 60ms');
+  assert.equal(loader.getPending(), 1, 'explicit null budget keeps pending behaviour');
   assert.equal(loader.getStats().decoded, 0);
   assert.equal(loader.getStats().failed, 0);
   assert.equal(loader.getStats().fetchTimeouts, 0);
@@ -292,8 +295,9 @@ test('m891 doc loader: fetchTimeoutMs null keeps the historical unbounded pendin
 // SVG adapter decode bound (M891)
 // ---------------------------------------------------------------------------
 
-test('m891 svg decoder: never-settling createImageBitmap/platform legs time out and fall through to the <img> leg', async () => {
+test('m891 svg decoder ADR-037: never-settling canonical createImageBitmap times out without platform or <img> fallback', async () => {
   const { FakeImage, instances } = makeFakeImageClass({ naturalWidth: 64, naturalHeight: 64 });
+  let platformCalls = 0;
   const decoder = createSvgImageDecoder({
     env: {
       Image: FakeImage,
@@ -303,18 +307,23 @@ test('m891 svg decoder: never-settling createImageBitmap/platform legs time out 
         return never();
       },
     },
-    platform: { decodeImage: never },
+    platform: { decodeImage: () => { platformCalls += 1; return never(); } },
     decodeTimeoutMs: 20,
   });
-  const result = await decoder(svgDataUrl(PLAY_ICON), { width: 64, height: 64, dpr: 1 });
-  assert.equal(result.width, 64);
-  assert.equal(instances.length, 1);
-  assert.equal(decoder.getStats().imageElement, 1);
-  assert.equal(decoder.getStats().failed, 0);
+  await assert.rejects(decoder(svgDataUrl(PLAY_ICON), { width: 64, height: 64, dpr: 1 }), (err) => {
+    assert.equal(err.code, 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED');
+    assert.equal(err.message, 'svg image decode timed out after 20ms');
+    assert.equal(err.cause && err.cause.code, 'IMAGE_TIMEOUT');
+    return true;
+  });
+  assert.equal(instances.length, 0);
+  assert.equal(platformCalls, 0, 'platform.decodeImage is not a fallback when createImageBitmap times out');
+  assert.equal(decoder.getStats().imageElement, 0);
+  assert.equal(decoder.getStats().failed, 1);
 });
 
-test('m891 svg decoder: every leg timing out settles failed with the timeout cause', async () => {
-  const { FakeImage } = makeFakeImageClass({ neverSettles: true });
+test('m891 svg decoder ADR-037: decoder timeout settles failed with timeout cause and never <img>', async () => {
+  const { FakeImage, instances } = makeFakeImageClass({ neverSettles: true });
   const decoder = createSvgImageDecoder({
     env: { Image: FakeImage, Blob: FakeBlob, createImageBitmap: never },
     platform: { decodeImage: never },
@@ -324,10 +333,13 @@ test('m891 svg decoder: every leg timing out settles failed with the timeout cau
   await assert.rejects(
     decoder(svgDataUrl(PLAY_ICON), { width: 24, height: 24, dpr: 1 }),
     (err) => {
-      assert.match(err.message, /svg image decode failed: svg image decode timed out after 20ms/);
+      assert.equal(err.code, 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED');
+      assert.match(err.message, /^svg image decode timed out after 20ms$/);
+      assert.equal(err.cause && err.cause.code, 'IMAGE_TIMEOUT');
       return true;
     },
   );
+  assert.equal(instances.length, 0);
   const stats = decoder.getStats();
   assert.equal(stats.failed, 1);
   assert.match(stats.lastError, /timed out/);

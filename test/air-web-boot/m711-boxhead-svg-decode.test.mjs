@@ -1,11 +1,9 @@
-// M711: boxhead inline SVG raster decode regressions.
+// M711 + ADR-037: boxhead inline SVG raster decode through a single canonical decoder.
 //
-// M696 survey observed boxhead with images.svg.error=14 (every inline SVG
-// failed with "decodeImage failed") while document <img> data-URL decodes
-// succeeded. Root cause (verified in headless Chrome 159): createImageBitmap
-// rejects Blob inputs (SVG and PNG alike) with InvalidStateError, while the
-// same bytes decode through an <img> element. createSvgImageDecoder must
-// therefore fall back to an off-DOM <img> load + createImageBitmap(img).
+// ADR-037: createSvgImageDecoder selects ONE canonical decoder up front
+// (env.createImageBitmap, else platform.decodeImage, else env.decodeImage) and
+// fails closed with typed AirWebBootError on rejection/timeout — no <img> leg,
+// no secondary decoder fallback, no env.Image access.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -95,9 +93,10 @@ function makeFakeImageClass(behavior = {}) {
   return { FakeImage, instances };
 }
 
-test('m711: Blob createImageBitmap rejection (headless Chrome) falls back to <img> rasterize', async () => {
+test('m711 ADR-037: canonical createImageBitmap rejection fails closed without <img> or platform retry', async () => {
   const { FakeImage, instances } = makeFakeImageClass({ naturalWidth: 24, naturalHeight: 24 });
   const bitmapCalls = [];
+  let platformCalls = 0;
   const decoder = createSvgImageDecoder({
     env: {
       Image: FakeImage,
@@ -109,40 +108,58 @@ test('m711: Blob createImageBitmap rejection (headless Chrome) falls back to <im
       },
     },
     platform: {
-      decodeImage() { throw new Error('platform bitmap leg must also fail like the host'); },
+      decodeImage() { platformCalls += 1; throw new Error('platform decoder must not be used as fallback'); },
     },
   });
 
-  const result = await decoder(svgDataUrl(bhIcon('play')), { width: 24, height: 24, dpr: 1 });
-  assert.equal(result.width, 24);
-  assert.equal(result.height, 24);
-  assert.equal(result.image.viaImg, true);
-  assert.equal(instances.length, 1);
-  assert.ok(instances[0].src.startsWith('data:image/svg+xml'));
-  assert.equal(bitmapCalls.length, 2, 'Blob attempt then img rasterize');
+  await assert.rejects(
+    decoder(svgDataUrl(bhIcon('play')), { width: 24, height: 24, dpr: 1 }),
+    (err) => {
+      assert.equal(err.code, 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED');
+      assert.match(err.message, /svg image decode failed: The source image could not be decoded\./);
+      assert.ok(err.cause, 'original decode error preserved on cause');
+      return true;
+    },
+  );
+  assert.equal(instances.length, 0, 'never constructs <img> fallback');
+  assert.equal(bitmapCalls.length, 1, 'canonical createImageBitmap called exactly once');
+  assert.equal(platformCalls, 0, 'never falls back to platform.decodeImage');
   const stats = decoder.getStats();
-  assert.equal(stats.imageElement, 1);
+  assert.equal(stats.imageElement, 0);
   assert.equal(stats.createImageBitmap, 0);
-  assert.equal(stats.failed, 0);
+  assert.equal(stats.failed, 1);
 });
 
-test('m711: without createImageBitmap the decoded <img> element itself is the image', async () => {
+test('m711: without createImageBitmap platform.decodeImage is the single canonical decoder (never <img>)', async () => {
   const { FakeImage, instances } = makeFakeImageClass({ naturalWidth: 48, naturalHeight: 48 });
-  const decoder = createSvgImageDecoder({ env: { Image: FakeImage } });
+  const platformBitmap = { viaPlatform: true, width: 48, height: 48 };
+  const decoder = createSvgImageDecoder({
+    env: { Image: FakeImage },
+    platform: { decodeImage: () => Promise.resolve(platformBitmap) },
+  });
   const result = await decoder(svgDataUrl(bhIcon('gear')), { width: 24, height: 24, dpr: 1 });
-  assert.equal(result.image, instances[0]);
+  assert.equal(result.image, platformBitmap);
   assert.equal(result.width, 48);
   assert.equal(result.height, 48);
-  assert.equal(decoder.getStats().imageElement, 1);
+  assert.equal(instances.length, 0);
+  assert.equal(decoder.getStats().platform, 1);
+  assert.equal(decoder.getStats().imageElement, 0);
 });
 
-test('m711: <img> without natural size falls back to the requested raster size', async () => {
-  const { FakeImage } = makeFakeImageClass({ naturalWidth: 0, naturalHeight: 0 });
+test('m711 ADR-037: env with only Image and no canonical decoder fails closed without constructing <img>', async () => {
+  const { FakeImage, instances } = makeFakeImageClass({ naturalWidth: 0, naturalHeight: 0 });
   const decoder = createSvgImageDecoder({ env: { Image: FakeImage } });
-  const result = await decoder(svgDataUrl(bhIcon('keys')), { width: 36, height: 36, dpr: 1 });
-  assert.equal(result.width, 36);
-  assert.equal(result.height, 36);
-  assert.equal(decoder.getStats().imageElement, 1);
+  await assert.rejects(
+    decoder(svgDataUrl(bhIcon('keys')), { width: 36, height: 36, dpr: 1 }),
+    (err) => {
+      assert.equal(err.code, 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED');
+      assert.match(err.message, /svg image decode failed: no decoder available/);
+      return true;
+    },
+  );
+  assert.equal(instances.length, 0);
+  assert.equal(decoder.getStats().imageElement, 0);
+  assert.equal(decoder.getStats().failed, 1);
 });
 
 test('m711: <img> load failure still fails closed with svg image decode failed', async () => {
@@ -181,19 +198,13 @@ test('m711: successful Blob createImageBitmap stays preferred and never construc
   assert.equal(decoder.getStats().imageElement, 0);
 });
 
-test('m711: boxhead icon + logo shapes rasterize end-to-end when Blob bitmaps are rejected', async () => {
-  const { FakeImage } = makeFakeImageClass({ naturalWidth: 96, naturalHeight: 96 });
+test('m711 ADR-037: boxhead icon + logo rasterize via single canonical decoder and fail closed on decode rejection', async () => {
+  const { FakeImage, instances } = makeFakeImageClass({ naturalWidth: 96, naturalHeight: 96 });
   const decoder = createSvgImageDecoder({
     env: {
       Image: FakeImage,
       Blob: class FakeBlob { constructor(parts, opts) { this.parts = parts; this.type = opts && opts.type; } },
-      async createImageBitmap(input) {
-        if (input instanceof FakeImage) return { width: input.naturalWidth, height: input.naturalHeight };
-        throw new Error('The source image could not be decoded.');
-      },
-    },
-    platform: {
-      decodeImage() { throw new Error('The source image could not be decoded.'); },
+      async createImageBitmap() { return { width: 96, height: 96 }; },
     },
   });
   const svgCore = loadCoreWasm({
@@ -205,50 +216,85 @@ test('m711: boxhead icon + logo shapes rasterize end-to-end when Blob bitmaps ar
   for (const name of Object.keys(BH_ICONS)) {
     const svg = parseSvg(doc, bhIcon(name));
     const raster = await cache.rasterize(svg);
-    assert.equal(raster.width, 96, `${name} icon decoded size`);
+    assert.ok(raster && raster.width > 0, `${name} icon rasterized`);
     assert.ok(raster.key.includes('24x24@1'), `${name} cache key carries logical size`);
   }
   const logoSvg = parseSvg(doc, BH_LOGO);
   const logo = await cache.rasterize(logoSvg);
-  assert.equal(logo.width, 96);
+  assert.ok(logo && logo.width > 0, 'logo rasterized');
   assert.ok(logo.key.includes('34.2x18.7@1'), 'logo cache key carries fractional viewBox size');
-  assert.equal(decoder.getStats().imageElement, 4);
+  assert.equal(instances.length, 0, 'Image constructor never used during SVG rasterization');
+  assert.equal(decoder.getStats().createImageBitmap, 4);
+  assert.equal(decoder.getStats().imageElement, 0);
   assert.equal(decoder.getStats().failed, 0);
+
+  const failImg = makeFakeImageClass({ naturalWidth: 96, naturalHeight: 96 });
+  const failingDecoder = createSvgImageDecoder({
+    env: {
+      Image: failImg.FakeImage,
+      Blob: class FakeBlob { constructor(parts, opts) { this.parts = parts; this.type = opts && opts.type; } },
+      async createImageBitmap() { throw new Error('The source image could not be decoded.'); },
+    },
+  });
+  const failingCache = createSvgRasterCache({ decodeImage: failingDecoder, svgCore });
+  await assert.rejects(failingCache.rasterize(parseSvg(doc, bhIcon('play'))), (err) => {
+    assert.equal(err.code, 'DECODE_FAILED');
+    return true;
+  });
+  assert.equal(failImg.instances.length, 0, 'raster cache failure never falls back to <img>');
 });
 
-test('m711: already-complete cached <img> (no load event) still decodes', async () => {
+test('m711 ADR-037: already-complete cached Image still never decodes without a canonical decoder', async () => {
   const { FakeImage, instances } = makeCachedFakeImageClass({ naturalWidth: 24, naturalHeight: 24 });
   const decoder = createSvgImageDecoder({ env: { Image: FakeImage } });
-  const result = await decoder(svgDataUrl(bhIcon('play')), { width: 24, height: 24, dpr: 1 });
-  assert.equal(result.image, instances[0]);
-  assert.equal(result.width, 24);
-  assert.equal(decoder.getStats().imageElement, 1);
+  await assert.rejects(
+    decoder(svgDataUrl(bhIcon('play')), { width: 24, height: 24, dpr: 1 }),
+    (err) => err.code === 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED' && /no decoder available/.test(err.message),
+  );
+  assert.equal(instances.length, 0);
+  assert.equal(decoder.getStats().imageElement, 0);
 });
 
-test('m711: hostile env getters degrade to window.Image / requested size', async () => {
-  const { FakeImage } = makeFakeImageClass({ naturalWidth: 0, naturalHeight: 0 });
-  const env = { window: { Image: FakeImage } };
-  Object.defineProperty(env, 'Image', { get() { throw new Error('hostile Image getter'); } });
+test('m711 ADR-037: hostile Image getter is never read and hostile request width propagates without fallback', async () => {
+  const { FakeImage, instances } = makeFakeImageClass({ naturalWidth: 24, naturalHeight: 24 });
+  let imageGetterReads = 0;
+  const env = {
+    window: { Image: FakeImage },
+    Blob: class FakeBlob {},
+    async createImageBitmap() { return { width: 24, height: 24 }; },
+  };
+  Object.defineProperty(env, 'Image', {
+    get() { imageGetterReads += 1; throw new Error('hostile Image getter'); },
+  });
   const decoder = createSvgImageDecoder({ env });
-  const request = {};
-  Object.defineProperty(request, 'width', { get() { throw new Error('hostile width getter'); } });
-  Object.defineProperty(request, 'height', { value: 24 });
-  await assert.rejects(
-    decoder(svgDataUrl(bhIcon('play')), request),
-    /svg image decode failed/,
-  );
   const ok = await decoder(svgDataUrl(bhIcon('play')), { width: 24, height: 24, dpr: 1 });
   assert.equal(ok.width, 24);
   assert.equal(ok.height, 24);
+  assert.equal(imageGetterReads, 0, 'env.Image getter never touched');
+
+  const hostileReq = {};
+  Object.defineProperty(hostileReq, 'width', { get() { throw new Error('hostile width getter'); } });
+  Object.defineProperty(hostileReq, 'height', { value: 24 });
+  await assert.rejects(
+    decoder(svgDataUrl(bhIcon('play')), hostileReq),
+    /hostile width getter/,
+  );
+  assert.equal(instances.length, 0);
+  assert.equal(imageGetterReads, 0);
 });
 
-test('m711: throwing <img> constructor fails closed without corrupting stats', async () => {
-  class ThrowingImage { constructor() { throw new Error('image constructor unavailable'); } }
-  const decoder = createSvgImageDecoder({ env: { Image: ThrowingImage } });
-  await assert.rejects(
-    decoder(svgDataUrl(bhIcon('play')), { width: 24, height: 24, dpr: 1 }),
-    /svg image decode failed: image constructor unavailable/,
-  );
-  assert.equal(decoder.getStats().failed, 1);
+test('m711 ADR-037: throwing Image constructor is never invoked because there is no element leg', async () => {
+  let ctorCalls = 0;
+  class ThrowingImage { constructor() { ctorCalls += 1; throw new Error('image constructor unavailable'); } }
+  const decoder = createSvgImageDecoder({
+    env: {
+      Image: ThrowingImage,
+      async createImageBitmap() { return { width: 24, height: 24 }; },
+    },
+  });
+  const result = await decoder(svgDataUrl(bhIcon('play')), { width: 24, height: 24, dpr: 1 });
+  assert.equal(result.width, 24);
+  assert.equal(ctorCalls, 0);
+  assert.equal(decoder.getStats().failed, 0);
   assert.equal(decoder.getStats().imageElement, 0);
 });

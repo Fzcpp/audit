@@ -1,13 +1,11 @@
-// M780: images.mjs follow-ups from the M711/M760 reports.
+// M780 + ADR-037: images.mjs diagnostics and single canonical decoder contract.
 //
-// M711 fixed SVG decode success on hosts whose Blob createImageBitmap rejects
-// every input (headless Chrome) by adding an off-DOM <img> last-resort to the
-// SVG adapter. M760 then showed the remaining diagnostics gaps: document
-// images have no lastError in stats, the document loader has no <img> leg at
-// all (data-URL portraits hit the same Blob rejection and fail closed), the
-// SVG <img> leg never fires for byte/non-data input and has no timeout, and
-// failure counts cannot separate decode causes. These tests pin the M780
-// fixes in images.mjs only (boot.mjs stays with M763/M764).
+// ADR-037 removed all <img>/secondary-decoder fallback legs: both the document
+// loader and the SVG adapter pick ONE canonical decoder up front and fail
+// closed with typed AirWebBootError (code, details.url, cause) when fetch,
+// decode or timeout fails. These tests pin bounded lastError/lastFailure
+// diagnostics, cause preservation, explicit timeout budgets, and zero <img>
+// instantiation across failure paths.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -67,15 +65,16 @@ class FakeBlob {
 // Document loader: lastError / lastFailure diagnostics
 // ---------------------------------------------------------------------------
 
-test('m780 doc loader: failed fetch records bounded lastError/lastFailure without trimming the rejection', async () => {
+test('m780 doc loader: failed fetch records bounded lastError/lastFailure without trimming the rejection cause', async () => {
   const longCause = 'upstream exploded '.repeat(40);
   const loader = createDocumentImageLoader({
     env: { fetch: () => Promise.reject(new Error(longCause)) },
     baseUrl: BASE,
   });
   await assert.rejects(loader.load('hero.png', {}), (err) => {
+    assert.equal(err.code, 'AIR_WEB_BOOT_IMAGE_FETCH_FAILED');
     assert.match(err.message, /image fetch failed for https:\/\/games\.test\/game\/hero\.png/);
-    assert.ok(err.message.includes('upstream exploded'), 'rejection keeps the full cause');
+    assert.ok(err.cause && String(err.cause.message).includes('upstream exploded'), 'rejection preserves full cause on err.cause');
     return true;
   });
   const stats = loader.getStats();
@@ -108,14 +107,18 @@ test('m780 doc loader: success does not clear the recorded failure and stats han
     },
     baseUrl: BASE,
   });
-  await assert.rejects(loader.load('a.png', {}), /image fetch failed/);
+  await assert.rejects(loader.load('a.png', {}), (err) => {
+    assert.match(err.message, /image fetch failed/);
+    assert.ok(err.cause && /boom fetch/.test(err.cause.message), 'fetch cause preserved');
+    return true;
+  });
   fail = false;
   const ok = await loader.load('b.png', {});
   assert.equal(ok.width, 4);
   const stats = loader.getStats();
   assert.equal(stats.failed, 1);
   assert.equal(stats.decoded, 1);
-  assert.match(stats.lastError, /boom fetch/);
+  assert.match(stats.lastError, /image fetch failed/);
   assert.equal(stats.lastFailure.src, 'a.png');
   stats.lastFailure.src = 'mutated.png';
   assert.equal(loader.getStats().lastFailure.src, 'a.png', 'getStats returns a copy of lastFailure');
@@ -135,17 +138,18 @@ test('m780 doc loader: long data-URL rejections stay bounded in stats', async ()
 });
 
 // ---------------------------------------------------------------------------
-// Document loader: <img> last-resort leg (M711 host failure, document side)
+// Document loader: single canonical decoder, no <img> last-resort leg (ADR-037)
 // ---------------------------------------------------------------------------
 
-test('m780 doc loader: data-URL decode survives Blob-rejecting hosts via the <img> element leg', async () => {
+test('m780 doc loader ADR-037: data-URL decode failure rejects typed without <img> element leg', async () => {
   const { FakeImage, instances } = makeFakeImageClass({ naturalWidth: 32, naturalHeight: 16 });
+  let bitmapCalls = 0;
   const loader = createDocumentImageLoader({
     env: {
       Image: FakeImage,
       Blob: FakeBlob,
-      async createImageBitmap(input) {
-        if (input instanceof FakeImage) return { width: input.naturalWidth, height: input.naturalHeight };
+      async createImageBitmap() {
+        bitmapCalls += 1;
         throw new Error('The source image could not be decoded.');
       },
     },
@@ -155,20 +159,25 @@ test('m780 doc loader: data-URL decode survives Blob-rejecting hosts via the <im
     baseUrl: BASE,
   });
   const url = svgDataUrl(PLAY_ICON);
-  const result = await loader.load(url, {});
-  assert.equal(result.width, 32);
-  assert.equal(result.height, 16);
-  assert.equal(instances.length, 1);
-  assert.equal(instances[0].src, url);
+  await assert.rejects(loader.load(url, {}), (err) => {
+    assert.equal(err.code, 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED');
+    assert.match(err.message, /document image decode failed/);
+    assert.match(err.message, /The source image could not be decoded\./);
+    assert.ok(err.cause, 'decode cause preserved');
+    return true;
+  });
+  assert.equal(instances.length, 0);
+  assert.equal(bitmapCalls, 0, 'canonical platform.decodeImage failure never switches to env.createImageBitmap');
   const stats = loader.getStats();
-  assert.equal(stats.imageElement, 1);
+  assert.equal(stats.imageElement, 0);
   assert.equal(stats.dataUrlCalls, 1);
-  assert.equal(stats.decoded, 1);
-  assert.equal(stats.failed, 0);
-  assert.equal(stats.lastError, null);
+  assert.equal(stats.decoded, 0);
+  assert.equal(stats.failed, 1);
+  assert.match(stats.lastError, /^document image decode failed/);
+  assert.ok(stats.lastError.length <= 241, `lastError bounded for long data URL, got ${stats.lastError.length}`);
 });
 
-test('m780 doc loader: URL-direct load falls back to the <img> element when no decoder leg works', async () => {
+test('m780 doc loader ADR-037: URL-direct load with failing canonical decoder fails closed (no <img> fallback)', async () => {
   const { FakeImage, instances } = makeFakeImageClass({ naturalWidth: 10, naturalHeight: 10 });
   const loader = createDocumentImageLoader({
     env: { Image: FakeImage },
@@ -177,11 +186,16 @@ test('m780 doc loader: URL-direct load falls back to the <img> element when no d
     },
     baseUrl: BASE,
   });
-  const result = await loader.load('assets/icon.png', {});
-  assert.equal(result.image, instances[0]);
-  assert.equal(instances[0].src, 'https://games.test/game/assets/icon.png');
-  assert.equal(loader.getStats().imageElement, 1);
+  await assert.rejects(loader.load('assets/icon.png', {}), (err) => {
+    assert.equal(err.code, 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED');
+    assert.equal(err.message, 'document image decode failed for https://games.test/game/assets/icon.png: The source image could not be decoded.');
+    assert.ok(err.cause && err.cause.message === 'The source image could not be decoded.');
+    return true;
+  });
+  assert.equal(instances.length, 0);
+  assert.equal(loader.getStats().imageElement, 0);
   assert.equal(loader.getStats().fetchCalls, 0);
+  assert.equal(loader.getStats().failed, 1);
 });
 
 test('m780 doc loader: fetched bytes never re-encode into the <img> leg', async () => {
@@ -205,8 +219,8 @@ test('m780 doc loader: fetched bytes never re-encode into the <img> leg', async 
   assert.match(stats.lastError, /decode exploded/);
 });
 
-test('m780 doc loader: <img> load failure records the element-leg cause in lastError', async () => {
-  const { FakeImage } = makeFakeImageClass({ failLoad: true });
+test('m780 doc loader: decode failure records the canonical decoder cause in lastError without <img> retry', async () => {
+  const { FakeImage, instances } = makeFakeImageClass({ failLoad: true });
   const loader = createDocumentImageLoader({
     env: { Image: FakeImage, Blob: FakeBlob },
     platform: { decodeImage: () => Promise.reject(new Error('platform leg exploded')) },
@@ -214,17 +228,18 @@ test('m780 doc loader: <img> load failure records the element-leg cause in lastE
   });
   await assert.rejects(loader.load(svgDataUrl(PLAY_ICON), {}), (err) => {
     assert.match(err.message, /document image decode failed/);
-    assert.match(err.message, /platform leg exploded/, 'first decoder cause stays first in the rejection');
+    assert.match(err.message, /platform leg exploded/, 'canonical decoder cause stays first in the rejection');
     return true;
   });
+  assert.equal(instances.length, 0);
   const stats = loader.getStats();
   assert.equal(stats.failed, 1);
   assert.equal(stats.imageElement, 0);
   assert.match(stats.lastError, /platform leg exploded/);
 });
 
-test('m780 doc loader: hanging <img> load times out via imageElementTimeoutMs', async () => {
-  const { FakeImage } = makeFakeImageClass({ neverSettles: true });
+test('m780 doc loader ADR-037: imageElementTimeoutMs does not revive <img> leg; decoder failure fails closed', async () => {
+  const { FakeImage, instances } = makeFakeImageClass({ neverSettles: true });
   const loader = createDocumentImageLoader({
     env: { Image: FakeImage, Blob: FakeBlob },
     platform: { decodeImage: () => Promise.reject(new Error('platform leg exploded')) },
@@ -232,6 +247,7 @@ test('m780 doc loader: hanging <img> load times out via imageElementTimeoutMs', 
     baseUrl: BASE,
   });
   await assert.rejects(loader.load(svgDataUrl(PLAY_ICON), {}), /document image decode failed/);
+  assert.equal(instances.length, 0);
   const stats = loader.getStats();
   assert.equal(stats.failed, 1);
   assert.equal(stats.imageElement, 0);
@@ -239,7 +255,7 @@ test('m780 doc loader: hanging <img> load times out via imageElementTimeoutMs', 
 });
 
 // ---------------------------------------------------------------------------
-// SVG adapter: diagnostics, timeout, byte/URL element leg
+// SVG adapter: diagnostics, timeout, byte/URL canonical decode
 // ---------------------------------------------------------------------------
 
 test('m780 svg decoder: failure records bounded lastError/lastFailure and keeps counting', async () => {
@@ -263,23 +279,29 @@ test('m780 svg decoder: failure records bounded lastError/lastFailure and keeps 
   assert.equal('src' in stats.lastFailure, false, 'svg lastFailure carries no source markup');
 });
 
-test('m780 svg decoder: hanging <img> load times out instead of holding the gate', async () => {
-  const { FakeImage } = makeFakeImageClass({ neverSettles: true });
+test('m780 svg decoder ADR-037: hanging canonical decoder times out via decodeTimeoutMs instead of holding gate or using <img>', async () => {
+  const { FakeImage, instances } = makeFakeImageClass({ neverSettles: true });
   const decoder = createSvgImageDecoder({
-    env: { Image: FakeImage },
-    imageElementTimeoutMs: 15,
+    env: { Image: FakeImage, Blob: FakeBlob, createImageBitmap: () => new Promise(() => {}) },
+    decodeTimeoutMs: 15,
   });
   await assert.rejects(
     decoder(svgDataUrl(PLAY_ICON), { width: 24, height: 24, dpr: 1 }),
-    /svg image decode failed: image element load timed out/,
+    (err) => {
+      assert.equal(err.code, 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED');
+      assert.match(err.message, /svg image decode timed out after 15ms/);
+      assert.equal(err.cause && err.cause.code, 'IMAGE_TIMEOUT');
+      return true;
+    },
   );
+  assert.equal(instances.length, 0);
   const stats = decoder.getStats();
   assert.equal(stats.imageElement, 0);
   assert.equal(stats.failed, 1);
-  assert.match(stats.lastError, /image element load timed out/);
+  assert.match(stats.lastError, /svg image decode timed out after 15ms/);
 });
 
-test('m780 svg decoder: byte input re-encodes to a data URL for the <img> leg', async () => {
+test('m780 svg decoder ADR-037: byte input goes to canonical createImageBitmap once and never <img> on failure', async () => {
   const { FakeImage, instances } = makeFakeImageClass({ naturalWidth: 24, naturalHeight: 24 });
   const bitmapInputs = [];
   const decoder = createSvgImageDecoder({
@@ -288,58 +310,69 @@ test('m780 svg decoder: byte input re-encodes to a data URL for the <img> leg', 
       Blob: FakeBlob,
       async createImageBitmap(input) {
         bitmapInputs.push(input);
-        if (input instanceof FakeImage) return { width: input.naturalWidth, height: input.naturalHeight };
+        if (bitmapInputs.length === 1) return { width: 24, height: 24 };
         throw new Error('The source image could not be decoded.');
       },
     },
-    platform: { decodeImage: () => Promise.reject(new Error('The source image could not be decoded.')) },
+    platform: { decodeImage: () => Promise.reject(new Error('platform fallback must not run')) },
   });
   const bytes = new TextEncoder().encode(PLAY_ICON);
   const result = await decoder(bytes, { width: 24, height: 24, dpr: 1 });
   assert.equal(result.width, 24);
-  assert.equal(instances.length, 1);
-  assert.ok(instances[0].src.startsWith('data:image/svg+xml'), `element src is a data URL: ${instances[0].src.slice(0, 60)}`);
-  assert.ok(decodeURIComponent(instances[0].src.split(',').slice(1).join(',')).includes('<svg'));
-  assert.equal(decoder.getStats().imageElement, 1);
+  assert.equal(bitmapInputs.length, 1);
+  assert.ok(bitmapInputs[0] instanceof FakeBlob, 'byte input wrapped in a single Blob for canonical createImageBitmap');
+  assert.equal(instances.length, 0);
+
+  await assert.rejects(
+    decoder(bytes, { width: 24, height: 24, dpr: 1 }),
+    (err) => err.code === 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED' && /svg image decode failed/.test(err.message),
+  );
+  assert.equal(instances.length, 0, 'byte decode failure never falls back to <img>');
+  assert.equal(decoder.getStats().imageElement, 0);
 });
 
-test('m780 svg decoder: raster byte input re-encodes as base64 for the <img> leg', async () => {
+test('m780 svg decoder ADR-037: raster byte input uses single Blob createImageBitmap call, no base64 <img> leg', async () => {
   const { FakeImage, instances } = makeFakeImageClass({ naturalWidth: 3, naturalHeight: 2 });
+  const bitmapInputs = [];
   const decoder = createSvgImageDecoder({
     env: {
       Image: FakeImage,
       Blob: FakeBlob,
       async createImageBitmap(input) {
-        if (input instanceof FakeImage) return { width: input.naturalWidth, height: input.naturalHeight };
-        throw new Error('The source image could not be decoded.');
+        bitmapInputs.push(input);
+        return { width: 3, height: 2 };
       },
     },
   });
   const pngBytes = new Uint8Array([137, 80, 78, 71]);
   const result = await decoder(pngBytes, { width: 3, height: 2, dpr: 1, mime: 'image/png' });
   assert.equal(result.width, 3);
-  assert.ok(instances[0].src.startsWith('data:image/png;base64,'), instances[0].src);
-  assert.equal(instances[0].src.split(',')[1], Buffer.from(pngBytes).toString('base64'));
-  assert.equal(decoder.getStats().imageElement, 1);
+  assert.equal(bitmapInputs.length, 1);
+  assert.ok(bitmapInputs[0] instanceof FakeBlob);
+  assert.equal(bitmapInputs[0].type, 'image/png');
+  assert.equal(instances.length, 0);
+  assert.equal(decoder.getStats().imageElement, 0);
 });
 
-test('m780 svg decoder: non-data URL strings load through the <img> leg', async () => {
+test('m780 svg decoder ADR-037: non-data URL string goes to canonical createImageBitmap once, never <img>', async () => {
   const { FakeImage, instances } = makeFakeImageClass({ naturalWidth: 12, naturalHeight: 12 });
+  const bitmapInputs = [];
   const decoder = createSvgImageDecoder({
     env: {
       Image: FakeImage,
       Blob: FakeBlob,
       async createImageBitmap(input) {
-        if (input instanceof FakeImage) return { width: input.naturalWidth, height: input.naturalHeight };
-        throw new Error('The source image could not be decoded.');
+        bitmapInputs.push(input);
+        return { width: 12, height: 12 };
       },
     },
-    platform: { decodeImage: () => Promise.reject(new Error('The source image could not be decoded.')) },
+    platform: { decodeImage: () => Promise.reject(new Error('platform fallback must not run')) },
   });
   const result = await decoder('https://games.test/assets/icon.svg', { width: 12, height: 12, dpr: 1 });
   assert.equal(result.width, 12);
-  assert.equal(instances[0].src, 'https://games.test/assets/icon.svg');
-  assert.equal(decoder.getStats().imageElement, 1);
+  assert.deepEqual(bitmapInputs, ['https://games.test/assets/icon.svg']);
+  assert.equal(instances.length, 0);
+  assert.equal(decoder.getStats().imageElement, 0);
 });
 
 test('m780 svg decoder: relative string input never reaches the <img> leg', async () => {
@@ -357,14 +390,16 @@ test('m780 svg decoder: relative string input never reaches the <img> leg', asyn
 });
 
 test('m780 svg decoder: timeout option does not leak timers after a normal load', async () => {
-  const { FakeImage } = makeFakeImageClass({ naturalWidth: 24, naturalHeight: 24 });
+  const { FakeImage, instances } = makeFakeImageClass({ naturalWidth: 24, naturalHeight: 24 });
   const decoder = createSvgImageDecoder({
-    env: { Image: FakeImage },
-    imageElementTimeoutMs: 60000,
+    env: { Image: FakeImage, Blob: FakeBlob, async createImageBitmap() { return { width: 24, height: 24 }; } },
+    decodeTimeoutMs: 60000,
   });
   const result = await decoder(svgDataUrl(PLAY_ICON), { width: 24, height: 24, dpr: 1 });
   assert.equal(result.width, 24);
-  assert.equal(decoder.getStats().imageElement, 1);
+  assert.equal(decoder.getStats().createImageBitmap, 1);
+  assert.equal(decoder.getStats().imageElement, 0);
+  assert.equal(instances.length, 0);
   assert.equal(decoder.getStats().lastError, null);
 });
 
