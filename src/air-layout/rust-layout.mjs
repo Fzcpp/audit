@@ -3623,6 +3623,34 @@ function ust1RowKey(value, parts = null, depth = 0) {
   return "";
 }
 
+// Sorted own-key list for a forwarded resolver row (computed once after all
+// per-kind remaps/deletes) so the per-pass key cache avoids Object.keys + sort
+// on the row when its key is reused later in the same pass.
+function ust1SortedOwnKeys(row) {
+  const keys = Object.keys(row);
+  let sorted = true;
+  for (let i = 1; i < keys.length; i += 1) {
+    if (keys[i - 1] > keys[i]) { sorted = false; break; }
+  }
+  if (!sorted) keys.sort();
+  return keys;
+}
+function ust1RowKeyWithFields(row, keys) {
+  const parts = ["{"];
+  let first = true;
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    const v = row[k];
+    if (v === undefined) continue;
+    if (!first) parts.push(",");
+    first = false;
+    parts.push(ust1JsonMemo(k), ":");
+    ust1RowKey(v, parts, 1);
+  }
+  parts.push("}");
+  return parts.join("");
+}
+
 // Collect table formatting declarations from the legacy style-field / hook
 // channels into one UST1 tableStyles row (null when nothing is declared).
 function collectUst1TableHookRow(node, record, env, ctx) {
@@ -3740,12 +3768,24 @@ function createUst1TableBuilder() {
   };
   const rowKeys = {};
   for (const kind of UST1_SIDE_TABLES) rowKeys[kind] = new Map();
-  return { tables, strings, intern, pools: null, rowKeys };
+  // Per-builder memo: row object -> canonical key string (live only until the
+  // next layout pass discards this builder; row objects never cross passes).
+  const keyCache = new Map();
+  return { tables, strings, intern, pools: null, rowKeys, keyCache };
+}
+
+function ust1KeyForRow(ctx, row) {
+  const cache = ctx.keyCache;
+  const cached = cache.get(row);
+  if (cached !== undefined) return cached;
+  const key = ust1RowKey(row);
+  cache.set(row, key);
+  return key;
 }
 
 function ust1PushRow(ctx, kind, row) {
   const map = ctx.rowKeys[kind];
-  const key = ust1RowKey(row);
+  const key = ust1KeyForRow(ctx, row);
   const existing = map.get(key);
   if (existing !== undefined) return existing;
   ctx.tables[kind].push(row);
@@ -3894,7 +3934,9 @@ function appendResolverUst1Tables(ctx, sideTables) {
           break;
       }
       ctx.tables[kind].push(row);
-      ctx.rowKeys[kind].set(ust1RowKey(row), ctx.tables[kind].length);
+      const key = ust1RowKeyWithFields(row, ust1SortedOwnKeys(row));
+      ctx.keyCache.set(row, key);
+      ctx.rowKeys[kind].set(key, ctx.tables[kind].length);
     }
   }
 }
@@ -3930,7 +3972,7 @@ function encodeUst1SideTableWords(ctx, cache) {
     const kind = UST1_SIDE_TABLES[k];
     const rows = ctx.tables[kind];
     sig += '[' + rows.length + '|';
-    for (let i = 0; i < rows.length; i += 1) sig += ust1RowKey(rows[i]) + ';';
+    for (let i = 0; i < rows.length; i += 1) sig += ust1KeyForRow(ctx, rows[i]) + ';';
     sig += ']';
   }
   sig += '{' + ctx.strings.length + '|';
@@ -6690,6 +6732,15 @@ export function createRustLayout(options = {}) {
         return code === gridDisplayCode || code === inlineGridDisplayCode;
       };
       const tableCtxViewport = { width: vp.width, height: vp.height };
+      const canBumpRev1 = (w) => {
+        const rev = w[0] >>> 0;
+        if (rev === V2_SCHEMA_REV_V1 || rev === V2_SCHEMA_REV_V2 || rev === V2_SCHEMA_REV_V3) return true;
+        if (rev !== 0) return false;
+        for (let i = 120; i < 128; i += 1) {
+          if ((w[i] >>> 0) !== 0) return false;
+        }
+        return true;
+      };
 
       // S6-5d: typed StyleRecord v2 side tables only. The legacy v1 side-table
       // hook / option transform table channel is retired; transform rows arrive
@@ -6800,23 +6851,17 @@ export function createRustLayout(options = {}) {
         // 120..125 (rev0 records must keep all 120..127 zero; rev1 keeps 126..127
         // zero; rev2/rev3 keep their extras payload — words 120..125 are writable
         // and words 126/127 extras are preserved).
-        const bumpRev1 = () => {
-          const rev = words[0] >>> 0;
-          if (rev === V2_SCHEMA_REV_V1 || rev === V2_SCHEMA_REV_V2 || rev === V2_SCHEMA_REV_V3) return true;
-          if (rev !== 0) return false;
-          for (let i = 120; i < 128; i += 1) {
-            if ((words[i] >>> 0) !== 0) return false;
-          }
-          mutableWords()[0] = V2_SCHEMA_REV_V1;
-          return true;
-        };
         if (isTextRows[row]) {
           const wsKw = info.snapshot && info.snapshot.whiteSpaceKeyword;
           if (wsKw === 'nowrap' || wsKw === 'pre') {
             const mode = textOverflowForTextRow(row);
             if (mode === 'clip' || mode === 'ellipsis') {
               const code = mode === 'ellipsis' ? 2 : 1;
-              if ((words[121] >>> 0) !== code && bumpRev1()) mutableWords()[121] = code;
+              if ((words[121] >>> 0) !== code && canBumpRev1(words)) {
+                const w = mutableWords();
+                if ((w[0] >>> 0) === 0) w[0] = V2_SCHEMA_REV_V1;
+                w[121] = code;
+              }
             }
           }
           if (patched) info.words = words;
@@ -6940,15 +6985,20 @@ export function createRustLayout(options = {}) {
         }
         if (declaredOverflow !== null) {
           const code = declaredOverflow === 'ellipsis' ? 2 : 1;
-          if ((words[121] >>> 0) !== code && bumpRev1()) mutableWords()[121] = code;
+          if ((words[121] >>> 0) !== code && canBumpRev1(words)) {
+            const w = mutableWords();
+            if ((w[0] >>> 0) === 0) w[0] = V2_SCHEMA_REV_V1;
+            w[121] = code;
+          }
         }
         // Rev1 word 122/123 wins over the legacy numeric vertical-align channel:
         // when the record already carries a numeric vertical-align the legacy
         // payload is not emitted.
         if (typeof info.verticalAlignRaw === 'string' && rev1VerticalAlignUnit(words) === 0) {
           const vaPayload = sideVerticalAlignPayload(info.verticalAlignRaw);
-          if (vaPayload && bumpRev1()) {
+          if (vaPayload && canBumpRev1(words)) {
             const w = mutableWords();
+            if ((w[0] >>> 0) === 0) w[0] = V2_SCHEMA_REV_V1;
             w[122] = vaPayload[0] >>> 0;
             w[123] = vaPayload[1] >>> 0;
           }
@@ -6956,8 +7006,10 @@ export function createRustLayout(options = {}) {
         // Transform percent flags: an existing nonzero rev1 word 125 wins (kernel
         // precedence); otherwise the transforms-row/legacy-table flags are written.
         const transformPctFlags = transformPctFlagsForRow(info);
-        if (transformPctFlags !== 0 && (words[125] >>> 0) === 0 && bumpRev1()) {
-          mutableWords()[125] = transformPctFlags >>> 0;
+        if (transformPctFlags !== 0 && (words[125] >>> 0) === 0 && canBumpRev1(words)) {
+          const w = mutableWords();
+          if ((w[0] >>> 0) === 0) w[0] = V2_SCHEMA_REV_V1;
+          w[125] = transformPctFlags >>> 0;
         }
         if (patched) info.words = words;
       }
@@ -7261,7 +7313,6 @@ export function createRustLayout(options = {}) {
     }
 
     // 6. Scratch arena plan.
-    const allocList = [];
     let cursor = 0;
     const reserve = (bytes, align) => {
       const a = align || 4;
@@ -7316,7 +7367,6 @@ export function createRustLayout(options = {}) {
       runAdvancesOffs[r] = reserve(Math.max(4, advCount * 4), 4);
     }
     const totalBytes = cursor;
-    allocList.push(totalBytes);
     const basePtr = stageInputArena(api, totalBytes + 64);
     // Staging verified the slot capacity and may have grown memory (the
     // shared arena relocates its slots): rebuild views from the latest buffer
@@ -7340,33 +7390,52 @@ export function createRustLayout(options = {}) {
     dv.setFloat32(headerPtr + 36, vp.scrollX, true);
     dv.setFloat32(headerPtr + 40, vp.scrollY, true);
     dv.setFloat32(headerPtr + 44, vp.dpr, true);
+    // Every staged column below is 4-byte aligned (`reserve` aligns to 4 or 2),
+    // so the native u32 view writes the identical little-endian words as
+    // DataView and the float columns bit-cast through a shared scratch word.
+    const u32 = stagedViews.u32;
+    const parentBase = abs(parentOff) >>> 2;
+    const styleIdBase = abs(styleIdOff) >>> 2;
+    const flagsBase = abs(flagsOff) >>> 2;
+    const textRunIdBase = abs(textRunIdOff) >>> 2;
+    const intrinsicWBase = abs(intrinsicWOff) >>> 2;
+    const intrinsicHBase = abs(intrinsicHOff) >>> 2;
+    const externalBase = abs(externalOff) >>> 2;
+    const dirtyRowsBase = abs(dirtyRowsOff) >>> 2;
+    const f32Buf = new ArrayBuffer(4);
+    const f32View = new DataView(f32Buf);
+    const f32Word = new Uint32Array(f32Buf);
+    const f32BitsOf = (v) => { f32View.setFloat32(0, v, true); return f32Word[0]; };
 
     // 8. Write SoA columns.
     for (let row = 0; row < n; row += 1) {
-      dv.setInt32(abs(parentOff) + row * 4, parentRows[row], true);
-      dv.setUint32(abs(styleIdOff) + row * 4, row, true);
-      dv.setUint32(abs(flagsOff) + row * 4, flagsCol[row] >>> 0, true);
+      u32[parentBase + row] = parentRows[row] >>> 0;
+      u32[styleIdBase + row] = row;
+      u32[flagsBase + row] = flagsCol[row] >>> 0;
       const runId = rowRunId[row] >= 0 ? rowRunId[row] : NONE_TEXT_RUN;
-      dv.setUint32(abs(textRunIdOff) + row * 4, runId >>> 0, true);
-      dv.setFloat32(abs(intrinsicWOff) + row * 4, intrinsicWCol[row], true);
-      dv.setFloat32(abs(intrinsicHOff) + row * 4, intrinsicHCol[row], true);
+      u32[textRunIdBase + row] = runId >>> 0;
+      u32[intrinsicWBase + row] = f32BitsOf(intrinsicWCol[row]);
+      u32[intrinsicHBase + row] = f32BitsOf(intrinsicHCol[row]);
       dv.setUint16(abs(colSpanOff) + row * 2, colSpanCol[row], true);
       dv.setUint16(abs(rowSpanOff) + row * 2, rowSpanCol[row], true);
-      dv.setUint32(abs(externalOff) + row * 4, row, true);
-      dv.setUint32(abs(dirtyRowsOff) + row * 4, row, true);
+      u32[externalBase + row] = row;
+      u32[dirtyRowsBase + row] = row;
     }
 
     // 9. Write flat StyleTable (128 u32 words per row). Skipped when the
     // kernel reads STYLE_ROWS from an ABI v3 handoff segment instead.
     if (!useStyleRowsSegment) {
-      const writeStyleRow = (styleIndex, words) => {
-        const p = abs(styleTableOff) + styleIndex * STYLE_BYTES;
-        for (let w = 0; w < STYLE_WORDS; w += 1) {
-          dv.setUint32(p + w * 4, words[w] >>> 0, true);
-        }
-      };
-      for (let row = 0; row < n; row += 1) writeStyleRow(row, meta[row].words);
-      for (let i = 0; i < pseudoSpecs.length; i += 1) writeStyleRow(n + i, pseudoSpecs[i].words);
+      let p = abs(styleTableOff) >>> 2;
+      for (let row = 0; row < n; row += 1) {
+        const words = meta[row].words;
+        for (let w = 0; w < STYLE_WORDS; w += 1) u32[p + w] = words[w] >>> 0;
+        p += STYLE_WORDS;
+      }
+      for (let i = 0; i < pseudoSpecs.length; i += 1) {
+        const words = pseudoSpecs[i].words;
+        for (let w = 0; w < STYLE_WORDS; w += 1) u32[p + w] = words[w] >>> 0;
+        p += STYLE_WORDS;
+      }
     }
 
     // 10. Write text run descriptors + payloads.
@@ -7382,23 +7451,24 @@ export function createRustLayout(options = {}) {
       dv.setUint32(desc + 8, bytesPtr, true);
       dv.setUint32(desc + 12, run.fontBytes, true);
       dv.setUint32(desc + 16, usesFontAsset ? fontAssetId : FONT_ASSET_NONE, true);
-      dv.setUint32(desc + 20, f32Bits(run.fontSize), true);
+      u32[(desc + 20) >>> 2] = f32Bits(run.fontSize);
       dv.setUint32(desc + 24, 1, true);
       dv.setUint32(desc + 28, usesFontAsset ? 0 : advPtr, true);
       dv.setUint32(desc + 32, usesFontAsset ? 0 : run.advances.length, true);
       dv.setUint32(desc + 36, usesFontAsset ? 0 : 1, true);
-      dv.setFloat32(desc + 40, usesFontAsset ? 0 : run.ascent, true);
-      dv.setFloat32(desc + 44, usesFontAsset ? 0 : run.descent, true);
-      dv.setFloat32(desc + 48, usesFontAsset ? 0 : run.normalLineHeight, true);
-      dv.setFloat32(desc + 52, usesFontAsset ? 0 : run.lineAscent, true);
-      dv.setFloat32(desc + 56, usesFontAsset ? 0 : run.lineBoxHeight, true);
+      u32[(desc + 40) >>> 2] = usesFontAsset ? 0 : f32BitsOf(run.ascent);
+      u32[(desc + 44) >>> 2] = usesFontAsset ? 0 : f32BitsOf(run.descent);
+      u32[(desc + 48) >>> 2] = usesFontAsset ? 0 : f32BitsOf(run.normalLineHeight);
+      u32[(desc + 52) >>> 2] = usesFontAsset ? 0 : f32BitsOf(run.lineAscent);
+      u32[(desc + 56) >>> 2] = usesFontAsset ? 0 : f32BitsOf(run.lineBoxHeight);
       dv.setUint32(desc + 60, F32_NAN_BITS, true);
-      dv.setFloat32(desc + 64, usesFontAsset ? 0 : run.xHeight, true);
+      u32[(desc + 64) >>> 2] = usesFontAsset ? 0 : f32BitsOf(run.xHeight);
       dv.setUint32(desc + 68, 0, true);
       writeUtf8(rawBytes, bytesPtr, run.text);
       if (!usesFontAsset) {
+        const advBase = advPtr >>> 2;
         for (let i = 0; i < run.advances.length; i += 1) {
-          dv.setFloat32(advPtr + i * 4, run.advances[i], true);
+          u32[advBase + i] = f32BitsOf(run.advances[i]);
         }
       }
     }
@@ -7406,17 +7476,17 @@ export function createRustLayout(options = {}) {
     // 10b. Side-table word stream (u32 words). Skipped when the kernel reads
     // STYLE_UST1 from an ABI v3 handoff segment instead.
     if (sideWordsOff) {
-      const sideBase = abs(sideWordsOff);
+      const sideBase = abs(sideWordsOff) >>> 2;
       for (let i = 0; i < sideTableWords.length; i += 1) {
-        dv.setUint32(sideBase + i * 4, sideTableWords[i] >>> 0, true);
+        u32[sideBase + i] = sideTableWords[i] >>> 0;
       }
     }
 
     // 10c. M462 `hooks-v1` typed layout-extras word stream (u32 words).
     if (layoutExtrasOff) {
-      const extrasBase = abs(layoutExtrasOff);
+      const extrasBase = abs(layoutExtrasOff) >>> 2;
       for (let i = 0; i < layoutExtrasWords.length; i += 1) {
-        dv.setUint32(extrasBase + i * 4, layoutExtrasWords[i] >>> 0, true);
+        u32[extrasBase + i] = layoutExtrasWords[i] >>> 0;
       }
     }
 
@@ -7518,7 +7588,9 @@ export function createRustLayout(options = {}) {
     if (!deltaApplied) {
       lastOutputSnapshot = captureOutputSnapshot(api, handle, n, lastOutputSnapshot ? 1 - lastOutputSnapshot.slot : 0);
     }
-    const outView = memViews(api).dv;
+    const outViews = memViews(api);
+    const outView = outViews.dv;
+    const outU32 = outViews.u32;
     const outCount = api.air_layout_output_count(handle) >>> 0;
     const outPtr = api.air_layout_output_ptr(handle) >>> 0;
     const lineCount = api.air_layout_lines_count(handle) >>> 0;
@@ -7545,6 +7617,7 @@ export function createRustLayout(options = {}) {
           const lineIdx = rowStart + j;
           if (lineIdx >= lineCount) break;
           const lb = linesPtr + lineIdx * lineStride;
+          const lbw = lb >>> 2;
           const line = {
             x: outView.getFloat32(lb + LINE_OFF_X, true),
             y: outView.getFloat32(lb + LINE_OFF_Y, true),
@@ -7552,10 +7625,10 @@ export function createRustLayout(options = {}) {
             h: outView.getFloat32(lb + LINE_OFF_H, true),
           };
           if (chars) {
-            const startChar = outView.getUint32(lb + LINE_OFF_START_CHAR, true);
-            const endChar = outView.getUint32(lb + LINE_OFF_END_CHAR, true);
+            const startChar = outU32[lbw + (LINE_OFF_START_CHAR >>> 2)];
+            const endChar = outU32[lbw + (LINE_OFF_END_CHAR >>> 2)];
             if (endChar > startChar && startChar < chars.length) {
-              const lineFlags = outView.getUint32(lb + LINE_OFF_FLAGS, true);
+              const lineFlags = outU32[lbw + (LINE_OFF_FLAGS >>> 2)];
               // LINE_FLAG_ELLIPSIS lines reserve the trailing slot (end_char-1)
               // for the rendered U+2026 ellipsis; the source prefix is
               // [start_char, end_char - 1).
@@ -7576,6 +7649,7 @@ export function createRustLayout(options = {}) {
     };
 
     const readBoxAt = (rowOffset, sourceText) => {
+      const rowOffsetW = rowOffset >>> 2;
       const x = outView.getFloat32(rowOffset + OUT_OFF_RECT_BORDER, true);
       const y = outView.getFloat32(rowOffset + OUT_OFF_RECT_BORDER + 4, true);
       const w = outView.getFloat32(rowOffset + OUT_OFF_RECT_BORDER + 8, true);
@@ -7584,8 +7658,8 @@ export function createRustLayout(options = {}) {
       const cy = outView.getFloat32(rowOffset + OUT_OFF_RECT_CONTENT + 4, true);
       const cw = outView.getFloat32(rowOffset + OUT_OFF_RECT_CONTENT + 8, true);
       const ch = outView.getFloat32(rowOffset + OUT_OFF_RECT_CONTENT + 12, true);
-      const lineStart = outView.getUint32(rowOffset + OUT_OFF_LINE_START, true);
-      const lineCnt = outView.getUint32(rowOffset + OUT_OFF_LINE_COUNT, true);
+      const lineStart = outU32[rowOffsetW + (OUT_OFF_LINE_START >>> 2)];
+      const lineCnt = outU32[rowOffsetW + (OUT_OFF_LINE_COUNT >>> 2)];
       return {
         x, y, w, h,
         contentX: cx, contentY: cy, contentW: cw, contentH: ch,
@@ -7597,14 +7671,16 @@ export function createRustLayout(options = {}) {
     const outputOriginRows = new Array(outCount);
     for (let i = 0; i < outCount; i += 1) {
       const rowOffset = outPtr + i * outStride;
-      const flagsOut = outView.getUint32(rowOffset + OUT_OFF_FLAGS_OUT, true);
-      const extId = outView.getUint32(rowOffset + OUT_OFF_EXTERNAL_NODE_ID, true);
+      const rowOffsetW = rowOffset >>> 2;
+      const flagsOut = outU32[rowOffsetW + (OUT_OFF_FLAGS_OUT >>> 2)];
+      const extId = outU32[rowOffsetW + (OUT_OFF_EXTERNAL_NODE_ID >>> 2)];
       let kind = 0;
       let originRow = -1;
       if (hasPseudoTable) {
         const pb = pseudoPtr + i * PSEUDO_STRIDE;
-        originRow = outView.getUint32(pb + PSEUDO_OFF_ORIGIN_ROW, true);
-        kind = outView.getUint32(pb + PSEUDO_OFF_KIND, true);
+        const pbw = pb >>> 2;
+        originRow = outU32[pbw + (PSEUDO_OFF_ORIGIN_ROW >>> 2)];
+        kind = outU32[pbw + (PSEUDO_OFF_KIND >>> 2)];
       } else if (extId !== NONE_EXTERNAL && extId < n) {
         originRow = extId;
       }
