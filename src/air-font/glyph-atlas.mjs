@@ -130,8 +130,13 @@ const RECORD_PLACEMENT = Symbol('airFontAtlasRecordPlacement');
 // holding a single metadata object (written once in the constructor); the
 // prototype accessors read/write through that record. Object.keys /
 // JSON.stringify / for-in / spread see only the positional fields, values stay
-// writable, and instances stay fully independent. This replaces the previous
-// per-instance Object.defineProperties of 11 symbol slots per GlyphInfo.
+// writable, and instances stay fully independent.
+// Contract note: existing glyph-atlas tests require exactly one own symbol key
+// with descriptor { writable: true, enumerable: false, configurable: true } and
+// read/write/replace/delete it directly. Private #fields would drop that own
+// symbol key (changing Reflect.ownKeys / getOwnPropertySymbols), and `this[SYM] =`
+// would create an enumerable symbol key that leaks into spread/Object.assign.
+// Keep the single non-enumerable symbol slot with baseline insertion order.
 const GLYPH_INFO_META = Symbol('airGlyphInfoMeta');
 const QUAD_META = Symbol('airQuadMeta');
 const PLACEMENT_META = Symbol('airPlacementMeta');
@@ -348,7 +353,14 @@ function toNonNegInt(value, fallback) {
 }
 
 // codePoint 回查只接受整数 codePoint 或恰好单个 code point 的字符串；多字符字符串返回 null。
+// 单字符字符串走 charCodeAt 算术快路径；双字符（代理对）与非字符串委托通用解析，
+// 保持函数体足够小以便 V8 内联进 lookupRecord / recordGlyph 的 miss 分支。
 function lookupCodePoint(key) {
+  if (typeof key === 'string') {
+    const len = key.length;
+    if (len === 1) return key.charCodeAt(0);
+    if (len !== 2) return null;
+  }
   return normalizeIndexableCodePoint(key);
 }
 
