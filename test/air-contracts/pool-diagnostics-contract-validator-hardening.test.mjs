@@ -57,47 +57,73 @@ function assertStructuredFailure(snap, label) {
   let result;
   assert.doesNotThrow(() => {
     result = validateDiagnosticsSnapshot(snap);
-  }, `${label}: validator must not throw`);
+  }, `${label}: non-exceptional validation failure must not throw`);
   assert.equal(result.ok, false, `${label}: must fail validation`);
   assert.ok(Array.isArray(result.errors) && result.errors.length > 0, `${label}: must carry errors`);
   assert.ok(result.errors.every((e) => typeof e === 'string'), `${label}: errors must be strings`);
   return result;
 }
 
+function assertTypedFailClosed(snap, label, expectedField) {
+  let returned = false;
+  assert.throws(
+    () => {
+      const r = validateDiagnosticsSnapshot(snap);
+      returned = true;
+      return r;
+    },
+    (err) => {
+      assert.ok(err instanceof Error, `${label}: must throw an Error`);
+      assert.equal(err.name, 'DiagnosticsContractError', `${label}: typed error name`);
+      assert.ok(typeof err.code === 'string' && err.code.startsWith('ERR_DIAGNOSTICS_'), `${label}: typed error code`);
+      assert.ok(err.cause instanceof Error, `${label}: must preserve original cause`);
+      assert.ok(err.details && typeof err.details.field === 'string', `${label}: structured field detail`);
+      if (expectedField !== undefined) {
+        assert.ok(
+          err.details.field === expectedField || err.details.field.startsWith(`${expectedField}.`),
+          `${label}: field detail ${err.details.field} must match ${expectedField}`,
+        );
+      }
+      return true;
+    },
+    `${label}: internal/getter/proxy fault must throw typed fail-closed error`,
+  );
+  assert.equal(returned, false, `${label}: fallback return value must never be produced`);
+}
+
 test('honest baseline still passes after hardening', () => {
   assert.deepEqual(validateDiagnosticsSnapshot(makeValidSnapshot()), { ok: true, errors: [] });
 });
 
-test('throwing getters on every top-level field fail closed instead of throwing', () => {
+test('throwing getters on every top-level field fail closed with typed cause errors', () => {
   for (const key of DIAGNOSTIC_REQUIRED_FIELDS) {
     const snap = makeValidSnapshot();
     throwingGetter(snap, key);
-    const r = assertStructuredFailure(snap, `top-level getter ${key}`);
-    assert.ok(r.errors.some((e) => e.includes(key)), `${key}: an error must name the field`);
+    assertTypedFailClosed(snap, `top-level getter ${key}`, key);
   }
 });
 
-test('throwing getters inside nested objects fail closed instead of throwing', () => {
+test('throwing getters inside nested objects fail closed with typed cause errors', () => {
   const alpha = makeValidSnapshot();
   throwingGetter(alpha.nonBlankSample, 'alphaPixelRatio');
-  assertStructuredFailure(alpha, 'alphaPixelRatio getter');
+  assertTypedFailClosed(alpha, 'alphaPixelRatio getter', 'nonBlankSample.alphaPixelRatio');
 
   for (const key of LAST_FRAME_REQUIRED_FIELDS) {
     const snap = makeValidSnapshot();
     throwingGetter(snap.lastFrame, key);
-    assertStructuredFailure(snap, `lastFrame.${key} getter`);
+    assertTypedFailClosed(snap, `lastFrame.${key} getter`, `lastFrame.${key}`);
   }
 
   for (const key of TIMING_REQUIRED_FIELDS) {
     const snap = makeValidSnapshot();
     throwingGetter(snap.timing, key);
-    assertStructuredFailure(snap, `timing.${key} getter`);
+    assertTypedFailClosed(snap, `timing.${key} getter`, `timing.${key}`);
   }
 
   for (const key of ['kind', 'rect', 'text', 'instanceIndex']) {
     const snap = makeValidSnapshot();
     throwingGetter(snap.renderedRuns[0], key);
-    assertStructuredFailure(snap, `renderedRuns[0].${key} getter`);
+    assertTypedFailClosed(snap, `renderedRuns[0].${key} getter`, `renderedRuns[0].${key}`);
   }
 });
 
@@ -144,24 +170,24 @@ test('BigInt timing / counter values are rejected, never thrown', () => {
   assertStructuredFailure(rect, 'BigInt rect element');
 });
 
-test('hostile proxies and revoked proxies fail closed instead of throwing', () => {
+test('hostile proxies and revoked proxies fail closed with typed cause errors', () => {
   const hostile = new Proxy(makeValidSnapshot(), {
     get(target, key) {
       if (key === 'engine') throw new Error('proxy boom');
       return target[key];
     },
   });
-  assertStructuredFailure(hostile, 'proxy throwing on engine get');
+  assertTypedFailClosed(hostile, 'proxy throwing on engine get', 'engine');
 
   const { proxy, revoke } = Proxy.revocable(makeValidSnapshot(), {});
   revoke();
-  assertStructuredFailure(proxy, 'revoked proxy snapshot');
+  assertTypedFailClosed(proxy, 'revoked proxy snapshot', 'snapshot');
 
   const revokedRuns = makeValidSnapshot();
   const inner = Proxy.revocable([{ kind: 'box', rect: [0, 0, 1, 1], instanceIndex: 0 }], {});
   inner.revoke();
   revokedRuns.renderedRuns = inner.proxy;
-  assertStructuredFailure(revokedRuns, 'revoked proxy renderedRuns');
+  assertTypedFailClosed(revokedRuns, 'revoked proxy renderedRuns', 'renderedRuns');
 });
 
 test('sparse rect holes are rejected (Array.every must not skip empty slots)', () => {
@@ -175,12 +201,12 @@ test('sparse rect holes are rejected (Array.every must not skip empty slots)', (
   assert.ok(r.errors.some((e) => e.includes('rect')), 'hole error must name rect');
 });
 
-test('throwing rect element getter is rejected, not thrown', () => {
+test('throwing rect element getter fails closed with typed cause error', () => {
   const snap = makeValidSnapshot();
   const rect = [0, 0, 10, 10];
   throwingGetter(rect, '2');
   snap.renderedRuns[0].rect = rect;
-  assertStructuredFailure(snap, 'rect[2] throwing getter');
+  assertTypedFailClosed(snap, 'rect[2] throwing getter', 'renderedRuns[0].rect[2]');
 });
 
 test('inherited fields never satisfy own-field presence requirements', () => {
@@ -233,23 +259,29 @@ test('extra fields and self-reference do not affect verdict; results are fresh o
   assert.deepEqual(b.errors, [], 'mutating one result must not leak into another');
 });
 
-test('validator never throws and never passes on a hostile-input battery', () => {
+test('validator returns structured failures for non-exceptional invalid inputs and throws on faults', () => {
   const circular = {};
   circular.self = circular;
-  const cases = [
+  const structuredCases = [
     ['null', null],
     ['undefined', undefined],
-    ['revoked top proxy', (() => { const p = Proxy.revocable(makeValidSnapshot(), {}); p.revoke(); return p.proxy; })()],
     ['BigInt engine', { ...makeValidSnapshot(), engine: 1n }],
     ['circular engine', { ...makeValidSnapshot(), engine: circular }],
-    ['throwing timing getter', throwingGetter(makeValidSnapshot(), 'timing')],
-    ['throwing renderedRuns getter', throwingGetter(makeValidSnapshot(), 'renderedRuns')],
-    ['throwing nonBlankSample getter', throwingGetter(makeValidSnapshot(), 'nonBlankSample')],
     ['array snapshot', []],
     ['function snapshot', () => {}],
     ['symbol snapshot', Symbol('snap')],
   ];
-  for (const [label, snap] of cases) {
+  for (const [label, snap] of structuredCases) {
     assertStructuredFailure(snap, label);
+  }
+
+  const exceptionalCases = [
+    ['revoked top proxy', (() => { const p = Proxy.revocable(makeValidSnapshot(), {}); p.revoke(); return p.proxy; })(), 'snapshot'],
+    ['throwing timing getter', throwingGetter(makeValidSnapshot(), 'timing'), 'timing'],
+    ['throwing renderedRuns getter', throwingGetter(makeValidSnapshot(), 'renderedRuns'), 'renderedRuns'],
+    ['throwing nonBlankSample getter', throwingGetter(makeValidSnapshot(), 'nonBlankSample'), 'nonBlankSample'],
+  ];
+  for (const [label, snap, field] of exceptionalCases) {
+    assertTypedFailClosed(snap, label, field);
   }
 });
