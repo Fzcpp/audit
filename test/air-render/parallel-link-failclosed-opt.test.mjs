@@ -55,7 +55,8 @@ function createStrictMockGL({ hasExt = true, throwOnLinkCall = 0 } = {}) {
       linkSources.push(p.shaders.map((s) => shaderSourcesById.get(s.id)));
     },
     getExtension(name) { return hasExt && name === 'KHR_parallel_shader_compile' ? { COMPLETION_STATUS_KHR } : null; },
-    getProgramParameter(p, pname) { return pname === COMPLETION_STATUS_KHR || pname === gl.LINK_STATUS ? true : true; },
+    getProgramParameter(p, pname) { return true; },
+    getShaderParameter() { return true; },
     getUniformLocation() { return {}; },
     useProgram() {},
     uniform1i() {},
@@ -156,7 +157,7 @@ test('ADR-037 retained bridge: bad gl / missing prewarm contract / failed prewar
     try {
       assert.throws(
         () => bridge.startRetainedCompositePrewarm(m.gl),
-        (err) => err && err.name === 'RetainedPrewarmError' && err.code === 'RETAINED_PREWARM_FAILED',
+        (err) => err && err.code === 'COMPOSITE_PREWARM_KHR_UNAVAILABLE',
       );
       assert.equal(m.linksAttempted, 0, 'missing KHR never falls back to sync or legacy links');
       assert.equal(m.livePrograms.size, 0);
@@ -172,7 +173,7 @@ test('ADR-037 retained bridge: bad gl / missing prewarm contract / failed prewar
     try {
       assert.throws(
         () => bridge.startRetainedCompositePrewarm(m.gl),
-        (err) => err && err.name === 'RetainedPrewarmError' && err.code === 'RETAINED_PREWARM_FAILED',
+        (err) => err && err.code === 'COMPOSITE_PREWARM_START_FAILED',
       );
       assert.equal(m.linksAttempted, 3, 'stopped at failing link and never ran a fallback batch');
       assert.equal(m.livePrograms.size, 0, 'zero leaked WebGLProgram handles after prewarm failure');

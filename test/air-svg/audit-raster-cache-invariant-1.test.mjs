@@ -257,24 +257,24 @@ test('M1123 invariant: markDirty cyclic parentNode terminates without throwing',
   assert.equal(cache.size(), 1);
 });
 
-// M1123: size derivation must not propagate hostile attribute-channel
-// errors raw. A throwing `_attrs` getter previously escaped
-// rasterize() as a bare Error from viewBoxSize before serialization
-// even ran; with hardened reads the derivation degrades to the
-// remaining channels (explicit size here) and rasterize proceeds
-// through the serializer's own never-throws attribute handling.
-test('M1123 invariant: throwing _attrs getter does not leak a raw error from size derivation', async () => {
+// ADR-037: attribute read failures fail closed as a typed SvgRasterError
+// (code SERIALIZE_FAILED) rather than silently degrading or leaking the raw Error.
+test('M1123 invariant: throwing _attrs getter fails closed with typed SERIALIZE_FAILED error', async () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, SIMPLE);
-  const { decodeImage, calls } = fakeDecoder();
+  const { decodeImage } = fakeDecoder();
   const cache = createSvgRasterCache({ decodeImage });
   Object.defineProperty(svg, '_attrs', { get() { throw new Error('attrs-boom'); } });
   try {
-    const res = await cache.rasterize(svg, { width: 10, height: 10 });
-    assert.equal(res.width, 10);
-    assert.equal(res.height, 10);
-    assert.equal(calls.length, 1);
-    assert.equal(cache.size(), 1);
+    let caught = null;
+    try {
+      await cache.rasterize(svg, { width: 10, height: 10 });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught, 'rasterize must reject when _attrs getter throws');
+    assert.equal(caught.code, 'SERIALIZE_FAILED');
+    assert.notEqual(caught.message, 'attrs-boom', 'raw error must not escape unwrapped');
   } finally {
     delete svg._attrs;
   }

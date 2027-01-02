@@ -865,10 +865,9 @@ export function createImageRegistry(options = {}) {
   // The hold is released by exactly one release() call; the entry (and its
   // texture) survive until the LAST hold drains, so a shared key is never
   // evicted from under a live holder. load() stays hold-free (no-hold
-  // waiters join the same cached flight/promise). A FRESH holder must never
-  // be handed stale failed state: acquiring a settled-error entry clears
-  // the cached rejection and retries the decode, while loadErrors stays
-  // cumulative and a healthy ready entry still memoizes.
+  // waiters join the same cached flight/promise). Settled-error entries keep
+  // their cached typed rejection (sticky fail-closed, no silent retry decode);
+  // loadErrors stays cumulative and a healthy ready entry still memoizes.
   function acquire(resourceId) {
     const entry = resources.get(resourceId);
     if (!entry) {
