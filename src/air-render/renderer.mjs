@@ -477,6 +477,143 @@ function cachedQuadContextParam(gl, fullyTracked, name) {
   return copyQuadParam(safeGetParameter(gl, pname));
 }
 
+const TRACKED_CAP_MUTATOR_NAME = 'trackedGLStateMutator';
+
+function readCachedQuadHit(gl, name) {
+  const pname = gl[name];
+  if (pname === undefined) return null;
+  const cached = readCachedTrackedParameter(gl, pname);
+  if (!cached || !cached.hit) return null;
+  const value = cached.value;
+  if (!value || typeof value.length !== 'number' || value.length < 4) return null;
+  if (value[0] === undefined || value[0] === null || value[1] === undefined || value[1] === null
+    || value[2] === undefined || value[2] === null || value[3] === undefined || value[3] === null) return null;
+  return value;
+}
+
+function sameSavedQuad(savedQuad, liveQuad) {
+  return Boolean(savedQuad && savedQuad.length >= 4 && liveQuad)
+    && savedQuad[0] === liveQuad[0] && savedQuad[1] === liveQuad[1]
+    && savedQuad[2] === liveQuad[2] && savedQuad[3] === liveQuad[3];
+}
+
+function readRestoreDiffMirror(gl) {
+  try {
+    if (!isFullyTrackedContext(gl)) return null;
+    const capWrappersTracked = typeof gl.isEnabled === 'function'
+      && typeof gl.enable === 'function' && typeof gl.disable === 'function'
+      && gl.enable.name === TRACKED_CAP_MUTATOR_NAME && gl.disable.name === TRACKED_CAP_MUTATOR_NAME;
+
+    const vao = readTrackedVao(gl);
+    if (vao === undefined) return null;
+    const program = readTrackedCurrentProgram(gl);
+    if (program === undefined) return null;
+    const activeTexture = readTrackedActiveTexture(gl);
+    if (activeTexture === undefined || activeTexture === null) return null;
+
+    const texture0 = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0;
+    const textures = new Array(AIR_TEXTURE_UNITS.length);
+    for (let i = 0; i < AIR_TEXTURE_UNITS.length; i += 1) {
+      const value = readTrackedTextureBinding(gl, texture0 + AIR_TEXTURE_UNITS[i]);
+      if (value === undefined) return null;
+      textures[i] = value;
+    }
+
+    const blend = readTrackedBlend(gl);
+    if (!blend || blend.length < 6) return null;
+    for (let i = 0; i < 6; i += 1) {
+      if (blend[i] === undefined || blend[i] === null) return null;
+    }
+
+    const colorMask = readCachedQuadHit(gl, 'COLOR_WRITEMASK');
+    if (!colorMask) return null;
+
+    let clearColor = null;
+    if (gl.COLOR_CLEAR_VALUE !== undefined) {
+      clearColor = readCachedQuadHit(gl, 'COLOR_CLEAR_VALUE');
+      if (!clearColor) return null;
+    }
+    let blendColor = null;
+    if (gl.BLEND_COLOR !== undefined) {
+      blendColor = readCachedQuadHit(gl, 'BLEND_COLOR');
+      if (!blendColor) return null;
+    }
+
+    let depthMask;
+    if (gl.DEPTH_WRITEMASK !== undefined) {
+      const cached = readCachedTrackedParameter(gl, gl.DEPTH_WRITEMASK);
+      if (!cached || !cached.hit || cached.value === undefined || cached.value === null) return null;
+      depthMask = Boolean(cached.value);
+    }
+    const scalarCached = (name) => {
+      if (gl[name] === undefined) return undefined;
+      const cached = readCachedTrackedParameter(gl, gl[name]);
+      if (!cached || !cached.hit || cached.value === undefined || cached.value === null) return undefined;
+      return cached.value;
+    };
+    const depthFunc = scalarCached('DEPTH_FUNC');
+    if (gl.DEPTH_FUNC !== undefined && depthFunc === undefined) return null;
+    const cullFaceMode = scalarCached('CULL_FACE_MODE');
+    if (gl.CULL_FACE_MODE !== undefined && cullFaceMode === undefined) return null;
+    const frontFace = scalarCached('FRONT_FACE');
+    if (gl.FRONT_FACE !== undefined && frontFace === undefined) return null;
+
+    let drawFramebuffer;
+    let readFramebuffer;
+    if (gl.DRAW_FRAMEBUFFER_BINDING !== undefined || gl.FRAMEBUFFER_BINDING !== undefined) {
+      const drawPname = gl.DRAW_FRAMEBUFFER_BINDING !== undefined ? gl.DRAW_FRAMEBUFFER_BINDING : gl.FRAMEBUFFER_BINDING;
+      const cachedDraw = readCachedTrackedParameter(gl, drawPname);
+      if (!cachedDraw || !cachedDraw.hit || cachedDraw.value === undefined) return null;
+      drawFramebuffer = cachedDraw.value;
+    }
+    if (gl.READ_FRAMEBUFFER_BINDING !== undefined) {
+      const cachedRead = readCachedTrackedParameter(gl, gl.READ_FRAMEBUFFER_BINDING);
+      if (!cachedRead || !cachedRead.hit || cachedRead.value === undefined) return null;
+      readFramebuffer = cachedRead.value;
+    }
+
+    const viewport = typeof gl.viewport === 'function' && gl.viewport.name === TRACKED_CAP_MUTATOR_NAME
+      ? readCachedQuadHit(gl, 'VIEWPORT')
+      : null;
+    const scissorBox = typeof gl.scissor === 'function' && gl.scissor.name === TRACKED_CAP_MUTATOR_NAME
+      ? readCachedQuadHit(gl, 'SCISSOR_BOX')
+      : null;
+
+    let caps = null;
+    if (capWrappersTracked) {
+      caps = {
+        BLEND: readTrackedCapEnabled(gl, 'BLEND'),
+        DEPTH_TEST: readTrackedCapEnabled(gl, 'DEPTH_TEST'),
+        CULL_FACE: readTrackedCapEnabled(gl, 'CULL_FACE'),
+        SCISSOR_TEST: readTrackedCapEnabled(gl, 'SCISSOR_TEST'),
+        STENCIL_TEST: readTrackedCapEnabled(gl, 'STENCIL_TEST'),
+      };
+    }
+
+    return {
+      vao,
+      program,
+      activeTexture,
+      textures,
+      viewport,
+      scissorBox,
+      colorMask,
+      clearColor,
+      blend,
+      blendColor,
+      depthMask,
+      depthFunc,
+      cullFaceMode,
+      frontFace,
+      drawFramebuffer,
+      readFramebuffer,
+      caps,
+    };
+  } catch {
+    return null;
+  }
+}
+
 const QUAD_VERTICES = new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]);
 const UNKNOWN = Object.freeze({ unknownBinding: true });
 const DEFAULT_CLEAR_COLOR = Object.freeze([0, 0, 0, 0]);
@@ -1589,6 +1726,149 @@ function planItemHasResolvedClip(item) {
   }
 }
 
+function applyContextStateDiff(self, saved, gl, live) {
+  // M1221: keep BLEND cap restore in finally even when a diff setter throws.
+  try {
+    const savedVao = saved.vao !== undefined ? saved.vao : null;
+    if (live.vao !== savedVao && typeof gl.bindVertexArray === 'function') {
+      gl.bindVertexArray(savedVao);
+    }
+    self._vaoBoundThisFrame = false;
+    if (typeof gl.bindBuffer === 'function') {
+      const arrayBufferTarget = gl.ARRAY_BUFFER !== undefined ? gl.ARRAY_BUFFER : 0x8892;
+      gl.bindBuffer(arrayBufferTarget, saved.arrayBuffer !== undefined ? saved.arrayBuffer : null);
+      if (saved.vao !== undefined && saved.vao !== null && saved.vao === self.vao
+        && saved.elementArrayBuffer !== undefined && typeof gl.ELEMENT_ARRAY_BUFFER === 'number') {
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, saved.elementArrayBuffer);
+      }
+    }
+    const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0;
+    if (typeof gl.activeTexture === 'function' && typeof gl.bindTexture === 'function') {
+      const target2d = gl.TEXTURE_2D !== undefined ? gl.TEXTURE_2D : GL.TEXTURE_2D;
+      const savedTextures = saved.textures || {};
+      let currentActive = live.activeTexture;
+      let boundAnyUnit = false;
+      try {
+        for (let i = 0; i < AIR_TEXTURE_UNITS.length; i += 1) {
+          const unit = AIR_TEXTURE_UNITS[i];
+          const targetTexture = savedTextures[unit];
+          if (targetTexture === undefined || live.textures[i] === targetTexture) continue;
+          const unitEnum = texture0Enum + unit;
+          if (currentActive !== unitEnum) {
+            gl.activeTexture(unitEnum);
+            currentActive = unitEnum;
+          }
+          boundAnyUnit = true;
+          gl.bindTexture(target2d, targetTexture);
+        }
+      } finally {
+        // M1298: restore saved ACTIVE_TEXTURE last whenever any unit bind ran
+        // (or ACTIVE_TEXTURE itself drifted); skip only when nothing touched it.
+        const savedActive = saved.activeTexture !== undefined && saved.activeTexture !== null ? saved.activeTexture : texture0Enum;
+        if (boundAnyUnit || currentActive !== savedActive) {
+          gl.activeTexture(savedActive);
+        }
+      }
+    }
+    const savedProgram = saved.program !== undefined ? saved.program : null;
+    if (typeof gl.useProgram === 'function') {
+      if (live.program !== savedProgram) gl.useProgram(savedProgram);
+      self._frameProgram = savedProgram;
+    }
+    if (saved.framebuffer !== undefined || saved.readFramebuffer !== undefined || saved.drawFramebuffer !== undefined) {
+      if (typeof gl.bindFramebuffer === 'function') {
+        if (saved.framebuffer !== undefined) {
+          if (live.drawFramebuffer === undefined || live.readFramebuffer === undefined
+            || live.drawFramebuffer !== saved.framebuffer || live.readFramebuffer !== saved.framebuffer) {
+            const framebufferTarget = gl.FRAMEBUFFER !== undefined ? gl.FRAMEBUFFER : 0x8d40;
+            gl.bindFramebuffer(framebufferTarget, saved.framebuffer);
+          }
+        } else {
+          const readTarget = gl.READ_FRAMEBUFFER !== undefined ? gl.READ_FRAMEBUFFER : 0x8ca8;
+          const drawTarget = gl.DRAW_FRAMEBUFFER !== undefined ? gl.DRAW_FRAMEBUFFER : 0x8ca9;
+          if (saved.readFramebuffer !== undefined
+            && (live.readFramebuffer === undefined || live.readFramebuffer !== saved.readFramebuffer)) {
+            gl.bindFramebuffer(readTarget, saved.readFramebuffer);
+          }
+          if (saved.drawFramebuffer !== undefined
+            && (live.drawFramebuffer === undefined || live.drawFramebuffer !== saved.drawFramebuffer)) {
+            gl.bindFramebuffer(drawTarget, saved.drawFramebuffer);
+          }
+        }
+      }
+    }
+    if (saved.viewport && typeof gl.viewport === 'function' && !sameSavedQuad(saved.viewport, live.viewport)) {
+      gl.viewport(saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
+    }
+    if (saved.colorMask && typeof gl.colorMask === 'function' && !sameSavedQuad(saved.colorMask, live.colorMask)) {
+      gl.colorMask(saved.colorMask[0], saved.colorMask[1], saved.colorMask[2], saved.colorMask[3]);
+    }
+    if (saved.clearColor && typeof gl.clearColor === 'function' && !sameSavedQuad(saved.clearColor, live.clearColor)) {
+      gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
+    }
+    const blendOne = gl.ONE !== undefined ? gl.ONE : GL.ONE;
+    const blendZero = gl.ZERO !== undefined ? gl.ZERO : GL.ZERO;
+    const srcRGB = saved.blendSrc !== undefined && saved.blendSrc !== null ? saved.blendSrc : blendOne;
+    const dstRGB = saved.blendDst !== undefined && saved.blendDst !== null ? saved.blendDst : blendZero;
+    const srcAlpha = saved.blendSrcAlpha !== undefined && saved.blendSrcAlpha !== null ? saved.blendSrcAlpha : srcRGB;
+    const dstAlpha = saved.blendDstAlpha !== undefined && saved.blendDstAlpha !== null ? saved.blendDstAlpha : dstRGB;
+    const blendFactorsMatch = live.blend[0] === srcRGB && live.blend[1] === dstRGB
+      && live.blend[2] === srcAlpha && live.blend[3] === dstAlpha;
+    if (!blendFactorsMatch) {
+      if (typeof gl.blendFuncSeparate === 'function') {
+        gl.blendFuncSeparate(srcRGB, dstRGB, srcAlpha, dstAlpha);
+      } else if (typeof gl.blendFunc === 'function') {
+        gl.blendFunc(srcRGB, dstRGB);
+      }
+    }
+    const funcAdd = gl.FUNC_ADD !== undefined ? gl.FUNC_ADD : GL.FUNC_ADD;
+    const eqRGB = saved.blendEquation !== undefined && saved.blendEquation !== null ? saved.blendEquation : funcAdd;
+    const eqAlpha = saved.blendEquationAlpha !== undefined && saved.blendEquationAlpha !== null ? saved.blendEquationAlpha : eqRGB;
+    if (live.blend[4] !== eqRGB || live.blend[5] !== eqAlpha) {
+      if (typeof gl.blendEquationSeparate === 'function') {
+        gl.blendEquationSeparate(eqRGB, eqAlpha);
+      } else if (typeof gl.blendEquation === 'function') {
+        gl.blendEquation(eqRGB);
+      }
+    }
+    if (saved.blendColor && typeof gl.blendColor === 'function' && !sameSavedQuad(saved.blendColor, live.blendColor)) {
+      gl.blendColor(saved.blendColor[0], saved.blendColor[1], saved.blendColor[2], saved.blendColor[3]);
+    }
+    if (saved.scissorBox && typeof gl.scissor === 'function' && !sameSavedQuad(saved.scissorBox, live.scissorBox)) {
+      gl.scissor(saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
+    }
+    if (saved.depthMask !== undefined && saved.depthMask !== null && typeof gl.depthMask === 'function'
+      && (live.depthMask === undefined || live.depthMask !== Boolean(saved.depthMask))) {
+      gl.depthMask(Boolean(saved.depthMask));
+    }
+    if (saved.depthFunc !== undefined && saved.depthFunc !== null && typeof gl.depthFunc === 'function'
+      && (live.depthFunc === undefined || live.depthFunc !== saved.depthFunc)) {
+      gl.depthFunc(saved.depthFunc);
+    }
+    if (saved.cullFaceMode !== undefined && saved.cullFaceMode !== null && typeof gl.cullFace === 'function'
+      && (live.cullFaceMode === undefined || live.cullFaceMode !== saved.cullFaceMode)) {
+      gl.cullFace(saved.cullFaceMode);
+    }
+    if (saved.frontFace !== undefined && saved.frontFace !== null && typeof gl.frontFace === 'function'
+      && (live.frontFace === undefined || live.frontFace !== saved.frontFace)) {
+      gl.frontFace(saved.frontFace);
+    }
+    if (saved.caps && typeof gl.enable === 'function' && typeof gl.disable === 'function') {
+      for (let i = 0; i < CONTEXT_CAP_NAMES.length; i += 1) {
+        const name = CONTEXT_CAP_NAMES[i];
+        if (name === 'BLEND') continue;
+        if (saved.caps[name] === undefined) continue;
+        if (live.caps && live.caps[name] === Boolean(saved.caps[name])) continue;
+        const capEnum = resolveContextCapEnum(gl, name);
+        if (saved.caps[name]) gl.enable(capEnum);
+        else gl.disable(capEnum);
+      }
+    }
+  } finally {
+    self._restoreBlendCap(saved, gl);
+  }
+}
+
 export class WebGL2InstancedRenderer {
   constructor(options = {}) {
     const gl = assertWebGL2(options.gl);
@@ -2089,6 +2369,11 @@ export class WebGL2InstancedRenderer {
     this._invalidateBufferBindingCache();
     // M562: external state restore ends renderer ownership of uniform values.
     this._uniformWriteCache.clear();
+    const live = saved && typeof saved === 'object' ? readRestoreDiffMirror(gl) : null;
+    if (live) {
+      applyContextStateDiff(this, saved, gl, live);
+      return;
+    }
     // M1221: the BLEND cap restore lives in the finally below so a throwing
     // setter anywhere in this restore cannot skip it and strand AIR's
     // _applyRenderState BLEND enable on the shared context.
