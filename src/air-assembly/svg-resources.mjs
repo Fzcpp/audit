@@ -38,9 +38,10 @@
  * viewport dpr, else 1.
  *
  * Frames are held (`reason: 'svg-pending'`, like images) while decodes are
- * in flight; a decode/upload failure fails frames closed with
- * `AirAssemblyError(SVG_DECODE_FAILED)` instead of drawing without the svg
- * texture. `options.svg === false` (or an explicit caller bridge without
+ * in flight; a texture upload or registry sync failure throws
+ * `AirAssemblyError(SVG_DECODE_FAILED)` with cause, and decode failures
+ * fail `load()` closed (`ok: false` and `failure()` reporting
+ * `AirAssemblyError(SVG_DECODE_FAILED)` with cause). `options.svg === false` (or an explicit caller bridge without
  * `options.svgResources: true`) keeps the legacy bridge-less behaviour:
  * no registry is created and plans stay byte-identical.
  *
@@ -78,8 +79,12 @@ function inlineCoreExportsComplete(exportsObj) {
     let value;
     try {
       value = exportsObj[name];
-    } catch (_exportReadError) {
-      return false;
+    } catch (err) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+        `createAir1RuntimeAssembly: inline core export ${name} read failed: ${errorMessage(err)}`,
+        { cause: err },
+      );
     }
     if (typeof value !== 'function') return false;
   }
@@ -98,18 +103,6 @@ const DESCRIPTOR_CACHE_LIMIT = 128;
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function settleAllPromises(promises) {
-  const settled = [];
-  for (const promise of promises) {
-    try {
-      settled.push(Promise.resolve(promise).then(() => undefined, () => undefined));
-    } catch {
-      settled.push(Promise.resolve());
-    }
-  }
-  return Promise.all(settled);
 }
 
 /**
@@ -194,7 +187,8 @@ export function hasExplicitSvgBridge(options) {
 /**
  * Stamp the node -> registry-key bridge onto a resource map. Non-enumerable
  * and configurable/writable so boot's later stamp (or a caller map) can
- * replace it; a frozen map simply keeps the bridge-less legacy behaviour.
+ * replace it; a non-definable target throws AirAssemblyError with cause
+ * instead of silently running bridge-less.
  */
 export function stampAssemblySvgBridge(target, svgResourceOf) {
   if (!target || (typeof target !== 'object' && typeof target !== 'function')) return false;
@@ -207,8 +201,12 @@ export function stampAssemblySvgBridge(target, svgResourceOf) {
       writable: true,
     });
     return true;
-  } catch (_stampError) {
-    return false;
+  } catch (err) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      `createAir1RuntimeAssembly: svg bridge stamp failed: ${errorMessage(err)}`,
+      { cause: err },
+    );
   }
 }
 
@@ -296,11 +294,15 @@ export function createAssemblySvgResources(options = {}) {
     if (opts.inlineCore !== undefined && opts.inlineCore !== null) {
       provider = opts.inlineCore;
     } else {
-      let core = null;
+      let core;
       try {
         core = getConfiguredSvgCore();
-      } catch (_configuredCoreReadError) {
-        core = null;
+      } catch (err) {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+          `createAir1RuntimeAssembly: configured svg core read failed: ${errorMessage(err)}`,
+          { cause: err },
+        );
       }
       if (!core || typeof core !== 'object' || !inlineCoreExportsComplete(core.exports)) return;
       provider = { exports: core.exports, memory: core.memory };
@@ -319,12 +321,8 @@ export function createAssemblySvgResources(options = {}) {
     const previous = inlineProviderPrevious;
     inlineProviderInstalledValue = null;
     inlineProviderPrevious = null;
-    try {
-      if (getInlineCoreAdapterProvider() === installed) {
-        setInlineCoreAdapterProvider(previous ?? null);
-      }
-    } catch (_inlineProviderRestoreError) {
-      // Best-effort teardown.
+    if (getInlineCoreAdapterProvider() === installed) {
+      setInlineCoreAdapterProvider(previous ?? null);
     }
   }
 
@@ -393,6 +391,7 @@ export function createAssemblySvgResources(options = {}) {
   let failedTotal = 0;
   let uploadFailedTotal = 0;
   let lastError = null;
+  let lastCause = null;
   const ensurePromises = new Map();
   const ensureRejected = new Set();
   const pageTimers = new Set();
@@ -402,13 +401,18 @@ export function createAssemblySvgResources(options = {}) {
   let descriptorCacheMisses = 0;
 
   function svgResourceOf(node) {
+    if (disposed || !registry || registry.disposed === true || !node || typeof node !== 'object') return null;
+    let entry;
     try {
-      if (disposed || !registry || registry.disposed === true || !node || typeof node !== 'object') return null;
-      const entry = typeof registry.get === 'function' ? registry.get(node) : null;
-      return entry && typeof entry.key === 'string' && entry.key !== '' ? entry.key : null;
-    } catch (_bridgeError) {
-      return null;
+      entry = typeof registry.get === 'function' ? registry.get(node) : null;
+    } catch (err) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.SVG_DECODE_FAILED,
+        `createAir1RuntimeAssembly: svgResourceOf lookup failed: ${errorMessage(err)}`,
+        { cause: err },
+      );
     }
+    return entry && typeof entry.key === 'string' && entry.key !== '' ? entry.key : null;
   }
 
   function mergeReadyEntries() {
@@ -454,12 +458,16 @@ export function createAssemblySvgResources(options = {}) {
   // Upload one decoded svg resource and stamp its page onto both the shared
   // resource object and the registry entry (entry stamping re-resolves the
   // resource through ensureEntry, mirroring boot's syncSvgEntryTexture).
-  // Returns false (and records an upload failure for load()/failure()) when
-  // the size is undeterminable or the pipeline upload throws — the caller
-  // (`syncDecodedEntries`) then keeps the pageless resource OUT of the
-  // merged render-plan map so no page-0 quad can be emitted for it.
+  // Throws AirAssemblyError(SVG_DECODE_FAILED) with cause when the size is
+  // undeterminable or the pipeline upload throws — the pageless resource
+  // stays OUT of the merged render-plan map so no page-0 quad is emitted.
   function prepareForRuntime(key, resource, entry) {
-    if (!resource || typeof resource !== 'object') return false;
+    if (!resource || typeof resource !== 'object') {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.SVG_DECODE_FAILED,
+        `createAir1RuntimeAssembly: svg resource record missing for ${key}`,
+      );
+    }
     if (resource.textureRef !== undefined && resource.textureRef !== null
       && resource.page !== undefined && resource.page !== null) return true;
     const wRaw = resource.naturalWidth !== undefined && resource.naturalWidth !== null
@@ -468,16 +476,13 @@ export function createAssemblySvgResources(options = {}) {
       ? resource.naturalHeight : resource.height;
     const width = Math.round(Number(wRaw));
     const height = Math.round(Number(hRaw));
-    // M1374: an undeterminable or non-finite upload size is an upload
-    // failure, not a silent skip — the resource would otherwise merge
-    // into the render-plan map with no textureRef/page and the plan's
-    // page-0 fallback draws a blank/black quad (or the renderer fails
-    // closed much later with no svg context). Record it so load()/
-    // sync()/failure() surface SVG_DECODE_FAILED like a decode failure.
     if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
       uploadFailedTotal += 1;
       lastError = `svg texture upload has invalid dimensions ${String(wRaw)}x${String(hRaw)} for ${key}`;
-      return false;
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.SVG_DECODE_FAILED,
+        `createAir1RuntimeAssembly: ${lastError}`,
+      );
     }
     const page = nextPage;
     try {
@@ -491,14 +496,14 @@ export function createAssemblySvgResources(options = {}) {
         wrap: 'clamp',
       });
     } catch (uploadError) {
-      // M1374: the pipeline never registered this page, so the page id
-      // is not burned (nextPage only advances on success below) and a
-      // later sync() retries the same upload. Record the failure so
-      // load() reports ok:false and failure() fails frames closed
-      // instead of merging a pageless resource.
       uploadFailedTotal += 1;
       lastError = errorMessage(uploadError);
-      return false;
+      lastCause = uploadError;
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.SVG_DECODE_FAILED,
+        `createAir1RuntimeAssembly: svg texture upload failed: ${lastError}`,
+        { cause: uploadError },
+      );
     }
     nextPage += 1;
     resource.textureRef = page;
@@ -519,12 +524,10 @@ export function createAssemblySvgResources(options = {}) {
     mergeReadyEntries();
   }
 
-  // M1374: live upload-failure check (vs the cumulative
-  // `uploadFailedTotal` attempt counter in stats). A failed upload is
-  // retried by the next syncDecodedEntries(), so failure gating follows
-  // the *current* pageless-ready state: once a retry uploads the page,
-  // the failure clears. A ready entry whose resource still lacks
-  // textureRef/page after a sync attempt is an unresolved failure.
+  // Live pageless-ready check (vs the cumulative `uploadFailedTotal`
+  // attempt counter in stats). A failed upload throws immediately from
+  // prepareForRuntime without burning `nextPage`; once a later sync()
+  // uploads the page, the entry leaves this state.
   function hasUploadFailure() {
     if (!registry || registry.disposed === true) return false;
     for (const entry of registry.entries.values()) {
@@ -556,26 +559,21 @@ export function createAssemblySvgResources(options = {}) {
       const cancelTimer = () => {
         if (timer !== null) {
           pageTimers.delete(timer);
-          if (timerClear) {
-            try { timerClear(timer); } catch { /* best-effort */ }
-          }
+          const id = timer;
           timer = null;
+          if (timerClear) timerClear(id);
         }
       };
-      try {
-        timer = timerSet(() => {
-          if (settled) return;
-          settled = true;
-          pageTimers.delete(timer);
-          timer = null;
-          const err = new Error(`svg decode timed out after ${timeoutMs}ms for ${entry.key}`);
-          err.code = 'SVG_DECODE_TIMEOUT';
-          reject(err);
-        }, timeoutMs);
-      } catch (_timerError) {
+      timer = timerSet(() => {
+        if (settled) return;
+        settled = true;
+        pageTimers.delete(timer);
         timer = null;
-      }
-      if (timer !== null) pageTimers.add(timer);
+        const err = new Error(`svg decode timed out after ${timeoutMs}ms for ${entry.key}`);
+        err.code = 'SVG_DECODE_TIMEOUT';
+        reject(err);
+      }, timeoutMs);
+      pageTimers.add(timer);
       Promise.resolve(raw).then(
         (value) => {
           if (settled) return;
@@ -615,7 +613,11 @@ export function createAssemblySvgResources(options = {}) {
           ? registry.ensureEntry(key)
           : registry.ensure(entry.node);
       } catch (err) {
-        raw = Promise.reject(err);
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.SVG_DECODE_FAILED,
+          `createAir1RuntimeAssembly: inline svg ensure failed: ${errorMessage(err)}`,
+          { cause: err },
+        );
       }
       const tracked = withTimeout(entry, raw).then(
         () => {
@@ -640,6 +642,7 @@ export function createAssemblySvgResources(options = {}) {
             ensureRejected.add(key);
           }
           lastError = errorMessage(err);
+          lastCause = err;
           if (!disposed) ensureResources();
         },
       );
@@ -692,8 +695,7 @@ export function createAssemblySvgResources(options = {}) {
   }
 
   function loadSummary() {
-    // M1374: upload failures are surfaced in the summary so every
-    // load()/sync() caller sees them without reaching into getStats().
+    // Cumulative upload-failure attempt count is exposed alongside entry counts.
     if (!registry || registry.disposed === true) {
       return { pending: 0, ready: 0, error: 0, uploadFailed: uploadFailedTotal, entries: [] };
     }
@@ -724,34 +726,37 @@ export function createAssemblySvgResources(options = {}) {
     };
   }
 
-  function load() {
-    if (loadStarted) return Promise.resolve(loadSummary());
+  async function load() {
+    if (loadStarted) return loadSummary();
     loadStarted = true;
     ensureResources();
     if (ensurePromises.size === 0) {
       syncDecodedEntries();
       const summary = loadSummary();
-      return Promise.resolve({ ok: summary.error === 0 && !hasUploadFailure(), ...summary });
+      return { ok: summary.error === 0 && !hasUploadFailure(), ...summary };
     }
-    return settleAllPromises([...ensurePromises.values()]).then(() => {
-      if (disposed) return { ok: false, disposed: true, ...loadSummary() };
-      syncDecodedEntries();
-      const summary = loadSummary();
-      return { ok: summary.error === 0 && ensureRejected.size === 0 && !hasUploadFailure(), ...summary };
-    });
+    await Promise.all([...ensurePromises.values()]);
+    if (disposed) return { ok: false, disposed: true, ...loadSummary() };
+    syncDecodedEntries();
+    const summary = loadSummary();
+    return { ok: summary.error === 0 && ensureRejected.size === 0 && !hasUploadFailure(), ...summary };
   }
 
   // Frame-entry reconciliation: refresh scans for new/detached/mutated svg
   // subtrees (the registry signature covers silent mutation), ensures any
-  // new pending entries, and re-merges ready resources. Returns the
-  // in-flight tracked promises so callers can hold frames while decoding.
+  // new pending entries, and re-merges ready resources. Refresh or upload
+  // failures throw typed errors with cause. Returns the in-flight tracked
+  // promises so callers can hold frames while decoding.
   function sync() {
     if (disposed || !registry || registry.disposed === true) return { ok: true, entries: [] };
     try {
       registry.refresh(doc);
-    } catch (_refreshError) {
-      // Refresh is best-effort frame-entry reconciliation; the registry
-      // keeps its last scan state and the next sync retries.
+    } catch (err) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.SVG_DECODE_FAILED,
+        `createAir1RuntimeAssembly: inline svg refresh failed: ${errorMessage(err)}`,
+        { cause: err },
+      );
     }
     if (ensureRejected.size > 0) {
       for (const key of ensureRejected) {
@@ -761,14 +766,24 @@ export function createAssemblySvgResources(options = {}) {
     ensureResources();
     syncDecodedEntries();
     const summary = loadSummary();
-    // M1374: a failed texture upload must fail the sync closed (frames
-    // are held/failed by the caller on ok:false) instead of reporting
-    // an all-ready summary for pageless resources.
     return { ok: summary.error === 0 && !hasUploadFailure(), pendingPromises: [...ensurePromises.values()], ...summary };
   }
 
-  stampAssemblySvgBridge(merged, svgResourceOf);
-  syncDecodedEntries();
+  try {
+    stampAssemblySvgBridge(merged, svgResourceOf);
+    syncDecodedEntries();
+  } catch (err) {
+    for (const timer of pageTimers) {
+      if (timerClear) timerClear(timer);
+    }
+    pageTimers.clear();
+    try {
+      if (registry && typeof registry.dispose === 'function') registry.dispose();
+    } finally {
+      restoreInlineCoreProvider();
+    }
+    throw err;
+  }
 
   const facade = {
     active: true,
@@ -800,6 +815,7 @@ export function createAssemblySvgResources(options = {}) {
         return airAssemblyError(
           AIR_ASSEMBLY_ERROR.SVG_DECODE_FAILED,
           `createAir1RuntimeAssembly: inline svg decode failed: ${lastError || 'unknown error'}`,
+          lastCause ? { cause: lastCause } : undefined,
         );
       }
       const summary = loadSummary();
@@ -819,22 +835,22 @@ export function createAssemblySvgResources(options = {}) {
     dispose() {
       if (disposed) return { disposed: true, alreadyDisposed: true };
       disposed = true;
-      for (const timer of pageTimers) {
-        if (timerClear) {
-          try { timerClear(timer); } catch { /* best-effort */ }
+      try {
+        for (const timer of pageTimers) {
+          if (timerClear) timerClear(timer);
+        }
+      } finally {
+        pageTimers.clear();
+        descriptorCache.clear();
+        descriptorCacheHits = 0;
+        descriptorCacheMisses = 0;
+        publishedSvgKeys.clear();
+        try {
+          if (registry && typeof registry.dispose === 'function') registry.dispose();
+        } finally {
+          restoreInlineCoreProvider();
         }
       }
-      pageTimers.clear();
-      descriptorCache.clear();
-      descriptorCacheHits = 0;
-      descriptorCacheMisses = 0;
-      publishedSvgKeys.clear();
-      try {
-        if (registry && typeof registry.dispose === 'function') registry.dispose();
-      } catch (_disposeError) {
-        // Best-effort teardown.
-      }
-      restoreInlineCoreProvider();
       return { disposed: true, alreadyDisposed: false };
     },
   };
