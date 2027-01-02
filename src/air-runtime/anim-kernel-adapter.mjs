@@ -100,9 +100,8 @@
  * samples with flags `2 | 8` (transitions + metadata) and reports the real
  * ANM1 counters (`startedCount`/`retargetedCount`/`settledCount`/
  * `trackCount`/`runningCount`), per-node override masks (discrete overrides)
- * and `inspect().tracks`; on a default (anim-v1) core it falls back to flags
- * `2`, derives `trackCount` from the sampled override fields, and reports
- * zeroes for the three transition counters and `tracks: []`.
+ * and `inspect().tracks`; on a core without `anim-v2` support, `advance()`
+ * fails closed with `ANIM_V2_UNAVAILABLE`.
  *
  * Pure JS + WebAssembly only: no host module imports, no host globals, no
  * dynamic code generation, LF endings. Safe for Node, browser and WeChat
@@ -425,52 +424,45 @@ function isObjectLike(value) {
 
 function isArrayBufferLike(value) {
   if (!value || typeof value !== 'object') return false;
-  try {
-    if (value instanceof ArrayBuffer) return true;
-    if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) return true;
-    const tag = Object.prototype.toString.call(value);
-    return tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]';
-  } catch {
-    return false;
-  }
+  if (value instanceof ArrayBuffer) return true;
+  if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) return true;
+  const tag = Object.prototype.toString.call(value);
+  return tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]';
 }
 
-function readProp(target, key) {
+function readProp(target, key, code = ANIM_KERNEL_ERROR.INVALID_SOURCE, details = {}) {
   try {
     return { ok: true, value: target[key] };
   } catch (error) {
-    return { ok: false, error };
+    throw adapterError(
+      `anim-kernel: reading property ${String(key)} threw: ${errorText(error)}`,
+      code,
+      { namespace: ANIM_KERNEL_NAMESPACE, ...details, cause: error },
+    );
   }
 }
 
-// Allocation-free equivalent of `readPropValue(target, key)`: returns the
-// property value, or `undefined` when the read throws (matching the `.value`
-// of the `{ ok: false, error }` record).
 function readPropValue(target, key) {
   try {
     return target[key];
-  } catch {
-    return undefined;
+  } catch (error) {
+    throw adapterError(
+      `anim-kernel: reading property ${String(key)} threw: ${errorText(error)}`,
+      ANIM_KERNEL_ERROR.INVALID_INPUT,
+      { namespace: ANIM_KERNEL_NAMESPACE, key: String(key), cause: error },
+    );
   }
 }
 
 function errorText(error) {
-  try {
-    return error && error.message ? error.message : String(error);
-  } catch {
-    return 'unprintable error';
-  }
+  return error && error.message ? String(error.message) : String(error);
 }
 
 function describeValue(value) {
   if (value === null) return 'null';
   if (typeof value === 'number') return `number ${String(value)}`;
   if (typeof value === 'bigint') return `bigint ${String(value)}`;
-  try {
-    if (Array.isArray(value)) return 'array';
-  } catch {
-    return 'unprintable value';
-  }
+  if (Array.isArray(value)) return 'array';
   return typeof value;
 }
 
@@ -524,14 +516,7 @@ function validateMemoryObject(memory, label) {
       { namespace: ANIM_KERNEL_NAMESPACE, label, reason: 'not-object' },
     );
   }
-  const bufferRes = readProp(memory, 'buffer');
-  if (!bufferRes.ok) {
-    throw adapterError(
-      `anim-kernel: ${label}.buffer threw: ${errorText(bufferRes.error)}`,
-      ANIM_KERNEL_ERROR.MEMORY_INVALID,
-      { namespace: ANIM_KERNEL_NAMESPACE, label, cause: bufferRes.error },
-    );
-  }
+  const bufferRes = readProp(memory, 'buffer', ANIM_KERNEL_ERROR.MEMORY_INVALID, { label });
   if (!isArrayBufferLike(bufferRes.value)) {
     throw adapterError(
       `anim-kernel: ${label}.buffer must be an ArrayBuffer, got ${describeValue(bufferRes.value)}`,
@@ -539,8 +524,8 @@ function validateMemoryObject(memory, label) {
       { namespace: ANIM_KERNEL_NAMESPACE, label, reason: 'invalid-buffer' },
     );
   }
-  const lenRes = readProp(bufferRes.value, 'byteLength');
-  if (!lenRes.ok || typeof lenRes.value !== 'number' || !Number.isFinite(lenRes.value) || lenRes.value <= 0) {
+  const lenRes = readProp(bufferRes.value, 'byteLength', ANIM_KERNEL_ERROR.MEMORY_INVALID, { label });
+  if (typeof lenRes.value !== 'number' || !Number.isFinite(lenRes.value) || lenRes.value <= 0) {
     throw adapterError(
       `anim-kernel: ${label}.buffer.byteLength must be a positive finite number`,
       ANIM_KERNEL_ERROR.MEMORY_INVALID,
@@ -579,7 +564,7 @@ function bytesToWordsLittleEndian(bytes, label) {
     else throw invalidInputError(`${label} must be a byte source`);
   } catch (error) {
     if (error instanceof AnimKernelAdapterError) throw error;
-    throw invalidInputError(`${label} must be a byte source`);
+    throw invalidInputError(`${label} must be a byte source`, { cause: error });
   }
   if (view.byteLength % 4 !== 0) {
     throw invalidInputError(`${label} byte length ${view.byteLength} must be 4-byte aligned`);
@@ -664,9 +649,6 @@ export function validateAnimKernelCore(core) {
     );
   }
   const exportsRes = readProp(core, 'exports');
-  if (!exportsRes.ok) {
-    throw invalidSourceError(`reading core.exports threw: ${errorText(exportsRes.error)}`, { cause: exportsRes.error });
-  }
   const exportsObj = exportsRes.value;
   if (!isObjectLike(exportsObj) || Array.isArray(exportsObj)) {
     throw adapterError(
@@ -676,18 +658,8 @@ export function validateAnimKernelCore(core) {
     );
   }
   const memoryRes = readProp(core, 'memory');
-  if (!memoryRes.ok) {
-    throw invalidSourceError(`reading core.memory threw: ${errorText(memoryRes.error)}`, { cause: memoryRes.error });
-  }
   const memory = validateMemoryObject(memoryRes.value, 'core.memory');
-  const exportsMemoryRes = readProp(exportsObj, CORE_MEMORY_EXPORT);
-  if (!exportsMemoryRes.ok) {
-    throw adapterError(
-      `anim-kernel: reading exports.${CORE_MEMORY_EXPORT} threw: ${errorText(exportsMemoryRes.error)}`,
-      ANIM_KERNEL_ERROR.INVALID_EXPORTS,
-      { namespace: ANIM_KERNEL_NAMESPACE, exportName: CORE_MEMORY_EXPORT, cause: exportsMemoryRes.error },
-    );
-  }
+  const exportsMemoryRes = readProp(exportsObj, CORE_MEMORY_EXPORT, ANIM_KERNEL_ERROR.INVALID_EXPORTS, { exportName: CORE_MEMORY_EXPORT });
   if (exportsMemoryRes.value !== undefined && exportsMemoryRes.value !== null
     && exportsMemoryRes.value !== memory) {
     throw adapterError(
@@ -699,18 +671,8 @@ export function validateAnimKernelCore(core) {
 
   // Unified-core probes: ABI version 5 + capabilities carrying CAP_ANIM
   // (0x400) under the dist known mask.
-  const abiProbeRes = readProp(exportsObj, 'air_core_abi_version');
-  const capsProbeRes = readProp(exportsObj, 'air_core_capabilities');
-  if (!abiProbeRes.ok || !capsProbeRes.ok) {
-    throw adapterError(
-      'anim-kernel: reading air_core_* probes threw',
-      ANIM_KERNEL_ERROR.EXPORT_CALL_FAILED,
-      {
-        namespace: ANIM_KERNEL_NAMESPACE,
-        cause: !abiProbeRes.ok ? abiProbeRes.error : capsProbeRes.error,
-      },
-    );
-  }
+  const abiProbeRes = readProp(exportsObj, 'air_core_abi_version', ANIM_KERNEL_ERROR.EXPORT_CALL_FAILED);
+  const capsProbeRes = readProp(exportsObj, 'air_core_capabilities', ANIM_KERNEL_ERROR.EXPORT_CALL_FAILED);
   if (typeof abiProbeRes.value !== 'function' || typeof capsProbeRes.value !== 'function') {
     throw adapterError(
       'anim-kernel: unified core probes air_core_abi_version / air_core_capabilities are missing (standalone artifacts are not accepted)',
@@ -741,9 +703,6 @@ export function validateAnimKernelCore(core) {
   const rawCaps = callExportFn(capsProbeRes.value, exportsObj, [], 'air_core_capabilities', 'validate core');
   const probeMask = readValidatedCapabilities(rawCaps, 'air_core_capabilities', coreAbi);
   const wrapperCapsRes = readProp(core, 'capabilities');
-  if (!wrapperCapsRes.ok) {
-    throw invalidSourceError(`reading core.capabilities threw: ${errorText(wrapperCapsRes.error)}`, { cause: wrapperCapsRes.error });
-  }
   let mask = probeMask;
   if (wrapperCapsRes.value !== undefined && wrapperCapsRes.value !== null) {
     const wrapperMask = readValidatedCapabilities(wrapperCapsRes.value, 'core.capabilities', coreAbi);
@@ -786,14 +745,7 @@ export function validateAnimKernelCore(core) {
   const fns = {};
   const missing = [];
   for (const name of ANIM_KERNEL_REQUIRED_EXPORTS) {
-    const res = readProp(exportsObj, name);
-    if (!res.ok) {
-      throw adapterError(
-        `anim-kernel: reading export ${name} threw: ${errorText(res.error)}`,
-        ANIM_KERNEL_ERROR.INVALID_EXPORTS,
-        { namespace: ANIM_KERNEL_NAMESPACE, exportName: name, cause: res.error },
-      );
-    }
+    const res = readProp(exportsObj, name, ANIM_KERNEL_ERROR.INVALID_EXPORTS, { exportName: name });
     if (typeof res.value !== 'function') missing.push(name);
     else fns[name] = res.value;
   }
@@ -1119,12 +1071,8 @@ function checkDeepFrozen(value, seen) {
   if (seen.has(value)) return true;
   if (!Object.isFrozen(value)) return false;
   seen.add(value);
-  try {
-    for (const key of Object.keys(value)) {
-      if (!checkDeepFrozen(value[key], seen)) return false;
-    }
-  } catch (_err) {
-    return false;
+  for (const key of Object.keys(value)) {
+    if (!checkDeepFrozen(value[key], seen)) return false;
   }
   DEEP_FROZEN_VERIFIED.add(value);
   return true;
@@ -1156,45 +1104,41 @@ function writeKey1SpecTokens(input) {
   if (rawList === null || rawList.length > 65536) return -1;
   KEY1_TOKEN_SCRATCH.length = 0;
   KEY1_TOKEN_SCRATCH.push('k', rawList.length);
-  try {
-    for (let i = 0; i < rawList.length; i += 1) {
-      const block = rawList[i];
-      if (!isObjectLike(block) || Array.isArray(block) || typeof block.name !== 'string') return -1;
-      const framesRaw = block.frames;
-      if (!Array.isArray(framesRaw) || framesRaw.length === 0) return -1;
-      KEY1_TOKEN_SCRATCH.push('b', block.name, 'n', framesRaw.length);
-      for (let j = 0; j < framesRaw.length; j += 1) {
-        const frame = framesRaw[j];
-        if (!isObjectLike(frame) || Array.isArray(frame)) return -1;
-        const offset = Number(frame.offset);
-        if (!Number.isFinite(offset)) return -1;
-        KEY1_TOKEN_SCRATCH.push('o', offset);
-        const decl = frame.declarations;
-        if (decl === undefined || decl === null) {
-          KEY1_TOKEN_SCRATCH.push('d0');
-        } else if (typeof decl === 'string') {
-          KEY1_TOKEN_SCRATCH.push('ds', decl);
-        } else if (isPlainObjectOrArray(decl) && !Array.isArray(decl)) {
-          const keys = Object.keys(decl);
-          KEY1_TOKEN_SCRATCH.push('do', keys.length);
-          for (let k = 0; k < keys.length; k += 1) {
-            const key = keys[k];
-            const v = decl[key];
-            if (v === undefined || v === null) continue;
-            KEY1_TOKEN_SCRATCH.push('k', key, 'v', String(v));
-          }
-          KEY1_TOKEN_SCRATCH.push('de');
-        } else {
-          return -1;
+  for (let i = 0; i < rawList.length; i += 1) {
+    const block = rawList[i];
+    if (!isObjectLike(block) || Array.isArray(block) || typeof block.name !== 'string') return -1;
+    const framesRaw = block.frames;
+    if (!Array.isArray(framesRaw) || framesRaw.length === 0) return -1;
+    KEY1_TOKEN_SCRATCH.push('b', block.name, 'n', framesRaw.length);
+    for (let j = 0; j < framesRaw.length; j += 1) {
+      const frame = framesRaw[j];
+      if (!isObjectLike(frame) || Array.isArray(frame)) return -1;
+      const offset = Number(frame.offset);
+      if (!Number.isFinite(offset)) return -1;
+      KEY1_TOKEN_SCRATCH.push('o', offset);
+      const decl = frame.declarations;
+      if (decl === undefined || decl === null) {
+        KEY1_TOKEN_SCRATCH.push('d0');
+      } else if (typeof decl === 'string') {
+        KEY1_TOKEN_SCRATCH.push('ds', decl);
+      } else if (isPlainObjectOrArray(decl) && !Array.isArray(decl)) {
+        const keys = Object.keys(decl);
+        KEY1_TOKEN_SCRATCH.push('do', keys.length);
+        for (let k = 0; k < keys.length; k += 1) {
+          const key = keys[k];
+          const v = decl[key];
+          if (v === undefined || v === null) continue;
+          KEY1_TOKEN_SCRATCH.push('k', key, 'v', String(v));
         }
-        const timing = frame.timingFunction;
-        if (timing !== undefined && timing !== null && typeof timing !== 'string') return -1;
-        const tText = timing === undefined || timing === null || timing.trim() === '' ? null : timing;
-        KEY1_TOKEN_SCRATCH.push(tText === null ? 't0' : 'ts', tText === null ? '' : tText);
+        KEY1_TOKEN_SCRATCH.push('de');
+      } else {
+        return -1;
       }
+      const timing = frame.timingFunction;
+      if (timing !== undefined && timing !== null && typeof timing !== 'string') return -1;
+      const tText = timing === undefined || timing === null || timing.trim() === '' ? null : timing;
+      KEY1_TOKEN_SCRATCH.push(tText === null ? 't0' : 'ts', tText === null ? '' : tText);
     }
-  } catch (_err) {
-    return -1;
   }
   return KEY1_TOKEN_SCRATCH.length;
 }
@@ -1355,11 +1299,15 @@ export function keyframesFromLookup(lookup, names) {
     const key = name.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    let frames = null;
+    let frames;
     try {
       frames = lookup(rawName);
-    } catch {
-      frames = null;
+    } catch (error) {
+      throw adapterError(
+        `anim-kernel: keyframes lookup(${JSON.stringify(rawName)}) threw: ${errorText(error)}`,
+        ANIM_KERNEL_ERROR.INVALID_KEYFRAMES,
+        { namespace: ANIM_KERNEL_NAMESPACE, label: rawName, cause: error },
+      );
     }
     if (Array.isArray(frames) && frames.length > 0) keyframes.push({ name, frames });
   }
@@ -1373,8 +1321,8 @@ export function keyframesFromLookup(lookup, names) {
 function looksLikeAsv2Container(value) {
   if (!isObjectLike(value) || Array.isArray(value)) return false;
   for (const kind of SIDE_TABLE_KIND) {
-    const res = readProp(value, kind);
-    if (!res.ok || !Array.isArray(res.value)) return false;
+    const res = readProp(value, kind, ANIM_KERNEL_ERROR.INVALID_SIDE_TABLES);
+    if (!Array.isArray(res.value)) return false;
   }
   return true;
 }
@@ -1444,65 +1392,67 @@ let sideTokenCursor = 0;
 function pushSideTokens(value, depth) {
   if (value === undefined) {
     SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'u';
-    return;
+    return true;
   }
   if (value === null) {
     SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'n';
-    return;
+    return true;
   }
   const t = typeof value;
   if (t === 'number') {
     SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'd';
     SIDE_TOKEN_SCRATCH[sideTokenCursor++] = value;
-    return;
+    return true;
   }
   if (t === 'string') {
     SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 's';
     SIDE_TOKEN_SCRATCH[sideTokenCursor++] = value;
-    return;
+    return true;
   }
   if (t === 'boolean') {
     SIDE_TOKEN_SCRATCH[sideTokenCursor++] = value ? 'b1' : 'b0';
-    return;
+    return true;
   }
-  if (t !== 'object' || depth > 20) throw new TypeError('non-plain side-table value');
+  if (t !== 'object' || depth > 20) return false;
   for (let a = 0; a < depth; a += 1) {
-    if (SIDE_TOKEN_ANCESTORS[a] === value) throw new TypeError('cyclic side-table value');
+    if (SIDE_TOKEN_ANCESTORS[a] === value) return false;
   }
   SIDE_TOKEN_ANCESTORS[depth] = value;
   if (value instanceof Map) {
     SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'M';
     SIDE_TOKEN_SCRATCH[sideTokenCursor++] = value.size;
     for (const entry of value) {
-      pushSideTokens(entry[0], depth + 1);
-      pushSideTokens(entry[1], depth + 1);
+      if (!pushSideTokens(entry[0], depth + 1) || !pushSideTokens(entry[1], depth + 1)) return false;
     }
     SIDE_TOKEN_ANCESTORS[depth] = null;
-    return;
+    return true;
   }
-  if (!isPlainObjectOrArray(value)) throw new TypeError('non-plain side-table object');
+  if (!isPlainObjectOrArray(value)) return false;
   if (Array.isArray(value)) {
     SIDE_TOKEN_SCRATCH[sideTokenCursor++] = '[';
     SIDE_TOKEN_SCRATCH[sideTokenCursor++] = value.length;
-    for (let i = 0; i < value.length; i += 1) pushSideTokens(value[i], depth + 1);
+    for (let i = 0; i < value.length; i += 1) {
+      if (!pushSideTokens(value[i], depth + 1)) return false;
+    }
   } else {
     const keys = Object.keys(value);
     SIDE_TOKEN_SCRATCH[sideTokenCursor++] = '{';
     SIDE_TOKEN_SCRATCH[sideTokenCursor++] = keys.length;
     for (let i = 0; i < keys.length; i += 1) {
       SIDE_TOKEN_SCRATCH[sideTokenCursor++] = keys[i];
-      pushSideTokens(value[keys[i]], depth + 1);
+      if (!pushSideTokens(value[keys[i]], depth + 1)) return false;
     }
   }
   SIDE_TOKEN_ANCESTORS[depth] = null;
+  return true;
 }
 
 function pushPoolTokens(pool) {
   if (pool === undefined || pool === null) {
     SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'p0';
-    return;
+    return true;
   }
-  pushSideTokens(pool, 0);
+  return pushSideTokens(pool, 0);
 }
 
 function pushInternerTokens(tables) {
@@ -1510,22 +1460,21 @@ function pushInternerTokens(tables) {
   SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'I';
   for (const key of ['resources', 'fontFamilies', 'keyframes', 'properties', 'gridLineNames']) {
     const map = interner[key];
-    pushSideTokens(map instanceof Map ? map : null, 0);
+    if (!pushSideTokens(map instanceof Map ? map : null, 0)) return false;
   }
+  return true;
 }
 
 function pushPoolObjectTokens(spRaw) {
   if (!isObjectLike(spRaw) || Array.isArray(spRaw)) {
-    if (spRaw instanceof Map) {
-      pushSideTokens(spRaw, 0);
-      return;
-    }
-    throw new TypeError('non-plain stringPools');
+    if (spRaw instanceof Map) return pushSideTokens(spRaw, 0);
+    return false;
   }
   SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'P';
   for (const key of ['resources', 'fontFamilies', 'keyframes', 'properties', 'gridLineNames']) {
-    pushPoolTokens(spRaw[key]);
+    if (!pushPoolTokens(spRaw[key])) return false;
   }
+  return true;
 }
 
 // True when packUst1SideTables(input) never consults the mutable producer
@@ -1546,46 +1495,39 @@ function ust1InputUsesExplicitStrings(input) {
 // Returns token count (writes into SIDE_TOKEN_SCRATCH[0..count-1]), or -1 when
 // the value is not a plain-data UST1/ASV2 candidate (or serialization throws).
 function writeUst1Tokens(input) {
-  try {
-    sideTokenCursor = 0;
-    if (input === undefined || input === null) {
-      SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'empty';
-      return sideTokenCursor;
-    }
-    if (!isObjectLike(input) || Array.isArray(input)) return -1;
-    const tablesVal = readPropValue(input, 'tables');
-    if (tablesVal !== undefined && tablesVal !== null) {
-      const stringsVal = readPropValue(input, 'strings');
-      const styleCount = Math.max(0, Math.trunc(finiteOr(readPropValue(input, 'styleCount'), 0)));
-      if (Array.isArray(stringsVal)) {
-        SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'd';
-        pushSideTokens(tablesVal, 0);
-        pushSideTokens(stringsVal, 0);
-        SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'c';
-        SIDE_TOKEN_SCRATCH[sideTokenCursor++] = styleCount;
-        return sideTokenCursor;
-      }
-      const spRaw = readPropValue(input, 'stringPools');
-      SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'a';
-      pushSideTokens(tablesVal, 0);
-      if (spRaw === undefined || spRaw === null) {
-        if (!looksLikeAsv2Container(tablesVal)) return -1;
-        pushInternerTokens(tablesVal);
-      } else {
-        pushPoolObjectTokens(spRaw);
-      }
+  sideTokenCursor = 0;
+  if (input === undefined || input === null) {
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'empty';
+    return sideTokenCursor;
+  }
+  if (!isObjectLike(input) || Array.isArray(input)) return -1;
+  const tablesVal = readPropValue(input, 'tables');
+  if (tablesVal !== undefined && tablesVal !== null) {
+    const stringsVal = readPropValue(input, 'strings');
+    const styleCount = Math.max(0, Math.trunc(finiteOr(readPropValue(input, 'styleCount'), 0)));
+    if (Array.isArray(stringsVal)) {
+      SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'd';
+      if (!pushSideTokens(tablesVal, 0) || !pushSideTokens(stringsVal, 0)) return -1;
       SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'c';
       SIDE_TOKEN_SCRATCH[sideTokenCursor++] = styleCount;
       return sideTokenCursor;
     }
-    if (looksLikeAsv2Container(input)) {
-      SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'c';
-      pushSideTokens(input, 0);
-      pushInternerTokens(input);
-      return sideTokenCursor;
+    const spRaw = readPropValue(input, 'stringPools');
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'a';
+    if (!pushSideTokens(tablesVal, 0)) return -1;
+    if (spRaw === undefined || spRaw === null) {
+      if (!looksLikeAsv2Container(tablesVal) || !pushInternerTokens(tablesVal)) return -1;
+    } else if (!pushPoolObjectTokens(spRaw)) {
+      return -1;
     }
-  } catch (_err) {
-    return -1;
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'c';
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = styleCount;
+    return sideTokenCursor;
+  }
+  if (looksLikeAsv2Container(input)) {
+    SIDE_TOKEN_SCRATCH[sideTokenCursor++] = 'c';
+    if (!pushSideTokens(input, 0) || !pushInternerTokens(input)) return -1;
+    return sideTokenCursor;
   }
   return -1;
 }
@@ -1650,21 +1592,21 @@ function packUst1SideTablesUncached(input) {
   if (!isObjectLike(input) || Array.isArray(input)) {
     throw invalidInputError(`side tables input must be a UST1 doc, ASV2 container, bytes, or u32 words, got ${describeValue(input)}`);
   }
-  const tablesRes = readProp(input, 'tables');
-  if (tablesRes.ok && tablesRes.value !== undefined && tablesRes.value !== null) {
-    const stringsRes = readProp(input, 'strings');
-    if (stringsRes.ok && Array.isArray(stringsRes.value)) {
+  const tablesRes = readProp(input, 'tables', ANIM_KERNEL_ERROR.INVALID_SIDE_TABLES);
+  if (tablesRes.value !== undefined && tablesRes.value !== null) {
+    const stringsRes = readProp(input, 'strings', ANIM_KERNEL_ERROR.INVALID_SIDE_TABLES);
+    if (Array.isArray(stringsRes.value)) {
       const styleCount = finiteOr(readPropValue(input, 'styleCount'), 0);
       return encodeUst1DecodedToWords(
         { tables: tablesRes.value, strings: stringsRes.value, styleCount: Math.max(0, Math.trunc(styleCount)) },
         'decoded side tables',
       );
     }
-    const stringPoolsRes = readProp(input, 'stringPools');
+    const stringPoolsRes = readProp(input, 'stringPools', ANIM_KERNEL_ERROR.INVALID_SIDE_TABLES);
     const styleCount = finiteOr(readPropValue(input, 'styleCount'), 0);
     return encodeAsv2ContainerToWords(
       tablesRes.value,
-      stringPoolsRes.ok ? stringPoolsRes.value : undefined,
+      stringPoolsRes.value,
       Math.max(0, Math.trunc(styleCount)),
     );
   }
@@ -2906,13 +2848,13 @@ function tablesView(tablesOrDoc) {
   if (!isObjectLike(tablesOrDoc)) {
     return { transforms: null, shadows: null };
   }
-  const inner = readProp(tablesOrDoc, 'tables');
-  const tables = inner.ok && isObjectLike(inner.value) ? inner.value : tablesOrDoc;
-  const transforms = readProp(tables, 'transforms');
-  const shadows = readProp(tables, 'shadows');
+  const inner = readProp(tablesOrDoc, 'tables', ANIM_KERNEL_ERROR.MALFORMED_OUTPUT);
+  const tables = isObjectLike(inner.value) ? inner.value : tablesOrDoc;
+  const transforms = readProp(tables, 'transforms', ANIM_KERNEL_ERROR.MALFORMED_OUTPUT);
+  const shadows = readProp(tables, 'shadows', ANIM_KERNEL_ERROR.MALFORMED_OUTPUT);
   return {
-    transforms: transforms.ok && Array.isArray(transforms.value) ? transforms.value : null,
-    shadows: shadows.ok && Array.isArray(shadows.value) ? shadows.value : null,
+    transforms: Array.isArray(transforms.value) ? transforms.value : null,
+    shadows: Array.isArray(shadows.value) ? shadows.value : null,
   };
 }
 
@@ -3622,11 +3564,8 @@ function runAnimV2Probe(binding) {
       'probe anim-v2',
     );
   } finally {
-    try {
-      callExportFn(fns.sessionFree, exportsObj, [handle], 'air_anim_session_free', 'probe anim-v2');
-    } catch {
-      // best-effort release of the probe session
-    }
+    const freeStatus = callExportFn(fns.sessionFree, exportsObj, [handle], 'air_anim_session_free', 'probe anim-v2');
+    if (freeStatus !== ANIM_KERNEL_STATUS.OK) throw statusError('probe anim-v2 free', freeStatus);
   }
   if (status === ANIM_KERNEL_STATUS.SIDE_TABLES_NOT_SET) {
     return Object.freeze({ supported: true, status, flags: ANIM_KERNEL_ANIM_V2_PROBE_FLAGS });
@@ -4175,17 +4114,6 @@ function createTransitionEntryState(adapter) {
   };
 }
 
-function transitionResult(overrides, trackCount) {
-  return {
-    overrides,
-    runningCount: trackCount > 0 ? 1 : 0,
-    trackCount,
-    startedCount: 0,
-    retargetedCount: 0,
-    settledCount: 0,
-  };
-}
-
 const EMPTY_TRANSITION_RESULT = Object.freeze({
   overrides: null,
   runningCount: 0,
@@ -4258,6 +4186,18 @@ export function createAnimTransitionRegistry(options = {}) {
     const pseudoKey = typeof input.pseudo === 'string' && input.pseudo.length > 0 ? input.pseudo : '';
     const adapter = resolveCallAdapter(input);
     if (adapter === null) return { ...EMPTY_TRANSITION_RESULT };
+    if (adapter.animV2Supported !== true) {
+      throw adapterError(
+        `anim-kernel: transition registry requires anim-v2 metadata support (probe status ${adapter.animV2ProbeStatus})`,
+        ANIM_KERNEL_ERROR.ANIM_V2_UNAVAILABLE,
+        {
+          namespace: ANIM_KERNEL_NAMESPACE,
+          operation: 'transition_registry',
+          animV2Supported: false,
+          probeStatus: adapter.animV2ProbeStatus,
+        },
+      );
+    }
     let byPseudo = entries.get(node);
     if (!byPseudo) {
       byPseudo = new Map();
@@ -4276,31 +4216,25 @@ export function createAnimTransitionRegistry(options = {}) {
       entry.signature = signature;
       entry.decodedTables = { tables, strings };
     }
-    const animV2 = adapter.animV2Supported === true;
     const res = entry.session.sample({
       timeMs: nowMs,
       styleRows: [row],
       nodeRows: [{ nodeId: 1, styleRow: 0, pseudo: 0 }],
-      flags: animV2
-        ? (ANIM_KERNEL_SAMPLE_FLAGS.TRANSITIONS | ANIM_KERNEL_SAMPLE_FLAGS.METADATA)
-        : ANIM_KERNEL_SAMPLE_FLAGS.TRANSITIONS,
+      flags: ANIM_KERNEL_SAMPLE_FLAGS.TRANSITIONS | ANIM_KERNEL_SAMPLE_FLAGS.METADATA,
     });
     entry.computed = cloneComputedSnapshot(computed);
-    let nodeMeta = null;
-    if (animV2) {
-      const metadata = res.metadata;
-      if (!metadata || !Array.isArray(metadata.nodes) || metadata.nodes.length !== 1
-        || metadata.nodes[0].nodeId !== 1 || metadata.nodes[0].pseudo !== 0) {
-        throw adapterError(
-          'anim-kernel: malformed output: ANM1 metadata missing or not for the sampled registry node (nodeId 1, pseudo 0)',
-          ANIM_KERNEL_ERROR.MALFORMED_OUTPUT,
-          { namespace: ANIM_KERNEL_NAMESPACE, operation: 'transition_registry' },
-        );
-      }
-      nodeMeta = metadata.nodes[0];
+    const metadata = res.metadata;
+    if (!metadata || !Array.isArray(metadata.nodes) || metadata.nodes.length !== 1
+      || metadata.nodes[0].nodeId !== 1 || metadata.nodes[0].pseudo !== 0) {
+      throw adapterError(
+        'anim-kernel: malformed output: ANM1 metadata missing or not for the sampled registry node (nodeId 1, pseudo 0)',
+        ANIM_KERNEL_ERROR.MALFORMED_OUTPUT,
+        { namespace: ANIM_KERNEL_NAMESPACE, operation: 'transition_registry' },
+      );
     }
+    const nodeMeta = metadata.nodes[0];
     const outTables = res.sideTables ? res.sideTables.tables : entry.decodedTables;
-    const rowOverrides = decodeRowOverrides(row, res.rows[0], outTables, nodeMeta ? nodeMeta.overrideMask : undefined);
+    const rowOverrides = decodeRowOverrides(row, res.rows[0], outTables, nodeMeta.overrideMask);
     let overrides = null;
     if (rowOverrides) {
       overrides = {};
@@ -4318,20 +4252,15 @@ export function createAnimTransitionRegistry(options = {}) {
       }
       if (Object.keys(overrides).length === 0) overrides = null;
     }
-    if (nodeMeta) {
-      entry.tracks = nodeMeta.tracks.map(cloneTrackSnapshot);
-      return {
-        overrides,
-        runningCount: nodeMeta.runningCount,
-        trackCount: nodeMeta.trackCount,
-        startedCount: nodeMeta.startedCount,
-        retargetedCount: nodeMeta.retargetedCount,
-        settledCount: nodeMeta.settledCount,
-      };
-    }
-    entry.tracks = [];
-    const trackCount = overrides ? Object.keys(overrides).length : 0;
-    return transitionResult(overrides, trackCount);
+    entry.tracks = nodeMeta.tracks.map(cloneTrackSnapshot);
+    return {
+      overrides,
+      runningCount: nodeMeta.runningCount,
+      trackCount: nodeMeta.trackCount,
+      startedCount: nodeMeta.startedCount,
+      retargetedCount: nodeMeta.retargetedCount,
+      settledCount: nodeMeta.settledCount,
+    };
   }
 
   function inspect(node, pseudo) {
@@ -4355,8 +4284,12 @@ export function createAnimTransitionRegistry(options = {}) {
     else if (seen && typeof seen[Symbol.iterator] === 'function') {
       try {
         seenSet = new Set(seen);
-      } catch {
-        return 0;
+      } catch (error) {
+        throw adapterError(
+          `anim-kernel: pruneUnvisited iterable failed: ${errorText(error)}`,
+          ANIM_KERNEL_ERROR.INVALID_INPUT,
+          { namespace: ANIM_KERNEL_NAMESPACE, cause: error },
+        );
       }
     }
     if (!seenSet) return 0;
@@ -4365,11 +4298,7 @@ export function createAnimTransitionRegistry(options = {}) {
       if (seenSet.has(node)) continue;
       for (const entry of byPseudo.values()) {
         removed += 1;
-        try {
-          entry.session.dispose();
-        } catch {
-          // best-effort release; the handle is already gone from the map
-        }
+        entry.session.dispose();
       }
       entries.delete(node);
     }
@@ -4377,16 +4306,13 @@ export function createAnimTransitionRegistry(options = {}) {
   }
 
   function clear() {
-    for (const byPseudo of entries.values()) {
+    const pending = Array.from(entries.values());
+    entries.clear();
+    for (const byPseudo of pending) {
       for (const entry of byPseudo.values()) {
-        try {
-          entry.session.dispose();
-        } catch {
-          // best-effort release
-        }
+        entry.session.dispose();
       }
     }
-    entries.clear();
   }
 
   function dispose() {
