@@ -876,6 +876,11 @@ test('hygiene: wx-air-boot source is pure ESM, LF-only, zero legacy-chain tokens
     assert.equal(source.includes(retired), false, `retired boot surface ${retired} must be gone from source`);
   }
   assert.equal(/\bfontWasm\b/.test(source), false, 'duplicate fontWasm provenance is collapsed into the single core record');
+  // ADR-037: zero swallow catches / error-path layout fallbacks pinned in source.
+  assert.equal(/catch\s*\{/.test(source), false, 'ADR-037: no bare catch {} swallows');
+  assert.equal(/best-effort/i.test(source), false, 'ADR-037: no best-effort catch-and-ignore teardown');
+  assert.equal(source.includes('_layoutProvider'), false, 'ADR-037: getLayoutOf never falls back to doc._layoutProvider');
+  assert.equal(source.includes(WX_AIR_BOOT_ERROR_CODES.FRAME_FAILED), true, 'ADR-037: rAF loop frame failure throws typed FRAME_FAILED');
 });
 
 // ---------------------------------------------------------------------------
@@ -1475,6 +1480,33 @@ test('wx touch callbacks drive the air-input bridge to a virtual click and wx re
 // ---------------------------------------------------------------------------
 // (d) frame loop start/step/stop lifecycle
 // ---------------------------------------------------------------------------
+test('ADR-037 wx-air-boot stop/getStats propagate host failures without best-effort swallow or null fallback', async () => {
+  const mock = createMockWx();
+  const boot = await createWxAirBoot({
+    wx: mock.wx,
+    screenCanvas: mock.state.screenCanvas,
+    html: UI_HTML,
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+  });
+  try {
+    assert.equal(boot.start(), true);
+    const cancelBoom = new Error('cancelAnimationFrame host failure');
+    const realCancel = mock.wx.cancelAnimationFrame;
+    mock.wx.cancelAnimationFrame = () => { throw cancelBoom; };
+    assert.throws(() => boot.stop(), (err) => err === cancelBoom);
+    mock.wx.cancelAnimationFrame = realCancel;
+
+    const vpBoom = new Error('getWindowInfo failed');
+    const realGetViewport = boot.host.getViewport.bind(boot.host);
+    boot.host.getViewport = () => { throw vpBoom; };
+    assert.throws(() => boot.getStats(), (err) => err === vpBoom || (err && err.cause === vpBoom));
+    boot.host.getViewport = realGetViewport;
+  } finally {
+    boot.dispose();
+  }
+});
+
 test('start/step/stop drive the real assembly frame and stop cancels the loop frame', async () => {
   const mock = createMockWx();
   const boot = await createWxAirBoot({
