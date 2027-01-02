@@ -361,7 +361,7 @@ test('M24 dirty sub-rect text bound counts every space for wordSpacing', () => {
   assert.deepEqual(rectNoSpacing, { x: 0, y: 30, width: 130, height: 40 });
 });
 
-test('M24 dirty sub-rect text bound tolerates hostile spacing getters', () => {
+test('M24 dirty sub-rect text bound fails closed on hostile spacing getters without painting', () => {
   const { backend, el } = setupBackend({}, { width: 300, height: 100 });
   const ctx = backend.getContext(el, '2d');
   backend.resetDirtyRects(el);
@@ -371,9 +371,17 @@ test('M24 dirty sub-rect text bound tolerates hostile spacing getters', () => {
     get() { throw new Error('hostile wordSpacing'); },
   });
   ctx.font = '10px sans-serif';
-  ctx.fillText('a b', 50, 50);
-  const rect = backend.peekDirtyRect(el);
-  assert.deepEqual(rect, { x: 0, y: 30, width: 130, height: 40 });
+  const textCallsBefore = raw.opLog.filter((n) => n === 'fillText').length;
+  assert.throws(
+    () => ctx.fillText('a b', 50, 50),
+    (err) => err.name === 'AirCanvasHostError'
+      && err.code === CODES.DRAW_FAILED
+      && err.prop === 'wordSpacing'
+      && err.cause instanceof Error
+      && err.cause.message === 'hostile wordSpacing',
+  );
+  assert.equal(raw.opLog.filter((n) => n === 'fillText').length, textCallsBefore, 'host text paint never runs after preflight failure');
+  assert.equal(backend.peekDirtyRect(el), null, 'failed preflight faults no partial dirty rect');
 });
 
 test('M24 shadow/filter sentinels keep sub-rect tracking; real shadows fault full', () => {

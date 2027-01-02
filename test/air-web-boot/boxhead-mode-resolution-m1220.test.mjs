@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 
 import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
+import { CANVAS_HOST_ERROR_CODES as CODES } from '../../src/air-canvas-host/errors.mjs';
 import {
   createFakeEnv,
   createFakeHost,
@@ -165,7 +166,15 @@ test('M1220 B2: canvas-backend retries after the WebGL2 getter throws once', () 
     },
   });
   const stage = connected(createVirtualCanvasElement({ id: 'stage', width: 800, height: 600 }));
-  assert.equal(backend.getContext(stage, 'webgl2'), null, 'throwing attempt yields null (non-strict)');
+  assert.throws(
+    () => backend.getContext(stage, 'webgl2'),
+    (err) => err.name === 'AirCanvasHostError'
+      && err.code === CODES.WEBGL2_UNAVAILABLE
+      && err.kind === 'webgl2'
+      && err.cause instanceof Error
+      && err.cause.message === 'transient context failure',
+  );
+  assert.equal(calls, 1);
   assert.equal(backend.getContext(stage, 'webgl2'), sharedGl, 'post-throw retry recovers');
   assert.equal(calls, 2);
 });
