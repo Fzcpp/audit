@@ -1028,10 +1028,19 @@ impl Sink {
         self.out.extend_from_slice(&norm_f64(v).to_le_bytes());
     }
     fn string(&mut self, value: &str) {
-        let units: Vec<u16> = value.encode_utf16().collect();
-        self.u32(units.len() as u32);
-        self.out.reserve(units.len() * 2);
-        for unit in units {
+        if value.is_ascii() {
+            self.u32(value.len() as u32);
+            self.out.reserve(value.len() * 2);
+            for byte in value.bytes() {
+                self.out.push(byte);
+                self.out.push(0);
+            }
+            return;
+        }
+        let unit_count = value.encode_utf16().count();
+        self.u32(unit_count as u32);
+        self.out.reserve(unit_count * 2);
+        for unit in value.encode_utf16() {
             self.out.extend_from_slice(&unit.to_le_bytes());
         }
     }
@@ -3142,5 +3151,52 @@ mod tests {
             assert_eq!(nan_tables.intern_images(a.clone()), expected_id);
         }
         assert_eq!(nan_tables.images.len(), 64);
+    }
+
+    #[test]
+    fn sink_string_matches_utf16_reference_bytes_without_temp_vec() {
+        let long_ascii = "aB0 !~".repeat(2500);
+        let long_non_ascii = "中文😀🚀𠀀\u{0}\u{7f}\u{80}\u{7ff}\u{800}\u{ffff}\u{10000}\u{10ffff}".repeat(700);
+        let cases = [
+            "",
+            "a",
+            "plain ascii string 0123456789 ~!@#$%^&*()_+-=[]{};:,./<>?",
+            "\0",
+            "line\n\t\r\"\\",
+            "中文",
+            "😀🎨🚀",
+            "𠀀𪚥𐀀",
+            "\u{7f}\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{ffff}\u{10000}\u{10ffff}",
+            "mixed ascii + 中文 + 😀 + \0 + \u{1} end",
+            long_ascii.as_str(),
+            long_non_ascii.as_str(),
+        ];
+        for value in cases {
+            let mut sink = Sink::new();
+            sink.u8(0xab);
+            sink.string(value);
+            sink.u32(0x12345678);
+
+            let mut expected = vec![0xab];
+            let units: Vec<u16> = value.encode_utf16().collect();
+            expected.extend_from_slice(&(units.len() as u32).to_le_bytes());
+            for unit in units {
+                expected.extend_from_slice(&unit.to_le_bytes());
+            }
+            expected.extend_from_slice(&0x12345678u32.to_le_bytes());
+            assert_eq!(sink.out, expected, "Sink::string mismatch for {value:?}");
+        }
+
+        let mut tables = SideTables::default();
+        for value in cases {
+            tables.intern_font_family(value);
+            tables.intern_resource(value);
+            tables.intern_keyframes(value);
+            tables.intern_property(value);
+            tables.intern_grid_line_name(value);
+        }
+        let bytes = serialize_side_tables(&tables);
+        let decoded = decode_side_tables(&bytes).expect("decode SST1");
+        assert_eq!(decoded, tables);
     }
 }
