@@ -32,7 +32,7 @@ function loadHookedModule(tag, source) {
     (_m, pre, spec, post) => `${pre}${pathToFileURL(path.resolve(MODULE_DIR, spec)).href}${post}`,
   );
   const file = path.join(dir, 'hook.mjs');
-  writeFileSync(file, `export { decodeKernelOutputs as __decodeKernelOutputs };\n${rewritten}`, 'utf8');
+  writeFileSync(file, `export { decodeKernelOutputs as __decodeKernelOutputs, reconstructFilterStateDescriptor as __reconstructFilterStateDescriptor };\n${rewritten}`, 'utf8');
   return { promise: import(pathToFileURL(file).href), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
@@ -588,5 +588,82 @@ test('M1125 rich text-shadow, clip-path, decoration, selection, image/layer, bgG
       for (let i = 0; i < out.drawItems.length; i += 1) out.drawItems[i] = out.drawItems.length - 1 - i;
     }
     assertParity(out, () => curMod.__decodeKernelOutputs(cloneOut(out)), `rich flipDraw=${flipDraw}`);
+  }
+});
+
+test('M1125 NaN functionIndex and stepIndex sort order matches native V8 Array#sort in BASE_SHA', () => {
+  const name = 'M1125 NaN functionIndex and stepIndex sort order matches native V8 Array#sort in BASE_SHA';
+  console.log(`test: ${name}`);
+  // End-to-end through decodeKernelOutputs: filter-function rows carry functionIndex = Math.round(words[base+1]).
+  const keySets = [
+    [3, NaN, 1],
+    [3, NaN, 1, 2],
+    [3, 1, NaN, 2],
+    [NaN, 3, NaN, 1, 2, -1, 0],
+  ];
+  for (let ksIdx = 0; ksIdx < keySets.length; ksIdx += 1) {
+    const keys = keySets[ksIdx];
+    const out = makeSyntheticOut({ n: 16, g: 0, f: 1, seed: ksIdx + 1 });
+    const itemIndex = Math.round(out.filterStates[0]);
+    out.filterFunctions = new Float32Array(keys.length * 12);
+    out.filterFunctionCount = keys.length;
+    for (let i = 0; i < keys.length; i += 1) {
+      const b = i * 12;
+      out.filterFunctions[b] = itemIndex;
+      out.filterFunctions[b + 1] = keys[i];
+      // mix url (kind 10, resourceId 0 -> undefined value) and brightness (kind 2) with distinct value tags
+      out.filterFunctions[b + 2] = i % 2 === 0 ? 2 : 10;
+      out.filterFunctions[b + 3] = 10 + i;
+      out.filterFunctions[b + 11] = 0; // resourceId = 0 so url value is undefined, matching reviewer repro
+    }
+    const expected = baseMod.__decodeKernelOutputs(cloneOut(out));
+    const actual = curMod.__decodeKernelOutputs(cloneOut(out));
+    assert.deepStrictEqual(stripNonEnumerableMeta(actual), stripNonEnumerableMeta(expected), `decodeKernelOutputs functionIndex keys=${keys.join(',')}`);
+    const item = actual.items[itemIndex];
+    const expectedItem = expected.items[itemIndex];
+    assert.deepStrictEqual(item.filterState.functions, expectedItem.filterState.functions, 'filterState.functions deepStrictEqual');
+    assert.deepStrictEqual(item.filter.steps, item.filterState.steps, 'item.filter.steps aliases filterState.steps');
+
+    const stepMatrixByKey = new Map();
+    for (let i = 0; i < keys.length; i += 1) {
+      const inner = stepMatrixByKey.get(0) || new Map();
+      inner.set(keys[i], { matrix: [1, 0, 0, 0, 1, 0, 0, 0, 1], offset: [0, 0, 0] });
+      stepMatrixByKey.set(0, inner);
+    }
+
+    // End-to-end stepIndex NaN parity through decodeKernelOutputs (baseline fail-closed cross-check throws identically).
+    const out2 = makeSyntheticOut({ n: 16, g: 0, f: 1, seed: ksIdx + 3 });
+    const ii2 = Math.round(out2.filterStates[0]);
+    const sKeys = [3, NaN, 1, 2];
+    out2.filterSteps = new Float32Array(sKeys.length * 4);
+    out2.filterStepCount = sKeys.length;
+    out2.filterStepMatrices = new Float32Array(sKeys.length * 16);
+    out2.filterStepMatrixCount = sKeys.length;
+    for (let i = 0; i < sKeys.length; i += 1) {
+      const fb = i * 4;
+      out2.filterSteps[fb] = ii2;
+      out2.filterSteps[fb + 1] = sKeys[i];
+      out2.filterSteps[fb + 2] = 1;
+      out2.filterSteps[fb + 3] = 40 + i;
+      const mb = i * 16;
+      out2.filterStepMatrices[mb] = ii2;
+      out2.filterStepMatrices[mb + 1] = sKeys[i];
+      out2.filterStepMatrices[mb + 2] = 1;
+      out2.filterStepMatrices[mb + 6] = 1;
+      out2.filterStepMatrices[mb + 10] = 1;
+    }
+    assertParity(out2, () => curMod.__decodeKernelOutputs(cloneOut(out2)), `decodeKernelOutputs stepIndex keys=${sKeys.join(',')}`);
+
+    // Direct helper fuzz over NaN/duplicate indices for both functionIndex and stepIndex
+    const state = { flags: 1 };
+    const matrixRow = { alpha: 1, blurPx: 0, matrix: [1, 0, 0, 0, 1, 0, 0, 0, 1], offset: [0, 0, 0] };
+    const fRows = keys.map((k, idx) => ({
+      itemIndex: 0, functionIndex: k, kind: idx % 3 === 0 ? 11 : (idx % 3 === 1 ? 10 : 2),
+      value: 100 + idx, offsetX: idx, offsetY: idx + 1, blur: idx + 2, r: 0.1, g: 0.2, b: 0.3, a: 0.4, resourceId: idx % 2,
+    }));
+    const sRows = keys.map((k, idx) => ({ itemIndex: 0, stepIndex: k, kind: 1, value: 200 + idx }));
+    const directBase = baseMod.__reconstructFilterStateDescriptor(state, sRows, fRows, ['u0', 'u1'], 0, matrixRow, stepMatrixByKey);
+    const directCur = curMod.__reconstructFilterStateDescriptor(state, sRows, fRows, ['u0', 'u1'], 0, matrixRow, stepMatrixByKey);
+    assert.deepStrictEqual(directCur, directBase, `direct helper keys=${keys.join(',')}`);
   }
 });

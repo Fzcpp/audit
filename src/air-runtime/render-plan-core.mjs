@@ -9316,20 +9316,19 @@ function decodeFilterStepMatrixRows(filterStepMatrixWords) {
 // (`stepMatrixByKey`); a missing row fails closed with INVALID_OUTPUT_RANGE
 // (or is rejected by the table count/itemIndex invariants before this call)
 // rather than falling back to a JS matrix re-derive.
+function compareFilterFunctionIndex(a, b) {
+  return a.functionIndex - b.functionIndex;
+}
+
+function compareFilterStepIndex(a, b) {
+  return a.stepIndex - b.stepIndex;
+}
+
 function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings, itemIndex, matrixRow, stepMatrixByKey) {
   const fnCount = functionRows.length;
   const sortedFns = new Array(fnCount);
   for (let i = 0; i < fnCount; i += 1) sortedFns[i] = functionRows[i];
-  for (let i = 1; i < fnCount; i += 1) {
-    const cur = sortedFns[i];
-    const key = cur.functionIndex;
-    let j = i - 1;
-    while (j >= 0 && key - sortedFns[j].functionIndex < 0) {
-      sortedFns[j + 1] = sortedFns[j];
-      j -= 1;
-    }
-    sortedFns[j + 1] = cur;
-  }
+  sortedFns.sort(compareFilterFunctionIndex);
   const kindNames = FILTER_KIND_NAME_BY_CODE;
   const functions = new Array(fnCount);
   const unsupported = [];
@@ -9366,16 +9365,7 @@ function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings
   const stepCount = stepRows.length;
   const sortedSteps = new Array(stepCount);
   for (let i = 0; i < stepCount; i += 1) sortedSteps[i] = stepRows[i];
-  for (let i = 1; i < stepCount; i += 1) {
-    const cur = sortedSteps[i];
-    const key = cur.stepIndex;
-    let j = i - 1;
-    while (j >= 0 && key - sortedSteps[j].stepIndex < 0) {
-      sortedSteps[j + 1] = sortedSteps[j];
-      j -= 1;
-    }
-    sortedSteps[j + 1] = cur;
-  }
+  sortedSteps.sort(compareFilterStepIndex);
   const steps = new Array(stepCount);
   for (let i = 0; i < stepCount; i += 1) {
     const row = sortedSteps[i];
