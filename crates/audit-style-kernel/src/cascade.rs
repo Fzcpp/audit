@@ -2131,13 +2131,16 @@ fn decl_forces_wide_inherit_fallback(prop: &str, raw_value: &str, important: boo
     if norm == "all" {
         return true;
     }
+    let (val, _) = split_important(raw_value, important);
+    if norm.starts_with("--") {
+        return val.contains("var(") && var_fallback_can_yield_inherit(&val);
+    }
     if !longhands_of(&norm)
         .iter()
         .any(|lp| is_non_inherit_safe_prop(lp))
     {
         return false;
     }
-    let (val, _) = split_important(raw_value, important);
     value_is_exact_inherit(&val) || var_fallback_can_yield_inherit(&val)
 }
 
@@ -5295,6 +5298,15 @@ mod tests {
         assert!(!decl_forces_wide_inherit_fallback("color", "inherit", false));
         assert!(!decl_forces_wide_inherit_fallback("color", "unset", false));
         assert!(!decl_forces_wide_inherit_fallback("--custom", "inherit", false));
+        assert!(decl_forces_wide_inherit_fallback("--m", "var(--u, inherit)", false));
+        assert!(decl_forces_wide_inherit_fallback("--m", "var(--u, var(--n, inherit))", false));
+        assert!(decl_forces_wide_inherit_fallback("--m", "var(--u, InHeRiT) !important", false));
+        assert!(!decl_forces_wide_inherit_fallback("--m", "inherit", false));
+        assert!(!decl_forces_wide_inherit_fallback("--m", "var(--u, 7px)", false));
+        assert!(!decl_forces_wide_inherit_fallback("--m", "var(--u, \"inherit\")", false));
+        assert!(!decl_forces_wide_inherit_fallback("--m", "var(--inherit)", false));
+        assert!(!decl_forces_wide_inherit_fallback("font", "var(--f, inherit)", false));
+        assert!(!decl_forces_wide_inherit_fallback("color", "var(--c, inherit)", false));
         assert!(!decl_forces_wide_inherit_fallback("content", "\"inherit\"", false));
     }
 
@@ -5463,5 +5475,39 @@ mod tests {
             assert_eq!(s_dirty.records(), s_full.records());
             assert_eq!(s_dirty.side_bytes, s_full.side_bytes);
         }
+    }
+
+    #[test]
+    fn m971_custom_property_var_fallback_inherit_blocks_dirty_global_path() {
+        // Inline custom property --m: var(--u, inherit) on child and on ancestor inline both trigger full fallback.
+        let rules_plain = table(&[class_rule("c", &[("color", "#112233")], 0.0)]);
+        for child_inl in [
+            vec![("--m", "var(--u, inherit)", false), ("margin-top", "var(--m)", false)],
+            vec![("--m", "var(--u, var(--n, inherit))", false), ("margin-top", "var(--m)", false)],
+        ] {
+            let t = decode_tree(&m971_inline_tree(
+                vec![("margin-top", "10px", false)], child_inl, "off", &[]
+            )).unwrap();
+            assert!(has_wide_inherit_declarations(&rules_plain, &t));
+        }
+
+        // Rule custom property on child and on ancestor (.p) triggers full fallback via rule decls scan.
+        let r_child = table(&[class_rule("c", &[("--m", "var(--u, inherit)"), ("margin-top", "var(--m)")], 0.0)]);
+        let r_anc = table(&[class_rule("p", &[("--m", "var(--u, inherit)")], 0.0)]);
+        let plain_t = decode_tree(&m971_inline_tree(vec![("margin-top", "10px", false)], vec![], "off", &[])).unwrap();
+        assert!(has_wide_inherit_declarations(&r_child, &plain_t));
+        assert!(has_wide_inherit_declarations(&r_anc, &plain_t));
+
+        // Plain --m: inherit, --m: var(--u, 7px), font: var(--f, inherit) do NOT trigger global fallback.
+        let r_safe = table(&[
+            class_rule("c", &[
+                ("--m", "inherit"),
+                ("--n", "var(--u, 7px)"),
+                ("font", "var(--f, inherit)"),
+                ("color", "var(--c, inherit)"),
+                ("content", "\"inherit\""),
+            ], 0.0),
+        ]);
+        assert!(!has_wide_inherit_declarations(&r_safe, &plain_t));
     }
 }

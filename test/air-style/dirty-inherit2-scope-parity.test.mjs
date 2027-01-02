@@ -493,6 +493,198 @@ test('M971 targeted var(--m, inherit) rule and inline regression vs full A and f
   console.log(`[M971 var-fallback] rule values=${r1.join(',')} inline values=${r2.join(',')} all 7 outputs 0 byte diff`);
 });
 
+test('M971 custom-property var indirection and !important parity vs full A and C (hint = [parentIdx] only)', () => {
+  const f32At = (snap, row, word) => new DataView(snap.records.buffer, snap.records.byteOffset).getFloat32((row * 128 + word) * 4, true);
+  let scenarios = 0;
+  let stepsCompared = 0;
+
+  const runCase = (label, { rules = [], parentBase, childBase, uWhere = 'parent', vWhere = 'parent', expectedWithU }) => {
+    const coreA = newCoreInstance();
+    const coreB = newCoreInstance();
+    const coreC = newCoreInstance();
+    const sA = makeSession(coreA);
+    const sB = makeSession(coreB);
+    const sC = makeSession(coreC);
+    try {
+      const apr1 = encodeKernelRules(rules);
+      for (const s of [sA, sB, sC]) s.registerRules(apr1);
+      const child = el('DIV', { className: 'child', style: {} });
+      const parent = el('DIV', { className: 'p', id: 'p0', style: {}, children: [child] });
+      const root = doc([parent]);
+      linkParents(root);
+      const bytes0 = encodeRoot(root);
+      for (const s of [sA, sB, sC]) {
+        assert.equal(s.setTree(bytes0), 0, `${label} init setTree`);
+        assert.equal(s.resolve(), 0, `${label} init resolve`);
+      }
+      assertSevenEqual(sB.snapshot(), sA.snapshot(), sC.snapshot(), `${label} init`);
+
+      const parentIdx = rowIndexOf(root, parent);
+      const childIdx = rowIndexOf(root, child);
+      assert.ok(parentIdx >= 0 && childIdx >= 0);
+      const actualValues = [];
+      scenarios += 1;
+      for (const on of [false, true]) {
+        for (const px of [10, 40]) {
+          const uState = on ? { '--u': '15px' } : {};
+          const vState = on ? { '--v': '15px' } : {};
+          const baseP = typeof parentBase === 'function' ? parentBase(px) : { ...parentBase };
+          const pDecls = {
+            ...baseP,
+            ...(uWhere === 'parent' ? uState : {}),
+            ...(vWhere === 'parent' ? vState : {}),
+          };
+          const cDecls = {
+            ...childBase,
+            ...(uWhere === 'child' ? uState : {}),
+            ...(vWhere === 'child' ? vState : {}),
+          };
+          parent.style = pDecls;
+          child.style = cDecls;
+          const bytes = encodeRoot(root);
+          assert.equal(sA.setTree(bytes), 0); assert.equal(sA.resolve(), 0);
+          assert.equal(sC.setTree(bytes), 0); assert.equal(sC.resolve(), 0);
+          // Dirty hint lists ONLY the parent row (the strictest propagation test).
+          assert.equal(sB.setTreePacked(bytes, [parentIdx]), 0);
+          assert.equal(sB.resolve(), 0);
+          assertSevenEqual(sB.snapshot(), sA.snapshot(), sC.snapshot(), `${label} on=${on} px=${px}`);
+          actualValues.push(f32At(sB.snapshot(), childIdx, 20));
+          stepsCompared += 1;
+        }
+      }
+      if (expectedWithU) {
+        assert.deepEqual(actualValues, expectedWithU, `${label} expected child margin-top values`);
+      }
+    } finally {
+      sA.dispose();
+      sB.dispose();
+      sC.dispose();
+    }
+  };
+
+  // A. --m: var(--u, inherit) in 4 declaration positions consumed by margin-top: var(--m).
+  runCase('rule on child --m', {
+    rules: [{ selector: '.child', declarations: { '--m': 'var(--u, inherit)', 'margin-top': 'var(--m)' } }],
+    parentBase: (px) => ({ 'margin-top': `${px}px` }),
+    childBase: {},
+    expectedWithU: [10, 40, 15, 15],
+  });
+  runCase('rule on ancestor --m', {
+    rules: [
+      { selector: '.p', declarations: { '--m': 'var(--u, inherit)' } },
+      { selector: '.child', declarations: { 'margin-top': 'var(--m)' } },
+    ],
+    parentBase: (px) => ({ 'margin-top': `${px}px` }),
+    childBase: {},
+    expectedWithU: [10, 40, 15, 15],
+  });
+  runCase('child inline --m', {
+    rules: [{ selector: '.child', declarations: { 'margin-top': 'var(--m)' } }],
+    parentBase: (px) => ({ 'margin-top': `${px}px` }),
+    childBase: { '--m': 'var(--u, inherit)' },
+    expectedWithU: [10, 40, 15, 15],
+  });
+  runCase('ancestor inline --m', {
+    rules: [{ selector: '.child', declarations: { 'margin-top': 'var(--m)' } }],
+    parentBase: (px) => ({ 'margin-top': `${px}px`, '--m': 'var(--u, inherit)' }),
+    childBase: {},
+    expectedWithU: [10, 40, 15, 15],
+  });
+
+  // B. Two-level chains --m: var(--u) + --u: var(--v, inherit) consumed by margin-top: var(--m).
+  runCase('2-level child rule --m + child rule --u', {
+    rules: [{ selector: '.child', declarations: { '--m': 'var(--u)', '--u': 'var(--v, inherit)', 'margin-top': 'var(--m)' } }],
+    parentBase: (px) => ({ 'margin-top': `${px}px` }),
+    childBase: {},
+    vWhere: 'parent',
+    expectedWithU: [10, 40, 15, 15],
+  });
+  runCase('2-level ancestor rule --m + child inline --u', {
+    rules: [
+      { selector: '.p', declarations: { '--m': 'var(--u)' } },
+      { selector: '.child', declarations: { 'margin-top': 'var(--m)' } },
+    ],
+    parentBase: (px) => ({ 'margin-top': `${px}px` }),
+    childBase: { '--u': 'var(--v, inherit)' },
+    vWhere: 'parent',
+    expectedWithU: [10, 40, 15, 15],
+  });
+  runCase('2-level child inline --m + ancestor inline --u', {
+    rules: [{ selector: '.child', declarations: { 'margin-top': 'var(--m)' } }],
+    parentBase: (px) => ({ 'margin-top': `${px}px`, '--u': 'var(--v, inherit)' }),
+    childBase: { '--m': 'var(--u)' },
+    vWhere: 'child',
+    expectedWithU: [10, 40, 15, 15],
+  });
+  runCase('2-level ancestor inline --m + child rule --u', {
+    rules: [{ selector: '.child', declarations: { '--u': 'var(--v, inherit)', 'margin-top': 'var(--m)' } }],
+    parentBase: (px) => ({ 'margin-top': `${px}px`, '--m': 'var(--u)' }),
+    childBase: {},
+    vWhere: 'parent',
+    expectedWithU: [10, 40, 15, 15],
+  });
+
+  // C. margin: inherit !important / margin-top: var(--u, inherit) !important (object important flag + string suffix, rule + inline).
+  runCase('inline margin inherit object important', {
+    rules: [],
+    parentBase: (px) => ({ 'margin-top': `${px}px` }),
+    childBase: { margin: { value: 'inherit', important: true } },
+    expectedWithU: [10, 40, 10, 40],
+  });
+  runCase('inline margin inherit string suffix', {
+    rules: [],
+    parentBase: (px) => ({ 'margin-top': `${px}px` }),
+    childBase: { margin: 'inherit !important' },
+    expectedWithU: [10, 40, 10, 40],
+  });
+  runCase('rule margin inherit object important', {
+    rules: [{ selector: '.child', declarations: { margin: { value: 'inherit', important: true } } }],
+    parentBase: (px) => ({ 'margin-top': `${px}px` }),
+    childBase: {},
+    expectedWithU: [10, 40, 10, 40],
+  });
+  runCase('rule margin inherit string suffix', {
+    rules: [{ selector: '.child', declarations: { margin: 'inherit !important' } }],
+    parentBase: (px) => ({ 'margin-top': `${px}px` }),
+    childBase: {},
+    expectedWithU: [10, 40, 10, 40],
+  });
+  runCase('inline margin-top var(--u, inherit) object important', {
+    rules: [],
+    parentBase: (px) => ({ 'margin-top': `${px}px` }),
+    childBase: { 'margin-top': { value: 'var(--u, inherit)', important: true } },
+    expectedWithU: [10, 40, 15, 15],
+  });
+  runCase('inline margin-top var(--u, inherit) string suffix', {
+    rules: [],
+    parentBase: (px) => ({ 'margin-top': `${px}px` }),
+    childBase: { 'margin-top': 'var(--u, inherit) !important' },
+    expectedWithU: [10, 40, 15, 15],
+  });
+  runCase('rule margin-top var(--u, inherit) object important', {
+    rules: [{ selector: '.child', declarations: { 'margin-top': { value: 'var(--u, inherit)', important: true } } }],
+    parentBase: (px) => ({ 'margin-top': `${px}px` }),
+    childBase: {},
+    expectedWithU: [10, 40, 15, 15],
+  });
+  runCase('rule margin-top var(--u, inherit) string suffix', {
+    rules: [{ selector: '.child', declarations: { 'margin-top': 'var(--u, inherit) !important' } }],
+    parentBase: (px) => ({ 'margin-top': `${px}px` }),
+    childBase: {},
+    expectedWithU: [10, 40, 15, 15],
+  });
+
+  // D. Negative controls that must stay on the narrowed dirty path (no global fallback) and still be 0 byte diff.
+  runCase('non-whitelist inherit controls', {
+    rules: [{ selector: '.child', declarations: { font: 'var(--f, inherit)', color: 'var(--c, inherit)', content: '"inherit"' } }],
+    parentBase: (px) => ({ 'margin-top': `${px}px` }),
+    childBase: { '--m': 'var(--u, 7px)', 'margin-top': 'var(--m)' },
+    expectedWithU: [7, 7, 15, 15],
+  });
+
+  console.log(`[M971 custom-prop var indirection] ${scenarios} scenarios x 4 transitions = ${stepsCompared} steps, 7 outputs 0 byte diff (hint=[parentIdx] only)`);
+});
+
 test('M971 s3-rich-rules benchmark windowValid=false', () => {
   const coreA = newCoreInstance();
   const coreB = newCoreInstance();
