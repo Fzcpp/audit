@@ -179,6 +179,11 @@ const MARGIN_KEY_EXACT = new Set([
   'left', 'ml', 'marginLeft', 'margin-left',
   'block-start', 'block-end', 'inline-start', 'inline-end',
 ]);
+function isMarginAliasCandidate(c0) {
+  if (c0 <= 32 || c0 >= 127) return true;
+  const lc = c0 | 32;
+  return lc === 98 || lc === 105 || lc === 108 || lc === 109 || lc === 114 || lc === 116;
+}
 const MARGIN_KEY_MEMO_LIMIT = 512;
 // Single-lookup memo seeded with the canonical spellings: every common key
 // resolves with one Map.get instead of Set.has + memo probe; arbitrary
@@ -419,21 +424,22 @@ function styleFieldsPartsUncached(source, sink, depth) {
   }
   if (typeof source !== 'object') return;
   try {
-    for (let i = 0; i < STYLE_DIRECT_KEYS.length; i++) {
+    for (let i = 0; i < SF_DIRECT_COUNT; i++) {
       const key = STYLE_DIRECT_KEYS[i];
       const v = source[key];
-      if (v === undefined || v === null || v === '') continue;
+      if (v == null || v === '') continue;
       const t = typeof v;
-      const val = t === 'string' || t === 'number' || t === 'boolean' ? v : scalarValue(v, 3);
-      if (val !== null && val !== undefined && val !== '') sink.push(key, val);
+      if (t === 'string' || t === 'number' || t === 'boolean') sink.push(key, v);
+      else {
+        const val = scalarValue(v, 3);
+        if (val != null && val !== '') sink.push(key, val);
+      }
     }
     const css = source.cssText;
-    if (typeof css === 'string') {
-      if (css) sink.push('#css', css);
-    }
+    if (typeof css === 'string' && css) sink.push('#css', css);
     if (typeof source.getPropertyValue === 'function') {
       const gp = source.getPropertyValue;
-      for (let i = 0; i < GP_PROPS.length; i++) {
+      for (let i = 0; i < SF_GP_COUNT; i++) {
         try {
           const v = gp.call(source, GP_PROPS[i]);
           if (typeof v === 'string' && RE_HAS_NON_WS.test(v)) sink.push(GP_SINK_KEYS[i], v);
@@ -444,16 +450,20 @@ function styleFieldsPartsUncached(source, sink, depth) {
       const keys = Object.keys(source);
       for (let i = 0; i < keys.length; i++) {
         const key = keys[i];
+        if (!isMarginAliasCandidate(key.charCodeAt(0))) continue;
         if (!isMarginAliasKey(key)) continue;
         const v = source[key];
-        if (v === undefined || v === null || v === '') continue;
+        if (v == null || v === '') continue;
         const t = typeof v;
-        const val = t === 'string' || t === 'number' || t === 'boolean' ? v : scalarValue(v, 3);
-        if (val !== null && val !== undefined && val !== '') sink.push(key, val);
+        if (t === 'string' || t === 'number' || t === 'boolean') sink.push(key, v);
+        else {
+          const val = scalarValue(v, 3);
+          if (val != null && val !== '') sink.push(key, val);
+        }
       }
     } catch (_e) { /* ignore */ }
     const margins = source.margins;
-    if (margins && typeof margins === 'object' && margins !== source) {
+    if (margins !== null && typeof margins === 'object' && margins !== source) {
       styleFieldsParts(margins, sink, depth + 1);
     }
   } catch (_e) { sink.push('#err'); }
@@ -473,30 +483,28 @@ function isVStyleDeclarationMemoSource(source) {
 function styleFieldsParts(source, sink, depth) {
   if (source == null || depth > 3) return;
   if (typeof source !== 'object') {
-    if (typeof source === 'string' && source) sink.push('#css', source);
+    if (typeof source === 'string' && source !== '') sink.push('#css', source);
     return;
   }
-  if (!isVStyleDeclarationMemoSource(source)) {
-    styleFieldsPartsUncached(source, sink, depth);
-    return;
-  }
-  const cached = STYLE_FIELDS_CACHE.get(source);
-  if (cached !== undefined) {
-    let ok = false;
-    try { ok = matchVStyleDeclEntries(source, cached) && matchStyleFieldsTrace(source, cached); } catch (_e) { ok = false; }
-    if (ok) {
-      pushOwnParts(cached.own, sink);
-      if (cached.marginsObj !== null) styleFieldsParts(cached.marginsObj, sink, depth + 1);
+  if (isVStyleDeclarationMemoSource(source)) {
+    const cached = STYLE_FIELDS_CACHE.get(source);
+    if (cached !== undefined) {
+      let ok = false;
+      try { ok = matchVStyleDeclEntries(source, cached) && matchStyleFieldsTrace(source, cached); } catch (_e) { ok = false; }
+      if (ok) {
+        pushOwnParts(cached.own, sink);
+        if (cached.marginsObj !== null) styleFieldsParts(cached.marginsObj, sink, depth + 1);
+        return;
+      }
+    }
+    const entry = buildStyleFieldsEntry(source);
+    if (entry !== null) {
+      pushOwnParts(entry.own, sink);
+      if (entry.marginsObj !== null) styleFieldsParts(entry.marginsObj, sink, depth + 1);
       return;
     }
   }
-  const entry = buildStyleFieldsEntry(source);
-  if (entry === null) {
-    styleFieldsPartsUncached(source, sink, depth);
-    return;
-  }
-  pushOwnParts(entry.own, sink);
-  if (entry.marginsObj !== null) styleFieldsParts(entry.marginsObj, sink, depth + 1);
+  styleFieldsPartsUncached(source, sink, depth);
 }
 
 /** Read-only diagnostic snapshot of the style-fields cache fingerprint parts. */
@@ -1012,6 +1020,35 @@ export function createLayoutEngine(options = {}) {
     return nodeStyleSrcScratch;
   }
 
+  function appendSliceParts(sink, sliceParts) {
+    const n = sliceParts.length;
+    if (Array.isArray(sink)) {
+      for (let i = 0; i < n; i += 2) {
+        if (i + 1 < n) sink.push(sliceParts[i], sliceParts[i + 1]);
+        else sink.push(sliceParts[i]);
+      }
+      return;
+    }
+    const arr = sink.arr;
+    if (arr) {
+      let idx = sink.idx;
+      let bad = sink.bad;
+      for (let i = 0; i < n; i++) {
+        if (bad) break;
+        const a = sliceParts[i];
+        if (idx < arr.length) {
+          const x0 = arr[idx];
+          if (x0 === a || (x0 !== x0 && a !== a)) { idx += 1; continue; }
+        }
+        bad = true;
+      }
+      sink.idx = idx;
+      sink.bad = bad;
+      return;
+    }
+    for (let i = 0; i < n; i++) sink.push(sliceParts[i]);
+  }
+
   function pushMemoNodeStyleSlice(node, record, sink) {
     const srcs = collectNodeStyleSources(node, record);
     const n = srcs[0];
@@ -1021,14 +1058,12 @@ export function createLayoutEngine(options = {}) {
     const a3 = srcs[4];
     const ent = nodeStylePartsMemo.get(node);
     if (matchNodeStyleSlice(ent, a0, a1, a2, a3, n)) {
-      const sliceParts = ent.parts;
-      for (let i = 0; i < sliceParts.length; i++) sink.push(sliceParts[i]);
+      appendSliceParts(sink, ent.parts);
       return;
     }
     const built = buildNodeStyleSlice(a0, a1, a2, a3, n);
     nodeStylePartsMemo.set(node, built);
-    const sliceParts = built.parts;
-    for (let i = 0; i < sliceParts.length; i++) sink.push(sliceParts[i]);
+    appendSliceParts(sink, built.parts);
   }
 
   function matchMemoNodeStyleSlice(node, record, cachedFields) {
@@ -1051,300 +1086,128 @@ export function createLayoutEngine(options = {}) {
     return len;
   }
 
+  function pushSvgExtraMapValue(sink, arrSink, k, lk, val) {
+    if (arrSink) sink.push('#sm', lk, val);
+    else cmpPush3(sink, '#sm', lk, val);
+  }
+
   function pushSvgExtraMap(sink, map) {
     if (!map || typeof map !== 'object') return;
     const arrSink = Array.isArray(sink);
     try {
       if (map instanceof Map || typeof map.keys === 'function') {
         for (const k of map.keys()) {
-          const lk = String(k).toLowerCase();
+          const ks = String(k);
+          const len = ks.length;
+          if (len !== 5 && len !== 6 && len !== 7) continue;
+          const lc0 = ks.charCodeAt(0) | 32;
+          if (lc0 !== 119 && lc0 !== 104 && lc0 !== 118) continue;
+          const lk = ks.toLowerCase();
           if (lk === 'viewbox' || lk === 'width' || lk === 'height') {
-            const val = map.get(k);
-            if (arrSink) sink.push('#sm', lk, val);
-            else cmpPush3(sink, '#sm', lk, val);
+            pushSvgExtraMapValue(sink, arrSink, k, lk, map.get(k));
           }
         }
       } else {
         const oks = Object.keys(map);
         for (let oi = 0; oi < oks.length; oi++) {
-          const lk = String(oks[oi]).toLowerCase();
+          const ok = oks[oi];
+          const ks = String(ok);
+          const len = ks.length;
+          if (len !== 5 && len !== 6 && len !== 7) continue;
+          const lc0 = ks.charCodeAt(0) | 32;
+          if (lc0 !== 119 && lc0 !== 104 && lc0 !== 118) continue;
+          const lk = ks.toLowerCase();
           if (lk === 'viewbox' || lk === 'width' || lk === 'height') {
-            const val = map[oks[oi]];
-            if (arrSink) sink.push('#sm', lk, val);
-            else cmpPush3(sink, '#sm', lk, val);
+            pushSvgExtraMapValue(sink, arrSink, ok, lk, map[ok]);
           }
         }
       }
     } catch (_e) { /* ignore */ }
   }
 
+  function pushNodeExtraVal(sink, arrSink, tag, raw) {
+    const t = typeof raw;
+    const v = t === 'string' || t === 'number' || t === 'boolean' ? raw : scalarValue(raw, 3);
+    if (v !== null && v !== undefined && v !== '') {
+      if (arrSink) sink.push(tag, v);
+      else cmpPush2(sink, tag, v);
+    }
+  }
+
+  function pushNodeExtraTriple(sink, arrSink, prefix, key, val) {
+    if (arrSink) sink.push(prefix, key, val);
+    else cmpPush3(sink, prefix, key, val);
+  }
+
   function styleFieldsOfNodeExtras(node, parts) {
     const arrSink = Array.isArray(parts);
     let raw, v, s;
     raw = node.pseudoAspectRatio;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@pseudoAspectRatio', v);
-        else cmpPush2(parts, '@pseudoAspectRatio', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@pseudoAspectRatio', raw);
     raw = node.aspectRatio;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@aspectRatio', v);
-        else cmpPush2(parts, '@aspectRatio', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@aspectRatio', raw);
     raw = node.pseudoVerticalAlign;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@pseudoVerticalAlign', v);
-        else cmpPush2(parts, '@pseudoVerticalAlign', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@pseudoVerticalAlign', raw);
     raw = node.verticalAlign;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@verticalAlign', v);
-        else cmpPush2(parts, '@verticalAlign', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@verticalAlign', raw);
     raw = node.pseudoMarginAuto;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@pseudoMarginAuto', v);
-        else cmpPush2(parts, '@pseudoMarginAuto', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@pseudoMarginAuto', raw);
     raw = node.textOverflow;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@textOverflow', v);
-        else cmpPush2(parts, '@textOverflow', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@textOverflow', raw);
     raw = node['text-overflow'];
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@text-overflow', v);
-        else cmpPush2(parts, '@text-overflow', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@text-overflow', raw);
     raw = node.alignSelf;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@alignSelf', v);
-        else cmpPush2(parts, '@alignSelf', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@alignSelf', raw);
     raw = node.alignContent;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@alignContent', v);
-        else cmpPush2(parts, '@alignContent', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@alignContent', raw);
     raw = node.order;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@order', v);
-        else cmpPush2(parts, '@order', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@order', raw);
     raw = node.tableStyle;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@tableStyle', v);
-        else cmpPush2(parts, '@tableStyle', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@tableStyle', raw);
     raw = node.tableLayout;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@tableLayout', v);
-        else cmpPush2(parts, '@tableLayout', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@tableLayout', raw);
     raw = node['table-layout'];
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@table-layout', v);
-        else cmpPush2(parts, '@table-layout', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@table-layout', raw);
     raw = node.borderCollapse;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@borderCollapse', v);
-        else cmpPush2(parts, '@borderCollapse', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@borderCollapse', raw);
     raw = node['border-collapse'];
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@border-collapse', v);
-        else cmpPush2(parts, '@border-collapse', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@border-collapse', raw);
     raw = node.borderSpacing;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@borderSpacing', v);
-        else cmpPush2(parts, '@borderSpacing', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@borderSpacing', raw);
     raw = node['border-spacing'];
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@border-spacing', v);
-        else cmpPush2(parts, '@border-spacing', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@border-spacing', raw);
     raw = node.captionSide;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@captionSide', v);
-        else cmpPush2(parts, '@captionSide', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@captionSide', raw);
     raw = node['caption-side'];
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@caption-side', v);
-        else cmpPush2(parts, '@caption-side', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@caption-side', raw);
     raw = node.emptyCells;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@emptyCells', v);
-        else cmpPush2(parts, '@emptyCells', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@emptyCells', raw);
     raw = node['empty-cells'];
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@empty-cells', v);
-        else cmpPush2(parts, '@empty-cells', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@empty-cells', raw);
     raw = node.naturalWidth;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@naturalWidth', v);
-        else cmpPush2(parts, '@naturalWidth', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@naturalWidth', raw);
     raw = node.naturalHeight;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@naturalHeight', v);
-        else cmpPush2(parts, '@naturalHeight', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@naturalHeight', raw);
     raw = node.colSpan;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@colSpan', v);
-        else cmpPush2(parts, '@colSpan', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@colSpan', raw);
     raw = node.colspan;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@colspan', v);
-        else cmpPush2(parts, '@colspan', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@colspan', raw);
     raw = node.columnSpan;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@columnSpan', v);
-        else cmpPush2(parts, '@columnSpan', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@columnSpan', raw);
     raw = node.COLSPAN;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@COLSPAN', v);
-        else cmpPush2(parts, '@COLSPAN', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@COLSPAN', raw);
     raw = node.rowSpan;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@rowSpan', v);
-        else cmpPush2(parts, '@rowSpan', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@rowSpan', raw);
     raw = node.rowspan;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@rowspan', v);
-        else cmpPush2(parts, '@rowspan', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@rowspan', raw);
     raw = node.ROWSPAN;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@ROWSPAN', v);
-        else cmpPush2(parts, '@ROWSPAN', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@ROWSPAN', raw);
     raw = node.span;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@span', v);
-        else cmpPush2(parts, '@span', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@span', raw);
     raw = node.SPAN;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@SPAN', v);
-        else cmpPush2(parts, '@SPAN', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@SPAN', raw);
     raw = node.viewBox;
-    if (raw != null && raw !== '') {
-      v = (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') ? raw : scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') {
-        if (arrSink) parts.push('@viewBox', v);
-        else cmpPush2(parts, '@viewBox', v);
-      }
-    }
+    if (raw != null && raw !== '') pushNodeExtraVal(parts, arrSink, '@viewBox', raw);
     const tag = node._tagLower || node.tagName || node.tag || node.localName || node.nodeName;
     const isSvg = isSvgTag(tag);
     const hasGetAttr = typeof node.getAttribute === 'function';
@@ -1364,27 +1227,27 @@ export function createLayoutEngine(options = {}) {
     }
     if (hasGetAttr) {
       v = node.getAttribute('colspan');
-      if (v !== null && v !== undefined && v !== '') {
+      if (v != null && v !== '') {
         if (arrSink) parts.push('colspan', v);
         else cmpPush2(parts, 'colspan', v);
       }
       v = node.getAttribute('rowspan');
-      if (v !== null && v !== undefined && v !== '') {
+      if (v != null && v !== '') {
         if (arrSink) parts.push('rowspan', v);
         else cmpPush2(parts, 'rowspan', v);
       }
       v = node.getAttribute('colSpan');
-      if (v !== null && v !== undefined && v !== '') {
+      if (v != null && v !== '') {
         if (arrSink) parts.push('colSpan', v);
         else cmpPush2(parts, 'colSpan', v);
       }
       v = node.getAttribute('rowSpan');
-      if (v !== null && v !== undefined && v !== '') {
+      if (v != null && v !== '') {
         if (arrSink) parts.push('rowSpan', v);
         else cmpPush2(parts, 'rowSpan', v);
       }
       v = node.getAttribute('span');
-      if (v !== null && v !== undefined && v !== '') {
+      if (v != null && v !== '') {
         if (arrSink) parts.push('span', v);
         else cmpPush2(parts, 'span', v);
       }
@@ -1401,66 +1264,26 @@ export function createLayoutEngine(options = {}) {
     const amIsObj = !amIsMap && am !== null && typeof am === 'object';
     const am2IsMap = am2 instanceof Map;
     const am2IsObj = !am2IsMap && am2 !== null && typeof am2 === 'object';
-    {
-      const v1 = amIsMap ? am.get('colspan') : amIsObj ? am['colspan'] : undefined;
-      const v2 = am2IsMap ? am2.get('colspan') : am2IsObj ? am2['colspan'] : undefined;
-      if (v1 !== undefined && v1 !== null && v1 !== '') {
-        if (arrSink) parts.push('#m1', 'colspan', v1);
-        else cmpPush3(parts, '#m1', 'colspan', v1);
-      }
-      if (v2 !== undefined && v2 !== null && v2 !== '') {
-        if (arrSink) parts.push('#m2', 'colspan', v2);
-        else cmpPush3(parts, '#m2', 'colspan', v2);
-      }
-    }
-    {
-      const v1 = amIsMap ? am.get('colSpan') : amIsObj ? am['colSpan'] : undefined;
-      const v2 = am2IsMap ? am2.get('colSpan') : am2IsObj ? am2['colSpan'] : undefined;
-      if (v1 !== undefined && v1 !== null && v1 !== '') {
-        if (arrSink) parts.push('#m1', 'colSpan', v1);
-        else cmpPush3(parts, '#m1', 'colSpan', v1);
-      }
-      if (v2 !== undefined && v2 !== null && v2 !== '') {
-        if (arrSink) parts.push('#m2', 'colSpan', v2);
-        else cmpPush3(parts, '#m2', 'colSpan', v2);
-      }
-    }
-    {
-      const v1 = amIsMap ? am.get('rowspan') : amIsObj ? am['rowspan'] : undefined;
-      const v2 = am2IsMap ? am2.get('rowspan') : am2IsObj ? am2['rowspan'] : undefined;
-      if (v1 !== undefined && v1 !== null && v1 !== '') {
-        if (arrSink) parts.push('#m1', 'rowspan', v1);
-        else cmpPush3(parts, '#m1', 'rowspan', v1);
-      }
-      if (v2 !== undefined && v2 !== null && v2 !== '') {
-        if (arrSink) parts.push('#m2', 'rowspan', v2);
-        else cmpPush3(parts, '#m2', 'rowspan', v2);
-      }
-    }
-    {
-      const v1 = amIsMap ? am.get('rowSpan') : amIsObj ? am['rowSpan'] : undefined;
-      const v2 = am2IsMap ? am2.get('rowSpan') : am2IsObj ? am2['rowSpan'] : undefined;
-      if (v1 !== undefined && v1 !== null && v1 !== '') {
-        if (arrSink) parts.push('#m1', 'rowSpan', v1);
-        else cmpPush3(parts, '#m1', 'rowSpan', v1);
-      }
-      if (v2 !== undefined && v2 !== null && v2 !== '') {
-        if (arrSink) parts.push('#m2', 'rowSpan', v2);
-        else cmpPush3(parts, '#m2', 'rowSpan', v2);
-      }
-    }
-    {
-      const v1 = amIsMap ? am.get('span') : amIsObj ? am['span'] : undefined;
-      const v2 = am2IsMap ? am2.get('span') : am2IsObj ? am2['span'] : undefined;
-      if (v1 !== undefined && v1 !== null && v1 !== '') {
-        if (arrSink) parts.push('#m1', 'span', v1);
-        else cmpPush3(parts, '#m1', 'span', v1);
-      }
-      if (v2 !== undefined && v2 !== null && v2 !== '') {
-        if (arrSink) parts.push('#m2', 'span', v2);
-        else cmpPush3(parts, '#m2', 'span', v2);
-      }
-    }
+    const v1 = amIsMap ? am.get('colspan') : amIsObj ? am['colspan'] : undefined;
+    const v2 = am2IsMap ? am2.get('colspan') : am2IsObj ? am2['colspan'] : undefined;
+    if (v1 != null && v1 !== '') pushNodeExtraTriple(parts, arrSink, '#m1', 'colspan', v1);
+    if (v2 != null && v2 !== '') pushNodeExtraTriple(parts, arrSink, '#m2', 'colspan', v2);
+    const w1 = amIsMap ? am.get('colSpan') : amIsObj ? am['colSpan'] : undefined;
+    const w2 = am2IsMap ? am2.get('colSpan') : am2IsObj ? am2['colSpan'] : undefined;
+    if (w1 != null && w1 !== '') pushNodeExtraTriple(parts, arrSink, '#m1', 'colSpan', w1);
+    if (w2 != null && w2 !== '') pushNodeExtraTriple(parts, arrSink, '#m2', 'colSpan', w2);
+    const x1 = amIsMap ? am.get('rowspan') : amIsObj ? am['rowspan'] : undefined;
+    const x2 = am2IsMap ? am2.get('rowspan') : am2IsObj ? am2['rowspan'] : undefined;
+    if (x1 != null && x1 !== '') pushNodeExtraTriple(parts, arrSink, '#m1', 'rowspan', x1);
+    if (x2 != null && x2 !== '') pushNodeExtraTriple(parts, arrSink, '#m2', 'rowspan', x2);
+    const y1 = amIsMap ? am.get('rowSpan') : amIsObj ? am['rowSpan'] : undefined;
+    const y2 = am2IsMap ? am2.get('rowSpan') : am2IsObj ? am2['rowSpan'] : undefined;
+    if (y1 != null && y1 !== '') pushNodeExtraTriple(parts, arrSink, '#m1', 'rowSpan', y1);
+    if (y2 != null && y2 !== '') pushNodeExtraTriple(parts, arrSink, '#m2', 'rowSpan', y2);
+    const z1 = amIsMap ? am.get('span') : amIsObj ? am['span'] : undefined;
+    const z2 = am2IsMap ? am2.get('span') : am2IsObj ? am2['span'] : undefined;
+    if (z1 != null && z1 !== '') pushNodeExtraTriple(parts, arrSink, '#m1', 'span', z1);
+    if (z2 != null && z2 !== '') pushNodeExtraTriple(parts, arrSink, '#m2', 'span', z2);
     return parts;
   }
 
