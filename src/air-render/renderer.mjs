@@ -281,14 +281,15 @@ function expandKernelStreamPerSideBorders(instances, drawCount, planItems, metaI
   return { instances: outBuf.subarray(0, outCount * stride), instanceCount: outCount, meta: outMeta };
 }
 
+function isKernelExpandedStreamCandidate(candidate) {
+  return Boolean(candidate && typeof candidate === 'object' && !ArrayBuffer.isView(candidate) && !Array.isArray(candidate)
+    && candidate.instanceStream === KERNEL_EXPANDED_INSTANCE_STREAM);
+}
+
 function isKernelExpandedStream(packedObj, planObj, ctxObj) {
-  const candidates = [packedObj, planObj, ctxObj && ctxObj.packed];
-  for (let i = 0; i < candidates.length; i += 1) {
-    const candidate = candidates[i];
-    if (candidate && typeof candidate === 'object' && !ArrayBuffer.isView(candidate) && !Array.isArray(candidate)
-      && candidate.instanceStream === KERNEL_EXPANDED_INSTANCE_STREAM) return true;
-  }
-  return false;
+  return isKernelExpandedStreamCandidate(packedObj)
+    || isKernelExpandedStreamCandidate(planObj)
+    || isKernelExpandedStreamCandidate(ctxObj && ctxObj.packed);
 }
 
 // Group-FBO offscreen draw target (`drawPlan(plan, packed, { target })`):
@@ -309,10 +310,14 @@ export function normalizeOffscreenTarget(ctxArg) {
   if (viewportRaw.length < 4) {
     throw new RangeError('drawPlan: ctx.target.viewport must have 4 entries [x, y, width, height]');
   }
-  const viewport = [0, 1, 2, 3].map((i) => Number(viewportRaw[i]));
-  if (!viewport.every(Number.isFinite) || viewport[2] <= 0 || viewport[3] <= 0) {
+  const v0 = Number(viewportRaw[0]);
+  const v1 = Number(viewportRaw[1]);
+  const v2 = Number(viewportRaw[2]);
+  const v3 = Number(viewportRaw[3]);
+  if (!Number.isFinite(v0) || !Number.isFinite(v1) || !Number.isFinite(v2) || !Number.isFinite(v3) || v2 <= 0 || v3 <= 0) {
     throw new RangeError('drawPlan: ctx.target.viewport must be finite with positive width and height');
   }
+  const viewport = [v0, v1, v2, v3];
   return {
     framebuffer: raw.framebuffer !== undefined ? raw.framebuffer : null,
     viewport,
@@ -501,17 +506,36 @@ function finiteNumber(value, fallback) {
   return fallback;
 }
 
-function firstDefined(...values) {
-  for (let i = 0; i < values.length; i += 1) {
-    if (values[i] !== undefined) return values[i];
-  }
+function throwMissingTexture(page) {
+  const err = new Error(`air-render: missing WebGLTexture for texture page ${String(page)} (provide textures/textureBindings handles; numeric texturePages IDs are not handles)`);
+  err.code = RENDER_ERROR_CODES.TEXTURE_MISSING;
+  err.page = page;
+  throw err;
+}
+
+function firstDefined(a, b, c, d, e, f, g, h, i) {
+  if (a !== undefined) return a;
+  if (b !== undefined) return b;
+  if (c !== undefined) return c;
+  if (d !== undefined) return d;
+  if (e !== undefined) return e;
+  if (f !== undefined) return f;
+  if (g !== undefined) return g;
+  if (h !== undefined) return h;
+  if (i !== undefined) return i;
   return undefined;
 }
 
-function firstNonNil(...values) {
-  for (let i = 0; i < values.length; i += 1) {
-    if (values[i] !== undefined && values[i] !== null) return values[i];
-  }
+function firstNonNil(a, b, c, d, e, f, g, h, i) {
+  if (a !== undefined && a !== null) return a;
+  if (b !== undefined && b !== null) return b;
+  if (c !== undefined && c !== null) return c;
+  if (d !== undefined && d !== null) return d;
+  if (e !== undefined && e !== null) return e;
+  if (f !== undefined && f !== null) return f;
+  if (g !== undefined && g !== null) return g;
+  if (h !== undefined && h !== null) return h;
+  if (i !== undefined && i !== null) return i;
   return undefined;
 }
 
@@ -576,17 +600,19 @@ export function compileShaderProgram(gl, vertexSource = MAIN_VERTEX_SHADER, frag
   return program;
 }
 
-function resolveColor4(color, fallback) {
+function resolveColor4(color, fallback, out) {
   const src = color || fallback;
   if (typeof src.length === 'number') {
-    return [Number(src[0]) || 0, Number(src[1]) || 0, Number(src[2]) || 0, src[3] === undefined ? 1 : (Number(src[3]) || 0)];
+    out[0] = Number(src[0]) || 0;
+    out[1] = Number(src[1]) || 0;
+    out[2] = Number(src[2]) || 0;
+    out[3] = src[3] === undefined ? 1 : (Number(src[3]) || 0);
+  } else {
+    out[0] = Number(src.r) || 0;
+    out[1] = Number(src.g) || 0;
+    out[2] = Number(src.b) || 0;
+    out[3] = src.a === undefined ? 1 : (Number(src.a) || 0);
   }
-  return [
-    Number(src.r) || 0,
-    Number(src.g) || 0,
-    Number(src.b) || 0,
-    src.a === undefined ? 1 : (Number(src.a) || 0),
-  ];
 }
 
 function sanitizeTextureHandle(entry) {
@@ -733,6 +759,7 @@ const PLAN_CANONICALIZATION_KEYS = Object.freeze([
 ]);
 
 const hasOwn = Object.prototype.hasOwnProperty;
+const EMPTY_RECORD = Object.freeze({});
 const PLAN_CANONICALIZATION_KEY_SET = new Set(PLAN_CANONICALIZATION_KEYS);
 
 // M837: one `Object.getOwnPropertyNames` pass + Set lookup replaces the 31
@@ -1440,12 +1467,31 @@ function normalizeClipAncestry(source) {
   return { nodeParentIds: parents, nodeClipShapes: shapes };
 }
 
-function resolvePlanClipAncestry(...sources) {
-  for (let i = 0; i < sources.length; i += 1) {
-    const ancestry = normalizeClipAncestry(sources[i]);
-    if (ancestry) return ancestry;
+function makeClipAncestrySlot() {
+  return { nodeParentIds: null, nodeClipShapes: null };
+}
+
+function fillClipAncestrySlot(slot, source) {
+  if (!source || typeof source !== 'object' || ArrayBuffer.isView(source) || Array.isArray(source)) return null;
+  let parents = null;
+  let shapes = null;
+  try {
+    parents = source.nodeParentIds !== undefined && source.nodeParentIds !== null ? source.nodeParentIds : null;
+    shapes = source.nodeClipShapes !== undefined && source.nodeClipShapes !== null ? source.nodeClipShapes : null;
+  } catch (_e) {
+    return null;
   }
-  return null;
+  if (parents === null && shapes === null) return null;
+  slot.nodeParentIds = parents;
+  slot.nodeClipShapes = shapes;
+  return slot;
+}
+
+function resolvePlanClipAncestryReused(out, s0, s1, s2, s3) {
+  return fillClipAncestrySlot(out[0], s0)
+    || fillClipAncestrySlot(out[1], s1)
+    || fillClipAncestrySlot(out[2], s2)
+    || fillClipAncestrySlot(out[3], s3);
 }
 
 function resolveTreeClipShape(nodeId, ancestry) {
@@ -1706,6 +1752,8 @@ export class WebGL2InstancedRenderer {
     // at every drawPlan entry/exit so values written by external code (Three,
     // boot hooks) between calls are never assumed to still hold.
     this._uniformWriteCache = new Map();
+    this._clipAncestryOut = [makeClipAncestrySlot(), makeClipAncestrySlot(), makeClipAncestrySlot(), makeClipAncestrySlot()];
+    this._clearColorScratch = [0, 0, 0, 0];
     this._instanceUploadStats = {
       uploads: 0,
       bufferSubDataCalls: 0,
@@ -1838,7 +1886,8 @@ export class WebGL2InstancedRenderer {
     // M10: the uploader allocated the instance buffer data store at
     // construction; the VAO only captures the buffer binding + attrib layout.
     this._bindArrayBuffer(this.instanceBuffer);
-    for (const attrib of INSTANCE_ATTRIBS) {
+    for (let ai = 0; ai < INSTANCE_ATTRIBS.length; ai += 1) {
+      const attrib = INSTANCE_ATTRIBS[ai];
       gl.enableVertexAttribArray(attrib.location);
       gl.vertexAttribPointer(
         attrib.location,
@@ -2434,7 +2483,7 @@ export class WebGL2InstancedRenderer {
     const prev = this._uniformWriteCache.get(loc);
     if (prev && prev[0] === 1 && Object.is(prev[1], v0)) return;
     gl.uniform1i(loc, v0);
-    this._uniformWriteCache.set(loc, [1, v0]);
+    if (prev) { prev[0] = 1; prev[1] = v0; } else { this._uniformWriteCache.set(loc, [1, v0]); }
   }
 
   _setUniform1f(loc, v0) {
@@ -2444,7 +2493,7 @@ export class WebGL2InstancedRenderer {
     const prev = this._uniformWriteCache.get(loc);
     if (prev && prev[0] === 2 && Object.is(prev[1], v0)) return;
     gl.uniform1f(loc, v0);
-    this._uniformWriteCache.set(loc, [2, v0]);
+    if (prev) { prev[0] = 2; prev[1] = v0; } else { this._uniformWriteCache.set(loc, [2, v0]); }
   }
 
   _setUniform2f(loc, v0, v1) {
@@ -2454,7 +2503,7 @@ export class WebGL2InstancedRenderer {
     const prev = this._uniformWriteCache.get(loc);
     if (prev && prev[0] === 3 && Object.is(prev[1], v0) && Object.is(prev[2], v1)) return;
     gl.uniform2f(loc, v0, v1);
-    this._uniformWriteCache.set(loc, [3, v0, v1]);
+    if (prev) { prev[0] = 3; prev[1] = v0; prev[2] = v1; } else { this._uniformWriteCache.set(loc, [3, v0, v1]); }
   }
 
   _useProgramTracked(program) {
@@ -2751,8 +2800,9 @@ export class WebGL2InstancedRenderer {
 
     const shouldClear = opts.clear === undefined ? true : Boolean(opts.clear);
     if (shouldClear) {
-      const [r, g, b, a] = resolveColor4(opts.color, DEFAULT_CLEAR_COLOR);
-      this.gl.clearColor(r, g, b, a);
+      const clearColor = this._clearColorScratch;
+      resolveColor4(opts.color, DEFAULT_CLEAR_COLOR, clearColor);
+      this.gl.clearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
       this.gl.clear(this.gl.COLOR_BUFFER_BIT);
     }
     this._syncLastFrame();
@@ -3171,7 +3221,8 @@ export class WebGL2InstancedRenderer {
     if (this._drawBindScopeDepth === 0) this._invalidateBufferBindingCache();
     this._bindArrayBuffer(this.instanceBuffer);
     const baseBytes = firstInstance * INSTANCE_STRIDE_BYTES;
-    for (const attrib of INSTANCE_ATTRIBS) {
+    for (let ai = 0; ai < INSTANCE_ATTRIBS.length; ai += 1) {
+      const attrib = INSTANCE_ATTRIBS[ai];
       gl.vertexAttribPointer(
         attrib.location,
         attrib.size,
@@ -3949,7 +4000,7 @@ export class WebGL2InstancedRenderer {
     }
     if (packed === undefined || packed === null) packed = this._boundPacked;
 
-    let ctxObj = {};
+    let ctxObj = EMPTY_RECORD;
     if (ctxArg && typeof ctxArg === 'object' && !ArrayBuffer.isView(ctxArg) && !Array.isArray(ctxArg)) ctxObj = ctxArg;
     else if (typeof ctxArg === 'number') ctxObj = { count: ctxArg };
     else if (Array.isArray(ctxArg)) ctxObj = { meta: ctxArg };
@@ -3989,8 +4040,8 @@ export class WebGL2InstancedRenderer {
       batchesSource = firstDefined(ctxObj.batchesInfo, ctxObj.batches);
       explicitDirtyRanges = firstDefined(ctxObj.dirtyRanges, ctxObj.dirtyByteRanges, ctxObj.dirtyRange);
     } else {
-      const q = plan && typeof plan === 'object' ? plan : {};
-      const pk = packedObj || {};
+      const q = plan && typeof plan === 'object' ? plan : EMPTY_RECORD;
+      const pk = packedObj || EMPTY_RECORD;
       instances = firstDefined(q.instances, q.buffer, pk.instances, pk.buffer);
       let rawCount = firstDefined(q.count, q.instanceCount, pk.instanceCount, pk.count);
       if (rawCount === undefined) {
@@ -4057,7 +4108,7 @@ export class WebGL2InstancedRenderer {
     // M1415: tree clip ancestry (nodeParentIds / nodeClipShapes) rides every
     // plan view (slice/or segment spread copies these fields), so a sliced
     // draw still resolves the clipped ancestor that lives in another slice.
-    const clipAncestry = resolvePlanClipAncestry(plan, packedObj, ctxObj, this._boundPlan);
+    const clipAncestry = resolvePlanClipAncestryReused(this._clipAncestryOut, plan, packedObj, ctxObj, this._boundPlan);
     // M414: an already kernel-expanded instance stream is never repacked even
     // when the item/instance counts happen to line up (gradient-only frames).
     const kernelExpandedStream = isKernelExpandedStream(packedObj, plan, ctxObj);
@@ -4234,13 +4285,6 @@ export class WebGL2InstancedRenderer {
         }
         if (runCount > 0) this._stats.splitBatches += runCount;
       }
-
-      const throwMissingTexture = (page) => {
-        const err = new Error(`air-render: missing WebGLTexture for texture page ${String(page)} (provide textures/textureBindings handles; numeric texturePages IDs are not handles)`);
-        err.code = RENDER_ERROR_CODES.TEXTURE_MISSING;
-        err.page = page;
-        throw err;
-      };
 
       // Backdrop instances drawn via a foreign program sample uTexture like any
       // textured quad, so a pure-backdrop batch must still resolve and bind its
