@@ -402,41 +402,25 @@ test('boot wiring: custom deps.createAssembly never triggers early warmup GL acq
   }
 });
 
-test('boot wiring: disableShaderWarmup skips pre-assembly warmup GL acquisition even on real-assembly branch', async () => {
+test('boot wiring: retired disableShaderWarmup option is rejected fail-closed with INVALID_OPTIONS before GL work', () => {
   const envBundle = createFakeEnv({ gl: createMockGL2({}) });
-  let preLoadGlCalls = 0;
-  let loadCoreCalled = false;
-  const boot = createAirGameBoot({
+  let glCalls = 0;
+  assert.throws(() => createAirGameBoot({
     env: envBundle.env,
     baseUrl: undefined,
     options: {
       html: HTML,
       ...RULE_OPTS,
       disableShaderWarmup: true,
-      // loadCoreWasm runs early in runInit (after early warmup position).
-      // When disableShaderWarmup is true, zero getSharedWebGL2 calls should have happened before it.
-      fetchBytes: async (url) => {
-        if (String(url).includes('.wasm')) {
-          loadCoreCalled = true;
-          throw new Error('stop after early warmup position');
-        }
-        return new Uint8Array(8);
-      },
       deps: {
         getSharedWebGL2: () => {
-          if (!loadCoreCalled) preLoadGlCalls += 1;
+          glCalls += 1;
           return envBundle.gl;
         },
       },
     },
-  });
-  try {
-    await assert.rejects(boot.init());
-    assert.equal(loadCoreCalled, true, 'reached early unified-core load stage after warmup position');
-    assert.equal(preLoadGlCalls, 0, 'disableShaderWarmup prevents early warmup getSharedGL acquisition');
-  } finally {
-    boot.dispose();
-  }
+  }), (err) => Boolean(err && err.code === 'AIR_WEB_BOOT_INVALID_OPTIONS'));
+  assert.equal(glCalls, 0, 'retired disableShaderWarmup throws before any WebGL2 context is requested');
 });
 
 test('boot wiring: default real-assembly branch acquires shared GL early (or fails open) and cancels on init failure', async () => {
