@@ -69,13 +69,15 @@
  *     are unchanged and rebuilds on any style/rule/pseudo/DOM mutation.
  *   - runtime frames are held while registration (or image decoding) is pending, so glyphs are
  *     never rasterized from an unloaded family; `handle.ready` (alias `handle.fontReady`,
- *     `handle.loadFonts()`) resolves once registration settles:
+ *     `handle.loadFonts()`) resolves once registration succeeds and rejects with a typed
+ *     `AirAssemblyError` (`FONT_LOAD_FAILED` / `IMAGE_DECODE_FAILED` / `SVG_DECODE_FAILED`) on failure:
  *       `const handle = createAir1RuntimeAssembly({...}); await handle.ready; handle.renderFrame();`
  *   - `handle.renderFrame()` returns `{ rendered: false, reason: 'font-pending', pending: true }`
- *     (or `'images-pending'`) while registration/decoding is pending;
+ *     (or `'images-pending'`) while registration/decoding is pending, and fail closed through the
+ *     runtime error channel once a resource fails;
  *   - when `platform.loadFont` rejects, `handle.fontState === 'failed'`, `handle.fontError` carries
- *     an `AirAssemblyError(FONT_LOAD_FAILED)`, and frames fail closed with diagnostics recording the
- *     error instead of drawing substituted glyphs with the metrics of the custom face.
+ *     an `AirAssemblyError(FONT_LOAD_FAILED)` (with `cause`), `handle.ready` rejects with it, and
+ *     `handle.renderFrame()` fails closed via the runtime instead of drawing substituted glyphs.
  *   - unknown CSS font families are measured with the registered face and rasterized under that
  *     same family so metrics and glyph shapes cannot diverge.
  *
@@ -113,8 +115,7 @@
  *     standalone `audit_layout_kernel.wasm` fetch path is removed: the engine is
  *     kernel-only with no JS engine fallback path, so the unified persistent core
  *     is the only layout wasm source and no standalone layout dist is ever fetched.
- *     With no layout source at all, `ready` resolves
- *     `{ ok: false, layoutWasm: { ok: false, error } }` with
+ *     With no layout source at all, `ready` rejects with
  *     `AirAssemblyError(LAYOUT_WASM_FAILED)`.
  *   - M132 unified-core end-to-end: a binding whose capability mask advertises the FONT
  *     namespace (`1 << 4`) supplies the font shaper (`createFontShaper({ exports })` over
@@ -254,9 +255,9 @@
  *     `getGridStyle` / `getMarginAuto` / `getTextStyle` / ...). `hookResolver`
  *     still omits `resolveNode`: every hook is v2-native through the facade
  *     getters, while the remaining v1-slot readers (`svg-resources` style
- *     resolution, layout-options `resolveNode` fallbacks, `_lookupSideEntry`
- *     side-entry readers) stay on their fail-soft "unavailable" paths instead
- *     of reading v2 rows as v1 slots. `handle.renderFrame` /
+ *     resolution, layout-options `resolveNode` hooks, `_lookupSideEntry`
+ *     side-entry readers) are omitted rather than reading v2 rows as v1 slots;
+ *     thrown host/kernel exceptions propagate. `handle.renderFrame` /
  *     `handle.runtime.renderFrame` render in kernel mode; extras-only fields
  *     the kernel cannot represent fail closed with a typed kernel row error
  *     (M309 S4a) rather than silently dropping.
@@ -1941,7 +1942,7 @@ function resolveInternedFontFamilyList(resolver, ref) {
 
 // Read-only view of the resolver's interned side tables (shadows / transforms / gradients / images /
 // fontFamilies) for air-runtime's per-frame side-table merge. Mirrors the resolver's own sideTablesView
-// shape without mutating or re-encoding it; safely returns null when the resolver exposes no `_tables`.
+// shape without mutating or re-encoding it; returns null when the resolver exposes no `_tables`.
 function resolverSideTablesView(resolver) {
   if (!resolver || typeof resolver !== 'object') return null;
   const tables = resolver._tables;
@@ -2191,7 +2192,7 @@ export function createAir1RuntimeAssembly(options = {}) {
       'createAir1RuntimeAssembly: options.cssTexts is no longer supported (runtime CSS text compilation removed; pass options.precompiledRules baked as rules.apr1 by bake-rules.mjs)',
     );
   }
-  let precompiledTable = null;
+  let precompiledTable;
   try {
     precompiledTable = normalizePrecompiledRulesOption(options.precompiledRules);
   } catch (err) {
@@ -2438,6 +2439,7 @@ export function createAir1RuntimeAssembly(options = {}) {
     try {
       bind();
     } catch (err) {
+      if (err instanceof AirAssemblyError) throw err;
       throw airAssemblyError(
         AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
         `createAir1RuntimeAssembly: invalid inlineCore/valueCore/queryCore adapter binding: ${errorMessage(err)}`,
@@ -2446,8 +2448,8 @@ export function createAir1RuntimeAssembly(options = {}) {
     }
   }
 
-  // Host font registration / image decode state. `pending` holds runtime frames; `failed` fails
-  // frames closed with diagnostics instead of drawing with unloaded resources.
+  // Host font registration / image decode state. `pending` holds runtime frames; `failed` throws
+  // the typed resource error on frames and `handle.ready` instead of drawing with unloaded resources.
   let fontState = 'none';
   let fontError = null;
   let imagesState = 'none';
@@ -2632,8 +2634,8 @@ export function createAir1RuntimeAssembly(options = {}) {
     // inline/value core adapter providers before the document HTML is parsed,
     // so inline `style="..."` attribute parsing during buildDocumentFromHtml
     // routes through the bound core kernel. Both option reads are pure and
-    // have no dependency on `doc`; the outer catch rolls the install back if
-    // any later construction step throws.
+    // have no dependency on `doc`; the outer rollback rethrows the failure
+    // after restoring module/document providers if any later step throws.
     const userLayoutOptions = isPlainObject(options.layoutOptions) ? options.layoutOptions : {};
     // M132: forward an injected unified-core layout binding (M113 aliases:
     // unifiedCore/layoutCore/core, layoutExports/layoutInstance, layoutMemory/...)
@@ -3014,6 +3016,7 @@ export function createAir1RuntimeAssembly(options = {}) {
         });
         runtimeComposite = compositePipeline;
       } catch (err) {
+        if (err instanceof AirAssemblyError) throw err;
         throw airAssemblyError(
           AIR_ASSEMBLY_ERROR.COMPOSITE_FAILED,
           `createAir1RuntimeAssembly: default composite pipeline construction failed: ${errorMessage(err)}`,
@@ -3493,6 +3496,7 @@ export function createAir1RuntimeAssembly(options = {}) {
     try {
       runtime = createAirRuntime(deps);
     } catch (err) {
+      if (err instanceof AirAssemblyError) throw err;
       throw airAssemblyError(
         AIR_ASSEMBLY_ERROR.RUNTIME_FAILED,
         `createAir1RuntimeAssembly: air runtime construction failed: ${errorMessage(err)}`,
@@ -3504,6 +3508,7 @@ export function createAir1RuntimeAssembly(options = {}) {
     try {
       initResult = runtime.init({ root, doc });
     } catch (err) {
+      if (err instanceof AirAssemblyError) throw err;
       throw airAssemblyError(
         AIR_ASSEMBLY_ERROR.RUNTIME_FAILED,
         `createAir1RuntimeAssembly: air runtime init failed: ${errorMessage(err)}`,
@@ -3596,29 +3601,17 @@ export function createAir1RuntimeAssembly(options = {}) {
             error: null,
           }, loadedTargets, families);
         } catch (err) {
-          if (disposed) {
-            return attachFaceSummary({
-              ok: false,
-              loaded: false,
-              family: fontEngine.family,
-              error: null,
-              disposed: true,
-            }, [], []);
-          }
           fontState = 'failed';
-          fontError = airAssemblyError(
-            AIR_ASSEMBLY_ERROR.FONT_LOAD_FAILED,
-            `createAir1RuntimeAssembly: platform.loadFont("${currentFamily}") failed: ${errorMessage(err)}`,
-            { cause: err },
-          );
+          fontError = err instanceof AirAssemblyError
+            ? err
+            : airAssemblyError(
+              AIR_ASSEMBLY_ERROR.FONT_LOAD_FAILED,
+              `createAir1RuntimeAssembly: platform.loadFont("${currentFamily}") failed: ${errorMessage(err)}`,
+              { cause: err },
+            );
           fontGatePending = false;
           maybeReleaseFrameGate();
-          return attachFaceSummary({
-            ok: false,
-            loaded: false,
-            family: fontEngine.family,
-            error: fontError,
-          }, [], []);
+          throw fontError;
         }
       })()
       : Promise.resolve({
@@ -3662,7 +3655,7 @@ export function createAir1RuntimeAssembly(options = {}) {
           );
           svgGatePending = false;
           maybeReleaseFrameGate();
-          return { ok: false, error: svgError };
+          throw svgError;
         }
         svgState = 'ready';
         svgGatePending = false;
@@ -3670,16 +3663,17 @@ export function createAir1RuntimeAssembly(options = {}) {
         markMediaResourcesReady('svg-ready');
         return { ok: true, error: null };
       }, (err) => {
-        if (disposed) return { ok: false, disposed: true, error: null };
         svgState = 'failed';
-        svgError = airAssemblyError(
-          AIR_ASSEMBLY_ERROR.SVG_DECODE_FAILED,
-          `createAir1RuntimeAssembly: inline svg decode failed: ${errorMessage(err)}`,
-          { cause: err },
-        );
+        svgError = err instanceof AirAssemblyError
+          ? err
+          : airAssemblyError(
+            AIR_ASSEMBLY_ERROR.SVG_DECODE_FAILED,
+            `createAir1RuntimeAssembly: inline svg decode failed: ${errorMessage(err)}`,
+            { cause: err },
+          );
         svgGatePending = false;
         maybeReleaseFrameGate();
-        return { ok: false, error: svgError };
+        throw svgError;
       })
       : null;
 
@@ -3709,25 +3703,33 @@ export function createAir1RuntimeAssembly(options = {}) {
           return { ok: false, requested, loaded: false, entries: [], disposed: true, error: null };
         }
         imagesState = 'failed';
-        imageError = airAssemblyError(
-          AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED,
-          `createAir1RuntimeAssembly: ${result && result.message ? result.message : 'image resource load failed'}`,
-          result && result.cause ? { cause: result.cause } : undefined,
-        );
+        imageError = result && result.error instanceof AirAssemblyError
+          ? result.error
+          : airAssemblyError(
+            AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED,
+            `createAir1RuntimeAssembly: ${result && result.message ? result.message : 'image resource load failed'}`,
+            result && result.cause ? { cause: result.cause } : undefined,
+          );
         imageGatePending = false;
         maybeReleaseFrameGate();
-        return {
-          ok: false,
-          requested,
-          loaded: false,
-          entries: [],
-          error: imageError,
-        };
+        throw imageError;
+      }, (err) => {
+        imagesState = 'failed';
+        imageError = err instanceof AirAssemblyError
+          ? err
+          : airAssemblyError(
+            AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED,
+            `createAir1RuntimeAssembly: image resource load failed: ${errorMessage(err)}`,
+            { cause: err },
+          );
+        imageGatePending = false;
+        maybeReleaseFrameGate();
+        throw imageError;
       })
       : null;
 
     const layoutWasmPromise = layoutSourceMissing
-      ? Promise.resolve({ ok: false, loaded: false, url: null, error: layoutError })
+      ? Promise.reject(layoutError)
       : Promise.resolve({ ok: true, loaded: false, url: null, error: null });
     const awaitsLayoutResult = layoutSourceMissing;
 
@@ -3792,7 +3794,7 @@ export function createAir1RuntimeAssembly(options = {}) {
         if (failure) {
           svgState = 'failed';
           svgError = failure;
-          return runtime.renderFrame(timestamp);
+          throw failure;
         }
         if (synced && synced.pending > 0) {
           if (svgState !== 'failed') svgState = 'pending';
@@ -3887,62 +3889,52 @@ export function createAir1RuntimeAssembly(options = {}) {
     function dispose() {
       if (disposed) return { disposed: true, alreadyDisposed: true };
       disposed = true;
-      try {
-        if (attachedDocTransformSideTables && doc) {
-          delete doc._transformSideTables;
-          attachedDocTransformSideTables = false;
-        }
-        if (layoutEngine && wrappedLayoutTree && layoutEngine.layoutTree === wrappedLayoutTree) {
-          layoutEngine.layoutTree = originalLayoutTree;
-        }
-        if (layoutEngine && wrappedLayoutPseudos && layoutEngine.layoutPseudos === wrappedLayoutPseudos) {
-          layoutEngine.layoutPseudos = originalLayoutPseudos;
-        }
-        if (typeof unsubscribeResize === 'function') {
-          unsubscribeResize();
-          unsubscribeResize = null;
-        }
-        if (runtime && typeof runtime.stop === 'function') runtime.stop();
-        clearPseudoElementsState();
-        if (transitionWiring && transitionWiring.owned
-          && transitionWiring.registry && typeof transitionWiring.registry.clear === 'function') {
-          transitionWiring.registry.clear();
-        }
-        if (compositePipeline && typeof compositePipeline.dispose === 'function') compositePipeline.dispose();
-        heldFrames.clear();
-        for (const real of Array.from(releasedFrames.values())) {
-          baseCancelFrame(real);
-        }
-        releasedFrames.clear();
-        if (doc && typeof doc.setPlatform === 'function') doc.setPlatform(null);
-        if (imageResources && typeof imageResources.dispose === 'function') imageResources.dispose();
-        if (svgResources && typeof svgResources.dispose === 'function') svgResources.dispose();
-        if (renderer && typeof renderer.dispose === 'function') renderer.dispose();
-        if (texturePipeline && typeof texturePipeline.dispose === 'function') texturePipeline.dispose();
-        if (fontEngine && typeof fontEngine.dispose === 'function') fontEngine.dispose();
-        if (kernelStyleFacade) {
-          const toDispose = kernelStyleFacade;
-          kernelStyleFacade = null;
-          toDispose.dispose();
-        }
-        restoreClipPathKernel();
-        restoreCoreAdapterProviders();
-      } catch (disposeError) {
-        if (disposeError instanceof AirAssemblyError) throw disposeError;
-        throw airAssemblyError(
-          AIR_ASSEMBLY_ERROR.RUNTIME_FAILED,
-          `createAir1RuntimeAssembly: dispose failed: ${errorMessage(disposeError)}`,
-          { cause: disposeError },
-        );
+      if (attachedDocTransformSideTables && doc) {
+        delete doc._transformSideTables;
+        attachedDocTransformSideTables = false;
       }
+      if (layoutEngine && wrappedLayoutTree && layoutEngine.layoutTree === wrappedLayoutTree) {
+        layoutEngine.layoutTree = originalLayoutTree;
+      }
+      if (layoutEngine && wrappedLayoutPseudos && layoutEngine.layoutPseudos === wrappedLayoutPseudos) {
+        layoutEngine.layoutPseudos = originalLayoutPseudos;
+      }
+      if (typeof unsubscribeResize === 'function') {
+        unsubscribeResize();
+        unsubscribeResize = null;
+      }
+      if (runtime && typeof runtime.stop === 'function') runtime.stop();
+      clearPseudoElementsState();
+      if (transitionWiring && transitionWiring.owned
+        && transitionWiring.registry && typeof transitionWiring.registry.clear === 'function') {
+        transitionWiring.registry.clear();
+      }
+      if (compositePipeline && typeof compositePipeline.dispose === 'function') compositePipeline.dispose();
+      heldFrames.clear();
+      for (const real of Array.from(releasedFrames.values())) {
+        baseCancelFrame(real);
+      }
+      releasedFrames.clear();
+      if (doc && typeof doc.setPlatform === 'function') doc.setPlatform(null);
+      if (imageResources && typeof imageResources.dispose === 'function') imageResources.dispose();
+      if (svgResources && typeof svgResources.dispose === 'function') svgResources.dispose();
+      if (renderer && typeof renderer.dispose === 'function') renderer.dispose();
+      if (texturePipeline && typeof texturePipeline.dispose === 'function') texturePipeline.dispose();
+      if (fontEngine && typeof fontEngine.dispose === 'function') fontEngine.dispose();
+      if (kernelStyleFacade) {
+        const toDispose = kernelStyleFacade;
+        kernelStyleFacade = null;
+        toDispose.dispose();
+      }
+      restoreClipPathKernel();
+      restoreCoreAdapterProviders();
       return { disposed: true, alreadyDisposed: false };
     }
 
     // M529/M541: install the document selector-query core adapter provider
     // last, once the document exists and every fallible construction step has
     // succeeded (the module-level inline/value providers were installed before
-    // the document HTML was parsed). The outer catch rolls it back if anything
-    // below throws.
+    // the document HTML was parsed). The outer rollback rethrows any failure.
     runCoreAdapterProviderBinding(() => bindCoreAdapterQueryProvider(layoutCoreBinding));
 
     const handle = {
@@ -4017,7 +4009,6 @@ export function createAir1RuntimeAssembly(options = {}) {
     };
     return handle;
   } catch (err) {
-    let cleanupError = null;
     try {
       if (attachedDocTransformSideTables && doc) {
         delete doc._transformSideTables;
@@ -4048,21 +4039,18 @@ export function createAir1RuntimeAssembly(options = {}) {
       }
       restoreClipPathKernel();
       restoreCoreAdapterProviders();
-    } catch (stepError) {
-      cleanupError = stepError;
+    } catch (cleanupError) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.RUNTIME_FAILED,
+        `createAir1RuntimeAssembly: rollback cleanup failed after: ${errorMessage(err)}`,
+        { cause: err, cleanupError },
+      );
     }
-    if (err instanceof AirAssemblyError) {
-      if (cleanupError) err.cleanupError = cleanupError;
-      throw err;
-    }
-    if (err && err.name === 'AirAssemblyError' && typeof err.code === 'string') {
-      if (cleanupError) err.cleanupError = cleanupError;
-      throw err;
-    }
+    if (err instanceof AirAssemblyError) throw err;
     throw airAssemblyError(
       AIR_ASSEMBLY_ERROR.RUNTIME_FAILED,
       `createAir1RuntimeAssembly: unexpected failure: ${errorMessage(err)}`,
-      cleanupError ? { cause: err, cleanupError } : { cause: err },
+      { cause: err },
     );
   }
 }

@@ -710,12 +710,15 @@ test('assembly image loading fails closed when fontBytes loadFont also rejects b
     html: '<div style="font-size: 20px">A</div>',
   });
   try {
-    const ready = await handle.ready;
-    assert.equal(ready.ok, false);
+    await assert.rejects(handle.ready, (err) => {
+      assert.equal(err, handle.fontError);
+      assert.equal(err.code, AIR_ASSEMBLY_ERROR.FONT_LOAD_FAILED);
+      assert.equal(err.cause.message, 'no font host');
+      return true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(handle.fontState, 'failed');
     assert.equal(handle.imageState, 'ready', 'image decode completed independently');
-    assert.equal(ready.error.code, AIR_ASSEMBLY_ERROR.FONT_LOAD_FAILED);
-    assert.equal(ready.images.ok, true);
     assert.equal(handle.getStats().textures.imageTextures, 1);
     const result = handle.renderFrame(10);
     assert.equal(result.rendered, false);
