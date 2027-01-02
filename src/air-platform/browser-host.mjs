@@ -43,14 +43,19 @@
  * - 错误形状统一（M632）：`fetchBytes` 的 fs/env.fetch/arrayBuffer 失败与
  *   `decodeImage` 的 fetch/blob/arrayBuffer/createImageBitmap/env.decodeImage
  *   钩子失败一律包成 `BrowserHost: fetch failed for <url>: <msg>` /
- *   `BrowserHost: decodeImage ...` 并保留 `.cause`（M648 补钩子腿与 nullish
+ *   `BrowserHost: decodeImage ...`（`.code` 分别为 `BROWSER_HOST_FETCH_FAILED` /
+ *   `BROWSER_HOST_DECODE_FAILED`）并保留 `.cause`（M648 补钩子腿与 nullish
  *   response 腿）；wx fs 的 `{errMsg,errCode}` 形状经 `describeError` 读出
  *   （不直接读 `err.message`，否则真实 wx 抛错会变成 `[object Object]`），
  *   数值与字符串 `errCode` 均保留（M648：垫片自身用 `WX_SHIM_*` 字符串码）。
  *   `decodeImage` 要求宽高为正数（0 尺寸视为解码失败）。
- * - `onResize` 后端选择：ResizeObserver → window resize → wx.onWindowResize；
- *   RO 构造/observe 抛错回退下一后端，全部失败才抛首个 RO 错误。
+ * - `onResize` 后端选择（按能力缺失选择，ADR-037 零异常回退）：存在
+ *   `env.ResizeObserver` 时只走 ResizeObserver，构造/observe 抛错立即清理并抛
+ *   `BROWSER_HOST_RESIZE_OBSERVER_FAILED`（带 `.cause`），绝不回退 window/wx；
+ *   仅当 RO 缺失时才依次选 window resize → `wx.onWindowResize`，皆缺则 fail-fast。
  *   `onInput` 无 window 时退化为仅 canvas 订阅（wx 无键盘事件）。
+ * - ADR-037 零容错：不吞任何宿主/GL/wx/监听器异常，不做异常路径回退；宿主调用
+ *   失败统一抛带稳定大写下划线 `.code` 与 `.cause` 的 Error，纯清理用 try/finally。
  * - `host.dispose()`（M632，非契约方法，叠加于 13 方法之上）：取消本宿主
  *   `requestFrame` 发出的帧、解除全部 `onInput`/`onResize` 订阅、清空字形
  *   缓存；幂等，dispose 后订阅/取帧 fail-fast。`air-web-boot` 的 teardown
@@ -126,11 +131,7 @@ function isPlainObject(value) {
   // Object.prototype，原型链仅一层（原型的原型为 null），与本 realm 同形。
   // 类实例 / Date 等的原型链至少两层（Class.prototype -> Object.prototype），
   // 据此排除，维持既有 fail-closed 语义。
-  try {
-    return Object.getPrototypeOf(proto) === null;
-  } catch {
-    return false;
-  }
+  return Object.getPrototypeOf(proto) === null;
 }
 
 function resolveHostDocument(env) {
@@ -159,12 +160,7 @@ function resolveWxApi(env, name) {
 function resolveWxReadFileSync(env) {
   const gfs = resolveWxApi(env, 'getFileSystemManager');
   if (!gfs) return null;
-  let manager = null;
-  try {
-    manager = gfs.call(env.wx);
-  } catch {
-    return null;
-  }
+  const manager = gfs.call(env.wx);
   if (manager && typeof manager.readFileSync === 'function') {
     return (path) => manager.readFileSync(path);
   }
@@ -482,8 +478,9 @@ function describeError(err) {
   return String(err);
 }
 
-function withCause(error, cause) {
-  error.cause = cause;
+function hostError(code, message, cause) {
+  const error = cause === undefined ? new Error(message) : new Error(message, { cause });
+  error.code = code;
   return error;
 }
 
@@ -504,11 +501,15 @@ function wrapFetchError(url, err) {
       }
     }
   }
-  return withCause(new Error(`BrowserHost: fetch failed for ${url}: ${describeError(err)}${suffix}`), err);
+  const error = new Error(`BrowserHost: fetch failed for ${url}: ${describeError(err)}${suffix}`, { cause: err });
+  error.code = 'BROWSER_HOST_FETCH_FAILED';
+  return error;
 }
 
 function wrapDecodeError(message, err) {
-  return withCause(new Error(`BrowserHost: decodeImage ${message}: ${describeError(err)}`), err);
+  const error = new Error(`BrowserHost: decodeImage ${message}: ${describeError(err)}`, { cause: err });
+  error.code = 'BROWSER_HOST_DECODE_FAILED';
+  return error;
 }
 
 function isArrayBuffer(value) {
@@ -612,10 +613,11 @@ export function createBrowserHost(env, options) {
   }
 
   function isLostGl(ctx) {
+    if (!ctx || typeof ctx.isContextLost !== 'function') return false;
     try {
-      return !!ctx && typeof ctx.isContextLost === 'function' && ctx.isContextLost() === true;
-    } catch {
-      return false;
+      return ctx.isContextLost() === true;
+    } catch (err) {
+      throw hostError('BROWSER_HOST_GL_CONTEXT_LOST_CHECK_FAILED', 'BrowserHost.getWebGL2Context: isContextLost failed', err);
     }
   }
 
@@ -634,14 +636,13 @@ export function createBrowserHost(env, options) {
           ? lostContext.getExtension('WEBGL_lose_context')
           : null;
         if (ext && typeof ext.restoreContext === 'function') ext.restoreContext();
-      } catch {
-        // Best-effort restore; re-acquisition below decides the outcome.
+      } catch (err) {
+        throw hostError('BROWSER_HOST_GL_RESTORE_FAILED', 'BrowserHost.getWebGL2Context: restoreContext failed', err);
       }
-      if (glContext === null && !isLostGl(lostContext)) {
+      if (!isLostGl(lostContext)) {
         glContext = lostContext;
         return glContext;
       }
-      glContext = null;
       glError = null;
     }
     if (glContext) return glContext;
@@ -664,9 +665,10 @@ export function createBrowserHost(env, options) {
     try {
       ctx = canvas.getContext('webgl2', { ...contextAttributes });
     } catch (err) {
-      // getContext 抛错（而非返回 null）同样缓存，保证单实例语义：重复调用
-      // 抛同一错误对象，不重复触达宿主 getContext。
-      glError = err instanceof Error ? err : new Error(String(err));
+      // getContext 抛错（而非返回 null）同样缓存并原样重抛（非 Error 值包装为
+      // 带 cause 的 typed error），保证单实例语义：重复调用抛同一错误对象，
+      // 不重复触达宿主 getContext，也不回退 webgl/2d。
+      glError = err instanceof Error ? err : hostError('BROWSER_HOST_GET_CONTEXT_FAILED', `BrowserHost.getWebGL2Context: ${String(err)}`, err);
       throw glError;
     }
     if (!ctx) {
@@ -694,11 +696,11 @@ export function createBrowserHost(env, options) {
       // wx 宿主无 window.innerWidth：查 getWindowInfo（缺省再查 getSystemInfoSync）。
       const infoApi = resolveWxApi(env, 'getWindowInfo') || resolveWxApi(env, 'getSystemInfoSync');
       if (infoApi) {
-        let info = null;
+        let info;
         try {
           info = infoApi.call(env.wx);
-        } catch {
-          info = null;
+        } catch (err) {
+          throw hostError('BROWSER_HOST_VIEWPORT_INFO_FAILED', 'BrowserHost.getViewport: wx window info failed', err);
         }
         if (info && typeof info === 'object') {
           if (!(width > 0)) width = finiteOr(info.windowWidth, width);
@@ -715,8 +717,9 @@ export function createBrowserHost(env, options) {
 
   // ---- M889 media-feature state hooks -------------------------------------
   // pointer/hover come from the real window.matchMedia when present (probed
-  // lazily on first read/subscribe so a hostile getter cannot break host
-  // construction); wx and matchMedia-less hosts keep the desktop defaults.
+  // lazily on first read/subscribe); matchMedia or subscription exceptions
+  // propagate as typed errors (ADR-037), while wx and matchMedia-less hosts
+  // keep the desktop defaults.
   // aspectRatio/orientation/width/height re-derive from the live viewport on
   // every read, so resize-driven flips are picked up by the next sync.
   let nativeMediaProbed = false;
@@ -770,15 +773,15 @@ export function createBrowserHost(env, options) {
           // listener that re-reads state cannot fire twice.
           if (entry && typeof entry === 'object' && entry.once) changeSet.delete(entry);
           const listener = entry && typeof entry === 'object' && 'fn' in entry ? entry.fn : entry;
-          try { listener(event, mql); } catch { /* listener errors stay isolated */ }
+          listener(event, mql);
         }
       }
       if (typeof mql.onchange === 'function') {
-        try { mql.onchange(event); } catch { /* isolated */ }
+        mql.onchange(event);
       }
     }
     for (const cb of Array.from(mediaListeners)) {
-      try { cb(next, prev); } catch { /* subscriber errors stay isolated */ }
+      cb(next, prev);
     }
     return next;
   }
@@ -792,8 +795,12 @@ export function createBrowserHost(env, options) {
     nativeMediaDisposers = [];
     const disposers = nativeMediaDisposers;
     for (const query of ['(pointer: coarse)', '(pointer: none)', '(hover: none)', '(prefers-reduced-motion: reduce)']) {
-      let mql = null;
-      try { mql = matchMediaFn.call(win, query); } catch { continue; }
+      let mql;
+      try {
+        mql = matchMediaFn.call(win, query);
+      } catch (err) {
+        throw hostError('BROWSER_HOST_MATCH_MEDIA_FAILED', `BrowserHost: window.matchMedia(${query}) failed`, err);
+      }
       if (!mql || typeof mql !== 'object') continue;
       const pointer = mediaPointerFromMql(mql);
       if (pointer !== null) mediaPointer = pointer;
@@ -833,15 +840,17 @@ export function createBrowserHost(env, options) {
         if (typeof mql.addEventListener === 'function') {
           mql.addEventListener('change', onNativeChange);
           disposers.push(() => {
-            try { if (typeof mql.removeEventListener === 'function') mql.removeEventListener('change', onNativeChange); } catch { /* best-effort */ }
+            if (typeof mql.removeEventListener === 'function') mql.removeEventListener('change', onNativeChange);
           });
         } else if (typeof mql.addListener === 'function') {
           mql.addListener(onNativeChange);
           disposers.push(() => {
-            try { if (typeof mql.removeListener === 'function') mql.removeListener(onNativeChange); } catch { /* best-effort */ }
+            if (typeof mql.removeListener === 'function') mql.removeListener(onNativeChange);
           });
         }
-      } catch { /* non-subscribable MQL: values still read once above */ }
+      } catch (err) {
+        throw hostError('BROWSER_HOST_MEDIA_SUBSCRIBE_FAILED', `BrowserHost: matchMedia(${query}) subscription failed`, err);
+      }
     }
   }
 
@@ -861,10 +870,11 @@ export function createBrowserHost(env, options) {
     mediaResizeFollowHandler = () => syncMediaState();
     try {
       win.addEventListener('resize', mediaResizeFollowHandler);
-    } catch {
+    } catch (err) {
       mediaResizeFollowAttached = false;
       mediaResizeFollowWindow = null;
       mediaResizeFollowHandler = null;
+      throw hostError('BROWSER_HOST_MEDIA_RESIZE_SUBSCRIBE_FAILED', 'BrowserHost.matchMedia: resize follow subscription failed', err);
     }
   }
 
@@ -933,11 +943,11 @@ export function createBrowserHost(env, options) {
           for (const entry of Array.from(set)) {
             if (entry && typeof entry === 'object' && entry.once) set.delete(entry);
             const listener = entry && typeof entry === 'object' && 'fn' in entry ? entry.fn : entry;
-            try { listener(event, mql); } catch { /* isolated */ }
+            listener(event, mql);
           }
         }
         if (event.type === 'change' && typeof mql.onchange === 'function' && event !== mql._lastEvent) {
-          try { mql.onchange(event); } catch { /* isolated */ }
+          mql.onchange(event);
         }
         return event.defaultPrevented ? false : true;
       },
@@ -1035,13 +1045,7 @@ export function createBrowserHost(env, options) {
     const createImage = resolveWxApi(env, 'createImage');
     if (!createImage) return null;
     return new Promise((resolve, reject) => {
-      let image;
-      try {
-        image = createImage.call(env.wx);
-      } catch (err) {
-        reject(err);
-        return;
-      }
+      const image = createImage.call(env.wx);
       if (!image || typeof image !== 'object') {
         reject(new Error('BrowserHost.decodeImage: env.wx.createImage() returned invalid element'));
         return;
@@ -1225,9 +1229,19 @@ export function createBrowserHost(env, options) {
       attached.push([target, type, handler]);
     }
 
-    for (const type of CANVAS_INPUT_EVENTS) attach(canvas, type);
-    if (win) {
-      for (const type of WINDOW_KEY_EVENTS) attach(win, type);
+    try {
+      for (const type of CANVAS_INPUT_EVENTS) attach(canvas, type);
+      if (win) {
+        for (const type of WINDOW_KEY_EVENTS) attach(win, type);
+      }
+    } catch (err) {
+      active = false;
+      for (const [target, type, handler] of attached.splice(0)) {
+        if (typeof target.removeEventListener === 'function') {
+          target.removeEventListener(type, handler);
+        }
+      }
+      throw hostError('BROWSER_HOST_INPUT_SUBSCRIBE_FAILED', 'BrowserHost.onInput: addEventListener failed', err);
     }
 
     return trackUnsubscribe(function unsubscribeInput() {
@@ -1247,25 +1261,25 @@ export function createBrowserHost(env, options) {
       throw new TypeError('BrowserHost.onResize requires a callback function');
     }
     assertNotDisposed();
-    let resizeObserverError = null;
     if (typeof env.ResizeObserver === 'function') {
+      const target = getScreenCanvas();
+      const Observer = env.ResizeObserver;
+      let active = true;
+      let observer = null;
       try {
-        const target = getScreenCanvas();
-        const Observer = env.ResizeObserver;
-        let active = true;
-        const observer = new Observer(() => {
+        observer = new Observer(() => {
           if (active) { getMediaState(); cb(getViewport()); }
         });
         observer.observe(target);
-        return trackUnsubscribe(function unobserve() {
-          if (!active) return;
-          active = false;
-          observer.disconnect();
-        });
       } catch (err) {
-        // Broken/hostile RO: fall through to window-resize, then wx.
-        resizeObserverError = err;
+        if (observer && typeof observer.disconnect === 'function') observer.disconnect();
+        throw hostError('BROWSER_HOST_RESIZE_OBSERVER_FAILED', 'BrowserHost.onResize: ResizeObserver setup failed', err);
       }
+      return trackUnsubscribe(function unobserve() {
+        if (!active) return;
+        active = false;
+        observer.disconnect();
+      });
     }
     const win = env.window;
     if (win && typeof win.addEventListener === 'function' && typeof win.removeEventListener === 'function') {
@@ -1273,7 +1287,11 @@ export function createBrowserHost(env, options) {
       const handler = () => {
         if (active) { getMediaState(); cb(getViewport()); }
       };
-      win.addEventListener('resize', handler);
+      try {
+        win.addEventListener('resize', handler);
+      } catch (err) {
+        throw hostError('BROWSER_HOST_RESIZE_SUBSCRIBE_FAILED', 'BrowserHost.onResize: window resize subscription failed', err);
+      }
       return trackUnsubscribe(function offResize() {
         if (!active) return;
         active = false;
@@ -1306,19 +1324,20 @@ export function createBrowserHost(env, options) {
         getMediaState();
         cb(getViewport());
       };
-      onWxResize.call(env.wx, handler);
+      try {
+        onWxResize.call(env.wx, handler);
+      } catch (err) {
+        throw hostError('BROWSER_HOST_RESIZE_SUBSCRIBE_FAILED', 'BrowserHost.onResize: wx.onWindowResize failed', err);
+      }
       return trackUnsubscribe(function offWxResize() {
         if (!active) return;
         active = false;
         if (offWx) {
-          try {
-            offWx.call(env.wx, handler);
-          } catch { /* unsubscribe best-effort; active guard already stops cb */ }
+          offWx.call(env.wx, handler);
         }
       });
     }
-    if (resizeObserverError) throw resizeObserverError;
-    throw new Error('BrowserHost.onResize requires env.ResizeObserver or env.window resize events');
+    throw hostError('BROWSER_HOST_RESIZE_UNAVAILABLE', 'BrowserHost.onResize requires env.ResizeObserver or env.window resize events', undefined);
   }
 
   /**
@@ -1329,36 +1348,40 @@ export function createBrowserHost(env, options) {
    */
   function dispose() {
     if (disposed) return { disposed: true, alreadyDisposed: true };
-    // Cancel frames while still undisposed: cancelFrame no-ops once disposed.
     const frames = Array.from(liveFrameIds);
     liveFrameIds.clear();
-    for (const id of frames) {
-      try { cancelFrame(id); } catch { /* best-effort teardown */ }
-    }
-    disposed = true;
     const unsubscribes = Array.from(liveUnsubscribes);
     liveUnsubscribes.clear();
-    for (const unsubscribe of unsubscribes) {
-      try { unsubscribe(); } catch { /* best-effort teardown */ }
-    }
-    // M889: drop native matchMedia subscriptions and media subscribers.
-    for (const disposeNative of nativeMediaDisposers) {
-      try { disposeNative(); } catch { /* best-effort teardown */ }
-    }
+    const nativeDisposers = nativeMediaDisposers;
     nativeMediaDisposers = [];
-    if (mediaResizeFollowAttached && mediaResizeFollowWindow && mediaResizeFollowHandler) {
-      try {
-        if (typeof mediaResizeFollowWindow.removeEventListener === 'function') {
-          mediaResizeFollowWindow.removeEventListener('resize', mediaResizeFollowHandler);
-        }
-      } catch { /* best-effort teardown */ }
-    }
+    const followWindow = mediaResizeFollowAttached ? mediaResizeFollowWindow : null;
+    const followHandler = mediaResizeFollowHandler;
     mediaResizeFollowAttached = false;
     mediaResizeFollowWindow = null;
     mediaResizeFollowHandler = null;
     mediaListeners.clear();
     mediaQueryLists.clear();
-    try { glyphRasterizer.clearCache(); } catch { /* best-effort teardown */ }
+    try {
+      // Cancel frames while still undisposed: cancelFrame no-ops once disposed.
+      for (const id of frames) cancelFrame(id);
+    } finally {
+      disposed = true;
+      try {
+        for (const unsubscribe of unsubscribes) unsubscribe();
+      } finally {
+        try {
+          for (const disposeNative of nativeDisposers) disposeNative();
+        } finally {
+          try {
+            if (followWindow && followHandler && typeof followWindow.removeEventListener === 'function') {
+              followWindow.removeEventListener('resize', followHandler);
+            }
+          } finally {
+            glyphRasterizer.clearCache();
+          }
+        }
+      }
+    }
     return { disposed: true, alreadyDisposed: false };
   }
 
