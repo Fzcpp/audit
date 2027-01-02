@@ -15,9 +15,9 @@
 // never degrade silently: they surface typed ImageRegistryError with code and
 // cause through rejection or synchronous throw. A settled load failure is
 // sticky (both load() and acquire() reject with the recorded error until
-// registerResource() explicitly replaces the descriptor). Release failures
-// surface immediately as a typed ImageRegistryError with cause; releaseAll()
-// still clears the registry and invalidates in-flight loads before throwing.
+// registerResource() explicitly replaces the descriptor). Texture cleanup
+// during settle/teardown runs to completion for every owned handle and then
+// surfaces the first release failure as a typed error.
 // M774: registerResource replacement unaccounts the previous texture before
 // its (propagating) host release, so a throwing release still replaces the
 // entry instead of leaving the old ready texture registered under the new
@@ -73,8 +73,32 @@ class ImageRegistryError extends Error {
 
 function toRegistryError(err, code, prefix) {
   if (err instanceof ImageRegistryError) return err;
-  const e = new ImageRegistryError(prefix + ': ' + describeValue(err && err.message ? err.message : err), code, err);
-  return e;
+  const rawMsg = err !== null && typeof err === 'object' ? err.message : (typeof err === 'string' ? err : undefined);
+  const detail = typeof rawMsg === 'string' && rawMsg.length > 0 ? rawMsg : code;
+  return new ImageRegistryError(prefix + ': ' + detail, code, err);
+}
+
+function formatLabel(value) {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+  return typeof value;
+}
+
+function releaseIdsDrain(ids, releaseOne, makeError) {
+  const box = { firstError: null };
+  const runFrom = (startIndex) => {
+    let i = startIndex;
+    try {
+      for (; i < ids.length; i += 1) {
+        releaseOne(ids[i]);
+      }
+      return box.firstError;
+    } catch (err) {
+      if (box.firstError === null) box.firstError = makeError(err, ids[i]);
+      throw runFrom(i + 1);
+    }
+  };
+  runFrom(0);
 }
 
 
@@ -199,14 +223,6 @@ function isNearestHint(value) {
   return hint === 'nearest' || hint === 'pixelated' || hint === 'crisp-edges' || hint === 'crisp_edges';
 }
 
-function describeValue(value) {
-  try {
-    return String(value);
-  } catch (err) {
-    throw new ImageRegistryError('image-registry: value stringification failed', 'ERR_AIR_TEXTURE_DESCRIBE_VALUE', err);
-  }
-}
-
 function readOption(options, name) {
   return options[name];
 }
@@ -247,7 +263,7 @@ function buildTextureOptions(entry, decoded) {
     : entry.height;
 
   if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
-    throw new RangeError(`image-registry.load: invalid image dimensions ${describeValue(width)}x${describeValue(height)}`);
+    throw new RangeError(`image-registry.load: invalid image dimensions ${formatLabel(width)}x${formatLabel(height)}`);
   }
 
   opts.width = width;
@@ -811,7 +827,7 @@ export function createImageRegistry(options = {}) {
           } finally {
             texId = null;
           }
-          const staleError = new ImageRegistryError(`image-registry.load: resource "${describeValue(resourceId)}" was released or replaced while loading`, STALE_LOAD_CODE);
+          const staleError = new ImageRegistryError(`image-registry.load: resource "${formatLabel(resourceId)}" was released or replaced while loading`, STALE_LOAD_CODE);
           staleError.stale = true;
           throw staleError;
         }
@@ -853,7 +869,7 @@ export function createImageRegistry(options = {}) {
   function load(resourceId) {
     const entry = resources.get(resourceId);
     if (!entry) {
-      return Promise.reject(new ImageRegistryError(`image-registry.load: unregistered resource "${describeValue(resourceId)}"`, 'ERR_AIR_TEXTURE_UNREGISTERED'));
+      return Promise.reject(new ImageRegistryError(`image-registry.load: unregistered resource "${formatLabel(resourceId)}"`, 'ERR_AIR_TEXTURE_UNREGISTERED'));
     }
     if (entry.promise) {
       return entry.promise;
@@ -871,7 +887,7 @@ export function createImageRegistry(options = {}) {
   function acquire(resourceId) {
     const entry = resources.get(resourceId);
     if (!entry) {
-      return Promise.reject(new ImageRegistryError(`image-registry.acquire: unregistered resource "${describeValue(resourceId)}"`, 'ERR_AIR_TEXTURE_UNREGISTERED'));
+      return Promise.reject(new ImageRegistryError(`image-registry.acquire: unregistered resource "${formatLabel(resourceId)}"`, 'ERR_AIR_TEXTURE_UNREGISTERED'));
     }
     if (entry.state === 'error') {
       return Promise.reject(entry.error || new ImageRegistryError('image-registry.acquire: resource is in error state', 'ERR_AIR_TEXTURE_LOAD_FAILED'));
@@ -912,18 +928,19 @@ export function createImageRegistry(options = {}) {
   function releaseAll() {
     generation += 1;
     releaseCount += resources.size;
-    try {
-      for (const entry of resources.values()) {
-        if (entry.texId !== undefined && entry.texId !== null) {
-          const id = entry.texId;
-          entry.texId = null;
-          try {
-            releaseTextureStrict(id);
-          } catch (err) {
-            throw toRegistryError(err, 'ERR_AIR_TEXTURE_RELEASE_FAILED', 'image-registry.releaseAll: texture release failed');
-          }
-        }
+    const ids = [];
+    for (const entry of resources.values()) {
+      if (entry.texId !== undefined && entry.texId !== null) {
+        ids.push(entry.texId);
+        entry.texId = null;
       }
+    }
+    try {
+      releaseIdsDrain(
+        ids,
+        (id) => releaseTextureStrict(id),
+        (err) => toRegistryError(err, 'ERR_AIR_TEXTURE_RELEASE_FAILED', 'image-registry.releaseAll: texture release failed'),
+      );
     } finally {
       for (const entry of resources.values()) {
         entry.holds = 0;

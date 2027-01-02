@@ -491,3 +491,72 @@ test('stats reconcile across holds, retries and evictions (loads/loadErrors/stat
   assert.equal(registry.has('k'), false, 'final release evicts');
   assert.equal(tm.hasTex(texId), false);
 });
+
+test('releaseAll attempts every owned texture before throwing first wrapped failure with cause', async () => {
+  const attempts = [];
+  const firstBoom = new Error('first release boom');
+  const registry = createImageRegistry({
+    textureManager: {
+      createTexture(opts) { return opts.width * 10; },
+      release(id) {
+        attempts.push(id);
+        if (id === 10) throw firstBoom;
+        if (id === 20) throw new Error('second release boom');
+      },
+    },
+  });
+
+  registry.registerResource('a', { source: {}, width: 1, height: 1 });
+  registry.registerResource('b', { source: {}, width: 2, height: 1 });
+  registry.registerResource('c', { source: {}, width: 3, height: 1 });
+  await registry.load('a');
+  await registry.load('b');
+  await registry.load('c');
+
+  assert.throws(
+    () => registry.releaseAll(),
+    (err) => err && err.name === 'ImageRegistryError'
+      && err.code === 'ERR_AIR_TEXTURE_RELEASE_FAILED'
+      && err.cause === firstBoom,
+  );
+  assert.deepEqual(attempts, [10, 20, 30], 'every owned texture handle is attempted in order');
+  assert.equal(registry.getStats().resources, 0, 'registry cleared after releaseAll failure');
+  assert.equal(registry.has('a'), false);
+  assert.equal(registry.has('b'), false);
+  assert.equal(registry.has('c'), false);
+});
+
+test('releaseAll surfaces ERR_AIR_TEXTURE_RELEASE_FAILED with original non-string-coercible cause', async () => {
+  const hostile = Object.create(null);
+  const evilString = {
+    toString() { throw new Error('toString boom'); },
+    valueOf() { throw new Error('valueOf boom'); },
+  };
+  for (const thrownValue of [hostile, evilString]) {
+    const registry = createImageRegistry({
+      textureManager: {
+        createTexture() { return 7; },
+        release() { throw thrownValue; },
+      },
+    });
+    registry.registerResource('x', { source: {}, width: 1, height: 1 });
+    await registry.load('x');
+
+    assert.throws(
+      () => registry.releaseAll(),
+      (err) => err && err.name === 'ImageRegistryError'
+        && err.code === 'ERR_AIR_TEXTURE_RELEASE_FAILED'
+        && err.cause === thrownValue,
+    );
+    assert.equal(registry.getStats().resources, 0);
+
+    registry.registerResource('y', { source: {}, width: 1, height: 1 });
+    await registry.load('y');
+    assert.throws(
+      () => registry.release('y'),
+      (err) => err && err.name === 'ImageRegistryError'
+        && err.code === 'ERR_AIR_TEXTURE_RELEASE_FAILED'
+        && err.cause === thrownValue,
+    );
+  }
+});
