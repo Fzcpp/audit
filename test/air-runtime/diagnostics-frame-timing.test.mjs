@@ -31,20 +31,35 @@ test('non-monotonic clock: negative delta clamps to 0, never negative ms, never 
   assert.equal(validateDiagnosticsSnapshot(c.snapshot()).ok, true);
 });
 
-test('throwing clock: begin/end survive, frameMs stays null (unmeasured), no throw escapes', () => {
+test('throwing clock: beginFrame/endFrame fail closed with DIAGNOSTICS_CLOCK_FAILED and cause, never fabricating 0', () => {
+  const boom = new Error('clock exploded');
   const c = createDiagnosticsCollector({
     now: () => {
-      throw new Error('clock exploded');
+      throw boom;
     },
   });
-  assert.doesNotThrow(() => {
-    c.beginFrame();
-    c.endFrame({ layoutMs: 1 });
+  assert.throws(
+    () => c.beginFrame(),
+    (err) => err.name === 'DiagnosticsError' && err.code === 'DIAGNOSTICS_CLOCK_FAILED' && err.cause === boom,
+  );
+  assert.equal(c.snapshot().frameInFlight, false);
+
+  let t = 10;
+  const c2 = createDiagnosticsCollector({
+    now: () => {
+      if (t === 10) return 10;
+      throw boom;
+    },
   });
-  const snap = c.snapshot();
+  c2.beginFrame();
+  t = 20;
+  assert.throws(
+    () => c2.endFrame({ layoutMs: 1 }),
+    (err) => err.name === 'DiagnosticsError' && err.code === 'DIAGNOSTICS_CLOCK_FAILED' && err.cause === boom,
+  );
+  const snap = c2.snapshot();
   assert.equal(snap.lastFrame.frameMs, null, 'throwing clock must not fabricate 0');
-  assert.equal(snap.lastFrame.layoutMs, 1);
-  assert.equal(validateDiagnosticsSnapshot(snap).ok, true);
+  assert.equal(snap.frameCount, 0);
 });
 
 test('non-finite / NaN clock readings yield null frameMs, not NaN', () => {
@@ -78,26 +93,32 @@ test('NaN/negative/Infinity timing inputs never propagate into lastFrame or timi
   assert.equal(c.snapshot().layoutCount, 0);
 });
 
-test('throwing getters on stats object cannot leak NaN/negative or throw out of endFrame', () => {
+test('throwing getters on stats object fail closed with typed error and never leak defaults', () => {
+  const boom = new Error('nope');
   const hostile = {};
   Object.defineProperty(hostile, 'frameMs', {
     enumerable: true,
     get() {
-      throw new Error('nope');
+      throw boom;
     },
   });
   Object.defineProperty(hostile, 'instanceCount', {
     enumerable: true,
     get() {
-      throw new Error('nope');
+      throw boom;
     },
   });
   const c = createDiagnosticsCollector();
   c.beginFrame();
-  assert.doesNotThrow(() => c.endFrame(hostile));
-  const lf = c.snapshot().lastFrame;
-  assert.equal(lf.frameMs, null);
-  assert.equal(lf.instanceCount, 0);
+  assert.throws(
+    () => c.endFrame(hostile),
+    (err) => err.name === 'DiagnosticsError' && err.code === 'DIAGNOSTICS_STATS_READ_FAILED' && err.cause === boom,
+  );
+  assert.equal(c.snapshot().frameCount, 0);
+  assert.equal(c.snapshot().lastFrame.instanceCount, 0);
+  assert.equal(c.snapshot().frameInFlight, true, 'failed endFrame leaves frame open for explicit abort');
+  c.abortFrame();
+  assert.equal(c.snapshot().frameInFlight, false);
   assert.equal(validateDiagnosticsSnapshot(c.snapshot()).ok, true);
 });
 
