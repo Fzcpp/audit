@@ -9,6 +9,17 @@
  * listeners run before the target (phase 1) and window bubble listeners run
  * after the target (phase 3), honoring stopPropagation and event.bubbles.
  * This module also filters its own listener delivery by capture phase.
+ *
+ * Error handling (ADR-037): exceptions from constructors, property installs,
+ * listener abort cleanup and injected event setters propagate (no swallow
+ * catches or fallback legs). Listener exceptions follow the documented
+ * channel: when `options.onListenerError` is provided it is invoked
+ * synchronously with `(err, event)` (host follow-up replay for tracked slots
+ * stays as described below; if `onListenerError` itself throws, that error
+ * propagates). Without `onListenerError`, a throwing listener aborts the
+ * dispatch loop and throws a typed `Error` with `code = 'EVENT_LISTENER_ERROR'`
+ * and `cause` set to the original exception; dispatch state is always
+ * restored in `finally` blocks.
  */
 import {
   VEvent,
@@ -48,8 +59,8 @@ function readEventInit(init) {
 
 // Dictionary reads follow the existing VEvent convention: a present member
 // is coerced with Number(...), non-finite values collapse to 0, an absent
-// member stays undefined so callers can apply fallback chains, and a
-// throwing getter propagates out of the constructor untouched.
+// member stays undefined so callers can apply WebIDL default-value chains,
+// and a throwing getter propagates out of the constructor untouched.
 function providedNumber(options, key) {
   const value = options[key];
   if (value === undefined) return undefined;
@@ -83,12 +94,7 @@ const READ_ONLY_FIELD_DESCRIPTOR = {
 
 function defineReadOnlyField(target, key, value) {
   READ_ONLY_FIELD_DESCRIPTOR.value = value;
-  try {
-    Object.defineProperty(target, key, READ_ONLY_FIELD_DESCRIPTOR);
-  } catch {
-    // A constructed instance is always a fresh object; this only guards a
-    // hostile Proxy `this` from a subclassed construction path.
-  }
+  Object.defineProperty(target, key, READ_ONLY_FIELD_DESCRIPTOR);
 }
 
 const KEY_CODE_BY_KEY = Object.freeze({
@@ -331,14 +337,6 @@ export class VPointerEvent extends VMouseEvent {
   }
 }
 
-function safeSet(target, key, value) {
-  try {
-    target[key] = value;
-  } catch {
-    // Injected event objects may expose read-only target/currentTarget fields.
-  }
-}
-
 /**
  * Window on* IDL handler properties. The virtual window is a plain object
  * (not a VWindow prototype instance), so each on<type> accessor is installed
@@ -419,11 +417,15 @@ function installWindowEventHandlerProperties(target, hostReplay) {
       // A pre-seeded plain data value (for example `onerror`) keeps firing
       // from the table now that the accessor owns the slot.
       if (initialKnown && initial != null) {
-        try { setEventHandler(target, type, initial); } catch { /* ignore */ }
+        setEventHandler(target, type, initial);
       }
-      return true;
-    } catch {
-      return false;
+    } catch (err) {
+      const error = new TypeError(
+        `Failed to install window event handler property ${prop}`,
+        { cause: err },
+      );
+      error.code = 'WINDOW_EVENT_HANDLER_INSTALL_FAILED';
+      throw error;
     }
   };
   for (const type of WINDOW_EVENT_HANDLER_TYPES) {
@@ -497,13 +499,11 @@ function makeHostReplayEntry(type, state, hostReplay, getSlot, runSlot) {
 // except host 'error' where the slot never ran from the table.
 function scheduleHostReplayExpiry(entry, hostReplay, type) {
   entry.state.expired = false;
-  try {
-    queueMicrotask(() => {
-      if (entry.state.consumed) return;
-      entry.state.expired = true;
-      if (hostReplay.get(type) === entry) hostReplay.delete(type);
-    });
-  } catch { /* ignore: the entry still drops on call/reassignment/dispatch */ }
+  queueMicrotask(() => {
+    if (entry.state.consumed) return;
+    entry.state.expired = true;
+    if (hostReplay.get(type) === entry) hostReplay.delete(type);
+  });
 }
 
 // Matches the stack frame of air-web-boot/boot.mjs notifyInitialResize(),
@@ -512,12 +512,8 @@ const INITIAL_RESIZE_FRAME_PATTERN = /^[ \t]*at[ \t]+(?:Object\.)?notifyInitialR
 
 function isInitialResizeDirectCall(event) {
   if (!event || event.type !== 'resize') return false;
-  try {
-    const stack = new Error().stack;
-    return typeof stack === 'string' && INITIAL_RESIZE_FRAME_PATTERN.test(stack);
-  } catch {
-    return false;
-  }
+  const stack = new Error().stack;
+  return typeof stack === 'string' && INITIAL_RESIZE_FRAME_PATTERN.test(stack);
 }
 
 /**
@@ -571,9 +567,9 @@ export function bindWindowEventTarget(target, options = {}) {
     // finishRun, boot.mjs notifyInitialResize) follows up with
     // win.on<type>.call(win, event) right after, and without this entry that
     // follow-up would re-invoke a slot that already ran from the table.
-    // Public entries are marked reported: a throwing slot already went to
-    // onListenerError synchronously, so their stand-in only suppresses the
-    // duplicate call and never replays the error.
+    // Public entries are marked reported when onListenerError handles the
+    // error synchronously; without onListenerError, listener errors throw
+    // out of dispatch and the dispatch loop stops at the throw.
     const trackPublicLifecycle = !trackLifecycle
       && phase === EVENT_PHASE.AT_TARGET
       && HOST_TABLE_LIFECYCLE_TYPES.has(event.type);
@@ -603,9 +599,9 @@ export function bindWindowEventTarget(target, options = {}) {
     let compactionNeeded = false;
     const prevCurrent = event.currentTarget;
     const prevPhase = event.eventPhase;
-    safeSet(event, 'currentTarget', target);
-    safeSet(event, 'eventPhase', phase);
     try {
+      event.currentTarget = target;
+      event.eventPhase = phase;
       for (let ri = 0; ri < snapshotBound; ri += 1) {
         const rec = snapshot[ri];
         if (!rec || rec.removed) continue;
@@ -631,7 +627,7 @@ export function bindWindowEventTarget(target, options = {}) {
           rec.removed = true;
           compactionNeeded = true;
           if (rec.abortHandler && rec.signal && typeof rec.signal.removeEventListener === 'function') {
-            try { rec.signal.removeEventListener('abort', rec.abortHandler); } catch { /* ignore */ }
+            rec.signal.removeEventListener('abort', rec.abortHandler);
           }
           rec.signal = null;
           rec.abortHandler = null;
@@ -646,30 +642,38 @@ export function bindWindowEventTarget(target, options = {}) {
           if (!replay) replay = new Map();
           replay.set(event.type, { threw: false, error: undefined, event, reported: false });
         }
-        safeSet(event, '_inPassive', rec.passive);
+        event._inPassive = rec.passive;
         try {
           callListener(rec, event, target);
         } catch (err) {
           if (tracked) {
             if (!replay) replay = new Map();
             replay.set(event.type, { threw: true, error: err, event });
-          } else if (trackedPublic) {
-            if (!replay) replay = new Map();
-            replay.set(event.type, { threw: true, error: err, event, reported: true });
-            if (onListenerError) {
-              try { onListenerError(err, event); } catch { /* ignore */ }
-            }
           } else if (onListenerError) {
-            try { onListenerError(err, event); } catch { /* ignore */ }
+            if (trackedPublic) {
+              if (!replay) replay = new Map();
+              replay.set(event.type, { threw: true, error: err, event, reported: true });
+            }
+            onListenerError(err, event);
+          } else {
+            const failure = new Error(
+              `Window event listener for "${event.type}" failed: ${err && err.message !== undefined ? err.message : String(err)}`,
+              { cause: err },
+            );
+            failure.code = 'EVENT_LISTENER_ERROR';
+            throw failure;
           }
         } finally {
-          safeSet(event, '_inPassive', false);
+          event._inPassive = false;
         }
         if (event._stopImmediate) break;
       }
     } finally {
-      safeSet(event, 'currentTarget', prevCurrent === undefined ? null : prevCurrent);
-      safeSet(event, 'eventPhase', typeof prevPhase === 'number' ? prevPhase : EVENT_PHASE.NONE);
+      try {
+        event.currentTarget = prevCurrent === undefined ? null : prevCurrent;
+      } finally {
+        event.eventPhase = typeof prevPhase === 'number' ? prevPhase : EVENT_PHASE.NONE;
+      }
       // Compact the map's current list in place instead of writing back a
       // filtered copy of the list captured at dispatch entry: a nested
       // dispatch of the same type may have replaced the map entry, and a
@@ -746,14 +750,17 @@ export function bindWindowEventTarget(target, options = {}) {
     // Only the dispatched type's pending stand-in is superseded; other
     // types keep theirs for an outer host follow-up still in flight.
     hostReplay.delete(event.type);
-    safeSet(event, '_inDispatch', true);
-    safeSet(event, 'target', target);
     try {
+      event._inDispatch = true;
+      event.target = target;
       runListeners(event, EVENT_PHASE.AT_TARGET, hostFollowup);
     } finally {
-      safeSet(event, 'currentTarget', null);
-      safeSet(event, 'eventPhase', EVENT_PHASE.NONE);
-      safeSet(event, '_inDispatch', false);
+      try {
+        event.currentTarget = null;
+        event.eventPhase = EVENT_PHASE.NONE;
+      } finally {
+        event._inDispatch = false;
+      }
     }
     return !event.defaultPrevented;
   }
@@ -813,9 +820,9 @@ export function bindWindowEventTarget(target, options = {}) {
     if (event._inDispatch) {
       throw new TypeError('event is already being dispatched');
     }
-    safeSet(event, '_inDispatch', true);
-    safeSet(event, 'target', documentTarget);
     try {
+      event._inDispatch = true;
+      event.target = documentTarget;
       if (!event._stop) runListeners(event, EVENT_PHASE.CAPTURING_PHASE);
       if (!event._stop) {
         // The inner target dispatch owns _inDispatch during the target phase
@@ -823,18 +830,18 @@ export function bindWindowEventTarget(target, options = {}) {
         // just for that call and restore it for the window bubble phase. This
         // keeps _inDispatch true throughout window capture/target/bubble while
         // letting the target dispatch run normally.
-        safeSet(event, '_inDispatch', false);
+        event._inDispatch = false;
         try {
           if (typeof dispatchTarget === 'function') dispatchTarget(event);
           else if (documentTarget && typeof documentTarget.dispatchEvent === 'function') documentTarget.dispatchEvent(event);
         } finally {
-          safeSet(event, '_inDispatch', true);
+          event._inDispatch = true;
         }
       }
       if (event.bubbles && !event._stop) runListeners(event, EVENT_PHASE.BUBBLING_PHASE);
       return !event.defaultPrevented;
     } finally {
-      safeSet(event, '_inDispatch', false);
+      event._inDispatch = false;
     }
   }
 

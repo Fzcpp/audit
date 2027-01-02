@@ -593,7 +593,7 @@ test('returned host helper: same-event follow-up is a no-op and the getter then 
   assert.equal(calls, 2, 'unrelated-event call runs the current slot');
 });
 
-test('returned host helper: throwing slot replays its error once to the same-event follow-up, never to onListenerError', () => {
+test('returned host helper: throwing slot with host onListenerError hook replays its error once to the same-event follow-up, never to onListenerError', () => {
   const listenerErrors = [];
   const win = {};
   const api = bindWindowEventTarget(win, {
@@ -830,7 +830,7 @@ test('host follow-up stand-in expires after the synchronous window: getter retur
   assert.equal(calls, 2);
 });
 
-test('expired host stand-in does not replay a stale slot error through a saved reference', async () => {
+test('expired host stand-in with host onListenerError hook does not replay a stale slot error through a saved reference', async () => {
   const listenerErrors = [];
   const win = {};
   const api = bindWindowEventTarget(win, {
@@ -874,9 +874,9 @@ test('public dispatch stand-in also expires: getter returns the handler after th
   assert.equal(calls, 1, 'stale public stand-in must not re-run the slot for the dispatched event');
 });
 
-test('consumed stand-in called again via a saved reference does not replay twice', () => {
+test('consumed host stand-in called again via a saved reference does not replay twice (with host onListenerError hook)', () => {
   const win = {};
-  const api = bindWindowEventTarget(win);
+  const api = bindWindowEventTarget(win, { onListenerError: () => {} });
   let calls = 0;
   const handler = () => { calls += 1; throw new Error('once boom'); };
   win.onresize = handler;
