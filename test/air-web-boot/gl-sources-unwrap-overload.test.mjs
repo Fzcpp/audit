@@ -225,19 +225,23 @@ test('M1180: idempotent install called twice does not double-wrap or double-unwr
   assert.equal(backend.calls.getHostCanvas.length, 1, 'backend consulted exactly once for the source');
 });
 
-test('M1180: throwing getHostCanvas is handled without breaking the call', () => {
+test('M1180 ADR-037: throwing getHostCanvas fails closed with typed error and cause (never forwards unverified source)', () => {
   const gl = makeRecordingGl();
   const virtualCanvas = makeVirtualCanvas();
   const backend = makeRecordingBackend({ throwOnGet: true });
   const installed = installGlSourceUnwrap(gl, backend);
   assert.equal(installed.installed, true);
 
-  const result = gl.texSubImage2D(0x0de1, 0, 0, 0, 0x1908, 0x1401, virtualCanvas);
-  assert.equal(result, 'texSubImage2D-result', 'original still invoked despite backend throw');
-  assert.equal(gl.__calls.length, 1);
-  assert.equal(gl.__calls[0].args[6], virtualCanvas, 'source forwarded unchanged when the backend throws');
-  assert.equal(installed.stats.backendErrors >= 1, true, 'backend throw is counted');
+  assert.throws(
+    () => gl.texSubImage2D(0x0de1, 0, 0, 0, 0x1908, 0x1401, virtualCanvas),
+    (err) => err
+      && err.code === 'ERR_GL_SOURCE_BACKEND_FAILED'
+      && err.cause
+      && err.cause.message === 'backend disposed',
+  );
+  assert.equal(gl.__calls.length, 0, 'original upload is never invoked with an unverified source');
   assert.equal(installed.stats.unwrappedSources, 0);
+  assert.equal(backend.calls.getOrCreateHostCanvas.length, 0, 'no mint fallback consulted after backend failure');
 });
 
 test('M1180: wrapper-object source carrying .image virtual canvas unwraps through the inner element', () => {
