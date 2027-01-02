@@ -303,8 +303,19 @@ test('M976: detached and hostile inputs return strings or fail closed with a typ
   assert.equal(s.getPropertyValue(), '');
   assert.equal(s.getPropertyValue(42), '');
   assert.equal(s.getPropertyValue(Symbol('s')), '');
-  assert.equal(s.getPropertyValue(Object.create(null)), '');
-  assert.equal(s.getPropertyValue({ toString() { throw new Error('boom'); } }), '');
+  assert.throws(
+    () => s.getPropertyValue(Object.create(null)),
+    (err) => err && err.name === 'ComputedStyleError'
+      && err.code === 'COMPUTED_STYLE_PROPERTY_NAME_FAILED'
+      && err.cause instanceof TypeError
+      && /Cannot convert object to primitive value/.test(err.cause.message),
+  );
+  assert.throws(
+    () => s.getPropertyValue({ toString() { throw new Error('boom'); } }),
+    (err) => err && err.name === 'ComputedStyleError'
+      && err.code === 'COMPUTED_STYLE_PROPERTY_NAME_FAILED'
+      && err.cause && /boom/.test(err.cause.message),
+  );
   assert.equal(s.getPropertyValue('  --accent  '), '#a6e15c');
 
   // A style object whose readers throw fails closed on the kernel path: the

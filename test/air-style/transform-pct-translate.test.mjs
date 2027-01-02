@@ -145,7 +145,7 @@ test('m922 matrix() parameters stay unitless numbers (no percent translate)', ()
   nearMatrix(resolveTransformPercentMatrix(parsed, 200, 80), [1, 0, 0, 1, 0.5, 0]);
 });
 
-test('m922 resolveTransformPercentMatrix is fail-soft on hostile inputs', () => {
+test('m922 resolveTransformPercentMatrix returns null on malformed shapes and propagates hostile getters', () => {
   assert.equal(resolveTransformPercentMatrix(null, 200, 80), null);
   assert.equal(resolveTransformPercentMatrix(undefined, 200, 80), null);
   assert.equal(resolveTransformPercentMatrix('translateX(50%)', 200, 80), null);
@@ -158,7 +158,10 @@ test('m922 resolveTransformPercentMatrix is fail-soft on hostile inputs', () => 
     get() { throw new Error('boom'); },
   });
   hostile.matrix = [1, 0, 0, 1, 5, 6];
-  assert.equal(resolveTransformPercentMatrix(hostile, 200, 80), null);
+  assert.throws(
+    () => resolveTransformPercentMatrix(hostile, 200, 80),
+    (err) => err instanceof Error && err.message === 'boom',
+  );
   // Non-finite box sizes count as 0, mirroring air-input's % fallback.
   const parsed = parseTransform('translateX(-50%)', { viewport: VP });
   nearMatrix(resolveTransformPercentMatrix(parsed, NaN, undefined), [1, 0, 0, 1, 0, 0]);

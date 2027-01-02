@@ -371,7 +371,15 @@ test('HOSTSESSOPT lazy supplier takeover, switch-back to null/primitive, throwin
       liveMode = 'throwing';
       const throwingLive = queryX(pair.live);
       assert.equal(throwingLive.ok, false, 'throwing supplier fails closed on live host');
-      assert.equal(throwingLive.error.message, 'supplier boom');
+      assert.equal(throwingLive.error.name, 'ComputedStyleError');
+      assert.equal(throwingLive.error.code, 'COMPUTED_STYLE_RESOLVER_SUPPLIER_FAILED');
+      assert.equal(throwingLive.error.message, 'getComputedStyle resolver supplier failed');
+      assert.throws(
+        () => pair.live.host.window.getComputedStyle(pair.live.doc.getElementById('x')),
+        (err) => err && err.name === 'ComputedStyleError'
+          && err.code === 'COMPUTED_STYLE_RESOLVER_SUPPLIER_FAILED'
+          && err.cause && /supplier boom/.test(err.cause.message || ''),
+      );
       assert.equal(pair.live.core.calls.sessionFree, 0, 'host-owned session not released by supplier failure');
       setModes('borrowed');
       assertStepParity('recover after throwing supplier via borrowed view', pair.live, pair.base, queryX, queryX, () => {});

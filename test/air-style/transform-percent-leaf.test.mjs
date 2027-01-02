@@ -314,11 +314,14 @@ test('hand-derived percentage translate resolution on matrix indices (e=out[4], 
     [1, 0, 0, 1, 100, 25],
   );
 
-  // Fail-soft hostile / invalid inputs.
+  // Malformed shapes return null; hostile getters propagate (ADR-037).
   assert.equal(leafMod.resolveTransformPercentMatrix(null, 200, 100), null);
   assert.equal(leafMod.resolveTransformPercentMatrix('translateX(50%)', 200, 100), null);
   assert.equal(leafMod.resolveTransformPercentMatrix([1, 0, 0, 1, NaN, 0], 200, 100), null);
   const hostile = {};
   Object.defineProperty(hostile, 'pctW', { get() { throw new Error('boom'); } });
-  assert.equal(leafMod.resolveTransformPercentMatrix(hostile, 200, 100), null);
+  assert.throws(
+    () => leafMod.resolveTransformPercentMatrix(hostile, 200, 100),
+    (err) => err instanceof Error && err.message === 'boom',
+  );
 });
