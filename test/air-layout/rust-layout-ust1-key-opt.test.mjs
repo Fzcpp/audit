@@ -42,7 +42,7 @@ let baselineSourceCache = null;
 function loadBaselineSource() {
   if (baselineSourceCache !== null) return baselineSourceCache;
   let source = null;
-  for (const ref of ['6c2ca8c5f895e97ccade3c5da071477ea2a5ea52', 'audit-tower-base']) {
+  for (const ref of ['6c2ca8c5f895e97ccade3c5da071477ea2a5ea52', '453bf0b0cb047b4395d35a687e47bc297f0773e2']) {
     try {
       source = execFileSync('git', ['show', `${ref}:src/air-layout/rust-layout.mjs`], {
         cwd: REPO_ROOT,

@@ -43,7 +43,7 @@ const VIEWPORT = Object.freeze({ width: 800, height: 600, dpr: 1 });
 async function loadBaseline() {
   let source;
   try {
-    source = execFileSync('git', ['show', `audit-tower-base:${SOURCE_REL}`], {
+    source = execFileSync('git', ['show', `ad4b7c3fc4f5b3937da85dbcd3581ab0367db982:${SOURCE_REL}`], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],

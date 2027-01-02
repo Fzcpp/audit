@@ -22,7 +22,7 @@ import * as currentEngine from '../../src/air-layout/engine.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
-const BASELINE_REFS = ['audit-tower-base', '6deae6adcfa484ba8c0ab78246a1017804f61d47'];
+const BASELINE_REFS = ['2e60c610ef79a7b326cf4ab9948e376d53b82dfe', '6deae6adcfa484ba8c0ab78246a1017804f61d47'];
 const WASM_BYTES = new Uint8Array(fs.readFileSync(path.join(REPO_ROOT, 'crates/audit-core/dist/audit_core.wasm')));
 
 function withInlineAdapter(fn) {

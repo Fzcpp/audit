@@ -16,7 +16,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 
 function loadBaselineCodec() {
   let source;
-  for (const ref of ['audit-tower-base', 'HEAD']) {
+  for (const ref of ['4f16ed153ee3b1dd972c0133d7fb5ebdb58602cb', 'HEAD']) {
     try {
       source = execFileSync('git', ['show', `${ref}:src/air-contracts/ust1-codec.mjs`], { cwd: ROOT, encoding: 'utf8' });
       break;

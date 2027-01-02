@@ -24,7 +24,7 @@ function loadBaselineModule() {
   if (baselineModulePromise) return baselineModulePromise;
   baselineModulePromise = (async () => {
     let source = null;
-    for (const ref of ['HEAD', 'audit-tower-base']) {
+    for (const ref of ['HEAD', '658389557c96ecadd2150ff2eafeb624d965ec60']) {
       try {
         source = execFileSync('git', ['show', `${ref}:src/air-layout/rust-layout.mjs`], {
           cwd: REPO_ROOT,

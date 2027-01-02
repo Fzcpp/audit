@@ -16,7 +16,7 @@ import * as optimized from '../../src/air-font/text-layout.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
-const BASELINE_REF = 'audit-tower-base:src/air-font/text-layout.mjs';
+const BASELINE_REF = 'c81a1d15b6617b1847d35fb5689dc5777bcee964:src/air-font/text-layout.mjs';
 
 function loadBaseline() {
   let source;

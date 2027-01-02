@@ -29,7 +29,7 @@ before(async () => {
   setValueCoreAdapterProvider(createValueCoreAdapter({ exports: coreExports, memory: coreExports.memory }));
   const selfUrl = pathToFileURL(new URL('../../src/air-assembly/layout-options.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')).href;
   let baseSource = null;
-  for (const ref of ['HEAD:src/air-assembly/layout-options.mjs', 'audit-tower-base:src/air-assembly/layout-options.mjs']) {
+  for (const ref of ['HEAD:src/air-assembly/layout-options.mjs', '4c30ad435531838711893d351997c6d7e7c912d1:src/air-assembly/layout-options.mjs']) {
     try {
       const text = execFileSync('git', ['show', ref], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
       if (text.includes('export function createResolverLayoutHooks')) { baseSource = text; break; }

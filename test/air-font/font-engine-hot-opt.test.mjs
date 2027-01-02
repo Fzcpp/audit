@@ -24,7 +24,7 @@ const enginePath = join(engineDir, 'font-engine.mjs');
 function loadBaseline() {
   let source;
   try {
-    source = execFileSync('git', ['show', 'audit-tower-base:src/air-assembly/font-engine.mjs'], {
+    source = execFileSync('git', ['show', '13b183b4259c24b9fdf574fcc5d744781d02094c:src/air-assembly/font-engine.mjs'], {
       cwd: engineDir,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,

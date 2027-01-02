@@ -46,7 +46,7 @@ function instantiate() {
 }
 
 function loadBaselineModule() {
-  const source = execFileSync('git', ['show', `audit-tower-base:${MODULE_REL}`], {
+  const source = execFileSync('git', ['show', `90d6fc70f17e29d8f8c59a7dc066e84c4682b5e7:${MODULE_REL}`], {
     cwd: WORKTREE_ROOT,
     encoding: 'utf8',
     maxBuffer: 8 * 1024 * 1024,

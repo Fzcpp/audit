@@ -36,7 +36,7 @@ const WASM_PATH = path.join(WORKTREE_ROOT, 'crates/audit-core/dist/audit_core.wa
 const WASM_MODULE = new WebAssembly.Module(new Uint8Array(readFileSync(WASM_PATH)));
 
 function loadBaselineModule() {
-  const source = execFileSync('git', ['show', `audit-tower-base:${BASELINE_REL}`], {
+  const source = execFileSync('git', ['show', `266f9a64610cf5ccf724458e54623f6e80200669:${BASELINE_REL}`], {
     cwd: WORKTREE_ROOT,
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,

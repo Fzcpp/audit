@@ -45,7 +45,7 @@ after(() => {
 });
 
 function loadBaselineBatch() {
-  const srcText = execFileSync('git', ['show', 'audit-tower-base:src/air-render/batch.mjs'], {
+  const srcText = execFileSync('git', ['show', 'f585a50db0665cbccfd695fb478bd11193f24917:src/air-render/batch.mjs'], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,

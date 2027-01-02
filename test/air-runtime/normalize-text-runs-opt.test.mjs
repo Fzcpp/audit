@@ -14,7 +14,7 @@ const SRC_URL = pathToFileURL(path.join(REPO_ROOT, 'src') + path.sep).href;
 
 const baselineSource = execFileSync(
   'git',
-  ['show', 'audit-tower-base:src/air-runtime/render-plan-style.mjs'],
+  ['show', '5b448430b4a9537866cf7b9593303ba36217d587:src/air-runtime/render-plan-style.mjs'],
   { cwd: REPO_ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
 ).replace(/\r\n?/g, '\n');
 
