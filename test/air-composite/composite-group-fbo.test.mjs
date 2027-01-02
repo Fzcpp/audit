@@ -413,22 +413,32 @@ test('group-fbo: missing content drawer fails closed with RenderContractError an
   assert.ok(pipeline.getStats().groupLastError instanceof RenderContractError);
 });
 
-test('group-fbo: errorMode return surfaces ok:false + RenderContractError instead of throwing', () => {
-  const { pipeline } = setup({ errorMode: 'return' });
+test('group-fbo: ADR-037 rejects errorMode return and throws RenderContractError on invalid group blend', () => {
+  assert.throws(
+    () => setup({ errorMode: 'return' }),
+    (err) => {
+      assert.equal(err.name, 'CompositePipelineError');
+      assert.equal(err.code, 'ERR_AIR_COMPOSITE_PIPELINE_INVALID_OPTIONS');
+      assert.match(err.message, /errorMode:'return' is disabled/);
+      return true;
+    },
+  );
+
+  const { pipeline } = setup();
   const { plan, packed } = groupPlan({ mode: 'banana' });
   plan.groups[0].blendMode = 'banana';
   plan.groups[0].mixBlendMode = 'banana';
-  const result = pipeline.applyGroups({
+  assert.throws(() => pipeline.applyGroups({
     viewport: { ...VIEWPORT },
     plan,
     packed,
     groups: plan.groups,
     timestamp: 1,
+  }), (err) => {
+    assert.ok(err instanceof RenderContractError);
+    assert.equal(err.code, 'RENDER_CONTRACT_INVALID');
+    return true;
   });
-  assert.equal(result.ok, false);
-  assert.equal(result.applied, false);
-  assert.equal(result.code, 'RENDER_CONTRACT_INVALID');
-  assert.ok(result.error instanceof RenderContractError);
   assert.equal(pipeline.getStats().groupFailures, 1);
 });
 
@@ -524,9 +534,10 @@ test('group-fbo: a GL that cannot create pool FBOs fails closed at group executi
     if (pipeline) pipeline.dispose();
   }
   assert.ok(error instanceof RenderContractError, 'expected RenderContractError');
-  assert.equal(error.code, 'RENDER_CONTRACT_INVALID');
-  assert.ok(error.errors.some((entry) => entry.field === 'fboPool'));
-  assert.match(error.message, /group FBO/);
+  assert.equal(error.name, 'CompositePipelineError');
+  assert.equal(error.code, 'ERR_AIR_COMPOSITE_PIPELINE_FBO_POOL_REQUIRED');
+  assert.ok(error.errors.some((entry) => entry.field === 'group'));
+  assert.match(error.message, /group FBO pool/);
 });
 
 test('group-fbo: disposed pipeline rejects applyGroups fail-closed', () => {

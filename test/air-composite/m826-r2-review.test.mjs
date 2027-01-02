@@ -204,7 +204,7 @@ test('m826-r2 #4 ctx clip alias: composite(ctx) and present(ctx) honour ctx.clip
     {},
   );
   assert.deepEqual(seen[0].region, [10, 10, 10, 10]);
-  snap1.release();
+  assert.equal(pool.getStats().inUse, 0, 'present releases snap1 lease');
 
   const snap2 = pass.snapshot(
     { plan: { items: [ITEM] }, backdropItems: [{ item: ITEM, itemIndex: 0 }], viewport: VIEWPORT },
@@ -216,7 +216,7 @@ test('m826-r2 #4 ctx clip alias: composite(ctx) and present(ctx) honour ctx.clip
     {},
   );
   assert.deepEqual(seen[0].region, [10, 10, 10, 10]);
-  snap2.release();
+  assert.equal(pool.getStats().inUse, 0, 'present releases snap2 lease');
 
   assert.equal(pool.getStats().inUse, 0);
   assert.equal(env.errors.length, 0);

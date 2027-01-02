@@ -252,7 +252,7 @@ function groupPlan() {
   };
 }
 
-function runTenSegmentSequence(createPipeline) {
+function runTenSegmentSequence(createPipeline, isBaseline = false) {
   const env = createRealGL();
   const { gl, realState, objs, queries } = env;
   const hookLog = [];
@@ -331,22 +331,27 @@ function runTenSegmentSequence(createPipeline) {
 
     if (kind === 'group') {
       const gp = groupPlan();
-      const res = pipeline.applyGroups({
-        plan: gp,
-        groups: gp.groups,
-        viewport: gp.viewport,
-        segmentIndex: seg,
-        drawGroupContent(info) {
-          hookLog.push({ phase: 'drawGroupContent', seg, state: cloneRealState(realState) });
-          info.renderer = null;
-          if (throwSegs.has(seg)) throw new Error(`segment-${seg}-boom`);
-          gl.viewport(50, 60, 70, 80);
-          gl.scissor(51, 61, 62, 63);
-          gl.useProgram(objs.progB);
-          gl.bindFramebuffer(GL.DRAW_FRAMEBUFFER, objs.fbA);
-        },
-      }, { throwOnError: false });
-      outcomes.push({ kind, ok: res.ok, noop: Boolean(res.noop), code: res.code || null });
+      let res;
+      try {
+        res = pipeline.applyGroups({
+          plan: gp,
+          groups: gp.groups,
+          viewport: gp.viewport,
+          segmentIndex: seg,
+          drawGroupContent(info) {
+            hookLog.push({ phase: 'drawGroupContent', seg, state: cloneRealState(realState) });
+            info.renderer = null;
+            if (throwSegs.has(seg)) throw new Error(`segment-${seg}-boom`);
+            gl.viewport(50, 60, 70, 80);
+            gl.scissor(51, 61, 62, 63);
+            gl.useProgram(objs.progB);
+            gl.bindFramebuffer(GL.DRAW_FRAMEBUFFER, objs.fbA);
+          },
+        });
+      } catch (err) {
+        res = { ok: false, code: err.code || 'THROWN' };
+      }
+      outcomes.push({ kind, ok: Boolean(res.ok), noop: Boolean(res.noop), code: res.code || null });
       assert.deepEqual(cloneRealState(realState), preSegState, `segment ${seg} applyGroups restores entry state`);
     } else {
       const ctx = {
@@ -355,13 +360,13 @@ function runTenSegmentSequence(createPipeline) {
       };
       let res;
       try {
-        const snap = pipeline.snapshot(ctx, { throwOnError: false });
+        const snap = pipeline.snapshot(ctx);
         if (snap && typeof snap.present === 'function') {
           hookLog.push({ phase: 'after-snapshot', seg, state: cloneRealState(realState) });
-          res = snap.present(ctx, { throwOnError: false });
-          snap.release();
+          res = snap.present(ctx);
+          if (isBaseline) snap.release();
         } else {
-          res = pipeline.composite(ctx, { throwOnError: false });
+          res = pipeline.composite(ctx);
         }
       } catch (err) {
         res = { ok: false, code: err.code || 'THROWN' };
@@ -378,7 +383,7 @@ function runTenSegmentSequence(createPipeline) {
 
 test('M1074 ten mixed blur/filter/group segments with throws restore realState and hook-observed states identically to pinned baseline', async () => {
   const baselineCreate = await loadBaselineCreate();
-  const base = runTenSegmentSequence(baselineCreate);
+  const base = runTenSegmentSequence(baselineCreate, true);
   const cur = runTenSegmentSequence(createCompositePipeline);
 
   assert.equal(base.hookLog.length > 0, true);
@@ -403,14 +408,27 @@ test('M1074 single-segment snapshot handle is single-shot: second present fails 
     plan: { items: [item] },
     backdropItems: [item],
   };
+  assert.throws(
+    () => {
+      const s = pipeline.snapshot(ctx);
+      try {
+        s.present(ctx, { throwOnError: false });
+      } finally {
+        s.release();
+      }
+    },
+    (err) => err.code === 'ERR_AIR_COMPOSITE_PIPELINE_INVALID_OPTIONS' && err.name === 'CompositePipelineError',
+  );
   const before = cloneRealState(env.realState);
   const snap = pipeline.snapshot(ctx);
   assert.ok(snap && typeof snap.present === 'function');
-  const first = snap.present(ctx, { throwOnError: false });
+  const first = snap.present(ctx);
   assert.equal(first.ok, true);
   const qAfterFirst = env.queries.scissorBox;
-  const second = snap.present(ctx, { throwOnError: false });
-  assert.equal(second.ok, false, 'double present fails closed by contract');
+  assert.throws(
+    () => snap.present(ctx),
+    (err) => err.name === 'CompositePipelineError' && err.code === 'ERR_AIR_COMPOSITE_PIPELINE_FAILED' && /already presented/.test(err.message),
+  );
   assert.equal(env.queries.scissorBox, qAfterFirst, 'rejected second present issues zero snapshot scissor queries');
   assert.deepEqual(cloneRealState(env.realState), before, 'entry GL state preserved');
   pipeline.dispose();

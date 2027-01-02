@@ -185,7 +185,7 @@ function seedHost(env, proxy, fb) {
   gl.scissor(12, 18, 500, 360);
 }
 
-function runSequence(pair, { layers = [], customPool = null, customBlur = undefined, failSeg = -1 } = {}) {
+function runSequence(pair, { layers = [], customPool = null, customBlur = undefined, failSeg = -1, isBaseline = false } = {}) {
   const env = createMockGL({ defaultViewportWidth: 640, defaultViewportHeight: 480 });
   const proxy = installLetterboxProxy(env);
   const hostFb = env.createFramebuffer();
@@ -223,13 +223,13 @@ function runSequence(pair, { layers = [], customPool = null, customBlur = undefi
       plan: { viewport: VP, items: item ? [item] : [] },
     };
     try {
-      const snap = pipeline.snapshot(ctx, { throwOnError: false });
+      const snap = pipeline.snapshot(ctx);
       if (snap && typeof snap.present === 'function') {
-        const res = snap.present(ctx, { throwOnError: false });
-        snap.release();
+        const res = snap.present(ctx);
+        if (isBaseline) snap.release();
         outcomes.push({ kind: item ? 'blur' : 'free', ok: res.ok, code: res.code || null });
       } else {
-        const res = pipeline.composite(ctx, { throwOnError: false });
+        const res = pipeline.composite(ctx);
         outcomes.push({ kind: item ? 'blur' : 'free-fallback', ok: res.ok, code: res.code || null });
       }
     } catch (err) {
@@ -247,19 +247,25 @@ function runSequence(pair, { layers = [], customPool = null, customBlur = undefi
     seedHost(env, proxy, hostFb);
     const pre = snapshotReal(env);
     const gp = groupPlan();
-    const res = pipeline.applyGroups({
-      plan: gp,
-      groups: gp.groups,
-      viewport: gp.viewport,
-      segmentIndex: seg,
-      drawGroupContent() {
-        hookStates.push(snapshotReal(env));
-        env.gl.viewport(7, 8, 90, 60);
-        env.gl.scissor(9, 10, 40, 30);
-        if (seg === failSeg) throw new Error(`group-boom-${seg}`);
-      },
-    }, { throwOnError: false });
-    outcomes.push({ kind: 'group', ok: res.ok, code: res.code || null });
+    let groupOutcome;
+    try {
+      const res = pipeline.applyGroups({
+        plan: gp,
+        groups: gp.groups,
+        viewport: gp.viewport,
+        segmentIndex: seg,
+        drawGroupContent() {
+          hookStates.push(snapshotReal(env));
+          env.gl.viewport(7, 8, 90, 60);
+          env.gl.scissor(9, 10, 40, 30);
+          if (seg === failSeg) throw new Error(`group-boom-${seg}`);
+        },
+      });
+      groupOutcome = { kind: 'group', ok: res.ok, code: res.code || null };
+    } catch (err) {
+      groupOutcome = { kind: 'throw', code: err.code || 'THROWN' };
+    }
+    outcomes.push(groupOutcome);
     hookStates.push(snapshotReal(env));
     assert.deepEqual(snapshotReal(env), pre, `applyGroups ${seg} restores exact entry GL state`);
   }
@@ -329,7 +335,7 @@ test('M1129 nested pass.composite under immediate outer restore drops SCISSOR_BO
   assert.ok(cur.queries <= base.queries, `nested snapshot queries do not increase (${cur.queries} <= ${base.queries})`);
   assert.ok(cur.restoreSetters < base.restoreSetters, `nested restore setters drop strictly (${cur.restoreSetters} < ${base.restoreSetters})`);
 
-  const pipeSeqBase = runSequence(basePair);
+  const pipeSeqBase = runSequence(basePair, { isBaseline: true });
   const pipeSeqCur = runSequence(currentPair());
   assert.deepEqual(pipeSeqCur.finalState, pipeSeqBase.finalState, 'multi-segment + applyGroups final GL state matches BASE_SHA');
   assert.deepEqual(pipeSeqCur.hookStates, pipeSeqBase.hookStates, 'per-segment post states match BASE_SHA');
@@ -380,7 +386,7 @@ test('M1129 custom layers, custom blur, host pool and mid-pass errors keep outer
     { label: 'host-pool', opts: { customPool: hostPoolFactory } },
   ];
   for (const cfg of configs) {
-    const base = runSequence(basePair, cfg.opts);
+    const base = runSequence(basePair, { ...cfg.opts, isBaseline: true });
     const cur = runSequence(curPair, cfg.opts);
     assert.deepEqual(cur.finalState, base.finalState, `${cfg.label}: final GL state equals BASE_SHA`);
     assert.deepEqual(cur.hookStates, base.hookStates, `${cfg.label}: hook states equal BASE_SHA`);

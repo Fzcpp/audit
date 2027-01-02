@@ -598,17 +598,28 @@ test('M1104 fallbacks: partial/untrusted trackers, post-seed method replacements
     assert.deepEqual(c.errors, b.errors);
   }
 
-  // Untracked context with no getParameter: restoreGLState replays and matches BASE_SHA.
+  // ADR-037: seeding a fresh context without getParameter fails closed with a typed error.
+  assert.throws(() => {
+    const bare = createEnv();
+    delete bare.gl.getParameter;
+    trackerMod.snapshotTrackedGLState(bare.gl);
+  }, (err) => err.code === 'GLTRACKER_GET_PARAMETER_MISSING');
+
+  // Once seeded, losing getParameter makes the tracker untrusted: restoreGLState replays and matches BASE_SHA.
   const runNoQuery = (fn) => {
     const ctx = createEnv();
     seedHostState(ctx);
-    delete ctx.gl.getParameter;
     const saved = trackerMod.snapshotTrackedGLState(ctx.gl);
+    delete ctx.gl.getParameter;
     ctx.env.clearCalls();
     fn(ctx.gl, saved);
     return { real: cloneRealState(ctx), counts: countMethods(ctx.env.calls) };
   };
-  assert.deepEqual(runNoQuery(cur.__restoreGLState), runNoQuery(base.__restoreGLState), 'no-getParameter context parity');
+  const curNoQuery = runNoQuery(cur.__restoreGLState);
+  const baseNoQuery = runNoQuery(base.__restoreGLState);
+  assert.deepEqual(curNoQuery.real, baseNoQuery.real, 'no-getParameter context state parity');
+  assert.equal(curNoQuery.counts.getParameter || 0, 0, 'no-getParameter restore issues zero getParameter');
+  assert.deepEqual(curNoQuery.counts, baseNoQuery.counts, 'no-getParameter restore replays like BASE_SHA');
 });
 
 test('M1104 restore exceptions: throwing bindFramebuffer/useProgram does not corrupt tracker state across subsequent calls', async () => {

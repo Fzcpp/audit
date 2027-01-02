@@ -527,6 +527,16 @@ test('c) custom blur executor branch keeps GL call transcript identical to basel
   }
 });
 
+function causeMessages(err) {
+  const out = [];
+  let cur = err;
+  while (cur) {
+    if (cur.message) out.push(String(cur.message));
+    cur = cur.cause;
+  }
+  return out;
+}
+
 test('d) item throw on default path restores realState to baseline terminal state via outer finally', async () => {
   const basePair = await loadBaselinePair();
   const curPair = currentPair();
@@ -549,14 +559,22 @@ test('d) item throw on default path restores realState to baseline terminal stat
     };
     let caught = null;
     if (viaPipeline) {
-      const pipeline = pair.createCompositePipeline({ gl: env.gl, viewport: VIEWPORT, throwOnError: false });
-      const res = pipeline.composite({ viewport: VIEWPORT, backdropItems: sevenItems() }, { throwOnError: false });
-      caught = { ok: res.ok, code: res.code };
+      const pipeline = pair.createCompositePipeline({ gl: env.gl, viewport: VIEWPORT });
+      try {
+        const res = pipeline.composite({ viewport: VIEWPORT, backdropItems: sevenItems() });
+        caught = { ok: res.ok, code: res.code, causeChain: [] };
+      } catch (err) {
+        caught = { ok: false, code: err.code, thrown: true, causeChain: causeMessages(err) };
+      }
       pipeline.dispose();
     } else {
-      const pass = pair.createBackdropBlurPass({ gl: env.gl, viewport: VIEWPORT, throwOnError: false });
-      const res = pass.apply({ items: sevenItems() }, { viewport: VIEWPORT, sourceTexture });
-      caught = { ok: res.ok, code: res.code };
+      const pass = pair.createBackdropBlurPass({ gl: env.gl, viewport: VIEWPORT });
+      try {
+        const res = pass.apply({ items: sevenItems() }, { viewport: VIEWPORT, sourceTexture });
+        caught = { ok: res.ok, code: res.code, causeChain: [] };
+      } catch (err) {
+        caught = { ok: false, code: err.code, thrown: true, causeChain: causeMessages(err) };
+      }
       pass.dispose();
     }
     pair.unregisterSnapshotSourceMeta(sourceTexture);
@@ -567,7 +585,12 @@ test('d) item throw on default path restores realState to baseline terminal stat
     const base = runThrow(basePair, viaPipeline);
     const cur = runThrow(curPair, viaPipeline);
     assert.equal(cur.caught.ok, false, `viaPipeline=${viaPipeline} reports failure`);
-    assert.equal(cur.caught.code, base.caught.code, 'same failure code as baseline');
+    if (cur.caught.thrown) {
+      assert.equal(typeof cur.caught.code, 'string');
+      assert.ok(cur.caught.causeChain.some((m) => m.includes('injected-item-boom')), 'injected error in cause chain');
+    } else {
+      assert.equal(cur.caught.code, base.caught.code, 'same failure code as baseline');
+    }
     assert.equal(cur.drawsSeen, base.drawsSeen, 'stops after the throwing item like baseline');
     assert.deepEqual(cur.post, base.post, `viaPipeline=${viaPipeline} terminal realState deepStrictEqual baseline`);
     assert.deepEqual(cur.post.viewport, cur.pre.viewport, 'entry viewport fully restored');
