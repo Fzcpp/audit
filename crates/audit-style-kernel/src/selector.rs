@@ -468,7 +468,7 @@ impl BucketIndex {
     /// may match `node_index`, in rule order.
     fn matching(&self, table: &RuleTable, tree: &Tree, node_index: u32, env: &MediaEnv) -> Vec<(u32, Spec)> {
         let candidates = self.candidates(tree, node_index);
-        let mut out: Vec<(u32, Spec)> = Vec::new();
+        let mut out: Vec<(u32, Spec)> = Vec::with_capacity(8);
         let mut current_rule: Option<u32> = None;
         let mut best: Option<Spec> = None;
         for entry_id in candidates {
@@ -593,21 +593,35 @@ pub fn node_id(tree: &Tree, node_index: u32) -> Option<String> {
     node.attr("id").map(|s| s.to_string())
 }
 
-pub fn get_attribute(tree: &Tree, node_index: u32, name: &str) -> Option<String> {
+fn get_attribute_ref<'a>(tree: &'a Tree, node_index: u32, name: &str) -> Option<&'a str> {
     let node = &tree.nodes[node_index as usize];
     if let Some(v) = node.attr(name) {
-        return Some(v.to_string());
+        return Some(v);
+    }
+    if name.is_ascii() {
+        if name.eq_ignore_ascii_case("class") && !node.class_raw.is_empty() {
+            return Some(node.class_raw.as_str());
+        }
+        if name.eq_ignore_ascii_case("id") && !node.id.is_empty() {
+            return Some(node.id.as_str());
+        }
+        return None;
     }
     let lower = name.to_lowercase();
     if lower == "class" && !node.class_raw.is_empty() {
-        return Some(node.class_raw.clone());
+        return Some(node.class_raw.as_str());
     }
     if lower == "id" && !node.id.is_empty() {
-        return Some(node.id.clone());
+        return Some(node.id.as_str());
     }
     None
 }
 
+pub fn get_attribute(tree: &Tree, node_index: u32, name: &str) -> Option<String> {
+    get_attribute_ref(tree, node_index, name).map(|s| s.to_string())
+}
+
+#[cfg(test)]
 fn ascii_lower(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c })
@@ -619,35 +633,100 @@ fn has_class_token(tree: &Tree, node_index: u32, token: &str) -> bool {
     node.classes.iter().any(|c| c == token)
 }
 
+fn ci_prefix(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .map(|bytes| bytes.eq_ignore_ascii_case(prefix.as_bytes()))
+        .unwrap_or(false)
+}
+
+fn ci_suffix(s: &str, suffix: &str) -> bool {
+    if suffix.len() > s.len() {
+        return false;
+    }
+    s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn ci_contains(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 fn match_attribute(tree: &Tree, node_index: u32, name: &str, op: u8, value: Option<&str>, case_insensitive: bool) -> bool {
-    let val = match get_attribute(tree, node_index, name) {
+    let val = match get_attribute_ref(tree, node_index, name) {
         Some(v) => v,
         None => return false,
     };
     if op == 0 {
         return true;
     }
-    let target = match value {
-        Some(v) => v.to_string(),
+    let b = match value {
+        Some(v) => v,
         None => return false,
     };
-    let (a, b) = if case_insensitive {
-        (ascii_lower(&val), ascii_lower(&target))
-    } else {
-        (val, target)
-    };
     match op {
-        1 => a == b,
+        1 => {
+            if case_insensitive {
+                val.eq_ignore_ascii_case(b)
+            } else {
+                val == b
+            }
+        }
         2 => {
             if b.is_empty() || b.chars().any(is_css_ws_char) {
                 return false;
             }
-            a.split(is_css_ws_char).any(|part| part == b)
+            if case_insensitive {
+                val.split(is_css_ws_char).any(|part| part.eq_ignore_ascii_case(b))
+            } else {
+                val.split(is_css_ws_char).any(|part| part == b)
+            }
         }
-        3 => a == b || (!b.is_empty() && a.starts_with(&format!("{b}-"))),
-        4 => !b.is_empty() && a.starts_with(&b),
-        5 => !b.is_empty() && a.ends_with(&b),
-        6 => !b.is_empty() && a.contains(&b),
+        3 => {
+            let eq = if case_insensitive {
+                val.eq_ignore_ascii_case(b)
+            } else {
+                val == b
+            };
+            if eq {
+                true
+            } else if case_insensitive {
+                !b.is_empty() && ci_prefix(val, b) && val.as_bytes().get(b.len()) == Some(&b'-')
+            } else {
+                !b.is_empty()
+                    && val.as_bytes().starts_with(b.as_bytes())
+                    && val.as_bytes().get(b.len()) == Some(&b'-')
+            }
+        }
+        4 => {
+            !b.is_empty()
+                && if case_insensitive {
+                    ci_prefix(val, b)
+                } else {
+                    val.starts_with(b)
+                }
+        }
+        5 => {
+            !b.is_empty()
+                && if case_insensitive {
+                    ci_suffix(val, b)
+                } else {
+                    val.ends_with(b)
+                }
+        }
+        6 => {
+            !b.is_empty()
+                && if case_insensitive {
+                    ci_contains(val, b)
+                } else {
+                    val.contains(b)
+                }
+        }
         _ => false,
     }
 }
@@ -2248,5 +2327,272 @@ mod tests {
         apr1.extend_from_slice(&1u32.to_le_bytes());
         apr1.extend_from_slice(&rule);
         assert_eq!(decode_apr1(&apr1).unwrap_err().code(), crate::apr1::ERR_BAD_VALUE);
+    }
+
+    fn ref_get_attribute_old(tree: &Tree, node_index: u32, name: &str) -> Option<String> {
+        let node = &tree.nodes[node_index as usize];
+        if let Some(v) = node.attr(name) {
+            return Some(v.to_string());
+        }
+        let lower = name.to_lowercase();
+        if lower == "class" && !node.class_raw.is_empty() {
+            return Some(node.class_raw.clone());
+        }
+        if lower == "id" && !node.id.is_empty() {
+            return Some(node.id.clone());
+        }
+        None
+    }
+
+    fn ref_match_attribute_old(
+        val: Option<&str>,
+        op: u8,
+        value: Option<&str>,
+        case_insensitive: bool,
+    ) -> bool {
+        let val = match val {
+            Some(v) => v.to_string(),
+            None => return false,
+        };
+        if op == 0 {
+            return true;
+        }
+        let target = match value {
+            Some(v) => v.to_string(),
+            None => return false,
+        };
+        let (a, b) = if case_insensitive {
+            (ascii_lower(&val), ascii_lower(&target))
+        } else {
+            (val, target)
+        };
+        match op {
+            1 => a == b,
+            2 => {
+                if b.is_empty() || b.chars().any(is_css_ws_char) {
+                    return false;
+                }
+                a.split(is_css_ws_char).any(|part| part == b)
+            }
+            3 => a == b || (!b.is_empty() && a.starts_with(&format!("{b}-"))),
+            4 => !b.is_empty() && a.starts_with(&b),
+            5 => !b.is_empty() && a.ends_with(&b),
+            6 => !b.is_empty() && a.contains(&b),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn get_attribute_ref_matches_baseline_get_attribute() {
+        let nodes = vec![
+            (-1, KIND_DOCUMENT, 0, 0, "#document", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "div", "node-id-1", "foo bar", vec![
+                ("data-Foo", "MixedCase Value"),
+                ("DATA-EMPTY", ""),
+            ], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "span", "", "", vec![
+                ("CLASS", "from-attr-class"),
+            ], vec![]),
+        ];
+        let bytes = encode_tree_for_test(1280.0, 800.0, 16.0, &nodes);
+        let tree = decode_tree(&bytes).unwrap();
+        let names = [
+            "data-Foo", "DATA-FOO", "data-foo", "data-foo-missing", "CLASS", "class", "Class",
+            "cLaSs", "Id", "ID", "id", "iD", "Klass", "KLASS", "cläss", "ＣＬＡＳＳ", "", "DATA-EMPTY",
+        ];
+        for node_index in 0..tree.nodes.len() as u32 {
+            for name in names {
+                assert_eq!(
+                    get_attribute_ref(&tree, node_index, name),
+                    ref_get_attribute_old(&tree, node_index, name).as_deref(),
+                    "get_attribute_ref node={node_index} name={name}"
+                );
+                assert_eq!(
+                    get_attribute(&tree, node_index, name),
+                    ref_get_attribute_old(&tree, node_index, name),
+                    "get_attribute public node={node_index} name={name}"
+                );
+            }
+        }
+
+        let mut kelvin_tree = tree.clone();
+        kelvin_tree.nodes[1].class_raw.clear();
+        kelvin_tree.nodes[1].attrs.push(("KLASS".to_string(), "kelvin".to_string()));
+        for name in ["Klass", "KLASS", "class", "CLASS"] {
+            assert_eq!(
+                get_attribute_ref(&kelvin_tree, 1, name),
+                ref_get_attribute_old(&kelvin_tree, 1, name).as_deref()
+            );
+        }
+    }
+
+    #[test]
+    fn match_attribute_zero_alloc_matches_baseline_20000_cases() {
+        let pool: Vec<&str> = vec![
+            "",
+            "a",
+            "A",
+            "-",
+            "--",
+            "a-b",
+            "a-b-c",
+            "A-B-C",
+            "a-",
+            "-a",
+            "é",
+            "É",
+            "ß",
+            "K",
+            "ſ",
+            "中文",
+            "😀",
+            "😀abc",
+            "abc😀",
+            "a\u{00e9}b",
+            "\u{00e9}abc",
+            "abc\u{00e9}",
+            "İ",
+            "ı",
+            "𠀀",
+            "a𠀀b",
+            " lead",
+            "trail ",
+            " lead trail ",
+            "a b c",
+            "A B C",
+            "foo\tbar\nbaz\x0cqux\rquux",
+            "  double  space  ",
+            "Foo Bar-Baz",
+            "FOO BAR-BAZ",
+            "foo bar-baz",
+            "MixedCase",
+            "mixedcase",
+            "MIXEDCASE",
+            "primary-nav",
+            "PRIMARY-NAV",
+            "primary",
+            "Primary-",
+            "en-US",
+            "EN-us",
+            "en",
+            "enus",
+            "é", // combining accent sequence
+            "e\u{301}-x",
+            "中文-测试",
+            "中文",
+            "😀-😀",
+            "😀😀",
+            "ſ-foo",
+            "K-foo",
+            "K",
+            "k",
+            "K",
+            "ß-straße",
+            "STRASSE",
+            "straße",
+        ];
+
+        let names = ["data-test", "CLASS", "Id", "data-Foo", "Klass", "missing-attr"];
+        let mut seed: u64 = 0x9e3779b97f4a7c15;
+
+        // Build a 1-element tree we can mutate in place for each of the 20,000 tuples.
+        let init_nodes = vec![(-1, KIND_DOCUMENT, 0, 0, "#document", "", "", vec![], vec![])];
+        let bytes = encode_tree_for_test(1280.0, 800.0, 16.0, &init_nodes);
+        let mut tree = decode_tree(&bytes).unwrap();
+        assert_eq!(tree.nodes.len(), 1);
+        tree.nodes[0].kind = KIND_ELEMENT;
+        tree.nodes[0].tag = "div".to_string();
+
+        let mut next_rand = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        // Directed non-ASCII mid-char byte boundary checks plus random fuzzing.
+        let mut cases: Vec<(Option<&str>, u8, Option<&str>, bool)> = Vec::new();
+        let boundary_vals = ["😀ABC", "中文abc", "éabc", "abc😀", "abc中文", "é-foo", "😀-foo", "ſuffix", "Kelvin"];
+        let boundary_prefixes = ["é", "中", "😀", "ab", "AB", "😀A", "文a", "-foo"];
+        for &v in &boundary_vals {
+            for &b in &boundary_prefixes {
+                for op in [1u8, 2, 3, 4, 5, 6] {
+                    for ci in [false, true] {
+                        cases.push((Some(v), op, Some(b), ci));
+                    }
+                }
+            }
+        }
+
+        while cases.len() < 20_000 {
+            let r = next_rand();
+            let val = if r & 7 == 0 {
+                None
+            } else {
+                Some(pool[((r >> 3) as usize) % pool.len()])
+            };
+            let op = ((r >> 12) % 9) as u8; // 0..=8
+            let value = if r & (1 << 20) != 0 && (r & 3) == 0 {
+                None
+            } else {
+                Some(pool[((r >> 24) as usize) % pool.len()])
+            };
+            let ci = (r & (1 << 33)) != 0;
+            cases.push((val, op, value, ci));
+        }
+        assert_eq!(cases.len(), 20_000);
+
+        for (i, &(val, op, value, ci)) in cases.iter().enumerate() {
+            let name = names[i % names.len()];
+            let node = &mut tree.nodes[0];
+            node.attrs.clear();
+            node.class_raw.clear();
+            node.id.clear();
+            match (name, val) {
+                ("CLASS", Some(v)) => {
+                    // Half the time present via attrs (matched by node.attr), half via class_raw fallback.
+                    if i % 2 == 0 {
+                        node.attrs.push(("class".to_string(), v.to_string()));
+                    } else {
+                        node.class_raw = v.to_string();
+                    }
+                }
+                ("Id", Some(v)) => {
+                    if i % 2 == 0 {
+                        node.attrs.push(("id".to_string(), v.to_string()));
+                    } else {
+                        node.id = v.to_string();
+                    }
+                }
+                ("CLASS", None) | ("Id", None) => {}
+                (_, Some(v)) => {
+                    node.attrs.push((name.to_string(), v.to_string()));
+                    // Also populate class_raw/id on a subset to verify attr lookup precedence.
+                    if i % 5 == 0 {
+                        node.class_raw = "other-class".to_string();
+                        node.id = "other-id".to_string();
+                    }
+                }
+                (_, None) => {}
+            }
+
+            let expected = ref_match_attribute_old(
+                ref_get_attribute_old(&tree, 0, name).as_deref(),
+                op,
+                value,
+                ci,
+            );
+            let actual = match_attribute(&tree, 0, name, op, value, ci);
+            assert_eq!(
+                actual, expected,
+                "case {i}: name={name:?} val={val:?} op={op} value={value:?} ci={ci}"
+            );
+            let ref_val = get_attribute_ref(&tree, 0, name);
+            assert_eq!(
+                ref_val,
+                ref_get_attribute_old(&tree, 0, name).as_deref(),
+                "get_attribute_ref mismatch at case {i}"
+            );
+        }
     }
 }
