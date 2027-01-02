@@ -802,18 +802,28 @@ function transformProxyInstalled(gl, field) {
 
 function makeTrackedMutator(gl, state, original, update, invalidatesProxy) {
   if (invalidatesProxy) {
-    return function trackedGLStateMutator(a, b, c, d) {
+    return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+      const n = arguments.length;
       let result;
-      switch (arguments.length) {
+      switch (n) {
         case 0: result = original.call(gl); break;
         case 1: result = original.call(gl, a); break;
         case 2: result = original.call(gl, a, b); break;
         case 3: result = original.call(gl, a, b, c); break;
         case 4: result = original.call(gl, a, b, c, d); break;
-        default: result = original.apply(gl, arguments); break;
+        case 5: result = original.call(gl, a, b, c, d, e); break;
+        case 6: result = original.call(gl, a, b, c, d, e, f); break;
+        case 7: result = original.call(gl, a, b, c, d, e, f, g); break;
+        case 8: result = original.call(gl, a, b, c, d, e, f, g, h); break;
+        default: {
+          const rest = [a, b, c, d, e, f, g, h, i, j, k, l];
+          rest.length = n;
+          result = original.apply(gl, rest);
+          break;
+        }
       }
       try {
-        update(state, gl, a, b, c, d, arguments.length);
+        update(state, gl, a, b, c, d, n);
         dropProxyViewportMemo(state);
         dropProxyScissorMemo(state);
       } catch {
@@ -822,18 +832,28 @@ function makeTrackedMutator(gl, state, original, update, invalidatesProxy) {
       return result;
     };
   }
-  return function trackedGLStateMutator(a, b, c, d) {
+  return function trackedGLStateMutator(a, b, c, d, e, f, g, h, i, j, k, l) {
+    const n = arguments.length;
     let result;
-    switch (arguments.length) {
+    switch (n) {
       case 0: result = original.call(gl); break;
       case 1: result = original.call(gl, a); break;
       case 2: result = original.call(gl, a, b); break;
       case 3: result = original.call(gl, a, b, c); break;
       case 4: result = original.call(gl, a, b, c, d); break;
-      default: result = original.apply(gl, arguments); break;
+      case 5: result = original.call(gl, a, b, c, d, e); break;
+      case 6: result = original.call(gl, a, b, c, d, e, f); break;
+      case 7: result = original.call(gl, a, b, c, d, e, f, g); break;
+      case 8: result = original.call(gl, a, b, c, d, e, f, g, h); break;
+      default: {
+        const rest = [a, b, c, d, e, f, g, h, i, j, k, l];
+        rest.length = n;
+        result = original.apply(gl, rest);
+        break;
+      }
     }
     try {
-      update(state, gl, a, b, c, d, arguments.length);
+      update(state, gl, a, b, c, d, n);
     } catch {
       // Cache bookkeeping must never turn a successful GL call into a throw.
     }
