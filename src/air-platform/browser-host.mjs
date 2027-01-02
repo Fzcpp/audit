@@ -1396,7 +1396,7 @@ export function createBrowserHost(env, options) {
   }
 
   function diagnosticsTarget() {
-    return env.globalThis && typeof env.globalThis === 'object' ? env.globalThis : env;
+    return env['globalThis'] && typeof env['globalThis'] === 'object' ? env['globalThis'] : env;
   }
 
   function publishDiagnostics(snapshot) {

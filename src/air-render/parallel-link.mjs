@@ -28,6 +28,11 @@ function isFiniteNonNegative(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
+function resolveHostScope() {
+  const root = (typeof GameGlobal !== 'undefined' && GameGlobal) ? GameGlobal : ((typeof window !== 'undefined' && window) ? window : ((typeof self !== 'undefined' && self) ? self : ((typeof global !== 'undefined' && global) ? global : undefined)));
+  return root || null;
+}
+
 export function startParallelProgramLinkWarmup(gl, vertexSource, fragmentSource, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   return startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opts, opts.keepProgramOnSuccess === true);
@@ -48,7 +53,7 @@ function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opti
     ? opts.pollIntervalMs
     : PARALLEL_LINK_DEFAULT_POLL_INTERVAL_MS;
   const timeoutMs = isFiniteNonNegative(opts.timeoutMs) ? opts.timeoutMs : PARALLEL_LINK_DEFAULT_TIMEOUT_MS;
-  const globalScope = typeof globalThis !== 'undefined' ? globalThis : null;
+  const globalScope = resolveHostScope();
   const setTimeoutFn = typeof opts.setTimeoutFn === 'function'
     ? opts.setTimeoutFn
     : (globalScope && typeof globalScope.setTimeout === 'function' ? globalScope.setTimeout.bind(globalScope) : null);
@@ -328,7 +333,11 @@ function startAdapterRetainedCompositePrewarm(gl) {
   return true;
 }
 
-Object.defineProperty(globalThis, Symbol.for('air.adapter.retained-composite-prewarm'), {
+const prewarmHostScope = resolveHostScope();
+if (!prewarmHostScope) {
+  throw retainedPrewarmError('RETAINED_PREWARM_UNAVAILABLE', 'Retained composite prewarm requires a host global scope');
+}
+Object.defineProperty(prewarmHostScope, Symbol.for('air.adapter.retained-composite-prewarm'), {
   value: Object.freeze({ startRetainedCompositePrewarm: startAdapterRetainedCompositePrewarm }),
   enumerable: false,
   configurable: true,

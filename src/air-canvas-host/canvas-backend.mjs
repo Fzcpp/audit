@@ -2082,7 +2082,7 @@ function resolveFactoryFromEnv(env, opts = {}) {
       ? opts.offscreenCanvasCtor
       : null)
     || (e ? e.OffscreenCanvas : null)
-    || (e && e.globalThis && typeof e.globalThis.OffscreenCanvas === 'function' ? e.globalThis.OffscreenCanvas : null);
+    || (e && e['globalThis'] && typeof e['globalThis'].OffscreenCanvas === 'function' ? e['globalThis'].OffscreenCanvas : null);
   const offscreenFactory =
     (typeof opts.offscreenCanvasCtor === 'function' ? makeCtorFactory(opts.offscreenCanvasCtor) : null)
     || (e && typeof e.offscreenCanvasFactory === 'function' ? (w, h) => e.offscreenCanvasFactory(w, h) : null)

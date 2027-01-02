@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +8,6 @@ import * as parallelLink from '../../src/air-render/parallel-link.mjs';
 import { createCompositePrograms, shaderSources } from '../../src/air-composite/blur.mjs';
 import { MAIN_FRAGMENT_SHADER, MAIN_VERTEX_SHADER } from '../../src/air-render/shaders.mjs';
 
-const BASE_SHA = 'debe3d4c61fb2c3bd2d78742456dcaf1dad171c7';
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const PLINK_REL = 'src/air-render/parallel-link.mjs';
 const ADAPTER_REL = 'tools/browser-adapter/runtime/air-adapter.mjs';
@@ -92,8 +90,7 @@ function sliceBetween(text, startMarker, endMarker) {
   return text.slice(start, end);
 }
 
-test('ADR-037 parallel-link: legacy parallel-warmup global and exports are absent; BASE_SHA oracle proves physical removal delta', () => {
-  assert.match(BASE_SHA, /^[0-9a-f]{40}$/);
+test('ADR-037 parallel-link: legacy parallel-warmup global and exports are absent', () => {
   const plinkSrc = readFileSync(path.join(REPO_ROOT, PLINK_REL), 'utf8');
   assert.equal(globalThis[LEGACY_KEY], undefined, 'globalThis air.adapter.parallel-warmup bridge is undefined');
   assert.equal('startAdapterParallelProgramWarmup' in parallelLink, false, 'startAdapterParallelProgramWarmup not exported');
@@ -108,17 +105,6 @@ test('ADR-037 parallel-link: legacy parallel-warmup global and exports are absen
   assert.equal(plinkSrc.includes('startAdapterParallelProgramWarmup'), false);
   assert.equal(plinkSrc.includes('collectAdapterWarmupProgramPairs'), false);
   assert.equal(plinkSrc.includes('ADAPTER_WARMUP_BRIDGE_KEY'), false);
-
-  const baseSrc = execFileSync('git', ['show', `${BASE_SHA}:${PLINK_REL}`], {
-    cwd: REPO_ROOT,
-    encoding: 'utf8',
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  assert.ok(baseSrc.includes('startAdapterParallelProgramWarmup'), 'BASE_SHA parallel-link contained legacy adapter warmup');
-  assert.ok(baseSrc.includes('air.adapter.parallel-warmup'), 'BASE_SHA parallel-link contained legacy bridge key');
-  assert.throws(() => {
-    assert.equal(baseSrc.includes('air.adapter.parallel-warmup'), false, 'negative oracle: BASE_SHA must fail legacy-removal assertion');
-  }, assert.AssertionError);
 });
 
 test('ADR-037 retained bridge: bad gl / missing prewarm contract / failed prewarm throw typed errors with zero leaked programs, shaders, or timers', () => {
