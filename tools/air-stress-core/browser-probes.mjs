@@ -157,50 +157,214 @@ export function buildEndWindowExpression({ completedStart, baseline1, arm, windo
   })())`;
 }
 
-export function buildInputLatencyPromiseExpression(arm) {
+export function buildInputLatencyArmExpression(arm, opts = {}) {
   const isAudit = arm === 'audit';
-  return `(new Promise(function(resolve) {
+  const timeoutMs = Number.isFinite(opts.timeoutMs) ? Math.max(200, Math.floor(opts.timeoutMs)) : 8000;
+  return `(function(){
     var isAuditArm = ${isAudit ? 'true' : 'false'};
-    var hostW = (window.__stressHostState && window.__stressHostState.hostWindow) ? window.__stressHostState.hostWindow : window;
-    var perf = hostW.performance || performance;
-    var bridge = window.__stressBridge || null;
-    var before = isAuditArm
-      ? (bridge && typeof bridge.clicks === 'number' ? bridge.clicks : null)
-      : (parseInt(String((document.getElementById('stress-clicks')||{}).textContent || '').replace(/[^0-9]/g, ''), 10) || 0);
-    if (typeof before !== 'number' || !isFinite(before)) { resolve({ hitMs: null, before: before, target: null, reason: 'before-unreadable' }); return; }
-    var target = before + 1;
-    var t0 = perf.now();
-    var polls = 0;
-    function check() {
-      polls += 1;
-      var now = perf.now();
-      var hit = false;
+    var timeoutMs = ${timeoutMs};
+    var win = window;
+    var perf = (win && win.performance) ? win.performance : performance;
+    function nowMs() { return perf.now(); }
+    function readClicks() {
+      try {
+        var bridge = win.__stressBridge || (win.__stressHostState && win.__stressHostState.hostWindow && win.__stressHostState.hostWindow.__stressBridge) || null;
+        if (bridge && typeof bridge.clicks === 'number' && isFinite(bridge.clicks)) return bridge.clicks;
+      } catch (e0) {}
+      try {
+        if (win.__stressState && typeof win.__stressState.clicks === 'number' && isFinite(win.__stressState.clicks)) return win.__stressState.clicks;
+      } catch (e1) {}
+      try {
+        var doc = win.document || (typeof document !== 'undefined' ? document : null);
+        var el = doc && doc.getElementById ? doc.getElementById('stress-clicks') : null;
+        if (el) return parseInt(String(el.textContent || '').replace(/[^0-9]/g, ''), 10) || 0;
+      } catch (e2) {}
+      return null;
+    }
+    function renderedHasC(target) {
+      if (typeof target !== 'number' || !isFinite(target)) return false;
+      var needle = 'C:' + target;
       try {
         if (!isAuditArm) {
-          var el = document.getElementById('stress-clicks');
-          hit = !!el && String(el.textContent || '') === 'C:' + target;
-        } else {
-          var rt = (window.__auditAdapter && Array.isArray(window.__auditAdapter.renderedText)) ? window.__auditAdapter.renderedText : [];
-          var needle = 'C:' + target;
-          for (var i = 0; i < rt.length; i++) {
-            var s = typeof rt[i] === 'string' ? rt[i] : (rt[i] && typeof rt[i].text === 'string' ? rt[i].text : '');
-            var pos = s.indexOf(needle);
-            while (pos !== -1) {
-              var after = s.charAt(pos + needle.length);
-              if (!(after >= '0' && after <= '9')) { hit = true; break; }
-              pos = s.indexOf(needle, pos + 1);
-            }
-            if (hit) break;
+          var doc = win.document || (typeof document !== 'undefined' ? document : null);
+          var el = doc && doc.getElementById ? doc.getElementById('stress-clicks') : null;
+          return !!el && String(el.textContent || '') === needle;
+        }
+        var rt = (win.__auditAdapter && Array.isArray(win.__auditAdapter.renderedText)) ? win.__auditAdapter.renderedText : [];
+        for (var i = 0; i < rt.length; i++) {
+          var s = typeof rt[i] === 'string' ? rt[i] : (rt[i] && typeof rt[i].text === 'string' ? rt[i].text : '');
+          var pos = s.indexOf(needle);
+          while (pos !== -1) {
+            var after = s.charAt(pos + needle.length);
+            if (!(after >= '0' && after <= '9')) return true;
+            pos = s.indexOf(needle, pos + 1);
           }
         }
       } catch (e) {}
-      if (hit) { resolve({ hitMs: now - t0, before: before, target: target, polls: polls }); return; }
-      if (now - t0 >= 6000) { resolve({ hitMs: null, before: before, target: target, polls: polls, timeout: true }); return; }
-      var to = hostW.setTimeout || setTimeout;
-      to(check, 16);
+      return false;
     }
-    check();
+    if (win.__ilProbe && typeof win.__ilProbe._cleanup === 'function') {
+      try { win.__ilProbe._cleanup(); } catch (e3) {}
+    }
+    var timer = null;
+    var cleaned = false;
+    var listenerAttached = false;
+    function baselineSnapshotText() {
+      try {
+        if (!isAuditArm) {
+          var doc = win.document || (typeof document !== 'undefined' ? document : null);
+          var el = doc && doc.getElementById ? doc.getElementById('stress-clicks') : null;
+          return el ? String(el.textContent || '') : null;
+        }
+        var rt = (win.__auditAdapter && Array.isArray(win.__auditAdapter.renderedText)) ? win.__auditAdapter.renderedText : [];
+        var parts = [];
+        for (var i = 0; i < rt.length; i++) {
+          parts.push(typeof rt[i] === 'string' ? rt[i] : (rt[i] && typeof rt[i].text === 'string' ? rt[i].text : ''));
+        }
+        return parts.join('\\u0001');
+      } catch (e) { return null; }
+    }
+    var probe = {
+      armed: true,
+      active: true,
+      done: false,
+      timeout: false,
+      hitMs: null,
+      t0: null,
+      targetClicks: null,
+      target: null,
+      baseline: readClicks(),
+      baselineText: baselineSnapshotText(),
+      polls: 0,
+      _cleanup: null
+    };
+    function cleanup() {
+      if (cleaned) return;
+      cleaned = true;
+      if (timer !== null) { try { win.clearTimeout(timer); } catch (e4) {} timer = null; }
+      if (listenerAttached) {
+        try { win.removeEventListener('click', onClickOnce, false); } catch (e5) {}
+        listenerAttached = false;
+      }
+    }
+    probe._cleanup = cleanup;
+    function finishTimeout() {
+      probe.hitMs = null;
+      probe.done = true;
+      probe.timeout = true;
+      probe.active = false;
+      cleanup();
+    }
+    function beginWatch(t0) {
+      if (probe.done || cleaned) return;
+      var baseline = probe.baseline;
+      var hasBaseline = typeof baseline === 'number' && isFinite(baseline);
+      function check() {
+        if (probe.done || cleaned) return;
+        probe.polls += 1;
+        var now = nowMs();
+        if (now - t0 >= timeoutMs) { finishTimeout(); return; }
+        var cur = readClicks();
+        if (cur === null || typeof cur !== 'number' || !isFinite(cur)) {
+          timer = win.setTimeout(check, 16);
+          return;
+        }
+        if (hasBaseline) {
+          if (cur > baseline) {
+            probe.targetClicks = cur;
+            probe.target = cur;
+            if (renderedHasC(cur)) {
+              probe.hitMs = Math.max(0, now - t0);
+              probe.done = true;
+              probe.timeout = false;
+              probe.active = false;
+              cleanup();
+              return;
+            }
+          }
+          timer = win.setTimeout(check, 16);
+          return;
+        }
+        var snap = baselineSnapshotText();
+        if (probe.baselineText !== null && snap !== null && snap !== probe.baselineText) {
+          probe.targetClicks = cur;
+          probe.target = cur;
+          probe.hitMs = Math.max(0, now - t0);
+          probe.done = true;
+          probe.timeout = false;
+          probe.active = false;
+          cleanup();
+          return;
+        }
+        timer = win.setTimeout(check, 16);
+      }
+      check();
+    }
+    function onClickOnce(e) {
+      if (probe.done || cleaned) return;
+      var ts = (e && typeof e.timeStamp === 'number' && isFinite(e.timeStamp) && e.timeStamp > 0) ? e.timeStamp : null;
+      if (timer !== null) { try { win.clearTimeout(timer); } catch (e6) {} timer = null; }
+      try { win.removeEventListener('click', onClickOnce, false); } catch (e7) {}
+      listenerAttached = false;
+      var t0 = ts !== null ? ts : nowMs();
+      probe.t0 = t0;
+      timer = win.setTimeout(function() { beginWatch(t0); }, 0);
+    }
+    win.__ilProbe = probe;
+    timer = win.setTimeout(function() {
+      if (probe.done || probe.t0 !== null) return;
+      probe.done = true;
+      probe.timeout = true;
+      probe.active = false;
+      probe.hitMs = null;
+      cleanup();
+    }, timeoutMs);
+    win.addEventListener('click', onClickOnce, false);
+    listenerAttached = true;
+    return { armed: true, baseline: probe.baseline };
+  })()`;
+}
+
+export function buildInputLatencyReadExpression(opts = {}) {
+  const readTimeoutMs = Number.isFinite(opts.readTimeoutMs) ? Math.max(100, Math.floor(opts.readTimeoutMs)) : 10000;
+  return `(new Promise(function(resolve) {
+    var readTimeoutMs = ${readTimeoutMs};
+    var win = window;
+    var perf = (win && win.performance) ? win.performance : performance;
+    var readStart = perf.now();
+    function finish(p, timedOutRead) {
+      var rawHit = (p && typeof p.hitMs === 'number' && isFinite(p.hitMs)) ? p.hitMs : null;
+      var isTimeout = timedOutRead || !!(p && p.timeout) || rawHit === null;
+      var hitMs = isTimeout ? null : rawHit;
+      resolve({
+        inputToVisualMs: hitMs,
+        hitMs: hitMs,
+        before: p && p.baseline !== undefined ? p.baseline : null,
+        targetClicks: p && typeof p.targetClicks === 'number' ? p.targetClicks : null,
+        target: p && typeof p.target === 'number' ? p.target : null,
+        polls: p && typeof p.polls === 'number' ? p.polls : 0,
+        timeout: isTimeout,
+        reason: timedOutRead ? 'probe-read-timeout' : (p ? (isTimeout ? 'probe-timeout' : null) : 'probe-missing')
+      });
+    }
+    function poll() {
+      var p = win.__ilProbe || null;
+      if (!p) { finish(null, false); return; }
+      if (p.done === true) { finish(p, false); return; }
+      var now = perf.now();
+      if (now - readStart >= readTimeoutMs) {
+        try { if (typeof p._cleanup === 'function') p._cleanup(); } catch (e) {}
+        finish(p, true);
+        return;
+      }
+      win.setTimeout(poll, 25);
+    }
+    poll();
   }))`;
+}
+
+export function buildInputLatencyPromiseExpression(arm) {
+  return `(function(){ var armed = ${buildInputLatencyArmExpression(arm)}; return armed && armed.armed ? ${buildInputLatencyReadExpression()} : Promise.resolve({ hitMs: null, timeout: true, reason: 'arm-failed' }); })()`;
 }
 
 export function buildInputProbeStatusExpression() {
