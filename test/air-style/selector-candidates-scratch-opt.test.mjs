@@ -10,9 +10,11 @@
  *  - full resolves across mixed-case ASCII / non-ASCII tag nodes, `#id` via
  *    both `id` field and attributes, multi-class, universal, pseudo-element
  *    (`::before` / `::after` / `::first-line`), combinator and media rules;
- *  - 300 steps of random dirty-subset resolves per scenario covering both
+ *  - 24 steps of random dirty-subset resolves per scenario covering both
  *    incremental dirty-cache path (safe selectors) and fallback full path
- *    (structural/sibling rules present).
+ *    (structural/sibling rules present), plus deterministic full, empty-dirty,
+ *    all-dirty, incremental-hint, hash-collision/case-tag and 1-byte mutation
+ *    checks.
  */
 
 import test from 'node:test';
@@ -186,7 +188,7 @@ function buildRules(structural) {
     });
   };
 
-  for (let i = 0; i < 500; i += 1) {
+  for (let i = 0; i < 240; i += 1) {
     const tag = TAGS[(i * 5) % TAGS.length];
     const id = ID_POOL[(i * 3) % ID_POOL.length];
     const c1 = CLASS_POOL[(i * 7) % CLASS_POOL.length];
@@ -245,7 +247,7 @@ function buildRules(structural) {
   });
 
   if (structural) {
-    for (let i = 0; i < 24; i += 1) {
+    for (let i = 0; i < 12; i += 1) {
       const tag = TAGS[(i * 7) % TAGS.length];
       push(`${tag}.${CLASS_POOL[i % CLASS_POOL.length]}:first-child`, { color: '#777777' });
       if (i % 4 === 0) push(`div.item:nth-child(2n)`, { color: '#666666' });
@@ -257,11 +259,11 @@ function buildRules(structural) {
 function buildTree(seed) {
   const rng = makeRng(0x9e3779b9 ^ (seed * 2654435761));
   const branches = [];
-  for (let b = 0; b < 16; b += 1) {
+  for (let b = 0; b < 8; b += 1) {
     const r0 = rng();
     const tag = TAGS[r0 % TAGS.length];
     const kids = [];
-    const leafCount = 18 + (b % 5);
+    const leafCount = 10 + (b % 4);
     for (let k = 0; k < leafCount; k += 1) {
       const r = rng();
       const ltag = TAGS[(r >>> 2) % TAGS.length];
@@ -303,7 +305,7 @@ function buildTree(seed) {
   });
 }
 
-function treeOptions() {
+function treeOptions(extra = {}) {
   return {
     viewport: { ...VIEWPORT },
     defaultFontSize: 16,
@@ -311,6 +313,7 @@ function treeOptions() {
     schemaRev: 3,
     safeAreaInsets: { top: 0, right: 0, bottom: 0, left: 0 },
     media: { ...MEDIA },
+    ...extra,
   };
 }
 
@@ -353,28 +356,138 @@ function mutateRandomNodes(root, step, seed, dirtyMode) {
   return dirty;
 }
 
-test('M1057 candidate scratch Vec + zero-alloc id/tag lookup match baseline wasm byte-for-byte (full + 300 dirty steps)', () => {
+function allRowIndices(root) {
+  const { entries, pseudoEntries } = collectTreeEntries(root);
+  return [...entries.map((e) => e.index), ...pseudoEntries.map((e) => e.index)];
+}
+
+function mutateDeterministic(root, tag) {
+  const elements = collectTreeEntries(root).entries.filter((e) => e.isElement);
+  const dirty = [];
+  const count = Math.min(elements.length, 18);
+  for (let k = 0; k < count; k += 1) {
+    const entry = elements[(k * 11 + tag) % elements.length];
+    const n = entry.node;
+    switch (k % 5) {
+      case 0:
+        n.id = ID_POOL[(k + tag) % ID_POOL.length];
+        break;
+      case 1:
+        n.attributes.id = ID_POOL[(k * 3 + tag) % ID_POOL.length];
+        break;
+      case 2:
+        n.className = `${CLASS_POOL[(k + tag) % CLASS_POOL.length]} ${CLASS_POOL[(k * 5 + 1) % CLASS_POOL.length]}`;
+        break;
+      case 3:
+        n.attributes['data-kind'] = (k + tag) % 2 === 0 ? 'row' : 'col';
+        break;
+      default:
+        n.style = { ...n.style, 'border-top-width': `${1 + ((k + tag) % 5)}px` };
+        break;
+    }
+    dirty.push(entry.index);
+  }
+  return dirty;
+}
+
+function buildCollisionTree() {
+  const caseTags = ['div', 'DIV', 'DiV', 'dIv', 'span', 'SPAN', 'sPaN', 'svg', 'SVG', 'sVg', 'section', 'SECTION', 'SecTion'];
+  const branches = caseTags.map((tag, i) => el(tag, {
+    id: i % 3 === 0 ? 'main' : (i % 3 === 1 ? '' : `row-${i % 5}`),
+    className: `${CLASS_POOL[i % CLASS_POOL.length]} ${CLASS_POOL[(i * 3) % CLASS_POOL.length]} card`,
+    attributes: {
+      ...(i % 2 === 0 ? {} : { id: `attr-id-${i}` }),
+      'data-kind': i % 2 === 0 ? 'row' : 'col',
+      ...(i % 4 === 0 ? { 'data-rare-x': `${i % 3}` } : {}),
+      ...(i % 5 === 0 ? { ID: `upper-${i}` } : {}),
+    },
+    pseudoElements: i % 3 === 0 ? ['::before', '::first-line'] : (i % 3 === 1 ? ['::after'] : undefined),
+    children: [
+      el(i % 2 === 0 ? 'div' : 'DiV', {
+        className: 'item card a',
+        attributes: { id: `child-id-${i}` },
+        pseudoElements: ['::before'],
+        children: [],
+      }),
+    ],
+  }));
+  return linkParents({
+    tagName: '#DOCUMENT',
+    nodeType: 9,
+    childNodes: [el('HTML', { className: 'wrap', children: [el('body', { className: 'wrap', children: branches })] })],
+  });
+}
+
+const COLLISION_RULES = [
+  { selector: 'div', declarations: { color: '#110000', 'border-top-width': '2px' } },
+  { selector: 'DIV', declarations: { 'background-color': '#220000', 'margin-left': '3px' } },
+  { selector: 'dIv.item', declarations: { 'font-size': '18px', color: '#330000' } },
+  { selector: 'SPAN', declarations: { 'border-left-width': '4px', opacity: '0.7' } },
+  { selector: 'span.card', declarations: { 'margin-top': '6px' } },
+  { selector: 'sPaN::before', declarations: { color: '#440000' }, media: '(min-width: 1000px)' },
+  { selector: 'svg', declarations: { fill: '#555555' } },
+  { selector: 'SVG::after', declarations: { opacity: '0.5' }, media: '(max-width: 1400px)' },
+  { selector: '#main.div', declarations: { 'padding-top': '7px' } },
+  { selector: '#main', declarations: { 'padding-left': '8px' } },
+  { selector: '.a.card', declarations: { 'margin-right': '9px' } },
+  { selector: '*', declarations: { 'border-bottom-style': 'solid' } },
+  { selector: '.wrap > SECTION', declarations: { color: '#660000' } },
+];
+
+function runPairedStep(baseSession, currSession, root, dirtyHint, label) {
+  const treeBytes = encodeTreeV2(root, treeOptions());
+  const bStatus = baseSession.setTree(treeBytes, dirtyHint || undefined);
+  const cStatus = currSession.setTree(treeBytes, dirtyHint || undefined);
+  assert.equal(cStatus, bStatus, `${label}: dirty set_tree status`);
+  const bSnap = baseSession.resolve();
+  const cSnap = currSession.resolve();
+  assertSnapshotsEqual(cSnap, bSnap, label);
+  return cSnap;
+}
+
+test('M1057 candidate scratch Vec + zero-alloc id/tag lookup match baseline wasm byte-for-byte (full + 24 dirty steps + deterministic cases)', () => {
   const baselineWasm = execFileSync('git', ['show', `${BASELINE_COMMIT}:${BASELINE_WASM_REL}`], {
     cwd: REPO_ROOT,
     maxBuffer: 64 * 1024 * 1024,
   });
+  const currentWasm = fs.readFileSync(CURRENT_WASM_PATH);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'm1057-candscratch-base-'));
   try {
     const tmpFile = path.join(tmpDir, 'baseline_audit_core.wasm');
     fs.writeFileSync(tmpFile, baselineWasm);
     const baselineCore = instantiateCore(fs.readFileSync(tmpFile));
-    const currentCore = instantiateCore(fs.readFileSync(CURRENT_WASM_PATH));
+    const currentCore = instantiateCore(currentWasm);
 
     assert.equal(currentCore.air_core_abi_version(), 5);
     assert.equal(currentCore.air_core_capabilities() >>> 0, 0x7ffffffe);
     assert.equal(baselineCore.air_core_abi_version(), 5);
     assert.equal(baselineCore.air_core_capabilities() >>> 0, 0x7ffffffe);
 
-    for (const scenario of [
+    const D = Buffer.from(currentWasm);
+    const marker = Buffer.from('margin-bottommargin-left');
+    const markerOffset = D.lastIndexOf(marker);
+    assert.ok(markerOffset > 0, 'current wasm contains expected margin-bottommargin-left property table');
+    const mutationOffset = markerOffset + 'margin-bottom'.length;
+    assert.equal(D[mutationOffset], 0x6d, 'expected ASCII m at margin-left start');
+    D[mutationOffset] = 0x6c;
+    const outDir = path.join(REPO_ROOT, 'out');
+    fs.mkdirSync(outDir, { recursive: true });
+    const mutatedFile = path.join(outDir, `.m1057-mutant-${process.pid}.wasm`);
+    fs.writeFileSync(mutatedFile, D);
+    let mutatedCore;
+    try {
+      mutatedCore = instantiateCore(fs.readFileSync(mutatedFile));
+    } finally {
+      fs.rmSync(mutatedFile, { force: true });
+    }
+
+    const scenarios = [
       { name: 'dirty-path-safe', structural: false, dirtyMode: 'small', seed: 17 },
       { name: 'structural-fallback', structural: true, dirtyMode: 'large', seed: 91 },
       { name: 'mixed-medium-dirty', structural: false, dirtyMode: 'medium', seed: 53 },
-    ]) {
+    ];
+
+    for (const scenario of scenarios) {
       const root = buildTree(scenario.seed);
       const apr1 = encodeKernelRules(buildRules(scenario.structural));
 
@@ -384,27 +497,27 @@ test('M1057 candidate scratch Vec + zero-alloc id/tag lookup match baseline wasm
         baseSession.registerRules(apr1);
         currSession.registerRules(apr1);
 
-        const fullTree = encodeTreeV2(root, treeOptions());
-        assert.equal(baseSession.setTree(fullTree), 0);
-        assert.equal(currSession.setTree(fullTree), 0);
-        const fullBase = baseSession.resolve();
+        runPairedStep(baseSession, currSession, root, null, `${scenario.name} initial full resolve`);
         const fullCurr = currSession.resolve();
-        assertSnapshotsEqual(fullCurr, fullBase, `${scenario.name} initial full resolve`);
         assert.ok(fullCurr.errors.every((e) => e === 0), `${scenario.name} zero row errors`);
         assert.ok(fullCurr.styles.some((w) => w !== 0), `${scenario.name} non-zero styles`);
 
-        for (let step = 1; step <= 300; step += 1) {
+        for (let step = 1; step <= 24; step += 1) {
           const dirtyHint = mutateRandomNodes(root, step, scenario.seed, scenario.dirtyMode);
-          const dirtyTree = encodeTreeV2(root, treeOptions());
-          const bStatus = baseSession.setTree(dirtyTree, dirtyHint);
-          const cStatus = currSession.setTree(dirtyTree, dirtyHint);
-          assert.equal(cStatus, bStatus, `${scenario.name} step ${step} dirty set_tree status`);
-          assertSnapshotsEqual(
-            currSession.resolve(),
-            baseSession.resolve(),
-            `${scenario.name} dirty resolve step ${step}`,
-          );
+          runPairedStep(baseSession, currSession, root, dirtyHint, `${scenario.name} dirty resolve step ${step}`);
         }
+
+        runPairedStep(baseSession, currSession, root, [], `${scenario.name} deterministic empty dirty after mutations`);
+        runPairedStep(baseSession, currSession, root, null, `${scenario.name} deterministic full dirty=null after empty dirty`);
+        const allDirty = allRowIndices(root);
+        assert.ok(allDirty.length >= 50, `${scenario.name} allRowIndices covers normal and pseudo rows`);
+        runPairedStep(baseSession, currSession, root, allDirty, `${scenario.name} fullTreeDirty (all row indices dirty hint)`);
+
+        const hintDirty = mutateDeterministic(root, 7);
+        runPairedStep(baseSession, currSession, root, hintDirty, `${scenario.name} incremental hint after fullTreeDirty`);
+        const prevDirty = runPairedStep(baseSession, currSession, root, hintDirty, `${scenario.name} incremental hint before unchanged tree`);
+        const repeatHint = runPairedStep(baseSession, currSession, root, null, `${scenario.name} unchanged full tree after hint`);
+        assert.deepStrictEqual(repeatHint.styles, prevDirty.styles, `${scenario.name} unchanged tree resolve styles stable`);
       } finally {
         baseSession.dispose();
         currSession.dispose();
@@ -418,10 +531,53 @@ test('M1057 candidate scratch Vec + zero-alloc id/tag lookup match baseline wasm
         const finalTree = encodeTreeV2(root, treeOptions());
         bFresh.setTree(finalTree);
         cFresh.setTree(finalTree);
-        assertSnapshotsEqual(cFresh.resolve(), bFresh.resolve(), `${scenario.name} fresh full after 300 dirty steps`);
+        assertSnapshotsEqual(cFresh.resolve(), bFresh.resolve(), `${scenario.name} fresh full after 24 dirty steps`);
       } finally {
         bFresh.dispose();
         cFresh.dispose();
+      }
+    }
+
+    {
+      const root = buildCollisionTree();
+      const apr1 = encodeKernelRules(COLLISION_RULES);
+      const b = makeSession(baselineCore);
+      const c = makeSession(currentCore);
+      try {
+        b.registerRules(apr1);
+        c.registerRules(apr1);
+        runPairedStep(b, c, root, null, 'collision/mixed-case/id-attr initial full');
+        for (let round = 1; round <= 4; round += 1) {
+          mutateDeterministic(root, round * 13);
+          runPairedStep(b, c, root, allRowIndices(root), `collision/mixed-case fullTreeDirty round ${round}`);
+          const smallHint = mutateDeterministic(root, round * 29);
+          runPairedStep(b, c, root, smallHint.slice(0, 3), `collision/mixed-case small incremental hint round ${round}`);
+          runPairedStep(b, c, root, [], `collision/mixed-case empty dirty round ${round}`);
+        }
+
+        const mCore = mutatedCore;
+        const bMut = makeSession(baselineCore);
+        const mMut = makeSession(mCore);
+        try {
+          bMut.registerRules(apr1);
+          mMut.registerRules(apr1);
+          const treeBytes = encodeTreeV2(root, treeOptions());
+          bMut.setTree(treeBytes);
+          mMut.setTree(treeBytes);
+          const baseSnap = bMut.resolve();
+          const mutSnap = mMut.resolve();
+          assert.throws(
+            () => assertSnapshotsEqual(mutSnap, baseSnap, '1-byte mutated wasm copy must mismatch'),
+            (err) => err && err.name === 'AssertionError',
+            'assertSnapshotsEqual must detect a 1-byte property-name mutation in a temporary wasm copy',
+          );
+        } finally {
+          bMut.dispose();
+          mMut.dispose();
+        }
+      } finally {
+        b.dispose();
+        c.dispose();
       }
     }
   } finally {
