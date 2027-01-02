@@ -53,20 +53,15 @@ function copyRect(rect) {
 }
 
 // 纯有限 6 元组数组快路径判定（本模块与 transformPoint 输出的主流形态）。
-// 读取/校验任何一步抛错（如 getter 抛错）时返回 null 回退原归一化路径，
-// 保持「归一化绝不抛错、非法返回 null」口径。
+// 非纯 6 元组返回 null 走归一化路径；getter/Proxy 抛错不吞，原样 fail-closed 传播。
 function tryPlainMatrixSix(v) {
-  try {
-    if (!Array.isArray(v) || v.length !== 6) return null;
-    if (v.pctW !== undefined || v.pctH !== undefined || v.pctX !== undefined || v.pctY !== undefined) return null;
-    for (let i = 0; i < 6; i += 1) {
-      const n = v[i];
-      if (typeof n !== 'number' || !Number.isFinite(n)) return null;
-    }
-    return v;
-  } catch {
-    return null;
+  if (!Array.isArray(v) || v.length !== 6) return null;
+  if (v.pctW !== undefined || v.pctH !== undefined || v.pctX !== undefined || v.pctY !== undefined) return null;
+  for (let i = 0; i < 6; i += 1) {
+    const n = v[i];
+    if (typeof n !== 'number' || !Number.isFinite(n)) return null;
   }
+  return v;
 }
 
 function multiplyPlainMatrixSix(a, b) {
@@ -85,8 +80,8 @@ function multiplyPlainMatrixSix(a, b) {
  * 接受：6 长度数组 / TypedArray、`{ matrix, pctW, pctH }` 百分比平移记录、`{ a,b,c,d,tx,ty }` /
  * `{ a,b,c,d,e,f }` / `{ matrix }`、CSS 字符串（2D 函数列表、精确 2D 投影 3D 函数与 calc；
  * `none` 返回 null）。`options.boxWidth` / `options.boxHeight`（或 `width`/`height`）用于解析
- * translate 百分比（缺尺寸时按 0 回退，与布局解析一致）。
- * 非法、循环引用或 `none` 返回 null，绝不抛错。
+ * translate 百分比（缺尺寸时按 0 处理，与布局解析一致）。
+ * 非法语法、循环引用或 `none` 返回 null；抛错 getter/Proxy 异常原样传播（ADR-037）。
  * @param {any} raw
  * @param {{ boxWidth?: number, boxHeight?: number, width?: number, height?: number, fontSize?: number, viewport?: {width:number,height:number} }} [options]
  * @returns {number[]|null}
@@ -227,27 +222,23 @@ function boxTransformParams(box, transform, options) {
   const opts = options && typeof options === 'object' ? options : EMPTY_OPTIONS;
   let matrixRaw = transform;
   let originRaw = opts.origin !== undefined ? opts.origin : opts.transformOrigin;
-  try {
-    if (
-      transform
-      && typeof transform === 'object'
-      && !Array.isArray(transform)
-      && !(typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(transform))
-    ) {
-      if (transform.transform !== undefined) {
-        matrixRaw = transform.transform;
-        if (transform.origin !== undefined) originRaw = transform.origin;
-        else if (transform.transformOrigin !== undefined) originRaw = transform.transformOrigin;
-      } else if (transform.matrix !== undefined && !hasPercentCoeffs(transform)) {
-        matrixRaw = transform.matrix;
-        if (transform.origin !== undefined) originRaw = transform.origin;
-        else if (transform.transformOrigin !== undefined) originRaw = transform.transformOrigin;
-      } else if (transform.origin !== undefined || transform.transformOrigin !== undefined) {
-        originRaw = transform.origin !== undefined ? transform.origin : transform.transformOrigin;
-      }
+  if (
+    transform
+    && typeof transform === 'object'
+    && !Array.isArray(transform)
+    && !(typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(transform))
+  ) {
+    if (transform.transform !== undefined) {
+      matrixRaw = transform.transform;
+      if (transform.origin !== undefined) originRaw = transform.origin;
+      else if (transform.transformOrigin !== undefined) originRaw = transform.transformOrigin;
+    } else if (transform.matrix !== undefined && !hasPercentCoeffs(transform)) {
+      matrixRaw = transform.matrix;
+      if (transform.origin !== undefined) originRaw = transform.origin;
+      else if (transform.transformOrigin !== undefined) originRaw = transform.transformOrigin;
+    } else if (transform.origin !== undefined || transform.transformOrigin !== undefined) {
+      originRaw = transform.origin !== undefined ? transform.origin : transform.transformOrigin;
     }
-  } catch {
-    return null;
   }
   if (matrixRaw === null || matrixRaw === undefined || isNoneTransformString(matrixRaw)) {
     return { rect, docMatrix: IDENTITY_DOC_MATRIX, scroll: opts.scroll };
@@ -270,7 +261,8 @@ function boxTransformParams(box, transform, options) {
 /**
  * 元素局部坐标（未变换布局盒空间）→ 文档坐标：经盒文档矩阵 D（与绘制/命中同一矩阵）。
  * 无变换/恒等矩阵（含 CSS 字符串 `'none'`，与 `getHitRect` 同口径）时按布局盒原点平移；
- * 奇异/非法返回 null（绝不返回 NaN 点）。`options` 可放在第 4 参（`x` 为点对象时）或第 5 参。
+ * 奇异/非法语法返回 null（绝不返回 NaN 点）；matrix/transform/origin 等 getter 或 Proxy
+ * 抛错原样 fail-closed 传播（ADR-037）。`options` 可放在第 4 参（`x` 为点对象时）或第 5 参。
  * @param {any} box 布局盒（文档坐标，任意 `normalizeRect` 可识别形态）
  * @param {any} transform 矩阵、CSS 字符串、`{matrix, pctW, pctH}` 记录或 `{matrix|transform, origin|transformOrigin}` 描述符
  * @param {number|{x:number,y:number}} x

@@ -46,7 +46,10 @@
  * - Fail-closed: over-limit scenes throw `Hit1PackError` with a stable code
  *   instead of emitting a blob the kernel would reject. Geometry that does
  *   not survive f32 (non-finite / overflow) drops the affected box rather
- *   than poisoning the whole scene.
+ *   than poisoning the whole scene. Custom layout/style/extras hooks and host
+ *   layout callbacks (`_layoutRects`/`_layoutRect`/`getBoundingClientRect`/
+ *   `_layoutProvider`) never have exceptions swallowed into null layouts:
+ *   errors propagate to the caller (bridge records its typed provider channel).
  *
  * Pure JS leaf for browser and WeChat mini-game bundles: no `node:` imports,
  * no host globals, no dynamic code generation, LF endings.
@@ -194,19 +197,7 @@ function safeF32(value) {
 }
 
 function safeGetProp(obj, key) {
-  try {
-    return obj && typeof obj === 'object' ? obj[key] : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function safeCall(fn, fallback) {
-  try {
-    return fn();
-  } catch {
-    return fallback;
-  }
+  return obj && typeof obj === 'object' ? obj[key] : undefined;
 }
 
 function clampI32(value) {
@@ -230,39 +221,35 @@ function clampOpacity(value) {
 
 function queryLayoutProvider(provider, node) {
   if (!provider || (typeof provider !== 'object' && typeof provider !== 'function')) return null;
-  try {
-    if (typeof provider === 'function') {
-      const hit = provider(node);
-      return hit && typeof hit === 'object' ? hit : null;
+  if (typeof provider === 'function') {
+    const hit = provider(node);
+    return hit && typeof hit === 'object' ? hit : null;
+  }
+  const getRect = safeGetProp(provider, 'getRect');
+  const query = safeGetProp(provider, 'query');
+  const getBoundingClientRect = safeGetProp(provider, 'getBoundingClientRect');
+  const fn = typeof getRect === 'function' ? getRect
+    : typeof query === 'function' ? query
+      : typeof getBoundingClientRect === 'function' ? getBoundingClientRect
+        : null;
+  if (fn) {
+    const hit = fn.call(provider, node);
+    return hit && typeof hit === 'object' ? hit : null;
+  }
+  const nid = safeGetProp(node, 'nodeId');
+  for (const name of ['boxes', 'rects', 'layoutBoxes']) {
+    const table = safeGetProp(provider, name);
+    if (!table || typeof table !== 'object') continue;
+    const tableGet = safeGetProp(table, 'get');
+    if (typeof tableGet === 'function') {
+      let hit = tableGet.call(table, node);
+      if ((hit === undefined || hit === null) && nid !== undefined) hit = tableGet.call(table, nid);
+      if (hit && typeof hit === 'object') return hit;
+    } else if (nid !== undefined) {
+      let hit = safeGetProp(table, nid);
+      if (hit === undefined || hit === null) hit = safeGetProp(table, String(nid));
+      if (hit && typeof hit === 'object') return hit;
     }
-    const getRect = safeGetProp(provider, 'getRect');
-    const query = safeGetProp(provider, 'query');
-    const getBoundingClientRect = safeGetProp(provider, 'getBoundingClientRect');
-    const fn = typeof getRect === 'function' ? getRect
-      : typeof query === 'function' ? query
-        : typeof getBoundingClientRect === 'function' ? getBoundingClientRect
-          : null;
-    if (fn) {
-      const hit = fn.call(provider, node);
-      return hit && typeof hit === 'object' ? hit : null;
-    }
-    const nid = safeGetProp(node, 'nodeId');
-    for (const name of ['boxes', 'rects', 'layoutBoxes']) {
-      const table = safeGetProp(provider, name);
-      if (!table || typeof table !== 'object') continue;
-      const tableGet = safeGetProp(table, 'get');
-      if (typeof tableGet === 'function') {
-        let hit = tableGet.call(table, node);
-        if ((hit === undefined || hit === null) && nid !== undefined) hit = tableGet.call(table, nid);
-        if (hit && typeof hit === 'object') return hit;
-      } else if (nid !== undefined) {
-        let hit = safeGetProp(table, nid);
-        if (hit === undefined || hit === null) hit = safeGetProp(table, String(nid));
-        if (hit && typeof hit === 'object') return hit;
-      }
-    }
-  } catch {
-    return null;
   }
   return null;
 }
@@ -276,18 +263,18 @@ export function defaultHitLayoutOf(doc, node) {
   if (!node || typeof node !== 'object') return null;
   const layoutRectsFn = safeGetProp(node, '_layoutRects');
   if (typeof layoutRectsFn === 'function') {
-    const list = safeCall(() => layoutRectsFn.call(node), null);
+    const list = layoutRectsFn.call(node);
     if (Array.isArray(list) && list.length > 1) return list;
   }
   const layoutRectFn = safeGetProp(node, '_layoutRect');
   if (typeof layoutRectFn === 'function') {
-    const raw = safeCall(() => layoutRectFn.call(node), null);
+    const raw = layoutRectFn.call(node);
     if (raw && typeof raw === 'object') return raw;
   }
   const provider = doc && typeof doc === 'object' ? safeGetProp(doc, '_layoutProvider') : undefined;
   const boundingFn = safeGetProp(node, 'getBoundingClientRect');
   if (typeof boundingFn === 'function') {
-    const raw = safeCall(() => boundingFn.call(node), null);
+    const raw = boundingFn.call(node);
     if (raw && typeof raw === 'object') {
       const probe = normalizeLayoutBox(raw);
       if (probe && probe.width === 0 && probe.height === 0 && provider) {
@@ -336,16 +323,16 @@ function isHiddenNode(node, tag) {
     const has = safeGetProp(attrs, 'has');
     if (typeof has === 'function') {
       attrsHas = true;
-      if (safeCall(() => attrs.has('hidden'), false) === true) return true;
+      if (attrs.has('hidden') === true) return true;
     }
   }
   if (!attrsHas) {
     const hasAttribute = safeGetProp(node, 'hasAttribute');
-    if (typeof hasAttribute === 'function' && safeCall(() => node.hasAttribute('hidden'), false) === true) return true;
+    if (typeof hasAttribute === 'function' && node.hasAttribute('hidden') === true) return true;
   }
   if (tag === 'input') {
     const get = attrs && typeof attrs === 'object' ? safeGetProp(attrs, 'get') : undefined;
-    const type = typeof get === 'function' ? safeCall(() => attrs.get('type'), undefined) : undefined;
+    const type = typeof get === 'function' ? attrs.get('type') : undefined;
     if (typeof type === 'string' && type.trim().toLowerCase() === 'hidden') return true;
   }
   return false;
@@ -371,7 +358,7 @@ function snapshotChildNodes(node) {
   if (n === 0) return null;
   const out = [];
   for (let i = 0; i < n; i += 1) {
-    const child = safeCall(() => children[i], undefined);
+    const child = children[i];
     if (child !== null && child !== undefined && typeof child === 'object') out.push(child);
   }
   return out.length > 0 ? out : null;
@@ -382,16 +369,12 @@ function snapshotChildNodes(node) {
 // ---------------------------------------------------------------------------
 
 function styleWordLength(style) {
-  try {
-    if (style instanceof ArrayBuffer) return Math.floor(style.byteLength / 4);
-    if (ArrayBuffer.isView(style)) {
-      return typeof style.length === 'number' ? style.length : Math.floor(style.byteLength / 4);
-    }
-    if (style && typeof style === 'object' && style.u32 && typeof style.u32.length === 'number') {
-      return style.u32.length;
-    }
-  } catch {
-    return 0;
+  if (style instanceof ArrayBuffer) return Math.floor(style.byteLength / 4);
+  if (ArrayBuffer.isView(style)) {
+    return typeof style.length === 'number' ? style.length : Math.floor(style.byteLength / 4);
+  }
+  if (style && typeof style === 'object' && style.u32 && typeof style.u32.length === 'number') {
+    return style.u32.length;
   }
   return 0;
 }
@@ -413,16 +396,12 @@ function isTypedStyleRow(style) {
 }
 
 function v2WordsOf(style) {
-  try {
-    if (style instanceof ArrayBuffer) return new Uint32Array(style, 0, STYLE_RECORD_V2_STRIDE_WORDS);
-    if (ArrayBuffer.isView(style)) {
-      if (style instanceof Uint32Array) return style.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS);
-      return new Uint32Array(style.buffer, style.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
-    }
-    if (style && typeof style === 'object' && style.u32) return style.u32;
-  } catch {
-    return null;
+  if (style instanceof ArrayBuffer) return new Uint32Array(style, 0, STYLE_RECORD_V2_STRIDE_WORDS);
+  if (ArrayBuffer.isView(style)) {
+    if (style instanceof Uint32Array) return style.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS);
+    return new Uint32Array(style.buffer, style.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
   }
+  if (style && typeof style === 'object' && style.u32) return style.u32;
   return null;
 }
 
@@ -817,29 +796,25 @@ function encodeMappedStyleRow(desc, effVisHidden, effPtrNone) {
  * Read the display-none / visibility-hidden facts used by the input bridge's
  * focus exclusion checks (`isStyleExcluded`). Handles StyleRecord v2 rows and
  * plain style objects (including VStyleDeclaration). Retired 80-word v1
- * StyleRecords never contribute slots (S6-5d) and read as visible. Pure read,
- * never throws.
+ * StyleRecords never contribute slots (S6-5d) and read as visible. Pure read
+ * on plain/record inputs; throwing style getters propagate (ADR-037).
  */
 export function readHitStyleExclusion(style) {
-  try {
-    if (!style || typeof style !== 'object') return { displayNone: false, visibilityHidden: false };
-    if (isV2StyleSource(style)) {
-      const words = v2WordsOf(style);
-      if (words) {
-        const desc = analyzeV2Style(words);
-        return { displayNone: desc.displayNone, visibilityHidden: desc.visibilityHidden };
-      }
-      return { displayNone: false, visibilityHidden: false };
+  if (!style || typeof style !== 'object') return { displayNone: false, visibilityHidden: false };
+  if (isV2StyleSource(style)) {
+    const words = v2WordsOf(style);
+    if (words) {
+      const desc = analyzeV2Style(words);
+      return { displayNone: desc.displayNone, visibilityHidden: desc.visibilityHidden };
     }
-    if (isTypedStyleRow(style)) return { displayNone: false, visibilityHidden: false };
-    const rawDisplay = safeGetProp(style, 'display');
-    const displayNone = rawDisplay === DISPLAY.NONE
-      || (typeof rawDisplay === 'string' && rawDisplay.trim().toLowerCase() === 'none');
-    const visHidden = visibilityStateOfPlain(safeGetProp(style, 'visibility')) === true;
-    return { displayNone, visibilityHidden: visHidden };
-  } catch {
     return { displayNone: false, visibilityHidden: false };
   }
+  if (isTypedStyleRow(style)) return { displayNone: false, visibilityHidden: false };
+  const rawDisplay = safeGetProp(style, 'display');
+  const displayNone = rawDisplay === DISPLAY.NONE
+    || (typeof rawDisplay === 'string' && rawDisplay.trim().toLowerCase() === 'none');
+  const visHidden = visibilityStateOfPlain(safeGetProp(style, 'visibility')) === true;
+  return { displayNone, visibilityHidden: visHidden };
 }
 
 // ---------------------------------------------------------------------------
@@ -860,9 +835,9 @@ function extractBoxes(raw) {
   let rawFirst = null;
   const seen = new Set();
   for (let i = 0; i < limit; i += 1) {
-    let item = safeCall(() => raw[i], undefined);
+    let item = raw[i];
     if ((item === undefined || item === null) && typeof raw.item === 'function') {
-      item = safeCall(() => raw.item(i), undefined);
+      item = raw.item(i);
     }
     if (!item || typeof item !== 'object') continue;
     if (rawFirst === null) rawFirst = item;
@@ -1119,31 +1094,23 @@ function fingerprintWords(words) {
 // through. A resolver's v1 `getSideTables()` never feeds v1 record slot math
 // here: retired v1 records are not read at all (S6-5d).
 function resolveV2SideTables(opts, doc) {
-  try {
-    if (typeof opts.getStyleRecordV2SideTables === 'function') {
-      const tables = opts.getStyleRecordV2SideTables();
-      if (tables && typeof tables === 'object') return tables;
-    }
-    if (typeof opts.styleRecordV2SideTables === 'function') {
-      const tables = opts.styleRecordV2SideTables();
-      if (tables && typeof tables === 'object') return tables;
-    }
-    if (opts.styleRecordV2SideTables && typeof opts.styleRecordV2SideTables === 'object') {
-      return opts.styleRecordV2SideTables;
-    }
-  } catch {
-    // fall through to the doc-level v2 stamp
+  if (typeof opts.getStyleRecordV2SideTables === 'function') {
+    const tables = opts.getStyleRecordV2SideTables();
+    if (tables && typeof tables === 'object') return tables;
   }
-  try {
-    const attached = safeGetProp(doc, '_styleRecordV2SideTables');
-    if (typeof attached === 'function') {
-      const tables = attached();
-      if (tables && typeof tables === 'object') return tables;
-    } else if (attached && typeof attached === 'object') {
-      return attached;
-    }
-  } catch {
-    // ignore
+  if (typeof opts.styleRecordV2SideTables === 'function') {
+    const tables = opts.styleRecordV2SideTables();
+    if (tables && typeof tables === 'object') return tables;
+  }
+  if (opts.styleRecordV2SideTables && typeof opts.styleRecordV2SideTables === 'object') {
+    return opts.styleRecordV2SideTables;
+  }
+  const attached = safeGetProp(doc, '_styleRecordV2SideTables');
+  if (typeof attached === 'function') {
+    const tables = attached();
+    if (tables && typeof tables === 'object') return tables;
+  } else if (attached && typeof attached === 'object') {
+    return attached;
   }
   return null;
 }
@@ -1151,29 +1118,21 @@ function resolveV2SideTables(opts, doc) {
 function resolveSideTables(opts, doc) {
   const v2 = resolveV2SideTables(opts, doc);
   if (v2) return v2;
-  try {
-    if (typeof opts.getSideTables === 'function') {
-      const tables = opts.getSideTables();
-      if (tables && typeof tables === 'object') return tables;
-    }
-    if (typeof opts.sideTables === 'function') {
-      const tables = opts.sideTables();
-      if (tables && typeof tables === 'object') return tables;
-    }
-    if (opts.sideTables && typeof opts.sideTables === 'object') return opts.sideTables;
-  } catch {
-    // fall through to the doc-level fallback
+  if (typeof opts.getSideTables === 'function') {
+    const tables = opts.getSideTables();
+    if (tables && typeof tables === 'object') return tables;
   }
-  try {
-    const attached = safeGetProp(doc, '_transformSideTables');
-    if (typeof attached === 'function') {
-      const tables = attached();
-      if (tables && typeof tables === 'object') return tables;
-    } else if (attached && typeof attached === 'object') {
-      return attached;
-    }
-  } catch {
-    // ignore
+  if (typeof opts.sideTables === 'function') {
+    const tables = opts.sideTables();
+    if (tables && typeof tables === 'object') return tables;
+  }
+  if (opts.sideTables && typeof opts.sideTables === 'object') return opts.sideTables;
+  const attached = safeGetProp(doc, '_transformSideTables');
+  if (typeof attached === 'function') {
+    const tables = attached();
+    if (tables && typeof tables === 'object') return tables;
+  } else if (attached && typeof attached === 'object') {
+    return attached;
   }
   return null;
 }
@@ -1183,13 +1142,13 @@ function resolveStyleSource(node, opts) {
   let usedProvider = false;
   if (typeof opts.styleOf === 'function') {
     usedProvider = true;
-    provided = safeCall(() => opts.styleOf(node), null);
+    provided = opts.styleOf(node);
   }
   let nodeV2 = safeGetProp(node, 'styleRecordV2');
   if (!isV2StyleSource(nodeV2) && typeof opts.getStyleRecordV2 === 'function') {
     // Resolver v2 hook: the authoritative row for a node whose `styleRecordV2`
-    // stamp has not landed yet. `null` / an error leaves the node unstyled.
-    const hooked = safeCall(() => opts.getStyleRecordV2(node), null);
+    // stamp has not landed yet. `null` leaves the node unstyled; exceptions propagate.
+    const hooked = opts.getStyleRecordV2(node);
     if (isV2StyleSource(hooked)) nodeV2 = hooked;
   }
   if (isV2StyleSource(nodeV2)) {
@@ -1231,7 +1190,7 @@ export function packHit1(doc, options = {}) {
     : (typeof opts.getBoxExtras === 'function' ? opts.getBoxExtras : null);
   const sideTables = resolveSideTables(opts, doc);
 
-  const layoutFn = (node) => (customLayoutOf ? safeCall(() => customLayoutOf(node), null) : defaultHitLayoutOf(doc, node));
+  const layoutFn = (node) => (customLayoutOf ? customLayoutOf(node) : defaultHitLayoutOf(doc, node));
   const styleFn = (node) => resolveStyleSource(node, opts);
 
   const rows = [];
@@ -1355,7 +1314,7 @@ export function packHit1(doc, options = {}) {
     const extracted = extractBoxes(rawLayout);
     const boxes = extracted ? extracted.boxes : null;
     const rawFirst = extracted ? extracted.rawFirst : null;
-    const extras = boxExtrasFn ? safeCall(() => boxExtrasFn(node), null) : null;
+    const extras = boxExtrasFn ? boxExtrasFn(node) : null;
     const extrasObj = extras && typeof extras === 'object' ? extras : null;
 
     if (desc && desc.displayContents) {
@@ -1984,13 +1943,13 @@ function packHit1MemoInner(doc, opts) {
   const boxOffset = cw[11] >>> 0;
   const transformOffset = cw[13] >>> 0;
 
-  const layoutFn = (node) => (customLayoutOf ? safeCall(() => customLayoutOf(node), null) : defaultHitLayoutOf(doc, node));
+  const layoutFn = (node) => (customLayoutOf ? customLayoutOf(node) : defaultHitLayoutOf(doc, node));
   const styleFn = (node) => {
     let provided;
     let usedProvider = false;
     if (styleOf) {
       usedProvider = true;
-      provided = safeCall(() => styleOf(node), null);
+      provided = styleOf(node);
     }
     const nodeV2 = safeGetProp(node, 'styleRecordV2');
     if (isV2StyleSource(nodeV2) && (!usedProvider || provided === nodeV2)) return nodeV2;
@@ -2052,7 +2011,7 @@ function packHit1MemoInner(doc, opts) {
     if (isText && (!extracted || extracted.boxes.length === 0)) return { mode: 0 };
     const boxes = extracted ? extracted.boxes : null;
     const rawFirst = extracted ? extracted.rawFirst : null;
-    const extras = !isText && boxExtrasFn ? safeCall(() => boxExtrasFn(node), null) : null;
+    const extras = !isText && boxExtrasFn ? boxExtrasFn(node) : null;
     const extrasObj = extras && typeof extras === 'object' ? extras : null;
 
     let flags = isText ? HIT1_NODE_FLAG_TEXT : 0;
@@ -2185,7 +2144,7 @@ function packHit1MemoInner(doc, opts) {
     pushOriginBuf(memoScratch, node.origin);
     pushLayoutValsBuf(memoScratch, rawLayout);
     if (kind === 'element') {
-      const extras = !displayNone && boxExtrasFn ? safeCall(() => boxExtrasFn(node), null) : null;
+      const extras = !displayNone && boxExtrasFn ? boxExtrasFn(node) : null;
       if (extras && typeof extras === 'object') {
         memoScratch.pos = pushNum(memoScratch, memoScratch.pos, 1, 1);
         pushBoxValsBuf(memoScratch, extras);
