@@ -88,15 +88,32 @@ const STRING_BYTE_CACHE_MIN_UNITS = 12;
 const STRING_BYTE_CACHE_MAX_UNITS = 128;
 const stringByteCache = new Map();
 
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+let u16ViewSource = null;
+let u16View = null;
+
 function writeStringUnits(writer, text, units) {
   writer.u32(units);
   writer.ensure(units * 2);
   const buffer = writer.buffer;
   const o = writer.length;
-  for (let i = 0; i < units; i += 1) {
-    const unit = text.charCodeAt(i);
-    buffer[o + i * 2] = unit & 0xff;
-    buffer[o + i * 2 + 1] = (unit >>> 8) & 0xff;
+  if (IS_LITTLE_ENDIAN && ((buffer.byteOffset + o) & 1) === 0) {
+    const source = buffer.buffer;
+    if (source !== u16ViewSource || u16View === null) {
+      u16ViewSource = source;
+      u16View = new Uint16Array(source, 0, source.byteLength >>> 1);
+    }
+    let index = (buffer.byteOffset + o) >>> 1;
+    for (let i = 0; i < units; i += 1) {
+      u16View[index] = text.charCodeAt(i);
+      index += 1;
+    }
+  } else {
+    for (let i = 0; i < units; i += 1) {
+      const unit = text.charCodeAt(i);
+      buffer[o + i * 2] = unit & 0xff;
+      buffer[o + i * 2 + 1] = (unit >>> 8) & 0xff;
+    }
   }
   writer.length = o + units * 2;
 }
