@@ -5,7 +5,7 @@
 //  - `normalizeBackgroundRepeatEntry` resolves single axis keywords through a
 //    canonical map instead of trim/lowercase/Set chain per axis.
 // Verifies functional equivalence, cache isolation against caller mutation and
-// hostile layer safety (pure Node, no browser).
+// ADR-037 fail-closed propagation on throwing getters (pure Node, no browser).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -17,13 +17,8 @@ import {
 } from '../../src/air-assembly/background-layers-adapter.mjs';
 
 function referencePaintOrder(layerCount) {
-  let count = 0;
-  try {
-    count = typeof layerCount === 'number' && Number.isFinite(layerCount)
-      && layerCount > 0 ? Math.floor(layerCount) : 0;
-  } catch {
-    count = 0;
-  }
+  const count = typeof layerCount === 'number' && Number.isFinite(layerCount)
+    && layerCount > 0 ? Math.floor(layerCount) : 0;
   const order = [];
   for (let i = count - 1; i >= 0; i -= 1) order.push(i);
   return order;
@@ -112,16 +107,30 @@ test('HOT20 normalizeBackgroundRepeatEntry returns fresh records per call', () =
   assert.deepEqual(normalizeBackgroundRepeatEntry(axisLayer), { x: 'no-repeat', y: 'repeat' });
 });
 
-test('HOT20 normalizeBackgroundRepeatEntry never throws on hostile getters', () => {
+test('HOT20 ADR-037 throwing repeat getters fail closed instead of null fallback', () => {
+  let fallbackCalls = 0;
+  const noFallback = () => { fallbackCalls += 1; return null; };
+  const cause = new Error('boom-repeat-getter');
   const hostile = {
-    get repeat() { throw new Error('boom'); },
+    get repeat() { throw cause; },
   };
-  assert.equal(normalizeBackgroundRepeatEntry(hostile), null);
+  assert.throws(
+    () => normalizeBackgroundRepeatEntry(hostile),
+    (err) => err.code === 'ERR_BACKGROUND_LAYER_ADAPTER' && err.cause === cause,
+  );
   const hostileAxis = {};
-  Object.defineProperty(hostileAxis, 'x', { get() { throw new Error('boom'); }, enumerable: true });
-  Object.defineProperty(hostileAxis, 'y', { get() { throw new Error('boom'); }, enumerable: true });
-  assert.equal(normalizeBackgroundRepeatEntry({ backgroundRepeat: hostileAxis }), null);
-  assert.doesNotThrow(() => adaptBackgroundLayersForPaint([hostile]));
+  Object.defineProperty(hostileAxis, 'x', { get() { throw cause; }, enumerable: true });
+  Object.defineProperty(hostileAxis, 'y', { get() { throw cause; }, enumerable: true });
+  assert.throws(
+    () => normalizeBackgroundRepeatEntry({ backgroundRepeat: hostileAxis }),
+    (err) => err.code === 'ERR_BACKGROUND_LAYER_ADAPTER' && err.cause === cause,
+  );
+  assert.throws(
+    () => adaptBackgroundLayersForPaint([hostile]),
+    (err) => err.code === 'ERR_BACKGROUND_LAYER_ADAPTER' && err.cause === cause,
+  );
+  assert.equal(fallbackCalls, 0);
+  assert.equal(typeof noFallback, 'function');
 });
 
 test('HOT20 adaptBackgroundLayersForPaint preserves multi-layer order and fields', () => {
