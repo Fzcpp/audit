@@ -2261,8 +2261,15 @@ pub(crate) fn resolve_all_full(
     table: &RuleTable,
     tree: &Tree,
 ) -> (ResolveOutput, CascadeMatches, Vec<Option<ComputedEntry>>) {
+    resolve_all_full_with_index(table, tree, &SelectorIndex::build(table))
+}
+
+pub(crate) fn resolve_all_full_with_index(
+    table: &RuleTable,
+    tree: &Tree,
+    index: &SelectorIndex,
+) -> (ResolveOutput, CascadeMatches, Vec<Option<ComputedEntry>>) {
     let env = MediaEnv::from_tree(tree);
-    let index = SelectorIndex::build(table);
     let node_count = tree.nodes.len();
     let mut matched_per_node: CascadeMatches = vec![Vec::new(); node_count];
     let mut entries: Vec<Option<ComputedEntry>> = vec![None; node_count];
@@ -2382,6 +2389,16 @@ pub(crate) fn resolve_dirty_with_cache(
     cache: ResolveCache,
     dirty_indices: &[u32],
 ) -> Option<(ResolveOutput, CascadeMatches, Vec<Option<ComputedEntry>>)> {
+    resolve_dirty_with_cache_with_index(table, tree, cache, dirty_indices, &SelectorIndex::build(table))
+}
+
+pub(crate) fn resolve_dirty_with_cache_with_index(
+    table: &RuleTable,
+    tree: &Tree,
+    cache: ResolveCache,
+    dirty_indices: &[u32],
+    index: &SelectorIndex,
+) -> Option<(ResolveOutput, CascadeMatches, Vec<Option<ComputedEntry>>)> {
     if header_key(tree) != cache.header {
         return None;
     }
@@ -2442,7 +2459,6 @@ pub(crate) fn resolve_dirty_with_cache(
     } = cache;
     if invalid.iter().any(|&v| v) {
         let env = MediaEnv::from_tree(tree);
-        let index = SelectorIndex::build(table);
         for node_index in 0..node_count {
             if !invalid[node_index] {
                 continue;
