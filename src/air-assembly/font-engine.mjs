@@ -687,15 +687,13 @@ function familyListMemoStore(map, key, value) {
 // canonical complete CSS list string), or null when no family name is present.
 export function parseFamilyListInput(value) {
   if (typeof value === 'string') {
-    const cacheable = value.length <= FAMILY_LIST_MEMO_MAX_KEY;
-    if (cacheable) {
-      const cached = familyStringListMemo.get(value);
-      if (cached !== undefined) {
-        parseMemoStats.familyList.hits += 1;
-        return cached === FAMILY_LIST_NULL ? null : { names: cached.names.slice(), css: cached.css };
-      }
-      parseMemoStats.familyList.misses += 1;
+    const cached = familyStringListMemo.get(value);
+    if (cached !== undefined) {
+      parseMemoStats.familyList.hits += 1;
+      return cached === FAMILY_LIST_NULL ? null : { names: cached.names.slice(), css: cached.css };
     }
+    const cacheable = value.length <= FAMILY_LIST_MEMO_MAX_KEY;
+    if (cacheable) parseMemoStats.familyList.misses += 1;
     const result = parseFamilyListString(value);
     if (cacheable) {
       familyListMemoStore(familyStringListMemo, value, result === null
@@ -706,7 +704,7 @@ export function parseFamilyListInput(value) {
   }
   if (isArrayValue(value)) {
     const tag = memoTag(value);
-    const key = tag !== null ? `a${tag}` : null;
+    const key = tag !== null ? tag : null;
     if (key !== null) {
       const cached = familyArrayListMemo.get(key);
       if (cached !== undefined) {
@@ -715,9 +713,23 @@ export function parseFamilyListInput(value) {
       }
     }
     const names = [];
-    for (const item of safeArrayValues(value)) {
-      const name = literalFamilyName(item);
-      if (name) names.push(name);
+    let length = 0;
+    try {
+      length = value.length;
+    } catch (_lengthError) {
+      length = 0;
+    }
+    if (Number.isSafeInteger(length) && length > 0) {
+      for (let i = 0; i < length; i += 1) {
+        let item;
+        try {
+          item = value[i];
+        } catch (_itemError) {
+          continue;
+        }
+        const name = literalFamilyName(item);
+        if (name) names.push(name);
+      }
     }
     if (names.length === 0) {
       if (key !== null) {
@@ -2739,6 +2751,7 @@ export function createAssemblyFontEngine(options = {}) {
     const candidateModeSuffix = `${fontAssetHasNonDefaultFace ? 'w' : ''}${multiResolver ? 'm' : 's'}`;
     const candidateKeyBySpecEntry = new WeakMap();
     const candidatesBySpecEntry = new WeakMap();
+    const lookupBySpecEntry = new WeakMap();
 
     function candidateMemoKey(face, spec, fingerprint, memoKeyOwner) {
       if (memoKeyOwner !== undefined) {
@@ -2997,12 +3010,16 @@ export function createAssemblyFontEngine(options = {}) {
         return lookup;
       }
       const candidatesEntry = orderedCandidatesEntry(face, specEntry);
-      return {
+      const slot = lookupBySpecEntry.get(specEntry);
+      if (slot !== undefined && slot.candidatesEntry === candidatesEntry) return slot.lookup;
+      const lookup = {
         key: candidatesEntry.key,
         spec: specEntry.spec,
         names: candidatesEntry.names,
         candidates: candidatesEntry.entries,
       };
+      lookupBySpecEntry.set(specEntry, { candidatesEntry, lookup });
+      return lookup;
     }
 
     return {
@@ -3254,6 +3271,8 @@ export function createAssemblyFontEngine(options = {}) {
   }
 
   function kernelWhiteSpaceKeyword(whiteSpace) {
+    if (whiteSpace === 'normal' || whiteSpace === 'nowrap' || whiteSpace === 'pre'
+      || whiteSpace === 'pre-wrap' || whiteSpace === 'pre-line') return whiteSpace;
     if (typeof whiteSpace === 'number' && Number.isInteger(whiteSpace)) {
       return ['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line'][whiteSpace] || 'normal';
     }
@@ -3269,10 +3288,12 @@ export function createAssemblyFontEngine(options = {}) {
   }
 
   function kernelTextAlignKeyword(textAlign) {
+    if (textAlign === 'left') return 'left';
     if (typeof textAlign === 'number' && Number.isInteger(textAlign)) {
       return ['left', 'center', 'right', 'justify', 'left', 'right'][textAlign] || 'left';
     }
     if (typeof textAlign === 'string') {
+      if (textAlign === 'center' || textAlign === 'right' || textAlign === 'justify') return textAlign;
       const s = textAlign.trim().toLowerCase();
       if (s === 'center' || s === 'right' || s === 'justify') return s;
       if (s === 'end') return 'right';
@@ -3298,30 +3319,29 @@ export function createAssemblyFontEngine(options = {}) {
   // width/maxWidth options (px, rem × 16, em × fontSizePx, % of fontSizePx, bare numbers;
   // non-negative finite or fallback) so kernel-side alignment boxes match the JS oracle.
   function parseKernelLengthPx(value, fontSizePx, fallback) {
-    const ok = (n) => Number.isFinite(n) && n >= 0;
+    if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? value : fallback;
     if (value === undefined || value === null || value === '' || value === 'normal') return fallback;
-    if (typeof value === 'number') return ok(value) ? value : fallback;
     if (typeof value === 'string') {
       const s = value.trim().toLowerCase();
       if (!s || s === 'normal') return fallback;
       if (s.endsWith('px')) {
         const n = Number.parseFloat(s.slice(0, -2));
-        return ok(n) ? n : fallback;
+        return Number.isFinite(n) && n >= 0 ? n : fallback;
       }
       if (s.endsWith('rem')) {
         const n = Number.parseFloat(s.slice(0, -3));
-        return ok(n) ? n * 16 : fallback;
+        return Number.isFinite(n) && n >= 0 ? n * 16 : fallback;
       }
       if (s.endsWith('em')) {
         const n = Number.parseFloat(s.slice(0, -2));
-        return ok(n) ? n * fontSizePx : fallback;
+        return Number.isFinite(n) && n >= 0 ? n * fontSizePx : fallback;
       }
       if (s.endsWith('%')) {
         const n = Number.parseFloat(s.slice(0, -1));
-        return ok(n) ? (n / 100) * fontSizePx : fallback;
+        return Number.isFinite(n) && n >= 0 ? (n / 100) * fontSizePx : fallback;
       }
       const n = Number(s);
-      return ok(n) ? n : fallback;
+      return Number.isFinite(n) && n >= 0 ? n : fallback;
     }
     return fallback;
   }
@@ -3342,8 +3362,9 @@ export function createAssemblyFontEngine(options = {}) {
     });
     const normalized = breakInfo.text;
     const lineHeightInput = Number.isFinite(result.lineHeightPx) && result.lineHeightPx > 0 ? result.lineHeightPx : NaN;
+    const fontSizeForKernel = font && Number.isFinite(font.sizePx) ? font.sizePx : defaultSizePx;
     const kernelOpts = {
-      fontSizePx: font && Number.isFinite(font.sizePx) && font.sizePx > 0 ? font.sizePx : defaultSizePx,
+      fontSizePx: fontSizeForKernel > 0 ? fontSizeForKernel : defaultSizePx,
       letterSpacing: Number.isFinite(result.letterSpacing) ? result.letterSpacing : 0,
       wordSpacing: Number.isFinite(result.wordSpacing) ? result.wordSpacing : 0,
       lineHeightPx: lineHeightInput,
@@ -3356,6 +3377,7 @@ export function createAssemblyFontEngine(options = {}) {
     };
     const fullMeasure = facade.measure(normalized, kernelOpts);
     const lines = Array.isArray(result.lines) ? result.lines : [];
+    const fullAdvancesLength = Array.isArray(fullMeasure.advances) ? fullMeasure.advances.length : -1;
     const preserveSpaces = whiteSpaceKeyword === 'pre' || whiteSpaceKeyword === 'pre-wrap';
     const textAlign = kernelTextAlignKeyword(opts.textAlign);
     const lineWidths = new Array(lines.length);
@@ -3363,7 +3385,16 @@ export function createAssemblyFontEngine(options = {}) {
     for (let li = 0; li < lines.length; li += 1) {
       const line = lines[li];
       const glyphs = Array.isArray(line.glyphs) ? line.glyphs : [];
-      const hasPreservedTab = preserveSpaces && glyphs.some((glyph) => glyph && glyph.codePoint === 0x09);
+      let hasPreservedTab = false;
+      if (preserveSpaces) {
+        for (let gi = 0; gi < glyphs.length; gi += 1) {
+          const glyph = glyphs[gi];
+          if (glyph && glyph.codePoint === 0x09) {
+            hasPreservedTab = true;
+            break;
+          }
+        }
+      }
       if (line.justifyExtra > 0 || hasPreservedTab) {
         const w = Number.isFinite(line.width) ? line.width : 0;
         lineWidths[li] = w;
@@ -3400,7 +3431,7 @@ export function createAssemblyFontEngine(options = {}) {
       if (kernelAdvancesApply) {
         const lineText = typeof line.text === 'string' ? line.text : '';
         const measured = lineText === normalized && lines.length === 1
-          && glyphs.length === (Array.isArray(fullMeasure.advances) ? fullMeasure.advances.length : -1)
+          && glyphs.length === fullAdvancesLength
           ? fullMeasure
           : facade.measure(lineText, kernelOpts);
         const advances = measured && Array.isArray(measured.advances) ? measured.advances : [];
@@ -3425,8 +3456,8 @@ export function createAssemblyFontEngine(options = {}) {
       lineWidths[li] = sum;
       if (sum > contentWidth) contentWidth = sum;
     }
-    const fixedWidth = parseKernelLengthPx(opts.width, font && Number.isFinite(font.sizePx) ? font.sizePx : defaultSizePx, NaN);
-    const maxWidth = parseKernelLengthPx(opts.maxWidth, font && Number.isFinite(font.sizePx) ? font.sizePx : defaultSizePx, NaN);
+    const fixedWidth = parseKernelLengthPx(opts.width, fontSizeForKernel, NaN);
+    const maxWidth = parseKernelLengthPx(opts.maxWidth, fontSizeForKernel, NaN);
     const alignWidth = Number.isFinite(fixedWidth) ? fixedWidth : (Number.isFinite(maxWidth) ? maxWidth : contentWidth);
     const aligned = textAlign === 'center' || textAlign === 'right' || textAlign === 'justify';
     const rectWidth = aligned
