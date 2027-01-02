@@ -1515,9 +1515,10 @@ function ownDataPropertyMask(value) {
 // DESCRIPTOR_STYLE_KEYS descriptors enter the identity cache; class instances, custom prototypes
 // and Proxies keep the conservative computeDescriptorMemoEntry path.
 function isPlainDescriptorIdentityTarget(value) {
-  if (value === null || typeof value !== 'object' || isArrayValue(value)) return false;
-  if (proxyStatus(value) === true) return false;
+  if (value === null || typeof value !== 'object') return false;
   try {
+    if (Array.isArray(value)) return false;
+    if (proxyProbe !== null && proxyProbe(value)) return false;
     const proto = builtinGetPrototypeOf(value);
     if (proto === null) return true;
     if (proto !== Object.prototype) return false;
@@ -3734,10 +3735,14 @@ export function createAssemblyFontEngine(options = {}) {
       : layoutMemoValsA;
     const optsVals = pair.opts;
     const fontVals = pair.font;
-    for (let i = 0; i < optsSlots.length; i += 1) optsSlots[i] = undefined;
-    for (let i = 0; i < fontSlots.length; i += 1) fontSlots[i] = undefined;
-    for (let i = 0; i < optsVals.length; i += 1) optsVals[i] = undefined;
-    for (let i = 0; i < fontVals.length; i += 1) fontVals[i] = undefined;
+    for (let i = 0; i < fontSlots.length; i += 1) {
+      fontSlots[i] = undefined;
+      fontVals[i] = undefined;
+    }
+    for (let i = 0; i < optsSlots.length; i += 1) {
+      optsSlots[i] = undefined;
+      optsVals[i] = undefined;
+    }
     let optsPresent = 0;
     for (let i = 0; i < optsKeys.length; i += 1) {
       const key = optsKeys[i];
@@ -3746,10 +3751,15 @@ export function createAssemblyFontEngine(options = {}) {
       if (idx < 0) continue;
       const value = opts[key];
       if (value === undefined) continue;
-      const tag = layoutMemoValueTag(value);
+      const valueType = typeof value;
+      const tag = valueType === 'string'
+        ? 's' + value.length + ':' + value
+        : (valueType === 'number'
+          ? 'n:' + value
+          : (valueType === 'boolean' ? (value ? 'b1' : 'b0') : layoutMemoValueTag(value)));
       if (tag === null) return null;
       optsSlots[idx] = idx + ',' + tag.length + ':' + tag + ';';
-      optsVals[idx] = value !== null && typeof value === 'object' ? { tag } : value;
+      optsVals[idx] = value !== null && valueType === 'object' ? { tag } : value;
       optsPresent += 1;
     }
     let fontPresent = 0;
@@ -3760,10 +3770,15 @@ export function createAssemblyFontEngine(options = {}) {
       if (idx < 0) continue;
       const value = font[key];
       if (value === undefined) continue;
-      const tag = layoutMemoValueTag(value);
+      const valueType = typeof value;
+      const tag = valueType === 'string'
+        ? 's' + value.length + ':' + value
+        : (valueType === 'number'
+          ? 'n:' + value
+          : (valueType === 'boolean' ? (value ? 'b1' : 'b0') : layoutMemoValueTag(value)));
       if (tag === null) return null;
       fontSlots[idx] = idx + ',' + tag.length + ':' + tag + ';';
-      fontVals[idx] = value !== null && typeof value === 'object' ? { tag } : value;
+      fontVals[idx] = value !== null && valueType === 'object' ? { tag } : value;
       fontPresent += 1;
     }
     const wsTag = wsType === 'number'
