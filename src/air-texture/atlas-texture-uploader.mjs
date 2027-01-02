@@ -171,51 +171,117 @@ function bytesPerPixelFor(format) {
   return glyphPageBytesPerPixel(format);
 }
 
-function pageBytes(page) {
-  const data = page && typeof page.getPixels === 'function' ? page.getPixels() : (page ? page.data : null);
-  if (!data) return null;
+const BYTE_VIEW_CACHE = new WeakMap();
+const WHOLE_U32_CACHE = new WeakMap();
+
+function cachedByteView(data) {
   if (data instanceof Uint8Array) return data;
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  if (data instanceof ArrayBuffer) {
+    let view = BYTE_VIEW_CACHE.get(data);
+    if (view === undefined) {
+      view = new Uint8Array(data);
+      BYTE_VIEW_CACHE.set(data, view);
+    }
+    return view;
+  }
+  if (ArrayBuffer.isView(data)) {
+    let view = BYTE_VIEW_CACHE.get(data);
+    if (view === undefined || view.byteOffset !== data.byteOffset || view.byteLength !== data.byteLength) {
+      view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      BYTE_VIEW_CACHE.set(data, view);
+    }
+    return view;
+  }
   return null;
 }
 
-// Strides are in PIXELS; the byte offset of pixel column x is x * bpp
-// (M1036: previously the stride was used raw as a byte stride while x was
-// scaled by bpp, so rgba8 (>= 2px wide) rects compared/copied the wrong
-// rows — a dirty rgba glyph could be deduped against, or copied from, bytes
-// belonging to a different glyph, desyncing the shadow from the page).
-// M53 R2: word-at-a-time rows. Both row starts share the same pixel x, so
-// their byte offsets differ only by the stride delta; comparing 32-bit
-// words is exact when the row length is a multiple of 4 bytes and both
-// offsets are 4-aligned, with a bytewise tail for the remainder (and a
-// fully bytewise fallback when alignment is unavailable). Semantics are
-// identical: true iff every byte in the rect matches, false on any
-// out-of-bounds row (length checks run per row before comparing).
+function pageBytes(page) {
+  const data = page && typeof page.getPixels === 'function' ? page.getPixels() : (page ? page.data : null);
+  if (!data) return null;
+  return cachedByteView(data);
+}
+
+function wholeU32View(buffer) {
+  const words = buffer.byteLength >>> 2;
+  if (words === 0) return null;
+  let view = WHOLE_U32_CACHE.get(buffer);
+  if (view === undefined || view.length !== words) {
+    view = new Uint32Array(buffer, 0, words);
+    WHOLE_U32_CACHE.set(buffer, view);
+  }
+  return view;
+}
+
+const WHOLE_DV_CACHE = new WeakMap();
+
+function wholeDVView(buffer) {
+  let view = WHOLE_DV_CACHE.get(buffer);
+  if (view === undefined || view.byteLength !== buffer.byteLength) {
+    view = new DataView(buffer);
+    WHOLE_DV_CACHE.set(buffer, view);
+  }
+  return view;
+}
+
 function sameBytesInRect(a, strideA, b, strideB, rect, bpp = 1) {
   if (!a || !b) return false;
   const rowBytes = rect.w * bpp;
-  for (let row = 0; row < rect.h; row += 1) {
-    const ra = ((rect.y + row) * strideA + rect.x) * bpp;
-    const rb = ((rect.y + row) * strideB + rect.x) * bpp;
-    if (ra + rowBytes > a.length || rb + rowBytes > b.length) return false;
-    const words = Math.floor(rowBytes / 4);
-    let rowEqual = true;
-    if (words > 0
-      && a instanceof Uint8Array && b instanceof Uint8Array && a.constructor === b.constructor
-      && (a.byteOffset + ra) % 4 === 0 && (b.byteOffset + rb) % 4 === 0) {
-      const wa = new Uint32Array(a.buffer, a.byteOffset + ra, words);
-      const wb = new Uint32Array(b.buffer, b.byteOffset + rb, words);
-      for (let wi = 0; wi < words; wi += 1) {
-        if (wa[wi] !== wb[wi]) { rowEqual = false; break; }
-      }
-    } else {
-      for (let col = 0; col < words * 4; col += 1) {
-        if (a[ra + col] !== b[rb + col]) { rowEqual = false; break; }
+  const h = rect.h;
+  const words = (rowBytes / 4) | 0;
+  const headBytes = words * 4;
+  const sStep = strideA * bpp;
+  const tStep = strideB * bpp;
+  const ra0 = rect.y * sStep + rect.x * bpp;
+  const rb0 = rect.y * tStep + rect.x * bpp;
+  if (words > 0 && a instanceof Uint8Array && b instanceof Uint8Array) {
+    const sa0 = a.byteOffset + ra0;
+    const sb0 = b.byteOffset + rb0;
+    if ((sa0 & 3) === 0 && (sb0 & 3) === 0 && (sStep & 3) === 0 && (tStep & 3) === 0) {
+      const wa = wholeU32View(a.buffer);
+      const wb = wholeU32View(b.buffer);
+      if (wa && wb) {
+        const wi0A = sa0 >>> 2;
+        const wi0B = sb0 >>> 2;
+        const wsA = sStep >>> 2;
+        const wsB = tStep >>> 2;
+        for (let row = 0; row < h; row += 1) {
+          const ra = ra0 + row * sStep;
+          const rb = rb0 + row * tStep;
+          if (ra + rowBytes > a.length || rb + rowBytes > b.length) return false;
+          const offA = wi0A + row * wsA;
+          const offB = wi0B + row * wsB;
+          for (let wi = 0; wi < words; wi += 1) {
+            if (wa[offA + wi] !== wb[offB + wi]) return false;
+          }
+          for (let col = headBytes; col < rowBytes; col += 1) {
+            if (a[ra + col] !== b[rb + col]) return false;
+          }
+        }
+        return true;
       }
     }
-    if (!rowEqual) return false;
-    for (let col = words * 4; col < rowBytes; col += 1) {
+    const dva = wholeDVView(a.buffer);
+    const dvb = wholeDVView(b.buffer);
+    for (let row = 0; row < h; row += 1) {
+      const ra = ra0 + row * sStep;
+      const rb = rb0 + row * tStep;
+      if (ra + rowBytes > a.length || rb + rowBytes > b.length) return false;
+      const pa = a.byteOffset + ra;
+      const pb = b.byteOffset + rb;
+      for (let col = 0; col < headBytes; col += 4) {
+        if (dva.getUint32(pa + col, true) !== dvb.getUint32(pb + col, true)) return false;
+      }
+      for (let col = headBytes; col < rowBytes; col += 1) {
+        if (a[ra + col] !== b[rb + col]) return false;
+      }
+    }
+    return true;
+  }
+  for (let row = 0; row < h; row += 1) {
+    const ra = ra0 + row * sStep;
+    const rb = rb0 + row * tStep;
+    if (ra + rowBytes > a.length || rb + rowBytes > b.length) return false;
+    for (let col = 0; col < rowBytes; col += 1) {
       if (a[ra + col] !== b[rb + col]) return false;
     }
   }
@@ -224,9 +290,61 @@ function sameBytesInRect(a, strideA, b, strideB, rect, bpp = 1) {
 
 function copyRectInto(dst, dstStride, src, srcStride, rect, bpp = 1) {
   const rowBytes = rect.w * bpp;
-  for (let row = 0; row < rect.h; row += 1) {
-    const s = ((rect.y + row) * srcStride + rect.x) * bpp;
-    const d = ((rect.y + row) * dstStride + rect.x) * bpp;
+  const h = rect.h;
+  const sStep = srcStride * bpp;
+  const dStep = dstStride * bpp;
+  const s0 = rect.y * sStep + rect.x * bpp;
+  const d0 = rect.y * dStep + rect.x * bpp;
+  if (sStep === rowBytes && dStep === rowBytes && s0 >= 0 && d0 >= 0
+    && s0 + rowBytes * h <= src.length && d0 + rowBytes * h <= dst.length) {
+    dst.set(src.subarray(s0, s0 + rowBytes * h), d0);
+    return;
+  }
+  if (rowBytes >= 8 && rowBytes <= 48 && dst instanceof Uint8Array && src instanceof Uint8Array) {
+    const words = (rowBytes / 4) | 0;
+    const headBytes = words * 4;
+    if (words > 0 && (((src.byteOffset + s0) | (dst.byteOffset + d0) | sStep | dStep) & 3) === 0) {
+      const ws = wholeU32View(src.buffer);
+      const wd = wholeU32View(dst.buffer);
+      if (ws && wd) {
+        const si0 = (src.byteOffset + s0) >>> 2;
+        const di0 = (dst.byteOffset + d0) >>> 2;
+        const sWS = sStep >>> 2;
+        const dWS = dStep >>> 2;
+        for (let row = 0; row < h; row += 1) {
+          const sOff = s0 + row * sStep;
+          const dOff = d0 + row * dStep;
+          if (sOff + rowBytes > src.length || dOff + rowBytes > dst.length) return;
+          const si = si0 + row * sWS;
+          const di = di0 + row * dWS;
+          for (let k = 0; k < words; k += 1) wd[di + k] = ws[si + k];
+          for (let col = headBytes; col < rowBytes; col += 1) dst[dOff + col] = src[sOff + col];
+        }
+        return;
+      }
+    }
+    if (words > 0) {
+      const dvs = wholeDVView(src.buffer);
+      const dvd = wholeDVView(dst.buffer);
+      const baseS = src.byteOffset;
+      const baseD = dst.byteOffset;
+      for (let row = 0; row < h; row += 1) {
+        const sOff = s0 + row * sStep;
+        const dOff = d0 + row * dStep;
+        if (sOff + rowBytes > src.length || dOff + rowBytes > dst.length) return;
+        const qs = baseS + sOff;
+        const qd = baseD + dOff;
+        for (let col = 0; col < headBytes; col += 4) {
+          dvd.setUint32(qd + col, dvs.getUint32(qs + col, true), true);
+        }
+        for (let col = headBytes; col < rowBytes; col += 1) dst[dOff + col] = src[sOff + col];
+      }
+      return;
+    }
+  }
+  for (let row = 0; row < h; row += 1) {
+    const s = s0 + row * sStep;
+    const d = d0 + row * dStep;
     if (s + rowBytes > src.length || d + rowBytes > dst.length) return;
     dst.set(src.subarray(s, s + rowBytes), d);
   }
@@ -241,11 +359,12 @@ function refreshShadow(entry, bytes) {
     entry.shadow = new Uint8Array(bytes);
     return;
   }
-  const view = bytes.subarray(0, entry.byteLength);
-  if (entry.shadow && entry.shadow.length === entry.byteLength && view.length === entry.byteLength) {
-    entry.shadow.set(view);
+  if (entry.shadow && entry.shadow.length === entry.byteLength
+    && bytes.length >= entry.byteLength) {
+    entry.shadow.set(bytes.subarray(0, entry.byteLength));
     return;
   }
+  const view = bytes.subarray(0, entry.byteLength);
   entry.shadow = new Uint8Array(view);
 }
 
@@ -774,12 +893,16 @@ export function createGlyphAtlasUploader(options = {}) {
       const r = rectsToSend[i];
       stagingBytesNeeded += r.w * r.h * bpp;
     }
-    if (!entry.staging || entry.staging.length < stagingBytesNeeded) {
+    if (!entry.staging || entry.staging.byteLength < stagingBytesNeeded) {
       entry.staging = new Uint8Array(stagingBytesNeeded);
     }
     const staging = entry.staging;
     const pageWidth = entry.width;
     const rowStride = pageWidth * bpp;
+    const bytesOffset = bytes.byteOffset;
+    const stagingOffsetBase = staging.byteOffset;
+    const dvs = wholeDVView(bytes.buffer);
+    const dvd = wholeDVView(staging.buffer);
     let stagingOffset = 0;
     let count = 0;
     let sentBytes = 0;
@@ -791,12 +914,29 @@ export function createGlyphAtlasUploader(options = {}) {
       const rectY = r.y;
       const tightBytes = rectW * rectH * bpp;
       const tight = staging.subarray(stagingOffset, stagingOffset + tightBytes);
+      const curOffset = stagingOffset;
       stagingOffset += tightBytes;
       const rowBytes = rectW * bpp;
-      let srcStart = (rectY * pageWidth + rectX) * bpp;
-      for (let row = 0; row < rectH; row += 1) {
-        tight.set(bytes.subarray(srcStart, srcStart + rowBytes), row * rowBytes);
-        srcStart += rowStride;
+      const srcBase = (rectY * pageWidth + rectX) * bpp;
+      if (rectW === pageWidth) {
+        const len = rowBytes * rectH;
+        tight.set(bytes.subarray(srcBase, srcBase + len), 0);
+      } else if (rowBytes >= 4 && rowBytes <= 48 && rowBytes % 4 === 0) {
+        const words = (rowBytes / 4) | 0;
+        const dstByteStart = stagingOffsetBase + curOffset;
+        for (let row = 0; row < rectH; row += 1) {
+          const srcStart = srcBase + row * rowStride;
+          const dstRow = dstByteStart + row * rowBytes;
+          for (let col = 0; col < rowBytes; col += 4) {
+            dvd.setUint32(dstRow + col, dvs.getUint32(bytesOffset + srcStart + col, true), true);
+          }
+        }
+      } else {
+        let srcStart = srcBase;
+        for (let row = 0; row < rectH; row += 1) {
+          tight.set(bytes.subarray(srcStart, srcStart + rowBytes), row * rowBytes);
+          srcStart += rowStride;
+        }
       }
       let ok = false;
       try {
