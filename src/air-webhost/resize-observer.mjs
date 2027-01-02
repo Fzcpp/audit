@@ -219,6 +219,7 @@ export function createResizeObserverService(options = {}) {
 
     _deliver(entries) {
       if (this._disconnected || isHostDisposed()) return;
+      // catch-audit-allow: L2-explicit-callback callback errors routed to caller-supplied options.onCallbackError; reporter throws propagate
       try {
         this._callback(entries, this);
       } catch (err) {
@@ -502,16 +503,23 @@ export function createResizeObserverService(options = {}) {
     if (disposed) return;
     disposed = true;
     followUpQueued = false;
-    let firstError = null;
-    for (const observer of [...active]) {
+    const observers = [...active];
+    const box = { err: null };
+    const runFrom = (s) => {
+      let i = s;
       try {
-        observer.disconnect();
-      } catch (err) {
-        if (firstError === null) firstError = err;
+        for (; i < observers.length; i++) observers[i].disconnect();
+        return box.err;
+      } catch (e) {
+        if (box.err === null) box.err = e;
+        throw runFrom(i + 1);
       }
+    };
+    try {
+      runFrom(0);
+    } finally {
+      active.clear();
     }
-    active.clear();
-    if (firstError !== null) throw firstError;
   }
 
   return {

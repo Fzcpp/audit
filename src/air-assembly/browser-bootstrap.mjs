@@ -57,15 +57,20 @@ function isUsableEnv(value) {
   try {
     Array.isArray(value);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'browserBootstrapAir1: options.env must be an injected host environment object',
+      { cause: err },
+    );
   }
 }
 
-function optionsObjectError() {
+function optionsObjectError(cause) {
   return airAssemblyError(
     AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
     'browserBootstrapAir1: options object is required',
+    cause === undefined ? undefined : { cause },
   );
 }
 
@@ -77,8 +82,8 @@ export function browserBootstrapAir1(options = {}) {
   let optionsIsArray = false;
   try {
     optionsIsArray = Array.isArray(options);
-  } catch {
-    throw optionsObjectError();
+  } catch (err) {
+    throw optionsObjectError(err);
   }
   if (!options || typeof options !== 'object' || optionsIsArray) {
     throw optionsObjectError();
