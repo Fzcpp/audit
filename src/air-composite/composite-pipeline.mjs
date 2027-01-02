@@ -2,8 +2,9 @@
  * Standard composite pipeline wiring for air-runtime `deps.composite` (M572).
  *
  * Factory: `createCompositePipeline({ gl, fboPool?, blur?, viewport?, layers?, elementFilter? })` (plus optional
- * `throwOnError` / `errorMode: 'return'` and backdrop-blur passthroughs `algorithm`, `levels`,
- * `dpr`, `scale`, `blurScale`, `tintColor` forwarded to the internal backdrop pass).
+ * backdrop-blur passthroughs `algorithm`, `levels`, `dpr`, `scale`, `blurScale`, `tintColor`
+ * forwarded to the internal backdrop pass). Error-return knobs (`throwOnError: false`,
+ * `errorMode: 'return'`) are rejected per ADR-037: failures always throw typed errors.
  *
  * The returned handle exposes `composite(ctx)` / `present(ctx)` (exact aliases; `run` too) so it
  * can be passed straight as assembly `options.composite` / runtime `deps.composite`. The runtime
@@ -74,9 +75,9 @@
  *
  * Errors are fail-closed structured `CompositePipelineError`s (`code` in
  * `COMPOSITE_PIPELINE_ERROR_CODES`, `details`, `cause`; the underlying backdrop code is kept as
- * `details.backdropCode`) unless `throwOnError: false` / `errorMode: 'return'` (factory or
- * per-call), in which case a `{ ok: false, code, ... }` result is returned and remaining phases
- * are aborted. Backdrop item geometry pre-validation stays in the backdrop pass (invalid items
+ * `details.backdropCode`) and are always thrown; `throwOnError: false` / `errorMode: 'return'`
+ * are rejected (factory or per-call). Group validation errors throw `RenderContractError`.
+ * Backdrop item geometry pre-validation stays in the backdrop pass (invalid items
  * fail before any blur GL work); `before-blur` layers that already ran are not rolled back —
  * their GL effects are state-restored, host side effects remain the caller's responsibility.
  *
@@ -151,7 +152,7 @@ import { createCompositePrograms } from './blur.mjs';
 const KERNEL_EXPANDED_INSTANCE_STREAM = 'kernel-expanded';
 const KERNEL_INSTANCE_RANGE_STRIDE_U32 = 2;
 
-const GL_FALLBACK = Object.freeze({
+const GL_ENUM_DEFAULTS = Object.freeze({
   FRAMEBUFFER: 0x8d40,
   DRAW_FRAMEBUFFER: 0x8ca9,
   READ_FRAMEBUFFER: 0x8ca8,
@@ -188,16 +189,11 @@ const GL_ENUM_DIRECT = Object.freeze({});
 
 function readEnumDirectly(gl, key) {
   const value = gl[key];
-  return value === undefined || value === null ? GL_FALLBACK[key] : value;
+  return value === undefined || value === null ? GL_ENUM_DEFAULTS[key] : value;
 }
 
 function immutableEnumValue(gl, key) {
-  let desc;
-  try {
-    desc = Object.getOwnPropertyDescriptor(gl, key);
-  } catch {
-    return undefined;
-  }
+  const desc = Object.getOwnPropertyDescriptor(gl, key);
   if (desc !== undefined && desc.get === undefined && desc.set === undefined
     && desc.writable === false && desc.configurable === false
     && desc.value !== undefined && desc.value !== null) {
@@ -207,7 +203,7 @@ function immutableEnumValue(gl, key) {
 }
 
 function enumOf(gl, key) {
-  if (gl === null || gl === undefined) return GL_FALLBACK[key];
+  if (gl === null || gl === undefined) return GL_ENUM_DEFAULTS[key];
   const kind = typeof gl;
   if (kind !== 'object' && kind !== 'function') return readEnumDirectly(gl, key);
   let table = GL_ENUM_CACHE.get(gl);
@@ -225,17 +221,6 @@ function enumOf(gl, key) {
   }
   table[key] = GL_ENUM_DIRECT;
   return readEnumDirectly(gl, key);
-}
-
-function callIf(gl, method, a, b, c, d) {
-  if (!gl || typeof gl[method] !== 'function') return undefined;
-  switch (arguments.length) {
-    case 2: return gl[method]();
-    case 3: return gl[method](a);
-    case 4: return gl[method](a, b);
-    case 5: return gl[method](a, b, c);
-    default: return gl[method](a, b, c, d);
-  }
 }
 
 function isObjectLike(value) {
@@ -340,9 +325,9 @@ function collectPlanFilterBareItems(planSource) {
   }
   if (list === null) {
     const collected = collectFilterItems(planSource);
-    const fallback = new Array(collected.length);
-    for (let i = 0; i < collected.length; i += 1) fallback[i] = collected[i].item;
-    return fallback;
+    const bareItems = new Array(collected.length);
+    for (let i = 0; i < collected.length; i += 1) bareItems[i] = collected[i].item;
+    return bareItems;
   }
   const out = [];
   for (let i = 0; i < list.length; i += 1) {
@@ -371,22 +356,18 @@ function readGroupBounds(raw) {
   let y;
   let w;
   let h;
-  try {
-    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
-      if (raw.length < 4) return null;
-      x = Number(raw[0]);
-      y = Number(raw[1]);
-      w = Number(raw[2]);
-      h = Number(raw[3]);
-    } else if (raw && typeof raw === 'object') {
-      x = Number(raw.x !== undefined ? raw.x : raw.left);
-      y = Number(raw.y !== undefined ? raw.y : raw.top);
-      w = Number(raw.width !== undefined ? raw.width : raw.w);
-      h = Number(raw.height !== undefined ? raw.height : raw.h);
-    } else {
-      return null;
-    }
-  } catch {
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    if (raw.length < 4) return null;
+    x = Number(raw[0]);
+    y = Number(raw[1]);
+    w = Number(raw[2]);
+    h = Number(raw[3]);
+  } else if (raw && typeof raw === 'object') {
+    x = Number(raw.x !== undefined ? raw.x : raw.left);
+    y = Number(raw.y !== undefined ? raw.y : raw.top);
+    w = Number(raw.width !== undefined ? raw.width : raw.w);
+    h = Number(raw.height !== undefined ? raw.height : raw.h);
+  } else {
     return null;
   }
   if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)
@@ -404,22 +385,18 @@ function readViewportSize(candidate) {
   let width = null;
   let height = null;
   let dpr = null;
-  try {
-    if (Array.isArray(candidate) || ArrayBuffer.isView(candidate)) {
-      if (candidate.length >= 4) {
-        width = positiveFinite(candidate[2]);
-        height = positiveFinite(candidate[3]);
-      } else if (candidate.length >= 2) {
-        width = positiveFinite(candidate[0]);
-        height = positiveFinite(candidate[1]);
-      }
-    } else if (typeof candidate === 'object') {
-      width = positiveFinite(candidate.width !== undefined ? candidate.width : candidate.w);
-      height = positiveFinite(candidate.height !== undefined ? candidate.height : candidate.h);
-      dpr = positiveFinite(candidate.dpr);
+  if (Array.isArray(candidate) || ArrayBuffer.isView(candidate)) {
+    if (candidate.length >= 4) {
+      width = positiveFinite(candidate[2]);
+      height = positiveFinite(candidate[3]);
+    } else if (candidate.length >= 2) {
+      width = positiveFinite(candidate[0]);
+      height = positiveFinite(candidate[1]);
     }
-  } catch {
-    return null;
+  } else if (typeof candidate === 'object') {
+    width = positiveFinite(candidate.width !== undefined ? candidate.width : candidate.w);
+    height = positiveFinite(candidate.height !== undefined ? candidate.height : candidate.h);
+    dpr = positiveFinite(candidate.dpr);
   }
   if (width === null || height === null) return null;
   return { width, height, dpr: dpr !== null ? dpr : 1 };
@@ -496,7 +473,7 @@ export function createCompositePipelineError(code, message, details = undefined,
   if (cause !== undefined) err.cause = cause;
   if (Ctor && Ctor !== Error && err instanceof Ctor === false) {
     // Keep constructor compatibility for callers passing TypeError/RangeError.
-    try { Object.setPrototypeOf(err, Ctor.prototype); } catch { /* keep RenderContractError */ }
+    Object.setPrototypeOf(err, Ctor.prototype);
     // Restore RenderContractError identity fields after prototype swap.
     err.name = 'CompositePipelineError';
     err.code = code;
@@ -519,28 +496,23 @@ function makeError(code, message, details, cause, Ctor) {
 // current through those wrappers, so the tracked cap read is query-free in
 // both the normal and the letterbox-proxy modes (caps are not proxied). That
 // only holds while the tracker's `trackedGLStateMutator` wrappers are still
-// the installed methods: an untracked context (unwrappable/frozen fallback)
-// re-reads ~27 parameters per tracked read, and a host that replaces
-// enable/disable after the seed bypasses the cache. Any other method
-// identity returns null, so restore re-applies every saved cap
-// unconditionally exactly like the pre-M462 code (still zero queries).
+// the installed methods: an untracked context re-reads parameters per tracked
+// read, and a host that replaces enable/disable after the seed bypasses the cache.
+// Any other method identity returns null, so restore re-applies every saved cap
+// unconditionally (zero queries). Getter/tracker errors propagate (ADR-037).
 const TRACKED_CAP_MUTATOR_NAME = 'trackedGLStateMutator';
 function readTrackedCapsForRestore(gl) {
-  try {
-    if (typeof gl.enable !== 'function' || typeof gl.disable !== 'function'
-      || gl.enable.name !== TRACKED_CAP_MUTATOR_NAME
-      || gl.disable.name !== TRACKED_CAP_MUTATOR_NAME) {
-      return null;
-    }
-    const liveCaps = {};
-    for (let i = 0; i < CAP_RESTORE_KEYS.length; i += 1) {
-      const key = CAP_RESTORE_KEYS[i];
-      liveCaps[key] = readTrackedCapEnabled(gl, key);
-    }
-    return liveCaps;
-  } catch {
+  if (typeof gl.enable !== 'function' || typeof gl.disable !== 'function'
+    || gl.enable.name !== TRACKED_CAP_MUTATOR_NAME
+    || gl.disable.name !== TRACKED_CAP_MUTATOR_NAME) {
     return null;
   }
+  const liveCaps = {};
+  for (let i = 0; i < CAP_RESTORE_KEYS.length; i += 1) {
+    const key = CAP_RESTORE_KEYS[i];
+    liveCaps[key] = readTrackedCapEnabled(gl, key);
+  }
+  return liveCaps;
 }
 
 function restoreGLState(gl, saved) {
@@ -549,47 +521,55 @@ function restoreGLState(gl, saved) {
   const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
   const textureTarget = enumOf(gl, 'TEXTURE_2D');
   const texture0 = enumOf(gl, 'TEXTURE0');
+  if (typeof gl.bindFramebuffer !== 'function' || typeof gl.viewport !== 'function'
+    || typeof gl.useProgram !== 'function' || typeof gl.activeTexture !== 'function'
+    || typeof gl.bindTexture !== 'function') {
+    throw makeError(
+      COMPOSITE_PIPELINE_ERROR_CODES.GL_REQUIRED,
+      'restoreGLState: required WebGL state methods are missing on gl',
+      { stage: 'gl-state' },
+      undefined,
+      TypeError,
+    );
+  }
   // M1037: query-free diff-skip for non-proxied GL state. Cached values are
   // trusted only when isFullyTrackedContext confirms every setter wrapper
   // feeding them (and getParameter) is still the tracker's own wrapper; an
-  // untracked context, post-seed method replacement, or read failure returns
-  // null and falls back to unconditional restore with zero extra queries.
-  // viewport and scissorBox stay unconditional so boot's viewport/scissor
-  // proxy mapping is exercised on every restore (M462 rule).
+  // untracked context or post-seed method replacement returns null and
+  // restores unconditionally with zero extra queries. Tracker/getter read
+  // failures propagate instead of falling back (ADR-037). viewport and
+  // scissorBox stay unconditional (M462 rule).
   let live = null;
-  try {
-    if (isFullyTrackedContext(gl)) {
-      live = {
-        drawFb: readTrackedDrawFramebuffer(gl),
-        readFb: readTrackedReadFramebuffer(gl),
-        prog: readTrackedCurrentProgram(gl),
-        vao: readTrackedVao(gl),
-        clearColor: readTrackedClearColor(gl),
-        blend: readTrackedBlend(gl),
-      };
-    }
-  } catch {
-    live = null;
+  if (isFullyTrackedContext(gl)) {
+    live = {
+      drawFb: readTrackedDrawFramebuffer(gl),
+      readFb: readTrackedReadFramebuffer(gl),
+      prog: readTrackedCurrentProgram(gl),
+      vao: readTrackedVao(gl),
+      clearColor: readTrackedClearColor(gl),
+      blend: readTrackedBlend(gl),
+    };
   }
   if (!live || live.drawFb === undefined || live.drawFb !== saved.drawFb) {
-    callIf(gl, 'bindFramebuffer', drawTarget, saved.drawFb);
+    gl.bindFramebuffer(drawTarget, saved.drawFb);
   }
   if (!live || live.readFb === undefined || live.readFb !== saved.readFb) {
-    callIf(gl, 'bindFramebuffer', readTarget, saved.readFb);
+    gl.bindFramebuffer(readTarget, saved.readFb);
   }
   if (saved.viewport) {
-    callIf(gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
+    gl.viewport(saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
   }
   if (saved.scissorBox) {
-    callIf(gl, 'scissor', saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
+    if (typeof gl.scissor !== 'function') throw makeError(COMPOSITE_PIPELINE_ERROR_CODES.GL_REQUIRED, 'restoreGLState: gl.scissor is required', { stage: 'gl-state' }, undefined, TypeError);
+    gl.scissor(saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
   }
   const savedProg = saved.prog || null;
   if (!live || live.prog === undefined || live.prog !== savedProg) {
-    callIf(gl, 'useProgram', savedProg);
+    gl.useProgram(savedProg);
   }
   if (saved.vao !== undefined && typeof gl.bindVertexArray === 'function') {
     if (!live || live.vao !== (saved.vao || null)) {
-      callIf(gl, 'bindVertexArray', saved.vao || null);
+      gl.bindVertexArray(saved.vao || null);
     }
   }
   if (saved.clearColor && typeof gl.clearColor === 'function') {
@@ -613,8 +593,13 @@ function restoreGLState(gl, saved) {
     const key = CAP_RESTORE_KEYS[i];
     if (saved.caps[key] === undefined) continue;
     if (liveCaps && liveCaps[key] === saved.caps[key]) continue;
-    if (saved.caps[key]) callIf(gl, 'enable', enumOf(gl, key));
-    else callIf(gl, 'disable', enumOf(gl, key));
+    if (saved.caps[key]) {
+      if (typeof gl.enable !== 'function') throw makeError(COMPOSITE_PIPELINE_ERROR_CODES.GL_REQUIRED, 'restoreGLState: gl.enable is required', { stage: 'gl-state' }, undefined, TypeError);
+      gl.enable(enumOf(gl, key));
+    } else {
+      if (typeof gl.disable !== 'function') throw makeError(COMPOSITE_PIPELINE_ERROR_CODES.GL_REQUIRED, 'restoreGLState: gl.disable is required', { stage: 'gl-state' }, undefined, TypeError);
+      gl.disable(enumOf(gl, key));
+    }
   }
   const b = saved.blend || [];
   const liveBlend = live ? live.blend : null;
@@ -629,7 +614,7 @@ function restoreGLState(gl, saved) {
       && liveBlend[3] !== undefined && liveBlend[3] !== null && liveBlend[3] === dstAlpha;
     if (!skipFactors) {
       if (typeof gl.blendFuncSeparate === 'function') {
-        callIf(gl, 'blendFuncSeparate', rgbSrc, rgbDst, srcAlpha, dstAlpha);
+        gl.blendFuncSeparate(rgbSrc, rgbDst, srcAlpha, dstAlpha);
       } else if (typeof gl.blendFunc === 'function') {
         gl.blendFunc(rgbSrc, rgbDst);
       }
@@ -642,19 +627,41 @@ function restoreGLState(gl, saved) {
       && liveBlend[5] !== undefined && liveBlend[5] !== null && liveBlend[5] === eqAlpha;
     if (!skipEquation) {
       if (typeof gl.blendEquationSeparate === 'function') {
-        callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
+        gl.blendEquationSeparate(b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
       } else if (typeof gl.blendEquation === 'function') {
         gl.blendEquation(b[4]);
       }
     }
   }
-  callIf(gl, 'activeTexture', texture0);
-  callIf(gl, 'bindTexture', textureTarget, saved.unit0Binding);
+  gl.activeTexture(texture0);
+  gl.bindTexture(textureTarget, saved.unit0Binding);
   if (saved.activeTex !== texture0) {
-    callIf(gl, 'activeTexture', saved.activeTex);
-    callIf(gl, 'bindTexture', textureTarget, saved.activeBinding);
+    gl.activeTexture(saved.activeTex);
+    gl.bindTexture(textureTarget, saved.activeBinding);
   }
-  callIf(gl, 'activeTexture', saved.activeTex);
+  gl.activeTexture(saved.activeTex);
+}
+
+function rejectErrorReturnOptions(opts, where) {
+  if (!opts) return;
+  if (opts.throwOnError === false) {
+    throw makeError(
+      COMPOSITE_PIPELINE_ERROR_CODES.INVALID_OPTIONS,
+      `${where}: throwOnError:false is disabled (ADR-037 fail-closed single path)`,
+      { stage: 'options', option: 'throwOnError' },
+      undefined,
+      TypeError,
+    );
+  }
+  if (opts.errorMode === 'return') {
+    throw makeError(
+      COMPOSITE_PIPELINE_ERROR_CODES.INVALID_OPTIONS,
+      `${where}: errorMode:'return' is disabled (ADR-037 fail-closed single path)`,
+      { stage: 'options', option: 'errorMode' },
+      undefined,
+      TypeError,
+    );
+  }
 }
 
 function invalidLayer(message, details) {
@@ -803,9 +810,7 @@ export function createCompositePipeline(options = {}) {
     );
   }
 
-  const factoryThrowOnError = options.throwOnError !== undefined
-    ? Boolean(options.throwOnError)
-    : options.errorMode !== 'return';
+  rejectErrorReturnOptions(options, 'createCompositePipeline');
   const factoryViewport = options.viewport;
   const factoryEarlyRelease = options.earlyRelease !== undefined && options.earlyRelease !== null
     ? Boolean(options.earlyRelease)
@@ -832,7 +837,6 @@ export function createCompositePipeline(options = {}) {
     if (passOptions.pixelScale !== undefined && passOptions.scale === undefined) {
       passOptions.scale = passOptions.pixelScale;
     }
-    passOptions.throwOnError = false;
     backdropPass = createBackdropBlurPass(passOptions);
   } catch (err) {
     const backdropCode = err && typeof err === 'object' && typeof err.code === 'string' ? err.code : undefined;
@@ -881,7 +885,6 @@ export function createCompositePipeline(options = {}) {
       if (filterOptions.pixelScale !== undefined && filterOptions.scale === undefined) {
         filterOptions.scale = filterOptions.pixelScale;
       }
-      filterOptions.throwOnError = false;
       elementFilterPass = createElementFilterPass(filterOptions);
       elementFilterOwned = true;
     } catch (err) {
@@ -955,36 +958,42 @@ export function createCompositePipeline(options = {}) {
     );
   }
 
-  function wrapBackdropFailure(backdropResult) {
-    const cause = backdropResult && backdropResult.error ? backdropResult.error : undefined;
+  function wrapBackdropError(err, exec) {
+    if (isPipelineError(err)) return err;
+    const backdropCode = err && typeof err === 'object' && typeof err.code === 'string' ? err.code : undefined;
     return makeError(
       COMPOSITE_PIPELINE_ERROR_CODES.BACKDROP_BLUR_FAILED,
-      `createCompositePipeline.composite: backdrop blur step failed: ${cause && cause.message ? cause.message : 'backdrop blur pass reported failure'}`,
+      `createCompositePipeline.composite: backdrop blur step failed: ${err && err.message ? err.message : String(err)}`,
       {
         stage: 'backdrop-blur',
         phase: 'backdrop-blur',
-        backdropCode: backdropResult ? backdropResult.code : undefined,
-        failedItemIndex: backdropResult && backdropResult.failedItemIndex !== undefined ? backdropResult.failedItemIndex : null,
-        appliedCount: backdropResult ? backdropResult.appliedCount || 0 : 0,
+        backdropCode,
+        failedItemIndex: err && err.details && err.details.failedItemIndex !== undefined
+          ? err.details.failedItemIndex
+          : (err && err.failedItemIndex !== undefined ? err.failedItemIndex : null),
+        appliedCount: err && err.details && err.details.appliedCount !== undefined ? err.details.appliedCount : 0,
       },
-      cause,
+      err,
       Error,
     );
   }
 
-  function wrapFilterFailure(filterResult) {
-    const cause = filterResult && filterResult.error ? filterResult.error : undefined;
+  function wrapFilterError(err) {
+    if (isPipelineError(err)) return err;
+    const filterCode = err && typeof err === 'object' && typeof err.code === 'string' ? err.code : undefined;
     return makeError(
       COMPOSITE_PIPELINE_ERROR_CODES.ELEMENT_FILTER_FAILED,
-      `createCompositePipeline.composite: element filter step failed: ${cause && cause.message ? cause.message : 'element filter pass reported failure'}`,
+      `createCompositePipeline.composite: element filter step failed: ${err && err.message ? err.message : String(err)}`,
       {
         stage: 'element-filter',
         phase: 'element-filter',
-        filterCode: filterResult ? filterResult.code : undefined,
-        failedItemIndex: filterResult && filterResult.failedItemIndex !== undefined ? filterResult.failedItemIndex : null,
-        appliedCount: filterResult ? filterResult.appliedCount || 0 : 0,
+        filterCode,
+        failedItemIndex: err && err.details && err.details.failedItemIndex !== undefined
+          ? err.details.failedItemIndex
+          : (err && err.failedItemIndex !== undefined ? err.failedItemIndex : null),
+        appliedCount: err && err.details && err.details.appliedCount !== undefined ? err.details.appliedCount : 0,
       },
-      cause,
+      err,
       Error,
     );
   }
@@ -999,10 +1008,10 @@ export function createCompositePipeline(options = {}) {
     const stage = exec ? exec.stage : 'unknown';
     let code = COMPOSITE_PIPELINE_ERROR_CODES.FAILED;
     if (stage === 'plan') code = COMPOSITE_PIPELINE_ERROR_CODES.INVALID_PLAN;
-    else if (stage === 'context') code = COMPOSITE_PIPELINE_ERROR_CODES.INVALID_CONTEXT;
+    else if (stage === 'context' || stage === 'options') code = COMPOSITE_PIPELINE_ERROR_CODES.INVALID_CONTEXT;
     else if (stage === 'layer') code = COMPOSITE_PIPELINE_ERROR_CODES.LAYER_FAILED;
-    else if (stage === 'backdrop-blur' || stage === 'snapshot') code = COMPOSITE_PIPELINE_ERROR_CODES.BACKDROP_BLUR_FAILED;
-    else if (stage === 'element-filter') code = COMPOSITE_PIPELINE_ERROR_CODES.ELEMENT_FILTER_FAILED;
+    else if (stage === 'backdrop-blur' || stage === 'snapshot') return wrapBackdropError(err, exec);
+    else if (stage === 'element-filter') return wrapFilterError(err);
     return makeError(
       code,
       `createCompositePipeline.composite: ${stage} failed: ${err && err.message ? err.message : String(err)}`,
@@ -1048,48 +1057,6 @@ export function createCompositePipeline(options = {}) {
       phaseOrder: COMPOSITE_PIPELINE_PHASES.slice(),
       viewport: exec.viewport,
       timestamp: exec.timestamp,
-    };
-  }
-
-  function makeFailureResult(err, exec) {
-    const backdropResult = exec ? exec.backdropResult : null;
-    const filterResult = exec ? (exec.filterResult || null) : null;
-    return {
-      ok: false,
-      applied: false,
-      noop: false,
-      code: err.code,
-      reasonCode: err.code,
-      message: err.message,
-      error: err,
-      errors: [err],
-      stage: err.details && err.details.stage !== undefined ? err.details.stage : (exec ? exec.stage : null),
-      failedPhase: exec ? exec.phase : null,
-      failedLayerName: exec && exec.layer ? exec.layer.name : null,
-      failedLayerIndex: exec && exec.layer ? exec.layer.index : null,
-      failedItemIndex: backdropResult && backdropResult.failedItemIndex !== undefined ? backdropResult.failedItemIndex
-        : (filterResult && filterResult.failedItemIndex !== undefined ? filterResult.failedItemIndex : null),
-      filterAppliedCount: filterResult ? filterResult.appliedCount || 0 : 0,
-      filterSkippedCount: filterResult ? filterResult.skippedCount || 0 : 0,
-      filterItemCount: filterResult ? filterResult.itemCount || 0 : 0,
-      liveCanvas: backdropResult ? Boolean(backdropResult.liveCanvas) : false,
-      liveCanvasItems: backdropResult ? backdropResult.liveCanvasItems || 0 : 0,
-      flushedSnapshots: backdropResult ? backdropResult.flushedSnapshots || 0 : 0,
-      snapshotSources: backdropResult && Array.isArray(backdropResult.snapshotSources)
-        ? backdropResult.snapshotSources.slice()
-        : [],
-      appliedCount: backdropResult ? backdropResult.appliedCount || 0 : 0,
-      backdrop: backdropResult,
-      backdropBlur: backdropResult,
-      backdropResult,
-      filter: filterResult,
-      elementFilter: filterResult,
-      filterResult,
-      layers: exec ? exec.records : [],
-      layerResults: exec ? exec.records : [],
-      phaseOrder: COMPOSITE_PIPELINE_PHASES.slice(),
-      viewport: exec ? exec.viewport : null,
-      timestamp: exec ? exec.timestamp : null,
     };
   }
 
@@ -1145,13 +1112,19 @@ export function createCompositePipeline(options = {}) {
         );
       }
       if (returned && (typeof returned === 'object' || typeof returned === 'function') && typeof returned.then === 'function') {
-        // Attach a rejection handler before failing closed so a rejecting
-        // promise/thenable never escapes as an unhandled rejection.
-        try {
-          Promise.resolve(returned).catch(() => {});
-        } catch {
-          // best-effort: observing the thenable must never mask the async failure
-        }
+        // ADR-037: async rejections are recorded on stats.lastError with cause,
+        // never swallowed into an empty handler; sync call fails closed below.
+        Promise.resolve(returned).then(undefined, (cause) => {
+          const asyncErr = makeError(
+            COMPOSITE_PIPELINE_ERROR_CODES.LAYER_FAILED,
+            `createCompositePipeline.composite: async layer "${layer.name}" (${phase}) rejected: ${cause && cause.message ? cause.message : String(cause)}`,
+            { stage: 'layer', phase, layerName: layer.name, layerIndex: layer.index, order: layer.order },
+            cause,
+            Error,
+          );
+          stats.failures += 1;
+          stats.lastError = asyncErr;
+        });
         throw makeError(
           COMPOSITE_PIPELINE_ERROR_CODES.LAYER_ASYNC_UNSUPPORTED,
           `createCompositePipeline.composite: layer "${layer.name}" (${phase}) returned a thenable; composite layers must be synchronous`,
@@ -1249,7 +1222,7 @@ export function createCompositePipeline(options = {}) {
       const key = PIXEL_MAPPING_KEYS[i];
       if (rawCtx[key] !== undefined && callOpts[key] === undefined) backdropCtx[key] = rawCtx[key];
     }
-    const forward = { throwOnError: false, errorMode: 'return' };
+    const forward = { throwOnError: true };
     for (let i = 0; i < BACKDROP_FORWARD_KEYS.length; i += 1) {
       const key = BACKDROP_FORWARD_KEYS[i];
       if (callOpts[key] !== undefined) forward[key] = callOpts[key];
@@ -1279,7 +1252,12 @@ export function createCompositePipeline(options = {}) {
       }
     }
     if (!(rawCtx && rawCtx.__m765SegmentObserve === true)) stats.backdropRuns += 1;
-    const backdropResult = backdropPass.composite(backdropCtx, forward);
+    let backdropResult;
+    try {
+      backdropResult = backdropPass.composite(backdropCtx, forward);
+    } catch (err) {
+      throw wrapBackdropError(err, exec);
+    }
     exec.backdropResult = backdropResult;
     if (backdropResult && backdropResult.ok && !(rawCtx && rawCtx.__m765SegmentObserve === true)) {
       stats.backdropApplied += backdropResult.appliedCount || 0;
@@ -1358,7 +1336,7 @@ export function createCompositePipeline(options = {}) {
       const key = PIXEL_MAPPING_KEYS[i];
       if (rawCtx[key] !== undefined && callOpts[key] === undefined) filterCtx[key] = rawCtx[key];
     }
-    const forward = { throwOnError: false, errorMode: 'return' };
+    const forward = { throwOnError: true };
     for (let i = 0; i < FILTER_FORWARD_KEYS.length; i += 1) {
       const key = FILTER_FORWARD_KEYS[i];
       if (callOpts[key] !== undefined) forward[key] = callOpts[key];
@@ -1372,7 +1350,12 @@ export function createCompositePipeline(options = {}) {
       forward.earlyRelease = factoryEarlyRelease;
     }
     if (!(rawCtx && rawCtx.__m765SegmentObserve === true)) stats.filterRuns += 1;
-    const filterResult = elementFilterPass.composite(filterCtx, forward);
+    let filterResult;
+    try {
+      filterResult = elementFilterPass.composite(filterCtx, forward);
+    } catch (err) {
+      throw wrapFilterError(err);
+    }
     exec.filterResult = filterResult;
     if (filterResult && filterResult.ok && !(rawCtx && rawCtx.__m765SegmentObserve === true)) {
       stats.filterApplied += filterResult.appliedCount || 0;
@@ -1382,9 +1365,7 @@ export function createCompositePipeline(options = {}) {
 
   function composite(ctxInput, callOptions = {}) {
     const callOpts = isObjectLike(callOptions) && !Array.isArray(callOptions) ? callOptions : {};
-    const throwOnError = callOpts.throwOnError !== undefined
-      ? Boolean(callOpts.throwOnError)
-      : (callOpts.errorMode === 'return' ? false : factoryThrowOnError);
+    rejectErrorReturnOptions(callOpts, 'createCompositePipeline.composite');
     // A wrapped handle.composite call from snapshot().present forwards the
     // same segment ctx; don't double-count runs/backdropRuns for it.
     const isSegmentObserve = ctxInput && typeof ctxInput === 'object'
@@ -1464,17 +1445,15 @@ export function createCompositePipeline(options = {}) {
       try {
         runPhase('before-blur', exec, rawCtx, planLike, packed);
         if (matchedCount > 0 && !observeOnly) {
-          const backdropResult = runBackdrop(
+          runBackdrop(
             exec, rawCtx, planLike, packed, callOpts, segEntriesPre,
             layers.length === 0 && filterMatchedCount === 0 ? saved : null,
           );
-          if (!backdropResult || !backdropResult.ok) throw wrapBackdropFailure(backdropResult);
         } else if (matchedCount > 0 && observeOnly) {
           exec.backdropResult = { ok: true, appliedCount: 1, itemCount: matchedCount, skippedCount: 0, liveCanvas: true, liveCanvasItems: 1, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
         }
         if (filterMatchedCount > 0 && !observeOnly) {
-          const filterResult = runFilter(exec, rawCtx, planLike, packed, callOpts, filterSegPre);
-          if (!filterResult || !filterResult.ok) throw wrapFilterFailure(filterResult);
+          runFilter(exec, rawCtx, planLike, packed, callOpts, filterSegPre);
         } else if (filterMatchedCount > 0 && observeOnly) {
           exec.filterResult = { ok: true, appliedCount: 1, itemCount: filterMatchedCount, skippedCount: 0, liveCanvas: true, liveCanvasItems: 1, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
         }
@@ -1492,16 +1471,13 @@ export function createCompositePipeline(options = {}) {
       const wrapped = asPipelineError(err, exec);
       stats.failures += 1;
       stats.lastError = wrapped;
-      if (throwOnError) throw wrapped;
-      return makeFailureResult(wrapped, exec);
+      throw wrapped;
     }
   }
 
   function snapshot(ctxInput, callOptions = {}) {
     const callOpts = isObjectLike(callOptions) && !Array.isArray(callOptions) ? callOptions : {};
-    const throwOnError = callOpts.throwOnError !== undefined
-      ? Boolean(callOpts.throwOnError)
-      : (callOpts.errorMode === 'return' ? false : factoryThrowOnError);
+    rejectErrorReturnOptions(callOpts, 'createCompositePipeline.snapshot');
     const exec = {
       stage: 'snapshot',
       phase: 'pre-draw-snapshot',
@@ -1538,14 +1514,13 @@ export function createCompositePipeline(options = {}) {
       // M872: explicit filterItems segment wins verbatim and bypasses backdrop
       // derivation so filter-only segments never drag in plan backdrop items.
       const explicitFilterItems = extractFilterSegmentItems(rawCtx, callOpts);
-      // M890: tolerate plain composite ctx ({ viewport, plan, packed, timestamp })
-      // with no segment arrays by deriving the segment from ctx.plan's
-      // BACKDROP_BLUR items (the same fallback composite() uses). When neither
-      // backdrop nor filter segments yield items, return null so hosts
-      // (boot.compositeHook.snapshot) fall back to the classic composite pair
-      // instead of throwing into the frame (M876: 16x
-      // 'backdropItems or backdropBlurs segment is required' on sheep-sheep).
-      // Malformed explicit segment arrays still fail closed in the resolvers.
+      // M890: plain composite ctx ({ viewport, plan, packed, timestamp })
+      // with no segment arrays derives the segment from ctx.plan's
+      // BACKDROP_BLUR items (the same derivation composite() uses). When neither
+      // backdrop nor filter segments yield items, return null (non-exceptional
+      // empty-segment query contract, not an error fallback); hosts such as
+      // boot.compositeHook.snapshot treat null with composite items as failure.
+      // Malformed explicit segment arrays fail closed in the resolvers.
       const explicitBackdropItems = extractBackdropSegmentItems(rawCtx, callOpts);
       let backdropDerived = null;
       if (explicitFilterItems === null || explicitBackdropItems !== null) {
@@ -1644,9 +1619,7 @@ export function createCompositePipeline(options = {}) {
           viewport: exec.viewport,
           timestamp: exec.timestamp,
         };
-        const pThrow = presentCallOpts.throwOnError !== undefined
-          ? Boolean(presentCallOpts.throwOnError)
-          : (presentCallOpts.errorMode === 'return' ? false : factoryThrowOnError);
+        rejectErrorReturnOptions(presentCallOpts, 'createCompositePipeline.snapshot.present');
         if (!exec.snapshotRunCounted) {
           stats.runs += 1;
           exec.snapshotRunCounted = true;
@@ -1730,11 +1703,10 @@ export function createCompositePipeline(options = {}) {
                 && mergedCallOpts.sourceTexture === undefined) mergedCallOpts.sourceTexture = passSnap.sourceTexture;
               if (passSnap && passSnap.sourceWidth !== undefined && mergedCallOpts.sourceWidth === undefined) mergedCallOpts.sourceWidth = passSnap.sourceWidth;
               if (passSnap && passSnap.sourceHeight !== undefined && mergedCallOpts.sourceHeight === undefined) mergedCallOpts.sourceHeight = passSnap.sourceHeight;
-              const backdropResult = runBackdrop(
+              runBackdrop(
                 pExec, pRaw, pPlan, pPacked, mergedCallOpts, undefined,
                 layers.length === 0 && pFilterMatched.length === 0 ? saved : null,
               );
-              if (!backdropResult || !backdropResult.ok) throw wrapBackdropFailure(backdropResult);
             }
             if (pRaw && pRaw.__m765ObserveOnly === true) {
               pExec.backdropResult = { ok: true, appliedCount: pMatchedCount ? 1 : 0, itemCount: pMatchedCount, skippedCount: 0, liveCanvas: true, liveCanvasItems: pMatchedCount ? 1 : 0, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
@@ -1752,8 +1724,7 @@ export function createCompositePipeline(options = {}) {
                 && filterCallOpts.sourceTexture === undefined) filterCallOpts.sourceTexture = passSnap.sourceTexture;
               if (passSnap && passSnap.sourceWidth !== undefined && filterCallOpts.sourceWidth === undefined) filterCallOpts.sourceWidth = passSnap.sourceWidth;
               if (passSnap && passSnap.sourceHeight !== undefined && filterCallOpts.sourceHeight === undefined) filterCallOpts.sourceHeight = passSnap.sourceHeight;
-              const filterResult = runFilter(pExec, pRaw, pPlan, pPacked, filterCallOpts);
-              if (!filterResult || !filterResult.ok) throw wrapFilterFailure(filterResult);
+              runFilter(pExec, pRaw, pPlan, pPacked, filterCallOpts);
             }
             if (pFilterMatched.length > 0 && pRaw && pRaw.__m765ObserveOnly === true) {
               pExec.filterResult = { ok: true, appliedCount: 1, itemCount: pFilterMatched.length, skippedCount: 0, liveCanvas: true, liveCanvasItems: 1, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
@@ -1771,8 +1742,7 @@ export function createCompositePipeline(options = {}) {
           const wrapped = asPipelineError(err, pExec);
           stats.failures += 1;
           stats.lastError = wrapped;
-          if (pThrow) throw wrapped;
-          return makeFailureResult(wrapped, pExec);
+          throw wrapped;
         }
       };
       let passSnap = null;
@@ -1805,8 +1775,7 @@ export function createCompositePipeline(options = {}) {
             Error,
           );
           stats.lastError = wrapped;
-          if (throwOnError) throw wrapped;
-          return makeFailureResult(wrapped, exec);
+          throw wrapped;
         }
         exec.stage = 'backdrop-blur';
         throw err;
@@ -1839,19 +1808,15 @@ export function createCompositePipeline(options = {}) {
         const presentCallOpts = presentOpts && typeof presentOpts === 'object' ? presentOpts : {};
         if (presentDone) {
           releaseOnce();
-          const presentThrow = presentCallOpts.throwOnError !== undefined
-            ? Boolean(presentCallOpts.throwOnError)
-            : (presentCallOpts.errorMode === 'return' ? false : factoryThrowOnError);
-          const presentErr = makeError(
+          throw makeError(
             COMPOSITE_PIPELINE_ERROR_CODES.FAILED,
             'createCompositePipeline.snapshot.present: segment already presented; the snapshot lease has been released and must not be re-presented',
             { stage: 'snapshot', phase: 'pre-draw-snapshot' },
             undefined,
             Error,
           );
-          if (presentThrow) throw presentErr;
-          return makeFailureResult(presentErr, exec);
         }
+        rejectErrorReturnOptions(presentCallOpts, 'createCompositePipeline.snapshot.present');
         // A consumer wrapping handle.composite (test spies / host hooks as in
         // assembly tests) must still observe this segment through
         // composite(ctx). Only a single-segment frame is forwarded: multiple
@@ -1873,9 +1838,6 @@ export function createCompositePipeline(options = {}) {
             filterItems: segmentCtx.filterItems !== undefined ? segmentCtx.filterItems : rawCtx.filterItems,
             filters: segmentCtx.filters !== undefined ? segmentCtx.filters : rawCtx.filters,
           };
-          const wrappedThrow = presentCallOpts.throwOnError !== undefined
-            ? Boolean(presentCallOpts.throwOnError)
-            : (presentCallOpts.errorMode === 'return' ? false : factoryThrowOnError);
           try {
             const layersBefore = stats.layersRun;
             const appliedBefore = stats.backdropApplied;
@@ -1924,14 +1886,13 @@ export function createCompositePipeline(options = {}) {
             sourceHeight: passSnap ? passSnap.sourceHeight : forwardCtx.sourceHeight,
           });
           if (observed && typeof observed === 'object' && observed.ok === false) {
-            if (wrappedThrow) throw (observed.error || makeError(
+            throw (observed.error || makeError(
               COMPOSITE_PIPELINE_ERROR_CODES.BACKDROP_BLUR_FAILED,
               'createCompositePipeline.snapshot: wrapped composite failed',
               { stage: 'snapshot' },
               undefined,
               Error,
             ));
-            return observed;
           }
           return normalizedWrapped;
         }
@@ -1988,8 +1949,7 @@ export function createCompositePipeline(options = {}) {
         exec.snapshotFailureCounted = true;
       }
       stats.lastError = wrapped;
-      if (throwOnError) throw wrapped;
-      return makeFailureResult(wrapped, exec);
+      throw wrapped;
     }
   }
 
@@ -2045,20 +2005,16 @@ export function createCompositePipeline(options = {}) {
       : null;
     let groupsRaw = null;
     let groupsBad = false;
-    try {
-      const ctxGroups = rawCtx ? rawCtx.groups : undefined;
-      if (ctxGroups !== undefined && ctxGroups !== null) {
-        if (Array.isArray(ctxGroups)) groupsRaw = ctxGroups;
-        else groupsBad = true;
-      } else if (callOpts && Array.isArray(callOpts.groups)) {
-        groupsRaw = callOpts.groups;
-      } else if (plan && Array.isArray(plan.groups)) {
-        groupsRaw = plan.groups;
-      } else {
-        groupsRaw = [];
-      }
-    } catch {
-      groupsBad = true;
+    const ctxGroups = rawCtx ? rawCtx.groups : undefined;
+    if (ctxGroups !== undefined && ctxGroups !== null) {
+      if (Array.isArray(ctxGroups)) groupsRaw = ctxGroups;
+      else groupsBad = true;
+    } else if (callOpts && Array.isArray(callOpts.groups)) {
+      groupsRaw = callOpts.groups;
+    } else if (plan && Array.isArray(plan.groups)) {
+      groupsRaw = plan.groups;
+    } else {
+      groupsRaw = [];
     }
     if (groupsBad) {
       throw new RenderContractError([{
@@ -2066,7 +2022,7 @@ export function createCompositePipeline(options = {}) {
         nodeId: null,
         field: 'groups',
         reason: 'applyGroups: ctx.groups must be an array of group descriptors',
-        valueSummary: typeof (rawCtx ? rawCtx.groups : undefined),
+        valueSummary: typeof ctxGroups,
       }], 1);
     }
     if (groupsRaw.length === 0) return { plan, items: [], roots: [], count: 0 };
@@ -2081,32 +2037,27 @@ export function createCompositePipeline(options = {}) {
         errors.push({ index: i, nodeId: null, field: 'group', reason: 'group descriptor must be an object', valueSummary: typeof raw });
         continue;
       }
-      let nodeId = null;
-      try {
-        const idRaw = raw.nodeId;
-        nodeId = Number.isInteger(idRaw) && idRaw >= 0 ? idRaw : (typeof idRaw === 'string' ? idRaw : null);
-      } catch { /* unreadable node id stays null */ }
+      const idRaw = raw.nodeId;
+      const nodeId = Number.isInteger(idRaw) && idRaw >= 0 ? idRaw : (typeof idRaw === 'string' ? idRaw : null);
       const fail = (field, reason, valueSummary) => {
         errors.push({ index: i, nodeId, field, reason, valueSummary });
       };
       let opacity = 1;
+      const opacityRaw = raw.opacity !== undefined && raw.opacity !== null
+        ? raw.opacity
+        : (raw.alpha !== undefined && raw.alpha !== null ? raw.alpha : 1);
       try {
-        const opacityRaw = raw.opacity !== undefined && raw.opacity !== null
-          ? raw.opacity
-          : (raw.alpha !== undefined && raw.alpha !== null ? raw.alpha : 1);
         opacity = normalizeGroupOpacity(opacityRaw);
-      } catch {
-        fail('opacity', 'group opacity must be a finite number', 'unreadable');
-      }
-      let blendRaw;
-      try {
-        blendRaw = raw.blendMode;
-        if (blendRaw === undefined || blendRaw === null || (typeof blendRaw === 'string' && blendRaw.trim() === '')) {
-          blendRaw = raw.mixBlendMode;
+      } catch (err) {
+        if (err instanceof RangeError && !isObjectLike(opacityRaw)) {
+          fail('opacity', 'group opacity must be a finite number', 'unreadable');
+        } else {
+          throw err;
         }
-      } catch {
-        fail('mix-blend-mode', 'group blend keyword is unreadable', 'unreadable');
-        blendRaw = undefined;
+      }
+      let blendRaw = raw.blendMode;
+      if (blendRaw === undefined || blendRaw === null || (typeof blendRaw === 'string' && blendRaw.trim() === '')) {
+        blendRaw = raw.mixBlendMode;
       }
       const blendInfo = classifyLayerBlendMode(blendRaw, blendClassifyOptions);
       if (!blendInfo.supported) {
@@ -2116,27 +2067,15 @@ export function createCompositePipeline(options = {}) {
           `"${String(blendInfo.requested)}"`,
         );
       }
-      let boundsRaw;
-      try {
-        boundsRaw = raw.bounds !== undefined && raw.bounds !== null ? raw.bounds : raw.rect;
-      } catch {
-        boundsRaw = null;
-      }
+      const boundsRaw = raw.bounds !== undefined && raw.bounds !== null ? raw.bounds : raw.rect;
       const bounds = readGroupBounds(boundsRaw);
       if (!bounds) {
         fail('group.bounds', 'group bounds must be a finite [x, y, width, height] rect with positive size', boundsRaw === undefined ? 'undefined' : String(boundsRaw));
       }
-      let start;
-      let end;
-      try {
-        start = raw.itemStart;
-        end = raw.itemEnd;
-        if (!Number.isInteger(start) && Number.isInteger(raw.openItemIndex)) start = raw.openItemIndex + 1;
-        if (!Number.isInteger(end) && Number.isInteger(raw.closeItemIndex)) end = raw.closeItemIndex;
-      } catch {
-        start = undefined;
-        end = undefined;
-      }
+      let start = raw.itemStart;
+      let end = raw.itemEnd;
+      if (!Number.isInteger(start) && Number.isInteger(raw.openItemIndex)) start = raw.openItemIndex + 1;
+      if (!Number.isInteger(end) && Number.isInteger(raw.closeItemIndex)) end = raw.closeItemIndex;
       if (itemCount === null) {
         if (!Number.isInteger(start)) start = 0;
         if (!Number.isInteger(end)) end = start;
@@ -2149,15 +2088,9 @@ export function createCompositePipeline(options = {}) {
           `${String(start)}..${String(end)}`,
         );
       }
-      let isolated = false;
-      try {
-        isolated = raw.isolated === true
-          || (typeof raw.isolation === 'string' && raw.isolation.trim().toLowerCase() === 'isolate');
-      } catch { /* unreadable isolation stays false */ }
-      let groupId = null;
-      try {
-        groupId = raw.groupId !== undefined && raw.groupId !== null ? raw.groupId : null;
-      } catch { /* unreadable group id stays null */ }
+      const isolated = raw.isolated === true
+        || (typeof raw.isolation === 'string' && raw.isolation.trim().toLowerCase() === 'isolate');
+      const groupId = raw.groupId !== undefined && raw.groupId !== null ? raw.groupId : null;
       if (!bounds || !blendInfo.supported || !Number.isInteger(start) || !Number.isInteger(end)
         || start < 0 || end < start || (itemCount !== null && end > itemCount)) {
         continue;
@@ -2224,15 +2157,13 @@ export function createCompositePipeline(options = {}) {
       try {
         resolvedPool = backdropPass.ensureFboPool();
       } catch (err) {
-        const error = new RenderContractError([{
-          index: null,
-          nodeId: null,
-          field: 'fboPool',
-          reason: `applyGroups: failed to create group FBO pool: ${err && err.message ? err.message : String(err)}`,
-          valueSummary: null,
-        }], 1);
-        error.cause = err;
-        throw error;
+        throw makeError(
+          COMPOSITE_PIPELINE_ERROR_CODES.FBO_POOL_REQUIRED,
+          `applyGroups: failed to create group FBO pool: ${err && err.message ? err.message : String(err)}`,
+          { stage: 'group', field: 'fboPool' },
+          err,
+          Error,
+        );
       }
       if (isValidFboPool(resolvedPool)) return resolvedPool;
     }
@@ -2250,8 +2181,9 @@ export function createCompositePipeline(options = {}) {
       return groupCompositor;
     }
     if (groupCompositor) {
-      try { groupCompositor.dispose(); } catch { /* best-effort replace */ }
+      const previous = groupCompositor;
       groupCompositor = null;
+      previous.dispose();
     }
     groupCompositorPool = pool;
     groupCompositorKernel = kernel.key;
@@ -2271,12 +2203,7 @@ export function createCompositePipeline(options = {}) {
     if (!descriptor || typeof descriptor !== 'object') return effects;
     for (let i = 0; i < GROUP_PAINT_EFFECT_KEYS.length; i += 1) {
       const key = GROUP_PAINT_EFFECT_KEYS[i];
-      let value;
-      try {
-        value = descriptor[key];
-      } catch {
-        continue;
-      }
+      const value = descriptor[key];
       if (value !== undefined && value !== null) effects[key] = value;
     }
     return effects;
@@ -2284,9 +2211,7 @@ export function createCompositePipeline(options = {}) {
 
   function applyGroups(ctxInput, callOptions = {}) {
     const callOpts = isObjectLike(callOptions) && !Array.isArray(callOptions) ? callOptions : {};
-    const throwOnError = callOpts.throwOnError !== undefined
-      ? Boolean(callOpts.throwOnError)
-      : (callOpts.errorMode === 'return' ? false : factoryThrowOnError);
+    rejectErrorReturnOptions(callOpts, 'createCompositePipeline.applyGroups');
     stats.groupRuns += 1;
     try {
       if (disposed) {
@@ -2354,13 +2279,15 @@ export function createCompositePipeline(options = {}) {
             });
           } catch (err) {
             if (err && err.code === 'ERR_UNSUPPORTED_BLEND_MODE') {
-              throw new RenderContractError([{
+              const blendErr = new RenderContractError([{
                 index: node.index,
                 nodeId: node.nodeId,
                 field: 'mix-blend-mode',
                 reason: `beginGroup rejected blend mode: ${err && err.message ? err.message : String(err)}`,
                 valueSummary: `"${node.blendKeyword}"`,
               }], execution.count);
+              blendErr.cause = err;
+              throw blendErr;
             }
             throw err;
           }
@@ -2578,7 +2505,17 @@ export function createCompositePipeline(options = {}) {
         for (let ri = 0; ri < rootNodes.length; ri += 1) executeNode(rootNodes[ri]);
       } catch (err) {
         if (compositor) {
-          try { compositor.unwind('applyGroups-error'); } catch { /* best-effort release */ }
+          try {
+            compositor.unwind('applyGroups-error');
+          } catch (cleanupErr) {
+            throw makeError(
+              COMPOSITE_PIPELINE_ERROR_CODES.GROUP_FAILED,
+              `createCompositePipeline.applyGroups: group unwind failed after error: ${err && err.message ? err.message : String(err)}`,
+              { stage: 'group', phase: 'group', cleanupCause: cleanupErr },
+              err,
+              Error,
+            );
+          }
         }
         throw err;
       } finally {
@@ -2611,23 +2548,7 @@ export function createCompositePipeline(options = {}) {
         );
       stats.groupFailures += 1;
       stats.groupLastError = error;
-      if (throwOnError) throw error;
-      return {
-        ok: false,
-        applied: false,
-        noop: false,
-        code: error.code,
-        reasonCode: error.code,
-        message: error.message,
-        error,
-        errors: [error],
-        appliedCount: 0,
-        skippedCount: 0,
-        groupCount: 0,
-        groups: [],
-        stage: 'group',
-        phase: 'group',
-      };
+      throw error;
     }
   }
 
@@ -2651,20 +2572,20 @@ export function createCompositePipeline(options = {}) {
   function dispose() {
     if (disposed) return;
     disposed = true;
+    let firstError = null;
     if (prewarmStarted) {
       prewarmStarted = false;
       try {
         const startPrewarm = createCompositePrograms[Symbol.for('air.composite.startPrewarm')];
         if (startPrewarm && typeof startPrewarm.release === 'function') startPrewarm.release(gl);
-      } catch {
-        // best-effort prewarm release
+      } catch (err) {
+        firstError = err;
       }
     }
-    let firstError = null;
     try {
       backdropPass.dispose();
     } catch (err) {
-      firstError = err;
+      if (firstError === null) firstError = err;
     }
     if (elementFilterOwned && elementFilterPass && typeof elementFilterPass.dispose === 'function') {
       try {
@@ -2674,17 +2595,22 @@ export function createCompositePipeline(options = {}) {
       }
     }
     if (groupCompositor) {
+      const comp = groupCompositor;
+      groupCompositor = null;
       try {
-        groupCompositor.dispose();
+        comp.dispose();
       } catch (err) {
         if (firstError === null) firstError = err;
       }
-      groupCompositor = null;
     }
     if (firstError !== null) {
-      const error = new RenderContractError([{ index: null, nodeId: null, field: 'dispose', reason: `composite pipeline dispose failed: ${firstError && firstError.message ? firstError.message : String(firstError)}`, valueSummary: null }], 1);
-      error.cause = firstError;
-      throw error;
+      throw makeError(
+        COMPOSITE_PIPELINE_ERROR_CODES.FAILED,
+        `composite pipeline dispose failed: ${firstError && firstError.message ? firstError.message : String(firstError)}`,
+        { stage: 'dispose' },
+        firstError,
+        Error,
+      );
     }
   }
 
@@ -2734,12 +2660,26 @@ export function createCompositePipeline(options = {}) {
     passOrder: COMPOSITE_PIPELINE_PHASES.slice(),
   };
   try {
-    if (typeof Symbol === 'function' && typeof Symbol.for === 'function' && typeof createCompositePrograms === 'function') {
-      const startPrewarm = createCompositePrograms[Symbol.for('air.composite.startPrewarm')];
-      if (typeof startPrewarm === 'function') prewarmStarted = startPrewarm(gl) === true;
+    const startPrewarm = createCompositePrograms[Symbol.for('air.composite.startPrewarm')];
+    if (typeof startPrewarm === 'function') prewarmStarted = startPrewarm(gl) === true;
+  } catch (err) {
+    // Prewarm preflight capability absence (no getExtension method or KHR ext
+    // unsupported, with NO underlying exception `cause`) is a non-exceptional
+    // non-start: prewarm never registered state on `gl` and direct compilation
+    // is the primary non-prewarm path. Every real throw (`err.cause` present:
+    // throwing getExtension/GL call) and every post-preflight prewarm failure
+    // fails closed with cause preserved (ADR-037).
+    const capabilityAbsent = err && err.cause === undefined
+      && (err.code === 'COMPOSITE_PREWARM_GL_METHOD_MISSING' || err.code === 'COMPOSITE_PREWARM_KHR_UNAVAILABLE');
+    if (!capabilityAbsent) {
+      throw makeError(
+        COMPOSITE_PIPELINE_ERROR_CODES.INVALID_OPTIONS,
+        `createCompositePipeline: composite prewarm failed to start: ${err && err.message ? err.message : String(err)}`,
+        { stage: 'prewarm', prewarmCode: err && err.code ? err.code : undefined },
+        err,
+        Error,
+      );
     }
-  } catch {
-    prewarmStarted = false;
   }
   return handle;
 }
