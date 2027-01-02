@@ -21,7 +21,7 @@ const MAX_KEYS = 20;
 const MAX_ITEMS = 20;
 const MAX_STRING = 200;
 
-export class WebHostConsoleError extends Error {
+class WebHostConsoleError extends Error {
   constructor(code, message, cause) {
     super(message, { cause });
     this.name = 'WebHostConsoleError';

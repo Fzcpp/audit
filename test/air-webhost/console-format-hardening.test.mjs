@@ -14,11 +14,11 @@ import assert from 'node:assert/strict';
 import {
   createHostConsole,
   formatConsoleArgs,
-  WebHostConsoleError,
 } from '../../src/air-webhost/console.mjs';
 
 function isConsoleError(code, causeMessage) {
-  return (err) => err instanceof WebHostConsoleError
+  return (err) => err instanceof Error
+    && err.name === 'WebHostConsoleError'
     && err.code === code
     && (causeMessage === undefined || String(err.cause?.message).includes(causeMessage));
 }
@@ -88,7 +88,7 @@ test('BigInt, Symbol, null-prototype format without throwing while hostile gette
   assert.equal(c.entries.length, safeCases.length * 2 + 1);
   assert.throws(
     () => c.log('%j', 10n),
-    (err) => err instanceof WebHostConsoleError && err.code === 'WEBHOST_CONSOLE_FORMAT_FAILED' && err.cause instanceof TypeError,
+    (err) => err.name === 'WebHostConsoleError' && err.code === 'WEBHOST_CONSOLE_FORMAT_FAILED' && err.cause instanceof TypeError,
   );
   assert.equal(c.entries.length, safeCases.length * 2 + 1);
   for (const entry of c.entries) {
@@ -131,7 +131,7 @@ test('hostile clock and forward console fail closed with typed cause after recor
   assert.equal(throwingClock.entries.length, 0);
 
   const invalidClock = createHostConsole({ now: () => Number.NaN });
-  assert.throws(() => invalidClock.log('x'), (err) => err instanceof WebHostConsoleError && err.code === 'WEBHOST_CONSOLE_CLOCK_INVALID');
+  assert.throws(() => invalidClock.log('x'), (err) => err.name === 'WebHostConsoleError' && err.code === 'WEBHOST_CONSOLE_CLOCK_INVALID');
 
   const evilForward = {};
   Object.defineProperty(evilForward, 'log', {
@@ -200,7 +200,7 @@ test('format placeholders substitute, and missing args never throw', () => {
   const circular = {};
   circular.me = circular;
   assert.throws(() => formatConsoleArgs(['%j', circular]), (err) => (
-    err instanceof WebHostConsoleError
+    err.name === 'WebHostConsoleError'
     && err.code === 'WEBHOST_CONSOLE_FORMAT_FAILED'
     && err.cause instanceof TypeError
   ));

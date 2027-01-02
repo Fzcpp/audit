@@ -8,7 +8,6 @@ import * as consoleModule from '../../src/air-webhost/console.mjs';
 import {
   createHostConsole,
   formatConsoleArgs,
-  WebHostConsoleError,
 } from '../../src/air-webhost/console.mjs';
 
 const BASE_SHA = '2ce86f605b421f1611056410c247c25176f628e1';
@@ -18,7 +17,7 @@ const SRC_PATH = path.resolve(
 );
 
 function assertTypedConsoleError(code, causeText) {
-  return (err) => err instanceof WebHostConsoleError
+  return (err) => err instanceof Error
     && err.name === 'WebHostConsoleError'
     && err.code === code
     && (causeText === undefined || String(err.cause && err.cause.message).includes(causeText));
@@ -35,10 +34,9 @@ function assertNoSwallowFallbacks(source, label) {
 
 test('M1160 console fail-closed source guards, export/arity pins, BASE_SHA and mutation negatives', () => {
   assert.match(BASE_SHA, /^[0-9a-f]{40}$/);
-  assert.deepEqual(Object.keys(consoleModule).sort(), ['WebHostConsoleError', 'createHostConsole', 'formatConsoleArgs']);
+  assert.deepEqual(Object.keys(consoleModule).sort(), ['createHostConsole', 'formatConsoleArgs']);
   assert.equal(consoleModule.createHostConsole.length, 0);
   assert.equal(consoleModule.formatConsoleArgs.length, 1);
-  assert.equal(typeof WebHostConsoleError, 'function');
 
   const src = fs.readFileSync(SRC_PATH, 'utf8');
   assert.ok(Buffer.byteLength(src, 'utf8') > 1000);
@@ -100,7 +98,7 @@ test('hostile clock, toString/valueOf, array element getter and format specifier
   const clockErr = new Error('clock-boom-x');
   const c = createHostConsole({ now() { throw clockErr; } });
   assert.throws(() => c.log('never-recorded'), (err) => (
-    err instanceof WebHostConsoleError && err.code === 'WEBHOST_CONSOLE_CLOCK_FAILED' && err.cause === clockErr
+    err instanceof Error && err.name === 'WebHostConsoleError' && err.code === 'WEBHOST_CONSOLE_CLOCK_FAILED' && err.cause === clockErr
   ));
   assert.equal(c.entries.length, 0);
 
