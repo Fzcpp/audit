@@ -1505,6 +1505,8 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     pauseElapsed.length = 0;
     keyframeNames.clear();
 
+    const wrapperByRow = new Map();
+
     function rowOf(node, pseudo) {
       const pseudoKey = pseudo === undefined || pseudo === null || pseudo === '' ? '' : pseudo;
       if (node === undefined || node === null) return null;
@@ -1512,8 +1514,8 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       if (pseudoKey === '') {
         row = rowByNode.get(node) || null;
         if (row === null) {
-          const nodeId = Number.isInteger(node.nodeId) ? node.nodeId : null;
-          if (nodeId !== null) row = rowByNodeId.get(nodeId) || null;
+          const nid = node.nodeId;
+          if (typeof nid === 'number' && Number.isInteger(nid)) row = rowByNodeId.get(nid) || null;
         }
       } else {
         if (pseudoRowByNode !== null) {
@@ -1521,15 +1523,20 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
           if (byPseudo) row = byPseudo.get(pseudoKey) || null;
         }
         if (row === null && pseudoRowByNodeId !== null) {
-          const nodeId = Number.isInteger(node.nodeId) ? node.nodeId : null;
-          if (nodeId !== null) {
-            const byPseudoId = pseudoRowByNodeId.get(nodeId);
+          const nid = node.nodeId;
+          if (typeof nid === 'number' && Number.isInteger(nid)) {
+            const byPseudoId = pseudoRowByNodeId.get(nid);
             if (byPseudoId) row = byPseudoId.get(pseudoKey) || null;
           }
         }
       }
       if (row === null) return null;
-      return { row };
+      let wrapper = wrapperByRow.get(row);
+      if (wrapper === undefined) {
+        wrapper = { row };
+        wrapperByRow.set(row, wrapper);
+      }
+      return wrapper;
     }
 
     return {
