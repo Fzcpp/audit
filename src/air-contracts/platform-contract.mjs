@@ -42,7 +42,7 @@ export const PLATFORM_METHODS = Object.freeze([
 
 /**
  * 纯函数：校验平台对象是否实现了全部必需方法。
- * 属性 getter / Proxy get 抛出的异常原样向上传播（fail-closed），非对象输入报告全部方法缺失。
+ * 非异常校验契约（ADR-038 L2）：属性 getter / Proxy get 抛错记入 `missing` 并返回 `{ ok: false, missing }`，不伪造 `ok: true`；非对象输入报告全部方法缺失。
  * @param {object} p
  * @returns {{ ok: boolean, missing: string[] }}
  */
@@ -50,7 +50,13 @@ export function validatePlatform(p) {
   const usable = p !== null && (typeof p === 'object' || typeof p === 'function');
   const missing = [];
   for (const name of PLATFORM_METHODS) {
-    const member = usable ? p[name] : undefined;
+    let member;
+    // catch-audit-allow: L2-explicit-validation explicit parameter validator reports unreadable methods via missing and ok:false
+    try {
+      member = usable ? p[name] : undefined;
+    } catch (err) {
+      member = undefined;
+    }
     if (typeof member !== 'function') missing.push(name);
   }
   return { ok: missing.length === 0, missing };
