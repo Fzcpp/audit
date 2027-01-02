@@ -17,14 +17,14 @@ import {
   setEventListenerErrorHandler,
 } from '../../src/air-vnode/events.mjs';
 
-const BASE_SHA = '60fd7707415d3928815a1e07062d46d5e45c8c6e';
+const BASE_SHA = '9a13f2dc8c5ef134ff2f798d10a7a800abb351c1';
 
 function makeNode(parent = null) {
   return { nodeType: 1, parentNode: parent, ownerDocument: null };
 }
 
 test('BASE_SHA provenance literal matches fixed baseline', () => {
-  assert.equal(BASE_SHA, '60fd7707415d3928815a1e07062d46d5e45c8c6e');
+  assert.equal(BASE_SHA, '9a13f2dc8c5ef134ff2f798d10a7a800abb351c1');
 });
 
 test('mutation negative: throwing signal.addEventListener throws typed error with cause and never runs fallback', () => {

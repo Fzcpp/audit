@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import createAudioShimDefault, { createAudioShim } from '../../src/air-audio/shim.mjs';
-import { AIR_AUDIO_ERROR_CODES as CODES } from '../../src/air-audio/errors.mjs';
+import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from '../../src/air-audio/errors.mjs';
 
-const BASE_SHA = '8af3cab29f07f0321006cf95a27db8d51891a256';
+const BASE_SHA = '9a13f2dc8c5ef134ff2f798d10a7a800abb351c1';
 
 function isTypedAirAudioError(code, cause) {
   return (err) => Boolean(err)
@@ -14,7 +14,7 @@ function isTypedAirAudioError(code, cause) {
 }
 
 test('BASE_SHA literal, pure LF source, zero node: imports, and no swallow catches remain', () => {
-  assert.equal(BASE_SHA, '8af3cab29f07f0321006cf95a27db8d51891a256');
+  assert.equal(BASE_SHA, '9a13f2dc8c5ef134ff2f798d10a7a800abb351c1');
   const src = readFileSync(new URL('../../src/air-audio/shim.mjs', import.meta.url), 'utf8');
   assert.equal(src.includes('\r'), false);
   assert.equal(/(?:from|import)\s*['"]node:/.test(src), false);
@@ -139,4 +139,19 @@ test('uninstall on a window frozen after install fails closed instead of ignorin
   Object.freeze(win);
   assert.throws(() => shim.uninstall(), isTypedAirAudioError(CODES.INVALID_WINDOW));
   assert.throws(() => shim.dispose(), (err) => err && err.name === 'AirAudioError');
+});
+
+test('createAirAudioError propagates throwing ErrorCtor fail-closed and constructs valid Ctor directly', () => {
+  const ctorBoom = new Error('custom ErrorCtor boom');
+  class ThrowingCtor extends Error {
+    constructor() { super('x'); throw ctorBoom; }
+  }
+  assert.throws(() => createAirAudioError(ThrowingCtor, CODES.INVALID_OPTIONS, 'msg'), (err) => err === ctorBoom);
+  const cause = new Error('root');
+  const err = createAirAudioError(TypeError, CODES.INVALID_ARGUMENT, 'bad arg', { extra: 7 }, cause);
+  assert.ok(err instanceof TypeError);
+  assert.equal(err.name, 'AirAudioError');
+  assert.equal(err.code, CODES.INVALID_ARGUMENT);
+  assert.equal(err.extra, 7);
+  assert.equal(err.cause, cause);
 });

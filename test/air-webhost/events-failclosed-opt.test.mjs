@@ -16,7 +16,7 @@ import {
   VPointerEvent,
 } from '../../src/air-webhost/events.mjs';
 
-const BASE_SHA = '8af3cab29f07f0321006cf95a27db8d51891a256';
+const BASE_SHA = '9a13f2dc8c5ef134ff2f798d10a7a800abb351c1';
 const MODULE_PATH = fileURLToPath(new URL('../../src/air-webhost/events.mjs', import.meta.url));
 
 test('source keeps public exports and arities exact and contains no swallow catches or safeSet fallback helper (BASE_SHA pinned)', () => {

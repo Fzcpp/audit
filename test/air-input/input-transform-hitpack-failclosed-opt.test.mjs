@@ -20,7 +20,7 @@ import { createAirInputBridge } from '../../src/air-input/bridge.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { getHitCore } from './helpers.mjs';
 
-const BASE_SHA = '901d7b54efee224d966fbd79376ca22ae657a9f2';
+const BASE_SHA = '9a13f2dc8c5ef134ff2f798d10a7a800abb351c1';
 const TRANSFORM_PATH = 'src/air-input/transform.mjs';
 const HIT1_PACK_PATH = 'src/air-input/hit1-pack.mjs';
 const MEMO_KEY = Symbol.for('audit.hit1-pack.memo');

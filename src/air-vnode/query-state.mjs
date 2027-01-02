@@ -21,15 +21,13 @@ let ElementProtoAttrKey = null;
 function attrProtoOf(el) {
   const proto = Object.getPrototypeOf(el);
   if (proto && ElementProtoGetAttribute === null) {
-    try {
-      const ga = proto.getAttribute;
-      const ha = proto.hasAttribute;
-      if (typeof ga === 'function' && typeof ha === 'function') {
-        ElementProtoGetAttribute = ga;
-        ElementProtoHasAttribute = ha;
-        if (typeof proto._attrKey === 'function') ElementProtoAttrKey = proto._attrKey;
-      }
-    } catch { /* exotic prototype: fast reads stay disabled */ }
+    const ga = proto.getAttribute;
+    const ha = proto.hasAttribute;
+    if (typeof ga === 'function' && typeof ha === 'function') {
+      ElementProtoGetAttribute = ga;
+      ElementProtoHasAttribute = ha;
+      if (typeof proto._attrKey === 'function') ElementProtoAttrKey = proto._attrKey;
+    }
   }
   return null;
 }
