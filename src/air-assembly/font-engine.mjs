@@ -609,27 +609,46 @@ function layoutMemoValueTag(value) {
   return null;
 }
 
-// Objects already deep-frozen by this helper. A later call skips the recursive walk of such a
-// subtree (its children were frozen in the same pass, and a frozen object's slots cannot change).
+// Proven frozen roots: an object enters deepFrozenValues only after its full traversal confirms
+// every reachable descendant froze (or was already proven frozen). Frozen slots cannot gain new
+// unfrozen references, so a WeakSet hit proves the whole subgraph is frozen (monotonic).
 const deepFrozenValues = new WeakSet();
+const deepFreezeVisited = new Set();
+
+function deepFreezeInner(value, visited) {
+  if (!value || typeof value !== 'object') return true;
+  if (deepFrozenValues.has(value)) return true;
+  if (visited.has(value)) return true;
+  visited.add(value);
+  let allFrozen = true;
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        if (!deepFreezeInner(value[i], visited)) allFrozen = false;
+      }
+    } else {
+      const keys = Object.keys(value);
+      for (let i = 0; i < keys.length; i += 1) {
+        if (!deepFreezeInner(value[keys[i]], visited)) allFrozen = false;
+      }
+    }
+    if (!Object.isFrozen(value)) Object.freeze(value);
+  } catch (_freezeError) {
+    // Hostile/exotic object: leave unfrozen and never record it as proven frozen.
+    return false;
+  }
+  if (!Object.isFrozen(value)) return false;
+  if (allFrozen) deepFrozenValues.add(value);
+  return allFrozen;
+}
 
 function deepFreezeValue(value, seen) {
   if (!value || typeof value !== 'object') return value;
   if (deepFrozenValues.has(value)) return value;
-  if (seen.has(value)) return value;
-  seen.add(value);
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) deepFreezeValue(value[i], seen);
-  } else {
-    const keys = Object.keys(value);
-    for (let i = 0; i < keys.length; i += 1) deepFreezeValue(value[keys[i]], seen);
-  }
-  try {
-    Object.freeze(value);
-    deepFrozenValues.add(value);
-  } catch (_freezeError) {
-    // Hostile/exotic object: leave unfrozen.
-  }
+  const isRoot = seen === undefined;
+  const visited = isRoot ? deepFreezeVisited : seen;
+  deepFreezeInner(value, visited);
+  if (isRoot) visited.clear();
   return value;
 }
 
@@ -655,11 +674,6 @@ const familyStringListMemo = new Map();
 const familyArrayListMemo = new Map();
 const FAMILY_LIST_NULL = Object.freeze({ miss: true });
 
-function familyListMemoTouch(map, key, cached) {
-  map.delete(key);
-  map.set(key, cached);
-}
-
 function familyListMemoStore(map, key, value) {
   if (map.size >= FAMILY_LIST_MEMO_LIMIT) {
     const oldest = map.keys().next();
@@ -672,6 +686,24 @@ function familyListMemoStore(map, key, value) {
 // Normalize a CSS font-family string / name array into `{ names, css }` (ordered names plus the
 // canonical complete CSS list string), or null when no family name is present.
 export function parseFamilyListInput(value) {
+  if (typeof value === 'string') {
+    const cacheable = value.length <= FAMILY_LIST_MEMO_MAX_KEY;
+    if (cacheable) {
+      const cached = familyStringListMemo.get(value);
+      if (cached !== undefined) {
+        parseMemoStats.familyList.hits += 1;
+        return cached === FAMILY_LIST_NULL ? null : { names: cached.names.slice(), css: cached.css };
+      }
+      parseMemoStats.familyList.misses += 1;
+    }
+    const result = parseFamilyListString(value);
+    if (cacheable) {
+      familyListMemoStore(familyStringListMemo, value, result === null
+        ? FAMILY_LIST_NULL
+        : Object.freeze({ names: Object.freeze(result.names.slice()), css: result.css }));
+    }
+    return result;
+  }
   if (isArrayValue(value)) {
     const tag = memoTag(value);
     const key = tag !== null ? `a${tag}` : null;
@@ -679,7 +711,6 @@ export function parseFamilyListInput(value) {
       const cached = familyArrayListMemo.get(key);
       if (cached !== undefined) {
         parseMemoStats.familyList.hits += 1;
-        familyListMemoTouch(familyArrayListMemo, key, cached);
         return cached === FAMILY_LIST_NULL ? null : { names: cached.names.slice(), css: cached.css };
       }
     }
@@ -703,24 +734,7 @@ export function parseFamilyListInput(value) {
     }
     return { names, css };
   }
-  if (typeof value !== 'string') return null;
-  const cacheable = value.length <= FAMILY_LIST_MEMO_MAX_KEY;
-  if (cacheable) {
-    const cached = familyStringListMemo.get(value);
-    if (cached !== undefined) {
-      parseMemoStats.familyList.hits += 1;
-      familyListMemoTouch(familyStringListMemo, value, cached);
-      return cached === FAMILY_LIST_NULL ? null : { names: cached.names.slice(), css: cached.css };
-    }
-    parseMemoStats.familyList.misses += 1;
-  }
-  const result = parseFamilyListString(value);
-  if (cacheable) {
-    familyListMemoStore(familyStringListMemo, value, result === null
-      ? FAMILY_LIST_NULL
-      : Object.freeze({ names: Object.freeze(result.names.slice()), css: result.css }));
-  }
-  return result;
+  return null;
 }
 
 function parseFamilyListString(value) {
@@ -3712,7 +3726,7 @@ export function createAssemblyFontEngine(options = {}) {
     const finished = facade ? applyTextLayoutKernel(result, facade, opts, font) : result;
     if (memoKey !== null) {
       parseMemoStats.layout.misses += 1;
-      deepFreezeValue(finished, new Set());
+      deepFreezeValue(finished);
       memoStoreBounded(layoutResultCache, memoKey, finished, LAYOUT_CACHE_LIMIT);
       parseMemoStats.layout.size = layoutResultCache.size;
     }
