@@ -234,32 +234,29 @@ fn is_grid_related_prop(prop: &str) -> bool {
 }
 
 pub(crate) fn normalize_property_name(prop: &str) -> String {
-    let mut p = trim_ws(prop).to_string();
-    if p.is_empty() {
+    let trimmed = trim_ws(prop);
+    if trimmed.is_empty() {
         return String::new();
     }
-    if p.starts_with("--") {
-        return p;
+    if trimmed.starts_with("--") {
+        return trimmed.to_string();
     }
-    // camelCase -> kebab-case at real word boundaries
-    let chars: Vec<char> = p.chars().collect();
-    let mut out = String::new();
-    for i in 0..chars.len() {
-        let c = chars[i];
-        if c.is_ascii_uppercase() {
-            let prev = if i > 0 { Some(chars[i - 1]) } else { None };
-            let next = if i + 1 < chars.len() { Some(chars[i + 1]) } else { None };
-            let prev_lower = prev.map(|c| c.is_ascii_lowercase() || c.is_ascii_digit()).unwrap_or(false);
-            let acronym_break = prev.map(|c| c.is_ascii_uppercase()).unwrap_or(false)
-                && next.map(|c| c.is_ascii_lowercase()).unwrap_or(false);
+    let bytes = trimmed.as_bytes();
+    let mut buf = Vec::with_capacity(bytes.len() + 4);
+    for (i, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_uppercase() {
+            let prev_lower = i > 0 && (bytes[i - 1].is_ascii_lowercase() || bytes[i - 1].is_ascii_digit());
+            let acronym_break = i > 0
+                && bytes[i - 1].is_ascii_uppercase()
+                && i + 1 < bytes.len()
+                && bytes[i + 1].is_ascii_lowercase();
             if prev_lower || acronym_break {
-                out.push('-');
+                buf.push(b'-');
             }
         }
-        out.push(c.to_ascii_lowercase());
+        buf.push(b.to_ascii_lowercase());
     }
-    p = out;
-    // strip vendor prefix (-webkit-/webkit- etc.)
+    let mut p = String::from_utf8(buf).unwrap_or_else(|_| trimmed.to_ascii_lowercase());
     for prefix in ["-webkit-", "-moz-", "-ms-", "-o-", "webkit-", "moz-", "ms-", "o-"] {
         if let Some(rest) = p.strip_prefix(prefix) {
             p = rest.to_string();
@@ -275,6 +272,9 @@ pub(crate) fn normalize_property_name(prop: &str) -> String {
 pub(crate) fn split_important(raw_value: &str, important: bool) -> (String, bool) {
     let mut value = trim_ws(raw_value).to_string();
     let mut imp = important;
+    if !value.contains('!') {
+        return (value, imp);
+    }
     let lower = value.to_lowercase();
     if let Some(idx) = lower.rfind('!') {
         let after = trim_ws(&value[idx + 1..]).to_lowercase();
@@ -616,8 +616,8 @@ impl LegacyRecord {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Decl {
-    pub prop: String,
-    pub value: String,
+    pub prop: Rc<str>,
+    pub value: Rc<str>,
     pub important: bool,
     pub inline: bool,
     pub ua: bool,
@@ -716,8 +716,8 @@ fn collect_ua_declarations(tree: &Tree, node_index: u32, out: &mut Vec<Decl>) {
     let node = &tree.nodes[node_index as usize];
     if get_attribute(tree, node_index, "hidden").is_some() {
         out.push(Decl {
-            prop: "display".to_string(),
-            value: "none".to_string(),
+            prop: Rc::from("display"),
+            value: Rc::from("none"),
             important: false,
             inline: false,
             ua: true,
@@ -741,10 +741,9 @@ fn collect_ua_declarations(tree: &Tree, node_index: u32, out: &mut Vec<Decl>) {
         }
         let order = -1_000_000.0 + rule_index as f64;
         for (j, (prop, value)) in rule.decls.iter().enumerate() {
-            let (norm_prop, _) = (prop.to_string(), ());
             out.push(Decl {
-                prop: norm_prop,
-                value: value.to_string(),
+                prop: Rc::from(*prop),
+                value: Rc::from(*value),
                 important: false,
                 inline: false,
                 ua: true,
@@ -769,8 +768,8 @@ fn collect_inline_declarations(tree: &Tree, node_index: u32, out: &mut Vec<Decl>
             continue;
         }
         out.push(Decl {
-            prop: name,
-            value,
+            prop: Rc::from(name),
+            value: Rc::from(value),
             important,
             inline: true,
             ua: false,
@@ -782,11 +781,27 @@ fn collect_inline_declarations(tree: &Tree, node_index: u32, out: &mut Vec<Decl>
     }
 }
 
-fn longhands_of(prop: &str) -> Vec<String> {
+enum LonghandsIter<'p> {
+    Shorthand(std::vec::IntoIter<&'static str>),
+    Single(std::iter::Once<&'p str>),
+}
+
+impl<'p> Iterator for LonghandsIter<'p> {
+    type Item = &'p str;
+
+    fn next(&mut self) -> Option<&'p str> {
+        match self {
+            LonghandsIter::Shorthand(it) => it.next(),
+            LonghandsIter::Single(it) => it.next(),
+        }
+    }
+}
+
+fn longhands_of(prop: &str) -> LonghandsIter<'_> {
     if is_known_shorthand(prop) {
-        shorthand_longhands(prop).into_iter().map(|s| s.to_string()).collect()
+        LonghandsIter::Shorthand(shorthand_longhands(prop).into_iter())
     } else {
-        vec![prop.to_string()]
+        LonghandsIter::Single(std::iter::once(prop))
     }
 }
 
@@ -1310,17 +1325,17 @@ fn is_valid_side_shorthand(prop: &str, value: &str, opts: &FilterOpts) -> bool {
 }
 
 /// Filter one declaration list exactly like `filterSideTableDecls`.
-fn filter_side_table_decls(
-    candidates: &[Decl],
+fn filter_side_table_decls<'a>(
+    candidates: &'a [&'a Decl],
     lookup: &dyn Fn(&str) -> Option<String>,
     opts: &FilterOpts,
     accept_all_normal: bool,
-) -> Vec<Decl> {
-    let mut sorted: Vec<Decl> = candidates.to_vec();
-    sorted.sort_by(compare_priority);
-    let mut accepted: Vec<Decl> = Vec::new();
+) -> Vec<&'a Decl> {
+    let mut sorted: Vec<&Decl> = candidates.to_vec();
+    sorted.sort_by(|a, b| compare_priority(a, b));
+    let mut accepted: Vec<&Decl> = Vec::new();
     for d in sorted {
-        let prop = d.prop.clone();
+        let prop = d.prop.as_ref();
         if prop.starts_with("--") {
             accepted.retain(|x| x.prop != d.prop);
             accepted.push(d);
@@ -1347,7 +1362,7 @@ fn filter_side_table_decls(
             }
             continue;
         }
-        if !is_side_table_cascade_prop(&prop) {
+        if !is_side_table_cascade_prop(prop) {
             if accept_all_normal {
                 accepted.retain(|x| x.prop != d.prop);
             accepted.push(d);
@@ -1371,14 +1386,14 @@ fn filter_side_table_decls(
             accepted.push(d);
             continue;
         }
-        if is_known_shorthand(&prop) {
-            if is_valid_side_shorthand(&prop, &value, opts) {
+        if is_known_shorthand(prop) {
+            if is_valid_side_shorthand(prop, &value, opts) {
                 accepted.retain(|x| x.prop != d.prop);
             accepted.push(d);
             }
             continue;
         }
-        if is_valid_side_value(&prop, &value, opts) {
+        if is_valid_side_value(prop, &value, opts) {
             accepted.retain(|x| x.prop != d.prop);
             accepted.push(d);
         }
@@ -1386,7 +1401,7 @@ fn filter_side_table_decls(
     accepted
 }
 
-fn set_decl(list: &mut Vec<Decl>, d: Decl) {
+fn set_decl<'a>(list: &mut Vec<&'a Decl>, d: &'a Decl) {
     if let Some(existing) = list.iter_mut().find(|x| x.prop == d.prop) {
         *existing = d;
     } else {
@@ -1400,12 +1415,12 @@ struct LonghandMap {
 }
 
 fn build_longhand_map(
-    sorted_winners: &[Decl],
+    sorted_winners: &[&Decl],
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> LonghandMap {
     let mut longhands: HashMap<String, String> = HashMap::new();
     let mut reset_longhands: HashSet<String> = HashSet::new();
-    for d in sorted_winners {
+    for &d in sorted_winners {
         let value = match resolve_vars(&d.value, lookup) {
             Some(v) => v,
             None => continue,
@@ -1424,18 +1439,18 @@ fn build_longhand_map(
         }
         if lower == "initial" {
             for lp in longhands_of(&d.prop) {
-                reset_longhands.insert(lp.clone());
-                if is_inherited_prop(&lp) {
-                    longhands.insert(lp, "initial".to_string());
+                reset_longhands.insert(lp.to_string());
+                if is_inherited_prop(lp) {
+                    longhands.insert(lp.to_string(), "initial".to_string());
                 } else {
-                    longhands.remove(&lp);
+                    longhands.remove(lp);
                 }
             }
             continue;
         }
         if lower == "inherit" {
             for lp in longhands_of(&d.prop) {
-                longhands.insert(lp, "inherit".to_string());
+                longhands.insert(lp.to_string(), "inherit".to_string());
             }
             continue;
         }
@@ -1447,7 +1462,7 @@ fn build_longhand_map(
             }
             continue;
         }
-        longhands.insert(d.prop.clone(), value);
+        longhands.insert(d.prop.to_string(), value);
     }
     LonghandMap {
         longhands,
@@ -2142,7 +2157,6 @@ fn decl_forces_wide_inherit_fallback(prop: &str, raw_value: &str, important: boo
         return val.contains("var(") && var_fallback_can_yield_inherit(&val);
     }
     if !longhands_of(&norm)
-        .iter()
         .any(|lp| is_non_inherit_safe_prop(lp))
     {
         return false;
@@ -2595,8 +2609,8 @@ enum PseudoSource<'a> {
 }
 
 struct PreRuleDecl {
-    prop: String,
-    value: String,
+    prop: Rc<str>,
+    value: Rc<str>,
     important: bool,
     order: f64,
     index: u32,
@@ -2636,8 +2650,8 @@ fn collect_rule_declarations(
                 continue;
             }
             pre.push(PreRuleDecl {
-                prop,
-                value,
+                prop: Rc::from(prop),
+                value: Rc::from(value),
                 important,
                 order: rule.order,
                 index: normalized_index,
@@ -2720,11 +2734,11 @@ fn border_shorthand_width_explicit(value: &str) -> Option<bool> {
 /// like `build_longhand_map` (later wins). Index order: top, right, bottom,
 /// left.
 fn explicit_border_width_sides(
-    sorted_winners: &[Decl],
+    sorted_winners: &[&Decl],
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> [bool; 4] {
     let mut explicit = [false; 4];
-    for d in sorted_winners {
+    for &d in sorted_winners {
         let value = match resolve_vars(&d.value, lookup) {
             Some(v) => v,
             None => continue,
@@ -2741,7 +2755,7 @@ fn explicit_border_width_sides(
                 "initial".to_string()
             };
         }
-        let sides: &[usize] = match d.prop.as_str() {
+        let sides: &[usize] = match d.prop.as_ref() {
             "border-top-width" | "border-top" => &[0],
             "border-right-width" | "border-right" => &[1],
             "border-bottom-width" | "border-bottom" => &[2],
@@ -2765,7 +2779,7 @@ fn explicit_border_width_sides(
             if expand_shorthand(&d.prop, &value, None).is_none() {
                 continue;
             }
-            if d.prop == "border-width" {
+            if d.prop.as_ref() == "border-width" {
                 true
             } else {
                 match border_shorthand_width_explicit(&value) {
@@ -2886,7 +2900,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
     let mut seen_props: HashSet<&str> = HashSet::with_capacity(decls.len());
     let mut keep: Vec<usize> = Vec::new();
     for (i, d) in decls.iter().enumerate().rev() {
-        if seen_props.insert(d.prop.as_str()) {
+        if seen_props.insert(d.prop.as_ref()) {
             keep.push(i);
         }
     }
@@ -2904,11 +2918,11 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
         }
         let kw = trim_ws(&d.value).to_lowercase();
         if kw == "initial" {
-            Rc::make_mut(&mut raw_custom).remove(&d.prop);
+            Rc::make_mut(&mut raw_custom).remove(d.prop.as_ref());
         } else if kw == "inherit" || kw == "unset" {
             // keep inherited entry
         } else {
-            Rc::make_mut(&mut raw_custom).insert(d.prop.clone(), d.value.clone());
+            Rc::make_mut(&mut raw_custom).insert(d.prop.to_string(), d.value.to_string());
         }
     }
     let lookup = |name: &str| -> Option<String> { raw_custom.get(name).cloned() };
@@ -2950,22 +2964,22 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
         length_ctx: LengthCtx::new(parent_font_size, root_font_size, viewport_w, viewport_h).with_safe_area(tree.safe_area),
     };
 
-    let mut normal_decls: Vec<Decl> = Vec::new();
-    let mut side_decls: Vec<Decl> = Vec::new();
+    let mut normal_decls: Vec<&Decl> = Vec::with_capacity(decls.len());
+    let mut side_decls: Vec<&Decl> = Vec::with_capacity(decls.len() / 2);
     for d in decls.iter() {
         if !d.prop.starts_with("--") && is_side_table_cascade_prop(&d.prop) {
-            side_decls.push(d.clone());
+            side_decls.push(d);
         } else {
-            normal_decls.push(d.clone());
+            normal_decls.push(d);
         }
     }
     let filtered_normal = filter_side_table_decls(&normal_decls, &lookup, &filter_opts, true);
-    let mut normal_sorted: Vec<Decl> = filtered_normal
+    let mut normal_sorted: Vec<&Decl> = filtered_normal
         .iter()
+        .copied()
         .filter(|d| !d.prop.starts_with("--"))
-        .cloned()
         .collect();
-    normal_sorted.sort_by(compare_priority);
+    normal_sorted.sort_by(|a, b| compare_priority(a, b));
     let normal_longhands = build_longhand_map(&normal_sorted, &lookup).longhands;
 
     let font_size = resolve_font_size_first(
@@ -2994,26 +3008,26 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             continue;
         }
         for lp in longhands_of(&d.prop) {
-            declared_side_props.insert(lp);
+            declared_side_props.insert(lp.to_string());
         }
-        declared_side_props.insert(d.prop.clone());
+        declared_side_props.insert(d.prop.to_string());
     }
     let mut all_decl_props: HashSet<String> = HashSet::new();
     for d in decls.iter() {
         if d.prop.starts_with("--") {
             continue;
         }
-        all_decl_props.insert(d.prop.clone());
+        all_decl_props.insert(d.prop.to_string());
         for lp in longhands_of(&d.prop) {
-            all_decl_props.insert(lp);
+            all_decl_props.insert(lp.to_string());
         }
     }
-    let mut sorted_winners: Vec<Decl> = filtered_winners
+    let mut sorted_winners: Vec<&Decl> = filtered_winners
         .iter()
+        .copied()
         .filter(|d| !d.prop.starts_with("--"))
-        .cloned()
         .collect();
-    sorted_winners.sort_by(compare_priority);
+    sorted_winners.sort_by(|a, b| compare_priority(a, b));
 
     let longhand_map = build_longhand_map(&sorted_winners, &lookup);
     let longhands = &longhand_map.longhands;
