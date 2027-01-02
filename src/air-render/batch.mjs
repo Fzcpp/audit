@@ -256,10 +256,17 @@ function trackerBridgeOf(gl) {
   }
 }
 
+const ATTRIB_OFFSETS_BY_NAME = /* @__PURE__ */ Object.freeze(
+  INSTANCE_ATTRIBS.reduce((map, attrib) => {
+    if (map[attrib.name] === undefined) map[attrib.name] = attrib.offsetFloats;
+    return map;
+  }, Object.create(null)),
+);
+
 function attribOffset(name) {
-  const found = INSTANCE_ATTRIBS.find((a) => a.name === name);
-  if (!found) throw new Error(`air-render: missing contract attribute ${name}`);
-  return found.offsetFloats;
+  const offset = ATTRIB_OFFSETS_BY_NAME[name];
+  if (offset !== undefined) return offset;
+  throw new Error(`air-render: missing contract attribute ${name}`);
 }
 
 export const MAX_TEXT_STROKE_WIDTH_PX = 1024;
@@ -6088,10 +6095,10 @@ function tableEnumOf(gl, name, fallback) {
 const tableUnpackSavedPool = [];
 let tableUnpackSavedDepth = 0;
 
-function pinTableUnpackState(gl) {
+function pinTableUnpackState(gl, bridgeArg) {
   if (!gl || typeof gl.pixelStorei !== 'function') return [];
   const canQuery = typeof gl.getParameter === 'function';
-  const bridge = canQuery ? trackerBridgeOf(gl) : null;
+  const bridge = canQuery ? (bridgeArg !== undefined ? bridgeArg : trackerBridgeOf(gl)) : null;
   const fullyTracked = bridge !== null && bridge.isFullyTracked() === true;
   let saved = tableUnpackSavedPool[tableUnpackSavedDepth];
   if (saved === undefined) {
@@ -6326,9 +6333,9 @@ export function getTableDrawBindings(gl) {
   };
 }
 
-function queryTableActiveTexture(gl) {
+function queryTableActiveTexture(gl, bridgeArg) {
   if (!gl) return undefined;
-  const bridge = trackerBridgeOf(gl);
+  const bridge = bridgeArg !== undefined ? bridgeArg : trackerBridgeOf(gl);
   if (bridge !== null && bridge.isFullyTracked() === true) {
     const cached = bridge.readCached(gl.ACTIVE_TEXTURE !== undefined ? gl.ACTIVE_TEXTURE : 0x84e0);
     if (cached && cached.hit) return cached.value;
@@ -6344,9 +6351,9 @@ function queryTableActiveTexture(gl) {
   }
 }
 
-function queryTableTextureBinding(gl) {
+function queryTableTextureBinding(gl, bridgeArg) {
   if (!gl) return undefined;
-  const bridge = trackerBridgeOf(gl);
+  const bridge = bridgeArg !== undefined ? bridgeArg : trackerBridgeOf(gl);
   if (bridge !== null && bridge.isFullyTracked() === true) {
     const cached = bridge.readCached(gl.TEXTURE_BINDING_2D !== undefined ? gl.TEXTURE_BINDING_2D : 0x8069);
     if (cached && cached.hit) return cached.value;
@@ -6389,7 +6396,7 @@ let tableBorrowDepth = 0;
 // M780: ACTIVE_TEXTURE is queried once and the result drives both the switch
 // decision and the restore; TEXTURE_BINDING_2D is read once on the unit that
 // will receive the upload.
-function borrowTableUnit(gl, unit) {
+function borrowTableUnit(gl, unit, bridgeArg) {
   let borrowed = tableBorrowPool[tableBorrowDepth];
   if (borrowed === undefined) {
     borrowed = { texture0Enum: 0, prevActive: undefined, activeSwitched: false, prevBinding: undefined };
@@ -6400,7 +6407,7 @@ function borrowTableUnit(gl, unit) {
     const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0;
     const targetUnit = texture0Enum + unit;
     const canSwitchActive = typeof gl.activeTexture === 'function';
-    const prevActive = canSwitchActive ? queryTableActiveTexture(gl) : undefined;
+    const prevActive = canSwitchActive ? queryTableActiveTexture(gl, bridgeArg) : undefined;
     let activeSwitched = false;
     if (canSwitchActive && prevActive !== targetUnit) {
       try {
@@ -6408,7 +6415,7 @@ function borrowTableUnit(gl, unit) {
         activeSwitched = true;
       } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* best-effort: remain on the current unit */ }
     }
-    const prevBinding = queryTableTextureBinding(gl);
+    const prevBinding = queryTableTextureBinding(gl, bridgeArg);
     borrowed.texture0Enum = texture0Enum;
     borrowed.prevActive = prevActive;
     borrowed.activeSwitched = activeSwitched;
@@ -6523,13 +6530,14 @@ export function ensureClipTableGLTexture(gl, table, state) {
   // ACTIVE_TEXTURE would still strand the table texture on the unit.
   // M1462: switch only when needed, bind only when the table is not already
   // on the borrowed unit, and restore once in releaseTableUnit.
-  const borrowed = borrowTableUnit(gl, TEXTURE_UNIT_CLIP);
+  const bridge = typeof gl.getParameter === 'function' ? trackerBridgeOf(gl) : null;
+  const borrowed = borrowTableUnit(gl, TEXTURE_UNIT_CLIP, bridge);
 
   let deletedTexture = null;
   let unpackSaved = [];
   let uploadBytes = 0;
   try {
-    unpackSaved = pinTableUnpackState(gl);
+    unpackSaved = pinTableUnpackState(gl, bridge);
     if (needNewTexture) {
       // M1473: explicit resource-exhaustion handling. A 4096-point polygon
       // row needs 8193 texels; when the context's MAX_TEXTURE_SIZE cannot
@@ -6668,13 +6676,14 @@ export function ensureGradientTableGLTexture(gl, table, state) {
   // ACTIVE_TEXTURE exactly, even when the upload throws. M1462: switch only
   // when needed, bind only when the table is not already on the unit, and
   // restore once in releaseTableUnit.
-  const borrowed = borrowTableUnit(gl, TEXTURE_UNIT_GRAD);
+  const bridge = typeof gl.getParameter === 'function' ? trackerBridgeOf(gl) : null;
+  const borrowed = borrowTableUnit(gl, TEXTURE_UNIT_GRAD, bridge);
 
   let deletedTexture = null;
   let unpackSaved = [];
   let uploadBytes = 0;
   try {
-    unpackSaved = pinTableUnpackState(gl);
+    unpackSaved = pinTableUnpackState(gl, bridge);
     if (needNewTexture) {
       const previous = state.texture;
       if (previous && typeof gl.deleteTexture === 'function') {
