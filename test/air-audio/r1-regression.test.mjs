@@ -234,7 +234,7 @@ test('P2-6 dispose() notifies sink onDisconnect and cleans peer inputs', () => {
   assert.deepEqual(gain.getConnections(), []);
 });
 
-// P2-7: AudioParam automation is forwarded to the sink fail-safely.
+// P2-7: AudioParam automation is forwarded to the sink; sink exceptions are recorded (ADR-037).
 test('P2-7 sink onParam and onParamEvent mirror param automation', () => {
   const paramEvents = [];
   const paramEventCalls = [];
@@ -256,5 +256,8 @@ test('P2-7 sink onParam and onParamEvent mirror param automation', () => {
   assert.equal(paramEvents[1].type, 'setTargetAtTime');
   assert.equal(paramEvents[2].value, 0.25);
   assert.equal(gain.gain.value, 0.25);
+  const errs = ctx.getAudioErrors().filter((e) => e.operation === 'param');
+  assert.equal(errs.length, 3, 'each throwing sink onParamEvent records a structured param error');
+  assert.ok(errs.every((e) => e.code === CODES.INVALID_LIFECYCLE && /sink boom/.test(e.message)));
   shim.dispose();
 });
