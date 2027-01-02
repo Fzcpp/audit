@@ -159,8 +159,7 @@ test('m826 snapshot present: ctx-level tint/levels/algorithm reach the executor;
   assert.equal(seen[0].algorithm, 'gaussian');
   assert.equal(seen[0].earlyRelease, false, 'snapshot texture must outlive the present pass');
 
-  snap.release();
-  assert.equal(pool.getStats().inUse, 0);
+  assert.equal(pool.getStats().inUse, 0, 'present releases the snapshot lease');
   assert.equal(env.errors.length, 0);
 });
 

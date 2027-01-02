@@ -33,6 +33,38 @@ const GL = Object.freeze({
   COLOR_BUFFER_BIT: 0x4000,
   DEPTH_BUFFER_BIT: 0x0100,
   STENCIL_BUFFER_BIT: 0x0400,
+  SCISSOR_BOX: 0x0c10,
+  SCISSOR_TEST: 0x0c11,
+  COLOR_CLEAR_VALUE: 0x0c22,
+  BLEND: 0x0be2,
+  STENCIL_TEST: 0x0b90,
+  DEPTH_TEST: 0x0b71,
+  CULL_FACE: 0x0b44,
+  BLEND_SRC_RGB: 0x80c9,
+  BLEND_DST_RGB: 0x80c8,
+  BLEND_SRC_ALPHA: 0x80cb,
+  BLEND_DST_ALPHA: 0x80ca,
+  BLEND_EQUATION_RGB: 0x8009,
+  BLEND_EQUATION_ALPHA: 0x883d,
+  CURRENT_PROGRAM: 0x8b8d,
+  VERTEX_ARRAY_BINDING: 0x85b5,
+  DEPTH_WRITEMASK: 0x0b70,
+  DEPTH_FUNC: 0x0b74,
+  CULL_FACE_MODE: 0x0b45,
+  FRONT_FACE: 0x0b46,
+  COLOR_WRITEMASK: 0x0c23,
+  BLEND_COLOR: 0x8005,
+  UNPACK_FLIP_Y_WEBGL: 0x9240,
+  UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+  UNPACK_ROW_LENGTH: 0x0cf2,
+  UNPACK_SKIP_ROWS: 0x0cf6,
+  UNPACK_SKIP_PIXELS: 0x0cf4,
+  UNPACK_ALIGNMENT: 0x0cf5,
+  FUNC_ADD: 0x8006,
+  SRC_ALPHA: 0x0302,
+  ONE_MINUS_SRC_ALPHA: 0x0303,
+  ONE: 1,
+  ZERO: 0,
 });
 
 function createStrictGL(options = {}) {
@@ -44,6 +76,26 @@ function createStrictGL(options = {}) {
     renderbufferBind: null,
     viewport: [0, 0, 1280, 800],
     clearHistory: [],
+    scissorBox: [0, 0, 1280, 800],
+    clearColor: [0, 0, 0, 0],
+    enabled: new Set(),
+    blendFunc: [1, 0, 1, 0],
+    blendEquation: [GL.FUNC_ADD, GL.FUNC_ADD],
+    colorMask: [true, true, true, true],
+    extraParams: new Map([
+      [GL.DEPTH_WRITEMASK, true],
+      [GL.DEPTH_FUNC, 0x0201],
+      [GL.CULL_FACE_MODE, 0x0405],
+      [GL.FRONT_FACE, 0x0901],
+      [GL.UNPACK_FLIP_Y_WEBGL, false],
+      [GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false],
+      [GL.UNPACK_ROW_LENGTH, 0],
+      [GL.UNPACK_SKIP_ROWS, 0],
+      [GL.UNPACK_SKIP_PIXELS, 0],
+      [GL.UNPACK_ALIGNMENT, 4],
+    ]),
+    prog: null,
+    vao: null,
   };
   const created = {
     framebuffers: new Set(),
@@ -275,6 +327,61 @@ function createStrictGL(options = {}) {
       record('clear', [mask]);
       state.clearHistory.push({ mask, framebuffer: state.drawBind, viewport: state.viewport.slice() });
     },
+    scissor(x, y, w, h) {
+      state.scissorBox = [x, y, w, h];
+    },
+    clearColor(r, g, b, a) {
+      state.clearColor = [r, g, b, a];
+    },
+    enable(cap) {
+      state.enabled.add(cap);
+    },
+    disable(cap) {
+      state.enabled.delete(cap);
+    },
+    isEnabled(cap) {
+      return state.enabled.has(cap);
+    },
+    blendFunc(src, dst) {
+      state.blendFunc = [src, dst, src, dst];
+    },
+    blendFuncSeparate(a, b, c, d) {
+      state.blendFunc = [a, b, c, d];
+    },
+    blendEquation(mode) {
+      state.blendEquation = [mode, mode];
+    },
+    blendEquationSeparate(a, b) {
+      state.blendEquation = [a, b];
+    },
+    useProgram(p) {
+      state.prog = p;
+    },
+    bindVertexArray(v) {
+      state.vao = v;
+    },
+    deleteVertexArray() {},
+    pixelStorei(pname, value) {
+      state.extraParams.set(pname, value);
+    },
+    depthMask(v) {
+      state.extraParams.set(GL.DEPTH_WRITEMASK, v);
+    },
+    depthFunc(v) {
+      state.extraParams.set(GL.DEPTH_FUNC, v);
+    },
+    cullFace(v) {
+      state.extraParams.set(GL.CULL_FACE_MODE, v);
+    },
+    frontFace(v) {
+      state.extraParams.set(GL.FRONT_FACE, v);
+    },
+    colorMask(r, g, b, a) {
+      state.colorMask = [r, g, b, a];
+    },
+    blendColor(r, g, b, a) {
+      state.extraParams.set(GL.BLEND_COLOR, [r, g, b, a]);
+    },
     getParameter(pname) {
       switch (pname) {
         case GL.FRAMEBUFFER_BINDING:
@@ -283,14 +390,38 @@ function createStrictGL(options = {}) {
           return state.readBind;
         case GL.VIEWPORT:
           return new Int32Array(state.viewport);
+        case GL.SCISSOR_BOX:
+          return new Int32Array(state.scissorBox);
+        case GL.COLOR_CLEAR_VALUE:
+          return state.clearColor.slice();
         case GL.TEXTURE_BINDING_2D:
           return boundTexture();
         case GL.ACTIVE_TEXTURE:
           return state.activeUnit;
         case GL.RENDERBUFFER_BINDING:
           return state.renderbufferBind;
+        case GL.CURRENT_PROGRAM:
+          return state.prog;
+        case GL.VERTEX_ARRAY_BINDING:
+          return state.vao;
+        case GL.BLEND_SRC_RGB:
+          return state.blendFunc[0];
+        case GL.BLEND_DST_RGB:
+          return state.blendFunc[1];
+        case GL.BLEND_SRC_ALPHA:
+          return state.blendFunc[2];
+        case GL.BLEND_DST_ALPHA:
+          return state.blendFunc[3];
+        case GL.BLEND_EQUATION_RGB:
+          return state.blendEquation[0];
+        case GL.BLEND_EQUATION_ALPHA:
+          return state.blendEquation[1];
+        case GL.BLEND_COLOR:
+          return state.extraParams.get(GL.BLEND_COLOR) || [0, 0, 0, 0];
+        case GL.COLOR_WRITEMASK:
+          return state.colorMask.slice();
         default:
-          return null;
+          return state.extraParams.has(pname) ? state.extraParams.get(pname) : null;
       }
     },
   };
