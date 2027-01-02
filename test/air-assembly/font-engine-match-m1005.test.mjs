@@ -353,8 +353,12 @@ test('M1005 invalid shorthand text degrades to defaults without throwing', () =>
     () => fontDescriptorFromStyle(hostile, 'fallback', 16),
     (err) => err && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS' && err.cause === cause,
   );
-  assert.throws(
+  assert.doesNotThrow(
     () => fontDescriptorFromStyle({ fontFamily: 'Arial, "unclosed' }, 'fallback', 16),
+    'CSS Syntax: unclosed string at EOF auto-closes legally',
+  );
+  assert.throws(
+    () => fontDescriptorFromStyle({ fontFamily: 'Arial, "bad\nstring"' }, 'fallback', 16),
     (err) => err && err.code === 'AIR_FONT_STACK_INVALID_CSS_VALUE',
   );
 });

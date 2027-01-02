@@ -719,7 +719,13 @@ test('decodeImage delegates to the wx image decoder (string and byte inputs)', a
   assert.deepEqual(srcs, ['hero.png']);
 
   const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
-  const decodedBytes = await host.decodeImage(png);
+  await assert.rejects(host.decodeImage(png), (err) => {
+    assert.equal(err.code, 'WX_IMAGE_LOAD_FAILED');
+    assert.ok(err.cause, 'missing USER_DATA_PATH fails closed with cause, never silently falls back to data URI');
+    return true;
+  });
+  const hostBase64 = createWxAirHost({ wx, timeoutMs: 0, writeTempFile: false });
+  const decodedBytes = await hostBase64.decodeImage(png);
   assert.equal(decodedBytes.width, 20);
   assert.ok(srcs[1].startsWith('data:image/png;base64,'));
 });

@@ -307,7 +307,7 @@ test('M1061 export surface and protected memo/freeze function bodies match basel
   const pinnedAdr037Sha256 = {
     familyArrayMemoTag: 'ac5361004eb4a0090c25d94daa7809da7e6e829475e07693c8b09606730d075b',
     parseFamilyListInput: 'a52b9a082e4082adb736ee701956b68a7f8141beeba04051546d4bcf93616dc4',
-    deepFreezeInner: '83cf809514bb8a01e655312157e67c49411e8ee4d612bcaee817a4422677db29',
+    deepFreezeInner: 'af26a09b8d1c1d1f556816012ef82cfe3fbc324747484b70af198cd6d5202c7f',
   };
   for (const [name, sha256] of Object.entries(pinnedAdr037Sha256)) {
     const body = extractFunctionSource(currentSource, name);

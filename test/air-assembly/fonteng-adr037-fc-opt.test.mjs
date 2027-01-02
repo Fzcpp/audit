@@ -198,9 +198,13 @@ test('M1220 ADR-037 throwing option/style getters fail closed with cause (no def
   }
 });
 
-test('M1220 ADR-037 CSS grammar invalid family list throws typed FontStackError without lenient split', () => {
-  assert.throws(
+test('M1220/ADR-038 CSS newline bad-string throws FontStackError while EOF auto-closes, no lenient fallback', () => {
+  assert.doesNotThrow(
     () => parseFamilyListInput('Arial, "unclosed string'),
+    'CSS Syntax: EOF inside quoted string auto-closes to a valid string token',
+  );
+  assert.throws(
+    () => parseFamilyListInput('Arial, "bad\nstring"'),
     (err) => err && err.code === 'AIR_FONT_STACK_INVALID_CSS_VALUE',
   );
   assert.throws(

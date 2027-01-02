@@ -114,11 +114,13 @@ test('M898: #record-badge left:calc(50% + 52px) resolves against .result-score, 
   assert.deepEqual([badgeBox.w, badgeBox.h], [60, 20]);
 });
 
-test('M898: .mode-card::before inset:0 covers the card exactly', () => {
+test('M898: .mode-card::before inset:0 covers the card padding box inside UA button border', () => {
   const { lt, card } = buildTree();
   const cardBox = lt.nodes.get(card);
   const before = lt.pseudos.get(card)?.get('::before');
-  assert.deepEqual(rect(before), rect(cardBox));
+  // <button> UA stylesheet has 2px border; absolute containing block is the
+  // padding box (inside border per CSS 2.1 §10.1), matching Chrome DOM.
+  assert.deepEqual(rect(before), [cardBox.x + 2, cardBox.y + 2, cardBox.w - 4, cardBox.h - 4]);
 });
 
 test('M898: counter(rank) pseudo boxes carry the rank digits end to end', () => {
