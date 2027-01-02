@@ -755,10 +755,11 @@ function copyRecordOwnProperties(source) {
 }
 
 
-// Structured records from resolver `getAnimationStyle().animations` (`style.animations` or
-// `style.animationStyle.animations`). Returns null when absent so callers use the shorthand string.
-function structuredAnimationRecords(style) {
-  if (!style || typeof style !== 'object') return null;
+// Raw structured records from resolver `getAnimationStyle().animations` (`style.animations`,
+// `style.animationStyle.animations` or v2 meta). Returns undefined when absent so callers fall
+// back to the shorthand string; `copyStructuredAnimationRecords` validates and copies once.
+function structuredAnimationRaw(style) {
+  if (!style || typeof style !== 'object') return undefined;
   let raw = style.animations !== undefined ? style.animations : undefined;
   if (raw === undefined && style.animationStyle && typeof style.animationStyle === 'object') {
     raw = style.animationStyle.animations;
@@ -769,14 +770,32 @@ function structuredAnimationRecords(style) {
       raw = meta.animationStyle.animations;
     }
   }
+  return raw === null ? undefined : raw;
+}
+
+
+function copyStructuredAnimationRecords(raw, states) {
   if (raw === undefined || raw === null) return null;
   if (!Array.isArray(raw)) {
     if (typeof raw !== 'object') return null;
-    return [copyRecordOwnProperties(raw)];
+    const single = copyRecordOwnProperties(raw);
+    if (states !== null) single.playState = states[0];
+    return [single];
   }
   const len = raw.length;
   if (len === 0) return null;
   const out = new Array(len);
+  if (states !== null) {
+    const stateCount = states.length;
+    for (let i = 0; i < len; i += 1) {
+      const record = raw[i];
+      if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+      const next = copyRecordOwnProperties(record);
+      next.playState = states[i % stateCount];
+      out[i] = next;
+    }
+    return out;
+  }
   for (let i = 0; i < len; i += 1) {
     const record = raw[i];
     if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
@@ -790,6 +809,65 @@ function normalizePlayStateToken(value) {
   if (typeof value !== 'string') return null;
   const low = value.trim().toLowerCase();
   return low === 'running' || low === 'paused' ? low : null;
+}
+
+
+// Pure-JS play-state list normalization memo (512-entry LRU per module). Caches only the
+// normalized token list (frozen, read-only, never returned or aliased to callers), so value
+// core adapter resolution/call counts and fresh record copies per call stay unchanged.
+const PLAY_STATE_RUNNING_LIST = Object.freeze(['running']);
+const PLAY_STATE_PAUSED_LIST = Object.freeze(['paused']);
+const PLAY_STATE_STATES_MEMO_LIMIT = 512;
+const playStateStringStatesMemo = new Map();
+
+
+function playStateStatesFromString(text) {
+  const single = normalizePlayStateToken(text);
+  if (single !== null) {
+    return single === 'running' ? PLAY_STATE_RUNNING_LIST : PLAY_STATE_PAUSED_LIST;
+  }
+  const cached = playStateStringStatesMemo.get(text);
+  if (cached !== undefined) {
+    playStateStringStatesMemo.delete(text);
+    playStateStringStatesMemo.set(text, cached);
+    return cached;
+  }
+  const list = splitAnimationCommaList(text);
+  let states = null;
+  if (list && list.length > 0) {
+    const candidate = new Array(list.length);
+    let valid = true;
+    for (let i = 0; i < list.length; i += 1) {
+      const state = normalizePlayStateToken(list[i]);
+      if (state === null) {
+        valid = false;
+        break;
+      }
+      candidate[i] = state;
+    }
+    if (valid) states = Object.freeze(candidate);
+  }
+  if (playStateStringStatesMemo.size >= PLAY_STATE_STATES_MEMO_LIMIT) {
+    playStateStringStatesMemo.delete(playStateStringStatesMemo.keys().next().value);
+  }
+  playStateStringStatesMemo.set(text, states);
+  return states;
+}
+
+
+function playStateStatesFor(psRaw) {
+  if (Array.isArray(psRaw)) {
+    const n = psRaw.length;
+    if (n === 0) return null;
+    const states = new Array(n);
+    for (let i = 0; i < n; i += 1) {
+      const state = normalizePlayStateToken(String(psRaw[i]));
+      if (state === null) return null;
+      states[i] = state;
+    }
+    return states;
+  }
+  return playStateStatesFromString(String(psRaw));
 }
 
 
@@ -809,56 +887,62 @@ function parseTransShorthandViaKernel(text, opts) {
 }
 
 
-function resolveAnimationRecordsWith(style, parseShorthand) {
-  if (!style || typeof style !== 'object') return null;
-  let records = structuredAnimationRecords(style);
-  if (!records) {
-    if (typeof style.animation !== 'string' || !style.animation.trim()) return null;
-    let parsed = null;
-    try {
-      parsed = parseShorthand(style.animation);
-    } catch (parseError) {
-      if (parseError instanceof ValueCoreAdapterError) throw parseError;
-      return null;
-    }
-    if (parsed === null) return null;
-    records = Array.isArray(parsed) ? parsed : [parsed];
+function isValidStructuredAnimationRaw(raw) {
+  if (raw === undefined || raw === null) return false;
+  if (!Array.isArray(raw)) return typeof raw === 'object';
+  const len = raw.length;
+  if (len === 0) return false;
+  for (let i = 0; i < len; i += 1) {
+    const record = raw[i];
+    if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
   }
+  return true;
+}
+
+
+function playStateStatesOfStyle(style) {
   const psRaw = style.animationPlayState !== undefined ? style.animationPlayState
     : (style['animation-play-state'] !== undefined ? style['animation-play-state'] : undefined);
-  if (psRaw !== undefined && psRaw !== null) {
-    let states;
-    if (Array.isArray(psRaw)) {
-      const n = psRaw.length;
-      if (n === 0) return null;
-      states = new Array(n);
-      for (let i = 0; i < n; i += 1) {
-        const state = normalizePlayStateToken(String(psRaw[i]));
-        if (state === null) return null;
-        states[i] = state;
-      }
-    } else {
-      const list = splitAnimationCommaList(String(psRaw));
-      if (!list || list.length === 0) return null;
-      const n = list.length;
-      states = new Array(n);
-      for (let i = 0; i < n; i += 1) {
-        const state = normalizePlayStateToken(list[i]);
-        if (state === null) return null;
-        states[i] = state;
-      }
-    }
-    const recordCount = records.length;
+  if (psRaw === undefined || psRaw === null) return undefined;
+  return playStateStatesFor(psRaw);
+}
+
+
+function resolveAnimationRecordsWith(style, parseShorthand) {
+  if (!style || typeof style !== 'object') return null;
+  const rawStructured = structuredAnimationRaw(style);
+  if (isValidStructuredAnimationRaw(rawStructured)) {
+    const states = playStateStatesOfStyle(style);
+    if (states === null) return null;
+    return copyStructuredAnimationRecords(rawStructured, states ?? null);
+  }
+  if (typeof style.animation !== 'string' || !style.animation.trim()) return null;
+  let parsed = null;
+  try {
+    parsed = parseShorthand(style.animation);
+  } catch (parseError) {
+    if (parseError instanceof ValueCoreAdapterError) throw parseError;
+    return null;
+  }
+  if (parsed === null) return null;
+  const states = playStateStatesOfStyle(style);
+  if (states === null) return null;
+  const records = Array.isArray(parsed) ? parsed : [parsed];
+  const recordCount = records.length;
+  const out = new Array(recordCount);
+  if (states !== undefined) {
     const stateCount = states.length;
-    const withPlayState = new Array(recordCount);
     for (let i = 0; i < recordCount; i += 1) {
       const next = copyRecordOwnProperties(records[i]);
       next.playState = states[i % stateCount];
-      withPlayState[i] = next;
+      out[i] = next;
     }
-    records = withPlayState;
+    return out;
   }
-  return records;
+  for (let i = 0; i < recordCount; i += 1) {
+    out[i] = copyRecordOwnProperties(records[i]);
+  }
+  return out;
 }
 
 
@@ -1545,24 +1629,6 @@ function sampleTransitionTrack(kind, track, nowMs) {
 }
 
 
-function normalizeTransitionRecordList(raw) {
-  if (raw === null || raw === undefined) return null;
-  let list;
-  if (Array.isArray(raw)) list = raw;
-  else if (typeof raw === 'object') list = [raw];
-  else return null;
-  if (list.length === 0) return [];
-  const len = list.length;
-  const out = new Array(len);
-  for (let i = 0; i < len; i += 1) {
-    const item = list[i];
-    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
-    out[i] = copyRecordOwnProperties(item);
-  }
-  return out;
-}
-
-
 export function resolveTransitionRecordsForStyle(style, structured) {
   let rawStructured = null;
   if (structured !== null && structured !== undefined) {
@@ -1583,9 +1649,22 @@ export function resolveTransitionRecordsForStyle(style, structured) {
       }
     }
   }
-  if (rawStructured !== null && rawStructured !== undefined) {
-    const list = normalizeTransitionRecordList(rawStructured);
-    if (list !== null) return list;
+  if (rawStructured !== undefined && rawStructured !== null) {
+    const isArray = Array.isArray(rawStructured);
+    if (isArray || typeof rawStructured === 'object') {
+      const len = isArray ? rawStructured.length : 1;
+      const out = new Array(len);
+      let valid = true;
+      for (let i = 0; i < len; i += 1) {
+        const item = isArray ? rawStructured[i] : rawStructured;
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          valid = false;
+          break;
+        }
+        out[i] = copyRecordOwnProperties(item);
+      }
+      if (valid) return out;
+    }
   }
   if (!style || typeof style.transition !== 'string' || !style.transition.trim()) return null;
   let parsed = null;
