@@ -488,6 +488,168 @@ async function fetchGameHtml(env, url) {
   return text;
 }
 
+let adapterUtf8Decoder = null;
+function decodeAdapterUtf8(buf) {
+  const view = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  if (typeof TextDecoder === 'function') {
+    if (!adapterUtf8Decoder) adapterUtf8Decoder = new TextDecoder('utf-8');
+    return adapterUtf8Decoder.decode(view);
+  }
+  let out = '';
+  for (let i = 0; i < view.length; i += 1) {
+    let cp = view[i];
+    if (cp >= 0xc2 && cp <= 0xdf && i + 1 < view.length) {
+      cp = ((cp & 0x1f) << 6) | (view[i + 1] & 0x3f);
+      i += 1;
+    } else if (cp >= 0xe0 && cp <= 0xef && i + 2 < view.length) {
+      cp = ((cp & 0x0f) << 12) | ((view[i + 1] & 0x3f) << 6) | (view[i + 2] & 0x3f);
+      i += 2;
+    } else if (cp >= 0xf0 && cp <= 0xf4 && i + 3 < view.length) {
+      cp = ((cp & 0x07) << 18) | ((view[i + 1] & 0x3f) << 12) | ((view[i + 2] & 0x3f) << 6) | (view[i + 3] & 0x3f);
+      i += 3;
+    }
+    out += String.fromCodePoint(cp);
+  }
+  return out;
+}
+
+function decodeAdapterHtmlEntities(value) {
+  return String(value)
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function readAdapterHtmlAttr(attrs, name) {
+  const re = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i');
+  const m = re.exec(attrs || '');
+  if (!m) return null;
+  return decodeAdapterHtmlEntities(m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3]));
+}
+
+function extractExternalModuleScriptSrcs(htmlText) {
+  const srcs = [];
+  const tagRe = /<script\b([^>]*?)(?:\/>|>([\s\S]*?)<\/script\s*>)/gi;
+  let match;
+  while ((match = tagRe.exec(htmlText)) !== null) {
+    const attrs = match[1] || '';
+    const rawType = readAdapterHtmlAttr(attrs, 'type');
+    if (rawType === null) continue;
+    const type = rawType.trim().toLowerCase().split(';', 1)[0].trim();
+    if (type !== 'module') continue;
+    const src = readAdapterHtmlAttr(attrs, 'src');
+    if (src !== null && src.trim() !== '') srcs.push(src.trim());
+  }
+  return srcs;
+}
+
+function extractAdapterHtmlBaseHref(htmlText) {
+  const tagRe = /<base\b([^>]*?)(?:\/>|>)/gi;
+  let match;
+  while ((match = tagRe.exec(htmlText)) !== null) {
+    const href = readAdapterHtmlAttr(match[1] || '', 'href');
+    if (href !== null && href.trim() !== '') return href.trim();
+  }
+  return null;
+}
+
+function deriveAdapterSidecarGameId(baseHref) {
+  try {
+    const pathname = new URL(baseHref).pathname;
+    const marker = pathname.indexOf('/game/');
+    if (marker <= 0) return null;
+    const parts = pathname.slice(0, marker).split('/').filter((part) => part.length > 0);
+    if (parts.length === 0) return null;
+    const raw = parts[parts.length - 1];
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  } catch {
+    return null;
+  }
+}
+
+function createPrefetchedResponseShell(buf) {
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    arrayBuffer: async () => buf.slice(0),
+    text: async () => decodeAdapterUtf8(buf),
+    json: async () => JSON.parse(decodeAdapterUtf8(buf)),
+  };
+}
+
+function createStartupAssetPrefetchBridge(env, gameBaseUrl) {
+  const prefetchMap = new Map();
+  const nativeFetch = env && typeof env.fetch === 'function' ? env.fetch.bind(env) : null;
+
+  const startPrefetch = (rawUrl) => {
+    if (typeof rawUrl !== 'string' || rawUrl.trim() === '' || !nativeFetch) return null;
+    let url;
+    try {
+      url = new URL(rawUrl, gameBaseUrl).href;
+    } catch {
+      return null;
+    }
+    if (prefetchMap.has(url)) return prefetchMap.get(url);
+    const pending = Promise.resolve()
+      .then(() => nativeFetch(url, { credentials: 'same-origin' }))
+      .then((res) => {
+        if (!res || res.ok === false || (typeof res.status === 'number' && res.status >= 400)) return null;
+        if (typeof res.arrayBuffer !== 'function') return null;
+        return Promise.resolve()
+          .then(() => res.arrayBuffer())
+          .then((buf) => {
+            if (buf instanceof ArrayBuffer) return buf;
+            if (ArrayBuffer.isView(buf)) return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+            return null;
+          }, () => null);
+      }, () => null)
+      .catch(() => null);
+    prefetchMap.set(url, pending);
+    return pending;
+  };
+
+  const cachedFetch = async (input, init) => {
+    const method = init && typeof init.method === 'string' ? init.method.toUpperCase() : 'GET';
+    let key = null;
+    if (method === 'GET') {
+      const rawInput = typeof input === 'string'
+        ? input
+        : (input && typeof input.url === 'string' ? input.url : null);
+      if (rawInput !== null) {
+        try {
+          key = new URL(rawInput, gameBaseUrl).href;
+        } catch {
+          key = rawInput;
+        }
+      }
+    }
+    if (key !== null && prefetchMap.has(key)) {
+      const pending = prefetchMap.get(key);
+      prefetchMap.delete(key);
+      let buf = null;
+      try {
+        buf = await pending;
+      } catch {
+        buf = null;
+      }
+      if (buf instanceof ArrayBuffer) return createPrefetchedResponseShell(buf);
+    }
+    if (!nativeFetch) {
+      throw adapterError('ADAPTER_ENV_FAILED', '浏览器宿主缺少 fetch 能力');
+    }
+    return nativeFetch(input, init);
+  };
+
+  return { prefetchMap, startPrefetch, cachedFetch, nativeFetch };
+}
+
 /**
  * 保护共享 WebGL2 上下文不被游戏探针显式丢上下文。
  *
@@ -798,6 +960,39 @@ export async function bootAirAdapter(config = {}, options = {}) {
         + '不回退到 Canvas measureText；请以 --font 重新构建该游戏适配产物',
       );
     }
+    const prefetchBridge = createStartupAssetPrefetchBridge(env, gameBaseUrl);
+    const prebakeDescriptor = prebakeBoot.prebake || {};
+    const rulesWarmupUrl = prebakeDescriptor.rulesUrl
+      || new URL('rules.apr1', gameBaseUrl).href;
+    const keyframesWarmupUrl = prebakeDescriptor.keyframesUrl
+      || new URL('keyframes.json', gameBaseUrl).href;
+    prefetchBridge.startPrefetch(rulesWarmupUrl);
+    prefetchBridge.startPrefetch(keyframesWarmupUrl);
+    const sidecarGameId = deriveAdapterSidecarGameId(gameBaseUrl);
+    if (sidecarGameId) {
+      try {
+        const prescriptsUrl = new URL(`../../__engine/prescripts/${encodeURIComponent(sidecarGameId)}.json`, gameBaseUrl).href;
+        prefetchBridge.startPrefetch(prescriptsUrl);
+      } catch {
+        // prescripts prefetch is best-effort; loader still fetches on demand
+      }
+    }
+    env.fetch = prefetchBridge.cachedFetch;
+
+    baseHost = createBrowserHost(env, { contextAttributes: { preserveDrawingBuffer: true } });
+    const host = wrapAdapterHost(baseHost, hostHooks);
+    try {
+      const warmGl = host.getWebGL2Context();
+      if (warmGl && typeof Symbol === 'function' && typeof Symbol.for === 'function') {
+        const bridge = globalThis[Symbol.for('air.adapter.parallel-warmup')];
+        if (bridge && typeof bridge.startAdapterParallelProgramWarmup === 'function') {
+          bridge.startAdapterParallelProgramWarmup(warmGl);
+        }
+      }
+    } catch {
+      // Early GL/shader warmup is best-effort; boot.init keeps the original error path.
+    }
+
     const decompressOptions = {
       decompressBrotli: options.decompressBrotli,
       decompressBr: options.decompressBr,
@@ -821,17 +1016,43 @@ export async function bootAirAdapter(config = {}, options = {}) {
     const fallbackFontAssetBindings = Array.isArray(prebakeBoot.fallbackFontAssetBindings)
       ? prebakeBoot.fallbackFontAssetBindings
       : fallbackFontAssetUrls.map((url) => ({ url, family: null, monospace: false }));
+    const htmlPromise = fetchGameHtml(env, entryUrl).then((htmlText) => {
+      const baseHref = extractAdapterHtmlBaseHref(htmlText);
+      let documentBase = gameBaseUrl;
+      if (baseHref !== null) {
+        try {
+          documentBase = new URL(baseHref, gameBaseUrl).href;
+        } catch {
+          documentBase = gameBaseUrl;
+        }
+      }
+      const docGameId = deriveAdapterSidecarGameId(documentBase);
+      if (docGameId) {
+        try {
+          const docSidecarUrl = new URL(`../../__engine/prescripts/${encodeURIComponent(docGameId)}.json`, documentBase).href;
+          prefetchBridge.startPrefetch(docSidecarUrl);
+        } catch {
+          // best-effort sidecar prefetch
+        }
+      }
+      for (const src of extractExternalModuleScriptSrcs(htmlText)) {
+        try {
+          prefetchBridge.startPrefetch(new URL(src, documentBase).href);
+        } catch {
+          // ignore invalid script src for prefetch; original loader reports errors
+        }
+      }
+      return htmlText;
+    });
     const [wasmResult, html, fontAssetBytes, fallbackFontAssets] = await Promise.all([
       wasmPromise,
-      fetchGameHtml(env, entryUrl),
+      htmlPromise,
       fetchEngineBytes(env, prebakeBoot.fontAssetUrl, 'ADAPTER_FONT_ASSET_FETCH_FAILED'),
       Promise.all(
         fallbackFontAssetUrls.map((url) => fetchEngineBytes(env, url, 'ADAPTER_FONT_ASSET_FETCH_FAILED')),
       ),
     ]);
 
-    baseHost = createBrowserHost(env, { contextAttributes: { preserveDrawingBuffer: true } });
-    const host = wrapAdapterHost(baseHost, hostHooks);
     const evaluator = (code, winRef, meta) => evaluateGameScript(code, winRef, meta, {
       ambient: win,
       baseUrl: gameBaseUrl,
@@ -874,6 +1095,7 @@ export async function bootAirAdapter(config = {}, options = {}) {
       env,
       host,
       baseUrl: gameBaseUrl,
+      fetchBytes: (url, meta) => prefetchBridge.cachedFetch(url, meta),
       options: bootOptions,
     };
     // 统一核心 handle（layout/font/render 能力位齐全）由 boot 转发给装配层；
