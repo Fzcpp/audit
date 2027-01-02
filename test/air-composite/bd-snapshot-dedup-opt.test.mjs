@@ -415,3 +415,60 @@ test('M1129 mutation negative: skipping final restore WITHOUT an outer holder br
   assert.throws(() => assert.deepEqual(mutatedPost, realPost), /strictly deep-equal|deep-equal/i);
   pass.dispose();
 });
+
+test('M1129 r1 regression: pass.snapshot() ignores __airOuterRestoresState and always restores clearColor/SCISSOR_TEST/drawFb/readFb and copies like baseline', async () => {
+  const basePair = await loadBaselinePair();
+
+  const runOne = (createPass, mode, passFlag) => {
+    const env = createMockGL({ defaultViewportWidth: 640, defaultViewportHeight: 480 });
+    const gl = env.gl;
+    const makeTarget = (tag) => {
+      const tex = gl.createTexture();
+      gl.bindTexture(GL.TEXTURE_2D, tex);
+      gl.texStorage2D(GL.TEXTURE_2D, 1, GL.RGBA8, 640, 480);
+      const fb = gl.createFramebuffer();
+      gl.bindFramebuffer(GL.DRAW_FRAMEBUFFER, fb);
+      gl.framebufferTexture2D(GL.DRAW_FRAMEBUFFER, GL.COLOR_ATTACHMENT0, GL.TEXTURE_2D, tex, 0);
+      fb.tag = tag;
+      return { fb, tex };
+    };
+    const drawTarget = makeTarget('host-draw');
+    const readTarget = makeTarget('host-read');
+    gl.bindFramebuffer(GL.DRAW_FRAMEBUFFER, drawTarget.fb);
+    gl.bindFramebuffer(GL.READ_FRAMEBUFFER, readTarget.fb);
+    gl.viewport(8, 12, 600, 440);
+    gl.scissor(10, 20, 500, 380);
+    gl.enable(GL.SCISSOR_TEST);
+    gl.enable(GL.BLEND);
+    gl.clearColor(0.25, 0.5, 0.75, 1);
+    if (mode === 'blit') delete gl.copyTexSubImage2D;
+
+    const pass = createPass({ gl, viewport: VP });
+    const pre = snapshotReal(env);
+    const item = makeBackdrop(42, 8, [60, 70, 140, 90]);
+    const ctx = { viewport: VP, phase: 'pre-draw-snapshot', backdropItems: [{ item, itemIndex: 0 }] };
+    const snap = pass.snapshot(ctx, passFlag ? { __airOuterRestoresState: true } : {});
+    const postAfterSnapshot = snapshotReal(env);
+    assert.ok(snap && snap.ok, 'snapshot succeeded');
+    assert.equal(env.state.copyHistory.length, mode === 'copy' ? 1 : 0, 'copy count matches mode');
+    assert.equal(env.state.blitHistory.length, mode === 'blit' ? 1 : 0, 'blit count matches mode');
+    const copyHistory = env.state.copyHistory.map((c) => [c.dstX, c.dstY, c.srcX, c.srcY, c.width, c.height]);
+    const blitHistory = env.state.blitHistory.map((b) => ({ src: b.src.slice(), dst: b.dst.slice() }));
+    snap.release();
+    const postAfterRelease = snapshotReal(env);
+    pass.dispose();
+    return { pre, postAfterSnapshot, postAfterRelease, copyHistory, blitHistory, errors: env.errors.slice() };
+  };
+
+  for (const mode of ['copy', 'blit']) {
+    const base = runOne(basePair.createBackdropBlurPass, mode, false);
+    const cur = runOne(currentPair().createBackdropBlurPass, mode, true);
+    assert.deepEqual(cur.postAfterSnapshot, cur.pre, `${mode}: snapshot() restores full entry GL state even when __airOuterRestoresState: true is passed`);
+    assert.deepEqual(cur.postAfterRelease, cur.pre, `${mode}: state still restored after release()`);
+    assert.deepEqual(cur.postAfterSnapshot, base.postAfterSnapshot, `${mode}: post-snapshot GL state (clearColor/SCISSOR_TEST/drawFb/readFb/viewport/scissor) equals baseline`);
+    assert.deepEqual(cur.copyHistory, base.copyHistory, `${mode}: copy rects identical to baseline`);
+    assert.deepEqual(cur.blitHistory, base.blitHistory, `${mode}: blit rects identical to baseline`);
+    assert.deepEqual(cur.errors, [], `${mode}: zero GL errors (no INVALID_OPERATION or feedback loop)`);
+    assert.equal(cur.errors.some((e) => e.code === 'INVALID_OPERATION'), false);
+  }
+});
