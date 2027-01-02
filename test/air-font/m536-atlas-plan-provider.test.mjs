@@ -1,25 +1,22 @@
-// M536: module-level atlas-plan kernel default provider wiring.
+// M536 / ADR-037: module-level atlas-plan kernel default provider wiring.
 //
 // The committed unified core (`crates/audit-core/dist/audit_core.wasm`)
-// carries the additive `fs_atlas_plan` / `fs_atlas_plan_output_ptr` /
+// carries the `fs_atlas_plan` / `fs_atlas_plan_output_ptr` /
 // `fs_atlas_plan_output_len` exports. This suite pins:
 //   1. `setAtlasPlanKernelProvider` binds a core binding for standalone
 //      `planGlyphAtlas` calls: the plan routes through the Rust kernel
-//      (`backend === 'kernel'`, spy count > 0), placements are in-bounds,
-//      non-overlapping and complete, and the canonical plan equals the JS
-//      shelf-packing oracle for the same request;
-//   2. the unbound path (provider null) keeps the JS backend;
-//   3. explicit `options.kernel: null` disables the kernel for that call even
-//      while a provider is bound (spy count stays 0); an explicit kernel option
-//      wins over the provider;
-//   4. an invalid provider source throws TypeError (fail-closed, no silent JS
-//      shelf-packing fallback);
+//      (`backend === 'kernel'`, spy count > 0) and placements are in-bounds,
+//      non-overlapping and complete;
+//   2. the unbound path (provider null or returning null) and explicit
+//      `options.kernel: null` fail closed with `FontCoreAdapterError` code
+//      `ATLAS_PLAN_UNAVAILABLE` (never JS shelf packing);
+//   3. an explicit kernel option wins over the provider;
+//   4. an invalid or throwing provider source fails closed with
+//      `FontCoreAdapterError` (`ATLAS_PLAN_UNAVAILABLE`), no JS fallback;
 //   5. `createAssemblyFontEngine` binds the provider from its own unified-core
-//      exports for its lifetime, restores the previous provider on dispose()
-//      (LIFO-safe for nested engines) and leaves the provider untouched when
-//      its core has no atlas-plan surface;
-//   6. `detectAtlasPlanKernel` no longer swallows kernel-construction failures
-//      (an invalid explicit binding fails closed).
+//      exports for its lifetime and restores the previous provider on dispose()
+//      (LIFO-safe for nested engines); when its core has no atlas-plan surface
+//      the provider is left untouched and `planGlyphs` fails closed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -32,6 +29,7 @@ import {
   planGlyphAtlas,
   setAtlasPlanKernelProvider,
 } from '../../src/air-font/glyph-atlas.mjs';
+import { FontCoreAdapterError, FONT_CORE_ERROR } from '../../src/air-font/font-core-adapter.mjs';
 import { createAssemblyFontEngine } from '../../src/air-assembly/font-engine.mjs';
 
 const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
@@ -178,16 +176,22 @@ test('M536 dist core exports the fs_atlas_plan* surface', () => {
   assert.equal(typeof exports.fs_input_ensure_capacity, 'function');
 });
 
-test('M536 provider-bound planGlyphAtlas runs the fs_atlas_plan kernel and matches the JS oracle', () => {
+function expectAtlasPlanUnavailable(fn, pattern) {
+  assert.throws(fn, (error) => {
+    assert.ok(error instanceof FontCoreAdapterError, `expected FontCoreAdapterError, got ${error && error.name}`);
+    assert.equal(error.code, FONT_CORE_ERROR.ATLAS_PLAN_UNAVAILABLE);
+    assert.equal(error.errorCode, FONT_CORE_ERROR.ATLAS_PLAN_UNAVAILABLE);
+    if (pattern) assert.match(error.message, pattern);
+    return true;
+  });
+}
+
+test('M536 provider-bound planGlyphAtlas runs the fs_atlas_plan kernel and unbound calls fail closed', () => {
   const sizes = realisticSizes();
   const request = requestFor(sizes);
   setAtlasPlanKernelProvider(null);
 
-  const oracle = planGlyphAtlas(request);
-  assert.equal(oracle.backend, GLYPH_ATLAS_PLAN_BACKEND.JS, 'unbound planGlyphAtlas uses the JS oracle');
-  assertPlanInvariants(oracle, sizes, request);
-  assert.ok(oracle.placedCount > 0, 'oracle placed glyphs');
-  assert.ok(oracle.failedCount > 0, 'oracle exercised the oversized glyph failure');
+  expectAtlasPlanUnavailable(() => planGlyphAtlas(request), /no module provider or explicit kernel/);
 
   const core = instantiateCore();
   const { exports: spied, counts } = spyAtlasPlanExports(core);
@@ -202,30 +206,24 @@ test('M536 provider-bound planGlyphAtlas runs the fs_atlas_plan kernel and match
   assert.ok(counts.outputPtr > 0, 'fs_atlas_plan_output_ptr was invoked');
   assert.ok(counts.outputLen > 0, 'fs_atlas_plan_output_len was invoked');
   assertPlanInvariants(bound, sizes, request);
-  assert.deepEqual(bound, oracle, 'kernel plan equals the JS shelf-packing oracle');
-
-  // The backend marker is non-enumerable and only the kernel sets it to 'kernel'.
+  assert.ok(bound.placedCount > 0, 'kernel placed glyphs');
+  assert.ok(bound.failedCount > 0, 'kernel exercised the oversized glyph failure');
   assert.equal(Object.prototype.propertyIsEnumerable.call(bound, 'backend'), false);
-  assert.equal(oracle.backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
 });
 
-test('M536 unbound provider keeps the JS backend and explicit options.kernel: null disables the provider', () => {
+test('M536 unbound provider and explicit options.kernel: null fail closed with ATLAS_PLAN_UNAVAILABLE', () => {
   const sizes = realisticSizes();
   const request = requestFor(sizes);
   setAtlasPlanKernelProvider(null);
 
-  const unbound = planGlyphAtlas(request);
-  assert.equal(unbound.backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
-  assertPlanInvariants(unbound, sizes, request);
+  expectAtlasPlanUnavailable(() => planGlyphAtlas(request));
 
   const core = instantiateCore();
   const { exports: spied, counts } = spyAtlasPlanExports(core);
   setAtlasPlanKernelProvider({ exports: spied, memory: core.memory });
 
-  const disabled = planGlyphAtlas(request, { kernel: null });
-  assert.equal(disabled.backend, GLYPH_ATLAS_PLAN_BACKEND.JS, 'explicit null kernel disables the provider');
-  assert.equal(counts.plan, 0, 'fs_atlas_plan is never called when the kernel is disabled');
-  assert.deepEqual(disabled, unbound, 'disabled plan equals the unbound JS oracle');
+  expectAtlasPlanUnavailable(() => planGlyphAtlas(request, { kernel: null }), /options\.kernel is null/);
+  assert.equal(counts.plan, 0, 'fs_atlas_plan is never called when kernel: null is passed');
 
   // Explicit non-null kernel options still win over the provider.
   const explicitPlan = planGlyphAtlas(request, { kernel: () => ({
@@ -240,59 +238,46 @@ test('M536 unbound provider keeps the JS backend and explicit options.kernel: nu
   assert.equal(counts.plan, 0, 'provider kernel was not used for the explicit override');
 });
 
-test('M536 invalid provider sources fail closed with TypeError (no silent JS fallback)', () => {
+test('M536 invalid provider sources fail closed with FontCoreAdapterError (no silent JS fallback)', () => {
   const request = requestFor(realisticSizes());
 
   setAtlasPlanKernelProvider(() => ({ foo: 1 }));
-  assert.throws(
-    () => planGlyphAtlas(request),
-    (error) => error instanceof TypeError && /provider returned an invalid source/.test(error.message),
-    'invalid provider object throws TypeError',
-  );
+  expectAtlasPlanUnavailable(() => planGlyphAtlas(request), /provider returned an invalid source/);
 
   setAtlasPlanKernelProvider(() => ({ exports: { fs_atlas_plan: () => 0 }, memory: { buffer: new ArrayBuffer(64) } }));
-  assert.throws(
-    () => planGlyphAtlas(request),
-    (error) => error instanceof TypeError && /missing atlas-plan exports/.test(error.message),
-    'partial export surface names the missing exports',
-  );
+  expectAtlasPlanUnavailable(() => planGlyphAtlas(request), /missing atlas-plan exports/);
 
-  // A provider that throws propagates as a TypeError.
   setAtlasPlanKernelProvider(() => { throw new Error('boom'); });
   assert.throws(
     () => planGlyphAtlas(request),
-    (error) => error instanceof TypeError && /provider threw/.test(error.message),
-    'throwing provider fails closed',
+    (error) => error instanceof FontCoreAdapterError
+      && error.code === FONT_CORE_ERROR.ATLAS_PLAN_UNAVAILABLE
+      && /provider threw/.test(error.message)
+      && error.cause instanceof Error
+      && error.cause.message === 'boom',
+    'throwing provider fails closed with cause preserved',
   );
 
-  // A provider returning null keeps the unbound JS path (documented unbound case).
   setAtlasPlanKernelProvider(() => null);
-  const unbound = planGlyphAtlas(request);
-  assert.equal(unbound.backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
+  expectAtlasPlanUnavailable(() => planGlyphAtlas(request), /provider returned no kernel/);
 
-  // Invalid provider values are rejected at installation time.
   assert.throws(() => setAtlasPlanKernelProvider(42), TypeError);
   assert.throws(() => setAtlasPlanKernelProvider('core'), TypeError);
-  assert.equal(getAtlasPlanKernelProvider(), getAtlasPlanKernelProvider());
 });
 
 test('M536 explicit kernel sources fail closed when they lack fs_atlas_plan (ABI-5 core without the surface)', () => {
-  // An ABI-5 core binding with the fs_atlas_plan* surface omitted carries no
-  // atlas-plan surface.
   const shaperExports = coreExportsWithoutAtlasPlan();
   const request = requestFor(realisticSizes());
 
-  // Explicit `kernel:` option with a non-kernel binding fails closed with a
-  // named defect instead of silently returning JS shelf packing.
-  assert.throws(
+  expectAtlasPlanUnavailable(
     () => planGlyphAtlas(request, { kernel: { exports: shaperExports, memory: shaperExports.memory } }),
-    (error) => error instanceof TypeError && /options\.kernel is not an atlas-plan kernel/.test(error.message),
-    'explicit kernel option fails closed',
+    /options\.kernel is not an atlas-plan kernel/,
+  );
+  expectAtlasPlanUnavailable(
+    () => planGlyphAtlas(request, { exports: shaperExports }),
+    /lacks the required fs_atlas_plan surface/,
   );
 
-  // Feature detection reports null for a source without the surface (JS path),
-  // but kernel construction failures on a source that carries the surface are
-  // not swallowed into null.
   assert.equal(detectAtlasPlanKernel({ exports: shaperExports, memory: shaperExports.memory }), null);
   assert.throws(
     () => detectAtlasPlanKernel({ exports: instantiateCore(), memory: {} }),
@@ -370,18 +355,22 @@ test('M536 fontEngine leaves the provider untouched for a core without fs_atlas_
   const sentinel = () => null;
   setAtlasPlanKernelProvider(sentinel);
 
-  // ABI-5 core without the atlas-plan surface: no fs_atlas_plan*, engine stays on JS.
+  // ABI-5 core without the atlas-plan surface: no fs_atlas_plan*, engine provider
+  // stays untouched and planning fails closed with ATLAS_PLAN_UNAVAILABLE.
   const shaperExports = coreExportsWithoutAtlasPlan();
   const plain = createAssemblyFontEngine({ shaperExports, fontFamily: 'TestSans' });
   try {
     assert.equal(getAtlasPlanKernelProvider(), sentinel, 'provider untouched when the core has no atlas-plan surface');
     assert.equal(plain.atlas.hasAtlasPlanKernel, false);
+    expectAtlasPlanUnavailable(() => plain.atlas.planGlyphs(realisticSizes()));
   } finally {
     plain.dispose();
   }
   assert.equal(getAtlasPlanKernelProvider(), sentinel);
 
-  // dist core with explicit atlasPlanKernel: null disables kernel binding.
+  // dist core with explicit atlasPlanKernel: null: construction leaves the
+  // module provider untouched and atlas binding disabled, while planGlyphs
+  // fails closed with ATLAS_PLAN_UNAVAILABLE (0 fs_atlas_plan calls, no JS path).
   const core = instantiateCore();
   const { exports: spied, counts } = spyAtlasPlanExports(core);
   spied.memory = core.memory;
@@ -394,10 +383,9 @@ test('M536 fontEngine leaves the provider untouched for a core without fs_atlas_
   });
   try {
     assert.equal(getAtlasPlanKernelProvider(), sentinel, 'explicit null leaves the module provider untouched');
-    assert.equal(disabled.atlas.hasAtlasPlanKernel, false, 'atlas stays on the JS path');
-    const plan = disabled.atlas.planGlyphs(realisticSizes());
-    assert.equal(plan.backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
-    assert.equal(counts.plan, 0, 'fs_atlas_plan never called when disabled');
+    assert.equal(disabled.atlas.hasAtlasPlanKernel, false, 'atlas kernel is not bound');
+    expectAtlasPlanUnavailable(() => disabled.atlas.planGlyphs(realisticSizes()));
+    assert.equal(counts.plan, 0, 'fs_atlas_plan never called');
   } finally {
     disabled.dispose();
   }

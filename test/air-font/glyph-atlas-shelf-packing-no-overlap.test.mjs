@@ -3,9 +3,20 @@ import assert from 'node:assert/strict';
 
 import {
   ATLAS_ADD_ERROR,
+  GLYPH_ATLAS_PLAN_BACKEND,
   createGlyphAtlas,
   emitGlyphQuads,
+  planGlyphAtlas,
 } from '../../src/air-font/glyph-atlas.mjs';
+import {
+  FONT_CORE_ERROR,
+  FontCoreAdapterError,
+} from '../../src/air-font/font-core-adapter.mjs';
+import { readFileSync } from 'node:fs';
+
+const CORE_MODULE = new WebAssembly.Module(
+  new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url))),
+);
 
 function makeRng(seed) {
   let state = seed >>> 0;
@@ -733,4 +744,61 @@ test('packed glyph UVs round-trip through emitGlyphQuads unchanged and follow th
     assert.equal(quad.x, 5 + 10 + i * 15 + info.penOffsetX);
     assert.equal(quad.y, 3 + 20 - info.baselineY);
   }
+});
+
+test('Rust fs_atlas_plan planGlyphAtlas rects satisfy the same non-overlap, bounds and padding invariants', () => {
+  const pageWidth = 96;
+  const pageHeight = 80;
+  const padding = 2;
+  const gap = 3;
+  const maxPages = 12;
+  const rng = makeRng(0x1153aa11);
+  const sizes = [];
+  for (let i = 0; i < 180; i += 1) {
+    const w = 2 + Math.floor(rng() * 30);
+    const h = 2 + Math.floor(rng() * 24);
+    sizes.push([w, h]);
+  }
+  sizes.push([pageWidth + 5, 10], [10, pageHeight + 5]);
+  const request = { pageWidth, pageHeight, padding, gap, maxPages, glyphs: sizes };
+  const instance = new WebAssembly.Instance(CORE_MODULE, {});
+  const plan = planGlyphAtlas(request, { exports: instance.exports });
+  assert.equal(plan.backend, GLYPH_ATLAS_PLAN_BACKEND.KERNEL);
+  assert.equal(plan.ok, true);
+  assert.equal(plan.placedCount + plan.failedCount, sizes.length);
+  assert.ok(plan.pageCount <= maxPages);
+  assert.equal(plan.pages.length, plan.pageCount);
+
+  const rects = [];
+  for (let i = 0; i < sizes.length; i += 1) {
+    const [width, height] = sizes[i];
+    const g = plan.glyphs[i];
+    if (!g.placed) {
+      assert.equal(g.status === 1 || g.status === 2, true, `failed glyph ${i} has a typed status`);
+      continue;
+    }
+    assert.ok(Number.isInteger(g.pageIndex) && g.pageIndex >= 0 && g.pageIndex < plan.pageCount);
+    assert.ok(g.x >= padding && g.y >= padding, `glyph ${i} respects origin padding`);
+    assert.ok(g.x + width <= pageWidth - padding, `glyph ${i} respects right padding`);
+    assert.ok(g.y + height <= pageHeight - padding, `glyph ${i} respects bottom padding`);
+    rects.push({ key: `p${i}`, pageIndex: g.pageIndex, x: g.x, y: g.y, width, height, preset: false });
+  }
+  for (let i = 0; i < rects.length; i += 1) {
+    for (let j = i + 1; j < rects.length; j += 1) {
+      const a = rects[i];
+      const b = rects[j];
+      if (a.pageIndex !== b.pageIndex) continue;
+      assert.equal(rectsOverlap(a, b), false, `${a.key} and ${b.key} overlap on page ${a.pageIndex}`);
+      const separated = a.x + a.width + gap <= b.x
+        || b.x + b.width + gap <= a.x
+        || a.y + a.height + gap <= b.y
+        || b.y + b.height + gap <= a.y;
+      assert.ok(separated, `${a.key} and ${b.key} violate gap ${gap}`);
+    }
+  }
+
+  assert.throws(
+    () => planGlyphAtlas(request, { kernel: null }),
+    (error) => error instanceof FontCoreAdapterError && error.code === FONT_CORE_ERROR.ATLAS_PLAN_UNAVAILABLE,
+  );
 });

@@ -47,6 +47,7 @@ import {
   planGlyphAtlas,
   setAtlasPlanKernelProvider,
 } from '../../src/air-font/glyph-atlas.mjs';
+import { FONT_CORE_ERROR, FontCoreAdapterError } from '../../src/air-font/font-core-adapter.mjs';
 
 const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const MANIFEST_URL = new URL('../../crates/audit-core/dist/wasm-core-pack.manifest.json', import.meta.url);
@@ -930,12 +931,13 @@ test('KT25 planGlyphAtlas kernel routing via setAtlasPlanKernelProvider and expl
       assert.deepEqual(pageTuples(plan), expectedPages, label);
     }
 
-    // Explicit null kernel disables the provider for this call only and falls
-    // back to the JS oracle with identical placement numbers.
-    const jsPlan = planGlyphAtlas(request, { kernel: null });
-    assert.equal(jsPlan.backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
-    assert.deepEqual(glyphTuples(jsPlan), expectedGlyphs);
-    assert.deepEqual(pageTuples(jsPlan), expectedPages);
+    // Explicit null kernel is rejected fail-closed: no JS shelf-packing fallback.
+    assert.throws(
+      () => planGlyphAtlas(request, { kernel: null }),
+      (error) => error instanceof FontCoreAdapterError
+        && error.code === FONT_CORE_ERROR.ATLAS_PLAN_UNAVAILABLE
+        && error.errorCode === FONT_CORE_ERROR.ATLAS_PLAN_UNAVAILABLE,
+    );
 
     // Feature detection binds both Instance and raw exports tables.
     assert.equal(detectAtlasPlanKernel(instance).plan(request).placedCount, 8);
@@ -945,10 +947,12 @@ test('KT25 planGlyphAtlas kernel routing via setAtlasPlanKernelProvider and expl
   }
   assert.equal(getAtlasPlanKernelProvider(), INITIAL_PROVIDER, 'provider restored in finally');
 
-  // The provider still drives planGlyphAtlas after restore (default JS path).
-  const afterRestore = planGlyphAtlas(request);
-  assert.equal(afterRestore.backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
+  // After restore, planning uses an explicitly supplied Rust kernel source
+  // (never an implicit JS fallback) and produces the exact kernel geometry.
+  const afterRestore = planGlyphAtlas(request, { exports: instance.exports });
+  assert.equal(afterRestore.backend, GLYPH_ATLAS_PLAN_BACKEND.KERNEL);
   assert.deepEqual(glyphTuples(afterRestore), expectedGlyphs);
+  assert.deepEqual(pageTuples(afterRestore), expectedPages);
 });
 
 test('KT25 fail-closed: invalid requests, sources and memory throw typed AtlasPlanKernelError before wasm calls', () => {
@@ -1152,7 +1156,7 @@ test('KT25 fault injection: wrapped exports override native statuses and malform
   assert.equal(fresh.fs_atlas_plan_output_len(), 0);
 });
 
-test('KT25 provider fail-closed: invalid provider sources throw TypeError instead of falling back to JS', () => {
+test('KT25 provider fail-closed: invalid or unavailable provider sources throw typed errors instead of falling back to JS', () => {
   const validRequest = {
     pageWidth: 16, pageHeight: 16, padding: 1, gap: 1, maxPages: 1,
     glyphs: [[4, 4]],
@@ -1162,31 +1166,42 @@ test('KT25 provider fail-closed: invalid provider sources throw TypeError instea
     setAtlasPlanKernelProvider(() => ({ nope: true }));
     assert.throws(
       () => planGlyphAtlas(validRequest),
-      (error) => error instanceof TypeError && /invalid source/.test(error.message),
+      (error) => error instanceof FontCoreAdapterError
+        && error.code === FONT_CORE_ERROR.ATLAS_PLAN_UNAVAILABLE
+        && /invalid source/.test(error.message),
     );
     setAtlasPlanKernelProvider(() => {
       throw new Error('provider exploded');
     });
     assert.throws(
       () => planGlyphAtlas(validRequest),
-      (error) => error instanceof TypeError && /provider threw/.test(error.message),
+      (error) => error instanceof FontCoreAdapterError
+        && error.code === FONT_CORE_ERROR.ATLAS_PLAN_UNAVAILABLE
+        && /provider threw/.test(error.message)
+        && error.cause instanceof Error
+        && error.cause.message === 'provider exploded',
     );
     setAtlasPlanKernelProvider({ exports: { fs_atlas_plan: () => 0 }, memory: null });
     assert.throws(
       () => planGlyphAtlas(validRequest),
-      (error) => error instanceof TypeError && /invalid source/.test(error.message),
+      (error) => error instanceof FontCoreAdapterError
+        && error.code === FONT_CORE_ERROR.ATLAS_PLAN_UNAVAILABLE
+        && /invalid source/.test(error.message),
     );
   } finally {
     setAtlasPlanKernelProvider(INITIAL_PROVIDER);
   }
   assert.equal(getAtlasPlanKernelProvider(), INITIAL_PROVIDER, 'provider restored after fail-closed checks');
 
-  // A provider returning null is the documented "no kernel" signal (JS path).
+  // A provider returning null means no Rust kernel is available: fail closed
+  // with ATLAS_PLAN_UNAVAILABLE (never JS shelf packing).
   setAtlasPlanKernelProvider(() => null);
   try {
-    const jsPlan = planGlyphAtlas(validRequest);
-    assert.equal(jsPlan.backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
-    assert.deepEqual(glyphTuples(jsPlan), [[0, 1, 1, 0]]);
+    assert.throws(
+      () => planGlyphAtlas(validRequest),
+      (error) => error instanceof FontCoreAdapterError
+        && error.code === FONT_CORE_ERROR.ATLAS_PLAN_UNAVAILABLE,
+    );
   } finally {
     setAtlasPlanKernelProvider(INITIAL_PROVIDER);
   }

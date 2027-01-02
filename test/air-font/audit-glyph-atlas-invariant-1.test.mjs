@@ -8,6 +8,7 @@ import {
   emitGlyphQuads,
   normalizeTextStrokeInput,
 } from '../../src/air-font/glyph-atlas.mjs';
+import { FONT_CORE_ERROR, FontCoreAdapterError } from '../../src/air-font/font-core-adapter.mjs';
 
 function throwingGetterObject(props) {
   const obj = { ...props };
@@ -232,7 +233,7 @@ test('M1115 loadPresetPage rejects unfittable UV rectangles and hostile numeric 
   );
 });
 
-test('M1115 addGlyphFromPlatform validates codePoint shape and contains rasterizer failures as lastError', () => {
+test('M1115 addGlyphFromPlatform validates codePoint shape and throws typed error on rasterizer failures', () => {
   const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64 });
   let calls = 0;
   const countingRasterizer = () => {
@@ -248,8 +249,10 @@ test('M1115 addGlyphFromPlatform validates codePoint shape and contains rasteriz
   assert.equal(atlas.lastError.code, ATLAS_ADD_ERROR.INVALID_GLYPH);
   assert.equal(calls, 0);
 
-  assert.equal(atlas.addGlyphFromPlatform(() => { throw new Error('raster failed'); }, 97, null), null);
-  assert.equal(atlas.lastError.code, ATLAS_ADD_ERROR.INVALID_GLYPH);
+  assert.throws(
+    () => atlas.addGlyphFromPlatform(() => { throw new Error('raster failed'); }, 97, null),
+    (error) => error instanceof FontCoreAdapterError && error.code === FONT_CORE_ERROR.EXPORT_CALL_FAILED,
+  );
   assert.equal(atlas.hasGlyph(97), false);
 
   assert.equal(atlas.addGlyphFromPlatform(countingRasterizer, 98, { family: Symbol('family') }), null);
@@ -257,16 +260,32 @@ test('M1115 addGlyphFromPlatform validates codePoint shape and contains rasteriz
   assert.equal(calls, 0);
 });
 
-test('M1115 ensureGlyph contains factory failures and rejects Symbol keys without recording glyphs', () => {
+test('M1153/ADR-037 ensureGlyph factory exceptions throw typed FontCoreAdapterError with cause and reject Symbol keys', () => {
   const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64 });
-
-  assert.equal(atlas.ensureGlyph('factory-throws', () => { throw new Error('factory'); }), null);
-  assert.equal(atlas.lastError.code, ATLAS_ADD_ERROR.INVALID_GLYPH);
+  const boom = new Error('factory');
+  assert.throws(
+    () => atlas.ensureGlyph('factory-throws', () => { throw boom; }),
+    (error) => error instanceof FontCoreAdapterError
+      && error.code === FONT_CORE_ERROR.INVALID_ARGUMENT
+      && error.cause === boom,
+  );
   assert.equal(atlas.hasGlyph('factory-throws'), false);
 
   assert.equal(atlas.ensureGlyph(Symbol('key'), () => ({ width: 5, height: 5 })), null);
   assert.equal(atlas.lastError.code, ATLAS_ADD_ERROR.INVALID_GLYPH);
   assert.equal(atlas.getStats().glyphCount, 0);
+});
+
+test('M1153/ADR-037 addGlyphFromPlatform propagates rasterizer exceptions as typed FontCoreAdapterError with cause', () => {
+  const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64 });
+  const boom = new Error('raster failed');
+  assert.throws(
+    () => atlas.addGlyphFromPlatform(() => { throw boom; }, 97, null),
+    (error) => error instanceof FontCoreAdapterError
+      && error.code === FONT_CORE_ERROR.EXPORT_CALL_FAILED
+      && error.cause === boom,
+  );
+  assert.equal(atlas.hasGlyph(97), false);
 });
 
 test('M1115 normalizeTextStrokeInput remains total for hostile stroke shapes', () => {
