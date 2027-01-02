@@ -1365,6 +1365,7 @@ export function createImageElementLike(options) {
       resolve({ image, width, height });
     }).then(
       (decodedFields) => {
+        if (gen !== generation) return;
         status = 'loaded';
         naturalW = decodedFields.width;
         naturalH = decodedFields.height;

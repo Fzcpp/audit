@@ -318,6 +318,40 @@ test('M1050 reassigning src inside the error handler: stale settle must not reje
   assert.equal(img.naturalHeight, 32);
 });
 
+test('M1284 src reassigned during decode validation gap: stale load never commits over new src', async () => {
+  const { pendingBySrc, loadImage } = deferredLoader();
+  const img = createImageElementLike({ loadImage });
+  const events = [];
+  recordEvents(img, events);
+
+  img.src = 'a.png';
+  const waiterA = img.decode();
+  await flushMicrotasks();
+  const stalePayload = {
+    image: { id: 'a-image' },
+    height: 20,
+    get width() {
+      if (img.src === 'a.png') img.src = 'b.png';
+      return 50;
+    },
+  };
+  pendingBySrc.get('a.png').resolve(stalePayload);
+  await flushMicrotasks(8);
+
+  assert.equal(img.src, 'b.png');
+  assert.equal(img.naturalWidth, 0, 'stale A must not commit naturalWidth after src changed to B');
+  assert.equal(img.naturalHeight, 0, 'stale A must not commit naturalHeight after src changed to B');
+  assert.equal(img.decodedImage, null, 'stale A must not commit decodedImage after src changed to B');
+  assert.deepEqual(events, [], 'stale A must not fire a load event carrying B src');
+  await assert.rejects(waiterA, (err) => err.name === 'EncodingError');
+
+  pendingBySrc.get('b.png').resolve({ image: { id: 'b-image' }, width: 12, height: 13 });
+  await img.decode();
+  assert.equal(img.naturalWidth, 12);
+  assert.equal(img.naturalHeight, 13);
+  assert.deepEqual(events, ['load:b.png']);
+});
+
 test('M1050 same-src re-set while pending is a no-op (loader called once, waiter survives)', async () => {
   const { calls, pendingBySrc, loadImage } = deferredLoader();
   const img = createImageElementLike({ loadImage });

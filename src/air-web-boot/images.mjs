@@ -143,7 +143,7 @@ function raceLegTimeout(leg, timeoutMs, label, code, url) {
     });
   }
   if (!HOST_GLOBAL || typeof HOST_GLOBAL.setTimeout !== 'function') {
-    throw makeImageError(code, `${label} timer unavailable`, url);
+    return Promise.reject(makeImageError(code, `${label} timer unavailable`, url));
   }
   return new Promise((resolve, reject) => {
     let settled = false;
