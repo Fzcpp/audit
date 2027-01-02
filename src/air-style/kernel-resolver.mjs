@@ -2346,7 +2346,65 @@ function buildFacade(options, binding) {
     return {
       cacheable: psKey !== null,
       key: `${normalized.width}x${normalized.height}|${normalized.safeArea.top},${normalized.safeArea.right},${normalized.safeArea.bottom},${normalized.safeArea.left}|${normalized.pointer}|${normalized.hover}|${normalized.anyPointer}|${normalized.anyHover}|${normalized.prefersReducedMotion}|${normalized.aspectRatio}|${defaultFontSize}|${uaDefaults ? 1 : 0}|${psKey === null ? 'opaque' : psKey}`,
+      fields: {
+        width: normalized.width,
+        height: normalized.height,
+        safeAreaTop: normalized.safeArea.top,
+        safeAreaRight: normalized.safeArea.right,
+        safeAreaBottom: normalized.safeArea.bottom,
+        safeAreaLeft: normalized.safeArea.left,
+        pointer: normalized.pointer,
+        hover: normalized.hover,
+        anyPointer: normalized.anyPointer,
+        anyHover: normalized.anyHover,
+        prefersReducedMotion: normalized.prefersReducedMotion,
+        aspectRatio: normalized.aspectRatio,
+        defaultFontSize,
+        uaDefaults,
+        pseudoKey: psKey,
+      },
     };
+  }
+
+  // M954: the per-node / per-pseudo getter paths call `ensureSnapshotForNode`
+  // / `snapshotReusableFor` with `{ viewport }`. When the options carry no
+  // `pseudoStates` source (the only field `contextKeyOf` reads outside the
+  // normalized viewport), the context key is a pure function of the normalized
+  // scalar fields, so comparing those fields directly is equivalent to
+  // comparing `contextKeyOf(...).key` without building the key string.
+  function contextOptionsViewportOnly(options) {
+    if (options === null || typeof options !== 'object' || Array.isArray(options)) return false;
+    try {
+      const pseudoStates = options.pseudoStates;
+      if (pseudoStates !== undefined && pseudoStates !== null) return false;
+      for (const key in options) {
+        if (Object.prototype.hasOwnProperty.call(options, key) && key !== 'viewport') return false;
+      }
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
+  function contextScalarSame(a, b) {
+    return a === b || (a !== a && b !== b);
+  }
+
+  function contextFieldsMatch(fields, normalized) {
+    return fields.defaultFontSize === defaultFontSize
+      && fields.uaDefaults === uaDefaults
+      && contextScalarSame(fields.width, normalized.width)
+      && contextScalarSame(fields.height, normalized.height)
+      && contextScalarSame(fields.safeAreaTop, normalized.safeArea.top)
+      && contextScalarSame(fields.safeAreaRight, normalized.safeArea.right)
+      && contextScalarSame(fields.safeAreaBottom, normalized.safeArea.bottom)
+      && contextScalarSame(fields.safeAreaLeft, normalized.safeArea.left)
+      && contextScalarSame(fields.pointer, normalized.pointer)
+      && contextScalarSame(fields.hover, normalized.hover)
+      && contextScalarSame(fields.anyPointer, normalized.anyPointer)
+      && contextScalarSame(fields.anyHover, normalized.anyHover)
+      && contextScalarSame(fields.prefersReducedMotion, normalized.prefersReducedMotion)
+      && contextScalarSame(fields.aspectRatio, normalized.aspectRatio);
   }
 
   function cacheEntryMatchesNodes(entry, entries, pseudoEntries) {
@@ -2947,6 +3005,8 @@ function buildFacade(options, binding) {
       viewportHeight: normalized.height,
       contextKey: contextKey.key,
       contextCacheable: contextKey.cacheable,
+      contextFields: contextKey.fields,
+      contextNormalized: normalized,
       rulesGeneration,
       elementNodes,
       elementIndexes,
@@ -3002,6 +3062,10 @@ function buildFacade(options, binding) {
       // tree per getter call. Callers that mutated the tree in place must run
       // resolveTree/resolveDirty first (same contract as getStyleRecordV2).
       const normalized = normalizeResolverViewport(options);
+      if (snap.contextCacheable === true && snap.contextFields !== undefined
+        && snap.contextFields.pseudoKey === 'default' && contextOptionsViewportOnly(options)
+        && (snap.contextNormalized === normalized
+          || contextFieldsMatch(snap.contextFields, normalized))) return snap;
       const contextKey = contextKeyOf(normalized, options);
       if (contextKey.cacheable && snap.contextCacheable && snap.contextKey === contextKey.key) return snap;
       return resolveSnapshot(root, options);
@@ -3018,6 +3082,12 @@ function buildFacade(options, binding) {
     const snap = state.snapshot;
     if (!snap || snap.root !== root) return false;
     const normalized = normalizeResolverViewport(options);
+    if (snap.contextCacheable === true && snap.contextFields !== undefined
+      && snap.contextFields.pseudoKey === 'default' && contextOptionsViewportOnly(options)
+      && (snap.contextNormalized === normalized
+        || contextFieldsMatch(snap.contextFields, normalized))) {
+      return true;
+    }
     const contextKey = contextKeyOf(normalized, options);
     return contextKey.cacheable && snap.contextCacheable === true && snap.contextKey === contextKey.key;
   }
