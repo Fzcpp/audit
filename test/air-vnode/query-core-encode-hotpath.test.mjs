@@ -4,7 +4,9 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   createQueryCoreAdapter,
+  QUERY_CORE_ADAPTER_ERROR,
   QUERY_CORE_REQUIRED_EXPORTS,
+  QueryCoreAdapterError,
 } from '../../src/air-vnode/query-core-adapter.mjs';
 
 const ADAPTER_SOURCE_PATH = fileURLToPath(new URL('../../src/air-vnode/query-core-adapter.mjs', import.meta.url));
@@ -78,18 +80,33 @@ test('selector UTF-8 staging matches TextEncoder across adapter instances', () =
   }
 });
 
-test('empty, unpaired-surrogate and kernel-rejected selectors keep the null contract', () => {
+test('empty, unpaired-surrogate and kernel-rejected selectors fail closed with typed errors', () => {
   const fake = makeFakeCore();
   fake.state.rejectTexts.add('div:is()');
   const adapter = createQueryCoreAdapter({ core: fake.core });
-  assert.equal(adapter.programFor(''), null);
-  assert.equal(adapter.programFor('div\uD800'), null);
+  assert.throws(
+    () => adapter.programFor(''),
+    (err) => err instanceof QueryCoreAdapterError && err.code === QUERY_CORE_ADAPTER_ERROR.SELECTOR_SYNTAX,
+  );
+  assert.throws(
+    () => adapter.programFor('div\uD800'),
+    (err) => err instanceof QueryCoreAdapterError && err.code === QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED,
+  );
   assert.equal(fake.state.parseCalls, 0);
-  assert.equal(adapter.programFor('li\uDC00x'), null);
+  assert.throws(
+    () => adapter.programFor('li\uDC00x'),
+    (err) => err instanceof QueryCoreAdapterError && err.code === QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED,
+  );
   assert.equal(fake.state.parseCalls, 0);
-  assert.equal(adapter.programFor('div:is()'), null);
-  assert.equal(adapter.programFor('div:is()'), null);
-  assert.equal(fake.state.parseCalls, 1);
+  for (let i = 0; i < 2; i++) {
+    assert.throws(
+      () => adapter.programFor('div:is()'),
+      (err) => err instanceof QueryCoreAdapterError
+        && err.code === QUERY_CORE_ADAPTER_ERROR.SELECTOR_SYNTAX
+        && err.kernelStatus === 1,
+    );
+  }
+  assert.equal(fake.state.parseCalls, 2, 'kernel parse rejections are not swallowed into a null cache');
   adapter.dispose();
 });
 

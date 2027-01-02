@@ -2,7 +2,7 @@
  * M784 query-core-adapter hot-path allocation/lookup regression:
  *   - programFor() stages UTF-8 bytes byte-identical to TextEncoder across
  *     ASCII / 2-byte / 3-byte / 4-byte (astral surrogate pair) selectors and
- *     never stages lone/reversed surrogates (null, no parse call);
+ *     never stages lone/reversed surrogates (typed SELECTOR_SYNTAX throw, no parse call);
  *   - program bytes equal the M432 reference parse harness (vq1-encode.mjs);
  *   - runQuery() result arrays are value- and order-equivalent to the
  *     reference DataView harness across ALL/FIRST/MATCHES/CLOSEST, are fresh
@@ -101,7 +101,13 @@ test('M784 programFor stages exact UTF-8 bytes and matches reference parse', asy
   }
   for (const bad of ['div\uD800', 'div\uDC00', '\uDC00\uD800']) {
     const before = staged.length;
-    assert.equal(adapter.programFor(bad), null, `unpaired surrogate stays unrepresentable: ${JSON.stringify(bad)}`);
+    assert.throws(
+      () => adapter.programFor(bad),
+      (err) => err instanceof QueryCoreAdapterError
+        && err.code === QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED
+        && err.selector === bad,
+      `unpaired surrogate fails closed: ${JSON.stringify(bad)}`,
+    );
     assert.equal(staged.length, before, 'unpaired surrogate never reaches parse staging');
   }
 });
