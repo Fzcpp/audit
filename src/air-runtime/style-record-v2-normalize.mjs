@@ -240,13 +240,10 @@ function v2Color4Valid(raw) {
 }
 
 // The v2 meta lives in a module-private WeakMap keyed by the style object.
-// Cloned/cached styles also carry a non-enumerable string property (a shared
-// prebuilt descriptor via Object.defineProperty is faster than a WeakMap.set
-// per fresh clone in V8), which styleV2MetaOf and copyStyleV2Meta read back;
-// WeakMap remains the source of truth for attachStyleV2Meta replacements.
+// WeakMap get/set keeps the meta invisible to Object.keys, Reflect.ownKeys,
+// spread, JSON and deepStrictEqual, works on frozen/sealed clones, and never
+// touches object properties or Proxy traps.
 const STYLE_V2_META_MAP = new WeakMap();
-const STYLE_V2_META_CLONE_PROP = '__airRuntimeStyleV2CloneMeta';
-const STYLE_V2_META_CLONE_DESC = { value: null, enumerable: false, writable: true, configurable: true };
 
 const V2_F32_SCRATCH = new Float32Array(1);
 const V2_U32_SCRATCH = new Uint32Array(V2_F32_SCRATCH.buffer);
@@ -369,17 +366,12 @@ export const V2_CLIP_RADIUS_KEYWORD_NAME = new Map([
   [SIDE_V2_CLIP_RADIUS_KEYWORD.farthestCorner, 'farthest-corner'],
 ]);
 export function styleV2MetaOf(style) {
-  if (!style || typeof style !== 'object') return null;
-  return STYLE_V2_META_MAP.get(style) || style[STYLE_V2_META_CLONE_PROP] || null;
+  return style && typeof style === 'object' ? (STYLE_V2_META_MAP.get(style) || null) : null;
 }
 
 export function attachStyleV2Meta(style, meta) {
   if (!style || typeof style !== 'object' || !meta) return style;
   STYLE_V2_META_MAP.set(style, meta);
-  if (Object.prototype.hasOwnProperty.call(style, STYLE_V2_META_CLONE_PROP)) {
-    STYLE_V2_META_CLONE_DESC.value = meta;
-    Object.defineProperty(style, STYLE_V2_META_CLONE_PROP, STYLE_V2_META_CLONE_DESC);
-  }
   return style;
 }
 
@@ -1725,10 +1717,7 @@ function cloneNormalizedV2Style(t) {
   if (t.outlineStyle !== undefined) copy.outlineStyle = t.outlineStyle;
   if (t.outlineWidthPresent !== undefined) copy.outlineWidthPresent = t.outlineWidthPresent;
   const meta = styleV2MetaOf(t);
-  if (meta) {
-    STYLE_V2_META_CLONE_DESC.value = meta;
-    Object.defineProperty(copy, STYLE_V2_META_CLONE_PROP, STYLE_V2_META_CLONE_DESC);
-  }
+  if (meta) STYLE_V2_META_MAP.set(copy, meta);
   return copy;
 }
 

@@ -29,6 +29,8 @@ import {
   SIDE_V2_SHADOW_TARGET,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
 import {
+  attachStyleV2Meta,
+  copyStyleV2Meta,
   normalizeStyleRecordV2Only as currentNormalize,
   styleV2MetaOf,
 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
@@ -67,9 +69,9 @@ function extractCloneFn(source, deps) {
   assert.ok(end > start, 'cloneNormalizedV2Style body terminator must exist');
   const fnText = source.slice(start, end + 3);
   return new Function(
-    'STYLE_V2_META_MAP', 'STYLE_V2_META_CLONE_PROP', 'STYLE_V2_META_CLONE_DESC', 'styleV2MetaOf',
+    'STYLE_V2_META_MAP', 'styleV2MetaOf',
     `${fnText}\nreturn cloneNormalizedV2Style;`,
-  )(deps.map, deps.prop, deps.desc, deps.metaOf);
+  )(deps.map, deps.metaOf);
 }
 
 function f32Word(value) {
@@ -253,15 +255,8 @@ try {
 test('cloneNormalizedV2Style matches fixed-sha baseline for all-frozen source arrays', () => {
   const metaMapA = new WeakMap();
   const metaMapB = new WeakMap();
-  const metaProp = '__airRuntimeStyleV2CloneMeta';
-  const metaDescB = { value: null, enumerable: false, writable: true, configurable: true };
   const baselineClone = extractCloneFn(baselineSource, { map: metaMapA, metaOf: (s) => metaMapA.get(s) || null });
-  const currentClone = extractCloneFn(currentSource, {
-    map: metaMapB,
-    prop: metaProp,
-    desc: metaDescB,
-    metaOf: (s) => metaMapB.get(s) || s[metaProp] || null,
-  });
+  const currentClone = extractCloneFn(currentSource, { map: metaMapB, metaOf: (s) => metaMapB.get(s) || null });
   const template = deepFreeze(makeCloneTemplate());
   const meta = { frozenMeta: true };
   metaMapA.set(template, meta);
@@ -281,24 +276,16 @@ test('cloneNormalizedV2Style matches fixed-sha baseline for all-frozen source ar
   assert.equal(template.bgColor[0], 0.1);
   assert.equal(template.textShadowRef.length, 1);
   assert.equal(template.filter.length, 1);
-  assert.equal(styleV2MetaOf(b), meta, 'real styleV2MetaOf finds clone meta');
-  assert.equal(metaMapB.get(b), undefined, 'clone uses non-enumerable prop rather than WeakMap write');
-  const desc = Object.getOwnPropertyDescriptor(b, metaProp);
-  assert.ok(desc && desc.enumerable === false, 'clone meta property must be non-enumerable');
-  assert.equal(JSON.stringify(b).includes(metaProp), false, 'clone meta key must not appear in JSON');
+  assert.equal(metaMapB.get(b), meta, 'clone meta stored in WeakMap');
+  assert.deepStrictEqual(Reflect.ownKeys(b), Reflect.ownKeys(a), 'no extra own keys on clone');
+  assert.deepStrictEqual(Object.getOwnPropertyNames(b), Object.getOwnPropertyNames(a));
+  assert.deepStrictEqual(Object.getOwnPropertySymbols(b), []);
 });
 
 test('cloneNormalizedV2Style matches baseline for mutable, empty and null-like boundaries', () => {
-  const metaProp = '__airRuntimeStyleV2CloneMeta';
-  const metaDescB = { value: null, enumerable: false, writable: true, configurable: true };
   const mapB = new WeakMap();
   const baselineClone = extractCloneFn(baselineSource, { map: new WeakMap(), metaOf: () => null });
-  const currentClone = extractCloneFn(currentSource, {
-    map: mapB,
-    prop: metaProp,
-    desc: metaDescB,
-    metaOf: (s) => mapB.get(s) || s[metaProp] || null,
-  });
+  const currentClone = extractCloneFn(currentSource, { map: mapB, metaOf: (s) => mapB.get(s) || null });
   const cases = [
     makeCloneTemplate({ textShadowRef: [], filter: [], backdropFilter: [], fontFamilyList: null, fontVariantNumeric: null }),
     makeCloneTemplate({ fontFamilyList: 'not-an-array', fontVariantNumeric: 'ordinal' }),
@@ -442,4 +429,62 @@ test('normalizeStyleRecordV2Only matches baseline on empty arrays, null fields, 
   assert.throws(() => currentNormalize(badOverflow), (err) => {
     return err.code === overflowExpected.code && err.message === overflowExpected.message;
   });
+});
+
+test('M1031 r1 P2-1/P2-3: cache-hit clones survive freeze/seal meta attach and match cold ownKeys', async () => {
+  const words = richWords();
+  const tables = richTables();
+
+  const freshModule = await import('../../src/air-runtime/style-record-v2-normalize.mjs?cold=m1031');
+  const cold = freshModule.normalizeStyleRecordV2Only({ words: new Uint32Array(words), tables });
+  const hitA = currentNormalize({ words, tables });
+  const hitB = currentNormalize({ words, tables });
+  assert.notEqual(hitA, hitB, 'hitA must be a cache-hit clone distinct from template');
+
+  const frozenClone = Object.freeze(hitA);
+  const frozenMeta = { replaced: 'frozen', tag: 1 };
+  assert.equal(attachStyleV2Meta(frozenClone, frozenMeta), frozenClone);
+  assert.equal(styleV2MetaOf(frozenClone), frozenMeta, 'attachStyleV2Meta on frozen cache-hit clone must succeed');
+  const fromObj = attachStyleV2Meta({}, { source: true });
+  copyStyleV2Meta(fromObj, frozenClone);
+  assert.deepStrictEqual(styleV2MetaOf(frozenClone), { source: true });
+
+  const sealedClone = Object.seal(hitB);
+  const sealedMeta = { replaced: 'sealed', tag: 2 };
+  assert.equal(attachStyleV2Meta(sealedClone, sealedMeta), sealedClone);
+  assert.equal(styleV2MetaOf(sealedClone), sealedMeta, 'attachStyleV2Meta on sealed cache-hit clone must succeed');
+
+  const freshHit = currentNormalize({ words, tables });
+  assert.deepStrictEqual(Reflect.ownKeys(freshHit), Reflect.ownKeys(cold));
+  assert.deepStrictEqual(Object.getOwnPropertyNames(freshHit), Object.getOwnPropertyNames(cold));
+  assert.deepStrictEqual(Object.keys(freshHit), Object.keys(cold));
+  assert.deepStrictEqual(Object.getOwnPropertySymbols(freshHit), Object.getOwnPropertySymbols(cold));
+  assert.deepStrictEqual(freshHit, cold, 'content parity between cache-hit clone and cold decode');
+});
+
+test('M1031 r1 P2-2: styleV2MetaOf ignores prototype pollution and never fires Proxy get traps', () => {
+  const fakeMeta = { shadow: { available: true, forged: true } };
+  const pollutedProto = Object.create({ __airRuntimeStyleV2CloneMeta: fakeMeta });
+  assert.equal(styleV2MetaOf(pollutedProto), null, 'inherited __airRuntimeStyleV2CloneMeta must not spoof meta');
+  assert.equal(styleV2MetaOf(Object.create(null)), null);
+  assert.equal(styleV2MetaOf(null), null);
+  assert.equal(styleV2MetaOf(undefined), null);
+  assert.equal(styleV2MetaOf(42), null);
+  assert.equal(styleV2MetaOf('str'), null);
+
+  let getCalls = 0;
+  let ownKeysCalls = 0;
+  const proxy = new Proxy({}, {
+    get() {
+      getCalls += 1;
+      throw new Error('get trap must never fire in styleV2MetaOf');
+    },
+    ownKeys() {
+      ownKeysCalls += 1;
+      return [];
+    },
+  });
+  assert.equal(styleV2MetaOf(proxy), null, 'styleV2MetaOf(proxy) must return null without throwing');
+  assert.equal(getCalls, 0, 'Proxy get trap count must be 0');
+  assert.equal(ownKeysCalls, 0, 'Proxy ownKeys trap count must be 0');
 });
