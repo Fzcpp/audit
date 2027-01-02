@@ -306,58 +306,62 @@ function compareRawFrom(prevRaw, viewport, nestedEnv, nestedMedia, envSource, me
   return true;
 }
 
-function fillRawFields(raw, viewport, nestedEnv, nestedMedia, envSource, mediaSource) {
-  for (let i = 0; i < 5; i += 1) {
-    const source = i === 0 ? viewport : (i === 1 ? nestedEnv : (i === 2 ? nestedMedia : (i === 3 ? envSource : mediaSource)));
-    const base = i * VIEWPORT_RAW_FIELDS_PER_SOURCE;
-    if (!source || typeof source !== 'object') {
-      raw[base] = undefined;
-      raw[base + 1] = undefined;
-      raw[base + 2] = undefined;
-      raw[base + 3] = undefined;
-      raw[base + 4] = undefined;
-      raw[base + 5] = undefined;
-      raw[base + 6] = undefined;
-      continue;
-    }
-    let p0;
-    try { p0 = source.pointer; } catch { p0 = undefined; }
-    let p1;
-    try {
-      p1 = source.pointerCoarse;
-      if (p1 === undefined) p1 = source['pointer-coarse'];
-    } catch { p1 = undefined; }
-    let p2;
-    try { p2 = source.hover; } catch { p2 = undefined; }
-    let p3;
-    try {
-      p3 = source.anyPointer;
-      if (p3 === undefined) p3 = source['any-pointer'];
-    } catch { p3 = undefined; }
-    let p4;
-    try {
-      p4 = source.anyHover;
-      if (p4 === undefined) p4 = source['any-hover'];
-    } catch { p4 = undefined; }
-    let p5;
-    try {
-      p5 = source.aspectRatio;
-      if (p5 === undefined) p5 = source['aspect-ratio'];
-    } catch { p5 = undefined; }
-    let p6;
-    try {
-      p6 = source.prefersReducedMotion;
-      if (p6 === undefined) p6 = source['prefers-reduced-motion'];
-      if (p6 === undefined) p6 = source.reducedMotion;
-    } catch { p6 = REDUCED_MOTION_THREW; }
-    raw[base] = p0;
-    raw[base + 1] = p1;
-    raw[base + 2] = p2;
-    raw[base + 3] = p3;
-    raw[base + 4] = p4;
-    raw[base + 5] = p5;
-    raw[base + 6] = p6;
+function fillSource7(raw, base, source) {
+  if (!source || typeof source !== 'object') {
+    raw[base] = undefined;
+    raw[base + 1] = undefined;
+    raw[base + 2] = undefined;
+    raw[base + 3] = undefined;
+    raw[base + 4] = undefined;
+    raw[base + 5] = undefined;
+    raw[base + 6] = undefined;
+    return;
   }
+  let p0;
+  try { p0 = source.pointer; } catch { p0 = undefined; }
+  let p1;
+  try {
+    p1 = source.pointerCoarse;
+    if (p1 === undefined) p1 = source['pointer-coarse'];
+  } catch { p1 = undefined; }
+  let p2;
+  try { p2 = source.hover; } catch { p2 = undefined; }
+  let p3;
+  try {
+    p3 = source.anyPointer;
+    if (p3 === undefined) p3 = source['any-pointer'];
+  } catch { p3 = undefined; }
+  let p4;
+  try {
+    p4 = source.anyHover;
+    if (p4 === undefined) p4 = source['any-hover'];
+  } catch { p4 = undefined; }
+  let p5;
+  try {
+    p5 = source.aspectRatio;
+    if (p5 === undefined) p5 = source['aspect-ratio'];
+  } catch { p5 = undefined; }
+  let p6;
+  try {
+    p6 = source.prefersReducedMotion;
+    if (p6 === undefined) p6 = source['prefers-reduced-motion'];
+    if (p6 === undefined) p6 = source.reducedMotion;
+  } catch { p6 = REDUCED_MOTION_THREW; }
+  raw[base] = p0;
+  raw[base + 1] = p1;
+  raw[base + 2] = p2;
+  raw[base + 3] = p3;
+  raw[base + 4] = p4;
+  raw[base + 5] = p5;
+  raw[base + 6] = p6;
+}
+
+function fillRawFields(raw, viewport, nestedEnv, nestedMedia, envSource, mediaSource) {
+  fillSource7(raw, 0, viewport);
+  fillSource7(raw, VIEWPORT_RAW_FIELDS_PER_SOURCE, nestedEnv);
+  fillSource7(raw, VIEWPORT_RAW_FIELDS_PER_SOURCE * 2, nestedMedia);
+  fillSource7(raw, VIEWPORT_RAW_FIELDS_PER_SOURCE * 3, envSource);
+  fillSource7(raw, VIEWPORT_RAW_FIELDS_PER_SOURCE * 4, mediaSource);
   for (let i = 0; i < VIEWPORT_RAW_FIELD_COUNT; i += 1) {
     const value = raw[i];
     const t = typeof value;
@@ -1372,8 +1376,8 @@ export function encodeTreeV2(root, options = {}) {
       writer.u32(mediaBlock.pseudoBits);
       writer.f64(mediaBlock.aspectRatio);
     }
-    for (const entry of entries) {
-      const { node, parentIndex, kind, isElement } = entry;
+    for (let entryIndex = 0; entryIndex < entries.length; entryIndex += 1) {
+      const { node, parentIndex, kind, isElement } = entries[entryIndex];
       writer.i32(parentIndex);
       writer.u8(kind);
       let nodeFlags = 0;
@@ -1414,7 +1418,8 @@ export function encodeTreeV2(root, options = {}) {
       writer.buffer.set(inlineSegment, writer.length);
       writer.length += inlineSegment.length;
     }
-    for (const pseudo of pseudoEntries) {
+    for (let pseudoIndex = 0; pseudoIndex < pseudoEntries.length; pseudoIndex += 1) {
+      const pseudo = pseudoEntries[pseudoIndex];
       writer.i32(pseudo.originIndex);
       writer.u8(KIND_PSEUDO);
       writer.u32(0);
