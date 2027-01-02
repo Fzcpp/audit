@@ -1402,6 +1402,13 @@ function hasAnyOptionKey(options, keys) {
   return false;
 }
 
+function svgPaintColorNear(a, b) {
+  return Array.isArray(a) && Array.isArray(b) && a.length >= 3 && b.length >= 3
+    && Math.abs(Number(a[0]) - Number(b[0])) < 1e-3
+    && Math.abs(Number(a[1]) - Number(b[1])) < 1e-3
+    && Math.abs(Number(a[2]) - Number(b[2])) < 1e-3;
+}
+
 function isElementNodeLike(node) {
   if (!node || typeof node !== 'object') return false;
   if (node.nodeType === 1) return true;
@@ -3429,35 +3436,39 @@ function buildFacade(options, binding) {
       const row = snap.sgp1ByNode.get(node);
       if (!row || row.length === 0) return null;
       const ORIGIN = SGP1_ORIGIN;
-      const sameColor = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length >= 3 && b.length >= 3
-        && Math.abs(Number(a[0]) - Number(b[0])) < 1e-3
-        && Math.abs(Number(a[1]) - Number(b[1])) < 1e-3
-        && Math.abs(Number(a[2]) - Number(b[2])) < 1e-3;
       let rowColor = null;
       for (let i = 0; i < row.length; i += 1) {
         const e = row[i];
-        if (e && e.propName === 'color' && e.valueKind === SGP1_VK.COLOR && Array.isArray(e.value)) {
-          rowColor = e.value;
-          break;
+        if (e && e.propName === 'color' && e.valueKind === SGP1_VK.COLOR) {
+          const v = e.value;
+          if (Array.isArray(v)) {
+            rowColor = v;
+            break;
+          }
         }
       }
       if (rowColor === null) {
         let cur = null;
         try { cur = node.parentNode; } catch { cur = null; }
-        const seen = new Set();
-        while (cur && typeof cur === 'object' && !seen.has(cur) && rowColor === null) {
-          seen.add(cur);
-          const prow = snap.sgp1ByNode.get(cur);
-          if (Array.isArray(prow)) {
-            for (let i = 0; i < prow.length; i += 1) {
-              const e = prow[i];
-              if (e && e.propName === 'color' && e.valueKind === SGP1_VK.COLOR && Array.isArray(e.value)) {
-                rowColor = e.value;
-                break;
+        if (cur && typeof cur === 'object') {
+          const seen = new Set();
+          while (cur && typeof cur === 'object' && !seen.has(cur) && rowColor === null) {
+            seen.add(cur);
+            const prow = snap.sgp1ByNode.get(cur);
+            if (Array.isArray(prow)) {
+              for (let i = 0; i < prow.length; i += 1) {
+                const e = prow[i];
+                if (e && e.propName === 'color' && e.valueKind === SGP1_VK.COLOR) {
+                  const v = e.value;
+                  if (Array.isArray(v)) {
+                    rowColor = v;
+                    break;
+                  }
+                }
               }
             }
+            try { cur = cur.parentNode; } catch { cur = null; }
           }
-          try { cur = cur.parentNode; } catch { cur = null; }
         }
       }
       const effective = new Map();
@@ -3515,7 +3526,7 @@ function buildFacade(options, binding) {
         } else if (rowColor && (e.valueKind === SGP1_VK.COLOR
           || (e.valueKind === SGP1_VK.PAINT && e.paintKind === 1))) {
           const col = e.valueKind === SGP1_VK.COLOR ? e.value : (e.value && e.value.color);
-          if (sameColor(col, rowColor)) css = 'currentColor';
+          if (svgPaintColorNear(col, rowColor)) css = 'currentColor';
         }
         effective.set(prop, css);
       }
