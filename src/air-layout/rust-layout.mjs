@@ -536,6 +536,18 @@ const STICKY_V1_EXPORTS = Object.freeze([
   'air_layout_sticky_disp_ptr',
   'air_layout_sticky_disp_stride_u32',
 ]);
+
+const LAYOUT_SEGMENT_KIND_ENTRIES = Object.freeze([
+  ['ROWS', 3, 'rowsId'],
+  ['LINES', 4, 'linesId'],
+  ['GLYPHS', 5, 'glyphsId'],
+  ['TEXT_OUT', 6, 'textOutId'],
+  ['STICKY', 8, 'stickyId'],
+  ['PSEUDO', 9, 'pseudoId'],
+  ['CLIP_WORDS', 10, 'clipWordsId'],
+  ['TREE_LINKS', 11, 'treeLinksId'],
+  ['CHILDREN', 12, 'childrenId'],
+]);
 const STICKY_SCROLL_STRIDE_WORDS = 8;
 const STICKY_DISP_STRIDE_WORDS = 4;
 // Shared with src/air-runtime/runtime.mjs via Symbol.for: the solver facade is
@@ -931,19 +943,30 @@ function missingStickyV1Exports(api) {
   return missing;
 }
 
+function hasAllStickyV1Exports(api) {
+  if (!isObjectLike(api)) return false;
+  for (let i = 0; i < STICKY_V1_EXPORTS.length; i += 1) {
+    if (typeof safeGet(api, STICKY_V1_EXPORTS[i]) !== 'function') return false;
+  }
+  return true;
+}
+
 // M448: normalize one per-row scroll/viewport entry. Missing fields default to
 // zero; explicit non-finite / negative-viewport values are passed through so
 // the kernel rejects them (status 36, atomic keep-old) instead of guessing.
 function stickyScrollEntryOf(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const num = (value) => (value === undefined || value === null ? 0 : Number(value));
+  const rawScrollX = src.scrollX !== undefined ? src.scrollX : src.scrollLeft;
+  const rawScrollY = src.scrollY !== undefined ? src.scrollY : src.scrollTop;
+  const rawViewW = src.viewW !== undefined ? src.viewW : src.viewWidth;
+  const rawViewH = src.viewH !== undefined ? src.viewH : src.viewHeight;
   return {
-    scrollX: num(src.scrollX !== undefined ? src.scrollX : src.scrollLeft),
-    scrollY: num(src.scrollY !== undefined ? src.scrollY : src.scrollTop),
-    viewX: num(src.viewX),
-    viewY: num(src.viewY),
-    viewW: num(src.viewW !== undefined ? src.viewW : src.viewWidth),
-    viewH: num(src.viewH !== undefined ? src.viewH : src.viewHeight),
+    scrollX: rawScrollX === undefined || rawScrollX === null ? 0 : Number(rawScrollX),
+    scrollY: rawScrollY === undefined || rawScrollY === null ? 0 : Number(rawScrollY),
+    viewX: src.viewX === undefined || src.viewX === null ? 0 : Number(src.viewX),
+    viewY: src.viewY === undefined || src.viewY === null ? 0 : Number(src.viewY),
+    viewW: rawViewW === undefined || rawViewW === null ? 0 : Number(rawViewW),
+    viewH: rawViewH === undefined || rawViewH === null ? 0 : Number(rawViewH),
   };
 }
 
@@ -4422,7 +4445,17 @@ export function createRustLayout(options = {}) {
     lastOutputSnapshot = null;
     sideTableEncodeCache.sig = null;
     sideTableEncodeCache.words = null;
-    for (let i = 0; i < snapSlots.length; i += 1) snapSlots[i].clear();
+    for (let i = 0; i < snapSlots.length; i += 1) {
+      const s = snapSlots[i];
+      s.present = null;
+      s.fields = null;
+      s.lineOff = null;
+      s.lineLen = null;
+      s.lineStart = null;
+      s.linesConcat = null;
+      s.stickyFlat = null;
+      s.stickyPresent = null;
+    }
     lastLayoutRows = null;
     lastOutputOriginRows = null;
     lastLayoutHeader = null;
@@ -4566,9 +4599,11 @@ export function createRustLayout(options = {}) {
     } catch (_stickyWasmError) {
       return null;
     }
-    if (missingStickyV1Exports(api).length > 0) return null;
-    if (!sessionHandle || !lastLayoutRows || !lastOutputOriginRows || lastOutputOriginRows.length === 0) return null;
-    const outRows = lastOutputOriginRows.length;
+    if (!hasAllStickyV1Exports(api)) return null;
+    const originRowsTable = lastOutputOriginRows;
+    if (!sessionHandle || !lastLayoutRows || !originRowsTable || originRowsTable.length === 0) return null;
+    const outRows = originRowsTable.length;
+    const lastLayoutRowCount = lastLayoutRows.length;
     const hasOverrideInput = rows !== undefined && rows !== null;
     const byNodeInput = hasOverrideInput && rows instanceof Map ? rows : null;
     const listInput = hasOverrideInput && !byNodeInput && (Array.isArray(rows) || ArrayBuffer.isView(rows)) ? rows : null;
@@ -4585,36 +4620,42 @@ export function createRustLayout(options = {}) {
       const clearStatus = api.air_layout_sticky_set_scroll(sessionHandle, 0, 0) >>> 0;
       if (clearStatus !== 0) throw abiError('sticky', 'air_layout_sticky_set_scroll', clearStatus);
     } else {
-      const header = lastLayoutHeader || { width: 0, height: 0, scrollX: 0, scrollY: 0 };
-      const defaultEntry = {
-        scrollX: header.scrollX,
-        scrollY: header.scrollY,
-        viewX: 0,
-        viewY: 0,
-        viewW: header.width,
-        viewH: header.height,
-      };
+      const header = lastLayoutHeader;
+      const headerScrollX = header ? header.scrollX : 0;
+      const headerScrollY = header ? header.scrollY : 0;
+      const headerW = header ? header.width : 0;
+      const headerH = header ? header.height : 0;
       const rowBytes = STICKY_SCROLL_STRIDE_WORDS * 4;
       const basePtr = stageInputArena(api, outRows * rowBytes + 64);
       const view = memViews(api).dv;
-      for (let outRow = 0; outRow < outRows; outRow += 1) {
-        const originRow = lastOutputOriginRows[outRow];
+      for (let outRow = 0, p = basePtr; outRow < outRows; outRow += 1, p += rowBytes) {
+        const originRow = originRowsTable[outRow];
+        const inRange = originRow >= 0 && originRow < lastLayoutRowCount;
         let rawEntry;
         if (byNodeInput) {
-          const node = originRow >= 0 && originRow < lastLayoutRows.length ? lastLayoutRows[originRow] : null;
+          const node = inRange ? lastLayoutRows[originRow] : null;
           rawEntry = node ? byNodeInput.get(node) : undefined;
         } else {
-          rawEntry = originRow >= 0 && originRow < listInput.length ? listInput[originRow] : undefined;
+          rawEntry = inRange && originRow < listInput.length ? listInput[originRow] : undefined;
         }
-        const entry = rawEntry === undefined || rawEntry === null ? defaultEntry : stickyScrollEntryOf(rawEntry);
-        const p = basePtr + outRow * rowBytes;
-        view.setUint32(p + 0, outRow, true);
-        view.setFloat32(p + 4, entry.scrollX, true);
-        view.setFloat32(p + 8, entry.scrollY, true);
-        view.setFloat32(p + 12, entry.viewX, true);
-        view.setFloat32(p + 16, entry.viewY, true);
-        view.setFloat32(p + 20, entry.viewW, true);
-        view.setFloat32(p + 24, entry.viewH, true);
+        if (rawEntry === undefined || rawEntry === null) {
+          view.setUint32(p, outRow, true);
+          view.setFloat32(p + 4, headerScrollX, true);
+          view.setFloat32(p + 8, headerScrollY, true);
+          view.setFloat32(p + 12, 0, true);
+          view.setFloat32(p + 16, 0, true);
+          view.setFloat32(p + 20, headerW, true);
+          view.setFloat32(p + 24, headerH, true);
+        } else {
+          const entry = stickyScrollEntryOf(rawEntry);
+          view.setUint32(p, outRow, true);
+          view.setFloat32(p + 4, entry.scrollX, true);
+          view.setFloat32(p + 8, entry.scrollY, true);
+          view.setFloat32(p + 12, entry.viewX, true);
+          view.setFloat32(p + 16, entry.viewY, true);
+          view.setFloat32(p + 20, entry.viewW, true);
+          view.setFloat32(p + 24, entry.viewH, true);
+        }
         view.setUint32(p + 28, 0, true);
       }
       const status = api.air_layout_sticky_set_scroll(sessionHandle, basePtr, outRows) >>> 0;
@@ -4624,19 +4665,19 @@ export function createRustLayout(options = {}) {
     const strideBytes = strideU32 * 4;
     const count = api.air_layout_sticky_disp_count(sessionHandle) >>> 0;
     const ptr = api.air_layout_sticky_disp_ptr(sessionHandle) >>> 0;
-    const decoded = [];
+    const decoded = new Array(count > 0 && ptr !== 0 ? count : 0);
     const byNode = new Map();
     if (count > 0 && ptr !== 0) {
       const out = memViews(api).dv;
-      for (let i = 0; i < count; i += 1) {
-        const base = ptr + i * strideBytes;
-        const nodeRow = out.getUint32(base + 0, true);
+      const layoutRowCount = lastLayoutRows.length;
+      for (let i = 0, base = ptr; i < count; i += 1, base += strideBytes) {
+        const nodeRow = out.getUint32(base, true);
         const dx = out.getFloat32(base + 4, true);
         const dy = out.getFloat32(base + 8, true);
         const flags = out.getUint32(base + 12, true);
-        const originRow = i < lastOutputOriginRows.length ? lastOutputOriginRows[i] : -1;
-        const node = originRow >= 0 && originRow < lastLayoutRows.length ? lastLayoutRows[originRow] : null;
-        decoded.push({ nodeRow, originRow, node, dx, dy, flags });
+        const originRow = i < outRows ? originRowsTable[i] : -1;
+        const node = originRow >= 0 && originRow < layoutRowCount ? lastLayoutRows[originRow] : null;
+        decoded[i] = { nodeRow, originRow, node, dx, dy, flags };
         if (node) byNode.set(node, { dx, dy, flags, nodeRow });
       }
     }
@@ -4646,7 +4687,7 @@ export function createRustLayout(options = {}) {
   // M448: solver facade attached to each layout result's `sticky` Map when the
   // resolved wasm carries the `sticky-v1` exports; `null` otherwise.
   function stickySolverFacade(api) {
-    if (missingStickyV1Exports(api).length > 0) return null;
+    if (!hasAllStickyV1Exports(api)) return null;
     return Object.freeze({
       available: true,
       strideU32: STICKY_DISP_STRIDE_WORDS,
@@ -4686,7 +4727,10 @@ export function createRustLayout(options = {}) {
     if (status !== 0) throw layoutHandoffStatusError('publish', 'air_layout_publish_segments', status);
     const ids = {};
     const byKind = {};
-    for (const [name, kind] of Object.entries(LAYOUT_SEGMENT_KIND)) {
+    for (let i = 0; i < LAYOUT_SEGMENT_KIND_ENTRIES.length; i += 1) {
+      const entry = LAYOUT_SEGMENT_KIND_ENTRIES[i];
+      const name = entry[0];
+      const kind = entry[1];
       const id = api.air_layout_segment_id(sessionHandle, kind) >>> 0;
       if (id === 0) {
         throw new RustLayoutError(
@@ -4695,8 +4739,7 @@ export function createRustLayout(options = {}) {
           { stage: 'publish', kind, segmentErrorName: 'INVALID_ID' },
         );
       }
-      const key = `${name.toLowerCase().replace(/_([a-z])/g, (_m, ch) => ch.toUpperCase())}Id`;
-      ids[key] = id;
+      ids[entry[2]] = id;
       byKind[kind] = id;
     }
     return Object.freeze({ ...ids, byKind: Object.freeze(byKind) });
@@ -5331,20 +5374,25 @@ export function createRustLayout(options = {}) {
   // `lastOutputSnapshot` stays live while the next pass's snapshot is compared
   // against it, so snapshots alternate between two slots; each capture fills
   // the slot the retained snapshot does not occupy.
-  const snapSlots = [new Map(), new Map()];
-  function snapSlotBuffer(slot, key, len, Ctor) {
-    const table = snapSlots[slot];
-    const prev = table.get(key);
-    if (prev !== undefined && prev.length === len && prev.ctor === Ctor) {
-      if (len > 0) prev.buf.fill(0);
-      return prev.buf;
+  const snapSlots = [
+    { present: null, fields: null, lineOff: null, lineLen: null, lineStart: null, linesConcat: null, stickyFlat: null, stickyPresent: null },
+    { present: null, fields: null, lineOff: null, lineLen: null, lineStart: null, linesConcat: null, stickyFlat: null, stickyPresent: null },
+  ];
+  function snapSlotTyped(slot, key, len, Ctor) {
+    const record = snapSlots[slot];
+    let buf = record[key];
+    if (buf === null || buf.length !== len || !(buf instanceof Ctor)) {
+      buf = new Ctor(len);
+      record[key] = buf;
+    } else if (len > 0) {
+      buf.fill(0);
     }
-    const buf = new Ctor(len);
-    table.set(key, { ctor: Ctor, length: len, buf });
     return buf;
   }
   function captureOutputSnapshot(api, handle, n, slot) {
-    const { dv: view, u32: words } = memViews(api);
+    const views = memViews(api);
+    const view = views.dv;
+    const words = views.u32;
     const outCount = api.air_layout_output_count(handle) >>> 0;
     const outPtr = api.air_layout_output_ptr(handle) >>> 0;
     const lineCount = api.air_layout_lines_count(handle) >>> 0;
@@ -5357,22 +5405,25 @@ export function createRustLayout(options = {}) {
     const lineStride = typeof api.air_layout_lines_stride === 'function' ? (api.air_layout_lines_stride() >>> 0) : LINE_STRIDE;
     const lineWords = lineStride >>> 2;
     const hasPseudoTable = pseudoCount === outCount && pseudoPtr !== 0 && pseudoCount > 0;
-    const rowPresent = snapSlotBuffer(slot, 'present', n, Uint8Array);
-    const rowFields = snapSlotBuffer(slot, 'fields', n * SNAP_ROW_WORDS, Uint32Array);
-    const lineOff = snapSlotBuffer(slot, 'lineOff', n, Uint32Array);
-    const lineLen = snapSlotBuffer(slot, 'lineLen', n, Uint32Array);
-    const rowLineChunks = snapSlotBuffer(slot, 'rowLineChunks', n, Array);
-    for (let row = 0; row < n; row += 1) rowLineChunks[row] = null;
+    const rowPresent = snapSlotTyped(slot, 'present', n, Uint8Array);
+    const rowFields = snapSlotTyped(slot, 'fields', n * SNAP_ROW_WORDS, Uint32Array);
+    const lineOff = snapSlotTyped(slot, 'lineOff', n, Uint32Array);
+    const lineLen = snapSlotTyped(slot, 'lineLen', n, Uint32Array);
+    const lineStart = snapSlotTyped(slot, 'lineStart', n, Uint32Array);
+    const linesBaseW = linesPtr >>> 2;
+    const extWordOff = OUT_OFF_EXTERNAL_NODE_ID >>> 2;
+    const flagsWordOff = OUT_OFF_FLAGS_OUT >>> 2;
+    const lineCountWordOff = OUT_OFF_LINE_COUNT >>> 2;
+    const lineStartWordOff = OUT_OFF_LINE_START >>> 2;
     let totalLineWords = 0;
-    for (let i = 0; i < outCount; i += 1) {
-      const rowOffset = outPtr + i * outStride;
+    for (let i = 0, rowOffset = outPtr; i < outCount; i += 1, rowOffset += outStride) {
       let baseRow = -1;
       if (hasPseudoTable) {
         const pb = pseudoPtr + i * PSEUDO_STRIDE;
-        if ((view.getUint32(pb + PSEUDO_OFF_KIND, true) >>> 0) !== 0) continue;
+        if (view.getUint32(pb + PSEUDO_OFF_KIND, true) !== 0) continue;
         baseRow = view.getUint32(pb + PSEUDO_OFF_ORIGIN_ROW, true) >>> 0;
       } else {
-        const ext = view.getUint32(rowOffset + OUT_OFF_EXTERNAL_NODE_ID, true) >>> 0;
+        const ext = words[(rowOffset >>> 2) + extWordOff];
         if (ext === NONE_EXTERNAL || ext >= n) continue;
         baseRow = ext;
       }
@@ -5380,66 +5431,82 @@ export function createRustLayout(options = {}) {
       rowPresent[baseRow] = 1;
       const f = baseRow * SNAP_ROW_WORDS;
       const rowBase = rowOffset >>> 2;
-      // border rect (4 words) + content rect (4 words)
-      rowFields.set(words.subarray(rowBase + 2, rowBase + 10), f);
-      rowFields[f + 8] = words[rowBase + (OUT_OFF_LINE_COUNT >>> 2)];
-      rowFields[f + 9] = words[rowBase + (OUT_OFF_FLAGS_OUT >>> 2)];
-      const ls = view.getUint32(rowOffset + OUT_OFF_LINE_START, true) >>> 0;
-      const lc = view.getUint32(rowOffset + OUT_OFF_LINE_COUNT, true) >>> 0;
-      const avail = ls < lineCount ? Math.min(lc, lineCount - ls) : 0;
+      rowFields[f] = words[rowBase + 2];
+      rowFields[f + 1] = words[rowBase + 3];
+      rowFields[f + 2] = words[rowBase + 4];
+      rowFields[f + 3] = words[rowBase + 5];
+      rowFields[f + 4] = words[rowBase + 6];
+      rowFields[f + 5] = words[rowBase + 7];
+      rowFields[f + 6] = words[rowBase + 8];
+      rowFields[f + 7] = words[rowBase + 9];
+      rowFields[f + 8] = words[rowBase + lineCountWordOff];
+      rowFields[f + 9] = words[rowBase + flagsWordOff];
+      const ls = words[rowBase + lineStartWordOff];
+      const lc = words[rowBase + lineCountWordOff];
+      const avail = ls < lineCount ? (lc < lineCount - ls ? lc : lineCount - ls) : 0;
       const count = avail * lineWords;
-      const chunk = new Uint32Array(count);
-      if (count > 0 && linesPtr !== 0) {
-        chunk.set(words.subarray((linesPtr >>> 2) + ls * lineWords, (linesPtr >>> 2) + ls * lineWords + count));
-      }
       lineOff[baseRow] = totalLineWords;
       lineLen[baseRow] = count;
-      rowLineChunks[baseRow] = chunk;
+      lineStart[baseRow] = ls;
       totalLineWords += count;
     }
-    const linesConcat = snapSlotBuffer(slot, 'linesConcat', totalLineWords, Uint32Array);
-    let cursor = 0;
-    for (let row = 0; row < n; row += 1) {
-      const chunk = rowLineChunks[row];
-      if (chunk) { linesConcat.set(chunk, cursor); cursor += chunk.length; }
+    const linesConcat = snapSlotTyped(slot, 'linesConcat', totalLineWords, Uint32Array);
+    if (linesPtr !== 0) {
+      const wordsLen = words.length;
+      for (let row = 0; row < n; row += 1) {
+        const count = lineLen[row];
+        if (count === 0) continue;
+        const srcStart = linesBaseW + lineStart[row] * lineWords;
+        const availWords = wordsLen - srcStart;
+        if (availWords <= 0) continue;
+        const end = srcStart + (count < availWords ? count : availWords);
+        linesConcat.set(words.subarray(srcStart, end), lineOff[row]);
+      }
     }
-    const stickyRows = snapSlotBuffer(slot, 'stickyRows', n, Array);
-    for (let row = 0; row < n; row += 1) stickyRows[row] = null;
+    const stickyWords = STICKY_STRIDE >>> 2;
+    const stickyFlat = snapSlotTyped(slot, 'stickyFlat', n * stickyWords, Uint32Array);
+    const stickyPresent = snapSlotTyped(slot, 'stickyPresent', n, Uint8Array);
     if (stickyCount > 0 && stickyPtr !== 0) {
-      const stickyWords = STICKY_STRIDE >>> 2;
-      for (let i = 0; i < stickyCount; i += 1) {
-        const sb = stickyPtr + i * STICKY_STRIDE;
-        const row = view.getUint32(sb + STICKY_OFF_NODE_INDEX, true) >>> 0;
+      for (let i = 0, sb = stickyPtr; i < stickyCount; i += 1, sb += STICKY_STRIDE) {
+        const row = words[sb >>> 2];
         if (row < n) {
-          const chunk = new Uint32Array(stickyWords);
-          chunk.set(words.subarray(sb >>> 2, (sb >>> 2) + stickyWords));
-          stickyRows[row] = chunk;
+          const dst = row * stickyWords;
+          const src = sb >>> 2;
+          for (let w = 0; w < stickyWords; w += 1) stickyFlat[dst + w] = words[src + w];
+          stickyPresent[row] = 1;
         }
       }
     }
-    return { slot, rowPresent, rowFields, lineOff, lineLen, linesConcat, stickyRows };
+    return { slot, rowPresent, rowFields, lineOff, lineLen, linesConcat, stickyFlat, stickyPresent };
   }
 
   function cleanRowMatches(prev, cur, row) {
     if (prev.rowPresent[row] !== cur.rowPresent[row]) return false;
     if (cur.rowPresent[row] === 0) return true;
     const f = row * SNAP_ROW_WORDS;
-    for (let i = 0; i < SNAP_ROW_WORDS; i += 1) {
-      if (prev.rowFields[f + i] !== cur.rowFields[f + i]) return false;
-    }
+    const pf = prev.rowFields;
+    const cf = cur.rowFields;
+    if (pf[f] !== cf[f] || pf[f + 1] !== cf[f + 1] || pf[f + 2] !== cf[f + 2] || pf[f + 3] !== cf[f + 3]
+      || pf[f + 4] !== cf[f + 4] || pf[f + 5] !== cf[f + 5] || pf[f + 6] !== cf[f + 6] || pf[f + 7] !== cf[f + 7]
+      || pf[f + 8] !== cf[f + 8] || pf[f + 9] !== cf[f + 9]) return false;
     const pl = prev.lineLen[row];
-    const cl = cur.lineLen[row];
-    if (pl !== cl) return false;
+    if (pl !== cur.lineLen[row]) return false;
     const po = prev.lineOff[row];
     const co = cur.lineOff[row];
+    const plines = prev.linesConcat;
+    const clines = cur.linesConcat;
     for (let i = 0; i < pl; i += 1) {
-      if (prev.linesConcat[po + i] !== cur.linesConcat[co + i]) return false;
+      if (plines[po + i] !== clines[co + i]) return false;
     }
-    const ps = prev.stickyRows[row];
-    const cs = cur.stickyRows[row];
-    if (ps === null || cs === null) return ps === cs;
-    for (let i = 0; i < ps.length; i += 1) {
-      if (ps[i] !== cs[i]) return false;
+    const ps = prev.stickyPresent[row];
+    if (ps !== cur.stickyPresent[row]) return false;
+    if (ps === 0) return true;
+    const stickyWords = STICKY_STRIDE >>> 2;
+    const pBase = row * stickyWords;
+    const pFlat = prev.stickyFlat;
+    const cFlat = cur.stickyFlat;
+    for (let i = 0; i < stickyWords; i += 1) {
+      if (pFlat[pBase + i] !== cFlat[pBase + i]) return false;
     }
     return true;
   }
