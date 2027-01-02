@@ -12,7 +12,7 @@ function makeFullPlatform() {
   return p;
 }
 
-test('validatePlatform propagates a throwing own getter error fail-closed', () => {
+test('validatePlatform reports unreadable own getter method in missing without throwing (L2 explicit validation contract)', () => {
   const boom = new Error('getter boom');
   const p = makeFullPlatform();
   Object.defineProperty(p, 'getScreenCanvas', {
@@ -21,10 +21,12 @@ test('validatePlatform propagates a throwing own getter error fail-closed', () =
       throw boom;
     },
   });
-  assert.throws(() => validatePlatform(p), (err) => err === boom);
+  let result;
+  assert.doesNotThrow(() => { result = validatePlatform(p); });
+  assert.deepEqual(result, { ok: false, missing: ['getScreenCanvas'] });
 });
 
-test('validatePlatform propagates a throwing prototype getter error fail-closed', () => {
+test('validatePlatform reports unreadable prototype getter method in missing without throwing', () => {
   const boom = new Error('proto getter boom');
   class Host {
     get now() {
@@ -34,20 +36,22 @@ test('validatePlatform propagates a throwing prototype getter error fail-closed'
   for (const name of PLATFORM_METHODS) {
     if (name !== 'now') Host.prototype[name] = () => null;
   }
-  assert.throws(() => validatePlatform(new Host()), (err) => err === boom);
+  assert.deepEqual(validatePlatform(new Host()), { ok: false, missing: ['now'] });
 });
 
-test('validatePlatform propagates a throwing Proxy get trap fail-closed without swallowing', () => {
+test('validatePlatform reports all methods missing for throwing Proxy get trap without faking ok:true', () => {
   const boom = new Error('proxy get boom');
   const p = new Proxy({}, {
     get() {
       throw boom;
     },
   });
-  assert.throws(() => validatePlatform(p), (err) => err === boom);
+  const result = validatePlatform(p);
+  assert.deepEqual(result, { ok: false, missing: [...PLATFORM_METHODS] });
+  assert.equal(result.ok, false);
 });
 
-test('validatePlatform propagates selective Proxy get trap errors fail-closed', () => {
+test('validatePlatform reports only selective Proxy throwing methods in PLATFORM_METHODS order', () => {
   const boom = new Error('selective boom');
   const target = makeFullPlatform();
   const p = new Proxy(target, {
@@ -56,13 +60,15 @@ test('validatePlatform propagates selective Proxy get trap errors fail-closed', 
       return Reflect.get(t, prop, t);
     },
   });
-  assert.throws(() => validatePlatform(p), (err) => err === boom);
+  assert.deepEqual(validatePlatform(p), { ok: false, missing: ['loadFont', 'fetchBytes'] });
 });
 
-test('validatePlatform propagates revoked proxy access errors fail-closed', () => {
+test('validatePlatform reports revoked proxy methods in missing without throwing', () => {
   const { proxy, revoke } = Proxy.revocable(makeFullPlatform(), {});
   revoke();
-  assert.throws(() => validatePlatform(proxy), TypeError);
+  const result = validatePlatform(proxy);
+  assert.deepEqual(result, { ok: false, missing: [...PLATFORM_METHODS] });
+  assert.equal(result.ok, false);
 });
 
 test('validatePlatform reports every method missing for non-object inputs without throwing', () => {
