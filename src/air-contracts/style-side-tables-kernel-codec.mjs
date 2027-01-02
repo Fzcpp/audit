@@ -356,9 +356,10 @@ function cloneSideCodecValue(value) {
     return out;
   }
   const out = {};
-  for (const key in value) {
-    const item = value[key];
-    out[key] = item !== null && typeof item === 'object' ? cloneSideCodecValue(item) : item;
+  const keys = Object.keys(value);
+  for (let i = 0, count = keys.length; i < count; i += 1) {
+    const item = value[keys[i]];
+    out[keys[i]] = item !== null && typeof item === 'object' ? cloneSideCodecValue(item) : item;
   }
   return out;
 }
