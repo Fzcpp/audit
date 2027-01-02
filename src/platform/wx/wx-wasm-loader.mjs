@@ -799,14 +799,8 @@ export function validateWasmExports(candidate, options = {}) {
   const missing = [];
   const invalid = [];
   for (const name of expectedNames) {
-    let present = false;
-    let value;
-    try {
-      present = name in exportsObj;
-      if (present) value = exportsObj[name];
-    } catch {
-      present = false;
-    }
+    const present = name in exportsObj;
+    const value = present ? exportsObj[name] : undefined;
     if (!present || value === undefined) {
       missing.push(name);
       continue;

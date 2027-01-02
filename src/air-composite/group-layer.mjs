@@ -3830,30 +3830,30 @@ export function createLayerCompositor(options = {}) {
   function unwind(reason = 'unwind') {
     const results = [];
     let finalState = null;
-    let firstFailure = null;
-    while (stack.length > 0) {
-      const top = stack[stack.length - 1];
-      stack.pop();
-      top.closed = true;
-      top.unwindReason = reason;
-      handleEntries.delete(top.fboHandle);
-      handleEntries.delete(top);
-      closedCount += 1;
-      if (top.savedState) finalState = top.savedState;
-      top.savedState = null;
-      results.push(top.groupId);
-      try {
-        fboPool.release(top.fboHandle);
-        releaseCount += 1;
-      } catch (err) {
-        if (firstFailure === null) {
-          firstFailure = new Error(`unwind: failed to release group ${String(top.groupId)} FBO`, { cause: err });
-          firstFailure.code = 'GROUP_LAYER_UNWIND_RELEASE_FAILED';
+    try {
+      while (stack.length > 0) {
+        const top = stack[stack.length - 1];
+        stack.pop();
+        top.closed = true;
+        top.unwindReason = reason;
+        handleEntries.delete(top.fboHandle);
+        handleEntries.delete(top);
+        closedCount += 1;
+        if (top.savedState) finalState = top.savedState;
+        top.savedState = null;
+        results.push(top.groupId);
+        try {
+          fboPool.release(top.fboHandle);
+          releaseCount += 1;
+        } catch (err) {
+          const failure = new Error(`unwind: failed to release group ${String(top.groupId)} FBO`, { cause: err });
+          failure.code = 'GROUP_LAYER_UNWIND_RELEASE_FAILED';
+          throw failure;
         }
       }
+    } finally {
+      if (finalState) restoreState(gl, finalState);
     }
-    if (finalState) restoreState(gl, finalState);
-    if (firstFailure) throw firstFailure;
     return results;
   }
 

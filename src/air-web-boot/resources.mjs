@@ -974,13 +974,8 @@ export function mapWithConcurrency(items, worker, options = {}) {
       const index = nextIndex;
       nextIndex += 1;
       startedCount += 1;
-      let out;
-      try {
-        out = workerFn(list[index], index);
-      } catch (err) {
-        out = Promise.reject(err);
-      }
-      Promise.resolve(out).then(
+      const out = Promise.resolve().then(() => workerFn(list[index], index));
+      out.then(
         (value) => {
           settledStarted += 1;
           results[index] = failClosed ? value : { status: 'fulfilled', value, ok: true, index, item: list[index] };
