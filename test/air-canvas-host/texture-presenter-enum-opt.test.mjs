@@ -488,14 +488,13 @@ test('mutable mock: writable enum value is re-read after mutation and stays iden
 });
 
 test('missing or null VIEWPORT / MAX_TEXTURE_SIZE constants fail closed with GL_REQUIRED instead of fallback (ADR-037)', () => {
-  for (const mockOpts of [
-    { frozen: true, omit: ['VIEWPORT'] },
-    { frozen: true, nullConstants: ['VIEWPORT'] },
-  ]) {
-    const rec = createRecordingGl(mockOpts);
+  for (const mode of ['omit', 'null']) {
+    const rec = createRecordingGl({ frozen: false });
     const canvas = createFakeHostCanvas(320, 180);
     const presenter = currentMod.createCanvasTexturePresenter({ gl: rec.gl });
     presenter.upload(canvas, { frameId: 1 });
+    if (mode === 'omit') delete rec.gl.VIEWPORT;
+    else rec.gl.VIEWPORT = null;
     const drawsBefore = rec.calls.filter((c) => c.method === 'drawArrays').length;
     assert.throws(
       () => presenter.draw({ gl: rec.gl, rect: [0, 0, 160, 90] }),

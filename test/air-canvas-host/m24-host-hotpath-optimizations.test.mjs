@@ -451,7 +451,7 @@ test('M24 presenter queries MAX_TEXTURE_SIZE once across uploads and stats', () 
   assert.equal(queries2.length, 1, 'rejection does not re-query the GL limit');
 });
 
-test('M24 presenter explicit maxSize never queries MAX_TEXTURE_SIZE and a missing getParameter falls back', () => {
+test('M24 presenter explicit maxSize never queries MAX_TEXTURE_SIZE and a missing getParameter fails closed with GL_REQUIRED', () => {
   const gl = createMockGL();
   const presenter = createCanvasTexturePresenter({ gl, maxSize: 128 });
   presenter.upload(createFakeHostCanvas(64, 64), { frameId: 1 });
@@ -461,9 +461,12 @@ test('M24 presenter explicit maxSize never queries MAX_TEXTURE_SIZE and a missin
   const gl2 = createMockGL();
   gl2.getParameter = undefined;
   const presenter2 = createCanvasTexturePresenter({ gl: gl2 });
-  const result = presenter2.upload(createFakeHostCanvas(10, 10), { frameId: 1 });
-  assert.equal(result.uploaded, true);
-  assert.equal(presenter2.getStats().maxSize, 16384);
+  assert.throws(
+    () => presenter2.upload(createFakeHostCanvas(10, 10), { frameId: 1 }),
+    (err) => err.name === 'AirCanvasHostError' && err.code === CODES.GL_REQUIRED && err.pname === GL.MAX_TEXTURE_SIZE,
+  );
+  assert.equal(gl2.callsTo('texStorage2D').length, 0, 'no texture storage allocated when getParameter is missing');
+  assert.equal(gl2.callsTo('texSubImage2D').length, 0, 'no texture upload when getParameter is missing');
 });
 
 test('M24 presenter getUvTransform returns the shared frozen orientation object', () => {

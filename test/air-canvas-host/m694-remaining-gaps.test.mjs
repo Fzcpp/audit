@@ -110,30 +110,30 @@ test('M694 readback: toDataURLFallbackEncodes counts only successful fallback en
   assert.equal(backend.getStats().toDataURLFallbackEncodes, 0, 'a failed encode never counts');
 });
 
-test('M694/M707 presenter uploads: after backend dispose, host-canvas and cached-element uploads degrade; never-resolved elements fail structured', () => {
+test('M694/M707 presenter uploads: after backend dispose, backend-mediated uploads fail with DISPOSED without fallback; never-resolved elements fail structured', () => {
   const factory = createFakeHostCanvasFactory();
   const backend = createCanvasBackend({ createHostCanvas: factory });
   const el = createVirtualCanvasElement({ width: 40, height: 40 });
   backend.getContext(el, '2d');
   const host = backend.getHostCanvas(el);
-  const presenter = createCanvasTexturePresenter({ gl: createMockGL(), backend });
-  const first = presenter.upload(el, {});
+  const presenter = createCanvasTexturePresenter({ gl: createMockGL() });
+  const first = presenter.upload(el, { backend });
   assert.equal(first.reason, 'created');
   backend.dispose();
-  // syncElement / getOrCreateHostCanvas / getDirtyVersion all reject DISPOSED.
-  // M707 F2: upload(host) shares the element entry canonicalized on the backing
-  // canvas; M707 F3: upload(el) degrades to the last-known element->canvas
-  // cache. Both re-upload through the always-upload fallback (a dead backend
-  // cannot report dirty versions); an element this presenter never resolved
-  // has no cached backing and fails with the structured BACKING_UNAVAILABLE,
-  // not a leaked DISPOSED.
-  const again = presenter.upload(host, {});
-  assert.equal(again.reason, 'uploaded', 'explicit host canvas shares the element entry after backend dispose (always-upload fallback)');
-  assert.equal(again.entryId, first.entryId, 'host and element uploads share one entry');
-  assert.equal(presenter.upload(host, {}).reason, 'uploaded', 'repeat explicit upload re-uploads via the always fallback');
-  const cached = presenter.upload(el, {});
-  assert.equal(cached.uploaded, true, 'previously resolved element uploads through the cached backing after dispose');
-  assert.equal(cached.entryId, first.entryId);
+  const assertDisposed = (err) => {
+    assert.equal(err.name, 'AirCanvasHostError');
+    assert.equal(err.code, 'ERR_AIR_CANVAS_DISPOSED');
+    assert.match(err.message, /backend has been disposed/);
+    return true;
+  };
+  assert.throws(() => presenter.upload(el, { backend }), assertDisposed);
+  assert.throws(() => presenter.upload({ canvas: host, backend }), assertDisposed);
+
+  const explicitHost = presenter.upload(host, {});
+  assert.equal(explicitHost.reason, 'uploaded', 'explicit host canvas without backend option uploads directly');
+  assert.equal(explicitHost.entryId, first.entryId, 'host and element uploads share one entry');
+  assert.equal(presenter.upload(host, {}).reason, 'uploaded', 'repeat explicit host upload re-uploads');
+
   const never = createVirtualCanvasElement({ width: 12, height: 12 });
   assert.throws(
     () => presenter.upload(never, {}),
