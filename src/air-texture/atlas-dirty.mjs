@@ -34,6 +34,8 @@ function safeNumberOption(value, fallback) {
 }
 
 const NORM_SCRATCH = { x: 0, y: 0, w: 0, h: 0 };
+const COALESCE_CTX_POOL = [];
+const EMPTY_OPTS = Object.freeze({});
 
 // Normalizes `rect` into atlas-clamped integer bounds, writing `{x, y, w, h}`
 // into `out` (a caller-reused scratch object) and returning false when the
@@ -152,8 +154,10 @@ function readCoalesceOption(opts, key) {
 
 export function coalesceDirtyRects(rects, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
-  const rawW = readCoalesceOption(opts, 'width') !== undefined ? readCoalesceOption(opts, 'width') : readCoalesceOption(opts, 'atlasWidth');
-  const rawH = readCoalesceOption(opts, 'height') !== undefined ? readCoalesceOption(opts, 'height') : readCoalesceOption(opts, 'atlasHeight');
+  const rawWOpt = readCoalesceOption(opts, 'width');
+  const rawW = rawWOpt !== undefined ? rawWOpt : readCoalesceOption(opts, 'atlasWidth');
+  const rawHOpt = readCoalesceOption(opts, 'height');
+  const rawH = rawHOpt !== undefined ? rawHOpt : readCoalesceOption(opts, 'atlasHeight');
   const rawAtlasWidth = rawW !== undefined ? rawW : 0x7fffffff;
   const rawAtlasHeight = rawH !== undefined ? rawH : 0x7fffffff;
   const atlasWidth = clampInt(rawAtlasWidth, 0, 0x7fffffff);
@@ -163,106 +167,106 @@ export function coalesceDirtyRects(rects, options = {}) {
   const ratioNum = safeNumberOption(readCoalesceOption(opts, 'unionAreaRatio'), ATLAS_DIRTY_DEFAULTS.unionAreaRatio);
   const ratio = ratioNum > 0 ? ratioNum : ATLAS_DIRTY_DEFAULTS.unionAreaRatio;
 
-  // HOTB05: normalize and fold in a single streaming pass. Every incoming
-  // rect is normalized into one reused scratch object (`{x, y, w, h}`), so a
-  // dirty mark allocates no staging rect for the comparison itself; merging
-  // folds overlapping survivors into scratch in place and retires the matched
-  // survivor with a `null` tombstone (compacted once at the end) instead of
-  // splice-shifting the list or building a new rect literal per comparison.
-  // The surviving rects are emitted once as fresh `{x, y, w, h, width, height}`
-  // objects (same shape and pair order as before).
-  const merged = [];
-  const scratch = { x: 0, y: 0, w: 0, h: 0 };
+  const ctx = COALESCE_CTX_POOL.pop() || {
+    active: [],
+    scratch: { x: 0, y: 0, w: 0, h: 0 },
+  };
   try {
-    if (Array.isArray(rects)) {
-      for (const item of rects) {
-        if (!writeNormalizedRect(item, atlasWidth, atlasHeight, scratch)) continue;
-        for (let i = 0; i < merged.length; i += 1) {
-          const other = merged[i];
-          if (other === null) continue;
-          if (!(rectsOverlapOrShareEdge(scratch, other) || unionAreaRatioOf(scratch, other) <= ratio)) continue;
-          const left = other.x < scratch.x ? other.x : scratch.x;
-          const top = other.y < scratch.y ? other.y : scratch.y;
-          const otherRight = other.x + other.w;
-          const scratchRight = scratch.x + scratch.w;
-          const otherBottom = other.y + other.h;
-          const scratchBottom = scratch.y + scratch.h;
-          scratch.x = left;
-          scratch.y = top;
-          scratch.w = (otherRight > scratchRight ? otherRight : scratchRight) - left;
-          scratch.h = (otherBottom > scratchBottom ? otherBottom : scratchBottom) - top;
-          merged[i] = null;
-          i = -1;
-        }
-        merged.push({ x: scratch.x, y: scratch.y, w: scratch.w, h: scratch.h });
-      }
-    }
-  } catch (_listError) {
-    // Hostile proxy array: keep whatever items were safely normalized so far.
-  }
-
-  // Drop tombstones in place and finalize the public `{x, y, w, h, width, height}` shape.
-  let live = 0;
-  for (let i = 0; i < merged.length; i += 1) {
-    const r = merged[i];
-    if (r === null) continue;
-    r.width = r.w;
-    r.height = r.h;
-    merged[live] = r;
-    live += 1;
-  }
-  merged.length = live;
-
-  // Bound memory under pathological many-tiny-scattered-glyphs input by
-  // folding extra rects into their nearest neighbor until <= maxRects.
-  // Areas and union bounds are computed inline (no per-pair bounding-box
-  // allocation and no cached area array); pair scan order and strict-<
-  // tie-breaking are unchanged, so the chosen merges (and the resulting
-  // rects) are identical.
-  while (merged.length > maxRects) {
-    let bestI = 0;
-    let bestJ = 1;
-    let bestCost = Infinity;
-    const count = merged.length;
-    for (let i = 0; i < count; i += 1) {
-      const a = merged[i];
-      const aRight = a.x + a.w;
-      const aBottom = a.y + a.h;
-      const aArea = a.w * a.h;
-      for (let j = i + 1; j < count; j += 1) {
-        const b = merged[j];
-        const unionW = Math.max(aRight, b.x + b.w) - Math.min(a.x, b.x);
-        const unionH = Math.max(aBottom, b.y + b.h) - Math.min(a.y, b.y);
-        const uArea = unionW * unionH;
-        const extraArea = uArea - aArea - b.w * b.h;
-        const cost = extraArea >= 0
-          ? extraArea
-          : edgeDistance(a, b) + uArea * 1e-3;
-        if (cost < bestCost) {
-          bestCost = cost;
-          bestI = i;
-          bestJ = j;
+    const active = ctx.active;
+    const scratch = ctx.scratch;
+    let liveCount = 0;
+    try {
+      if (Array.isArray(rects)) {
+        for (let idx = 0; idx < rects.length; idx += 1) {
+          if (!writeNormalizedRect(rects[idx], atlasWidth, atlasHeight, scratch)) continue;
+          for (let i = 0; i < liveCount; i += 1) {
+            const other = active[i];
+            if (!(rectsOverlapOrShareEdge(scratch, other) || unionAreaRatioOf(scratch, other) <= ratio)) continue;
+            const left = other.x < scratch.x ? other.x : scratch.x;
+            const top = other.y < scratch.y ? other.y : scratch.y;
+            const otherRight = other.x + other.w;
+            const scratchRight = scratch.x + scratch.w;
+            const otherBottom = other.y + other.h;
+            const scratchBottom = scratch.y + scratch.h;
+            scratch.x = left;
+            scratch.y = top;
+            scratch.w = (otherRight > scratchRight ? otherRight : scratchRight) - left;
+            scratch.h = (otherBottom > scratchBottom ? otherBottom : scratchBottom) - top;
+            for (let k = i; k < liveCount - 1; k += 1) active[k] = active[k + 1];
+            active[liveCount - 1] = undefined;
+            liveCount -= 1;
+            i = -1;
+          }
+          let target = active[liveCount];
+          if (target === undefined) {
+            target = { x: 0, y: 0, w: 0, h: 0 };
+            active[liveCount] = target;
+          }
+          target.x = scratch.x;
+          target.y = scratch.y;
+          target.w = scratch.w;
+          target.h = scratch.h;
+          liveCount += 1;
         }
       }
+    } catch (_listError) {
+      // Hostile proxy array: keep whatever items were safely normalized so far.
     }
-    const a = merged[bestI];
-    const b = merged[bestJ];
-    const x = Math.min(a.x, b.x);
-    const y = Math.min(a.y, b.y);
-    const right = Math.max(a.x + a.w, b.x + b.w);
-    const bottom = Math.max(a.y + a.h, b.y + b.h);
-    const w = right - x;
-    const h = bottom - y;
-    merged.splice(bestJ, 1);
-    a.x = x;
-    a.y = y;
-    a.w = w;
-    a.h = h;
-    a.width = w;
-    a.height = h;
-  }
 
-  return merged;
+    const merged = new Array(liveCount);
+    for (let i = 0; i < liveCount; i += 1) {
+      const r = active[i];
+      merged[i] = { x: r.x, y: r.y, w: r.w, h: r.h, width: r.w, height: r.h };
+    }
+
+    while (merged.length > maxRects) {
+      let bestI = 0;
+      let bestJ = 1;
+      let bestCost = Infinity;
+      const count = merged.length;
+      for (let i = 0; i < count; i += 1) {
+        const a = merged[i];
+        const aRight = a.x + a.w;
+        const aBottom = a.y + a.h;
+        const aArea = a.w * a.h;
+        for (let j = i + 1; j < count; j += 1) {
+          const b = merged[j];
+          const unionW = Math.max(aRight, b.x + b.w) - Math.min(a.x, b.x);
+          const unionH = Math.max(aBottom, b.y + b.h) - Math.min(a.y, b.y);
+          const uArea = unionW * unionH;
+          const extraArea = uArea - aArea - b.w * b.h;
+          const cost = extraArea >= 0
+            ? extraArea
+            : edgeDistance(a, b) + uArea * 1e-3;
+          if (cost < bestCost) {
+            bestCost = cost;
+            bestI = i;
+            bestJ = j;
+          }
+        }
+      }
+      const a = merged[bestI];
+      const b = merged[bestJ];
+      const x = Math.min(a.x, b.x);
+      const y = Math.min(a.y, b.y);
+      const right = Math.max(a.x + a.w, b.x + b.w);
+      const bottom = Math.max(a.y + a.h, b.y + b.h);
+      const w = right - x;
+      const h = bottom - y;
+      for (let k = bestJ; k < count - 1; k += 1) merged[k] = merged[k + 1];
+      merged.pop();
+      a.x = x;
+      a.y = y;
+      a.w = w;
+      a.h = h;
+      a.width = w;
+      a.height = h;
+    }
+
+    return merged;
+  } finally {
+    if (COALESCE_CTX_POOL.length < 4) COALESCE_CTX_POOL.push(ctx);
+  }
 }
 
 export function extractTightlyPackedSubRect(pixels, atlasWidth, rect, bytesPerPixel = 1) {
@@ -660,7 +664,8 @@ export function createAtlasUploadBatcher(options = {}) {
       existing = {};
       owners.set(key, existing);
     }
-    for (const name of keys) {
+    for (let i = 0; i < keys.length; i += 1) {
+      const name = keys[i];
       if (name === '__proto__') {
         Object.defineProperty(existing, name, {
           value: owner[name], enumerable: true, writable: true, configurable: true,
@@ -671,12 +676,14 @@ export function createAtlasUploadBatcher(options = {}) {
     }
   }
 
+  const coalesceOpts = { width: undefined, height: undefined, maxRects, unionAreaRatio };
+
   function mergedRectsFor(key, s) {
     if (s.merged !== null) return s.merged;
-    const meta = owners.get(key) || {};
-    const width = meta.width !== undefined ? Number(meta.width) : undefined;
-    const height = meta.height !== undefined ? Number(meta.height) : undefined;
-    s.merged = coalesceDirtyRects(s.rects, { width, height, maxRects, unionAreaRatio });
+    const meta = owners.get(key);
+    coalesceOpts.width = meta && meta.width !== undefined ? Number(meta.width) : undefined;
+    coalesceOpts.height = meta && meta.height !== undefined ? Number(meta.height) : undefined;
+    s.merged = coalesceDirtyRects(s.rects, coalesceOpts);
     return s.merged;
   }
 
@@ -757,7 +764,8 @@ export function createAtlasUploadBatcher(options = {}) {
   function pendingKeys() {
     const out = [];
     for (const key of states.keys()) {
-      if (hasPending(key)) out.push(key);
+      const s = states.get(key);
+      if (s.full || s.rects.length > 0) out.push(key);
     }
     return out;
   }
@@ -787,8 +795,8 @@ export function createAtlasUploadBatcher(options = {}) {
     }
     const rects = Array.isArray(snapshot.rects) ? snapshot.rects : [];
     let restored = false;
-    for (const r of rects) {
-      if (markDirty(key, r, {})) restored = true;
+    for (let i = 0; i < rects.length; i += 1) {
+      if (markDirty(key, rects[i], EMPTY_OPTS)) restored = true;
     }
     // Empty snapshot: still ensure an (empty) state exists so pendingKeys /
     // hasPending stay consistent for callers that restore after a no-op peek.
