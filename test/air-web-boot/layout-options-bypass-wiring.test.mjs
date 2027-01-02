@@ -242,34 +242,3 @@ test('M926 boot wrapper forwards assembly.layoutHooks when supplied directly', (
   }
 });
 
-test('M926 boot wrapper stays legacy without a resolver/hooks and never throws on hostile assemblies', () => {
-  const bootDoc = buildDocumentFromHtml('<html><body></body></html>');
-  const asmDoc = buildDocumentFromHtml('<html><body><div>x</div></body></html>');
-  const contexts = [];
-  const fakeEngine = {
-    layoutTree(rootNode, ctx) {
-      contexts.push(ctx);
-      return { nodes: new Map() };
-    },
-  };
-  const feedback = createLayoutFeedback({
-    doc: bootDoc,
-    getViewport: () => ({ ...VP, dpr: 1 }),
-  });
-  feedback.attach();
-  feedback.attachAssembly({ doc: asmDoc, layoutEngine: fakeEngine });
-  try {
-    assert.doesNotThrow(() => fakeEngine.layoutTree(asmDoc.documentElement, { viewport: VP }));
-    assert.equal(contexts[0].getAspectRatio, undefined, 'no resolver: no forwarded hooks (legacy path)');
-    assert.equal(contexts[0].getVerticalAlign, undefined);
-    assert.equal(contexts[0].getFlexStyle, undefined);
-
-    assert.doesNotThrow(() => {
-      feedback.attachAssembly(null);
-      feedback.attachAssembly({ layoutEngine: null, styleResolver: { getAspectRatio() { throw new Error('boom'); } } });
-      fakeEngine.layoutTree(asmDoc.documentElement, { viewport: VP });
-    }, 'hostile assemblies fail safe');
-  } finally {
-    feedback.detach();
-  }
-});

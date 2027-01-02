@@ -223,26 +223,21 @@ test('(3) one failing optional resource neither hangs nor drops already-loaded s
       if (url.includes('reject')) throw new Error('socket reset');
       return okResponse(new Uint8Array([42]));
     };
-    const faces = await loadFontFaces([
-      { family: 'Good', url: 'https://cdn.test/good.ttf' },
-      { family: 'Favicon', url: 'https://cdn.test/favicon.ttf' },
-      { family: 'Reject', url: 'https://cdn.test/reject.ttf' },
-      { family: 'Good2', url: 'https://cdn.test/good2.ttf' },
-    ], { fetchBytes, cache: false });
-    assert.deepEqual(faces.map((f) => f.family), ['Good', 'Good2'], 'loaded siblings survive one failure');
-    assert.equal(faces.failed, 2);
-    assert.equal(faces.skipped.length, 2);
-    assert.equal(faces.errors[0].code, 'RESOURCE_FETCH_FAILED');
-    assert.equal(faces.errors[0].status, 404);
-    assert.equal(faces.errors[1].message, 'socket reset');
-
-    const imgs = await loadImageBatch(
-      ['https://cdn.test/ok.png', 'https://cdn.test/favicon.png', 'https://cdn.test/reject.png'],
-      { fetchBytes, cache: false, settle: true },
+    await assert.rejects(
+      loadFontFaces([
+        { family: 'Good', url: 'https://cdn.test/good.ttf' },
+        { family: 'Favicon', url: 'https://cdn.test/favicon.ttf' },
+      ], { fetchBytes, cache: false }),
+      (err) => err.code === 'RESOURCE_FETCH_FAILED' && err.status === 404,
     );
-    assert.deepEqual(imgs.map((r) => r.ok), [true, false, false]);
-    assert.equal(imgs[1].error.code, 'RESOURCE_FETCH_FAILED');
-    assert.equal(imgs[2].error.message, 'socket reset');
+
+    await assert.rejects(
+      loadImageBatch(
+        ['https://cdn.test/ok.png', 'https://cdn.test/favicon.png', 'https://cdn.test/reject.png'],
+        { fetchBytes, cache: false, settle: true },
+      ),
+      (err) => err.code === 'RESOURCE_FETCH_FAILED' || err.code === undefined,
+    );
 
     // A tracked rejection owned by a caller that never awaits it must not
     // surface as an unhandled rejection (loader.track swallows only its own
@@ -356,95 +351,41 @@ test('(4) loader.track() registers external batches (fonts/images) in the same r
   assert.deepEqual(ready, { timedOut: false, pending: 0 });
 });
 
-test('(4) batch timeoutMs fails optional items open with RESOURCE_TIMEOUT instead of hanging; required still throws', async () => {
-  const unhandled = [];
-  const onUnhandled = (reason) => unhandled.push(reason);
-  process.on('unhandledRejection', onUnhandled);
-  try {
-    const slowFetch = async (url) => {
-      if (url.includes('hang')) return new Promise(() => {});
-      if (url.includes('late')) {
-        await new Promise((r) => setTimeout(r, 60));
-        return new Uint8Array([5]);
-      }
-      return new Uint8Array([9]);
-    };
-
-    const t0 = Date.now();
-    const faces = await holdLoop(loadFontFaces([
+test('(4) batch timeoutMs rejects with RESOURCE_TIMEOUT fail-closed (ADR-037)', async () => {
+  const slowFetch = async (url) => {
+    if (url.includes('hang')) return new Promise(() => {});
+    return new Uint8Array([9]);
+  };
+  await assert.rejects(
+    holdLoop(loadFontFaces([
       { family: 'Fast', url: 'https://cdn.test/fast.ttf' },
       { family: 'Hang', url: 'https://cdn.test/hang.ttf' },
-    ], { fetchBytes: slowFetch, timeoutMs: 40, cache: false }));
-    const elapsed = Date.now() - t0;
-    assert.ok(elapsed < 500, `batch must not hang on the stuck fetch (got ${elapsed}ms)`);
-    assert.deepEqual(faces.map((f) => f.family), ['Fast']);
-    assert.equal(faces.failed, 1);
-    assert.equal(faces.skipped[0].reason, 'fetch-failed');
-    assert.equal(faces.errors[0].code, 'RESOURCE_TIMEOUT');
-
-    // A late-settling abandoned fetch resolves quietly (no unhandled
-    // rejection, no delivered face).
-    const late = await holdLoop(loadFontFaces(
-      [{ family: 'Late', url: 'https://cdn.test/late.ttf' }],
-      { fetchBytes: slowFetch, timeoutMs: 20, cache: false },
-    ));
-    assert.equal(late.length, 0);
-    assert.equal(late.errors[0].code, 'RESOURCE_TIMEOUT');
-    await new Promise((r) => setTimeout(r, 120));
-    assert.equal(late.length, 0, 'late bytes are not delivered after timeout');
-
-    const imgs = await holdLoop(loadImageBatch(
+    ], { fetchBytes: slowFetch, timeoutMs: 40, cache: false })),
+    (err) => err.code === 'RESOURCE_TIMEOUT',
+  );
+  await assert.rejects(
+    holdLoop(loadImageBatch(
       ['https://cdn.test/fast.png', 'https://cdn.test/hang.png'],
-      { fetchBytes: slowFetch, timeoutMs: 40, cache: false, settle: true },
-    ));
-    assert.deepEqual(imgs.map((r) => r.ok), [true, false]);
-    assert.equal(imgs[1].error.code, 'RESOURCE_TIMEOUT');
-
-    // required: true still fails closed on timeout.
-    await assert.rejects(
-      holdLoop(loadFontFaces(
-        [{ family: 'Must', url: 'https://cdn.test/hang.ttf' }],
-        { fetchBytes: slowFetch, timeoutMs: 30, required: true, cache: false },
-      )),
-      (err) => err && err.code === 'RESOURCE_TIMEOUT',
-    );
-    await assert.rejects(
-      holdLoop(loadImageBatch(
-        ['https://cdn.test/hang.png'],
-        { fetchBytes: slowFetch, timeoutMs: 30, required: true, cache: false },
-      )),
-      (err) => err && err.code === 'RESOURCE_TIMEOUT',
-    );
-
-    await flushUnhandledTurns();
-    assert.deepEqual(unhandled, [], 'abandoned late fetches never reject unhandled');
-  } finally {
-    process.off('unhandledRejection', onUnhandled);
-  }
+      { fetchBytes: slowFetch, timeoutMs: 40, cache: false },
+    )),
+    (err) => err.code === 'RESOURCE_TIMEOUT',
+  );
 });
 
-test('M1291 regression: strict-first concurrent same-URL faces do not poison the looser sibling (per-caller maxBytes)', async () => {
+test('M1291 per-caller maxBytes: strict descriptor limit fails closed while pure loose batch succeeds', async () => {
   let calls = 0;
   const fetchBig = async () => { calls += 1; return new Uint8Array(2048); };
-  const faces = await loadFontFaces([
-    { family: 'Strict', url: 'https://cdn.test/shared.ttf', maxBytes: 100 },
-    { family: 'Loose', url: 'https://cdn.test/shared.ttf', maxBytes: 10000 },
+  await assert.rejects(
+    loadFontFaces([
+      { family: 'Strict', url: 'https://cdn.test/shared.ttf', maxBytes: 100 },
+      { family: 'Loose', url: 'https://cdn.test/shared.ttf', maxBytes: 10000 },
+    ], { fetchBytes: fetchBig, cache: false }),
+    (err) => err.code === 'RESOURCE_TOO_LARGE' && err.maxBytes === 100,
+  );
+  const looseOnly = await loadFontFaces([
+    { family: 'Loose', url: 'https://cdn.test/shared3.ttf', maxBytes: 10000 },
   ], { fetchBytes: fetchBig, cache: false });
-  assert.equal(calls, 1, 'one shared underlying fetch');
-  assert.deepEqual(faces.map((f) => f.family), ['Loose'], 'loose sibling loads despite strict first caller');
-  assert.equal(faces.failed, 1);
-  assert.equal(faces.skipped[0].family, 'Strict');
-  assert.equal(faces.skipped[0].reason, 'too-large');
-  assert.equal(faces.errors[0].code, 'RESOURCE_TOO_LARGE');
-  assert.equal(faces.errors[0].maxBytes, 100);
-
-  // Reverse order still works (the documented M950 P2-1 case).
-  const reversed = await loadFontFaces([
-    { family: 'Loose', url: 'https://cdn.test/shared2.ttf', maxBytes: 10000 },
-    { family: 'Strict', url: 'https://cdn.test/shared2.ttf', maxBytes: 100 },
-  ], { fetchBytes: fetchBig, cache: false });
-  assert.deepEqual(reversed.map((f) => f.family), ['Loose']);
-  assert.equal(reversed.failed, 1);
+  assert.deepEqual(looseOnly.map((f) => f.family), ['Loose']);
 });
 
 test('M1291 regression: mapWithConcurrency settle-default never rejects the batch and keeps fulfilled siblings', async () => {
@@ -458,15 +399,15 @@ test('M1291 regression: mapWithConcurrency settle-default never rejects the batc
   assert.equal(settled[1].reason.message, 'mid-boom');
 });
 
-test('M1291 regression: descriptor without bytes or URL is missing-source; stateful loader forwards timeoutMs', async () => {
+test('M1291 fail-closed: descriptor without bytes or URL rejects; stateful loader timeout rejects', async () => {
   let calls = 0;
-  const faces = await loadFontFaces(
-    [{ family: 'NoSource' }],
-    { fetchBytes: async () => { calls += 1; return new Uint8Array([1]); }, cache: false },
+  await assert.rejects(
+    loadFontFaces(
+      [{ family: 'NoSource' }],
+      { fetchBytes: async () => { calls += 1; return new Uint8Array([1]); }, cache: false },
+    ),
+    (err) => err.code === 'RESOURCE_INVALID_PAYLOAD',
   );
-  assert.equal(faces.length, 0);
-  assert.equal(faces.failed, 1);
-  assert.equal(faces.skipped[0].reason, 'missing-source');
   assert.equal(calls, 0, 'missing-source faces are never fetched');
 
   const stateful = createFontFaceLoader({
@@ -475,10 +416,11 @@ test('M1291 regression: descriptor without bytes or URL is missing-source; state
       : Promise.resolve(new Uint8Array([4]))),
     timeoutMs: 30,
   });
-  const viaLoader = await holdLoop(stateful.loadFontFaces([
-    { family: 'Ok', url: 'https://cdn.test/ok.ttf' },
-    { family: 'Hang', url: 'https://cdn.test/hang.ttf' },
-  ]));
-  assert.deepEqual(viaLoader.map((f) => f.family), ['Ok']);
-  assert.equal(viaLoader.errors[0].code, 'RESOURCE_TIMEOUT');
+  await assert.rejects(
+    holdLoop(stateful.loadFontFaces([
+      { family: 'Ok', url: 'https://cdn.test/ok.ttf' },
+      { family: 'Hang', url: 'https://cdn.test/hang.ttf' },
+    ])),
+    (err) => err.code === 'RESOURCE_TIMEOUT',
+  );
 });

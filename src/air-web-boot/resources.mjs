@@ -52,12 +52,13 @@
  * - `loadImageBatch(sources, options)`: bounded parallel binary URL loads with
  *   URL dedup and optional per-item failure isolation.
  * - `wasmBrUrl(url)` / `isWasmBrUrl(url)` / `decompressWasmBr(bytes, options)` /
- *   `createWasmLoader(config)` and `loader.fetchWasm(url, meta)` (M109):
- *   fail-closed plain-first wasm loading with an opt-in `.wasm.br` fallback.
- *   The plain `.wasm` variant is always preferred; the brotli variant is
- *   requested only after a plain 404 / fetch failure (probes opt in with
- *   `meta.preferBr` or a `wasmBr: true` config / `*.wasm.br` URL) or when
- *   the caller explicitly asks for brotli. Decompression uses the injected
+ *   `createWasmLoader(config)` and `loader.fetchWasm(url, meta)`:
+ *   fail-closed single-format wasm loading (ADR-037). The caller selects ONE
+ *   format up front: an explicit `*.wasm.br` URL or `preferBr: true` / `wasmBr: true`
+ *   selects brotli; `preferBr: false` / `wasmBr: false` (and the default with no
+ *   format option) selects plain `.wasm`. Only that single format URL is fetched;
+ *   fetch or decompression failure throws typed `AIR_WEB_BOOT_WASM_*` with
+ *   `url` and `cause` and never switches to the other format. Decompression uses the injected
  *   `decompressBrotli` / `decompressBr` function first and the injected
  *   `DecompressionStream` constructor second (never an ambient global), and
  *   every failure is typed (`AIR_WEB_BOOT_WASM_*`): unsupported decompressors
@@ -143,19 +144,11 @@ function isBytesLike(value) {
 }
 
 function safeGet(obj, key) {
-  try {
-    return obj === null || obj === undefined ? undefined : obj[key];
-  } catch {
-    return undefined;
-  }
+  return obj === null || obj === undefined ? undefined : obj[key];
 }
 
 function safeString(value, fallback = '') {
-  try {
-    return typeof value === 'string' ? value : (value === undefined || value === null ? fallback : String(value));
-  } catch {
-    return fallback;
-  }
+  return typeof value === 'string' ? value : (value === undefined || value === null ? fallback : String(value));
 }
 
 function makeResourceError(code, message, details) {
@@ -167,7 +160,7 @@ function makeResourceError(code, message, details) {
     if (details.maxBytes !== undefined) err.maxBytes = details.maxBytes;
     if (details.byteLength !== undefined) err.byteLength = details.byteLength;
     if (details.cause !== undefined) {
-      try { err.cause = details.cause; } catch { /* ignore frozen Error */ }
+      err.cause = details.cause;
     }
   }
   return err;
@@ -184,7 +177,7 @@ function contentLengthOf(response) {
   if (!headers) return null;
   let raw;
   if (typeof safeGet(headers, 'get') === 'function') {
-    try { raw = headers.get('content-length'); } catch { raw = undefined; }
+    raw = headers.get('content-length');
   } else {
     raw = safeGet(headers, 'content-length') ?? safeGet(headers, 'Content-Length');
   }
@@ -684,88 +677,35 @@ export function createResourceLoader(config) {
     });
   }
 
-  // ---- wasm / wasm.br loading (M109) ----
-  // The plain variant always wins. The brotli variant is probed only when the
-  // caller opts in (`meta.preferBr`, a `wasmBr: true` / `allowWasmBr: true`
-  // config, or a `.wasm.br` URL) AND the plain fetch fails or returns a
-  // non-ok response: an unsupported decompressor, a decompression failure,
-  // or an over-limit decompressed payload is then rethrown as a typed
-  // `AIR_WEB_BOOT_WASM_BR_*` / `AIR_WEB_BOOT_WASM_TOO_LARGE` error, and an
-  // invalid wasm header as `AIR_WEB_BOOT_WASM_INVALID`. When brotli is not
-  // opted in, a failed plain fetch is rethrown as
-  // `AIR_WEB_BOOT_WASM_FETCH_FAILED` (cause preserved). The brotli fetch
-  // itself reuses this loader's byte precedence + dedup + per-caller limits.
+  // Single-format wasm loading (ADR-037): one format is chosen before fetching
+  // and never switched on failure. meta.preferBr / meta.wasmBr are explicit
+  // format selectors (boolean); an explicit *.wasm.br URL also selects brotli.
   async function fetchWasm(url, meta) {
     calls.wasm = (calls.wasm || 0) + 1;
     const urlText = typeof url === 'string' ? url : safeString(url, '');
-    const isBr = isWasmBrUrl(urlText);
-    const plainUrl = isBr ? stripWasmBrSuffix(urlText) : urlText;
-    const brOptIn = isBr
-      || (isObjectLike(meta) && (safeGet(meta, 'preferBr') === true || safeGet(meta, 'wasmBr') === true))
-      || safeGet(opts, 'wasmBr') === true
-      || safeGet(opts, 'allowWasmBr') === true
-      || typeof safeGet(opts, 'decompressBrotli') === 'function'
-      || typeof safeGet(opts, 'decompressBr') === 'function'
-      || typeof safeGet(opts, 'DecompressionStream') === 'function'
-      || (isObjectLike(safeGet(opts, 'env')) && typeof safeGet(safeGet(opts, 'env'), 'DecompressionStream') === 'function');
+    const selectBr = selectWasmBrFormat(urlText, meta, opts);
     const max = effectiveLoaderMax(meta);
-    let plainError = null;
-    try {
-      const value = await fetchBytes(plainUrl, meta);
-      const bytes = await responseToBytes(value, plainUrl, null);
-      assertWithinByteLimit(bytes.byteLength, plainUrl, max);
-      assertWasmBytes(bytes, plainUrl);
-      return { bytes, url: plainUrl, source: isBr ? 'plain-after-br-url' : 'plain', compressedBytes: bytes.byteLength, decompressedBytes: bytes.byteLength };
-    } catch (err) {
-      plainError = err;
-    }
-    if (!brOptIn) {
-      throw wrapPlainWasmError(plainError, plainUrl);
-    }
-    const brUrl = wasmBrUrl(plainUrl);
-    if (!brUrl) {
-      throw wrapPlainWasmError(plainError, plainUrl);
-    }
-    let compressed;
-    try {
-      const value = await fetchBytes(brUrl, meta);
-      compressed = await responseToBytes(value, brUrl, null);
-      assertWithinByteLimit(compressed.byteLength, brUrl, max);
-    } catch (err) {
-      throw new AirWebBootError(
-        AIR_WEB_BOOT_ERROR.WASM_FETCH_FAILED,
-        `air-web-boot: failed to fetch wasm brotli variant from ${brUrl}: ${safeString(safeGet(err, 'message'), 'unknown error')}`,
-        { url: brUrl, cause: err },
-      );
-    }
-    let decompressed;
-    try {
-      decompressed = await decompressWasmBr(compressed, {
-        decompressBrotli: safeGet(opts, 'decompressBrotli'),
-        decompressBr: safeGet(opts, 'decompressBr'),
-        DecompressionStream: safeGet(opts, 'DecompressionStream'),
-        env: safeGet(opts, 'env'),
-      });
-    } catch (err) {
-      if (err instanceof AirWebBootError) {
-        if (err.details && err.details.url === undefined) err.details = { ...err.details, url: brUrl };
-        throw err;
+    if (!selectBr) {
+      const plainUrl = isWasmBrUrl(urlText) ? stripWasmBrSuffix(urlText) : urlText;
+      try {
+        const value = await fetchBytes(plainUrl, meta);
+        const bytes = await responseToBytes(value, plainUrl, null);
+        assertWithinByteLimit(bytes.byteLength, plainUrl, max);
+        assertWasmBytes(bytes, plainUrl);
+        return { bytes, url: plainUrl, source: 'plain', compressedBytes: bytes.byteLength, decompressedBytes: bytes.byteLength };
+      } catch (err) {
+        throw wrapPlainWasmError(err, plainUrl);
       }
+    }
+    const brUrl = isWasmBrUrl(urlText) ? urlText : wasmBrUrl(urlText);
+    if (!brUrl) {
       throw new AirWebBootError(
-        AIR_WEB_BOOT_ERROR.WASM_BR_DECOMPRESS_FAILED,
-        `air-web-boot: failed to decompress wasm brotli variant from ${brUrl}: ${safeString(safeGet(err, 'message'), 'unknown error')}`,
-        { url: brUrl, cause: err },
+        AIR_WEB_BOOT_ERROR.WASM_INVALID,
+        `air-web-boot: cannot derive .wasm.br URL from ${urlText}`,
+        { url: urlText },
       );
     }
-    if (max !== null && decompressed.byteLength > max) {
-      throw new AirWebBootError(
-        AIR_WEB_BOOT_ERROR.WASM_TOO_LARGE,
-        `air-web-boot: decompressed wasm exceeds maxBytes (${decompressed.byteLength} > ${max}) for ${brUrl}`,
-        { url: brUrl, maxBytes: max, byteLength: decompressed.byteLength, cause: plainError },
-      );
-    }
-    assertWasmBytes(decompressed, brUrl, plainError);
-    return { bytes: decompressed, url: brUrl, source: 'br', compressedBytes: compressed.byteLength, decompressedBytes: decompressed.byteLength };
+    return fetchWasmBrFormat(brUrl, meta, max, (u, m) => fetchBytes(u, m), opts);
   }
 
   function fetchWasmTracked(url, meta) {
@@ -830,53 +770,35 @@ export async function fetchWasmWithLoader(url, meta, loader) {
   return fetchWasmWithLoaderImpl(url, meta, loader);
 }
 
-async function fetchWasmWithLoaderImpl(url, meta, loader) {
-  const opts = isObjectLike(meta) ? meta : {};
-  const host = isObjectLike(loader) ? loader : {};
-  const urlText = typeof url === 'string' ? url : safeString(url, '');
-  if (typeof url !== 'string' || urlText.length === 0) {
-    throw new AirWebBootError(
-      AIR_WEB_BOOT_ERROR.WASM_INVALID,
-      'air-web-boot: wasm URL must be a non-empty string',
-      { url: typeof url === 'string' ? url : null },
-    );
+function selectWasmBrFormat(urlText, meta, configOpts) {
+  if (isWasmBrUrl(urlText)) return true;
+  if (isObjectLike(meta)) {
+    if (safeGet(meta, 'preferBr') !== undefined) return safeGet(meta, 'preferBr') === true;
+    if (safeGet(meta, 'wasmBr') !== undefined) return safeGet(meta, 'wasmBr') === true;
   }
-  if (typeof safeGet(host, 'fetchBytes') !== 'function') {
-    throw new AirWebBootError(
-      AIR_WEB_BOOT_ERROR.WASM_FETCH_FAILED,
-      `air-web-boot: no fetchBytes loader available for wasm ${urlText}`,
-      { url: urlText },
-    );
+  if (isObjectLike(configOpts)) {
+    if (safeGet(configOpts, 'preferBr') !== undefined) return safeGet(configOpts, 'preferBr') === true;
+    if (safeGet(configOpts, 'wasmBr') !== undefined) return safeGet(configOpts, 'wasmBr') === true;
+    if (safeGet(configOpts, 'allowWasmBr') === true) return true;
   }
-  const isBr = isWasmBrUrl(urlText);
-  const plainUrl = isBr ? stripWasmBrSuffix(urlText) : urlText;
-  const max = positiveLimit(safeGet(opts, 'maxBytes')) ?? positiveLimit(safeGet(opts, 'maxWasmBytes'));
-  const brOptIn = isBr
-    || safeGet(opts, 'preferBr') === true
-    || safeGet(opts, 'wasmBr') === true
-    || typeof safeGet(opts, 'decompressBrotli') === 'function'
-    || typeof safeGet(opts, 'decompressBr') === 'function'
-    || typeof safeGet(opts, 'DecompressionStream') === 'function'
-    || (isObjectLike(safeGet(opts, 'env')) && typeof safeGet(safeGet(opts, 'env'), 'DecompressionStream') === 'function');
-  let plainError = null;
-  try {
-    const value = await host.fetchBytes(plainUrl, meta);
-    const bytes = await responseToBytes(value, plainUrl, null);
-    assertWithinByteLimit(bytes.byteLength, plainUrl, max);
-    assertWasmBytes(bytes, plainUrl);
-    return { bytes, url: plainUrl, source: isBr ? 'plain-after-br-url' : 'plain', compressedBytes: bytes.byteLength, decompressedBytes: bytes.byteLength };
-  } catch (err) {
-    plainError = err;
-  }
-  if (!brOptIn) throw wrapPlainWasmError(plainError, plainUrl);
-  const brUrl = wasmBrUrl(plainUrl);
-  if (!brUrl) throw wrapPlainWasmError(plainError, plainUrl);
+  return false;
+}
+
+async function fetchWasmBrFormat(brUrl, meta, max, fetchBytesFn, opts) {
   let compressed;
   try {
-    const value = await host.fetchBytes(brUrl, meta);
+    const value = await fetchBytesFn(brUrl, meta);
     compressed = await responseToBytes(value, brUrl, null);
     assertWithinByteLimit(compressed.byteLength, brUrl, max);
   } catch (err) {
+    if (err instanceof AirWebBootError && err.code === AIR_WEB_BOOT_ERROR.WASM_TOO_LARGE) throw err;
+    if (err && err.code === 'RESOURCE_TOO_LARGE') {
+      throw new AirWebBootError(
+        AIR_WEB_BOOT_ERROR.WASM_TOO_LARGE,
+        `air-web-boot: wasm brotli payload exceeds maxBytes for ${brUrl}`,
+        { url: brUrl, maxBytes: max, byteLength: err.byteLength, cause: err },
+      );
+    }
     throw new AirWebBootError(
       AIR_WEB_BOOT_ERROR.WASM_FETCH_FAILED,
       `air-web-boot: failed to fetch wasm brotli variant from ${brUrl}: ${safeString(safeGet(err, 'message'), 'unknown error')}`,
@@ -906,11 +828,54 @@ async function fetchWasmWithLoaderImpl(url, meta, loader) {
     throw new AirWebBootError(
       AIR_WEB_BOOT_ERROR.WASM_TOO_LARGE,
       `air-web-boot: decompressed wasm exceeds maxBytes (${decompressed.byteLength} > ${max}) for ${brUrl}`,
-      { url: brUrl, maxBytes: max, byteLength: decompressed.byteLength, cause: plainError },
+      { url: brUrl, maxBytes: max, byteLength: decompressed.byteLength },
     );
   }
-  assertWasmBytes(decompressed, brUrl, plainError);
+  assertWasmBytes(decompressed, brUrl);
   return { bytes: decompressed, url: brUrl, source: 'br', compressedBytes: compressed.byteLength, decompressedBytes: decompressed.byteLength };
+}
+
+async function fetchWasmWithLoaderImpl(url, meta, loader) {
+  const opts = isObjectLike(meta) ? meta : {};
+  const host = isObjectLike(loader) ? loader : {};
+  const urlText = typeof url === 'string' ? url : safeString(url, '');
+  if (typeof url !== 'string' || urlText.length === 0) {
+    throw new AirWebBootError(
+      AIR_WEB_BOOT_ERROR.WASM_INVALID,
+      'air-web-boot: wasm URL must be a non-empty string',
+      { url: typeof url === 'string' ? url : null },
+    );
+  }
+  if (typeof safeGet(host, 'fetchBytes') !== 'function') {
+    throw new AirWebBootError(
+      AIR_WEB_BOOT_ERROR.WASM_FETCH_FAILED,
+      `air-web-boot: no fetchBytes loader available for wasm ${urlText}`,
+      { url: urlText },
+    );
+  }
+  const max = positiveLimit(safeGet(opts, 'maxBytes')) ?? positiveLimit(safeGet(opts, 'maxWasmBytes'));
+  const selectBr = selectWasmBrFormat(urlText, opts, isObjectLike(host) ? host : null);
+  if (!selectBr) {
+    const plainUrl = isWasmBrUrl(urlText) ? stripWasmBrSuffix(urlText) : urlText;
+    try {
+      const value = await host.fetchBytes(plainUrl, meta);
+      const bytes = await responseToBytes(value, plainUrl, null);
+      assertWithinByteLimit(bytes.byteLength, plainUrl, max);
+      assertWasmBytes(bytes, plainUrl);
+      return { bytes, url: plainUrl, source: 'plain', compressedBytes: bytes.byteLength, decompressedBytes: bytes.byteLength };
+    } catch (err) {
+      throw wrapPlainWasmError(err, plainUrl);
+    }
+  }
+  const brUrl = isWasmBrUrl(urlText) ? urlText : wasmBrUrl(urlText);
+  if (!brUrl) {
+    throw new AirWebBootError(
+      AIR_WEB_BOOT_ERROR.WASM_INVALID,
+      `air-web-boot: cannot derive .wasm.br URL from ${urlText}`,
+      { url: urlText },
+    );
+  }
+  return fetchWasmBrFormat(brUrl, meta, max, (u, m) => host.fetchBytes(u, m), opts);
 }
 
 export function createWasmLoader(config) {
@@ -918,7 +883,7 @@ export function createWasmLoader(config) {
   return {
     fetchWasm(url, meta) {
       const merged = { ...opts, ...(isObjectLike(meta) ? meta : {}) };
-      return fetchWasmWithLoaderImpl(url, merged, opts);
+      return fetchWasmWithLoaderImpl(url, merged, { ...opts, ...merged });
     },
   };
 }
@@ -948,17 +913,16 @@ export function resolveCoreWasmUrlCandidates(baseUrl, override, envHref = null) 
     if (typeof value === 'string' && value.length > 0 && !urls.includes(value)) urls.push(value);
   };
   for (const base of bases) {
+    if (typeof URL !== 'function') {
+      throw makeResourceError('RESOURCE_URL_INVALID', 'URL constructor is unavailable', { url: base });
+    }
     try {
-      if (typeof URL === 'function') {
-        if (!custom && /^[a-z][a-z0-9+.-]*:/i.test(base)) {
-          push(new URL(CORE_WASM_ROOT_PATH, base).href);
-        }
-        push(new URL(rel, base).href);
+      if (!custom && /^[a-z][a-z0-9+.-]*:/i.test(base)) {
+        push(new URL(CORE_WASM_ROOT_PATH, base).href);
       }
-    } catch (_coreUrlError) {
-      const trimmed = base.split('#')[0].split('?')[0];
-      const slash = trimmed.lastIndexOf('/');
-      push(slash >= 0 ? `${trimmed.slice(0, slash + 1)}${rel}` : rel);
+      push(new URL(rel, base).href);
+    } catch (err) {
+      throw makeResourceError('RESOURCE_URL_INVALID', `invalid base URL for wasm resolution: ${base}`, { url: base, cause: err });
     }
   }
   if (!custom) push(CORE_WASM_ROOT_PATH);
@@ -1107,7 +1071,7 @@ function decodeCssEscapes(text) {
  * malformed or hostile input (returns [] instead).
  */
 export function parseFontFamilyList(value) {
-  try {
+  {
     if (Array.isArray(value)) {
       const out = [];
       for (const item of value) {
@@ -1159,8 +1123,6 @@ export function parseFontFamilyList(value) {
       if (s[i] === ',') i += 1;
     }
     return out;
-  } catch {
-    return [];
   }
 }
 
@@ -1185,13 +1147,9 @@ function normalizeFamilySet(spec) {
       }
     }
   };
-  try {
-    if (typeof spec === 'string') add(spec);
-    else if (Array.isArray(spec)) for (const item of spec) add(typeof item === 'string' ? item : safeString(safeGet(item, 'family'), ''));
-    else if (spec && typeof spec.forEach === 'function') spec.forEach((item) => add(typeof item === 'string' ? item : ''));
-  } catch {
-    // Partial collection is fine; never throw on hostile iterables.
-  }
+  if (typeof spec === 'string') add(spec);
+  else if (Array.isArray(spec)) for (const item of spec) add(typeof item === 'string' ? item : safeString(safeGet(item, 'family'), ''));
+  else if (spec && typeof spec.forEach === 'function') spec.forEach((item) => add(typeof item === 'string' ? item : ''));
   return set;
 }
 
@@ -1229,10 +1187,8 @@ function inlineStyleFontFamily(el) {
     if (typeof direct === 'string' && direct.trim() !== '') return direct;
     const getProp = safeGet(style, 'getPropertyValue');
     if (typeof getProp === 'function') {
-      try {
-        const val = getProp.call(style, 'font-family');
-        if (typeof val === 'string' && val.trim() !== '') return val;
-      } catch { /* ignore */ }
+      const val = getProp.call(style, 'font-family');
+      if (typeof val === 'string' && val.trim() !== '') return val;
     }
   }
   const styleAttr = attrOf(el, 'style');
@@ -1258,10 +1214,8 @@ function familiesFromStyleObject(style, sideTables) {
     const table = safeGet(sideTables, 'fontFamilies') || safeGet(sideTables, 'fontFamily');
     if (typeof ref === 'number' && ref >= 0 && table) {
       let v;
-      try {
-        if (typeof table.get === 'function') v = table.get(ref);
-        else v = table[ref];
-      } catch { v = undefined; }
+      if (typeof table.get === 'function') v = table.get(ref);
+      else v = table[ref];
       if (typeof v === 'string') out.push(...parseFontFamilyList(v));
     }
   }
@@ -1304,7 +1258,7 @@ export function collectUsedFontFamilies(docOrRoot, options = {}) {
           for (const n of familiesFromStyleObject(styleObj, sideTables)) pushName(n);
         };
         if (resolveStyleFn) {
-          try { pushStyle(resolveStyleFn(el)); } catch { /* ignore */ }
+          pushStyle(resolveStyleFn(el));
         }
         pushStyle(safeGet(el, 'styleRecord'));
         pushSpec(inlineStyleFontFamily(el));
@@ -1312,11 +1266,9 @@ export function collectUsedFontFamilies(docOrRoot, options = {}) {
         pushSpec(attrOf(el, 'fontFamily'));
         const custom = safeGet(opts, 'resolveFontFamily');
         if (typeof custom === 'function') {
-          try {
-            const val = custom(el);
-            if (Array.isArray(val)) for (const n of val) pushName(n);
-            else pushSpec(val);
-          } catch { /* ignore */ }
+          const val = custom(el);
+          if (Array.isArray(val)) for (const n of val) pushName(n);
+          else pushSpec(val);
         }
         if (isText || !includeElements) break;
       }
@@ -1325,26 +1277,22 @@ export function collectUsedFontFamilies(docOrRoot, options = {}) {
     }
   };
 
-  try {
-    const root = safeGet(docOrRoot, 'documentElement') || docOrRoot;
-    if (!root || typeof root !== 'object') return ordered;
-    walkDocumentOrder(root, (node) => {
-      const nodeType = safeGet(node, 'nodeType');
-      if (nodeType === 3) {
-        const text = safeGet(node, 'textContent') ?? safeGet(node, 'nodeValue');
-        if (typeof text === 'string' && text.trim() !== '') inspectNode(node, true);
-        return true;
-      }
-      if (nodeType === 1) {
-        const tag = tagLowerOf(node);
-        if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template') return false;
-        if (includeElements) inspectNode(node, false);
-      }
+  const root = safeGet(docOrRoot, 'documentElement') || docOrRoot;
+  if (!root || typeof root !== 'object') return ordered;
+  walkDocumentOrder(root, (node) => {
+    const nodeType = safeGet(node, 'nodeType');
+    if (nodeType === 3) {
+      const text = safeGet(node, 'textContent') ?? safeGet(node, 'nodeValue');
+      if (typeof text === 'string' && text.trim() !== '') inspectNode(node, true);
       return true;
-    });
-  } catch {
-    // Never throw on hostile trees.
-  }
+    }
+    if (nodeType === 1) {
+      const tag = tagLowerOf(node);
+      if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template') return false;
+      if (includeElements) inspectNode(node, false);
+    }
+    return true;
+  });
   return ordered;
 }
 
@@ -1488,11 +1436,11 @@ function resolveFontUrl(rawUrl, baseUrl) {
   if (!rewritten.startsWith('/') && !rewritten.startsWith('//') && !URL_SCHEME_RE.test(rewritten) && /[/\\]/.test(rewritten) === false && /\.(ttf|otf|ttc|woff2?)(?:[?#]|$)/i.test(rewritten)) {
     rewritten = `/fonts/${rewritten}`;
   }
-  try {
-    return resolveUrl(rewritten, base) || target;
-  } catch {
-    return target;
+  const resolved = resolveUrl(rewritten, base);
+  if (typeof resolved !== 'string' || resolved.length === 0) {
+    throw makeResourceError('RESOURCE_URL_INVALID', `cannot resolve font URL ${target} against ${base}`, { url: target });
   }
+  return resolved;
 }
 
 /**
@@ -1587,10 +1535,11 @@ export function filterFontFaceDescriptors(entries, options = {}) {
     else if (familySet && familySet.size === 0 && skipFlag) keep = false;
     if (keep && filterSet) keep = filterSet.has(key);
     if (keep && filterRe) {
-      try { filterRe.lastIndex = 0; keep = filterRe.test(family) || filterRe.test(safeString(fontUrlFromEntry(entry), '')); } catch { keep = false; }
+      filterRe.lastIndex = 0;
+      keep = filterRe.test(family) || filterRe.test(safeString(fontUrlFromEntry(entry), ''));
     }
     if (keep && filterFn) {
-      try { keep = Boolean(filterFn(entry, i)); } catch { keep = false; }
+      keep = Boolean(filterFn(entry, i));
     }
     if (keep) out.push(entry);
   }
@@ -1613,7 +1562,7 @@ function envFetchGetter(env) {
   let fn = boundEnvFetchByEnv.get(env);
   if (!fn) {
     fn = (url) => safeGet(env, 'fetch').call(env, url);
-    try { boundEnvFetchByEnv.set(env, fn); } catch { /* ignore */ }
+    boundEnvFetchByEnv.set(env, fn);
   }
   return fn;
 }
@@ -1652,9 +1601,7 @@ function attachBatchMetadata(array, meta) {
     manifestUrl: meta.manifestUrl || null,
   };
   for (const [key, value] of Object.entries(props)) {
-    try {
-      Object.defineProperty(array, key, { value, enumerable: false, configurable: true, writable: true });
-    } catch { /* ignore */ }
+    Object.defineProperty(array, key, { value, enumerable: false, configurable: true, writable: true });
   }
   return array;
 }
@@ -1736,18 +1683,17 @@ const HOST_GLOBAL = resolveHostGlobal();
 // clock could stall while media is gated, defeating the bound exactly when
 // needed. A host without timers simply gets no timeout bound.
 function scheduleBoundTimer(callback, timeoutMs) {
-  try {
-    const timer = HOST_GLOBAL.setTimeout(callback, timeoutMs);
-    if (timer && typeof timer.unref === 'function') timer.unref();
-    return timer;
-  } catch {
-    return null;
+  if (!HOST_GLOBAL || typeof HOST_GLOBAL.setTimeout !== 'function') {
+    throw makeResourceError('RESOURCE_TIMEOUT_UNAVAILABLE', 'host setTimeout is unavailable for resource readiness bound');
   }
+  const timer = HOST_GLOBAL.setTimeout(callback, timeoutMs);
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  return timer;
 }
 
 function cancelBoundTimer(timer) {
   if (timer === null || timer === undefined) return;
-  try { HOST_GLOBAL.clearTimeout(timer); } catch { /* ignore */ }
+  if (HOST_GLOBAL && typeof HOST_GLOBAL.clearTimeout === 'function') HOST_GLOBAL.clearTimeout(timer);
 }
 
 function batchTimeoutMs(opts) {
@@ -1809,13 +1755,21 @@ async function fetchFontBytesShared(url, meta, opts, dedupState) {
   // cannot impose its stricter limit on the rest of the dedup group.
   const pending = Promise.resolve().then(async () => {
     let value;
-    if (fetchBytesFn) {
-      value = await fetchBytesFn(url, meta);
-    } else if (fetchFn) {
-      value = await fetchFn(url);
-    } else if (fetchTextFn) {
-      value = await fetchTextFn(url);
-    } else {
+    try {
+      if (fetchBytesFn) {
+        value = await fetchBytesFn(url, meta);
+      } else if (fetchFn) {
+        value = await fetchFn(url);
+      } else if (fetchTextFn) {
+        value = await fetchTextFn(url);
+      } else {
+        throw makeResourceError('RESOURCE_FETCH_FAILED', `no fetch loader available for ${url}`, { url });
+      }
+    } catch (err) {
+      if (err && err.code === 'RESOURCE_FETCH_FAILED' && err.url) throw err;
+      throw makeResourceError('RESOURCE_FETCH_FAILED', `resource fetch failed for ${url}: ${safeString(safeGet(err, 'message'), 'unknown error')}`, { url, cause: err });
+    }
+    if (false) {
       throw makeResourceError('RESOURCE_FETCH_FAILED', `no fetch loader available for ${url}`, { url });
     }
     if (typeof value === 'string') {
@@ -1885,7 +1839,6 @@ export async function loadFontFaces(source, options = undefined) {
   const concurrency = Number.isFinite(concurrencyRaw) && concurrencyRaw >= 1
     ? Math.min(Math.floor(concurrencyRaw), 128)
     : DEFAULT_RESOURCE_CONCURRENCY;
-  const requiredAll = safeGet(opts, 'required') === true || safeGet(opts, 'failClosed') === true;
   const baseUrl = safeGet(opts, 'baseUrl');
   const dedupState = { bytePromises: new Map() };
   const skipped = [];
@@ -1893,12 +1846,12 @@ export async function loadFontFaces(source, options = undefined) {
 
   let manifestUrl = null;
   let entries = [];
-  let manifestEnabled = true;
+  const manifestEnabled = true;
 
   if (typeof sourceSpec === 'string') {
     manifestUrl = sourceSpec.trim();
     if (typeof baseUrl === 'string' && baseUrl.trim() !== '') {
-      try { manifestUrl = resolveUrl(manifestUrl, baseUrl.trim()); } catch { /* keep raw */ }
+      manifestUrl = resolveFontUrl(manifestUrl, baseUrl.trim());
     }
     try {
       const rawFetch = typeof safeGet(opts, 'fetch') === 'function'
@@ -1913,6 +1866,9 @@ export async function loadFontFaces(source, options = undefined) {
         text = await fetchTextFn(manifestUrl);
       } else {
         const res = rawFetch ? await rawFetch(manifestUrl) : (fetchBytesFn ? await fetchBytesFn(manifestUrl) : null);
+        if (res === null || res === undefined) {
+          throw makeResourceError('RESOURCE_FETCH_FAILED', `no manifest fetcher available for ${manifestUrl}`, { url: manifestUrl });
+        }
         if (isResponseLike(res)) {
           const failure = responseFailure(res, manifestUrl);
           if (failure) throw failure;
@@ -1933,11 +1889,12 @@ export async function loadFontFaces(source, options = undefined) {
       else if (parsed && Array.isArray(parsed.faces)) entries = parsed.faces;
       else throw new Error('font manifest has no fonts array');
     } catch (err) {
-      if (requiredAll) throw err;
-      skipped.push({ index: -1, reason: 'manifest-failed', error: err, message: safeString(safeGet(err, 'message'), '') });
-      errors.push(err);
-      manifestEnabled = false;
-      return attachBatchMetadata([], { skipped, errors, failed: 1, requested: 0, enabled: false, manifestUrl });
+      if (err && err.code && err.url) throw err;
+      throw makeResourceError(
+        err && err.code === 'RESOURCE_FETCH_FAILED' ? err.code : (err instanceof SyntaxError ? 'RESOURCE_INVALID_PAYLOAD' : 'RESOURCE_FETCH_FAILED'),
+        `font manifest load failed for ${manifestUrl}: ${safeString(safeGet(err, 'message'), 'unknown error')}`,
+        { url: manifestUrl, cause: err },
+      );
     }
   } else if (Array.isArray(sourceSpec)) {
     entries = sourceSpec;
@@ -1985,7 +1942,6 @@ export async function loadFontFaces(source, options = undefined) {
 
   const loadedByIndex = new Map();
   const skippedLocal = [];
-  const errorsLocal = [];
   const bytesPerUrl = new Map();
   const fetchedUrls = new Set();
 
@@ -1993,13 +1949,11 @@ export async function loadFontFaces(source, options = undefined) {
     const { entry, index } = pair;
     const position = index;
     const family = faceFamilyOf(entry);
-    const required = requiredAll || safeGet(entry, 'required') === true;
-    const failOne = (err, reason) => {
-      if (required) throw err;
-      skippedLocal.push({ index, family: family || null, reason, error: err, message: safeString(safeGet(err, 'message'), '') });
-      errorsLocal.push(err);
-      return null;
+    const failOne = (err) => {
+      if (err && !err.url && resolvedUrlForError) err.url = resolvedUrlForError;
+      throw err;
     };
+    const resolvedUrlForError = entry && typeof entry === 'object' ? (fontUrlFromEntry(entry) || null) : null;
 
     if (!entry || typeof entry !== 'object') {
       return failOne(makeResourceError('RESOURCE_INVALID_PAYLOAD', `invalid font face descriptor at index ${position}`), 'invalid-entry');
@@ -2027,7 +1981,8 @@ export async function loadFontFaces(source, options = undefined) {
         if (fetched.error) throw fetched.error;
         bytes = fetched.value;
       } catch (err) {
-        return failOne(err, safeGet(err, 'code') === 'RESOURCE_TOO_LARGE' ? 'too-large' : 'fetch-failed');
+        if (err && !err.url) err.url = resolvedUrl;
+        throw err;
       }
       if (!bytesPerUrl.has(resolvedUrl)) bytesPerUrl.set(resolvedUrl, bytes.byteLength);
       fetchedUrls.add(resolvedUrl);
@@ -2082,20 +2037,10 @@ export async function loadFontFaces(source, options = undefined) {
 export const loadFontFaceManifest = loadFontFaces;
 
 /**
- * Load image (or generic binary) URLs with bounded concurrency, per-URL dedup
- * and optional per-item failure isolation. Returns an Array of
- * `{ url, bytes, ok: true, index }` in input order (failures omitted unless
- * `options.settle === true`, which emits `{ url, ok: false, error, index }`);
- * throws on failure when `options.required === true`,
- * `options.failClosed === true`, a source item is `required: true`, or
- * `options.settle === false`.
- *
- * Relative URLs resolve against `options.baseUrl` (M1291); without a base
- * they stay verbatim. `options.timeoutMs` (alias `readyTimeoutMs`) races
- * each item and, on expiry, fails that item open (`RESOURCE_TIMEOUT`) into
- * the usual per-item result instead of hanging readiness forever;
- * `required` items still throw. An abandoned fetch may settle later without
- * unhandled rejection (its bytes are not delivered).
+ * Load image (or generic binary) URLs with bounded concurrency and per-URL dedup.
+ * Every item must succeed: any fetch, timeout or size failure rejects with a typed
+ * error carrying `code`/`url`/`cause` (ADR-037, zero fault tolerance).
+ * Relative URLs resolve against `options.baseUrl`; without a base they stay verbatim.
  */
 export async function loadImageBatch(sources, options = {}) {
   const opts = isObjectLike(options) ? options : {};
@@ -2104,30 +2049,24 @@ export async function loadImageBatch(sources, options = {}) {
   const concurrency = Number.isFinite(concurrencyRaw) && concurrencyRaw >= 1
     ? Math.min(Math.floor(concurrencyRaw), 128)
     : DEFAULT_RESOURCE_CONCURRENCY;
-  const requiredAll = safeGet(opts, 'required') === true || safeGet(opts, 'failClosed') === true;
   const baseUrl = safeGet(opts, 'baseUrl');
   const dedupState = { bytePromises: new Map() };
-  const results = new Array(list.length);
-  await mapWithConcurrency(list.map((src, index) => ({ src, index })), async ({ src, index }) => {
+  const results = await mapWithConcurrency(list.map((src, index) => ({ src, index })), async ({ src, index }) => {
     const rawUrl = typeof src === 'string' ? src : fontUrlFromEntry(src);
     const url = rawUrl ? resolveFontUrl(rawUrl, baseUrl) : null;
+    if (!url) throw makeResourceError('RESOURCE_INVALID_PAYLOAD', `image source at index ${index} has no URL`, { url: null });
     try {
-      if (!url) throw makeResourceError('RESOURCE_INVALID_PAYLOAD', `image source at index ${index} has no URL`);
       const timeoutMs = batchTimeoutMs(opts);
       const fetched = timeoutMs !== null
         ? await raceWithTimeout(fetchFontBytesShared(url, src, opts, dedupState), timeoutMs, url)
         : { timedOut: false, value: await fetchFontBytesShared(url, src, opts, dedupState) };
-      if (fetched.timedOut) throw fetched.error;
-      if (fetched.error) throw fetched.error;
-      results[index] = { url, src, index, ok: true, bytes: new Uint8Array(fetched.value) };
+      if (fetched.timedOut || fetched.error) throw fetched.error;
+      return { url, src, index, ok: true, bytes: new Uint8Array(fetched.value) };
     } catch (err) {
-      const itemRequired = requiredAll || (src && typeof src === 'object' && safeGet(src, 'required') === true);
-      if (itemRequired || safeGet(opts, 'settle') === false) throw err;
-      results[index] = { url, src, index, ok: false, error: err };
+      if (err && !err.url) err.url = url;
+      throw err;
     }
-    return results[index];
   }, { concurrency, required: true });
-  if (safeGet(opts, 'settle') !== true) return results.filter((r) => r && r.ok);
   return results;
 }
 
@@ -2379,65 +2318,46 @@ export function listCanvasElements(doc) {
   if (!doc || typeof doc !== 'object') return [];
   const root = doc.documentElement || doc;
   if (root && root.childNodes && typeof root.childNodes.length === 'number') {
-    try {
-      const out = [];
-      const stack = [root];
-      while (stack.length > 0) {
-        const node = stack.pop();
-        if (!node || typeof node !== 'object') continue;
-        if (isCanvasElementNode(node)) out.push(node);
-        if (node !== root && node.nodeType === 1 && tagLowerOf(node) === 'template') continue;
-        const kids = node.childNodes;
-        if (kids && typeof kids.length === 'number') {
-          for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
-        }
+    const out = [];
+    const stack = [root];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (isCanvasElementNode(node)) out.push(node);
+      if (node !== root && node.nodeType === 1 && tagLowerOf(node) === 'template') continue;
+      const kids = node.childNodes;
+      if (kids && typeof kids.length === 'number') {
+        for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
       }
-      return out;
-    } catch {
-      // Fall through to querySelectorAll below.
     }
+    return out;
   }
   if (typeof doc.querySelectorAll !== 'function') return [];
-  try {
-    return Array.from(doc.querySelectorAll('canvas') || []);
-  } catch {
-    return [];
-  }
+  return Array.from(doc.querySelectorAll('canvas') || []);
 }
 
 export function isNodeConnected(node, doc) {
   if (!node || typeof node !== 'object' || !doc) return false;
-  try {
-    let cur = node;
-    let guard = 0;
-    while (cur && guard < 10000) {
-      if (cur === doc) return true;
-      cur = cur.parentNode;
-      guard += 1;
-    }
-  } catch {
-    // Fall through to standard isConnected inspection.
+  let cur = node;
+  let guard = 0;
+  while (cur && guard < 10000) {
+    if (cur === doc) return true;
+    cur = cur.parentNode;
+    guard += 1;
   }
-  let connectedFlag = false;
-  try { connectedFlag = node.isConnected === true; } catch { connectedFlag = false; }
-  if (!connectedFlag) return false;
-  let owner = null;
-  try { owner = node.ownerDocument; } catch { owner = null; }
+  if (node.isConnected !== true) return false;
+  const owner = node.ownerDocument;
   if (owner !== null && owner !== undefined) return owner === doc;
-  try {
-    let root = node;
-    let guard = 0;
-    while (root.parentNode && guard < 10000) {
-      root = root.parentNode;
-      guard += 1;
-    }
-    if (root !== node) {
-      if (root === doc) return true;
-      if (root.nodeType === 9) return false;
-      if (root.host && typeof root.host === 'object') return isNodeConnected(root.host, doc);
-    }
-  } catch {
-    // Ignore malformed parent chains and defer to isConnected.
+  let root = node;
+  guard = 0;
+  while (root.parentNode && guard < 10000) {
+    root = root.parentNode;
+    guard += 1;
+  }
+  if (root !== node) {
+    if (root === doc) return true;
+    if (root.nodeType === 9) return false;
+    if (root.host && typeof root.host === 'object') return isNodeConnected(root.host, doc);
   }
   return true;
 }
@@ -2448,41 +2368,18 @@ function mainCanvasStructuralRevision(doc) {
   state = { rev: 0 };
   if (typeof doc._recordDirty === 'function') {
     const original = doc._recordDirty;
-    try {
-      Object.defineProperty(doc, '_recordDirty', {
-        configurable: true,
-        writable: true,
-        enumerable: false,
-        value(node, mask) {
-          const m = typeof mask === 'number' ? mask : 0;
-          if ((m & CANVAS_STRUCTURAL_DIRTY_MASK) !== 0) state.rev += 1;
-          return original.call(this, node, mask);
-        },
-      });
-      mainCanvasRevisionState.set(doc, state);
-      return state.rev;
-    } catch {
-      // Try onDirtyBatch below when defineProperty is rejected.
-    }
-  }
-  if (typeof doc.onDirtyBatch === 'function') {
-    try {
-      doc.onDirtyBatch((records) => {
-        if (!Array.isArray(records)) return;
-        for (let i = 0; i < records.length; i += 1) {
-          const r = records[i];
-          const m = r && typeof r.mask === 'number' ? r.mask : 0;
-          if ((m & CANVAS_STRUCTURAL_DIRTY_MASK) !== 0) {
-            state.rev += 1;
-            break;
-          }
-        }
-      });
-      mainCanvasRevisionState.set(doc, state);
-      return state.rev;
-    } catch {
-      // Untrackable document: do not cache across calls.
-    }
+    Object.defineProperty(doc, '_recordDirty', {
+      configurable: true,
+      writable: true,
+      enumerable: false,
+      value(node, mask) {
+        const m = typeof mask === 'number' ? mask : 0;
+        if ((m & CANVAS_STRUCTURAL_DIRTY_MASK) !== 0) state.rev += 1;
+        return original.call(this, node, mask);
+      },
+    });
+    mainCanvasRevisionState.set(doc, state);
+    return state.rev;
   }
   return -1;
 }
@@ -2494,24 +2391,16 @@ function mainCanvasStructuralRevision(doc) {
 export function findMainCanvas(doc, options = {}) {
   if (!doc) return null;
   if (typeof options.findMainCanvas === 'function') {
-    try {
-      const custom = options.findMainCanvas(doc);
-      if (custom && typeof custom === 'object') return custom;
-    } catch {
-      return null;
-    }
+    const custom = options.findMainCanvas(doc);
+    if (custom && typeof custom === 'object') return custom;
   }
   if (typeof options.canvasId === 'string' && options.canvasId.length > 0) {
     const byId = typeof doc.getElementById === 'function' ? doc.getElementById(options.canvasId) : null;
     if (byId && tagLowerOf(byId) === 'canvas') return byId;
   }
   if (typeof options.canvasSelector === 'string' && options.canvasSelector.length > 0) {
-    try {
-      const found = doc.querySelector(options.canvasSelector);
-      if (found && tagLowerOf(found) === 'canvas') return found;
-    } catch {
-      // Ignore invalid selectors and fall through to the first canvas.
-    }
+    const found = doc.querySelector(options.canvasSelector);
+    return found && tagLowerOf(found) === 'canvas' ? found : null;
   }
   const hasCustomFallbackOptions =
     (typeof options.findMainCanvas === 'function')
