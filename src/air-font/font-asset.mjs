@@ -651,11 +651,12 @@ function assertSection(offset, need, limit, label) {
 }
 
 function readIntervals(dv, offset, count, label, rejectAdjacent = false) {
-  const intervals = [];
+  const intervals = new Array(count);
   let prevEnd = -1;
+  let o = offset;
   for (let i = 0; i < count; i += 1) {
-    const start = dv.getUint32(offset + i * 8, true);
-    const end = dv.getUint32(offset + i * 8 + 4, true);
+    const start = dv.getUint32(o, true);
+    const end = dv.getUint32(o + 4, true);
     if (start > MAX_CODE_POINT || end > MAX_CODE_POINT) {
       throw new RangeError(`${label}[${i}]: code point out of range (${start}..${end})`);
     }
@@ -669,8 +670,9 @@ function readIntervals(dv, offset, count, label, rejectAdjacent = false) {
     if (start <= SURROGATE_END && end >= SURROGATE_START) {
       throw new RangeError(`${label}[${i}]: range intersects surrogates U+D800..U+DFFF`);
     }
-    intervals.push({ start, end });
+    intervals[i] = { start, end };
     prevEnd = end;
+    o += FONT_ASSET_INTERVAL_BYTES;
   }
   return intervals;
 }
@@ -779,8 +781,9 @@ function decodeFontAssetV1(bytes, dv) {
 
   const codePoints = new Array(advanceCount);
   let prevCp = -1;
+  let cpOffset = codepointsOffset;
   for (let i = 0; i < advanceCount; i += 1) {
-    const cp = dv.getUint32(codepointsOffset + i * 4, true);
+    const cp = dv.getUint32(cpOffset, true);
     if (cp > MAX_CODE_POINT) throw new RangeError(`codePoints[${i}] out of range: ${cp}`);
     if (cp >= SURROGATE_START && cp <= SURROGATE_END) {
       throw new RangeError(`codePoints[${i}]: surrogate U+${cp.toString(16).toUpperCase()}`);
@@ -788,23 +791,30 @@ function decodeFontAssetV1(bytes, dv) {
     if (cp <= prevCp) throw new RangeError(`codePoints[${i}] must be strictly ascending (${cp} <= ${prevCp})`);
     codePoints[i] = cp;
     prevCp = cp;
+    cpOffset += 4;
   }
   const advances = new Array(advanceCount);
+  let advOffset = advancesOffset;
   for (let i = 0; i < advanceCount; i += 1) {
-    const adv = readF32Finite(dv, advancesOffset + i * 4, `advances[${i}]`);
+    const advRaw = dv.getFloat32(advOffset, true);
+    if (!Number.isFinite(advRaw)) throw new RangeError(`advances[${i}] must be finite, got ${advRaw}`);
+    const adv = advRaw === 0 ? 0 : advRaw;
     if (adv < 0) throw new RangeError(`advances[${i}] must be >= 0, got ${adv}`);
     advances[i] = adv;
+    advOffset += 4;
   }
 
-  const kernPairs = [];
+  const kernPairs = new Array(kernCount);
   let prevLeft = -1;
   let prevRight = -1;
+  let kernPos = kernOffset;
   for (let i = 0; i < kernCount; i += 1) {
-    const off = kernOffset + i * FONT_ASSET_KERN_RECORD_BYTES;
-    const left = dv.getUint32(off, true);
-    const right = dv.getUint32(off + 4, true);
-    const value = readF32Finite(dv, off + 8, `kern[${i}].value`);
-    const reserved = dv.getUint32(off + 12, true);
+    const left = dv.getUint32(kernPos, true);
+    const right = dv.getUint32(kernPos + 4, true);
+    const valueRaw = dv.getFloat32(kernPos + 8, true);
+    if (!Number.isFinite(valueRaw)) throw new RangeError(`kern[${i}].value must be finite, got ${valueRaw}`);
+    const value = valueRaw === 0 ? 0 : valueRaw;
+    const reserved = dv.getUint32(kernPos + 12, true);
     if (reserved !== 0) throw new RangeError(`kern[${i}].reserved must be 0, got ${reserved}`);
     if (left > MAX_CODE_POINT || right > MAX_CODE_POINT) {
       throw new RangeError(`kern[${i}] code point out of range (${left}, ${right})`);
@@ -813,9 +823,10 @@ function decodeFontAssetV1(bytes, dv) {
     if (left < prevLeft || (left === prevLeft && right <= prevRight)) {
       throw new RangeError(`kern[${i}] pairs must be sorted strictly by (left, right)`);
     }
-    kernPairs.push({ left, right, value });
+    kernPairs[i] = { left, right, value };
     prevLeft = left;
     prevRight = right;
+    kernPos += FONT_ASSET_KERN_RECORD_BYTES;
   }
 
   const coverageIntervals = readIntervals(dv, coverageOffset, coverageCount, 'coverageIntervals');
@@ -963,8 +974,9 @@ function decodeFontAssetV2(bytes, dv) {
 
   const codePoints = new Array(advanceCount);
   let prevCp = -1;
+  let cpOffset = codepointsOffset;
   for (let i = 0; i < advanceCount; i += 1) {
-    const cp = dv.getUint32(codepointsOffset + i * 4, true);
+    const cp = dv.getUint32(cpOffset, true);
     if (cp > MAX_CODE_POINT) throw new RangeError(`FAF1 v2 codePoints[${i}] out of range: ${cp}`);
     if (cp >= SURROGATE_START && cp <= SURROGATE_END) {
       throw new RangeError(`FAF1 v2 codePoints[${i}]: surrogate U+${cp.toString(16).toUpperCase()}`);
@@ -974,26 +986,51 @@ function decodeFontAssetV2(bytes, dv) {
     }
     codePoints[i] = cp;
     prevCp = cp;
+    cpOffset += 4;
   }
   const advancesUnits = new Array(advanceCount);
   const advances = new Array(advanceCount);
+  const f32FontSizePx = Math.fround(fontSizePx);
+  const f32UnitsPerEm = Math.fround(unitsPerEm);
+  let advOffset = advancesOffset;
   for (let i = 0; i < advanceCount; i += 1) {
-    const units = readCanonicalF32(dv, advancesOffset + i * 4, `FAF1 v2 advancesUnits[${i}]`);
+    if (dv.getUint32(advOffset, true) === 0x80000000) {
+      throw new RangeError(`FAF1 v2 advancesUnits[${i}] uses non-canonical negative zero`);
+    }
+    const units = dv.getFloat32(advOffset, true);
+    if (!Number.isFinite(units)) {
+      throw new RangeError(`FAF1 v2 advancesUnits[${i}] must be finite, got ${units}`);
+    }
     if (units < 0) throw new RangeError(`FAF1 v2 advancesUnits[${i}] must be >= 0, got ${units}`);
     advancesUnits[i] = units;
-    advances[i] = f32UnitsToPx(units, fontSizePx, unitsPerEm, `FAF1 v2 advances[${i}]`);
+    const scaled = Math.fround(units * f32FontSizePx);
+    const px = Math.fround(scaled / f32UnitsPerEm);
+    if (!Number.isFinite(px)) {
+      throw new RangeError(
+        `FAF1 v2 advances[${i}] overflows f32 when scaled to px (units ${units}, fontSizePx ${fontSizePx}, unitsPerEm ${unitsPerEm})`,
+      );
+    }
+    advances[i] = px === 0 ? 0 : px;
+    advOffset += 4;
   }
 
-  const kernPairsUnits = [];
-  const kernPairs = [];
+  const kernPairsUnits = new Array(kernCount);
+  const kernPairs = new Array(kernCount);
   let prevLeft = -1;
   let prevRight = -1;
+  let kernPos = kernOffset;
   for (let i = 0; i < kernCount; i += 1) {
-    const off = kernOffset + i * FONT_ASSET_KERN_RECORD_BYTES;
-    const left = dv.getUint32(off, true);
-    const right = dv.getUint32(off + 4, true);
-    const valueUnits = readCanonicalF32(dv, off + 8, `FAF1 v2 kernPairsUnits[${i}].value`);
-    const reserved = dv.getUint32(off + 12, true);
+    const left = dv.getUint32(kernPos, true);
+    const right = dv.getUint32(kernPos + 4, true);
+    if (dv.getUint32(kernPos + 8, true) === 0x80000000) {
+      throw new RangeError(`FAF1 v2 kernPairsUnits[${i}].value uses non-canonical negative zero`);
+    }
+    const valueUnitsRaw = dv.getFloat32(kernPos + 8, true);
+    if (!Number.isFinite(valueUnitsRaw)) {
+      throw new RangeError(`FAF1 v2 kernPairsUnits[${i}].value must be finite, got ${valueUnitsRaw}`);
+    }
+    const valueUnits = valueUnitsRaw === 0 ? 0 : valueUnitsRaw;
+    const reserved = dv.getUint32(kernPos + 12, true);
     if (reserved !== 0) throw new RangeError(`FAF1 v2 kern[${i}].reserved must be 0, got ${reserved}`);
     if (left > MAX_CODE_POINT || right > MAX_CODE_POINT) {
       throw new RangeError(`FAF1 v2 kern[${i}] code point out of range (${left}, ${right})`);
@@ -1007,11 +1044,19 @@ function decodeFontAssetV2(bytes, dv) {
     if (left < prevLeft || (left === prevLeft && right <= prevRight)) {
       throw new RangeError(`FAF1 v2 kern[${i}] pairs must be sorted strictly by (left, right)`);
     }
-    const value = f32UnitsToPx(valueUnits, fontSizePx, unitsPerEm, `FAF1 v2 kern[${i}].value`);
-    kernPairsUnits.push({ left, right, value: valueUnits });
-    kernPairs.push({ left, right, value });
+    const scaled = Math.fround(valueUnits * f32FontSizePx);
+    const px = Math.fround(scaled / f32UnitsPerEm);
+    if (!Number.isFinite(px)) {
+      throw new RangeError(
+        `FAF1 v2 kern[${i}].value overflows f32 when scaled to px (units ${valueUnits}, fontSizePx ${fontSizePx}, unitsPerEm ${unitsPerEm})`,
+      );
+    }
+    const value = px === 0 ? 0 : px;
+    kernPairsUnits[i] = { left, right, value: valueUnits };
+    kernPairs[i] = { left, right, value };
     prevLeft = left;
     prevRight = right;
+    kernPos += FONT_ASSET_KERN_RECORD_BYTES;
   }
 
   const coverageIntervals = readIntervals(dv, coverageOffset, coverageCount, 'coverageIntervals', true);
