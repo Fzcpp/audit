@@ -1805,6 +1805,13 @@ export function createAirGameBoot(input = {}) {
   let lastMediaPending = false;
   let mediaReadyDirty = false;
   let lastMediaSnapshot = null;
+  let mediaMapSyncDirty = true;
+  let mediaSnapshotDirty = true;
+  let mediaDirtyFlushActive = false;
+  let mediaDirtyUnsubscribe = null;
+  let lastSyncedSvgResourceCount = -1;
+  let lastSyncedSvgEntryCount = -1;
+  const lastMediaCacheEntries = new Map();
   let svgDecodedTotal = 0;
   let svgFailedTotal = 0;
   let lastSvgError = null;
@@ -3629,6 +3636,7 @@ export function createAirGameBoot(input = {}) {
   // records are inspected without walking: only base-relevant pending records force a resolve,
   // and a repeated pending signature reuses the value, so img src bursts never re-walk the DOM.
   function invalidateMediaBaseUrlCache() {
+    mediaMapSyncDirty = true;
     cachedMediaBaseReady = false;
     cachedMediaBaseDoc = null;
     cachedMediaBaseUrlValue = null;
@@ -3906,6 +3914,20 @@ export function createAirGameBoot(input = {}) {
       pushError({ phase: 'svg-registry', message: errorMessage(err) });
     }
     svgRefreshNeeded = true;
+    mediaMapSyncDirty = true;
+    mediaSnapshotDirty = true;
+    if (mediaDirtyUnsubscribe) {
+      try { mediaDirtyUnsubscribe(); } catch { /* best-effort */ }
+      mediaDirtyUnsubscribe = null;
+    }
+    if (typeof doc.onDirtyBatch === 'function') {
+      try {
+        const off = doc.onDirtyBatch(noteMediaDirtyBatch);
+        if (typeof off === 'function') mediaDirtyUnsubscribe = off;
+      } catch {
+        mediaDirtyUnsubscribe = null;
+      }
+    }
   }
 
   function reserveDescriptorKey(raw, canonicalKey) {
@@ -4111,12 +4133,14 @@ export function createAirGameBoot(input = {}) {
       }
       const tracked = Promise.resolve(raw).then(
         () => {
+          mediaSnapshotDirty = true;
           svgEnsurePromises.delete(key);
           svgEnsureStartedAt.delete(key);
           svgDecodedTotal += 1;
           if (!mediaDisposed) ensureSvgResources();
         },
         (err) => {
+          mediaSnapshotDirty = true;
           svgEnsurePromises.delete(key);
           svgEnsureStartedAt.delete(key);
           const still = svgRegistry && svgRegistry.disposed !== true ? svgRegistry.entries.get(key) : null;
@@ -4148,6 +4172,7 @@ export function createAirGameBoot(input = {}) {
       );
       svgEnsurePromises.set(key, tracked);
       svgEnsureStartedAt.set(key, nowMs());
+      mediaSnapshotDirty = true;
     }
   }
 
@@ -4675,6 +4700,13 @@ export function createAirGameBoot(input = {}) {
       const hadKey = resourceTargetHas(target, key);
       if (releasePrunedOwnedKey(target, key) && hadKey) resourceStats.removed += 1;
     }
+    mediaMapSyncDirty = false;
+    lastSyncedSvgResourceCount = svgRegistry && svgRegistry.disposed !== true ? svgRegistry.resourceMap.size : 0;
+    lastSyncedSvgEntryCount = svgRegistry && svgRegistry.disposed !== true ? svgRegistry.entries.size : 0;
+    lastMediaCacheEntries.clear();
+    if (cache) {
+      for (const [src, entry] of cache) lastMediaCacheEntries.set(src, entry);
+    }
   }
 
   function currentMediaPending() {
@@ -4907,6 +4939,8 @@ export function createAirGameBoot(input = {}) {
     lastMediaViewportKey = key;
     mediaViewportChangedFlag = true;
     svgRefreshNeeded = true;
+    mediaMapSyncDirty = true;
+    mediaSnapshotDirty = true;
     const resolver = handle && handle.styleResolver && typeof handle.styleResolver === 'object'
       ? handle.styleResolver
       : null;
@@ -4919,16 +4953,110 @@ export function createAirGameBoot(input = {}) {
     }
   }
 
+  function noteMediaDirtyBatch(records) {
+    if (mediaDirtyFlushActive || mediaDisposed || !Array.isArray(records) || records.length === 0) return;
+    if (recordsAffectSvgResources(records)) {
+      svgRefreshNeeded = true;
+      mediaMapSyncDirty = true;
+    }
+    if (recordsTouchDocImages(records)) {
+      liveDocImageScanNeeded = true;
+      mediaMapSyncDirty = true;
+    }
+    if (flushedRecordsMayChangeMediaBase(records)) invalidateMediaBaseUrlCache();
+  }
+
+  function mediaMapCleanForRefresh() {
+    if (mediaMapSyncDirty || svgRefreshNeeded || liveDocImageScanNeeded || docHasPendingDirty()) return false;
+    const svgCount = svgRegistry && svgRegistry.disposed !== true ? svgRegistry.resourceMap.size : 0;
+    const svgEntryCount = svgRegistry && svgRegistry.disposed !== true ? svgRegistry.entries.size : 0;
+    if (svgCount !== lastSyncedSvgResourceCount || svgEntryCount !== lastSyncedSvgEntryCount) return false;
+    if (resourceTargetSize(runtimeResourceMap) !== lastMediaSnapshot.resourceMap.size) return false;
+    for (const [key, resource] of syncedResources) {
+      if (resourceTargetGet(runtimeResourceMap, key) !== resource) return false;
+    }
+    const cache = doc && doc.imageCache instanceof Map
+      ? doc.imageCache
+      : (doc && doc._imageCache instanceof Map ? doc._imageCache : null);
+    if (!cache) return lastMediaCacheEntries.size === 0;
+    if (cache.size !== lastMediaCacheEntries.size) return false;
+    for (const [src, entry] of cache) {
+      if (lastMediaCacheEntries.get(src) !== entry) return false;
+    }
+    return true;
+  }
+
+  function mediaSnapshotInputsUnchanged(pending) {
+    if (mediaSnapshotDirty || pending !== 0 || lastMediaPending || mediaGatePendingSinceMs !== null) return false;
+    const s = lastMediaSnapshot;
+    if (s.baseUrl.scanPending || s.baseUrl.cached !== cachedMediaBaseReady
+      || (cachedMediaBaseReady && s.baseUrl.url !== cachedMediaBaseUrlValue)) return false;
+    if (s.gate.timedOut !== mediaGateTimedOut || s.gate.timeouts !== stats.mediaGateTimeouts
+      || s.gate.failOpenFrames !== stats.mediaGateFailOpenFrames
+      || s.gate.heldTicks !== mediaGateHeldTicks || s.gate.heldMsLast !== mediaGateHeldMsLast
+      || s.gate.heldMsTotal !== mediaGateHeldMsTotal || s.gate.clockHeld !== clockHoldActive
+      || s.gate.heldMs !== clockHoldTotalMs
+      || s.gate.heldElapsedMs !== (clockHoldActive ? clockHoldGapMs() : clockHoldLastGapMs)
+      || s.gatedFrames !== stats.mediaGatedFrames) return false;
+    const ls = readLoaderStatsSafe();
+    if (ls) {
+      if (s.docImages.loadCalls !== ls.loadCalls || s.docImages.decoded !== ls.decoded
+        || s.docImages.failed !== ls.failed || s.docImages.pending !== ls.pending
+        || s.docImages.fetchCalls !== ls.fetchCalls || s.docImages.decodeCalls !== ls.decodeCalls
+        || s.docImages.dataUrlCalls !== ls.dataUrlCalls) return false;
+    } else if (s.docImages.loadCalls !== 0 || s.docImages.decoded !== 0 || s.docImages.failed !== 0
+      || s.docImages.pending !== 0 || s.docImages.fetchCalls !== 0 || s.docImages.decodeCalls !== 0
+      || s.docImages.dataUrlCalls !== 0) {
+      return false;
+    }
+    if (s.baseUrl.liveDocImages !== liveDocImageSrcs.size) return false;
+    if (svgRegistry && svgRegistry.disposed !== true) {
+      let ready = 0;
+      let pendingCount = 0;
+      let error = 0;
+      for (const entry of svgRegistry.entries.values()) {
+        if (entry && entry.status === 'ready') ready += 1;
+        else if (entry && entry.status === 'error') error += 1;
+        else pendingCount += 1;
+      }
+      if (s.svg.entries !== svgRegistry.entries.size || s.svg.ready !== ready
+        || s.svg.pending !== pendingCount || s.svg.error !== error) return false;
+    } else if (s.svg.entries !== 0 || s.svg.ready !== 0 || s.svg.pending !== 0 || s.svg.error !== 0) {
+      return false;
+    }
+    if (s.svg.decodeInFlight !== svgEnsurePromises.size || s.svg.decodedTotal !== svgDecodedTotal
+      || s.svg.failedTotal !== svgFailedTotal || s.svg.lastError !== lastSvgError
+      || s.svg.renderPlanSupported !== (svgPlanSupportedObserved === true)) return false;
+    if (s.textures.uploaded !== textureUploadsTotal || s.textures.failed !== textureFailuresTotal
+      || s.textures.lastError !== lastTextureError || s.textures.pages !== bootTexturePages.size
+      || s.textures.poolFree !== bootTexturePageFree.length || s.textures.poolRetired !== bootTexturePageRetired.size
+      || s.textures.reused !== bootTexturePageReusesTotal
+      || s.textures.highWater !== (bootTexturePageNext === 0 ? 0 : bootTexturePageNext - (IMAGE_PAGE_BASE + 0x10000))) return false;
+    if (s.resourceMap.syncedSvg !== resourceStats.syncedSvg || s.resourceMap.syncedDoc !== resourceStats.syncedDoc
+      || s.resourceMap.aliasedDoc !== resourceStats.aliasedDoc || s.resourceMap.replaced !== resourceStats.replaced
+      || s.resourceMap.removed !== resourceStats.removed
+      || s.resourceMap.size !== resourceTargetSize(runtimeResourceMap)) return false;
+    return true;
+  }
+
   function refreshMediaResources(refreshOptions) {
     if (mediaDisposed) return lastMediaSnapshot;
+    const forceSvg = Boolean(refreshOptions && refreshOptions.forceSvg === true);
     noteMediaViewportChanged();
-    refreshSvgResources(Boolean(refreshOptions && refreshOptions.forceSvg === true));
-    syncMediaResourceMap();
+    const hadSvgRefresh = forceSvg || svgRefreshNeeded;
+    refreshSvgResources(forceSvg);
+    const skipMap = !hadSvgRefresh && lastMediaSnapshot !== null && mediaMapCleanForRefresh();
+    if (!skipMap) syncMediaResourceMap();
     const pending = currentMediaPending();
     if (lastMediaPending && pending === 0) mediaReadyDirty = true;
     lastMediaPending = pending > 0;
+    if (skipMap && mediaSnapshotInputsUnchanged(pending)) {
+      boot.imageResources = lastMediaSnapshot;
+      return lastMediaSnapshot;
+    }
     const snapshot = buildMediaSnapshot();
     lastMediaSnapshot = snapshot;
+    mediaSnapshotDirty = false;
     boot.imageResources = snapshot;
     return snapshot;
   }
@@ -4944,7 +5072,13 @@ export function createAirGameBoot(input = {}) {
     let records = [];
     try {
       if (typeof doc.flushDirtyBatch === 'function') {
-        const flushed = doc.flushDirtyBatch({ notify: true });
+        mediaDirtyFlushActive = true;
+        let flushed;
+        try {
+          flushed = doc.flushDirtyBatch({ notify: true });
+        } finally {
+          mediaDirtyFlushActive = false;
+        }
         if (Array.isArray(flushed)) records = flushed;
       }
     } catch (err) {
@@ -6849,6 +6983,10 @@ export function createAirGameBoot(input = {}) {
     svgDecodeTimers.clear();
     svgScanRoot = null;
     svgStyleBridge = null;
+    if (mediaDirtyUnsubscribe) {
+      try { mediaDirtyUnsubscribe(); } catch { /* best-effort */ }
+      mediaDirtyUnsubscribe = null;
+    }
     liveDocImageScanNeeded = true;
     liveDocImageSrcs = new Set();
     ownedResourceKinds.clear();
