@@ -1347,6 +1347,36 @@ test('synthetic single-namespace and partial modules fail closed with exact miss
   assert.deepEqual([...oneMissing.missing].sort(), ['air_arena_segment_ptr', 'air_hit_test'].sort());
 });
 
+test('ADR-037: throwing export and memory getters fail closed instead of being silently skipped', () => {
+  const exportErr = new Error('export getter trap');
+  const extraMock = createMockExports();
+  Object.defineProperty(extraMock, 'extra_export', {
+    enumerable: true,
+    get() {
+      throw exportErr;
+    },
+  });
+  assertLoaderError(
+    () => validateCoreExports(extraMock),
+    CORE_LOADER_ERROR.INVALID_EXPORTS,
+    (err) => err.cause === exportErr,
+  );
+
+  const memoryErr = new Error('memory buffer trap');
+  const memMock = createMockExports();
+  memMock.memory = {
+    grow() {},
+    get buffer() {
+      throw memoryErr;
+    },
+  };
+  assertLoaderError(
+    () => validateCoreExports(memMock),
+    CORE_LOADER_ERROR.INVALID_MEMORY,
+    (err) => err.cause === memoryErr,
+  );
+});
+
 // ---------------------------------------------------------------------------
 // 10. Source hygiene: pure leaf module, no I/O, no built-ins, no DOM
 // ---------------------------------------------------------------------------

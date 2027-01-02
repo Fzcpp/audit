@@ -759,55 +759,32 @@ function missingSourceError() {
 
 function isWasmModuleLike(value, WA) {
   if (!value || typeof value !== 'object') return false;
-  if (WA && typeof WA.Module === 'function') {
-    try {
-      if (value instanceof WA.Module) return true;
-    } catch {
-      // fall through to global/tag probes
-    }
+  if (WA && typeof WA.Module === 'function' && value instanceof WA.Module) return true;
+  if (typeof WebAssembly !== 'undefined' && typeof WebAssembly.Module === 'function' && value instanceof WebAssembly.Module) {
+    return true;
   }
-  if (typeof WebAssembly !== 'undefined' && typeof WebAssembly.Module === 'function') {
-    try {
-      if (value instanceof WebAssembly.Module) return true;
-    } catch {
-      // fall through to tag probe
-    }
-  }
-  try {
-    return Object.prototype.toString.call(value) === '[object WebAssembly.Module]';
-  } catch {
-    return false;
-  }
+  return Object.prototype.toString.call(value) === '[object WebAssembly.Module]';
 }
 
 function looksLikeCoreExports(value) {
   if (!isPlainRecord(value) || isByteSource(value)) return false;
   if (isWasmModuleLike(value, null)) return false;
-  try {
-    return 'air_core_abi_version' in value
-      || 'air_core_capabilities' in value
-      || 'memory' in value
-      || 'air_layout_session_new' in value
-      || 'air_style_session_new' in value
-      || 'air_render_session_new' in value
-      || 'air_hit_session_new' in value
-      || 'air_svg_session_new' in value
-      || 'air_anim_session_new' in value
-      || 'air_arena_handoff_abi_version' in value
-      || 'fs_parse_face' in value;
-  } catch {
-    return false;
-  }
+  return 'air_core_abi_version' in value
+    || 'air_core_capabilities' in value
+    || 'memory' in value
+    || 'air_layout_session_new' in value
+    || 'air_style_session_new' in value
+    || 'air_render_session_new' in value
+    || 'air_hit_session_new' in value
+    || 'air_svg_session_new' in value
+    || 'air_anim_session_new' in value
+    || 'air_arena_handoff_abi_version' in value
+    || 'fs_parse_face' in value;
 }
 
 function extractInstanceExports(value) {
   if (!isPlainRecord(value)) return null;
-  let candidate;
-  try {
-    candidate = value.exports;
-  } catch {
-    return null;
-  }
+  const candidate = value.exports;
   if (!isPlainRecord(candidate) || isByteSource(candidate)) return null;
   return candidate;
 }
@@ -815,12 +792,7 @@ function extractInstanceExports(value) {
 function extractExportsFromResult(value) {
   if (!isObjectLike(value)) return null;
   if (isPlainRecord(value)) {
-    let instance;
-    try {
-      instance = value.instance;
-    } catch {
-      instance = undefined;
-    }
+    const instance = value.instance;
     const fromWrappedInstance = extractInstanceExports(instance);
     if (fromWrappedInstance) return fromWrappedInstance;
     const fromInstance = extractInstanceExports(value);
@@ -845,9 +817,9 @@ function normalizeWasmBytes(value, label = 'wasmBytes') {
       return new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
     }
   } catch (err) {
-    fail(
-      CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
+    throw new CoreLoaderError(
       `core-loader: ${label} could not be read as bytes: ${errorMessage(err)}`,
+      CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
       { source: label, cause: err },
     );
   }
@@ -871,7 +843,6 @@ function normalizeWasmBytes(value, label = 'wasmBytes') {
     `core-loader: ${label} must be a Uint8Array, ArrayBuffer, ArrayBufferView, or byte array, got ${describeValue(value)}`,
     { source: label },
   );
-  return new Uint8Array(0);
 }
 
 function assertWasmHeader(bytes, label = 'wasmBytes') {
@@ -971,9 +942,9 @@ function resolveSourceSync(options) {
         loaded = loader();
       } catch (err) {
         if (err instanceof CoreLoaderError) throw err;
-        fail(
-          CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
+        throw new CoreLoaderError(
           `core-loader: options.${key} failed: ${errorMessage(err)}`,
+          CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
           { source: key, cause: err },
         );
       }
@@ -997,9 +968,9 @@ async function resolveSourceAsync(options) {
       try {
         value = await value;
       } catch (err) {
-        fail(
-          CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
+        throw new CoreLoaderError(
           `core-loader: options.${key} promise rejected: ${errorMessage(err)}`,
+          CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
           { source: key, cause: err },
         );
       }
@@ -1016,9 +987,9 @@ async function resolveSourceAsync(options) {
       try {
         value = await value;
       } catch (err) {
-        fail(
-          CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
+        throw new CoreLoaderError(
           `core-loader: options.${key} promise rejected: ${errorMessage(err)}`,
+          CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
           { source: key, cause: err },
         );
       }
@@ -1035,9 +1006,9 @@ async function resolveSourceAsync(options) {
       try {
         loader = await loader;
       } catch (err) {
-        fail(
-          CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
+        throw new CoreLoaderError(
           `core-loader: options.${key} promise rejected: ${errorMessage(err)}`,
+          CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
           { source: key, cause: err },
         );
       }
@@ -1048,9 +1019,9 @@ async function resolveSourceAsync(options) {
         loaded = await loader();
       } catch (err) {
         if (err instanceof CoreLoaderError) throw err;
-        fail(
-          CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
+        throw new CoreLoaderError(
           `core-loader: options.${key} failed: ${errorMessage(err)}`,
+          CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
           { source: key, cause: err },
         );
       }
@@ -1114,9 +1085,9 @@ function readModuleExportEntries(module, metadataFn) {
   try {
     entries = metadataFn(module);
   } catch (err) {
-    fail(
-      CORE_LOADER_ERROR.INVALID_MODULE,
+    throw new CoreLoaderError(
       `core-loader: WebAssembly.Module.exports failed: ${errorMessage(err)}`,
+      CORE_LOADER_ERROR.INVALID_MODULE,
       { cause: err },
     );
   }
@@ -1238,22 +1209,12 @@ export function validateCoreModule(module, options = {}) {
 
 function isMemoryLike(value) {
   if (!value || typeof value !== 'object') return false;
-  let buffer;
-  let grow;
-  try {
-    buffer = value.buffer;
-    grow = value.grow;
-  } catch {
-    return false;
-  }
+  const buffer = value.buffer;
+  const grow = value.grow;
   if (typeof grow === 'function' && buffer && typeof buffer === 'object' && typeof buffer.byteLength === 'number') {
     return true;
   }
-  try {
-    return Object.prototype.toString.call(value) === '[object WebAssembly.Memory]';
-  } catch {
-    return false;
-  }
+  return Object.prototype.toString.call(value) === '[object WebAssembly.Memory]';
 }
 
 /**
@@ -1302,9 +1263,9 @@ function callCoreExport(exportsObj, name) {
   try {
     fn = exportsObj[name];
   } catch (err) {
-    fail(
-      CORE_LOADER_ERROR.EXPORT_CALL_FAILED,
+    throw new CoreLoaderError(
       `core-loader: reading export ${name} threw: ${errorMessage(err)}`,
+      CORE_LOADER_ERROR.EXPORT_CALL_FAILED,
       { exportName: name, cause: err },
     );
   }
@@ -1318,13 +1279,12 @@ function callCoreExport(exportsObj, name) {
   try {
     return fn.call(exportsObj);
   } catch (err) {
-    fail(
-      CORE_LOADER_ERROR.EXPORT_CALL_FAILED,
+    throw new CoreLoaderError(
       `core-loader: ${name}() threw: ${errorMessage(err)}`,
+      CORE_LOADER_ERROR.EXPORT_CALL_FAILED,
       { exportName: name, cause: err },
     );
   }
-  return undefined;
 }
 
 /**
@@ -1362,8 +1322,11 @@ function validateCoreExportsWithProfile(exportsObj, profile) {
       present = name in exportsObj;
       if (present) value = exportsObj[name];
     } catch (err) {
-      invalid.push({ name, reason: `export read threw: ${errorMessage(err)}` });
-      continue;
+      throw new CoreLoaderError(
+        `core-loader: reading export ${name} threw: ${errorMessage(err)}`,
+        CORE_LOADER_ERROR.INVALID_EXPORT_TYPE,
+        { exportName: name, cause: err },
+      );
     }
     if (!present || value === undefined) {
       missing.push(name);
@@ -1393,9 +1356,9 @@ function validateCoreExportsWithProfile(exportsObj, profile) {
     hasMemory = CORE_MEMORY_EXPORT in exportsObj;
     if (hasMemory) memoryValue = exportsObj[CORE_MEMORY_EXPORT];
   } catch (err) {
-    fail(
-      CORE_LOADER_ERROR.INVALID_MEMORY,
+    throw new CoreLoaderError(
       `core-loader: reading the memory export threw: ${errorMessage(err)}`,
+      CORE_LOADER_ERROR.INVALID_MEMORY,
       { cause: err },
     );
   }
@@ -1405,10 +1368,19 @@ function validateCoreExportsWithProfile(exportsObj, profile) {
       `core-loader: unified core exports are missing the required "${CORE_MEMORY_EXPORT}" memory export`,
     );
   }
-  if (!isMemoryLike(memoryValue)) {
-    fail(
+  try {
+    if (!isMemoryLike(memoryValue)) {
+      fail(
+        CORE_LOADER_ERROR.INVALID_MEMORY,
+        `core-loader: export "${CORE_MEMORY_EXPORT}" is not a wasm memory (expected an object with a grow() method and a buffer with numeric byteLength)`,
+      );
+    }
+  } catch (err) {
+    if (err instanceof CoreLoaderError) throw err;
+    throw new CoreLoaderError(
+      `core-loader: reading memory.buffer threw: ${errorMessage(err)}`,
       CORE_LOADER_ERROR.INVALID_MEMORY,
-      `core-loader: export "${CORE_MEMORY_EXPORT}" is not a wasm memory (expected an object with a grow() method and a buffer with numeric byteLength)`,
+      { cause: err },
     );
   }
   const extraMemories = [];
@@ -1416,9 +1388,9 @@ function validateCoreExportsWithProfile(exportsObj, profile) {
   try {
     keys = Object.keys(exportsObj);
   } catch (err) {
-    fail(
-      CORE_LOADER_ERROR.INVALID_EXPORTS,
+    throw new CoreLoaderError(
       `core-loader: enumerating wasm exports threw: ${errorMessage(err)}`,
+      CORE_LOADER_ERROR.INVALID_EXPORTS,
       { cause: err },
     );
   }
@@ -1427,8 +1399,12 @@ function validateCoreExportsWithProfile(exportsObj, profile) {
     let value;
     try {
       value = exportsObj[key];
-    } catch {
-      continue;
+    } catch (err) {
+      throw new CoreLoaderError(
+        `core-loader: reading export ${key} threw: ${errorMessage(err)}`,
+        CORE_LOADER_ERROR.INVALID_EXPORTS,
+        { exportName: key, cause: err },
+      );
     }
     if (isMemoryLike(value)) extraMemories.push(key);
   }
@@ -1463,11 +1439,7 @@ function validateCoreExportsWithProfile(exportsObj, profile) {
 function isCompileError(err) {
   if (!err || typeof err !== 'object') return false;
   if (err.name === 'CompileError') return true;
-  try {
-    return Object.prototype.toString.call(err) === '[object WebAssembly.CompileError]';
-  } catch {
-    return false;
-  }
+  return Object.prototype.toString.call(err) === '[object WebAssembly.CompileError]';
 }
 
 function wrapCompileFailure(err, prefix) {
