@@ -48,12 +48,22 @@ const ALLOCATOR_FORMATS = Object.freeze({
 });
 
 function describeValue(value) {
-  // Error-message formatting must never throw on its own (M861).
-  try {
-    return String(value);
-  } catch (_describeError) {
-    return '<unreadable>';
-  }
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return String(value);
+  return typeof value;
+}
+
+function glyphPageTypeError(message, code, cause) {
+  const err = new TypeError(message);
+  err.code = code;
+  if (cause !== undefined) err.cause = cause;
+  return err;
+}
+
+function glyphPageRangeError(message, code, cause) {
+  const err = new RangeError(message);
+  err.code = code;
+  if (cause !== undefined) err.cause = cause;
+  return err;
 }
 
 function requirePositiveInt(value, label) {
@@ -83,41 +93,31 @@ function toUint8Bytes(data) {
   throw new TypeError('glyph-page.blit: data must be a Uint8Array, ArrayBuffer or typed array view');
 }
 
-function safeLowerString(value) {
-  // String() conversion invokes valueOf/toString/Symbol.toPrimitive on the
-  // returned option value; a hostile one throws raw. null routes to the
-  // documented unsupported-format error instead (M861 follow-up).
-  try {
-    return String(value).toLowerCase();
-  } catch (_coerceError) {
-    return null;
-  }
-}
-
-const UNREADABLE_OPTION = Symbol('unreadable-option');
-
 function readOption(options, name) {
   try {
     return options[name];
-  } catch (_readError) {
-    return UNREADABLE_OPTION;
+  } catch (cause) {
+    throw glyphPageRangeError(`glyph-page: option "${name}" must be readable`, 'GLYPH_PAGE_OPTION_UNREADABLE', cause);
   }
 }
 
 export function createGlyphPageAllocator(options = {}) {
   if (!options || typeof options !== 'object') {
-    throw new TypeError('createGlyphPageAllocator: options must be an object');
+    throw glyphPageTypeError('createGlyphPageAllocator: options must be an object', 'GLYPH_PAGE_OPTIONS_INVALID');
   }
-  // Guarded reads (M861): a throwing options getter fails with the
-  // documented validation error instead of leaking the raw getter throw.
   const width = requirePositiveInt(readOption(options, 'width'), 'width');
   const height = requirePositiveInt(readOption(options, 'height'), 'height');
   const formatOption = readOption(options, 'format');
-  const rawFormat = formatOption === undefined || formatOption === null
-    ? 'r8'
-    : safeLowerString(formatOption);
-  if (!Object.prototype.hasOwnProperty.call(ALLOCATOR_FORMATS, rawFormat)) {
-    throw new RangeError(`createGlyphPageAllocator: unsupported format "${describeValue(formatOption)}" (expected r8 or rgba)`);
+  let rawFormat = 'r8';
+  if (formatOption !== undefined && formatOption !== null) {
+    try {
+      rawFormat = String(formatOption).toLowerCase();
+    } catch (cause) {
+      throw glyphPageRangeError('createGlyphPageAllocator: unsupported format (value must be coercible to string; expected r8 or rgba)', 'GLYPH_PAGE_FORMAT_INVALID', cause);
+    }
+  }
+  if (typeof rawFormat !== 'string' || !Object.prototype.hasOwnProperty.call(ALLOCATOR_FORMATS, rawFormat)) {
+    throw glyphPageRangeError(`createGlyphPageAllocator: unsupported format "${describeValue(formatOption)}" (expected r8 or rgba)`, 'GLYPH_PAGE_FORMAT_UNSUPPORTED');
   }
   const format = rawFormat === 'r8' ? 'r8' : 'rgba';
   const channels = ALLOCATOR_FORMATS[rawFormat];

@@ -64,7 +64,10 @@ test('M187 canonical page surface is owned by atlas-dirty.mjs and re-exported by
   assert.equal(normalizeGlyphPageFormat('alpha'), 'r8');
   assert.equal(normalizeGlyphPageFormat('r8'), 'r8');
   assert.equal(normalizeGlyphPageFormat(''), null);
-  assert.equal(normalizeGlyphPageFormat(Symbol('fmt')), null);
+  assert.throws(
+    () => normalizeGlyphPageFormat(Symbol('fmt')),
+    (err) => err.code === 'ATLAS_DIRTY_FORMAT_INVALID',
+  );
   assert.equal(glyphPageBytesPerPixel('r8'), 1);
   assert.equal(glyphPageBytesPerPixel('alpha'), 1);
   assert.equal(glyphPageBytesPerPixel('rgba'), 4);

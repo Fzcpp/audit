@@ -9,28 +9,38 @@ export const ATLAS_DIRTY_DEFAULTS = Object.freeze({
 
 const MAX_TRACKED_RECTS = 64;
 
-function clampInt(value, lo, hi) {
+function atlasDirtyError(message, code, cause) {
+  const err = new Error(`atlas-dirty: ${message}`);
+  err.name = 'AtlasDirtyError';
+  err.code = code;
+  if (cause !== undefined) err.cause = cause;
+  return err;
+}
+
+function toFiniteNumber(value, code, label) {
   let num;
   try {
     num = Number(value);
-  } catch (_err) {
-    return lo;
+  } catch (cause) {
+    throw atlasDirtyError(`${label} must be a finite number`, code, cause);
   }
-  if (!Number.isFinite(num)) return lo;
+  if (!Number.isFinite(num)) {
+    throw atlasDirtyError(`${label} must be a finite number`, code);
+  }
+  return num;
+}
+
+function clampInt(value, lo, hi, label = 'atlas dimension') {
+  const num = toFiniteNumber(value, 'ATLAS_DIRTY_INVALID_DIMENSION', label);
   const n = Math.floor(num);
   if (n < lo) return lo;
   if (n > hi) return hi;
   return n;
 }
 
-function safeNumberOption(value, fallback) {
-  if (value === undefined || value === null) return fallback;
-  try {
-    const n = Number(value);
-    return Number.isFinite(n) ? n : fallback;
-  } catch (_err) {
-    return fallback;
-  }
+function safeNumberOption(value, defaultValue, label) {
+  if (value === undefined || value === null) return defaultValue;
+  return toFiniteNumber(value, 'ATLAS_DIRTY_INVALID_OPTION', label);
 }
 
 const NORM_SCRATCH = { x: 0, y: 0, w: 0, h: 0 };
@@ -58,8 +68,8 @@ function writeNormalizedRect(rect, maxW, maxH, out) {
     y = Number(rect.y);
     w = rect.w !== undefined ? Number(rect.w) : (rect.width !== undefined ? Number(rect.width) : NaN);
     h = rect.h !== undefined ? Number(rect.h) : (rect.height !== undefined ? Number(rect.height) : NaN);
-  } catch (_err) {
-    return false;
+  } catch (cause) {
+    throw atlasDirtyError('dirty rect fields must be readable finite numbers', 'ATLAS_DIRTY_RECT_INVALID', cause);
   }
   if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return false;
   if (x < 0) {
@@ -89,8 +99,8 @@ function writeNormalizedRect(rect, maxW, maxH, out) {
 }
 
 export function normalizeDirtyRect(rect, atlasWidth, atlasHeight) {
-  const maxW = clampInt(Number(atlasWidth), 0, 0x7fffffff);
-  const maxH = clampInt(Number(atlasHeight), 0, 0x7fffffff);
+  const maxW = clampInt(atlasWidth, 0, 0x7fffffff, 'atlasWidth');
+  const maxH = clampInt(atlasHeight, 0, 0x7fffffff, 'atlasHeight');
   if (maxW <= 0 || maxH <= 0) return null;
   if (!writeNormalizedRect(rect, maxW, maxH, NORM_SCRATCH)) return null;
   const w = NORM_SCRATCH.w;
@@ -147,8 +157,8 @@ function edgeDistance(a, b) {
 function readCoalesceOption(opts, key) {
   try {
     return opts[key];
-  } catch (_err) {
-    return undefined;
+  } catch (cause) {
+    throw atlasDirtyError(`options.${key} must be readable`, 'ATLAS_DIRTY_INVALID_OPTION', cause);
   }
 }
 
@@ -160,12 +170,18 @@ export function coalesceDirtyRects(rects, options = {}) {
   const rawH = rawHOpt !== undefined ? rawHOpt : readCoalesceOption(opts, 'atlasHeight');
   const rawAtlasWidth = rawW !== undefined ? rawW : 0x7fffffff;
   const rawAtlasHeight = rawH !== undefined ? rawH : 0x7fffffff;
-  const atlasWidth = clampInt(rawAtlasWidth, 0, 0x7fffffff);
-  const atlasHeight = clampInt(rawAtlasHeight, 0, 0x7fffffff);
-  const maxRectsNum = safeNumberOption(readCoalesceOption(opts, 'maxRects'), ATLAS_DIRTY_DEFAULTS.maxRects);
-  const maxRects = Number.isInteger(maxRectsNum) && maxRectsNum >= 1 ? maxRectsNum : ATLAS_DIRTY_DEFAULTS.maxRects;
-  const ratioNum = safeNumberOption(readCoalesceOption(opts, 'unionAreaRatio'), ATLAS_DIRTY_DEFAULTS.unionAreaRatio);
-  const ratio = ratioNum > 0 ? ratioNum : ATLAS_DIRTY_DEFAULTS.unionAreaRatio;
+  const atlasWidth = clampInt(rawAtlasWidth, 0, 0x7fffffff, 'width');
+  const atlasHeight = clampInt(rawAtlasHeight, 0, 0x7fffffff, 'height');
+  const maxRectsNum = safeNumberOption(readCoalesceOption(opts, 'maxRects'), ATLAS_DIRTY_DEFAULTS.maxRects, 'maxRects');
+  if (!Number.isInteger(maxRectsNum) || maxRectsNum < 1) {
+    throw atlasDirtyError('maxRects must be a positive integer', 'ATLAS_DIRTY_INVALID_OPTION');
+  }
+  const maxRects = maxRectsNum;
+  const ratioNum = safeNumberOption(readCoalesceOption(opts, 'unionAreaRatio'), ATLAS_DIRTY_DEFAULTS.unionAreaRatio, 'unionAreaRatio');
+  if (!(ratioNum > 0)) {
+    throw atlasDirtyError('unionAreaRatio must be greater than zero', 'ATLAS_DIRTY_INVALID_OPTION');
+  }
+  const ratio = ratioNum;
 
   const ctx = COALESCE_CTX_POOL.pop() || {
     active: [],
@@ -178,30 +194,30 @@ export function coalesceDirtyRects(rects, options = {}) {
     try {
       if (Array.isArray(rects)) {
         for (let idx = 0; idx < rects.length; idx += 1) {
-          if (!writeNormalizedRect(rects[idx], atlasWidth, atlasHeight, scratch)) continue;
-          for (let i = 0; i < liveCount; i += 1) {
-            const other = active[i];
-            if (!(rectsOverlapOrShareEdge(scratch, other) || unionAreaRatioOf(scratch, other) <= ratio)) continue;
-            const left = other.x < scratch.x ? other.x : scratch.x;
-            const top = other.y < scratch.y ? other.y : scratch.y;
-            const otherRight = other.x + other.w;
-            const scratchRight = scratch.x + scratch.w;
-            const otherBottom = other.y + other.h;
-            const scratchBottom = scratch.y + scratch.h;
-            scratch.x = left;
-            scratch.y = top;
-            scratch.w = (otherRight > scratchRight ? otherRight : scratchRight) - left;
-            scratch.h = (otherBottom > scratchBottom ? otherBottom : scratchBottom) - top;
-            for (let k = i; k < liveCount - 1; k += 1) active[k] = active[k + 1];
-            active[liveCount - 1] = undefined;
-            liveCount -= 1;
-            i = -1;
-          }
-          let target = active[liveCount];
-          if (target === undefined) {
-            target = { x: 0, y: 0, w: 0, h: 0 };
-            active[liveCount] = target;
-          }
+        if (!writeNormalizedRect(rects[idx], atlasWidth, atlasHeight, scratch)) continue;
+        for (let i = 0; i < liveCount; i += 1) {
+          const other = active[i];
+          if (!(rectsOverlapOrShareEdge(scratch, other) || unionAreaRatioOf(scratch, other) <= ratio)) continue;
+          const left = other.x < scratch.x ? other.x : scratch.x;
+          const top = other.y < scratch.y ? other.y : scratch.y;
+          const otherRight = other.x + other.w;
+          const scratchRight = scratch.x + scratch.w;
+          const otherBottom = other.y + other.h;
+          const scratchBottom = scratch.y + scratch.h;
+          scratch.x = left;
+          scratch.y = top;
+          scratch.w = (otherRight > scratchRight ? otherRight : scratchRight) - left;
+          scratch.h = (otherBottom > scratchBottom ? otherBottom : scratchBottom) - top;
+          for (let k = i; k < liveCount - 1; k += 1) active[k] = active[k + 1];
+          active[liveCount - 1] = undefined;
+          liveCount -= 1;
+          i = -1;
+        }
+        let target = active[liveCount];
+        if (target === undefined) {
+          target = { x: 0, y: 0, w: 0, h: 0 };
+          active[liveCount] = target;
+        }
           target.x = scratch.x;
           target.y = scratch.y;
           target.w = scratch.w;
@@ -209,8 +225,9 @@ export function coalesceDirtyRects(rects, options = {}) {
           liveCount += 1;
         }
       }
-    } catch (_listError) {
-      // Hostile proxy array: keep whatever items were safely normalized so far.
+    } catch (cause) {
+      if (cause && cause.code) throw cause;
+      throw atlasDirtyError('dirty rect list could not be read', 'ATLAS_DIRTY_LIST_INVALID', cause);
     }
 
     const merged = new Array(liveCount);
@@ -265,6 +282,7 @@ export function coalesceDirtyRects(rects, options = {}) {
 
     return merged;
   } finally {
+    ctx.active.length = 0;
     if (COALESCE_CTX_POOL.length < 4) COALESCE_CTX_POOL.push(ctx);
   }
 }
@@ -312,15 +330,18 @@ export const GLYPH_PAGE_FORMAT_CHANNELS = Object.freeze({
 });
 
 // Lower-case format name with the historical aliases ('rgba' -> 'rgba8',
-// 'alpha' -> 'r8'); undefined/null -> 'r8'; unreadable or empty -> null.
+// 'alpha' -> 'r8'); undefined/null -> 'r8'; empty -> null; uncoercible values
+// (symbols or throwing toString) throw a typed fail-closed error.
 export function normalizeGlyphPageFormat(format) {
   if (format === undefined || format === null) return 'r8';
-  if (typeof format === 'symbol') return null;
+  if (typeof format === 'symbol') {
+    throw atlasDirtyError('format must be a string, got symbol', 'ATLAS_DIRTY_FORMAT_INVALID');
+  }
   let text;
   try {
     text = typeof format === 'string' ? format : String(format);
-  } catch (_coerceError) {
-    return null;
+  } catch (cause) {
+    throw atlasDirtyError('format must be coercible to a string', 'ATLAS_DIRTY_FORMAT_INVALID', cause);
   }
   const key = text.toLowerCase();
   if (key === '') return null;
@@ -338,23 +359,21 @@ export function glyphPageBytesPerPixel(format) {
 }
 
 function describePageValue(value) {
-  try {
-    return String(value);
-  } catch (_describeError) {
-    return '<unreadable>';
-  }
+  if (value === null || typeof value !== 'object' && typeof value !== 'function') return String(value);
+  return typeof value;
 }
 
 function createBlankPageShelf(padding) {
   return { cursorX: padding, cursorY: padding, shelfHeight: 0 };
 }
 
-function toPagePixels(data, fallbackByteLength) {
+function toPagePixels(data, byteLength) {
+  if (data === undefined || data === null) return new Uint8Array(byteLength);
   if (data instanceof Uint8Array) return data;
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
   if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   if (Array.isArray(data)) return Uint8Array.from(data);
-  return new Uint8Array(fallbackByteLength);
+  throw atlasDirtyError('data must be a Uint8Array, ArrayBuffer, typed array view or number array', 'ATLAS_DIRTY_DATA_INVALID');
 }
 
 /**
@@ -570,10 +589,11 @@ export function createGlyphPageSurface(options = {}) {
     };
   }
 
-  // Tolerant compact-row pixel copy used by glyph-atlas recordGlyph: raw
+  // Compact-row pixel copy used by glyph-atlas recordGlyph: raw
   // Uint8Array / ArrayBuffer / view / Array sources whose length covers
-  // w*h*channels are copied; short or hostile sources are ignored without
-  // throwing. Marks the dirty rect only when bytes actually changed.
+  // w*h*channels are copied; non-buffer host sources and short buffers return
+  // false without copying. Unreadable or detached sources throw a typed
+  // fail-closed error with `cause`. Marks dirty only when bytes changed.
   function writeSubRect(x, y, w, h, src) {
     if (w <= 0 || h <= 0) return false;
     try {
@@ -592,8 +612,8 @@ export function createGlyphPageSurface(options = {}) {
         return true;
       }
       return false;
-    } catch (_sourceError) {
-      return false;
+    } catch (cause) {
+      throw atlasDirtyError('writeSubRect source could not be read or copied', 'ATLAS_DIRTY_WRITE_SUBRECT_FAILED', cause);
     }
   }
 
