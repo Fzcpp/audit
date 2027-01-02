@@ -25,6 +25,18 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   'in', 'of', 'new', 'yield', 'await', 'else', 'do',
 ]);
 
+const L0_ALLOW_RE = /^\s*\/\/\s*catch-audit-allow:\s*(L0-[a-z0-9-]+)\s+(\S.{5,160})$/;
+
+function findL0AllowMarker(lines, tryLine) {
+  for (let ln = tryLine - 1; ln >= tryLine - 3 && ln >= 1; ln -= 1) {
+    const lineText = lines[ln - 1] || '';
+    if (!lineText.includes('catch-audit-allow')) continue;
+    const m = L0_ALLOW_RE.exec(lineText);
+    return m ? { reason: m[1], note: m[2] } : null;
+  }
+  return null;
+}
+
 function isIdentStartCode(c) {
   return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
 }
@@ -474,7 +486,9 @@ export function auditSource(source, fileLabel) {
   const file = typeof fileLabel === 'string' ? fileLabel : '';
   const masked = maskNonCode(text);
   const lineAt = makeLineIndex(text);
+  const sourceLines = text.split(/\r?\n/);
   const violations = [];
+  const allowedL0 = [];
   const warnings = [];
   const globalThisRefs = [];
 
@@ -550,11 +564,14 @@ export function auditSource(source, fileLabel) {
       continue;
     }
 
+    const tryLc = lineAt(idx);
+    const blockId = `${file}:${tryLc.line}:${tryLc.column}`;
     const catchLc = lineAt(catchKeywordStart);
     const snippet = snippetAt(idx, constructEnd);
+    const blockViolations = [];
     const addViolation = (code, message, offset = catchKeywordStart) => {
       const lc = offset === catchKeywordStart ? catchLc : lineAt(offset);
-      violations.push({ file, line: lc.line, column: lc.column, code, message, snippet });
+      blockViolations.push({ file, line: lc.line, column: lc.column, code, message, snippet, blockId });
     };
     const addWarning = (code, message, offset = catchKeywordStart) => {
       const lc = offset === catchKeywordStart ? catchLc : lineAt(offset);
@@ -665,9 +682,24 @@ export function auditSource(source, fileLabel) {
     if (hasConsoleLog && hasThrowOutsideFn) {
       addWarning('CATCH_LOGS_AND_RETHROWS', 'catch logs to console and rethrows', catchKeywordStart);
     }
+
+    const marker = findL0AllowMarker(sourceLines, tryLc.line);
+    if (marker && blockViolations.length > 0) {
+      allowedL0.push({
+        blockId,
+        file,
+        line: tryLc.line,
+        reason: marker.reason,
+        note: marker.note,
+        codes: [...new Set(blockViolations.map((v) => v.code))].sort(),
+      });
+    } else {
+      violations.push(...blockViolations);
+    }
   }
 
   violations.sort(sortByPosition);
+  allowedL0.sort((a, b) => (a.blockId < b.blockId ? -1 : a.blockId > b.blockId ? 1 : 0));
   warnings.sort(sortByPosition);
   globalThisRefs.sort((a, b) => a.line - b.line || a.column - b.column);
 
@@ -679,9 +711,11 @@ export function auditSource(source, fileLabel) {
   return {
     file,
     violationCount: violations.length,
+    blockViolationCount: new Set(violations.map((v) => v.blockId)).size,
     warningCount: warnings.length,
     byCode: sortedByCode,
     violations,
+    allowedL0,
     warnings,
     globalThisRefs,
   };
@@ -717,6 +751,7 @@ export function auditFiles(files, options) {
   const list = Array.isArray(files) ? files : [];
 
   const violations = [];
+  const allowedL0 = [];
   const warnings = [];
   const globalThisRefs = [];
   let filesScanned = 0;
@@ -731,6 +766,7 @@ export function auditFiles(files, options) {
     filesScanned += 1;
     const res = auditSource(source, fileLabel);
     violations.push(...res.violations);
+    allowedL0.push(...res.allowedL0);
     warnings.push(...res.warnings);
     for (const ref of res.globalThisRefs) {
       globalThisRefs.push({ file: fileLabel, line: ref.line, column: ref.column });
@@ -738,6 +774,7 @@ export function auditFiles(files, options) {
   }
 
   violations.sort(sortByPosition);
+  allowedL0.sort((a, b) => (a.blockId < b.blockId ? -1 : a.blockId > b.blockId ? 1 : 0));
   warnings.sort(sortByPosition);
   globalThisRefs.sort(sortByPosition);
 
@@ -746,9 +783,34 @@ export function auditFiles(files, options) {
   const sortedByCode = {};
   for (const key of Object.keys(byCode).sort()) sortedByCode[key] = byCode[key];
 
+  const blockMap = new Map();
+  for (const v of violations) {
+    let entry = blockMap.get(v.blockId);
+    if (!entry) {
+      entry = { blockId: v.blockId, file: v.file, line: v.line, codes: new Set(), snippet: v.snippet };
+      blockMap.set(v.blockId, entry);
+    }
+    entry.codes.add(v.code);
+    if (v.line < entry.line) entry.line = v.line;
+  }
+  const uniqueBlocks = Array.from(blockMap.values())
+    .map((e) => ({
+      blockId: e.blockId,
+      file: e.file,
+      line: e.line,
+      codes: Array.from(e.codes).sort(),
+      snippet: e.snippet,
+    }))
+    .sort((a, b) => (a.blockId < b.blockId ? -1 : a.blockId > b.blockId ? 1 : 0));
+
   return {
     filesScanned,
     violationCount: violations.length,
+    blockViolationCount: uniqueBlocks.length,
+    uniqueBlocks,
+    allowedL0,
+    allowedL0Count: allowedL0.length,
+    pass: uniqueBlocks.length === 0,
     warningCount: warnings.length,
     byCode: sortedByCode,
     violations,
@@ -757,8 +819,14 @@ export function auditFiles(files, options) {
   };
 }
 
-function runCli(argv) {
-  let rootDir = process.cwd();
+export function mainCli(argv, io) {
+  const ioObj = io && typeof io === 'object' ? io : {};
+  const defaultCwd = typeof ioObj.cwd === 'string' && ioObj.cwd ? ioObj.cwd : process.cwd();
+  const writeOut = typeof ioObj.writeOut === 'function'
+    ? (s) => ioObj.writeOut(s)
+    : (s) => process.stdout.write(s);
+
+  let rootDir = defaultCwd;
   let scope = 'src';
   let inventory = false;
   let jsonPath = null;
@@ -766,7 +834,7 @@ function runCli(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--root' && i + 1 < argv.length) {
-      rootDir = path.resolve(argv[++i]);
+      rootDir = path.resolve(defaultCwd, argv[++i]);
     } else if (arg === '--scope' && i + 1 < argv.length) {
       scope = argv[++i];
     } else if (arg === '--inventory') {
@@ -793,6 +861,11 @@ function runCli(argv) {
     inventoryMode: inventory,
     filesScanned: result.filesScanned,
     violationCount: result.violationCount,
+    blockViolationCount: result.blockViolationCount,
+    uniqueBlocks: result.uniqueBlocks,
+    allowedL0: result.allowedL0,
+    allowedL0Count: result.allowedL0Count,
+    pass: result.pass,
     warningCount: result.warningCount,
     byCode: result.byCode,
     violations: result.violations,
@@ -802,18 +875,20 @@ function runCli(argv) {
 
   const codeEntries = Object.entries(result.byCode);
   const byCodeText = codeEntries.length > 0 ? codeEntries.map(([k, v]) => `${k}=${v}`).join(', ') : 'none';
-  process.stdout.write(
-    `[catch-audit] mode=${inventory ? 'inventory' : 'gate'} scope=${scope} filesScanned=${result.filesScanned} `
-    + `violationCount=${result.violationCount} warningCount=${result.warningCount} globalThisRefs=${result.globalThisRefs.length}\n`,
+  writeOut(
+    `[catch-audit] mode=${inventory ? 'inventory' : 'gate'} scope=${scope} `
+    + `blockViolationCount=${result.blockViolationCount} (raw violations=${result.violationCount}, `
+    + `filesScanned=${result.filesScanned}, allowedL0=${result.allowedL0Count}, `
+    + `globalThisRefs=${result.globalThisRefs.length}) warningCount=${result.warningCount}\n`,
   );
-  process.stdout.write(`byCode: ${byCodeText}\n`);
+  writeOut(`byCode: ${byCodeText}\n`);
 
   const perFile = new Map();
-  for (const v of result.violations) perFile.set(v.file, (perFile.get(v.file) || 0) + 1);
+  for (const b of result.uniqueBlocks) perFile.set(b.file, (perFile.get(b.file) || 0) + 1);
   const topFiles = Array.from(perFile.entries()).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).slice(0, 10);
-  process.stdout.write('top 10 files by violation count:\n');
+  writeOut('top 10 files by unique block count:\n');
   for (const [file, count] of topFiles) {
-    process.stdout.write(`  ${count}\t${file}\n`);
+    writeOut(`  ${count}\t${file}\n`);
   }
 
   const resolvedJson = jsonPath
@@ -823,12 +898,12 @@ function runCli(argv) {
   if (resolvedJson) {
     fs.mkdirSync(path.dirname(resolvedJson), { recursive: true });
     fs.writeFileSync(resolvedJson, JSON.stringify(report, null, 2) + '\n', 'utf8');
-    process.stdout.write(`json report: ${resolvedJson}\n`);
+    writeOut(`json report: ${resolvedJson}\n`);
   }
 
-  process.exitCode = inventory ? 0 : (result.violationCount > 0 ? 1 : 0);
+  return inventory ? 0 : (result.blockViolationCount > 0 ? 1 : 0);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  runCli(process.argv.slice(2));
+  process.exitCode = mainCli(process.argv.slice(2), { cwd: process.cwd(), writeOut: (s) => process.stdout.write(s) });
 }
