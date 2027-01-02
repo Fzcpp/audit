@@ -1969,9 +1969,14 @@ export function validateRenderPlanCoreBinding(coreInput) {
 // ---------------------------------------------------------------------------
 
 const EMPTY_UST1_WORDS = packUst1SideTables(null);
-// Shared empty lookup for an all-empty style clip-refbox map (read-only: the
-// staging walk only calls `Map.prototype.get` on it).
-const EMPTY_STYLE_REFBOX_MAP = new Map();
+// Shared empty dense lookup for an all-empty style clip-refbox map (zero
+// length: no writable element exists). Non-empty lookups are fresh arrays
+// per build and consumed read-only (0 = absent -> default border-box).
+const EMPTY_STYLE_REFBOX_LOOKUP = new Uint8Array(0);
+// Upper bound for a style clip-refbox map row index: the kernel keys 0-based
+// style row indices, so an index above this bound is malformed and fails
+// closed instead of forcing an unbounded dense allocation.
+const STYLE_REFBOX_MAP_MAX_NODE_INDEX = 0xffffff;
 // Shared zero-length staging words for absent resource/blend/clip-refbox rows:
 // a length-0 typed array exposes no writable elements and `stageSingle` returns
 // pointer 0 before touching wasm memory.
@@ -2013,14 +2018,18 @@ export function createRenderPlanCoreAdapter(coreInput) {
   }
 
   // M531: read the style kernel's packed `[nodeIndex, code, ...]` clip
-  // reference-box map from the bound unified core into a `Map<rowIndex, kind>`
-  // using the render-kernel reference-box kinds (CSS codes 1..5 translated
-  // 1->1, 2->2, 3->3, 4->3, 5->1). Read fresh after any style resolve: the
-  // pointer is valid only until the next resolve and `memory.grow` can detach
-  // earlier views, so the length/pointer pair is probed and the words are
-  // copied out immediately. Fails closed on malformed maps: odd word count,
-  // null pointer with non-zero length, unaligned/out-of-bounds span, or an
-  // out-of-range CSS code.
+  // reference-box map from the bound unified core into a dense `Uint8Array`
+  // row lookup (`lookup[rowIndex]` = render-kernel reference-box kind, 0 =
+  // absent) using the render-kernel reference-box kinds (CSS codes 1..5
+  // translated 1->1, 2->2, 3->3, 4->3, 5->1). One contiguous allocation
+  // replaces a Map plus its growing hash table; absence from the map is the
+  // CSS default border-box. Read fresh after any style resolve: the pointer
+  // is valid only until the next resolve and `memory.grow` can detach earlier
+  // views, so the length/pointer pair is probed and the words are read
+  // directly from the live view with no wasm call in between. Fails closed on
+  // malformed maps: odd word count, null pointer with non-zero length,
+  // unaligned/out-of-bounds span, out-of-range CSS code, or a row index above
+  // the dense lookup cap.
   function readStyleRefboxMap() {
     const fns = binding.styleRefboxMapFns;
     let lenRaw;
@@ -2059,7 +2068,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
           { pointer: ptr, length: len },
         );
       }
-      return EMPTY_STYLE_REFBOX_MAP;
+      return EMPTY_STYLE_REFBOX_LOOKUP;
     }
     if ((len % 2) !== 0) {
       throw coreError(
@@ -2084,10 +2093,13 @@ export function createRenderPlanCoreAdapter(coreInput) {
         { pointer: ptr, length: len, bytes, memoryBytes },
       );
     }
-    // The map is materialized synchronously below with no wasm call in
+    // The lookup is materialized synchronously below with no wasm call in
     // between, so the live view is read directly (no defensive copy).
     const words = new Uint32Array(memory.buffer, ptr, len);
-    const out = new Map();
+    // First pass validates every CSS code and finds the highest row index so
+    // the dense lookup can be sized exactly once (a kernel map is usually
+    // sparse: it carries only rows with an explicit non-default box).
+    let maxNodeIndex = -1;
     for (let i = 0; i < len; i += 2) {
       const nodeIndex = words[i] >>> 0;
       const code = words[i + 1] >>> 0;
@@ -2098,7 +2110,18 @@ export function createRenderPlanCoreAdapter(coreInput) {
           { nodeIndex, code },
         );
       }
-      out.set(nodeIndex, CLIP_REFBOX_CODE_TO_KIND[code]);
+      if (nodeIndex > STYLE_REFBOX_MAP_MAX_NODE_INDEX) {
+        throw coreError(
+          `air_style_clip_refbox_map carries node index ${nodeIndex} above the ${STYLE_REFBOX_MAP_MAX_NODE_INDEX} dense lookup cap`,
+          RENDER_PLAN_CORE_ERROR.STYLE_REFBOX_MAP_INVALID,
+          { nodeIndex, refboxCode: code },
+        );
+      }
+      if (nodeIndex > maxNodeIndex) maxNodeIndex = nodeIndex;
+    }
+    const out = new Uint8Array(maxNodeIndex + 1);
+    for (let i = 0; i < len; i += 2) {
+      out[words[i] >>> 0] = CLIP_REFBOX_CODE_TO_KIND[words[i + 1] >>> 0];
     }
     return out;
   }
@@ -2648,10 +2671,11 @@ export function createRenderPlanCoreAdapter(coreInput) {
   function runBuild(input, segments) {
     assertOpen();
     // M531: read the style kernel's per-node clip reference-box map ONCE per
-    // render-plan build into a plain lookup (row index -> render refbox kind).
-    // The style kernel rebuilds the map at the start of every resolve and the
-    // pointer is only valid until the next resolve, so it is read fresh here
-    // and never cached across builds. Malformed maps fail closed.
+    // render-plan build into a dense typed lookup (row index -> render refbox
+    // kind, 0 = absent -> CSS default border-box). The style kernel rebuilds
+    // the map at the start of every resolve and the pointer is only valid
+    // until the next resolve, so it is read fresh here and never cached
+    // across builds. Malformed maps fail closed.
     const styleRefboxMap = binding.styleRefboxMapAvailable ? readStyleRefboxMap() : null;
     const planEnv = {
       coreAbiVersion: binding.coreAbiVersion,
@@ -3541,8 +3565,8 @@ function clipRefboxKindForRecord(rec, styleRefboxMap) {
   if (styleRefboxMap !== null && rec.styleSourceRow) {
     const rowIndex = getStyleCoreRowIndex(rec.styleSourceRow);
     if (rowIndex !== undefined) {
-      const mapped = styleRefboxMap.get(rowIndex);
-      if (mapped !== undefined) return mapped;
+      const mapped = styleRefboxMap[rowIndex];
+      if (mapped) return mapped;
     }
   }
   return CLIP_REFBOX_KIND.BORDER_BOX;
@@ -6741,10 +6765,11 @@ export function preparePlanInput(input, env = {}) {
   // clip shapes against the UST1 clip row's stored refBox.
   const clipRefboxEnabled = env.clipRefboxAvailable === true;
   // M531: style kernel per-node clip reference-box map (`[nodeIndex, code]`
-  // rows read from `air_style_clip_refbox_map_ptr` / `_len` once per build).
-  // Only consulted for kernel-resolved style rows whose WeakMap keyword side
-  // channel is empty; absence from the map is the CSS default border-box.
-  const styleRefboxMap = env.styleRefboxMap instanceof Map ? env.styleRefboxMap : null;
+  // rows read from `air_style_clip_refbox_map_ptr` / `_len` once per build as
+  // a dense Uint8Array lookup). Only consulted for kernel-resolved style rows
+  // whose WeakMap keyword side channel is empty; absence from the map (0 or
+  // out of range) is the CSS default border-box.
+  const styleRefboxMap = env.styleRefboxMap instanceof Uint8Array ? env.styleRefboxMap : null;
   const resourceMapInput = input.resourceMap !== undefined && input.resourceMap !== null ? input.resourceMap : null;
   // nodeId -> { quadKind, resourceId, src, resource, natural, normalized, rect }
   const s2dNodeBindings = new Map();
