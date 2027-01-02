@@ -178,8 +178,8 @@
  *
  * Image resources:
  *   - `options.images` descriptors are decoded through `platform.decodeImage` (or an injected
- *     `options.decodeImage` / descriptor hook, with `options.env.decodeImage` as fallback when the
- *     primary decoder is unavailable, rejects, or returns an invalid result), uploaded as RGBA8
+ *     `options.decodeImage` / descriptor hook; `options.env.decodeImage` is never a fallback for
+ *     a missing or rejecting primary decoder), uploaded as RGBA8
  *     textures through the assembly texture pipeline under reserved page ids (IMAGE_PAGE_BASE +
  *     index), and registered in a merged resource map handed to air-runtime's render plan for
  *     `<img src>` lookups. Relative string sources resolve against `options.baseUrl` (when it is
@@ -435,13 +435,7 @@ function hasExplicitStyleKernelBinding(styleKernelOptions) {
 function coreExportsCarryRequiredSurface(exportsObj, requiredExports) {
   if (!exportsObj || typeof exportsObj !== 'object') return false;
   for (const name of requiredExports) {
-    let value;
-    try {
-      value = exportsObj[name];
-    } catch (_exportReadError) {
-      return false;
-    }
-    if (typeof value !== 'function') return false;
+    if (typeof exportsObj[name] !== 'function') return false;
   }
   return true;
 }
@@ -540,16 +534,10 @@ function sameViewport(a, b) {
     && a.dpr === b.dpr;
 }
 
-// M618: allocation-free guarded property read for the per-node clip/backdrop
-// recovery hot path. Returns the value, or SAFE_READ_FAILED when the read
-// throws (the Symbol never matches the typeof/equality guards at call sites).
-const SAFE_READ_FAILED = Symbol('airAssemblySafeReadFailed');
+// Allocation-free property read for the per-node clip/backdrop recovery hot
+// path. Host getter exceptions propagate fail-closed (ADR-037).
 function safeReadProp(target, key) {
-  try {
-    return target[key];
-  } catch {
-    return SAFE_READ_FAILED;
-  }
+  return target[key];
 }
 
 // M1002: recover `backdrop-filter` chains the resolver side record can lose.
@@ -591,102 +579,64 @@ function safeReadProp(target, key) {
 // nearest ancestor side entry instead (its effective map is freshly computed
 // for ancestors the plan already visited). Records that already carry a
 // non-empty chain pass through untouched (same reference).
-function backdropExtrasSafeGet(target, key) {
-  try {
-    return { ok: true, value: target[key] };
-  } catch {
-    return { ok: false, value: undefined };
-  }
-}
-
 function backdropDeclarationFromNodeStyle(node) {
-  try {
-    if (!node || typeof node !== 'object') return null;
-    const styleRes = backdropExtrasSafeGet(node, 'style');
-    if (!styleRes.ok) return null;
-    const style = styleRes.value;
-    if (!style) return null;
-    if (typeof style === 'string') {
-      const m = /(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*([^;]+)/i.exec(style);
-      return m ? m[1].trim() : null;
+  if (!node || typeof node !== 'object') return null;
+  const style = safeReadProp(node, 'style');
+  if (!style) return null;
+  if (typeof style === 'string') {
+    const m = /(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*([^;]+)/i.exec(style);
+    return m ? m[1].trim() : null;
+  }
+  if (typeof style !== 'object') return null;
+  let value = null;
+  for (const key of ['backdropFilter', 'backdrop-filter', '-webkit-backdrop-filter']) {
+    const direct = safeReadProp(style, key);
+    if (typeof direct === 'string' && direct.trim()) {
+      value = direct;
+      break;
     }
-    if (typeof style !== 'object') return null;
-    let value = null;
-    for (const key of ['backdropFilter', 'backdrop-filter', '-webkit-backdrop-filter']) {
-      const direct = backdropExtrasSafeGet(style, key);
-      if (direct.ok && typeof direct.value === 'string' && direct.value.trim()) {
-        value = direct.value;
+    if (direct && typeof direct === 'object') {
+      const inner = safeReadProp(direct, 'value');
+      if (typeof inner === 'string' && inner.trim()) {
+        value = inner;
         break;
       }
-      if (direct.ok && direct.value && typeof direct.value === 'object') {
-        const inner = backdropExtrasSafeGet(direct.value, 'value');
-        if (inner.ok && typeof inner.value === 'string' && inner.value.trim()) {
-          value = inner.value;
-          break;
-        }
-      }
     }
-    if (value === null) {
-      const cssText = backdropExtrasSafeGet(style, 'cssText');
-      if (cssText.ok && typeof cssText.value === 'string') {
-        const m = /(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*([^;]+)/i.exec(cssText.value);
-        if (m) value = m[1].trim();
-      }
-    }
-    if (value === null && typeof style.getPropertyValue === 'function') {
-      try {
-        const got = style.getPropertyValue('backdrop-filter');
-        if (typeof got === 'string' && got.trim()) value = got;
-      } catch { /* fall through */ }
-    }
-    return value && value.trim() !== '' ? value.trim() : null;
-  } catch {
-    return null;
   }
+  if (value === null) {
+    const cssText = safeReadProp(style, 'cssText');
+    if (typeof cssText === 'string') {
+      const m = /(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*([^;]+)/i.exec(cssText);
+      if (m) value = m[1].trim();
+    }
+  }
+  if (value === null && typeof style.getPropertyValue === 'function') {
+    const got = style.getPropertyValue('backdrop-filter');
+    if (typeof got === 'string' && got.trim()) value = got;
+  }
+  return value && value.trim() !== '' ? value.trim() : null;
 }
 
 function backdropDeclarationFromAttribute(node) {
-  try {
-    if (!node || typeof node !== 'object' || typeof node.getAttribute !== 'function') return null;
-    let raw = null;
-    try {
-      raw = node.getAttribute('style');
-    } catch {
-      return null;
-    }
-    if (typeof raw !== 'string' || !raw.trim()) return null;
-    const m = /(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*([^;]+)/i.exec(raw);
-    return m ? m[1].trim() : null;
-  } catch {
-    return null;
-  }
+  if (!node || typeof node !== 'object' || typeof node.getAttribute !== 'function') return null;
+  const raw = node.getAttribute('style');
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const m = /(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*([^;]+)/i.exec(raw);
+  return m ? m[1].trim() : null;
 }
 
 function backdropLookupSideEntry(resolver, node, pseudo) {
-  try {
-    if (!resolver || typeof resolver !== 'object' || typeof resolver._lookupSideEntry !== 'function') return null;
-    const entry = pseudo ? resolver._lookupSideEntry(node, pseudo) : resolver._lookupSideEntry(node);
-    return entry && typeof entry === 'object' ? entry : null;
-  } catch {
-    return null;
-  }
+  if (!resolver || typeof resolver !== 'object' || typeof resolver._lookupSideEntry !== 'function') return null;
+  const entry = pseudo ? resolver._lookupSideEntry(node, pseudo) : resolver._lookupSideEntry(node);
+  return entry && typeof entry === 'object' ? entry : null;
 }
 
 function backdropEffectiveRaw(entry) {
-  try {
-    if (!entry || typeof entry !== 'object') return null;
-    const effective = safeReadProp(entry, 'effective');
-    if (!effective || typeof effective.get !== 'function') return null;
-    let raw;
-    try {
-      raw = effective.get('backdrop-filter');
-    } catch {
-      return null;
-    }
-    return typeof raw === 'string' && raw.trim() !== '' ? raw : null;
-  } catch {
-    return null;
-  }
+  if (!entry || typeof entry !== 'object') return null;
+  const effective = safeReadProp(entry, 'effective');
+  if (!effective || typeof effective.get !== 'function') return null;
+  const raw = effective.get('backdrop-filter');
+  return typeof raw === 'string' && raw.trim() !== '' ? raw : null;
 }
 
 // True when a clean side entry proves the resolver cascade already decided
@@ -700,151 +650,100 @@ function backdropEffectiveRaw(entry) {
 // only proceeds on a missing/dirty entry (never resolved, pruned, or
 // invalidated before recompute).
 function backdropEntryProvesAbsent(entry) {
-  try {
-    if (!entry || typeof entry !== 'object') return false;
-    const dirtyRead = backdropExtrasSafeGet(entry, 'dirty');
-    if (!dirtyRead.ok) return false;
-    if (dirtyRead.value === true) return false;
-    const hasRead = backdropExtrasSafeGet(entry, 'effective');
-    if (!hasRead.ok || !hasRead.value || typeof hasRead.value.get !== 'function' || typeof hasRead.value.has !== 'function') return false;
-    let present = false;
-    try {
-      present = hasRead.value.has('backdrop-filter');
-    } catch {
-      return false;
-    }
-    return present === false;
-  } catch {
-    return false;
-  }
+  if (!entry || typeof entry !== 'object') return false;
+  if (safeReadProp(entry, 'dirty') === true) return false;
+  const effective = safeReadProp(entry, 'effective');
+  if (!effective || typeof effective.get !== 'function' || typeof effective.has !== 'function') return false;
+  return effective.has('backdrop-filter') === false;
 }
 
 function backdropInheritedRaw(resolver, node, pseudo) {
-  try {
-    if (pseudo) return null;
-    if (!node || typeof node !== 'object') return null;
-    let parent = null;
-    try {
-      parent = node.parentNode;
-    } catch {
-      return null;
+  if (pseudo) return null;
+  if (!node || typeof node !== 'object') return null;
+  let parent = safeReadProp(node, 'parentNode');
+  let guard = 0;
+  while (parent && guard < 64) {
+    guard += 1;
+    const entry = backdropLookupSideEntry(resolver, parent, null);
+    if (entry) {
+      const raw = backdropEffectiveRaw(entry);
+      if (raw !== null) return raw;
     }
-    let guard = 0;
-    while (parent && guard < 64) {
-      guard += 1;
-      const entry = backdropLookupSideEntry(resolver, parent, null);
-      if (entry) {
-        const raw = backdropEffectiveRaw(entry);
-        if (raw !== null) return raw;
-      }
-      try {
-        parent = parent.parentNode;
-      } catch {
-        return null;
-      }
-    }
-    return null;
-  } catch {
-    return null;
+    parent = safeReadProp(parent, 'parentNode');
   }
+  return null;
 }
 
 function backdropWinningRuleValue(recoveredRules, node, pseudo, viewport) {
-  try {
-    if (!Array.isArray(recoveredRules) || recoveredRules.length === 0) return null;
-    if (!node || typeof node !== 'object') return null;
-    const wanted = pseudo ? pseudo.trim().toLowerCase() : null;
-    let winner = null;
-    for (const entry of recoveredRules) {
-      if (!entry || typeof entry !== 'object') continue;
-      // Recovered rules carry either the compiled selector string (text path)
-      // or the decoded selector AST whose list `text` keeps the source
-      // selector text (precompiled path); resolve both through one accessor.
-      const selector = ruleSelectorTextOf(entry);
-      if (!selector) continue;
-      // Pseudo-element and element selectors live in separate worlds: a rule
-      // only wins for the pseudo it names (or for elements when it names none).
-      const isPseudoRule = /::?(?:before|after)\s*$/i.test(selector);
-      if (wanted === null && isPseudoRule) continue;
-      if (wanted !== null && !isPseudoRule) continue;
-      if (wanted !== null) {
-        const m = /::?(before|after)\s*$/i.exec(selector);
-        const named = m ? `::${m[1].toLowerCase()}` : null;
-        if (named !== wanted) continue;
-      }
-      // A rule gated behind a non-matching @media must not win recovery.
-      if (entry.media !== null && entry.media !== undefined) {
-        let mediaOk = false;
-        try {
-          mediaOk = matchesMedia(entry.media, viewport || undefined);
-        } catch {
-          mediaOk = false;
-        }
-        if (!mediaOk) continue;
-      }
-      let matches = false;
-      try {
-        if (typeof node.matches === 'function') {
-          const probeSelector = wanted !== null
-            ? selector.replace(/::?(?:before|after)\s*$/i, '').trim() || '*'
-            : selector;
-          matches = !!node.matches(probeSelector);
-        }
-      } catch {
-        matches = false;
-      }
-      if (!matches) continue;
-      if (typeof entry.value === 'string' && entry.value.trim()) winner = entry.value.trim();
+  if (!Array.isArray(recoveredRules) || recoveredRules.length === 0) return null;
+  if (!node || typeof node !== 'object') return null;
+  const wanted = pseudo ? pseudo.trim().toLowerCase() : null;
+  let winner = null;
+  for (const entry of recoveredRules) {
+    if (!entry || typeof entry !== 'object') continue;
+    // Recovered rules carry either the compiled selector string (text path)
+    // or the decoded selector AST whose list `text` keeps the source
+    // selector text (precompiled path); resolve both through one accessor.
+    const selector = ruleSelectorTextOf(entry);
+    if (!selector) continue;
+    // Pseudo-element and element selectors live in separate worlds: a rule
+    // only wins for the pseudo it names (or for elements when it names none).
+    const isPseudoRule = /::?(?:before|after)\s*$/i.test(selector);
+    if (wanted === null && isPseudoRule) continue;
+    if (wanted !== null && !isPseudoRule) continue;
+    if (wanted !== null) {
+      const m = /::?(before|after)\s*$/i.exec(selector);
+      const named = m ? `::${m[1].toLowerCase()}` : null;
+      if (named !== wanted) continue;
     }
-    return winner;
-  } catch {
-    return null;
+    // A rule gated behind a non-matching @media must not win recovery.
+    if (entry.media !== null && entry.media !== undefined) {
+      if (!matchesMedia(entry.media, viewport || undefined)) continue;
+    }
+    let matches = false;
+    if (typeof node.matches === 'function') {
+      const probeSelector = wanted !== null
+        ? selector.replace(/::?(?:before|after)\s*$/i, '').trim() || '*'
+        : selector;
+      matches = !!node.matches(probeSelector);
+    }
+    if (!matches) continue;
+    if (typeof entry.value === 'string' && entry.value.trim()) winner = entry.value.trim();
   }
+  return winner;
 }
 
 function backdropFilterOptsForEntry(entry, viewport, resolver) {
-  try {
-    let fontSize = 16;
-    let color = { r: 0, g: 0, b: 0, a: 1 };
-    if (entry && typeof entry === 'object') {
-      const fontSizeValue = safeReadProp(entry, 'fontSize');
-      if (typeof fontSizeValue === 'number' && Number.isFinite(fontSizeValue) && fontSizeValue > 0) {
-        fontSize = fontSizeValue;
-      }
-      const colorValue = safeReadProp(entry, 'color');
-      if (colorValue && typeof colorValue === 'object') {
-        color = colorValue;
-      }
+  let fontSize = 16;
+  let color = { r: 0, g: 0, b: 0, a: 1 };
+  if (entry && typeof entry === 'object') {
+    const fontSizeValue = safeReadProp(entry, 'fontSize');
+    if (typeof fontSizeValue === 'number' && Number.isFinite(fontSizeValue) && fontSizeValue > 0) {
+      fontSize = fontSizeValue;
     }
-    let rootFontSize = fontSize;
-    if (entry && typeof entry === 'object') {
-      const rootValue = safeReadProp(entry, 'rootFontSizeForChildren');
-      if (typeof rootValue === 'number' && Number.isFinite(rootValue) && rootValue > 0) {
-        rootFontSize = rootValue;
-      }
+    const colorValue = safeReadProp(entry, 'color');
+    if (colorValue && typeof colorValue === 'object') {
+      color = colorValue;
     }
-    const vp = viewport && typeof viewport === 'object' ? viewport : { width: 0, height: 0 };
-    void resolver;
-    return {
-      currentColor: color,
-      lengthCtx: {
-        parentFontSize: fontSize,
-        rootFontSize,
-        viewport: vp,
-        percentBase: typeof vp.width === 'number' && Number.isFinite(vp.width) ? vp.width : 0,
-      },
-    };
-  } catch {
-    return {
-      currentColor: { r: 0, g: 0, b: 0, a: 1 },
-      lengthCtx: {
-        parentFontSize: 16,
-        rootFontSize: 16,
-        viewport: viewport && typeof viewport === 'object' ? viewport : { width: 0, height: 0 },
-        percentBase: 0,
-      },
-    };
   }
+  let rootFontSize = fontSize;
+  if (entry && typeof entry === 'object') {
+    const rootValue = safeReadProp(entry, 'rootFontSizeForChildren');
+    if (typeof rootValue === 'number' && Number.isFinite(rootValue) && rootValue > 0) {
+      rootFontSize = rootValue;
+    }
+  }
+  const vp = viewport && typeof viewport === 'object' ? viewport : { width: 0, height: 0 };
+  void resolver;
+  return {
+    currentColor: color,
+    lengthCtx: {
+      parentFontSize: fontSize,
+      rootFontSize,
+      viewport: vp,
+      percentBase: typeof vp.width === 'number' && Number.isFinite(vp.width) ? vp.width : 0,
+    },
+  };
 }
 
 // M540/M562: filter chains are parsed exclusively by the bound value-core
@@ -889,81 +788,36 @@ function isCssWideKeywordValue(raw) {
 }
 
 function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recoveredRules, pseudoRecoveredRules, caches, viewport) {
-  try {
-    if (extras && typeof extras !== 'object') return extras;
-    const existingValue = extras ? safeReadProp(extras, 'backdropFilter') : undefined;
-    const existingOk = !extras || existingValue !== SAFE_READ_FAILED;
-    if (!node || typeof node !== 'object') return extras;
-    const isElement = typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
-    if (!isElement) return extras;
-    // M1002 r2: a dirty entry's cached extras predate its invalidation — a
-    // non-empty chain on the record is stale, not proof of the current
-    // computed value, so clean-entry pass-through must not short-circuit it.
-    // M618: one side-entry lookup serves both the dirty probe and recovery.
-    let entryDirtyForPass = false;
-    let entry = null;
-    try {
-      entry = backdropLookupSideEntry(resolver, node, pseudo);
-      entryDirtyForPass = !!(entry && entry.dirty === true);
-    } catch {
-      entryDirtyForPass = false;
+  if (extras && typeof extras !== 'object') return extras;
+  const existingValue = extras ? safeReadProp(extras, 'backdropFilter') : undefined;
+  if (!node || typeof node !== 'object') return extras;
+  const tagName = safeReadProp(node, 'tagName');
+  const isElement = typeof tagName === 'string' && tagName.length > 0 && tagName[0] !== '#';
+  if (!isElement) return extras;
+  let entry = backdropLookupSideEntry(resolver, node, pseudo);
+  const entryDirtyForPass = !!(entry && entry.dirty === true);
+  if (!entryDirtyForPass && Array.isArray(existingValue) && existingValue.length > 0) return extras;
+  if (!entry && resolver && typeof resolver === 'object') {
+    let alreadyRefreshed = false;
+    if (caches && caches.refreshStamp && typeof caches.refreshStamp.get === 'function'
+      && typeof caches.frameGeneration === 'number') {
+      alreadyRefreshed = caches.refreshStamp.get(node) === caches.frameGeneration;
+      if (!alreadyRefreshed) caches.refreshStamp.set(node, caches.frameGeneration);
     }
-    if (!entryDirtyForPass && existingOk && Array.isArray(existingValue) && existingValue.length > 0) return extras;
-    // Missing entry (unresolved/pruned, or invalidated before its recompute):
-    // refresh this single node with the CURRENT frame viewport so the cache
-    // is keyed correctly. Never resolve without a viewport (M953).
-    // Pseudo-elements refresh via resolvePseudo. An existing dirty entry is
-    // deliberately NOT refreshed here: the runtime style pass owns dirty
-    // recomputation, and a per-node resolve inside boxExtrasOf would defeat
-    // its batched invalidation (the clip recovery above keeps the same
-    // read-only discipline). Dirty entries fall through to the live-inline
-    // and stylesheet reads below, then to the proves-absent gate.
-    // M1002 r2: at most one refresh per node per assembly frame generation
-    // (deps.boxExtrasOf is normally called once per node per frame by the
-    // runtime, but a repeated call must not re-resolve). Frames without a
-    // generation stamp (direct unit calls) keep the plain one-shot refresh.
-    if (!entry && resolver && typeof resolver === 'object') {
-      let alreadyRefreshed = false;
-      try {
-        if (caches && caches.refreshStamp && typeof caches.refreshStamp.get === 'function'
-          && typeof caches.frameGeneration === 'number') {
-          alreadyRefreshed = caches.refreshStamp.get(node) === caches.frameGeneration;
-          if (!alreadyRefreshed) caches.refreshStamp.set(node, caches.frameGeneration);
-        }
-      } catch { alreadyRefreshed = false; }
-      if (!alreadyRefreshed) {
-        try {
-          if (pseudo && typeof resolver.resolvePseudo === 'function') {
-            resolver.resolvePseudo(node, pseudo, { viewport });
-          } else if (!pseudo && typeof resolver.resolveNode === 'function') {
-            resolver.resolveNode(node, { viewport });
-          }
-        } catch { /* fall through to declaration recovery */ }
-        entry = backdropLookupSideEntry(resolver, node, pseudo);
+    if (!alreadyRefreshed) {
+      if (pseudo && typeof resolver.resolvePseudo === 'function') {
+        resolver.resolvePseudo(node, pseudo, { viewport });
+      } else if (!pseudo && typeof resolver.resolveNode === 'function') {
+        resolver.resolveNode(node, { viewport });
       }
+      entry = backdropLookupSideEntry(resolver, node, pseudo);
     }
+  }
 
-    const rules = pseudo ? pseudoRecoveredRules : recoveredRules;
-    let raw = backdropEffectiveRaw(entry);
-    // Clean entry that computed WITHOUT a backdrop-filter: the cascade's
-    // answer under the current rules (no declaration, `none` winner, or a
-    // validator-dropped invalid value). Recovery must not resurrect a
-    // chain from the assembly's compile-time rule snapshot here — that is
-    // what keeps a host `setRules` swap authoritative. The one exception
-    // is a live inline declaration the entry predates (covers inline edits
-    // whose invalidation has not been folded into the side cache yet —
-    // the inline text is read straight off the node, so it cannot be
-    // staler than the entry).
-    // M1002 r2: a dirty entry predates its invalidation, so its raw text (or
-    // its proves-absent snapshot) is stale by construction. Dirty entries
-    // skip both snapshot reads below and fall through to the live-inline /
-    // stylesheet recovery, which reads current declarations off the node.
-    let entryDirty = false;
-    try {
-      entryDirty = !!(entry && entry.dirty === true);
-    } catch {
-      entryDirty = false;
-    }
+  const rules = pseudo ? pseudoRecoveredRules : recoveredRules;
+  let raw = backdropEffectiveRaw(entry);
+  const entryDirty = !!(entry && entry.dirty === true);
+  {
     if (raw === null && entry && backdropEntryProvesAbsent(entry) && !entryDirty && !pseudo) {
       const live = backdropDeclarationFromNodeStyle(node) || backdropDeclarationFromAttribute(node);
       if (live === null) return extras;
@@ -1046,9 +900,6 @@ function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recov
       fontVariantNumeric: ['normal'],
     };
     return { ...base, backdropFilter: parsed };
-  } catch (backdropError) {
-    if (backdropError instanceof ValueCoreAdapterError) throw backdropError;
-    return extras;
   }
 }
 
@@ -1068,158 +919,115 @@ function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recov
 // padding/content reference boxes need are stamped alongside. Records that
 // already carry a structured clip, nodes with no clip-path declaration, and
 // declaration forms that stay unparseable (`none`, `url()`, `path()`) pass
-// through untouched (same reference). Never throws.
-function clipExtrasSafeGet(target, key) {
-  try {
-    return { ok: true, value: target[key] };
-  } catch {
-    return { ok: false, value: undefined };
-  }
-}
-
+// through untouched (same reference). Host getter, DOM method and kernel
+// exceptions propagate fail-closed (ADR-037); invalid CSS syntax still yields
+// `null` from the non-throwing basic-shape parser.
 function clipDeclarationFromNodeStyle(node) {
-  try {
-    if (!node || typeof node !== 'object') return null;
-    const style = safeReadProp(node, 'style');
-    if (style === SAFE_READ_FAILED) return null;
-    if (!style) return null;
-    if (typeof style === 'string') {
-      const m = /(?:^|;)\s*clip-path\s*:\s*([^;]+)/i.exec(style);
-      return m ? m[1].trim() : null;
-    }
-    if (typeof style !== 'object') return null;
-    let value = null;
-    const direct = safeReadProp(style, 'clipPath');
-    if (typeof direct === 'string' && direct.trim()) value = direct;
-    else if (direct && typeof direct === 'object') {
-      const inner = safeReadProp(direct, 'value');
-      if (typeof inner === 'string' && inner.trim()) value = inner;
-    }
-    if (value === null) {
-      const kebab = safeReadProp(style, 'clip-path');
-      if (typeof kebab === 'string' && kebab.trim()) value = kebab;
-    }
-    if (value === null) {
-      const cssText = safeReadProp(style, 'cssText');
-      if (typeof cssText === 'string') {
-        const m = /(?:^|;)\s*clip-path\s*:\s*([^;]+)/i.exec(cssText);
-        if (m) value = m[1].trim();
-      }
-    }
-    if (value === null && typeof style.getPropertyValue === 'function') {
-      try {
-        const got = style.getPropertyValue('clip-path');
-        if (typeof got === 'string' && got.trim()) value = got;
-      } catch { /* fall through */ }
-    }
-    return value && value.trim() !== '' ? value.trim() : null;
-  } catch {
-    return null;
+  if (!node || typeof node !== 'object') return null;
+  const style = safeReadProp(node, 'style');
+  if (!style) return null;
+  if (typeof style === 'string') {
+    const m = /(?:^|;)\s*clip-path\s*:\s*([^;]+)/i.exec(style);
+    return m ? m[1].trim() : null;
   }
+  if (typeof style !== 'object') return null;
+  let value = null;
+  const direct = safeReadProp(style, 'clipPath');
+  if (typeof direct === 'string' && direct.trim()) value = direct;
+  else if (direct && typeof direct === 'object') {
+    const inner = safeReadProp(direct, 'value');
+    if (typeof inner === 'string' && inner.trim()) value = inner;
+  }
+  if (value === null) {
+    const kebab = safeReadProp(style, 'clip-path');
+    if (typeof kebab === 'string' && kebab.trim()) value = kebab;
+  }
+  if (value === null) {
+    const cssText = safeReadProp(style, 'cssText');
+    if (typeof cssText === 'string') {
+      const m = /(?:^|;)\s*clip-path\s*:\s*([^;]+)/i.exec(cssText);
+      if (m) value = m[1].trim();
+    }
+  }
+  if (value === null && typeof style.getPropertyValue === 'function') {
+    const got = style.getPropertyValue('clip-path');
+    if (typeof got === 'string' && got.trim()) value = got;
+  }
+  return value && value.trim() !== '' ? value.trim() : null;
 }
 
 function clipDeclarationFromAttribute(node) {
-  try {
-    if (!node || typeof node !== 'object' || typeof node.getAttribute !== 'function') return null;
-    let raw = null;
-    try {
-      raw = node.getAttribute('style');
-    } catch {
-      return null;
-    }
-    if (typeof raw !== 'string' || !raw.trim()) return null;
-    const m = /(?:^|;)\s*clip-path\s*:\s*([^;]+)/i.exec(raw);
-    return m ? m[1].trim() : null;
-  } catch {
-    return null;
-  }
+  if (!node || typeof node !== 'object' || typeof node.getAttribute !== 'function') return null;
+  const raw = node.getAttribute('style');
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const m = /(?:^|;)\s*clip-path\s*:\s*([^;]+)/i.exec(raw);
+  return m ? m[1].trim() : null;
 }
 
 function clipDeclarationFromRecoveredRules(recoveredRules, resolver, node, pseudo) {
-  try {
-    if (!Array.isArray(recoveredRules) || recoveredRules.length === 0) return null;
-    if (!node || typeof node !== 'object') return null;
-    const wanted = pseudo ? pseudo.trim().toLowerCase() : null;
-    let winner = null;
-    for (const entry of recoveredRules) {
-      if (!entry || typeof entry !== 'object') continue;
-      // Recovered rules carry either the compiled selector string (text path)
-      // or the decoded selector AST whose list `text` keeps the source
-      // selector text (precompiled path); resolve both through one accessor.
-      const selector = ruleSelectorTextOf(entry);
-      if (!selector) continue;
-      // Pseudo-element and element selectors live in separate worlds: a rule
-      // only wins for the pseudo it names (or for elements when it names none).
-      const isPseudoRule = /::?(?:before|after)\s*$/i.test(selector);
-      if (wanted === null && isPseudoRule) continue;
-      if (wanted !== null && !isPseudoRule) continue;
-      if (wanted !== null) {
-        const m = /::?(before|after)\s*$/i.exec(selector);
-        const named = m ? `::${m[1].toLowerCase()}` : null;
-        if (named !== wanted) continue;
-      }
-      let matches = false;
-      try {
-        if (typeof node.matches === 'function') {
-          const probeSelector = wanted !== null
-            ? selector.replace(/::?(?:before|after)\s*$/i, '').trim() || '*'
-            : selector;
-          matches = !!node.matches(probeSelector);
-        }
-      } catch {
-        matches = false;
-      }
-      if (!matches) continue;
-      if (typeof entry.value === 'string' && entry.value.trim()) winner = entry.value.trim();
+  if (!Array.isArray(recoveredRules) || recoveredRules.length === 0) return null;
+  if (!node || typeof node !== 'object') return null;
+  const wanted = pseudo ? pseudo.trim().toLowerCase() : null;
+  let winner = null;
+  for (const entry of recoveredRules) {
+    if (!entry || typeof entry !== 'object') continue;
+    // Recovered rules carry either the compiled selector string (text path)
+    // or the decoded selector AST whose list `text` keeps the source
+    // selector text (precompiled path); resolve both through one accessor.
+    const selector = ruleSelectorTextOf(entry);
+    if (!selector) continue;
+    // Pseudo-element and element selectors live in separate worlds: a rule
+    // only wins for the pseudo it names (or for elements when it names none).
+    const isPseudoRule = /::?(?:before|after)\s*$/i.test(selector);
+    if (wanted === null && isPseudoRule) continue;
+    if (wanted !== null && !isPseudoRule) continue;
+    if (wanted !== null) {
+      const m = /::?(before|after)\s*$/i.exec(selector);
+      const named = m ? `::${m[1].toLowerCase()}` : null;
+      if (named !== wanted) continue;
     }
-    return winner;
-  } catch {
-    return null;
+    let matches = false;
+    if (typeof node.matches === 'function') {
+      const probeSelector = wanted !== null
+        ? selector.replace(/::?(?:before|after)\s*$/i, '').trim() || '*'
+        : selector;
+      matches = !!node.matches(probeSelector);
+    }
+    if (!matches) continue;
+    if (typeof entry.value === 'string' && entry.value.trim()) winner = entry.value.trim();
   }
+  return winner;
 }
 
 function clipLookupSideEntry(resolver, node, pseudo) {
-  try {
-    if (!resolver || typeof resolver !== 'object' || typeof resolver._lookupSideEntry !== 'function') return null;
-    const entry = pseudo ? resolver._lookupSideEntry(node, pseudo) : resolver._lookupSideEntry(node);
-    return entry && typeof entry === 'object' ? entry : null;
-  } catch {
-    return null;
-  }
+  if (!resolver || typeof resolver !== 'object' || typeof resolver._lookupSideEntry !== 'function') return null;
+  const entry = pseudo ? resolver._lookupSideEntry(node, pseudo) : resolver._lookupSideEntry(node);
+  return entry && typeof entry === 'object' ? entry : null;
 }
 
 function clipDeclarationForNode(resolver, node, pseudo, recoveredRules, entry) {
-  try {
-    if (!node || typeof node !== 'object') return null;
-    if (!pseudo) {
-      const fromStyle = clipDeclarationFromNodeStyle(node);
-      if (fromStyle !== null) return fromStyle;
-      const fromAttr = clipDeclarationFromAttribute(node);
-      if (fromAttr !== null) return fromAttr;
-      const fromRules = clipDeclarationFromRecoveredRules(recoveredRules, resolver, node, pseudo);
-      if (fromRules !== null) return fromRules;
-    } else {
-      const fromRules = clipDeclarationFromRecoveredRules(recoveredRules, resolver, node, pseudo);
-      if (fromRules !== null) return fromRules;
-    }
-    // Read-only peek at the resolver's side table. Never call resolveNode /
-    // resolvePseudo here: this runs inside boxExtrasOf for every node (including
-    // text nodes during render-plan child classification), and resolving with a
-    // missing/default viewport would overwrite viewport-keyed cache entries and
-    // force full-tree StyleRecord recomputes on every frame.
-    if (!entry || typeof entry !== 'object') return null;
-    const effective = safeReadProp(entry, 'effective');
-    if (!effective || typeof effective.get !== 'function') return null;
-    let raw;
-    try {
-      raw = effective.get('clip-path');
-    } catch {
-      return null;
-    }
-    return typeof raw === 'string' && raw.trim() !== '' ? raw : null;
-  } catch {
-    return null;
+  if (!node || typeof node !== 'object') return null;
+  if (!pseudo) {
+    const fromStyle = clipDeclarationFromNodeStyle(node);
+    if (fromStyle !== null) return fromStyle;
+    const fromAttr = clipDeclarationFromAttribute(node);
+    if (fromAttr !== null) return fromAttr;
+    const fromRules = clipDeclarationFromRecoveredRules(recoveredRules, resolver, node, pseudo);
+    if (fromRules !== null) return fromRules;
+  } else {
+    const fromRules = clipDeclarationFromRecoveredRules(recoveredRules, resolver, node, pseudo);
+    if (fromRules !== null) return fromRules;
   }
+  // Read-only peek at the resolver's side table. Never call resolveNode /
+  // resolvePseudo here: this runs inside boxExtrasOf for every node (including
+  // text nodes during render-plan child classification), and resolving with a
+  // missing/default viewport would overwrite viewport-keyed cache entries and
+  // force full-tree StyleRecord recomputes on every frame.
+  if (!entry || typeof entry !== 'object') return null;
+  const effective = safeReadProp(entry, 'effective');
+  if (!effective || typeof effective.get !== 'function') return null;
+  const raw = effective.get('clip-path');
+  return typeof raw === 'string' && raw.trim() !== '' ? raw : null;
 }
 
 const V2_INSET_F32 = new Float32Array(1);
@@ -1239,38 +1047,30 @@ function readV2PxLength(words, unitWord, valueWord) {
 }
 
 function clipReferenceInsetsForEntry(entry, resolver, node, pseudo) {
-  try {
-    let words = null;
-    if (entry && typeof entry === 'object') {
-      const rowRes = clipExtrasSafeGet(entry, 'styleRecordV2');
-      if (rowRes.ok && rowRes.value && typeof rowRes.value.length === 'number') words = rowRes.value;
-    }
-    if (!words && resolver && typeof resolver.getStyleRecordV2 === 'function' && node && typeof node === 'object') {
-      try {
-        const row = resolver.getStyleRecordV2(node, pseudo ? pseudo : undefined);
-        if (row && typeof row.length === 'number') words = row;
-      } catch {
-        words = null;
-      }
-    }
-    if (!words || words.length < STYLE_RECORD_V2_STRIDE_WORDS) return null;
-    return {
-      border: {
-        top: readV2PxLength(words, STYLE_V2_WORD.BORDER_TOP_WIDTH_UNIT, STYLE_V2_WORD.BORDER_TOP_WIDTH_VALUE),
-        right: readV2PxLength(words, STYLE_V2_WORD.BORDER_RIGHT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_RIGHT_WIDTH_VALUE),
-        bottom: readV2PxLength(words, STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_UNIT, STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_VALUE),
-        left: readV2PxLength(words, STYLE_V2_WORD.BORDER_LEFT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_LEFT_WIDTH_VALUE),
-      },
-      padding: {
-        top: readV2PxLength(words, STYLE_V2_WORD.PADDING_TOP_UNIT, STYLE_V2_WORD.PADDING_TOP_VALUE),
-        right: readV2PxLength(words, STYLE_V2_WORD.PADDING_RIGHT_UNIT, STYLE_V2_WORD.PADDING_RIGHT_VALUE),
-        bottom: readV2PxLength(words, STYLE_V2_WORD.PADDING_BOTTOM_UNIT, STYLE_V2_WORD.PADDING_BOTTOM_VALUE),
-        left: readV2PxLength(words, STYLE_V2_WORD.PADDING_LEFT_UNIT, STYLE_V2_WORD.PADDING_LEFT_VALUE),
-      },
-    };
-  } catch {
-    return null;
+  let words = null;
+  if (entry && typeof entry === 'object') {
+    const row = safeReadProp(entry, 'styleRecordV2');
+    if (row && typeof row.length === 'number') words = row;
   }
+  if (!words && resolver && typeof resolver.getStyleRecordV2 === 'function' && node && typeof node === 'object') {
+    const row = resolver.getStyleRecordV2(node, pseudo ? pseudo : undefined);
+    if (row && typeof row.length === 'number') words = row;
+  }
+  if (!words || words.length < STYLE_RECORD_V2_STRIDE_WORDS) return null;
+  return {
+    border: {
+      top: readV2PxLength(words, STYLE_V2_WORD.BORDER_TOP_WIDTH_UNIT, STYLE_V2_WORD.BORDER_TOP_WIDTH_VALUE),
+      right: readV2PxLength(words, STYLE_V2_WORD.BORDER_RIGHT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_RIGHT_WIDTH_VALUE),
+      bottom: readV2PxLength(words, STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_UNIT, STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_VALUE),
+      left: readV2PxLength(words, STYLE_V2_WORD.BORDER_LEFT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_LEFT_WIDTH_VALUE),
+    },
+    padding: {
+      top: readV2PxLength(words, STYLE_V2_WORD.PADDING_TOP_UNIT, STYLE_V2_WORD.PADDING_TOP_VALUE),
+      right: readV2PxLength(words, STYLE_V2_WORD.PADDING_RIGHT_UNIT, STYLE_V2_WORD.PADDING_RIGHT_VALUE),
+      bottom: readV2PxLength(words, STYLE_V2_WORD.PADDING_BOTTOM_UNIT, STYLE_V2_WORD.PADDING_BOTTOM_VALUE),
+      left: readV2PxLength(words, STYLE_V2_WORD.PADDING_LEFT_UNIT, STYLE_V2_WORD.PADDING_LEFT_VALUE),
+    },
+  };
 }
 
 function sameClipInsets(a, b) {
@@ -1287,110 +1087,97 @@ function sameClipInsets(a, b) {
 const CLIP_PARSE_CACHE_LIMIT = 1024;
 
 function cachedParseBasicClipPath(raw, parseCache) {
-  try {
+  if (parseCache && typeof parseCache.has === 'function') {
     if (parseCache.has(raw)) return parseCache.get(raw);
     const parsed = parseBasicClipPath(raw);
     if (parseCache.size >= CLIP_PARSE_CACHE_LIMIT) parseCache.clear();
     parseCache.set(raw, parsed);
     return parsed;
-  } catch {
-    return parseBasicClipPath(raw);
   }
+  return parseBasicClipPath(raw);
 }
 
 function adaptClipPathExtrasForPaint(extras, resolver, node, pseudo, recoveredRules, pseudoRecoveredRules, caches) {
-  try {
-    if (extras && typeof extras !== 'object') return extras;
-    if (extras) {
-      const existingClipPath = safeReadProp(extras, 'clipPath');
-      if (existingClipPath && typeof existingClipPath === 'object') return extras;
-    }
-    if (!node || typeof node !== 'object') return extras;
-    const isElement = typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
-    if (!isElement) return extras;
-    const entry = clipLookupSideEntry(resolver, node, pseudo);
-    const rules = pseudo ? pseudoRecoveredRules : recoveredRules;
-    const raw = clipDeclarationForNode(resolver, node, pseudo, rules, entry);
-    if (raw === null) return extras;
-
-    const pseudoKey = pseudo ? String(pseudo).trim().toLowerCase() : '';
-    let byPseudo = null;
-    let cached = null;
-    if (caches && caches.byNode) {
-      try {
-        byPseudo = caches.byNode.get(node) || null;
-        cached = byPseudo ? (byPseudo.get(pseudoKey) || null) : null;
-      } catch {
-        byPseudo = null;
-        cached = null;
-      }
-    }
-
-    let insets = null;
-    let insetsFresh = false;
-    if (cached && cached.raw === raw && cached.baseExtras === extras) {
-      if (cached.needsInsets) {
-        if (cached.entry === entry) return cached.result;
-        insets = clipReferenceInsetsForEntry(entry, resolver, node, pseudo);
-        insetsFresh = true;
-        if (sameClipInsets(cached.insets, insets)) return cached.result;
-      } else {
-        return cached.result;
-      }
-    }
-
-    const parsed = cached && cached.raw === raw
-      ? cached.parsed
-      : cachedParseBasicClipPath(raw, caches && caches.parseCache);
-    let out = extras;
-    let needsInsets = false;
-    if (parsed !== null) {
-      const base = extras && typeof extras === 'object' ? extras : {
-        objectFit: 'fill',
-        objectPosition: '50% 50%',
-        filter: [],
-        backdropFilter: [],
-        fontVariantNumeric: ['normal'],
-      };
-      out = { ...base, clipPath: parsed };
-      const refBoxValue = safeReadProp(parsed, 'refBox');
-      needsInsets = refBoxValue === 'padding-box' || refBoxValue === 'content-box';
-      if (needsInsets) {
-        if (!insetsFresh) insets = clipReferenceInsetsForEntry(entry, resolver, node, pseudo);
-        if (insets) {
-          try {
-            Object.defineProperty(out, 'clipReferenceInsets', {
-              value: insets,
-              enumerable: false,
-              configurable: true,
-              writable: true,
-            });
-          } catch { /* resolution then fails closed for that shape */ }
-        }
-      }
-    }
-
-    if (caches && caches.byNode) {
-      try {
-        if (!byPseudo) {
-          byPseudo = new Map();
-          caches.byNode.set(node, byPseudo);
-        }
-        byPseudo.set(pseudoKey, {
-          raw,
-          baseExtras: extras,
-          entry,
-          needsInsets,
-          insets,
-          parsed,
-          result: out,
-        });
-      } catch { /* cache is best-effort */ }
-    }
-    return out;
-  } catch {
-    return extras;
+  if (extras && typeof extras !== 'object') return extras;
+  if (extras) {
+    const existingClipPath = safeReadProp(extras, 'clipPath');
+    if (existingClipPath && typeof existingClipPath === 'object') return extras;
   }
+  if (!node || typeof node !== 'object') return extras;
+  const tagName = safeReadProp(node, 'tagName');
+  const isElement = typeof tagName === 'string' && tagName.length > 0 && tagName[0] !== '#';
+  if (!isElement) return extras;
+  const entry = clipLookupSideEntry(resolver, node, pseudo);
+  const rules = pseudo ? pseudoRecoveredRules : recoveredRules;
+  const raw = clipDeclarationForNode(resolver, node, pseudo, rules, entry);
+  if (raw === null) return extras;
+
+  const pseudoKey = pseudo ? String(pseudo).trim().toLowerCase() : '';
+  let byPseudo = null;
+  let cached = null;
+  if (caches && caches.byNode) {
+    byPseudo = caches.byNode.get(node) || null;
+    cached = byPseudo ? (byPseudo.get(pseudoKey) || null) : null;
+  }
+
+  let insets = null;
+  let insetsFresh = false;
+  if (cached && cached.raw === raw && cached.baseExtras === extras) {
+    if (cached.needsInsets) {
+      if (cached.entry === entry) return cached.result;
+      insets = clipReferenceInsetsForEntry(entry, resolver, node, pseudo);
+      insetsFresh = true;
+      if (sameClipInsets(cached.insets, insets)) return cached.result;
+    } else {
+      return cached.result;
+    }
+  }
+
+  const parsed = cached && cached.raw === raw
+    ? cached.parsed
+    : cachedParseBasicClipPath(raw, caches && caches.parseCache);
+  let out = extras;
+  let needsInsets = false;
+  if (parsed !== null) {
+    const base = extras && typeof extras === 'object' ? extras : {
+      objectFit: 'fill',
+      objectPosition: '50% 50%',
+      filter: [],
+      backdropFilter: [],
+      fontVariantNumeric: ['normal'],
+    };
+    out = { ...base, clipPath: parsed };
+    const refBoxValue = safeReadProp(parsed, 'refBox');
+    needsInsets = refBoxValue === 'padding-box' || refBoxValue === 'content-box';
+    if (needsInsets) {
+      if (!insetsFresh) insets = clipReferenceInsetsForEntry(entry, resolver, node, pseudo);
+      if (insets) {
+        Object.defineProperty(out, 'clipReferenceInsets', {
+          value: insets,
+          enumerable: false,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
+  }
+
+  if (caches && caches.byNode) {
+    if (!byPseudo) {
+      byPseudo = new Map();
+      caches.byNode.set(node, byPseudo);
+    }
+    byPseudo.set(pseudoKey, {
+      raw,
+      baseExtras: extras,
+      entry,
+      needsInsets,
+      insets,
+      parsed,
+      result: out,
+    });
+  }
+  return out;
 }
 
 function normalizeHtml(value) {
@@ -2082,24 +1869,15 @@ function normalizeCompositeOptions(value) {
 // least one pseudo-element rule. StyleResolver keeps the parsed pseudo rules in `_pseudoRules`
 // (checked without allocating the copied array `getPseudoRules()` returns); custom resolvers fall
 // back to `getPseudoRules()`, and resolvers without it are treated as rule-bearing so the layout
-// callbacks can answer per pseudo.
+// callbacks can answer per pseudo. Resolver getter/method failures propagate.
 function resolverHasPseudoRules(resolver) {
   if (!resolver || typeof resolver !== 'object') return false;
   if (typeof resolver.resolvePseudo !== 'function' || typeof resolver.getPseudoContent !== 'function') return false;
-  let internal;
-  try {
-    internal = resolver._pseudoRules;
-  } catch (_pseudoRulesReadError) {
-    internal = undefined;
-  }
+  const internal = resolver._pseudoRules;
   if (Array.isArray(internal)) return internal.length > 0;
   if (typeof resolver.getPseudoRules === 'function') {
-    try {
-      const rules = resolver.getPseudoRules();
-      return Array.isArray(rules) && rules.length > 0;
-    } catch (_pseudoRulesError) {
-      return false;
-    }
+    const rules = resolver.getPseudoRules();
+    return Array.isArray(rules) && rules.length > 0;
   }
   return true;
 }
@@ -2200,12 +1978,7 @@ const KERNEL_SIDE_TABLE_POOL_KEYS = Object.freeze([
 // resolve through `getStyleRecordV2Interner(tables)`.
 function seedKernelSideTablePools(tables) {
   if (!tables || typeof tables !== 'object') return tables;
-  let interner;
-  try {
-    interner = getStyleRecordV2Interner(tables);
-  } catch (_internerError) {
-    return tables;
-  }
+  const interner = getStyleRecordV2Interner(tables);
   if (!interner || typeof interner !== 'object') return tables;
   for (const key of KERNEL_SIDE_TABLE_POOL_KEYS) {
     const pool = tables[key];
@@ -2541,12 +2314,8 @@ export function createAir1RuntimeAssembly(options = {}) {
       const previous = inlineProviderPrevious;
       inlineProviderInstalledValue = null;
       inlineProviderPrevious = null;
-      try {
-        if (getInlineCoreAdapterProvider() === installed) {
-          setInlineCoreAdapterProvider(previous ?? null);
-        }
-      } catch (_inlineProviderRestoreError) {
-        // Best-effort teardown.
+      if (getInlineCoreAdapterProvider() === installed) {
+        setInlineCoreAdapterProvider(previous ?? null);
       }
     }
     if (valueProviderInstalled) {
@@ -2555,12 +2324,8 @@ export function createAir1RuntimeAssembly(options = {}) {
       const previous = valueProviderPrevious;
       valueProviderInstalledValue = null;
       valueProviderPrevious = null;
-      try {
-        if (getValueCoreAdapterProvider() === installed) {
-          setValueCoreAdapterProvider(previous ?? null);
-        }
-      } catch (_valueProviderRestoreError) {
-        // Best-effort teardown.
+      if (getValueCoreAdapterProvider() === installed) {
+        setValueCoreAdapterProvider(previous ?? null);
       }
     }
     if (queryProviderInstalled) {
@@ -2569,15 +2334,11 @@ export function createAir1RuntimeAssembly(options = {}) {
       const previous = queryProviderPrevious;
       queryProviderInstalledValue = null;
       queryProviderPrevious = null;
-      try {
-        if (doc && typeof doc.setQueryCoreProvider === 'function') {
-          const current = typeof doc.getQueryCoreProvider === 'function'
-            ? doc.getQueryCoreProvider()
-            : (doc._queryCoreProvider ?? null);
-          if (current === installed) doc.setQueryCoreProvider(previous ?? null);
-        }
-      } catch (_queryProviderRestoreError) {
-        // Best-effort teardown.
+      if (doc && typeof doc.setQueryCoreProvider === 'function') {
+        const current = typeof doc.getQueryCoreProvider === 'function'
+          ? doc.getQueryCoreProvider()
+          : (doc._queryCoreProvider ?? null);
+        if (current === installed) doc.setQueryCoreProvider(previous ?? null);
       }
     }
   }
@@ -2595,13 +2356,9 @@ export function createAir1RuntimeAssembly(options = {}) {
     const previous = installedClipPathKernelPrevious;
     installedClipPathKernel = null;
     installedClipPathKernelPrevious = null;
-    try {
-      if (getClipPathKernel() === installed) {
-        if (previous !== null && previous !== undefined) configureClipPathKernel(previous);
-        else clearClipPathKernel();
-      }
-    } catch (_clipKernelRestoreError) {
-      // Best-effort teardown.
+    if (getClipPathKernel() === installed) {
+      if (previous !== null && previous !== undefined) configureClipPathKernel(previous);
+      else clearClipPathKernel();
     }
   }
 
@@ -2781,11 +2538,7 @@ export function createAir1RuntimeAssembly(options = {}) {
 
   function clearPseudoElementsState() {
     if (runtimeDeps) {
-      try {
-        if (Object.prototype.hasOwnProperty.call(runtimeDeps, 'pseudoElements')) delete runtimeDeps.pseudoElements;
-      } catch (_pseudoStateError) {
-        // Best-effort teardown; the runtime is stopped before this is called.
-      }
+      if (Object.prototype.hasOwnProperty.call(runtimeDeps, 'pseudoElements')) delete runtimeDeps.pseudoElements;
     }
     pseudoElementsPublished = false;
     pseudoDescriptorEpoch += 1;
@@ -2810,9 +2563,8 @@ export function createAir1RuntimeAssembly(options = {}) {
   //   - `pseudoDescriptorEpoch`: `syncPseudoElements` publish/clear of descriptors;
   //   - `doc.dirtyPendingCount`: unflushed DOM mutations when a runtime frame is
   //     invoked without the assembly handle's `flushDirtyBatch`.
-  // It is never constant: any of those sources moving changes the token, and an
-  // unreadable resolver returns `null` so the runtime keeps the conservative
-  // rebuild path.
+  // It is never constant: any of those sources moving changes the token, and
+  // resolver/doc getter failures propagate fail-closed.
   let rpvCacheGeneration = NaN;
   let rpvCachePseudoEpoch = NaN;
   let rpvCacheRecomputed = NaN;
@@ -2829,35 +2581,27 @@ export function createAir1RuntimeAssembly(options = {}) {
     let recomputed = 0;
     let cacheSize = 0;
     let pseudoCacheSize = 0;
-    try {
-      if (resolver && typeof resolver === 'object') {
-        if (typeof resolver.generation === 'number' && Number.isFinite(resolver.generation)) {
-          generation = resolver.generation;
-        }
-        if (typeof resolver._pseudoEpoch === 'number' && Number.isFinite(resolver._pseudoEpoch)) {
-          pseudoEpoch = resolver._pseudoEpoch;
-        }
-        const stats = resolver.stats;
-        if (stats && typeof stats.recomputedCount === 'number' && Number.isFinite(stats.recomputedCount)) {
-          recomputed = stats.recomputedCount;
-        }
-        if (resolver._cache && typeof resolver._cache.size === 'number') {
-          cacheSize = resolver._cache.size;
-        }
-        if (resolver._pseudoCache && typeof resolver._pseudoCache.size === 'number') {
-          pseudoCacheSize = resolver._pseudoCache.size;
-        }
+    if (resolver && typeof resolver === 'object') {
+      if (typeof resolver.generation === 'number' && Number.isFinite(resolver.generation)) {
+        generation = resolver.generation;
       }
-    } catch (_providerVersionReadError) {
-      return null;
+      if (typeof resolver._pseudoEpoch === 'number' && Number.isFinite(resolver._pseudoEpoch)) {
+        pseudoEpoch = resolver._pseudoEpoch;
+      }
+      const stats = resolver.stats;
+      if (stats && typeof stats.recomputedCount === 'number' && Number.isFinite(stats.recomputedCount)) {
+        recomputed = stats.recomputedCount;
+      }
+      if (resolver._cache && typeof resolver._cache.size === 'number') {
+        cacheSize = resolver._cache.size;
+      }
+      if (resolver._pseudoCache && typeof resolver._pseudoCache.size === 'number') {
+        pseudoCacheSize = resolver._pseudoCache.size;
+      }
     }
     let docPending = 0;
-    try {
-      if (doc && typeof doc.dirtyPendingCount === 'number' && Number.isFinite(doc.dirtyPendingCount)) {
-        docPending = doc.dirtyPendingCount;
-      }
-    } catch (_docPendingReadError) {
-      return null;
+    if (doc && typeof doc.dirtyPendingCount === 'number' && Number.isFinite(doc.dirtyPendingCount)) {
+      docPending = doc.dirtyPendingCount;
     }
     if (
       rpvCacheValue !== null
@@ -2930,30 +2674,28 @@ export function createAir1RuntimeAssembly(options = {}) {
     recoveredBackdropRules = [];
     recoveredPseudoBackdropRules = [];
     for (const rule of compiled.rules || []) {
-      try {
-        let winning = null;
-        let winningBackdrop = null;
-        for (const decl of rule.declarations || []) {
-          if (!decl || typeof decl.prop !== 'string' || typeof decl.value !== 'string' || !decl.value.trim()) continue;
-          const propName = decl.prop.trim().toLowerCase();
-          if (propName === 'clip-path') winning = decl.value.trim();
-          else if (propName === 'backdrop-filter' || propName === '-webkit-backdrop-filter') {
-            winningBackdrop = decl.value.trim();
-          }
+      let winning = null;
+      let winningBackdrop = null;
+      for (const decl of rule.declarations || []) {
+        if (!decl || typeof decl.prop !== 'string' || typeof decl.value !== 'string' || !decl.value.trim()) continue;
+        const propName = decl.prop.trim().toLowerCase();
+        if (propName === 'clip-path') winning = decl.value.trim();
+        else if (propName === 'backdrop-filter' || propName === '-webkit-backdrop-filter') {
+          winningBackdrop = decl.value.trim();
         }
-        const selectorText = ruleSelectorTextOf(rule);
-        const pseudoRecovery = isPseudoElementRecoveryRule(rule, selectorText);
-        if (winning !== null) {
-          const item = { selector: rule.selector, value: winning, media: rule.media };
-          if (pseudoRecovery) recoveredPseudoClipRules.push(item);
-          else recoveredClipRules.push(item);
-        }
-        if (winningBackdrop !== null) {
-          const item = { selector: rule.selector, value: winningBackdrop, media: rule.media };
-          if (pseudoRecovery) recoveredPseudoBackdropRules.push(item);
-          else recoveredBackdropRules.push(item);
-        }
-      } catch { /* skip hostile rule records */ }
+      }
+      const selectorText = ruleSelectorTextOf(rule);
+      const pseudoRecovery = isPseudoElementRecoveryRule(rule, selectorText);
+      if (winning !== null) {
+        const item = { selector: rule.selector, value: winning, media: rule.media };
+        if (pseudoRecovery) recoveredPseudoClipRules.push(item);
+        else recoveredClipRules.push(item);
+      }
+      if (winningBackdrop !== null) {
+        const item = { selector: rule.selector, value: winningBackdrop, media: rule.media };
+        if (pseudoRecovery) recoveredPseudoBackdropRules.push(item);
+        else recoveredBackdropRules.push(item);
+      }
     }
     cssStats = {
       sourceCount: 0,
@@ -3018,9 +2760,8 @@ export function createAir1RuntimeAssembly(options = {}) {
     // getGridStyle / getMarginAuto / getTextStyle / getFlexStyle /
     // getAspectRatio / ...), so they need no v1 `resolveNode` record. The
     // view keeps `resolveNode` omitted: `svg-resources` style resolution and
-    // the layout-options fallbacks that still read v1 80-word slots from
-    // `resolveNode` results then take their fail-soft "unavailable" paths
-    // instead of misreading a 128-word v2 row as a v1 record.
+    // the layout-options v1-slot readers never misread a 128-word v2 row as a
+    // v1 record.
     hookResolver = withSeededKernelSideTablePools(
       createStyleKernelResolverView(kernelStyleFacade, { omit: ['resolveNode'] }),
     );
@@ -3086,27 +2827,23 @@ export function createAir1RuntimeAssembly(options = {}) {
       // Per-call `sideTables` / `getSideTables` win over `options.layoutOptions`,
       // which win over the resolver default; partial caller side tables still
       // inherit the resolver's `transforms` table rather than hiding it.
-      try {
-        if (callContext.sideTables === undefined && typeof callContext.getSideTables !== 'function') {
-          if (typeof userLayoutOptions.getSideTables === 'function') {
-            callContext.getSideTables = userSideTablesProvider;
-          } else if (userLayoutOptions.sideTables !== undefined) {
-            const userTables = typeof userLayoutOptions.sideTables === 'function'
-              ? userLayoutOptions.sideTables()
-              : userLayoutOptions.sideTables;
-            callContext.sideTables = withResolverTransformTable(userTables, styleResolver);
-          } else {
-            callContext.getSideTables = resolverSideTablesProvider;
-          }
-        } else if (callContext.sideTables && typeof callContext.sideTables === 'object') {
-          callContext.sideTables = withResolverTransformTable(callContext.sideTables, styleResolver);
-        } else if (typeof callContext.getSideTables === 'function') {
-          // Per-call getSideTables without a `transforms` table still inherits it.
-          const callerGet = callContext.getSideTables;
-          callContext.getSideTables = (...args) => withResolverTransformTable(callerGet(...args), styleResolver);
+      if (callContext.sideTables === undefined && typeof callContext.getSideTables !== 'function') {
+        if (typeof userLayoutOptions.getSideTables === 'function') {
+          callContext.getSideTables = userSideTablesProvider;
+        } else if (userLayoutOptions.sideTables !== undefined) {
+          const userTables = typeof userLayoutOptions.sideTables === 'function'
+            ? userLayoutOptions.sideTables()
+            : userLayoutOptions.sideTables;
+          callContext.sideTables = withResolverTransformTable(userTables, styleResolver);
+        } else {
+          callContext.getSideTables = resolverSideTablesProvider;
         }
-      } catch (_sideTableWiringError) {
-        // Leave hostile caller hooks untouched; layout handles them fail-soft.
+      } else if (callContext.sideTables && typeof callContext.sideTables === 'object') {
+        callContext.sideTables = withResolverTransformTable(callContext.sideTables, styleResolver);
+      } else if (typeof callContext.getSideTables === 'function') {
+        // Per-call getSideTables without a `transforms` table still inherits it.
+        const callerGet = callContext.getSideTables;
+        callContext.getSideTables = (...args) => withResolverTransformTable(callerGet(...args), styleResolver);
       }
       const layoutResult = originalLayoutTree.call(layoutEngine, rootNode, callContext);
       // Mirror the effective layout pseudo hooks (per-call > user layoutOptions > engine defaults)
@@ -3367,11 +3104,7 @@ export function createAir1RuntimeAssembly(options = {}) {
     // same target buffer when it fits (growing a fresh one otherwise,
     // mirroring the runtime's backdrop-segment scratch handling).
     function recordBackgroundMirror(plan) {
-      try {
-        lastBackgroundMirror = plan && Array.isArray(plan.backgroundLayers) ? plan.backgroundLayers : [];
-      } catch {
-        lastBackgroundMirror = [];
-      }
+      lastBackgroundMirror = plan && Array.isArray(plan.backgroundLayers) ? plan.backgroundLayers : [];
     }
     if (renderer && typeof renderer.drawPlan === 'function') {
       const baseDrawPlan = renderer.drawPlan.bind(renderer);
@@ -3379,13 +3112,9 @@ export function createAir1RuntimeAssembly(options = {}) {
         const map = options.resourceMap;
         if (!map || typeof map !== 'object') return null;
         let entry;
-        try {
-          if (map instanceof Map) entry = map.get(url);
-          else if (Object.prototype.hasOwnProperty.call(map, url)) entry = map[url];
-          else if (map.bySrc && typeof map.bySrc === 'object') entry = map.bySrc[url];
-        } catch {
-          return null;
-        }
+        if (map instanceof Map) entry = map.get(url);
+        else if (Object.prototype.hasOwnProperty.call(map, url)) entry = map[url];
+        else if (map.bySrc && typeof map.bySrc === 'object') entry = map.bySrc[url];
         if (!entry || typeof entry !== 'object') return null;
         const width = typeof entry.width === 'number' && Number.isFinite(entry.width) && entry.width > 0 ? entry.width : null;
         const height = typeof entry.height === 'number' && Number.isFinite(entry.height) && entry.height > 0 ? entry.height : null;
@@ -3394,76 +3123,41 @@ export function createAir1RuntimeAssembly(options = {}) {
       renderer.drawPlan = (planArg, packedArg, ctxArg) => {
         let drawPlan = planArg;
         let drawPacked = packedArg;
-        try {
-          // M460: prefer the kernel abi-v10 bg-geometry rows when the draw
-          // view carries them (render-plan-core dist); the JS oracle
-          // re-derive stays the fallback when rows are absent or rejected.
-          const kernelBgRows = Boolean(planArg && Array.isArray(planArg.bgGeometry) && planArg.bgGeometry.length > 0);
-          if (kernelBgRows || backgroundInfoByKey.size > 0) {
-            const ctxSegment = ctxArg && typeof ctxArg === 'object' ? ctxArg.segmentIndex : undefined;
-            const isSegment = ctxSegment !== undefined && ctxSegment !== null;
-            // Backdrop-segment draws replay cumulative packs built by the
-            // runtime before this hook; retile there would desync offsets.
-            // Segment frames keep the legacy full-box paint (iterative
-            // follow-up), non-segment frames retile below.
-            if (!isSegment) {
-              let applied;
-              if (kernelBgRows) {
-                const kernelApplied = applyKernelBackgroundGeometryToPlan(planArg, {
-                  infoByKey: backgroundInfoByKey,
-                });
-                if (kernelApplied.invalid || kernelApplied.fallback) {
-                  applied = backgroundInfoByKey.size > 0
-                    ? applyBackgroundGeometryToPlan(planArg, backgroundInfoByKey, { naturalSizeOf: naturalSizeFromMap })
-                    : { changed: false, plan: planArg };
-                } else {
-                  applied = kernelApplied;
-                }
-              } else {
-                applied = applyBackgroundGeometryToPlan(planArg, backgroundInfoByKey, {
-                  naturalSizeOf: naturalSizeFromMap,
-                });
-              }
-              if (applied.changed && packedArg && packedArg.buffer instanceof Float32Array) {
-                // Repack the retiled items into the caller's instance
-                // buffer when it fits (the runtime reads count/instances
-                // from the draw input built from this packed record), and
-                // keep that packed record's counts consistent so the
-                // runtime draw assertion sees the retiled frame (an
-                // empty-tile frame legitimately draws 0 instances).
-                const repacked = packRenderPlan(applied.plan, {
-                  target: packedArg.buffer.length >= applied.plan.itemCount * 40 ? packedArg.buffer : undefined,
-                });
-                drawPlan = applied.plan;
-                drawPacked = repacked;
-                try {
-                  packedArg.buffer = repacked.buffer;
-                  packedArg.instanceCount = repacked.instanceCount;
-                  packedArg.floatLength = repacked.floatLength;
-                  packedArg.byteLength = repacked.byteLength;
-                } catch {
-                  // Best-effort record sync; draw still uses repacked.
-                }
-                drawPlan = {
-                  ...drawPlan,
-                  instances: repacked.buffer,
-                  count: repacked.instanceCount,
-                  instanceCount: repacked.instanceCount,
-                  strideFloats: repacked.strideFloats,
-                  packed: repacked,
-                  meta: drawPlan.items,
-                };
-                recordBackgroundMirror(drawPlan);
-              } else if (applied.changed) {
-                drawPlan = applied.plan;
-                recordBackgroundMirror(drawPlan);
-              }
+        const kernelBgRows = Boolean(planArg && Array.isArray(planArg.bgGeometry) && planArg.bgGeometry.length > 0);
+        if (kernelBgRows || backgroundInfoByKey.size > 0) {
+          const ctxSegment = ctxArg && typeof ctxArg === 'object' ? ctxArg.segmentIndex : undefined;
+          const isSegment = ctxSegment !== undefined && ctxSegment !== null;
+          if (!isSegment) {
+            const applied = kernelBgRows
+              ? applyKernelBackgroundGeometryToPlan(planArg, { infoByKey: backgroundInfoByKey })
+              : applyBackgroundGeometryToPlan(planArg, backgroundInfoByKey, {
+                naturalSizeOf: naturalSizeFromMap,
+              });
+            if (applied.changed && packedArg && packedArg.buffer instanceof Float32Array) {
+              const repacked = packRenderPlan(applied.plan, {
+                target: packedArg.buffer.length >= applied.plan.itemCount * 40 ? packedArg.buffer : undefined,
+              });
+              drawPlan = applied.plan;
+              drawPacked = repacked;
+              packedArg.buffer = repacked.buffer;
+              packedArg.instanceCount = repacked.instanceCount;
+              packedArg.floatLength = repacked.floatLength;
+              packedArg.byteLength = repacked.byteLength;
+              drawPlan = {
+                ...drawPlan,
+                instances: repacked.buffer,
+                count: repacked.instanceCount,
+                instanceCount: repacked.instanceCount,
+                strideFloats: repacked.strideFloats,
+                packed: repacked,
+                meta: drawPlan.items,
+              };
+              recordBackgroundMirror(drawPlan);
+            } else if (applied.changed) {
+              drawPlan = applied.plan;
+              recordBackgroundMirror(drawPlan);
             }
           }
-        } catch (error) {
-          if (error instanceof ValueCoreAdapterError) throw error;
-          drawPlan = planArg;
-          drawPacked = packedArg;
         }
         return baseDrawPlan(drawPlan, drawPacked, ctxArg);
       };
@@ -3522,11 +3216,7 @@ export function createAir1RuntimeAssembly(options = {}) {
       if (releasedFrames.has(id)) {
         const real = releasedFrames.get(id);
         releasedFrames.delete(id);
-        try {
-          baseCancelFrame(real);
-        } catch (_cancelError) {
-          // Best-effort cancel; the host may already have fired the callback.
-        }
+        baseCancelFrame(real);
         return;
       }
       return baseCancelFrame(id);
@@ -3539,16 +3229,12 @@ export function createAir1RuntimeAssembly(options = {}) {
       heldFrames.clear();
       for (const [id, cb] of pendingFrames) {
         let fired = false;
-        try {
-          const real = baseRequestFrame((ts) => {
-            fired = true;
-            releasedFrames.delete(id);
-            cb(ts);
-          });
-          if (!fired) releasedFrames.set(id, real);
-        } catch (_requestError) {
-          // Host frame request failed; imperative handle.renderFrame still works.
-        }
+        const real = baseRequestFrame((ts) => {
+          fired = true;
+          releasedFrames.delete(id);
+          cb(ts);
+        });
+        if (!fired) releasedFrames.set(id, real);
       }
     }
 
@@ -3561,40 +3247,33 @@ export function createAir1RuntimeAssembly(options = {}) {
     // alongside the layer providers below; the renderer draw-boundary
     // wrapper (installed above) consumes this map once per frame.
     function collectBackgroundInfo(node, pseudo, layers) {
-      try {
-        if (!node || typeof node !== 'object' || !Array.isArray(layers) || layers.length === 0) return;
-        const nodeId = node.nodeId;
-        if (!Number.isInteger(nodeId)) return;
-        const key = `${nodeId}|${pseudo || ''}`;
-        let conic = null;
-        for (let i = 0; i < layers.length; i += 1) {
-          const layer = layers[i];
-          if (!layer || typeof layer !== 'object' || layer.type !== 'gradient') continue;
-          const gradient = layer.gradient;
-          if (!gradient || typeof gradient !== 'object') continue;
-          if (gradient.type === 'conic' || gradient.kind === 'conic' || gradient.gradientType === 'conic') {
-            const params = conicProceduralParams(gradient);
-            if (params) {
-              if (conic === null) conic = new Map();
-              conic.set(i, params);
-            }
+      if (!node || typeof node !== 'object' || !Array.isArray(layers) || layers.length === 0) return;
+      const nodeId = node.nodeId;
+      if (!Number.isInteger(nodeId)) return;
+      const key = `${nodeId}|${pseudo || ''}`;
+      let conic = null;
+      for (let i = 0; i < layers.length; i += 1) {
+        const layer = layers[i];
+        if (!layer || typeof layer !== 'object' || layer.type !== 'gradient') continue;
+        const gradient = layer.gradient;
+        if (!gradient || typeof gradient !== 'object') continue;
+        if (gradient.type === 'conic' || gradient.kind === 'conic' || gradient.gradientType === 'conic') {
+          const params = conicProceduralParams(gradient);
+          if (params) {
+            if (conic === null) conic = new Map();
+            conic.set(i, params);
           }
         }
-        const viewport = resolvedViewport && typeof resolvedViewport === 'object'
-          ? resolvedViewport
-          : initialViewport;
-        const geometry = backgroundGeometryForNode(styleResolver, node, pseudo || undefined, {
-          layerCount: layers.length,
-          viewport,
-        });
-        if (!conic && !geometry) return;
-        backgroundInfoByKey.set(key, { geometry, conic, viewport });
-      } catch (error) {
-        // Background info is an additive paint refinement; never fail a frame
-        // on non-kernel input, but a typed value-core kernel fault must
-        // propagate fail-closed instead of silently dropping background/conic.
-        if (error instanceof ValueCoreAdapterError) throw error;
       }
+      const viewport = resolvedViewport && typeof resolvedViewport === 'object'
+        ? resolvedViewport
+        : initialViewport;
+      const geometry = backgroundGeometryForNode(styleResolver, node, pseudo || undefined, {
+        layerCount: layers.length,
+        viewport,
+      });
+      if (!conic && !geometry) return;
+      backgroundInfoByKey.set(key, { geometry, conic, viewport });
     }
     // The runtime receives the resolver directly: full CSS family lists are preserved by
     // air-runtime's own list parsing, getBoxExtras feeds the box-extras bridge with per-frame
@@ -3643,15 +3322,10 @@ export function createAir1RuntimeAssembly(options = {}) {
       // getBackgroundLayers provider, so conic params collected only there
       // never reached box-extras conic layers).
       const collectExtrasBackgroundInfo = (node, pseudo, extras) => {
-        try {
-          if (!extras || typeof extras !== 'object') return;
-          const layersRead = extras.backgroundLayers !== undefined && extras.backgroundLayers !== null
-            ? extras.backgroundLayers : extras.background_layers;
-          collectBackgroundInfo(node, pseudo || null, layersRead);
-        } catch (error) {
-          if (error instanceof ValueCoreAdapterError) throw error;
-          // Additive paint refinement only; never fail a frame.
-        }
+        if (!extras || typeof extras !== 'object') return;
+        const layersRead = extras.backgroundLayers !== undefined && extras.backgroundLayers !== null
+          ? extras.backgroundLayers : extras.background_layers;
+        collectBackgroundInfo(node, pseudo || null, layersRead);
       };
       deps.boxExtrasOf = (node) => {
         // M1002: backdrop recovery runs after clip recovery so a record
@@ -3702,15 +3376,10 @@ export function createAir1RuntimeAssembly(options = {}) {
           backdropExtrasCaches,
           resolvedViewport,
         );
-        try {
-          if (extras && typeof extras === 'object') {
-            const layersRead = extras.backgroundLayers !== undefined && extras.backgroundLayers !== null
-              ? extras.backgroundLayers : extras.background_layers;
-            collectBackgroundInfo(node, pseudo || null, layersRead);
-          }
-        } catch (error) {
-          if (error instanceof ValueCoreAdapterError) throw error;
-          // Additive paint refinement only; never fail a frame.
+        if (extras && typeof extras === 'object') {
+          const layersRead = extras.backgroundLayers !== undefined && extras.backgroundLayers !== null
+            ? extras.backgroundLayers : extras.background_layers;
+          collectBackgroundInfo(node, pseudo || null, layersRead);
         }
         return adaptBoxExtrasForPaint(extras);
       };
@@ -3735,13 +3404,9 @@ export function createAir1RuntimeAssembly(options = {}) {
     // assembly-owned provider bundle while the resolver epoch token is unchanged.
     deps.getRenderPlanProviderVersion = renderPlanProviderVersion;
     deps.getSideTables = () => resolverSideTablesView(styleResolver);
-    try {
-      if (doc && doc._transformSideTables === undefined) {
-        doc._transformSideTables = () => resolverSideTablesView(styleResolver);
-        attachedDocTransformSideTables = true;
-      }
-    } catch (_docSideTablesError) {
-      // Non-extensible document: runtime layout still receives getSideTables via deps.
+    if (doc && doc._transformSideTables === undefined) {
+      doc._transformSideTables = () => resolverSideTablesView(styleResolver);
+      attachedDocTransformSideTables = true;
     }
     if (publishDiagnostics) deps.publishDiagnostics = publishDiagnostics;
     if (runtimeComposite) deps.composite = runtimeComposite;
@@ -3771,16 +3436,12 @@ export function createAir1RuntimeAssembly(options = {}) {
             : null));
       if (callerBridge && effectiveResourceMap
         && (typeof effectiveResourceMap === 'object' || typeof effectiveResourceMap === 'function')) {
-        try {
-          Object.defineProperty(effectiveResourceMap, 'svgResourceOf', {
-            value: callerBridge,
-            enumerable: false,
-            configurable: true,
-            writable: true,
-          });
-        } catch (_stampError) {
-          // A frozen caller map keeps its own member (or stays bridge-less).
-        }
+        Object.defineProperty(effectiveResourceMap, 'svgResourceOf', {
+          value: callerBridge,
+          enumerable: false,
+          configurable: true,
+          writable: true,
+        });
       }
     } else if (typeof options.svgResourceOf === 'function'
       || typeof options.getSvgResource === 'function'
@@ -3792,16 +3453,12 @@ export function createAir1RuntimeAssembly(options = {}) {
         : (typeof options.getSvgResource === 'function'
           ? options.getSvgResource
           : (node) => options.svgRegistry.get(node));
-      try {
-        Object.defineProperty(effectiveResourceMap, 'svgResourceOf', {
-          value: callerBridge,
-          enumerable: false,
-          configurable: true,
-          writable: true,
-        });
-      } catch (_stampError) {
-        // Best-effort; the assembly bridge stays in place.
-      }
+      Object.defineProperty(effectiveResourceMap, 'svgResourceOf', {
+        value: callerBridge,
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
     }
     // Animation sampling (M656): forward a host-pinned clock origin and/or an
     // explicit keyframes provider to the runtime. The resolver registry fed
@@ -3854,23 +3511,12 @@ export function createAir1RuntimeAssembly(options = {}) {
       );
     }
 
-    const viewportNow = () => {
-      try {
-        return resolveViewportOption(platform, options.viewport);
-      } catch (_viewportError) {
-        return { ...initialViewport };
-      }
-    };
+    const viewportNow = () => resolveViewportOption(platform, options.viewport);
 
     let lastKnownViewport = { ...initialViewport };
     function applyViewportChange(pushed) {
       if (disposed) return false;
-      let next;
-      try {
-        next = viewportNow();
-      } catch (_viewportError) {
-        return false;
-      }
+      let next = viewportNow();
       if (!viewportPinned && pushed && typeof pushed === 'object') {
         const candidate = normalizeViewportLoose(pushed, next);
         if (!sameViewport(candidate, next) && sameViewport(next, lastKnownViewport)) next = candidate;
@@ -3878,30 +3524,18 @@ export function createAir1RuntimeAssembly(options = {}) {
       if (sameViewport(next, lastKnownViewport)) return false;
       lastKnownViewport = { ...next };
       resolvedViewport = { ...next };
-      try {
-        styleResolver.invalidateAll();
-      } catch (_invalidateError) {
-        // Best-effort style invalidation; layout dirty below still re-runs layout.
-      }
-      try {
-        runtime.handleDirty([{ node: root, mask: null }]);
-      } catch (_dirtyError) {
-        // Best-effort dirty marking; the viewport comparison repeats on frame entry.
-      }
+      styleResolver.invalidateAll();
+      runtime.handleDirty([{ node: root, mask: null }]);
       return true;
     }
 
     let unsubscribeResize = null;
     if (typeof effectivePlatform.onResize === 'function') {
-      try {
-        const off = effectivePlatform.onResize((pushedViewport) => {
-          if (disposed) return;
-          applyViewportChange(pushedViewport);
-        });
-        if (typeof off === 'function') unsubscribeResize = off;
-      } catch (_resizeSubscribeError) {
-        unsubscribeResize = null;
-      }
+      const off = effectivePlatform.onResize((pushedViewport) => {
+        if (disposed) return;
+        applyViewportChange(pushedViewport);
+      });
+      if (typeof off === 'function') unsubscribeResize = off;
     }
 
     const attachFaceSummary = (result, faces, families) => {
@@ -3948,16 +3582,8 @@ export function createAir1RuntimeAssembly(options = {}) {
           fontState = 'loaded';
           fontGatePending = false;
           maybeReleaseFrameGate();
-          try {
-            styleResolver.invalidateAll();
-          } catch (_invalidateError) {
-            // Best-effort style invalidation.
-          }
-          try {
-            runtime.handleDirty([{ node: root, mask: null }]);
-          } catch (_dirtyError) {
-            // Runtime is already dirty from init (no frame rendered while pending).
-          }
+          styleResolver.invalidateAll();
+          runtime.handleDirty([{ node: root, mask: null }]);
           const families = [];
           for (const entry of loadedTargets) {
             if (!families.includes(entry.family)) families.push(entry.family);
@@ -4012,19 +3638,11 @@ export function createAir1RuntimeAssembly(options = {}) {
     // markRootDirty convention) rather than an unmasked full invalidation.
     function markMediaResourcesReady(reason) {
       if (disposed) return;
-      try {
-        if (typeof runtime.markRenderOnlyDirty === 'function') {
-          const marked = runtime.markRenderOnlyDirty(reason);
-          if (marked && marked.accepted === true) return;
-        }
-      } catch (_renderOnlyError) {
-        // Fall through to the style-only dirty mark.
+      if (typeof runtime.markRenderOnlyDirty === 'function') {
+        const marked = runtime.markRenderOnlyDirty(reason);
+        if (marked && marked.accepted === true) return;
       }
-      try {
-        runtime.handleDirty([{ node: root, mask: DIRTY.STYLE }]);
-      } catch (_dirtyError) {
-        // Runtime is already dirty from init (no frame rendered while pending).
-      }
+      runtime.handleDirty([{ node: root, mask: DIRTY.STYLE }]);
     }
 
     // M821: decode inline svg entries eagerly; frames hold (`svg-pending`)
@@ -4159,13 +3777,7 @@ export function createAir1RuntimeAssembly(options = {}) {
         doc.flushDirtyBatch();
       }
       applyViewportChange(null);
-      try {
-        // M490: reuse the per-frame background cache Map instead of
-        // allocating a fresh Map instance on every frame.
-        backgroundInfoByKey.clear();
-      } catch {
-        backgroundInfoByKey = new Map();
-      }
+      backgroundInfoByKey.clear();
       if (fontState === 'pending') {
         return { rendered: false, reason: 'font-pending', pending: true };
       }
@@ -4214,12 +3826,7 @@ export function createAir1RuntimeAssembly(options = {}) {
           transitionStartMs: deps.transitionStartMs !== undefined ? deps.transitionStartMs : null,
         };
       }
-      let size = 0;
-      try {
-        size = Number(transitionWiring.registry.size) || 0;
-      } catch (_sizeError) {
-        size = 0;
-      }
+      const size = Number(transitionWiring.registry.size) || 0;
       return {
         enabled: true,
         owned: transitionWiring.owned,
@@ -4247,12 +3854,7 @@ export function createAir1RuntimeAssembly(options = {}) {
 
     function getStats() {
       const runtimeStats = typeof runtime.getStats === 'function' ? runtime.getStats() : {};
-      let rendererStats = null;
-      try {
-        rendererStats = typeof renderer.getStats === 'function' ? { ...renderer.getStats() } : null;
-      } catch (_rendererStatsError) {
-        rendererStats = null;
-      }
+      const rendererStats = typeof renderer.getStats === 'function' ? { ...renderer.getStats() } : null;
       const fontStats = fontEngine.getStats();
       return {
         ...runtimeStats,
@@ -4285,99 +3887,54 @@ export function createAir1RuntimeAssembly(options = {}) {
     function dispose() {
       if (disposed) return { disposed: true, alreadyDisposed: true };
       disposed = true;
-      if (attachedDocTransformSideTables && doc) {
-        try { delete doc._transformSideTables; } catch (_docCleanupError) { /* best effort */ }
-        attachedDocTransformSideTables = false;
-      }
-      if (layoutEngine && wrappedLayoutTree && layoutEngine.layoutTree === wrappedLayoutTree) {
-        try {
+      try {
+        if (attachedDocTransformSideTables && doc) {
+          delete doc._transformSideTables;
+          attachedDocTransformSideTables = false;
+        }
+        if (layoutEngine && wrappedLayoutTree && layoutEngine.layoutTree === wrappedLayoutTree) {
           layoutEngine.layoutTree = originalLayoutTree;
-        } catch (_layoutRestoreError) {
-          // Best-effort restore; the engine may be frozen by an external consumer.
         }
-      }
-      if (layoutEngine && wrappedLayoutPseudos && layoutEngine.layoutPseudos === wrappedLayoutPseudos) {
-        try {
+        if (layoutEngine && wrappedLayoutPseudos && layoutEngine.layoutPseudos === wrappedLayoutPseudos) {
           layoutEngine.layoutPseudos = originalLayoutPseudos;
-        } catch (_layoutPseudosRestoreError) {
-          // Best-effort restore; the engine may be frozen by an external consumer.
         }
-      }
-      if (typeof unsubscribeResize === 'function') {
-        try {
+        if (typeof unsubscribeResize === 'function') {
           unsubscribeResize();
-        } catch (_unsubscribeError) {
-          // Best-effort teardown.
+          unsubscribeResize = null;
         }
-        unsubscribeResize = null;
-      }
-      try {
         if (runtime && typeof runtime.stop === 'function') runtime.stop();
-      } catch (_stopError) {
-        // Best-effort teardown.
-      }
-      clearPseudoElementsState();
-      // M896: only the assembly-owned registry is cleared here; a caller-owned
-      // registry keeps its state for reuse by the caller.
-      try {
+        clearPseudoElementsState();
         if (transitionWiring && transitionWiring.owned
           && transitionWiring.registry && typeof transitionWiring.registry.clear === 'function') {
           transitionWiring.registry.clear();
         }
-      } catch (_transitionError) {
-        // Best-effort teardown of the assembly-owned transition registry.
-      }
-      try {
         if (compositePipeline && typeof compositePipeline.dispose === 'function') compositePipeline.dispose();
-      } catch (_compositeError) {
-        // Best-effort teardown of the assembly-owned default composite pipeline.
-      }
-      heldFrames.clear();
-      for (const real of Array.from(releasedFrames.values())) {
-        try {
+        heldFrames.clear();
+        for (const real of Array.from(releasedFrames.values())) {
           baseCancelFrame(real);
-        } catch (_cancelError) {
-          // Best-effort teardown.
         }
-      }
-      releasedFrames.clear();
-      try {
+        releasedFrames.clear();
         if (doc && typeof doc.setPlatform === 'function') doc.setPlatform(null);
-      } catch (_platformError) {
-        // Best-effort teardown.
-      }
-      try {
         if (imageResources && typeof imageResources.dispose === 'function') imageResources.dispose();
-      } catch (_imageResourcesError) {
-        // Best-effort teardown.
-      }
-      try {
         if (svgResources && typeof svgResources.dispose === 'function') svgResources.dispose();
-      } catch (_svgResourcesError) {
-        // Best-effort teardown.
-      }
-      try {
         if (renderer && typeof renderer.dispose === 'function') renderer.dispose();
-      } catch (_rendererError) {
-        // Best-effort teardown.
-      }
-      try {
         if (texturePipeline && typeof texturePipeline.dispose === 'function') texturePipeline.dispose();
-      } catch (_textureError) {
-        // Best-effort teardown.
-      }
-      try {
         if (fontEngine && typeof fontEngine.dispose === 'function') fontEngine.dispose();
-      } catch (_fontError) {
-        // Best-effort teardown.
+        if (kernelStyleFacade) {
+          const toDispose = kernelStyleFacade;
+          kernelStyleFacade = null;
+          toDispose.dispose();
+        }
+        restoreClipPathKernel();
+        restoreCoreAdapterProviders();
+      } catch (disposeError) {
+        if (disposeError instanceof AirAssemblyError) throw disposeError;
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.RUNTIME_FAILED,
+          `createAir1RuntimeAssembly: dispose failed: ${errorMessage(disposeError)}`,
+          { cause: disposeError },
+        );
       }
-      if (kernelStyleFacade) {
-        const toDispose = kernelStyleFacade;
-        kernelStyleFacade = null;
-        try { toDispose.dispose(); } catch (_styleKernelDisposeError) { /* best-effort teardown */ }
-      }
-      restoreClipPathKernel();
-      restoreCoreAdapterProviders();
       return { disposed: true, alreadyDisposed: false };
     }
 
@@ -4460,81 +4017,52 @@ export function createAir1RuntimeAssembly(options = {}) {
     };
     return handle;
   } catch (err) {
-    if (attachedDocTransformSideTables && doc) {
-      try { delete doc._transformSideTables; } catch (_docCleanupError) { /* best effort */ }
-      attachedDocTransformSideTables = false;
-    }
-    if (layoutEngine && wrappedLayoutTree && layoutEngine.layoutTree === wrappedLayoutTree) {
-      try {
+    let cleanupError = null;
+    try {
+      if (attachedDocTransformSideTables && doc) {
+        delete doc._transformSideTables;
+        attachedDocTransformSideTables = false;
+      }
+      if (layoutEngine && wrappedLayoutTree && layoutEngine.layoutTree === wrappedLayoutTree) {
         layoutEngine.layoutTree = originalLayoutTree;
-      } catch (_layoutRestoreError) {
-        // Best-effort rollback.
       }
-    }
-    if (layoutEngine && wrappedLayoutPseudos && layoutEngine.layoutPseudos === wrappedLayoutPseudos) {
-      try {
+      if (layoutEngine && wrappedLayoutPseudos && layoutEngine.layoutPseudos === wrappedLayoutPseudos) {
         layoutEngine.layoutPseudos = originalLayoutPseudos;
-      } catch (_layoutPseudosRestoreError) {
-        // Best-effort rollback.
       }
-    }
-    try {
       if (runtime && typeof runtime.stop === 'function') runtime.stop();
-    } catch (_stopError) {
-      // Best-effort rollback.
-    }
-    clearPseudoElementsState();
-    try {
+      clearPseudoElementsState();
       if (transitionWiring && transitionWiring.owned
         && transitionWiring.registry && typeof transitionWiring.registry.clear === 'function') {
         transitionWiring.registry.clear();
       }
-    } catch (_transitionError) {
-      // Best-effort rollback of the assembly-owned transition registry.
-    }
-    try {
       if (compositePipeline && typeof compositePipeline.dispose === 'function') compositePipeline.dispose();
-    } catch (_compositeError) {
-      // Best-effort rollback of the assembly-owned default composite pipeline.
-    }
-    try {
       if (imageResources && typeof imageResources.dispose === 'function') imageResources.dispose();
-    } catch (_imageResourcesError) {
-      // Best-effort rollback.
-    }
-    try {
       if (svgResources && typeof svgResources.dispose === 'function') svgResources.dispose();
-    } catch (_svgResourcesError) {
-      // Best-effort rollback.
-    }
-    try {
       if (renderer && typeof renderer.dispose === 'function') renderer.dispose();
-    } catch (_rendererError) {
-      // Best-effort rollback.
-    }
-    try {
       if (texturePipeline && typeof texturePipeline.dispose === 'function') texturePipeline.dispose();
-    } catch (_textureError) {
-      // Best-effort rollback.
-    }
-    try {
       if (fontEngine && typeof fontEngine.dispose === 'function') fontEngine.dispose();
-    } catch (_fontError) {
-      // Best-effort rollback.
+      if (kernelStyleFacade) {
+        const toDispose = kernelStyleFacade;
+        kernelStyleFacade = null;
+        toDispose.dispose();
+      }
+      restoreClipPathKernel();
+      restoreCoreAdapterProviders();
+    } catch (stepError) {
+      cleanupError = stepError;
     }
-    if (kernelStyleFacade) {
-      const toDispose = kernelStyleFacade;
-      kernelStyleFacade = null;
-      try { toDispose.dispose(); } catch (_styleKernelDisposeError) { /* best-effort rollback */ }
+    if (err instanceof AirAssemblyError) {
+      if (cleanupError) err.cleanupError = cleanupError;
+      throw err;
     }
-    restoreClipPathKernel();
-    restoreCoreAdapterProviders();
-    if (err instanceof AirAssemblyError) throw err;
-    if (err && err.name === 'AirAssemblyError' && typeof err.code === 'string') throw err;
+    if (err && err.name === 'AirAssemblyError' && typeof err.code === 'string') {
+      if (cleanupError) err.cleanupError = cleanupError;
+      throw err;
+    }
     throw airAssemblyError(
       AIR_ASSEMBLY_ERROR.RUNTIME_FAILED,
       `createAir1RuntimeAssembly: unexpected failure: ${errorMessage(err)}`,
-      { cause: err },
+      cleanupError ? { cause: err, cleanupError } : { cause: err },
     );
   }
 }
