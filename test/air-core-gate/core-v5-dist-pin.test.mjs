@@ -94,7 +94,7 @@ const CORE_V5_MANIFEST = path.join(path.dirname(CORE_V5_DIST), 'wasm-core-pack.m
 const CHECK_CORE_CLI = path.join(AUDIT_DIR, 'tools', 'air-core-gate', 'check-core.mjs');
 const BUILD_WASM_CLI = path.join(AUDIT_DIR, 'crates', 'audit-core', 'scripts', 'build-wasm.mjs');
 const VERIFY_WASM_CLI = path.join(AUDIT_DIR, 'crates', 'audit-core', 'scripts', 'verify-wasm.mjs');
-const PINNED_DIST_V5_WASM_SHA256 = 'e61a92d4406c327e0c4da13c0ff0065b6bbe292f10b683305a43c1c704d3ff18';
+const PINNED_DIST_V5_WASM_SHA256 = '2980f5297ac0e84fee1acbff3bf5a54d0bb376c2bba9f5a6e8024334aa76dae1';
 
 const PINNED_ABI_VERSION_V5 = 5;
 const PINNED_CAPABILITIES_V5 = 0x7ffffffe;

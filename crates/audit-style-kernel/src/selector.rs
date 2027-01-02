@@ -527,6 +527,19 @@ impl BucketIndex {
         env: &MediaEnv,
         cand_scratch: &mut Vec<u32>,
     ) -> Vec<(u32, Spec)> {
+        let mut complex_memo = HashMap::new();
+        self.matching_with_memo(table, tree, node_index, env, cand_scratch, &mut complex_memo)
+    }
+
+    fn matching_with_memo(
+        &self,
+        table: &RuleTable,
+        tree: &Tree,
+        node_index: u32,
+        env: &MediaEnv,
+        cand_scratch: &mut Vec<u32>,
+        complex_memo: &mut HashMap<(u32, i32, u32), bool>,
+    ) -> Vec<(u32, Spec)> {
         self.candidates_into(tree, node_index, cand_scratch);
         let mut out: Vec<(u32, Spec)> = Vec::with_capacity(8);
         let mut current_rule: Option<u32> = None;
@@ -544,7 +557,7 @@ impl BucketIndex {
             if !media_matches(table, &rule.media, env) {
                 continue;
             }
-            if !match_complex(table, tree, entry.complex, node_index) {
+            if !match_complex_memo_inner(table, tree, entry.complex, node_index, complex_memo) {
                 continue;
             }
             let spec = entry.spec;
@@ -631,11 +644,23 @@ impl SelectorIndex {
         env: &MediaEnv,
         scratch: &mut Vec<u32>,
     ) -> Vec<(u32, Spec)> {
+        self.matching_rules_with_memo(table, tree, node_index, env, scratch, &mut HashMap::new())
+    }
+
+    pub(crate) fn matching_rules_with_memo(
+        &self,
+        table: &RuleTable,
+        tree: &Tree,
+        node_index: u32,
+        env: &MediaEnv,
+        scratch: &mut Vec<u32>,
+        complex_memo: &mut HashMap<(u32, i32, u32), bool>,
+    ) -> Vec<(u32, Spec)> {
         let node = &tree.nodes[node_index as usize];
         if !node.is_element() {
             return Vec::new();
         }
-        self.elements.matching_with_scratch(table, tree, node_index, env, scratch)
+        self.elements.matching_with_memo(table, tree, node_index, env, scratch, complex_memo)
     }
 
     /// Pseudo-element rules for `pseudo_name` matching the originating
@@ -663,12 +688,40 @@ impl SelectorIndex {
         env: &MediaEnv,
         scratch: &mut Vec<u32>,
     ) -> Vec<(u32, Spec)> {
+        self.matching_pseudo_rules_with_memo(
+            table,
+            tree,
+            origin_index,
+            pseudo_name,
+            env,
+            scratch,
+            &mut HashMap::new(),
+        )
+    }
+
+    pub(crate) fn matching_pseudo_rules_with_memo(
+        &self,
+        table: &RuleTable,
+        tree: &Tree,
+        origin_index: u32,
+        pseudo_name: &str,
+        env: &MediaEnv,
+        scratch: &mut Vec<u32>,
+        complex_memo: &mut HashMap<(u32, i32, u32), bool>,
+    ) -> Vec<(u32, Spec)> {
         let node = &tree.nodes[origin_index as usize];
         if !node.is_element() {
             return Vec::new();
         }
         match self.pseudos.get(pseudo_name) {
-            Some(bucket) => bucket.matching_with_scratch(table, tree, origin_index, env, scratch),
+            Some(bucket) => bucket.matching_with_memo(
+                table,
+                tree,
+                origin_index,
+                env,
+                scratch,
+                complex_memo,
+            ),
             None => Vec::new(),
         }
     }
@@ -1388,18 +1441,116 @@ fn match_complex_from(
     }
 }
 
-pub fn match_complex(table: &RuleTable, tree: &Tree, complex_id: ComplexId, node_index: u32) -> bool {
+fn match_complex_from_memo(
+    table: &RuleTable,
+    tree: &Tree,
+    complex_id: ComplexId,
+    index: i32,
+    node_index: u32,
+    memo: &mut HashMap<(u32, i32, u32), bool>,
+) -> bool {
+    if index < 0 {
+        return false;
+    }
+    let complex = table.complex(complex_id);
+    let idx = index as usize;
+    if idx >= complex.parts.len() {
+        return false;
+    }
+    if !complex.combinators[..idx].iter().any(|&c| c == 0 || c == 3) {
+        return match_complex_from(table, tree, complex_id, index, node_index);
+    }
+    let key = (complex_id, index, node_index);
+    if let Some(&cached) = memo.get(&key) {
+        return cached;
+    }
+    let result = match_compound(table, tree, complex.parts[idx], node_index) && {
+        let comb = complex.combinators[idx - 1];
+        match comb {
+            1 => match parent_element(tree, node_index) {
+                Some(p) => match_complex_from_memo(table, tree, complex_id, index - 1, p, memo),
+                None => false,
+            },
+            0 => {
+                let mut p = parent_element(tree, node_index);
+                let mut guard = 0;
+                let mut found = false;
+                while let Some(anc) = p {
+                    if match_complex_from_memo(table, tree, complex_id, index - 1, anc, memo) {
+                        found = true;
+                        break;
+                    }
+                    p = parent_element(tree, anc);
+                    guard += 1;
+                    if guard > 1_000_000 {
+                        break;
+                    }
+                }
+                found
+            }
+            2 => match prev_element_sibling(tree, node_index) {
+                Some(prev) => match_complex_from_memo(table, tree, complex_id, index - 1, prev, memo),
+                None => false,
+            },
+            3 => {
+                let mut prev = prev_element_sibling(tree, node_index);
+                let mut guard = 0;
+                let mut found = false;
+                while let Some(p) = prev {
+                    if match_complex_from_memo(table, tree, complex_id, index - 1, p, memo) {
+                        found = true;
+                        break;
+                    }
+                    prev = prev_element_sibling(tree, p);
+                    guard += 1;
+                    if guard > 1_000_000 {
+                        break;
+                    }
+                }
+                found
+            }
+            _ => false,
+        }
+    };
+    memo.insert(key, result);
+    result
+}
+
+fn match_complex_memo_inner(
+    table: &RuleTable,
+    tree: &Tree,
+    complex_id: ComplexId,
+    node_index: u32,
+    memo: &mut HashMap<(u32, i32, u32), bool>,
+) -> bool {
     let complex = table.complex(complex_id);
     if complex.parts.is_empty() {
         return false;
     }
-    match_complex_from(
+    if complex.parts.len() == 1 {
+        return match_compound(table, tree, complex.parts[0], node_index);
+    }
+    if !complex.combinators.iter().any(|&c| c == 0 || c == 3) {
+        return match_complex_from(
+            table,
+            tree,
+            complex_id,
+            complex.parts.len() as i32 - 1,
+            node_index,
+        );
+    }
+    match_complex_from_memo(
         table,
         tree,
         complex_id,
         complex.parts.len() as i32 - 1,
         node_index,
+        memo,
     )
+}
+
+pub fn match_complex(table: &RuleTable, tree: &Tree, complex_id: ComplexId, node_index: u32) -> bool {
+    match_complex_memo_inner(table, tree, complex_id, node_index, &mut HashMap::new())
 }
 
 /// Convenience for tests / callers: match a single rule's list against a node
@@ -3065,5 +3216,400 @@ mod tests {
         assert_eq!(uf_out, baseline_candidates(&unfinalized, &tree, 1));
         let _ = index.elements.candidates(&tree, 1);
         let _ = index.elements.matching(&table, &tree, 1, &env);
+    }
+
+    fn reference_match_complex_from(
+        table: &RuleTable,
+        tree: &Tree,
+        complex_id: ComplexId,
+        index: i32,
+        node_index: u32,
+        calls: &mut usize,
+    ) -> bool {
+        *calls += 1;
+        let complex = table.complex(complex_id);
+        if index < 0 || index as usize >= complex.parts.len() {
+            return false;
+        }
+        let idx = index as usize;
+        if !match_compound(table, tree, complex.parts[idx], node_index) {
+            return false;
+        }
+        if idx == 0 {
+            return true;
+        }
+        match complex.combinators[idx - 1] {
+            1 => match parent_element(tree, node_index) {
+                Some(p) => reference_match_complex_from(table, tree, complex_id, index - 1, p, calls),
+                None => false,
+            },
+            0 => {
+                let mut p = parent_element(tree, node_index);
+                let mut guard = 0;
+                while let Some(anc) = p {
+                    if reference_match_complex_from(table, tree, complex_id, index - 1, anc, calls) {
+                        return true;
+                    }
+                    p = parent_element(tree, anc);
+                    guard += 1;
+                    if guard > 1_000_000 {
+                        break;
+                    }
+                }
+                false
+            }
+            2 => match prev_element_sibling(tree, node_index) {
+                Some(prev) => reference_match_complex_from(table, tree, complex_id, index - 1, prev, calls),
+                None => false,
+            },
+            3 => {
+                let mut prev = prev_element_sibling(tree, node_index);
+                let mut guard = 0;
+                while let Some(p) = prev {
+                    if reference_match_complex_from(table, tree, complex_id, index - 1, p, calls) {
+                        return true;
+                    }
+                    prev = prev_element_sibling(tree, p);
+                    guard += 1;
+                    if guard > 1_000_000 {
+                        break;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn reference_match_complex(
+        table: &RuleTable,
+        tree: &Tree,
+        complex_id: ComplexId,
+        node_index: u32,
+        calls: &mut usize,
+    ) -> bool {
+        let complex = table.complex(complex_id);
+        if complex.parts.is_empty() {
+            return false;
+        }
+        reference_match_complex_from(
+            table,
+            tree,
+            complex_id,
+            complex.parts.len() as i32 - 1,
+            node_index,
+            calls,
+        )
+    }
+
+    fn class_compound(class: &str) -> Vec<u8> {
+        let s = {
+            let mut s = Vec::new();
+            simple_class(&mut s, class, [0, 1, 0]);
+            s
+        };
+        let mut c = Vec::new();
+        compound_from_simples(&mut c, &[s], [0, 1, 0]);
+        c
+    }
+
+    fn complex_with_pseudo(compounds: &[Vec<u8>], combinators: &[u8], spec: [u32; 3], pseudo: &str) -> Vec<u8> {
+        let mut w = Vec::new();
+        w.push(2);
+        enc_spec(&mut w, spec);
+        if pseudo.is_empty() {
+            w.push(0);
+        } else {
+            w.push(1);
+            enc_str(&mut w, pseudo);
+        }
+        w.extend_from_slice(&(compounds.len() as u32).to_le_bytes());
+        for c in compounds {
+            w.extend_from_slice(c);
+        }
+        w.extend_from_slice(&(combinators.len() as u32).to_le_bytes());
+        for &c in combinators {
+            w.push(c);
+        }
+        w
+    }
+
+    #[test]
+    fn complex_memo_matches_reference_and_eliminates_exponential_recompute() {
+        const CLASSES: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+        let mut owned: Vec<(i32, u8, u32, u32, String, String, String)> =
+            vec![(-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT".into(), String::new(), String::new())];
+        owned.push((0, KIND_ELEMENT, 0, 0, "DIV".into(), "root".into(), "a".into()));
+        let mut current_parent: i32 = 1;
+        let mut leaf_candidates: Vec<u32> = Vec::new();
+        for depth in 1..=30i32 {
+            let chosen = ((depth as usize) * 3 + 1) % 8;
+            let mut chosen_index = 0i32;
+            for sib in 0..8usize {
+                let c1 = CLASSES[(depth as usize + sib) % CLASSES.len()];
+                let c2 = CLASSES[(depth as usize * 2 + sib * 2 + 1) % CLASSES.len()];
+                let class = if sib == chosen {
+                    let leaf = if depth % 5 == 0 { " leaf" } else { "" };
+                    format!("x a b main-branch {}{}{}", c1, leaf, if depth % 3 == 0 { " c d" } else { "" })
+                } else {
+                    format!("{} {}", c1, c2)
+                };
+                let idx = owned.len() as i32;
+                owned.push((
+                    current_parent,
+                    KIND_ELEMENT,
+                    0,
+                    0,
+                    if (depth + sib as i32) % 2 == 0 { "DIV".into() } else { "SPAN".into() },
+                    String::new(),
+                    class,
+                ));
+                if sib == chosen {
+                    chosen_index = idx;
+                } else if depth >= 26 {
+                    leaf_candidates.push(idx as u32);
+                }
+            }
+            current_parent = chosen_index;
+        }
+        for &leaf in &leaf_candidates {
+            owned.push((leaf as i32, KIND_ELEMENT, 0, 0, "I".into(), String::new(), "a d".into()));
+        }
+        let borrowed: Vec<_> = owned
+            .iter()
+            .map(|(p, k, f, pb, t, id, c)| {
+                (*p, *k, *f, *pb, t.as_str(), id.as_str(), c.as_str(), vec![], vec![])
+            })
+            .collect();
+        let mut pseudos: Vec<(i32, &str)> = Vec::new();
+        for (i, origin) in (10..240).step_by(13).take(12).enumerate() {
+            pseudos.push((origin, if i % 2 == 0 { "::before" } else { "::after" }));
+        }
+        let tree_bytes = encode_tree_with_context_for_test(
+            1280.0,
+            800.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            None,
+            None,
+            &borrowed,
+            &pseudos,
+        );
+        let tree = decode_tree(&tree_bytes).unwrap();
+
+        let mk_chain = |names: &[&str], combs: &[u8]| -> Vec<u8> {
+            let compounds: Vec<Vec<u8>> = names.iter().map(|n| class_compound(n)).collect();
+            complex_with_pseudo(&compounds, combs, [0, names.len() as u32, 0], "")
+        };
+
+        let abcd = mk_chain(&["a", "b", "c", "d"], &[0, 0, 0]);
+        let abab = mk_chain(&["a", "b", "a", "b"], &[0, 0, 0]);
+        let sibling_deep = mk_chain(&["a", "b", "c", "d", "e"], &[3, 3, 0, 3]);
+        let mixed = mk_chain(&["a", "b", "c", "d", "a"], &[0, 1, 3, 0]);
+        let chain_only = mk_chain(&["a", "b", "c", "d"], &[1, 2, 1]);
+        let adjacent_only = mk_chain(&["a", "b", "c"], &[2, 2]);
+        let single = mk_chain(&["b"], &[]);
+
+        let mut nested_simple = Vec::new();
+        simple_pseudo(&mut nested_simple, "not", 1, [0, 2, 0]);
+        nested_simple.extend_from_slice(&1u32.to_le_bytes());
+        nested_simple.extend_from_slice(&abab);
+        let mut nested_comp = Vec::new();
+        compound_from_simples(&mut nested_comp, &[nested_simple], [0, 2, 0]);
+        let nested_cx = complex_with_pseudo(&[nested_comp], &[], [0, 2, 0], "");
+
+        let pseudo_before_c = complex_with_pseudo(
+            &[class_compound("b"), class_compound("a")],
+            &[0],
+            [0, 2, 1],
+            "::before",
+        );
+        let pseudo_after_c = complex_with_pseudo(
+            &[class_compound("d"), class_compound("c")],
+            &[0],
+            [0, 2, 1],
+            "::after",
+        );
+
+        let cx_list = vec![
+            abcd,
+            abab,
+            sibling_deep,
+            mixed,
+            chain_only,
+            adjacent_only,
+            single,
+            nested_cx,
+        ];
+        let mut rules: Vec<Vec<u8>> = cx_list
+            .iter()
+            .enumerate()
+            .map(|(i, cx)| rule_bytes(&[cx.clone()], [0, (i + 1) as u32, 0], i as f64))
+            .collect();
+        rules.push(rule_bytes(&[pseudo_before_c, pseudo_after_c], [0, 2, 1], 100.0));
+        rules.push(rule_bytes_media(
+            &[mk_chain(&["a", "b", "c"], &[0, 0])],
+            [0, 3, 0],
+            101.0,
+            Some("(min-width: 5000px)"),
+        ));
+        let table = table_from_rules(&rules);
+        let node_count = tree.nodes.len() as u32;
+        assert!(node_count > 240);
+
+        let mut total_naive_calls = 0usize;
+        let mut total_memo_computed = 0usize;
+        let leaf_nodes: Vec<u32> = (0..node_count)
+            .filter(|n| tree.nodes[*n as usize].is_element() && has_class_token(&tree, *n, "leaf"))
+            .collect();
+        assert!(leaf_nodes.len() >= 6, "expected main-branch leaf nodes");
+        let deep_cx: Vec<Vec<u8>> = vec![
+            mk_chain(&["missingzz", "x", "x", "x", "x", "x", "leaf"], &[0, 0, 0, 0, 0, 0]),
+            mk_chain(&["missingzz", "x", "x", "x", "x", "leaf"], &[0, 0, 0, 0, 0]),
+        ];
+        let deep_rules: Vec<Vec<u8>> = deep_cx
+            .iter()
+            .enumerate()
+            .map(|(i, cx)| rule_bytes(&[cx.clone()], [0, (i + 1) as u32, 0], i as f64))
+            .collect();
+        let deep_table = table_from_rules(&deep_rules);
+        let deep_index = SelectorIndex::build(&deep_table);
+        for &node in leaf_nodes.iter().rev().take(2) {
+            for cid in 0..deep_table.complexes.len() as ComplexId {
+                let mut naive_calls = 0usize;
+                let expected = reference_match_complex(&deep_table, &tree, cid, node, &mut naive_calls);
+                assert!(!expected);
+                total_naive_calls += naive_calls;
+                assert_eq!(match_complex(&deep_table, &tree, cid, node), expected);
+                let mut fresh_memo: HashMap<(u32, i32, u32), bool> = HashMap::new();
+                assert_eq!(match_complex_memo_inner(&deep_table, &tree, cid, node, &mut fresh_memo), expected);
+                total_memo_computed += fresh_memo.len();
+            }
+        }
+        assert!(total_naive_calls > 50_000, "deep backtracking must be exponential, got {total_naive_calls}");
+        assert!(
+            total_memo_computed * 50 < total_naive_calls,
+            "memo must cut recursive evaluations by orders of magnitude: computed={total_memo_computed} naive={total_naive_calls}"
+        );
+        let deep_env = MediaEnv::from_tree(&tree);
+        let mut deep_cand = Vec::with_capacity(64);
+        let mut deep_shared_memo: HashMap<(u32, i32, u32), bool> = HashMap::new();
+        for &node in &leaf_nodes {
+            assert_eq!(
+                deep_index.matching_rules(&deep_table, &tree, node, &deep_env),
+                deep_index.matching_rules_with_memo(&deep_table, &tree, node, &deep_env, &mut deep_cand, &mut deep_shared_memo),
+            );
+        }
+
+        let mut shared_memo: HashMap<(u32, i32, u32), bool> = HashMap::new();
+        for cid in 0..table.complexes.len() as ComplexId {
+            let complex = table.complex(cid);
+            let last_index = complex.parts.len() as i32 - 1;
+            for node in 0..node_count {
+                let got_shared = match_complex_memo_inner(&table, &tree, cid, node, &mut shared_memo);
+                let got_public = match_complex(&table, &tree, cid, node);
+                assert_eq!(got_shared, got_public, "shared memo parity cid={cid} node={node}");
+                if node % 5 == 0 {
+                    for index in 0..=last_index {
+                        let memo_res =
+                            match_complex_from_memo(&table, &tree, cid, index, node, &mut shared_memo);
+                        let direct = match_complex_from(&table, &tree, cid, index, node);
+                        assert_eq!(memo_res, direct, "subproblem parity cid={cid} index={index} node={node}");
+                    }
+                }
+            }
+        }
+        assert!(
+            shared_memo.len() <= table.complexes.len() * tree.nodes.len() * 8,
+            "memo key space bounded by (complex, index, node)"
+        );
+
+        let env = MediaEnv::from_tree(&tree);
+        let index = SelectorIndex::build(&table);
+        assert!(index.pseudos.contains_key("::before"));
+        assert!(index.pseudos.contains_key("::after"));
+        let mut cand_scratch = Vec::with_capacity(64);
+        let mut resolve_memo: HashMap<(u32, i32, u32), bool> = HashMap::new();
+        for node in 0..node_count {
+            let expected_rules: Vec<(u32, Spec)> = {
+                let mut out = Vec::new();
+                for (ri, rule) in table.rules.iter().enumerate() {
+                    if !media_matches(&table, &rule.media, &env) {
+                        continue;
+                    }
+                    let mut best: Option<Spec> = None;
+                    for &cid in &rule.selector.selectors {
+                        let cx = table.complex(cid);
+                        if cx.pseudo_element.is_some() {
+                            continue;
+                        }
+                        if match_complex_from(&table, &tree, cid, cx.parts.len() as i32 - 1, node) {
+                            best = Some(match best {
+                                Some(prev) if compare_spec(prev, cx.spec) != std::cmp::Ordering::Less => prev,
+                                _ => cx.spec,
+                            });
+                        }
+                    }
+                    if let Some(spec) = best {
+                        out.push((ri as u32, spec));
+                    }
+                }
+                out
+            };
+            assert_eq!(index.matching_rules(&table, &tree, node, &env), expected_rules, "public matching_rules {node}");
+            assert_eq!(
+                index.matching_rules_with_memo(&table, &tree, node, &env, &mut cand_scratch, &mut resolve_memo),
+                expected_rules,
+                "memo matching_rules {node}"
+            );
+            for pseudo in ["::before", "::after"] {
+                let expected_p: Vec<(u32, Spec)> = {
+                    let mut best_per_rule: Vec<(u32, Spec)> = Vec::new();
+                    for (ri, rule) in table.rules.iter().enumerate() {
+                        if !media_matches(&table, &rule.media, &env) {
+                            continue;
+                        }
+                        let mut best: Option<Spec> = None;
+                        for &cid in &rule.selector.selectors {
+                            let cx = table.complex(cid);
+                            let name = cx
+                                .pseudo_element
+                                .and_then(|sid| normalize_pseudo_element(&table.string_lossy(sid)));
+                            if name.as_deref() != Some(pseudo) {
+                                continue;
+                            }
+                            if match_complex_from(&table, &tree, cid, cx.parts.len() as i32 - 1, node) {
+                                best = Some(match best {
+                                    Some(prev) if compare_spec(prev, cx.spec) != std::cmp::Ordering::Less => prev,
+                                    _ => cx.spec,
+                                });
+                            }
+                        }
+                        if let Some(spec) = best {
+                            best_per_rule.push((ri as u32, spec));
+                        }
+                    }
+                    best_per_rule
+                };
+                assert_eq!(
+                    index.matching_pseudo_rules(&table, &tree, node, pseudo, &env),
+                    expected_p,
+                    "public matching_pseudo_rules {pseudo} {node}"
+                );
+                assert_eq!(
+                    index.matching_pseudo_rules_with_memo(
+                        &table,
+                        &tree,
+                        node,
+                        pseudo,
+                        &env,
+                        &mut cand_scratch,
+                        &mut resolve_memo,
+                    ),
+                    expected_p,
+                    "memo matching_pseudo_rules {pseudo} {node}"
+                );
+            }
+        }
     }
 }
