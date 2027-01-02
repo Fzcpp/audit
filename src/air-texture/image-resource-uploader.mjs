@@ -72,19 +72,15 @@
 // byteLength. maxTextureBytes in options is forwarded when building the
 // texture manager from gl. Explicit overrides passed to updateImageTexture
 // pin the entry like upload(src, decoded); syncFromDoc only mass-prunes when
-// the doc exposes an enumerable cache or getDecodedImage(src). As in the
-// image registry (M721), a manager throwing a falsy value records a truthy
-// Error instead, and error-code reads are defensive, so errors/errorCodes
-// reconcile and getError never returns a falsy recorded error. M750 extends
-// that reconciliation across the whole upload/sync surface: any decoded-input
-// resolution, normalization, or texture-manager failure for a known src is
-// recorded via getError(src) (failing closed on a previously published entry)
-// instead of propagating unrecorded, so getError/getStats stay authoritative
-// for every failure mode, including hostile doc/decoded getters. M774
-// completes the last two: a sync-level missing-manager failure records
-// under every cached src, and an img-resolution throw with no trustworthy
-// src records under the empty src (observable via getError('')) instead of
-// propagating unrecorded.
+// the doc exposes an enumerable cache or getDecodedImage(src). ADR-037
+// fail-closed single path: decoded-input resolution, normalization, doc
+// subscription, dirty-driven sync, GL state save/restore, and texture-manager
+// failures are never swallowed. Explicit upload/update failures unpublish
+// any stale entry, record the failure via getError(src) (wrapping untyped
+// throws in an Error carrying a stable UPPER_SNAKE code and { cause }), and
+// throw that typed error. syncFromDoc aborts and throws on the first failing
+// src instead of skipping it, and doc getters, option getters, hint getters,
+// and unsubscribe/release/handle failures propagate their errors directly.
 //
 // Orientation + premultiply convention (M1054):
 // By default AIR batch draws these textures with air-render/shaders.mjs
@@ -163,44 +159,43 @@ import {
 
 // M450: tracked GL reads through the shared per-context tracker (seeded once,
 // kept current by its wrapped mutators) instead of per-call getParameter
-// polling. Accessor-backed or post-seed-replaced methods bypass those wrappers,
-// so such contexts fall back to the legacy live-query path.
+// polling. Accessor-backed or post-seed-replaced methods bypass those wrappers
+// and use direct getParameter queries. Tracker/GL read errors propagate.
 const TRACKED_READ_SIG = new WeakMap();
 
 function trackedRead(gl, read) {
   if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return undefined;
-  let sig = TRACKED_READ_SIG.get(gl);
+  const sig = TRACKED_READ_SIG.get(gl);
   if (sig === null) return undefined;
-  try {
-    if (sig === undefined) {
-      for (const name of ['getParameter', 'activeTexture', 'bindTexture', 'pixelStorei']) {
-        const desc = Object.getOwnPropertyDescriptor(gl, name);
-        if (desc && (desc.get || desc.set)) {
-          TRACKED_READ_SIG.set(gl, null);
-          return undefined;
-        }
-      }
-      if (typeof gl.getParameter !== 'function') {
-        TRACKED_READ_SIG.set(gl, null);
-        return undefined;
-      }
-      const value = read();
-      TRACKED_READ_SIG.set(gl, {
-        gp: gl.getParameter,
-        at: gl.activeTexture,
-        bt: gl.bindTexture,
-      });
-      return value;
-    }
-    if (gl.getParameter !== sig.gp || gl.activeTexture !== sig.at || gl.bindTexture !== sig.bt) {
+  if (sig === undefined) {
+    if (typeof gl.isEnabled !== 'function') {
       TRACKED_READ_SIG.set(gl, null);
       return undefined;
     }
-    return read();
-  } catch (_err) {
+    for (const name of ['getParameter', 'activeTexture', 'bindTexture', 'pixelStorei']) {
+      const desc = Object.getOwnPropertyDescriptor(gl, name);
+      if (desc && (desc.get || desc.set)) {
+        TRACKED_READ_SIG.set(gl, null);
+        return undefined;
+      }
+    }
+    if (typeof gl.getParameter !== 'function') {
+      TRACKED_READ_SIG.set(gl, null);
+      return undefined;
+    }
+    const value = read();
+    TRACKED_READ_SIG.set(gl, {
+      gp: gl.getParameter,
+      at: gl.activeTexture,
+      bt: gl.bindTexture,
+    });
+    return value;
+  }
+  if (gl.getParameter !== sig.gp || gl.activeTexture !== sig.at || gl.bindTexture !== sig.bt) {
     TRACKED_READ_SIG.set(gl, null);
     return undefined;
   }
+  return read();
 }
 
 function readTrackedActiveEnum(gl) {
@@ -223,14 +218,9 @@ function readTrackedPixelStore(gl, pname) {
   // pname contributes no snapshot entry. Probed once per context.
   let trusted = TRACKED_PIXELSTORE_TRUST.get(gl);
   if (trusted === undefined) {
-    trusted = false;
-    try {
-      const probeName = typeof gl.UNPACK_ALIGNMENT === 'number' ? gl.UNPACK_ALIGNMENT : 0x0cf5;
-      const probe = gl.getParameter(probeName);
-      trusted = typeof probe === 'boolean' || (typeof probe === 'number' && Number.isFinite(probe));
-    } catch (_err) {
-      trusted = false;
-    }
+    const probeName = typeof gl.UNPACK_ALIGNMENT === 'number' ? gl.UNPACK_ALIGNMENT : 0x0cf5;
+    const probe = gl.getParameter(probeName);
+    trusted = typeof probe === 'boolean' || (typeof probe === 'number' && Number.isFinite(probe));
     TRACKED_PIXELSTORE_TRUST.set(gl, trusted);
   }
   return trusted ? value : undefined;
@@ -250,70 +240,47 @@ function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
-function structuredError(Ctor, code, message, details) {
-  const err = new Ctor(message);
+function structuredError(Ctor, code, message, details, cause) {
+  const err = cause !== undefined ? new Ctor(message, { cause }) : new Ctor(message);
   err.code = code;
   if (details) Object.assign(err, details);
   return err;
 }
 
-function describeValue(value) {
-  // Error-message / key formatting must never throw on its own (M861).
-  try {
-    return String(value);
-  } catch (_describeError) {
-    return '<unreadable>';
+function normalizeThrown(err, code, src) {
+  if (err && typeof err === 'object' && typeof err.code === 'string' && err.code) {
+    return err;
   }
+  const message = err instanceof Error ? err.message : String(err);
+  const wrapped = new Error(message, { cause: err });
+  wrapped.code = code;
+  if (src !== undefined) wrapped.src = src;
+  return wrapped;
+}
+
+function describeValue(value) {
+  return String(value);
 }
 
 function srcKey(src) {
   if (src === undefined || src === null) return '';
-  try {
-    return String(src);
-  } catch (_describeError) {
-    return '<unreadable>';
-  }
+  return String(src);
 }
 
-const UNREADABLE_OPTION = Symbol('unreadable-option');
-
 function readOption(options, name) {
-  try {
-    return options[name];
-  } catch (_readError) {
-    return UNREADABLE_OPTION;
-  }
+  return options[name];
 }
 
 function safeNumber(value) {
-  // Number() coercion invokes valueOf/toString/Symbol.toPrimitive on the
-  // returned option value; a hostile one throws raw. NaN routes to the
-  // documented validation error instead (M861 follow-up).
-  try {
-    return Number(value);
-  } catch (_coerceError) {
-    return NaN;
-  }
+  return Number(value);
 }
 
 function safeLowerString(value) {
-  try {
-    return String(value).toLowerCase();
-  } catch (_coerceError) {
-    return null;
-  }
+  return String(value).toLowerCase();
 }
 
 function positiveIntOrNull(value) {
-  // Number() coercion can throw on a hostile valueOf/toString (M861);
-  // an uncoercible dimension is simply invalid (null), so the caller
-  // records the structured DIMS error instead of leaking the raw throw.
-  let numeric;
-  try {
-    numeric = Number(value);
-  } catch (_coerceError) {
-    return null;
-  }
+  const numeric = Number(value);
   if (!Number.isInteger(numeric) || numeric <= 0) return null;
   return numeric;
 }
@@ -331,11 +298,7 @@ function binaryBytes(value) {
 }
 
 function safeEntryRead(decoded, name) {
-  try {
-    return decoded[name];
-  } catch (_readError) {
-    return undefined;
-  }
+  return decoded[name];
 }
 
 // M934: resolve the effective texture filter for a decoded entry from the
@@ -344,19 +307,12 @@ function safeEntryRead(decoded, name) {
 // explicit 'linear' entry never downgrades... it also never upgrades: the
 // uploader-level default applies when no field asks for nearest. Returns
 // { filter: 'nearest'|'linear'|null, imageRendering } where filter null
-// means "use the uploader default". Guarded reads: a hostile hint getter
-// degrades to the default instead of escaping normalization.
+// means "use the uploader default". Hint getters propagate any throw.
 function resolveEntrySampling(decoded) {
   const samplingRaw = safeEntryRead(decoded, 'sampling');
   const renderingRaw = safeEntryRead(decoded, 'imageRendering');
   const filterRaw = safeEntryRead(decoded, 'filter');
-  const lower = (v) => {
-    try {
-      return typeof v === 'string' ? v.trim().toLowerCase() : null;
-    } catch (_coerceError) {
-      return null;
-    }
-  };
+  const lower = (v) => (typeof v === 'string' ? v.trim().toLowerCase() : null);
   const sampling = lower(samplingRaw);
   const rendering = lower(renderingRaw);
   const entryFilter = lower(filterRaw);
@@ -377,9 +333,9 @@ const FLIP_Y_HINT_NAMES = Object.freeze(['flipY', 'flipYWebGL']);
 
 // M1054: read a boolean transform hint (`premultiply`/`premultiplyAlpha`/
 // `premultipliedAlpha` or `flipY`/`flipYWebGL`, the air-assembly
-// texture-pipeline vocabulary) off a decoded entry. Guarded like the
-// sampling hints: a throwing getter degrades to the uploader default, and
-// string spellings ('true'/'premultiply'...) resolve like the pipeline's
+// texture-pipeline vocabulary) off a decoded entry. Like the sampling
+// hints, a throwing getter propagates its error; string spellings
+// ('true'/'premultiply'...) resolve like the pipeline's
 // normalizeBooleanVariant. The FIRST present field wins.
 function resolveBoolHint(decoded, names) {
   for (const name of names) {
@@ -456,11 +412,7 @@ const UPLOAD_UNPACK_PNAMES = Object.freeze([
 ]);
 
 function readPropSafe(obj, name) {
-  try {
-    return obj ? obj[name] : undefined;
-  } catch (_err) {
-    return undefined;
-  }
+  return obj ? obj[name] : undefined;
 }
 
 function glEnumOf(gl, name) {
@@ -476,15 +428,11 @@ function readBoundTexture2DSafe(gl, getParameter, bindingEnum) {
   const constVal = readPropSafe(gl, 'TEXTURE_BINDING_2D');
   if (constVal === undefined || constVal === null) return { known: false, handle: null };
   if (typeof getParameter !== 'function') return { known: false, handle: null };
-  try {
-    const handle = getParameter.call(gl, bindingEnum);
-    if (handle === null || typeof handle === 'object' || typeof handle === 'function') {
-      return { known: true, handle };
-    }
-    return { known: false, handle: null };
-  } catch (_err) {
-    return { known: false, handle: null };
+  const handle = getParameter.call(gl, bindingEnum);
+  if (handle === null || typeof handle === 'object' || typeof handle === 'function') {
+    return { known: true, handle };
   }
+  return { known: false, handle: null };
 }
 
 function captureUploadGLState(manager, fallbackGl) {
@@ -494,11 +442,7 @@ function captureUploadGLState(manager, fallbackGl) {
   if (!gl) {
     const saveForDraw = readPropSafe(manager, 'saveUploadContextForDraw');
     if (typeof saveForDraw === 'function') {
-      try {
-        return { mode: 'manager', manager, saved: saveForDraw.call(manager) };
-      } catch (_err) {
-        // Fall through to a no-op token when even the manager snapshot fails.
-      }
+      return { mode: 'manager', manager, saved: saveForDraw.call(manager) };
     }
     return { mode: 'none' };
   }
@@ -520,12 +464,8 @@ function captureUploadGLState(manager, fallbackGl) {
       value = trackedValue;
       have = true;
     } else if (canQuery) {
-      try {
-        value = getParameter.call(gl, pname);
-        have = true;
-      } catch (_err) {
-        // Skip unreadable unpack state rather than guessing a host value.
-      }
+      value = getParameter.call(gl, pname);
+      have = true;
     }
     if (have && (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)))) {
       unpack.push([pname, value]);
@@ -543,15 +483,8 @@ function captureUploadGLState(manager, fallbackGl) {
   if (typeof bindBuffer === 'function'
     && typeof pboEnum === 'number' && Number.isFinite(pboEnum)
     && typeof pboBindingEnum === 'number' && Number.isFinite(pboBindingEnum)) {
-    let savedPbo;
-    let readablePbo = canQuery;
-    if (canQuery) {
-      try {
-        savedPbo = getParameter.call(gl, pboBindingEnum);
-      } catch (_err) {
-        readablePbo = false;
-      }
-    }
+    const savedPbo = canQuery ? getParameter.call(gl, pboBindingEnum) : undefined;
+    const readablePbo = canQuery;
     if (readablePbo && (savedPbo === null || savedPbo === 0)) {
       pbo = { bindBuffer, pboEnum, unbound: false, handle: null };
     } else {
@@ -559,12 +492,8 @@ function captureUploadGLState(manager, fallbackGl) {
         && (typeof savedPbo === 'object' || typeof savedPbo === 'function' || typeof savedPbo === 'number')
         ? savedPbo
         : null;
-      try {
-        bindBuffer.call(gl, pboEnum, null);
-        pbo = { bindBuffer, pboEnum, unbound: true, handle };
-      } catch (_err) {
-        pbo = null;
-      }
+      bindBuffer.call(gl, pboEnum, null);
+      pbo = { bindBuffer, pboEnum, unbound: true, handle };
     }
   }
 
@@ -573,12 +502,8 @@ function captureUploadGLState(manager, fallbackGl) {
   if (trackedActive !== undefined && trackedActive >= texture0) {
     savedActiveUnit = trackedActive;
   } else if (canQuery) {
-    try {
-      const v = getParameter.call(gl, activeTexEnum);
-      if (typeof v === 'number' && Number.isFinite(v)) savedActiveUnit = v;
-    } catch (_err) {
-      // Unknown active unit: never guess a switch target.
-    }
+    const v = getParameter.call(gl, activeTexEnum);
+    if (typeof v === 'number' && Number.isFinite(v)) savedActiveUnit = v;
   }
   // Read the mutators only after the tracked reads above: the tracker seed has
   // installed its wrappers by now, so these are the live wrapped references.
@@ -605,21 +530,11 @@ function captureUploadGLState(manager, fallbackGl) {
         if (trackedUnit0 !== undefined) {
           unit0Binding = normalizeTrackedBinding(trackedUnit0);
         } else {
-          let switched = false;
+          activeTexture.call(gl, texture0);
           try {
-            activeTexture.call(gl, texture0);
-            switched = true;
             unit0Binding = readBoundTexture2DSafe(gl, getParameter, binding2dEnum);
-          } catch (_err) {
-            unit0Binding = { known: false, handle: null };
           } finally {
-            if (switched) {
-              try {
-                activeTexture.call(gl, savedActiveUnit);
-              } catch (_restoreErr) {
-                savedActiveUnit = null;
-              }
-            }
+            activeTexture.call(gl, savedActiveUnit);
           }
         }
       }
@@ -629,7 +544,7 @@ function captureUploadGLState(manager, fallbackGl) {
   let managerFallback = null;
   const saveForDraw = readPropSafe(manager, 'saveUploadContextForDraw');
   if (typeof saveForDraw === 'function') {
-    try { managerFallback = saveForDraw.call(manager); } catch (_err) { managerFallback = null; }
+    managerFallback = saveForDraw.call(manager);
   }
 
   return {
@@ -657,7 +572,7 @@ function restoreUploadGLState(state) {
   if (state.mode === 'manager') {
     const restoreForDraw = readPropSafe(state.manager, 'restoreUploadContextForDraw');
     if (typeof restoreForDraw === 'function') {
-      try { restoreForDraw.call(state.manager, state.saved); } catch (_err) { /* best-effort */ }
+      restoreForDraw.call(state.manager, state.saved);
     }
     return;
   }
@@ -672,7 +587,7 @@ function restoreUploadGLState(state) {
   const activeTexture = readPropSafe(gl, 'activeTexture');
   if (typeof pixelStorei === 'function') {
     for (const [pname, value] of state.unpack) {
-      try { pixelStorei.call(gl, pname, value); } catch (_err) { /* best-effort */ }
+      pixelStorei.call(gl, pname, value);
     }
   }
 
@@ -688,20 +603,13 @@ function restoreUploadGLState(state) {
   if (state.managerFallback) {
     const restoreForDraw = readPropSafe(manager, 'restoreUploadContextForDraw');
     if (typeof restoreForDraw === 'function') {
-      try {
-        restoreForDraw.call(manager, state.managerFallback);
-      } catch (_err) {
-        const invalidateU0 = readPropSafe(manager, 'invalidateUnitZeroBindingCache');
-        if (typeof invalidateU0 === 'function') {
-          try { invalidateU0.call(manager); } catch (_e) { /* best-effort */ }
-        }
-      }
+      restoreForDraw.call(manager, state.managerFallback);
     }
     // Re-apply raw-saved unpack values after any manager-context restore so
     // every host unpack flag wins over manager defaults.
     if (typeof pixelStorei === 'function') {
       for (const [pname, value] of state.unpack) {
-        try { pixelStorei.call(gl, pname, value); } catch (_err) { /* best-effort */ }
+        pixelStorei.call(gl, pname, value);
       }
     }
   }
@@ -710,27 +618,17 @@ function restoreUploadGLState(state) {
   if (state.unit0Binding.known) {
     const restorePrimary = readPropSafe(manager, 'restorePrimaryBinding');
     if (typeof restorePrimary === 'function') {
-      try {
-        restorePrimary.call(manager, state.unit0Binding.handle);
-        unit0HandledByManager = true;
-      } catch (_err) {
-        unit0HandledByManager = false;
-      }
+      restorePrimary.call(manager, state.unit0Binding.handle);
+      unit0HandledByManager = true;
     }
   }
 
   if (!unit0HandledByManager && state.unit0Binding.known && typeof bindTexture === 'function') {
     if (activeTexture) {
-      try {
-        activeTexture.call(gl, texture0);
-        bindTexture.call(gl, texture2dEnum, state.unit0Binding.handle);
-      } catch (_err) {
-        // Fall through to active-unit restoration below.
-      }
+      activeTexture.call(gl, texture0);
+      bindTexture.call(gl, texture2dEnum, state.unit0Binding.handle);
     } else if (savedActiveUnit === null || savedActiveUnit === texture0) {
-      try {
-        bindTexture.call(gl, texture2dEnum, state.unit0Binding.handle);
-      } catch (_err) { /* best-effort */ }
+      bindTexture.call(gl, texture2dEnum, state.unit0Binding.handle);
     }
   }
 
@@ -740,43 +638,33 @@ function restoreUploadGLState(state) {
       const tracked = readTrackedActiveEnum(gl);
       if (tracked !== undefined) return tracked;
       if (!getParameter) return null;
-      try {
-        const v = getParameter.call(gl, state.activeTexEnum);
-        return typeof v === 'number' && Number.isFinite(v) ? v : null;
-      } catch (_err) {
-        return null;
-      }
+      const v = getParameter.call(gl, state.activeTexEnum);
+      return typeof v === 'number' && Number.isFinite(v) ? v : null;
     })();
 
   if (typeof bindTexture === 'function' && state.activeBinding.known) {
-    try {
-      if (activeTexture && targetActiveUnit !== null) {
-        activeTexture.call(gl, targetActiveUnit);
-      }
-      if (!activeTexture || targetActiveUnit === null || targetActiveUnit !== texture0 || !unit0HandledByManager) {
-        bindTexture.call(gl, texture2dEnum, state.activeBinding.handle);
-      }
-    } catch (_err) {
-      // best-effort
+    if (activeTexture && targetActiveUnit !== null) {
+      activeTexture.call(gl, targetActiveUnit);
+    }
+    if (!activeTexture || targetActiveUnit === null || targetActiveUnit !== texture0 || !unit0HandledByManager) {
+      bindTexture.call(gl, texture2dEnum, state.activeBinding.handle);
     }
   }
 
   if (activeTexture && targetActiveUnit !== null) {
-    try { activeTexture.call(gl, targetActiveUnit); } catch (_err) { /* best-effort */ }
+    activeTexture.call(gl, targetActiveUnit);
   }
 
   if (!unit0HandledByManager) {
     const invalidateUnit0 = readPropSafe(manager, 'invalidateUnitZeroBindingCache');
     if (typeof invalidateUnit0 === 'function') {
-      try { invalidateUnit0.call(manager); } catch (_err) { /* best-effort */ }
+      invalidateUnit0.call(manager);
     }
   }
 
   // M1463: restore the exact pre-upload PIXEL_UNPACK_BUFFER binding last.
   if (state.pbo && state.pbo.unbound) {
-    try {
-      state.pbo.bindBuffer.call(gl, state.pbo.pboEnum, state.pbo.handle);
-    } catch (_err) { /* best-effort */ }
+    state.pbo.bindBuffer.call(gl, state.pbo.pboEnum, state.pbo.handle);
   }
 }
 
@@ -861,29 +749,21 @@ export function createImageResourceUploader(options = {}) {
     throw new TypeError('createImageResourceUploader: options must be an object');
   }
 
-  // Guarded option reads (M861): a throwing options getter fails with the
-  // documented validation error instead of leaking the raw getter throw.
   const startPageOption = readOption(options, 'startPage');
-  const imagePageBaseOption = startPageOption === UNREADABLE_OPTION
-    ? UNREADABLE_OPTION
+  const imagePageBaseOption = startPageOption !== undefined && startPageOption !== null
+    ? undefined
     : readOption(options, 'imagePageBase');
-  const startPageRaw = startPageOption !== undefined && startPageOption !== null && startPageOption !== UNREADABLE_OPTION
+  const startPageRaw = startPageOption !== undefined && startPageOption !== null
     ? startPageOption
-    : (imagePageBaseOption !== undefined && imagePageBaseOption !== null && imagePageBaseOption !== UNREADABLE_OPTION
+    : (imagePageBaseOption !== undefined && imagePageBaseOption !== null
       ? imagePageBaseOption
       : DEFAULT_IMAGE_PAGE_BASE);
-  if (startPageOption === UNREADABLE_OPTION || imagePageBaseOption === UNREADABLE_OPTION) {
-    throw new RangeError('createImageResourceUploader: startPage must be a non-negative integer, got <unreadable>');
-  }
   const startPage = safeNumber(startPageRaw);
   if (!Number.isInteger(startPage) || startPage < 0) {
     throw new RangeError(`createImageResourceUploader: startPage must be a non-negative integer, got ${describeValue(startPageRaw)}`);
   }
 
   const maxEntriesOption = readOption(options, 'maxEntries');
-  if (maxEntriesOption === UNREADABLE_OPTION) {
-    throw new RangeError('createImageResourceUploader: maxEntries must be a positive integer, got <unreadable>');
-  }
   const maxEntriesRaw = maxEntriesOption !== undefined && maxEntriesOption !== null
     ? maxEntriesOption
     : DEFAULT_MAX_ENTRIES;
@@ -893,9 +773,6 @@ export function createImageResourceUploader(options = {}) {
   }
 
   const maxTextureBytesOption = readOption(options, 'maxTextureBytes');
-  if (maxTextureBytesOption === UNREADABLE_OPTION) {
-    throw new RangeError('createImageResourceUploader: maxTextureBytes must be a non-negative number, got <unreadable>');
-  }
   const maxTextureBytes = maxTextureBytesOption === undefined || maxTextureBytesOption === null
     ? undefined
     : safeNumber(maxTextureBytesOption);
@@ -918,42 +795,29 @@ export function createImageResourceUploader(options = {}) {
     throw new RangeError(`createImageResourceUploader: unsupported wrap "${describeValue(wrapOption)}" (expected clamp or repeat)`);
   }
 
-  // M1054: uploader-wide flipY/premultiply hint defaults. Guarded reads
-  // (M861 discipline): an unreadable option degrades to false instead of
-  // leaking the raw getter throw; the resolveBoolHint string vocabulary
-  // ('true'/'false'/...) applies.
+  // M1054: uploader-wide flipY/premultiply hint defaults. Absent options use
+  // false; option getters propagate any throw. The resolveBoolHint string
+  // vocabulary ('true'/'false'/...) applies.
   const premultiplyOption = readOption(options, 'premultiplyAlpha');
-  const premultiplyDefault = premultiplyOption === UNREADABLE_OPTION || premultiplyOption === undefined || premultiplyOption === null
+  const premultiplyDefault = premultiplyOption === undefined || premultiplyOption === null
     ? false
     : (resolveBoolHint({ premultiplyAlpha: premultiplyOption }, ['premultiplyAlpha']) === true);
   const flipYOption = readOption(options, 'flipY');
-  const flipYDefault = flipYOption === UNREADABLE_OPTION || flipYOption === undefined || flipYOption === null
+  const flipYDefault = flipYOption === undefined || flipYOption === null
     ? false
     : (resolveBoolHint({ flipY: flipYOption }, FLIP_Y_HINT_NAMES) === true);
 
   const textureManagerOption = readOption(options, 'textureManager');
-  let textureManager = textureManagerOption !== undefined && textureManagerOption !== null && textureManagerOption !== UNREADABLE_OPTION
+  let textureManager = textureManagerOption !== undefined && textureManagerOption !== null
     ? textureManagerOption
     : null;
-  if (textureManagerOption === UNREADABLE_OPTION) {
-    throw new TypeError('createImageResourceUploader: options.textureManager must provide createTexture');
-  }
   if (textureManager !== null) {
-    // A throwing createTexture getter must fail with the documented
-    // validation error, not leak the raw getter throw (M829, mirroring
-    // releaseTex's guarded-read contract).
-    let createTextureFn;
-    try {
-      createTextureFn = textureManager.createTexture;
-    } catch (_createReadError) {
-      createTextureFn = undefined;
-    }
-    if (typeof createTextureFn !== 'function') {
+    if (typeof textureManager.createTexture !== 'function') {
       throw new TypeError('createImageResourceUploader: options.textureManager must provide createTexture');
     }
   }
   const glOption = readOption(options, 'gl');
-  const gl = glOption !== undefined && glOption !== null && glOption !== UNREADABLE_OPTION ? glOption : null;
+  const gl = glOption !== undefined && glOption !== null ? glOption : null;
 
   const entries = new Map();
   const pageToSrc = new Map();
@@ -993,33 +857,19 @@ export function createImageResourceUploader(options = {}) {
     // M1279: manager.release runs inside the same state preservation as the
     // upload calls. A manager whose release path pins UNPACK_* (deferred
     // flush inside delete) or binds on unit 0 must not leak those flags to
-    // the game's next upload after release/dispose/re-create.
-    // Reading .release itself may throw on a hostile manager (throwing
-    // getter); that must not wedge dropEntry/releaseAll/dispose, so the
-    // read stays inside the best-effort guard (M800).
-    try {
-      if (textureManager && typeof textureManager.release === 'function') {
-        withUploadStatePreserved(textureManager, gl, () => textureManager.release(texId));
-      }
-    } catch (_releaseError) {
-      // Best-effort release; the entry is dropped regardless.
+    // the game's next upload after release/dispose/re-create. ADR-037:
+    // release errors propagate (never swallowed as best-effort cleanup).
+    if (textureManager && typeof textureManager.release === 'function') {
+      withUploadStatePreserved(textureManager, gl, () => textureManager.release(texId));
     }
   }
 
   function safeRead(read) {
-    try {
-      return read();
-    } catch (_readError) {
-      return undefined;
-    }
+    return read();
   }
 
   function safeManagerRead(manager, name) {
-    try {
-      return manager ? manager[name] : undefined;
-    } catch (_readError) {
-      return undefined;
-    }
+    return manager ? manager[name] : undefined;
   }
 
   // M620: manager context epoch. A manager that reports getContextEpoch()
@@ -1031,12 +881,8 @@ export function createImageResourceUploader(options = {}) {
   function managerContextEpoch(manager) {
     const fn = safeManagerRead(manager, 'getContextEpoch');
     if (typeof fn !== 'function') return null;
-    try {
-      const value = fn.call(manager);
-      return typeof value === 'number' && Number.isFinite(value) ? value : null;
-    } catch (_epochError) {
-      return null;
-    }
+    const value = fn.call(manager);
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
   }
 
   function fingerprintOf(rawEntry, normalized) {
@@ -1061,9 +907,7 @@ export function createImageResourceUploader(options = {}) {
       // dedupe-hit the previous texture.
       premultiplyHint: normalized.premultiplyHint,
       flipYHint: normalized.flipYHint,
-      // A hostile decoded entry may throw on version reads; an unreadable
-      // version fingerprints as undefined rather than failing the upload.
-      version: isObjectLike(rawEntry) ? safeRead(() => rawEntry.version) : undefined,
+      version: isObjectLike(rawEntry) ? rawEntry.version : undefined,
     };
   }
 
@@ -1174,35 +1018,28 @@ export function createImageResourceUploader(options = {}) {
   }
 
   function dropEntry(entry) {
-    releaseTex(entry.texId);
-    entry.texId = null;
-    unpublish(entry);
-    entries.delete(entry.src);
-    releaseCount += 1;
+    try {
+      releaseTex(entry.texId);
+    } finally {
+      entry.texId = null;
+      unpublish(entry);
+      entries.delete(entry.src);
+      releaseCount += 1;
+    }
   }
 
   function recordError(src, err) {
-    // A manager may throw a falsy value (null/undefined/''/0/false); recording
-    // it as-is would make getError(src) indistinguishable from "no error" and
-    // break the recorded-errors == errorCodes invariant (M721, mirroring the
-    // M705 image-registry normalization).
-    const recorded = err ? err : new Error('createImageResourceUploader: texture operation threw a falsy value');
+    const recorded = normalizeThrown(err, 'ERR_AIR_TEXTURE_IMAGE_UPLOAD', src);
     errors.set(src, recorded);
     return recorded;
   }
 
   function safeErrorCode(err) {
-    try {
-      const rawCode = err !== null && err !== undefined ? err.code : undefined;
-      return typeof rawCode === 'string' && rawCode ? rawCode : 'UNKNOWN';
-    } catch (_codeError) {
-      return 'UNKNOWN';
-    }
+    const rawCode = err !== null && err !== undefined ? err.code : undefined;
+    return typeof rawCode === 'string' && rawCode ? rawCode : 'UNKNOWN';
   }
 
   function invalidDimsError(src, decoded) {
-    // Guarded reads (M861): a throwing width/height getter on an already
-    // invalid decoded entry must not mask the structured DIMS error.
     const width = isObjectLike(decoded) ? safeRead(() => decoded.width) : undefined;
     const height = isObjectLike(decoded) ? safeRead(() => decoded.height) : undefined;
     return structuredError(
@@ -1288,10 +1125,12 @@ export function createImageResourceUploader(options = {}) {
           data: uploadData,
         }));
       } catch (err) {
-        // Fail closed: a failed in-place update must not leave the stale
-        // texture published under a recorded error (P2-1).
-        failClosed(entries.get(src));
-        throw recordError(src, err);
+        const recorded = recordError(src, err);
+        try {
+          failClosed(entries.get(src));
+        } finally {
+          throw recorded;
+        }
       }
       noteUpload(normalized.width * normalized.height * 4);
       existing.fingerprint = fingerprint;
@@ -1350,26 +1189,23 @@ export function createImageResourceUploader(options = {}) {
     let texId;
     try {
       texId = withUploadStatePreserved(manager, gl, () => {
-        // Read the method guarded (M829): a manager whose createTexture getter
-        // throws after construction must record/fail-closed with the getter's
-        // own error (M750 contract), not propagate unrecorded or be masked
-        // behind a generic missing-method error.
-        const createTextureFn = safeManagerRead(manager, 'createTexture');
-        if (createTextureFn === undefined) {
-          // Guarded read failed (throwing getter): re-read unguarded inside
-          // this try so the getter's own error is what records.
-          return manager.createTexture(createOptions);
-        }
+        const createTextureFn = manager.createTexture;
         if (typeof createTextureFn !== 'function') {
-          throw new TypeError('createImageResourceUploader: textureManager must provide createTexture');
+          throw structuredError(
+            TypeError,
+            'ERR_AIR_TEXTURE_IMAGE_NO_MANAGER',
+            'createImageResourceUploader: textureManager must provide createTexture',
+          );
         }
         return createTextureFn.call(manager, createOptions);
       });
     } catch (err) {
-      // Fail closed: a failed re-allocation unpublishes any previously
-      // published entry for the src so no stale quad can draw (P2-1).
-      failClosed(entries.get(src));
-      throw recordError(src, err);
+      const recorded = recordError(src, err);
+      try {
+        failClosed(entries.get(src));
+      } finally {
+        throw recorded;
+      }
     }
 
     if (existing) {
@@ -1435,9 +1271,7 @@ export function createImageResourceUploader(options = {}) {
       if (fromDoc) return fromDoc;
     }
     if (img._decodedImage) return img._decodedImage;
-    // Guarded read (M861): a throwing getDecodedImageFor getter must not
-    // escape resolution raw when a doc is attached without this path.
-    const getForFn = doc ? safeRead(() => doc.getDecodedImageFor) : undefined;
+    const getForFn = doc ? doc.getDecodedImageFor : undefined;
     if (doc && typeof getForFn === 'function') {
       const decoded = getForFn.call(doc, img);
       if (decoded) return decoded;
@@ -1462,13 +1296,13 @@ export function createImageResourceUploader(options = {}) {
 
   function docCache() {
     if (!doc) return null;
-    const cache = safeRead(() => (doc.imageCache !== undefined && doc.imageCache !== null ? doc.imageCache : doc._imageCache));
+    const cache = doc.imageCache !== undefined && doc.imageCache !== null ? doc.imageCache : doc._imageCache;
     return cache === undefined ? null : cache;
   }
 
   function decodeFromDoc(src) {
     if (!doc) return null;
-    const getter = safeRead(() => doc.getDecodedImage);
+    const getter = doc.getDecodedImage;
     if (typeof getter === 'function') {
       const decoded = getter.call(doc, src);
       if (decoded) return decoded;
@@ -1545,10 +1379,7 @@ export function createImageResourceUploader(options = {}) {
         // still prunes it once the cache entry is gone.
         return { src, decoded, origin: existingForSrc ? 'doc' : 'explicit' };
       }
-      // Guarded read (M861): a throwing getDecodedImageFor getter now
-      // surfaces inside upload()'s recording try under the known src
-      // instead of escaping unrecorded when no prior probe consumed it.
-      const getForFn = safeRead(() => doc.getDecodedImageFor);
+      const getForFn = doc.getDecodedImageFor;
       if (typeof getForFn === 'function') {
         const decoded = getForFn.call(doc, img);
         if (decoded) {
@@ -1569,24 +1400,13 @@ export function createImageResourceUploader(options = {}) {
 
   function subscribeToDoc() {
     unsubscribeDirty = null;
-    // Guarded read (M861): a throwing onDirtyBatch getter must not wedge
-    // construction/attachDoc; the doc simply stays unsubscribed, matching
-    // the existing best-effort subscribe contract.
-    const onDirtyFn = doc ? safeRead(() => doc.onDirtyBatch) : undefined;
+    const onDirtyFn = doc ? doc.onDirtyBatch : undefined;
     if (!doc || typeof onDirtyFn !== 'function') return;
-    try {
-      const off = onDirtyFn.call(doc, () => {
-        if (disposed) return;
-        try {
-          api.syncFromDoc();
-        } catch (_syncError) {
-          // Dirty-driven sync is best-effort; explicit sync/upload surfaces errors.
-        }
-      });
-      unsubscribeDirty = typeof off === 'function' ? off : null;
-    } catch (_subscribeError) {
-      unsubscribeDirty = null;
-    }
+    const off = onDirtyFn.call(doc, () => {
+      if (disposed) return;
+      api.syncFromDoc();
+    });
+    unsubscribeDirty = typeof off === 'function' ? off : null;
   }
 
   function detachFromDoc() {
@@ -1594,10 +1414,9 @@ export function createImageResourceUploader(options = {}) {
     if (unsubscribeDirty) {
       try {
         unsubscribeDirty();
-      } catch (_unsubscribeError) {
-        // Unsubscribe is best-effort.
+      } finally {
+        unsubscribeDirty = null;
       }
-      unsubscribeDirty = null;
     }
   }
 
@@ -1610,25 +1429,16 @@ export function createImageResourceUploader(options = {}) {
       try {
         resolved = resolveDecodedInput(srcOrImg, decodedOverride);
       } catch (err) {
-        // Resolution touched a throwing doc/img/decoded getter before a src
-        // could be trusted (M750). Record against the best-known src when
-        // one is derivable without re-touching hostile getters; otherwise
-        // surface the throw unrecorded (there is no src to key it under).
-        const fallbackSrc = typeof srcOrImg === 'string'
-          ? srcOrImg
-          : (safeRead(() => srcOfImg(srcOrImg)) || '');
-        if (fallbackSrc) {
-          failClosed(entries.get(fallbackSrc));
-          throw recordError(fallbackSrc, err);
+        const key = typeof srcOrImg === 'string' ? srcOrImg : '';
+        if (key || isObjectLike(srcOrImg)) {
+          const recorded = recordError(key, err);
+          try {
+            failClosed(entries.get(key));
+          } finally {
+            throw recorded;
+          }
         }
-        // No trustworthy src to key the failure under (e.g. the img's own
-        // src getter threw in srcOfImg): record it under the empty src so
-        // it stays observable via getError('')/getStats() instead of
-        // vanishing until a generic catch (M774).
-        if (isObjectLike(srcOrImg)) {
-          throw recordError('', err);
-        }
-        throw err;
+        throw normalizeThrown(err, 'ERR_AIR_TEXTURE_IMAGE_UPLOAD', key);
       }
       const src = resolved.src;
       const decoded = resolved.decoded;
@@ -1641,34 +1451,19 @@ export function createImageResourceUploader(options = {}) {
         ));
       }
       if (!decoded) {
-        // Fail closed: a missing doc entry must not leave a stale published
-        // texture serving render-plan quads for this src.
         failClosed(entries.get(src));
         throw recordError(src, missingDecodedError(src));
       }
-      let manager;
       try {
-        manager = ensureTextureManager();
-      } catch (err) {
-        // Manager construction failure (e.g. neither textureManager nor gl
-        // supplied) is recorded like every other upload failure (M750).
-        failClosed(entries.get(src));
-        throw recordError(src, err);
-      }
-      try {
+        const manager = ensureTextureManager();
         return uploadEntry(src, decoded, manager, resolved.origin);
       } catch (err) {
-        // uploadEntry already records manager/dimension failures; anything
-        // escaping it unrecorded (hostile decoded getters in normalization)
-        // fails closed and records here (M750). Allocation/normalization
-        // stage failures also unpublish any previously published entry so a
-        // recorded error never coexists with a stale published texture.
-        failClosed(entries.get(src));
-        if (!errors.has(src) || errors.get(src) !== err) {
-          const recorded = recordError(src, err);
-          if (recorded !== err) throw recorded;
+        const recorded = recordError(src, err);
+        try {
+          failClosed(entries.get(src));
+        } finally {
+          throw recorded;
         }
-        throw err;
       }
     },
 
@@ -1686,30 +1481,20 @@ export function createImageResourceUploader(options = {}) {
 
     syncFromDoc() {
       assertAlive('syncFromDoc');
-      let srcs;
-      try {
-        srcs = cacheSrcs();
-      } catch (err) {
-        // The cache enumeration itself failed; there is no per-src key to
-        // record under, so surface it instead of silently syncing nothing.
-        throw err;
-      }
+      const srcs = cacheSrcs();
       if (srcs.length > 0) {
         try {
           ensureTextureManager();
         } catch (err) {
-          // Record the sync-level manager failure under every cached src
-          // (M774): getError(src)/errorCodes would otherwise under-report a
-          // failure that upload(src) alone records.
-          for (const src of srcs) recordError(src, err);
-          throw err;
+          const recorded = recordError(srcs[0], err);
+          throw recorded;
         }
       }
       const live = new Set(srcs);
       const uploaded = [];
       const cache = docCache();
       const canPrune = Boolean(
-        (cache && typeof cache.keys === 'function') || (doc && typeof safeRead(() => doc.getDecodedImage) === 'function'),
+        (cache && typeof cache.keys === 'function') || (doc && typeof doc.getDecodedImage === 'function'),
       );
       if (canPrune) {
         for (const entry of Array.from(entries.values())) {
@@ -1719,12 +1504,7 @@ export function createImageResourceUploader(options = {}) {
             try {
               stillThere = decodeFromDoc(entry.src) !== null;
             } catch (err) {
-              // A doc that throws while answering for this src fails closed
-              // for that entry (unpublished + recorded) without aborting the
-              // rest of the sync (M750).
-              failClosed(entries.get(entry.src));
-              recordError(entry.src, err);
-              continue;
+              throw recordError(entry.src, err);
             }
           }
           if (!stillThere) dropEntry(entry);
@@ -1733,38 +1513,23 @@ export function createImageResourceUploader(options = {}) {
       for (const src of srcs) {
         const existingForSrc = entries.get(src);
         if (existingForSrc && !existingForSrc.fromDoc) {
-          // Explicitly pinned entry for a cached src (upload(src, decoded)
-          // override or a node-local _decodedImage upload): syncFromDoc must
-          // not clobber it with the cache version or flip it to doc-sourced.
-          continue;
-        }
-        let decoded;
-        try {
-          decoded = decodeFromDoc(src);
-        } catch (err) {
-          // Per-src resolution failure: fail closed and record it, then keep
-          // syncing the remaining cached images (M750).
-          failClosed(entries.get(src));
-          recordError(src, err);
-          continue;
-        }
-        if (!decoded) {
-          // Cached src whose value turned falsy (key still enumerated):
-          // fail closed so no stale texture stays published for it.
-          failClosed(entries.get(src));
-          recordError(src, missingDecodedError(src));
           continue;
         }
         try {
+          const decoded = decodeFromDoc(src);
+          if (!decoded) {
+            throw missingDecodedError(src);
+          }
           const manager = ensureTextureManager();
           const resource = uploadEntry(src, decoded, manager, 'doc');
           uploaded.push(resource.src);
         } catch (entryError) {
-          // Fail-closed per entry: unpublish any stale entry and record
-          // under the src (idempotent when uploadEntry already recorded
-          // it), then continue with the rest.
-          failClosed(entries.get(src));
-          if (!errors.has(src)) recordError(src, entryError);
+          const recorded = recordError(src, entryError);
+          try {
+            failClosed(entries.get(src));
+          } finally {
+            throw recorded;
+          }
         }
       }
       return uploaded;
@@ -1817,8 +1582,12 @@ export function createImageResourceUploader(options = {}) {
           try {
             decoded = decodeFromDoc(src);
           } catch (err) {
-            failClosed(entries.get(src));
-            throw recordError(src, err);
+            const recorded = recordError(src, err);
+            try {
+              failClosed(entries.get(src));
+            } finally {
+              throw recorded;
+            }
           }
         } else {
           // Explicit entries retain their last decoded input, so a
@@ -1834,31 +1603,19 @@ export function createImageResourceUploader(options = {}) {
         failClosed(entries.get(src));
         throw recordError(src, missingDecodedError(src));
       }
-      let manager;
-      try {
-        manager = ensureTextureManager();
-      } catch (err) {
-        failClosed(entries.get(src));
-        throw recordError(src, err);
-      }
-      // Force: an explicit update must re-upload even when the fingerprint is
-      // unchanged, so bytes redrawn in place on the same entry object (same
-      // refs and dimensions, no version bump) reach the texture.
       const origin = decodedOverride !== undefined && decodedOverride !== null
         ? 'explicit'
         : (entry.fromDoc ? 'doc' : 'explicit');
       try {
+        const manager = ensureTextureManager();
         return uploadEntry(src, decoded, manager, origin, { force: true });
       } catch (err) {
-        // Fail closed like upload(): an allocation/normalization failure
-        // unpublishes the stale entry instead of leaving it published
-        // under a recorded error.
-        failClosed(entries.get(src));
-        if (!errors.has(src) || errors.get(src) !== err) {
-          const recorded = recordError(src, err);
-          if (recorded !== err) throw recorded;
+        const recorded = recordError(src, err);
+        try {
+          failClosed(entries.get(src));
+        } finally {
+          throw recorded;
         }
-        throw err;
       }
     },
 
@@ -1889,10 +1646,9 @@ export function createImageResourceUploader(options = {}) {
       if (unsubscribeDirty) {
         try {
           unsubscribeDirty();
-        } catch (_unsubscribeError) {
-          // Unsubscribe is best-effort.
+        } finally {
+          unsubscribeDirty = null;
         }
-        unsubscribeDirty = null;
       }
       return { unsubscribed: true };
     },
@@ -1943,15 +1699,9 @@ export function createImageResourceUploader(options = {}) {
         entry = entries.get(srcKey(srcOrPage)) || null;
       }
       if (!entry) return null;
-      // Guard the read as well as the call (M829): a throwing
-      // getTextureHandle getter must degrade to the documented null.
-      const getHandleFn = safeManagerRead(textureManager, 'getTextureHandle');
+      const getHandleFn = textureManager ? textureManager.getTextureHandle : undefined;
       if (typeof getHandleFn !== 'function') return null;
-      try {
-        return getHandleFn.call(textureManager, entry.texId);
-      } catch (_handleError) {
-        return null;
-      }
+      return getHandleFn.call(textureManager, entry.texId);
     },
 
     getError(src) {

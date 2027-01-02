@@ -45,6 +45,7 @@ const TEXTURE_BINDING_2D = 0x8069;
 function createStateTrackingGL() {
   const gl = createMockGL();
   gl.TEXTURE_BINDING_2D = TEXTURE_BINDING_2D;
+  gl.isEnabled = function isEnabled() { return false; };
   gl.getParameter = function getParameter(pname) {
     gl.calls.push({ method: 'getParameter', args: [pname], activeUnit: gl.activeUnit });
     if (pname === GL.ACTIVE_TEXTURE) return GL.TEXTURE0 + gl.activeUnit;

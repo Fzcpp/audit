@@ -505,7 +505,7 @@ test('maxEntries cap fails closed for new srcs but still dedupes existing ones',
   assert.equal(manager.created.length, 2);
 });
 
-test('syncFromDoc continues past a broken entry while recording its error', () => {
+test('syncFromDoc fails closed with typed error on a broken entry instead of continuing past it', () => {
   const manager = makeFakeManager();
   const doc = makeFakeDoc({
     'bad.png': { image: { native: 1 }, src: 'bad.png' },
@@ -513,10 +513,13 @@ test('syncFromDoc continues past a broken entry while recording its error', () =
   });
   const uploader = createImageResourceUploader({ textureManager: manager, doc });
 
-  assert.deepEqual(uploader.syncFromDoc(), ['good.png']);
-  assert.equal(uploader.has('good.png'), true);
+  assert.throws(
+    () => uploader.syncFromDoc(),
+    (err) => err.code === 'ERR_AIR_TEXTURE_IMAGE_DIMS',
+  );
   assert.equal(uploader.has('bad.png'), false);
   assert.equal(uploader.getError('bad.png').code, 'ERR_AIR_TEXTURE_IMAGE_DIMS');
+  assert.equal(uploader.has('good.png'), false);
 });
 
 test('a gl-only uploader builds its texture manager from the injected gl', () => {
