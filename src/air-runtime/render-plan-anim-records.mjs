@@ -56,10 +56,6 @@ function requireValueCoreAdapter(operation) {
   return adapter;
 }
 
-function rethrowValueCoreAdapterError(error) {
-  if (error instanceof ValueCoreAdapterError) throw error;
-}
-
 function resolveLengthViaValueCore(len, ctx) {
   const options = {};
   if (ctx && typeof ctx === 'object') {
@@ -96,17 +92,13 @@ function sampleAnimationProgressViaValueCore(spec, elapsedMs) {
 // Resolves a keyframes provider input into a frames lookup. Accepted shapes: a function
 // `(name) => frames | null`, a Map keyed by lowercase name, an array of `{ name, frames }`
 // blocks, or a plain object keyed by name. Lookups are case-insensitive (the style
-// resolver lowercases registry keys) and never throw: hostile providers yield null frames.
+// resolver lowercases registry keys); provider faults propagate (fail-closed).
 export function keyframesLookupOf(provider) {
   if (provider === null || provider === undefined) return null;
   if (typeof provider === 'function') {
     return (name) => {
-      try {
-        const frames = provider(name);
-        return Array.isArray(frames) && frames.length > 0 ? frames : null;
-      } catch (_keyframesError) {
-        return null;
-      }
+      const frames = provider(name);
+      return Array.isArray(frames) && frames.length > 0 ? frames : null;
     };
   }
   if (provider instanceof Map) {
@@ -265,13 +257,7 @@ function parseAnimatedLengthPx(raw, lengthCtx) {
   const t = raw.trim().toLowerCase();
   if (Object.prototype.hasOwnProperty.call(BORDER_WIDTH_KEYWORDS_PX, t)) return BORDER_WIDTH_KEYWORDS_PX[t];
   const adapter = requireValueCoreAdapter('parseLength');
-  let len = null;
-  try {
-    len = adapter.parseLength(t);
-  } catch (lengthError) {
-    rethrowValueCoreAdapterError(lengthError);
-    return null;
-  }
+  const len = adapter.parseLength(t);
   if (!len) return null;
   const px = resolveLengthViaValueCore(len, lengthCtx || {});
   return px !== null && Number.isFinite(px) ? Math.max(0, px) : null;
@@ -452,13 +438,7 @@ function parseAnimatedShadowLayers(raw, currentColor, lengthCtx) {
       },
     };
   }
-  let parsed = null;
-  try {
-    parsed = adapter.parseShadowList(text, options);
-  } catch (shadowError) {
-    rethrowValueCoreAdapterError(shadowError);
-    return null;
-  }
+  const parsed = adapter.parseShadowList(text, options);
   if (!Array.isArray(parsed)) return null;
   // M684: CSS forbids <percentage> lengths in box-shadow; resolving them against
   // context bases would silently mis-size the layer — reject the value instead so
@@ -562,17 +542,11 @@ function parseAnimatedColor(raw, currentColor) {
     const normalized = normalizeColor4(raw, null);
     return normalized ? normalized.slice() : null;
   }
-  let parsed = null;
-  try {
-    const adapter = requireValueCoreAdapter('parseColor');
-    const option = adapterCurrentColorOption(currentColor);
-    parsed = option === null
-      ? adapter.parseColor(raw)
-      : adapter.parseColor(raw, { currentColor: option });
-  } catch (colorError) {
-    rethrowValueCoreAdapterError(colorError);
-    return null;
-  }
+  const adapter = requireValueCoreAdapter('parseColor');
+  const option = adapterCurrentColorOption(currentColor);
+  const parsed = option === null
+    ? adapter.parseColor(raw)
+    : adapter.parseColor(raw, { currentColor: option });
   if (!parsed || typeof parsed !== 'object') return null;
   const color = normalizeColor4(parsed, null);
   return color ? color.slice() : null;
@@ -601,13 +575,7 @@ function parseAnimatedTransform(raw, ctx) {
       height: typeof vh === 'number' && Number.isFinite(vh) ? vh : 0,
     };
   }
-  let parsed = null;
-  try {
-    parsed = adapter.parseTransform(text, options);
-  } catch (transformError) {
-    rethrowValueCoreAdapterError(transformError);
-    return null;
-  }
+  const parsed = adapter.parseTransform(text, options);
   return normalizeMatrix(parsed);
 }
 
@@ -917,13 +885,7 @@ function resolveAnimationRecordsWith(style, parseShorthand) {
     return copyStructuredAnimationRecords(rawStructured, states ?? null);
   }
   if (typeof style.animation !== 'string' || !style.animation.trim()) return null;
-  let parsed = null;
-  try {
-    parsed = parseShorthand(style.animation);
-  } catch (parseError) {
-    if (parseError instanceof ValueCoreAdapterError) throw parseError;
-    return null;
-  }
+  const parsed = parseShorthand(style.animation);
   if (parsed === null) return null;
   const states = playStateStatesOfStyle(style);
   if (states === null) return null;
@@ -1003,13 +965,7 @@ export function hasRunningAnimationRecord(style, keyframesOf, elapsedMs, overrid
 
 
 function sampleRecordAtElapsed(spec, elapsedMs) {
-  let sampled = null;
-  try {
-    sampled = sampleAnimationProgressViaValueCore(spec, elapsedMs);
-  } catch (sampleError) {
-    rethrowValueCoreAdapterError(sampleError);
-    sampled = null;
-  }
+  const sampled = sampleAnimationProgressViaValueCore(spec, elapsedMs);
   if (!sampled || !Number.isFinite(sampled.progress)) return null;
   const easeLocal = (local) => {
     const evaluated = evaluateTimingForProgress(spec.timingFunction, local);
@@ -1031,7 +987,7 @@ function sampleRecordAtElapsed(spec, elapsedMs) {
  * (no/invalid shorthand, unknown keyframes, malformed record, or a fill-mode that yields no
  * value at `timeMs`).
  *
- * `keyframesOf` (alias `getKeyframes`) accepts a provider function `(name) => frames | null`,
+ * `keyframesOf` (alias `getKeyframes`) accepts a provider function `(name) => frames | null` (provider faults propagate),
  * a Map, an array of `{ name, frames }` blocks, or a name-keyed object (case-insensitive;
  * frames are `[{ offset, declarations }]` with kebab-case string values). Delay/iteration/
  * direction/fill use the air-style sampler; each segment's local fraction is eased by the
@@ -1071,6 +1027,7 @@ function sampleRecordAtElapsed(spec, elapsedMs) {
  * per property; when an in-effect record omits a 0% or 100% endpoint for a property, that
  * endpoint synthesizes from the underlying chain (lower in-effect records, else static style)
  * at the current instant. Missing clock or keyframes returns null so plans stay byte-identical.
+ * Host provider, adapter, side-table, or kernel faults propagate without swallowing.
  *
  * Pure JS animation sampler: production animation sampling inside `buildRenderPlan`
  * routes through the unified core (`anim-kernel-adapter.mjs`, `air_anim_*`);
@@ -1089,12 +1046,8 @@ export function sampleAnimatedStyle(input = {}) {
   if (!Number.isFinite(timeMs)) return null;
   const lookup = input.__skipLookupWrap && typeof input.keyframesOf === 'function'
     ? (name) => {
-      try {
-        const frames = input.keyframesOf(name);
-        return Array.isArray(frames) && frames.length > 0 ? frames : null;
-      } catch (_lookupError) {
-        return null;
-      }
+      const frames = input.keyframesOf(name);
+      return Array.isArray(frames) && frames.length > 0 ? frames : null;
     }
     : keyframesLookupOf(input.keyframesOf !== undefined ? input.keyframesOf : input.getKeyframes);
   if (!lookup) return null;
@@ -1126,21 +1079,12 @@ export function sampleAnimatedStyle(input = {}) {
       : currentColor;
   };
 
-  let resolvedStaticTransform = null;
-  try {
-    resolvedStaticTransform = normalizeMatrix(input.staticTransform);
-  } catch (_matrixError) {
-    resolvedStaticTransform = null;
-  }
+  let resolvedStaticTransform = normalizeMatrix(input.staticTransform);
   if (!resolvedStaticTransform && style.transform !== undefined && style.transform !== null) {
     resolvedStaticTransform = normalizeMatrix(style.transform);
   }
   if (!resolvedStaticTransform) {
-    try {
-      resolvedStaticTransform = normalizeMatrix(resolveStyleTransformSide(style, input.sideTables));
-    } catch (_refError) {
-      resolvedStaticTransform = null;
-    }
+    resolvedStaticTransform = normalizeMatrix(resolveStyleTransformSide(style, input.sideTables));
   }
 
   let staticShadowLayers = null;
@@ -1177,25 +1121,15 @@ export function sampleAnimatedStyle(input = {}) {
     // side-table entry ({ textShadow: [...] }).textShadow wins over a flat
     // style.textShadow / style.textShadows field; missing halves mean [].
     textShadow: (() => {
-      let raw = null;
-      try {
-        const grouped = resolveStyleShadowGrouped(style, input.sideTables);
-        if (grouped && Array.isArray(grouped.textShadow)) raw = grouped.textShadow;
-      } catch (_e) {
-        raw = null;
-      }
+      const grouped = resolveStyleShadowGrouped(style, input.sideTables);
+      let raw = grouped && Array.isArray(grouped.textShadow) ? grouped.textShadow : null;
       if (raw === null) {
         const ref = style.textShadowRef;
         raw = Array.isArray(ref) && ref.length > 0
           ? ref
           : (style.textShadow !== undefined ? style.textShadow : style.textShadows);
       }
-      try {
-        return normalizeTextShadowLayers(raw);
-      } catch (e) {
-        rethrowValueCoreAdapterError(e);
-        return [];
-      }
+      return normalizeTextShadowLayers(raw);
     })(),
   };
 
@@ -1432,12 +1366,8 @@ export function captureTransitionComputed(style, sideTables) {
   const opacityRaw = Number(style.opacity);
   const opacity = Number.isFinite(opacityRaw) ? clamp01(opacityRaw) : 1;
   let matrix = null;
-  try {
-    if (style.transform !== undefined && style.transform !== null) matrix = normalizeMatrix(style.transform);
-    if (!matrix) matrix = normalizeMatrix(resolveStyleTransformSide(style, sideTables));
-  } catch (_transitionTransformError) {
-    matrix = null;
-  }
+  if (style.transform !== undefined && style.transform !== null) matrix = normalizeMatrix(style.transform);
+  if (!matrix) matrix = normalizeMatrix(resolveStyleTransformSide(style, sideTables));
   let borderWidth = Number(style.borderWidth);
   if (!Number.isFinite(borderWidth)) {
     const widths = normalizeSides4(style.borderWidths, ZERO4);
@@ -1460,12 +1390,7 @@ export function captureTransitionComputed(style, sideTables) {
     const low = style.visibility.trim().toLowerCase();
     if (Object.prototype.hasOwnProperty.call(VISIBILITY_BY_NAME, low)) visibility = VISIBILITY_BY_NAME[low];
   }
-  let shadowRaw = null;
-  try {
-    shadowRaw = resolveStyleShadowSide(style, sideTables);
-  } catch (_transitionShadowError) {
-    shadowRaw = null;
-  }
+  const shadowRaw = resolveStyleShadowSide(style, sideTables);
   const shadow = shadowRaw
     ? cloneTransitionShadowLayers(normalizeBoxShadows(shadowRaw).map((layer) => ({
       x: finiteOr(layer.x, 0),
@@ -1548,13 +1473,8 @@ const timingEaseMemoByAdapter = new WeakMap();
 function evaluateTimingForProgress(timingFunction, progress) {
   const adapter = requireValueCoreAdapter('evaluateTimingFunction');
   if (typeof timingFunction !== 'string') {
-    try {
-      const evaluated = adapter.evaluateTimingFunction(timingFunction, progress);
-      return Number.isFinite(evaluated) ? evaluated : null;
-    } catch (transitionTimingError) {
-      rethrowValueCoreAdapterError(transitionTimingError);
-      return null;
-    }
+    const evaluated = adapter.evaluateTimingFunction(timingFunction, progress);
+    return Number.isFinite(evaluated) ? evaluated : null;
   }
   let memo = timingEaseMemoByAdapter.get(adapter);
   if (!memo) {
@@ -1564,13 +1484,7 @@ function evaluateTimingForProgress(timingFunction, progress) {
   const key = `${timingFunction}\u0000${progress}`;
   const cached = memo.get(key);
   if (cached !== undefined) return cached;
-  let eased = null;
-  try {
-    eased = adapter.evaluateTimingFunction(timingFunction, progress);
-  } catch (transitionTimingError) {
-    rethrowValueCoreAdapterError(transitionTimingError);
-    eased = null;
-  }
+  const eased = adapter.evaluateTimingFunction(timingFunction, progress);
   if (!Number.isFinite(eased)) return null;
   if (memo.size >= TIMING_EASE_MEMO_LIMIT) memo.clear();
   memo.set(key, eased);
@@ -1667,13 +1581,7 @@ export function resolveTransitionRecordsForStyle(style, structured) {
     }
   }
   if (!style || typeof style.transition !== 'string' || !style.transition.trim()) return null;
-  let parsed = null;
-  try {
-    parsed = parseTransShorthandViaKernel(style.transition);
-  } catch (transitionParseError) {
-    if (transitionParseError instanceof ValueCoreAdapterError) throw transitionParseError;
-    parsed = null;
-  }
+  const parsed = parseTransShorthandViaKernel(style.transition);
   if (parsed === null) return null;
   if (!Array.isArray(parsed)) {
     return parsed && typeof parsed === 'object' ? [copyRecordOwnProperties(parsed)] : [];
@@ -1861,11 +1769,7 @@ export function createTransitionRegistryOracle() {
     else if (seen instanceof Map) seenSet = new Set(seen.keys());
     else if (Array.isArray(seen)) seenSet = new Set(seen);
     else if (seen && typeof seen[Symbol.iterator] === 'function') {
-      try {
-        seenSet = new Set(seen);
-      } catch (_seenError) {
-        return 0;
-      }
+      seenSet = new Set(seen);
     }
     if (!seenSet) return 0;
     let removed = 0;
@@ -1914,8 +1818,8 @@ export function createTransitionRegistry(options = {}) {
 // Production animation/transition sampling runs through the unified core via
 // `anim-kernel-adapter.mjs`; the pure-JS `sampleAnimatedStyle` and
 // `createTransitionRegistryOracle` implementations are kept only as the test
-// oracle (parity tests import them from test files). No JS fallback: absent an
-// injected core, production sampling is inactive (static plans); an explicitly
+// oracle (parity tests import them from test files). No JS fallback: `buildRenderPlan`
+// gates on a bound/injected core for `air_anim_*` sampling; an explicitly
 // injected core lacking CAP_ANIM fails closed with a typed
 // `AnimKernelAdapterError`.
 // ---------------------------------------------------------------------------
