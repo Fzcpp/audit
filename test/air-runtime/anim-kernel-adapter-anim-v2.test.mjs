@@ -9,7 +9,8 @@
  * anim-v2 paths. Unavailable-path coverage (probe status 2, INVALID_FLAGS
  * reason `anim-v2-unavailable`, ANIM_V2_UNAVAILABLE, registry flags-2
  * fallback) is driven through a test-only fake anim-v1 core wrapper whose
- * `air_anim_sample` rejects flag bits 2/3 with status 2. The wire formats are
+ * `air_anim_sample` rejects flag bits 2/3 with status 2 (ADR-037: registry
+ * advance on such a core fails closed with ANIM_V2_UNAVAILABLE). The wire formats are
  * additionally pinned by Rust `extension.rs` test vectors and a test-only
  * fake anim-v2 core wrapper that lifts the real core with an `ANM1` metadata
  * block.
@@ -663,7 +664,7 @@ test('probe: a core accepting anim-v2 flag 8 reports supported (status 3 side-ta
   session.dispose();
 });
 
-test('anim-v2 unavailable (fake anim-v1 core) fails closed: INVALID_FLAGS, ANIM_V2_UNAVAILABLE and registry flags-2 fallback', () => {
+test('anim-v2 unavailable (fake anim-v1 core) fails closed: INVALID_FLAGS, ANIM_V2_UNAVAILABLE and registry fail-closed', () => {
   const core = createFakeAnimV1Core(loadV5Core());
   const adapter = createAnimKernelAdapter({ core });
   assert.equal(adapter.animV2Supported, false);
@@ -740,7 +741,8 @@ test('anim-v2 unavailable (fake anim-v1 core) fails closed: INVALID_FLAGS, ANIM_
     'sampleOnce metadata',
   );
   session.dispose();
-  // Registry fallback on an anim-v1 core: flags 2, zero counters, no ANM1 tracks.
+  // ADR-037: registry on an anim-v1 core fails closed with ANIM_V2_UNAVAILABLE
+  // instead of sampling with flags 2 or fabricating zero counters.
   const registry = createAnimTransitionRegistry({ adapter });
   const node = {};
   const computed = {
@@ -748,19 +750,24 @@ test('anim-v2 unavailable (fake anim-v1 core) fails closed: INVALID_FLAGS, ANIM_
     borderWidth: 0, borderStyle: 0, radius: [0, 0, 0, 0], visibility: 0, shadow: [],
   };
   const records = [{ property: 'opacity', duration: 0.4, delay: 0, timingFunction: 'linear' }];
-  const baseline = registry.advance({ node, pseudo: '', computed, transitionRecords: records, timeMs: 0, startMs: 0, animKernelAdapter: adapter });
-  const started = registry.advance({
-    node, pseudo: '', computed: { ...computed, opacity: 0.5 }, transitionRecords: records, timeMs: 100, startMs: 0, animKernelAdapter: adapter,
-  });
-  assert.equal(baseline.overrides, null);
-  assert.equal(started.startedCount, 0);
-  assert.equal(started.retargetedCount, 0);
-  assert.equal(started.settledCount, 0);
-  assert.equal(started.trackCount, 1);
-  assert.equal(started.runningCount, 1);
-  assert.equal(started.overrides.opacity, 1);
-  assert.equal(registry.inspect(node, '').tracks.length, 0);
+  for (const t of [0, 100]) {
+    assert.throws(
+      () => registry.advance({
+        node, pseudo: '', computed, transitionRecords: records, timeMs: t, startMs: 0, animKernelAdapter: adapter,
+      }),
+      (error) => {
+        assert.ok(error instanceof AnimKernelAdapterError);
+        assert.equal(error.code, ANIM_KERNEL_ERROR.ANIM_V2_UNAVAILABLE);
+        assert.equal(error.details.animV2Supported, false);
+        assert.equal(error.details.operation, 'transition_registry');
+        return true;
+      },
+    );
+  }
+  assert.equal(registry.inspect(node, ''), null);
+  assert.equal(registry.size, 0);
   registry.clear();
+  assert.equal(registry.size, 0);
 });
 
 test('base flags path keeps sampling byte-identical with metadata null on the anim-v2 core', () => {
