@@ -454,3 +454,71 @@ test('M781 resolve() hot path avoids per-call argument arrays and readProp wrapp
     adapter.dispose();
   }
 });
+
+test('M781 session.dispose() cleans session state and throws typed EXPORT_CALL_FAILED when session_free throws', () => {
+  const mock = makeMock({ nodeCount: 1 });
+  const rootCause = new Error('session_free boom');
+  mock.exports.air_style_session_free = () => { throw rootCause; };
+  const adapter = createStyleCoreAdapter({ exports: mock.exports, memory: mock.memory });
+  const session = adapter.createSession();
+  assert.throws(
+    () => session.dispose(),
+    (err) => err instanceof StyleCoreAdapterError
+      && err.code === STYLE_CORE_ADAPTER_ERROR.EXPORT_CALL_FAILED
+      && err.cause === rootCause
+      && err.exportName === 'air_style_session_free',
+  );
+  assert.equal(session.disposed, true);
+  assert.equal(session.handle, 0);
+  assert.equal(adapter.stats().live, 0);
+  assert.equal(session.dispose(), false);
+  assert.equal(adapter.dispose(), true);
+});
+
+test('M781 adapter.dispose({ force: true }) marks adapter disposed and throws typed error when session_free throws', () => {
+  const mock = makeMock({ nodeCount: 1 });
+  const rootCause = new Error('forced session_free boom');
+  mock.exports.air_style_session_free = () => { throw rootCause; };
+  const adapter = createStyleCoreAdapter({ exports: mock.exports, memory: mock.memory });
+  const session = adapter.createSession();
+  assert.throws(
+    () => adapter.dispose({ force: true }),
+    (err) => err instanceof StyleCoreAdapterError
+      && err.code === STYLE_CORE_ADAPTER_ERROR.EXPORT_CALL_FAILED
+      && err.operation === 'dispose'
+      && err.cause instanceof StyleCoreAdapterError
+      && err.cause.cause === rootCause,
+  );
+  assert.equal(adapter.disposed, true);
+  assert.equal(session.disposed, true);
+  assert.equal(adapter.stats().live, 0);
+  assert.equal(adapter.dispose(), false);
+});
+
+test('M781 throwing property getters and byte-getter traps fail closed with preserved cause', () => {
+  const cause = new Error('rules getter boom');
+  assert.throws(
+    () => createStyleCoreAdapter({ get exports() { throw cause; } }),
+    (err) => err instanceof StyleCoreAdapterError
+      && err.code === STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS
+      && err.cause === cause,
+  );
+
+  const mock = makeMock({ nodeCount: 1 });
+  const adapter = createStyleCoreAdapter({ exports: mock.exports, memory: mock.memory });
+  try {
+    assert.throws(
+      () => adapter.resolve({ get rules() { throw cause; }, tree: TREE_BYTES }),
+      (err) => err instanceof StyleCoreAdapterError
+        && err.code === STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS
+        && err.key === 'rules'
+        && err.cause === cause,
+    );
+    const revocable = Proxy.revocable(new Uint8Array(4), {});
+    revocable.revoke();
+    assert.throws(() => adapter.resolve(revocable.proxy, TREE_BYTES));
+    assert.equal(adapter.stats().live, 0);
+  } finally {
+    adapter.dispose();
+  }
+});
