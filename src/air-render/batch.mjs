@@ -4198,17 +4198,11 @@ function stripPerSideBorders(spec, inner, borderSlot, kind) {
 // visible side still gets its own strip. Never throws.
 export function expandPerSideBorderSpecs(spec) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
+  const inner = readNestedFields(spec);
   // M51: no per-side border width carrier -> identity element.
   try {
-    if (!hasAnyCarrierKey(spec, readNestedFields(spec), PER_SIDE_BORDER_KEYS)) return [spec];
+    if (!hasAnyCarrierKey(spec, inner, PER_SIDE_BORDER_KEYS)) return [spec];
   } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile `in` trap: full path */ }
-  let inner = null;
-  try {
-    inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
-  } catch (_e) {
-    if (_e instanceof ValueCoreAdapterError) throw _e;
-    inner = null;
-  }
   let widths = null;
   let colors = null;
   let kind = RENDER_KIND.BOX;
@@ -4616,39 +4610,22 @@ const PER_SIDE_STRIP_DROP_KEYS = new Set([
 
 export function expandGlyphTextShadowSpecs(spec) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
-  let inner = null;
-  try {
-    inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
-  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; inner = null; }
+  const inner = readNestedFields(spec);
   // M51: neither text-shadow layers nor a stroke payload -> identity element.
   try {
     if (!hasAnyCarrierKey(spec, inner, GLYPH_TEXT_SHADOW_KEYS)) return [spec];
   } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile `in` trap: full path */ }
-  const pickOuter = (key) => {
-    try {
-      if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
-    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* fall through to nested */ }
-    return undefined;
-  };
-  const pick = (key) => {
-    const outer = pickOuter(key);
-    if (outer !== undefined) return outer;
-    try {
-      if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
-    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
-    return undefined;
-  };
-  let kindRaw = pick('kind');
+  let kindRaw = pickLenient(spec, inner, 'kind');
   if (kindRaw === undefined) {
-    const params = pick('aParams');
+    const params = pickLenient(spec, inner, 'aParams');
     kindRaw = params ? params[0] : undefined;
   }
   const kind = kindRaw !== undefined ? Math.round(finiteOr(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
   if (kind !== RENDER_KIND.GLYPH) return [spec];
   let layers = [];
   try {
-    let raw = pickOuter('textShadow');
-    if (raw === undefined) raw = pickOuter('textShadows');
+    let raw = pickOuterOnce(spec, 'textShadow');
+    if (raw === undefined) raw = pickOuterOnce(spec, 'textShadows');
     if (raw === undefined && inner) {
       if (inner.textShadow !== undefined) raw = inner.textShadow;
       else if (inner.textShadows !== undefined) raw = inner.textShadows;
@@ -4667,13 +4644,13 @@ export function expandGlyphTextShadowSpecs(spec) {
   if (layers.length === 0) return expandGlyphStrokeSpecs(spec);
   let flags = 0;
   try {
-    let flagsRaw = pick('flags');
+    let flagsRaw = pickLenient(spec, inner, 'flags');
     if (flagsRaw === undefined) {
-      const params = pick('aParams');
+      const params = pickLenient(spec, inner, 'aParams');
       flagsRaw = params ? finiteOr(params[3], 0) : 0;
     }
     flags = sanitizeInstanceFlags(flagsRaw);
-    const shadowObj = pick('shadow');
+    const shadowObj = pickLenient(spec, inner, 'shadow');
     if (shadowObj && typeof shadowObj === 'object') return [spec];
     if ((flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0) return [spec];
   } catch (_e) {
@@ -4685,8 +4662,8 @@ export function expandGlyphTextShadowSpecs(spec) {
   let rect = null;
   let hasPosSize = false;
   try {
-    const posRaw = pick('aPosSize');
-    const rectRaw = pick('rect');
+    const posRaw = pickLenient(spec, inner, 'aPosSize');
+    const rectRaw = pickLenient(spec, inner, 'rect');
     if (posRaw && typeof posRaw.length === 'number' && posRaw.length >= 4) {
       hasPosSize = true;
       rect = [finiteOr(posRaw[0], 0), finiteOr(posRaw[1], 0), finiteOr(posRaw[2], 0), finiteOr(posRaw[3], 0)];
@@ -4700,10 +4677,14 @@ export function expandGlyphTextShadowSpecs(spec) {
         finiteOr(rectRaw.h !== undefined ? rectRaw.h : rectRaw.height, 0),
       ];
     } else {
-      const wRaw = pick('w') !== undefined ? pick('w') : pick('width');
-      const hRaw = pick('h') !== undefined ? pick('h') : pick('height');
-      if (pick('x') !== undefined || pick('y') !== undefined || wRaw !== undefined || hRaw !== undefined) {
-        rect = [finiteOr(pick('x'), 0), finiteOr(pick('y'), 0), finiteOr(wRaw, 0), finiteOr(hRaw, 0)];
+      let wRaw = pickLenient(spec, inner, 'w');
+      if (wRaw === undefined) wRaw = pickLenient(spec, inner, 'width');
+      let hRaw = pickLenient(spec, inner, 'h');
+      if (hRaw === undefined) hRaw = pickLenient(spec, inner, 'height');
+      const xRaw = pickLenient(spec, inner, 'x');
+      const yRaw = pickLenient(spec, inner, 'y');
+      if (xRaw !== undefined || yRaw !== undefined || wRaw !== undefined || hRaw !== undefined) {
+        rect = [finiteOr(xRaw, 0), finiteOr(yRaw, 0), finiteOr(wRaw, 0), finiteOr(hRaw, 0)];
       }
     }
   } catch (_e) {
@@ -4712,12 +4693,12 @@ export function expandGlyphTextShadowSpecs(spec) {
   }
   let fillAlpha = 1;
   try {
-    let colorRaw = pick('aColor');
-    if (colorRaw === undefined) colorRaw = pick('color');
+    let colorRaw = pickLenient(spec, inner, 'aColor');
+    if (colorRaw === undefined) colorRaw = pickLenient(spec, inner, 'color');
     if (colorRaw !== undefined && colorRaw !== null) {
       fillAlpha = clamp01(parseColor(colorRaw)[3]);
     }
-    const opacityRaw = pick('opacity');
+    const opacityRaw = pickLenient(spec, inner, 'opacity');
     const planShape = hasOwn(spec, 'role') && hasOwn(spec, 'extra') && Array.isArray(spec.rect);
     if (opacityRaw !== undefined && !planShape) {
       fillAlpha = clamp01(fillAlpha * clamp01(finiteOr(opacityRaw, 1)));
@@ -4761,9 +4742,9 @@ export function expandGlyphTextShadowSpecs(spec) {
       }
     }
     if (!hasPaintableStroke) {
-      const sw = shadowLengthPx(pick('strokeWidth'));
+      const sw = shadowLengthPx(pickLenient(spec, inner, 'strokeWidth'));
       if (Number.isFinite(sw) && sw > 0) {
-        let scRaw = pick('strokeColor');
+        let scRaw = pickLenient(spec, inner, 'strokeColor');
         if (scRaw !== undefined && scRaw !== null) {
           try { hasPaintableStroke = parseColor(scRaw)[3] > 0; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; hasPaintableStroke = false; }
         }
@@ -4784,7 +4765,7 @@ export function expandGlyphTextShadowSpecs(spec) {
   // factor, so recompute it from opacity alone.
   let opacityFactor = 1;
   try {
-    const opacityRaw = pick('opacity');
+    const opacityRaw = pickLenient(spec, inner, 'opacity');
     const planShape2 = hasOwn(spec, 'role') && hasOwn(spec, 'extra') && Array.isArray(spec.rect);
     if (opacityRaw !== undefined && !planShape2) {
       opacityFactor = clamp01(finiteOr(opacityRaw, 1));
@@ -4993,36 +4974,24 @@ export function expandGlyphStrokeSpecs(spec) {
     if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
     const norm = normalizeTextStrokeSpec(spec);
     if (!norm) return [spec];
-    let inner = null;
-    try {
-      inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
-    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; inner = null; }
-    const pick = (key) => {
-      try {
-        if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
-      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* fall through to nested */ }
-      try {
-        if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
-      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
-      return undefined;
-    };
-    let flagsRaw = pick('flags');
+    const inner = readNestedFields(spec);
+    let flagsRaw = pickLenient(spec, inner, 'flags');
     if (flagsRaw === undefined) {
-      const params = pick('aParams');
+      const params = pickLenient(spec, inner, 'aParams');
       flagsRaw = params ? finiteOr(params[3], 0) : 0;
     }
     const flags = sanitizeInstanceFlags(flagsRaw);
-    const shadowObj = pick('shadow');
+    const shadowObj = pickLenient(spec, inner, 'shadow');
     if (shadowObj && typeof shadowObj === 'object') return [spec];
     if ((flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0) return [spec];
     let fillAlpha = 1;
     try {
-      let colorRaw = pick('aColor');
-      if (colorRaw === undefined) colorRaw = pick('color');
+      let colorRaw = pickLenient(spec, inner, 'aColor');
+      if (colorRaw === undefined) colorRaw = pickLenient(spec, inner, 'color');
       if (colorRaw !== undefined && colorRaw !== null) {
         fillAlpha = clamp01(parseColor(colorRaw)[3]);
       }
-      const opacityRaw = pick('opacity');
+      const opacityRaw = pickLenient(spec, inner, 'opacity');
       const planShape = hasOwn(spec, 'role') && hasOwn(spec, 'extra') && Array.isArray(spec.rect);
       if (opacityRaw !== undefined && !planShape) {
         fillAlpha = clamp01(fillAlpha * clamp01(finiteOr(opacityRaw, 1)));
