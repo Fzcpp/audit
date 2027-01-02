@@ -4011,21 +4011,21 @@ function readUst1S2dInfo(words) {
 // Decode the `air_render_image_item_*` descriptor table (stride 12 f32).
 function decodeImageItemRows(imageItems) {
   if (!(imageItems instanceof Float32Array) || imageItems.length === 0) return [];
-  const count = Math.floor(imageItems.length / IMAGE_ITEM_STRIDE_FLOATS);
+  const words = imageItems;
+  const count = Math.floor(words.length / IMAGE_ITEM_STRIDE_FLOATS);
   const out = new Array(count);
-  for (let i = 0; i < count; i += 1) {
-    const base = i * IMAGE_ITEM_STRIDE_FLOATS;
+  for (let i = 0, base = 0; i < count; i += 1, base += IMAGE_ITEM_STRIDE_FLOATS) {
     out[i] = {
-      itemIndex: Math.round(imageItems[base]),
-      nodeId: Math.round(imageItems[base + 1]),
-      role: Math.round(imageItems[base + 2]),
-      resourceRow: Math.round(imageItems[base + 3]),
-      resourceId: Math.round(imageItems[base + 4]),
-      layerIndex: Math.round(imageItems[base + 5]),
-      layerCount: Math.round(imageItems[base + 6]),
-      objectFit: Math.round(imageItems[base + 7]),
-      flags: Math.round(imageItems[base + 8]),
-      pseudo: Math.round(imageItems[base + 9]),
+      itemIndex: Math.round(words[base]),
+      nodeId: Math.round(words[base + 1]),
+      role: Math.round(words[base + 2]),
+      resourceRow: Math.round(words[base + 3]),
+      resourceId: Math.round(words[base + 4]),
+      layerIndex: Math.round(words[base + 5]),
+      layerCount: Math.round(words[base + 6]),
+      objectFit: Math.round(words[base + 7]),
+      flags: Math.round(words[base + 8]),
+      pseudo: Math.round(words[base + 9]),
     };
   }
   return out;
@@ -4035,22 +4035,22 @@ function decodeImageItemRows(imageItems) {
 // 12 f32): one row per emitted backgroundLayers gradient item in item order.
 function decodeBgLayerInfoRows(bgLayerInfo) {
   if (!(bgLayerInfo instanceof Float32Array) || bgLayerInfo.length === 0) return [];
-  const count = Math.floor(bgLayerInfo.length / BG_LAYER_INFO_STRIDE_FLOATS);
+  const words = bgLayerInfo;
+  const count = Math.floor(words.length / BG_LAYER_INFO_STRIDE_FLOATS);
   const out = new Array(count);
-  for (let i = 0; i < count; i += 1) {
-    const base = i * BG_LAYER_INFO_STRIDE_FLOATS;
+  for (let i = 0, base = 0; i < count; i += 1, base += BG_LAYER_INFO_STRIDE_FLOATS) {
     out[i] = {
-      itemIndex: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.ITEM_INDEX]),
-      nodeId: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.NODE_ID]),
-      layerIndex: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.LAYER_INDEX]),
-      layerCount: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.LAYER_COUNT]),
-      paint: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.PAINT]),
-      repeat: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.REPEAT]),
-      fallback: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.FALLBACK]),
-      tileIndex: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.TILE_INDEX]),
-      tileCount: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.TILE_COUNT]),
-      pseudo: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.PSEUDO]),
-      layerType: Math.round(bgLayerInfo[base + BG_LAYER_INFO_OFF.LAYER_TYPE]),
+      itemIndex: Math.round(words[base + BG_LAYER_INFO_OFF.ITEM_INDEX]),
+      nodeId: Math.round(words[base + BG_LAYER_INFO_OFF.NODE_ID]),
+      layerIndex: Math.round(words[base + BG_LAYER_INFO_OFF.LAYER_INDEX]),
+      layerCount: Math.round(words[base + BG_LAYER_INFO_OFF.LAYER_COUNT]),
+      paint: Math.round(words[base + BG_LAYER_INFO_OFF.PAINT]),
+      repeat: Math.round(words[base + BG_LAYER_INFO_OFF.REPEAT]),
+      fallback: Math.round(words[base + BG_LAYER_INFO_OFF.FALLBACK]),
+      tileIndex: Math.round(words[base + BG_LAYER_INFO_OFF.TILE_INDEX]),
+      tileCount: Math.round(words[base + BG_LAYER_INFO_OFF.TILE_COUNT]),
+      pseudo: Math.round(words[base + BG_LAYER_INFO_OFF.PSEUDO]),
+      layerType: Math.round(words[base + BG_LAYER_INFO_OFF.LAYER_TYPE]),
     };
   }
   return out;
@@ -7074,22 +7074,24 @@ export function preparePlanInput(input, env = {}) {
     }
     return words;
   }
+  const hostSamplingEnabled = hostSamplingActive && hostSampledAnimation !== null;
   function stageStyleRow(rawRow, nodeId, node, pseudo) {
-    const resolverInfo = normalizeStyleRowForKernel(rawRow, env.coreAbiVersion, nodeId);
-    const pseudoSuffix = pseudo ? ` pseudo ${pseudo}` : '';
+    const resolverInfo = memoizeNormalizeRowForKernel(rawRow, env.coreAbiVersion, nodeId);
     let staged = resolverInfo;
-    if (hostSampledAnimation !== null && hostSamplingActive && node !== null && node !== undefined) {
+    if (hostSamplingEnabled && node !== null && node !== undefined) {
       const sampledRaw = readHostSampledRow(node, pseudo, nodeId);
       if (sampledRaw !== null) {
         if ((sampledRaw[116] >>> 0) !== 0) {
+          const pseudoSuffix = pseudo ? ` pseudo ${pseudo}` : '';
           failAnimationPreScan(
             `host-sampled style row for node ${nodeId}${pseudoSuffix} still carries animation/transition side rows (word 116); sampled rows must have word 116 zeroed`,
             { nodeId, reason: 'sampled-row-has-animations-ref', feature: 'animations', ...(pseudo ? { pseudo } : {}) },
           );
         }
-        staged = normalizeStyleRowForKernel(sampledRaw, env.coreAbiVersion, nodeId);
+        staged = memoizeNormalizeRowForKernel(sampledRaw, env.coreAbiVersion, nodeId);
         stats.hostSampledRows += 1;
       } else if ((resolverInfo.original[116] >>> 0) !== 0) {
+        const pseudoSuffix = pseudo ? ` pseudo ${pseudo}` : '';
         failAnimationPreScan(
           `render-plan core staging requires host-sampled styles; node ${nodeId}${pseudoSuffix} carries animation/transition side rows (word 116) but the host sampler returned no row`,
           { nodeId, reason: 'no-host-sampled-row', feature: 'animations', ...(pseudo ? { pseudo } : {}) },
@@ -7108,9 +7110,6 @@ export function preparePlanInput(input, env = {}) {
       // stays reachable after the kernel staging copy is sliced.
       sourceRow: rawRow instanceof Uint32Array ? rawRow : null,
     };
-  }
-  function normalizeRow(rawRow, nodeId, node, pseudo = null) {
-    return stageStyleRow(rawRow, nodeId, node, pseudo);
   }
   // W3.5 S5: a null raw style (styleOf omitted / returned null) or a raw
   // StyleRecord v2 row normalizes from the v2 row + side tables alone. On that
@@ -7148,7 +7147,7 @@ export function preparePlanInput(input, env = {}) {
   }
   let walkChildrenMode = 0;
   let walkKids = null;
-  function walk(node, parentRec, ancestors) {
+  function walk(node, parentRec, ancestors, ancLen) {
     guard += 1;
     if (guard > 200000) {
       throw coreError('render-plan core staging tree walk exceeded node guard', RENDER_PLAN_CORE_ERROR.INVALID_INPUT);
@@ -7177,7 +7176,7 @@ export function preparePlanInput(input, env = {}) {
       }
       const rawRow = readRow(node);
       if (rawRow === null || rawRow === undefined) failStyle(nodeId, 'missing-style-record-v2');
-      const styleInfo = normalizeRow(rawRow, nodeId, node);
+      const styleInfo = stageStyleRow(rawRow, nodeId, node, null);
       // AD-vis (M346 parity): word 87 computed visibility from the staged row
       // (host-sampled rows included; the kernel decodes the staged row).
       // Hidden elements skip their own paint (JS `visible` gate / kernel
@@ -7361,12 +7360,12 @@ export function preparePlanInput(input, env = {}) {
     let shared = false;
     const ownRawRow = readRow(node);
     if (ownRawRow !== null && ownRawRow !== undefined) {
-      styleInfo = normalizeRow(ownRawRow, nodeId);
+      styleInfo = stageStyleRow(ownRawRow, nodeId, undefined, null);
     } else if (parentRec && (rawStyle === null || parentRec.rawStyle === rawStyle)) {
       styleInfo = { index: parentRec.styleRowIndex, row: parentRec.stagedRow, originalRow: parentRec.originalRow };
       shared = true;
     } else if (rawStyle !== null) {
-      for (let i = ancestors.length - 1; i >= 0; i -= 1) {
+      for (let i = ancLen - 1; i >= 0; i -= 1) {
         const ancestor = ancestors[i];
         if (ancestor.rawStyle === rawStyle) {
           styleInfo = { index: ancestor.styleRowIndex, row: ancestor.stagedRow, originalRow: ancestor.originalRow };
@@ -7643,12 +7642,12 @@ export function preparePlanInput(input, env = {}) {
   const walkStackParent = [];
   const walkStackAncLen = [];
   function walkTree(root) {
-    let sp = 1;
     walkStackNode[0] = root;
     walkStackParent[0] = null;
     walkStackAncLen[0] = 0;
+    let sp = 1;
     let curAncLen = 0;
-    while (sp > 0) {
+    while (sp !== 0) {
       sp -= 1;
       const node = walkStackNode[sp];
       const parentRec = walkStackParent[sp];
@@ -7658,23 +7657,32 @@ export function preparePlanInput(input, env = {}) {
         curAncLen = ancLen;
       }
       walkChildrenMode = 0;
-      const rec = walk(node, parentRec, walkAncestors);
+      const rec = walk(node, parentRec, walkAncestors, ancLen);
       if (rec !== null && parentRec !== null) parentRec.children.push(rec.index);
       const mode = walkChildrenMode;
       if (mode !== 0) {
         const kids = walkKids;
         walkKids = null;
         const childParent = mode === 2 ? rec : parentRec;
-        const childAncLen = mode === 2 ? ancLen + 1 : ancLen;
+        let childAncLen = ancLen;
         if (mode === 2) {
           walkAncestors.push(rec);
+          childAncLen = ancLen + 1;
           curAncLen = childAncLen;
         }
-        for (let i = kids.length - 1; i >= 0; i -= 1) {
-          walkStackNode[sp] = kids[i];
+        const kidCount = kids.length;
+        if (kidCount === 1) {
+          walkStackNode[sp] = kids[0];
           walkStackParent[sp] = childParent;
           walkStackAncLen[sp] = childAncLen;
           sp += 1;
+        } else if (kidCount > 1) {
+          for (let i = kidCount - 1; i >= 0; i -= 1) {
+            walkStackNode[sp] = kids[i];
+            walkStackParent[sp] = childParent;
+            walkStackAncLen[sp] = childAncLen;
+            sp += 1;
+          }
         }
       }
     }
@@ -7825,7 +7833,7 @@ export function preparePlanInput(input, env = {}) {
     if (rawRow === null || rawRow === undefined) {
       failStyle(originNodeId, 'missing-style-record-v2', { pseudo });
     }
-    const styleInfo = normalizeRow(rawRow, originNodeId, originNode, pseudo);
+    const styleInfo = stageStyleRow(rawRow, originNodeId, originNode, pseudo);
     const v2Ctx = styleInfo.originalRow ? { words: styleInfo.originalRow, tables: tablesV2 } : undefined;
     // P2-1: display:none pseudo rows mirror JS visitPseudo / kernel
     // visit_pseudo — only the decoded style row matters; skip the fail-closed
@@ -8678,11 +8686,6 @@ const BATCH_OFF = Object.freeze({
   BYTE_LENGTH: 7,
 });
 
-const ITEM_MATRIX_OFF = Object.freeze({
-  MATRIX: 0,
-  ORIGIN: 6,
-});
-
 const CLIP_PATH_FLAG = 128;
 
 function decodeItemRows(itemWords) {
@@ -8696,8 +8699,7 @@ function decodeItemRows(itemWords) {
   const OFF_TEXTURE_REF_PRESENT = 67, OFF_PSEUDO = 68, OFF_PLACEHOLDER = 69, OFF_TEXT_META = 70, OFF_TEXT_META2 = 71;
   const count = Math.floor(itemWords.length / ITEM_STRIDE_FLOATS);
   const out = new Array(count);
-  for (let i = 0; i < count; i += 1) {
-    const base = i * ITEM_STRIDE_FLOATS;
+  for (let i = 0, base = 0; i < count; i += 1, base += ITEM_STRIDE_FLOATS) {
     const roleCode = Math.round(itemWords[base + OFF_ROLE]);
     const role = ROLE_NAME_BY_CODE[roleCode] || `role-${roleCode}`;
     const item = {
@@ -8825,22 +8827,20 @@ function pseudoCodeOfItem(item) {
 }
 
 function decodeItemMatrixRows(itemMatrixWords) {
-  const count = Math.floor(itemMatrixWords.length / ITEM_MATRIX_STRIDE_FLOATS);
+  const words = itemMatrixWords;
+  const count = Math.floor(words.length / ITEM_MATRIX_STRIDE_FLOATS);
   const out = new Array(count);
-  for (let i = 0; i < count; i += 1) {
-    const base = i * ITEM_MATRIX_STRIDE_FLOATS;
-    const m = base + ITEM_MATRIX_OFF.MATRIX;
-    const o = base + ITEM_MATRIX_OFF.ORIGIN;
+  for (let i = 0, base = 0; i < count; i += 1, base += ITEM_MATRIX_STRIDE_FLOATS) {
     out[i] = {
       matrix: [
-        itemMatrixWords[m],
-        itemMatrixWords[m + 1],
-        itemMatrixWords[m + 2],
-        itemMatrixWords[m + 3],
-        itemMatrixWords[m + 4],
-        itemMatrixWords[m + 5],
+        words[base],
+        words[base + 1],
+        words[base + 2],
+        words[base + 3],
+        words[base + 4],
+        words[base + 5],
       ],
-      origin: [itemMatrixWords[o], itemMatrixWords[o + 1]],
+      origin: [words[base + 6], words[base + 7]],
     };
   }
   return out;
@@ -8850,26 +8850,32 @@ function decodeItemMatrixRows(itemMatrixWords) {
 // (fresh 6- and 2-element arrays per item, no matrixInfo.matrix.slice() second
 // copy, and never sharing an array with itemMatrices[i]).
 function applyItemMatrixRows(items, itemMatrixWords) {
-  const count = Math.floor(itemMatrixWords.length / ITEM_MATRIX_STRIDE_FLOATS);
-  const limit = items.length < count ? items.length : count;
-  for (let i = 0; i < limit; i += 1) {
-    const base = i * ITEM_MATRIX_STRIDE_FLOATS;
-    const m = base + ITEM_MATRIX_OFF.MATRIX;
-    const o = base + ITEM_MATRIX_OFF.ORIGIN;
+  const itemCount = items.length;
+  const matrixLen = itemMatrixWords.length;
+  if (matrixLen === 0) {
+    for (let i = 0; i < itemCount; i += 1) {
+      items[i].matrix = [1, 0, 0, 1, 0, 0];
+    }
+    return;
+  }
+  const words = itemMatrixWords;
+  const count = Math.floor(matrixLen / ITEM_MATRIX_STRIDE_FLOATS);
+  const limit = itemCount < count ? itemCount : count;
+  for (let i = 0, base = 0; i < limit; i += 1, base += ITEM_MATRIX_STRIDE_FLOATS) {
     const item = items[i];
     item.matrix = [
-      itemMatrixWords[m],
-      itemMatrixWords[m + 1],
-      itemMatrixWords[m + 2],
-      itemMatrixWords[m + 3],
-      itemMatrixWords[m + 4],
-      itemMatrixWords[m + 5],
+      words[base],
+      words[base + 1],
+      words[base + 2],
+      words[base + 3],
+      words[base + 4],
+      words[base + 5],
     ];
-    const ox = itemMatrixWords[o];
-    const oy = itemMatrixWords[o + 1];
+    const ox = words[base + 6];
+    const oy = words[base + 7];
     if (ox !== 0 || oy !== 0) item.originPx = [ox, oy];
   }
-  for (let i = limit; i < items.length; i += 1) {
+  for (let i = limit; i < itemCount; i += 1) {
     items[i].matrix = [1, 0, 0, 1, 0, 0];
   }
 }
@@ -9040,17 +9046,17 @@ function buildTextRunsMirror(items, runsInfo, viewport) {
 
 function decodeFilterStateRows(filterStateWords) {
   if (!(filterStateWords instanceof Float32Array) || filterStateWords.length === 0) return [];
-  const count = Math.floor(filterStateWords.length / FILTER_STATE_STRIDE_FLOATS);
+  const words = filterStateWords;
+  const count = Math.floor(words.length / FILTER_STATE_STRIDE_FLOATS);
   const out = new Array(count);
-  for (let i = 0; i < count; i += 1) {
-    const base = i * FILTER_STATE_STRIDE_FLOATS;
+  for (let i = 0, base = 0; i < count; i += 1, base += FILTER_STATE_STRIDE_FLOATS) {
     out[i] = {
-      itemIndex: Math.round(filterStateWords[base]),
-      stepCount: Math.round(filterStateWords[base + 1]),
-      functionCount: Math.round(filterStateWords[base + 2]),
-      blurPx: filterStateWords[base + 3],
-      alpha: filterStateWords[base + 4],
-      flags: Math.round(filterStateWords[base + 5]),
+      itemIndex: Math.round(words[base]),
+      stepCount: Math.round(words[base + 1]),
+      functionCount: Math.round(words[base + 2]),
+      blurPx: words[base + 3],
+      alpha: words[base + 4],
+      flags: Math.round(words[base + 5]),
     };
   }
   return out;
@@ -9058,15 +9064,15 @@ function decodeFilterStateRows(filterStateWords) {
 
 function decodeFilterStepRows(filterStepWords) {
   if (!(filterStepWords instanceof Float32Array) || filterStepWords.length === 0) return [];
-  const count = Math.floor(filterStepWords.length / FILTER_STEP_STRIDE_FLOATS);
+  const words = filterStepWords;
+  const count = Math.floor(words.length / FILTER_STEP_STRIDE_FLOATS);
   const out = new Array(count);
-  for (let i = 0; i < count; i += 1) {
-    const base = i * FILTER_STEP_STRIDE_FLOATS;
+  for (let i = 0, base = 0; i < count; i += 1, base += FILTER_STEP_STRIDE_FLOATS) {
     out[i] = {
-      itemIndex: Math.round(filterStepWords[base]),
-      stepIndex: Math.round(filterStepWords[base + 1]),
-      kind: Math.round(filterStepWords[base + 2]),
-      value: filterStepWords[base + 3],
+      itemIndex: Math.round(words[base]),
+      stepIndex: Math.round(words[base + 1]),
+      kind: Math.round(words[base + 2]),
+      value: words[base + 3],
     };
   }
   return out;
@@ -9074,23 +9080,23 @@ function decodeFilterStepRows(filterStepWords) {
 
 function decodeFilterFunctionRows(filterFunctionWords) {
   if (!(filterFunctionWords instanceof Float32Array) || filterFunctionWords.length === 0) return [];
-  const count = Math.floor(filterFunctionWords.length / FILTER_FUNCTION_STRIDE_FLOATS);
+  const words = filterFunctionWords;
+  const count = Math.floor(words.length / FILTER_FUNCTION_STRIDE_FLOATS);
   const out = new Array(count);
-  for (let i = 0; i < count; i += 1) {
-    const base = i * FILTER_FUNCTION_STRIDE_FLOATS;
+  for (let i = 0, base = 0; i < count; i += 1, base += FILTER_FUNCTION_STRIDE_FLOATS) {
     out[i] = {
-      itemIndex: Math.round(filterFunctionWords[base]),
-      functionIndex: Math.round(filterFunctionWords[base + 1]),
-      kind: Math.round(filterFunctionWords[base + 2]),
-      value: filterFunctionWords[base + 3],
-      offsetX: filterFunctionWords[base + 4],
-      offsetY: filterFunctionWords[base + 5],
-      blur: filterFunctionWords[base + 6],
-      r: filterFunctionWords[base + 7],
-      g: filterFunctionWords[base + 8],
-      b: filterFunctionWords[base + 9],
-      a: filterFunctionWords[base + 10],
-      resourceId: Math.round(filterFunctionWords[base + 11]),
+      itemIndex: Math.round(words[base]),
+      functionIndex: Math.round(words[base + 1]),
+      kind: Math.round(words[base + 2]),
+      value: words[base + 3],
+      offsetX: words[base + 4],
+      offsetY: words[base + 5],
+      blur: words[base + 6],
+      r: words[base + 7],
+      g: words[base + 8],
+      b: words[base + 9],
+      a: words[base + 10],
+      resourceId: Math.round(words[base + 11]),
     };
   }
   return out;
@@ -9723,7 +9729,8 @@ function attachKernelBorderColors(out, items) {
 
 function decodeKernelOutputs(out) {
   const viewport = out.prepared.viewport;
-  const items = decodeItemRows(out.itemWords);
+  const itemWords = out.itemWords;
+  const items = decodeItemRows(itemWords);
   attachKernelBorderColors(out, items);
   applyItemMatrixRows(items, out.itemMatrixWords);
   // Reattach text-shadow layers (stride 8: [itemIndex, x, y, blur, r, g, b, a]).
@@ -9746,8 +9753,7 @@ function decodeKernelOutputs(out) {
   if (textShadowCount > 0) {
     const textShadowRowsByItem = new Map();
     const shadowWords = out.textShadows;
-    for (let i = 0; i < textShadowCount; i += 1) {
-      const base = i * TEXT_SHADOW_STRIDE_FLOATS;
+    for (let i = 0, base = 0; i < textShadowCount; i += 1, base += TEXT_SHADOW_STRIDE_FLOATS) {
       const itemIndex = Math.round(shadowWords[base]);
       const rows = textShadowRowsByItem.get(itemIndex);
       if (rows !== undefined) rows.push(base);
@@ -9776,8 +9782,9 @@ function decodeKernelOutputs(out) {
         if (rebuilt.length === bases.length) layers = rebuilt;
       }
       if (!layers) {
-        layers = new Array(bases.length);
-        for (let bi = 0; bi < bases.length; bi += 1) {
+        const baseCount = bases.length;
+        layers = new Array(baseCount);
+        for (let bi = 0; bi < baseCount; bi += 1) {
           const base = bases[bi];
           layers[bi] = {
             x: shadowWords[base + 1],
@@ -9820,8 +9827,7 @@ function decodeKernelOutputs(out) {
   const groupStride = GROUP_STRIDE_FLOATS;
   const groupCount = groupWords instanceof Float32Array ? Math.floor(groupWords.length / groupStride) : 0;
   const groups = [];
-  for (let gi = 0; gi < groupCount; gi += 1) {
-    const gb = gi * groupStride;
+  for (let gi = 0, gb = 0; gi < groupCount; gi += 1, gb += groupStride) {
     const rowGroupId = Math.round(groupWords[gb]);
     const rowNodeId = Math.round(groupWords[gb + 1]);
     const rowOpenItemIndex = Math.round(groupWords[gb + 2]);
@@ -9957,7 +9963,8 @@ function decodeKernelOutputs(out) {
     }
   }
   const filterStepsByItem = new Map();
-  for (const row of filterSteps) {
+  for (let si = 0, sn = filterSteps.length; si < sn; si += 1) {
+    const row = filterSteps[si];
     const list = filterStepsByItem.get(row.itemIndex);
     if (list) list.push(row);
     else filterStepsByItem.set(row.itemIndex, [row]);
@@ -10022,7 +10029,8 @@ function decodeKernelOutputs(out) {
     }
   }
   const filterFunctionsByItem = new Map();
-  for (const row of filterFunctions) {
+  for (let fi = 0, fn = filterFunctions.length; fi < fn; fi += 1) {
+    const row = filterFunctions[fi];
     const list = filterFunctionsByItem.get(row.itemIndex);
     if (list) list.push(row);
     else filterFunctionsByItem.set(row.itemIndex, [row]);
@@ -10093,7 +10101,7 @@ function decodeKernelOutputs(out) {
   }
   const textDecorations = [];
   const selectionHighlights = [];
-  for (let i = 0; i < items.length; i += 1) {
+  for (let i = 0, itemCount = items.length; i < itemCount; i += 1) {
     const item = items[i];
     const metaBits = item.textMeta | 0;
     const roleCode = item.roleCode;
@@ -10172,28 +10180,36 @@ function decodeKernelOutputs(out) {
   // + pseudo descriptors with the same content-box rect consume their staged
   // descriptors in emission order (per-key cursor).
   const pseudoItemMetaCursor = new Map();
-  for (let i = 0; i < items.length; i += 1) {
-    const item = items[i];
-    if (item.kind !== RENDER_KIND.BOX || item.role !== 'pseudo-content') continue;
-    item.placeholder = true;
-    const key = pseudoItemMeta ? pseudoItemMetaKey(item.nodeId, pseudoCodeOfItem(item), item.opacity, item.rect) : null;
-    const metaList = pseudoItemMeta ? pseudoItemMeta.get(key) : null;
-    let meta = null;
-    if (Array.isArray(metaList) && metaList.length > 0) {
-      const cursor = pseudoItemMetaCursor.get(key) || 0;
-      meta = metaList[Math.min(cursor, metaList.length - 1)];
-      pseudoItemMetaCursor.set(key, cursor + 1);
+  if (pseudoItemMeta !== null) {
+    for (let i = 0, itemCount = items.length; i < itemCount; i += 1) {
+      const item = items[i];
+      if (item.kind !== RENDER_KIND.BOX || item.role !== 'pseudo-content') continue;
+      item.placeholder = true;
+      const key = pseudoItemMetaKey(item.nodeId, pseudoCodeOfItem(item), item.opacity, item.rect);
+      const metaList = pseudoItemMeta.get(key);
+      let meta = null;
+      if (Array.isArray(metaList) && metaList.length > 0) {
+        const cursor = pseudoItemMetaCursor.get(key) || 0;
+        meta = metaList[Math.min(cursor, metaList.length - 1)];
+        pseudoItemMetaCursor.set(key, cursor + 1);
+      }
+      if (meta) {
+        item.text = meta.text;
+        item.fontSize = meta.fontSize;
+        item.letterSpacing = meta.letterSpacing;
+      }
     }
-    if (meta) {
-      item.text = meta.text;
-      item.fontSize = meta.fontSize;
-      item.letterSpacing = meta.letterSpacing;
+  } else {
+    for (let i = 0, itemCount = items.length; i < itemCount; i += 1) {
+      const item = items[i];
+      if (item.kind !== RENDER_KIND.BOX || item.role !== 'pseudo-content') continue;
+      item.placeholder = true;
     }
   }
   const boxes = [];
   const backdropBlurs = [];
   const filters = [];
-  for (let i = 0; i < items.length; i += 1) {
+  for (let i = 0, itemCount = items.length; i < itemCount; i += 1) {
     const item = items[i];
     const kind = item.kind;
     const rc = item.roleCode;
@@ -10256,9 +10272,16 @@ function decodeKernelOutputs(out) {
   }
   const textRuns = buildTextRunsMirror(items, out.prepared.runsInfo, viewport);
   const pageSet = new Set();
-  for (let i = 0; i < items.length; i += 1) {
+  let prevPage = -1;
+  let hasPrevPage = false;
+  for (let i = 0, itemCount = items.length; i < itemCount; i += 1) {
     const page = items[i].texOrAtlasPage;
-    pageSet.add(Number.isFinite(page) ? Math.max(0, Math.trunc(page)) : 0);
+    const normalizedPage = Number.isFinite(page) ? Math.max(0, Math.trunc(page)) : 0;
+    if (!hasPrevPage || normalizedPage !== prevPage) {
+      pageSet.add(normalizedPage);
+      prevPage = normalizedPage;
+      hasPrevPage = true;
+    }
   }
   // M368 S2d: reattach adapter-owned resourceId / src strings (and IMG
   // object-fit extras) onto the decoded TEXTURE_QUAD items, then materialize
@@ -10268,12 +10291,14 @@ function decodeKernelOutputs(out) {
   // carry resource_id 0 in the kernel and reattach from the staged node
   // binding map instead).
   const s2dInfo = out.prepared && out.prepared.s2d ? out.prepared.s2d : null;
-  const imageRecords = decodeImageItemRows(out.imageItems || new Float32Array(0));
+  const imageItemsWords = out.imageItems;
+  const imageRecords = decodeImageItemRows(imageItemsWords || new Float32Array(0));
   const images = [];
   const backgroundLayers = [];
   if (imageRecords.length > 0) {
     const strings = s2dInfo ? s2dInfo.strings : [];
-    for (const record of imageRecords) {
+    for (let ri = 0, rn = imageRecords.length; ri < rn; ri += 1) {
+      const record = imageRecords[ri];
       const item = items[record.itemIndex];
       if (!item) continue;
       let resourceId = null;
@@ -10349,9 +10374,11 @@ function decodeKernelOutputs(out) {
   // tileCount / layerIndex / layerCount) for every emitted backgroundLayers
   // gradient item. Attach the per-item metadata and group rows by
   // `nodeId:pseudoCode` for the mirror reconstruction below.
-  const bgLayerInfoRecords = decodeBgLayerInfoRows(out.bgLayerInfo || new Float32Array(0));
+  const bgLayerInfoWords = out.bgLayerInfo;
+  const bgLayerInfoRecords = decodeBgLayerInfoRows(bgLayerInfoWords || new Float32Array(0));
   const bgLayerInfoByKey = new Map();
-  for (const record of bgLayerInfoRecords) {
+  for (let bi = 0, bn = bgLayerInfoRecords.length; bi < bn; bi += 1) {
+    const record = bgLayerInfoRecords[bi];
     if (record.layerType !== BG_LAYER_TYPE_GRADIENT) continue;
     const item = items[record.itemIndex];
     if (!item) continue;
