@@ -322,10 +322,12 @@ test('loadFont rejection fails frames closed with FONT_LOAD_FAILED diagnostics a
   });
   try {
     assert.equal(handle.renderFrame(10).reason, 'font-pending');
-    const ready = await handle.ready;
-    assert.equal(ready.ok, false);
-    assert.equal(ready.loaded, false);
-    assert.equal(ready.error, handle.fontError);
+    await assert.rejects(handle.ready, (err) => {
+      assert.equal(err, handle.fontError);
+      assert.equal(err.cause instanceof Error, true);
+      assert.match(err.cause.message, /bad font bytes/);
+      return true;
+    });
     assert.equal(handle.fontState, 'failed');
     assert.equal(handle.fontError.name, 'AirAssemblyError');
     assert.equal(handle.fontError.code, AIR_ASSEMBLY_ERROR.FONT_LOAD_FAILED);
@@ -368,8 +370,12 @@ test('browserBootstrapAir1 surfaces host loadFont rejection as a closed failure 
     html: '<div style="font-size: 20px; color: #fff; width: 200px; height: 40px">A</div>',
   });
   try {
-    const ready = await handle.ready;
-    assert.equal(ready.ok, false);
+    await assert.rejects(handle.ready, (err) => {
+      assert.equal(err, handle.fontError);
+      assert.equal(err.code, AIR_ASSEMBLY_ERROR.FONT_LOAD_FAILED);
+      assert.ok(err.cause);
+      return true;
+    });
     assert.equal(handle.fontState, 'failed');
     assert.equal(handle.fontError.code, AIR_ASSEMBLY_ERROR.FONT_LOAD_FAILED);
     assert.match(handle.fontError.message, /env\.FontFace is required/);
@@ -521,13 +527,13 @@ test('legacy ready result keeps its exact key shape without faces/families', asy
     html: '<div style="width:20px;height:10px;background:#0000ff"></div>',
   });
   try {
-    const ready = await failHandle.ready;
-    assert.equal(ready.ok, false);
-    assert.equal(ready.loaded, false);
-    assert.equal(ready.error, failHandle.fontError);
-    assert.deepEqual(Object.keys(ready).sort(), ['error', 'family', 'loaded', 'ok']);
-    assert.equal('faces' in ready, false);
-    assert.equal('families' in ready, false);
+    await assert.rejects(failHandle.ready, (err) => {
+      assert.equal(err, failHandle.fontError);
+      assert.equal(err.code, AIR_ASSEMBLY_ERROR.FONT_LOAD_FAILED);
+      assert.match(err.cause.message, /load rejected/);
+      return true;
+    });
+    assert.equal(failHandle.fontState, 'failed');
   } finally {
     closeHandle(failHandle);
   }
