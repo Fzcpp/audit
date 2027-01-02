@@ -96,11 +96,14 @@ test('resolveUrl handles relative, root, query-only and fragment-only references
   );
   assert.equal(resolveUrl('https:rel', 'https://example.com/a/b/c'), 'https://example.com/a/b/rel');
   assert.equal(resolveUrl('https://other.test/z', 'https://example.com/a/b/c'), 'https://other.test/z');
-  // An unparsable base fails closed instead of falling back to a default base.
+  // An invalid absolute base fails closed; relative bases resolve against the default base.
   assert.throws(
-    () => resolveUrl('x', 'not a url'),
+    () => resolveUrl('x', 'http://'),
     (err) => err instanceof TypeError && err.code === 'ERR_INVALID_URL_BASE',
   );
+  assert.equal(resolveUrl('x', 'index.html'), 'http://localhost/x');
+  assert.equal(resolveUrl('x', 'not a url'), 'http://localhost/x');
+  assert.equal(resolveUrl('', 'not a url'), 'http://localhost/not%20a%20url');
 });
 
 test('resolveUrl base cache is bounded and still resolves after eviction', () => {

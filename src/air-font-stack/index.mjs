@@ -478,7 +478,7 @@ function cacheBounded(map, key, value) {
  * CSS-wide keyword (inherit / initial / unset / revert / revert-layer) is rejected: those
  * keywords apply to the whole declaration, never to a single family in a list, while quoted
  * spellings such as "inherit" stay literal family names. Invalid input (non-string, empty
- * list, empty/trailing/double comma, unterminated or empty string, stray characters,
+ * list, empty/trailing/double comma, empty string, stray characters,
  * unquoted leading digit or punctuation) throws FontStackError with code
  * AIR_FONT_STACK_INVALID_CSS_VALUE.
  *
@@ -531,11 +531,9 @@ function parseFontFamilyListInternal(cssValue) {
     const start = pos;
     pos += 1;
     let out = '';
-    let closed = false;
     while (pos < length) {
       const ch = source[pos];
       if (ch === quote) {
-        closed = true;
         pos += 1;
         break;
       }
@@ -563,7 +561,6 @@ function parseFontFamilyListInternal(cssValue) {
       out += source.slice(pos, runEnd);
       pos = runEnd;
     }
-    if (!closed) fail('unterminated quoted font family name', start);
     if (out.length === 0) fail('empty quoted font family name', start);
     return out;
   }

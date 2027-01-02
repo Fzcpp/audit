@@ -542,12 +542,13 @@ export function parseUrl(input) {
 }
 
 /**
- * Resolve a possibly relative URL reference against an absolute base URL.
+ * Resolve a possibly relative URL reference against a base URL.
  * Returns null when the reference cannot be resolved against the base
  * (relative reference against an opaque-path base, or an invalid absolute
- * reference). An invalid base fails closed with a TypeError carrying code
- * ERR_INVALID_URL_BASE rather than substituting a default base. Empty
- * segments ('//') inside paths are retained.
+ * reference). A relative string base resolves against defaultBaseHref();
+ * an invalid absolute or non-string base fails closed with a TypeError
+ * carrying code ERR_INVALID_URL_BASE. Empty segments ('//') inside paths
+ * are retained.
  * @param {string} input
  * @param {string} baseHref
  * @returns {string|null}
@@ -568,7 +569,12 @@ function parseBaseHref(baseHref) {
   const key = preprocessUrlText(baseHref);
   const cached = BASE_CACHE.get(key);
   if (cached !== undefined) return cached;
-  const parsed = parseUrl(key);
+  let parsed = parseUrl(key);
+  if (parsed === null && schemePrefixEnd(key) < 0) {
+    const defaultBase = parseUrl(defaultBaseHref());
+    const resolved = defaultBase === null ? null : resolveUrl(key, defaultBase.href);
+    parsed = resolved === null ? null : parseUrl(resolved);
+  }
   if (parsed === null) throw new URLHostError('ERR_INVALID_URL_BASE', 'Invalid base URL');
   if (BASE_CACHE.size >= BASE_CACHE_LIMIT) BASE_CACHE.clear();
   BASE_CACHE.set(key, parsed);

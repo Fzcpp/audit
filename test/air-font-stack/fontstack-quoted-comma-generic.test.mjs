@@ -131,9 +131,9 @@ test('CSS-wide handling respects quoting and escapes: quoted or escaped forms st
   assert.deepEqual(parseFontFamilyList('initial font'), ['initial font']);
 });
 
-test('naive comma-split regressions stay rejected inside quotes handling', () => {
+test('EOF strings auto-close with commas intact while malformed lists stay rejected', () => {
+  assert.deepEqual(parseFontFamilyList('"unterminated, serif'), ['unterminated, serif']);
   for (const value of [
-    '"unterminated, serif',
     '"Foo, Bar",',
     '"Foo, Bar" extra',
     '"" , serif',

@@ -143,9 +143,12 @@ test('path and special-query encoding matches WHATWG percent-encode sets', () =>
   assert.equal(u.href, 'http://127.0.0.1:8765/a?q=a%27b');
 });
 
-test('relative bases fail closed with ERR_INVALID_URL_BASE and VURL shares resolveUrl semantics', () => {
+test('relative bases resolve against defaultBaseHref while invalid bases fail closed and VURL shares semantics', () => {
   assert.equal(defaultBaseHref(), 'http' + '://' + 'localhost/');
-  for (const badBase of ['index.html', 'sub/dir/page.html']) {
+  assert.equal(resolve('x.js', 'index.html'), 'http://localhost/x.js');
+  assert.equal(resolve('x.js', 'sub/dir/page.html'), 'http://localhost/sub/dir/x.js');
+  assert.equal(resolve('../x.js', 'sub/dir/page.html'), 'http://localhost/sub/x.js');
+  for (const badBase of ['http://', 'http://exa mple.com/']) {
     assert.throws(
       () => resolve('x.js', badBase),
       (err) => err instanceof TypeError && err.code === 'ERR_INVALID_URL_BASE',
