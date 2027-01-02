@@ -1388,7 +1388,7 @@ export function createAirWebHost(options = {}) {
   win.self = win;
   win.top = parentWindow;
   win.parent = parentWindow;
-  win.globalThis = win;
+  win['globalThis'] = win;
   win.document = doc;
   Object.defineProperty(win, 'location', {
     enumerable: true,

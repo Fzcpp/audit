@@ -585,6 +585,14 @@ const WEBGL2_BOOLEAN_ATTRIBUTE_KEYS = Object.freeze([
 ]);
 const WEBGL2_POWER_PREFERENCES = Object.freeze(['default', 'low-power', 'high-performance']);
 
+function resolveHostGlobal() {
+  if (typeof GameGlobal !== 'undefined' && GameGlobal) return GameGlobal;
+  if (typeof window !== 'undefined' && window) return window;
+  if (typeof self !== 'undefined' && self) return self;
+  if (typeof global !== 'undefined' && global) return global;
+  return null;
+}
+
 function filterRequestedContextAttributes(attrs) {
   if (!attrs || typeof attrs !== 'object') return null;
   const out = {};
@@ -1624,7 +1632,7 @@ const DEFERRED_PROGRAM_HANDLE_KEY = Symbol.for('air.renderer.deferredProgramHand
 const DEFERRED_PROGRAM_ERROR_CODES = new Set(['PROGRAM_LINK_FAILED', 'PROGRAM_LINK_TIMEOUT', 'PROGRAM_TAKE_FAILED']);
 
 function racePrelinkFastBudget(donePromise, budgetMs = FAST_PRELINK_RACE_BUDGET_MS) {
-  const scope = typeof globalThis !== 'undefined' ? globalThis : null;
+  const scope = resolveHostGlobal() || null;
   const st = scope && typeof scope.setTimeout === 'function' ? scope.setTimeout.bind(scope) : null;
   const ct = scope && typeof scope.clearTimeout === 'function' ? scope.clearTimeout.bind(scope) : null;
   if (!st || !donePromise || typeof donePromise.then !== 'function') {
@@ -1652,6 +1660,7 @@ function racePrelinkFastBudget(donePromise, budgetMs = FAST_PRELINK_RACE_BUDGET_
 export function createAirGameBoot(input = {}) {
   const cfg = validateFactoryInput(input);
   const { env, options, deps } = cfg;
+  const scope = resolveHostGlobal() || null;
 
   // ---- boot state ----
   let state = 'created';
@@ -4112,13 +4121,14 @@ export function createAirGameBoot(input = {}) {
             settled = true;
             if (timer !== null) {
               svgDecodeTimers.delete(key);
-              try { globalThis.clearTimeout(timer); } catch { /* best-effort */ }
+              if (scope && typeof scope.clearTimeout === 'function') scope.clearTimeout(timer);
+              else clearTimeout(timer);
               timer = null;
             }
             fn(value);
           };
           try {
-            timer = globalThis.setTimeout(() => {
+            timer = (scope && typeof scope.setTimeout === 'function' ? scope.setTimeout.bind(scope) : setTimeout)(() => {
               const err = new Error(
                 `svg decode timed out after ${cfg.svgDecodeTimeoutMs}ms for ${key}`,
               );
@@ -6993,7 +7003,8 @@ export function createAirGameBoot(input = {}) {
     svgEnsureRejected.clear();
     // M786: clear any live decode-timeout timers so dispose never leaks.
     for (const timer of svgDecodeTimers.values()) {
-      try { globalThis.clearTimeout(timer); } catch { /* best-effort */ }
+      if (scope && typeof scope.clearTimeout === 'function') scope.clearTimeout(timer);
+      else clearTimeout(timer);
     }
     svgDecodeTimers.clear();
     svgScanRoot = null;
