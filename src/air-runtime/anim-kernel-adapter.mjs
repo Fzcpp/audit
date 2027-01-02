@@ -1708,14 +1708,89 @@ function encodeAsv2ContainerToWords(tables, stringPoolsInput, styleCount) {
   return bytesToWordsLittleEndian(bytes, 'ASV2 side tables');
 }
 
+const OUTPUT_SIDE_TABLES_CACHE_LIMIT = 16;
+const OUTPUT_SIDE_TABLES_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const outputSideTablesWordCache = new Map();
+let outputSideTablesWordCacheBytes = 0;
+
+function hashUst1WordsForOutputCache(words) {
+  let hash = 0x811c9dc5;
+  const length = words.length;
+  const prime = 0x01000193;
+  const bulkEnd = length - 7;
+  let i = 0;
+  for (; i < bulkEnd; i += 8) {
+    hash = Math.imul(hash ^ words[i], prime);
+    hash = Math.imul(hash ^ words[i + 1], prime);
+    hash = Math.imul(hash ^ words[i + 2], prime);
+    hash = Math.imul(hash ^ words[i + 3], prime);
+    hash = Math.imul(hash ^ words[i + 4], prime);
+    hash = Math.imul(hash ^ words[i + 5], prime);
+    hash = Math.imul(hash ^ words[i + 6], prime);
+    hash = Math.imul(hash ^ words[i + 7], prime);
+  }
+  hash >>>= 0;
+  for (; i < length; i += 1) hash = Math.imul(hash ^ words[i], prime) >>> 0;
+  return hash >>> 0;
+}
+
+function decodeOutputSideTablesFromWords(words) {
+  const wordLength = words.length;
+  const hash = hashUst1WordsForOutputCache(words);
+  const mapKey = (hash ^ Math.imul(wordLength >>> 0, 0x9e3779b1)) >>> 0;
+  const candidate = outputSideTablesWordCache.get(mapKey);
+  if (
+    candidate !== undefined
+    && candidate.hash === hash
+    && candidate.wordLength === wordLength
+    && wordsEqual(candidate.words, words)
+  ) {
+    outputSideTablesWordCache.delete(mapKey);
+    outputSideTablesWordCache.set(mapKey, candidate);
+    return candidate.value;
+  }
+  const snapshot = words.slice();
+  let value;
+  try {
+    const bytes = HOST_LITTLE_ENDIAN
+      ? new Uint8Array(snapshot.buffer, 0, snapshot.byteLength)
+      : wordsToBytes(snapshot);
+    value = decodeUst1FrozenShared(bytes);
+  } catch (error) {
+    throw adapterError(
+      `anim-kernel: malformed output UST1 side tables: ${errorText(error)}`,
+      ANIM_KERNEL_ERROR.MALFORMED_OUTPUT,
+      { namespace: ANIM_KERNEL_NAMESPACE, cause: error },
+    );
+  }
+  if (candidate !== undefined) {
+    outputSideTablesWordCache.delete(mapKey);
+    outputSideTablesWordCacheBytes -= candidate.bytes;
+  }
+  outputSideTablesWordCache.set(mapKey, { hash, wordLength, bytes: snapshot.byteLength, words: snapshot, value });
+  outputSideTablesWordCacheBytes += snapshot.byteLength;
+  while (
+    outputSideTablesWordCache.size > OUTPUT_SIDE_TABLES_CACHE_LIMIT
+    || outputSideTablesWordCacheBytes > OUTPUT_SIDE_TABLES_CACHE_MAX_BYTES
+  ) {
+    const oldestKey = outputSideTablesWordCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = outputSideTablesWordCache.get(oldestKey);
+    outputSideTablesWordCache.delete(oldestKey);
+    outputSideTablesWordCacheBytes -= oldest.bytes;
+  }
+  return value;
+}
+
 /** Decode a UST1 word/byte stream into `{ tables, strings, ... }` or null (deeply frozen, shared across equal streams). */
 export function decodeOutputSideTables(input) {
   if (input === undefined || input === null) return null;
-  let bytes;
   if (input instanceof Uint32Array) {
     if (input.length === 0) return null;
-    bytes = wordsToBytes(input);
-  } else if (input instanceof Uint8Array || input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
+    return decodeOutputSideTablesFromWords(input);
+  }
+  let bytes;
+  if (input instanceof Uint8Array || input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
     if (input.byteLength === 0) return null;
     bytes = input instanceof ArrayBuffer
       ? new Uint8Array(input)
