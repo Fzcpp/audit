@@ -68,14 +68,13 @@
  * non-negative bound for `<bg-size>` lengths is enforced in the bridge
  * because kernel `parseBackgroundSize` currently accepts negative lengths.
  *
- * All helpers are fail-safe on hostile CSS input: unresolvable declarations
- * degrade to the documented defaults (auto size, 0% 0% position, repeat) or
- * to legacy full-box tiling, mirroring the hostile-input discipline of
- * `background-layers-adapter.mjs`. Exception: value parsing routes through
- * the bound value core adapter with no JS fallback (ADR-030/033) — an unbound
- * adapter fails closed with a typed `ValueCoreAdapterError`, and typed kernel
- * faults propagate out of the geometry and conic helpers instead of degrading
- * to defaults or empty conic maps.
+ * Value parsing routes through the bound value core adapter with no JS
+ * fallback (ADR-030/033). Under ADR-037 there are no exception swallows:
+ * adapter/kernel faults propagate as `ValueCoreAdapterError`, and host or
+ * custom-property lookup/coercion exceptions propagate as typed
+ * `BackgroundGeometryError` carrying the original `cause`. CSS grammar
+ * non-matches on string inputs keep their grammar contract (`null` or
+ * the CSS initial entry from the canonical parser).
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
 
@@ -134,8 +133,18 @@ function cacheSetBounded(cache, key, value) {
   cache.set(key, value);
 }
 
-function rethrowValueCoreAdapterError(error) {
-  if (error instanceof ValueCoreAdapterError) throw error;
+const BG_GEOMETRY_ERROR_CODE = Object.freeze({
+  GEOMETRY: 'AIR_ASSEMBLY_BG_GEOMETRY_FAILED',
+  CONIC: 'AIR_ASSEMBLY_BG_CONIC_FAILED',
+  KERNEL: 'AIR_ASSEMBLY_BG_KERNEL_GEOMETRY_FAILED',
+});
+
+class BackgroundGeometryError extends Error {
+  constructor(message, code, options) {
+    super(message, options);
+    this.name = 'BackgroundGeometryError';
+    this.code = code;
+  }
 }
 
 function requireValueCoreAdapter(operation) {
@@ -253,30 +262,15 @@ function resolveLengthViaValueCore(len, ctx) {
 }
 
 function safeGet(obj, key) {
-  try {
-    return { ok: true, value: obj[key] };
-  } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return { ok: false, value: undefined };
-  }
+  return { ok: true, value: obj[key] };
 }
 
 function readSafe(obj, key) {
-  try {
-    return obj[key];
-  } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return undefined;
-  }
+  return obj[key];
 }
 
 function safeCall(fn, thisArg, args) {
-  try {
-    return { ok: true, value: fn.apply(thisArg, args) };
-  } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return { ok: false, value: undefined };
-  }
+  return { ok: true, value: fn.apply(thisArg, args) };
 }
 
 function finiteNumber(value) {
@@ -550,13 +544,8 @@ function cycleList(list, count, makeDefault) {
 
 function readEffective(effective, prop) {
   if (!effective || typeof effective.get !== 'function') return undefined;
-  try {
-    const value = effective.get(prop);
-    return typeof value === 'string' ? value : undefined;
-  } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return undefined;
-  }
+  const value = effective.get(prop);
+  return typeof value === 'string' ? value : undefined;
 }
 
 // Border/padding insets (px) from shorthand/longhands; unresolvable values
@@ -676,8 +665,8 @@ export function resolveBackgroundGeometry(effective, ctx = {}) {
       paddingInsets: resolveInsets(effective, 'padding', insetCtx),
     };
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return null;
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new BackgroundGeometryError('resolveBackgroundGeometry failed', BG_GEOMETRY_ERROR_CODE.GEOMETRY, { cause: error });
   }
 }
 
@@ -685,7 +674,7 @@ export function resolveBackgroundGeometry(effective, ctx = {}) {
  * Read one node's (or pseudo-element's) background geometry through the
  * style resolver's computed entry, mirroring the assembly layout bridge's
  * `_lookupSideEntry` + on-demand resolve discipline. Returns the
- * `resolveBackgroundGeometry` record or null. Never throws.
+ * `resolveBackgroundGeometry` record or null. Throws on host faults.
  *
  * @param {*} resolver style resolver (needs `_lookupSideEntry` and/or resolve fns)
  * @param {*} node element node
@@ -748,8 +737,8 @@ export function backgroundGeometryForNode(resolver, node, pseudoElement, ctx = {
       viewport: ctx.viewport,
     });
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return null;
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new BackgroundGeometryError('backgroundGeometryForNode failed', BG_GEOMETRY_ERROR_CODE.GEOMETRY, { cause: error });
   }
 }
 
@@ -915,8 +904,7 @@ function sanitizeAreaStart(value) {
 }
 
 function sanitizeArea(area) {
-  // Hostile areas can throw on property access; read through readSafe so the
-  // pure helpers never throw even for a throwing-getter area object.
+  // Property access faults propagate through readSafe (ADR-037).
   return {
     x: sanitizeAreaStart(readSafe(area, 'x')),
     y: sanitizeAreaStart(readSafe(area, 'y')),
@@ -995,15 +983,16 @@ function coerceRepeatEntry(repeat) {
  * dimensions: cover/contain then resolve to the area size, and an auto
  * axis resolves via the intrinsic aspect ratio when both natural axes
  * are known, else to the natural axis when only that axis is known, else
- * to the positioning-area axis (100%). Never throws; hostile/degenerate
- * dimensions (NaN, Infinity, zero, negative) degrade to 0.
+ * to the positioning-area axis (100%). Degenerate numeric dimensions
+ * (NaN, Infinity, zero, negative) resolve to 0; property access faults throw.
  *
  * @param {object|string} size
  * @param {{w:number,h:number}} area
  * @param {{width:number,height:number}|null} natural
  * @param {{fontSize?:number,rootFontSize?:number,viewport?:object}} [ctx]
  * @returns {{w:number,h:number}}
- * Throws `ValueCoreAdapterError` when a bound value core kernel faults.
+ * Throws `ValueCoreAdapterError` on adapter/kernel faults and
+ * `BackgroundGeometryError` (with `cause`) on host property faults.
  */
 export function resolveBackgroundSizePx(size, area, natural, ctx = {}) {
   try {
@@ -1036,8 +1025,8 @@ export function resolveBackgroundSizePx(size, area, natural, ctx = {}) {
       h: Number.isFinite(h) && h >= 0 ? h : 0,
     };
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return { w: 0, h: 0 };
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new BackgroundGeometryError('resolveBackgroundSizePx failed', BG_GEOMETRY_ERROR_CODE.GEOMETRY, { cause: error });
   }
 }
 
@@ -1051,8 +1040,8 @@ export function resolveBackgroundSizePx(size, area, natural, ctx = {}) {
  * percentage resolving against the same `(area - image)` span. `position`
  * is a parsed entry `{x, y}` or the raw CSS text. Returns the image
  * origin offset `{x, y}` relative to the positioning area's top-left
- * (area x/y are not added). Never throws; degenerate dimensions degrade
- * to a 0 offset (a non-finite image size counts as 0).
+ * (area x/y are not added). Degenerate numeric dimensions resolve to a
+ * 0 offset (a non-finite image size counts as 0); property faults throw.
  *
  * @param {object|string} position
  * @param {{w:number,h:number}} area positioning-area size
@@ -1075,8 +1064,8 @@ export function resolveBackgroundPositionPx(position, area, image, ctx = {}) {
       y: Number.isFinite(y) ? y : 0,
     };
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return { x: 0, y: 0 };
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new BackgroundGeometryError('resolveBackgroundPositionPx failed', BG_GEOMETRY_ERROR_CODE.GEOMETRY, { cause: error });
   }
 }
 
@@ -1086,7 +1075,7 @@ export function resolveBackgroundPositionPx(position, area, image, ctx = {}) {
  * (per `geom.origin` + node insets), the concrete image size, and the
  * positioned image rect (unclipped, area-absolute `{x, y, w, h}`, same
  * shape as a tile rect). Returns null when the box/geometry is unusable
- * or the positioning area is empty. Never throws.
+ * or the positioning area is empty. Host property faults throw.
  *
  * @param {{x:number,y:number,w:number,h:number}} box border box
  * @param {object} geom one layer geometry entry
@@ -1114,8 +1103,8 @@ export function resolveLayerImageGeometry(box, geom, geometry, natural, ctx = {}
       imageRect: { x: area.x + offset.x, y: area.y + offset.y, w: imageSize.w, h: imageSize.h },
     };
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return null;
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new BackgroundGeometryError('resolveLayerImageGeometry failed', BG_GEOMETRY_ERROR_CODE.GEOMETRY, { cause: error });
   }
 }
 
@@ -1188,8 +1177,8 @@ export function resolveLayerTileRects(box, geom, geometry, natural, ctx = {}) {
     }
     return tiles;
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return null;
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new BackgroundGeometryError('resolveLayerTileRects failed', BG_GEOMETRY_ERROR_CODE.GEOMETRY, { cause: error });
   }
 }
 
@@ -1232,10 +1221,9 @@ function parseConicCenter(descriptor) {
 // Map the bound value core adapter's `resolveVars` consumes (it accepts
 // Map / plain object / [k, v] entries, never a callback). Custom-property
 // names are collected from the declaration text (and transitively from the
-// resolved values, so nested `--a: var(--b)` chains resolve), each lookup is
-// guarded so hostile getters/iterators degrade to the inline `var()`
-// fallback, and the result is bounded by the CSS custom-property name set.
-// Never throws on hostile input.
+// resolved values, so nested `--a: var(--b)` chains resolve), and the result
+// is bounded by VAR_MATERIALIZE_LIMIT. Lookup or String() coercion faults
+// propagate (ADR-037); unset variables remain undefined for `resolveVars`.
 const VAR_NAME_RE = /--[A-Za-z0-9_-]+/g;
 const VAR_MATERIALIZE_LIMIT = 256;
 
@@ -1258,21 +1246,12 @@ function materializeVarsForText(text, vars) {
   while (pending.length > 0 && entries.size < VAR_MATERIALIZE_LIMIT) {
     const name = pending.shift();
     let raw;
-    try {
-      if (typeof vars === 'function') raw = vars(name);
-      else if (vars instanceof Map) raw = vars.has(name) ? vars.get(name) : undefined;
-      else if (vars && typeof vars === 'object') raw = vars[name];
-      else raw = undefined;
-    } catch (_varLookupError) {
-      raw = undefined;
-    }
+    if (typeof vars === 'function') raw = vars(name);
+    else if (vars instanceof Map) raw = vars.has(name) ? vars.get(name) : undefined;
+    else if (vars && typeof vars === 'object') raw = vars[name];
+    else raw = undefined;
     if (raw === undefined || raw === null) continue;
-    let value;
-    try {
-      value = String(raw);
-    } catch (_varValueError) {
-      continue;
-    }
+    const value = String(raw);
     entries.set(name, value);
     enqueue(value);
   }
@@ -1435,8 +1414,9 @@ function fixupConicStops(stops) {
  * whose offset is not a conic fraction; percent/angle length stops fold
  * into `offset` and drop `length` so consumers never see an unresolved
  * stop for the charge-orb pattern. Also accepts `fromAngleDeg`/`from`
- * (string angle token) as the angle carrier. Never throws on CSS input; typed
- * `ValueCoreAdapterError` kernel faults from the conic center parse propagate.
+ * (string angle token) as the angle carrier. Non-object input returns null;
+ * typed `ValueCoreAdapterError` kernel faults and wrapped `BackgroundGeometryError`
+ * host faults propagate.
  *
  * @param {*} gradient
  * @param {Map<string,string>|object} [vars] custom-property values for var() stop tokens
@@ -1497,8 +1477,8 @@ export function conicProceduralParams(gradient, vars) {
       stops: fixupConicStops(stops),
     };
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return null;
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new BackgroundGeometryError('conicProceduralParams failed', BG_GEOMETRY_ERROR_CODE.CONIC, { cause: error });
   }
 }
 
@@ -1507,8 +1487,8 @@ export function conicProceduralParams(gradient, vars) {
  * layer list (`[{ type:'gradient', gradient:{type:'conic',…} }]`), resolving
  * `var()` stop tokens (e.g. `--charge`) through `vars`. Returns a
  * `Map<layerIndex, procedural>` (empty when no conic layer is present).
- * Never throws on CSS input; typed `ValueCoreAdapterError` kernel faults
- * propagate; hostile layers are skipped.
+ * Non-array input returns an empty map; typed `ValueCoreAdapterError` kernel
+ * faults and wrapped `BackgroundGeometryError` host faults propagate.
  *
  * @param {*} layers
  * @param {Map<string,string>|object} [vars]
@@ -1535,8 +1515,8 @@ export function conicParamsForLayers(layers, vars) {
       if (params) out.set(i, params);
     }
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return out;
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new BackgroundGeometryError('conicParamsForLayers failed', BG_GEOMETRY_ERROR_CODE.CONIC, { cause: error });
   }
   return out;
 }
@@ -1549,8 +1529,8 @@ export function conicParamsForLayers(layers, vars) {
  * stale frame value) the text + current `vars` win. `vars` may be a
  * Map/plain object or a lookup function `(name) => string|undefined`.
  * Returns `Map<layerIndex, procedural>`; empty when the text carries no
- * conic layer or cannot be parsed. Never throws on CSS input; typed
- * `ValueCoreAdapterError` kernel faults propagate.
+ * conic layer or the kernel grammar rejects the text (`null`). Typed
+ * `ValueCoreAdapterError` kernel faults and `BackgroundGeometryError` faults propagate.
  *
  * @param {*} backgroundImageText raw `background-image` declaration text
  * @param {Map<string,string>|object|function} [vars]
@@ -1573,13 +1553,7 @@ export function conicParamsFromBackgroundImage(backgroundImageText, vars, opts =
     const resolvedText = requireValueCoreAdapter('resolveVars')
       .resolveVars(text, materializeVarsForText(text, vars));
     if (typeof resolvedText !== 'string') return out;
-    let layers = null;
-    try {
-      layers = requireValueCoreAdapter('parseBackgroundImageLayers').parseBackgroundImageLayers(resolvedText, opts);
-    } catch (error) {
-      rethrowValueCoreAdapterError(error);
-      layers = null;
-    }
+    const layers = requireValueCoreAdapter('parseBackgroundImageLayers').parseBackgroundImageLayers(resolvedText, opts);
     if (!layers) return out;
     for (let i = 0; i < layers.length; i += 1) {
       const layer = layers[i];
@@ -1589,8 +1563,8 @@ export function conicParamsFromBackgroundImage(backgroundImageText, vars, opts =
       if (params) out.set(i, params);
     }
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return out;
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new BackgroundGeometryError('conicParamsFromBackgroundImage failed', BG_GEOMETRY_ERROR_CODE.CONIC, { cause: error });
   }
   return out;
 }
@@ -1630,7 +1604,7 @@ function conicCenterLengthPx(length, axisSize) {
 // percentages are relative to the gradient-box axis). Returns null when
 // the token cannot resolve (unknown keyword, unsupported unit, hostile
 // shape) so the caller keeps the M900 box-center default for that axis
-// only. Never throws.
+// only. Host property faults throw a wrapped `BackgroundGeometryError`.
 function conicCenterAxisPx(token, axisSize) {
   try {
     if (!token || typeof token !== 'object') return null;
@@ -1656,8 +1630,8 @@ function conicCenterAxisPx(token, axisSize) {
     }
     return null;
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return null;
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new BackgroundGeometryError('conicCenterAxisPx failed', BG_GEOMETRY_ERROR_CODE.CONIC, { cause: error });
   }
 }
 
@@ -1679,9 +1653,9 @@ function conicCenterAxisPx(token, axisSize) {
 // authored `fromAngleDeg`, negative angles included, wraps in the shader's
 // `fract`). Tile clones reuse this conversion (their gradient already
 // carries the conic carrier). Returns null when the procedural params
-// cannot produce a paintable conic gradient (no stops, hostile fields);
+// cannot produce a paintable conic gradient (no stops, missing fields);
 // the caller then keeps the metadata-only mirror and drops the item.
-// Never throws.
+// Host property faults throw a wrapped `BackgroundGeometryError`.
 function conicPlanItemFromLinear(item, procedural) {
   try {
     if (!item || typeof item !== 'object' || !procedural || typeof procedural !== 'object') return null;
@@ -1753,8 +1727,8 @@ function conicPlanItemFromLinear(item, procedural) {
       uvRect: [0, stops.length, 0, 0],
     };
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return null;
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new BackgroundGeometryError('conicPlanItemFromLinear failed', BG_GEOMETRY_ERROR_CODE.CONIC, { cause: error });
   }
 }
 
@@ -1822,8 +1796,8 @@ function cloneTileUv(uvRect, geom, box, tile, natural, geometry, ctx) {
       v0 + clamp01(fy1) * (v1 - v0),
     ];
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return null;
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new BackgroundGeometryError('cloneTileUv failed', BG_GEOMETRY_ERROR_CODE.GEOMETRY, { cause: error });
   }
 }
 
@@ -1858,7 +1832,7 @@ function screenRectOfItems(items, indexes) {
  *
  * Returns `{ changed, plan }` where `plan` is a new plan object when
  * anything changed (input is never mutated), otherwise the input plan.
- * Never throws.
+ * Host/callback faults throw a wrapped `BackgroundGeometryError`.
  *
  * @param {object} plan render plan / draw view
  * @param {Map<string, object>} infoByKey
@@ -2147,8 +2121,8 @@ export function applyBackgroundGeometryToPlan(plan, infoByKey, opts = {}) {
       },
     };
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return { changed: false, plan };
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new BackgroundGeometryError('applyBackgroundGeometryToPlan failed', BG_GEOMETRY_ERROR_CODE.GEOMETRY, { cause: error });
   }
 }
 
@@ -2451,8 +2425,8 @@ function kernelBgTileUv(uvRect, group, tile) {
       v0 + clamp01(fy1) * (v1 - v0),
     ];
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return null;
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new BackgroundGeometryError('kernelBgTileUv failed', BG_GEOMETRY_ERROR_CODE.KERNEL, { cause: error });
   }
 }
 
@@ -2490,8 +2464,8 @@ function kernelBgConicItemForRect(item, procedural, rect) {
       ? Math.max(0, finiteNumber(extraRes.value[3]) ?? 0) : 0;
     return { ...item, kind: 10, extra: [effectiveFrom, cx, cy, bw] };
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return null;
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new BackgroundGeometryError('kernelBgConicItemForRect failed', BG_GEOMETRY_ERROR_CODE.KERNEL, { cause: error });
   }
 }
 
@@ -2504,7 +2478,8 @@ function kernelBgConicItemForRect(item, procedural, rect) {
  * or cannot be matched unambiguously to the mirror (`fallback: true`).
  *
  * Returns `{ changed, plan, applied, invalid?, fallback?, reason? }`.
- * Never throws; the input plan is never mutated.
+ * The input plan is never mutated; host faults throw a wrapped
+ * `BackgroundGeometryError` instead of `reason: 'exception'`.
  *
  * @param {object} plan render plan / draw view with `bgGeometry` rows
  * @param {{infoByKey?: Map<string, {geometry?: object|null, conic?: Map<number, object>|null}>}} [opts]
@@ -2792,7 +2767,7 @@ export function applyKernelBackgroundGeometryToPlan(plan, opts = {}) {
       },
     };
   } catch (error) {
-    rethrowValueCoreAdapterError(error);
-    return { changed: false, plan, applied: false, invalid: true, reason: 'exception' };
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new BackgroundGeometryError('applyKernelBackgroundGeometryToPlan failed', BG_GEOMETRY_ERROR_CODE.KERNEL, { cause: error });
   }
 }

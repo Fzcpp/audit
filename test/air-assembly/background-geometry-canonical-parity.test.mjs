@@ -13,8 +13,8 @@
 //   the kernel adapter `parseBackgroundPosition` / `parseBackgroundSize` /
 //   `resolveLength` within 1e-4 px; conic center tokens and stops agree with
 //   the kernel `parseBackgroundImageLayers`.
-// - Hostile null/undefined/non-string inputs follow the documented
-//   non-throwing degradations.
+// - Null/undefined/non-string CSS text inputs follow the grammar/type
+//   contract; host callback/getter exceptions fail closed (ADR-037).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -1003,7 +1003,7 @@ test('M1456 parity: conic at <position> center tokens and px extras agree with t
 // Hostile inputs + entry-level guard behavior
 // ---------------------------------------------------------------------------
 
-test('M1456 hostile inputs never crash the canonical bridges', () => {
+test('M1456 hostile inputs follow the CSS grammar contract and ADR-037 host faults throw typed errors', () => {
   const hostileInputs = [null, undefined, 0, 42, true, false, {}, [], ['left'], Symbol('x'), () => 'left'];
   for (const input of hostileInputs) {
     let posEntry;
@@ -1036,29 +1036,37 @@ test('M1456 hostile inputs never crash the canonical bridges', () => {
   assert.deepEqual(parseBackgroundSizeEntry('10px, 20px'), FALLBACK_SIZE);
   assert.equal(parsePositionToken('left top'), null);
 
-  // Hostile effective maps / throwing getters: resolveBackgroundGeometry
-  // returns null (or safe defaults) instead of throwing.
-  const throwingEffective = { get() { throw new Error('boom'); } };
-  assert.doesNotThrow(() => resolveBackgroundGeometry(throwingEffective, { layerCount: 1 }));
-  assert.equal(resolveBackgroundGeometry(throwingEffective, { layerCount: 1 }), null);
+  // Hostile effective maps / throwing getters: ADR-037 fail-closed — the
+  // original error propagates as `cause` of a typed BackgroundGeometryError,
+  // never a null/default geometry fallback.
+  const boomError = new Error('boom');
+  const throwingEffective = { get() { throw boomError; } };
+  assert.throws(
+    () => resolveBackgroundGeometry(throwingEffective, { layerCount: 1 }),
+    (err) => err.code === 'AIR_ASSEMBLY_BG_GEOMETRY_FAILED' && err.cause === boomError,
+  );
   assert.equal(resolveBackgroundGeometry(new Map([['background-position', 42]]), { layerCount: 1 }), null);
   assert.equal(resolveBackgroundGeometry(new Map([['background-position', 'left']]), { layerCount: NaN }), null);
 
-  // Hostile vars carriers: throwing property/map access degrades to the
-  // inline fallback and never escapes into the frame path.
+  // Hostile vars carriers: throwing property/map access fails closed and
+  // never degrades to the inline `var()` fallback value.
   const hostileVar = 'conic-gradient(from -90deg, red var(--charge, 0%), blue 0)';
   const throwingVars = {};
+  const boomVarError = new Error('boom-var');
   Object.defineProperty(throwingVars, '--charge', {
     enumerable: true,
-    get() { throw new Error('boom-var'); },
+    get() { throw boomVarError; },
   });
-  let hostileResult;
-  assert.doesNotThrow(() => { hostileResult = conicParamsFromBackgroundImage(hostileVar, throwingVars); });
-  assert.equal(hostileResult.size, 1);
-  assert.deepEqual(hostileResult.get(0).stops.map((s) => s.offset), [0, 0], 'throwing lookup falls back to the inline 0%');
+  assert.throws(
+    () => conicParamsFromBackgroundImage(hostileVar, throwingVars),
+    (err) => err.code === 'AIR_ASSEMBLY_BG_CONIC_FAILED' && err.cause === boomVarError,
+  );
   const throwingMap = new Map();
-  throwingMap.has = () => { throw new Error('has-boom'); };
+  const hasBoomError = new Error('has-boom');
+  throwingMap.has = () => { throw hasBoomError; };
   throwingMap.get = () => { throw new Error('get-boom'); };
-  assert.doesNotThrow(() => conicParamsFromBackgroundImage(hostileVar, throwingMap));
-  assert.equal(conicParamsFromBackgroundImage(hostileVar, throwingMap).get(0).stops[0].offset, 0);
+  assert.throws(
+    () => conicParamsFromBackgroundImage(hostileVar, throwingMap),
+    (err) => err.code === 'AIR_ASSEMBLY_BG_CONIC_FAILED' && err.cause === hasBoomError,
+  );
 });
