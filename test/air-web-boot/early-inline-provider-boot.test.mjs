@@ -100,6 +100,13 @@ function makeKernelOracles() {
   };
 }
 
+function createCanvasTextureMockGL2() {
+  const gl = createMockGL2({});
+  const baseGetParameter = gl.getParameter;
+  gl.getParameter = (pname) => (pname === gl.MAX_TEXTURE_SIZE ? 16384 : baseGetParameter(pname));
+  return gl;
+}
+
 function makeSentinelAdapters() {
   const oracle = makeKernelOracles();
   return { inline: oracle.inline, value: oracle.value };
@@ -191,7 +198,7 @@ test('early inline provider boot: default fetch loads dist core before HTML styl
   });
 
   const boot = createAirGameBoot({
-    env: createFakeEnv({ gl: createMockGL2({}) }).env,
+    env: createFakeEnv({ gl: createCanvasTextureMockGL2() }).env,
     baseUrl: BASE,
     fetchBytes: (url) => {
       fetchCalls.push(String(url));
@@ -232,7 +239,7 @@ test('early inline provider boot: default fetch loads dist core before HTML styl
     );
 
     const frame = boot.render(16);
-    assert.equal(frame.rendered, true, `boot renders after early-bound assembly creation: ${JSON.stringify(frame.assembly || {})}`);
+    assert.equal(frame.rendered, true, `boot renders after early-bound assembly creation: ${JSON.stringify({ reason: frame.reason, code: frame.code, error: frame.error, assembly: frame.assembly ?? null, lastError: boot.diagnostics?.().errors?.slice?.(-1) })}`);
   } finally {
     boot.dispose();
   }

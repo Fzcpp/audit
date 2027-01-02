@@ -7,7 +7,7 @@
 //   - property setters, setAttribute, and removeAttribute (back to the
 //     300x150 default) all notify with the unsigned read-back value;
 //   - non-canvas elements (img width/height) never notify;
-//   - no hook / throwing hook never breaks the attribute write (fail soft).
+//   - an absent hook is a no-op; a throwing hook propagates fail-closed (ADR-037).
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -80,16 +80,19 @@ test('m990: created canvases notify too; non-canvas width/height never does', ()
   assert.equal(calls.length, 0, 'generic elements never notify');
 });
 
-test('m990: absent or throwing hook never breaks the attribute write', () => {
+test('m990: absent hook is a no-op; throwing hook propagates fail-closed (ADR-037)', () => {
   const doc = buildDocumentFromHtml('<html><body><canvas id="c"></canvas></body></html>');
   const canvas = doc.getElementById('c');
   delete doc._canvasSizeHook;
   canvas.width = 111;
   assert.equal(canvas.width, 111);
-  doc._canvasSizeHook = () => { throw new Error('hook-boom'); };
-  canvas.width = 222;
-  canvas.height = 333;
-  canvas.setAttribute('width', '444');
+  let hookCalls = 0;
+  doc._canvasSizeHook = () => { hookCalls += 1; throw new Error('hook-boom'); };
+  assert.throws(() => { canvas.width = 222; }, (err) => err && err.message === 'hook-boom');
+  assert.equal(canvas.width, 222, 'attribute value is stored before the hook runs, with no fallback rollback or retry');
+  assert.throws(() => { canvas.height = 333; }, (err) => err && err.message === 'hook-boom');
+  assert.throws(() => canvas.setAttribute('width', '444'), (err) => err && err.message === 'hook-boom');
+  assert.equal(hookCalls, 3, 'each write invoked the hook once and propagated its error');
   assert.equal(canvas.width, 444);
   assert.equal(canvas.height, 333);
   doc._canvasSizeHook = null;

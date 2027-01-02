@@ -216,49 +216,67 @@ test('M1008 parseListenerOptions boolean and object forms', () => {
   assert.equal(parsed.signal, ac.signal);
 });
 
-test('M1008 hostile options objects never throw on add/remove/parse', () => {
+test('M1008 hostile options objects propagate fail-closed on add/remove/parse; clean options capture/bubble work (ADR-037)', () => {
   const { el } = setup();
   for (const key of ['capture', 'once', 'passive', 'signal']) {
-    assert.doesNotThrow(() => parseListenerOptions(hostileOptions(key)), key);
-    assert.deepEqual(
-      parseListenerOptions(hostileOptions(key)),
-      { capture: false, once: false, passive: false, signal: null },
-      `hostile ${key} falls back to defaults`,
-    );
+    assert.throws(() => parseListenerOptions(hostileOptions(key)),
+      (err) => err && err.message === `hostile ${key}`);
   }
   let n = 0;
   const fn = () => { n++; };
-  assert.doesNotThrow(() => el.addEventListener('tap', fn, hostileOptions('capture')));
+  assert.throws(() => el.addEventListener('tap', fn, hostileOptions('capture')),
+    (err) => err && err.message === 'hostile capture');
   el.dispatchEvent(new VEvent('tap'));
-  assert.equal(n, 1, 'hostile capture defaults to bubble registration');
-  assert.doesNotThrow(() => el.removeEventListener('tap', fn, hostileOptions('capture')));
+  assert.equal(n, 0, 'failed addEventListener must not register a fallback bubble listener');
+
+  el.addEventListener('tap', fn, { capture: false });
+  assert.throws(() => el.removeEventListener('tap', fn, hostileOptions('capture')),
+    (err) => err && err.message === 'hostile capture');
   el.dispatchEvent(new VEvent('tap'));
-  assert.equal(n, 1, 'hostile capture on remove defaults to bubble and removes it');
+  assert.equal(n, 1, 'failed removeEventListener leaves existing bubble registration intact (no fallback removal)');
+  el.removeEventListener('tap', fn, { capture: false });
+  el.dispatchEvent(new VEvent('tap'));
+  assert.equal(n, 1, 'clean options remove the bubble registration');
+
+  el.addEventListener('tap', fn, { capture: true });
+  el.dispatchEvent(new VEvent('tap'));
+  assert.equal(n, 2, 'clean capture options register listener');
+  el.removeEventListener('tap', fn, { capture: true });
+  el.dispatchEvent(new VEvent('tap'));
+  assert.equal(n, 2, 'clean capture options remove capture registration');
 });
 
-test('M1008 revoked proxy options never throw', () => {
+test('M1008 revoked proxy options throw TypeError fail-closed without fallback add/remove (ADR-037)', () => {
   const { el } = setup();
   const { proxy, revoke } = Proxy.revocable({}, {});
   revoke();
-  assert.doesNotThrow(() => parseListenerOptions(proxy));
+  const isRevokedTypeError = (err) => err instanceof TypeError
+    && /Cannot perform 'get' on a proxy that has been revoked/.test(err.message);
+  assert.throws(() => parseListenerOptions(proxy), isRevokedTypeError);
   let n = 0;
   const fn = () => { n++; };
-  assert.doesNotThrow(() => el.addEventListener('tap', fn, proxy));
+  assert.throws(() => el.addEventListener('tap', fn, proxy), isRevokedTypeError);
   el.dispatchEvent(new VEvent('tap'));
-  assert.equal(n, 1);
-  assert.doesNotThrow(() => el.removeEventListener('tap', fn, proxy));
+  assert.equal(n, 0, 'revoked proxy add does not fall back to registering a listener');
+
+  el.addEventListener('tap', fn, false);
+  assert.throws(() => el.removeEventListener('tap', fn, proxy), isRevokedTypeError);
+  el.dispatchEvent(new VEvent('tap'));
+  assert.equal(n, 1, 'revoked proxy remove aborts without removing existing registration');
+  el.removeEventListener('tap', fn, false);
   el.dispatchEvent(new VEvent('tap'));
   assert.equal(n, 1);
 });
 
-test('M1008 hostile signal (throwing aborted / throwing addEventListener) never throws', () => {
+test('M1008 hostile signal (throwing aborted / throwing addEventListener) fails closed (ADR-037)', () => {
   const { el } = setup();
   const throwingAborted = {};
   Object.defineProperty(throwingAborted, 'aborted', { get() { throw new Error('hostile aborted'); } });
   let n = 0;
-  assert.doesNotThrow(() => el.addEventListener('a', () => { n++; }, { signal: throwingAborted }));
+  assert.throws(() => el.addEventListener('a', () => { n++; }, { signal: throwingAborted }),
+    (err) => err && err.message === 'hostile aborted');
   el.dispatchEvent(new VEvent('a'));
-  assert.equal(n, 1, 'unreadable aborted falls back to not-aborted');
+  assert.equal(n, 0, 'unreadable signal.aborted aborts registration before listener is added');
 
   const throwingAdd = {
     aborted: false,
@@ -266,10 +284,14 @@ test('M1008 hostile signal (throwing aborted / throwing addEventListener) never 
     removeEventListener() { throw new Error('hostile remove'); },
   };
   let m = 0;
-  assert.doesNotThrow(() => el.addEventListener('b', () => { m++; }, { signal: throwingAdd }));
+  assert.throws(() => el.addEventListener('b', () => { m++; }, { signal: throwingAdd }), (err) => {
+    assert.equal(err.code, 'VNODE_ABORT_SIGNAL_SUBSCRIBE_FAILED');
+    assert.equal(err.message, 'signal addEventListener subscription failed');
+    assert.equal(err.cause && err.cause.message, 'hostile add');
+    return true;
+  });
   el.dispatchEvent(new VEvent('b'));
-  assert.equal(m, 1);
-  assert.doesNotThrow(() => removeListener(el, 'b', () => {}, { signal: throwingAdd }));
+  assert.equal(m, 0, 'failed signal subscription rolls back listener registration and rethrows typed error');
 });
 
 test('M1008 removeEventListener never throws on hostile type/listener/target', () => {
