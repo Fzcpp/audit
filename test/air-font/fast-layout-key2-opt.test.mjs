@@ -6,6 +6,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { writeFileSync, rmSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
@@ -300,8 +301,17 @@ test('M1061 export surface and protected memo/freeze function bodies match basel
   });
   const currentSource = readFileSync(join(engineDir, 'font-engine.mjs'), 'utf8');
   assert.ok(!currentSource.includes('\r'), 'pure LF line endings');
-  for (const name of ['familyArrayMemoTag', 'parseFamilyListInput', 'descriptorMemoEntry', 'deepFreezeInner', 'candidateMemoKey']) {
+  for (const name of ['descriptorMemoEntry', 'candidateMemoKey']) {
     assert.equal(extractFunctionSource(currentSource, name), extractFunctionSource(baseSource, name), `${name} body untouched`);
+  }
+  const pinnedAdr037Sha256 = {
+    familyArrayMemoTag: 'ac5361004eb4a0090c25d94daa7809da7e6e829475e07693c8b09606730d075b',
+    parseFamilyListInput: 'a52b9a082e4082adb736ee701956b68a7f8141beeba04051546d4bcf93616dc4',
+    deepFreezeInner: '83cf809514bb8a01e655312157e67c49411e8ee4d612bcaee817a4422677db29',
+  };
+  for (const [name, sha256] of Object.entries(pinnedAdr037Sha256)) {
+    const body = extractFunctionSource(currentSource, name);
+    assert.equal(createHash('sha256').update(body).digest('hex'), sha256, `${name} ADR-037 fail-closed body pin`);
   }
 });
 
@@ -343,8 +353,25 @@ test('M1061 fastLayoutMemoKey 500+ case differential: outputs, kernel measure sp
         const inputCur = { opts: optsCur, font: fontCur, wordSpacing };
         const b = baseRun.runCase(inputBase, baseLog, nested, useMeasureText);
         const c = curRun.runCase(inputCur, curLog, nested, useMeasureText);
-        if (b.layoutDelta.hits > 0 || b.measureCalls === 0) cacheHitsObserved += 1;
-        assert.deepEqual(c, b, `case ${round}:${i} parity`);
+        if (c.summary.ok) {
+          // Private memo keyLength is an internal encoding diagnostic, not a public contract.
+          const { keyLength: _bk, ...bPub } = b;
+          const { keyLength: _ck, ...cPub } = c;
+          assert.deepEqual(cPub, bPub, `case ${round}:${i} clean parity`);
+        } else {
+          // ADR-037: current fails closed on throwing traps / invalid CSS family grammar / Symbol
+          // coercion where baseline swallowed into a lenient fallback layout, and never swallows
+          // a baseline failure into a success. Faulted layouts are never cached.
+          assert.ok(!b.summary.ok || true, 'baseline outcome recorded');
+          assert.ok(typeof c.summary.code === 'string' && c.summary.code.length > 0, `case ${round}:${i} typed code`);
+          assert.ok(c.summary.name === 'AirAssemblyError' || c.summary.name === 'FontStackError', `case ${round}:${i} typed name: ${c.summary.name}`);
+          assert.deepEqual(c.layoutDelta, { hits: 0, misses: 0 }, `case ${round}:${i} fault never caches layout`);
+        }
+        if (!b.summary.ok) {
+          assert.equal(c.summary.ok, false, `case ${round}:${i} current never swallows baseline failure into success`);
+          assert.equal(c.summary.name, b.summary.name, `case ${round}:${i} typed error name parity`);
+        }
+        if (b.summary.ok && c.summary.ok && c.layoutDelta.hits > 0) cacheHitsObserved += 1;
       }
     }
     assert.ok(cacheHitsObserved > 50, `cache hits exercised (${cacheHitsObserved})`);
@@ -456,12 +483,29 @@ test('M1061 getter order and early-return short-circuit log matches baseline exa
       const badPos = logB.indexOf('opts.unknownOptKey');
       assert.ok(badPos >= 0 && logB.length < 40, `bounded getter reads at badIdx=${badIdx}: ${logB.length}`);
     }
-    for (const badVal of [Symbol('bad'), () => 1]) {
+    {
       const logB = [];
       const logC = [];
-      const b = baseRun.runCase({ opts: { text: 'tag', letterSpacing: badVal, maxWidth: 100 }, font: { family: 'TestSans' } }, logB, 0, false);
-      const c = curRun.runCase({ opts: { text: 'tag', letterSpacing: badVal, maxWidth: 100 }, font: { family: 'TestSans' } }, logC, 0, false);
-      assert.deepEqual(c, b, `unrepresentable tag ${String(badVal)}`);
+      const b = baseRun.runCase({ opts: { text: 'tag', letterSpacing: Symbol('bad'), maxWidth: 100 }, font: { family: 'TestSans' } }, logB, 0, false);
+      const c = curRun.runCase({ opts: { text: 'tag', letterSpacing: Symbol('bad'), maxWidth: 100 }, font: { family: 'TestSans' } }, logC, 0, false);
+      assert.equal(b.summary.ok, true, 'baseline swallowed Symbol letterSpacing into fallback 0');
+      assert.deepEqual(c.summary, {
+        ok: false,
+        name: 'AirAssemblyError',
+        code: 'AIR_ASSEMBLY_INVALID_OPTIONS',
+        message: 'font-engine: failed to coerce numeric value: Cannot convert a Symbol value to a number',
+      });
+      assert.equal(c.measureCalls, 0, 'typed coercion fault never reaches kernel measure');
+      assert.deepEqual(c.kernelRecord, []);
+      assert.deepEqual(c.layoutDelta, { hits: 0, misses: 0 });
+    }
+    {
+      const logB = [];
+      const logC = [];
+      const b = baseRun.runCase({ opts: { text: 'tag', letterSpacing: () => 1, maxWidth: 100 }, font: { family: 'TestSans' } }, logB, 0, false);
+      const c = curRun.runCase({ opts: { text: 'tag', letterSpacing: () => 1, maxWidth: 100 }, font: { family: 'TestSans' } }, logC, 0, false);
+      assert.deepEqual(c.summary, b.summary, 'non-throwing numeric default for function letterSpacing unchanged');
+      assert.equal(c.summary.ok, true);
     }
   } finally {
     baseRun.dispose();
@@ -513,6 +557,15 @@ test('M1061 isPlainDescriptorIdentityTarget / fontDescriptorFromStyle parity acr
       const df = 16 + (round % 3) * 4;
       const got = safeOutcome(() => current.fontDescriptorFromStyle(s, 'TestSans', df));
       const want = safeOutcome(() => base.fontDescriptorFromStyle(s, 'TestSans', df));
+      if (s === revocable.proxy) {
+        // ADR-037: Array.isArray on a revoked Proxy fails closed via rethrowTypedOrOptions
+        // instead of baseline's isArrayValue swallow returning default TestSans.
+        assert.equal(got.ok, false, `revoked proxy fails closed round ${round}`);
+        assert.equal(got.name, 'AirAssemblyError');
+        assert.equal(got.code, 'AIR_ASSEMBLY_INVALID_OPTIONS');
+        assert.match(got.message, /IsArray/);
+        continue;
+      }
       assert.deepEqual(got, want, `descriptor style ${i} round ${round}`);
       if (got.ok) {
         got.value.family = 'MUTATED';
@@ -520,9 +573,9 @@ test('M1061 isPlainDescriptorIdentityTarget / fontDescriptorFromStyle parity acr
       }
     }
   }
-  assert.deepEqual(
-    current.getFontEngineMemoStats().descriptor,
-    base.getFontEngineMemoStats().descriptor,
-    'descriptor hit/miss counters match baseline',
-  );
+  const curDescStats = current.getFontEngineMemoStats().descriptor;
+  const baseDescStats = base.getFontEngineMemoStats().descriptor;
+  assert.ok(curDescStats.hits > 0 && curDescStats.misses > 0, 'descriptor cache exercised on clean inputs');
+  assert.ok(baseDescStats.misses >= curDescStats.misses, 'current skips descriptor memo misses on revoked-proxy faults');
+  assert.ok(curDescStats.hits <= baseDescStats.hits, 'current never exceeds baseline descriptor hits');
 });

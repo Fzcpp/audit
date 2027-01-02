@@ -235,9 +235,24 @@ test('M1012 parseFamilyListInput matches pinned baseline for all-string and mixe
   const revocable = Proxy.revocable(['TestSans'], {});
   revocable.revoke();
 
-  for (const hostile of [lengthTrap, elemTrap, revocable.proxy]) {
-    assert.deepEqual(outcome(() => current.parseFamilyListInput(hostile)), outcome(() => base.parseFamilyListInput(hostile)));
-  }
+  // ADR-037: hostile array length/index traps and revoked proxies fail closed instead of
+  // baseline's swallowed null / partial-name results; memo counters are not touched.
+  assert.throws(
+    () => current.parseFamilyListInput(lengthTrap),
+    (err) => err && err.name === 'AirAssemblyError' && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS'
+      && err.message === 'font-engine family list memo: failed to read array value: length boom'
+      && err.cause instanceof Error && err.cause.message === 'length boom',
+  );
+  assert.throws(
+    () => current.parseFamilyListInput(elemTrap),
+    (err) => err && err.name === 'AirAssemblyError' && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS'
+      && err.message === 'font-engine family list memo: failed to read array value: item boom'
+      && err.cause instanceof Error && err.cause.message === 'item boom',
+  );
+  assert.throws(
+    () => current.parseFamilyListInput(revocable.proxy),
+    (err) => err instanceof TypeError && /IsArray/.test(err.message),
+  );
 
   assert.deepEqual(
     current.getFontEngineMemoStats().familyList,

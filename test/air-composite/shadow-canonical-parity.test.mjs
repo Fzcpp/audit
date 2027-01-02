@@ -727,9 +727,17 @@ test('M1461 hostile/non-string inputs preserve each exported function contract',
   assert.deepEqual(parseShadowOutsetInput({ offsetX: 0, offsetY: 10, blur: -4, spread: 2 }),
     { offsetX: 0, offsetY: 10, blur: 0, spread: 2 });
 
-  // Hostile getters stay fail-safe on the non-throwing exported paths.
-  assert.deepEqual(normalizeTextShadowLayers({ get textShadow() { throw new Error('evil'); } }), []);
-  assert.deepEqual(normalizeTextShadowLayers([{ get x() { throw new Error('evil'); } }]), []);
+  // ADR-037: hostile getters on read fields propagate verbatim without fail-soft [] fallback.
+  const evilTextShadow = new Error('evil textShadow');
+  assert.throws(
+    () => normalizeTextShadowLayers({ get textShadow() { throw evilTextShadow; } }),
+    (err) => err === evilTextShadow,
+  );
+  const evilX = new Error('evil x');
+  assert.throws(
+    () => normalizeTextShadowLayers([{ get x() { throw evilX; } }]),
+    (err) => err === evilX,
+  );
   assert.deepEqual(normalizeTextShadowLayers({ get boxShadow() { throw new Error('evil'); } }), []);
   const hostileInset = { get inset() { throw new Error('evil'); } };
   assert.throws(
