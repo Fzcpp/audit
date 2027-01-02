@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { createRustLayout, setDefaultLayoutWasmSource } from '../../src/air-layout/rust-layout.mjs';
+import { createRustLayout, setDefaultLayoutWasmSource, RustLayoutError } from '../../src/air-layout/rust-layout.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 
@@ -260,7 +260,7 @@ test('M192: no FontAsset keeps the existing measureTextRun hook path', () => {
   approx(res.nodes.get(t).w, 30, 1e-3);
 });
 
-test('M192: a kernel FontChain error falls back to the JS path instead of failing layout', () => {
+test('M192: a kernel FontChain error fails closed with RustLayoutError and never retries via JS measureTextRun', () => {
   // ascender 100 / descender 900 + line-height 10px -> bridge NegativeLineAscent
   const thinAscent = encodeFontAsset(v2Asset({
     fontHash: 0x12340003,
@@ -273,15 +273,19 @@ test('M192: a kernel FontChain error falls back to the JS path instead of failin
   const t = text('AB', { lineHeight: 10 });
   const root = el({ width: 200 }, [t]);
   const engine = createRustLayout();
-  const res = engine.layoutTree(root, {
+  assert.throws(() => engine.layoutTree(root, {
     getStyleRecord: (n) => n.record || null,
     viewport: { width: 200, height: 200 },
     fontAssets: [{ family: 'Thin', bytes: thinAscent }],
     measureTextRun: hook,
-  });
-  assert.ok(hook.calls.length > 0, 'kernel font error retries on the JS measureTextRun path');
-  approx(res.nodes.get(t).w, 100, 1e-3);
-  approx(res.nodes.get(t).h, 20, 1e-3);
+  }), (err) => {
+    assert.ok(err instanceof RustLayoutError, `expected RustLayoutError, got ${err && err.name}`);
+    assert.equal(err.code, 'AIR_LAYOUT_FONT_RUN');
+    assert.equal(err.status, 39);
+    return true;
+  }, 'kernel font error throws typed AIR_LAYOUT_FONT_RUN status 39');
+  assert.equal(hook.calls.length, 0, 'no JS measureTextRun second-pass relayout ran');
+  engine.dispose();
 });
 
 test('M192: FontAsset registration reuses the session across delta passes and re-registers on asset change', () => {

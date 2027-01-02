@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as currentModule from '../../src/air-layout/rust-layout.mjs';
 import { createRustLayout } from '../../src/air-layout/rust-layout.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
@@ -353,8 +354,15 @@ test('M1101 module surface, pinned bodies, LF hygiene and BASE_SHA pin match bas
   assert.equal(curSource.includes('new Function'), false, 'no new Function');
   assert.equal(curSource.includes('eval('), false, 'no eval(');
   assert.equal(/function\s+layoutTree\(/.test(curSource) && /function\s+layoutTreeInternal\(/.test(curSource), true);
-  for (const name of ['ust1RowKey', 'ust1RowKeyWithFields', 'layoutTree', 'layoutTreeInternal']) {
+  for (const name of ['ust1RowKey', 'ust1RowKeyWithFields']) {
     assert.equal(extractFunctionSource(curSource, name), extractFunctionSource(baseSource, name), `${name} body unchanged`);
+  }
+  const PINNED_BODY_SHA256 = {
+    layoutTree: '741b37b290e6915c4a44284b57b65111b869cf38ce7200d7a1b39853a2762fe1',
+    layoutTreeInternal: 'a2461685ecf31bd6f25eddb596c23d326f2f4a6c8302fe5f1371dce985144cc2',
+  };
+  for (const [name, sha] of Object.entries(PINNED_BODY_SHA256)) {
+    assert.equal(createHash('sha256').update(extractFunctionSource(curSource, name), 'utf8').digest('hex'), sha, `${name} sha256 pin`);
   }
   assert.equal(fs.existsSync(path.join(REPO_ROOT, 'src/air-layout/engine.mjs')), true);
 });
