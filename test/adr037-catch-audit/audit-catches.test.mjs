@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
-import { maskNonCode, auditSource, auditFiles } from '../../tools/adr037-catch-audit/audit-catches.mjs';
+import { maskNonCode, auditSource, auditFiles, mainCli } from '../../tools/adr037-catch-audit/audit-catches.mjs';
 
 const BASE_SHA = 'ab8841a04ba8dea0a0abfa7f72010018c4ba61b2';
 const TOOL_URL = new URL('../../tools/adr037-catch-audit/audit-catches.mjs', import.meta.url);
@@ -47,9 +47,11 @@ test('CATCHAUDIT hygiene, BASE_SHA pin, exact exports and function arities', () 
   assert.equal(typeof maskNonCode, 'function');
   assert.equal(typeof auditSource, 'function');
   assert.equal(typeof auditFiles, 'function');
+  assert.equal(typeof mainCli, 'function');
   assert.equal(maskNonCode.length, 1);
   assert.equal(auditSource.length, 2);
   assert.equal(auditFiles.length, 2);
+  assert.equal(mainCli.length, 2);
 });
 
 test('maskNonCode preserves exact length and newline positions while blanking comments, strings and regex bodies', () => {
@@ -341,6 +343,10 @@ test('real repository smoke check: auditFiles on 5 known src files completes fas
   assert.equal(Array.isArray(report.warnings), true);
   assert.equal(Array.isArray(report.globalThisRefs), true);
   assert.equal(typeof report.byCode, 'object');
+  assert.equal(typeof report.blockViolationCount, 'number');
+  assert.ok(report.blockViolationCount <= report.violationCount);
+  assert.equal(report.uniqueBlocks.length, report.blockViolationCount);
+  assert.equal(report.allowedL0Count, report.allowedL0.length);
   assert.equal(report.violations.length, report.violationCount);
   assert.equal(Object.values(report.byCode).reduce((a, b) => a + b, 0), report.violationCount);
   for (const ref of report.globalThisRefs) {
@@ -348,4 +354,135 @@ test('real repository smoke check: auditFiles on 5 known src files completes fas
     assert.ok(Number.isInteger(ref.line) && ref.line >= 1);
     assert.ok(Number.isInteger(ref.column) && ref.column >= 1);
   }
+});
+
+test('blockId is stable per catch block and blockViolationCount aggregates unique violating blocks', (t) => {
+  const oneBad = auditSource('function f() {\n  try { a(); } catch { return null; }\n}\n', 'one.mjs');
+  assert.ok(oneBad.violationCount >= 2, `expected >=2 raw violations, got ${oneBad.violationCount}`);
+  assert.equal(oneBad.violations.every((v) => typeof v.blockId === 'string' && v.blockId.length > 0), true);
+  assert.equal(new Set(oneBad.violations.map((v) => v.blockId)).size, 1, 'all codes of one catch share blockId');
+  assert.equal(oneBad.blockViolationCount, 1);
+
+  const twoBadSrc = [
+    'function f() { try { a(); } catch { return null; } }',
+    'function g() {',
+    '  try { b(); } catch { cleanup(); }',
+    '}',
+  ].join('\n');
+  const twoBad = auditSource(twoBadSrc, 'two.mjs');
+  assert.equal(twoBad.blockViolationCount, 2);
+  assert.equal(new Set(twoBad.violations.map((v) => v.blockId)).size, 2, 'different catch blocks never share blockId');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'catch-audit-blocks-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(tmp, 'a.mjs'), 'try { a(); } catch { return null; }\n', 'utf8');
+  fs.writeFileSync(path.join(tmp, 'b.mjs'), 'try { a(); } catch { return null; }\ntry { b(); } catch (e) {}\n', 'utf8');
+  const agg = auditFiles(['b.mjs', 'a.mjs'], { rootDir: tmp });
+  assert.equal(agg.violationCount > agg.blockViolationCount, true);
+  assert.equal(agg.blockViolationCount, 3);
+  assert.equal(agg.uniqueBlocks.length, 3);
+  assert.equal(agg.pass, false);
+  assert.deepEqual(agg.uniqueBlocks.map((b) => b.blockId), [...new Set(agg.violations.map((v) => v.blockId))].sort());
+  for (const ub of agg.uniqueBlocks) {
+    assert.equal(typeof ub.file, 'string');
+    assert.ok(Number.isInteger(ub.line) && ub.line >= 1);
+    assert.equal(Array.isArray(ub.codes), true);
+    assert.deepEqual(ub.codes, [...new Set(ub.codes)].sort());
+    assert.equal(typeof ub.snippet, 'string');
+  }
+});
+
+test('strict L0 allow marker exempts only nearby well-formed markers and dedupes per block', () => {
+  const goodMarker = '// catch-audit-allow: L0-json-parse Public JSON helper returns null on syntax error per API contract';
+  const badTry = 'try { return JSON.parse(s); } catch { return null; }';
+
+  const adjacent = auditSource(`${goodMarker}\n${badTry}\n`, 'l0-adj.mjs');
+  assert.equal(adjacent.blockViolationCount, 0);
+  assert.equal(adjacent.violationCount, 0);
+  assert.deepEqual(adjacent.violations, []);
+  assert.equal(adjacent.allowedL0.length, 1);
+  assert.equal(adjacent.allowedL0[0].reason, 'L0-json-parse');
+  assert.equal(adjacent.allowedL0[0].note, 'Public JSON helper returns null on syntax error per API contract');
+  assert.equal(adjacent.allowedL0[0].line, 2);
+  assert.ok(Array.isArray(adjacent.allowedL0[0].codes) && adjacent.allowedL0[0].codes.length >= 2);
+
+  const threeAway = auditSource(`${goodMarker}\n// line 2\nconst pad = 1;\n${badTry}\n`, 'l0-3.mjs');
+  assert.equal(threeAway.allowedL0.length, 1);
+  assert.equal(threeAway.blockViolationCount, 0);
+
+  const sixAway = auditSource(`${goodMarker}\n// l2\n// l3\n// l4\n// l5\n// l6\n${badTry}\n`, 'l0-6.mjs');
+  assert.equal(sixAway.blockViolationCount, 1);
+  assert.equal(sixAway.allowedL0.length, 0);
+
+  const malformedCases = [
+    '// catch-audit-allow: L0-x short\n' + badTry,
+    '// catch-audit-allow: json-parse Public JSON helper returns null on syntax error per API contract\n' + badTry,
+    '// catch-audit-allow: L0-Json-Parse Public JSON helper returns null on syntax error per API contract\n' + badTry,
+    '// catch-audit-allow: L0-json-parse Public JSON helper returns null on syntax error per API contract\n// catch-audit-allow: L0-json-parse short\n' + badTry,
+  ];
+  for (const src of malformedCases) {
+    const res = auditSource(src, 'l0-bad.mjs');
+    assert.equal(res.blockViolationCount, 1, `malformed marker must not exempt: ${src.split('\n')[0]}`);
+    assert.equal(res.allowedL0.length, 0);
+  }
+
+  const multiMarkers = auditSource(
+    `${goodMarker}\n// catch-audit-allow: L0-other-reason Another sufficiently long explanation for this block\n${badTry}\n`,
+    'l0-multi.mjs',
+  );
+  assert.equal(multiMarkers.allowedL0.length, 1, 'deduped one entry per blockId');
+  assert.equal(multiMarkers.allowedL0[0].reason, 'L0-other-reason', 'closest valid marker within 3 lines wins');
+
+  const cleanWithMarker = auditSource(`${goodMarker}\ntry { a(); } catch (err) { throw err; }\n`, 'l0-clean.mjs');
+  assert.equal(cleanWithMarker.allowedL0.length, 0, 'clean catch has no violating codes to exempt');
+  assert.equal(cleanWithMarker.violationCount, 0);
+});
+
+test('mainCli gate exit code follows blockViolationCount, inventory exits 0, JSON report and top files use unique blocks', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'catch-audit-cli-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmp, 'src', 'dirty.mjs'),
+    'try { a(); } catch { return null; }\ntry { b(); } catch { return null; }\n',
+    'utf8',
+  );
+  fs.writeFileSync(path.join(tmp, 'src', 'clean.mjs'), 'try { a(); } catch (err) { throw err; }\n', 'utf8');
+
+  const out = [];
+  const io = { cwd: tmp, writeOut: (s) => out.push(s) };
+  assert.equal(mainCli(['--root', tmp], io), 1, 'dirty fixture fails gate');
+  const stdout = out.join('');
+  assert.match(stdout, /blockViolationCount=2 \(raw violations=\d+, filesScanned=2, allowedL0=0, globalThisRefs=\d+\)/);
+  assert.ok(stdout.includes('byCode:'));
+  assert.ok(stdout.includes('top 10 files by unique block count:'));
+  assert.ok(stdout.includes('2\tsrc/dirty.mjs'));
+
+  assert.equal(mainCli(['--root', tmp, '--inventory', '--json', 'out/report.json'], io), 0, 'inventory always exits 0');
+  const report = JSON.parse(fs.readFileSync(path.join(tmp, 'out', 'report.json'), 'utf8'));
+  assert.equal(report.blockViolationCount, 2);
+  assert.equal(report.uniqueBlocks.length, 2);
+  assert.equal(report.allowedL0Count, 0);
+  assert.deepEqual(report.allowedL0, []);
+  assert.equal(report.pass, false);
+
+  fs.writeFileSync(
+    path.join(tmp, 'src', 'dirty.mjs'),
+    '// catch-audit-allow: L0-json-parse Public JSON helper returns null on syntax error per API contract\ntry { a(); } catch { return null; }\n\n\n\ntry { b(); } catch { cleanup(); }\n',
+    'utf8',
+  );
+  assert.equal(mainCli(['--root', tmp], io), 1, 'remaining un-exempted block still fails gate');
+  assert.equal(mainCli(['--root', tmp, '--json', 'out/report2.json'], io), 1);
+  const report2 = JSON.parse(fs.readFileSync(path.join(tmp, 'out', 'report2.json'), 'utf8'));
+  assert.equal(report2.blockViolationCount, 1);
+  assert.equal(report2.allowedL0Count, 1);
+  assert.equal(report2.allowedL0[0].reason, 'L0-json-parse');
+  assert.equal(report2.violations.every((v) => v.blockId !== report2.allowedL0[0].blockId), true);
+
+  fs.writeFileSync(
+    path.join(tmp, 'src', 'dirty.mjs'),
+    '// catch-audit-allow: L0-json-parse Public JSON helper returns null on syntax error per API contract\ntry { a(); } catch { return null; }\n',
+    'utf8',
+  );
+  assert.equal(mainCli(['--root', tmp], io), 0, 'fully exempted fixture passes gate');
 });
