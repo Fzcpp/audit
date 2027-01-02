@@ -26,13 +26,17 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
 ]);
 
 const L0_ALLOW_RE = /^\s*\/\/\s*catch-audit-allow:\s*(L0-[a-z0-9-]+)\s+(\S.{5,160})$/;
+const L2_ALLOW_RE = /^\s*\/\/\s*catch-audit-allow:\s*(L2-[a-z0-9-]+)\s+(\S.{5,160})$/;
 
-function findL0AllowMarker(lines, tryLine) {
+function findTierAllowMarker(lines, tryLine) {
   for (let ln = tryLine - 1; ln >= tryLine - 3 && ln >= 1; ln -= 1) {
     const lineText = lines[ln - 1] || '';
     if (!lineText.includes('catch-audit-allow')) continue;
-    const m = L0_ALLOW_RE.exec(lineText);
-    return m ? { reason: m[1], note: m[2] } : null;
+    const m0 = L0_ALLOW_RE.exec(lineText);
+    if (m0) return { kind: 'L0', slug: m0[1], note: m0[2] };
+    const m2 = L2_ALLOW_RE.exec(lineText);
+    if (m2) return { kind: 'L2', slug: m2[1], note: m2[2] };
+    return null;
   }
   return null;
 }
@@ -489,6 +493,7 @@ export function auditSource(source, fileLabel) {
   const sourceLines = text.split(/\r?\n/);
   const violations = [];
   const allowedL0 = [];
+  const allowedL2 = [];
   const warnings = [];
   const globalThisRefs = [];
 
@@ -683,16 +688,18 @@ export function auditSource(source, fileLabel) {
       addWarning('CATCH_LOGS_AND_RETHROWS', 'catch logs to console and rethrows', catchKeywordStart);
     }
 
-    const marker = findL0AllowMarker(sourceLines, tryLc.line);
+    const marker = findTierAllowMarker(sourceLines, tryLc.line);
     if (marker && blockViolations.length > 0) {
-      allowedL0.push({
+      const allowedEntry = {
         blockId,
         file,
         line: tryLc.line,
-        reason: marker.reason,
+        reason: marker.slug,
         note: marker.note,
         codes: [...new Set(blockViolations.map((v) => v.code))].sort(),
-      });
+      };
+      if (marker.kind === 'L0') allowedL0.push(allowedEntry);
+      else if (marker.kind === 'L2') allowedL2.push(allowedEntry);
     } else {
       violations.push(...blockViolations);
     }
@@ -700,6 +707,7 @@ export function auditSource(source, fileLabel) {
 
   violations.sort(sortByPosition);
   allowedL0.sort((a, b) => (a.blockId < b.blockId ? -1 : a.blockId > b.blockId ? 1 : 0));
+  allowedL2.sort((a, b) => (a.blockId < b.blockId ? -1 : a.blockId > b.blockId ? 1 : 0));
   warnings.sort(sortByPosition);
   globalThisRefs.sort((a, b) => a.line - b.line || a.column - b.column);
 
@@ -708,14 +716,20 @@ export function auditSource(source, fileLabel) {
   const sortedByCode = {};
   for (const key of Object.keys(byCode).sort()) sortedByCode[key] = byCode[key];
 
+  const blockViolationCount = new Set(violations.map((v) => v.blockId)).size;
+
   return {
     file,
     violationCount: violations.length,
-    blockViolationCount: new Set(violations.map((v) => v.blockId)).size,
+    blockViolationCount,
     warningCount: warnings.length,
     byCode: sortedByCode,
     violations,
     allowedL0,
+    allowedL0Count: allowedL0.length,
+    allowedL2,
+    allowedL2Count: allowedL2.length,
+    pass: blockViolationCount === 0,
     warnings,
     globalThisRefs,
   };
@@ -752,6 +766,7 @@ export function auditFiles(files, options) {
 
   const violations = [];
   const allowedL0 = [];
+  const allowedL2 = [];
   const warnings = [];
   const globalThisRefs = [];
   let filesScanned = 0;
@@ -767,6 +782,7 @@ export function auditFiles(files, options) {
     const res = auditSource(source, fileLabel);
     violations.push(...res.violations);
     allowedL0.push(...res.allowedL0);
+    allowedL2.push(...res.allowedL2);
     warnings.push(...res.warnings);
     for (const ref of res.globalThisRefs) {
       globalThisRefs.push({ file: fileLabel, line: ref.line, column: ref.column });
@@ -775,6 +791,7 @@ export function auditFiles(files, options) {
 
   violations.sort(sortByPosition);
   allowedL0.sort((a, b) => (a.blockId < b.blockId ? -1 : a.blockId > b.blockId ? 1 : 0));
+  allowedL2.sort((a, b) => (a.blockId < b.blockId ? -1 : a.blockId > b.blockId ? 1 : 0));
   warnings.sort(sortByPosition);
   globalThisRefs.sort(sortByPosition);
 
@@ -810,6 +827,8 @@ export function auditFiles(files, options) {
     uniqueBlocks,
     allowedL0,
     allowedL0Count: allowedL0.length,
+    allowedL2,
+    allowedL2Count: allowedL2.length,
     pass: uniqueBlocks.length === 0,
     warningCount: warnings.length,
     byCode: sortedByCode,
@@ -865,6 +884,8 @@ export function mainCli(argv, io) {
     uniqueBlocks: result.uniqueBlocks,
     allowedL0: result.allowedL0,
     allowedL0Count: result.allowedL0Count,
+    allowedL2: result.allowedL2,
+    allowedL2Count: result.allowedL2Count,
     pass: result.pass,
     warningCount: result.warningCount,
     byCode: result.byCode,
@@ -879,7 +900,7 @@ export function mainCli(argv, io) {
     `[catch-audit] mode=${inventory ? 'inventory' : 'gate'} scope=${scope} `
     + `blockViolationCount=${result.blockViolationCount} (raw violations=${result.violationCount}, `
     + `filesScanned=${result.filesScanned}, allowedL0=${result.allowedL0Count}, `
-    + `globalThisRefs=${result.globalThisRefs.length}) warningCount=${result.warningCount}\n`,
+    + `allowedL2=${result.allowedL2Count}, globalThisRefs=${result.globalThisRefs.length}) warningCount=${result.warningCount}\n`,
   );
   writeOut(`byCode: ${byCodeText}\n`);
 

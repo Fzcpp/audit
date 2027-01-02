@@ -453,7 +453,7 @@ test('mainCli gate exit code follows blockViolationCount, inventory exits 0, JSO
   const io = { cwd: tmp, writeOut: (s) => out.push(s) };
   assert.equal(mainCli(['--root', tmp], io), 1, 'dirty fixture fails gate');
   const stdout = out.join('');
-  assert.match(stdout, /blockViolationCount=2 \(raw violations=\d+, filesScanned=2, allowedL0=0, globalThisRefs=\d+\)/);
+  assert.match(stdout, /blockViolationCount=2 \(raw violations=\d+, filesScanned=2, allowedL0=0, allowedL2=0, globalThisRefs=\d+\)/);
   assert.ok(stdout.includes('byCode:'));
   assert.ok(stdout.includes('top 10 files by unique block count:'));
   assert.ok(stdout.includes('2\tsrc/dirty.mjs'));
@@ -464,6 +464,8 @@ test('mainCli gate exit code follows blockViolationCount, inventory exits 0, JSO
   assert.equal(report.uniqueBlocks.length, 2);
   assert.equal(report.allowedL0Count, 0);
   assert.deepEqual(report.allowedL0, []);
+  assert.equal(report.allowedL2Count, 0);
+  assert.deepEqual(report.allowedL2, []);
   assert.equal(report.pass, false);
 
   fs.writeFileSync(
@@ -485,4 +487,164 @@ test('mainCli gate exit code follows blockViolationCount, inventory exits 0, JSO
     'utf8',
   );
   assert.equal(mainCli(['--root', tmp], io), 0, 'fully exempted fixture passes gate');
+});
+
+test('L2 explicit callback allow marker exempts only its block into separate allowedL2 accounting', (t) => {
+  const l2Marker = '// catch-audit-allow: L2-explicit-callback caller onError handles listener errors';
+  const l2Src = `${l2Marker}\ntry { cb(); } catch (err) { onError(err); }\n`;
+
+  const res = auditSource(l2Src, 'l2-ok.mjs');
+  assert.equal(res.blockViolationCount, 0);
+  assert.equal(res.allowedL0Count, 0);
+  assert.deepEqual(res.allowedL0, []);
+  assert.equal(res.allowedL2Count, 1);
+  assert.equal(res.allowedL2.length, 1);
+  assert.equal(res.violations.length, 0);
+  assert.equal(res.violationCount, 0);
+  assert.equal(res.pass, true);
+  assert.equal(res.allowedL2[0].reason, 'L2-explicit-callback');
+  assert.equal(res.allowedL2[0].note, 'caller onError handles listener errors');
+  assert.equal(res.allowedL2[0].line, 2);
+  assert.equal(res.allowedL2[0].file, 'l2-ok.mjs');
+  assert.equal(typeof res.allowedL2[0].blockId, 'string');
+  assert.ok(Array.isArray(res.allowedL2[0].codes) && res.allowedL2[0].codes.includes('NO_THROW_IN_CATCH'));
+  assert.equal(Object.prototype.hasOwnProperty.call(res.allowedL2[0], 'slug'), false);
+
+  const mixedSrc = [
+    '// catch-audit-allow: L2-explicit-callback caller onError handles listener errors',
+    'try { cb2(); } catch (err) { onError(err); }',
+    '',
+    '',
+    '// catch-audit-allow: L0-json-parse Public JSON helper returns null on syntax error per API contract',
+    'try { JSON.parse(s); } catch { return null; }',
+  ].join('\n');
+  const mixed = auditSource(mixedSrc, 'mixed.mjs');
+  assert.equal(mixed.blockViolationCount, 0);
+  assert.equal(mixed.allowedL0Count, 1);
+  assert.equal(mixed.allowedL2Count, 1);
+  assert.equal(mixed.allowedL0[0].reason, 'L0-json-parse');
+  assert.equal(mixed.allowedL2[0].reason, 'L2-explicit-callback');
+  assert.deepEqual(
+    mixed.allowedL2.map((e) => e.blockId),
+    [...mixed.allowedL2.map((e) => e.blockId)].sort(),
+    'allowedL2 is sorted by blockId asc',
+  );
+  assert.notEqual(mixed.allowedL2[0].blockId, mixed.allowedL0[0].blockId);
+
+  const cleanWithL2 = auditSource(`${l2Marker}\ntry { cb(); } catch (err) { onError(err); throw err; }\n`, 'l2-clean.mjs');
+  assert.equal(cleanWithL2.allowedL2Count, 0, 'clean catch has no violating codes to exempt');
+  assert.equal(cleanWithL2.violationCount, 0);
+
+  const threeAway = auditSource(`${l2Marker}\n// pad 1\nconst pad = 1;\ntry { cb(); } catch (err) { onError(err); }\n`, 'l2-3.mjs');
+  assert.equal(threeAway.allowedL2Count, 1);
+  assert.equal(threeAway.blockViolationCount, 0);
+
+  const fourAway = auditSource(`${l2Marker}\n// p1\n// p2\nconst pad = 1;\ntry { cb(); } catch (err) { onError(err); }\n`, 'l2-4.mjs');
+  assert.equal(fourAway.allowedL2Count, 0);
+  assert.equal(fourAway.blockViolationCount, 1);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'catch-audit-l2-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(tmp, 'b.mjs'), `${l2Marker}\ntry { cb(); } catch (err) { onError(err); }\n`, 'utf8');
+  fs.writeFileSync(path.join(tmp, 'a.mjs'), `${l2Marker}\ntry { cb(); } catch (err) { onError(err); }\n`, 'utf8');
+  const agg = auditFiles(['b.mjs', 'a.mjs'], { rootDir: tmp });
+  assert.equal(agg.allowedL2Count, 2);
+  assert.equal(agg.allowedL2.length, 2);
+  assert.equal(agg.allowedL0Count, 0);
+  assert.equal(agg.blockViolationCount, 0);
+  assert.equal(agg.violationCount, 0);
+  assert.equal(agg.pass, true);
+  assert.deepEqual(agg.allowedL2.map((e) => e.file), ['a.mjs', 'b.mjs']);
+});
+
+test('malformed L2 markers and strict nearest catch-audit-allow line never exempt', () => {
+  const badTry = 'try { cb(); } catch (err) { onError(err); }';
+  const malformedMarkers = [
+    '// catch-audit-allow: L2-explicit-callback ok',
+    '// catch-audit-allow: L2-explicit-callback 12345',
+    '// catch-audit-allow: L2-Explicit caller onError handles listener errors',
+    '// catch-audit-allow: L2-explicit-callback',
+    '// catch-audit-allow: L1-explicit-callback caller onError handles listener errors',
+  ];
+  for (const marker of malformedMarkers) {
+    const res = auditSource(`${marker}\n${badTry}\n`, 'l2-bad.mjs');
+    assert.equal(res.blockViolationCount, 1, `malformed L2 marker must not exempt: ${marker}`);
+    assert.equal(res.allowedL2Count, 0);
+    assert.deepEqual(res.allowedL2, []);
+    assert.equal(res.allowedL0Count, 0);
+    assert.equal(res.pass, false);
+  }
+
+  const validL0AtMinus2 = [
+    '// catch-audit-allow: L0-json-parse Public JSON helper returns null on syntax error per API contract',
+    '// catch-audit-allow: L2-bad x',
+    badTry,
+  ].join('\n');
+  const blockedL0 = auditSource(validL0AtMinus2, 'l2-block-l0.mjs');
+  assert.equal(blockedL0.blockViolationCount, 1, 'closer malformed L2 line blocks older valid L0 marker');
+  assert.equal(blockedL0.allowedL0Count, 0);
+  assert.equal(blockedL0.allowedL2Count, 0);
+
+  const validL2BlockedByInvalidL0 = [
+    '// catch-audit-allow: L2-explicit-callback caller onError handles listener errors',
+    '// catch-audit-allow: L0-bad x',
+    badTry,
+  ].join('\n');
+  const blockedL2 = auditSource(validL2BlockedByInvalidL0, 'l0-block-l2.mjs');
+  assert.equal(blockedL2.blockViolationCount, 1, 'closer malformed L0 line blocks older valid L2 marker');
+  assert.equal(blockedL2.allowedL0Count, 0);
+  assert.equal(blockedL2.allowedL2Count, 0);
+});
+
+test('L2 exempted block still reports globalThis references and never mixes into allowedL0', () => {
+  const src = [
+    '// catch-audit-allow: L2-explicit-callback globalThis listener callback routes errors via caller hook',
+    'try { globalThis.cb(); } catch (err) { globalThis.onError(err); }',
+  ].join('\n');
+  const res = auditSource(src, 'l2-gt.mjs');
+  assert.equal(res.blockViolationCount, 0);
+  assert.equal(res.violations.length, 0);
+  assert.equal(res.allowedL0Count, 0);
+  assert.equal(res.allowedL2Count, 1);
+  assert.equal(res.pass, true);
+  assert.equal(res.globalThisRefs.length, 2, 'globalThisRefs are still counted on exempted L2 blocks');
+  assert.deepEqual(res.globalThisRefs, [{ line: 2, column: 7 }, { line: 2, column: 40 }]);
+});
+
+test('mainCli gate exit code and JSON report handle allowedL2 separately from allowedL0', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'catch-audit-l2-cli-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+  const fixturePath = path.join(tmp, 'src', 'listener.mjs');
+  const l2Only = '// catch-audit-allow: L2-explicit-callback caller onError handles listener errors\ntry { cb(); } catch (err) { onError(err); }\n';
+
+  fs.writeFileSync(fixturePath, l2Only, 'utf8');
+  const out = [];
+  const io = { cwd: tmp, writeOut: (s) => out.push(s) };
+
+  assert.equal(mainCli(['--root', tmp, '--json', 'out/l2-report.json'], io), 0, 'only valid L2 block passes gate');
+  const stdout = out.join('');
+  assert.match(stdout, /blockViolationCount=0 \(raw violations=0, filesScanned=1, allowedL0=0, allowedL2=1, globalThisRefs=0\)/);
+  const report = JSON.parse(fs.readFileSync(path.join(tmp, 'out', 'l2-report.json'), 'utf8'));
+  assert.equal(report.blockViolationCount, 0);
+  assert.equal(report.pass, true);
+  assert.equal(report.allowedL0Count, 0);
+  assert.deepEqual(report.allowedL0, []);
+  assert.equal(report.allowedL2Count, 1);
+  assert.equal(report.allowedL2.length, 1);
+  assert.equal(report.allowedL2[0].reason, 'L2-explicit-callback');
+  assert.deepEqual(report.violations, []);
+
+  fs.writeFileSync(fixturePath, `${l2Only}\n\n\n\ntry { other(); } catch { return null; }\n`, 'utf8');
+  assert.equal(mainCli(['--root', tmp, '--json', 'out/l2-mixed-report.json'], io), 1, 'unexempted block alongside L2 block fails gate');
+  const mixedReport = JSON.parse(fs.readFileSync(path.join(tmp, 'out', 'l2-mixed-report.json'), 'utf8'));
+  assert.equal(mixedReport.blockViolationCount, 1);
+  assert.equal(mixedReport.allowedL2Count, 1);
+  assert.equal(mixedReport.allowedL0Count, 0);
+  assert.equal(mixedReport.pass, false);
+  assert.equal(mixedReport.violations.every((v) => v.blockId !== mixedReport.allowedL2[0].blockId), true);
+  assert.equal(mainCli(['--root', tmp, '--inventory'], io), 0, 'inventory mode exits 0 even with unexempted blocks');
+
+  fs.writeFileSync(fixturePath, '// catch-audit-allow: L2-explicit-callback bad\ntry { cb(); } catch (err) { onError(err); }\n', 'utf8');
+  assert.equal(mainCli(['--root', tmp], io), 1, 'malformed L2 marker fails gate');
 });
