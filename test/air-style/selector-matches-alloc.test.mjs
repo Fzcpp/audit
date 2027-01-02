@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  SelectorError,
   getAttribute,
   getClassName,
   matchPseudoElementSelector,
@@ -326,19 +327,18 @@ test(':has() sibling and descendant anchors select the same candidate sets', () 
   }
 });
 
-test('malformed ASTs and hostile shapes fail closed without throwing', () => {
+test('malformed selector text and hostile shapes throw typed errors; non-selector AST shapes stay non-matching', () => {
   const node = el('li', { className: 'item' });
-  const malformed = [
+  const nonMatchingShapes = [
     null,
     undefined,
     42,
-    'not-a-valid[',
     { kind: 'list', selectors: 'nope' },
     { kind: 'list', selectors: [null, 5, { kind: 'complex', parts: 'x' }] },
     { kind: 'complex', parts: [null], combinators: [] },
     { kind: 'other' },
   ];
-  for (const ast of malformed) {
+  for (const ast of nonMatchingShapes) {
     const res = matchSelector(ast, node);
     assert.equal(res.matched, false);
     assert.deepEqual(res.specificity, [0, 0, 0]);
@@ -346,10 +346,27 @@ test('malformed ASTs and hostile shapes fail closed without throwing', () => {
     assert.equal(matchSelectorAst(ast, node), false);
     assert.equal(matchPseudoElementSelector(ast, node, '::before').matched, false);
   }
+  const invalidTextChecks = [
+    (s) => matchSelector(s, node),
+    (s) => matchSelectorBoolean(s, node),
+    (s) => matchSelectorAst(s, node),
+    (s) => matchPseudoElementSelector(s, node, '::before'),
+  ];
+  for (const check of invalidTextChecks) {
+    assert.throws(
+      () => check('not-a-valid['),
+      (err) => err instanceof SelectorError && err.code === 'SELECTOR_INVALID' && err.selector === 'not-a-valid[',
+    );
+  }
   const compoundNoSimples = { kind: 'compound', simples: [], specificity: [0, 0, 0] };
   assert.equal(matchSelectorBoolean(compoundNoSimples, node), true);
   assert.deepEqual(matchSelector(compoundNoSimples, node), { matched: true, specificity: [0, 0, 0] });
-  const throwing = { kind: 'list', get selectors() { throw new Error('boom'); } };
-  assert.equal(matchSelector(throwing, node).matched, false);
-  assert.equal(matchSelectorBoolean(throwing, node), false);
+  const boom = new Error('boom');
+  const throwing = { kind: 'list', get selectors() { throw boom; } };
+  for (const check of invalidTextChecks) {
+    assert.throws(
+      () => check(throwing),
+      (err) => err instanceof SelectorError && err.code === 'SELECTOR_HOST_FAULT' && err.cause === boom,
+    );
+  }
 });

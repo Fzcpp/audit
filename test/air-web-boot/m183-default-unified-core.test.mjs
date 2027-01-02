@@ -12,7 +12,6 @@ import { brotliDecompressSync } from 'node:zlib';
 import { createAirGameBoot } from '../../src/air-web-boot/boot.mjs';
 import {
   resolveCoreWasmUrl,
-  resolveCoreWasmUrlCandidates,
 } from '../../src/air-web-boot/resources.mjs';
 import { AIR_WEB_BOOT_ERROR as CODES, isAirWebBootError } from '../../src/air-web-boot/errors.mjs';
 import { AirFontShaper } from '../../src/air-font/font-shaper.mjs';
@@ -118,7 +117,44 @@ test('M183 default real-assembly boot fetches ABI v5 dist core and wires layout/
   }
 });
 
-test('M183 default boot falls back to audit_core.wasm.br after a plain 404 (fail-closed br path)', async () => {
+test('M183 default boot fails closed on plain 404 without fetching .wasm.br; explicit brotli format loads .wasm.br', async () => {
+  clearDefaultLayoutWasmExports();
+  const failCalls = [];
+  let failBoot;
+  try {
+    failBoot = createAirGameBoot({
+      env: createFakeEnv({ gl: createMockGL2({}) }).env,
+      baseUrl: BASE,
+      fetchBytes: (url) => {
+        failCalls.push(String(url));
+        if (url === CORE_BR_URL) return Promise.resolve(CORE_BR_BYTES);
+        return Promise.reject(new Error(`404 ${url}`));
+      },
+      options: {
+        html: BOX_HTML,
+        precompiledRules: RULES_BYTES,
+        keyframes: [],
+        fontAsset: m183FontAssetBytes(),
+        fontAssetFamily: 'TestSans',
+        decompressBrotli: (bytes) => new Uint8Array(brotliDecompressSync(Buffer.from(bytes))),
+      },
+    });
+    await assert.rejects(failBoot.init(), (err) => {
+      assert.equal(isAirWebBootError(err), true);
+      assert.equal(err.code, CODES.CORE_WASM_FETCH_FAILED);
+      assert.ok(err.cause, 'plain fetch failure cause is preserved');
+      assert.equal(err.cause.code, CODES.WASM_FETCH_FAILED);
+      assert.match(err.cause.message, /404/);
+      return true;
+    });
+    assert.deepEqual(failCalls, [CORE_URL], 'only the plain canonical URL is requested; .wasm.br is never fetched');
+    assert.equal(failBoot.state, 'failed');
+    assert.equal(failBoot.core, null);
+  } finally {
+    if (failBoot) failBoot.dispose();
+    restoreDefaultLayoutWasm();
+  }
+
   clearDefaultLayoutWasmExports();
   const calls = [];
   const gl = createMockGL2({});
@@ -139,12 +175,13 @@ test('M183 default boot falls back to audit_core.wasm.br after a plain 404 (fail
         keyframes: [],
         fontAsset: m183FontAssetBytes(),
         fontAssetFamily: 'TestSans',
+        wasmBr: true,
         decompressBrotli: (bytes) => new Uint8Array(brotliDecompressSync(Buffer.from(bytes))),
       },
     });
     await boot.init();
     assert.equal(boot.core.capabilities, 0x7ffffffe);
-    assert.deepEqual(calls.slice(0, 2), [CORE_URL, CORE_BR_URL], 'plain candidate probed first, then the .wasm.br twin');
+    assert.deepEqual(calls, [CORE_BR_URL], 'explicit wasmBr format fetches only the .wasm.br URL');
     const diag = boot.getDiagnostics().core;
     assert.equal(diag.enabled, true);
     assert.equal(diag.source, 'br');
@@ -183,7 +220,7 @@ test('M183 default boot fails closed CORE_WASM_FETCH_FAILED when no core candida
     assert.equal(boot.state, 'failed');
     assert.equal(boot.core, null);
     assert.equal(boot.runtimeHandle, null);
-    assert.deepEqual(calls, resolveCoreWasmUrlCandidates(BASE), 'all default core candidates probed');
+    assert.deepEqual(calls, [CORE_URL], 'only the canonical default core URL is requested');
     assert.equal(calls.some((url) => url.includes('audit_layout_kernel')), false, 'no standalone layout kernel fetch on the default path');
   } finally {
     if (boot) boot.dispose();

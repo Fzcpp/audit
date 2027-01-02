@@ -225,13 +225,15 @@ test('M129 URL opt-in fetches plain dist audit_core.wasm and exposes the validat
   assert.equal(boot.getDiagnostics().core.enabled, true, 'post-dispose diagnostics still report the load');
 });
 
-test('M129 URL opt-in falls back to .wasm.br after a plain 404 (M109 path)', async () => {
+test('M129 plain URL 404 fails closed without fetching .wasm.br; explicit brotli format loads .wasm.br', async () => {
   const compressed = new Uint8Array(brotli(CORE_V5_BYTES));
-  const stub2 = createStubAssemblyFactory();
-  const loader = coreLoaderStub();
-  const boot2 = createAirGameBoot({
+  const plainCalls = [];
+  const stubPlain = createStubAssemblyFactory();
+  const plainLoader = coreLoaderStub();
+  const bootPlain = createAirGameBoot({
     env: createFakeEnv().env,
     fetchBytes: (url) => {
+      plainCalls.push(String(url));
       if (url === CORE_BR) return Promise.resolve(compressed);
       return Promise.reject(new Error(`404 ${url}`));
     },
@@ -239,20 +241,57 @@ test('M129 URL opt-in falls back to .wasm.br after a plain 404 (M109 path)', asy
       html: SIMPLE_HTML,
       coreWasmUrl: CORE_PLAIN,
       decompressBrotli: zlibDecompress,
-      deps: { createAssembly: stub2, loadCoreWasm: loader },
+      deps: { createAssembly: stubPlain, loadCoreWasm: plainLoader },
     },
   });
   try {
-    await boot2.init();
-    assert.equal(loader.getCalls(), 1);
-    assert.equal(boot2.core.capabilities, CAPS_V5);
-    const diag = boot2.getDiagnostics().core;
-    assert.equal(diag.source, 'br');
-    assert.equal(diag.url, CORE_BR);
-    assert.equal(diag.compressedBytes, compressed.byteLength);
-    assert.equal(diag.decompressedBytes, CORE_V5_BYTES.byteLength);
+    await assert.rejects(bootPlain.init(), (err) => {
+      assert.equal(isAirWebBootError(err), true);
+      assert.equal(err.code, CODES.CORE_WASM_FETCH_FAILED);
+      assert.ok(err.cause, 'plain fetch failure cause is preserved');
+      assert.equal(err.cause.code, CODES.WASM_FETCH_FAILED);
+      assert.match(err.cause.message, /404/);
+      return true;
+    });
+    assert.deepEqual(plainCalls, [CORE_PLAIN], 'only the plain URL is requested; .wasm.br is never fetched');
+    assert.equal(plainLoader.getCalls(), 0, 'core loader never runs after fetch failure');
+    assert.equal(bootPlain.state, 'failed');
+    assert.equal(bootPlain.core, null);
   } finally {
-    boot2.dispose();
+    bootPlain.dispose();
+  }
+
+  for (const brOptions of [{ coreWasmUrl: CORE_BR }, { coreWasmUrl: CORE_PLAIN, wasmBr: true }]) {
+    const brCalls = [];
+    const stubBr = createStubAssemblyFactory();
+    const brLoader = coreLoaderStub();
+    const bootBr = createAirGameBoot({
+      env: createFakeEnv().env,
+      fetchBytes: (url) => {
+        brCalls.push(String(url));
+        if (url === CORE_BR) return Promise.resolve(compressed);
+        return Promise.reject(new Error(`404 ${url}`));
+      },
+      options: {
+        html: SIMPLE_HTML,
+        decompressBrotli: zlibDecompress,
+        ...brOptions,
+        deps: { createAssembly: stubBr, loadCoreWasm: brLoader },
+      },
+    });
+    try {
+      await bootBr.init();
+      assert.equal(brLoader.getCalls(), 1);
+      assert.deepEqual(brCalls, [CORE_BR], 'explicit brotli format fetches only .wasm.br');
+      assert.equal(bootBr.core.capabilities, CAPS_V5);
+      const diag = bootBr.getDiagnostics().core;
+      assert.equal(diag.source, 'br');
+      assert.equal(diag.url, CORE_BR);
+      assert.equal(diag.compressedBytes, compressed.byteLength);
+      assert.equal(diag.decompressedBytes, CORE_V5_BYTES.byteLength);
+    } finally {
+      bootBr.dispose();
+    }
   }
 });
 
