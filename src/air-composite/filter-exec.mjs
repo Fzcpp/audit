@@ -272,15 +272,21 @@ function enumOf(gl, key) {
   return readEnumDirectly(gl, key);
 }
 
-function callIf(gl, method) {
-  if (!gl || typeof gl[method] !== 'function') return undefined;
+function callIf(gl, method, a, b, c, d, e, f, g, h) {
+  if (!gl) return undefined;
+  const fn = gl[method];
+  if (typeof fn !== 'function') return undefined;
   switch (arguments.length) {
-    case 2: return gl[method]();
-    case 3: return gl[method](arguments[2]);
-    case 4: return gl[method](arguments[2], arguments[3]);
-    case 5: return gl[method](arguments[2], arguments[3], arguments[4]);
-    case 6: return gl[method](arguments[2], arguments[3], arguments[4], arguments[5]);
-    default: return gl[method](...Array.prototype.slice.call(arguments, 2));
+    case 2: return fn.call(gl);
+    case 3: return fn.call(gl, a);
+    case 4: return fn.call(gl, a, b);
+    case 5: return fn.call(gl, a, b, c);
+    case 6: return fn.call(gl, a, b, c, d);
+    case 7: return fn.call(gl, a, b, c, d, e);
+    case 8: return fn.call(gl, a, b, c, d, e, f);
+    case 9: return fn.call(gl, a, b, c, d, e, f, g);
+    case 10: return fn.call(gl, a, b, c, d, e, f, g, h);
+    default: return fn.apply(gl, Array.prototype.slice.call(arguments, 2));
   }
 }
 
@@ -2000,6 +2006,12 @@ function makeUniformSetter(gl) {
   const cache = new WeakMap();
   const m3Scratch = new Float32Array(9);
   const hasGetUniformLocation = typeof gl.getUniformLocation === 'function';
+  const hasU1i = typeof gl.uniform1i === 'function';
+  const hasU1f = typeof gl.uniform1f === 'function';
+  const hasU2f = typeof gl.uniform2f === 'function';
+  const hasU4f = typeof gl.uniform4f === 'function';
+  const hasU1fv = typeof gl.uniform1fv === 'function';
+  const hasUM3fv = typeof gl.uniformMatrix3fv === 'function';
   let lastProgram = null;
   let lastMap = null;
   const loc = (program, name) => {
@@ -2023,14 +2035,14 @@ function makeUniformSetter(gl) {
   };
   return {
     loc,
-    i1(program, name, v) { const l = loc(program, name); if (l !== null && l !== undefined && typeof gl.uniform1i === 'function') gl.uniform1i(l, v); },
-    f1(program, name, v) { const l = loc(program, name); if (l !== null && l !== undefined && typeof gl.uniform1f === 'function') gl.uniform1f(l, v); },
-    f2(program, name, x, y) { const l = loc(program, name); if (l !== null && l !== undefined && typeof gl.uniform2f === 'function') gl.uniform2f(l, x, y); },
-    f4(program, name, v) { const l = loc(program, name); if (l !== null && l !== undefined && typeof gl.uniform4f === 'function') gl.uniform4f(l, v[0], v[1], v[2], v[3]); },
-    fv1(program, name, v) { const l = loc(program, name); if (l !== null && l !== undefined && typeof gl.uniform1fv === 'function') gl.uniform1fv(l, v); },
+    i1(program, name, v) { const l = loc(program, name); if (l !== null && l !== undefined && hasU1i) gl.uniform1i(l, v); },
+    f1(program, name, v) { const l = loc(program, name); if (l !== null && l !== undefined && hasU1f) gl.uniform1f(l, v); },
+    f2(program, name, x, y) { const l = loc(program, name); if (l !== null && l !== undefined && hasU2f) gl.uniform2f(l, x, y); },
+    f4(program, name, v) { const l = loc(program, name); if (l !== null && l !== undefined && hasU4f) gl.uniform4f(l, v[0], v[1], v[2], v[3]); },
+    fv1(program, name, v) { const l = loc(program, name); if (l !== null && l !== undefined && hasU1fv) gl.uniform1fv(l, v); },
     m3(program, name, v) {
       const l = loc(program, name);
-      if (l === null || l === undefined || typeof gl.uniformMatrix3fv !== 'function') return;
+      if (l === null || l === undefined || !hasUM3fv) return;
       let data = v;
       if (!(v instanceof Float32Array)) {
         if (v && v.length === 9) {
@@ -2240,15 +2252,14 @@ function getEllipticalGroupLayerProgram(gl) {
   return program;
 }
 
-function windowUvClampFor(contentTarget, region) {
+function windowUvClampFor(contentTarget, region, out) {
   const w = Math.max(1, region[2]);
   const h = Math.max(1, region[3]);
-  return [
-    (contentTarget[0] - region[0]) / w,
-    1 - (contentTarget[1] + contentTarget[3] - region[1]) / h,
-    (contentTarget[0] + contentTarget[2] - region[0]) / w,
-    1 - (contentTarget[1] - region[1]) / h,
-  ];
+  out[0] = (contentTarget[0] - region[0]) / w;
+  out[1] = 1 - (contentTarget[1] + contentTarget[3] - region[1]) / h;
+  out[2] = (contentTarget[0] + contentTarget[2] - region[0]) / w;
+  out[3] = 1 - (contentTarget[1] - region[1]) / h;
+  return out;
 }
 
 // M649: dual-kawase step plans are a pure function of (blurPx, levels,
@@ -2257,7 +2268,6 @@ function windowUvClampFor(contentTarget, region) {
 // read-only upload scratch for the per-pass uv/texel uniforms.
 const DUAL_KAWASE_PLAN_CACHE = new Map();
 const DUAL_KAWASE_PLAN_CACHE_MAX = 64;
-const BLUR_UV_SCRATCH = new Float64Array(4);
 const BLUR_TEXEL_SCRATCH = new Float64Array(2);
 const GAUSSIAN_STEP_H = [1, 0];
 const GAUSSIAN_STEP_V = [0, 1];
@@ -2324,15 +2334,20 @@ function runBlurChain(gl, programs, setU, acquireTracked, releaseTracked, state,
   const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
   const textureTarget = enumOf(gl, 'TEXTURE_2D');
   const texture0 = enumOf(gl, 'TEXTURE0');
+  const scissorTestEnum = enumOf(gl, 'SCISSOR_TEST');
+  const stencilTestEnum = enumOf(gl, 'STENCIL_TEST');
+  const depthTestEnum = enumOf(gl, 'DEPTH_TEST');
+  const blendEnum = enumOf(gl, 'BLEND');
+  const triStripEnum = enumOf(gl, 'TRIANGLE_STRIP');
   const drawTo = (key, dstW, dstH, srcTex, uvRect, uvClamp, texelSize, offset, weights, radius, step) => {
     const dst = acquireTracked(dstW, dstH);
     const program = programs[key];
     callIf(gl, 'bindFramebuffer', drawTarget, dst.framebuffer);
     callIf(gl, 'viewport', 0, 0, dstW, dstH);
-    callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
-    callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
-    callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
-    callIf(gl, 'disable', enumOf(gl, 'BLEND'));
+    callIf(gl, 'disable', scissorTestEnum);
+    callIf(gl, 'disable', stencilTestEnum);
+    callIf(gl, 'disable', depthTestEnum);
+    callIf(gl, 'disable', blendEnum);
     callIf(gl, 'useProgram', program);
     callIf(gl, 'activeTexture', texture0);
     callIf(gl, 'bindTexture', textureTarget, srcTex);
@@ -2346,7 +2361,7 @@ function runBlurChain(gl, programs, setU, acquireTracked, releaseTracked, state,
       setU.i1(program, 'u_radius', radius);
       setU.f2(program, 'u_step', step[0], step[1]);
     }
-    callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
+    callIf(gl, 'drawArrays', triStripEnum, 0, 4);
     state.drawCalls += 1;
     draws += 1;
     passCount += 1;
@@ -2365,19 +2380,7 @@ function runBlurChain(gl, programs, setU, acquireTracked, releaseTracked, state,
     working.logicalH = dstH;
     if (earlyRelease && consumed) releaseTracked(consumed);
   };
-  const uvScratch = BLUR_UV_SCRATCH;
-  const copyUvRect = (src) => {
-    uvScratch[0] = src[0];
-    uvScratch[1] = src[1];
-    uvScratch[2] = src[2];
-    uvScratch[3] = src[3];
-    return uvScratch;
-  };
-  const currentTexelSize = () => {
-    BLUR_TEXEL_SCRATCH[0] = 1 / Math.max(1, working.logicalW);
-    BLUR_TEXEL_SCRATCH[1] = 1 / Math.max(1, working.logicalH);
-    return BLUR_TEXEL_SCRATCH;
-  };
+  const texelScratch = BLUR_TEXEL_SCRATCH;
   if (algorithm === 'gaussian') {
     const sigma = blurPx / 2;
     const radiusCap = Math.min(64, Math.ceil(sigma * 3));
@@ -2387,16 +2390,18 @@ function runBlurChain(gl, programs, setU, acquireTracked, releaseTracked, state,
       const key = GAUSSIAN_PASS_KEYS[gi];
       const dstW = working.logicalW;
       const dstH = working.logicalH;
+      texelScratch[0] = 1 / Math.max(1, dstW);
+      texelScratch[1] = 1 / Math.max(1, dstH);
       const dst = drawTo(
-        key, dstW, dstH, working.texture, copyUvRect(working.uvRect), windowUvClamp, currentTexelSize(), undefined,
-        weightsUpload, kernelRadius, key === 'gaussianH' ? GAUSSIAN_STEP_H : GAUSSIAN_STEP_V,
+        key, dstW, dstH, working.texture, working.uvRect, windowUvClamp, texelScratch, undefined,
+        weightsUpload, kernelRadius, gi === 0 ? GAUSSIAN_STEP_H : GAUSSIAN_STEP_V,
       );
       advance(dst, dstW, dstH);
     }
   } else {
     const halfW = Math.max(1, Math.ceil(working.logicalW / 2));
     const halfH = Math.max(1, Math.ceil(working.logicalH / 2));
-    const halfDst = drawTo('copy', halfW, halfH, working.texture, copyUvRect(working.uvRect), null, null, undefined, null, 0, null);
+    const halfDst = drawTo('copy', halfW, halfH, working.texture, working.uvRect, null, null, undefined, null, 0, null);
     advance(halfDst, halfW, halfH);
     const chain = cachedDualKawasePasses(blurPx, levels, halfW, halfH);
     for (let ci = 0; ci < chain.length; ci += 1) {
@@ -2404,8 +2409,10 @@ function runBlurChain(gl, programs, setU, acquireTracked, releaseTracked, state,
       const dstW = Math.max(1, step.width !== undefined ? step.width : Math.ceil(halfW * step.scale));
       const dstH = Math.max(1, step.height !== undefined ? step.height : Math.ceil(halfH * step.scale));
       const key = step.kind === 'down' ? 'down' : 'up';
+      texelScratch[0] = 1 / Math.max(1, working.logicalW);
+      texelScratch[1] = 1 / Math.max(1, working.logicalH);
       const dst = drawTo(
-        key, dstW, dstH, working.texture, copyUvRect(working.uvRect), windowUvClamp, currentTexelSize(), step.offset, null, 0, null,
+        key, dstW, dstH, working.texture, working.uvRect, windowUvClamp, texelScratch, step.offset, null, 0, null,
       );
       advance(dst, dstW, dstH);
     }
@@ -2810,9 +2817,18 @@ export function createElementFilterPass(options = {}) {
       const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
       const textureTarget = enumOf(gl, 'TEXTURE_2D');
       const texture0 = enumOf(gl, 'TEXTURE0');
+      const scissorTestEnum = enumOf(gl, 'SCISSOR_TEST');
+      const stencilTestEnum = enumOf(gl, 'STENCIL_TEST');
+      const depthTestEnum = enumOf(gl, 'DEPTH_TEST');
+      const cullFaceEnum = enumOf(gl, 'CULL_FACE');
+      const blendEnum = enumOf(gl, 'BLEND');
+      const funcAddEnum = enumOf(gl, 'FUNC_ADD');
+      const oneEnum = enumOf(gl, 'ONE');
+      const triStripEnum = enumOf(gl, 'TRIANGLE_STRIP');
       const identityColorScratch = [0, 0, 0, 0];
       const identityMatrixScratch = [1, 0, 0, 0, 1, 0, 0, 0, 1];
       const groupQuadMatrixScratch = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+      const windowUvClampScratch = [0, 0, 0, 0];
       const itemState = { drawCalls: 0 };
       const acquiredHandles = new Set();
       let acquired = 0;
@@ -2920,7 +2936,7 @@ export function createElementFilterPass(options = {}) {
           const itemSaved = snapshotGLState(gl);
           let itemDrawCalls = 0;
           try {
-            callIf(gl, 'bindFramebuffer', enumOf(gl, 'DRAW_FRAMEBUFFER'), targetFb);
+            callIf(gl, 'bindFramebuffer', drawTarget, targetFb);
             callIf(gl, 'viewport', parentViewport[0], parentViewport[1], parentViewport[2], parentViewport[3]);
             if (drawItemHook) {
               const hookRet = drawItemHook({
@@ -2942,20 +2958,20 @@ export function createElementFilterPass(options = {}) {
             } else {
               const prog = getIdentityItemProgram(gl);
               if (!prog) throw new Error('createElementFilterPass: identity item program is unavailable');
-              callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
-              callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
-              callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
-              callIf(gl, 'disable', enumOf(gl, 'CULL_FACE'));
-              callIf(gl, 'enable', enumOf(gl, 'BLEND'));
+              callIf(gl, 'disable', scissorTestEnum);
+              callIf(gl, 'disable', stencilTestEnum);
+              callIf(gl, 'disable', depthTestEnum);
+              callIf(gl, 'disable', cullFaceEnum);
+              callIf(gl, 'enable', blendEnum);
               if (typeof gl.blendEquationSeparate === 'function') {
-                gl.blendEquationSeparate(enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
+                gl.blendEquationSeparate(funcAddEnum, funcAddEnum);
               } else {
-                callIf(gl, 'blendEquation', enumOf(gl, 'FUNC_ADD'));
+                callIf(gl, 'blendEquation', funcAddEnum);
               }
               if (typeof gl.blendFuncSeparate === 'function') {
-                gl.blendFuncSeparate(enumOf(gl, 'ONE'), 0x0303, enumOf(gl, 'ONE'), 0x0303);
+                gl.blendFuncSeparate(oneEnum, 0x0303, oneEnum, 0x0303);
               } else {
-                callIf(gl, 'blendFunc', enumOf(gl, 'ONE'), 0x0303);
+                callIf(gl, 'blendFunc', oneEnum, 0x0303);
               }
               callIf(gl, 'useProgram', prog);
               if (typeof gl.bindVertexArray === 'function') {
@@ -2994,7 +3010,7 @@ export function createElementFilterPass(options = {}) {
               setU.f4(prog, 'u_viewport', parentViewport);
               setU.f4(prog, 'u_radius', geo.radius);
               setU.m3(prog, 'u_matrix', identityMatrixScratch);
-              callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
+              callIf(gl, 'drawArrays', triStripEnum, 0, 4);
               callIf(gl, 'bindTexture', textureTarget, null);
               itemDrawCalls = 1;
             }
@@ -3152,7 +3168,7 @@ export function createElementFilterPass(options = {}) {
             const dstX = copyX0 - srcX0;
             const dstY = copyY0 - srcY0;
             callIf(gl, 'bindFramebuffer', drawTarget, snapHandle.framebuffer);
-            callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+            callIf(gl, 'disable', scissorTestEnum);
             if (typeof gl.clearColor === 'function') gl.clearColor(0, 0, 0, 0);
             callIf(gl, 'clear', enumOf(gl, 'COLOR_BUFFER_BIT'));
             const canCopy = typeof gl.copyTexSubImage2D === 'function';
@@ -3172,7 +3188,7 @@ export function createElementFilterPass(options = {}) {
               } else {
                 callIf(gl, 'bindFramebuffer', readTarget, itemSaved.drawFb || null);
                 callIf(gl, 'bindFramebuffer', drawTarget, snapHandle.framebuffer);
-                callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+                callIf(gl, 'disable', scissorTestEnum);
                 gl.blitFramebuffer(
                   copyX0, copyY0, copyX0 + copyW, copyY0 + copyH,
                   dstX, dstY, dstX + copyW, dstY + copyH,
@@ -3190,7 +3206,7 @@ export function createElementFilterPass(options = {}) {
           }
 
           const contentTarget = geo.contentTarget;
-          const windowUvClamp = windowUvClampFor(contentTarget, region);
+          const windowUvClamp = windowUvClampFor(contentTarget, region, windowUvClampScratch);
           const targetFb = targetFramebuffer !== undefined ? targetFramebuffer : (itemSaved.drawFb || null);
           itemTargetFb = targetFb;
           let tv;
@@ -3223,20 +3239,20 @@ export function createElementFilterPass(options = {}) {
           subViewport[2] = rw;
           subViewport[3] = rh;
           bindTarget();
-          callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
-          callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
-          callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
-          callIf(gl, 'disable', enumOf(gl, 'CULL_FACE'));
-          callIf(gl, 'enable', enumOf(gl, 'BLEND'));
+          callIf(gl, 'disable', scissorTestEnum);
+          callIf(gl, 'disable', stencilTestEnum);
+          callIf(gl, 'disable', depthTestEnum);
+          callIf(gl, 'disable', cullFaceEnum);
+          callIf(gl, 'enable', blendEnum);
           if (typeof gl.blendEquationSeparate === 'function') {
-            gl.blendEquationSeparate(enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
+            gl.blendEquationSeparate(funcAddEnum, funcAddEnum);
           } else if (typeof gl.blendEquation === 'function') {
-            gl.blendEquation(enumOf(gl, 'FUNC_ADD'));
+            gl.blendEquation(funcAddEnum);
           }
           if (typeof gl.blendFuncSeparate === 'function') {
-            gl.blendFuncSeparate(enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'));
+            gl.blendFuncSeparate(oneEnum, enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), oneEnum, enumOf(gl, 'ONE_MINUS_SRC_ALPHA'));
           } else if (typeof gl.blendFunc === 'function') {
-            gl.blendFunc(enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'));
+            gl.blendFunc(oneEnum, enumOf(gl, 'ONE_MINUS_SRC_ALPHA'));
           }
 
           // M872 P2-5: the previous shadow's blurred handle is released
@@ -3278,7 +3294,7 @@ export function createElementFilterPass(options = {}) {
             const shadowViewportX = subViewport[0] + dxPx;
             const shadowViewportY = subViewport[1] - dyPx;
             bindTarget();
-            callIf(gl, 'enable', enumOf(gl, 'BLEND'));
+            callIf(gl, 'enable', blendEnum);
             callIf(gl, 'viewport',
               shadowViewportX, shadowViewportY, rw, rh);
             callIf(gl, 'useProgram', programs.shadow);
@@ -3292,7 +3308,7 @@ export function createElementFilterPass(options = {}) {
               const vao = resolveDefaultVao();
               callIf(gl, 'bindVertexArray', vao || null);
             }
-            callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
+            callIf(gl, 'drawArrays', triStripEnum, 0, 4);
             state.drawCalls += 1;
             itemPassCount += 1;
             shadowsApplied += 1;
@@ -3352,7 +3368,7 @@ export function createElementFilterPass(options = {}) {
             ? (getEllipticalGroupLayerProgram(gl) || programs.groupLayer)
             : programs.groupLayer;
           bindTarget();
-          callIf(gl, 'enable', enumOf(gl, 'BLEND'));
+          callIf(gl, 'enable', blendEnum);
           callIf(gl, 'useProgram', groupProgram);
           if (typeof gl.bindVertexArray === 'function') {
             const vao = resolveDefaultVao();
@@ -3386,7 +3402,7 @@ export function createElementFilterPass(options = {}) {
           setU.fv1(groupProgram, 'u_filterMatrixData', gf ? gf.matrices : EMPTY_GROUP_FILTER_MATRICES);
           setU.fv1(groupProgram, 'u_filterOffsetData', gf ? gf.offsets : EMPTY_GROUP_FILTER_OFFSETS);
 
-          callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
+          callIf(gl, 'drawArrays', triStripEnum, 0, 4);
           state.drawCalls += 1;
           itemPassCount += 1;
 
