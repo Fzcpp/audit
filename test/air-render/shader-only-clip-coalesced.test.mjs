@@ -119,9 +119,9 @@ test('M500 shader-only clip: builtin program coalesces mixed clip slots and draw
 
     const content = events.filter((e) => e.kind === 'content');
     const masks = events.filter((e) => e.kind === 'mask');
-    assert.deepEqual(content.map((e) => e.instanceCount), [2, 1, 1],
-      'clipped runs across slots coalesce (2), then unclipped (1), then clipped (1)');
-    assert.equal(stats.drawCalls, 3, 'three instanced draws total');
+    assert.deepEqual(content.map((e) => e.instanceCount), [4],
+      'builtin shader-only clip draws the whole mixed range in one instanced call');
+    assert.equal(stats.drawCalls, 1, 'one instanced draw total');
     assert.equal(stats.clippedInstances, 3, 'all clipped instances still counted');
     assert.equal(stats.instanceCount, 4, 'all instances drawn');
     assert.equal(masks.length, 0, 'no non-instanced stencil mask geometry is drawn');
@@ -138,7 +138,7 @@ test('M500 shader-only clip: builtin program coalesces mixed clip slots and draw
       '_frameProgram is not forced to UNKNOWN after shader-only clip runs');
     assert.equal(vaoBound, true, 'VAO binding stays tracked across runs');
     const draws = gl.state.draws.filter((d) => d.type === 'drawArraysInstanced');
-    assert.equal(draws.length, 3);
+    assert.equal(draws.length, 1);
     for (const d of draws) assert.equal(d.program, renderer.program, 'builtin program bound for every draw');
 
     // The shader really is the clip source for this path.

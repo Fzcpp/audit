@@ -277,7 +277,7 @@ test('M1313 combined: gradient + clip two-batch frame samples AIR tables on unit
     r.beginFrame({ clear: false });
     r.drawPlan(plan);
     const draws = events.filter((e) => e.type === 'draw');
-    assert.equal(draws.length, 4, 'two clip-state runs per batch (gradient + clipped box)');
+    assert.equal(draws.length, 2, 'one instanced draw per batch (gradient + clipped box coalesced)');
     const gradTex = r._gradStateList[0].texture;
     const clipTex = r._clipStateList[0].texture;
     assert.ok(gradTex && clipTex, 'both table textures allocated');
@@ -305,7 +305,7 @@ test('M1313 steady state: many batches sharing one table bind once — zero redu
     r.beginFrame({ clear: false });
     r.drawPlan(plan);
     const draws = events.filter((e) => e.type === 'draw');
-    assert.equal(draws.length, batchCount * 2, 'two clip-state runs per batch (gradient + clipped box)');
+    assert.equal(draws.length, batchCount, 'one instanced draw per batch (gradient + clipped box coalesced)');
     const gradTex = r._gradStateList[0].texture;
     const clipTex = r._clipStateList[0].texture;
     assert.ok(gradTex && clipTex, 'both table textures resolved');
@@ -363,7 +363,7 @@ test('M1313 empty-unit path (M788): tables still bound on both draws when units 
     r.beginFrame({ clear: false });
     r.drawPlan(plan);
     const draws = events.filter((e) => e.type === 'draw');
-    assert.equal(draws.length, 4, 'two clip-state runs per batch (gradient + clipped box)');
+    assert.equal(draws.length, 2, 'one instanced draw per batch (gradient + clipped box coalesced)');
     const gradTex = r._gradStateList[0].texture;
     const clipTex = r._clipStateList[0].texture;
     assert.ok(gradTex && clipTex, 'both table textures allocated');
