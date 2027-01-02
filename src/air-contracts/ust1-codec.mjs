@@ -3142,21 +3142,35 @@ function cloneUst1Value(value) {
 
 const DEEP_FREEZE_UST1_DONE = new WeakSet();
 
-function deepFreezeUst1(value, visited) {
+// Nodes are added to DEEP_FREEZE_UST1_DONE only after the entire reachable
+// graph has been frozen, so a cycle or mid-walk throw can never mark a
+// partially frozen subtree as proven.
+function deepFreezeUst1(value) {
   if (value === null || typeof value !== 'object') return value;
   if (DEEP_FREEZE_UST1_DONE.has(value)) return value;
-  const seen = visited === undefined ? new WeakSet() : visited;
-  if (seen.has(value)) return value;
-  seen.add(value);
-  if (!Object.isFrozen(value)) Object.freeze(value);
-  if (Array.isArray(value)) {
-    const length = value.length;
-    for (let i = 0; i < length; i += 1) deepFreezeUst1(value[i], seen);
-  } else {
-    const keys = Object.keys(value);
-    for (let i = 0; i < keys.length; i += 1) deepFreezeUst1(value[keys[i]], seen);
+  const seen = new Set();
+  const pending = [value];
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (seen.has(node)) continue;
+    if (DEEP_FREEZE_UST1_DONE.has(node)) continue;
+    seen.add(node);
+    if (!Object.isFrozen(node)) Object.freeze(node);
+    if (Array.isArray(node)) {
+      const length = node.length;
+      for (let i = 0; i < length; i += 1) {
+        const item = node[i];
+        if (item !== null && typeof item === 'object') pending.push(item);
+      }
+    } else {
+      const keys = Object.keys(node);
+      for (let i = 0; i < keys.length; i += 1) {
+        const item = node[keys[i]];
+        if (item !== null && typeof item === 'object') pending.push(item);
+      }
+    }
   }
-  DEEP_FREEZE_UST1_DONE.add(value);
+  for (const node of seen) DEEP_FREEZE_UST1_DONE.add(node);
   return value;
 }
 
