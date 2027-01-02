@@ -312,12 +312,59 @@ export function normalizeSafeAreaEdge(value, label) {
 
 const SAFE_AREA_RECT_MARK = '__isWxSafeAreaRect';
 
+// Memo for `normalizeSafeAreaInsetsInput` plain four-number `{ top, right,
+// bottom, left }` inputs. It caches the frozen normalized values (plain
+// numbers, never an object handed to a caller) so every call returns a fresh
+// mutable copy, matching the normalizer's own fresh `{ top, ... }` return;
+// mutating a result can therefore never pollute the memo. Only finite
+// non-negative own data numbers on a plain object (or `Object.create(null)`)
+// hit; wrapper keys, wx rects, strings, NaN/Infinity/negatives, getters and
+// proxies go through the full slow path unchanged. Bounded so arbitrary inputs
+// cannot grow it without limit.
+const SAFE_AREA_INSET_FAST_CACHE = new Map();
+const SAFE_AREA_INSET_FAST_CACHE_MAX = 64;
+
+function readFastInsetEdges(value) {
+  if (value === null || typeof value !== 'object') return null;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return null;
+  const top = Object.getOwnPropertyDescriptor(value, 'top');
+  if (!top || top.enumerable !== true) return null;
+  const right = Object.getOwnPropertyDescriptor(value, 'right');
+  if (!right || right.enumerable !== true) return null;
+  const bottom = Object.getOwnPropertyDescriptor(value, 'bottom');
+  if (!bottom || bottom.enumerable !== true) return null;
+  const left = Object.getOwnPropertyDescriptor(value, 'left');
+  if (!left || left.enumerable !== true) return null;
+  if (Object.keys(value).length !== 4) return null;
+  const t = top.value;
+  const r = right.value;
+  const b = bottom.value;
+  const l = left.value;
+  if (typeof t !== 'number' || typeof r !== 'number' || typeof b !== 'number' || typeof l !== 'number') return null;
+  if (!Number.isFinite(t) || !Number.isFinite(r) || !Number.isFinite(b) || !Number.isFinite(l)) return null;
+  if (t < 0 || r < 0 || b < 0 || l < 0) return null;
+  return [t, r, b, l];
+}
+
 export function normalizeSafeAreaInsetsInput(input, windowHint) {
-  const out = { top: 0, right: 0, bottom: 0, left: 0 };
-  if (input === undefined || input === null) return out;
+  if (input === undefined || input === null) return { top: 0, right: 0, bottom: 0, left: 0 };
   if (typeof input !== 'object') {
     throw new TypeError(`safeAreaInsets: expected an object { top, right, bottom, left }, got ${String(input)}`);
   }
+  const fast = readFastInsetEdges(input);
+  if (fast !== null) {
+    const key = `${fast[0]},${fast[1]},${fast[2]},${fast[3]}`;
+    const cached = SAFE_AREA_INSET_FAST_CACHE.get(key);
+    if (cached !== undefined) {
+      return { top: cached.top, right: cached.right, bottom: cached.bottom, left: cached.left };
+    }
+    const out = { top: fast[0], right: fast[1], bottom: fast[2], left: fast[3] };
+    if (SAFE_AREA_INSET_FAST_CACHE.size >= SAFE_AREA_INSET_FAST_CACHE_MAX) SAFE_AREA_INSET_FAST_CACHE.clear();
+    SAFE_AREA_INSET_FAST_CACHE.set(key, Object.freeze({ top: fast[0], right: fast[1], bottom: fast[2], left: fast[3] }));
+    return out;
+  }
+  const out = { top: 0, right: 0, bottom: 0, left: 0 };
   const fromRect = (rect, winW, winH) => {
     // wx `getSystemInfoSync().safeArea` reports the safe rect's own
     // left/top/right/bottom edges. The window size is NOT in the rect:
