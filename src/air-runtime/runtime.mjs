@@ -7510,12 +7510,26 @@ export function createAirRuntime(deps) {
       let frameInstanceCount = drawSegments ? 0 : (drawPacked ? drawPacked.instanceCount : 0);
       let drawCallsTotal = 0;
       let groupDrawCalls = 0;
+      let segmentStatsCumulative = renderer
+        && (renderer.keepFrameStats === true
+          || renderer.keepStats === true
+          || renderer.cumulativeFrameStats === true
+          || renderer.cumulativeSegmentStats === true);
       const drawSegmentPart = (segmentPlan, segmentPacked, segmentInstanceCount, segmentIndex) => {
         let segStats = null;
         if (renderer && typeof renderer.drawPlan === 'function') {
           const drawInput = buildDrawInput(segmentPlan, segmentPacked, uploadStats);
           segStats = renderer.drawPlan(drawInput, segmentPacked, { viewport, timestamp, segmentIndex });
           assertDrawResult(segStats, segmentPacked);
+        }
+        if (!segmentStatsCumulative && segStats && segStats === renderer.lastFrame) {
+          segmentStatsCumulative = true;
+        }
+        if (segmentStatsCumulative) {
+          if (segStats) {
+            drawStats = drawStats === segStats ? segStats : { ...drawStats, ...segStats };
+          }
+          return segStats;
         }
         const segCalls = segStats && Number.isInteger(segStats.drawCalls) && segStats.drawCalls >= 0 ? segStats.drawCalls : 0;
         drawCallsTotal += segCalls;
@@ -7561,8 +7575,9 @@ export function createAirRuntime(deps) {
         };
         const segEnd = () => {
           if (renderer && typeof renderer.endFrame === 'function') {
-            renderer.endFrame({ plan: drawPlan, packed: drawPacked, viewport, timestamp, stats: drawStats || null });
+            return renderer.endFrame({ plan: drawPlan, packed: drawPacked, viewport, timestamp, stats: drawStats || null }) || null;
           }
+          return null;
         };
         const segRebegin = (segmentPlan, segmentPacked) => {
           // Real renderer: beginFrame while already in-frame only resets
@@ -7693,7 +7708,25 @@ export function createAirRuntime(deps) {
             segIndex += 1;
           }
         } finally {
-          if (frameOpened) segEnd();
+          if (frameOpened) {
+            const endStats = segEnd();
+            if (segmentStatsCumulative) {
+              const syncedStats = endStats && typeof endStats === 'object' && endStats !== renderer
+                ? endStats
+                : (renderer.lastFrame && typeof renderer.lastFrame === 'object' ? renderer.lastFrame : null);
+              if (syncedStats) drawStats = drawStats === syncedStats ? syncedStats : { ...drawStats, ...syncedStats };
+              if (drawStats && Number.isInteger(drawStats.drawCalls) && drawStats.drawCalls >= 0) {
+                drawCallsTotal = drawStats.drawCalls;
+              } else {
+                drawCallsTotal = 0;
+              }
+              if (drawStats && Number.isInteger(drawStats.instanceCount) && drawStats.instanceCount >= 0) {
+                frameInstanceCount = drawStats.instanceCount;
+              } else {
+                frameInstanceCount = drawPacked ? drawPacked.instanceCount : 0;
+              }
+            }
+          }
         }
         if (drawStats && Number.isInteger(drawCallsTotal)) {
           // Single aggregated return so diagnostics keep their shape.
