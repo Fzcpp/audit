@@ -61,17 +61,32 @@ test('invariant1187: reserved UI scopes can never become external buckets', () =
   assert.equal(gl2.getFrameStats().externalDrawCalls, 0);
 });
 
-test('invariant1187: garbage instance counts pass through to the raw call without corrupting totals', () => {
+test('invariant1187: non-numeric instance counts fail closed while valid numeric counts stay exact', () => {
   const raw = createMockGL();
   const gl = instrumentGL(raw);
-  assert.doesNotThrow(() => gl.drawArraysInstanced(0, 0, 4, Symbol('n')));
-  assert.doesNotThrow(() => gl.drawElementsInstanced(0, 6, 0, 0, Symbol('n')));
-  assert.equal(raw.callsTo('drawArraysInstanced').length, 1, 'underlying instanced draw still executed');
-  assert.equal(raw.callsTo('drawElementsInstanced').length, 1);
+  for (const call of [
+    () => gl.drawArraysInstanced(0, 0, 4, Symbol('n')),
+    () => gl.drawElementsInstanced(0, 6, 0, 0, Symbol('n')),
+  ]) {
+    assert.throws(call, (err) => {
+      assert.equal(err.name, 'RendererStatsError');
+      assert.equal(err.code, 'RSTATS_INVALID_COUNT');
+      assert.ok(err.cause instanceof TypeError);
+      return true;
+    });
+  }
+  assert.equal(raw.callsTo('drawArraysInstanced').length, 0, 'failed conversion never reaches raw GL');
+  assert.equal(raw.callsTo('drawElementsInstanced').length, 0);
   let stats = gl.getFrameStats();
   assert.equal(stats.instancesDrawn, 0);
   assert.equal(stats.uiInstancesDrawn, 0);
-  assert.equal(stats.drawCalls, 2);
+  assert.equal(stats.drawCalls, 0, 'failed conversion leaves draw counters untouched');
+
+  // Non-positive and NaN numeric counts draw normally with zero instances.
+  gl.drawArraysInstanced(0, 0, 4, 0);
+  gl.drawArraysInstanced(0, 0, 4, NaN);
+  assert.equal(gl.getFrameStats().drawCalls, 2);
+  assert.equal(gl.getFrameStats().instancesDrawn, 0);
 
   // Fractional counts floor instead of leaking fractional instance totals.
   gl.drawArraysInstanced(0, 0, 4, 2.9);
@@ -79,7 +94,7 @@ test('invariant1187: garbage instance counts pass through to the raw call withou
   assert.equal(stats.instancesDrawn, 2);
   assert.ok(Number.isInteger(stats.instancesDrawn));
 
-  // BigInt counts convert safely instead of throwing at the wrapper layer.
+  // BigInt counts convert to numbers without throwing.
   assert.doesNotThrow(() => gl.drawArraysInstanced(0, 0, 4, 3n));
   stats = gl.getFrameStats();
   assert.equal(stats.instancesDrawn, 5);
@@ -124,13 +139,18 @@ test('invariant1187: buffer byte counters never go negative or poison totals', (
   mgl.bufferSubData(0, 0, new Uint8Array(4), 0, -3);
   assert.equal(mgl.getFrameStats().bufferSubDataBytes, 1);
 
-  // A hostile byteLength getter must degrade to 0 bytes at the wrapper
-  // layer (the mock's own bytesOf still rejects the exotic source, but the
-  // stats total must stay at zero rather than poison).
+  // A throwing byteLength getter fails closed with a typed cause error rather
+  // than silently degrading byte accounting to 0 bytes.
   const hostile = {};
   Object.defineProperty(hostile, 'byteLength', { get() { throw new Error('byteLength boom'); } });
-  assert.throws(() => gl.bufferData(0, hostile, 0), /bytesOf: unsupported source/);
-  assert.equal(gl.getFrameStats().bufferDataBytes, 0);
+  const beforeCount = mgl.getFrameStats().bufferData;
+  assert.throws(() => mgl.bufferData(0, hostile, 0), (err) => {
+    assert.equal(err.code, 'RSTATS_SOURCE_BYTES_UNMEASURED');
+    assert.equal(err.cause?.message, 'byteLength boom');
+    return true;
+  });
+  assert.equal(mgl.getFrameStats().bufferDataBytes, 2, 'byte totals unchanged after failed byteLength read');
+  assert.equal(mgl.getFrameStats().bufferData, beforeCount, 'failed byteLength read never records an upload');
 });
 
 test('invariant1187: scope stack stays valid under re-entrant reset inside external frames', () => {
@@ -198,15 +218,22 @@ test('invariant1187: options are captured at construction and null is tolerated'
   assert.equal(gl2.getScope(), 'game');
 });
 
-test('invariant1187: hostile option getters degrade to documented defaults', () => {
-  const hostile = {};
-  Object.defineProperty(hostile, 'defaultScope', { get() { throw new Error('defaultScope boom'); } });
-  Object.defineProperty(hostile, 'onDraw', { get() { throw new Error('onDraw boom'); } });
-  let gl = null;
-  assert.doesNotThrow(() => { gl = instrumentGL(createMockGL(), hostile); });
-  assert.equal(gl.getScope(), UI_SCOPE);
-  assert.doesNotThrow(() => gl.drawArrays(0, 0, 3));
-  assert.equal(gl.getFrameStats().uiDrawCalls, 1);
+test('invariant1187: hostile option getters fail closed with typed cause errors', () => {
+  const hostileScope = {};
+  Object.defineProperty(hostileScope, 'defaultScope', { get() { throw new Error('defaultScope boom'); } });
+  assert.throws(() => instrumentGL(createMockGL(), hostileScope), (err) => {
+    assert.equal(err.code, 'RSTATS_INVALID_OPTIONS');
+    assert.equal(err.cause?.message, 'defaultScope boom');
+    return true;
+  });
+
+  const hostileOnDraw = {};
+  Object.defineProperty(hostileOnDraw, 'onDraw', { get() { throw new Error('onDraw boom'); } });
+  assert.throws(() => instrumentGL(createMockGL(), hostileOnDraw), (err) => {
+    assert.equal(err.code, 'RSTATS_INVALID_OPTIONS');
+    assert.equal(err.cause?.message, 'onDraw boom');
+    return true;
+  });
 });
 
 test('invariant1187: invalid externalScopes shapes fail with TypeError and never half-instrument blindly', () => {
