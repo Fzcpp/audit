@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
 import { KERNEL_EXPANDED_INSTANCE_STREAM } from '../../src/air-runtime/render-plan-core.mjs';
-import { createAirRuntime, planBackdropDrawSegments } from '../../src/air-runtime/runtime.mjs';
+import { createAirRuntime, planBackdropDrawSegments, RUNTIME_KERNEL_ERROR_CODES } from '../../src/air-runtime/runtime.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
   createSideTables,
@@ -339,11 +339,18 @@ function styleRow(fields, { bgColor = null, color = null, backdropRef = 0, borde
   return row;
 }
 
-function executeFixture(createFn, onSnapshot = null, packOptions = undefined) {
+function executeFixture(createFn, onSnapshot = null, packOptions = undefined, expectedCode = null) {
   const built = buildFixture(createFn, onSnapshot, packOptions);
   const res = built.runtime.renderFrame(0);
-  assert.equal(res.rendered, true, JSON.stringify(res));
-  return { drawCalls: built.drawCalls };
+  if (expectedCode !== null) {
+    assert.equal(res.rendered, false, JSON.stringify(res));
+    assert.equal(res.code, expectedCode, JSON.stringify(res));
+    assert.equal(res.phase, 'draw', JSON.stringify(res));
+    assert.equal(built.runtime.getStats().failedFrames, 1);
+  } else {
+    assert.equal(res.rendered, true, JSON.stringify(res));
+  }
+  return { drawCalls: built.drawCalls, res };
 }
 
 function buildFixture(createFn, onSnapshot, packOptions) {
@@ -470,7 +477,7 @@ function assertDrawCallStreamsEqual(actualCalls, expectedCalls, label) {
   }
 }
 
-test('M1042 end-to-end createAirRuntime segmented draws and mid-frame fallbacks match fixed-sha baseline module', async () => {
+test('ADR-037 end-to-end segmented draws fail closed on stream corruption or custom writer (clean path matches baseline)', async () => {
   await withBaselineModules(({ baselineRuntime }) => {
     const cleanBase = executeFixture(baselineRuntime);
     const cleanCur = executeFixture(createAirRuntime);
@@ -494,14 +501,12 @@ test('M1042 end-to-end createAirRuntime segmented draws and mid-frame fallbacks 
         };
       };
       const b = executeFixture(baselineRuntime, makeHook());
-      const c = executeFixture(createAirRuntime, makeHook());
-      assertDrawCallStreamsEqual(c.drawCalls, b.drawCalls, label);
-      assert.ok(c.drawCalls[0].packed.instanceStream === KERNEL_EXPANDED_INSTANCE_STREAM, `${label}: seg0 stays sliced`);
+      const c = executeFixture(createAirRuntime, makeHook(), undefined, RUNTIME_KERNEL_ERROR_CODES.SEGMENT_STREAM_SLICE_FAILED);
+      assert.ok(b.drawCalls.length >= 4, `${label}: baseline fallback used to draw all segments`);
+      assert.equal(c.drawCalls.length, 1, `${label}: only seg 0 drew before fail-closed abort`);
+      assert.equal(c.drawCalls[0].packed.instanceStream, KERNEL_EXPANDED_INSTANCE_STREAM, `${label}: seg0 stays sliced`);
       for (let m = 0; m < c.drawCalls[0].packed.meta.length; m += 1) {
         assert.equal(c.drawCalls[0].packed.meta[m], c.drawCalls[0].input.items[m], `${label}: seg0 meta mirrors its plan items by reference`);
-      }
-      for (let s = 1; s < c.drawCalls.length; s += 1) {
-        assert.notEqual(c.drawCalls[s].packed.instanceStream, KERNEL_EXPANDED_INSTANCE_STREAM, `${label}: seg ${s} fell back`);
       }
     }
 
@@ -509,11 +514,9 @@ test('M1042 end-to-end createAirRuntime segmented draws and mid-frame fallbacks 
       target[offset] = (fields.aPosSize ? fields.aPosSize[0] : 0) + 1000;
     };
     const bCustom = executeFixture(baselineRuntime, null, { writeInstance: customWriter });
-    const cCustom = executeFixture(createAirRuntime, null, { writeInstance: customWriter });
-    assertDrawCallStreamsEqual(cCustom.drawCalls, bCustom.drawCalls, 'custom writeInstance packOptions');
-    for (const call of cCustom.drawCalls) {
-      assert.notEqual(call.packed.instanceStream, KERNEL_EXPANDED_INSTANCE_STREAM, 'custom writer bypasses kernel slice');
-    }
+    const cCustom = executeFixture(createAirRuntime, null, { writeInstance: customWriter }, RUNTIME_KERNEL_ERROR_CODES.SEGMENT_STREAM_SLICE_FAILED);
+    assert.ok(bCustom.drawCalls.length >= 4, 'baseline custom writer re-packed segments');
+    assert.equal(cCustom.drawCalls.length, 0, 'custom writer fails closed before any segment draws');
   });
 });
 
