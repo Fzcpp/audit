@@ -2,9 +2,12 @@
  * Minimal Web Animations API (WAAPI) for VElement: `animate()` / `getAnimations()`.
  *
  * Games (random-dice floater/hud, sheep-sheep ghost) call
- * `el.getAnimations().forEach((a) => a.cancel())` and `el.animate(keyframes, options)`
- * without try/catch, so these must never throw for ordinary input and `cancel()`
- * must be idempotent. Semantics implemented (subset):
+ * `el.getAnimations().forEach((a) => a.cancel())` and `el.animate(keyframes, options)`.
+ * Per ADR-037 this module is fail-closed: ordinary valid input runs normally and
+ * `cancel()` is idempotent, while throwing getters, revoked proxies, coercion
+ * failures, registry/style write failures and listener exceptions propagate
+ * unchanged — never swallowed into default values or skipped writes. Semantics
+ * implemented (subset):
  * - keyframes: array of objects, a single object, or PropertyIndexedKeyframes
  *   (`{ prop: [v0, v1, ...], offset: [...] }`); `offset`/`easing`/`composite`
  *   keyframe fields are metadata, not style properties;
@@ -26,16 +29,15 @@
  * Clock: `ownerDocument._animationNow()` when injected (tests), else Date.now.
  * Ticking uses a 16ms setTimeout poll (unref'd where supported) so wx/host
  * environments without rAF still progress; environments without setTimeout
- * fall back to a single queueMicrotask step.
+ * use a single queueMicrotask step.
  *
- * Invariants (M1125 hardening): `animate()` and all controller methods never
- * throw for hostile inputs — throwing getters/proxies, Symbol values,
- * Symbol.toPrimitive-throwing objects, BigInt timing fields, NaN/Infinity
- * offsets/values, frozen elements, and hostile style declarations degrade
- * to documented fallbacks (duration 0, iterations 1, rate 1, reading 0)
- * instead of propagating. `effect.keyframes`/`getTiming()` always return
- * fresh copies, and `getComputedTiming().activeDuration` is null (not
- * Infinity) when the product overflows.
+ * Invariants: explicit argument validation rejects non-object animation targets
+ * with TypeError. Symbol values in keyframe properties are omitted by explicit
+ * type checks; NaN/Infinity offsets normalize deterministically. Exceptions
+ * from getters, proxies, coercion hooks, clocks, registries, style declarations
+ * or event handlers are never caught or degraded. `effect.keyframes`/`getTiming()`
+ * always return fresh copies, and `getComputedTiming().activeDuration` is null
+ * (not Infinity) when the product overflows.
  */
 import { toCamelStyleProp } from './helpers.mjs';
 import { VEvent } from './events.mjs';
@@ -44,22 +46,21 @@ const NON_STYLE_KEYS = new Set(['offset', 'easing', 'composite', 'delay', 'endOf
 const FILL_MODES = new Set(['none', 'forwards', 'backwards', 'both']);
 const DIRECTIONS = new Set(['normal', 'reverse', 'alternate', 'alternate-reverse']);
 
-// ---- hardening helpers: animate() must never throw for ordinary input ----
+// ---- argument reads (fail-closed: getter/coercion errors propagate) ----
 function safeGet(obj, key) {
-  try { return obj == null ? undefined : obj[key]; } catch { return undefined; }
+  return obj == null ? undefined : obj[key];
 }
 function safeString(v) {
-  try { return typeof v === 'symbol' ? '' : String(v); } catch { return ''; }
+  return typeof v === 'symbol' ? '' : String(v);
 }
 function safeNumber(v) {
-  try { return typeof v === 'symbol' ? NaN : Number(v); } catch { return NaN; }
+  return typeof v === 'symbol' ? NaN : Number(v);
 }
 function entriesSafe(obj) {
-  // Per-key reads: one throwing getter must not discard sibling properties.
   return keysSafe(obj).map((k) => [k, safeGet(obj, k)]);
 }
 function keysSafe(obj) {
-  try { return Object.keys(obj); } catch { return []; }
+  return obj === null || obj === undefined ? [] : Object.keys(obj);
 }
 
 const TIME_VALUE_RE = /^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))(ms|s)\s*$/;
@@ -82,7 +83,7 @@ function parseTimeMs(value, fallback) {
 
 function buildNormalizedTiming(opts) {
   // KeyframeAnimationOptions.playbackRate（M901-fix）：animate 的初始速率，
-  // 负值从终点反向播放、0 冻结在起点语义；非法/缺省回退 1。
+  // 负值从终点反向播放、0 冻结在起点语义；缺省或非有限数值参数校验默认为 1。
   const rawRate = safeGet(opts, 'playbackRate');
   const optRate = safeNumber(rawRate);
   const playbackRate = rawRate !== undefined && Number.isFinite(optRate) ? optRate : 1;
@@ -136,18 +137,14 @@ function normalizeTiming(options) {
 function normalizeKeyframes(keyframes) {
   if (keyframes === null || keyframes === undefined) return [];
   let frames = [];
-  let isArrayInput = false;
-  try { isArrayInput = Array.isArray(keyframes); } catch { isArrayInput = false; }
+  const isArrayInput = Array.isArray(keyframes);
   if (isArrayInput) {
-    try {
-      const len = keyframes.length;
-      const count = typeof len === 'number' && Number.isFinite(len) && len > 0 ? Math.floor(len) : 0;
-      for (let i = 0; i < count; i++) {
-        let k;
-        try { k = keyframes[i]; } catch { continue; }
-        if (k && typeof k === 'object') frames.push(k);
-      }
-    } catch { frames = []; }
+    const len = keyframes.length;
+    const count = typeof len === 'number' && Number.isFinite(len) && len > 0 ? Math.floor(len) : 0;
+    for (let i = 0; i < count; i++) {
+      const k = keyframes[i];
+      if (k && typeof k === 'object') frames.push(k);
+    }
   } else if (typeof keyframes === 'object') {
     // PropertyIndexedKeyframes: { transform: [...], opacity: [...], offset: [...] }
     const keys = keysSafe(keyframes).filter((k) => {
@@ -157,10 +154,7 @@ function normalizeKeyframes(keyframes) {
       const len = safeGet(v, 'length');
       return typeof len === 'number';
     });
-    const allArrays = keys.length > 0 && keys.every((k) => {
-      const v = safeGet(keyframes, k);
-      try { return Array.isArray(v); } catch { return false; }
-    });
+    const allArrays = keys.length > 0 && keys.every((k) => Array.isArray(safeGet(keyframes, k)));
     if (allArrays) {
       let count = 0;
       for (const k of keys) {
@@ -169,8 +163,7 @@ function normalizeKeyframes(keyframes) {
         if (typeof len === 'number' && Number.isFinite(len) && len > count) count = Math.floor(len);
       }
       const offsetArr = safeGet(keyframes, 'offset');
-      let offsetIsArray = false;
-      try { offsetIsArray = Array.isArray(offsetArr); } catch { offsetIsArray = false; }
+      const offsetIsArray = Array.isArray(offsetArr);
       frames = [];
       for (let i = 0; i < count; i++) {
         const frame = {};
@@ -321,19 +314,14 @@ function interpolateValue(a, b, t) {
 export class VKeyframeEffect {
   constructor(target, keyframes, timing) {
     this.target = target;
-    // Defensive (M1125 P2-1): Array.isArray on a revoked proxy throws, so
-    // guard the whole normalization — hostile keyframes degrade to [].
-    try { this._keyframes = Array.isArray(keyframes) ? keyframes : []; }
-    catch { this._keyframes = []; }
-    try { this._timing = timing && typeof timing === 'object' ? timing : normalizeTiming({}); }
-    catch { this._timing = normalizeTiming({}); }
+    this._keyframes = Array.isArray(keyframes) ? keyframes : [];
+    this._timing = timing && typeof timing === 'object' ? timing : normalizeTiming({});
   }
   get keyframes() {
-    try { return this._keyframes.map((k) => (k && typeof k === 'object' ? { ...k } : {})); }
-    catch { return []; }
+    return this._keyframes.map((k) => (k && typeof k === 'object' ? { ...k } : {}));
   }
   getTiming() {
-    try { return { ...this._timing }; } catch { return normalizeTiming({}); }
+    return { ...this._timing };
   }
   getComputedTiming() {
     const timing = this._timing && typeof this._timing === 'object' ? this._timing : {};
@@ -341,17 +329,8 @@ export class VKeyframeEffect {
     const iters = safeGet(timing, 'iterations');
     const activeRaw = dur * (typeof iters === 'number' ? iters : safeNumber(iters));
     const endTime = activeRaw + safeNumber(safeGet(timing, 'delay')) + safeNumber(safeGet(timing, 'endDelay'));
-    let localTime = null;
-    let progress = null;
-    try {
-      localTime = this._animation ? this._animation.currentTime : null;
-    } catch { localTime = null; }
-    try {
-      progress = this._animation ? this._animation._computedProgress() : null;
-    } catch { progress = null; }
-    // Defensive (M1125 P2-2): never spread/enumerate the raw caller timing
-    // (hostile ownKeys/getters throw) — build via per-key safe reads so a
-    // throwing field degrades alone and siblings survive.
+    const localTime = this._animation ? this._animation.currentTime : null;
+    const progress = this._animation ? this._animation._computedProgress() : null;
     const base = {};
     for (const [k, v] of entriesSafe(timing)) base[k] = v;
     return {
@@ -402,13 +381,14 @@ export class VAnimation {
   // ---- clock / registry ----
   _now() {
     const doc = this._doc;
-    try {
-      const fn = doc ? safeGet(doc, '_animationNow') : null;
-      if (typeof fn === 'function') {
-        const v = safeNumber(fn.call(doc));
-        if (Number.isFinite(v)) return v;
+    const fn = doc ? safeGet(doc, '_animationNow') : null;
+    if (typeof fn === 'function') {
+      const v = safeNumber(fn.call(doc));
+      if (!Number.isFinite(v)) {
+        throw new TypeError('ownerDocument._animationNow() must return a finite number');
       }
-    } catch { /* fall through to Date.now */ }
+      return v;
+    }
     return Date.now();
   }
   _targetDoc() {
@@ -419,45 +399,39 @@ export class VAnimation {
   _register() {
     const el = this._target;
     if (el && (typeof el === 'object' || typeof el === 'function')) {
-      try {
-        let list = safeGet(el, '_animations');
-        if (!Array.isArray(list)) {
-          try { el._animations = []; list = el._animations; } catch { list = null; }
-        }
-        if (Array.isArray(list) && !list.includes(this)) list.push(this);
-      } catch { /* frozen/hostile element: doc registry still tracks */ }
+      let list = safeGet(el, '_animations');
+      if (!Array.isArray(list)) {
+        el._animations = [];
+        list = el._animations;
+      }
+      if (Array.isArray(list) && !list.includes(this)) list.push(this);
     }
     const doc = this._targetDoc();
     this._doc = doc;
-    try {
-      const fn = doc ? safeGet(doc, '_registerAnimation') : null;
-      if (typeof fn === 'function') fn.call(doc, this);
-    } catch { /* registration failure must not break animate() */ }
+    const fn = doc ? safeGet(doc, '_registerAnimation') : null;
+    if (typeof fn === 'function') fn.call(doc, this);
   }
   _unregister() {
     const el = this._target;
-    try {
-      const list = safeGet(el, '_animations');
-      if (Array.isArray(list)) {
-        const i = list.indexOf(this);
-        if (i >= 0) list.splice(i, 1);
-      }
-    } catch { /* ignore */ }
+    const list = safeGet(el, '_animations');
+    if (Array.isArray(list)) {
+      const i = list.indexOf(this);
+      if (i >= 0) list.splice(i, 1);
+    }
     const doc = this._targetDoc();
-    try {
-      const fn = doc ? safeGet(doc, '_unregisterAnimation') : null;
-      if (typeof fn === 'function') fn.call(doc, this);
-      else if (this._doc) {
-        const fn2 = safeGet(this._doc, '_unregisterAnimation');
-        if (typeof fn2 === 'function') fn2.call(this._doc, this);
-      }
-    } catch { /* ignore */ }
+    const fn = doc ? safeGet(doc, '_unregisterAnimation') : null;
+    if (typeof fn === 'function') fn.call(doc, this);
+    else if (this._doc) {
+      const fn2 = safeGet(this._doc, '_unregisterAnimation');
+      if (typeof fn2 === 'function') fn2.call(this._doc, this);
+    }
   }
   _makeFinishedPromise() {
     let resolve; let reject;
     const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-    // Games cancel animations without ever reading `finished`; attach a sink
-    // handler so the rejection on cancel never surfaces as unhandled.
+    // `this.finished` itself still rejects with AbortError on cancel (callers
+    // awaiting it observe the rejection); this side branch only prevents
+    // process-level unhandledRejection when games never read `finished`.
     promise.catch(() => {});
     this.finished = promise;
     this._resolveFinished = resolve;
@@ -591,14 +565,10 @@ export class VAnimation {
     if (!style) return;
     let value = '';
     let priority = '';
-    try {
-      const gv = safeGet(style, 'getPropertyValue');
-      if (typeof gv === 'function') value = gv.call(style, prop) ?? '';
-    } catch { value = ''; }
-    try {
-      const gp = safeGet(style, 'getPropertyPriority');
-      if (typeof gp === 'function') priority = gp.call(style, prop) ?? '';
-    } catch { priority = ''; }
+    const gv = safeGet(style, 'getPropertyValue');
+    if (typeof gv === 'function') value = gv.call(style, prop) ?? '';
+    const gp = safeGet(style, 'getPropertyPriority');
+    if (typeof gp === 'function') priority = gp.call(style, prop) ?? '';
     if (typeof value !== 'string') value = safeString(value);
     if (typeof priority !== 'string') priority = safeString(priority);
     this._saved.set(prop, { had: value !== '', value, priority });
@@ -625,7 +595,7 @@ export class VAnimation {
         const local = span > 0 ? (progress - a.offset) / span : 0;
         value = interpolateValue(a.value, b.value, local);
       }
-      try { style.setProperty(prop, value); } catch { /* hostile style must not break playback */ }
+      style.setProperty(prop, value);
     }
     this._applied = true;
   }
@@ -633,13 +603,11 @@ export class VAnimation {
     const style = this._style();
     if (!style || !this._applied) return;
     for (const [prop, saved] of this._saved) {
-      try {
-        if (saved.had) style.setProperty(prop, saved.value, saved.priority);
-        else {
-          const rp = safeGet(style, 'removeProperty');
-          if (typeof rp === 'function') rp.call(style, prop);
-        }
-      } catch { /* ignore per-prop restore failure */ }
+      if (saved.had) style.setProperty(prop, saved.value, saved.priority);
+      else {
+        const rp = safeGet(style, 'removeProperty');
+        if (typeof rp === 'function') rp.call(style, prop);
+      }
     }
     this._applied = false;
   }
@@ -667,17 +635,17 @@ export class VAnimation {
   }
   _fire(type, event, callHandler) {
     const ev = event || new VEvent(type);
-    try { if (!safeGet(ev, 'target')) ev.target = this; } catch { /* frozen event */ }
+    if (!safeGet(ev, 'target')) ev.target = this;
     if (callHandler) {
       const handler = type === 'finish' ? this.onfinish : type === 'cancel' ? this.oncancel : type === 'remove' ? this.onremove : null;
       if (typeof handler === 'function') {
-        try { handler.call(this, ev); } catch { /* handler errors never break playback */ }
+        handler.call(this, ev);
       }
     }
     const list = this._listeners.get(type);
     if (list) {
       for (const fn of [...list]) {
-        try { fn.call(this, ev); } catch { /* listener errors never break playback */ }
+        fn.call(this, ev);
       }
     }
   }
@@ -781,14 +749,10 @@ export class VAnimation {
       for (const prop of this._saved.keys()) {
         let value = '';
         let priority = '';
-        try {
-          const gv = safeGet(style, 'getPropertyValue');
-          if (typeof gv === 'function') value = gv.call(style, prop) ?? '';
-        } catch { value = ''; }
-        try {
-          const gp = safeGet(style, 'getPropertyPriority');
-          if (typeof gp === 'function') priority = gp.call(style, prop) ?? '';
-        } catch { priority = ''; }
+        const gv = safeGet(style, 'getPropertyValue');
+        if (typeof gv === 'function') value = gv.call(style, prop) ?? '';
+        const gp = safeGet(style, 'getPropertyPriority');
+        if (typeof gp === 'function') priority = gp.call(style, prop) ?? '';
         this._saved.set(prop, { had: value !== '', value, priority });
       }
     }

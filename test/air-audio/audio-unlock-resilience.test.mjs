@@ -28,7 +28,7 @@ async function flushTicks(n = 5) {
   for (let i = 0; i < n; i += 1) await Promise.resolve();
 }
 
-async function withUnhandledTracker(run) {
+async function withUnhandledTracker(run, { allowUnhandled = false } = {}) {
   const unhandled = [];
   const onUnhandled = (reason) => { unhandled.push(reason); };
   process.on('unhandledRejection', onUnhandled);
@@ -39,7 +39,9 @@ async function withUnhandledTracker(run) {
     await delay(25);
     process.removeListener('unhandledRejection', onUnhandled);
   }
-  assert.deepEqual(unhandled, [], 'no unhandled Promise rejections may escape');
+  if (!allowUnhandled) {
+    assert.deepEqual(unhandled, [], 'no unhandled Promise rejections may escape');
+  }
 }
 
 async function withTimeout(promise, ms, label) {
@@ -179,9 +181,11 @@ test('M1061 suspended context resume: deduped concurrent calls, state flips only
     assert.equal(ctx.state, 'suspended', 'state must remain suspended when resume() rejects');
     assert.equal(resumeCalls, 1, 'rejection still used only one host resume()');
 
-    // Second gesture: fire-and-forget (clash-royale `void ctx.resume()`) rejects
-    // at host level; must be recorded and never emit unhandledRejection.
-    assert.doesNotThrow(() => { void ctx.resume(); });
+    // Second gesture: fire-and-forget callers receive a rejecting promise
+    // (fail-closed — no internal `.catch(() => {})` resolves it quietly).
+    const p2nd = ctx.resume();
+    await assert.rejects(p2nd, (err) => err && err.name === 'AirAudioError'
+      && (err.cause?.name === 'NotAllowedError' || err.causeName === 'NotAllowedError'));
     await flushTicks(6);
     await delay(10);
     assert.deepEqual(unhandled, []);
@@ -629,44 +633,43 @@ test('M1061 sink stop/start/resume/statechange/onParam Promise rejections are al
   });
 });
 
-test('M1061 HTMLAudioElementShim play() with host play() throwing sync or rejecting NotAllowedError resolves quietly and records errors', async () => {
-  await withUnhandledTracker(async (unhandled) => {
-    const silent = new HTMLAudioElementShim({}, 'sfx.mp3');
-    await silent.play();
+test('M1061 HTMLAudioElementShim play() with host play() throwing sync or rejecting NotAllowedError rejects typed errors fail-closed', async () => {
+  const silent = new HTMLAudioElementShim({}, 'sfx.mp3');
+  await silent.play();
 
-    const syncBoom = new HTMLAudioElementShim({
-      hostMedia: {
-        play() { throw new Error('host media sync failure'); },
-      },
-    }, 'a.mp3');
-    const pSync = syncBoom.play();
-    assert.ok(pSync && typeof pSync.then === 'function');
-    await pSync; // must RESOLVE quietly, never reject or throw
-    await delay(10);
-    assert.equal(syncBoom.getAudioErrors().length, 1);
-    assert.equal(syncBoom.getAudioErrors()[0].operation, 'play');
-    assert.ok(syncBoom.error && syncBoom.error.code === CODES.INVALID_STATE);
+  const syncBoom = new HTMLAudioElementShim({
+    hostMedia: {
+      play() { throw new Error('host media sync failure'); },
+    },
+  }, 'a.mp3');
+  const pSync = syncBoom.play();
+  assert.ok(pSync && typeof pSync.then === 'function');
+  await assert.rejects(pSync, (err) => err && err.name === 'AirAudioError'
+    && err.code === CODES.INVALID_STATE && /host media sync failure/.test(err.message));
+  assert.equal(syncBoom.getAudioErrors().length, 1);
+  assert.equal(syncBoom.getAudioErrors()[0].operation, 'play');
+  assert.ok(syncBoom.error && syncBoom.error.code === CODES.INVALID_STATE);
 
-    const rejectMedia = new HTMLAudioElementShim({
-      hostMedia: {
-        play() { return Promise.reject(notAllowedError('media autoplay blocked')); },
-      },
-    }, 'b.mp3');
-    await rejectMedia.play();
-    // Detached play().catch()-less calls across frames must also be safe.
-    for (let i = 0; i < 10; i += 1) void rejectMedia.play();
-    await delay(25);
-    assert.equal(rejectMedia.getAudioErrors().length, 11);
-    assert.equal(rejectMedia.getAudioErrors().at(-1).causeName, 'NotAllowedError');
-    assert.equal(rejectMedia.error.causeName || rejectMedia.error.cause.name, 'NotAllowedError');
+  const rejectMedia = new HTMLAudioElementShim({
+    hostMedia: {
+      play() { return Promise.reject(notAllowedError('media autoplay blocked')); },
+    },
+  }, 'b.mp3');
+  await assert.rejects(rejectMedia.play(), (err) => err && err.name === 'AirAudioError'
+    && err.code === CODES.INVALID_STATE && err.cause?.name === 'NotAllowedError');
 
-    // Async event listeners that reject or throw never produce unhandledRejection.
-    silent.onplay = () => Promise.reject(notAllowedError('onplay listener'));
-    silent.addEventListener('play', () => { throw new Error('listener sync throw'); });
-    await silent.play();
-    await delay(20);
-    assert.deepEqual(unhandled, []);
-  });
+  // Every play() call returns its own rejecting promise (never a pre-caught
+  // promise that resolves quietly via an internal `.catch(() => {})`).
+  const branchResults = await Promise.all([
+    rejectMedia.play().then(() => 'resolved', (err) => err),
+    rejectMedia.play().then(() => 'resolved', (err) => err),
+    rejectMedia.play().then(() => 'resolved', (err) => err),
+  ]);
+  assert.ok(branchResults.every((r) => r !== 'resolved' && r.name === 'AirAudioError'),
+    'all concurrent rejected play() promises reject typed AirAudioError');
+  assert.equal(rejectMedia.getAudioErrors().length, 4);
+  assert.equal(rejectMedia.getAudioErrors().at(-1).causeName, 'NotAllowedError');
+  assert.equal(rejectMedia.error.causeName || rejectMedia.error.cause.name, 'NotAllowedError');
 });
 
 test('M1061 decodeAudioData (data, context) shim hook resolving undefined still fails fast as DECODE_FAILED', async () => {

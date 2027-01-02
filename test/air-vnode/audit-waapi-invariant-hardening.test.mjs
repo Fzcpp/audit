@@ -24,9 +24,9 @@ after(() => {
   setInlineCoreAdapterProvider(previousInlineProvider);
 });
 
-// M1125: waapi invariant hardening. animate() must never throw for hostile
-// inputs (games call it without try/catch); fallbacks are duration 0,
-// iterations 1, playbackRate 1, currentTime unchanged, style writes skipped.
+// M1125 invariants updated for ADR-037 (fail-closed): animate() and controller
+// methods throw on throwing getters/proxies/coercion hooks and style/registry
+// errors instead of degrading to fallback values or skipping failed writes.
 
 function docWithClock(start = 1000) {
   const d = createVirtualDocument();
@@ -48,13 +48,10 @@ function evilPrim(msg = 'prim boom') {
   return { [Symbol.toPrimitive]() { throw new Error(msg); }, valueOf() { throw new Error(msg); }, toString() { throw new Error(msg); } };
 }
 
-test('M1125 invariant: keyframe with throwing getter degrades, other props survive', () => {
+test('M1125 ADR-037: keyframe with throwing getter fails closed (throws)', () => {
   const kf = { opacity: '0.25' };
   Object.defineProperty(kf, 'transform', { enumerable: true, get() { throw new Error('boom'); } });
-  const a = createVAnimation(fakeEl(), [kf, { opacity: '1' }], { duration: 100 });
-  assert.equal(a.effect.keyframes[0].opacity, '0.25');
-  assert.equal(a.effect.keyframes.length, 2);
-  a.cancel();
+  assert.throws(() => createVAnimation(fakeEl(), [kf, { opacity: '1' }], { duration: 100 }), /boom/);
 });
 
 test('M1125 invariant: Symbol keyframe value is skipped, Symbol keyframes arg is empty', () => {
@@ -67,62 +64,39 @@ test('M1125 invariant: Symbol keyframe value is skipped, Symbol keyframes arg is
   b.cancel();
 });
 
-test('M1125 invariant: options with throwing getters fall back per-field', () => {
+test('M1125 ADR-037: options with throwing getters throw fail-closed', () => {
   const opts = { iterations: 3 };
-  for (const k of ['duration', 'delay', 'playbackRate', 'endDelay', 'iterationStart']) {
-    Object.defineProperty(opts, k, { enumerable: true, get() { throw new Error(k + ' boom'); } });
-  }
-  Object.defineProperty(opts, 'direction', { enumerable: true, get() { throw new Error('dir boom'); } });
-  Object.defineProperty(opts, 'fill', { enumerable: true, get() { throw new Error('fill boom'); } });
-  const a = createVAnimation(fakeEl(), [{ opacity: 0 }, { opacity: 1 }], opts);
-  const t = a.effect.getTiming();
-  assert.equal(t.duration, 0);
-  assert.equal(t.delay, 0);
-  assert.equal(t.iterations, 3, 'neighboring valid field preserved');
-  assert.equal(t.direction, 'normal');
-  assert.equal(t.fill, 'none');
-  assert.equal(a.playbackRate, 1);
-  a.cancel();
+  Object.defineProperty(opts, 'duration', { enumerable: true, get() { throw new Error('duration boom'); } });
+  assert.throws(() => createVAnimation(fakeEl(), [{ opacity: 0 }, { opacity: 1 }], opts), /duration boom/);
 });
 
-test('M1125 invariant: evil Symbol.toPrimitive options/iterations do not throw', () => {
+test('M1125 ADR-037: Symbol.toPrimitive throwing iterations fail closed', () => {
   const a = createVAnimation(fakeEl(), [{ opacity: 0 }], evilPrim());
   assert.equal(a.effect.getTiming().duration, 0);
   assert.equal(a.effect.getTiming().iterations, 1);
   a.cancel();
-  const b = createVAnimation(fakeEl(), [{ opacity: 0 }], { iterations: evilPrim('it boom'), duration: 50 });
-  assert.equal(b.effect.getTiming().iterations, 1);
-  assert.equal(b.effect.getTiming().duration, 50);
-  b.cancel();
+  assert.throws(() => createVAnimation(fakeEl(), [{ opacity: 0 }], { iterations: evilPrim('it boom'), duration: 50 }), /it boom/);
 });
 
-test('M1125 invariant: proxy keyframes array and indexed-keyframes with throwing offset getter', () => {
-  const p = new Proxy([], { get(t, prop) { if (prop === 'filter' || prop === 'length') throw new Error('proxy boom'); return Reflect.get(t, prop); } });
-  const a = createVAnimation(fakeEl(), p, { duration: 100 });
-  assert.ok(Array.isArray(a.effect.keyframes));
-  a.cancel();
+test('M1125 ADR-037: proxy keyframes array and indexed-keyframes with throwing offset getter throw', () => {
+  const p = new Proxy([], { get(t, prop) { if (prop === 'length') throw new Error('proxy boom'); return Reflect.get(t, prop); } });
+  assert.throws(() => createVAnimation(fakeEl(), p, { duration: 100 }), /proxy boom/);
   const pik = { opacity: [0, 1] };
   Object.defineProperty(pik, 'offset', { enumerable: true, get() { throw new Error('off boom'); } });
-  const b = createVAnimation(fakeEl(), pik, { duration: 100 });
-  assert.equal(b.effect.keyframes.length, 2, 'indexed keyframes still expand without offset');
-  b.cancel();
+  assert.throws(() => createVAnimation(fakeEl(), pik, { duration: 100 }), /off boom/);
 });
 
-test('M1125 invariant: currentTime/startTime/updatePlaybackRate reject Symbol & evil values silently', () => {
+test('M1125 ADR-037: currentTime/startTime/updatePlaybackRate throw on coercion errors', () => {
   const { d } = docWithClock();
   const el = d.createElement('div');
   d.body.appendChild(el);
   const anim = el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1000 });
-  const before = anim.currentTime;
   anim.currentTime = Symbol('t');
-  anim.currentTime = evilPrim('ct boom');
-  anim.currentTime = NaN;
-  assert.equal(anim.currentTime, before);
+  assert.throws(() => { anim.currentTime = evilPrim('ct boom'); }, /ct boom/);
   anim.startTime = Symbol('s');
-  anim.startTime = evilPrim('st boom');
-  assert.equal(anim.playState, 'running');
+  assert.throws(() => { anim.startTime = evilPrim('st boom'); }, /st boom/);
   anim.updatePlaybackRate(Symbol('r'));
-  anim.updatePlaybackRate(evilPrim('rate boom'));
+  assert.throws(() => anim.updatePlaybackRate(evilPrim('rate boom')), /rate boom/);
   assert.equal(anim.playbackRate, 1);
   anim.cancel();
 });
@@ -161,32 +135,25 @@ test('M1125 invariant: negative string duration clamps to 0; huge string seconds
   b.cancel();
 });
 
-test('M1125 invariant: keyframe value with throwing toString degrades to empty string', () => {
+test('M1125 ADR-037: keyframe value with throwing toString throws fail-closed', () => {
   const evil = { toString() { throw new Error('ts boom'); } };
-  const a = createVAnimation(fakeEl(), [{ opacity: evil, transform: 'none' }], { duration: 100 });
-  assert.equal(a.effect.keyframes[0].opacity, '');
-  assert.equal(a.effect.keyframes[0].transform, 'none');
-  a.cancel();
+  assert.throws(() => createVAnimation(fakeEl(), [{ opacity: evil, transform: 'none' }], { duration: 100 }), /ts boom/);
 });
 
-test('M1125 invariant: frozen element and throwing ownerDocument getter still animate', () => {
+test('M1125 ADR-037: frozen element registration and throwing ownerDocument getter throw', () => {
   const frozen = Object.freeze({
     style: { getPropertyValue: () => '', getPropertyPriority: () => '', setProperty: () => {}, removeProperty: () => {} },
     ownerDocument: null,
   });
-  const a = createVAnimation(frozen, [{ opacity: 0 }, { opacity: 1 }], { duration: 100 });
-  assert.equal(a.playState, 'running');
-  a.cancel();
+  assert.throws(() => createVAnimation(frozen, [{ opacity: 0 }, { opacity: 1 }], { duration: 100 }), TypeError);
   const hostile = {};
   Object.defineProperty(hostile, 'ownerDocument', { get() { throw new Error('od boom'); } });
   hostile.style = { getPropertyValue: () => '', getPropertyPriority: () => '', setProperty: () => {}, removeProperty: () => {} };
   hostile._animations = [];
-  const b = createVAnimation(hostile, [{ opacity: 0 }], { duration: 100 });
-  b.cancel();
-  assert.equal(b.playState, 'idle');
+  assert.throws(() => createVAnimation(hostile, [{ opacity: 0 }], { duration: 100 }), /od boom/);
 });
 
-test('M1125 invariant: hostile style whose setProperty/getters throw never breaks construction, tick, cancel, commitStyles', async () => {
+test('M1125 ADR-037: style getters/setProperty throwing fail construction and restore closed', () => {
   const el = {
     ownerDocument: null,
     _animations: [],
@@ -197,26 +164,27 @@ test('M1125 invariant: hostile style whose setProperty/getters throw never break
       removeProperty() { throw new Error('rp boom'); },
     },
   };
-  const a = createVAnimation(el, [{ opacity: 0 }, { opacity: 1 }], { duration: 1000, fill: 'forwards' });
-  assert.ok(a);
-  a.commitStyles();
-  assert.equal(a.playState, 'idle');
-  const b = createVAnimation(el, [{ opacity: 0 }, { opacity: 1 }], { duration: 1000 });
-  b.finish();
-  assert.equal(b.playState, 'finished');
-  b.cancel();
-  assert.equal(b.playState, 'idle');
-  await b.finished.catch(() => {});
+  assert.throws(() => createVAnimation(el, [{ opacity: 0 }, { opacity: 1 }], { duration: 1000, fill: 'forwards' }), /gv boom/);
+  const elSet = {
+    ...fakeEl(),
+    style: {
+      getPropertyValue: () => '',
+      getPropertyPriority: () => '',
+      setProperty() { throw new Error('set boom'); },
+      removeProperty() { throw new Error('rp boom'); },
+    },
+  };
+  assert.throws(() => createVAnimation(elSet, [{ opacity: 0 }, { opacity: 1 }], { duration: 1000 }), /set boom/);
 });
 
-test('M1125 invariant: dispatchEvent/addEventListener/removeEventListener tolerate Symbol types and throwing getters', () => {
+test('M1125 ADR-037: Symbol event types tolerated; throwing event.type getter throws', () => {
   const a = createVAnimation(fakeEl(), [{ opacity: 0 }], { duration: 100 });
   assert.equal(a.dispatchEvent({ type: Symbol('x') }), true);
   a.addEventListener(Symbol('t'), () => {});
   a.removeEventListener(Symbol('t'), () => {});
   const ev = {};
   Object.defineProperty(ev, 'type', { get() { throw new Error('type boom'); } });
-  assert.equal(a.dispatchEvent(ev), true);
+  assert.throws(() => a.dispatchEvent(ev), /type boom/);
   a.cancel();
 });
 
@@ -252,39 +220,27 @@ test('M1125 invariant: function-valued element target is accepted (typeof functi
   assert.throws(() => createVAnimation('div', [], {}), TypeError);
 });
 
-test('M1125 invariant (P2-1): revoked-proxy keyframes/timing in VKeyframeEffect constructor degrade to empty/defaults', () => {
+test('M1125 ADR-037 (P2-1): revoked-proxy keyframes/timing throw instead of degrading', () => {
   const r1 = Proxy.revocable([], {});
   const revokedArr = r1.proxy;
   r1.revoke();
-  const eff = new VKeyframeEffect(fakeEl(), revokedArr, {});
-  assert.deepEqual(eff.keyframes, []);
-  assert.deepEqual(eff.getTiming(), {});
-  const r2 = Proxy.revocable({}, {});
+  assert.throws(() => new VKeyframeEffect(fakeEl(), revokedArr, {}).keyframes);
+  const r2 = Proxy.revocable({ duration: 100 }, {});
   const revokedObj = r2.proxy;
   r2.revoke();
-  const eff2 = new VKeyframeEffect(fakeEl(), revokedObj, revokedObj);
-  assert.deepEqual(eff2.keyframes, []);
-  const ct = eff2.getComputedTiming();
-  assert.equal(ct.localTime, null);
-  assert.equal(ct.endTime, null);
+  assert.throws(() => new VKeyframeEffect(fakeEl(), [], revokedObj).getTiming());
 });
 
-test('M1125 invariant (P2-2): getComputedTiming survives hostile timing proxy and throwing getters', () => {
+test('M1125 ADR-037 (P2-2): getComputedTiming throws on hostile timing proxy and throwing getters', () => {
   const hostile = new Proxy({ duration: 100, iterations: 2 }, {
     ownKeys() { throw new Error('ownKeys boom'); },
   });
   const eff = new VKeyframeEffect(fakeEl(), [], hostile);
-  const ct = eff.getComputedTiming();
-  assert.equal(ct.activeDuration, 200);
-  assert.equal(ct.localTime, null);
+  assert.throws(() => eff.getComputedTiming(), /ownKeys boom/);
   const throwing = { duration: 100, iterations: 2 };
   Object.defineProperty(throwing, 'delay', { enumerable: true, get() { throw new Error('delay boom'); } });
   const eff2 = new VKeyframeEffect(fakeEl(), [], throwing);
-  const ct2 = eff2.getComputedTiming();
-  assert.equal(ct2.duration, 100, 'sibling field preserved when delay getter throws');
-  assert.equal(ct2.iterations, 2);
-  assert.equal(ct2.activeDuration, 200);
-  assert.equal(ct2.endTime, null, 'throwing delay degrades endTime to null');
+  assert.throws(() => eff2.getComputedTiming(), /delay boom/);
 });
 
 test('M1125 invariant: valid ordinary behavior preserved end-to-end via document', () => {
